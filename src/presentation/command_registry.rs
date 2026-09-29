@@ -282,6 +282,11 @@ pub struct CommandContext {
     /// アクティブペインのカレントフォルダーで隠しファイルを表示している
     /// （`IDM_VIEW_SHOW_HIDDEN`、#835）。フォルダー単位で変わる。
     pub show_hidden: bool,
+    /// アクティブペインのカレントが平坦化検索（`IDM_VIEW_FLATTEN_SUBFOLDERS`、#1424）か。
+    /// `menu_command_context` だけで埋める（判定はパスの形だけを見るので I/O は伴わないが、
+    /// 他のトグル欄と同じ方針に揃える）。`command_context` 側は既定の `false` のままで、
+    /// `enabled` から参照しない。
+    pub flattened: bool,
     /// プレビューペインを表示している（`IDM_VIEW_PREVIEW`、#795）。ウィンドウ全体の状態。
     pub preview_visible: bool,
     /// アクティブコンテンツペインのグリッドアイコンサイズ段（#883）。表示メニューの
@@ -539,6 +544,10 @@ fn is_grid_view(ctx: &CommandContext) -> bool {
 /// 隠しファイル表示中（`IDM_VIEW_SHOW_HIDDEN`、#835）。
 fn is_show_hidden(ctx: &CommandContext) -> bool {
     ctx.show_hidden
+}
+/// サブフォルダー平坦化中（`IDM_VIEW_FLATTEN_SUBFOLDERS`、#1424）。
+fn is_flattened(ctx: &CommandContext) -> bool {
+    ctx.flattened
 }
 /// 自動更新を一時停止中（`IDM_VIEW_AUTO_UPDATE`、#1375）。
 fn is_auto_update_paused(ctx: &CommandContext) -> bool {
@@ -3318,6 +3327,24 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: Some(is_show_hidden),
     },
+    // サブフォルダー平坦化トグル（#1424）。既定キーは割り当てない（空きがあっても配らない方針
+    // #1381。`[keybindings]` で任意の chord を割り当てられる）。有効条件は `always`
+    // （`search` / `find-empty-folders` と揃え、検索できない基底でも押せるようにし、実行できない
+    // 場合は通常のナビゲーションエラーに任せる）。
+    Command {
+        id: menu::IDM_VIEW_FLATTEN_SUBFOLDERS,
+        name: "toggle-subfolders",
+        name_key: "cmd-view-flatten-subfolders",
+        menu_key: Some("menu-view-flatten-subfolders"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["flatten", "subfolders", "unfold", "deep"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_flattened),
+    },
     // 常時非表示パターンの一時解除（#1457）。既定キーは割り当てない（空きがあっても配らない
     // 方針 #1381。`[keybindings]` で任意の chord を割り当てられる）。
     Command {
@@ -4449,6 +4476,7 @@ mod tests {
             // グループ表示の基準（#880）も同じく排他の値。既定（グループ化なし）を置く。
             group_role: None,
             show_hidden: true,
+            flattened: true,
             preview_visible: true,
             auto_update_paused: true,
             global_hide_suspended: true,
@@ -5260,6 +5288,7 @@ mod tests {
         (menu::IDM_VIEW_STATUS_BAR, |c| c.status_bar_visible = true),
         (menu::IDM_VIEW_GRID, |c| c.grid_view = true),
         (menu::IDM_VIEW_SHOW_HIDDEN, |c| c.show_hidden = true),
+        (menu::IDM_VIEW_FLATTEN_SUBFOLDERS, |c| c.flattened = true),
         (menu::IDM_VIEW_PREVIEW, |c| c.preview_visible = true),
         (menu::IDM_VIEW_AUTO_UPDATE, |c| c.auto_update_paused = true),
         (menu::IDM_VIEW_SUSPEND_GLOBAL_HIDE, |c| {

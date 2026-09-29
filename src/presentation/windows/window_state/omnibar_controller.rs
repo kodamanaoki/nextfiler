@@ -1350,6 +1350,23 @@ impl OmnibarController {
         NavigationController::navigate_to_path(state, window, idx, target, None);
     }
 
+    /// サブフォルダー平坦化トグル（#1424）。現在フォルダー配下の全項目を 1 枚に合流させる
+    /// `search://{現在フォルダー}?flatten=1` へ移動する／既に平坦化表示なら元フォルダーへ戻す。
+    /// [`search_empty_folders`](Self::search_empty_folders) と同じく Omnibar へは入らず直接ナビゲートする。
+    pub fn toggle_flatten(state: &mut WindowState, window: HWND) {
+        let idx = state.ui.pane_manager.active_pane_index();
+        let Some(target) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(idx)
+            .map(|p| flatten_toggle_target(p.get_current_path()))
+        else {
+            return;
+        };
+        NavigationController::navigate_to_path(state, window, idx, target, None);
+    }
+
     /// 保存したフィルター（#1451）の条件で検索する。Omnibar モードには入らず、アクティブ
     /// ペインの現在地から直接 `search://` へ移動する（[`search_empty_folders`](Self::search_empty_folders)
     /// と同じ形——固定条件を打ち込む余地がないため）。
@@ -1972,9 +1989,37 @@ fn search_target(
     }
 }
 
+/// `toggle-subfolders`（#1424）のトグル先を求める純粋関数。
+///
+/// - 既に flatten 検索なら base（元フォルダー）へ戻る。
+/// - 通常検索（flatten 偽）なら同じ base で flatten だけを立てた検索へ切り替える。
+/// - それ以外（通常のフォルダー等）なら現在地を base に flatten 検索へ入る。
+fn flatten_toggle_target(
+    current: &crate::domain::virtual_path::VirtualPath,
+) -> crate::domain::virtual_path::VirtualPath {
+    use crate::domain::virtual_path::{SearchQuery, VirtualPath};
+    match current {
+        VirtualPath::Search { base, .. } if current.is_flattened_search() => (**base).clone(),
+        VirtualPath::Search { base, .. } => VirtualPath::Search {
+            base: base.clone(),
+            query: Box::new(SearchQuery {
+                flatten: true,
+                ..Default::default()
+            }),
+        },
+        other => search_target(
+            other,
+            SearchQuery {
+                flatten: true,
+                ..Default::default()
+            },
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{OmnibarController, search_target};
+    use super::{OmnibarController, flatten_toggle_target, search_target};
     use crate::domain::config::{AppConfig, ConfigStore, MarkPatternPresetConfig};
     use crate::domain::virtual_path::{SearchQuery, VirtualPath};
     use crate::presentation::components::omnibar::OmnibarMode;
@@ -2269,6 +2314,56 @@ mod tests {
             address_bar.selection(),
             (0, r"C:\Windows".encode_utf16().count()),
             "the whole path must be selected so typing replaces it"
+        );
+    }
+
+    #[test]
+    fn flatten_toggle_target_enters_flatten_from_a_folder() {
+        let current = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
+        let target = flatten_toggle_target(&current);
+        assert_eq!(
+            target,
+            VirtualPath::Search {
+                base: Box::new(current),
+                query: Box::new(SearchQuery {
+                    flatten: true,
+                    ..Default::default()
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn flatten_toggle_target_leaves_flatten_to_its_base() {
+        let base = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
+        let current = VirtualPath::Search {
+            base: Box::new(base.clone()),
+            query: Box::new(SearchQuery {
+                flatten: true,
+                ..Default::default()
+            }),
+        };
+        let target = flatten_toggle_target(&current);
+        assert_eq!(target, base);
+    }
+
+    #[test]
+    fn flatten_toggle_target_from_a_search_keeps_the_base() {
+        let base = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
+        let current = VirtualPath::Search {
+            base: Box::new(base.clone()),
+            query: Box::new(SearchQuery::new("a")),
+        };
+        let target = flatten_toggle_target(&current);
+        assert_eq!(
+            target,
+            VirtualPath::Search {
+                base: Box::new(base),
+                query: Box::new(SearchQuery {
+                    flatten: true,
+                    ..Default::default()
+                }),
+            }
         );
     }
 

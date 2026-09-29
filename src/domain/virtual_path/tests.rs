@@ -4681,6 +4681,63 @@ fn test_from_string_search_ignores_unknown_empty_value() {
     assert_eq!(vp.to_canonical_url(), "search://file:///C:/work?q=a");
 }
 
+// ─── サブフォルダー平坦化（flatten, #1424） ────────────────────────────
+
+/// `flatten=1` の往復。
+#[test]
+fn search_flatten_url_round_trip() {
+    let vp = VirtualPath::from_string(r"search://C:\x?flatten=1");
+    let super::VirtualPath::Search { query, .. } = &vp else {
+        panic!("expected Search");
+    };
+    assert!(query.flatten);
+    let url = vp.to_canonical_url();
+    assert!(url.contains("flatten=1"), "url = {url}");
+    assert_eq!(VirtualPath::from_string(&url), vp);
+}
+
+/// `flatten` の値が `1` 以外なら未指定と同じ扱い（偽）。
+#[test]
+fn search_flatten_ignores_other_values() {
+    let vp = VirtualPath::from_string("search://file:///C:/work?q=a&flatten=0");
+    let super::VirtualPath::Search { query, .. } = &vp else {
+        panic!("expected Search");
+    };
+    assert!(!query.flatten);
+
+    let vp = VirtualPath::from_string("search://file:///C:/work?q=a&flatten=x");
+    let super::VirtualPath::Search { query, .. } = &vp else {
+        panic!("expected Search");
+    };
+    assert!(!query.flatten);
+}
+
+/// 平坦化表示の判定はフラグだけを見る。他の条件が付いていても平坦化で、フラグの無い検索・
+/// 通常のフォルダーは平坦化でない（メニューのチェックとトグルの向きが共有する判定）。
+#[test]
+fn is_flattened_search_sees_only_the_flatten_flag() {
+    let base = VirtualPath::Physical(PathBuf::from(r"C:\Users\foo"));
+    let flat = search_of(
+        base.clone(),
+        super::SearchQuery {
+            flatten: true,
+            ..Default::default()
+        },
+    );
+    assert!(flat.is_flattened_search());
+    let flat_with_term = search_of(
+        base.clone(),
+        super::SearchQuery {
+            flatten: true,
+            term: "a".into(),
+            ..Default::default()
+        },
+    );
+    assert!(flat_with_term.is_flattened_search());
+    assert!(!search_of(base.clone(), super::SearchQuery::new("a")).is_flattened_search());
+    assert!(!base.is_flattened_search());
+}
+
 // ─── 複数フォルダー基点（in） / 除外パターン（exclude, #1400） ─────────
 
 /// `in` を複数、`exclude` を持つ URL の往復（`round_trip_cases()` の代表ケースの補完）。

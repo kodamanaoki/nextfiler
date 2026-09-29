@@ -306,6 +306,9 @@ impl VirtualPathDisplay for VirtualPath {
                 if !query.exclude.is_empty() {
                     url.push_str(&format!("&exclude={}", urlencoding::encode(&query.exclude)));
                 }
+                if query.flatten {
+                    url.push_str("&flatten=1");
+                }
                 url
             }
             // タグ集約（#1318）。id は `t1` 形式の ASCII なのでエンコードは要らないが、

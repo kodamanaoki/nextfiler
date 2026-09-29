@@ -743,6 +743,12 @@ impl VirtualPath {
         matches!(self, Self::TagQuery { .. })
     }
 
+    /// サブフォルダー平坦化表示（`search://…?flatten=1`、#1424）か。メニューのチェック表示と
+    /// トグルの向き（入る / 戻る）が同じ判定を引くよう、形の判定をここ 1 本に置く。
+    pub fn is_flattened_search(&self) -> bool {
+        matches!(self, Self::Search { query, .. } if query.flatten)
+    }
+
     /// **実体を持たない合成ビュー**（`search://` / `tag://{id}`）か（#482 / #1318）。
     ///
     /// どちらも「別の場所にある実体を集めて見せている」ロケーションで、そこ自身に物を

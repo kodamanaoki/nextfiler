@@ -102,6 +102,13 @@ dispatch_commands! {
         OmnibarController::search_empty_folders(state, window);
     }
 
+    menu::IDM_VIEW_FLATTEN_SUBFOLDERS => {
+        // サブフォルダー平坦化トグル（#1424）。現在フォルダー配下の全項目を 1 枚に合流させた
+        // `search://...?flatten=1` へ移動する／既に平坦化表示なら元フォルダーへ戻す。
+        use crate::presentation::windows::window_state::OmnibarController;
+        OmnibarController::toggle_flatten(state, window);
+    }
+
     menu::IDM_VIEW_GRID => {
         // アクティブコンテンツペインを詳細 ⇄ グリッド（大アイコン）でトグルし、サムネイル
         // 生成ゲートを連動させる（#535）。

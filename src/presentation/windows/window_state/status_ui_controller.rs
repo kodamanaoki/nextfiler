@@ -671,6 +671,7 @@ impl StatusUiController {
             icon_size: Default::default(),
             group_role: None,
             show_hidden: false,
+            flattened: false,
             preview_visible: false,
             auto_update_paused: false,
             global_hide_suspended: false,
@@ -711,6 +712,14 @@ impl StatusUiController {
             group_role: ViewSettingsController::current_group_role(state),
             // 隠しファイル表示はフォルダー単位（#835）。トグルの反転元と同じ読み取りを使う。
             show_hidden: ViewSettingsController::current_show_hidden(state),
+            // サブフォルダー平坦化（#1424）。アクティブペインの現在パスが flatten 検索かを
+            // パスの形だけで判定する（I/O なし）。
+            flattened: state
+                .ui
+                .pane_manager
+                .panes
+                .get(state.ui.pane_manager.active_pane_index())
+                .is_some_and(|p| p.get_current_path().is_flattened_search()),
             preview_visible: state.ui.layout_state.preview_visible,
             // 自動更新の一時停止（#1375）。ウィンドウ全体の状態で、読み取りに FS も config も
             // 触らない（ホットパスの `command_context` へ入れても安全ではあるが、他のトグルと

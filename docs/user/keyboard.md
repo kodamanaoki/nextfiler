@@ -230,6 +230,7 @@ NextFiler はキーボードだけで操作できるように作られていま�
 | フルパスを 8.3 短縮形式でコピー | `copy-path-short` |
 | 一括リネーム | `batch-rename` |
 | 隠しファイルの表示切り替え | `toggle-hidden` |
+| サブフォルダーを含めて表示 | `toggle-subfolders` |
 | ファイルの分割 / 結合 | `split` / `join` |
 | ごみ箱から復元 | `restore` |
 | ごみ箱を空にする | `empty-recycle-bin` |

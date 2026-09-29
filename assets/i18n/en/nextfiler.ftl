@@ -246,6 +246,8 @@ menu-view-group-modified = Group by Date Modified(&3)
 menu-view-group-created = Group by Date Created(&4)
 menu-view-group-size = Group by Size(&5)
 menu-view-show-hidden = Show Hidden Files(&H)
+# Flatten-subfolders toggle (#1424). Merges every item under the current folder into one flat listing.
+menu-view-flatten-subfolders = Include Subfolders(&J)
 # Checked only while suspended. Not saved, so the patterns are back in effect on the next launch (#1457).
 menu-view-suspend-global-hide = Suspend Always-Hidden Patterns(&N)
 # Built-in presets for the instant filter (#1356). Picking one appends its token to the filter box.
@@ -369,6 +371,7 @@ breadcrumb-flyout-empty = No subfolders
 breadcrumb-flyout-truncated = {$count} more not shown
 nav-history-truncated = {$count} more not shown
 search-result-name = Search: {$term}
+flatten-result-name = With subfolders: {$name}
 # Tab / breadcrumb name for a tag aggregate view (tag://{id}, #1318).
 tag-view-name = Tag: {$name}
 # Auto-generated name for a new temporary tag (#1769), n is a session-local counter.
@@ -497,6 +500,7 @@ cmd-view-group-modified = Group by Date Modified
 cmd-view-group-created = Group by Date Created
 cmd-view-group-size = Group by Size
 cmd-view-show-hidden = Toggle Hidden Files
+cmd-view-flatten-subfolders = Include Subfolders
 cmd-view-suspend-global-hide = Suspend always-hidden patterns
 cmd-filter-preset = Filter by preset
 cmd-toggle-held-filter = Toggle held filter
