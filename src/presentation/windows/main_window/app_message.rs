@@ -64,6 +64,9 @@ pub enum AppMessage {
     FolderSizeCacheChecked(
         crate::presentation::windows::window_state::folder_size_controller::FolderSizeCheckResult,
     ),
+    /// 別の窓の陳腐化確認（#2327）が無効化した位置のキー（`location_match_key`）。この窓で同じ
+    /// 記録を `≈` で出している行の表示と比較キーを外す（キャッシュはプロセス内で共有）。
+    FolderSizeCacheDiscarded(Vec<String>),
     TreeExpandComplete(TreeExpansionCompletion),
     VirtualMoveDelete(VirtualMoveDeletePayload),
 

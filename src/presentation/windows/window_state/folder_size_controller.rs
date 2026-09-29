@@ -70,12 +70,10 @@ pub(crate) struct CachedSizeHit {
 }
 
 /// 背景確認（#2327）の結果。`AppMessage::FolderSizeCacheChecked` のペイロード。
+///
+/// 投入元のペイン・タブを持たないのは、反映先がそこに限らないため（同じ記録を別のペイン・タブ・
+/// 窓も `≈` で出している。[`FolderSizeController::discard_cached_rows`]）。
 pub struct FolderSizeCheckResult {
-    pub pane_index: usize,
-    /// 投入元のタブ。隠れたタブも含めてこれで引き直す。
-    pub view_id: ViewId,
-    /// 投入時にそのタブが表示していた場所。移動済みならビューには触らない。
-    pub listing: VirtualPath,
     /// 直接 stat した mtime が記録と食い違った行。
     pub(crate) stale: Vec<CachedSizeHit>,
 }
@@ -487,8 +485,6 @@ impl FolderSizeController {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         tab.folder_size_check_cancel = Some(cancel.clone());
-        let view_id = tab.view_id;
-        let listing = tab.navigator.get_current_path().clone();
 
         let spawned = std::thread::Builder::new()
             .name("nf-folder-size-check".to_string())
@@ -505,15 +501,10 @@ impl FolderSizeController {
                     AppMessage, post_app_message,
                 };
                 // 取り消されていても、見つけた分は投函する。キャッシュの無効化は表示と無関係な
-                // 事実で、ビューへの反映は受信側が今の表示と照合して決める。
+                // 事実で、ビューへの反映は受信側が今の各一覧の位置で引き直す。
                 post_app_message(
                     windows::Win32::Foundation::HWND(hwnd_raw as *mut _),
-                    AppMessage::FolderSizeCacheChecked(FolderSizeCheckResult {
-                        pane_index,
-                        view_id,
-                        listing,
-                        stale,
-                    }),
+                    AppMessage::FolderSizeCacheChecked(FolderSizeCheckResult { stale }),
                 );
             });
         // `thread::spawn` は生成失敗で panic する（UI スレッドからの経路）。確認は次の列挙に委ねる。
@@ -527,23 +518,16 @@ impl FolderSizeController {
     /// 1. **キャッシュは表示と無関係に**無効化する（stat の結果は事実なので）。ただし
     ///    [`FolderSizeCache::invalidate_if_unchanged`] で、確認に使った記録が今も現役のときだけ
     ///    ——確認中に測り直された新しい記録は消さない。
-    /// 2. 投入元のタブ（`view_id`。隠れたタブも探す）が今も同じ場所を表示していれば、1 で
-    ///    消せた行と、記録が既に無い行（別のペインの確認・監視が先に消した）の `≈` 表示と比較キーを
-    ///    外す。行は名前でなく位置のキーで引く（合成一覧には別の場所の同名フォルダーが並ぶ）。
+    /// 2. 表示を外すのは、1 で消せた行と、記録が既に無い行（別のペインの確認・監視が先に消した）。
     ///    記録が測り直しで置き換わっていた行だけは触らない（`≈` がどちらの記録由来か分からない）。
-    ///    外すのは stale な上書きだけなので、その場で測った値は消えない。
-    ///    `sort_generation` では照合しない——列挙直後の監視差分
-    ///    （`apply_fs_events`）が無関係な行の変化でも世代を進めるので、結果のほとんどを捨てることになる。
-    /// 3. 外したら世代を進め、並びが変わったアクティブタブは解決層を seed し直す
-    ///    （[`apply_to_size_column`](Self::apply_to_size_column) と同じ後始末、#1426）。
+    /// 3. 外す先は**投入元のタブに限らない**。同じ記録を別のペイン・タブ・窓も `≈` で出している
+    ///    ことがあり、親の監視にはこの変化が届かないので、ここで外さないと再列挙まで残る。
+    ///    この窓の全タブへは [`discard_cached_rows`](Self::discard_cached_rows) で、他の窓へは
+    ///    `AppMessage::FolderSizeCacheDiscarded` でキーを配る（キャッシュはプロセス内で共有）。
     pub fn handle_stale_checked(state: &mut WindowState, result: FolderSizeCheckResult) {
         let Some(cache) = state.services.folder_size_cache.clone() else {
             return;
         };
-        // 表示を外す行のキー（`location_match_key`）。記録を消せた行に加えて、**記録が既に
-        // 無い**行も外す——同じ記録を別のペイン・タブも `≈` で出していて、先に届いた確認や監視が
-        // 消していることがある（残すと、陳腐と分かった値が次の再列挙まで居座る）。外さないのは
-        // 記録が測り直しで置き換わっていた行だけ（`≈` がどちらの記録由来か分からない）。
         let discard: Vec<String> = result
             .stale
             .iter()
@@ -556,46 +540,63 @@ impl FolderSizeController {
         if discard.is_empty() {
             return;
         }
+        Self::discard_cached_rows(state, &discard);
 
-        let pane_index = result.pane_index;
-        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
-            return;
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, post_app_message,
         };
-        let active_tab = pane.active_tab_index();
-        let Some(tab_index) = pane.tabs.iter().position(|t| t.view_id == result.view_id) else {
-            return;
-        };
-        let tab = &mut pane.tabs[tab_index];
-        if tab.navigator.get_current_path() != &result.listing {
-            return;
-        }
-        let Some(lv) = tab.list_view.as_ref() else {
-            return;
-        };
-        // 行は名前でなく位置のキーで引く。`pinned://` / `tag://` / `search://` の一覧には別の
-        // 場所の同名フォルダーが並ぶ（`apply_cached_sizes` と同じ `child_location_of` で組む）。
-        let listing = &result.listing;
-        let mut ids: Vec<usize> = Vec::new();
-        lv.for_each_item(&mut |_index, stable_id, item| {
-            if !item.file_type.is_dir() || item.file_type == FileType::ParentDir {
-                return;
+        let own = state.ui.main_window;
+        for hwnd in crate::presentation::windows::window_registry::all() {
+            if Some(hwnd) != own {
+                post_app_message(hwnd, AppMessage::FolderSizeCacheDiscarded(discard.clone()));
             }
-            let Some(location) =
-                crate::application::navigator::child_location_of(listing, &item.name, &item.path)
-            else {
-                return;
-            };
-            if discard.contains(&location_match_key(&location.to_canonical_url())) {
-                ids.push(stable_id);
-            }
-        });
-        if ids.is_empty() {
-            return;
         }
-        let reordered = lv.discard_cached_sizes(&ids);
-        // 飛行中の背景ソートは外す前のキーで並べているので、世代を進めて捨てさせる。
-        tab.bump_sort_generation();
-        if reordered && tab_index == active_tab {
+    }
+
+    /// この窓の全ペイン・全タブ（隠れたタブも）で、位置のキー（`location_match_key`）が `keys` に
+    /// 含まれるフォルダー行の `≈` 表示と比較キーを外す（#2327）。
+    ///
+    /// - 行は名前でなく、各タブの今の場所から `child_location_of` で組んだ位置のキーで引く
+    ///   （`apply_cached_sizes` と同じ組み方。`pinned://` / `tag://` / `search://` の一覧には
+    ///   別の場所の同名フォルダーが並ぶ）。
+    /// - 外すのは stale な上書きだけ（`discard_cached_sizes`）なので、その場で測った値は消えない。
+    /// - 外したタブは世代を進め（飛行中の背景ソートは外す前のキーで並べている）、並びが変わった
+    ///   アクティブタブのペインは解決層を seed し直す（[`apply_to_size_column`](Self::apply_to_size_column)
+    ///   と同じ後始末、#1426）。
+    pub fn discard_cached_rows(state: &mut WindowState, keys: &[String]) {
+        let mut reseed: Vec<usize> = Vec::new();
+        for (pane_index, pane) in state.ui.pane_manager.panes.iter_mut().enumerate() {
+            let active = pane.active_tab_index();
+            for (tab_index, tab) in pane.tabs.iter_mut().enumerate() {
+                let listing = tab.navigator.get_current_path().clone();
+                let Some(lv) = tab.list_view.as_ref() else {
+                    continue;
+                };
+                let mut ids: Vec<usize> = Vec::new();
+                lv.for_each_item(&mut |_index, stable_id, item| {
+                    if !item.file_type.is_dir() || item.file_type == FileType::ParentDir {
+                        return;
+                    }
+                    let Some(location) = crate::application::navigator::child_location_of(
+                        &listing, &item.name, &item.path,
+                    ) else {
+                        return;
+                    };
+                    if keys.contains(&location_match_key(&location.to_canonical_url())) {
+                        ids.push(stable_id);
+                    }
+                });
+                if ids.is_empty() {
+                    continue;
+                }
+                let reordered = lv.discard_cached_sizes(&ids);
+                tab.bump_sort_generation();
+                if reordered && tab_index == active && !reseed.contains(&pane_index) {
+                    reseed.push(pane_index);
+                }
+            }
+        }
+        for pane_index in reseed {
             super::RolesController::seed_roles_updater_for_pane(state, pane_index);
         }
     }
@@ -1093,14 +1094,8 @@ mod tests {
         (state, handles, cache, hits)
     }
 
-    fn checked(state: &WindowState, stale: Vec<CachedSizeHit>) -> FolderSizeCheckResult {
-        let tab = state.ui.pane_manager.panes[0].active_tab();
-        FolderSizeCheckResult {
-            pane_index: 0,
-            view_id: tab.view_id,
-            listing: tab.navigator.get_current_path().clone(),
-            stale,
-        }
+    fn checked(_state: &WindowState, stale: Vec<CachedSizeHit>) -> FolderSizeCheckResult {
+        FolderSizeCheckResult { stale }
     }
 
     /// 復元で当たった行は、ローカルなら実パスと引いた記録を持って返る（背景確認の入力）。
@@ -1186,28 +1181,47 @@ mod tests {
         );
     }
 
-    /// 投入元のタブが別の場所へ移っていたら、キャッシュだけ無効化してビューには触らない。
+    /// 同じ記録を `≈` で出している**別のタブ**の表示も外す（PR#2332 レビュー P2）。親の監視には
+    /// この変化が届かないので、確認を出したタブだけ外すと、他のタブには再列挙まで古い値が残る。
     #[test]
-    fn checked_result_for_a_moved_view_only_invalidates_the_cache() {
-        let (mut state, handles, cache, hits) = listed_with_cached_sub();
-        let mut result = checked(&state, hits);
-        result.listing =
-            crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from(r"C:\elsewhere"));
-
-        FolderSizeController::handle_stale_checked(&mut state, result);
-
-        assert!(
-            cache.is_empty(),
-            "stat の結果は事実なのでキャッシュは消すべき"
+    fn checked_result_clears_other_tabs_showing_the_same_entry() {
+        let (mut state, first, _cache, hits) = listed_with_cached_sub();
+        // 同じ場所を開いた 2 枚目のタブを確定させる（1 枚目は隠れたタブになる）。
+        let path = state.ui.pane_manager.panes[0].get_current_path().clone();
+        let second_tab = state.ui.pane_manager.panes[0].add_tab(path);
+        state.ui.pane_manager.panes[0].set_active_tab_index(second_tab);
+        let second = seed_list_with_viewport_observing_measurement(
+            &mut state,
+            vec![dir_item_modified("sub", 500), file_item("a.txt", 10)],
+            10,
         );
         assert!(
-            handles
+            second
                 .cached_cells
                 .lock()
                 .unwrap()
                 .contains_key(&(0, columns::SIZE)),
-            "別の場所の一覧には触らない"
+            "前提: 2 枚目も `≈` で復元している"
         );
+        let result = checked(&state, hits);
+
+        FolderSizeController::handle_stale_checked(&mut state, result);
+
+        for (label, handles) in [("隠れた 1 枚目", &first), ("アクティブな 2 枚目", &second)]
+        {
+            assert!(
+                !handles
+                    .cached_cells
+                    .lock()
+                    .unwrap()
+                    .contains_key(&(0, columns::SIZE)),
+                "{label}の `≈` も外れるべき"
+            );
+            assert!(
+                handles.measured.lock().unwrap().is_empty(),
+                "{label}の比較キーも外れるべき"
+            );
+        }
     }
 
     /// 確認中に測り直されて新しい記録になっていたら、キャッシュもビューも触らない。
