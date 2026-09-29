@@ -337,6 +337,10 @@ impl DialogHelper {
     /// 非モーダルダイアログを `WM_DESTROY` で解放した後に呼び、`GWLP_USERDATA` に
     /// 解放済みポインタが残らないようにする。後続の `WM_NCDESTROY` は 0 を読んで
     /// null チェックで弾かれるため、解放済みメモリに触れない。
+    ///
+    /// 状態を借用中のハンドラーの中で窓が壊れた場合は、解放はそのフレームの末尾
+    /// （`handler::finish_destroy`）で `WM_NCDESTROY` の後に起こり、ここは空振りする
+    /// （窓がもう無いので、読む者も残っていない）。
     pub fn clear_state_ptr(window: HWND) {
         use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, SetWindowLongPtrW};
         unsafe {

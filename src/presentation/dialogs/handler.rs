@@ -39,8 +39,9 @@ pub trait DialogHandler: Sized {
     /// 窓が壊れたときに 1 回だけ呼ばれる。どの閉じ方（OK / Enter / Esc / × / 外からの
     /// `DestroyWindow`）でも届くので、窓と寿命を共にする資源の後始末はここへ書いてよい。
     ///
-    /// **`window` は既に壊れていることがある。** `on_command` / `on_close` の中から
-    /// [`DialogHelper::restore_parent_and_close`] で閉じると、同期で届く `WM_DESTROY` は状態を
+    /// **`window` は既に壊れていることがある。** 状態を借用しているハンドラー（`on_command` /
+    /// `on_close` / `on_message` / `on_dpi_changed`）の中から
+    /// [`DialogHelper::restore_parent_and_close`] などで閉じると、同期で届く `WM_DESTROY` は状態を
     /// 借用できないため、`dialog_wnd_proc` がその借用を返す直前に代わりに呼ぶ。そのときは
     /// 子コントロールも窓も破棄済みで、`GetDlgItem` や `KillTimer` は失敗する（どちらも
     /// 破棄と一緒に片付いているので、失敗して構わない書き方にすること）。
@@ -61,6 +62,9 @@ pub trait DialogHandler: Sized {
     /// in `GWLP_USERDATA` will be re-acquired (`Rc::from_raw`) and dropped
     /// automatically during `WM_DESTROY`, then `GWLP_USERDATA` is cleared to 0
     /// so the following `WM_NCDESTROY` cannot touch the freed state.
+    /// When the window is destroyed from inside a handler that holds the state
+    /// borrow (`on_command` / `on_close` / ...), the same reclaim happens instead
+    /// at the end of that handler's frame (`finish_destroy`), after `WM_NCDESTROY`.
     fn is_modal(&self) -> bool {
         true
     }
@@ -617,8 +621,10 @@ mod tests {
 
         let alive = unsafe { IsWindow(Some(window)) }.as_bool();
         let strong = ownership.strong_count();
-        if modal && strong > 0 {
-            // SAFETY: モーダルの規約どおり、呼び出し側であるここの持ち分が残っている。
+        if modal {
+            // SAFETY: モーダルの規約どおり、呼び出し側であるここの持ち分が残っている
+            // （窓が回収していたら `strong == 0` で各テストの表明が落ちる。ここで条件を付けて
+            // 戻しを飛ばすと、その退行を覆い隠す）。
             unsafe {
                 let _ = Rc::from_raw(state_ptr);
             }
@@ -640,8 +646,12 @@ mod tests {
     /// （DPI 変更で作り直したフォント、上書き確認のアイコン、ジョブ一覧のタイマー）が漏れていた。
     #[test]
     fn closing_from_on_command_runs_on_destroy_once() {
-        let (destroyed, alive, _) = close_with(true, send_ok);
+        let (destroyed, alive, strong) = close_with(true, send_ok);
         assert!(!alive, "前提: on_command の中で窓が壊れている");
+        assert_eq!(
+            strong, 1,
+            "モーダルの持ち分を窓が回収した（show() の Rc::from_raw が二重解放になる）"
+        );
         assert_eq!(
             destroyed, 1,
             "on_command の中から閉じたのに on_destroy が 1 回走っていない（0 なら後始末が漏れる、2 なら二重解放）"
@@ -652,7 +662,7 @@ mod tests {
     #[test]
     fn closing_from_default_on_close_runs_on_destroy_once() {
         use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
-        let (destroyed, alive, _) = close_with(true, |window| unsafe {
+        let (destroyed, alive, strong) = close_with(true, |window| unsafe {
             let _ = SendMessageW(window, WM_CLOSE, None, None);
         });
         assert!(!alive);
@@ -660,17 +670,19 @@ mod tests {
             destroyed, 1,
             "既定の on_close で閉じたのに on_destroy が 1 回走っていない"
         );
+        assert_eq!(strong, 1, "モーダルの持ち分を窓が回収した");
     }
 
     /// 借用の外から壊す従来の経路は `WM_DESTROY` の腕が受ける。肩代わりの経路と重ならず、
     /// 1 回のままであること。
     #[test]
     fn destroying_from_outside_runs_on_destroy_once() {
-        let (destroyed, alive, _) = close_with(true, |window| unsafe {
+        let (destroyed, alive, strong) = close_with(true, |window| unsafe {
             let _ = DestroyWindow(window);
         });
         assert!(!alive);
         assert_eq!(destroyed, 1);
+        assert_eq!(strong, 1, "モーダルの持ち分を窓が回収した");
     }
 
     /// **非モーダルを `on_command` の中から閉じると、窓の持ち分が回収されること。**
