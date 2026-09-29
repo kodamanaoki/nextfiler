@@ -6,6 +6,46 @@ use windows::Win32::Graphics::Gdi::SetTextColor;
 
 const WM_DPICHANGED: u32 = 0x02E0;
 
+thread_local! {
+    /// 状態の借用中に届いた `WM_CLOSE` の保留（窓ハンドル単位、#2335）。
+    ///
+    /// 借用に失敗した `WM_CLOSE` を `DefWindowProcW` へ落とすと、既定処理の `DestroyWindow` で
+    /// `on_close` の判断（進捗ダイアログの「× では壊さない」#2037 など）を迂回して窓が壊れる。
+    /// そこで印だけ立て、借用を持っているフレームが末尾で `on_close` に判断させる。
+    /// 自分への再投函にしないのは、入れ子のループ（`MessageBoxW` など）が即座に取り出して
+    /// 借用失敗→再投函を繰り返し、ループの間じゅう空回りするため。
+    static PENDING_CLOSE: std::cell::RefCell<std::collections::HashSet<isize>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+fn set_pending_close(window: HWND) {
+    PENDING_CLOSE.with(|p| p.borrow_mut().insert(window.0 as isize));
+}
+
+/// 保留を取り下げ、立っていたかを返す。
+fn take_pending_close(window: HWND) -> bool {
+    PENDING_CLOSE.with(|p| p.borrow_mut().remove(&(window.0 as isize)))
+}
+
+/// 借用中に届いて保留された `WM_CLOSE` を、借用を持っているフレームが戻る直前に処理する
+/// （#2335）。
+///
+/// 通常の `WM_CLOSE` と同じく `on_message` を先に通し、`None` なら `on_close` へ回す——
+/// `on_close` だけを呼ぶと、`on_message` で `WM_CLOSE` を拾うダイアログの判断が保留の経路でだけ
+/// 迂回される。処理の中（入れ子のループ）で再び届くこともあるので、空になるまで回す。
+/// 窓が壊れていれば `WM_NCDESTROY` で保留は取り下げ済みなので、壊れた窓へは呼ばない。
+fn drain_pending_close<T: DialogHandler>(state: &mut T, window: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, WM_CLOSE};
+    while unsafe { IsWindow(Some(window)) }.as_bool() && take_pending_close(window) {
+        if state
+            .on_message(window, WM_CLOSE, WPARAM(0), LPARAM(0))
+            .is_none()
+        {
+            state.on_close(window);
+        }
+    }
+}
+
 /// `WM_COMMAND` の `wParam` を (コントロール id, 通知コード) へ割る。
 ///
 /// メニュー/アクセラレーターからの `WM_COMMAND` では通知コードがそれぞれ 0 / 1 になり、
@@ -32,6 +72,13 @@ pub trait DialogHandler: Sized {
     fn on_command(&mut self, _window: HWND, _id: i32, _code: u32) -> LRESULT {
         LRESULT(0)
     }
+    /// `WM_CLOSE`（× / Alt+F4）を処理する。既定は窓を閉じる。
+    ///
+    /// 他のハンドラーが状態を借用している最中（入れ子のメッセージループの中など）に届いた
+    /// `WM_CLOSE` は、その場では呼ばれず、借用しているハンドラーから戻った直後に呼ばれる。
+    /// **1 回の借用の間に何通届いても、まとめて 1 回**になる（その呼び出しの中で改めて届いた
+    /// 分は、もう 1 回）。その時点で窓が既に壊れていれば呼ばれない。`on_message` が
+    /// `WM_CLOSE` に `Some` を返すなら、保留の分もそちらが受ける（#2335）。
     fn on_close(&mut self, _window: HWND) -> LRESULT {
         DialogHelper::restore_parent_and_close(_window);
         LRESULT(0)
@@ -204,6 +251,13 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
             if res.0 != -1 {
                 drop(state);
                 dialog_theme::apply_to_dialog(window);
+                // `on_create` の入れ子のループの中で届いた `WM_CLOSE` の保留（#2335）。作成途中の
+                // 窓を `on_close` で壊させず、作成が済んでから通常の `WM_CLOSE` として届くよう
+                // 投函し直す（入れ子のループはもう終わっているので、再投函の空回りは起きない）。
+                if take_pending_close(window) {
+                    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+                    let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                }
             }
             return res;
         }
@@ -252,6 +306,9 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
     // 状態は `WM_DESTROY` で片付け済み（非モーダルなら解放済み）なので、ハンドラーへは渡さない。
     if message == WM_NCDESTROY {
         dialog_theme::release(window);
+        // 壊れた窓の保留は判断する相手がいない。残すと、同じハンドル値を再利用した別の窓へ
+        // 持ち越される。
+        take_pending_close(window);
         return unsafe { DefWindowProcW(window, message, wparam, lparam) };
     }
 
@@ -346,6 +403,8 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
             None
         };
 
+        drain_pending_close(&mut *state, window);
+
         // 借用を持ったまま窓が壊された（`on_command` / `on_close` の中から
         // `restore_parent_and_close` を呼ぶ、いつもの閉じ方）。同期で届いた `WM_DESTROY` は
         // 上の `try_borrow_mut` に失敗して `DefWindowProcW` へ落ちているので、`on_destroy` も
@@ -359,6 +418,12 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
         if let Some(res) = res {
             return res;
         }
+    } else if message == WM_CLOSE && !state_ptr.is_null() {
+        // 他のフレームが状態を借用中。`DefWindowProcW` の既定処理は `DestroyWindow` で、
+        // `on_close` の判断を迂回して窓を壊すので落とさない。借用しているフレームが戻る
+        // ときに `on_close` へ回す（#2335）。
+        set_pending_close(window);
+        return LRESULT(0);
     }
 
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
@@ -786,6 +851,316 @@ mod tests {
         assert_eq!(
             seen, 0,
             "on_message へ WM_DESTROY / WM_NCDESTROY が渡っている"
+        );
+    }
+
+    /// 状態を借用中のハンドラーの中で自分へ `WM_CLOSE` を受け、`on_close` の回数を数える
+    /// ハンドラー（#2335）。入れ子のループの中で `WM_CLOSE` が届く形を、同期の送信で作る。
+    struct CloseWhileBorrowedHandler {
+        opts: CloseWhileBorrowedOpts,
+        close_calls: Rc<std::cell::Cell<u32>>,
+        /// `on_message` が `WM_CLOSE` を受けた回数。
+        close_messages_seen: Rc<std::cell::Cell<u32>>,
+        destroyed: Rc<std::cell::Cell<u32>>,
+        /// `on_command` の中で `WM_CLOSE` を受けた直後に、窓がまだ生きていたか。
+        alive_after_close: Rc<std::cell::Cell<bool>>,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct CloseWhileBorrowedOpts {
+        /// `on_close` で窓を壊さない（進捗ダイアログの × と同じ判断、#2037）。
+        keep_open_on_close: bool,
+        /// `WM_CLOSE` を受けた後、`on_command` 自身が窓を閉じる。
+        close_in_command: bool,
+        /// `on_command` の中で送る `WM_CLOSE` の通数（0 は 1 通として扱う）。
+        sends_in_command: u32,
+        /// 1 回目の `on_close` の中で、もう 1 通 `WM_CLOSE` を受ける。
+        resend_in_first_on_close: bool,
+        /// `on_message` が `WM_CLOSE` に `Some` を返して横取りする。
+        intercept_in_on_message: bool,
+        /// `on_command` でなく `on_create` の中で `WM_CLOSE` を受ける。
+        send_in_create: bool,
+    }
+
+    fn send_close(window: HWND) {
+        use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
+        unsafe {
+            let _ = SendMessageW(window, WM_CLOSE, None, None);
+        }
+    }
+
+    impl DialogHandler for CloseWhileBorrowedHandler {
+        fn on_create(&mut self, window: HWND) -> LRESULT {
+            if self.opts.send_in_create {
+                send_close(window);
+            }
+            LRESULT(0)
+        }
+        fn on_command(&mut self, window: HWND, _id: i32, _code: u32) -> LRESULT {
+            use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+            for _ in 0..self.opts.sends_in_command.max(1) {
+                send_close(window);
+            }
+            // 修正前はここで窓が壊れており、戻ったハンドラーは存在しない窓に対して続きを
+            // 処理していた。表明はテスト本体で行う（窓プロシージャ越しの panic は abort になる）。
+            self.alive_after_close
+                .set(unsafe { IsWindow(Some(window)) }.as_bool());
+            if self.opts.close_in_command {
+                DialogHelper::restore_parent_and_close(window);
+            }
+            LRESULT(0)
+        }
+        fn on_close(&mut self, window: HWND) -> LRESULT {
+            self.close_calls.set(self.close_calls.get() + 1);
+            if self.opts.resend_in_first_on_close && self.close_calls.get() == 1 {
+                send_close(window);
+            }
+            if !self.opts.keep_open_on_close {
+                DialogHelper::restore_parent_and_close(window);
+            }
+            LRESULT(0)
+        }
+        fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+            self.destroyed.set(self.destroyed.get() + 1);
+            LRESULT(0)
+        }
+        fn on_message(
+            &mut self,
+            _window: HWND,
+            message: u32,
+            _wparam: WPARAM,
+            _lparam: LPARAM,
+        ) -> Option<LRESULT> {
+            use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
+            if message != WM_CLOSE {
+                return None;
+            }
+            self.close_messages_seen
+                .set(self.close_messages_seen.get() + 1);
+            self.opts.intercept_in_on_message.then_some(LRESULT(0))
+        }
+    }
+
+    /// [`close_while_borrowed`] の観測値。
+    struct CloseWhileBorrowed {
+        close_calls: u32,
+        close_messages_seen: u32,
+        destroyed: u32,
+        /// `on_command` の中で `WM_CLOSE` を受けた直後に窓が生きていたか。
+        alive_during_command: bool,
+        /// 駆動が済んだ後に窓が生きているか。
+        alive: bool,
+        /// 保留の印が残っているか。
+        pending: bool,
+    }
+
+    /// 検証用の窓を建てて駆動し、観測値を返す。`send_in_create` なら作成後にこのスレッドの
+    /// キューを汲み尽くし、そうでなければ `on_command` を 1 回送る。窓が生きていれば最後に
+    /// 外から壊す。
+    fn close_while_borrowed(opts: CloseWhileBorrowedOpts) -> CloseWhileBorrowed {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, IsWindow, MSG, PM_REMOVE, PeekMessageW,
+        };
+
+        let close_calls = Rc::new(std::cell::Cell::new(0));
+        let close_messages_seen = Rc::new(std::cell::Cell::new(0));
+        let destroyed = Rc::new(std::cell::Cell::new(0));
+        let alive_after_close = Rc::new(std::cell::Cell::new(false));
+        let state = Rc::new(RefCell::new(CloseWhileBorrowedHandler {
+            opts,
+            close_calls: close_calls.clone(),
+            close_messages_seen: close_messages_seen.clone(),
+            destroyed: destroyed.clone(),
+            alive_after_close: alive_after_close.clone(),
+        }));
+        let state_ptr = Rc::into_raw(state);
+        let window = DialogHelper::register_and_create_window(WindowCreateParams {
+            parent: HWND::default(),
+            class_name: w!("NextFilerCloseWhileBorrowedTest"),
+            title: "",
+            width: 100,
+            height: 100,
+            style: WS_POPUP,
+            ex_style: WINDOW_EX_STYLE::default(),
+            wnd_proc: dialog_wnd_proc::<CloseWhileBorrowedHandler>,
+            state_ptr: state_ptr as *mut _,
+            dpi: 96,
+        })
+        .expect("検証用ウィンドウを作れない");
+
+        if opts.send_in_create {
+            // 作成が済んだ時点では、保留の分はまだ `on_close` へ回っていないこと。
+            alive_after_close.set(close_calls.get() == 0);
+            let mut msg = MSG::default();
+            while unsafe { PeekMessageW(&mut msg, Some(window), 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&msg) };
+            }
+        } else {
+            send_ok(window);
+        }
+
+        let alive = unsafe { IsWindow(Some(window)) }.as_bool();
+        let pending = PENDING_CLOSE.with(|p| p.borrow().contains(&(window.0 as isize)));
+        // 片付けの `destroy_from_outside` も `on_destroy` を数えるので、その前に読む。
+        let observed = CloseWhileBorrowed {
+            close_calls: close_calls.get(),
+            close_messages_seen: close_messages_seen.get(),
+            destroyed: destroyed.get(),
+            alive_during_command: alive_after_close.get(),
+            alive,
+            pending,
+        };
+        if alive {
+            destroy_from_outside(window);
+        }
+        // SAFETY: 既定の `is_modal` は true なので、呼び出し側であるここの持ち分が残っている。
+        unsafe {
+            let _ = Rc::from_raw(state_ptr);
+        }
+        observed
+    }
+
+    /// **借用中に届いた `WM_CLOSE` は、窓を壊さず `on_close` に判断させること（#2335）。**
+    ///
+    /// 以前は借用に失敗して `DefWindowProcW` へ落ち、既定処理の `DestroyWindow` で窓が
+    /// 壊れていた——`on_close` で「× では壊さない」と決めたダイアログでも。
+    #[test]
+    fn close_while_borrowed_defers_to_on_close() {
+        let r = close_while_borrowed(CloseWhileBorrowedOpts {
+            keep_open_on_close: true,
+            ..Default::default()
+        });
+        assert!(
+            r.alive_during_command,
+            "借用中に届いた WM_CLOSE で、on_command の最中に窓が壊れた"
+        );
+        assert!(
+            r.alive,
+            "on_close は窓を壊さないと決めたのに、借用中の WM_CLOSE で窓が壊れた"
+        );
+        assert_eq!(
+            r.close_calls, 1,
+            "借用中に届いた WM_CLOSE が、借用が解けた後に on_close へ回っていない"
+        );
+        assert_eq!(r.destroyed, 0);
+        assert!(!r.pending, "on_close へ回した後も保留が残っている");
+    }
+
+    /// 既定どおり窓を閉じる `on_close` なら、借用が解けた時点で閉じ、後始末は 1 回だけ走る。
+    #[test]
+    fn close_while_borrowed_with_closing_on_close_destroys_once() {
+        let r = close_while_borrowed(CloseWhileBorrowedOpts::default());
+        assert!(
+            r.alive_during_command,
+            "借用中に届いた WM_CLOSE で、on_command の最中に窓が壊れた"
+        );
+        assert!(!r.alive, "on_close が閉じると決めたのに窓が残っている");
+        assert_eq!(r.close_calls, 1);
+        assert_eq!(
+            r.destroyed, 1,
+            "保留の on_close で閉じたのに on_destroy が 1 回走っていない"
+        );
+        assert!(!r.pending);
+    }
+
+    /// 借用しているハンドラー自身が窓を閉じたなら、保留は捨てる。壊れた窓へ `on_close` を
+    /// 呼ばず、同じハンドル値を再利用した別の窓へ保留を持ち越さない。
+    #[test]
+    fn pending_close_is_dropped_when_the_borrowing_handler_destroys_the_window() {
+        let r = close_while_borrowed(CloseWhileBorrowedOpts {
+            keep_open_on_close: true,
+            close_in_command: true,
+            ..Default::default()
+        });
+        assert!(r.alive_during_command);
+        assert!(!r.alive, "前提: on_command の中で窓が壊れている");
+        assert_eq!(r.close_calls, 0, "壊れた窓に対して保留の on_close を呼んだ");
+        assert_eq!(r.destroyed, 1);
+        assert!(
+            !r.pending,
+            "壊れた窓の保留が残っている（ハンドル値の再利用で持ち越される）"
+        );
+    }
+
+    /// 1 回の借用の間に何通届いても `on_close` はまとめて 1 回（`on_close` の doc の約束）。
+    #[test]
+    fn several_closes_during_one_borrow_reach_on_close_once() {
+        let r = close_while_borrowed(CloseWhileBorrowedOpts {
+            keep_open_on_close: true,
+            sends_in_command: 3,
+            ..Default::default()
+        });
+        assert!(r.alive);
+        assert_eq!(
+            r.close_calls, 1,
+            "1 回の借用の間に届いた WM_CLOSE が 1 回にまとまっていない"
+        );
+        assert!(!r.pending);
+    }
+
+    /// 保留の `on_close` の中で改めて届いた分は、もう 1 回回す（取りこぼさない）。
+    #[test]
+    fn a_close_arriving_during_the_deferred_on_close_is_handled_too() {
+        let r = close_while_borrowed(CloseWhileBorrowedOpts {
+            keep_open_on_close: true,
+            resend_in_first_on_close: true,
+            ..Default::default()
+        });
+        assert!(r.alive);
+        assert_eq!(
+            r.close_calls, 2,
+            "保留の on_close の最中に届いた WM_CLOSE が取りこぼされた"
+        );
+        assert!(
+            !r.pending,
+            "保留の on_close の最中に届いた分の保留が残っている"
+        );
+    }
+
+    /// **`on_message` が `WM_CLOSE` を横取りするダイアログでは、保留の分もそちらが受けること。**
+    ///
+    /// 保留の経路で `on_close` だけを呼ぶと、通常の `WM_CLOSE` では効く `on_message` の判断が
+    /// 借用中に届いた分だけで迂回される（#2335 と同じ形の迂回）。
+    #[test]
+    fn a_deferred_close_goes_through_on_message_first() {
+        let r = close_while_borrowed(CloseWhileBorrowedOpts {
+            intercept_in_on_message: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            r.close_messages_seen, 1,
+            "保留の WM_CLOSE が on_message を通っていない"
+        );
+        assert_eq!(
+            r.close_calls, 0,
+            "on_message が横取りした WM_CLOSE が、保留の経路でだけ on_close へ回った"
+        );
+        assert!(r.alive);
+        assert!(!r.pending);
+    }
+
+    /// `on_create` の中で届いた `WM_CLOSE` は、作成途中の窓では `on_close` へ回さず、作成が
+    /// 済んでから通常の `WM_CLOSE` として 1 回届くこと（次に借用できた無関係のメッセージの
+    /// ついでに回ると、`on_close` が予期しない時点で走る）。
+    #[test]
+    fn a_close_during_on_create_is_handled_after_creation() {
+        let r = close_while_borrowed(CloseWhileBorrowedOpts {
+            keep_open_on_close: true,
+            send_in_create: true,
+            ..Default::default()
+        });
+        assert!(
+            r.alive_during_command,
+            "作成の途中（on_create の借用中）で on_close が呼ばれた"
+        );
+        assert_eq!(
+            r.close_calls, 1,
+            "on_create の中で届いた WM_CLOSE が、作成後に on_close へ届いていない"
+        );
+        assert!(r.alive);
+        assert!(
+            !r.pending,
+            "on_create の中で届いた WM_CLOSE の保留が残っている"
         );
     }
 }
