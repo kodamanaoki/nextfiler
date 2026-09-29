@@ -319,6 +319,16 @@ pub unsafe fn handle(
                     FolderSizeController::handle_update(unsafe { &mut *state_ptr }, payload);
                 }
             }
+            AppMessage::FolderSizeCacheChecked(result) => {
+                if !state_ptr.is_null() {
+                    FolderSizeController::handle_stale_checked(unsafe { &mut *state_ptr }, result);
+                }
+            }
+            AppMessage::FolderSizeCacheDiscarded(keys) => {
+                if !state_ptr.is_null() {
+                    FolderSizeController::discard_cached_rows(unsafe { &mut *state_ptr }, &keys);
+                }
+            }
             // 子フォルダー 1 階層の列挙結果。宛先はジョブが運ぶ `target` が決める（#825 で
             // パンくずのフライアウトがツリー展開と同じジョブ・レーン・通知経路に相乗りした）。
             AppMessage::TreeExpandComplete(completion) => {

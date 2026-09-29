@@ -27,7 +27,13 @@
 //!    **ローカルの NTFS ではほぼ効かない**（#1415 の実機検証で実測）: 子フォルダーの中へ
 //!    書き込んでも、親を列挙したとき（`FindFirstFileW`）に載る子の更新日時は古いままで、
 //!    フォルダーを直接 stat したときだけ新しい値が返る。一覧の値どうしを比べるこの照合は、
-//!    一覧の値そのものが動く FS でしか働かない。害は無いので残している。
+//!    一覧の値そのものが動く FS でしか働かない。害は無いので残している。**保存する mtime は
+//!    ローカル（`Physical`）では一覧の値ではなく、`FolderSizeJob` が計算前に直接 stat した
+//!    値**（#2327。[`crate::application::folder_size::FolderSizeTarget::modified`]）。
+//!    **ローカルで実際に陳腐化を見抜くのは背景の直接 stat**（#2327、呼び出し側
+//!    `FolderSizeController::begin_stale_check`）: 当たった行だけを UI スレッドの外で直接 stat し、
+//!    記録と食い違えば [`FolderSizeCache::invalidate_if_unchanged`] で消して表示の `≈` も外す。
+//!    分かるのはフォルダーの直下の変化まで（孫以下の変化はフォルダー自身の mtime を動かさない）。
 //! 2. **監視による無効化**（[`FolderSizeCache::invalidate_with_ancestors`] /
 //!    [`FolderSizeCache::invalidate_subtree`]）。表示中のフォルダーの監視が変更を見たら、
 //!    そのフォルダーと祖先・変わった子（配下ごと）を無効化する。監視は非再帰なので、
@@ -202,20 +208,38 @@ impl FolderSizeCache {
 
     /// `path` 自身と、その全祖先のエントリを削除する。配下の変更が祖先の合計にも効くため。
     pub fn invalidate_with_ancestors(&self, path: &VirtualPath) {
-        let mut removed_any = false;
-        let mut current = Some(path.clone());
         let mut map = self.lock();
-        while let Some(p) = current {
-            let key = location_match_key(&p.to_canonical_url());
-            if map.remove(&key).is_some() {
-                removed_any = true;
-            }
-            current = p.parent();
-        }
+        let removed_any = remove_with_ancestors(&mut map, path);
         drop(map);
         if removed_any {
             self.dirty.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// 背景 stat（#2327）で陳腐化を見つけたときに使う。`url` のエントリが存在し、その
+    /// `modified` と `measured_at` が `checked`（確認のために引いた記録）と**両方**一致する
+    /// ときだけ、そのエントリと祖先を削除して `true` を返す。一致しない（確認中に別のジョブが
+    /// 測り直して新しい記録に置き換わっていた）・存在しないなら何もせず `false`——確認後に
+    /// 測り直された新しい記録を、古い確認結果で消してしまわないための条件付き削除。
+    pub fn invalidate_if_unchanged(&self, url: &str, checked: &FolderSizeCacheEntry) -> bool {
+        let key = location_match_key(url);
+        let mut map = self.lock();
+        let still_unchanged = match map.get(&key) {
+            Some(entry) => {
+                entry.modified == checked.modified && entry.measured_at == checked.measured_at
+            }
+            None => false,
+        };
+        if !still_unchanged {
+            return false;
+        }
+        let path = VirtualPath::from_string(url);
+        let removed_any = remove_with_ancestors(&mut map, &path);
+        drop(map);
+        if removed_any {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+        true
     }
 
     /// `path` 自身とその配下すべてのエントリを削除する（祖先は触らない。祖先の無効化は
@@ -249,6 +273,25 @@ impl FolderSizeCache {
     }
 }
 
+/// `path` 自身と、その全祖先のエントリを `map` から削除する。1 件でも消したら `true`。
+/// [`FolderSizeCache::invalidate_with_ancestors`] と
+/// [`FolderSizeCache::invalidate_if_unchanged`] が共有する。
+fn remove_with_ancestors(
+    map: &mut HashMap<String, FolderSizeCacheEntry>,
+    path: &VirtualPath,
+) -> bool {
+    let mut removed_any = false;
+    let mut current = Some(path.clone());
+    while let Some(p) = current {
+        let key = location_match_key(&p.to_canonical_url());
+        if map.remove(&key).is_some() {
+            removed_any = true;
+        }
+        current = p.parent();
+    }
+    removed_any
+}
+
 /// `measured_at` が最も新しい `limit` 件だけを残す。同じ時刻どうしはキーの順で決める
 /// （`HashMap` の反復順に任せると、どれが残るかが実行ごとに変わる）。
 fn evict_to(map: &mut HashMap<String, FolderSizeCacheEntry>, limit: usize) {
@@ -267,7 +310,9 @@ fn evict_to(map: &mut HashMap<String, FolderSizeCacheEntry>, limit: usize) {
     }
 }
 
-fn to_unix_secs(t: SystemTime) -> u64 {
+/// 記録（`measured_at` / `modified`）と同じ秒への丸め。背景確認（#2327）の比較も同じ丸めで行う
+/// （片方だけ変えると `lookup` の照合と食い違う）。
+pub(crate) fn to_unix_secs(t: SystemTime) -> u64 {
     t.duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
@@ -542,6 +587,70 @@ mod tests {
         assert!(
             !cache.take_dirty(),
             "何も削除しなければ dirty は立たないはず"
+        );
+    }
+
+    /// `invalidate_if_unchanged` は、確認した記録が今もそのままなら消し、祖先も一緒に消す。
+    /// 無関係な場所は残る。
+    #[test]
+    fn invalidate_if_unchanged_removes_the_entry_and_ancestors() {
+        let cache = FolderSizeCache::new();
+        let parent = vpath(r"C:\P");
+        let child = vpath(r"C:\P\A");
+        let other = vpath(r"C:\Q");
+        for p in [&parent, &child, &other] {
+            cache.record(
+                &p.to_canonical_url(),
+                totals(1),
+                Some(secs(500)),
+                secs(1000),
+            );
+        }
+        cache.take_dirty();
+
+        let child_url = child.to_canonical_url();
+        let checked = cache
+            .lookup(&child_url, Some(secs(500)))
+            .expect("記録を引けるはず");
+
+        assert!(cache.invalidate_if_unchanged(&child_url, &checked));
+        assert!(cache.take_dirty(), "無効化で dirty が立つはず");
+
+        assert!(cache.lookup(&child_url, None).is_none(), "子は消えるはず");
+        assert!(
+            cache.lookup(&parent.to_canonical_url(), None).is_none(),
+            "親（祖先）も消えるはず"
+        );
+        assert!(
+            cache.lookup(&other.to_canonical_url(), None).is_some(),
+            "無関係な場所は残るはず"
+        );
+    }
+
+    /// 確認した後に測り直されて新しい記録に置き換わっていたら、消さず `false` を返す。
+    #[test]
+    fn invalidate_if_unchanged_keeps_a_rerecorded_entry() {
+        let cache = FolderSizeCache::new();
+        let url = vpath(r"C:\Work").to_canonical_url();
+        cache.record(&url, totals(100), Some(secs(500)), secs(1000));
+
+        let checked = cache
+            .lookup(&url, Some(secs(500)))
+            .expect("記録を引けるはず");
+
+        // 確認後に別のジョブが測り直し、新しい measured_at で記録し直した。
+        cache.record(&url, totals(200), Some(secs(500)), secs(2000));
+        cache.take_dirty();
+
+        assert!(!cache.invalidate_if_unchanged(&url, &checked));
+        assert!(
+            !cache.take_dirty(),
+            "何も削除しなければ dirty は立たないはず"
+        );
+        assert_eq!(
+            cache.lookup(&url, Some(secs(500))).map(|e| e.bytes),
+            Some(200),
+            "測り直された新しい記録が残るはず"
         );
     }
 

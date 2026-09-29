@@ -626,6 +626,35 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
     }
 }
 
+/// フォルダーを**直接** stat した最終更新日時（#2327）。
+///
+/// **一覧（`FindFirstFileW` / `NtQueryDirectoryFile`）や [`get_item`] が返す値とは食い違う**
+/// ことがローカル NTFS で実測されている: 子フォルダー B の直下へファイルを追加しても、親を
+/// 列挙したときに載る B の更新日時は**無期限に古いまま**（60 秒待っても動かない）。
+/// `get_item`（`FindFirstFileW` 一本）も一覧と同じ古い値を返す。`GetFileAttributesExW` で
+/// **B 自身を直接 stat する**（`.NET Directory.GetLastWriteTimeUtc` と同じ経路）か、B の中身を
+/// 一度列挙すると、その時点で一覧側の値も追いつく。追いついても、親の非再帰監視
+/// （`ReadDirectoryChangesW`）には通知が出ない。
+///
+/// **UI スレッドから呼ばない。** `GetFileAttributesExW` も他の Win32 メタデータ API と同じく
+/// 到達不能な NAS で数十秒ブロックしうる（#1198。`Path::exists()` の実測）。呼び出しは
+/// 背景スレッド（`FolderSizeJob`・キャッシュの陳腐化確認）からに限る。
+pub fn direct_modified(path: &Path) -> Option<std::time::SystemTime> {
+    use windows::Win32::Storage::FileSystem::{GetFileAttributesExW, GetFileExInfoStandard};
+
+    let path_wide = win32_path::existing_item_wide(path);
+    let mut data = windows::Win32::Storage::FileSystem::WIN32_FILE_ATTRIBUTE_DATA::default();
+    unsafe {
+        GetFileAttributesExW(
+            PCWSTR(path_wide.as_ptr()),
+            GetFileExInfoStandard,
+            &mut data as *mut _ as *mut core::ffi::c_void,
+        )
+        .ok()?;
+    }
+    filetime_to_system_time(data.ftLastWriteTime)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

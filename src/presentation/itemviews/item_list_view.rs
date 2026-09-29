@@ -4505,6 +4505,108 @@ mod tests {
         );
     }
 
+    /// 背景 stat（#2327）で陳腐化が分かった行だけ、キャッシュ由来（stale）の上書きと比較キーを
+    /// 外す。その場で測った（fresh）行には触らない。
+    #[test]
+    fn discard_cached_sizes_keeps_a_fresh_measurement() {
+        use crate::application::item_model::FileItemModel;
+        use crate::domain::{FileItem, FileType};
+        use std::path::PathBuf;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+
+        let model = FileItemModel::new(vec![
+            FileItem::new(
+                "adir".to_string(),
+                PathBuf::from(r"C:\adir"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+            FileItem::new(
+                "bdir".to_string(),
+                PathBuf::from(r"C:\bdir"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+        ]);
+        let stale_id = model.source_id_of("adir").expect("adir があるはず");
+        let fresh_id = model.source_id_of("bdir").expect("bdir があるはず");
+        view.set_model(Box::new(model));
+        view.set_sort(SortRole::Size, false);
+
+        // adir はキャッシュ由来（薄い表示）、bdir はその場で測った値。両方に比較キーを載せる。
+        view.apply_cached_cell_text(stale_id, columns::SIZE, "≈900".to_string());
+        view.apply_measured_sizes(&[(stale_id, 900)]);
+        view.apply_resolved_cell_text(fresh_id, columns::SIZE, "300".to_string());
+        view.apply_measured_sizes(&[(fresh_id, 300)]);
+
+        // 比較キーが効いて bdir（300）が adir（900）より前へ来ている。
+        assert_eq!(
+            view.stable_id(0),
+            Some(fresh_id),
+            "計算値どおり bdir が先に来ているはず"
+        );
+        assert_eq!(view.stable_id(1), Some(stale_id));
+
+        view.discard_cached_sizes(&[stale_id, fresh_id]);
+
+        let overrides = |view: &ItemListView, id: usize| {
+            unsafe { state_mut(view.handle) }
+                .and_then(|s| s.cell_overrides.get(&(id, columns::SIZE)).cloned())
+        };
+        let stale_override = overrides(&view, stale_id);
+        let fresh_override = overrides(&view, fresh_id);
+        // 比較キーを外すと adir は再び 0 バイト扱いに戻り、bdir（300）より前へ来る。
+        let first = view.stable_id(0);
+        let second = view.stable_id(1);
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+
+        assert_eq!(stale_override, None, "キャッシュ由来の上書きは外れるはず");
+        assert_eq!(
+            fresh_override,
+            Some(CellOverride {
+                text: "300".to_string(),
+                stale: false,
+            }),
+            "その場で測った上書きは残るはず"
+        );
+        assert_eq!(
+            first,
+            Some(stale_id),
+            "比較キーが外れた adir が 0 バイト扱いで先頭へ戻るはず"
+        );
+        assert_eq!(second, Some(fresh_id));
+    }
+
     /// 走査を本体だけに絞る目印。テスト自身が探している綴りを含むので、ここから後ろは見ない。
     /// 連結して組むのは、この定数の値そのものが本体側の目印と一致してしまうのを避けるため。
     const TEST_MOD: &str = concat!("mod", " tests {");

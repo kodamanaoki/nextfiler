@@ -58,6 +58,15 @@ pub enum AppMessage {
     /// 完了だけでなく途中経過も同じバリアントで届く（`phase` で区別する）。in-flight の
     /// `JobId` と一致しないものは古い要求の残りなので捨てる。
     FolderSizeUpdate(FolderSizeUpdate),
+    /// フォルダーサイズキャッシュ（#1415）の陳腐化確認（#2327）で、直接 stat した mtime が記録と
+    /// 食い違った行。stat は SMB で数十秒ブロックしうるので背景で取り、ここで UI へ戻す。
+    /// 投入元のタブが移動していてもキャッシュの無効化は行う（表示だけ照合で絞る）。
+    FolderSizeCacheChecked(
+        crate::presentation::windows::window_state::folder_size_controller::FolderSizeCheckResult,
+    ),
+    /// 別の窓の陳腐化確認（#2327）が無効化した位置のキー（`location_match_key`）。この窓で同じ
+    /// 記録を `≈` で出している行の表示と比較キーを外す（キャッシュはプロセス内で共有）。
+    FolderSizeCacheDiscarded(Vec<String>),
     TreeExpandComplete(TreeExpansionCompletion),
     VirtualMoveDelete(VirtualMoveDeletePayload),
 

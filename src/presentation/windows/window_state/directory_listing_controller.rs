@@ -909,6 +909,8 @@ impl DirectoryListingController {
         // #1415: フォルダーサイズの永続キャッシュ。set_model 直後に復元へ使うため、
         // pane を可変借用する前に Arc を clone しておく（config_repo と同じ理由）。
         let folder_size_cache = state.services.folder_size_cache.clone();
+        // #2327: 復元で当たった行。一覧を確定し終えたあとで背景の陳腐化確認へ渡す。
+        let mut cached_size_hits = Vec::new();
         // モデルの差し替えとカーソルの復帰は**即時フィルターの再適用を挟んで**前後に分かれる
         // （#1407）。カーソルの復帰位置は「フィルター後の表示順」で決めなければならない——
         // ヒントの `index` はフィルター後の表示から採っているので、未フィルターのモデルへ当てると
@@ -969,7 +971,7 @@ impl DirectoryListingController {
                 // `seed_roles_updater_for_pane`（後段）より前——並べ替えが起きても、その後の
                 // ロール解決の再 seed が今の並びを見て投入される。
                 if let Some(cache) = folder_size_cache.as_ref() {
-                    super::FolderSizeController::apply_cached_sizes(
+                    cached_size_hits = super::FolderSizeController::apply_cached_sizes(
                         lv.as_ref(),
                         &current_path,
                         cache,
@@ -1078,6 +1080,23 @@ impl DirectoryListingController {
         // （ソートや絞り込みのようにモデルを組み直すだけの経路では走らせない——フォルダーの
         // 中身が変わっていないのに `git` を起こす理由が無い）。
         super::OverlayController::refresh_for_pane(state, pane_index);
+
+        // #2327: `≈` で復元した行が今も正しいかを背景の直接 stat で確かめる（当たりが無ければ
+        // 前の確認を止めるだけ）。
+        if let Some(tab_index) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|p| p.active_tab_index())
+        {
+            super::FolderSizeController::begin_stale_check(
+                state,
+                pane_index,
+                tab_index,
+                cached_size_hits,
+            );
+        }
 
         // 一覧が入れ替わったのでプレビューを新しい一覧の対象へ合わせ直す（#1569）。選択の移動で
         // 飛ぶ `ILVN_COMMAND_TARGET_CHANGED` は表示 index の差分でしか飛ばず、`IDM_NAV_UP` の
@@ -2004,6 +2023,8 @@ impl DirectoryListingController {
             // #1415: 永続キャッシュ。隠れたタブでも set_model 直後に復元しておく（アクティブ側と
             // 同じ理由）。
             let folder_size_cache = state.services.folder_size_cache.clone();
+            // #2327: 隠れたタブでも背景の陳腐化確認を起こす（アクティブ側と同じ）。
+            let mut cached_size_hits = Vec::new();
             let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
             if let Some(lv) = &tab.list_view {
                 // 検索結果（`search://`）なら「場所」列（#653）を有効化する。commit_navigation 済みで
@@ -2021,7 +2042,7 @@ impl DirectoryListingController {
                 lv.set_model(model);
                 // #1415: 永続キャッシュに載っている値をフォルダー行へ復元する（stale 表示）。
                 if let Some(cache) = folder_size_cache.as_ref() {
-                    super::FolderSizeController::apply_cached_sizes(
+                    cached_size_hits = super::FolderSizeController::apply_cached_sizes(
                         lv.as_ref(),
                         &current_path,
                         cache,
@@ -2051,6 +2072,12 @@ impl DirectoryListingController {
                 // セクション見出しの一覧（クラウド #656 / タグ #1318）は SVG を行アイコンへ。
                 DirectoryListingController::apply_section_listing_icons(tab, &tag_state);
             }
+            super::FolderSizeController::begin_stale_check(
+                state,
+                pane_idx,
+                tab_idx,
+                cached_size_hits,
+            );
             return;
         }
 

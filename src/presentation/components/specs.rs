@@ -428,6 +428,14 @@ pub trait ListViewOperation {
     fn apply_measured_sizes(&self, _sizes: &[(usize, u64)]) -> bool {
         false
     }
+    /// 背景 stat（#2327）で陳腐化が分かった行について、サイズ列の**キャッシュ由来（stale）の
+    /// 上書きだけ**を外し、比較キー（`apply_measured_sizes` が載せた計算値）も一緒に外す。
+    /// その場で測った上書き（stale でない）や、上書きの無い行には触らない。`source_ids` は
+    /// `(安定 ID)`。現在のソートがサイズ列で並べ替えが起きたら `true`（選択・スクロールは
+    /// 保持する）。既定 `false`（＝並べ替えなし）。フラットモデル以外では no-op。
+    fn discard_cached_sizes(&self, _source_ids: &[usize]) -> bool {
+        false
+    }
     /// 背景ソート（#540 Phase 2b 経路B）用に、現在のキー・表示順のスナップショットを取り出す。
     /// フラットモデルのみ `Some`。既定 `None`（背景ソート非対応＝同期にフォールバック）。
     fn sort_snapshot(&self) -> Option<crate::application::item_model::SortSnapshot> {
