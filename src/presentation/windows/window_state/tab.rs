@@ -145,6 +145,13 @@ pub struct Tab {
     /// [`DirectoryListingController::handle_list_dir_complete`]:
     ///     crate::presentation::windows::window_state::DirectoryListingController::handle_list_dir_complete
     pub pending_drive_fallback: Option<PendingDriveFallback>,
+    /// このタブで走っているフォルダーサイズキャッシュの陳腐化確認（#2327）の取り消し印。
+    ///
+    /// 確認は列挙が確定するたびに起こすので、同じタブの次の確認を起こすときに前の分を止める
+    /// （遅い NAS で待つだけのスレッドを積み上げない）。
+    /// [`FolderSizeController::begin_stale_check`](crate::presentation::windows::window_state::FolderSizeController::begin_stale_check)
+    /// が差し替える。
+    pub folder_size_check_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// [`Tab::pending_drive_fallback`] の内容（#1350）。
@@ -416,6 +423,7 @@ impl Tab {
             held_filter: None,
             attrs: TabAttributes::default(),
             pending_drive_fallback: None,
+            folder_size_check_cancel: None,
         }
     }
 

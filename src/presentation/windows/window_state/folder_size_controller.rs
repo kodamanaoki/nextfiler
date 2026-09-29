@@ -20,7 +20,7 @@
 
 use super::WindowState;
 use crate::application::folder_size::{FolderSizeEntry, FolderSizeTarget, FolderSizeTotals};
-use crate::application::folder_size_cache::FolderSizeCache;
+use crate::application::folder_size_cache::{FolderSizeCache, FolderSizeCacheEntry};
 use crate::application::item_model::format_with_commas;
 use crate::application::job_manager::{FolderSizePhase, FolderSizeUpdate, JobId};
 use crate::application::roles_updater::ViewId;
@@ -31,6 +31,7 @@ use crate::presentation::components::specs::ListViewOperation;
 use crate::presentation::components::toast_notification::ToastOptions;
 use crate::presentation::itemviews::columns;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// 進行中／直前のフォルダーサイズ計算（#39）。
@@ -54,6 +55,63 @@ pub struct FolderSizeState {
     /// `Some` なら [`FolderSizeController::apply_to_size_column`] はサイズ列へ書かない
     /// （理由は同メソッドのドキュメント）。
     pub mask: Option<String>,
+}
+
+/// 永続キャッシュ（#1415）に当たって `≈` で復元した 1 行。背景確認（#2327）の単位。
+#[derive(Clone, Debug)]
+pub(crate) struct CachedSizeHit {
+    /// 行の名前。結果を受けたとき、今の一覧から行を引き直すのに使う（安定 ID は再列挙で変わる）。
+    pub name: String,
+    /// キャッシュのキー（正規 URL）。
+    pub url: String,
+    /// `Physical` の位置なら実パス。それ以外は背景確認の対象外。
+    pub physical: Option<std::path::PathBuf>,
+    /// 引いた時点の記録。無効化を「この記録が今も現役なら」に絞るのに使う。
+    pub entry: FolderSizeCacheEntry,
+}
+
+/// 背景確認（#2327）の結果。`AppMessage::FolderSizeCacheChecked` のペイロード。
+pub struct FolderSizeCheckResult {
+    pub pane_index: usize,
+    /// 投入元のタブ。隠れたタブも含めてこれで引き直す。
+    pub view_id: ViewId,
+    /// 投入時にそのタブが表示していた場所。移動済みならビューには触らない。
+    pub listing: VirtualPath,
+    /// 直接 stat した mtime が記録と食い違った行。
+    pub(crate) stale: Vec<CachedSizeHit>,
+}
+
+/// `hits` を 1 件ずつ `stat` し、記録（秒単位）と食い違ったものを返す。**背景スレッドで呼ぶ**
+/// （テストからは `stat` を差し替えて同期に呼ぶ）。
+///
+/// stat できなかった（消えた・読めない）行は陳腐化と断定しない——消えたなら監視か次の列挙が
+/// 行ごと片付ける。記録に mtime が無い行・実パスが無い行も飛ばす。`cancel` が立ったら
+/// そこまでの分を返す。
+fn stale_hits(
+    hits: Vec<CachedSizeHit>,
+    cancel: &AtomicBool,
+    stat: impl Fn(&std::path::Path) -> Option<std::time::SystemTime>,
+) -> Vec<CachedSizeHit> {
+    let mut stale = Vec::new();
+    for hit in hits {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let (Some(path), Some(saved)) = (hit.physical.as_deref(), hit.entry.modified) else {
+            continue;
+        };
+        let Some(now) = stat(path) else {
+            continue;
+        };
+        let now_secs = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if now_secs != saved {
+            stale.push(hit);
+        }
+    }
+    stale
 }
 
 pub struct FolderSizeController;
@@ -329,37 +387,53 @@ impl FolderSizeController {
     /// 描画は薄い色になる（`ItemListView` の描画側）。
     ///
     /// 比較キー（並べ替え）へは実測と同じ [`ListViewOperation::apply_measured_sizes`] で載せる
-    /// ——キャッシュ由来でも並べ替えには使える値だから。戻り値はその結果（並べ替えが起きたか）。
+    /// ——キャッシュ由来でも並べ替えには使える値だから（呼び出し側は set_model 直後で、解決層の
+    /// seed はこの後に走るので、並びが変わっても後始末は要らない）。
     ///
     /// mtime 照合に食い違うフォルダーは `cache.lookup` がエントリごと削除して `None` を返すので、
     /// ここでは黙って飛ばす（測り直しは呼び出し側の明示操作でしか起きない）。
+    ///
+    /// 当たった行を返す。一覧の mtime は NTFS では中身の変化に
+    /// 追随しないので、呼び出し側はこれを [`begin_stale_check`](Self::begin_stale_check) へ渡して
+    /// 背景で直接 stat し直す（#2327）。
     pub(crate) fn apply_cached_sizes(
         lv: &dyn ListViewOperation,
         current: &VirtualPath,
         cache: &FolderSizeCache,
-    ) -> bool {
+    ) -> Vec<CachedSizeHit> {
         if cache.is_empty() {
-            return false;
+            return Vec::new();
         }
         // 走査中はビューへ書かない（`for_each_item` はビューの状態を借りたままコールバックを
         // 回すので、中で書くと状態への可変参照が 2 本生きる）。集めてから書く
         // （`apply_to_size_column` と同じ形）。
         let mut updates: Vec<(usize, u64)> = Vec::new();
+        let mut hits: Vec<CachedSizeHit> = Vec::new();
         lv.for_each_item(&mut |_index, stable_id, item| {
             if item.file_type == FileType::ParentDir || !item.file_type.is_dir() {
                 return;
             }
-            let Some(url) =
-                crate::application::navigator::canonical_url_of(current, &item.name, &item.path)
+            let Some(location) =
+                crate::application::navigator::child_location_of(current, &item.name, &item.path)
             else {
                 return;
             };
-            if let Some(hit) = cache.lookup(&url, item.last_modified) {
-                updates.push((stable_id, hit.bytes));
+            let url = location.to_canonical_url();
+            if let Some(entry) = cache.lookup(&url, item.last_modified) {
+                updates.push((stable_id, entry.bytes));
+                hits.push(CachedSizeHit {
+                    name: item.name.clone(),
+                    physical: match location {
+                        VirtualPath::Physical(path) => Some(path),
+                        _ => None,
+                    },
+                    url,
+                    entry,
+                });
             }
         });
         if updates.is_empty() {
-            return false;
+            return Vec::new();
         }
         for &(stable_id, bytes) in &updates {
             lv.apply_cached_cell_text(
@@ -368,7 +442,148 @@ impl FolderSizeController {
                 format!("≈{}", format_with_commas(bytes)),
             );
         }
-        lv.apply_measured_sizes(&updates)
+        lv.apply_measured_sizes(&updates);
+        hits
+    }
+
+    /// キャッシュに当たった行（[`apply_cached_sizes`](Self::apply_cached_sizes) の戻り値）を、
+    /// **背景スレッドで直接 stat して**陳腐化を確かめ始める（#2327）。
+    ///
+    /// ローカル NTFS では、子フォルダーの直下が変わっても親の一覧に載る子の更新日時は
+    /// 誰かがそのフォルダーを直接開くまで古いままで（実測）、`cache.lookup` の照合では
+    /// 見抜けない。記録時の値（`FolderSizeJob` が直接 stat した値）と今の直接 stat を比べる。
+    ///
+    /// - 対象は `Physical` の位置（ローカル・UNC・マップドライブ。検索結果の行も含む）で、
+    ///   記録に mtime があるものだけ。クラウドは一覧の値が API 由来で `lookup` の照合で足り、
+    ///   書庫は変わらない。
+    /// - **UI スレッドで stat しない**（SMB で数十秒ブロックしうる、#1198）。結果は
+    ///   `AppMessage::FolderSizeCacheChecked` で [`handle_stale_checked`](Self::handle_stale_checked)
+    ///   へ戻る。
+    /// - 同じタブの前の確認は止める（[`Tab::folder_size_check_cancel`]）。新しい列挙が確定した
+    ///   時点で前の一覧の確認は用済みで、遅い NAS で待つだけのスレッドを積み上げないため。
+    /// - 直下の変化しか分からない（孫以下の変化はフォルダー自身の mtime を動かさない）。そこは
+    ///   従来どおり `≈` の表示（計算時点の値）で示す。
+    ///
+    /// [`Tab::folder_size_check_cancel`]: super::tab::Tab::folder_size_check_cancel
+    pub(crate) fn begin_stale_check(
+        state: &mut WindowState,
+        pane_index: usize,
+        tab_index: usize,
+        hits: Vec<CachedSizeHit>,
+    ) {
+        let hwnd_raw = state.ui.main_window.map_or(0, |h| h.0 as isize);
+        let Some(tab) = state
+            .ui
+            .pane_manager
+            .panes
+            .get_mut(pane_index)
+            .and_then(|p| p.tabs.get_mut(tab_index))
+        else {
+            return;
+        };
+        if let Some(previous) = tab.folder_size_check_cancel.take() {
+            previous.store(true, Ordering::Relaxed);
+        }
+        let hits: Vec<CachedSizeHit> = hits
+            .into_iter()
+            .filter(|hit| hit.physical.is_some() && hit.entry.modified.is_some())
+            .collect();
+        if hits.is_empty() || hwnd_raw == 0 {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        tab.folder_size_check_cancel = Some(cancel.clone());
+        let view_id = tab.view_id;
+        let listing = tab.navigator.get_current_path().clone();
+
+        let spawned = std::thread::Builder::new()
+            .name("nf-folder-size-check".to_string())
+            .spawn(move || {
+                let stale = stale_hits(
+                    hits,
+                    &cancel,
+                    crate::infrastructure::local_filesystem::query::direct_modified,
+                );
+                if stale.is_empty() {
+                    return;
+                }
+                use crate::presentation::windows::main_window::app_message::{
+                    AppMessage, post_app_message,
+                };
+                // 取り消されていても、見つけた分は投函する。キャッシュの無効化は表示と無関係な
+                // 事実で、ビューへの反映は受信側が今の表示と照合して決める。
+                post_app_message(
+                    windows::Win32::Foundation::HWND(hwnd_raw as *mut _),
+                    AppMessage::FolderSizeCacheChecked(FolderSizeCheckResult {
+                        pane_index,
+                        view_id,
+                        listing,
+                        stale,
+                    }),
+                );
+            });
+        // `thread::spawn` は生成失敗で panic する（UI スレッドからの経路）。確認は次の列挙に委ねる。
+        if let Err(e) = spawned {
+            log::warn!("Failed to spawn folder size cache check: {e}");
+        }
+    }
+
+    /// 背景確認（#2327）の結果を受ける。
+    ///
+    /// 1. **キャッシュは表示と無関係に**無効化する（stat の結果は事実なので）。ただし
+    ///    [`FolderSizeCache::invalidate_if_unchanged`] で、確認に使った記録が今も現役のときだけ
+    ///    ——確認中に測り直された新しい記録は消さない。
+    /// 2. 投入元のタブ（`view_id`。隠れたタブも探す）が今も同じ場所を表示していれば、1 で
+    ///    消せた行だけ `≈` 表示と比較キーを外す。記録が現役だった以上、その行の `≈` はその記録
+    ///    （かそれより古いもの）由来で、外して正しい。1 で消せなかった行（測り直された・監視が
+    ///    先に消した）は触らない。`sort_generation` では照合しない——列挙直後の監視差分
+    ///    （`apply_fs_events`）が無関係な行の変化でも世代を進めるので、結果のほとんどを捨てることになる。
+    /// 3. 外したら世代を進め、並びが変わったアクティブタブは解決層を seed し直す
+    ///    （[`apply_to_size_column`](Self::apply_to_size_column) と同じ後始末、#1426）。
+    pub fn handle_stale_checked(state: &mut WindowState, result: FolderSizeCheckResult) {
+        let Some(cache) = state.services.folder_size_cache.clone() else {
+            return;
+        };
+        let invalidated: Vec<&str> = result
+            .stale
+            .iter()
+            .filter(|hit| cache.invalidate_if_unchanged(&hit.url, &hit.entry))
+            .map(|hit| hit.name.as_str())
+            .collect();
+        if invalidated.is_empty() {
+            return;
+        }
+
+        let pane_index = result.pane_index;
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+        let active_tab = pane.active_tab_index();
+        let Some(tab_index) = pane.tabs.iter().position(|t| t.view_id == result.view_id) else {
+            return;
+        };
+        let tab = &mut pane.tabs[tab_index];
+        if tab.navigator.get_current_path() != &result.listing {
+            return;
+        }
+        let Some(lv) = tab.list_view.as_ref() else {
+            return;
+        };
+        let mut ids: Vec<usize> = Vec::new();
+        lv.for_each_item(&mut |_index, stable_id, item| {
+            if invalidated.contains(&item.name.as_str()) {
+                ids.push(stable_id);
+            }
+        });
+        if ids.is_empty() {
+            return;
+        }
+        let reordered = lv.discard_cached_sizes(&ids);
+        // 飛行中の背景ソートは外す前のキーで並べているので、世代を進めて捨てさせる。
+        tab.bump_sort_generation();
+        if reordered && tab_index == active_tab {
+            super::RolesController::seed_roles_updater_for_pane(state, pane_index);
+        }
     }
 
     fn toast_warn(state: &mut WindowState, message: String) {
@@ -387,7 +602,7 @@ mod tests {
     use crate::presentation::windows::window_state::pane_test_support::{
         MeasurementHandles, create_test_state, seed_list_with_viewport_observing_measurement,
     };
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn dir_item(name: &str) -> FileItem {
         FileItem::new(
@@ -810,6 +1025,211 @@ mod tests {
                 .map(String::as_str),
             Some("≈777"),
             "隠れたタブの確定でもキャッシュが適用されるべき"
+        );
+    }
+
+    // ─── 背景 stat による陳腐化確認（#2327） ────────────────────────────────
+
+    /// `create_test_state` の表示フォルダー（`C:\`）で mtime 付きのフォルダー行。
+    fn dir_item_modified(name: &str, modified: u64) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!(r"C:\{name}")),
+            FileType::Directory,
+            0,
+            Some(secs(modified)),
+            0,
+        )
+    }
+
+    /// `sub`（記録 mtime 500）をキャッシュに載せて一覧を確定し、復元で当たった行を返す。
+    fn listed_with_cached_sub() -> (
+        WindowState,
+        MeasurementHandles,
+        Arc<FolderSizeCache>,
+        Vec<CachedSizeHit>,
+    ) {
+        let sub = dir_item_modified("sub", 500);
+        let cache = Arc::new(FolderSizeCache::new());
+        cache.record(
+            &listing_key(&sub),
+            totals(12_345),
+            Some(secs(500)),
+            secs(1_000),
+        );
+        let (state, handles) = list_with_cache(vec![sub, file_item("a.txt", 10)], cache.clone());
+        let current = state.ui.pane_manager.panes[0].get_current_path().clone();
+        let hits = FolderSizeController::apply_cached_sizes(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .list_view
+                .as_deref()
+                .unwrap(),
+            &current,
+            &cache,
+        );
+        (state, handles, cache, hits)
+    }
+
+    fn checked(state: &WindowState, stale: Vec<CachedSizeHit>) -> FolderSizeCheckResult {
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        FolderSizeCheckResult {
+            pane_index: 0,
+            view_id: tab.view_id,
+            listing: tab.navigator.get_current_path().clone(),
+            stale,
+        }
+    }
+
+    /// 復元で当たった行は、ローカルなら実パスと引いた記録を持って返る（背景確認の入力）。
+    #[test]
+    fn cached_hits_carry_the_physical_path_and_the_entry() {
+        let (_state, _handles, _cache, hits) = listed_with_cached_sub();
+
+        assert_eq!(hits.len(), 1, "フォルダー行 1 件だけが当たるはず");
+        assert_eq!(hits[0].name, "sub");
+        assert_eq!(hits[0].physical.as_deref(), Some(Path::new(r"C:\sub")));
+        assert_eq!(hits[0].entry.modified, Some(500));
+    }
+
+    /// 直接 stat の値が記録と秒単位で食い違う行だけが陳腐化。同じ秒・stat 失敗・記録に mtime が
+    /// 無い・実パスが無い行は陳腐化と断定しない。
+    #[test]
+    fn stale_hits_detects_only_changed_mtimes() {
+        let (_state, _handles, _cache, hits) = listed_with_cached_sub();
+        let base = hits[0].clone();
+        let with = |name: &str, physical: Option<&str>, modified: Option<u64>| {
+            let mut hit = base.clone();
+            hit.name = name.to_string();
+            hit.physical = physical.map(PathBuf::from);
+            hit.entry.modified = modified;
+            hit
+        };
+        let input = vec![
+            with("changed", Some(r"C:\changed"), Some(500)),
+            with("same_second", Some(r"C:\same_second"), Some(500)),
+            with("vanished", Some(r"C:\vanished"), Some(500)),
+            with("no_mtime", Some(r"C:\changed"), None),
+            with("no_path", None, Some(500)),
+        ];
+        let stat = |path: &Path| match path.to_str() {
+            Some(r"C:\changed") => Some(secs(600)),
+            Some(r"C:\same_second") => Some(secs(500) + std::time::Duration::from_millis(900)),
+            _ => None,
+        };
+
+        let stale = stale_hits(input, &AtomicBool::new(false), stat);
+
+        let names: Vec<&str> = stale.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, vec!["changed"]);
+    }
+
+    /// 取り消されたら以降の行は stat しない。
+    #[test]
+    fn stale_hits_stops_when_cancelled() {
+        let (_state, _handles, _cache, hits) = listed_with_cached_sub();
+        let cancel = AtomicBool::new(true);
+        let stale = stale_hits(hits, &cancel, |_| {
+            panic!("取り消し後に stat してはならない")
+        });
+        assert!(stale.is_empty());
+    }
+
+    /// 陳腐化が分かった行は `≈` 表示と比較キーが外れ、キャッシュからも消える。
+    #[test]
+    fn checked_result_clears_the_stale_row() {
+        let (mut state, handles, cache, hits) = listed_with_cached_sub();
+        let before = state.ui.pane_manager.panes[0].active_tab().sort_generation;
+        let result = checked(&state, hits);
+
+        FolderSizeController::handle_stale_checked(&mut state, result);
+
+        assert!(
+            !handles
+                .cached_cells
+                .lock()
+                .unwrap()
+                .contains_key(&(0, columns::SIZE)),
+            "`≈` 表示が外れるべき"
+        );
+        assert!(
+            handles.measured.lock().unwrap().is_empty(),
+            "比較キーも外れるべき"
+        );
+        assert!(cache.is_empty(), "キャッシュのエントリも消えるべき");
+        assert_ne!(
+            state.ui.pane_manager.panes[0].active_tab().sort_generation,
+            before,
+            "飛行中の背景ソートを捨てさせるため世代を進めるべき"
+        );
+    }
+
+    /// 投入元のタブが別の場所へ移っていたら、キャッシュだけ無効化してビューには触らない。
+    #[test]
+    fn checked_result_for_a_moved_view_only_invalidates_the_cache() {
+        let (mut state, handles, cache, hits) = listed_with_cached_sub();
+        let mut result = checked(&state, hits);
+        result.listing =
+            crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from(r"C:\elsewhere"));
+
+        FolderSizeController::handle_stale_checked(&mut state, result);
+
+        assert!(
+            cache.is_empty(),
+            "stat の結果は事実なのでキャッシュは消すべき"
+        );
+        assert!(
+            handles
+                .cached_cells
+                .lock()
+                .unwrap()
+                .contains_key(&(0, columns::SIZE)),
+            "別の場所の一覧には触らない"
+        );
+    }
+
+    /// 確認中に測り直されて新しい記録になっていたら、キャッシュもビューも触らない。
+    #[test]
+    fn checked_result_keeps_a_rerecorded_entry() {
+        let (mut state, handles, cache, hits) = listed_with_cached_sub();
+        let url = hits[0].url.clone();
+        cache.record(&url, totals(99), Some(secs(700)), secs(2_000));
+        let result = checked(&state, hits);
+
+        FolderSizeController::handle_stale_checked(&mut state, result);
+
+        assert_eq!(
+            cache.lookup(&url, None).map(|e| e.bytes),
+            Some(99),
+            "測り直した記録を古い確認で消してはならない"
+        );
+        assert!(
+            handles
+                .cached_cells
+                .lock()
+                .unwrap()
+                .contains_key(&(0, columns::SIZE)),
+            "現役でない記録の確認結果で表示を外さない"
+        );
+    }
+
+    /// 外して並びが変わったら解決層を seed し直す（#1426 と同じ後始末）。
+    #[test]
+    fn checked_result_reseeds_when_reordered() {
+        use crate::application::roles_updater::RoleKind;
+        use crate::presentation::windows::window_state::pane_test_support::in_flight_job;
+
+        let (mut state, handles, _cache, hits) = listed_with_cached_sub();
+        *handles.reorder.lock().unwrap() = true;
+        let before = in_flight_job(&state, 0, RoleKind::Icon);
+        let result = checked(&state, hits);
+
+        FolderSizeController::handle_stale_checked(&mut state, result);
+
+        assert_ne!(
+            in_flight_job(&state, 0, RoleKind::Icon),
+            before,
+            "表示順が変わったのに解決層が再投入されていない"
         );
     }
 

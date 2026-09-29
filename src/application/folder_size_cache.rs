@@ -30,6 +30,10 @@
 //!    一覧の値そのものが動く FS でしか働かない。害は無いので残している。**保存する mtime は
 //!    ローカル（`Physical`）では一覧の値ではなく、`FolderSizeJob` が計算前に直接 stat した
 //!    値**（#2327。[`crate::application::folder_size::FolderSizeTarget::modified`]）。
+//!    **ローカルで実際に陳腐化を見抜くのは背景の直接 stat**（#2327、呼び出し側
+//!    `FolderSizeController::begin_stale_check`）: 当たった行だけを UI スレッドの外で直接 stat し、
+//!    記録と食い違えば [`FolderSizeCache::invalidate_if_unchanged`] で消して表示の `≈` も外す。
+//!    分かるのはフォルダーの直下の変化まで（孫以下の変化はフォルダー自身の mtime を動かさない）。
 //! 2. **監視による無効化**（[`FolderSizeCache::invalidate_with_ancestors`] /
 //!    [`FolderSizeCache::invalidate_subtree`]）。表示中のフォルダーの監視が変更を見たら、
 //!    そのフォルダーと祖先・変わった子（配下ごと）を無効化する。監視は非再帰なので、

@@ -399,19 +399,33 @@ impl ListViewOperation for MockListView {
         self.measured_sizes.lock().unwrap().extend_from_slice(sizes);
         *self.measured_sizes_reorder.lock().unwrap()
     }
-    /// キャッシュ由来（stale）のサイズ列上書きの取り消し（#2327）。SIZE 列の `cached_cells`
-    /// から該当 `source_ids` を除く。実ビューと違いモックは並べ替えを持たないので、常に
-    /// `false` を返す（呼び出しの記録は `calls` で見る）。
+    /// キャッシュ由来（stale）のサイズ列上書きの取り消し（#2327）。SIZE 列の `cached_cells` に
+    /// あった `source_ids` だけを除き、比較キーの控え（`measured_sizes`）からも同じ行を除く
+    /// （実ビューが stale でない上書きに触らないのと同じく、`cell_texts` の行は対象外）。並べ替えの
+    /// 有無は [`apply_measured_sizes`](Self::apply_measured_sizes) と同じ設定で答える。
     fn discard_cached_sizes(&self, source_ids: &[usize]) -> bool {
         self.calls
             .lock()
             .unwrap()
             .push(format!("discard_cached_sizes({source_ids:?})"));
         let mut cells = self.cached_cells.lock().unwrap();
-        for &id in source_ids {
-            cells.remove(&(id, crate::presentation::itemviews::columns::SIZE));
+        let cleared: Vec<usize> = source_ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                cells
+                    .remove(&(id, crate::presentation::itemviews::columns::SIZE))
+                    .is_some()
+            })
+            .collect();
+        if cleared.is_empty() {
+            return false;
         }
-        false
+        self.measured_sizes
+            .lock()
+            .unwrap()
+            .retain(|(id, _)| !cleared.contains(id));
+        *self.measured_sizes_reorder.lock().unwrap()
     }
     fn apply_resolved_icon(&self, index: usize, icon: crate::application::item_model::IconRef) {
         self.calls.lock().unwrap().push(format!(
