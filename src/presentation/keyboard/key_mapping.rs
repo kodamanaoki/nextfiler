@@ -133,6 +133,9 @@ pub fn intercept_pass_through_key(
 /// 本関数の手前で [`intercept_pass_through_key`] を引き、完全一致の割当があればそこで横取りし、
 /// 無ければ素通しして終わる（#1575）。
 ///
+/// `scope` はフォーカス中のビュー（リスト / ツリー）。`strict_scope` の束縛（`[keybindings.list]` /
+/// `[keybindings.tree]`、#1351）だけが反対側のビューで横取りされなくなる。
+///
 /// [`binding::intercept_in_view`]: super::binding::intercept_in_view
 /// [`binding::intercept_shift_in_view`]: super::binding::intercept_shift_in_view
 /// [`binding::intercept_ctrl_in_view`]: super::binding::intercept_ctrl_in_view
@@ -144,6 +147,7 @@ pub fn should_handle_in_list_view(
     alt_pressed: bool,
     is_alpha: bool,
     is_searching: bool,
+    scope: super::binding::Scope,
 ) -> bool {
     should_handle_in_list_view_with(
         vkey,
@@ -153,6 +157,7 @@ pub fn should_handle_in_list_view(
         is_alpha,
         is_searching,
         super::binding::isearch_keys(),
+        scope,
     )
 }
 
@@ -168,22 +173,23 @@ fn should_handle_in_list_view_with(
     is_alpha: bool,
     is_searching: bool,
     keys: super::binding::IncrementalSearchKeys,
+    scope: super::binding::Scope,
 ) -> bool {
     // 束縛テーブルに修飾なしの束縛があるコマンドキー。Shift 押下時も引く（修飾フォールバックで
     // `Shift+K` が `K` へ落ちるため）。
-    if super::binding::intercept_in_view(vkey) {
+    if super::binding::intercept_in_view(vkey, scope) {
         return true;
     }
 
     // Shift 専用の束縛があるコマンドキー（#1494）。押下時に Shift が無ければ引かないので、
     // 単押しは上の判定どおりコントロール既定へ素通しする。
-    if shift_pressed && super::binding::intercept_shift_in_view(vkey) {
+    if shift_pressed && super::binding::intercept_shift_in_view(vkey, scope) {
         return true;
     }
 
     // Ctrl 束縛のあるコマンドキー（#1574）。押下時に Ctrl が無ければ引かないので、単独押下は
     // 上の判定どおりコントロール既定へ素通しする。
-    if ctrl_pressed && super::binding::intercept_ctrl_in_view(vkey) {
+    if ctrl_pressed && super::binding::intercept_ctrl_in_view(vkey, scope) {
         return true;
     }
 
@@ -226,7 +232,7 @@ pub fn should_handle_in_tree_view(
     is_alpha: bool,
     is_searching: bool,
 ) -> bool {
-    // リストビューと同じロジックを使用
+    // リストビューと同じロジックを、ツリーの scope で使用
     should_handle_in_list_view(
         vkey,
         ctrl_pressed,
@@ -234,11 +240,13 @@ pub fn should_handle_in_tree_view(
         alt_pressed,
         is_alpha,
         is_searching,
+        super::binding::Scope::Tree,
     )
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::binding::Scope;
     use super::*;
     // 束縛テーブル導出後は本体で参照しないが、テストのアサーションで使う VK。
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_HOME, VK_SPACE};
@@ -258,7 +266,13 @@ mod tests {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F5;
         assert!(!is_navigation_key(VK_F5.0));
         assert!(should_handle_in_list_view(
-            VK_F5.0, false, false, false, false, false
+            VK_F5.0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Scope::List,
         ));
         assert!(should_handle_in_tree_view(
             VK_F5.0, false, false, false, false, false
@@ -280,10 +294,22 @@ mod tests {
         // PageUp/Down はリスト/ツリーとも is_(tree_)navigation_key で素通しさせるため、
         // コマンドとして横取りしない（横取りすると handler.rs に処理が無く no-op になる）。
         assert!(!should_handle_in_list_view(
-            VK_PRIOR.0, false, false, false, false, false
+            VK_PRIOR.0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Scope::List,
         ));
         assert!(!should_handle_in_list_view(
-            VK_NEXT.0, false, false, false, false, false
+            VK_NEXT.0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Scope::List,
         ));
     }
 
@@ -302,7 +328,7 @@ mod tests {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT, VK_NEXT, VK_PRIOR};
         for vkey in [VK_PRIOR.0, VK_NEXT.0, VK_INSERT.0, VK_F4.0] {
             assert!(
-                should_handle_in_list_view(vkey, true, false, false, false, false),
+                should_handle_in_list_view(vkey, true, false, false, false, false, Scope::List),
                 "Ctrl+{vkey:#x} は横取りされるべき"
             );
         }
@@ -310,7 +336,7 @@ mod tests {
         // ハードコード併記を外したので、Ctrl 専用束縛を持つ 4 キーが揃ってこの形になった。
         for vkey in [VK_PRIOR.0, VK_NEXT.0, VK_INSERT.0, VK_F4.0] {
             assert!(
-                !should_handle_in_list_view(vkey, false, false, false, false, false),
+                !should_handle_in_list_view(vkey, false, false, false, false, false, Scope::List),
                 "単押しの {vkey:#x} は素通しすべき"
             );
         }
@@ -319,7 +345,13 @@ mod tests {
         // 既定キーになったので、未束縛の代表は `F7` に移した。
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F7;
         assert!(!should_handle_in_list_view(
-            VK_F7.0, true, false, false, false, false
+            VK_F7.0,
+            true,
+            false,
+            false,
+            false,
+            false,
+            Scope::List,
         ));
     }
 
@@ -327,27 +359,57 @@ mod tests {
     fn test_should_handle_in_list_view() {
         // Space key
         assert!(should_handle_in_list_view(
-            VK_SPACE.0, false, false, false, false, false
+            VK_SPACE.0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Scope::List,
         ));
 
         // Command key (e.g. 'K' for MakeDir)
         assert!(should_handle_in_list_view(
-            KEY_K, false, false, false, true, false
+            KEY_K,
+            false,
+            false,
+            false,
+            true,
+            false,
+            Scope::List,
         ));
 
         // Ctrl + Alpha (Start search)
         assert!(should_handle_in_list_view(
-            KEY_F, true, false, false, true, false
+            KEY_F,
+            true,
+            false,
+            false,
+            true,
+            false,
+            Scope::List,
         ));
 
         // Search mode
         assert!(should_handle_in_list_view(
-            KEY_F, false, false, false, true, true
+            KEY_F,
+            false,
+            false,
+            false,
+            true,
+            true,
+            Scope::List,
         ));
 
         // Normal alpha input (not command, not search mode)
         assert!(!should_handle_in_list_view(
-            KEY_F, false, false, false, true, false
+            KEY_F,
+            false,
+            false,
+            false,
+            true,
+            false,
+            Scope::List,
         ));
     }
 
@@ -357,13 +419,25 @@ mod tests {
         // ItemListView / ツリーの既定（末尾へ移動）へ素通しする。`Home` は
         // `select-all-toggle` の束縛が残るため横取りされたままで、先頭 / 末尾は非対称。
         assert!(!should_handle_in_list_view(
-            VK_END.0, false, false, false, false, false
+            VK_END.0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Scope::List,
         ));
         assert!(!should_handle_in_tree_view(
             VK_END.0, false, false, false, false, false
         ));
         assert!(should_handle_in_list_view(
-            VK_HOME.0, false, false, false, false, false
+            VK_HOME.0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Scope::List,
         ));
     }
 
@@ -381,7 +455,7 @@ mod tests {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT};
         for vkey in [VK_INSERT.0, VK_F4.0] {
             assert!(
-                !should_handle_in_list_view(vkey, false, false, false, false, false),
+                !should_handle_in_list_view(vkey, false, false, false, false, false, Scope::List),
                 "単独の {vkey:#x} はリストの既定へ素通しすべき"
             );
             assert!(
@@ -396,21 +470,30 @@ mod tests {
             true,
             false,
             false,
-            false
+            false,
+            Scope::List,
         ));
-        for view in [should_handle_in_list_view, should_handle_in_tree_view] {
-            assert!(
-                view(VK_F4.0, false, true, false, false, false),
-                "Shift+F4 は横取りしてターミナルのコマンドへ送るべき"
-            );
-        }
+        assert!(
+            should_handle_in_list_view(VK_F4.0, false, true, false, false, false, Scope::List),
+            "Shift+F4 は横取りしてターミナルのコマンドへ送るべき"
+        );
+        assert!(
+            should_handle_in_tree_view(VK_F4.0, false, true, false, false, false),
+            "Shift+F4 は横取りしてターミナルのコマンドへ送るべき"
+        );
     }
 
     #[test]
     fn test_should_handle_in_list_view_key_slash() {
         // '/' は即時フィルター（#642）起動キーとしてリスト/ツリーで横取りする。
         assert!(should_handle_in_list_view(
-            KEY_SLASH, false, false, false, false, false
+            KEY_SLASH,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Scope::List,
         ));
         assert!(should_handle_in_tree_view(
             KEY_SLASH, false, false, false, false, false
@@ -421,7 +504,13 @@ mod tests {
     fn test_should_handle_in_list_view_key_s() {
         // 'S' は検索モード（#649）起動キーとしてリスト/ツリーで横取りする。
         assert!(should_handle_in_list_view(
-            KEY_S, false, false, false, true, false
+            KEY_S,
+            false,
+            false,
+            false,
+            true,
+            false,
+            Scope::List,
         ));
         assert!(should_handle_in_tree_view(
             KEY_S, false, false, false, true, false
@@ -432,11 +521,23 @@ mod tests {
     fn test_should_handle_in_list_view_key_q() {
         // Q は修飾なしでも常にコマンドとして処理される
         assert!(should_handle_in_list_view(
-            KEY_Q, false, false, false, true, false
+            KEY_Q,
+            false,
+            false,
+            false,
+            true,
+            false,
+            Scope::List,
         ));
         // 検索モード中でも同様
         assert!(should_handle_in_list_view(
-            KEY_Q, false, false, false, true, true
+            KEY_Q,
+            false,
+            false,
+            false,
+            true,
+            true,
+            Scope::List,
         ));
     }
 
@@ -454,19 +555,43 @@ mod tests {
     fn test_should_handle_in_list_view_shift_only_bindings() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F4;
         assert!(should_handle_in_list_view(
-            VK_F4.0, false, true, false, false, false
+            VK_F4.0,
+            false,
+            true,
+            false,
+            false,
+            false,
+            Scope::List,
         ));
         assert!(!should_handle_in_list_view(
-            VK_F4.0, false, false, false, false, false
+            VK_F4.0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Scope::List,
         ));
         // Shift 束縛を持たない空きキーは Shift を押しても横取りしない。
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F7;
         assert!(!should_handle_in_list_view(
-            VK_F7.0, false, true, false, false, false
+            VK_F7.0,
+            false,
+            true,
+            false,
+            false,
+            false,
+            Scope::List,
         ));
         // 修飾なしの束縛は Shift 押下でも引く（`Shift+K` → `K` の修飾フォールバック）。
         assert!(should_handle_in_list_view(
-            KEY_K, false, true, false, true, false
+            KEY_K,
+            false,
+            true,
+            false,
+            true,
+            false,
+            Scope::List,
         ));
     }
 
@@ -488,11 +613,25 @@ mod tests {
         };
         // Alt 設定では Ctrl+F（未束縛の英字）はもう起動キーでないので横取りしない。
         assert!(!should_handle_in_list_view_with(
-            KEY_F, true, false, false, true, false, alt_keys
+            KEY_F,
+            true,
+            false,
+            false,
+            true,
+            false,
+            alt_keys,
+            Scope::List,
         ));
         // Alt+F はこの設定では起動キーなので横取りする。
         assert!(should_handle_in_list_view_with(
-            KEY_F, false, false, true, true, false, alt_keys
+            KEY_F,
+            false,
+            false,
+            true,
+            true,
+            false,
+            alt_keys,
+            Scope::List,
         ));
 
         let shift_keys = IncrementalSearchKeys {
@@ -505,7 +644,14 @@ mod tests {
         };
         // Shift 設定では未束縛の Shift+F を横取りする。
         assert!(should_handle_in_list_view_with(
-            KEY_F, false, true, false, true, false, shift_keys
+            KEY_F,
+            false,
+            true,
+            false,
+            true,
+            false,
+            shift_keys,
+            Scope::List,
         ));
 
         let none_keys = IncrementalSearchKeys {
@@ -514,7 +660,14 @@ mod tests {
         };
         // 割り当てなしでは Ctrl+F も横取りしない。
         assert!(!should_handle_in_list_view_with(
-            KEY_F, true, false, false, true, false, none_keys
+            KEY_F,
+            true,
+            false,
+            false,
+            true,
+            false,
+            none_keys,
+            Scope::List,
         ));
 
         // 既定（forward=Ctrl）では Ctrl+F を横取りする。
@@ -525,7 +678,8 @@ mod tests {
             false,
             true,
             false,
-            IncrementalSearchKeys::default()
+            IncrementalSearchKeys::default(),
+            Scope::List,
         ));
     }
 }

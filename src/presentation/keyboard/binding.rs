@@ -155,6 +155,13 @@ pub struct Binding {
     pub chord: Chord,
     pub scope: Scope,
     pub command: usize,
+    /// 横取り 4 レーン（`intercept_*_in_view`）が `scope` を見るか（#1351）。
+    ///
+    /// 既定表と平らな `[keybindings]` は `false`（レーンは vkey 単位で scope を見ない——ツリーで
+    /// `List` 専用の `Space` / `Home` を握り潰す現行挙動）。`[keybindings.list]` /
+    /// `[keybindings.tree]` の束縛だけが `true` で、反対側のビューでは横取りせずコントロール既定へ
+    /// 素通しする。`true` の束縛は `scope` が `Any` にならない。
+    pub strict_scope: bool,
 }
 
 const fn b(chord: Chord, scope: Scope, command: usize) -> Binding {
@@ -162,6 +169,15 @@ const fn b(chord: Chord, scope: Scope, command: usize) -> Binding {
         chord,
         scope,
         command,
+        strict_scope: false,
+    }
+}
+
+impl Binding {
+    /// 横取りレーンで、この束縛が `scope` のビューに対して有効か。`strict_scope` でなければ
+    /// 常に真（従来どおり scope を見ない）。
+    fn lane_applies(&self, scope: Scope) -> bool {
+        !self.strict_scope || self.scope == scope
     }
 }
 
@@ -815,8 +831,11 @@ fn command_for_in(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize
 ///
 /// [`GlobalKeyHandler`]: super::handlers::global::GlobalKeyHandler
 /// [`should_handle_in_list_view`]: super::key_mapping::should_handle_in_list_view
-pub fn intercept_in_view(vkey: u16) -> bool {
-    intercept_in_view_of(table(), vkey)
+///
+/// **`scope` は `strict_scope` の束縛（`[keybindings.list]` / `[keybindings.tree]`、#1351）だけが
+/// 見る**。既定表と平らな節の束縛は従来どおり scope を見ない。
+pub fn intercept_in_view(vkey: u16, scope: Scope) -> bool {
+    intercept_in_view_of(table(), vkey, scope)
 }
 
 /// [`intercept_in_view`] の本体。引く束縛表を明示的に受け取る（[`command_for_in`] と同じ理由で、
@@ -826,10 +845,14 @@ pub fn intercept_in_view(vkey: u16) -> bool {
 /// 割り当てたときに単押しの `F` まで横取り対象になり、`F` 自体は未束縛のままなので飲み込まれる
 /// （リストのタイプアヘッド・ツリーの先頭文字ジャンプが失われる）。`Shift` 段は
 /// [`intercept_shift_in_view_of`] が `Shift` 押下時にだけ引く（#1494）。
-fn intercept_in_view_of(table: &[Binding], vkey: u16) -> bool {
-    table
-        .iter()
-        .any(|b| b.chord.key == vkey && !b.chord.shift && !b.chord.ctrl && !b.chord.alt)
+fn intercept_in_view_of(table: &[Binding], vkey: u16, scope: Scope) -> bool {
+    table.iter().any(|b| {
+        b.chord.key == vkey
+            && !b.chord.shift
+            && !b.chord.ctrl
+            && !b.chord.alt
+            && b.lane_applies(scope)
+    })
 }
 
 /// このキーを **`Shift` 併用**でリスト / ツリービューから横取りすべきか（#1494）。
@@ -849,16 +872,22 @@ fn intercept_in_view_of(table: &[Binding], vkey: u16) -> bool {
 /// `Ctrl` 併用の束縛は除外する（[`intercept_ctrl_in_view`] の担当）。`Ctrl+Shift` 専用の割当が
 /// `Ctrl` 段の単独押下を巻き込む同型の穴は、あちらのレーンに残っている（既定表に該当が無いので
 /// `[keybindings]` に書いたときだけ現れる）。
-pub fn intercept_shift_in_view(vkey: u16) -> bool {
-    intercept_shift_in_view_of(table(), vkey)
+///
+/// `scope` は `strict_scope` の束縛だけが見る（[`intercept_in_view`] と同じ、#1351）。
+pub fn intercept_shift_in_view(vkey: u16, scope: Scope) -> bool {
+    intercept_shift_in_view_of(table(), vkey, scope)
 }
 
 /// [`intercept_shift_in_view`] の本体。引く束縛表を明示的に受け取る（[`intercept_in_view_of`] と
 /// 同じ理由で、グローバルな [`RESOLVED`] を触らずにマージ結果を検証できるようにするため）。
-fn intercept_shift_in_view_of(table: &[Binding], vkey: u16) -> bool {
-    table
-        .iter()
-        .any(|b| b.chord.key == vkey && b.chord.shift && !b.chord.ctrl && !b.chord.alt)
+fn intercept_shift_in_view_of(table: &[Binding], vkey: u16, scope: Scope) -> bool {
+    table.iter().any(|b| {
+        b.chord.key == vkey
+            && b.chord.shift
+            && !b.chord.ctrl
+            && !b.chord.alt
+            && b.lane_applies(scope)
+    })
 }
 
 /// このキーを **`Ctrl` 併用**でリスト / ツリービューから横取りすべきか（#1574）。
@@ -878,8 +907,10 @@ fn intercept_shift_in_view_of(table: &[Binding], vkey: u16) -> bool {
 /// この経路へ落ちてこないようにする意味もある）。
 ///
 /// [`should_handle_in_list_view`]: super::key_mapping::should_handle_in_list_view
-pub fn intercept_ctrl_in_view(vkey: u16) -> bool {
-    intercept_ctrl_in_view_of(table(), vkey)
+///
+/// `scope` は `strict_scope` の束縛だけが見る（[`intercept_in_view`] と同じ、#1351）。
+pub fn intercept_ctrl_in_view(vkey: u16, scope: Scope) -> bool {
+    intercept_ctrl_in_view_of(table(), vkey, scope)
 }
 
 /// [`intercept_ctrl_in_view`] の本体。引く束縛表を明示的に受け取る（[`intercept_in_view_of`] と
@@ -890,10 +921,10 @@ pub fn intercept_ctrl_in_view(vkey: u16) -> bool {
 /// 込まれる。ここで `Shift` まで見て絞ると、逆に修飾フォールバックが横取りの手前で切れる——
 /// `Ctrl+F6` だけを割り当てた状態で `Ctrl+Shift+F6` を押すと、[`command_for`] は `Shift` を外して
 /// `Ctrl+F6` へ落とせるのに、そこへ届く前に素通ししてしまう。
-fn intercept_ctrl_in_view_of(table: &[Binding], vkey: u16) -> bool {
+fn intercept_ctrl_in_view_of(table: &[Binding], vkey: u16, scope: Scope) -> bool {
     table
         .iter()
-        .any(|b| b.chord.key == vkey && b.chord.ctrl && !b.chord.alt)
+        .any(|b| b.chord.key == vkey && b.chord.ctrl && !b.chord.alt && b.lane_applies(scope))
 }
 
 /// Omnibar / アドレスバーに入力中でも実行してよいコマンド（#906）。
@@ -1029,14 +1060,18 @@ fn is_function_key(vkey: u16) -> bool {
 /// `Shift` / `Ctrl` / scope を見ないため、コントロール既定が本体のキーに使うと
 /// `Alt+PageUp` の割当が `Shift+Alt+PageUp` まで巻き込む。既定の履歴移動（`Alt+←` / `Alt+→`）も
 /// 素通し集合なので、いま本関数が実際に引くのは利用者が `Alt` 併用を割り当てた非素通しキーだけ。
-pub fn intercept_alt_in_view(vkey: u16) -> bool {
-    intercept_alt_in_view_of(table(), vkey)
+///
+/// `scope` は `strict_scope` の束縛だけが見る（[`intercept_in_view`] と同じ、#1351）。
+pub fn intercept_alt_in_view(vkey: u16, scope: Scope) -> bool {
+    intercept_alt_in_view_of(table(), vkey, scope)
 }
 
 /// [`intercept_alt_in_view`] の本体。引く束縛表を明示的に受け取る（[`command_for_in`] と同じ
 /// 理由で、グローバルな [`RESOLVED`] を触らずにマージ結果を検証できるようにするため）。
-fn intercept_alt_in_view_of(table: &[Binding], vkey: u16) -> bool {
-    table.iter().any(|b| b.chord.key == vkey && b.chord.alt)
+fn intercept_alt_in_view_of(table: &[Binding], vkey: u16, scope: Scope) -> bool {
+    table
+        .iter()
+        .any(|b| b.chord.key == vkey && b.chord.alt && b.lane_applies(scope))
 }
 
 /// **素通し集合のキー**（矢印 / `PageUp` / `PageDown` / `F10`）を横取りすべきか（#1575）。
@@ -1332,8 +1367,8 @@ mod tests {
     /// 整備は #1390）。
     #[test]
     fn end_falls_through_to_the_control_but_home_does_not() {
-        assert!(!intercept_in_view(VK_END.0));
-        assert!(intercept_in_view(VK_HOME.0));
+        assert!(!intercept_in_view(VK_END.0, Scope::List));
+        assert!(intercept_in_view(VK_HOME.0, Scope::List));
     }
 
     /// 履歴の戻る / 進む（#1037）。`Alt+←` / `Alt+→` はフォーカス非依存で、修飾なしの
@@ -1354,12 +1389,12 @@ mod tests {
         }
         // WM_KEYDOWN 経路の横取りには載せない（載せると素の ←/→ をコントロールから奪う）。
         // Alt 併用（WM_SYSKEYDOWN）側だけが横取り対象。
-        assert!(!intercept_in_view(VK_LEFT.0));
-        assert!(!intercept_in_view(VK_RIGHT.0));
-        assert!(intercept_alt_in_view(VK_LEFT.0));
-        assert!(intercept_alt_in_view(VK_RIGHT.0));
+        assert!(!intercept_in_view(VK_LEFT.0, Scope::List));
+        assert!(!intercept_in_view(VK_RIGHT.0, Scope::List));
+        assert!(intercept_alt_in_view(VK_LEFT.0, Scope::List));
+        assert!(intercept_alt_in_view(VK_RIGHT.0, Scope::List));
         // Alt 束縛の無いコマンドキーは Alt 経路の横取り対象にならない。
-        assert!(!intercept_alt_in_view(KEY_K));
+        assert!(!intercept_alt_in_view(KEY_K, Scope::List));
     }
 
     /// 修飾フォールバックは `Alt` を**外さない**（#1037）。外すと `Alt`+英字がメニューバーの
@@ -1398,7 +1433,7 @@ mod tests {
                 Some(menu::IDM_VIEW_REFRESH)
             );
         }
-        assert!(intercept_in_view(VK_F5.0));
+        assert!(intercept_in_view(VK_F5.0, Scope::List));
     }
 
     /// プレビュー（#795 / #1531）。`F3` はスコープに依らず同じコマンドで、対象はアクティブペインの
@@ -1411,7 +1446,7 @@ mod tests {
                 Some(menu::IDM_VIEW_PREVIEW)
             );
         }
-        assert!(intercept_in_view(VK_F3.0));
+        assert!(intercept_in_view(VK_F3.0, Scope::List));
     }
 
     /// #1531 でプレビューが `F3` へ一本化された結果、`F11` は予約でも既定束縛でもなくなった。
@@ -1432,7 +1467,7 @@ mod tests {
             }
         }
         // 未割当なので、ビューの既定へ素通しする側（横取りしない）。
-        assert!(!intercept_in_view(VK_F11.0));
+        assert!(!intercept_in_view(VK_F11.0, Scope::List));
     }
 
     /// ショートカット一覧（#906）。`F1` は Windows 共通のヘルプキーで、フォーカスに依らず
@@ -1445,7 +1480,7 @@ mod tests {
                 Some(menu::IDM_HELP_SHORTCUTS)
             );
         }
-        assert!(intercept_in_view(VK_F1.0));
+        assert!(intercept_in_view(VK_F1.0, Scope::List));
         // `Ctrl`+英字（インクリメンタルサーチ予約）に抵触しない選択であることの明示。
         assert!(!parse::is_reserved(Chord::plain(VK_F1.0)));
     }
@@ -1730,12 +1765,18 @@ mod tests {
             VK_HOME.0,
             VK_DELETE.0,
         ] {
-            assert!(intercept_in_view(key), "key {key:#x} should be intercepted");
+            assert!(
+                intercept_in_view(key, Scope::List),
+                "key {key:#x} should be intercepted"
+            );
         }
         // Ctrl 専用のタブ操作キー（単独押下）は横取りしない。既定キーを手放した `End` / `W`
         // （#1525）も同じく素通しで、コントロール既定（末尾移動 / タイプアヘッド）へ戻る。
         for key in [VK_PRIOR.0, VK_NEXT.0, VK_END.0, KEY_W] {
-            assert!(!intercept_in_view(key), "key {key:#x} must pass through");
+            assert!(
+                !intercept_in_view(key, Scope::List),
+                "key {key:#x} must pass through"
+            );
         }
     }
 
@@ -1754,11 +1795,11 @@ mod tests {
         // 既定の Ctrl 専用束縛（タブ操作）。単独押下側のレーンは false のまま。
         for key in [VK_INSERT.0, VK_F4.0, VK_PRIOR.0, VK_NEXT.0] {
             assert!(
-                intercept_ctrl_in_view(key),
+                intercept_ctrl_in_view(key, Scope::List),
                 "key {key:#x} は Ctrl レーンで横取りされるべき"
             );
             assert!(
-                !intercept_in_view(key),
+                !intercept_in_view(key, Scope::List),
                 "key {key:#x} の単独押下はコントロール既定へ素通しすべき"
             );
         }
@@ -1768,10 +1809,10 @@ mod tests {
         // 外してある（`edge_jump_bindings_resolve_in_list_and_tree` が Ctrl レーンの解決先を見る）。
         for key in [KEY_K, VK_SPACE.0, VK_DELETE.0, VK_F5.0] {
             assert!(
-                !intercept_ctrl_in_view(key),
+                !intercept_ctrl_in_view(key, Scope::List),
                 "key {key:#x} に Ctrl 束縛は無い"
             );
-            assert!(intercept_in_view(key));
+            assert!(intercept_in_view(key, Scope::List));
         }
         // 矢印は素通し集合なので、**vkey 単位のレーンの答えに関わらず**完全一致レーンだけが効く
         // （#1575）。`Alt+←/→`（履歴移動）に加えて `Ctrl+←/→`（ドライブ巡回、#1491）を持つため
@@ -1783,15 +1824,18 @@ mod tests {
                 key_mapping::is_pass_through_key(key),
                 "key {key:#x} は素通し集合であるべき（完全一致レーンの担当）"
             );
-            assert!(!intercept_in_view(key), "矢印に修飾なしの束縛は無い");
-            assert!(intercept_alt_in_view(key));
+            assert!(
+                !intercept_in_view(key, Scope::List),
+                "矢印に修飾なしの束縛は無い"
+            );
+            assert!(intercept_alt_in_view(key, Scope::List));
         }
         // 未割当キーはどのレーンにも載らない。
-        assert!(!intercept_ctrl_in_view(KEY_W));
+        assert!(!intercept_ctrl_in_view(KEY_W, Scope::List));
         // `End` は #1390 で `Ctrl+End`（末尾へのカーソルジャンプ）が付いたため、Ctrl レーンは
         // true に変わった。単押し `End` は素通しのまま（コントロール既定の末尾移動、#1525）。
-        assert!(intercept_ctrl_in_view(VK_END.0));
-        assert!(!intercept_in_view(VK_END.0));
+        assert!(intercept_ctrl_in_view(VK_END.0, Scope::List));
+        assert!(!intercept_in_view(VK_END.0, Scope::List));
     }
 
     /// ドライブ巡回（#1491）は `Ctrl+←` / `Ctrl+→` の**完全一致でだけ**横取りされる。
@@ -1855,7 +1899,7 @@ mod tests {
             );
         }
         // 横取り対象（リストの型入力へ流さない）。
-        assert!(intercept_in_view(KEY_V));
+        assert!(intercept_in_view(KEY_V, Scope::List));
     }
 
     #[test]
@@ -1894,7 +1938,7 @@ mod tests {
             );
         }
         // 横取り対象（リストの型入力へ流さない）。
-        assert!(intercept_in_view(KEY_O));
+        assert!(intercept_in_view(KEY_O, Scope::List));
     }
 
     /// 既定表の **全件** を表として引き直す（#895）。上の各テストは意味のある代表 chord を
@@ -1950,7 +1994,7 @@ mod tests {
                 );
             }
             assert!(
-                !intercept_in_view(key),
+                !intercept_in_view(key, Scope::List),
                 "key {key:#x} は横取りせずコントロール既定へ渡すべき"
             );
         }
@@ -2330,6 +2374,86 @@ mod tests {
         }
     }
 
+    /// 節（`[keybindings.list]` / `[keybindings.tree]`）を当てた実効表（#1351）。
+    fn table_with_sections(list: &[(&str, &str)], tree: &[(&str, &str)]) -> Vec<Binding> {
+        use crate::domain::config::KeybindingEntry;
+        let section = |pairs: &[(&str, &str)]| {
+            KeybindingEntry::Section(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            )
+        };
+        let mut map = std::collections::BTreeMap::new();
+        if !list.is_empty() {
+            map.insert("list".to_string(), section(list));
+        }
+        if !tree.is_empty() {
+            map.insert("tree".to_string(), section(tree));
+        }
+        merge::build_effective(&AppConfig {
+            keybindings: Some(map),
+            ..Default::default()
+        })
+        .table
+    }
+
+    /// `strict_scope` の束縛（`[keybindings.list]`）は反対側（ツリー）では横取りされない。
+    /// レーンが scope を見なくなると、ツリーで `F` の先頭文字ジャンプが飲み込まれて落ちる。
+    #[test]
+    fn strict_list_binding_is_not_intercepted_in_tree() {
+        let t = table_with_sections(&[("F", "toggle-hidden")], &[]);
+        assert!(intercept_in_view_of(&t, KEY_F, Scope::List));
+        assert!(!intercept_in_view_of(&t, KEY_F, Scope::Tree));
+        // 対照: 既定表では F は未束縛。
+        assert!(!intercept_in_view_of(BINDINGS, KEY_F, Scope::List));
+    }
+
+    /// strict でない List 束縛（既定表の `Space`）は従来どおりツリーでも横取りされる
+    /// （ツリーで `Space` / `Home` を握り潰す現行挙動の固定）。
+    #[test]
+    fn non_strict_list_binding_still_swallowed_in_tree() {
+        assert!(
+            BINDINGS
+                .iter()
+                .any(|b| b.chord == Chord::plain(VK_SPACE.0) && b.scope == Scope::List)
+        );
+        assert!(intercept_in_view_of(BINDINGS, VK_SPACE.0, Scope::Tree));
+        assert!(intercept_in_view_of(BINDINGS, VK_SPACE.0, Scope::List));
+    }
+
+    /// Shift / Ctrl / Alt の各レーンでも strict は scope を見て、strict でなければ見ない。
+    #[test]
+    fn strict_scope_applies_to_every_intercept_lane() {
+        let one = |chord: Chord, scope: Scope, strict_scope: bool| {
+            vec![Binding {
+                chord,
+                scope,
+                command: menu::IDM_DIR_NEW,
+                strict_scope,
+            }]
+        };
+        type Lane = fn(&[Binding], u16, Scope) -> bool;
+        let lanes: [(Lane, fn(u16) -> Chord); 3] = [
+            (intercept_shift_in_view_of, Chord::shift),
+            (intercept_ctrl_in_view_of, Chord::ctrl),
+            (intercept_alt_in_view_of, Chord::alt),
+        ];
+        for (lane, chord) in lanes {
+            let c = chord(KEY_F);
+            let t = one(c, Scope::List, true);
+            assert!(lane(&t, KEY_F, Scope::List));
+            assert!(!lane(&t, KEY_F, Scope::Tree));
+            let t = one(c, Scope::Tree, true);
+            assert!(lane(&t, KEY_F, Scope::Tree));
+            assert!(!lane(&t, KEY_F, Scope::List));
+            // strict でなければ従来どおり scope を見ない。
+            let t = one(c, Scope::List, false);
+            assert!(lane(&t, KEY_F, Scope::Tree));
+        }
+    }
+
     /// 空きキーの文書化（#1381）。
     ///
     /// `docs/dev/specs/operations/keyboard.md` の「既定で空いているキー」節は、既定表を変えるたびに
@@ -2597,6 +2721,7 @@ mod tests {
                             false,
                             is_alpha,
                             false,
+                            Scope::List,
                         ),
                     ),
                     (

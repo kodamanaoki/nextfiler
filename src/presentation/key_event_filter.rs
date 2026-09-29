@@ -32,9 +32,10 @@ fn intercept_alt_isearch_with(
     shift: bool,
     alt_down: bool,
     keys: binding::IncrementalSearchKeys,
+    scope: binding::Scope,
 ) -> bool {
     alt_down
-        && (binding::intercept_alt_in_view(vkey)
+        && (binding::intercept_alt_in_view(vkey, scope)
             || keys
                 .direction(binding::Chord {
                     key: vkey,
@@ -355,6 +356,7 @@ impl KeyEventFilter {
                     self.provider.get_key_state(VK_SHIFT.0 as i32) < 0,
                     alt_down,
                     binding::isearch_keys(),
+                    scope,
                 )
             };
             if intercepted {
@@ -899,13 +901,20 @@ mod tests {
             backward: None,
         };
         assert!(
-            intercept_alt_isearch_with(KEY_K, false, false, true, alt_keys),
+            intercept_alt_isearch_with(KEY_K, false, false, true, alt_keys, binding::Scope::List),
             "Alt 設定の Alt+K（alt_down）は横取りする"
         );
 
         let default_keys = IncrementalSearchKeys::default();
         assert!(
-            !intercept_alt_isearch_with(KEY_F, false, false, true, default_keys),
+            !intercept_alt_isearch_with(
+                KEY_F,
+                false,
+                false,
+                true,
+                default_keys,
+                binding::Scope::List
+            ),
             "既定設定（forward=Ctrl）の Alt+F はニーモニックを奪わない"
         );
 
@@ -918,12 +927,19 @@ mod tests {
             }),
         };
         assert!(
-            intercept_alt_isearch_with(KEY_K, false, true, true, alt_shift_keys),
+            intercept_alt_isearch_with(
+                KEY_K,
+                false,
+                true,
+                true,
+                alt_shift_keys,
+                binding::Scope::List
+            ),
             "Alt+Shift 設定の Alt+Shift+K は横取りする"
         );
 
         assert!(
-            !intercept_alt_isearch_with(KEY_K, false, false, false, alt_keys),
+            !intercept_alt_isearch_with(KEY_K, false, false, false, alt_keys, binding::Scope::List),
             "alt_down=false（単独 F10 相当）では英字でも横取りしない"
         );
     }
