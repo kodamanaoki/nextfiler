@@ -11,6 +11,7 @@
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileItem;
+use crate::domain::visibility_filter::VisibilityFilter;
 use crate::domain::watcher::FsEvent;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -61,24 +62,35 @@ pub trait LiveSearchFileSystem: Send + Sync {
     ///   を次の順で判定する:
     ///   1. `rel` の各段（親の段は `is_dir = true`、最後の段は項目自身の種別）が除外
     ///      パターン（`exclude:`）に掛かれば `Remove { path, subtree: true }` にして終える
-    ///      （配下を辿らない——`walk` が除外フォルダーへ降りないのと同じ規約）。
+    ///      （配下を辿らない——`walk` が除外フォルダーへ降りないのと同じ規約）。親の段が
+    ///      `visibility`（一覧の表示の規則）で一覧から落ちるフォルダー（隠し属性・常時非表示
+    ///      パターン）なら同じく `Remove { path, subtree: true }` にして終える（#2338）。
     ///   2. `base_fs.get_item(&path)` が `Err` なら `Remove { path, subtree: true }`
     ///      （既に消えている）。ただし [`AppError::OperationCancelled`] だけは `Err` のまま
     ///      伝播する。
     ///   3. `Ok(item)` なら、`walk` と同じ導出で所在（`relative_dir`）を組んで
     ///      `item.with_relative_dir(..)` にし、条件（`ItemFilter` 相当。名前・種類・
     ///      更新日時・タグ・内容）に一致すれば `Upsert(item)`、しなければ
-    ///      `Remove { path, subtree: false }`。
+    ///      `Remove { path, subtree: false }`。ただし `item` 自身が `visibility` で一覧から
+    ///      落ちるなら、条件を問わず `Remove { path, subtree: true }`（#2338。フォルダーに
+    ///      隠し属性が付いたとき、それまで出ていた配下もここで消える）。
     ///   4. **`Added` のときだけ**（`Modified` では降りない）、`item` が再帰可能な
     ///      フォルダー（`Directory` かつ reparse point でない）なら、配下を通常の走査
     ///      （`walk`）で辿り、見つかった項目をすべて `Upsert` として追加で積む——外から
-    ///      持ち込まれたフォルダーは配下 1 件ごとのイベントが来ないため。
+    ///      持ち込まれたフォルダーは配下 1 件ごとのイベントが来ないため。走査は
+    ///      `visibility` で落ちるフォルダーへ降りない。
+    ///
+    /// `visibility` は一覧を列挙したときと同じ規則（`None` は規則なし＝降下を絞らない）。
+    /// **隠し属性を外したフォルダーの配下は戻らない**——属性の変更は `Modified` で届き、
+    /// `Modified` ではフォルダーへ降りないため（中身の変更のたびに届くので、降りると重い）。
+    /// 次の再列挙（F5）で戻る。
     ///
     /// キャンセルは `cancel` へ伝播する（内容検索の読み取り・配下走査の双方）。
     fn rematch(
         &self,
         root: &Path,
         events: &[FsEvent],
+        visibility: Option<&VisibilityFilter>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<LiveSearchChange>, AppError>;
 }

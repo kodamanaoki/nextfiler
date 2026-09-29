@@ -43,8 +43,10 @@ use crate::domain::tag::{TagStore, TagStoreSource};
 use crate::domain::virtual_path::{
     RootError, SearchMatcher, SearchQuery, VirtualPath, is_recycle_bin_root_parsing_name,
 };
+use crate::domain::visibility_filter::VisibilityFilter;
 use crate::domain::watcher::FsEvent;
 use crate::infrastructure::everything_search::{EverythingIndex, EverythingSearchBackend};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -117,8 +119,12 @@ enum SearchStrategy {
 ///
 /// 絞り込みを sink 側に置くのは、バッチが届くたびに——全ページが揃うのを待たずに——
 /// 適用するため。ページごとの逐次表示は残しつつ、条件外の項目が一瞬でも一覧に出ることを防ぐ。
+///
+/// 索引・サーバーの結果は祖先を辿らずに直接得られるので、表示から落ちる祖先（#2338）の配下も
+/// ここで落とす（`ancestors`）。
 struct FilteringSink<'a, 'm> {
     filter: &'a ItemFilter<'a, 'm>,
+    ancestors: VisibleAncestors<'a>,
     sink: &'a mut dyn ListingSink,
 }
 
@@ -130,6 +136,10 @@ impl ListingSink for FilteringSink<'_, '_> {
                 item.file_type != FileType::ParentDir
                     && self.filter.matches(item)
                     && !self.filter.excluded_with_ancestors(item)
+                    && !item
+                        .relative_dir
+                        .as_ref()
+                        .is_some_and(|rel| self.ancestors.hides_any(rel.segments()))
             })
             .collect();
         if !kept.is_empty() {
@@ -238,6 +248,10 @@ struct ItemFilter<'a, 'm> {
     unverifiable: bool,
     /// 除外パターン（`exclude:`、#1400）。無指定なら `None`。
     exclude: Option<ExcludePatterns>,
+    /// 一覧の表示の規則（隠し属性・常時非表示パターン、#2338）。列挙の受け取り先
+    /// （[`ListingSink::visibility`]）や差分の呼び出し側から渡る。`None` は規則が無い
+    /// ＝降下を絞らない（規則を持たない受け取り先へ列挙するときの従来の挙動）。
+    visibility: Option<VisibilityFilter>,
 }
 
 impl<'a, 'm> ItemFilter<'a, 'm> {
@@ -246,27 +260,41 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
         store: Option<&Arc<dyn TagStore>>,
         listing: &VirtualPath,
         exclude: Option<ExcludePatterns>,
+        visibility: Option<VisibilityFilter>,
     ) -> Self {
         let groups = matcher.required_tags();
-        match (groups.is_empty(), store) {
-            (true, _) => Self {
-                matcher,
-                tags: None,
-                unverifiable: false,
-                exclude,
-            },
-            (false, Some(store)) => Self {
-                matcher,
-                tags: Some(TagCondition::new(store.clone(), groups, listing.clone())),
-                unverifiable: false,
-                exclude,
-            },
-            (false, None) => Self {
-                matcher,
-                tags: None,
-                unverifiable: true,
-                exclude,
-            },
+        let (tags, unverifiable) = match (groups.is_empty(), store) {
+            (true, _) => (None, false),
+            (false, Some(store)) => (
+                Some(TagCondition::new(store.clone(), groups, listing.clone())),
+                false,
+            ),
+            (false, None) => (None, true),
+        };
+        Self {
+            matcher,
+            tags,
+            unverifiable,
+            exclude,
+            visibility,
+        }
+    }
+
+    /// `item` が表示の規則で一覧から落ちるか（#2338）。落ちるフォルダーの配下へは降りない
+    /// ——行を落とすのは受け取り先の仕事だが、降下を止めるのは走査する側にしかできない。
+    fn hidden_from_view(&self, item: &FileItem) -> bool {
+        self.visibility.as_ref().is_some_and(|v| !v.admits(item))
+    }
+
+    /// 祖先の段を表示の規則で確かめる判定器（#2338）。`stat` の意味は [`VisibleAncestors`]。
+    fn ancestors<'s>(
+        &'s self,
+        stat: Option<(&'s dyn FileSystem, &'s Path)>,
+    ) -> VisibleAncestors<'s> {
+        VisibleAncestors {
+            visibility: self.visibility.as_ref(),
+            stat,
+            memo: HashMap::new(),
         }
     }
 
@@ -315,6 +343,73 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
         item.relative_dir
             .as_ref()
             .is_some_and(|rel| rel.segments().iter().any(|seg| exclude.excludes(seg, true)))
+    }
+}
+
+/// 項目の祖先の段に、表示の規則で一覧から落ちるフォルダーがあるか（#2338）。
+///
+/// 走査（[`SearchFileSystem::walk`]）は落ちるフォルダーへ降りないので祖先を問わずに済むが、
+/// 索引・サーバーサイド検索の結果と監視イベントは祖先を辿らずに届く。常時非表示パターンは
+/// 段の名前で判定できる。隠し属性は名前に表れないので、`stat` があれば祖先を `get_item` で
+/// 確かめる——索引は同じフォルダーの項目をまとめて返すので、段のパスで答えを覚えておく。
+/// 隠し項目を表示する設定のときは属性を問わないので引かない。
+///
+/// `stat` が `None`（サーバーサイド検索＝クラウド）は名前だけで判定する。隠し属性を立てるのは
+/// ローカル・シェル・書庫の FS だけで、クラウドの祖先を 1 段ずつ API で引いても答えは変わらない。
+/// 祖先を読めなかったときは落とさない——確かめられないことを理由に消すと、走査なら見える項目が
+/// 索引の時だけ消える。
+struct VisibleAncestors<'a> {
+    visibility: Option<&'a VisibilityFilter>,
+    /// 祖先を引く基底と、段を連結する起点（`relative_dir` の起点＝検索の起点）。
+    stat: Option<(&'a dyn FileSystem, &'a Path)>,
+    /// 段のパス → その段が一覧に出るか。
+    memo: HashMap<PathBuf, bool>,
+}
+
+impl VisibleAncestors<'_> {
+    /// 起点から `segments` の順に降りる途中に、一覧から落ちるフォルダーがあるか。
+    fn hides_any(&mut self, segments: &[Arc<str>]) -> bool {
+        if self.visibility.is_none() {
+            return false;
+        }
+        let mut path = self
+            .stat
+            .map(|(_, root)| root.to_path_buf())
+            .unwrap_or_default();
+        for seg in segments {
+            path.push(seg.as_ref());
+            if !self.admits_dir(&path, seg) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 名前 `name` のフォルダー `path` が一覧に出るか。
+    fn admits_dir(&mut self, path: &Path, name: &str) -> bool {
+        let Some(visibility) = self.visibility else {
+            return true;
+        };
+        if let Some(&admitted) = self.memo.get(path) {
+            return admitted;
+        }
+        let item = self
+            .stat
+            .filter(|_| !visibility.show_hidden)
+            .and_then(|(fs, _)| fs.get_item(path).ok())
+            .unwrap_or_else(|| {
+                FileItem::new(
+                    name.to_string(),
+                    path.to_path_buf(),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                )
+            });
+        let admitted = visibility.admits(&item);
+        self.memo.insert(path.to_path_buf(), admitted);
+        admitted
     }
 }
 
@@ -587,7 +682,11 @@ impl SearchFileSystem {
                 self.base_path.display()
             ).into())
             })?;
-        let mut filtered = FilteringSink { filter, sink };
+        let mut filtered = FilteringSink {
+            filter,
+            ancestors: filter.ancestors(None),
+            sink,
+        };
         searchable.search(&self.base_path, &self.query, &mut filtered, cancel)
     }
 
@@ -668,9 +767,15 @@ impl SearchFileSystem {
             let is_reparse = item.attributes
                 & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
                 != 0;
-            let walkable = item.file_type == FileType::Directory && !is_reparse;
+            // 表示の規則で一覧から落ちるフォルダー（隠し属性・常時非表示パターン、#2338）へも
+            // 降りない。行は受け取り先が落とすが、配下の隠し属性でない項目は落とせないので、
+            // 降りると `AppData` の中身のようなものが一覧へ出る。
+            let walkable = item.file_type == FileType::Directory
+                && !is_reparse
+                && !filter.hidden_from_view(&item);
             if !walkable {
-                // ファイル、および中身を辿らない reparse point。どちらも「空でない」根拠になる。
+                // ファイル、中身を辿らない reparse point、表示から落ちるフォルダー。どれも
+                // 「空でない」根拠になる（中身を確かめていないものを空と言わない）。
                 has_blocker = true;
             }
             // 空フォルダー条件があるときは、ここでの項目照合を行わない（`empty_only` で短絡）。
@@ -837,6 +942,7 @@ impl SearchFileSystem {
         root: &SearchRoot,
         rel: &str,
         filter: &ItemFilter<'_, '_>,
+        ancestors: &mut VisibleAncestors<'_>,
         descend_into_added_folder: bool,
         changes: &mut Vec<crate::domain::live_search::LiveSearchChange>,
         cancel: Option<&AtomicBool>,
@@ -869,6 +975,14 @@ impl SearchFileSystem {
                 return Ok(());
             }
             cur_path.push(seg);
+            // 表示から落ちる祖先（#2338）の配下も、除外した祖先と同じく出さない。
+            if !ancestors.admits_dir(&cur_path, seg) {
+                changes.push(LiveSearchChange::Remove {
+                    path,
+                    subtree: true,
+                });
+                return Ok(());
+            }
             let child_location = cur_location
                 .as_ref()
                 .and_then(|dir| child_location_of(dir, seg, &cur_path));
@@ -893,7 +1007,9 @@ impl SearchFileSystem {
             }
             Ok(item) => {
                 let item = item.with_relative_dir(cur_rel.clone());
-                if filter.excluded_by_name(&item) {
+                // 表示から落ちる項目は配下ごと除く（#2338）。フォルダーに隠し属性が付いた
+                // （`Modified`）ときに、それまで出ていた配下もここで消える。
+                if filter.excluded_by_name(&item) || filter.hidden_from_view(&item) {
                     changes.push(LiveSearchChange::Remove {
                         path,
                         subtree: true,
@@ -979,11 +1095,15 @@ impl FileSystem for SearchFileSystem {
             return Ok(());
         }
         let matcher = self.query.matcher();
+        // 表示の規則は列挙のたびに受け取り先から引く（#2338）。タブの隠しファイル表示トグルや
+        // 常時非表示パターンの一時解除は、この FS を作り直さずに再列挙するだけなので、生成時に
+        // 持たせると切り替えが降下に効かない。
         let filter = ItemFilter::new(
             &matcher,
             self.tags.as_ref(),
             &self.listing(),
             self.query.exclude_patterns(),
+            sink.visibility().cloned(),
         );
         match &self.strategy {
             // 複数起点（`in:`、#1400）はサーバーサイド検索の経路には来ない——
@@ -1038,6 +1158,8 @@ impl FileSystem for SearchFileSystem {
                         };
                         let mut filtered = FilteringSink {
                             filter: &filter,
+                            ancestors: filter
+                                .ancestors(Some((self.base_fs.as_ref(), root.path.as_path()))),
                             sink: &mut prefixed,
                         };
                         index.search(&root.path, &self.query, &mut filtered, cancel)?;
@@ -1225,6 +1347,7 @@ impl crate::domain::live_search::LiveSearchFileSystem for SearchFileSystem {
         &self,
         root: &Path,
         events: &[FsEvent],
+        visibility: Option<&VisibilityFilter>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<crate::domain::live_search::LiveSearchChange>, AppError> {
         use crate::domain::live_search::LiveSearchChange;
@@ -1242,7 +1365,11 @@ impl crate::domain::live_search::LiveSearchFileSystem for SearchFileSystem {
             self.tags.as_ref(),
             &self.listing(),
             self.query.exclude_patterns(),
+            visibility.cloned(),
         );
+        // 祖先の答えはこのバッチの中で共有する（同じフォルダーのイベントはまとめて届く）。
+        let mut ancestors =
+            filter.ancestors(Some((self.base_fs.as_ref(), search_root.path.as_path())));
         let mut changes = Vec::new();
         for event in events {
             // stat は 1 件ごとに I/O なので、イベントの境目でも取り消しを見る（配下走査と
@@ -1267,6 +1394,7 @@ impl crate::domain::live_search::LiveSearchFileSystem for SearchFileSystem {
                         search_root,
                         new_name,
                         &filter,
+                        &mut ancestors,
                         true,
                         &mut changes,
                         cancel,
@@ -1277,6 +1405,7 @@ impl crate::domain::live_search::LiveSearchFileSystem for SearchFileSystem {
                         search_root,
                         rel,
                         &filter,
+                        &mut ancestors,
                         true,
                         &mut changes,
                         cancel,
@@ -1287,6 +1416,7 @@ impl crate::domain::live_search::LiveSearchFileSystem for SearchFileSystem {
                         search_root,
                         rel,
                         &filter,
+                        &mut ancestors,
                         false,
                         &mut changes,
                         cancel,
@@ -4870,7 +5000,12 @@ mod tests {
             .expect("ローカル走査検索は追従対象");
 
         let changes = live
-            .rematch(base, &[FsEvent::Added("sub\\x.txt".to_string())], None)
+            .rematch(
+                base,
+                &[FsEvent::Added("sub\\x.txt".to_string())],
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(changes.len(), 1);
         let LiveSearchChange::Upsert(item) = &changes[0] else {
@@ -4905,7 +5040,7 @@ mod tests {
         let search_fs = make_filtered_fs(base, "x");
         let live = search_fs.as_live_search().unwrap();
         let changes = live
-            .rematch(base, &[FsEvent::Modified("z.dat".to_string())], None)
+            .rematch(base, &[FsEvent::Modified("z.dat".to_string())], None, None)
             .unwrap();
         assert_eq!(changes.len(), 1);
         match &changes[0] {
@@ -4932,6 +5067,7 @@ mod tests {
                     FsEvent::Removed("also-gone.txt".to_string()),
                 ],
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(changes.len(), 2);
@@ -4955,7 +5091,7 @@ mod tests {
         let search_fs = make_filtered_fs(base, "x");
         let live = search_fs.as_live_search().unwrap();
         let changes = live
-            .rematch(base, &[FsEvent::Added("d".to_string())], None)
+            .rematch(base, &[FsEvent::Added("d".to_string())], None, None)
             .unwrap();
 
         let upserted: Vec<&FileItem> = changes
@@ -4985,7 +5121,7 @@ mod tests {
         let search_fs = make_filtered_fs(base, "x");
         let live = search_fs.as_live_search().unwrap();
         let changes = live
-            .rematch(base, &[FsEvent::Modified("d".to_string())], None)
+            .rematch(base, &[FsEvent::Modified("d".to_string())], None, None)
             .unwrap();
 
         assert!(
@@ -5007,7 +5143,12 @@ mod tests {
         let search_fs = make_filtered_fs(base, "x exclude:skip/");
         let live = search_fs.as_live_search().unwrap();
         let changes = live
-            .rematch(base, &[FsEvent::Added("skip\\x.txt".to_string())], None)
+            .rematch(
+                base,
+                &[FsEvent::Added("skip\\x.txt".to_string())],
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(changes.len(), 1);
         match &changes[0] {
@@ -5039,6 +5180,7 @@ mod tests {
                 outside.path(),
                 &[FsEvent::Added("report-new.txt".to_string())],
                 None,
+                None,
             )
             .unwrap();
         let LiveSearchChange::Upsert(item) = &changes[0] else {
@@ -5069,6 +5211,7 @@ mod tests {
                     old_name: "old-x.txt".to_string(),
                     new_name: "new-x.txt".to_string(),
                 }],
+                None,
                 None,
             )
             .unwrap();
@@ -5139,7 +5282,7 @@ mod tests {
         );
         let live = search_fs.as_live_search().expect("平坦化表示は追従対象");
         let changes = live
-            .rematch(base, &[FsEvent::Added("new".to_string())], None)
+            .rematch(base, &[FsEvent::Added("new".to_string())], None, None)
             .unwrap();
         let mut names: Vec<String> = changes
             .iter()
@@ -5163,11 +5306,383 @@ mod tests {
         let live = search_fs.as_live_search().unwrap();
         let cancel = AtomicBool::new(true);
 
-        let result = live.rematch(base, &[FsEvent::Added("x.txt".to_string())], Some(&cancel));
+        let result = live.rematch(
+            base,
+            &[FsEvent::Added("x.txt".to_string())],
+            None,
+            Some(&cancel),
+        );
 
         assert!(
             matches!(result, Err(AppError::OperationCancelled)),
             "取り消し済みの再照合は OperationCancelled で返るべき"
         );
+    }
+
+    // ─── 表示から落ちるフォルダーの配下（#2338）──────────────────────────────
+
+    /// 表示の規則を持つ受け取り先（一覧の `StreamingSink` の代わり）。行を `admits` で落とし、
+    /// [`ListingSink::visibility`] で規則を FS へ渡す。
+    struct VisibleSink {
+        items: Vec<FileItem>,
+        visibility: VisibilityFilter,
+    }
+
+    impl ListingSink for VisibleSink {
+        fn push_batch(&mut self, mut items: Vec<FileItem>) {
+            items.retain(|i| self.visibility.admits(i));
+            self.items.extend(items);
+        }
+        fn visibility(&self) -> Option<&VisibilityFilter> {
+            Some(&self.visibility)
+        }
+    }
+
+    fn visibility(show_hidden: bool, hide: Option<&str>) -> VisibilityFilter {
+        VisibilityFilter {
+            show_hidden,
+            hide: hide.and_then(|m| {
+                crate::domain::name_matcher::NameMatcher::parse_masks(m).map(Arc::new)
+            }),
+        }
+    }
+
+    /// 規則つきの受け取り先へ列挙し、項目名を昇順で返す。
+    fn visible_names(search_fs: &SearchFileSystem, visibility: VisibilityFilter) -> Vec<String> {
+        let mut sink = VisibleSink {
+            items: Vec::new(),
+            visibility,
+        };
+        search_fs
+            .list_directory(&search_url(), &mut sink, None)
+            .unwrap();
+        let mut names: Vec<String> = sink.items.into_iter().map(|i| i.name).collect();
+        names.sort();
+        names
+    }
+
+    fn flatten_fs(base: &Path) -> SearchFileSystem {
+        SearchFileSystem::new(
+            Arc::new(LocalFileSystem::new()),
+            VirtualPath::Physical(base.to_path_buf()),
+            SearchQuery {
+                flatten: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// 隠し属性のフォルダーの配下へは、受け取り先の規則が隠し項目を落とすときだけ降りない。
+    ///
+    /// 落ちる条件: 走査が規則を見ずに降りる（`b.txt` が出る）／隠し項目を表示する設定でも
+    /// 降りない（`b.txt` が出ない）。
+    #[test]
+    fn walk_does_not_descend_into_a_hidden_folder_the_sink_hides() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir(base.join("vis")).unwrap();
+        fs::write(base.join("vis").join("a.txt"), b"x").unwrap();
+        fs::create_dir(base.join("hid")).unwrap();
+        fs::write(base.join("hid").join("b.txt"), b"x").unwrap();
+        set_hidden(&base.join("hid"));
+
+        let search_fs = flatten_fs(base);
+        assert_eq!(
+            visible_names(&search_fs, visibility(false, None)),
+            vec!["a.txt", "vis"]
+        );
+        assert_eq!(
+            visible_names(&search_fs, visibility(true, None)),
+            vec!["a.txt", "b.txt", "hid", "vis"]
+        );
+    }
+
+    /// 常時非表示パターンに当たるフォルダーの配下へも降りない（隠し項目の表示とは独立）。
+    ///
+    /// 落ちる条件: 走査がパターンを見ずに `.git` へ降りる。
+    #[test]
+    fn walk_does_not_descend_into_a_hide_pattern_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir(base.join(".git")).unwrap();
+        fs::write(base.join(".git").join("c.txt"), b"x").unwrap();
+        fs::write(base.join("a.txt"), b"x").unwrap();
+
+        assert_eq!(
+            visible_names(&flatten_fs(base), visibility(true, Some(".git"))),
+            vec!["a.txt"]
+        );
+    }
+
+    /// 表示から落ちるフォルダーは中身を確かめていないので、それを含む親を空フォルダー
+    /// （#941）と言わない。
+    ///
+    /// 落ちる条件: 降りなかった隠しフォルダーを「空」と数え、`p` が削除候補に出る。
+    #[test]
+    fn a_hidden_subfolder_keeps_its_parent_out_of_empty_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir_all(base.join("p").join("hid")).unwrap();
+        set_hidden(&base.join("p").join("hid"));
+
+        let search_fs = make_filtered_fs(base, "empty:folders");
+        assert!(
+            visible_names(&search_fs, visibility(false, None)).is_empty(),
+            "隠しフォルダーを含む p は空と言わない"
+        );
+    }
+
+    /// `get_item` の回数を数えるローカル FS。
+    struct CountingFs {
+        inner: LocalFileSystem,
+        stats: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FileSystem for CountingFs {
+        fn list_directory(
+            &self,
+            path: &Path,
+            sink: &mut dyn ListingSink,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            self.inner.list_directory(path, sink, cancel)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            self.inner.list_drives()
+        }
+        fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+            self.stats
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.get_item(path)
+        }
+    }
+
+    /// 索引の行に、`base` から見た所在 `segments` を載せる。
+    fn index_hit(base: &Path, segments: &[&str], name: &str) -> FileItem {
+        let mut rel: Option<RelativeLocation> = None;
+        let mut path = base.to_path_buf();
+        for seg in segments {
+            rel = RelativeLocation::child(rel.as_ref(), seg, '\\', None);
+            path.push(seg);
+        }
+        FileItem::new(
+            name.to_string(),
+            path.join(name),
+            FileType::File,
+            1,
+            None,
+            0,
+        )
+        .with_relative_dir(rel)
+    }
+
+    /// 索引の行は祖先を辿らずに届くので、隠し属性の祖先・パターンに当たる祖先の配下を
+    /// 祖先を確かめて落とす。祖先は 1 度だけ引き、隠し項目を表示する設定では引かない。
+    ///
+    /// 落ちる条件: 索引の行を祖先を見ずに通す／同じ祖先を行ごとに引く／表示する設定でも引く。
+    #[test]
+    fn index_hits_under_a_hidden_ancestor_are_dropped() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir_all(base.join("hid").join("deep")).unwrap();
+        fs::create_dir(base.join("vis")).unwrap();
+        fs::create_dir(base.join(".git")).unwrap();
+        set_hidden(&base.join("hid"));
+
+        let hits = vec![
+            index_hit(base, &["vis"], "a.txt"),
+            index_hit(base, &["vis"], "a2.txt"),
+            index_hit(base, &["hid"], "b.txt"),
+            index_hit(base, &["hid", "deep"], "c.txt"),
+            index_hit(base, &[".git"], "d.txt"),
+        ];
+        let counting = Arc::new(CountingFs {
+            inner: LocalFileSystem::new(),
+            stats: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let search_fs = SearchFileSystem::with_index(
+            counting.clone(),
+            VirtualPath::Physical(base.to_path_buf()),
+            SearchQuery {
+                flatten: true,
+                ..Default::default()
+            },
+            Arc::new(FakeIndex {
+                covers: true,
+                hits,
+                fail: false,
+                searched: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+            SearchIndexToggle::default(),
+        );
+
+        assert_eq!(
+            visible_names(&search_fs, visibility(false, Some(".git"))),
+            vec!["a.txt", "a2.txt"]
+        );
+        // vis / hid / .git の 3 段（vis は 2 行で 1 回）。hid\deep は hid で落ちるので引かない。
+        assert_eq!(
+            counting.stats.load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "祖先は段ごとに 1 度だけ引く"
+        );
+
+        counting
+            .stats
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            visible_names(&search_fs, visibility(true, Some(".git"))),
+            vec!["a.txt", "a2.txt", "b.txt", "c.txt"]
+        );
+        assert_eq!(
+            counting.stats.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "隠し項目を表示する設定では祖先の属性を引かない"
+        );
+    }
+
+    /// サーバーサイド検索の行も、パターンに当たる祖先の配下を落とす（名前だけで判定する）。
+    ///
+    /// 落ちる条件: サーバーの行を祖先を見ずに通す。
+    #[test]
+    fn server_hits_under_a_hide_pattern_ancestor_are_dropped() {
+        let located = |segments: &[&str], name: &str| {
+            let mut rel: Option<RelativeLocation> = None;
+            for seg in segments {
+                rel = RelativeLocation::child(rel.as_ref(), seg, '/', None);
+            }
+            cloud_item(
+                name,
+                &format!("https://www.dropbox.com/home/Work/{name}"),
+                false,
+            )
+            .with_relative_dir(rel)
+        };
+        let mock = SearchableMock::new(
+            true,
+            vec![
+                located(&["src"], "report-a.txt"),
+                located(&["repo", ".git"], "report-b.txt"),
+            ],
+        );
+        let search_fs =
+            SearchFileSystem::with_server_search(mock, dropbox_base(), SearchQuery::new("report"));
+        assert_eq!(
+            visible_names(&search_fs, visibility(false, Some(".git"))),
+            vec!["report-a.txt"]
+        );
+    }
+
+    /// 隠しフォルダーの中で起きた変更は、配下ごと除く変更になる。
+    ///
+    /// 落ちる条件: 再照合が祖先の隠し属性を見ずに `Upsert` する。
+    #[test]
+    fn rematch_removes_a_path_under_a_hidden_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir(base.join("hid")).unwrap();
+        fs::write(base.join("hid").join("x.txt"), b"x").unwrap();
+        set_hidden(&base.join("hid"));
+
+        let search_fs = make_search_fs(base, "x");
+        let live = search_fs.as_live_search().unwrap();
+        let changes = live
+            .rematch(
+                base,
+                &[FsEvent::Added("hid\\x.txt".to_string())],
+                Some(&visibility(false, None)),
+                None,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                changes.as_slice(),
+                [LiveSearchChange::Remove { path, subtree: true }]
+                    if path == &base.join("hid").join("x.txt")
+            ),
+            "{changes:?}"
+        );
+
+        // 規則が隠し項目を表示するなら通常どおり出す。
+        let changes = live
+            .rematch(
+                base,
+                &[FsEvent::Added("hid\\x.txt".to_string())],
+                Some(&visibility(true, None)),
+                None,
+            )
+            .unwrap();
+        assert!(
+            matches!(changes.as_slice(), [LiveSearchChange::Upsert(item)] if item.name == "x.txt"),
+            "{changes:?}"
+        );
+    }
+
+    /// フォルダーに隠し属性が付いた（`Modified`）ら、それまで出ていた配下ごと除く。
+    ///
+    /// 落ちる条件: 条件に一致しない項目として自身の行だけを除き、配下が残る。
+    #[test]
+    fn rematch_removes_the_subtree_of_a_folder_that_became_hidden() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir(base.join("dir")).unwrap();
+        set_hidden(&base.join("dir"));
+
+        let search_fs = flatten_fs(base);
+        let live = search_fs.as_live_search().unwrap();
+        let changes = live
+            .rematch(
+                base,
+                &[FsEvent::Modified("dir".to_string())],
+                Some(&visibility(false, None)),
+                None,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                changes.as_slice(),
+                [LiveSearchChange::Remove { path, subtree: true }] if path == &base.join("dir")
+            ),
+            "{changes:?}"
+        );
+    }
+
+    /// 持ち込まれたフォルダーの配下を辿るときも、表示から落ちるフォルダーへは降りない。
+    ///
+    /// 落ちる条件: 持ち込み時の走査に規則が渡らず、`moved\hid\b.txt` が `Upsert` される。
+    #[test]
+    fn rematch_walk_into_an_added_folder_prunes_hidden_subfolders() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir_all(base.join("moved").join("hid")).unwrap();
+        fs::write(base.join("moved").join("a.txt"), b"x").unwrap();
+        fs::write(base.join("moved").join("hid").join("b.txt"), b"x").unwrap();
+        set_hidden(&base.join("moved").join("hid"));
+
+        let search_fs = flatten_fs(base);
+        let live = search_fs.as_live_search().unwrap();
+        let changes = live
+            .rematch(
+                base,
+                &[FsEvent::Added("moved".to_string())],
+                Some(&visibility(false, None)),
+                None,
+            )
+            .unwrap();
+        let upserted: Vec<String> = changes
+            .iter()
+            .filter_map(|c| match c {
+                LiveSearchChange::Upsert(item) => Some(item.name.clone()),
+                LiveSearchChange::Remove { .. } => None,
+            })
+            .collect();
+        assert!(
+            !upserted.contains(&"b.txt".to_string()),
+            "隠しフォルダーの配下を持ち込んではいけない: {upserted:?}"
+        );
+        assert!(upserted.contains(&"a.txt".to_string()), "{upserted:?}");
     }
 }

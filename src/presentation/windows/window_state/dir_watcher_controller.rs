@@ -1302,6 +1302,11 @@ impl DirWatcherController {
             .active_tab()
             .navigator
             .get_current_fs();
+        // 一覧を列挙したときと同じ規則（タブの一時上書きを含む）で再照合させる（#2338）。
+        // 規則を渡さないと、隠しフォルダーの中で起きた変更が行として入ってくる。
+        let visibility =
+            super::DirectoryListingController::tab_visibility_source(state, pane_index)
+                .resolve(&listing);
         let hwnd_raw = window.0 as isize;
         let spawned = std::thread::Builder::new()
             .name("nf-search-rematch".to_string())
@@ -1314,7 +1319,7 @@ impl DirWatcherController {
                         break;
                     }
                     match fs.as_live_search() {
-                        Some(live) => match live.rematch(&root, &events, Some(&cancel)) {
+                        Some(live) => match live.rematch(&root, &events, Some(&visibility), Some(&cancel)) {
                             Ok(mut cs) => changes.append(&mut cs),
                             Err(e) => {
                                 log::warn!("Failed to rematch search root {:?}: {}", root, e);
