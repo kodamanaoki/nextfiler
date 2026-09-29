@@ -2,6 +2,7 @@ use super::archive_format::{CompressOptions, ExtractOptions};
 use super::error::{AppError, ErrorDetail};
 use super::google_export::GoogleNativeKind;
 use super::virtual_path::{SearchQuery, VirtualPath};
+use super::visibility_filter::VisibilityFilter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -630,6 +631,13 @@ impl TimestampKinds {
 /// 全件を 1 つの `Vec` で受け取りたい呼び出し側は [`collect_directory`] を使う。
 pub trait ListingSink {
     fn push_batch(&mut self, items: Vec<FileItem>);
+
+    /// この列挙の表示の規則（#2338）。再帰する列挙（検索・平坦化）は、これが落とす
+    /// フォルダーの配下へ降りない——行を落とすだけでは、隠しフォルダーの中身が一覧に出る。
+    /// 規則を持たない受け取り先（既定）は `None`＝降下を絞らない。
+    fn visibility(&self) -> Option<&VisibilityFilter> {
+        None
+    }
 }
 
 /// 受け取った項目をすべて 1 つの `Vec` に蓄積する [`ListingSink`]。
