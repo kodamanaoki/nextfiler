@@ -88,7 +88,8 @@ impl ThumbnailResolver {
     /// セッションを跨ぐ永続キャッシュはこの `GetImage` が OS のサムネイルキャッシュ
     /// （thumbcache）に作るため、アプリ側では持たない（#1399。別プロセスからのヒット・
     /// サイズ段・更新日時での失効を実測済み。`docs/dev/specs/ui/listview.md`「サムネイル解決」）。
-    /// キャッシュの経路に関わるフラグ（`SIIGBF_MEMORYONLY` 等）を足すときはこの前提を測り直すこと。
+    /// `SIIGBF_BIGGERSIZEOK` 以外のフラグ（`SIIGBF_ICONONLY` / `SIIGBF_MEMORYONLY` /
+    /// `SIIGBF_INCACHEONLY` 等）を足すときはこの前提を測り直すこと。
     fn generate(
         &self,
         path: &std::path::Path,
