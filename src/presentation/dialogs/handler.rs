@@ -48,6 +48,11 @@ pub trait DialogHandler: Sized {
     fn on_destroy(&mut self, _window: HWND) -> LRESULT {
         LRESULT(0)
     }
+    /// 個別の処理を持たないメッセージを受ける。`Some` を返せば既定の処理より優先される。
+    ///
+    /// **`WM_DESTROY` / `WM_NCDESTROY` は届かない。** 窓の後始末は [`Self::on_destroy`] へ
+    /// 書くこと。ここへ渡していた頃は、`WM_DESTROY` に `Some` を返すと `on_destroy` と
+    /// 非モーダルの状態回収が丸ごと飛ばされる形になっていた（#2334）。
     fn on_message(
         &mut self,
         _window: HWND,
@@ -244,8 +249,10 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
     }
 
     // 焼き付けたテーマ（`apply_to_dialog`）をウィンドウと一緒に片付ける。
+    // 状態は `WM_DESTROY` で片付け済み（非モーダルなら解放済み）なので、ハンドラーへは渡さない。
     if message == WM_NCDESTROY {
         dialog_theme::release(window);
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
     }
 
     // タイトルバーのアプリアイコンを移動先モニターの DPI の大きさへ付け直す（#2193）。
@@ -262,6 +269,12 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
     if !state_ptr.is_null()
         && let Ok(mut state) = unsafe { (*state_ptr).try_borrow_mut() }
     {
+        // `on_message` より前に受ける。後ろに置くと、`on_message` が `Some` を返しただけで
+        // `on_destroy` と非モーダルの状態回収が飛ばされる（#2334）。
+        if message == WM_DESTROY {
+            return finish_destroy(state, state_ptr, window);
+        }
+
         let res = 'dispatch: {
             if let Some(res) = state.on_message(window, message, wparam, lparam) {
                 break 'dispatch Some(res);
@@ -327,9 +340,6 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
                         };
                         break 'dispatch Some(LRESULT(0));
                     }
-                }
-                WM_DESTROY => {
-                    return finish_destroy(state, state_ptr, window);
                 }
                 _ => {}
             }
@@ -572,6 +582,8 @@ mod tests {
     struct ClosingHandler {
         destroyed: Rc<std::cell::Cell<u32>>,
         modal: bool,
+        /// `on_message` で `WM_DESTROY` / `WM_NCDESTROY` に `Some` を返す（#2334）。
+        swallow_destroy: bool,
     }
 
     impl DialogHandler for ClosingHandler {
@@ -586,6 +598,17 @@ mod tests {
             self.destroyed.set(self.destroyed.get() + 1);
             LRESULT(0)
         }
+        fn on_message(
+            &mut self,
+            _window: HWND,
+            message: u32,
+            _wparam: WPARAM,
+            _lparam: LPARAM,
+        ) -> Option<LRESULT> {
+            use windows::Win32::UI::WindowsAndMessaging::{WM_DESTROY, WM_NCDESTROY};
+            (self.swallow_destroy && matches!(message, WM_DESTROY | WM_NCDESTROY))
+                .then_some(LRESULT(0))
+        }
     }
 
     /// 検証用の窓を実物と同じ経路で建て、閉じ方 `close` を当ててから
@@ -594,12 +617,22 @@ mod tests {
     /// モーダルなら呼び出し側の持ち分をここで戻す（戻した後の強参照は 0 になるのが正しいので、
     /// 返す数は戻す**前**に読む）。非モーダルは窓の側が回収しているはずなので戻さない。
     fn close_with(modal: bool, close: impl FnOnce(HWND)) -> (u32, bool, usize) {
+        close_handler_with(modal, false, close)
+    }
+
+    /// [`close_with`] に、`on_message` が破棄のメッセージを横取りするかを足したもの。
+    fn close_handler_with(
+        modal: bool,
+        swallow_destroy: bool,
+        close: impl FnOnce(HWND),
+    ) -> (u32, bool, usize) {
         use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
         let destroyed = Rc::new(std::cell::Cell::new(0));
         let state = Rc::new(RefCell::new(ClosingHandler {
             destroyed: destroyed.clone(),
             modal,
+            swallow_destroy,
         }));
         let ownership = Rc::downgrade(&state);
         let state_ptr = Rc::into_raw(state);
@@ -673,7 +706,7 @@ mod tests {
         assert_eq!(strong, 1, "モーダルの持ち分を窓が回収した");
     }
 
-    /// 借用の外から壊す従来の経路は `WM_DESTROY` の腕が受ける。肩代わりの経路と重ならず、
+    /// 借用の外から壊す従来の経路は `WM_DESTROY` の受け口が受ける。肩代わりの経路と重ならず、
     /// 1 回のままであること。
     #[test]
     fn destroying_from_outside_runs_on_destroy_once() {
@@ -687,7 +720,7 @@ mod tests {
 
     /// **非モーダルを `on_command` の中から閉じると、窓の持ち分が回収されること。**
     ///
-    /// 回収は `WM_DESTROY` の腕の仕事なので、`on_destroy` と一緒に取りこぼしていた——
+    /// 回収は `WM_DESTROY` の受け口の仕事なので、`on_destroy` と一緒に取りこぼしていた——
     /// ジョブ一覧を閉じるボタンで閉じるたびに状態がまるごと漏れていた。
     #[test]
     fn closing_a_modeless_dialog_from_on_command_reclaims_its_state() {
@@ -697,6 +730,39 @@ mod tests {
         assert_eq!(
             strong, 0,
             "非モーダルの窓が自分の持ち分を手放していない（窓はもう無いので、誰も回収できない）"
+        );
+    }
+
+    fn destroy_from_outside(window: HWND) {
+        unsafe {
+            let _ = DestroyWindow(window);
+        }
+    }
+
+    /// **`on_message` が `WM_DESTROY` に `Some` を返しても、`on_destroy` が 1 回走ること。**
+    ///
+    /// 以前は `on_message` を先に呼び、`Some` ならそこで戻っていたので、`WM_DESTROY` の後始末
+    /// （`finish_destroy`）へ届かなかった（#2334）。
+    #[test]
+    fn swallowing_wm_destroy_in_on_message_still_runs_on_destroy() {
+        let (destroyed, alive, strong) = close_handler_with(true, true, destroy_from_outside);
+        assert!(!alive);
+        assert_eq!(
+            destroyed, 1,
+            "on_message が WM_DESTROY を横取りすると on_destroy が走らない"
+        );
+        assert_eq!(strong, 1, "モーダルの持ち分を窓が回収した");
+    }
+
+    /// 非モーダルでは、同じ横取りで窓の持ち分の回収まで飛ばされていた（状態がまるごと漏れる）。
+    #[test]
+    fn swallowing_wm_destroy_in_on_message_still_reclaims_a_modeless_dialog() {
+        let (destroyed, alive, strong) = close_handler_with(false, true, destroy_from_outside);
+        assert!(!alive);
+        assert_eq!(destroyed, 1);
+        assert_eq!(
+            strong, 0,
+            "on_message が WM_DESTROY を横取りすると非モーダルの窓が持ち分を手放さない"
         );
     }
 }
