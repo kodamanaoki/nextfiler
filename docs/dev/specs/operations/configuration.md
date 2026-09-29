@@ -1122,6 +1122,9 @@ held_scopes_operations = true
   ビューが `Rename` を挿入として扱います。
 - FS を選びません。`search://` の結果・書庫の中・クラウドでも同じパターンが効きます
   （DOpus の global filters と同じ）。検索で `*.tmp` を探しても出ないのはこのためです。
+  検索とサブフォルダーを含めて表示（平坦化）は、パターンに当たるフォルダー（と、隠しファイルを
+  表示しないときの隠し属性のフォルダー）の**配下へも降りません**（#2338。規則は列挙のたびに
+  `ListingSink::visibility` で検索 FS へ渡ります）。
 - 変更は設定ダイアログの OK で反映します。パターン列が変わったときだけ全ペインの再列挙と
   各ペインの現在フォルダーのツリーノードの取り直しまで込みで反映になります（`GlobalHideState::apply_config`）。他の展開中ノードは次に畳んで開いたときに新しいフィルターを通ります（可視ノード全部を取り直すとツリーが最上位まで畳まれる）。
 - **一時解除はセッション限りで保存しません**（`GlobalHideState::suspended`）。トグルする
@@ -1136,7 +1139,8 @@ held_scopes_operations = true
 実装: `src/presentation/windows/window_state/navigation_controller.rs`（`navigate_go_up` の
 ガードと、ガードを通さない `navigate_go_up_ignoring_filter`）・
 `src/presentation/windows/window_state/omnibar_controller.rs`（`clear_filter_if_filtering`）・
-`src/application/visibility_filter.rs`（`VisibilityFilter::admits`）・
+`src/domain/visibility_filter.rs`（`VisibilityFilter::admits`）・
+`src/application/visibility_filter.rs`（解決材料 `VisibilitySource`）・
 `src/presentation/windows/window_state/global_hide_state.rs`（`GlobalHideState`）。
 
 ### 1.14 自動更新（watch）

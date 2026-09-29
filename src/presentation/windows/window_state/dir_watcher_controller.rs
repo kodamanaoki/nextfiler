@@ -1302,40 +1302,13 @@ impl DirWatcherController {
             .active_tab()
             .navigator
             .get_current_fs();
-        // 一覧を列挙したときと同じ規則（タブの一時上書きを含む）で再照合させる（#2338）。
-        // 規則を渡さないと、隠しフォルダーの中で起きた変更が行として入ってくる。
-        let visibility =
-            super::DirectoryListingController::tab_visibility_source(state, pane_index)
-                .resolve(&listing);
+        let visibility = Self::search_rematch_visibility(state, pane_index, &listing);
         let hwnd_raw = window.0 as isize;
         let spawned = std::thread::Builder::new()
             .name("nf-search-rematch".to_string())
             .spawn(move || {
-                let mut changes = Vec::new();
-                let mut needs_refresh = false;
-                for (root, events) in per_root {
-                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        needs_refresh = true;
-                        break;
-                    }
-                    match fs.as_live_search() {
-                        Some(live) => match live.rematch(&root, &events, Some(&visibility), Some(&cancel)) {
-                            Ok(mut cs) => changes.append(&mut cs),
-                            Err(e) => {
-                                log::warn!("Failed to rematch search root {:?}: {}", root, e);
-                                needs_refresh = true;
-                            }
-                        },
-                        None => needs_refresh = true,
-                    }
-                }
-                // 1 件ずつの差分適用は UI スレッドで件数に比例する固定費（選択の退避・再配置・
-                // レイアウト同期）を払う。大きなバッチ（大きなフォルダーの持ち込み・一括削除）は
-                // 全体の再列挙のほうが速く、UI も止めない（列挙は背景で逐次表示される）。
-                if changes.len() > MAX_SEARCH_CHANGES_PER_BATCH {
-                    needs_refresh = true;
-                    changes.clear();
-                }
+                let (changes, needs_refresh) =
+                    rematch_search_roots(fs.as_ref(), per_root, &visibility, &cancel);
                 if hwnd_raw != 0 {
                     post_app_message(
                         HWND(hwnd_raw as *mut _),
@@ -1347,6 +1320,7 @@ impl DirWatcherController {
                                 sort_generation,
                                 changes,
                                 needs_refresh,
+                                visibility,
                                 ticket,
                             },
                         ),
@@ -1373,6 +1347,7 @@ impl DirWatcherController {
             sort_generation,
             changes,
             needs_refresh,
+            visibility,
             ticket,
         } = result;
 
@@ -1387,7 +1362,11 @@ impl DirWatcherController {
                 let _ = NavigationController::refresh_pane(state, pane_index, None);
             } else {
                 DirWatcherController::apply_search_changes(
-                    state, pane_index, view_id, &listing, changes,
+                    state,
+                    pane_index,
+                    view_id,
+                    &visibility,
+                    changes,
                 );
             }
         }
@@ -1431,25 +1410,30 @@ impl DirWatcherController {
             .is_some_and(|w| &w.listing == listing)
     }
 
+    /// 検索結果一覧の再照合と適用に使う表示の規則（#2338）。一覧を列挙したときと同じ材料
+    /// （タブの一時上書き `show_hidden_override` を含む, #2265）で解決する。上書きを見ない
+    /// `resolve_visibility` だと、タブで隠しファイルを出している一覧へ差分で入る行だけが既定の
+    /// 規則で弾かれ、隠しフォルダーの配下への降下も一覧と食い違う。
+    fn search_rematch_visibility(
+        state: &WindowState,
+        pane_index: usize,
+        listing: &VirtualPath,
+    ) -> crate::application::visibility_filter::VisibilityFilter {
+        super::DirectoryListingController::tab_visibility_source(state, pane_index).resolve(listing)
+    }
+
     /// [`LiveSearchChange`](crate::domain::live_search::LiveSearchChange) の列を検索結果一覧へ
     /// 適用する (#2250)。[`Self::apply_list_events`] と同様、列挙フィルタ（#835 / #1457）は
-    /// バッチにつき 1 回解決し、1 件ずつ [`Self::apply_one_list_diff`] を通して roles_updater の
-    /// 増分更新・sort_generation の更新を共有する。
+    /// バッチにつき 1 つ（再照合に使った `visibility`）で、1 件ずつ [`Self::apply_one_list_diff`]
+    /// を通して roles_updater の増分更新・sort_generation の更新を共有する。
     fn apply_search_changes(
         state: &mut WindowState,
         pane_index: usize,
         view_id: crate::application::roles_updater::ViewId,
-        listing: &VirtualPath,
+        visibility: &crate::application::visibility_filter::VisibilityFilter,
         changes: Vec<crate::domain::live_search::LiveSearchChange>,
     ) {
         use crate::domain::live_search::LiveSearchChange;
-
-        // 列挙と同じ材料（タブの一時上書き `show_hidden_override` を含む, #2265）で解決する。
-        // 上書きを見ない `resolve_visibility` だと、タブで隠しファイルを出している一覧へ
-        // 差分で入る行だけが既定の規則で弾かれる。
-        let visibility =
-            super::DirectoryListingController::tab_visibility_source(state, pane_index)
-                .resolve(listing);
 
         // 連続する `Remove` はまとめて 1 回の走査で配下を引く（`paths_under_any`）。フォルダーの
         // 一括削除は配下 1 件ごとに `Removed` が来るので、1 件ずつ全行を走査すると UI スレッドが
@@ -1541,6 +1525,46 @@ impl DirWatcherController {
 /// 検索結果一覧の追従（#2250）で、1 バッチを差分として当てる上限。これを超える変更は全体の
 /// 再列挙へ倒す（[`DirWatcherController::apply_search_fs_events`] の注記）。
 const MAX_SEARCH_CHANGES_PER_BATCH: usize = 512;
+
+/// 検索結果一覧の起点ごとのイベント列を背景で再照合する（#2250）。戻り値は（一覧へ当てる変更、
+/// 全体を再列挙すべきか）。
+///
+/// `visibility` は一覧を列挙したときと同じ表示の規則（#2338）。渡さないと、隠しフォルダーの
+/// 中で起きた変更だけが行として一覧へ入る。
+///
+/// 1 件ずつの差分適用は UI スレッドで件数に比例する固定費（選択の退避・再配置・レイアウト同期）を
+/// 払う。大きなバッチ（大きなフォルダーの持ち込み・一括削除）は全体の再列挙のほうが速く、UI も
+/// 止めない（列挙は背景で逐次表示される）。
+fn rematch_search_roots(
+    fs: &dyn crate::domain::file_system::FileSystem,
+    per_root: Vec<(std::path::PathBuf, Vec<crate::domain::watcher::FsEvent>)>,
+    visibility: &crate::application::visibility_filter::VisibilityFilter,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> (Vec<crate::domain::live_search::LiveSearchChange>, bool) {
+    let mut changes = Vec::new();
+    let mut needs_refresh = false;
+    for (root, events) in per_root {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            needs_refresh = true;
+            break;
+        }
+        match fs.as_live_search() {
+            Some(live) => match live.rematch(&root, &events, Some(visibility), Some(cancel)) {
+                Ok(mut cs) => changes.append(&mut cs),
+                Err(e) => {
+                    log::warn!("Failed to rematch search root {:?}: {}", root, e);
+                    needs_refresh = true;
+                }
+            },
+            None => needs_refresh = true,
+        }
+    }
+    if changes.len() > MAX_SEARCH_CHANGES_PER_BATCH {
+        needs_refresh = true;
+        changes.clear();
+    }
+    (changes, needs_refresh)
+}
 
 /// 検索の起点 `root` で観測したイベントのうち、監視しないフォルダー（#1375 の除外）の外にある
 /// パスを 1 つでも含むか（#2250）。改名は旧名・新名のどちらかが外にあれば残す——除外の内側から
@@ -3661,6 +3685,7 @@ mod tests {
     ) -> crate::presentation::windows::window_state::fs_event_stat::SearchRematchResult {
         use crate::presentation::windows::window_state::fs_event_stat::{self, StatKey};
         let tab = state.ui.pane_manager.panes[0].active_tab();
+        let visibility = DirWatcherController::search_rematch_visibility(state, 0, &listing);
         crate::presentation::windows::window_state::fs_event_stat::SearchRematchResult {
             pane_index: 0,
             listing,
@@ -3668,6 +3693,7 @@ mod tests {
             sort_generation: tab.sort_generation,
             changes,
             needs_refresh: false,
+            visibility,
             ticket: fs_event_stat::begin_stat(&state.ui.fs_event_stat, StatKey::List(0))
                 .expect("stat が進行中でない状態なら取れる"),
         }
@@ -4128,5 +4154,92 @@ mod tests {
                 new_name: r"quiet\a.txt".into(),
             }
         ));
+    }
+
+    /// 背景の再照合は、受け取った表示の規則を検索 FS の `rematch` へ渡す（#2338）。
+    ///
+    /// 落ちる条件: 規則を渡さずに（`None` で）再照合し、隠しフォルダーの中で起きた変更が
+    /// `Upsert` として一覧へ入る。
+    #[test]
+    fn rematch_search_roots_hands_the_visibility_to_the_rematch() {
+        use crate::application::visibility_filter::VisibilityFilter;
+        use crate::domain::live_search::LiveSearchChange;
+        use crate::domain::virtual_path::SearchQuery;
+        use crate::infrastructure::local_filesystem::LocalFileSystem;
+        use crate::infrastructure::search_filesystem::SearchFileSystem;
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
+        let hid = base.join("hid");
+        std::fs::create_dir(&hid).unwrap();
+        std::fs::write(hid.join("x.txt"), b"x").unwrap();
+        let wide: Vec<u16> = hid
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            SetFileAttributesW(windows::core::PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_HIDDEN)
+                .unwrap();
+        }
+        let search_fs = SearchFileSystem::new(
+            std::sync::Arc::new(LocalFileSystem::new()),
+            VirtualPath::Physical(base.clone()),
+            SearchQuery::new("x"),
+        );
+        let events = || vec![(base.clone(), vec![FsEvent::Added(r"hid\x.txt".into())])];
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let upserts = |changes: &[LiveSearchChange]| {
+            changes
+                .iter()
+                .filter(|c| matches!(c, LiveSearchChange::Upsert(_)))
+                .count()
+        };
+
+        let hiding = VisibilityFilter {
+            show_hidden: false,
+            hide: None,
+        };
+        let (changes, needs_refresh) = rematch_search_roots(&search_fs, events(), &hiding, &cancel);
+        assert!(!needs_refresh);
+        assert_eq!(
+            upserts(&changes),
+            0,
+            "隠しフォルダーの中の変更を入れた: {changes:?}"
+        );
+
+        let showing = VisibilityFilter {
+            show_hidden: true,
+            hide: None,
+        };
+        let (changes, _) = rematch_search_roots(&search_fs, events(), &showing, &cancel);
+        assert_eq!(
+            upserts(&changes),
+            1,
+            "隠しを表示する規則なら入る: {changes:?}"
+        );
+    }
+
+    /// 再照合の規則はタブの一時上書き（検索結果の隠しファイル表示トグル）を見る（#2338）。
+    ///
+    /// 落ちる条件: 上書きを見ない `resolve_visibility` で引き、トグルで隠しを出している
+    /// 検索一覧でも再照合だけが隠しフォルダーの配下を落とす。
+    #[test]
+    fn search_rematch_visibility_follows_the_tab_override() {
+        let (mut state, fs) = watchable_state();
+        let listing = show_search_listing(&mut state, fs, PathBuf::from(r"C:\base"), "x");
+        assert!(
+            !DirWatcherController::search_rematch_visibility(&state, 0, &listing).show_hidden,
+            "前提: 上書きが無ければ既定（隠しを出さない）"
+        );
+
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .show_hidden_override = Some((listing.to_canonical_url(), true));
+        assert!(
+            DirWatcherController::search_rematch_visibility(&state, 0, &listing).show_hidden,
+            "タブの一時上書きを見ていない"
+        );
     }
 }

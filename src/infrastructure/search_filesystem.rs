@@ -286,14 +286,17 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
         self.visibility.as_ref().is_some_and(|v| !v.admits(item))
     }
 
-    /// 祖先の段を表示の規則で確かめる判定器（#2338）。`stat` の意味は [`VisibleAncestors`]。
+    /// 祖先の段を表示の規則で確かめる判定器（#2338）。`stat` / `cancel` の意味は
+    /// [`VisibleAncestors`]。
     fn ancestors<'s>(
         &'s self,
         stat: Option<(&'s dyn FileSystem, &'s Path)>,
+        cancel: Option<&'s AtomicBool>,
     ) -> VisibleAncestors<'s> {
         VisibleAncestors {
             visibility: self.visibility.as_ref(),
             stat,
+            cancel,
             memo: HashMap::new(),
         }
     }
@@ -350,18 +353,26 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
 ///
 /// 走査（[`SearchFileSystem::walk`]）は落ちるフォルダーへ降りないので祖先を問わずに済むが、
 /// 索引・サーバーサイド検索の結果と監視イベントは祖先を辿らずに届く。常時非表示パターンは
-/// 段の名前で判定できる。隠し属性は名前に表れないので、`stat` があれば祖先を `get_item` で
-/// 確かめる——索引は同じフォルダーの項目をまとめて返すので、段のパスで答えを覚えておく。
-/// 隠し項目を表示する設定のときは属性を問わないので引かない。
+/// 段の名前で判定できるので、名前で落ちる段は引かずに決める。隠し属性は名前に表れないので、
+/// `stat` があれば残りの段を `get_item` で確かめる——索引は同じフォルダーの項目をまとめて
+/// 返すので、段のパスで答えを覚えておく。隠し項目を表示する設定のときは属性を問わないので
+/// 引かない。
 ///
-/// `stat` が `None`（サーバーサイド検索＝クラウド）は名前だけで判定する。隠し属性を立てるのは
-/// ローカル・シェル・書庫の FS だけで、クラウドの祖先を 1 段ずつ API で引いても答えは変わらない。
-/// 祖先を読めなかったときは落とさない——確かめられないことを理由に消すと、走査なら見える項目が
-/// 索引の時だけ消える。
+/// **費用**: 既定（隠しを出さない）の索引検索では、一致した行の祖先フォルダーの数だけ stat が
+/// 列挙ワーカーで直列に走る（ローカルの属性取得で 1 件あたり数十µs。起点を `C:\` にした広い
+/// 検索で祖先が数万あれば秒の単位になる）。それでも走査（全フォルダーの列挙）より少ない。
+/// 取り消し（`cancel`）が立ったら引くのをやめる——結果はどのみち捨てられる。
+///
+/// `stat` が `None` は名前だけで判定する。渡すのはサーバーサイド検索の経路で、所在の段を
+/// 持つ行を返すのはクラウド（隠し属性を立てない）だけ——ごみ箱検索もこの経路だが、行は
+/// 平坦で所在の段を持たないので判定する祖先が無い。祖先を読めなかったときは落とさない
+/// ——確かめられないことを理由に消すと、走査なら見える項目が索引の時だけ消える。
 struct VisibleAncestors<'a> {
     visibility: Option<&'a VisibilityFilter>,
     /// 祖先を引く基底と、段を連結する起点（`relative_dir` の起点＝検索の起点）。
     stat: Option<(&'a dyn FileSystem, &'a Path)>,
+    /// 立っていたら祖先を引かない（落とさない側へ倒す）。
+    cancel: Option<&'a AtomicBool>,
     /// 段のパス → その段が一覧に出るか。
     memo: HashMap<PathBuf, bool>,
 }
@@ -393,21 +404,24 @@ impl VisibleAncestors<'_> {
         if let Some(&admitted) = self.memo.get(path) {
             return admitted;
         }
-        let item = self
-            .stat
-            .filter(|_| !visibility.show_hidden)
-            .and_then(|(fs, _)| fs.get_item(path).ok())
-            .unwrap_or_else(|| {
-                FileItem::new(
-                    name.to_string(),
-                    path.to_path_buf(),
-                    FileType::Directory,
-                    0,
-                    None,
-                    0,
-                )
-            });
-        let admitted = visibility.admits(&item);
+        // まず名前だけで（属性なしの項目として）判定する。常時非表示パターンで落ちる段は
+        // 属性を問わず落ちるので引かない。
+        let by_name = FileItem::new(
+            name.to_string(),
+            path.to_path_buf(),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        );
+        let cancelled = self.cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        let admitted = visibility.admits(&by_name)
+            && match self.stat {
+                Some((fs, _)) if !visibility.show_hidden && !cancelled => fs
+                    .get_item(path)
+                    .map_or(true, |item| visibility.admits(&item)),
+                _ => true,
+            };
         self.memo.insert(path.to_path_buf(), admitted);
         admitted
     }
@@ -684,7 +698,7 @@ impl SearchFileSystem {
             })?;
         let mut filtered = FilteringSink {
             filter,
-            ancestors: filter.ancestors(None),
+            ancestors: filter.ancestors(None, cancel),
             sink,
         };
         searchable.search(&self.base_path, &self.query, &mut filtered, cancel)
@@ -1161,8 +1175,10 @@ impl FileSystem for SearchFileSystem {
                         };
                         let mut filtered = FilteringSink {
                             filter: &filter,
-                            ancestors: filter
-                                .ancestors(Some((self.base_fs.as_ref(), root.path.as_path()))),
+                            ancestors: filter.ancestors(
+                                Some((self.base_fs.as_ref(), root.path.as_path())),
+                                cancel,
+                            ),
                             sink: &mut prefixed,
                         };
                         index.search(&root.path, &self.query, &mut filtered, cancel)?;
@@ -1371,8 +1387,10 @@ impl crate::domain::live_search::LiveSearchFileSystem for SearchFileSystem {
             visibility.cloned(),
         );
         // 祖先の答えはこのバッチの中で共有する（同じフォルダーのイベントはまとめて届く）。
-        let mut ancestors =
-            filter.ancestors(Some((self.base_fs.as_ref(), search_root.path.as_path())));
+        let mut ancestors = filter.ancestors(
+            Some((self.base_fs.as_ref(), search_root.path.as_path())),
+            cancel,
+        );
         let mut changes = Vec::new();
         for event in events {
             // stat は 1 件ごとに I/O なので、イベントの境目でも取り消しを見る（配下走査と
@@ -5526,11 +5544,12 @@ mod tests {
             visible_names(&search_fs, visibility(false, Some(".git"))),
             vec!["a.txt", "a2.txt"]
         );
-        // vis / hid / .git の 3 段（vis は 2 行で 1 回）。hid\deep は hid で落ちるので引かない。
+        // vis / hid の 2 段（vis は 2 行で 1 回）。hid\deep は hid で落ちるので引かず、.git は
+        // 名前だけで落ちるので引かない。
         assert_eq!(
             counting.stats.load(std::sync::atomic::Ordering::Relaxed),
-            3,
-            "祖先は段ごとに 1 度だけ引く"
+            2,
+            "祖先は段ごとに 1 度だけ、名前で決まらない段だけ引く"
         );
 
         counting
