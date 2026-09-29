@@ -184,6 +184,10 @@ HTTP/OAuth ではなく接続プロファイル + 資格情報で認証するサ
 - 走査の起点は既定では `base` 自身だが、`query.roots`（`in:`, #1400）があればそちらに差し替わる
   （ローカル基底のみ）。`base` は「上へ」の戻り先と「場所」列の基準として残る。除外パターン
   `query.exclude`（`exclude:`）も同じく走査の範囲を決める。
+- `query.flatten`（URL `flatten=1`、#1424）は「サブフォルダーを含めて表示」の全件一致フラグ。
+  条件が 1 つも無い検索は 0 件で終わる規約（`SearchQuery::is_empty`）の例外で、これだけで配下の
+  全項目を返す。Omnibar のトークン文法は持たない。flatten だけの条件の `file_name()` は base の
+  フォルダー名になる（Omnibar 表記が空になるため）。
 - 読み取り専用のビューであり、`join()` した子は `base` 配下の実体を指す。
 - 正規 URL 表現は `search://` スキームを用いる（後述）。検索の実行側は
   [search_backends.md](../development/search_backends.md) を参照。

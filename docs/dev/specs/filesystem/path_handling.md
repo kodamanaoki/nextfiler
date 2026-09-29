@@ -187,6 +187,9 @@ search://file:///C:/Users/foo?q=report&type=pdf&modified_since=2026-01-01&conten
 - 条件は名前（部分一致・ワイルドカードマスク・正規表現 `m/…/`、#2217 / #1444）`q` / 種類 `type` / 更新日時
   `modified_since` / 内容の部分一致 `content` の 4 つ。
   Omnibar のトークン文法（`report type:pdf after:2026-01-01 content:VirtualPath`）と相互変換できる。
+- `flatten=1`（#1424）は「サブフォルダーを含めて表示」の全件一致フラグで、URL にだけ現れる
+  （Omnibar のトークンは無い）。`search://file:///C:/Users/foo?flatten=1` は配下の全項目を返す。
+  値が `1` 以外なら未指定と同じ。
 - 読み取り専用のビュー。`parent()` は `base` へ戻り、`join()` した子は `base` 配下の実体を指す。
 - base の正規 URL 自身が `?` を含むとき（`?e=xxxx` を保持する SharePoint / OneDrive の共有リンク、
   入れ子の `search://`）だけ、base を丸ごとパーセントエンコードして `base=` キーへ退避する
