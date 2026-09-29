@@ -310,7 +310,9 @@ fn evict_to(map: &mut HashMap<String, FolderSizeCacheEntry>, limit: usize) {
     }
 }
 
-fn to_unix_secs(t: SystemTime) -> u64 {
+/// 記録（`measured_at` / `modified`）と同じ秒への丸め。背景確認（#2327）の比較も同じ丸めで行う
+/// （片方だけ変えると `lookup` の照合と食い違う）。
+pub(crate) fn to_unix_secs(t: SystemTime) -> u64 {
     t.duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)

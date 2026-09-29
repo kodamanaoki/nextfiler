@@ -26,7 +26,7 @@ use crate::application::job_manager::{FolderSizePhase, FolderSizeUpdate, JobId};
 use crate::application::roles_updater::ViewId;
 use crate::domain::FileSystem;
 use crate::domain::file_system::FileType;
-use crate::domain::virtual_path::VirtualPath;
+use crate::domain::virtual_path::{VirtualPath, location_match_key};
 use crate::presentation::components::specs::ListViewOperation;
 use crate::presentation::components::toast_notification::ToastOptions;
 use crate::presentation::itemviews::columns;
@@ -60,9 +60,8 @@ pub struct FolderSizeState {
 /// 永続キャッシュ（#1415）に当たって `≈` で復元した 1 行。背景確認（#2327）の単位。
 #[derive(Clone, Debug)]
 pub(crate) struct CachedSizeHit {
-    /// 行の名前。結果を受けたとき、今の一覧から行を引き直すのに使う（安定 ID は再列挙で変わる）。
-    pub name: String,
-    /// キャッシュのキー（正規 URL）。
+    /// キャッシュのキー（正規 URL）。結果を受けたとき、今の一覧から行を引き直すのにも使う
+    /// （安定 ID は再列挙で変わり、名前は合成一覧で重なる）。
     pub url: String,
     /// `Physical` の位置なら実パス。それ以外は背景確認の対象外。
     pub physical: Option<std::path::PathBuf>,
@@ -103,11 +102,7 @@ fn stale_hits(
         let Some(now) = stat(path) else {
             continue;
         };
-        let now_secs = now
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if now_secs != saved {
+        if crate::application::folder_size_cache::to_unix_secs(now) != saved {
             stale.push(hit);
         }
     }
@@ -422,7 +417,6 @@ impl FolderSizeController {
             if let Some(entry) = cache.lookup(&url, item.last_modified) {
                 updates.push((stable_id, entry.bytes));
                 hits.push(CachedSizeHit {
-                    name: item.name.clone(),
                     physical: match location {
                         VirtualPath::Physical(path) => Some(path),
                         _ => None,
@@ -534,9 +528,11 @@ impl FolderSizeController {
     ///    [`FolderSizeCache::invalidate_if_unchanged`] で、確認に使った記録が今も現役のときだけ
     ///    ——確認中に測り直された新しい記録は消さない。
     /// 2. 投入元のタブ（`view_id`。隠れたタブも探す）が今も同じ場所を表示していれば、1 で
-    ///    消せた行だけ `≈` 表示と比較キーを外す。記録が現役だった以上、その行の `≈` はその記録
-    ///    （かそれより古いもの）由来で、外して正しい。1 で消せなかった行（測り直された・監視が
-    ///    先に消した）は触らない。`sort_generation` では照合しない——列挙直後の監視差分
+    ///    消せた行と、記録が既に無い行（別のペインの確認・監視が先に消した）の `≈` 表示と比較キーを
+    ///    外す。行は名前でなく位置のキーで引く（合成一覧には別の場所の同名フォルダーが並ぶ）。
+    ///    記録が測り直しで置き換わっていた行だけは触らない（`≈` がどちらの記録由来か分からない）。
+    ///    外すのは stale な上書きだけなので、その場で測った値は消えない。
+    ///    `sort_generation` では照合しない——列挙直後の監視差分
     ///    （`apply_fs_events`）が無関係な行の変化でも世代を進めるので、結果のほとんどを捨てることになる。
     /// 3. 外したら世代を進め、並びが変わったアクティブタブは解決層を seed し直す
     ///    （[`apply_to_size_column`](Self::apply_to_size_column) と同じ後始末、#1426）。
@@ -544,13 +540,20 @@ impl FolderSizeController {
         let Some(cache) = state.services.folder_size_cache.clone() else {
             return;
         };
-        let invalidated: Vec<&str> = result
+        // 表示を外す行のキー（`location_match_key`）。記録を消せた行に加えて、**記録が既に
+        // 無い**行も外す——同じ記録を別のペイン・タブも `≈` で出していて、先に届いた確認や監視が
+        // 消していることがある（残すと、陳腐と分かった値が次の再列挙まで居座る）。外さないのは
+        // 記録が測り直しで置き換わっていた行だけ（`≈` がどちらの記録由来か分からない）。
+        let discard: Vec<String> = result
             .stale
             .iter()
-            .filter(|hit| cache.invalidate_if_unchanged(&hit.url, &hit.entry))
-            .map(|hit| hit.name.as_str())
+            .filter(|hit| {
+                cache.invalidate_if_unchanged(&hit.url, &hit.entry)
+                    || cache.lookup(&hit.url, None).is_none()
+            })
+            .map(|hit| location_match_key(&hit.url))
             .collect();
-        if invalidated.is_empty() {
+        if discard.is_empty() {
             return;
         }
 
@@ -569,9 +572,20 @@ impl FolderSizeController {
         let Some(lv) = tab.list_view.as_ref() else {
             return;
         };
+        // 行は名前でなく位置のキーで引く。`pinned://` / `tag://` / `search://` の一覧には別の
+        // 場所の同名フォルダーが並ぶ（`apply_cached_sizes` と同じ `child_location_of` で組む）。
+        let listing = &result.listing;
         let mut ids: Vec<usize> = Vec::new();
         lv.for_each_item(&mut |_index, stable_id, item| {
-            if invalidated.contains(&item.name.as_str()) {
+            if !item.file_type.is_dir() || item.file_type == FileType::ParentDir {
+                return;
+            }
+            let Some(location) =
+                crate::application::navigator::child_location_of(listing, &item.name, &item.path)
+            else {
+                return;
+            };
+            if discard.contains(&location_match_key(&location.to_canonical_url())) {
                 ids.push(stable_id);
             }
         });
@@ -991,13 +1005,15 @@ mod tests {
             PathBuf::from(r"C:\hidden\sub"),
             FileType::Directory,
             0,
-            None,
+            Some(secs(500)),
             0,
         );
         let key =
             crate::application::navigator::canonical_url_of(&hidden_path, &sub.name, &sub.path)
                 .expect("正規 URL を持つ");
-        cache.record(&key, totals(777), None, secs(1_000));
+        cache.record(&key, totals(777), Some(secs(500)), secs(1_000));
+        // 背景確認（#2327）の起動も見る。投函先が無いと起こさないので存在しない窓を据える。
+        state.ui.main_window = Some(windows::Win32::Foundation::HWND(std::ptr::dangling_mut()));
 
         DirectoryListingController::handle_list_dir_complete(
             &mut state,
@@ -1025,6 +1041,12 @@ mod tests {
                 .map(String::as_str),
             Some("≈777"),
             "隠れたタブの確定でもキャッシュが適用されるべき"
+        );
+        assert!(
+            state.ui.pane_manager.panes[0].tabs[hidden]
+                .folder_size_check_cancel
+                .is_some(),
+            "隠れたタブの確定でも背景確認を起こすべき（#2327）"
         );
     }
 
@@ -1087,7 +1109,7 @@ mod tests {
         let (_state, _handles, _cache, hits) = listed_with_cached_sub();
 
         assert_eq!(hits.len(), 1, "フォルダー行 1 件だけが当たるはず");
-        assert_eq!(hits[0].name, "sub");
+        assert_eq!(hits[0].url, listing_key(&dir_item("sub")));
         assert_eq!(hits[0].physical.as_deref(), Some(Path::new(r"C:\sub")));
         assert_eq!(hits[0].entry.modified, Some(500));
     }
@@ -1100,7 +1122,7 @@ mod tests {
         let base = hits[0].clone();
         let with = |name: &str, physical: Option<&str>, modified: Option<u64>| {
             let mut hit = base.clone();
-            hit.name = name.to_string();
+            hit.url = name.to_string();
             hit.physical = physical.map(PathBuf::from);
             hit.entry.modified = modified;
             hit
@@ -1120,7 +1142,7 @@ mod tests {
 
         let stale = stale_hits(input, &AtomicBool::new(false), stat);
 
-        let names: Vec<&str> = stale.iter().map(|h| h.name.as_str()).collect();
+        let names: Vec<&str> = stale.iter().map(|h| h.url.as_str()).collect();
         assert_eq!(names, vec!["changed"]);
     }
 
@@ -1231,6 +1253,116 @@ mod tests {
             before,
             "表示順が変わったのに解決層が再投入されていない"
         );
+    }
+
+    /// 記録が既に無い（別のペインの確認・監視が先に消した）行も `≈` を外す。残すと、陳腐と
+    /// 分かった値が次の再列挙まで居座る。
+    #[test]
+    fn checked_result_clears_a_row_whose_entry_is_already_gone() {
+        let (mut state, handles, cache, hits) = listed_with_cached_sub();
+        assert!(
+            cache.invalidate_if_unchanged(&hits[0].url, &hits[0].entry),
+            "前提: 別の確認が先に消した"
+        );
+        let result = checked(&state, hits);
+
+        FolderSizeController::handle_stale_checked(&mut state, result);
+
+        assert!(
+            !handles
+                .cached_cells
+                .lock()
+                .unwrap()
+                .contains_key(&(0, columns::SIZE)),
+            "記録が既に無くても `≈` は外すべき"
+        );
+    }
+
+    /// 行は名前でなく位置のキーで引く。同じ名前でも別の場所の確認結果では外さない
+    /// （`pinned://` / `search://` には別の場所の同名フォルダーが並ぶ）。
+    #[test]
+    fn checked_result_matches_rows_by_location_not_name() {
+        let (mut state, handles, cache, hits) = listed_with_cached_sub();
+        let mut elsewhere = hits[0].clone();
+        elsewhere.url =
+            crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from(r"D:\other\sub"))
+                .to_canonical_url();
+        elsewhere.physical = Some(PathBuf::from(r"D:\other\sub"));
+        let result = checked(&state, vec![elsewhere]);
+
+        FolderSizeController::handle_stale_checked(&mut state, result);
+
+        assert!(
+            handles
+                .cached_cells
+                .lock()
+                .unwrap()
+                .contains_key(&(0, columns::SIZE)),
+            "同名でも別の場所の結果で `C:\\sub` の `≈` を外してはならない"
+        );
+        assert!(
+            cache.lookup(&hits[0].url, None).is_some(),
+            "`C:\\sub` の記録も残るべき"
+        );
+    }
+
+    /// 列挙の確定で背景確認が起き（取り消し印が立て替わる）、次の確定で前の確認が止まる。
+    /// 経路はアクティブタブの確定（`apply_items_to_pane`）。
+    #[test]
+    fn listing_completion_starts_the_check_and_cancels_the_previous_one() {
+        let (mut state, _handles, cache, _hits) = listed_with_cached_sub();
+        // 投函先が無いと起こさないので、存在しない窓を据える（stat は失敗して投函しない）。
+        state.ui.main_window = Some(windows::Win32::Foundation::HWND(std::ptr::dangling_mut()));
+        let items = || vec![dir_item_modified("sub", 500), file_item("a.txt", 10)];
+
+        crate::presentation::windows::window_state::DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            items(),
+            None,
+            true,
+        )
+        .unwrap();
+        let first = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .folder_size_check_cancel
+            .clone()
+            .expect("キャッシュに当たった行があれば確認を起こすはず");
+        assert!(!first.load(Ordering::Relaxed));
+        assert!(!cache.is_empty(), "前提: 記録は残っている");
+
+        crate::presentation::windows::window_state::DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            items(),
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            first.load(Ordering::Relaxed),
+            "次の確定で前の確認を止めるはず"
+        );
+        let second = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .folder_size_check_cancel
+            .clone()
+            .expect("新しい確認を起こすはず");
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
+
+    /// 閉じたタブの確認は止まる。
+    #[test]
+    fn dropping_the_tab_cancels_its_check() {
+        let (mut state, _handles, _cache, _hits) = listed_with_cached_sub();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let path = state.ui.pane_manager.panes[0].get_current_path().clone();
+        let extra = state.ui.pane_manager.panes[0].add_tab(path);
+        state.ui.pane_manager.panes[0].tabs[extra].folder_size_check_cancel = Some(cancel.clone());
+
+        drop(state.ui.pane_manager.panes[0].tabs.remove(extra));
+
+        assert!(cancel.load(Ordering::Relaxed));
     }
 
     // ─── 並べ替えへの反映（#1426） ──────────────────────────────────────────

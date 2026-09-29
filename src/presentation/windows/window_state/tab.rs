@@ -377,6 +377,16 @@ fn next_lv_view_id() -> ViewId {
     ViewId(NEXT_LV_VIEW_ID.fetch_add(1, Ordering::Relaxed))
 }
 
+/// 閉じたタブの陳腐化確認（#2327）を止める。次の確認で止まる経路はタブが残っているときだけで、
+/// 閉じたタブの確認は、遅い NAS では項目ごとの stat が返るまで走り続ける。
+impl Drop for Tab {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.folder_size_check_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 impl Tab {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
