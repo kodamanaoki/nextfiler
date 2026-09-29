@@ -3,7 +3,8 @@ use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_UP,
+    EnableWindow, GetFocus, GetKeyState, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT,
@@ -14,7 +15,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU,
     WS_VISIBLE, WS_VSCROLL,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    DLGC_WANTMESSAGE, MSG, PM_REMOVE, PeekMessageW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR,
+    WM_GETDLGCODE, WM_KILLFOCUS, WM_MOVE,
+};
 use windows::core::{PCWSTR, w};
+
+use crate::presentation::components::path_completion_session::{
+    CompletionEffect, PathCompletionSession,
+};
+use crate::presentation::dialogs::path_completion_popup::{
+    CandidatePopup, WM_NF_PATH_COMPLETION_PICK,
+};
+use crate::presentation::windows::main_window::app_message::{
+    AppMessage, DialogPathCompletionRequest, DialogPathListing, WM_NF_PATH_COMPLETION_LISTING,
+    send_app_message,
+};
 
 use crate::application::history_manager::HistoryManager;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
@@ -97,6 +113,9 @@ const fn dialog_height(rows: usize) -> i32 {
 pub struct FileOperationDialog {
     parent: HWND,
     registered_folder_manager: Arc<RegisteredFolderManager>,
+    /// サブフォルダー補完（#2317）の列挙を頼む主窓。[`with_path_completion`](Self::with_path_completion)
+    /// を通した入口だけ `Some`（リネームや名前の入力では補完しない）。
+    path_completion: Option<HWND>,
 }
 
 /// 圧縮ダイアログで確定した内容（#866 の形式 + #1650 のパスワード + #1454 の圧縮レベル）。
@@ -691,6 +710,42 @@ enum DialogMode {
     RegisteredFolder { cursor: usize, saved_text: String },
 }
 
+/// 入力欄の書き換えの出所（#2317）。循環のモードを抜けるかどうかを決める。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditSource {
+    /// 履歴・登録フォルダーの循環（と、その `Esc` による復元）が書いた。モードは書いた側が決める。
+    Cycling,
+    /// 利用者の打鍵。
+    User,
+    /// 補完の候補の選択・確定。
+    Completion,
+}
+
+impl DialogMode {
+    /// 入力欄が書き換わった後のモード。循環以外の書き換えは循環を抜ける。
+    ///
+    /// 循環中の確定は入力欄の文字列ではなく循環で選んだ場所を返す（`on_command`）ので、抜けないと
+    /// 利用者が打った文字列も、補完で選んだ候補も捨てられて、見えている宛先と違う場所へ運ばれる。
+    fn after_edit(&mut self, source: EditSource) {
+        if source != EditSource::Cycling {
+            *self = DialogMode::Normal;
+        }
+    }
+}
+
+/// 入力欄のサブフォルダー補完（#2317）。
+///
+/// 状態と規則は [`PathCompletionSession`]、候補の窓は [`CandidatePopup`]、列挙は主窓
+/// （[`AppMessage::DialogPathCompletion`] で頼み、[`WM_NF_PATH_COMPLETION_LISTING`] で届く）。
+/// ここはそれらを入力欄のメッセージへつなぐだけ。
+struct DialogCompletion {
+    /// 列挙を頼む主窓。
+    main: HWND,
+    session: PathCompletionSession,
+    /// 入力欄ができてから（`on_create`）作る。
+    popup: Option<CandidatePopup>,
+}
+
 struct DialogState {
     window: HWND,
     edit_handle: HWND,
@@ -709,6 +764,11 @@ struct DialogState {
     /// 名前欄が空のままでは確定させない（#1871）。真にするのは新規フォルダー作成
     /// （[`FileOperationDialog::show_create_dir`]）だけ。
     require_name: bool,
+    /// 入力欄をプログラムで書き換えている最中か。書き換えで届く `EN_CHANGE` を打鍵と区別する
+    /// （補完を始めない・履歴 / 登録フォルダーの循環を抜けない）。
+    programmatic_edit: bool,
+    /// サブフォルダー補完（#2317）。補完を有効にした入口だけ `Some`。
+    completion: Option<DialogCompletion>,
 }
 
 /// 確定（OK / Enter / Shift+Enter）を受け付けてよいか（#1871）。
@@ -747,6 +807,122 @@ impl DialogState {
         }
     }
 
+    /// 入力欄をプログラムで書き換える（履歴・登録フォルダーの循環、`Esc` の復元）。
+    ///
+    /// 借用を外してから書くので `EN_CHANGE` は `on_message` まで届く（OK の有効・無効を
+    /// 合わせるため）。打鍵とは見なさないよう、書いている間だけ `programmatic_edit` を立てる。
+    fn write_edit_programmatically(cell: &RefCell<DialogState>, text: &str) {
+        let edit_handle = {
+            let mut state = cell.borrow_mut();
+            state.programmatic_edit = true;
+            state.edit_handle
+        };
+        Self::set_edit_text(edit_handle, text);
+        cell.borrow_mut().programmatic_edit = false;
+    }
+
+    /// 補完の効果を画面と主窓へ写す（#2317）。
+    ///
+    /// `self` を借りたまま書くので、`SetText` の書き換えの `EN_CHANGE` は `dialog_wnd_proc` の
+    /// `try_borrow_mut` で弾かれて `on_message` に届かない（打鍵として補完へ戻らない）。その
+    /// `EN_CHANGE` が担うはずの 2 つ——循環のモードを抜けることと OK の有効・無効——はここで行う。
+    fn apply_completion(&mut self, window: HWND, effects: Vec<CompletionEffect>) {
+        let (edit_handle, font) = (self.edit_handle, self.h_font);
+        let Some(completion) = self.completion.as_mut() else {
+            return;
+        };
+        let mut wrote = false;
+        for effect in effects {
+            match effect {
+                CompletionEffect::SetText(text) => {
+                    Self::set_edit_text(edit_handle, &text);
+                    self.mode.after_edit(EditSource::Completion);
+                    wrote = true;
+                }
+                CompletionEffect::Show { items, selected } => {
+                    if let Some(popup) = completion.popup.as_mut() {
+                        popup.show(&items, selected, font);
+                    }
+                }
+                CompletionEffect::Select(index) => {
+                    if let Some(popup) = completion.popup.as_ref() {
+                        popup.select(index);
+                    }
+                }
+                CompletionEffect::Hide => {
+                    if let Some(popup) = completion.popup.as_ref() {
+                        popup.hide();
+                    }
+                }
+                // 主窓へは同期で送る。主窓の受け側は列挙を投げるだけで、このダイアログへは
+                // 送り返さない（結果は後で `TreeExpandComplete` から届く）。
+                CompletionEffect::Request(parent_text) => {
+                    send_app_message(
+                        completion.main,
+                        AppMessage::DialogPathCompletion(DialogPathCompletionRequest::Start {
+                            dialog: window,
+                            parent_text,
+                        }),
+                    );
+                }
+                CompletionEffect::Cancel => {
+                    send_app_message(
+                        completion.main,
+                        AppMessage::DialogPathCompletion(DialogPathCompletionRequest::Cancel {
+                            dialog: window,
+                        }),
+                    );
+                }
+            }
+        }
+        if wrote {
+            self.sync_ok_enabled(window);
+        }
+    }
+
+    /// 候補が開いているか（#2317）。`↑` / `↓` / `Tab` / `Esc` の意味が変わる条件。
+    fn completion_open(&self) -> bool {
+        self.completion
+            .as_ref()
+            .is_some_and(|completion| completion.session.is_open())
+    }
+
+    /// 候補を閉じる（フォーカス喪失・ダイアログの移動や非活性化）。取得済みの一覧は残す。
+    fn dismiss_completion(&mut self, window: HWND) {
+        if let Some(effects) = self
+            .completion
+            .as_mut()
+            .and_then(|completion| completion.session.dismiss())
+        {
+            self.apply_completion(window, effects);
+        }
+    }
+
+    /// 候補が開いている間のキー（#2317）。消費したら `true`。
+    ///
+    /// `↑` / `↓` は候補の選択、`Tab`（`Shift` なし）は確定して次の階層へ、`Esc` は候補だけを
+    /// 閉じる。閉じていれば何もせず `false`（従来の履歴・登録フォルダーの循環、フォーカス巡回、
+    /// ダイアログの取り消しへ）。
+    fn on_completion_key(&mut self, window: HWND, vk: u16) -> bool {
+        let text = Self::get_edit_text(self.edit_handle);
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        let Some(completion) = self.completion.as_mut() else {
+            return false;
+        };
+        let effects = match vk {
+            v if v == VK_DOWN.0 => completion.session.move_selection(true),
+            v if v == VK_UP.0 => completion.session.move_selection(false),
+            v if v == VK_TAB.0 && !shift => completion.session.accept(&text),
+            v if v == VK_ESCAPE.0 => completion.session.dismiss(),
+            _ => None,
+        };
+        let Some(effects) = effects else {
+            return false;
+        };
+        self.apply_completion(window, effects);
+        true
+    }
+
     unsafe extern "system" fn edit_subclass_proc(
         window: HWND,
         message: u32,
@@ -763,9 +939,65 @@ impl DialogState {
         }
 
         let old_proc = unsafe { GetPropW(window, w!("old_proc")).0 as isize };
+        let call_old = |message: u32, wparam: WPARAM, lparam: LPARAM| unsafe {
+            CallWindowProcW(
+                Some(std::mem::transmute::<
+                    isize,
+                    unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+                >(old_proc)),
+                window,
+                message,
+                wparam,
+                lparam,
+            )
+        };
+
+        // 候補が開いている間だけ `Tab` と `Esc` を入力欄が受け取る（#2317）。モーダルループの
+        // `IsDialogMessageW` はこれらを入力欄へ配らずに処理する（`Tab` はフォーカス巡回、`Esc` は
+        // `IDCANCEL`）ので、`WM_KEYDOWN` の分岐だけを書いても一度も通らない（#1410 と同型）。
+        if message == WM_GETDLGCODE {
+            let code = call_old(message, wparam, lparam);
+            let msg = lparam.0 as *const MSG;
+            let wants = !msg.is_null() && {
+                let msg = unsafe { &*msg };
+                let vk = msg.wParam.0 as u16;
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                msg.message == WM_KEYDOWN
+                    && ((vk == VK_TAB.0 && !shift) || vk == VK_ESCAPE.0)
+                    && unsafe { (*state_ptr).try_borrow() }
+                        .is_ok_and(|state| state.completion_open())
+            };
+            return if wants {
+                LRESULT(code.0 | DLGC_WANTMESSAGE as isize)
+            } else {
+                code
+            };
+        }
+
+        if message == WM_KILLFOCUS
+            && let Ok(mut state) = unsafe { (*state_ptr).try_borrow_mut() }
+        {
+            state.dismiss_completion(parent_hwnd);
+        }
 
         if message == WM_KEYDOWN {
             let vk = wparam.0 as u16;
+
+            if [VK_UP.0, VK_DOWN.0, VK_TAB.0, VK_ESCAPE.0].contains(&vk)
+                && let Ok(mut state) = unsafe { (*state_ptr).try_borrow_mut() }
+                && state.on_completion_key(parent_hwnd, vk)
+            {
+                drop(state);
+                if vk == VK_TAB.0 || vk == VK_ESCAPE.0 {
+                    // 対になる `WM_CHAR`（`	` / ESC）は用済み。入力欄へ届くと警告音が鳴る。
+                    let mut pending = MSG::default();
+                    unsafe {
+                        let _ =
+                            PeekMessageW(&mut pending, Some(window), WM_CHAR, WM_CHAR, PM_REMOVE);
+                    }
+                }
+                return LRESULT(0);
+            }
 
             if vk == VK_RETURN.0 {
                 unsafe {
@@ -782,7 +1014,6 @@ impl DialogState {
             if vk == VK_ESCAPE.0
                 && let Ok(mut state) = unsafe { (*state_ptr).try_borrow_mut() }
             {
-                let edit_handle = state.edit_handle;
                 let saved = match &state.mode {
                     DialogMode::Normal => None,
                     DialogMode::History { saved_text, .. } => Some(saved_text.clone()),
@@ -791,7 +1022,7 @@ impl DialogState {
                 if let Some(text) = saved {
                     state.mode = DialogMode::Normal;
                     drop(state);
-                    Self::set_edit_text(edit_handle, &text);
+                    Self::write_edit_programmatically(unsafe { &*state_ptr }, &text);
                     return LRESULT(0);
                 }
             }
@@ -816,7 +1047,10 @@ impl DialogState {
                                 saved_text,
                             };
                             drop(state);
-                            Self::set_edit_text(edit_handle, &first_display);
+                            Self::write_edit_programmatically(
+                                unsafe { &*state_ptr },
+                                &first_display,
+                            );
                         } else {
                             // 登録フォルダーモードへ遷移
                             let folders = state.registered_folder_manager.get();
@@ -831,7 +1065,10 @@ impl DialogState {
                                 saved_text,
                             };
                             drop(state);
-                            Self::set_edit_text(edit_handle, &first_display);
+                            Self::write_edit_programmatically(
+                                unsafe { &*state_ptr },
+                                &first_display,
+                            );
                         }
                     }
 
@@ -851,14 +1088,17 @@ impl DialogState {
                                     saved_text,
                                 };
                                 drop(state);
-                                Self::set_edit_text(edit_handle, &display);
+                                Self::write_edit_programmatically(unsafe { &*state_ptr }, &display);
                             }
                         } else {
                             // 新しい履歴へ、または Normal に戻る
                             if cursor == 0 {
                                 state.mode = DialogMode::Normal;
                                 drop(state);
-                                Self::set_edit_text(edit_handle, &saved_text);
+                                Self::write_edit_programmatically(
+                                    unsafe { &*state_ptr },
+                                    &saved_text,
+                                );
                             } else {
                                 let new_cursor = cursor - 1;
                                 let path = state.history[new_cursor].clone();
@@ -868,7 +1108,7 @@ impl DialogState {
                                     saved_text,
                                 };
                                 drop(state);
-                                Self::set_edit_text(edit_handle, &display);
+                                Self::write_edit_programmatically(unsafe { &*state_ptr }, &display);
                             }
                         }
                     }
@@ -889,14 +1129,17 @@ impl DialogState {
                                     saved_text,
                                 };
                                 drop(state);
-                                Self::set_edit_text(edit_handle, &display);
+                                Self::write_edit_programmatically(unsafe { &*state_ptr }, &display);
                             }
                         } else {
                             // 前の登録フォルダーへ、または Normal に戻る
                             if cursor == 0 {
                                 state.mode = DialogMode::Normal;
                                 drop(state);
-                                Self::set_edit_text(edit_handle, &saved_text);
+                                Self::write_edit_programmatically(
+                                    unsafe { &*state_ptr },
+                                    &saved_text,
+                                );
                             } else {
                                 let new_cursor = cursor - 1;
                                 let path = folders[new_cursor].path.clone();
@@ -906,7 +1149,7 @@ impl DialogState {
                                     saved_text,
                                 };
                                 drop(state);
-                                Self::set_edit_text(edit_handle, &display);
+                                Self::write_edit_programmatically(unsafe { &*state_ptr }, &display);
                             }
                         }
                     }
@@ -916,18 +1159,7 @@ impl DialogState {
             }
         }
 
-        unsafe {
-            CallWindowProcW(
-                Some(std::mem::transmute::<
-                    isize,
-                    unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-                >(old_proc)),
-                window,
-                message,
-                wparam,
-                lparam,
-            )
-        }
+        call_old(message, wparam, lparam)
     }
 
     /// 任意行の本体コントロールの矩形（実 DPI）。作成時も DPI 変更時も**同じ式**を通す。
@@ -1307,6 +1539,9 @@ impl DialogHandler for DialogState {
 
         self.window = window;
         self.edit_handle = edit_h;
+        if let Some(completion) = self.completion.as_mut() {
+            completion.popup = Some(CandidatePopup::new(window, edit_h));
+        }
 
         // Subclass Edit control
         let old_proc = unsafe {
@@ -1530,8 +1765,47 @@ impl DialogHandler for DialogState {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<LRESULT> {
-        if message != WM_COMMAND {
-            return None;
+        match message {
+            // 主窓からの列挙結果（#2317）。載せ物は送信側のスタックにあり、送信中だけ読める。
+            WM_NF_PATH_COMPLETION_LISTING => {
+                let listing = unsafe { &*(lparam.0 as *const DialogPathListing) };
+                let text = Self::get_edit_text(self.edit_handle);
+                // 取得中にフォーカスが入力欄を離れていたら候補は開かない（`on_listing` の約束）。
+                let focused = unsafe { GetFocus() } == self.edit_handle;
+                if let Some(completion) = self.completion.as_mut() {
+                    let effects = completion.session.on_listing(
+                        &listing.parent_text,
+                        listing.names.clone(),
+                        &text,
+                        focused,
+                    );
+                    self.apply_completion(window, effects);
+                }
+                return Some(LRESULT(0));
+            }
+            // 候補の行のクリック（#2317）。フォーカスは入力欄に残っている。
+            WM_NF_PATH_COMPLETION_PICK => {
+                if let Some(effects) = self
+                    .completion
+                    .as_mut()
+                    .and_then(|completion| completion.session.accept_index(wparam.0))
+                {
+                    self.apply_completion(window, effects);
+                }
+                return Some(LRESULT(0));
+            }
+            // 候補の窓は入力欄の位置へ置いたまま追従しないので、ダイアログが動いたら・
+            // 非活性になったら閉じる。
+            WM_MOVE => {
+                self.dismiss_completion(window);
+                return None;
+            }
+            WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
+                self.dismiss_completion(window);
+                return None;
+            }
+            WM_COMMAND => {}
+            _ => return None,
         }
         let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
         // 名前欄の編集を拾って OK の有効・無効を合わせる（#1871）。名前欄には制御 id を
@@ -1539,6 +1813,16 @@ impl DialogHandler for DialogState {
         // `WM_COMMAND` 経路へも流す——ここで吸うと `ID_OK` 等が届かなくなる。
         if notify == EN_CHANGE && lparam.0 == self.edit_handle.0 as isize {
             self.sync_ok_enabled(window);
+            if self.programmatic_edit {
+                self.mode.after_edit(EditSource::Cycling);
+            } else {
+                self.mode.after_edit(EditSource::User);
+                let text = Self::get_edit_text(self.edit_handle);
+                if let Some(completion) = self.completion.as_mut() {
+                    let effects = completion.session.on_user_edit(&text);
+                    self.apply_completion(window, effects);
+                }
+            }
             return None;
         }
         if notify != CBN_SELCHANGE {
@@ -1579,7 +1863,18 @@ impl FileOperationDialog {
         Self {
             parent,
             registered_folder_manager,
+            path_completion: None,
         }
+    }
+
+    /// 入力欄にサブフォルダーの補完を付ける（#2317）。`main` は列挙を頼む主窓。
+    ///
+    /// 付けるのはフォルダーの場所を打つ入口（移動先・コピー / 移動の宛先・展開先・リンクの
+    /// 宛先）だけ。開く側は `WindowState` の借用を持たない区間（#1940 の区間 2）にいること——
+    /// 打鍵のたびに主窓へ同期で送り、主窓はそこで `&mut WindowState` を作る。
+    pub fn with_path_completion(mut self, main: HWND) -> Self {
+        self.path_completion = Some(main);
+        self
     }
 
     pub fn show(
@@ -1828,6 +2123,12 @@ impl FileOperationDialog {
                 })
                 .collect(),
             require_name,
+            programmatic_edit: false,
+            completion: self.path_completion.map(|main| DialogCompletion {
+                main,
+                session: PathCompletionSession::default(),
+                popup: None,
+            }),
         }));
 
         // Raw pointer to pass to CreateWindow
@@ -1856,6 +2157,21 @@ impl FileOperationDialog {
 
         // Re-acquire Rc to get result
         let state = unsafe { Rc::from_raw(state_ptr) };
+        // 補完の後始末（#2317）: 取得中の列挙を取り消して主窓の控えを空にする。`on_destroy` では
+        // できない——OK / Enter / Esc / × はどれも `dialog_wnd_proc` が状態を借りたまま
+        // `DestroyWindow` する（`on_command` / `on_close`）ので、そこで届く `WM_DESTROY` は借用に
+        // 弾かれて `on_destroy` まで来ない。ループを抜けたここはどの閉じ方でも必ず通る。
+        {
+            let mut state = state.borrow_mut();
+            if let Some(effects) = state
+                .completion
+                .as_mut()
+                .map(|completion| completion.session.reset())
+            {
+                state.apply_completion(handle, effects);
+            }
+            state.completion = None;
+        }
         let state = state.borrow();
         // 任意行の確定値を宣言順のまま返す。行が無い経路の呼び出し側は空の `Vec` を捨てる。
         let extra: Vec<ExtraRowKind> = state.extra_rows.iter().map(|r| r.kind.clone()).collect();
@@ -1867,6 +2183,30 @@ impl FileOperationDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 循環中に利用者が打つ・補完で候補を選ぶと循環を抜ける（抜けないと確定が循環で選んだ場所を
+    /// 返し、見えている宛先と違う場所へ運ぶ）。循環自身の書き換えではモードを保つ。
+    #[test]
+    fn edits_other_than_cycling_leave_the_cycling_mode() {
+        let cycling = || DialogMode::History {
+            cursor: 1,
+            saved_text: "x".into(),
+        };
+        for source in [EditSource::User, EditSource::Completion] {
+            let mut mode = cycling();
+            mode.after_edit(source);
+            assert!(matches!(mode, DialogMode::Normal), "{source:?}");
+            let mut mode = DialogMode::RegisteredFolder {
+                cursor: 0,
+                saved_text: String::new(),
+            };
+            mode.after_edit(source);
+            assert!(matches!(mode, DialogMode::Normal), "{source:?}");
+        }
+        let mut mode = cycling();
+        mode.after_edit(EditSource::Cycling);
+        assert!(matches!(mode, DialogMode::History { cursor: 1, .. }));
+    }
 
     /// 名前が要るダイアログ（新規フォルダー作成）は**空のままでは確定しない**（#1871）。
     ///

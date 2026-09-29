@@ -7890,8 +7890,9 @@ impl FileOperationController {
         };
         let dialog_service = ctx.dialog_service.clone();
         // --- 2. モーダル中: 借用ゼロ ---
+        // 展開先はフォルダーの場所なので補完付きの入口で開く（#2317。書庫全体の展開先と同じ）。
         let dest_path_str = dialog_service
-            .show_input_dialog(
+            .show_folder_input_dialog(
                 window,
                 crate::fl!("toolbar-unpack").as_str(),
                 initial_dest,
@@ -7901,7 +7902,7 @@ impl FileOperationController {
                 ctx.registered_folder_manager,
             )
             .unwrap_or_else(|e| {
-                log::error!("show_input_dialog failed: {}", e);
+                log::error!("show_folder_input_dialog failed: {}", e);
                 None::<String>
             })
             .filter(|p| !p.is_empty());

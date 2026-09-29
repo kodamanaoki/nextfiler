@@ -357,8 +357,8 @@ Files v4.1.5 のパンくず右クリックに倣ったもので、現在地へ�
 [`components/path_completion.rs`](../../../../src/presentation/components/path_completion.rs)、
 状態と非同期列挙は
 [`window_state/omnibar_path_completion.rs`](../../../../src/presentation/windows/window_state/omnibar_path_completion.rs)
-（`OmnibarController` への `impl`）が持ちます。移動先ダイアログなど別の入力欄へ広げるときも、
-まず前者の純粋な規則をそのまま使うことを想定しています。
+（`OmnibarController` への `impl`）が持ちます。移動先ダイアログなど別の入力欄へも、同じ純粋な規則
+（`components/path_completion.rs`）をそのまま使って広げてあります（§11.7、#2317）。
 
 ### 11.1 入力の分け方と補完する親
 
@@ -454,6 +454,54 @@ EDIT の文字列で前方一致する行を自動選択するため、選択行
 
 ### 11.6 未対応の入口
 
-**この補完を持つのは Omnibar の `Edit` だけ**です。移動先
-（Goto、`L`）ダイアログとコピー/移動の宛先ダイアログ（`FileOperationDialog`）は同じ純粋な規則
-（`components/path_completion.rs`）を使って別 Issue で展開する予定で、現時点では補完しません。
+補完を持つのは Omnibar の `Edit` と、移動先・宛先ダイアログ（§11.7）の入力欄だけです。リネーム・
+新規作成・名前入力など、フォルダーの場所を打つのではない入力欄には広げていません。
+
+### 11.7 移動先・宛先ダイアログへの拡張（#2317）
+
+移動先（Goto、`L`）ダイアログ、コピー / 移動の宛先ダイアログ（1 ペイン・#1403 の 2 ペイン確認・
+別名コピー / 移動）、展開先ダイアログ、リンク作成の宛先ダイアログ（いずれも
+[`dialogs/file_operation_dialog.rs`](../../../../src/presentation/dialogs/file_operation_dialog.rs)、
+`FileOperationDialog::with_path_completion` でオプトイン）にも同じ補完を付けています。
+リネーム・名前入力などフォルダーの場所を打たない用途は対象外です。
+
+Omnibar は COMBOBOX のドロップダウンをそのまま使えますが、これらのダイアログの入力欄は単一の
+`EDIT`（§4）なので構成が分かれます。
+
+- **規則**は §11.1〜11.3 と同じ
+  [`components/path_completion.rs`](../../../../src/presentation/components/path_completion.rs)
+  を共用します。補完する親の判定（絶対の物理パス・共有名つき UNC・SFTP/FTP/WebDAV/S3。
+  Google Drive/Box・書庫・シェル等は対象外）も変わりません。
+- **状態機械**は Win32 を持たない新規
+  [`components/path_completion_session.rs`](../../../../src/presentation/components/path_completion_session.rs)
+  （`PathCompletionSession`）が打鍵・候補・選択を管理し、画面へ反映すべき効果を値で返します。
+- **候補の窓**は新規
+  [`dialogs/path_completion_popup.rs`](../../../../src/presentation/dialogs/path_completion_popup.rs)
+  の `CandidatePopup`（`WS_EX_NOACTIVATE` の `WS_POPUP` + `LISTBOX` 1 枚）が担います。入力欄の
+  直下（入らなければ上）へ最大 10 行を出し、ダイアログの配色に合わせます。**フォーカスを取りません**
+  ——打鍵は入力欄が受け続ける必要があり、候補窓が activate すると入力欄の `WM_KILLFOCUS` で候補を
+  閉じる規則と衝突するためです。クリックでの確定は既定のフォーカス移動を経由せず、指した行を
+  `WM_NF_PATH_COMPLETION_PICK` でダイアログへ知らせます。
+- **列挙の投入・完了の受け取り**は主窓側の新規
+  [`windows/window_state/dialog_path_completion.rs`](../../../../src/presentation/windows/window_state/dialog_path_completion.rs)
+  の `DialogPathCompletionController` が持ちます。ダイアログはモーダル中で主窓の状態を持たないため、
+  `AppMessage::DialogPathCompletion`（`Start` / `Cancel`、同期送信）で要求し、アドレスバーの補完
+  （#1377）と同じ `request_completion_listing`（`ExpansionTarget::DialogPathCompletion` の
+  `TreeExpansionJob`）で列挙を投げます。完了は `TreeExpandComplete` で主窓へ届き、控え
+  （`UIComponents::dialog_path_completion`。モーダルは同時に 1 枚なので 1 本）と照合してから、
+  借用を閉じたうえで `WM_NF_PATH_COMPLETION_LISTING`（`SendMessageW` の同期送信、`LPARAM` は
+  `DialogPathListing` へのポインタ）でダイアログへ転送します。詳細は
+  [async_message_flow.md](../../architecture/async_message_flow.md) §2 を参照。
+- **キー**は候補が開いている間だけ ↑↓＝候補選択（選んだ行の文字列を入力欄へ写す）、
+  `Tab`＝確定して次の階層の補完を続けて始める、`Esc`＝候補だけを閉じる（ダイアログは閉じない）、
+  `Enter`＝表示中の文字列のまま OK。`Tab` と `Esc` は、モーダルダイアログのメッセージポンプ
+  （`IsDialogMessageW`）がこの 2 キーを先取りしてしまうため、`WM_GETDLGCODE` へ候補が開いている間
+  だけ `DLGC_WANTMESSAGE` を返して自前で受けます。候補が閉じていれば従来どおり ↑＝履歴・
+  ↓＝登録フォルダーの循環（`DialogMode`）、`Tab`＝フォーカス巡回、`Esc`＝ダイアログの取り消しです。
+- **閉じる契機**は、入力欄のフォーカス喪失（`WM_KILLFOCUS`）・ダイアログの移動（`WM_MOVE`）・
+  非活性化（`WM_ACTIVATE` の `WA_INACTIVE`）、ダイアログの破棄（取得中の列挙も取り消す）です。
+- 利用者の打鍵（プログラムの書き換えでない `EN_CHANGE`）は、履歴・登録フォルダーの循環モード
+  （`DialogMode::History` / `DialogMode::RegisteredFolder`）を `DialogMode::Normal` へ戻します。
+  循環中の確定は入力欄の文字列ではなく循環で選んだ履歴・登録フォルダーの場所を返すので、
+  戻さないと打った（補完で確定した）文字列が捨てられてしまうためです（登録フォルダーの循環は
+  [registered_folders.md](../operations/registered_folders.md) §3.1 も参照）。

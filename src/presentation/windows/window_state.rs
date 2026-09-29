@@ -5,6 +5,7 @@
 pub mod archive_encoding_controller;
 pub mod archive_password_controller;
 pub mod closed_tabs;
+pub mod dialog_path_completion;
 pub mod dir_watcher_controller;
 pub mod directory_listing_controller;
 pub mod disk_space;
@@ -75,6 +76,7 @@ pub mod watch_state;
 pub use archive_encoding_controller::ArchiveEncodingController;
 pub use archive_password_controller::ArchivePasswordController;
 pub use closed_tabs::{ClosedTab, ClosedTabHistory};
+pub use dialog_path_completion::DialogPathCompletionController;
 pub use dir_watcher_controller::DirWatcherController;
 pub use directory_listing_controller::DirectoryListingController;
 pub use disk_space::DiskSpaceState;

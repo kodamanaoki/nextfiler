@@ -26,6 +26,7 @@ pub mod layout_constants;
 pub mod modal_parent;
 pub mod notification_history_dialog;
 pub mod overwrite_confirm_dialog;
+pub mod path_completion_popup;
 pub mod property_dialog;
 pub mod registered_folder_dialog;
 pub mod s3_connect_dialog;

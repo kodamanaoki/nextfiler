@@ -105,6 +105,11 @@ enum AddressBarMode {
 > アドレスバーの ↑（VK_UP）は入力履歴（`History`）の呼び出しに割り当てられている。登録フォルダーは
 > ↓（VK_DOWN）側に対応する。詳細は [keyboard.md](keyboard.md) を参照。
 
+移動先・宛先ダイアログ（`FileOperationDialog`。[layout.md](../ui/layout.md) §4）も、上と同じ
+`DialogMode::RegisteredFolder` による ↓ 循環を持つ。利用者の打鍵（プログラムの書き換えでない
+`EN_CHANGE`）は循環モードを `Normal` へ戻す——戻さないと確定が循環中の控えを指したままになり、
+打った文字列が捨てられてしまうため（#2317）。
+
 ### 3.2 登録フォルダーダイアログ
 
 `src/presentation/dialogs/registered_folder_dialog.rs`。登録フォルダーを一覧表示する独立ダイアログ。

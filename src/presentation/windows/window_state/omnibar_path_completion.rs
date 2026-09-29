@@ -23,8 +23,38 @@ use crate::domain::FileItem;
 use crate::domain::error::AppError;
 use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::path_completion::{
-    CANDIDATE_LIMIT, accept_text, candidate_text, parent_location, rank, split_input,
+    CANDIDATE_LIMIT, accept_text, candidate_text, folder_names, parent_location, rank, split_input,
 };
+
+/// 親の綴り `parent_text` の子フォルダーの列挙を投げる。補完しない親・解決できない親なら `None`。
+///
+/// アドレスバー（#1377）と移動先・宛先ダイアログ（#2317）が共有する。違うのは完了の宛先
+/// `target` だけで、どの親を補完するか・FS をどう解決するか・隠しフォルダーをどう扱うかは
+/// 入力欄によらず同じでなければならない。
+pub(super) fn request_completion_listing(
+    state: &mut WindowState,
+    parent_text: &str,
+    target: ExpansionTarget,
+) -> Option<JobId> {
+    let location = parent_location(parent_text)?;
+    // FS の解決はフライアウトと同じくアクティブペインの `Navigator` に委ねる。失敗（未ログインの
+    // クラウド・未接続の接続先）は黙って補完しない——打鍵のたびにログイン確認やエラーを
+    // 出すわけにはいかない。
+    let active_idx = state.ui.pane_manager.active_pane_index();
+    let fs = state.ui.pane_manager.panes[active_idx]
+        .active_tab_mut()
+        .navigator
+        .resolve_fs(&location)
+        .ok()?;
+    // 隠しフォルダーの扱いは一覧・ツリー・フライアウトと同じ解決（#835 / #1457）。
+    let visibility = DirectoryListingController::resolve_visibility(state, &location);
+    state.services.job_manager.as_ref()?.request_tree_expansion(
+        fs,
+        location.to_fs_path(),
+        target,
+        visibility,
+    )
+}
 
 impl OmnibarController {
     /// パス編集中に入力が変わったとき（`CBN_EDITCHANGE`）。
@@ -61,30 +91,9 @@ impl OmnibarController {
             return;
         }
         Self::cancel_path_completion(state);
-        let Some(location) = parent_location(parent_text) else {
-            return;
-        };
-        // FS の解決はフライアウトと同じくアクティブペインの `Navigator` に委ねる。失敗（未ログインの
-        // クラウド・未接続の接続先）は黙って補完しない——打鍵のたびにログイン確認やエラーを
-        // 出すわけにはいかない。
-        let active_idx = state.ui.pane_manager.active_pane_index();
-        let Ok(fs) = state.ui.pane_manager.panes[active_idx]
-            .active_tab_mut()
-            .navigator
-            .resolve_fs(&location)
+        let Some(job_id) =
+            request_completion_listing(state, parent_text, ExpansionTarget::PathCompletion)
         else {
-            return;
-        };
-        // 隠しフォルダーの扱いは一覧・ツリー・フライアウトと同じ解決（#835 / #1457）。
-        let visibility = DirectoryListingController::resolve_visibility(state, &location);
-        let Some(job_id) = state.services.job_manager.as_ref().and_then(|jm| {
-            jm.request_tree_expansion(
-                fs,
-                location.to_fs_path(),
-                ExpansionTarget::PathCompletion,
-                visibility,
-            )
-        }) else {
             return;
         };
         state.ui.ui_components.path_completion = Some(PathCompletionState {
@@ -113,22 +122,7 @@ impl OmnibarController {
             Self::cancel_path_completion(state);
             return;
         }
-        // 失敗（アクセス拒否・通信断）も空一覧として持つ。候補を出さないだけで、エラーは
-        // 知らせない——打っている最中の入力欄へ割り込むほどの事象ではなく、`Enter` で移動すれば
-        // そこで通常のエラーとして出る。
-        // 列挙には親を指す `..`（と `.`）が混ざる（フライアウトの `flyout_children` と同じく除く）。
-        // 残すと `C:\Windows\..` が候補に並び、`Tab` で親へ戻る偽の「子フォルダー」になる。
-        completion.listing = PathListing::Ready(
-            result
-                .map(|items| {
-                    items
-                        .into_iter()
-                        .map(|item| item.name)
-                        .filter(|name| name != "." && name != "..")
-                        .collect()
-                })
-                .unwrap_or_default(),
-        );
+        completion.listing = PathListing::Ready(folder_names(result));
         let parent_text = completion.parent_text.clone();
         let text = state
             .ui

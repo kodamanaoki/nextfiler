@@ -457,6 +457,11 @@ pub enum ExpansionTarget {
     /// セグメントの親**で、結果は候補ドロップダウンへ流す。フライアウトと同じく、どの要求かは
     /// `job_id` が識別する（照合する親の綴りは要求側が控える）。
     PathCompletion,
+    /// 移動先・宛先ダイアログの入力欄のサブフォルダー補完（#2317）。列挙するものは
+    /// [`PathCompletion`](Self::PathCompletion) と同じだが、結果はメインウィンドウの状態では
+    /// なく**モーダル中のダイアログ**へ転送する。宛先のダイアログと照合する親の綴りは、主窓側の
+    /// 控え（`dialog_path_completion`）が `job_id` と組で持つ。
+    DialogPathCompletion,
 }
 
 /// `AppMessage::TreeExpandComplete` のペイロード。

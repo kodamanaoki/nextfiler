@@ -55,6 +55,38 @@ pub trait DialogService: Send + Sync {
         >,
     ) -> anyhow::Result<Option<String>>;
 
+    /// フォルダーの場所を打たせる入力ダイアログ（部分展開の展開先など）。[`show_input_dialog`]
+    /// と同じダイアログに、サブフォルダーの補完（#2317）を付けて開く。
+    ///
+    /// 名前を打たせる用途（リネーム・複製名・タブ名）と入口を分けるのは、補完を場所の入力にだけ
+    /// 載せるため。既定の実装は補完の無い [`show_input_dialog`] へ委ねる（テスト用の実装は
+    /// 補完を持たないので、記録も同じ入口に集まる）。
+    ///
+    /// [`show_input_dialog`]: Self::show_input_dialog
+    #[allow(clippy::too_many_arguments)]
+    fn show_folder_input_dialog(
+        &self,
+        parent: HWND,
+        title: &str,
+        initial_value: &str,
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<String>> {
+        self.show_input_dialog(
+            parent,
+            title,
+            initial_value,
+            history,
+            h_font,
+            history_manager,
+            registered_folder_manager,
+        )
+    }
+
     /// 新規フォルダー作成ダイアログを表示する（#1412 / #1483）。
     ///
     /// `show_input_dialog` と別の入口にしてあるのは、「選択項目をこのフォルダーへ移動する」
@@ -429,6 +461,27 @@ impl DialogService for WindowsDialogService {
         dialog.show(title, initial_value, history, h_font)
     }
 
+    fn show_folder_input_dialog(
+        &self,
+        parent: HWND,
+        title: &str,
+        initial_value: &str,
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<String>> {
+        let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+            parent,
+            history_manager,
+            registered_folder_manager,
+        )
+        .with_path_completion(parent);
+        dialog.show(title, initial_value, history, h_font)
+    }
+
     fn show_create_dir_dialog(
         &self,
         parent: HWND,
@@ -505,7 +558,8 @@ impl DialogService for WindowsDialogService {
             parent,
             history_manager,
             registered_folder_manager,
-        );
+        )
+        .with_path_completion(parent);
         dialog.show_extract(title, initial_value, initially_checked, history, h_font)
     }
 
@@ -529,7 +583,8 @@ impl DialogService for WindowsDialogService {
             parent,
             history_manager,
             registered_folder_manager,
-        );
+        )
+        .with_path_completion(parent);
         dialog.show_transfer_dest(
             title,
             initial_value,
@@ -558,7 +613,8 @@ impl DialogService for WindowsDialogService {
             parent,
             history_manager,
             registered_folder_manager,
-        );
+        )
+        .with_path_completion(parent);
         dialog.show_create_link(title, initial_value, initial_mode, history, h_font)
     }
 

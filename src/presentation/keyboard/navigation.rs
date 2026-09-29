@@ -723,7 +723,8 @@ impl KeyboardHandler {
             window,
             history_manager,
             folders,
-        );
+        )
+        .with_path_completion(window);
         let raw_path = dialog
             .show(
                 &crate::fl!("op-goto-title"),
