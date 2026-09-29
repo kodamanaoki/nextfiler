@@ -1804,10 +1804,9 @@ fn draw_grid_cell(
             TextAlign::Center,
             state.selection.is_checked(index),
         );
-        // 帯の縦範囲はラベル矩形そのもの（#2329）。名前セルの [`highlight_band_y`] は通さない——
-        // あれは `DT_VCENTER` の行ボックスをセル中央へ置く式で、ラベルは上端揃えの単一行
-        // （[`grid_label_format`]）。矩形の高さが描画に選ぶフォント（`state.font`）の 1 行と
-        // 等しいので、矩形がそのまま行ボックスになる
+        // 帯の縦範囲はラベル矩形そのもの（#2329）。矩形の高さが描画に選ぶフォント（`state.font`）の
+        // 1 行と等しく、単一行のラベルは揃え方によらず矩形いっぱいの行ボックスになるので、
+        // 名前セルの `highlight_band_y` を通す必要がない（通しても同じ値になる）
         // （`tests::a_grid_label_rect_is_one_line_box_of_the_drawn_font`）。
         if let Some((x0, x1)) = highlight
             && !state.palette.high_contrast
@@ -2518,8 +2517,8 @@ fn draw_name_text(
 /// 塗り（[`fill_highlight_backplate`]）とハイコントラストの下線（[`draw_highlight_underline`]
 /// の下端）はどちらもこの帯を使う。
 ///
-/// `DT_VCENTER` で描くセル用の式で、上端揃えのグリッドのラベルには使わない（#2329。
-/// ラベルは矩形そのものが行ボックス。`draw_grid_cell` 参照）。
+/// グリッドのラベルは矩形そのものが 1 行の行ボックスなので、この式を通さず矩形の上下端を
+/// そのまま帯にしている（#2329。`draw_grid_cell` 参照）。
 fn highlight_band_y(top: i32, bottom: i32, line_h: i32) -> (i32, i32) {
     let cy = (top + bottom) / 2;
     let y_top = (cy - line_h / 2).max(top);
@@ -3887,29 +3886,23 @@ mod tests {
 
     /// グリッドのラベル矩形は、描画に選ぶフォント（`state.font`）の 1 行の行ボックスそのもの
     /// （#2329）。`draw_grid_cell` はこれを前提に、一致範囲の帯へ矩形の上下端をそのまま使う
-    /// （[`highlight_band_y`] は通さない）。落ちるのは次のどれかで、いずれも帯が文字から外れる:
+    /// （[`highlight_band_y`] は通さない）。落ちるのは次のどちらかで、どちらも帯が文字の
+    /// 行ボックスから外れる:
     ///
-    /// - 矩形の高さだけを広げた／狭めた（帯の下端が文字の行ボックスからずれる）、
-    /// - ラベルの行高（`state.label`）を描画と別のフォントから測った、
-    /// - ラベルを上端揃え以外（`DT_VCENTER` / `DT_BOTTOM`）で描くようにした（文字は下がるのに
-    ///   帯は矩形の上端から始まる）。
+    /// - 矩形の高さだけを広げた／狭めた（帯が矩形に合わせて伸び縮みし、文字の行とずれる。
+    ///   揃え方によっては文字の位置も動く）、
+    /// - ラベルの行高（`state.label`）を描画と別のフォントから測った。
+    ///
+    /// 高さが一致している限り単一行のラベルは揃え方によらず矩形いっぱいに収まるので、
+    /// 書式（[`grid_label_format`]）はここでは縛らない。
     #[test]
     fn a_grid_label_rect_is_one_line_box_of_the_drawn_font() {
         use crate::presentation::itemviews::item_list_view::ItemListView;
         use crate::presentation::theme::Theme;
-        use windows::Win32::Graphics::Gdi::{DT_BOTTOM, DT_VCENTER};
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
         };
         use windows::core::{PCWSTR, w};
-
-        let format = grid_label_format();
-        assert_eq!(
-            format & DT_VCENTER,
-            Default::default(),
-            "ラベルが縦中央揃え"
-        );
-        assert_eq!(format & DT_BOTTOM, Default::default(), "ラベルが下端揃え");
 
         let host = unsafe {
             CreateWindowExW(
