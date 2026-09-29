@@ -368,6 +368,7 @@ breadcrumb-flyout-empty = サブフォルダーはありません
 breadcrumb-flyout-truncated = 他 {$count} 件は表示していません
 nav-history-truncated = 他 {$count} 件は表示していません
 search-result-name = 検索: {$term}
+flatten-result-name = サブフォルダーを含む: {$name}
 # タグ集約ビュー（tag://{id}, #1318）のタブ名／パンくず表示。
 tag-view-name = タグ: {$name}
 # 一時タグ（#1769）の自動採番名。n はセッション内カウンター。

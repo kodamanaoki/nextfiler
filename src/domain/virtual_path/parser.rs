@@ -158,6 +158,7 @@ impl VirtualPath {
             // 形式: search://{base}?q={term}[&type={種類}][&modified_since={YYYY-MM-DD}]
             //       [&modified_before={YYYY-MM-DD}][&size={サイズ}][&attr={属性,...}]
             //       [&content={内容語}][&empty=folders][&in={起点}...][&exclude={除外パターン}]
+            //       [&flatten=1]
             //       または search://?base={エンコード済み base}&q={term}[&...]（#1026）
             // base は任意の正規 URL / ネイティブパス（再帰的に from_string で復元）。
             // 最初の `?` をクエリ境界とする。ほとんどの base はセグメントがパーセント
@@ -232,6 +233,9 @@ impl VirtualPath {
                             query.exclude = decoded;
                         }
                     }
+                    // サブフォルダー平坦化（#1424）。値が `1` のときだけ真、それ以外は
+                    // 未指定と同じ（偽）。
+                    "flatten" => query.flatten = decode_segment(value) == "1",
                     "base" if base_str.is_empty() => encoded_base = Some(decode_segment(value)),
                     _ => {}
                 }

@@ -369,6 +369,7 @@ breadcrumb-flyout-empty = No subfolders
 breadcrumb-flyout-truncated = {$count} more not shown
 nav-history-truncated = {$count} more not shown
 search-result-name = Search: {$term}
+flatten-result-name = With subfolders: {$name}
 # Tab / breadcrumb name for a tag aggregate view (tag://{id}, #1318).
 tag-view-name = Tag: {$name}
 # Auto-generated name for a new temporary tag (#1769), n is a session-local counter.

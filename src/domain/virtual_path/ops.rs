@@ -672,6 +672,9 @@ impl VirtualPathOps for VirtualPath {
             // タブ名等に使う名前は検索条件の Omnibar 表記（表示文言の整形は FS の
             // get_display_name が担う）。term だけの条件なら検索語そのものになり、
             // 検索語なしの条件（`type:image` 等）でも名前が空にならない。
+            // flatten だけの条件（#1424）は Omnibar 表記を持たないため空文字列になって
+            // しまう。この場合は base のフォルダー名を代わりに返す。
+            Self::Search { base, query } if query.is_flatten_only() => base.file_name(),
             Self::Search { query, .. } => Some(query.to_omnibar_text()),
             // タグ集約の表示名は**パスから導けない**。URL が持つのは安定 ID（`t1`）だけで、
             // 名前は改名で変わる別の属性だから（#1317 が ID 参照にした理由そのもの）。

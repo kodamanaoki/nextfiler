@@ -948,6 +948,15 @@ impl SearchFileSystem {
     /// 検索ロケーション自身の表示名。条件は Omnibar のトークン文法で見せるため、
     /// ユーザーが打った表記がそのままタブ名に現れる。
     fn label(&self) -> String {
+        if self.query.is_flatten_only() {
+            // flatten だけの条件（#1424）は Omnibar 表記を持たないため、代わりに
+            // 対象フォルダー名を出す。
+            let name = self
+                .base
+                .file_name()
+                .unwrap_or_else(|| self.base.address_bar_path());
+            return crate::fl!("flatten-result-name", name = name.as_str());
+        }
         let text = self.query.to_omnibar_text();
         crate::fl!("search-result-name", term = text.as_str())
     }
@@ -2044,6 +2053,80 @@ mod tests {
         let search_fs = make_search_fs(Path::new(r"C:\__nextfiler_no_such_dir__"), "");
         let items = collect_directory(&search_fs, &search_url()).unwrap();
         assert!(items.is_empty());
+    }
+
+    /// サブフォルダー平坦化（flatten, #1424）。他の条件が無くても全件（フォルダー含む）が
+    /// 出て、各項目の `relative_dir` は元の階層を保つ。flatten が偽なら条件なしと同じく
+    /// 0 件のまま（[`test_search_empty_query_returns_nothing_without_walk`] と同じ規約）。
+    #[test]
+    fn flatten_lists_every_descendant_file_and_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(base.join("a.txt"), b"x").unwrap();
+        fs::create_dir(base.join("sub")).unwrap();
+        fs::write(base.join("sub").join("b.txt"), b"x").unwrap();
+        fs::create_dir(base.join("sub").join("deep")).unwrap();
+        fs::write(base.join("sub").join("deep").join("c.txt"), b"x").unwrap();
+
+        let flatten_fs = SearchFileSystem::new(
+            Arc::new(LocalFileSystem::new()),
+            VirtualPath::Physical(base.to_path_buf()),
+            SearchQuery {
+                flatten: true,
+                ..Default::default()
+            },
+        );
+        let items = collect_directory(&flatten_fs, &search_url()).unwrap();
+        let mut names: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, vec!["a.txt", "b.txt", "c.txt", "deep", "sub"]);
+
+        let b = items.iter().find(|i| i.name == "b.txt").unwrap();
+        assert_eq!(
+            b.relative_dir.as_ref().map(|r| r.display().to_string()),
+            Some("sub".to_string())
+        );
+        let c = items.iter().find(|i| i.name == "c.txt").unwrap();
+        assert_eq!(
+            c.relative_dir.as_ref().map(|r| r.display().to_string()),
+            Some(PathBuf::from("sub").join("deep").display().to_string())
+        );
+
+        // flatten 偽（条件なし）は従来どおり 0 件。
+        let empty_fs = SearchFileSystem::new(
+            Arc::new(LocalFileSystem::new()),
+            VirtualPath::Physical(base.to_path_buf()),
+            SearchQuery::default(),
+        );
+        assert!(
+            collect_directory(&empty_fs, &search_url())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// flatten だけの条件の表示名は Omnibar 表記（空文字列）ではなく対象フォルダー名を
+    /// `flatten-result-name` に載せて返す（`op-unknown` を見るテストと同じ流儀、#1424）。
+    #[test]
+    fn flatten_only_display_name_uses_base_folder_name() {
+        let flatten_fs = SearchFileSystem::new(
+            Arc::new(LocalFileSystem::new()),
+            VirtualPath::Physical(PathBuf::from(r"C:\Users\foo")),
+            SearchQuery {
+                flatten: true,
+                ..Default::default()
+            },
+        );
+        let expected = || crate::fl!("flatten-result-name", name = "foo");
+        let (before, name, after) = (
+            expected(),
+            flatten_fs.get_display_name(&search_url()).unwrap(),
+            expected(),
+        );
+        assert!(
+            name == before || name == after,
+            "対象フォルダー名が flatten-result-name へ乗っていない: {name:?}（前 {before:?} / 後 {after:?}）"
+        );
     }
 
     // ===== 詳細フィルター（#650） =====

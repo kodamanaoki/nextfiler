@@ -368,6 +368,13 @@ pub struct SearchQuery {
     /// [`ExcludePatterns::parse`] が判定する。空なら除外しない。繰り返しトークンは `;` で
     /// 連結する（和集合）。
     pub exclude: String,
+    /// 現在フォルダー配下の全項目を合流させる平坦化表示（#1424）。真なら他の条件が無くても
+    /// 全件一致で走査する。[`is_empty`](Self::is_empty) で条件と数えるのはこのためで、
+    /// 数えないと `list_directory` の「条件なしは 0 件で即終了」の関門に止められる。
+    /// URL クエリ（`flatten=1`）のみで表し、Omnibar トークン文法は持たない——即時的な表示
+    /// 切り替えであり、名前・種類などの絞り込み条件のように打ち込んで指定するものではない
+    /// ため（タブ名にも現れない）。
+    pub flatten: bool,
 }
 
 impl SearchQuery {
@@ -396,6 +403,21 @@ impl SearchQuery {
             && self.content.is_empty()
             && !self.empty_folders
             && self.tags.is_empty()
+            && !self.flatten
+    }
+
+    /// flatten だけが真で、他の条件が一切無いか（`roots` / `exclude` は走査**範囲**の指定
+    /// であって「絞り込み条件」ではないため、[`is_empty`](Self::is_empty) と同じくここでも
+    /// 無視する）。真なら結果ロケーションの表示名は「検索条件」でなく「対象フォルダー」で
+    /// 表す（[`SearchFileSystem::label`](crate::infrastructure::search_filesystem::SearchFileSystem::label)
+    /// と `VirtualPathOps::file_name` が参照する）。
+    pub fn is_flatten_only(&self) -> bool {
+        self.flatten
+            && Self {
+                flatten: false,
+                ..self.clone()
+            }
+            .is_empty()
     }
 
     /// サーバーサイド検索 API（#1301）へ渡す**唯一の検索語**。条件が 1 語も無ければ `None`。
@@ -1630,6 +1652,46 @@ mod tests {
             }
             .is_empty()
         );
+    }
+
+    #[test]
+    fn flatten_counts_as_a_condition() {
+        assert!(
+            !SearchQuery {
+                flatten: true,
+                ..Default::default()
+            }
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn is_flatten_only_when_flatten_is_the_sole_condition() {
+        assert!(
+            SearchQuery {
+                flatten: true,
+                ..Default::default()
+            }
+            .is_flatten_only()
+        );
+    }
+
+    #[test]
+    fn is_flatten_only_false_when_other_conditions_are_present() {
+        assert!(
+            !SearchQuery {
+                flatten: true,
+                term: "a".into(),
+                ..Default::default()
+            }
+            .is_flatten_only()
+        );
+    }
+
+    #[test]
+    fn is_flatten_only_false_when_flatten_is_off() {
+        assert!(!SearchQuery::default().is_flatten_only());
+        assert!(!SearchQuery::new("a").is_flatten_only());
     }
 
     // ===== 日付 =====

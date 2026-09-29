@@ -4681,6 +4681,51 @@ fn test_from_string_search_ignores_unknown_empty_value() {
     assert_eq!(vp.to_canonical_url(), "search://file:///C:/work?q=a");
 }
 
+// ─── サブフォルダー平坦化（flatten, #1424） ────────────────────────────
+
+/// `flatten=1` の往復。
+#[test]
+fn search_flatten_url_round_trip() {
+    let vp = VirtualPath::from_string(r"search://C:\x?flatten=1");
+    let super::VirtualPath::Search { query, .. } = &vp else {
+        panic!("expected Search");
+    };
+    assert!(query.flatten);
+    let url = vp.to_canonical_url();
+    assert!(url.contains("flatten=1"), "url = {url}");
+    assert_eq!(VirtualPath::from_string(&url), vp);
+}
+
+/// `flatten` の値が `1` 以外なら未指定と同じ扱い（偽）。
+#[test]
+fn search_flatten_ignores_other_values() {
+    let vp = VirtualPath::from_string("search://file:///C:/work?q=a&flatten=0");
+    let super::VirtualPath::Search { query, .. } = &vp else {
+        panic!("expected Search");
+    };
+    assert!(!query.flatten);
+
+    let vp = VirtualPath::from_string("search://file:///C:/work?q=a&flatten=x");
+    let super::VirtualPath::Search { query, .. } = &vp else {
+        panic!("expected Search");
+    };
+    assert!(!query.flatten);
+}
+
+/// flatten だけの条件は Omnibar 表記が空文字列になるため、`file_name()` は base の
+/// フォルダー名にフォールバックする。
+#[test]
+fn search_flatten_only_file_name_falls_back_to_base_folder_name() {
+    let vp = search_of(
+        VirtualPath::Physical(PathBuf::from(r"C:\Users\foo")),
+        super::SearchQuery {
+            flatten: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(vp.file_name(), Some("foo".to_string()));
+}
+
 // ─── 複数フォルダー基点（in） / 除外パターン（exclude, #1400） ─────────
 
 /// `in` を複数、`exclude` を持つ URL の往復（`round_trip_cases()` の代表ケースの補完）。
