@@ -584,6 +584,8 @@ mod tests {
         modal: bool,
         /// `on_message` で `WM_DESTROY` / `WM_NCDESTROY` に `Some` を返す（#2334）。
         swallow_destroy: bool,
+        /// `on_message` が `WM_DESTROY` / `WM_NCDESTROY` を受けた回数（届かないのが契約）。
+        destroy_messages_seen: Rc<std::cell::Cell<u32>>,
     }
 
     impl DialogHandler for ClosingHandler {
@@ -606,8 +608,12 @@ mod tests {
             _lparam: LPARAM,
         ) -> Option<LRESULT> {
             use windows::Win32::UI::WindowsAndMessaging::{WM_DESTROY, WM_NCDESTROY};
-            (self.swallow_destroy && matches!(message, WM_DESTROY | WM_NCDESTROY))
-                .then_some(LRESULT(0))
+            if !matches!(message, WM_DESTROY | WM_NCDESTROY) {
+                return None;
+            }
+            self.destroy_messages_seen
+                .set(self.destroy_messages_seen.get() + 1);
+            self.swallow_destroy.then_some(LRESULT(0))
         }
     }
 
@@ -617,22 +623,26 @@ mod tests {
     /// モーダルなら呼び出し側の持ち分をここで戻す（戻した後の強参照は 0 になるのが正しいので、
     /// 返す数は戻す**前**に読む）。非モーダルは窓の側が回収しているはずなので戻さない。
     fn close_with(modal: bool, close: impl FnOnce(HWND)) -> (u32, bool, usize) {
-        close_handler_with(modal, false, close)
+        let (destroyed, alive, strong, _) = close_handler_with(modal, false, close);
+        (destroyed, alive, strong)
     }
 
     /// [`close_with`] に、`on_message` が破棄のメッセージを横取りするかを足したもの。
+    /// 4 つ目の値は `on_message` が `WM_DESTROY` / `WM_NCDESTROY` を受けた回数。
     fn close_handler_with(
         modal: bool,
         swallow_destroy: bool,
         close: impl FnOnce(HWND),
-    ) -> (u32, bool, usize) {
+    ) -> (u32, bool, usize, u32) {
         use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
         let destroyed = Rc::new(std::cell::Cell::new(0));
+        let destroy_messages_seen = Rc::new(std::cell::Cell::new(0));
         let state = Rc::new(RefCell::new(ClosingHandler {
             destroyed: destroyed.clone(),
             modal,
             swallow_destroy,
+            destroy_messages_seen: destroy_messages_seen.clone(),
         }));
         let ownership = Rc::downgrade(&state);
         let state_ptr = Rc::into_raw(state);
@@ -662,7 +672,7 @@ mod tests {
                 let _ = Rc::from_raw(state_ptr);
             }
         }
-        (destroyed.get(), alive, strong)
+        (destroyed.get(), alive, strong, destroy_messages_seen.get())
     }
 
     fn send_ok(window: HWND) {
@@ -710,9 +720,7 @@ mod tests {
     /// 1 回のままであること。
     #[test]
     fn destroying_from_outside_runs_on_destroy_once() {
-        let (destroyed, alive, strong) = close_with(true, |window| unsafe {
-            let _ = DestroyWindow(window);
-        });
+        let (destroyed, alive, strong) = close_with(true, destroy_from_outside);
         assert!(!alive);
         assert_eq!(destroyed, 1);
         assert_eq!(strong, 1, "モーダルの持ち分を窓が回収した");
@@ -745,7 +753,7 @@ mod tests {
     /// （`finish_destroy`）へ届かなかった（#2334）。
     #[test]
     fn swallowing_wm_destroy_in_on_message_still_runs_on_destroy() {
-        let (destroyed, alive, strong) = close_handler_with(true, true, destroy_from_outside);
+        let (destroyed, alive, strong, _) = close_handler_with(true, true, destroy_from_outside);
         assert!(!alive);
         assert_eq!(
             destroyed, 1,
@@ -757,12 +765,27 @@ mod tests {
     /// 非モーダルでは、同じ横取りで窓の持ち分の回収まで飛ばされていた（状態がまるごと漏れる）。
     #[test]
     fn swallowing_wm_destroy_in_on_message_still_reclaims_a_modeless_dialog() {
-        let (destroyed, alive, strong) = close_handler_with(false, true, destroy_from_outside);
+        let (destroyed, alive, strong, _) = close_handler_with(false, true, destroy_from_outside);
         assert!(!alive);
         assert_eq!(destroyed, 1);
         assert_eq!(
             strong, 0,
             "on_message が WM_DESTROY を横取りすると非モーダルの窓が持ち分を手放さない"
+        );
+    }
+
+    /// **`on_message` へは `WM_DESTROY` も `WM_NCDESTROY` も届かないこと**（doc の契約）。
+    ///
+    /// 状態が `WM_NCDESTROY` まで生きているのはモーダルだけ（非モーダルは `WM_DESTROY` で
+    /// `GWLP_USERDATA` を 0 にする）なので、モーダルで測る。`WM_NCDESTROY` が渡ると、
+    /// `Some` を返しただけで既定処理（`DefWindowProcW`）が飛ばされる。
+    #[test]
+    fn on_message_receives_neither_destroy_message() {
+        let (destroyed, _, _, seen) = close_handler_with(true, true, destroy_from_outside);
+        assert_eq!(destroyed, 1);
+        assert_eq!(
+            seen, 0,
+            "on_message へ WM_DESTROY / WM_NCDESTROY が渡っている"
         );
     }
 }
