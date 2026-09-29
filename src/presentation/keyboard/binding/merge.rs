@@ -24,6 +24,18 @@
 //!   ユーザー定義コマンド（scope は `Any`）は可。
 //! - `list` / `tree` 以外の節名は警告して無視する。
 //!
+//! ## 二段ストローク（#1351）
+//!
+//! キーは `"X K"`（空白区切り・2 打まで）と書ける（平らな節にもセクションにも）。パースは
+//! [`parse::parse_key_sequence`]。上書き・無効化・重複の単位は chord 単独ではなく
+//! **(1 打目, 2 打目)**——`"X"` の上書きや空値は単打の `X` だけを触り、`"X K"` を触らない。
+//! - 1 打目は単打と同じく予約キー（[`parse::is_reserved_with`]）なら警告して無視する。
+//!   **2 打目は `Esc`（取消に使う）だけを弾く**。`Enter` / `Tab` / `Ctrl`+英字は 1 打目ではないので可。
+//! - **同じ 1 打目の単打とは共存できず、プレフィックスが勝つ。** すべての節を重ねたあとに
+//!   `sweep_prefix_conflicts` を 1 回だけ走らせ、二段束縛と scope が重なる単打を除去する
+//!   （`Any` の二段は全 scope の単打、`List` / `Tree` の二段はその scope の単打。単打が `Any` なら
+//!   反対側へ付け替えて `strict_scope` で残す）。書いた順・BTreeMap の巡回順に依存しない。
+//!
 //! ## ユーザー定義コマンドの名指し（#1344）
 //!
 //! 内蔵コマンド名で引けなかった値は、`[[user_commands]]` に付けたエイリアスとして解決する
@@ -62,6 +74,7 @@ use crate::domain::config::{AppConfig, KeybindingEntry, KeyboardLayout};
 use crate::domain::mouse_gesture::{DEFAULT_GESTURE_BINDINGS, Gesture};
 use crate::presentation::command_registry::user_entries;
 use crate::presentation::components::menu;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
 /// 実効束縛表と、それが名指ししたユーザー定義コマンドのエイリアス（#1344）。
 #[derive(Debug, Clone, Default)]
@@ -115,7 +128,7 @@ pub fn build_effective(config: &AppConfig) -> Effective {
 
     if let Some(overrides) = config.keybindings.as_ref() {
         // BTreeMap なのでキー順は決定的。
-        let mut seen: Vec<Chord> = Vec::new();
+        let mut seen: Vec<(Chord, Option<Chord>)> = Vec::new();
         for (chord_str, entry) in overrides {
             // サブテーブルは平らな値をすべて重ねたあとに `apply_section` で当てる（#1351）。
             let command_name = match entry {
@@ -129,7 +142,7 @@ pub fn build_effective(config: &AppConfig) -> Effective {
                     continue;
                 }
             };
-            let chord = match parse::parse_chord(chord_str) {
+            let (chord, then) = match parse::parse_key_sequence(chord_str) {
                 Ok(c) => c,
                 Err(msg) => {
                     log::warn!("keybindings: {msg} をパースできません。このエントリを無視します。");
@@ -137,17 +150,17 @@ pub fn build_effective(config: &AppConfig) -> Effective {
                 }
             };
 
-            if seen.contains(&chord) {
+            if seen.contains(&(chord, then)) {
                 log::warn!(
                     "keybindings: chord '{chord_str}' は既出の chord と重複します。後の指定で上書きします。"
                 );
             }
-            seen.push(chord);
+            seen.push((chord, then));
 
             let name = command_name.trim();
             if name.is_empty() {
-                // 無効化: この chord の束縛を全 scope 除去する。
-                table.retain(|b| b.chord != chord);
+                // 無効化: この (chord, then) の束縛を全 scope 除去する。
+                table.retain(|b| !(b.chord == chord && b.then == then));
                 continue;
             }
 
@@ -160,20 +173,18 @@ pub fn build_effective(config: &AppConfig) -> Effective {
                 continue;
             };
 
-            if parse::is_reserved_with(chord, isearch_keys) {
-                log::warn!(
-                    "keybindings: chord '{chord_str}' は予約キーのため割当は反映されません。無視します。"
-                );
+            if !key_sequence_allowed("keybindings", chord_str, chord, then, isearch_keys) {
                 continue;
             }
 
-            // 有効な上書き: この chord の既定束縛を全 scope 除去してから、固有 scope で 1 件追加。
-            table.retain(|b| b.chord != chord);
+            // 有効な上書き: この (chord, then) の既定束縛を全 scope 除去してから、固有 scope で 1 件追加。
+            table.retain(|b| !(b.chord == chord && b.then == then));
             table.push(Binding {
                 chord,
                 scope,
                 command,
                 strict_scope: false,
+                then,
             });
         }
 
@@ -196,6 +207,9 @@ pub fn build_effective(config: &AppConfig) -> Effective {
             }
         }
     }
+
+    // 二段ストロークのプレフィックスと衝突する単打を、全節を重ねたあとに 1 度だけ掃除する。
+    sweep_prefix_conflicts(&mut table);
 
     let gestures = resolve_gestures(config, &mut user_aliases);
     let double_clicks = resolve_double_clicks(config, &mut user_aliases);
@@ -229,15 +243,78 @@ fn opposite_scope(scope: Scope) -> Scope {
 /// `chord` の `scope` 向け束縛だけを表から外す（#1351）。同じ chord に `Any` の束縛があれば
 /// 反対側の scope へ付け替えて `strict_scope` で残す（`scoped` と `Any` が同じ chord に同居しない
 /// 不変条件を保つ）。
-fn remove_scope_binding(table: &mut Vec<Binding>, chord: Chord, scope: Scope) {
-    table.retain(|b| !(b.chord == chord && b.scope == scope));
+///
+/// 対象は `(chord, then)` が一致する束縛だけ（二段ストロークは 1 打目が同じでも別の束縛、#1351）。
+fn remove_scope_binding(table: &mut Vec<Binding>, chord: Chord, then: Option<Chord>, scope: Scope) {
+    table.retain(|b| !(b.chord == chord && b.then == then && b.scope == scope));
     let other = opposite_scope(scope);
     for b in table
         .iter_mut()
-        .filter(|b| b.chord == chord && b.scope == Scope::Any)
+        .filter(|b| b.chord == chord && b.then == then && b.scope == Scope::Any)
     {
         b.scope = other;
         b.strict_scope = true;
+    }
+}
+
+/// 1 打目が予約キー、または 2 打目が `Esc`（取消に使う）なら警告して `false`（#1351）。
+///
+/// 2 打目は予約検査（[`parse::is_reserved_with`]）にかけない: `Enter` / `Tab` / `Ctrl`+英字は
+/// 特殊段が単打として先に消費するキーだが、プレフィックスの後ろでは dispatch が 2 打目として拾う。
+fn key_sequence_allowed(
+    label: &str,
+    chord_str: &str,
+    chord: Chord,
+    then: Option<Chord>,
+    isearch_keys: IncrementalSearchKeys,
+) -> bool {
+    if parse::is_reserved_with(chord, isearch_keys) {
+        log::warn!(
+            "{label}: chord '{chord_str}' は予約キーのため割当は反映されません。無視します。"
+        );
+        return false;
+    }
+    if then.is_some_and(|t| t.key == VK_ESCAPE.0) {
+        log::warn!(
+            "{label}: chord '{chord_str}' の 2 打目 Esc は取消に使うため割当は反映されません。無視します。"
+        );
+        return false;
+    }
+    true
+}
+
+/// 二段ストロークのプレフィックスと scope が重なる単打束縛を表から外す（#1351）。
+///
+/// プレフィックスが勝つ。二段束縛 `(p, scope s)` について、1 打目 `p` と同じ chord の単打を:
+/// - `s` が `Any` なら全 scope 分除去する。
+/// - `s` が `List` / `Tree` なら、その scope の単打は除去、`Any` の単打は反対側へ付け替えて
+///   `strict_scope` で残す（[`remove_scope_binding`]）。反対側専用の単打は残す。
+///
+/// 全節を重ねたあとに 1 回だけ呼ぶので、書いた順・BTreeMap の巡回順（`"X"` < `"X K"`）に
+/// 依存しない。
+fn sweep_prefix_conflicts(table: &mut Vec<Binding>) {
+    let prefixes: Vec<(Chord, Scope)> = table
+        .iter()
+        .filter(|b| b.then.is_some())
+        .map(|b| (b.chord, b.scope))
+        .collect();
+    for (prefix, scope) in prefixes {
+        let overlaps = |b: &Binding| {
+            b.then.is_none()
+                && b.chord == prefix
+                && (scope == Scope::Any || b.scope == scope || b.scope == Scope::Any)
+        };
+        if !table.iter().any(overlaps) {
+            continue;
+        }
+        log::warn!(
+            "keybindings: {prefix:?} は二段ストロークの 1 打目に使われているため、同じキーの単打の割当（{scope:?}）を外します。"
+        );
+        if scope == Scope::Any {
+            table.retain(|b| !(b.then.is_none() && b.chord == prefix));
+        } else {
+            remove_scope_binding(table, prefix, None, scope);
+        }
     }
 }
 
@@ -254,7 +331,7 @@ fn apply_section(
     user_aliases: &mut Vec<String>,
 ) {
     for (chord_str, command_name) in entries {
-        let chord = match parse::parse_chord(chord_str) {
+        let (chord, then) = match parse::parse_key_sequence(chord_str) {
             Ok(c) => c,
             Err(msg) => {
                 log::warn!(
@@ -266,7 +343,7 @@ fn apply_section(
 
         let name = command_name.trim();
         if name.is_empty() {
-            remove_scope_binding(table, chord, section);
+            remove_scope_binding(table, chord, then, section);
             continue;
         }
 
@@ -284,19 +361,23 @@ fn apply_section(
             continue;
         }
 
-        if parse::is_reserved_with(chord, isearch_keys) {
-            log::warn!(
-                "keybindings.{section:?}: chord '{chord_str}' は予約キーのため割当は反映されません。無視します。"
-            );
+        if !key_sequence_allowed(
+            &format!("keybindings.{section:?}"),
+            chord_str,
+            chord,
+            then,
+            isearch_keys,
+        ) {
             continue;
         }
 
-        remove_scope_binding(table, chord, section);
+        remove_scope_binding(table, chord, then, section);
         table.push(Binding {
             chord,
             scope: section,
             command,
             strict_scope: true,
+            then,
         });
     }
 }
@@ -1666,5 +1747,132 @@ mod tests {
                 a.scope
             );
         }
+    }
+
+    // ===== 二段ストローク（#1351）=====
+
+    fn seq(table: &[Binding], first: Chord, second: Chord, scope: Scope) -> Option<usize> {
+        super::super::sequence_command_in(table, first, second, scope)
+    }
+
+    /// 二段束縛が入り、同じ 1 打目の既定の単打（`X` = 実行）はプレフィックスに負けて消える。
+    #[test]
+    fn sequence_binds_and_prefix_evicts_the_single_binding() {
+        let table = build_effective(&config_with(&[("X K", "new-folder")]));
+        let (x, k) = (Chord::plain(KEY_X), Chord::plain(KEY_K));
+        assert_eq!(seq(&table, x, k, Scope::List), Some(menu::IDM_DIR_NEW));
+        assert_eq!(command_for_in(&table, x, Scope::List), None);
+        assert_eq!(command_for_in(&table, x, Scope::Tree), None);
+        // 対照: 2 打目側の単打 K は無傷。
+        assert_eq!(
+            command_for_in(&table, k, Scope::List),
+            Some(menu::IDM_DIR_NEW)
+        );
+    }
+
+    /// 単打と二段を同時に書いても、キー順（BTreeMap は "X" < "X K"）に依らず単打は消える。
+    #[test]
+    fn sequence_wins_regardless_of_key_order() {
+        for (single, seq_key) in [("X", "X K"), ("X", "X A"), ("Shift+X", "Shift+X A")] {
+            let table = build_effective(&config_with(&[(single, "copy"), (seq_key, "new-folder")]));
+            let chord = super::parse::parse_chord(single).unwrap();
+            assert_eq!(
+                command_for_in(&table, chord, Scope::List),
+                if chord.shift {
+                    // Shift+X は消え、修飾フォールバック先の既定 X も 1 打目ではないので残る。
+                    Some(menu::IDM_FILE_EXECUTE)
+                } else {
+                    None
+                },
+                "{single} / {seq_key}"
+            );
+            assert!(table.iter().any(|b| b.then.is_some()));
+        }
+        // 順序を逆に指定（BTreeMap なので同じ結果になるはずだが、"A X" 側が前になる別 chord で確認）。
+        let table = build_effective(&config_with(&[("D", "copy"), ("D A", "new-folder")]));
+        assert_eq!(
+            command_for_in(&table, Chord::plain(KEY_D), Scope::Tree),
+            None
+        );
+    }
+
+    /// 1 打目が予約キーの二段束縛は表に入らない。
+    #[test]
+    fn reserved_prefix_is_rejected() {
+        let table = build_effective(&config_with(&[
+            ("Ctrl+A K", "new-folder"),
+            ("Enter K", "new-folder"),
+        ]));
+        assert!(table.iter().all(|b| b.then.is_none()));
+    }
+
+    /// 2 打目の `Esc` は取消に使うため入らない。
+    #[test]
+    fn escape_as_second_stroke_is_rejected() {
+        let table = build_effective(&config_with(&[("X Esc", "new-folder")]));
+        assert!(table.iter().all(|b| b.then.is_none()));
+        // 弾いたので既定の単打 X は残る。
+        assert_eq!(
+            command_for_in(&table, Chord::plain(KEY_X), Scope::List),
+            Some(menu::IDM_FILE_EXECUTE)
+        );
+    }
+
+    /// 2 打目に予約キー（Enter など）は使える。
+    #[test]
+    fn reserved_second_stroke_is_allowed() {
+        let table = build_effective(&config_with(&[("X Enter", "new-folder")]));
+        assert_eq!(
+            seq(
+                &table,
+                Chord::plain(KEY_X),
+                Chord::plain(windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0),
+                Scope::List
+            ),
+            Some(menu::IDM_DIR_NEW)
+        );
+    }
+
+    /// `[tree]` の二段は Tree の単打だけを消し、List の単打 X は strict で残る。
+    #[test]
+    fn scoped_sequence_leaves_other_scope_single_binding() {
+        let table = build_effective(&config_with_sections(&[], &[], &[("X K", "refresh")]));
+        let (x, k) = (Chord::plain(KEY_X), Chord::plain(KEY_K));
+        assert_eq!(command_for_in(&table, x, Scope::Tree), None);
+        assert_eq!(
+            command_for_in(&table, x, Scope::List),
+            Some(menu::IDM_FILE_EXECUTE)
+        );
+        let rest = table
+            .iter()
+            .find(|b| b.chord == x && b.then.is_none())
+            .expect("List の単打 X");
+        assert_eq!(rest.scope, Scope::List);
+        assert!(rest.strict_scope);
+        assert_eq!(seq(&table, x, k, Scope::Tree), Some(id_of("refresh")));
+        assert_eq!(seq(&table, x, k, Scope::List), None);
+    }
+
+    /// 同じ (prefix, then) は後勝ちで 1 件。単打 `X` の空値は二段 `X K` を消さない。
+    #[test]
+    fn sequence_override_is_per_prefix_and_then() {
+        let table = build_effective(&config_with_sections(
+            &[("X K", "new-folder")],
+            &[("X K", "copy")],
+            &[],
+        ));
+        let (x, k) = (Chord::plain(KEY_X), Chord::plain(KEY_K));
+        assert_eq!(seq(&table, x, k, Scope::List), Some(id_of("copy")));
+        assert_eq!(seq(&table, x, k, Scope::Tree), Some(menu::IDM_DIR_NEW));
+        assert_eq!(
+            table.iter().filter(|b| b.then == Some(k)).count(),
+            2,
+            "List と Tree に 1 件ずつ"
+        );
+
+        let table = build_effective(&config_with(&[("X K", "new-folder"), ("X", "")]));
+        assert_eq!(seq(&table, x, k, Scope::List), Some(menu::IDM_DIR_NEW));
+        let table = build_effective(&config_with(&[("X K", "new-folder"), ("X K", "")]));
+        assert!(table.iter().all(|b| b.then.is_none()));
     }
 }

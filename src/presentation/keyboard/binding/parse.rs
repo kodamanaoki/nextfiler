@@ -131,6 +131,29 @@ pub fn parse_chord(s: &str) -> Result<Chord, String> {
     })
 }
 
+/// 二段ストローク（`"X K"`、#1351）を含みうる chord 文字列を `(1 打目, 2 打目)` へパースする。
+///
+/// 空白区切りで 2 打まで（連続空白・前後空白は 1 区切り扱い）。各打は [`parse_chord`] で解釈する。
+/// 空白が無ければ `(chord, None)`。3 打以上・空文字列はエラー。[`parse_chord`] 自体は変えない
+/// （`global_hotkey` が共有する）。
+pub fn parse_key_sequence(s: &str) -> Result<(Chord, Option<Chord>), String> {
+    let mut strokes = s.split_whitespace();
+    let Some(first) = strokes.next() else {
+        return Err(format!("空のキー指定です: '{s}'"));
+    };
+    let first = parse_chord(first)?;
+    let Some(second) = strokes.next() else {
+        return Ok((first, None));
+    };
+    let second = parse_chord(second)?;
+    if strokes.next().is_some() {
+        return Err(format!(
+            "3 打以上のキー列は指定できません（2 打まで）: '{s}'"
+        ));
+    }
+    Ok((first, Some(second)))
+}
+
 /// 修飾子だけの文字列（インクリメンタルサーチの起動修飾、#1380）を解釈する。
 ///
 /// [`parse_chord`] と同じ修飾子トークン（`Ctrl`/`Control`/`Shift`/`Alt`、大小無視・順不同）を
@@ -241,6 +264,15 @@ pub fn display_chord(chord: Chord) -> String {
     }
     s.push_str(&display_key(chord.key));
     s
+}
+
+/// 二段ストローク（[`parse_key_sequence`] の戻り値）を**人が読む表記**へ。各打を
+/// [`display_chord`] で整形して空白で連結する。単打なら [`display_chord`] と同じ。
+pub fn display_sequence(first: Chord, then: Option<Chord>) -> String {
+    match then {
+        Some(then) => format!("{} {}", display_chord(first), display_chord(then)),
+        None => display_chord(first),
+    }
 }
 
 /// キー名の表示表記。矢印だけ記号にする（それ以外は [`vk_to_name`] の正規形そのまま）。
@@ -505,6 +537,50 @@ mod tests {
             assert_eq!(back, s, "'{s}' の往復が一致しない (got '{back}')");
             // 逆方向: format 出力を再パースしても同じ chord。
             assert_eq!(parse_chord(&back).unwrap(), chord);
+        }
+    }
+
+    #[test]
+    fn parse_key_sequence_accepts_two_strokes() {
+        assert_eq!(
+            parse_key_sequence("X K").unwrap(),
+            (Chord::plain(KEY_X), Some(Chord::plain(KEY_K)))
+        );
+        assert_eq!(
+            parse_key_sequence("Ctrl+X Shift+K").unwrap(),
+            (Chord::ctrl(KEY_X), Some(Chord::shift(KEY_K)))
+        );
+        assert_eq!(
+            parse_key_sequence("  X   K  ").unwrap(),
+            (Chord::plain(KEY_X), Some(Chord::plain(KEY_K)))
+        );
+        assert_eq!(
+            parse_key_sequence("X").unwrap(),
+            (Chord::plain(KEY_X), None)
+        );
+        assert!(parse_key_sequence("").is_err());
+        assert!(parse_key_sequence("X Bogus").is_err());
+    }
+
+    #[test]
+    fn three_strokes_are_rejected() {
+        assert!(parse_key_sequence("X K N").is_err());
+    }
+
+    #[test]
+    fn display_sequence_round_trips() {
+        // 矢印は display で記号になり parse できないので除く（`round_trips_via_format` と同じ方針）。
+        for s in [
+            "K",
+            "X K",
+            "Ctrl+X Shift+K",
+            "F2 Delete",
+            "Alt+D Ctrl+Shift+N",
+        ] {
+            let (first, then) = parse_key_sequence(s).unwrap();
+            let shown = display_sequence(first, then);
+            assert_eq!(shown, s);
+            assert_eq!(parse_key_sequence(&shown).unwrap(), (first, then));
         }
     }
 

@@ -45,6 +45,22 @@
 //! （本テーブルが持つのは仮想キーコード）。刻印だけでなく**物理位置もずれる**:
 //! `VK_OEM_7` は JIS では上段の `^`、US ではホーム段の `'` である。
 //!
+//! ## 二段ストローク（#1351）
+//!
+//! `"X K" = "cmd"` のように 1 打目（プレフィックス）と 2 打目を空白で区切って書ける（2 打まで）。
+//! [`Binding::then`] が `Some` の束縛がそれで、`chord` が 1 打目を表す。
+//!
+//! - 単打の引き当て（[`command_for`] / [`focus_independent_command_for`]）は `then` が `None` の
+//!   束縛だけを見る。二段束縛が単打として動くことはない。
+//! - プレフィックスかは [`is_prefix`]（完全一致のみ・修飾フォールバックなし）、2 打目の解決は
+//!   [`sequence_command`]（[`command_for`] と同じ修飾フォールバック。`Alt` は外さない）。
+//! - 横取りレーンは 1 打目の chord で判定するので、プレフィックスもその修飾のレーンで横取りされる。
+//!   素通し集合キーの完全一致レーン（[`intercept_exact_in_view`]）は単打の完全一致に加えて
+//!   プレフィックスの完全一致も拾う。
+//! - 同じ 1 打目の単打束縛とは共存しない（プレフィックスが勝つ。[`merge`] が掃除する）。
+//!
+//! 1 打目を押した後の保留状態（2 打目待ち・取消・タイムアウト）は dispatch 側の責務（M3）。
+//!
 //! ## 配列別の既定（#1529）
 //!
 //! [`BINDINGS`] は JIS 前提の既定。配列で差が出るキーだけを [`layout_moves`] の差分表で
@@ -162,6 +178,10 @@ pub struct Binding {
     /// `[keybindings.tree]` の束縛だけが `true` で、反対側のビューでは横取りせずコントロール既定へ
     /// 素通しする。`true` の束縛は `scope` が `Any` にならない。
     pub strict_scope: bool,
+    /// 二段ストロークの 2 打目（#1351）。`Some` なら `chord` は**プレフィックス**（1 打目）で、
+    /// 単打の引き当て（[`command_for`] 等）はこの束縛を見ない。引くのは [`sequence_command`] /
+    /// [`is_prefix`] だけ。既定表は全て `None`。
+    pub then: Option<Chord>,
 }
 
 const fn b(chord: Chord, scope: Scope, command: usize) -> Binding {
@@ -170,6 +190,7 @@ const fn b(chord: Chord, scope: Scope, command: usize) -> Binding {
         scope,
         command,
         strict_scope: false,
+        then: None,
     }
 }
 
@@ -737,15 +758,67 @@ pub fn user_command_alias(command: usize) -> Option<&'static str> {
 
 /// `chord` の完全一致を、`scope` 専用 → `Any` の順で、与えられた束縛表から引く。
 fn lookup_exact(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize> {
-    table
-        .iter()
+    let singles = || table.iter().filter(|b| b.then.is_none());
+    singles()
         .find(|b| b.chord == chord && b.scope == scope)
-        .or_else(|| {
-            table
-                .iter()
-                .find(|b| b.chord == chord && b.scope == Scope::Any)
-        })
+        .or_else(|| singles().find(|b| b.chord == chord && b.scope == Scope::Any))
         .map(|b| b.command)
+}
+
+/// `chord` が二段ストロークの**プレフィックス**（1 打目）として束縛されているか（#1351）。
+///
+/// 完全一致のみ（修飾フォールバックなし）。`scope` 専用か `Any` の束縛だけを見る。
+/// 真なら dispatch は単打として解決せず 2 打目を待つ（保留状態は dispatch 側）。
+pub fn is_prefix(chord: Chord, scope: Scope) -> bool {
+    is_prefix_in(table(), chord, scope)
+}
+
+/// [`is_prefix`] の本体。引く束縛表を明示的に受け取る。
+fn is_prefix_in(table: &[Binding], chord: Chord, scope: Scope) -> bool {
+    table.iter().any(|b| {
+        b.then.is_some() && b.chord == chord && (b.scope == scope || b.scope == Scope::Any)
+    })
+}
+
+/// 二段ストローク `prefix` → `second` に束縛された Command ID を引く（#1351）。
+///
+/// 2 打目は [`command_for`] と同じ修飾フォールバック（完全一致 → `Shift` 除去 → `Ctrl` 除去 →
+/// 両方除去。`Alt` は外さない）で照合する。`scope` 専用 → `Any` の順（[`lookup_exact`] と同じ優先）。
+pub fn sequence_command(prefix: Chord, second: Chord, scope: Scope) -> Option<usize> {
+    sequence_command_in(table(), prefix, second, scope)
+}
+
+/// [`sequence_command`] の本体。引く束縛表を明示的に受け取る。
+fn sequence_command_in(
+    table: &[Binding],
+    prefix: Chord,
+    second: Chord,
+    scope: Scope,
+) -> Option<usize> {
+    let exact = |then: Chord, scope: Scope| {
+        table
+            .iter()
+            .find(|b| b.chord == prefix && b.then == Some(then) && b.scope == scope)
+            .map(|b| b.command)
+    };
+    [
+        second,
+        Chord {
+            shift: false,
+            ..second
+        },
+        Chord {
+            ctrl: false,
+            ..second
+        },
+        Chord {
+            ctrl: false,
+            shift: false,
+            ..second
+        },
+    ]
+    .into_iter()
+    .find_map(|c| exact(c, scope).or_else(|| exact(c, Scope::Any)))
 }
 
 /// `chord`（フォーカス `scope`）に束縛された Command ID を引く。
@@ -1106,7 +1179,7 @@ pub fn intercept_exact_in_view(chord: Chord, scope: Scope) -> bool {
 /// [`intercept_exact_in_view`] の本体。引く束縛表を明示的に受け取る（[`command_for_in`] と同じ
 /// 理由で、グローバルな [`RESOLVED`] を触らずにマージ結果を検証できるようにするため）。
 fn intercept_exact_in_view_of(table: &[Binding], chord: Chord, scope: Scope) -> bool {
-    lookup_exact(table, chord, scope).is_some()
+    lookup_exact(table, chord, scope).is_some() || is_prefix_in(table, chord, scope)
 }
 
 #[cfg(test)]
@@ -2432,6 +2505,7 @@ mod tests {
                 scope,
                 command: menu::IDM_DIR_NEW,
                 strict_scope,
+                then: None,
             }]
         };
         type Lane = fn(&[Binding], u16, Scope) -> bool;
@@ -2452,6 +2526,107 @@ mod tests {
             let t = one(c, Scope::List, false);
             assert!(lane(&t, KEY_F, Scope::Tree));
         }
+    }
+
+    /// 平らな `[keybindings]` だけを重ねた実効表（二段ストロークのテスト用）。
+    fn table_with_flat(entries: &[(&str, &str)]) -> Vec<Binding> {
+        use crate::domain::config::KeybindingEntry;
+        let map = entries
+            .iter()
+            .map(|(k, v)| (k.to_string(), KeybindingEntry::Command(v.to_string())))
+            .collect();
+        merge::build_effective(&AppConfig {
+            keybindings: Some(map),
+            ..Default::default()
+        })
+        .table
+    }
+
+    /// 単打の引き当て（`command_for` / `lookup_exact`）は二段束縛を見ない。見ると、`X K` を
+    /// 割り当てただけで単打 `X` が `K` のコマンドを実行してしまう。
+    #[test]
+    fn command_for_ignores_sequences() {
+        let t = vec![Binding {
+            chord: Chord::plain(KEY_X),
+            scope: Scope::Any,
+            command: menu::IDM_DIR_NEW,
+            strict_scope: false,
+            then: Some(Chord::plain(KEY_K)),
+        }];
+        assert_eq!(command_for_in(&t, Chord::plain(KEY_X), Scope::List), None);
+        assert_eq!(lookup_exact(&t, Chord::plain(KEY_X), Scope::List), None);
+        assert!(is_prefix_in(&t, Chord::plain(KEY_X), Scope::List));
+        assert!(is_prefix_in(&t, Chord::plain(KEY_X), Scope::Tree));
+        assert!(!is_prefix_in(&t, Chord::shift(KEY_X), Scope::List));
+        assert_eq!(
+            sequence_command_in(&t, Chord::plain(KEY_X), Chord::plain(KEY_K), Scope::Tree),
+            Some(menu::IDM_DIR_NEW)
+        );
+    }
+
+    /// 二段束縛は focus_independent（入力欄でも効く経路）にも出ない。
+    #[test]
+    fn focus_independent_ignores_sequences() {
+        let t = vec![Binding {
+            chord: Chord::plain(VK_F1.0),
+            scope: Scope::Any,
+            command: menu::IDM_HELP_SHORTCUTS,
+            strict_scope: false,
+            then: Some(Chord::plain(KEY_K)),
+        }];
+        assert_eq!(
+            focus_independent_command_for_in(&t, Chord::plain(VK_F1.0)),
+            None
+        );
+    }
+
+    /// プレフィックスは 1 打目の chord の修飾レーンで横取りされる（単押しのレーンは奪わない）。
+    #[test]
+    fn prefix_is_intercepted_on_its_modifier_lane() {
+        let t = table_with_flat(&[("Shift+F D", "delete")]);
+        assert!(intercept_shift_in_view_of(&t, KEY_F, Scope::List));
+        assert!(!intercept_in_view_of(&t, KEY_F, Scope::List));
+    }
+
+    /// 素通し集合のキーがプレフィックスでも完全一致で横取りされ、`Shift+↑` などは巻き込まない。
+    #[test]
+    fn pass_through_prefix_is_intercepted_exactly() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_UP;
+        let t = table_with_flat(&[("Up K", "new-folder")]);
+        assert!(intercept_exact_in_view_of(
+            &t,
+            Chord::plain(VK_UP.0),
+            Scope::List
+        ));
+        assert!(!intercept_exact_in_view_of(
+            &t,
+            Chord::shift(VK_UP.0),
+            Scope::List
+        ));
+    }
+
+    /// 2 打目は単打と同じ修飾フォールバック（Shift 除去など）で解決し、`Alt` だけは外さない。
+    #[test]
+    fn sequence_command_resolves_with_modifier_fallback_but_keeps_alt() {
+        let t = table_with_flat(&[("X K", "new-folder")]);
+        let x = Chord::plain(KEY_X);
+        assert_eq!(
+            sequence_command_in(&t, x, Chord::plain(KEY_K), Scope::List),
+            Some(menu::IDM_DIR_NEW)
+        );
+        assert_eq!(
+            sequence_command_in(&t, x, Chord::shift(KEY_K), Scope::List),
+            Some(menu::IDM_DIR_NEW)
+        );
+        assert_eq!(
+            sequence_command_in(&t, x, Chord::alt(KEY_K), Scope::List),
+            None
+        );
+        // 別のプレフィックスでは引けない。
+        assert_eq!(
+            sequence_command_in(&t, Chord::plain(KEY_N), Chord::plain(KEY_K), Scope::List),
+            None
+        );
     }
 
     /// 空きキーの文書化（#1381）。
