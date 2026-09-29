@@ -23,13 +23,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GW_OWNER, GetClientRect, GetWindow,
-    GetWindowRect, HWND_TOP, IsWindow, IsWindowVisible, LB_ADDSTRING, LB_GETITEMHEIGHT,
-    LB_ITEMFROMPOINT, LB_RESETCONTENT, LB_SETCURSEL, LBS_NOINTEGRALHEIGHT, MA_NOACTIVATE,
-    MoveWindow, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageW,
-    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CTLCOLORLISTBOX,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SETFONT, WM_SETREDRAW,
-    WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
-    WS_VSCROLL,
+    GetWindowRect, HWND_TOP, IsWindow, LB_ADDSTRING, LB_GETITEMHEIGHT, LB_ITEMFROMPOINT,
+    LB_RESETCONTENT, LB_SETCURSEL, LBS_NOINTEGRALHEIGHT, MA_NOACTIVATE, MoveWindow, RegisterClassW,
+    SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageW, SetWindowPos, ShowWindow,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CTLCOLORLISTBOX, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SETFONT, WM_SETREDRAW, WNDCLASSW, WS_BORDER, WS_CHILD,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -122,11 +121,6 @@ impl CandidatePopup {
                 let _ = ShowWindow(window, SW_HIDE);
             }
         }
-    }
-
-    pub fn is_visible(&self) -> bool {
-        self.window
-            .is_some_and(|window| unsafe { IsWindowVisible(window) }.as_bool())
     }
 
     fn select_row(&self, index: Option<usize>) {

@@ -28,7 +28,7 @@ use crate::presentation::windows::main_window::app_message::{
     DialogPathCompletionRequest, DialogPathListing, WM_NF_PATH_COMPLETION_LISTING,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW};
 
 pub struct DialogPathCompletionController;
 
@@ -99,6 +99,12 @@ impl DialogPathCompletionController {
     ///
     /// UI スレッドから呼ぶこと。`listing` は送信が戻るまで生きている（同期送信なので自明）。
     pub unsafe fn forward(dialog: HWND, listing: &DialogPathListing) {
+        // ダイアログは閉じるときに取得中の列挙を取り消すので、閉じた後に届く完了は控えと
+        // 合わず、ここまで来ない。それでも万一の取りこぼしで、破棄済み（値が再利用された）窓へ
+        // 意味の違う `WM_APP` 帯を送らないよう確かめる。
+        if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
+            return;
+        }
         unsafe {
             let _ = SendMessageW(
                 dialog,

@@ -709,6 +709,29 @@ enum DialogMode {
     RegisteredFolder { cursor: usize, saved_text: String },
 }
 
+/// 入力欄の書き換えの出所（#2317）。循環のモードを抜けるかどうかを決める。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditSource {
+    /// 履歴・登録フォルダーの循環（と、その `Esc` による復元）が書いた。モードは書いた側が決める。
+    Cycling,
+    /// 利用者の打鍵。
+    User,
+    /// 補完の候補の選択・確定。
+    Completion,
+}
+
+impl DialogMode {
+    /// 入力欄が書き換わった後のモード。循環以外の書き換えは循環を抜ける。
+    ///
+    /// 循環中の確定は入力欄の文字列ではなく循環で選んだ場所を返す（`on_command`）ので、抜けないと
+    /// 利用者が打った文字列も、補完で選んだ候補も捨てられて、見えている宛先と違う場所へ運ばれる。
+    fn after_edit(&mut self, source: EditSource) {
+        if source != EditSource::Cycling {
+            *self = DialogMode::Normal;
+        }
+    }
+}
+
 /// 入力欄のサブフォルダー補完（#2317）。
 ///
 /// 状態と規則は [`PathCompletionSession`]、候補の窓は [`CandidatePopup`]、列挙は主窓
@@ -799,9 +822,9 @@ impl DialogState {
 
     /// 補完の効果を画面と主窓へ写す（#2317）。
     ///
-    /// `SetText` の書き換えは `programmatic_edit` を立てて行う（打鍵として補完へ戻さない）。
-    /// なお `self` を借りたまま書くので、書き換えの `EN_CHANGE` は `dialog_wnd_proc` の
-    /// `try_borrow_mut` で弾かれて `on_message` に届かない——OK の有効・無効は最後にここで合わせる。
+    /// `self` を借りたまま書くので、`SetText` の書き換えの `EN_CHANGE` は `dialog_wnd_proc` の
+    /// `try_borrow_mut` で弾かれて `on_message` に届かない（打鍵として補完へ戻らない）。その
+    /// `EN_CHANGE` が担うはずの 2 つ——循環のモードを抜けることと OK の有効・無効——はここで行う。
     fn apply_completion(&mut self, window: HWND, effects: Vec<CompletionEffect>) {
         let (edit_handle, font) = (self.edit_handle, self.h_font);
         let Some(completion) = self.completion.as_mut() else {
@@ -811,9 +834,8 @@ impl DialogState {
         for effect in effects {
             match effect {
                 CompletionEffect::SetText(text) => {
-                    self.programmatic_edit = true;
                     Self::set_edit_text(edit_handle, &text);
-                    self.programmatic_edit = false;
+                    self.mode.after_edit(EditSource::Completion);
                     wrote = true;
                 }
                 CompletionEffect::Show { items, selected } => {
@@ -1650,17 +1672,7 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
-    fn on_destroy(&mut self, window: HWND) -> LRESULT {
-        // 取得中の列挙を取り消し、主窓の控えを空にする（#2317）。候補の窓は持ち主の破棄で先に
-        // 壊れている（owned window は持ち主より先に破棄される）。
-        if let Some(effects) = self
-            .completion
-            .as_mut()
-            .map(|completion| completion.session.reset())
-        {
-            self.apply_completion(window, effects);
-        }
-        self.completion = None;
+    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
         if let Some(font) = self.owned_font.take() {
             unsafe {
                 let _ = DeleteObject(font.into());
@@ -1797,10 +1809,10 @@ impl DialogHandler for DialogState {
         // `WM_COMMAND` 経路へも流す——ここで吸うと `ID_OK` 等が届かなくなる。
         if notify == EN_CHANGE && lparam.0 == self.edit_handle.0 as isize {
             self.sync_ok_enabled(window);
-            if !self.programmatic_edit {
-                // 利用者が打ったら履歴・登録フォルダーの循環を抜ける。循環中の確定は控えた
-                // 場所を返すので、抜けないと打った（補完で確定した）文字列が捨てられる。
-                self.mode = DialogMode::Normal;
+            if self.programmatic_edit {
+                self.mode.after_edit(EditSource::Cycling);
+            } else {
+                self.mode.after_edit(EditSource::User);
                 let text = Self::get_edit_text(self.edit_handle);
                 if let Some(completion) = self.completion.as_mut() {
                     let effects = completion.session.on_user_edit(&text);
@@ -2141,6 +2153,21 @@ impl FileOperationDialog {
 
         // Re-acquire Rc to get result
         let state = unsafe { Rc::from_raw(state_ptr) };
+        // 補完の後始末（#2317）: 取得中の列挙を取り消して主窓の控えを空にする。`on_destroy` では
+        // できない——OK / Enter / Esc / × はどれも `dialog_wnd_proc` が状態を借りたまま
+        // `DestroyWindow` する（`on_command` / `on_close`）ので、そこで届く `WM_DESTROY` は借用に
+        // 弾かれて `on_destroy` まで来ない。ループを抜けたここはどの閉じ方でも必ず通る。
+        {
+            let mut state = state.borrow_mut();
+            if let Some(effects) = state
+                .completion
+                .as_mut()
+                .map(|completion| completion.session.reset())
+            {
+                state.apply_completion(handle, effects);
+            }
+            state.completion = None;
+        }
         let state = state.borrow();
         // 任意行の確定値を宣言順のまま返す。行が無い経路の呼び出し側は空の `Vec` を捨てる。
         let extra: Vec<ExtraRowKind> = state.extra_rows.iter().map(|r| r.kind.clone()).collect();
@@ -2152,6 +2179,30 @@ impl FileOperationDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 循環中に利用者が打つ・補完で候補を選ぶと循環を抜ける（抜けないと確定が循環で選んだ場所を
+    /// 返し、見えている宛先と違う場所へ運ぶ）。循環自身の書き換えではモードを保つ。
+    #[test]
+    fn edits_other_than_cycling_leave_the_cycling_mode() {
+        let cycling = || DialogMode::History {
+            cursor: 1,
+            saved_text: "x".into(),
+        };
+        for source in [EditSource::User, EditSource::Completion] {
+            let mut mode = cycling();
+            mode.after_edit(source);
+            assert!(matches!(mode, DialogMode::Normal), "{source:?}");
+            let mut mode = DialogMode::RegisteredFolder {
+                cursor: 0,
+                saved_text: String::new(),
+            };
+            mode.after_edit(source);
+            assert!(matches!(mode, DialogMode::Normal), "{source:?}");
+        }
+        let mut mode = cycling();
+        mode.after_edit(EditSource::Cycling);
+        assert!(matches!(mode, DialogMode::History { cursor: 1, .. }));
+    }
 
     /// 名前が要るダイアログ（新規フォルダー作成）は**空のままでは確定しない**（#1871）。
     ///
