@@ -1804,6 +1804,11 @@ fn draw_grid_cell(
             TextAlign::Center,
             state.selection.is_checked(index),
         );
+        // 帯の縦範囲はラベル矩形そのもの（#2329）。名前セルの [`highlight_band_y`] は通さない——
+        // あれは `DT_VCENTER` の行ボックスをセル中央へ置く式で、ラベルは上端揃えの単一行
+        // （[`grid_label_format`]）。矩形の高さが描画に選ぶフォント（`state.font`）の 1 行と
+        // 等しいので、矩形がそのまま行ボックスになる
+        // （`tests::a_grid_label_rect_is_one_line_box_of_the_drawn_font`）。
         if let Some((x0, x1)) = highlight
             && !state.palette.high_contrast
         {
@@ -2512,6 +2517,9 @@ fn draw_name_text(
 /// （高さ `line_h`）をセル `top..bottom` の縦中央に置き、セルからはみ出す分は切る。
 /// 塗り（[`fill_highlight_backplate`]）とハイコントラストの下線（[`draw_highlight_underline`]
 /// の下端）はどちらもこの帯を使う。
+///
+/// `DT_VCENTER` で描くセル用の式で、上端揃えのグリッドのラベルには使わない（#2329。
+/// ラベルは矩形そのものが行ボックス。`draw_grid_cell` 参照）。
 fn highlight_band_y(top: i32, bottom: i32, line_h: i32) -> (i32, i32) {
     let cy = (top + bottom) / 2;
     let y_top = (cy - line_h / 2).max(top);
@@ -2670,11 +2678,11 @@ mod tests {
     use super::{
         BackplateColors, CELL_PADDING, INDENT_PER_LEVEL, NAME_MIN_TEXT_WIDTH, PaintArea, Rect,
         ScrollGuards, ScrollShift, TextAlign, ViewMode, cell_text_color, dim_toward, dirty_rect,
-        draw_name_text, fit_name_for_width, grid_label_format, grid_overlay_rect, highlight_band_y,
-        highlight_fill_x_range, item_extent_rect, name_cell_fixed_width, name_cell_indent,
-        name_col_min_width, name_text_right, overlay_badge_rect, overlay_bleed, overlay_step,
-        row_is_striped, scroll_shift, search_highlight_x_range, stale_cell_color, state_mut,
-        touches, view_stripe_color,
+        draw_name_text, fit_name_for_width, grid_label_format, grid_label_rect, grid_overlay_rect,
+        highlight_band_y, highlight_fill_x_range, item_extent_rect, name_cell_fixed_width,
+        name_cell_indent, name_col_min_width, name_text_right, overlay_badge_rect, overlay_bleed,
+        overlay_step, row_is_striped, scroll_shift, search_highlight_x_range, stale_cell_color,
+        state_mut, touches, view_stripe_color,
     };
     use crate::presentation::theme::TextStyle;
     use crate::presentation::theme::typography::create_font;
@@ -3875,6 +3883,81 @@ mod tests {
     fn highlight_band_y_clips_to_cell_when_line_is_taller() {
         assert_eq!(highlight_band_y(0, 24, 30), (0, 24));
         assert_eq!(highlight_band_y(100, 110, 25), (100, 110));
+    }
+
+    /// グリッドのラベル矩形は、描画に選ぶフォント（`state.font`）の 1 行の行ボックスそのもの
+    /// （#2329）。`draw_grid_cell` はこれを前提に、一致範囲の帯へ矩形の上下端をそのまま使う
+    /// （[`highlight_band_y`] は通さない）。落ちるのは次のどれかで、いずれも帯が文字から外れる:
+    ///
+    /// - 矩形の高さだけを広げた／狭めた（帯の下端が文字の行ボックスからずれる）、
+    /// - ラベルの行高（`state.label`）を描画と別のフォントから測った、
+    /// - ラベルを上端揃え以外（`DT_VCENTER` / `DT_BOTTOM`）で描くようにした（文字は下がるのに
+    ///   帯は矩形の上端から始まる）。
+    #[test]
+    fn a_grid_label_rect_is_one_line_box_of_the_drawn_font() {
+        use crate::presentation::itemviews::item_list_view::ItemListView;
+        use crate::presentation::theme::Theme;
+        use windows::Win32::Graphics::Gdi::{DT_BOTTOM, DT_VCENTER};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let format = grid_label_format();
+        assert_eq!(
+            format & DT_VCENTER,
+            Default::default(),
+            "ラベルが縦中央揃え"
+        );
+        assert_eq!(format & DT_BOTTOM, Default::default(), "ラベルが下端揃え");
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+
+        let (label_h, drawn_line_h) = unsafe {
+            let state = state_mut(view.get_handle()).expect("生成直後は state がある");
+            let cell = Rect {
+                x: 10,
+                y: 20,
+                width: 120,
+                height: 200,
+            };
+            let label = grid_label_rect(state, cell);
+            // 描画（`paint`）と同じく `state.font` を選んだ DC で 1 行の高さを実測する。
+            let hdc = CreateCompatibleDC(None);
+            let old = SelectObject(hdc, HGDIOBJ(state.font.0));
+            let lh = crate::presentation::text_draw::line_height(hdc);
+            SelectObject(hdc, old);
+            let _ = DeleteDC(hdc);
+            (label.bottom - label.top, lh)
+        };
+        drop(view);
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+
+        assert!(drawn_line_h > 0, "行高が測れていない");
+        assert_eq!(
+            label_h, drawn_line_h,
+            "ラベル矩形の高さが描画フォントの 1 行と違う＝矩形を帯に使えない"
+        );
     }
 
     /// [`highlight_fill_lands_under_matched_chars`] で名前セルを 1 つ描いた結果。
