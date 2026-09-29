@@ -99,11 +99,17 @@ impl PathCompletionSession {
 
     /// 親の列挙が到着したとき。`Pending` かつ `parent_text` が一致するときだけ受け取る。
     /// 一致しない到着（親を切り替えた後に届いた古い結果）は捨てる。
+    ///
+    /// `focused` は入力欄がいまフォーカスを持っているか。持っていなければ一覧は受け取るが
+    /// **候補は開かない**——取得中に `Tab` やクリックで別のコントロールへ移った場合、フォーカス
+    /// 喪失の [`dismiss`](Self::dismiss) は候補がまだ開いていないので何もしておらず、ここで開くと
+    /// 利用者が離れた入力欄の下に候補だけが出る。入力欄へ戻って打てば、取得済みの一覧で絞って出す。
     pub fn on_listing(
         &mut self,
         parent_text: &str,
         names: Vec<String>,
         current_text: &str,
+        focused: bool,
     ) -> Vec<CompletionEffect> {
         if !(matches!(self.listing, Listing::Pending)
             && self.parent_text.as_deref() == Some(parent_text))
@@ -111,6 +117,9 @@ impl PathCompletionSession {
             return Vec::new();
         }
         self.listing = Listing::Ready(names.clone());
+        if !focused {
+            return Vec::new();
+        }
         match split_input(current_text) {
             Some((parent, partial)) if parent == parent_text => {
                 self.show(parent_text, &names, partial)
@@ -288,7 +297,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            s.on_listing(r"C:\", names(&["Windows"]), r"D:\x"),
+            s.on_listing(r"C:\", names(&["Windows"]), r"D:\x", true),
             Vec::new()
         );
     }
@@ -299,7 +308,7 @@ mod tests {
         let mut s = PathCompletionSession::default();
         s.on_user_edit(r"C:\W");
         assert_eq!(s.on_user_edit(r"C:\Wi"), Vec::new());
-        let effects = s.on_listing(r"C:\", names(&["Windows", "Users"]), r"C:\Wi");
+        let effects = s.on_listing(r"C:\", names(&["Windows", "Users"]), r"C:\Wi", true);
         assert_eq!(
             effects,
             vec![CompletionEffect::Show {
@@ -318,7 +327,12 @@ mod tests {
         assert_eq!(s.move_selection(true), None, "閉じていれば None");
 
         s.on_user_edit(r"C:\P");
-        s.on_listing(r"C:\", names(&["Program Files", "ProgramData"]), r"C:\P");
+        s.on_listing(
+            r"C:\",
+            names(&["Program Files", "ProgramData"]),
+            r"C:\P",
+            true,
+        );
 
         assert_eq!(s.move_selection(false), Some(Vec::new()), "↑ on None");
         assert_eq!(
@@ -353,7 +367,12 @@ mod tests {
         // 選択行と入力欄が一致 → その行。
         let mut s = PathCompletionSession::default();
         s.on_user_edit(r"C:\Pro");
-        s.on_listing(r"C:\", names(&["Program Files", "ProgramData"]), r"C:\Pro");
+        s.on_listing(
+            r"C:\",
+            names(&["Program Files", "ProgramData"]),
+            r"C:\Pro",
+            true,
+        );
         s.move_selection(true);
         s.move_selection(true); // ProgramData を選択
         let effects = s.accept(r"C:\ProgramData").expect("開いている");
@@ -369,7 +388,12 @@ mod tests {
         // 選択行と入力欄が食い違う → 先頭を採る。
         let mut s = PathCompletionSession::default();
         s.on_user_edit(r"C:\Pro");
-        s.on_listing(r"C:\", names(&["Program Files", "ProgramData"]), r"C:\Pro");
+        s.on_listing(
+            r"C:\",
+            names(&["Program Files", "ProgramData"]),
+            r"C:\Pro",
+            true,
+        );
         s.move_selection(true);
         s.move_selection(true); // ProgramData を選択
         let effects = s.accept(r"C:\Pro").expect("開いている");
@@ -389,7 +413,7 @@ mod tests {
     fn esc_closes_only_the_candidates_then_passes_through() {
         let mut s = PathCompletionSession::default();
         s.on_user_edit(r"C:\W");
-        s.on_listing(r"C:\", names(&["Windows"]), r"C:\W");
+        s.on_listing(r"C:\", names(&["Windows"]), r"C:\W", true);
         assert!(s.is_open());
 
         assert_eq!(s.dismiss(), Some(vec![CompletionEffect::Hide]));
@@ -411,7 +435,7 @@ mod tests {
     fn empty_or_failed_listing_shows_nothing_and_is_not_retried() {
         let mut s = PathCompletionSession::default();
         s.on_user_edit(r"C:\W");
-        assert_eq!(s.on_listing(r"C:\", Vec::new(), r"C:\W"), Vec::new());
+        assert_eq!(s.on_listing(r"C:\", Vec::new(), r"C:\W", true), Vec::new());
         assert!(!s.is_open());
         assert_eq!(s.on_user_edit(r"C:\Wi"), Vec::new(), "要求し直さない");
     }
@@ -437,7 +461,7 @@ mod tests {
     fn typing_back_to_the_accepted_text_follows() {
         let mut s = PathCompletionSession::default();
         s.on_user_edit(r"C:\Pro");
-        s.on_listing(r"C:\", names(&["ProgramData"]), r"C:\Pro");
+        s.on_listing(r"C:\", names(&["ProgramData"]), r"C:\Pro", true);
         let effects = s.accept(r"C:\ProgramData").expect("開いている");
         assert!(effects.contains(&CompletionEffect::Request(r"C:\ProgramData\".to_string())));
 
@@ -445,6 +469,7 @@ mod tests {
             r"C:\ProgramData\",
             names(&["Microsoft", "Package Cache"]),
             r"C:\ProgramData\",
+            true,
         );
         assert!(matches!(&show[0], CompletionEffect::Show { items, .. } if items.len() == 2));
 
@@ -463,7 +488,12 @@ mod tests {
     fn click_accepts_that_row() {
         let mut s = PathCompletionSession::default();
         s.on_user_edit(r"C:\Pro");
-        s.on_listing(r"C:\", names(&["Program Files", "ProgramData"]), r"C:\Pro");
+        s.on_listing(
+            r"C:\",
+            names(&["Program Files", "ProgramData"]),
+            r"C:\Pro",
+            true,
+        );
         let effects = s.accept_index(1).expect("開いている");
         assert_eq!(
             effects[..2],
@@ -471,6 +501,23 @@ mod tests {
                 CompletionEffect::Hide,
                 CompletionEffect::SetText(r"C:\ProgramData\".to_string()),
             ]
+        );
+    }
+
+    /// 取得中に入力欄からフォーカスが離れていたら、届いた一覧で候補を開かない。戻って打てば
+    /// 取得済みの一覧で出す（要求し直さない）。
+    #[test]
+    fn a_listing_arriving_after_focus_left_does_not_open() {
+        let mut s = PathCompletionSession::default();
+        s.on_user_edit(r"C:\W");
+        assert_eq!(
+            s.on_listing(r"C:\", names(&["Windows"]), r"C:\W", false),
+            Vec::new()
+        );
+        assert!(!s.is_open());
+        let effects = s.on_user_edit(r"C:\Wi");
+        assert!(
+            matches!(&effects[..], [CompletionEffect::Show { items, .. }] if items == &[r"C:\Windows".to_string()])
         );
     }
 

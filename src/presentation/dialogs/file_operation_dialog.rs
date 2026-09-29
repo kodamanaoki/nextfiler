@@ -3,7 +3,8 @@ use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
+    EnableWindow, GetFocus, GetKeyState, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT,
@@ -1769,11 +1770,14 @@ impl DialogHandler for DialogState {
             WM_NF_PATH_COMPLETION_LISTING => {
                 let listing = unsafe { &*(lparam.0 as *const DialogPathListing) };
                 let text = Self::get_edit_text(self.edit_handle);
+                // 取得中にフォーカスが入力欄を離れていたら候補は開かない（`on_listing` の約束）。
+                let focused = unsafe { GetFocus() } == self.edit_handle;
                 if let Some(completion) = self.completion.as_mut() {
                     let effects = completion.session.on_listing(
                         &listing.parent_text,
                         listing.names.clone(),
                         &text,
+                        focused,
                     );
                     self.apply_completion(window, effects);
                 }
