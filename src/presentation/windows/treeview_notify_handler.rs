@@ -48,6 +48,8 @@ pub unsafe fn handle(
         handle_selection_changed(state, window);
         Some(LRESULT(0))
     } else if code == ILVN_GOT_FOCUS {
+        // 二段ストロークの 2 打目待ち（#1351）はフォーカスを得たビューへ持ち越さない。
+        crate::presentation::windows::window_state::KeyPrefixController::cancel(state);
         state.ui.layout_state.last_focused_pane =
             crate::presentation::windows::window_state::FocusedPane::TreeView;
         if let Some(tv) = &state.ui.tree_view_state.view {

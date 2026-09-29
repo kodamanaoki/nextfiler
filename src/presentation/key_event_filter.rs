@@ -12,7 +12,7 @@ use crate::presentation::keyboard::handlers::{
 };
 use crate::presentation::keyboard::key_mapping;
 use crate::presentation::windows::main_window::app_message::send_key_event_via;
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{KeyPrefixController, WindowState};
 use std::ptr::null_mut;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_DOWN, VK_MENU, VK_SHIFT, VK_UP};
@@ -44,6 +44,56 @@ fn intercept_alt_isearch_with(
                     alt: true,
                 })
                 .is_some())
+}
+
+/// 二段ストロークの 2 打目待ち（#1351）のあいだに届いた打鍵をどうするか。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PendingKeyAction {
+    /// 修飾キーそのもの（`Ctrl+K` の `Ctrl` の押し下げ等）。待ちを保ったまま通常処理へ。
+    Keep,
+    /// 一覧 / ツリーへの打鍵。無条件に dispatch へ送り、そこで 2 打目として解決する。
+    Forward,
+    /// 一覧 / ツリーの外への打鍵。待ちを解いてから通常処理へ（アドレスバーへ打った文字が
+    /// 2 打目にならないように）。
+    Cancel,
+}
+
+/// 2 打目として数えないキー（#1351）。単独では何も起きない修飾キーと、IME が変換中の打鍵に
+/// 置き換える `VK_PROCESSKEY`。`Ctrl+K` を 2 打目にしたとき、先に届く `Ctrl` の押し下げで
+/// 待ちが解けてしまわないようにする。
+fn is_modifier_only_key(vkey: u16) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_CAPITAL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_PROCESSKEY, VK_RCONTROL,
+        VK_RMENU, VK_RSHIFT, VK_RWIN,
+    };
+    [
+        VK_SHIFT,
+        VK_CONTROL,
+        VK_MENU,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LMENU,
+        VK_RMENU,
+        VK_LWIN,
+        VK_RWIN,
+        VK_CAPITAL,
+        VK_PROCESSKEY,
+    ]
+    .iter()
+    .any(|k| k.0 == vkey)
+}
+
+/// 待ち中の打鍵の扱いを決める純関数（#1351）。`in_view` は打鍵先が一覧かツリーか。
+fn pending_key_action(in_view: bool, vkey: u16) -> PendingKeyAction {
+    if is_modifier_only_key(vkey) {
+        PendingKeyAction::Keep
+    } else if in_view {
+        PendingKeyAction::Forward
+    } else {
+        PendingKeyAction::Cancel
+    }
 }
 
 /// フォーカスが当たっているコントロールの種別
@@ -278,6 +328,28 @@ impl KeyEventFilter {
             return false;
         }
         let state = unsafe { &*state_ptr };
+
+        // 二段ストロークの 2 打目（#1351）。**グローバル段・素通し集合・横取りレーン・
+        // `WM_SYSKEYDOWN` 分岐のどれよりも手前**で拾う——2 打目は束縛表の単打とは無関係に何でも
+        // よい（`Tab`・`1`〜`3`・矢印・`Enter`・`Alt`+英字・未束縛の英字）ので、後段のどれに
+        // 任せても奪われるか素通しされる。ここで消費すれば `TranslateMessage` を通らないので、
+        // タイプアヘッドの `WM_CHAR` も生まれない。
+        //
+        // 一覧 / ツリーの外（アドレスバー・プレビュー・インラインリネームの EDIT）への打鍵は
+        // 待ちを解いてから通常どおり流す。フォーカス獲得での解除は一覧 / ツリー / ホームにしか
+        // 張っていないので、クリックでアドレスバーへ移ったときの解除はここが担う。
+        if KeyPrefixController::is_pending(state) {
+            let active = unsafe { self.determine_active_control(state, focus_hwnd, message) };
+            let in_view = matches!(active, ActiveControl::ListView | ActiveControl::TreeView);
+            match pending_key_action(in_view, vkey) {
+                PendingKeyAction::Keep => {}
+                PendingKeyAction::Forward => {
+                    send_key_event_via(self.provider.as_ref(), self.main_hwnd, vkey);
+                    return true;
+                }
+                PendingKeyAction::Cancel => KeyPrefixController::cancel(state),
+            }
+        }
 
         // WM_SYSKEYDOWN（Alt 併用キーと、単独 / Shift 併用の F10）: Omnibar のドロップダウン
         // 起動キーの抑止、プレビュー本文の矩形選択（Alt+Shift+矢印、#2050）、束縛テーブルから
@@ -1119,5 +1191,128 @@ mod tests {
                 let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(parent);
             }
         }
+    }
+
+    // ===== 二段ストロークの 2 打目（#1351）=====
+
+    /// 待ち中の打鍵の扱い: 修飾キーは待ちを保ち、一覧 / ツリーへの打鍵は転送、外は解除。
+    #[test]
+    fn pending_key_action_by_target_and_key() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LCONTROL, VK_PROCESSKEY};
+        for vk in [
+            VK_CONTROL.0,
+            VK_LCONTROL.0,
+            VK_SHIFT.0,
+            VK_MENU.0,
+            VK_PROCESSKEY.0,
+        ] {
+            assert_eq!(
+                pending_key_action(true, vk),
+                PendingKeyAction::Keep,
+                "{vk:#x}"
+            );
+            assert_eq!(
+                pending_key_action(false, vk),
+                PendingKeyAction::Keep,
+                "{vk:#x}"
+            );
+        }
+        assert_eq!(pending_key_action(true, VK_F.0), PendingKeyAction::Forward);
+        assert_eq!(pending_key_action(false, VK_F.0), PendingKeyAction::Cancel);
+    }
+
+    /// リストにフォーカスがあり 2 打目を待っている状態で `MSG` を通し、
+    /// `(消費したか, 送信記録, まだ待っているか)` を返す。
+    fn press_while_pending(
+        focus_in_list: bool,
+        msg: fn(HWND, u16) -> MSG,
+        vkey: u16,
+        shift: bool,
+    ) -> (bool, Vec<Sent>, bool) {
+        use crate::presentation::keyboard::binding::{Chord, Scope};
+        let main_hwnd = test_hwnd(1);
+        let lv_hwnd = test_hwnd(2);
+        let provider = RecordingProvider::new();
+        let focus = if focus_in_list { lv_hwnd } else { main_hwnd };
+        provider.set_focus(focus);
+        provider.set_parent(lv_hwnd, main_hwnd);
+        if shift {
+            provider.set_key_state(VK_SHIFT.0 as i32, -1);
+        }
+
+        let mut state = create_test_state();
+        let mut mock_lv = MockListView::new();
+        mock_lv.handle = lv_hwnd;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock_lv));
+        state.ui.pending_prefix.set(Some(
+            crate::presentation::windows::window_state::PendingPrefix {
+                chord: Chord {
+                    key: b'X' as u16,
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                },
+                scope: Scope::List,
+            },
+        ));
+
+        let state_box = Box::new(state);
+        provider.set_window_long_ptr(main_hwnd, GWLP_USERDATA.0, &*state_box as *const _ as isize);
+        let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
+
+        let consumed = unsafe { filter.process_keydown(&msg(focus, vkey)) };
+        let still_pending = state_box.ui.pending_prefix.get().is_some();
+        (consumed, provider.take_sent(), still_pending)
+    }
+
+    /// 素通し集合のキー（`↓`）も 2 打目としては転送する。待っていなければコントロール既定へ
+    /// 素通しされるキー（`test_navigation_keys_pass_through`）なので、ここを外すと二段の 2 打目に
+    /// 矢印が使えず、打っても一覧のカーソルが動くだけになる。
+    #[test]
+    fn pending_prefix_forwards_a_pass_through_key() {
+        let (consumed, sent, pending) = press_while_pending(true, key_msg, VK_DOWN.0, false);
+        assert!(consumed);
+        assert_eq!(sent, vec![Sent::KeyEvent(VK_DOWN.0)]);
+        assert!(pending, "待ちを取り出すのは dispatch の仕事");
+    }
+
+    /// グローバル段より手前で拾う: `Shift+Q`（クラウド管理を直接 `WM_COMMAND` で開く）が
+    /// 2 打目ならコマンドは送らず、キーとして dispatch へ回す。
+    #[test]
+    fn pending_prefix_is_taken_before_the_global_stage() {
+        const VK_Q: u16 = b'Q' as u16;
+        let (consumed, sent, _) = press_while_pending(true, key_msg, VK_Q, true);
+        assert!(consumed);
+        assert_eq!(sent, vec![Sent::KeyEvent(VK_Q)]);
+    }
+
+    /// `Alt` 併用の 2 打目（`WM_SYSKEYDOWN`）も転送する。Alt 束縛の無いキーは待っていなければ
+    /// メニューのニーモニックへ素通しされる。
+    #[test]
+    fn pending_prefix_forwards_an_alt_second_stroke() {
+        let (consumed, sent, _) = press_while_pending(true, syskey_msg, VK_F.0, false);
+        assert!(consumed);
+        assert_eq!(sent, vec![Sent::KeyEvent(VK_F.0)]);
+    }
+
+    /// 修飾キーの押し下げ（`Ctrl+K` の `Ctrl`）では待ちが解けない。
+    #[test]
+    fn modifier_down_keeps_the_pending_prefix() {
+        let (_, sent, pending) = press_while_pending(true, key_msg, VK_CONTROL.0, false);
+        assert!(pending);
+        assert!(!sent.contains(&Sent::KeyEvent(VK_CONTROL.0)));
+    }
+
+    /// 一覧 / ツリーの外への打鍵は待ちを解き、通常の処理（ここではグローバル段の `Tab`）へ流す。
+    #[test]
+    fn a_key_outside_the_views_cancels_the_pending_prefix() {
+        let (consumed, sent, pending) = press_while_pending(false, key_msg, VK_TAB.0, false);
+        assert!(!pending, "アドレスバー等へ打った文字が 2 打目になる");
+        assert!(consumed);
+        assert_eq!(
+            sent,
+            vec![Sent::KeyEvent(VK_TAB.0)],
+            "通常の Tab 処理が走らない"
+        );
     }
 }

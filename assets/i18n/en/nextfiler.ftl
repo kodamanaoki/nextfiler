@@ -307,6 +307,7 @@ menu-help-shortcuts = Keyboard Shortcuts(&K)
 menu-help-about = About(&A)
 
 status-processing = Processing... ({$count})
+status-key-prefix-pending = { $keys } — waiting for the next key (Esc to cancel)
 status-preparing = Preparing...
 status-items = {$count} items
 # Shown only while auto update is paused (#1375): the one persistent hint that the list is frozen.
@@ -350,6 +351,7 @@ toast-mark-range-no-anchor = Range start mark not found
 toast-mark-similar-no-cursor = No item under the cursor
 # Incremental search ops (#2293): mark-all / marked-only toggle refusals.
 toast-isearch-mark-none = No matching items
+toast-key-sequence-undefined = { $keys } is not assigned to anything
 toast-isearch-no-marks = No marked items
 # Copying marks to/from the other pane (#1459 M3)
 toast-mark-copy-needs-dual = Mark copy requires the dual-pane view

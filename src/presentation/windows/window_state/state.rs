@@ -287,6 +287,10 @@ pub struct UIState {
     pub ui_components: UIComponents,
     pub theme_state: ThemeState,
     pub search_state: SearchState,
+    /// 二段ストロークの 1 打目を受けて 2 打目を待っているか（#1351）。書き手は
+    /// [`KeyPrefixController`](super::KeyPrefixController)。`&WindowState` しか持たない解除側
+    /// （キーフィルター・`WM_ACTIVATE`）からも書けるよう [`Cell`](std::cell::Cell) に置く。
+    pub pending_prefix: std::cell::Cell<Option<super::PendingPrefix>>,
 
     /// migemo 辞書（#864）。インクリメンタルサーチをローマ字で日本語ファイル名へ当てる。
     /// 辞書は同梱せず設定で指したものを**背景スレッドで**読み、読み終わるまで／設定が無ければ

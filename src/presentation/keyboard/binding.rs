@@ -789,7 +789,7 @@ pub fn sequence_command(prefix: Chord, second: Chord, scope: Scope) -> Option<us
 }
 
 /// [`sequence_command`] の本体。引く束縛表を明示的に受け取る。
-fn sequence_command_in(
+pub(crate) fn sequence_command_in(
     table: &[Binding],
     prefix: Chord,
     second: Chord,

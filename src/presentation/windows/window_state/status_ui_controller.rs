@@ -461,7 +461,8 @@ impl StatusUiController {
     /// クラウドアイコン（Part 1）の更新も認証状態の問い合わせ（I/O を伴い得る）を含むため
     /// ここには置かず、フル更新 [`Self::update_status_bar`] 側に残す。
     ///
-    /// インクリメンタルサーチ中は検索表示を、処理中（バックグラウンドジョブ）は処理件数を、
+    /// インクリメンタルサーチ中は検索表示を、二段ストロークの 2 打目待ち（#1351）はその表示を、
+    /// 処理中（バックグラウンドジョブ）は処理件数を、
     /// 件数より優先して出す（[`Self::status_part0_text`]）。**Part 0 を書くのはここだけ**
     /// （#2315）——サーチ側も直接は書かず、ここを呼ぶ。
     ///
@@ -499,6 +500,19 @@ impl StatusUiController {
         // 検索の終了（最後の検索操作からリセットタイマーの 3 秒）で戻る。
         if state.ui.search_state.is_searching {
             return Some(super::SearchController::search_status_text(state));
+        }
+
+        // 二段ストロークの 2 打目待ち（#1351）。タイムアウトを持たないので、待っていることは
+        // ここで見せ続ける。検索とは同時に成り立たない（検索中の英字は照合語へ入り、非英字は
+        // 検索を終えてからプレフィックスとして受ける）ので、上の分岐との順は結果に影響しない。
+        if let Some(pending) = state.ui.pending_prefix.get() {
+            return Some(crate::fl!(
+                "status-key-prefix-pending",
+                keys = crate::presentation::keyboard::binding::parse::display_sequence(
+                    pending.chord,
+                    None
+                )
+            ));
         }
 
         if state.ui.processing_tasks_count > 0 {
@@ -2085,5 +2099,56 @@ mod tests {
             !written.is_empty() && written != crate::fl!("status-search", query = "a".to_string()),
             "検索を終えたのに検索表示を書いている: {written:?}"
         );
+    }
+
+    /// 二段ストロークの 2 打目待ち（#1351）は Part 0 に出し、処理件数より優先すること。
+    /// タイムアウトを持たないので、待っていることが見えないと次の打鍵が何をするか分からない。
+    #[test]
+    fn part0_shows_the_pending_prefix_over_processing() {
+        use crate::presentation::keyboard::binding::{Chord, Scope};
+        let mut state = create_test_state();
+        state.ui.processing_tasks_count = 2;
+        let x = Chord {
+            key: b'X' as u16,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        };
+        super::super::KeyPrefixController::begin(&state, x, Scope::List);
+        let expected = crate::fl!("status-key-prefix-pending", keys = "X".to_string());
+        assert_eq!(
+            StatusUiController::status_part0_text(&state),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            super::take_last_part0_write(),
+            Some(expected),
+            "begin が Part 0 を書いていない"
+        );
+    }
+
+    /// 解除が自分で Part 0 を書き直すこと（#1351）。解除は `WM_ACTIVATE` やフォーカス獲得など
+    /// Part 0 を書き直さない経路からも呼ばれるので、呼び出し元の後始末に任せると表示が残る。
+    #[test]
+    fn cancelling_the_prefix_rewrites_part0() {
+        use crate::presentation::keyboard::binding::{Chord, Scope};
+        let state = create_test_state();
+        let x = Chord {
+            key: b'X' as u16,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        };
+        super::super::KeyPrefixController::begin(&state, x, Scope::List);
+        let _ = super::take_last_part0_write();
+        super::super::KeyPrefixController::cancel(&state);
+        let written = super::take_last_part0_write().expect("cancel が Part 0 を書き直していない");
+        assert_ne!(
+            written,
+            crate::fl!("status-key-prefix-pending", keys = "X".to_string())
+        );
+        // 待っていないときの解除は書かない（毎打鍵の解除確認で Part 0 を書き直さない）。
+        super::super::KeyPrefixController::cancel(&state);
+        assert_eq!(super::take_last_part0_write(), None);
     }
 }

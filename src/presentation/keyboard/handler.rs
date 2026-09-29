@@ -5,7 +5,9 @@
 use super::binding;
 use super::constants;
 use crate::presentation::command_handler::CommandHandler;
-use crate::presentation::windows::window_state::StatusUiController;
+use crate::presentation::windows::window_state::{
+    KeyPrefixController, PendingPrefix, StatusUiController,
+};
 use crate::presentation::windows::window_state::{SearchController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
@@ -96,6 +98,36 @@ fn consumed_by_search_end(vkey: u16, pointer_capture_active: bool) -> bool {
     vkey == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 && !pointer_capture_active
 }
 
+/// 二段ストロークの 2 打目をどう扱うか（#1351）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PendingOutcome {
+    /// `Esc`: 待ちを取り消すだけ（後段の終了確認などへ渡さない）。
+    Cancel,
+    /// 割り当てられたコマンドを実行する。
+    Run(usize),
+    /// 何も割り当てられていない。待ちを解いて知らせる（2 打目自身の単打としては扱わない）。
+    Undefined,
+}
+
+/// 待っていた 1 打目と 2 打目から、することを決める純関数（#1351）。
+///
+/// **未定義の 2 打目を単打として流し直さない。** 流し直すと、打ち間違えた 2 打目が別の
+/// コマンド（`K` なら新しいフォルダー）として走る。利用者は「二段の途中」のつもりで打っている
+/// ので、知らせて止まる方が安全。
+fn pending_outcome(
+    table: &[binding::Binding],
+    pending: PendingPrefix,
+    second: binding::Chord,
+) -> PendingOutcome {
+    if second.key == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 {
+        return PendingOutcome::Cancel;
+    }
+    match binding::sequence_command_in(table, pending.chord, second, pending.scope) {
+        Some(id) => PendingOutcome::Run(id),
+        None => PendingOutcome::Undefined,
+    }
+}
+
 /// キーボードイベントハンドラー構造体
 pub struct KeyboardHandler;
 
@@ -114,6 +146,14 @@ impl KeyboardHandler {
     }
 
     fn dispatch(state: &mut WindowState, window: HWND, ctx: &KeyEventContext) -> LRESULT {
+        // 00. 二段ストロークの 2 打目（#1351）。どの特殊段より先に取る——2 打目には `/`・`:`・
+        //     `S`・`Enter`・`Tab`・インクリメンタルサーチの起動キーも使えるので、下へ流すと
+        //     それぞれの段が奪う。ここへ届くこと自体は `KeyEventFilter` がグローバル段より手前で
+        //     転送して保証している。
+        if let Some(pending) = KeyPrefixController::take(state) {
+            return Self::finish_pending_prefix(state, window, pending, ctx.chord());
+        }
+
         // 0. 即時フィルター起動（'/'）。list/tree フォーカス時のみここへ届く（#642 / Omnibar #644）。
         //    検索より前に処理し、'/' を検索入力へ流さない。
         if ctx.vkey == constants::KEY_SLASH && !ctx.ctrl_pressed {
@@ -182,6 +222,14 @@ impl KeyboardHandler {
         //    `&mut WindowState` を作り、ここで握っている `state` と排他参照が重なる。
         //    `WM_COMMAND` を扱うのは `main_window.rs` の最終 `match` だけなので、直呼びと
         //    送信は等価（`input.rs` の `WM_APPCOMMAND` 腕も同じ形で直に呼んでいる）。
+        //    二段ストロークの 1 打目（#1351）は単打の引き当てより先に見る。マージがプレフィックスと
+        //    同じ chord の単打を外しているので順序で結果は変わらないが、ここで待ちに入れば
+        //    修飾フォールバック（`Shift+X` → `X`）で単打へ落ちる余地を考えずに済む。判定は
+        //    完全一致のみ（`Shift+X` は `X` の二段を始めない）。
+        if binding::is_prefix(ctx.chord(), ctx.scope()) {
+            KeyPrefixController::begin(state, ctx.chord(), ctx.scope());
+            return LRESULT(0);
+        }
         if let Some(id) = ctx.command() {
             unsafe {
                 CommandHandler::handle(window, state, WPARAM(id), LPARAM(0));
@@ -189,6 +237,33 @@ impl KeyboardHandler {
             return LRESULT(0);
         }
 
+        LRESULT(0)
+    }
+
+    /// 待っていた 1 打目と届いた 2 打目で二段ストロークを終える（#1351）。待ちは呼び出し元が
+    /// 取り出し済み（Part 0 も戻してある）。
+    fn finish_pending_prefix(
+        state: &mut WindowState,
+        window: HWND,
+        pending: PendingPrefix,
+        second: binding::Chord,
+    ) -> LRESULT {
+        match pending_outcome(binding::effective(), pending, second) {
+            PendingOutcome::Cancel => {}
+            PendingOutcome::Run(id) => unsafe {
+                CommandHandler::handle(window, state, WPARAM(id), LPARAM(0));
+            },
+            PendingOutcome::Undefined => {
+                let keys = binding::parse::display_sequence(pending.chord, Some(second));
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(
+                        crate::presentation::components::toast_notification::ToastOptions::info(
+                            crate::fl!("toast-key-sequence-undefined", keys = keys),
+                        ),
+                    );
+                }
+            }
+        }
         LRESULT(0)
     }
 }
@@ -589,6 +664,117 @@ mod tests {
             ctx(false).scope(),
             binding::Scope::List,
             "ツリー以外のフォーカスはリスト扱い"
+        );
+    }
+
+    // ===== 二段ストロークの 2 打目（#1351）=====
+
+    fn plain(key: u16) -> binding::Chord {
+        binding::Chord {
+            key,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        }
+    }
+
+    /// `"X K" = "new-folder"` を割り当てた実効表。
+    fn table_with_x_k() -> Vec<binding::Binding> {
+        use crate::domain::config::{AppConfig, KeybindingEntry};
+        let config = AppConfig {
+            keybindings: Some(
+                [(
+                    "X K".to_string(),
+                    KeybindingEntry::Command("new-folder".to_string()),
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            ..Default::default()
+        };
+        binding::merge::build_effective(&config).table
+    }
+
+    fn pending_x() -> PendingPrefix {
+        PendingPrefix {
+            chord: plain(KEY_X),
+            scope: binding::Scope::List,
+        }
+    }
+
+    /// 割り当てた 2 打目は実行、`Esc` は取消、それ以外は「未定義」。
+    ///
+    /// 未定義を `Cancel` と区別するのは知らせるため。**単打として流し直す分岐は無い**ことを、
+    /// 単打なら既定束縛のあるキー（`N` = 新規ファイル）で確かめる——空きキーで確かめると、
+    /// 流し直しても何も起きないので区別が付かない。
+    #[test]
+    fn pending_outcome_runs_cancels_or_reports() {
+        let table = table_with_x_k();
+        assert_eq!(
+            pending_outcome(&table, pending_x(), plain(KEY_K)),
+            PendingOutcome::Run(menu::IDM_DIR_NEW)
+        );
+        assert_eq!(
+            pending_outcome(
+                &table,
+                pending_x(),
+                plain(windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0)
+            ),
+            PendingOutcome::Cancel
+        );
+        // `N`（新規ファイル）は単打なら既定で束縛がある。2 打目としては未定義。
+        assert_eq!(
+            pending_outcome(&table, pending_x(), plain(KEY_N)),
+            PendingOutcome::Undefined
+        );
+    }
+
+    /// 修飾付きの `Esc` も取消（`Shift+Esc` 等で二段を抜けられないと、未定義のトーストを
+    /// 出すことになる）。
+    #[test]
+    fn escape_with_modifiers_still_cancels() {
+        let table = table_with_x_k();
+        let shift_esc = binding::Chord {
+            shift: true,
+            ..plain(windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0)
+        };
+        assert_eq!(
+            pending_outcome(&table, pending_x(), shift_esc),
+            PendingOutcome::Cancel
+        );
+    }
+
+    /// 2 打目は待ちに入ったときの scope で引く（ツリーで始めた二段をリストの表で解決しない）。
+    #[test]
+    fn pending_outcome_uses_the_scope_of_the_first_stroke() {
+        use crate::domain::config::{AppConfig, KeybindingEntry};
+        let config = AppConfig {
+            keybindings: Some(
+                [(
+                    "tree".to_string(),
+                    KeybindingEntry::Section(
+                        [("X K".to_string(), "refresh".to_string())]
+                            .into_iter()
+                            .collect(),
+                    ),
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            ..Default::default()
+        };
+        let table = binding::merge::build_effective(&config).table;
+        let tree = PendingPrefix {
+            scope: binding::Scope::Tree,
+            ..pending_x()
+        };
+        assert_eq!(
+            pending_outcome(&table, tree, plain(KEY_K)),
+            PendingOutcome::Run(menu::IDM_VIEW_REFRESH)
+        );
+        assert_eq!(
+            pending_outcome(&table, pending_x(), plain(KEY_K)),
+            PendingOutcome::Undefined
         );
     }
 }

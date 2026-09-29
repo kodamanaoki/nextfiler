@@ -330,6 +330,7 @@ impl WindowState {
             ui_components,
             theme_state,
             search_state,
+            pending_prefix: Default::default(),
             migemo,
             disk_space: Default::default(),
             home_load: Default::default(),
