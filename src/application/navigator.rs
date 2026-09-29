@@ -152,6 +152,28 @@ impl ListingSink for StreamingSink<'_> {
         }
         self.items.extend(batch);
     }
+
+    fn visibility(&self) -> Option<&VisibilityFilter> {
+        Some(&self.visibility)
+    }
+}
+
+/// [`Navigator::list_current_visible`] 用の [`ListingSink`]。各バッチから対象を除外してから
+/// 蓄積し、規則を [`ListingSink::visibility`] 経由で FS へも渡す（#2338）。
+struct VisibleSink {
+    items: Vec<FileItem>,
+    visibility: VisibilityFilter,
+}
+
+impl ListingSink for VisibleSink {
+    fn push_batch(&mut self, mut batch: Vec<FileItem>) {
+        batch.retain(|item| self.visibility.admits(item));
+        self.items.extend(batch);
+    }
+
+    fn visibility(&self) -> Option<&VisibilityFilter> {
+        Some(&self.visibility)
+    }
 }
 
 pub struct Navigator {
@@ -686,6 +708,21 @@ impl Navigator {
 
     pub fn list_current(&self) -> Result<Vec<FileItem>, AppError> {
         collect_directory(self.current_fs.as_ref(), &self.current_path.to_fs_path())
+    }
+
+    /// 起動時の同期列挙（`apply_initial_listing`）用。`StreamingSink` と同じく規則を sink に
+    /// 載せ、再帰する列挙の降下も絞る（#2338）。
+    pub fn list_current_visible(
+        &self,
+        visibility: VisibilityFilter,
+    ) -> Result<Vec<FileItem>, AppError> {
+        let mut sink = VisibleSink {
+            items: Vec::new(),
+            visibility,
+        };
+        self.current_fs
+            .list_directory(&self.current_path.to_fs_path(), &mut sink, None)?;
+        Ok(sink.items)
     }
 
     pub fn go_up(&mut self) -> Result<Vec<FileItem>, AppError> {
@@ -1946,6 +1983,120 @@ mod tests {
         assert_eq!(names, vec!["visible.txt".to_string()]);
         let streamed = streamed.into_inner();
         assert_eq!(streamed, vec!["visible.txt".to_string()]);
+    }
+
+    /// `sink.visibility()` を記録する FS。降下を絞る再帰列挙（検索・平坦化、#2338）が
+    /// `list_directory` の中でこれを引けることを確かめるためのモック。
+    struct VisibilityRecordingFs {
+        recorded: std::sync::Mutex<Option<bool>>,
+        items: Vec<FileItem>,
+    }
+    impl FileSystem for VisibilityRecordingFs {
+        fn list_directory(
+            &self,
+            _path: &Path,
+            sink: &mut dyn ListingSink,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            *self.recorded.lock().unwrap() = Some(sink.visibility().is_some());
+            sink.push_batch(self.items.clone());
+            Ok(())
+        }
+        fn exists(&self, _: &Path) -> bool {
+            true
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(vec![])
+        }
+        fn get_item(&self, _: &Path) -> Result<FileItem, AppError> {
+            unimplemented!()
+        }
+    }
+
+    /// `list_for_request` が組む `StreamingSink` は `sink.visibility()` で規則を返す。
+    ///
+    /// 落ちる条件: `StreamingSink::visibility` を実装し忘れて既定の `None` のままになる
+    /// ——再帰する列挙（検索・平坦化、#2338）が降下を絞る規則を FS 側から取れなくなる。
+    #[test]
+    fn list_for_request_hands_the_visibility_to_the_sink() {
+        use crate::domain::file_system::FileType;
+        const HIDDEN: u32 = 0x2;
+        let mk = |name: &str, attrs: u32| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(format!("C:\\dir\\{name}")),
+                FileType::File,
+                0,
+                None,
+                attrs,
+            )
+        };
+        let recording = Arc::new(VisibilityRecordingFs {
+            recorded: std::sync::Mutex::new(None),
+            items: vec![mk("visible.txt", 0), mk("secret.txt", HIDDEN)],
+        });
+        let fs: Arc<dyn FileSystem> = recording.clone();
+        let mut nav = make_navigator(fs, "C:\\dir", vec![]);
+        let req = nav
+            .prepare_set_path(VirtualPath::from_physical(PathBuf::from("C:\\dir")))
+            .unwrap();
+
+        let prepared = Navigator::list_for_request(&req, None, None).unwrap();
+
+        assert_eq!(
+            *recording.recorded.lock().unwrap(),
+            Some(true),
+            "sink.visibility() は None ではなく規則を返すはず"
+        );
+        let names: Vec<_> = prepared.items.iter().map(|i| i.name.clone()).collect();
+        assert!(names.contains(&"visible.txt".to_string()));
+        assert!(
+            !names.contains(&"secret.txt".to_string()),
+            "既定の show_hidden=false で隠し項目は落ちる"
+        );
+    }
+
+    /// `list_current_visible` も `list_for_request` と同じく規則を sink 経由で FS へ渡し、
+    /// 結果からも隠し属性行を落とす。
+    ///
+    /// 落ちる条件: `list_current_visible` が規則を渡さない `VecSink` 相当のまま列挙する、
+    /// または `admits` の retain を省いて隠し行が残る。
+    #[test]
+    fn list_current_visible_hands_the_visibility_and_filters_rows() {
+        use crate::domain::file_system::FileType;
+        const HIDDEN: u32 = 0x2;
+        let mk = |name: &str, attrs: u32| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(format!("C:\\dir\\{name}")),
+                FileType::File,
+                0,
+                None,
+                attrs,
+            )
+        };
+        let recording = Arc::new(VisibilityRecordingFs {
+            recorded: std::sync::Mutex::new(None),
+            items: vec![mk("visible.txt", 0), mk("secret.txt", HIDDEN)],
+        });
+        let fs: Arc<dyn FileSystem> = recording.clone();
+        let nav = make_navigator(fs, "C:\\dir", vec![]);
+
+        let items = nav
+            .list_current_visible(VisibilityFilter::default())
+            .unwrap();
+
+        assert_eq!(
+            *recording.recorded.lock().unwrap(),
+            Some(true),
+            "sink.visibility() は None ではなく規則を返すはず"
+        );
+        let names: Vec<_> = items.iter().map(|i| i.name.clone()).collect();
+        assert!(names.contains(&"visible.txt".to_string()));
+        assert!(
+            !names.contains(&"secret.txt".to_string()),
+            "既定の show_hidden=false で隠し項目は落ちる"
+        );
     }
 
     /// 共有リンク（/:f:/s/ 等）の Push で、`list_directory` がキャッシュを埋めた後に

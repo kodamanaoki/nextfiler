@@ -149,6 +149,9 @@ pub struct SearchRematchResult {
     /// どれかの起点の再照合が失敗した（`rematch` が `Err`）ので、`changes` を当てず全体を
     /// 再列挙すべきという印。
     pub needs_refresh: bool,
+    /// 再照合に使った表示の規則（#2338）。適用側も同じ値で行を落とす——配信時と適用時で
+    /// 別々に引くと、再照合は通した行を適用が弾く（またはその逆）食い違いの余地が残る。
+    pub visibility: crate::domain::visibility_filter::VisibilityFilter,
     /// [`ListStatResult::ticket`] と同じ扱い。受信側が適用を終えてから落とす。
     pub ticket: StatTicket,
 }

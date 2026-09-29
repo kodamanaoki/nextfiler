@@ -771,22 +771,21 @@ impl DirectoryListingController {
             return;
         };
         let tab = pane.active_tab();
-        let listed = tab.navigator.list_current();
-        // 初期同期表示は list_current（collect_directory）で未整列のため通常は presorted=false
+        // 初期同期表示は list_current_visible で未整列のため通常は presorted=false
         // （apply_items_to_pane 側で表示順ソート）。ただし固定配置の合成リスティング
         // （drives:// / cloud://, #656）は FS が既に意図した並びで返すため、
         // preserves_listing_order な FS のときは再ソートを抑止する（セッション復元でこれらを
         // 表示中だと初回フレームだけ並びが崩れるのを防ぐ）。
         let presorted = tab.navigator.get_current_fs().preserves_listing_order();
-        // この経路は `StreamingSink` を通らないので、列挙フィルタ（#835 / #1457）をここで掛ける。
-        // 掛けないと、復元先に `Thumbs.db` があれば起動直後だけ見えて最初の再列挙で消える。
+        // この経路は `StreamingSink` を通らないので、列挙フィルタ（#835 / #1457）を sink 経由で
+        // ここに掛ける。掛けないと、復元先に `Thumbs.db` があれば起動直後だけ見えて最初の
+        // 再列挙で消える。規則を sink に載せる（`list_current_visible`）のは、再帰する列挙
+        // （検索・平坦化）の降下も同じ規則で絞るため（#2338）。
         let visibility = Self::resolve_visibility(state, tab.navigator.get_current_path());
+        let listed = tab.navigator.list_current_visible(visibility);
 
         let items = match listed {
-            Ok(mut items) => {
-                items.retain(|item| visibility.admits(item));
-                items
-            }
+            Ok(items) => items,
             Err(e) => {
                 log::warn!("起動時の初回列挙に失敗（HWND 確定後に開き直す）: {e}");
                 state.ui.pane_manager.panes[pane_index]
