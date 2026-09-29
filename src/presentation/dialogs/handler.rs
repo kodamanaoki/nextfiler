@@ -36,6 +36,14 @@ pub trait DialogHandler: Sized {
         DialogHelper::restore_parent_and_close(_window);
         LRESULT(0)
     }
+    /// 窓が壊れたときに 1 回だけ呼ばれる。どの閉じ方（OK / Enter / Esc / × / 外からの
+    /// `DestroyWindow`）でも届くので、窓と寿命を共にする資源の後始末はここへ書いてよい。
+    ///
+    /// **`window` は既に壊れていることがある。** `on_command` / `on_close` の中から
+    /// [`DialogHelper::restore_parent_and_close`] で閉じると、同期で届く `WM_DESTROY` は状態を
+    /// 借用できないため、`dialog_wnd_proc` がその借用を返す直前に代わりに呼ぶ。そのときは
+    /// 子コントロールも窓も破棄済みで、`GetDlgItem` や `KillTimer` は失敗する（どちらも
+    /// 破棄と一緒に片付いているので、失敗して構わない書き方にすること）。
     fn on_destroy(&mut self, _window: HWND) -> LRESULT {
         LRESULT(0)
     }
@@ -124,6 +132,39 @@ fn handler_text_color<T: DialogHandler>(
     Some(LRESULT(dialog_theme::static_bg_brush(&palette).0 as isize))
 }
 
+/// 窓が壊れたときの後始末（`on_destroy` と非モーダルの状態回収）。
+///
+/// 呼ぶのは 2 か所——`WM_DESTROY` を借用できたときと、借用を持ったフレームの中で窓が
+/// 壊されたとき（[`dialog_wnd_proc`] の末尾）。どちらか一方だけが走る。前者が走れた＝
+/// 誰も借用していなかったので、後者の判定をするフレームは存在しない。
+fn finish_destroy<T: DialogHandler>(
+    mut state: std::cell::RefMut<'_, T>,
+    state_ptr: *const std::cell::RefCell<T>,
+    window: HWND,
+) -> LRESULT {
+    let res = state.on_destroy(window);
+    let is_modal = state.is_modal();
+    drop(state);
+    // 所有権の扱いがモーダル／非モーダルで分かれる:
+    // - モーダル: 呼び出し側（run_modal_loop の外）が `Rc` を保持し続けるので、
+    //   ここでは解放しない。GWLP_USERDATA はそのまま生きたポインタを指す。
+    // - 非モーダル: このウィンドウが持つ 1 持ち分を、ここで `Rc::from_raw` して手放す。
+    //   多くのダイアログではこれが唯一の持ち分なので、そのまま解放になる。進捗
+    //   ダイアログのように呼び出し側も持ち分を持つ場合は割り当てが残るが、**窓が
+    //   自分の分を手放すこと自体は変わらない**（#2036）。
+    //   解放後に GWLP_USERDATA を 0 クリアしないと、Win32 が続けて送る WM_NCDESTROY が
+    //   解放済みポインタを読んで try_borrow_mut() を呼ぶ UAF になる（null チェックは
+    //   ポインタ値が残っているため通過してしまう）。窓が既に壊れていればクリアは空振りするが、
+    //   そのときは WM_NCDESTROY も済んでいる。
+    if !is_modal {
+        unsafe {
+            let _ = Rc::from_raw(state_ptr as *mut std::cell::RefCell<T>);
+        }
+        DialogHelper::clear_state_ptr(window);
+    }
+    res
+}
+
 /// # Safety
 ///
 /// This function is intended to be used as a Win32 window procedure.
@@ -137,8 +178,9 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
     lparam: LPARAM,
 ) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, WM_CLOSE, WM_COMMAND, WM_CREATE,
-        WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+        DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, IsWindow, WM_CLOSE, WM_COMMAND,
+        WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
+        WM_DESTROY, WM_NCDESTROY,
     };
 
     if message == WM_CREATE {
@@ -198,7 +240,7 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
     }
 
     // 焼き付けたテーマ（`apply_to_dialog`）をウィンドウと一緒に片付ける。
-    if message == windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY {
+    if message == WM_NCDESTROY {
         dialog_theme::release(window);
     }
 
@@ -216,94 +258,92 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
     if !state_ptr.is_null()
         && let Ok(mut state) = unsafe { (*state_ptr).try_borrow_mut() }
     {
-        if let Some(res) = state.on_message(window, message, wparam, lparam) {
+        let res = 'dispatch: {
+            if let Some(res) = state.on_message(window, message, wparam, lparam) {
+                break 'dispatch Some(res);
+            }
+
+            if message == WM_DPICHANGED {
+                let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                break 'dispatch Some(state.on_dpi_changed(window, new_dpi, suggested));
+            }
+
+            match message {
+                WM_COMMAND => {
+                    let (id, code) = command_parts(wparam);
+                    break 'dispatch Some(state.on_command(window, id, code));
+                }
+                WM_CLOSE => {
+                    break 'dispatch Some(state.on_close(window));
+                }
+                windows::Win32::UI::WindowsAndMessaging::WM_PAINT => {
+                    if let Some(area_top) = state.button_area_top() {
+                        use windows::Win32::Foundation::RECT;
+                        use windows::Win32::Graphics::Gdi::{
+                            BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, EndPaint,
+                            FillRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, SelectObject,
+                        };
+                        use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+                        // ボタン帯もテーマ配色に従う（#903）。ライトのパレットは従来と同じ
+                        // COLOR_BTNFACE / COLOR_BTNSHADOW なので、ライト時の見た目は変わらない。
+                        let palette = dialog_theme::palette_for(window);
+                        let mut ps = PAINTSTRUCT::default();
+                        let hdc = unsafe { BeginPaint(window, &mut ps) };
+                        let mut client_rect = RECT::default();
+                        unsafe {
+                            let _ = GetClientRect(window, &mut client_rect);
+                        }
+
+                        // ボタンエリアを塗りつぶす
+                        let button_rect = RECT {
+                            left: client_rect.left,
+                            top: area_top,
+                            right: client_rect.right,
+                            bottom: client_rect.bottom,
+                        };
+                        unsafe {
+                            let brush = CreateSolidBrush(palette.button_area_bg);
+                            let _ = FillRect(hdc, &button_rect, brush);
+                            let _ = DeleteObject(brush.into());
+                        }
+
+                        // 区切り線を描画する
+                        let pen = unsafe { CreatePen(PS_SOLID, 1, palette.separator) };
+                        let old_pen = unsafe { SelectObject(hdc, pen.into()) };
+                        unsafe {
+                            let _ = MoveToEx(hdc, client_rect.left, area_top, None);
+                            let _ = LineTo(hdc, client_rect.right, area_top);
+                            SelectObject(hdc, old_pen);
+                            let _ = DeleteObject(pen.into());
+                        }
+
+                        unsafe {
+                            let _ = EndPaint(window, &ps);
+                        };
+                        break 'dispatch Some(LRESULT(0));
+                    }
+                }
+                WM_DESTROY => {
+                    return finish_destroy(state, state_ptr, window);
+                }
+                _ => {}
+            }
+            None
+        };
+
+        // 借用を持ったまま窓が壊された（`on_command` / `on_close` の中から
+        // `restore_parent_and_close` を呼ぶ、いつもの閉じ方）。同期で届いた `WM_DESTROY` は
+        // 上の `try_borrow_mut` に失敗して `DefWindowProcW` へ落ちているので、`on_destroy` も
+        // 非モーダルの状態回収もまだ誰もしていない。借用を持っているのはこのフレームだけなので、
+        // ここで肩代わりする。`WM_NCDESTROY` の処理中は `IsWindow` がまだ真なので、
+        // 通常の閉じ方で 2 度走ることはない（`destroying_from_outside_runs_on_destroy_once` が縛る）。
+        if !unsafe { IsWindow(Some(window)) }.as_bool() {
+            finish_destroy(state, state_ptr, window);
+            return res.unwrap_or(LRESULT(0));
+        }
+        if let Some(res) = res {
             return res;
-        }
-
-        if message == WM_DPICHANGED {
-            let new_dpi = (wparam.0 & 0xFFFF) as u32;
-            let suggested = unsafe { &*(lparam.0 as *const RECT) };
-            return state.on_dpi_changed(window, new_dpi, suggested);
-        }
-
-        match message {
-            WM_COMMAND => {
-                let (id, code) = command_parts(wparam);
-                return state.on_command(window, id, code);
-            }
-            WM_CLOSE => {
-                return state.on_close(window);
-            }
-            windows::Win32::UI::WindowsAndMessaging::WM_PAINT => {
-                if let Some(area_top) = state.button_area_top() {
-                    use windows::Win32::Foundation::RECT;
-                    use windows::Win32::Graphics::Gdi::{
-                        BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
-                        LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, SelectObject,
-                    };
-                    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-                    // ボタン帯もテーマ配色に従う（#903）。ライトのパレットは従来と同じ
-                    // COLOR_BTNFACE / COLOR_BTNSHADOW なので、ライト時の見た目は変わらない。
-                    let palette = dialog_theme::palette_for(window);
-                    let mut ps = PAINTSTRUCT::default();
-                    let hdc = unsafe { BeginPaint(window, &mut ps) };
-                    let mut client_rect = RECT::default();
-                    unsafe {
-                        let _ = GetClientRect(window, &mut client_rect);
-                    }
-
-                    // ボタンエリアを塗りつぶす
-                    let button_rect = RECT {
-                        left: client_rect.left,
-                        top: area_top,
-                        right: client_rect.right,
-                        bottom: client_rect.bottom,
-                    };
-                    unsafe {
-                        let brush = CreateSolidBrush(palette.button_area_bg);
-                        let _ = FillRect(hdc, &button_rect, brush);
-                        let _ = DeleteObject(brush.into());
-                    }
-
-                    // 区切り線を描画する
-                    let pen = unsafe { CreatePen(PS_SOLID, 1, palette.separator) };
-                    let old_pen = unsafe { SelectObject(hdc, pen.into()) };
-                    unsafe {
-                        let _ = MoveToEx(hdc, client_rect.left, area_top, None);
-                        let _ = LineTo(hdc, client_rect.right, area_top);
-                        SelectObject(hdc, old_pen);
-                        let _ = DeleteObject(pen.into());
-                    }
-
-                    unsafe {
-                        let _ = EndPaint(window, &ps);
-                    };
-                    return LRESULT(0);
-                }
-            }
-            WM_DESTROY => {
-                let res = state.on_destroy(window);
-                let is_modal = state.is_modal();
-                drop(state);
-                // 所有権の扱いがモーダル／非モーダルで分かれる:
-                // - モーダル: 呼び出し側（run_modal_loop の外）が `Rc` を保持し続けるので、
-                //   ここでは解放しない。GWLP_USERDATA はそのまま生きたポインタを指す。
-                // - 非モーダル: このウィンドウが持つ 1 持ち分を、ここで `Rc::from_raw` して手放す。
-                //   多くのダイアログではこれが唯一の持ち分なので、そのまま解放になる。進捗
-                //   ダイアログのように呼び出し側も持ち分を持つ場合は割り当てが残るが、**窓が
-                //   自分の分を手放すこと自体は変わらない**（#2036）。
-                //   解放後に GWLP_USERDATA を 0 クリアしないと、Win32 が続けて送る WM_NCDESTROY が
-                //   解放済みポインタを読んで try_borrow_mut() を呼ぶ UAF になる（null チェックは
-                //   ポインタ値が残っているため通過してしまう）。
-                if !is_modal {
-                    unsafe {
-                        let _ = Rc::from_raw(state_ptr as *mut std::cell::RefCell<T>);
-                    }
-                    DialogHelper::clear_state_ptr(window);
-                }
-                return res;
-            }
-            _ => {}
         }
     }
 
@@ -519,5 +559,132 @@ mod tests {
         let received = dispatch(&sent);
 
         assert_eq!(received, sent.to_vec());
+    }
+
+    /// `on_command` の中から閉じ（×は既定の `on_close`）、`on_destroy` の回数を数えるハンドラー。
+    ///
+    /// ダイアログの大半はこの形で閉じ、`on_destroy` にフォント・アイコン・タイマーの後始末を
+    /// 持つ。
+    struct ClosingHandler {
+        destroyed: Rc<std::cell::Cell<u32>>,
+        modal: bool,
+    }
+
+    impl DialogHandler for ClosingHandler {
+        fn is_modal(&self) -> bool {
+            self.modal
+        }
+        fn on_command(&mut self, window: HWND, _id: i32, _code: u32) -> LRESULT {
+            DialogHelper::restore_parent_and_close(window);
+            LRESULT(0)
+        }
+        fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+            self.destroyed.set(self.destroyed.get() + 1);
+            LRESULT(0)
+        }
+    }
+
+    /// 検証用の窓を実物と同じ経路で建て、閉じ方 `close` を当ててから
+    /// (`on_destroy` の回数, 閉じた後に窓が生きているか, 状態の強参照の数) を返す。
+    ///
+    /// モーダルなら呼び出し側の持ち分をここで戻す（戻した後の強参照は 0 になるのが正しいので、
+    /// 返す数は戻す**前**に読む）。非モーダルは窓の側が回収しているはずなので戻さない。
+    fn close_with(modal: bool, close: impl FnOnce(HWND)) -> (u32, bool, usize) {
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+        let destroyed = Rc::new(std::cell::Cell::new(0));
+        let state = Rc::new(RefCell::new(ClosingHandler {
+            destroyed: destroyed.clone(),
+            modal,
+        }));
+        let ownership = Rc::downgrade(&state);
+        let state_ptr = Rc::into_raw(state);
+        let window = DialogHelper::register_and_create_window(WindowCreateParams {
+            parent: HWND::default(),
+            class_name: w!("NextFilerClosingHandlerTest"),
+            title: "",
+            width: 100,
+            height: 100,
+            style: WS_POPUP,
+            ex_style: WINDOW_EX_STYLE::default(),
+            wnd_proc: dialog_wnd_proc::<ClosingHandler>,
+            state_ptr: state_ptr as *mut _,
+            dpi: 96,
+        })
+        .expect("検証用ウィンドウを作れない");
+
+        close(window);
+
+        let alive = unsafe { IsWindow(Some(window)) }.as_bool();
+        let strong = ownership.strong_count();
+        if modal && strong > 0 {
+            // SAFETY: モーダルの規約どおり、呼び出し側であるここの持ち分が残っている。
+            unsafe {
+                let _ = Rc::from_raw(state_ptr);
+            }
+        }
+        (destroyed.get(), alive, strong)
+    }
+
+    fn send_ok(window: HWND) {
+        unsafe {
+            let _ = SendMessageW(window, WM_COMMAND, Some(WPARAM(1)), None);
+        }
+    }
+
+    /// **`on_command` の中から閉じても `on_destroy` が 1 回走ること。**
+    ///
+    /// `restore_parent_and_close` の `DestroyWindow` が同期で送る `WM_DESTROY` は、`on_command`
+    /// を呼んでいるフレームが状態を借用中なので `try_borrow_mut` に失敗して `DefWindowProcW`
+    /// へ落ちる。以前はそこで終わりで、OK / Enter / Esc で閉じるたびに `on_destroy` の後始末
+    /// （DPI 変更で作り直したフォント、上書き確認のアイコン、ジョブ一覧のタイマー）が漏れていた。
+    #[test]
+    fn closing_from_on_command_runs_on_destroy_once() {
+        let (destroyed, alive, _) = close_with(true, send_ok);
+        assert!(!alive, "前提: on_command の中で窓が壊れている");
+        assert_eq!(
+            destroyed, 1,
+            "on_command の中から閉じたのに on_destroy が 1 回走っていない（0 なら後始末が漏れる、2 なら二重解放）"
+        );
+    }
+
+    /// 既定の `on_close`（× / Alt+F4）も同じ形で閉じる。
+    #[test]
+    fn closing_from_default_on_close_runs_on_destroy_once() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
+        let (destroyed, alive, _) = close_with(true, |window| unsafe {
+            let _ = SendMessageW(window, WM_CLOSE, None, None);
+        });
+        assert!(!alive);
+        assert_eq!(
+            destroyed, 1,
+            "既定の on_close で閉じたのに on_destroy が 1 回走っていない"
+        );
+    }
+
+    /// 借用の外から壊す従来の経路は `WM_DESTROY` の腕が受ける。肩代わりの経路と重ならず、
+    /// 1 回のままであること。
+    #[test]
+    fn destroying_from_outside_runs_on_destroy_once() {
+        let (destroyed, alive, _) = close_with(true, |window| unsafe {
+            let _ = DestroyWindow(window);
+        });
+        assert!(!alive);
+        assert_eq!(destroyed, 1);
+    }
+
+    /// **非モーダルを `on_command` の中から閉じると、窓の持ち分が回収されること。**
+    ///
+    /// 回収は `WM_DESTROY` の腕の仕事なので、`on_destroy` と一緒に取りこぼしていた——
+    /// ジョブ一覧を閉じるボタンで閉じるたびに状態がまるごと漏れていた。
+    #[test]
+    fn closing_a_modeless_dialog_from_on_command_reclaims_its_state() {
+        let (destroyed, alive, strong) = close_with(false, send_ok);
+        assert!(!alive);
+        assert_eq!(destroyed, 1);
+        assert_eq!(
+            strong, 0,
+            "非モーダルの窓が自分の持ち分を手放していない（窓はもう無いので、誰も回収できない）"
+        );
     }
 }
