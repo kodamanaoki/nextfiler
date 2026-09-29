@@ -180,6 +180,9 @@ define_menu_ids! {
     /// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）の表示/非表示をトグルする（#835）。フォルダー単位で
     /// `ViewProperties.show_hidden`（#478 経路）へ永続化する。
     IDM_VIEW_SHOW_HIDDEN;
+    /// サブフォルダー平坦化トグル（#1424）。現在フォルダー配下の全項目を 1 枚に合流させる
+    /// `search://{現在フォルダー}?flatten=1` へ移動する／解除で元フォルダーへ戻る。
+    IDM_VIEW_FLATTEN_SUBFOLDERS;
     /// 常時非表示パターン（#1457）の一時解除。セッション限りで保存しない。
     IDM_VIEW_SUSPEND_GLOBAL_HIDE;
     /// 即時フィルターのプリセット（#1356）を選ぶポップアップを開く。「今日」「今週」
@@ -1283,6 +1286,8 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_VIEW_GROUP_SIZE),
             MenuNode::Separator,
             MenuNode::Item(IDM_VIEW_SHOW_HIDDEN),
+            // サブフォルダー平坦化（#1424）。隠しファイル表示と同じ「どの行を見せるか」の帯に置く。
+            MenuNode::Item(IDM_VIEW_FLATTEN_SUBFOLDERS),
             MenuNode::Item(IDM_VIEW_SUSPEND_GLOBAL_HIDE),
             // 即時フィルターのプリセット（#1356）。隠しファイル・常時非表示と同じ「どの行を
             // 見せるか」の帯に置く。候補は組み込みの固定表で、選ぶとトークンが入力欄へ足される。

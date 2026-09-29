@@ -246,6 +246,8 @@ menu-view-group-modified = 更新日時でグループ化(&3)
 menu-view-group-created = 作成日時でグループ化(&4)
 menu-view-group-size = サイズでグループ化(&5)
 menu-view-show-hidden = 隠しファイルを表示(&H)
+# サブフォルダー平坦化トグル（#1424）。現在フォルダー配下の全項目を 1 枚に合流させて表示する。
+menu-view-flatten-subfolders = サブフォルダーを含める(&J)
 # 解除している間だけチェックが付く。保存しないので、次の起動ではパターンが効いた状態に戻る（#1457）。
 menu-view-suspend-global-hide = 常時非表示パターンを一時解除(&N)
 # 即時フィルターの組み込みプリセット（#1356）。選ぶとトークンが絞り込みの入力欄へ足される。
@@ -497,6 +499,7 @@ cmd-view-group-modified = 更新日時でグループ化
 cmd-view-group-created = 作成日時でグループ化
 cmd-view-group-size = サイズでグループ化
 cmd-view-show-hidden = 隠しファイルの表示切替
+cmd-view-flatten-subfolders = サブフォルダーを含めて表示
 cmd-view-suspend-global-hide = 常時非表示パターンの一時解除
 cmd-filter-preset = プリセットで絞り込み
 cmd-toggle-held-filter = フィルターの保持を切り替え

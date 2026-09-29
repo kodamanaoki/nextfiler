@@ -330,6 +330,7 @@ args = "$D $O"
 | `group-by-created` | — | 作成日時でグループ化 | ○ |
 | `group-by-size` | — | サイズでグループ化 | ○ |
 | `toggle-hidden` | `hidden` `dotfiles` `show-hidden` | 隠しファイルの表示切替 | ○ |
+| `toggle-subfolders` | `flatten` `subfolders` `unfold` `deep` | サブフォルダーを含めて表示 | ○ |
 | `toggle-global-hide` | `show-everything` `suspend-global-hide` | 常時非表示パターンの一時解除 | ○ |
 | `filter-preset` | `quick-filter` `filter-by-preset` | プリセットで絞り込み | ○ |
 | `search-saved-filter` | `saved-search` `find-preset` | 保存したフィルターで検索 | ○ |
