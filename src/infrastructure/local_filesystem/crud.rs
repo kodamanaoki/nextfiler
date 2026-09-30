@@ -1,5 +1,5 @@
 use crate::domain::error::AppError;
-use crate::domain::file_system::DeleteOutcome;
+use crate::domain::file_system::{DeleteOutcome, RenameBatchOutcome};
 use crate::infrastructure::filetime_utils::system_time_to_filetime;
 use crate::infrastructure::local_filesystem::display_names;
 use crate::infrastructure::local_filesystem::progress_sink::ProgressSink;
@@ -202,49 +202,289 @@ pub fn create_file(parent_path: &Path, base_name: &str) -> Result<PathBuf, AppEr
 ///
 /// **新しい名前の検証は緩めない。** 通すのは「実在する異常名を**直す**」方向だけで、`foo.txt` を
 /// `foo.` へ改名する（＝異常名を**作る**）のは引き続き `validate_new_file_name` が弾く。
+///
+/// # 1 件の [`rename_batch`] として走らせる（#2346）
+///
+/// 経路の分け方・フラグ・改名できたかの判定は一括リネームと同じにしてある。以前は
+/// `PerformOperations` の戻り値だけを見ていたため、管理者の権限が要る場所の確認で「スキップ」を
+/// 押すと**何も改名されないのに `Ok` が返り**、成功として履歴に載った（実測。`elevation_probe`）。
+/// 顛末で判定すると、これはキャンセルとして返る。
 pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
-    validation::validate_new_file_name(new_name)?;
-    let target = crate::domain::virtual_path::normalize_path_buf(target);
-    if win32_path::has_shell_unaddressable_component(&target) {
-        return rename_without_shell(&target, new_name);
+    let outcome = rename_batch(
+        &[(target.to_path_buf(), new_name.to_string())],
+        owner,
+        None,
+        None,
+    );
+    match outcome.error {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
+}
+
+/// 複数項目を **1 本の `IFileOperation`** で改名する（一括リネーム。#2346）。
+///
+/// # なぜ 1 回のシェル操作にまとめるか
+///
+/// [`rename`] を項目ごとに呼ぶと `PerformOperations` も項目数だけ走る。管理者の権限が要る場所
+/// （`FOF_NOERRORUI` を付けない改名。#1450）では、そのたびにシェルの「このファイルの名前を
+/// 変更するには管理者の権限が必要です」の確認が親なし（owner=0）で N 枚出て、続行するたびに
+/// UAC が出る。実測（`elevation_probe`）: `RenameItem` を 3 件積んで 1 回 `PerformOperations` する
+/// と、確認は owner 付きで 1 枚（「同じ処理を現在の項目すべてに適用」つき）、UAC は 1 回で、
+/// 3 件とも改名された。
+///
+/// # 仕様変更: 失敗があっても止まらない
+///
+/// シェルは利用者の選択（スキップ / 続行）で**残りを続ける**。既定実装
+/// （[`WritableFileSystem::rename_batch`]）の「最初の失敗で停止」はここでは成り立たない。
+/// 返す `error` は最初の失敗（またはキャンセル）で、`renamed` は**実際に改名できた項目だけ**。
+///
+/// # 経路の分け方
+///
+/// **項目ごとの失敗は記録して残りを続け、`items` の順で最初の失敗を返す**（シェルが残りを
+/// 続けるのと同じ規則に、シェルへ届く前の失敗も揃える）。
+///
+/// - 新しい名前が不正な項目は失敗とする。一括リネームのプランでは除外済みだが、Undo の逆プラン
+///   では「異常名を直した改名」の戻し先（`dot.` など）が作れない名前として届く——ここで全体を
+///   止めると、同じバッチの正常な項目まで戻らない（self-review low）。
+/// - シェルで指せない名前（[`rename`] の「異常名」の節）は [`rename_without_shell`] で 1 件ずつ
+///   先に処理する。
+/// - 残りを 1 本の `IFileOperation` へ積む（フラグは [`rename`] と同じ。`FOF_NOERRORUI` は付けず
+///   昇格の確認を出させる）。積めなかった項目は失敗とする。積めた項目が 0 件なら
+///   `PerformOperations` は呼ばない（空で呼ぶと `E_UNEXPECTED`。#1450）。
+///
+/// # 改名できたかは sink の顛末で決める
+///
+/// シェルのエラー UI で「スキップ」された項目は**成功コードで返る**が新しい項目が無い。
+/// 戻り値だけで成功扱いにすると Undo に載らない改名が載る（単独の [`rename`] にある穴）。
+/// [`rename_batch_indices`] が項目ごとの**最後のイベント**で判定する。
+///
+/// [`WritableFileSystem::rename_batch`]: crate::domain::file_system::WritableFileSystem::rename_batch
+pub fn rename_batch(
+    items: &[(PathBuf, String)],
+    owner: Option<isize>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    progress: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+) -> RenameBatchOutcome {
+    use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
+    use crate::infrastructure::local_filesystem::progress_sink::TransferCapture;
+    use crate::infrastructure::local_filesystem::transfer::match_key;
+    use std::sync::atomic::Ordering;
+
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let notify = |done: usize, name: &str| {
+        if let Some(p) = progress {
+            p(ProgressInfo {
+                total_items: items.len(),
+                processed_items: done,
+                total_bytes: 0,
+                processed_bytes: 0,
+                current_item_name: name.to_string(),
+                byte_scope: ByteProgressScope::Item,
+            });
+        }
+    };
+
+    let mut renamed: Vec<usize> = Vec::new();
+    // シェルへ届く前に失敗した項目: (items 内の添字, 理由)。残りは続ける。
+    let mut failures: Vec<(usize, AppError)> = Vec::new();
+    // シェルへ積む項目: (items 内の添字, 正規化した対象)。
+    let mut shell_items: Vec<(usize, PathBuf)> = Vec::new();
+    for (index, (target, new_name)) in items.iter().enumerate() {
+        if let Err(e) = validation::validate_new_file_name(new_name) {
+            failures.push((index, e));
+            continue;
+        }
+        let target = crate::domain::virtual_path::normalize_path_buf(target);
+        if !win32_path::has_shell_unaddressable_component(&target) {
+            shell_items.push((index, target));
+            continue;
+        }
+        if is_cancelled() {
+            return RenameBatchOutcome {
+                renamed,
+                error: Some(AppError::OperationCancelled),
+            };
+        }
+        match rename_without_shell(&target, new_name) {
+            Ok(()) => {
+                renamed.push(index);
+                notify(renamed.len(), new_name);
+            }
+            Err(e) => failures.push((index, e)),
+        }
+    }
+    // 最初の失敗は items の順で選ぶ（`failures` はシェル分より前に積まれるので並べ直す）。
+    let first_failure = |mut failures: Vec<(usize, AppError)>| {
+        failures.sort_by_key(|(i, _)| *i);
+        failures.into_iter().next().map(|(_, e)| e)
+    };
+    if shell_items.is_empty() {
+        return RenameBatchOutcome {
+            renamed,
+            error: first_failure(failures),
+        };
+    }
+
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
-    let file_op: IFileOperation = unsafe {
-        CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| AppError::Io(e.into()))?
-    };
+    let file_op: IFileOperation =
+        match unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) } {
+            Ok(op) => op,
+            Err(e) => {
+                return RenameBatchOutcome {
+                    renamed,
+                    error: Some(AppError::Io(e.into())),
+                };
+            }
+        };
 
-    unsafe {
+    let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
+    let verdicts: Rc<RefCell<Vec<(PathBuf, PostItemVerdict, u32)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let cookie = unsafe {
         if !owner_hwnd.0.is_null() {
             let _ = file_op.SetOwnerWindow(owner_hwnd);
         }
-        // FOF_SILENT でシェル標準の進捗ダイアログを抑止する（#1021）。衝突は
-        // FOF_RENAMEONCOLLISION で自動解決するため確認 UI は不要で、Explorer も単一
-        // リネームでは進捗を出さない。エラー UI（FOF_NOERRORUI）は付けず従来どおり出す。
-        file_op
-            .SetOperationFlags(FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION | FOF_SILENT)
-            .map_err(|e| AppError::Io(e.into()))?;
+        if let Err(e) =
+            file_op.SetOperationFlags(FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION | FOF_SILENT)
+        {
+            return RenameBatchOutcome {
+                renamed,
+                error: Some(AppError::Io(e.into())),
+            };
+        }
+        let cancel_ptr = cancel.map(|t| t as *const _);
+        let cb_ptr = progress.map(|cb| {
+            let p: *const (dyn Fn(ProgressInfo) + Send + Sync) = cb;
+            std::mem::transmute(p)
+        });
+        let capture = Some(TransferCapture {
+            captured: captured.clone(),
+            verdicts: verdicts.clone(),
+        });
+        let sink: IFileOperationProgressSink =
+            ProgressSink::with_capture(cancel_ptr, cb_ptr, capture, None).into();
+        file_op.Advise(&sink).unwrap_or(0)
+    };
+    let unadvise = || unsafe {
+        if cookie != 0 {
+            let _ = file_op.Unadvise(cookie);
+        }
+    };
 
+    // 積めなかった項目は失敗として記録し、残りは積む（理由は `failures` から利用者へ届く）。
+    //
+    // **照合キーは積む時点（改名の前）に作る。** `match_key` は実在しないパスで入力の文字列を
+    // そのまま使うので、改名が済んで元のパスが消えてから作ると、8.3 短縮名を含む入力
+    // （`C:\PROGRA~1\…`）のキーがシェルの返す長形と一致せず、改名できた項目が「改名されて
+    // いない」になる（self-review high。転送が `src_key` を実行前に作るのと同じ理由）。
+    let mut queued: Vec<(usize, Vec<u16>)> = Vec::new();
+    for (index, target) in &shell_items {
         let path_wide = to_wide(target.as_os_str());
-        let new_name_wide: Vec<u16> = new_name.encode_utf16().chain(std::iter::once(0)).collect();
-
-        let shell_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(path_wide.as_ptr()), None)
-            .map_err(|e| AppError::Io(e.into()))?;
-
-        file_op
-            .RenameItem(&shell_item, PCWSTR(new_name_wide.as_ptr()), None)
-            .map_err(|e| AppError::Io(e.into()))?;
-        let op_res = file_op.PerformOperations();
-        if let Err(e) = op_res {
-            let code = e.code().0 as u32;
-            if win32_error_codes::is_cancelled(code) {
-                return Err(AppError::OperationCancelled);
-            }
-            return Err(AppError::Io(e.into()));
+        let new_name_wide: Vec<u16> = items[*index]
+            .1
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let queue_result = unsafe {
+            SHCreateItemFromParsingName::<
+                PCWSTR,
+                Option<&windows::Win32::System::Com::IBindCtx>,
+                IShellItem,
+            >(PCWSTR(path_wide.as_ptr()), None)
+            .and_then(|item| file_op.RenameItem(&item, PCWSTR(new_name_wide.as_ptr()), None))
+        };
+        match queue_result {
+            Ok(()) => queued.push((*index, match_key(target))),
+            Err(e) => failures.push((*index, AppError::Io(e.into()))),
         }
     }
-    Ok(())
+
+    // 0 件なら `PerformOperations` は呼ばない（空で呼ぶと `E_UNEXPECTED`。#1450）。
+    let perform = if queued.is_empty() {
+        Ok(())
+    } else {
+        unsafe { file_op.PerformOperations() }
+    };
+    unadvise();
+
+    let queued_keys: Vec<Vec<u16>> = queued.iter().map(|(_, k)| k.clone()).collect();
+    let (done, first_failed, any_not_transferred) =
+        rename_batch_indices(&queued_keys, &verdicts.borrow(), match_key);
+    renamed.extend(done.iter().map(|&q| queued[q].0));
+    renamed.sort_unstable();
+    if let Some((q, hr)) = first_failed {
+        failures.push((
+            queued[q].0,
+            if win32_error_codes::is_cancelled(hr) {
+                AppError::OperationCancelled
+            } else {
+                AppError::Io(
+                    windows::core::Error::from_hresult(windows::core::HRESULT(hr as i32)).into(),
+                )
+            },
+        ));
+    }
+
+    let error = if is_cancelled()
+        || perform
+            .as_ref()
+            .err()
+            .is_some_and(|e| win32_error_codes::is_cancelled(e.code().0 as u32))
+    {
+        Some(AppError::OperationCancelled)
+    } else if let Some(e) = first_failure(failures) {
+        Some(e)
+    } else if let Err(e) = perform {
+        Some(AppError::Io(e.into()))
+    } else if any_not_transferred {
+        // 失敗の理由は出ていないが改名されていない（利用者がシェルの確認でスキップした等）。
+        Some(AppError::OperationCancelled)
+    } else {
+        None
+    };
+    RenameBatchOutcome { renamed, error }
+}
+
+/// sink が捕捉した顛末から、一括リネームの結果を導く（#2346）。COM に触れない純粋関数。
+///
+/// - `queued_keys`: シェルへ積んだ対象の照合キー（積んだ順）。**改名の前に**作ったもの
+///   （[`rename_batch`] の積み込みの注記を参照）。ここで作り直さない。
+/// - `verdicts`: 到着順の `(src, 顛末, hr)`。**同じ項目に複数のイベントが来る**
+///   （`COPYENGINE_S_PENDING` の後に本当の結末が続く）ので、転送と同じ
+///   [`fold_verdicts`](super::transfer::fold_verdicts) で**項目ごとの最後のイベント**へ畳んでから判定する
+///   （規約を 2 か所に写さない）。
+/// - `key`: 顛末側のパスの照合キー（実運用では `match_key`。長形・小文字）。
+///
+/// 戻り値は `(改名できた項目の queued 内の添字（昇順）, 最初に失敗した項目の (添字, hr)
+/// （queued 順で最初）, 改名されなかった項目が 1 つでもあるか)`。`Transferred` だけを改名済みとする
+/// ——`Skipped`（成功コードだが新しい項目が無い）・`Pending` のまま・イベント無しは改名されていない。
+fn rename_batch_indices(
+    queued_keys: &[Vec<u16>],
+    verdicts: &[(PathBuf, PostItemVerdict, u32)],
+    key: impl Fn(&Path) -> Vec<u16>,
+) -> (Vec<usize>, Option<(usize, u32)>, bool) {
+    let last: std::collections::HashMap<Vec<u16>, (PostItemVerdict, u32)> =
+        super::transfer::fold_verdicts(verdicts)
+            .into_iter()
+            .map(|(src, verdict, hr)| (key(&src), (verdict, hr)))
+            .collect();
+    let mut renamed = Vec::new();
+    let mut first_failed = None;
+    let mut any_not_transferred = false;
+    for (i, queued_key) in queued_keys.iter().enumerate() {
+        match last.get(queued_key) {
+            Some((PostItemVerdict::Transferred, _)) => renamed.push(i),
+            Some((PostItemVerdict::Failed, hr)) => {
+                any_not_transferred = true;
+                first_failed.get_or_insert((i, *hr));
+            }
+            _ => any_not_transferred = true,
+        }
+    }
+    (renamed, first_failed, any_not_transferred)
 }
 
 /// `code`（Win32/HRESULT のエラーコード）が**共有違反**（他プロセスが排他的に開いている）を
@@ -1163,6 +1403,190 @@ pub fn remove_empty_dir(path: &Path) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// テスト用の照合キー: 小文字化だけ（`match_key` はファイルシステムへ触れる）。
+    fn lower_key(p: &Path) -> Vec<u16> {
+        p.to_string_lossy().to_lowercase().encode_utf16().collect()
+    }
+
+    /// 積んだ側のキー（実運用では改名の前に `match_key` で作る）。
+    fn keys(paths: &[PathBuf]) -> Vec<Vec<u16>> {
+        paths.iter().map(|p| lower_key(p)).collect()
+    }
+
+    /// 実 FS（昇格不要の一時フォルダー）で、3 件が 1 回の操作で改名され、異常名（末尾ピリオド）
+    /// が混ざっていても直ること。
+    #[test]
+    fn rename_batch_renames_all_in_one_operation() {
+        use crate::tests::abnormal_names as fixture;
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let a = fixture::create_file(tmp.path(), "a.txt");
+        let b = fixture::create_file(tmp.path(), "b.txt");
+        // 異常名（シェルでは指せない）。隣に通常名の `dot` を置いて取り違えを検出する。
+        let dot = fixture::create_file(tmp.path(), "dot.");
+        fixture::create_file(tmp.path(), "dot");
+
+        let items = vec![
+            (a.clone(), "a2.txt".to_string()),
+            (b.clone(), "b2.txt".to_string()),
+            (dot.clone(), "dot_fixed.txt".to_string()),
+        ];
+        let out = rename_batch(&items, None, None, None);
+
+        assert!(out.error.is_none(), "error: {:?}", out.error);
+        assert_eq!(out.renamed, vec![0, 1, 2]);
+        assert!(!fixture::exists(&a) && !fixture::exists(&b));
+        assert!(fixture::exists(&tmp.path().join("a2.txt")));
+        assert!(fixture::exists(&tmp.path().join("b2.txt")));
+        assert!(fixture::exists(&tmp.path().join("dot_fixed.txt")));
+        assert!(
+            fixture::exists(&tmp.path().join("dot")),
+            "隣の `dot` を巻き込んでいないこと"
+        );
+    }
+
+    /// 新しい名前が不正な項目だけが失敗し、同じバッチの残りは改名される（self-review low）。
+    /// Undo の逆プランでは「異常名を直した改名」の戻し先（`dot.`）がこの形で届くので、全体を
+    /// 止めると正常な項目まで戻らない。
+    #[test]
+    fn rename_batch_fails_only_the_item_with_an_invalid_name() {
+        use crate::tests::abnormal_names as fixture;
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let a = fixture::create_file(tmp.path(), "a.txt");
+        let b = fixture::create_file(tmp.path(), "b.txt");
+        let c = fixture::create_file(tmp.path(), "c.txt");
+        let items = vec![
+            (a.clone(), "a2.txt".to_string()),
+            (b.clone(), "b.".to_string()),
+            (c.clone(), "c2.txt".to_string()),
+        ];
+        let out = rename_batch(&items, None, None, None);
+        assert_eq!(out.renamed, vec![0, 2]);
+        assert!(
+            matches!(out.error, Some(AppError::InvalidFileName(_))),
+            "不正な名前の失敗が返る: {:?}",
+            out.error
+        );
+        assert!(fixture::exists(&b), "不正な名前の項目は触らない");
+        assert!(fixture::exists(&tmp.path().join("a2.txt")));
+        assert!(fixture::exists(&tmp.path().join("c2.txt")));
+    }
+
+    /// 8.3 短縮名を含むパスで渡しても、改名できた項目を「改名されていない」にしない（self-review
+    /// high）。照合キーを改名の**後**に作ると、元のパスは消えているので短縮形のまま小文字化され、
+    /// シェルが返す長形と一致しない。短縮名を作らないボリュームでは測れないので素通りする。
+    #[test]
+    fn rename_batch_counts_items_given_by_short_names_as_renamed() {
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let dir = tmp.path().join("nf2346 long folder name");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let wide = to_wide(file.as_os_str());
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `wide` は null 終端、`buf` は呼び出しの間だけ貸す。
+        let n = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;
+        assert!(n > 0 && n < buf.len(), "GetShortPathNameW");
+        let short = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+        if !short.to_string_lossy().contains('~') {
+            eprintln!("短縮名が作られないボリューム: {short:?}");
+            return;
+        }
+        let out = rename_batch(&[(short, "a2.txt".to_string())], None, None, None);
+        assert!(out.error.is_none(), "error: {:?}", out.error);
+        assert_eq!(out.renamed, vec![0]);
+        assert!(dir.join("a2.txt").exists());
+    }
+
+    #[test]
+    fn rename_batch_indices_folds_to_the_last_event_per_item() {
+        let queued = vec![PathBuf::from("C:\\d\\a"), PathBuf::from("C:\\d\\b")];
+        // a: PENDING の後に Transferred。b: PENDING のまま結末なし。
+        let verdicts = vec![
+            (
+                PathBuf::from("C:\\d\\a"),
+                PostItemVerdict::Pending,
+                0x0027_000B,
+            ),
+            (
+                PathBuf::from("C:\\d\\b"),
+                PostItemVerdict::Pending,
+                0x0027_000B,
+            ),
+            (PathBuf::from("C:\\d\\a"), PostItemVerdict::Transferred, 0),
+        ];
+        let (renamed, failed, any_not) = rename_batch_indices(&keys(&queued), &verdicts, lower_key);
+        assert_eq!(renamed, vec![0]);
+        assert_eq!(failed, None);
+        assert!(any_not, "b は結末が来ていないので改名済みにしない");
+    }
+
+    #[test]
+    fn rename_batch_indices_does_not_count_skipped_as_renamed() {
+        let queued = vec![
+            PathBuf::from("C:\\d\\a"),
+            PathBuf::from("C:\\d\\b"),
+            PathBuf::from("C:\\d\\c"),
+        ];
+        let verdicts = vec![
+            (PathBuf::from("C:\\d\\a"), PostItemVerdict::Transferred, 0),
+            (
+                PathBuf::from("C:\\d\\b"),
+                PostItemVerdict::Skipped,
+                0x0027_0005,
+            ),
+            (PathBuf::from("C:\\d\\c"), PostItemVerdict::Transferred, 0),
+        ];
+        let (renamed, failed, any_not) = rename_batch_indices(&keys(&queued), &verdicts, lower_key);
+        assert_eq!(renamed, vec![0, 2]);
+        assert_eq!(failed, None);
+        assert!(any_not);
+    }
+
+    #[test]
+    fn rename_batch_indices_reports_the_first_failure_in_queue_order() {
+        let queued = vec![
+            PathBuf::from("C:\\d\\a"),
+            PathBuf::from("C:\\d\\b"),
+            PathBuf::from("C:\\d\\c"),
+        ];
+        // 到着順は c → b だが、plan 順で最初は b。
+        let verdicts = vec![
+            (
+                PathBuf::from("C:\\d\\c"),
+                PostItemVerdict::Failed,
+                0x8027_0001,
+            ),
+            (
+                PathBuf::from("C:\\d\\b"),
+                PostItemVerdict::Failed,
+                0x8027_0002,
+            ),
+            (PathBuf::from("C:\\d\\a"), PostItemVerdict::Transferred, 0),
+        ];
+        let (renamed, failed, any_not) = rename_batch_indices(&keys(&queued), &verdicts, lower_key);
+        assert_eq!(renamed, vec![0]);
+        assert_eq!(failed, Some((1, 0x8027_0002)));
+        assert!(any_not);
+    }
+
+    #[test]
+    fn rename_batch_indices_matches_paths_regardless_of_case() {
+        let queued = vec![PathBuf::from("C:\\Dir\\File.TXT")];
+        let verdicts = vec![(
+            PathBuf::from("c:\\dir\\file.txt"),
+            PostItemVerdict::Transferred,
+            0,
+        )];
+        let (renamed, failed, any_not) = rename_batch_indices(&keys(&queued), &verdicts, lower_key);
+        assert_eq!(renamed, vec![0]);
+        assert_eq!(failed, None);
+        assert!(!any_not);
+    }
 
     #[test]
     fn elevation_retry_targets_only_access_denied_items() {

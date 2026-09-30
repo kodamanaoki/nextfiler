@@ -423,7 +423,11 @@ fn test_request_batch_rename() {
         NameEquivalence::IgnoreCase,
         |_| false,
     );
-    service.request_batch_rename(plan, fs.clone());
+    service.request_batch_rename(
+        plan,
+        fs.clone(),
+        Some(crate::application::job_manager::WindowHandle(0x1234)),
+    );
 
     notifier.wait_for_completion(file_op::BATCH_RENAME);
 
@@ -442,6 +446,12 @@ fn test_request_batch_rename() {
             (PathBuf::from("C:\\d\\old1.txt"), "new1.txt".to_string()),
             (PathBuf::from("C:\\d\\old2.txt"), "new2.txt".to_string()),
         ]
+    );
+
+    // 昇格確認の親窓（投入時の hwnd）がジョブから FS まで届く（#2346）。
+    assert_eq!(
+        *fs.rename_owners.lock().unwrap(),
+        vec![Some(0x1234), Some(0x1234)]
     );
 
     // 完了通知は BATCH_RENAME・成功。
@@ -473,7 +483,7 @@ fn test_request_batch_rename_no_applicable_returns_none() {
         NameEquivalence::IgnoreCase,
         |_| false,
     );
-    let job_id = service.request_batch_rename(plan, fs.clone());
+    let job_id = service.request_batch_rename(plan, fs.clone(), None);
 
     // 実行対象が 0 件なのでジョブは投入されない（`request_batch_rename` はワーカーへ渡す前に
     // 同期で判定して `None` を返す）。待つ対象が無いため待ち合わせも不要。

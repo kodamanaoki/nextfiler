@@ -2221,6 +2221,67 @@ pub enum EmptyDirRemoval {
     Unsupported,
 }
 
+/// [`WritableFileSystem::rename_batch`] の結果（#2346）。
+///
+/// `Result` と分けてあるのは、**エラーで終わっても一部は改名されている**から。`?` で抜けると
+/// 改名できた分が履歴（Undo）へ載らない。
+#[derive(Debug)]
+pub struct RenameBatchOutcome {
+    /// 実際に改名できた項目の添字（`items` 内。昇順）。
+    pub renamed: Vec<usize>,
+    /// 最初の失敗またはキャンセル。全件成功なら `None`。
+    pub error: Option<AppError>,
+}
+
+/// [`WritableFileSystem::rename_batch`] の既定実装の本体（#2346）。項目ごとに `rename` を呼ぶ
+/// 逐次実行で、各項目の前に `cancel` を見て、最初の失敗で停止する。
+///
+/// 関数に出してあるのは、`rename_batch` を上書きする FS（テスト用モックを含む）が
+/// **上書きしない分の挙動をここへ委ねられる**ようにするため（既定の挙動を写して持つと、
+/// 既定実装を直したときに片方だけ取り残される）。
+pub fn rename_batch_sequentially<F: WritableFileSystem + ?Sized>(
+    fs: &F,
+    items: &[(PathBuf, String)],
+    owner: Option<isize>,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+) -> RenameBatchOutcome {
+    let mut renamed = Vec::new();
+    for (index, (target, new_name)) in items.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return RenameBatchOutcome {
+                renamed,
+                error: Some(AppError::OperationCancelled),
+            };
+        }
+        match fs.rename(target, new_name, owner) {
+            Ok(()) => {
+                renamed.push(index);
+                if let Some(p) = progress {
+                    p(ProgressInfo {
+                        total_items: items.len(),
+                        processed_items: renamed.len(),
+                        total_bytes: 0,
+                        processed_bytes: 0,
+                        current_item_name: new_name.clone(),
+                        byte_scope: ByteProgressScope::Item,
+                    });
+                }
+            }
+            Err(err) => {
+                return RenameBatchOutcome {
+                    renamed,
+                    error: Some(err),
+                };
+            }
+        }
+    }
+    RenameBatchOutcome {
+        renamed,
+        error: None,
+    }
+}
+
 /// Operations that modify the file system
 pub trait WritableFileSystem: Send + Sync {
     /// Create a directory named `name` directly under `parent_path`.
@@ -2329,6 +2390,29 @@ pub trait WritableFileSystem: Send + Sync {
 
     /// Rename an item
     fn rename(&self, target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError>;
+
+    /// 複数項目を改名する（一括リネーム。#2346）。`items` は `(対象, 新しい名前)`。
+    ///
+    /// 戻り値は**実際に改名できた項目の添字**と最初のエラー（[`RenameBatchOutcome`]）。
+    ///
+    /// 既定実装は項目ごとに [`rename`](Self::rename) を呼ぶ逐次実行で、各項目の前に `cancel` を
+    /// 見て、**最初の失敗で停止**する（成功分は `renamed` に残る。自動ロールバックはしない）。
+    /// 成功するたびに `progress` へ完了件数を送る。
+    ///
+    /// ローカル FS は 1 回のシェル操作にまとめて上書きする（#2346）。項目ごとに操作を分けると、
+    /// 管理者の権限が要る場所では「名前を変更するには管理者の権限が必要です」の確認と UAC が
+    /// 項目数だけ出る。まとめると確認は 1 回（「すべてに適用」つき）で済む。その代わり
+    /// 「1 件目の失敗で止まる」は**この既定実装だけの性質**になり、ローカル FS は失敗があっても
+    /// 利用者の選択（スキップ / 続行）でシェルが残りを続ける。
+    fn rename_batch(
+        &self,
+        items: &[(PathBuf, String)],
+        owner: Option<isize>,
+        cancel: Option<&AtomicBool>,
+        progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+    ) -> RenameBatchOutcome {
+        rename_batch_sequentially(self, items, owner, cancel, progress)
+    }
 
     /// batch delete
     ///

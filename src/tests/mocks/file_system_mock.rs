@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+/// [`MockFileSystem::rename_batch_script`] の中身: `(改名できた添字, エラー文言)`。
+pub type RenameBatchScript = (Vec<usize>, String);
+
 pub struct MockFileSystem {
     pub existing_paths: Vec<PathBuf>,
     pub calls: Arc<Mutex<Vec<CallLog>>>,
@@ -37,6 +40,12 @@ pub struct MockFileSystem {
     /// **件数と対応関係**だけで、実 FS の捕捉規則はローカル FS 側の検査が持つ。
     pub trash_capture: Arc<Mutex<bool>>,
     pub errors: Arc<Mutex<HashMap<PathBuf, String>>>,
+    /// `rename` / `rename_batch` が受け取った `owner`（呼び出しごとに 1 要素、#2346）。
+    /// `rename_batch` の既定実装は項目ごとに `rename` を呼ぶので、そちらの分も入る。
+    pub rename_owners: Arc<Mutex<Vec<Option<isize>>>>,
+    /// 仕込むと `rename_batch` が既定実装の代わりにこの結果を返す（#2346）。
+    /// `(改名できた添字, エラー文言)`。ローカル FS の「失敗しても止まらず一部だけ改名」を模す。
+    pub rename_batch_script: Arc<Mutex<Option<RenameBatchScript>>>,
     /// `get_item(path)` を失敗させるパス（#1984）。
     ///
     /// [`errors`](Self::errors) と**別の枠**にしてあるのは、あちらを `get_item` にも効かせると
@@ -359,6 +368,8 @@ impl MockFileSystem {
             unknown_presence: Arc::new(Mutex::new(Vec::new())),
             trash_capture: Arc::new(Mutex::new(false)),
             errors: Arc::new(Mutex::new(HashMap::new())),
+            rename_owners: Arc::new(Mutex::new(Vec::new())),
+            rename_batch_script: Arc::new(Mutex::new(None)),
             get_item_errors: Arc::new(Mutex::new(HashMap::new())),
             list_cancel_supplied: Arc::new(Mutex::new(Vec::new())),
             open_read_bounded_cancel_supplied: Arc::new(Mutex::new(Vec::new())),
@@ -1277,7 +1288,8 @@ impl WritableFileSystem for MockFileSystem {
         Ok(target_path)
     }
 
-    fn rename(&self, path: &Path, new_name: &str, _: Option<isize>) -> Result<(), AppError> {
+    fn rename(&self, path: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
+        self.rename_owners.lock().unwrap().push(owner);
         self.calls
             .lock()
             .unwrap()
@@ -1291,6 +1303,25 @@ impl WritableFileSystem for MockFileSystem {
             return Err(AppError::Unknown("Mock error: rename".to_string().into()));
         }
         Ok(())
+    }
+
+    fn rename_batch(
+        &self,
+        items: &[(PathBuf, String)],
+        owner: Option<isize>,
+        cancel: Option<&AtomicBool>,
+        progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+    ) -> crate::domain::file_system::RenameBatchOutcome {
+        use crate::domain::file_system::RenameBatchOutcome;
+        if let Some((renamed, message)) = self.rename_batch_script.lock().unwrap().clone() {
+            self.rename_owners.lock().unwrap().push(owner);
+            return RenameBatchOutcome {
+                renamed,
+                error: Some(AppError::Unknown(message.into())),
+            };
+        }
+        // 仕込みが無ければ既定実装そのもの（挙動を写さず本体へ委ねる）。
+        crate::domain::file_system::rename_batch_sequentially(self, items, owner, cancel, progress)
     }
 
     fn delete_items(

@@ -22,7 +22,7 @@ use crate::domain::wildcard::wildcard_to_regex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 /// 入力ファイル名（と index）から新ファイル名を算出する変換の抽象。
 ///
@@ -824,20 +824,30 @@ impl BatchRenameOutcome {
     }
 }
 
-/// プランの実行対象（`Ok`）項目を順次 rename する。1 件失敗したらそこで停止し、成功済みを
-/// `undo` に残して最初のエラーを載せて返す（自動ロールバックはせず、成功分を手動 Undo
-/// できる状態にする。#544 踏襲）。`cancel` が立つと `OperationCancelled` を載せて停止する。
+/// プランの実行対象（`Ok`）項目を [`WritableFileSystem::rename_batch`] へ**まとめて 1 回**渡して
+/// 改名する（#2346）。改名できた項目だけを `undo` に残し、最初のエラーを載せて返す（自動
+/// ロールバックはせず、成功分を手動 Undo できる状態にする。#544 踏襲）。`cancel` が立つと
+/// `OperationCancelled` を載せて止まる。
 ///
-/// 逐次実行の理由: `rename` は宛先の存在状態に依存するため、並行実行すると同一バッチ内の
-/// 別項目が作る中間状態と競合し得る。プランで衝突を除外済みでも順序を保った逐次適用が安全。
+/// **まとめて渡す理由**: 項目ごとに改名すると、管理者の権限が要る場所ではシェルの確認と UAC が
+/// 項目数だけ出る。ローカル FS は 1 本のシェル操作にまとめるので確認は 1 回で済む。`owner` はその
+/// 確認ダイアログの親窓（無いと確認が親なしで出る）。
 ///
-/// `progress` は 1 件ごとの進捗通知。UI 側のキャンセルボタンは進捗ダイアログ上にあり、その
-/// ダイアログは進捗通知を受けて初めて生成されるため、**これを通知しないと `cancel` を立てる
-/// 手段がユーザーに無い**（大量件数の一括リネームが中断不能になる）。開始時に
-/// `processed_items == 0` で 1 度通知してダイアログを用意させ、以降は完了件数を送る。
+/// **失敗時の止まり方は FS しだい。** 既定実装は最初の失敗で停止するが、ローカル FS は利用者の
+/// 選択（スキップ / 続行）でシェルが残りを続けるので、失敗のあとに成功した項目も `undo` に載る。
+/// どちらでも `undo` は**実際に改名できた項目だけ**（`rename_batch` が返す添字）から plan 順に組む
+/// ——プランで衝突を除外済みなので、順序に依存する中間状態は無い。
+///
+/// `progress` は進捗通知。UI 側のキャンセルボタンは進捗ダイアログ上にあり、そのダイアログは
+/// 進捗通知を受けて初めて生成されるため、**これを通知しないと `cancel` を立てる手段がユーザーに
+/// 無い**（大量件数の一括リネームが中断不能になる）。開始時に `processed_items == 0` で 1 度
+/// 通知してダイアログを用意させ、以降は FS が完了件数を送る。
+///
+/// [`WritableFileSystem::rename_batch`]: crate::domain::file_system::WritableFileSystem::rename_batch
 pub fn apply_plan(
     fs: &Arc<dyn FileSystem>,
     plan: &RenamePlan,
+    owner: Option<isize>,
     cancel: Option<&AtomicBool>,
     progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
 ) -> BatchRenameOutcome {
@@ -851,49 +861,44 @@ pub fn apply_plan(
             };
         }
     };
-    let total = plan.applicable().count();
-    let notify = |processed: usize, name: &str| {
-        if let Some(p) = progress {
-            p(ProgressInfo {
-                total_items: total,
-                processed_items: processed,
-                total_bytes: 0,
-                processed_bytes: 0,
-                current_item_name: name.to_string(),
-                byte_scope: ByteProgressScope::Item,
-            });
-        }
-    };
+    let applicable: Vec<&RenamePlanEntry> = plan.applicable().collect();
     // 実処理前に 1 度通知し、進捗ダイアログを生成させる（`processed_items == 0` の間は
     // 表示されないため、一瞬で終わるバッチでダイアログがちらつくことはない）。
-    notify(0, "");
-
-    for e in plan.applicable() {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return BatchRenameOutcome {
-                undo,
-                error: Some(AppError::OperationCancelled),
-            };
-        }
-        match writable.rename(&e.old_path, &e.new_name, None) {
-            Ok(()) => {
-                undo.entries.push(RenamedEntry {
-                    old_path: e.old_path.clone(),
-                    old_name: e.old_name.clone(),
-                    new_path: e.new_path.clone(),
-                    new_name: e.new_name.clone(),
-                });
-                notify(undo.entries.len(), &e.new_name);
-            }
-            Err(err) => {
-                return BatchRenameOutcome {
-                    undo,
-                    error: Some(err),
-                };
-            }
-        }
+    if let Some(p) = progress {
+        p(ProgressInfo {
+            total_items: applicable.len(),
+            processed_items: 0,
+            total_bytes: 0,
+            processed_bytes: 0,
+            current_item_name: String::new(),
+            byte_scope: ByteProgressScope::Item,
+        });
     }
-    BatchRenameOutcome { undo, error: None }
+
+    let items: Vec<(PathBuf, String)> = applicable
+        .iter()
+        .map(|e| (e.old_path.clone(), e.new_name.clone()))
+        .collect();
+    let outcome = writable.rename_batch(&items, owner, cancel, progress);
+    // 添字は昇順の約束だが、FS 実装に依存して順序を崩さないよう plan 順へ揃える。
+    let mut renamed = outcome.renamed;
+    renamed.sort_unstable();
+    renamed.dedup();
+    for index in renamed {
+        let Some(e) = applicable.get(index) else {
+            continue;
+        };
+        undo.entries.push(RenamedEntry {
+            old_path: e.old_path.clone(),
+            old_name: e.old_name.clone(),
+            new_path: e.new_path.clone(),
+            new_name: e.new_name.clone(),
+        });
+    }
+    BatchRenameOutcome {
+        undo,
+        error: outcome.error,
+    }
 }
 
 fn unsupported_write_err() -> AppError {
@@ -2035,7 +2040,7 @@ mod tests {
             ExtensionScope::Stem,
             |_| false,
         );
-        let outcome = apply_plan(&fs, &plan, None, None);
+        let outcome = apply_plan(&fs, &plan, None, None, None);
         assert!(outcome.is_full_success());
         assert_eq!(outcome.renamed_count(), 2);
 
@@ -2065,12 +2070,95 @@ mod tests {
             ExtensionScope::Stem,
             |_| false,
         );
-        let outcome = apply_plan(&fs, &plan, None, None);
+        let outcome = apply_plan(&fs, &plan, None, None, None);
         assert!(!outcome.is_full_success());
         // a_old のみ成功、b_old で停止、c_old は未実行。成功分だけ Undo に残る。
         assert_eq!(outcome.renamed_count(), 1);
         assert_eq!(outcome.undo.entries[0].old_name, "a_old.txt");
         assert_eq!(outcome.undo.entries[0].new_name, "a.txt");
+    }
+
+    /// #2346: 昇格確認の親窓（`owner`）が `rename_batch` まで届く。
+    #[test]
+    fn apply_plan_passes_owner_to_rename_batch() {
+        let mock = arc_mock(vec![]);
+        let fs: Arc<dyn FileSystem> = mock.clone();
+        let rule = FixedStringReplace::new("_old", "");
+        let plan = plan_ci(
+            &items(&[
+                ("C:\\d\\a_old.txt", "a_old.txt"),
+                ("C:\\d\\b_old.txt", "b_old.txt"),
+            ]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        let outcome = apply_plan(&fs, &plan, Some(0x1234), None, None);
+        assert!(outcome.is_full_success());
+        assert_eq!(
+            *mock.rename_owners.lock().unwrap(),
+            vec![Some(0x1234), Some(0x1234)]
+        );
+    }
+
+    /// #2346: 既定の `rename_batch`（逐次）は 2 件目の失敗で止まり、3 件目の `rename` を呼ばない。
+    #[test]
+    fn default_rename_batch_stops_at_first_failure() {
+        let mock = arc_mock(vec![]);
+        mock.set_error(PathBuf::from("C:\\d\\b.txt"), "boom".to_string());
+        let fs: Arc<dyn FileSystem> = mock.clone();
+        let outcome = fs.as_writable().unwrap().rename_batch(
+            &items(&[
+                ("C:\\d\\a.txt", "a2.txt"),
+                ("C:\\d\\b.txt", "b2.txt"),
+                ("C:\\d\\c.txt", "c2.txt"),
+            ]),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(outcome.renamed, vec![0]);
+        assert!(outcome.error.is_some());
+        let called: Vec<PathBuf> = mock
+            .get_calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                CallLog::Rename(p, _) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            called,
+            vec![PathBuf::from("C:\\d\\a.txt"), PathBuf::from("C:\\d\\b.txt")]
+        );
+    }
+
+    /// #2346: FS が返した `renamed`（1 件目をスキップした 0 と 2）だけが Undo に載り、エラーも残る。
+    #[test]
+    fn apply_plan_records_only_renamed_indices() {
+        let mock = arc_mock(vec![]);
+        *mock.rename_batch_script.lock().unwrap() = Some((vec![0, 2], "skipped".to_string()));
+        let fs: Arc<dyn FileSystem> = mock.clone();
+        let rule = FixedStringReplace::new("_old", "");
+        let plan = plan_ci(
+            &items(&[
+                ("C:\\d\\a_old.txt", "a_old.txt"),
+                ("C:\\d\\b_old.txt", "b_old.txt"),
+                ("C:\\d\\c_old.txt", "c_old.txt"),
+            ]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        let outcome = apply_plan(&fs, &plan, None, None, None);
+        assert!(outcome.error.is_some());
+        let names: Vec<&str> = outcome
+            .undo
+            .entries
+            .iter()
+            .map(|e| e.old_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["a_old.txt", "c_old.txt"]);
     }
 
     /// 進捗通知（#935 レビュー指摘）。開始時に `processed_items == 0` を 1 度送って進捗
@@ -2101,7 +2189,7 @@ mod tests {
                 info.current_item_name,
             ));
         };
-        let outcome = apply_plan(&fs, &plan, None, Some(&sink));
+        let outcome = apply_plan(&fs, &plan, None, None, Some(&sink));
         assert!(outcome.is_full_success());
 
         // 分母は実行対象（Ok）の 2 件。先頭は 0 件目の通知（ダイアログ生成用）。
@@ -2126,7 +2214,7 @@ mod tests {
             ExtensionScope::Stem,
             |_| false,
         );
-        let outcome = apply_plan(&fs, &plan, Some(&cancel), None);
+        let outcome = apply_plan(&fs, &plan, None, Some(&cancel), None);
         assert!(matches!(outcome.error, Some(AppError::OperationCancelled)));
         assert_eq!(outcome.renamed_count(), 0);
     }
@@ -2147,7 +2235,7 @@ mod tests {
             ExtensionScope::Stem,
             |_| false,
         );
-        let outcome = apply_plan(&fs, &plan, None, None);
+        let outcome = apply_plan(&fs, &plan, None, None, None);
         assert_eq!(outcome.renamed_count(), 2);
 
         // 一括 Undo: new_path -> old_name を逆順で戻す。
@@ -2176,7 +2264,7 @@ mod tests {
             ExtensionScope::Stem,
             |_| false,
         );
-        let outcome = apply_plan(&fs, &plan, None, None);
+        let outcome = apply_plan(&fs, &plan, None, None, None);
         outcome.undo.apply_redo(&fs).expect("redo ok");
 
         // 前向き + Redo（old_path -> new_name 再適用）。
@@ -2205,7 +2293,7 @@ mod tests {
             ExtensionScope::Stem,
             |_| false,
         );
-        let outcome = apply_plan(&fs, &plan, None, None);
+        let outcome = apply_plan(&fs, &plan, None, None, None);
         assert_eq!(outcome.renamed_count(), 2);
         (mock, outcome.undo)
     }
@@ -2258,7 +2346,7 @@ mod tests {
         let (mock, undo) = two_rename_undo();
         let fs: Arc<dyn FileSystem> = mock.clone();
 
-        let outcome = apply_plan(&fs, &undo.to_undo_plan(), None, None);
+        let outcome = apply_plan(&fs, &undo.to_undo_plan(), None, None, None);
         assert!(outcome.is_full_success());
 
         // 前向き 2 件の後に、逆順の戻し 2 件が続く。

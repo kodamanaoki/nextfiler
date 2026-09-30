@@ -1122,7 +1122,9 @@ impl FileJob for RenameJob {
 }
 
 /// 一括リネームを 1 ジョブとして実行する（#934, 親 #43）。事前に算出した [`RenamePlan`] の
-/// 実行対象（`Ok`）項目を順次 rename し、部分失敗時は成功分を残して停止する（#544）。
+/// 実行対象（`Ok`）項目を [`batch_rename::apply_plan`] でまとめて改名し、部分失敗でも改名できた
+/// 分を残す（#544。自動ロールバックしない）。失敗で止まるか残りを続けるかは FS による——ローカルは
+/// 1 回のシェル操作で、利用者がスキップすれば残りを続ける（#2346）。
 ///
 /// Undo スタックへの「1 バッチ = 1 操作」記録は呼び出し口（ダイアログ #935）が
 /// [`batch_rename::apply_plan`] の逆操作リストを流用して担うため、本ジョブは実行のみに
@@ -1130,6 +1132,8 @@ impl FileJob for RenameJob {
 pub struct BatchRenameJob {
     pub plan: crate::application::batch_rename::RenamePlan,
     pub fs: Arc<dyn FileSystem>,
+    /// 昇格確認（シェルの「管理者の権限が必要です」）の親窓（#2346）。
+    pub hwnd: Option<isize>,
 }
 
 impl FileJob for BatchRenameJob {
@@ -1143,6 +1147,7 @@ impl FileJob for BatchRenameJob {
         let outcome = crate::application::batch_rename::apply_plan(
             &self.fs,
             &self.plan,
+            self.hwnd,
             Some(ctx.cancellation_token),
             Some(ctx.progress),
         );
