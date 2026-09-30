@@ -99,7 +99,12 @@ struct SeenWindow {
     class: String,
     title: String,
     children: Vec<String>,
+    /// `GW_OWNER`（#2346。確認ダイアログが呼び出し側の窓に付くか）。
+    owner: isize,
 }
+
+/// 観測・操作の対象から外す窓の題名（#2346 の owner 用の窓）。
+const OWNER_WINDOW_TITLE: &str = "nf-probe-owner";
 
 fn text_of(h: HWND) -> (String, String) {
     let mut cls = [0u16; 128];
@@ -203,11 +208,25 @@ fn observe<T: Send + 'static>(
                     // 文言が載るまで少し待つ。
                     std::thread::sleep(Duration::from_millis(700));
                     let (class, title) = text_of(h);
+                    if title == OWNER_WINDOW_TITLE {
+                        closed.push(h.0 as isize);
+                        continue;
+                    }
                     let children = children_of(h);
+                    // SAFETY: `h` は列挙で得た窓。無効なら null が返る。
+                    let owner = unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::GetWindow(
+                            h,
+                            windows::Win32::UI::WindowsAndMessaging::GW_OWNER,
+                        )
+                    }
+                    .map(|o| o.0 as isize)
+                    .unwrap_or(0);
                     seen.lock().unwrap().push(SeenWindow {
                         class,
                         title,
                         children,
+                        owner,
                     });
                     closed.push(h.0 as isize);
                     // SAFETY: モーダルループの外からなので Post。
@@ -245,7 +264,10 @@ fn report<T: std::fmt::Debug>(label: &str, r: &T, windows: &[SeenWindow], sb: &S
         println!("  窓: なし");
     }
     for w in windows {
-        println!("  窓: class={:?} title={:?}", w.class, w.title);
+        println!(
+            "  窓: class={:?} title={:?} owner=0x{:X}",
+            w.class, w.title, w.owner
+        );
         for c in &w.children {
             println!("    {c}");
         }
@@ -456,6 +478,10 @@ fn drive<T: Send + 'static>(
                 }
                 for h in ctx.found {
                     if handled.contains(&(h.0 as isize)) {
+                        continue;
+                    }
+                    if text_of(h).1 == OWNER_WINDOW_TITLE {
+                        handled.push(h.0 as isize);
                         continue;
                     }
                     std::thread::sleep(Duration::from_millis(500));
@@ -937,4 +963,120 @@ fn probe_delete_skip_is_not_counted() {
         );
         assert!(sb.locked.join("a.txt").exists() && sb.locked.join("folder").exists());
     }
+}
+
+// ---------------------------------------------------------------------------
+// #2346: 一括リネームの確認と UAC の回数
+// ---------------------------------------------------------------------------
+
+/// owner に渡す可視のトップレベル窓（呼び出したスレッドが所有する）。観測・操作の対象からは
+/// 題名 [`OWNER_WINDOW_TITLE`] で外す。
+fn owner_window() -> HWND {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CW_USEDEFAULT, CreateWindowExW, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+    let class = crate::infrastructure::process_launch::to_wide(std::ffi::OsStr::new("STATIC"));
+    let title =
+        crate::infrastructure::process_launch::to_wide(std::ffi::OsStr::new(OWNER_WINDOW_TITLE));
+    // SAFETY: 既定クラス STATIC の窓を作るだけ。文字列は null 終端で呼び出しの間生きている。
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            400,
+            200,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("owner window")
+    }
+}
+
+/// 生の `IFileOperation` に `renames` を**まとめて**積んで 1 回で走らせる（アプリの rename と同じフラグ）。
+fn raw_rename_batch(
+    renames: &[(PathBuf, &'static str)],
+    owner: Option<HWND>,
+) -> (windows::core::Result<()>, bool) {
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+    use windows::Win32::UI::Shell::{
+        FOF_ALLOWUNDO, FOF_RENAMEONCOLLISION, FOF_SILENT, FileOperation, IFileOperation,
+    };
+    // SAFETY: COM は呼び出し側で初期化済み。同スレッドで完結する。
+    unsafe {
+        let op: IFileOperation =
+            CoCreateInstance(&FileOperation, None, CLSCTX_ALL).expect("IFileOperation");
+        if let Some(h) = owner {
+            op.SetOwnerWindow(h).expect("SetOwnerWindow");
+        }
+        op.SetOperationFlags(FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION | FOF_SILENT)
+            .expect("SetOperationFlags");
+        for (p, n) in renames {
+            let name = crate::infrastructure::process_launch::to_wide(std::ffi::OsStr::new(n));
+            op.RenameItem(&item(p), PCWSTR(name.as_ptr()), None)
+                .expect("RenameItem");
+        }
+        let r = op.PerformOperations();
+        let aborted = op
+            .GetAnyOperationsAborted()
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        (r, aborted)
+    }
+}
+
+/// 確認だけを観測して閉じる（UAC は出ない）。
+/// - P1: 現行の一括リネームと同じく**項目ごとに**シェルの改名を呼ぶと、確認は何枚か。
+///   （アプリは最初のキャンセルで止まるので、ここでは件数を数えるため失敗しても続ける。）
+/// - P2: 3 件を**1 回の操作**に積むと、確認は何枚か・owner は付くか・「すべてに適用」はあるか。
+#[test]
+#[ignore = "実 FS とシェルを動かすライブ検証（#2346）"]
+fn probe_batch_rename_confirms() {
+    let _com = ComScope::new();
+    let sb = Sandbox::new();
+
+    let targets = vec![
+        (sb.locked.join("a.txt"), "a2.txt"),
+        (sb.locked.join("b.txt"), "b2.txt"),
+        (sb.locked.join("c.txt"), "c2.txt"),
+    ];
+
+    let t = targets.clone();
+    let (r, w) = observe("P1", move || {
+        t.iter()
+            .map(|(p, n)| crud::rename(p, n, owner()).map_err(|e| format!("{e:?}")))
+            .collect::<Vec<_>>()
+    });
+    report("P1 項目ごとの rename × 3（owner なし）", &r, &w, &sb);
+
+    let (r, w) = observe("P2", move || {
+        let h = owner_window();
+        let r = raw_rename_batch(&targets, Some(h));
+        (r, format!("owner=0x{:X}", h.0 as isize))
+    });
+    report("P2 1 回の操作に RenameItem × 3（owner あり）", &r, &w, &sb);
+}
+
+/// **UAC に利用者が【はい】を 1 回押す前提**のライブ検証。
+/// P3: 3 件を 1 回の操作に積み、「すべてに適用」＋「続行」で UAC が何回出て、何件改名されるか。
+#[test]
+#[ignore = "UAC に利用者が【はい】を押すライブ検証（#2346）"]
+fn probe_batch_rename_continue() {
+    let _com = ComScope::new();
+    let sb = Sandbox::new();
+    let targets = vec![
+        (sb.locked.join("a.txt"), "a2.txt"),
+        (sb.locked.join("b.txt"), "b2.txt"),
+        (sb.locked.join("c.txt"), "c2.txt"),
+    ];
+    let (r, p, n) = drive("P3", move || {
+        let h = owner_window();
+        raw_rename_batch(&targets, Some(h))
+    });
+    report_b("P3 1 回の操作に RenameItem × 3 → 続行", &r, &p, n, &sb);
 }
