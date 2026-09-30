@@ -21,8 +21,8 @@ use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI,
-    FOF_RENAMEONCOLLISION, FOF_SILENT, FOFX_KEEPNEWERFILE, FileOperation, IFileOperation,
-    IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
+    FOF_RENAMEONCOLLISION, FOF_SILENT, FOFX_KEEPNEWERFILE, FOFX_REQUIREELEVATION, FileOperation,
+    IFileOperation, IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
 };
 use windows::Win32::UI::WindowsAndMessaging::CharLowerBuffW;
 use windows::core::PCWSTR;
@@ -1731,7 +1731,7 @@ pub fn duplicate_item(
         };
         match failure {
             Some(e) => (settle_partial(&temp_path, &dest), Err(e)),
-            None => match rename_no_replace(&temp_path, &dest) {
+            None => match finish_duplicate_rename(&temp_path, &dest, owner_hwnd) {
                 Ok(()) => (Some(dest), Ok(())),
                 // 完成した複製は一時名のまま残っている。実績としては返す（Undo で戻せる）。
                 Err(e) => (Some(temp_path), Err(e)),
@@ -1767,6 +1767,89 @@ fn duplicate_temp_name(new_name: &str) -> String {
     let mut name = String::from_utf16(&stem).expect("UTF-16 境界で切っている");
     name.push_str(&suffix);
     name
+}
+
+/// 複製の仕上げの改名（一時名 → 本来の名前）。
+///
+/// 通常は [`rename_no_replace`]。**アクセス拒否のときだけシェルの `RenameItem` でやり直す**
+/// （#1450）。管理者だけが書ける場所では、シェルのコピーは利用者の同意（UAC）で昇格して
+/// 一時名まで作れるが、続く `MoveFileExW` はこのプロセスの権限で拒まれ、完成した複製が
+/// 一時名のまま残っていた（実測: `elevation_probe`）。シェル経由なら改名も昇格できる。
+///
+/// 代償として **UAC は 2 回目が出る**——昇格はシェルの操作（`PerformOperations`）ごとで、
+/// 前の操作の昇格は引き継がれない（実測）。利用者は 1 回目で同意済みなので、2 回目は
+/// `FOFX_REQUIREELEVATION` で「管理者の権限が必要です」の事前確認を省き、直接 UAC にする。
+fn finish_duplicate_rename(temp: &Path, dest: &Path, owner_hwnd: HWND) -> Result<(), AppError> {
+    match rename_no_replace(temp, dest) {
+        Err(e) if is_access_denied(&e) => rename_via_shell_elevated(temp, dest, owner_hwnd),
+        other => other,
+    }
+}
+
+/// `AppError::Io` がアクセス拒否（Win32 の 5、または HRESULT 化した `0x80070005`）か。
+fn is_access_denied(e: &AppError) -> bool {
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const E_ACCESSDENIED: u32 = 0x8007_0005;
+    matches!(
+        e,
+        AppError::Io(io) if io
+            .raw_os_error()
+            .is_some_and(|c| c as u32 == ERROR_ACCESS_DENIED || c as u32 == E_ACCESSDENIED)
+    )
+}
+
+/// 昇格した 2 回目の改名のフラグ（[`finish_duplicate_rename`]）。
+///
+/// `FOF_RENAMEONCOLLISION` は付けない——付けると衝突時に別名で着地し、複製が利用者の選んだ
+/// 名前にならない。衝突は [`rename_no_replace`] が先に `AlreadyExists` で返しており、ここへ
+/// 来るのはその後に他プロセスが同名を作った競争だけで、そのときはシェルの上書き確認が出る
+/// （`FOF_NOCONFIRMATION` も付けないので黙って置換はしない）。
+fn elevated_rename_flags() -> FILEOPERATION_FLAGS {
+    FOF_ALLOWUNDO | FOF_SILENT | FOFX_REQUIREELEVATION
+}
+
+/// シェルの `RenameItem` で `temp` を `dest` の名前へ改名する（[`finish_duplicate_rename`]）。
+///
+/// `S_OK` でも中断の印が立っていれば、または改名後に `dest` が無ければ失敗とする（#578 と同じ
+/// 読み方）——その場合、複製は一時名のまま残り、呼び出し側が一時名を実績として返す。
+fn rename_via_shell_elevated(temp: &Path, dest: &Path, owner_hwnd: HWND) -> Result<(), AppError> {
+    let new_name = dest
+        .file_name()
+        .ok_or_else(|| AppError::InvalidPath("Destination has no name".to_string().into()))?;
+    let temp_wide = to_wide(temp.as_os_str());
+    let name_wide = to_wide(new_name);
+    // SAFETY: 渡すワイド文字列は null 終端で、呼び出しの間生きている。COM は呼び出し側
+    // （`duplicate_item` と同じスレッド）で初期化済み。
+    unsafe {
+        let file_op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
+            .map_err(|e| AppError::Io(e.into()))?;
+        if !owner_hwnd.0.is_null() {
+            let _ = file_op.SetOwnerWindow(owner_hwnd);
+        }
+        file_op
+            .SetOperationFlags(elevated_rename_flags())
+            .map_err(|e| AppError::Io(e.into()))?;
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(temp_wide.as_ptr()), None)
+            .map_err(|e| AppError::Io(e.into()))?;
+        file_op
+            .RenameItem(&item, PCWSTR(name_wide.as_ptr()), None)
+            .map_err(|e| AppError::Io(e.into()))?;
+        match file_op.PerformOperations() {
+            Err(e) if win32_error_codes::is_cancelled(e.code().0 as u32) => {
+                return Err(AppError::OperationCancelled);
+            }
+            Err(e) => return Err(AppError::Io(e.into())),
+            Ok(()) => {}
+        }
+        let aborted = file_op
+            .GetAnyOperationsAborted()
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        if aborted || !dest.exists() {
+            return Err(AppError::OperationCancelled);
+        }
+    }
+    Ok(())
 }
 
 /// 置換なしの改名（`MoveFileExW`、フラグ 0）。宛先が在れば [`AppError::AlreadyExists`]。
@@ -1822,6 +1905,31 @@ fn settle_partial(temp_path: &Path, dest: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 複製の仕上げをシェルでやり直すのは**アクセス拒否だけ**（#1450）。`AlreadyExists` まで
+    /// 回すと、シェルの改名が上書き確認を出して既存を置き換えうる（複製の契約は上書きしない）。
+    #[test]
+    fn duplicate_rename_fallback_only_on_access_denied() {
+        assert!(is_access_denied(&AppError::Io(
+            std::io::Error::from_raw_os_error(5)
+        )));
+        assert!(is_access_denied(&AppError::Io(
+            std::io::Error::from_raw_os_error(0x8007_0005_u32 as i32)
+        )));
+        assert!(!is_access_denied(&AppError::AlreadyExists("a".into())));
+        assert!(!is_access_denied(&AppError::Io(
+            std::io::Error::from_raw_os_error(32) // ERROR_SHARING_VIOLATION
+        )));
+    }
+
+    /// 昇格した改名は衝突で別名にも黙った置換にもならない（#1450）。
+    #[test]
+    fn elevated_rename_flags_neither_rename_on_collision_nor_overwrite_silently() {
+        let f = elevated_rename_flags().0;
+        assert_eq!(f & FOF_RENAMEONCOLLISION.0, 0);
+        assert_eq!(f & FOF_NOCONFIRMATION.0, 0);
+        assert_ne!(f & FOFX_REQUIREELEVATION.0, 0);
+    }
 
     /// 一時名は本来の名前で始まり、呼ぶたびに違い、異常名にならない（#2066 PR#2067 レビュー P1）。
     #[test]

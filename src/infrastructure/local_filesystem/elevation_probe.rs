@@ -277,7 +277,14 @@ fn probe_elevation_routes() {
     // --- シェル経路 ---
     let (src, dst) = (vec![sb.open.join("a.txt")], sb.locked.clone());
     let (r, w) = observe("copy 1 件（既定）", move || {
-        transfer::copy_items(&src, &dst, owner(), None, None, transfer::ConflictHandling::ASK)
+        transfer::copy_items(
+            &src,
+            &dst,
+            owner(),
+            None,
+            None,
+            transfer::ConflictHandling::ASK,
+        )
     });
     report("copy 1 件（既定 FOF_ALLOWUNDO|FOF_SILENT）", &r, &w, &sb);
 
@@ -290,7 +297,14 @@ fn probe_elevation_routes() {
         sb.locked.join("folder"),
     );
     let (r, w) = observe("copy 3 件（既定）", move || {
-        transfer::copy_items(&src, &dst, owner(), None, None, transfer::ConflictHandling::ASK)
+        transfer::copy_items(
+            &src,
+            &dst,
+            owner(),
+            None,
+            None,
+            transfer::ConflictHandling::ASK,
+        )
     });
     report("copy 3 件（既定）", &r, &w, &sb);
 
@@ -311,7 +325,14 @@ fn probe_elevation_routes() {
 
     let (src, dst) = (vec![sb.locked.join("b.txt")], sb.open.clone());
     let (r, w) = observe("move locked→open", move || {
-        transfer::move_items(&src, &dst, owner(), None, None, transfer::ConflictHandling::ASK)
+        transfer::move_items(
+            &src,
+            &dst,
+            owner(),
+            None,
+            None,
+            transfer::ConflictHandling::ASK,
+        )
     });
     report("move locked→open（元の削除が拒否される）", &r, &w, &sb);
 
@@ -322,8 +343,15 @@ fn probe_elevation_routes() {
     report("duplicate（同じ親へ別名コピー）", &r, &w, &sb);
 
     let target = sb.locked.join("a.txt");
-    let (r, w) = observe("rename", move || crud::rename(&target, "renamed.txt", owner()));
-    report("rename（FOF_ALLOWUNDO|FOF_RENAMEONCOLLISION|FOF_SILENT）", &r, &w, &sb);
+    let (r, w) = observe("rename", move || {
+        crud::rename(&target, "renamed.txt", owner())
+    });
+    report(
+        "rename（FOF_ALLOWUNDO|FOF_RENAMEONCOLLISION|FOF_SILENT）",
+        &r,
+        &w,
+        &sb,
+    );
 
     let paths = vec![sb.locked.join("a.txt")];
     let (r, w) = observe("delete trash", move || {
@@ -497,13 +525,7 @@ fn walk(dir: &std::path::Path) -> Vec<String> {
     out
 }
 
-fn report_b<T: std::fmt::Debug>(
-    label: &str,
-    r: &T,
-    pressed: &[String],
-    uac: usize,
-    sb: &Sandbox,
-) {
+fn report_b<T: std::fmt::Debug>(label: &str, r: &T, pressed: &[String], uac: usize, sb: &Sandbox) {
     println!("\n=== {label} ===");
     println!("  結果: {r:?}");
     println!("  「続行」を押した窓: {pressed:?}");
@@ -568,7 +590,14 @@ fn probe_elevation_continue() {
         sb.locked.join("folder"),
     );
     let (r, p, n) = drive("B1", move || {
-        transfer::copy_items(&src, &dst, owner(), None, None, transfer::ConflictHandling::ASK)
+        transfer::copy_items(
+            &src,
+            &dst,
+            owner(),
+            None,
+            None,
+            transfer::ConflictHandling::ASK,
+        )
     });
     report_b("B1 copy 3 件（既定フラグ）", &r, &p, n, &sb);
 
@@ -584,11 +613,19 @@ fn probe_elevation_continue() {
             transfer::ConflictHandling::PREAPPROVED,
         )
     });
-    report_b("B2 直後の別ジョブ copy 1 件（上書き承認済み）", &r, &p, n, &sb);
+    report_b(
+        "B2 直後の別ジョブ copy 1 件（上書き承認済み）",
+        &r,
+        &p,
+        n,
+        &sb,
+    );
 
     // B3: リネーム。
     let target = sb.locked.join("b.txt");
-    let (r, p, n) = drive("B3", move || crud::rename(&target, "b-renamed.txt", owner()));
+    let (r, p, n) = drive("B3", move || {
+        crud::rename(&target, "b-renamed.txt", owner())
+    });
     report_b("B3 rename", &r, &p, n, &sb);
 
     // B4: 複製（シェルで一時名へコピー → MoveFileExW で改名）。
