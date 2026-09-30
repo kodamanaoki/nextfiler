@@ -16,6 +16,9 @@ pub mod acl;
 pub mod archive;
 pub mod archive_source;
 pub mod crud;
+// 管理者だけが書ける場所への書き込みを経路ごとに実際に測るライブ検証（`#[ignore]`、CI 非対象。#1450）。
+#[cfg(test)]
+mod elevation_probe;
 // 展開先が NAS のときの書き出しの再開を実機で測るライブ検証（`#[ignore]`、CI 非対象。#2081）。
 #[cfg(test)]
 mod extract_nas_probe;

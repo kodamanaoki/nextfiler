@@ -1,0 +1,940 @@
+//! 非昇格プロセスが「管理者だけが書ける場所」へ書き込むとき、各経路が**何を返し、シェルが
+//! どんな UI を出すか**を実際に測るライブ検証（#1450。`#[ignore]`・CI 非対象）。
+//!
+//! # 砂場
+//!
+//! `C:\Program Files` を直接使わない。昇格が黙って通る構成だった場合に実物を壊すため。
+//! 代わりに一時フォルダーの DACL を `Administrators:F / SYSTEM:F / Users:RX` に絞る——
+//! 分割トークンの管理者は `Administrators` が deny-only なので書けず、昇格すれば書ける、という
+//! `Program Files` と同じ関係になる。所有者は自分のままなので WRITE_DAC で元に戻せる。
+//!
+//! # 観測
+//!
+//! 監視スレッドがこのプロセスの可視トップレベル窓を拾い、題名と子の文言を記録してから
+//! `WM_CLOSE`（＝キャンセル）を投げる。**押し進めないので UAC は出ないはず**——出たら
+//! それ自体が記録すべき事実（「いいえ」で閉じる）。
+//!
+//! 実行:
+//!
+//! ```text
+//! cargo test --lib elevation_probe -- --ignored --nocapture --test-threads=1
+//! ```
+
+use crate::infrastructure::com_scope::ComScope;
+use crate::infrastructure::local_filesystem::{crud, link, transfer};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowExW, GetClassNameW, GetDlgCtrlID, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+};
+use windows::core::{BOOL, PCWSTR};
+
+/// 管理者だけが書ける砂場。Drop で DACL を戻して消す。
+struct Sandbox {
+    _tmp: tempfile::TempDir,
+    /// 書ける側（移動元・コピー元に使う）。
+    open: PathBuf,
+    /// 管理者だけが書ける側。
+    locked: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        let open = root.join("open");
+        let locked = root.join("locked");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::create_dir(&locked).unwrap();
+        for n in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(open.join(n), b"src").unwrap();
+            std::fs::write(locked.join(n), b"locked").unwrap();
+        }
+        std::fs::create_dir(locked.join("folder")).unwrap();
+        std::fs::write(locked.join("folder").join("child.txt"), b"child").unwrap();
+
+        let out = Command::new("icacls")
+            .arg(&locked)
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-32-544:(OI)(CI)F",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-545:(OI)(CI)RX",
+            ])
+            .output()
+            .expect("icacls");
+        assert!(out.status.success(), "icacls: {:?}", out);
+        // 本当に書けないことを先に確かめる（書けたら以降の測定は無意味）。
+        let probe = std::fs::write(locked.join("probe.txt"), b"x");
+        assert!(
+            probe.is_err(),
+            "砂場に書けてしまう（昇格済みで実行している？）"
+        );
+        Self {
+            _tmp: tmp,
+            open,
+            locked,
+        }
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = Command::new("icacls")
+            .arg(&self.locked)
+            .args(["/reset", "/T", "/C", "/Q"])
+            .output();
+    }
+}
+
+/// 観測した 1 枚の窓。
+#[derive(Debug, Clone)]
+struct SeenWindow {
+    class: String,
+    title: String,
+    children: Vec<String>,
+}
+
+fn text_of(h: HWND) -> (String, String) {
+    let mut cls = [0u16; 128];
+    let mut txt = [0u16; 1024];
+    // SAFETY: 固定長バッファを呼び出しの間だけ渡す。
+    let (cl, tl) = unsafe { (GetClassNameW(h, &mut cls), GetWindowTextW(h, &mut txt)) };
+    (
+        String::from_utf16_lossy(&cls[..cl.max(0) as usize]),
+        String::from_utf16_lossy(&txt[..tl.max(0) as usize]),
+    )
+}
+
+fn children_of(h: HWND) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut prev: Option<HWND> = None;
+    for _ in 0..128 {
+        // SAFETY: `h` は有効な窓、`prev` は直前の子。
+        match unsafe { FindWindowExW(Some(h), prev, PCWSTR::null(), PCWSTR::null()) } {
+            Ok(c) if !c.is_invalid() => {
+                let (cls, txt) = text_of(c);
+                // SAFETY: `c` は有効な子窓。
+                let id = unsafe { GetDlgCtrlID(c) };
+                if !txt.is_empty() {
+                    out.push(format!("[{id} {cls}] {txt}"));
+                }
+                // 子の子（DirectUI 等）も一段だけ見る。
+                for g in children_of_shallow(c) {
+                    out.push(format!("  {g}"));
+                }
+                prev = Some(c);
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+fn children_of_shallow(h: HWND) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut prev: Option<HWND> = None;
+    for _ in 0..64 {
+        // SAFETY: 同上。
+        match unsafe { FindWindowExW(Some(h), prev, PCWSTR::null(), PCWSTR::null()) } {
+            Ok(c) if !c.is_invalid() => {
+                let (cls, txt) = text_of(c);
+                if !txt.is_empty() {
+                    out.push(format!("[{cls}] {txt}"));
+                }
+                prev = Some(c);
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+struct EnumCtx {
+    pid: u32,
+    found: Vec<HWND>,
+}
+
+unsafe extern "system" fn enum_proc(h: HWND, lp: LPARAM) -> BOOL {
+    // SAFETY: `lp` は `watch` が渡した `EnumCtx` への排他参照。
+    let ctx = unsafe { &mut *(lp.0 as *mut EnumCtx) };
+    let mut pid = 0u32;
+    // SAFETY: `h` は列挙中の有効な窓。
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    // SAFETY: 同上。
+    if pid == ctx.pid && unsafe { IsWindowVisible(h) }.as_bool() {
+        ctx.found.push(h);
+    }
+    BOOL(1)
+}
+
+/// `op` を別スレッドで走らせ、その間に出たこのプロセスの窓を記録して閉じる。
+fn observe<T: Send + 'static>(
+    label: &str,
+    op: impl FnOnce() -> T + Send + 'static,
+) -> (T, Vec<SeenWindow>) {
+    let done = Arc::new(AtomicBool::new(false));
+    let seen: Arc<Mutex<Vec<SeenWindow>>> = Arc::default();
+    let watcher = {
+        let done = done.clone();
+        let seen = seen.clone();
+        std::thread::spawn(move || {
+            let pid = std::process::id();
+            let mut closed: Vec<isize> = Vec::new();
+            while !done.load(Ordering::SeqCst) {
+                let mut ctx = EnumCtx {
+                    pid,
+                    found: Vec::new(),
+                };
+                // SAFETY: コールバックは同期に呼ばれ、`ctx` はその間生きている。
+                unsafe {
+                    let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+                }
+                for h in ctx.found {
+                    if closed.contains(&(h.0 as isize)) {
+                        continue;
+                    }
+                    // 文言が載るまで少し待つ。
+                    std::thread::sleep(Duration::from_millis(700));
+                    let (class, title) = text_of(h);
+                    let children = children_of(h);
+                    seen.lock().unwrap().push(SeenWindow {
+                        class,
+                        title,
+                        children,
+                    });
+                    closed.push(h.0 as isize);
+                    // SAFETY: モーダルループの外からなので Post。
+                    unsafe {
+                        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+    };
+    let worker = std::thread::spawn(move || {
+        let _com = ComScope::new();
+        op()
+    });
+    let started = std::time::Instant::now();
+    while !worker.is_finished() {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "{label}: 120 秒で終わらない"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let r = worker.join().expect("worker");
+    done.store(true, Ordering::SeqCst);
+    watcher.join().unwrap();
+    let windows = seen.lock().unwrap().clone();
+    (r, windows)
+}
+
+fn report<T: std::fmt::Debug>(label: &str, r: &T, windows: &[SeenWindow], sb: &Sandbox) {
+    println!("\n=== {label} ===");
+    println!("  結果: {r:?}");
+    if windows.is_empty() {
+        println!("  窓: なし");
+    }
+    for w in windows {
+        println!("  窓: class={:?} title={:?}", w.class, w.title);
+        for c in &w.children {
+            println!("    {c}");
+        }
+    }
+    let mut names: Vec<String> = std::fs::read_dir(&sb.locked)
+        .map(|it| {
+            it.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    println!("  locked の中身: {names:?}");
+}
+
+fn owner() -> Option<isize> {
+    None
+}
+
+#[test]
+#[ignore = "実 FS とシェルを動かすライブ検証（#1450）"]
+fn probe_elevation_routes() {
+    let _com = ComScope::new();
+    let sb = Sandbox::new();
+
+    // --- シェル経路 ---
+    let (src, dst) = (vec![sb.open.join("a.txt")], sb.locked.clone());
+    let (r, w) = observe("copy 1 件（既定）", move || {
+        transfer::copy_items(
+            &src,
+            &dst,
+            owner(),
+            None,
+            None,
+            transfer::ConflictHandling::ASK,
+        )
+    });
+    report("copy 1 件（既定 FOF_ALLOWUNDO|FOF_SILENT）", &r, &w, &sb);
+
+    let (src, dst) = (
+        vec![
+            sb.open.join("a.txt"),
+            sb.open.join("b.txt"),
+            sb.open.join("c.txt"),
+        ],
+        sb.locked.join("folder"),
+    );
+    let (r, w) = observe("copy 3 件（既定）", move || {
+        transfer::copy_items(
+            &src,
+            &dst,
+            owner(),
+            None,
+            None,
+            transfer::ConflictHandling::ASK,
+        )
+    });
+    report("copy 3 件（既定）", &r, &w, &sb);
+
+    let (src, dst) = (vec![sb.open.join("a.txt")], sb.locked.join("folder"));
+    let (r, w) = observe("copy 1 件（無人）", move || {
+        transfer::copy_items(
+            &src,
+            &dst,
+            owner(),
+            None,
+            None,
+            transfer::ConflictHandling::unattended(
+                crate::domain::job_ui::UnattendedPolicy::Overwrite,
+            ),
+        )
+    });
+    report("copy 1 件（無人 FOF_NOERRORUI）", &r, &w, &sb);
+
+    let (src, dst) = (vec![sb.locked.join("b.txt")], sb.open.clone());
+    let (r, w) = observe("move locked→open", move || {
+        transfer::move_items(
+            &src,
+            &dst,
+            owner(),
+            None,
+            None,
+            transfer::ConflictHandling::ASK,
+        )
+    });
+    report("move locked→open（元の削除が拒否される）", &r, &w, &sb);
+
+    let src = sb.locked.join("c.txt");
+    let (r, w) = observe("duplicate", move || {
+        transfer::duplicate_item(&src, "c - dup.txt", owner(), None)
+    });
+    report("duplicate（同じ親へ別名コピー）", &r, &w, &sb);
+
+    let target = sb.locked.join("a.txt");
+    let (r, w) = observe("rename", move || {
+        crud::rename(&target, "renamed.txt", owner())
+    });
+    report(
+        "rename（FOF_ALLOWUNDO|FOF_RENAMEONCOLLISION|FOF_SILENT）",
+        &r,
+        &w,
+        &sb,
+    );
+
+    let paths = vec![sb.locked.join("a.txt")];
+    let (r, w) = observe("delete trash", move || {
+        crud::delete_items(&paths, owner(), None, None).map(|v| v.len())
+    });
+    report("delete ごみ箱（FOF_NOERRORUI 付き）", &r, &w, &sb);
+
+    let paths = vec![sb.locked.join("a.txt"), sb.locked.join("folder")];
+    let (r, w) = observe("delete permanent", move || {
+        crud::delete_items_permanently(&paths, owner(), None, None)
+    });
+    report("delete 恒久 2 件", &r, &w, &sb);
+
+    // --- シェルを通らない経路 ---
+    let p = sb.locked.join("newdir");
+    let (r, w) = observe("create_dir", move || crud::create_dir(&p, owner()));
+    report("create_dir（std::fs）", &r, &w, &sb);
+
+    let p = sb.locked.clone();
+    let (r, w) = observe("create_file", move || crud::create_file(&p, "new.txt"));
+    report("create_file", &r, &w, &sb);
+
+    let p = sb.locked.join("a.txt");
+    let (r, w) = observe("set_attributes", move || {
+        crud::set_attributes(&p, 0x1 /* READONLY */)
+    });
+    report("set_attributes", &r, &w, &sb);
+
+    let (d, t) = (sb.locked.clone(), sb.open.clone());
+    let (r, w) = observe("junction", move || {
+        link::create_link(&d, "jn", &t, crate::domain::link::LinkKind::Junction)
+    });
+    report("create_link junction", &r, &w, &sb);
+}
+
+// ---------------------------------------------------------------------------
+// フェーズ B: 「続行」を押して UAC まで進める（利用者が【はい】を押す）
+// ---------------------------------------------------------------------------
+
+/// 「続行」（id 100）を持つ窓なら「すべての項目に適用」（id 16663）を入れてから押し、
+/// 題名を返す。「続行」が無い窓（進捗など）は触らない。
+fn press_continue(h: HWND) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, SendMessageW, WM_COMMAND};
+    const IDCONTINUE: i32 = 100;
+    const IDAPPLYALL: i32 = 16663;
+    const BM_SETCHECK: u32 = 0x00F1;
+    // SAFETY: `h` は列挙で得た有効な窓。無ければ Err。
+    let cont = unsafe { GetDlgItem(Some(h), IDCONTINUE) }.ok()?;
+    if cont.is_invalid() {
+        return None;
+    }
+    // SAFETY: 同上。
+    if let Ok(apply) = unsafe { GetDlgItem(Some(h), IDAPPLYALL) }
+        && !apply.is_invalid()
+    {
+        // SAFETY: 別スレッドのチェックボックスへの同期送信。ダイアログはメッセージを回している。
+        unsafe {
+            SendMessageW(apply, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
+        }
+    }
+    let (_, title) = text_of(h);
+    // SAFETY: モーダルループの外からなので Post。
+    unsafe {
+        let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(IDCONTINUE as usize), LPARAM(0));
+    }
+    Some(title)
+}
+
+/// 起動中の consent.exe の PID 一覧。
+fn consent_pids() -> Vec<u32> {
+    let Ok(out) = Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq consent.exe", "/FO", "CSV", "/NH"])
+        .output()
+    else {
+        return vec![];
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split(',').nth(1))
+        .filter_map(|p| p.trim_matches('"').parse().ok())
+        .collect()
+}
+
+/// `op` を走らせ、「続行」を押しながら UAC（consent.exe）の出現回数を数える。
+fn drive<T: Send + 'static>(
+    label: &str,
+    op: impl FnOnce() -> T + Send + 'static,
+) -> (T, Vec<String>, usize) {
+    let done = Arc::new(AtomicBool::new(false));
+    let pressed: Arc<Mutex<Vec<String>>> = Arc::default();
+    let consents: Arc<Mutex<Vec<u32>>> = Arc::default();
+    let watcher = {
+        let (done, pressed) = (done.clone(), pressed.clone());
+        std::thread::spawn(move || {
+            let pid = std::process::id();
+            let mut handled: Vec<isize> = Vec::new();
+            while !done.load(Ordering::SeqCst) {
+                let mut ctx = EnumCtx {
+                    pid,
+                    found: Vec::new(),
+                };
+                // SAFETY: コールバックは同期に呼ばれ、`ctx` はその間生きている。
+                unsafe {
+                    let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+                }
+                for h in ctx.found {
+                    if handled.contains(&(h.0 as isize)) {
+                        continue;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                    if let Some(t) = press_continue(h) {
+                        pressed.lock().unwrap().push(t);
+                        handled.push(h.0 as isize);
+                    } else {
+                        // 押さなかった窓（進捗・想定外の確認）も 1 度だけ記録する——止まったときに
+                        // 何が出ていたかを後から読めるように。
+                        let (class, title) = text_of(h);
+                        let line = format!(
+                            "(押さず) class={class:?} title={title:?} {:?}",
+                            children_of(h)
+                        );
+                        let mut p = pressed.lock().unwrap();
+                        if !p.contains(&line) {
+                            p.push(line);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
+    let uac_watch = {
+        let (done, consents) = (done.clone(), consents.clone());
+        std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                for p in consent_pids() {
+                    let mut c = consents.lock().unwrap();
+                    if !c.contains(&p) {
+                        c.push(p);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        })
+    };
+    let worker = std::thread::spawn(move || {
+        let _com = ComScope::new();
+        op()
+    });
+    let started = std::time::Instant::now();
+    while !worker.is_finished() {
+        assert!(
+            started.elapsed() < Duration::from_secs(180),
+            "{label}: 180 秒で終わらない。観測した窓: {:#?}",
+            pressed.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let r = worker.join().expect("worker");
+    done.store(true, Ordering::SeqCst);
+    watcher.join().unwrap();
+    uac_watch.join().unwrap();
+    let p = pressed.lock().unwrap().clone();
+    let n = consents.lock().unwrap().len();
+    (r, p, n)
+}
+
+fn walk(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(it) = std::fs::read_dir(dir) {
+        for e in it.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if e.path().is_dir() {
+                out.push(format!("{n}/"));
+                for c in walk(&e.path()) {
+                    out.push(format!("{n}/{c}"));
+                }
+            } else {
+                out.push(n);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn report_b<T: std::fmt::Debug>(label: &str, r: &T, pressed: &[String], uac: usize, sb: &Sandbox) {
+    println!("\n=== {label} ===");
+    println!("  結果: {r:?}");
+    println!("  「続行」を押した窓: {pressed:?}");
+    println!("  UAC（consent.exe）の出現: {uac} 回");
+    println!("  locked の中身: {:?}", walk(&sb.locked));
+    println!("  open の中身: {:?}", walk(&sb.open));
+}
+
+/// 生の `IFileOperation` を 1 回走らせる（アプリの関数に無いフラグを試すため）。
+fn raw_op(
+    flags: windows::Win32::UI::Shell::FILEOPERATION_FLAGS,
+    queue: impl FnOnce(&windows::Win32::UI::Shell::IFileOperation),
+) -> (windows::core::Result<()>, bool) {
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+    use windows::Win32::UI::Shell::{FileOperation, IFileOperation};
+    // SAFETY: COM は呼び出し側で初期化済み。同スレッドで完結する。
+    unsafe {
+        let op: IFileOperation =
+            CoCreateInstance(&FileOperation, None, CLSCTX_ALL).expect("IFileOperation");
+        op.SetOperationFlags(flags).expect("SetOperationFlags");
+        queue(&op);
+        let r = op.PerformOperations();
+        let aborted = op
+            .GetAnyOperationsAborted()
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        (r, aborted)
+    }
+}
+
+fn item(path: &std::path::Path) -> windows::Win32::UI::Shell::IShellItem {
+    use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
+    let wide = crate::infrastructure::process_launch::to_wide(path.as_os_str());
+    // SAFETY: `wide` は null 終端。
+    unsafe {
+        SHCreateItemFromParsingName::<
+            PCWSTR,
+            Option<&windows::Win32::System::Com::IBindCtx>,
+            IShellItem,
+        >(PCWSTR(wide.as_ptr()), None)
+        .expect("item")
+    }
+}
+
+/// **UAC が出るたびに利用者が【はい】を押す前提**のライブ検証。
+#[test]
+#[ignore = "UAC に利用者が【はい】を押すライブ検証（#1450）"]
+fn probe_elevation_continue() {
+    use windows::Win32::UI::Shell::{
+        FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_REQUIREELEVATION,
+    };
+    let _com = ComScope::new();
+    let sb = Sandbox::new();
+
+    // B1: 3 件のコピー。「すべてに適用」を入れて「続行」→ UAC は何回か。
+    let (src, dst) = (
+        vec![
+            sb.open.join("a.txt"),
+            sb.open.join("b.txt"),
+            sb.open.join("c.txt"),
+        ],
+        sb.locked.join("folder"),
+    );
+    let (r, p, n) = drive("B1", move || {
+        transfer::copy_items(
+            &src,
+            &dst,
+            owner(),
+            None,
+            None,
+            transfer::ConflictHandling::ASK,
+        )
+    });
+    report_b("B1 copy 3 件（既定フラグ）", &r, &p, n, &sb);
+
+    // B2: 直後の別ジョブ（別の PerformOperations）はもう一度 UAC を求めるか。
+    let (src, dst) = (vec![sb.open.join("a.txt")], sb.locked.clone());
+    let (r, p, n) = drive("B2", move || {
+        transfer::copy_items(
+            &src,
+            &dst,
+            owner(),
+            None,
+            None,
+            transfer::ConflictHandling::PREAPPROVED,
+        )
+    });
+    report_b(
+        "B2 直後の別ジョブ copy 1 件（上書き承認済み）",
+        &r,
+        &p,
+        n,
+        &sb,
+    );
+
+    // B3: リネーム。
+    let target = sb.locked.join("b.txt");
+    let (r, p, n) = drive("B3", move || {
+        crud::rename(&target, "b-renamed.txt", owner())
+    });
+    report_b("B3 rename", &r, &p, n, &sb);
+
+    // B4: 複製（シェルで一時名へコピー → MoveFileExW で改名）。
+    let src = sb.locked.join("c.txt");
+    let (r, p, n) = drive("B4", move || {
+        transfer::duplicate_item(&src, "c - dup.txt", owner(), None)
+    });
+    report_b("B4 duplicate", &r, &p, n, &sb);
+
+    // B5: FOFX_REQUIREELEVATION は事前ダイアログを省くか。
+    let (s, d) = (sb.open.join("b.txt"), sb.locked.clone());
+    let (r, p, n) = drive("B5", move || {
+        raw_op(FOF_ALLOWUNDO | FOF_SILENT | FOFX_REQUIREELEVATION, |op| {
+            // SAFETY: 生きている IShellItem を渡す。
+            unsafe { op.CopyItem(&item(&s), &item(&d), None, None) }.unwrap();
+        })
+    });
+    report_b("B5 raw copy + FOFX_REQUIREELEVATION", &r, &p, n, &sb);
+
+    // B6: 削除（アプリと同じ FOF_NOERRORUI）に FOFX_REQUIREELEVATION を足すと昇格するか。
+    let t = sb.locked.join("folder").join("child.txt");
+    let (r, p, n) = drive("B6", move || {
+        raw_op(
+            FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOFX_REQUIREELEVATION,
+            |op| {
+                // SAFETY: 同上。
+                unsafe { op.DeleteItem(&item(&t), None) }.unwrap();
+            },
+        )
+    });
+    report_b(
+        "B6 raw 恒久削除 + FOF_NOERRORUI + FOFX_REQUIREELEVATION",
+        &r,
+        &p,
+        n,
+        &sb,
+    );
+}
+
+/// **アプリの削除（2 パス）**が「続行」＋ UAC 1 回で消えるか（#1450 self-review M5）。
+/// `probe_elevation_continue` の B6 は生の操作で、アプリの経路を通っていない。
+/// UAC が出るたびに利用者が【はい】を押す前提。
+#[test]
+#[ignore = "UAC に利用者が【はい】を押すライブ検証（#1450）"]
+fn probe_elevation_app_delete() {
+    let _com = ComScope::new();
+    let sb = Sandbox::new();
+
+    // C1: 恒久削除 2 件（ファイルと、配下を持つフォルダー）。
+    let paths = vec![sb.locked.join("a.txt"), sb.locked.join("folder")];
+    let (r, p, n) = drive("C1", move || {
+        crud::delete_items_permanently(&paths, owner(), None, None)
+    });
+    report_b("C1 アプリの恒久削除 2 件", &r, &p, n, &sb);
+
+    // C2: ごみ箱送り 2 件。捕捉（Undo の材料）が返るか。
+    let paths = vec![sb.locked.join("b.txt"), sb.locked.join("c.txt")];
+    let (r, p, n) = drive("C2", move || {
+        crud::delete_items(&paths, owner(), None, None)
+            .map(|v| v.iter().map(|t| format!("{:?}", t)).collect::<Vec<_>>())
+    });
+    report_b("C2 アプリのごみ箱送り 2 件（捕捉を表示）", &r, &p, n, &sb);
+}
+
+/// 削除の Post イベントの `hr` だけを記録する sink。
+#[windows::core::implement(windows::Win32::UI::Shell::IFileOperationProgressSink)]
+struct DeleteHrSink {
+    hrs: Arc<Mutex<Vec<(String, u32)>>>,
+}
+
+#[allow(non_snake_case)]
+impl windows::Win32::UI::Shell::IFileOperationProgressSink_Impl for DeleteHrSink_Impl {
+    fn StartOperations(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _hr: windows::core::HRESULT) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(
+        &self,
+        _f: u32,
+        _i: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _n: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostRenameItem(
+        &self,
+        _f: u32,
+        _i: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _n: &PCWSTR,
+        _hr: windows::core::HRESULT,
+        _new: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreMoveItem(
+        &self,
+        _f: u32,
+        _i: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _d: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _n: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostMoveItem(
+        &self,
+        _f: u32,
+        _i: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _d: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _n: &PCWSTR,
+        _hr: windows::core::HRESULT,
+        _new: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreCopyItem(
+        &self,
+        _f: u32,
+        _i: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _d: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _n: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostCopyItem(
+        &self,
+        _f: u32,
+        _i: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _d: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _n: &PCWSTR,
+        _hr: windows::core::HRESULT,
+        _new: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreDeleteItem(
+        &self,
+        _f: u32,
+        _i: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostDeleteItem(
+        &self,
+        _f: u32,
+        i: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        hr: windows::core::HRESULT,
+        _new: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+    ) -> windows::core::Result<()> {
+        use windows::Win32::UI::Shell::SIGDN_NORMALDISPLAY;
+        let name = i
+            .ok()
+            .ok()
+            .and_then(|it| unsafe { it.GetDisplayName(SIGDN_NORMALDISPLAY) }.ok())
+            .map(|p| unsafe { p.to_string() }.unwrap_or_default())
+            .unwrap_or_default();
+        self.hrs.lock().unwrap().push((name, hr.0 as u32));
+        Ok(())
+    }
+    fn PreNewItem(
+        &self,
+        _f: u32,
+        _d: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _n: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostNewItem(
+        &self,
+        _f: u32,
+        _d: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _n: &PCWSTR,
+        _t: &PCWSTR,
+        _a: u32,
+        _hr: windows::core::HRESULT,
+        _new: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _t: u32, _s: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// アプリの削除フラグ（`FOF_NOERRORUI` 付き）で、アクセス拒否の項目が**どの hr で届くか**。
+/// 使用中（共有違反）と見分けられるかを決める材料。UAC は出ない。
+#[test]
+#[ignore = "実 FS とシェルを動かすライブ検証（#1450）"]
+fn probe_delete_access_denied_hr() {
+    use windows::Win32::UI::Shell::{
+        FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, IFileOperationProgressSink,
+    };
+    let _com = ComScope::new();
+    let sb = Sandbox::new();
+    for (label, extra) in [("ごみ箱", FOF_ALLOWUNDO), ("恒久", Default::default())] {
+        let hrs: Arc<Mutex<Vec<(String, u32)>>> = Arc::default();
+        let sink: IFileOperationProgressSink = DeleteHrSink { hrs: hrs.clone() }.into();
+        let (a, f) = (sb.locked.join("a.txt"), sb.locked.join("folder"));
+        let (r, aborted) = raw_op(
+            FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | extra,
+            |op| {
+                // SAFETY: 生きている IShellItem と sink を渡す。
+                unsafe {
+                    let _ = op.Advise(&sink);
+                    op.DeleteItem(&item(&a), None).unwrap();
+                    op.DeleteItem(&item(&f), None).unwrap();
+                }
+            },
+        );
+        println!("\n=== 削除 {label} ===");
+        println!("  PerformOperations = {r:?} aborted = {aborted}");
+        for (n, hr) in hrs.lock().unwrap().iter() {
+            println!("  {n}: hr=0x{hr:08X}");
+        }
+    }
+}
+
+/// 昇格の確認で［スキップ］を選んだ項目が**削除実績に載らない**こと（PR#2349 レビュー P2）。
+/// スキップは昇格しないので UAC は出ない。
+#[test]
+#[ignore = "実 FS とシェルを動かすライブ検証（#1450）"]
+fn probe_delete_skip_is_not_counted() {
+    use windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
+    const IDSKIP: usize = 7;
+    let _com = ComScope::new();
+    let sb = Sandbox::new();
+    for (label, permanent) in [("ごみ箱", false), ("恒久", true)] {
+        let paths = vec![sb.locked.join("a.txt"), sb.locked.join("folder")];
+        let done = Arc::new(AtomicBool::new(false));
+        let skipped = Arc::new(Mutex::new(0usize));
+        let watcher = {
+            let (done, skipped) = (done.clone(), skipped.clone());
+            std::thread::spawn(move || {
+                let mut handled: Vec<isize> = Vec::new();
+                while !done.load(Ordering::SeqCst) {
+                    let mut ctx = EnumCtx {
+                        pid: std::process::id(),
+                        found: Vec::new(),
+                    };
+                    // SAFETY: コールバックは同期に呼ばれ、`ctx` はその間生きている。
+                    unsafe {
+                        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+                    }
+                    for h in ctx.found {
+                        if handled.contains(&(h.0 as isize)) {
+                            continue;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                        if children_of(h).iter().any(|c| c.starts_with("[7 ")) {
+                            // SAFETY: モーダルループの外からなので Post。
+                            unsafe {
+                                let _ =
+                                    PostMessageW(Some(h), WM_COMMAND, WPARAM(IDSKIP), LPARAM(0));
+                            }
+                            *skipped.lock().unwrap() += 1;
+                            handled.push(h.0 as isize);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            })
+        };
+        let (outcome, result) = if permanent {
+            crud::delete_items_permanently_partial(&paths, None, None, None)
+        } else {
+            crud::delete_items_partial(&paths, None, None, None)
+        };
+        done.store(true, Ordering::SeqCst);
+        watcher.join().unwrap();
+        let n = *skipped.lock().unwrap();
+        println!("\n=== スキップ {label} ===");
+        println!("  結果: {result:?}");
+        println!("  ［スキップ］を押した回数: {n}");
+        println!(
+            "  deleted={:?} deleted_any={} trashed={}",
+            outcome.deleted,
+            outcome.deleted_any,
+            outcome.trashed.len()
+        );
+        println!("  locked の中身: {:?}", walk(&sb.locked));
+        assert!(n >= 1, "{label}: 昇格の確認が出ていない");
+        assert!(
+            outcome.deleted.is_empty(),
+            "{label}: スキップした項目が実績に載った"
+        );
+        assert!(
+            !outcome.deleted_any,
+            "{label}: 何も消していないのに deleted_any"
+        );
+        assert!(sb.locked.join("a.txt").exists() && sb.locked.join("folder").exists());
+    }
+}
