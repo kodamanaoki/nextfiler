@@ -37,7 +37,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `pinned_folders` | `Option<Vec<String>>` | 左ペイン「ピン留め」セクションのピン一覧（`VirtualPath` の正規 URL 文字列）。登録フォルダーとは独立した別管理。詳細は [1.2](#12-サブ構造体) |
 | `folder_views` | `Option<BTreeMap<String, ViewProperties>>` | フォルダー単位のビュー設定。キーは `VirtualPath::to_canonical_url()`。詳細は [1.2](#12-サブ構造体) |
 | `view_defaults` | `Option<ViewProperties>` | ビュー設定のグローバル既定（`folder_views` の一段上のフォールバック）。詳細は [1.2](#12-サブ構造体) |
-| `keybindings` | `Option<BTreeMap<String, String>>` | キーバインディングのカスタマイズ。`"chord" = "コマンド名"` のマップで既定の割当を上書きする。詳細は [キーボード操作仕様](keyboard.md) |
+| `keybindings` | `Option<BTreeMap<String, KeybindingEntry>>` | キーバインディングのカスタマイズ。`"chord" = "コマンド名"`（`KeybindingEntry::Command`、全文脈で再定義。`"X K"` の空白区切りは二段ストローク）と、サブテーブル `[keybindings.list]` / `[keybindings.tree]`（`KeybindingEntry::Section`、その scope だけを置き換え。`#[serde(untagged)]`）のマップで既定の割当を上書きする（#1351）。詳細は [キーボード操作仕様](keyboard.md) |
 | `keyboard_layout` | `Option<String>` | 既定キーバインドの配列差を選ぶ配列（`"jis"` / `"us"`、未知の値は JIS）。`None` なら初回起動時に判定して保存し、以後は保存値に従う（#1529）。詳細は [keyboard.md § キーバインディングのカスタマイズ](keyboard.md#キーバインディングのカスタマイズ41) |
 | `incremental_search` | `Option<IncrementalSearchConfig>` | インクリメンタルサーチの起動修飾キー（`[incremental_search]` の `forward` / `backward`。`Ctrl`/`Alt`/`Shift` の組み合わせか `"none"`。未設定は `Ctrl` / `Ctrl+Shift`）。予約帯もこれに追随する（#1380）。詳細は [incremental_search.md § 起動修飾キーの設定](incremental_search.md#起動修飾キーの設定1380)。同じセクションの `match_mode` で一致方式（`"prefix"` 前方一致・既定 / `"substring"` 部分一致）を選ぶ（#1469、[§ 一致方式の設定](incremental_search.md#一致方式の設定1469)） |
 | `zip_filename_encoding` | `Option<u32>` | 書庫のエントリ名復号に使う Windows コードページ番号（形式が自分の既定を申告していなければこれが既定）。詳細は [1.3](#13-zip_filename_encoding-の初回確定) |
@@ -2634,6 +2634,10 @@ show_hidden = true
 
 [keybindings]
 "F2" = "rename"
+"J I" = "information"    # 二段ストローク（J を押してから I）
+
+[keybindings.list]
+"J" = "copy-path"         # 一覧でだけ再定義
 
 [box]
 enabled = true

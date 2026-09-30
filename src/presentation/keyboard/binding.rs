@@ -2289,6 +2289,20 @@ mod tests {
             if !line.contains('"') || !line.trim_start().starts_with("# \"") {
                 continue;
             }
+            // キー側も読めること（#1351。二段ストローク `"J I"` の例を足したので、書式を
+            // 間違えた例が値の照合だけで通らないようにする）。同じ書式の行は
+            // `[mouse_gestures]`（`"LR"`）と `[navigation.double_click]`（`"Ctrl"`）にもある。
+            let key = line
+                .trim_start_matches(['#', ' '])
+                .split_once('=')
+                .map(|(k, _)| k.trim().trim_matches('"'))
+                .unwrap_or_default();
+            assert!(
+                parse::parse_key_sequence(key).is_ok()
+                    || crate::domain::mouse_gesture::Gesture::parse(key).is_ok()
+                    || parse::parse_modifiers(key).is_ok(),
+                "config.toml.example の例のキー '{key}' をパースできない"
+            );
             // 値は `"名前"` の形。`""`（無効化の例）を空名として正しく取り出すため、
             // 開き引用符の**次**から閉じ引用符までを切る（`trim_matches` だと `""` が
             // 空にならず行末のコメントごと残る）。
