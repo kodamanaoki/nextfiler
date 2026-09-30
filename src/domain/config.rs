@@ -455,6 +455,10 @@ pub struct AppConfig {
     /// config は「明示指定なし・カーソル行 1 件」として扱う（＝#1886 までの挙動）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor: Option<EditorConfig>,
+    /// 「差分ツールで比較」に使う外部差分ツールの指定（#1382）。セクションごと無い旧 config は
+    /// 「明示指定なし」として扱う（WinMerge が見つかればそれを使う）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<DiffConfig>,
     /// `X` / Enter で開くアプリの拡張子別振り分け（#1358）。`[[open_rules]]` の配列で、
     /// **並びが評価順**（先頭から最初に一致した行で起動する）。
     ///
@@ -1243,6 +1247,17 @@ impl AppConfig {
     /// 空白のみを未指定へ畳む理由は [`viewer_command`](Self::viewer_command) と同じ。
     pub fn editor_command(&self) -> Option<&str> {
         self.editor
+            .as_ref()
+            .and_then(|c| c.command.as_deref())
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+    }
+
+    /// 明示指定された差分ツールのコマンドライン前置き（#1382）。未指定なら `None`
+    /// （＝検出した WinMerge を使う）。空白のみを未指定へ畳む規約は
+    /// [`editor_command`](Self::editor_command) と同じ。
+    pub fn diff_command(&self) -> Option<&str> {
+        self.diff
             .as_ref()
             .and_then(|c| c.command.as_deref())
             .map(str::trim)
@@ -2256,6 +2271,18 @@ impl LaunchRuleConfig {
     fn non_empty(value: Option<&str>) -> Option<&str> {
         value.map(str::trim).filter(|v| !v.is_empty())
     }
+}
+
+/// 外部差分ツールの指定（#1382）。`[diff]` セクション。
+///
+/// [`EditorConfig`] と同じ「前置き 1 本」で、後ろへ左・右の絶対パスが 1 本ずつ引用されて
+/// 足される（例: `command = '"C:\Program Files\WinMerge\WinMergeU.exe" /u /e'`）。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiffConfig {
+    /// 差分ツールを起動するコマンドラインの前置き。`None`/未設定・空白のみは「明示指定なし」
+    /// （`diff_command` が畳む）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 /// `E`（編集）で開くエディターの明示指定と、複数選択時の扱い（#1490）。`[editor]` セクション。
@@ -5045,6 +5072,44 @@ show_tree_view = true
                 "{desc}（TOML 往復後）"
             );
         }
+    }
+
+    #[test]
+    fn diff_command_blank_is_none() {
+        let cases: [(Option<&str>, Option<&str>); 4] = [
+            (None, None),
+            (Some(""), None),
+            (Some("   "), None),
+            (Some("  wm.exe /u  "), Some("wm.exe /u")),
+        ];
+        for (stored, expected) in cases {
+            let config = AppConfig {
+                diff: Some(DiffConfig {
+                    command: stored.map(str::to_string),
+                }),
+                ..Default::default()
+            };
+            assert_eq!(config.diff_command(), expected, "{stored:?}");
+        }
+        assert_eq!(AppConfig::default().diff_command(), None);
+    }
+
+    #[test]
+    fn diff_config_roundtrip() {
+        let command = r#""C:\Program Files\WinMerge\WinMergeU.exe" /u /e"#;
+        let config = AppConfig {
+            diff: Some(DiffConfig {
+                command: Some(command.to_string()),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(roundtrip(config).diff_command(), Some(command));
+    }
+
+    #[test]
+    fn diff_absent_is_not_serialized() {
+        let toml_str = toml::to_string(&AppConfig::default()).expect("serialize");
+        assert!(!toml_str.contains("[diff]"), "{toml_str}");
     }
 
     /// 複数選択の動作は既知の 3 値だけを受け、未知の値は既定へ倒す（#1490）。
