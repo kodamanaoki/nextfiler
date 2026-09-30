@@ -371,9 +371,9 @@ pub const BINDINGS: &[Binding] = &[
     // `↓` も素通し集合（[`is_pass_through_key`]）なので、この行が効くのは上のドライブ巡回と同じ
     // **完全一致レーン**（[`intercept_exact_in_view`]、#1575）を通ってのことで、`Ctrl` レーンでは
     // ない。だから単押しの `↓`・`Shift+↓`（範囲選択）・`Ctrl+Shift+↓` はどれも巻き込まず、
-    // コントロール既定のまま残る。失うのは `Ctrl+↓` 自身の既定だけ——一覧では単押しと同じ
-    // カーソル移動（`Ctrl` を見ていない）、ツリーでは Win32 TreeView の「キャレットを動かさず
-    // 1 行スクロール」。
+    // コントロール既定のまま残る。失うのは `Ctrl+↓` 自身の既定だけ——一覧でもツリーでも単押しと
+    // 同じカーソル移動（`input::handle_keydown` / `handle_tree_keydown` は `Ctrl` を見ていない。
+    // ネイティブ TreeView の「キャレットを動かさず 1 行スクロール」は #480 で失われている、#2348）。
     //
     // `Ctrl` 段を選んだ理由は上のドライブ巡回と同じ: 修飾 + 英字ではないので恒久予約（#1379 原則
     // 2）に触れず、稀少な単押し / `Shift` 段（原則 1 で配れない帯）も消費しない。空きキー一覧
@@ -915,8 +915,9 @@ pub fn intercept_in_view(vkey: u16, scope: Scope) -> bool {
 /// グローバルな [`RESOLVED`] を触らずにマージ結果を検証できるようにするため）。
 ///
 /// **判定は vkey 単位だが、`Shift` 束縛は含めない。** 含めると `Shift+F` だけを `[keybindings]` で
-/// 割り当てたときに単押しの `F` まで横取り対象になり、`F` 自体は未束縛のままなので飲み込まれる
-/// （リストのタイプアヘッド・ツリーの先頭文字ジャンプが失われる）。`Shift` 段は
+/// 割り当てたときに単押しの `F` まで横取り対象になり、`F` 自体は未束縛のままなので転送先で
+/// 飲み込まれる（素通しならコントロール既定へ届くはずの単押しが、既定の有無に関わらず握りつぶされる。
+/// なお英字はリストでもツリーでも未束縛なら元々何も起きない——先頭文字ジャンプは無い、#2348）。`Shift` 段は
 /// [`intercept_shift_in_view_of`] が `Shift` 押下時にだけ引く（#1494）。
 fn intercept_in_view_of(table: &[Binding], vkey: u16, scope: Scope) -> bool {
     table.iter().any(|b| {
@@ -931,8 +932,8 @@ fn intercept_in_view_of(table: &[Binding], vkey: u16, scope: Scope) -> bool {
 /// このキーを **`Shift` 併用**でリスト / ツリービューから横取りすべきか（#1494）。
 ///
 /// [`intercept_in_view`] の `Shift` 版で、`Shift` 専用の束縛があるキーだけを対象にする。
-/// **呼び出し側が `Shift` 押下時にだけ引く**ことで、`Shift` 専用の割当が単押し（コントロール既定や
-/// ツリーの先頭文字ジャンプ）を奪わないようにしている——[`intercept_ctrl_in_view`] と同じ形で、
+/// **呼び出し側が `Shift` 押下時にだけ引く**ことで、`Shift` 専用の割当が単押し（コントロール既定や、
+/// 単押し側に書いた別の割当）を奪わないようにしている——[`intercept_ctrl_in_view`] と同じ形で、
 /// レーンを分けること自体が単独押下を守る仕組みになっている。
 ///
 /// これが無かったころは [`intercept_in_view`] が `Shift` 束縛も一律に拾っていたため、`Shift` 段
@@ -1429,8 +1430,8 @@ mod tests {
                 "コマンド {command} に既定キーが復活している"
             );
         }
-        // 元のキーは両 scope で未束縛。`W` は英字なのでリストでは消費のみ（タイプアヘッド抑止）、
-        // ツリーでは素通しになる（`handlers/` の routing table が固定）。
+        // 元のキーは両 scope で未束縛。`W` は英字なのでリストでは消費のみ、
+        // ツリーでは素通しになり、どちらでも何も起きない（`handlers/` の routing table が固定。#2348）。
         for chord in [Chord::plain(VK_END.0), Chord::plain(KEY_W)] {
             for scope in [Scope::List, Scope::Tree] {
                 assert_eq!(command_for(chord, scope), None);
@@ -1960,7 +1961,8 @@ mod tests {
             );
         }
         // Ctrl 専用のタブ操作キー（単独押下）は横取りしない。既定キーを手放した `End` / `W`
-        // （#1525）も同じく素通しで、コントロール既定（末尾移動 / タイプアヘッド）へ戻る。
+        // （#1525）も同じく横取りしない。`End` はコントロール既定（末尾移動）へ戻り、`W` は英字なので
+        // リストでは消費のみ・ツリーでは素通しで何も起きない（先頭文字ジャンプは無い、#2348）。
         for key in [VK_PRIOR.0, VK_NEXT.0, VK_END.0, KEY_W] {
             assert!(
                 !intercept_in_view(key, Scope::List),
@@ -2603,7 +2605,9 @@ mod tests {
     }
 
     /// `strict_scope` の束縛（`[keybindings.list]`）は反対側（ツリー）では横取りされない。
-    /// レーンが scope を見なくなると、ツリーで `F` の先頭文字ジャンプが飲み込まれて落ちる。
+    /// レーンが scope を見なくなると、ツリーでは束縛の無い chord が横取りされて落ちる（転送先の
+    /// dispatch は scope を見て何も引かない。英字は元々何も起きないので画面に差は出ないが、非英字の
+    /// 割当ではツリー側のコントロール既定を奪う）。
     #[test]
     fn strict_list_binding_is_not_intercepted_in_tree() {
         let t = table_with_sections(&[("F", "toggle-hidden")], &[]);
