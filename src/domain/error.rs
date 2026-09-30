@@ -628,6 +628,22 @@ pub enum AppError {
     /// 自己参照）ので断る。`0` は項目名。スキップ・別名で進めるのでトースト。
     #[error("Cannot replace the link target with a link to itself: {0}")]
     LinkReplacesSource(String),
+    /// リンクの「上書き」が失敗し、退避した既存を元の名前 `name` へ戻せなかった（#2359）。
+    /// 既存は `kept_as` という名前で宛先に残っている。`cause` は置き換えを止めた元の失敗。
+    ///
+    /// 戻せないのは、戻す改名そのものが失敗したときと、戻し先が埋まっていてシェルが
+    /// `FOF_RENAMEONCOLLISION` で**黙って別名（`名前 (2)`）を付けた**ときの 2 通り。後者は
+    /// 改名が成功で返るので、包まずに `cause` だけを返すと、利用者は自分のファイルの名前が
+    /// 変わったことを知る手段が無い（実測。ジャンクションの器を消せずに残した場合）。
+    ///
+    /// 利用者のファイルの名前が変わっているので、読ませるためにモーダル（`Blocking`）。
+    /// [`root_cause`](Self::root_cause) は剥がさない——振り分けは原因でなくこの状態で行う。
+    #[error("Could not put {name} back; it was kept as {kept_as}: {cause}")]
+    LinkReplaceKeptAside {
+        name: String,
+        kept_as: String,
+        cause: std::sync::Arc<AppError>,
+    },
 
     #[error("SMB connection error: {message}")]
     SmbConnectionError {
@@ -701,6 +717,24 @@ impl AppError {
             AppError::Unresolved(inner) => inner.root_cause(),
             other => other,
         }
+    }
+
+    /// このエラーの文言を、**別のエラーの文言へ差し込む詳細文**として返す（#2359）。
+    ///
+    /// 解決は表示時に行う（[`ErrorDetail`] の規約）。ただし [`ErrorDetail::Localized`] の引数は
+    /// 解決済みの文字列しか持てないので、引数がすべて [`ErrorDetail::Raw`]（OS のメッセージ・
+    /// パス・項目名）のときだけキーのまま運ぶ。引数に訳す文言が入れ子になっている場合は
+    /// ログ用の `Display` へ落とす——包まれる側（リンク作成の失敗）で実際に来るのは `Io` と
+    /// 引数なしの専用型なので、ここへ落ちるのは想定外の経路だけ。
+    pub fn as_detail(&self) -> ErrorDetail {
+        let mut args = Vec::new();
+        for (name, detail) in self.message_args() {
+            match detail {
+                ErrorDetail::Raw(text) => args.push((name, text)),
+                ErrorDetail::Localized { .. } => return ErrorDetail::Raw(self.to_string()),
+            }
+        }
+        ErrorDetail::key_with(self.message_key(), args)
     }
 
     /// i18n メッセージキーを返します。バリアント→キーの写像はここを唯一の源とし、
@@ -778,6 +812,7 @@ impl AppError {
             AppError::LinkPrivilegeRequired => "error-link-privilege-required",
             AppError::HardLinkAcrossVolumes => "error-hardlink-across-volumes",
             AppError::LinkReplacesSource(_) => "error-link-replaces-source",
+            AppError::LinkReplaceKeptAside { .. } => "error-link-replace-kept-aside",
             AppError::SmbConnectionError { .. } => "error-smb-connection",
             AppError::SmbAuthError { .. } => "error-smb-auth",
             AppError::SmbTimeout { .. } => "error-smb-timeout",
@@ -882,6 +917,15 @@ impl AppError {
             AppError::LinkPrivilegeRequired => vec![],
             AppError::HardLinkAcrossVolumes => vec![],
             AppError::LinkReplacesSource(name) => vec![("name", name.clone().into())],
+            AppError::LinkReplaceKeptAside {
+                name,
+                kept_as,
+                cause,
+            } => vec![
+                ("name", name.clone().into()),
+                ("kept", kept_as.clone().into()),
+                ("cause", cause.as_detail()),
+            ],
             AppError::SmbConnectionError { message, .. } => vec![("message", message.clone())],
             AppError::SmbAuthError { server } => vec![("server", server.clone().into())],
             AppError::SmbTimeout { server } => vec![("server", server.clone().into())],
@@ -1027,6 +1071,55 @@ mod tests {
             AppError::LinkReplacesSource("a.txt".into()).severity(),
             ErrorSeverity::Recoverable
         );
+    }
+
+    /// 既存を元の名前へ戻せなかった通知は**モーダル**で、原因が回復可能な種類でも変わらない
+    /// （#2359）。利用者のファイルの名前が変わっているので、トーストで流すと気付けない。
+    #[test]
+    fn link_replace_kept_aside_is_blocking_even_for_a_recoverable_cause() {
+        let err = AppError::LinkReplaceKeptAside {
+            name: "j".into(),
+            kept_as: "j (2)".into(),
+            cause: std::sync::Arc::new(AppError::LinkPrivilegeRequired),
+        };
+        assert_eq!(err.severity(), ErrorSeverity::Blocking);
+        assert!(
+            matches!(err.root_cause(), AppError::LinkReplaceKeptAside { .. }),
+            "原因へ剥がさない"
+        );
+    }
+
+    /// 原因の文言はキーのまま運ばれ、表示時に解決される（#2359。#1652 の規約）。
+    /// 原因の引数（OS のメッセージ）も落とさない。
+    #[test]
+    fn link_replace_kept_aside_carries_the_cause_as_a_key() {
+        let err = AppError::LinkReplaceKeptAside {
+            name: "j".into(),
+            kept_as: "j (2)".into(),
+            cause: std::sync::Arc::new(AppError::Io(std::io::Error::other("denied"))),
+        };
+        let args = err.message_args();
+        let cause = args
+            .iter()
+            .find(|(name, _)| *name == "cause")
+            .map(|(_, d)| d.clone())
+            .expect("cause 引数があること");
+        assert_eq!(
+            cause,
+            ErrorDetail::key_with("error-io", vec![("message", "denied".to_string())])
+        );
+        assert!(args.contains(&("kept", ErrorDetail::Raw("j (2)".into()))));
+        assert!(args.contains(&("name", ErrorDetail::Raw("j".into()))));
+    }
+
+    /// 原因の引数に訳す文言が入れ子になっているときは、`Localized` の引数（解決済みの文字列）
+    /// では運べないので、ログ用の `Display` へ落とす（`as_detail` の退避路）。キーのまま
+    /// 運ぶと、入れ子の側が解決されずに `{$message}` の形で出る。
+    #[test]
+    fn as_detail_falls_back_to_display_for_nested_localized_args() {
+        let inner =
+            AppError::InternalError(ErrorDetail::key("error-detail-jump-list-update-failed"));
+        assert_eq!(inner.as_detail(), ErrorDetail::Raw(inner.to_string()));
     }
 
     /// ごみ箱へ送れない項目の通知は**モーダル**（#1706）。
