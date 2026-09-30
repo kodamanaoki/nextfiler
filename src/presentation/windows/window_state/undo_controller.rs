@@ -24,7 +24,7 @@ use crate::domain::file_system::{
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::windows::window_state::FocusedPane;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
 
@@ -641,16 +641,26 @@ fn build_batch_rename_record(
     if info.items.is_empty() {
         return None;
     }
-    // 突き合わせは旧パスだけで足りる。同一バッチ内に同じ旧パスは現れず（`get_selected_items` が
+    // 突き合わせは旧パスで行う。同一バッチ内に同じ旧パスは現れず（`get_selected_items` が
     // 一覧の各インデックスから 1 件ずつ組む）、両辺とも同じ `RenamePlan` のエントリのクローンなので
-    // 値が完全一致する。新パスまで見ても追加の保証は無く、照合ごとの `PathBuf` クローンだけが増える。
-    let done: std::collections::HashSet<PathBuf> =
-        info.items.into_iter().map(|(old, _)| old).collect();
+    // 値が完全一致する。
+    //
+    // 新パスは**実績の側を採る**（#2353）。投入時のエントリは計画値で、プランの後に他プロセスが
+    // 同名を作るとシェルは衝突回避で `a (2).txt` を付ける——計画上の `a.txt` のまま積むと、次の
+    // Undo が衝突相手の `a.txt` を改名する。実宛先を返さない FS では実績の新パスは計画値と同じ。
+    let actual = actual_index(&info);
     let entries: Vec<_> = pending
         .undo
         .entries
         .into_iter()
-        .filter(|e| done.contains(&e.old_path))
+        .filter_map(|mut e| {
+            let new = actual.get(e.old_path.as_path())?;
+            if **new != e.new_path {
+                e.new_name = name_of(new, std::mem::take(&mut e.new_name));
+                e.new_path = (*new).clone();
+            }
+            Some(e)
+        })
         .collect();
     if entries.is_empty() {
         return None;
@@ -659,6 +669,54 @@ fn build_batch_rename_record(
         fs: pending.fs,
         undo: BatchRenameUndo { entries },
     })
+}
+
+/// 単独リネームの記録を、完了通知が運んだ**実際の宛先**で確定する（#2353）。
+///
+/// ローカルのリネームは衝突回避（`FOF_RENAMEONCOLLISION`）でシェルが `b (2).txt` のような別名を
+/// 付けることがあり、投入時に組んだ計画上の `new_path` のまま Undo すると、衝突した**他人の
+/// ファイル**を改名してしまう。`undo_info` に旧パスが `old_path` と一致する対があれば、その
+/// 新パスと `file_name()` で `new_path` / `new_name` を差し替える。実宛先を運ばない FS
+/// （`undo_info` が `None`、または対が無い）と `Rename` 以外は、そのまま返す。
+fn build_rename_record(
+    record: OperationRecord,
+    undo_info: Option<&TransferUndoInfo>,
+) -> OperationRecord {
+    let OperationRecord::Rename {
+        fs,
+        old_path,
+        old_name,
+        new_path,
+        new_name,
+    } = record
+    else {
+        return record;
+    };
+    let actual = undo_info.and_then(|info| {
+        info.items
+            .iter()
+            .find(|(old, _)| *old == old_path)
+            .map(|(_, new)| new)
+    });
+    match actual {
+        Some(actual) => OperationRecord::Rename {
+            fs,
+            old_path,
+            old_name,
+            new_name: actual
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or(new_name),
+            new_path: actual.clone(),
+        },
+        None => OperationRecord::Rename {
+            fs,
+            old_path,
+            old_name,
+            new_path,
+            new_name,
+        },
+    }
 }
 
 /// `PendingDelete` と完了時の `TransferUndoInfo` から Delete レコードを確定する（#563）。
@@ -863,8 +921,148 @@ fn rebuild_redo_record(
                 undo_info,
             )
         }
+        // リネームのやり直しも衝突回避で別名になりうる（#2353）。Undo の後に利用者が元の新しい
+        // 名前のファイルを作っていると、やり直しで生まれるのは `b (2).txt` で、古い `new_path`
+        // のままだと次の Undo が**利用者のファイルの方**を改名する（Create と同じ理由）。
+        record @ OperationRecord::Rename { .. } => build_rename_record(record, undo_info.as_ref()),
+        OperationRecord::BatchRename { fs, mut undo } => {
+            if let Some(info) = &undo_info {
+                // やり直しは `old_path -> new_name`（`to_redo_plan`）なので実績の旧パスは `old_path`。
+                let actual = actual_index(info);
+                for e in &mut undo.entries {
+                    if let Some(actual) = actual.get(e.old_path.as_path()) {
+                        e.new_name = name_of(actual, std::mem::take(&mut e.new_name));
+                        e.new_path = (*actual).clone();
+                    }
+                }
+            }
+            OperationRecord::BatchRename { fs, undo }
+        }
         other => other,
     }
+}
+
+/// Undo（戻し）が成功したレコードを、戻しの実績で作り直す（#2353）。Redo スタックへ積む前に通す。
+///
+/// リネームの戻しも衝突回避で別名になりうる——改名の後に利用者が元の名前のファイルを作って
+/// いると、戻しで生まれるのは `a (2).txt` で、古い `old_path` のままだと次の Redo が**利用者の
+/// ファイルの方**を改名する。戻しの実績は `(new_path, 実際に戻った先)` の対で届く。
+///
+/// リネーム以外と、実績の無い（実宛先を返さない FS の）戻しはそのまま返す。
+fn rebuild_undone_record(
+    record: OperationRecord,
+    undo_info: Option<&TransferUndoInfo>,
+) -> OperationRecord {
+    let Some(info) = undo_info else {
+        return record;
+    };
+    match record {
+        OperationRecord::Rename {
+            fs,
+            old_path,
+            old_name,
+            new_path,
+            new_name,
+        } => {
+            let (old_path, old_name) = match actual_index(info).get(new_path.as_path()) {
+                Some(actual) => ((*actual).clone(), name_of(actual, old_name)),
+                None => (old_path, old_name),
+            };
+            OperationRecord::Rename {
+                fs,
+                old_path,
+                old_name,
+                new_path,
+                new_name,
+            }
+        }
+        OperationRecord::BatchRename { fs, mut undo } => {
+            // 戻しは `new_path -> old_name`（`to_undo_plan`）なので実績の旧パスは `new_path`。
+            let actual = actual_index(info);
+            for e in &mut undo.entries {
+                if let Some(actual) = actual.get(e.new_path.as_path()) {
+                    e.old_name = name_of(actual, std::mem::take(&mut e.old_name));
+                    e.old_path = (*actual).clone();
+                }
+            }
+            OperationRecord::BatchRename { fs, undo }
+        }
+        other => other,
+    }
+}
+
+/// Undo（`undo = true`）/ Redo の完了で**実際に当てるべき**タグの付け替え（#2353）。
+///
+/// 記録済みの `tag_changes` は計画どおりの着地で組まれている。リネームの戻し・やり直しが衝突回避で
+/// 別名に着地したら、その項目の着地側キーを実名へ直す（[`tag_follow::retarget_landings`]）。当てる
+/// 変更（`follow_tags`）と積み直す変更（`apply_completion`）の両方がここを通る——片方だけ直すと、
+/// 次の Undo / Redo が直していない側のキーを動かす。
+fn history_tag_changes(
+    entry: &HistoryEntry,
+    undo: bool,
+    undo_info: Option<&TransferUndoInfo>,
+) -> Vec<TagKeyChange> {
+    let Some(info) = undo_info else {
+        return entry.tag_changes.clone();
+    };
+    let actual = actual_index(info);
+    let landing = |from: &Path, depart_name: &str, planned: &str| {
+        let actual = actual
+            .get(from)?
+            .file_name()?
+            .to_string_lossy()
+            .into_owned();
+        Some(tag_follow::LandingRename {
+            depart_name: depart_name.to_string(),
+            planned: planned.to_string(),
+            actual,
+        })
+    };
+    // 戻しは `new_path -> old_name`、やり直しは `old_path -> new_name`（`to_undo_plan` / `to_redo_plan`）。
+    let renames: Vec<tag_follow::LandingRename> = match &entry.record {
+        OperationRecord::Rename {
+            old_path,
+            old_name,
+            new_path,
+            new_name,
+            ..
+        } => if undo {
+            landing(new_path, new_name, old_name)
+        } else {
+            landing(old_path, old_name, new_name)
+        }
+        .into_iter()
+        .collect(),
+        OperationRecord::BatchRename { undo: batch, .. } => batch
+            .entries
+            .iter()
+            .filter_map(|e| {
+                if undo {
+                    landing(&e.new_path, &e.new_name, &e.old_name)
+                } else {
+                    landing(&e.old_path, &e.old_name, &e.new_name)
+                }
+            })
+            .collect(),
+        _ => return entry.tag_changes.clone(),
+    };
+    tag_follow::retarget_landings(&entry.tag_changes, &renames, !undo)
+}
+
+/// 実績の `(旧パス, 新パス)` 対を旧パスで引く索引。一括リネームで項目ごとに実績を線形探索すると
+/// 項目数 × 実績数になる（#2042 と同じ型）ので、1 回組んでから引く。
+fn actual_index(info: &TransferUndoInfo) -> HashMap<&Path, &PathBuf> {
+    info.items
+        .iter()
+        .map(|(old, new)| (old.as_path(), new))
+        .collect()
+}
+
+/// `path` の表示名。名前が取れなければ `fallback`（ルートなど）。
+fn name_of(path: &Path, fallback: String) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or(fallback)
 }
 
 /// `paths` の各要素の表示名（`file_name`）を返す。Copy/Move の Undo は常にローカル FS が
@@ -1454,6 +1652,8 @@ impl UndoState {
         match ctx {
             JobHistoryContext::Forward(record) => {
                 if success {
+                    // 単独リネームは実宛先で確定する（#2353。`Rename` 以外は素通し）。
+                    let record = build_rename_record(record, undo_info.as_ref());
                     self.undo_stack.push(entry(record));
                     // 新規前向き操作で redo 系列は無効化する（標準的な undo セマンティクス）。
                     self.redo_stack.clear();
@@ -1551,7 +1751,13 @@ impl UndoState {
             }
             JobHistoryContext::Undo(done) => {
                 if success {
-                    self.redo_stack.push(done);
+                    // 戻しが衝突回避で別名になったら、やり直しがその名前から始まるよう直す（#2353）。
+                    // タグも実際に当てたもの（`follow_tags` と同じ関数）で積み直す。
+                    let tag_changes = history_tag_changes(&done, true, undo_info.as_ref());
+                    self.redo_stack.push(HistoryEntry {
+                        record: rebuild_undone_record(done.record, undo_info.as_ref()),
+                        tag_changes,
+                    });
                 } else {
                     // 逆操作が失敗したらレコードを undo スタックへ戻し、状態整合を保つ。
                     self.undo_stack.push(done);
@@ -1562,9 +1768,11 @@ impl UndoState {
                     // Delete の Redo（再削除）は新しいごみ箱位置（$R パス）を生むため、元レコードの
                     // 古い `trash_paths` をそのまま戻すと次の Undo が存在しないパスを復元しようとして
                     // 失敗する。再削除で捕捉した `undo_info` から `trash_paths` を更新する（#563）。
+                    // リネームのやり直しが別名に着地したら、タグも実際に当てたもので積み直す（#2353）。
+                    let tag_changes = history_tag_changes(&done, false, undo_info.as_ref());
                     self.undo_stack.push(HistoryEntry {
                         record: rebuild_redo_record(done.record, undo_info),
-                        tag_changes: done.tag_changes,
+                        tag_changes,
                     });
                 } else {
                     self.redo_stack.push(done);
@@ -1707,10 +1915,15 @@ impl UndoController {
         let Some(store) = state.ui.tags.store().cloned() else {
             return Vec::new(); // タグ機能が配線されていない（テスト等）。
         };
-        // Undo / Redo は自分の実績を持っている。前向きの計画とは排他。
+        // Undo / Redo は自分の実績を持っている。前向きの計画とは排他。リネームの着地が衝突回避で
+        // 計画と違ったら、その分だけ実名へ直してから当てる（#2353）。
         let history = match state.ui.undo.pending.get(&job_id) {
-            Some(JobHistoryContext::Undo(e)) => Some((true, e.tag_changes.clone())),
-            Some(JobHistoryContext::Redo(e)) => Some((false, e.tag_changes.clone())),
+            Some(JobHistoryContext::Undo(e)) => {
+                Some((true, history_tag_changes(e, true, undo_info)))
+            }
+            Some(JobHistoryContext::Redo(e)) => {
+                Some((false, history_tag_changes(e, false, undo_info)))
+            }
             _ => None,
         };
         let (changes, changed) = match history {
@@ -2399,6 +2612,301 @@ mod tests {
             descended_placements: std::collections::HashMap::new(),
             item_src_fs: Vec::new(),
         }
+    }
+
+    /// 単独リネームの前向き記録（計画上は `C:\d\a.txt` -> `C:\d\b.txt`）。
+    fn rename_record() -> OperationRecord {
+        OperationRecord::Rename {
+            fs: local_fs(),
+            old_path: PathBuf::from("C:\\d\\a.txt"),
+            old_name: "a.txt".to_string(),
+            new_path: PathBuf::from("C:\\d\\b.txt"),
+            new_name: "b.txt".to_string(),
+        }
+    }
+
+    fn rename_info(old: &str, new: &str) -> TransferUndoInfo {
+        let mut info = renamed_info(0, true);
+        info.items = vec![(PathBuf::from(old), PathBuf::from(new))];
+        info
+    }
+
+    fn rename_dest(rec: &OperationRecord) -> (PathBuf, String) {
+        match rec {
+            OperationRecord::Rename {
+                new_path, new_name, ..
+            } => (new_path.clone(), new_name.clone()),
+            _ => panic!("Rename が返るべき"),
+        }
+    }
+
+    /// #2353: シェルが衝突回避で付けた実宛先（`b (2).txt`）が記録される。計画上の `b.txt` の
+    /// ままだと、Undo が衝突した他人のファイルを改名する。
+    #[test]
+    fn build_rename_record_uses_actual_destination() {
+        let info = rename_info("C:\\d\\a.txt", "C:\\d\\b (2).txt");
+        let rec = build_rename_record(rename_record(), Some(&info));
+        assert_eq!(
+            rename_dest(&rec),
+            (PathBuf::from("C:\\d\\b (2).txt"), "b (2).txt".to_string())
+        );
+    }
+
+    /// #2353: 実宛先を運ばない FS（`None`）や旧パスの合わない対、`Rename` 以外は変えない。
+    #[test]
+    fn build_rename_record_keeps_plan_without_actual() {
+        let planned = (PathBuf::from("C:\\d\\b.txt"), "b.txt".to_string());
+        assert_eq!(
+            rename_dest(&build_rename_record(rename_record(), None)),
+            planned
+        );
+        let other = rename_info("C:\\d\\zzz.txt", "C:\\d\\b (2).txt");
+        assert_eq!(
+            rename_dest(&build_rename_record(rename_record(), Some(&other))),
+            planned
+        );
+        assert!(matches!(
+            build_rename_record(opaque(), Some(&other)),
+            OperationRecord::Opaque { op_type: 999 }
+        ));
+    }
+
+    /// #2353: 完了通知の実績が `apply_completion` を経て、積まれる Rename に反映される。
+    #[test]
+    fn forward_rename_completion_records_actual_destination() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending
+            .insert(id, JobHistoryContext::Forward(rename_record()));
+        let info = rename_info("C:\\d\\a.txt", "C:\\d\\b (2).txt");
+        assert!(s.apply_completion(id, true, Some(info), Vec::new()));
+        assert_eq!(
+            rename_dest(&s.undo_stack.last().expect("積まれる").record),
+            (PathBuf::from("C:\\d\\b (2).txt"), "b (2).txt".to_string())
+        );
+    }
+
+    fn rename_source(rec: &OperationRecord) -> (PathBuf, String) {
+        match rec {
+            OperationRecord::Rename {
+                old_path, old_name, ..
+            } => (old_path.clone(), old_name.clone()),
+            _ => panic!("Rename が返るべき"),
+        }
+    }
+
+    /// `C:\d\a.txt -> C:\d\b.txt` と `C:\d\c.txt -> C:\d\e.txt` の一括リネーム。
+    fn two_item_batch_rename() -> OperationRecord {
+        use crate::application::batch_rename::RenamedEntry;
+        let entry = |old: &str, new: &str| RenamedEntry {
+            old_path: PathBuf::from(format!("C:\\d\\{old}")),
+            old_name: old.to_string(),
+            new_path: PathBuf::from(format!("C:\\d\\{new}")),
+            new_name: new.to_string(),
+        };
+        OperationRecord::BatchRename {
+            fs: local_fs(),
+            undo: BatchRenameUndo {
+                entries: vec![entry("a.txt", "b.txt"), entry("c.txt", "e.txt")],
+            },
+        }
+    }
+
+    fn batch_entries(rec: &OperationRecord) -> Vec<(String, String)> {
+        match rec {
+            OperationRecord::BatchRename { undo, .. } => undo
+                .entries
+                .iter()
+                .map(|e| {
+                    // パスと表示名が食い違っていないことも同時に見る。
+                    assert_eq!(e.old_path.file_name().unwrap().to_str(), Some(&*e.old_name));
+                    assert_eq!(e.new_path.file_name().unwrap().to_str(), Some(&*e.new_name));
+                    (e.old_name.clone(), e.new_name.clone())
+                })
+                .collect(),
+            _ => panic!("BatchRename が返るべき"),
+        }
+    }
+
+    fn history(record: OperationRecord) -> HistoryEntry {
+        HistoryEntry {
+            record,
+            tag_changes: Vec::new(),
+        }
+    }
+
+    /// #2353: 単独リネームの Undo（`b.txt -> a.txt`）が、改名後に利用者が作った `a.txt` と衝突して
+    /// `a (2).txt` に戻ったら、Redo の出所を `a (2).txt` にする。`a.txt` のままだと Redo が
+    /// **利用者のファイル**を改名する。
+    #[test]
+    fn undo_of_rename_that_collided_redoes_from_the_actual_name() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending
+            .insert(id, JobHistoryContext::Undo(history(rename_record())));
+        let info = rename_info("C:\\d\\b.txt", "C:\\d\\a (2).txt");
+        assert!(s.apply_completion(id, true, Some(info), Vec::new()));
+        let rec = &s.redo_stack.last().expect("Redo へ積まれる").record;
+        assert_eq!(
+            rename_source(rec),
+            (PathBuf::from("C:\\d\\a (2).txt"), "a (2).txt".to_string())
+        );
+        assert_eq!(
+            rename_dest(rec),
+            (PathBuf::from("C:\\d\\b.txt"), "b.txt".to_string()),
+            "改名後の側は変えない"
+        );
+    }
+
+    /// #2353: 単独リネームの Redo（`a.txt -> b.txt`）が衝突して `b (2).txt` になったら、次の Undo が
+    /// そこから戻るようにする。
+    #[test]
+    fn redo_of_rename_that_collided_undoes_from_the_actual_name() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending
+            .insert(id, JobHistoryContext::Redo(history(rename_record())));
+        let info = rename_info("C:\\d\\a.txt", "C:\\d\\b (2).txt");
+        assert!(s.apply_completion(id, true, Some(info), Vec::new()));
+        let rec = &s.undo_stack.last().expect("Undo へ積まれる").record;
+        assert_eq!(
+            rename_dest(rec),
+            (PathBuf::from("C:\\d\\b (2).txt"), "b (2).txt".to_string())
+        );
+    }
+
+    /// #2353: 一括リネームの Undo / Redo も、実績に現れた項目だけを実名へ直す（現れない項目は計画どおり）。
+    #[test]
+    fn undo_and_redo_of_batch_rename_follow_the_actual_names() {
+        let mut s = UndoState::default();
+        let undo_id = JobId::from_raw(1);
+        s.pending.insert(
+            undo_id,
+            JobHistoryContext::Undo(history(two_item_batch_rename())),
+        );
+        // 戻しは `new_path -> old_name`。`b.txt` の戻しだけ衝突した。
+        let info = rename_info("C:\\d\\b.txt", "C:\\d\\a (2).txt");
+        assert!(s.apply_completion(undo_id, true, Some(info), Vec::new()));
+        let undone = s.redo_stack.pop().expect("Redo へ積まれる").record;
+        assert_eq!(
+            batch_entries(&undone),
+            vec![
+                ("a (2).txt".to_string(), "b.txt".to_string()),
+                ("c.txt".to_string(), "e.txt".to_string()),
+            ]
+        );
+
+        let redo_id = JobId::from_raw(2);
+        s.pending
+            .insert(redo_id, JobHistoryContext::Redo(history(undone)));
+        // やり直しは `old_path -> new_name`。今度は `c.txt` 側が衝突した。
+        let info = rename_info("C:\\d\\c.txt", "C:\\d\\e (2).txt");
+        assert!(s.apply_completion(redo_id, true, Some(info), Vec::new()));
+        assert_eq!(
+            batch_entries(&s.undo_stack.last().expect("Undo へ積まれる").record),
+            vec![
+                ("a (2).txt".to_string(), "b.txt".to_string()),
+                ("c.txt".to_string(), "e (2).txt".to_string()),
+            ]
+        );
+    }
+
+    /// #2353（PR#2355 レビュー P1）: 一括リネームの前向きの記録も、完了通知の実績（実宛先）で
+    /// 確定する。投入時のエントリは計画値で、プランの後に他プロセスが `b.txt` を作るとシェルは
+    /// `b (2).txt` を付ける——計画のまま積むと次の Undo が衝突相手の `b.txt` を改名する。実績に
+    /// 現れない項目は積まず、計画どおりの項目はそのまま。
+    #[test]
+    fn forward_batch_rename_completion_records_actual_destinations() {
+        use crate::application::batch_rename::RenamedEntry;
+        let entry = |old: &str, new: &str| RenamedEntry {
+            old_path: PathBuf::from(format!("C:\\d\\{old}")),
+            old_name: old.to_string(),
+            new_path: PathBuf::from(format!("C:\\d\\{new}")),
+            new_name: new.to_string(),
+        };
+        let pending = PendingBatchRename {
+            fs: local_fs(),
+            undo: BatchRenameUndo {
+                entries: vec![
+                    entry("a.txt", "b.txt"),
+                    entry("c.txt", "e.txt"),
+                    entry("f.txt", "g.txt"),
+                ],
+            },
+        };
+        let mut info = renamed_info(0, false);
+        info.items = vec![
+            (
+                PathBuf::from("C:\\d\\a.txt"),
+                PathBuf::from("C:\\d\\b (2).txt"),
+            ),
+            (PathBuf::from("C:\\d\\c.txt"), PathBuf::from("C:\\d\\e.txt")),
+        ];
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending
+            .insert(id, JobHistoryContext::ForwardBatchRename(pending));
+        assert!(s.apply_completion(id, false, Some(info), Vec::new()));
+        assert_eq!(
+            batch_entries(&s.undo_stack.last().expect("積まれる").record),
+            vec![
+                ("a.txt".to_string(), "b (2).txt".to_string()),
+                ("c.txt".to_string(), "e.txt".to_string()),
+            ]
+        );
+    }
+
+    /// #2353: 戻しが `a (2).txt` に着地したら、当てるタグの付け替えも積み直す付け替えも
+    /// `a (2).txt` へ向ける。記録どおり `a.txt` へ当てると、改名の後に利用者が作った `a.txt` に
+    /// タグが付き、自分のファイルからは外れる。
+    #[test]
+    fn undo_of_rename_that_collided_retargets_the_tag_changes() {
+        let key = |p: &str| {
+            crate::domain::virtual_path::VirtualPath::Physical(PathBuf::from(p)).to_canonical_url()
+        };
+        let moved = |from: &str, to: &str| TagKeyChange::Moved {
+            from: key(from),
+            to: key(to),
+            tags: Vec::new(),
+        };
+        let done = HistoryEntry {
+            record: rename_record(),
+            tag_changes: vec![moved("C:\\d\\a.txt", "C:\\d\\b.txt")],
+        };
+        let info = rename_info("C:\\d\\b.txt", "C:\\d\\a (2).txt");
+        let expected = vec![moved("C:\\d\\a (2).txt", "C:\\d\\b.txt")];
+        assert_eq!(history_tag_changes(&done, true, Some(&info)), expected);
+
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending.insert(id, JobHistoryContext::Undo(done));
+        assert!(s.apply_completion(id, true, Some(info), Vec::new()));
+        assert_eq!(
+            s.redo_stack.last().expect("Redo へ積まれる").tag_changes,
+            expected
+        );
+    }
+
+    /// #2353: 実績を運ばない FS（`None`）の Undo / Redo では記録を変えない。
+    #[test]
+    fn undo_and_redo_of_rename_keep_the_record_without_actual() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending
+            .insert(id, JobHistoryContext::Undo(history(rename_record())));
+        assert!(s.apply_completion(id, true, None, Vec::new()));
+        let rec = s.redo_stack.pop().expect("Redo へ積まれる").record;
+        assert_eq!(
+            rename_source(&rec),
+            (PathBuf::from("C:\\d\\a.txt"), "a.txt".to_string())
+        );
+        let id = JobId::from_raw(2);
+        s.pending.insert(id, JobHistoryContext::Redo(history(rec)));
+        assert!(s.apply_completion(id, true, None, Vec::new()));
+        assert_eq!(
+            rename_dest(&s.undo_stack.last().expect("Undo へ積まれる").record),
+            (PathBuf::from("C:\\d\\b.txt"), "b.txt".to_string())
+        );
     }
 
     #[test]

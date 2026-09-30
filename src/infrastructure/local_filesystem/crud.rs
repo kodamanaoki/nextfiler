@@ -286,6 +286,10 @@ pub fn rename_batch(
     };
 
     let mut renamed: Vec<usize> = Vec::new();
+    // 改名できた項目の実際の宛先（#2353）。シェルは `FOF_RENAMEONCOLLISION` で計画と違う
+    // 名前を付けうるので、シェル分は sink の捕捉から埋める。
+    let mut actual_paths: std::collections::HashMap<usize, PathBuf> =
+        std::collections::HashMap::new();
     // シェルへ届く前に失敗した項目: (items 内の添字, 理由)。残りは続ける。
     let mut failures: Vec<(usize, AppError)> = Vec::new();
     // シェルへ積む項目: (items 内の添字, 正規化した対象)。
@@ -303,12 +307,18 @@ pub fn rename_batch(
         if is_cancelled() {
             return RenameBatchOutcome {
                 renamed,
+                actual_paths,
                 error: Some(AppError::OperationCancelled),
             };
         }
         match rename_without_shell(&target, new_name) {
             Ok(()) => {
                 renamed.push(index);
+                // 自前経路は衝突を別名にしない（既存があれば失敗する）ので計画どおり。
+                actual_paths.insert(
+                    index,
+                    sibling(&items[index].0, std::ffi::OsStr::new(new_name)),
+                );
                 notify(renamed.len(), new_name);
             }
             Err(e) => failures.push((index, e)),
@@ -322,6 +332,7 @@ pub fn rename_batch(
     if shell_items.is_empty() {
         return RenameBatchOutcome {
             renamed,
+            actual_paths,
             error: first_failure(failures),
         };
     }
@@ -335,6 +346,7 @@ pub fn rename_batch(
             Err(e) => {
                 return RenameBatchOutcome {
                     renamed,
+                    actual_paths,
                     error: Some(AppError::Io(e.into())),
                 };
             }
@@ -352,6 +364,7 @@ pub fn rename_batch(
         {
             return RenameBatchOutcome {
                 renamed,
+                actual_paths,
                 error: Some(AppError::Io(e.into())),
             };
         }
@@ -445,7 +458,55 @@ pub fn rename_batch(
     } else {
         None
     };
-    RenameBatchOutcome { renamed, error }
+    // 改名できた（`Transferred`）項目だけ実際の名前を引く。捕捉が無ければ計画どおりとみなす。
+    for (q, name) in rename_batch_actual_names(&queued_keys, &captured.borrow(), match_key) {
+        if done.contains(&q) {
+            let index = queued[q].0;
+            actual_paths.insert(index, sibling(&items[index].0, &name));
+        }
+    }
+    RenameBatchOutcome {
+        renamed,
+        actual_paths,
+        error,
+    }
+}
+
+/// `target` と同じ親の下の `name`。親の無いパス（ルート）は `name` だけにする。
+///
+/// 親は**呼び出し側が渡したパス**から取る——シェルが返すのは長形パスで、8.3 短縮名で渡された
+/// 入力の親と文字列が一致しない。宛先を呼び出し側の形で答えないと、呼び出し側の突き合わせ
+/// （Undo 記録・タグ追従）が外れる。
+fn sibling(target: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    match target.parent() {
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
+/// sink が捕捉した `(src, 新しい項目)` から、改名された項目の**実際の名前**を引く（#2353）。
+/// COM に触れない純粋関数。
+///
+/// 戻り値は `(queued 内の添字, 実際のファイル名)`。捕捉に現れない項目・新しい項目のパスが
+/// 空の捕捉（名前を持たない）は返さない——呼び出し側は計画どおりとみなす。同じ項目の捕捉が
+/// 複数あれば最後のものを使う（顛末の畳み方と揃える）。
+fn rename_batch_actual_names(
+    queued_keys: &[Vec<u16>],
+    captured: &[(PathBuf, PathBuf)],
+    key: impl Fn(&Path) -> Vec<u16>,
+) -> Vec<(usize, std::ffi::OsString)> {
+    let mut by_key: std::collections::HashMap<Vec<u16>, std::ffi::OsString> =
+        std::collections::HashMap::new();
+    for (src, dest) in captured {
+        if let Some(name) = dest.file_name() {
+            by_key.insert(key(src), name.to_os_string());
+        }
+    }
+    queued_keys
+        .iter()
+        .enumerate()
+        .filter_map(|(q, k)| by_key.get(k).map(|name| (q, name.clone())))
+        .collect()
 }
 
 /// sink が捕捉した顛末から、一括リネームの結果を導く（#2346）。COM に触れない純粋関数。
@@ -522,6 +583,9 @@ pub(crate) fn in_use_error(code: Option<u32>, path: &Path) -> Option<AppError> {
 
 /// シェルで指せない名前の項目を `MoveFileExW` で改名する（#1706）。
 ///
+/// **昇格しない改名の実体でもある**（`LocalFileSystem::rename_without_elevation`。#2347）。
+/// シェルを通らないので、管理者の権限が要る場所でも確認と UAC を出さず、アクセス拒否で返る。
+///
 /// # 上書きしない
 ///
 /// `MOVEFILE_REPLACE_EXISTING` は**付けない**。付けると同名の既存項目をごみ箱にも残さず消す
@@ -531,21 +595,27 @@ pub(crate) fn in_use_error(code: Option<u32>, path: &Path) -> Option<AppError> {
 ///
 /// # `SHChangeNotify` は投げない
 ///
-/// 投げる相手はパス文字列で、シェルはその文字列を解析できない（この関数へ来ている時点で
-/// 解析できないと分かっている）。アプリ自身の一覧は `ReadDirectoryChangesW` 由来の監視
-/// （#536）で追随するので、通知が無くても表示は更新される。
-fn rename_without_shell(target: &Path, new_name: &str) -> Result<(), AppError> {
+/// 異常名の経路では、投げる相手のパス文字列をシェルが解析できない（この関数へ来ている時点で
+/// 解析できないと分かっている）。昇格しない改名の経路でも投げない——アプリ自身の一覧は
+/// `ReadDirectoryChangesW` 由来の監視（#536）で追随するので、通知が無くても表示は更新される。
+pub(crate) fn rename_without_shell(target: &Path, new_name: &str) -> Result<(), AppError> {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
 
+    // 昇格しない改名の経路（#2347）は、宛先ダイアログに打たれた未正規化の `dest_dir`
+    // （`C:\dst\..\dst` / ドライブ相対の `C:`）から組んだパスで来る。verbatim 形では `.` / `..`
+    // が解決されないので、先に正規化する（異常名の経路は正規化済みで、ここは冪等）。
+    let target = &crate::domain::virtual_path::normalize_path_buf(target);
     let parent = target
         .parent()
         .ok_or_else(|| AppError::InvalidPath("Invalid path: no parent".to_string().into()))?;
     let dest = parent.join(new_name);
 
     // 変換は**両側**に要る。宛先が通常の名前でも、親が異常名なら通常形式では届かない。
-    let from = win32_path::exact_wide(target);
-    let to = win32_path::exact_wide(&dest);
+    // exact 形は異常名を含むときだけ（`existing_item_wide`）——通常のパスまで exact にすると
+    // `C:\foo.\bar` のような通常名前空間なら解決できる打鍵を取り逃がす（#1198）。
+    let from = win32_path::existing_item_wide(target);
+    let to = win32_path::existing_item_wide(&dest);
 
     unsafe {
         MoveFileExW(
@@ -1496,10 +1566,60 @@ mod tests {
             eprintln!("短縮名が作られないボリューム: {short:?}");
             return;
         }
-        let out = rename_batch(&[(short, "a2.txt".to_string())], None, None, None);
+        let out = rename_batch(&[(short.clone(), "a2.txt".to_string())], None, None, None);
         assert!(out.error.is_none(), "error: {:?}", out.error);
         assert_eq!(out.renamed, vec![0]);
         assert!(dir.join("a2.txt").exists());
+        // 実際の宛先は呼び出し側の形（短縮名の親）で答える（#2353）。シェルの長形で答えると、
+        // 呼び出し側の突き合わせ（Undo 記録・タグ追従）が外れる。
+        assert_eq!(
+            out.actual_paths.get(&0),
+            Some(&short.parent().unwrap().join("a2.txt"))
+        );
+    }
+
+    /// 既存の名前へ改名すると、シェルは `FOF_RENAMEONCOLLISION` で別名を付ける。その名前を
+    /// 実際の宛先として返す（#2353）。計画上の `b.txt` を返すと、Undo が**衝突した他人の
+    /// ファイル**を改名する（実測: `a.txt`=OTHER・`b (2).txt`=MINE が残った）。
+    #[test]
+    fn rename_batch_reports_the_collision_renamed_destination() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let a = tmp.path().join("a.txt");
+        let b = tmp.path().join("b.txt");
+        std::fs::write(&a, b"MINE").unwrap();
+        std::fs::write(&b, b"OTHER").unwrap();
+
+        let out = rename_batch(&[(a.clone(), "b.txt".to_string())], None, None, None);
+
+        assert!(out.error.is_none(), "error: {:?}", out.error);
+        assert_eq!(out.renamed, vec![0]);
+        let actual = out.actual_paths.get(&0).expect("実際の宛先が要る");
+        assert_ne!(actual, &b, "計画上の名前は他人のファイル");
+        assert_eq!(actual.parent(), Some(tmp.path()));
+        assert_eq!(std::fs::read(actual).unwrap(), b"MINE");
+        assert_eq!(std::fs::read(&b).unwrap(), b"OTHER");
+    }
+
+    /// 捕捉から実際の名前を引く: 大文字小文字の違いを越えて照合し、同じ項目の捕捉は最後を採り、
+    /// 捕捉の無い項目・宛先の名前が無い捕捉は返さない（呼び出し側は計画どおりとみなす）。
+    #[test]
+    fn rename_batch_actual_names_takes_the_last_capture_per_item() {
+        let queued = keys(&[
+            PathBuf::from(r"C:\d\a.txt"),
+            PathBuf::from(r"C:\d\b.txt"),
+            PathBuf::from(r"C:\d\c.txt"),
+        ]);
+        let captured = vec![
+            (PathBuf::from(r"C:\D\A.TXT"), PathBuf::from(r"C:\d\x.txt")),
+            (
+                PathBuf::from(r"C:\d\a.txt"),
+                PathBuf::from(r"C:\d\x (2).txt"),
+            ),
+            (PathBuf::from(r"C:\d\b.txt"), PathBuf::new()),
+        ];
+        let got = rename_batch_actual_names(&queued, &captured, lower_key);
+        assert_eq!(got, vec![(0, std::ffi::OsString::from("x (2).txt"))]);
     }
 
     #[test]

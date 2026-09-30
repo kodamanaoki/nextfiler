@@ -370,7 +370,9 @@ pub struct TransferUndoInfo {
 
 pub trait FileOperationNotifier: Send + Sync {
     fn notify_progress(&self, job_id: JobId, info: crate::domain::file_system::ProgressInfo);
-    /// `transfer_undo` は copy/move ジョブのみ `Some`。それ以外の操作は `None`。
+    /// `transfer_undo` は実績を運ぶジョブ（copy/move・削除・作成・複製・リンク・一括変更・リネーム
+    /// など、ジョブが `ctx.transfer_undo` を埋めたもの）だけ `Some`。それ以外は `None`。単独
+    /// リネームは FS が実際の宛先を知っているときだけ `Some`（#2353）。
     fn notify_complete(
         &self,
         job_id: JobId,

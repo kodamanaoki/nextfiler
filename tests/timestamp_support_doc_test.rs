@@ -85,7 +85,8 @@ const DELEGATING: [&str; 2] = ["ConnectionFileSystem", "RestCloudFileSystem"];
 /// **黙って捨てずここへ書かせる**のは、新しい FS が足されたときに
 /// [`every_declaring_impl_is_accounted_for`] を落とすため。作り物なら 1 行足せば済み、
 /// 実 FS なら文書と表の更新を迫られる。
-const TEST_DOUBLES: [&str; 10] = [
+const TEST_DOUBLES: [&str; 11] = [
+    "ActualDestFs",
     "GdMockFs",
     "LateFinalizingFs",
     "MockConnectionProvider",

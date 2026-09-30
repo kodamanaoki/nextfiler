@@ -110,7 +110,7 @@ pub fn intercept_pass_through_key(
 /// **転送先に処理が無く、未割当のあいだ横取りしても何も起きないだけ**だったので #1576 で外した
 /// （`End` が #1525 で素通しへ戻ったのと同じ形）。素通し先にも既定は無い——
 /// `ItemListView` の `input::handle_keydown` は `Home` / `Space` / ナビゲーションキーしか見ず、
-/// ツリー（Win32 TreeView）にもこの 2 キーの既定は無い。唯一変わるのはグループ表示で見出しに
+/// ツリー（同じ `ItemListView` の Tree モード。`input::handle_tree_keydown`）にもこの 2 キーの既定は無い。唯一変わるのはグループ表示で見出しに
 /// フォーカスがあるときで、`group_focus` が「無関係なキー」として見出しフォーカスを外す
 /// （`F6` など他の未割当キーと同じ扱いになる）。これで本関数の横取りは束縛テーブルから
 /// 導出され、既定表を増減すれば自動で追随する——`binding` の `free_keys` テスト
@@ -120,7 +120,7 @@ pub fn intercept_pass_through_key(
 /// `Shift` 束縛は [`binding::intercept_shift_in_view`]、`Ctrl` 束縛は
 /// [`binding::intercept_ctrl_in_view`] という別レーンで、**その修飾を押しているときにだけ**引く
 /// （#1574 / #1494）。押下している修飾で引くレーンを分けるのが要点で、混ぜると単独押下
-/// （`Insert` / `PageUp` のコントロール既定・ツリーの先頭文字ジャンプ）まで奪ってしまう。逆に
+/// （コントロール既定や、単押し側に書いた別の割当）まで奪ってしまう。逆に
 /// レーンごと無いと、その修飾専用の割当がそのキーに他の束縛が無い限り届かない。`Alt` 束縛は
 /// `WM_SYSKEYDOWN` で届くのでここではなく
 /// [`KeyEventFilter`](crate::presentation::key_event_filter) が

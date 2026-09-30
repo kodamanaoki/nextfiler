@@ -122,6 +122,60 @@ pub(super) fn flatten_separator(state: &WindowState) -> char {
 pub struct FileOperationController;
 
 impl FileOperationController {
+    /// 単独リネームの完了時、カーソルの追従先（`select_after_op`）を**実際の宛先の名前**へ
+    /// 差し替える（#2353）。
+    ///
+    /// 投入時に積むのは利用者が打った名前（計画）だが、ローカルは衝突回避でシェルが `b (2).txt`
+    /// のような別名を付けることがある。計画の名前のままだと再列挙後のカーソルが、衝突した
+    /// **他人のファイル**（`b.txt`）へ乗る。実宛先は完了通知の実績（`transfer_undo`）でしか
+    /// 分からず、再列挙（`refresh_ui_after_op`）はこの後に走るので、その前に差し替える。
+    ///
+    /// 対象は「計画の名前を追従先に持ち、いま計画の親フォルダーを見ている」アクティブタブ
+    /// だけ（別フォルダーへ移ったタブや別の追従先を持つタブには触れない）。
+    fn retarget_rename_cursor(
+        state: &mut WindowState,
+        job_id: crate::application::job_manager::JobId,
+        transfer_undo: Option<&crate::application::job_manager::TransferUndoInfo>,
+    ) {
+        use crate::presentation::windows::window_state::undo_controller::{
+            JobHistoryContext, OperationRecord,
+        };
+        let Some(JobHistoryContext::Forward(OperationRecord::Rename {
+            new_name: planned,
+            new_path: planned_path,
+            ..
+        })) = state.ui.undo.pending.get(&job_id)
+        else {
+            return;
+        };
+        let Some(actual) = transfer_undo
+            .and_then(|i| i.items.first())
+            .and_then(|(_, new)| new.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+        else {
+            return;
+        };
+        if actual == *planned {
+            return;
+        }
+        let planned = planned.clone();
+        let Some(parent) = planned_path.parent().map(|p| p.to_path_buf()) else {
+            return;
+        };
+        for pane in &mut state.ui.pane_manager.panes {
+            let tab = pane.active_tab_mut();
+            // 現在地は計画の親そのものか、その祖先（平坦化表示は祖先から配下の項目を並べる。
+            // self-review low）。空の現在地（疑似ルート）は何の祖先とも見なさない。
+            let here = tab.navigator.get_current_path().to_fs_path();
+            if tab.select_after_op.as_deref() == Some(planned.as_str())
+                && !here.as_os_str().is_empty()
+                && parent.starts_with(&here)
+            {
+                tab.select_after_op = Some(actual.clone());
+            }
+        }
+    }
+
     pub fn handle_file_op_complete(
         state: &mut WindowState,
         window: HWND,
@@ -266,6 +320,10 @@ impl FileOperationController {
                 temp_dir.display()
             );
         }
+
+        // 単独リネームの実宛先へカーソルの追従先を差し替える（#2353）。再列挙はこの後なので
+        // 間に合う。Undo 文脈（pending）を読むので、それを消費する履歴の解決より前に置く。
+        Self::retarget_rename_cursor(state, job_id, transfer_undo.as_ref());
 
         // Undo 履歴の解決（#541, #560）。前向き/Undo/Redo のスタック移動に加え、copy/move は
         // `transfer_undo`（実際に作られた宛先）から可逆なら Copy/Move レコードを、不可逆なら
@@ -5888,5 +5946,101 @@ mod tests {
             0,
             "registry に記述子が無ければ 0"
         );
+    }
+
+    /// #2353: 単独リネームが衝突回避で別名（`b (2).txt`）になったとき、カーソルの追従先を実名へ
+    /// 差し替える。計画の名前のままだと、再列挙後のカーソルが衝突した他人の `b.txt` へ乗る。
+    /// 差し替えるのは「計画の名前を追従先に持ち、計画の親フォルダーを見ている」タブだけ。
+    #[test]
+    fn rename_cursor_follows_the_actual_destination() {
+        use crate::application::job_manager::{JobId, TransferUndoInfo};
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::presentation::windows::window_state::undo_controller::{
+            JobHistoryContext, OperationRecord,
+        };
+
+        let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let record = || {
+            JobHistoryContext::Forward(OperationRecord::Rename {
+                fs: fs.clone(),
+                old_path: PathBuf::from("C:\\d\\a.txt"),
+                old_name: "a.txt".to_string(),
+                new_path: PathBuf::from("C:\\d\\b.txt"),
+                new_name: "b.txt".to_string(),
+            })
+        };
+        let info = |new: &str| TransferUndoInfo {
+            items: vec![(PathBuf::from("C:\\d\\a.txt"), PathBuf::from(new))],
+            clean: true,
+            overwrote: false,
+            move_source_retained: false,
+            changed_any: false,
+            deleted_paths: Vec::new(),
+            deleted_src_fs: Vec::new(),
+            acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
+            item_src_fs: Vec::new(),
+        };
+        let id = JobId::from_raw(1);
+        let setup = |after: &str, dir: &str| {
+            let mut state = create_test_state();
+            state.ui.undo.pending.insert(id, record());
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.navigator
+                .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(dir)));
+            tab.select_after_op = Some(after.to_string());
+            state
+        };
+        let after = |state: &WindowState| {
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .select_after_op
+                .clone()
+        };
+
+        // 実名が計画と違う: 差し替わる。
+        let mut state = setup("b.txt", "C:\\d");
+        FileOperationController::retarget_rename_cursor(
+            &mut state,
+            id,
+            Some(&info("C:\\d\\b (2).txt")),
+        );
+        assert_eq!(after(&state).as_deref(), Some("b (2).txt"));
+
+        // 祖先を見ているタブ（平坦化表示で配下の項目を改名した）も差し替わる。
+        let mut state = setup("b.txt", "C:\\");
+        FileOperationController::retarget_rename_cursor(
+            &mut state,
+            id,
+            Some(&info("C:\\d\\b (2).txt")),
+        );
+        assert_eq!(after(&state).as_deref(), Some("b (2).txt"));
+
+        // 実名が計画どおり / 実績なし: そのまま。
+        let mut state = setup("b.txt", "C:\\d");
+        FileOperationController::retarget_rename_cursor(
+            &mut state,
+            id,
+            Some(&info("C:\\d\\b.txt")),
+        );
+        assert_eq!(after(&state).as_deref(), Some("b.txt"));
+        FileOperationController::retarget_rename_cursor(&mut state, id, None);
+        assert_eq!(after(&state).as_deref(), Some("b.txt"));
+
+        // 別フォルダーへ移ったタブ / 別の追従先を持つタブには触れない。
+        let mut state = setup("b.txt", "C:\\elsewhere");
+        FileOperationController::retarget_rename_cursor(
+            &mut state,
+            id,
+            Some(&info("C:\\d\\b (2).txt")),
+        );
+        assert_eq!(after(&state).as_deref(), Some("b.txt"));
+        let mut state = setup("z.txt", "C:\\d");
+        FileOperationController::retarget_rename_cursor(
+            &mut state,
+            id,
+            Some(&info("C:\\d\\b (2).txt")),
+        );
+        assert_eq!(after(&state).as_deref(), Some("z.txt"));
     }
 }

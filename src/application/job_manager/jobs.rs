@@ -867,6 +867,19 @@ enum LinkPlacement {
 ///
 /// 戻し（2・3 の巻き戻し）が失敗した場合はログに残してエラーを返す。既存は一時名で残るので
 /// 失われはしない。
+///
+/// # 退避と戻しは昇格させない（#2347）
+///
+/// 改名は [`rename_without_elevation`] で行う。リンクの作成は直接 API で昇格できない
+/// （`docs/dev/specs/operations/elevation.md` §6）ので、シェル経由の改名で退避すると、管理者の
+/// 権限が要る場所では「確認と UAC（退避）→ 作成がアクセス拒否 → 確認と UAC（戻し）」となり、
+/// 利用者が 2 回承認しても何も起きない（戻しを拒めば既存が一時名のまま残る）。昇格しない
+/// 改名なら退避の時点でアクセス拒否になり、既存に触れずに止まる。
+///
+/// 代償: 保護されていない場所でも、既存を他のプロセスが開いていて改名できないときはシェルの
+/// 再試行 UI を出さずに失敗する（使用中なら保持者を名指しする。#1348）。
+///
+/// [`rename_without_elevation`]: crate::domain::file_system::WritableFileSystem::rename_without_elevation
 #[allow(clippy::too_many_arguments)]
 fn replace_existing_with_link(
     w: &dyn crate::domain::file_system::WritableFileSystem,
@@ -881,10 +894,10 @@ fn replace_existing_with_link(
     let backup_name = resolve_unique_name(&format!("{dest_name}.replaced"), |n| {
         name_exists(dest_fs, dest_dir, n)
     });
-    w.rename(existing, &backup_name, None)?;
+    w.rename_without_elevation(existing, &backup_name)?;
     let backup = crate::domain::fs_boundary_path::join_child(dest_dir, &backup_name);
     let restore = |why: &str| {
-        if let Err(e) = w.rename(&backup, dest_name, None) {
+        if let Err(e) = w.rename_without_elevation(&backup, dest_name) {
             log::error!(
                 "リンク作成の置き換えを巻き戻せない（{why}）: {} を {} へ戻せず: {e}",
                 backup.display(),
@@ -1113,11 +1126,40 @@ impl FileJob for RenameJob {
         file_op::RENAME
     }
 
-    fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
-        self.fs
-            .as_writable()
-            .map(|w| w.rename(&self.target, &self.new_name, self.hwnd))
-            .unwrap_or_else(|| Err(unsupported_write_err()))
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let Some(w) = self.fs.as_writable() else {
+            return Err(unsupported_write_err());
+        };
+        // 1 件の `rename_batch` として走らせ、FS が実際の宛先を知っていれば受け取る（#2353）。
+        // ローカルは衝突回避でシェルが `b (2).txt` を付けることがあり、計画上の名前で Undo すると
+        // 衝突した他人のファイルを改名してしまう。既定実装は `rename` を呼ぶだけで挙動は同じ。
+        let outcome = w.rename_batch(
+            &[(self.target.clone(), self.new_name.clone())],
+            self.hwnd,
+            None,
+            None,
+        );
+        // FS が実宛先を知らなければ載せない（計画上のパスをここで作らない。UI 側が計画値を使う）。
+        if outcome.renamed.contains(&0)
+            && let Some(actual) = outcome.actual_paths.get(&0)
+        {
+            *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+                items: vec![(self.target.clone(), actual.clone())],
+                clean: outcome.error.is_none(),
+                overwrote: false,
+                move_source_retained: false,
+                changed_any: false,
+                deleted_paths: Vec::new(),
+                deleted_src_fs: Vec::new(),
+                acl_snapshots: Vec::new(),
+                descended_placements: std::collections::HashMap::new(),
+                item_src_fs: Vec::new(),
+            });
+        }
+        match outcome.error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -4904,5 +4946,91 @@ impl FileJob for ContentCompareJob {
 
         *self.collected.lock().unwrap_or_else(|e| e.into_inner()) = result;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rename_job_tests {
+    use super::*;
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    /// #2353: 既存の `b.txt` へ改名すると、シェルは衝突回避で `b (2).txt` を付ける。`RenameJob` が
+    /// その実宛先を `transfer_undo` へ載せ、それで Undo すれば自分のファイルが `a.txt` に戻る。
+    /// 計画上の `b.txt` で戻すと、衝突した他人のファイル（OTHER）が `a.txt` になる。
+    #[test]
+    fn rename_job_undo_restores_own_file_not_the_colliding_one() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let a = tmp.path().join("a.txt");
+        let b = tmp.path().join("b.txt");
+        std::fs::write(&a, b"MINE").unwrap();
+        std::fs::write(&b, b"OTHER").unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+
+        let token = AtomicBool::new(false);
+        let progress = |_: ProgressInfo| {};
+        let ui = crate::domain::job_ui::NoopJobUiDelegate;
+        let ctx = JobContext {
+            job_id: super::super::JobId::from_raw(0),
+            progress: &progress,
+            cancellation_token: &token,
+            ui: &ui,
+            archive_password: None,
+            transfer_undo: std::cell::RefCell::new(None),
+            transfer_report: std::cell::RefCell::new(None),
+        };
+        RenameJob {
+            target: a.clone(),
+            new_name: "b.txt".to_string(),
+            fs: fs.clone(),
+            hwnd: None,
+        }
+        .execute(&ctx)
+        .expect("rename");
+
+        let info = ctx.transfer_undo.borrow_mut().take().expect("実宛先が載る");
+        assert!(info.clean);
+        let (old, actual) = info.items[0].clone();
+        assert_eq!(old, a);
+        assert_ne!(actual, b, "計画上の名前は他人のファイル");
+        assert_eq!(std::fs::read(&actual).unwrap(), b"MINE");
+        assert_eq!(std::fs::read(&b).unwrap(), b"OTHER");
+
+        // 実宛先で Undo 相当（`new_path` を旧名へ戻す）。
+        fs.as_writable()
+            .unwrap()
+            .rename(&actual, "a.txt", None)
+            .expect("undo");
+        assert_eq!(std::fs::read(&a).unwrap(), b"MINE");
+        assert_eq!(std::fs::read(&b).unwrap(), b"OTHER");
+    }
+
+    /// #2353: 実宛先を報告しない FS（既定の逐次実装）では `transfer_undo` を載せない。ここで計画上の
+    /// パスを組んで載せると、ID ベースの FS で投入側の組み方（`submit_single_rename`）を上書きし、
+    /// Undo 記録が別の `new_path` になる。
+    #[test]
+    fn rename_job_carries_nothing_when_the_fs_does_not_report_the_destination() {
+        let fs: Arc<dyn FileSystem> = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]));
+        let token = AtomicBool::new(false);
+        let progress = |_: ProgressInfo| {};
+        let ui = crate::domain::job_ui::NoopJobUiDelegate;
+        let ctx = JobContext {
+            job_id: super::super::JobId::from_raw(0),
+            progress: &progress,
+            cancellation_token: &token,
+            ui: &ui,
+            archive_password: None,
+            transfer_undo: std::cell::RefCell::new(None),
+            transfer_report: std::cell::RefCell::new(None),
+        };
+        RenameJob {
+            target: PathBuf::from("C:\\d\\a.txt"),
+            new_name: "b.txt".to_string(),
+            fs,
+            hwnd: None,
+        }
+        .execute(&ctx)
+        .expect("rename");
+        assert!(ctx.transfer_undo.borrow().is_none());
     }
 }

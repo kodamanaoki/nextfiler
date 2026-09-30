@@ -2229,6 +2229,16 @@ pub enum EmptyDirRemoval {
 pub struct RenameBatchOutcome {
     /// 実際に改名できた項目の添字（`items` 内。昇順）。
     pub renamed: Vec<usize>,
+    /// 改名できた項目のうち、**FS が実際の宛先を知っている**ものの宛先（添字 → パス。#2353）。
+    ///
+    /// 計画上の名前（親 + 新しい名前）と違うことがある——ローカルのシェル経路は
+    /// `FOF_RENAMEONCOLLISION` で、既存の `b.txt` へ改名すると `b (2).txt` を作る。Undo が
+    /// 計画上の `b.txt` を戻すと、**衝突した他人のファイル**を改名してしまう（実測）。
+    ///
+    /// 載っていない項目は「計画どおり」とみなす。実宛先を報告できない FS（既定の逐次実装）で
+    /// 計画上のパスを埋めないのは、ID ベースの FS では計画上のパスの組み方が呼び出し側ごとに
+    /// 違い、ここで決め打ちすると呼び出し側の組み方を上書きしてしまうため。
+    pub actual_paths: std::collections::HashMap<usize, PathBuf>,
     /// 最初の失敗またはキャンセル。全件成功なら `None`。
     pub error: Option<AppError>,
 }
@@ -2251,6 +2261,7 @@ pub fn rename_batch_sequentially<F: WritableFileSystem + ?Sized>(
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             return RenameBatchOutcome {
                 renamed,
+                actual_paths: Default::default(),
                 error: Some(AppError::OperationCancelled),
             };
         }
@@ -2271,6 +2282,7 @@ pub fn rename_batch_sequentially<F: WritableFileSystem + ?Sized>(
             Err(err) => {
                 return RenameBatchOutcome {
                     renamed,
+                    actual_paths: Default::default(),
                     error: Some(err),
                 };
             }
@@ -2278,6 +2290,7 @@ pub fn rename_batch_sequentially<F: WritableFileSystem + ?Sized>(
     }
     RenameBatchOutcome {
         renamed,
+        actual_paths: Default::default(),
         error: None,
     }
 }
@@ -2390,6 +2403,20 @@ pub trait WritableFileSystem: Send + Sync {
 
     /// Rename an item
     fn rename(&self, target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError>;
+
+    /// 管理者の権限の確認・UAC を**出さずに**改名する（#2347）。権限が足りなければ昇格を
+    /// 提案せずアクセス拒否で失敗する。
+    ///
+    /// 用途は「後続の書き込みが昇格できない」と分かっている手順の前段——リンクで置き換える
+    /// ときの退避（`job_manager::jobs::replace_existing_with_link`）。リンクの作成は直接 API で
+    /// 昇格できないので、退避だけ昇格させると利用者が承認しても作成で止まり、巻き戻しでもう一度
+    /// 承認を求めることになる。
+    ///
+    /// 既定は [`rename`](Self::rename)（owner なし）。昇格の UI を出すのはシェル経由で改名する
+    /// ローカル FS だけで、そこだけが override する。
+    fn rename_without_elevation(&self, target: &Path, new_name: &str) -> Result<(), AppError> {
+        self.rename(target, new_name, None)
+    }
 
     /// 複数項目を改名する（一括リネーム。#2346）。`items` は `(対象, 新しい名前)`。
     ///

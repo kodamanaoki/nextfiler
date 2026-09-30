@@ -237,6 +237,9 @@ pub enum CallLog {
     CreateDir(PathBuf, String),
     CreateFile(PathBuf, String),
     Rename(PathBuf, String),
+    /// `WritableFileSystem::rename_without_elevation`（#2347）。[`Rename`](Self::Rename) と分けて
+    /// 記録するのは、昇格の UI を出しうる改名を使っていないことをテストで言うため。
+    RenameWithoutElevation(PathBuf, String),
     DeleteItems(Vec<PathBuf>),
     /// ごみ箱を経由しない恒久削除（#862）。
     DeleteItemsPermanently(Vec<PathBuf>),
@@ -1305,6 +1308,25 @@ impl WritableFileSystem for MockFileSystem {
         Ok(())
     }
 
+    fn rename_without_elevation(&self, path: &Path, new_name: &str) -> Result<(), AppError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(CallLog::RenameWithoutElevation(
+                path.to_path_buf(),
+                new_name.to_string(),
+            ));
+
+        if let Some(err) = self.errors.lock().unwrap().get(path) {
+            return Err(AppError::Unknown(err.clone().into()));
+        }
+
+        if *self.should_fail.lock().unwrap() {
+            return Err(AppError::Unknown("Mock error: rename".to_string().into()));
+        }
+        Ok(())
+    }
+
     fn rename_batch(
         &self,
         items: &[(PathBuf, String)],
@@ -1317,6 +1339,7 @@ impl WritableFileSystem for MockFileSystem {
             self.rename_owners.lock().unwrap().push(owner);
             return RenameBatchOutcome {
                 renamed,
+                actual_paths: Default::default(),
                 error: Some(AppError::Unknown(message.into())),
             };
         }
