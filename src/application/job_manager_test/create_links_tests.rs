@@ -795,3 +795,92 @@ fn an_overwrite_on_the_real_local_fs_replaces_the_file_with_a_hard_link() {
         "宛先には置き換えた 1 件だけ"
     );
 }
+
+/// 宛先に `..` を含む打鍵（`dst\..\dst`）でも置き換えが通ること（#2347 セルフレビュー M1）。
+///
+/// 宛先ダイアログの文字列は正規化されずに `dest_dir` になる。退避の改名（`MoveFileExW`）へ
+/// verbatim 形のまま渡すと `..` が解決されず、シェル経由だった以前は通った置き換えが失敗する。
+#[test]
+fn an_overwrite_into_a_dest_dir_with_dot_dot_replaces_the_file() {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let src_dir = dir.path().join("src");
+    let dst_dir = dir.path().join("dst");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::write(src_dir.join("a.txt"), b"source").unwrap();
+    std::fs::write(dst_dir.join("a.txt"), b"existing").unwrap();
+
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let items =
+        TransferSource::all_from(vec![src_dir.join("a.txt")], vec!["a.txt".to_string()], &fs);
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    mgr.request_create_links(
+        items,
+        dst_dir.join("..").join("dst"),
+        fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let completions = notifier.completions.lock().unwrap();
+    assert!(
+        matches!(completions.last(), Some((_, Ok(())))),
+        "置き換えが成功すること: {completions:?}"
+    );
+    assert_eq!(std::fs::read(dst_dir.join("a.txt")).unwrap(), b"source");
+    assert!(!dst_dir.join("a.txt.replaced").exists());
+}
+
+/// 本物のローカル FS で**戻し**が通ること（#2347 セルフレビュー low）。
+///
+/// 中身のあるフォルダーをジャンクションで置き換えようとすると、退避（`MoveFileExW`）→
+/// ジャンクション作成 → 退避の `remove_empty_dir` が空でないので失敗 → 作ったジャンクションを
+/// 消して退避を元の名前へ戻す（`MoveFileExW`）。フォルダーは元の名前・元の中身で残る。
+#[test]
+fn a_failed_replacement_on_the_real_local_fs_restores_the_folder() {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let src_dir = dir.path().join("src");
+    let dst_dir = dir.path().join("dst");
+    std::fs::create_dir_all(src_dir.join("d")).unwrap();
+    std::fs::create_dir_all(dst_dir.join("d")).unwrap();
+    std::fs::write(dst_dir.join("d").join("child.txt"), b"child").unwrap();
+
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let items = TransferSource::all_from(vec![src_dir.join("d")], vec!["d".to_string()], &fs);
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    mgr.request_create_links(
+        items,
+        dst_dir.clone(),
+        fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let completions = notifier.completions.lock().unwrap();
+    assert!(
+        matches!(completions.last(), Some((_, Err(_)))),
+        "中身のあるフォルダーは置き換えずに失敗すること: {completions:?}"
+    );
+    let meta = std::fs::symlink_metadata(dst_dir.join("d")).expect("元の名前で残ること");
+    assert!(
+        meta.is_dir() && !meta.file_type().is_symlink(),
+        "残っているのは実フォルダー（ジャンクションではない）"
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.join("d").join("child.txt")).unwrap(),
+        b"child"
+    );
+    let names: Vec<String> = std::fs::read_dir(&dst_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["d".to_string()], "退避名は残らない");
+}
