@@ -1603,7 +1603,10 @@ mod tests {
         ]);
         let captured = vec![
             (PathBuf::from(r"C:\D\A.TXT"), PathBuf::from(r"C:\d\x.txt")),
-            (PathBuf::from(r"C:\d\a.txt"), PathBuf::from(r"C:\d\x (2).txt")),
+            (
+                PathBuf::from(r"C:\d\a.txt"),
+                PathBuf::from(r"C:\d\x (2).txt"),
+            ),
             (PathBuf::from(r"C:\d\b.txt"), PathBuf::new()),
         ];
         let got = rename_batch_actual_names(&queued, &captured, lower_key);

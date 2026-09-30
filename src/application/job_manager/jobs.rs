@@ -1113,11 +1113,40 @@ impl FileJob for RenameJob {
         file_op::RENAME
     }
 
-    fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
-        self.fs
-            .as_writable()
-            .map(|w| w.rename(&self.target, &self.new_name, self.hwnd))
-            .unwrap_or_else(|| Err(unsupported_write_err()))
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let Some(w) = self.fs.as_writable() else {
+            return Err(unsupported_write_err());
+        };
+        // 1 件の `rename_batch` として走らせ、FS が実際の宛先を知っていれば受け取る（#2353）。
+        // ローカルは衝突回避でシェルが `b (2).txt` を付けることがあり、計画上の名前で Undo すると
+        // 衝突した他人のファイルを改名してしまう。既定実装は `rename` を呼ぶだけで挙動は同じ。
+        let outcome = w.rename_batch(
+            &[(self.target.clone(), self.new_name.clone())],
+            self.hwnd,
+            None,
+            None,
+        );
+        // FS が実宛先を知らなければ載せない（計画上のパスをここで作らない。UI 側が計画値を使う）。
+        if outcome.renamed.contains(&0)
+            && let Some(actual) = outcome.actual_paths.get(&0)
+        {
+            *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+                items: vec![(self.target.clone(), actual.clone())],
+                clean: outcome.error.is_none(),
+                overwrote: false,
+                move_source_retained: false,
+                changed_any: false,
+                deleted_paths: Vec::new(),
+                deleted_src_fs: Vec::new(),
+                acl_snapshots: Vec::new(),
+                descended_placements: std::collections::HashMap::new(),
+                item_src_fs: Vec::new(),
+            });
+        }
+        match outcome.error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -4904,5 +4933,62 @@ impl FileJob for ContentCompareJob {
 
         *self.collected.lock().unwrap_or_else(|e| e.into_inner()) = result;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rename_job_tests {
+    use super::*;
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    /// #2353: 既存の `b.txt` へ改名すると、シェルは衝突回避で `b (2).txt` を付ける。`RenameJob` が
+    /// その実宛先を `transfer_undo` へ載せ、それで Undo すれば自分のファイルが `a.txt` に戻る。
+    /// 計画上の `b.txt` で戻すと、衝突した他人のファイル（OTHER）が `a.txt` になる。
+    #[test]
+    fn rename_job_undo_restores_own_file_not_the_colliding_one() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let a = tmp.path().join("a.txt");
+        let b = tmp.path().join("b.txt");
+        std::fs::write(&a, b"MINE").unwrap();
+        std::fs::write(&b, b"OTHER").unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+
+        let token = AtomicBool::new(false);
+        let progress = |_: ProgressInfo| {};
+        let ui = crate::domain::job_ui::NoopJobUiDelegate;
+        let ctx = JobContext {
+            job_id: super::super::JobId::from_raw(0),
+            progress: &progress,
+            cancellation_token: &token,
+            ui: &ui,
+            archive_password: None,
+            transfer_undo: std::cell::RefCell::new(None),
+            transfer_report: std::cell::RefCell::new(None),
+        };
+        RenameJob {
+            target: a.clone(),
+            new_name: "b.txt".to_string(),
+            fs: fs.clone(),
+            hwnd: None,
+        }
+        .execute(&ctx)
+        .expect("rename");
+
+        let info = ctx.transfer_undo.borrow_mut().take().expect("実宛先が載る");
+        assert!(info.clean);
+        let (old, actual) = info.items[0].clone();
+        assert_eq!(old, a);
+        assert_ne!(actual, b, "計画上の名前は他人のファイル");
+        assert_eq!(std::fs::read(&actual).unwrap(), b"MINE");
+        assert_eq!(std::fs::read(&b).unwrap(), b"OTHER");
+
+        // 実宛先で Undo 相当（`new_path` を旧名へ戻す）。
+        fs.as_writable()
+            .unwrap()
+            .rename(&actual, "a.txt", None)
+            .expect("undo");
+        assert_eq!(std::fs::read(&a).unwrap(), b"MINE");
+        assert_eq!(std::fs::read(&b).unwrap(), b"OTHER");
     }
 }

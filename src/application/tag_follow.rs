@@ -237,7 +237,9 @@ pub enum TagFollowPlan {
         /// パスが FS を跨いで重なることが無い。
         rel_dirs: HashMap<PathBuf, Vec<String>>,
     },
-    /// 単一リネーム。実績を持たない操作なので、成功をもってこの 1 件が確定する。
+    /// 単一リネーム。成功が条件で、実績があればその実名を使う（#2353）。ローカルは衝突回避で
+    /// シェルが付けた実際の宛先（`b (2).txt`）を実績として返すので、投入時の `new_name` より
+    /// そちらを優先する。実績を返さない FS は `new_name`（計画どおり）で確定する。
     Rename { key: String, new_name: String },
     /// 一括リネーム（#935）。実績の `(旧パス, 新パス)` 対のうち、投入した項目に現れたものだけ
     /// を適用する（途中キャンセル・部分失敗で残りへ触らない）。
@@ -305,11 +307,12 @@ impl TagFollowPlan {
         }
     }
 
-    /// 実績（`TransferUndoInfo`）を持たない操作か。
+    /// 成功を適用の条件にする操作か。
     ///
-    /// 持つ操作は**実績のぶんだけ**追う（成否に関わらず。部分失敗でも実際に動いたものは
-    /// 動いている）。持たない操作は確定材料が成否しかないので、**成功したときだけ**適用する。
-    /// 実績を持たない操作か。持たないものだけ、成功をもって適用を決める。
+    /// 実績（`TransferUndoInfo`）を持つ操作は**実績のぶんだけ**追う（成否に関わらず。部分失敗
+    /// でも実際に動いたものは動いている）。単一リネームは 1 件の成否が確定材料なので、
+    /// **成功したときだけ**適用する。ローカルは実宛先を実績として返す（#2353）が、条件は
+    /// 成功のままで、実績は付け替え先の名前にだけ使う。
     ///
     /// `Forget` はここに含めない（#1764）——恒久削除は実績（どれが消えたか）を返すように
     /// なったので、部分失敗でも消えた分だけを落とせる。
@@ -365,6 +368,12 @@ impl TagFollowPlan {
                 })
             }
             Self::Rename { key, new_name } => {
+                // 衝突回避で付いた実名があればそれを使う（#2353）。無ければ投入時の名前。
+                let actual = info
+                    .and_then(|i| i.items.first())
+                    .and_then(|(_, new)| new.file_name())
+                    .map(|n| n.to_string_lossy().into_owned());
+                let new_name = actual.as_deref().unwrap_or(new_name);
                 let Some(to) = renamed_identity_key(key, new_name) else {
                     return Vec::new();
                 };
@@ -996,6 +1005,37 @@ mod tests {
         apply_all(&store, &changes);
 
         assert_eq!(store.assigned_ids(&url(r"C:\work\b.txt")), vec![red]);
+        assert!(store.assigned_ids(&url(r"C:\work\a.txt")).is_empty());
+    }
+
+    /// #2353: 単一リネームは、実績が運ぶ実名（衝突回避で付いた `b (2).txt`）へ付け替える。
+    /// 実績が無ければ投入時の名前。
+    #[test]
+    fn a_rename_follows_the_actual_destination_when_reported() {
+        let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
+        let plan = TagFollowPlan::Rename {
+            key: url(r"C:\work\a.txt"),
+            new_name: "b.txt".to_string(),
+        };
+
+        let changes = plan.resolve(
+            &store,
+            true,
+            Some(&info(
+                vec![(
+                    PathBuf::from(r"C:\work\a.txt"),
+                    PathBuf::from(r"C:\work\b (2).txt"),
+                )],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                HashMap::new(),
+            )),
+        );
+        apply_all(&store, &changes);
+
+        assert_eq!(store.assigned_ids(&url(r"C:\work\b (2).txt")), vec![red]);
+        assert!(store.assigned_ids(&url(r"C:\work\b.txt")).is_empty());
         assert!(store.assigned_ids(&url(r"C:\work\a.txt")).is_empty());
     }
 

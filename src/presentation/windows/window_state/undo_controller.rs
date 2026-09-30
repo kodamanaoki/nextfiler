@@ -661,6 +661,54 @@ fn build_batch_rename_record(
     })
 }
 
+/// 単独リネームの記録を、完了通知が運んだ**実際の宛先**で確定する（#2353）。
+///
+/// ローカルのリネームは衝突回避（`FOF_RENAMEONCOLLISION`）でシェルが `b (2).txt` のような別名を
+/// 付けることがあり、投入時に組んだ計画上の `new_path` のまま Undo すると、衝突した**他人の
+/// ファイル**を改名してしまう。`undo_info` に旧パスが `old_path` と一致する対があれば、その
+/// 新パスと `file_name()` で `new_path` / `new_name` を差し替える。実宛先を運ばない FS
+/// （`undo_info` が `None`、または対が無い）と `Rename` 以外は、そのまま返す。
+fn build_rename_record(
+    record: OperationRecord,
+    undo_info: Option<&TransferUndoInfo>,
+) -> OperationRecord {
+    let OperationRecord::Rename {
+        fs,
+        old_path,
+        old_name,
+        new_path,
+        new_name,
+    } = record
+    else {
+        return record;
+    };
+    let actual = undo_info.and_then(|info| {
+        info.items
+            .iter()
+            .find(|(old, _)| *old == old_path)
+            .map(|(_, new)| new)
+    });
+    match actual {
+        Some(actual) => OperationRecord::Rename {
+            fs,
+            old_path,
+            old_name,
+            new_name: actual
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or(new_name),
+            new_path: actual.clone(),
+        },
+        None => OperationRecord::Rename {
+            fs,
+            old_path,
+            old_name,
+            new_path,
+            new_name,
+        },
+    }
+}
+
 /// `PendingDelete` と完了時の `TransferUndoInfo` から Delete レコードを確定する（#563）。
 ///
 /// **記録するのは「実際に消えた分」だけ**（#1764。`build_duplicate_record` / #1427 と同型）。
@@ -1454,6 +1502,8 @@ impl UndoState {
         match ctx {
             JobHistoryContext::Forward(record) => {
                 if success {
+                    // 単独リネームは実宛先で確定する（#2353。`Rename` 以外は素通し）。
+                    let record = build_rename_record(record, undo_info.as_ref());
                     self.undo_stack.push(entry(record));
                     // 新規前向き操作で redo 系列は無効化する（標準的な undo セマンティクス）。
                     self.redo_stack.clear();
@@ -2399,6 +2449,78 @@ mod tests {
             descended_placements: std::collections::HashMap::new(),
             item_src_fs: Vec::new(),
         }
+    }
+
+    /// 単独リネームの前向き記録（計画上は `C:\d\a.txt` -> `C:\d\b.txt`）。
+    fn rename_record() -> OperationRecord {
+        OperationRecord::Rename {
+            fs: local_fs(),
+            old_path: PathBuf::from("C:\\d\\a.txt"),
+            old_name: "a.txt".to_string(),
+            new_path: PathBuf::from("C:\\d\\b.txt"),
+            new_name: "b.txt".to_string(),
+        }
+    }
+
+    fn rename_info(old: &str, new: &str) -> TransferUndoInfo {
+        let mut info = renamed_info(0, true);
+        info.items = vec![(PathBuf::from(old), PathBuf::from(new))];
+        info
+    }
+
+    fn rename_dest(rec: &OperationRecord) -> (PathBuf, String) {
+        match rec {
+            OperationRecord::Rename {
+                new_path, new_name, ..
+            } => (new_path.clone(), new_name.clone()),
+            _ => panic!("Rename が返るべき"),
+        }
+    }
+
+    /// #2353: シェルが衝突回避で付けた実宛先（`b (2).txt`）が記録される。計画上の `b.txt` の
+    /// ままだと、Undo が衝突した他人のファイルを改名する。
+    #[test]
+    fn build_rename_record_uses_actual_destination() {
+        let info = rename_info("C:\\d\\a.txt", "C:\\d\\b (2).txt");
+        let rec = build_rename_record(rename_record(), Some(&info));
+        assert_eq!(
+            rename_dest(&rec),
+            (PathBuf::from("C:\\d\\b (2).txt"), "b (2).txt".to_string())
+        );
+    }
+
+    /// #2353: 実宛先を運ばない FS（`None`）や旧パスの合わない対、`Rename` 以外は変えない。
+    #[test]
+    fn build_rename_record_keeps_plan_without_actual() {
+        let planned = (PathBuf::from("C:\\d\\b.txt"), "b.txt".to_string());
+        assert_eq!(
+            rename_dest(&build_rename_record(rename_record(), None)),
+            planned
+        );
+        let other = rename_info("C:\\d\\zzz.txt", "C:\\d\\b (2).txt");
+        assert_eq!(
+            rename_dest(&build_rename_record(rename_record(), Some(&other))),
+            planned
+        );
+        assert!(matches!(
+            build_rename_record(opaque(), Some(&other)),
+            OperationRecord::Opaque { op_type: 999 }
+        ));
+    }
+
+    /// #2353: 完了通知の実績が `apply_completion` を経て、積まれる Rename に反映される。
+    #[test]
+    fn forward_rename_completion_records_actual_destination() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending
+            .insert(id, JobHistoryContext::Forward(rename_record()));
+        let info = rename_info("C:\\d\\a.txt", "C:\\d\\b (2).txt");
+        assert!(s.apply_completion(id, true, Some(info), Vec::new()));
+        assert_eq!(
+            rename_dest(&s.undo_stack.last().expect("積まれる").record),
+            (PathBuf::from("C:\\d\\b (2).txt"), "b (2).txt".to_string())
+        );
     }
 
     #[test]
