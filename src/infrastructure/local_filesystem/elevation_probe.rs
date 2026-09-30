@@ -1080,3 +1080,160 @@ fn probe_batch_rename_continue() {
     });
     report_b("P3 1 回の操作に RenameItem × 3 → 続行", &r, &p, n, &sb);
 }
+
+fn items_of(targets: &[(PathBuf, &str)]) -> Vec<(PathBuf, String)> {
+    targets
+        .iter()
+        .map(|(p, n)| (p.clone(), n.to_string()))
+        .collect()
+}
+
+/// 題名が `prefix` で始まる子ボタンを押す（見つからなければ何もしない）。押した窓の文言を返す。
+fn press_button(h: HWND, prefix: &str) -> Option<Vec<String>> {
+    use windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
+    let mut prev: Option<HWND> = None;
+    for _ in 0..128 {
+        // SAFETY: `h` は列挙で得た窓、`prev` は直前の子。
+        let c = match unsafe { FindWindowExW(Some(h), prev, PCWSTR::null(), PCWSTR::null()) } {
+            Ok(c) if !c.is_invalid() => c,
+            _ => return None,
+        };
+        let (_, txt) = text_of(c);
+        if txt.starts_with(prefix) {
+            let texts = children_of(h);
+            // SAFETY: `c` は有効な子窓。モーダルループの外からなので Post。
+            unsafe {
+                let id = GetDlgCtrlID(c);
+                let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(id as usize), LPARAM(0));
+            }
+            return Some(texts);
+        }
+        prev = Some(c);
+    }
+    None
+}
+
+/// `op` を走らせ、出た確認の「`button`…」を押し続ける（UAC は出ない前提の場所で使う）。
+fn drive_button<T: Send + 'static>(
+    label: &str,
+    button: &'static str,
+    op: impl FnOnce() -> T + Send + 'static,
+) -> (T, Vec<Vec<String>>) {
+    let done = Arc::new(AtomicBool::new(false));
+    let pressed: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let watcher = {
+        let (done, pressed) = (done.clone(), pressed.clone());
+        std::thread::spawn(move || {
+            let pid = std::process::id();
+            let mut handled: Vec<isize> = Vec::new();
+            while !done.load(Ordering::SeqCst) {
+                let mut ctx = EnumCtx {
+                    pid,
+                    found: Vec::new(),
+                };
+                // SAFETY: コールバックは同期に呼ばれ、`ctx` はその間生きている。
+                unsafe {
+                    let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+                }
+                for h in ctx.found {
+                    if handled.contains(&(h.0 as isize)) || text_of(h).1 == OWNER_WINDOW_TITLE {
+                        continue;
+                    }
+                    std::thread::sleep(Duration::from_millis(700));
+                    if let Some(t) = press_button(h, button) {
+                        pressed.lock().unwrap().push(t);
+                        handled.push(h.0 as isize);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
+    let worker = std::thread::spawn(move || {
+        let _com = ComScope::new();
+        op()
+    });
+    let started = std::time::Instant::now();
+    while !worker.is_finished() {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "{label}: 120 秒で終わらない"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let r = worker.join().expect("worker");
+    done.store(true, Ordering::SeqCst);
+    watcher.join().unwrap();
+    let p = pressed.lock().unwrap().clone();
+    (r, p)
+}
+
+/// アプリの経路（`crud::rename_batch`）。UAC は出ない。
+/// - A: 保護された場所の 3 件。確認は何枚か・owner は付くか（閉じる＝キャンセル）。
+/// - B: 普通のフォルダーで 2 件目を排他で開いたまま 3 件。シェルの確認で「スキップ」を押すと
+///   残りは続くか・`renamed` にスキップ分が入らないか・error は何か。
+#[test]
+#[ignore = "実 FS とシェルを動かすライブ検証（#2346）"]
+fn probe_app_batch_rename() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let _com = ComScope::new();
+    let sb = Sandbox::new();
+
+    let items = items_of(&[
+        (sb.locked.join("a.txt"), "a2.txt"),
+        (sb.locked.join("b.txt"), "b2.txt"),
+        (sb.locked.join("c.txt"), "c2.txt"),
+    ]);
+    let (r, w) = observe("A", move || {
+        let h = owner_window();
+        let out = crud::rename_batch(&items, Some(h.0 as isize), None, None);
+        (out, format!("owner=0x{:X}", h.0 as isize))
+    });
+    report(
+        "A アプリの rename_batch × 3（保護・owner あり・キャンセル）",
+        &r,
+        &w,
+        &sb,
+    );
+
+    let open = sb.open.clone();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(open.join("b.txt"))
+        .expect("排他で開く");
+    let items = items_of(&[
+        (open.join("a.txt"), "a2.txt"),
+        (open.join("b.txt"), "b2.txt"),
+        (open.join("c.txt"), "c2.txt"),
+    ]);
+    let (r, pressed) = drive_button("B", "スキップ", move || {
+        let h = owner_window();
+        crud::rename_batch(&items, Some(h.0 as isize), None, None)
+    });
+    drop(held);
+    println!("\n=== B 使用中の 1 件をスキップ ===");
+    println!("  結果: {r:?}");
+    for p in &pressed {
+        println!("  押した窓: {p:?}");
+    }
+    println!("  open の中身: {:?}", walk(&sb.open));
+}
+
+/// **UAC に利用者が【はい】を 1 回押す前提**。C: アプリの `rename_batch` × 3（保護）→ 続行。
+#[test]
+#[ignore = "UAC に利用者が【はい】を押すライブ検証（#2346）"]
+fn probe_app_batch_rename_continue() {
+    let _com = ComScope::new();
+    let sb = Sandbox::new();
+    let items = items_of(&[
+        (sb.locked.join("a.txt"), "a2.txt"),
+        (sb.locked.join("b.txt"), "b2.txt"),
+        (sb.locked.join("c.txt"), "c2.txt"),
+    ]);
+    let (r, p, n) = drive("C", move || {
+        let h = owner_window();
+        crud::rename_batch(&items, Some(h.0 as isize), None, None)
+    });
+    report_b("C アプリの rename_batch × 3 → 続行", &r, &p, n, &sb);
+}
