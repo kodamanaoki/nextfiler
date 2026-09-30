@@ -159,11 +159,17 @@ impl FileOperationController {
             return;
         }
         let planned = planned.clone();
-        let parent = planned_path.parent().map(|p| p.to_path_buf());
+        let Some(parent) = planned_path.parent().map(|p| p.to_path_buf()) else {
+            return;
+        };
         for pane in &mut state.ui.pane_manager.panes {
             let tab = pane.active_tab_mut();
+            // 現在地は計画の親そのものか、その祖先（平坦化表示は祖先から配下の項目を並べる。
+            // self-review low）。空の現在地（疑似ルート）は何の祖先とも見なさない。
+            let here = tab.navigator.get_current_path().to_fs_path();
             if tab.select_after_op.as_deref() == Some(planned.as_str())
-                && Some(tab.navigator.get_current_path().to_fs_path()) == parent
+                && !here.as_os_str().is_empty()
+                && parent.starts_with(&here)
             {
                 tab.select_after_op = Some(actual.clone());
             }
@@ -5994,6 +6000,15 @@ mod tests {
 
         // 実名が計画と違う: 差し替わる。
         let mut state = setup("b.txt", "C:\\d");
+        FileOperationController::retarget_rename_cursor(
+            &mut state,
+            id,
+            Some(&info("C:\\d\\b (2).txt")),
+        );
+        assert_eq!(after(&state).as_deref(), Some("b (2).txt"));
+
+        // 祖先を見ているタブ（平坦化表示で配下の項目を改名した）も差し替わる。
+        let mut state = setup("b.txt", "C:\\");
         FileOperationController::retarget_rename_cursor(
             &mut state,
             id,

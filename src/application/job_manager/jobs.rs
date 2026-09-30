@@ -4991,4 +4991,33 @@ mod rename_job_tests {
         assert_eq!(std::fs::read(&a).unwrap(), b"MINE");
         assert_eq!(std::fs::read(&b).unwrap(), b"OTHER");
     }
+
+    /// #2353: 実宛先を報告しない FS（既定の逐次実装）では `transfer_undo` を載せない。ここで計画上の
+    /// パスを組んで載せると、ID ベースの FS で投入側の組み方（`submit_single_rename`）を上書きし、
+    /// Undo 記録が別の `new_path` になる。
+    #[test]
+    fn rename_job_carries_nothing_when_the_fs_does_not_report_the_destination() {
+        let fs: Arc<dyn FileSystem> = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]));
+        let token = AtomicBool::new(false);
+        let progress = |_: ProgressInfo| {};
+        let ui = crate::domain::job_ui::NoopJobUiDelegate;
+        let ctx = JobContext {
+            job_id: super::super::JobId::from_raw(0),
+            progress: &progress,
+            cancellation_token: &token,
+            ui: &ui,
+            archive_password: None,
+            transfer_undo: std::cell::RefCell::new(None),
+            transfer_report: std::cell::RefCell::new(None),
+        };
+        RenameJob {
+            target: PathBuf::from("C:\\d\\a.txt"),
+            new_name: "b.txt".to_string(),
+            fs,
+            hwnd: None,
+        }
+        .execute(&ctx)
+        .expect("rename");
+        assert!(ctx.transfer_undo.borrow().is_none());
+    }
 }

@@ -981,6 +981,64 @@ fn rebuild_undone_record(
     }
 }
 
+/// Undo（`undo = true`）/ Redo の完了で**実際に当てるべき**タグの付け替え（#2353）。
+///
+/// 記録済みの `tag_changes` は計画どおりの着地で組まれている。リネームの戻し・やり直しが衝突回避で
+/// 別名に着地したら、その項目の着地側キーを実名へ直す（[`tag_follow::retarget_landings`]）。当てる
+/// 変更（`follow_tags`）と積み直す変更（`apply_completion`）の両方がここを通る——片方だけ直すと、
+/// 次の Undo / Redo が直していない側のキーを動かす。
+fn history_tag_changes(
+    entry: &HistoryEntry,
+    undo: bool,
+    undo_info: Option<&TransferUndoInfo>,
+) -> Vec<TagKeyChange> {
+    let Some(info) = undo_info else {
+        return entry.tag_changes.clone();
+    };
+    let actual = actual_index(info);
+    let landing = |from: &Path, depart_name: &str, planned: &str| {
+        let actual = actual
+            .get(from)?
+            .file_name()?
+            .to_string_lossy()
+            .into_owned();
+        Some(tag_follow::LandingRename {
+            depart_name: depart_name.to_string(),
+            planned: planned.to_string(),
+            actual,
+        })
+    };
+    // 戻しは `new_path -> old_name`、やり直しは `old_path -> new_name`（`to_undo_plan` / `to_redo_plan`）。
+    let renames: Vec<tag_follow::LandingRename> = match &entry.record {
+        OperationRecord::Rename {
+            old_path,
+            old_name,
+            new_path,
+            new_name,
+            ..
+        } => if undo {
+            landing(new_path, new_name, old_name)
+        } else {
+            landing(old_path, old_name, new_name)
+        }
+        .into_iter()
+        .collect(),
+        OperationRecord::BatchRename { undo: batch, .. } => batch
+            .entries
+            .iter()
+            .filter_map(|e| {
+                if undo {
+                    landing(&e.new_path, &e.new_name, &e.old_name)
+                } else {
+                    landing(&e.old_path, &e.old_name, &e.new_name)
+                }
+            })
+            .collect(),
+        _ => return entry.tag_changes.clone(),
+    };
+    tag_follow::retarget_landings(&entry.tag_changes, &renames, !undo)
+}
+
 /// 実績の `(旧パス, 新パス)` 対を旧パスで引く索引。一括リネームで項目ごとに実績を線形探索すると
 /// 項目数 × 実績数になる（#2042 と同じ型）ので、1 回組んでから引く。
 fn actual_index(info: &TransferUndoInfo) -> HashMap<&Path, &PathBuf> {
@@ -1684,9 +1742,11 @@ impl UndoState {
             JobHistoryContext::Undo(done) => {
                 if success {
                     // 戻しが衝突回避で別名になったら、やり直しがその名前から始まるよう直す（#2353）。
+                    // タグも実際に当てたもの（`follow_tags` と同じ関数）で積み直す。
+                    let tag_changes = history_tag_changes(&done, true, undo_info.as_ref());
                     self.redo_stack.push(HistoryEntry {
                         record: rebuild_undone_record(done.record, undo_info.as_ref()),
-                        tag_changes: done.tag_changes,
+                        tag_changes,
                     });
                 } else {
                     // 逆操作が失敗したらレコードを undo スタックへ戻し、状態整合を保つ。
@@ -1698,9 +1758,11 @@ impl UndoState {
                     // Delete の Redo（再削除）は新しいごみ箱位置（$R パス）を生むため、元レコードの
                     // 古い `trash_paths` をそのまま戻すと次の Undo が存在しないパスを復元しようとして
                     // 失敗する。再削除で捕捉した `undo_info` から `trash_paths` を更新する（#563）。
+                    // リネームのやり直しが別名に着地したら、タグも実際に当てたもので積み直す（#2353）。
+                    let tag_changes = history_tag_changes(&done, false, undo_info.as_ref());
                     self.undo_stack.push(HistoryEntry {
                         record: rebuild_redo_record(done.record, undo_info),
-                        tag_changes: done.tag_changes,
+                        tag_changes,
                     });
                 } else {
                     self.redo_stack.push(done);
@@ -1843,10 +1905,15 @@ impl UndoController {
         let Some(store) = state.ui.tags.store().cloned() else {
             return Vec::new(); // タグ機能が配線されていない（テスト等）。
         };
-        // Undo / Redo は自分の実績を持っている。前向きの計画とは排他。
+        // Undo / Redo は自分の実績を持っている。前向きの計画とは排他。リネームの着地が衝突回避で
+        // 計画と違ったら、その分だけ実名へ直してから当てる（#2353）。
         let history = match state.ui.undo.pending.get(&job_id) {
-            Some(JobHistoryContext::Undo(e)) => Some((true, e.tag_changes.clone())),
-            Some(JobHistoryContext::Redo(e)) => Some((false, e.tag_changes.clone())),
+            Some(JobHistoryContext::Undo(e)) => {
+                Some((true, history_tag_changes(e, true, undo_info)))
+            }
+            Some(JobHistoryContext::Redo(e)) => {
+                Some((false, history_tag_changes(e, false, undo_info)))
+            }
             _ => None,
         };
         let (changes, changed) = match history {
@@ -2731,6 +2798,37 @@ mod tests {
                 ("a (2).txt".to_string(), "b.txt".to_string()),
                 ("c.txt".to_string(), "e (2).txt".to_string()),
             ]
+        );
+    }
+
+    /// #2353: 戻しが `a (2).txt` に着地したら、当てるタグの付け替えも積み直す付け替えも
+    /// `a (2).txt` へ向ける。記録どおり `a.txt` へ当てると、改名の後に利用者が作った `a.txt` に
+    /// タグが付き、自分のファイルからは外れる。
+    #[test]
+    fn undo_of_rename_that_collided_retargets_the_tag_changes() {
+        let key = |p: &str| {
+            crate::domain::virtual_path::VirtualPath::Physical(PathBuf::from(p)).to_canonical_url()
+        };
+        let moved = |from: &str, to: &str| TagKeyChange::Moved {
+            from: key(from),
+            to: key(to),
+            tags: Vec::new(),
+        };
+        let done = HistoryEntry {
+            record: rename_record(),
+            tag_changes: vec![moved("C:\\d\\a.txt", "C:\\d\\b.txt")],
+        };
+        let info = rename_info("C:\\d\\b.txt", "C:\\d\\a (2).txt");
+        let expected = vec![moved("C:\\d\\a (2).txt", "C:\\d\\b.txt")];
+        assert_eq!(history_tag_changes(&done, true, Some(&info)), expected);
+
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending.insert(id, JobHistoryContext::Undo(done));
+        assert!(s.apply_completion(id, true, Some(info), Vec::new()));
+        assert_eq!(
+            s.redo_stack.last().expect("Redo へ積まれる").tag_changes,
+            expected
         );
     }
 

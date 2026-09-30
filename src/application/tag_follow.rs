@@ -125,6 +125,80 @@ pub fn revert_all(store: &TagManager, changes: &[TagKeyChange]) -> bool {
         .fold(false, |acc, c| c.revert().apply(store) | acc)
 }
 
+/// 改名した項目 1 件の、計画上の着地と実際の着地（#2353）。名前だけを持つ（親は変わらない）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandingRename {
+    /// 出発側の名前（Redo なら改名前の名前、Undo なら改名後の名前）。
+    pub depart_name: String,
+    /// 計画上の着地の名前。
+    pub planned: String,
+    /// 実際の着地の名前（ローカルは衝突回避で `b (2).txt` になりうる）。
+    pub actual: String,
+}
+
+/// 履歴の 1 段が記録した付け替えを、**着地が計画と違った項目だけ**実名へ直す（#2353）。
+///
+/// リネームの Undo / Redo は記録済みの変更列を当て直すだけで、完了の実績を見ない。戻し・やり直しが
+/// 衝突回避で `a (2).txt` に着地したのに記録どおり `a.txt` へ当てると、**その間に利用者が作った
+/// `a.txt` にタグが付き**、自分のファイルからは外れる。
+///
+/// `landing_is_to` は、変更の `to` 側が着地か。Redo は記録をそのまま当てるので `true`、Undo は
+/// 打ち消し（`from` へ戻す）なので `false`。
+///
+/// 項目の頂点の変更は「出発キーを計画上の名前へ改名したキーが着地キー」かつ「出発キーの名前が
+/// `depart_name`」で見分ける——配下の変更（`…/a/x -> …/b/x`）はこの関係を満たさない。頂点が
+/// 見つからない（ID ベースで名前からキーを組めない FS 等）項目は直さない。
+pub fn retarget_landings(
+    changes: &[TagKeyChange],
+    renames: &[LandingRename],
+    landing_is_to: bool,
+) -> Vec<TagKeyChange> {
+    let ends = |c: &TagKeyChange| match c {
+        TagKeyChange::Moved { from, to, .. } if landing_is_to => Some((from.clone(), to.clone())),
+        TagKeyChange::Moved { from, to, .. } => Some((to.clone(), from.clone())),
+        _ => None,
+    };
+    // (計画上の着地の頂点キー, 実際の着地の頂点キー)
+    let tops: Vec<(String, String)> = renames
+        .iter()
+        .filter(|r| r.planned != r.actual)
+        .filter_map(|r| {
+            changes.iter().filter_map(ends).find_map(|(depart, land)| {
+                let is_top = renamed_identity_key(&depart, &r.planned).as_deref() == Some(&*land)
+                    && renamed_identity_key(&depart, &r.depart_name).as_deref() == Some(&*depart);
+                if !is_top {
+                    return None;
+                }
+                Some((land.clone(), renamed_identity_key(&land, &r.actual)?))
+            })
+        })
+        .collect();
+    if tops.is_empty() {
+        return changes.to_vec();
+    }
+    let retarget = |key: &String| {
+        tops.iter()
+            .find_map(|(planned, actual)| rebase_identity_key(key, planned, actual))
+            .unwrap_or_else(|| key.clone())
+    };
+    changes
+        .iter()
+        .map(|c| match c {
+            TagKeyChange::Moved { from, to, tags } if landing_is_to => TagKeyChange::Moved {
+                from: from.clone(),
+                to: retarget(to),
+                tags: tags.clone(),
+            },
+            TagKeyChange::Moved { from, to, tags } => TagKeyChange::Moved {
+                from: retarget(from),
+                to: to.clone(),
+                tags: tags.clone(),
+            },
+            other => other.clone(),
+        })
+        .collect()
+}
+
 /// 出所の項目 → その項目の同一性キーの表（#2069 / #2073）。鍵は **(出所 FS, FS 境界パス)** の対。
 ///
 /// 境界パスだけを鍵にすると、横断集約一覧で別の接続先の同じパス（`sftp://host-a/home/a.txt` と
@@ -1006,6 +1080,64 @@ mod tests {
 
         assert_eq!(store.assigned_ids(&url(r"C:\work\b.txt")), vec![red]);
         assert!(store.assigned_ids(&url(r"C:\work\a.txt")).is_empty());
+    }
+
+    fn moved(from: &str, to: &str) -> TagKeyChange {
+        TagKeyChange::Moved {
+            from: url(from),
+            to: url(to),
+            tags: Vec::new(),
+        }
+    }
+
+    fn landing(depart: &str, planned: &str, actual: &str) -> LandingRename {
+        LandingRename {
+            depart_name: depart.to_string(),
+            planned: planned.to_string(),
+            actual: actual.to_string(),
+        }
+    }
+
+    /// #2353: フォルダー `a -> b` の改名の記録（配下 `x.txt` の付け替えを含む）。Undo の戻しが
+    /// `a (2)` に着地したら、打ち消しの着地（`from` 側）を頂点も配下も `a (2)` へ直す。`to` 側
+    /// （出発）と、別の項目の変更には触らない。
+    #[test]
+    fn retarget_landings_moves_the_undo_landing_to_the_actual_name() {
+        let changes = vec![
+            moved(r"C:\w\a", r"C:\w\b"),
+            moved(r"C:\w\a\x.txt", r"C:\w\b\x.txt"),
+            moved(r"C:\w\c.txt", r"C:\w\e.txt"),
+        ];
+        let got = retarget_landings(&changes, &[landing("b", "a", "a (2)")], false);
+        assert_eq!(
+            got,
+            vec![
+                moved(r"C:\w\a (2)", r"C:\w\b"),
+                moved(r"C:\w\a (2)\x.txt", r"C:\w\b\x.txt"),
+                moved(r"C:\w\c.txt", r"C:\w\e.txt"),
+            ]
+        );
+    }
+
+    /// #2353: Redo（記録をそのまま当てる）は `to` 側が着地。`b.txt` が埋まっていて `b (2).txt` に
+    /// 着地したら `to` を直す。計画どおりの着地・頂点の見つからない改名では変えない。
+    #[test]
+    fn retarget_landings_moves_the_redo_landing_and_keeps_the_rest() {
+        let changes = vec![moved(r"C:\w\a.txt", r"C:\w\b.txt")];
+        assert_eq!(
+            retarget_landings(&changes, &[landing("a.txt", "b.txt", "b (2).txt")], true),
+            vec![moved(r"C:\w\a.txt", r"C:\w\b (2).txt")]
+        );
+        assert_eq!(
+            retarget_landings(&changes, &[landing("a.txt", "b.txt", "b.txt")], true),
+            changes,
+            "計画どおりなら変えない"
+        );
+        assert_eq!(
+            retarget_landings(&changes, &[landing("zzz.txt", "b.txt", "b (2).txt")], true),
+            changes,
+            "出発の名前が合わない（別の項目）なら変えない"
+        );
     }
 
     /// #2353: 単一リネームは、実績が運ぶ実名（衝突回避で付いた `b (2).txt`）へ付け替える。
