@@ -1271,3 +1271,45 @@ fn probe_app_batch_rename_continue() {
     });
     report_b("C アプリの rename_batch × 3 → 続行", &r, &p, n, &sb);
 }
+
+/// リンクで置き換えるときの退避（#2347）。`job_manager::jobs::replace_existing_with_link` は
+/// 既存を `{名前}.replaced` へ退避してからリンクを作る。
+///
+/// - 以前の退避（シェル経由の `crud::rename`）は確認を出す——押し進めれば UAC になり、続く
+///   リンクの作成（直接 API）は昇格できずに拒まれる（`probe_elevation_routes` の junction）。
+/// - 今の退避（`rename_without_elevation`）は窓を 1 枚も出さずにアクセス拒否で返り、既存は
+///   元の名前のまま残る。
+///
+/// 確認は `observe` が閉じる（＝キャンセル）ので UAC は出ない。
+#[test]
+#[ignore = "実 FS とシェルを動かすライブ検証（#2347）"]
+fn probe_link_replace_backup_does_not_prompt() {
+    use crate::domain::file_system::WritableFileSystem;
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    let _com = ComScope::new();
+    let sb = Sandbox::new();
+
+    let target = sb.locked.join("a.txt");
+    let (r, w) = observe("退避（以前: シェル経由）", move || {
+        crud::rename(&target, "a.txt.replaced", owner())
+    });
+    report("退避（以前: crud::rename）", &r, &w, &sb);
+    assert!(!w.is_empty(), "シェル経由の退避は確認を出すはず: {r:?}");
+
+    let target = sb.locked.join("a.txt");
+    let (r, w) = observe("退避（今: 昇格しない）", move || {
+        LocalFileSystem::new().rename_without_elevation(&target, "a.txt.replaced")
+    });
+    report("退避（今: rename_without_elevation）", &r, &w, &sb);
+    assert!(w.is_empty(), "窓を出さないこと: {w:?}");
+    let err = r.expect_err("保護された場所では改名できないこと");
+    // `windows::core::Error` から作った io::Error は Win32 の 5 でなく HRESULT を運ぶ（実測）。
+    assert!(
+        matches!(&err, crate::domain::error::AppError::Io(e)
+            if e.raw_os_error() == Some(0x8007_0005_u32 as i32)),
+        "アクセス拒否（0x80070005）で返ること: {err:?}"
+    );
+    assert!(sb.locked.join("a.txt").exists(), "既存は元の名前のまま");
+    assert!(!sb.locked.join("a.txt.replaced").exists());
+}

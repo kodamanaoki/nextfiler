@@ -367,6 +367,11 @@ UI スレッドを待たせないこと。
   読み取りは `symlink_metadata` を使う（`std::fs::metadata` は辿る）。SFTP も同じ理由で
   `symlink_metadata` の種別判定を経てから削除する（`sftp_filesystem/provider.rs` の
   `delete_recursive`）。読み書きで対象が食い違うと、Undo がリンク先の旧値をリンク自体へ書く。
+- **改名で昇格の確認・UAC を出しうる FS は `rename_without_elevation` を override し、確認を出さずに
+  権限不足で失敗させること**（#2347）。既定は `rename`（owner なし）で、昇格の UI を持たない FS は
+  override しない。ローカル FS は `rename` がシェル経由（保護された場所で確認と UAC を出す）なので、
+  `MoveFileExW` の直接改名（`crud::rename_without_shell`）で override している。呼び出し側は、後続の
+  書き込みが昇格できない手順（リンクで置き換えるときの退避と戻し）でこちらを使う。
 - **アクセス権（ACL）・所有者を、転送そのものの中で書き換えないこと**（#1476 / #1583）。ローカル
   FS は `IFileOperation` の `CopyItem` / `MoveItem` へ丸投げし、その最中はセキュリティ記述子に
   触らない。結果として Explorer と同じ規則になる——コピー / 複製は宛先の継承だけを持つ新しい
