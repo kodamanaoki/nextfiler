@@ -59,15 +59,47 @@ pub fn select_pair<T: DiffCandidate + Clone>(
     other: Option<&PaneSelection<T>>,
     active_is_left: bool,
 ) -> Result<(T, T), DiffPairError> {
+    select_pair_with_origin(active, other, active_is_left)
+        .map(|(left, right)| (left.item, right.item))
+}
+
+/// 選んだ 1 件と、それがどちらのペインから来たか。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picked<T> {
+    pub item: T,
+    /// アクティブペインの項目なら真、反対側のペインの項目なら偽。
+    pub from_active: bool,
+}
+
+/// [`select_pair`] と同じ規則で選び、各項目の出所も返す。
+///
+/// 呼び出し側は項目を**出所のペインの FS** で解決する必要がある（左右の FS が違うことがある）。
+/// 出所を呼び出し側で規則から再導出すると、規則を変えたときに食い違い、クラウドの項目を
+/// ローカルのペインで解いてしまう。出所はここで決め、ここから返す。
+pub fn select_pair_with_origin<T: DiffCandidate + Clone>(
+    active: &PaneSelection<T>,
+    other: Option<&PaneSelection<T>>,
+    active_is_left: bool,
+) -> Result<(Picked<T>, Picked<T>), DiffPairError> {
+    let from_active = |item: T| Picked {
+        item,
+        from_active: true,
+    };
     let pair = match active.marked.len() {
-        2 => (active.marked[0].clone(), active.marked[1].clone()),
+        2 => (
+            from_active(active.marked[0].clone()),
+            from_active(active.marked[1].clone()),
+        ),
         0 | 1 => {
             let other = other.ok_or(DiffPairError::NeedsTwo)?;
             if other.marked.len() >= 2 {
                 return Err(DiffPairError::OtherTooManyMarked);
             }
-            let active_item = single(active).ok_or(DiffPairError::NeedsTwo)?;
-            let other_item = single(other).ok_or(DiffPairError::NeedsTwo)?;
+            let active_item = from_active(single(active).ok_or(DiffPairError::NeedsTwo)?);
+            let other_item = Picked {
+                item: single(other).ok_or(DiffPairError::NeedsTwo)?,
+                from_active: false,
+            };
             if active_is_left {
                 (active_item, other_item)
             } else {
@@ -76,7 +108,7 @@ pub fn select_pair<T: DiffCandidate + Clone>(
         }
         _ => return Err(DiffPairError::TooManyMarked),
     };
-    if pair.0.is_dir() != pair.1.is_dir() {
+    if pair.0.item.is_dir() != pair.1.item.is_dir() {
         return Err(DiffPairError::KindMismatch);
     }
     Ok(pair)
@@ -234,5 +266,26 @@ mod tests {
             select_pair(&active, Some(&other), true),
             Ok((Item("d1", true), Item("d2", true)))
         );
+    }
+
+    /// 出所は規則と一致する: 2 件マークなら両方アクティブ、そうでなければ左右それぞれの
+    /// ペインから（アクティブが右なら左は反対側のペイン）。
+    #[test]
+    fn origin_follows_the_pane_each_item_came_from() {
+        let two = pane(&[f("a"), f("b")], None);
+        let (l, r) = select_pair_with_origin(&two, Some(&pane(&[], Some(f("z")))), false).unwrap();
+        assert!(l.from_active && r.from_active);
+
+        let active = pane(&[], Some(f("act")));
+        let other = pane(&[], Some(f("oth")));
+        let (l, r) = select_pair_with_origin(&active, Some(&other), true).unwrap();
+        assert_eq!((l.item, l.from_active), (f("act"), true));
+        assert_eq!((r.item, r.from_active), (f("oth"), false));
+
+        // アクティブが右ペイン。マーク 1 件のアクティブ側は右、カーソルの反対側は左。
+        let active = pane(&[f("mark")], Some(f("cur")));
+        let (l, r) = select_pair_with_origin(&active, Some(&other), false).unwrap();
+        assert_eq!((l.item, l.from_active), (f("oth"), false));
+        assert_eq!((r.item, r.from_active), (f("mark"), true));
     }
 }

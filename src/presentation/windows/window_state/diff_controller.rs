@@ -24,7 +24,7 @@ use super::{FileExecuteController, NavigationController, WindowState};
 use super::{FileOperationController, OpLabel};
 use crate::application::job_manager::DiffFetchTarget;
 use crate::domain::FileSystem;
-use crate::domain::diff_target::{DiffPairError, PaneSelection, select_pair};
+use crate::domain::diff_target::{DiffPairError, PaneSelection, Picked, select_pair_with_origin};
 use crate::domain::file_system::{FileItem, FileType, is_same_shell_backend};
 use crate::infrastructure::diff_temp::{self, DiffSlot};
 use crate::infrastructure::diff_tool;
@@ -120,7 +120,10 @@ impl DiffController {
                 command,
                 left,
                 right,
-            } => Self::launch(window, &command, &left, &right),
+            } => {
+                // 失敗の通知は `launch` が済ませる。ローカル同士は後始末するものが無い。
+                Self::launch(window, &command, &left, &right);
+            }
             DiffPlan::Remote {
                 command,
                 left,
@@ -151,22 +154,27 @@ impl DiffController {
         let active_sel = Self::pane_selection(state, active);
         let other_sel = other.map(|index| Self::pane_selection(state, index));
 
-        let (left, right) = match select_pair(&active_sel, other_sel.as_ref(), active == 0) {
-            Ok(pair) => pair,
-            Err(error) => return DiffPlan::Warn(error.into()),
+        let (left, right) =
+            match select_pair_with_origin(&active_sel, other_sel.as_ref(), active == 0) {
+                Ok(pair) => pair,
+                Err(error) => return DiffPlan::Warn(error.into()),
+            };
+        // 各項目は**出所のペイン**で解決する（左右の FS が違うことがある）。出所は選定が返す
+        // ——ここで規則から再導出すると、規則を変えたときにクラウドの項目をローカルのペインで
+        // 解いてしまう。反対側から来た項目があるなら `other` は必ず `Some`。
+        let pane_of = |picked: &Picked<FileItem>| {
+            if picked.from_active {
+                active
+            } else {
+                other.unwrap_or(active)
+            }
         };
-        // 左右それぞれが属するペイン。アクティブペインの 2 件マークなら両方アクティブ。
-        let (left_pane, right_pane) = match other {
-            _ if active_sel.marked.len() == 2 => (active, active),
-            Some(other) if active == 0 => (active, other),
-            Some(other) => (other, active),
-            None => (active, active),
-        };
+        let (left_pane, right_pane) = (pane_of(&left), pane_of(&right));
 
-        let Some(left_side) = Self::resolve_side(state, left_pane, &left) else {
+        let Some(left_side) = Self::resolve_side(state, left_pane, &left.item) else {
             return DiffPlan::Warn(DiffBlocked::NeedsTwo);
         };
-        let Some(right_side) = Self::resolve_side(state, right_pane, &right) else {
+        let Some(right_side) = Self::resolve_side(state, right_pane, &right.item) else {
             return DiffPlan::Warn(DiffBlocked::NeedsTwo);
         };
 
@@ -230,9 +238,14 @@ impl DiffController {
     }
 
     /// 差分ツールを起動する（ローカル同士の唯一の起動点）。長さの検査は [`plan`](Self::plan) 済み。
-    fn launch(window: HWND, command: &str, left: &Path, right: &Path) {
-        if let Err(error) = diff_tool::launch_diff(command, left, right) {
-            FileExecuteController::notify_error(window, &error);
+    /// 起動できたら真。失敗はここで通知する。
+    fn launch(window: HWND, command: &str, left: &Path, right: &Path) -> bool {
+        match diff_tool::launch_diff(command, left, right) {
+            Ok(()) => true,
+            Err(error) => {
+                FileExecuteController::notify_error(window, &error);
+                false
+            }
         }
     }
 
@@ -243,6 +256,16 @@ impl DiffController {
     /// そのまま渡し、取得しない。コマンドラインの長さは一時パスが決まった時点で測る——
     /// 取得してから「長すぎる」と断ると、待たせた分が無駄になる。
     fn request_remote(state: &mut WindowState, command: String, left: DiffSide, right: DiffSide) {
+        // 古いセッションの掃除は起動時だけでは足りない。常駐運用（#1441）では窓を閉じても
+        // プロセスが残り、何日も「次の起動」が来ない。取得のたびにも掃除する（消すのは
+        // 24 時間より古いものだけなので、これから作るセッションや開いている比較には触れない）。
+        std::thread::spawn(|| {
+            diff_temp::sweep_stale(
+                &diff_temp::root(),
+                std::time::SystemTime::now(),
+                diff_temp::STALE_AFTER,
+            );
+        });
         let session = diff_temp::new_session_dir(&diff_temp::root());
         let mut targets = Vec::new();
         let left = Self::local_path_for(left, &session, DiffSlot::Left, &mut targets);
@@ -315,13 +338,15 @@ impl DiffController {
         pending: PendingDiffFetch,
         result: &Result<(), crate::domain::error::AppError>,
     ) {
-        if result.is_ok() {
-            Self::launch(window, &pending.command, &pending.left, &pending.right);
-        } else if let Err(e) = diff_temp::remove_session(&pending.session)
+        // 起動に失敗した（`[diff] command` の誤り等）ときも、差分ツールへは渡っていないので消す。
+        let launched =
+            result.is_ok() && Self::launch(window, &pending.command, &pending.left, &pending.right);
+        if !launched
+            && let Err(e) = diff_temp::remove_session(&pending.session)
             && pending.session.exists()
         {
             log::warn!(
-                "差分ツール用の一時ディレクトリを消せない（次回起動時に掃除）: {:?}: {e}",
+                "差分ツール用の一時ディレクトリを消せない（24 時間後の掃除で消える）: {:?}: {e}",
                 pending.session
             );
         }

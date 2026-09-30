@@ -14,8 +14,9 @@
 //! # 後始末
 //!
 //! 差分ツールがいつ閉じられたかは分からない（WinMerge は既存のプロセスへ引き渡して即座に終わる
-//! ことがある）。そのため比較の直後には消さず、**起動時に 24 時間より古いセッションを消す**
-//! （[`sweep_stale`]）。取得に失敗・キャンセルしたセッションは、その場で消す（差分ツールへは
+//! ことがある）。そのため比較の直後には消さず、**起動時とリモートの比較を始めるたびに、24 時間
+//! より古いセッションを消す**（[`sweep_stale`]。常駐運用では「次の起動」が何日も来ない）。
+//! 取得に失敗・キャンセルした、または起動に失敗したセッションは、その場で消す（差分ツールへは
 //! 渡っていない）。
 
 use std::io;
@@ -29,9 +30,10 @@ const ROOT_NAME: &str = "nextfiler-diff";
 /// これより古いセッションは起動時に消す。
 pub const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// 1 つのファイル名に許す長さ（UTF-16 ではなく `char` 数の目安）。`MAX_PATH` の手前に収め、
-/// 一時ディレクトリ側の長さを足しても差分ツールが開けるようにする。
-const MAX_NAME_CHARS: usize = 120;
+/// 1 つのファイル名に許す長さ（**UTF-16 の単位数**。Win32 のパス長はこの単位で数える）。
+/// `MAX_PATH` の手前に収め、一時ディレクトリ側の長さを足しても、長いパスに対応していない
+/// 差分ツールが開けるようにする。
+const MAX_NAME_UNITS: usize = 120;
 
 /// 比較の左右。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,36 +110,61 @@ pub fn sanitize_file_name(display_name: &str) -> String {
     shorten(&name)
 }
 
+/// 予約デバイス名か。`COM` / `LPT` の番号は 1〜9 に加え、上付きの `¹²³` も予約されている。
 fn is_reserved_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end();
     let upper = stem.to_ascii_uppercase();
-    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
-            && upper.len() == 4
-            && upper.as_bytes()[3].is_ascii_digit()
-            && upper.as_bytes()[3] != b'0')
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let (Some(prefix), Some(digit)) = (upper.get(..3), upper.get(3..)) else {
+        return false;
+    };
+    matches!(prefix, "COM" | "LPT")
+        && matches!(
+            digit,
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
 }
 
-/// 長すぎる名前を、拡張子（最後の `.` 以降。短いものに限る）を残して詰める。
+fn utf16_len(s: &str) -> usize {
+    s.chars().map(char::len_utf16).sum()
+}
+
+/// 長すぎる名前を、拡張子（最後の `.` 以降。短いものに限る）を残して詰める。長さは UTF-16 の
+/// 単位で数え、サロゲートペアの途中では切らない（`char` 単位で落とす）。
 fn shorten(name: &str) -> String {
-    if name.chars().count() <= MAX_NAME_CHARS {
+    if utf16_len(name) <= MAX_NAME_UNITS {
         return name.to_string();
     }
     let ext = name
         .rfind('.')
         .map(|i| &name[i..])
-        .filter(|ext| ext.chars().count() <= 16)
+        .filter(|ext| utf16_len(ext) <= 16)
         .unwrap_or("");
-    let keep = MAX_NAME_CHARS - ext.chars().count();
-    let stem: String = name.chars().take(keep).collect();
+    let budget = MAX_NAME_UNITS - utf16_len(ext);
+    let mut stem = String::new();
+    let mut used = 0;
+    for c in name.chars() {
+        if used + c.len_utf16() > budget {
+            break;
+        }
+        used += c.len_utf16();
+        stem.push(c);
+    }
     format!("{stem}{ext}")
 }
 
-/// 取得を終えたファイルを読み取り専用にする。
+/// ファイルを読み取り専用にする（**テスト支援**）。
 ///
-/// 一時ファイルを差分ツールで編集して保存しても、元のファイルへは戻らない。書き込めないように
-/// しておけば、ツール側が「読み取り専用」と表示するので、編集した内容が黙って捨てられない。
-pub fn mark_read_only(path: &Path) -> io::Result<()> {
+/// 本番で取得したファイルを読み取り専用にするのは取得ジョブ（`DiffFetchJob`）で、同じ処理を
+/// そちらに直接書いてある（application 層から infrastructure への依存を増やさないため）。
+/// ここは、その状態を再現して後始末を確かめるテストのためにある。
+#[cfg(test)]
+pub(crate) fn mark_read_only(path: &Path) -> io::Result<()> {
     let mut permissions = std::fs::metadata(path)?.permissions();
     permissions.set_readonly(true);
     std::fs::set_permissions(path, permissions)
@@ -146,13 +173,19 @@ pub fn mark_read_only(path: &Path) -> io::Result<()> {
 /// セッションのディレクトリを中身ごと消す。読み取り専用のファイルも消す。
 ///
 /// Windows の `remove_dir_all` は読み取り専用のファイルで失敗することがあるので、
-/// 先に属性を外してから消す。
+/// 先に属性を外してから消す。**消せなかったら、残ったファイルを読み取り専用に戻す**——
+/// 差分ツールがまだ開いているファイルが書き込み可能になると、編集が黙って捨てられるのを
+/// 防ぐ保護が外れる。
 pub fn remove_session(session: &Path) -> io::Result<()> {
-    clear_read_only(session);
-    std::fs::remove_dir_all(session)
+    set_read_only_recursive(session, false);
+    let result = std::fs::remove_dir_all(session);
+    if result.is_err() {
+        set_read_only_recursive(session, true);
+    }
+    result
 }
 
-fn clear_read_only(dir: &Path) {
+fn set_read_only_recursive(dir: &Path, read_only: bool) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -162,12 +195,14 @@ fn clear_read_only(dir: &Path) {
             continue;
         };
         if file_type.is_dir() {
-            clear_read_only(&path);
-        } else if let Ok(metadata) = entry.metadata() {
+            set_read_only_recursive(&path, read_only);
+        } else if file_type.is_file()
+            && let Ok(metadata) = entry.metadata()
+        {
             let mut permissions = metadata.permissions();
-            if permissions.readonly() {
+            if permissions.readonly() != read_only {
                 #[allow(clippy::permissions_set_readonly_false)]
-                permissions.set_readonly(false);
+                permissions.set_readonly(read_only);
                 let _ = std::fs::set_permissions(&path, permissions);
             }
         }
@@ -242,13 +277,24 @@ mod tests {
         assert_eq!(sanitize_file_name("com1.log"), "_com1.log");
         assert_eq!(sanitize_file_name("COM0.log"), "COM0.log");
         assert_eq!(sanitize_file_name("console.txt"), "console.txt");
+        assert_eq!(sanitize_file_name("CONIN$"), "_CONIN$");
+        assert_eq!(sanitize_file_name("conout$.txt"), "_conout$.txt");
+        assert_eq!(sanitize_file_name("COM¹.txt"), "_COM¹.txt");
+        assert_eq!(sanitize_file_name("lpt³"), "_lpt³");
+        assert_eq!(sanitize_file_name("COM10.txt"), "COM10.txt");
     }
 
     #[test]
     fn sanitize_shortens_long_names_keeping_extension() {
         let long = format!("{}.txt", "a".repeat(300));
         let short = sanitize_file_name(&long);
-        assert_eq!(short.chars().count(), MAX_NAME_CHARS);
+        assert_eq!(utf16_len(&short), MAX_NAME_UNITS);
+        assert!(short.ends_with(".txt"));
+
+        // BMP 外の文字は 1 文字で UTF-16 の 2 単位。単位で数えないと倍の長さになる。
+        let wide = format!("{}.txt", "😀".repeat(100));
+        let short = sanitize_file_name(&wide);
+        assert!(utf16_len(&short) <= MAX_NAME_UNITS, "{}", utf16_len(&short));
         assert!(short.ends_with(".txt"));
     }
 
