@@ -2391,6 +2391,20 @@ pub trait WritableFileSystem: Send + Sync {
     /// Rename an item
     fn rename(&self, target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError>;
 
+    /// 管理者の権限の確認・UAC を**出さずに**改名する（#2347）。権限が足りなければ昇格を
+    /// 提案せずアクセス拒否で失敗する。
+    ///
+    /// 用途は「後続の書き込みが昇格できない」と分かっている手順の前段——リンクで置き換える
+    /// ときの退避（`job_manager::jobs::replace_existing_with_link`）。リンクの作成は直接 API で
+    /// 昇格できないので、退避だけ昇格させると利用者が承認しても作成で止まり、巻き戻しでもう一度
+    /// 承認を求めることになる。
+    ///
+    /// 既定は [`rename`](Self::rename)（owner なし）。昇格の UI を出すのはシェル経由で改名する
+    /// ローカル FS だけで、そこだけが override する。
+    fn rename_without_elevation(&self, target: &Path, new_name: &str) -> Result<(), AppError> {
+        self.rename(target, new_name, None)
+    }
+
     /// 複数項目を改名する（一括リネーム。#2346）。`items` は `(対象, 新しい名前)`。
     ///
     /// 戻り値は**実際に改名できた項目の添字**と最初のエラー（[`RenameBatchOutcome`]）。

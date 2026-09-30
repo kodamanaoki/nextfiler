@@ -348,8 +348,8 @@ fn an_overwrite_replaces_the_file_and_marks_the_undo_info_unclean() {
     let calls = fs.get_calls();
     let rename_index = calls
         .iter()
-        .position(|c| matches!(c, CallLog::Rename(..)))
-        .expect("既存を一時名へ退避する Rename が呼ばれること");
+        .position(|c| matches!(c, CallLog::RenameWithoutElevation(..)))
+        .expect("既存を一時名へ退避する改名が呼ばれること");
     let link_index = calls
         .iter()
         .position(|c| matches!(c, CallLog::CreateLink(..)))
@@ -364,7 +364,7 @@ fn an_overwrite_replaces_the_file_and_marks_the_undo_info_unclean() {
     );
     assert_eq!(
         calls[rename_index],
-        CallLog::Rename(
+        CallLog::RenameWithoutElevation(
             PathBuf::from("C:\\dst\\a.txt"),
             "a.txt.replaced".to_string()
         )
@@ -410,16 +410,16 @@ fn a_failed_replacement_restores_the_existing_item() {
     let calls = fs.get_calls();
     let renames: Vec<&CallLog> = calls
         .iter()
-        .filter(|c| matches!(c, CallLog::Rename(..)))
+        .filter(|c| matches!(c, CallLog::RenameWithoutElevation(..)))
         .collect();
     assert_eq!(
         renames,
         vec![
-            &CallLog::Rename(
+            &CallLog::RenameWithoutElevation(
                 PathBuf::from("C:\\dst\\a.txt"),
                 "a.txt.replaced".to_string()
             ),
-            &CallLog::Rename(
+            &CallLog::RenameWithoutElevation(
                 PathBuf::from("C:\\dst\\a.txt.replaced"),
                 "a.txt".to_string()
             ),
@@ -443,6 +443,52 @@ fn a_failed_replacement_restores_the_existing_item() {
         .expect("実績は成否に関わらず載る");
     assert!(info.items.is_empty());
     assert!(!info.overwrote, "置き換えていないので上書きにも数えない");
+}
+
+/// 置き換えの退避と戻しは**昇格の UI を出しうる改名（`rename`）を使わない**（#2347）。
+///
+/// リンクの作成は昇格できないので、ローカル FS の `rename`（シェル経由）で退避すると、管理者の
+/// 権限が要る場所では確認と UAC を退避と戻しで 2 回出したうえで作成が失敗する。成功する回
+/// （退避 → 作成 → 削除）と作成が失敗する回（退避 → 作成 → 戻し）の両方で測る。
+#[test]
+fn a_replacement_never_goes_through_the_elevating_rename() {
+    for fail_create in [false, true] {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
+        if fail_create {
+            fs.errors
+                .lock()
+                .unwrap()
+                .insert(PathBuf::from("C:\\src\\a.txt"), "access denied".to_string());
+        }
+        let items = sources(&fs, &[("C:\\src\\a.txt", "a.txt")]);
+
+        let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+        let dest_fs: Arc<dyn FileSystem> = fs.clone();
+        mgr.request_create_links(
+            items,
+            PathBuf::from("C:\\dst"),
+            dest_fs,
+            LinkMode::Symbolic { relative: false },
+            None,
+            TimestampTolerance::default(),
+        );
+        notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+        let calls = fs.get_calls();
+        let unelevated = calls
+            .iter()
+            .filter(|c| matches!(c, CallLog::RenameWithoutElevation(..)))
+            .count();
+        assert_eq!(
+            unelevated,
+            if fail_create { 2 } else { 1 },
+            "退避（と失敗時の戻し）は昇格しない改名で行う（fail_create={fail_create}）: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| matches!(c, CallLog::Rename(..))),
+            "昇格の UI を出しうる改名を使っている（fail_create={fail_create}）: {calls:?}"
+        );
+    }
 }
 
 /// 既存がリンク先そのものなら「上書き」を断る（PR#2095 レビュー P1）。
@@ -471,6 +517,7 @@ fn an_overwrite_onto_the_link_target_itself_is_refused() {
         !calls.iter().any(|c| matches!(
             c,
             CallLog::Rename(..)
+                | CallLog::RenameWithoutElevation(..)
                 | CallLog::CreateLink(..)
                 | CallLog::DeleteItemsPermanently(_)
                 | CallLog::RemoveEmptyDir(_)
@@ -514,8 +561,8 @@ fn an_overwrite_of_a_directory_uses_remove_empty_dir() {
     let calls = fs.get_calls();
     let rename_index = calls
         .iter()
-        .position(|c| matches!(c, CallLog::Rename(..)))
-        .expect("既存を退避する Rename が呼ばれること");
+        .position(|c| matches!(c, CallLog::RenameWithoutElevation(..)))
+        .expect("既存を退避する改名が呼ばれること");
     let link_index = calls
         .iter()
         .position(|c| matches!(c, CallLog::CreateLink(..)))
@@ -594,13 +641,19 @@ fn an_overwrite_of_a_nonempty_directory_fails_without_deleting_it() {
     );
     let renames: Vec<&CallLog> = calls
         .iter()
-        .filter(|c| matches!(c, CallLog::Rename(..)))
+        .filter(|c| matches!(c, CallLog::RenameWithoutElevation(..)))
         .collect();
     assert_eq!(
         renames,
         vec![
-            &CallLog::Rename(PathBuf::from("C:\\dst\\dir"), "dir.replaced".to_string()),
-            &CallLog::Rename(PathBuf::from("C:\\dst\\dir.replaced"), "dir".to_string()),
+            &CallLog::RenameWithoutElevation(
+                PathBuf::from("C:\\dst\\dir"),
+                "dir.replaced".to_string()
+            ),
+            &CallLog::RenameWithoutElevation(
+                PathBuf::from("C:\\dst\\dir.replaced"),
+                "dir".to_string()
+            ),
         ],
         "退避してから元の名前へ戻すこと: {calls:?}"
     );
@@ -688,8 +741,8 @@ fn a_failing_create_link_stops_and_keeps_the_created_ones() {
     assert!(!info.clean);
 }
 
-/// 本物のローカル FS で「上書き」の置き換えが通ること（退避の改名はシェル経由なので、
-/// モックでは測れない）。既存の `dst\a.txt` がハードリンクに置き換わり、退避名
+/// 本物のローカル FS で「上書き」の置き換えが通ること（退避の改名は直接 API の
+/// `MoveFileExW` なので（#2347）、モックでは測れない）。既存の `dst\a.txt` がハードリンクに置き換わり、退避名
 /// `a.txt.replaced` は残らず、出所は無傷。
 #[test]
 fn an_overwrite_on_the_real_local_fs_replaces_the_file_with_a_hard_link() {
@@ -741,4 +794,93 @@ fn an_overwrite_on_the_real_local_fs_replaces_the_file_with_a_hard_link() {
         vec!["a.txt".to_string()],
         "宛先には置き換えた 1 件だけ"
     );
+}
+
+/// 宛先に `..` を含む打鍵（`dst\..\dst`）でも置き換えが通ること（#2347 セルフレビュー M1）。
+///
+/// 宛先ダイアログの文字列は正規化されずに `dest_dir` になる。退避の改名（`MoveFileExW`）へ
+/// verbatim 形のまま渡すと `..` が解決されず、シェル経由だった以前は通った置き換えが失敗する。
+#[test]
+fn an_overwrite_into_a_dest_dir_with_dot_dot_replaces_the_file() {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let src_dir = dir.path().join("src");
+    let dst_dir = dir.path().join("dst");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::write(src_dir.join("a.txt"), b"source").unwrap();
+    std::fs::write(dst_dir.join("a.txt"), b"existing").unwrap();
+
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let items =
+        TransferSource::all_from(vec![src_dir.join("a.txt")], vec!["a.txt".to_string()], &fs);
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    mgr.request_create_links(
+        items,
+        dst_dir.join("..").join("dst"),
+        fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let completions = notifier.completions.lock().unwrap();
+    assert!(
+        matches!(completions.last(), Some((_, Ok(())))),
+        "置き換えが成功すること: {completions:?}"
+    );
+    assert_eq!(std::fs::read(dst_dir.join("a.txt")).unwrap(), b"source");
+    assert!(!dst_dir.join("a.txt.replaced").exists());
+}
+
+/// 本物のローカル FS で**戻し**が通ること（#2347 セルフレビュー low）。
+///
+/// 中身のあるフォルダーをジャンクションで置き換えようとすると、退避（`MoveFileExW`）→
+/// ジャンクション作成 → 退避の `remove_empty_dir` が空でないので失敗 → 作ったジャンクションを
+/// 消して退避を元の名前へ戻す（`MoveFileExW`）。フォルダーは元の名前・元の中身で残る。
+#[test]
+fn a_failed_replacement_on_the_real_local_fs_restores_the_folder() {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let src_dir = dir.path().join("src");
+    let dst_dir = dir.path().join("dst");
+    std::fs::create_dir_all(src_dir.join("d")).unwrap();
+    std::fs::create_dir_all(dst_dir.join("d")).unwrap();
+    std::fs::write(dst_dir.join("d").join("child.txt"), b"child").unwrap();
+
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let items = TransferSource::all_from(vec![src_dir.join("d")], vec!["d".to_string()], &fs);
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    mgr.request_create_links(
+        items,
+        dst_dir.clone(),
+        fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let completions = notifier.completions.lock().unwrap();
+    assert!(
+        matches!(completions.last(), Some((_, Err(_)))),
+        "中身のあるフォルダーは置き換えずに失敗すること: {completions:?}"
+    );
+    let meta = std::fs::symlink_metadata(dst_dir.join("d")).expect("元の名前で残ること");
+    assert!(
+        meta.is_dir() && !meta.file_type().is_symlink(),
+        "残っているのは実フォルダー（ジャンクションではない）"
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.join("d").join("child.txt")).unwrap(),
+        b"child"
+    );
+    let names: Vec<String> = std::fs::read_dir(&dst_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["d".to_string()], "退避名は残らない");
 }

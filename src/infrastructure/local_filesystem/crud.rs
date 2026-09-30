@@ -522,6 +522,9 @@ pub(crate) fn in_use_error(code: Option<u32>, path: &Path) -> Option<AppError> {
 
 /// シェルで指せない名前の項目を `MoveFileExW` で改名する（#1706）。
 ///
+/// **昇格しない改名の実体でもある**（`LocalFileSystem::rename_without_elevation`。#2347）。
+/// シェルを通らないので、管理者の権限が要る場所でも確認と UAC を出さず、アクセス拒否で返る。
+///
 /// # 上書きしない
 ///
 /// `MOVEFILE_REPLACE_EXISTING` は**付けない**。付けると同名の既存項目をごみ箱にも残さず消す
@@ -531,21 +534,27 @@ pub(crate) fn in_use_error(code: Option<u32>, path: &Path) -> Option<AppError> {
 ///
 /// # `SHChangeNotify` は投げない
 ///
-/// 投げる相手はパス文字列で、シェルはその文字列を解析できない（この関数へ来ている時点で
-/// 解析できないと分かっている）。アプリ自身の一覧は `ReadDirectoryChangesW` 由来の監視
-/// （#536）で追随するので、通知が無くても表示は更新される。
-fn rename_without_shell(target: &Path, new_name: &str) -> Result<(), AppError> {
+/// 異常名の経路では、投げる相手のパス文字列をシェルが解析できない（この関数へ来ている時点で
+/// 解析できないと分かっている）。昇格しない改名の経路でも投げない——アプリ自身の一覧は
+/// `ReadDirectoryChangesW` 由来の監視（#536）で追随するので、通知が無くても表示は更新される。
+pub(crate) fn rename_without_shell(target: &Path, new_name: &str) -> Result<(), AppError> {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
 
+    // 昇格しない改名の経路（#2347）は、宛先ダイアログに打たれた未正規化の `dest_dir`
+    // （`C:\dst\..\dst` / ドライブ相対の `C:`）から組んだパスで来る。verbatim 形では `.` / `..`
+    // が解決されないので、先に正規化する（異常名の経路は正規化済みで、ここは冪等）。
+    let target = &crate::domain::virtual_path::normalize_path_buf(target);
     let parent = target
         .parent()
         .ok_or_else(|| AppError::InvalidPath("Invalid path: no parent".to_string().into()))?;
     let dest = parent.join(new_name);
 
     // 変換は**両側**に要る。宛先が通常の名前でも、親が異常名なら通常形式では届かない。
-    let from = win32_path::exact_wide(target);
-    let to = win32_path::exact_wide(&dest);
+    // exact 形は異常名を含むときだけ（`existing_item_wide`）——通常のパスまで exact にすると
+    // `C:\foo.\bar` のような通常名前空間なら解決できる打鍵を取り逃がす（#1198）。
+    let from = win32_path::existing_item_wide(target);
+    let to = win32_path::existing_item_wide(&dest);
 
     unsafe {
         MoveFileExW(

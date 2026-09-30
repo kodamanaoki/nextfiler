@@ -867,6 +867,19 @@ enum LinkPlacement {
 ///
 /// 戻し（2・3 の巻き戻し）が失敗した場合はログに残してエラーを返す。既存は一時名で残るので
 /// 失われはしない。
+///
+/// # 退避と戻しは昇格させない（#2347）
+///
+/// 改名は [`rename_without_elevation`] で行う。リンクの作成は直接 API で昇格できない
+/// （`docs/dev/specs/operations/elevation.md` §6）ので、シェル経由の改名で退避すると、管理者の
+/// 権限が要る場所では「確認と UAC（退避）→ 作成がアクセス拒否 → 確認と UAC（戻し）」となり、
+/// 利用者が 2 回承認しても何も起きない（戻しを拒めば既存が一時名のまま残る）。昇格しない
+/// 改名なら退避の時点でアクセス拒否になり、既存に触れずに止まる。
+///
+/// 代償: 保護されていない場所でも、既存を他のプロセスが開いていて改名できないときはシェルの
+/// 再試行 UI を出さずに失敗する（使用中なら保持者を名指しする。#1348）。
+///
+/// [`rename_without_elevation`]: crate::domain::file_system::WritableFileSystem::rename_without_elevation
 #[allow(clippy::too_many_arguments)]
 fn replace_existing_with_link(
     w: &dyn crate::domain::file_system::WritableFileSystem,
@@ -881,10 +894,10 @@ fn replace_existing_with_link(
     let backup_name = resolve_unique_name(&format!("{dest_name}.replaced"), |n| {
         name_exists(dest_fs, dest_dir, n)
     });
-    w.rename(existing, &backup_name, None)?;
+    w.rename_without_elevation(existing, &backup_name)?;
     let backup = crate::domain::fs_boundary_path::join_child(dest_dir, &backup_name);
     let restore = |why: &str| {
-        if let Err(e) = w.rename(&backup, dest_name, None) {
+        if let Err(e) = w.rename_without_elevation(&backup, dest_name) {
             log::error!(
                 "リンク作成の置き換えを巻き戻せない（{why}）: {} を {} へ戻せず: {e}",
                 backup.display(),

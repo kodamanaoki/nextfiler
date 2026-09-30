@@ -320,6 +320,16 @@ impl WritableFileSystem for LocalFileSystem {
         rename_with_logging(target, new_name, owner)
     }
 
+    fn rename_without_elevation(&self, target: &Path, new_name: &str) -> Result<(), AppError> {
+        // シェル（`IFileOperation`）を通すと保護された場所で確認と UAC が出るので、
+        // 直接 API（`MoveFileExW`）で改名する（#2347）。
+        crud::rename_without_shell(target, new_name).inspect_err(|e| {
+            log::error!(
+                "LocalFileSystem::rename_without_elevation: target={target:?}, new_name={new_name}: {e}"
+            );
+        })
+    }
+
     fn rename_batch(
         &self,
         items: &[(PathBuf, String)],
