@@ -641,16 +641,26 @@ fn build_batch_rename_record(
     if info.items.is_empty() {
         return None;
     }
-    // 突き合わせは旧パスだけで足りる。同一バッチ内に同じ旧パスは現れず（`get_selected_items` が
+    // 突き合わせは旧パスで行う。同一バッチ内に同じ旧パスは現れず（`get_selected_items` が
     // 一覧の各インデックスから 1 件ずつ組む）、両辺とも同じ `RenamePlan` のエントリのクローンなので
-    // 値が完全一致する。新パスまで見ても追加の保証は無く、照合ごとの `PathBuf` クローンだけが増える。
-    let done: std::collections::HashSet<PathBuf> =
-        info.items.into_iter().map(|(old, _)| old).collect();
+    // 値が完全一致する。
+    //
+    // 新パスは**実績の側を採る**（#2353）。投入時のエントリは計画値で、プランの後に他プロセスが
+    // 同名を作るとシェルは衝突回避で `a (2).txt` を付ける——計画上の `a.txt` のまま積むと、次の
+    // Undo が衝突相手の `a.txt` を改名する。実宛先を返さない FS では実績の新パスは計画値と同じ。
+    let actual = actual_index(&info);
     let entries: Vec<_> = pending
         .undo
         .entries
         .into_iter()
-        .filter(|e| done.contains(&e.old_path))
+        .filter_map(|mut e| {
+            let new = actual.get(e.old_path.as_path())?;
+            if **new != e.new_path {
+                e.new_name = name_of(new, std::mem::take(&mut e.new_name));
+                e.new_path = (*new).clone();
+            }
+            Some(e)
+        })
         .collect();
     if entries.is_empty() {
         return None;
@@ -2797,6 +2807,51 @@ mod tests {
             vec![
                 ("a (2).txt".to_string(), "b.txt".to_string()),
                 ("c.txt".to_string(), "e (2).txt".to_string()),
+            ]
+        );
+    }
+
+    /// #2353（PR#2355 レビュー P1）: 一括リネームの前向きの記録も、完了通知の実績（実宛先）で
+    /// 確定する。投入時のエントリは計画値で、プランの後に他プロセスが `b.txt` を作るとシェルは
+    /// `b (2).txt` を付ける——計画のまま積むと次の Undo が衝突相手の `b.txt` を改名する。実績に
+    /// 現れない項目は積まず、計画どおりの項目はそのまま。
+    #[test]
+    fn forward_batch_rename_completion_records_actual_destinations() {
+        use crate::application::batch_rename::RenamedEntry;
+        let entry = |old: &str, new: &str| RenamedEntry {
+            old_path: PathBuf::from(format!("C:\\d\\{old}")),
+            old_name: old.to_string(),
+            new_path: PathBuf::from(format!("C:\\d\\{new}")),
+            new_name: new.to_string(),
+        };
+        let pending = PendingBatchRename {
+            fs: local_fs(),
+            undo: BatchRenameUndo {
+                entries: vec![
+                    entry("a.txt", "b.txt"),
+                    entry("c.txt", "e.txt"),
+                    entry("f.txt", "g.txt"),
+                ],
+            },
+        };
+        let mut info = renamed_info(0, false);
+        info.items = vec![
+            (
+                PathBuf::from("C:\\d\\a.txt"),
+                PathBuf::from("C:\\d\\b (2).txt"),
+            ),
+            (PathBuf::from("C:\\d\\c.txt"), PathBuf::from("C:\\d\\e.txt")),
+        ];
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending
+            .insert(id, JobHistoryContext::ForwardBatchRename(pending));
+        assert!(s.apply_completion(id, false, Some(info), Vec::new()));
+        assert_eq!(
+            batch_entries(&s.undo_stack.last().expect("積まれる").record),
+            vec![
+                ("a.txt".to_string(), "b (2).txt".to_string()),
+                ("c.txt".to_string(), "e.txt".to_string()),
             ]
         );
     }

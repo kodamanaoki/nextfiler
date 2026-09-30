@@ -145,9 +145,12 @@ pub struct LandingRename {
 /// `landing_is_to` は、変更の `to` 側が着地か。Redo は記録をそのまま当てるので `true`、Undo は
 /// 打ち消し（`from` へ戻す）なので `false`。
 ///
-/// 項目の頂点の変更は「出発キーを計画上の名前へ改名したキーが着地キー」かつ「出発キーの名前が
-/// `depart_name`」で見分ける——配下の変更（`…/a/x -> …/b/x`）はこの関係を満たさない。頂点が
-/// 見つからない（ID ベースで名前からキーを組めない FS 等）項目は直さない。
+/// 項目の頂点は**変更の出発キーの祖先（自身を含む）から導く**。頂点自身の変更があるとは限らない
+/// ——付け替えはタグの付いたキーにしか作られないので、フォルダー自身は未タグで配下だけにタグが
+/// ある通常のケースでは、記録に残るのは配下の変更（`…/a/x -> …/b/x`）だけ（PR#2355 レビュー P2）。
+/// 出発キーの祖先 `Dp` のうち「名前が `depart_name`」で、`Dp` を計画上の名前へ改名したキー `Lp` の
+/// 下へ出発キーを付け替えると着地キーに一致するものが頂点。頂点が見つからない（ID ベースで名前から
+/// キーを組めない FS 等）項目は直さない。
 pub fn retarget_landings(
     changes: &[TagKeyChange],
     renames: &[LandingRename],
@@ -164,12 +167,15 @@ pub fn retarget_landings(
         .filter(|r| r.planned != r.actual)
         .filter_map(|r| {
             changes.iter().filter_map(ends).find_map(|(depart, land)| {
-                let is_top = renamed_identity_key(&depart, &r.planned).as_deref() == Some(&*land)
-                    && renamed_identity_key(&depart, &r.depart_name).as_deref() == Some(&*depart);
-                if !is_top {
-                    return None;
-                }
-                Some((land.clone(), renamed_identity_key(&land, &r.actual)?))
+                let top = key_and_ancestors(&depart).find_map(|dp| {
+                    if renamed_identity_key(dp, &r.depart_name).as_deref() != Some(dp) {
+                        return None;
+                    }
+                    let lp = renamed_identity_key(dp, &r.planned)?;
+                    (rebase_identity_key(&depart, dp, &lp).as_deref() == Some(&*land)).then_some(lp)
+                })?;
+                let actual = renamed_identity_key(&top, &r.actual)?;
+                Some((top, actual))
             })
         })
         .collect();
@@ -197,6 +203,13 @@ pub fn retarget_landings(
             other => other.clone(),
         })
         .collect()
+}
+
+/// `key` 自身と、`/` の区切りで切った祖先のキー（長い順）。正規 URL はセグメントを `/` で連ねた
+/// 形なので、区切りで切った接頭辞が祖先になる（スキーム部分の `file:` などは余分に出るが、
+/// 呼び出し側の照合で落ちる）。
+fn key_and_ancestors(key: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(key).chain(key.rmatch_indices('/').map(move |(i, _)| &key[..i]))
 }
 
 /// 出所の項目 → その項目の同一性キーの表（#2069 / #2073）。鍵は **(出所 FS, FS 境界パス)** の対。
@@ -1115,6 +1128,33 @@ mod tests {
                 moved(r"C:\w\a (2)", r"C:\w\b"),
                 moved(r"C:\w\a (2)\x.txt", r"C:\w\b\x.txt"),
                 moved(r"C:\w\c.txt", r"C:\w\e.txt"),
+            ]
+        );
+    }
+
+    /// #2353（PR#2355 レビュー P2）: フォルダー自身は未タグで配下だけにタグがある——記録に頂点の
+    /// 変更が無い——場合も、配下の着地を実際の頂点の下へ直す。頂点の変更を手がかりにすると
+    /// 何も直らず、タグは衝突相手の同名の子（`a\x.txt`）へ戻される。
+    #[test]
+    fn retarget_landings_fixes_descendants_without_a_change_for_the_top() {
+        let changes = vec![
+            moved(r"C:\w\a\x.txt", r"C:\w\b\x.txt"),
+            moved(r"C:\w\a\s\y.txt", r"C:\w\b\s\y.txt"),
+        ];
+        // Undo（`b -> a` の戻しが `a (2)` に着地）。
+        assert_eq!(
+            retarget_landings(&changes, &[landing("b", "a", "a (2)")], false),
+            vec![
+                moved(r"C:\w\a (2)\x.txt", r"C:\w\b\x.txt"),
+                moved(r"C:\w\a (2)\s\y.txt", r"C:\w\b\s\y.txt"),
+            ]
+        );
+        // Redo（`a -> b` のやり直しが `b (2)` に着地）。
+        assert_eq!(
+            retarget_landings(&changes, &[landing("a", "b", "b (2)")], true),
+            vec![
+                moved(r"C:\w\a\x.txt", r"C:\w\b (2)\x.txt"),
+                moved(r"C:\w\a\s\y.txt", r"C:\w\b (2)\s\y.txt"),
             ]
         );
     }
