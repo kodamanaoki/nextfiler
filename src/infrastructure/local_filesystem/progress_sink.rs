@@ -307,20 +307,29 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PreRenameItem(
         &self,
         _dwflags: u32,
-        _psiitem: Ref<'_, IShellItem>,
+        psiitem: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
     ) -> Result<()> {
-        self.check_cancel()
+        self.check_cancel()?;
+        self.notify_progress(
+            None,
+            None,
+            Some(ProgressSink::get_item_display(psiitem.ok())),
+        );
+        Ok(())
     }
 
     fn PostRenameItem(
         &self,
         _dwflags: u32,
-        _psiitem: Ref<'_, IShellItem>,
+        psiitem: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
-        _hrrename: HRESULT,
-        _psinewlycreated: Ref<'_, IShellItem>,
+        hrrename: HRESULT,
+        psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
+        // 一括リネーム（#2346）は 1 本の操作へ積むので、項目ごとの結末をここで捕捉する。
+        // 捕捉先が無い（単独リネーム）ときは何もしない。
+        self.capture_event(psiitem.ok(), psinewlycreated.ok(), hrrename);
         self.check_cancel()
     }
 

@@ -1130,6 +1130,8 @@ impl FileJob for RenameJob {
 pub struct BatchRenameJob {
     pub plan: crate::application::batch_rename::RenamePlan,
     pub fs: Arc<dyn FileSystem>,
+    /// 昇格確認（シェルの「管理者の権限が必要です」）の親窓（#2346）。
+    pub hwnd: Option<isize>,
 }
 
 impl FileJob for BatchRenameJob {
@@ -1143,6 +1145,7 @@ impl FileJob for BatchRenameJob {
         let outcome = crate::application::batch_rename::apply_plan(
             &self.fs,
             &self.plan,
+            self.hwnd,
             Some(ctx.cancellation_token),
             Some(ctx.progress),
         );

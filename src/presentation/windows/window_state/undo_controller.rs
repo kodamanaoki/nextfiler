@@ -1988,7 +1988,7 @@ impl UndoController {
             // 一括リネームの Undo: 逆向きのプラン（new_path → old_name を逆順）を、前向きと
             // 同じ一括リネームジョブとして投入する（#935）。
             OperationRecord::BatchRename { fs, undo } => {
-                jm.request_batch_rename(undo.to_undo_plan(), fs.clone())
+                jm.request_batch_rename(undo.to_undo_plan(), fs.clone(), hwnd)
             }
             // 属性一括変更の Undo: 各項目を旧属性へ絶対値設定する（#939）。
             OperationRecord::SetAttributes { fs, items } => {
@@ -2133,7 +2133,7 @@ impl UndoController {
             }
             // 一括リネームの Redo: 前向きのプラン（old_path → new_name）を再適用する（#935）。
             OperationRecord::BatchRename { fs, undo } => {
-                jm.request_batch_rename(undo.to_redo_plan(), fs.clone())
+                jm.request_batch_rename(undo.to_redo_plan(), fs.clone(), hwnd)
             }
             // 属性一括変更の Redo: 各項目を新属性へ絶対値設定する（#939）。
             OperationRecord::SetAttributes { fs, items } => {

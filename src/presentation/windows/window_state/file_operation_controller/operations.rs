@@ -3341,7 +3341,7 @@ impl FileOperationController {
             .filter(|p| !p.is_empty());
         state.ui.current_op_label =
             Some(OpLabel::new(crate::fl!("progress-operation-batch-rename")));
-        Self::submit_batch_rename(state, plan, undo, active_fs, follow);
+        Self::submit_batch_rename(state, plan, undo, active_fs, follow, window);
         LayoutController::restore_focus(state);
     }
 
@@ -3357,6 +3357,7 @@ impl FileOperationController {
         undo: BatchRenameUndo,
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         follow: Option<crate::application::tag_follow::TagFollowPlan>,
+        window: HWND,
     ) {
         if let Some(label) = state.ui.current_op_label.as_mut() {
             let names: Vec<String> = undo.entries.iter().map(|e| e.old_name.clone()).collect();
@@ -3370,7 +3371,7 @@ impl FileOperationController {
         let job_id = Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardBatchRename(pending)),
-            |jm| jm.request_batch_rename(plan, active_fs),
+            |jm| jm.request_batch_rename(plan, active_fs, Some(window.into())),
         );
         if let (Some(id), Some(plan)) = (job_id, follow) {
             UndoController::register_tag_follow(state, id, plan);

@@ -320,6 +320,26 @@ impl WritableFileSystem for LocalFileSystem {
         rename_with_logging(target, new_name, owner)
     }
 
+    fn rename_batch(
+        &self,
+        items: &[(PathBuf, String)],
+        owner: Option<isize>,
+        cancel: Option<&AtomicBool>,
+        progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+    ) -> crate::domain::file_system::RenameBatchOutcome {
+        log::info!("LocalFileSystem::rename_batch: {} items", items.len());
+        let outcome = crud::rename_batch(items, owner, cancel, progress);
+        match &outcome.error {
+            None => log::info!("LocalFileSystem::rename_batch: Success"),
+            Some(e) => log::error!(
+                "LocalFileSystem::rename_batch: Failed after {} renamed - {}",
+                outcome.renamed.len(),
+                e
+            ),
+        }
+        outcome
+    }
+
     fn delete_items(
         &self,
         paths: &[PathBuf],

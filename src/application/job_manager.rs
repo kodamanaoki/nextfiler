@@ -1215,11 +1215,16 @@ impl JobManager {
         &self,
         plan: crate::application::batch_rename::RenamePlan,
         fs: Arc<dyn FileSystem>,
+        hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
         if !plan.has_applicable() {
             return None;
         }
-        Some(self.submit(Box::new(BatchRenameJob { plan, fs })))
+        Some(self.submit(Box::new(BatchRenameJob {
+            plan,
+            fs,
+            hwnd: hwnd.map(|h| h.0),
+        })))
     }
 
     /// 複数対象の属性を一括変更する（#939）。`entries` は各 `(パス, 設定する完全な属性値)`。
