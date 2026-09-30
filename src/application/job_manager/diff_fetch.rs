@@ -62,7 +62,8 @@ impl DiffFetchJob {
         match result {
             Ok(written) => {
                 // 読み取り専用にする。一時ファイルを差分ツールで編集して保存しても元へは戻らない
-                // ので、ツール側に「読み取り専用」と表示させ、編集が黙って捨てられないようにする。
+                // ので、保存の時点でツールに止めさせる（WinMerge は上書きするかを尋ねる。属性を
+                // 画面に出すかはツール次第で、WinMerge は出さない）。
                 let mut permissions = std::fs::metadata(&target.dest)?.permissions();
                 permissions.set_readonly(true);
                 std::fs::set_permissions(&target.dest, permissions)?;
