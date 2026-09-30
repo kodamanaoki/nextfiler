@@ -40,6 +40,13 @@ pub fn templates() -> &'static [ShellNewTemplate] {
 /// テンプレートから `dest` を作る。既存ファイルは上書きしない（呼び出し側が一意名を決めてから
 /// 渡す規約。`Data` / `NullFile` は `create_new` で、`FileName` は事前存在チェックで担保する）。
 pub fn create_from_template(template: &ShellNewTemplate, dest: &Path) -> Result<(), AppError> {
+    // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
+    create_from_template_inner(template, dest).map_err(|e| {
+        crate::infrastructure::local_filesystem::write_denied::admin_required_or(e, dest)
+    })
+}
+
+fn create_from_template_inner(template: &ShellNewTemplate, dest: &Path) -> Result<(), AppError> {
     match &template.content {
         ShellNewContent::NullFile => Ok(std::fs::File::create_new(dest).map(|_| ())?),
         ShellNewContent::Data(bytes) => {

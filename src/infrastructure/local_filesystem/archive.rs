@@ -7,6 +7,7 @@ use crate::infrastructure::local_filesystem::archive_source::{ArchiveSource, Sou
 use crate::infrastructure::local_filesystem::extract_output::{
     ExtractOutput, OutputMode, OutputOpener, retry_transient_io,
 };
+use crate::infrastructure::local_filesystem::write_denied;
 use crate::infrastructure::sevenz_provider::sevenz_failure_or_io;
 use crate::infrastructure::transfer_utils::{
     ProgressCallback, check_cancellation, notify_progress,
@@ -237,6 +238,11 @@ fn zstd_level(level: CompressionLevel) -> i32 {
     }
 }
 
+/// 書庫の出力ファイルを作る。直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
+fn create_archive_file(dest: &Path) -> Result<File, AppError> {
+    File::create(dest).map_err(|e| write_denied::admin_required_or(AppError::Io(e), dest))
+}
+
 fn write_zip(
     srcs: &[PathBuf],
     dest: &Path,
@@ -244,7 +250,7 @@ fn write_zip(
     level: CompressionLevel,
     ctx: &WriteContext<'_>,
 ) -> Result<(), AppError> {
-    let file = File::create(dest).map_err(AppError::Io)?;
+    let file = create_archive_file(dest)?;
     let mut zip = zip::ZipWriter::new(file);
     let (method, compression_level) = zip_method_and_level(level);
     let options = SimpleFileOptions::default()
@@ -509,12 +515,12 @@ fn compress_items_inner(
         ArchiveFormat::SevenZ => write_7z(srcs, dest, password, level, &ctx),
         // TAR は器だけで圧縮を持たない（`compression_levels()` が空）。レベルは使わない。
         ArchiveFormat::Tar => {
-            let file = File::create(dest).map_err(AppError::Io)?;
+            let file = create_archive_file(dest)?;
             write_tar_into(file, srcs, &ctx)?;
             Ok(())
         }
         ArchiveFormat::TarGz => {
-            let file = File::create(dest).map_err(AppError::Io)?;
+            let file = create_archive_file(dest)?;
             let encoder =
                 flate2::write::GzEncoder::new(file, flate2::Compression::new(gzip_level(level)));
             write_tar_into(encoder, srcs, &ctx)?
@@ -523,7 +529,7 @@ fn compress_items_inner(
             Ok(())
         }
         ArchiveFormat::TarBz2 => {
-            let file = File::create(dest).map_err(AppError::Io)?;
+            let file = create_archive_file(dest)?;
             let encoder =
                 bzip2::write::BzEncoder::new(file, bzip2::Compression::new(bzip2_level(level)));
             write_tar_into(encoder, srcs, &ctx)?
@@ -532,7 +538,7 @@ fn compress_items_inner(
             Ok(())
         }
         ArchiveFormat::TarXz => {
-            let file = File::create(dest).map_err(AppError::Io)?;
+            let file = create_archive_file(dest)?;
             let encoder = xz2::write::XzEncoder::new(file, xz_level(level));
             write_tar_into(encoder, srcs, &ctx)?
                 .finish()
@@ -540,7 +546,7 @@ fn compress_items_inner(
             Ok(())
         }
         ArchiveFormat::TarZst => {
-            let file = File::create(dest).map_err(AppError::Io)?;
+            let file = create_archive_file(dest)?;
             let encoder =
                 zstd::stream::write::Encoder::new(file, zstd_level(level)).map_err(AppError::Io)?;
             write_tar_into(encoder, srcs, &ctx)?
@@ -1031,18 +1037,21 @@ fn extract_entry(
     match (target, body) {
         (_, EntryBody::Skip) => {}
         (Some(outpath), EntryBody::Directory) => {
-            ctx.create_dir_all(&outpath).map_err(io)?;
+            // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
+            ctx.create_dir_all(&outpath)
+                .map_err(|e| write_denied::admin_required_or(io(e), &outpath))?;
         }
         (Some(outpath), EntryBody::File(reader)) => {
             if let Some(parent) = outpath.parent()
                 && !parent.exists()
             {
-                ctx.create_dir_all(parent).map_err(io)?;
+                ctx.create_dir_all(parent)
+                    .map_err(|e| write_denied::admin_required_or(io(e), parent))?;
             }
             // 書き口（#2081）。NAS 宛てなら `create` / `write` / 末尾の切り詰めの一過性
             // ネットワークエラーを開き直して再開する。ローカル宛ては今までどおり。
             let mut out = ExtractOutput::create(&outpath, ctx.output_mode, ctx.cancellation_token)
-                .map_err(io)?;
+                .map_err(|e| write_denied::admin_required_or(io(e), &outpath))?;
             let outcome =
                 write_entry(reader, &mut out, ctx.cancellation_token).and_then(|copied| {
                     // **書けた量が申告と違うなら成功で返さない**（#1691）。復号器は壊れた
@@ -1874,7 +1883,9 @@ fn extract_items_inner(
     // 展開先の実パスを 1 回だけ求め、以降の全エントリでこれと照合する（PR#1282 レビュー P2）。
     // `canonicalize` は実在するパスにしか使えないので、先に作る。エントリごとに解決し直さない
     // のは、途中で展開先自身が差し替えられても基準がぶれないようにするため。
-    std::fs::create_dir_all(dest).map_err(AppError::Io)?;
+    // 展開先ルートの作成は書き込み。直後の canonicalize は読みなので写さない（#2343）。
+    std::fs::create_dir_all(dest)
+        .map_err(|e| write_denied::admin_required_or(AppError::Io(e), dest))?;
     let dest_real = std::fs::canonicalize(dest).map_err(AppError::Io)?;
 
     let req = ExtractRequest {

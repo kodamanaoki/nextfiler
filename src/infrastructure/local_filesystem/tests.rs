@@ -2754,6 +2754,34 @@ fn open_write_on_a_locked_file_is_file_in_use() {
     );
 }
 
+/// 読み取り専用の既存ファイルへ `open_write` すると Win32 5 になり、専用の
+/// `AppError::WriteAccessDenied`（書き込んだ対象のパスつき）で返ること（#2343）。
+#[test]
+fn open_write_on_a_read_only_file_is_write_access_denied() {
+    use crate::domain::error::AppError;
+
+    let temp_dir = TempDir::new().expect("temp dir");
+    let path = temp_dir.path().join("ro.txt");
+    std::fs::write(&path, b"x").expect("write");
+    let mut perms = std::fs::metadata(&path).expect("meta").permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&path, perms).expect("set readonly");
+
+    let fs = LocalFileSystem::new();
+    let result = fs.open_write(&path, None, None, None);
+
+    // 後始末のため、表明の前に属性を戻す。
+    let mut perms = std::fs::metadata(&path).expect("meta").permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&path, perms).expect("clear readonly");
+
+    let Err(AppError::WriteAccessDenied(p)) = result else {
+        panic!("読み取り専用ファイルへの書き込みは WriteAccessDenied になるはず");
+    };
+    assert!(p.ends_with("ro.txt"), "p={p}");
+}
+
 #[test]
 fn test_update_timestamps_nonexistent_file_returns_error() {
     let _com = ComScope::new();
