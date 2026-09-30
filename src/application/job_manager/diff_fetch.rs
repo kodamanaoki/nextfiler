@@ -82,7 +82,16 @@ impl DiffFetchJob {
         report: &dyn Fn(u64, &str),
         done_bytes: u64,
     ) -> Result<u64, AppError> {
-        let mut reader = target.fs.open_read(&target.path)?;
+        // 利用者が明示的に始めた取り出しなので、暗号化書庫の鍵を尋ねてよい（コピーと同じ扱い、
+        // #2187）。`open_read` は預かり所に鍵が無ければ黙って失敗する入口で、使うと暗号化
+        // エントリの比較がパスワードを一度も尋ねずにエラーで終わる。
+        let password = ctx.archive_password.map(|store| {
+            crate::application::archive_password::JobArchivePassword::new(store, ctx.ui)
+        });
+        let source = password
+            .as_ref()
+            .map(|p| p as &dyn crate::domain::file_system::ArchivePasswordSource);
+        let mut reader = target.fs.open_read_with_password(&target.path, source)?;
         let mut writer = std::io::BufWriter::new(std::fs::File::create(&target.dest)?);
         let mut buffer = vec![0u8; CHUNK];
         let mut written = 0u64;

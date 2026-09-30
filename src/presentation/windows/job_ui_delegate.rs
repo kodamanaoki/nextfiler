@@ -49,7 +49,8 @@ use windows::Win32::Graphics::Gdi::HFONT;
 ///   [`ask_overwrite`] と [`ask_archive_password`] が通り、**1 枚が閉じるまで次は開かない**
 ///   ——2 本目のワーカーは門で待つだけで、自分のモーダルループには入らない。
 ///   `JobContext::ui` を叩く型は `CopyJob` / `MoveJob` / `ExtractJob` / `SyncApplyJob` /
-///   `CreateLinksJob`（#1342）の 5 つ（`tests/job_ui_modal_premise_test.rs` が集合を固定）で、
+///   `CreateLinksJob`（#1342）/ `DiffFetchJob`（#1382。差分ツール用の取得で暗号化書庫の鍵を
+///   尋ねる）の 6 つ（`tests/job_ui_modal_premise_test.rs` が集合を固定）で、
 ///   どれも `Arc<dyn JobUiDelegate>` 越しに**この 1 インスタンス**へ届くので、門はここに 1 つ
 ///   あれば全経路を覆う。
 ///

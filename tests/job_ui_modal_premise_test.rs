@@ -50,13 +50,15 @@ use syn::visit::Visit;
 
 /// `JobContext::ui` を叩くと文書化されているジョブ型。`Win32JobUiDelegate` の module doc と
 /// `docs/dev/architecture/job_queue_visibility.md`（前提 3）が同じ 5 つを挙げている
-/// （5 つ目の `CreateLinksJob` は #1342。宛先の同名衝突をコピーと同じ `ConflictResolver` で捌く）。
-const DOCUMENTED_USERS: [&str; 5] = [
+/// （5 つ目の `CreateLinksJob` は #1342。宛先の同名衝突をコピーと同じ `ConflictResolver` で捌く。
+/// 6 つ目の `DiffFetchJob` は #1382。差分ツールへ渡す取得で暗号化書庫の鍵を尋ねる）。
+const DOCUMENTED_USERS: [&str; 6] = [
     "CopyJob",
     "MoveJob",
     "ExtractJob",
     "SyncApplyJob",
     "CreateLinksJob",
+    "DiffFetchJob",
 ];
 
 /// ジョブのトレイト。陽性対照で「4 型の impl が見えている」ことを数えるのに使う。
@@ -66,8 +68,8 @@ const JOB_TRAIT: &str = "FileJob";
 ///
 /// 1 型 1 件ではない——`CopyJob` / `MoveJob` は `ConflictResolver`（上書き確認）と
 /// `JobArchivePassword`（書庫から外へ運ぶときの鍵の調達先、#2187）の 2 件ずつ持つ。
-/// `ExtractJob` / `SyncApplyJob` / `CreateLinksJob` は 1 件ずつ。
-const KNOWN_USE_COUNT: usize = 7;
+/// `ExtractJob` / `SyncApplyJob` / `CreateLinksJob` / `DiffFetchJob` は 1 件ずつ。
+const KNOWN_USE_COUNT: usize = 8;
 
 /// `ctx.ui` の参照 1 件。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -329,11 +331,23 @@ fn the_scan_finds_the_known_uses() {
         "`ctx.ui` の参照は {KNOWN_USE_COUNT} 件のはず: {:?}",
         scan.ui_uses
     );
+    // 参照は `jobs.rs` と、ジョブを別ファイルに切り出した `diff_fetch.rs`（#1382）にだけある。
+    // それ以外の場所で拾えたなら、走査器がジョブ以外を見ている。
     assert!(
+        scan.ui_uses.iter().all(|u| matches!(
+            u.file.as_str(),
+            "src/application/job_manager/jobs.rs" | "src/application/job_manager/diff_fetch.rs"
+        )),
+        "参照は `jobs.rs` と `diff_fetch.rs` にだけあるはず: {:?}",
+        scan.ui_uses
+    );
+    assert_eq!(
         scan.ui_uses
             .iter()
-            .all(|u| u.file == "src/application/job_manager/jobs.rs"),
-        "参照はすべて `jobs.rs` にあるはず: {:?}",
+            .filter(|u| u.file == "src/application/job_manager/diff_fetch.rs")
+            .count(),
+        1,
+        "`DiffFetchJob` の参照（鍵の調達先）は 1 件のはず: {:?}",
         scan.ui_uses
     );
     // `SyncApplyJob` の参照は inherent impl にある。ここが trait impl 扱いで拾われている

@@ -1163,6 +1163,7 @@ mod tests {
             ("toast-diff-kind-mismatch", false),
             ("toast-diff-remote-folder", false),
             ("toast-diff-too-long", false),
+            ("toast-diff-not-fetchable", false),
         ];
         let width = TOAST_WIDTH - text_left_padding(true) - TOAST_TEXT_RIGHT_PADDING;
 

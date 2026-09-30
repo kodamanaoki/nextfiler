@@ -66,6 +66,13 @@ pub(crate) enum DiffBlocked {
     /// フォルダー比較はローカル同士だけ（取得して渡す対象はファイルのみ）。
     RemoteFolder,
     TooLong,
+    /// ごみ箱の中の項目（#1672）。`E` / `X` と同じ理由・同じ文言で断る。
+    InRecycleBin,
+    /// 横断集約一覧の行から出所 FS を解決できなかった（サインアウト等）。`E` と同じ扱い。
+    Unresolvable,
+    /// シェル名前空間（ライブラリ等）の項目。OS のパスを持つとは限らず、`open_read` も
+    /// 実装していないので、取得に回すと原因の分からない読み取りエラーで終わる。
+    NotFetchable,
 }
 
 impl From<DiffPairError> for DiffBlocked {
@@ -115,6 +122,16 @@ impl DiffController {
     /// （[`FileExecuteController::notify_error`]）。
     pub fn run(state: &mut WindowState, window: HWND) {
         match Self::plan(state, diff_tool::detect_winmerge) {
+            // ごみ箱と解決できない行は `E` / `X` と同じ通知にする（同じ項目に別の操作をして
+            // 別のことを言われる状態を作らない）。
+            DiffPlan::Warn(DiffBlocked::InRecycleBin) => FileExecuteController::notify_error(
+                window,
+                &crate::domain::error::AppError::RecycleBinItemNotOpenable,
+            ),
+            DiffPlan::Warn(DiffBlocked::Unresolvable) => FileExecuteController::notify_error(
+                window,
+                &crate::domain::error::AppError::ExternalOpenUnavailable,
+            ),
             DiffPlan::Warn(reason) => Self::show_warning(state, Self::message(reason)),
             DiffPlan::Local {
                 command,
@@ -171,11 +188,22 @@ impl DiffController {
         };
         let (left_pane, right_pane) = (pane_of(&left), pane_of(&right));
 
-        let Some(left_side) = Self::resolve_side(state, left_pane, &left.item) else {
-            return DiffPlan::Warn(DiffBlocked::NeedsTwo);
+        // ごみ箱の項目は開かない（#1672）。行のパスは実在するローカルパスなので、塞がないと
+        // 削除済みファイルが差分ツールで開く。`E` / `X` と同じ述語。
+        if [&left.item, &right.item]
+            .iter()
+            .any(|item| crate::domain::virtual_path::is_recycle_bin_internal_path(&item.path))
+        {
+            return DiffPlan::Warn(DiffBlocked::InRecycleBin);
+        }
+
+        let left_side = match Self::resolve_side(state, left_pane, &left.item) {
+            Ok(side) => side,
+            Err(reason) => return DiffPlan::Warn(reason),
         };
-        let Some(right_side) = Self::resolve_side(state, right_pane, &right.item) else {
-            return DiffPlan::Warn(DiffBlocked::NeedsTwo);
+        let right_side = match Self::resolve_side(state, right_pane, &right.item) {
+            Ok(side) => side,
+            Err(reason) => return DiffPlan::Warn(reason),
         };
 
         match (left_side, right_side) {
@@ -217,17 +245,26 @@ impl DiffController {
         }
     }
 
-    /// 行を比較の片側へ解決する。`None` は FS を引けなかった（ログは `open_target` が出す）。
+    /// 行を比較の片側へ解決する。
+    ///
+    /// - ローカル実体の FS → そのまま渡す。
+    /// - OS シェルの名前空間（ローカル実体とは別の `as_shell_actionable` を持つ FS）→ 断る。
+    ///   取得に使う `open_read` を実装していない。
+    /// - それ以外（クラウド・接続型・書庫）→ 取得して渡す。
+    /// - FS を引けなかった（ログは `open_target` が出す）→ 断る。
     fn resolve_side(
         state: &mut WindowState,
         pane_index: usize,
         item: &FileItem,
-    ) -> Option<DiffSide> {
-        let (fs, path) = FileExecuteController::open_target(state, pane_index, &item.path)?;
+    ) -> Result<DiffSide, DiffBlocked> {
+        let (fs, path) = FileExecuteController::open_target(state, pane_index, &item.path)
+            .ok_or(DiffBlocked::Unresolvable)?;
         if is_same_shell_backend(fs.as_ref(), state.services.file_system.as_ref()) {
-            Some(DiffSide::Local(path))
+            Ok(DiffSide::Local(path))
+        } else if fs.as_shell_actionable().is_some() {
+            Err(DiffBlocked::NotFetchable)
         } else {
-            Some(DiffSide::Remote {
+            Ok(DiffSide::Remote {
                 fs,
                 path,
                 name: item.name.clone(),
@@ -361,6 +398,12 @@ impl DiffController {
             DiffBlocked::KindMismatch => crate::fl!("toast-diff-kind-mismatch"),
             DiffBlocked::RemoteFolder => crate::fl!("toast-diff-remote-folder"),
             DiffBlocked::TooLong => crate::fl!("toast-diff-too-long"),
+            DiffBlocked::NotFetchable => crate::fl!("toast-diff-not-fetchable"),
+            // `run` がエラー通知へ振り分けるので、ここへは来ない（来ても案内として成り立つ
+            // 文言を返す）。
+            DiffBlocked::InRecycleBin | DiffBlocked::Unresolvable => {
+                crate::fl!("toast-diff-not-fetchable")
+            }
         }
     }
 
@@ -376,7 +419,7 @@ impl DiffController {
 mod tests {
     use super::*;
     use crate::presentation::windows::window_state::pane_test_support::{
-        create_test_state_with_fs, mk_item,
+        create_test_state_with_fs, mk_item, push_second_pane,
     };
     use crate::tests::mocks::{MockFileSystem, MockListView};
 
@@ -469,5 +512,136 @@ mod tests {
             !session.exists(),
             "キャンセルした取得の一時ディレクトリが残っている"
         );
+    }
+
+    // ---- 2 ペイン（#1382 の再レビュー指摘: `plan` の 2 ペイン経路を固める） ----
+
+    fn file(name: &str) -> FileItem {
+        mk_item(name)
+    }
+
+    fn folder(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            std::path::PathBuf::from(format!("C:\\{name}")),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// カーソルだけを持つ一覧（マーク 0 件）をペインへ据える。
+    fn put_cursor(state: &mut WindowState, pane_index: usize, item: FileItem) {
+        let mock = MockListView::new();
+        mock.model_items.lock().unwrap().push(item);
+        *mock.item_count.lock().unwrap() = 1;
+        *mock.selected_index.lock().unwrap() = Some(0);
+        state.ui.pane_manager.panes[pane_index]
+            .active_tab_mut()
+            .list_view = Some(Box::new(mock));
+    }
+
+    /// ペインのカレントの FS を差し替える（ローカル以外の場所を開いた状態）。
+    fn open_fs(state: &mut WindowState, pane_index: usize, fs: Arc<dyn FileSystem>) {
+        use crate::application::navigator::{NavCommit, NavKind};
+        state.ui.pane_manager.panes[pane_index]
+            .active_tab_mut()
+            .navigator
+            .begin_navigation(NavCommit {
+                path: crate::domain::virtual_path::VirtualPath::from_physical(
+                    std::path::PathBuf::from("C:\\"),
+                ),
+                fs,
+                kind: NavKind::Push,
+                target_name: None,
+            });
+    }
+
+    /// 左右にカーソル項目を置いた 2 ペイン。両ペインともローカル実体 FS、アクティブは右。
+    fn dual(left: FileItem, right: FileItem) -> WindowState {
+        let mut state = state_with_cursor(Some(r#""C:\tools\diff.exe""#));
+        push_second_pane(&mut state);
+        put_cursor(&mut state, 0, left);
+        put_cursor(&mut state, 1, right);
+        state.ui.pane_manager.set_active_pane_index(1);
+        state
+    }
+
+    fn plan(state: &mut WindowState) -> DiffPlan {
+        DiffController::plan(state, || None)
+    }
+
+    #[test]
+    fn local_pair_in_two_panes_is_planned_as_local_left_pane_first() {
+        let mut state = dual(file("a.txt"), file("b.txt"));
+        let DiffPlan::Local { left, right, .. } = plan(&mut state) else {
+            panic!("ローカル同士はそのまま渡すはず");
+        };
+        assert_eq!(left, std::path::PathBuf::from("C:\\a.txt"));
+        assert_eq!(right, std::path::PathBuf::from("C:\\b.txt"));
+    }
+
+    /// アクティブが右のとき、左の項目は**左ペインの FS** で解く。取り違えるとクラウドの
+    /// 項目をローカルとして渡す（または逆）。
+    #[test]
+    fn right_active_resolves_the_left_item_on_the_left_pane_fs() {
+        let mut state = dual(file("remote.txt"), file("b.txt"));
+        let remote: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        open_fs(&mut state, 0, remote.clone());
+
+        let DiffPlan::Remote { left, right, .. } = plan(&mut state) else {
+            panic!("左がリモートなら取得に回すはず");
+        };
+        let DiffSide::Remote { fs, name, .. } = left else {
+            panic!("左はリモート側として解かれるはず");
+        };
+        assert_eq!(name, "remote.txt");
+        assert!(
+            std::ptr::eq(
+                Arc::as_ptr(&fs) as *const (),
+                Arc::as_ptr(&remote) as *const ()
+            ),
+            "左の項目は左ペインの FS で解くこと"
+        );
+        assert!(matches!(right, DiffSide::Local(ref p) if p == std::path::Path::new("C:\\b.txt")));
+    }
+
+    #[test]
+    fn remote_folder_is_refused() {
+        let mut state = dual(folder("dir"), folder("other"));
+        open_fs(&mut state, 0, Arc::new(MockFileSystem::new(vec![])));
+        assert!(matches!(
+            plan(&mut state),
+            DiffPlan::Warn(DiffBlocked::RemoteFolder)
+        ));
+    }
+
+    /// ごみ箱の項目は、削除済みファイルを開かないよう事前に断る（`E` / `X` と同じ, #1672）。
+    #[test]
+    fn recycle_bin_item_is_refused() {
+        let mut recycled = file("x.txt");
+        recycled.path = std::path::PathBuf::from("C:\\$Recycle.Bin\\S-1-5-21\\$R1.txt");
+        let mut state = dual(recycled, file("b.txt"));
+        assert!(matches!(
+            plan(&mut state),
+            DiffPlan::Warn(DiffBlocked::InRecycleBin)
+        ));
+    }
+
+    /// ローカル実体とは別のシェル名前空間は取得に回さない（`open_read` が無く、進捗の後に
+    /// 原因の分からない読み取りエラーになる）。
+    #[test]
+    fn shell_namespace_item_is_not_fetched() {
+        let mut state = dual(file("lib.txt"), file("b.txt"));
+        open_fs(
+            &mut state,
+            0,
+            Arc::new(MockFileSystem::new(vec![]).shell_actionable()),
+        );
+        assert!(matches!(
+            plan(&mut state),
+            DiffPlan::Warn(DiffBlocked::NotFetchable)
+        ));
     }
 }

@@ -89,6 +89,7 @@ toast-diff-needs-two = 比較する 2 件を選んでください
 toast-diff-kind-mismatch = ファイルとフォルダーは比較できません
 toast-diff-remote-folder = フォルダーの比較はローカル同士だけです
 toast-diff-too-long = コマンドラインが長すぎて起動できません
+toast-diff-not-fetchable = この場所の項目は差分ツールへ渡せません
 toast-user-command-not-configured = 外部コマンドが登録されていません
 toast-user-command-none-for-target = 選択中の項目に一致する外部コマンドがありません
 toast-user-command-local-only = 外部コマンドに渡せるのはローカル項目だけです

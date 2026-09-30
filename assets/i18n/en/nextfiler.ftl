@@ -89,6 +89,7 @@ toast-diff-needs-two = Pick two items to compare
 toast-diff-kind-mismatch = A file and a folder cannot be compared
 toast-diff-remote-folder = Only local folders can be compared
 toast-diff-too-long = The command line is too long
+toast-diff-not-fetchable = Items here cannot go to the diff tool
 toast-user-command-not-configured = No external command is registered
 toast-user-command-none-for-target = No external command matches the selected items
 toast-user-command-local-only = Only local items can be passed to external commands
