@@ -202,49 +202,24 @@ pub fn create_file(parent_path: &Path, base_name: &str) -> Result<PathBuf, AppEr
 ///
 /// **新しい名前の検証は緩めない。** 通すのは「実在する異常名を**直す**」方向だけで、`foo.txt` を
 /// `foo.` へ改名する（＝異常名を**作る**）のは引き続き `validate_new_file_name` が弾く。
+///
+/// # 1 件の [`rename_batch`] として走らせる（#2346）
+///
+/// 経路の分け方・フラグ・改名できたかの判定は一括リネームと同じにしてある。以前は
+/// `PerformOperations` の戻り値だけを見ていたため、管理者の権限が要る場所の確認で「スキップ」を
+/// 押すと**何も改名されないのに `Ok` が返り**、成功として履歴に載った（実測。`elevation_probe`）。
+/// 顛末で判定すると、これはキャンセルとして返る。
 pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
-    validation::validate_new_file_name(new_name)?;
-    let target = crate::domain::virtual_path::normalize_path_buf(target);
-    if win32_path::has_shell_unaddressable_component(&target) {
-        return rename_without_shell(&target, new_name);
+    let outcome = rename_batch(
+        &[(target.to_path_buf(), new_name.to_string())],
+        owner,
+        None,
+        None,
+    );
+    match outcome.error {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    let owner_hwnd = owner
-        .map(|h| HWND(h as *mut _))
-        .unwrap_or(HWND(std::ptr::null_mut()));
-    let file_op: IFileOperation = unsafe {
-        CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| AppError::Io(e.into()))?
-    };
-
-    unsafe {
-        if !owner_hwnd.0.is_null() {
-            let _ = file_op.SetOwnerWindow(owner_hwnd);
-        }
-        // FOF_SILENT でシェル標準の進捗ダイアログを抑止する（#1021）。衝突は
-        // FOF_RENAMEONCOLLISION で自動解決するため確認 UI は不要で、Explorer も単一
-        // リネームでは進捗を出さない。エラー UI（FOF_NOERRORUI）は付けず従来どおり出す。
-        file_op
-            .SetOperationFlags(FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION | FOF_SILENT)
-            .map_err(|e| AppError::Io(e.into()))?;
-
-        let path_wide = to_wide(target.as_os_str());
-        let new_name_wide: Vec<u16> = new_name.encode_utf16().chain(std::iter::once(0)).collect();
-
-        let shell_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(path_wide.as_ptr()), None)
-            .map_err(|e| AppError::Io(e.into()))?;
-
-        file_op
-            .RenameItem(&shell_item, PCWSTR(new_name_wide.as_ptr()), None)
-            .map_err(|e| AppError::Io(e.into()))?;
-        let op_res = file_op.PerformOperations();
-        if let Err(e) = op_res {
-            let code = e.code().0 as u32;
-            if win32_error_codes::is_cancelled(code) {
-                return Err(AppError::OperationCancelled);
-            }
-            return Err(AppError::Io(e.into()));
-        }
-    }
-    Ok(())
 }
 
 /// 複数項目を **1 本の `IFileOperation`** で改名する（一括リネーム。#2346）。

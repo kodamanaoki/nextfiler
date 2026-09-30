@@ -1218,6 +1218,40 @@ fn probe_app_batch_rename() {
         println!("  押した窓: {p:?}");
     }
     println!("  open の中身: {:?}", walk(&sb.open));
+
+    // D: 単独の rename（`crud::rename`）で使用中の項目をスキップすると何が返るか。
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(open.join("b.txt"))
+        .expect("排他で開く");
+    let target = open.join("b.txt");
+    let (r, w) = observe("D", move || {
+        crud::rename(&target, "b3.txt", None).map_err(|e| format!("{e:?}"))
+    });
+    drop(held);
+    report(
+        "D 単独 rename で使用中の項目（出た窓を記録して閉じる）",
+        &r,
+        &w,
+        &sb,
+    );
+    println!("  open の中身: {:?}", walk(&sb.open));
+
+    // E: 単独の rename で、保護された場所の確認に「スキップ」を押すと何が返るか（UAC は出ない）。
+    let target = sb.locked.join("a.txt");
+    let (r, pressed) = drive_button("E", "スキップ", move || {
+        crud::rename(&target, "a3.txt", None).map_err(|e| format!("{e:?}"))
+    });
+    println!("\n=== E 単独 rename（保護）で確認をスキップ ===");
+    println!("  結果: {r:?}（押した窓 {} 枚）", pressed.len());
+    println!("  locked の中身: {:?}", walk(&sb.locked));
+    let items = items_of(&[(sb.locked.join("a.txt"), "a3.txt")]);
+    let (r, pressed) = drive_button("E2", "スキップ", move || {
+        crud::rename_batch(&items, None, None, None)
+    });
+    println!("\n=== E2 rename_batch 1 件（保護）で確認をスキップ ===");
+    println!("  結果: {r:?}（押した窓 {} 枚）", pressed.len());
 }
 
 /// **UAC に利用者が【はい】を 1 回押す前提**。C: アプリの `rename_batch` × 3（保護）→ 続行。
