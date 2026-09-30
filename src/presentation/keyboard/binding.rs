@@ -1109,6 +1109,31 @@ pub fn focus_independent_command_for(chord: Chord, scope: Scope) -> Option<usize
     focus_independent_command_for_in(table(), chord, scope)
 }
 
+/// 一覧 / ツリーで押された `chord` について、グローバル段がフォーカス非依存コマンドとして
+/// 先取りしてよいならその Command ID（#1351）。
+///
+/// **二段ストロークのプレフィックスには譲る。** マージは完全一致の単打しか外さないので、
+/// `"Shift+F1 K"` を書いても既定の `F1`（ヘルプ）は残り、[`focus_independent_command_for`] は
+/// 修飾フォールバックで `Shift+F1` → `F1` を引いてしまう。グローバル段は `dispatch` より手前に
+/// あるので、ここで譲らないと一覧で `Shift+F1` を押してもヘルプが開き、待ちに入れない。
+/// 入力欄（アドレスバー等）では二段を始めないので、そちらは [`focus_independent_command_for`]
+/// をそのまま使う。
+pub fn focus_independent_command_in_view(chord: Chord, scope: Scope) -> Option<usize> {
+    focus_independent_command_in_view_of(table(), chord, scope)
+}
+
+/// [`focus_independent_command_in_view`] の本体。引く束縛表を明示的に受け取る。
+fn focus_independent_command_in_view_of(
+    table: &[Binding],
+    chord: Chord,
+    scope: Scope,
+) -> Option<usize> {
+    if is_prefix_in(table, chord, scope) {
+        return None;
+    }
+    focus_independent_command_for_in(table, chord, scope)
+}
+
 /// [`focus_independent_command_for`] の本体。引く束縛表を明示的に受け取る（[`command_for_in`]
 /// と同じ理由で、**利用者が割り当てた表**での結果をグローバルな [`RESOLVED`] を触らずに
 /// 確かめられるようにするため——既定束縛を配っていないコマンド（#1408 の送り）は、割り当て後の
@@ -1579,6 +1604,44 @@ mod tests {
     /// 結果「そこに居ると閉じられない」片道の状態ができたため。
     ///
     /// [`GlobalKeyHandler`]: super::handlers::global::GlobalKeyHandler
+    /// 一覧 / ツリーでは、グローバル段のフォーカス非依存コマンドが二段ストロークの
+    /// プレフィックスに譲る（#1351。PR#2345 のレビュー指摘）。`"Shift+F1 K"` は完全一致の単打
+    /// しか外さないので既定の `F1` は残り、譲らないと修飾フォールバックで `Shift+F1` がヘルプになる。
+    #[test]
+    fn the_global_stage_yields_to_a_prefix_in_views() {
+        use crate::domain::config::{AppConfig, KeybindingEntry};
+        let config = AppConfig {
+            keybindings: Some(
+                [(
+                    "Shift+F1 K".to_string(),
+                    KeybindingEntry::Command("new-folder".to_string()),
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            ..Default::default()
+        };
+        let table = merge::build_effective(&config).table;
+        let shift_f1 = Chord::shift(VK_F1.0);
+        // 前提: 譲らない引き方だと修飾フォールバックでヘルプを引いてしまう。
+        assert_eq!(
+            focus_independent_command_for_in(&table, shift_f1, Scope::List),
+            Some(menu::IDM_HELP_SHORTCUTS)
+        );
+        for scope in [Scope::List, Scope::Tree] {
+            assert_eq!(
+                focus_independent_command_in_view_of(&table, shift_f1, scope),
+                None,
+                "{scope:?}"
+            );
+            // プレフィックスでない `F1` は従来どおりグローバル段で開く。
+            assert_eq!(
+                focus_independent_command_in_view_of(&table, Chord::plain(VK_F1.0), scope),
+                Some(menu::IDM_HELP_SHORTCUTS)
+            );
+        }
+    }
+
     /// 文脈別の節で `F3` を一覧側だけ書き換えても、ツリー側に残った `F3`（プレビューの開閉）は
     /// 入力欄から引ける（#1351）。書き換えていない側は `Any` ではなく `Tree` へ付け替えられるので、
     /// `Any` だけで引くとアドレスバー・プレビューの検索欄から `F3` が消え、「今いるペインを

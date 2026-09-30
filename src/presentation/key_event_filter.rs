@@ -51,6 +51,10 @@ fn intercept_alt_isearch_with(
 enum PendingKeyAction {
     /// 修飾キーそのもの（`Ctrl+K` の `Ctrl` の押し下げ等）。待ちを保ったまま通常処理へ。
     Keep,
+    /// 1 打目の長押し（キーリピート）。待ちを保ち、**後段へも流さずに捨てる**。流すと、
+    /// プレフィックスは横取りレーンに載っているので同じキーが dispatch へ届き、2 打目として
+    /// 待ちを解いてしまう（`"X X"` があれば長押しだけで実行される）。
+    Swallow,
     /// 一覧 / ツリーへの打鍵。無条件に dispatch へ送り、そこで 2 打目として解決する。
     Forward,
     /// 一覧 / ツリーの外への打鍵。待ちを解いてから通常処理へ（アドレスバーへ打った文字が
@@ -105,7 +109,7 @@ fn is_modifier_only_key(vkey: u16) -> bool {
 /// `alt_down` は `Alt` 押下（`lParam` の `KF_ALTDOWN`）、`repeat` はキーリピート（`lParam` の
 /// bit 30＝直前も押されていた）。
 ///
-/// - **リピートは待ちを保つ。** 待っている間に届くリピートは 1 打目を押しっぱなしにしたもの
+/// - **リピートは待ちを保って捨てる。** 待っている間に届くリピートは 1 打目を押しっぱなしにしたもの
 ///   （2 打目の押し下げは最初の 1 回で待ちを解くので、その後のリピートは待ちの外で届く）。
 ///   2 打目として数えると、長押しで「`X X` には何も割り当てられていません」になる。
 /// - **`Alt+F4` / `Alt+Space` は待ちを解いて OS へ通す。** どちらも予約キー（ウィンドウを閉じる /
@@ -113,8 +117,10 @@ fn is_modifier_only_key(vkey: u16) -> bool {
 ///   待っている間だけウィンドウを閉じられなくなる。
 fn pending_key_action(in_view: bool, vkey: u16, alt_down: bool, repeat: bool) -> PendingKeyAction {
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_SPACE};
-    if is_modifier_only_key(vkey) || repeat {
+    if is_modifier_only_key(vkey) {
         PendingKeyAction::Keep
+    } else if repeat {
+        PendingKeyAction::Swallow
     } else if alt_down && (vkey == VK_F4.0 || vkey == VK_SPACE.0) {
         PendingKeyAction::Cancel
     } else if in_view {
@@ -376,6 +382,7 @@ impl KeyEventFilter {
             let repeat = lparam & (1 << 30) != 0;
             match pending_key_action(in_view, vkey, alt_down, repeat) {
                 PendingKeyAction::Keep => {}
+                PendingKeyAction::Swallow => return true,
                 PendingKeyAction::Forward => {
                     send_key_event_via(self.provider.as_ref(), self.main_hwnd, vkey);
                     return true;
@@ -1259,12 +1266,32 @@ mod tests {
         assert_eq!(act(false, VK_F.0, false, false), PendingKeyAction::Cancel);
         // `Alt` 併用でも一般のキーは 2 打目。
         assert_eq!(act(true, VK_F.0, true, false), PendingKeyAction::Forward);
-        // 1 打目の長押し（リピート）は待ちを保つ。
-        assert_eq!(act(true, VK_F.0, false, true), PendingKeyAction::Keep);
+        // 1 打目の長押し（リピート）は待ちを保って捨てる。
+        assert_eq!(act(true, VK_F.0, false, true), PendingKeyAction::Swallow);
         // `Alt+F4` / `Alt+Space` は待ちを解いて OS へ通す（予約キー）。`F4` 単独は 2 打目。
         assert_eq!(act(true, VK_F4.0, true, false), PendingKeyAction::Cancel);
         assert_eq!(act(true, VK_SPACE.0, true, false), PendingKeyAction::Cancel);
         assert_eq!(act(true, VK_F4.0, false, false), PendingKeyAction::Forward);
+    }
+
+    /// 1 打目の長押し（キーリピート）は後段へ流さない（PR#2345 のレビュー指摘）。`X` は既定で
+    /// 束縛のあるキーなので、流すと一覧の横取りレーンが dispatch へ転送し、2 打目として待ちを
+    /// 解いてしまう。判定の純関数だけでは、この後段への流出を検出できない。
+    #[test]
+    fn a_repeat_of_the_prefix_is_swallowed_and_keeps_waiting() {
+        fn repeat_msg(hwnd: HWND, vkey: u16) -> MSG {
+            MSG {
+                lParam: LPARAM(1 << 30),
+                ..key_msg(hwnd, vkey)
+            }
+        }
+        let (consumed, sent, pending) = press_while_pending(true, repeat_msg, b'X' as u16, false);
+        assert!(consumed, "リピートがコントロール既定へ落ちる");
+        assert!(
+            sent.is_empty(),
+            "リピートが dispatch へ転送された: {sent:?}"
+        );
+        assert!(pending);
     }
 
     /// 待っている間の `Alt+F4` は飲み込まず、待ちを解いて既定処理（ウィンドウを閉じる）へ通す。
