@@ -888,11 +888,23 @@ pub fn apply_plan(
         let Some(e) = applicable.get(index) else {
             continue;
         };
+        // FS が実際の宛先を知っていれば（衝突回避でシェルが付けた名前。#2353）それを記録する。
+        // 計画上のパスで Undo すると、衝突した他人のファイルを改名してしまう。
+        let (new_path, new_name) = match outcome.actual_paths.get(&index) {
+            Some(actual) => (
+                actual.clone(),
+                actual
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| e.new_name.clone()),
+            ),
+            None => (e.new_path.clone(), e.new_name.clone()),
+        };
         undo.entries.push(RenamedEntry {
             old_path: e.old_path.clone(),
             old_name: e.old_name.clone(),
-            new_path: e.new_path.clone(),
-            new_name: e.new_name.clone(),
+            new_path,
+            new_name,
         });
     }
     BatchRenameOutcome {
@@ -2159,6 +2171,173 @@ mod tests {
             .map(|e| e.old_name.as_str())
             .collect();
         assert_eq!(names, vec!["a_old.txt", "c_old.txt"]);
+    }
+
+    /// `rename_batch` が実宛先（`actual_paths`）を返す FS（ローカルのシェル経路の模写。#2353）。
+    /// 他のメソッドは使わない。
+    struct ActualDestFs {
+        actual: HashMap<usize, PathBuf>,
+    }
+
+    impl FileSystem for ActualDestFs {
+        fn list_directory(
+            &self,
+            _path: &Path,
+            _sink: &mut dyn crate::domain::file_system::ListingSink,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn exists(&self, _path: &Path) -> bool {
+            false
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(Vec::new())
+        }
+        fn get_item(&self, _path: &Path) -> Result<crate::domain::FileItem, AppError> {
+            Err(AppError::Unknown("unused".into()))
+        }
+        fn as_writable(&self) -> Option<&dyn crate::domain::file_system::WritableFileSystem> {
+            Some(self)
+        }
+    }
+
+    impl crate::domain::file_system::WritableFileSystem for ActualDestFs {
+        fn create_dir_impl(
+            &self,
+            _parent: &Path,
+            _name: &str,
+            _owner: Option<isize>,
+        ) -> Result<PathBuf, AppError> {
+            unreachable!()
+        }
+        fn delete_items(
+            &self,
+            _paths: &[PathBuf],
+            _names: Option<&[String]>,
+            _owner: Option<isize>,
+            _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<Vec<crate::domain::file_system::TrashedItem>, AppError> {
+            unreachable!()
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn copy_items(
+            &self,
+            _srcs: &[PathBuf],
+            _names: Option<&[String]>,
+            _dest_names: Option<&[Option<String>]>,
+            _dest: &Path,
+            _owner: Option<isize>,
+            _conflict: &mut crate::domain::job_ui::ConflictResolver,
+            _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<Vec<crate::domain::file_system::TransferDest>, AppError> {
+            unreachable!()
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn move_items(
+            &self,
+            _srcs: &[PathBuf],
+            _names: Option<&[String]>,
+            _dest_names: Option<&[Option<String>]>,
+            _dest: &Path,
+            _owner: Option<isize>,
+            _conflict: &mut crate::domain::job_ui::ConflictResolver,
+            _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<Vec<crate::domain::file_system::TransferDest>, AppError> {
+            unreachable!()
+        }
+        fn duplicate_item(
+            &self,
+            _src: &Path,
+            _dest_dir: &Path,
+            _new_name: &str,
+            _owner: Option<isize>,
+            _cancel: Option<&AtomicBool>,
+        ) -> (Option<PathBuf>, Result<(), AppError>) {
+            unreachable!()
+        }
+        fn update_timestamps(
+            &self,
+            _path: &Path,
+            _created: Option<std::time::SystemTime>,
+            _modified: Option<std::time::SystemTime>,
+            _accessed: Option<std::time::SystemTime>,
+            _owner: Option<isize>,
+        ) -> Result<(), AppError> {
+            unreachable!()
+        }
+        fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
+            unreachable!()
+        }
+        fn create_file(&self, _parent: &Path, _base: &str) -> Result<PathBuf, AppError> {
+            unreachable!()
+        }
+        fn rename(&self, _t: &Path, _n: &str, _o: Option<isize>) -> Result<(), AppError> {
+            unreachable!()
+        }
+        fn rename_batch(
+            &self,
+            items: &[(PathBuf, String)],
+            _owner: Option<isize>,
+            _cancel: Option<&AtomicBool>,
+            _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        ) -> crate::domain::file_system::RenameBatchOutcome {
+            crate::domain::file_system::RenameBatchOutcome {
+                renamed: (0..items.len()).collect(),
+                actual_paths: self.actual.clone(),
+                error: None,
+            }
+        }
+    }
+
+    /// #2353: FS が実宛先（衝突回避で付いた `b (2).txt`）を返したら、Undo 記録はそちらを持つ。
+    /// 計画上の `b.txt` のままだと、Undo が衝突した他人のファイルを改名する。実宛先が無い項目は
+    /// 計画どおり。
+    #[test]
+    fn apply_plan_records_actual_destination() {
+        let rule = FixedStringReplace::new("_old", "");
+        let plan = plan_ci(
+            &items(&[
+                ("C:\\d\\a_old.txt", "a_old.txt"),
+                ("C:\\d\\b_old.txt", "b_old.txt"),
+            ]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        let fs: Arc<dyn FileSystem> = Arc::new(ActualDestFs {
+            actual: [(1, PathBuf::from("C:\\d\\b (2).txt"))].into(),
+        });
+        let outcome = apply_plan(&fs, &plan, None, None, None);
+        assert!(outcome.is_full_success());
+        let e = &outcome.undo.entries;
+        assert_eq!(e[0].new_path, PathBuf::from("C:\\d\\a.txt"));
+        assert_eq!(e[0].new_name, "a.txt");
+        assert_eq!(e[1].new_path, PathBuf::from("C:\\d\\b (2).txt"));
+        assert_eq!(e[1].new_name, "b (2).txt");
+    }
+
+    /// #2353: 実宛先を返さない FS（既定の逐次実装）では計画どおり。
+    #[test]
+    fn apply_plan_keeps_planned_destination_without_actual() {
+        let mock = arc_mock(vec![]);
+        let fs: Arc<dyn FileSystem> = mock.clone();
+        let rule = FixedStringReplace::new("_old", "");
+        let plan = plan_ci(
+            &items(&[("C:\\d\\a_old.txt", "a_old.txt")]),
+            &rule,
+            ExtensionScope::Stem,
+            |_| false,
+        );
+        let outcome = apply_plan(&fs, &plan, None, None, None);
+        assert_eq!(
+            outcome.undo.entries[0].new_path,
+            PathBuf::from("C:\\d\\a.txt")
+        );
+        assert_eq!(outcome.undo.entries[0].new_name, "a.txt");
     }
 
     /// 進捗通知（#935 レビュー指摘）。開始時に `processed_items == 0` を 1 度送って進捗
