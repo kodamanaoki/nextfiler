@@ -164,9 +164,15 @@ impl ProgressSink {
             return;
         }
         let trash_path = Self::get_display_name_of(trash_item, SIGDN_DESKTOPABSOLUTEPARSING);
+        let src = PathBuf::from(src_path);
+        if !delete_post_is_done(hr.0 as u32, !trash_path.is_empty(), || {
+            crate::infrastructure::local_filesystem::query::exists(&src)
+        }) {
+            return;
+        }
         cap.captured
             .borrow_mut()
-            .push((PathBuf::from(src_path), PathBuf::from(trash_path)));
+            .push((src, PathBuf::from(trash_path)));
     }
 
     fn check_cancel(&self) -> Result<()> {
@@ -446,9 +452,52 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     }
 }
 
+/// 削除の Post イベントを「消えた」と数えてよいか（PR#2349 レビュー P2）。
+///
+/// **成功 HRESULT は「消えた」を意味しない。** シェルは利用者が［スキップ］を選んだ項目を
+/// `COPYENGINE_S_USER_IGNORED`、確認 UI の表示中を `COPYENGINE_S_PENDING` という**成功コード**で
+/// 通知する。削除の確認 UI は `FOF_NOERRORUI` で出ないので以前は届かなかったが、昇格の再試行
+/// （#1450。エラー UI を許す 2 パス目）で［スキップ］を選ぶと届く。成功だけで数えると、残って
+/// いる項目が削除実績（Undo 履歴・タグの付け替え）に載り、消していない項目のタグが失われる。
+///
+/// 成功コードを列挙して当てにいかない（`classify_post_item` と同じ理由——表に無い綴りが来た日に
+/// 黙って誤分類する）。代わりに**結果そのもの**を見る: ごみ箱内の項目が返ったか、そうでなければ
+/// 元の場所から実体が無くなっているか。
+pub(crate) fn delete_post_is_done(
+    hr: u32,
+    has_trash: bool,
+    still_exists: impl FnOnce() -> bool,
+) -> bool {
+    if hr & 0x8000_0000 != 0 {
+        return false;
+    }
+    has_trash || !still_exists()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ［スキップ］（`COPYENGINE_S_USER_IGNORED`）と表示中（`COPYENGINE_S_PENDING`）は、実体が
+    /// 残っている限り「消えた」と数えない。ごみ箱内の項目が返った／実体が無くなった成功は数える
+    /// （恒久削除はごみ箱内の項目が無いので実体の有無で決まる）。PR#2349 レビュー P2。
+    #[test]
+    fn delete_post_is_done_only_when_the_item_is_actually_gone() {
+        const USER_IGNORED: u32 = 0x0027_0005;
+        const PENDING: u32 = 0x0027_000B;
+        assert!(
+            !delete_post_is_done(USER_IGNORED, false, || true),
+            "スキップ"
+        );
+        assert!(!delete_post_is_done(PENDING, false, || true), "表示中");
+        assert!(!delete_post_is_done(0x8027_0021, false, || true), "失敗");
+        assert!(delete_post_is_done(0, true, || true), "ごみ箱送り");
+        assert!(delete_post_is_done(0, false, || false), "恒久削除");
+        assert!(
+            !delete_post_is_done(0, false, || true),
+            "S_OK でも残っていれば数えない"
+        );
+    }
     use crate::infrastructure::local_filesystem::total_bytes::{scanning_handle, settled_handle};
 
     fn capture() -> TransferCapture {

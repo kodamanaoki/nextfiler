@@ -862,3 +862,79 @@ fn probe_delete_access_denied_hr() {
         }
     }
 }
+
+/// 昇格の確認で［スキップ］を選んだ項目が**削除実績に載らない**こと（PR#2349 レビュー P2）。
+/// スキップは昇格しないので UAC は出ない。
+#[test]
+#[ignore = "実 FS とシェルを動かすライブ検証（#1450）"]
+fn probe_delete_skip_is_not_counted() {
+    use windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
+    const IDSKIP: usize = 7;
+    let _com = ComScope::new();
+    let sb = Sandbox::new();
+    for (label, permanent) in [("ごみ箱", false), ("恒久", true)] {
+        let paths = vec![sb.locked.join("a.txt"), sb.locked.join("folder")];
+        let done = Arc::new(AtomicBool::new(false));
+        let skipped = Arc::new(Mutex::new(0usize));
+        let watcher = {
+            let (done, skipped) = (done.clone(), skipped.clone());
+            std::thread::spawn(move || {
+                let mut handled: Vec<isize> = Vec::new();
+                while !done.load(Ordering::SeqCst) {
+                    let mut ctx = EnumCtx {
+                        pid: std::process::id(),
+                        found: Vec::new(),
+                    };
+                    // SAFETY: コールバックは同期に呼ばれ、`ctx` はその間生きている。
+                    unsafe {
+                        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+                    }
+                    for h in ctx.found {
+                        if handled.contains(&(h.0 as isize)) {
+                            continue;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                        if children_of(h).iter().any(|c| c.starts_with("[7 ")) {
+                            // SAFETY: モーダルループの外からなので Post。
+                            unsafe {
+                                let _ =
+                                    PostMessageW(Some(h), WM_COMMAND, WPARAM(IDSKIP), LPARAM(0));
+                            }
+                            *skipped.lock().unwrap() += 1;
+                            handled.push(h.0 as isize);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            })
+        };
+        let (outcome, result) = if permanent {
+            crud::delete_items_permanently_partial(&paths, None, None, None)
+        } else {
+            crud::delete_items_partial(&paths, None, None, None)
+        };
+        done.store(true, Ordering::SeqCst);
+        watcher.join().unwrap();
+        let n = *skipped.lock().unwrap();
+        println!("\n=== スキップ {label} ===");
+        println!("  結果: {result:?}");
+        println!("  ［スキップ］を押した回数: {n}");
+        println!(
+            "  deleted={:?} deleted_any={} trashed={}",
+            outcome.deleted,
+            outcome.deleted_any,
+            outcome.trashed.len()
+        );
+        println!("  locked の中身: {:?}", walk(&sb.locked));
+        assert!(n >= 1, "{label}: 昇格の確認が出ていない");
+        assert!(
+            outcome.deleted.is_empty(),
+            "{label}: スキップした項目が実績に載った"
+        );
+        assert!(
+            !outcome.deleted_any,
+            "{label}: 何も消していないのに deleted_any"
+        );
+        assert!(sb.locked.join("a.txt").exists() && sb.locked.join("folder").exists());
+    }
+}
