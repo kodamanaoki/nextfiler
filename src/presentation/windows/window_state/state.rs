@@ -98,6 +98,19 @@ pub enum FocusedPane {
     TreeView,
 }
 
+impl FocusedPane {
+    /// 束縛表の scope（#1351）。入力欄から引くフォーカス非依存コマンドを、戻る先のペインの
+    /// 割当で引くのに使う（[`focus_independent_command_for`]）。
+    ///
+    /// [`focus_independent_command_for`]: crate::presentation::keyboard::binding::focus_independent_command_for
+    pub fn binding_scope(self) -> crate::presentation::keyboard::binding::Scope {
+        match self {
+            Self::ListView => crate::presentation::keyboard::binding::Scope::List,
+            Self::TreeView => crate::presentation::keyboard::binding::Scope::Tree,
+        }
+    }
+}
+
 /// 窓 1 枚ぶんの背景ジョブ通知先（#798）。9 本の trait object はいずれも**その窓の HWND**
 /// を握る 1 つの `FileOperationWindowsNotifier` を別の顔で持つ。窓ごとに別実体なので、
 /// 窓 A のジョブの完了通知が窓 B へ届くことは構造的に無い。
@@ -287,6 +300,10 @@ pub struct UIState {
     pub ui_components: UIComponents,
     pub theme_state: ThemeState,
     pub search_state: SearchState,
+    /// 二段ストロークの 1 打目を受けて 2 打目を待っているか（#1351）。書き手は
+    /// [`KeyPrefixController`](super::KeyPrefixController)。`&WindowState` しか持たない解除側
+    /// （キーフィルター・`WM_ACTIVATE`）からも書けるよう [`Cell`](std::cell::Cell) に置く。
+    pub pending_prefix: std::cell::Cell<Option<super::PendingPrefix>>,
 
     /// migemo 辞書（#864）。インクリメンタルサーチをローマ字で日本語ファイル名へ当てる。
     /// 辞書は同梱せず設定で指したものを**背景スレッドで**読み、読み終わるまで／設定が無ければ

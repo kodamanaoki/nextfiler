@@ -301,7 +301,7 @@ fn build_with(keys: IncrementalSearchKeys) -> Vec<ShortcutCategory> {
             let mut entries: Vec<ShortcutEntry> = command_registry::COMMANDS
                 .iter()
                 .filter(|c| c.category == category)
-                .filter_map(bound_entry)
+                .flat_map(bound_entries)
                 .collect();
             for s in SPECIAL_KEYS.iter().filter(|s| s.category == category) {
                 // 起動修飾がこのキーに重なる設定（`Shift` を選んだときの `Shift+Q` など）では、
@@ -392,7 +392,7 @@ const NOTE_ISEARCH: &str = "shortcut-scope-isearch";
 /// これを出さないと、`K` を `win-merge` へ割り当てた利用者の一覧から `K` の行が**丸ごと
 /// 消える**（既定の「新しいフォルダー」は解除済み、名指し先は
 /// [`command_registry`] に無い専用 id 帯）。実際には効くキーが「割り当て無し」に見えるので、
-/// 一覧としては嘘になる。内蔵コマンドの側は [`bound_entry`] が拾うのでここでは扱わない。
+/// 一覧としては嘘になる。内蔵コマンドの側は [`bound_entries`] が拾うのでここでは扱わない。
 ///
 /// 出す文言はエイリアスそのものにする。表示名（「差分を取る」）は設定を読まないと分からず、
 /// 一覧の生成は Win32 にも I/O にも触れない純粋関数に保ちたいため。エイリアスはパレットの
@@ -405,8 +405,8 @@ fn user_command_entries() -> Vec<ShortcutEntry> {
         };
         // 同じエイリアスへ複数の chord を割り当てられる（slot は 1 つ）。1 行にまとめる。
         match rows.iter_mut().find(|(a, _)| *a == alias) {
-            Some((_, keys)) => keys.push(parse::display_chord(b.chord)),
-            None => rows.push((alias, vec![parse::display_chord(b.chord)])),
+            Some((_, keys)) => keys.push(parse::display_sequence(b.chord, b.then)),
+            None => rows.push((alias, vec![parse::display_sequence(b.chord, b.then)])),
         }
     }
     rows.into_iter()
@@ -418,25 +418,41 @@ fn user_command_entries() -> Vec<ShortcutEntry> {
         .collect()
 }
 
-/// 束縛テーブル由来の 1 行。キーが 1 つも割り当たっていなければ `None`。
+/// 束縛テーブル由来の行。キーが 1 つも割り当たっていなければ空。
 ///
 /// **既定キーを持たないコマンドはここで落ちる**——`copy-path` や `toggle-hidden` のように
 /// メニュー / パレット専用のコマンドは、利用者が `[keybindings]` で割り当てた時点から
 /// 一覧へ現れる（#1530）。`config.toml` で `""` を割り当てて無効化した場合も同じ。
-fn bound_entry(command: &command_registry::Command) -> Option<ShortcutEntry> {
-    let keys: Vec<String> = binding::effective()
-        .iter()
-        .filter(|b| b.command == command.id && b.scope == command.scope)
-        .map(|b| parse::display_chord(b.chord))
-        .collect();
-    if keys.is_empty() {
-        return None;
-    }
-    Some(ShortcutEntry {
-        keys: keys.join(KEY_SEPARATOR),
-        description: tr(command.name_key),
-        note: scope_note(command.scope),
-    })
+///
+/// コマンドを指す束縛は**すべて**出す。`[keybindings.list]` / `[keybindings.tree]`（#1351）では
+/// `Any` のコマンドが片方の文脈専用の束縛を持ちうるので、コマンドの scope ではなく**束縛側の
+/// scope** で行を分け、注記もそこから出す（束縛の scope が同じものは 1 行にまとめる）。
+/// 二段ストローク（`X K`）は 2 打を空白で連結した表記で出る。
+fn bound_entries(command: &command_registry::Command) -> Vec<ShortcutEntry> {
+    bound_entries_in(binding::effective(), command)
+}
+
+/// [`bound_entries`] の本体。引く束縛表を明示的に受け取る（テストがグローバルの実効表を
+/// 触らずに、割り当て後の一覧を確かめられるようにするため）。
+fn bound_entries_in(
+    table: &[binding::Binding],
+    command: &command_registry::Command,
+) -> Vec<ShortcutEntry> {
+    [Scope::Any, Scope::List, Scope::Tree]
+        .into_iter()
+        .filter_map(|scope| {
+            let keys: Vec<String> = table
+                .iter()
+                .filter(|b| b.command == command.id && b.scope == scope)
+                .map(|b| parse::display_sequence(b.chord, b.then))
+                .collect();
+            (!keys.is_empty()).then(|| ShortcutEntry {
+                keys: keys.join(KEY_SEPARATOR),
+                description: tr(command.name_key),
+                note: scope_note(scope),
+            })
+        })
+        .collect()
 }
 
 /// フォーカス文脈の注記。`Any` は「どこでも効く」ので付けない。
@@ -453,7 +469,63 @@ mod tests {
     use super::*;
     use crate::presentation::components::menu;
     use crate::presentation::keyboard::binding::BINDINGS;
+    use crate::presentation::keyboard::binding::merge;
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_F1};
+
+    /// コマンド 1 つの行（単一 scope の束縛なら高々 1 行）。既定表の検査用。
+    fn bound_entry(command: &command_registry::Command) -> Option<ShortcutEntry> {
+        bound_entries(command).into_iter().next()
+    }
+
+    /// 実効表を config から作る（グローバルの実効表を触らない）。
+    fn effective_table(flat: &[(&str, &str)], tree: &[(&str, &str)]) -> Vec<binding::Binding> {
+        use crate::domain::config::{AppConfig, KeybindingEntry};
+        let mut map: std::collections::BTreeMap<String, KeybindingEntry> = flat
+            .iter()
+            .map(|(k, v)| (k.to_string(), KeybindingEntry::Command(v.to_string())))
+            .collect();
+        if !tree.is_empty() {
+            map.insert(
+                "tree".to_string(),
+                KeybindingEntry::Section(
+                    tree.iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                ),
+            );
+        }
+        merge::build_effective(&AppConfig {
+            keybindings: Some(map),
+            ..Default::default()
+        })
+        .table
+    }
+
+    /// 二段ストロークは 2 打を空白で連結した表記で出る。`bound_entries_in` が `then` を
+    /// 落とすと `X` だけが出て、実際には効かない単打に見える。
+    #[test]
+    fn sequence_binding_is_listed_as_two_strokes() {
+        let table = effective_table(&[("X K", "new-folder")], &[]);
+        let cmd = binding::command_for_name("new-folder").expect("new-folder");
+        let entries = bound_entries_in(&table, cmd);
+        assert_eq!(entries.len(), 1);
+        // 既定の単打 K も同じコマンド。二段と並んで同じ行に出る。
+        assert_eq!(entries[0].keys, "K / X K");
+    }
+
+    /// `[keybindings.tree]` で `Any` のコマンドをツリー専用に割り当てると、束縛側の scope で
+    /// 注記が付く（コマンド側の scope は `Any` なので注記が消える、という退行を防ぐ）。
+    #[test]
+    fn scoped_user_binding_appears_with_its_note() {
+        let table = effective_table(&[], &[("F", "refresh")]);
+        let cmd = binding::command_for_name("refresh").expect("refresh");
+        let tree_row = bound_entries_in(&table, cmd)
+            .into_iter()
+            .find(|e| e.keys.split(KEY_SEPARATOR).any(|k| k == "F"))
+            .expect("F の行が出る");
+        assert_eq!(tree_row.note, scope_note(Scope::Tree));
+        assert!(tree_row.note.is_some());
+    }
 
     /// 一覧が参照する i18n キーの全列挙（翻訳漏れ検査用）。
     fn all_message_keys() -> Vec<&'static str> {
@@ -485,7 +557,7 @@ mod tests {
 
     /// 一覧に出しうる全コマンドが表示名の i18n キーを持つ（#906 / #1530）。
     ///
-    /// 形式が崩れていると [`bound_entry`] が `tr()` に未定義キーを渡し、実機では
+    /// 形式が崩れていると [`bound_entries`] が `tr()` に未定義キーを渡し、実機では
     /// `No localization for id: "…"` が行に出る。#906 着手時点ではレジストリ未登録が 15 件
     /// あった。**割当可能なコマンドがレジストリ全件になった（#1530）ので、走査先も
     /// カタログからレジストリへ広げる**——非掲載だった 49 件も割り当てられた瞬間に一覧へ出る。

@@ -344,8 +344,11 @@ pub struct AppConfig {
     /// chord 文字列、値はコマンド名（例 `"new_folder"` / `"delete"` / `"tree_info"`）。
     /// 値が空文字列のエントリはその chord を無効化する。
     ///
-    /// 記載のない chord は既定のまま。1 つの chord を書くとその chord は全フォーカス文脈で
-    /// 再定義される（scope はコマンド名から導出）。不正なコマンド名・パース不能な chord・
+    /// 記載のない chord は既定のまま。**平らな値**を書くとその chord は全フォーカス文脈で
+    /// 再定義される（scope はコマンド名から導出）。文脈別に書きたいときは `[keybindings.list]`
+    /// / `[keybindings.tree]` のサブテーブル（[`KeybindingEntry::Section`]）を使う。節の chord は
+    /// **その文脈だけ**を置き換え、平らな値の後に重ねる（同じ chord を両方が触れば節が勝つ）。
+    /// 不正なコマンド名・パース不能な chord・
     /// 予約キー（`/` `:` `S` 単独・`Ctrl`+英字・`Enter`/`Esc`/`Tab`/`Backspace`・
     /// `Shift+Q`・`Alt+F4`/`Alt+Space`）への割当は起動時に
     /// `log::warn!` してスキップし、既定へフォールバックする。正典は
@@ -356,9 +359,10 @@ pub struct AppConfig {
     /// そのものを押したときだけ**効く（修飾フォールバックもフォーカス跨ぎもしない。#1575）。
     ///
     /// `folder_views` と同じく `#[serde(flatten)]` は使わず（`toml::Value::try_into` で
-    /// 取りこぼすため）、`BTreeMap<String, String>` で「chord → コマンド名」として持つ。
+    /// 取りこぼすため）、`BTreeMap<String, KeybindingEntry>` で「chord → コマンド名、または
+    /// 節名 → (chord → コマンド名)」として持つ。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keybindings: Option<BTreeMap<String, String>>,
+    pub keybindings: Option<BTreeMap<String, KeybindingEntry>>,
     /// 既定キーバインドを選ぶキーボード配列（#1529）。[`KeyboardLayout::as_config_value`] の
     /// 文字列（`"jis"` / `"us"`）で保存する。
     ///
@@ -2812,6 +2816,20 @@ pub struct NavigationConfig {
     /// （`remember_drive_dirs` と同じ流儀）。
     #[serde(default)]
     pub remember_cursor_positions: Option<bool>,
+}
+
+/// `[keybindings]` の 1 エントリ（#1351）。平らな `"chord" = "コマンド名"` か、
+/// 文脈別のサブテーブル（`[keybindings.list]` / `[keybindings.tree]`）のどちらか。
+///
+/// `untagged` なので、文字列なら [`Command`](Self::Command)、テーブルなら
+/// [`Section`](Self::Section) になる。`toml::Value::try_into` 経路でも取りこぼさない。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum KeybindingEntry {
+    /// 平らな値（コマンド名。空文字列は無効化）。
+    Command(String),
+    /// 文脈別の節（chord → コマンド名）。節名の解釈は presentation 層の `merge` が持つ。
+    Section(BTreeMap<String, String>),
 }
 
 /// マウスジェスチャ（#1436）。`[mouse_gestures]` セクション。
@@ -6189,9 +6207,9 @@ nonexistent-group = "#FFFFFF"
         // 必須フィールドも満たす。
         let config = AppConfig {
             keybindings: Some(BTreeMap::from([
-                ("F2".to_string(), "rename".to_string()),
-                ("Ctrl+Insert".to_string(), "tab_new".to_string()),
-                ("D".to_string(), String::new()),
+                cmd("F2", "rename"),
+                cmd("Ctrl+Insert", "tab_new"),
+                cmd("D", ""),
             ])),
             ..Default::default()
         };
@@ -6199,16 +6217,87 @@ nonexistent-group = "#FFFFFF"
         let value: toml::Value = toml::from_str(&toml_str).expect("parse to Value");
         let cfg: AppConfig = value.try_into().expect("try_into AppConfig");
         let kb = cfg.keybindings.expect("keybindings present");
-        assert_eq!(kb.get("F2"), Some(&"rename".to_string()));
-        assert_eq!(kb.get("Ctrl+Insert"), Some(&"tab_new".to_string()));
-        assert_eq!(kb.get("D"), Some(&String::new()));
+        assert_eq!(
+            kb.get("F2"),
+            Some(&KeybindingEntry::Command("rename".into()))
+        );
+        assert_eq!(
+            kb.get("Ctrl+Insert"),
+            Some(&KeybindingEntry::Command("tab_new".into()))
+        );
+        assert_eq!(kb.get("D"), Some(&KeybindingEntry::Command(String::new())));
+    }
+
+    /// `[keybindings]` の平らな値を `KeybindingEntry::Command` にする補助。
+    fn cmd(chord: &str, name: &str) -> (String, KeybindingEntry) {
+        (
+            chord.to_string(),
+            KeybindingEntry::Command(name.to_string()),
+        )
+    }
+
+    /// #1351: 平らな値と `list` / `tree` サブテーブルの混在が `toml::to_string` → 再読込で往復する。
+    /// 値がテーブルより後ろに並んでも（BTreeMap 順で `list` が `Z` より前）壊れないこと。
+    #[test]
+    fn keybindings_sections_roundtrip_via_toml() {
+        let config = AppConfig {
+            keybindings: Some(BTreeMap::from([
+                cmd("F2", "rename"),
+                cmd("Z", "delete"),
+                (
+                    "list".to_string(),
+                    KeybindingEntry::Section(BTreeMap::from([
+                        ("I".to_string(), "copy".to_string()),
+                        ("D".to_string(), String::new()),
+                    ])),
+                ),
+                (
+                    "tree".to_string(),
+                    KeybindingEntry::Section(BTreeMap::from([(
+                        "K".to_string(),
+                        "new_folder".to_string(),
+                    )])),
+                ),
+            ])),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("serialize");
+        assert!(toml_str.contains("[keybindings.list]"), "{toml_str}");
+        assert!(toml_str.contains("[keybindings.tree]"), "{toml_str}");
+        let value: toml::Value = toml::from_str(&toml_str).expect("parse to Value");
+        let cfg: AppConfig = value.try_into().expect("try_into AppConfig");
+        assert_eq!(cfg.keybindings, config.keybindings);
+        // 文字列からの直接デシリアライズも同じ。
+        let direct: AppConfig = toml::from_str(&toml_str).expect("from_str");
+        assert_eq!(direct.keybindings, config.keybindings);
+    }
+
+    /// #1351: 従来の平らな `[keybindings]`（文字列だけ）は変わらず読める。
+    #[test]
+    fn legacy_flat_keybindings_still_deserialize() {
+        let cfg: AppConfig = toml::from_str(
+            "[keybindings]
+F2 = \"rename\"
+\"Ctrl+Insert\" = \"tab_new\"
+D = \"\"
+",
+        )
+        .expect("from_str");
+        assert_eq!(
+            cfg.keybindings,
+            Some(BTreeMap::from([
+                cmd("F2", "rename"),
+                cmd("Ctrl+Insert", "tab_new"),
+                cmd("D", ""),
+            ]))
+        );
     }
 
     #[test]
     fn test_keybindings_serialize_shape() {
         // Some のときは [keybindings] テーブルとして書き出される。
         let config = AppConfig {
-            keybindings: Some(BTreeMap::from([("F2".to_string(), "rename".to_string())])),
+            keybindings: Some(BTreeMap::from([cmd("F2", "rename")])),
             ..Default::default()
         };
         let toml_str = toml::to_string(&config).expect("serialize");

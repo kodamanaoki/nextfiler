@@ -48,6 +48,8 @@ pub unsafe fn handle(
             Some(LRESULT(0))
         }
         HVN_GOT_FOCUS => {
+            // 二段ストロークの 2 打目待ち（#1351）はフォーカスを得たビューへ持ち越さない。
+            crate::presentation::windows::window_state::KeyPrefixController::cancel(state);
             state.ui.pane_manager.set_active_pane_index(pane_index);
             // この経路は `PanelHost::url_changed` を通らないので、検索元ビューから離れたかを
             // ここでも見る（#2296）。

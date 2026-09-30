@@ -3,11 +3,38 @@
 //!
 //! ## 上書きセマンティクス
 //!
-//! 設定は `"chord" = "コマンド名"` のマップ。1 つの chord を指定すると、その chord は
-//! **全フォーカス文脈で再定義**される（既定のその chord 束縛を全 scope 除去してから、
-//! コマンド名の固有 scope で 1 件追加する）。これは「そのキーが何をするか」を宣言する
-//! モデルで、同じキーがフォーカスで別コマンドになる既定（`I`/`A`/`T` のリスト/ツリー差）を
-//! *カスタム* で再現することはできない（別キーへは割当可能）。記載のない chord は既定のまま。
+//! 設定は `"chord" = "コマンド名"` のマップ（平らな節）と、その後に重ねる文脈別のサブテーブル
+//! `[keybindings.list]` / `[keybindings.tree]`（#1351）からなる。記載のない chord は既定のまま。
+//!
+//! **平らな節**: 1 つの chord を指定すると、その chord は **全フォーカス文脈で再定義**される
+//! （既定のその chord 束縛を全 scope 除去してから、コマンド名の固有 scope で 1 件追加する）。
+//! 「そのキーが何をするか」を宣言するモデルで、リスト / ツリーで別コマンドにしたいときは
+//! 下のセクションを使う。
+//!
+//! **セクション**: 平らな節をすべて重ねたあとに `list` → `tree` の順で重ねる（同じ chord を
+//! 平らな節とセクションが触れば**セクションが勝つ**）。セクションに書いた chord は
+//! **その scope だけ**を置き換える:
+//! - 同じ chord の、その scope の束縛を除去する。同じ chord に `Scope::Any` の束縛があれば、
+//!   反対側の scope（List ↔ Tree）へ付け替えて残す（`scoped` と `Any` が同じ chord に同居しない
+//!   不変条件を保つ）。付け替えた片割れは `strict_scope`。
+//! - 新しい束縛は `scope = その節の scope`・`strict_scope = true`（横取りレーンが反対側のビューでは
+//!   このキーを奪わない）。
+//! - 値が空文字列ならその scope だけを無効化する（`Any` は上記のとおり片割れが残る）。
+//! - コマンドの固有 scope が `Any` かその節の scope なら可。反対側専用のコマンドは警告して無視する。
+//!   ユーザー定義コマンド（scope は `Any`）は可。
+//! - `list` / `tree` 以外の節名は警告して無視する。
+//!
+//! ## 二段ストローク（#1351）
+//!
+//! キーは `"X K"`（空白区切り・2 打まで）と書ける（平らな節にもセクションにも）。パースは
+//! [`parse::parse_key_sequence`]。上書き・無効化・重複の単位は chord 単独ではなく
+//! **(1 打目, 2 打目)**——`"X"` の上書きや空値は単打の `X` だけを触り、`"X K"` を触らない。
+//! - 1 打目は単打と同じく予約キー（[`parse::is_reserved_with`]）なら警告して無視する。
+//!   **2 打目は `Esc`（取消に使う）だけを弾く**。`Enter` / `Tab` / `Ctrl`+英字は 1 打目ではないので可。
+//! - **同じ 1 打目の単打とは共存できず、プレフィックスが勝つ。** すべての節を重ねたあとに
+//!   `sweep_prefix_conflicts` を 1 回だけ走らせ、二段束縛と scope が重なる単打を除去する
+//!   （`Any` の二段は全 scope の単打、`List` / `Tree` の二段はその scope の単打。単打が `Any` なら
+//!   反対側へ付け替えて `strict_scope` で残す）。書いた順・BTreeMap の巡回順に依存しない。
 //!
 //! ## ユーザー定義コマンドの名指し（#1344）
 //!
@@ -43,10 +70,11 @@
 
 use super::parse;
 use super::{Binding, Chord, IncrementalSearchKeys, Modifiers, Scope};
-use crate::domain::config::{AppConfig, KeyboardLayout};
+use crate::domain::config::{AppConfig, KeybindingEntry, KeyboardLayout};
 use crate::domain::mouse_gesture::{DEFAULT_GESTURE_BINDINGS, Gesture};
 use crate::presentation::command_registry::user_entries;
 use crate::presentation::components::menu;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
 /// 実効束縛表と、それが名指ししたユーザー定義コマンドのエイリアス（#1344）。
 #[derive(Debug, Clone, Default)]
@@ -100,9 +128,21 @@ pub fn build_effective(config: &AppConfig) -> Effective {
 
     if let Some(overrides) = config.keybindings.as_ref() {
         // BTreeMap なのでキー順は決定的。
-        let mut seen: Vec<Chord> = Vec::new();
-        for (chord_str, command_name) in overrides {
-            let chord = match parse::parse_chord(chord_str) {
+        let mut seen: Vec<(Chord, Option<Chord>)> = Vec::new();
+        for (chord_str, entry) in overrides {
+            // サブテーブルは平らな値をすべて重ねたあとに `apply_section` で当てる（#1351）。
+            let command_name = match entry {
+                KeybindingEntry::Command(name) => name,
+                KeybindingEntry::Section(_) => {
+                    if section_scope(chord_str).is_none() {
+                        log::warn!(
+                            "keybindings: 不明な節 '[keybindings.{chord_str}]'（list / tree のみ）。この節を無視します。"
+                        );
+                    }
+                    continue;
+                }
+            };
+            let (chord, then) = match parse::parse_key_sequence(chord_str) {
                 Ok(c) => c,
                 Err(msg) => {
                     log::warn!("keybindings: {msg} をパースできません。このエントリを無視します。");
@@ -110,17 +150,17 @@ pub fn build_effective(config: &AppConfig) -> Effective {
                 }
             };
 
-            if seen.contains(&chord) {
+            if seen.contains(&(chord, then)) {
                 log::warn!(
                     "keybindings: chord '{chord_str}' は既出の chord と重複します。後の指定で上書きします。"
                 );
             }
-            seen.push(chord);
+            seen.push((chord, then));
 
             let name = command_name.trim();
             if name.is_empty() {
-                // 無効化: この chord の束縛を全 scope 除去する。
-                table.retain(|b| b.chord != chord);
+                // 無効化: この (chord, then) の束縛を全 scope 除去する。
+                table.retain(|b| !(b.chord == chord && b.then == then));
                 continue;
             }
 
@@ -133,22 +173,43 @@ pub fn build_effective(config: &AppConfig) -> Effective {
                 continue;
             };
 
-            if parse::is_reserved_with(chord, isearch_keys) {
-                log::warn!(
-                    "keybindings: chord '{chord_str}' は予約キーのため割当は反映されません。無視します。"
-                );
+            if !key_sequence_allowed("keybindings", chord_str, chord, then, isearch_keys) {
                 continue;
             }
 
-            // 有効な上書き: この chord の既定束縛を全 scope 除去してから、固有 scope で 1 件追加。
-            table.retain(|b| b.chord != chord);
+            // 有効な上書き: この (chord, then) の既定束縛を全 scope 除去してから、固有 scope で 1 件追加。
+            table.retain(|b| !(b.chord == chord && b.then == then));
             table.push(Binding {
                 chord,
                 scope,
                 command,
+                strict_scope: false,
+                then,
             });
         }
+
+        // 文脈別の節（#1351）。平らな値のあとに list → tree の順で重ねるので、同じ chord を
+        // 触れば節が勝つ。
+        for section_scope in [Scope::List, Scope::Tree] {
+            for (name, entry) in overrides {
+                if let KeybindingEntry::Section(entries) = entry
+                    && self::section_scope(name) == Some(section_scope)
+                {
+                    apply_section(
+                        config,
+                        &mut table,
+                        section_scope,
+                        entries,
+                        isearch_keys,
+                        &mut user_aliases,
+                    );
+                }
+            }
+        }
     }
+
+    // 二段ストロークのプレフィックスと衝突する単打を、全節を重ねたあとに 1 度だけ掃除する。
+    sweep_prefix_conflicts(&mut table);
 
     let gestures = resolve_gestures(config, &mut user_aliases);
     let double_clicks = resolve_double_clicks(config, &mut user_aliases);
@@ -158,6 +219,167 @@ pub fn build_effective(config: &AppConfig) -> Effective {
         user_aliases,
         gestures,
         double_clicks,
+    }
+}
+
+/// `[keybindings]` のサブテーブル名から scope を引く。`list` / `tree` 以外は `None`。
+fn section_scope(name: &str) -> Option<Scope> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "list" => Some(Scope::List),
+        "tree" => Some(Scope::Tree),
+        _ => None,
+    }
+}
+
+/// `List` ↔ `Tree` の反対側。`Any` は反対側を持たない。
+fn opposite_scope(scope: Scope) -> Scope {
+    match scope {
+        Scope::List => Scope::Tree,
+        Scope::Tree => Scope::List,
+        Scope::Any => Scope::Any,
+    }
+}
+
+/// `chord` の `scope` 向け束縛だけを表から外す（#1351）。同じ chord に `Any` の束縛があれば
+/// 反対側の scope へ付け替えて `strict_scope` で残す（`scoped` と `Any` が同じ chord に同居しない
+/// 不変条件を保つ）。
+///
+/// 対象は `(chord, then)` が一致する束縛だけ（二段ストロークは 1 打目が同じでも別の束縛、#1351）。
+fn remove_scope_binding(table: &mut Vec<Binding>, chord: Chord, then: Option<Chord>, scope: Scope) {
+    table.retain(|b| !(b.chord == chord && b.then == then && b.scope == scope));
+    let other = opposite_scope(scope);
+    for b in table
+        .iter_mut()
+        .filter(|b| b.chord == chord && b.then == then && b.scope == Scope::Any)
+    {
+        b.scope = other;
+        b.strict_scope = true;
+    }
+}
+
+/// 1 打目が予約キー、または 2 打目が `Esc`（取消に使う）なら警告して `false`（#1351）。
+///
+/// 2 打目は予約検査（[`parse::is_reserved_with`]）にかけない: `Enter` / `Tab` / `Ctrl`+英字は
+/// 特殊段が単打として先に消費するキーだが、プレフィックスの後ろでは dispatch が 2 打目として拾う。
+fn key_sequence_allowed(
+    label: &str,
+    chord_str: &str,
+    chord: Chord,
+    then: Option<Chord>,
+    isearch_keys: IncrementalSearchKeys,
+) -> bool {
+    if parse::is_reserved_with(chord, isearch_keys) {
+        log::warn!(
+            "{label}: chord '{chord_str}' は予約キーのため割当は反映されません。無視します。"
+        );
+        return false;
+    }
+    if then.is_some_and(|t| t.key == VK_ESCAPE.0) {
+        log::warn!(
+            "{label}: chord '{chord_str}' の 2 打目 Esc は取消に使うため割当は反映されません。無視します。"
+        );
+        return false;
+    }
+    true
+}
+
+/// 二段ストロークのプレフィックスと scope が重なる単打束縛を表から外す（#1351）。
+///
+/// プレフィックスが勝つ。二段束縛 `(p, scope s)` について、1 打目 `p` と同じ chord の単打を:
+/// - `s` が `Any` なら全 scope 分除去する。
+/// - `s` が `List` / `Tree` なら、その scope の単打は除去、`Any` の単打は反対側へ付け替えて
+///   `strict_scope` で残す（[`remove_scope_binding`]）。反対側専用の単打は残す。
+///
+/// 全節を重ねたあとに 1 回だけ呼ぶので、書いた順・BTreeMap の巡回順（`"X"` < `"X K"`）に
+/// 依存しない。
+fn sweep_prefix_conflicts(table: &mut Vec<Binding>) {
+    let prefixes: Vec<(Chord, Scope)> = table
+        .iter()
+        .filter(|b| b.then.is_some())
+        .map(|b| (b.chord, b.scope))
+        .collect();
+    for (prefix, scope) in prefixes {
+        let overlaps = |b: &Binding| {
+            b.then.is_none()
+                && b.chord == prefix
+                && (scope == Scope::Any || b.scope == scope || b.scope == Scope::Any)
+        };
+        if !table.iter().any(overlaps) {
+            continue;
+        }
+        log::warn!(
+            "keybindings: '{}' は二段ストロークの 1 打目に使われているため、同じキーの単打の割当（{scope:?}）を外します。",
+            parse::display_chord(prefix)
+        );
+        if scope == Scope::Any {
+            table.retain(|b| !(b.then.is_none() && b.chord == prefix));
+        } else {
+            remove_scope_binding(table, prefix, None, scope);
+        }
+    }
+}
+
+/// `[keybindings.list]` / `[keybindings.tree]`（`section`）の 1 節を表へ重ねる（#1351）。
+///
+/// 節の chord は `section` の scope だけを置き換える。反対側専用のコマンド・予約キー・
+/// パース不能・不明なコマンド名は平らな節と同じく `log::warn!` してそのエントリだけ無視する。
+fn apply_section(
+    config: &AppConfig,
+    table: &mut Vec<Binding>,
+    section: Scope,
+    entries: &std::collections::BTreeMap<String, String>,
+    isearch_keys: IncrementalSearchKeys,
+    user_aliases: &mut Vec<String>,
+) {
+    for (chord_str, command_name) in entries {
+        let (chord, then) = match parse::parse_key_sequence(chord_str) {
+            Ok(c) => c,
+            Err(msg) => {
+                log::warn!(
+                    "keybindings.{section:?}: {msg} をパースできません。このエントリを無視します。"
+                );
+                continue;
+            }
+        };
+
+        let name = command_name.trim();
+        if name.is_empty() {
+            remove_scope_binding(table, chord, then, section);
+            continue;
+        }
+
+        let Some((scope, command)) = resolve_target(config, name, user_aliases) else {
+            log::warn!(
+                "keybindings.{section:?}: 不明なコマンド名 '{name}'（chord '{chord_str}'）。既定へフォールバックします。"
+            );
+            continue;
+        };
+
+        if scope != Scope::Any && scope != section {
+            log::warn!(
+                "keybindings.{section:?}: '{name}' は {scope:?} 専用コマンドのため、この節には割り当てられません（chord '{chord_str}'）。無視します。"
+            );
+            continue;
+        }
+
+        if !key_sequence_allowed(
+            &format!("keybindings.{section:?}"),
+            chord_str,
+            chord,
+            then,
+            isearch_keys,
+        ) {
+            continue;
+        }
+
+        remove_scope_binding(table, chord, then, section);
+        table.push(Binding {
+            chord,
+            scope: section,
+            command,
+            strict_scope: true,
+            then,
+        });
     }
 }
 
@@ -335,7 +557,7 @@ fn resolve_target(
 #[cfg(test)]
 mod tests {
     use super::super::{Binding, Chord, Modifiers, Scope, command_for_in};
-    use crate::domain::config::{AppConfig, UserCommandConfig};
+    use crate::domain::config::{AppConfig, KeybindingEntry, UserCommandConfig};
     use crate::presentation::components::menu;
     use crate::presentation::keyboard::constants::*;
     use std::collections::BTreeMap;
@@ -354,7 +576,15 @@ mod tests {
         }
     }
 
-    fn keybindings(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    fn keybindings(pairs: &[(&str, &str)]) -> BTreeMap<String, KeybindingEntry> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), KeybindingEntry::Command(v.to_string())))
+            .collect()
+    }
+
+    /// 文字列 → 文字列のマップ（`[mouse_gestures]` / `[navigation.double_click]` 用）。
+    fn string_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -411,12 +641,20 @@ mod tests {
     fn binding_a_shift_only_chord_reaches_dispatch_without_swallowing_the_plain_key() {
         use super::super::{intercept_in_view_of, intercept_shift_in_view_of};
         // 既定では `F` はどちらのレーンにも載らない空きキー。
-        assert!(!intercept_in_view_of(super::super::BINDINGS, KEY_F));
-        assert!(!intercept_shift_in_view_of(super::super::BINDINGS, KEY_F));
+        assert!(!intercept_in_view_of(
+            super::super::BINDINGS,
+            KEY_F,
+            Scope::List
+        ));
+        assert!(!intercept_shift_in_view_of(
+            super::super::BINDINGS,
+            KEY_F,
+            Scope::List
+        ));
 
         let table = build_effective(&config_with(&[("Shift+F", "toggle-hidden")]));
         // Shift 押下時は横取りされ、転送先の dispatch がコマンドを引ける。
-        assert!(intercept_shift_in_view_of(&table, KEY_F));
+        assert!(intercept_shift_in_view_of(&table, KEY_F, Scope::List));
         assert_eq!(
             command_for_in(&table, Chord::shift(KEY_F), Scope::List),
             Some(menu::IDM_VIEW_SHOW_HIDDEN)
@@ -426,7 +664,7 @@ mod tests {
             command_for_in(&table, Chord::plain(KEY_F), Scope::List),
             None
         );
-        assert!(!intercept_in_view_of(&table, KEY_F));
+        assert!(!intercept_in_view_of(&table, KEY_F, Scope::List));
     }
 
     /// 単押し側に束縛があるキーは、`Shift` 段の割当があっても修飾なしのレーンで拾う（#1494）。
@@ -439,8 +677,16 @@ mod tests {
     fn plain_lane_still_covers_the_shift_step_of_a_bound_key() {
         use super::super::{intercept_in_view_of, intercept_shift_in_view_of};
         // `K` は修飾なしの束縛だけを持つ（`Shift+K` は修飾フォールバックで同じコマンド）。
-        assert!(intercept_in_view_of(super::super::BINDINGS, KEY_K));
-        assert!(!intercept_shift_in_view_of(super::super::BINDINGS, KEY_K));
+        assert!(intercept_in_view_of(
+            super::super::BINDINGS,
+            KEY_K,
+            Scope::List
+        ));
+        assert!(!intercept_shift_in_view_of(
+            super::super::BINDINGS,
+            KEY_K,
+            Scope::List
+        ));
         assert_eq!(
             command_for_in(super::super::BINDINGS, Chord::shift(KEY_K), Scope::List),
             Some(menu::IDM_DIR_NEW)
@@ -463,12 +709,20 @@ mod tests {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F7;
         // 既定では `F7` はどちらのレーンにも載らない空きキー。`F6` は #1404 で
         // `focus-other-pane` の既定キーになったので、未束縛の代表は `F7` に移した。
-        assert!(!intercept_in_view_of(super::super::BINDINGS, VK_F7.0));
-        assert!(!intercept_ctrl_in_view_of(super::super::BINDINGS, VK_F7.0));
+        assert!(!intercept_in_view_of(
+            super::super::BINDINGS,
+            VK_F7.0,
+            Scope::List
+        ));
+        assert!(!intercept_ctrl_in_view_of(
+            super::super::BINDINGS,
+            VK_F7.0,
+            Scope::List
+        ));
 
         let table = build_effective(&config_with(&[("Ctrl+F7", "toggle-hidden")]));
         // Ctrl 押下時は横取りされ、転送先の dispatch がコマンドを引ける。
-        assert!(intercept_ctrl_in_view_of(&table, VK_F7.0));
+        assert!(intercept_ctrl_in_view_of(&table, VK_F7.0, Scope::List));
         assert_eq!(
             command_for_in(&table, Chord::ctrl(VK_F7.0), Scope::List),
             Some(menu::IDM_VIEW_SHOW_HIDDEN)
@@ -478,7 +732,7 @@ mod tests {
             command_for_in(&table, Chord::plain(VK_F7.0), Scope::List),
             None
         );
-        assert!(!intercept_in_view_of(&table, VK_F7.0));
+        assert!(!intercept_in_view_of(&table, VK_F7.0, Scope::List));
     }
 
     /// `F11` を拾い直せること（#1531 の移行手段）。プレビューを `F3` へ一本化した際に `F11` は
@@ -684,7 +938,7 @@ mod tests {
             "Shift+Alt+PageUp まで奪ってはいけない"
         );
         assert!(
-            intercept_alt_in_view_of(&table, VK_PRIOR.0),
+            intercept_alt_in_view_of(&table, VK_PRIOR.0, Scope::List),
             "vkey 単位の Alt レーンなら引けてしまう（＝こちらへ渡してはいけない）"
         );
         // List 専用コマンドなのでツリー側は素通し。
@@ -938,8 +1192,8 @@ mod tests {
                 "{scope:?}"
             );
         }
-        assert!(intercept_in_view_of(&table, KEY_EQUAL));
-        assert!(!intercept_in_view_of(&table, KEY_CARET));
+        assert!(intercept_in_view_of(&table, KEY_EQUAL, Scope::List));
+        assert!(!intercept_in_view_of(&table, KEY_CARET, Scope::List));
         // `Shift` 段も載せ替え先へ付いていく（keyboard.md の「US では `Shift+=` が埋まり
         // `Shift+^` が空く」の根拠）。
         assert_eq!(
@@ -974,7 +1228,10 @@ mod tests {
                     !BINDINGS.iter().any(|b| b.chord.key == to.key),
                     "{layout:?}: 載せ替え先 {to:?} の仮想キーが既定表で使われている"
                 );
-                assert!(!intercept_in_view_of(BINDINGS, to.key), "{layout:?}");
+                assert!(
+                    !intercept_in_view_of(BINDINGS, to.key, Scope::List),
+                    "{layout:?}"
+                );
                 assert!(!parse::is_reserved(to), "{layout:?}: {to:?} は予約キー");
             }
         }
@@ -1025,7 +1282,7 @@ mod tests {
             mouse_gestures: Some(crate::domain::config::MouseGestureConfig {
                 enabled: None,
                 on_items: None,
-                bindings: Some(keybindings(pairs)),
+                bindings: Some(string_map(pairs)),
             }),
             ..Default::default()
         }
@@ -1168,7 +1425,7 @@ mod tests {
             mouse_gestures: Some(crate::domain::config::MouseGestureConfig {
                 enabled: None,
                 on_items: None,
-                bindings: Some(keybindings(&[("D", "winmerge")])),
+                bindings: Some(string_map(&[("D", "winmerge")])),
             }),
             user_commands: Some(vec![UserCommandConfig {
                 name: Some("差分".to_string()),
@@ -1202,7 +1459,7 @@ mod tests {
         AppConfig {
             navigation: Some(crate::domain::config::NavigationConfig {
                 blank_double_click_go_up: None,
-                double_click: Some(keybindings(pairs)),
+                double_click: Some(string_map(pairs)),
                 remember_drive_dirs: None,
                 remember_cursor_positions: None,
             }),
@@ -1215,7 +1472,7 @@ mod tests {
         let config = AppConfig {
             navigation: Some(crate::domain::config::NavigationConfig {
                 blank_double_click_go_up: None,
-                double_click: Some(keybindings(&[
+                double_click: Some(string_map(&[
                     ("Ctrl", "open-in-new-tab"),
                     ("Alt+Shift", "properties"),
                     ("shift+alt", "winmerge"),
@@ -1295,5 +1552,328 @@ mod tests {
     fn double_click_empty_by_default() {
         let effective = super::build_effective(&AppConfig::default());
         assert!(effective.double_clicks.is_empty());
+    }
+
+    // ===== 文脈別セクション（#1351）=====
+
+    /// 平らな節 + `list` / `tree` 節から AppConfig を作る補助。
+    fn config_with_sections(
+        flat: &[(&str, &str)],
+        list: &[(&str, &str)],
+        tree: &[(&str, &str)],
+    ) -> AppConfig {
+        let mut map = keybindings(flat);
+        if !list.is_empty() {
+            map.insert(
+                "list".to_string(),
+                KeybindingEntry::Section(string_map(list)),
+            );
+        }
+        if !tree.is_empty() {
+            map.insert(
+                "tree".to_string(),
+                KeybindingEntry::Section(string_map(tree)),
+            );
+        }
+        AppConfig {
+            keybindings: Some(map),
+            ..Default::default()
+        }
+    }
+
+    fn id_of(name: &str) -> usize {
+        super::super::command_for_name(name)
+            .unwrap_or_else(|| panic!("{name} は実在するコマンド名のはず"))
+            .id
+    }
+
+    /// `[keybindings.list]` は List の束縛だけを置き換え、Tree の既定（ツリー版プロパティ）を
+    /// 残す。節を「全 scope 再定義」の平らな節と同じ扱いに戻すと、Tree の `I` が消えて落ちる。
+    #[test]
+    fn list_section_rebinds_only_the_list_scope() {
+        let table = build_effective(&config_with_sections(&[], &[("I", "copy")], &[]));
+        let i = Chord::plain(KEY_I);
+        assert_eq!(command_for_in(&table, i, Scope::List), Some(id_of("copy")));
+        assert_eq!(
+            command_for_in(&table, i, Scope::Tree),
+            Some(menu::IDM_TREE_INFO),
+            "Tree の既定は残る"
+        );
+        let added = table
+            .iter()
+            .find(|b| b.chord == i && b.scope == Scope::List)
+            .expect("List の I");
+        assert!(added.strict_scope, "節の束縛は strict");
+    }
+
+    /// `Any` の束縛を片方の節で上書きすると、反対側へ付け替えて strict で残る。
+    #[test]
+    fn section_splits_an_any_binding_into_the_other_scope() {
+        let table = build_effective(&config_with_sections(&[], &[], &[("K", "rename")]));
+        let k = Chord::plain(KEY_K);
+        assert_eq!(
+            command_for_in(&table, k, Scope::Tree),
+            Some(id_of("rename"))
+        );
+        assert_eq!(
+            command_for_in(&table, k, Scope::List),
+            Some(menu::IDM_DIR_NEW),
+            "List 側に既定の new_folder が残る"
+        );
+        let rest = table
+            .iter()
+            .find(|b| b.chord == k && b.scope == Scope::List)
+            .expect("付け替えた List の K");
+        assert!(rest.strict_scope);
+        assert!(
+            !table.iter().any(|b| b.chord == k && b.scope == Scope::Any),
+            "Any の K は残らない"
+        );
+    }
+
+    /// 節の空値はその scope だけを無効化する（`Any` は片割れが strict で残る）。
+    #[test]
+    fn empty_value_in_section_unbinds_only_that_scope() {
+        let table = build_effective(&config_with_sections(&[], &[("K", "  ")], &[]));
+        let k = Chord::plain(KEY_K);
+        assert_eq!(command_for_in(&table, k, Scope::List), None);
+        assert_eq!(
+            command_for_in(&table, k, Scope::Tree),
+            Some(menu::IDM_DIR_NEW)
+        );
+        let rest = table
+            .iter()
+            .find(|b| b.chord == k)
+            .expect("Tree 側の K が残る");
+        assert_eq!(rest.scope, Scope::Tree);
+        assert!(rest.strict_scope);
+
+        // スコープ専用の既定（List の I）を list 節で空にすると、Tree の I だけが残る。
+        let table = build_effective(&config_with_sections(&[], &[("I", "")], &[]));
+        let i = Chord::plain(KEY_I);
+        assert_eq!(command_for_in(&table, i, Scope::List), None);
+        assert_eq!(
+            command_for_in(&table, i, Scope::Tree),
+            Some(menu::IDM_TREE_INFO)
+        );
+    }
+
+    /// 反対側専用のコマンドは節へ割り当てられず、エントリごと無視される（既定のまま）。
+    #[test]
+    fn tree_only_command_in_list_section_is_ignored() {
+        let table = build_effective(&config_with_sections(
+            &[],
+            &[("I", "folder-information")],
+            &[("A", "information")],
+        ));
+        let i = Chord::plain(KEY_I);
+        assert_eq!(
+            command_for_in(&table, i, Scope::List),
+            Some(menu::IDM_FILE_INFO),
+            "list 節の Tree 専用コマンドは無視"
+        );
+        assert_eq!(table.len(), super::super::BINDINGS.len());
+        assert!(table.iter().all(|b| !b.strict_scope));
+    }
+
+    /// `list` / `tree` 以外の節名は無視され、既定表は変わらない。
+    #[test]
+    fn unknown_section_name_is_ignored() {
+        let mut map = keybindings(&[]);
+        map.insert(
+            "grid".to_string(),
+            KeybindingEntry::Section(string_map(&[("K", "rename")])),
+        );
+        let table = build_effective(&AppConfig {
+            keybindings: Some(map),
+            ..Default::default()
+        });
+        assert_eq!(table.len(), super::super::BINDINGS.len());
+        assert_eq!(
+            command_for_in(&table, Chord::plain(KEY_K), Scope::List),
+            Some(menu::IDM_DIR_NEW)
+        );
+        assert!(table.iter().all(|b| !b.strict_scope));
+    }
+
+    /// 平らな節と節が同じ chord を触ると節が勝つ（平らな節 → list → tree の順に重なる）。
+    #[test]
+    fn flat_then_section_order_section_wins() {
+        let table = build_effective(&config_with_sections(
+            &[("K", "copy")],
+            &[("K", "rename")],
+            &[],
+        ));
+        let k = Chord::plain(KEY_K);
+        assert_eq!(
+            command_for_in(&table, k, Scope::List),
+            Some(id_of("rename"))
+        );
+        assert_eq!(
+            command_for_in(&table, k, Scope::Tree),
+            Some(id_of("copy")),
+            "平らな copy（Any）は Tree 側へ付け替わって残る"
+        );
+    }
+
+    /// 節を重ねた結果でも、同じ chord に scope 専用と `Any` が同居しない。`strict_scope` の
+    /// 束縛は `Any` にならない。
+    #[test]
+    fn sections_keep_scoped_and_any_disjoint() {
+        let table = build_effective(&config_with_sections(
+            &[("N", "copy"), ("D", "")],
+            &[("K", "rename"), ("I", "copy"), ("B", "")],
+            &[("K", "copy"), ("X", "rename"), ("A", "")],
+        ));
+        for bs in table.iter().filter(|b| b.scope != Scope::Any) {
+            let clash = table
+                .iter()
+                .any(|o| o.scope == Scope::Any && o.chord == bs.chord);
+            assert!(!clash, "chord {:?} は scope 専用と Any が競合", bs.chord);
+        }
+        assert!(
+            table
+                .iter()
+                .filter(|b| b.strict_scope)
+                .all(|b| b.scope != Scope::Any)
+        );
+        // 同じ (chord, scope) が二重に載らない。
+        for (i, a) in table.iter().enumerate() {
+            assert!(
+                !table[i + 1..]
+                    .iter()
+                    .any(|o| o.chord == a.chord && o.scope == a.scope),
+                "chord {:?} / {:?} が重複",
+                a.chord,
+                a.scope
+            );
+        }
+    }
+
+    // ===== 二段ストローク（#1351）=====
+
+    fn seq(table: &[Binding], first: Chord, second: Chord, scope: Scope) -> Option<usize> {
+        super::super::sequence_command_in(table, first, second, scope)
+    }
+
+    /// 二段束縛が入り、同じ 1 打目の既定の単打（`X` = 実行）はプレフィックスに負けて消える。
+    #[test]
+    fn sequence_binds_and_prefix_evicts_the_single_binding() {
+        let table = build_effective(&config_with(&[("X K", "new-folder")]));
+        let (x, k) = (Chord::plain(KEY_X), Chord::plain(KEY_K));
+        assert_eq!(seq(&table, x, k, Scope::List), Some(menu::IDM_DIR_NEW));
+        assert_eq!(command_for_in(&table, x, Scope::List), None);
+        assert_eq!(command_for_in(&table, x, Scope::Tree), None);
+        // 対照: 2 打目側の単打 K は無傷。
+        assert_eq!(
+            command_for_in(&table, k, Scope::List),
+            Some(menu::IDM_DIR_NEW)
+        );
+    }
+
+    /// 単打と二段を同時に書いても、キー順（BTreeMap は "X" < "X K"）に依らず単打は消える。
+    #[test]
+    fn sequence_wins_regardless_of_key_order() {
+        for (single, seq_key) in [("X", "X K"), ("X", "X A"), ("Shift+X", "Shift+X A")] {
+            let table = build_effective(&config_with(&[(single, "copy"), (seq_key, "new-folder")]));
+            let chord = super::parse::parse_chord(single).unwrap();
+            assert_eq!(
+                command_for_in(&table, chord, Scope::List),
+                if chord.shift {
+                    // Shift+X は消え、修飾フォールバック先の既定 X も 1 打目ではないので残る。
+                    Some(menu::IDM_FILE_EXECUTE)
+                } else {
+                    None
+                },
+                "{single} / {seq_key}"
+            );
+            assert!(table.iter().any(|b| b.then.is_some()));
+        }
+        // 順序を逆に指定（BTreeMap なので同じ結果になるはずだが、"A X" 側が前になる別 chord で確認）。
+        let table = build_effective(&config_with(&[("D", "copy"), ("D A", "new-folder")]));
+        assert_eq!(
+            command_for_in(&table, Chord::plain(KEY_D), Scope::Tree),
+            None
+        );
+    }
+
+    /// 1 打目が予約キーの二段束縛は表に入らない。
+    #[test]
+    fn reserved_prefix_is_rejected() {
+        let table = build_effective(&config_with(&[
+            ("Ctrl+A K", "new-folder"),
+            ("Enter K", "new-folder"),
+        ]));
+        assert!(table.iter().all(|b| b.then.is_none()));
+    }
+
+    /// 2 打目の `Esc` は取消に使うため入らない。
+    #[test]
+    fn escape_as_second_stroke_is_rejected() {
+        let table = build_effective(&config_with(&[("X Esc", "new-folder")]));
+        assert!(table.iter().all(|b| b.then.is_none()));
+        // 弾いたので既定の単打 X は残る。
+        assert_eq!(
+            command_for_in(&table, Chord::plain(KEY_X), Scope::List),
+            Some(menu::IDM_FILE_EXECUTE)
+        );
+    }
+
+    /// 2 打目に予約キー（Enter など）は使える。
+    #[test]
+    fn reserved_second_stroke_is_allowed() {
+        let table = build_effective(&config_with(&[("X Enter", "new-folder")]));
+        assert_eq!(
+            seq(
+                &table,
+                Chord::plain(KEY_X),
+                Chord::plain(windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0),
+                Scope::List
+            ),
+            Some(menu::IDM_DIR_NEW)
+        );
+    }
+
+    /// `[tree]` の二段は Tree の単打だけを消し、List の単打 X は strict で残る。
+    #[test]
+    fn scoped_sequence_leaves_other_scope_single_binding() {
+        let table = build_effective(&config_with_sections(&[], &[], &[("X K", "refresh")]));
+        let (x, k) = (Chord::plain(KEY_X), Chord::plain(KEY_K));
+        assert_eq!(command_for_in(&table, x, Scope::Tree), None);
+        assert_eq!(
+            command_for_in(&table, x, Scope::List),
+            Some(menu::IDM_FILE_EXECUTE)
+        );
+        let rest = table
+            .iter()
+            .find(|b| b.chord == x && b.then.is_none())
+            .expect("List の単打 X");
+        assert_eq!(rest.scope, Scope::List);
+        assert!(rest.strict_scope);
+        assert_eq!(seq(&table, x, k, Scope::Tree), Some(id_of("refresh")));
+        assert_eq!(seq(&table, x, k, Scope::List), None);
+    }
+
+    /// 同じ (prefix, then) は後勝ちで 1 件。単打 `X` の空値は二段 `X K` を消さない。
+    #[test]
+    fn sequence_override_is_per_prefix_and_then() {
+        let table = build_effective(&config_with_sections(
+            &[("X K", "new-folder")],
+            &[("X K", "copy")],
+            &[],
+        ));
+        let (x, k) = (Chord::plain(KEY_X), Chord::plain(KEY_K));
+        assert_eq!(seq(&table, x, k, Scope::List), Some(id_of("copy")));
+        assert_eq!(seq(&table, x, k, Scope::Tree), Some(menu::IDM_DIR_NEW));
+        assert_eq!(
+            table.iter().filter(|b| b.then == Some(k)).count(),
+            2,
+            "List と Tree に 1 件ずつ"
+        );
+
+        let table = build_effective(&config_with(&[("X K", "new-folder"), ("X", "")]));
+        assert_eq!(seq(&table, x, k, Scope::List), Some(menu::IDM_DIR_NEW));
+        let table = build_effective(&config_with(&[("X K", "new-folder"), ("X K", "")]));
+        assert!(table.iter().all(|b| b.then.is_none()));
     }
 }

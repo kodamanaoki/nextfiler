@@ -9,8 +9,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, EnableMenuItem, GWLP_USERDATA,
     GetMenuState, GetWindowLongPtrW, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_DISABLED, MF_ENABLED,
     MF_GRAYED, MF_STRING, ModifyMenuW, PostQuitMessage, SetWindowLongPtrW, WA_ACTIVE,
-    WA_CLICKACTIVE, WM_ACTIVATE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE, WM_ENDSESSION,
-    WM_INITMENUPOPUP, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION, WM_SHOWWINDOW, WM_SYSCOMMAND,
+    WA_CLICKACTIVE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE,
+    WM_ENDSESSION, WM_INITMENUPOPUP, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION, WM_SHOWWINDOW,
+    WM_SYSCOMMAND,
 };
 
 /// # Safety
@@ -44,6 +45,14 @@ pub unsafe fn handle(
         }
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) as u32;
+            // 二段ストロークの 2 打目待ち（#1351）は窓を離れたら解く。別の窓で打ったキーは届かない
+            // ので実害は無いが、戻ってきたときに「待っています」が残っていると次の打鍵が何をするか
+            // 分からなくなる。
+            if active == WA_INACTIVE && !state_ptr.is_null() {
+                crate::presentation::windows::window_state::KeyPrefixController::cancel(unsafe {
+                    &*state_ptr
+                });
+            }
             if active == WA_ACTIVE || active == WA_CLICKACTIVE {
                 // IPC の宛先は「最後にアクティブだった窓」（#798）。
                 crate::presentation::windows::window_registry::touch(hwnd);

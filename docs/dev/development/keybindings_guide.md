@@ -58,6 +58,10 @@ src/presentation/keyboard/
 WM_KEYDOWN  /  WM_SYSKEYDOWN（Alt 併用キー, #1037）
     ▼
 KeyEventFilter::process_keydown   (key_event_filter.rs)  ← 横取り段
+    │  ⓪ 二段ストロークの 2 打目待ち（#1351）: UIState.pending_prefix が立っている間は、
+    │       WM_SYSKEYDOWN 分岐・インラインリネーム・プレビュー検索・グローバル段より手前で
+    │       pending_key_action を見る。一覧 / ツリーへの打鍵（修飾キー単独と VK_PROCESSKEY を除く）
+    │       は dispatch へ転送し、それ以外（アドレスバー等）なら待ちを解除して通常処理へ進む。
     │  ① GlobalKeyHandler（フォーカス非依存で最初に走る）
     │       Shift+Q はテーブルを経由せず固定コマンドを送る。
     │       binding::FOCUS_INDEPENDENT_COMMANDS（#906 の F1）はテーブルから引いて送る。
@@ -91,7 +95,11 @@ KeyboardHandler::handle_app_key_event   (app_messages.rs 経由で handler.rs �
     │  KeyEventContext を構築 (vkey / ctrl / shift / alt / is_tree_focused)
     │
     ▼
-dispatch()  特殊段 → 束縛テーブル の順
+dispatch()  段 00（2 打目待ち）→ 特殊段 → 束縛テーブル の順
+    │
+    ├─ 段 00: KeyPrefixController::take（window_state/key_prefix_controller.rs）が
+    │    保留中の 1 打目を取り出し、pending_outcome で Cancel（Esc）/ Run（2 打目が引けた）/
+    │    Undefined（トースト）に振り分けて終わる。単打の段へは流さない。
     │
     ├─ 特殊段（固定 chord→command に馴染まないもの。テーブルには載せない）
     │    ├ '/'        即時フィルター起動（#642）
@@ -103,6 +111,8 @@ dispatch()  特殊段 → 束縛テーブル の順
     └─ 束縛テーブル（#878）
          chord = {vkey, ctrl, shift, alt} と scope = {List, Tree} を作り、
          binding::command_for(chord, scope) で Command ID を引く。
+         1 打目になるキー（binding::is_prefix）は KeyPrefixController::begin で待ちを始め、
+         ステータスバー Part 0 に表示して終わる（段 3）。
          見つかれば SendMessageW(WM_COMMAND, id) を送り、
          CommandHandler の 5 段ディスパッチへ合流する。
          未束縛（ツリーでの E/P/U 等）は LRESULT(0) で消費のみ＝「握り潰し」。
@@ -129,6 +139,11 @@ dispatch()  特殊段 → 束縛テーブル の順
 | `Ctrl` 併用 | `binding::intercept_ctrl_in_view` | 同上（**`Ctrl` 押下時のみ**） |
 | `Alt` 併用 | `binding::intercept_alt_in_view` | `KeyEventFilter`（`WM_SYSKEYDOWN` の `KF_ALTDOWN` 側） |
 | 素通し集合のキー（**修飾段に依らず**） | `binding::intercept_exact_in_view` | per-control ハンドラー（素通しの手前）と `KeyEventFilter`（`WM_SYSKEYDOWN` 全体） |
+
+`[keybindings.list]` / `[keybindings.tree]` の節由来の割当（`Binding::strict_scope`）は、
+レーンの判定で `Binding::lane_applies` が**書いた文脈のビューでだけ**当たりにします。既定表と平らな
+`[keybindings]` は従来どおり両ビューで横取りします（この非対称は既定の挙動を変えないための意図的なもの）。
+二段ストロークの 1 打目は、1 打目の chord でレーンを判定します。
 
 レーンを分ける理由は、**修飾専用の割当が単独押下を奪わないようにする**ためです。`Ctrl` 束縛を
 修飾なしのレーンへ混ぜると、`Ctrl+PageUp`（タブ切替）の存在だけで単押しの `PageUp` が
@@ -350,6 +365,22 @@ dispatch_commands! {
 - 不正なコマンド名・パース不能な chord・予約キーへの割当は `log::warn!` してスキップし、
   既定へフォールバックします（起動は妨げません）。
 - ホットリロードは無く、変更は再起動で反映されます。
+- **文脈別の節（#1351）**: `keybindings` は `BTreeMap<String, KeybindingEntry>`
+  （`KeybindingEntry::Command(String)` か `Section(BTreeMap<String, String>)`、`#[serde(untagged)]`）です。
+  平らな chord は全文脈で再定義し、`[keybindings.list]` / `[keybindings.tree]` はその scope だけを
+  置き換えます（適用順は平ら → list → tree で節が勝つ）。`Any` の既定束縛を節で置き換えるときは
+  反対側の scope へ付け替えて残し、空値はその scope だけ無効化します。反対側専用のコマンドと
+  list / tree 以外の節名は warn して無視します。節由来の束縛は `strict_scope` を持ち、
+  書いた文脈のビューでだけ横取りします。
+- **二段ストローク（#1351）**: `"X K"` のように空白区切りの chord を 2 つまで書けます。
+  1 打目は予約不可・完全一致（修飾フォールバックなし）、2 打目は `Esc` 以外なら何でも可で、
+  単打と同じ修飾フォールバックがあります（`Alt` は外さない）。束縛は `Binding::then` /
+  `is_prefix` / `sequence_command` が扱い、`command_for` は二段束縛を見ません。
+  状態は `UIState.pending_prefix`（`Cell<Option<PendingPrefix>>`）で、書き手は
+  `window_state/key_prefix_controller.rs` だけです。待ちはタイムアウトを持たず、
+  `Esc`・一覧 / ツリー外への打鍵・一覧 / ツリー / ホームのフォーカス獲得・非アクティブ化で解除します。
+- サブテーブルを書いた `config.toml` を旧バージョンで開くと設定全体の読み込みに失敗し、
+  既定で起動します（原本は `config.toml.invalid` へ退避）。
 
 ### ユーザー定義コマンドの名指し（#1344）
 
@@ -388,8 +419,15 @@ id として束縛します。押下時の流れは次のとおりです。
   いましたが、#1575 の完全一致レーンで割当可能になり、この系統ごと無くなりました。
 - **物理配列依存の刻印**: `:`(`VK_OEM_1`) / `^`(`VK_OEM_7`) / `\`(`VK_OEM_5`) は JIS 配列前提の
   刻印です。束縛テーブルが持つのは仮想キーコードで、UI/設定で刻印を提示する際は配列差に注意。
-- **同一キーのフォーカス別動作**: 既定の `I`/`A`/`T`（リスト/ツリーで別コマンド）を*カスタム*で
-  再現することはできません（フラットな chord→command マップのため。別キーへは割当可能）。
+- **同一キーのフォーカス別動作**: 既定の `I`/`A`/`T`（リスト/ツリーで別コマンド）に当たる
+  「同じ chord がリストとツリーで別コマンド」は、#1351 以降 `[keybindings.list]` と
+  `[keybindings.tree]` に同じ chord を別々に書けば再現できます（平らな `[keybindings]` は
+  全文脈で 1 コマンドのままです）。
+- **プレフィックス優先で既定の単打が消える**（#1351）: `"X K"` を書くと、同じ 1 打目の単打
+  （既定の `X` など）は `merge` の `sweep_prefix_conflicts` が掃除して単独では動かなくなります。
+  二段と単打の共存（タイムアウトで単打に落とす等）は採りません。
+- **未定義の 2 打目は単打へ流し直さない**（#1351）: トーストを出して終わります。流し直すと、
+  打ち間違いが別のコマンドとして実行されてしまうためです。
 
 ---
 

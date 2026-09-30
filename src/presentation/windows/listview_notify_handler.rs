@@ -309,6 +309,8 @@ fn handle_drop(state: &mut WindowState, window: HWND, pane_index: usize) {
 /// フォーカス獲得（`ILVN_GOT_FOCUS`）: アクティブペインを切り替え、フォーカス追跡を更新する。
 /// ネイティブ ListView の `NM_SETFOCUS` + `NM_CLICK`（アクティブペイン化）相当。
 fn handle_got_focus(state: &mut WindowState, window: HWND, pane_index: usize, hwnd_from: HWND) {
+    // 二段ストロークの 2 打目待ち（#1351）はフォーカスを得たビューへ持ち越さない。
+    crate::presentation::windows::window_state::KeyPrefixController::cancel(state);
     state.ui.pane_manager.set_active_pane_index(pane_index);
     state.ui.layout_state.last_focused_pane =
         crate::presentation::windows::window_state::FocusedPane::ListView;

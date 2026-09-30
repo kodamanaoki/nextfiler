@@ -3341,6 +3341,7 @@ mod tests {
                 ui_components: UIComponents::default(),
                 theme_state: ThemeState::new(Theme::new(&None)),
                 search_state: SearchState::default(),
+                pending_prefix: Default::default(),
                 migemo: Default::default(),
                 disk_space: Default::default(),
                 home_load: Default::default(),

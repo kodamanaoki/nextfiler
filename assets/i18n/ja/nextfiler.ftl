@@ -308,6 +308,7 @@ menu-help-shortcuts = キーボードショートカット一覧(&K)
 menu-help-about = バージョン情報(&A)
 
 status-processing = 処理中... ({$count})
+status-key-prefix-pending = { $keys } — 次のキーを待っています（Esc で取消）
 status-preparing = 準備中...
 status-items = {$count} 項目
 # 自動更新の一時停止中だけ出す（#1375）。一覧が古いまま止まっていることの唯一の常設表示。
@@ -351,6 +352,8 @@ toast-mark-similar-no-cursor = カーソル行がありません
 # インクリメンタルサーチの検索専用操作（#2293）: 全マーク・マークサーチトグルの断り。
 toast-isearch-mark-none = 一致する項目がありません
 toast-isearch-no-marks = マークした項目がありません
+# 二段ストロークの 2 打目が未定義（#1351）
+toast-key-sequence-undefined = { $keys } には何も割り当てられていません
 # 逆ペインへのマーク転写（#1459 M3）
 toast-mark-copy-needs-dual = マークの転写には 2 ペイン表示が必要です
 toast-mark-copy-synthetic-view = 実フォルダーでない一覧は写せません

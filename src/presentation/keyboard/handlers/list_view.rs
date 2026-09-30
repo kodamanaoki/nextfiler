@@ -35,6 +35,7 @@ impl ListViewKeyHandler {
             alt_pressed,
             is_alpha,
             is_searching,
+            crate::presentation::keyboard::binding::Scope::List,
         )
     }
 }

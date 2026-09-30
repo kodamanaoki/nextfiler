@@ -38,6 +38,30 @@ fn shift_q_overlaps_isearch_with(
     .is_some()
 }
 
+/// 打鍵の送り先が一覧（各ペインのアクティブタブ）かツリーなら、その束縛表の scope（#1351）。
+fn view_scope_of(
+    state: &WindowState,
+    hwnd: windows::Win32::Foundation::HWND,
+) -> Option<binding::Scope> {
+    let is_list = state
+        .ui
+        .pane_manager
+        .panes
+        .iter()
+        .filter_map(|pane| pane.active_tab().list_view.as_ref())
+        .any(|lv| lv.get_handle() == hwnd);
+    if is_list {
+        return Some(binding::Scope::List);
+    }
+    let is_tree = state
+        .ui
+        .tree_view_state
+        .view
+        .as_ref()
+        .is_some_and(|tv| tv.get_handle() == hwnd);
+    is_tree.then_some(binding::Scope::Tree)
+}
+
 impl KeyHandler for GlobalKeyHandler {
     fn handle(
         &self,
@@ -80,7 +104,17 @@ impl KeyHandler for GlobalKeyHandler {
             shift: shift_pressed,
             alt: alt_pressed_for_isearch,
         };
-        if let Some(id) = binding::focus_independent_command_for(chord) {
+        // 一覧 / ツリーからの打鍵はそのビューの scope で引き、二段ストロークのプレフィックスには
+        // 譲る（#1351。譲らないと `Shift+F1 K` の 1 打目が修飾フォールバックで F1 のヘルプになる）。
+        // 入力欄に居るときは、戻る先のペインの割当で引く（文脈別の節で分割された束縛）。
+        let command = match view_scope_of(state, message.hwnd) {
+            Some(scope) => binding::focus_independent_command_in_view(chord, scope),
+            None => binding::focus_independent_command_for(
+                chord,
+                state.ui.layout_state.last_focused_pane.binding_scope(),
+            ),
+        };
+        if let Some(id) = command {
             provider.send_message(self.main_hwnd, WM_COMMAND, WPARAM(id), LPARAM(0));
             return true;
         }
@@ -404,16 +438,19 @@ mod tests {
     /// [`focus_independent_command_for`]: crate::presentation::keyboard::binding::focus_independent_command_for
     #[test]
     fn character_keys_never_reach_the_global_allowlist() {
-        use crate::presentation::keyboard::binding::{Chord, focus_independent_command_for};
+        use crate::presentation::keyboard::binding::{Chord, Scope, focus_independent_command_for};
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_HOME, VK_SPACE};
         for key in [KEY_K, KEY_Z, VK_SPACE.0, VK_HOME.0] {
             assert_eq!(
-                focus_independent_command_for(Chord {
-                    key,
-                    ctrl: false,
-                    shift: false,
-                    alt: false,
-                }),
+                focus_independent_command_for(
+                    Chord {
+                        key,
+                        ctrl: false,
+                        shift: false,
+                        alt: false,
+                    },
+                    Scope::List
+                ),
                 None,
                 "key={key:#x} はグローバル段で拾わない"
             );

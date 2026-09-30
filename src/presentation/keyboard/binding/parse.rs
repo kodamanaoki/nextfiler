@@ -131,6 +131,41 @@ pub fn parse_chord(s: &str) -> Result<Chord, String> {
     })
 }
 
+/// 二段ストローク（`"X K"`、#1351）を含みうる chord 文字列を `(1 打目, 2 打目)` へパースする。
+///
+/// 空白区切りで 2 打まで（連続空白・前後空白は 1 区切り扱い）。各打は [`parse_chord`] で解釈する。
+/// 空白が無ければ `(chord, None)`。3 打以上・空文字列はエラー。[`parse_chord`] 自体は変えない
+/// （`global_hotkey` が共有する）。
+///
+/// **`+` に接する空白は打の区切りにしない。** [`parse_chord`] は `+` で割った各トークンを trim
+/// するので、#1351 以前は `"Ctrl + Insert"` のような書き方も通っていた。空白で素直に割ると
+/// これが 3 打（`Ctrl` / `+` / `Insert`）になって黙って無視される（警告はログにしか出ない）ため、
+/// 前の語が `+` で終わるか次の語が `+` で始まるときは同じ打へ繋ぐ。
+pub fn parse_key_sequence(s: &str) -> Result<(Chord, Option<Chord>), String> {
+    let mut words: Vec<String> = Vec::new();
+    for word in s.split_whitespace() {
+        match words.last_mut() {
+            Some(last) if last.ends_with('+') || word.starts_with('+') => last.push_str(word),
+            _ => words.push(word.to_string()),
+        }
+    }
+    let mut strokes = words.iter();
+    let Some(first) = strokes.next() else {
+        return Err(format!("空のキー指定です: '{s}'"));
+    };
+    let first = parse_chord(first)?;
+    let Some(second) = strokes.next() else {
+        return Ok((first, None));
+    };
+    let second = parse_chord(second)?;
+    if strokes.next().is_some() {
+        return Err(format!(
+            "3 打以上のキー列は指定できません（2 打まで）: '{s}'"
+        ));
+    }
+    Ok((first, Some(second)))
+}
+
 /// 修飾子だけの文字列（インクリメンタルサーチの起動修飾、#1380）を解釈する。
 ///
 /// [`parse_chord`] と同じ修飾子トークン（`Ctrl`/`Control`/`Shift`/`Alt`、大小無視・順不同）を
@@ -241,6 +276,15 @@ pub fn display_chord(chord: Chord) -> String {
     }
     s.push_str(&display_key(chord.key));
     s
+}
+
+/// 二段ストローク（[`parse_key_sequence`] の戻り値）を**人が読む表記**へ。各打を
+/// [`display_chord`] で整形して空白で連結する。単打なら [`display_chord`] と同じ。
+pub fn display_sequence(first: Chord, then: Option<Chord>) -> String {
+    match then {
+        Some(then) => format!("{} {}", display_chord(first), display_chord(then)),
+        None => display_chord(first),
+    }
 }
 
 /// キー名の表示表記。矢印だけ記号にする（それ以外は [`vk_to_name`] の正規形そのまま）。
@@ -505,6 +549,62 @@ mod tests {
             assert_eq!(back, s, "'{s}' の往復が一致しない (got '{back}')");
             // 逆方向: format 出力を再パースしても同じ chord。
             assert_eq!(parse_chord(&back).unwrap(), chord);
+        }
+    }
+
+    #[test]
+    fn parse_key_sequence_accepts_two_strokes() {
+        assert_eq!(
+            parse_key_sequence("X K").unwrap(),
+            (Chord::plain(KEY_X), Some(Chord::plain(KEY_K)))
+        );
+        assert_eq!(
+            parse_key_sequence("Ctrl+X Shift+K").unwrap(),
+            (Chord::ctrl(KEY_X), Some(Chord::shift(KEY_K)))
+        );
+        assert_eq!(
+            parse_key_sequence("  X   K  ").unwrap(),
+            (Chord::plain(KEY_X), Some(Chord::plain(KEY_K)))
+        );
+        assert_eq!(
+            parse_key_sequence("X").unwrap(),
+            (Chord::plain(KEY_X), None)
+        );
+        assert!(parse_key_sequence("").is_err());
+        assert!(parse_key_sequence("X Bogus").is_err());
+    }
+
+    /// `+` の前後の空白は打の区切りにならない（#1351 以前から通っていた書き方の互換）。
+    #[test]
+    fn spaces_around_plus_stay_within_one_stroke() {
+        let ctrl_k = parse_chord("Ctrl+K").unwrap();
+        for s in ["Ctrl + K", "Ctrl+ K", "Ctrl +K", "  Ctrl  +  K  "] {
+            assert_eq!(parse_key_sequence(s), Ok((ctrl_k, None)), "{s}");
+        }
+        let x = parse_chord("X").unwrap();
+        let shift_k = parse_chord("Shift+K").unwrap();
+        assert_eq!(parse_key_sequence("X Shift + K"), Ok((x, Some(shift_k))));
+    }
+
+    #[test]
+    fn three_strokes_are_rejected() {
+        assert!(parse_key_sequence("X K N").is_err());
+    }
+
+    #[test]
+    fn display_sequence_round_trips() {
+        // 矢印は display で記号になり parse できないので除く（`round_trips_via_format` と同じ方針）。
+        for s in [
+            "K",
+            "X K",
+            "Ctrl+X Shift+K",
+            "F2 Delete",
+            "Alt+D Ctrl+Shift+N",
+        ] {
+            let (first, then) = parse_key_sequence(s).unwrap();
+            let shown = display_sequence(first, then);
+            assert_eq!(shown, s);
+            assert_eq!(parse_key_sequence(&shown).unwrap(), (first, then));
         }
     }
 
