@@ -13,7 +13,7 @@
 
 use super::OpLabel;
 use super::WindowState;
-use crate::application::batch_rename::BatchRenameUndo;
+use crate::application::batch_rename::{BatchRenameUndo, RenamedEntry};
 use crate::application::job_manager::file_op;
 use crate::application::job_manager::{JobId, JobManager, TransferUndoInfo};
 use crate::application::tag_follow::{self, TagFollowPlan, TagKeyChange};
@@ -669,6 +669,29 @@ fn build_batch_rename_record(
         fs: pending.fs,
         undo: BatchRenameUndo { entries },
     })
+}
+
+/// 一括リネームの項目ごとのタグ変更件数（旧パス対応）を、確定した `entries` と同順の列へ
+/// 並べ直す（#2358）。`spans` に無い項目は 0。合計が `total`（`tag_changes.len()`）と
+/// 合わなければ区切りとして使えないので `None`（警告を出す）。
+fn align_tag_spans(
+    entries: &[RenamedEntry],
+    spans: &[(PathBuf, usize)],
+    total: usize,
+) -> Option<Vec<usize>> {
+    let by_old: HashMap<&PathBuf, usize> = spans.iter().map(|(p, n)| (p, *n)).collect();
+    let aligned: Vec<usize> = entries
+        .iter()
+        .map(|e| by_old.get(&e.old_path).copied().unwrap_or(0))
+        .collect();
+    let sum: usize = aligned.iter().sum();
+    if sum != total {
+        log::warn!(
+            "一括リネームのタグ変更の区切り（合計 {sum}）が変更件数（{total}）と合わないため記録しない"
+        );
+        return None;
+    }
+    Some(aligned)
 }
 
 /// 単独リネームの記録を、完了通知が運んだ**実際の宛先**で確定する（#2353）。
@@ -1556,6 +1579,11 @@ pub struct HistoryEntry {
     pub record: OperationRecord,
     /// この操作が付け替え／複写／消去したタグの付与。追従の対象が無ければ空。
     pub tag_changes: Vec<TagKeyChange>,
+    /// `BatchRename` の `undo.entries` と 1 対 1・同順で、各項目が `tag_changes` のうち何件を
+    /// 占めるか（連続区間。合計は `tag_changes.len()`）。それ以外の記録・不明のときは `None`
+    /// （#2358）。キー名の照合では、配下だけタグ付きの項目（頂点の変更が無い）や検索結果の
+    /// 同名を区別できないので、前向きに記録する時点で項目ごとの件数を残す。
+    pub tag_spans: Option<Vec<usize>>,
 }
 
 impl From<OperationRecord> for HistoryEntry {
@@ -1563,6 +1591,7 @@ impl From<OperationRecord> for HistoryEntry {
         Self {
             record,
             tag_changes: Vec::new(),
+            tag_spans: None,
         }
     }
 }
@@ -1642,12 +1671,27 @@ impl UndoState {
         undo_info: Option<TransferUndoInfo>,
         tag_changes: Vec<TagKeyChange>,
     ) -> bool {
+        self.apply_completion_with_tag_spans(job_id, success, undo_info, tag_changes, None)
+    }
+
+    /// [`apply_completion`](Self::apply_completion) に、一括リネームの項目ごとのタグ変更件数
+    /// （`(旧パス, 件数)`。#2358）を足した本体。`BatchRename` の前向き記録だけが使い、
+    /// [`HistoryEntry::tag_spans`] へ entries と同順に並べ直して載せる。
+    pub fn apply_completion_with_tag_spans(
+        &mut self,
+        job_id: JobId,
+        success: bool,
+        undo_info: Option<TransferUndoInfo>,
+        tag_changes: Vec<TagKeyChange>,
+        tag_spans: Option<Vec<(PathBuf, usize)>>,
+    ) -> bool {
         let Some(ctx) = self.pending.remove(&job_id) else {
             return false;
         };
         let entry = |record: OperationRecord| HistoryEntry {
             record,
             tag_changes: tag_changes.clone(),
+            tag_spans: None,
         };
         match ctx {
             JobHistoryContext::Forward(record) => {
@@ -1735,7 +1779,16 @@ impl UndoState {
                 // 履歴に載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう
                 // （厳密逆順の破れ）。1 件も改名できていなければ実変更が無いので記録しない。
                 if let Some(record) = build_batch_rename_record(pb, undo_info) {
-                    self.undo_stack.push(entry(record));
+                    let spans = tag_spans.and_then(|spans| {
+                        let OperationRecord::BatchRename { undo, .. } = &record else {
+                            return None;
+                        };
+                        align_tag_spans(&undo.entries, &spans, tag_changes.len())
+                    });
+                    self.undo_stack.push(HistoryEntry {
+                        tag_spans: spans,
+                        ..entry(record)
+                    });
                     self.redo_stack.clear();
                 }
             }
@@ -1754,9 +1807,12 @@ impl UndoState {
                     // 戻しが衝突回避で別名になったら、やり直しがその名前から始まるよう直す（#2353）。
                     // タグも実際に当てたもの（`follow_tags` と同じ関数）で積み直す。
                     let tag_changes = history_tag_changes(&done, true, undo_info.as_ref());
+                    // 区切りは不変（再構築も着地の付け替えも項目数と変更の件数・順序を保つ）。
+                    let tag_spans = done.tag_spans.clone();
                     self.redo_stack.push(HistoryEntry {
                         record: rebuild_undone_record(done.record, undo_info.as_ref()),
                         tag_changes,
+                        tag_spans,
                     });
                 } else {
                     // 逆操作が失敗したらレコードを undo スタックへ戻し、状態整合を保つ。
@@ -1770,9 +1826,11 @@ impl UndoState {
                     // 失敗する。再削除で捕捉した `undo_info` から `trash_paths` を更新する（#563）。
                     // リネームのやり直しが別名に着地したら、タグも実際に当てたもので積み直す（#2353）。
                     let tag_changes = history_tag_changes(&done, false, undo_info.as_ref());
+                    let tag_spans = done.tag_spans.clone();
                     self.undo_stack.push(HistoryEntry {
                         record: rebuild_redo_record(done.record, undo_info),
                         tag_changes,
+                        tag_spans,
                     });
                 } else {
                     self.redo_stack.push(done);
@@ -1839,11 +1897,15 @@ impl UndoController {
     ) {
         let changed_any = undo_info.as_ref().is_some_and(|i| i.changed_any);
         // タグ追従は履歴文脈を**消費する前**に決める（向きが文脈で決まるため）。
-        let tag_changes = Self::follow_tags(state, job_id, success, undo_info.as_ref());
-        let consumed = state
-            .ui
-            .undo
-            .apply_completion(job_id, success, undo_info, tag_changes);
+        let (tag_changes, tag_spans) =
+            Self::follow_tags(state, job_id, success, undo_info.as_ref());
+        let consumed = state.ui.undo.apply_completion_with_tag_spans(
+            job_id,
+            success,
+            undo_info,
+            tag_changes,
+            tag_spans,
+        );
         if !consumed
             && Self::is_recordable_mutation(op_type)
             && Self::has_mutation_evidence(op_type, success, changed_any)
@@ -1909,11 +1971,11 @@ impl UndoController {
         job_id: JobId,
         success: bool,
         undo_info: Option<&TransferUndoInfo>,
-    ) -> Vec<TagKeyChange> {
+    ) -> (Vec<TagKeyChange>, Option<Vec<(PathBuf, usize)>>) {
         // 計画は成否に関わらず引き取る（残すと投入中ジョブの表が育つ）。
         let plan = state.ui.undo.tag_follow.remove(&job_id);
         let Some(store) = state.ui.tags.store().cloned() else {
-            return Vec::new(); // タグ機能が配線されていない（テスト等）。
+            return (Vec::new(), None); // タグ機能が配線されていない（テスト等）。
         };
         // Undo / Redo は自分の実績を持っている。前向きの計画とは排他。リネームの着地が衝突回避で
         // 計画と違ったら、その分だけ実名へ直してから当てる（#2353）。
@@ -1926,7 +1988,7 @@ impl UndoController {
             }
             _ => None,
         };
-        let (changes, changed) = match history {
+        let (changes, spans, changed) = match history {
             Some((reverse, done)) => {
                 let changed = success
                     && if reverse {
@@ -1934,20 +1996,20 @@ impl UndoController {
                     } else {
                         tag_follow::apply_all(&store, &done)
                     };
-                (Vec::new(), changed)
+                (Vec::new(), None, changed)
             }
             None => {
-                let changes = plan
-                    .map(|p| p.resolve(&store, success, undo_info))
+                let (changes, spans) = plan
+                    .map(|p| p.resolve_with_spans(&store, success, undo_info))
                     .unwrap_or_default();
                 let changed = tag_follow::apply_all(&store, &changes);
-                (changes, changed)
+                (changes, spans, changed)
             }
         };
         if changed {
             super::TagController::persist_and_refresh(state);
         }
-        changes
+        (changes, spans)
     }
 
     /// 操作の投入時にタグ追従計画を登録する（#1319）。対象が無ければ登録しない。
@@ -2732,6 +2794,7 @@ mod tests {
         HistoryEntry {
             record,
             tag_changes: Vec::new(),
+            tag_spans: None,
         }
     }
 
@@ -2872,6 +2935,7 @@ mod tests {
         let done = HistoryEntry {
             record: rename_record(),
             tag_changes: vec![moved("C:\\d\\a.txt", "C:\\d\\b.txt")],
+            tag_spans: None,
         };
         let info = rename_info("C:\\d\\b.txt", "C:\\d\\a (2).txt");
         let expected = vec![moved("C:\\d\\a (2).txt", "C:\\d\\b.txt")];
@@ -2937,6 +3001,54 @@ mod tests {
             _ => panic!("BatchRename が返るべき"),
         }
         assert!(rec.is_undoable(), "成功分は取り消せるべき");
+    }
+
+    /// #2358: 一括リネームの前向き記録は、項目ごとのタグ変更件数を `entries` と同順で
+    /// `tag_spans` に載せる。1 番が欠けても（実績が 2 件）、`spans` に件数 0 の項目があっても、
+    /// 区切りは確定した `entries` に揃い合計が変更件数に一致する。合計が合わなければ `None`。
+    #[test]
+    fn forward_batch_rename_records_tag_spans_aligned_to_entries() {
+        let moved = |i: u32| TagKeyChange::Moved {
+            from: format!("k{i}"),
+            to: format!("n{i}"),
+            tags: Vec::new(),
+        };
+        let old = |i: u32| PathBuf::from(format!("C:\\d\\old{i}.txt"));
+        let run = |changes: Vec<TagKeyChange>| {
+            let mut info = renamed_info(3, false);
+            info.items.remove(0); // 1 番は改名できなかった。
+            let mut s = UndoState::default();
+            let id = JobId::from_raw(1);
+            s.pending.insert(
+                id,
+                JobHistoryContext::ForwardBatchRename(pending_batch(local_fs(), 3)),
+            );
+            // 実績順。1 番（記録されない）の件数や、件数 0 の 2 番を含む。
+            let spans = vec![(old(1), 7), (old(2), 0), (old(3), 2)];
+            assert!(s.apply_completion_with_tag_spans(id, false, Some(info), changes, Some(spans)));
+            s.undo_stack.pop().expect("積まれるべき")
+        };
+
+        let entry = run(vec![moved(1), moved(2)]);
+        let OperationRecord::BatchRename { undo, .. } = &entry.record else {
+            panic!("BatchRename が返るべき");
+        };
+        assert_eq!(undo.entries.len(), 2);
+        assert_eq!(entry.tag_spans, Some(vec![0, 2]));
+        assert_eq!(entry.tag_changes.len(), 2);
+
+        // 合計が変更件数と合わないなら区切りは持たない。
+        assert_eq!(run(vec![moved(1), moved(2), moved(3)]).tag_spans, None);
+
+        // spans を渡さない経路（他の種別・不明）は None。
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(2);
+        s.pending.insert(
+            id,
+            JobHistoryContext::ForwardBatchRename(pending_batch(local_fs(), 3)),
+        );
+        assert!(s.apply_completion(id, true, Some(renamed_info(3, true)), vec![moved(1)]));
+        assert_eq!(s.undo_stack[0].tag_spans, None);
     }
 
     #[test]
