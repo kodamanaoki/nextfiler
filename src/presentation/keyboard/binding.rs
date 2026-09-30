@@ -1098,19 +1098,30 @@ const FOCUS_INDEPENDENT_WITHOUT_DEFAULT_BINDING: &[usize] = &[
 /// `Space` へ割り当てた利用者が、アドレスバーにその文字を打てなくなる。文字を生まないキー
 /// （`F1`〜`F24`）に絞れば、再割当しても入力欄の打鍵を奪わない——その場合ヘルプはリスト /
 /// ツリーからだけ開く（従来どおりの経路）ことになる。
-pub fn focus_independent_command_for(chord: Chord) -> Option<usize> {
-    focus_independent_command_for_in(table(), chord)
+///
+/// **`scope` は最後にフォーカスしていたペイン**（入力欄から戻る先）を渡す（#1351）。
+/// `[keybindings.list]` / `[keybindings.tree]` で `Any` の束縛を片側だけ書き換えると、書き換えて
+/// いない側は `Any` ではなく反対側の scope へ付け替えられる。`Any` だけで引くと、利用者が一覧側に
+/// 書いただけなのに `F3`（プレビューの開閉）がアドレスバーやプレビューの検索欄から消え、
+/// 「自分が今いるペインを閉じられない」片道に戻る。scope 付きで引けば、既定（`Any`）は
+/// 従来どおり引け、分割後は戻る先のペインの割当が効く。
+pub fn focus_independent_command_for(chord: Chord, scope: Scope) -> Option<usize> {
+    focus_independent_command_for_in(table(), chord, scope)
 }
 
 /// [`focus_independent_command_for`] の本体。引く束縛表を明示的に受け取る（[`command_for_in`]
 /// と同じ理由で、**利用者が割り当てた表**での結果をグローバルな [`RESOLVED`] を触らずに
 /// 確かめられるようにするため——既定束縛を配っていないコマンド（#1408 の送り）は、割り当て後の
 /// 挙動を固定しないとテストが「常に `None`」しか見ない）。
-fn focus_independent_command_for_in(table: &[Binding], chord: Chord) -> Option<usize> {
+fn focus_independent_command_for_in(
+    table: &[Binding],
+    chord: Chord,
+    scope: Scope,
+) -> Option<usize> {
     if !is_function_key(chord.key) {
         return None;
     }
-    let command = command_for_in(table, chord, Scope::Any)?;
+    let command = command_for_in(table, chord, scope)?;
     FOCUS_INDEPENDENT_COMMANDS
         .contains(&command)
         .then_some(command)
@@ -1329,7 +1340,7 @@ mod tests {
             );
         }
         assert_eq!(
-            focus_independent_command_for(Chord::plain(VK_F6.0)),
+            focus_independent_command_for(Chord::plain(VK_F6.0), Scope::List),
             Some(menu::IDM_PANE_FOCUS_OTHER)
         );
         assert_eq!(
@@ -1346,7 +1357,10 @@ mod tests {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F7, VK_F8};
         // 既定では未束縛なので抜けない（意図せず既定キーを配っていない）。
         for key in [VK_F7.0, VK_F8.0] {
-            assert_eq!(focus_independent_command_for(Chord::plain(key)), None);
+            assert_eq!(
+                focus_independent_command_for(Chord::plain(key), Scope::List),
+                None
+            );
         }
         let bound = [
             b(Chord::plain(VK_F7.0), Scope::Any, menu::IDM_PANE_FOCUS_LEFT),
@@ -1357,11 +1371,11 @@ mod tests {
             ),
         ];
         assert_eq!(
-            focus_independent_command_for_in(&bound, Chord::plain(VK_F7.0)),
+            focus_independent_command_for_in(&bound, Chord::plain(VK_F7.0), Scope::List),
             Some(menu::IDM_PANE_FOCUS_LEFT)
         );
         assert_eq!(
-            focus_independent_command_for_in(&bound, Chord::plain(VK_F8.0)),
+            focus_independent_command_for_in(&bound, Chord::plain(VK_F8.0), Scope::List),
             Some(menu::IDM_PANE_FOCUS_RIGHT)
         );
     }
@@ -1565,26 +1579,65 @@ mod tests {
     /// 結果「そこに居ると閉じられない」片道の状態ができたため。
     ///
     /// [`GlobalKeyHandler`]: super::handlers::global::GlobalKeyHandler
+    /// 文脈別の節で `F3` を一覧側だけ書き換えても、ツリー側に残った `F3`（プレビューの開閉）は
+    /// 入力欄から引ける（#1351）。書き換えていない側は `Any` ではなく `Tree` へ付け替えられるので、
+    /// `Any` だけで引くとアドレスバー・プレビューの検索欄から `F3` が消え、「今いるペインを
+    /// 閉じられない」片道（#1362）に戻る。
+    #[test]
+    fn a_section_split_keeps_the_other_half_focus_independent() {
+        use crate::domain::config::{AppConfig, KeybindingEntry};
+        let config = AppConfig {
+            keybindings: Some(
+                [(
+                    "list".to_string(),
+                    KeybindingEntry::Section(
+                        [("F3".to_string(), "refresh".to_string())]
+                            .into_iter()
+                            .collect(),
+                    ),
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            ..Default::default()
+        };
+        let table = merge::build_effective(&config).table;
+        let f3 = Chord::plain(VK_F3.0);
+        assert_eq!(
+            focus_independent_command_for_in(&table, f3, Scope::Tree),
+            Some(menu::IDM_VIEW_PREVIEW),
+            "ツリーへ戻る入力欄から F3 が引けない"
+        );
+        // 一覧側は更新（フォーカス非依存ではない）に書き換えたので、入力欄では引かない。
+        assert_eq!(
+            focus_independent_command_for_in(&table, f3, Scope::List),
+            None
+        );
+    }
+
     #[test]
     fn only_help_and_preview_are_focus_independent() {
         assert_eq!(
-            focus_independent_command_for(Chord::plain(VK_F1.0)),
+            focus_independent_command_for(Chord::plain(VK_F1.0), Scope::List),
             Some(menu::IDM_HELP_SHORTCUTS)
         );
         assert_eq!(
-            focus_independent_command_for(Chord::plain(VK_F3.0)),
+            focus_independent_command_for(Chord::plain(VK_F3.0), Scope::List),
             Some(menu::IDM_VIEW_PREVIEW)
         );
         // 修飾フォールバックで Ctrl / Shift 併用も同じコマンドへ落ちる。
         assert_eq!(
-            focus_independent_command_for(Chord::ctrl(VK_F1.0)),
+            focus_independent_command_for(Chord::ctrl(VK_F1.0), Scope::List),
             Some(menu::IDM_HELP_SHORTCUTS)
         );
         // 他のファンクションキー束縛は許可リストに無いので抜けない（入力欄で更新やその場編集が
         // 走らない）。**`F5`（更新）と `F2`（その場編集）を足さないことがこの表の主旨**で、
         // 許可リストが増えるたびにここで意図を問い直す。
         for key in [VK_F2.0, VK_F5.0] {
-            assert_eq!(focus_independent_command_for(Chord::plain(key)), None);
+            assert_eq!(
+                focus_independent_command_for(Chord::plain(key), Scope::List),
+                None
+            );
         }
         // 文字を生むキーは、たとえ許可リストのコマンドを引いても抜けない（#41 の再割当対策）。
         assert!(!is_function_key(KEY_K));
@@ -1605,7 +1658,7 @@ mod tests {
             Chord::shift(VK_F11.0),
             Chord::ctrl(VK_F11.0),
         ] {
-            assert_eq!(focus_independent_command_for(chord), None);
+            assert_eq!(focus_independent_command_for(chord, Scope::List), None);
         }
     }
 
@@ -1623,11 +1676,11 @@ mod tests {
         ];
 
         assert_eq!(
-            focus_independent_command_for_in(&bound, Chord::plain(VK_F11.0)),
+            focus_independent_command_for_in(&bound, Chord::plain(VK_F11.0), Scope::List),
             Some(menu::IDM_PREVIEW_NEXT)
         );
         assert_eq!(
-            focus_independent_command_for_in(&bound, Chord::shift(VK_F11.0)),
+            focus_independent_command_for_in(&bound, Chord::shift(VK_F11.0), Scope::List),
             Some(menu::IDM_PREVIEW_PREV)
         );
     }
@@ -1640,7 +1693,7 @@ mod tests {
         let bound = [b(Chord::plain(KEY_K), Scope::Any, menu::IDM_PREVIEW_NEXT)];
 
         assert_eq!(
-            focus_independent_command_for_in(&bound, Chord::plain(KEY_K)),
+            focus_independent_command_for_in(&bound, Chord::plain(KEY_K), Scope::List),
             None
         );
     }
@@ -2590,7 +2643,7 @@ mod tests {
             then: Some(Chord::plain(KEY_K)),
         }];
         assert_eq!(
-            focus_independent_command_for_in(&t, Chord::plain(VK_F1.0)),
+            focus_independent_command_for_in(&t, Chord::plain(VK_F1.0), Scope::List),
             None
         );
     }

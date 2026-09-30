@@ -58,13 +58,15 @@ enum PendingKeyAction {
     Cancel,
 }
 
-/// 2 打目として数えないキー（#1351）。単独では何も起きない修飾キーと、IME が変換中の打鍵に
-/// 置き換える `VK_PROCESSKEY`。`Ctrl+K` を 2 打目にしたとき、先に届く `Ctrl` の押し下げで
+/// 2 打目として数えないキー（#1351）。単独では何も起きない修飾キー・ロックキーと、IME の
+/// 切り替え / 変換にかかわるキー（`VK_PROCESSKEY` は IME が変換中の打鍵を置き換えたもの）。
+/// `Ctrl+K` を 2 打目にしたとき先に届く `Ctrl` の押し下げや、待っている間の 半角/全角 で
 /// 待ちが解けてしまわないようにする。
 fn is_modifier_only_key(vkey: u16) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        VK_CAPITAL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_PROCESSKEY, VK_RCONTROL,
-        VK_RMENU, VK_RSHIFT, VK_RWIN,
+        VK_CAPITAL, VK_CONVERT, VK_IME_OFF, VK_IME_ON, VK_KANA, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+        VK_LWIN, VK_NONCONVERT, VK_NUMLOCK, VK_OEM_ATTN, VK_OEM_AUTO, VK_OEM_COPY, VK_OEM_ENLW,
+        VK_OEM_FINISH, VK_PROCESSKEY, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL,
     };
     [
         VK_SHIFT,
@@ -79,16 +81,42 @@ fn is_modifier_only_key(vkey: u16) -> bool {
         VK_LWIN,
         VK_RWIN,
         VK_CAPITAL,
+        VK_NUMLOCK,
+        VK_SCROLL,
         VK_PROCESSKEY,
+        // IME: かな / 漢字（同値）・変換・無変換・IME オン / オフ。
+        VK_KANA,
+        VK_CONVERT,
+        VK_NONCONVERT,
+        VK_IME_ON,
+        VK_IME_OFF,
+        // JIS 配列の 英数（CapsLock）・カタカナ・ひらがな・半角/全角（2 値）。
+        VK_OEM_ATTN,
+        VK_OEM_FINISH,
+        VK_OEM_COPY,
+        VK_OEM_AUTO,
+        VK_OEM_ENLW,
     ]
     .iter()
     .any(|k| k.0 == vkey)
 }
 
-/// 待ち中の打鍵の扱いを決める純関数（#1351）。`in_view` は打鍵先が一覧かツリーか。
-fn pending_key_action(in_view: bool, vkey: u16) -> PendingKeyAction {
-    if is_modifier_only_key(vkey) {
+/// 待ち中の打鍵の扱いを決める純関数（#1351）。`in_view` は打鍵先が一覧かツリーか、
+/// `alt_down` は `Alt` 押下（`lParam` の `KF_ALTDOWN`）、`repeat` はキーリピート（`lParam` の
+/// bit 30＝直前も押されていた）。
+///
+/// - **リピートは待ちを保つ。** 待っている間に届くリピートは 1 打目を押しっぱなしにしたもの
+///   （2 打目の押し下げは最初の 1 回で待ちを解くので、その後のリピートは待ちの外で届く）。
+///   2 打目として数えると、長押しで「`X X` には何も割り当てられていません」になる。
+/// - **`Alt+F4` / `Alt+Space` は待ちを解いて OS へ通す。** どちらも予約キー（ウィンドウを閉じる /
+///   システムメニュー）で、束縛表が奪わないことを約束しているキー。2 打目として飲み込むと
+///   待っている間だけウィンドウを閉じられなくなる。
+fn pending_key_action(in_view: bool, vkey: u16, alt_down: bool, repeat: bool) -> PendingKeyAction {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_SPACE};
+    if is_modifier_only_key(vkey) || repeat {
         PendingKeyAction::Keep
+    } else if alt_down && (vkey == VK_F4.0 || vkey == VK_SPACE.0) {
+        PendingKeyAction::Cancel
     } else if in_view {
         PendingKeyAction::Forward
     } else {
@@ -248,14 +276,16 @@ impl KeyEventFilter {
     /// 入力欄で呼んでも語の打鍵は奪わない。
     ///
     /// [`GlobalKeyHandler`]: crate::presentation::keyboard::handlers::global::GlobalKeyHandler
-    fn take_focus_independent(&self, vkey: u16) -> bool {
+    fn take_focus_independent(&self, state: &WindowState, vkey: u16) -> bool {
         let chord = binding::Chord {
             key: vkey,
             ctrl: self.provider.get_key_state(VK_CONTROL.0 as i32) < 0,
             shift: self.provider.get_key_state(VK_SHIFT.0 as i32) < 0,
             alt: self.provider.get_key_state(VK_MENU.0 as i32) < 0,
         };
-        match binding::focus_independent_command_for(chord) {
+        // 戻る先のペインの割当で引く（#1351。`GlobalKeyHandler` と同じ）。
+        let scope = state.ui.layout_state.last_focused_pane.binding_scope();
+        match binding::focus_independent_command_for(chord, scope) {
             Some(id) => {
                 self.provider
                     .send_message(self.main_hwnd, WM_COMMAND, WPARAM(id), LPARAM(0));
@@ -341,7 +371,10 @@ impl KeyEventFilter {
         if KeyPrefixController::is_pending(state) {
             let active = unsafe { self.determine_active_control(state, focus_hwnd, message) };
             let in_view = matches!(active, ActiveControl::ListView | ActiveControl::TreeView);
-            match pending_key_action(in_view, vkey) {
+            let lparam = message.lParam.0 as u32;
+            let alt_down = lparam & (KF_ALTDOWN << 16) != 0;
+            let repeat = lparam & (1 << 30) != 0;
+            match pending_key_action(in_view, vkey, alt_down, repeat) {
                 PendingKeyAction::Keep => {}
                 PendingKeyAction::Forward => {
                     send_key_event_via(self.provider.as_ref(), self.main_hwnd, vkey);
@@ -472,7 +505,7 @@ impl KeyEventFilter {
             // 逆の判断で、根拠は許可リストが**ファンクションキーに限られている**こと
             // （`focus_independent_command_for`）。文字を生まないキーなので、語の打鍵は
             // 1 つも奪わない。
-            if self.take_focus_independent(vkey) {
+            if self.take_focus_independent(state, vkey) {
                 return true;
             }
             let shift = self.provider.get_key_state(VK_SHIFT.0 as i32) < 0;
@@ -1198,27 +1231,50 @@ mod tests {
     /// 待ち中の打鍵の扱い: 修飾キーは待ちを保ち、一覧 / ツリーへの打鍵は転送、外は解除。
     #[test]
     fn pending_key_action_by_target_and_key() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LCONTROL, VK_PROCESSKEY};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            VK_CONVERT, VK_F4, VK_LCONTROL, VK_NUMLOCK, VK_OEM_AUTO, VK_OEM_ENLW, VK_PROCESSKEY,
+            VK_SPACE,
+        };
         for vk in [
             VK_CONTROL.0,
             VK_LCONTROL.0,
             VK_SHIFT.0,
             VK_MENU.0,
             VK_PROCESSKEY.0,
+            VK_NUMLOCK.0,
+            VK_CONVERT.0,
+            VK_OEM_AUTO.0,
+            VK_OEM_ENLW.0,
         ] {
-            assert_eq!(
-                pending_key_action(true, vk),
-                PendingKeyAction::Keep,
-                "{vk:#x}"
-            );
-            assert_eq!(
-                pending_key_action(false, vk),
-                PendingKeyAction::Keep,
-                "{vk:#x}"
-            );
+            for in_view in [true, false] {
+                assert_eq!(
+                    pending_key_action(in_view, vk, false, false),
+                    PendingKeyAction::Keep,
+                    "{vk:#x}"
+                );
+            }
         }
-        assert_eq!(pending_key_action(true, VK_F.0), PendingKeyAction::Forward);
-        assert_eq!(pending_key_action(false, VK_F.0), PendingKeyAction::Cancel);
+        let act = pending_key_action;
+        assert_eq!(act(true, VK_F.0, false, false), PendingKeyAction::Forward);
+        assert_eq!(act(false, VK_F.0, false, false), PendingKeyAction::Cancel);
+        // `Alt` 併用でも一般のキーは 2 打目。
+        assert_eq!(act(true, VK_F.0, true, false), PendingKeyAction::Forward);
+        // 1 打目の長押し（リピート）は待ちを保つ。
+        assert_eq!(act(true, VK_F.0, false, true), PendingKeyAction::Keep);
+        // `Alt+F4` / `Alt+Space` は待ちを解いて OS へ通す（予約キー）。`F4` 単独は 2 打目。
+        assert_eq!(act(true, VK_F4.0, true, false), PendingKeyAction::Cancel);
+        assert_eq!(act(true, VK_SPACE.0, true, false), PendingKeyAction::Cancel);
+        assert_eq!(act(true, VK_F4.0, false, false), PendingKeyAction::Forward);
+    }
+
+    /// 待っている間の `Alt+F4` は飲み込まず、待ちを解いて既定処理（ウィンドウを閉じる）へ通す。
+    #[test]
+    fn alt_f4_while_pending_reaches_the_default_handling() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F4;
+        let (consumed, sent, pending) = press_while_pending(true, syskey_msg, VK_F4.0, false);
+        assert!(!consumed, "Alt+F4 を消費するとウィンドウを閉じられない");
+        assert!(sent.is_empty());
+        assert!(!pending);
     }
 
     /// リストにフォーカスがあり 2 打目を待っている状態で `MSG` を通し、

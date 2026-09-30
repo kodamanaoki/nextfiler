@@ -351,8 +351,9 @@ toast-mark-range-no-anchor = Range start mark not found
 toast-mark-similar-no-cursor = No item under the cursor
 # Incremental search ops (#2293): mark-all / marked-only toggle refusals.
 toast-isearch-mark-none = No matching items
-toast-key-sequence-undefined = { $keys } is not assigned to anything
 toast-isearch-no-marks = No marked items
+# 二段ストロークの 2 打目が未定義（#1351）
+toast-key-sequence-undefined = { $keys } is not assigned to anything
 # Copying marks to/from the other pane (#1459 M3)
 toast-mark-copy-needs-dual = Mark copy requires the dual-pane view
 toast-mark-copy-synthetic-view = Only real folders can share marks

@@ -136,8 +136,20 @@ pub fn parse_chord(s: &str) -> Result<Chord, String> {
 /// 空白区切りで 2 打まで（連続空白・前後空白は 1 区切り扱い）。各打は [`parse_chord`] で解釈する。
 /// 空白が無ければ `(chord, None)`。3 打以上・空文字列はエラー。[`parse_chord`] 自体は変えない
 /// （`global_hotkey` が共有する）。
+///
+/// **`+` に接する空白は打の区切りにしない。** [`parse_chord`] は `+` で割った各トークンを trim
+/// するので、#1351 以前は `"Ctrl + Insert"` のような書き方も通っていた。空白で素直に割ると
+/// これが 3 打（`Ctrl` / `+` / `Insert`）になって黙って無視される（警告はログにしか出ない）ため、
+/// 前の語が `+` で終わるか次の語が `+` で始まるときは同じ打へ繋ぐ。
 pub fn parse_key_sequence(s: &str) -> Result<(Chord, Option<Chord>), String> {
-    let mut strokes = s.split_whitespace();
+    let mut words: Vec<String> = Vec::new();
+    for word in s.split_whitespace() {
+        match words.last_mut() {
+            Some(last) if last.ends_with('+') || word.starts_with('+') => last.push_str(word),
+            _ => words.push(word.to_string()),
+        }
+    }
+    let mut strokes = words.iter();
     let Some(first) = strokes.next() else {
         return Err(format!("空のキー指定です: '{s}'"));
     };
@@ -560,6 +572,18 @@ mod tests {
         );
         assert!(parse_key_sequence("").is_err());
         assert!(parse_key_sequence("X Bogus").is_err());
+    }
+
+    /// `+` の前後の空白は打の区切りにならない（#1351 以前から通っていた書き方の互換）。
+    #[test]
+    fn spaces_around_plus_stay_within_one_stroke() {
+        let ctrl_k = parse_chord("Ctrl+K").unwrap();
+        for s in ["Ctrl + K", "Ctrl+ K", "Ctrl +K", "  Ctrl  +  K  "] {
+            assert_eq!(parse_key_sequence(s), Ok((ctrl_k, None)), "{s}");
+        }
+        let x = parse_chord("X").unwrap();
+        let shift_k = parse_chord("Shift+K").unwrap();
+        assert_eq!(parse_key_sequence("X Shift + K"), Ok((x, Some(shift_k))));
     }
 
     #[test]

@@ -308,7 +308,8 @@ fn sweep_prefix_conflicts(table: &mut Vec<Binding>) {
             continue;
         }
         log::warn!(
-            "keybindings: {prefix:?} は二段ストロークの 1 打目に使われているため、同じキーの単打の割当（{scope:?}）を外します。"
+            "keybindings: '{}' は二段ストロークの 1 打目に使われているため、同じキーの単打の割当（{scope:?}）を外します。",
+            parse::display_chord(prefix)
         );
         if scope == Scope::Any {
             table.retain(|b| !(b.then.is_none() && b.chord == prefix));

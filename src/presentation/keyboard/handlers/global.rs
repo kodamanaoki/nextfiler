@@ -80,7 +80,9 @@ impl KeyHandler for GlobalKeyHandler {
             shift: shift_pressed,
             alt: alt_pressed_for_isearch,
         };
-        if let Some(id) = binding::focus_independent_command_for(chord) {
+        // 入力欄に居ても、引くのは戻る先のペインの割当（#1351。文脈別の節で分割された束縛）。
+        let scope = state.ui.layout_state.last_focused_pane.binding_scope();
+        if let Some(id) = binding::focus_independent_command_for(chord, scope) {
             provider.send_message(self.main_hwnd, WM_COMMAND, WPARAM(id), LPARAM(0));
             return true;
         }
@@ -404,16 +406,19 @@ mod tests {
     /// [`focus_independent_command_for`]: crate::presentation::keyboard::binding::focus_independent_command_for
     #[test]
     fn character_keys_never_reach_the_global_allowlist() {
-        use crate::presentation::keyboard::binding::{Chord, focus_independent_command_for};
+        use crate::presentation::keyboard::binding::{Chord, Scope, focus_independent_command_for};
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_HOME, VK_SPACE};
         for key in [KEY_K, KEY_Z, VK_SPACE.0, VK_HOME.0] {
             assert_eq!(
-                focus_independent_command_for(Chord {
-                    key,
-                    ctrl: false,
-                    shift: false,
-                    alt: false,
-                }),
+                focus_independent_command_for(
+                    Chord {
+                        key,
+                        ctrl: false,
+                        shift: false,
+                        alt: false,
+                    },
+                    Scope::List
+                ),
                 None,
                 "key={key:#x} はグローバル段で拾わない"
             );

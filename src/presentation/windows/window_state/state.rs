@@ -98,6 +98,19 @@ pub enum FocusedPane {
     TreeView,
 }
 
+impl FocusedPane {
+    /// 束縛表の scope（#1351）。入力欄から引くフォーカス非依存コマンドを、戻る先のペインの
+    /// 割当で引くのに使う（[`focus_independent_command_for`]）。
+    ///
+    /// [`focus_independent_command_for`]: crate::presentation::keyboard::binding::focus_independent_command_for
+    pub fn binding_scope(self) -> crate::presentation::keyboard::binding::Scope {
+        match self {
+            Self::ListView => crate::presentation::keyboard::binding::Scope::List,
+            Self::TreeView => crate::presentation::keyboard::binding::Scope::Tree,
+        }
+    }
+}
+
 /// 窓 1 枚ぶんの背景ジョブ通知先（#798）。9 本の trait object はいずれも**その窓の HWND**
 /// を握る 1 つの `FileOperationWindowsNotifier` を別の顔で持つ。窓ごとに別実体なので、
 /// 窓 A のジョブの完了通知が窓 B へ届くことは構造的に無い。

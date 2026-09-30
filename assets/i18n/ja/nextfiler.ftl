@@ -351,8 +351,9 @@ toast-mark-range-no-anchor = 範囲の起点のマークが見つかりません
 toast-mark-similar-no-cursor = カーソル行がありません
 # インクリメンタルサーチの検索専用操作（#2293）: 全マーク・マークサーチトグルの断り。
 toast-isearch-mark-none = 一致する項目がありません
-toast-key-sequence-undefined = { $keys } には何も割り当てられていません
 toast-isearch-no-marks = マークした項目がありません
+# 二段ストロークの 2 打目が未定義（#1351）
+toast-key-sequence-undefined = { $keys } には何も割り当てられていません
 # 逆ペインへのマーク転写（#1459 M3）
 toast-mark-copy-needs-dual = マークの転写には 2 ペイン表示が必要です
 toast-mark-copy-synthetic-view = 実フォルダーでない一覧は写せません

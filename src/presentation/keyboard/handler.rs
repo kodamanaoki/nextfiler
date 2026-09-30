@@ -150,8 +150,20 @@ impl KeyboardHandler {
         //     `S`・`Enter`・`Tab`・インクリメンタルサーチの起動キーも使えるので、下へ流すと
         //     それぞれの段が奪う。ここへ届くこと自体は `KeyEventFilter` がグローバル段より手前で
         //     転送して保証している。
+        //
+        //     例外は内部 D&D・矩形選択の進行中の `Esc`（#2276 の `consumed_by_search_end` と同じ
+        //     判断）。待ちを解いたうえで後段へ流し、同じ打鍵でドラッグも中止する——待ちの取消で
+        //     消費すると、キャプチャを握ったままのドラッグが残る。
         if let Some(pending) = KeyPrefixController::take(state) {
-            return Self::finish_pending_prefix(state, window, pending, ctx.chord());
+            use crate::presentation::itemviews::item_list_view::{
+                is_drag_in_progress, is_rubber_band_in_progress,
+            };
+            let outcome = pending_outcome(binding::effective(), pending, ctx.chord());
+            let esc_aborts_pointer = outcome == PendingOutcome::Cancel
+                && (is_drag_in_progress() || is_rubber_band_in_progress());
+            if !esc_aborts_pointer {
+                return Self::finish_pending_prefix(state, window, pending, ctx.chord(), outcome);
+            }
         }
 
         // 0. 即時フィルター起動（'/'）。list/tree フォーカス時のみここへ届く（#642 / Omnibar #644）。
@@ -226,7 +238,10 @@ impl KeyboardHandler {
         //    同じ chord の単打を外しているので順序で結果は変わらないが、ここで待ちに入れば
         //    修飾フォールバック（`Shift+X` → `X`）で単打へ落ちる余地を考えずに済む。判定は
         //    完全一致のみ（`Shift+X` は `X` の二段を始めない）。
-        if binding::is_prefix(ctx.chord(), ctx.scope()) {
+        //    一覧 / ツリーにフォーカスがあるときだけ待ちに入る。グローバル段は `Ctrl`+タブ操作を
+        //    フォーカスに依らず転送してくるので、アドレスバーで押したそれを 1 打目にすると、
+        //    次にアドレスバーへ打つ文字で待ちが解けるだけの空打ちになる。
+        if ctx.in_view_focus && binding::is_prefix(ctx.chord(), ctx.scope()) {
             KeyPrefixController::begin(state, ctx.chord(), ctx.scope());
             return LRESULT(0);
         }
@@ -247,8 +262,9 @@ impl KeyboardHandler {
         window: HWND,
         pending: PendingPrefix,
         second: binding::Chord,
+        outcome: PendingOutcome,
     ) -> LRESULT {
-        match pending_outcome(binding::effective(), pending, second) {
+        match outcome {
             PendingOutcome::Cancel => {}
             PendingOutcome::Run(id) => unsafe {
                 CommandHandler::handle(window, state, WPARAM(id), LPARAM(0));
