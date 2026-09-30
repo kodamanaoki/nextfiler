@@ -992,7 +992,9 @@ fn transfer_items(
 ///
 /// 照合キーは [`match_key`]（長形・小文字）。`build_outcomes` と同じ規約で、短縮名↔長形や
 /// ケース差を吸収する。
-fn fold_verdicts(raw: &[(PathBuf, PostItemVerdict, u32)]) -> Vec<(PathBuf, PostItemVerdict, u32)> {
+pub(super) fn fold_verdicts(
+    raw: &[(PathBuf, PostItemVerdict, u32)],
+) -> Vec<(PathBuf, PostItemVerdict, u32)> {
     let mut order: Vec<(PathBuf, PostItemVerdict, u32)> = Vec::new();
     let mut index: std::collections::HashMap<Vec<u16>, usize> = std::collections::HashMap::new();
     for (src, verdict, hr) in raw {

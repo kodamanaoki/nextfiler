@@ -461,8 +461,10 @@ pub fn rename_batch(
 ///
 /// - `queued`: シェルへ積んだ対象（積んだ順）。
 /// - `verdicts`: 到着順の `(src, 顛末, hr)`。**同じ項目に複数のイベントが来る**
-///   （`COPYENGINE_S_PENDING` の後に本当の結末が続く）ので、**項目ごとの最後のイベント**で判定する。
-/// - `key`: 照合キー（実運用では `match_key`。長形・小文字）。
+///   （`COPYENGINE_S_PENDING` の後に本当の結末が続く）ので、転送と同じ
+///   [`fold_verdicts`](super::transfer::fold_verdicts) で**項目ごとの最後のイベント**へ畳んでから判定する
+///   （規約を 2 か所に写さない）。
+/// - `key`: `queued` と畳んだ顛末を突き合わせる照合キー（実運用では `match_key`。長形・小文字）。
 ///
 /// 戻り値は `(改名できた項目の queued 内の添字（昇順）, 最初に失敗した項目の (添字, hr)
 /// （queued 順で最初）, 改名されなかった項目が 1 つでもあるか)`。`Transferred` だけを改名済みとする
@@ -472,11 +474,11 @@ fn rename_batch_indices(
     verdicts: &[(PathBuf, PostItemVerdict, u32)],
     key: impl Fn(&Path) -> Vec<u16>,
 ) -> (Vec<usize>, Option<(usize, u32)>, bool) {
-    let mut last: std::collections::HashMap<Vec<u16>, (PostItemVerdict, u32)> =
-        std::collections::HashMap::new();
-    for (src, verdict, hr) in verdicts {
-        last.insert(key(src), (*verdict, *hr));
-    }
+    let last: std::collections::HashMap<Vec<u16>, (PostItemVerdict, u32)> =
+        super::transfer::fold_verdicts(verdicts)
+            .into_iter()
+            .map(|(src, verdict, hr)| (key(&src), (verdict, hr)))
+            .collect();
     let mut renamed = Vec::new();
     let mut first_failed = None;
     let mut any_not_transferred = false;
