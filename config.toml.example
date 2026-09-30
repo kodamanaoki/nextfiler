@@ -65,6 +65,22 @@ mode = "system"
 # multiple = "together"
 # confirm_threshold = 10
 
+# --- 差分ツール（「差分ツールで比較」で 2 件を渡す外部ツール）--------------------
+# メニュー「ツール > 差分ツールで比較」（コマンドパレットでは compare-files）が、2 つの
+# ファイル（またはフォルダー）を左・右の順で渡します（#1382）。既定のキーはありません。
+#
+# 書かなければ WinMerge（Program Files などの WinMergeU.exe）を自動検出し、/u を付けて
+# 起動します。WinMerge 以外を使うとき・別のオプションを付けたいときだけ書いてください。
+#
+# 値はコマンドラインの「前置き」です。比較する 2 つのパスは起動時に引用符付きで末尾へ
+# 追加されるため、ここには書きません。パスに空白を含む実行ファイルは、自分で " で
+# 囲んでください。設定ダイアログの「一般 > 差分ツール」からも指定できます。
+#
+# [diff]
+# command = '"C:\Program Files\WinMerge\WinMergeU.exe" /u /e'
+# command = '"C:\Program Files\Beyond Compare 5\BComp.exe"'
+# command = '"C:\Program Files\Microsoft VS Code\Code.exe" --diff'
+
 # --- ビューアー（V キーで開く閲覧専用アプリ）---------------------------------
 # V キーで、選択中のファイルをここに登録したアプリで開きます（#855）。関連付けの
 # 既定アプリで開く X キー・エディターで開く E キーとは独立した枠です。

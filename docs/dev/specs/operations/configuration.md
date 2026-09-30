@@ -51,6 +51,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `update_check` | `Option<UpdateCheckConfig>` | 起動時の更新チェック（有効/無効と前回チェック時刻）。詳細は [1.4](#14-更新チェックupdate_check) |
 | `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
 | `editor` | `Option<EditorConfig>` | `E` で開くエディターの明示指定と、複数選択時の扱い。詳細は [1.21](#121-エディターeditor) |
+| `diff` | `Option<DiffConfig>` | 「差分ツールで比較」が起動する外部ツールの明示指定。未設定なら WinMerge を自動検出する。詳細は [1.35](#135-差分ツールdiff) |
 | `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューアー）の登録と、拡張子パターン別の振り分け。詳細は [1.6](#16-ビューアーviewer) |
 | `open_rules` | `Option<Vec<LaunchRuleConfig>>` | `X` / Enter / ダブルクリックで開くアプリの、ファイル名パターン別の振り分け（配列＝評価順）。一致する行が無ければ Windows の関連付けで開く。1 行に 2 件以上のアプリを書くと実行時に選択メニューが出る（#1919）。詳細は [1.23](#123-開くアプリの振り分けopen_rules) |
 | `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャー（と `context_menus` を書いた登録は右クリックメニュー）に並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。`patterns` を書いた登録は対象のファイル名に一致したときだけ、`when` を書いた登録は対象が条件（ItemCondition）に一致したときだけ並ぶ。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
@@ -2571,6 +2572,42 @@ on_items = "drag"
 
 ---
 
+### 1.35 差分ツール（diff）
+
+「差分ツールで比較」（`compare-files`、[コマンド仕様](commands.md#差分ツールで比較)）が 2 件を渡す
+外部ツールの明示指定（#1382）。セクションごと無い config は「明示指定なし」で、WinMerge の自動検出に回る。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `command` | `Option<String>` | 差分ツールを起動するコマンドラインの**前置き**。未設定・空白のみは「明示指定なし」 |
+
+```toml
+[diff]
+command = '"C:\Program Files\WinMerge\WinMergeU.exe" /u /e'
+```
+
+- `command` の書き方は[エディター](#121-エディターeditor)・[ビューアー](#16-ビューアーviewer)と
+  **同じ規約**で、値は前置き。起動時にそのまま先頭へ置き、末尾へ引用符で囲んだ左・右の絶対パスを
+  この順に 1 本ずつ足す。組み立てと起動は `src/infrastructure/external_app_launch.rs` を共有する。
+  **引数の途中へパスを差し込む書き方（`-diff $F $O` 形式）は持たない**——必要な場合は
+  [ユーザーコマンド](#17-ユーザー定義外部コマンドuser_commands)で登録する。
+- **未設定のときの WinMerge 検出**: `%ProgramFiles%` / `%ProgramFiles(x86)%` / `%LOCALAPPDATA%\Programs`
+  の `WinMerge\WinMergeU.exe` を順に探し、最初に見つかったものを `"<パス>" /u` で起動する
+  （`/u` は最近使った項目へ載せない指定。ほかのオプションは好みが分かれるので付けない）。見る場所は
+  ローカルディスクだけで、UI スレッドを止めない。検出結果は設定ダイアログの「差分ツール」パネルにも出る。
+  どちらも無ければトーストで設定を案内する。
+- 設定ダイアログで入力欄を空にすると `[diff]` ごと書かれなくなる（値が `command` 1 つだけなので、
+  キーごと消えても旧値は残らない）。
+- 例: Beyond Compare は `command = '"C:\Program Files\Beyond Compare 5\BComp.exe"'`、VS Code は
+  `command = '"C:\Program Files\Microsoft VS Code\Code.exe" --diff'`。
+
+実装: `src/domain/config.rs`（`DiffConfig` / `AppConfig::diff_command`）・
+`src/infrastructure/diff_tool.rs`（検出・コマンド解決・起動）・
+`src/presentation/windows/window_state/diff_controller.rs`（対象選定の結線と起動）・
+`src/presentation/dialogs/settings_dialog/category/panel_diff.rs`（設定 UI）。
+
+---
+
 ## 2. 永続化フォーマット
 
 ### 2.1 形式と保存場所
@@ -2865,7 +2902,7 @@ modified = 1789999999      # 計算時点のフォルダー自身の更新日時
 
 ### 3.1 全体構成
 
-左ペインのツリーは 32 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
+左ペインのツリーは 33 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
 **1 箇所**にあり、ツリー構造・パネル生成・パネル index はすべてここから導出される（#791）。
 ツリーノードの選択（`TVN_SELCHANGEDW`）で対応するパネルへ切り替わる。
 
@@ -2888,20 +2925,21 @@ modified = 1789999999      # 計算時点のフォルダー自身の更新日時
   ├── エディター (idx=15)
   ├── 開くアプリ (idx=16)
   ├── ビューアー (idx=17)
-  ├── ユーザーコマンド (idx=18)
-  ├── 自動更新 (idx=19)
-  ├── アイコン (idx=20)
-  ├── インクリメンタルサーチ (idx=21)
-  └── 検索 (idx=22)
-外観 (idx=23)
-  ├── テーマ (idx=24)
-  └── フォント (idx=25)
-登録フォルダー (idx=26)
-クラウド (idx=27)
-  ├── 全般 (idx=28)
-  ├── Google Drive (idx=29)
-  └── Box (idx=30)
-書き出しと読み込み (idx=31)
+  ├── 差分ツール (idx=18)
+  ├── ユーザーコマンド (idx=19)
+  ├── 自動更新 (idx=20)
+  ├── アイコン (idx=21)
+  ├── インクリメンタルサーチ (idx=22)
+  └── 検索 (idx=23)
+外観 (idx=24)
+  ├── テーマ (idx=25)
+  └── フォント (idx=26)
+登録フォルダー (idx=27)
+クラウド (idx=28)
+  ├── 全般 (idx=29)
+  ├── Google Drive (idx=30)
+  └── Box (idx=31)
+書き出しと読み込み (idx=32)
 ```
 
 > インデックスはツリーノードの `lParam`（＝パネル ID）で、`CATEGORIES` の並び順に一致する。
@@ -2980,20 +3018,21 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | エディター (15) | `panel_editor.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + 複数選択時の動作のコンボボックス（カーソル行 1 件 / 1 回で開く / 1 件ずつ開く） + 確認件数エディット（`ES_NUMBER`） | `editor.command` / `editor.multiple` / `editor.confirm_threshold` |
 | 開くアプリ (16) | `panel_open.rs` | 説明ラベル + 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`） | `open_rules` |
 | ビューアー (17) | `panel_viewer.rs` | 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`）+ フォールバックのコマンドエディット + 「参照…」ボタン | `viewer.rules` / `viewer.command` |
-| ユーザーコマンド (18) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン + 確認回数エディット（`ES_NUMBER`） | `user_commands` / `user_command.confirm_threshold` |
-| 自動更新 (19) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ チェックボックス（フォルダーがなくなったらタブを閉じる, `BS_MULTILINE`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
-| アイコン (20) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
-| インクリメンタルサーチ (21) | `panel_migemo.rs` | 一致方式チェックボックス（ファイル名の途中にも一致させる）+ 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `incremental_search.match_mode` / `migemo.enabled` / `migemo.dict_path` |
-| 検索 (22) | `panel_search.rs` | チェックボックス（Everything を使う）+ 常駐状態ラベル + 説明ラベル | `search.everything` |
-| 外観 (23) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| テーマ (24) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
-| フォント (25) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
-| 登録フォルダー (26) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
-| クラウド (27) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 全般 (28) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
-| Google Drive (29) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
-| Box (30) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
-| 書き出しと読み込み (31) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
+| 差分ツール (18) | `panel_diff.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + ヒントラベル + WinMerge の検出結果ラベル（ダイアログ生成時に 1 回検出） | `diff.command`（空欄は `[diff]` ごと書かない） |
+| ユーザーコマンド (19) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン + 確認回数エディット（`ES_NUMBER`） | `user_commands` / `user_command.confirm_threshold` |
+| 自動更新 (20) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ チェックボックス（フォルダーがなくなったらタブを閉じる, `BS_MULTILINE`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
+| アイコン (21) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
+| インクリメンタルサーチ (22) | `panel_migemo.rs` | 一致方式チェックボックス（ファイル名の途中にも一致させる）+ 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `incremental_search.match_mode` / `migemo.enabled` / `migemo.dict_path` |
+| 検索 (23) | `panel_search.rs` | チェックボックス（Everything を使う）+ 常駐状態ラベル + 説明ラベル | `search.everything` |
+| 外観 (24) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| テーマ (25) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
+| フォント (26) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
+| 登録フォルダー (27) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
+| クラウド (28) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 全般 (29) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
+| Google Drive (30) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
+| Box (31) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
+| 書き出しと読み込み (32) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
 
 > カテゴリ名はツリーに出る表示名（ja カタログの値）をそのまま書く。
 >

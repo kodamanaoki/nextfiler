@@ -1,0 +1,341 @@
+//! 差分ツールで比較（#1382、`IDM_TOOLS_EXTERNAL_DIFF`）のコマンド本体。
+//!
+//! 「何をするか」の判定（[`DiffController::plan`]）と実行（[`DiffController::run`]）を分ける。
+//! 判定はプロセスを起動せず、副作用も持たないので単体テストで直接見られる（`viewer_action`
+//! と同じ形）。
+//!
+//! # 順序
+//!
+//! 設定の解決 → 対象の選定 → 行の FS 解決 → 起動。`V` と同じく**未設定を最初に**言う
+//! （対象が揃っていても、次に取るべき行動が設定を開くことなら先に案内する）。
+//!
+//! # 左右
+//!
+//! 左 = ペイン index 0（画面上の左）。アクティブが右ペインなら、逆ペインの項目が左に来る
+//! （選定は [`select_pair`] が持つ）。
+//!
+//! # ローカルとリモート
+//!
+//! 外部プロセスへ渡せるのは OS のパスだけ。各項目は [`FileExecuteController::open_target`]
+//! （横断集約一覧の行も本来の FS へ引き直す合流点）で (FS, パス) を得て、
+//! [`is_same_shell_backend`] でローカル実体かを見る。ローカルでなければ [`DiffSide::Remote`]。
+
+use super::{FileExecuteController, NavigationController, WindowState};
+use crate::domain::FileSystem;
+use crate::domain::diff_target::{DiffPairError, PaneSelection, select_pair};
+use crate::domain::file_system::{FileItem, FileType, is_same_shell_backend};
+use crate::infrastructure::diff_tool;
+use crate::presentation::components::toast_notification::ToastOptions;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use windows::Win32::Foundation::HWND;
+
+/// 比較の片側。ローカル実体ならそのまま渡せるパス、そうでなければ取得が要る項目。
+pub(crate) enum DiffSide {
+    Local(PathBuf),
+    // M3 が一時ファイルへの取得ジョブで読む（M2 では組み立てるだけ）。
+    #[allow(dead_code)]
+    Remote {
+        fs: Arc<dyn FileSystem>,
+        /// `fs` が受け取る形のパス（`open_target` の戻り値）。
+        path: PathBuf,
+        /// 一時ファイル名の元にする表示名。
+        name: String,
+        is_dir: bool,
+    },
+}
+
+impl DiffSide {
+    fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+
+    fn is_dir(&self) -> bool {
+        matches!(self, Self::Remote { is_dir: true, .. })
+    }
+}
+
+/// 起動せずに断る理由。理由ごとに別のトーストにする（直しに行く先が違う）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiffBlocked {
+    NotConfigured,
+    TooManyMarked,
+    OtherTooManyMarked,
+    NeedsTwo,
+    KindMismatch,
+    /// フォルダー比較はローカル同士だけ（取得して渡す対象はファイルのみ）。
+    RemoteFolder,
+    TooLong,
+}
+
+impl From<DiffPairError> for DiffBlocked {
+    fn from(error: DiffPairError) -> Self {
+        match error {
+            DiffPairError::TooManyMarked => Self::TooManyMarked,
+            DiffPairError::OtherTooManyMarked => Self::OtherTooManyMarked,
+            DiffPairError::NeedsTwo => Self::NeedsTwo,
+            DiffPairError::KindMismatch => Self::KindMismatch,
+        }
+    }
+}
+
+/// [`DiffController::plan`] の結果。
+pub(crate) enum DiffPlan {
+    Warn(DiffBlocked),
+    /// 両方ローカル実体。そのまま差分ツールへ渡す。
+    Local {
+        command: String,
+        left: PathBuf,
+        right: PathBuf,
+    },
+    /// どちらかがリモートのファイル。
+    Remote {
+        command: String,
+        left: DiffSide,
+        right: DiffSide,
+    },
+}
+
+pub struct DiffController;
+
+impl DiffController {
+    /// `IDM_TOOLS_EXTERNAL_DIFF` の本体。
+    ///
+    /// `window` は起動失敗を他の外部起動と同じ体裁で出すために要る
+    /// （[`FileExecuteController::notify_error`]）。
+    pub fn run(state: &mut WindowState, window: HWND) {
+        match Self::plan(state, diff_tool::detect_winmerge) {
+            DiffPlan::Warn(reason) => Self::show_warning(state, Self::message(reason)),
+            DiffPlan::Local {
+                command,
+                left,
+                right,
+            } => Self::launch(window, &command, &left, &right),
+            DiffPlan::Remote {
+                command,
+                left,
+                right,
+            } => Self::request_remote(state, command, left, right),
+        }
+    }
+
+    /// 判定本体。プロセスは起動せず、何をすべきかだけを返す。`detect` は WinMerge の検出
+    /// （テストで差し替える）。
+    pub(crate) fn plan(
+        state: &mut WindowState,
+        detect: impl FnOnce() -> Option<PathBuf>,
+    ) -> DiffPlan {
+        // 設定の読みは 1 回（`ConfigRepository::load` はキャッシュを持たない）。
+        let config = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default();
+        let Some(command) = diff_tool::resolve_diff_command(config.diff_command(), detect) else {
+            return DiffPlan::Warn(DiffBlocked::NotConfigured);
+        };
+
+        let active = state.ui.pane_manager.active_pane_index();
+        let other = (state.ui.pane_manager.panes.len() > 1).then(|| usize::from(active == 0));
+        let active_sel = Self::pane_selection(state, active);
+        let other_sel = other.map(|index| Self::pane_selection(state, index));
+
+        let (left, right) = match select_pair(&active_sel, other_sel.as_ref(), active == 0) {
+            Ok(pair) => pair,
+            Err(error) => return DiffPlan::Warn(error.into()),
+        };
+        // 左右それぞれが属するペイン。アクティブペインの 2 件マークなら両方アクティブ。
+        let (left_pane, right_pane) = match other {
+            _ if active_sel.marked.len() == 2 => (active, active),
+            Some(other) if active == 0 => (active, other),
+            Some(other) => (other, active),
+            None => (active, active),
+        };
+
+        let Some(left_side) = Self::resolve_side(state, left_pane, &left) else {
+            return DiffPlan::Warn(DiffBlocked::NeedsTwo);
+        };
+        let Some(right_side) = Self::resolve_side(state, right_pane, &right) else {
+            return DiffPlan::Warn(DiffBlocked::NeedsTwo);
+        };
+
+        match (left_side, right_side) {
+            (DiffSide::Local(left), DiffSide::Local(right)) => {
+                if !diff_tool::fits(&command, &left, &right) {
+                    return DiffPlan::Warn(DiffBlocked::TooLong);
+                }
+                DiffPlan::Local {
+                    command,
+                    left,
+                    right,
+                }
+            }
+            (left, right) => {
+                if left.is_dir() || right.is_dir() {
+                    return DiffPlan::Warn(DiffBlocked::RemoteFolder);
+                }
+                DiffPlan::Remote {
+                    command,
+                    left,
+                    right,
+                }
+            }
+        }
+    }
+
+    /// 1 ペイン分の選択状態。カーソルの `..` は除く（[`select_pair`] は `..` を知らない）。
+    fn pane_selection(state: &WindowState, pane_index: usize) -> PaneSelection<FileItem> {
+        PaneSelection {
+            marked: state
+                .ui
+                .pane_manager
+                .panes
+                .get(pane_index)
+                .map(|pane| pane.get_marked_file_items())
+                .unwrap_or_default(),
+            cursor: NavigationController::get_focused_item(state, pane_index)
+                .filter(|item| item.file_type != FileType::ParentDir),
+        }
+    }
+
+    /// 行を比較の片側へ解決する。`None` は FS を引けなかった（ログは `open_target` が出す）。
+    fn resolve_side(
+        state: &mut WindowState,
+        pane_index: usize,
+        item: &FileItem,
+    ) -> Option<DiffSide> {
+        let (fs, path) = FileExecuteController::open_target(state, pane_index, &item.path)?;
+        if is_same_shell_backend(fs.as_ref(), state.services.file_system.as_ref()) {
+            Some(DiffSide::Local(path))
+        } else {
+            Some(DiffSide::Remote {
+                fs,
+                path,
+                name: item.name.clone(),
+                is_dir: item.is_dir(),
+            })
+        }
+    }
+
+    /// 差分ツールを起動する（ローカル同士の唯一の起動点）。長さの検査は [`plan`](Self::plan) 済み。
+    fn launch(window: HWND, command: &str, left: &Path, right: &Path) {
+        if let Err(error) = diff_tool::launch_diff(command, left, right) {
+            FileExecuteController::notify_error(window, &error);
+        }
+    }
+
+    /// リモート側を含む比較。
+    ///
+    /// M3 で、リモート側を一時ファイルへ取得するジョブへ差し替える。それまでは断るだけ。
+    /// `toast-diff-remote-unsupported` は M3 で消える可能性がある。
+    fn request_remote(state: &mut WindowState, _command: String, left: DiffSide, right: DiffSide) {
+        log::info!(
+            "差分ツール: リモート項目を含む比較は未対応（左 {}・右 {}）",
+            if left.is_local() {
+                "ローカル"
+            } else {
+                "リモート"
+            },
+            if right.is_local() {
+                "ローカル"
+            } else {
+                "リモート"
+            },
+        );
+        Self::show_warning(state, crate::fl!("toast-diff-remote-unsupported"));
+    }
+
+    fn message(reason: DiffBlocked) -> String {
+        match reason {
+            DiffBlocked::NotConfigured => crate::fl!("toast-diff-not-configured"),
+            DiffBlocked::TooManyMarked => crate::fl!("toast-diff-too-many"),
+            DiffBlocked::OtherTooManyMarked => crate::fl!("toast-diff-other-too-many"),
+            DiffBlocked::NeedsTwo => crate::fl!("toast-diff-needs-two"),
+            DiffBlocked::KindMismatch => crate::fl!("toast-diff-kind-mismatch"),
+            DiffBlocked::RemoteFolder => crate::fl!("toast-diff-remote-folder"),
+            DiffBlocked::TooLong => crate::fl!("toast-diff-too-long"),
+        }
+    }
+
+    /// 警告トーストを出す（トーストマネージャーが無いヘッドレス経路では何もしない）。
+    fn show_warning(state: &mut WindowState, message: String) {
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(message));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        create_test_state_with_fs, mk_item,
+    };
+    use crate::tests::mocks::{MockFileSystem, MockListView};
+
+    struct FixedConfigStore(crate::domain::config::AppConfig);
+
+    impl crate::domain::config::ConfigStore for FixedConfigStore {
+        fn load(&self) -> crate::domain::config::AppConfig {
+            self.0.clone()
+        }
+        fn save(
+            &self,
+            _config: &crate::domain::config::AppConfig,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+    }
+
+    fn state_with_cursor(command: Option<&str>) -> WindowState {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        let mut state = create_test_state_with_fs(fs);
+        let config = crate::domain::config::AppConfig {
+            diff: command.map(|c| crate::domain::config::DiffConfig {
+                command: Some(c.to_string()),
+            }),
+            ..Default::default()
+        };
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
+        let mock = MockListView::new();
+        mock.model_items.lock().unwrap().push(mk_item("a.txt"));
+        *mock.selected_index.lock().unwrap() = Some(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+        state
+    }
+
+    /// 1 ペイン表示ではカーソル 1 件だけでは比較できない。起動せず「2 件要る」と断る。
+    #[test]
+    fn single_pane_with_one_cursor_item_needs_two() {
+        let mut state = state_with_cursor(Some(r#""C:\tools\diff.exe""#));
+        assert_eq!(state.ui.pane_manager.panes.len(), 1);
+        assert!(matches!(
+            DiffController::plan(&mut state, || None),
+            DiffPlan::Warn(DiffBlocked::NeedsTwo)
+        ));
+    }
+
+    /// 未設定かつ WinMerge も見つからなければ、対象の過不足より先に設定の案内を出す
+    /// （`V` と同じ「未設定を最初に」）。
+    #[test]
+    fn not_configured_is_reported_before_the_selection() {
+        let mut state = state_with_cursor(None);
+        assert!(matches!(
+            DiffController::plan(&mut state, || None),
+            DiffPlan::Warn(DiffBlocked::NotConfigured)
+        ));
+    }
+
+    /// 未設定でも WinMerge が検出できれば設定の案内ではなく選定へ進む。
+    #[test]
+    fn detected_winmerge_stands_in_for_the_setting() {
+        let mut state = state_with_cursor(None);
+        assert!(matches!(
+            DiffController::plan(&mut state, || Some(PathBuf::from(
+                r"C:\WinMerge\WinMergeU.exe"
+            ))),
+            DiffPlan::Warn(DiffBlocked::NeedsTwo)
+        ));
+    }
+}

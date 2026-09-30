@@ -729,6 +729,12 @@ define_menu_ids! {
     /// 既定キーは持たない（メニューとコマンドパレットから起動）。
     IDM_TOOLS_FILE_VERIFY;
 
+    /// 差分ツールで比較（#1382）。2 件のファイル（またはフォルダー）を外部の差分ツール
+    /// （WinMerge など。`[diff] command`、未設定なら WinMerge を自動検出）へ渡す。対象は
+    /// アクティブペインのマーク 2 件、なければ両ペインのカーソル項目（または各ペインのマーク 1 件）。
+    /// 既定キーは持たない（#1379 の方針。メニュー・コマンドパレット・`[keybindings]` から起動）。
+    IDM_TOOLS_EXTERNAL_DIFF;
+
     /// フォルダーサイズ計算（#39）。選択項目の合計サイズを配下まで数えて求める。フォルダーは
     /// 再帰的に走査し、ファイルは一覧のサイズをそのまま足す（「選択したものは合わせて何バイトか」）。
     /// 結果はステータスバーの合計と、行ごとのサイズ列に出る。`list_directory` を持つ FS すべてが
@@ -1332,6 +1338,7 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_TOOLS_EXPORT_LIST),
             MenuNode::Item(IDM_TOOLS_FIND_DUPLICATES),
             MenuNode::Item(IDM_TOOLS_FILE_VERIFY),
+            MenuNode::Item(IDM_TOOLS_EXTERNAL_DIFF),
             MenuNode::Item(IDM_TOOLS_OPEN_TERMINAL),
             // 管理者版とエクスプローラー（#1360）。通常版の直後に置いて「同じ場所を別の
             // 開き方で」という並びにする。

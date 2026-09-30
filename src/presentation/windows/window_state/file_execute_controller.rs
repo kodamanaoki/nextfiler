@@ -916,7 +916,7 @@ impl FileExecuteController {
     ///
     /// パスも一緒に返すのが要点。項目のロケーション（`gdrive://{id}` 等）と、その FS が受け取る
     /// 形（末尾 id）は別物で、FS だけ差し替えてパスをそのまま渡すと 404 になる（#963）。
-    fn open_target(
+    pub(crate) fn open_target(
         state: &mut WindowState,
         pane_index: usize,
         path: &Path,
