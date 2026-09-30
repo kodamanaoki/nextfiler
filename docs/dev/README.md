@@ -35,6 +35,7 @@ NextFiler の設計・実装・開発手順に関する資料の索引です。
 | [migemo 辞書の入手](development/migemo_dictionary.md)     | 辞書を同梱しない理由と選び方       |
 | [アプリアイコン](development/app_icon.md)                 | 原本 SVG からの .ico 生成と埋め込み・各窓が引く経路 |
 | [登録フォルダー](specs/operations/registered_folders.md)  | ブックマークの登録・呼び出し       |
+| [UAC 昇格](specs/operations/elevation.md)                 | 管理者の権限が要る場所への書き込み |
 | [設定・構成](specs/operations/configuration.md)           | Config構造・永続化・設定ダイアログ |
 | [設定のマイグレーション](development/config_migration.md) | 設定スキーマ変更時の移行           |
 
