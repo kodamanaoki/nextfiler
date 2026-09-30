@@ -208,6 +208,12 @@ dispatch_commands! {
         FileVerifyController::start(state, active_idx);
     }
 
+    // 差分ツールで比較（#1382）。対象の選定と起動は `DiffController` が持つ。
+    menu::IDM_TOOLS_EXTERNAL_DIFF => {
+        use crate::presentation::windows::window_state::DiffController;
+        DiffController::run(state, window);
+    }
+
     // フォルダーサイズ計算（#39）。走査ジョブを投げ、途中経過と結果を専用通知で受け取る。
     menu::IDM_TOOLS_FOLDER_SIZE => {
         use crate::presentation::windows::window_state::FolderSizeController;

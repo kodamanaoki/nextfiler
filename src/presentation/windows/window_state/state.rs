@@ -416,6 +416,11 @@ pub struct UIState {
     /// （`op_type = COMPARE_CONTENT`）でこのエントリを引き、一致した組を記録してマークする。
     pub pending_compare_mark:
         HashMap<JobId, crate::presentation::windows::window_state::PendingCompareMark>,
+    /// 実行中の差分ツール用の取得ジョブ（#1382）ごとの、起動に要る材料と一時ディレクトリ。
+    /// 完了通知（`op_type = FETCH_FOR_DIFF`）でこのエントリを引き、成功なら差分ツールを
+    /// 起動し、それ以外なら一時ディレクトリを消す。
+    pub pending_diff_fetch:
+        HashMap<JobId, crate::presentation::windows::window_state::PendingDiffFetch>,
     /// 実行中の条件付き削除（#2240）の確認前走査ジョブごとの収集先と登録名・条件。完了通知
     /// （`op_type = COLLECT_FILTERED_DELETE`）でこのエントリを引き、確認ダイアログを出す。
     pub pending_filtered_delete:

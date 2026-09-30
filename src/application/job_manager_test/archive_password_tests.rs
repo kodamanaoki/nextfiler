@@ -251,3 +251,51 @@ fn job_manager_provides_the_store_it_was_built_with() {
         "JobManager が構築時に渡された Arc の中身がそのまま JobContext へ載ること"
     );
 }
+
+/// 差分ツール用の取得（#1382）も、コピーと同じく `ctx.archive_password` から鍵の調達先を
+/// 組んで渡す。`open_read` のままだと、暗号化エントリの比較は一度も尋ねずに失敗する。
+#[test]
+fn diff_fetch_job_asks_for_the_archive_password() {
+    use super::super::{DiffFetchJob, DiffFetchTarget};
+
+    let src_fs = Arc::new(KeyedSourceFs::new());
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("session").join("left").join("a.txt");
+    let job = DiffFetchJob {
+        targets: vec![DiffFetchTarget {
+            fs: src_fs.clone(),
+            path: PathBuf::from("C:\\archive.zip\\a.txt"),
+            name: "a.txt".to_string(),
+            size: 6,
+            dest: dest.clone(),
+        }],
+    };
+    let store = ArchivePassword::new();
+    let ui = AnswerK::default();
+    let progress = |_: ProgressInfo| {};
+    let cancel = AtomicBool::new(false);
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &ui,
+        archive_password: Some(&store),
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+
+    let result = job.execute(&ctx);
+
+    assert!(result.is_ok(), "鍵が通れば取得できるはず: {result:?}");
+    assert_eq!(
+        *src_fs.seen_source.lock().unwrap(),
+        vec![true],
+        "取得は鍵の調達先を渡して読むこと"
+    );
+    assert_eq!(ui.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"secret");
+    let mut permissions = std::fs::metadata(&dest).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&dest, permissions).unwrap();
+}

@@ -16,10 +16,12 @@ use std::thread;
 
 use crate::infrastructure::com_scope::ComScope;
 
+mod diff_fetch;
 mod flatten_descend;
 mod jobs;
 mod scheduler;
 mod transfer_timestamps;
+pub use diff_fetch::{DiffFetchJob, DiffFetchTarget};
 pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, ContentCompareJob,
     CopyJob, CreateDirJob, CreateFileJob, CreateFromTemplateJob, CreateLinksJob,
@@ -209,6 +211,10 @@ pub mod file_op {
         /// ファイルの組が内容まで一致するかを段階比較で調べるだけで、**何も変えない**——
         /// `FIND_DUPLICATES` と同じ理由で `GenericNoRefresh`。結果は完了後に UI がマークへ使う。
         COMPARE_CONTENT => GenericNoRefresh;
+        /// 差分ツールへ渡すリモートのファイルを一時ファイルへ取得するジョブ（#1382。Concurrent
+        /// レーン）。進捗ダイアログとキャンセルを使い、完了後に UI が差分ツールを起動する。
+        /// 一時ディレクトリへ書くだけで**表示中の実体は何も変えない**ので `GenericNoRefresh`。
+        FETCH_FOR_DIFF => GenericNoRefresh;
     }
 }
 
@@ -1810,6 +1816,14 @@ impl JobManager {
             other_fs,
             collected,
         }))
+    }
+
+    /// 差分ツールへ渡すリモートのファイルの取得（#1382）を Concurrent レーンに投入する。
+    ///
+    /// `op_type = FETCH_FOR_DIFF`。UI スレッドは完了通知で、成功なら差分ツールを起動し、
+    /// それ以外なら一時ディレクトリを消す。
+    pub fn request_diff_fetch(&self, targets: Vec<DiffFetchTarget>) -> JobId {
+        self.submit(Box::new(DiffFetchJob { targets }))
     }
 
     /// 選択ファイルのプレビュー生成を Concurrent レーンに投入する（#795）。

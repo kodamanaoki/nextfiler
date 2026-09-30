@@ -232,6 +232,7 @@ NextFiler はキーボードだけで操作できるように作られていま�
 | 隠しファイルの表示切り替え | `toggle-hidden` |
 | サブフォルダーを含めて表示 | `toggle-subfolders` |
 | ファイルの分割 / 結合 | `split` / `join` |
+| 差分ツールで比較（WinMerge など。[設定](configuration.md#差分ツール)） | `compare-files` |
 | ごみ箱から復元 | `restore` |
 | ごみ箱を空にする | `empty-recycle-bin` |
 | アドレスバーへフォーカス | `focus-address-bar` |

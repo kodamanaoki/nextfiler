@@ -385,6 +385,8 @@ inherent な `impl SyncApplyJob` なので、`impl FileJob` のブロックだ�
 `ConflictResolver` で捌く）が 5 つ目の `ctx.ui` 利用者になった。門は 1 インスタンスに 1 つで
 全経路を覆うので、型が増えても排他の根拠は変わらない——変わるのは固定している集合だけで、
 `Win32JobUiDelegate` の module doc とこの節、検査の `DOCUMENTED_USERS` を同時に揃える。
+#1382 の `DiffFetchJob`（差分ツールへ渡すファイルの取得。暗号化書庫の鍵を尋ねる）が 6 つ目。
+Concurrent レーンのジョブだが、上のとおり `lane()` は排他の根拠と無関係で、同じ門を通る。
 
 ### 自動判定はしない
 

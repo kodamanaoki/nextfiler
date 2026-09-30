@@ -298,9 +298,37 @@ impl Pane {
     /// 呼び出しは無い——「開く」「上へ」はここではなく `NavigationController::get_focused_item`
     /// を見るので影響しない。
     pub fn get_selected_file_items(&self) -> Vec<crate::domain::FileItem> {
+        // `..` を落とす**前**に空かどうかを見る（`..` だけがマークされた状態でカーソル行へ
+        // フォールバックすると、従来は空だった結果が変わる）。
+        let mut items = self.marked_rows_including_parent_dir();
+        if items.is_empty()
+            && let Some(lv) = &self.active_tab().list_view
+            && let Some(index) = lv.get_focused_item_index()
+            && let Some(item) = lv.item_at(index as usize)
+        {
+            items.push(item);
+        }
+        items.retain(|item| item.file_type != crate::domain::FileType::ParentDir);
+        items
+    }
+
+    /// マーク（チェック）済みの [`FileItem`] だけを一覧の順に返す。**カーソル行へのフォールバックを
+    /// しない**版の [`get_selected_file_items`](Self::get_selected_file_items)（`..` は同じく除く）。
+    ///
+    /// 差分の対象選定（#1382）は「マーク 0 件」と「カーソルだけ」を区別する必要がある
+    /// （マーク 1 件と逆ペインのカーソルの組み合わせを許すため）。
+    ///
+    /// [`FileItem`]: crate::domain::FileItem
+    pub fn get_marked_file_items(&self) -> Vec<crate::domain::FileItem> {
+        let mut items = self.marked_rows_including_parent_dir();
+        items.retain(|item| item.file_type != crate::domain::FileType::ParentDir);
+        items
+    }
+
+    /// マーク済みの行を一覧の順に返す（`..` を落とさない）。上の 2 つの共通の走査。
+    fn marked_rows_including_parent_dir(&self) -> Vec<crate::domain::FileItem> {
         let mut items = Vec::new();
-        let tab = self.active_tab();
-        if let Some(lv) = &tab.list_view {
+        if let Some(lv) = &self.active_tab().list_view {
             let count = lv.get_item_count();
             for i in 0..count {
                 if lv.is_selected(i)
@@ -309,14 +337,7 @@ impl Pane {
                     items.push(item);
                 }
             }
-            if items.is_empty()
-                && let Some(index) = lv.get_focused_item_index()
-                && let Some(item) = lv.item_at(index as usize)
-            {
-                items.push(item);
-            }
         }
-        items.retain(|item| item.file_type != crate::domain::FileType::ParentDir);
         items
     }
 
@@ -1900,5 +1921,62 @@ mod tests {
             tab_paths(&pane),
             paths(&[r"C:\", r"D:\A", r"D:\1", r"D:\2", r"D:\B"])
         );
+    }
+
+    /// `..` と 3 行の一覧を据え、カーソルを `cursor`、マークを `marked` にしたペインを作る。
+    fn pane_with_marks(cursor: i32, marked: &[i32]) -> Pane {
+        use crate::domain::{FileItem, FileType};
+        let mut pane = create_dummy_pane();
+        let view = MockListView::new();
+        let mut items = vec![FileItem::new(
+            "..".to_string(),
+            PathBuf::from(r"C:\"),
+            FileType::ParentDir,
+            0,
+            None,
+            0,
+        )];
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            items.push(FileItem::new(
+                name.to_string(),
+                PathBuf::from(format!(r"C:\d\{name}")),
+                FileType::File,
+                0,
+                None,
+                0,
+            ));
+        }
+        *view.item_count.lock().unwrap() = items.len() as i32;
+        *view.model_items.lock().unwrap() = items;
+        *view.selected_index.lock().unwrap() = Some(cursor);
+        *view.checked_indices.lock().unwrap() = marked.to_vec();
+        pane.active_tab_mut().list_view = Some(Box::new(view));
+        pane
+    }
+
+    /// マークが 0 件のとき `get_marked_file_items` はカーソル行へ落ちず空を返す（#1382）。
+    /// 差分の対象選定は「マーク 0 件」と「カーソルだけ」を区別する必要がある。対して
+    /// `get_selected_file_items` は従来どおりカーソル行へフォールバックする。
+    #[test]
+    fn marked_items_do_not_fall_back_to_cursor() {
+        let pane = pane_with_marks(2, &[]);
+
+        assert!(pane.get_marked_file_items().is_empty());
+        let selected = pane.get_selected_file_items();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name, "b.txt");
+    }
+
+    /// マークがあればその行だけを一覧の順に返し、`..` は含めない。
+    #[test]
+    fn marked_items_are_the_marked_rows_without_parent_dir() {
+        let pane = pane_with_marks(1, &[0, 3, 1]);
+
+        let names: Vec<String> = pane
+            .get_marked_file_items()
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(names, ["a.txt", "c.txt"]);
     }
 }

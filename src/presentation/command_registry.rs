@@ -1724,6 +1724,24 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_target,
         checked: None,
     },
+    // 差分ツールで比較（#1382）。対象は両ペインのカーソル／マークから決まるので、淡色の条件は
+    // `needs_target` 止まり（config を読まない＝#1266 のホットパス対策。対象不足・未設定は
+    // 実行時にトーストで伝える）。alias に `diff`（compare-mark）・`merge`（join）は使えず、
+    // `winmerge` は利用者のユーザーコマンド例に使われるため内蔵が奪わない。
+    Command {
+        id: menu::IDM_TOOLS_EXTERNAL_DIFF,
+        name: "compare-files",
+        name_key: "cmd-compare-files",
+        menu_key: Some("menu-compare-files"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["external-diff"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
     // フォルダーサイズ計算（#39）。選択項目が対象なので `needs_target`。FS の別では絞らない
     // （`list_directory` はどの FS も実装している）。
     Command {

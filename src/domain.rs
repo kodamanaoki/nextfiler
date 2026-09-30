@@ -7,6 +7,7 @@ pub mod connection_profile;
 pub mod connection_provider;
 pub mod connection_registry;
 pub mod credential;
+pub mod diff_target;
 pub mod drop_target;
 pub mod error;
 pub mod exclude_patterns;

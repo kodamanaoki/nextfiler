@@ -37,6 +37,7 @@ pub mod panel_bookmark;
 pub mod panel_box;
 pub mod panel_cloud;
 pub mod panel_confirm_before;
+pub mod panel_diff;
 pub mod panel_display;
 pub mod panel_editor;
 pub mod panel_file_operations;
@@ -277,6 +278,13 @@ pub const CATEGORIES: &[CategorySpec] = &[
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_viewer::create(hwnd, font, dpi, deps.config)
         }),
+    },
+    // 差分ツール（#1382）。「差分ツールで比較」の起動コマンド。開くアプリ系の並びの末尾に置く。
+    CategorySpec {
+        id: "diff",
+        i18n_key: "dialog-settings-category-diff",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_diff::create(hwnd, font, dpi, deps.config)),
     },
     CategorySpec {
         id: "user-commands",

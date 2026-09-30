@@ -198,6 +198,7 @@ fn every_job_submission_path_sets_an_operation_label() {
     const LIST_EXPORT: &str = "src/presentation/windows/window_state/list_export_controller.rs";
     const FOLDER_COMPARE: &str =
         "src/presentation/windows/window_state/folder_compare_controller.rs";
+    const DIFF: &str = "src/presentation/windows/window_state/diff_controller.rs";
 
     let found = collect_operation_label_assignments();
     let locations: BTreeSet<(String, String)> = found.into_iter().collect();
@@ -243,6 +244,8 @@ fn every_job_submission_path_sets_an_operation_label() {
         (LIST_EXPORT, "submit"),
         // フォルダー比較マークの内容比較（#1349）。「内容が一致」を選んで組があるときだけ投入する。
         (FOLDER_COMPARE, "start_content_compare"),
+        // 差分ツール用の取得（#1382）。リモートの側があるときだけ投入する（ローカル同士は即起動）。
+        (DIFF, "request_remote"),
     ]
     .into_iter()
     .map(|(file, function)| (file.to_string(), function.to_string()))

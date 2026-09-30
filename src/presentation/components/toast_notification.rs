@@ -1155,6 +1155,15 @@ mod tests {
             // #2297: Shell 名前空間はどちら側にも据えられない
             ("toast-sync-shell-location", false),
             ("toast-compare-synthetic-view", false),
+            // #1382: 差分ツールで比較。実機で「…両ペインで 1 件ずつ選…」と案内が切れて見つかった。
+            ("toast-diff-not-configured", false),
+            ("toast-diff-too-many", false),
+            ("toast-diff-other-too-many", false),
+            ("toast-diff-needs-two", false),
+            ("toast-diff-kind-mismatch", false),
+            ("toast-diff-remote-folder", false),
+            ("toast-diff-too-long", false),
+            ("toast-diff-not-fetchable", false),
         ];
         let width = TOAST_WIDTH - text_left_padding(true) - TOAST_TEXT_RIGHT_PADDING;
 
