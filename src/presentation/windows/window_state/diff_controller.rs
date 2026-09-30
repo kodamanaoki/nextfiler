@@ -24,7 +24,10 @@ use super::{FileExecuteController, NavigationController, WindowState};
 use crate::domain::FileSystem;
 use crate::domain::diff_target::{DiffPairError, PaneSelection, select_pair};
 use crate::domain::file_system::{FileItem, FileType, is_same_shell_backend};
+use crate::application::job_manager::DiffFetchTarget;
+use crate::infrastructure::diff_temp::{self, DiffSlot};
 use crate::infrastructure::diff_tool;
+use super::{FileOperationController, OpLabel};
 use crate::presentation::components::toast_notification::ToastOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,23 +36,20 @@ use windows::Win32::Foundation::HWND;
 /// 比較の片側。ローカル実体ならそのまま渡せるパス、そうでなければ取得が要る項目。
 pub(crate) enum DiffSide {
     Local(PathBuf),
-    // M3 が一時ファイルへの取得ジョブで読む（M2 では組み立てるだけ）。
-    #[allow(dead_code)]
+    /// 一時ファイルへ取得してから渡す（[`DiffController::request_remote`]）。
     Remote {
         fs: Arc<dyn FileSystem>,
         /// `fs` が受け取る形のパス（`open_target` の戻り値）。
         path: PathBuf,
         /// 一時ファイル名の元にする表示名。
         name: String,
+        /// 一覧が持つサイズ（取得の進捗の総量）。
+        size: u64,
         is_dir: bool,
     },
 }
 
 impl DiffSide {
-    fn is_local(&self) -> bool {
-        matches!(self, Self::Local(_))
-    }
-
     fn is_dir(&self) -> bool {
         matches!(self, Self::Remote { is_dir: true, .. })
     }
@@ -94,6 +94,16 @@ pub(crate) enum DiffPlan {
         left: DiffSide,
         right: DiffSide,
     },
+}
+
+/// 取得ジョブの完了を待つ間の控え（`pending_diff_fetch`）。完了通知は起動に要る材料を
+/// 運ばないので、投入時にここへ残す。
+pub struct PendingDiffFetch {
+    command: String,
+    left: PathBuf,
+    right: PathBuf,
+    /// このセッションの一時ディレクトリ（失敗・キャンセル時に消す）。
+    session: PathBuf,
 }
 
 pub struct DiffController;
@@ -213,6 +223,7 @@ impl DiffController {
                 fs,
                 path,
                 name: item.name.clone(),
+                size: item.size,
                 is_dir: item.is_dir(),
             })
         }
@@ -225,25 +236,95 @@ impl DiffController {
         }
     }
 
-    /// リモート側を含む比較。
+    /// リモート側を含む比較。リモートの側を一時ファイルへ取得するジョブを投入し、完了通知
+    /// （`op_type = FETCH_FOR_DIFF`）で [`on_fetch_complete`](Self::on_fetch_complete) が起動する。
     ///
-    /// M3 で、リモート側を一時ファイルへ取得するジョブへ差し替える。それまでは断るだけ。
-    /// `toast-diff-remote-unsupported` は M3 で消える可能性がある。
-    fn request_remote(state: &mut WindowState, _command: String, left: DiffSide, right: DiffSide) {
-        log::info!(
-            "差分ツール: リモート項目を含む比較は未対応（左 {}・右 {}）",
-            if left.is_local() {
-                "ローカル"
-            } else {
-                "リモート"
-            },
-            if right.is_local() {
-                "ローカル"
-            } else {
-                "リモート"
-            },
-        );
-        Self::show_warning(state, crate::fl!("toast-diff-remote-unsupported"));
+    /// 置き場所は 1 回の比較ごとに新しいセッション（[`diff_temp`]）。ローカル実体の側は
+    /// そのまま渡し、取得しない。コマンドラインの長さは一時パスが決まった時点で測る——
+    /// 取得してから「長すぎる」と断ると、待たせた分が無駄になる。
+    fn request_remote(state: &mut WindowState, command: String, left: DiffSide, right: DiffSide) {
+        let session = diff_temp::new_session_dir(&diff_temp::root());
+        let mut targets = Vec::new();
+        let left = Self::local_path_for(left, &session, DiffSlot::Left, &mut targets);
+        let right = Self::local_path_for(right, &session, DiffSlot::Right, &mut targets);
+        if !diff_tool::fits(&command, &left, &right) {
+            Self::show_warning(state, Self::message(DiffBlocked::TooLong));
+            return;
+        }
+
+        state.ui.current_op_label = Some(OpLabel::new(crate::fl!(
+            "progress-operation-fetch-for-diff"
+        )));
+        // 採番された JobId に待ち情報を紐付けるため、投入したものをクロージャの外へ持ち出す
+        // （ファイル検証と同じ）。Undo 文脈は登録しない（表示中の実体は何も変えない）。
+        let mut submitted = None;
+        FileOperationController::with_job_manager_history(state, None, |jm| {
+            let id = jm.request_diff_fetch(targets);
+            submitted = Some(id);
+            Some(id)
+        });
+        if let Some(id) = submitted {
+            state.ui.pending_diff_fetch.insert(
+                id,
+                PendingDiffFetch {
+                    command,
+                    left,
+                    right,
+                    session,
+                },
+            );
+        }
+    }
+
+    /// 片側を差分ツールへ渡すパスにする。リモートなら取得の対象へ積み、一時パスを返す。
+    fn local_path_for(
+        side: DiffSide,
+        session: &Path,
+        slot: DiffSlot,
+        targets: &mut Vec<DiffFetchTarget>,
+    ) -> PathBuf {
+        match side {
+            DiffSide::Local(path) => path,
+            DiffSide::Remote {
+                fs,
+                path,
+                name,
+                size,
+                ..
+            } => {
+                let dest = diff_temp::slot_path(session, slot, &name);
+                targets.push(DiffFetchTarget {
+                    fs,
+                    path,
+                    name,
+                    size,
+                    dest: dest.clone(),
+                });
+                dest
+            }
+        }
+    }
+
+    /// 取得ジョブの完了。成功なら差分ツールを起動し、それ以外（失敗・キャンセル）なら
+    /// 一時ディレクトリを消す（差分ツールへは渡っていないので、残す理由が無い）。
+    ///
+    /// 呼び出し側（`FileOperationController`）が進捗ダイアログを閉じた後に呼ぶ。失敗の
+    /// 通知は汎用経路が済ませているので、ここでは出さない。
+    pub fn on_fetch_complete(
+        window: HWND,
+        pending: PendingDiffFetch,
+        result: &Result<(), crate::domain::error::AppError>,
+    ) {
+        if result.is_ok() {
+            Self::launch(window, &pending.command, &pending.left, &pending.right);
+        } else if let Err(e) = diff_temp::remove_session(&pending.session)
+            && pending.session.exists()
+        {
+            log::warn!(
+                "差分ツール用の一時ディレクトリを消せない（次回起動時に掃除）: {:?}: {e}",
+                pending.session
+            );
+        }
     }
 
     fn message(reason: DiffBlocked) -> String {
@@ -337,5 +418,28 @@ mod tests {
             ))),
             DiffPlan::Warn(DiffBlocked::NeedsTwo)
         ));
+    }
+
+    /// 取得が失敗・キャンセルで終わったら一時ディレクトリを消す（差分ツールへは渡っていない）。
+    #[test]
+    fn failed_fetch_removes_the_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path().join("session");
+        let file = diff_temp::slot_path(&session, DiffSlot::Left, "a.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        diff_temp::mark_read_only(&file).unwrap();
+
+        DiffController::on_fetch_complete(
+            HWND::default(),
+            PendingDiffFetch {
+                command: "unused".to_string(),
+                left: file.clone(),
+                right: file.clone(),
+                session: session.clone(),
+            },
+            &Err(crate::domain::error::AppError::OperationCancelled),
+        );
+        assert!(!session.exists(), "キャンセルした取得の一時ディレクトリが残っている");
     }
 }

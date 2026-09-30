@@ -88,7 +88,6 @@ toast-diff-other-too-many = 反対側のペインのマークが 2 件以上あ�
 toast-diff-needs-two = 比較する 2 件がそろっていません。両ペインで 1 件ずつ選んでください
 toast-diff-kind-mismatch = ファイルとフォルダーは比較できません
 toast-diff-remote-folder = フォルダーの比較はローカル同士だけです
-toast-diff-remote-unsupported = リモート上の項目はまだ差分ツールへ渡せません
 toast-diff-too-long = コマンドラインが長すぎて差分ツールを起動できません
 toast-user-command-not-configured = 外部コマンドが登録されていません
 toast-user-command-none-for-target = 選択中の項目に一致する外部コマンドがありません
@@ -814,6 +813,7 @@ op-filtered-delete-scan-title = 条件付き削除の対象の確認
 op-copy-title = コピー先...
 op-move-title = 移動先...
 op-compare-content-title = 内容の比較
+op-fetch-for-diff-title = 差分ツールへ渡すファイルの取得
 
 dialog-property-title = 属性の変更: {$filename}
 dialog-property-readonly = 読み取り専用
@@ -1949,6 +1949,7 @@ toast-export-list-partial = { $count } 件を { $file } に書き出しました
 
 # ファイル検証（#643 / 署名は #1240）
 progress-operation-hash-files = ファイルを検証しています...
+progress-operation-fetch-for-diff = 差分ツールへ渡すファイルを取得しています...
 toast-file-verify-no-files = 検証できるファイルが選択されていません（フォルダーは対象外です）
 file-verify-title = ファイルの検証
 file-verify-col-file = ファイル

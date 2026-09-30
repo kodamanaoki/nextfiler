@@ -88,7 +88,6 @@ toast-diff-other-too-many = Two or more items are marked in the other pane. Mark
 toast-diff-needs-two = Two items to compare are not ready. Pick one item in each pane
 toast-diff-kind-mismatch = A file and a folder cannot be compared
 toast-diff-remote-folder = Folders can only be compared when both are local
-toast-diff-remote-unsupported = Remote items cannot be passed to the diff tool yet
 toast-diff-too-long = The command line is too long to launch the diff tool
 toast-user-command-not-configured = No external command is registered
 toast-user-command-none-for-target = No external command matches the selected items
@@ -816,6 +815,7 @@ op-filtered-delete-scan-title = Checking files for filtered delete
 op-copy-title = Copy to...
 op-move-title = Move to...
 op-compare-content-title = Comparing contents
+op-fetch-for-diff-title = Fetching files for the diff tool
 
 dialog-property-title = Change Attributes: {$filename}
 dialog-property-readonly = Read-only
@@ -1959,6 +1959,7 @@ toast-export-list-partial = Exported { $count } items to { $file } ({ $unreadabl
 
 # File verification (#643; signatures in #1240)
 progress-operation-hash-files = Verifying files...
+progress-operation-fetch-for-diff = Fetching files for the diff tool...
 toast-file-verify-no-files = No files selected to verify (folders are not supported)
 file-verify-title = Verify Files
 file-verify-col-file = File

@@ -19,6 +19,7 @@ pub mod config_migration;
 pub mod config_repository;
 pub mod connection_filesystem;
 pub mod credential;
+pub mod diff_temp;
 pub mod diff_tool;
 pub mod directory_watcher;
 pub(crate) mod dos_time;

@@ -99,6 +99,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             pending_duplicate_scan: Default::default(),
             pending_export_list: Default::default(),
             pending_compare_mark: Default::default(),
+            pending_diff_fetch: Default::default(),
             pending_filtered_delete: Default::default(),
             pending_paste_move: Default::default(),
             pending_paste_temp: Default::default(),

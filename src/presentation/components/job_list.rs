@@ -252,6 +252,7 @@ mod tests {
             op::COLLECT_FILTERED_DELETE,
             op::EXPORT_LIST,
             op::COMPARE_CONTENT,
+            op::FETCH_FOR_DIFF,
         ] {
             assert!(
                 is_user_visible(op_type),
@@ -275,7 +276,7 @@ mod tests {
         // 宣言済みの op が走査範囲に収まっていること。`define_file_ops!` は宣言順に採番する
         // ので、最後に宣言された op が上限より下なら全部入っている。定数どうしの比較なので
         // コンパイル時に確かめる（範囲を広げ忘れたまま足された op は、この行で止まる）。
-        const { assert!(op::COMPARE_CONTENT < UPPER) };
+        const { assert!(op::FETCH_FOR_DIFF < UPPER) };
 
         let mut visible = 0usize;
         let mut hidden = 0usize;

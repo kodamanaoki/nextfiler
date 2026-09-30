@@ -564,6 +564,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // 差分ツールへ渡すために取得した一時ファイル（#1382）のうち、古いセッションを消す。
+    // 差分ツールがいつ閉じたかは分からないので、比較の直後ではなくここで掃除する。
+    // 件数が多いと削除に時間がかかりうるので、起動を待たせないよう背景スレッドで行う。
+    std::thread::spawn(|| {
+        use nextfiler::infrastructure::diff_temp;
+        let removed = diff_temp::sweep_stale(
+            &diff_temp::root(),
+            std::time::SystemTime::now(),
+            diff_temp::STALE_AFTER,
+        );
+        if removed > 0 {
+            log::info!("差分ツールの古い一時ファイルを {removed} 件のセッション分消した");
+        }
+    });
+
     // 常駐運用（#1441）の反映（上、窓を建てる前）で失敗した項目を `ConfigLoadFailed` と同じく
     // ループ開始前に積んでトーストにする。
     if !resident_failures.is_empty() {

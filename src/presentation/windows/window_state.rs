@@ -79,7 +79,7 @@ pub use archive_encoding_controller::ArchiveEncodingController;
 pub use archive_password_controller::ArchivePasswordController;
 pub use closed_tabs::{ClosedTab, ClosedTabHistory};
 pub use dialog_path_completion::DialogPathCompletionController;
-pub use diff_controller::DiffController;
+pub use diff_controller::{DiffController, PendingDiffFetch};
 pub use dir_watcher_controller::DirWatcherController;
 pub use directory_listing_controller::DirectoryListingController;
 pub use disk_space::DiskSpaceState;

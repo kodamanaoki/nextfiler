@@ -215,6 +215,10 @@ impl FileOperationController {
         // 残さない。マークは進捗ダイアログを閉じた後（この関数の末尾）。
         let compared = state.ui.pending_compare_mark.remove(&job_id);
 
+        // 差分ツール用の取得（#1382）の完了。取り出しはどの結末でも行い、エントリを残さない。
+        // 起動（または一時ディレクトリの後始末）は進捗ダイアログを閉じた後（この関数の末尾）。
+        let diff_fetched = state.ui.pending_diff_fetch.remove(&job_id);
+
         // 新規フォルダー作成に続く move（#1412）。**実際に作られた場所**が要るので、
         // 完了通知が運ぶ生成物のパスをここで取り出す（`transfer_undo` は下の
         // `UndoController::handle_completion` へ渡すときに消費されるため、その前に読む）。
@@ -343,6 +347,12 @@ impl FileOperationController {
         // `on_content_compare_complete` が決める（どちらもマークせずトーストで知らせる）。
         if let Some(pending) = compared {
             super::FolderCompareController::on_content_compare_complete(state, pending, &result);
+        }
+
+        // 差分ツール用の取得（#1382）が終わっていれば起動する。失敗・キャンセルなら一時
+        // ディレクトリを消す（判断は `on_fetch_complete`）。
+        if let Some(pending) = diff_fetched {
+            super::DiffController::on_fetch_complete(window, pending, &result);
         }
 
         // 同期の走査が終わっていればプレビューを出し、承認されたら実行を投入する（#940）。
@@ -1185,6 +1195,7 @@ mod tests {
             pending_duplicate_scan: Default::default(),
             pending_export_list: Default::default(),
             pending_compare_mark: Default::default(),
+            pending_diff_fetch: Default::default(),
             pending_filtered_delete: Default::default(),
             pending_paste_move: Default::default(),
             pending_paste_temp: Default::default(),
