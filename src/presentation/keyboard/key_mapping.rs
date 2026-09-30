@@ -150,10 +150,12 @@ pub fn should_handle_in_list_view(
     scope: super::binding::Scope,
 ) -> bool {
     should_handle_in_list_view_with(
-        vkey,
-        ctrl_pressed,
-        shift_pressed,
-        alt_pressed,
+        super::binding::Chord {
+            key: vkey,
+            ctrl: ctrl_pressed,
+            shift: shift_pressed,
+            alt: alt_pressed,
+        },
         is_alpha,
         is_searching,
         super::binding::isearch_keys(),
@@ -164,17 +166,21 @@ pub fn should_handle_in_list_view(
 /// [`should_handle_in_list_view`] の本体。実効起動修飾 `keys`
 /// を引数に取る純関数版（#1380。グローバル
 /// [`binding::isearch_keys`] はテストから差し替えられな
-/// いため）。
+/// いため）。押下中の修飾と仮想キーは `chord` にまとめて受ける。
 fn should_handle_in_list_view_with(
-    vkey: u16,
-    ctrl_pressed: bool,
-    shift_pressed: bool,
-    alt_pressed: bool,
+    chord: super::binding::Chord,
     is_alpha: bool,
     is_searching: bool,
     keys: super::binding::IncrementalSearchKeys,
     scope: super::binding::Scope,
 ) -> bool {
+    let super::binding::Chord {
+        key: vkey,
+        ctrl: ctrl_pressed,
+        shift: shift_pressed,
+        ..
+    } = chord;
+
     // 束縛テーブルに修飾なしの束縛があるコマンドキー。Shift 押下時も引く（修飾フォールバックで
     // `Shift+K` が `K` へ落ちるため）。
     if super::binding::intercept_in_view(vkey, scope) {
@@ -202,16 +208,7 @@ fn should_handle_in_list_view_with(
 
     // インクリメンタルサーチの起動キー
     // （設定可能な起動修飾+英字、#1380）。
-    if is_alpha
-        && keys
-            .direction(super::binding::Chord {
-                key: vkey,
-                ctrl: ctrl_pressed,
-                shift: shift_pressed,
-                alt: alt_pressed,
-            })
-            .is_some()
-    {
+    if is_alpha && keys.direction(chord).is_some() {
         return true;
     }
 
@@ -601,7 +598,7 @@ mod tests {
     /// ため、実効値を明示的に渡せる [`should_handle_in_list_view_with`] を直接叩く。
     #[test]
     fn isearch_intercept_follows_keys() {
-        use super::super::binding::{IncrementalSearchKeys, Modifiers};
+        use super::super::binding::{Chord, IncrementalSearchKeys, Modifiers};
 
         let alt_keys = IncrementalSearchKeys {
             forward: Some(Modifiers {
@@ -613,10 +610,12 @@ mod tests {
         };
         // Alt 設定では Ctrl+F（未束縛の英字）はもう起動キーでないので横取りしない。
         assert!(!should_handle_in_list_view_with(
-            KEY_F,
-            true,
-            false,
-            false,
+            Chord {
+                key: KEY_F,
+                ctrl: true,
+                shift: false,
+                alt: false,
+            },
             true,
             false,
             alt_keys,
@@ -624,10 +623,12 @@ mod tests {
         ));
         // Alt+F はこの設定では起動キーなので横取りする。
         assert!(should_handle_in_list_view_with(
-            KEY_F,
-            false,
-            false,
-            true,
+            Chord {
+                key: KEY_F,
+                ctrl: false,
+                shift: false,
+                alt: true,
+            },
             true,
             false,
             alt_keys,
@@ -644,10 +645,12 @@ mod tests {
         };
         // Shift 設定では未束縛の Shift+F を横取りする。
         assert!(should_handle_in_list_view_with(
-            KEY_F,
-            false,
-            true,
-            false,
+            Chord {
+                key: KEY_F,
+                ctrl: false,
+                shift: true,
+                alt: false,
+            },
             true,
             false,
             shift_keys,
@@ -660,10 +663,12 @@ mod tests {
         };
         // 割り当てなしでは Ctrl+F も横取りしない。
         assert!(!should_handle_in_list_view_with(
-            KEY_F,
-            true,
-            false,
-            false,
+            Chord {
+                key: KEY_F,
+                ctrl: true,
+                shift: false,
+                alt: false,
+            },
             true,
             false,
             none_keys,
@@ -672,10 +677,12 @@ mod tests {
 
         // 既定（forward=Ctrl）では Ctrl+F を横取りする。
         assert!(should_handle_in_list_view_with(
-            KEY_F,
-            true,
-            false,
-            false,
+            Chord {
+                key: KEY_F,
+                ctrl: true,
+                shift: false,
+                alt: false,
+            },
             true,
             false,
             IncrementalSearchKeys::default(),

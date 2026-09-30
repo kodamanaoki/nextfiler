@@ -2523,7 +2523,8 @@ mod tests {
             }]
         };
         type Lane = fn(&[Binding], u16, Scope) -> bool;
-        let lanes: [(Lane, fn(u16) -> Chord); 3] = [
+        type MakeChord = fn(u16) -> Chord;
+        let lanes: [(Lane, MakeChord); 3] = [
             (intercept_shift_in_view_of, Chord::shift),
             (intercept_ctrl_in_view_of, Chord::ctrl),
             (intercept_alt_in_view_of, Chord::alt),
