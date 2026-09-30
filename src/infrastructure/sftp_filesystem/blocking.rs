@@ -38,6 +38,11 @@ use tokio::runtime::Runtime;
 /// ランタイムを駆動中の文脈（`Handle::try_current()` が成功する）で落ちたときは
 /// [`Runtime::shutdown_background`] で**待たずに**止める。待つ drop はそこでパニックするため。
 /// それ以外の文脈では通常の drop（ブロッキングタスクの終了を待つ）のまま。
+///
+/// 待たない側ではワーカースレッドを join せず、走行中の russh セッションタスクも打ち切る。
+/// 今そこへ落ちるのは終了時だけなので実害は無いが、実行中の UI スレッドで最後の参照を
+/// 手放す経路（接続キャッシュの全消去など）を足すなら、セッションの後始末が済む前に
+/// 止まることを前提にすること。
 pub(crate) struct SftpRuntime(Option<Runtime>);
 
 impl SftpRuntime {
