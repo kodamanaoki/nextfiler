@@ -193,9 +193,7 @@ pub fn sweep_stale(root: &Path, now: SystemTime, max_age: Duration) -> usize {
         let Ok(modified) = metadata.modified() else {
             continue;
         };
-        let is_stale = now
-            .duration_since(modified)
-            .is_ok_and(|age| age >= max_age);
+        let is_stale = now.duration_since(modified).is_ok_and(|age| age >= max_age);
         if !is_stale {
             continue;
         }
@@ -214,7 +212,10 @@ mod tests {
     #[test]
     fn sanitize_keeps_ordinary_names() {
         assert_eq!(sanitize_file_name("readme.txt"), "readme.txt");
-        assert_eq!(sanitize_file_name("日本語 ファイル.md"), "日本語 ファイル.md");
+        assert_eq!(
+            sanitize_file_name("日本語 ファイル.md"),
+            "日本語 ファイル.md"
+        );
     }
 
     /// 表示名に区切りが混ざっても置き場所の外へ出ない。

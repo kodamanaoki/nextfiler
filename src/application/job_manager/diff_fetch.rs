@@ -1,7 +1,7 @@
 //! 差分ツールへ渡すリモートのファイルを一時ファイルへ取得するジョブ（#1382）。
 //!
 //! 外部の差分ツールは OS のパスしか受け取れない。SFTP・クラウド・書庫の中のファイルは
-//! `open_read` で読み、呼び出し側が決めた一時パス（`infrastructure::diff_temp`）へ書いてから
+//! `open_read` で読み、呼び出し側（UI）が決めた一時パスへ書いてから
 //! 渡す。ローカル実体の側はそのまま渡すので、このジョブには来ない。
 //!
 //! # 汎用の完了経路に載せる理由
@@ -61,7 +61,11 @@ impl DiffFetchJob {
         let result = Self::copy_into(target, ctx, report, done_bytes);
         match result {
             Ok(written) => {
-                crate::infrastructure::diff_temp::mark_read_only(&target.dest)?;
+                // 読み取り専用にする。一時ファイルを差分ツールで編集して保存しても元へは戻らない
+                // ので、ツール側に「読み取り専用」と表示させ、編集が黙って捨てられないようにする。
+                let mut permissions = std::fs::metadata(&target.dest)?.permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(&target.dest, permissions)?;
                 Ok(written)
             }
             Err(e) => {
@@ -127,10 +131,7 @@ impl FileJob for DiffFetchJob {
             report(done_bytes, &target.name);
             let written = Self::fetch_one(target, ctx, &report, done_bytes).map_err(|e| {
                 if !matches!(e, AppError::OperationCancelled) {
-                    log::warn!(
-                        "差分ツール用の取得に失敗: {}: {e}",
-                        target.path.display()
-                    );
+                    log::warn!("差分ツール用の取得に失敗: {}: {e}", target.path.display());
                 }
                 e
             })?;

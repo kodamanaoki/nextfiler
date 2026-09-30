@@ -21,13 +21,13 @@
 //! [`is_same_shell_backend`] でローカル実体かを見る。ローカルでなければ [`DiffSide::Remote`]。
 
 use super::{FileExecuteController, NavigationController, WindowState};
+use super::{FileOperationController, OpLabel};
+use crate::application::job_manager::DiffFetchTarget;
 use crate::domain::FileSystem;
 use crate::domain::diff_target::{DiffPairError, PaneSelection, select_pair};
 use crate::domain::file_system::{FileItem, FileType, is_same_shell_backend};
-use crate::application::job_manager::DiffFetchTarget;
 use crate::infrastructure::diff_temp::{self, DiffSlot};
 use crate::infrastructure::diff_tool;
-use super::{FileOperationController, OpLabel};
 use crate::presentation::components::toast_notification::ToastOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -440,6 +440,9 @@ mod tests {
             },
             &Err(crate::domain::error::AppError::OperationCancelled),
         );
-        assert!(!session.exists(), "キャンセルした取得の一時ディレクトリが残っている");
+        assert!(
+            !session.exists(),
+            "キャンセルした取得の一時ディレクトリが残っている"
+        );
     }
 }
