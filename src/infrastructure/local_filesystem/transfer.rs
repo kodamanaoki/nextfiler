@@ -21,8 +21,8 @@ use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI,
-    FOF_RENAMEONCOLLISION, FOF_SILENT, FOFX_KEEPNEWERFILE, FOFX_REQUIREELEVATION, FileOperation,
-    IFileOperation, IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
+    FOF_RENAMEONCOLLISION, FOF_SILENT, FOFX_KEEPNEWERFILE, FileOperation, IFileOperation,
+    IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
 };
 use windows::Win32::UI::WindowsAndMessaging::CharLowerBuffW;
 use windows::core::PCWSTR;
@@ -1777,11 +1777,27 @@ fn duplicate_temp_name(new_name: &str) -> String {
 /// 一時名のまま残っていた（実測: `elevation_probe`）。シェル経由なら改名も昇格できる。
 ///
 /// 代償として **UAC は 2 回目が出る**——昇格はシェルの操作（`PerformOperations`）ごとで、
-/// 前の操作の昇格は引き継がれない（実測）。利用者は 1 回目で同意済みなので、2 回目は
-/// `FOFX_REQUIREELEVATION` で「管理者の権限が必要です」の事前確認を省き、直接 UAC にする。
+/// 前の操作の昇格は引き継がれない（実測）。
+///
+/// **昇格が要るかどうかはシェルに判断させる**（`FOFX_REQUIREELEVATION` を付けない。
+/// self-review M2）。`MoveFileExW` のアクセス拒否は権限不足に限らず、配下を他プロセス
+/// （インデクサー・AV）が開いているフォルダーの改名でも返る。そこで直接 UAC にすると、
+/// 保護されていない場所で理由の無い UAC が突然出る。シェルなら権限不足のときだけ
+/// 「管理者の権限が必要です」の確認を出す。
+///
+/// **シェルでもできなかったら、元のアクセス拒否をそのまま返す**（self-review M3）。
+/// 利用者が確認や UAC を断った結果を `OperationCancelled` にすると、`DuplicateJob` は中止と
+/// 同じく黙って残りの項目を止め、一時名の複製が説明なく残る。元のエラーなら修正前と同じく
+/// 失敗として伝わり、完成した複製は一時名の実績として返る（呼び出し側）。
 fn finish_duplicate_rename(temp: &Path, dest: &Path, owner_hwnd: HWND) -> Result<(), AppError> {
     match rename_no_replace(temp, dest) {
-        Err(e) if is_access_denied(&e) => rename_via_shell_elevated(temp, dest, owner_hwnd),
+        Err(e) if is_access_denied(&e) => match rename_via_shell(temp, dest, owner_hwnd) {
+            Ok(()) => Ok(()),
+            Err(shell) => {
+                log::warn!("複製の改名をシェルでやり直せなかった: {temp:?} ({shell})");
+                Err(e)
+            }
+        },
         other => other,
     }
 }
@@ -1798,21 +1814,22 @@ fn is_access_denied(e: &AppError) -> bool {
     )
 }
 
-/// 昇格した 2 回目の改名のフラグ（[`finish_duplicate_rename`]）。
+/// シェルでやり直す改名のフラグ（[`finish_duplicate_rename`]）。
 ///
 /// `FOF_RENAMEONCOLLISION` は付けない——付けると衝突時に別名で着地し、複製が利用者の選んだ
 /// 名前にならない。衝突は [`rename_no_replace`] が先に `AlreadyExists` で返しており、ここへ
 /// 来るのはその後に他プロセスが同名を作った競争だけで、そのときはシェルの上書き確認が出る
-/// （`FOF_NOCONFIRMATION` も付けないので黙って置換はしない）。
-fn elevated_rename_flags() -> FILEOPERATION_FLAGS {
-    FOF_ALLOWUNDO | FOF_SILENT | FOFX_REQUIREELEVATION
+/// （`FOF_NOCONFIRMATION` も付けないので黙って置換はしない）。`FOFX_REQUIREELEVATION` も
+/// 付けない（昇格の要否はシェルが決める。[`finish_duplicate_rename`] の doc）。
+fn shell_rename_flags() -> FILEOPERATION_FLAGS {
+    FOF_ALLOWUNDO | FOF_SILENT
 }
 
 /// シェルの `RenameItem` で `temp` を `dest` の名前へ改名する（[`finish_duplicate_rename`]）。
 ///
 /// `S_OK` でも中断の印が立っていれば、または改名後に `dest` が無ければ失敗とする（#578 と同じ
 /// 読み方）——その場合、複製は一時名のまま残り、呼び出し側が一時名を実績として返す。
-fn rename_via_shell_elevated(temp: &Path, dest: &Path, owner_hwnd: HWND) -> Result<(), AppError> {
+fn rename_via_shell(temp: &Path, dest: &Path, owner_hwnd: HWND) -> Result<(), AppError> {
     let new_name = dest
         .file_name()
         .ok_or_else(|| AppError::InvalidPath("Destination has no name".to_string().into()))?;
@@ -1827,7 +1844,7 @@ fn rename_via_shell_elevated(temp: &Path, dest: &Path, owner_hwnd: HWND) -> Resu
             let _ = file_op.SetOwnerWindow(owner_hwnd);
         }
         file_op
-            .SetOperationFlags(elevated_rename_flags())
+            .SetOperationFlags(shell_rename_flags())
             .map_err(|e| AppError::Io(e.into()))?;
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(temp_wide.as_ptr()), None)
             .map_err(|e| AppError::Io(e.into()))?;
@@ -1922,13 +1939,15 @@ mod tests {
         )));
     }
 
-    /// 昇格した改名は衝突で別名にも黙った置換にもならない（#1450）。
+    /// シェルでやり直す改名は、衝突で別名にも黙った置換にもならず、昇格の要否をシェルに任せる
+    /// （#1450。`FOFX_REQUIREELEVATION` は保護されていない場所でも UAC を強いる。self-review M2）。
     #[test]
-    fn elevated_rename_flags_neither_rename_on_collision_nor_overwrite_silently() {
-        let f = elevated_rename_flags().0;
+    fn shell_rename_flags_neither_rename_on_collision_nor_overwrite_silently() {
+        use windows::Win32::UI::Shell::FOFX_REQUIREELEVATION;
+        let f = shell_rename_flags().0;
         assert_eq!(f & FOF_RENAMEONCOLLISION.0, 0);
         assert_eq!(f & FOF_NOCONFIRMATION.0, 0);
-        assert_ne!(f & FOFX_REQUIREELEVATION.0, 0);
+        assert_eq!(f & FOFX_REQUIREELEVATION.0, 0);
     }
 
     /// 一時名は本来の名前で始まり、呼ぶたびに違い、異常名にならない（#2066 PR#2067 レビュー P1）。

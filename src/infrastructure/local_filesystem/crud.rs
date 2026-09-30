@@ -711,6 +711,7 @@ fn run_delete_into(
                     &queued_paths,
                     &delete_verdicts.borrow(),
                     crate::infrastructure::local_filesystem::query::exists,
+                    crate::infrastructure::local_filesystem::transfer::match_key,
                 );
                 if !elevation_targets.is_empty() {
                     shell_failure = run_elevated_delete_retry(
@@ -847,19 +848,33 @@ fn elevated_retry_flags(mode: DeleteMode) -> FILEOPERATION_FLAGS {
 ///
 /// 自身または配下の Failed 顛末にそのコードがあり、かつ `present` が真（実際に残っている）もの。
 /// 共有違反など他の理由は含めない（#1348 の保持者名指しの経路に残す）。順序は `queued_paths` 順。
+///
+/// **照合は `key`（実運用では `match_key`）で行う。** `queued_paths` は入力の形のまま
+/// （大文字小文字・8.3 短縮名が実体と違いうる）で、顛末側はシェルが `SIGDN_FILESYSPATH` で返す
+/// 長形なので、生の `starts_with` では外れて 2 パス目が黙って走らない（self-review M1）。
+/// 配下かどうかはキーの前方一致を**成分の境界**（`\`）で取る——`a` が `ab` の配下にならないように。
 fn elevation_retry_targets(
     queued_paths: &[PathBuf],
     verdicts: &[(PathBuf, PostItemVerdict, u32)],
     present: impl Fn(&Path) -> bool,
+    key: impl Fn(&Path) -> Vec<u16>,
 ) -> Vec<PathBuf> {
+    let denied: Vec<Vec<u16>> = verdicts
+        .iter()
+        .filter(|(_, verdict, code)| {
+            *verdict == PostItemVerdict::Failed
+                && *code == win32_error_codes::COPYENGINE_E_ACCESS_DENIED_SRC
+        })
+        .map(|(path, _, _)| key(path))
+        .collect();
+    let under = |item: &[u16], top: &[u16]| {
+        item.starts_with(top) && (item.len() == top.len() || item[top.len()] == u16::from(b'\\'))
+    };
     queued_paths
         .iter()
         .filter(|top| {
-            verdicts.iter().any(|(path, verdict, code)| {
-                *verdict == PostItemVerdict::Failed
-                    && *code == win32_error_codes::COPYENGINE_E_ACCESS_DENIED_SRC
-                    && path.starts_with(top)
-            }) && present(top)
+            let top_key = key(top);
+            denied.iter().any(|d| under(d, &top_key)) && present(top)
         })
         .cloned()
         .collect()
@@ -940,6 +955,14 @@ fn run_elevated_delete_retry(
     } else {
         None
     };
+    // シェルの確認での「キャンセル」は上で畳むが、**アプリの「中止」は中止として返す**
+    // （self-review low-2）。畳むと中止したのに「管理者の権限が必要です」と説明される。
+    let failure =
+        if cancellation_token.is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed)) {
+            Some(AppError::OperationCancelled)
+        } else {
+            failure
+        };
     unsafe {
         if cookie != 0 {
             let _ = file_op.Unadvise(cookie);
@@ -1162,11 +1185,45 @@ mod tests {
             (ok.clone(), PostItemVerdict::Transferred, 0),
         ];
         let queued = vec![a, b.clone(), c, gone.clone(), ok];
-        let targets = elevation_retry_targets(&queued, &verdicts, |p| p != gone);
+        let targets = elevation_retry_targets(
+            &queued,
+            &verdicts,
+            |p| p != gone,
+            crate::infrastructure::local_filesystem::transfer::match_key,
+        );
         assert_eq!(
             targets,
             vec![b],
             "共有違反・消えた項目・成功は含めず、配下だけの拒否は含める"
+        );
+    }
+
+    /// 入力の形（大文字小文字）が顛末側の長形と違っても外さず、成分の境界を越えて拾わない
+    /// （self-review M1）。生の `starts_with` だと前者で 2 パス目が黙って走らない。
+    #[test]
+    fn elevation_retry_targets_match_by_key_on_component_boundary() {
+        use crate::infrastructure::local_filesystem::transfer::match_key;
+        let denied = win32_error_codes::COPYENGINE_E_ACCESS_DENIED_SRC;
+        let upper = PathBuf::from("C:\\NF1450\\Locked");
+        let a = PathBuf::from("C:\\nf1450\\a");
+        let verdicts = vec![
+            (
+                PathBuf::from("c:\\nf1450\\locked\\child.txt"),
+                PostItemVerdict::Failed,
+                denied,
+            ),
+            (
+                PathBuf::from("c:\\nf1450\\ab\\x.txt"),
+                PostItemVerdict::Failed,
+                denied,
+            ),
+        ];
+        let queued = vec![upper.clone(), a];
+        let targets = elevation_retry_targets(&queued, &verdicts, |_| true, match_key);
+        assert_eq!(
+            targets,
+            vec![upper],
+            "大文字小文字違いは拾い、`a` は `ab` の配下にしない"
         );
     }
 

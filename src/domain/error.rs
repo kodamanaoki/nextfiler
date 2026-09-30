@@ -226,8 +226,9 @@ pub enum AppError {
     #[error("Some items were not deleted: {0}")]
     ItemsNotDeleted(String),
 
-    /// [`AppError::ItemsNotDeleted`] のうち、原因がアクセス拒否（管理者の権限が必要）と分かり、
-    /// 昇格の再試行でも消えなかった場合（#1450）。保持者を名指しできたときは
+    /// [`AppError::ItemsNotDeleted`] のうち、シェルがアクセス拒否を返し、昇格の再試行（Windows の
+    /// 「管理者の権限が必要です」の確認）でも消えなかった場合（#1450）。昇格の不足とは限らない
+    /// （管理者にも拒否を与える ACL もある）ので、文言は原因を断定しない。保持者を名指しできたときは
     /// [`AppError::ItemsNotDeletedInUse`] を優先する。
     #[error("Some items were not deleted (administrator permission required): {0}")]
     ItemsNotDeletedAccessDenied(String),

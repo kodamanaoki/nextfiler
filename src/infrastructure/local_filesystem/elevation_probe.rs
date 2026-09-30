@@ -37,7 +37,6 @@ use windows::core::{BOOL, PCWSTR};
 /// 管理者だけが書ける砂場。Drop で DACL を戻して消す。
 struct Sandbox {
     _tmp: tempfile::TempDir,
-    root: PathBuf,
     /// 書ける側（移動元・コピー元に使う）。
     open: PathBuf,
     /// 管理者だけが書ける側。
@@ -79,7 +78,6 @@ impl Sandbox {
         );
         Self {
             _tmp: tmp,
-            root,
             open,
             locked,
         }
@@ -92,7 +90,6 @@ impl Drop for Sandbox {
             .arg(&self.locked)
             .args(["/reset", "/T", "/C", "/Q"])
             .output();
-        let _ = &self.root;
     }
 }
 
@@ -663,6 +660,31 @@ fn probe_elevation_continue() {
         n,
         &sb,
     );
+}
+
+/// **アプリの削除（2 パス）**が「続行」＋ UAC 1 回で消えるか（#1450 self-review M5）。
+/// `probe_elevation_continue` の B6 は生の操作で、アプリの経路を通っていない。
+/// UAC が出るたびに利用者が【はい】を押す前提。
+#[test]
+#[ignore = "UAC に利用者が【はい】を押すライブ検証（#1450）"]
+fn probe_elevation_app_delete() {
+    let _com = ComScope::new();
+    let sb = Sandbox::new();
+
+    // C1: 恒久削除 2 件（ファイルと、配下を持つフォルダー）。
+    let paths = vec![sb.locked.join("a.txt"), sb.locked.join("folder")];
+    let (r, p, n) = drive("C1", move || {
+        crud::delete_items_permanently(&paths, owner(), None, None)
+    });
+    report_b("C1 アプリの恒久削除 2 件", &r, &p, n, &sb);
+
+    // C2: ごみ箱送り 2 件。捕捉（Undo の材料）が返るか。
+    let paths = vec![sb.locked.join("b.txt"), sb.locked.join("c.txt")];
+    let (r, p, n) = drive("C2", move || {
+        crud::delete_items(&paths, owner(), None, None)
+            .map(|v| v.iter().map(|t| format!("{:?}", t)).collect::<Vec<_>>())
+    });
+    report_b("C2 アプリのごみ箱送り 2 件（捕捉を表示）", &r, &p, n, &sb);
 }
 
 /// 削除の Post イベントの `hr` だけを記録する sink。
