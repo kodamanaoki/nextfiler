@@ -327,8 +327,8 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         hrrename: HRESULT,
         psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
-        // 一括リネーム（#2346）は 1 本の操作へ積むので、項目ごとの結末をここで捕捉する。
-        // 捕捉先が無い（単独リネーム）ときは何もしない。
+        // リネーム（単独・一括とも `crud::rename_batch`。#2346）は項目ごとの結末をここで捕捉する。
+        // ［スキップ］は成功コードで届くが新しい項目が無いので、改名済みには数えない。
         self.capture_event(psiitem.ok(), psinewlycreated.ok(), hrrename);
         self.check_cancel()
     }
