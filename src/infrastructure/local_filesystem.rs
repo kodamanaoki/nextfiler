@@ -624,9 +624,10 @@ impl WritableFileSystem for LocalFileSystem {
         let resolved = crud::resolved_item_path(path);
         let file = std::fs::File::create(&resolved).map_err(|e| {
             // 使用中で名指しできれば専用の型（#1348）。残るアクセス拒否は専用の文言へ（#2343）。
+            // 名指すのは `path`——`resolved` は `\\?\` 付きの形で、文言にそのまま出る（実測）。
             let code = e.raw_os_error().map(|c| c as u32);
             crud::in_use_error(code, &resolved)
-                .unwrap_or_else(|| write_denied::admin_required_or(AppError::Io(e), &resolved))
+                .unwrap_or_else(|| write_denied::admin_required_or(AppError::Io(e), path))
         })?;
         Ok(Box::new(file))
     }

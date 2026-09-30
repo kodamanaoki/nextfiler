@@ -404,6 +404,48 @@ fn probe_elevation_routes() {
         link::create_link(&d, "jn", &t, crate::domain::link::LinkKind::Junction)
     });
     report("create_link junction", &r, &w, &sb);
+
+    // --- 同じ経路を `LocalFileSystem` 越しに（利用者に届く形。#2343） ---
+    // 上の `crud` / `link` は写す前の生の `Io`。ジョブが呼ぶのはこちらで、書き込み箇所で
+    // `WriteAccessDenied` へ写る。
+    use crate::domain::file_system::WritableFileSystem;
+    let fs = crate::infrastructure::local_filesystem::LocalFileSystem::new();
+    let results = [
+        (
+            "create_dir",
+            fs.create_dir(&sb.locked, "newdir2", None).map(|_| ()),
+        ),
+        (
+            "create_file",
+            fs.create_file(&sb.locked, "new2.txt").map(|_| ()),
+        ),
+        (
+            "set_attributes",
+            fs.set_attributes(&sb.locked.join("a.txt"), 0x1),
+        ),
+        (
+            "create_link junction",
+            fs.create_link(
+                &sb.locked,
+                "jn2",
+                &sb.open,
+                crate::domain::link::LinkKind::Junction,
+            )
+            .map(|_| ()),
+        ),
+        (
+            "open_write",
+            fs.open_write(&sb.locked.join("new3.txt"), None, None, None)
+                .map(|_| ()),
+        ),
+    ];
+    for (label, r) in results {
+        println!("=== LocalFileSystem::{label} ===\n  結果: {r:?}");
+        assert!(
+            matches!(r, Err(crate::domain::error::AppError::WriteAccessDenied(_))),
+            "{label} は WriteAccessDenied で返ること: {r:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1304,11 +1346,12 @@ fn probe_link_replace_backup_does_not_prompt() {
     report("退避（今: rename_without_elevation）", &r, &w, &sb);
     assert!(w.is_empty(), "窓を出さないこと: {w:?}");
     let err = r.expect_err("保護された場所では改名できないこと");
-    // `windows::core::Error` から作った io::Error は Win32 の 5 でなく HRESULT を運ぶ（実測）。
+    // `windows::core::Error` から作った io::Error は Win32 の 5 でなく HRESULT（0x80070005）を
+    // 運ぶ（実測）。それも専用の文言へ写り、名指すのは退避の一時名でなく既存の項目（#2343）。
     assert!(
-        matches!(&err, crate::domain::error::AppError::Io(e)
-            if e.raw_os_error() == Some(0x8007_0005_u32 as i32)),
-        "アクセス拒否（0x80070005）で返ること: {err:?}"
+        matches!(&err, crate::domain::error::AppError::WriteAccessDenied(p)
+            if p.ends_with("a.txt")),
+        "アクセス拒否が既存の項目を名指す WriteAccessDenied で返ること: {err:?}"
     );
     assert!(sb.locked.join("a.txt").exists(), "既存は元の名前のまま");
     assert!(!sb.locked.join("a.txt.replaced").exists());
