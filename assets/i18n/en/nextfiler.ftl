@@ -1046,6 +1046,8 @@ error-untrashable-name = These items cannot be moved to the recycle bin: {$names
 # that they were not deleted.
 error-items-not-deleted = These items were not deleted: {$names}
     They may already be gone, or another app may be using them.
+error-items-not-deleted-access-denied = These items were not deleted: {$names}
+    Administrator permission is required to delete them.
 # Items that were not deleted, naming the apps Restart Manager found holding them open (#1348).
 # Restart Manager reports who has the file open, not necessarily the reason it could not be
 # deleted (access denied can also be an ACL issue), so the wording does not assert the cause.

@@ -226,6 +226,12 @@ pub enum AppError {
     #[error("Some items were not deleted: {0}")]
     ItemsNotDeleted(String),
 
+    /// [`AppError::ItemsNotDeleted`] のうち、原因がアクセス拒否（管理者の権限が必要）と分かり、
+    /// 昇格の再試行でも消えなかった場合（#1450）。保持者を名指しできたときは
+    /// [`AppError::ItemsNotDeletedInUse`] を優先する。
+    #[error("Some items were not deleted (administrator permission required): {0}")]
+    ItemsNotDeletedAccessDenied(String),
+
     /// [`AppError::ItemsNotDeleted`] と同じ「消えなかった」欠陥のうち、Restart Manager が
     /// **誰が掴んでいるかを名指しできた**場合（#1348）。`names` は消えなかった項目名
     /// （[`summarize_names`]）、`apps` は「ファイル名: 保持者一覧」を項目ごとに改行で
@@ -720,6 +726,7 @@ impl AppError {
             AppError::InvalidFileName(_) => "error-invalid-file-name",
             AppError::UntrashableName(_) => "error-untrashable-name",
             AppError::ItemsNotDeleted(_) => "error-items-not-deleted",
+            AppError::ItemsNotDeletedAccessDenied(_) => "error-items-not-deleted-access-denied",
             AppError::ItemsNotDeletedInUse { .. } => "error-items-not-deleted-in-use",
             AppError::FileInUse { .. } => "error-file-in-use",
             AppError::ItemsNotTransferred(_) => "error-items-not-transferred",
@@ -813,6 +820,7 @@ impl AppError {
             AppError::InvalidFileName(n) => vec![("name", n.clone().into())],
             AppError::UntrashableName(names) => vec![("names", names.clone().into())],
             AppError::ItemsNotDeleted(names) => vec![("names", names.clone().into())],
+            AppError::ItemsNotDeletedAccessDenied(names) => vec![("names", names.clone().into())],
             AppError::ItemsNotDeletedInUse { names, apps } => {
                 vec![
                     ("names", names.clone().into()),

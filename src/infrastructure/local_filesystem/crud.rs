@@ -17,8 +17,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT,
-    FileOperation, IFileOperation, IFileOperationProgressSink, IShellItem,
+    FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_RENAMEONCOLLISION,
+    FOF_SILENT, FileOperation, IFileOperation, IFileOperationProgressSink, IShellItem,
     SHCreateItemFromParsingName,
 };
 use windows::core::PCWSTR;
@@ -608,6 +608,8 @@ fn run_delete_into(
     // queue（`DeleteItem`）に成功したトップレベルパス（#1348）。実行時の失敗（`verdicts` の
     // `Failed`）と突き合わせて、取りこぼしの一因が「使用中」かどうかを判定する材料にする。
     let mut queued_paths: Vec<PathBuf> = Vec::new();
+    // 2 パス目（昇格の再試行）へ回した対象＝1 パス目でアクセス拒否だった項目（#1450）。
+    let mut elevation_targets: Vec<PathBuf> = Vec::new();
 
     // シェルへ渡すものが 1 件も無いなら `IFileOperation` は組み立てない。空のまま
     // `PerformOperations()` を呼ぶと `E_UNEXPECTED`(0x8000FFFF) になる（実測）。
@@ -631,13 +633,8 @@ fn run_delete_into(
             if !owner_hwnd.0.is_null() {
                 let _ = file_op.SetOwnerWindow(owner_hwnd);
             }
-            let base_flags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
-            let flags = match mode {
-                DeleteMode::Trash => base_flags | FOF_ALLOWUNDO,
-                DeleteMode::Permanent => base_flags,
-            };
             file_op
-                .SetOperationFlags(flags)
+                .SetOperationFlags(delete_flags(mode, true))
                 .map_err(|e| AppError::Io(e.into()))?;
 
             let cancel_ptr = cancellation_token.map(|t| t as *const _);
@@ -702,6 +699,33 @@ fn run_delete_into(
                     }
                 }
             };
+
+            // 2 パス目（#1450）。1 パス目は `FOF_NOERRORUI` のため、管理者だけが書ける場所の
+            // 項目はシェルが昇格を提案せず `COPYENGINE_E_ACCESS_DENIED_SRC` で黙って残る。
+            // その項目だけを `FOF_NOERRORUI` 無しで組み直し、シェルの昇格確認（UAC）に任せる。
+            // 使用中（共有違反）は対象にしない——#1348 の自動スキップと保持者の名指しを保つため。
+            let cancelled =
+                cancellation_token.is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed));
+            if shell_failure.is_none() && !cancelled {
+                elevation_targets = elevation_retry_targets(
+                    &queued_paths,
+                    &delete_verdicts.borrow(),
+                    crate::infrastructure::local_filesystem::query::exists,
+                );
+                if !elevation_targets.is_empty() {
+                    shell_failure = run_elevated_delete_retry(
+                        &elevation_targets,
+                        mode,
+                        owner_hwnd,
+                        progress_callback,
+                        cancellation_token,
+                        TransferCapture {
+                            captured: captured.clone(),
+                            verdicts: delete_verdicts.clone(),
+                        },
+                    );
+                }
+            }
         } else {
             unsafe {
                 if cookie != 0 {
@@ -772,30 +796,156 @@ fn run_delete_into(
         // Restart Manager へ照会できた分は保持者を名指しする（#1348）。取れなければ従来の
         // 一般的な文言（`ItemsNotDeleted`）へ落ちる。
         let holders = restart_manager::holders_for_failures(&delete_failures);
-        if holders.is_empty() {
-            return Err(AppError::ItemsNotDeleted(display_names(&survived)));
-        }
-        let apps = holders
-            .iter()
-            .map(|(path, holders)| {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
-                format!(
-                    "{name}: {}",
-                    crate::domain::file_system::format_lock_holders(holders)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Err(AppError::ItemsNotDeletedInUse {
-            names: display_names(&survived),
-            apps,
+        let apps = (!holders.is_empty()).then(|| {
+            holders
+                .iter()
+                .map(|(path, holders)| {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    format!(
+                        "{name}: {}",
+                        crate::domain::file_system::format_lock_holders(holders)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
         });
+        // 2 パス目の対象になった（＝アクセス拒否だった）項目が残っていれば、権限の問題だと言える。
+        let any_access_denied = survived.iter().any(|s| elevation_targets.contains(s));
+        return Err(residue_error(
+            display_names(&survived),
+            apps,
+            any_access_denied,
+        ));
     }
 
     Ok(())
+}
+
+/// 削除の `IFileOperation` フラグ。`no_error_ui` が 1 パス目（`FOF_NOERRORUI` あり）と
+/// 2 パス目（無し）の唯一の違い（#1450）。
+fn delete_flags(mode: DeleteMode, no_error_ui: bool) -> FILEOPERATION_FLAGS {
+    let mut flags = FOF_NOCONFIRMATION | FOF_SILENT;
+    if no_error_ui {
+        flags |= FOF_NOERRORUI;
+    }
+    match mode {
+        DeleteMode::Trash => flags | FOF_ALLOWUNDO,
+        DeleteMode::Permanent => flags,
+    }
+}
+
+/// 昇格の再試行（2 パス目）のフラグ。1 パス目から `FOF_NOERRORUI` だけを除く（#1450）。
+/// エラー UI が出れば、シェルは「管理者の権限が必要です」の確認と UAC を自分で扱う。
+fn elevated_retry_flags(mode: DeleteMode) -> FILEOPERATION_FLAGS {
+    delete_flags(mode, false)
+}
+
+/// 1 パス目で **アクセス拒否（`COPYENGINE_E_ACCESS_DENIED_SRC`）で残った**トップレベル項目（#1450）。
+///
+/// 自身または配下の Failed 顛末にそのコードがあり、かつ `present` が真（実際に残っている）もの。
+/// 共有違反など他の理由は含めない（#1348 の保持者名指しの経路に残す）。順序は `queued_paths` 順。
+fn elevation_retry_targets(
+    queued_paths: &[PathBuf],
+    verdicts: &[(PathBuf, PostItemVerdict, u32)],
+    present: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    queued_paths
+        .iter()
+        .filter(|top| {
+            verdicts.iter().any(|(path, verdict, code)| {
+                *verdict == PostItemVerdict::Failed
+                    && *code == win32_error_codes::COPYENGINE_E_ACCESS_DENIED_SRC
+                    && path.starts_with(top)
+            }) && present(top)
+        })
+        .cloned()
+        .collect()
+}
+
+/// 取りこぼしの報告を選ぶ（#1348 / #1450）。保持者が名指せれば `ItemsNotDeletedInUse`、
+/// 名指せずアクセス拒否があれば `ItemsNotDeletedAccessDenied`、どちらでもなければ `ItemsNotDeleted`。
+fn residue_error(names: String, apps: Option<String>, any_access_denied: bool) -> AppError {
+    match apps {
+        Some(apps) if !apps.is_empty() => AppError::ItemsNotDeletedInUse { names, apps },
+        _ if any_access_denied => AppError::ItemsNotDeletedAccessDenied(names),
+        _ => AppError::ItemsNotDeleted(names),
+    }
+}
+
+/// 2 パス目: `targets` だけを `FOF_NOERRORUI` 無しで削除し直す（#1450）。
+///
+/// 利用者がキャンセル / スキップしても `OperationCancelled` にはしない（1 パス目で消せた分が
+/// あるため）。残った項目は呼び出し側の取りこぼし報告へ流れる。
+/// キャンセル以外の `PerformOperations` の失敗だけを返す。
+fn run_elevated_delete_retry(
+    targets: &[PathBuf],
+    mode: DeleteMode,
+    owner_hwnd: HWND,
+    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    capture: crate::infrastructure::local_filesystem::progress_sink::TransferCapture,
+) -> Option<AppError> {
+    let file_op: IFileOperation =
+        match unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) } {
+            Ok(op) => op,
+            Err(e) => return Some(AppError::Io(e.into())),
+        };
+    let cookie = unsafe {
+        if !owner_hwnd.0.is_null() {
+            let _ = file_op.SetOwnerWindow(owner_hwnd);
+        }
+        if let Err(e) = file_op.SetOperationFlags(elevated_retry_flags(mode)) {
+            return Some(AppError::Io(e.into()));
+        }
+        let cancel_ptr = cancellation_token.map(|t| t as *const _);
+        let cb_ptr = progress_callback.map(|cb| {
+            let p: *const (dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) = cb;
+            std::mem::transmute(p)
+        });
+        let sink: IFileOperationProgressSink =
+            ProgressSink::with_capture(cancel_ptr, cb_ptr, Some(capture), None).into();
+        file_op.Advise(&sink).unwrap_or(0)
+    };
+
+    let mut queued = 0usize;
+    for path in targets {
+        let path_wide = to_wide(path.as_os_str());
+        let queued_ok = unsafe {
+            SHCreateItemFromParsingName::<
+                PCWSTR,
+                Option<&windows::Win32::System::Com::IBindCtx>,
+                IShellItem,
+            >(PCWSTR(path_wide.as_ptr()), None)
+            .ok()
+            .is_some_and(|item| file_op.DeleteItem(&item, None).is_ok())
+        };
+        if queued_ok {
+            queued += 1;
+        } else {
+            log::warn!("昇格の再試行対象を queue できない: {path:?}");
+        }
+    }
+
+    let failure = if queued > 0 {
+        unsafe {
+            match file_op.PerformOperations() {
+                Ok(()) => None,
+                Err(e) if win32_error_codes::is_cancelled(e.code().0 as u32) => None,
+                Err(e) => Some(AppError::Io(e.into())),
+            }
+        }
+    } else {
+        None
+    };
+    unsafe {
+        if cookie != 0 {
+            let _ = file_op.Unadvise(cookie);
+        }
+    }
+    failure
 }
 
 /// 積めなかった対象のうち、**まだ在るもの**だけを残す。
@@ -990,6 +1140,70 @@ pub fn remove_empty_dir(path: &Path) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elevation_retry_targets_only_access_denied_items() {
+        use crate::infrastructure::local_filesystem::win32_error_codes::COPYENGINE_E_SHARING_VIOLATION_SRC;
+        let a = PathBuf::from("C:\\d\\a");
+        let b = PathBuf::from("C:\\d\\b");
+        let c = PathBuf::from("C:\\d\\c");
+        let gone = PathBuf::from("C:\\d\\gone");
+        let ok = PathBuf::from("C:\\d\\ok");
+        let denied = win32_error_codes::COPYENGINE_E_ACCESS_DENIED_SRC;
+        let verdicts = vec![
+            (
+                a.clone(),
+                PostItemVerdict::Failed,
+                COPYENGINE_E_SHARING_VIOLATION_SRC,
+            ),
+            (b.join("child.txt"), PostItemVerdict::Failed, denied),
+            (c.clone(), PostItemVerdict::Transferred, 0),
+            (gone.clone(), PostItemVerdict::Failed, denied),
+            (ok.clone(), PostItemVerdict::Transferred, 0),
+        ];
+        let queued = vec![a, b.clone(), c, gone.clone(), ok];
+        let targets = elevation_retry_targets(&queued, &verdicts, |p| p != gone);
+        assert_eq!(
+            targets,
+            vec![b],
+            "共有違反・消えた項目・成功は含めず、配下だけの拒否は含める"
+        );
+    }
+
+    #[test]
+    fn elevated_retry_flags_drop_noerrorui_and_keep_mode() {
+        for mode in [DeleteMode::Trash, DeleteMode::Permanent] {
+            let f = elevated_retry_flags(mode).0;
+            assert_eq!(f & FOF_NOERRORUI.0, 0);
+            assert_ne!(f & FOF_NOCONFIRMATION.0, 0);
+            assert_ne!(f & FOF_SILENT.0, 0);
+            assert_eq!(f & FOF_ALLOWUNDO.0 != 0, mode == DeleteMode::Trash);
+            let first = delete_flags(mode, true).0;
+            assert_ne!(first & FOF_NOERRORUI.0, 0);
+            assert_eq!(
+                first & !FOF_NOERRORUI.0,
+                f,
+                "1 パス目との差は NOERRORUI だけ"
+            );
+        }
+    }
+
+    #[test]
+    fn access_denied_residue_reports_items_not_deleted_access_denied() {
+        let n = || "a".to_string();
+        assert!(matches!(
+            residue_error(n(), None, true),
+            AppError::ItemsNotDeletedAccessDenied(_)
+        ));
+        assert!(matches!(
+            residue_error(n(), Some("a: app".into()), true),
+            AppError::ItemsNotDeletedInUse { .. }
+        ));
+        assert!(matches!(
+            residue_error(n(), None, false),
+            AppError::ItemsNotDeleted(_)
+        ));
+    }
 
     // 合成パス（非存在）の照合キーは match_key のフォールバック（小文字化）になる。
     // 捕捉側も同じ match_key を通すため一致する（transfer::build_outcomes のテストと同方針）。
