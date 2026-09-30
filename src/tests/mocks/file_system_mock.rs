@@ -1317,6 +1317,7 @@ impl WritableFileSystem for MockFileSystem {
             self.rename_owners.lock().unwrap().push(owner);
             return RenameBatchOutcome {
                 renamed,
+                actual_paths: Default::default(),
                 error: Some(AppError::Unknown(message.into())),
             };
         }
