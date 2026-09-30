@@ -15,6 +15,7 @@ use crate::domain::file_system::{
 };
 use crate::infrastructure::connection_filesystem::{ConnectionFileSystem, ConnectionPool};
 use crate::infrastructure::sftp_filesystem::agent::DynAgentClient;
+use crate::infrastructure::sftp_filesystem::blocking::SftpRuntime;
 use crate::infrastructure::sftp_filesystem::host_key::{HostKeyStatus, KnownHostsStore};
 use crate::infrastructure::sftp_filesystem::provider::SftpProvider;
 use crate::infrastructure::sftp_filesystem::session::{self, ClientHandler};
@@ -565,14 +566,14 @@ fn start_server_with_authorized_key(
 }
 
 /// クライアント側（プロバイダー）のランタイム。
-fn client_runtime() -> Arc<Runtime> {
-    Arc::new(
+fn client_runtime() -> Arc<SftpRuntime> {
+    Arc::new(SftpRuntime::new(
         Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .unwrap(),
-    )
+    ))
 }
 
 fn profile(port: u16) -> ConnectionProfile {

@@ -27,6 +27,7 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{EmptyDirRemoval, FileItem, FileType, TimestampSupport};
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
 use crate::infrastructure::sftp_filesystem::blocking;
+use crate::infrastructure::sftp_filesystem::blocking::SftpRuntime;
 use crate::infrastructure::sftp_filesystem::host_key::{CapturedHostKey, KnownHostsStore};
 use crate::infrastructure::sftp_filesystem::session::{
     SftpSession, establish, map_sftp_error, probe_host_key,
@@ -43,7 +44,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
-use tokio::runtime::Runtime;
 
 /// SFTP の既定ポート。
 pub const SFTP_DEFAULT_PORT: u16 = 22;
@@ -51,7 +51,7 @@ pub const SFTP_DEFAULT_PORT: u16 = 22;
 /// [`ConnectionProvider`] の SFTP 実装。
 pub struct SftpProvider {
     /// 共有 tokio ランタイム（russh の async をこの上で `block_on` する）。
-    runtime: Arc<Runtime>,
+    runtime: Arc<SftpRuntime>,
     /// ホスト鍵の TOFU 検証に使う known_hosts ストア。
     known_hosts: Arc<KnownHostsStore>,
     /// russh クライアント設定（アルゴリズム等）。
@@ -60,7 +60,7 @@ pub struct SftpProvider {
 
 impl SftpProvider {
     /// 共有ランタイムと known_hosts ストアからプロバイダーを構築する。
-    pub fn new(runtime: Arc<Runtime>, known_hosts: Arc<KnownHostsStore>) -> Self {
+    pub(crate) fn new(runtime: Arc<SftpRuntime>, known_hosts: Arc<KnownHostsStore>) -> Self {
         // キープアライブで無応答サーバーを検知する。接続確立（TCP＋ハンドシェイク）は
         // `establish` の `tokio::time::timeout` で、SFTP リクエスト（列挙・stat・read 等）は
         // russh-sftp 既定の 10 秒リクエストタイムアウトで、それぞれ上限化される。一方、
