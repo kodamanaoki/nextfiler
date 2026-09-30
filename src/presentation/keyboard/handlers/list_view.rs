@@ -96,8 +96,9 @@ impl KeyHandler for ListViewKeyHandler {
             return true;
         }
 
-        // A-Z キーは WM_CHAR を生成させないために消費する
-        // （ListView の組み込みタイプアヘッドを抑制する）
+        // 未束縛の A-Z キーは消費するだけで何もしない（WM_CHAR も生まれない）。ネイティブ
+        // ListView 時代は組み込みタイプアヘッドの抑止だったが、#480 以降の一覧には先頭文字
+        // ジャンプ自体が無い（#2348）。ツリー側は素通しだが、届いた先で何も起きないのは同じ。
         if is_alpha {
             return true;
         }
@@ -315,7 +316,7 @@ mod tests {
                 false,
                 false,
                 Outcome::Swallow,
-                "未束縛の英字は消費のみ（ListView 組み込みタイプアヘッドの抑止）",
+                "未束縛の英字は消費のみ（一覧に先頭文字ジャンプは無い、#2348）",
             ),
             (
                 KEY_W,
