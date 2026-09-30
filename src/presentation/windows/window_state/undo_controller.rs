@@ -1081,6 +1081,122 @@ fn actual_index(info: &TransferUndoInfo) -> HashMap<&Path, &PathBuf> {
         .collect()
 }
 
+/// Undo / Redo の完了が履歴の記録をどう動かすか（#2358）。[`split_history_outcome`] の結果。
+enum HistoryOutcome {
+    /// 実体は動いていない。記録は元のスタックへそのまま戻す。
+    Unchanged,
+    /// 記録の全体が動いた（成功、または失敗でも全項目が済んでいた）。
+    Whole,
+    /// 一括リネームの一部だけが動いた。`done` は向こう側のスタックへ、`rest` は元のスタックへ。
+    Partial {
+        done: Box<HistoryEntry>,
+        rest: Box<HistoryEntry>,
+    },
+}
+
+/// Undo（`undo = true`）/ Redo の完了を、記録の動かし方へ分類する（#2358）。
+///
+/// 成功は記録の全体が動いた（`Whole`）。失敗のとき、`BatchRename` だけは実績
+/// （`TransferUndoInfo::items`）から**項目ごとの済み／未済**が分かる。前向きの一括リネームが
+/// 部分成功を実績の 1 バッチとして積む（`build_batch_rename_record`）のと対称に、実際に動いた
+/// 分だけを向こう側のスタックへ移し、残りを元のスタックへ残す。全体を元へ戻すと、戻せなかった
+/// 項目は次の Undo の投入前チェック（`targets_present`）で記録ごと破棄され二度と戻せず、戻った
+/// 項目はやり直せなくなる。
+///
+/// 済みの判定は `rebuild_undone_record` / `rebuild_redo_record` と同じ見方で、実績の旧パス側に
+/// Undo なら `new_path`（戻しは `new_path -> old_name`）、Redo なら `old_path` があるか。
+/// 0 件は `Unchanged`、全件は `Whole`（キャンセルが最後の項目の後に立った等。成功と同じ扱い）。
+///
+/// タグの変更は `tag_spans`（項目ごとの件数。entries と同順・合計が `tag_changes.len()`）が
+/// 整合するときだけ各項目の区間で振り分ける。整合しないと、区切りが無くてどの変更が戻った
+/// 項目のものか決められないので、`done` はタグ無し・`rest` へ全部を残す。全部を `rest` に残すと、
+/// `rest` を後で Undo したときに全タグが旧キーへ揃う。
+///
+/// `apply_completion`（スタック）と `follow_tags`（タグの適用）が同じ関数で判定する——片方だけだと
+/// スタックとタグがずれる（`history_tag_changes` と同じ理由）。
+fn split_history_outcome(
+    entry: &HistoryEntry,
+    undo: bool,
+    success: bool,
+    info: Option<&TransferUndoInfo>,
+) -> HistoryOutcome {
+    if success {
+        return HistoryOutcome::Whole;
+    }
+    let (OperationRecord::BatchRename { fs, undo: batch }, Some(info)) = (&entry.record, info)
+    else {
+        return HistoryOutcome::Unchanged;
+    };
+    let actual = actual_index(info);
+    let is_done: Vec<bool> = batch
+        .entries
+        .iter()
+        .map(|e| {
+            let from = if undo { &e.new_path } else { &e.old_path };
+            actual.contains_key(from.as_path())
+        })
+        .collect();
+    let done_count = is_done.iter().filter(|d| **d).count();
+    if done_count == 0 {
+        return HistoryOutcome::Unchanged;
+    }
+    if done_count == is_done.len() {
+        return HistoryOutcome::Whole;
+    }
+
+    let spans = entry.tag_spans.as_ref().filter(|s| {
+        s.len() == batch.entries.len() && s.iter().sum::<usize>() == entry.tag_changes.len()
+    });
+    let mut done_entries = Vec::new();
+    let mut rest_entries = Vec::new();
+    let mut done_changes = Vec::new();
+    let mut rest_changes = Vec::new();
+    let mut done_spans = Vec::new();
+    let mut rest_spans = Vec::new();
+    let mut offset = 0;
+    for (i, e) in batch.entries.iter().enumerate() {
+        let n = spans.map_or(0, |s| s[i]);
+        let range = &entry.tag_changes[offset..offset + n];
+        offset += n;
+        if is_done[i] {
+            done_entries.push(e.clone());
+            done_changes.extend_from_slice(range);
+            done_spans.push(n);
+        } else {
+            rest_entries.push(e.clone());
+            rest_changes.extend_from_slice(range);
+            rest_spans.push(n);
+        }
+    }
+    let (done_changes, done_spans, rest_changes, rest_spans) = if spans.is_some() {
+        (
+            done_changes,
+            Some(done_spans),
+            rest_changes,
+            Some(rest_spans),
+        )
+    } else {
+        if !entry.tag_changes.is_empty() {
+            log::warn!(
+                "一括リネームの Undo / Redo が部分成功したが、タグ変更の区切りが無いため全部を未完了側へ残す"
+            );
+        }
+        (Vec::new(), None, entry.tag_changes.clone(), None)
+    };
+    let part = |entries, tag_changes, tag_spans| HistoryEntry {
+        record: OperationRecord::BatchRename {
+            fs: fs.clone(),
+            undo: BatchRenameUndo { entries },
+        },
+        tag_changes,
+        tag_spans,
+    };
+    HistoryOutcome::Partial {
+        done: Box::new(part(done_entries, done_changes, done_spans)),
+        rest: Box::new(part(rest_entries, rest_changes, rest_spans)),
+    }
+}
+
 /// `path` の表示名。名前が取れなければ `fallback`（ルートなど）。
 fn name_of(path: &Path, fallback: String) -> String {
     path.file_name()
@@ -1802,38 +1918,52 @@ impl UndoState {
                     self.redo_stack.clear();
                 }
             }
+            // 一括リネームの部分失敗は、前向きが部分成功を実績の 1 バッチとして積む
+            // （`build_batch_rename_record`）のと対称に、実際に動いた分だけが向こうのスタックへ
+            // 移り、残りが元のスタックに残る（#2358）。判定は `follow_tags` と同じ
+            // `split_history_outcome`。
             JobHistoryContext::Undo(done) => {
-                if success {
+                let to_redo = |done: HistoryEntry| {
                     // 戻しが衝突回避で別名になったら、やり直しがその名前から始まるよう直す（#2353）。
                     // タグも実際に当てたもの（`follow_tags` と同じ関数）で積み直す。
                     let tag_changes = history_tag_changes(&done, true, undo_info.as_ref());
                     // 区切りは不変（再構築も着地の付け替えも項目数と変更の件数・順序を保つ）。
-                    let tag_spans = done.tag_spans.clone();
-                    self.redo_stack.push(HistoryEntry {
+                    HistoryEntry {
                         record: rebuild_undone_record(done.record, undo_info.as_ref()),
                         tag_changes,
-                        tag_spans,
-                    });
-                } else {
+                        tag_spans: done.tag_spans,
+                    }
+                };
+                match split_history_outcome(&done, true, success, undo_info.as_ref()) {
+                    HistoryOutcome::Whole => self.redo_stack.push(to_redo(done)),
                     // 逆操作が失敗したらレコードを undo スタックへ戻し、状態整合を保つ。
-                    self.undo_stack.push(done);
+                    HistoryOutcome::Unchanged => self.undo_stack.push(done),
+                    HistoryOutcome::Partial { done, rest } => {
+                        self.redo_stack.push(to_redo(*done));
+                        self.undo_stack.push(*rest);
+                    }
                 }
             }
             JobHistoryContext::Redo(done) => {
-                if success {
+                let to_undo = |done: HistoryEntry| {
                     // Delete の Redo（再削除）は新しいごみ箱位置（$R パス）を生むため、元レコードの
                     // 古い `trash_paths` をそのまま戻すと次の Undo が存在しないパスを復元しようとして
                     // 失敗する。再削除で捕捉した `undo_info` から `trash_paths` を更新する（#563）。
                     // リネームのやり直しが別名に着地したら、タグも実際に当てたもので積み直す（#2353）。
                     let tag_changes = history_tag_changes(&done, false, undo_info.as_ref());
-                    let tag_spans = done.tag_spans.clone();
-                    self.undo_stack.push(HistoryEntry {
-                        record: rebuild_redo_record(done.record, undo_info),
+                    HistoryEntry {
+                        record: rebuild_redo_record(done.record, undo_info.clone()),
                         tag_changes,
-                        tag_spans,
-                    });
-                } else {
-                    self.redo_stack.push(done);
+                        tag_spans: done.tag_spans,
+                    }
+                };
+                match split_history_outcome(&done, false, success, undo_info.as_ref()) {
+                    HistoryOutcome::Whole => self.undo_stack.push(to_undo(done)),
+                    HistoryOutcome::Unchanged => self.redo_stack.push(done),
+                    HistoryOutcome::Partial { done, rest } => {
+                        self.undo_stack.push(to_undo(*done));
+                        self.redo_stack.push(*rest);
+                    }
                 }
             }
         }
@@ -1965,7 +2095,8 @@ impl UndoController {
     ///   成否に関わらず実績のぶんだけ追うのは、部分失敗でも実際に動いたものは動いたから。
     /// - **Undo / Redo**: 積まれているレコードが持つ実績を、逆向き／同じ向きへ当て直す。
     ///   ここで導出をやり直さないのが要点（[`HistoryEntry`] のドキュメント参照）。失敗時は
-    ///   実体が動いていないので、ストアにも触らない。
+    ///   実体が動いていないので、ストアにも触らない（一括リネームの部分失敗だけは、動いた
+    ///   項目の分を当てる。[`split_history_outcome`]）。
     fn follow_tags(
         state: &mut WindowState,
         job_id: JobId,
@@ -1979,23 +2110,32 @@ impl UndoController {
         };
         // Undo / Redo は自分の実績を持っている。前向きの計画とは排他。リネームの着地が衝突回避で
         // 計画と違ったら、その分だけ実名へ直してから当てる（#2353）。
+        //
+        // 当てる範囲は `apply_completion` と同じ `split_history_outcome` で決める（片方だけだと
+        // スタックとタグがずれる。`history_tag_changes` と同じ理由）。一括リネームの部分失敗は、
+        // 実際に動いた項目の分だけ当てる（#2358）。
+        let applicable = |e: &HistoryEntry, reverse: bool| {
+            let changes = match split_history_outcome(e, reverse, success, undo_info) {
+                HistoryOutcome::Whole => history_tag_changes(e, reverse, undo_info),
+                HistoryOutcome::Partial { done, .. } => {
+                    history_tag_changes(&done, reverse, undo_info)
+                }
+                HistoryOutcome::Unchanged => Vec::new(),
+            };
+            (reverse, changes)
+        };
         let history = match state.ui.undo.pending.get(&job_id) {
-            Some(JobHistoryContext::Undo(e)) => {
-                Some((true, history_tag_changes(e, true, undo_info)))
-            }
-            Some(JobHistoryContext::Redo(e)) => {
-                Some((false, history_tag_changes(e, false, undo_info)))
-            }
+            Some(JobHistoryContext::Undo(e)) => Some(applicable(e, true)),
+            Some(JobHistoryContext::Redo(e)) => Some(applicable(e, false)),
             _ => None,
         };
         let (changes, spans, changed) = match history {
             Some((reverse, done)) => {
-                let changed = success
-                    && if reverse {
-                        tag_follow::revert_all(&store, &done)
-                    } else {
-                        tag_follow::apply_all(&store, &done)
-                    };
+                let changed = if reverse {
+                    tag_follow::revert_all(&store, &done)
+                } else {
+                    tag_follow::apply_all(&store, &done)
+                };
                 (Vec::new(), None, changed)
             }
             None => {
@@ -2971,6 +3111,257 @@ mod tests {
             rename_dest(&s.undo_stack.last().expect("Undo へ積まれる").record),
             (PathBuf::from("C:\\d\\b.txt"), "b.txt".to_string())
         );
+    }
+
+    /// 3 件の一括リネーム記録（`old{i}.txt <-> new{i}.txt`、i = 1..=3）。
+    fn batch3(tag_changes: Vec<TagKeyChange>, tag_spans: Option<Vec<usize>>) -> HistoryEntry {
+        HistoryEntry {
+            record: OperationRecord::BatchRename {
+                fs: local_fs(),
+                undo: pending_batch(local_fs(), 3).undo,
+            },
+            tag_changes,
+            tag_spans,
+        }
+    }
+
+    /// 戻し（`undo`）／やり直し（`!undo`）の実績。`done` は済んだ項目の 0 始まり番号、`back` は
+    /// 着地名の上書き（番号 -> 名前）。戻しは `new_path -> old`、やり直しは `old_path -> new`。
+    fn batch_progress(undo: bool, done: &[usize], back: &[(usize, &str)]) -> TransferUndoInfo {
+        let mut info = renamed_info(0, false);
+        info.items = done
+            .iter()
+            .map(|&i| {
+                let n = i + 1;
+                let (from, to) = if undo {
+                    (format!("new{n}.txt"), format!("old{n}.txt"))
+                } else {
+                    (format!("old{n}.txt"), format!("new{n}.txt"))
+                };
+                let to = back
+                    .iter()
+                    .find(|(j, _)| *j == i)
+                    .map_or(to, |(_, name)| (*name).to_string());
+                (
+                    PathBuf::from(format!("C:\\d\\{from}")),
+                    PathBuf::from(format!("C:\\d\\{to}")),
+                )
+            })
+            .collect();
+        info
+    }
+
+    /// 記録の `old_name` を並べる（どの項目が載っているかの見分け用）。
+    fn old_names(entry: &HistoryEntry) -> Vec<String> {
+        match &entry.record {
+            OperationRecord::BatchRename { undo, .. } => {
+                undo.entries.iter().map(|e| e.old_name.clone()).collect()
+            }
+            _ => panic!("BatchRename が返るべき"),
+        }
+    }
+
+    fn tag_moved(i: u32) -> TagKeyChange {
+        TagKeyChange::Moved {
+            from: format!("k{i}"),
+            to: format!("n{i}"),
+            tags: Vec::new(),
+        }
+    }
+
+    fn complete_history(
+        s: &mut UndoState,
+        ctx: JobHistoryContext,
+        success: bool,
+        info: Option<TransferUndoInfo>,
+    ) {
+        let id = JobId::from_raw(77);
+        s.pending.insert(id, ctx);
+        assert!(s.apply_completion(id, success, info, Vec::new()));
+    }
+
+    /// #2358: 一括リネームの Undo が部分失敗したら、戻せた項目（0・2 番）だけが Redo へ、戻せな
+    /// かった項目（1 番）は Undo に残る。全体を Undo へ戻すと、戻せなかった項目が次の Undo の
+    /// 投入前チェックで記録ごと破棄され二度と戻せず、戻った項目は Redo できない。
+    #[test]
+    fn batch_rename_undo_partial_failure_moves_done_to_redo_and_rest_to_undo() {
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Undo(batch3(Vec::new(), None)),
+            false,
+            Some(batch_progress(true, &[0, 2], &[])),
+        );
+        assert_eq!(s.undo_stack.len(), 1);
+        assert_eq!(s.redo_stack.len(), 1);
+        assert_eq!(old_names(&s.undo_stack[0]), vec!["old2.txt"]);
+        assert_eq!(old_names(&s.redo_stack[0]), vec!["old1.txt", "old3.txt"]);
+    }
+
+    /// #2358: Redo 側も対称。やり直せた項目だけが Undo へ、残りは Redo に残る。
+    #[test]
+    fn batch_rename_redo_partial_failure_moves_done_to_undo_and_rest_to_redo() {
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(batch3(Vec::new(), None)),
+            false,
+            Some(batch_progress(false, &[1], &[])),
+        );
+        assert_eq!(old_names(&s.undo_stack[0]), vec!["old2.txt"]);
+        assert_eq!(old_names(&s.redo_stack[0]), vec!["old1.txt", "old3.txt"]);
+    }
+
+    /// #2358: Redo へ積む済みの部分は、戻しの実績（`a (2).txt` 等）で作り直す（#2353 と同じ）。
+    #[test]
+    fn batch_rename_partial_undo_rebuilds_done_part_with_actual_destination() {
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Undo(batch3(Vec::new(), None)),
+            false,
+            Some(batch_progress(true, &[0], &[(0, "old1 (2).txt")])),
+        );
+        let OperationRecord::BatchRename { undo, .. } = &s.redo_stack[0].record else {
+            panic!("BatchRename が返るべき");
+        };
+        assert_eq!(undo.entries.len(), 1);
+        assert_eq!(undo.entries[0].old_name, "old1 (2).txt");
+        assert_eq!(
+            undo.entries[0].old_path,
+            PathBuf::from("C:\\d\\old1 (2).txt")
+        );
+        // 戻せなかった側は記録のまま。
+        assert_eq!(old_names(&s.undo_stack[0]), vec!["old2.txt", "old3.txt"]);
+    }
+
+    /// #2358: 区切りが整合していれば、タグ変更は各項目の区間のまま done / rest へ振り分ける。
+    #[test]
+    fn batch_rename_partial_undo_splits_tag_changes_by_spans() {
+        let entry = batch3(
+            vec![tag_moved(1), tag_moved(2), tag_moved(3)],
+            Some(vec![1, 0, 2]),
+        );
+        let info = batch_progress(true, &[0, 2], &[]);
+        let HistoryOutcome::Partial { done, rest } =
+            split_history_outcome(&entry, true, false, Some(&info))
+        else {
+            panic!("Partial が返るべき");
+        };
+        assert_eq!(
+            done.tag_changes,
+            vec![tag_moved(1), tag_moved(2), tag_moved(3)]
+        );
+        assert_eq!(done.tag_spans, Some(vec![1, 2]));
+        assert!(rest.tag_changes.is_empty());
+        assert_eq!(rest.tag_spans, Some(vec![0]));
+
+        // 済んだのが 1 番だけなら、その項目の区間（0 件）だけが done、残りは rest。
+        let info = batch_progress(true, &[1], &[]);
+        let HistoryOutcome::Partial { done, rest } =
+            split_history_outcome(&entry, true, false, Some(&info))
+        else {
+            panic!("Partial が返るべき");
+        };
+        assert!(done.tag_changes.is_empty());
+        assert_eq!(done.tag_spans, Some(vec![0]));
+        assert_eq!(
+            rest.tag_changes,
+            vec![tag_moved(1), tag_moved(2), tag_moved(3)]
+        );
+        assert_eq!(rest.tag_spans, Some(vec![1, 2]));
+    }
+
+    /// #2358: 区切りが無い（または合計が合わない）と、どの変更が戻った項目のものか決められない。
+    /// done はタグ無し、全部を rest に残す。
+    #[test]
+    fn partial_split_without_spans_keeps_all_tags_on_rest() {
+        let info = batch_progress(true, &[0], &[]);
+        for spans in [None, Some(vec![1, 1, 1])] {
+            let entry = batch3(vec![tag_moved(1), tag_moved(2)], spans);
+            let HistoryOutcome::Partial { done, rest } =
+                split_history_outcome(&entry, true, false, Some(&info))
+            else {
+                panic!("Partial が返るべき");
+            };
+            assert!(done.tag_changes.is_empty());
+            assert_eq!(done.tag_spans, None);
+            assert_eq!(rest.tag_changes, vec![tag_moved(1), tag_moved(2)]);
+            assert_eq!(rest.tag_spans, None);
+        }
+    }
+
+    /// #2358: 失敗通知でも全項目が済んでいれば成功と同じ扱い（Undo・Redo とも元に残さない）。
+    #[test]
+    fn batch_rename_failed_undo_with_all_items_done_is_treated_as_success() {
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Undo(batch3(Vec::new(), None)),
+            false,
+            Some(batch_progress(true, &[0, 1, 2], &[])),
+        );
+        assert!(s.undo_stack.is_empty());
+        assert_eq!(s.redo_stack.len(), 1);
+
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(batch3(Vec::new(), None)),
+            false,
+            Some(batch_progress(false, &[0, 1, 2], &[])),
+        );
+        assert!(s.redo_stack.is_empty());
+        assert_eq!(s.undo_stack.len(), 1);
+    }
+
+    /// #2358: 1 件も済んでいない失敗（実績なし・空の実績）は従来どおり元のスタックへ戻す。
+    #[test]
+    fn batch_rename_failed_undo_with_nothing_done_keeps_record() {
+        for info in [None, Some(batch_progress(true, &[], &[]))] {
+            let mut s = UndoState::default();
+            complete_history(
+                &mut s,
+                JobHistoryContext::Undo(batch3(Vec::new(), None)),
+                false,
+                info,
+            );
+            assert!(s.redo_stack.is_empty());
+            assert_eq!(old_names(&s.undo_stack[0]).len(), 3);
+        }
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(batch3(Vec::new(), None)),
+            false,
+            None,
+        );
+        assert!(s.undo_stack.is_empty());
+        assert_eq!(old_names(&s.redo_stack[0]).len(), 3);
+    }
+
+    /// #2358: `BatchRename` 以外の失敗は、実績があっても従来どおり元のスタックへ戻す。
+    #[test]
+    fn non_batch_rename_failure_keeps_record_even_with_actual() {
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Undo(history(rename_record())),
+            false,
+            Some(rename_info("C:\\d\\b.txt", "C:\\d\\a.txt")),
+        );
+        assert!(s.redo_stack.is_empty());
+        assert_eq!(s.undo_stack.len(), 1);
+
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(history(opaque())),
+            false,
+            Some(renamed_info(1, false)),
+        );
+        assert!(s.undo_stack.is_empty());
+        assert_eq!(s.redo_stack.len(), 1);
     }
 
     #[test]
