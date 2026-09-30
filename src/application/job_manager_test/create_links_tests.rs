@@ -455,10 +455,10 @@ fn a_replacement_never_goes_through_the_elevating_rename() {
     for fail_create in [false, true] {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
         if fail_create {
-            fs.errors.lock().unwrap().insert(
-                PathBuf::from("C:\\src\\a.txt"),
-                "access denied".to_string(),
-            );
+            fs.errors
+                .lock()
+                .unwrap()
+                .insert(PathBuf::from("C:\\src\\a.txt"), "access denied".to_string());
         }
         let items = sources(&fs, &[("C:\\src\\a.txt", "a.txt")]);
 
@@ -646,8 +646,14 @@ fn an_overwrite_of_a_nonempty_directory_fails_without_deleting_it() {
     assert_eq!(
         renames,
         vec![
-            &CallLog::RenameWithoutElevation(PathBuf::from("C:\\dst\\dir"), "dir.replaced".to_string()),
-            &CallLog::RenameWithoutElevation(PathBuf::from("C:\\dst\\dir.replaced"), "dir".to_string()),
+            &CallLog::RenameWithoutElevation(
+                PathBuf::from("C:\\dst\\dir"),
+                "dir.replaced".to_string()
+            ),
+            &CallLog::RenameWithoutElevation(
+                PathBuf::from("C:\\dst\\dir.replaced"),
+                "dir".to_string()
+            ),
         ],
         "退避してから元の名前へ戻すこと: {calls:?}"
     );

@@ -1309,10 +1309,13 @@ impl WritableFileSystem for MockFileSystem {
     }
 
     fn rename_without_elevation(&self, path: &Path, new_name: &str) -> Result<(), AppError> {
-        self.calls.lock().unwrap().push(CallLog::RenameWithoutElevation(
-            path.to_path_buf(),
-            new_name.to_string(),
-        ));
+        self.calls
+            .lock()
+            .unwrap()
+            .push(CallLog::RenameWithoutElevation(
+                path.to_path_buf(),
+                new_name.to_string(),
+            ));
 
         if let Some(err) = self.errors.lock().unwrap().get(path) {
             return Err(AppError::Unknown(err.clone().into()));
