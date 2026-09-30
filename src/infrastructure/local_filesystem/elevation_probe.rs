@@ -462,6 +462,18 @@ fn drive<T: Send + 'static>(
                     if let Some(t) = press_continue(h) {
                         pressed.lock().unwrap().push(t);
                         handled.push(h.0 as isize);
+                    } else {
+                        // 押さなかった窓（進捗・想定外の確認）も 1 度だけ記録する——止まったときに
+                        // 何が出ていたかを後から読めるように。
+                        let (class, title) = text_of(h);
+                        let line = format!(
+                            "(押さず) class={class:?} title={title:?} {:?}",
+                            children_of(h)
+                        );
+                        let mut p = pressed.lock().unwrap();
+                        if !p.contains(&line) {
+                            p.push(line);
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -490,7 +502,8 @@ fn drive<T: Send + 'static>(
     while !worker.is_finished() {
         assert!(
             started.elapsed() < Duration::from_secs(180),
-            "{label}: 180 秒で終わらない"
+            "{label}: 180 秒で終わらない。観測した窓: {:#?}",
+            pressed.lock().unwrap()
         );
         std::thread::sleep(Duration::from_millis(50));
     }
