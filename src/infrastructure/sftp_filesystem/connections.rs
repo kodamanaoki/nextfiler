@@ -18,13 +18,14 @@ use crate::domain::credential::{Credential, CredentialKind};
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileSystem;
 use crate::infrastructure::connection_filesystem::{ConnectionFileSystem, ConnectionPool};
+use crate::infrastructure::sftp_filesystem::blocking::SftpRuntime;
 use crate::infrastructure::sftp_filesystem::host_key::{CapturedHostKey, KnownHostsStore};
 use crate::infrastructure::sftp_filesystem::provider::SftpProvider;
 use crate::infrastructure::sftp_filesystem::repository::{SFTP_SCHEME, SftpConnectionRepository};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::Builder;
 
 /// 接続確立・プローブのタイムアウト。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -33,7 +34,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct SftpConnections {
     /// russh の async を駆動する専用 multi-thread ランタイム（アプリ共有の tokio とは独立）。
     /// **遅延生成**する（sftp:// を一度も使わないユーザーではワーカースレッドを立てない）。
-    runtime: OnceLock<Arc<Runtime>>,
+    runtime: OnceLock<Arc<SftpRuntime>>,
     /// ホスト鍵 TOFU 用 known_hosts ストア（接続と TOFU プローブで共有）。
     known_hosts: Arc<KnownHostsStore>,
     /// プロファイル（JSON）／資格情報（DPAPI）の永続化。
@@ -117,16 +118,16 @@ impl SftpConnections {
     }
 
     /// 専用ランタイムを遅延生成して返す（初回のみ multi-thread ランタイムを立てる）。
-    fn runtime(&self) -> Arc<Runtime> {
+    fn runtime(&self) -> Arc<SftpRuntime> {
         self.runtime
             .get_or_init(|| {
-                Arc::new(
+                Arc::new(SftpRuntime::new(
                     Builder::new_multi_thread()
                         .worker_threads(1)
                         .enable_all()
                         .build()
                         .expect("failed to create SFTP runtime"),
-                )
+                ))
             })
             .clone()
     }
@@ -507,5 +508,21 @@ mod tests {
             Arc::ptr_eq(&fs, &resolved),
             "resolve should return the cached FS registered above"
         );
+    }
+
+    /// 終了時の経路の再現（#2350）: 共有サービスごとホルダーが `#[tokio::main]` の内側で落ち、
+    /// 接続キャッシュの provider が持つ所有ランタイムの最後の参照がそこで drop される。
+    /// 素の `Runtime` なら終了待ちがパニックする（実機では FFI 越しに 0xC0000409 で abort）。
+    #[tokio::test]
+    async fn dropping_holder_with_cached_fs_inside_async_context_does_not_panic() {
+        let (_d, h) = temp_holder();
+        // 遅延接続なので繋ぎに行かない。provider の生成でランタイムが立つ。
+        h.register(TEST_HOST, 22, "u", test_credential(), false)
+            .unwrap();
+        assert!(
+            h.runtime.get().is_some(),
+            "register should create the runtime"
+        );
+        drop(h);
     }
 }

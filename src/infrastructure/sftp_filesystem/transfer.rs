@@ -17,26 +17,30 @@
 
 use crate::domain::connection_provider::SessionLease;
 use crate::infrastructure::sftp_filesystem::blocking;
+use crate::infrastructure::sftp_filesystem::blocking::SftpRuntime;
 use crate::infrastructure::sftp_filesystem::session::SftpSession;
 use russh_sftp::client::fs::File;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::runtime::Runtime;
 
 /// SFTP ファイルのダウンロード用リーダー。
 ///
 /// フィールド順に注意: `file` を `lease` より先に宣言し、drop 時に**ファイルを先に閉じてから**
 /// セッションをプールへ返す（[`File`] の `Drop` は `close_nowait` でサーバー側ハンドルを解放する）。
 pub(crate) struct SftpReader {
-    runtime: Arc<Runtime>,
+    runtime: Arc<SftpRuntime>,
     file: File,
     lease: SessionLease<SftpSession>,
 }
 
 impl SftpReader {
-    pub(crate) fn new(runtime: Arc<Runtime>, file: File, lease: SessionLease<SftpSession>) -> Self {
+    pub(crate) fn new(
+        runtime: Arc<SftpRuntime>,
+        file: File,
+        lease: SessionLease<SftpSession>,
+    ) -> Self {
         Self {
             runtime,
             file,
@@ -77,7 +81,7 @@ impl Read for SftpReader {
 /// 応答（ack）を待ってサーバー側エラーを検出する**ことにある。共通層のクロス FS ループは転送後に
 /// 必ず `flush` を呼んでエラーを伝播する。
 pub(crate) struct SftpWriter {
-    runtime: Arc<Runtime>,
+    runtime: Arc<SftpRuntime>,
     file: File,
     lease: SessionLease<SftpSession>,
     /// これまでに書き込んだ累積バイト数（進捗コールバック用）。
@@ -90,7 +94,7 @@ pub(crate) struct SftpWriter {
 
 impl SftpWriter {
     pub(crate) fn new(
-        runtime: Arc<Runtime>,
+        runtime: Arc<SftpRuntime>,
         file: File,
         lease: SessionLease<SftpSession>,
         progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,

@@ -21,12 +21,13 @@ use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::credential::{Credential, CredentialKind};
 use crate::domain::file_system::{FileSystem, WritableFileSystem, collect_directory};
 use crate::infrastructure::connection_filesystem::{ConnectionFileSystem, ConnectionPool};
+use crate::infrastructure::sftp_filesystem::blocking::SftpRuntime;
 use crate::infrastructure::sftp_filesystem::host_key::{HostKeyStatus, KnownHostsStore};
 use crate::infrastructure::sftp_filesystem::provider::SftpProvider;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::Builder;
 
 const HOST: &str = "127.0.0.1";
 const PORT: u16 = 2222;
@@ -34,14 +35,14 @@ const USER: &str = "tester";
 const PASSWORD: &str = "testpass";
 const EXPECTED_FINGERPRINT: &str = "SHA256:B6eKOpVEwIUVg4f+3+vzw/FIpm5AKcuJs3GBmgJzx1I";
 
-fn client_runtime() -> Arc<Runtime> {
-    Arc::new(
+fn client_runtime() -> Arc<SftpRuntime> {
+    Arc::new(SftpRuntime::new(
         Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .unwrap(),
-    )
+    ))
 }
 
 fn profile() -> ConnectionProfile {
