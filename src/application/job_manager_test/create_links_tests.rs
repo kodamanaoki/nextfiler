@@ -742,3 +742,93 @@ fn an_overwrite_on_the_real_local_fs_replaces_the_file_with_a_hard_link() {
         "宛先には置き換えた 1 件だけ"
     );
 }
+
+/// 拒否 ACE を外してから tempdir を消させる。付けたままだと器を消せず後始末が残る。
+struct DenyAceGuard {
+    dir: PathBuf,
+    sid: &'static str,
+}
+
+impl Drop for DenyAceGuard {
+    fn drop(&mut self) {
+        let remove = |p: &std::path::Path| {
+            let _ = std::process::Command::new("icacls")
+                .args([
+                    &*p.to_string_lossy(),
+                    "/remove:d",
+                    &format!("*{}", self.sid),
+                ])
+                .output();
+        };
+        remove(&self.dir);
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for e in entries.flatten() {
+                remove(&e.path());
+            }
+        }
+    }
+}
+
+/// 巻き戻しの戻し先が埋まっていても、既存が**黙って**別名になったままにしない（#2359）。
+///
+/// 実測した経路をそのまま組む: ジャンクションで既存ファイル `j` を「上書き」→ 退避
+/// （`j.replaced`）→ 器 `j` を作るが reparse point を書けない（子フォルダーへの書き込みを
+/// 拒否）→ 器も消せない（子の DELETE と親の FILE_DELETE_CHILD を拒否）→ 巻き戻しの改名先
+/// `j` が器で埋まっており、シェルは `FOF_RENAMEONCOLLISION` で `j (2)` へ改名して**成功を
+/// 返す**。以前は完了通知が「アクセスが拒否されました」だけで、既存の名前が変わったことは
+/// どこにも出なかった。
+#[test]
+fn a_junction_residue_does_not_silently_rename_the_existing() {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    let sid = crate::tests::recycle_bin::current_user_sid().expect("ユーザー SID");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let src_dir = dir.path().join("src");
+    let dst_dir = dir.path().join("dst");
+    std::fs::create_dir_all(src_dir.join("j")).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::write(dst_dir.join("j"), b"existing").unwrap();
+
+    let _guard = DenyAceGuard {
+        dir: dst_dir.clone(),
+        sid,
+    };
+    let icacls = |spec: String| {
+        let out = std::process::Command::new("icacls")
+            .args([&*dst_dir.to_string_lossy(), "/deny", &spec])
+            .output()
+            .expect("icacls の起動に失敗");
+        assert!(out.status.success(), "icacls {spec} が失敗した");
+    };
+    // 以後に作る子フォルダー（＝器）へだけ効く拒否。既存 `j` はファイルなので (CI) の外。
+    icacls(format!("*{sid}:(CI)(IO)(WA,WEA,WD,DE)"));
+    icacls(format!("*{sid}:(DC)"));
+
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let items = TransferSource::all_from(vec![src_dir.join("j")], vec!["j".to_string()], &fs);
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    mgr.request_create_links(
+        items,
+        dst_dir.clone(),
+        fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let completions = notifier.completions.lock().unwrap();
+    let message = match completions.last() {
+        Some((op, Err(message))) if *op == file_op::CREATE_LINKS => message.clone(),
+        other => panic!("置き換えは失敗で終わること: {other:?}"),
+    };
+    assert!(
+        message.starts_with("Could not put j back; it was kept as j (2)"),
+        "既存が別名で残ったことを知らせること: {message}"
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.join("j (2)")).unwrap(),
+        b"existing",
+        "既存の中身は失われていないこと"
+    );
+}
