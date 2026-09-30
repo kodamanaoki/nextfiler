@@ -233,6 +233,14 @@ pub enum AppError {
     #[error("Some items were not deleted (administrator permission required): {0}")]
     ItemsNotDeletedAccessDenied(String),
 
+    /// シェルを通らない書き込み（`docs/dev/specs/operations/elevation.md` §6）で、ローカルの場所が
+    /// アクセス拒否になった（#2343）。中身は対象パスの表示文字列。NextFiler は昇格できない。
+    /// 原因は昇格の不足とは限らない（管理者にも拒否を与える ACL もある）ので、文言は断定しない。
+    /// ネットワークの場所では使わない（昇格しても直らない）。読み取りの拒否には使わない——
+    /// 書き込み箇所でだけ infrastructure の `local_filesystem::write_denied` が作る。
+    #[error("Write access denied: {0}")]
+    WriteAccessDenied(String),
+
     /// [`AppError::ItemsNotDeleted`] と同じ「消えなかった」欠陥のうち、Restart Manager が
     /// **誰が掴んでいるかを名指しできた**場合（#1348）。`names` は消えなかった項目名
     /// （[`summarize_names`]）、`apps` は「ファイル名: 保持者一覧」を項目ごとに改行で
@@ -728,6 +736,7 @@ impl AppError {
             AppError::UntrashableName(_) => "error-untrashable-name",
             AppError::ItemsNotDeleted(_) => "error-items-not-deleted",
             AppError::ItemsNotDeletedAccessDenied(_) => "error-items-not-deleted-access-denied",
+            AppError::WriteAccessDenied(_) => "error-write-access-denied",
             AppError::ItemsNotDeletedInUse { .. } => "error-items-not-deleted-in-use",
             AppError::FileInUse { .. } => "error-file-in-use",
             AppError::ItemsNotTransferred(_) => "error-items-not-transferred",
@@ -822,6 +831,7 @@ impl AppError {
             AppError::UntrashableName(names) => vec![("names", names.clone().into())],
             AppError::ItemsNotDeleted(names) => vec![("names", names.clone().into())],
             AppError::ItemsNotDeletedAccessDenied(names) => vec![("names", names.clone().into())],
+            AppError::WriteAccessDenied(path) => vec![("path", path.clone().into())],
             AppError::ItemsNotDeletedInUse { names, apps } => {
                 vec![
                     ("names", names.clone().into()),

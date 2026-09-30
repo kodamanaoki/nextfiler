@@ -9,6 +9,7 @@ use crate::infrastructure::local_filesystem::total_bytes;
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use crate::infrastructure::local_filesystem::win32_error_codes::PostItemVerdict;
+use crate::infrastructure::local_filesystem::write_denied::is_access_denied;
 use crate::infrastructure::process_launch::to_wide;
 use crate::infrastructure::restart_manager;
 use crate::infrastructure::win32_path;
@@ -1802,18 +1803,6 @@ fn finish_duplicate_rename(temp: &Path, dest: &Path, owner_hwnd: HWND) -> Result
         },
         other => other,
     }
-}
-
-/// `AppError::Io` がアクセス拒否（Win32 の 5、または HRESULT 化した `0x80070005`）か。
-fn is_access_denied(e: &AppError) -> bool {
-    const ERROR_ACCESS_DENIED: u32 = 5;
-    const E_ACCESSDENIED: u32 = 0x8007_0005;
-    matches!(
-        e,
-        AppError::Io(io) if io
-            .raw_os_error()
-            .is_some_and(|c| c as u32 == ERROR_ACCESS_DENIED || c as u32 == E_ACCESSDENIED)
-    )
 }
 
 /// シェルでやり直す改名のフラグ（[`finish_duplicate_rename`]）。

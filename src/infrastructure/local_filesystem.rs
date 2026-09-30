@@ -39,6 +39,7 @@ pub mod transfer;
 mod transfer_outcome_probe;
 pub mod validation;
 pub mod win32_error_codes;
+pub mod write_denied;
 
 /// エラー表示用に、パスの並びを名前の並びへ落とす（#1706 / #1720）。
 ///

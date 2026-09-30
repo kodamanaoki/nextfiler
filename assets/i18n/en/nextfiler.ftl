@@ -1065,6 +1065,11 @@ error-items-not-deleted = These items were not deleted: {$names}
 # #1348), so state the fact (access was denied) apart from the remedy for admin-only locations.
 error-items-not-deleted-access-denied = These items were not deleted: {$names}
     Access was denied. In locations that require administrator permission, choose Continue in the Windows prompt to delete them.
+# A write that bypasses the shell (so it cannot be elevated) was denied access in a local location
+# (#2343). The cause is not necessarily missing elevation (an ACL can deny administrators too), so
+# state the fact apart from the remedy for admin-only locations.
+error-write-access-denied = Could not write to {$path} (access was denied).
+    In locations that require administrator permission, NextFiler cannot run this operation elevated. Use File Explorer instead.
 # Items that were not deleted, naming the apps Restart Manager found holding them open (#1348).
 # Restart Manager reports who has the file open, not necessarily the reason it could not be
 # deleted (access denied can also be an ACL issue), so the wording does not assert the cause.
