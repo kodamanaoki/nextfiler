@@ -151,8 +151,9 @@ impl WritableFileSystem for PartialFailureFs {
         &self,
         parent_path: &std::path::Path,
         base_name: &str,
+        owner: Option<isize>,
     ) -> Result<PathBuf, AppError> {
-        self.inner.create_file(parent_path, base_name)
+        self.inner.create_file(parent_path, base_name, owner)
     }
     fn rename(
         &self,

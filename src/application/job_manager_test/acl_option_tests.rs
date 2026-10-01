@@ -82,8 +82,13 @@ impl WritableFileSystem for RecordingAclFs {
     ) -> Result<PathBuf, AppError> {
         self.base.create_dir(parent_path, name, owner)
     }
-    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
-        self.base.create_file(parent_path, base_name)
+    fn create_file(
+        &self,
+        parent_path: &Path,
+        base_name: &str,
+        owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        self.base.create_file(parent_path, base_name, owner)
     }
     fn rename(&self, target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
         self.base.rename(target, new_name, owner)

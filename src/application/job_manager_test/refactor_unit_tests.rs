@@ -119,6 +119,22 @@ fn test_create_dir_job_calls_fs() {
     );
 }
 
+/// #2344: ジョブが持つ親ウィンドウを、そのまま FS の `create_file` へ渡す。
+/// 渡さないと、ローカル FS がシェルの確認・昇格の UI を出すときの親を失う。
+#[test]
+fn create_file_job_passes_owner() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let job = CreateFileJob {
+        parent_path: PathBuf::from("C:\test"),
+        base_name: "New File".to_string(),
+        fs: fs.clone(),
+        hwnd: Some(0x1234),
+    };
+
+    assert!(run_job(&job).is_ok());
+    assert_eq!(*fs.create_file_owners.lock().unwrap(), vec![Some(0x1234)]);
+}
+
 #[test]
 fn test_create_file_job_resolves_unique_name() {
     // #1079: 一意名の解決はジョブ（ワーカースレッド）の責務。既存の "New File" を避けて
@@ -129,6 +145,7 @@ fn test_create_file_job_resolves_unique_name() {
         parent_path: PathBuf::from("C:\\test"),
         base_name: "New File".to_string(),
         fs: fs.clone(),
+        hwnd: None,
     };
 
     assert_eq!(
@@ -155,6 +172,7 @@ fn test_create_file_job_reports_created_path() {
         parent_path: PathBuf::from("C:\\test"),
         base_name: "New File".to_string(),
         fs,
+        hwnd: None,
     };
 
     let (result, undo) = run_job_capturing_undo(&job);
@@ -178,6 +196,7 @@ fn test_create_file_job_reports_nothing_on_failure() {
         parent_path: PathBuf::from("C:\\test"),
         base_name: "New File".to_string(),
         fs,
+        hwnd: None,
     };
 
     let (result, undo) = run_job_capturing_undo(&job);

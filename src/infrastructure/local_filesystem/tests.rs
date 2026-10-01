@@ -233,7 +233,7 @@ fn test_create_file() {
     let fs = LocalFileSystem::new();
 
     let new_file_path = fs
-        .create_file(temp_path, "new_file.txt")
+        .create_file(temp_path, "new_file.txt", None)
         .expect("Failed to create file");
 
     assert!(new_file_path.exists());
@@ -2978,7 +2978,7 @@ fn test_create_returns_normalized_path() {
     assert!(new_dir.is_dir());
 
     let created_file = fs
-        .create_file(&to_drive_relative(&root), "n.txt")
+        .create_file(&to_drive_relative(&root), "n.txt", None)
         .expect("Failed to create file");
     assert_eq!(created_file, root.join("n.txt"));
     assert!(created_file.is_file());

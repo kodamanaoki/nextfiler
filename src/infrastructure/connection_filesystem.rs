@@ -176,7 +176,12 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         self.pool.provider().supports_native_transfer()
     }
 
-    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
+    fn create_file(
+        &self,
+        parent_path: &Path,
+        base_name: &str,
+        _owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
         self.pool
             .with_session_write(|s| self.pool.provider().create_file(s, parent_path, base_name))
     }
@@ -619,7 +624,7 @@ mod tests {
         fs.create_dir(Path::new("/"), "newdir", None).unwrap();
         assert!(fs.exists(Path::new("/newdir")));
 
-        let created = fs.create_file(Path::new("/newdir"), "f.txt").unwrap();
+        let created = fs.create_file(Path::new("/newdir"), "f.txt", None).unwrap();
         assert_eq!(created, PathBuf::from("/newdir/f.txt"));
         assert!(fs.exists(Path::new("/newdir/f.txt")));
     }

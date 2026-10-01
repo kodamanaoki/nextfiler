@@ -1657,7 +1657,12 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         self.provider.resolve_existing(self, dir, name)
     }
 
-    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
+    fn create_file(
+        &self,
+        parent_path: &Path,
+        base_name: &str,
+        _owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
         block_on_async(async {
             let token = self.get_token()?;
             let http = self.http(&token);

@@ -516,7 +516,12 @@ impl WritableFileSystem for WebDavFileSystem {
         true
     }
 
-    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
+    fn create_file(
+        &self,
+        parent_path: &Path,
+        base_name: &str,
+        _owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
         let full = join_server_path(&to_server_path(parent_path), base_name);
         block_on_async(self.client.put_empty(&full))??;
         Ok(PathBuf::from(full))

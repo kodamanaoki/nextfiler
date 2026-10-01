@@ -2575,7 +2575,7 @@ impl UndoController {
                     jm.request_create_dir(parent.clone(), name.clone(), fs.clone(), hwnd)
                 }
                 CreateKind::File { parent } => {
-                    jm.request_create_file(parent.clone(), name.clone(), fs.clone())
+                    jm.request_create_file(parent.clone(), name.clone(), fs.clone(), hwnd)
                 }
                 // テンプレート（#884）は中身ごと再生成する。`request_create_file` に流すと
                 // 内容が失われて 0 バイトになる。

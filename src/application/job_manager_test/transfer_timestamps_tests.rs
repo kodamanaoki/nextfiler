@@ -40,7 +40,7 @@ fn modified_of(fs: &LocalFileSystem, path: &Path) -> SystemTime {
 fn build_source_tree(fs: &LocalFileSystem, base: &Path) -> PathBuf {
     let top = fs.create_dir(base, "top", None).expect("top");
     let inner = fs.create_dir(&top, "inner", None).expect("inner");
-    let file = fs.create_file(&inner, "a.txt").expect("a.txt");
+    let file = fs.create_file(&inner, "a.txt", None).expect("a.txt");
     std::fs::write(&file, b"hello").expect("write");
     // ファイル → 内側 → 外側の順に入れる。子を書くと親の更新日時が進むため、外側を後にする。
     fs.update_timestamps(&file, None, Some(fixed_time(100)), None, None)
@@ -244,7 +244,7 @@ fn streaming_copy_leaves_folder_modified_times_when_disabled() {
 
 /// 出所に単体のファイルを 1 つ作り、固定の更新日時を入れる。
 fn build_source_file(fs: &LocalFileSystem, dir: &Path, name: &str, body: &[u8]) -> PathBuf {
-    let file = fs.create_file(dir, name).expect("create_file");
+    let file = fs.create_file(dir, name, None).expect("create_file");
     std::fs::write(&file, body).expect("write");
     fs.update_timestamps(&file, None, Some(fixed_time(100)), None, None)
         .expect("stamp file");
@@ -381,7 +381,7 @@ fn streaming_copy_restores_file_modified_time_on_overwrite() {
     let dest = dest_fs.create_dir(temp.path(), "dst", None).expect("dst");
     let file = build_source_file(&src_fs, &src_root, "a.txt", b"new");
     // 宛先に別の日時を持つ同名ファイルを置く。
-    let existing = dest_fs.create_file(&dest, "a.txt").expect("existing");
+    let existing = dest_fs.create_file(&dest, "a.txt", None).expect("existing");
     std::fs::write(&existing, b"old").expect("write existing");
     dest_fs
         .update_timestamps(&existing, None, Some(fixed_time(900)), None, None)
@@ -412,7 +412,7 @@ fn streaming_copy_stamps_the_new_name_on_keep_both() {
     let src_root = src_fs.create_dir(temp.path(), "src", None).expect("src");
     let dest = dest_fs.create_dir(temp.path(), "dst", None).expect("dst");
     let file = build_source_file(&src_fs, &src_root, "a.txt", b"new");
-    let existing = dest_fs.create_file(&dest, "a.txt").expect("existing");
+    let existing = dest_fs.create_file(&dest, "a.txt", None).expect("existing");
     std::fs::write(&existing, b"old").expect("write existing");
     dest_fs
         .update_timestamps(&existing, None, Some(fixed_time(900)), None, None)
@@ -637,8 +637,13 @@ mod writer_lifetime {
         ) -> Result<PathBuf, AppError> {
             self.inner.create_dir(path, name, owner)
         }
-        fn create_file(&self, dir: &Path, name: &str) -> Result<PathBuf, AppError> {
-            self.inner.create_file(dir, name)
+        fn create_file(
+            &self,
+            dir: &Path,
+            name: &str,
+            owner: Option<isize>,
+        ) -> Result<PathBuf, AppError> {
+            self.inner.create_file(dir, name, owner)
         }
         fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
             self.inner.set_attributes(path, attributes)
@@ -910,7 +915,9 @@ mod helpers {
         let _com = ComScope::new();
         let temp = recycle_bin::temp_dir();
         let fs = LocalFileSystem::new();
-        let file = fs.create_file(temp.path(), "lone.txt").expect("create");
+        let file = fs
+            .create_file(temp.path(), "lone.txt", None)
+            .expect("create");
 
         assert!(collect_source_dir_times(&fs, &file, None).is_empty());
     }
@@ -1160,8 +1167,13 @@ mod reproduced_dirs {
         ) -> Result<PathBuf, AppError> {
             self.inner.create_dir(path, name, owner)
         }
-        fn create_file(&self, dir: &Path, name: &str) -> Result<PathBuf, AppError> {
-            self.inner.create_file(dir, name)
+        fn create_file(
+            &self,
+            dir: &Path,
+            name: &str,
+            owner: Option<isize>,
+        ) -> Result<PathBuf, AppError> {
+            self.inner.create_file(dir, name, owner)
         }
         fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
             self.inner.set_attributes(path, attributes)

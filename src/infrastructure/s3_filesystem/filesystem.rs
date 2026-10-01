@@ -657,7 +657,12 @@ impl WritableFileSystem for S3FileSystem {
         true
     }
 
-    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
+    fn create_file(
+        &self,
+        parent_path: &Path,
+        base_name: &str,
+        _owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
         let location = parse_location(parent_path);
         let Some(bucket) = location.bucket() else {
             return Err(reject_bucket_level("create a file here"));

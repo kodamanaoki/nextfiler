@@ -764,7 +764,7 @@ fn create_file_returns_path_from_response() {
 
     let fs = create_test_fs(&server.url());
     let created = fs
-        .create_file(&home_url("Work"), "a.txt")
+        .create_file(&home_url("Work"), "a.txt", None)
         .expect("create_file should succeed");
     assert_eq!(created, home_url("Work/a.txt"));
 }

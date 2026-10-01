@@ -316,7 +316,12 @@ impl WritableFileSystem for LocalFileSystem {
         crud::create_dir(&child, owner).map_err(|e| write_denied::admin_required_or(e, &child))
     }
 
-    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
+    fn create_file(
+        &self,
+        parent_path: &Path,
+        base_name: &str,
+        _owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
         // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
         crud::create_file(parent_path, base_name)
             .map_err(|e| write_denied::admin_required_or(e, parent_path))

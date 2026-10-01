@@ -781,6 +781,8 @@ pub struct CreateFileJob {
     /// 同名が再び現れていれば安全側で採番される。
     pub base_name: String,
     pub fs: Arc<dyn FileSystem>,
+    /// シェルが確認・昇格の UI を出すときの親ウィンドウ（#2344）。
+    pub hwnd: Option<isize>,
 }
 
 impl FileJob for CreateFileJob {
@@ -795,7 +797,7 @@ impl FileJob for CreateFileJob {
         let name = resolve_unique_name(&self.base_name, |n| {
             name_exists(self.fs.as_ref(), &self.parent_path, n)
         });
-        let created = w.create_file(&self.parent_path, &name)?;
+        let created = w.create_file(&self.parent_path, &name, self.hwnd)?;
         write_created_item(ctx, &self.parent_path, created);
         Ok(())
     }

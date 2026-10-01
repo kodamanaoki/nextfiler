@@ -417,7 +417,7 @@ fn probe_elevation_routes() {
         ),
         (
             "create_file",
-            fs.create_file(&sb.locked, "new2.txt").map(|_| ()),
+            fs.create_file(&sb.locked, "new2.txt", None).map(|_| ()),
         ),
         (
             "set_attributes",
@@ -1682,8 +1682,14 @@ fn raw_new_item(
         let w = crate::infrastructure::process_launch::to_wide(std::ffi::OsStr::new(name));
         // SAFETY: 生きている IShellItem・null 終端の名前・sink を渡す。
         unsafe {
-            op.NewItem(&item(&parent), attrs, PCWSTR(w.as_ptr()), PCWSTR::null(), &sink)
-                .expect("NewItem");
+            op.NewItem(
+                &item(&parent),
+                attrs,
+                PCWSTR(w.as_ptr()),
+                PCWSTR::null(),
+                &sink,
+            )
+            .expect("NewItem");
         }
     });
     let posts = posts.lock().unwrap().clone();

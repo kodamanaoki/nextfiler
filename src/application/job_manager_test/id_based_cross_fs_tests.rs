@@ -85,8 +85,13 @@ impl WritableFileSystem for GdMockFs {
         // 名前に `/` を含むフラット id 系（Google Drive）の振る舞いをモックが再現できない。
         Ok(PathBuf::from(format!("ID::{name}")))
     }
-    fn create_file(&self, dir: &Path, name: &str) -> Result<PathBuf, AppError> {
-        let _ = self.inner.create_file(dir, name); // ログ記録のため委譲
+    fn create_file(
+        &self,
+        dir: &Path,
+        name: &str,
+        owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        let _ = self.inner.create_file(dir, name, owner); // ログ記録のため委譲
         Ok(PathBuf::from(format!("ID::{name}")))
     }
     fn requires_create_before_write(&self) -> bool {
