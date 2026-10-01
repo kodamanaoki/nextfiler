@@ -513,12 +513,15 @@ fn a_failed_restore_reports_where_the_existing_was_kept() {
             message.starts_with(expected),
             "既存が残った名前を知らせること（remove_fails={remove_fails}）: {message}"
         );
-        if !remove_fails {
-            assert!(
-                message.contains("privilege not held"),
-                "元の失敗も落とさない: {message}"
-            );
-        }
+        let cause = if remove_fails {
+            "not empty"
+        } else {
+            "privilege not held"
+        };
+        assert!(
+            message.contains(cause),
+            "元の失敗も落とさない（remove_fails={remove_fails}）: {message}"
+        );
     }
 }
 

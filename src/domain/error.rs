@@ -923,7 +923,7 @@ impl AppError {
                 cause,
             } => vec![
                 ("name", name.clone().into()),
-                ("kept", kept_as.clone().into()),
+                ("kept_as", kept_as.clone().into()),
                 ("cause", cause.as_detail()),
             ],
             AppError::SmbConnectionError { message, .. } => vec![("message", message.clone())],
@@ -1079,7 +1079,7 @@ mod tests {
     fn link_replace_kept_aside_is_blocking_even_for_a_recoverable_cause() {
         let err = AppError::LinkReplaceKeptAside {
             name: "j".into(),
-            kept_as: "j (2)".into(),
+            kept_as: "j.replaced".into(),
             cause: std::sync::Arc::new(AppError::LinkPrivilegeRequired),
         };
         assert_eq!(err.severity(), ErrorSeverity::Blocking);
@@ -1095,7 +1095,7 @@ mod tests {
     fn link_replace_kept_aside_carries_the_cause_as_a_key() {
         let err = AppError::LinkReplaceKeptAside {
             name: "j".into(),
-            kept_as: "j (2)".into(),
+            kept_as: "j.replaced".into(),
             cause: std::sync::Arc::new(AppError::Io(std::io::Error::other("denied"))),
         };
         let args = err.message_args();
@@ -1108,7 +1108,7 @@ mod tests {
             cause,
             ErrorDetail::key_with("error-io", vec![("message", "denied".to_string())])
         );
-        assert!(args.contains(&("kept", ErrorDetail::Raw("j (2)".into()))));
+        assert!(args.contains(&("kept_as", ErrorDetail::Raw("j.replaced".into()))));
         assert!(args.contains(&("name", ErrorDetail::Raw("j".into()))));
     }
 
