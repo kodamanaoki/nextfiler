@@ -324,6 +324,15 @@ args = "$D $O"
 | `icon-size-medium` | `medium-icons` | 中アイコン (96px) | ○ |
 | `icon-size-large` | `large-icons` | 大アイコン (144px) | ○ |
 | `icon-size-extra-large` | `extra-large-icons` `huge-icons` | 特大アイコン (192px) | ○ |
+| `sort-by-name` | — | 名前で並べ替え | ○ |
+| `sort-by-size` | — | サイズで並べ替え | ○ |
+| `sort-by-modified` | `sort-by-date` | 更新日時で並べ替え | ○ |
+| `sort-by-created` | — | 作成日時で並べ替え | ○ |
+| `sort-by-type` | `sort-by-extension` | 種類で並べ替え | ○ |
+| `sort-ascending` | `ascending` | 昇順に並べ替え | ○ |
+| `sort-descending` | `descending` | 降順に並べ替え | ○ |
+| `sort-next-role` | `next-sort` | 次の並べ替え基準へ | ○ |
+| `sort-prev-role` | `previous-sort` | 前の並べ替え基準へ | ○ |
 | `group-none` | `ungroup` `no-group` | グループ化しない | ○ |
 | `group-by-name` | — | 名前でグループ化 | ○ |
 | `group-by-type` | `group-by-extension` | 種類でグループ化 | ○ |

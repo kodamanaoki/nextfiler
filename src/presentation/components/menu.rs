@@ -167,6 +167,17 @@ define_menu_ids! {
     IDM_VIEW_ICON_SIZE_LARGE;
     /// グリッド表示のアイコンサイズを特大（枠 192px）にする（#883）。
     IDM_VIEW_ICON_SIZE_EXTRA_LARGE;
+    /// キーボード・パレットから並べ替えの基準と昇降を変える（#1480）。基準 5 つ・昇降 2 つはそれぞれ排他の
+    /// ラジオ扱い。既定キーは割り当てない。
+    IDM_VIEW_SORT_NAME;
+    IDM_VIEW_SORT_SIZE;
+    IDM_VIEW_SORT_MODIFIED;
+    IDM_VIEW_SORT_CREATED;
+    IDM_VIEW_SORT_TYPE;
+    IDM_VIEW_SORT_ASCENDING;
+    IDM_VIEW_SORT_DESCENDING;
+    IDM_VIEW_SORT_NEXT_ROLE;
+    IDM_VIEW_SORT_PREV_ROLE;
     /// 詳細表示のグループ表示（#880）の基準。6 つで排他のラジオ扱いにし、フォルダー単位で
     /// `ViewProperties.group_role`（#478 経路）へ永続化する。グループ内の並びは現在のソートの
     /// まま（グループ化はソート済みの表示順を安定に再分配する後段の射影）。
@@ -1489,7 +1500,21 @@ mod tests {
                 MenuNode::Separator => None,
             })
             .collect();
-        for c in COMMANDS.iter().filter(|c| c.checked.is_some()) {
+        // 並べ替えコマンド（#1480）はキー・パレットから呼ぶもので、メニューバー直下には載せない
+        // （表示メニューへはポップアップ 1 項目で入る）ため、この検査の対象から外す。
+        let sort_ids = [
+            IDM_VIEW_SORT_NAME,
+            IDM_VIEW_SORT_SIZE,
+            IDM_VIEW_SORT_MODIFIED,
+            IDM_VIEW_SORT_CREATED,
+            IDM_VIEW_SORT_TYPE,
+            IDM_VIEW_SORT_ASCENDING,
+            IDM_VIEW_SORT_DESCENDING,
+        ];
+        for c in COMMANDS
+            .iter()
+            .filter(|c| c.checked.is_some() && !sort_ids.contains(&c.id))
+        {
             assert!(
                 listed.contains(&c.id),
                 "checked を持つコマンド id {} がメニューバーに載っていない",

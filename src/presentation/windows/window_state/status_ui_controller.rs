@@ -684,6 +684,7 @@ impl StatusUiController {
             grid_view: false,
             icon_size: Default::default(),
             group_role: None,
+            sort: None,
             show_hidden: false,
             flattened: false,
             preview_visible: false,
@@ -724,6 +725,7 @@ impl StatusUiController {
             // グループ表示の基準（#880）もアクティブペインのビューが持つ。config ではなくビューの
             // 実状態から引く（切替直後にチェックが付かない、を防ぐ）。
             group_role: ViewSettingsController::current_group_role(state),
+            sort: ViewSettingsController::current_sort(state),
             // 隠しファイル表示はフォルダー単位（#835）。トグルの反転元と同じ読み取りを使う。
             show_hidden: ViewSettingsController::current_show_hidden(state),
             // サブフォルダー平坦化（#1424）。アクティブペインの現在パスが flatten 検索かを

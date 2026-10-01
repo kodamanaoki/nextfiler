@@ -517,6 +517,7 @@ impl ListViewOperation for MockListView {
     ) {
         *self.requested_sort.lock().unwrap() = Some((role, descending));
     }
+    #[cfg(test)]
     fn model_sort(&self) -> Option<(crate::application::item_model::SortRole, bool)> {
         Some(*self.sort.lock().unwrap())
     }
