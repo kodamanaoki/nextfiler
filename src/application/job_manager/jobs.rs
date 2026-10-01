@@ -880,8 +880,9 @@ enum LinkPlacement {
 /// 失敗し、同じく既存の一時名を知らせる。**このリンクは実在するので、エラーの 2 要素目で
 /// 呼び出し側へ返す**——呼び出し側は Undo の実績（`created`）へ載せ、取り消せるようにする。
 /// 返さないと、利用者の手元に「Undo できないリンク」が残る。返すのは削除が失敗し、戻しも
-/// 失敗し、元の名前が埋まっているときだけ——削除の `Err` は消えていないことの証明にならず、
-/// 戻せたならその名前にあるのは既存だから。Undo はリンクを消すだけで、既存は一時名のまま残る
+/// 失敗し、元の名前にあるものが作ったリンク自身と照合できた（または判定できない）ときだけ
+/// （[`link_may_survive`]）——戻せたならその名前にあるのは既存で、消えた後に他のプロセスが
+/// 作った項目でもありうるから。Undo はリンクを消すだけで、既存は一時名のまま残る
 /// （一時名はエラーで知らせてある）。
 ///
 /// 到達は実測済み（`elevation_probe::probe_link_replace_both_deletes_fail`）: 親が「作成は
@@ -943,6 +944,9 @@ fn replace_existing_with_link(
         Ok(link) => link,
         Err(e) => return Err((restore("リンクの作成に失敗", e), None)),
     };
+    // 巻き戻しでリンクを消せなかったとき、元の名前にあるのがこのリンク自身かを照合するための
+    // 控え（#2362）。取れなければ `None`（照合できない＝判定不能として扱う）。
+    let created = dest_fs.get_item(&link).ok();
 
     let removed = if existing_is_plain_dir {
         match w.remove_empty_dir(&backup) {
@@ -974,16 +978,59 @@ fn replace_existing_with_link(
             }
         };
         let err = restore("既存を消せなかった", e);
-        // 削除の `Err` は「消えていない」を意味しない（シェルの失敗は残存の確認より先に返る。
-        // `crud::run_delete_into`）。戻せたならその名前にあるのは既存なので、リンクとして
-        // 載せると Undo が既存をごみ箱へ送る。戻せず、かつ名前が埋まっているときだけ返す。
+        // 戻せたならその名前にあるのは既存なので、リンクとして載せると Undo が既存をごみ箱へ
+        // 送る。戻せなかったときだけ、そこにあるのが作ったリンク自身かを確かめる。
         let survivor = (link_removal_failed
             && matches!(err, AppError::LinkReplaceKeptAside { .. })
-            && name_exists(dest_fs, dest_dir, dest_name))
+            && link_may_survive(dest_fs, &link, created.as_ref()))
         .then_some(link);
         return Err((err, survivor));
     }
     Ok(link)
+}
+
+/// 巻き戻しで撤去に失敗したリンクが、まだ元の名前に残っているとみなせるか（#2362）。
+///
+/// **削除の `Err` は「消えていない」の証明にならない**（シェルの失敗は残存の確認より先に返る。
+/// `crud::run_delete_into`）。消えた後に他のプロセスが同じ名前で作った項目を載せると、Undo が
+/// それをごみ箱へ送る。そこで作成直後に控えた `created` と今の項目を照合する:
+///
+/// - 確かに無い（`PathNotFound`）、または別の項目（種別・reparse point か・日時が違う）→ `false`。
+/// - 同じ項目 → `true`。
+/// - 判定できない（照会自体が失敗した・控えが無い）→ `true`。撤去も戻しも失敗していて不在は
+///   示されていないので、通信の途絶だけを理由に実績を捨てない（捨てると復旧後も Undo できない
+///   リンクが残る）。Undo はごみ箱送りなので、外れても戻せる。
+///
+/// 照合の日時は作成日時（無ければ更新日時）。ローカルの `get_item` は `FindFirstFileW` で
+/// リンク自身の属性と日時を返す（辿らない）。ハードリンクは実体と日時を共有するが、他の
+/// プロセスが新しく作った項目なら作成日時が違う。
+fn link_may_survive(
+    dest_fs: &dyn FileSystem,
+    link: &std::path::Path,
+    created: Option<&crate::domain::file_system::FileItem>,
+) -> bool {
+    let now = match dest_fs.get_item(link) {
+        Ok(now) => now,
+        Err(e) if matches!(e.root_cause(), AppError::PathNotFound(_)) => return false,
+        Err(e) => {
+            log::warn!(
+                "巻き戻しで残ったリンクの照会に失敗（判定不能として実績に載せる）: {}: {e}",
+                link.display()
+            );
+            return true;
+        }
+    };
+    let Some(created) = created else {
+        return true;
+    };
+    let identity = |i: &crate::domain::file_system::FileItem| {
+        (
+            i.file_type,
+            i.is_reparse_point(),
+            i.created.or(i.last_modified),
+        )
+    };
+    identity(created) == identity(&now)
 }
 
 /// リンク（シンボリックリンク / ハードリンク / ジャンクション）を作るジョブ（#1342）。

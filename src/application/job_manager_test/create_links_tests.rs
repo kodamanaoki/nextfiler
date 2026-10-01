@@ -606,6 +606,94 @@ fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
     }
 }
 
+/// 撤去も戻しも失敗したとき、元の名前にあるものが**作ったリンク自身か**を作成直後の控えと
+/// 照合してから実績に載せる（#2362、PR#2364 レビュー P2×2）。
+///
+/// - 別の項目に入れ替わっていた（削除の `Err` でも実は消えていて、他のプロセスが同じ名前で
+///   作った）→ 載せない。載せると Undo が他人の項目をごみ箱へ送る。
+/// - 確かに無い → 載せない。
+/// - 照会が失敗した（SMB の途絶など）・控えが取れなかった → 判定不能として**載せる**。不在は
+///   示されていないので、照会の失敗だけを理由に実績を捨てない。
+#[test]
+fn a_surviving_link_is_matched_against_what_was_created() {
+    use crate::tests::mocks::GetItemStep::{Created, Fail, NotFound};
+    use std::time::{Duration, SystemTime};
+    let at = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+    // `C:\dst\a.txt` への `get_item` は 3 回: 衝突確認の既存・作成直後の控え・撤去失敗後の照合。
+    let cases = [
+        (
+            "同じリンク",
+            vec![Created(at(1)), Created(at(2)), Created(at(2))],
+            true,
+        ),
+        (
+            "入れ替わった",
+            vec![Created(at(1)), Created(at(2)), Created(at(3))],
+            false,
+        ),
+        (
+            "確かに無い",
+            vec![Created(at(1)), Created(at(2)), NotFound],
+            false,
+        ),
+        (
+            "照会が失敗",
+            vec![Created(at(1)), Created(at(2)), Fail("network".into())],
+            true,
+        ),
+        (
+            "控えが無い",
+            vec![Created(at(1)), Fail("network".into()), Created(at(3))],
+            true,
+        ),
+    ];
+    for (label, steps, recorded) in cases {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
+        fs.set_error(
+            PathBuf::from("C:\\dst\\a.txt.replaced"),
+            "in use".to_string(),
+        );
+        fs.set_permanent_delete_error(PathBuf::from("C:\\dst\\a.txt"), "access denied".to_string());
+        fs.script_get_item(PathBuf::from("C:\\dst\\a.txt"), steps);
+        let items = sources(&fs, &[("C:\\src\\a.txt", "a.txt")]);
+
+        let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+        let dest_fs: Arc<dyn FileSystem> = fs.clone();
+        mgr.request_create_links(
+            items,
+            PathBuf::from("C:\\dst"),
+            dest_fs,
+            LinkMode::Symbolic { relative: false },
+            None,
+            TimestampTolerance::default(),
+        );
+        notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+        let remaining = fs
+            .get_item_script
+            .lock()
+            .unwrap()
+            .get(&PathBuf::from("C:\\dst\\a.txt"))
+            .map_or(0, |q| q.len());
+        assert_eq!(remaining, 0, "仕込んだ照会がすべて使われること（{label}）");
+        let undos = notifier.transfer_undos.lock().unwrap();
+        let info = undos
+            .last()
+            .cloned()
+            .flatten()
+            .expect("実績は成否に関わらず載る");
+        let expected: Vec<(PathBuf, PathBuf)> = if recorded {
+            vec![(
+                PathBuf::from("C:\\src\\a.txt"),
+                PathBuf::from("C:\\dst\\a.txt"),
+            )]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(info.items, expected, "{label}");
+    }
+}
+
 /// 置き換えの退避と戻しは**昇格の UI を出しうる改名（`rename`）を使わない**（#2347）。
 ///
 /// リンクの作成は昇格できないので、ローカル FS の `rename`（シェル経由）で退避すると、管理者の
