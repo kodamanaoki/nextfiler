@@ -927,9 +927,10 @@ pub const TAG_CMD_CAPACITY: usize = TAG_CMD_LAST - TAG_CMD_FIRST + 1;
 /// **エイリアス文字列の slot** である。押下時に slot → エイリアス → その時点の
 /// `config.user_commands()` と解決するため、並べ替えでも指す先が変わらない。
 ///
-/// slot の並びは表を作り直すたびに変わりうる（設定ダイアログの OK で
-/// [`binding::reload_from_config`] が走る、#1409）。束縛表・ジェスチャ・ダブルクリックと
-/// エイリアス表は**同じ版を一括で差し替える**ので、slot 番号が別の版のエイリアス表を引くことはない。
+/// 表は設定ダイアログの OK で作り直される（[`binding::reload_from_config`]、#1409）が、**slot は
+/// 使い回さない**——前の版のエイリアスは同じ slot のまま引き継ぎ、新しいものだけ末尾へ足す。
+/// マウスジェスチャは slot を含む id を `PostMessageW` で後送りするので、作り直しの前後で同じ slot が
+/// 別のエイリアスを指すと、投函済みの id が別の外部プロセスを起動してしまう。
 ///
 /// 帯は他のどの帯とも重ならない位置に置く（`command_bands_are_mutually_disjoint`）。
 ///

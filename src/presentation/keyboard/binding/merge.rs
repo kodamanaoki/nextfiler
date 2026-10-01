@@ -96,6 +96,17 @@ pub struct Effective {
 /// （[`layout_moves`](super::layout_moves)、#1529）を当てたもの。`[keybindings]` が無ければ
 /// それをそのまま返す。
 pub fn build_effective(config: &AppConfig) -> Effective {
+    build_effective_keeping(config, Vec::new())
+}
+
+/// [`build_effective`] の、ユーザー定義コマンドの名指し slot を `prior` から引き継ぐ版（#1409）。
+///
+/// **slot は使い回さない。** `prior`（前の版の [`Effective::user_aliases`]）に載っているエイリアスは
+/// 同じ slot のまま残し、新しいエイリアスだけを末尾へ足す。マウスジェスチャは slot を含む id だけを
+/// `PostMessageW` で後送りするので、その間に表を作り直して slot の並びが変わると、投函済みの id が
+/// **別の登録**（別の外部プロセス）を指してしまう。引き継げば、一度振った slot はセッション中
+/// 同じエイリアスを指し続ける（使われなくなったエイリアスも slot を占めたまま残る）。
+pub fn build_effective_keeping(config: &AppConfig, prior: Vec<String>) -> Effective {
     let mut table: Vec<Binding> = super::BINDINGS.to_vec();
     // 配列別の既定（#1529）。`[keybindings]` より先に当てるので、利用者の明示指定が勝つ。
     let layout = KeyboardLayout::from_config_value(config.keyboard_layout.as_deref());
@@ -124,7 +135,7 @@ pub fn build_effective(config: &AppConfig) -> Effective {
         }
     });
 
-    let mut user_aliases: Vec<String> = Vec::new();
+    let mut user_aliases: Vec<String> = prior;
 
     if let Some(overrides) = config.keybindings.as_ref() {
         // BTreeMap なのでキー順は決定的。
@@ -612,6 +623,46 @@ mod tests {
             ),
             ..Default::default()
         }
+    }
+
+    /// 作り直しても一度振った名指し slot は同じエイリアスを指す（#1409 / PR#2370 レビュー P2）。
+    ///
+    /// ジェスチャは slot を含む id を後送りするので、作り直しで slot の並びが変わると投函済みの id が
+    /// 別の登録を起動する。レビューの例: 旧表 `[tool-a, tool-b]` から tool-a のキーを外し、tool-c と
+    /// tool-b のキーを足すと、引き継がなければ `[tool-b, tool-c]` で slot 1 が tool-c になる。
+    /// 落ちるのは、`build_effective_keeping` が `prior` を使わず空から積み直したとき。
+    #[test]
+    fn rebuilding_keeps_alias_slots() {
+        let users = [("A", "tool-a"), ("B", "tool-b"), ("C", "tool-c")];
+        let first = super::build_effective(&config_with_user_commands(
+            &[("F7", "tool-a"), ("F8", "tool-b")],
+            &users,
+        ));
+        assert_eq!(first.user_aliases, ["tool-a", "tool-b"]);
+
+        let second = super::build_effective_keeping(
+            &config_with_user_commands(&[("F8", "tool-b"), ("F9", "tool-c")], &users),
+            first.user_aliases.clone(),
+        );
+        assert_eq!(second.user_aliases, ["tool-a", "tool-b", "tool-c"]);
+        // F8 は前の版と同じ slot 1（tool-b）の id のまま。
+        let id = |eff: &super::Effective, key: u16| {
+            command_for_in(&eff.table, Chord::plain(key), Scope::List)
+        };
+        assert_eq!(
+            id(&first, windows::Win32::UI::Input::KeyboardAndMouse::VK_F8.0),
+            id(
+                &second,
+                windows::Win32::UI::Input::KeyboardAndMouse::VK_F8.0
+            )
+        );
+        assert_eq!(
+            id(
+                &second,
+                windows::Win32::UI::Input::KeyboardAndMouse::VK_F8.0
+            ),
+            Some(menu::USER_ALIAS_CMD_FIRST + 1)
+        );
     }
 
     #[test]
