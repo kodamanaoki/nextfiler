@@ -352,9 +352,9 @@ Redo（再削除）も**単一 FS へ投げる**形なので、代表 1 つを�
 履歴には何も積まれない。ミラーの削除はごみ箱経由なので、そこからの復元で戻す。
 
 完了通知は `FileOperationController::handle_*`（`file_operation_controller.rs`）が受け、
-`UndoController::handle_completion_result` → `UndoState::apply_completion_with_tag_spans` がスタックを
-更新する（以下の `apply_completion` はこの本体を指す。引数の少ない `apply_completion` /
-`handle_completion` はテストと内部の包みで、一括リネームのタグ件数や失敗の種類を運ばない）。
+`UndoController::handle_completion` → `UndoState::apply_completion_with_tag_spans` がスタックを
+更新する（以下の `apply_completion` はこの本体を指す。引数の少ない `apply_completion` は
+テスト用の包みで、一括リネームのタグ件数を運ばない）。
 
 - どの pending にも該当せず（`apply_completion` が `false`）成功し、かつ変更系の非可逆操作
   （copy/move/compress/extract/完全削除）なら `record_opaque` で `Opaque` を積む。可逆系
@@ -503,8 +503,9 @@ Undo は `DescendedPlacement.origin`（器の実名 `rel_dir` と子の実名 `n
   失敗でも、実際に戻せた（やり直せた）項目は実績（`TransferUndoInfo.items`）に載る。記録を
   そのまま元のスタックへ戻すと、次の `Z` では済んだ項目の `new_path` がもう無いので
   `targets_present` が `TargetMissing` を返し、**記録ごと破棄される**。そうなると、戻せなかった
-  項目は二度と取り消せず、戻った項目もやり直せない。実機では、異常名 `dot.` を直した改名を含む
-  バッチの Undo で毎回起きる（戻し先 `dot.` を `validate_new_file_name` が弾く）。
+  項目は二度と取り消せず、戻った項目もやり直せない。#2366 以前は、異常名 `dot.` を直した改名を
+  含むバッチの Undo で毎回起きていた（戻し先 `dot.` を `validate_new_file_name` が弾いた）。いまは
+  使用中のロックやシェルの［スキップ］で一部だけ戻ったときに起きる。
   - 判定は `split_history_outcome` の 1 関数に集める。Undo は `new_path`、Redo は `old_path` が
     実績の旧パス側に現れた項目を「済んだ」とする。0 件なら従来どおり元のスタックへ戻し、全件なら
     成功と同じ扱いにする（最後にキャンセルが立った等）。
@@ -518,29 +519,25 @@ Undo は `DescendedPlacement.origin`（器の実名 `rel_dir` と子の実名 `n
     ときは、全部を残りの側に置く（残りを取り消せば全タグが旧キーへ揃う）。
   - `apply_completion_with_tag_spans` と `follow_tags` は同じ判定関数を通す。片方だけで分けると、
     スタックとタグがずれる。
-  - 分けた残りには `HistoryEntry::unfinished` の印を付ける。**残りの再試行が 1 件も進まず、失敗が
-    決定的（名前の検証エラー。`failure_is_permanent`）なら、毎回失敗する項目と見なして破棄し、
-    警告トーストで知らせる**（`toast-undo-unfinished-dropped` / `toast-redo-unfinished-dropped`）。
-    残りの元パスは実在するので `targets_present` を通ってしまい、戻すと `dot.` のような項目が
-    履歴の先頭に居座って、それより古い操作へ二度と戻れなくなる。
-    - 失敗の種類は完了通知の `result` から `handle_completion_result` が決めて運ぶ。キャンセル・
-      シェルの［スキップ］・UAC の拒否（いずれも `OperationCancelled`）や、使用中のロック・
-      アクセス拒否・ネットワークの失敗では破棄しない。利用者の判断か一時的な状態で、破棄すると
-      ロックを外した後でも戻せなくなる。報告される失敗は最初の 1 件なので、残りに一時的な失敗が
-      混ざっていても、先頭が名前の検証エラーなら破棄される。
-    - 区切り（`tag_spans`）が無いまま分けた残りには、タグ変更を抱えているかぎり印を付けない
-      （タグ変更が無ければ付ける）。全タグを抱えているので、捨てると戻った項目のタグが新しい名前の
-      キーに取り残される。なお区切りが無いまま分けた記録では、済んだ分を先にやり直してから残りを
-      取り消すと、やり直した項目のタグまで旧キーへ戻る。区切りが無くなるのは `align_tag_spans` が
-      整合しない記録を `None` にしたときだけ。
-    - 部分失敗を経ていない記録の失敗は、従来どおり戻す。進んだ回（全体・一部）は印を外して
-      積み直す。
-    - **限界**: 異常名を直すだけのバッチ（1 件だけのバッチを含む）は、Undo で全件が名前の検証エラーに
-      なり、部分失敗を経ないので破棄されない。従来どおり履歴の先頭に残る。また、破棄の判定は
-      `rename_batch` が報告する最初の失敗で行うので、残りに一時的な失敗が混ざっていても、先頭が
-      名前の検証エラーなら一緒に破棄される。どちらも根は「Undo で異常名へ戻せない」ことにある。
-      戻し先は改名前に実在した名前なので、#1706 の経路（シェルを通さない改名）で戻せれば両方とも
-      起きない。
+  - 区切りが無いまま分けた記録では、済んだ分を先にやり直してから残りを取り消すと、やり直した
+    項目のタグまで旧キーへ戻る。区切りが無くなるのは `align_tag_spans` が整合しない記録を `None`
+    にしたときだけ。
+  - 分けた残りは、失敗の種類を問わず元のスタックへ戻す（破棄しない）。キャンセル・シェルの
+    ［スキップ］・UAC の拒否・使用中のロックは利用者の判断か一時的な状態で、捨てると後で戻せなく
+    なる。#2358 では「残りの再試行が 1 件も進まず、名前の検証エラーなら破棄する」仕組みを持って
+    いたが、毎回失敗する原因（次項）を #2366 で直したので外した。
+- **改名の Undo は「改名前に実在した名前へ戻す」として投入する**（#2366）。`submit_reverse` は単独・
+  一括とも `RenameIntent::RestoreName` で、`submit_forward`（Redo）と前向きの改名は
+  `RenameIntent::NewName` で `WritableFileSystem::rename_batch` を呼ぶ。
+  - ローカルの `rename_batch` は `RestoreName` のとき名前の構文だけを検証し
+    （`validate_existing_path_component`）、戻し先がシェルで指せない名前（末尾ピリオド / スペース・
+    裸の予約名）なら `rename_without_shell` で戻す。以前は戻し先 `dot.` を `validate_new_file_name`
+    が毎回弾き、異常名を直した改名の Undo は必ず失敗して、記録が履歴の先頭に居座っていた
+    （それより古い操作へ戻れない）。
+  - 検証を外すだけでは足りない。戻しの対象（`dot._x`）は普通の名前なのでシェル経路へ積まれ、
+    シェルは末尾ピリオドを落として隣の `dot` に化けうる。だから経路の判定は対象パスと新しい名前の
+    両方を見る。`rename_without_shell` は上書きしないので、戻し先が既にあれば `AlreadyExists` になる。
+  - 前向きの改名の検証は緩めない。異常名を**作る**改名は引き続き弾く。
 
 ### 並列実行と「直前」の定義（#1475）
 
