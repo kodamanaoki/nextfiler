@@ -418,7 +418,44 @@ impl TagFollowPlan {
     /// `items` / `deleted_paths` と**同数**であることを前提にする（#2073）。ジョブが埋め損なって
     /// 長さが合わない実績は、黙って `zip` で切り詰めず**丸ごと対象外**にする——既定へ倒すと
     /// そこから下だけ壊れる（#1947 と同じ型）。
+    ///
+    /// **テスト専用**（#2358）。本番は [`Self::resolve_with_spans`] を通す——こちらは一括
+    /// リネームの項目ごとの件数を捨てるので、本番で使うと履歴に区切りが残らない。
+    #[cfg(test)]
     pub fn resolve(
+        &self,
+        store: &TagManager,
+        success: bool,
+        info: Option<&crate::application::job_manager::TransferUndoInfo>,
+    ) -> Vec<TagKeyChange> {
+        self.resolve_with_spans(store, success, info).0
+    }
+
+    /// [`resolve`](Self::resolve) と同じ変更列に加え、`BatchRename` だけ**項目ごとの変更件数**
+    /// を返す（#2358）。
+    ///
+    /// 第 2 要素は実績 `info.items` の各 `(旧パス, 新パス)` について、その項目が生んだ変更の
+    /// 件数を `(旧パス, 件数)` で**実績順**に積む。変更列は項目順に連結して作るので、各件数は
+    /// 変更列の連続区間になり、合計は変更列の長さに一致する。`sources` に無い項目・名前や
+    /// キーを組めない項目は**件数 0 で積む**（実績と 1 対 1 に保つ）。`BatchRename` 以外は
+    /// `None`。キー名の照合では配下だけタグ付きの項目（頂点の変更が無い）や検索結果の同名を
+    /// 区別できないので、前向きに記録する時点で区切りを残す。
+    pub fn resolve_with_spans(
+        &self,
+        store: &TagManager,
+        success: bool,
+        info: Option<&crate::application::job_manager::TransferUndoInfo>,
+    ) -> (Vec<TagKeyChange>, Option<Vec<(PathBuf, usize)>>) {
+        if let Self::BatchRename { sources } = self {
+            let outcome = info.map(|i| i.items.as_slice()).unwrap_or(&[]);
+            let keys = store.assigned_keys();
+            let (changes, spans) = batch_rename_changes(store, &keys, sources, outcome);
+            return (changes, Some(spans));
+        }
+        (self.resolve_changes(store, success, info), None)
+    }
+
+    fn resolve_changes(
         &self,
         store: &TagManager,
         success: bool,
@@ -468,21 +505,7 @@ impl TagFollowPlan {
             }
             Self::BatchRename { sources } => {
                 let outcome = info.map(|i| i.items.as_slice()).unwrap_or(&[]);
-                let mut changes = Vec::new();
-                for (old, new) in outcome {
-                    let Some(from) = sources.get(old) else {
-                        continue;
-                    };
-                    let Some(new_name) = new.file_name().map(|n| n.to_string_lossy().to_string())
-                    else {
-                        continue;
-                    };
-                    let Some(to) = renamed_identity_key(from, &new_name) else {
-                        continue;
-                    };
-                    changes.extend(subtree_changes(store, &keys, from, &to, true));
-                }
-                changes
+                batch_rename_changes(store, &keys, sources, outcome).0
             }
             Self::Forget { sources } => {
                 // **`Ok` は「投入した全件を消した」という契約**（`DeleteOutcome::from_progress`
@@ -515,6 +538,29 @@ impl TagFollowPlan {
             }
         }
     }
+}
+
+/// 一括リネームの実績 `(旧パス, 新パス)` から、項目ごとの変更列と件数を組む（#2358）。
+/// 件数は実績と同順・同数で、`sources` に無い項目などは 0。
+fn batch_rename_changes(
+    store: &TagManager,
+    keys: &[String],
+    sources: &HashMap<PathBuf, String>,
+    outcome: &[(PathBuf, PathBuf)],
+) -> (Vec<TagKeyChange>, Vec<(PathBuf, usize)>) {
+    let mut changes = Vec::new();
+    let mut spans = Vec::with_capacity(outcome.len());
+    for (old, new) in outcome {
+        let before = changes.len();
+        if let Some(from) = sources.get(old)
+            && let Some(new_name) = new.file_name().map(|n| n.to_string_lossy().to_string())
+            && let Some(to) = renamed_identity_key(from, &new_name)
+        {
+            changes.extend(subtree_changes(store, keys, from, &to, true));
+        }
+        spans.push((old.clone(), changes.len() - before));
+    }
+    (changes, spans)
 }
 
 /// [`TagFollowPlan::Transfer`] / [`TagFollowPlan::Duplicate`] が共有する、実績の
@@ -1245,6 +1291,57 @@ mod tests {
             vec![red.clone()]
         );
         assert_eq!(store.assigned_ids(&url(r"C:\work\b.txt")), vec![red]);
+    }
+
+    /// 一括リネームは項目ごとの変更件数を実績順に返す（#2358）。配下だけにタグがある項目は
+    /// 頂点の変更が無くても件数を持ち、タグの無い項目・`sources` に無い項目は 0。
+    #[test]
+    fn batch_rename_resolve_with_spans_counts_changes_per_item() {
+        // a は配下（x, y）だけタグ付き（頂点 a にタグ無し）。b は頂点と配下 z にタグ付き。
+        let (store, _, _) = store_with(&[
+            &url(r"C:\work\a\x.txt"),
+            &url(r"C:\work\a\y.txt"),
+            &url(r"C:\work\b"),
+            &url(r"C:\work\b\z.txt"),
+        ]);
+        let plan = TagFollowPlan::BatchRename {
+            sources: [
+                (PathBuf::from(r"C:\work\a"), url(r"C:\work\a")),
+                (PathBuf::from(r"C:\work\b"), url(r"C:\work\b")),
+                (PathBuf::from(r"C:\work\c"), url(r"C:\work\c")),
+            ]
+            .into(),
+        };
+        let pair = |o: &str, n: &str| (PathBuf::from(o), PathBuf::from(n));
+        let outcome = |items| info(items, Vec::new(), Vec::new(), Vec::new(), HashMap::new());
+
+        let (changes, spans) = plan.resolve_with_spans(
+            &store,
+            true,
+            Some(&outcome(vec![
+                pair(r"C:\work\c", r"C:\work\003"),
+                pair(r"C:\work\a", r"C:\work\001"),
+                pair(r"C:\work\b", r"C:\work\002"),
+                pair(r"C:\work\unknown", r"C:\work\004"),
+            ])),
+        );
+
+        assert_eq!(
+            spans,
+            Some(vec![
+                (PathBuf::from(r"C:\work\c"), 0),
+                (PathBuf::from(r"C:\work\a"), 2),
+                (PathBuf::from(r"C:\work\b"), 2),
+                (PathBuf::from(r"C:\work\unknown"), 0),
+            ])
+        );
+        assert_eq!(changes.len(), 4, "合計は変更列の長さに一致する");
+
+        // `resolve` は同じ変更列を返す。
+        let only_a = outcome(vec![pair(r"C:\work\a", r"C:\work\001")]);
+        let (from_spans, _) = plan.resolve_with_spans(&store, true, Some(&only_a));
+        assert_eq!(from_spans.len(), 2);
+        assert_eq!(plan.resolve(&store, true, Some(&only_a)), from_spans);
     }
 
     /// 恒久削除は配下ごと落とす。

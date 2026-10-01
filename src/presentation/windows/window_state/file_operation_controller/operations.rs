@@ -11098,6 +11098,164 @@ mod tests {
         );
     }
 
+    /// 一括リネームの Undo が部分失敗したとき、タグは**実際に戻った項目の分だけ**旧キーへ戻り、
+    /// 戻せなかった項目は新キーのまま残る。残った項目は Undo に、戻った項目は Redo に載るので、
+    /// Redo の成功でその項目のタグが新キーへ付け直される（#2358）。全体を当てる／何も当てない
+    /// 実装では、途中の検査（戻った項目の旧キー・戻せなかった項目の新キー）のどちらかが崩れる。
+    #[test]
+    fn partial_batch_rename_undo_moves_tags_only_for_items_that_went_back() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::domain::tag::TagStore;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+        use crate::presentation::windows::window_state::undo_controller::UndoController;
+        use crate::tests::mocks::{MockFileSystem, MockListView};
+        use std::sync::Arc;
+
+        let key = |p: &str| VirtualPath::from_string(p).to_canonical_url();
+        let rows = [r"C:\a.txt", r"C:\b.txt"];
+        // 一括リネームの Undo はシェル操作能力のあるローカル FS 限定。投入前チェックが通るよう、
+        // 旧名・新名の両方を実在させておく。
+        let local = Arc::new(
+            MockFileSystem::new(vec![r"C:\a.txt", r"C:\b.txt", r"C:\x.txt", r"C:\y.txt"])
+                .shell_actionable(),
+        );
+        let (mut state, dialogs) = create_test_state_observing_dialogs(local);
+        let lv = MockListView::new();
+        for (i, row) in rows.iter().enumerate() {
+            let path = PathBuf::from(row);
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            lv.model_items.lock().unwrap().push(FileItem::new(
+                name,
+                path,
+                FileType::File,
+                0,
+                None,
+                0,
+            ));
+            lv.checked_indices.lock().unwrap().push(i as i32);
+        }
+        *lv.item_count.lock().unwrap() = rows.len() as i32;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let store = stand_up_tag_store(&mut state, &key(r"C:\a.txt"));
+        let tag = store.tags_for(&key(r"C:\a.txt"))[0].id.clone();
+        store.assign(&key(r"C:\b.txt"), &tag);
+        dialogs.push_batch_rename_result(Some(batch_plan(&[
+            (r"C:\a.txt", "x.txt"),
+            (r"C:\b.txt", "y.txt"),
+        ])));
+        let window = HWND(std::ptr::null_mut());
+        let op = crate::application::job_manager::file_op::BATCH_RENAME;
+        let pair = |from: &str, to: &str| (PathBuf::from(from), PathBuf::from(to));
+        let info =
+            |items: Vec<(PathBuf, PathBuf)>| crate::application::job_manager::TransferUndoInfo {
+                items,
+                ..transfer_outcome("", "")
+            };
+        let only_pending_job = |state: &WindowState| {
+            assert_eq!(state.ui.undo.pending.len(), 1);
+            *state.ui.undo.pending.keys().next().unwrap()
+        };
+        let has_tag = |k: &str| !store.tags_for(&key(k)).is_empty();
+
+        // 前向き: 2 件とも改名でき、タグは新キーへ付いて行く。
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_batch_rename(s, w)
+        });
+        let forward = only_pending_job(&state);
+        UndoController::handle_completion(
+            &mut state,
+            forward,
+            op,
+            true,
+            Some(info(vec![
+                pair(r"C:\a.txt", r"C:\x.txt"),
+                pair(r"C:\b.txt", r"C:\y.txt"),
+            ])),
+        );
+        assert!(has_tag(r"C:\x.txt") && has_tag(r"C:\y.txt"));
+        assert!(!has_tag(r"C:\a.txt") && !has_tag(r"C:\b.txt"));
+
+        // Undo は a だけ戻り、b の戻しで失敗する。
+        UndoController::perform_undo(&mut state, window);
+        let undo = only_pending_job(&state);
+        UndoController::handle_completion(
+            &mut state,
+            undo,
+            op,
+            false,
+            Some(info(vec![pair(r"C:\x.txt", r"C:\a.txt")])),
+        );
+        assert!(has_tag(r"C:\a.txt"), "戻った項目のタグは旧キーへ");
+        assert!(!has_tag(r"C:\x.txt"));
+        assert!(has_tag(r"C:\y.txt"), "戻せなかった項目のタグは新キーのまま");
+        assert!(!has_tag(r"C:\b.txt"));
+        assert_eq!(
+            state.ui.undo.undo_stack.len(),
+            1,
+            "戻せなかった分は Undo に残る"
+        );
+        assert_eq!(state.ui.undo.redo_stack.len(), 1, "戻った分は Redo へ");
+
+        // 残り（b）の再試行が 1 件も進まない。本番の入口（`handle_completion_result`）へ失敗の
+        // 種類を渡し、キャンセル（スキップ・ロックも同じ形）なら残し、名前の検証エラーなら破棄する。
+        let empty = || Some(info(Vec::new()));
+        UndoController::perform_undo(&mut state, window);
+        let retry = only_pending_job(&state);
+        UndoController::handle_completion_result(
+            &mut state,
+            retry,
+            op,
+            Err(&crate::domain::error::AppError::OperationCancelled),
+            empty(),
+        );
+        assert_eq!(
+            state.ui.undo.undo_stack.len(),
+            1,
+            "キャンセルでは残りを残す"
+        );
+        assert!(state.ui.undo.undo_stack[0].unfinished);
+        UndoController::perform_undo(&mut state, window);
+        let retry = only_pending_job(&state);
+        UndoController::handle_completion_result(
+            &mut state,
+            retry,
+            op,
+            Err(&crate::domain::error::AppError::InvalidFileName(
+                "y.".into(),
+            )),
+            empty(),
+        );
+        assert!(
+            state.ui.undo.undo_stack.is_empty(),
+            "名前の検証エラーなら残りを破棄する"
+        );
+        assert_eq!(
+            state.ui.undo.dropped_unfinished, None,
+            "破棄の知らせは完了処理の中で取り出される（次の無関係な完了へ持ち越さない）"
+        );
+        assert!(has_tag(r"C:\y.txt"), "破棄しても実体どおり新キーのまま");
+        assert_eq!(state.ui.undo.redo_stack.len(), 1, "戻った分の Redo は残る");
+
+        // Redo は戻った a だけを対象にし、成功すればタグが新キーへ戻る。
+        UndoController::perform_redo(&mut state, window);
+        let redo = only_pending_job(&state);
+        UndoController::handle_completion(
+            &mut state,
+            redo,
+            op,
+            true,
+            Some(info(vec![pair(r"C:\a.txt", r"C:\x.txt")])),
+        );
+        assert!(has_tag(r"C:\x.txt"));
+        assert!(!has_tag(r"C:\a.txt"));
+        assert!(has_tag(r"C:\y.txt"));
+        assert!(state.ui.undo.redo_stack.is_empty());
+    }
+
     /// 横断集約一覧の行を FS 解決できなければ、ダイアログより前に合流点（#2115）で案内する
     /// （#2114）。
     #[test]
