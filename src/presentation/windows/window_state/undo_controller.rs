@@ -2106,6 +2106,11 @@ impl UndoController {
     ///    失敗すると、`success` だけを見る形では実体が消えたのに履歴へ何も載らない。
     /// 4. **成功しても、実変更が無ければ記録しない操作がある**（#1784）。判定は
     ///    [`Self::has_mutation_evidence`] に集約する。
+    ///
+    /// **テスト専用**（#2358）。本番は [`Self::handle_completion_result`] を通す——こちらは失敗の
+    /// 種類を持たない（常に決定的でない失敗として扱う）ので、本番で呼ぶと一括リネームの残りが
+    /// 名前の検証エラーでも破棄されず、履歴の先頭に居座る。
+    #[cfg(test)]
     pub fn handle_completion(
         state: &mut WindowState,
         job_id: JobId,
