@@ -59,6 +59,8 @@ pub struct MockFileSystem {
     /// 仕込むと `rename_batch` が既定実装の代わりにこの結果を返す（#2346）。
     /// `(改名できた添字, エラー文言)`。ローカル FS の「失敗しても止まらず一部だけ改名」を模す。
     pub rename_batch_script: Arc<Mutex<Option<RenameBatchScript>>>,
+    /// `rename_batch` が受け取った `intent`（呼び出しごとに 1 要素、#2366）。
+    pub rename_batch_intents: Arc<Mutex<Vec<crate::domain::file_system::RenameIntent>>>,
     /// `get_item(path)` を失敗させるパス（#1984）。
     ///
     /// [`errors`](Self::errors) と**別の枠**にしてあるのは、あちらを `get_item` にも効かせると
@@ -382,6 +384,11 @@ impl std::io::Write for MockWriter {
 }
 
 impl MockFileSystem {
+    /// `rename_batch` が受け取った `intent` の履歴（呼び出し順。#2366）。
+    pub fn rename_batch_intents(&self) -> Vec<crate::domain::file_system::RenameIntent> {
+        self.rename_batch_intents.lock().unwrap().clone()
+    }
+
     pub fn new(paths: Vec<&str>) -> Self {
         Self {
             existing_paths: paths.iter().map(PathBuf::from).collect(),
@@ -395,6 +402,7 @@ impl MockFileSystem {
             rename_owners: Arc::new(Mutex::new(Vec::new())),
             create_file_owners: Arc::new(Mutex::new(Vec::new())),
             rename_batch_script: Arc::new(Mutex::new(None)),
+            rename_batch_intents: Arc::new(Mutex::new(Vec::new())),
             get_item_errors: Arc::new(Mutex::new(HashMap::new())),
             permanent_delete_errors: Arc::new(Mutex::new(HashMap::new())),
             get_item_script: Arc::new(Mutex::new(HashMap::new())),
@@ -1397,11 +1405,13 @@ impl WritableFileSystem for MockFileSystem {
     fn rename_batch(
         &self,
         items: &[(PathBuf, String)],
+        intent: crate::domain::file_system::RenameIntent,
         owner: Option<isize>,
         cancel: Option<&AtomicBool>,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     ) -> crate::domain::file_system::RenameBatchOutcome {
         use crate::domain::file_system::RenameBatchOutcome;
+        self.rename_batch_intents.lock().unwrap().push(intent);
         if let Some((renamed, message)) = self.rename_batch_script.lock().unwrap().clone() {
             self.rename_owners.lock().unwrap().push(owner);
             return RenameBatchOutcome {

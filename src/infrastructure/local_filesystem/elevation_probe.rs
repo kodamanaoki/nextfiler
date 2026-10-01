@@ -1230,7 +1230,13 @@ fn probe_app_batch_rename() {
     ]);
     let (r, w) = observe("A", move || {
         let h = owner_window();
-        let out = crud::rename_batch(&items, Some(h.0 as isize), None, None);
+        let out = crud::rename_batch(
+            &items,
+            crate::domain::file_system::RenameIntent::NewName,
+            Some(h.0 as isize),
+            None,
+            None,
+        );
         (out, format!("owner=0x{:X}", h.0 as isize))
     });
     report(
@@ -1253,7 +1259,13 @@ fn probe_app_batch_rename() {
     ]);
     let (r, pressed) = drive_button("B", "スキップ", move || {
         let h = owner_window();
-        crud::rename_batch(&items, Some(h.0 as isize), None, None)
+        crud::rename_batch(
+            &items,
+            crate::domain::file_system::RenameIntent::NewName,
+            Some(h.0 as isize),
+            None,
+            None,
+        )
     });
     drop(held);
     println!("\n=== B 使用中の 1 件をスキップ ===");
@@ -1292,7 +1304,13 @@ fn probe_app_batch_rename() {
     println!("  locked の中身: {:?}", walk(&sb.locked));
     let items = items_of(&[(sb.locked.join("a.txt"), "a3.txt")]);
     let (r, pressed) = drive_button("E2", "スキップ", move || {
-        crud::rename_batch(&items, None, None, None)
+        crud::rename_batch(
+            &items,
+            crate::domain::file_system::RenameIntent::NewName,
+            None,
+            None,
+            None,
+        )
     });
     println!("\n=== E2 rename_batch 1 件（保護）で確認をスキップ ===");
     println!("  結果: {r:?}（押した窓 {} 枚）", pressed.len());
@@ -1311,7 +1329,13 @@ fn probe_app_batch_rename_continue() {
     ]);
     let (r, p, n) = drive("C", move || {
         let h = owner_window();
-        crud::rename_batch(&items, Some(h.0 as isize), None, None)
+        crud::rename_batch(
+            &items,
+            crate::domain::file_system::RenameIntent::NewName,
+            Some(h.0 as isize),
+            None,
+            None,
+        )
     });
     report_b("C アプリの rename_batch × 3 → 続行", &r, &p, n, &sb);
 }

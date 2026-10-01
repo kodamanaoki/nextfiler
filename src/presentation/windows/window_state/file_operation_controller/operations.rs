@@ -3189,7 +3189,13 @@ impl FileOperationController {
             );
         let job_id =
             Self::with_job_manager_history(state, Some(JobHistoryContext::Forward(record)), |jm| {
-                jm.request_rename(path, new_name, fs, Some(window.into()))
+                jm.request_rename(
+                    path,
+                    new_name,
+                    crate::domain::file_system::RenameIntent::NewName,
+                    fs,
+                    Some(window.into()),
+                )
             });
         if let (Some(id), Some(plan)) = (job_id, follow) {
             UndoController::register_tag_follow(state, id, plan);
@@ -3378,7 +3384,14 @@ impl FileOperationController {
         let job_id = Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardBatchRename(pending)),
-            |jm| jm.request_batch_rename(plan, active_fs, Some(window.into())),
+            |jm| {
+                jm.request_batch_rename(
+                    plan,
+                    crate::domain::file_system::RenameIntent::NewName,
+                    active_fs,
+                    Some(window.into()),
+                )
+            },
         );
         if let (Some(id), Some(plan)) = (job_id, follow) {
             UndoController::register_tag_follow(state, id, plan);

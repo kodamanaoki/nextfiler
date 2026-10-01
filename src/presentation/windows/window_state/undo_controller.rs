@@ -2505,7 +2505,13 @@ impl UndoController {
                 old_name,
                 new_path,
                 ..
-            } => jm.request_rename(new_path.clone(), old_name.clone(), fs.clone(), hwnd),
+            } => jm.request_rename(
+                new_path.clone(),
+                old_name.clone(),
+                crate::domain::file_system::RenameIntent::RestoreName,
+                fs.clone(),
+                hwnd,
+            ),
             OperationRecord::Create {
                 fs, created, name, ..
             } => jm.request_delete_items(
@@ -2586,9 +2592,12 @@ impl UndoController {
             }
             // 一括リネームの Undo: 逆向きのプラン（new_path → old_name を逆順）を、前向きと
             // 同じ一括リネームジョブとして投入する（#935）。
-            OperationRecord::BatchRename { fs, undo } => {
-                jm.request_batch_rename(undo.to_undo_plan(), fs.clone(), hwnd)
-            }
+            OperationRecord::BatchRename { fs, undo } => jm.request_batch_rename(
+                undo.to_undo_plan(),
+                crate::domain::file_system::RenameIntent::RestoreName,
+                fs.clone(),
+                hwnd,
+            ),
             // 属性一括変更の Undo: 各項目を旧属性へ絶対値設定する（#939）。
             OperationRecord::SetAttributes { fs, items } => {
                 let entries = items
@@ -2625,7 +2634,13 @@ impl UndoController {
                 old_path,
                 new_name,
                 ..
-            } => jm.request_rename(old_path.clone(), new_name.clone(), fs.clone(), hwnd),
+            } => jm.request_rename(
+                old_path.clone(),
+                new_name.clone(),
+                crate::domain::file_system::RenameIntent::NewName,
+                fs.clone(),
+                hwnd,
+            ),
             OperationRecord::Create {
                 fs,
                 created,
@@ -2731,9 +2746,12 @@ impl UndoController {
                 )
             }
             // 一括リネームの Redo: 前向きのプラン（old_path → new_name）を再適用する（#935）。
-            OperationRecord::BatchRename { fs, undo } => {
-                jm.request_batch_rename(undo.to_redo_plan(), fs.clone(), hwnd)
-            }
+            OperationRecord::BatchRename { fs, undo } => jm.request_batch_rename(
+                undo.to_redo_plan(),
+                crate::domain::file_system::RenameIntent::NewName,
+                fs.clone(),
+                hwnd,
+            ),
             // 属性一括変更の Redo: 各項目を新属性へ絶対値設定する（#939）。
             OperationRecord::SetAttributes { fs, items } => {
                 let entries = items
@@ -6943,6 +6961,78 @@ mod tests {
             acl_snapshots: Vec::new(),
         };
         assert!(targets_present(&rec, HistoryDirection::Undo));
+    }
+
+    // ─── #2366 リネームの Undo / Redo が FS へ運ぶ意図 ──────────────────────
+
+    /// `perform_undo` / `perform_redo` で `record` を走らせ、FS の `rename_batch` が受け取った
+    /// 意図を返す。単独リネームも `RenameJob` が `rename_batch` 1 件として走らせるので同じ
+    /// 観測点で見える。
+    fn intents_after(
+        record: impl FnOnce(Arc<MockFileSystem>) -> OperationRecord,
+        redo: bool,
+    ) -> Vec<crate::domain::file_system::RenameIntent> {
+        let (mut state, _cfg) = make_window_state();
+        let window = HWND(std::ptr::null_mut());
+        state.services.job_manager = Some(JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        // 投入前判定（`targets_present`）が対象の実在を見るので、記録に出てくるパスは置いておく。
+        let fs = Arc::new(
+            MockFileSystem::new(vec![
+                "C:\\d\\dot.",
+                "C:\\d\\dot._x",
+                "C:\\d\\old1.txt",
+                "C:\\d\\old2.txt",
+                "C:\\d\\new1.txt",
+                "C:\\d\\new2.txt",
+            ])
+            .shell_actionable(),
+        );
+        let record = record(fs.clone());
+        if redo {
+            state.ui.undo.redo_stack.push(record.into());
+            UndoController::perform_redo(&mut state, window);
+        } else {
+            state.ui.undo.undo_stack.push(record.into());
+            UndoController::perform_undo(&mut state, window);
+        }
+        crate::tests::wait::until(
+            || !fs.rename_batch_intents().is_empty(),
+            "リネームの Undo / Redo ジョブ",
+        );
+        fs.rename_batch_intents()
+    }
+
+    /// #2366: Undo の戻しは `RestoreName`（改名前に実在した名前。異常名でも弾かない）、
+    /// Redo は `NewName`。`submit_reverse` に `NewName` を渡すと戻し先の検証で毎回失敗する。
+    #[test]
+    fn single_rename_undo_restores_and_redo_creates() {
+        use crate::domain::file_system::RenameIntent;
+        let record = |fs: Arc<MockFileSystem>| OperationRecord::Rename {
+            fs,
+            old_path: PathBuf::from("C:\\d\\dot."),
+            old_name: "dot.".to_string(),
+            new_path: PathBuf::from("C:\\d\\dot._x"),
+            new_name: "dot._x".to_string(),
+        };
+        assert_eq!(
+            intents_after(record, false),
+            vec![RenameIntent::RestoreName]
+        );
+        assert_eq!(intents_after(record, true), vec![RenameIntent::NewName]);
+    }
+
+    /// #2366: 一括リネームも同じ（Undo は `RestoreName`、Redo は `NewName`）。
+    #[test]
+    fn batch_rename_undo_restores_and_redo_creates() {
+        use crate::domain::file_system::RenameIntent;
+        let record = |fs: Arc<MockFileSystem>| batch_rename_record(fs);
+        assert_eq!(
+            intents_after(record, false),
+            vec![RenameIntent::RestoreName]
+        );
+        assert_eq!(intents_after(record, true), vec![RenameIntent::NewName]);
     }
 
     // ─── #703 perform_undo/perform_redo の in-flight ガード統合テスト ─────────────
