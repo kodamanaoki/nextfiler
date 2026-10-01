@@ -671,19 +671,44 @@ fn build_batch_rename_record(
     })
 }
 
-/// 一括リネームの項目ごとのタグ変更件数（旧パス対応）を、確定した `entries` と同順の列へ
-/// 並べ直す（#2358）。`spans` に無い項目は 0。合計が `total`（`tag_changes.len()`）と
-/// 合わなければ区切りとして使えないので `None`（警告を出す）。
+/// 一括リネームの項目ごとのタグ変更件数（`(旧パス, 件数)`、実績順）を、確定した `entries` の
+/// 区切りにする（#2358）。
+///
+/// **並べ替えはしない。** 件数は `tag_changes` の連続区間を指すので、件数だけを並べ替えても
+/// 変更列は実績順のままで、区間が別の項目を指してしまう。区間が正しいのは「実績の順 ==
+/// `entries` の順」のとき（どちらもプラン順: 実績は `apply_plan` がプラン順へ揃え、`entries` は
+/// `plan.applicable()` から組む）だけなので、ここでは旧パスを**順に**突き合わせて前提を確かめる。
+/// `entries` に無い項目は件数 0 なら読み飛ばす（変更を持たないので区間に影響しない）。順序が
+/// 合わない・件数を持つのに `entries` に無い・`entries` を覆いきれない・合計が `total`
+/// （`tag_changes.len()`）と合わないときは区切りとして使えないので `None`（警告を出す）。
 fn align_tag_spans(
     entries: &[RenamedEntry],
     spans: &[(PathBuf, usize)],
     total: usize,
 ) -> Option<Vec<usize>> {
-    let by_old: HashMap<&PathBuf, usize> = spans.iter().map(|(p, n)| (p, *n)).collect();
-    let aligned: Vec<usize> = entries
-        .iter()
-        .map(|e| by_old.get(&e.old_path).copied().unwrap_or(0))
-        .collect();
+    let mut aligned = Vec::with_capacity(entries.len());
+    for (old, n) in spans {
+        if entries
+            .get(aligned.len())
+            .is_some_and(|e| e.old_path == *old)
+        {
+            aligned.push(*n);
+        } else if *n != 0 {
+            log::warn!(
+                "一括リネームのタグ変更の区切りが記録の項目順と合わないため記録しない: {}",
+                old.display()
+            );
+            return None;
+        }
+    }
+    if aligned.len() != entries.len() {
+        log::warn!(
+            "一括リネームのタグ変更の区切り（{} 件）が記録の項目（{} 件）を覆わないため記録しない",
+            aligned.len(),
+            entries.len()
+        );
+        return None;
+    }
     let sum: usize = aligned.iter().sum();
     if sum != total {
         log::warn!(
@@ -1780,6 +1805,11 @@ impl UndoState {
     /// `tag_changes` はこの操作が実際に動かしたタグの付与（#1319）。**前向きの記録にだけ**
     /// 載る——Undo / Redo は積み直すレコードが既に自分の分を持っており、逆適用そのものは
     /// 呼び出し側（[`UndoController::handle_completion`]）がストアへ当てる。
+    ///
+    /// **テスト専用**（#2358）。本番の完了は [`Self::apply_completion_with_tag_spans`] を通す
+    /// ——こちらは一括リネームの項目ごとのタグ件数を渡さないので、本番で呼ぶと `tag_spans` が
+    /// 記録されず、部分失敗した Undo / Redo でタグを項目ごとに分けられなくなる。
+    #[cfg(test)]
     pub fn apply_completion(
         &mut self,
         job_id: JobId,
@@ -3395,8 +3425,9 @@ mod tests {
     }
 
     /// #2358: 一括リネームの前向き記録は、項目ごとのタグ変更件数を `entries` と同順で
-    /// `tag_spans` に載せる。1 番が欠けても（実績が 2 件）、`spans` に件数 0 の項目があっても、
-    /// 区切りは確定した `entries` に揃い合計が変更件数に一致する。合計が合わなければ `None`。
+    /// `tag_spans` に載せる。1 番が欠けても（実績が 2 件）、件数 0 の項目があっても、区切りは
+    /// 確定した `entries` に揃い合計が変更件数に一致する。合計が合わない・順序が違う（区間が
+    /// 別の項目を指す）・件数を持つ項目が記録に無いなら `None`。
     #[test]
     fn forward_batch_rename_records_tag_spans_aligned_to_entries() {
         let moved = |i: u32| TagKeyChange::Moved {
@@ -3405,7 +3436,7 @@ mod tests {
             tags: Vec::new(),
         };
         let old = |i: u32| PathBuf::from(format!("C:\\d\\old{i}.txt"));
-        let run = |changes: Vec<TagKeyChange>| {
+        let run = |changes: Vec<TagKeyChange>, spans: Vec<(PathBuf, usize)>| {
             let mut info = renamed_info(3, false);
             info.items.remove(0); // 1 番は改名できなかった。
             let mut s = UndoState::default();
@@ -3414,13 +3445,15 @@ mod tests {
                 id,
                 JobHistoryContext::ForwardBatchRename(pending_batch(local_fs(), 3)),
             );
-            // 実績順。1 番（記録されない）の件数や、件数 0 の 2 番を含む。
-            let spans = vec![(old(1), 7), (old(2), 0), (old(3), 2)];
             assert!(s.apply_completion_with_tag_spans(id, false, Some(info), changes, Some(spans)));
             s.undo_stack.pop().expect("積まれるべき")
         };
 
-        let entry = run(vec![moved(1), moved(2)]);
+        // 実績順。件数 0 の 2 番を含む。記録されない 1 番が件数 0 で混ざっても読み飛ばす。
+        let entry = run(
+            vec![moved(1), moved(2)],
+            vec![(old(1), 0), (old(2), 0), (old(3), 2)],
+        );
         let OperationRecord::BatchRename { undo, .. } = &entry.record else {
             panic!("BatchRename が返るべき");
         };
@@ -3429,7 +3462,28 @@ mod tests {
         assert_eq!(entry.tag_changes.len(), 2);
 
         // 合計が変更件数と合わないなら区切りは持たない。
-        assert_eq!(run(vec![moved(1), moved(2), moved(3)]).tag_spans, None);
+        assert_eq!(
+            run(
+                vec![moved(1), moved(2), moved(3)],
+                vec![(old(2), 0), (old(3), 2)]
+            )
+            .tag_spans,
+            None
+        );
+        // 順序が記録と違えば、件数だけ並べ替えても区間が別の項目を指すので持たない。
+        assert_eq!(
+            run(vec![moved(1), moved(2)], vec![(old(3), 2), (old(2), 0)]).tag_spans,
+            None
+        );
+        // 件数を持つ項目が記録に無い（変更列に記録外の項目の分が混ざる）なら持たない。
+        assert_eq!(
+            run(
+                vec![moved(1), moved(2)],
+                vec![(old(1), 1), (old(2), 0), (old(3), 1)]
+            )
+            .tag_spans,
+            None
+        );
 
         // spans を渡さない経路（他の種別・不明）は None。
         let mut s = UndoState::default();
