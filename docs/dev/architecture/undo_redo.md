@@ -516,6 +516,12 @@ Undo は `DescendedPlacement.origin`（器の実名 `rel_dir` と子の実名 `n
     ときは、全部を残りの側に置く（残りを取り消せば全タグが旧キーへ揃う）。
   - `apply_completion` と `follow_tags` は同じ判定関数を通す。片方だけで分けると、スタックと
     タグがずれる。
+  - 分けた残りには `HistoryEntry::unfinished` の印を付ける。**残りの再試行が 1 件も進まなければ、
+    毎回失敗する項目と見なして破棄し、警告トーストで知らせる**（`toast-undo-unfinished-dropped` /
+    `toast-redo-unfinished-dropped`）。残りの元パスは実在するので `targets_present` を通ってしまい、
+    戻すと `dot.` のような項目が履歴の先頭に居座って、それより古い操作へ二度と戻れなくなる。
+    部分失敗を経ていない記録の失敗は従来どおり戻す（NAS の瞬断などの一時的な失敗で履歴を失わない）。
+    進んだ回（全体・一部）は印を外して積み直す。
 
 ### 並列実行と「直前」の定義（#1475）
 
