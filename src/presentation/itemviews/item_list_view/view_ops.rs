@@ -212,6 +212,14 @@ impl ItemListView {
         }
     }
 
+    /// 記録した要求を捨てる（#1480）。背景ソートの結果がタブの非アクティブ化で捨てられたとき、
+    /// 要求だけが残るとメニューのチェックとヘッダーのトグル基準が実際の並びとずれたままになる。
+    pub fn forget_requested_sort(&self) {
+        if let Some(state) = unsafe { state_mut(self.handle) } {
+            state.sort.requested = None;
+        }
+    }
+
     /// 保存済みの列幅（#834・`ViewProperties.column_widths` 由来）をこのビューへ適用する。
     /// `widths` は列 config キー（"name" 等）→ **96dpi 論理 px**。未知キー・場所列キーは無視する。
     /// 上書きを ViewState に保持し、以後の列再構築（mode 切替・DPI 変更）でも維持する。ナビゲーション

@@ -10,25 +10,21 @@ pub struct ViewSettingsController;
 /// （Phase 1 の高速キーで体感ゼロ）。100万件規模で UI をブロックしないための閾値。
 const ASYNC_SORT_THRESHOLD: i32 = 50_000;
 
-/// ソート基準の巡回順（#1480）。`SortRole` の宣言順で、端では反対側へ回る。
-const SORT_ROLE_CYCLE: [SortRole; 5] = [
-    SortRole::Name,
-    SortRole::Size,
-    SortRole::ModifiedTime,
-    SortRole::CreatedTime,
-    SortRole::Type,
-];
-
-/// `role` の次（`forward`）/ 前の基準。
+/// `role` の次（`forward`）/ 前の基準（#1480）。巡回順は `SortRole` の宣言順
+/// （名前→サイズ→更新日時→作成日時→種類）で、端では反対側へ回る。
+///
+/// 表ではなく網羅 `match` で書くのは、`SortRole` に基準を足したときに巡回への載せ忘れを
+/// コンパイルエラーにするため（表だと載せ忘れた基準から先へ進めなくなるだけで気付けない）。
 fn cycled_sort_role(role: SortRole, forward: bool) -> SortRole {
-    let len = SORT_ROLE_CYCLE.len();
-    let index = SORT_ROLE_CYCLE.iter().position(|r| *r == role).unwrap_or(0);
-    let next = if forward {
-        (index + 1) % len
-    } else {
-        (index + len - 1) % len
+    use SortRole::*;
+    let (prev, next) = match role {
+        Name => (Type, Size),
+        Size => (Name, ModifiedTime),
+        ModifiedTime => (Size, CreatedTime),
+        CreatedTime => (ModifiedTime, Type),
+        Type => (CreatedTime, Name),
     };
-    SORT_ROLE_CYCLE[next]
+    if forward { next } else { prev }
 }
 
 impl ViewSettingsController {
@@ -696,37 +692,22 @@ mod tests {
 
     // ─── ソートコマンド（#1480） ───────────────────────────────────────────
 
-    /// 巡回は全基準を 1 周し、両端で反対側へ回る。`SortRole` に基準を足したのに巡回表へ
-    /// 載せ忘れると、その基準から先へ進めず名前へ飛ぶ——網羅は `match` で固定する。
+    /// 巡回は全基準を 1 周して先頭へ戻り、前へ回すと逆順になる（#1480）。
     #[test]
-    fn sort_role_cycle_covers_every_role_and_wraps_both_ways() {
-        for role in SORT_ROLE_CYCLE {
-            match role {
-                SortRole::Name
-                | SortRole::Size
-                | SortRole::ModifiedTime
-                | SortRole::CreatedTime
-                | SortRole::Type => {}
-            }
-        }
-        let mut seen = vec![SortRole::Name];
-        let mut role = SortRole::Name;
-        for _ in 1..SORT_ROLE_CYCLE.len() {
-            role = cycled_sort_role(role, true);
-            assert!(!seen.contains(&role), "1 周する前に戻った: {role:?}");
-            seen.push(role);
-        }
-        assert_eq!(
-            cycled_sort_role(role, true),
+    fn sort_role_cycle_visits_every_role_and_reverses() {
+        let all = [
             SortRole::Name,
-            "末尾の次は先頭"
-        );
-        assert_eq!(
-            cycled_sort_role(SortRole::Name, false),
-            role,
-            "先頭の前は末尾"
-        );
-        for r in SORT_ROLE_CYCLE {
+            SortRole::Size,
+            SortRole::ModifiedTime,
+            SortRole::CreatedTime,
+            SortRole::Type,
+        ];
+        let mut role = SortRole::Name;
+        for expected in all.iter().skip(1).chain(std::iter::once(&SortRole::Name)) {
+            role = cycled_sort_role(role, true);
+            assert_eq!(role, *expected);
+        }
+        for r in all {
             assert_eq!(cycled_sort_role(cycled_sort_role(r, true), false), r);
         }
     }
@@ -798,27 +779,62 @@ mod tests {
         );
     }
 
-    /// コマンドで要求したソートが、ヘッダーの昇降トグルの基準になる（#1480）。
-    ///
-    /// 背景ソート（#540 経路B）は完了までモデルを変えないので、要求をビューへ記録しないと
-    /// 「サイズ・降順」を要求した直後にサイズ列のヘッダーを押しても降順になる（モデルの
-    /// 名前・昇順を基準に「別の列＝昇順から」と決めるため）。記録はモデルより優先される。
+    /// 非アクティブになったタブ宛ての背景ソートの結果を捨てるとき、そのタブの要求も捨てる
+    /// （#1480）。残すと、タブへ戻ったときにメニューのチェック（要求値）が古い並びのままの
+    /// 一覧と食い違う。後続の要求で上書き済み（`in_flight_sort` が別ジョブ）なら触らない。
     #[test]
-    fn requested_sort_outranks_the_model_for_the_header_toggle() {
+    fn discarded_background_sort_forgets_the_request_of_its_tab() {
+        use crate::application::job_manager::{JobId, SortDoneCompletion};
+        use crate::presentation::windows::window_state::RolesController;
+        use std::path::PathBuf;
+
         let mut state = create_test_state();
-        seed(&mut state, 20, 5);
-        let lv = state.ui.pane_manager.panes[0]
-            .active_tab()
-            .list_view
-            .as_ref()
-            .expect("list view");
-        lv.note_requested_sort(SortRole::Size, true);
+        seed(&mut state, 5, 5);
+        // 背景ソートを投入した直後（要求は記録済み・モデルは未変更）の状態を作る。
+        let job = JobId::from_raw(7);
+        let (view_id, generation) = {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.in_flight_sort = Some(job);
+            (tab.view_id, tab.sort_generation)
+        };
+        let completion = |job_id| SortDoneCompletion {
+            job_id,
+            view_id,
+            generation,
+            role: SortRole::Size,
+            descending: true,
+            order: Vec::new(),
+        };
+        let request = |state: &WindowState| {
+            state.ui.pane_manager.panes[0].tabs[0]
+                .list_view
+                .as_ref()
+                .expect("list view")
+                .note_requested_sort(SortRole::Size, true)
+        };
+        request(&state);
+        // 完了前に別タブへ移る。
+        let other = state.ui.pane_manager.panes[0]
+            .add_tab(VirtualPath::from_physical(PathBuf::from(r"C:\other")));
+        state.ui.pane_manager.panes[0].set_active_tab_index(other);
+
+        // 上書き済みの古いジョブの完了は、後続の要求を消さない。
+        RolesController::handle_sort_done(&mut state, completion(JobId::from_raw(6)));
+        let tab = &state.ui.pane_manager.panes[0].tabs[0];
+        assert_eq!(tab.in_flight_sort, Some(job));
         assert_eq!(
-            lv.model_sort(),
-            Some((SortRole::Name, false)),
-            "モデルは未変更（前提）"
+            tab.list_view.as_ref().map(|lv| lv.current_sort()),
+            Some((SortRole::Size, true))
         );
-        assert_eq!(lv.current_sort(), (SortRole::Size, true));
+
+        RolesController::handle_sort_done(&mut state, completion(job));
+        let tab = &state.ui.pane_manager.panes[0].tabs[0];
+        assert_eq!(tab.in_flight_sort, None);
+        assert_eq!(
+            tab.list_view.as_ref().map(|lv| lv.current_sort()),
+            Some((SortRole::Name, false)),
+            "要求を捨て、チェックはモデルの実際の並びへ戻る"
+        );
     }
 
     // ─── 自然順ソート（#1357） ─────────────────────────────────────────────

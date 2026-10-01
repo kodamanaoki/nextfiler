@@ -4511,6 +4511,99 @@ mod tests {
         );
     }
 
+    /// ソートコマンド（#1480）が記録した要求が、実ビューのヘッダーの昇降トグルの基準になる。
+    ///
+    /// 背景ソート（#540 経路B）の完了前はモデルが古い並びのままなので、モデルの「名前・昇順」を
+    /// 基準にすると、要求済みの「名前・降順」から名前列を押しても降順のまま（トグルしない）。
+    /// 記録はモデルより優先され、新しい一覧（`set_model`）で既定へ戻る。モックでは測れない
+    /// （モックは `current_sort` を自前で書き直している）ので実ビューで固定する。
+    #[test]
+    fn requested_sort_is_the_header_toggle_base_until_a_new_listing() {
+        use crate::application::item_model::FileItemModel;
+        use crate::domain::{FileItem, FileType};
+        use std::path::PathBuf;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let listing = || {
+            FileItemModel::new(vec![FileItem::new(
+                "a.txt".to_string(),
+                PathBuf::from(r"C:.txt"),
+                FileType::File,
+                0,
+                None,
+                0,
+            )])
+        };
+        view.set_model(Box::new(listing()));
+
+        view.note_requested_sort(SortRole::Name, true);
+        let recorded = view.current_sort();
+        let model = view.model_sort();
+        // 名前列（左端）のヘッダーを押す。トグル基準は記録した「名前・降順」。
+        let name_x = unsafe { state_mut(view.handle) }
+            .map(|s| {
+                let index = s
+                    .metrics
+                    .columns
+                    .iter()
+                    .position(|c| c.column == columns::NAME)
+                    .expect("名前列");
+                (0..600)
+                    .find(|x| s.layouter.hit_test_column(*x) == Some(index))
+                    .expect("名前列のヘッダー位置")
+            })
+            .expect("view state");
+        let header_hit = header_click_to_pending_sort(view.handle, name_x, 1);
+        let toggled = view.take_pending_sort();
+
+        view.set_model(Box::new(listing()));
+        let after_new_listing = view.current_sort();
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+
+        assert_eq!(recorded, (SortRole::Name, true), "記録はモデルより優先");
+        assert_eq!(
+            model,
+            Some((SortRole::Name, false)),
+            "モデルは未変更（前提）"
+        );
+        assert!(header_hit, "名前列のヘッダーを押せている（前提）");
+        assert_eq!(
+            toggled,
+            Some((SortRole::Name, false)),
+            "要求済みの降順から昇順へトグルする"
+        );
+        assert_eq!(
+            after_new_listing,
+            (SortRole::Name, false),
+            "新しい一覧では記録を捨てて既定へ戻る"
+        );
+    }
+
     /// 背景 stat（#2327）で陳腐化が分かった行だけ、キャッシュ由来（stale）の上書きと比較キーを
     /// 外す。その場で測った（fresh）行には触らない。
     #[test]

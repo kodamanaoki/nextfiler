@@ -241,6 +241,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn note_requested_sort(&self, role: SortRole, descending: bool) {
         self.note_requested_sort(role, descending);
     }
+    fn forget_requested_sort(&self) {
+        self.forget_requested_sort();
+    }
     #[cfg(test)]
     fn model_sort(&self) -> Option<(SortRole, bool)> {
         self.model_sort()

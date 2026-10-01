@@ -364,6 +364,9 @@ pub trait ListViewOperation {
     /// ヘッダー以外の経路（ソートコマンド、#1480）で要求したソートを、次のヘッダークリックの
     /// トグル基準として記録する。既定 no-op。
     fn note_requested_sort(&self, _role: SortRole, _descending: bool) {}
+    /// 記録した要求を捨て、トグル基準とチェック表示をモデルの実際の並びへ戻す（#1480）。
+    /// 背景ソートの結果が適用されずに捨てられたときに使う。既定 no-op。
+    fn forget_requested_sort(&self) {}
     /// モデルが実際に持っているソート（要求の記録を見ない）。テスト専用。既定 `None`。
     #[cfg(test)]
     fn model_sort(&self) -> Option<(SortRole, bool)> {

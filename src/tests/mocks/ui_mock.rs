@@ -230,6 +230,9 @@ impl ListViewOperation for MockListView {
     fn set_model(&self, model: Box<dyn ItemModel>) {
         // 一覧反映: 旧状態をクリアし、モデルから件数・表示名・FileItem を取り込む。
         self.calls.lock().unwrap().push("set_model".to_string());
+        // 実ビューと同じく、新しい一覧ではソートの要求を捨てる（モデルは既定の名前・昇順）。
+        *self.requested_sort.lock().unwrap() = None;
+        *self.sort.lock().unwrap() = Default::default();
         let mut items = self.items.lock().unwrap();
         let mut model_items = self.model_items.lock().unwrap();
         items.clear();
@@ -516,6 +519,9 @@ impl ListViewOperation for MockListView {
         descending: bool,
     ) {
         *self.requested_sort.lock().unwrap() = Some((role, descending));
+    }
+    fn forget_requested_sort(&self) {
+        *self.requested_sort.lock().unwrap() = None;
     }
     #[cfg(test)]
     fn model_sort(&self) -> Option<(crate::application::item_model::SortRole, bool)> {
