@@ -18,6 +18,7 @@ use crate::application::job_manager::file_op;
 use crate::application::job_manager::{JobId, JobManager, TransferUndoInfo};
 use crate::application::tag_follow::{self, TagFollowPlan, TagKeyChange};
 use crate::domain::FileSystem;
+use crate::domain::error::AppError;
 use crate::domain::file_system::{
     DescendedPlacement, FileTimestamps, TransferSource, is_same_filesystem,
 };
@@ -1217,9 +1218,34 @@ fn split_history_outcome(
         tag_spans,
         unfinished,
     };
+    // 区切りが無いまま分けた残りは全タグを抱えている（戻った項目の分も）。それを捨てると、戻った
+    // 項目のタグが新しい名前のキーに取り残される。救済は「残りを取り消せば全タグが旧キーへ揃う」
+    // だけなので、この残りは破棄の対象（`unfinished`）にしない。
+    let rest_droppable = spans.is_some() || entry.tag_changes.is_empty();
     HistoryOutcome::Partial {
         done: Box::new(part(done_entries, done_changes, done_spans, false)),
-        rest: Box::new(part(rest_entries, rest_changes, rest_spans, true)),
+        rest: Box::new(part(rest_entries, rest_changes, rest_spans, rest_droppable)),
+    }
+}
+
+/// Undo / Redo の失敗が、**何度試しても同じ結果になる**種類か（#2358）。
+///
+/// 部分失敗の残りを破棄してよいのはこのときだけ。いまは名前の検証エラーだけを数える——
+/// 異常名 `dot.` を直した改名の戻しは、戻し先を `validate_new_file_name` が毎回弾く。
+/// キャンセル・シェルの［スキップ］・UAC の拒否（いずれも `OperationCancelled`）や使用中の
+/// ロック・アクセス拒否・ネットワークの失敗は、利用者の判断か一時的な状態なので数えない
+/// ——破棄すると、ロックを外した後でも戻せなくなる。報告される失敗は「最初の 1 件」なので、
+/// 残りに一時的に失敗した項目が混ざっていても、先頭が名前の検証エラーなら破棄される。
+fn failure_is_permanent(err: &AppError) -> bool {
+    matches!(err, AppError::InvalidFileName(_))
+}
+
+/// 部分失敗の残りを破棄したことを知らせる文言（`undo` は Undo か）。
+fn unfinished_dropped_message(undo: bool) -> String {
+    if undo {
+        crate::fl!("toast-undo-unfinished-dropped")
+    } else {
+        crate::fl!("toast-redo-unfinished-dropped")
     }
 }
 
@@ -1831,12 +1857,17 @@ impl UndoState {
         undo_info: Option<TransferUndoInfo>,
         tag_changes: Vec<TagKeyChange>,
     ) -> bool {
-        self.apply_completion_with_tag_spans(job_id, success, undo_info, tag_changes, None)
+        self.apply_completion_with_tag_spans(job_id, success, undo_info, tag_changes, None, false)
     }
 
     /// [`apply_completion`](Self::apply_completion) に、一括リネームの項目ごとのタグ変更件数
     /// （`(旧パス, 件数)`。#2358）を足した本体。`BatchRename` の前向き記録だけが使い、
     /// [`HistoryEntry::tag_spans`] へ entries と同順に並べ直して載せる。
+    ///
+    /// `permanent_failure` は、失敗が**何度試しても同じ結果になる**種類か（名前の検証エラー。
+    /// [`failure_is_permanent`]）。部分失敗の残り（[`HistoryEntry::unfinished`]）を破棄するのは
+    /// これが立っていて 1 件も進まなかったときだけ。キャンセル・シェルの［スキップ］・UAC の
+    /// 拒否・使用中のロックは利用者の判断や一時的な状態なので、残りを元のスタックへ戻す。
     pub fn apply_completion_with_tag_spans(
         &mut self,
         job_id: JobId,
@@ -1844,6 +1875,7 @@ impl UndoState {
         undo_info: Option<TransferUndoInfo>,
         tag_changes: Vec<TagKeyChange>,
         tag_spans: Option<Vec<(PathBuf, usize)>>,
+        permanent_failure: bool,
     ) -> bool {
         let Some(ctx) = self.pending.remove(&job_id) else {
             return false;
@@ -1982,9 +2014,10 @@ impl UndoState {
                 };
                 match split_history_outcome(&done, true, success, undo_info.as_ref()) {
                     HistoryOutcome::Whole => self.redo_stack.push(to_redo(done)),
-                    // 部分失敗の残りが再試行でも 1 件も進まなければ、毎回失敗する項目と見なして
-                    // 破棄する（[`HistoryEntry::unfinished`]）。戻すと履歴の先頭に居座る。
-                    HistoryOutcome::Unchanged if done.unfinished => {
+                    // 部分失敗の残りが再試行でも 1 件も進まず、失敗が決定的なら、毎回失敗する
+                    // 項目と見なして破棄する（[`HistoryEntry::unfinished`]）。戻すと履歴の先頭に
+                    // 居座る。キャンセル・スキップ・ロックは戻す（後で取り消せるように）。
+                    HistoryOutcome::Unchanged if done.unfinished && permanent_failure => {
                         self.dropped_unfinished = Some(true);
                     }
                     // 逆操作が失敗したらレコードを undo スタックへ戻し、状態整合を保つ。
@@ -2011,7 +2044,7 @@ impl UndoState {
                 };
                 match split_history_outcome(&done, false, success, undo_info.as_ref()) {
                     HistoryOutcome::Whole => self.undo_stack.push(to_undo(done)),
-                    HistoryOutcome::Unchanged if done.unfinished => {
+                    HistoryOutcome::Unchanged if done.unfinished && permanent_failure => {
                         self.dropped_unfinished = Some(false);
                     }
                     HistoryOutcome::Unchanged => self.redo_stack.push(done),
@@ -2080,6 +2113,30 @@ impl UndoController {
         success: bool,
         undo_info: Option<TransferUndoInfo>,
     ) {
+        Self::handle_completion_inner(state, job_id, op_type, success, false, undo_info);
+    }
+
+    /// [`Self::handle_completion`] に、失敗の**種類**を渡す本番の入口（#2358）。完了通知の
+    /// `result` から、失敗が決定的か（[`failure_is_permanent`]）を決めて履歴の解決へ運ぶ。
+    pub fn handle_completion_result(
+        state: &mut WindowState,
+        job_id: JobId,
+        op_type: usize,
+        result: Result<(), &AppError>,
+        undo_info: Option<TransferUndoInfo>,
+    ) {
+        let permanent = result.err().is_some_and(failure_is_permanent);
+        Self::handle_completion_inner(state, job_id, op_type, result.is_ok(), permanent, undo_info);
+    }
+
+    fn handle_completion_inner(
+        state: &mut WindowState,
+        job_id: JobId,
+        op_type: usize,
+        success: bool,
+        permanent_failure: bool,
+        undo_info: Option<TransferUndoInfo>,
+    ) {
         let changed_any = undo_info.as_ref().is_some_and(|i| i.changed_any);
         // タグ追従は履歴文脈を**消費する前**に決める（向きが文脈で決まるため）。
         let (tag_changes, tag_spans) =
@@ -2090,18 +2147,12 @@ impl UndoController {
             undo_info,
             tag_changes,
             tag_spans,
+            permanent_failure,
         );
         // 部分失敗の残りが再試行でも進まず破棄された（#2358）。黙って消すと、利用者には
         // 「取り消したはずの項目が残っているのに履歴から消えた」としか見えない。
         if let Some(undo) = state.ui.undo.dropped_unfinished.take() {
-            Self::toast_warning(
-                state,
-                if undo {
-                    crate::fl!("toast-undo-unfinished-dropped")
-                } else {
-                    crate::fl!("toast-redo-unfinished-dropped")
-                },
-            );
+            Self::toast_warning(state, unfinished_dropped_message(undo));
         }
         if !consumed
             && Self::is_recordable_mutation(op_type)
@@ -3317,12 +3368,26 @@ mod tests {
             assert_eq!(s.dropped_unfinished, None, "部分的に進んだ回は破棄しない");
 
             // 残りの再試行が 1 件も進まない（実績が空）。
-            complete_history(
-                &mut s,
-                ctx(rest.clone()),
-                false,
-                Some(batch_progress(undo, &[], &[])),
-            );
+            let retry = |s: &mut UndoState, permanent: bool| {
+                let id = JobId::from_raw(78);
+                s.pending.insert(id, ctx(rest.clone()));
+                assert!(s.apply_completion_with_tag_spans(
+                    id,
+                    false,
+                    Some(batch_progress(undo, &[], &[])),
+                    Vec::new(),
+                    None,
+                    permanent,
+                ));
+            };
+            // キャンセル・スキップ・ロックなど決定的でない失敗では破棄しない（ロックを外した後で
+            // 取り消せるように）。
+            let mut kept = UndoState::default();
+            retry(&mut kept, false);
+            assert_eq!(origin(&mut kept).len(), 1, "決定的でない失敗では残る");
+            assert_eq!(kept.dropped_unfinished, None);
+            // 名前の検証エラーのような決定的な失敗なら破棄して知らせる。
+            retry(&mut s, true);
             assert!(origin(&mut s).is_empty(), "残りは破棄される");
             assert_eq!(s.dropped_unfinished, Some(undo));
 
@@ -3334,17 +3399,66 @@ mod tests {
             assert!(!other[0].unfinished, "進んだ段は印を外す");
             assert_eq!(s.dropped_unfinished, None);
 
-            // 部分失敗を経ていない記録の失敗は従来どおり戻す。
+            // 部分失敗を経ていない記録の失敗は、決定的な失敗でも従来どおり戻す。
             let mut s = UndoState::default();
-            complete_history(
-                &mut s,
-                ctx(batch3(Vec::new(), None)),
+            let id = JobId::from_raw(79);
+            s.pending.insert(id, ctx(batch3(Vec::new(), None)));
+            assert!(s.apply_completion_with_tag_spans(
+                id,
                 false,
                 Some(batch_progress(undo, &[], &[])),
-            );
+                Vec::new(),
+                None,
+                true,
+            ));
             assert_eq!(origin(&mut s).len(), 1);
             assert_eq!(s.dropped_unfinished, None);
         }
+    }
+
+    /// #2358: タグ変更の区切りが無いまま分けた残りは全タグを抱えているので、破棄の対象にしない
+    /// （捨てると、戻った項目のタグが新しい名前のキーに取り残される）。区切りがあるか、タグ変更が
+    /// 無ければ対象にする。
+    #[test]
+    fn rest_split_without_tag_spans_is_not_droppable() {
+        let rest_of = |entry: HistoryEntry| match split_history_outcome(
+            &entry,
+            true,
+            false,
+            Some(&batch_progress(true, &[0], &[])),
+        ) {
+            HistoryOutcome::Partial { rest, .. } => rest.unfinished,
+            _ => panic!("部分失敗になるべき"),
+        };
+        assert!(!rest_of(batch3(vec![tag_moved(1)], None)));
+        assert!(rest_of(batch3(vec![tag_moved(1)], Some(vec![1, 0, 0]))));
+        assert!(rest_of(batch3(Vec::new(), None)));
+    }
+
+    /// #2358: 破棄してよい「決定的な失敗」は名前の検証エラーだけ。キャンセル（シェルの［スキップ］・
+    /// UAC の拒否も同じ形で届く）や I/O の失敗（使用中・アクセス拒否・ネットワーク）は数えない。
+    /// 知らせる文言は向きで分かれる（取り違えると Redo の破棄を「元に戻せない」と知らせる）。
+    #[test]
+    fn only_invalid_names_count_as_permanent_failures() {
+        assert!(failure_is_permanent(&AppError::InvalidFileName(
+            "dot.".into()
+        )));
+        assert!(!failure_is_permanent(&AppError::OperationCancelled));
+        assert!(!failure_is_permanent(&AppError::Io(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        ))));
+        assert_eq!(
+            unfinished_dropped_message(true),
+            crate::fl!("toast-undo-unfinished-dropped")
+        );
+        assert_eq!(
+            unfinished_dropped_message(false),
+            crate::fl!("toast-redo-unfinished-dropped")
+        );
+        assert_ne!(
+            unfinished_dropped_message(true),
+            unfinished_dropped_message(false)
+        );
     }
 
     /// #2358: Redo へ積む済みの部分は、戻しの実績（`a (2).txt` 等）で作り直す（#2353 と同じ）。
@@ -3550,7 +3664,14 @@ mod tests {
                 id,
                 JobHistoryContext::ForwardBatchRename(pending_batch(local_fs(), 3)),
             );
-            assert!(s.apply_completion_with_tag_spans(id, false, Some(info), changes, Some(spans)));
+            assert!(s.apply_completion_with_tag_spans(
+                id,
+                false,
+                Some(info),
+                changes,
+                Some(spans),
+                false
+            ));
             s.undo_stack.pop().expect("積まれるべき")
         };
 
