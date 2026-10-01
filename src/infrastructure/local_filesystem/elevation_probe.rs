@@ -1356,3 +1356,150 @@ fn probe_link_replace_backup_does_not_prompt() {
     assert!(sb.locked.join("a.txt").exists(), "既存は元の名前のまま");
     assert!(!sb.locked.join("a.txt.replaced").exists());
 }
+
+/// リンクで置き換える手順 3（退避の削除）とその巻き戻し（作ったリンクの恒久削除）が
+/// **両方とも**失敗する条件があるかを測る（#2362）。
+///
+/// - A: 既存が読み取り専用
+/// - B: 親が「作成はできるが削除はできない」ACL（ドロップボックス）で、既存だけに明示の F
+/// - C: A + B
+/// - D: 既存を FILE_SHARE_DELETE 付きで開いたまま
+///
+/// 手順は `replace_existing_with_link` と同じ API（`rename_without_elevation` → `create_link`
+/// → `delete_items_permanently`）を直接呼ぶ。窓が出たら `observe` が閉じる（＝キャンセル）。
+#[test]
+#[ignore = "実 FS とシェルを動かすライブ検証（#2362）"]
+fn probe_link_replace_both_deletes_fail() {
+    use crate::domain::file_system::WritableFileSystem;
+    use crate::domain::link::LinkKind;
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    let _com = ComScope::new();
+    let sid = {
+        let out = Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .expect("whoami");
+        let s = String::from_utf8_lossy(&out.stdout).to_string();
+        s.trim()
+            .rsplit(',')
+            .next()
+            .unwrap()
+            .trim_matches('"')
+            .to_string()
+    };
+    println!("SID={sid}");
+
+    for (label, readonly, dropbox, hold) in [
+        ("A 読み取り専用", true, false, false),
+        ("B ドロップボックス ACL", false, true, false),
+        ("C 読み取り専用 + ドロップボックス", true, true, false),
+        ("D 共有削除つきで開いたまま", false, false, true),
+        ("E ドロップボックス + 退避後に共有削除なしで開かれる", false, true, false),
+    ] {
+        let lock_after_rename = label.starts_with('E');
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("target.txt");
+        std::fs::write(&target, b"t").unwrap();
+        let dir = tmp.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let existing = dir.join("x.txt");
+        std::fs::write(&existing, b"old").unwrap();
+        if dropbox {
+            let out = Command::new("icacls")
+                .arg(&dir)
+                .args([
+                    "/inheritance:r",
+                    "/grant:r",
+                    &format!("*{sid}:(OI)(CI)(RX,WD,AD)"),
+                    "*S-1-5-18:(OI)(CI)F",
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let out = Command::new("icacls")
+                .arg(&existing)
+                .args(["/grant", &format!("*{sid}:F")])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+        if readonly {
+            let mut p = std::fs::metadata(&existing).unwrap().permissions();
+            p.set_readonly(true);
+            std::fs::set_permissions(&existing, p).unwrap();
+        }
+        let held = hold.then(|| {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(7) // READ | WRITE | DELETE
+                .open(&existing)
+                .unwrap()
+        });
+
+        println!("\n##### {label} #####");
+        let fs = LocalFileSystem::new();
+        let r1 = fs.rename_without_elevation(&existing, "x.txt.replaced");
+        println!("  1 退避: {r1:?}");
+        // 退避の後に他のプロセス（AV・プレビュー等）が共有削除なしで開いた競争を模す。
+        let _locked = (lock_after_rename && r1.is_ok()).then(|| {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3) // READ | WRITE（DELETE なし）
+                .open(dir.join("x.txt.replaced"))
+                .unwrap()
+        });
+        if r1.is_ok() {
+            let r2 = fs.create_link(&dir, "x.txt", &target, LinkKind::Symbolic { relative: false });
+            println!("  2 作成: {r2:?}");
+            if let Ok(link) = r2 {
+                let backup = dir.join("x.txt.replaced");
+                let (r3, w3) = observe("3 退避の削除", move || {
+                    LocalFileSystem::new().delete_items_permanently(
+                        std::slice::from_ref(&backup),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                });
+                println!("  3 退避の削除: {r3:?} 窓={}", w3.len());
+                for w in &w3 {
+                    println!("    窓: {:?} {:?} {:?}", w.class, w.title, w.children);
+                }
+                let (r4, w4) = observe("4 リンクの削除", move || {
+                    LocalFileSystem::new().delete_items_permanently(
+                        std::slice::from_ref(&link),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                });
+                println!("  4 リンクの削除（巻き戻し相当）: {r4:?} 窓={}", w4.len());
+                for w in &w4 {
+                    println!("    窓: {:?} {:?} {:?}", w.class, w.title, w.children);
+                }
+            }
+        }
+        drop(held);
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        println!("  dir の中身: {names:?}");
+
+        let _ = Command::new("icacls")
+            .arg(&dir)
+            .args(["/reset", "/T", "/C", "/Q"])
+            .output();
+        let _ = Command::new("attrib")
+            .args(["-r", "/s"])
+            .arg(dir.join("*"))
+            .output();
+    }
+}
