@@ -952,8 +952,9 @@ fn user_recycle_bin(volume: &Path) -> Option<PathBuf> {
 
 /// このプロセスのユーザー SID（`S-1-5-21-…` 形式）。引けなければ `None`。
 ///
-/// プロセスの間ずっと変わらないので 1 回だけ引く。
-fn current_user_sid() -> Option<&'static str> {
+/// プロセスの間ずっと変わらないので 1 回だけ引く。ACE を自分に向けて組むテスト
+/// （`create_links_tests`。#2359）も使う。
+pub fn current_user_sid() -> Option<&'static str> {
     static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     SID.get_or_init(query_user_sid).as_deref()
 }

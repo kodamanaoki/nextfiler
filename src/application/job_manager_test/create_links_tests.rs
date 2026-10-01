@@ -434,7 +434,13 @@ fn a_failed_replacement_restores_the_existing_item() {
         "作成に失敗したのに何かを消している: {calls:?}"
     );
     let completions = notifier.completions.lock().unwrap();
-    assert!(matches!(completions.last(), Some((_, Err(_)))));
+    match completions.last() {
+        Some((_, Err(message))) => assert!(
+            message.contains("privilege not held") && !message.starts_with("Could not put"),
+            "戻せたなら元の失敗をそのまま返す（包まない）: {message}"
+        ),
+        other => panic!("失敗で終わること: {other:?}"),
+    }
     let undos = notifier.transfer_undos.lock().unwrap();
     let info = undos
         .last()
@@ -443,6 +449,80 @@ fn a_failed_replacement_restores_the_existing_item() {
         .expect("実績は成否に関わらず載る");
     assert!(info.items.is_empty());
     assert!(!info.overwrote, "置き換えていないので上書きにも数えない");
+}
+
+/// 戻しが失敗したら、既存が**どの名前で残っているか**を元の失敗に添えて返す（#2359）。
+///
+/// 以前は戻しの失敗をログにしか出さず、利用者に届くのは元の失敗（作成の失敗・既存を消せない）
+/// だけだった——自分のファイルが `a.txt.replaced` に変わったことを知る手段が無い。巻き戻しの
+/// 入口 2 つ（作成の失敗・既存を消せない）の両方で測る。
+#[test]
+fn a_failed_restore_reports_where_the_existing_was_kept() {
+    for remove_fails in [false, true] {
+        let (existing, backup) = if remove_fails {
+            ("C:\\dst\\dir", "C:\\dst\\dir.replaced")
+        } else {
+            ("C:\\dst\\a.txt", "C:\\dst\\a.txt.replaced")
+        };
+        let fs = Arc::new(MockFileSystem::new(vec![existing]));
+        let items = if remove_fails {
+            fs.dir_paths.lock().unwrap().push(PathBuf::from(existing));
+            fs.dir_paths
+                .lock()
+                .unwrap()
+                .push(PathBuf::from("C:\\src\\dir"));
+            // 作成は通り、退避を消す段で失敗させる（空でないフォルダー）。
+            fs.set_nonempty_dir(PathBuf::from(backup));
+            sources(&fs, &[("C:\\src\\dir", "dir")])
+        } else {
+            fs.errors.lock().unwrap().insert(
+                PathBuf::from("C:\\src\\a.txt"),
+                "privilege not held".to_string(),
+            );
+            sources(&fs, &[("C:\\src\\a.txt", "a.txt")])
+        };
+        // 戻しの改名（退避名 → 元の名前）を失敗させる。
+        fs.errors
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from(backup), "name is taken".to_string());
+
+        let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+        let dest_fs: Arc<dyn FileSystem> = fs.clone();
+        mgr.request_create_links(
+            items,
+            PathBuf::from("C:\\dst"),
+            dest_fs,
+            LinkMode::HardOrJunction,
+            None,
+            TimestampTolerance::default(),
+        );
+        notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+        let completions = notifier.completions.lock().unwrap();
+        let message = match completions.last() {
+            Some((_, Err(message))) => message.clone(),
+            other => panic!("失敗で終わること（remove_fails={remove_fails}）: {other:?}"),
+        };
+        let expected = if remove_fails {
+            "Could not put dir back; it was kept as dir.replaced"
+        } else {
+            "Could not put a.txt back; it was kept as a.txt.replaced: "
+        };
+        assert!(
+            message.starts_with(expected),
+            "既存が残った名前を知らせること（remove_fails={remove_fails}）: {message}"
+        );
+        let cause = if remove_fails {
+            "not empty"
+        } else {
+            "privilege not held"
+        };
+        assert!(
+            message.contains(cause),
+            "元の失敗も落とさない（remove_fails={remove_fails}）: {message}"
+        );
+    }
 }
 
 /// 置き換えの退避と戻しは**昇格の UI を出しうる改名（`rename`）を使わない**（#2347）。
@@ -883,4 +963,95 @@ fn a_failed_replacement_on_the_real_local_fs_restores_the_folder() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(names, vec!["d".to_string()], "退避名は残らない");
+}
+
+/// 拒否 ACE を外してから tempdir を消させる。付けたままだと器を消せず後始末が残る。
+struct DenyAceGuard {
+    dir: PathBuf,
+    sid: &'static str,
+}
+
+impl Drop for DenyAceGuard {
+    fn drop(&mut self) {
+        let remove = |p: &std::path::Path| {
+            let _ = std::process::Command::new("icacls")
+                .args([
+                    &*p.to_string_lossy(),
+                    "/remove:d",
+                    &format!("*{}", self.sid),
+                ])
+                .output();
+        };
+        remove(&self.dir);
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for e in entries.flatten() {
+                remove(&e.path());
+            }
+        }
+    }
+}
+
+/// 巻き戻しの戻し先が埋まっていたら、既存が一時名で残ったことを知らせる（#2359）。
+///
+/// 実測した経路をそのまま組む: ジャンクションで既存ファイル `j` を「上書き」→ 退避
+/// （`j.replaced`）→ 器 `j` を作るが reparse point を書けない（子フォルダーへの書き込みを
+/// 拒否）→ 器も消せない（子の DELETE と親の FILE_DELETE_CHILD を拒否）→ 巻き戻しの改名先
+/// `j` が器で埋まっている。戻しは上書きしない改名（#2347）なので `AlreadyExists` で失敗し、
+/// 既存は `j.replaced` のまま残る。以前は完了通知が「アクセスが拒否されました」だけで、
+/// 既存の名前が変わったことはどこにも出なかった（シェル経由の改名だった #2347 以前は、
+/// `FOF_RENAMEONCOLLISION` で黙って `j (2)` になっていた）。
+#[test]
+fn a_junction_residue_does_not_silently_leave_the_existing_renamed() {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    let sid = crate::tests::recycle_bin::current_user_sid().expect("ユーザー SID");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let src_dir = dir.path().join("src");
+    let dst_dir = dir.path().join("dst");
+    std::fs::create_dir_all(src_dir.join("j")).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::write(dst_dir.join("j"), b"existing").unwrap();
+
+    let _guard = DenyAceGuard {
+        dir: dst_dir.clone(),
+        sid,
+    };
+    let icacls = |spec: String| {
+        let out = std::process::Command::new("icacls")
+            .args([&*dst_dir.to_string_lossy(), "/deny", &spec])
+            .output()
+            .expect("icacls の起動に失敗");
+        assert!(out.status.success(), "icacls {spec} が失敗した");
+    };
+    // 以後に作る子フォルダー（＝器）へだけ効く拒否。既存 `j` はファイルなので (CI) の外。
+    icacls(format!("*{sid}:(CI)(IO)(WA,WEA,WD,DE)"));
+    icacls(format!("*{sid}:(DC)"));
+
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let items = TransferSource::all_from(vec![src_dir.join("j")], vec!["j".to_string()], &fs);
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    mgr.request_create_links(
+        items,
+        dst_dir.clone(),
+        fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let completions = notifier.completions.lock().unwrap();
+    let message = match completions.last() {
+        Some((op, Err(message))) if *op == file_op::CREATE_LINKS => message.clone(),
+        other => panic!("置き換えは失敗で終わること: {other:?}"),
+    };
+    assert!(
+        message.starts_with("Could not put j back; it was kept as j.replaced"),
+        "既存が一時名で残ったことを知らせること: {message}"
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.join("j.replaced")).unwrap(),
+        b"existing",
+        "既存の中身は失われていないこと"
+    );
 }
