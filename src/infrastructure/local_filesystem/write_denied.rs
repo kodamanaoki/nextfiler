@@ -1,7 +1,7 @@
 //! 書き込み箇所で出たアクセス拒否を、専用の [`AppError::WriteAccessDenied`] へ写す（#2343）。
 //!
 //! 合流点が「書き込み箇所」なのは、`message_key` / `handle_error` / `FailureDetail` のような
-//! 下流で一律に写すと、読み取り（一覧・`open_read`・ハッシュ）の `Io(5)` にも「書き込めませんでした」
+//! 下流で一律に写すと、読み取り（一覧・`open_read`・ハッシュ）の `Io(5)` にも昇格の案内
 //! が出てしまい、読み取りの拒否と区別できないから。また下流では宛先がローカルかも分からない
 //! （ネットワークの場所は昇格しても直らないので専用の文言の対象外）。
 
@@ -51,6 +51,16 @@ mod tests {
 
     fn never_called(_: &Path) -> bool {
         panic!("is_network must not be called");
+    }
+
+    /// 複製の仕上げをシェルでやり直すのは**アクセス拒否だけ**（#1450、`transfer.rs` の利用側）。
+    /// `AlreadyExists` まで回すと、シェルの改名が上書き確認を出して既存を置き換えうる。
+    #[test]
+    fn is_access_denied_matches_only_access_denied() {
+        assert!(is_access_denied(&io(5)));
+        assert!(is_access_denied(&io(0x8007_0005_u32 as i32)));
+        assert!(!is_access_denied(&AppError::AlreadyExists("a".into())));
+        assert!(!is_access_denied(&io(32))); // ERROR_SHARING_VIOLATION
     }
 
     #[test]

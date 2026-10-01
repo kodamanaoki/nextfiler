@@ -309,7 +309,8 @@ fn write_7z(
     level: CompressionLevel,
     ctx: &WriteContext<'_>,
 ) -> Result<(), AppError> {
-    let mut writer = sevenz_rust2::ArchiveWriter::create(dest)
+    let file = create_archive_file(dest)?;
+    let mut writer = sevenz_rust2::ArchiveWriter::new(file)
         .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
     // `set_content_methods` は既定（LZMA2 のプリセット 6）を**置き換える**。#1454 以前は
@@ -5002,6 +5003,46 @@ mod tests {
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(32)),
             "{err:?}"
         );
+    }
+
+    /// 読み取り専用の既存ファイルを宛先にした圧縮は、形式を問わず `WriteAccessDenied`（#2343）。
+    /// ZIP は `create_archive_file`、7z は `write_7z` がそれを通すこと（`ArchiveWriter::create` に
+    /// 戻すと生の `Io(5)` になる）。
+    #[test]
+    fn compress_to_a_read_only_dest_is_write_access_denied() {
+        for (format, name) in [
+            (ArchiveFormat::Zip, "out.zip"),
+            (ArchiveFormat::SevenZ, "out.7z"),
+        ] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let src = temp_dir.path().join("a.txt");
+            fs::write(&src, b"a").unwrap();
+            let dest = temp_dir.path().join(name);
+            fs::write(&dest, b"x").unwrap();
+            let mut perms = fs::metadata(&dest).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&dest, perms).unwrap();
+
+            let result = compress_items(
+                std::slice::from_ref(&src),
+                &dest,
+                &CompressOptions::plain(format),
+                None,
+                None,
+                None,
+            );
+
+            // 後始末のため、表明の前に属性を戻す。
+            let mut perms = fs::metadata(&dest).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            fs::set_permissions(&dest, perms).unwrap();
+
+            assert!(
+                matches!(&result, Err(AppError::WriteAccessDenied(p)) if p.ends_with(name)),
+                "{format:?}: {result:?}"
+            );
+        }
     }
 
     /// **書庫を開く時点の失敗も、取り消した後ならキャンセルとして返す**（#2126）。

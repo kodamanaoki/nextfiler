@@ -1914,22 +1914,6 @@ fn settle_partial(temp_path: &Path, dest: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// 複製の仕上げをシェルでやり直すのは**アクセス拒否だけ**（#1450）。`AlreadyExists` まで
-    /// 回すと、シェルの改名が上書き確認を出して既存を置き換えうる（複製の契約は上書きしない）。
-    #[test]
-    fn duplicate_rename_fallback_only_on_access_denied() {
-        assert!(is_access_denied(&AppError::Io(
-            std::io::Error::from_raw_os_error(5)
-        )));
-        assert!(is_access_denied(&AppError::Io(
-            std::io::Error::from_raw_os_error(0x8007_0005_u32 as i32)
-        )));
-        assert!(!is_access_denied(&AppError::AlreadyExists("a".into())));
-        assert!(!is_access_denied(&AppError::Io(
-            std::io::Error::from_raw_os_error(32) // ERROR_SHARING_VIOLATION
-        )));
-    }
-
     /// シェルでやり直す改名は、衝突で別名にも黙った置換にもならず、昇格の要否をシェルに任せる
     /// （#1450。`FOFX_REQUIREELEVATION` は保護されていない場所でも UAC を強いる。self-review M2）。
     #[test]

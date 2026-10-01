@@ -61,18 +61,15 @@ pub fn create_shortcut(target: &Path, lnk_path: &Path) -> Result<(), AppError> {
         persist.Save(PCWSTR(lnk_w.as_ptr()), true).map_err(|e| {
             // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
             // ネットワークの場所などで写されなかった分は従来の文言のまま。
-            if crate::infrastructure::local_filesystem::win32_error_codes::win32_code(&e) == Some(5)
-            {
-                let mapped =
-                    crate::infrastructure::local_filesystem::write_denied::admin_required_or(
-                        AppError::Io(e.clone().into()),
-                        lnk_path,
-                    );
-                if matches!(mapped, AppError::WriteAccessDenied(_)) {
-                    return mapped;
-                }
+            let mapped = crate::infrastructure::local_filesystem::write_denied::admin_required_or(
+                AppError::Io(e.clone().into()),
+                lnk_path,
+            );
+            if matches!(mapped, AppError::WriteAccessDenied(_)) {
+                mapped
+            } else {
+                to_err(e)
             }
-            to_err(e)
         })?;
     }
     Ok(())
