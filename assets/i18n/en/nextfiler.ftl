@@ -705,31 +705,6 @@ cmd-tree-timestamp = Change folder timestamps
 # Command bar (#677)
 cmd-overflow = More commands
 
-# Shortcut hints shown in command bar tooltips and the overflow menu.
-# This app's shortcuts are single keys without modifiers.
-#
-# Values must match the binding table (BINDINGS in binding.rs). They are hand-written, so a
-# stale hint survived #855 handing `V` over to the viewer (#1288). command_registry's
-# accel_key_matches_the_binding_table cross-checks both catalogs mechanically.
-accel-edit-copy = C
-accel-edit-move = M
-accel-edit-delete = D
-accel-edit-delete-permanent = Shift+D
-accel-edit-rename = R
-accel-dir-new = K
-accel-file-properties = A
-accel-mark-pattern = G
-accel-mark-invert = Shift+Home
-accel-nav-up = Backspace
-accel-nav-back = Alt+←
-accel-nav-forward = Alt+→
-accel-nav-history-list = Alt+↓
-accel-pane-sync-to-other = O
-accel-pane-sync-from-other = Shift+O
-accel-pane-focus-other = F6
-accel-help-shortcuts = F1
-accel-user-commands = Shift+X
-
 # Shortcut cheat sheet dialog (#906).
 # The rows themselves are generated from the binding table and the command registry, so what
 # lives here is the "frame" (headings, column names, focus notes) plus the descriptions of the

@@ -714,7 +714,7 @@ mod tests {
         }
     }
 
-    /// 矢印は記号で表示する（既存の `accel-nav-back = Alt+←` と揃える）。
+    /// 矢印は記号で表示する（ツールチップの表記も同じ関数を通る）。
     /// それ以外は `format_chord` の正規形そのままで、往復性を壊していないことも押さえる。
     #[test]
     fn arrows_are_displayed_as_symbols() {

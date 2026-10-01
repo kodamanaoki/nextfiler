@@ -105,7 +105,7 @@ pub fn with_loader<T>(f: impl FnOnce(Option<&FluentLanguageLoader>) -> T) -> T {
 /// 受けないため、カタログのように動的な ID を引く場合に使う。
 ///
 /// **失敗を返さない**ので、呼び出し側は「キーが実在すること」を別の手段で保証すること
-/// （#1288 の `accel_keys_exist_in_both_catalogs` が一例）。返る文字列は 2 通りで、混同しやすい:
+/// （`cheat_sheet` の `every_message_key_is_translated_in_both_locales` が一例）。返る文字列は 2 通りで、混同しやすい:
 ///
 /// - **ローダー未初期化**（単体テスト・lock 失敗）: `message_id` をそのまま返す。
 /// - **初期化済みでキーが未定義**: `FluentLanguageLoader::get` が

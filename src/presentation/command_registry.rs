@@ -111,8 +111,6 @@ pub struct Command {
     /// ツールバーのボタングリフ。ツールバーに載らないコマンドは `None`（メニューバーは
     /// アイコンを持たない）。
     pub glyph: Option<u16>,
-    /// ツールチップ / メニューに併記するショートカット表記の i18n キー（`accel-*`）。無ければ `None`。
-    pub accel_key: Option<&'static str>,
     /// パレット検索用のエイリアス（[`name`](Self::name) の短縮形・別名）。0 個でもよい。
     ///
     /// コマンド名とエイリアスを合わせた語空間は**全体で一意**で、1 つの語は必ず 1 コマンドを
@@ -668,7 +666,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-file-open",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -685,7 +682,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-file-properties",
         menu_key: None,
         glyph: Some(glyph::MORE),
-        accel_key: Some("accel-file-properties"),
         aliases: &["attr"],
         in_palette: true,
         scope: Scope::List,
@@ -699,7 +695,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-nav-up",
         menu_key: None,
         glyph: Some(glyph::UP),
-        accel_key: Some("accel-nav-up"),
         // 「back」は履歴の戻る（[`menu::IDM_NAV_BACK`]、#900）へ譲る。親移動と履歴移動は
         // 別物なので、同じ語で両方が候補に出ると選び分けられない。
         aliases: &["up", "parent"],
@@ -718,7 +713,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-nav-back",
         menu_key: None,
         glyph: Some(glyph::BACK),
-        accel_key: Some("accel-nav-back"),
         aliases: &["back"],
         in_palette: true,
         scope: Scope::Any,
@@ -732,7 +726,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-nav-forward",
         menu_key: None,
         glyph: Some(glyph::FORWARD),
-        accel_key: Some("accel-nav-forward"),
         aliases: &["forward"],
         in_palette: true,
         scope: Scope::Any,
@@ -748,7 +741,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-nav-history-list",
         menu_key: None,
         glyph: Some(glyph::HISTORY),
-        accel_key: Some("accel-nav-history-list"),
         aliases: &["history", "dir-history"],
         in_palette: true,
         scope: Scope::Any,
@@ -762,15 +754,13 @@ pub const COMMANDS: &[Command] = &[
     // （#1575 の `intercept_exact_in_view`）でだけ横取りされ、単押しの矢印や `Shift+↑` の範囲選択は
     // 巻き込まない。`Ctrl` 段は「修飾キー + 英字は恒久予約」（#1379 の原則 2）の対象外で、
     // 空きキー一覧（#1381）の定義域にも入らないため、稀少な単押し / `Shift` 段を消費しない。
-    // `accel_key` はメニューバーにもツールチップにも掲載先が無いので持たない（F1 のチート
-    // シートは実効表から導く）。
+    // 既定キーは持たない（F1 のチートシートもツールチップも実効表から導く）。
     Command {
         id: menu::IDM_NAV_PREV_DRIVE,
         name: "prev-drive",
         name_key: "cmd-nav-prev-drive",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["drive-prev", "previous-drive"],
         in_palette: true,
         scope: Scope::Any,
@@ -784,7 +774,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-nav-next-drive",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["drive-next"],
         in_palette: true,
         scope: Scope::Any,
@@ -801,7 +790,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-pane-sync-to-other",
         menu_key: None,
         glyph: None,
-        accel_key: Some("accel-pane-sync-to-other"),
         aliases: &["sync-pane", "sync-other"],
         in_palette: true,
         scope: Scope::Any,
@@ -815,7 +803,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-pane-sync-from-other",
         menu_key: None,
         glyph: None,
-        accel_key: Some("accel-pane-sync-from-other"),
         aliases: &["sync-self", "sync-active"],
         in_palette: true,
         scope: Scope::Any,
@@ -833,7 +820,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-pane-swap",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["swap", "exchange"],
         in_palette: true,
         scope: Scope::Any,
@@ -855,7 +841,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-pane-open-in-other",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["other-pane", "open-other"],
         in_palette: true,
         scope: Scope::Any,
@@ -874,7 +859,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-pane-focus-other",
         menu_key: None,
         glyph: None,
-        accel_key: Some("accel-pane-focus-other"),
         aliases: &["switch-pane", "other-pane-focus"],
         in_palette: true,
         scope: Scope::Any,
@@ -888,7 +872,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-pane-focus-left",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["left-pane"],
         in_palette: true,
         scope: Scope::Any,
@@ -902,7 +885,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-pane-focus-right",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["right-pane"],
         in_palette: true,
         scope: Scope::Any,
@@ -916,7 +898,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-file-new-window",
         menu_key: Some("menu-file-new-window"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -930,7 +911,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-file-exit",
         menu_key: Some("menu-file-exit"),
         glyph: None,
-        accel_key: None,
         aliases: &["quit"],
         in_palette: true,
         scope: Scope::Any,
@@ -945,7 +925,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-copy",
         menu_key: Some("menu-edit-copy"),
         glyph: Some(glyph::COPY),
-        accel_key: Some("accel-edit-copy"),
         aliases: &["cp"],
         in_palette: true,
         scope: Scope::Any,
@@ -959,7 +938,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-move",
         menu_key: Some("menu-edit-move"),
         glyph: Some(glyph::MOVE),
-        accel_key: Some("accel-edit-move"),
         // 移動は出所の削除を伴うため、読み取り専用の場所からは行えない（#1328）。同じ状況でも
         // コピーは行えるので、そちらは `needs_target` のまま。横断集約一覧（`pinned://`）は
         // カレントの FS が読み取り専用でも対象は移動できる（#1644）。
@@ -993,7 +971,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-copy-keep-folders",
         menu_key: None,
         glyph: Some(glyph::COPY),
-        accel_key: None,
         aliases: &["copy-keepdir"],
         in_palette: true,
         scope: Scope::List,
@@ -1007,7 +984,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-move-keep-folders",
         menu_key: None,
         glyph: Some(glyph::MOVE),
-        accel_key: None,
         aliases: &["move-keepdir"],
         in_palette: true,
         scope: Scope::List,
@@ -1028,7 +1004,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-copy-flatten",
         menu_key: None,
         glyph: Some(glyph::COPY),
-        accel_key: None,
         aliases: &["copy-flat"],
         in_palette: true,
         scope: Scope::List,
@@ -1042,7 +1017,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-move-flatten",
         menu_key: None,
         glyph: Some(glyph::MOVE),
-        accel_key: None,
         aliases: &["move-flat"],
         in_palette: true,
         scope: Scope::List,
@@ -1059,7 +1033,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-copy-as",
         menu_key: None,
         glyph: Some(glyph::COPY),
-        accel_key: None,
         aliases: &["copy-rename"],
         in_palette: true,
         scope: Scope::Any,
@@ -1073,7 +1046,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-move-as",
         menu_key: None,
         glyph: Some(glyph::MOVE),
-        accel_key: None,
         aliases: &["move-rename"],
         in_palette: true,
         scope: Scope::Any,
@@ -1092,7 +1064,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-copy-filtered",
         menu_key: None,
         glyph: Some(glyph::COPY),
-        accel_key: None,
         aliases: &["copy-with-filter"],
         in_palette: true,
         scope: Scope::Any,
@@ -1106,7 +1077,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-move-filtered",
         menu_key: None,
         glyph: Some(glyph::MOVE),
-        accel_key: None,
         aliases: &["move-with-filter"],
         in_palette: true,
         scope: Scope::Any,
@@ -1124,7 +1094,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-copy-excluding",
         menu_key: None,
         glyph: Some(glyph::COPY),
-        accel_key: None,
         aliases: &["copy-with-exclude"],
         in_palette: true,
         scope: Scope::Any,
@@ -1138,7 +1107,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-move-excluding",
         menu_key: None,
         glyph: Some(glyph::MOVE),
-        accel_key: None,
         aliases: &["move-with-exclude"],
         in_palette: true,
         scope: Scope::Any,
@@ -1155,7 +1123,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-delete-filtered",
         menu_key: None,
         glyph: Some(glyph::DELETE),
-        accel_key: None,
         aliases: &["delete-with-filter"],
         in_palette: true,
         scope: Scope::Any,
@@ -1171,7 +1138,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-lift-contents",
         menu_key: None,
         glyph: Some(glyph::MOVE),
-        accel_key: None,
         aliases: &["lift", "move-content-up", "unnest"],
         in_palette: true,
         scope: Scope::List,
@@ -1185,7 +1151,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-delete",
         menu_key: Some("menu-edit-delete"),
         glyph: Some(glyph::DELETE),
-        accel_key: Some("accel-edit-delete"),
         aliases: &["del", "rm", "remove", "trash"],
         in_palette: true,
         scope: Scope::Any,
@@ -1199,7 +1164,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-delete-permanent",
         menu_key: Some("menu-edit-delete-permanent"),
         glyph: Some(glyph::DELETE),
-        accel_key: Some("accel-edit-delete-permanent"),
         aliases: &["wipe", "shred"],
         in_palette: true,
         scope: Scope::Any,
@@ -1213,7 +1177,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-rename",
         menu_key: Some("menu-edit-rename"),
         glyph: Some(glyph::RENAME),
-        accel_key: Some("accel-edit-rename"),
         aliases: &["ren"],
         in_palette: true,
         scope: Scope::Any,
@@ -1227,9 +1190,8 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-batch-rename",
         menu_key: Some("menu-batch-rename"),
         glyph: None,
-        accel_key: None,
         // `F2` / `R` は選択数で単一/一括を分岐する `IDM_EDIT_RENAME` に束縛されており、本コマンドは
-        // 常に一括ダイアログを開く明示経路。専用の既定キーは持たない（accel_key: None）。
+        // 常に一括ダイアログを開く明示経路。専用の既定キーは持たない。
         aliases: &["bulk-rename", "bulk"],
         in_palette: true,
         scope: Scope::Any,
@@ -1244,7 +1206,6 @@ pub const COMMANDS: &[Command] = &[
         menu_key: Some("menu-clipboard-copy"),
         glyph: Some(glyph::COPY),
         // キー割り当ては本 Issue の対象外（Ctrl+英字はインクリメンタルサーチ予約, #872）。
-        accel_key: None,
         aliases: &["clip-copy", "os-copy"],
         in_palette: true,
         scope: Scope::Any,
@@ -1258,7 +1219,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-clipboard-cut",
         menu_key: Some("menu-clipboard-cut"),
         glyph: Some(glyph::CUT),
-        accel_key: None,
         aliases: &["clip-cut", "os-cut", "cut"],
         in_palette: true,
         scope: Scope::Any,
@@ -1275,7 +1235,6 @@ pub const COMMANDS: &[Command] = &[
         menu_key: Some("menu-create-shortcut"),
         glyph: Some(glyph::LINK),
         // 既定のキー割当は持たない（`Ctrl`+英字はインクリメンタルサーチ予約, 単独英字も空きが無い）。
-        accel_key: None,
         aliases: &["shortcut", "link", "lnk"],
         in_palette: true,
         scope: Scope::Any,
@@ -1294,7 +1253,6 @@ pub const COMMANDS: &[Command] = &[
         menu_key: Some("menu-create-link"),
         glyph: Some(glyph::LINK),
         // 既定のキー割当は持たない（`Ctrl`+英字はインクリメンタルサーチ予約, 単独英字も空きが無い）。
-        accel_key: None,
         // `link` は `create-shortcut` が先に持っている（#882）ので、ここでは重ねない。
         aliases: &["symlink", "hardlink", "junction", "mklink"],
         in_palette: true,
@@ -1312,12 +1270,8 @@ pub const COMMANDS: &[Command] = &[
         menu_key: Some("menu-copy-path"),
         glyph: Some(glyph::COPY),
         // 既定のキー割当を持たない（#1288）。かつての `V` は #855 で登録ビューアー
-        // （`IDM_FILE_VIEW`）へ明け渡した。`accel-copy-path` を残すと、`V` を押すとビューアーが
-        // 起動するのに「フルパスのコピー (V)」と表示される。**ftl の行だけ消すのでは不足**で、
-        // `tr` は失敗せず `No localization for id: "accel-copy-path"` を画面へ出す（実測）。
-        // `[keybindings]` の `copy_path` で割り当て直せる（`accel-*` は手書きの既定表記なので、
-        // 再割当は反映されない）。
-        accel_key: None,
+        // （`IDM_FILE_VIEW`）へ明け渡した。`[keybindings]` の `copy_path` で割り当て直せ、
+        // ツールチップと「…」の表記は実効束縛表から導かれるので割り当てに追随する（#2372）。
         aliases: &["full-path", "path"],
         in_palette: true,
         scope: Scope::Any,
@@ -1332,7 +1286,6 @@ pub const COMMANDS: &[Command] = &[
         menu_key: Some("menu-copy-name"),
         glyph: Some(glyph::COPY),
         // 同上（#1288）。かつての `Shift+V` は `V`（ビューアー）への修飾フォールバックになった。
-        accel_key: None,
         aliases: &["file-name"],
         in_palette: true,
         scope: Scope::Any,
@@ -1349,7 +1302,6 @@ pub const COMMANDS: &[Command] = &[
         // 既定のキー割当を持たないコマンド（#863）。英字キーは 1 文字あたり単独と `Shift+` の
         // 2 枠しか無く（`Ctrl`+英字はインクリメンタルサーチ予約）、フルパスと名前のみで
         // `V` / `Shift+V` を使い切るため、こちらはメニュー / パレット専用にする。
-        accel_key: None,
         aliases: &["copy-folder-path", "folder-path", "dir-path"],
         in_palette: true,
         scope: Scope::Any,
@@ -1372,7 +1324,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-copy-path-quoted",
         menu_key: Some("menu-copy-path-quoted"),
         glyph: Some(glyph::COPY),
-        accel_key: None,
         aliases: &["quoted-path", "quote"],
         in_palette: true,
         scope: Scope::Any,
@@ -1386,7 +1337,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-copy-path-forward-slash",
         menu_key: Some("menu-copy-path-forward-slash"),
         glyph: Some(glyph::COPY),
-        accel_key: None,
         aliases: &["forward-slash", "slash-path", "unix-path"],
         in_palette: true,
         scope: Scope::Any,
@@ -1400,7 +1350,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-copy-path-double-backslash",
         menu_key: Some("menu-copy-path-double-backslash"),
         glyph: Some(glyph::COPY),
-        accel_key: None,
         aliases: &["double-backslash", "escaped-path"],
         in_palette: true,
         scope: Scope::Any,
@@ -1414,7 +1363,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-copy-path-extended",
         menu_key: Some("menu-copy-path-extended"),
         glyph: Some(glyph::COPY),
-        accel_key: None,
         aliases: &["long-path", "verbatim-path"],
         in_palette: true,
         scope: Scope::Any,
@@ -1428,7 +1376,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-copy-path-short",
         menu_key: Some("menu-copy-path-short"),
         glyph: Some(glyph::COPY),
-        accel_key: None,
         aliases: &["short-path", "8dot3"],
         in_palette: true,
         scope: Scope::Any,
@@ -1443,7 +1390,6 @@ pub const COMMANDS: &[Command] = &[
         menu_key: Some("menu-clipboard-paste"),
         glyph: Some(glyph::PASTE),
         // キー割り当ては本 Issue の対象外（Ctrl+英字はインクリメンタルサーチ予約, #873）。
-        accel_key: None,
         aliases: &["clip-paste", "paste"],
         in_palette: true,
         scope: Scope::Any,
@@ -1463,7 +1409,6 @@ pub const COMMANDS: &[Command] = &[
         // インクリメンタルサーチ予約, #872 / #873）うえ、#1379 の原則 1（空いているからと
         // いって配らない）に照らしても、宛先違いの変種へ単押しの空きを充てる場面ではない。
         // `[keybindings]` の `paste-into-folder` で割り当てられる。
-        accel_key: None,
         aliases: &["paste-into", "paste-to-folder"],
         in_palette: true,
         // 一覧の選択でしか意味を持たない（ツリーの選択はその場所そのもの）。
@@ -1480,9 +1425,7 @@ pub const COMMANDS: &[Command] = &[
         glyph: Some(glyph::MORE),
         // 既定のキー割当を持たない（#1288）。`Home` は全選択トグル（`IDM_SELECT_ALL_TOGGLE`、
         // 全選択 ⇄ 全解除）の束縛で、トグルしないこのコマンドとは別物（`menu.rs` 参照）。
-        // `accel-edit-select-all = Home` はコマンドバーの「…」に「すべて選択␉Home」と出て
-        // いたが、docs/dev/specs/operations/commands.md はこのコマンドを「メニューのみ」と定めている。
-        accel_key: None,
+        // docs/dev/specs/operations/commands.md はこのコマンドを「メニューのみ」と定めている。
         // `FileOpsHandler` が `WM_COMMAND(IDM_EDIT_SELECT_ALL)` を配線済み（#677）のためパレットにも
         // 載せる。有効条件は `needs_items` なので、項目のある文脈でだけ候補に現れる。
         aliases: &["all"],
@@ -1500,7 +1443,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-mark-pattern",
         menu_key: Some("menu-mark-pattern"),
         glyph: None,
-        accel_key: Some("accel-mark-pattern"),
         aliases: &["mark", "glob", "wildcard"],
         in_palette: true,
         scope: Scope::List,
@@ -1516,7 +1458,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-mark-pattern-preset",
         menu_key: Some("menu-mark-pattern-preset"),
         glyph: None,
-        accel_key: None,
         aliases: &["preset"],
         in_palette: true,
         scope: Scope::List,
@@ -1530,10 +1471,7 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-mark-pattern-toggle",
         menu_key: Some("menu-mark-pattern-toggle"),
         glyph: None,
-        // #1525 で既定キー `End` を手放した。`accel-*` は手書きの既定表記なので、残すと
-        // ツールチップと「…」メニューが効かないキーを名乗る（#855 の `accel-copy-path = V`
-        // と同じ壊れ方）。ftl の行も同時に消してある。
-        accel_key: None,
+        // #1525 で既定キー `End` を手放した。
         aliases: &["remark"],
         in_palette: true,
         scope: Scope::List,
@@ -1547,7 +1485,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-mark-invert",
         menu_key: Some("menu-mark-invert"),
         glyph: None,
-        accel_key: Some("accel-mark-invert"),
         aliases: &["invert"],
         in_palette: true,
         scope: Scope::List,
@@ -1562,7 +1499,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-mark-restore",
         menu_key: Some("menu-mark-restore"),
         glyph: None,
-        accel_key: None,
         aliases: &["restore-selection", "reselect"],
         in_palette: true,
         scope: Scope::List,
@@ -1577,7 +1513,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-mark-to-end",
         menu_key: Some("menu-mark-to-end"),
         glyph: None,
-        accel_key: None,
         aliases: &["mark-below"],
         in_palette: true,
         scope: Scope::List,
@@ -1591,7 +1526,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-mark-to-start",
         menu_key: Some("menu-mark-to-start"),
         glyph: None,
-        accel_key: None,
         aliases: &["mark-above"],
         in_palette: true,
         scope: Scope::List,
@@ -1605,7 +1539,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-mark-range-from-last",
         menu_key: Some("menu-mark-range-from-last"),
         glyph: None,
-        accel_key: None,
         aliases: &["mark-range"],
         in_palette: true,
         scope: Scope::List,
@@ -1620,7 +1553,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-mark-same-extension",
         menu_key: Some("menu-mark-same-extension"),
         glyph: None,
-        accel_key: None,
         aliases: &["similar", "same-ext"],
         in_palette: true,
         scope: Scope::List,
@@ -1634,7 +1566,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-mark-same-basename",
         menu_key: Some("menu-mark-same-basename"),
         glyph: None,
-        accel_key: None,
         aliases: &["similar-base", "same-base"],
         in_palette: true,
         scope: Scope::List,
@@ -1650,7 +1581,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-mark-copy-to-other",
         menu_key: Some("menu-mark-copy-to-other"),
         glyph: None,
-        accel_key: None,
         aliases: &["sourcetodest", "mark-to-other"],
         in_palette: true,
         scope: Scope::List,
@@ -1664,7 +1594,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-mark-copy-from-other",
         menu_key: Some("menu-mark-copy-from-other"),
         glyph: None,
-        accel_key: None,
         aliases: &["desttosource", "mark-from-other"],
         in_palette: true,
         scope: Scope::List,
@@ -1681,7 +1610,6 @@ pub const COMMANDS: &[Command] = &[
         menu_key: Some("menu-compare-mark"),
         glyph: None,
         // #1525 で既定キー `W` を手放した（理由は `mark-pattern-toggle` の注記と同じ）。
-        accel_key: None,
         aliases: &["diff", "compare-folders"],
         in_palette: true,
         scope: Scope::List,
@@ -1697,7 +1625,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-folder-sync",
         menu_key: Some("menu-folder-sync"),
         glyph: None,
-        accel_key: None,
         aliases: &["mirror"],
         in_palette: true,
         scope: Scope::Any,
@@ -1714,7 +1641,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-find-empty-folders",
         menu_key: Some("menu-find-empty-folders"),
         glyph: None,
-        accel_key: None,
         aliases: &["empty", "cleanup"],
         in_palette: true,
         scope: Scope::Any,
@@ -1731,7 +1657,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-search-saved-filter",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["saved-search", "find-preset"],
         in_palette: true,
         scope: Scope::Any,
@@ -1749,7 +1674,6 @@ pub const COMMANDS: &[Command] = &[
         menu_key: Some("menu-file-verify"),
         // コマンドバーには載せない（「ツール」系の扱いを #940 / #941 / #877 と揃える）。
         glyph: None,
-        accel_key: None,
         aliases: &["hash", "checksum", "sha256", "md5", "digest", "signature"],
         in_palette: true,
         scope: Scope::Any,
@@ -1767,7 +1691,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-compare-files",
         menu_key: Some("menu-compare-files"),
         glyph: None,
-        accel_key: None,
         aliases: &["external-diff"],
         in_palette: true,
         scope: Scope::Any,
@@ -1784,7 +1707,6 @@ pub const COMMANDS: &[Command] = &[
         menu_key: Some("menu-folder-size"),
         // コマンドバーには載せない（「ツール」系の扱いを #643 / #940 / #941 / #877 と揃える）。
         glyph: None,
-        accel_key: None,
         aliases: &["du", "calc-size"],
         in_palette: true,
         scope: Scope::Any,
@@ -1802,7 +1724,6 @@ pub const COMMANDS: &[Command] = &[
         menu_key: Some("menu-file-type-summary"),
         // コマンドバーには載せない（「ツール」系の扱いを #39 / #643 / #879 と揃える）。
         glyph: None,
-        accel_key: None,
         aliases: &["types", "extensions", "ext", "breakdown"],
         in_palette: true,
         scope: Scope::Any,
@@ -1819,7 +1740,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-export-list",
         menu_key: Some("menu-export-list"),
         glyph: None,
-        accel_key: None,
         aliases: &["csv", "tsv", "export"],
         in_palette: true,
         scope: Scope::Any,
@@ -1838,7 +1758,6 @@ pub const COMMANDS: &[Command] = &[
         menu_key: Some("menu-find-duplicates"),
         // コマンドバーには載せない（「ツール」系の扱いを #940 / #941 / #643 / #877 と揃える）。
         glyph: None,
-        accel_key: None,
         aliases: &["duplicates", "dupes", "dedupe", "identical"],
         in_palette: true,
         scope: Scope::Any,
@@ -1856,7 +1775,6 @@ pub const COMMANDS: &[Command] = &[
         // コマンドバーには載せない（#940 / #941 と同じ「ツール」系の扱い）ため glyph は持たない。
         // コンテキストメニューのアイコンは掲載側が明示する。
         glyph: None,
-        accel_key: None,
         aliases: &["terminal", "console", "shell", "powershell", "wt", "cmd"],
         in_palette: true,
         scope: Scope::Any,
@@ -1873,7 +1791,6 @@ pub const COMMANDS: &[Command] = &[
         menu_key: Some("menu-open-terminal-admin"),
         // 「ツール」系（#877 / #940 / #941）と同じくコマンドバーには載せない。
         glyph: None,
-        accel_key: None,
         aliases: &["admin-terminal", "elevated", "runas", "sudo"],
         in_palette: true,
         scope: Scope::Any,
@@ -1891,7 +1808,6 @@ pub const COMMANDS: &[Command] = &[
         // 「ツール」系（#877 / #940 / #941）と同じくコマンドバーには載せない。
         // コンテキストメニューのアイコンは掲載側が明示する。
         glyph: None,
-        accel_key: None,
         aliases: &["explorer", "file-explorer", "reveal", "open-folder"],
         in_palette: true,
         scope: Scope::Any,
@@ -1910,7 +1826,6 @@ pub const COMMANDS: &[Command] = &[
         menu_key: Some("menu-user-commands"),
         // 「ツール」系（#877 / #940 / #941）と同じくコマンドバーには載せない。
         glyph: None,
-        accel_key: Some("accel-user-commands"),
         aliases: &["launcher", "external", "tools"],
         in_palette: true,
         scope: Scope::Any,
@@ -1934,7 +1849,6 @@ pub const COMMANDS: &[Command] = &[
         menu_key: None,
         // 「ツール」系と同じくコマンドバーには載せない。
         glyph: None,
-        accel_key: None,
         aliases: &["quick-tag"],
         in_palette: true,
         scope: Scope::List,
@@ -1950,7 +1864,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-clear-tags",
         menu_key: Some("menu-tags-clear"),
         glyph: None,
-        accel_key: None,
         aliases: &["untag", "remove-tags"],
         in_palette: true,
         scope: Scope::List,
@@ -1967,7 +1880,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-new-temporary-tag",
         menu_key: Some("menu-tags-new-temporary"),
         glyph: None,
-        accel_key: None,
         aliases: &["temp-tag", "work-set"],
         in_palette: true,
         scope: Scope::List,
@@ -1982,7 +1894,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-restore",
         menu_key: Some("menu-edit-restore"),
         glyph: None,
-        accel_key: None,
         aliases: &["undelete"],
         in_palette: true,
         scope: Scope::Any,
@@ -1996,7 +1907,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-restore-all",
         menu_key: Some("menu-edit-restore-all"),
         glyph: None,
-        accel_key: None,
         aliases: &["undelete-all"],
         in_palette: true,
         scope: Scope::Any,
@@ -2014,7 +1924,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-empty-recycle-bin",
         menu_key: Some("menu-edit-empty-recycle-bin"),
         glyph: None,
-        accel_key: None,
         aliases: &["empty-trash", "empty-bin"],
         in_palette: true,
         scope: Scope::Any,
@@ -2030,7 +1939,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-go-recycle-bin",
         menu_key: Some("menu-go-recycle-bin"),
         glyph: None,
-        accel_key: None,
         // `trash` は削除（`IDM_EDIT_DELETE`）が先に持っている。ごみ箱を「開く」入口が
         // 「送る」操作と同じ語を分け合うことはできないので取りに行かない（#1528 の語空間）。
         aliases: &["bin", "recycle"],
@@ -2046,7 +1954,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-undo",
         menu_key: Some("menu-edit-undo"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -2060,7 +1967,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-edit-redo",
         menu_key: Some("menu-edit-redo"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -2075,7 +1981,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-dir-new",
         menu_key: Some("menu-dir-new"),
         glyph: Some(glyph::NEW_FOLDER),
-        accel_key: Some("accel-dir-new"),
         aliases: &["mkdir", "new-dir"],
         in_palette: true,
         scope: Scope::Any,
@@ -2091,7 +1996,6 @@ pub const COMMANDS: &[Command] = &[
         glyph: Some(glyph::NEW_FOLDER),
         // 既定キーは配らない（#1412）。ダイアログの Shift+Enter が主入口で、修飾 + 英字は
         // インクリメンタルサーチのために恒久予約されている（#1379 の棚卸し）。
-        accel_key: None,
         aliases: &["mkdir-move", "new-dir-with-selection"],
         in_palette: true,
         scope: Scope::Any,
@@ -2105,7 +2009,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-register-folder",
         menu_key: Some("menu-register-folder"),
         glyph: None,
-        accel_key: None,
         aliases: &["bookmark", "favorite"],
         in_palette: true,
         scope: Scope::Any,
@@ -2119,7 +2022,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-show-registered-folders",
         menu_key: Some("menu-show-registered-folders"),
         glyph: None,
-        accel_key: None,
         aliases: &["bookmarks", "favorites"],
         in_palette: true,
         scope: Scope::Any,
@@ -2137,7 +2039,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-file-new",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["touch"],
         in_palette: true,
         scope: Scope::Any,
@@ -2151,7 +2052,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-file-edit",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["editor"],
         in_palette: true,
         scope: Scope::List,
@@ -2166,7 +2066,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-file-info",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         // `properties` 系はここが持つ（#1528）——エクスプローラーの「プロパティ」と同じものを
         // 出すのはこちらだからである。`shell-properties` は #1528 以前のコマンド名で、既存の
         // `[keybindings]` をそのまま動かすために残す（`by_name` がエイリアスまで見る）。
@@ -2190,7 +2089,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-file-duplicate",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         // 複製先は対象と同じフォルダーなので、対象を書ける場所かどうかがそのまま可否になる
         // （#1328）。検索結果などの合成ビューは実体のある宛先を持たないので追加で弾く（#2256）。
         aliases: &["dup", "clone"],
@@ -2206,7 +2104,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-file-execute",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["run", "exec", "launch"],
         in_palette: true,
         scope: Scope::Any,
@@ -2220,7 +2117,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-file-view",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["viewer"],
         in_palette: true,
         scope: Scope::Any,
@@ -2237,7 +2133,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-file-compress",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["zip", "archive"],
         in_palette: true,
         scope: Scope::List,
@@ -2251,7 +2146,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-file-extract",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["unzip", "decompress", "unpack"],
         in_palette: true,
         scope: Scope::List,
@@ -2265,7 +2159,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-file-split",
         menu_key: Some("menu-file-split"),
         glyph: None,
-        accel_key: None,
         aliases: &["divide"],
         in_palette: true,
         scope: Scope::List,
@@ -2279,7 +2172,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-file-join",
         menu_key: Some("menu-file-join"),
         glyph: None,
-        accel_key: None,
         aliases: &["merge", "concat"],
         in_palette: true,
         scope: Scope::List,
@@ -2293,7 +2185,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-file-timestamp",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         // タイムスタンプの変更は対象そのものへの書き込み（#1328）。
         aliases: &["mtime", "date"],
         in_palette: true,
@@ -2308,7 +2199,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-file-unblock",
         menu_key: Some("menu-file-unblock"),
         glyph: None,
-        accel_key: None,
         // Zone.Identifier の削除は対象そのものへの書き込み。
         aliases: &["zone", "motw", "remove-zone-id"],
         in_palette: true,
@@ -2323,7 +2213,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-pin-folder",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["pin", "unpin"],
         in_palette: true,
         scope: Scope::Any,
@@ -2338,7 +2227,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-transfer-registered-copy",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["transfer-copy"],
         in_palette: true,
         scope: Scope::List,
@@ -2352,7 +2240,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-transfer-registered-move",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["transfer-move"],
         in_palette: true,
         scope: Scope::List,
@@ -2372,16 +2259,14 @@ pub const COMMANDS: &[Command] = &[
     // - `enabled: always`: メニューバー・パレットのどちらにも出さないので述語は参照されない。
     //   文脈依存にすると [`apply_menu_enable`] が（`hmenu` に無い id への no-op とはいえ）
     //   毎回走査対象に数えるだけになる。
-    // - `accel_key: None`: `accel-*` は**手書きのキー表記**で、掲載先（メニュー・ツールチップ）が
-    //   ある項目だけが持つ。ショートカット一覧はキー表記を束縛テーブルから機械的に導くため
-    //   これを読まない。ここへ足すと「実装と乖離しない」という本 Issue の目的に逆行する。
+    // - キー表記: ショートカット一覧もツールチップも束縛テーブルから機械的に導く。ここに
+    //   手書きの表記は持たない（「実装と乖離しない」という本 Issue の目的）。
     Command {
         id: menu::IDM_EDIT_RENAME_INLINE,
         name: "rename-inline",
         name_key: "cmd-edit-rename-inline",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -2395,7 +2280,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-select-toggle",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::List,
@@ -2409,7 +2293,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-select-all-toggle",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::List,
@@ -2428,7 +2311,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-cursor-first",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["top"],
         in_palette: true,
         scope: Scope::Any,
@@ -2442,7 +2324,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-cursor-last",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["bottom"],
         in_palette: true,
         scope: Scope::Any,
@@ -2456,7 +2337,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-extend-to-first",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -2470,7 +2350,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-extend-to-last",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -2484,7 +2363,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-nav-goto",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -2498,7 +2376,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-nav-root",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -2514,7 +2391,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-omnibar-edit",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["address-bar", "address"],
         in_palette: true,
         scope: Scope::Any,
@@ -2532,7 +2408,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-single-pane",
         menu_key: Some("menu-view-single-pane"),
         glyph: None,
-        accel_key: None,
         aliases: &["one-pane", "unsplit"],
         in_palette: true,
         scope: Scope::Any,
@@ -2546,7 +2421,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-dual-pane",
         menu_key: Some("menu-view-dual-pane"),
         glyph: None,
-        accel_key: None,
         // `split` は単独ではファイルの分割（`cmd-file-split`）が持っている。
         aliases: &["two-pane", "split-pane"],
         in_palette: true,
@@ -2561,7 +2435,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-new",
         menu_key: Some("menu-tab-new"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -2575,7 +2448,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-close",
         menu_key: Some("menu-tab-close"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -2589,7 +2461,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-prev",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -2603,7 +2474,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-next",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -2625,7 +2495,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-open-in-new-tab",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -2653,7 +2522,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-duplicate",
         menu_key: Some("menu-tab-duplicate"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -2667,7 +2535,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-move-to-other-pane",
         menu_key: Some("menu-tab-move-to-other-pane"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -2681,7 +2548,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-copy-to-other-pane",
         menu_key: Some("menu-tab-copy-to-other-pane"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -2695,7 +2561,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-close-others",
         menu_key: Some("menu-tab-close-others"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -2709,7 +2574,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-close-left",
         menu_key: Some("menu-tab-close-left"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -2723,7 +2587,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-close-right",
         menu_key: Some("menu-tab-close-right"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -2740,7 +2603,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-reopen-closed",
         menu_key: Some("menu-tab-reopen-closed"),
         glyph: None,
-        accel_key: None,
         aliases: &["undo-close-tab"],
         in_palette: true,
         scope: Scope::Any,
@@ -2759,7 +2621,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-list",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["tabs", "switch-tab"],
         in_palette: true,
         scope: Scope::Any,
@@ -2773,7 +2634,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-move-left",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -2787,7 +2647,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-move-right",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -2804,7 +2663,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-select-1",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -2818,7 +2676,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-select-2",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -2832,7 +2689,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-select-3",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -2846,7 +2702,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-select-4",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -2860,7 +2715,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-select-5",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -2874,7 +2728,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-select-6",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -2888,7 +2741,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-select-7",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -2902,7 +2754,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-select-8",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -2916,7 +2767,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-select-last",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -2935,7 +2785,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-toggle-lock",
         menu_key: Some("menu-tab-toggle-lock"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -2952,7 +2801,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-set-save",
         menu_key: Some("menu-tab-set-save"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -2966,7 +2814,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-set-open",
         menu_key: Some("menu-tab-set-open"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -2980,7 +2827,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-set-append",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -2994,7 +2840,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-set-delete",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -3011,7 +2856,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tab-rename",
         menu_key: Some("menu-tab-rename"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -3026,7 +2870,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tree-info",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         // `folder-info` は #1528 以前のコマンド名（既存の `[keybindings]` を動かすために残す）。
         aliases: &["folder-info"],
         in_palette: false,
@@ -3041,7 +2884,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tree-attributes",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Tree,
@@ -3055,7 +2897,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tree-timestamp",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Tree,
@@ -3070,7 +2911,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-refresh",
         menu_key: Some("menu-view-refresh"),
         glyph: None,
-        accel_key: None,
         aliases: &["reload"],
         in_palette: true,
         scope: Scope::Any,
@@ -3084,7 +2924,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-search",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["find", "grep"],
         in_palette: true,
         scope: Scope::Any,
@@ -3100,7 +2939,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-auto-update",
         menu_key: Some("menu-view-auto-update"),
         glyph: None,
-        accel_key: None,
         aliases: &["auto-update", "pause-watch"],
         in_palette: true,
         scope: Scope::Any,
@@ -3119,7 +2957,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-tree",
         menu_key: Some("menu-view-tree"),
         glyph: None,
-        accel_key: None,
         aliases: &["tree", "tree-view", "tree-pane"],
         in_palette: true,
         scope: Scope::Any,
@@ -3140,7 +2977,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tree-reveal-current",
         menu_key: Some("menu-tree-reveal-current"),
         glyph: None,
-        accel_key: None,
         // `reveal` は使えない——`open-in-explorer`（エクスプローラーで開く＝reveal in Explorer）が
         // 既に押さえており、語空間は全体で一意（#1355）。
         aliases: &["reveal-current", "tree-sync"],
@@ -3158,7 +2994,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tree-collapse-all",
         menu_key: Some("menu-tree-collapse-all"),
         glyph: None,
-        accel_key: None,
         aliases: &["collapse-all", "collapse"],
         in_palette: true,
         scope: Scope::Any,
@@ -3175,7 +3010,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-tree-collapse-others",
         menu_key: Some("menu-tree-collapse-others"),
         glyph: None,
-        accel_key: None,
         // `collapse` / `collapse-all` は `tree-collapse-all` が押さえている（語空間は全体で
         // 一意・#1355）。
         aliases: &["collapse-others"],
@@ -3193,7 +3027,6 @@ pub const COMMANDS: &[Command] = &[
         glyph: None,
         // 既定キーは配らない（#1379 の棚卸し方針。空きがあっても配らない）。`[keybindings]` で
         // `toggle-toolbar` と書けば束縛できる。
-        accel_key: None,
         aliases: &["toolbar", "command-bar"],
         in_palette: true,
         scope: Scope::Any,
@@ -3208,7 +3041,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-status-bar",
         menu_key: Some("menu-view-status-bar"),
         glyph: None,
-        accel_key: None,
         // `statusbar` は足さない——`by_name` が区切り文字を無視して引くので `status-bar` と
         // 同じ語になり、`aliases_are_globally_unique` が衝突として落とす。
         aliases: &["status-bar"],
@@ -3224,7 +3056,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-grid",
         menu_key: Some("menu-view-grid"),
         glyph: Some(glyph::GRID),
-        accel_key: None,
         aliases: &["grid", "thumbnails", "gallery"],
         in_palette: true,
         scope: Scope::Any,
@@ -3239,7 +3070,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-icon-size-medium",
         menu_key: Some("menu-view-icon-size-medium"),
         glyph: None,
-        accel_key: None,
         aliases: &["medium-icons"],
         in_palette: true,
         scope: Scope::Any,
@@ -3255,7 +3085,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-icon-size-large",
         menu_key: Some("menu-view-icon-size-large"),
         glyph: None,
-        accel_key: None,
         aliases: &["large-icons"],
         in_palette: true,
         scope: Scope::Any,
@@ -3269,7 +3098,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-icon-size-extra-large",
         menu_key: Some("menu-view-icon-size-extra-large"),
         glyph: None,
-        accel_key: None,
         aliases: &["extra-large-icons", "huge-icons"],
         in_palette: true,
         scope: Scope::Any,
@@ -3283,7 +3111,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-sort-name",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -3297,7 +3124,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-sort-size",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -3311,7 +3137,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-sort-modified",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["sort-by-date"],
         in_palette: true,
         scope: Scope::Any,
@@ -3325,7 +3150,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-sort-created",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -3339,7 +3163,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-sort-type",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["sort-by-extension"],
         in_palette: true,
         scope: Scope::Any,
@@ -3353,7 +3176,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-sort-ascending",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["ascending"],
         in_palette: true,
         scope: Scope::Any,
@@ -3367,7 +3189,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-sort-descending",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["descending"],
         in_palette: true,
         scope: Scope::Any,
@@ -3381,7 +3202,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-sort-next-role",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["next-sort"],
         in_palette: true,
         scope: Scope::Any,
@@ -3395,7 +3215,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-sort-prev-role",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["previous-sort"],
         in_palette: true,
         scope: Scope::Any,
@@ -3409,7 +3228,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-sort-menu",
         menu_key: Some("menu-view-sort-menu"),
         glyph: None,
-        accel_key: None,
         aliases: &["sort"],
         in_palette: true,
         scope: Scope::Any,
@@ -3423,7 +3241,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-group-none",
         menu_key: Some("menu-view-group-none"),
         glyph: None,
-        accel_key: None,
         aliases: &["ungroup", "no-group"],
         in_palette: true,
         scope: Scope::Any,
@@ -3439,7 +3256,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-group-name",
         menu_key: Some("menu-view-group-name"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -3453,7 +3269,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-group-type",
         menu_key: Some("menu-view-group-type"),
         glyph: None,
-        accel_key: None,
         aliases: &["group-by-extension"],
         in_palette: true,
         scope: Scope::Any,
@@ -3467,7 +3282,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-group-modified",
         menu_key: Some("menu-view-group-modified"),
         glyph: None,
-        accel_key: None,
         aliases: &["group-by-date"],
         in_palette: true,
         scope: Scope::Any,
@@ -3481,7 +3295,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-group-created",
         menu_key: Some("menu-view-group-created"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -3495,7 +3308,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-group-size",
         menu_key: Some("menu-view-group-size"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -3509,7 +3321,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-show-hidden",
         menu_key: Some("menu-view-show-hidden"),
         glyph: Some(glyph::SHOW_HIDDEN),
-        accel_key: None,
         aliases: &["hidden", "dotfiles", "show-hidden"],
         in_palette: true,
         scope: Scope::Any,
@@ -3528,7 +3339,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-flatten-subfolders",
         menu_key: Some("menu-view-flatten-subfolders"),
         glyph: None,
-        accel_key: None,
         aliases: &["flatten", "subfolders", "unfold", "deep"],
         in_palette: true,
         scope: Scope::Any,
@@ -3544,7 +3354,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-suspend-global-hide",
         menu_key: Some("menu-view-suspend-global-hide"),
         glyph: None,
-        accel_key: None,
         aliases: &["show-everything", "suspend-global-hide"],
         in_palette: true,
         scope: Scope::Any,
@@ -3564,7 +3373,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-filter-preset",
         menu_key: Some("menu-filter-preset"),
         glyph: None,
-        accel_key: None,
         aliases: &["quick-filter", "filter-by-preset"],
         in_palette: true,
         scope: Scope::List,
@@ -3582,7 +3390,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-toggle-held-filter",
         menu_key: Some("menu-toggle-held-filter"),
         glyph: None,
-        accel_key: None,
         aliases: &["hold-filter", "pin-filter", "sticky-filter"],
         in_palette: true,
         scope: Scope::List,
@@ -3599,7 +3406,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-toggle-held-filter-scope",
         menu_key: Some("menu-toggle-held-filter-scope"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::List,
@@ -3613,7 +3419,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-preview",
         menu_key: Some("menu-view-preview"),
         glyph: None,
-        accel_key: None,
         aliases: &["preview", "peek"],
         in_palette: true,
         scope: Scope::Any,
@@ -3631,7 +3436,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-preview-encoding",
         menu_key: Some("menu-preview-encoding"),
         glyph: None,
-        accel_key: None,
         // `charset` は文字コード一般を指す語だが、これを扱うコマンドは他に無いので競合しない。
         aliases: &["charset", "codepage"],
         in_palette: true,
@@ -3649,7 +3453,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-preview-load-full",
         menu_key: Some("menu-preview-load-full"),
         glyph: None,
-        accel_key: None,
         aliases: &["load-full-text", "preview-full"],
         in_palette: true,
         scope: Scope::Any,
@@ -3669,7 +3472,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-preview-rotate-left",
         menu_key: Some("menu-preview-rotate-left"),
         glyph: None,
-        accel_key: None,
         aliases: &["rotate-left", "preview-rotate-ccw"],
         in_palette: true,
         scope: Scope::Any,
@@ -3683,7 +3485,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-preview-rotate-right",
         menu_key: Some("menu-preview-rotate-right"),
         glyph: None,
-        accel_key: None,
         aliases: &["rotate-right", "preview-rotate-cw"],
         in_palette: true,
         scope: Scope::Any,
@@ -3697,7 +3498,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-preview-flip-horizontal",
         menu_key: Some("menu-preview-flip-horizontal"),
         glyph: None,
-        accel_key: None,
         aliases: &["flip-horizontal", "flip-h"],
         in_palette: true,
         scope: Scope::Any,
@@ -3711,7 +3511,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-preview-flip-vertical",
         menu_key: Some("menu-preview-flip-vertical"),
         glyph: None,
-        accel_key: None,
         aliases: &["flip-vertical", "flip-v"],
         in_palette: true,
         scope: Scope::Any,
@@ -3725,7 +3524,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-preview-zoom-actual",
         menu_key: Some("menu-preview-zoom-actual"),
         glyph: None,
-        accel_key: None,
         aliases: &["actual-size", "zoom-100"],
         in_palette: true,
         scope: Scope::Any,
@@ -3739,7 +3537,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-preview-zoom-fit",
         menu_key: Some("menu-preview-zoom-fit"),
         glyph: None,
-        accel_key: None,
         aliases: &["fit-to-window", "zoom-fit"],
         in_palette: true,
         scope: Scope::Any,
@@ -3753,7 +3550,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-preview-copy-image",
         menu_key: Some("menu-preview-copy-image"),
         glyph: None,
-        accel_key: None,
         aliases: &["copy-image"],
         in_palette: true,
         scope: Scope::Any,
@@ -3767,9 +3563,8 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-preview-copy-text",
         menu_key: Some("menu-preview-copy-text"),
         glyph: None,
-        // `accel_key: None` なのは `preview-copy-image` と同じ（既定キーは配らない）。
-        // `Ctrl+C` は束縛ではなくレーンの固定処理なので、ここに accel は書かない。
-        accel_key: None,
+        // 既定キーを持たないのは `preview-copy-image` と同じ（既定キーは配らない）。
+        // `Ctrl+C` は束縛ではなくレーンの固定処理なので、ツールチップの表記にも出ない。
         aliases: &["copy-text", "copy-selection"],
         in_palette: true,
         scope: Scope::Any,
@@ -3781,7 +3576,7 @@ pub const COMMANDS: &[Command] = &[
     // 切り替わる。`enabled: always` なのは、プレビューの表示・非表示という内部状態を
     // `CommandContext` へ持ち込まないため（他の `IDM_PREVIEW_*` と同じ切り分け）。
     // 非表示のとき・端に達したときはコントローラー側がトーストで返す。
-    // `accel_key: None` なのは、空きキーがあっても既定では配らないという方針のため
+    // 既定キーを持たないのは、空きキーがあっても既定では配らないという方針のため
     // （常設の入口はコマンドパレットとプレビューの右クリックメニュー）。
     Command {
         id: menu::IDM_PREVIEW_NEXT,
@@ -3789,7 +3584,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-preview-next",
         menu_key: Some("menu-preview-next"),
         glyph: None,
-        accel_key: None,
         aliases: &["next-file", "preview-advance"],
         in_palette: true,
         scope: Scope::Any,
@@ -3803,7 +3597,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-preview-prev",
         menu_key: Some("menu-preview-prev"),
         glyph: None,
-        accel_key: None,
         aliases: &["prev-file", "previous-file"],
         in_palette: true,
         scope: Scope::Any,
@@ -3812,7 +3605,7 @@ pub const COMMANDS: &[Command] = &[
         checked: None,
     },
     // プレビューのスライドショー（#2015）。実体は `IDM_PREVIEW_NEXT` と同じ送りを主窓のタイマーが
-    // 一定間隔で叩くだけで、送りの規則そのものは持たない。`enabled: always` と `accel_key: None`
+    // 一定間隔で叩くだけで、送りの規則そのものは持たない。`enabled: always` と既定キーを持たないこと
     // は送りの 2 本（`preview-next` / `preview-prev`）と同じ理由（内部状態を `CommandContext` へ
     // 持ち込まない・空きキーがあっても既定では配らない）。
     Command {
@@ -3821,7 +3614,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-preview-slideshow",
         menu_key: Some("menu-preview-slideshow"),
         glyph: None,
-        accel_key: None,
         aliases: &["slideshow", "preview-slideshow-toggle"],
         in_palette: true,
         scope: Scope::Any,
@@ -3839,7 +3631,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-archive-encoding",
         menu_key: Some("menu-archive-encoding"),
         glyph: None,
-        accel_key: None,
         // `codepage` は `preview-encoding` が既に持つので重ねない（エイリアスは一意）。
         aliases: &["zip-encoding", "archive-charset"],
         in_palette: true,
@@ -3858,7 +3649,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-archive-password",
         menu_key: Some("menu-archive-password"),
         glyph: None,
-        accel_key: None,
         aliases: &["archive-key", "zip-password"],
         in_palette: true,
         scope: Scope::Any,
@@ -3873,7 +3663,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "menu-view-apply-viewprops",
         menu_key: Some("menu-view-apply-viewprops"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -3894,7 +3683,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-view-reset-props",
         menu_key: Some("menu-view-reset-props"),
         glyph: None,
-        accel_key: None,
         aliases: &["reset-view", "default-view"],
         in_palette: true,
         scope: Scope::Any,
@@ -3909,7 +3697,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-settings-open",
         menu_key: Some("menu-settings-open"),
         glyph: None,
-        accel_key: None,
         aliases: &["config", "preferences", "options"],
         in_palette: true,
         scope: Scope::Any,
@@ -3926,7 +3713,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-settings-export",
         menu_key: Some("menu-settings-export"),
         glyph: None,
-        accel_key: None,
         aliases: &["export-settings", "backup-settings"],
         in_palette: true,
         scope: Scope::Any,
@@ -3940,7 +3726,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-settings-import",
         menu_key: Some("menu-settings-import"),
         glyph: None,
-        accel_key: None,
         aliases: &["import-settings", "restore-settings"],
         in_palette: true,
         scope: Scope::Any,
@@ -3955,7 +3740,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "menu-help-about",
         menu_key: Some("menu-help-about"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: false,
         scope: Scope::Any,
@@ -3970,7 +3754,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-shortcuts-help",
         menu_key: Some("menu-help-shortcuts"),
         glyph: None,
-        accel_key: Some("accel-help-shortcuts"),
         aliases: &["keys", "keyboard", "cheatsheet", "help"],
         in_palette: true,
         scope: Scope::Any,
@@ -3986,7 +3769,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-notifications",
         menu_key: Some("menu-notifications"),
         glyph: None,
-        accel_key: None,
         aliases: &["notification-history", "toasts"],
         in_palette: true,
         scope: Scope::Any,
@@ -4003,7 +3785,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-job-list",
         menu_key: Some("menu-job-list"),
         glyph: None,
-        accel_key: None,
         aliases: &["job-list", "queue", "tasks"],
         in_palette: true,
         scope: Scope::Any,
@@ -4019,7 +3800,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-window-center",
         menu_key: None,
         glyph: None,
-        accel_key: None,
         aliases: &["center", "recenter"],
         in_palette: true,
         scope: Scope::Any,
@@ -4034,7 +3814,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-smb-connect",
         menu_key: Some("menu-smb-connect"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -4048,7 +3827,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-smb-connections",
         menu_key: Some("menu-smb-connections"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -4062,7 +3840,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-sftp-connect",
         menu_key: Some("menu-sftp-connect"),
         glyph: None,
-        accel_key: None,
         aliases: &["ssh"],
         in_palette: true,
         scope: Scope::Any,
@@ -4076,7 +3853,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-ftp-connect",
         menu_key: Some("menu-ftp-connect"),
         glyph: None,
-        accel_key: None,
         aliases: &["ftps"],
         in_palette: true,
         scope: Scope::Any,
@@ -4090,7 +3866,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-webdav-connect",
         menu_key: Some("menu-webdav-connect"),
         glyph: None,
-        accel_key: None,
         aliases: &["davs", "nextcloud", "owncloud", "nas"],
         in_palette: true,
         scope: Scope::Any,
@@ -4104,7 +3879,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-s3-connect",
         menu_key: Some("menu-s3-connect"),
         glyph: None,
-        accel_key: None,
         aliases: &["aws", "amazon", "minio", "wasabi", "r2", "bucket"],
         in_palette: true,
         scope: Scope::Any,
@@ -4121,7 +3895,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-connection-manage",
         menu_key: Some("menu-connection-manage"),
         glyph: None,
-        accel_key: None,
         aliases: &["connections", "disconnect"],
         in_palette: true,
         scope: Scope::Any,
@@ -4135,7 +3908,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-m365-login",
         menu_key: Some("menu-microsoft365-login"),
         glyph: None,
-        accel_key: None,
         aliases: &["microsoft-login", "office-login"],
         in_palette: true,
         scope: Scope::Any,
@@ -4149,7 +3921,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-m365-logout",
         menu_key: Some("menu-microsoft365-logout"),
         glyph: None,
-        accel_key: None,
         aliases: &["microsoft-logout", "office-logout"],
         in_palette: true,
         scope: Scope::Any,
@@ -4163,7 +3934,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-onedrive-login",
         menu_key: Some("menu-onedrive-personal-login"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -4177,7 +3947,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-onedrive-logout",
         menu_key: Some("menu-onedrive-personal-logout"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -4191,7 +3960,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-google-drive-login",
         menu_key: Some("menu-google-drive-login"),
         glyph: None,
-        accel_key: None,
         aliases: &["gdrive-login"],
         in_palette: true,
         scope: Scope::Any,
@@ -4205,7 +3973,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-google-drive-logout",
         menu_key: Some("menu-google-drive-logout"),
         glyph: None,
-        accel_key: None,
         aliases: &["gdrive-logout"],
         in_palette: true,
         scope: Scope::Any,
@@ -4219,7 +3986,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-dropbox-login",
         menu_key: Some("menu-dropbox-login"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -4233,7 +3999,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-dropbox-logout",
         menu_key: Some("menu-dropbox-logout"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -4247,7 +4012,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-box-login",
         menu_key: Some("menu-box-login"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -4261,7 +4025,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-box-logout",
         menu_key: Some("menu-box-logout"),
         glyph: None,
-        accel_key: None,
         aliases: &[],
         in_palette: true,
         scope: Scope::Any,
@@ -4275,7 +4038,6 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-cloud-manage",
         menu_key: Some("menu-cloud-manage"),
         glyph: None,
-        accel_key: None,
         aliases: &["cloud-connections", "cloud-accounts"],
         in_palette: true,
         scope: Scope::Any,
@@ -4360,29 +4122,6 @@ fn shortcut_label_in(table: &[binding::Binding], id: usize) -> Option<String> {
         }
     }
     (!labels.is_empty()).then(|| labels.join(cheat_sheet::KEY_SEPARATOR))
-}
-
-/// コマンドのショートカット表記（`accel_key` の i18n 解決済み）。表記が無い、または
-/// **インクリメンタルサーチの起動キーに食われて効かなくなった**なら `None`（#1380）。
-///
-/// `accel-*` は既定表の手書き表記なので、`[incremental_search]` で `Shift` を起動修飾に
-/// すると `Shift+D`（完全削除）のような表記が、押すとサーチが始まるキーを指したまま残る。
-/// 表記を chord として読めたときだけ判定し、読めない表記（`Alt+←` など記号入り）は残す。
-pub fn accel_label(c: &Command) -> Option<String> {
-    let text = crate::infrastructure::i18n::tr(c.accel_key?);
-    let keys = crate::presentation::keyboard::binding::isearch_keys();
-    (!accel_lost_to_isearch(&text, keys)).then_some(text)
-}
-
-/// 表記 `text` が起動修飾 `keys` のインクリメンタルサーチ起動キーを指すか（[`accel_label`] の
-/// 判定部。グローバルの起動修飾も i18n もテストから差し替えられないので、表記を受け取る形で
-/// 切り出してある）。
-fn accel_lost_to_isearch(
-    text: &str,
-    keys: crate::presentation::keyboard::binding::IncrementalSearchKeys,
-) -> bool {
-    crate::presentation::keyboard::binding::parse::parse_chord(text)
-        .is_ok_and(|chord| keys.direction(chord).is_some())
 }
 
 /// メニューバーのポップアップ `hmenu` に対して、コマンドの有効/無効を現在の文脈で反映する
@@ -4781,24 +4520,6 @@ mod tests {
         }
     }
 
-    // ===== `accel_key` と実際のキー束縛の整合（#1288）=====
-    //
-    // `accel-*` は手書きのキー表記なので、束縛を動かしても自動では追随しない。#855 で `V` を
-    // 登録ビューアーへ移した際に `accel-copy-path = V` が取り残され、コマンドバーの「…」には
-    // 別コマンドのキーを名乗る `すべて選択␉Home` が出ていた。以下 3 本で機械的に見張る。
-
-    /// `BINDINGS` に対応する束縛を持たないまま掲載してよい `accel_key` の許可リスト。
-    ///
-    /// **素朴な「`accel_key` ⇒ `BINDINGS` に束縛がある」は偽陽性で落ちる。** 束縛テーブルを
-    /// 経由せずに効くキーが実在するため、ここへ明示的に載せ、どこで処理されるかを併記する
-    /// （`cheat_sheet::SPECIAL_KEYS` と同じ形）。値は ftl に書いてある表記そのもの。
-    const ACCEL_WITHOUT_BINDING: &[(usize, &str)] = &[
-        // `Backspace` は予約キー（`parse::is_reserved`）で `BINDINGS` に載せられないが、一覧
-        // ビューの `LVN_KEYDOWN(VK_BACK)` 相当（`item_list_view` の `ILVN_BACKSPACE`）が親へ
-        // 通知し、`listview_notify_handler` が親フォルダーへの移動として処理する＝実際に動く。
-        (menu::IDM_NAV_UP, "Backspace"),
-    ];
-
     // ===== 実効束縛表からのショートカット表記（#2372）=====
 
     /// 実効表を config から作る（グローバルの実効表を触らない）。`flat` は平らな
@@ -4836,7 +4557,7 @@ mod tests {
         .table
     }
 
-    /// 既定の束縛から導いた表記が、置き換え前の手書き `accel-*`（ja の値）をすべて含む。
+    /// 既定の束縛から導いた表記が、置き換え前の手書き表記（ja の値）をすべて含む。
     /// 導出への切り替えで既定の見た目が変わる（キーが欠ける・別物になる）退行を守る。
     #[test]
     fn shortcut_label_keeps_previous_default_labels() {
@@ -4944,168 +4665,6 @@ mod tests {
                     .iter()
                     .any(|b| b.command == id && b.chord == chord),
                 "id {id} の {chord:?} は BINDINGS に載った。KEYS_OUTSIDE_TABLE から項目を削除すること"
-            );
-        }
-    }
-
-    /// ロケール `src`（ftl 全文）から `key` の値を引く。無ければ `None`。
-    ///
-    /// `tr()` は使えない。単体テストでは i18n ローダーが未初期化で、`tr()` はキーの定義有無に
-    /// 関わらず `message_id` をそのまま返す（`i18n.rs` の `None` 分岐）ため、「値が正しい」と
-    /// 「そもそも定義が無い」を区別できない。だからカタログの実ファイルを直接読む。
-    fn ftl_value<'a>(src: &'a str, key: &str) -> Option<&'a str> {
-        src.lines().find_map(|l| {
-            l.strip_prefix(key)
-                .and_then(|rest| rest.strip_prefix(" = "))
-        })
-    }
-
-    /// ロケールごとの (言語名, ftl 全文)。`include_str!` はこのソースからの相対パスで
-    /// コンパイル時に解決される。
-    fn accel_catalogs() -> [(&'static str, &'static str); 2] {
-        [
-            ("ja", include_str!("../../assets/i18n/ja/nextfiler.ftl")),
-            ("en", include_str!("../../assets/i18n/en/nextfiler.ftl")),
-        ]
-    }
-
-    /// `accel_key` の指す i18n キーが ja / en 両方に実在する（#1288）。
-    ///
-    /// 欠けても `tr` はエラーを返さないのでビルドもテストも通り、**画面にだけ**壊れた文言が
-    /// 出る。`accel_key: None` にせず ftl だけ消した場合がこれで、実機のオーバーフロー
-    /// メニューは `すべて選択␉No localization for id: "accel-edit-select-all"` と表示した
-    /// （実測。ローダー初期化済みでは `FluentLanguageLoader::get` がこの文字列を返す。
-    /// `message_id` がそのまま出るのは未初期化時＝単体テストのほう）。
-    #[test]
-    fn accel_keys_exist_in_both_catalogs() {
-        for c in COMMANDS {
-            let Some(key) = c.accel_key else { continue };
-            assert!(
-                key.starts_with("accel-"),
-                "{} の accel_key '{key}' は accel-*",
-                c.id
-            );
-            for (lang, src) in accel_catalogs() {
-                assert!(
-                    ftl_value(src, key).is_some(),
-                    "accel_key '{key}'（id={}）が {lang} カタログに無い。\
-                     tr() は失敗しないので、画面にだけ \
-                     'No localization for id: \"{key}\"' が出る",
-                    c.id
-                );
-            }
-        }
-    }
-
-    /// `accel_key` の表記が実際のキー束縛と一致する（#1288）。
-    ///
-    /// 突合は **ftl に書かれた実値** と `display_chord`（表記の単一ソース）で行う。複数 chord を
-    /// 持つコマンド（削除 = `D` / `Delete`）は代表 1 つだけを載せているため、**いずれか 1 つと
-    /// 一致すれば良い**とする。
-    ///
-    /// 正とするのは実効表ではなく既定表 `BINDINGS`。`accel-*` は手書きの**既定**表記で、
-    /// `[keybindings]`（#41）で再割当しても追随しない（実行時の実効表記はショートカット一覧
-    /// (#906) が担う）。ここで `effective()` を見ると、設定を読み込んだ環境でだけ落ちる
-    /// テストになってしまう。
-    #[test]
-    fn accel_key_matches_the_binding_table() {
-        use crate::presentation::keyboard::binding::{BINDINGS, parse};
-
-        for c in COMMANDS {
-            let Some(key) = c.accel_key else { continue };
-            for (lang, src) in accel_catalogs() {
-                let Some(text) = ftl_value(src, key) else {
-                    continue; // 存在は accel_keys_exist_in_both_catalogs の担当。
-                };
-                if ACCEL_WITHOUT_BINDING.contains(&(c.id, text)) {
-                    continue;
-                }
-                let bound: Vec<String> = BINDINGS
-                    .iter()
-                    .filter(|b| b.command == c.id)
-                    .map(|b| parse::display_chord(b.chord))
-                    .collect();
-                assert!(
-                    bound.iter().any(|k| k == text),
-                    "{lang} の '{key} = {text}'（id={}）が実際のキー束縛と食い違う。\
-                     BINDINGS のこのコマンドの束縛は {bound:?}。\
-                     表記を直すか、束縛テーブルを経由しないキーなら \
-                     ACCEL_WITHOUT_BINDING へ理由付きで載せること",
-                    c.id
-                );
-            }
-        }
-    }
-
-    /// インクリメンタルサーチの起動キーに食われた表記は出さない（#1380）。
-    ///
-    /// 既定の起動修飾（`Ctrl` / `Ctrl+Shift`）では `accel-*` のどれも消えず、`Shift` を起動修飾に
-    /// すると `Shift`+英字の表記（完全削除 `Shift+D` ほか）だけが消える。記号入りの表記
-    /// （`Alt+←`）や英字以外（`Shift+Delete`）は巻き添えにしない。
-    #[test]
-    fn accel_hidden_when_lost_to_isearch() {
-        use crate::presentation::keyboard::binding::{IncrementalSearchKeys, Modifiers};
-
-        let shift_keys = IncrementalSearchKeys {
-            forward: Some(Modifiers {
-                ctrl: false,
-                shift: true,
-                alt: false,
-            }),
-            backward: None,
-        };
-        let mut lost_under_shift: Vec<usize> = Vec::new();
-        for c in COMMANDS {
-            let Some(key) = c.accel_key else { continue };
-            for (lang, src) in accel_catalogs() {
-                let Some(text) = ftl_value(src, key) else {
-                    continue;
-                };
-                assert!(
-                    !accel_lost_to_isearch(text, IncrementalSearchKeys::default()),
-                    "既定の起動修飾で {lang} の '{key} = {text}' が消えた"
-                );
-                if accel_lost_to_isearch(text, shift_keys) {
-                    lost_under_shift.push(c.id);
-                }
-            }
-        }
-        lost_under_shift.sort_unstable();
-        lost_under_shift.dedup();
-        let mut expected = vec![
-            menu::IDM_EDIT_DELETE_PERMANENT,
-            menu::IDM_PANE_SYNC_FROM_OTHER,
-            menu::IDM_TOOLS_USER_COMMANDS,
-        ];
-        expected.sort_unstable();
-        assert_eq!(
-            lost_under_shift, expected,
-            "Shift 起動修飾で消えるのは Shift+英字の表記（Shift+D / Shift+O / Shift+X）だけ"
-        );
-        assert!(!accel_lost_to_isearch("Shift+Delete", shift_keys));
-        assert!(!accel_lost_to_isearch("Alt+←", shift_keys));
-    }
-
-    /// 許可リストが古くならない（#1288）。
-    ///
-    /// 載せてよいのは「`BINDINGS` から引けない」項目だけ。将来そのキーを正式な束縛へ格上げ
-    /// したら（`F5` が #1044 でそうなったように）ここが落ちて、許可リストからの削除を促す。
-    /// `cheat_sheet::special_keys_never_shadow_the_binding_table` と同型。
-    #[test]
-    fn accel_allow_list_never_shadows_the_binding_table() {
-        use crate::presentation::keyboard::binding::{BINDINGS, parse};
-
-        for &(id, text) in ACCEL_WITHOUT_BINDING {
-            assert!(
-                by_id(id).is_some_and(|c| c.accel_key.is_some()),
-                "許可リストの id={id} は accel_key を持つコマンドを指すこと"
-            );
-            assert!(
-                !BINDINGS
-                    .iter()
-                    .any(|b| b.command == id && parse::display_chord(b.chord) == text),
-                "id={id} の '{text}' は BINDINGS から引けるようになった。\
-                 許可リストの項目は不要なので削除すること"
             );
         }
     }
@@ -6298,6 +5857,11 @@ mod tests {
         assert_eq!(by_alias, Some(menu::IDM_TAB_REOPEN_CLOSED));
     }
 
+    /// 既定の束縛表（`BINDINGS`）にこのコマンドの束縛が無い。
+    fn has_no_default_binding(id: usize) -> bool {
+        binding::BINDINGS.iter().all(|b| b.command != id)
+    }
+
     /// 「タブをロック」（`toggle-tab-lock`、#1395）は**既定キーを持たず**、パレットに出る。
     /// `checked` は持たない（`IDM_TAB_*` はメニューバーに載らない。チェックはタブの右クリック
     /// メニューが押したタブから引く）。
@@ -6305,7 +5869,7 @@ mod tests {
     fn toggle_tab_lock_command_is_registered() {
         let command = by_name("toggle-tab-lock").expect("'toggle-tab-lock' が登録されていない");
         assert_eq!(command.id, menu::IDM_TAB_TOGGLE_LOCK);
-        assert!(command.accel_key.is_none(), "既定キーを持たないはず");
+        assert!(has_no_default_binding(command.id), "既定キーを持たないはず");
         assert!(
             command.checked.is_none(),
             "メニューバーに載らないので述語は持たない"
@@ -6323,7 +5887,7 @@ mod tests {
     fn tab_rename_command_is_registered() {
         let command = by_name("tab-rename").expect("'tab-rename' が登録されていない");
         assert_eq!(command.id, menu::IDM_TAB_RENAME);
-        assert!(command.accel_key.is_none(), "既定キーを持たないはず");
+        assert!(has_no_default_binding(command.id), "既定キーを持たないはず");
         assert!(command.in_palette, "コマンドパレットに出るはず");
         assert!(
             command.menu_key.is_some(),
@@ -6345,7 +5909,7 @@ mod tests {
             let command = by_name(name).unwrap_or_else(|| panic!("'{name}' が登録されていない"));
             assert_eq!(command.id, id);
             assert!(
-                command.accel_key.is_none(),
+                has_no_default_binding(command.id),
                 "'{name}' は既定キーを持たないはず"
             );
             assert!(command.in_palette, "'{name}' はコマンドパレットに出るはず");
@@ -6833,7 +6397,7 @@ mod tests {
     /// 命名規約と全コマンド名がドキュメントに載っていること（#1355 の作業内容 6）。
     ///
     /// 表を人力で同期する限りドリフトは必ず起きる。カタログを直接読んで突き合わせる
-    /// （`accel_keys_exist_in_both_catalogs` と同じ手口）。
+    /// （`cheat_sheet` の `every_message_key_is_translated_in_both_locales` と同じ手口）。
     #[test]
     fn command_names_are_documented() {
         const DOC: &str = include_str!("../../docs/dev/specs/operations/commands.md");

@@ -256,13 +256,11 @@ pub fn format_chord(chord: Chord) -> String {
 /// [`parse_chord`] が受けないため）。こちらは画面に出す表記の単一ソースで、読者は 2 人いる:
 ///
 /// - ショートカット一覧（#906、[`cheat_sheet`](super::super::cheat_sheet)）— 表示そのもの。
-/// - `Command::accel_key` の突合テスト（#1288、[`command_registry`]）— 手書きの `accel-*` が
-///   実際の束縛と食い違っていないかを、この表記で照合する。
+/// - ツールバーのツールチップと「…」オーバーフローメニューの表記（#2372、
+///   [`command_registry::shortcut_label`](crate::presentation::command_registry::shortcut_label)）
+///   — 実効束縛表から導いた表記。
 ///
-/// 表記の基準は既存の `accel-nav-back = Alt+←`（矢印は記号）に合わせてある。ここを変えると
-/// 両方が同時に動くので、片方だけ古くなることが無い。
-///
-/// [`command_registry`]: crate::presentation::command_registry
+/// 矢印は記号（`Alt+←`）で出す。ここを変えると両方が同時に動くので、片方だけ古くなることが無い。
 pub fn display_chord(chord: Chord) -> String {
     let mut s = String::new();
     if chord.ctrl {
