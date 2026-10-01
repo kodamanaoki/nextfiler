@@ -11220,46 +11220,6 @@ mod tests {
         );
         assert_eq!(state.ui.undo.redo_stack.len(), 1, "戻った分は Redo へ");
 
-        // 残り（b）の再試行が 1 件も進まない。本番の入口（`handle_completion_result`）へ失敗の
-        // 種類を渡し、キャンセル（スキップ・ロックも同じ形）なら残し、名前の検証エラーなら破棄する。
-        let empty = || Some(info(Vec::new()));
-        UndoController::perform_undo(&mut state, window);
-        let retry = only_pending_job(&state);
-        UndoController::handle_completion_result(
-            &mut state,
-            retry,
-            op,
-            Err(&crate::domain::error::AppError::OperationCancelled),
-            empty(),
-        );
-        assert_eq!(
-            state.ui.undo.undo_stack.len(),
-            1,
-            "キャンセルでは残りを残す"
-        );
-        assert!(state.ui.undo.undo_stack[0].unfinished);
-        UndoController::perform_undo(&mut state, window);
-        let retry = only_pending_job(&state);
-        UndoController::handle_completion_result(
-            &mut state,
-            retry,
-            op,
-            Err(&crate::domain::error::AppError::InvalidFileName(
-                "y.".into(),
-            )),
-            empty(),
-        );
-        assert!(
-            state.ui.undo.undo_stack.is_empty(),
-            "名前の検証エラーなら残りを破棄する"
-        );
-        assert_eq!(
-            state.ui.undo.dropped_unfinished, None,
-            "破棄の知らせは完了処理の中で取り出される（次の無関係な完了へ持ち越さない）"
-        );
-        assert!(has_tag(r"C:\y.txt"), "破棄しても実体どおり新キーのまま");
-        assert_eq!(state.ui.undo.redo_stack.len(), 1, "戻った分の Redo は残る");
-
         // Redo は戻った a だけを対象にし、成功すればタグが新キーへ戻る。
         UndoController::perform_redo(&mut state, window);
         let redo = only_pending_job(&state);
