@@ -3447,6 +3447,10 @@ mod tests {
         assert!(!failure_is_permanent(&AppError::Io(std::io::Error::from(
             std::io::ErrorKind::PermissionDenied
         ))));
+        // 直接の書き込みの拒否（#2343）も、権限を直せば通るので数えない。
+        assert!(!failure_is_permanent(&AppError::WriteAccessDenied(
+            r"C:\d\a.txt".into()
+        )));
         assert_eq!(
             unfinished_dropped_message(true),
             crate::fl!("toast-undo-unfinished-dropped")
