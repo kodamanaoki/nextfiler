@@ -49,6 +49,16 @@ pub trait SettingsPanel {
         false
     }
 
+    /// パネル内の ListView から転送された `LVN_ITEMCHANGED` を処理したら `true`（#1409）。
+    ///
+    /// 転送するのはこの 1 通知だけ（[`forwards_commands`](Self::forwards_commands) のサブクラスが
+    /// 本体へ送り、そのうえでコンテナの既定処理にも渡す）。`WM_NOTIFY` を丸ごと横取りすると、
+    /// 戻り値に意味のある通知（ヘッダーの `NM_CUSTOMDRAW` など）が既定処理へ届かなくなる。
+    /// `id` は通知元コントロールの id。
+    fn on_list_item_changed(&self, _window: HWND, _id: i32) -> bool {
+        false
+    }
+
     /// このパネルのコンテナをサブクラス化し、パネル内の `WM_COMMAND` をダイアログ本体へ
     /// 転送する必要があるか。
     ///

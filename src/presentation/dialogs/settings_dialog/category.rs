@@ -45,6 +45,7 @@ pub mod panel_font;
 pub mod panel_global_hide;
 pub mod panel_google_drive;
 pub mod panel_icons;
+pub mod panel_keybindings;
 pub mod panel_language;
 pub mod panel_mark_presets;
 pub mod panel_migemo;
@@ -292,6 +293,16 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_user_commands::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // キーバインド（#1409）。`[keybindings]` の確認と編集。ユーザーコマンドの隣に置くのは、
+    // エイリアスを付けた登録がここでキーを持てるから（#1344）——登録してすぐ割り当てに来られる。
+    CategorySpec {
+        id: "keybindings",
+        i18n_key: "dialog-settings-category-keybindings",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_keybindings::create(hwnd, font, dpi, deps.config)
         }),
     },
     // 自動更新（#1375）。ディレクトリ監視の効き方（デバウンス窓・項目数閾値・除外パス）。
