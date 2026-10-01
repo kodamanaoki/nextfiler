@@ -3906,6 +3906,21 @@ fn column_resize_cursor_wanted(hwnd: HWND) -> bool {
     resize_target_at(state, pt.x, pt.y).is_some()
 }
 
+/// 利用者から見た現在のソート（[`ItemListView::current_sort`] の本体）。
+///
+/// 基準は「最後にユーザーが要求したソート」。背景ソート（#540 経路B）は完了までモデルの sort
+/// 状態を更新しないため、モデルだけを見ると未完了の async 要求中に再クリックしても方向が
+/// 切り替わらない（P2）。`requested` を優先し、無ければモデルの現在値を使う。
+fn current_sort_of(state: &ViewState) -> (SortRole, bool) {
+    state.sort.requested.unwrap_or_else(|| {
+        state
+            .model
+            .as_deref()
+            .map(|m| (m.sort_role(), m.descending()))
+            .unwrap_or((SortRole::default(), false))
+    })
+}
+
 /// 親ウィンドウへ `WM_NOTIFY` でカスタム通知コードを送る。`ViewState` は触らない。
 /// クライアント座標 `(x, y)` が列ヘッダー上なら、クリック列からソート要求を計算して
 /// `state.sort.pending` に立て `true` を返す（#540 Phase 2）。同一列の再クリックは昇順/降順を
@@ -3929,16 +3944,7 @@ fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32) -> bool {
     let Some(role) = columns::sort_role(spec.column) else {
         return false;
     };
-    // トグル判定の基準は「最後にユーザーが要求したソート」。背景ソート（#540 経路B）は完了まで
-    // モデルの sort 状態を更新しないため、モデルだけを見ると未完了の async 要求中に再クリックしても
-    // 方向が切り替わらない（P2）。`requested_sort` を優先し、無ければモデルの現在値を使う。
-    let (cur_role, cur_desc) = state.sort.requested.unwrap_or_else(|| {
-        state
-            .model
-            .as_deref()
-            .map(|m| (m.sort_role(), m.descending()))
-            .unwrap_or((SortRole::default(), false))
-    });
+    let (cur_role, cur_desc) = current_sort_of(state);
     let descending = role == cur_role && !cur_desc;
     state.sort.pending = Some((role, descending));
     // 次回のトグル基準として要求済みソートを記録する（async 完了前でも正しくトグルさせる）。

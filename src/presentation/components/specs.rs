@@ -356,6 +356,19 @@ pub trait ListViewOperation {
     fn take_pending_sort(&self) -> Option<(SortRole, bool)> {
         None
     }
+    /// 利用者から見た現在のソート `(SortRole, descending)`（#1480）。最後に要求したソートを
+    /// モデルの値より優先する。既定は名前・昇順。
+    fn current_sort(&self) -> (SortRole, bool) {
+        (SortRole::default(), false)
+    }
+    /// ヘッダー以外の経路（ソートコマンド、#1480）で要求したソートを、次のヘッダークリックの
+    /// トグル基準として記録する。既定 no-op。
+    fn note_requested_sort(&self, _role: SortRole, _descending: bool) {}
+    /// モデルが実際に持っているソート（要求の記録を見ない）。テスト専用。既定 `None`。
+    #[cfg(test)]
+    fn model_sort(&self) -> Option<(SortRole, bool)> {
+        None
+    }
     /// インラインリネーム（#899）を表示順 `index` の行で開始する。名前セルの矩形に `EDIT` を
     /// 重ね、拡張子を除く basename を選択した状態でフォーカスを移す。開始できたら `true`。
     /// ツリーモード・範囲外・`..` など開始できない場合は `false` を返し、呼び出し側は従来の

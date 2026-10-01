@@ -235,59 +235,19 @@ fn handle_icon_size_changed(state: &mut WindowState, pane_index: usize) {
     ViewSettingsController::set_display_ladder(state, pane_index, mode, size, true);
 }
 
-/// この件数以上の一覧はソートを背景ジョブ化する（#540 Phase 2b 経路B）。これ未満は同期ソート
-/// （Phase 1 の高速キーで体感ゼロ）。100万件規模で UI をブロックしないための閾値。
-const ASYNC_SORT_THRESHOLD: i32 = 50_000;
-
 /// 列ヘッダークリック（`ILVN_HEADER_CLICK`、#540 Phase 2）。通知元ペインのビューから確定した
-/// ソート要求 `(SortRole, descending)` を引き取り、件数に応じて同期/背景ソートを選ぶ。
-/// 小さい一覧は同期で即適用、大きい一覧は `SortJob`（Concurrent レーン）へ投入し、完了通知
-/// (`handle_sort_done`) で適用する（その間 UI は応答を保つ）。
+/// ソート要求 `(SortRole, descending)` を引き取り、ソートコマンド（#1480）と同じ入口
+/// [`ViewSettingsController::request_sort`] へ渡す（件数に応じた同期/背景の振り分けはそちら）。
 fn handle_header_click(state: &mut WindowState, pane_index: usize) {
-    // ビューから (role, descending) と件数を取り出す（借用は本スコープで閉じる）。
-    let (role, descending, count) = {
-        let tab = state.ui.pane_manager.panes[pane_index].active_tab();
-        let Some(lv) = tab.list_view.as_ref() else {
-            return;
-        };
-        let Some((role, descending)) = lv.take_pending_sort() else {
-            return;
-        };
-        (role, descending, lv.get_item_count())
-    };
-
-    // 小さい一覧は同期ソートで即適用する（背景ジョブのオーバーヘッド・適用遅延を避ける）。
-    if count < ASYNC_SORT_THRESHOLD {
-        RolesController::apply_sort_sync(state, pane_index, role, descending);
-        return;
-    }
-
-    // 大きい一覧は背景ソート。スナップショット（キーは Arc 共有で O(1)）と view_id/世代を取る。
-    let prepared = {
-        let tab = state.ui.pane_manager.panes[pane_index].active_tab();
-        tab.list_view
-            .as_ref()
-            .and_then(|lv| lv.sort_snapshot())
-            .map(|snap| (snap, tab.view_id, tab.sort_generation))
-    };
-    let (Some((snapshot, view_id, generation)), Some(jm)) =
-        (prepared, state.services.job_manager.as_ref())
-    else {
-        // スナップショットを取れない（非フラット）／JobManager 不在なら同期へフォールバック。
-        RolesController::apply_sort_sync(state, pane_index, role, descending);
-        return;
-    };
-    // 進行中の旧ソートがあればキャンセルしてから新ジョブを投入する（再クリックの上書き）。
-    if let Some(old) = state.ui.pane_manager.panes[pane_index]
+    let Some((role, descending)) = state.ui.pane_manager.panes[pane_index]
         .active_tab()
-        .in_flight_sort
-    {
-        jm.request_cancel(old);
-    }
-    let job_id = jm.request_sort(view_id, generation, snapshot, role, descending);
-    state.ui.pane_manager.panes[pane_index]
-        .active_tab_mut()
-        .in_flight_sort = Some(job_id);
+        .list_view
+        .as_ref()
+        .and_then(|lv| lv.take_pending_sort())
+    else {
+        return;
+    };
+    ViewSettingsController::request_sort(state, pane_index, role, descending);
 }
 
 /// 内部 D&D（#587）のドロップ確定（`ILVN_DROP`）。通知元ペインのビューから確定情報を引き取り、

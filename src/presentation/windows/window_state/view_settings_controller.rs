@@ -6,6 +6,31 @@ use windows::Win32::Foundation::HWND;
 
 pub struct ViewSettingsController;
 
+/// この件数以上の一覧はソートを背景ジョブ化する（#540 Phase 2b 経路B）。これ未満は同期ソート
+/// （Phase 1 の高速キーで体感ゼロ）。100万件規模で UI をブロックしないための閾値。
+const ASYNC_SORT_THRESHOLD: i32 = 50_000;
+
+/// ソート基準の巡回順（#1480）。`SortRole` の宣言順で、端では反対側へ回る。
+const SORT_ROLE_CYCLE: [SortRole; 5] = [
+    SortRole::Name,
+    SortRole::Size,
+    SortRole::ModifiedTime,
+    SortRole::CreatedTime,
+    SortRole::Type,
+];
+
+/// `role` の次（`forward`）/ 前の基準。
+fn cycled_sort_role(role: SortRole, forward: bool) -> SortRole {
+    let len = SORT_ROLE_CYCLE.len();
+    let index = SORT_ROLE_CYCLE.iter().position(|r| *r == role).unwrap_or(0);
+    let next = if forward {
+        (index + 1) % len
+    } else {
+        (index + len - 1) % len
+    };
+    SORT_ROLE_CYCLE[next]
+}
+
 impl ViewSettingsController {
     /// 自然順ソート（#1357）の設定を、開いている全ペイン・全タブの一覧とツリーへ反映する。
     /// 実際に切り替わったら `true`、既に `want` なら何もせず `false`。
@@ -280,6 +305,111 @@ impl ViewSettingsController {
             .get(state.ui.pane_manager.active_pane_index())
             .and_then(|p| p.active_tab().list_view.as_ref())
             .and_then(|lv| lv.group_role())
+    }
+
+    /// アクティブペインの利用者から見た現在のソート（#1480）。メニュー / パレットのチェックと
+    /// ソートコマンドの「今の値」はここを読む。ビュー未初期化なら `None`。
+    pub fn current_sort(state: &WindowState) -> Option<(SortRole, bool)> {
+        state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index())
+            .and_then(|p| p.active_tab().list_view.as_ref())
+            .map(|lv| lv.current_sort())
+    }
+
+    /// アクティブペインのソート基準を `role` にする（#1480）。昇順/降順は保つ。
+    pub fn set_sort_role(state: &mut WindowState, role: SortRole) {
+        let Some((_, descending)) = Self::current_sort(state) else {
+            return;
+        };
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        Self::request_sort(state, pane_index, role, descending);
+    }
+
+    /// アクティブペインの昇順/降順を設定する（#1480）。基準は保つ。
+    pub fn set_sort_descending(state: &mut WindowState, descending: bool) {
+        let Some((role, _)) = Self::current_sort(state) else {
+            return;
+        };
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        Self::request_sort(state, pane_index, role, descending);
+    }
+
+    /// アクティブペインのソート基準を次（`forward`）/ 前へ巡回する（#1480）。昇順/降順は保つ。
+    pub fn cycle_sort_role(state: &mut WindowState, forward: bool) {
+        let Some((role, descending)) = Self::current_sort(state) else {
+            return;
+        };
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        Self::request_sort(
+            state,
+            pane_index,
+            cycled_sort_role(role, forward),
+            descending,
+        );
+    }
+
+    /// 利用者が要求したソートを適用する唯一の入口（列ヘッダークリック #540 / ソートコマンド #1480）。
+    ///
+    /// 小さい一覧は同期で即適用し、大きい一覧（[`ASYNC_SORT_THRESHOLD`] 件以上）は `SortJob`
+    /// （Concurrent レーン）へ投入して完了通知（`handle_sort_done`）で適用する（その間 UI は応答を
+    /// 保つ）。どちらの経路でも、要求をビューのトグル基準へ記録する——ヘッダーは押した時点で
+    /// 自分で記録済みだが、コマンド経路はここで記録しないと次のヘッダークリックが古い値で
+    /// 昇降を決める。フラットモデル以外（ツリー）では `set_sort` が何もしない。
+    pub fn request_sort(
+        state: &mut WindowState,
+        pane_index: usize,
+        role: SortRole,
+        descending: bool,
+    ) {
+        let count = {
+            let Some(lv) = state
+                .ui
+                .pane_manager
+                .panes
+                .get(pane_index)
+                .and_then(|p| p.active_tab().list_view.as_ref())
+            else {
+                return;
+            };
+            lv.note_requested_sort(role, descending);
+            lv.get_item_count()
+        };
+
+        // 小さい一覧は同期ソートで即適用する（背景ジョブのオーバーヘッド・適用遅延を避ける）。
+        if count < ASYNC_SORT_THRESHOLD {
+            RolesController::apply_sort_sync(state, pane_index, role, descending);
+            return;
+        }
+
+        // 大きい一覧は背景ソート。スナップショット（キーは Arc 共有で O(1)）と view_id/世代を取る。
+        let prepared = {
+            let tab = state.ui.pane_manager.panes[pane_index].active_tab();
+            tab.list_view
+                .as_ref()
+                .and_then(|lv| lv.sort_snapshot())
+                .map(|snap| (snap, tab.view_id, tab.sort_generation))
+        };
+        let (Some((snapshot, view_id, generation)), Some(jm)) =
+            (prepared, state.services.job_manager.as_ref())
+        else {
+            // スナップショットを取れない（非フラット）／JobManager 不在なら同期へフォールバック。
+            RolesController::apply_sort_sync(state, pane_index, role, descending);
+            return;
+        };
+        // 進行中の旧ソートがあればキャンセルしてから新ジョブを投入する（再要求の上書き）。
+        if let Some(old) = state.ui.pane_manager.panes[pane_index]
+            .active_tab()
+            .in_flight_sort
+        {
+            jm.request_cancel(old);
+        }
+        let job_id = jm.request_sort(view_id, generation, snapshot, role, descending);
+        state.ui.pane_manager.panes[pane_index]
+            .active_tab_mut()
+            .in_flight_sort = Some(job_id);
     }
 
     /// アクティブペインのグループ表示の基準を設定する（#880）。`None` で解除。
@@ -562,6 +692,133 @@ mod tests {
             .navigator
             .get_current_path()
             .to_canonical_url()
+    }
+
+    // ─── ソートコマンド（#1480） ───────────────────────────────────────────
+
+    /// 巡回は全基準を 1 周し、両端で反対側へ回る。`SortRole` に基準を足したのに巡回表へ
+    /// 載せ忘れると、その基準から先へ進めず名前へ飛ぶ——網羅は `match` で固定する。
+    #[test]
+    fn sort_role_cycle_covers_every_role_and_wraps_both_ways() {
+        for role in SORT_ROLE_CYCLE {
+            match role {
+                SortRole::Name
+                | SortRole::Size
+                | SortRole::ModifiedTime
+                | SortRole::CreatedTime
+                | SortRole::Type => {}
+            }
+        }
+        let mut seen = vec![SortRole::Name];
+        let mut role = SortRole::Name;
+        for _ in 1..SORT_ROLE_CYCLE.len() {
+            role = cycled_sort_role(role, true);
+            assert!(!seen.contains(&role), "1 周する前に戻った: {role:?}");
+            seen.push(role);
+        }
+        assert_eq!(
+            cycled_sort_role(role, true),
+            SortRole::Name,
+            "末尾の次は先頭"
+        );
+        assert_eq!(
+            cycled_sort_role(SortRole::Name, false),
+            role,
+            "先頭の前は末尾"
+        );
+        for r in SORT_ROLE_CYCLE {
+            assert_eq!(cycled_sort_role(cycled_sort_role(r, true), false), r);
+        }
+    }
+
+    /// 基準のコマンドは昇降を、昇降のコマンドは基準を保ち、どちらもビューへ適用して保存する。
+    /// 保存を落とすと再訪問で戻り、適用を落とすとメニューのチェックだけが変わる。
+    #[test]
+    fn sort_commands_apply_one_axis_and_persist() {
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+        use std::sync::Arc;
+
+        let mut state = create_test_state();
+        seed(&mut state, 20, 5);
+        let store = Arc::new(RecordingConfigStore::new());
+        state.services.config_repository = Some(store.clone());
+        let url = active_url(&state);
+        let saved = || {
+            use crate::domain::config::ConfigStore;
+            store.load().resolved_sort(&url)
+        };
+
+        ViewSettingsController::set_sort_descending(&mut state, true);
+        assert_eq!(
+            ViewSettingsController::current_sort(&state),
+            Some((SortRole::Name, true))
+        );
+        assert_eq!(saved(), Some(("name".to_string(), true)));
+
+        ViewSettingsController::set_sort_role(&mut state, SortRole::Size);
+        assert_eq!(
+            ViewSettingsController::current_sort(&state),
+            Some((SortRole::Size, true)),
+            "基準を変えても降順は保つ"
+        );
+        assert_eq!(saved(), Some(("size".to_string(), true)));
+
+        ViewSettingsController::cycle_sort_role(&mut state, true);
+        assert_eq!(
+            ViewSettingsController::current_sort(&state),
+            Some((SortRole::ModifiedTime, true))
+        );
+        ViewSettingsController::cycle_sort_role(&mut state, false);
+        ViewSettingsController::cycle_sort_role(&mut state, false);
+        assert_eq!(
+            ViewSettingsController::current_sort(&state),
+            Some((SortRole::Name, true))
+        );
+        // モデル自体も並べ替わっている（同期経路）。
+        let model_sort = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .and_then(|lv| lv.model_sort());
+        assert_eq!(model_sort, Some((SortRole::Name, true)));
+
+        // 要求はモデルとは別にトグル基準として記録されている。背景ソートの完了前（モデル未変更）
+        // を、モデルだけを書き戻して作る。
+        ViewSettingsController::set_sort_role(&mut state, SortRole::Size);
+        let lv = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("list view");
+        lv.set_sort(SortRole::Name, false);
+        assert_eq!(
+            lv.current_sort(),
+            (SortRole::Size, true),
+            "コマンドの要求がヘッダーのトグル基準へ記録されること"
+        );
+    }
+
+    /// コマンドで要求したソートが、ヘッダーの昇降トグルの基準になる（#1480）。
+    ///
+    /// 背景ソート（#540 経路B）は完了までモデルを変えないので、要求をビューへ記録しないと
+    /// 「サイズ・降順」を要求した直後にサイズ列のヘッダーを押しても降順になる（モデルの
+    /// 名前・昇順を基準に「別の列＝昇順から」と決めるため）。記録はモデルより優先される。
+    #[test]
+    fn requested_sort_outranks_the_model_for_the_header_toggle() {
+        let mut state = create_test_state();
+        seed(&mut state, 20, 5);
+        let lv = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("list view");
+        lv.note_requested_sort(SortRole::Size, true);
+        assert_eq!(
+            lv.model_sort(),
+            Some((SortRole::Name, false)),
+            "モデルは未変更（前提）"
+        );
+        assert_eq!(lv.current_sort(), (SortRole::Size, true));
     }
 
     // ─── 自然順ソート（#1357） ─────────────────────────────────────────────

@@ -182,6 +182,36 @@ impl ItemListView {
         state.sort.pending.take()
     }
 
+    /// 利用者から見た現在のソート `(SortRole, descending)`（#1480）。最後に要求したソート
+    /// （背景ソートの完了前でも要求どおり）を優先し、無ければモデルの値を返す。ヘッダーの
+    /// 昇降トグルの基準・メニューのチェック・ソートコマンドの「今の値」はすべてこれを読む。
+    /// ビュー未初期化なら既定（名前・昇順）。
+    pub fn current_sort(&self) -> (SortRole, bool) {
+        unsafe { state_mut(self.handle) }
+            .map(|state| current_sort_of(state))
+            .unwrap_or((SortRole::default(), false))
+    }
+
+    /// モデルが実際に持っているソート（要求の記録を見ない）。テストで「要求」と「適用」を
+    /// 区別して観測するための口。モデル未設定なら `None`。
+    #[cfg(test)]
+    pub fn model_sort(&self) -> Option<(SortRole, bool)> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state
+            .model
+            .as_deref()
+            .map(|m| (m.sort_role(), m.descending()))
+    }
+
+    /// ヘッダー以外の経路（ソートコマンド、#1480）で要求したソートを、次のヘッダークリックの
+    /// トグル基準として記録する。記録しないと、背景ソートの完了前にヘッダーを押したとき
+    /// 古い要求を基準に昇降を決めてしまう。
+    pub fn note_requested_sort(&self, role: SortRole, descending: bool) {
+        if let Some(state) = unsafe { state_mut(self.handle) } {
+            state.sort.requested = Some((role, descending));
+        }
+    }
+
     /// 保存済みの列幅（#834・`ViewProperties.column_widths` 由来）をこのビューへ適用する。
     /// `widths` は列 config キー（"name" 等）→ **96dpi 論理 px**。未知キー・場所列キーは無視する。
     /// 上書きを ViewState に保持し、以後の列再構築（mode 切替・DPI 変更）でも維持する。ナビゲーション
