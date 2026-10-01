@@ -70,6 +70,7 @@
 //! 差が出るのは実質 `^`（ピン留め）だけで、`:` は特殊段が `Shift` を見ないので US でも
 //! `;` / `:` のどちらでも届き、`/` と `\` は US でも同じ刻印。
 
+pub mod keymap_draft;
 pub mod merge;
 pub mod parse;
 

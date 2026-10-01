@@ -223,7 +223,7 @@ pub fn build_effective(config: &AppConfig) -> Effective {
 }
 
 /// `[keybindings]` のサブテーブル名から scope を引く。`list` / `tree` 以外は `None`。
-fn section_scope(name: &str) -> Option<Scope> {
+pub(super) fn section_scope(name: &str) -> Option<Scope> {
     match name.trim().to_ascii_lowercase().as_str() {
         "list" => Some(Scope::List),
         "tree" => Some(Scope::Tree),
@@ -232,7 +232,7 @@ fn section_scope(name: &str) -> Option<Scope> {
 }
 
 /// `List` ↔ `Tree` の反対側。`Any` は反対側を持たない。
-fn opposite_scope(scope: Scope) -> Scope {
+pub(super) fn opposite_scope(scope: Scope) -> Scope {
     match scope {
         Scope::List => Scope::Tree,
         Scope::Tree => Scope::List,
@@ -245,7 +245,12 @@ fn opposite_scope(scope: Scope) -> Scope {
 /// 不変条件を保つ）。
 ///
 /// 対象は `(chord, then)` が一致する束縛だけ（二段ストロークは 1 打目が同じでも別の束縛、#1351）。
-fn remove_scope_binding(table: &mut Vec<Binding>, chord: Chord, then: Option<Chord>, scope: Scope) {
+pub(super) fn remove_scope_binding(
+    table: &mut Vec<Binding>,
+    chord: Chord,
+    then: Option<Chord>,
+    scope: Scope,
+) {
     table.retain(|b| !(b.chord == chord && b.then == then && b.scope == scope));
     let other = opposite_scope(scope);
     for b in table
