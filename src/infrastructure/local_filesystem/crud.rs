@@ -1997,6 +1997,39 @@ mod tests {
         }
     }
 
+    /// #2366: 一括リネームの Undo の実際の形——普通名へ戻す項目（シェル経路）と異常名へ戻す項目
+    /// （自前経路）が同じ逆プランに混ざる。自前経路が先に走るので、`renamed` は items の順へ
+    /// 並べ直され、実宛先は両方の経路の分が揃う。
+    #[test]
+    fn rename_batch_restore_mixes_shell_and_direct_items() {
+        use crate::tests::abnormal_names as fixture;
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let plain = fixture::create_file(tmp.path(), "x.txt");
+        let fixed = fixture::create_file(tmp.path(), "dot._x");
+
+        let out = rename_batch(
+            &[
+                (plain.clone(), "a.txt".to_string()),
+                (fixed.clone(), "dot.".to_string()),
+            ],
+            RenameIntent::RestoreName,
+            None,
+            None,
+            None,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.renamed, vec![0, 1]);
+        assert_eq!(out.actual_paths.get(&0), Some(&tmp.path().join("a.txt")));
+        assert_eq!(out.actual_paths.get(&1), Some(&tmp.path().join("dot.")));
+        let names = fixture::real_names(tmp.path());
+        assert!(
+            names.iter().any(|n| n == "a.txt") && names.iter().any(|n| n == "dot."),
+            "両方が実表記で在る: {names:?}"
+        );
+        assert!(!fixture::exists(&plain) && !fixture::exists(&fixed));
+    }
+
     /// #2366: 戻し先が既にあれば上書きせず `AlreadyExists`。既存の中身も戻しの対象も残る。
     #[test]
     fn rename_batch_restore_does_not_overwrite() {

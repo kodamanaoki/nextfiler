@@ -725,8 +725,15 @@ impl BatchRenameUndo {
     }
 
     /// 逆操作（Undo）を FS へ適用する: `new_path → old_name` を**逆順**に実行する。
-    /// 途中失敗しても残りを試み、最初のエラーを返す（best-effort）。#935 の Undo 経路や
-    /// テストが 1 バッチ一括 Undo の検証に使う。
+    /// 途中失敗しても残りを試み、最初のエラーを返す（best-effort）。テストが 1 バッチ一括 Undo の
+    /// 検証に使う。
+    ///
+    /// **本番の Undo の代わりに使わない。** 本番は [`to_undo_plan`] を
+    /// [`RenameIntent::RestoreName`] で [`apply_plan`] へ流す（#2366）。こちらは `rename`（前向きの
+    /// 検証）を呼ぶので、ローカル FS では異常名（`dot.`）を直した改名を戻せない。
+    ///
+    /// [`to_undo_plan`]: Self::to_undo_plan
+    /// [`RenameIntent::RestoreName`]: crate::domain::file_system::RenameIntent::RestoreName
     pub fn apply_undo(&self, fs: &Arc<dyn FileSystem>) -> Result<(), AppError> {
         let w = fs.as_writable().ok_or_else(unsupported_write_err)?;
         let mut first_err = None;

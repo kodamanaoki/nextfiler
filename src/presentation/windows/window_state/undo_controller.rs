@@ -3512,6 +3512,46 @@ mod tests {
         assert_eq!(s.undo_stack.len(), 1);
     }
 
+    /// #2366: 部分失敗で分けた残りの再試行が 1 件も進まなくても、元のスタックへ戻す（破棄しない）。
+    /// #2358 はここで記録を捨てていたが、その理由（戻し先の異常名を検証が毎回弾く）は無くなり、
+    /// 残る失敗はロック・スキップ・キャンセルのような一時的なものなので、捨てると後で戻せない。
+    #[test]
+    fn retrying_the_partial_rest_without_progress_keeps_it() {
+        for undo in [true, false] {
+            let ctx = |e: HistoryEntry| {
+                if undo {
+                    JobHistoryContext::Undo(e)
+                } else {
+                    JobHistoryContext::Redo(e)
+                }
+            };
+            let origin = |s: &mut UndoState| {
+                std::mem::take(if undo {
+                    &mut s.undo_stack
+                } else {
+                    &mut s.redo_stack
+                })
+            };
+            let mut s = UndoState::default();
+            complete_history(
+                &mut s,
+                ctx(batch3(Vec::new(), None)),
+                false,
+                Some(batch_progress(undo, &[0, 2], &[])),
+            );
+            let rest = origin(&mut s).pop().expect("残りが元の側へ残る");
+            complete_history(
+                &mut s,
+                ctx(rest),
+                false,
+                Some(batch_progress(undo, &[], &[])),
+            );
+            let kept = origin(&mut s);
+            assert_eq!(kept.len(), 1, "undo={undo}: 進まなかった残りを捨てない");
+            assert_eq!(old_names(&kept[0]), vec!["old2.txt"], "undo={undo}");
+        }
+    }
+
     /// #2358: 1 件も済んでいない失敗（実績なし・空の実績）は従来どおり元のスタックへ戻す。
     #[test]
     fn batch_rename_failed_undo_with_nothing_done_keeps_record() {
