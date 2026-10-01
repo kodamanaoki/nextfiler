@@ -40,8 +40,8 @@
 //!
 //! 内蔵コマンド名で引けなかった値は、`[[user_commands]]` に付けたエイリアスとして解決する
 //! （[`user_entries::find_by_alias`]）。ただし束縛値には**登録の並び順 index を焼き込まない**。
-//! 実効表は起動時に 1 度作って据え置くので、設定ダイアログで登録を並べ替えると同じ index が
-//! 別の登録を指してしまう。代わりにエイリアス文字列を [`Effective::user_aliases`] へ積み、
+//! 実効表は `[keybindings]` を読み直すまで据え置くので、設定ダイアログで登録を並べ替えると同じ
+//! index が別の登録を指してしまう。代わりにエイリアス文字列を [`Effective::user_aliases`] へ積み、
 //! その slot を [`menu::USER_ALIAS_CMD_FIRST`] の帯 id として束縛する。押下時に
 //! slot → エイリアス → その時点の設定、と解決する。
 //!
@@ -223,7 +223,7 @@ pub fn build_effective(config: &AppConfig) -> Effective {
 }
 
 /// `[keybindings]` のサブテーブル名から scope を引く。`list` / `tree` 以外は `None`。
-fn section_scope(name: &str) -> Option<Scope> {
+pub(super) fn section_scope(name: &str) -> Option<Scope> {
     match name.trim().to_ascii_lowercase().as_str() {
         "list" => Some(Scope::List),
         "tree" => Some(Scope::Tree),
@@ -232,7 +232,7 @@ fn section_scope(name: &str) -> Option<Scope> {
 }
 
 /// `List` ↔ `Tree` の反対側。`Any` は反対側を持たない。
-fn opposite_scope(scope: Scope) -> Scope {
+pub(super) fn opposite_scope(scope: Scope) -> Scope {
     match scope {
         Scope::List => Scope::Tree,
         Scope::Tree => Scope::List,
@@ -245,7 +245,12 @@ fn opposite_scope(scope: Scope) -> Scope {
 /// 不変条件を保つ）。
 ///
 /// 対象は `(chord, then)` が一致する束縛だけ（二段ストロークは 1 打目が同じでも別の束縛、#1351）。
-fn remove_scope_binding(table: &mut Vec<Binding>, chord: Chord, then: Option<Chord>, scope: Scope) {
+pub(super) fn remove_scope_binding(
+    table: &mut Vec<Binding>,
+    chord: Chord,
+    then: Option<Chord>,
+    scope: Scope,
+) {
     table.retain(|b| !(b.chord == chord && b.then == then && b.scope == scope));
     let other = opposite_scope(scope);
     for b in table

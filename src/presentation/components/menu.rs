@@ -933,17 +933,22 @@ pub const TAG_CMD_CAPACITY: usize = TAG_CMD_LAST - TAG_CMD_FIRST + 1;
 ///
 /// **[`USER_CMD_FIRST`] を流用してはならない。** あちらはメニューへ並べた順の位置で、その
 /// メニューを組んだときの列でしか意味を持たない（設定を並べ替えれば同じ位置が別の登録を指す）。
-/// 束縛表は起動時に 1 度作って据え置く（[`binding::init_from_config`] は `OnceLock`）ので、
-/// 並びの位置を焼き込むと**並べ替えた瞬間にキーが別のコマンドを起動する**。
+/// 束縛表は `[keybindings]` を読み直すまで据え置くので、並びの位置を焼き込むと
+/// **並べ替えた瞬間にキーが別のコマンドを起動する**。
 ///
 /// そこでこの帯が指すのは登録そのものではなく、`[keybindings]` が名指しした
 /// **エイリアス文字列の slot** である。押下時に slot → エイリアス → その時点の
-/// `config.user_commands()` と解決するため、並べ替えでも指す先が変わらない。`[keybindings]`
-/// 自体は再起動しないと読み直されないので、slot の並びはセッション中不変である。
+/// `config.user_commands()` と解決するため、並べ替えでも指す先が変わらない。
+///
+/// 表は設定ダイアログの OK で作り直され（[`binding::reload_from_config`]、#1409）、そのたびに slot の
+/// 並びは変わりうる。**だから帯の id は表の版の中でだけ意味を持ち、版をまたいで運ばない**——
+/// キー押下は同期で解決し、実行を投函で後回しにするマウスジェスチャ・ダブルクリックは投函の前に
+/// エイリアスへ解決して運ぶ（`gesture::run_command`）。slot を使い回さない方式は、使われなくなった
+/// エイリアスが 64 枠を占め続けるので採らない（PR#2370 レビュー）。
 ///
 /// 帯は他のどの帯とも重ならない位置に置く（`command_bands_are_mutually_disjoint`）。
 ///
-/// [`binding::init_from_config`]: crate::presentation::keyboard::binding::init_from_config
+/// [`binding::reload_from_config`]: crate::presentation::keyboard::binding::reload_from_config
 pub const USER_ALIAS_CMD_FIRST: usize = 0x4000;
 /// ユーザー定義コマンド名指し帯の末尾（64 枠）。名指しできる登録の上限
 /// （[`USER_CMD_CAPACITY`]）と同じ広さで足りる。

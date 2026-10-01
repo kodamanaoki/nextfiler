@@ -68,11 +68,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 従う（キーボードを差し替えても書き換えない）。束縛表の確定より前に埋める必要があるが、
     // 保存はファイルを書き換えるので single-instance の判定と原本の退避より後——下の
     // `zip_filename_encoding` と同じ場所で行う（#1290）。
-    let keyboard_layout_detected = config.keyboard_layout.is_none();
-    if keyboard_layout_detected {
-        let layout = infrastructure::keyboard_layout::detect();
-        config.keyboard_layout = Some(layout.as_config_value().to_string());
-    }
+    let keyboard_layout_detected = infrastructure::keyboard_layout::fill_if_missing(&mut config);
     // キーバインディングのカスタマイズ（#41）を反映する。config の `[keybindings]` を
     // 既定表へ重ねた実効束縛表を確定する（不正エントリは warn してフォールバック）。
     nextfiler::presentation::keyboard::binding::init_from_config(&config);

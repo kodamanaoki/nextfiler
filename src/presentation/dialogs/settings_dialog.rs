@@ -6,9 +6,10 @@ use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::Controls::{
     HTREEITEM, ICC_TREEVIEW_CLASSES, ICC_UPDOWN_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-    NMHDR, NMTREEVIEWW, TVE_EXPAND, TVGN_CARET, TVI_LAST, TVI_ROOT, TVIF_PARAM, TVIF_TEXT,
-    TVINSERTSTRUCTW, TVINSERTSTRUCTW_0, TVITEMW, TVM_EXPAND, TVM_INSERTITEMW, TVM_SELECTITEM,
-    TVN_SELCHANGEDW, TVS_HASBUTTONS, TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_TREEVIEWW,
+    LVN_ITEMCHANGED, NMHDR, NMTREEVIEWW, TVE_EXPAND, TVGN_CARET, TVI_LAST, TVI_ROOT, TVIF_PARAM,
+    TVIF_TEXT, TVINSERTSTRUCTW, TVINSERTSTRUCTW_0, TVITEMW, TVM_EXPAND, TVM_INSERTITEMW,
+    TVM_SELECTITEM, TVN_SELCHANGEDW, TVS_HASBUTTONS, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
+    WC_TREEVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -280,6 +281,16 @@ impl DialogState {
             return LRESULT(0);
         }
 
+        // ListView の選択変更（#1409）だけは本体へも知らせる。横取りはせず、コンテナの既定処理
+        // （テーマのサブクラスなど）にもそのまま渡す——戻り値に意味のある通知を潰さないため。
+        if message == WM_NOTIFY
+            && lparam.0 != 0
+            && unsafe { (*(lparam.0 as *const NMHDR)).code } == LVN_ITEMCHANGED
+            && let Ok(parent) = unsafe { GetParent(window) }
+        {
+            let _ = unsafe { SendMessageW(parent, WM_NOTIFY, Some(wparam), Some(lparam)) };
+        }
+
         unsafe {
             CallWindowProcW(
                 Some(std::mem::transmute::<
@@ -342,7 +353,7 @@ impl DialogHandler for DialogState {
 
     fn on_message(
         &mut self,
-        _window: HWND,
+        window: HWND,
         message: u32,
         _wparam: WPARAM,
         lparam: LPARAM,
@@ -358,6 +369,16 @@ impl DialogHandler for DialogState {
                 if !nm_tree.is_null() {
                     let panel_idx = unsafe { (*nm_tree).itemNew.lParam.0 as usize };
                     self.switch_panel(panel_idx);
+                }
+                return Some(LRESULT(0));
+            }
+            // パネルの ListView から転送された選択変更（#1409。`panel_subclass_proc`）。
+            if code == LVN_ITEMCHANGED {
+                let id = unsafe { (*nmhdr).idFrom } as i32;
+                for p in &self.panels {
+                    if p.on_list_item_changed(window, id) {
+                        break;
+                    }
                 }
                 return Some(LRESULT(0));
             }

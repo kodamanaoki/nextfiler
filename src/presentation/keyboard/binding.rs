@@ -11,9 +11,9 @@
 //!
 //! ## 設定ファイルによるカスタマイズ（#41）
 //!
-//! [`BINDINGS`] は既定の割当（不変の単一ソース）。起動時に [`init_from_config`] が
+//! [`BINDINGS`] は既定の割当（不変の単一ソース）。[`reload_from_config`] が
 //! `config.toml` の `[keybindings]`（`"chord" = "コマンド名"`）を既定へ重ね、実効束縛表を
-//! [`RESOLVED`] へ 1 度だけ格納する。[`command_for`] / [`intercept_in_view`] は実効表
+//! [`RUNTIME`] へ格納する（起動時と、設定ダイアログの OK のたび。#1409）。[`command_for`] / [`intercept_in_view`] は実効表
 //! （[`table`]、未初期化時は [`BINDINGS`]）を引く。マージとバリデーションは [`merge`]、
 //! chord 文字列のパースは [`parse`] にある。コマンド名 → `(scope, IDM)` の対応は
 //! [`command_registry`] が持つ（#1530。かつては本モジュールの `COMMAND_CATALOG` という
@@ -70,6 +70,7 @@
 //! 差が出るのは実質 `^`（ピン留め）だけで、`:` は特殊段が `Shift` を見ないので US でも
 //! `;` / `:` のどちらでも届き、`/` と `\` は US でも同じ刻印。
 
+pub mod keymap_draft;
 pub mod merge;
 pub mod parse;
 
@@ -77,7 +78,7 @@ use super::constants::*;
 use crate::domain::config::{AppConfig, KeyboardLayout};
 use crate::presentation::command_registry;
 use crate::presentation::components::menu;
-use std::sync::OnceLock;
+use std::sync::{Arc, RwLock};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DELETE, VK_DOWN, VK_END, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_HOME, VK_INSERT,
     VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_SPACE,
@@ -534,46 +535,88 @@ pub fn layout_moves(layout: KeyboardLayout) -> &'static [(Chord, Chord)] {
     }
 }
 
-/// 実効束縛表。[`init_from_config`] が起動時に 1 度だけ設定する。未設定時は [`BINDINGS`]
-/// （既定）を使う（テストや設定なし起動）。
-static RESOLVED: OnceLock<Vec<Binding>> = OnceLock::new();
+/// 設定から解決した入力の実効値一式（#1409）。
+///
+/// **6 つを 1 つの値として差し替える。** ユーザー定義コマンドの名指し帯（[`user_command_alias`]）の
+/// slot は `[keybindings]`・`[mouse_gestures]`・ダブルクリックの 3 表が共有して積むので、束縛表だけを
+/// 新しくするとジェスチャが古い slot 番号のまま新しいエイリアス表を引き、**別のコマンドが起動する**。
+/// インクリメンタルサーチの起動修飾も、束縛表から外す予約範囲を決めているので同じ版で揃える。
+#[derive(Debug)]
+struct Runtime {
+    table: Vec<Binding>,
+    /// `[keybindings]` などが名指ししたユーザー定義コマンドのエイリアス（#1344）。slot 順。
+    user_aliases: Vec<String>,
+    isearch: IncrementalSearchKeys,
+    gestures: Vec<(crate::domain::mouse_gesture::Gesture, usize)>,
+    gesture_on_items: crate::domain::config::GestureOnItems,
+    double_clicks: Vec<(Modifiers, usize)>,
+}
 
-/// 実効束縛表を引く。[`RESOLVED`] が設定済みならそれを、無ければ既定 [`BINDINGS`] を返す。
+/// 実効値。[`reload_from_config`] が起動時と設定ダイアログの OK（`SettingsChanged`）で差し替える。
+/// 未設定時（テストや設定なし起動）は各アクセサが既定へ落ちる。
+///
+/// かつては 6 つの `OnceLock` で、`[keybindings]` は再起動しないと読み直されなかった。
+/// 設定ダイアログからキーを編集できるようになった（#1409）ので、保存した瞬間に効くよう
+/// 差し替え可能にした。読み手は押下ごとに `Arc` を 1 つ複製するだけ。
+static RUNTIME: RwLock<Option<Arc<Runtime>>> = RwLock::new(None);
+
+fn runtime() -> Option<Arc<Runtime>> {
+    RUNTIME.read().ok().and_then(|g| g.clone())
+}
+
+/// 実効束縛表への参照（[`effective`] の戻り値）。差し替えの最中に読まれても、手にした版は
+/// 最後まで生きている。
+pub struct Table(Option<Arc<Runtime>>);
+
+impl std::ops::Deref for Table {
+    type Target = [Binding];
+
+    fn deref(&self) -> &[Binding] {
+        self.0.as_ref().map_or(BINDINGS, |r| r.table.as_slice())
+    }
+}
+
+/// 実効束縛表を引く。設定済みならそれを、無ければ既定 [`BINDINGS`] を返す。
 ///
 /// ショートカット一覧（#906）はここを読むので、`config.toml` で再割当されたキーが
 /// そのまま一覧に出る（既定表 [`BINDINGS`] を直接読むと設定が反映されない）。
-pub fn effective() -> &'static [Binding] {
-    RESOLVED.get().map(|v| v.as_slice()).unwrap_or(BINDINGS)
+pub fn effective() -> Table {
+    Table(runtime())
 }
 
 /// [`effective`] の内部向け別名（本モジュール内の呼び出し箇所を短く保つため）。
-fn table() -> &'static [Binding] {
+fn table() -> Table {
     effective()
 }
 
-/// `[keybindings]` が名指ししたユーザー定義コマンドのエイリアス（#1344）。slot 順。
+/// `config.toml` の `[keybindings]` を既定へ重ね、入力の実効値を確定する（#41）。
 ///
-/// [`RESOLVED`] と対で [`init_from_config`] が設定する。押下時の解決に使う
-/// （[`user_command_alias`]）。
-static USER_ALIASES: OnceLock<Vec<String>> = OnceLock::new();
-
-/// 起動時に `config.toml` の `[keybindings]` を既定へ重ね、実効束縛表を確定する（#41）。
-///
-/// [`main`](crate) の config ロード直後に 1 度だけ呼ぶ。2 度目以降の呼び出しは無視される
-/// （[`OnceLock`] のため）。マージ結果の警告は [`merge::build_effective`] が `log::warn!` する。
-pub fn init_from_config(config: &AppConfig) {
+/// [`main`](crate) の config ロード直後と、設定の変更を受けた各窓（`SettingsChanged`、#1409）が
+/// 呼ぶ。何度呼んでもよく、最後の呼び出しが勝つ。マージ結果の警告は
+/// [`merge::build_effective`] が `log::warn!` する。
+pub fn reload_from_config(config: &AppConfig) {
     let merge::Effective {
         table,
         user_aliases,
         gestures,
         double_clicks,
     } = merge::build_effective(config);
-    let _ = RESOLVED.set(table);
-    let _ = USER_ALIASES.set(user_aliases);
-    let _ = ISEARCH.set(IncrementalSearchKeys::from_config(config));
-    let _ = GESTURES.set(gestures);
-    let _ = GESTURE_ON_ITEMS.set(config.gesture_on_items());
-    let _ = DOUBLE_CLICKS.set(double_clicks);
+    let next = Arc::new(Runtime {
+        table,
+        user_aliases,
+        isearch: IncrementalSearchKeys::from_config(config),
+        gestures,
+        gesture_on_items: config.gesture_on_items(),
+        double_clicks,
+    });
+    if let Ok(mut slot) = RUNTIME.write() {
+        *slot = Some(next);
+    }
+}
+
+/// 起動時の初期化（[`reload_from_config`] の別名。呼び出し元の意図を名前に残すため）。
+pub fn init_from_config(config: &AppConfig) {
+    reload_from_config(config);
 }
 
 /// インクリメンタルサーチの起動方向（#1380）。
@@ -673,13 +716,10 @@ impl IncrementalSearchKeys {
     }
 }
 
-/// インクリメンタルサーチの起動修飾キーの実効値（#1380）。[`init_from_config`] が起動時に
-/// 1 度だけ設定する。未初期化時（テスト・起動前）は既定 [`IncrementalSearchKeys::default`]。
-static ISEARCH: OnceLock<IncrementalSearchKeys> = OnceLock::new();
-
-/// [`ISEARCH`] を引く。未初期化時は既定を返す。
+/// インクリメンタルサーチの起動修飾キーの実効値（#1380）を引く。未初期化時（テスト・起動前）は
+/// 既定 [`IncrementalSearchKeys::default`]。
 pub fn isearch_keys() -> IncrementalSearchKeys {
-    ISEARCH.get().copied().unwrap_or_default()
+    runtime().map(|r| r.isearch).unwrap_or_default()
 }
 
 /// `chord` がインクリメンタルサーチの起動キーならその方向を返す（グローバル版の
@@ -688,32 +728,22 @@ pub fn isearch_direction(chord: Chord) -> Option<SearchDirection> {
     isearch_keys().direction(chord)
 }
 
-/// マウスジェスチャの実効表（#1436）。[`init_from_config`] が起動時に 1 度だけ設定する。
-static GESTURES: OnceLock<Vec<(crate::domain::mouse_gesture::Gesture, usize)>> = OnceLock::new();
-
-/// 一覧の項目上で右ボタンを押したときの既定動作（#1436）。[`init_from_config`] が設定する。
-static GESTURE_ON_ITEMS: OnceLock<crate::domain::config::GestureOnItems> = OnceLock::new();
-
-/// ジェスチャ実効表を引く。[`GESTURES`] が未初期化なら、既定 [`AppConfig::default`] から
-/// 解決した表を都度計算する（テストや設定なし起動でも既定ジェスチャが効くように）。
-fn gesture_table() -> std::borrow::Cow<'static, [(crate::domain::mouse_gesture::Gesture, usize)]> {
-    if let Some(table) = GESTURES.get() {
-        return std::borrow::Cow::Borrowed(table.as_slice());
+/// ジェスチャ実効表（#1436）を引く。未初期化なら、既定 [`AppConfig::default`] から解決した表を
+/// 都度計算する（テストや設定なし起動でも既定ジェスチャが効くように）。
+fn gesture_table() -> Vec<(crate::domain::mouse_gesture::Gesture, usize)> {
+    match runtime() {
+        Some(r) => r.gestures.clone(),
+        None => merge::build_effective(&AppConfig::default()).gestures,
     }
-    std::borrow::Cow::Owned(merge::build_effective(&AppConfig::default()).gestures)
 }
 
-/// 項目上のダブルクリック時の修飾キー別コマンド実効表（#1737）。[`init_from_config`] が起動時に
-/// 1 度だけ設定する。
-static DOUBLE_CLICKS: OnceLock<Vec<(Modifiers, usize)>> = OnceLock::new();
-
-/// ダブルクリック実効表を引く。[`DOUBLE_CLICKS`] が未初期化なら、既定 [`AppConfig::default`]
-/// から解決した表を都度計算する（[`gesture_table`] と同じ形。既定は空）。
-fn double_click_table() -> std::borrow::Cow<'static, [(Modifiers, usize)]> {
-    if let Some(table) = DOUBLE_CLICKS.get() {
-        return std::borrow::Cow::Borrowed(table.as_slice());
+/// 項目上のダブルクリック時の修飾キー別コマンド実効表（#1737）を引く。未初期化なら既定
+/// [`AppConfig::default`] から解決した表を都度計算する（[`gesture_table`] と同じ形。既定は空）。
+fn double_click_table() -> Vec<(Modifiers, usize)> {
+    match runtime() {
+        Some(r) => r.double_clicks.clone(),
+        None => merge::build_effective(&AppConfig::default()).double_clicks,
     }
-    std::borrow::Cow::Owned(merge::build_effective(&AppConfig::default()).double_clicks)
 }
 
 /// `mods` に割り当てられたコマンド id（#1737）。完全一致のみ。未割当なら `None`。
@@ -740,9 +770,8 @@ pub fn gestures_enabled() -> bool {
 /// 一覧の項目上で右ボタンを押したときの既定動作（#1436）。未初期化時は
 /// [`GestureOnItems::Drag`](crate::domain::config::GestureOnItems::Drag)。
 pub fn gesture_on_items() -> crate::domain::config::GestureOnItems {
-    GESTURE_ON_ITEMS
-        .get()
-        .copied()
+    runtime()
+        .map(|r| r.gesture_on_items)
         .unwrap_or(crate::domain::config::GestureOnItems::Drag)
 }
 
@@ -751,9 +780,13 @@ pub fn gesture_on_items() -> crate::domain::config::GestureOnItems {
 ///
 /// **ここが返すのはエイリアス文字列までで、どの登録かは決めない。** 実行側がその時点の
 /// 設定から引き直すことで、設定ダイアログでの並べ替えに追随する。
-pub fn user_command_alias(command: usize) -> Option<&'static str> {
+///
+/// slot は実効表の版ごとの番号で、表を作り直すと別のエイリアスを指しうる。だから id は**得た版の
+/// うちに**ここで解決する: キー押下は同期で解決し、実行を投函で後回しにするマウスジェスチャ・
+/// ダブルクリックは投函する前にエイリアスへ解決して運ぶ（`gesture::run_command`、#1409）。
+pub fn user_command_alias(command: usize) -> Option<String> {
     let slot = menu::user_alias_cmd_slot(command)?;
-    USER_ALIASES.get()?.get(slot).map(String::as_str)
+    runtime()?.user_aliases.get(slot).cloned()
 }
 
 /// `chord` の完全一致を、`scope` 専用 → `Any` の順で、与えられた束縛表から引く。
@@ -770,7 +803,7 @@ fn lookup_exact(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize> 
 /// 完全一致のみ（修飾フォールバックなし）。`scope` 専用か `Any` の束縛だけを見る。
 /// 真なら dispatch は単打として解決せず 2 打目を待つ（保留状態は dispatch 側）。
 pub fn is_prefix(chord: Chord, scope: Scope) -> bool {
-    is_prefix_in(table(), chord, scope)
+    is_prefix_in(&table(), chord, scope)
 }
 
 /// [`is_prefix`] の本体。引く束縛表を明示的に受け取る。
@@ -785,7 +818,7 @@ fn is_prefix_in(table: &[Binding], chord: Chord, scope: Scope) -> bool {
 /// 2 打目は [`command_for`] と同じ修飾フォールバック（完全一致 → `Shift` 除去 → `Ctrl` 除去 →
 /// 両方除去。`Alt` は外さない）で照合する。`scope` 専用 → `Any` の順（[`lookup_exact`] と同じ優先）。
 pub fn sequence_command(prefix: Chord, second: Chord, scope: Scope) -> Option<usize> {
-    sequence_command_in(table(), prefix, second, scope)
+    sequence_command_in(&table(), prefix, second, scope)
 }
 
 /// [`sequence_command`] の本体。引く束縛表を明示的に受け取る。
@@ -840,11 +873,11 @@ pub(crate) fn sequence_command_in(
 /// ニーモニック（`Alt`+英字）を全部奪ってしまう。同じ理由で、`Ctrl+Alt`+英字（国際配列の AltGr）が
 /// 素の英字コマンドへ落ちることも無くなる。
 pub fn command_for(chord: Chord, scope: Scope) -> Option<usize> {
-    command_for_in(table(), chord, scope)
+    command_for_in(&table(), chord, scope)
 }
 
 /// [`command_for`] の本体。引く束縛表を明示的に受け取る（テスト・[`init_from_config`] 前の
-/// マージ結果検証で、グローバルな [`RESOLVED`] を触らずに引けるようにするため）。
+/// マージ結果検証で、グローバルな [`RUNTIME`] を触らずに引けるようにするため）。
 fn command_for_in(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize> {
     let relaxations = [
         chord,
@@ -908,11 +941,11 @@ fn command_for_in(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize
 /// **`scope` は `strict_scope` の束縛（`[keybindings.list]` / `[keybindings.tree]`、#1351）だけが
 /// 見る**。既定表と平らな節の束縛は従来どおり scope を見ない。
 pub fn intercept_in_view(vkey: u16, scope: Scope) -> bool {
-    intercept_in_view_of(table(), vkey, scope)
+    intercept_in_view_of(&table(), vkey, scope)
 }
 
 /// [`intercept_in_view`] の本体。引く束縛表を明示的に受け取る（[`command_for_in`] と同じ理由で、
-/// グローバルな [`RESOLVED`] を触らずにマージ結果を検証できるようにするため）。
+/// グローバルな [`RUNTIME`] を触らずにマージ結果を検証できるようにするため）。
 ///
 /// **判定は vkey 単位だが、`Shift` 束縛は含めない。** 含めると `Shift+F` だけを `[keybindings]` で
 /// 割り当てたときに単押しの `F` まで横取り対象になり、`F` 自体は未束縛のままなので転送先で
@@ -949,11 +982,11 @@ fn intercept_in_view_of(table: &[Binding], vkey: u16, scope: Scope) -> bool {
 ///
 /// `scope` は `strict_scope` の束縛だけが見る（[`intercept_in_view`] と同じ、#1351）。
 pub fn intercept_shift_in_view(vkey: u16, scope: Scope) -> bool {
-    intercept_shift_in_view_of(table(), vkey, scope)
+    intercept_shift_in_view_of(&table(), vkey, scope)
 }
 
 /// [`intercept_shift_in_view`] の本体。引く束縛表を明示的に受け取る（[`intercept_in_view_of`] と
-/// 同じ理由で、グローバルな [`RESOLVED`] を触らずにマージ結果を検証できるようにするため）。
+/// 同じ理由で、グローバルな [`RUNTIME`] を触らずにマージ結果を検証できるようにするため）。
 fn intercept_shift_in_view_of(table: &[Binding], vkey: u16, scope: Scope) -> bool {
     table.iter().any(|b| {
         b.chord.key == vkey
@@ -984,11 +1017,11 @@ fn intercept_shift_in_view_of(table: &[Binding], vkey: u16, scope: Scope) -> boo
 ///
 /// `scope` は `strict_scope` の束縛だけが見る（[`intercept_in_view`] と同じ、#1351）。
 pub fn intercept_ctrl_in_view(vkey: u16, scope: Scope) -> bool {
-    intercept_ctrl_in_view_of(table(), vkey, scope)
+    intercept_ctrl_in_view_of(&table(), vkey, scope)
 }
 
 /// [`intercept_ctrl_in_view`] の本体。引く束縛表を明示的に受け取る（[`intercept_in_view_of`] と
-/// 同じ理由で、グローバルな [`RESOLVED`] を触らずにマージ結果を検証できるようにするため）。
+/// 同じ理由で、グローバルな [`RUNTIME`] を触らずにマージ結果を検証できるようにするため）。
 ///
 /// **判定は vkey 単位で、`Shift` は見ない。** [`intercept_in_view_of`] と同じ性質で、
 /// `Ctrl+Shift+F6` だけを割り当てると `Ctrl+F6` も横取り対象になり、そちらは未束縛のまま飲み
@@ -1107,7 +1140,7 @@ const FOCUS_INDEPENDENT_WITHOUT_DEFAULT_BINDING: &[usize] = &[
 /// 「自分が今いるペインを閉じられない」片道に戻る。scope 付きで引けば、既定（`Any`）は
 /// 従来どおり引け、分割後は戻る先のペインの割当が効く。
 pub fn focus_independent_command_for(chord: Chord, scope: Scope) -> Option<usize> {
-    focus_independent_command_for_in(table(), chord, scope)
+    focus_independent_command_for_in(&table(), chord, scope)
 }
 
 /// 一覧 / ツリーで押された `chord` について、グローバル段がフォーカス非依存コマンドとして
@@ -1120,7 +1153,7 @@ pub fn focus_independent_command_for(chord: Chord, scope: Scope) -> Option<usize
 /// 入力欄（アドレスバー等）では二段を始めないので、そちらは [`focus_independent_command_for`]
 /// をそのまま使う。
 pub fn focus_independent_command_in_view(chord: Chord, scope: Scope) -> Option<usize> {
-    focus_independent_command_in_view_of(table(), chord, scope)
+    focus_independent_command_in_view_of(&table(), chord, scope)
 }
 
 /// [`focus_independent_command_in_view`] の本体。引く束縛表を明示的に受け取る。
@@ -1136,7 +1169,7 @@ fn focus_independent_command_in_view_of(
 }
 
 /// [`focus_independent_command_for`] の本体。引く束縛表を明示的に受け取る（[`command_for_in`]
-/// と同じ理由で、**利用者が割り当てた表**での結果をグローバルな [`RESOLVED`] を触らずに
+/// と同じ理由で、**利用者が割り当てた表**での結果をグローバルな [`RUNTIME`] を触らずに
 /// 確かめられるようにするため——既定束縛を配っていないコマンド（#1408 の送り）は、割り当て後の
 /// 挙動を固定しないとテストが「常に `None`」しか見ない）。
 fn focus_independent_command_for_in(
@@ -1173,11 +1206,11 @@ fn is_function_key(vkey: u16) -> bool {
 ///
 /// `scope` は `strict_scope` の束縛だけが見る（[`intercept_in_view`] と同じ、#1351）。
 pub fn intercept_alt_in_view(vkey: u16, scope: Scope) -> bool {
-    intercept_alt_in_view_of(table(), vkey, scope)
+    intercept_alt_in_view_of(&table(), vkey, scope)
 }
 
 /// [`intercept_alt_in_view`] の本体。引く束縛表を明示的に受け取る（[`command_for_in`] と同じ
-/// 理由で、グローバルな [`RESOLVED`] を触らずにマージ結果を検証できるようにするため）。
+/// 理由で、グローバルな [`RUNTIME`] を触らずにマージ結果を検証できるようにするため）。
 fn intercept_alt_in_view_of(table: &[Binding], vkey: u16, scope: Scope) -> bool {
     table
         .iter()
@@ -1210,11 +1243,11 @@ fn intercept_alt_in_view_of(table: &[Binding], vkey: u16, scope: Scope) -> bool 
 /// 完全一致で引けるので無傷だが、**`Shift+Alt+←` のようなフォールバック経由の打鍵は効かなくなる**
 /// （もともと割り当てていない chord なので、この帯では効かないほうが約束どおり）。
 pub fn intercept_exact_in_view(chord: Chord, scope: Scope) -> bool {
-    intercept_exact_in_view_of(table(), chord, scope)
+    intercept_exact_in_view_of(&table(), chord, scope)
 }
 
 /// [`intercept_exact_in_view`] の本体。引く束縛表を明示的に受け取る（[`command_for_in`] と同じ
-/// 理由で、グローバルな [`RESOLVED`] を触らずにマージ結果を検証できるようにするため）。
+/// 理由で、グローバルな [`RUNTIME`] を触らずにマージ結果を検証できるようにするため）。
 fn intercept_exact_in_view_of(table: &[Binding], chord: Chord, scope: Scope) -> bool {
     lookup_exact(table, chord, scope).is_some() || is_prefix_in(table, chord, scope)
 }
@@ -1222,6 +1255,46 @@ fn intercept_exact_in_view_of(table: &[Binding], chord: Chord, scope: Scope) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 実効値の 1 版（#1409）を `config` から作る（グローバルの [`RUNTIME`] は触らない——並行する
+    /// 他のテストが既定表を読んでいるため）。[`reload_from_config`] と同じ組み立て。
+    fn runtime_from(config: &AppConfig) -> Arc<Runtime> {
+        let eff = merge::build_effective(config);
+        Arc::new(Runtime {
+            table: eff.table,
+            user_aliases: eff.user_aliases,
+            isearch: IncrementalSearchKeys::from_config(config),
+            gestures: eff.gestures,
+            gesture_on_items: config.gesture_on_items(),
+            double_clicks: eff.double_clicks,
+        })
+    }
+
+    /// 未設定の [`Table`] は既定表、設定済みはその版の表を見せる（#1409）。
+    ///
+    /// 落ちるのは、差し替え可能にした読み口が版を取り違えたとき（未設定で空表を返す・設定済みでも
+    /// 既定表を返す）。
+    #[test]
+    fn the_table_shows_the_runtime_it_holds() {
+        assert_eq!(Table(None).len(), BINDINGS.len());
+
+        let config = AppConfig {
+            keybindings: Some(std::collections::BTreeMap::from([(
+                "F2".to_string(),
+                crate::domain::config::KeybindingEntry::Command("new-folder".into()),
+            )])),
+            ..Default::default()
+        };
+        let table = Table(Some(runtime_from(&config)));
+        assert_eq!(
+            command_for_in(&table, Chord::plain(VK_F2.0), Scope::List),
+            Some(menu::IDM_DIR_NEW)
+        );
+        assert_eq!(
+            command_for_in(&Table(None), Chord::plain(VK_F2.0), Scope::List),
+            Some(menu::IDM_EDIT_RENAME_INLINE)
+        );
+    }
     // `End` は #1525 で、`F11` は #1531 で既定束縛を失ったので本体からは参照しない。素通しへ
     // 回ったことを固定するテストだけが使う。
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_F11};

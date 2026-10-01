@@ -11,7 +11,7 @@
 //! 101 レイアウトを使う等）で誤る。レイアウトそのものに `VK_OEM_7` の文字を問えば、判定対象と
 //! 判定根拠が一致する。
 
-use crate::domain::config::KeyboardLayout;
+use crate::domain::config::{AppConfig, KeyboardLayout};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, MAPVK_VK_TO_CHAR, MapVirtualKeyExW, VK_OEM_7,
 };
@@ -30,6 +30,20 @@ pub fn detect() -> KeyboardLayout {
         hkl.0 as usize
     );
     layout
+}
+
+/// `config.keyboard_layout` が未確定なら、装着中の配列を判定して埋める。埋めたら `true`。
+///
+/// 既定キーバインドの配列差（#1529）は束縛表を作るたびに効くので、表を作る入口はすべてここを
+/// 通す: 起動時（`main`）・設定の保存後の作り直し（`SettingsChanged`、#1409）・キーバインド
+/// パネルの既定列。起動時だけで埋めると、利用者が `keyboard_layout` の行を消して設定ダイアログの
+/// OK を押したときに、US 配列でも JIS の既定（ピン留めが `^`）へ切り替わる。
+pub fn fill_if_missing(config: &mut AppConfig) -> bool {
+    if config.keyboard_layout.is_some() {
+        return false;
+    }
+    config.keyboard_layout = Some(detect().as_config_value().to_string());
+    true
 }
 
 /// `MapVirtualKeyExW(MAPVK_VK_TO_CHAR)` の戻り値を文字へ。

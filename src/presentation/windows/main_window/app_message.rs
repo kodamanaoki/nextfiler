@@ -416,6 +416,15 @@ pub enum AppMessage {
     /// 処理させるため、`ApplyTheme` と同じくキューへ積む。
     PublishJumpList,
     SettingsChanged,
+    /// マウスジェスチャ・ダブルクリックから、`[keybindings]` 系で名指しされたユーザー定義コマンド
+    /// を実行する（#1344 / #1409）。
+    ///
+    /// 名指し帯の id（slot）ではなく**投函した時点で解決したエイリアス**を運ぶ。ジェスチャは実行を
+    /// 投函で後回しにするので、id で運ぶと受け取るまでの間に別の窓で設定の OK が表を作り直したとき、
+    /// 同じ slot が別のエイリアスを指して**別の外部プロセスが起動する**（PR#2370 レビュー P2）。
+    RunUserCommandAlias {
+        alias: String,
+    },
     /// 設定一式を外から読み込んだ（#1504）。
     ///
     /// [`SettingsChanged`](Self::SettingsChanged) と違い、**設定ファイルが丸ごと別物へ

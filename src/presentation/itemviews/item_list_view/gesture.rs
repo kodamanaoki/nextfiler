@@ -177,7 +177,7 @@ fn applies_in(id: usize, tree: bool) -> bool {
 /// コマンド id の表示名。ユーザー定義コマンドの名指し帯（#1344）はエイリアスをそのまま出す。
 fn command_label(id: usize) -> Option<String> {
     if let Some(alias) = binding::user_command_alias(id) {
-        return Some(alias.to_string());
+        return Some(alias);
     }
     command_registry::by_id(id).map(|c| crate::infrastructure::i18n::tr(c.name_key))
 }
@@ -213,16 +213,64 @@ pub(super) fn cancel(state: &mut ViewState) {
 /// **投函する**（`PostMessageW`）。いまはビューの `wnd_proc` の中で、メイン窓の `WindowState` を
 /// 握っていないが、コマンドは一覧の差し替え（戻る・上へ）でこのビュー自身のモデルを置き換える。
 /// 同期で送ると、この `WM_RBUTTONUP` 処理の途中でビュー状態が書き換わる。
+///
+/// **名指し帯の id（ユーザー定義コマンド、#1344）は投函する前にエイリアスへ解決する。** 帯の id は
+/// 実効表の版ごとの slot 番号で、投函から受信までの間に設定の OK で表が作り直されると、同じ番号が
+/// 別のエイリアスを指しうる（#1409。PR#2370 レビュー P2）。キー押下は同期で解決するので id のままで
+/// よく、後回しにするのはここだけ。
 pub(super) fn run_command(hwnd: HWND, id: usize) {
-    unsafe {
-        let root = GetAncestor(hwnd, GA_ROOT);
-        let _ = PostMessageW(Some(root), WM_COMMAND, WPARAM(id), LPARAM(0));
+    use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
+
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    match posted_form(id, binding::user_command_alias) {
+        Posted::Alias(alias) => {
+            post_app_message(root, AppMessage::RunUserCommandAlias { alias });
+        }
+        Posted::Command(id) => unsafe {
+            let _ = PostMessageW(Some(root), WM_COMMAND, WPARAM(id), LPARAM(0));
+        },
+    }
+}
+
+/// 投函する形（[`run_command`] の判定部）。
+#[derive(Debug, PartialEq, Eq)]
+enum Posted {
+    /// 名指し帯の id を、投函の時点の表で解決したエイリアス。
+    Alias(String),
+    Command(usize),
+}
+
+/// 名指し帯の id ならいまの表でエイリアスへ解決し、それ以外は id のまま運ぶ。
+fn posted_form(id: usize, alias_of: impl Fn(usize) -> Option<String>) -> Posted {
+    match alias_of(id) {
+        Some(alias) => Posted::Alias(alias),
+        None => Posted::Command(id),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 名指し帯の id は投函前にエイリアスへ解決される（#1409 / PR#2370 レビュー P2）。
+    ///
+    /// 落ちるのは、帯の id をそのまま投函に載せたとき——受け取るまでに表が作り直されると、同じ
+    /// slot が別のエイリアスを指して別の外部プロセスが起動する。
+    #[test]
+    fn alias_band_ids_travel_as_aliases() {
+        use crate::presentation::components::menu;
+
+        let lookup =
+            |id: usize| (id == menu::USER_ALIAS_CMD_FIRST + 1).then(|| "tool-b".to_string());
+        assert_eq!(
+            posted_form(menu::USER_ALIAS_CMD_FIRST + 1, lookup),
+            Posted::Alias("tool-b".into())
+        );
+        assert_eq!(
+            posted_form(menu::IDM_NAV_BACK, lookup),
+            Posted::Command(menu::IDM_NAV_BACK)
+        );
+    }
 
     fn pending(moves: &[(i32, i32)], grabbed: Option<usize>) -> Pending {
         let mut tracker = GestureTracker::new((0, 0), 24);

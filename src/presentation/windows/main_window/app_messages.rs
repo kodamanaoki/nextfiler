@@ -865,6 +865,14 @@ pub unsafe fn handle(
                 }
             }
             AppMessage::SettingsChanged => on_settings_changed(hwnd, state_ptr),
+            AppMessage::RunUserCommandAlias { alias } => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    crate::presentation::windows::window_state::UserCommandController::run_by_alias(
+                        state, &alias, hwnd,
+                    );
+                }
+            }
             AppMessage::SettingsImported => on_settings_imported(hwnd, state_ptr),
             AppMessage::TabDecorationsChanged { keys, text_changed } => {
                 if !state_ptr.is_null() {
@@ -1468,6 +1476,17 @@ pub unsafe fn handle(
         } else {
             return;
         };
+
+        // キー割当・ジェスチャ・インクリメンタルサーチの起動修飾（#1409）。プロセスで 1 つの表を
+        // 差し替えるだけなので、全窓が同じことをしても結果は同じ（最後の 1 回が勝つ）。差分判定は
+        // 挟まない——マージは数百件の表を作り直すだけで、設定の保存 1 回につき窓の数しか走らない。
+        // 配列の既定（#1529）は起動時と同じく未確定なら判定して当てる（保存はしない——保存値の
+        // 確定は起動時の役目で、ここで書くと設定の保存と競合する）。
+        {
+            let mut config = config.clone();
+            crate::infrastructure::keyboard_layout::fill_if_missing(&mut config);
+            crate::presentation::keyboard::binding::reload_from_config(&config);
+        }
 
         // クラウドの有効/無効が変わったときだけツリールートを再構築する（#639）。
         // テーマ/フォント/言語のみの変更で毎回ツリーを畳まないよう、差分があるときに限る。

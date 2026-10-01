@@ -398,8 +398,8 @@ const NOTE_ISEARCH: &str = "shortcut-scope-isearch";
 /// 一覧の生成は Win32 にも I/O にも触れない純粋関数に保ちたいため。エイリアスはパレットの
 /// 行にも併記される名前なので、それだけで登録は特定できる。
 fn user_command_entries() -> Vec<ShortcutEntry> {
-    let mut rows: Vec<(&'static str, Vec<String>)> = Vec::new();
-    for b in binding::effective() {
+    let mut rows: Vec<(String, Vec<String>)> = Vec::new();
+    for b in binding::effective().iter() {
         let Some(alias) = binding::user_command_alias(b.command) else {
             continue;
         };
@@ -412,7 +412,7 @@ fn user_command_entries() -> Vec<ShortcutEntry> {
     rows.into_iter()
         .map(|(alias, keys)| ShortcutEntry {
             keys: keys.join(KEY_SEPARATOR),
-            description: tr_args("shortcut-user-command", &[("alias", alias.to_string())]),
+            description: tr_args("shortcut-user-command", &[("alias", alias)]),
             note: None,
         })
         .collect()
@@ -429,7 +429,7 @@ fn user_command_entries() -> Vec<ShortcutEntry> {
 /// scope** で行を分け、注記もそこから出す（束縛の scope が同じものは 1 行にまとめる）。
 /// 二段ストローク（`X K`）は 2 打を空白で連結した表記で出る。
 fn bound_entries(command: &command_registry::Command) -> Vec<ShortcutEntry> {
-    bound_entries_in(binding::effective(), command)
+    bound_entries_in(&binding::effective(), command)
 }
 
 /// [`bound_entries`] の本体。引く束縛表を明示的に受け取る（テストがグローバルの実効表を

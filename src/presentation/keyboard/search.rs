@@ -1349,7 +1349,7 @@ mod tests {
 mod isearch_action_tests {
     //! `isearch_action`（#1380）: chord × 実効起動修飾 × 検索中かどうか → 振る舞い。
     //!
-    //! グローバル [`binding::isearch_keys`] はテストから差し替えられない（`OnceLock`）ため、
+    //! グローバル [`binding::isearch_keys`] はプロセスで 1 つの値で、テストから差し替えると並行する他のテストへ漏れるため、
     //! [`IncrementalSearchKeys`] を直接組み立てて渡す。
 
     use super::*;
