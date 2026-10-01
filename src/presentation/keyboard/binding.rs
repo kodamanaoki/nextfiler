@@ -781,9 +781,10 @@ pub fn gesture_on_items() -> crate::domain::config::GestureOnItems {
 /// **ここが返すのはエイリアス文字列までで、どの登録かは決めない。** 実行側がその時点の
 /// 設定から引き直すことで、設定ダイアログでの並べ替えに追随する。
 ///
-/// slot は束縛表と同じ版（[`Runtime`]）から引くので、押下からここまでの間に設定が差し替わると
-/// 古い版の id を新しい版で引くことになる。どちらも UI スレッドで直列に走る（押下の処理中に
-/// `SettingsChanged` は割り込まない）ので、実際には起きない。
+/// slot は束縛表と同じ版（[`Runtime`]）から引くので、id を得てからここまでの間に設定が
+/// 差し替わると、古い版の id を新しい版で引くことになる。キー押下は同期で解決するので起きないが、
+/// マウスジェスチャは実行を `PostMessageW` で後回しにするため、その間に別の窓で設定の OK が
+/// 処理されると、別の登録を指しうる（同時に起きたときだけの、表を作り直した瞬間の 1 回に限る）。
 pub fn user_command_alias(command: usize) -> Option<String> {
     let slot = menu::user_alias_cmd_slot(command)?;
     runtime()?.user_aliases.get(slot).cloned()

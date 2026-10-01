@@ -199,9 +199,15 @@ fn capture_wants(vk: u16, alt: bool, second: bool) -> bool {
 }
 
 /// 割当先の表示名。内蔵はレジストリの表示名、ユーザー定義はエイリアス（F1 一覧と同じ書き方）。
+///
+/// [`command_registry::display_name`] は使わない。あれはメニュー用で、名前の後ろへタブと
+/// **既定表の**キー表記（`accel-*`）を付ける——キーを付け替える画面に古いキーが並び、絞り込みも
+/// その表記に当たってしまう。
 pub fn target_label(target: &Target) -> String {
     match target {
-        Target::Builtin(id) => command_registry::display_name(*id),
+        Target::Builtin(id) => command_registry::by_id(*id)
+            .map(|c| crate::infrastructure::i18n::tr(c.name_key))
+            .unwrap_or_default(),
         Target::User(alias) => crate::infrastructure::i18n::tr_args(
             "shortcut-user-command",
             &[("alias", alias.clone())],
@@ -256,19 +262,35 @@ fn status_for(
 
     let mut names: Vec<String> = Vec::new();
     for b in displaced.iter().filter(|b| &b.target != target) {
-        let label = format!("{}（{}）", target_label(&b.target), b.seq.display());
+        let label = tr_args(
+            "keybinding-edit-replaces-item",
+            &[("name", target_label(&b.target)), ("keys", b.seq.display())],
+        );
         if !names.contains(&label) {
             names.push(label);
         }
     }
     if !names.is_empty() {
+        let separator = tr("keybinding-edit-replaces-separator");
         return (
-            tr_args("keybinding-edit-replaces", &[("names", names.join("、"))]),
+            tr_args(
+                "keybinding-edit-replaces",
+                &[("names", names.join(&separator))],
+            ),
             Some(seq),
         );
     }
     // 何も動かさずに済むのは、同じキー・同じ効く場所の割当がもうあるときだけ。
-    let already = displaced.is_empty() && draft.bindings_for(target).iter().any(|b| b.seq == seq);
+    let scope = match choice {
+        ScopeChoice::Both => target.intrinsic_scope(),
+        ScopeChoice::List => Scope::List,
+        ScopeChoice::Tree => Scope::Tree,
+    };
+    let already = displaced.is_empty()
+        && draft
+            .bindings_for(target)
+            .iter()
+            .any(|b| b.seq == seq && b.scope == scope);
     if already {
         (tr("keybinding-edit-already"), Some(seq))
     } else {
@@ -344,6 +366,16 @@ fn notify_parent(edit: HWND, ctrl_id: i32) {
     }
 }
 
+/// `Alt` が押されているか。
+///
+/// メッセージの種類（`WM_SYSKEYDOWN`）や `lParam` の bit29 では判定しない。`Ctrl` と同時に押した
+/// `Alt`（AltGr 相当）は `WM_KEYDOWN` で届き、bit29 も立たない——それで判定すると `Ctrl+Alt+F5` が
+/// `Ctrl+F5` として取り込まれ、別の割当を置き換えたうえ、押したキーでは何も起きない。押下時の
+/// 実判定（`key_event_filter` / 各ビューのハンドラー）と同じく `GetKeyState(VK_MENU)` で見る。
+fn alt_pressed() -> bool {
+    unsafe { GetKeyState(VK_MENU.0 as i32) < 0 }
+}
+
 /// 取り込み欄のサブクラス。押されたキーを chord にして置き、親へ [`CAPTURE_CHANGED`] を送る。
 unsafe extern "system" fn capture_subclass_proc(
     window: HWND,
@@ -372,7 +404,7 @@ unsafe extern "system" fn capture_subclass_proc(
             let msg = lparam.0 as *const MSG;
             let wants = !msg.is_null() && {
                 let msg = unsafe { &*msg };
-                let alt = msg.message == WM_SYSKEYDOWN && (msg.lParam.0 >> 29) & 1 != 0;
+                let alt = alt_pressed();
                 (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
                     && capture_wants(msg.wParam.0 as u16, alt, second)
             };
@@ -384,7 +416,7 @@ unsafe extern "system" fn capture_subclass_proc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam.0 as u16;
-            let alt = message == WM_SYSKEYDOWN && (lparam.0 >> 29) & 1 != 0;
+            let alt = alt_pressed();
             if !capture_wants(vk, alt, second) {
                 return call_old(message, wparam, lparam);
             }
@@ -904,6 +936,27 @@ mod tests {
                     "{locale} の {key} が {rows} 行になる（{STATUS_LINES} 行まで）: {text}"
                 );
             }
+        }
+    }
+
+    /// 割当先の表示名にはメニュー用のキー表記が混ざらない。
+    ///
+    /// 落ちるのは、メニュー用の `display_name`（名前＋タブ＋**既定表の**キー表記）を使ったとき——
+    /// キーを付け替える画面に古いキーが並び、絞り込みもその表記に当たる（セルフレビュー high）。
+    #[test]
+    fn target_labels_carry_no_menu_accelerator() {
+        static INIT_I18N: std::sync::Once = std::sync::Once::new();
+        INIT_I18N.call_once(|| {
+            let _ = crate::infrastructure::i18n::init(None);
+        });
+        for c in command_registry::COMMANDS {
+            let label = target_label(&Target::Builtin(c.id));
+            assert!(!label.is_empty(), "{} の表示名が空", c.name);
+            assert!(
+                !label.contains('\t'),
+                "{} の表示名にタブ: {label:?}",
+                c.name
+            );
         }
     }
 

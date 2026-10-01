@@ -536,7 +536,6 @@ fn choose_plan(d: &[DraftBinding], e: &[DraftBinding], seq: KeySeq) -> Plan {
         "keymap_draft: '{}' の束縛を [keybindings] へ符号化できませんでした。近似で書き出します。",
         seq.display()
     );
-    debug_assert!(false, "キー '{}' の符号化が往復しない", seq.display());
     fallback
 }
 

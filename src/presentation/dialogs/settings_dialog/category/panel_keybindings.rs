@@ -9,6 +9,11 @@
 //! 手書きの行（不明なコマンド名など）は残らない。保存した割当は再起動せずに効く
 //! （`SettingsChanged` → `binding::reload_from_config`）。
 //!
+//! **ユーザー定義コマンドの行はダイアログを開いた時点の登録から作る。** パネルどうしは OK まで
+//! 値を共有しないので、同じダイアログの「ユーザーコマンド」でエイリアスを付け足した登録は
+//! 開き直すまで一覧に出ず、エイリアスを変えた登録の割当は古いエイリアスのまま書き戻される
+//! （読み込み時に「不明なコマンド名」として無視される——手書きでエイリアスを変えたときと同じ）。
+//!
 //! [`KeybindingEditDialog`]: crate::presentation::dialogs::keybinding_edit_dialog::KeybindingEditDialog
 
 use std::cell::{Cell, RefCell};
@@ -281,7 +286,12 @@ pub fn create(
         keys: item(ID_KB_KEYS),
         filter: item(ID_KB_FILTER),
         h_font,
-        draft: RefCell::new(KeymapDraft::from_config(config)),
+        draft: RefCell::new(KeymapDraft::from_config(&{
+            // 既定列と差分の基準を、実際に効いている表（起動時に配列を判定して作った表）と揃える。
+            let mut config = config.clone();
+            crate::infrastructure::keyboard_layout::fill_if_missing(&mut config);
+            config
+        })),
         targets: bindable_targets(config),
         shown: RefCell::new(Vec::new()),
         shown_keys: RefCell::new(Vec::new()),

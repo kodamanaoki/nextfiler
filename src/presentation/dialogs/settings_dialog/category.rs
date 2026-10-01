@@ -296,7 +296,9 @@ pub const CATEGORIES: &[CategorySpec] = &[
         }),
     },
     // キーバインド（#1409）。`[keybindings]` の確認と編集。ユーザーコマンドの隣に置くのは、
-    // エイリアスを付けた登録がここでキーを持てるから（#1344）——登録してすぐ割り当てに来られる。
+    // エイリアスを付けた登録がここでキーを持てるから（#1344）。ただし一覧はダイアログを開いた
+    // 時点の登録から作るので、同じダイアログでエイリアスを付け足した・変えた登録は、一度 OK して
+    // 開き直すまでここに出ない（`panel_keybindings.rs` 冒頭）。
     CategorySpec {
         id: "keybindings",
         i18n_key: "dialog-settings-category-keybindings",
