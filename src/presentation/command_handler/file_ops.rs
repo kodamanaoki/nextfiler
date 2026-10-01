@@ -307,7 +307,7 @@ dispatch_commands! {
 
     // ===== キーボード束縛（#878）で付与した list ファイル操作 =====
     menu::IDM_FILE_NEW => {
-        FileOperationController::handle_create_file(state, active_idx);
+        FileOperationController::handle_create_file(state, active_idx, window);
     }
     menu::IDM_FILE_EDIT => {
         FileExecuteController::handle_edit_file(state, active_idx, window);

@@ -54,6 +54,8 @@ pub struct MockFileSystem {
     /// `rename` / `rename_batch` が受け取った `owner`（呼び出しごとに 1 要素、#2346）。
     /// `rename_batch` の既定実装は項目ごとに `rename` を呼ぶので、そちらの分も入る。
     pub rename_owners: Arc<Mutex<Vec<Option<isize>>>>,
+    /// `create_file` が受け取った `owner`（呼び出しごとに 1 要素、#2344）。
+    pub create_file_owners: Arc<Mutex<Vec<Option<isize>>>>,
     /// 仕込むと `rename_batch` が既定実装の代わりにこの結果を返す（#2346）。
     /// `(改名できた添字, エラー文言)`。ローカル FS の「失敗しても止まらず一部だけ改名」を模す。
     pub rename_batch_script: Arc<Mutex<Option<RenameBatchScript>>>,
@@ -391,6 +393,7 @@ impl MockFileSystem {
             trash_capture: Arc::new(Mutex::new(false)),
             errors: Arc::new(Mutex::new(HashMap::new())),
             rename_owners: Arc::new(Mutex::new(Vec::new())),
+            create_file_owners: Arc::new(Mutex::new(Vec::new())),
             rename_batch_script: Arc::new(Mutex::new(None)),
             get_item_errors: Arc::new(Mutex::new(HashMap::new())),
             permanent_delete_errors: Arc::new(Mutex::new(HashMap::new())),
@@ -1327,7 +1330,13 @@ impl WritableFileSystem for MockFileSystem {
         Ok(path.to_path_buf())
     }
 
-    fn create_file(&self, path: &Path, name: &str) -> Result<PathBuf, AppError> {
+    fn create_file(
+        &self,
+        path: &Path,
+        name: &str,
+        owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        self.create_file_owners.lock().unwrap().push(owner);
         self.calls
             .lock()
             .unwrap()

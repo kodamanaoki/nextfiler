@@ -1382,7 +1382,12 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
             .map(|()| crate::domain::fs_boundary_path::join_child(parent_path, name))
     }
 
-    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
+    fn create_file(
+        &self,
+        parent_path: &Path,
+        base_name: &str,
+        _owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
         block_on_async(self.create_file_async(parent_path, base_name))?
     }
 

@@ -200,7 +200,12 @@ fn test_request_create_file() {
 
     let parent_path = PathBuf::from("C:\\test");
     // 渡すのは基底名。衝突が無いのでそのまま使われる（#1079）。
-    service.request_create_file(parent_path.clone(), "New File".to_string(), fs.clone());
+    service.request_create_file(
+        parent_path.clone(),
+        "New File".to_string(),
+        fs.clone(),
+        None,
+    );
 
     notifier.wait_for_completion(file_op::CREATE_FILE);
 
@@ -1444,7 +1449,12 @@ fn test_request_create_file_resolves_unique_name() {
     let service = JobManager::new(notifier.clone());
 
     let parent_path = PathBuf::from("C:\\test");
-    service.request_create_file(parent_path.clone(), "New File".to_string(), fs.clone());
+    service.request_create_file(
+        parent_path.clone(),
+        "New File".to_string(),
+        fs.clone(),
+        None,
+    );
 
     notifier.wait_for_completion(file_op::CREATE_FILE);
 

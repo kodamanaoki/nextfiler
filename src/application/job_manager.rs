@@ -1144,11 +1144,13 @@ impl JobManager {
         parent_path: PathBuf,
         base_name: String,
         fs: Arc<dyn FileSystem>,
+        hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
         Some(self.submit(Box::new(CreateFileJob {
             parent_path,
             base_name,
             fs,
+            hwnd: hwnd.map(|h| h.0),
         })))
     }
 
@@ -2563,7 +2565,7 @@ fn copy_one_item(
             let write_target = match planned_target {
                 PlannedWriteTarget::Resolved(path) => path,
                 PlannedWriteTarget::ToCreate(name) => {
-                    ctx.w_dest_fs.create_file(&current_dest_dir, &name)?
+                    ctx.w_dest_fs.create_file(&current_dest_dir, &name, None)?
                 }
             };
             // サイズヒントは**運ぶバイト列のもの**。変換する項目で一覧の `size` を渡すと、

@@ -390,7 +390,9 @@ fn probe_elevation_routes() {
     report("create_dir（std::fs）", &r, &w, &sb);
 
     let p = sb.locked.clone();
-    let (r, w) = observe("create_file", move || crud::create_file(&p, "new.txt"));
+    let (r, w) = observe("create_file", move || {
+        crud::create_file(&p, "new.txt", owner())
+    });
     report("create_file", &r, &w, &sb);
 
     let p = sb.locked.join("a.txt");
@@ -417,7 +419,7 @@ fn probe_elevation_routes() {
         ),
         (
             "create_file",
-            fs.create_file(&sb.locked, "new2.txt").map(|_| ()),
+            fs.create_file(&sb.locked, "new2.txt", None).map(|_| ()),
         ),
         (
             "set_attributes",
@@ -1524,4 +1526,366 @@ fn probe_link_replace_both_deletes_fail() {
             .arg(dir.join("*"))
             .output();
     }
+}
+
+// ---------------------------------------------------------------------------
+// #2344: 新規フォルダー / 新規ファイルを `IFileOperation::NewItem` で昇格させられるか
+// ---------------------------------------------------------------------------
+
+type NewItemPosts = Vec<(String, u32, Option<String>)>;
+
+/// `PostNewItem` の `(名前, hr, 作られた項目の FS パス)` を記録する sink。
+#[windows::core::implement(windows::Win32::UI::Shell::IFileOperationProgressSink)]
+struct NewItemSink {
+    posts: Arc<Mutex<NewItemPosts>>,
+}
+
+#[allow(non_snake_case)]
+impl windows::Win32::UI::Shell::IFileOperationProgressSink_Impl for NewItemSink_Impl {
+    fn StartOperations(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _hr: windows::core::HRESULT) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(
+        &self,
+        _f: u32,
+        _i: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _n: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostRenameItem(
+        &self,
+        _f: u32,
+        _i: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _n: &PCWSTR,
+        _hr: windows::core::HRESULT,
+        _new: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreMoveItem(
+        &self,
+        _f: u32,
+        _i: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _d: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _n: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostMoveItem(
+        &self,
+        _f: u32,
+        _i: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _d: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _n: &PCWSTR,
+        _hr: windows::core::HRESULT,
+        _new: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreCopyItem(
+        &self,
+        _f: u32,
+        _i: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _d: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _n: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostCopyItem(
+        &self,
+        _f: u32,
+        _i: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _d: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _n: &PCWSTR,
+        _hr: windows::core::HRESULT,
+        _new: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreDeleteItem(
+        &self,
+        _f: u32,
+        _i: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostDeleteItem(
+        &self,
+        _f: u32,
+        _i: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _hr: windows::core::HRESULT,
+        _new: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreNewItem(
+        &self,
+        _f: u32,
+        _d: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        _n: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostNewItem(
+        &self,
+        _f: u32,
+        _d: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+        n: &PCWSTR,
+        _t: &PCWSTR,
+        _a: u32,
+        hr: windows::core::HRESULT,
+        new: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
+    ) -> windows::core::Result<()> {
+        use windows::Win32::UI::Shell::SIGDN_FILESYSPATH;
+        // SAFETY: シェルが渡した null 終端文字列。
+        let name = unsafe { n.to_string() }.unwrap_or_default();
+        let path = new
+            .ok()
+            .ok()
+            .and_then(|it| unsafe { it.GetDisplayName(SIGDN_FILESYSPATH) }.ok())
+            .map(|p| unsafe { p.to_string() }.unwrap_or_default());
+        self.posts.lock().unwrap().push((name, hr.0 as u32, path));
+        Ok(())
+    }
+    fn UpdateProgress(&self, _t: u32, _s: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// 生の `NewItem` を 1 件積んで走らせる。`attrs` は `FILE_ATTRIBUTE_DIRECTORY`（0x10）か
+/// `FILE_ATTRIBUTE_NORMAL`（0x80）。戻りは `(PerformOperations, aborted, PostNewItem の記録)`。
+fn raw_new_item(
+    parent: &std::path::Path,
+    name: &'static str,
+    attrs: u32,
+    flags: windows::Win32::UI::Shell::FILEOPERATION_FLAGS,
+) -> (String, bool, NewItemPosts) {
+    use windows::Win32::UI::Shell::IFileOperationProgressSink;
+    let posts: Arc<Mutex<NewItemPosts>> = Arc::default();
+    let sink: IFileOperationProgressSink = NewItemSink {
+        posts: posts.clone(),
+    }
+    .into();
+    let parent = parent.to_path_buf();
+    let (r, aborted) = raw_op(flags, |op| {
+        let w = crate::infrastructure::process_launch::to_wide(std::ffi::OsStr::new(name));
+        // SAFETY: 生きている IShellItem・null 終端の名前・sink を渡す。
+        unsafe {
+            op.NewItem(
+                &item(&parent),
+                attrs,
+                PCWSTR(w.as_ptr()),
+                PCWSTR::null(),
+                &sink,
+            )
+            .expect("NewItem");
+        }
+    });
+    let posts = posts.lock().unwrap().clone();
+    (format!("{r:?}"), aborted, posts)
+}
+
+/// `id` のボタンを持つ窓が出たらそのボタンを押す（スキップ 7 / キャンセル 2）。押した回数を返す。
+fn respond<T: Send + 'static>(id: i32, op: impl FnOnce() -> T + Send + 'static) -> (T, usize) {
+    use windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
+    let done = Arc::new(AtomicBool::new(false));
+    let pressed = Arc::new(Mutex::new(0usize));
+    let watcher = {
+        let (done, pressed) = (done.clone(), pressed.clone());
+        std::thread::spawn(move || {
+            let mut handled: Vec<isize> = Vec::new();
+            let tag = format!("[{id} ");
+            while !done.load(Ordering::SeqCst) {
+                let mut ctx = EnumCtx {
+                    pid: std::process::id(),
+                    found: Vec::new(),
+                };
+                // SAFETY: コールバックは同期に呼ばれ、`ctx` はその間生きている。
+                unsafe {
+                    let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+                }
+                for h in ctx.found {
+                    if handled.contains(&(h.0 as isize)) {
+                        continue;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                    if children_of(h).iter().any(|c| c.starts_with(&tag)) {
+                        // SAFETY: モーダルループの外からなので Post。
+                        unsafe {
+                            let _ =
+                                PostMessageW(Some(h), WM_COMMAND, WPARAM(id as usize), LPARAM(0));
+                        }
+                        *pressed.lock().unwrap() += 1;
+                        handled.push(h.0 as isize);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
+    let worker = std::thread::spawn(move || {
+        let _com = ComScope::new();
+        op()
+    });
+    let started = std::time::Instant::now();
+    while !worker.is_finished() {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "120 秒で終わらない"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let r = worker.join().expect("worker");
+    done.store(true, Ordering::SeqCst);
+    watcher.join().unwrap();
+    let n = *pressed.lock().unwrap();
+    (r, n)
+}
+
+/// UAC を出さずに測れる側（#2344）。
+/// - N0: `std::fs` で既存名を作ると、保護された場所では AlreadyExists とアクセス拒否のどちらか。
+/// - N1〜N4: `FOF_NOERRORUI` 無しの `NewItem` は昇格の確認を出すか（閉じる＝キャンセル）。
+///   既存名の衝突ではどうなるか（`FOF_RENAMEONCOLLISION` を付けない）。
+/// - N5: 確認で［スキップ］を押したときの戻りと `PostNewItem` の hr。
+/// - N6: 保護されていない場所で既存名に `NewItem` すると（RENAMEONCOLLISION なし）。
+#[test]
+#[ignore = "実 FS とシェルを動かすライブ検証（#2344）"]
+fn probe_new_item_confirms() {
+    use windows::Win32::UI::Shell::{FOF_ALLOWUNDO, FOF_SILENT};
+    let _com = ComScope::new();
+    let sb = Sandbox::new();
+    let flags = FOF_ALLOWUNDO | FOF_SILENT;
+
+    println!("\n=== N0 std::fs で既存名 ===");
+    let e = std::fs::create_dir(sb.locked.join("folder")).unwrap_err();
+    println!(
+        "  create_dir(folder): kind={:?} os={:?}",
+        e.kind(),
+        e.raw_os_error()
+    );
+    let e = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(sb.locked.join("a.txt"))
+        .unwrap_err();
+    println!(
+        "  create_new(a.txt): kind={:?} os={:?}",
+        e.kind(),
+        e.raw_os_error()
+    );
+    let e = std::fs::File::create(sb.locked.join("a.txt")).unwrap_err();
+    println!(
+        "  File::create(a.txt): kind={:?} os={:?}",
+        e.kind(),
+        e.raw_os_error()
+    );
+
+    for (label, name, attrs) in [
+        ("N1 NewItem dir newdir", "newdir", 0x10u32),
+        ("N2 NewItem file new.txt", "new.txt", 0x80),
+        ("N3 NewItem dir 既存 folder", "folder", 0x10),
+        ("N4 NewItem file 既存 a.txt", "a.txt", 0x80),
+    ] {
+        let p = sb.locked.clone();
+        let (r, w) = observe(label, move || raw_new_item(&p, name, attrs, flags));
+        report(label, &r, &w, &sb);
+    }
+
+    for (label, name, attrs) in [
+        ("N5 dir ［スキップ］", "newdir", 0x10u32),
+        ("N5 file ［スキップ］", "new.txt", 0x80),
+    ] {
+        let p = sb.locked.clone();
+        let (r, n) = respond(7, move || raw_new_item(&p, name, attrs, flags));
+        println!("\n=== {label} ===\n  結果: {r:?}\n  押した回数: {n}");
+        println!("  locked の中身: {:?}", walk(&sb.locked));
+    }
+
+    std::fs::create_dir(sb.open.join("dup")).unwrap();
+    for (label, name, attrs) in [
+        ("N6 open に既存 dup（dir）", "dup", 0x10u32),
+        ("N6 open に既存 a.txt（file）", "a.txt", 0x80),
+    ] {
+        let p = sb.open.clone();
+        let (r, w) = observe(label, move || raw_new_item(&p, name, attrs, flags));
+        println!("\n=== {label} ===\n  結果: {r:?}\n  窓: {}", w.len());
+        for x in &w {
+            println!("    {:?} {:?}", x.title, x.children);
+        }
+        println!("  open の中身: {:?}", walk(&sb.open));
+    }
+}
+
+/// **UAC が出るたびに利用者が【はい】を押す前提**（#2344）。
+/// - E1/E2: 「続行」→ UAC で、フォルダー / ファイルが作られ `PostNewItem` が実パスを返すか。UAC の回数。
+/// - E3: 既存名へ「続行」したとき、何が作られどう返るか。
+#[test]
+#[ignore = "UAC に利用者が【はい】を押すライブ検証（#2344）"]
+fn probe_new_item_elevated() {
+    use windows::Win32::UI::Shell::{FOF_ALLOWUNDO, FOF_SILENT};
+    let _com = ComScope::new();
+    let sb = Sandbox::new();
+    let flags = FOF_ALLOWUNDO | FOF_SILENT;
+    for (label, name, attrs) in [
+        ("E1 dir newdir", "newdir", 0x10u32),
+        ("E2 file new.txt", "new.txt", 0x80),
+        ("E3 dir 既存 folder", "folder", 0x10),
+        ("E3 file 既存 a.txt", "a.txt", 0x80),
+    ] {
+        let p = sb.locked.clone();
+        let (r, pr, n) = drive(label, move || raw_new_item(&p, name, attrs, flags));
+        report_b(label, &r, &pr, n, &sb);
+    }
+}
+
+/// **UAC が出るたびに利用者が【はい】を押す前提**（#2344）。アプリの関数（`LocalFileSystem`）を
+/// 通した経路で、確認と UAC が 1 回ずつ出て作られ、実際のパスが返るか。owner は可視の窓。
+#[test]
+#[ignore = "UAC に利用者が【はい】を押すライブ検証（#2344）"]
+fn probe_app_create_elevated() {
+    use crate::domain::file_system::WritableFileSystem;
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+    let _com = ComScope::new();
+    let sb = Sandbox::new();
+    let p = sb.locked.clone();
+    let (r, pr, n) = drive("F1", move || {
+        let h = owner_window();
+        LocalFileSystem::new().create_dir(&p, "newdir", Some(h.0 as isize))
+    });
+    report_b("F1 アプリの create_dir", &r, &pr, n, &sb);
+    let p = sb.locked.clone();
+    let (r, pr, n) = drive("F2", move || {
+        let h = owner_window();
+        LocalFileSystem::new().create_file(&p, "new.txt", Some(h.0 as isize))
+    });
+    report_b("F2 アプリの create_file", &r, &pr, n, &sb);
+}
+
+/// **UAC で利用者が【いいえ】を押す前提**（#2344）。
+/// E4: 「続行」の後の UAC を拒んだとき、`PerformOperations` と `PostNewItem` の hr は何か
+/// （キャンセルとして畳めるか）。
+#[test]
+#[ignore = "UAC に利用者が【いいえ】を押すライブ検証（#2344）"]
+fn probe_new_item_uac_denied() {
+    use windows::Win32::UI::Shell::{FOF_ALLOWUNDO, FOF_SILENT};
+    let _com = ComScope::new();
+    let sb = Sandbox::new();
+    let p = sb.locked.clone();
+    let (r, pr, n) = drive("E4", move || {
+        raw_new_item(&p, "newdir", 0x10, FOF_ALLOWUNDO | FOF_SILENT)
+    });
+    report_b("E4 dir newdir（UAC を拒否）", &r, &pr, n, &sb);
 }

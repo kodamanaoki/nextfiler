@@ -1932,7 +1932,7 @@ impl FileOperationController {
     /// #541 の「Undo が生成物を特定できる」は、`ForwardCreateFile` 文脈を登録しておき、
     /// 完了通知が運ぶ**実際に作られたパス**でレコードを確定することで満たす（copy/move #560・
     /// delete #563・一括リネーム #935 と同じ形）。
-    pub fn handle_create_file(state: &mut WindowState, active_idx: usize) {
+    pub fn handle_create_file(state: &mut WindowState, active_idx: usize, window: HWND) {
         use crate::application::unique_name::NEW_FILE_BASE_NAME;
 
         let pane = &state.ui.pane_manager.panes[active_idx];
@@ -1956,7 +1956,14 @@ impl FileOperationController {
         Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardCreateFile(pending)),
-            |fs| fs.request_create_file(current_path, NEW_FILE_BASE_NAME.to_string(), active_fs),
+            |fs| {
+                fs.request_create_file(
+                    current_path,
+                    NEW_FILE_BASE_NAME.to_string(),
+                    active_fs,
+                    Some(window.into()),
+                )
+            },
         );
     }
 
@@ -9043,7 +9050,7 @@ mod tests {
         state.services.file_operation_notifier = notifier.clone();
         state.services.job_manager = Some(JobManager::new(notifier));
 
-        FileOperationController::handle_create_file(&mut state, 0);
+        FileOperationController::handle_create_file(&mut state, 0, HWND::default());
 
         assert!(
             state.ui.undo.pending.is_empty(),
@@ -9433,7 +9440,7 @@ mod tests {
         ]));
         let mut state = create_test_state_with_fs(fs.clone());
 
-        FileOperationController::handle_create_file(&mut state, 0);
+        FileOperationController::handle_create_file(&mut state, 0, HWND::default());
 
         assert!(
             fs.get_calls().is_empty(),

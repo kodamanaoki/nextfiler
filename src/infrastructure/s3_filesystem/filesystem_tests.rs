@@ -396,7 +396,7 @@ fn test_create_file_puts_an_empty_object() {
     let created = fs
         .as_writable()
         .unwrap()
-        .create_file(Path::new("/b/photos"), "New File.txt")
+        .create_file(Path::new("/b/photos"), "New File.txt", None)
         .unwrap();
     assert_eq!(created.to_string_lossy(), "/b/photos/New File.txt");
     put.assert();

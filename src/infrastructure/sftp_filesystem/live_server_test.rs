@@ -84,7 +84,8 @@ fn live_update_modified_time_against_real_openssh() {
     let _ = fs.delete_items(std::slice::from_ref(&dir), None, None, None, None);
     fs.create_dir(Path::new("/upload"), "nextfiler-1828", None)
         .expect("create test dir");
-    fs.create_file(&dir, "stamp.txt").expect("create test file");
+    fs.create_file(&dir, "stamp.txt", None)
+        .expect("create test file");
 
     // 2023-05-17T09:41:23Z。実サーバーは秒まで保つ。
     let wanted = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_684_316_483);

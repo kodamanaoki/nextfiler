@@ -710,7 +710,7 @@ fn test_end_to_end_write_over_real_sftp() {
 
     // create_file: 空ファイルを作る。
     let created = fs
-        .create_file(Path::new("/upload/newdir"), "empty.txt")
+        .create_file(Path::new("/upload/newdir"), "empty.txt", None)
         .unwrap();
     assert_eq!(
         created,

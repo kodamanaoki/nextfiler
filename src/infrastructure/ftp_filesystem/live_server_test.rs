@@ -145,7 +145,7 @@ fn live_update_modified_time_over_ftp() {
     // ── ファイル ────────────────────────────────────────────────────────
     let file = join(&env.dir, "nextfiler-mfmt-test.txt");
     writable
-        .create_file(Path::new(&env.dir), "nextfiler-mfmt-test.txt")
+        .create_file(Path::new(&env.dir), "nextfiler-mfmt-test.txt", None)
         .expect("create test file");
     let file_result = writable.update_timestamps(Path::new(&file), None, Some(wanted), None, None);
     println!("MFMT on file  -> {file_result:?}");
@@ -227,7 +227,7 @@ fn live_remove_empty_dir_over_ftp() {
         .create_dir(Path::new(&env.dir), "nextfiler-rmd-test-dir", None)
         .expect("create test dir");
     writable
-        .create_file(Path::new(&dir), "child.txt")
+        .create_file(Path::new(&dir), "child.txt", None)
         .expect("create child file");
 
     // 子を持つディレクトリは拒む。子は残る。

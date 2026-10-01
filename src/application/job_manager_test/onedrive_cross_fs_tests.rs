@@ -55,8 +55,13 @@ impl WritableFileSystem for OdMockFs {
     ) -> Result<PathBuf, AppError> {
         self.0.create_dir(path, name, owner)
     }
-    fn create_file(&self, path: &Path, name: &str) -> Result<PathBuf, AppError> {
-        self.0.create_file(path, name)
+    fn create_file(
+        &self,
+        path: &Path,
+        name: &str,
+        owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        self.0.create_file(path, name, owner)
     }
     fn rename(&self, path: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
         self.0.rename(path, new_name, owner)
@@ -280,8 +285,13 @@ fn test_onedrive_to_sharepoint_copy() {
         ) -> Result<PathBuf, AppError> {
             self.0.create_dir(path, name, o)
         }
-        fn create_file(&self, path: &Path, name: &str) -> Result<PathBuf, AppError> {
-            self.0.create_file(path, name)
+        fn create_file(
+            &self,
+            path: &Path,
+            name: &str,
+            owner: Option<isize>,
+        ) -> Result<PathBuf, AppError> {
+            self.0.create_file(path, name, owner)
         }
         fn rename(&self, path: &Path, new_name: &str, o: Option<isize>) -> Result<(), AppError> {
             self.0.rename(path, new_name, o)

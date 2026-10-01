@@ -2272,7 +2272,12 @@ mod tests {
         fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
             unreachable!()
         }
-        fn create_file(&self, _parent: &Path, _base: &str) -> Result<PathBuf, AppError> {
+        fn create_file(
+            &self,
+            _parent: &Path,
+            _base: &str,
+            _owner: Option<isize>,
+        ) -> Result<PathBuf, AppError> {
             unreachable!()
         }
         fn rename(&self, _t: &Path, _n: &str, _o: Option<isize>) -> Result<(), AppError> {

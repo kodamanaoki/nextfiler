@@ -132,7 +132,7 @@ fn prepare_target(
     name: &str,
 ) -> Result<PathBuf, AppError> {
     if w_fs.requires_create_before_write() {
-        w_fs.create_file(dest_dir, name)
+        w_fs.create_file(dest_dir, name, None)
     } else {
         Ok(join_child(dest_dir, name))
     }

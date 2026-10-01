@@ -25,7 +25,7 @@ fn public_api_drives_local_filesystem_round_trip() {
         .create_dir(root, "smoke", None)
         .expect("Failed to create dir");
     let file_path = fs
-        .create_file(&sub_dir, "smoke.txt")
+        .create_file(&sub_dir, "smoke.txt", None)
         .expect("Failed to create file");
 
     // FileSystem: 存在確認・単体取得・列挙

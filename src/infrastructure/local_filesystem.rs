@@ -311,14 +311,20 @@ impl WritableFileSystem for LocalFileSystem {
         // OS 区切りが正しく、しかも**ドライブ相対を保てるのはこちらだけ**——`join_child` は
         // `X:` を `is_absolute()` 偽と見て `/` で足すため、`X:new`（X のカレント基準）が
         // `X:/new`（X の絶対パス）という別の場所に化ける。
-        // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
+        // アクセス拒否は owner があればシェルの昇格で作り直す（#2344）。それでも残った
+        // アクセス拒否は専用の文言へ（#2343）。
         let child = parent_path.join(name);
         crud::create_dir(&child, owner).map_err(|e| write_denied::admin_required_or(e, &child))
     }
 
-    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
-        // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
-        crud::create_file(parent_path, base_name)
+    fn create_file(
+        &self,
+        parent_path: &Path,
+        base_name: &str,
+        owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        // `create_dir_impl` と同じ（#2344 / #2343）。
+        crud::create_file(parent_path, base_name, owner)
             .map_err(|e| write_denied::admin_required_or(e, parent_path))
     }
 

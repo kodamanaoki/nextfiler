@@ -759,8 +759,9 @@ impl FileJob for CreateDirJob {
         // どちらも投入時には分からない。作成に続けて選択項目を移動する経路（#1412）が
         // 宛先としてこれを引く。
         //
-        // 履歴側（`OperationRecord::Create`）はこれを見ない（`JobHistoryContext::Forward` は
-        // 実績と突き合わせない）ので、この追加で Undo の挙動は変わらない。
+        // 履歴側も、記録する `OperationRecord::Create` をこの値で確定する（#2344。
+        // `undo_controller::build_create_dir_record`）。管理者の権限が要る場所ではシェルの
+        // 作り直しで `名前 (2)` になりうるので、`(親, 実パス)` の対の形を変えないこと。
         write_created_item(ctx, &self.parent_path, created);
         Ok(())
     }
@@ -781,6 +782,8 @@ pub struct CreateFileJob {
     /// 同名が再び現れていれば安全側で採番される。
     pub base_name: String,
     pub fs: Arc<dyn FileSystem>,
+    /// シェルが確認・昇格の UI を出すときの親ウィンドウ（#2344）。
+    pub hwnd: Option<isize>,
 }
 
 impl FileJob for CreateFileJob {
@@ -795,7 +798,7 @@ impl FileJob for CreateFileJob {
         let name = resolve_unique_name(&self.base_name, |n| {
             name_exists(self.fs.as_ref(), &self.parent_path, n)
         });
-        let created = w.create_file(&self.parent_path, &name)?;
+        let created = w.create_file(&self.parent_path, &name, self.hwnd)?;
         write_created_item(ctx, &self.parent_path, created);
         Ok(())
     }

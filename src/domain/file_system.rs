@@ -2399,7 +2399,16 @@ pub trait WritableFileSystem: Send + Sync {
 
     /// Create a new file
     /// Returns the path of the created file
-    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError>;
+    ///
+    /// `owner` is the parent window for any confirmation / elevation UI the shell shows.
+    /// Only user-initiated creations pass it; creations in the middle of a transfer pass
+    /// `None` (#2344).
+    fn create_file(
+        &self,
+        parent_path: &Path,
+        base_name: &str,
+        owner: Option<isize>,
+    ) -> Result<PathBuf, AppError>;
 
     /// Rename an item
     fn rename(&self, target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError>;
