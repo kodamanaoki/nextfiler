@@ -52,6 +52,11 @@ pub struct MockFileSystem {
     /// 既存 22 か所の `set_error` 呼び出しの意味が変わるため（多くは書き込み側を失敗させる
     /// 意図で、出所の `get_item` は成功する前提で書かれている）。
     pub get_item_errors: Arc<Mutex<HashMap<PathBuf, String>>>,
+    /// `delete_items_permanently(path)` だけを失敗させるパス（#2362）。
+    ///
+    /// [`errors`](Self::errors) は同じパスの改名にも効くので、「改名はできるが恒久削除は
+    /// できない」（作成はできるが削除できない ACL の下で作ったリンク）を表せない。
+    pub permanent_delete_errors: Arc<Mutex<HashMap<PathBuf, String>>>,
     /// `list_directory` が**中断トークンを渡されたか**（呼び出しごとに 1 要素、#1984）。
     ///
     /// 渡されたかだけを記録して、モック側では見ない。「トークンを FS まで届けているか」は
@@ -374,6 +379,7 @@ impl MockFileSystem {
             rename_owners: Arc::new(Mutex::new(Vec::new())),
             rename_batch_script: Arc::new(Mutex::new(None)),
             get_item_errors: Arc::new(Mutex::new(HashMap::new())),
+            permanent_delete_errors: Arc::new(Mutex::new(HashMap::new())),
             list_cancel_supplied: Arc::new(Mutex::new(Vec::new())),
             open_read_bounded_cancel_supplied: Arc::new(Mutex::new(Vec::new())),
             read_data: Arc::new(Mutex::new(HashMap::new())),
@@ -643,6 +649,15 @@ impl MockFileSystem {
     /// [`get_item_errors`](Self::get_item_errors) を参照。
     pub fn set_get_item_error(&self, path: PathBuf, error: String) {
         self.get_item_errors.lock().unwrap().insert(path, error);
+    }
+
+    /// `delete_items_permanently(path)` だけを失敗させる（#2362）。理由は
+    /// [`permanent_delete_errors`](Self::permanent_delete_errors) を参照。
+    pub fn set_permanent_delete_error(&self, path: PathBuf, error: String) {
+        self.permanent_delete_errors
+            .lock()
+            .unwrap()
+            .insert(path, error);
     }
 
     /// Pre-populate a file's byte content so that `open_read()` can serve it.
@@ -1473,15 +1488,17 @@ impl WritableFileSystem for MockFileSystem {
         }
 
         let errors = self.errors.lock().unwrap();
+        let permanent_errors = self.permanent_delete_errors.lock().unwrap();
         let mut deleted: Vec<PathBuf> = Vec::new();
         let mut result = Ok(());
         for path in paths {
-            if let Some(err) = errors.get(path) {
+            if let Some(err) = errors.get(path).or_else(|| permanent_errors.get(path)) {
                 result = Err(AppError::Unknown(err.clone().into()));
                 break;
             }
             deleted.push(path.clone());
         }
+        drop(permanent_errors);
         drop(errors);
         (
             DeleteOutcome::without_material(paths, deleted, false, &result),

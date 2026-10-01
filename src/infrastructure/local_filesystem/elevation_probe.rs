@@ -1395,7 +1395,12 @@ fn probe_link_replace_both_deletes_fail() {
         ("B ドロップボックス ACL", false, true, false),
         ("C 読み取り専用 + ドロップボックス", true, true, false),
         ("D 共有削除つきで開いたまま", false, false, true),
-        ("E ドロップボックス + 退避後に共有削除なしで開かれる", false, true, false),
+        (
+            "E ドロップボックス + 退避後に共有削除なしで開かれる",
+            false,
+            true,
+            false,
+        ),
     ] {
         let lock_after_rename = label.starts_with('E');
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1452,7 +1457,12 @@ fn probe_link_replace_both_deletes_fail() {
                 .unwrap()
         });
         if r1.is_ok() {
-            let r2 = fs.create_link(&dir, "x.txt", &target, LinkKind::Symbolic { relative: false });
+            let r2 = fs.create_link(
+                &dir,
+                "x.txt",
+                &target,
+                LinkKind::Symbolic { relative: false },
+            );
             println!("  2 作成: {r2:?}");
             if let Ok(link) = r2 {
                 let backup = dir.join("x.txt.replaced");

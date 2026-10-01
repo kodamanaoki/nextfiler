@@ -525,6 +525,78 @@ fn a_failed_restore_reports_where_the_existing_was_kept() {
     }
 }
 
+/// 巻き戻しで作ったリンクを消せなかったら、そのリンクを**失敗でも実績に載せる**（#2362）。
+///
+/// 既存を消せず（使用中）、作ったリンクも消せない（作成はできるが削除できない ACL。実測は
+/// `elevation_probe::probe_link_replace_both_deletes_fail`）と、リンクは元の名前に残る。以前は
+/// 戻り値が 1 つでこのリンクを呼び出し側へ返せず、Undo できないリンクが手元に残った。
+/// 逆向き（消せたリンクを載せてしまう）も同じテストで測る。
+#[test]
+fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
+    for link_removal_fails in [true, false] {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
+        // 退避の削除を失敗させる。モックは名前の占有を模さないので、リンクが元の名前を
+        // 塞いで戻しが失敗するのも同じ仕込み（退避のパスへの `errors`）で表す。
+        fs.set_error(
+            PathBuf::from("C:\\dst\\a.txt.replaced"),
+            "in use".to_string(),
+        );
+        if link_removal_fails {
+            fs.set_permanent_delete_error(
+                PathBuf::from("C:\\dst\\a.txt"),
+                "access denied".to_string(),
+            );
+        }
+        let items = sources(&fs, &[("C:\\src\\a.txt", "a.txt")]);
+
+        let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+        let dest_fs: Arc<dyn FileSystem> = fs.clone();
+        mgr.request_create_links(
+            items,
+            PathBuf::from("C:\\dst"),
+            dest_fs,
+            LinkMode::Symbolic { relative: false },
+            None,
+            TimestampTolerance::default(),
+        );
+        notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+        let completions = notifier.completions.lock().unwrap();
+        match completions.last() {
+            Some((_, Err(message))) => assert!(
+                message.starts_with("Could not put a.txt back; it was kept as a.txt.replaced"),
+                "既存が残った名前を知らせること（link_removal_fails={link_removal_fails}）: {message}"
+            ),
+            other => {
+                panic!("失敗で終わること（link_removal_fails={link_removal_fails}）: {other:?}")
+            }
+        }
+        let undos = notifier.transfer_undos.lock().unwrap();
+        let info = undos
+            .last()
+            .cloned()
+            .flatten()
+            .expect("実績は成否に関わらず載る");
+        let expected: Vec<(PathBuf, PathBuf)> = if link_removal_fails {
+            vec![(
+                PathBuf::from("C:\\src\\a.txt"),
+                PathBuf::from("C:\\dst\\a.txt"),
+            )]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            info.items, expected,
+            "残ったリンクだけを実績に載せること（link_removal_fails={link_removal_fails}）"
+        );
+        assert!(
+            !info.overwrote,
+            "既存は一時名で残っているので上書きに数えない"
+        );
+        assert!(!info.clean);
+    }
+}
+
 /// 置き換えの退避と戻しは**昇格の UI を出しうる改名（`rename`）を使わない**（#2347）。
 ///
 /// リンクの作成は昇格できないので、ローカル FS の `rename`（シェル経由）で退避すると、管理者の

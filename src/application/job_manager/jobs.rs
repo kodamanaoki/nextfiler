@@ -872,9 +872,19 @@ enum LinkPlacement {
 /// `local_filesystem::link::create_junction`）や、巻き戻しの間に他のプロセスが同じ名前を
 /// 作ったとき。戻しは上書きしない改名（`MoveFileExW`）なので、埋まっていれば
 /// `AlreadyExists` で失敗する（シェル経由だった頃は `FOF_RENAMEONCOLLISION` で黙って
-/// `名前 (2)` になっていた）。3 の巻き戻しで作ったリンク自体も消せなかったときは、リンクが
-/// 元の名前を塞ぐので戻しは必ず失敗し、同じく既存の一時名を知らせる（このリンクは Undo の実績に
-/// 載らない——戻り値が 1 つのため。既知の制限）。
+/// `名前 (2)` になっていた）。
+///
+/// # 巻き戻しで消せなかったリンク（#2362）
+///
+/// 3 の巻き戻しで作ったリンク自体も消せなかったときは、リンクが元の名前を塞ぐので戻しは必ず
+/// 失敗し、同じく既存の一時名を知らせる。**このリンクは実在するので、エラーの 2 要素目で
+/// 呼び出し側へ返す**——呼び出し側は Undo の実績（`created`）へ載せ、取り消せるようにする。
+/// 返さないと、利用者の手元に「Undo できないリンク」が残る。
+///
+/// 到達は実測済み（`elevation_probe::probe_link_replace_both_deletes_fail`）: 親が「作成は
+/// できるが削除はできない」ACL で既存だけに明示の権限がある場所では、作ったリンクは親の ACE を
+/// 継承して DELETE を持たず消せない（`ItemsNotDeletedAccessDenied`）。そこへ退避の後に他の
+/// プロセスが退避を共有削除なしで開くと、3 も `ItemsNotDeletedInUse` で失敗する。
 ///
 /// # 退避と戻しは昇格させない（#2347）
 ///
@@ -898,11 +908,12 @@ fn replace_existing_with_link(
     existing_is_plain_dir: bool,
     target: &std::path::Path,
     kind: crate::domain::link::LinkKind,
-) -> Result<PathBuf, AppError> {
+) -> Result<PathBuf, (AppError, Option<PathBuf>)> {
     let backup_name = resolve_unique_name(&format!("{dest_name}.replaced"), |n| {
         name_exists(dest_fs, dest_dir, n)
     });
-    w.rename_without_elevation(existing, &backup_name)?;
+    w.rename_without_elevation(existing, &backup_name)
+        .map_err(|e| (e, None))?;
     let backup = crate::domain::fs_boundary_path::join_child(dest_dir, &backup_name);
     // 退避を元の名前へ戻し、利用者へ返すエラーを決める。戻せなければ、既存がどの名前で
     // 残っているかを `cause` に添える。
@@ -926,7 +937,7 @@ fn replace_existing_with_link(
 
     let link = match w.create_link(dest_dir, dest_name, target, kind) {
         Ok(link) => link,
-        Err(e) => return Err(restore("リンクの作成に失敗", e)),
+        Err(e) => return Err((restore("リンクの作成に失敗", e), None)),
     };
 
     let removed = if existing_is_plain_dir {
@@ -942,15 +953,23 @@ fn replace_existing_with_link(
         w.delete_items_permanently(std::slice::from_ref(&backup), None, None, None, None)
     };
     if let Err(e) = removed {
-        if let Err(undo_err) =
-            w.delete_items_permanently(std::slice::from_ref(&link), None, None, None, None)
-        {
-            log::error!(
-                "リンク作成の置き換えを巻き戻せない（既存を消せなかった）: 作ったリンク {} を消せず: {undo_err}",
-                link.display()
-            );
-        }
-        return Err(restore("既存を消せなかった", e));
+        let survivor = match w.delete_items_permanently(
+            std::slice::from_ref(&link),
+            None,
+            None,
+            None,
+            None,
+        ) {
+            Ok(()) => None,
+            Err(undo_err) => {
+                log::error!(
+                    "リンク作成の置き換えを巻き戻せない（既存を消せなかった）: 作ったリンク {} を消せず: {undo_err}",
+                    link.display()
+                );
+                Some(link)
+            }
+        };
+        return Err((restore("既存を消せなかった", e), survivor));
     }
     Ok(link)
 }
@@ -1081,7 +1100,7 @@ impl FileJob for CreateLinksJob {
                     existing,
                     existing_is_plain_dir,
                 } => {
-                    let replaced = replace_existing_with_link(
+                    match replace_existing_with_link(
                         w,
                         self.dest_fs.as_ref(),
                         &self.dest_dir,
@@ -1090,13 +1109,22 @@ impl FileJob for CreateLinksJob {
                         existing_is_plain_dir,
                         &item.path,
                         kind,
-                    );
-                    // 置き換えに成功したときだけ「上書きした」と数える。失敗した回は既存を
-                    // 元の名前へ戻してあるので、何も失っていない。
-                    if replaced.is_ok() {
-                        overwrote = true;
+                    ) {
+                        // 置き換えに成功したときだけ「上書きした」と数える。失敗した回は既存を
+                        // 元の名前（戻せなければ一時名）に残してあるので、何も失っていない。
+                        Ok(link) => {
+                            overwrote = true;
+                            Ok(link)
+                        }
+                        // 巻き戻しで消せずに残ったリンクは実在するので、失敗でも実績に載せて
+                        // Undo で消せるようにする（#2362）。
+                        Err((e, survivor)) => {
+                            if let Some(link) = survivor {
+                                created.push((item.path.clone(), link));
+                            }
+                            Err(e)
+                        }
                     }
-                    replaced
                 }
             };
             match outcome {
