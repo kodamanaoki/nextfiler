@@ -178,6 +178,8 @@ define_menu_ids! {
     IDM_VIEW_SORT_DESCENDING;
     IDM_VIEW_SORT_NEXT_ROLE;
     IDM_VIEW_SORT_PREV_ROLE;
+    /// 並べ替えの基準と昇降を選ぶポップアップを開く（#1480）。
+    IDM_VIEW_SORT_MENU;
     /// 詳細表示のグループ表示（#880）の基準。6 つで排他のラジオ扱いにし、フォルダー単位で
     /// `ViewProperties.group_role`（#478 経路）へ永続化する。グループ内の並びは現在のソートの
     /// まま（グループ化はソート済みの表示順を安定に再分配する後段の射影）。
@@ -1293,6 +1295,9 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_VIEW_ICON_SIZE_LARGE),
             MenuNode::Item(IDM_VIEW_ICON_SIZE_EXTRA_LARGE),
             MenuNode::Separator,
+            // 並べ替えの基準と昇降（#1480）。候補 7 件を平置きするとメニューが伸びるので、
+            // 文字コード指定（#1361）と同じく選ぶと開くポップアップへ載せる。
+            MenuNode::Item(IDM_VIEW_SORT_MENU),
             // グループ表示の基準（#880 / #1500）。`MenuNode` はサブメニューを持たないため、
             // 「なし」を先頭にした 6 項目のラジオとして平置きする。
             MenuNode::Item(IDM_VIEW_GROUP_NONE),
@@ -1501,7 +1506,8 @@ mod tests {
             })
             .collect();
         // 並べ替えコマンド（#1480）はキー・パレットから呼ぶもので、メニューバー直下には載せない
-        // （表示メニューへはポップアップ 1 項目で入る）ため、この検査の対象から外す。
+        // （表示メニューの `IDM_VIEW_SORT_MENU` が開くポップアップ（`sort_menu`）にチェック付きで
+        // 載る）ため、この検査の対象から外す。
         let sort_ids = [
             IDM_VIEW_SORT_NAME,
             IDM_VIEW_SORT_SIZE,

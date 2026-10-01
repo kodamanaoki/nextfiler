@@ -52,6 +52,7 @@ pub mod roles_controller;
 pub mod saved_filter_menu;
 pub mod search_controller;
 pub mod slideshow_controller;
+pub mod sort_menu;
 pub mod startup_tabs;
 mod state;
 pub mod status_ui_controller;

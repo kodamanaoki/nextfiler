@@ -333,6 +333,7 @@ args = "$D $O"
 | `sort-descending` | `descending` | 降順に並べ替え | ○ |
 | `sort-next-role` | `next-sort` | 次の並べ替え基準へ | ○ |
 | `sort-prev-role` | `previous-sort` | 前の並べ替え基準へ | ○ |
+| `sort-menu` | `sort` | 並べ替えの基準と昇降を選ぶポップアップを開く | ○ |
 | `group-none` | `ungroup` `no-group` | グループ化しない | ○ |
 | `group-by-name` | — | 名前でグループ化 | ○ |
 | `group-by-type` | `group-by-extension` | 種類でグループ化 | ○ |

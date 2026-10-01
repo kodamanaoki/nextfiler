@@ -255,6 +255,14 @@ dispatch_commands! {
         post_app_message(window, AppMessage::ShowPopupMenu(PopupMenuKind::FilterPreset));
     }
 
+    menu::IDM_VIEW_SORT_MENU => {
+        // 並べ替えの基準と昇降のポップアップ（#1480）。選んだ項目は `WM_COMMAND` で上の
+        // `IDM_VIEW_SORT_*` の腕へ合流する。**開くのは投函してから**（#1725、`IDM_FILTER_PRESET`
+        // と同じ理由）——ここは `&mut WindowState` を握っている最中で、ポップアップの
+        // モーダルループはその借用と重なる。
+        post_app_message(window, AppMessage::ShowPopupMenu(PopupMenuKind::Sort));
+    }
+
     menu::IDM_SEARCH_SAVED_FILTER => {
         // 保存したフィルターで検索する（#1451）。候補は設定次第なので、開く側で読んで値で
         // 運ぶ。**開くのは投函してから**（#1725、`IDM_FILTER_PRESET` と同じ理由）。
