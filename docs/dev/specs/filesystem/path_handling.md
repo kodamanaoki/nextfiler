@@ -402,7 +402,7 @@ OneDrive ポータルの `?id=` / `?viewid=` クエリパラメーターを正�
 | アイコン・サムネイル・同期状態列 | `SHGetFileInfoW` / `IShellItemImageFactory` / `SHGetPropertyStoreFromParsingName` | 通る |
 | **フォルダーの新規作成** | `IFileOperation::NewItem` | **`PerformOperations()` が `Ok` を返すのに作られない** |
 
-そのため `local_filesystem::crud::create_dir` だけが `std::fs::create_dir` を使う（理由は同関数のドキュメントコメント）。作成系はこれで `create_file` と同じ系統に揃う。
+そのため `local_filesystem::crud::create_dir` だけが `std::fs::create_dir` を使う（理由は同関数のドキュメントコメント）。作成系はこれで `create_file` と同じ系統に揃う。管理者の権限が要る場所でアクセス拒否になったときだけ `NewItem` で作り直して昇格させるが（#2344。[UAC 昇格 §7](../operations/elevation.md#7-新規フォルダー--新規ファイル)）、`MAX_PATH` 以上のパスはその経路へ回さない。
 
 読み取り・リネーム・削除・転送が通るのは**実測であって契約ではない**。「8.3 短縮名へ退避しているから通る」でもない——8.3 短縮形が 314 文字になる（＝退避しても 260 を超える）深い木でも通り、シェルは長形のまま解決した。ドキュメントされた挙動ではないので**「長パス対応済み」とは書かない**。同時に、これを理由に `MoveFileExW` などの非シェル経路へ落とす改修（Undo #563・上書き確認 #576・シェル通知を失う）も**行わない**——支払う対価に見合う症状が実測で出ていない。
 

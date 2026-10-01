@@ -768,6 +768,57 @@ fn build_rename_record(
     }
 }
 
+/// 新規フォルダーの記録を、完了通知が運んだ**実際に作られたパス**で確定する（#2344）。
+///
+/// 管理者の権限が要る場所ではシェルの `NewItem` で作り直し、確認を出している間に他のプロセスが
+/// 同名を作るとシェルは黙って `名前 (2)` を作る（実測）。投入時に組んだ `{親}/{名前}` のまま
+/// Undo すると、その**他人のフォルダー**をごみ箱へ送る。
+///
+/// 差し替えるのはローカル / シェル FS（`is_undoable()` と同じ線引き）だけ。id ベースの
+/// クラウドの実パスは id の連なりで、`file_name()` を名前として使えない（その記録は取り消せない
+/// ので計画のままで害は無い）。実績が無ければ計画のまま。
+fn build_create_dir_record(
+    record: OperationRecord,
+    undo_info: Option<&TransferUndoInfo>,
+) -> OperationRecord {
+    let OperationRecord::Create {
+        fs,
+        created,
+        name,
+        kind: kind @ CreateKind::Dir { .. },
+    } = record
+    else {
+        return record;
+    };
+    let actual = undo_info
+        .and_then(|info| info.items.first())
+        .map(|(_, created)| created)
+        .filter(|_| fs.as_shell_actionable().is_some());
+    match actual {
+        Some(actual) => OperationRecord::Create {
+            fs,
+            // 差し替えるのは名前の**最後のセグメント**だけ。名前は `2024/Q1` のように途中の
+            // 階層を含みうる（Redo がこれで作り直す）ので、丸ごと `file_name()` にすると
+            // Redo が親の直下に `Q1` を作る。
+            name: match actual.file_name() {
+                Some(leaf) => match name.rfind(['/', '\\']) {
+                    Some(i) => format!("{}{}", &name[..=i], leaf.to_string_lossy()),
+                    None => leaf.to_string_lossy().into_owned(),
+                },
+                None => name,
+            },
+            created: actual.clone(),
+            kind,
+        },
+        None => OperationRecord::Create {
+            fs,
+            created,
+            name,
+            kind,
+        },
+    }
+}
+
 /// `PendingDelete` と完了時の `TransferUndoInfo` から Delete レコードを確定する（#563）。
 ///
 /// **記録するのは「実際に消えた分」だけ**（#1764。`build_duplicate_record` / #1427 と同型）。
@@ -1889,8 +1940,10 @@ impl UndoState {
         match ctx {
             JobHistoryContext::Forward(record) => {
                 if success {
-                    // 単独リネームは実宛先で確定する（#2353。`Rename` 以外は素通し）。
+                    // 単独リネーム（#2353）と新規フォルダー（#2344）は実宛先で確定する
+                    // （それ以外は素通し）。
                     let record = build_rename_record(record, undo_info.as_ref());
+                    let record = build_create_dir_record(record, undo_info.as_ref());
                     self.undo_stack.push(entry(record));
                     // 新規前向き操作で redo 系列は無効化する（標準的な undo セマンティクス）。
                     self.redo_stack.clear();
@@ -3009,6 +3062,82 @@ mod tests {
             rename_dest(&s.undo_stack.last().expect("積まれる").record),
             (PathBuf::from("C:\\d\\b (2).txt"), "b (2).txt".to_string())
         );
+    }
+
+    fn create_dir_rec(fs: Arc<dyn FileSystem>) -> OperationRecord {
+        OperationRecord::Create {
+            fs,
+            created: PathBuf::from("C:\\d\\folder"),
+            name: "folder".to_string(),
+            kind: CreateKind::Dir {
+                parent: PathBuf::from("C:\\d"),
+            },
+        }
+    }
+
+    fn created_of(rec: &OperationRecord) -> (PathBuf, String) {
+        match rec {
+            OperationRecord::Create { created, name, .. } => (created.clone(), name.clone()),
+            _ => panic!("Create が返るべき"),
+        }
+    }
+
+    /// #2344: 新規フォルダーは完了通知が運んだ実パス（シェルが衝突で付けた `folder (2)`）で
+    /// 記録される。計画の `folder` のままだと、Undo が衝突した他人のフォルダーを消す。
+    #[test]
+    fn forward_create_dir_completion_records_actual_created_path() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending
+            .insert(id, JobHistoryContext::Forward(create_dir_rec(fs)));
+        let info = rename_info("C:\\d", "C:\\d\\folder (2)");
+        assert!(s.apply_completion(id, true, Some(info), Vec::new()));
+        assert_eq!(
+            created_of(&s.undo_stack.last().expect("積まれる").record),
+            (PathBuf::from("C:\\d\\folder (2)"), "folder (2)".to_string())
+        );
+    }
+
+    /// #2344: 途中の階層を含む名前（`2024/Q1`）は最後のセグメントだけが実名になる。丸ごと
+    /// `Q1` にすると Redo が親の直下に作る。
+    #[test]
+    fn build_create_dir_record_keeps_intermediate_segments_of_the_name() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let rec = OperationRecord::Create {
+            fs,
+            created: PathBuf::from("C:\\d\\2024\\Q1"),
+            name: "2024/Q1".to_string(),
+            kind: CreateKind::Dir {
+                parent: PathBuf::from("C:\\d"),
+            },
+        };
+        let info = rename_info("C:\\d", "C:\\d\\2024\\Q1");
+        assert_eq!(
+            created_of(&build_create_dir_record(rec, Some(&info))),
+            (PathBuf::from("C:\\d\\2024\\Q1"), "2024/Q1".to_string())
+        );
+    }
+
+    /// #2344: 実績が無い・取り消せない FS（クラウド）・`Dir` 以外は計画のまま。
+    #[test]
+    fn build_create_dir_record_keeps_plan_otherwise() {
+        let planned = (PathBuf::from("C:\\d\\folder"), "folder".to_string());
+        let local: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        assert_eq!(
+            created_of(&build_create_dir_record(create_dir_rec(local), None)),
+            planned
+        );
+        let cloud: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let info = rename_info("C:\\d", "id-chain/0xABC");
+        assert_eq!(
+            created_of(&build_create_dir_record(create_dir_rec(cloud), Some(&info))),
+            planned
+        );
+        assert!(matches!(
+            build_create_dir_record(opaque(), Some(&info)),
+            OperationRecord::Opaque { op_type: 999 }
+        ));
     }
 
     fn rename_source(rec: &OperationRecord) -> (PathBuf, String) {
