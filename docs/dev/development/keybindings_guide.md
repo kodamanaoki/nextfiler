@@ -355,8 +355,11 @@ dispatch_commands! {
 "Shift+B" = "win-merge"  # [[user_commands]] の alias（#1344）
 ```
 
-- 起動時に [`binding::init_from_config`](../../../src/presentation/keyboard/binding.rs) が
-  `merge::build_effective` で既定表へ config を重ね、実効表を `OnceLock` へ格納します。
+- 起動時と設定ダイアログの OK（`SettingsChanged`）で
+  [`binding::reload_from_config`](../../../src/presentation/keyboard/binding.rs)（`init_from_config` は
+  その別名）が `merge::build_effective` で既定表へ config を重ね、実効値（束縛表・ユーザーコマンドの
+  名指し slot・ジェスチャ・ダブルクリック・インクリメンタルサーチの修飾）を 1 つの `Runtime` として
+  `RwLock<Option<Arc<Runtime>>>` へ差し替えます。
   `command_for` と横取りの 5 レーンはこの実効表（未初期化時は `BINDINGS`）を引きます。
 - chord 文字列の書式は [`config.toml.example`](../../../config.toml.example) と
   [keyboard.md](../specs/operations/keyboard.md#キーバインディングのカスタマイズ41)、
@@ -364,7 +367,12 @@ dispatch_commands! {
   （#1530 以降は**全コマンド**が対象）。
 - 不正なコマンド名・パース不能な chord・予約キーへの割当は `log::warn!` してスキップし、
   既定へフォールバックします（起動は妨げません）。
-- ホットリロードは無く、変更は再起動で反映されます。
+- ファイル監視によるホットリロードは無く、手で書き換えた分は設定ダイアログの OK か再起動で反映されます。
+- **GUI エディタ（#1409）**: 設定ダイアログの「一般 › キーバインド」（`panel_keybindings.rs`、追加は
+  `keybinding_edit_dialog.rs`）が編集 UI です。編集状態は Win32 非依存の `KeymapDraft`
+  （`keyboard/binding/keymap_draft.rs`）が持ち、既定表との差分を `[keybindings]` へ書き戻します
+  （無変更なら書かない。効いていなかった手書き行は残らない）。符号化の詳細は
+  [keyboard.md § GUI エディタ](../specs/operations/keyboard.md#gui-エディタ1409)。
 - **文脈別の節（#1351）**: `keybindings` は `BTreeMap<String, KeybindingEntry>`
   （`KeybindingEntry::Command(String)` か `Section(BTreeMap<String, String>)`、`#[serde(untagged)]`）です。
   平らな chord は全文脈で再定義し、`[keybindings.list]` / `[keybindings.tree]` はその scope だけを
@@ -387,8 +395,8 @@ dispatch_commands! {
 内蔵コマンド名で引けなかった値は、`[[user_commands]]` の `alias` として
 `command_registry::user_entries::find_by_alias` で解決します。
 
-**束縛値に登録の並び順 index（`USER_CMD_FIRST + index`）を焼き込んではいけません。** 実効表は
-`OnceLock` に 1 度入れたきりなので、設定ダイアログで登録を並べ替えると同じ index が別の登録を
+**束縛値に登録の並び順 index（`USER_CMD_FIRST + index`）を焼き込んではいけません。**
+実効表は設定ダイアログの OK のたびに作り直されるうえ、登録の並べ替えもできるので、同じ index が別の登録を
 指し、キーが黙って別のコマンドを起動します。そこで `merge::build_effective` は名指しされた
 エイリアスを `Effective::user_aliases` へ積み、その **slot** を `menu::USER_ALIAS_CMD_FIRST` 帯の
 id として束縛します。押下時の流れは次のとおりです。
@@ -399,7 +407,9 @@ id として束縛します。押下時の流れは次のとおりです。
         → UserCommandController::run_by_alias() → その時点の config から index を解決
 ```
 
-`[keybindings]` 自体は再起動しないと読み直されないため、slot の並びはセッション中不変です。
+slot の並びは表を作り直すたびに変わりうるため（`reload_from_config`）、束縛表・ジェスチャ・
+ダブルクリックとエイリアス表は `Runtime` として**同じ版を一括で差し替えます**（別の版のエイリアス表を
+引くと別のコマンドが起動する）。
 同じエイリアスを複数の chord へ割り当てても slot は 1 つにします（別 slot にすると、同じ
 コマンドを指す id が複数できて `command_for` の戻り値どうしを比較できなくなります）。
 

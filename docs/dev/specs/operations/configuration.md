@@ -2563,8 +2563,9 @@ on_items = "drag"
 - 追跡中はインフォチップと同じ窓（軌跡チップ）に、確定した方向列（矢印）と割り当てコマンド名
   （無ければ「（未割り当て）」）を出します。
 - タブバー・パンくず等はこの機能の対象外です（一覧・ツリーの `ItemListView` だけ）。
-- 設定は**起動時に 1 度だけ**読みます（`[keybindings]` と同じ規約）。設定ダイアログで変更しても
-  次回起動まで反映されません。
+- 設定は起動時と、設定ダイアログの OK・設定の読み込み（`SettingsChanged`）で読み込み直します
+  （`binding::reload_from_config`。`[keybindings]`・ダブルクリック・`[incremental_search]` と
+  同じ 1 つの実効値としてまとめて差し替わる、#1409）。ファイルは監視しません。
 
 実装: `src/domain/mouse_gesture.rs`（`Gesture` / `GestureTracker`、Win32 非依存の認識器）・
 `src/presentation/keyboard/binding/merge.rs`（`resolve_gestures`＝既定へ `bindings` を重ねる解決）・
@@ -2997,6 +2998,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | `reposition(dpi)` | DPI 変更時にパネル内コントロールを再配置する |
 | `apply_font(font)` | DPI 変更で作り直したフォントを自パネルのコントロールへ適用する |
 | `on_command(window, id, code)` | パネル固有の `WM_COMMAND` を処理する（処理したら `true`）。`code` は通知コード（`wParam` の HIWORD）。一覧・コンボ・入力欄の id を拾う腕は必ず `code` で絞る——絞らないと `LBN_SETFOCUS` / `LBN_KILLFOCUS` のような選択変更以外の通知でも同じ腕が走る（#1946）。**絞るのは腕の中身であって腕そのものではない**: id が自分のものなら `code` によらず `true` を返す（`false` を返すと後続パネルへ id が流れる） |
+| `on_list_item_changed(window, id)` | パネル内 ListView の `LVN_ITEMCHANGED` を処理したら `true`（#1409）。コンテナのサブクラスがこの 1 通知だけ本体へ転送し、コンテナの既定処理にも渡す（`WM_NOTIFY` を丸ごと横取りすると、戻り値に意味のあるヘッダーの `NM_CUSTOMDRAW` などが既定処理へ届かなくなる）。`id` は通知元コントロールの id |
 
 | カテゴリ | ファイル | コントロール | 対応する設定 |
 | --- | --- | --- | --- |
@@ -3020,19 +3022,20 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | ビューアー (17) | `panel_viewer.rs` | 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`）+ フォールバックのコマンドエディット + 「参照…」ボタン | `viewer.rules` / `viewer.command` |
 | 差分ツール (18) | `panel_diff.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + ヒントラベル + WinMerge の検出結果ラベル（ダイアログ生成時に 1 回検出） | `diff.command`（空欄は `[diff]` ごと書かない） |
 | ユーザーコマンド (19) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン + 確認回数エディット（`ES_NUMBER`） | `user_commands` / `user_command.confirm_threshold` |
-| 自動更新 (20) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ チェックボックス（フォルダーがなくなったらタブを閉じる, `BS_MULTILINE`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
-| アイコン (21) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
-| インクリメンタルサーチ (22) | `panel_migemo.rs` | 一致方式チェックボックス（ファイル名の途中にも一致させる）+ 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `incremental_search.match_mode` / `migemo.enabled` / `migemo.dict_path` |
-| 検索 (23) | `panel_search.rs` | チェックボックス（Everything を使う）+ 常駐状態ラベル + 説明ラベル | `search.everything` |
-| 外観 (24) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| テーマ (25) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
-| フォント (26) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
-| 登録フォルダー (27) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
-| クラウド (28) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 全般 (29) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
-| Google Drive (30) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
-| Box (31) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
-| 書き出しと読み込み (32) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
+| キーバインド (20) | `panel_keybindings.rs` | 絞り込みエディット + ListView（コマンド / キー / 既定）+ 選んだコマンドのキーのリストボックス + 「追加...」「削除」「既定に戻す」ボタン + 「すべて既定に戻す」ボタン + 説明ラベル（「追加...」は `keybinding_edit_dialog.rs`。編集は純粋モデル `KeymapDraft`、[keyboard.md § GUI エディタ](keyboard.md#gui-エディタ1409)） | `keybindings`（無変更なら書かない） |
+| 自動更新 (21) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ チェックボックス（フォルダーがなくなったらタブを閉じる, `BS_MULTILINE`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
+| アイコン (22) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
+| インクリメンタルサーチ (23) | `panel_migemo.rs` | 一致方式チェックボックス（ファイル名の途中にも一致させる）+ 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `incremental_search.match_mode` / `migemo.enabled` / `migemo.dict_path` |
+| 検索 (24) | `panel_search.rs` | チェックボックス（Everything を使う）+ 常駐状態ラベル + 説明ラベル | `search.everything` |
+| 外観 (25) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| テーマ (26) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
+| フォント (27) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
+| 登録フォルダー (28) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
+| クラウド (29) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 全般 (30) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
+| Google Drive (31) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
+| Box (32) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
+| 書き出しと読み込み (33) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
 
 > カテゴリ名はツリーに出る表示名（ja カタログの値）をそのまま書く。
 >
@@ -3165,6 +3168,7 @@ zip ツールで開いて保存し直すだけで変わるので、そこで弾�
 | テーマ / フォント | `Theme::new(&config.theme)` で再構築し `LayoutController::apply_theme_all` で全コントロールへ適用 |
 | 描画効果（Mica / アニメーション） | `apply_theme_all` が `apply_window_frame_attributes` を呼び直して Mica を切替（`DWMSBT_NONE` を明示するので実行中に切っても残らない）、アニメーションは `motion::set_app_animations` へ流し込み、**変わったときだけ**スピナーのタイマーを張り直す（#1421） |
 | 非アクティブペインの減光 | `apply_theme_all` が `[panes]` とハイコントラストから減光量を決め、`PaneManager::set_inactive_dim_alpha` で全ペインのビューへ配る（#1429） |
+| キー割当・ジェスチャ・ダブルクリック・インクリメンタルサーチの起動修飾 | `binding::reload_from_config` を呼び、実効値（束縛表・ユーザーコマンド名指しの slot 表を含む）を**1 つの値として**差し替える（#1409）。差分判定は挟まず、全窓が呼んでも最後の 1 回が勝つ |
 | 2 画面分割 | 現状と異なれば `PaneLifecycleController::set_dual_mode` で切り替え |
 | ツリービュー | 現状と異なれば表示状態を更新し、レイアウト再計算後にパネルを再同期 |
 | 言語 | 変更があれば `i18n::change_language` で切り替え、`LocaleController::reapply` で**コントロールへ置いてある文字列**を作り直す（メニューバー / 一覧の列ヘッダー / ステータスバー Part 0 / ツリーの見出し / パンくず・アドレスバー・タブの見出し / 支援技術向けの名前）。描画のたびに `fl!` を引くラベル（ホーム画面のカード見出し・一覧のプレースホルダー）は、これらの更新に巻き添えで描き直されるため明示的な無効化はしない（実機で対照と差が出なかった）。ローダーの差し替えだけでは既に書き込んだ文字列が残るため、作り直す対象はこの 1 か所に集約してある（#1667 / #1675）。**シェルの表示名（デスクトップ・ごみ箱・ネットワーク）は対象外**——OS の表示言語に従うのが正しい |
@@ -3194,8 +3198,9 @@ zip ツールで開いて保存し直すだけで変わるので、そこで弾�
 あって、実行中のウィンドウを設定ファイルへ合わせにいくのは読み込みの仕事ではない）。
 
 読み込みではツリーを無条件に組み直す。上のクラウド差分判定と違い、登録フォルダーとピン留めの
-セクションこそが最も変わるため。キーバインドは起動時に 1 度だけ確定する（`OnceLock`）ので、
-**次回の起動から**反映される。
+セクションこそが最も変わるため。キーバインド・ジェスチャ・ダブルクリック・インクリメンタルサーチの
+起動修飾は、ツリー再構築とは別に `binding::reload_from_config` が実効値を差し替えるので、
+読み込みの直後から反映される（#1409）。
 
 テーマ反映の詳細なステップ（ダークタイトルバー・フォント再生成・各コントロールへの配色適用）は
 [テーマ仕様](../ui/theme.md) を参照。
