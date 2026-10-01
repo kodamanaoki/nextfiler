@@ -146,11 +146,19 @@ pub fn remove_zone_identifier(path: &Path) -> Result<bool, AppError> {
 /// [`AppError::AlreadyExists`]（`Recoverable` ＝ エラートースト）で知らせるほうが正しい。
 /// 一意名の自動採番が要るのは基底名しか渡らない `CreateFileJob` のほうで、そちらはジョブが行う。
 ///
+/// # アクセス拒否のときだけシェルで作り直す（#2344）
+///
+/// 管理者の権限が要る場所（`C:\Program Files` 等）では `std::fs` はアクセス拒否で止まり、昇格
+/// できない。そこで**アクセス拒否のときに限り**、条件（[`should_elevate_create`]）が揃えば
+/// `NewItem` で作り直してシェルに昇格させる（[`elevate_create_or`]）。上の長パスの欠陥を避ける
+/// ため、`MAX_PATH` 以上のパスはこの経路へ回さない。中間ディレクトリ（`create_dir_all`）は
+/// 昇格させない——葉だけを作り直す。
+///
 /// # リネーム・削除・転送まで非シェル経路へ落とす話ではない
 ///
 /// それらは実測で 260 超でも通り、落とすと Undo（#563）・上書き確認（#576）・シェル通知を失う。
 /// 詳細は `docs/dev/specs/filesystem/path_handling.md` §4.8。
-pub fn create_dir(path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
+pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError> {
     let path_str = path.to_string_lossy();
     validation::validate_dir_path(&path_str)?;
 
@@ -172,23 +180,233 @@ pub fn create_dir(path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppErro
         std::fs::create_dir_all(parent).map_err(AppError::Io)?;
     }
 
-    std::fs::create_dir(&path).map_err(|e| match e.kind() {
+    let created = std::fs::create_dir(&path).map_err(|e| match e.kind() {
         // 「既に在る」は続行不能ではないので、生の OS メッセージではなく専用の型へ写す
         // （`Recoverable` ＝ エラートースト。旧実装との差は上のドキュメントを参照）。
-        std::io::ErrorKind::AlreadyExists => AppError::AlreadyExists(name),
+        std::io::ErrorKind::AlreadyExists => AppError::AlreadyExists(name.clone()),
         _ => AppError::Io(e),
-    })?;
-    Ok(path)
+    });
+    match created {
+        Ok(()) => Ok(path),
+        Err(e) => elevate_create_or(e, parent, &name, NewItemKind::Dir, owner),
+    }
 }
 
-pub fn create_file(parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
+/// 空ファイルを作り、作ったパスを返す。
+///
+/// **既存を開かない**（`create_new`）。`File::create` は既存を切り詰めて開くので、一意名を
+/// 決めてから作るまでの間に他のプロセスが同名を作ると中身を消し、管理者の権限が要る場所では
+/// 衝突がアクセス拒否に化けて昇格（#2344）へ回ってしまう（実測: 既存名は `create_new` なら
+/// `ERROR_FILE_EXISTS`、`File::create` なら `ERROR_ACCESS_DENIED`）。
+///
+/// アクセス拒否のときの昇格は [`create_dir`] と同じ（[`elevate_create_or`]）。
+pub fn create_file(
+    parent_path: &Path,
+    base_name: &str,
+    owner: Option<isize>,
+) -> Result<PathBuf, AppError> {
     validation::validate_new_file_name(base_name)?;
     // 他の crud 操作と同じく入口で正規化する。ドライブ相対（`X:`）のまま join すると
     // 戻り値が `X:name`（区切り無し）になり、新規項目に対する後続操作が壊れる（#958）。
     let parent_path = crate::domain::virtual_path::normalize_path_buf(parent_path);
     let target_path = parent_path.join(base_name);
-    std::fs::File::create(&target_path).map_err(AppError::Io)?;
-    Ok(target_path)
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target_path)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => AppError::AlreadyExists(base_name.to_string()),
+            _ => AppError::Io(e),
+        });
+    match created {
+        Ok(_) => Ok(target_path),
+        Err(e) => elevate_create_or(e, &parent_path, base_name, NewItemKind::File, owner),
+    }
+}
+
+/// [`create_with_shell`] で作るものの種類。値は `NewItem` へ渡すファイル属性。
+#[derive(Clone, Copy)]
+enum NewItemKind {
+    Dir,
+    File,
+}
+
+impl NewItemKind {
+    fn attributes(self) -> u32 {
+        match self {
+            Self::Dir => windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY.0,
+            Self::File => windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL.0,
+        }
+    }
+}
+
+/// `std::fs` での作成が `err` で失敗したとき、条件が揃えばシェルの `NewItem` で作り直す（#2344）。
+/// 揃わなければ `err` をそのまま返す。
+///
+/// シェルは保護された場所で「対象のフォルダーへのアクセスは拒否されました［続行］」を出し、
+/// 続行すれば UAC 1 回で作る（実測。`elevation_probe::probe_new_item_elevated`）。確認と UAC は
+/// 作成 1 回につき 1 回。
+///
+/// - 作れた → **シェルが実際に付けた名前**で返す。保護された場所でも既存名は `std::fs` が
+///   `AlreadyExists` で返すのでここへは来ないが、確認を出している間に他のプロセスが同名を
+///   作ると、シェルは黙って `名前 (2)` を作る（実測）。
+/// - 確認の［キャンセル］［スキップ］・UAC の拒否 → [`AppError::OperationCancelled`]。
+/// - それ以外の失敗 → 元の `err`（書き込み箇所でアクセス拒否の文言へ写る。#2343）。
+fn elevate_create_or(
+    err: AppError,
+    parent: &Path,
+    name: &str,
+    kind: NewItemKind,
+    owner: Option<isize>,
+) -> Result<PathBuf, AppError> {
+    let target = parent.join(name);
+    if !should_elevate_create(
+        &err,
+        &target,
+        owner,
+        crate::infrastructure::network_path::is_network_path,
+    ) {
+        return Err(err);
+    }
+    let Some(owner) = owner else {
+        return Err(err);
+    };
+    match create_with_shell(parent, name, kind, owner) {
+        NewItemOutcome::Created(actual) => Ok(parent.join(actual)),
+        NewItemOutcome::Cancelled => Err(AppError::OperationCancelled),
+        NewItemOutcome::Failed => Err(err),
+    }
+}
+
+/// 作成をシェルの `NewItem` でやり直すか（#2344）。すべて揃ったときだけ真。
+///
+/// - **owner がある**＝利用者が起こした作成。転送の途中で宛先フォルダーを作る経路（owner なし）は
+///   昇格させない——続くファイルの書き込みは直接 API で昇格できないので、承認しても途中で止まる
+///   （#2347 と同じ理屈）。
+/// - **アクセス拒否**。それ以外の失敗は昇格しても直らない。
+/// - **パスが `MAX_PATH` 未満**。長パス非対応の機械では `NewItem` が壊れる（`create_dir` の doc）。
+/// - **シェルで指せない名前を含まない**（#1706）。
+/// - **ネットワークの場所でない**。昇格しても直らない（#2343 の写しと同じ線引き）。
+///
+/// ネットワーク判定を引数にするのは `write_denied::classify` と同じ理由（CI にネットワークドライブが無い）。
+fn should_elevate_create(
+    err: &AppError,
+    target: &Path,
+    owner: Option<isize>,
+    is_network: impl Fn(&Path) -> bool,
+) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    const MAX_PATH: usize = 260;
+    owner.is_some()
+        && write_denied::is_access_denied(err)
+        && target.as_os_str().encode_wide().count() < MAX_PATH
+        && !win32_path::has_shell_unaddressable_component(target)
+        && !is_network(target)
+}
+
+/// [`create_with_shell`] の顛末。
+#[derive(Debug, PartialEq, Eq)]
+enum NewItemOutcome {
+    /// 作れた。値はシェルが実際に付けた名前。
+    Created(std::ffi::OsString),
+    Cancelled,
+    Failed,
+}
+
+/// `NewItem` 1 件の顛末を畳む（#2344）。COM に触れない純粋関数。
+///
+/// `PostNewItem` は 1 件に複数届く——保護された場所では「昇格が必要」（`0x80270002`）が先に
+/// 来て、続行して作れれば最後に `S_OK` と新しい項目が来る（実測）。だから**最後のイベント**で
+/// 決める（転送の顛末と同じ規約。`classify_post_item`）。UAC を拒むと最後のイベントは
+/// 「昇格が必要」のまま残り、`PerformOperations` のほうがキャンセル（`0x80270000`）を返す
+/// （実測）ので、そちらを先に見る。
+fn new_item_outcome(
+    perform_cancelled: bool,
+    verdicts: &[(PathBuf, PostItemVerdict, u32)],
+    captured: &[(PathBuf, PathBuf)],
+) -> NewItemOutcome {
+    if perform_cancelled {
+        return NewItemOutcome::Cancelled;
+    }
+    match verdicts.last() {
+        Some((_, PostItemVerdict::Transferred, _)) => captured
+            .last()
+            .and_then(|(_, new)| new.file_name())
+            .map(|n| NewItemOutcome::Created(n.to_os_string()))
+            .unwrap_or(NewItemOutcome::Failed),
+        // ［スキップ］は `COPYENGINE_S_USER_IGNORED`（成功コード）で、何も作られない（実測）。
+        Some((_, PostItemVerdict::Skipped, _)) => NewItemOutcome::Cancelled,
+        Some((_, PostItemVerdict::Failed, hr)) if win32_error_codes::is_cancelled(*hr) => {
+            NewItemOutcome::Cancelled
+        }
+        _ => NewItemOutcome::Failed,
+    }
+}
+
+/// `parent` の下に `name` を `IFileOperation::NewItem` で作る（#2344）。
+///
+/// `FOF_NOERRORUI` を付けない——付けるとシェルは昇格を提案しない（#1450）。owner を付けるので
+/// 確認は主窓に付く。COM の準備に失敗したときは `Failed`（呼び出し側が元のエラーを返す）。
+fn create_with_shell(parent: &Path, name: &str, kind: NewItemKind, owner: isize) -> NewItemOutcome {
+    use crate::infrastructure::local_filesystem::progress_sink::TransferCapture;
+
+    let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
+    let verdicts: Rc<RefCell<Vec<(PathBuf, PostItemVerdict, u32)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let parent_wide = to_wide(parent.as_os_str());
+    let name_wide = to_wide(std::ffi::OsStr::new(name));
+    // SAFETY: COM はジョブのワーカースレッドで初期化済み。渡す文字列は null 終端で、
+    // 呼び出しの間生きている。sink は `Unadvise` まで `file_op` が保持する。
+    unsafe {
+        let Ok(file_op) = CoCreateInstance::<_, IFileOperation>(&FileOperation, None, CLSCTX_ALL)
+        else {
+            return NewItemOutcome::Failed;
+        };
+        let _ = file_op.SetOwnerWindow(HWND(owner as *mut _));
+        if file_op
+            .SetOperationFlags(FOF_ALLOWUNDO | FOF_SILENT)
+            .is_err()
+        {
+            return NewItemOutcome::Failed;
+        }
+        let Ok(parent_item) = SHCreateItemFromParsingName::<
+            PCWSTR,
+            Option<&windows::Win32::System::Com::IBindCtx>,
+            IShellItem,
+        >(PCWSTR(parent_wide.as_ptr()), None) else {
+            return NewItemOutcome::Failed;
+        };
+        let sink: IFileOperationProgressSink = ProgressSink::with_capture(
+            None,
+            None,
+            Some(TransferCapture {
+                captured: captured.clone(),
+                verdicts: verdicts.clone(),
+            }),
+            None,
+        )
+        .into();
+        let cookie = file_op.Advise(&sink).unwrap_or(0);
+        let queued = file_op.NewItem(
+            &parent_item,
+            kind.attributes(),
+            PCWSTR(name_wide.as_ptr()),
+            PCWSTR::null(),
+            None,
+        );
+        let perform = match queued {
+            Ok(()) => file_op.PerformOperations(),
+            Err(e) => Err(e),
+        };
+        if cookie != 0 {
+            let _ = file_op.Unadvise(cookie);
+        }
+        let perform_cancelled = perform
+            .as_ref()
+            .err()
+            .is_some_and(|e| win32_error_codes::is_cancelled(e.code().0 as u32));
+        new_item_outcome(perform_cancelled, &verdicts.borrow(), &captured.borrow())
+    }
 }
 
 /// 項目を同じ親フォルダーの中で改名する。
@@ -1479,6 +1697,129 @@ pub fn remove_empty_dir(path: &Path) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn denied() -> AppError {
+        AppError::Io(std::io::Error::from_raw_os_error(5))
+    }
+
+    fn local(_: &Path) -> bool {
+        false
+    }
+
+    /// #2344: 昇格の作り直しは条件が**すべて**揃ったときだけ。どれか 1 つを外すと偽になる。
+    #[test]
+    fn should_elevate_create_requires_every_condition() {
+        let short = Path::new(r"C:\Program Files\new");
+        assert!(should_elevate_create(&denied(), short, Some(1), local));
+        // HRESULT 化したアクセス拒否（`windows::core::Error` 由来）も拾う。
+        let hr = AppError::Io(std::io::Error::from_raw_os_error(0x8007_0005_u32 as i32));
+        assert!(should_elevate_create(&hr, short, Some(1), local));
+
+        // owner なし（転送の途中の作成）。
+        assert!(!should_elevate_create(&denied(), short, None, local));
+        // アクセス拒否以外。
+        let other = AppError::Io(std::io::Error::from_raw_os_error(32));
+        assert!(!should_elevate_create(&other, short, Some(1), local));
+        assert!(!should_elevate_create(
+            &AppError::AlreadyExists("new".into()),
+            short,
+            Some(1),
+            local
+        ));
+        // ネットワークの場所。
+        assert!(!should_elevate_create(&denied(), short, Some(1), |_| true));
+        // シェルで指せない名前（#1706）。
+        assert!(!should_elevate_create(
+            &denied(),
+            Path::new(r"C:\Program Files\new."),
+            Some(1),
+            local
+        ));
+        // MAX_PATH ちょうど（259 は通り 260 は通らない）。
+        let at = |len: usize| PathBuf::from(format!(r"C:\{}", "a".repeat(len - 3)));
+        assert!(should_elevate_create(&denied(), &at(259), Some(1), local));
+        assert!(!should_elevate_create(&denied(), &at(260), Some(1), local));
+    }
+
+    const REQUIRES_ELEVATION: u32 = 0x8027_0002;
+
+    fn verdict(hr: u32, has_dest: bool) -> (PathBuf, PostItemVerdict, u32) {
+        (
+            PathBuf::from(r"C:\p"),
+            win32_error_codes::classify_post_item(hr, has_dest),
+            hr,
+        )
+    }
+
+    /// #2344: 実測した並び——「昇格が必要」が 2 回届き、続行して作れたら最後に S_OK と新しい項目。
+    /// 衝突で別名になっていれば、その名前を返す。
+    #[test]
+    fn new_item_outcome_takes_the_last_event() {
+        let v = [
+            verdict(REQUIRES_ELEVATION, false),
+            verdict(REQUIRES_ELEVATION, false),
+            verdict(0, true),
+        ];
+        let c = [(PathBuf::from(r"C:\p"), PathBuf::from(r"C:\p\folder (2)"))];
+        assert_eq!(
+            new_item_outcome(false, &v, &c),
+            NewItemOutcome::Created("folder (2)".into())
+        );
+    }
+
+    /// #2344: 確認の［キャンセル］・［スキップ］・UAC の拒否はキャンセル。いずれも実測の並び。
+    #[test]
+    fn new_item_outcome_folds_declines_to_cancelled() {
+        // ［キャンセル］: 最後のイベントが 0x80270000。
+        let cancel = [
+            verdict(REQUIRES_ELEVATION, false),
+            verdict(0x8027_0000, false),
+        ];
+        assert_eq!(
+            new_item_outcome(false, &cancel, &[]),
+            NewItemOutcome::Cancelled
+        );
+        // ［スキップ］: `PerformOperations` は Ok、最後は COPYENGINE_S_USER_IGNORED。
+        let skip = [
+            verdict(REQUIRES_ELEVATION, false),
+            verdict(0x0027_0005, false),
+        ];
+        assert_eq!(
+            new_item_outcome(false, &skip, &[]),
+            NewItemOutcome::Cancelled
+        );
+        // UAC の拒否: 最後は「昇格が必要」のまま、`PerformOperations` がキャンセルを返す。
+        let denied = [
+            verdict(REQUIRES_ELEVATION, false),
+            verdict(REQUIRES_ELEVATION, false),
+        ];
+        assert_eq!(
+            new_item_outcome(true, &denied, &[]),
+            NewItemOutcome::Cancelled
+        );
+    }
+
+    /// #2344: キャンセルでない失敗・イベント無しは `Failed`（呼び出し側は元のアクセス拒否を返す）。
+    #[test]
+    fn new_item_outcome_other_failures_are_failed() {
+        let v = [verdict(REQUIRES_ELEVATION, false)];
+        assert_eq!(new_item_outcome(false, &v, &[]), NewItemOutcome::Failed);
+        assert_eq!(new_item_outcome(false, &[], &[]), NewItemOutcome::Failed);
+    }
+
+    /// #2344: 既存のファイルを開かない。`File::create` だと中身を切り詰め、保護された場所では
+    /// 衝突がアクセス拒否に化けて昇格へ回る。
+    #[test]
+    fn create_file_does_not_truncate_an_existing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a.txt"), b"keep").unwrap();
+        let r = create_file(tmp.path(), "a.txt", None);
+        assert!(
+            matches!(&r, Err(AppError::AlreadyExists(n)) if n == "a.txt"),
+            "{r:?}"
+        );
+        assert_eq!(std::fs::read(tmp.path().join("a.txt")).unwrap(), b"keep");
+    }
 
     /// テスト用の照合キー: 小文字化だけ（`match_key` はファイルシステムへ触れる）。
     fn lower_key(p: &Path) -> Vec<u16> {

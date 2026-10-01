@@ -425,13 +425,16 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PostNewItem(
         &self,
         _dwflags: u32,
-        _psidestinationfolder: Ref<'_, IShellItem>,
+        psidestinationfolder: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
         _psztemplatename: &PCWSTR,
         _dwfileattributes: u32,
-        _hrnew: HRESULT,
-        _psinewitem: Ref<'_, IShellItem>,
+        hrnew: HRESULT,
+        psinewitem: Ref<'_, IShellItem>,
     ) -> Result<()> {
+        // 新規作成（#2344）: 1 操作 1 件なので照合キーは作成先のフォルダーで足りる。
+        // 新しい名前（`psznewname`）は衝突で `名前 (2)` に変わる（実測）ので鍵にしない。
+        self.capture_event(psidestinationfolder.ok(), psinewitem.ok(), hrnew);
         self.check_cancel()
     }
 

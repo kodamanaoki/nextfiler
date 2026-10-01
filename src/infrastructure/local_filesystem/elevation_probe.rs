@@ -390,7 +390,9 @@ fn probe_elevation_routes() {
     report("create_dir（std::fs）", &r, &w, &sb);
 
     let p = sb.locked.clone();
-    let (r, w) = observe("create_file", move || crud::create_file(&p, "new.txt"));
+    let (r, w) = observe("create_file", move || {
+        crud::create_file(&p, "new.txt", owner())
+    });
     report("create_file", &r, &w, &sb);
 
     let p = sb.locked.join("a.txt");
@@ -1847,6 +1849,29 @@ fn probe_new_item_elevated() {
         let (r, pr, n) = drive(label, move || raw_new_item(&p, name, attrs, flags));
         report_b(label, &r, &pr, n, &sb);
     }
+}
+
+/// **UAC が出るたびに利用者が【はい】を押す前提**（#2344）。アプリの関数（`LocalFileSystem`）を
+/// 通した経路で、確認と UAC が 1 回ずつ出て作られ、実際のパスが返るか。owner は可視の窓。
+#[test]
+#[ignore = "UAC に利用者が【はい】を押すライブ検証（#2344）"]
+fn probe_app_create_elevated() {
+    use crate::domain::file_system::WritableFileSystem;
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+    let _com = ComScope::new();
+    let sb = Sandbox::new();
+    let p = sb.locked.clone();
+    let (r, pr, n) = drive("F1", move || {
+        let h = owner_window();
+        LocalFileSystem::new().create_dir(&p, "newdir", Some(h.0 as isize))
+    });
+    report_b("F1 アプリの create_dir", &r, &pr, n, &sb);
+    let p = sb.locked.clone();
+    let (r, pr, n) = drive("F2", move || {
+        let h = owner_window();
+        LocalFileSystem::new().create_file(&p, "new.txt", Some(h.0 as isize))
+    });
+    report_b("F2 アプリの create_file", &r, &pr, n, &sb);
 }
 
 /// **UAC で利用者が【いいえ】を押す前提**（#2344）。
