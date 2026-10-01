@@ -572,6 +572,8 @@ pub enum PopupMenuKind {
     /// 即時フィルターのプリセット（#1356）。組み込みの固定候補なので値で運ぶものは無い
     /// （日付は開いた時点で解決する）。
     FilterPreset,
+    /// 並べ替えの基準と昇降（#1480）。
+    Sort,
     /// 保存したフィルター（#1451）だけを出すポップアップ。呼び出し元ごとの用途を運ぶ。
     SavedFilter(crate::presentation::windows::window_state::saved_filter_menu::SavedFilterPurpose),
     /// 保存したタブセット（#1396）だけを出すポップアップ。呼び出し元ごとの用途を運ぶ。

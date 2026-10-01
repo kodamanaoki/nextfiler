@@ -394,7 +394,8 @@ impl RolesController {
     /// 背景ソートジョブ完了（`AppMessage::SortDone`、#540 Phase 2b 経路B）。算出された新しい表示順を
     /// 適用する。`view_id` でアクティブタブを照合し、`in_flight_sort == job_id` かつ世代一致のときだけ
     /// `order` を適用する。世代不一致（ソート中にファイル監視差分等でモデルが変化）なら破棄して
-    /// 同期で再ソートする。古い/上書き済み（job_id 不一致）・タブ非アクティブ化は破棄。
+    /// 同期で再ソートする。古い/上書き済み（job_id 不一致）・タブ非アクティブ化は破棄（後者は
+    /// そのタブに残る要求も捨てる、[`Self::forget_discarded_sort`]）。
     pub fn handle_sort_done(
         state: &mut WindowState,
         completion: crate::application::job_manager::SortDoneCompletion,
@@ -418,6 +419,7 @@ impl RolesController {
             .enumerate()
             .find_map(|(pi, pane)| (pane.active_tab().view_id == view_id).then_some(pi));
         let Some(pane_idx) = target else {
+            Self::forget_discarded_sort(state, view_id, job_id);
             return;
         };
 
@@ -449,6 +451,34 @@ impl RolesController {
         // #478: 背景ソート（世代一致）で確定したソートをこのフォルダーへ即保存する。
         // stale 経路は apply_sort_sync 側で保存されるため、ここは世代一致経路のみ担う。
         DirectoryListingController::persist_sort_for_pane(state, pane_idx, role, descending);
+    }
+
+    /// 非アクティブになったタブ宛ての背景ソートの結果を捨てるとき、そのタブに残る要求も捨てる
+    /// （#1480）。要求だけが残ると、タブへ戻ったときにメニュー / パレットのチェック（要求値を
+    /// 読む）が古い並びのままの一覧と食い違い、ヘッダーのトグル基準もずれる。`in_flight_sort` が
+    /// この `job_id` でない（上書き済み）なら、残っている要求は後続ジョブのものなので触らない。
+    fn forget_discarded_sort(
+        state: &mut WindowState,
+        view_id: crate::application::roles_updater::ViewId,
+        job_id: crate::application::job_manager::JobId,
+    ) {
+        let Some(tab) = state
+            .ui
+            .pane_manager
+            .panes
+            .iter_mut()
+            .flat_map(|pane| pane.tabs.iter_mut())
+            .find(|tab| tab.view_id == view_id)
+        else {
+            return;
+        };
+        if tab.in_flight_sort != Some(job_id) {
+            return;
+        }
+        tab.in_flight_sort = None;
+        if let Some(lv) = tab.list_view.as_ref() {
+            lv.forget_requested_sort();
+        }
     }
 
     /// `roles_updater` への登録と viewport 投入を 1 か所にまとめる。

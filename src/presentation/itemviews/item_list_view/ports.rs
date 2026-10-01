@@ -235,6 +235,19 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn take_pending_sort(&self) -> Option<(SortRole, bool)> {
         self.take_pending_sort()
     }
+    fn current_sort(&self) -> (SortRole, bool) {
+        self.current_sort()
+    }
+    fn note_requested_sort(&self, role: SortRole, descending: bool) {
+        self.note_requested_sort(role, descending);
+    }
+    fn forget_requested_sort(&self) {
+        self.forget_requested_sort();
+    }
+    #[cfg(test)]
+    fn model_sort(&self) -> Option<(SortRole, bool)> {
+        self.model_sort()
+    }
     fn begin_inline_rename(&self, index: usize) -> bool {
         self.begin_inline_rename(index)
     }

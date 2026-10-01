@@ -319,6 +319,10 @@ pub struct CommandContext {
     /// **どれか 1 つだけ**チェックする（`icon_size` と同じ理由で、5 つの bool にはしない）。
     /// `None` はグループ化しない＝`Default`。
     pub group_role: Option<crate::application::item_model::SortRole>,
+    /// アクティブコンテンツペインの現在のソート（利用者から見た基準と降順か、#1480）。
+    /// 並べ替えコマンドの「基準 5 つ」と「昇順/降順」はこの 1 つの値からラジオ的に
+    /// それぞれ**ちょうど 1 つだけ**チェックする。`None` はビュー未初期化でチェック無し。
+    pub sort: Option<(crate::application::item_model::SortRole, bool)>,
 }
 
 // ===== 有効条件の述語 =====
@@ -589,6 +593,32 @@ fn is_single_pane(ctx: &CommandContext) -> bool {
 /// 2 ペイン表示中（`IDM_VIEW_DUAL_PANE`、#1496）。単一ペイン版と排他。
 fn is_dual_pane(ctx: &CommandContext) -> bool {
     ctx.dual_pane
+}
+
+/// 現在のソートの基準が `role` か（#1480）。ビュー未初期化（`None`）ではどれも偽。
+fn is_sort_role(ctx: &CommandContext, role: crate::application::item_model::SortRole) -> bool {
+    ctx.sort.map(|(r, _)| r) == Some(role)
+}
+fn is_sort_name(ctx: &CommandContext) -> bool {
+    is_sort_role(ctx, crate::application::item_model::SortRole::Name)
+}
+fn is_sort_size(ctx: &CommandContext) -> bool {
+    is_sort_role(ctx, crate::application::item_model::SortRole::Size)
+}
+fn is_sort_modified(ctx: &CommandContext) -> bool {
+    is_sort_role(ctx, crate::application::item_model::SortRole::ModifiedTime)
+}
+fn is_sort_created(ctx: &CommandContext) -> bool {
+    is_sort_role(ctx, crate::application::item_model::SortRole::CreatedTime)
+}
+fn is_sort_type(ctx: &CommandContext) -> bool {
+    is_sort_role(ctx, crate::application::item_model::SortRole::Type)
+}
+fn is_sort_ascending(ctx: &CommandContext) -> bool {
+    ctx.sort.map(|(_, descending)| !descending) == Some(true)
+}
+fn is_sort_descending(ctx: &CommandContext) -> bool {
+    ctx.sort.map(|(_, descending)| descending) == Some(true)
 }
 
 /// グループ表示の基準が `role`（`None` はグループ化しない）か（#880 / #1500）。6 項目は排他。
@@ -3245,6 +3275,146 @@ pub const COMMANDS: &[Command] = &[
         checked: Some(is_icon_size_extra_large),
     },
     Command {
+        id: menu::IDM_VIEW_SORT_NAME,
+        name: "sort-by-name",
+        name_key: "cmd-view-sort-name",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_name),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_SIZE,
+        name: "sort-by-size",
+        name_key: "cmd-view-sort-size",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_size),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_MODIFIED,
+        name: "sort-by-modified",
+        name_key: "cmd-view-sort-modified",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["sort-by-date"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_modified),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_CREATED,
+        name: "sort-by-created",
+        name_key: "cmd-view-sort-created",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_created),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_TYPE,
+        name: "sort-by-type",
+        name_key: "cmd-view-sort-type",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["sort-by-extension"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_type),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_ASCENDING,
+        name: "sort-ascending",
+        name_key: "cmd-view-sort-ascending",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["ascending"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_ascending),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_DESCENDING,
+        name: "sort-descending",
+        name_key: "cmd-view-sort-descending",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["descending"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_descending),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_NEXT_ROLE,
+        name: "sort-next-role",
+        name_key: "cmd-view-sort-next-role",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["next-sort"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_PREV_ROLE,
+        name: "sort-prev-role",
+        name_key: "cmd-view-sort-prev-role",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["previous-sort"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_MENU,
+        name: "sort-menu",
+        name_key: "cmd-view-sort-menu",
+        menu_key: Some("menu-view-sort-menu"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["sort"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
+    Command {
         id: menu::IDM_VIEW_GROUP_NONE,
         name: "group-none",
         name_key: "cmd-view-group-none",
@@ -4493,6 +4663,8 @@ mod tests {
             icon_size: Default::default(),
             // グループ表示の基準（#880）も同じく排他の値。既定（グループ化なし）を置く。
             group_role: None,
+            // ソート（#1480）も排他の値。ビュー未初期化を置き、述語は専用テストで確かめる。
+            sort: None,
             show_hidden: true,
             flattened: true,
             preview_visible: true,
@@ -5549,6 +5721,95 @@ mod tests {
         }
     }
 
+    const SORT_ROLE_RADIOS: &[(usize, crate::application::item_model::SortRole)] = &[
+        (
+            menu::IDM_VIEW_SORT_NAME,
+            crate::application::item_model::SortRole::Name,
+        ),
+        (
+            menu::IDM_VIEW_SORT_SIZE,
+            crate::application::item_model::SortRole::Size,
+        ),
+        (
+            menu::IDM_VIEW_SORT_MODIFIED,
+            crate::application::item_model::SortRole::ModifiedTime,
+        ),
+        (
+            menu::IDM_VIEW_SORT_CREATED,
+            crate::application::item_model::SortRole::CreatedTime,
+        ),
+        (
+            menu::IDM_VIEW_SORT_TYPE,
+            crate::application::item_model::SortRole::Type,
+        ),
+    ];
+
+    fn sort_checked(id: usize, ctx: &CommandContext) -> bool {
+        let c = by_id(id).expect("並べ替え項目はレジストリに登録済み");
+        let checked = c
+            .checked
+            .unwrap_or_else(|| panic!("id {id} は checked 述語を持つこと"));
+        checked(ctx)
+    }
+
+    /// 並べ替えの基準（#1480）は、どの基準・昇降でも**ちょうど 1 つだけ**チェックされること。
+    /// 2 つ点くと現在の基準が読めず、どれも点かないと今の並びがメニューから判らない。
+    #[test]
+    fn sort_role_radios_check_exactly_the_current_role() {
+        for (_, role) in SORT_ROLE_RADIOS {
+            for descending in [false, true] {
+                let ctx = CommandContext {
+                    sort: Some((*role, descending)),
+                    ..CommandContext::default()
+                };
+                let checked_ids: Vec<usize> = SORT_ROLE_RADIOS
+                    .iter()
+                    .filter(|(id, _)| sort_checked(*id, &ctx))
+                    .map(|(id, _)| *id)
+                    .collect();
+                let expected: Vec<usize> = SORT_ROLE_RADIOS
+                    .iter()
+                    .filter(|(_, r)| r == role)
+                    .map(|(id, _)| *id)
+                    .collect();
+                assert_eq!(checked_ids, expected, "{role:?} / 降順={descending}");
+            }
+        }
+    }
+
+    /// 昇順と降順（#1480）は、基準に依らず**ちょうど片方だけ**チェックされること。
+    #[test]
+    fn sort_direction_radios_check_exactly_one() {
+        for (_, role) in SORT_ROLE_RADIOS {
+            for descending in [false, true] {
+                let ctx = CommandContext {
+                    sort: Some((*role, descending)),
+                    ..CommandContext::default()
+                };
+                let asc = sort_checked(menu::IDM_VIEW_SORT_ASCENDING, &ctx);
+                let desc = sort_checked(menu::IDM_VIEW_SORT_DESCENDING, &ctx);
+                assert_eq!(asc, !descending, "昇順 / {role:?} 降順={descending}");
+                assert_eq!(desc, descending, "降順 / {role:?} 降順={descending}");
+            }
+        }
+    }
+
+    /// ビュー未初期化（`sort: None`）では 7 つのラジオのどれにもチェックが付かないこと。
+    #[test]
+    fn sort_radios_are_unchecked_without_a_view() {
+        let ctx = CommandContext {
+            sort: None,
+            ..CommandContext::default()
+        };
+        let ids = SORT_ROLE_RADIOS.iter().map(|(id, _)| *id).chain([
+            menu::IDM_VIEW_SORT_ASCENDING,
+            menu::IDM_VIEW_SORT_DESCENDING,
+        ]);
+        for id in ids {
+            assert!(!sort_checked(id, &ctx), "id {id} はチェック無しのはず");
+        }
+    }
+
     /// 既定（グループ化なし）では「グループ化しない」にチェックが付くこと（#880）。
     /// ここが空になると、メニューを開いた初期状態がどのラジオも点かない見た目になる。
     #[test]
@@ -5593,9 +5854,15 @@ mod tests {
             .chain(CHECK_RADIOS.iter().map(|(id, _)| *id))
             .chain(CHECK_GROUP_RADIOS.iter().map(|(id, _)| *id))
             .chain(CHECK_PANE_RADIOS.iter().map(|(id, _)| *id))
+            // 並べ替えの基準 5 つと昇降 2 つ（#1480）。
+            .chain(SORT_ROLE_RADIOS.iter().map(|(id, _)| *id))
+            .chain([
+                menu::IDM_VIEW_SORT_ASCENDING,
+                menu::IDM_VIEW_SORT_DESCENDING,
+            ])
             .collect();
         expected.sort_unstable();
-        assert_eq!(actual, expected, "checked を持つコマンドは 4 表の合計だけ");
+        assert_eq!(actual, expected, "checked を持つコマンドは 5 表の合計だけ");
     }
 
     /// 実物の `HMENU` へ当てて、`apply_menu_check` がチェックを付け外しできること（#1266）。
