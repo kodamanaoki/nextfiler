@@ -1492,6 +1492,18 @@ fn probe_link_replace_both_deletes_fail() {
                 for w in &w4 {
                     println!("    窓: {:?} {:?} {:?}", w.class, w.title, w.children);
                 }
+                // E が #2362 の到達の根拠。4 の窓は昇格確認で、`observe` が閉じる（＝拒む）。
+                if lock_after_rename {
+                    use crate::domain::error::AppError;
+                    assert!(
+                        matches!(r3, Err(AppError::ItemsNotDeletedInUse { .. })),
+                        "退避は使用中で消せないこと: {r3:?}"
+                    );
+                    assert!(
+                        matches!(r4, Err(AppError::ItemsNotDeletedAccessDenied(_))),
+                        "作ったリンクは昇格を拒むと消せないこと: {r4:?}"
+                    );
+                }
             }
         }
         drop(held);

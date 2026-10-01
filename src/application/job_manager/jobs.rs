@@ -879,12 +879,16 @@ enum LinkPlacement {
 /// 3 の巻き戻しで作ったリンク自体も消せなかったときは、リンクが元の名前を塞ぐので戻しは必ず
 /// 失敗し、同じく既存の一時名を知らせる。**このリンクは実在するので、エラーの 2 要素目で
 /// 呼び出し側へ返す**——呼び出し側は Undo の実績（`created`）へ載せ、取り消せるようにする。
-/// 返さないと、利用者の手元に「Undo できないリンク」が残る。
+/// 返さないと、利用者の手元に「Undo できないリンク」が残る。返すのは削除が失敗し、戻しも
+/// 失敗し、元の名前が埋まっているときだけ——削除の `Err` は消えていないことの証明にならず、
+/// 戻せたならその名前にあるのは既存だから。Undo はリンクを消すだけで、既存は一時名のまま残る
+/// （一時名はエラーで知らせてある）。
 ///
 /// 到達は実測済み（`elevation_probe::probe_link_replace_both_deletes_fail`）: 親が「作成は
 /// できるが削除はできない」ACL で既存だけに明示の権限がある場所では、作ったリンクは親の ACE を
-/// 継承して DELETE を持たず消せない（`ItemsNotDeletedAccessDenied`）。そこへ退避の後に他の
-/// プロセスが退避を共有削除なしで開くと、3 も `ItemsNotDeletedInUse` で失敗する。
+/// 継承して DELETE を持たず、シェルの昇格確認を拒む（または昇格できない）と消せない
+/// （`ItemsNotDeletedAccessDenied`）。そこへ退避の後に他のプロセスが退避を共有削除なしで
+/// 開くと、3 も `ItemsNotDeletedInUse` で失敗する。
 ///
 /// # 退避と戻しは昇格させない（#2347）
 ///
@@ -953,23 +957,31 @@ fn replace_existing_with_link(
         w.delete_items_permanently(std::slice::from_ref(&backup), None, None, None, None)
     };
     if let Err(e) = removed {
-        let survivor = match w.delete_items_permanently(
+        let link_removal_failed = match w.delete_items_permanently(
             std::slice::from_ref(&link),
             None,
             None,
             None,
             None,
         ) {
-            Ok(()) => None,
+            Ok(()) => false,
             Err(undo_err) => {
                 log::error!(
                     "リンク作成の置き換えを巻き戻せない（既存を消せなかった）: 作ったリンク {} を消せず: {undo_err}",
                     link.display()
                 );
-                Some(link)
+                true
             }
         };
-        return Err((restore("既存を消せなかった", e), survivor));
+        let err = restore("既存を消せなかった", e);
+        // 削除の `Err` は「消えていない」を意味しない（シェルの失敗は残存の確認より先に返る。
+        // `crud::run_delete_into`）。戻せたならその名前にあるのは既存なので、リンクとして
+        // 載せると Undo が既存をごみ箱へ送る。戻せず、かつ名前が埋まっているときだけ返す。
+        let survivor = (link_removal_failed
+            && matches!(err, AppError::LinkReplaceKeptAside { .. })
+            && name_exists(dest_fs, dest_dir, dest_name))
+        .then_some(link);
+        return Err((err, survivor));
     }
     Ok(link)
 }

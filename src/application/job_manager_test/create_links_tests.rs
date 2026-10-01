@@ -530,17 +530,27 @@ fn a_failed_restore_reports_where_the_existing_was_kept() {
 /// 既存を消せず（使用中）、作ったリンクも消せない（作成はできるが削除できない ACL。実測は
 /// `elevation_probe::probe_link_replace_both_deletes_fail`）と、リンクは元の名前に残る。以前は
 /// 戻り値が 1 つでこのリンクを呼び出し側へ返せず、Undo できないリンクが手元に残った。
-/// 逆向き（消せたリンクを載せてしまう）も同じテストで測る。
+/// 逆向き（載せてはいけないものを載せる）も同じテストで測る:
+///
+/// - リンクは消せたが戻せなかった: 元の名前にリンクは無い。
+/// - リンクの削除は `Err` だったが戻せた: 削除の `Err` は消えていないことを意味しない
+///   （シェルの失敗は残存の確認より先に返る）。戻せたならその名前にあるのは**利用者の既存**で、
+///   載せると Undo が既存をごみ箱へ送る（セルフレビュー M1）。
 #[test]
 fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
-    for link_removal_fails in [true, false] {
+    for (link_removal_fails, restore_fails) in [(true, true), (false, true), (true, false)] {
+        let label =
+            format!("link_removal_fails={link_removal_fails}, restore_fails={restore_fails}");
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
-        // 退避の削除を失敗させる。モックは名前の占有を模さないので、リンクが元の名前を
-        // 塞いで戻しが失敗するのも同じ仕込み（退避のパスへの `errors`）で表す。
-        fs.set_error(
-            PathBuf::from("C:\\dst\\a.txt.replaced"),
-            "in use".to_string(),
-        );
+        let backup = PathBuf::from("C:\\dst\\a.txt.replaced");
+        if restore_fails {
+            // 退避の削除と戻しの改名を両方失敗させる。モックは名前の占有を模さないので、
+            // リンクが元の名前を塞いで戻しが失敗するのもこの仕込みで表す。
+            fs.set_error(backup, "in use".to_string());
+        } else {
+            // 退避の削除だけを失敗させ、戻しは通す。
+            fs.set_permanent_delete_error(backup, "in use".to_string());
+        }
         if link_removal_fails {
             fs.set_permanent_delete_error(
                 PathBuf::from("C:\\dst\\a.txt"),
@@ -563,13 +573,12 @@ fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
 
         let completions = notifier.completions.lock().unwrap();
         match completions.last() {
-            Some((_, Err(message))) => assert!(
+            Some((_, Err(message))) => assert_eq!(
                 message.starts_with("Could not put a.txt back; it was kept as a.txt.replaced"),
-                "既存が残った名前を知らせること（link_removal_fails={link_removal_fails}）: {message}"
+                restore_fails,
+                "戻せなかったときだけ既存が残った名前を知らせること（{label}）: {message}"
             ),
-            other => {
-                panic!("失敗で終わること（link_removal_fails={link_removal_fails}）: {other:?}")
-            }
+            other => panic!("失敗で終わること（{label}）: {other:?}"),
         }
         let undos = notifier.transfer_undos.lock().unwrap();
         let info = undos
@@ -577,7 +586,7 @@ fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
             .cloned()
             .flatten()
             .expect("実績は成否に関わらず載る");
-        let expected: Vec<(PathBuf, PathBuf)> = if link_removal_fails {
+        let expected: Vec<(PathBuf, PathBuf)> = if link_removal_fails && restore_fails {
             vec![(
                 PathBuf::from("C:\\src\\a.txt"),
                 PathBuf::from("C:\\dst\\a.txt"),
@@ -587,7 +596,7 @@ fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
         };
         assert_eq!(
             info.items, expected,
-            "残ったリンクだけを実績に載せること（link_removal_fails={link_removal_fails}）"
+            "残ったリンクだけを実績に載せること（{label}）"
         );
         assert!(
             !info.overwrote,
