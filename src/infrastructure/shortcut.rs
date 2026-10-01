@@ -58,7 +58,19 @@ pub fn create_shortcut(target: &Path, lnk_path: &Path) -> Result<(), AppError> {
             let _ = link.SetWorkingDirectory(PCWSTR(dir_w.as_ptr()));
         }
         let persist: IPersistFile = link.cast().map_err(to_err)?;
-        persist.Save(PCWSTR(lnk_w.as_ptr()), true).map_err(to_err)?;
+        persist.Save(PCWSTR(lnk_w.as_ptr()), true).map_err(|e| {
+            // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
+            // ネットワークの場所などで写されなかった分は従来の文言のまま。
+            let mapped = crate::infrastructure::local_filesystem::write_denied::admin_required_or(
+                AppError::Io(e.clone().into()),
+                lnk_path,
+            );
+            if matches!(mapped, AppError::WriteAccessDenied(_)) {
+                mapped
+            } else {
+                to_err(e)
+            }
+        })?;
     }
     Ok(())
 }

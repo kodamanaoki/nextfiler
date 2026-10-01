@@ -101,6 +101,14 @@ fn is_absent(code: u32) -> bool {
 /// `path` の `Zone.Identifier` ストリームを削除する。消したら `Ok(true)`、元から無ければ
 /// `Ok(false)`（[`is_absent`]）。読み取り専用ファイルは属性を一時的に外して再試行する（実測）。
 pub fn remove(path: &Path) -> Result<bool, AppError> {
+    // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。読み取り専用を
+    // 外しても消せなかった拒否もここで写る。
+    remove_stream(path).map_err(|e| {
+        crate::infrastructure::local_filesystem::write_denied::admin_required_or(e, path)
+    })
+}
+
+fn remove_stream(path: &Path) -> Result<bool, AppError> {
     let stream = stream_wide(path);
     // SAFETY: `stream` は NUL 終端 UTF-16 として呼び出し中は生存する。
     match unsafe { DeleteFileW(PCWSTR(stream.as_ptr())) } {

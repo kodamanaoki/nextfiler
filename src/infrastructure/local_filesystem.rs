@@ -39,6 +39,7 @@ pub mod transfer;
 mod transfer_outcome_probe;
 pub mod validation;
 pub mod win32_error_codes;
+pub mod write_denied;
 
 /// エラー表示用に、パスの並びを名前の並びへ落とす（#1706 / #1720）。
 ///
@@ -292,7 +293,8 @@ impl ShellActionFileSystem for LocalFileSystem {
 
 impl WritableFileSystem for LocalFileSystem {
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
-        crud::set_attributes(path, attributes)
+        // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
+        crud::set_attributes(path, attributes).map_err(|e| write_denied::admin_required_or(e, path))
     }
 
     fn create_dir_impl(
@@ -309,11 +311,15 @@ impl WritableFileSystem for LocalFileSystem {
         // OS 区切りが正しく、しかも**ドライブ相対を保てるのはこちらだけ**——`join_child` は
         // `X:` を `is_absolute()` 偽と見て `/` で足すため、`X:new`（X のカレント基準）が
         // `X:/new`（X の絶対パス）という別の場所に化ける。
-        crud::create_dir(&parent_path.join(name), owner)
+        // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
+        let child = parent_path.join(name);
+        crud::create_dir(&child, owner).map_err(|e| write_denied::admin_required_or(e, &child))
     }
 
     fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
+        // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
         crud::create_file(parent_path, base_name)
+            .map_err(|e| write_denied::admin_required_or(e, parent_path))
     }
 
     fn rename(&self, target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
@@ -557,7 +563,9 @@ impl WritableFileSystem for LocalFileSystem {
         accessed: Option<SystemTime>,
         owner: Option<isize>,
     ) -> Result<(), AppError> {
+        // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
         crud::update_timestamps(path, created, modified, accessed, owner)
+            .map_err(|e| write_denied::admin_required_or(e, path))
     }
 
     fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
@@ -590,7 +598,9 @@ impl WritableFileSystem for LocalFileSystem {
         target: &Path,
         kind: crate::domain::link::LinkKind,
     ) -> Result<PathBuf, AppError> {
+        // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
         link::create_link(dest_dir, name, target, kind)
+            .map_err(|e| write_denied::admin_required_or(e, &dest_dir.join(name)))
     }
 
     fn read_timestamps(
@@ -613,9 +623,11 @@ impl WritableFileSystem for LocalFileSystem {
         // 見えるのに、利用者のファイルが 1 つ壊れる。
         let resolved = crud::resolved_item_path(path);
         let file = std::fs::File::create(&resolved).map_err(|e| {
-            // 使用中で名指しできれば専用の型（#1348）、できなければ従来どおり生の Io。
+            // 使用中で名指しできれば専用の型（#1348）。残るアクセス拒否は専用の文言へ（#2343）。
+            // 名指すのは `path`——`resolved` は `\\?\` 付きの形で、文言にそのまま出る（実測）。
             let code = e.raw_os_error().map(|c| c as u32);
-            crud::in_use_error(code, &resolved).unwrap_or(AppError::Io(e))
+            crud::in_use_error(code, &resolved)
+                .unwrap_or_else(|| write_denied::admin_required_or(AppError::Io(e), path))
         })?;
         Ok(Box::new(file))
     }

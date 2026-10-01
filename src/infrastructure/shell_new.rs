@@ -40,11 +40,20 @@ pub fn templates() -> &'static [ShellNewTemplate] {
 /// テンプレートから `dest` を作る。既存ファイルは上書きしない（呼び出し側が一意名を決めてから
 /// 渡す規約。`Data` / `NullFile` は `create_new` で、`FileName` は事前存在チェックで担保する）。
 pub fn create_from_template(template: &ShellNewTemplate, dest: &Path) -> Result<(), AppError> {
+    // 直接の書き込みなので昇格できない。宛先を作る呼び出しのアクセス拒否だけを専用の文言へ写す（#2343）。
+    let denied = |e: std::io::Error| {
+        crate::infrastructure::local_filesystem::write_denied::admin_required_or(
+            AppError::Io(e),
+            dest,
+        )
+    };
     match &template.content {
-        ShellNewContent::NullFile => Ok(std::fs::File::create_new(dest).map(|_| ())?),
+        ShellNewContent::NullFile => Ok(std::fs::File::create_new(dest)
+            .map(|_| ())
+            .map_err(denied)?),
         ShellNewContent::Data(bytes) => {
             use std::io::Write;
-            let mut f = std::fs::File::create_new(dest)?;
+            let mut f = std::fs::File::create_new(dest).map_err(denied)?;
             Ok(f.write_all(bytes)?)
         }
         ShellNewContent::FileName(src) => {
@@ -52,7 +61,9 @@ pub fn create_from_template(template: &ShellNewTemplate, dest: &Path) -> Result<
             if dest.exists() {
                 return Err(AppError::AlreadyExists(dest.display().to_string()));
             }
-            Ok(std::fs::copy(src, dest).map(|_| ())?)
+            // テンプレートの読み取りの拒否を書き込みの拒否と取り違えないよう、先に読めるか確かめる。
+            drop(std::fs::File::open(src)?);
+            Ok(std::fs::copy(src, dest).map(|_| ()).map_err(denied)?)
         }
     }
 }
@@ -288,6 +299,28 @@ fn expand_env(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// テンプレート（`FileName`）が読めないときの失敗は、書き込みのアクセス拒否ではないので
+    /// `WriteAccessDenied` に写さず、生の `Io` のまま返ること（#2343）。
+    #[test]
+    fn unreadable_file_name_template_is_not_write_access_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let template = ShellNewTemplate {
+            display_name: "t".into(),
+            item_name: None,
+            extension: ".t".into(),
+            content: ShellNewContent::FileName(dir.path().to_path_buf()),
+        };
+        let dest = dir.path().join("new.t");
+        let err = create_from_template(&template, &dest).expect_err(
+            "読めないテンプレート（ディレクトリは File::open がアクセス拒否 5 になる）",
+        );
+        assert!(
+            matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(5)),
+            "{err:?}"
+        );
+        assert!(!dest.exists());
+    }
 
     /// 実レジストリの列挙が不変条件を満たすこと。件数や特定の拡張子の有無は環境
     /// （インストール済みアプリ）に依存するため主張しない。

@@ -4640,7 +4640,14 @@ impl FileJob for ExportListJob {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
+        let denied = |e: std::io::Error| {
+            crate::infrastructure::local_filesystem::write_denied::admin_required_or(
+                AppError::Io(e),
+                &self.dest,
+            )
+        };
+        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(denied)?;
         let (rows, unreadable) = {
             let mut sink = ExportSink {
                 out: std::io::BufWriter::new(tmp.as_file_mut()),
@@ -4668,7 +4675,7 @@ impl FileJob for ExportListJob {
         if ctx.cancellation_token.load(Ordering::Relaxed) {
             return Err(AppError::OperationCancelled);
         }
-        tmp.persist(&self.dest).map_err(|e| AppError::Io(e.error))?;
+        tmp.persist(&self.dest).map_err(|e| denied(e.error))?;
 
         *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) =
             ExportOutcome { rows, unreadable };

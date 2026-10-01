@@ -6,6 +6,7 @@ use crate::infrastructure::local_filesystem::progress_sink::ProgressSink;
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use crate::infrastructure::local_filesystem::win32_error_codes::PostItemVerdict;
+use crate::infrastructure::local_filesystem::write_denied;
 use crate::infrastructure::process_launch::to_wide;
 use crate::infrastructure::restart_manager;
 use crate::infrastructure::win32_path;
@@ -633,8 +634,11 @@ pub(crate) fn rename_without_shell(target: &Path, new_name: &str) -> Result<(), 
             Some(code) if code == ERROR_ALREADY_EXISTS.0 || code == ERROR_FILE_EXISTS.0 => {
                 AppError::AlreadyExists(new_name.to_string())
             }
-            // 使用中で名指しできれば専用の型（#1348）、できなければ従来どおり生の Io。
-            _ => in_use_error(code, target).unwrap_or_else(|| AppError::Io(e.into())),
+            // 使用中で名指しできれば専用の型（#1348）。残るアクセス拒否は、直接の書き込みなので
+            // 昇格できない。専用の文言へ（#2343）。名指すのは改名しようとした項目——宛先の名前は
+            // リンクの置き換えの退避（`{名前}.replaced`。#2347）のように利用者の知らない一時名がある。
+            _ => in_use_error(code, target)
+                .unwrap_or_else(|| write_denied::admin_required_or(AppError::Io(e.into()), target)),
         }
     })?;
     Ok(())
@@ -1344,9 +1348,11 @@ fn delete_without_shell(
             std::fs::remove_file(&exact)
         };
         if let Err(e) = removed {
-            // 使用中で名指しできれば専用の型（#1348）、できなければ従来どおり生の Io。
+            // 使用中で名指しできれば専用の型（#1348）。残るアクセス拒否は、直接の削除なので
+            // 昇格できない。専用の文言へ（#2343）。
             let code = e.raw_os_error().map(|c| c as u32);
-            let err = in_use_error(code, path).unwrap_or(AppError::Io(e));
+            let err = in_use_error(code, path)
+                .unwrap_or_else(|| write_denied::admin_required_or(AppError::Io(e), path));
             return (deleted, Err(err));
         }
         deleted.push(path.clone());
