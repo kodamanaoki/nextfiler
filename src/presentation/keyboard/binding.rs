@@ -595,23 +595,12 @@ fn table() -> Table {
 /// 呼ぶ。何度呼んでもよく、最後の呼び出しが勝つ。マージ結果の警告は
 /// [`merge::build_effective`] が `log::warn!` する。
 pub fn reload_from_config(config: &AppConfig) {
-    // 前の版を読んでから書くまでを 1 つの書き込みロックで行う（slot の引き継ぎ元が途中で
-    // 入れ替わらないように）。
-    let Ok(mut slot) = RUNTIME.write() else {
-        return;
-    };
-    // 名指し slot は前の版から引き継ぐ（`merge::build_effective_keeping`）。投函済みの id が
-    // 作り直しの後で別の登録を指さないため。
-    let prior = slot
-        .as_ref()
-        .map(|r| r.user_aliases.clone())
-        .unwrap_or_default();
     let merge::Effective {
         table,
         user_aliases,
         gestures,
         double_clicks,
-    } = merge::build_effective_keeping(config, prior);
+    } = merge::build_effective(config);
     let next = Arc::new(Runtime {
         table,
         user_aliases,
@@ -620,7 +609,9 @@ pub fn reload_from_config(config: &AppConfig) {
         gesture_on_items: config.gesture_on_items(),
         double_clicks,
     });
-    *slot = Some(next);
+    if let Ok(mut slot) = RUNTIME.write() {
+        *slot = Some(next);
+    }
 }
 
 /// 起動時の初期化（[`reload_from_config`] の別名。呼び出し元の意図を名前に残すため）。
@@ -790,9 +781,9 @@ pub fn gesture_on_items() -> crate::domain::config::GestureOnItems {
 /// **ここが返すのはエイリアス文字列までで、どの登録かは決めない。** 実行側がその時点の
 /// 設定から引き直すことで、設定ダイアログでの並べ替えに追随する。
 ///
-/// id を得てからここまでの間に表が作り直されても（マウスジェスチャは実行を `PostMessageW` で
-/// 後回しにする）、同じ slot は同じエイリアスを指す——[`reload_from_config`] が slot を前の版から
-/// 引き継ぎ、使い回さないため。
+/// slot は実効表の版ごとの番号で、表を作り直すと別のエイリアスを指しうる。だから id は**得た版の
+/// うちに**ここで解決する: キー押下は同期で解決し、実行を投函で後回しにするマウスジェスチャ・
+/// ダブルクリックは投函する前にエイリアスへ解決して運ぶ（`gesture::run_command`、#1409）。
 pub fn user_command_alias(command: usize) -> Option<String> {
     let slot = menu::user_alias_cmd_slot(command)?;
     runtime()?.user_aliases.get(slot).cloned()

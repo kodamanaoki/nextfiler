@@ -862,6 +862,14 @@ pub unsafe fn handle(
                 }
             }
             AppMessage::SettingsChanged => on_settings_changed(hwnd, state_ptr),
+            AppMessage::RunUserCommandAlias { alias } => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    crate::presentation::windows::window_state::UserCommandController::run_by_alias(
+                        state, &alias, hwnd,
+                    );
+                }
+            }
             AppMessage::SettingsImported => on_settings_imported(hwnd, state_ptr),
             AppMessage::TabDecorationsChanged { keys, text_changed } => {
                 if !state_ptr.is_null() {
