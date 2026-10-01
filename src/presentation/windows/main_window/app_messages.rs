@@ -1482,6 +1482,8 @@ pub unsafe fn handle(
         // 挟まない——マージは数百件の表を作り直すだけで、設定の保存 1 回につき窓の数しか走らない。
         // 配列の既定（#1529）は起動時と同じく未確定なら判定して当てる（保存はしない——保存値の
         // 確定は起動時の役目で、ここで書くと設定の保存と競合する）。
+        // 下の `apply_theme_all` より**先に**作り直すこと。コマンドバーのツールチップは
+        // そこで張り替わり、キー表記をこの表から導く（#2372）。
         {
             let mut config = config.clone();
             crate::infrastructure::keyboard_layout::fill_if_missing(&mut config);

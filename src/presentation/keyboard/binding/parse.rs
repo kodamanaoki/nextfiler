@@ -276,6 +276,10 @@ pub fn display_chord(chord: Chord) -> String {
     s
 }
 
+/// 同じコマンドに複数のキーが割り当たっているときの区切り（`D / Delete`）。ショートカット一覧
+/// （#906）とツールチップ・「…」の表記（#2372）が共用する。
+pub const KEY_SEPARATOR: &str = " / ";
+
 /// 二段ストローク（[`parse_key_sequence`] の戻り値）を**人が読む表記**へ。各打を
 /// [`display_chord`] で整形して空白で連結する。単打なら [`display_chord`] と同じ。
 pub fn display_sequence(first: Chord, then: Option<Chord>) -> String {

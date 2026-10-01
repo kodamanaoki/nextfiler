@@ -21,7 +21,6 @@ pub mod user_entries;
 use crate::presentation::components::menu;
 use crate::presentation::glyph_icon::glyph;
 use crate::presentation::keyboard::binding::{self, Chord};
-use crate::presentation::keyboard::cheat_sheet;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_BACK;
 use windows::Win32::UI::WindowsAndMessaging::{
     CheckMenuItem, EnableMenuItem, HMENU, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED,
@@ -4103,7 +4102,13 @@ pub fn shortcut_label(id: usize) -> Option<String> {
 /// [`shortcut_label`] の本体（実効表を引数に取る純関数）。
 ///
 /// `table` のうち `id` の束縛を表の順に（scope を問わず）表記し、続けて
-/// [`KEYS_OUTSIDE_TABLE`] を足す。重複は先勝ちで除き、[`cheat_sheet::KEY_SEPARATOR`] で連結する。
+/// [`KEYS_OUTSIDE_TABLE`] を足す。重複は先勝ちで除き、[`parse::KEY_SEPARATOR`] で連結する。
+///
+/// scope で絞らず注記も付けないのは、置き換え前の手書き表記と同じ扱い（List 専用の
+/// `プロパティ (A)` を注記なしで出していた）に揃えるため。どの文脈で効くかはショートカット
+/// 一覧（F1）が注記付きで示す。
+///
+/// [`parse::KEY_SEPARATOR`]: crate::presentation::keyboard::binding::parse::KEY_SEPARATOR
 fn shortcut_label_in(table: &[binding::Binding], id: usize) -> Option<String> {
     use crate::presentation::keyboard::binding::parse;
 
@@ -4121,7 +4126,7 @@ fn shortcut_label_in(table: &[binding::Binding], id: usize) -> Option<String> {
             labels.push(label);
         }
     }
-    (!labels.is_empty()).then(|| labels.join(cheat_sheet::KEY_SEPARATOR))
+    (!labels.is_empty()).then(|| labels.join(parse::KEY_SEPARATOR))
 }
 
 /// メニューバーのポップアップ `hmenu` に対して、コマンドの有効/無効を現在の文脈で反映する
@@ -4586,7 +4591,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("id {id} の表記が導けない（期待 {expected}）"));
             assert!(
                 label
-                    .split(cheat_sheet::KEY_SEPARATOR)
+                    .split(binding::parse::KEY_SEPARATOR)
                     .any(|k| k == expected),
                 "id {id}: 旧表記 {expected:?} が {label:?} に含まれない"
             );

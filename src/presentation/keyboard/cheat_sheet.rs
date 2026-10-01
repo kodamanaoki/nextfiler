@@ -34,13 +34,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_OEM_4, VK_OEM_6, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
 };
 
-/// 同じコマンドに複数のキーが割り当たっているときの区切り（`D / Delete`）。
-pub(crate) const KEY_SEPARATOR: &str = " / ";
-
 /// 一覧 1 行。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShortcutEntry {
-    /// キー表記。複数割当は [`KEY_SEPARATOR`] で連結する。
+    /// キー表記。複数割当は [`parse::KEY_SEPARATOR`] で連結する。
     pub keys: String,
     /// 動作の表示名（i18n 解決済み）。
     pub description: String,
@@ -411,7 +408,7 @@ fn user_command_entries() -> Vec<ShortcutEntry> {
     }
     rows.into_iter()
         .map(|(alias, keys)| ShortcutEntry {
-            keys: keys.join(KEY_SEPARATOR),
+            keys: keys.join(parse::KEY_SEPARATOR),
             description: tr_args("shortcut-user-command", &[("alias", alias)]),
             note: None,
         })
@@ -447,7 +444,7 @@ fn bound_entries_in(
                 .map(|b| parse::display_sequence(b.chord, b.then))
                 .collect();
             (!keys.is_empty()).then(|| ShortcutEntry {
-                keys: keys.join(KEY_SEPARATOR),
+                keys: keys.join(parse::KEY_SEPARATOR),
                 description: tr(command.name_key),
                 note: scope_note(scope),
             })
@@ -521,7 +518,7 @@ mod tests {
         let cmd = binding::command_for_name("refresh").expect("refresh");
         let tree_row = bound_entries_in(&table, cmd)
             .into_iter()
-            .find(|e| e.keys.split(KEY_SEPARATOR).any(|k| k == "F"))
+            .find(|e| e.keys.split(parse::KEY_SEPARATOR).any(|k| k == "F"))
             .expect("F の行が出る");
         assert_eq!(tree_row.note, scope_note(Scope::Tree));
         assert!(tree_row.note.is_some());
@@ -584,7 +581,7 @@ mod tests {
         let shown: Vec<&str> = sheet
             .iter()
             .flat_map(|c| c.entries.iter())
-            .flat_map(|e| e.keys.split(KEY_SEPARATOR))
+            .flat_map(|e| e.keys.split(parse::KEY_SEPARATOR))
             .collect();
         for bnd in BINDINGS {
             let keys = parse::display_chord(bnd.chord);

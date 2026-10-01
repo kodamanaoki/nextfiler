@@ -303,7 +303,9 @@ impl Toolbar {
         if let Some(db) = &self.drive_bar {
             db.apply_theme(drive_colors, menu_style, dpi, font);
         }
-        // 言語切替でもツールチップ文言が変わるため、ここで一緒に張り替える。
+        // 言語切替でもツールチップ文言が変わるため、ここで一緒に張り替える。キー割当の変更
+        // （#2372）もこの張り替えで表記へ届く——`SettingsChanged` が実効束縛表を作り直してから
+        // `apply_theme_all` 経由でここへ来る順序に依存している。
         self.refresh_tooltips();
         self.invalidate();
     }
