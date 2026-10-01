@@ -9,7 +9,7 @@ use std::sync::Once;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    DRAW_TEXT_FORMAT, DT_CALCRECT, DeleteObject, GetDC, HFONT, ReleaseDC, SelectObject,
+    DRAW_TEXT_FORMAT, DT_CALCRECT, DeleteObject, GetDC, HDC, HFONT, ReleaseDC, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -121,22 +121,18 @@ unsafe fn measure(items: &[RenderItem], font: HFONT) -> Vec<ItemMetrics> {
         let measured = items
             .iter()
             .map(|item| {
-                let mut width = 0;
+                let (mut width, mut shortcut_width) = (0, 0);
                 if !item.separator && !item.label.is_empty() {
-                    let mut rc = RECT::default();
-                    // 描画と同じフラグで測る（[`LABEL_TEXT_FLAGS`](super::LABEL_TEXT_FLAGS)）。
-                    crate::presentation::text_draw::draw_text(
-                        hdc,
-                        &item.label,
-                        &mut rc,
-                        DRAW_TEXT_FORMAT(DT_CALCRECT.0 | super::LABEL_TEXT_FLAGS),
-                    );
-                    width = rc.right - rc.left;
+                    // 文言とショートカット表記は別々に描くので別々に測る（#2372）。
+                    let (name, keys) = layout::split_shortcut(&item.label);
+                    width = text_width(hdc, name);
+                    shortcut_width = keys.map_or(0, |k| text_width(hdc, k));
                 }
                 ItemMetrics {
                     separator: item.separator,
                     has_submenu: item.has_submenu,
                     text_width: width,
+                    shortcut_width,
                 }
             })
             .collect();
@@ -144,6 +140,28 @@ unsafe fn measure(items: &[RenderItem], font: HFONT) -> Vec<ItemMetrics> {
         ReleaseDC(None, hdc);
         measured
     }
+}
+
+/// `text` を描いたときの幅（device px）。描画と同じフラグで測る
+/// （[`LABEL_TEXT_FLAGS`](super::LABEL_TEXT_FLAGS)）。
+///
+/// # Safety
+///
+/// `hdc` は描画に使うフォントを選択済みであること。
+pub(crate) unsafe fn text_width(hdc: HDC, text: &str) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut rc = RECT::default();
+    unsafe {
+        crate::presentation::text_draw::draw_text(
+            hdc,
+            text,
+            &mut rc,
+            DRAW_TEXT_FORMAT(DT_CALCRECT.0 | super::LABEL_TEXT_FLAGS),
+        );
+    }
+    rc.right - rc.left
 }
 
 /// ポップアップを（非表示のまま）作る。戻り値は HWND と、決まったウィンドウの幅・高さ。

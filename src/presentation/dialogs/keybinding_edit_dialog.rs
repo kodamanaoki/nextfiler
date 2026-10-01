@@ -201,8 +201,8 @@ fn capture_wants(vk: u16, alt: bool, second: bool) -> bool {
 /// 割当先の表示名。内蔵はレジストリの表示名、ユーザー定義はエイリアス（F1 一覧と同じ書き方）。
 ///
 /// [`command_registry::display_name`] は使わない。あれはメニュー用で、名前の後ろへタブと
-/// **既定表の**キー表記（`accel-*`）を付ける——キーを付け替える画面に古いキーが並び、絞り込みも
-/// その表記に当たってしまう。
+/// キー表記（`shortcut_label`、実効束縛表から導く）を付ける——キーを付け替える画面に編集前の
+/// キーが並び、絞り込みもその表記に当たってしまう。
 pub fn target_label(target: &Target) -> String {
     match target {
         Target::Builtin(id) => command_registry::by_id(*id)

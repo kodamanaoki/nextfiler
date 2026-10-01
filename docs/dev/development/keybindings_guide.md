@@ -268,21 +268,13 @@ b(Chord::plain(KEY_H), Scope::List, menu::IDM_FILE_HASH),
 [コマンド仕様 § コマンド名の体系](../specs/operations/commands.md#コマンド名の体系コマンド名--エイリアス--機能名)
 に従ってください。`config.toml.example` は名前の一覧を持たない（`commands.md` を参照する）ため
 追随は不要です。
-メニューやパレットへ出さないキーボード専用コマンドなら `in_palette: false` / `menu_key: None` /
-`accel_key: None` で登録してください（`accel-*` は掲載先を持つ項目だけの手書きキー表記で、
-一覧はこれを読みません）。
+メニューやパレットへ出さないキーボード専用コマンドなら `in_palette: false` / `menu_key: None` で登録してください。
 
-> **`accel_key` を持たせる場合は、既定束縛を動かすたびに表記も直してください（#1288）。**
-> `accel-*` は自動生成ではなく手書きで、コマンドバーのツールチップと「…」オーバーフロー
-> メニューに出ます。#855 で `V` を登録ビューアーへ移した際に `accel-copy-path = V` が取り残され、
-> 「`V` を押すとビューアーが起動するのに『フルパスのコピー (V)』と出る」状態が残りました。
-> `command_registry` の `accel_key_matches_the_binding_table` が ja / en 両カタログの実値と
-> `BINDINGS` を突き合わせて落とします。束縛テーブルを経由せずに効くキー（`IDM_NAV_UP` の
-> `Backspace`）だけは `ACCEL_WITHOUT_BINDING` へ理由付きで載せます。
-> **キーを外すときは `accel_key: None` と ftl の行削除を同時に**行ってください。`accel_key` を
-> 残して ftl だけ消しても `tr()` は失敗しないので、ビルドもテストも通ったまま**画面にだけ**
-> `すべて選択␉No localization for id: "accel-edit-select-all"` が出ます（実測）。
-> `accel_keys_exist_in_both_catalogs` が検出します。
+> **コマンドバーのツールチップと「…」オーバーフローメニューのキー表記は、実効束縛表から自動で
+> 導かれます（#2372、`command_registry::shortcut_label`）。** キーを動かしても表記の手入れは
+> 不要で、`[keybindings]` での再割当にも追随します（#855 で `V` を手放したときのような取り残しは
+> 起きません）。束縛表を経由せずに効くキー（`IDM_NAV_UP` の `Backspace`）だけは、
+> `command_registry` の `KEYS_OUTSIDE_TABLE` へ理由付きで載せます。
 
 既定キーを持たせない（メニュー / コマンドパレット専用にする）場合は `BINDINGS` に載せません。
 レジストリへの登録だけで**利用者は `[keybindings]` から割り当てられます**（#1530。例:
