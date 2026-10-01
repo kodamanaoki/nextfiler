@@ -21,6 +21,7 @@ pub mod folder_compare_dialog;
 pub mod ftp_connect_dialog;
 pub mod handler;
 pub mod job_list_dialog;
+pub mod keybinding_edit_dialog;
 pub mod launch_rule_edit_dialog;
 pub mod layout_constants;
 pub mod modal_parent;
