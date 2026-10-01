@@ -20,6 +20,9 @@ pub mod user_entries;
 
 use crate::presentation::components::menu;
 use crate::presentation::glyph_icon::glyph;
+use crate::presentation::keyboard::binding::{self, Chord};
+use crate::presentation::keyboard::cheat_sheet;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_BACK;
 use windows::Win32::UI::WindowsAndMessaging::{
     CheckMenuItem, EnableMenuItem, HMENU, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED,
     MF_GRAYED, MF_UNCHECKED,
@@ -4295,7 +4298,7 @@ pub fn enabled(id: usize, ctx: &CommandContext) -> bool {
 
 /// `id` のコマンドの表示名。ショートカットがあればメニュー用にタブ区切りで併記する
 /// （Win32 のメニューは `\t` 以降を右揃えのアクセラレータ表記として描く）。ツールバーの
-/// 「…」オーバーフローメニュー用。
+/// 「…」オーバーフローメニュー用。キー表記は実効束縛表から導く（[`shortcut_label`]）。
 ///
 /// キーは実行時に決まるため、リテラルを要求する `fl!` ではなく
 /// [`tr`](crate::infrastructure::i18n::tr) で解決する。
@@ -4306,10 +4309,57 @@ pub fn display_name(id: usize) -> String {
         return String::new();
     };
     let name = tr(c.name_key);
-    match accel_label(c) {
-        Some(accel) => format!("{name}\t{accel}"),
+    match shortcut_label(id) {
+        Some(keys) => format!("{name}\t{keys}"),
         None => name,
     }
+}
+
+/// 束縛表（[`binding::Binding`]）に載らないが実際に効くキー（id, chord）。
+///
+/// `Backspace` は予約キー（`parse::is_reserved`）で束縛表に載らないが、一覧ビューの
+/// `ILVN_BACKSPACE` 通知を `listview_notify_handler` が親フォルダーへの移動として処理する
+/// ＝実際に効く。表記から落とすと上へ戻るボタンのツールチップからキーが消える。
+const KEYS_OUTSIDE_TABLE: &[(usize, Chord)] = &[(
+    menu::IDM_NAV_UP,
+    Chord {
+        key: VK_BACK.0,
+        ctrl: false,
+        shift: false,
+        alt: false,
+    },
+)];
+
+/// `id` のコマンドのショートカット表記を実効束縛表から導く（#2372）。
+///
+/// 再割当（`[keybindings]`）・解除・インクリメンタルサーチ起動修飾との衝突は実効表が
+/// 既に反映しているので、手書きの表記と違って食い違わない。割当が無ければ `None`。
+pub fn shortcut_label(id: usize) -> Option<String> {
+    shortcut_label_in(&binding::effective(), id)
+}
+
+/// [`shortcut_label`] の本体（実効表を引数に取る純関数）。
+///
+/// `table` のうち `id` の束縛を表の順に（scope を問わず）表記し、続けて
+/// [`KEYS_OUTSIDE_TABLE`] を足す。重複は先勝ちで除き、[`cheat_sheet::KEY_SEPARATOR`] で連結する。
+fn shortcut_label_in(table: &[binding::Binding], id: usize) -> Option<String> {
+    use crate::presentation::keyboard::binding::parse;
+
+    let from_table = table
+        .iter()
+        .filter(|b| b.command == id)
+        .map(|b| parse::display_sequence(b.chord, b.then));
+    let outside = KEYS_OUTSIDE_TABLE
+        .iter()
+        .filter(|&&(i, _)| i == id)
+        .map(|&(_, chord)| parse::display_chord(chord));
+    let mut labels: Vec<String> = Vec::new();
+    for label in from_table.chain(outside) {
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    (!labels.is_empty()).then(|| labels.join(cheat_sheet::KEY_SEPARATOR))
 }
 
 /// コマンドのショートカット表記（`accel_key` の i18n 解決済み）。表記が無い、または
@@ -4748,6 +4798,155 @@ mod tests {
         // 通知し、`listview_notify_handler` が親フォルダーへの移動として処理する＝実際に動く。
         (menu::IDM_NAV_UP, "Backspace"),
     ];
+
+    // ===== 実効束縛表からのショートカット表記（#2372）=====
+
+    /// 実効表を config から作る（グローバルの実効表を触らない）。`flat` は平らな
+    /// `[keybindings]`、`tree` は `[keybindings.tree]`、`isearch_forward` は
+    /// `[incremental_search] forward`。
+    fn effective_table_for(
+        flat: &[(&str, &str)],
+        tree: &[(&str, &str)],
+        isearch_forward: Option<&str>,
+    ) -> Vec<binding::Binding> {
+        use crate::domain::config::{AppConfig, IncrementalSearchConfig, KeybindingEntry};
+        let mut map: std::collections::BTreeMap<String, KeybindingEntry> = flat
+            .iter()
+            .map(|(k, v)| (k.to_string(), KeybindingEntry::Command(v.to_string())))
+            .collect();
+        if !tree.is_empty() {
+            map.insert(
+                "tree".to_string(),
+                KeybindingEntry::Section(
+                    tree.iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                ),
+            );
+        }
+        binding::merge::build_effective(&AppConfig {
+            incremental_search: isearch_forward.map(|f| IncrementalSearchConfig {
+                forward: Some(f.to_string()),
+                backward: None,
+                match_mode: None,
+            }),
+            keybindings: (!map.is_empty()).then_some(map),
+            ..Default::default()
+        })
+        .table
+    }
+
+    /// 既定の束縛から導いた表記が、置き換え前の手書き `accel-*`（ja の値）をすべて含む。
+    /// 導出への切り替えで既定の見た目が変わる（キーが欠ける・別物になる）退行を守る。
+    #[test]
+    fn shortcut_label_keeps_previous_default_labels() {
+        let previous: &[(usize, &str)] = &[
+            (menu::IDM_EDIT_COPY, "C"),
+            (menu::IDM_EDIT_MOVE, "M"),
+            (menu::IDM_EDIT_DELETE, "D"),
+            (menu::IDM_EDIT_DELETE_PERMANENT, "Shift+D"),
+            (menu::IDM_EDIT_RENAME, "R"),
+            (menu::IDM_DIR_NEW, "K"),
+            (menu::IDM_FILE_PROPERTIES, "A"),
+            (menu::IDM_MARK_PATTERN, "G"),
+            (menu::IDM_MARK_INVERT, "Shift+Home"),
+            (menu::IDM_NAV_UP, "Backspace"),
+            (menu::IDM_NAV_BACK, "Alt+←"),
+            (menu::IDM_NAV_FORWARD, "Alt+→"),
+            (menu::IDM_NAV_HISTORY_LIST, "Alt+↓"),
+            (menu::IDM_PANE_SYNC_TO_OTHER, "O"),
+            (menu::IDM_PANE_SYNC_FROM_OTHER, "Shift+O"),
+            (menu::IDM_PANE_FOCUS_OTHER, "F6"),
+            (menu::IDM_HELP_SHORTCUTS, "F1"),
+            (menu::IDM_TOOLS_USER_COMMANDS, "Shift+X"),
+        ];
+        for &(id, expected) in previous {
+            let label = shortcut_label_in(binding::BINDINGS, id)
+                .unwrap_or_else(|| panic!("id {id} の表記が導けない（期待 {expected}）"));
+            assert!(
+                label
+                    .split(cheat_sheet::KEY_SEPARATOR)
+                    .any(|k| k == expected),
+                "id {id}: 旧表記 {expected:?} が {label:?} に含まれない"
+            );
+        }
+    }
+
+    /// 再割当が表記へ追随する。旧キーを外して別キーを割り当てると新しいキーだけが出る
+    /// （手書き表記では旧キーが残り続けた）。
+    #[test]
+    fn shortcut_label_follows_reassigned_key() {
+        let table = effective_table_for(&[("K", ""), ("F9", "new-folder")], &[], None);
+        assert_eq!(
+            shortcut_label_in(&table, menu::IDM_DIR_NEW),
+            Some("F9".to_string())
+        );
+    }
+
+    /// 割当が無いコマンドは `None`（ツールチップ・「…」にキー欄を出さない）。解除した既定キーと、
+    /// もともと既定キーを持たないコマンドの両方。
+    #[test]
+    fn shortcut_label_is_none_when_unassigned() {
+        let table = effective_table_for(&[("K", "")], &[], None);
+        assert_eq!(shortcut_label_in(&table, menu::IDM_DIR_NEW), None);
+        assert_eq!(
+            shortcut_label_in(binding::BINDINGS, menu::IDM_VIEW_GRID),
+            None
+        );
+    }
+
+    /// インクリメンタルサーチの起動修飾に食われたキーは表記から落ちる（#1380 の継承）。
+    /// 起動修飾を `Shift` にすると `Shift+D` は押してもサーチが始まるだけなので、完全削除は
+    /// 表記から `Shift+D` が落ちて `Shift+Delete`（英字でないので食われない）だけが残る。
+    #[test]
+    fn shortcut_label_drops_keys_taken_by_isearch() {
+        let table = effective_table_for(&[], &[], Some("Shift"));
+        assert_eq!(
+            shortcut_label_in(&table, menu::IDM_EDIT_DELETE_PERMANENT),
+            Some("Shift+Delete".to_string())
+        );
+        assert_eq!(
+            shortcut_label_in(&table, menu::IDM_EDIT_DELETE),
+            Some("D / Delete".to_string())
+        );
+    }
+
+    /// 二段ストロークは 2 打の表記で出る。`then` を落とすと `X` だけが出て、実際には
+    /// 効かない単打に見える。
+    #[test]
+    fn shortcut_label_shows_sequence_as_two_strokes() {
+        let table = effective_table_for(&[("X K", "new-folder")], &[], None);
+        assert_eq!(
+            shortcut_label_in(&table, menu::IDM_DIR_NEW),
+            Some("K / X K".to_string())
+        );
+    }
+
+    /// 平らな束縛とスコープ付き束縛が同じキーを指しても表記は 1 回だけ出る
+    /// （重複除去が無いと `F9 / F9` になる）。
+    #[test]
+    fn shortcut_label_dedupes_scoped_bindings() {
+        let table = effective_table_for(&[("F9", "new-folder")], &[("F9", "new-folder")], None);
+        assert_eq!(
+            shortcut_label_in(&table, menu::IDM_DIR_NEW),
+            Some("K / F9".to_string())
+        );
+    }
+
+    /// `KEYS_OUTSIDE_TABLE` の chord は既定の束縛表に載っていない（許可リストが古くならない）。
+    /// 束縛表へ載るようになったら項目は不要——残すと、利用者が束縛表側で外したキーを
+    /// 表記だけが名乗り続ける。
+    #[test]
+    fn keys_outside_table_never_shadow_the_binding_table() {
+        for &(id, chord) in KEYS_OUTSIDE_TABLE {
+            assert!(
+                !binding::BINDINGS
+                    .iter()
+                    .any(|b| b.command == id && b.chord == chord),
+                "id {id} の {chord:?} は BINDINGS に載った。KEYS_OUTSIDE_TABLE から項目を削除すること"
+            );
+        }
+    }
 
     /// ロケール `src`（ftl 全文）から `key` の値を引く。無ければ `None`。
     ///

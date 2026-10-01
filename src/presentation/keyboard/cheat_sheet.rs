@@ -35,7 +35,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 /// 同じコマンドに複数のキーが割り当たっているときの区切り（`D / Delete`）。
-const KEY_SEPARATOR: &str = " / ";
+pub(crate) const KEY_SEPARATOR: &str = " / ";
 
 /// 一覧 1 行。
 #[derive(Debug, Clone, PartialEq, Eq)]
