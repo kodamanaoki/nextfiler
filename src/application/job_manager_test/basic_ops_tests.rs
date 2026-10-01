@@ -382,7 +382,13 @@ fn test_request_rename() {
 
     let target = PathBuf::from("C:\\test\\old.txt");
     let new_name = "new.txt".to_string();
-    service.request_rename(target.clone(), new_name.clone(), fs.clone(), None);
+    service.request_rename(
+        target.clone(),
+        new_name.clone(),
+        crate::domain::file_system::RenameIntent::NewName,
+        fs.clone(),
+        None,
+    );
 
     notifier.wait_for_completion(file_op::RENAME);
 
@@ -404,6 +410,41 @@ fn test_request_rename() {
         crate::application::job_manager::file_op::RENAME
     );
     assert!(completions[0].1.is_ok());
+}
+
+/// #2366: 投入時の意図がそのまま FS の `rename_batch` へ届く（単独・一括とも）。
+#[test]
+fn test_request_rename_passes_the_intent_to_the_fs() {
+    use crate::application::batch_rename::{ExtensionScope, FixedStringReplace, build_plan};
+    use crate::domain::file_system::{NameEquivalence, RenameIntent};
+
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    service.request_rename(
+        PathBuf::from("C:\\d\\dot._x"),
+        "dot.".to_string(),
+        RenameIntent::RestoreName,
+        fs.clone(),
+        None,
+    );
+    notifier.wait_for_completion(file_op::RENAME);
+
+    let plan = build_plan(
+        &[(PathBuf::from("C:\\d\\old1.txt"), "old1.txt".to_string())],
+        &FixedStringReplace::new("old", "new"),
+        ExtensionScope::Stem,
+        NameEquivalence::IgnoreCase,
+        |_| false,
+    );
+    service.request_batch_rename(plan, RenameIntent::RestoreName, fs.clone(), None);
+    notifier.wait_for_completion(file_op::BATCH_RENAME);
+
+    assert_eq!(
+        fs.rename_batch_intents(),
+        vec![RenameIntent::RestoreName, RenameIntent::RestoreName]
+    );
 }
 
 #[test]
@@ -430,6 +471,7 @@ fn test_request_batch_rename() {
     );
     service.request_batch_rename(
         plan,
+        crate::domain::file_system::RenameIntent::NewName,
         fs.clone(),
         Some(crate::application::job_manager::WindowHandle(0x1234)),
     );
@@ -488,7 +530,12 @@ fn test_request_batch_rename_no_applicable_returns_none() {
         NameEquivalence::IgnoreCase,
         |_| false,
     );
-    let job_id = service.request_batch_rename(plan, fs.clone(), None);
+    let job_id = service.request_batch_rename(
+        plan,
+        crate::domain::file_system::RenameIntent::NewName,
+        fs.clone(),
+        None,
+    );
 
     // 実行対象が 0 件なのでジョブは投入されない（`request_batch_rename` はワーカーへ渡す前に
     // 同期で判定して `None` を返す）。待つ対象が無いため待ち合わせも不要。
@@ -1661,6 +1708,7 @@ fn test_error_notification_op_types_for_critical_ops() {
     service.request_rename(
         PathBuf::from("C:\\old.txt"),
         "new.txt".to_string(),
+        crate::domain::file_system::RenameIntent::NewName,
         fs.clone(),
         None,
     );

@@ -3189,7 +3189,13 @@ impl FileOperationController {
             );
         let job_id =
             Self::with_job_manager_history(state, Some(JobHistoryContext::Forward(record)), |jm| {
-                jm.request_rename(path, new_name, fs, Some(window.into()))
+                jm.request_rename(
+                    path,
+                    new_name,
+                    crate::domain::file_system::RenameIntent::NewName,
+                    fs,
+                    Some(window.into()),
+                )
             });
         if let (Some(id), Some(plan)) = (job_id, follow) {
             UndoController::register_tag_follow(state, id, plan);
@@ -3378,7 +3384,14 @@ impl FileOperationController {
         let job_id = Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardBatchRename(pending)),
-            |jm| jm.request_batch_rename(plan, active_fs, Some(window.into())),
+            |jm| {
+                jm.request_batch_rename(
+                    plan,
+                    crate::domain::file_system::RenameIntent::NewName,
+                    active_fs,
+                    Some(window.into()),
+                )
+            },
         );
         if let (Some(id), Some(plan)) = (job_id, follow) {
             UndoController::register_tag_follow(state, id, plan);
@@ -11206,46 +11219,6 @@ mod tests {
             "戻せなかった分は Undo に残る"
         );
         assert_eq!(state.ui.undo.redo_stack.len(), 1, "戻った分は Redo へ");
-
-        // 残り（b）の再試行が 1 件も進まない。本番の入口（`handle_completion_result`）へ失敗の
-        // 種類を渡し、キャンセル（スキップ・ロックも同じ形）なら残し、名前の検証エラーなら破棄する。
-        let empty = || Some(info(Vec::new()));
-        UndoController::perform_undo(&mut state, window);
-        let retry = only_pending_job(&state);
-        UndoController::handle_completion_result(
-            &mut state,
-            retry,
-            op,
-            Err(&crate::domain::error::AppError::OperationCancelled),
-            empty(),
-        );
-        assert_eq!(
-            state.ui.undo.undo_stack.len(),
-            1,
-            "キャンセルでは残りを残す"
-        );
-        assert!(state.ui.undo.undo_stack[0].unfinished);
-        UndoController::perform_undo(&mut state, window);
-        let retry = only_pending_job(&state);
-        UndoController::handle_completion_result(
-            &mut state,
-            retry,
-            op,
-            Err(&crate::domain::error::AppError::InvalidFileName(
-                "y.".into(),
-            )),
-            empty(),
-        );
-        assert!(
-            state.ui.undo.undo_stack.is_empty(),
-            "名前の検証エラーなら残りを破棄する"
-        );
-        assert_eq!(
-            state.ui.undo.dropped_unfinished, None,
-            "破棄の知らせは完了処理の中で取り出される（次の無関係な完了へ持ち越さない）"
-        );
-        assert!(has_tag(r"C:\y.txt"), "破棄しても実体どおり新キーのまま");
-        assert_eq!(state.ui.undo.redo_stack.len(), 1, "戻った分の Redo は残る");
 
         // Redo は戻った a だけを対象にし、成功すればタグが新キーへ戻る。
         UndoController::perform_redo(&mut state, window);

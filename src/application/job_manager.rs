@@ -1202,12 +1202,14 @@ impl JobManager {
         &self,
         target: PathBuf,
         new_name: String,
+        intent: crate::domain::file_system::RenameIntent,
         fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
         Some(self.submit(Box::new(RenameJob {
             target,
             new_name,
+            intent,
             fs,
             hwnd: hwnd.map(|h| h.0),
         })))
@@ -1218,6 +1220,7 @@ impl JobManager {
     pub fn request_batch_rename(
         &self,
         plan: crate::application::batch_rename::RenamePlan,
+        intent: crate::domain::file_system::RenameIntent,
         fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
@@ -1226,6 +1229,7 @@ impl JobManager {
         }
         Some(self.submit(Box::new(BatchRenameJob {
             plan,
+            intent,
             fs,
             hwnd: hwnd.map(|h| h.0),
         })))

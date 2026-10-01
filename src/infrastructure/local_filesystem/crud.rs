@@ -1,5 +1,5 @@
 use crate::domain::error::AppError;
-use crate::domain::file_system::{DeleteOutcome, RenameBatchOutcome};
+use crate::domain::file_system::{DeleteOutcome, RenameBatchOutcome, RenameIntent};
 use crate::infrastructure::filetime_utils::system_time_to_filetime;
 use crate::infrastructure::local_filesystem::display_names;
 use crate::infrastructure::local_filesystem::progress_sink::ProgressSink;
@@ -429,8 +429,11 @@ fn create_with_shell(parent: &Path, name: &str, kind: NewItemKind, owner: isize)
 /// `IFileOperation::RenameItem` へ渡しても末尾ピリオド / スペースでは `aborted=true` で何も
 /// 起きない。よってシェル経路では原理的に救済できず、[`rename_without_shell`] へ落とす。
 ///
-/// **新しい名前の検証は緩めない。** 通すのは「実在する異常名を**直す**」方向だけで、`foo.txt` を
-/// `foo.` へ改名する（＝異常名を**作る**）のは引き続き `validate_new_file_name` が弾く。
+/// **前向きの改名では新しい名前の検証を緩めない。** ここが通すのは「実在する異常名を**直す**」
+/// 方向だけで、`foo.txt` を `foo.` へ改名する（＝異常名を**作る**）のは `validate_new_file_name`
+/// が弾く（[`RenameIntent::NewName`]）。Undo が「直した改名」を戻すとき（＝改名前に実在した異常名へ
+/// 戻すとき）だけは [`rename_batch`] を [`RenameIntent::RestoreName`] で呼び、構文のみの検証で
+/// 異常名を通す（#2366）。
 ///
 /// # 1 件の [`rename_batch`] として走らせる（#2346）
 ///
@@ -441,6 +444,7 @@ fn create_with_shell(parent: &Path, name: &str, kind: NewItemKind, owner: isize)
 pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
     let outcome = rename_batch(
         &[(target.to_path_buf(), new_name.to_string())],
+        RenameIntent::NewName,
         owner,
         None,
         None,
@@ -473,11 +477,14 @@ pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(),
 /// **項目ごとの失敗は記録して残りを続け、`items` の順で最初の失敗を返す**（シェルが残りを
 /// 続けるのと同じ規則に、シェルへ届く前の失敗も揃える）。
 ///
-/// - 新しい名前が不正な項目は失敗とする。一括リネームのプランでは除外済みだが、Undo の逆プラン
-///   では「異常名を直した改名」の戻し先（`dot.` など）が作れない名前として届く——ここで全体を
-///   止めると、同じバッチの正常な項目まで戻らない（self-review low）。
-/// - シェルで指せない名前（[`rename`] の「異常名」の節）は [`rename_without_shell`] で 1 件ずつ
-///   先に処理する。
+/// - 新しい名前が不正な項目は失敗とする（[`RenameIntent::NewName`] は `validate_new_file_name`）。
+///   一括リネームのプランでは除外済みだが、ここで全体を止めると同じバッチの正常な項目まで
+///   改名されない（self-review low）。[`RenameIntent::RestoreName`]（Undo の戻し先）は、改名前に
+///   実在した名前（`dot.` など）なので構文だけを検証し、異常名を通す（#2366）。
+/// - 対象のパスか、戻し先の新しい名前がシェルで指せない場合（[`rename`] の「異常名」の節）は
+///   [`rename_without_shell`] で 1 件ずつ先に処理する。戻し先が `dot.` のときシェルへ積むと、
+///   末尾ピリオドを落として別の項目（`dot`）へ化けうる。この経路は `MOVEFILE_REPLACE_EXISTING`
+///   を付けないので、戻し先が既にあれば `AlreadyExists` になり上書きしない。
 /// - 残りを 1 本の `IFileOperation` へ積む（フラグは [`rename`] と同じ。`FOF_NOERRORUI` は付けず
 ///   昇格の確認を出させる）。積めなかった項目は失敗とする。積めた項目が 0 件なら
 ///   `PerformOperations` は呼ばない（空で呼ぶと `E_UNEXPECTED`。#1450）。
@@ -491,6 +498,7 @@ pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(),
 /// [`WritableFileSystem::rename_batch`]: crate::domain::file_system::WritableFileSystem::rename_batch
 pub fn rename_batch(
     items: &[(PathBuf, String)],
+    intent: RenameIntent,
     owner: Option<isize>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     progress: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
@@ -524,12 +532,21 @@ pub fn rename_batch(
     // シェルへ積む項目: (items 内の添字, 正規化した対象)。
     let mut shell_items: Vec<(usize, PathBuf)> = Vec::new();
     for (index, (target, new_name)) in items.iter().enumerate() {
-        if let Err(e) = validation::validate_new_file_name(new_name) {
+        let validated = match intent {
+            RenameIntent::NewName => validation::validate_new_file_name(new_name),
+            RenameIntent::RestoreName => validation::validate_existing_path_component(new_name),
+        };
+        if let Err(e) = validated {
             failures.push((index, e));
             continue;
         }
         let target = crate::domain::virtual_path::normalize_path_buf(target);
-        if !win32_path::has_shell_unaddressable_component(&target) {
+        // NewName は検証済みで新しい名前が常にシェルで指せるので、後ろの項は RestoreName でしか
+        // 効かない。意図を問わず書いてあるのは、検証の規則が変わってもシェルへ積む前の判定が
+        // 名前そのものを見続けるため。
+        if !win32_path::has_shell_unaddressable_component(&target)
+            && win32_path::is_shell_addressable(std::ffi::OsStr::new(new_name))
+        {
             shell_items.push((index, target));
             continue;
         }
@@ -1883,7 +1900,7 @@ mod tests {
             (b.clone(), "b2.txt".to_string()),
             (dot.clone(), "dot_fixed.txt".to_string()),
         ];
-        let out = rename_batch(&items, None, None, None);
+        let out = rename_batch(&items, RenameIntent::NewName, None, None, None);
 
         assert!(out.error.is_none(), "error: {:?}", out.error);
         assert_eq!(out.renamed, vec![0, 1, 2]);
@@ -1897,9 +1914,8 @@ mod tests {
         );
     }
 
-    /// 新しい名前が不正な項目だけが失敗し、同じバッチの残りは改名される（self-review low）。
-    /// Undo の逆プランでは「異常名を直した改名」の戻し先（`dot.`）がこの形で届くので、全体を
-    /// 止めると正常な項目まで戻らない。
+    /// 前向きの改名（`NewName`）では、新しい名前が異常名の項目だけが失敗し、同じバッチの残りは
+    /// 改名される（self-review low）。異常名を**作らせない**検証が保たれていること。
     #[test]
     fn rename_batch_fails_only_the_item_with_an_invalid_name() {
         use crate::tests::abnormal_names as fixture;
@@ -1913,7 +1929,7 @@ mod tests {
             (b.clone(), "b.".to_string()),
             (c.clone(), "c2.txt".to_string()),
         ];
-        let out = rename_batch(&items, None, None, None);
+        let out = rename_batch(&items, RenameIntent::NewName, None, None, None);
         assert_eq!(out.renamed, vec![0, 2]);
         assert!(
             matches!(out.error, Some(AppError::InvalidFileName(_))),
@@ -1923,6 +1939,148 @@ mod tests {
         assert!(fixture::exists(&b), "不正な名前の項目は触らない");
         assert!(fixture::exists(&tmp.path().join("a2.txt")));
         assert!(fixture::exists(&tmp.path().join("c2.txt")));
+    }
+
+    /// #2366: Undo の戻し（`RestoreName`）は、改名前に実在した異常名へ戻せる。戻しの対象
+    /// （`x_restore` 側の普通名）はシェルで指せるが、戻し先が指せないのでシェルを通さない——
+    /// 通すと末尾ピリオドが落ちて隣の `dot` に化ける。隣の普通名（中身つき）が無傷であること、
+    /// 戻した名前が実表記で在り普通名が消えていることを対で見る。
+    #[test]
+    fn rename_batch_restore_returns_to_an_abnormal_name() {
+        use crate::tests::abnormal_names as fixture;
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        for (name, neighbour) in [("dot.", "dot"), ("space ", "space"), ("CON", "CON2")] {
+            let tmp = tempfile::TempDir::new().expect("temp dir");
+            let original = fixture::create_file(tmp.path(), name);
+            let neighbour_path = tmp.path().join(neighbour);
+            if neighbour != "CON2" {
+                std::fs::write(&neighbour_path, b"neighbour").unwrap();
+            }
+            let fixed_name = format!("{name}_x");
+            let fixed = tmp.path().join(&fixed_name);
+
+            // 異常名を普通名へ直す（前向き）。
+            let out = rename_batch(
+                &[(original.clone(), fixed_name.clone())],
+                RenameIntent::NewName,
+                None,
+                None,
+                None,
+            );
+            assert!(out.error.is_none(), "{name:?}: {:?}", out.error);
+            assert!(fixture::exists(&fixed), "{name:?}: 直った名前が在る");
+            assert!(!fixture::exists(&original), "{name:?}: 元の異常名は消える");
+
+            // Undo: 異常名へ戻す。
+            let out = rename_batch(
+                &[(fixed.clone(), name.to_string())],
+                RenameIntent::RestoreName,
+                None,
+                None,
+                None,
+            );
+            assert!(out.error.is_none(), "{name:?}: {:?}", out.error);
+            assert_eq!(out.renamed, vec![0]);
+            assert!(
+                fixture::real_names(tmp.path()).iter().any(|n| n == name),
+                "{name:?}: 実表記で戻っている: {:?}",
+                fixture::real_names(tmp.path())
+            );
+            assert!(!fixture::exists(&fixed), "{name:?}: 普通名は消える");
+            if neighbour != "CON2" {
+                assert_eq!(
+                    std::fs::read(&neighbour_path).unwrap(),
+                    b"neighbour",
+                    "{name:?}: 隣の普通名を巻き込まない"
+                );
+            }
+        }
+    }
+
+    /// #2366: 一括リネームの Undo の実際の形——普通名へ戻す項目（シェル経路）と異常名へ戻す項目
+    /// （自前経路）が同じ逆プランに混ざる。自前経路が先に走るので、`renamed` は items の順へ
+    /// 並べ直され、実宛先は両方の経路の分が揃う。
+    #[test]
+    fn rename_batch_restore_mixes_shell_and_direct_items() {
+        use crate::tests::abnormal_names as fixture;
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let plain = fixture::create_file(tmp.path(), "x.txt");
+        let fixed = fixture::create_file(tmp.path(), "dot._x");
+
+        let out = rename_batch(
+            &[
+                (plain.clone(), "a.txt".to_string()),
+                (fixed.clone(), "dot.".to_string()),
+            ],
+            RenameIntent::RestoreName,
+            None,
+            None,
+            None,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.renamed, vec![0, 1]);
+        assert_eq!(out.actual_paths.get(&0), Some(&tmp.path().join("a.txt")));
+        assert_eq!(out.actual_paths.get(&1), Some(&tmp.path().join("dot.")));
+        let names = fixture::real_names(tmp.path());
+        assert!(
+            names.iter().any(|n| n == "a.txt") && names.iter().any(|n| n == "dot."),
+            "両方が実表記で在る: {names:?}"
+        );
+        assert!(!fixture::exists(&plain) && !fixture::exists(&fixed));
+    }
+
+    /// #2366: 戻し先が既にあれば上書きせず `AlreadyExists`。既存の中身も戻しの対象も残る。
+    #[test]
+    fn rename_batch_restore_does_not_overwrite() {
+        use crate::tests::abnormal_names as fixture;
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let existing = fixture::create_file(tmp.path(), "dot.");
+        std::fs::write(win32_path::exact_path(&existing), b"existing").unwrap();
+        let fixed = fixture::create_file(tmp.path(), "dot._x");
+
+        let out = rename_batch(
+            &[(fixed.clone(), "dot.".to_string())],
+            RenameIntent::RestoreName,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            matches!(out.error, Some(AppError::AlreadyExists(_))),
+            "{:?}",
+            out.error
+        );
+        assert!(out.renamed.is_empty());
+        assert_eq!(
+            std::fs::read(win32_path::exact_path(&existing)).unwrap(),
+            b"existing",
+            "既存の `dot.` は上書きされない"
+        );
+        assert!(fixture::exists(&fixed), "戻しの対象は残る");
+    }
+
+    /// #2366: `RestoreName` でも構文の検証は残る（実在し得ない名前は弾く）。
+    #[test]
+    fn rename_batch_restore_still_rejects_invalid_syntax() {
+        use crate::tests::abnormal_names as fixture;
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let a = fixture::create_file(tmp.path(), "a.txt");
+        let out = rename_batch(
+            &[(a.clone(), "a?b".to_string())],
+            RenameIntent::RestoreName,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            matches!(out.error, Some(AppError::InvalidFileName(_))),
+            "{:?}",
+            out.error
+        );
+        assert!(fixture::exists(&a));
     }
 
     /// 8.3 短縮名を含むパスで渡しても、改名できた項目を「改名されていない」にしない（self-review
@@ -1947,7 +2105,13 @@ mod tests {
             eprintln!("短縮名が作られないボリューム: {short:?}");
             return;
         }
-        let out = rename_batch(&[(short.clone(), "a2.txt".to_string())], None, None, None);
+        let out = rename_batch(
+            &[(short.clone(), "a2.txt".to_string())],
+            RenameIntent::NewName,
+            None,
+            None,
+            None,
+        );
         assert!(out.error.is_none(), "error: {:?}", out.error);
         assert_eq!(out.renamed, vec![0]);
         assert!(dir.join("a2.txt").exists());
@@ -1971,7 +2135,13 @@ mod tests {
         std::fs::write(&a, b"MINE").unwrap();
         std::fs::write(&b, b"OTHER").unwrap();
 
-        let out = rename_batch(&[(a.clone(), "b.txt".to_string())], None, None, None);
+        let out = rename_batch(
+            &[(a.clone(), "b.txt".to_string())],
+            RenameIntent::NewName,
+            None,
+            None,
+            None,
+        );
 
         assert!(out.error.is_none(), "error: {:?}", out.error);
         assert_eq!(out.renamed, vec![0]);

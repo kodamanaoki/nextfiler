@@ -1223,6 +1223,8 @@ impl FileJob for CreateLinksJob {
 pub struct RenameJob {
     pub target: PathBuf,
     pub new_name: String,
+    /// 新しい名前が何か（Undo の戻し先は `RestoreName`。#2366）。
+    pub intent: crate::domain::file_system::RenameIntent,
     pub fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
 }
@@ -1241,6 +1243,7 @@ impl FileJob for RenameJob {
         // 衝突した他人のファイルを改名してしまう。既定実装は `rename` を呼ぶだけで挙動は同じ。
         let outcome = w.rename_batch(
             &[(self.target.clone(), self.new_name.clone())],
+            self.intent,
             self.hwnd,
             None,
             None,
@@ -1279,6 +1282,8 @@ impl FileJob for RenameJob {
 /// 徹する（成否のみを完了通知へ載せる）。
 pub struct BatchRenameJob {
     pub plan: crate::application::batch_rename::RenamePlan,
+    /// 新しい名前が何か（Undo の戻し先は `RestoreName`。#2366）。
+    pub intent: crate::domain::file_system::RenameIntent,
     pub fs: Arc<dyn FileSystem>,
     /// 昇格確認（シェルの「管理者の権限が必要です」）の親窓（#2346）。
     pub hwnd: Option<isize>,
@@ -1295,6 +1300,7 @@ impl FileJob for BatchRenameJob {
         let outcome = crate::application::batch_rename::apply_plan(
             &self.fs,
             &self.plan,
+            self.intent,
             self.hwnd,
             Some(ctx.cancellation_token),
             Some(ctx.progress),
@@ -5095,6 +5101,7 @@ mod rename_job_tests {
         RenameJob {
             target: a.clone(),
             new_name: "b.txt".to_string(),
+            intent: crate::domain::file_system::RenameIntent::NewName,
             fs: fs.clone(),
             hwnd: None,
         }
@@ -5139,6 +5146,7 @@ mod rename_job_tests {
         RenameJob {
             target: PathBuf::from("C:\\d\\a.txt"),
             new_name: "b.txt".to_string(),
+            intent: crate::domain::file_system::RenameIntent::NewName,
             fs,
             hwnd: None,
         }

@@ -328,15 +328,7 @@ impl FileOperationController {
         // Undo 履歴の解決（#541, #560）。前向き/Undo/Redo のスタック移動に加え、copy/move は
         // `transfer_undo`（実際に作られた宛先）から可逆なら Copy/Move レコードを、不可逆なら
         // Opaque を記録し、全操作の厳密逆順を保つ。
-        // 失敗の種類も渡す——一括リネームの部分失敗の残りを破棄するかは、失敗が決定的か
-        // （名前の検証エラー）で決まる（#2358）。キャンセル・スキップ・ロックでは破棄しない。
-        UndoController::handle_completion_result(
-            state,
-            job_id,
-            op_type,
-            result.as_ref().map(|_| ()),
-            transfer_undo,
-        );
+        UndoController::handle_completion(state, job_id, op_type, result.is_ok(), transfer_undo);
 
         state.ui.processing_tasks_count = state.ui.processing_tasks_count.saturating_sub(1);
         let label = state.ui.pending_op_labels.remove(&job_id);

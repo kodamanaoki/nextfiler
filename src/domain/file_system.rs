@@ -2243,12 +2243,27 @@ pub struct RenameBatchOutcome {
     pub error: Option<AppError>,
 }
 
+/// [`WritableFileSystem::rename_batch`] の新しい名前が何かの意図（#2366）。
+///
+/// 名前の検証をどこまで厳しくするかを決める。異常名（末尾ピリオド / スペース、裸の予約名）は
+/// 「作らせない」が「実在するなら戻せる」でなければならず、同じ検証では両立しない。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenameIntent {
+    /// 利用者がこれから作る名前。作成時の検証で弾く。
+    NewName,
+    /// Undo で改名前に実在した名前へ戻す。実在した以上、名前の形では弾かない（#2366）。
+    RestoreName,
+}
+
 /// [`WritableFileSystem::rename_batch`] の既定実装の本体（#2346）。項目ごとに `rename` を呼ぶ
 /// 逐次実行で、各項目の前に `cancel` を見て、最初の失敗で停止する。
 ///
 /// 関数に出してあるのは、`rename_batch` を上書きする FS（テスト用モックを含む）が
 /// **上書きしない分の挙動をここへ委ねられる**ようにするため（既定の挙動を写して持つと、
 /// 既定実装を直したときに片方だけ取り残される）。
+///
+/// `intent` を受け取らないのは、異常名の規則（[`RenameIntent`]）がローカル FS 固有で、
+/// 既定の `rename` にはそれを緩める手段が無いため。
 pub fn rename_batch_sequentially<F: WritableFileSystem + ?Sized>(
     fs: &F,
     items: &[(PathBuf, String)],
@@ -2435,6 +2450,9 @@ pub trait WritableFileSystem: Send + Sync {
     /// 見て、**最初の失敗で停止**する（成功分は `renamed` に残る。自動ロールバックはしない）。
     /// 成功するたびに `progress` へ完了件数を送る。
     ///
+    /// `intent` は新しい名前の検証の厳しさ（[`RenameIntent`]）。既定実装は使わない（異常名の
+    /// 規則はローカル FS 固有）。
+    ///
     /// ローカル FS は 1 回のシェル操作にまとめて上書きする（#2346）。項目ごとに操作を分けると、
     /// 管理者の権限が要る場所では「名前を変更するには管理者の権限が必要です」の確認と UAC が
     /// 項目数だけ出る。まとめると確認は 1 回（「すべてに適用」つき）で済む。その代わり
@@ -2443,6 +2461,7 @@ pub trait WritableFileSystem: Send + Sync {
     fn rename_batch(
         &self,
         items: &[(PathBuf, String)],
+        _intent: RenameIntent,
         owner: Option<isize>,
         cancel: Option<&AtomicBool>,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,

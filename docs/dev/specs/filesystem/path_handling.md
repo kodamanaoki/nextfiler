@@ -440,6 +440,7 @@ OneDrive ポータルの `?id=` / `?viewid=` クエリパラメーターを正�
 - **削除**: ごみ箱はシェルの機能なので**原理的に送れない**。`DeleteMode::Trash` で来たら `AppError::UntrashableName` で返し、恒久削除へ黙って倒さない。UI はごみ箱送りの対象から外して残りを消し、外した分を `Shift+Delete` の案内ごとモーダルで知らせる（案内がトーストの単一行に入らない）。恒久削除は `std::fs`（リパースポイントは辿らない）。
 - **コピー / 移動 / 複製** (Issue #1720): 救済はしないが、**シェルへ渡す前に外す**。`transfer_items` は `has_shell_unaddressable_component` で src を分け、外した分と実行時に落ちた分（`SHCreateItemFromParsingName` / `CopyItem` / `MoveItem` の失敗）をまとめて `AppError::ItemsNotTransferred` で返す。1 件も積めないときは `PerformOperations()` を呼ばない（空で呼ぶと `E_UNEXPECTED` になり理由が伝わらない）。複製（`duplicate_item`）も同じ判定を入口に置く。**宛先も同じ判定を通す**——葉は `validate_new_file_name` が止めるが、`dotdir.\sub` のように祖先だけが異常名だとそこを通り抜け、隣の `dotdir\sub` へ着地して `Ok` を返す（#1719 で入れるようになったため到達可能）。失敗しても**転送済みの実績は返す**（`copy_items_partial` / `move_items_partial`）——捨てるとジョブが履歴に何も載せられず、直後の Undo が一つ前の無関係な操作を取り消す。
 - **検証**: `local_filesystem::validation` を「作成時」（`validate_new_file_name`）と「既存項目」（`validate_existing_path_component`）に分ける。実在する項目を名前の形で弾くと、一覧に見えているのに照会も操作もできない状態になる。
+- **Undo の戻しだけは異常名へ改名できる**（#2366）。異常名を直した改名を Undo すると、戻し先は改名前に実在した異常名になる。`rename_batch` は `RenameIntent::RestoreName` のとき構文だけを検証し、戻し先がシェルで指せない名前なら `rename_without_shell` で戻す（シェルへ積むと末尾ピリオドが落ちて隣の名前に化けうる）。前向きの改名（`NewName`）は従来どおり異常名を作らせない。
 
 `std::fs` も既定では通常名前空間を通る。`File::create(r"C:\dir\dot.")` は**成功する**が、できるのは `dot.` ではなく `dot`（実測）。`std::fs` へ渡す前に `exact_path()` を通すこと。
 
