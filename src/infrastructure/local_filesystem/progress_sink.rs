@@ -62,6 +62,27 @@ impl TransferCapture {
     }
 }
 
+/// `PostNewItem` の実宛先（#2344）。COM に触れない純粋関数。
+///
+/// 新しい項目（`psinewitem`）のパスが取れればそれ。取れないのに成功（`S_OK`）なら、シェルが
+/// **実際に付けた名前**（`psznewname`。衝突なら `名前 (2)`。実測）から組む——要求した名前の
+/// 実在から推定すると、確認の表示中に他のプロセスが作った同名を自分の生成物として履歴に載せ、
+/// Undo がそれを消す（PR#2371 レビュー P2）。どちらも無ければ空（＝生成物を特定できない）。
+fn new_item_dest(
+    folder: &std::path::Path,
+    item_path: OsString,
+    new_name: Option<&str>,
+    hr: u32,
+) -> PathBuf {
+    if !item_path.is_empty() {
+        return PathBuf::from(item_path);
+    }
+    match new_name {
+        Some(n) if hr == 0 && !n.is_empty() => folder.join(n),
+        _ => PathBuf::new(),
+    }
+}
+
 #[implement(IFileOperationProgressSink)]
 pub struct ProgressSink {
     cancellation_token: Option<*const AtomicBool>,
@@ -426,7 +447,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         &self,
         _dwflags: u32,
         psidestinationfolder: Ref<'_, IShellItem>,
-        _psznewname: &PCWSTR,
+        psznewname: &PCWSTR,
         _psztemplatename: &PCWSTR,
         _dwfileattributes: u32,
         hrnew: HRESULT,
@@ -434,7 +455,22 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     ) -> Result<()> {
         // 新規作成（#2344）: 1 操作 1 件なので照合キーは作成先のフォルダーで足りる。
         // 新しい名前（`psznewname`）は衝突で `名前 (2)` に変わる（実測）ので鍵にしない。
-        self.capture_event(psidestinationfolder.ok(), psinewitem.ok(), hrnew);
+        if let Some(cap) = &self.capture {
+            let folder = PathBuf::from(ProgressSink::get_item_path(psidestinationfolder.ok()));
+            if !folder.as_os_str().is_empty() {
+                // SAFETY: シェルが渡した null 終端文字列（null なら None）。
+                let new_name = (!psznewname.is_null())
+                    .then(|| unsafe { psznewname.to_string() }.ok())
+                    .flatten();
+                let dest = new_item_dest(
+                    &folder,
+                    ProgressSink::get_item_path(psinewitem.ok()),
+                    new_name.as_deref(),
+                    hrnew.0 as u32,
+                );
+                cap.record(folder, dest, hrnew.0 as u32);
+            }
+        }
         self.check_cancel()
     }
 
@@ -494,6 +530,30 @@ pub(crate) fn delete_post_is_done(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2344（PR#2371 レビュー P2）: 新しい項目のパスが取れなければ、シェルが実際に付けた名前
+    /// （衝突なら `名前 (2)`）から組む。要求した名前（`folder`）へは決して戻らない。
+    #[test]
+    fn new_item_dest_prefers_the_item_then_the_actual_name() {
+        let folder = std::path::Path::new(r"C:\p");
+        assert_eq!(
+            new_item_dest(folder, OsString::from(r"C:\p\folder (2)"), Some("x"), 0),
+            PathBuf::from(r"C:\p\folder (2)")
+        );
+        assert_eq!(
+            new_item_dest(folder, OsString::new(), Some("folder (2)"), 0),
+            PathBuf::from(r"C:\p\folder (2)")
+        );
+        // 成功でない（「昇格が必要」など）イベントの名前は生成物を表さない。
+        assert_eq!(
+            new_item_dest(folder, OsString::new(), Some("folder"), 0x8027_0002),
+            PathBuf::new()
+        );
+        assert_eq!(
+            new_item_dest(folder, OsString::new(), None, 0),
+            PathBuf::new()
+        );
+    }
 
     /// ［スキップ］（`COPYENGINE_S_USER_IGNORED`）と表示中（`COPYENGINE_S_PENDING`）は、実体が
     /// 残っている限り「消えた」と数えない。ごみ箱内の項目が返った／実体が無くなった成功は数える

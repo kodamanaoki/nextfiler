@@ -276,7 +276,6 @@ fn elevate_create_or(
     match create_with_shell(parent, name, kind, owner) {
         NewItemOutcome::Created(actual) => Ok(parent.join(actual)),
         NewItemOutcome::Cancelled => Err(AppError::OperationCancelled),
-        // `Unconfirmed` は `create_with_shell` の中で実在により解決済み。
         NewItemOutcome::Failed | NewItemOutcome::Unconfirmed => Err(err),
     }
 }
@@ -312,7 +311,8 @@ fn should_elevate_create(
 enum NewItemOutcome {
     /// 作れた。値はシェルが実際に付けた名前。
     Created(std::ffi::OsString),
-    /// シェルは成功を返したが、新しい項目を渡さなかった（[`create_with_shell`] が実在で決める）。
+    /// シェルは成功を返したが、生成物を特定できなかった。履歴に載せられないので、呼び出し側は
+    /// 元のエラーを返す（作れていても取り消しの対象にはならない）。
     Unconfirmed,
     Cancelled,
     Failed,
@@ -339,8 +339,10 @@ fn new_item_outcome(
             .and_then(|(_, new)| new.file_name())
             .map(|n| NewItemOutcome::Created(n.to_os_string()))
             .unwrap_or(NewItemOutcome::Failed),
-        // `S_OK` なのに新しい項目が読めなかった。作れている可能性が高いので、キャンセルに
-        // 畳まず呼び出し側に実在を確かめさせる（畳むと作った項目が履歴から落ちる）。
+        // `S_OK` なのに新しい項目も実際の名前も来なかった（sink の `new_item_dest` が空）。
+        // 作れたかもしれないが**生成物を特定できない**のでキャンセルには畳まない。要求した名前の
+        // 実在から推定もしない——確認の表示中に他のプロセスが作った同名を自分の生成物として
+        // 履歴に載せ、Undo がそれを消す（PR#2371 レビュー P2）。
         Some((_, PostItemVerdict::Skipped, 0)) => NewItemOutcome::Unconfirmed,
         // ［スキップ］は `COPYENGINE_S_USER_IGNORED`（成功コード）で、何も作られない（実測）。
         Some((_, PostItemVerdict::Skipped, _)) => NewItemOutcome::Cancelled,
@@ -413,13 +415,7 @@ fn create_with_shell(parent: &Path, name: &str, kind: NewItemKind, owner: isize)
             .as_ref()
             .err()
             .is_some_and(|e| win32_error_codes::is_cancelled(e.code().0 as u32));
-        match new_item_outcome(perform_cancelled, &verdicts.borrow(), &captured.borrow()) {
-            NewItemOutcome::Unconfirmed => match parent.join(name).try_exists() {
-                Ok(true) => NewItemOutcome::Created(name.into()),
-                _ => NewItemOutcome::Failed,
-            },
-            outcome => outcome,
-        }
+        new_item_outcome(perform_cancelled, &verdicts.borrow(), &captured.borrow())
     }
 }
 
@@ -1821,8 +1817,8 @@ mod tests {
         assert_eq!(new_item_outcome(false, &[], &[]), NewItemOutcome::Failed);
     }
 
-    /// #2344: `S_OK` なのに新しい項目が来なかったときは、キャンセルに畳まず実在の確認へ回す
-    /// （［スキップ］の `COPYENGINE_S_USER_IGNORED` とは分ける）。
+    /// #2344: `S_OK` なのに生成物を特定できなかったときは、キャンセルにも作成にも畳まない
+    /// （［スキップ］の `COPYENGINE_S_USER_IGNORED` とは分ける。呼び出し側は元のエラーを返す）。
     #[test]
     fn new_item_outcome_s_ok_without_item_is_unconfirmed() {
         let v = [verdict(REQUIRES_ELEVATION, false), verdict(0, false)];
@@ -1830,6 +1826,19 @@ mod tests {
             new_item_outcome(false, &v, &[]),
             NewItemOutcome::Unconfirmed
         );
+    }
+
+    /// #2344（PR#2371 レビュー P2）: シェルの作り直しは**シェルが実際に付けた名前**を返す。
+    /// 書ける場所で既存名へ `NewItem` すると、シェルは確認を出さずに `dup (2)` を作る（実測 N6）。
+    /// 要求した `dup`（既存の他人の項目）を返すと、Undo がそれを消す。
+    #[test]
+    fn create_with_shell_returns_the_name_the_shell_gave() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("dup")).unwrap();
+        let outcome = create_with_shell(tmp.path(), "dup", NewItemKind::Dir, 0);
+        assert_eq!(outcome, NewItemOutcome::Created("dup (2)".into()));
+        assert!(tmp.path().join("dup (2)").is_dir());
     }
 
     /// #2344: 既存のファイルを開かない。`File::create` だと中身を切り詰め、保護された場所では
