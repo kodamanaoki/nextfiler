@@ -348,7 +348,7 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 
 上記の割当は既定値で、`config.toml` の `[keybindings]` セクションで上書きできます。書式は
 `"chord" = "コマンド名"`（例 `"F3" = "rename"`）。設定ダイアログの「一般 › キーバインド」から
-編集でき（[§ GUI エディタ](#gui-エディタ1409)）、`[keybindings]` の実効値は起動時と設定ダイアログの OK で
+編集でき（[§ GUI エディター](#gui-エディター1409)）、`[keybindings]` の実効値は起動時と設定ダイアログの OK で
 再起動なしに差し替わります（ファイルは監視しないので、手で書き換えた分は次の OK か再起動で反映）。
 
 - **chord の書式**: 修飾子は `Ctrl+` / `Alt+` / `Shift+`（大小無視・順不同）。キー名は
@@ -442,7 +442,7 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 - 実装: 束縛は `binding.rs` の `Binding::then` / `is_prefix` / `sequence_command`、マージは
   `binding/merge.rs`、保留状態は `windows/window_state/key_prefix_controller.rs`。
 
-### GUI エディタ（#1409）
+### GUI エディター（#1409）
 
 設定ダイアログの「一般 › キーバインド」（`panel_keybindings.rs`）が `[keybindings]` の編集 UI で、
 「追加...」は `keybinding_edit_dialog.rs`（押したキーの取り込み・「効く場所」コンボ）です。

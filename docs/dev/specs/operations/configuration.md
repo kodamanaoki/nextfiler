@@ -2903,7 +2903,7 @@ modified = 1789999999      # 計算時点のフォルダー自身の更新日時
 
 ### 3.1 全体構成
 
-左ペインのツリーは 33 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
+左ペインのツリーは 34 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
 **1 箇所**にあり、ツリー構造・パネル生成・パネル index はすべてここから導出される（#791）。
 ツリーノードの選択（`TVN_SELCHANGEDW`）で対応するパネルへ切り替わる。
 
@@ -2928,19 +2928,20 @@ modified = 1789999999      # 計算時点のフォルダー自身の更新日時
   ├── ビューアー (idx=17)
   ├── 差分ツール (idx=18)
   ├── ユーザーコマンド (idx=19)
-  ├── 自動更新 (idx=20)
-  ├── アイコン (idx=21)
-  ├── インクリメンタルサーチ (idx=22)
-  └── 検索 (idx=23)
-外観 (idx=24)
-  ├── テーマ (idx=25)
-  └── フォント (idx=26)
-登録フォルダー (idx=27)
-クラウド (idx=28)
-  ├── 全般 (idx=29)
-  ├── Google Drive (idx=30)
-  └── Box (idx=31)
-書き出しと読み込み (idx=32)
+  ├── キーバインド (idx=20)
+  ├── 自動更新 (idx=21)
+  ├── アイコン (idx=22)
+  ├── インクリメンタルサーチ (idx=23)
+  └── 検索 (idx=24)
+外観 (idx=25)
+  ├── テーマ (idx=26)
+  └── フォント (idx=27)
+登録フォルダー (idx=28)
+クラウド (idx=29)
+  ├── 全般 (idx=30)
+  ├── Google Drive (idx=31)
+  └── Box (idx=32)
+書き出しと読み込み (idx=33)
 ```
 
 > インデックスはツリーノードの `lParam`（＝パネル ID）で、`CATEGORIES` の並び順に一致する。
@@ -3022,7 +3023,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | ビューアー (17) | `panel_viewer.rs` | 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`）+ フォールバックのコマンドエディット + 「参照…」ボタン | `viewer.rules` / `viewer.command` |
 | 差分ツール (18) | `panel_diff.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + ヒントラベル + WinMerge の検出結果ラベル（ダイアログ生成時に 1 回検出） | `diff.command`（空欄は `[diff]` ごと書かない） |
 | ユーザーコマンド (19) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン + 確認回数エディット（`ES_NUMBER`） | `user_commands` / `user_command.confirm_threshold` |
-| キーバインド (20) | `panel_keybindings.rs` | 絞り込みエディット + ListView（コマンド / キー / 既定）+ 選んだコマンドのキーのリストボックス + 「追加...」「削除」「既定に戻す」ボタン + 「すべて既定に戻す」ボタン + 説明ラベル（「追加...」は `keybinding_edit_dialog.rs`。編集は純粋モデル `KeymapDraft`、[keyboard.md § GUI エディタ](keyboard.md#gui-エディタ1409)） | `keybindings`（無変更なら書かない） |
+| キーバインド (20) | `panel_keybindings.rs` | 絞り込みエディット + ListView（コマンド / キー / 既定）+ 選んだコマンドのキーのリストボックス + 「追加...」「削除」「既定に戻す」ボタン + 「すべて既定に戻す」ボタン + 説明ラベル（「追加...」は `keybinding_edit_dialog.rs`。編集は純粋モデル `KeymapDraft`、[keyboard.md § GUI エディター](keyboard.md#gui-エディター1409)） | `keybindings`（無変更なら書かない） |
 | 自動更新 (21) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ チェックボックス（フォルダーがなくなったらタブを閉じる, `BS_MULTILINE`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
 | アイコン (22) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
 | インクリメンタルサーチ (23) | `panel_migemo.rs` | 一致方式チェックボックス（ファイル名の途中にも一致させる）+ 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `incremental_search.match_mode` / `migemo.enabled` / `migemo.dict_path` |
