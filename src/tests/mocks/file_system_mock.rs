@@ -14,6 +14,17 @@ use std::sync::{Arc, Mutex};
 /// [`MockFileSystem::rename_batch_script`] の中身: `(改名できた添字, エラー文言)`。
 pub type RenameBatchScript = (Vec<usize>, String);
 
+/// [`MockFileSystem::script_get_item`] の 1 回分（#2362）。
+#[derive(Debug, Clone)]
+pub enum GetItemStep {
+    /// 在る。作成日時をこの値にした項目を返す。
+    Created(std::time::SystemTime),
+    /// 確かに無い（`PathNotFound`）。
+    NotFound,
+    /// 照会自体が失敗する（判定不能）。
+    Fail(String),
+}
+
 pub struct MockFileSystem {
     pub existing_paths: Vec<PathBuf>,
     pub calls: Arc<Mutex<Vec<CallLog>>>,
@@ -52,6 +63,14 @@ pub struct MockFileSystem {
     /// 既存 22 か所の `set_error` 呼び出しの意味が変わるため（多くは書き込み側を失敗させる
     /// 意図で、出所の `get_item` は成功する前提で書かれている）。
     pub get_item_errors: Arc<Mutex<HashMap<PathBuf, String>>>,
+    /// `delete_items_permanently(path)` だけを失敗させるパス（#2362）。
+    ///
+    /// [`errors`](Self::errors) は同じパスの改名にも効くので、「改名はできるが恒久削除は
+    /// できない」（作成はできるが削除できない ACL の下で作ったリンク）を表せない。
+    pub permanent_delete_errors: Arc<Mutex<HashMap<PathBuf, String>>>,
+    /// `get_item(path)` が呼ばれるたびに先頭から 1 つずつ返す結果（#2362）。尽きたら通常の
+    /// 振る舞いへ戻る。同じパスの項目が途中で入れ替わる・消える・照会できなくなる、を演じる。
+    pub get_item_script: Arc<Mutex<HashMap<PathBuf, std::collections::VecDeque<GetItemStep>>>>,
     /// `list_directory` が**中断トークンを渡されたか**（呼び出しごとに 1 要素、#1984）。
     ///
     /// 渡されたかだけを記録して、モック側では見ない。「トークンを FS まで届けているか」は
@@ -374,6 +393,8 @@ impl MockFileSystem {
             rename_owners: Arc::new(Mutex::new(Vec::new())),
             rename_batch_script: Arc::new(Mutex::new(None)),
             get_item_errors: Arc::new(Mutex::new(HashMap::new())),
+            permanent_delete_errors: Arc::new(Mutex::new(HashMap::new())),
+            get_item_script: Arc::new(Mutex::new(HashMap::new())),
             list_cancel_supplied: Arc::new(Mutex::new(Vec::new())),
             open_read_bounded_cancel_supplied: Arc::new(Mutex::new(Vec::new())),
             read_data: Arc::new(Mutex::new(HashMap::new())),
@@ -645,6 +666,24 @@ impl MockFileSystem {
         self.get_item_errors.lock().unwrap().insert(path, error);
     }
 
+    /// `delete_items_permanently(path)` だけを失敗させる（#2362）。理由は
+    /// [`permanent_delete_errors`](Self::permanent_delete_errors) を参照。
+    /// `get_item(path)` の結果を呼び出し順に仕込む（#2362）。理由は
+    /// [`get_item_script`](Self::get_item_script) を参照。
+    pub fn script_get_item(&self, path: PathBuf, steps: Vec<GetItemStep>) {
+        self.get_item_script
+            .lock()
+            .unwrap()
+            .insert(path, steps.into());
+    }
+
+    pub fn set_permanent_delete_error(&self, path: PathBuf, error: String) {
+        self.permanent_delete_errors
+            .lock()
+            .unwrap()
+            .insert(path, error);
+    }
+
     /// Pre-populate a file's byte content so that `open_read()` can serve it.
     pub fn set_read_data(&self, path: PathBuf, data: Vec<u8>) {
         self.read_data.lock().unwrap().insert(path, data);
@@ -783,6 +822,21 @@ impl FileSystem for MockFileSystem {
             return Err(AppError::Unknown(err.clone().into()));
         }
 
+        let step = self
+            .get_item_script
+            .lock()
+            .unwrap()
+            .get_mut(path)
+            .and_then(|q| q.pop_front());
+        let created = match step {
+            Some(GetItemStep::NotFound) => {
+                return Err(AppError::PathNotFound(path.display().to_string()));
+            }
+            Some(GetItemStep::Fail(err)) => return Err(AppError::Unknown(err.into())),
+            Some(GetItemStep::Created(t)) => Some(t),
+            None => None,
+        };
+
         let is_dir = self.dir_paths.lock().unwrap().contains(&path.to_path_buf());
 
         // Report the actual size of pre-populated read_data if present.
@@ -806,7 +860,7 @@ impl FileSystem for MockFileSystem {
             .or_else(|| path.file_name().map(|s| s.to_string_lossy().to_string()))
             .unwrap_or_else(|| "mock".to_string());
 
-        Ok(FileItem::new(
+        let mut item = FileItem::new(
             name,
             path.to_path_buf(),
             if is_dir {
@@ -817,7 +871,11 @@ impl FileSystem for MockFileSystem {
             size,
             self.item_last_modified,
             self.item_attributes,
-        ))
+        );
+        if created.is_some() {
+            item.created = created;
+        }
+        Ok(item)
     }
 
     fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
@@ -1473,15 +1531,17 @@ impl WritableFileSystem for MockFileSystem {
         }
 
         let errors = self.errors.lock().unwrap();
+        let permanent_errors = self.permanent_delete_errors.lock().unwrap();
         let mut deleted: Vec<PathBuf> = Vec::new();
         let mut result = Ok(());
         for path in paths {
-            if let Some(err) = errors.get(path) {
+            if let Some(err) = errors.get(path).or_else(|| permanent_errors.get(path)) {
                 result = Err(AppError::Unknown(err.clone().into()));
                 break;
             }
             deleted.push(path.clone());
         }
+        drop(permanent_errors);
         drop(errors);
         (
             DeleteOutcome::without_material(paths, deleted, false, &result),
