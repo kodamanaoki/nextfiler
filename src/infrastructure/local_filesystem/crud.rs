@@ -134,8 +134,9 @@ pub fn remove_zone_identifier(path: &Path) -> Result<bool, AppError> {
 /// `OperationRecord::Create` の自前履歴なので影響しない。中間ディレクトリはもともと下の
 /// `create_dir_all` ＝ `std::fs` が作っており、葉だけシェルという食い違いもここで消える。
 /// 空ファイルを作る [`create_file`] も同じく `std::fs` なので、作成系は 1 つの系統に揃う。
-/// COM を要求しなくなる副次的な差もある（旧実装は `CoCreateInstance` を通るため、COM を
-/// 初期化していないスレッドから呼ぶと `CO_E_NOTINITIALIZED` になっていた）。
+/// 通常の作成では COM を要求しない（旧実装は `CoCreateInstance` を通るため、COM を初期化して
+/// いないスレッドから呼ぶと `CO_E_NOTINITIALIZED` になっていた）。下の #2344 の作り直しだけは
+/// COM を使い、初期化されていなければ作り直さずに元のアクセス拒否を返す。
 ///
 /// # 既存名との衝突は「エラー」になる（旧実装からの変更。#1705）
 ///
@@ -152,7 +153,8 @@ pub fn remove_zone_identifier(path: &Path) -> Result<bool, AppError> {
 /// できない。そこで**アクセス拒否のときに限り**、条件（[`should_elevate_create`]）が揃えば
 /// `NewItem` で作り直してシェルに昇格させる（[`elevate_create_or`]）。上の長パスの欠陥を避ける
 /// ため、`MAX_PATH` 以上のパスはこの経路へ回さない。中間ディレクトリ（`create_dir_all`）は
-/// 昇格させない——葉だけを作り直す。
+/// 昇格させない——葉だけをシェルで作り直す（上の「葉だけシェル」の食い違いは、長パスでは
+/// この経路へ来ないので再び起きない）。
 ///
 /// # リネーム・削除・転送まで非シェル経路へ落とす話ではない
 ///
@@ -274,7 +276,8 @@ fn elevate_create_or(
     match create_with_shell(parent, name, kind, owner) {
         NewItemOutcome::Created(actual) => Ok(parent.join(actual)),
         NewItemOutcome::Cancelled => Err(AppError::OperationCancelled),
-        NewItemOutcome::Failed => Err(err),
+        // `Unconfirmed` は `create_with_shell` の中で実在により解決済み。
+        NewItemOutcome::Failed | NewItemOutcome::Unconfirmed => Err(err),
     }
 }
 
@@ -309,6 +312,8 @@ fn should_elevate_create(
 enum NewItemOutcome {
     /// 作れた。値はシェルが実際に付けた名前。
     Created(std::ffi::OsString),
+    /// シェルは成功を返したが、新しい項目を渡さなかった（[`create_with_shell`] が実在で決める）。
+    Unconfirmed,
     Cancelled,
     Failed,
 }
@@ -334,6 +339,9 @@ fn new_item_outcome(
             .and_then(|(_, new)| new.file_name())
             .map(|n| NewItemOutcome::Created(n.to_os_string()))
             .unwrap_or(NewItemOutcome::Failed),
+        // `S_OK` なのに新しい項目が読めなかった。作れている可能性が高いので、キャンセルに
+        // 畳まず呼び出し側に実在を確かめさせる（畳むと作った項目が履歴から落ちる）。
+        Some((_, PostItemVerdict::Skipped, 0)) => NewItemOutcome::Unconfirmed,
         // ［スキップ］は `COPYENGINE_S_USER_IGNORED`（成功コード）で、何も作られない（実測）。
         Some((_, PostItemVerdict::Skipped, _)) => NewItemOutcome::Cancelled,
         Some((_, PostItemVerdict::Failed, hr)) if win32_error_codes::is_cancelled(*hr) => {
@@ -405,7 +413,13 @@ fn create_with_shell(parent: &Path, name: &str, kind: NewItemKind, owner: isize)
             .as_ref()
             .err()
             .is_some_and(|e| win32_error_codes::is_cancelled(e.code().0 as u32));
-        new_item_outcome(perform_cancelled, &verdicts.borrow(), &captured.borrow())
+        match new_item_outcome(perform_cancelled, &verdicts.borrow(), &captured.borrow()) {
+            NewItemOutcome::Unconfirmed => match parent.join(name).try_exists() {
+                Ok(true) => NewItemOutcome::Created(name.into()),
+                _ => NewItemOutcome::Failed,
+            },
+            outcome => outcome,
+        }
     }
 }
 
@@ -1805,6 +1819,17 @@ mod tests {
         let v = [verdict(REQUIRES_ELEVATION, false)];
         assert_eq!(new_item_outcome(false, &v, &[]), NewItemOutcome::Failed);
         assert_eq!(new_item_outcome(false, &[], &[]), NewItemOutcome::Failed);
+    }
+
+    /// #2344: `S_OK` なのに新しい項目が来なかったときは、キャンセルに畳まず実在の確認へ回す
+    /// （［スキップ］の `COPYENGINE_S_USER_IGNORED` とは分ける）。
+    #[test]
+    fn new_item_outcome_s_ok_without_item_is_unconfirmed() {
+        let v = [verdict(REQUIRES_ELEVATION, false), verdict(0, false)];
+        assert_eq!(
+            new_item_outcome(false, &v, &[]),
+            NewItemOutcome::Unconfirmed
+        );
     }
 
     /// #2344: 既存のファイルを開かない。`File::create` だと中身を切り詰め、保護された場所では

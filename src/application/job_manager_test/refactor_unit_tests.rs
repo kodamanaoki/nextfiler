@@ -125,7 +125,7 @@ fn test_create_dir_job_calls_fs() {
 fn create_file_job_passes_owner() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let job = CreateFileJob {
-        parent_path: PathBuf::from("C:\test"),
+        parent_path: PathBuf::from("C:\\test"),
         base_name: "New File".to_string(),
         fs: fs.clone(),
         hwnd: Some(0x1234),

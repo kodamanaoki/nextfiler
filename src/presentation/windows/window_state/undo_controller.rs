@@ -962,7 +962,9 @@ fn subset(
 /// `New File` ではなく `New File (2)` になる。古い `created` のままだと次の Undo が**ユーザーの
 /// ファイルの方**をごみ箱へ送ってしまう。
 ///
-/// それ以外（Dir / テンプレート / Duplicate / copy / move …）は宛先が変わらない、あるいは
+/// 新規フォルダー（Dir）は前向きと同じ [`build_create_dir_record`] で確定する（#2344）。
+///
+/// それ以外（テンプレート / Duplicate / copy / move …）は宛先が変わらない、あるいは
 /// そもそも実績を載せないため、そのまま返す。WindowState を介さない純粋ロジック。
 fn rebuild_redo_record(
     record: OperationRecord,
@@ -1025,6 +1027,12 @@ fn rebuild_redo_record(
         // 名前のファイルを作っていると、やり直しで生まれるのは `b (2).txt` で、古い `new_path`
         // のままだと次の Undo が**利用者のファイルの方**を改名する（Create と同じ理由）。
         record @ OperationRecord::Rename { .. } => build_rename_record(record, undo_info.as_ref()),
+        // 新規フォルダーのやり直しも、管理者の権限が要る場所ではシェルの作り直しで `名前 (2)` に
+        // なりうる（#2344。前向きと同じ確定を通す）。
+        record @ OperationRecord::Create {
+            kind: CreateKind::Dir { .. },
+            ..
+        } => build_create_dir_record(record, undo_info.as_ref()),
         OperationRecord::BatchRename { fs, mut undo } => {
             if let Some(info) = &undo_info {
                 // やり直しは `old_path -> new_name`（`to_redo_plan`）なので実績の旧パスは `old_path`。
@@ -3095,6 +3103,18 @@ mod tests {
         assert!(s.apply_completion(id, true, Some(info), Vec::new()));
         assert_eq!(
             created_of(&s.undo_stack.last().expect("積まれる").record),
+            (PathBuf::from("C:\\d\\folder (2)"), "folder (2)".to_string())
+        );
+    }
+
+    /// #2344: やり直し（Redo）で作り直した新規フォルダーも実パスで積み直す。前向きだけ直すと、
+    /// やり直しで `folder (2)` になったとき次の Undo が他人の `folder` を消す。
+    #[test]
+    fn redo_create_dir_completion_records_actual_created_path() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let info = rename_info("C:\\d", "C:\\d\\folder (2)");
+        assert_eq!(
+            created_of(&rebuild_redo_record(create_dir_rec(fs), Some(info))),
             (PathBuf::from("C:\\d\\folder (2)"), "folder (2)".to_string())
         );
     }
