@@ -557,6 +557,16 @@ fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
                 "access denied".to_string(),
             );
         }
+        // 残ったリンクは作成直後の控えと照合してから載せる（照合は
+        // `a_surviving_link_is_matched_against_what_was_created`）。ここでは同じリンクが残った形。
+        {
+            use crate::tests::mocks::GetItemStep::Created;
+            let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2);
+            fs.script_get_item(
+                PathBuf::from("C:\\dst\\a.txt"),
+                vec![Created(at), Created(at), Created(at)],
+            );
+        }
         let items = sources(&fs, &[("C:\\src\\a.txt", "a.txt")]);
 
         let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
@@ -612,8 +622,10 @@ fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
 /// - 別の項目に入れ替わっていた（削除の `Err` でも実は消えていて、他のプロセスが同じ名前で
 ///   作った）→ 載せない。載せると Undo が他人の項目をごみ箱へ送る。
 /// - 確かに無い → 載せない。
-/// - 照会が失敗した（SMB の途絶など）・控えが取れなかった → 判定不能として**載せる**。不在は
-///   示されていないので、照会の失敗だけを理由に実績を捨てない。
+/// - 照会が失敗した（SMB の途絶など）・控えが取れなかった → 同一性を示せないので**載せない**
+///   （PR#2364 再レビュー）。Undo は記録したパスを再照合しないので、判定不能を載せると
+///   控えなし × 同名の別項目への入れ替わりで他人の項目を消す。保持して Undo 時に再照合する形は #2369。
+/// - 控えなし × 別項目への入れ替わり（再レビューの名指し）も載せない。
 #[test]
 fn a_surviving_link_is_matched_against_what_was_created() {
     use crate::tests::mocks::GetItemStep::{Created, Fail, NotFound};
@@ -639,12 +651,19 @@ fn a_surviving_link_is_matched_against_what_was_created() {
         (
             "照会が失敗",
             vec![Created(at(1)), Created(at(2)), Fail("network".into())],
-            true,
+            false,
         ),
         (
-            "控えが無い",
+            "控えが無い × 別項目に入れ替わった",
             vec![Created(at(1)), Fail("network".into()), Created(at(3))],
-            true,
+            false,
+        ),
+        (
+            // 2 回目以降は仕込みが尽きて既定の項目（作成・更新日時とも無し）になる。日時の
+            // 無い項目どうしは一致して見えても同一性の根拠にならない。
+            "控えにも今の項目にも日時が無い",
+            vec![Created(at(1))],
+            false,
         ),
     ];
     for (label, steps, recorded) in cases {
