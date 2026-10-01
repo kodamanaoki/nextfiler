@@ -177,7 +177,7 @@ fn applies_in(id: usize, tree: bool) -> bool {
 /// コマンド id の表示名。ユーザー定義コマンドの名指し帯（#1344）はエイリアスをそのまま出す。
 fn command_label(id: usize) -> Option<String> {
     if let Some(alias) = binding::user_command_alias(id) {
-        return Some(alias.to_string());
+        return Some(alias);
     }
     command_registry::by_id(id).map(|c| crate::infrastructure::i18n::tr(c.name_key))
 }

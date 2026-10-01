@@ -22,7 +22,7 @@ impl GlobalKeyHandler {
 
 /// `Shift+Q` がインクリメンタルサーチの起動キーに重なっているか（#1380）。
 ///
-/// グローバル [`binding::isearch_keys`] はテストから差し替えられない（`OnceLock`）ため、
+/// グローバル [`binding::isearch_keys`] はプロセスで 1 つの値で、テストから差し替えると並行する他のテストへ漏れるため、
 /// 実効起動修飾 `keys` を引数に取る純関数版で切り出してある。
 fn shift_q_overlaps_isearch_with(
     shift_pressed: bool,

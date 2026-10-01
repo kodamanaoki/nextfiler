@@ -594,7 +594,7 @@ mod tests {
 
     /// インクリメンタルサーチの横取りが実効起動修飾（#1380）に追随すること。
     ///
-    /// グローバル [`super::binding::isearch_keys`] はテストから差し替えられない（`OnceLock`）
+    /// グローバル [`super::binding::isearch_keys`] はプロセスで 1 つの値で、テストから差し替えると並行する他のテストへ漏れる
     /// ため、実効値を明示的に渡せる [`should_handle_in_list_view_with`] を直接叩く。
     #[test]
     fn isearch_intercept_follows_keys() {

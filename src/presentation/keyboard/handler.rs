@@ -158,7 +158,7 @@ impl KeyboardHandler {
             use crate::presentation::itemviews::item_list_view::{
                 is_drag_in_progress, is_rubber_band_in_progress,
             };
-            let outcome = pending_outcome(binding::effective(), pending, ctx.chord());
+            let outcome = pending_outcome(&binding::effective(), pending, ctx.chord());
             let esc_aborts_pointer = outcome == PendingOutcome::Cancel
                 && (is_drag_in_progress() || is_rubber_band_in_progress());
             if !esc_aborts_pointer {
