@@ -2511,6 +2511,65 @@ mod tests {
         }
     }
 
+    /// 並べ替えのコマンド（#1480）は既定キーを持たず、`[keybindings]` から名前で割り当てる。
+    /// 利用者向け文書（keyboard.md）の例 `"Ctrl+Shift+Down" = "sort-next-role"` が、完全一致
+    /// レーンで横取りされてそのコマンドへ解決され、既定の `Ctrl+↓`（タブ一覧）を巻き込まない
+    /// ことまで固定する。
+    #[test]
+    fn sort_commands_are_bindable_by_name() {
+        use crate::domain::config::{AppConfig, KeybindingEntry};
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN;
+
+        for (name, id) in [
+            ("sort-by-name", menu::IDM_VIEW_SORT_NAME),
+            ("sort-by-size", menu::IDM_VIEW_SORT_SIZE),
+            ("sort-by-modified", menu::IDM_VIEW_SORT_MODIFIED),
+            ("sort-by-created", menu::IDM_VIEW_SORT_CREATED),
+            ("sort-by-type", menu::IDM_VIEW_SORT_TYPE),
+            ("sort-ascending", menu::IDM_VIEW_SORT_ASCENDING),
+            ("sort-descending", menu::IDM_VIEW_SORT_DESCENDING),
+            ("sort-next-role", menu::IDM_VIEW_SORT_NEXT_ROLE),
+            ("sort-prev-role", menu::IDM_VIEW_SORT_PREV_ROLE),
+            ("sort-menu", menu::IDM_VIEW_SORT_MENU),
+        ] {
+            assert_eq!(
+                command_for_name(name).map(|c| c.id),
+                Some(id),
+                "'{name}' が引けない"
+            );
+            assert!(
+                BINDINGS.iter().all(|b| b.command != id),
+                "'{name}' に既定キーを配らない（#1379 原則 1）"
+            );
+        }
+
+        let config = AppConfig {
+            keybindings: Some(
+                [(
+                    "Ctrl+Shift+Down".to_string(),
+                    KeybindingEntry::Command("sort-next-role".to_string()),
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            ..Default::default()
+        };
+        let table = merge::build_effective(&config).table;
+        for scope in [Scope::List, Scope::Tree] {
+            let chord = Chord::ctrl_shift(VK_DOWN.0);
+            assert!(intercept_exact_in_view_of(&table, chord, scope));
+            assert_eq!(
+                command_for_in(&table, chord, scope),
+                Some(menu::IDM_VIEW_SORT_NEXT_ROLE)
+            );
+            assert_eq!(
+                command_for_in(&table, Chord::ctrl(VK_DOWN.0), scope),
+                Some(menu::IDM_TAB_LIST),
+                "既定の Ctrl+↓ は残る"
+            );
+        }
+    }
+
     /// 区切り文字だけの違いは互換表に載せない（[`command_registry::by_name`] が吸収する）。
     ///
     /// 現行のエイリアスと同じ綴りの旧名も同じく要らない（#1528 で `by_name` がエイリアスも
