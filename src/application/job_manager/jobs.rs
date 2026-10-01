@@ -865,8 +865,14 @@ enum LinkPlacement {
 ///    消せなければ作ったリンクを消し、退避を元の名前へ戻してエラーを返す（中身のある
 ///    フォルダーは木を消さずに残る）。
 ///
-/// 戻し（2・3 の巻き戻し）が失敗した場合はログに残してエラーを返す。既存は一時名で残るので
-/// 失われはしない。
+/// 戻し（2・3 の巻き戻し）が失敗した場合は、元の失敗を [`AppError::LinkReplaceKeptAside`] で
+/// 包んで返す（#2359）。既存は一時名で残るので失われはしないが、元の失敗（例「アクセスが
+/// 拒否されました」）だけを返すと、利用者は自分のファイルが一時名に変わったことを知る手段が
+/// 無い。戻し先が埋まるのは現実に起きる——ジャンクションの器を消せずに残したとき（実測。
+/// `local_filesystem::link::create_junction`）や、巻き戻しの間に他のプロセスが同じ名前を
+/// 作ったとき。戻しは上書きしない改名（`MoveFileExW`）なので、埋まっていれば
+/// `AlreadyExists` で失敗する（シェル経由だった頃は `FOF_RENAMEONCOLLISION` で黙って
+/// `名前 (2)` になっていた）。
 ///
 /// # 退避と戻しは昇格させない（#2347）
 ///
@@ -896,22 +902,29 @@ fn replace_existing_with_link(
     });
     w.rename_without_elevation(existing, &backup_name)?;
     let backup = crate::domain::fs_boundary_path::join_child(dest_dir, &backup_name);
-    let restore = |why: &str| {
-        if let Err(e) = w.rename_without_elevation(&backup, dest_name) {
-            log::error!(
-                "リンク作成の置き換えを巻き戻せない（{why}）: {} を {} へ戻せず: {e}",
-                backup.display(),
-                dest_name
-            );
+    // 退避を元の名前へ戻し、利用者へ返すエラーを決める。戻せなければ、既存がどの名前で
+    // 残っているかを `cause` に添える。
+    let restore = |why: &str, cause: AppError| -> AppError {
+        match w.rename_without_elevation(&backup, dest_name) {
+            Ok(()) => cause,
+            Err(e) => {
+                log::error!(
+                    "リンク作成の置き換えを巻き戻せない（{why}）: {} を {} へ戻せず: {e}（元の失敗: {cause}）",
+                    backup.display(),
+                    dest_name
+                );
+                AppError::LinkReplaceKeptAside {
+                    name: dest_name.to_string(),
+                    kept_as: backup_name.clone(),
+                    cause: std::sync::Arc::new(cause),
+                }
+            }
         }
     };
 
     let link = match w.create_link(dest_dir, dest_name, target, kind) {
         Ok(link) => link,
-        Err(e) => {
-            restore("リンクの作成に失敗");
-            return Err(e);
-        }
+        Err(e) => return Err(restore("リンクの作成に失敗", e)),
     };
 
     let removed = if existing_is_plain_dir {
@@ -935,8 +948,7 @@ fn replace_existing_with_link(
                 link.display()
             );
         }
-        restore("既存を消せなかった");
-        return Err(e);
+        return Err(restore("既存を消せなかった", e));
     }
     Ok(link)
 }

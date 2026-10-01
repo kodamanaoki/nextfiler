@@ -94,8 +94,8 @@ fn is_unc(target: &Path) -> bool {
 ///
 /// 器を消すのも失敗しうる（器に DELETE を与えない継承 ACE・他プロセスが器のハンドルを掴んで
 /// いる等）。そのときは空フォルダーが `link_path` に残り、呼び出し側が「上書き」の巻き戻しで
-/// 既存を戻す先を塞ぐ（#2359。戻しはシェルが黙って `名前 (2)` にする——呼び出し側はそれを
-/// 実宛先で検出する）。返すのは元の失敗のままで、残したことはログに出す。
+/// 既存を戻す先を塞ぐ（#2359。呼び出し側は戻せなかったことを `LinkReplaceKeptAside` で
+/// 知らせる）。返すのは元の失敗のままで、残したことはログに出す。
 fn create_junction(link_path: &Path, target: &Path) -> Result<(), AppError> {
     if is_unc(target) {
         return Err(AppError::Io(std::io::Error::new(
