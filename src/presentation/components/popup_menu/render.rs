@@ -22,7 +22,7 @@
 
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE,
+    BeginPaint, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
     DT_VCENTER, DeleteObject, EndPaint, FillRect, HDC, IntersectClipRect, PAINTSTRUCT,
     SelectObject,
 };
@@ -217,10 +217,24 @@ unsafe fn draw_item_content(
             bottom: rect.bottom,
         };
         let old = SelectObject(hdc, state.font.into());
+        // ショートカット表記（`\t` 以降）は右端へ揃え、文言はその手前で省略する（#2372）。
+        let (name, keys) = super::layout::split_shortcut(&item.label);
+        let mut name_rect = text_rect;
+        if let Some(keys) = keys {
+            let keys_width = super::window::text_width(hdc, keys);
+            theme.draw(
+                hdc,
+                keys,
+                text_rect,
+                color,
+                super::LABEL_TEXT_FLAGS | DT_RIGHT.0,
+            );
+            name_rect.right = (text_rect.right - keys_width - m.shortcut_gap).max(text_rect.left);
+        }
         theme.draw(
             hdc,
-            &item.label,
-            text_rect,
+            name,
+            name_rect,
             color,
             super::LABEL_TEXT_FLAGS | DT_END_ELLIPSIS.0,
         );

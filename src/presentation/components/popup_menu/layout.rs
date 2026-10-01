@@ -37,6 +37,8 @@ pub(crate) struct Metrics {
     pub text_right_pad: i32,
     /// サブメニュー矢印が取る幅。持たない項目では 0 として扱う。
     pub submenu_arrow: i32,
+    /// 文言とショートカット表記（`\t` 以降、[`split_shortcut`]）の最小の間隔。
+    pub shortcut_gap: i32,
     /// ウィンドウの最小幅。項目が短くても細くなりすぎないようにする。
     pub min_width: i32,
     /// テキストに許す最大幅。これを超える文言は省略記号で切る。
@@ -60,6 +62,7 @@ impl Metrics {
     const TEXT_LEFT: i32 = 40;
     const TEXT_RIGHT_PAD: i32 = 16;
     const SUBMENU_ARROW: i32 = 16;
+    const SHORTCUT_GAP: i32 = 32;
     const MIN_WIDTH: i32 = 120;
     const MAX_TEXT_WIDTH: i32 = 400;
     const CORNER_RADIUS: i32 = 8;
@@ -77,6 +80,7 @@ impl Metrics {
             text_left: scale(dpi, Self::TEXT_LEFT),
             text_right_pad: scale(dpi, Self::TEXT_RIGHT_PAD),
             submenu_arrow: scale(dpi, Self::SUBMENU_ARROW),
+            shortcut_gap: scale(dpi, Self::SHORTCUT_GAP),
             min_width: scale(dpi, Self::MIN_WIDTH),
             max_text_width: scale(dpi, Self::MAX_TEXT_WIDTH),
             corner_radius: scale(dpi, Self::CORNER_RADIUS),
@@ -93,8 +97,24 @@ pub(crate) struct ItemMetrics {
     pub separator: bool,
     /// サブメニューを持つか。真なら右端に矢印ぶんの幅を確保する。
     pub has_submenu: bool,
-    /// 実測したテキスト幅（device px）。
+    /// 実測したテキスト幅（device px）。ショートカット表記を持つ項目では `\t` より前の部分。
     pub text_width: i32,
+    /// 実測したショートカット表記（`\t` 以降）の幅。持たない項目は 0。
+    pub shortcut_width: i32,
+}
+
+/// 項目の文言を、表示名とショートカット表記（`\t` 以降）に分ける。
+///
+/// Win32 のメニューと同じ書式で、`"新しいフォルダー\tK"` のキー表記は右端へ揃えて描く
+/// （コマンドバーの「…」、#2372）。`\t` が無い・`\t` 以降が空なら表記は `None`。
+/// 分けずに 1 本で描くと `DrawText` はタブを詰めて描き、`新しいフォルダーK` と名前に
+/// 貼り付いて見える。
+pub(crate) fn split_shortcut(label: &str) -> (&str, Option<&str>) {
+    match label.split_once('\t') {
+        Some((name, keys)) if !keys.is_empty() => (name, Some(keys)),
+        Some((name, _)) => (name, None),
+        None => (label, None),
+    }
 }
 
 /// 計算済みのレイアウト。座標は**コンテンツ空間**（スクロール量を足す前）。
@@ -149,6 +169,11 @@ pub(crate) fn compute_layout(items: &[ItemMetrics], m: Metrics, max_height: i32)
         let need = m.pad_x * 2
             + m.text_left
             + item.text_width.min(m.max_text_width)
+            + if item.shortcut_width > 0 {
+                m.shortcut_gap + item.shortcut_width
+            } else {
+                0
+            }
             + m.text_right_pad
             + arrow;
         width = width.max(need);
@@ -408,7 +433,39 @@ mod tests {
             separator: false,
             has_submenu: false,
             text_width,
+            shortcut_width: 0,
         }
+    }
+
+    /// ショートカット表記は `\t` で分かれ、空の表記は無いものとして扱う（#2372）。
+    #[test]
+    fn split_shortcut_separates_keys_after_tab() {
+        assert_eq!(
+            split_shortcut("新しいフォルダー\tK"),
+            ("新しいフォルダー", Some("K"))
+        );
+        assert_eq!(
+            split_shortcut("削除\tD / Delete"),
+            ("削除", Some("D / Delete"))
+        );
+        assert_eq!(split_shortcut("すべて選択"), ("すべて選択", None));
+        assert_eq!(split_shortcut("名前\t"), ("名前", None));
+    }
+
+    /// ショートカット表記の幅と間隔ぶんだけ広くなる。忘れると表記が文言に重なる（#2372）。
+    #[test]
+    fn shortcut_reserves_room_after_the_label() {
+        let m = Metrics::for_dpi(DPI);
+        let plain = compute_layout(&[item(300)], m, 1000);
+        let with_keys = compute_layout(
+            &[ItemMetrics {
+                shortcut_width: 50,
+                ..item(300)
+            }],
+            m,
+            1000,
+        );
+        assert_eq!(with_keys.width - plain.width, m.shortcut_gap + 50);
     }
 
     fn separator() -> ItemMetrics {
