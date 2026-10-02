@@ -3,7 +3,8 @@
 //! 表示メニューの「並べ替え」（`IDM_VIEW_SORT_MENU`）とコマンドパレットの `sort-menu` から開く。
 //! 基準 5 つ（名前・サイズ・更新日時・作成日時・種類）と昇降 2 つを、今の並びにチェックを付けて
 //! 並べる。候補 7 件をメニューバーへ平置きすると表示メニューが伸びるので、文字コード指定（#1361）と
-//! 同じく選ぶと開くポップアップへ載せてある。
+//! 同じく選ぶと開くポップアップへ載せてある。末尾には多段ソート（#1462）のサブメニュー
+//! 「次の基準で並べ替え」（副キーの 5 基準＋区切り＋解除）が付く。副キーに含まれる基準にチェックが付く。
 //!
 //! # 選んだ項目は既存のディスパッチへ合流する
 //!
@@ -41,6 +42,12 @@ enum Entry {
     },
     /// 区切り線。
     Separator,
+    /// サブメニュー（#1462 の「次の基準で並べ替え」）。中の行の番号は 1 から振り直す。
+    Submenu {
+        /// 見出しの i18n キー。
+        label_key: &'static str,
+        entries: Vec<Entry>,
+    },
 }
 
 /// 並びの順（基準 → 区切り → 昇降）。区切りは `None`。
@@ -55,16 +62,20 @@ const LAYOUT: [Option<usize>; 8] = [
     Some(menu::IDM_VIEW_SORT_DESCENDING),
 ];
 
-/// 今のソート（`None` はビュー未初期化）からポップアップの行を組む。
-///
-/// チェックは、メニュー / パレットの表示と食い違わないよう、コマンドレジストリの `checked`
-/// 述語をそのまま呼んで決める（比較規則を 2 か所に持たない）。
-fn entries(sort: Option<SortSpec>) -> Vec<Entry> {
-    let ctx = CommandContext {
-        sort,
-        ..Default::default()
-    };
-    LAYOUT
+/// 副キーのサブメニューの並び（5 基準 → 区切り → 解除）。区切りは `None`。
+const THEN_LAYOUT: [Option<usize>; 7] = [
+    Some(menu::IDM_VIEW_SORT_THEN_NAME),
+    Some(menu::IDM_VIEW_SORT_THEN_SIZE),
+    Some(menu::IDM_VIEW_SORT_THEN_MODIFIED),
+    Some(menu::IDM_VIEW_SORT_THEN_CREATED),
+    Some(menu::IDM_VIEW_SORT_THEN_TYPE),
+    None,
+    Some(menu::IDM_VIEW_SORT_CLEAR_SECONDARY),
+];
+
+/// `layout` を、`ctx` に対するコマンドレジストリの `checked` 述語でチェックを決めた行へ展開する。
+fn layout_entries(layout: &[Option<usize>], ctx: &CommandContext) -> Vec<Entry> {
+    layout
         .iter()
         .filter_map(|slot| {
             let Some(id) = *slot else {
@@ -74,10 +85,56 @@ fn entries(sort: Option<SortSpec>) -> Vec<Entry> {
             Some(Entry::Item {
                 id,
                 label_key: command.name_key,
-                checked: command.checked.is_some_and(|f| f(&ctx)),
+                checked: command.checked.is_some_and(|f| f(ctx)),
             })
         })
         .collect()
+}
+
+/// 今のソート（`None` はビュー未初期化）からポップアップの行を組む。
+///
+/// チェックは、メニュー / パレットの表示と食い違わないよう、コマンドレジストリの `checked`
+/// 述語をそのまま呼んで決める（比較規則を 2 か所に持たない）。
+fn entries(sort: Option<SortSpec>) -> Vec<Entry> {
+    let ctx = CommandContext {
+        sort,
+        ..Default::default()
+    };
+    let mut rows = layout_entries(&LAYOUT, &ctx);
+    // 多段ソート（#1462）。基準・昇降の後に区切りを挟んでサブメニューを置く。
+    rows.push(Entry::Separator);
+    rows.push(Entry::Submenu {
+        label_key: "sort-menu-then",
+        entries: layout_entries(&THEN_LAYOUT, &ctx),
+    });
+    rows
+}
+
+/// `rows` を `builder` へ積む。番号は区切りを除いた通し番号で、サブメニューの中は 1 から振り直す。
+/// サブメニューの見た目は親のスタイルが使われる（`MenuBuilder::add_submenu`）。
+fn append_entries(mut builder: MenuBuilder, rows: Vec<Entry>) -> Option<MenuBuilder> {
+    let mut number = 0;
+    for entry in rows {
+        match entry {
+            Entry::Separator => builder = builder.add_separator(),
+            Entry::Item {
+                id,
+                label_key,
+                checked,
+            } => {
+                let label = numbered_label(number, &crate::infrastructure::i18n::tr(label_key));
+                builder = builder.add_check_item(id, &label, checked, true);
+                number += 1;
+            }
+            Entry::Submenu { label_key, entries } => {
+                let label = numbered_label(number, &crate::infrastructure::i18n::tr(label_key));
+                let sub = append_entries(MenuBuilder::new_popup().ok()?, entries)?;
+                builder = builder.add_submenu(sub, &label);
+                number += 1;
+            }
+        }
+    }
+    Some(builder)
 }
 
 /// 並べ替えのポップアップを開く。選ばれた項目は `WM_COMMAND` として投函する。
@@ -107,26 +164,11 @@ pub unsafe fn open(window: HWND) {
 /// 行をポップアップへ積む。番号は区切りを除いた通し番号。
 fn build_menu(state: &WindowState, sort: Option<SortSpec>) -> Option<MenuBuilder> {
     let theme = &state.ui.theme_state.theme;
-    let mut builder = MenuBuilder::new_popup()
+    let builder = MenuBuilder::new_popup()
         .ok()?
         .with_icon_style(MenuIconStyle::from_tokens(theme.colors(), theme.scale(16)))
         .with_style(MenuPopupStyle::from_theme(theme));
-    let mut number = 0;
-    for entry in entries(sort) {
-        match entry {
-            Entry::Separator => builder = builder.add_separator(),
-            Entry::Item {
-                id,
-                label_key,
-                checked,
-            } => {
-                let label = numbered_label(number, &crate::infrastructure::i18n::tr(label_key));
-                builder = builder.add_check_item(id, &label, checked, true);
-                number += 1;
-            }
-        }
-    }
-    Some(builder)
+    append_entries(builder, entries(sort))
 }
 
 #[cfg(test)]
@@ -147,7 +189,7 @@ mod tests {
             .iter()
             .filter_map(|e| match e {
                 Entry::Item { id, checked, .. } => Some((*id, *checked)),
-                Entry::Separator => None,
+                Entry::Separator | Entry::Submenu { .. } => None,
             })
             .collect()
     }
@@ -213,6 +255,82 @@ mod tests {
         ];
         expected.sort_unstable();
         assert_eq!(ids, expected);
-        assert_eq!(listed.iter().filter(|e| **e == Entry::Separator).count(), 1);
+        assert_eq!(
+            listed.iter().filter(|e| **e == Entry::Separator).count(),
+            2,
+            "基準と昇降の間、昇降とサブメニューの間"
+        );
+    }
+
+    /// サブメニューの行（取り出せなければ失敗）。
+    fn then_rows(sort: Option<SortSpec>) -> Vec<Entry> {
+        entries(sort)
+            .into_iter()
+            .find_map(|e| match e {
+                Entry::Submenu { entries, .. } => Some(entries),
+                _ => None,
+            })
+            .expect("「次の基準で並べ替え」のサブメニューがある")
+    }
+
+    /// サブメニューは 5 基準 → 区切り → 解除の順で、先頭のポップアップ側にも 1 つだけ載る。
+    #[test]
+    fn then_submenu_lists_five_roles_separator_and_clear() {
+        let rows = then_rows(None);
+        let ids: Vec<Option<usize>> = rows
+            .iter()
+            .map(|e| match e {
+                Entry::Item { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                Some(menu::IDM_VIEW_SORT_THEN_NAME),
+                Some(menu::IDM_VIEW_SORT_THEN_SIZE),
+                Some(menu::IDM_VIEW_SORT_THEN_MODIFIED),
+                Some(menu::IDM_VIEW_SORT_THEN_CREATED),
+                Some(menu::IDM_VIEW_SORT_THEN_TYPE),
+                None,
+                Some(menu::IDM_VIEW_SORT_CLEAR_SECONDARY),
+            ]
+        );
+        let submenus = entries(None)
+            .iter()
+            .filter(|e| matches!(e, Entry::Submenu { .. }))
+            .count();
+        assert_eq!(submenus, 1);
+    }
+
+    /// 副キーに含まれる基準だけがチェックされ、主キーの基準・既存 7 項目のチェックは変わらない。
+    #[test]
+    fn then_submenu_checks_only_secondary_roles() {
+        let spec = SortSpec::single(SortRole::Type, true)
+            .toggled_secondary(SortRole::Size)
+            .toggled_secondary(SortRole::ModifiedTime);
+        let checked: Vec<usize> = items(&then_rows(Some(spec)))
+            .into_iter()
+            .filter(|(_, c)| *c)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            checked,
+            vec![
+                menu::IDM_VIEW_SORT_THEN_SIZE,
+                menu::IDM_VIEW_SORT_THEN_MODIFIED
+            ],
+            "主キー（種類）は副キーのチェックに出ない"
+        );
+        let top: Vec<usize> = items(&entries(Some(spec)))
+            .into_iter()
+            .filter(|(_, c)| *c)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            top,
+            vec![menu::IDM_VIEW_SORT_TYPE, menu::IDM_VIEW_SORT_DESCENDING],
+            "既存 7 項目のチェックは主キーだけで決まる"
+        );
     }
 }

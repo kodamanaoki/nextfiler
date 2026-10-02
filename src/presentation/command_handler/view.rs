@@ -166,6 +166,46 @@ dispatch_commands! {
         ViewSettingsController::set_sort_descending(state, true);
     }
 
+    // 副キー（#1462）。Ctrl+列ヘッダークリックと同じ `toggle_secondary_sort`。
+    menu::IDM_VIEW_SORT_THEN_NAME => {
+        ViewSettingsController::toggle_secondary_sort(
+            state,
+            crate::application::item_model::SortRole::Name,
+        );
+    }
+
+    menu::IDM_VIEW_SORT_THEN_SIZE => {
+        ViewSettingsController::toggle_secondary_sort(
+            state,
+            crate::application::item_model::SortRole::Size,
+        );
+    }
+
+    menu::IDM_VIEW_SORT_THEN_MODIFIED => {
+        ViewSettingsController::toggle_secondary_sort(
+            state,
+            crate::application::item_model::SortRole::ModifiedTime,
+        );
+    }
+
+    menu::IDM_VIEW_SORT_THEN_CREATED => {
+        ViewSettingsController::toggle_secondary_sort(
+            state,
+            crate::application::item_model::SortRole::CreatedTime,
+        );
+    }
+
+    menu::IDM_VIEW_SORT_THEN_TYPE => {
+        ViewSettingsController::toggle_secondary_sort(
+            state,
+            crate::application::item_model::SortRole::Type,
+        );
+    }
+
+    menu::IDM_VIEW_SORT_CLEAR_SECONDARY => {
+        ViewSettingsController::clear_secondary_sort(state);
+    }
+
     menu::IDM_VIEW_SORT_NEXT_ROLE => {
         ViewSettingsController::cycle_sort_role(state, true);
     }

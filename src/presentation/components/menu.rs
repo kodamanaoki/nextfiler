@@ -180,6 +180,16 @@ define_menu_ids! {
     IDM_VIEW_SORT_PREV_ROLE;
     /// 並べ替えの基準と昇降を選ぶポップアップを開く（#1480）。
     IDM_VIEW_SORT_MENU;
+    /// 並べ替えの副キー（多段ソート、#1462）。「次に◯◯で並べ替え」は Ctrl+クリックと同じ操作
+    /// （副キーへ追加 / 昇降の巡回 / 解除）。並べ替えポップアップのサブメニューに載る。既定キーは
+    /// 割り当てない。
+    IDM_VIEW_SORT_THEN_NAME;
+    IDM_VIEW_SORT_THEN_SIZE;
+    IDM_VIEW_SORT_THEN_MODIFIED;
+    IDM_VIEW_SORT_THEN_CREATED;
+    IDM_VIEW_SORT_THEN_TYPE;
+    /// 副キーを全て外す（#1462）。
+    IDM_VIEW_SORT_CLEAR_SECONDARY;
     /// 詳細表示のグループ表示（#880）の基準。6 つで排他のラジオ扱いにし、フォルダー単位で
     /// `ViewProperties.group_role`（#478 経路）へ永続化する。グループ内の並びは現在のソートの
     /// まま（グループ化はソート済みの表示順を安定に再分配する後段の射影）。
@@ -1521,6 +1531,12 @@ mod tests {
             IDM_VIEW_SORT_TYPE,
             IDM_VIEW_SORT_ASCENDING,
             IDM_VIEW_SORT_DESCENDING,
+            // 副キー（#1462）の 5 つも並べ替えポップアップのサブメニューに載る。
+            IDM_VIEW_SORT_THEN_NAME,
+            IDM_VIEW_SORT_THEN_SIZE,
+            IDM_VIEW_SORT_THEN_MODIFIED,
+            IDM_VIEW_SORT_THEN_CREATED,
+            IDM_VIEW_SORT_THEN_TYPE,
         ];
         for c in COMMANDS
             .iter()
