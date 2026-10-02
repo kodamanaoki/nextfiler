@@ -4760,7 +4760,7 @@ mod tests {
         let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
         view.set_model(Box::new(FileItemModel::new(vec![FileItem::new(
             "a.txt".to_string(),
-            PathBuf::from(r"C:.txt"),
+            PathBuf::from(r"C:\a.txt"),
             FileType::File,
             0,
             None,
