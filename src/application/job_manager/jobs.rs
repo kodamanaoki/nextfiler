@@ -886,7 +886,8 @@ enum LinkPlacement {
 /// 失敗し、元の名前にあるものが作ったリンク自身だと照合できたときだけ
 /// （[`link_confirmed_in_place`]）——戻せたならその名前にあるのは既存で、消えた後に他のプロセスが
 /// 作った項目でもありうるから。Undo はリンクを消すだけで、既存は一時名のまま残る
-/// （一時名はエラーで知らせてある）。
+/// （一時名はエラーで知らせてある）。返すときは、エラーの `link_left` にもリンクを消せなかった
+/// 理由を入れ、元の名前にあるのが作ったリンクで Undo で消せることを文言で知らせる（#2365）。
 ///
 /// 到達は実測済み（`elevation_probe::probe_link_replace_both_deletes_fail`）: 親が「作成は
 /// できるが削除はできない」ACL で既存だけに明示の権限がある場所では、作ったリンクは親の ACE を
@@ -938,6 +939,7 @@ fn replace_existing_with_link(
                     name: dest_name.to_string(),
                     kept_as: backup_name.clone(),
                     cause: std::sync::Arc::new(cause),
+                    link_left: None,
                 }
             }
         }
@@ -964,29 +966,37 @@ fn replace_existing_with_link(
         w.delete_items_permanently(std::slice::from_ref(&backup), None, None, None, None)
     };
     if let Err(e) = removed {
-        let link_removal_failed = match w.delete_items_permanently(
+        let link_removal_error = match w.delete_items_permanently(
             std::slice::from_ref(&link),
             None,
             None,
             None,
             None,
         ) {
-            Ok(()) => false,
+            Ok(()) => None,
             Err(undo_err) => {
                 log::error!(
                     "リンク作成の置き換えを巻き戻せない（既存を消せなかった）: 作ったリンク {} を消せず: {undo_err}",
                     link.display()
                 );
-                true
+                Some(undo_err)
             }
         };
-        let err = restore("既存を消せなかった", e);
+        let mut err = restore("既存を消せなかった", e);
         // 戻せたならその名前にあるのは既存なので、リンクとして載せると Undo が既存をごみ箱へ
         // 送る。戻せなかったときだけ、そこにあるのが作ったリンク自身かを確かめる。
-        let survivor = (link_removal_failed
+        let survivor = (link_removal_error.is_some()
             && matches!(err, AppError::LinkReplaceKeptAside { .. })
             && link_confirmed_in_place(dest_fs, &link, created.as_ref()))
         .then_some(link);
+        // 残ったリンクは実績に載るので、元の名前にあるのが作ったリンクで Undo で消せることと、
+        // 消せなかった理由を文言にも添える（#2365）。載らないときは添えない。
+        if survivor.is_some()
+            && let (AppError::LinkReplaceKeptAside { link_left, .. }, Some(undo_err)) =
+                (&mut err, link_removal_error)
+        {
+            *link_left = Some(std::sync::Arc::new(undo_err));
+        }
         return Err((err, survivor));
     }
     Ok(link)

@@ -583,11 +583,26 @@ fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
 
         let completions = notifier.completions.lock().unwrap();
         match completions.last() {
-            Some((_, Err(message))) => assert_eq!(
-                message.starts_with("Could not put a.txt back; it was kept as a.txt.replaced"),
-                restore_fails,
-                "戻せなかったときだけ既存が残った名前を知らせること（{label}）: {message}"
-            ),
+            Some((_, Err(message))) => {
+                assert_eq!(
+                    message.starts_with("Could not put a.txt back; it was kept as a.txt.replaced"),
+                    restore_fails,
+                    "戻せなかったときだけ既存が残った名前を知らせること（{label}）: {message}"
+                );
+                // 実績に載せたときだけ、元の名前にリンクが残っていることと消せなかった理由を
+                // 文言にも添える（#2365）。載せないのに「元に戻すで消せる」と書かない。
+                let left = link_removal_fails && restore_fails;
+                assert_eq!(
+                    message.contains("the created link is left under the original name"),
+                    left,
+                    "リンクの残存は実績に載せたときだけ知らせること（{label}）: {message}"
+                );
+                assert_eq!(
+                    message.contains("access denied"),
+                    left,
+                    "リンクを消せなかった理由も添えること（{label}）: {message}"
+                );
+            }
             other => panic!("失敗で終わること（{label}）: {other:?}"),
         }
         let undos = notifier.transfer_undos.lock().unwrap();
@@ -695,6 +710,16 @@ fn a_surviving_link_is_matched_against_what_was_created() {
             .get(&PathBuf::from("C:\\dst\\a.txt"))
             .map_or(0, |q| q.len());
         assert_eq!(remaining, 0, "仕込んだ照会がすべて使われること（{label}）");
+        // 文言のリンク残存は実績と同じ条件で出す（#2365）。照合できず載せなかったリンクを
+        // 「元に戻すで消せる」と書くと、利用者は消せない Undo を探すことになる。
+        match notifier.completions.lock().unwrap().last() {
+            Some((_, Err(message))) => assert_eq!(
+                message.contains("the created link is left under the original name"),
+                recorded,
+                "{label}: {message}"
+            ),
+            other => panic!("失敗で終わること（{label}）: {other:?}"),
+        }
         let undos = notifier.transfer_undos.lock().unwrap();
         let info = undos
             .last()

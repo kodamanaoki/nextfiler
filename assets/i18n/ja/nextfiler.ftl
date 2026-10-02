@@ -1118,6 +1118,7 @@ error-link-privilege-required = シンボリックリンクの作成には開発
 error-hardlink-across-volumes = ハードリンクは元のファイルと同じボリューム内でのみ作成できます。
 error-link-replaces-source = リンク先そのものをリンクで置き換えることはできません: {$name}
 error-link-replace-kept-aside = リンクでの置き換えが失敗し、既存の「{$name}」を元の名前へ戻せませんでした。既存は「{$kept_as}」という名前で残っています。原因: {$cause}
+error-link-replace-kept-aside-link-left = リンクでの置き換えが失敗し、既存の「{$name}」を元の名前へ戻せませんでした。既存は「{$kept_as}」という名前で残っています。原因: {$cause} 元の名前「{$name}」には作成したリンクが残っています（消せなかった理由: {$link_cause}）。このリンクは「元に戻す」で消せます。
 error-smb-connection = SMB接続エラー: {$message}
 error-smb-connection-title = SMB接続エラー
 error-smb-auth = 認証に失敗しました: {$server}
