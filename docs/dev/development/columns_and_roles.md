@@ -64,6 +64,7 @@ Presentation（ピクセル幾何・Win32 描画）
 | `toggleable` | ヘッダーメニューでトグルできる基本列か（#836）。場所列は自動軸のため `false`。 |
 | `default_visible` | 保存済み設定が無いフォルダーで最初から表示するか（#1105）。`toggleable` が真でもこれが偽なら、ユーザーがメニューで足すまで出ない。 |
 | `resolved_role: Option<RoleKind>` | 値を非同期のロール解決で埋める列か（#1105）。`None` は `value` が同期的に供給する従来の列。`Some(kind)` はビュー側 `cell_overrides` から引く。 |
+| `hide_priority: Option<u8>` | ペインの幅が足りないときに隠す順序（#1422）。**値が小さいほど先に隠す**。`None` は隠さない列（名前列のみ）。値は列間で重複させない（`every_hideable_column_has_a_priority_except_name` が書き忘れと重複を落とす）。 |
 
 `ColumnId` は `&'static str` ラッパーのため `Copy`/`Hash`/`Eq` を満たし、そのまま `HashMap` キー・
 config 文字列（`as_str()`）として使える。旧 `Column` enum は撤廃した。列の識別・ラベル・値供給・
@@ -85,7 +86,9 @@ config 文字列（`as_str()`）として使える。旧 `Column` enum は撤廃
 ### 列を 1 種追加する手順（値が同期的に引ける場合）
 
 1. `columns.rs` の [`BUILTIN_COLUMNS`] へ `ColumnDef` を 1 行足す（並び順がトグル可能列の正準順）。
-   必要なら公開定数（`pub const FOO: ColumnId = ColumnId("foo");`）も足す。
+   必要なら公開定数（`pub const FOO: ColumnId = ColumnId("foo");`）も足す。`hide_priority` は
+   既存の列と重ならない値を選び、[一覧ビュー仕様の優先度表](../specs/ui/listview.md#列の自動非表示1422)
+   も更新する。
 2. `value` クロージャが参照する値が `ItemRoles` に無ければ、`ItemRoles` にフィールドを 1 つ足し、
    `file_item_roles`（`item_model.rs`）でそれを埋める。**列挙で得られない（＝ FS 外の）値なら
    この手順ではなく次節の非同期解決経路を使う**。後述の「FileItem メタデータの拡張方針」も参照。
