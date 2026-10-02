@@ -646,11 +646,20 @@ pub enum AppError {
     ///
     /// 利用者のファイルの名前が変わっているので、読ませるためにモーダル（`Blocking`）。
     /// [`root_cause`](Self::root_cause) は剥がさない——振り分けは原因でなくこの状態で行う。
-    #[error("Could not put {name} back; it was kept as {kept_as}: {cause}")]
+    ///
+    /// `link_left` は、巻き戻しで作ったリンク自体も消せず、それが元の名前に残っていると
+    /// 確かめられたとき（＝実績に載せたとき。#2362）だけ `Some`（#2365）。文言で「元の名前に
+    /// あるのは作ったリンク」であることと消せなかった理由を知らせる。確かめられなかったとき
+    /// （照会の失敗・別の項目）は実績に載らないので `None`（判定不能の扱いは #2369）。
+    #[error(
+        "Could not put {name} back; it was kept as {kept_as}: {cause}{}",
+        link_left_suffix(.link_left.as_ref())
+    )]
     LinkReplaceKeptAside {
         name: String,
         kept_as: String,
         cause: std::sync::Arc<AppError>,
+        link_left: Option<LeftLink>,
     },
 
     #[error("SMB connection error: {message}")]
@@ -709,6 +718,36 @@ where
 
 /// [`summarize_names`] が挙げる名前の上限。
 const NAME_LIST_LIMIT: usize = 5;
+
+/// リンクの置き換えの巻き戻しで消せずに元の名前に残ったリンク（#2365。
+/// [`AppError::LinkReplaceKeptAside`] の `link_left`）。
+#[derive(Debug)]
+pub struct LeftLink {
+    /// リンクを消せなかった理由。
+    pub cause: std::sync::Arc<AppError>,
+    /// 「元に戻す」でこのリンクを消せるか。実績には載っていても、同じジョブで先に置き換えが
+    /// 成功していると履歴は取り消せない記録（`Opaque`）になり（`build_link_record`）、失敗した Redo は
+    /// そもそも Undo 履歴に載らない（`split_history_outcome`）。
+    /// 載っただけで「元に戻すで消せる」と書くと、利用者は効かない Undo を探すことになる。
+    pub undoable: bool,
+}
+
+/// [`AppError::LinkReplaceKeptAside`] の `Display`（ログ・完了通知の生文言）で、巻き戻しで
+/// 消せずに残ったリンクを添える接尾辞（#2365）。残っていなければ空。
+fn link_left_suffix(link_left: Option<&LeftLink>) -> String {
+    match link_left {
+        Some(left) => format!(
+            "; the created link is left under the original name{}: {}",
+            if left.undoable {
+                " (undo removes it)"
+            } else {
+                ""
+            },
+            left.cause
+        ),
+        None => String::new(),
+    }
+}
 
 impl AppError {
     /// 包みを剥がした**本当の失敗理由**を返す（#1802）。包んでいなければ自分自身。
@@ -821,7 +860,20 @@ impl AppError {
             AppError::LinkPrivilegeRequired => "error-link-privilege-required",
             AppError::HardLinkAcrossVolumes => "error-hardlink-across-volumes",
             AppError::LinkReplacesSource(_) => "error-link-replaces-source",
-            AppError::LinkReplaceKeptAside { .. } => "error-link-replace-kept-aside",
+            AppError::LinkReplaceKeptAside {
+                link_left: None, ..
+            } => "error-link-replace-kept-aside",
+            AppError::LinkReplaceKeptAside {
+                link_left: Some(LeftLink { undoable: true, .. }),
+                ..
+            } => "error-link-replace-kept-aside-link-left",
+            AppError::LinkReplaceKeptAside {
+                link_left:
+                    Some(LeftLink {
+                        undoable: false, ..
+                    }),
+                ..
+            } => "error-link-replace-kept-aside-link-left-no-undo",
             AppError::SmbConnectionError { .. } => "error-smb-connection",
             AppError::SmbAuthError { .. } => "error-smb-auth",
             AppError::SmbTimeout { .. } => "error-smb-timeout",
@@ -931,11 +983,18 @@ impl AppError {
                 name,
                 kept_as,
                 cause,
-            } => vec![
-                ("name", name.clone().into()),
-                ("kept_as", kept_as.clone().into()),
-                ("cause", cause.as_detail()),
-            ],
+                link_left,
+            } => {
+                let mut args = vec![
+                    ("name", name.clone().into()),
+                    ("kept_as", kept_as.clone().into()),
+                    ("cause", cause.as_detail()),
+                ];
+                if let Some(left) = link_left {
+                    args.push(("link_cause", left.cause.as_detail()));
+                }
+                args
+            }
             AppError::SmbConnectionError { message, .. } => vec![("message", message.clone())],
             AppError::SmbAuthError { server } => vec![("server", server.clone().into())],
             AppError::SmbTimeout { server } => vec![("server", server.clone().into())],
@@ -1091,6 +1150,7 @@ mod tests {
             name: "j".into(),
             kept_as: "j.replaced".into(),
             cause: std::sync::Arc::new(AppError::LinkPrivilegeRequired),
+            link_left: None,
         };
         assert_eq!(err.severity(), ErrorSeverity::Blocking);
         assert!(
@@ -1107,6 +1167,7 @@ mod tests {
             name: "j".into(),
             kept_as: "j.replaced".into(),
             cause: std::sync::Arc::new(AppError::Io(std::io::Error::other("denied"))),
+            link_left: None,
         };
         let args = err.message_args();
         let cause = args
@@ -1120,6 +1181,120 @@ mod tests {
         );
         assert!(args.contains(&("kept_as", ErrorDetail::Raw("j.replaced".into()))));
         assert!(args.contains(&("name", ErrorDetail::Raw("j".into()))));
+        // リンクが残っていないときは、リンクに触れない文言のまま（#2365）。
+        assert_eq!(err.message_key(), "error-link-replace-kept-aside");
+        assert!(!args.iter().any(|(name, _)| *name == "link_cause"));
+        assert!(!err.to_string().contains("link is left"));
+    }
+
+    /// 巻き戻しで作ったリンクも消せずに残ったときは、それを知らせる文言へ切り替え、リンクを
+    /// 消せなかった理由もキーのまま運ぶ（#2365）。元の失敗の引数は変わらない。
+    /// Undo で消せないとき（`undoable == false`）は、それを約束しない文言へ分ける。
+    #[test]
+    fn link_replace_kept_aside_with_a_left_link_names_the_link_and_why() {
+        let kept_aside = |undoable| AppError::LinkReplaceKeptAside {
+            name: "j".into(),
+            kept_as: "j.replaced".into(),
+            cause: std::sync::Arc::new(AppError::Io(std::io::Error::other("in use"))),
+            link_left: Some(LeftLink {
+                cause: std::sync::Arc::new(AppError::Io(std::io::Error::other("access denied"))),
+                undoable,
+            }),
+        };
+        let no_undo = kept_aside(false);
+        assert_eq!(
+            no_undo.message_key(),
+            "error-link-replace-kept-aside-link-left-no-undo"
+        );
+        assert!(
+            !no_undo.to_string().contains("undo"),
+            "{}",
+            no_undo.to_string()
+        );
+        assert_eq!(no_undo.message_args(), kept_aside(true).message_args());
+
+        let err = kept_aside(true);
+        assert_eq!(err.message_key(), "error-link-replace-kept-aside-link-left");
+        assert_eq!(err.severity(), ErrorSeverity::Blocking);
+        let args = err.message_args();
+        let detail = |arg: &str| {
+            args.iter()
+                .find(|(name, _)| *name == arg)
+                .map(|(_, d)| d.clone())
+        };
+        assert_eq!(
+            detail("link_cause"),
+            Some(ErrorDetail::key_with(
+                "error-io",
+                vec![("message", "access denied".to_string())]
+            ))
+        );
+        assert_eq!(
+            detail("cause"),
+            Some(ErrorDetail::key_with(
+                "error-io",
+                vec![("message", "in use".to_string())]
+            ))
+        );
+        let display = err.to_string();
+        assert!(
+            display.starts_with("Could not put j back; it was kept as j.replaced: ")
+                && display.contains("in use")
+                && display.contains("the created link is left under the original name")
+                && display.ends_with("access denied"),
+            "ログ用の文言にもリンクの残存と理由を添えること: {display}"
+        );
+    }
+
+    /// 両言語の文言が、`LinkReplaceKeptAside` の渡す引数をすべて参照していること（#2365）。
+    /// キーの書き漏れや引数名の誤記（`{$link_cause}` が解決されずに出る）で落ちる。
+    #[test]
+    fn link_replace_kept_aside_messages_use_every_arg_in_both_locales() {
+        let sources = [
+            ("en", include_str!("../../assets/i18n/en/nextfiler.ftl")),
+            ("ja", include_str!("../../assets/i18n/ja/nextfiler.ftl")),
+        ];
+        // (キー, 残ったリンクの Undo 可否（None は残っていない）)
+        let cases = [
+            ("error-link-replace-kept-aside", None),
+            ("error-link-replace-kept-aside-link-left", Some(true)),
+            (
+                "error-link-replace-kept-aside-link-left-no-undo",
+                Some(false),
+            ),
+        ];
+        for (key, undoable) in cases {
+            let err = AppError::LinkReplaceKeptAside {
+                name: "j".into(),
+                kept_as: "j.replaced".into(),
+                cause: std::sync::Arc::new(AppError::LinkPrivilegeRequired),
+                link_left: undoable.map(|undoable| LeftLink {
+                    cause: std::sync::Arc::new(AppError::LinkPrivilegeRequired),
+                    undoable,
+                }),
+            };
+            assert_eq!(err.message_key(), key);
+            for (locale, src) in sources {
+                let prefix = format!("{key} = ");
+                let line = src
+                    .lines()
+                    .find(|l| l.starts_with(&prefix))
+                    .unwrap_or_else(|| panic!("{locale} に {key} があること"));
+                for (arg, _) in err.message_args() {
+                    assert!(
+                        line.contains(&format!("{{${arg}}}")),
+                        "{locale} の {key} が {arg} を参照すること: {line}"
+                    );
+                }
+                // 「元に戻す」で消せると書くのは、消せるときだけ。
+                let promises_undo = line.contains("元に戻す") || line.contains("Undo");
+                assert_eq!(
+                    promises_undo,
+                    undoable == Some(true),
+                    "{locale} の {key}: {line}"
+                );
+            }
+        }
     }
 
     /// 原因の引数に訳す文言が入れ子になっているときは、`Localized` の引数（解決済みの文字列）

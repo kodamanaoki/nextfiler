@@ -583,11 +583,26 @@ fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
 
         let completions = notifier.completions.lock().unwrap();
         match completions.last() {
-            Some((_, Err(message))) => assert_eq!(
-                message.starts_with("Could not put a.txt back; it was kept as a.txt.replaced"),
-                restore_fails,
-                "戻せなかったときだけ既存が残った名前を知らせること（{label}）: {message}"
-            ),
+            Some((_, Err(message))) => {
+                assert_eq!(
+                    message.starts_with("Could not put a.txt back; it was kept as a.txt.replaced"),
+                    restore_fails,
+                    "戻せなかったときだけ既存が残った名前を知らせること（{label}）: {message}"
+                );
+                // 実績に載せたときだけ、元の名前にリンクが残っていることと消せなかった理由を
+                // 文言にも添える（#2365）。載せないのに「元に戻すで消せる」と書かない。
+                let left = link_removal_fails && restore_fails;
+                assert_eq!(
+                    message.contains("the created link is left under the original name"),
+                    left,
+                    "リンクの残存は実績に載せたときだけ知らせること（{label}）: {message}"
+                );
+                assert_eq!(
+                    message.contains("access denied"),
+                    left,
+                    "リンクを消せなかった理由も添えること（{label}）: {message}"
+                );
+            }
             other => panic!("失敗で終わること（{label}）: {other:?}"),
         }
         let undos = notifier.transfer_undos.lock().unwrap();
@@ -613,6 +628,131 @@ fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
             "既存は一時名で残っているので上書きに数えない"
         );
         assert!(!info.clean);
+    }
+}
+
+/// 先の項目で置き換えが成功したジョブでは、後の項目で残ったリンクを実績に載せても
+/// **「元に戻すで消せる」とは書かない**（#2365、セルフレビュー M1）。
+///
+/// 上書きが 1 件でも起きたジョブの履歴は取り消せない記録（`Opaque`）になる
+/// （`undo_controller::build_link_record`）ので、Undo は効かない。リンクの残存と理由は知らせる。
+#[test]
+fn a_left_link_is_not_promised_to_undo_after_an_earlier_replacement() {
+    let fs = Arc::new(MockFileSystem::new(vec![
+        "C:\\dst\\a.txt",
+        "C:\\dst\\b.txt",
+    ]));
+    // a.txt は置き換えが通る。b.txt は退避の削除・戻し・リンクの撤去がすべて失敗する。
+    fs.set_error(
+        PathBuf::from("C:\\dst\\b.txt.replaced"),
+        "in use".to_string(),
+    );
+    fs.set_permanent_delete_error(PathBuf::from("C:\\dst\\b.txt"), "access denied".to_string());
+    {
+        use crate::tests::mocks::GetItemStep::Created;
+        let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2);
+        fs.script_get_item(
+            PathBuf::from("C:\\dst\\b.txt"),
+            vec![Created(at), Created(at), Created(at)],
+        );
+    }
+    let items = sources(
+        &fs,
+        &[("C:\\src\\a.txt", "a.txt"), ("C:\\src\\b.txt", "b.txt")],
+    );
+
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::Symbolic { relative: false },
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let completions = notifier.completions.lock().unwrap();
+    let message = match completions.last() {
+        Some((_, Err(message))) => message.clone(),
+        other => panic!("失敗で終わること: {other:?}"),
+    };
+    assert!(
+        message.starts_with("Could not put b.txt back; it was kept as b.txt.replaced")
+            && message.contains("the created link is left under the original name")
+            && message.contains("access denied"),
+        "リンクの残存と理由は知らせること: {message}"
+    );
+    assert!(
+        !message.contains("undo"),
+        "Undo の効かないジョブで元に戻すを約束しないこと: {message}"
+    );
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos
+        .last()
+        .cloned()
+        .flatten()
+        .expect("実績は成否に関わらず載る");
+    assert!(info.overwrote, "前提: 先の項目で上書きが起きている");
+    assert_eq!(info.items.len(), 2, "前提: 残ったリンクも実績には載る");
+}
+
+/// Redo で残ったリンクも**「元に戻すで消せる」とは書かない**（#2365、PR#2378 レビュー P2）。
+///
+/// 失敗した Redo は記録を redo 側へ戻すだけで（`undo_controller::split_history_outcome`）、
+/// 残ったリンクは Undo 履歴に載らない。上書きが起きていない 1 件目でも同じ。
+/// 同じ仕込みの通常の作成では約束すること（対照）も測る。
+#[test]
+fn a_left_link_from_a_failed_redo_is_not_promised_to_undo() {
+    for redo in [false, true] {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
+        fs.set_error(
+            PathBuf::from("C:\\dst\\a.txt.replaced"),
+            "in use".to_string(),
+        );
+        fs.set_permanent_delete_error(PathBuf::from("C:\\dst\\a.txt"), "access denied".to_string());
+        {
+            use crate::tests::mocks::GetItemStep::Created;
+            let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2);
+            fs.script_get_item(
+                PathBuf::from("C:\\dst\\a.txt"),
+                vec![Created(at), Created(at), Created(at)],
+            );
+        }
+        let items = sources(&fs, &[("C:\\src\\a.txt", "a.txt")]);
+
+        let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+        let dest_fs: Arc<dyn FileSystem> = fs.clone();
+        let mode = LinkMode::Symbolic { relative: false };
+        if redo {
+            mgr.request_redo_create_links(items, PathBuf::from("C:\\dst"), dest_fs, mode);
+        } else {
+            mgr.request_create_links(
+                items,
+                PathBuf::from("C:\\dst"),
+                dest_fs,
+                mode,
+                None,
+                TimestampTolerance::default(),
+            );
+        }
+        notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+        let completions = notifier.completions.lock().unwrap();
+        let message = match completions.last() {
+            Some((_, Err(message))) => message.clone(),
+            other => panic!("失敗で終わること（redo={redo}）: {other:?}"),
+        };
+        assert!(
+            message.contains("the created link is left under the original name"),
+            "リンクの残存は知らせること（redo={redo}）: {message}"
+        );
+        assert_eq!(
+            message.contains("undo removes it"),
+            !redo,
+            "Undo を約束するのは履歴に載る通常の作成だけ（redo={redo}）: {message}"
+        );
     }
 }
 
@@ -695,6 +835,16 @@ fn a_surviving_link_is_matched_against_what_was_created() {
             .get(&PathBuf::from("C:\\dst\\a.txt"))
             .map_or(0, |q| q.len());
         assert_eq!(remaining, 0, "仕込んだ照会がすべて使われること（{label}）");
+        // 文言のリンク残存は実績と同じ条件で出す（#2365）。照合できず載せなかったリンクを
+        // 「元に戻すで消せる」と書くと、利用者は消せない Undo を探すことになる。
+        match notifier.completions.lock().unwrap().last() {
+            Some((_, Err(message))) => assert_eq!(
+                message.contains("the created link is left under the original name"),
+                recorded,
+                "{label}: {message}"
+            ),
+            other => panic!("失敗で終わること（{label}）: {other:?}"),
+        }
         let undos = notifier.transfer_undos.lock().unwrap();
         let info = undos
             .last()
