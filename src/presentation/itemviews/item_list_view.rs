@@ -4735,6 +4735,10 @@ mod tests {
         };
         use windows::core::{PCWSTR, w};
 
+        // 列の自動非表示（#1422、既定オン）を切っておく。ビューの幅が狭いと優先度の低い列
+        // （種類など）が隠れ、押したい列のヘッダーがそもそも無くなる（#2381 と #2382 の
+        // 同時マージで main が赤になった原因）。
+        let _auto_hide = auto_hide::AutoHideGuard::set(false);
         let host = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
