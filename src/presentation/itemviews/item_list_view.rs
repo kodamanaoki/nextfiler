@@ -4660,7 +4660,7 @@ mod tests {
         let listing = || {
             FileItemModel::new(vec![FileItem::new(
                 "a.txt".to_string(),
-                PathBuf::from(r"C:.txt"),
+                PathBuf::from(r"C:\a.txt"),
                 FileType::File,
                 0,
                 None,
@@ -4760,7 +4760,7 @@ mod tests {
         let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
         view.set_model(Box::new(FileItemModel::new(vec![FileItem::new(
             "a.txt".to_string(),
-            PathBuf::from(r"C:.txt"),
+            PathBuf::from(r"C:\a.txt"),
             FileType::File,
             0,
             None,
@@ -7188,7 +7188,7 @@ mod tests {
             let mut model = FileItemModel::new(vec![
                 FileItem::new(
                     "alpha.txt".to_string(),
-                    PathBuf::from(r"C:lpha.txt"),
+                    PathBuf::from(r"C:\alpha.txt"),
                     FileType::File,
                     0,
                     None,
@@ -7196,7 +7196,7 @@ mod tests {
                 ),
                 FileItem::new(
                     "bravo.txt".to_string(),
-                    PathBuf::from(r"C:ravo.txt"),
+                    PathBuf::from(r"C:\bravo.txt"),
                     FileType::File,
                     0,
                     None,

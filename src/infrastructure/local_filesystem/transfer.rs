@@ -390,7 +390,8 @@ fn expand_colliding_folders(
 /// する判定もそちら 1 か所にある。
 fn remove_emptied_sources(opened: Vec<PathBuf>) {
     let mut opened = opened;
-    // 深い順。`components()` の数で比べる（文字列長では `ab` と `aa` を取り違える）。
+    // 深い順。`components()` の数で比べる（文字列長では、5 字で 3 段の `a\b\c` より
+    // 8 字で 2 段の `aaaaaa\b` を先に取ってしまう）。
     opened.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
     for dir in opened {
         match super::crud::remove_empty_dir(&dir) {

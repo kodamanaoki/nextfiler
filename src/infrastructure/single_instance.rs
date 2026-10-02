@@ -495,21 +495,23 @@ mod tests {
     #[test]
     fn new_window_switch_is_not_a_path() {
         use std::ffi::OsString;
-        let (switches, rest) =
-            split_switches(vec![OsString::from("--new-window"), OsString::from(r"C:")]);
+        let (switches, rest) = split_switches(vec![
+            OsString::from("--new-window"),
+            OsString::from(r"C:\a"),
+        ]);
         assert!(switches.new_window);
-        assert_eq!(rest, vec![OsString::from(r"C:")]);
+        assert_eq!(rest, vec![OsString::from(r"C:\a")]);
         // 短い綴りも同じ。位置はどこでもよい。
-        let (switches, rest) = split_switches(vec![OsString::from(r"C:"), OsString::from("-n")]);
+        let (switches, rest) = split_switches(vec![OsString::from(r"C:\a"), OsString::from("-n")]);
         assert!(switches.new_window);
-        assert_eq!(rest, vec![OsString::from(r"C:")]);
+        assert_eq!(rest, vec![OsString::from(r"C:\a")]);
         // スイッチが無ければ何も剥がさない。
-        let (switches, rest) = split_switches(vec![OsString::from(r"C:")]);
+        let (switches, rest) = split_switches(vec![OsString::from(r"C:\a")]);
         assert_eq!(switches, LaunchSwitches::default());
-        assert_eq!(rest, vec![OsString::from(r"C:")]);
+        assert_eq!(rest, vec![OsString::from(r"C:\a")]);
 
         // 分類: スイッチが立っていればファイル混在でも `NewWindow`（親を開いて選択しない）。
-        let paths = vec![PathBuf::from(r"C:"), PathBuf::from(r"C:.txt")];
+        let paths = vec![PathBuf::from(r"C:\a"), PathBuf::from(r"C:\a\f.txt")];
         assert_eq!(
             classify_paths_with(paths.clone(), |_| false, switches_new_window()),
             IpcCommand::NewWindow(paths)
@@ -559,7 +561,7 @@ mod tests {
             command_to_forward(IpcCommand::Activate, LaunchSwitches::default()),
             Some(IpcCommand::Activate)
         );
-        let show = IpcCommand::ShowFolders(vec![PathBuf::from(r"C:")]);
+        let show = IpcCommand::ShowFolders(vec![PathBuf::from(r"C:\b")]);
         assert_eq!(
             command_to_forward(show.clone(), switches_tray()),
             Some(show)

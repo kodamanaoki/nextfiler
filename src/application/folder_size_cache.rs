@@ -484,7 +484,7 @@ mod tests {
         }
         // 同時刻どうしはキー順の先頭から捨てるので、先頭に来る名前にする（入れてから間引くと
         // これが真っ先に落ちる）。
-        let url = vpath(r"C:aa").to_canonical_url();
+        let url = vpath(r"C:\aaa").to_canonical_url();
         cache.record(&url, totals(1), None, secs(1000));
 
         assert_eq!(cache.snapshot().len(), MAX_ENTRIES);

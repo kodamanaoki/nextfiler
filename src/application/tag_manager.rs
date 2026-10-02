@@ -511,7 +511,7 @@ mod tests {
     fn item() -> crate::domain::file_system::FileItem {
         crate::domain::file_system::FileItem::new(
             "a.txt".to_string(),
-            std::path::PathBuf::from(r"C:\work.txt"),
+            std::path::PathBuf::from(r"C:\work\a.txt"),
             crate::domain::file_system::FileType::File,
             0,
             None,
