@@ -319,7 +319,9 @@ impl OperationRecord {
 /// 失っていない（`old_name` を見ても U+FFFD が元から名前にあったのかと区別できない）。末尾を
 /// 持たないパスは対象外として真——ローカルの改名対象には無く、他の FS は元から Undo できない。
 fn restorable_name(old_path: &Path) -> bool {
-    old_path.file_name().is_none_or(|name| name.to_str().is_some())
+    old_path
+        .file_name()
+        .is_none_or(|name| name.to_str().is_some())
 }
 
 /// copy/move 投入時に保持し、完了通知の `TransferUndoInfo`（実宛先）と突き合わせて
