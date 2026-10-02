@@ -479,7 +479,7 @@ pub(crate) fn close_tab_focus_value(focus: CloseTabFocus) -> &'static str {
 
 /// ドライブごとの最終訪問ディレクトリの記憶（#1350）のチェック状態を config へ書き出す。
 ///
-/// 余白のダブルクリック（#1506, `panel_display.rs` の `write_blank_dblclick_go_up`）と同じく
+/// 余白のダブルクリック（#1506, `panel_navigation.rs` の `write_navigation`）と同じく
 /// **既定側（オン）も明示的に書く**。書かないと、一度オフにしてから戻したときに
 /// `remember_drive_dirs = false` が残り、設定で戻したのに記憶が働かないままになる。
 fn write_remember_drive_dirs(config: &mut Config, checked: bool) {
@@ -913,7 +913,7 @@ mod tests {
 
     /// #1350: オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が
     /// 生き残り、設定で切ったのにドライブの記憶が働き続ける（`panel_display.rs` の
-    /// `write_blank_dblclick_go_up` と同じ形）。
+    /// `panel_navigation.rs` の `write_navigation` と同じ形）。
     #[test]
     fn turning_the_remember_drive_dirs_off_writes_false_instead_of_dropping_the_key() {
         let mut config = Config {
@@ -922,6 +922,7 @@ mod tests {
                 remember_drive_dirs: Some(true),
                 double_click: None,
                 remember_cursor_positions: None,
+                ..Default::default()
             }),
             ..Default::default()
         };

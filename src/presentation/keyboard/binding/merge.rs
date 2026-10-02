@@ -1468,6 +1468,7 @@ mod tests {
                 double_click: Some(string_map(pairs)),
                 remember_drive_dirs: None,
                 remember_cursor_positions: None,
+                ..Default::default()
             }),
             ..Default::default()
         }
@@ -1485,6 +1486,7 @@ mod tests {
                 ])),
                 remember_drive_dirs: None,
                 remember_cursor_positions: None,
+                ..Default::default()
             }),
             keybindings: Some(keybindings(&[("B", "winmerge")])),
             user_commands: Some(vec![UserCommandConfig {

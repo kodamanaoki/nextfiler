@@ -1690,6 +1690,9 @@ pub unsafe fn handle(
         // ためのキャッシュなので、変更のたびにここで写す。
         state.ui.ui_components.filter_clear_on_go_up = config.filter_clear_on_go_up();
 
+        // カーソル移動の 3 トグル（#1482）。起動時と同じ関数で写す。
+        state.ui.ui_components.apply_cursor_navigation(&config);
+
         // 常駐運用（#1441）の反映。プロセスに 1 つの物なので、全窓へ配られるこの通知で窓の
         // 数だけ呼ばれるが `apply` は冪等（差分だけを OS に反映する）。失敗（他アプリが
         // 握っているホットキー・config の手書き値が検証を通らない）はトーストで知らせる

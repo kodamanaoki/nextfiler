@@ -6725,6 +6725,7 @@ mod tests {
                     remember_drive_dirs: None,
                     double_click: None,
                     remember_cursor_positions: Some(false),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })));

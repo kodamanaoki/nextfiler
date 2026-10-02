@@ -24,8 +24,8 @@ use crate::presentation::constants::id;
 use crate::presentation::itemviews::item_list_view::{
     ILVN_BACKSPACE, ILVN_BLANK_DBLCLK, ILVN_COLUMN_RESIZED, ILVN_COMMAND_TARGET_CHANGED, ILVN_DROP,
     ILVN_GOT_FOCUS, ILVN_GROUP_CHANGED, ILVN_HEADER_CLICK, ILVN_ICON_SIZE_CHANGED,
-    ILVN_ITEM_ACTIVATED, ILVN_MIDDLE_CLICK, ILVN_RENAME_COMMIT, ILVN_SCROLL_BEGIN, ILVN_SCROLL_END,
-    ILVN_SPRING_NAVIGATE, ILVN_VIEWPORT_CHANGED,
+    ILVN_ITEM_ACTIVATED, ILVN_LEFT_ARROW, ILVN_MIDDLE_CLICK, ILVN_RENAME_COMMIT, ILVN_RIGHT_ARROW,
+    ILVN_SCROLL_BEGIN, ILVN_SCROLL_END, ILVN_SPRING_NAVIGATE, ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
@@ -118,6 +118,14 @@ pub unsafe fn handle(
         }
         ILVN_BACKSPACE => {
             handle_backspace(state, window, pane_index);
+            Some(LRESULT(0))
+        }
+        ILVN_LEFT_ARROW => {
+            handle_side_arrow(state, window, pane_index, true);
+            Some(LRESULT(0))
+        }
+        ILVN_RIGHT_ARROW => {
+            handle_side_arrow(state, window, pane_index, false);
             Some(LRESULT(0))
         }
         ILVN_DROP => {
@@ -776,11 +784,42 @@ fn handle_backspace(state: &mut WindowState, window: HWND, pane_index: usize) {
             StatusUiController::update_ui_state(state);
         }
     } else {
-        // Backspace - Go up
+        // Backspace - Go up（ルートでは設定により `drives://` へ, #1482）
         // 元フォルダー名 (target_name) は prepare_go_up が自動設定する。
         // 描画・履歴登録・ツリー同期は handle_list_dir_complete で実行される。
-        NavigationController::navigate_go_up(state, window, pane_index);
+        NavigationController::navigate_go_up_from_backspace(state, window, pane_index);
     }
+}
+
+/// ←/→（`ILVN_LEFT_ARROW` / `ILVN_RIGHT_ARROW`, #1482）。設定 on のとき、**左ペインの ← と
+/// 右ペインの → だけ**が親フォルダーへ移動する（反対側の矢印は隣のペインへ向かう方向なので
+/// 何もしない）。検索中は何もしない（検索の入力・移動と競合させない）。
+fn handle_side_arrow(state: &mut WindowState, window: HWND, pane_index: usize, left: bool) {
+    if !state.ui.ui_components.side_arrow_go_up
+        || state.ui.search_state.is_searching
+        || !side_arrow_goes_up(pane_index, left)
+    {
+        return;
+    }
+    // 親の無い場所では何もしない。`navigate_go_up` はそこで「その場所の読み直し」に落ちるため、
+    // 矢印を押しっぱなしにすると SMB 共有やクラウドのルートを打鍵の数だけ再列挙してしまう。
+    // 矢印はカーソル移動のついでに押されるキーなので、行き先が無いなら空振りに留める。
+    let has_parent = state
+        .ui
+        .pane_manager
+        .panes
+        .get(pane_index)
+        .is_some_and(|pane| pane.get_current_path().parent().is_some());
+    if !has_parent {
+        return;
+    }
+    state.ui.pane_manager.set_active_pane_index(pane_index);
+    NavigationController::navigate_go_up(state, window, pane_index);
+}
+
+/// ←/→ が「親フォルダーへ」になるペインか。左ペイン（0）は ←、右ペイン（1）は →。
+fn side_arrow_goes_up(pane_index: usize, left: bool) -> bool {
+    (pane_index == 0 && left) || (pane_index == 1 && !left)
 }
 
 /// 一覧の余白のダブルクリック（`ILVN_BLANK_DBLCLK` = List/Grid で行に当たらないダブル
@@ -949,6 +988,7 @@ mod tests {
                 double_click: None,
                 remember_drive_dirs: None,
                 remember_cursor_positions: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -1029,6 +1069,170 @@ mod tests {
                 .filter_active(),
             "解除には充てる"
         );
+    }
+
+    // ===== ←/→ で親フォルダーへ・ルートの Backspace でドライブ一覧（#1482）=====
+
+    /// ←/→ が親へ行くのは左ペインの ← と右ペインの → だけ（反転すると落ちる）。
+    #[test]
+    fn side_arrow_goes_up_only_left_arrow_on_left_pane_and_right_arrow_on_right_pane() {
+        assert!(side_arrow_goes_up(0, true));
+        assert!(!side_arrow_goes_up(0, false));
+        assert!(side_arrow_goes_up(1, false));
+        assert!(!side_arrow_goes_up(1, true));
+    }
+
+    /// `ctrl_id` のペインへ通知を送る（`send` は左ペイン固定）。
+    fn send_to(state: &mut WindowState, ctrl_id: i32, code: u32) {
+        let nmhdr = NMHDR {
+            hwndFrom: HWND(std::ptr::null_mut()),
+            idFrom: ctrl_id as usize,
+            code,
+        };
+        let lparam = LPARAM(&nmhdr as *const NMHDR as isize);
+        unsafe {
+            handle(state, HWND(std::ptr::null_mut()), lparam, &nmhdr, code);
+        }
+    }
+
+    fn in_flight(state: &WindowState, pane: usize) -> bool {
+        state.ui.pane_manager.panes[pane]
+            .active_tab()
+            .in_flight_listing
+            .is_some()
+    }
+
+    /// 両ペインに `C:\Work\Sub` / `D:\Work\Sub` を据え、列挙ジョブ受け口を繋ぐ。
+    fn setup_two_panes(
+        side_arrow: bool,
+        root_backspace: bool,
+        left_path: VirtualPath,
+    ) -> (WindowState, std::sync::mpsc::Receiver<VirtualPath>) {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let mut state = create_test_state();
+        crate::presentation::windows::window_state::pane_test_support::push_second_pane(&mut state);
+        state.ui.ui_components.side_arrow_go_up = side_arrow;
+        state.ui.ui_components.root_backspace_drives = root_backspace;
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(left_path);
+        state.ui.pane_manager.panes[1]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"D:\Work\Sub")));
+        attach_list(&mut state, vec![item("child", FileType::Directory)]);
+        let requested = attach_listing_job_manager(&mut state);
+        (state, requested)
+    }
+
+    fn work_sub() -> VirtualPath {
+        VirtualPath::from_physical(PathBuf::from(r"C:\Work\Sub"))
+    }
+
+    /// 設定 on の左ペインで ← は親へ、→ は何もしない。
+    #[test]
+    fn left_arrow_goes_up_in_the_left_pane_when_enabled() {
+        use crate::presentation::constants::id;
+        use crate::presentation::itemviews::item_list_view::ILVN_LEFT_ARROW;
+
+        let (mut state, requested) = setup_two_panes(true, false, work_sub());
+        send_to(&mut state, id::LIST_VIEW, ILVN_LEFT_ARROW);
+        assert!(in_flight(&state, 0), "左ペインの ← は移動を始めるべき");
+        let path = requested
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("親フォルダーへの列挙要求が投入されるべき");
+        assert_eq!(path, VirtualPath::from_physical(PathBuf::from(r"C:\Work")));
+    }
+
+    #[test]
+    fn right_arrow_does_nothing_in_the_left_pane() {
+        use crate::presentation::constants::id;
+        use crate::presentation::itemviews::item_list_view::ILVN_RIGHT_ARROW;
+
+        let (mut state, _requested) = setup_two_panes(true, false, work_sub());
+        send_to(&mut state, id::LIST_VIEW, ILVN_RIGHT_ARROW);
+        assert!(!in_flight(&state, 0), "左ペインの → は移動しない");
+        assert!(!in_flight(&state, 1));
+    }
+
+    /// 右ペインでは → が親へ、← は何もしない。
+    #[test]
+    fn right_arrow_goes_up_in_the_right_pane_and_left_arrow_does_not() {
+        use crate::presentation::constants::id;
+        use crate::presentation::itemviews::item_list_view::{ILVN_LEFT_ARROW, ILVN_RIGHT_ARROW};
+
+        let (mut state, _requested) = setup_two_panes(true, false, work_sub());
+        send_to(&mut state, id::LIST_VIEW_2, ILVN_LEFT_ARROW);
+        assert!(!in_flight(&state, 1), "右ペインの ← は移動しない");
+        send_to(&mut state, id::LIST_VIEW_2, ILVN_RIGHT_ARROW);
+        assert!(in_flight(&state, 1), "右ペインの → は移動を始めるべき");
+        assert!(!in_flight(&state, 0), "左ペインは動かさない");
+    }
+
+    /// 既定（設定 off）では ← も何もしない。
+    #[test]
+    fn side_arrows_do_nothing_when_disabled() {
+        use crate::presentation::constants::id;
+        use crate::presentation::itemviews::item_list_view::ILVN_LEFT_ARROW;
+
+        let (mut state, _requested) = setup_two_panes(false, false, work_sub());
+        send_to(&mut state, id::LIST_VIEW, ILVN_LEFT_ARROW);
+        assert!(!in_flight(&state, 0), "設定 off では移動しない");
+    }
+
+    /// 設定 on でも、親の無い場所の ← は何もしない（「上へ」の読み直しへ落とさない）。
+    /// 落とすと矢印の押しっぱなしでルートを打鍵の数だけ再列挙する。
+    #[test]
+    fn side_arrow_does_nothing_at_a_location_without_parent() {
+        use crate::presentation::constants::id;
+        use crate::presentation::itemviews::item_list_view::ILVN_LEFT_ARROW;
+
+        let (mut state, _requested) =
+            setup_two_panes(true, false, VirtualPath::from_string("cloud://"));
+        send_to(&mut state, id::LIST_VIEW, ILVN_LEFT_ARROW);
+        assert!(!in_flight(&state, 0), "親の無い場所では読み直しも始めない");
+    }
+
+    /// 設定 on なら、親の無い場所の Backspace は `drives://` へ移動する。
+    #[test]
+    fn backspace_at_a_root_opens_the_drive_list_when_enabled() {
+        let (mut state, requested) =
+            setup_two_panes(false, true, VirtualPath::from_string("cloud://"));
+        send(&mut state, ILVN_BACKSPACE);
+        assert!(in_flight(&state, 0), "移動を始めるべき");
+        let path = requested
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("drives:// への列挙要求が投入されるべき");
+        assert_eq!(path, VirtualPath::from_string("drives://"));
+    }
+
+    /// 設定 off（既定）では、ルートの Backspace は今までどおり（親が無いので現在地の再読み込み）で、
+    /// `drives://` へは移動しない。
+    #[test]
+    fn backspace_at_a_root_does_not_open_the_drive_list_when_disabled() {
+        let root = VirtualPath::from_string("cloud://");
+        let (mut state, requested) = setup_two_panes(false, false, root.clone());
+        send(&mut state, ILVN_BACKSPACE);
+        let path = requested
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("再読み込みの列挙要求が投入されるべき");
+        assert_eq!(
+            path, root,
+            "設定 off では行き先が drives:// になってはならない"
+        );
+    }
+
+    /// 設定 on でも、親のある場所の Backspace は通常どおり親へ移動する。
+    #[test]
+    fn backspace_below_a_root_still_goes_up_when_enabled() {
+        let (mut state, requested) = setup_two_panes(false, true, work_sub());
+        send(&mut state, ILVN_BACKSPACE);
+        let path = requested
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("親フォルダーへの列挙要求が投入されるべき");
+        assert_eq!(path, VirtualPath::from_physical(PathBuf::from(r"C:\Work")));
     }
 
     /// 一覧の現在地と、`path` を持つフォルダー行 1 件を据える（検索結果の検証用）。

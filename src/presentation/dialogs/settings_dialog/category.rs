@@ -49,6 +49,7 @@ pub mod panel_keybindings;
 pub mod panel_language;
 pub mod panel_mark_presets;
 pub mod panel_migemo;
+pub mod panel_navigation;
 pub mod panel_open;
 pub mod panel_parallel;
 pub mod panel_saved_filters;
@@ -124,13 +125,24 @@ pub const CATEGORIES: &[CategorySpec] = &[
     },
     // タブ（#1992）。タブを開くときと閉じたあとの既定をまとめる。「表示」の隣に置くのは、
     // 窓の見え方の次に来るのが「その中で何枚開くか」だから。**「表示」へ足せないのが直接の
-    // 理由**でもある——あちらは 96dpi 換算の残り高さが 2px しか無く、行を 1 つも足せない
-    // （`panel_display.rs` の行表のコメント）。#1261 / #1712 の 2 件はここへ移してある。
+    // 理由**でもある——#1992 の時点のあちらは 96dpi 換算の残り高さが 2px しか無く、行を 1 つも
+    // 足せなかった（#1482 で余白ダブルクリックを「移動」へ移したので、今は 1 行ぶん空いている）。#1261 / #1712 の 2 件はここへ移してある。
     CategorySpec {
         id: "tab",
         i18n_key: "dialog-settings-category-tab",
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| panel_tab::create(hwnd, font, dpi, deps.config)),
+    },
+    // 移動（#1482）。カーソル・マウスによる移動の既定動作（端ループ・←→で親・ルートの
+    // Backspace・余白のダブルクリック）。「タブ」の隣に置くのは、どれも「一覧のどこへ動くか」
+    // の設定で、窓の見え方（「表示」）とは別の話題だから。「表示」は行の余地が乏しい。
+    CategorySpec {
+        id: "navigation",
+        i18n_key: "dialog-settings-category-navigation",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_navigation::create(hwnd, font, dpi, deps.config)
+        }),
     },
     // 起動（#1472）。起動時にどこを開くか。「表示」の隣に置くのは、窓の見え方の次に来るのが
     // 「開いた瞬間どこに居るか」だから。「表示」パネルへ足さないのは、あちらが一覧・ペインの
@@ -167,7 +179,7 @@ pub const CATEGORIES: &[CategorySpec] = &[
         }),
     },
     // 常時非表示パターン（#1457）。全フォルダー共通で一覧とツリーから外す名前の登録先。
-    // 「表示」パネルは最下端が 424/446 で満杯のため（#2015 の時点）、複数行エディットを持つ
+    // 「表示」パネルは最下端が 424/446 で満杯だったため（#2015 の時点。#1482 以降は 392）、複数行エディットを持つ
     // 独立カテゴリにした。「パターンマーク」の隣に置くのは、どちらもワイルドカードの表だから。
     CategorySpec {
         id: "global-hide",

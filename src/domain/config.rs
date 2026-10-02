@@ -748,6 +748,31 @@ impl AppConfig {
             .unwrap_or(false)
     }
 
+    /// 一覧の端で ↑↓ が反対の端へ回り込むか（#1482）。**未設定は無効**。
+    pub fn wrap_cursor(&self) -> bool {
+        self.navigation
+            .as_ref()
+            .and_then(|c| c.wrap_cursor)
+            .unwrap_or(false)
+    }
+
+    /// グループ非表示の一覧で、左ペインの ← / 右ペインの → が親フォルダーへ移動するか（#1482）。
+    /// **未設定は無効**。
+    pub fn side_arrow_goes_up(&self) -> bool {
+        self.navigation
+            .as_ref()
+            .and_then(|c| c.side_arrow_go_up)
+            .unwrap_or(false)
+    }
+
+    /// 親が無い場所で Backspace が `drives://` へ移動するか（#1482）。**未設定は無効**。
+    pub fn root_backspace_opens_drives(&self) -> bool {
+        self.navigation
+            .as_ref()
+            .and_then(|c| c.root_backspace_drives)
+            .unwrap_or(false)
+    }
+
     /// ドライブごとの最終訪問ディレクトリ（#1350）を記憶するか。**未設定は有効**。
     pub fn remember_drive_dirs(&self) -> bool {
         self.navigation
@@ -2875,6 +2900,21 @@ pub struct NavigationConfig {
     /// 場所が変わるのは現行の操作感を変える方向なので、オプトインにしてある。
     #[serde(default)]
     pub blank_double_click_go_up: Option<bool>,
+
+    /// 一覧の端で ↑↓ を押したとき反対の端へ回り込むか（#1482）。`None`/未設定は**無効**
+    /// （既定オフ＝従来どおり端で止まる）。
+    #[serde(default)]
+    pub wrap_cursor: Option<bool>,
+
+    /// グループ非表示の一覧で、左ペインの ← / 右ペインの → を親フォルダーへの移動に使うか
+    /// （#1482）。`None`/未設定は**無効**（既定オフ＝従来どおり何も起きない）。
+    #[serde(default)]
+    pub side_arrow_go_up: Option<bool>,
+
+    /// 親が無い場所（ルート）で Backspace を押したとき `drives://` へ移動するか（#1482）。
+    /// `None`/未設定は**無効**（既定オフ＝従来どおり移動せず、その場所を読み直すだけ）。
+    #[serde(default)]
+    pub root_backspace_drives: Option<bool>,
 
     /// 項目上でのダブルクリック時、押されている修飾キー（`"Ctrl"` / `"Alt+Shift"` 等の表記）に
     /// 応じて実行するコマンド名を割り当てる（#1737）。`None`/未設定は**空**（既定は従来どおり
@@ -5487,6 +5527,29 @@ auto_fit = true
         assert!(config.auto_fit_columns_enabled());
     }
 
+    /// カーソル移動の 3 トグル（#1482）は既定オフで、TOML 往復で保たれる。
+    #[test]
+    fn test_cursor_nav_toggles_default_false_and_roundtrip() {
+        let d = AppConfig::default();
+        assert!(!d.wrap_cursor());
+        assert!(!d.side_arrow_goes_up());
+        assert!(!d.root_backspace_opens_drives());
+
+        let config = AppConfig {
+            navigation: Some(NavigationConfig {
+                wrap_cursor: Some(true),
+                side_arrow_go_up: Some(true),
+                root_backspace_drives: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let loaded = roundtrip(config);
+        assert!(loaded.wrap_cursor());
+        assert!(loaded.side_arrow_goes_up());
+        assert!(loaded.root_backspace_opens_drives());
+    }
+
     /// 即時フィルター中の「上へ」でまずフィルターを解除するのはオプトイン（#1442）。
     /// セクションごと無い旧 config は従来どおり（1 回で親へ移動）。
     #[test]
@@ -7810,6 +7873,7 @@ D = \"\"
                 double_click: Some(double_click.clone()),
                 remember_drive_dirs: None,
                 remember_cursor_positions: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -7891,6 +7955,7 @@ D = \"\"
                 remember_drive_dirs: Some(false),
                 double_click: None,
                 remember_cursor_positions: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -7990,6 +8055,7 @@ color = "blue"
                 remember_drive_dirs: None,
                 double_click: None,
                 remember_cursor_positions: Some(false),
+                ..Default::default()
             }),
             ..Default::default()
         };

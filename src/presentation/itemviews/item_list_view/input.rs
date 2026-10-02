@@ -8,6 +8,69 @@
 
 use super::*;
 use crate::presentation::keyboard::binding::Modifiers;
+#[cfg(not(test))]
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+/// 一覧の端で ↑↓ が反対の端へ回り込むか（#1482）。ビューは config を持たないので、
+/// アプリ全体の 1 つの設定をプロセス全体のフラグで受ける（`name_sort` と同型）。既定は無効。
+#[cfg(not(test))]
+static WRAP_CURSOR: AtomicBool = AtomicBool::new(false);
+
+// テストビルドではスレッドごとに持つ。プロセス全体のフラグのままだと、並列に走る別テストの
+// `WindowState::new`（→ `UIComponents::apply_cursor_navigation` → `set_cursor_wrap(false)`）が、
+// 端ループを有効にしてキーを送っている最中のテストのフラグを書き戻してしまう。Mutex で直列化
+// しても、初期化側はロックに参加しないので隔離にならない。ビューのウィンドウプロシージャは
+// ビューを作ったテストのスレッドで走るので、スレッドローカルで読み書きが閉じる。
+#[cfg(test)]
+thread_local! {
+    static WRAP_CURSOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 端ループが有効か。
+pub fn cursor_wrap_enabled() -> bool {
+    #[cfg(not(test))]
+    {
+        WRAP_CURSOR.load(AtomicOrdering::Relaxed)
+    }
+    #[cfg(test)]
+    {
+        WRAP_CURSOR.with(|c| c.get())
+    }
+}
+
+/// 端ループの有効/無効を設定する。起動時の設定反映と `SettingsChanged` で呼ぶ。
+pub fn set_cursor_wrap(enabled: bool) {
+    #[cfg(not(test))]
+    WRAP_CURSOR.store(enabled, AtomicOrdering::Relaxed);
+    #[cfg(test)]
+    WRAP_CURSOR.with(|c| c.set(enabled));
+}
+
+/// テストの間だけ端ループの有効/無効を固定する RAII ガード（#1482）。`Drop` で元の値へ戻す。
+///
+/// テストビルドのフラグはスレッドローカル（上記）なので、他のテストとの隔離にロックは要らない。
+/// 戻すのは、同じスレッドで後から走るテストへ値を持ち越さないため（テストランナーはスレッドを
+/// 使い回すことがある）。
+#[cfg(test)]
+pub(crate) struct CursorWrapGuard {
+    previous: bool,
+}
+
+#[cfg(test)]
+impl CursorWrapGuard {
+    pub(crate) fn set(enabled: bool) -> Self {
+        let previous = cursor_wrap_enabled();
+        set_cursor_wrap(enabled);
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for CursorWrapGuard {
+    fn drop(&mut self) {
+        set_cursor_wrap(self.previous);
+    }
+}
 
 /// 左クリックを選択操作へ変換する。チェックボックス領域・行・余白を判別する。
 pub(super) fn handle_click(
@@ -242,6 +305,8 @@ pub(super) fn handle_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
 
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     let page = page_rows(state);
+    // 端ループ（#1482）は入口で 1 回だけ読み、以降は引数で運ぶ（純関数を静的状態から切り離す）。
+    let wrap = cursor_wrap_enabled();
 
     let outcome = if vk == VK_HOME.0 {
         // 現行 handle_home_key と同じく、Home は全チェックのトグル。
@@ -255,7 +320,7 @@ pub(super) fn handle_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
             None => return,
         }
     } else if let Some(nav) = nav_from_vk(vk, state.mode == ViewMode::Grid) {
-        apply_nav(hwnd, state, nav, shift, page);
+        apply_nav(hwnd, state, nav, shift, page, wrap);
         return;
     } else {
         return;
@@ -265,11 +330,32 @@ pub(super) fn handle_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
 
 /// 解決済みの [`NavKey`] を適用する（詳細/グリッド、ツリー以外）。`vk` からの変換
 /// （[`nav_from_vk`]）を経由しない呼び出し（`ILVM_NAV_EDGE`, #1390）とも共有する。
-fn apply_nav(hwnd: HWND, state: &mut ViewState, nav: NavKey, shift: bool, page: usize) {
+///
+/// `wrap` は端ループ（#1482）。先頭の ↑ / 末尾の ↓ を反対の端のアイテムへ回す（[`wrap_target`]）。
+fn apply_nav(hwnd: HWND, state: &mut ViewState, nav: NavKey, shift: bool, page: usize, wrap: bool) {
     // グリッドでグループ表示中（#1291）は幾何から行き先を引き直す。末尾のセル行が列数に
     // 満たないため、`±列数` の算術ではグループ境界を跨いだ瞬間に別グループの途中へ飛ぶ。
     if state.mode == ViewMode::Grid && state.layouter.group_layout().is_some() {
-        grid_group_nav(hwnd, state, nav, shift, page);
+        grid_group_nav(hwnd, state, nav, shift, page, wrap);
+        return;
+    }
+    // 端ループ（#1482）。グリッドのグループ表示は見出しも停留点なので、ここでは回さず
+    // `grid_group_nav` の「行き先が無い」端と見出し上の `wrap_keep` に任せる——先頭アイテムで
+    // 回すと、先頭の見出しや末尾の畳んだグループの見出しへ ↑ / ↓ で入れなくなる。
+    if let Some(target) = wrap_target(
+        nav,
+        state.selection.current(),
+        state.selection.count(),
+        shift,
+        wrap,
+    ) {
+        let outcome = match state.model.as_deref() {
+            Some(model) => {
+                ItemListController::on_move_to(&mut state.selection, model, target, false)
+            }
+            None => return,
+        };
+        apply_outcome(hwnd, state, outcome);
         return;
     }
     // グリッド（#535）は上下＝列数刻み・左右＝1 刻み。行ベースは列数 1（左右は未マップ）。
@@ -318,7 +404,8 @@ pub(super) fn handle_edge_nav(hwnd: HWND, state: &mut ViewState, to_end: bool, e
         apply_outcome(hwnd, state, outcome);
         return;
     }
-    apply_nav(hwnd, state, nav, extend, page);
+    // Home / End は端ループの対象外なので wrap は常に false。
+    apply_nav(hwnd, state, nav, extend, page, false);
 }
 
 /// グリッドでグループ表示中のフォーカス移動（#1291）。
@@ -330,7 +417,16 @@ pub(super) fn handle_edge_nav(hwnd: HWND, state: &mut ViewState, to_end: bool, e
 ///
 /// **Shift による範囲拡張のときは見出しを踏まない。** 選択できない要素で範囲選択が止まると、
 /// 「Shift+↓ を押し続けても選択が伸びない」になる。
-fn grid_group_nav(hwnd: HWND, state: &mut ViewState, nav: NavKey, shift: bool, page: usize) {
+///
+/// `wrap` が有効で、↑ / ↓ の行き先が無い端（`target` が `None`）なら反対の端のアイテムへ回す（#1482）。
+fn grid_group_nav(
+    hwnd: HWND,
+    state: &mut ViewState,
+    nav: NavKey,
+    shift: bool,
+    page: usize,
+    wrap: bool,
+) {
     let count = state.selection.count();
     if count == 0 {
         return;
@@ -390,8 +486,74 @@ fn grid_group_nav(hwnd: HWND, state: &mut ViewState, nav: NavKey, shift: bool, p
             apply_outcome(hwnd, state, outcome);
         }
         Some(GridSpot::Header(g)) => group_focus::move_to_header(hwnd, state, g),
-        // 行き先が無い（先頭ブロックの先頭行から ↑ 等）。選択もスクロールも動かさない。
-        None => {}
+        // 行き先が無い（先頭ブロックの先頭行から ↑ 等）。端ループが有効なら反対の端へ回す。
+        // 無効なら選択もスクロールも動かさない。
+        None => {
+            if let Some(target) = wrap_edge_target(nav, shift, wrap, last) {
+                let outcome = match state.model.as_deref() {
+                    Some(model) => {
+                        ItemListController::on_move_to(&mut state.selection, model, target, false)
+                    }
+                    None => return,
+                };
+                apply_outcome(hwnd, state, outcome);
+            }
+        }
+    }
+}
+
+/// 詳細表示・グループ無しの ←/→（修飾キー無し）を親へ送る通知コード（#1482）。
+///
+/// 親が「親フォルダーへ」に使えるのは、他に使い道の無い場面だけ: グリッドの ←/→ は水平移動、
+/// ツリーは展開/折り畳み、グループ表示の ←/→ は見出しの折りたたみ（#1292）。Shift / Ctrl 付きは
+/// 範囲選択・ユーザー割当に使われうるので送らない。
+pub(super) fn side_arrow_notification(
+    vk: u16,
+    mode: ViewMode,
+    grouped: bool,
+    shift: bool,
+    ctrl: bool,
+) -> Option<u32> {
+    if mode != ViewMode::List || grouped || shift || ctrl {
+        return None;
+    }
+    match vk {
+        v if v == VK_LEFT.0 => Some(ILVN_LEFT_ARROW),
+        v if v == VK_RIGHT.0 => Some(ILVN_RIGHT_ARROW),
+        _ => None,
+    }
+}
+
+/// 端ループ（#1482）の行き先。先頭アイテムの ↑ は末尾、末尾アイテムの ↓ は先頭。
+///
+/// 回すのは Shift 無しの ↑ / ↓ だけ（範囲選択を反対端へ飛ばさない。PageUp/Down・Home/End・
+/// ←/→ は端で止まる）。`wrap` が無効・件数 0・フォーカス未確定なら `None`。
+fn wrap_target(
+    nav: NavKey,
+    current: Option<usize>,
+    count: usize,
+    shift: bool,
+    wrap: bool,
+) -> Option<usize> {
+    let current = current?;
+    let last = count.checked_sub(1)?;
+    match nav {
+        NavKey::Up if current == 0 => wrap_edge_target(nav, shift, wrap, last),
+        NavKey::Down if current == last => wrap_edge_target(nav, shift, wrap, last),
+        _ => None,
+    }
+}
+
+/// 端に着いている前提で、↑ / ↓ が回る先（↑ は末尾 `last`、↓ は先頭 0）。回さない条件は
+/// [`wrap_target`] と共通（Shift 中・`wrap` 無効・↑ / ↓ 以外）。
+fn wrap_edge_target(nav: NavKey, shift: bool, wrap: bool, last: usize) -> Option<usize> {
+    if !wrap || shift {
+        return None;
+    }
+    match nav {
+        NavKey::Up => Some(last),
+        NavKey::Down => Some(0),
+        _ => None,
     }
 }
 
@@ -536,6 +698,82 @@ fn apply_outcome(hwnd: HWND, state: &mut ViewState, outcome: InputOutcome) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ←/→ の通知（#1482）は List・グループ無し・修飾キー無しのときだけ（どれかを外すと落ちる）。
+    #[test]
+    fn side_arrow_notification_only_for_plain_ungrouped_list() {
+        let n = side_arrow_notification;
+        assert_eq!(
+            n(VK_LEFT.0, ViewMode::List, false, false, false),
+            Some(ILVN_LEFT_ARROW)
+        );
+        assert_eq!(
+            n(VK_RIGHT.0, ViewMode::List, false, false, false),
+            Some(ILVN_RIGHT_ARROW)
+        );
+        // グリッド（水平移動）・ツリー（展開）・グループ表示（折りたたみ）は奪わない。
+        assert_eq!(n(VK_LEFT.0, ViewMode::Grid, false, false, false), None);
+        assert_eq!(n(VK_RIGHT.0, ViewMode::Tree, false, false, false), None);
+        assert_eq!(n(VK_LEFT.0, ViewMode::List, true, false, false), None);
+        // 修飾キー付き。
+        assert_eq!(n(VK_LEFT.0, ViewMode::List, false, true, false), None);
+        assert_eq!(n(VK_RIGHT.0, ViewMode::List, false, false, true), None);
+        // 他のキー。
+        assert_eq!(n(VK_UP.0, ViewMode::List, false, false, false), None);
+    }
+
+    /// 端ループのフラグを有効にしているテストの最中に、別スレッドのテストが `WindowState::new`
+    /// 相当の `set_cursor_wrap(false)` を呼んでも、こちらの値は崩れない（PR#2383 の P2。
+    /// プロセス全体のフラグへ戻すと落ちる）。
+    #[test]
+    fn cursor_wrap_flag_is_not_overwritten_by_another_test_thread() {
+        let _guard = CursorWrapGuard::set(true);
+        std::thread::spawn(|| set_cursor_wrap(false))
+            .join()
+            .expect("別スレッドの書き込み");
+        assert!(cursor_wrap_enabled(), "別スレッドの書き込みが漏れている");
+    }
+
+    /// 端ループ（#1482）: 先頭の ↑ は末尾、末尾の ↓ は先頭へ回る。
+    #[test]
+    fn wrap_target_wraps_up_at_first_and_down_at_last() {
+        assert_eq!(wrap_target(NavKey::Up, Some(0), 5, false, true), Some(4));
+        assert_eq!(wrap_target(NavKey::Down, Some(4), 5, false, true), Some(0));
+        // 1 件だけなら自分自身へ回る（件数 1 でも落ちない）。
+        assert_eq!(wrap_target(NavKey::Up, Some(0), 1, false, true), Some(0));
+    }
+
+    /// 端以外・Shift・wrap 無効・件数 0・PageUp/Down 等・フォーカス未確定では回らない
+    /// （どれかが Some になったら落ちる）。
+    #[test]
+    fn wrap_target_is_none_unless_plain_up_down_at_the_edge() {
+        // 途中の行。
+        assert_eq!(wrap_target(NavKey::Up, Some(2), 5, false, true), None);
+        assert_eq!(wrap_target(NavKey::Down, Some(2), 5, false, true), None);
+        // 反対側の端。
+        assert_eq!(wrap_target(NavKey::Down, Some(0), 5, false, true), None);
+        assert_eq!(wrap_target(NavKey::Up, Some(4), 5, false, true), None);
+        // Shift 中は範囲選択なので回さない。
+        assert_eq!(wrap_target(NavKey::Up, Some(0), 5, true, true), None);
+        assert_eq!(wrap_target(NavKey::Down, Some(4), 5, true, true), None);
+        // wrap 無効。
+        assert_eq!(wrap_target(NavKey::Up, Some(0), 5, false, false), None);
+        // 件数 0・フォーカス未確定。
+        assert_eq!(wrap_target(NavKey::Up, Some(0), 0, false, true), None);
+        assert_eq!(wrap_target(NavKey::Up, None, 5, false, true), None);
+        // 上下以外のキーは端でも止まる。
+        for nav in [
+            NavKey::PageUp,
+            NavKey::PageDown,
+            NavKey::Home,
+            NavKey::End,
+            NavKey::Left,
+            NavKey::Right,
+        ] {
+            assert_eq!(wrap_target(nav, Some(0), 5, false, true), None);
+            assert_eq!(wrap_target(nav, Some(4), 5, false, true), None);
+        }
+    }
 
     #[test]
     fn nav_from_vk_maps_navigation_keys_only() {

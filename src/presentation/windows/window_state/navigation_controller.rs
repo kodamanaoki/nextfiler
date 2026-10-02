@@ -1006,6 +1006,34 @@ impl NavigationController {
             && super::OmnibarController::clear_filter_if_filtering(state, window)
     }
 
+    /// 一覧の Backspace（`ILVN_BACKSPACE`）での「上へ」（#1482）。
+    ///
+    /// 通常は [`navigate_go_up`](Self::navigate_go_up) と同じ。設定
+    /// （`[navigation] root_backspace_drives`）が on で、現在地が親の無い場所なら `drives://` へ
+    /// 移動する。即時フィルターの 1 段目（#1442）は先に判定する（解除で終わるなら移動しない）。
+    /// ツールバーの「上へ」・`go-up` コマンド・ツリーの Backspace はここを通らない。
+    pub fn navigate_go_up_from_backspace(state: &mut WindowState, window: HWND, pane_index: usize) {
+        if Self::clear_filter_instead_of_going_up(state, window, pane_index) {
+            return;
+        }
+        if state.ui.ui_components.root_backspace_drives {
+            let opens_drives = state
+                .ui
+                .pane_manager
+                .panes
+                .get(pane_index)
+                .is_some_and(|pane| backspace_opens_drive_list(pane.get_current_path()));
+            if opens_drives {
+                let drives = VirtualPath::from_string(
+                    crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH,
+                );
+                Self::navigate_to_path(state, window, pane_index, drives, None);
+                return;
+            }
+        }
+        Self::navigate_go_up_ignoring_filter(state, window, pane_index);
+    }
+
     /// 即時フィルター（#1442）を見ずに必ず親フォルダーへ移動する。
     ///
     /// 呼ぶのは「行を選んで開く」経路（`..` 行の Enter / ダブルクリック）とドラッグ滞留の
@@ -1584,6 +1612,20 @@ impl NavigationController {
     }
 }
 
+/// Backspace が「上へ」でなく `drives://`（ドライブ一覧）を開く場所か（#1482）。
+///
+/// 親が無い場所（`\\server\share`・`cloud://` 等のクラウドのルート）で真。ドライブ一覧
+/// 自身は既に着いているので偽。検索結果などの合成ビュー（`is_synthetic_view`）は親が無くても
+/// 偽にする——押した利用者は「検索を出る」つもりで、別の場所へは飛ばさない。
+fn backspace_opens_drive_list(path: &VirtualPath) -> bool {
+    path.parent().is_none()
+        && !path.is_synthetic_view()
+        && path
+            != &VirtualPath::from_string(
+                crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH,
+            )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1595,6 +1637,36 @@ mod tests {
     use crate::tests::mocks::{CapturingFileOperationNotifier, MockFileSystem};
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    /// Backspace がドライブ一覧を開く場所の規則（#1482）。
+    #[test]
+    fn backspace_opens_drive_list_only_at_a_parentless_real_location() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        // 親の無い場所は真。
+        assert!(backspace_opens_drive_list(&VirtualPath::from_string(
+            r"\\server\share"
+        )));
+        assert!(backspace_opens_drive_list(&VirtualPath::from_string(
+            "cloud://"
+        )));
+        // ドライブ一覧自身は偽（既に着いている）。
+        assert!(!backspace_opens_drive_list(&VirtualPath::from_string(
+            "drives://"
+        )));
+        // 親のある場所・ドライブのルートは偽（通常の「上へ」/ 既存挙動）。
+        assert!(!backspace_opens_drive_list(&VirtualPath::from_string(
+            r"C:\Work"
+        )));
+        assert!(!backspace_opens_drive_list(&VirtualPath::from_string(
+            r"C:\"
+        )));
+        // 検索結果などの合成ビューは偽。
+        assert!(!backspace_opens_drive_list(&VirtualPath::Search {
+            base: Box::new(VirtualPath::from_string("cloud://")),
+            query: Box::new(SearchQuery::new("x")),
+        }));
+    }
 
     /// ドライブ巡回の行き先の規則（#1491）。
     ///
@@ -2121,6 +2193,7 @@ mod tests {
                     remember_drive_dirs: Some(false),
                     double_click: None,
                     remember_cursor_positions: None,
+                    ..Default::default()
                 }),
                 ..Default::default()
             })));
