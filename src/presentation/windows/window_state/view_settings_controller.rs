@@ -115,16 +115,19 @@ impl ViewSettingsController {
         true
     }
 
-    /// 列の自動非表示（#1422）の有効/無効を反映する。差分があれば旗を立て替え、全ペイン全タブの
-    /// 一覧へ列構成の引き直し（`refresh_column_layout`）を要求して `true`。同値なら何もせず `false`。
+    /// 列の自動非表示（#1422）の有効/無効を反映し、この窓の全ペイン全タブの一覧へ列構成の
+    /// 判定し直し（`refresh_column_layout`）を要求する。旗が切り替わったら `true`。
     ///
     /// 一覧はタブごとに別のビューを持つので、背面のタブにも届ける（切り替えた瞬間に古い列構成の
     /// まま残らないように）。
+    ///
+    /// **旗が同値でも一覧への要求は止めない。** 設定の変更は全窓へ `SettingsChanged` で配られ
+    /// （#798）、窓ごとにここを通るが、旗はプロセスに 1 つなので 2 窓目以降は必ず「同値」になる。
+    /// 差分で早期 return すると、最初に処理した窓の一覧しか切り替わらない。判定し直しは見える列が
+    /// 変わらなければ何もしないので、同値で呼んでも無駄はほぼ無い。
     pub fn apply_auto_hide_columns(state: &mut WindowState, want: bool) -> bool {
         use crate::presentation::itemviews::item_list_view;
-        if want == item_list_view::auto_hide_columns_enabled() {
-            return false;
-        }
+        let changed = want != item_list_view::auto_hide_columns_enabled();
         item_list_view::set_auto_hide_columns_enabled(want);
         for pane in state.ui.pane_manager.panes.iter() {
             for tab in &pane.tabs {
@@ -133,7 +136,7 @@ impl ViewSettingsController {
                 }
             }
         }
-        true
+        changed
     }
 
     /// アクティブペインのコンテンツビューを List ⇄ Grid で切り替える（#535）。切替後がグリッドなら
@@ -990,7 +993,7 @@ mod tests {
         );
     }
 
-    /// 列の自動非表示の切り替えが**アクティブでないタブの一覧にも**届き、同値なら何もしない（#1422）。
+    /// 列の自動非表示の切り替えが**アクティブでないタブの一覧にも**届く（#1422）。
     #[test]
     fn applying_auto_hide_reaches_every_tab() {
         use crate::presentation::itemviews::item_list_view::AutoHideGuard;
@@ -1001,19 +1004,10 @@ mod tests {
         let mut state = create_test_state();
         seed(&mut state, 5, 5);
         let hidden = state.ui.pane_manager.panes[0]
-            .add_tab(VirtualPath::from_physical(PathBuf::from("C:\\other")));
+            .add_tab(VirtualPath::from_physical(PathBuf::from(r"C:\other")));
         let mock = MockListView::new();
         let hidden_calls = mock.calls.clone();
         state.ui.pane_manager.panes[0].tabs[hidden].list_view = Some(Box::new(mock));
-
-        assert!(
-            !ViewSettingsController::apply_auto_hide_columns(&mut state, true),
-            "同値なら何もせず false"
-        );
-        assert!(
-            hidden_calls.lock().unwrap().is_empty(),
-            "同値なら何も積まれない"
-        );
 
         assert!(ViewSettingsController::apply_auto_hide_columns(
             &mut state, false
@@ -1025,6 +1019,41 @@ mod tests {
                 .iter()
                 .any(|c| c == "refresh_column_layout"),
             "背面のタブの一覧にも届く"
+        );
+    }
+
+    /// 設定の変更は全窓へ配られ、窓ごとにここを通る（#798）。旗はプロセスに 1 つなので
+    /// **2 窓目は必ず「同値」で呼ばれる**——それでも一覧へは届く（#1422）。差分で早期 return
+    /// すると、最初に処理した窓しか列構成が切り替わらない。
+    #[test]
+    fn applying_auto_hide_reaches_the_second_window_too() {
+        use crate::presentation::itemviews::item_list_view::AutoHideGuard;
+        use crate::tests::mocks::ui_mock::MockListView;
+
+        let _guard = AutoHideGuard::set(true);
+        let mut first = create_test_state();
+        seed(&mut first, 5, 5);
+        let mut second = create_test_state();
+        seed(&mut second, 5, 5);
+        let mock = MockListView::new();
+        let second_calls = mock.calls.clone();
+        second.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+
+        assert!(
+            ViewSettingsController::apply_auto_hide_columns(&mut first, false),
+            "1 窓目で旗が切り替わる"
+        );
+        assert!(
+            !ViewSettingsController::apply_auto_hide_columns(&mut second, false),
+            "2 窓目では旗はもう同値"
+        );
+        assert!(
+            second_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "refresh_column_layout"),
+            "同値でも 2 窓目の一覧へ届く"
         );
     }
 

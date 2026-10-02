@@ -377,8 +377,9 @@ pub(super) fn autofit(hwnd: HWND, target: Target) -> bool {
     apply(state, &widths);
     // 全列を内容へ合わせると合計がクライアント幅を超えうる。そのときは優先度の低い列から
     // 隠す（#1422）。1 列だけのときは判定しない——合わせた当の列が真っ先に消えることがある
-    // （`refresh_auto_hide` の doc）。隠すと `install_metrics` が印を立てるので、常時
-    // オートフィットは残った列で 1 度だけ合わせ直し、そこで列が変わらず止まる。
+    // （`refresh_auto_hide` の doc）。隠すと `install_metrics` が印を立てるが、各列の幅は
+    // 他の列に依存せず残った列はもう合っているので、常時オートフィットの `run_pending` が
+    // 直後に印を落としてそこで止まる（合わせ直しは起きない）。
     if target == Target::All {
         super::refresh_auto_hide(state);
     }

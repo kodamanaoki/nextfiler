@@ -44,11 +44,11 @@ const ROW_TOOLBAR: (i32, i32, i32, i32) = (16, 78, 300, 24);
 const ROW_STATUS_BAR: (i32, i32, i32, i32) = (16, 109, 300, 24);
 const ROW_DIM_INACTIVE_PANE: (i32, i32, i32, i32) = (16, 140, 300, 24);
 const ROW_ALTERNATING_ROWS: (i32, i32, i32, i32) = (16, 171, 420, 24);
-// 群と群のあいだも 8px（行間と同じ）にしてある。#1829 の 1 行を足した時点で最下端が
+// 群と群のあいだも行間と同じ隙間にしてある。#1829 の 1 行を足した時点で最下端が
 // `BUTTON_AREA_TOP`（446）を超え、残り 2px まで詰まっていた——#1992 でタブの 4 行
 // （新規タブで開く場所・既存タブへの合流）を「タブ」カテゴリへ移し、116px を空けた。
-// #1422 で 1 行足した際、最下端が 456 になり `BUTTON_AREA_TOP` を超えるので、行の間隔を
-// 32px から 31px（隙間 7px）へ詰め直した（最下端 443）。
+// #1422 で 1 行足すと、行ピッチ 32px（隙間 8px）のままでは最下端が 456 になり
+// `BUTTON_AREA_TOP` を超える。そこで行ピッチを 31px（隙間 7px）へ詰め直した（最下端 443）。
 // 次に行を足すときも `the_rows_stack_without_overlapping_inside_the_panel` が超過を落とす。
 const ROW_NATURAL_SORT: (i32, i32, i32, i32) = (16, 202, 360, 24);
 const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 233, 420, 24);

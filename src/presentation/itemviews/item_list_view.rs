@@ -4970,6 +4970,119 @@ mod tests {
         );
     }
 
+    /// 列の自動非表示（#1422）を実物のビューで固定する。純関数（`auto_hide::effective_columns`）の
+    /// 規則ではなく、**配線**——`WM_SIZE` の判定し直し・ドラッグ中の見送り・`Layouter` ごと
+    /// 差し替える経路での列の入れ直し・設定の切替——を守る。
+    ///
+    /// 描画は `state.metrics.columns`、当たり判定は `state.layouter` の列を見るので、両者の
+    /// 合計幅が一致することも毎回表明する（`install_metrics` の `Some(layouter)` 枝で絞った列を
+    /// 入れ直し忘れると、見えない列の上でクリックが当たる）。
+    #[test]
+    fn auto_hide_follows_the_client_width_through_the_view() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE,
+            WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let _guard = auto_hide::AutoHideGuard::set(true);
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                800,
+                600,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let hwnd = view.handle;
+        let resize = |width: i32| unsafe {
+            let _ = SetWindowPos(hwnd, None, 0, 0, width, 600, SWP_NOZORDER);
+        };
+        // 見えている列と、描画側・当たり判定側の合計幅。
+        let shown = || {
+            let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+            let ids: Vec<ColumnId> = state.metrics.columns.iter().map(|c| c.column).collect();
+            let painted: i32 = state.metrics.columns.iter().map(|c| c.width).sum();
+            assert_eq!(
+                state.layouter.total_columns_width(),
+                painted,
+                "当たり判定の列が描画の列と食い違う"
+            );
+            ids
+        };
+
+        resize(4000);
+        assert_eq!(shown(), default_visible_columns(), "広ければ全列");
+        let (name_w, modified_w, frame) = {
+            let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+            // 窓幅とクライアント幅の差（縦スクロールバー等）。判定はクライアント幅で行う。
+            let frame = 4000 - state.client_width;
+            let w = |id| {
+                state
+                    .metrics
+                    .columns
+                    .iter()
+                    .find(|c| c.column == id)
+                    .map(|c| c.width)
+                    .expect("列が無い")
+            };
+            (w(columns::NAME), w(columns::MODIFIED), frame)
+        };
+        // 名前と更新日時だけが入る幅。種類 → サイズの順に外れる。
+        let narrow = name_w + modified_w + 1 + frame;
+        let kept = vec![columns::NAME, columns::MODIFIED];
+
+        resize(narrow);
+        assert_eq!(shown(), kept, "狭めると優先度の低い列から外れる");
+        resize(4000);
+        assert_eq!(shown(), default_visible_columns(), "広げれば戻る");
+
+        // ドラッグ中は判定しない（`ColResize` は並び順 index で列を持つ）。
+        resize(narrow);
+        if let Some(state) = unsafe { state_mut(hwnd) } {
+            state.columns.resize = Some(ColResize {
+                col_index: 0,
+                start_x: 0,
+                orig_width: name_w,
+            });
+        }
+        resize(4000);
+        assert_eq!(shown(), kept, "ドラッグ中は列を増減しない");
+        if let Some(state) = unsafe { state_mut(hwnd) } {
+            state.columns.resize = None;
+        }
+
+        // `Layouter` ごと差し替える経路（表示モード切替）でも絞った列が入る。
+        resize(narrow);
+        let _ = apply_display_geometry(hwnd, Some(ViewMode::Grid), None);
+        let _ = apply_display_geometry(hwnd, Some(ViewMode::List), None);
+        assert_eq!(
+            shown(),
+            kept,
+            "表示モードを往復しても狭いままなら外れたまま"
+        );
+
+        // 設定を切れば、狭いままでも全列へ戻る。
+        set_auto_hide_columns_enabled(false);
+        view.refresh_column_layout();
+        assert_eq!(shown(), default_visible_columns(), "無効なら外さない");
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
     /// 右ボタンの押下の振り分け（#1436）を実物のビューへ送って固定する。
     ///
     /// 既定設定では**行の上は右ドラッグの保留**（#590）、余白はジェスチャの追跡。ダブルクリック
