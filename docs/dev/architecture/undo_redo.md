@@ -139,7 +139,9 @@ Application   JobManager (job_manager.rs)
 未対サロゲートを含む名前（#1563）へは戻せない。記録の `old_name` は一覧の表示名で U+FFFD に落ちており、
 それを `RestoreName`（構文の検証だけ, #2366）で戻すと元の名前ではない別の名前を黙って作る。判定は
 `old_name` ではなく実名を失っていない `old_path` で行う。一括は 1 バッチ = 1 操作なので、1 件でも
-該当すれば全体を不可にする（`UpdateTimestamps` と同じ扱い）。
+該当すれば全体を不可にする（`UpdateTimestamps` と同じ扱い）。記録は履歴に残るので、ほかの非可逆
+操作と同じく `Z` はそこで止まり（`NotReversible`、古い操作を飛び越えない）、それより前の操作は戻せない。
+正確に戻せない名前へ近似で戻すより、止まる方を選んでいる。
 
 `Copy`/`Move`/`Delete` は「レコードを作る時点」で可逆条件を判定し、満たさなければ別物
 （`Opaque` または `trash_paths` 空の `Delete`）に倒す。`is_undoable` 側はその結果を読むだけ。

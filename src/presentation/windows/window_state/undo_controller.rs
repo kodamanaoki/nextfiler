@@ -1347,7 +1347,9 @@ enum HistoryDirection {
 enum StepDecision {
     /// スタックが空（履歴端）。
     Empty,
-    /// 先頭が非可逆（`is_undoable() == false`、現状 `Opaque`）。古い操作を飛び越えない。
+    /// 先頭が非可逆（`is_undoable() == false`。`Opaque` のほか、可逆条件を満たさなかった
+    /// `Delete` / `Rename` / `BatchRename` 等。判定は [`OperationRecord::is_undoable`]）。
+    /// 古い操作を飛び越えない。
     NotReversible,
     /// 逆操作/再適用の対象がローカル上に不在。当該レコードを破棄して安全失敗する。
     TargetMissing,
