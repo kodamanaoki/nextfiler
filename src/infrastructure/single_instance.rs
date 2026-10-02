@@ -495,8 +495,10 @@ mod tests {
     #[test]
     fn new_window_switch_is_not_a_path() {
         use std::ffi::OsString;
-        let (switches, rest) =
-            split_switches(vec![OsString::from("--new-window"), OsString::from(r"C:\a")]);
+        let (switches, rest) = split_switches(vec![
+            OsString::from("--new-window"),
+            OsString::from(r"C:\a"),
+        ]);
         assert!(switches.new_window);
         assert_eq!(rest, vec![OsString::from(r"C:\a")]);
         // 短い綴りも同じ。位置はどこでもよい。
