@@ -1540,6 +1540,13 @@ pub unsafe fn handle(
             config.auto_fit_columns_enabled(),
         );
 
+        // 列の自動非表示（#1422）の反映。差分判定と全ペイン全タブへの再計算は
+        // `apply_auto_hide_columns` が担う。
+        crate::presentation::windows::window_state::ViewSettingsController::apply_auto_hide_columns(
+            state,
+            config.auto_hide_columns_enabled(),
+        );
+
         // 並列実行（#1475）の反映。旗は投入時に読まれるので、以後の投入から効く。
         if let Some(jm) = &state.services.job_manager {
             jm.set_parallel_transfers(config.parallel_transfers());

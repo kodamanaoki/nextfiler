@@ -30,6 +30,7 @@ pub const ID_CHECK_TOOLBAR: i32 = 410;
 pub const ID_CHECK_STATUS_BAR: i32 = 411;
 pub const ID_CHECK_ALTERNATING_ROWS: i32 = 412;
 pub const ID_CHECK_AUTO_FIT_COLUMNS: i32 = 413;
+pub const ID_CHECK_AUTO_HIDE_COLUMNS: i32 = 414;
 // スライドショーの間隔（#2015）は上の空き番から 2 つ使う。
 pub const ID_LABEL_PREVIEW_SLIDESHOW_INTERVAL: i32 = 403;
 pub const ID_EDIT_PREVIEW_SLIDESHOW_INTERVAL: i32 = 404;
@@ -38,33 +39,37 @@ pub const ID_EDIT_PREVIEW_SLIDESHOW_INTERVAL: i32 = 404;
 // 見る。** 座標を両方へ書いていたため、#1505 で 2 行足したときに `reposition` 側が旧座標のまま
 // 取り残された（DPI 変更でパネルが崩れる）——レビュー指摘。`panel_theme.rs` と同じ流儀。
 const ROW_DUAL_PANE: (i32, i32, i32, i32) = (16, 16, 220, 24);
-const ROW_TREE_VIEW: (i32, i32, i32, i32) = (16, 48, 220, 24);
-const ROW_TOOLBAR: (i32, i32, i32, i32) = (16, 80, 300, 24);
-const ROW_STATUS_BAR: (i32, i32, i32, i32) = (16, 112, 300, 24);
-const ROW_DIM_INACTIVE_PANE: (i32, i32, i32, i32) = (16, 144, 300, 24);
-const ROW_ALTERNATING_ROWS: (i32, i32, i32, i32) = (16, 176, 420, 24);
+const ROW_TREE_VIEW: (i32, i32, i32, i32) = (16, 47, 220, 24);
+const ROW_TOOLBAR: (i32, i32, i32, i32) = (16, 78, 300, 24);
+const ROW_STATUS_BAR: (i32, i32, i32, i32) = (16, 109, 300, 24);
+const ROW_DIM_INACTIVE_PANE: (i32, i32, i32, i32) = (16, 140, 300, 24);
+const ROW_ALTERNATING_ROWS: (i32, i32, i32, i32) = (16, 171, 420, 24);
 // 群と群のあいだも 8px（行間と同じ）にしてある。#1829 の 1 行を足した時点で最下端が
 // `BUTTON_AREA_TOP`（446）を超え、残り 2px まで詰まっていた——#1992 でタブの 4 行
 // （新規タブで開く場所・既存タブへの合流）を「タブ」カテゴリへ移し、116px を空けた。
+// #1422 で 1 行足した際、最下端が 456 になり `BUTTON_AREA_TOP` を超えるので、行の間隔を
+// 32px から 31px（隙間 7px）へ詰め直した（最下端 443）。
 // 次に行を足すときも `the_rows_stack_without_overlapping_inside_the_panel` が超過を落とす。
-const ROW_NATURAL_SORT: (i32, i32, i32, i32) = (16, 208, 360, 24);
-const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 240, 420, 24);
-const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 272, 420, 24);
-const ROW_AUTO_FIT_COLUMNS: (i32, i32, i32, i32) = (16, 304, 420, 24);
-// プレビューのファイル送りで隣のフォルダーへ続けて閲覧するか（#1408）。オートフィットの直後、
-// 8px 空けて 304 + 32 = 336。ラベルが長いので幅は 460。
-const ROW_PREVIEW_ADVANCE_ACROSS_FOLDERS: (i32, i32, i32, i32) = (16, 336, 460, 24);
+const ROW_NATURAL_SORT: (i32, i32, i32, i32) = (16, 202, 360, 24);
+const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 233, 420, 24);
+const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 264, 420, 24);
+const ROW_AUTO_FIT_COLUMNS: (i32, i32, i32, i32) = (16, 295, 420, 24);
+// プレビューのファイル送りで隣のフォルダーへ続けて閲覧するか（#1408）。自動非表示の直後。
+// ラベルが長いので幅は 460。
+// 幅が足りないとき優先度の低い列から自動で隠すか（#1422）。オートフィットの直後。
+const ROW_AUTO_HIDE_COLUMNS: (i32, i32, i32, i32) = (16, 326, 460, 24);
+const ROW_PREVIEW_ADVANCE_ACROSS_FOLDERS: (i32, i32, i32, i32) = (16, 357, 460, 24);
 // スライドショーの自動送り間隔（秒, #2015）。#1408 の行の直後。ラベル行＋入力欄行は
-// `panel_editor` の `THRESHOLD_LABEL`/`THRESHOLD_EDIT` と同じ形。最下端 424 で
+// `panel_editor` の `THRESHOLD_LABEL`/`THRESHOLD_EDIT` と同じ形。最下端 443 で
 // `BUTTON_AREA_TOP`（446）に収まる。
-const ROW_PREVIEW_SLIDESHOW_INTERVAL_LABEL: (i32, i32, i32, i32) = (16, 368, 460, 24);
-const ROW_PREVIEW_SLIDESHOW_INTERVAL_EDIT: (i32, i32, i32, i32) = (16, 400, 120, 24);
+const ROW_PREVIEW_SLIDESHOW_INTERVAL_LABEL: (i32, i32, i32, i32) = (16, 388, 460, 24);
+const ROW_PREVIEW_SLIDESHOW_INTERVAL_EDIT: (i32, i32, i32, i32) = (16, 419, 120, 24);
 
 /// 生成順に並べた行の矩形。`reposition` が [`DisplayPanel::controls_in_row_order`] と
 /// **同じ長さの配列**として対にするので、片方だけ増やすとコンパイルが通らない。
 ///
 /// 件数は `DISPLAY_IDS` とも突き合わせる（`the_rows_stack_without_overlapping_inside_the_panel`）。
-const ROWS: [(i32, i32, i32, i32); 13] = [
+const ROWS: [(i32, i32, i32, i32); 14] = [
     ROW_DUAL_PANE,
     ROW_TREE_VIEW,
     ROW_TOOLBAR,
@@ -75,6 +80,7 @@ const ROWS: [(i32, i32, i32, i32); 13] = [
     ROW_FILTER_CLEAR_ON_GO_UP,
     ROW_BLANK_DBLCLICK_GO_UP,
     ROW_AUTO_FIT_COLUMNS,
+    ROW_AUTO_HIDE_COLUMNS,
     ROW_PREVIEW_ADVANCE_ACROSS_FOLDERS,
     ROW_PREVIEW_SLIDESHOW_INTERVAL_LABEL,
     ROW_PREVIEW_SLIDESHOW_INTERVAL_EDIT,
@@ -99,6 +105,7 @@ const DISPLAY_IDS: [i32; ROWS.len()] = [
     ID_CHECK_FILTER_CLEAR_ON_GO_UP,
     ID_CHECK_BLANK_DBLCLICK_GO_UP,
     ID_CHECK_AUTO_FIT_COLUMNS,
+    ID_CHECK_AUTO_HIDE_COLUMNS,
     ID_CHECK_PREVIEW_ADVANCE_ACROSS_FOLDERS,
     ID_LABEL_PREVIEW_SLIDESHOW_INTERVAL,
     ID_EDIT_PREVIEW_SLIDESHOW_INTERVAL,
@@ -107,7 +114,7 @@ const DISPLAY_IDS: [i32; ROWS.len()] = [
 /// 表示カテゴリのパネル。デュアルペイン/ツリービュー表示・非アクティブペインの減光（#1429）・
 /// 交互行色（#1430）・自然順ソート（#1357）・即時フィルター中の「上へ」（#1442）・
 /// 余白のダブルクリックで「上へ」（#1506）・ツールバー / ステータスバーの表示（#1505）・
-/// 全列の常時オートフィット（#1829）・プレビューのファイル送りで隣のフォルダーへ続ける
+/// 全列の常時オートフィット（#1829）・列の自動非表示（#1422）・プレビューのファイル送りで隣のフォルダーへ続ける
 /// か（#1408）・スライドショーの自動送り間隔（#2015）のチェックボックス / 入力欄を保持する。
 ///
 /// タブまわりの設定（新規タブで開く場所 #1261 / 既存タブへの合流 #1712）は #1992 で
@@ -124,6 +131,7 @@ pub struct DisplayPanel {
     filter_clear_on_go_up: HWND,
     blank_dblclick_go_up: HWND,
     auto_fit_columns: HWND,
+    auto_hide_columns: HWND,
     preview_advance_across_folders: HWND,
     preview_slideshow_interval_label: HWND,
     preview_slideshow_interval: HWND,
@@ -279,6 +287,20 @@ pub fn create(
         .id(ID_CHECK_AUTO_FIT_COLUMNS)
         .build()?;
 
+    // 幅が足りないとき優先度の低い列から自動で隠す（#1422）。オートフィットの隣に置く。
+    let auto_hide_columns = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-display-auto-hide-columns"))
+        .style(check_style)
+        .rect(
+            ROW_AUTO_HIDE_COLUMNS.0,
+            ROW_AUTO_HIDE_COLUMNS.1,
+            ROW_AUTO_HIDE_COLUMNS.2,
+            ROW_AUTO_HIDE_COLUMNS.3,
+        )
+        .id(ID_CHECK_AUTO_HIDE_COLUMNS)
+        .build()?;
+
     // プレビューのファイル送りで隣のフォルダーへ続けて閲覧するか（#1408）。プレビューの
     // 挙動の設定なので一覧まわりの並びの末尾へ置く。
     let preview_advance_across_folders = ControlBuilder::new(parent, dpi)
@@ -349,6 +371,19 @@ pub fn create(
             auto_fit_columns,
             BM_SETCHECK,
             Some(WPARAM(auto_fit_check)),
+            Some(LPARAM(0)),
+        );
+
+        // #1422: 既定はオン。`[columns]` セクションが無い旧 config もチェック済みで開く。
+        let auto_hide_check = if config.auto_hide_columns_enabled() {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        };
+        SendMessageW(
+            auto_hide_columns,
+            BM_SETCHECK,
+            Some(WPARAM(auto_hide_check)),
             Some(LPARAM(0)),
         );
 
@@ -483,6 +518,7 @@ pub fn create(
         filter_clear_on_go_up,
         blank_dblclick_go_up,
         auto_fit_columns,
+        auto_hide_columns,
         preview_advance_across_folders,
         preview_slideshow_interval_label,
         preview_slideshow_interval,
@@ -506,6 +542,7 @@ impl DisplayPanel {
             self.filter_clear_on_go_up,
             self.blank_dblclick_go_up,
             self.auto_fit_columns,
+            self.auto_hide_columns,
             self.preview_advance_across_folders,
             self.preview_slideshow_interval_label,
             self.preview_slideshow_interval,
@@ -538,6 +575,7 @@ impl SettingsPanel for DisplayPanel {
         write_filter_clear_on_go_up(config, Self::is_checked(self.filter_clear_on_go_up));
         write_blank_dblclick_go_up(config, Self::is_checked(self.blank_dblclick_go_up));
         write_auto_fit_columns(config, Self::is_checked(self.auto_fit_columns));
+        write_auto_hide_columns(config, Self::is_checked(self.auto_hide_columns));
         write_preview_advance_across_folders(
             config,
             Self::is_checked(self.preview_advance_across_folders),
@@ -608,6 +646,19 @@ fn write_filter_clear_on_go_up(config: &mut Config, checked: bool) {
 /// `write_to_config` から切り出してあるのは、コントロールを作らずにこの規則を固定するため。
 fn write_auto_fit_columns(config: &mut Config, checked: bool) {
     config.columns.get_or_insert_with(Default::default).auto_fit = Some(checked);
+}
+
+/// 列の自動非表示（#1422）のチェック状態を config へ書き出す。
+///
+/// 常時オートフィット（#1829）と同じく**既定側（オン）も明示的に書く**。`auto_hide_columns_enabled()`
+/// は未設定をオンと読むので、キーごと消すと、オフにしたつもりが次回起動でオンへ戻る。
+///
+/// `write_to_config` から切り出してあるのは、コントロールを作らずにこの規則を固定するため。
+fn write_auto_hide_columns(config: &mut Config, checked: bool) {
+    config
+        .columns
+        .get_or_insert_with(Default::default)
+        .auto_hide = Some(checked);
 }
 
 /// プレビューのファイル送りで隣のフォルダーへ続けて閲覧するか（#1408）のチェック状態を
@@ -956,6 +1007,7 @@ mod tests {
         let mut config = Config {
             columns: Some(ColumnsConfig {
                 auto_fit: Some(true),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -967,6 +1019,31 @@ mod tests {
             Some(false)
         );
         assert!(!config.auto_fit_columns_enabled());
+    }
+
+    /// #1422: `[columns]` セクションが無い旧 config でも、オフにすればセクションごと作られ、
+    /// 既定（オン）側へ戻した値も `Some(true)` として明示的に残る（キーごと消さない）。
+    #[test]
+    fn the_auto_hide_writes_both_values_explicitly() {
+        let mut config = Config::default();
+
+        write_auto_hide_columns(&mut config, false);
+        assert_eq!(
+            config
+                .columns
+                .as_ref()
+                .expect("[columns] が作られる")
+                .auto_hide,
+            Some(false)
+        );
+        assert!(!config.auto_hide_columns_enabled());
+
+        write_auto_hide_columns(&mut config, true);
+        assert_eq!(
+            config.columns.as_ref().expect("[columns] は残る").auto_hide,
+            Some(true)
+        );
+        assert!(config.auto_hide_columns_enabled());
     }
 
     /// #1408: オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が

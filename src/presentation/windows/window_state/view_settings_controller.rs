@@ -115,6 +115,27 @@ impl ViewSettingsController {
         true
     }
 
+    /// 列の自動非表示（#1422）の有効/無効を反映する。差分があれば旗を立て替え、全ペイン全タブの
+    /// 一覧へ列構成の引き直し（`refresh_column_layout`）を要求して `true`。同値なら何もせず `false`。
+    ///
+    /// 一覧はタブごとに別のビューを持つので、背面のタブにも届ける（切り替えた瞬間に古い列構成の
+    /// まま残らないように）。
+    pub fn apply_auto_hide_columns(state: &mut WindowState, want: bool) -> bool {
+        use crate::presentation::itemviews::item_list_view;
+        if want == item_list_view::auto_hide_columns_enabled() {
+            return false;
+        }
+        item_list_view::set_auto_hide_columns_enabled(want);
+        for pane in state.ui.pane_manager.panes.iter() {
+            for tab in &pane.tabs {
+                if let Some(lv) = &tab.list_view {
+                    lv.refresh_column_layout();
+                }
+            }
+        }
+        true
+    }
+
     /// アクティブペインのコンテンツビューを List ⇄ Grid で切り替える（#535）。切替後がグリッドなら
     /// サムネイル生成ゲートを ON、詳細に戻すと OFF にし、現在の可視範囲で再投入する（グリッドでは
     /// 可視サムネイルの生成が始まり、詳細では以後の新規サムネイル投入が止まる）。確定した表示モードは
@@ -966,6 +987,44 @@ mod tests {
                 .iter()
                 .any(|c| c.starts_with("apply_saved_column_widths") && c.contains("\"name\": 321")),
             "off へ戻したのに、そのタブのフォルダーの保存幅が引き直されていない: {calls:?}"
+        );
+    }
+
+    /// 列の自動非表示の切り替えが**アクティブでないタブの一覧にも**届き、同値なら何もしない（#1422）。
+    #[test]
+    fn applying_auto_hide_reaches_every_tab() {
+        use crate::presentation::itemviews::item_list_view::AutoHideGuard;
+        use crate::tests::mocks::ui_mock::MockListView;
+        use std::path::PathBuf;
+
+        let _guard = AutoHideGuard::set(true);
+        let mut state = create_test_state();
+        seed(&mut state, 5, 5);
+        let hidden = state.ui.pane_manager.panes[0]
+            .add_tab(VirtualPath::from_physical(PathBuf::from("C:\\other")));
+        let mock = MockListView::new();
+        let hidden_calls = mock.calls.clone();
+        state.ui.pane_manager.panes[0].tabs[hidden].list_view = Some(Box::new(mock));
+
+        assert!(
+            !ViewSettingsController::apply_auto_hide_columns(&mut state, true),
+            "同値なら何もせず false"
+        );
+        assert!(
+            hidden_calls.lock().unwrap().is_empty(),
+            "同値なら何も積まれない"
+        );
+
+        assert!(ViewSettingsController::apply_auto_hide_columns(
+            &mut state, false
+        ));
+        assert!(
+            hidden_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "refresh_column_layout"),
+            "背面のタブの一覧にも届く"
         );
     }
 

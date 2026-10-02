@@ -15,8 +15,9 @@ use super::super::columns;
 use super::super::layouter::ColumnSpec;
 
 /// 列の自動非表示が有効か——**プロセス全体で 1 つ**（`autofit` の `AUTO_FIT` と同じ位置づけ）。
-/// 既定はオン（#1422）。
-static AUTO_HIDE: AtomicBool = AtomicBool::new(true);
+/// 初期値は設定の既定と同じ定数から取る（起動直後、設定を読み込む前に走るコードが別の既定で
+/// 動かないようにするため。`autofit` の `AUTO_FIT` と同じ, #1422）。
+static AUTO_HIDE: AtomicBool = AtomicBool::new(crate::domain::config::DEFAULT_AUTO_HIDE_COLUMNS);
 
 /// 列の自動非表示（#1422）が有効か。
 pub fn auto_hide_columns_enabled() -> bool {
@@ -55,6 +56,38 @@ pub(super) fn effective_columns(specs: &[ColumnSpec], client_width: i32) -> Vec<
         kept.remove(index);
     }
     kept
+}
+
+/// テストの間だけ列の自動非表示の有効/無効を固定する RAII ガード（#1422）。
+///
+/// フラグはプロセス全体で 1 つなので、専用の `Mutex` で直列化し、`Drop` で元の値へ戻す
+/// （`autofit::AutoFitGuard` と同じ形）。
+#[cfg(test)]
+pub(crate) struct AutoHideGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: bool,
+}
+
+#[cfg(test)]
+impl AutoHideGuard {
+    pub(crate) fn set(enabled: bool) -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        // 別のテストが panic して毒されていても、守っているのは単なる bool なので続行できる。
+        let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = auto_hide_columns_enabled();
+        set_auto_hide_columns_enabled(enabled);
+        Self {
+            _lock: lock,
+            previous,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for AutoHideGuard {
+    fn drop(&mut self) {
+        set_auto_hide_columns_enabled(self.previous);
+    }
 }
 
 #[cfg(test)]

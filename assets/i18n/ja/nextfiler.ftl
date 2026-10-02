@@ -1581,6 +1581,7 @@ settings-display-natural-sort = ファイル名の連番を数値として比較
 settings-display-filter-clear-on-go-up = 即時フィルター中の「上へ」でまずフィルターを解除する
 settings-display-blank-dblclick-go-up = 一覧の余白をダブルクリックしたら親フォルダーへ移動する
 settings-display-auto-fit-columns = 詳細表示の全列を常に内容の幅に合わせる
+settings-display-auto-hide-columns = ペインの幅が足りないときは優先度の低い列から自動で隠す
 settings-display-preview-advance-across-folders = プレビューの送りを隣のフォルダーへ続ける
 settings-display-preview-slideshow-interval = スライドショーの間隔（秒。既定 { $default }。空欄で既定）
 dialog-settings-category-editor = エディター

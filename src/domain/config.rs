@@ -684,6 +684,15 @@ impl AppConfig {
             .unwrap_or(DEFAULT_AUTO_FIT_COLUMNS)
     }
 
+    /// 幅が足りないとき優先度の低い列から自動で隠すか（#1422）。**未設定は有効**。
+    /// 手動の可視集合（`visible_columns`）は書き換えず、描画対象から外すだけ。
+    pub fn auto_hide_columns_enabled(&self) -> bool {
+        self.columns
+            .as_ref()
+            .and_then(|c| c.auto_hide)
+            .unwrap_or(DEFAULT_AUTO_HIDE_COLUMNS)
+    }
+
     /// 即時フィルター中の「上へ」を、まずフィルター解除に充てるか（#1442）。**未設定は無効**
     /// ＝従来どおり 1 回で親フォルダーへ移動する（減光 #1429 と同じオプトイン設定）。
     ///
@@ -2773,6 +2782,16 @@ pub struct SortConfig {
 /// [`item_list_view::autofit`]: crate::presentation::itemviews::item_list_view
 pub const DEFAULT_AUTO_FIT_COLUMNS: bool = false;
 
+/// 幅が足りないときの列の自動非表示（#1422）の既定値。詳細表示に横スクロールが無く、狭い
+/// ペインでは右側の列が切れて見えないので、**オン**（優先度の低い列から自動で隠す）。
+///
+/// 設定が無いときの既定はここ 1 か所だけが持つ。実行時の現在値を保持する
+/// [`item_list_view::auto_hide`] の静的フラグの初期値もこの定数から取る
+/// （[`DEFAULT_AUTO_FIT_COLUMNS`] と同じ）。
+///
+/// [`item_list_view::auto_hide`]: crate::presentation::itemviews::item_list_view
+pub const DEFAULT_AUTO_HIDE_COLUMNS: bool = true;
+
 /// 詳細表示の列の共通設定（#1829）。`[columns]` セクション。
 ///
 /// フォルダー個別の [`ViewProperties`] ではなくアプリ全体の設定にしているのは、この機能の
@@ -2786,6 +2805,11 @@ pub struct ColumnsConfig {
     /// [`AppConfig::auto_fit_columns_enabled`] を通す。
     #[serde(default)]
     pub auto_fit: Option<bool>,
+    /// 幅が足りないとき優先度の低い列から自動で隠すか。`None`/未設定は**有効**
+    /// （[`DEFAULT_AUTO_HIDE_COLUMNS`]）。手動の可視集合 `visible_columns` は書き換えない（#1422）。
+    /// 読み出しは [`AppConfig::auto_hide_columns_enabled`] を通す。
+    #[serde(default)]
+    pub auto_hide: Option<bool>,
 }
 
 /// 即時フィルター（#642）の共通設定（#1442）。`[filter]` セクション。
@@ -5301,12 +5325,31 @@ show_tree_view = true
         let config = AppConfig {
             columns: Some(ColumnsConfig {
                 auto_fit: Some(true),
+                ..Default::default()
             }),
             ..Default::default()
         };
         assert!(config.auto_fit_columns_enabled());
         // TOML 往復で設定が保たれる（ON が保存されずに既定へ戻らない）。
         assert!(roundtrip(config).auto_fit_columns_enabled());
+    }
+
+    /// 列の自動非表示は既定で有効（#1422）。セクションごと無い旧 config でも有効、明示の
+    /// false だけが無効にし、TOML 往復で保たれる。
+    #[test]
+    fn test_auto_hide_columns_defaults_to_true() {
+        assert!(AppConfig::default().auto_hide_columns_enabled());
+
+        let disabled = AppConfig {
+            columns: Some(ColumnsConfig {
+                auto_hide: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!disabled.auto_hide_columns_enabled());
+        // TOML 往復で設定が保たれる（false が保存されずに既定の true へ戻らない）。
+        assert!(!roundtrip(disabled).auto_hide_columns_enabled());
     }
 
     /// プレビューのファイル送りが隣のフォルダーへ続けて閲覧するのはオプトイン（#1408）。

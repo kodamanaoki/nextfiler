@@ -107,6 +107,12 @@ mod selection_ops;
 mod uia;
 mod view_ops;
 
+/// フラグはプロセス全体で 1 つなので、触るテストは RAII ガードで直列化する（#1422）。
+#[cfg(test)]
+pub(crate) use auto_hide::AutoHideGuard;
+/// 列の自動非表示（#1422）のプロセス全体フラグ。設定の反映は
+/// `ViewSettingsController::apply_auto_hide_columns` から行う。
+pub use auto_hide::{auto_hide_columns_enabled, set_auto_hide_columns_enabled};
 /// フラグはプロセス全体で 1 つなので、触るテストは RAII ガードで直列化する（#1829）。
 #[cfg(test)]
 pub(crate) use autofit::AutoFitGuard;

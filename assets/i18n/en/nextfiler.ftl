@@ -1591,6 +1591,7 @@ settings-display-natural-sort = Compare numbers in file names numerically (natur
 settings-display-filter-clear-on-go-up = Go Up clears the quick filter first
 settings-display-blank-dblclick-go-up = Double-click blank space in the list to go to the parent folder
 settings-display-auto-fit-columns = Always size all columns in Details view to fit their contents
+settings-display-auto-hide-columns = Hide lower-priority columns automatically when the pane is too narrow
 settings-display-preview-advance-across-folders = Continue the preview into the next folder
 settings-display-preview-slideshow-interval = Slideshow interval in seconds (default { $default }; blank uses the default)
 dialog-settings-category-editor = Editor
