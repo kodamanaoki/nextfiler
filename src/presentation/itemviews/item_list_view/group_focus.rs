@@ -197,6 +197,32 @@ fn header_action(
     })
 }
 
+/// 端ループ（#1482）。見出し上の ↑ / ↓ が行き先無しの [`GroupAction::Keep`] になったとき、
+/// `wrap` が有効なら反対の端のアイテムへ回す（↑ は末尾、↓ は先頭）。
+///
+/// 見出しは先頭アイテムの上にあるので、見出しから ↑ で止まるのが「先頭の端」。回すのは
+/// Shift 無しの ↑ / ↓ の `Keep` だけで、← / Enter 等の `Keep` や他のアクションは変えない。
+/// アイテムが 0 件なら行き先が無いので `Keep` のまま。
+pub(super) fn wrap_keep(
+    action: GroupAction,
+    vk: u16,
+    shift: bool,
+    wrap: bool,
+    item_count: usize,
+) -> GroupAction {
+    if action != GroupAction::Keep || !wrap || shift {
+        return action;
+    }
+    let Some(last) = item_count.checked_sub(1) else {
+        return action;
+    };
+    match vk {
+        v if v == VK_UP.0 => GroupAction::FocusItem(last),
+        v if v == VK_DOWN.0 => GroupAction::FocusItem(0),
+        _ => action,
+    }
+}
+
 // ============================================================
 // ViewState との接続（HWND 依存）
 // ============================================================
@@ -291,6 +317,7 @@ pub(super) fn handle_keydown(hwnd: HWND, vk: u16) -> bool {
         let resolved = match (state.layouter.group_layout(), state.model.as_deref()) {
             (Some(layout), Some(model)) => {
                 action_for(vk, focus, layout, model.group_spans(), nav, shift)
+                    .map(|a| wrap_keep(a, vk, shift, cursor_wrap_enabled(), layout.item_count()))
             }
             _ => None,
         };
@@ -463,6 +490,33 @@ mod tests {
     /// 上下の行き先を問わない検査用（←/→/Enter/Space など）。
     fn act_grid(vk: u16, focus: FocusSpot) -> Option<GroupAction> {
         act_grid_nav(vk, focus, None, None)
+    }
+
+    /// 端ループ（#1482）: 見出し上の ↑ / ↓ の Keep だけが末尾/先頭アイテムへ回る。
+    /// Shift・wrap 無効・← の Keep・0 件・Keep 以外は不変（これらが回ったら落ちる）。
+    #[test]
+    fn wrap_keep_turns_up_down_keep_into_edge_item_focus() {
+        let k = GroupAction::Keep;
+        assert_eq!(
+            wrap_keep(k, VK_UP.0, false, true, 4),
+            GroupAction::FocusItem(3)
+        );
+        assert_eq!(
+            wrap_keep(k, VK_DOWN.0, false, true, 4),
+            GroupAction::FocusItem(0)
+        );
+        // wrap 無効・Shift 中は Keep のまま。
+        assert_eq!(wrap_keep(k, VK_UP.0, false, false, 4), k);
+        assert_eq!(wrap_keep(k, VK_UP.0, true, true, 4), k);
+        // ← / Enter の Keep は書き換えない。
+        assert_eq!(wrap_keep(k, VK_LEFT.0, false, true, 4), k);
+        assert_eq!(wrap_keep(k, VK_RETURN.0, false, true, 4), k);
+        // アイテム 0 件は行き先が無い。
+        assert_eq!(wrap_keep(k, VK_UP.0, false, true, 0), k);
+        assert_eq!(wrap_keep(k, VK_DOWN.0, false, true, 0), k);
+        // Keep 以外（通常の行き先）は触らない。
+        let f = GroupAction::FocusItem(1);
+        assert_eq!(wrap_keep(f, VK_UP.0, false, true, 4), f);
     }
 
     /// Shift 併用の解釈。表示モードによらず「見出しを跨いで範囲を伸ばす」。

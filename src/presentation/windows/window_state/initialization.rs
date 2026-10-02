@@ -293,12 +293,14 @@ impl WindowState {
         theme_state.language = config.language.clone();
 
         let tree_view_state = TreeViewState::new(fs.clone());
-        let ui_components = UIComponents {
+        let mut ui_components = UIComponents {
             // 「上へ」でまずフィルターを解除するか（#1442）。設定変更時は `on_settings_changed`
             // が同じ値を写し直す。
             filter_clear_on_go_up: config.filter_clear_on_go_up(),
             ..Default::default()
         };
+        // カーソル移動の 3 トグル（#1482）。`on_settings_changed` も同じ関数で写し直す。
+        ui_components.apply_cursor_navigation(config);
         let mut search_state = SearchState::default();
         search_state.set_match_mode(
             crate::application::incremental_matcher::IncrementalMatchMode::from_config(

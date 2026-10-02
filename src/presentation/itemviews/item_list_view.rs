@@ -67,8 +67,8 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     DragDetect, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
-    TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
-    VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
+    VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon,
@@ -119,6 +119,12 @@ pub(crate) use autofit::AutoFitGuard;
 /// 常時オートフィット（#1829）のプロセス全体フラグ。設定の反映は
 /// `ViewSettingsController::apply_auto_fit_columns` から行う。
 pub use autofit::{auto_fit_columns_enabled, set_auto_fit_columns_enabled};
+
+#[cfg(test)]
+pub(crate) use input::CursorWrapGuard;
+/// 一覧の端で ↑↓ が反対の端へ回り込むか（#1482）のプロセス全体フラグ。
+/// 設定の反映は起動時と `SettingsChanged` で行う。
+pub use input::{cursor_wrap_enabled, set_cursor_wrap};
 
 pub use placeholder::ViewPlaceholder;
 
@@ -390,6 +396,14 @@ pub(crate) fn modifier_click_action(ctrl: bool, alt: bool) -> Option<ModifierCli
 ///
 /// 対象を運ばない（余白に行は無い）ので `take_pending_*` は持たない。
 pub const ILVN_BLANK_DBLCLK: u32 = 0x1B12;
+
+/// 詳細表示・グループ無しで ←（修飾キー無し）が押された（#1482）。親が設定
+/// （`[navigation] side_arrow_go_up`）とペインの位置を見て「親フォルダーへ」に使うかを決める。
+/// ビューは config を持たないので、押された事実だけを送る（`lparam` は未使用）。
+pub const ILVN_LEFT_ARROW: u32 = 0x1B14;
+
+/// 詳細表示・グループ無しで →（修飾キー無し）が押された（#1482）。扱いは [`ILVN_LEFT_ARROW`] と同じ。
+pub const ILVN_RIGHT_ARROW: u32 = 0x1B15;
 
 // ---- 内部 D&D のビュー間 private メッセージ（#587）----
 //
@@ -3270,6 +3284,23 @@ unsafe extern "system" fn dispatch(
                     notify_backspace(hwnd);
                     return LRESULT(0);
                 }
+                // ←/→（#1482）。ビューは事実を送るだけで、親が設定とペインを見て使う。
+                // 借用は判定だけで手放してから通知する（親ハンドラーが再借用するため）。
+                let side_arrow = state_mut(hwnd).and_then(|state| {
+                    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                    let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                    input::side_arrow_notification(
+                        vk,
+                        state.mode,
+                        state.layouter.group_layout().is_some(),
+                        shift,
+                        ctrl,
+                    )
+                });
+                if let Some(code) = side_arrow {
+                    notify_parent(hwnd, ctrl_id_of(hwnd), code);
+                    return LRESULT(0);
+                }
                 if let Some(state) = state_mut(hwnd) {
                     input::handle_keydown(hwnd, state, vk);
                 }
@@ -4704,6 +4735,10 @@ mod tests {
         };
         use windows::core::{PCWSTR, w};
 
+        // 列の自動非表示（#1422、既定オン）を切っておく。ビューの幅が狭いと優先度の低い列
+        // （種類など）が隠れ、押したい列のヘッダーがそもそも無くなる（#2381 と #2382 の
+        // 同時マージで main が赤になった原因）。
+        let _auto_hide = auto_hide::AutoHideGuard::set(false);
         let host = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -5888,6 +5923,182 @@ mod tests {
         assert_eq!(selected, vec![9], "ツリーで範囲選択された");
         assert!(checked.is_empty(), "ツリーでチェックが付いた: {checked:?}");
 
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// 端ループ（#1482）の配線テスト用に、ホスト窓とビューを作る。
+    fn wrap_test_view(names: &[&str], mode: Option<ViewMode>, group: bool) -> (HWND, ItemListView) {
+        use crate::application::item_model::FileItemModel;
+        use crate::domain::file_system::{FileItem, FileType};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        if let Some(mode) = mode {
+            view.set_view_mode(mode);
+        }
+        let items: Vec<FileItem> = names
+            .iter()
+            .map(|n| {
+                FileItem::new(
+                    n.to_string(),
+                    std::path::PathBuf::from(n),
+                    FileType::File,
+                    1,
+                    None,
+                    0,
+                )
+            })
+            .collect();
+        let mut model = FileItemModel::new(items);
+        if group {
+            // 頭文字バケット（#880）。名前の頭文字ごとに 1 グループ。
+            model.set_group_role(Some(SortRole::Name));
+        }
+        view.set_model(Box::new(model));
+        (host, view)
+    }
+
+    /// 実キー経路（`WM_KEYDOWN`）でキーを 1 打する。
+    fn press(view: &ItemListView, vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) {
+        unsafe {
+            SendMessageW(
+                view.handle,
+                WM_KEYDOWN,
+                Some(WPARAM(vk.0 as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+    }
+
+    fn current_of(view: &ItemListView) -> Option<usize> {
+        unsafe { state_mut(view.handle) }.and_then(|s| s.selection.current())
+    }
+
+    /// 詳細表示（グループ無し）で、実キーの ↑↓ が端で回る（有効時）／止まる（無効時）。
+    /// `apply_nav` の `wrap_target` 呼び出しや `handle_keydown` の `wrap` 引数の配線を外すと落ちる。
+    /// Shift+↑ が回らないことは `wrap_target` の純関数テストで固定する（テストプロセスから
+    /// `GetKeyState` の Shift を立てられないため、ここでは省略）。
+    #[test]
+    fn real_up_down_keys_wrap_at_the_edges_in_details_view() {
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+
+        {
+            let _guard = input::CursorWrapGuard::set(true);
+            let (host, view) = wrap_test_view(&names, None, false);
+            unsafe { state_mut(view.handle) }
+                .expect("状態")
+                .selection
+                .select_single(0);
+            press(&view, VK_UP);
+            assert_eq!(
+                current_of(&view),
+                Some(4),
+                "wrap 有効: 先頭の ↑ が末尾へ回らない"
+            );
+            press(&view, VK_DOWN);
+            assert_eq!(
+                current_of(&view),
+                Some(0),
+                "wrap 有効: 末尾の ↓ が先頭へ回らない"
+            );
+            press(&view, VK_DOWN);
+            assert_eq!(current_of(&view), Some(1), "途中の ↓ が 1 行進まない");
+            unsafe {
+                let _ = DestroyWindow(host);
+            }
+        }
+        {
+            let _guard = input::CursorWrapGuard::set(false);
+            let (host, view) = wrap_test_view(&names, None, false);
+            unsafe { state_mut(view.handle) }
+                .expect("状態")
+                .selection
+                .select_single(0);
+            press(&view, VK_UP);
+            assert_eq!(current_of(&view), Some(0), "wrap 無効: 先頭の ↑ で動いた");
+            unsafe { state_mut(view.handle) }
+                .expect("状態")
+                .selection
+                .select_single(4);
+            press(&view, VK_DOWN);
+            assert_eq!(current_of(&view), Some(4), "wrap 無効: 末尾の ↓ で動いた");
+            unsafe {
+                let _ = DestroyWindow(host);
+            }
+        }
+    }
+
+    /// グループ表示のグリッドで、先頭アイテムの ↑ は見出しへ乗り（アイテムへは回らない）、
+    /// 見出しからのさらなる ↑ で末尾アイテムへ回り、末尾の ↓ で先頭アイテムへ回る。
+    /// `apply_nav` で grid_group 分岐と `wrap_target` の順を入れ替える・`grid_group_nav` の
+    /// 端で回さない・`group_focus::handle_keydown` の `wrap_keep` を外す、のどれでも落ちる。
+    #[test]
+    fn real_up_down_keys_wrap_through_headers_in_grouped_grid() {
+        use crate::presentation::itemviews::item_list_view::group_focus::{FocusSpot, spot};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let _guard = input::CursorWrapGuard::set(true);
+        let (host, view) = wrap_test_view(
+            &["a1.txt", "a2.txt", "b1.txt", "b2.txt"],
+            Some(ViewMode::Grid),
+            true,
+        );
+        let focus_spot =
+            |view: &ItemListView| spot(unsafe { state_mut(view.handle) }.expect("状態"));
+        assert!(
+            unsafe { state_mut(view.handle) }
+                .expect("状態")
+                .layouter
+                .group_layout()
+                .is_some(),
+            "前提: グループ表示になっていない"
+        );
+        unsafe { state_mut(view.handle) }
+            .expect("状態")
+            .selection
+            .select_single(0);
+
+        press(&view, VK_UP);
+        assert_eq!(
+            focus_spot(&view),
+            FocusSpot::Header(0),
+            "先頭アイテムの ↑ は先頭の見出しへ乗る（アイテムへ回らない）"
+        );
+        press(&view, VK_UP);
+        assert_eq!(
+            focus_spot(&view),
+            FocusSpot::Item(3),
+            "見出し上の ↑ が末尾アイテムへ回らない"
+        );
+        press(&view, VK_DOWN);
+        assert_eq!(
+            focus_spot(&view),
+            FocusSpot::Item(0),
+            "末尾アイテムの ↓ が先頭アイテムへ回らない"
+        );
         unsafe {
             let _ = DestroyWindow(host);
         }

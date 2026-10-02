@@ -33,6 +33,13 @@ pub struct UIComponents {
     /// 打鍵のたびに `ConfigRepository::load`（TOML の読み込みと解析）を通さないためにここへ
     /// 持つ（`services.jump_list_recent_enabled` と同型のキャッシュ）。既定は `false`。
     pub filter_clear_on_go_up: bool,
+    /// グループ非表示の一覧で左ペインの ← / 右ペインの → が親フォルダーへ移動するか（#1482）。
+    /// `[navigation] side_arrow_go_up` を起動時と `SettingsChanged` で写した実行時の値
+    /// （`filter_clear_on_go_up` と同型のキャッシュ）。既定は `false`。
+    pub side_arrow_go_up: bool,
+    /// 親が無い場所で Backspace が `drives://` へ移動するか（#1482）。
+    /// `[navigation] root_backspace_drives` を写した実行時の値（同型のキャッシュ）。既定は `false`。
+    pub root_backspace_drives: bool,
     /// 直前に確定したマークパターン（#860）。`mark-pattern-toggle`（トグル）が対象を決めるのに
     /// 使い、`G` でモードへ入るときは入力欄へ復元する（記憶を入力欄という見える場所に置き、
     /// 「今トグルを実行したら何が起きるか」を確認できるようにするため）。
@@ -202,6 +209,21 @@ pub struct OmnibarOrigin {
     pub canonical: String,
 }
 
+impl UIComponents {
+    /// カーソル移動の 3 トグル（#1482, `[navigation]`）を実行時の値へ写す。起動時
+    /// （`WindowState` の初期化）と `SettingsChanged` の両方がここを通る——写し込みの経路を
+    /// 1 本にしておかないと、片方だけ書き足し忘れても型は通り、「再起動しないと効かない」
+    /// 「起動直後は効かない」になる。
+    ///
+    /// 端ループはビュー（`ItemListView`、config を持たない）が打鍵のたびに読むプロセス全体の
+    /// フラグ、残り 2 つは窓ごとのキャッシュ（`filter_clear_on_go_up` と同型）。
+    pub fn apply_cursor_navigation(&mut self, config: &crate::domain::config::AppConfig) {
+        crate::presentation::itemviews::item_list_view::set_cursor_wrap(config.wrap_cursor());
+        self.side_arrow_go_up = config.side_arrow_goes_up();
+        self.root_backspace_drives = config.root_backspace_opens_drives();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::BreadcrumbFlyoutPending;
@@ -222,6 +244,38 @@ mod tests {
             target: users(),
             anchor: (10, 20),
         }
+    }
+
+    /// 3 トグル（#1482）が config の値どおりに写る（on → off の往復で、どれか 1 つでも
+    /// 写し忘れれば落ちる）。
+    #[test]
+    fn apply_cursor_navigation_mirrors_the_three_toggles() {
+        use super::UIComponents;
+        use crate::domain::config::{AppConfig, NavigationConfig};
+        use crate::presentation::itemviews::item_list_view::{
+            CursorWrapGuard, cursor_wrap_enabled,
+        };
+
+        let _guard = CursorWrapGuard::set(false);
+        let on = AppConfig {
+            navigation: Some(NavigationConfig {
+                wrap_cursor: Some(true),
+                side_arrow_go_up: Some(true),
+                root_backspace_drives: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut ui = UIComponents::default();
+        ui.apply_cursor_navigation(&on);
+        assert!(cursor_wrap_enabled());
+        assert!(ui.side_arrow_go_up);
+        assert!(ui.root_backspace_drives);
+
+        ui.apply_cursor_navigation(&AppConfig::default());
+        assert!(!cursor_wrap_enabled());
+        assert!(!ui.side_arrow_go_up);
+        assert!(!ui.root_backspace_drives);
     }
 
     #[test]

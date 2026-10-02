@@ -16,7 +16,8 @@ use crate::presentation::dialogs::settings_dialog::category::executable_prefix::
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// 402〜404 と 408 は #1992 でタブの設定を `panel_tab.rs`（2400 番台）へ移したときに空いた。
+// 409 は #1482 で余白のダブルクリックの行を `panel_navigation.rs`（3100 番台）へ移したときに
+// 空いた。402〜404 と 408 は #1992 でタブの設定を `panel_tab.rs`（2400 番台）へ移したときに空いた。
 // **詰め直さない**——残った id を動かすと、この帯を参照している検査や将来の差分が id の
 // 意味ごと入れ替わる。空き番は次にこのパネルへ行を足すときに使う。
 pub const ID_CHECK_DUAL_PANE: i32 = 400;
@@ -25,7 +26,6 @@ pub const ID_CHECK_PREVIEW_ADVANCE_ACROSS_FOLDERS: i32 = 402;
 pub const ID_CHECK_DIM_INACTIVE_PANE: i32 = 405;
 pub const ID_CHECK_NATURAL_SORT: i32 = 406;
 pub const ID_CHECK_FILTER_CLEAR_ON_GO_UP: i32 = 407;
-pub const ID_CHECK_BLANK_DBLCLICK_GO_UP: i32 = 409;
 pub const ID_CHECK_TOOLBAR: i32 = 410;
 pub const ID_CHECK_STATUS_BAR: i32 = 411;
 pub const ID_CHECK_ALTERNATING_ROWS: i32 = 412;
@@ -52,24 +52,24 @@ const ROW_ALTERNATING_ROWS: (i32, i32, i32, i32) = (16, 171, 420, 24);
 // 次に行を足すときも `the_rows_stack_without_overlapping_inside_the_panel` が超過を落とす。
 const ROW_NATURAL_SORT: (i32, i32, i32, i32) = (16, 202, 360, 24);
 const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 233, 420, 24);
-const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 264, 420, 24);
-const ROW_AUTO_FIT_COLUMNS: (i32, i32, i32, i32) = (16, 295, 420, 24);
+// #1482 で余白のダブルクリック（#1506）の行を「移動」パネルへ移し、以降の行を 31 詰めた。
+const ROW_AUTO_FIT_COLUMNS: (i32, i32, i32, i32) = (16, 264, 420, 24);
 // 幅が足りないとき優先度の低い列から自動で隠すか（#1422）。オートフィットの直後。
-const ROW_AUTO_HIDE_COLUMNS: (i32, i32, i32, i32) = (16, 326, 460, 24);
+const ROW_AUTO_HIDE_COLUMNS: (i32, i32, i32, i32) = (16, 295, 460, 24);
 // プレビューのファイル送りで隣のフォルダーへ続けて閲覧するか（#1408）。自動非表示の直後。
 // ラベルが長いので幅は 460。
-const ROW_PREVIEW_ADVANCE_ACROSS_FOLDERS: (i32, i32, i32, i32) = (16, 357, 460, 24);
+const ROW_PREVIEW_ADVANCE_ACROSS_FOLDERS: (i32, i32, i32, i32) = (16, 326, 460, 24);
 // スライドショーの自動送り間隔（秒, #2015）。#1408 の行の直後。ラベル行＋入力欄行は
-// `panel_editor` の `THRESHOLD_LABEL`/`THRESHOLD_EDIT` と同じ形。最下端 443 で
-// `BUTTON_AREA_TOP`（446）に収まる。
-const ROW_PREVIEW_SLIDESHOW_INTERVAL_LABEL: (i32, i32, i32, i32) = (16, 388, 460, 24);
-const ROW_PREVIEW_SLIDESHOW_INTERVAL_EDIT: (i32, i32, i32, i32) = (16, 419, 120, 24);
+// `panel_editor` の `THRESHOLD_LABEL`/`THRESHOLD_EDIT` と同じ形。最下端 412 で
+// `BUTTON_AREA_TOP`（446）に収まる（#1482 の詰め直し前は 443）。
+const ROW_PREVIEW_SLIDESHOW_INTERVAL_LABEL: (i32, i32, i32, i32) = (16, 357, 460, 24);
+const ROW_PREVIEW_SLIDESHOW_INTERVAL_EDIT: (i32, i32, i32, i32) = (16, 388, 120, 24);
 
 /// 生成順に並べた行の矩形。`reposition` が [`DisplayPanel::controls_in_row_order`] と
 /// **同じ長さの配列**として対にするので、片方だけ増やすとコンパイルが通らない。
 ///
 /// 件数は `DISPLAY_IDS` とも突き合わせる（`the_rows_stack_without_overlapping_inside_the_panel`）。
-const ROWS: [(i32, i32, i32, i32); 14] = [
+const ROWS: [(i32, i32, i32, i32); 13] = [
     ROW_DUAL_PANE,
     ROW_TREE_VIEW,
     ROW_TOOLBAR,
@@ -78,7 +78,6 @@ const ROWS: [(i32, i32, i32, i32); 14] = [
     ROW_ALTERNATING_ROWS,
     ROW_NATURAL_SORT,
     ROW_FILTER_CLEAR_ON_GO_UP,
-    ROW_BLANK_DBLCLICK_GO_UP,
     ROW_AUTO_FIT_COLUMNS,
     ROW_AUTO_HIDE_COLUMNS,
     ROW_PREVIEW_ADVANCE_ACROSS_FOLDERS,
@@ -103,7 +102,6 @@ const DISPLAY_IDS: [i32; ROWS.len()] = [
     ID_CHECK_ALTERNATING_ROWS,
     ID_CHECK_NATURAL_SORT,
     ID_CHECK_FILTER_CLEAR_ON_GO_UP,
-    ID_CHECK_BLANK_DBLCLICK_GO_UP,
     ID_CHECK_AUTO_FIT_COLUMNS,
     ID_CHECK_AUTO_HIDE_COLUMNS,
     ID_CHECK_PREVIEW_ADVANCE_ACROSS_FOLDERS,
@@ -113,7 +111,7 @@ const DISPLAY_IDS: [i32; ROWS.len()] = [
 
 /// 表示カテゴリのパネル。デュアルペイン/ツリービュー表示・非アクティブペインの減光（#1429）・
 /// 交互行色（#1430）・自然順ソート（#1357）・即時フィルター中の「上へ」（#1442）・
-/// 余白のダブルクリックで「上へ」（#1506）・ツールバー / ステータスバーの表示（#1505）・
+/// ツールバー / ステータスバーの表示（#1505）・
 /// 全列の常時オートフィット（#1829）・列の自動非表示（#1422）・プレビューのファイル送りで
 /// 隣のフォルダーへ続けるか（#1408）・スライドショーの自動送り間隔（#2015）のチェックボックス / 入力欄を保持する。
 ///
@@ -129,7 +127,6 @@ pub struct DisplayPanel {
     alternating_rows: HWND,
     natural_sort: HWND,
     filter_clear_on_go_up: HWND,
-    blank_dblclick_go_up: HWND,
     auto_fit_columns: HWND,
     auto_hide_columns: HWND,
     preview_advance_across_folders: HWND,
@@ -256,20 +253,6 @@ pub fn create(
             ROW_FILTER_CLEAR_ON_GO_UP.3,
         )
         .id(ID_CHECK_FILTER_CLEAR_ON_GO_UP)
-        .build()?;
-
-    // 一覧の余白のダブルクリックで「上へ」（#1506）。同じ「上へ」の設定なので直上へ置く。
-    let blank_dblclick_go_up = ControlBuilder::new(parent, dpi)
-        .class(w!("BUTTON"))
-        .text(&crate::fl!("settings-display-blank-dblclick-go-up"))
-        .style(check_style)
-        .rect(
-            ROW_BLANK_DBLCLICK_GO_UP.0,
-            ROW_BLANK_DBLCLICK_GO_UP.1,
-            ROW_BLANK_DBLCLICK_GO_UP.2,
-            ROW_BLANK_DBLCLICK_GO_UP.3,
-        )
-        .id(ID_CHECK_BLANK_DBLCLICK_GO_UP)
         .build()?;
 
     // 全列を常に内容へ合わせる（常時オートフィット, #1829）。列の見え方の設定なので一覧まわりの
@@ -413,19 +396,6 @@ pub fn create(
             Some(LPARAM(0)),
         );
 
-        // #1506: 既定はオフ。`[navigation]` セクションが無い旧 config も未チェックで開く。
-        let blank_dblclick_check = if config.blank_double_click_goes_up() {
-            BST_CHECKED
-        } else {
-            BST_UNCHECKED
-        };
-        SendMessageW(
-            blank_dblclick_go_up,
-            BM_SETCHECK,
-            Some(WPARAM(blank_dblclick_check)),
-            Some(LPARAM(0)),
-        );
-
         let natural_check = if config.natural_sort_enabled() {
             BST_CHECKED
         } else {
@@ -516,7 +486,6 @@ pub fn create(
         alternating_rows,
         natural_sort,
         filter_clear_on_go_up,
-        blank_dblclick_go_up,
         auto_fit_columns,
         auto_hide_columns,
         preview_advance_across_folders,
@@ -540,7 +509,6 @@ impl DisplayPanel {
             self.alternating_rows,
             self.natural_sort,
             self.filter_clear_on_go_up,
-            self.blank_dblclick_go_up,
             self.auto_fit_columns,
             self.auto_hide_columns,
             self.preview_advance_across_folders,
@@ -573,7 +541,6 @@ impl SettingsPanel for DisplayPanel {
         config.sort.get_or_insert_with(Default::default).natural =
             Some(Self::is_checked(self.natural_sort));
         write_filter_clear_on_go_up(config, Self::is_checked(self.filter_clear_on_go_up));
-        write_blank_dblclick_go_up(config, Self::is_checked(self.blank_dblclick_go_up));
         write_auto_fit_columns(config, Self::is_checked(self.auto_fit_columns));
         write_auto_hide_columns(config, Self::is_checked(self.auto_hide_columns));
         write_preview_advance_across_folders(
@@ -732,26 +699,11 @@ fn write_alternating_rows(config: &mut Config, checked: bool) {
         .alternating_rows = checked;
 }
 
-/// 一覧の余白のダブルクリックで親フォルダーへ移動するか（#1506）のチェック状態を config へ
-/// 書き出す。
-///
-/// 減光（#1429）・即時フィルター（#1442）と同じく**既定側（オフ）も明示的に書く**。書かないと、
-/// 一度オンにしてから戻したときに `blank_double_click_go_up = true` が残り、設定で切ったのに
-/// 余白のダブルクリックで場所が変わり続ける。
-///
-/// `write_to_config` から切り出してあるのは、コントロールを作らずにこの規則を固定するため。
-fn write_blank_dblclick_go_up(config: &mut Config, checked: bool) {
-    config
-        .navigation
-        .get_or_insert_with(Default::default)
-        .blank_double_click_go_up = Some(checked);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::config::{
-        ColumnsConfig, FilterConfig, NavigationConfig, PaneConfig, PreviewConfig, ThemeConfig,
+        ColumnsConfig, FilterConfig, PaneConfig, PreviewConfig, ThemeConfig,
     };
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
@@ -951,43 +903,6 @@ mod tests {
         write_filter_clear_on_go_up(&mut config, true);
 
         assert!(config.filter_clear_on_go_up());
-    }
-
-    /// #1506: オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が
-    /// 生き残り、設定で切ったのに余白のダブルクリックで場所が変わり続ける（#1429/#1442 と同じ形）。
-    #[test]
-    fn turning_the_blank_dblclick_off_writes_false_instead_of_dropping_the_key() {
-        let mut config = Config {
-            navigation: Some(NavigationConfig {
-                blank_double_click_go_up: Some(true),
-                double_click: None,
-                remember_drive_dirs: None,
-                remember_cursor_positions: None,
-            }),
-            ..Default::default()
-        };
-
-        write_blank_dblclick_go_up(&mut config, false);
-
-        assert_eq!(
-            config
-                .navigation
-                .as_ref()
-                .expect("[navigation] は残る")
-                .blank_double_click_go_up,
-            Some(false)
-        );
-        assert!(!config.blank_double_click_goes_up());
-    }
-
-    /// #1506: `[navigation]` セクションが無い旧 config でも、オンにすればセクションごと作られる。
-    #[test]
-    fn turning_the_blank_dblclick_on_creates_the_section() {
-        let mut config = Config::default();
-
-        write_blank_dblclick_go_up(&mut config, true);
-
-        assert!(config.blank_double_click_goes_up());
     }
 
     /// #1829: `[columns]` セクションが無い旧 config でも、オンにすればセクションごと作られる。
