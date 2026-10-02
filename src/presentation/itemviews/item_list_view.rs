@@ -126,6 +126,10 @@ const CELL_PADDING: i32 = 4;
 /// ソートインジケータ（▲/▼）が列右端で占める予約幅（96 DPI 基準）。三角の底辺幅（8）＋
 /// テキストとの余白（4）。アクティブ列はこの分だけテキスト右端を内側へ詰める（#540 Phase 2）。
 const SORT_INDICATOR_WIDTH: i32 = 12;
+/// 副ソートキー（#1462）の序数（「2」「3」）が三角の左で占める予約幅（96 DPI 基準）。数字 1 桁＋余白。
+/// 副キーの列はテキスト右端をこの分だけさらに詰める。オートフィットの下限は列がいつ副キーに
+/// なっても省略されないよう、常にこの幅を見込む。
+const SORT_ORDINAL_WIDTH: i32 = 10;
 /// チェックボックス glyph の一辺（96 DPI 基準）。
 const CHECKBOX_SIZE: i32 = 13;
 /// 選択・hover のバックプレートの角丸半径（96 DPI 基準, #675）。
@@ -2792,9 +2796,10 @@ unsafe extern "system" fn dispatch(
                     begin_column_resize(hwnd, col, x);
                     return LRESULT(0);
                 }
+                let ctrl = wparam.0 & MK_CONTROL_BIT != 0;
                 // 列ヘッダー上のクリックはソート要求（#540 Phase 2）。トグルを計算して保留に立て、
                 // 借用を手放してから親へ通知する。行のクリック処理（選択変更・D&D）には進めない。
-                if header_click_to_pending_sort(hwnd, x, y) {
+                if header_click_to_pending_sort(hwnd, x, y, ctrl) {
                     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_HEADER_CLICK);
                     return LRESULT(0);
                 }
@@ -3089,7 +3094,9 @@ unsafe extern "system" fn dispatch(
                 }
                 // 列ヘッダー上のダブルクリック（同一列の素早い再クリック）は活性化（ファイルを開く）
                 // ではなくソートトグルとして扱う。これで高速/低速の再クリックが同じ挙動になる（#540 P2）。
-                if header_click_to_pending_sort(hwnd, x, y) {
+                // Ctrl+ダブルクリック（素早い Ctrl+再クリック）も `WM_LBUTTONDOWN` と同じ副キー操作。
+                let ctrl = wparam.0 & MK_CONTROL_BIT != 0;
+                if header_click_to_pending_sort(hwnd, x, y, ctrl) {
                     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_HEADER_CLICK);
                     return LRESULT(0);
                 }
@@ -3925,7 +3932,7 @@ fn current_sort_of(state: &ViewState) -> SortSpec {
 /// クライアント座標 `(x, y)` が列ヘッダー上なら、クリック列からソート要求を計算して
 /// `state.sort.pending` に立て `true` を返す（#540 Phase 2）。同一列（主キー）の再クリックは昇順/降順を
 /// トグルし（副キーは保つ）、別列は単一の昇順から始める。List モード（ヘッダー有り）以外・ヘッダー外なら `false`。
-fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32) -> bool {
+fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32, ctrl: bool) -> bool {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return false;
     };
@@ -3944,10 +3951,13 @@ fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32) -> bool {
     let Some(role) = columns::sort_role(spec.column) else {
         return false;
     };
+    // Ctrl+クリック: 副キーの追加 / 昇降の巡回 / 解除（主キー列なら主の向き反転）。
     // 通常クリック: 主キー列なら向きだけ反転（副キーは保つ）、他の列ならその列の単一昇順（副キー消去）。
     let cur = current_sort_of(state);
     let (cur_role, cur_desc) = cur.primary();
-    let spec = if role == cur_role {
+    let spec = if ctrl {
+        cur.toggled_secondary(role)
+    } else if role == cur_role {
         cur.with_primary_descending(!cur_desc)
     } else {
         SortSpec::single(role, false)
@@ -4581,7 +4591,7 @@ mod tests {
                     .expect("名前列のヘッダー位置")
             })
             .expect("view state");
-        let header_hit = header_click_to_pending_sort(view.handle, name_x, 1);
+        let header_hit = header_click_to_pending_sort(view.handle, name_x, 1, false);
         let toggled = view.take_pending_sort();
 
         view.set_model(Box::new(listing()));
@@ -4616,7 +4626,11 @@ mod tests {
 
     /// `current` を要求済みソートとして記録した実ビューで、`column` のヘッダーを通常クリックし、
     /// 確定した保留中のソート要求を返す（ヘッダーに当たらなければ `None`）。
-    fn plain_header_click_result(current: SortSpec, column: columns::ColumnId) -> Option<SortSpec> {
+    fn header_click_result(
+        current: SortSpec,
+        column: columns::ColumnId,
+        ctrl: bool,
+    ) -> Option<SortSpec> {
         use crate::application::item_model::FileItemModel;
         use crate::domain::{FileItem, FileType};
         use std::path::PathBuf;
@@ -4666,7 +4680,7 @@ mod tests {
                     .expect("列のヘッダー位置")
             })
             .expect("view state");
-        let hit = header_click_to_pending_sort(view.handle, x, 1);
+        let hit = header_click_to_pending_sort(view.handle, x, 1, ctrl);
         let pending = view.take_pending_sort();
         let recorded = view.current_sort();
         unsafe {
@@ -4681,12 +4695,43 @@ mod tests {
         pending
     }
 
+    /// Ctrl+他の列は副キーとして昇順で追加し、主キーは変えない。
+    #[test]
+    fn ctrl_header_click_appends_secondary_key() {
+        let current = SortSpec::single(SortRole::Type, true);
+        let pending = header_click_result(current, columns::SIZE, true);
+        assert_eq!(
+            pending.map(|p| (p.primary(), p.secondary().to_vec())),
+            Some(((SortRole::Type, true), vec![(SortRole::Size, false)])),
+            "主キーは不変、副キーとしてサイズ昇順が足される"
+        );
+    }
+
+    /// Ctrl+副キー列は 昇順→降順→解除 と巡回する。
+    #[test]
+    fn ctrl_header_click_on_secondary_cycles_and_removes() {
+        let asc = SortSpec::single(SortRole::Type, false).toggled_secondary(SortRole::Size);
+        let desc = header_click_result(asc, columns::SIZE, true).expect("要求");
+        assert_eq!(desc.secondary(), &[(SortRole::Size, true)]);
+        let removed = header_click_result(desc, columns::SIZE, true).expect("要求");
+        assert_eq!(removed, SortSpec::single(SortRole::Type, false));
+    }
+
+    /// Ctrl+主キー列は主の昇降だけを反転し、副キーを保つ。
+    #[test]
+    fn ctrl_header_click_on_primary_flips_keeping_secondaries() {
+        let current = SortSpec::single(SortRole::Type, false).toggled_secondary(SortRole::Size);
+        let pending = header_click_result(current, columns::TYPE, true).expect("要求");
+        assert_eq!(pending, current.with_primary_descending(true));
+        assert_eq!(pending.secondary(), &[(SortRole::Size, false)]);
+    }
+
     /// 主キー列の通常クリックは主の昇降だけを反転し、副キーを保つ。
     #[test]
     fn plain_header_click_on_primary_keeps_secondaries() {
         let current =
             SortSpec::single(SortRole::Type, false).toggled_secondary(SortRole::ModifiedTime);
-        let pending = plain_header_click_result(current, columns::TYPE);
+        let pending = header_click_result(current, columns::TYPE, false);
         assert_eq!(
             pending,
             Some(current.with_primary_descending(true)),
@@ -4700,7 +4745,7 @@ mod tests {
     fn plain_header_click_on_other_column_clears_secondaries() {
         let current =
             SortSpec::single(SortRole::Type, true).toggled_secondary(SortRole::ModifiedTime);
-        let pending = plain_header_click_result(current, columns::SIZE);
+        let pending = header_click_result(current, columns::SIZE, false);
         assert_eq!(pending, Some(SortSpec::single(SortRole::Size, false)));
     }
 

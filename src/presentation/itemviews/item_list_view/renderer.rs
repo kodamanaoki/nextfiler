@@ -927,25 +927,31 @@ fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width
         SetTextColor(hdc, state.palette.header_text);
         let grid = CreateSolidBrush(state.palette.grid);
 
-        // ソート中の列と方向（#540 Phase 2）。一致する列ヘッダーに ▲/▼ を描く。
+        // ソート中の列と方向（#540 Phase 2）。一致する列ヘッダーに ▲/▼ を描く。主キーも副キー
+        // （#1462）もモデルの実際のソート指定（`sort_spec`）から取る。副キーの列には ▲/▼ の左に
+        // 序数（2・3）を添える。
         // `column_for_sort_role` は該当列が無ければ `None`（その場合どの列も active にならない）。
-        let active_sort = state
-            .model
-            .as_deref()
-            .map(|m| (columns::column_for_sort_role(m.sort_role()), m.descending()));
+        let sort_spec = state.model.as_deref().map(|m| m.sort_spec());
         // インジケータが占める右端の予約幅（三角幅 + 余白）。アクティブ列はテキストをこの分だけ
-        // 詰めて描き、右揃え（サイズ列）でも文字と三角が重ならないようにする。
+        // 詰めて描き、右揃え（サイズ列）でも文字と三角が重ならないようにする。副キーの列は
+        // さらに序数の幅を足す。
         let indicator_reserve = SORT_INDICATOR_WIDTH * state.dpi as i32 / 96;
+        let ordinal_reserve = SORT_ORDINAL_WIDTH * state.dpi as i32 / 96;
 
         let mut x = 0;
         for (i, spec) in state.metrics.columns.iter().enumerate() {
             let label = state.headers.get(i).map(String::as_str).unwrap_or("");
-            let is_active = active_sort.is_some_and(|(c, _)| c == Some(spec.column));
-            // アクティブ列はインジケータ分だけテキスト右端を内側へ詰める。
-            let text_right = if is_active {
-                x + spec.width - CELL_PADDING - indicator_reserve
-            } else {
-                x + spec.width - CELL_PADDING
+            // この列が何番目のキーか（0 = 主キー、1.. = 副キー）と、そのキーの向き。
+            let key_slot = sort_spec.and_then(|s| {
+                s.keys().iter().enumerate().find_map(|(n, &(role, desc))| {
+                    (columns::column_for_sort_role(role) == Some(spec.column)).then_some((n, desc))
+                })
+            });
+            // アクティブ列はインジケータ分だけテキスト右端を内側へ詰める（副キーは序数ぶん多く）。
+            let text_right = match key_slot {
+                Some((0, _)) => x + spec.width - CELL_PADDING - indicator_reserve,
+                Some(_) => x + spec.width - CELL_PADDING - indicator_reserve - ordinal_reserve,
+                None => x + spec.width - CELL_PADDING,
             };
             let cell = RECT {
                 left: x + CELL_PADDING,
@@ -955,8 +961,20 @@ fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width
             };
             draw_text(hdc, label, cell, spec.right_aligned);
             // ソート中の列にはラベル右側へ昇順/降順インジケータを描く。
-            if let Some((_, descending)) = active_sort.filter(|_| is_active) {
+            if let Some((n, descending)) = key_slot {
                 draw_sort_indicator(hdc, x + spec.width, header_h, descending, state);
+                if n > 0 {
+                    // 三角の左（余白 2px を挟む）へ序数。三角は右端の区切り手前に `indicator_reserve`
+                    // （余白込み）を占める。
+                    let right = x + spec.width - CELL_PADDING - indicator_reserve + CELL_PADDING;
+                    let rect = RECT {
+                        left: right - ordinal_reserve,
+                        top: 0,
+                        right,
+                        bottom: header_h,
+                    };
+                    draw_text(hdc, &(n + 1).to_string(), rect, true);
+                }
             }
             // 列右端の縦区切り線。
             let sep = RECT {

@@ -444,6 +444,15 @@ fn collect_candidates(
     lists.into_iter().map(Shortlist::into_texts).collect()
 }
 
+/// ヘッダーラベル（実測幅 `label`）由来の下限。左右パディングに、三角（主キー）と序数
+/// （副キー、#1462）の予約幅を足す。どちらも常に見込む（列がいつ主・副キーになっても省略されない）。
+fn header_label_floor(label: i32, scale: impl Fn(i32) -> i32) -> i32 {
+    label
+        + super::CELL_PADDING * 2
+        + scale(super::SORT_INDICATOR_WIDTH)
+        + scale(super::SORT_ORDINAL_WIDTH)
+}
+
 /// 列 `index` の内容が収まる幅（device px）。`candidates` は [`collect_candidates`] が絞った
 /// セル文字列。
 ///
@@ -476,7 +485,7 @@ fn fitted_width(state: &ViewState, hdc: HDC, index: usize, candidates: Vec<Strin
         0
     } else {
         let label = unsafe { crate::presentation::text_draw::measure_width(hdc, header) };
-        label + super::CELL_PADDING * 2 + scale(super::SORT_INDICATOR_WIDTH)
+        header_label_floor(label, scale)
     };
     for text in candidates {
         let w = unsafe { crate::presentation::text_draw::measure_width(hdc, &text) } + extra;
@@ -510,6 +519,26 @@ fn clamp_width(widest: i32, min: i32, client_width: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ヘッダーラベル由来の下限は、三角（主キー）と序数（副キー、#1462）の予約幅を常に含む。
+    /// 序数分を落とすと、列があとから副キーになったときにラベルが省略記号になる。
+    #[test]
+    fn header_floor_always_reserves_triangle_and_ordinal() {
+        let identity = |v: i32| v;
+        assert_eq!(
+            header_label_floor(50, identity),
+            50 + super::super::CELL_PADDING * 2
+                + super::super::SORT_INDICATOR_WIDTH
+                + super::super::SORT_ORDINAL_WIDTH
+        );
+        let double = |v: i32| v * 2;
+        assert_eq!(
+            header_label_floor(50, double) - header_label_floor(50, identity),
+            double(super::super::SORT_INDICATOR_WIDTH + super::super::SORT_ORDINAL_WIDTH)
+                - (super::super::SORT_INDICATOR_WIDTH + super::super::SORT_ORDINAL_WIDTH),
+            "予約幅は DPI スケールに従う"
+        );
+    }
 
     /// 見積もりは実測の代わりではなく順位付け専用だが、**長い文字列ほど大きい**という単調性が
     /// 無いと候補選びが機能しない。
