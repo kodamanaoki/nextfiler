@@ -281,6 +281,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn request_auto_fit(&self) {
         self.request_auto_fit();
     }
+    fn refresh_column_layout(&self) {
+        self.refresh_column_layout();
+    }
     fn column_at_point(
         &self,
         screen_x: i32,

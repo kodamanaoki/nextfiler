@@ -62,7 +62,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `panes` | `Option<PaneConfig>` | 非アクティブペインの減光（オプトイン）。詳細は [1.11](#111-ペインの見せ方panes) |
 | `sort` | `Option<SortConfig>` | 並べ替えの共通設定（自然順ソート）。詳細は [1.12](#112-並べ替えsort) |
 | `filter` | `Option<FilterConfig>` | 即時フィルターの共通設定（「上へ」でまず解除するか）と、全フォルダー共通の常時非表示パターン。詳細は [1.13](#113-即時フィルターと常時非表示filter) |
-| `columns` | `Option<ColumnsConfig>` | 詳細表示の列の共通設定（常時オートフィット）。詳細は [1.26](#126-詳細表示の列columns) |
+| `columns` | `Option<ColumnsConfig>` | 詳細表示の列の共通設定（常時オートフィット・列の自動非表示）。詳細は [1.26](#126-詳細表示の列columns) |
 | `navigation` | `Option<NavigationConfig>` | マウス・カーソルによる移動の既定動作（余白のダブルクリックで「上へ」）。詳細は [1.17](#117-移動の既定動作navigation) |
 | `mouse_gestures` | `Option<MouseGestureConfig>` | 一覧・ツリーの右ドラッグによるマウスジェスチャ（有効/無効・行の上での既定動作・方向列とコマンドの割当）。詳細は [1.34](#134-マウスジェスチャmouse_gestures) |
 | `preview` | `Option<PreviewConfig>` | プレビューのファイル送りで、フォルダーの端まで送ったとき隣のフォルダーへ続けて閲覧するか（オプトイン）と、スライドショーの間隔。詳細は [1.30](#130-プレビューのファイル送りとスライドショーpreview) |
@@ -2176,19 +2176,21 @@ pattern = 'm/^img\d+\.jpg$/'
 
 ### 1.26 詳細表示の列（columns）
 
-詳細表示の列の共通設定（#1829）。セクションごと無い設定ファイルは既定（従来どおり保存済みの
-列幅で開く）として扱います。
+詳細表示の列の共通設定（#1829 / #1422）。セクションごと無い設定ファイルは既定（保存済みの
+列幅で開き、幅が足りなければ優先度の低い列を隠す）として扱います。
 
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
 | `auto_fit` | `Option<bool>` | 表示中の全列を常に内容の幅へ合わせ続けるか。未設定は**無効**（オプトイン） |
+| `auto_hide` | `Option<bool>` | ペインの幅が足りないとき、優先度の低い列から自動で隠すか（#1422）。未設定は**有効** |
 
 ```toml
 [columns]
 auto_fit = true
+auto_hide = false
 ```
 
-- **既定はオフ。** 現行の見え方（保存済みの列幅で開く）を変えない方向なので、減光 `panes`・
+- **`auto_fit` の既定はオフ。** 現行の見え方（保存済みの列幅で開く）を変えない方向なので、減光 `panes`・
   即時フィルター `filter` と同じオプトインにしてあります。設定ダイアログの「表示」に ON/OFF の
   チェックボックスがあります。
 - **フォルダー個別（`folder_views`）ではなくアプリ全体**です。この設定の価値は「開いた先で毎回
@@ -2202,9 +2204,15 @@ auto_fit = true
   （設定ダイアログで off にした瞬間に、開いている全タブへ解決済みの保存幅を引き直します）。
 - 合わせ直す契機と負荷の測定値は[一覧ビュー仕様](../ui/listview.md#常時オートフィット1829)に
   あります。
+- **`auto_hide` は既定オン**です。隠すのは描画だけで、手動の列の表示/非表示
+  （`folder_views` の `visible_columns`）は書き換えません。オフにすると、従来どおり右端の列が
+  ペインの外で切れます。判定規則と優先度は[一覧ビュー仕様](../ui/listview.md#列の自動非表示1422)に
+  あります。
 
 実装: `src/presentation/itemviews/item_list_view/autofit.rs`（フラグ・印・デバウンス・実行）・
-`src/presentation/windows/window_state/view_settings_controller.rs`（`apply_auto_fit_columns`）。
+`src/presentation/itemviews/item_list_view/auto_hide.rs`（自動非表示のフラグと判定）・
+`src/presentation/windows/window_state/view_settings_controller.rs`（`apply_auto_fit_columns` /
+`apply_auto_hide_columns`）。
 
 ### 1.27 ユーザーコマンド全体の設定（user_command）
 
@@ -3011,7 +3019,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | --- | --- | --- | --- |
 | 一般 (0) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
-| 表示 (2) | `panel_display.rs` | チェックボックス 10 種（2 画面分割 / ツリービュー / ツールバー / ステータスバー / 非アクティブペインの減光 / 交互行色 / 連番を数値として比較 / 即時フィルター中の「上へ」でまず解除 / 余白のダブルクリックで親フォルダーへ / 全列を常に内容の幅に合わせる） | `window.is_dual_pane` / `window.show_tree_view` / `window.show_toolbar` / `window.show_status_bar` / `panes.dim_inactive` / `theme.alternating_rows` / `sort.natural` / `filter.clear_on_go_up` / `navigation.blank_double_click_go_up` / `columns.auto_fit` |
+| 表示 (2) | `panel_display.rs` | チェックボックス 12 種（2 画面分割 / ツリービュー / ツールバー / ステータスバー / 非アクティブペインの減光 / 交互行色 / 連番を数値として比較 / 即時フィルター中の「上へ」でまず解除 / 余白のダブルクリックで親フォルダーへ / 全列を常に内容の幅に合わせる / 幅が足りないとき優先度の低い列から自動で隠す / プレビューの送りを隣のフォルダーへ続ける）＋ 入力欄 1 つ（スライドショーの間隔） | `window.is_dual_pane` / `window.show_tree_view` / `window.show_toolbar` / `window.show_status_bar` / `panes.dim_inactive` / `theme.alternating_rows` / `sort.natural` / `filter.clear_on_go_up` / `navigation.blank_double_click_go_up` / `columns.auto_fit` / `columns.auto_hide` / `preview.advance_across_folders` / `preview.slideshow_interval_secs` |
 | タブ (3) | `panel_tab.rs` | ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 1 種（同じフォルダーのタブがあれば切り替える）＋ ラジオボタン 2 種（新規タブを追加する位置: 末尾 / アクティブタブの右隣）＋ ラジオボタン 5 種（タブを閉じたあとにアクティブにするタブ: 右 / 左 / 先頭 / 末尾 / 直前にアクティブだったタブ）＋ チェックボックス 1 種（ドライブを切り替えたとき前回のフォルダーに戻る） | `window.new_tab_location` / `window.new_tab_find_existing` / `window.new_tab_position` / `window.close_tab_focus` / `navigation.remember_drive_dirs` |
 | 起動 (4) | `panel_startup.rs` | ラジオボタン 3 種（起動時に開く場所: 前回のセッションを復元する / 指定したフォルダーを開く / ホームを開く）＋ フォルダーエディット + 「参照...」ボタン（固定フォルダーを選んでいる間だけ有効）＋ チェックボックス（Windows へのサインイン時に起動する）＋ チェックボックス（閉じる・最小化でタスクトレイに格納する）＋ hotkey コントロール（`msctls_hotkey32`。前面化するグローバルホットキー）+ 状態ラベル | `window.startup_location` / `window.startup_folder` / `resident.tray` / `resident.hotkey` /（レジストリ `Run` 値。`StartupRegistrar` 越し） |
 | パターンマーク (5) | `panel_mark_presets.rs` | リストボックス + 名前エディット + パターンエディット + 保存 / 削除 / 上 / 下ボタン + 説明ラベル（「保存」「削除」は名前欄の内容で有効/無効が変わる） | `mark_pattern_presets` |

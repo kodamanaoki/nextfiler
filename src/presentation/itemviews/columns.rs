@@ -59,6 +59,10 @@ pub struct ColumnDef {
     /// サイドテーブル（安定 ID キー）へ解決結果を格納し、描画時にそこから引く。解決済みアイコンが
     /// `icon_overrides` に載るのと同じ仕組みで、列が可視のときだけ投入される。
     pub resolved_role: Option<RoleKind>,
+    /// ペインが狭く列幅の合計がクライアント幅を超えるとき、この列を隠す順序（#1422）。
+    /// **値が小さい列ほど先に隠す**。`None` は決して隠さない列（名前列）。値は列間で重複しない。
+    /// 手動の可視集合（`visible_columns`）とは独立で、一時的に描画から外すだけの軸。
+    pub hide_priority: Option<u8>,
 }
 
 /// 表示名列（`ItemRoles.name`）。名前列は必須・先頭・トグル対象外の特別扱いがあるため定数で参照する。
@@ -98,6 +102,8 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         toggleable: true,
         default_visible: true,
         resolved_role: None,
+        // 名前列は決して隠さない（#1422）。
+        hide_priority: None,
     },
     ColumnDef {
         id: SIZE,
@@ -109,6 +115,7 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         toggleable: true,
         default_visible: true,
         resolved_role: None,
+        hide_priority: Some(6),
     },
     ColumnDef {
         id: TYPE,
@@ -120,6 +127,7 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         toggleable: true,
         default_visible: true,
         resolved_role: None,
+        hide_priority: Some(5),
     },
     ColumnDef {
         id: MODIFIED,
@@ -131,6 +139,7 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         toggleable: true,
         default_visible: true,
         resolved_role: None,
+        hide_priority: Some(7),
     },
     ColumnDef {
         id: CREATED,
@@ -146,6 +155,7 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         default_visible: false,
         // 値は列挙結果（`FileItem.created`）から同期的に引ける。非同期解決の経路は通らない。
         resolved_role: None,
+        hide_priority: Some(4),
     },
     ColumnDef {
         id: STATUS,
@@ -163,6 +173,7 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         // 1 アイテムごとにシェルのプロパティストアを開くため、既定では出さない（#1105）。
         default_visible: false,
         resolved_role: Some(RoleKind::SyncStatus),
+        hide_priority: Some(2),
     },
     ColumnDef {
         id: ZONE,
@@ -180,6 +191,7 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         // 1 アイテムごとに Zone.Identifier ストリームを開くため、既定では出さない（#1373）。
         default_visible: false,
         resolved_role: Some(RoleKind::ZoneId),
+        hide_priority: Some(1),
     },
     ColumnDef {
         id: TAGS,
@@ -196,6 +208,7 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         default_visible: false,
         // 値は同期的に引ける（タグストアはメモリ上）。非同期解決の経路は通らない。
         resolved_role: None,
+        hide_priority: Some(3),
     },
     ColumnDef {
         id: LOCATION,
@@ -208,8 +221,16 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         // 検索結果でのみ自動で現れる別軸。可視カラム集合（#836）の対象外。
         default_visible: false,
         resolved_role: None,
+        hide_priority: Some(8),
     },
 ];
+
+/// 幅が足りないときに列を隠す順序（#1422）。値が小さいほど先に隠す。`None` は隠さない列
+/// （名前列）と未知 ID。残す優先度は 名前 ＞ 場所 ＞ 更新日時 ＞ サイズ ＞ 種類 ＞ 作成日時 ＞
+/// タグ ＞ 状態 ＞ ゾーン。
+pub fn hide_priority(id: ColumnId) -> Option<u8> {
+    column_def(id).and_then(|d| d.hide_priority)
+}
 
 /// ID から列定義を引く。未知 ID は `None`。
 pub fn column_def(id: ColumnId) -> Option<&'static ColumnDef> {
@@ -343,6 +364,28 @@ pub fn right_aligned(id: ColumnId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_hideable_column_has_a_priority_except_name() {
+        let mut seen = std::collections::HashSet::new();
+        for id in all_columns() {
+            let p = hide_priority(id);
+            if id == NAME {
+                assert_eq!(p, None, "名前列は隠さない");
+            } else {
+                let p = p.unwrap_or_else(|| panic!("{} に hide_priority が無い", id.as_str()));
+                assert!(seen.insert(p), "{} の優先度 {p} が重複", id.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn hide_priority_orders_zone_first_and_location_last() {
+        let p = |id| hide_priority(id).unwrap();
+        assert!(p(ZONE) < p(STATUS) && p(STATUS) < p(TAGS) && p(TAGS) < p(CREATED));
+        assert!(p(CREATED) < p(TYPE) && p(TYPE) < p(SIZE) && p(SIZE) < p(MODIFIED));
+        assert!(p(MODIFIED) < p(LOCATION));
+    }
 
     #[test]
     fn config_str_roundtrips_all_builtins() {

@@ -80,6 +80,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     nextfiler::presentation::itemviews::item_list_view::set_auto_fit_columns_enabled(
         config.auto_fit_columns_enabled(),
     );
+    // 列の自動非表示（#1422）を反映する。ビューは幅を測り直すたびにこのフラグを読む。
+    nextfiler::presentation::itemviews::item_list_view::set_auto_hide_columns_enabled(
+        config.auto_hide_columns_enabled(),
+    );
     infrastructure::i18n::init(config.language.clone())?;
 
     // シングルインスタンス判定 + 外部連携 IPC (#487)。

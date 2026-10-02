@@ -290,6 +290,18 @@ impl ItemListView {
         autofit::arm_if_dirty(self.handle, state);
     }
 
+    /// 列の自動非表示（#1422）を今の設定・幅で判定し直す。設定を切り替えた直後に呼ぶ。
+    /// 見える列が変わったときだけ据え直して再描画する。
+    pub fn refresh_column_layout(&self) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        if refresh_auto_hide(state) {
+            update_scrollbar(self.handle, state);
+            self.invalidate();
+        }
+    }
+
     /// スクリーン座標 `(screen_x, screen_y)` の下にある列の安定 ID（#1499）。ヘッダー帯の外・
     /// Tree/Grid モードは `None`。ヘッダー右クリックのメニューが「押した列」を掴むために使う。
     ///

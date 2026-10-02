@@ -88,6 +88,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 mod accessible;
+mod auto_hide;
 mod autofit;
 mod dnd;
 mod gesture;
@@ -106,6 +107,12 @@ mod selection_ops;
 mod uia;
 mod view_ops;
 
+/// フラグはプロセス全体で 1 つなので、触るテストは RAII ガードで直列化する（#1422）。
+#[cfg(test)]
+pub(crate) use auto_hide::AutoHideGuard;
+/// 列の自動非表示（#1422）のプロセス全体フラグ。設定の反映は
+/// `ViewSettingsController::apply_auto_hide_columns` から行う。
+pub use auto_hide::{auto_hide_columns_enabled, set_auto_hide_columns_enabled};
 /// フラグはプロセス全体で 1 つなので、触るテストは RAII ガードで直列化する（#1829）。
 #[cfg(test)]
 pub(crate) use autofit::AutoFitGuard;
@@ -1337,13 +1344,65 @@ fn sync_model_layout(state: &mut ViewState) -> usize {
 /// **列を作り直す全経路がここを通る**。以前は「ヘッダーラベルを作る → `layouter` へ渡す →
 /// `metrics` へ代入」の 4 行が 6 か所へ写されており、常時オートフィット（#1829）の追随を
 /// 足すには 6 か所すべてを覚えておく必要があった——`#1105` のゲート追随と同じ形の穴になる。
-fn install_metrics(state: &mut ViewState, metrics: LayoutMetrics, layouter: Option<Layouter>) {
+///
+/// 列の自動非表示（#1422）もここで掛ける。幅が足りない列は `metrics.columns` から外してから
+/// 据えるので、描画・当たり判定・オートフィット・支援技術への公開はすべて「見えている列」だけを
+/// 相手にする。`layouter` を `Some` で受けた経路は絞る前の列で `Layouter` を作っているので、
+/// 列を入れ直してから据える。
+fn install_metrics(state: &mut ViewState, mut metrics: LayoutMetrics, layouter: Option<Layouter>) {
+    if state.mode == ViewMode::List && auto_hide::auto_hide_columns_enabled() {
+        metrics.columns = auto_hide::effective_columns(&metrics.columns, state.client_width);
+    }
     match layouter {
-        Some(layouter) => state.layouter = layouter,
+        Some(mut layouter) => {
+            layouter.set_columns(metrics.columns.clone());
+            state.layouter = layouter;
+        }
         None => state.layouter.set_columns(metrics.columns.clone()),
     }
     state.metrics = metrics;
     relabel_headers(state);
+}
+
+/// 列の自動非表示（#1422）を今のクライアント幅と列幅で判定し直し、見える列が変わるときだけ
+/// 列を据え直す。据え直したら `true`。
+///
+/// 列構成は変えずに**幅だけ**が変わる経路——ペインのリサイズ（`WM_SIZE`）・全列オートフィット・
+/// 設定の切替——から呼ぶ。列を作り直す経路は [`install_metrics`] が判定するのでここは要らない。
+/// 隠れている列の幅は `metrics` に残っていないので、可視集合と保存幅（`state.columns.widths`
+/// は場所列も含めて全列の幅を持つ）から作り直して比べる。
+///
+/// **列をドラッグしているあいだは判定しない**。`ColumnState::resize` は掴んだ列を並び順 index で
+/// 持つので、途中で列が増減すると別の列の幅を書き換える。同じ理由で、ドラッグの確定
+/// （`finish_column_resize`）と 1 列だけのオートフィットからも呼ばない——広げた当の列が
+/// 優先度の低い列なら、手を離した瞬間にその列自身が消える。次のリサイズで判定される。
+fn refresh_auto_hide(state: &mut ViewState) -> bool {
+    if state.mode != ViewMode::List || state.columns.resize.is_some() {
+        return false;
+    }
+    let mut metrics = build_metrics_for(
+        state.mode,
+        state.dpi,
+        state.show_location,
+        state.visible_columns.as_deref(),
+        state.icon_size,
+        state.label.line_height(),
+    );
+    apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
+    let wanted: Vec<ColumnId> = if auto_hide::auto_hide_columns_enabled() {
+        auto_hide::effective_columns(&metrics.columns, state.client_width)
+            .iter()
+            .map(|c| c.column)
+            .collect()
+    } else {
+        metrics.columns.iter().map(|c| c.column).collect()
+    };
+    let current = state.metrics.columns.iter().map(|c| c.column);
+    if current.eq(wanted.iter().copied()) {
+        return false;
+    }
+    install_metrics(state, metrics, None);
+    true
 }
 
 /// ヘッダーラベルを現在のロケールで作り直す（#1829 で合流点として切り出し）。
@@ -2547,12 +2606,17 @@ unsafe extern "system" fn dispatch(
                     // 上限に張り付いた列は広げても省略されたまま、広いペインで決めた列は狭めると
                     // 画面外へはみ出したままになる。内容も列構成も変わらないので、ここで印を
                     // 立てないとその一覧を見ているあいだ二度と合わない。
-                    if width != state.client_width {
+                    let width_changed = width != state.client_width;
+                    if width_changed {
                         autofit::mark_dirty(state);
                     }
                     state.viewport_height = height;
                     state.client_width = width;
                     state.layouter.set_viewport_height(height);
+                    // 幅が変われば、収まる列も変わる（#1422）。広げれば隠れていた列が戻る。
+                    if width_changed {
+                        refresh_auto_hide(state);
+                    }
                     // ツリーモードは名前列をクライアント幅へ追従させる。
                     sync_tree_column_width(state);
                     // グリッドモードは幅が変わると列数が変わるため反映する（#535）。
@@ -5050,6 +5114,220 @@ mod tests {
             after_cell,
             "非同期セルの着地で印が立たない（`apply_resolved_cell_text` の `mark_dirty` が消えている）。             「状態」列（#1105）が解決しても幅が合わない"
         );
+    }
+
+    /// 列の自動非表示（#1422）を実物のビューで固定する。純関数（`auto_hide::effective_columns`）の
+    /// 規則ではなく、**配線**——`WM_SIZE` の判定し直し・ドラッグ中の見送り・`Layouter` ごと
+    /// 差し替える経路での列の入れ直し・設定の切替——を守る。
+    ///
+    /// 描画は `state.metrics.columns`、当たり判定は `state.layouter` の列を見るので、両者の
+    /// 合計幅が一致することも毎回表明する（`install_metrics` の `Some(layouter)` 枝で絞った列を
+    /// 入れ直し忘れると、見えない列の上でクリックが当たる）。
+    #[test]
+    fn auto_hide_follows_the_client_width_through_the_view() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE,
+            WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let _guard = auto_hide::AutoHideGuard::set(true);
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                800,
+                600,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let hwnd = view.handle;
+        let resize = |width: i32| unsafe {
+            let _ = SetWindowPos(hwnd, None, 0, 0, width, 600, SWP_NOZORDER);
+        };
+        // 見えている列と、描画側・当たり判定側の合計幅。
+        let shown = || {
+            let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+            let ids: Vec<ColumnId> = state.metrics.columns.iter().map(|c| c.column).collect();
+            let painted: i32 = state.metrics.columns.iter().map(|c| c.width).sum();
+            assert_eq!(
+                state.layouter.total_columns_width(),
+                painted,
+                "当たり判定の列が描画の列と食い違う"
+            );
+            ids
+        };
+
+        resize(4000);
+        assert_eq!(shown(), default_visible_columns(), "広ければ全列");
+        let (name_w, modified_w, frame) = {
+            let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+            // 窓幅とクライアント幅の差（縦スクロールバー等）。判定はクライアント幅で行う。
+            let frame = 4000 - state.client_width;
+            let w = |id| {
+                state
+                    .metrics
+                    .columns
+                    .iter()
+                    .find(|c| c.column == id)
+                    .map(|c| c.width)
+                    .expect("列が無い")
+            };
+            (w(columns::NAME), w(columns::MODIFIED), frame)
+        };
+        // 名前と更新日時だけが入る幅。種類 → サイズの順に外れる。
+        let narrow = name_w + modified_w + 1 + frame;
+        let kept = vec![columns::NAME, columns::MODIFIED];
+
+        resize(narrow);
+        assert_eq!(shown(), kept, "狭めると優先度の低い列から外れる");
+        resize(4000);
+        assert_eq!(shown(), default_visible_columns(), "広げれば戻る");
+
+        // ドラッグ中は判定しない（`ColResize` は並び順 index で列を持つ）。
+        resize(narrow);
+        if let Some(state) = unsafe { state_mut(hwnd) } {
+            state.columns.resize = Some(ColResize {
+                col_index: 0,
+                start_x: 0,
+                orig_width: name_w,
+            });
+        }
+        resize(4000);
+        assert_eq!(shown(), kept, "ドラッグ中は列を増減しない");
+        if let Some(state) = unsafe { state_mut(hwnd) } {
+            state.columns.resize = None;
+        }
+
+        // `Layouter` ごと差し替える経路（表示モード切替）でも絞った列が入る。
+        resize(narrow);
+        let _ = apply_display_geometry(hwnd, Some(ViewMode::Grid), None);
+        let _ = apply_display_geometry(hwnd, Some(ViewMode::List), None);
+        assert_eq!(
+            shown(),
+            kept,
+            "表示モードを往復しても狭いままなら外れたまま"
+        );
+
+        // 設定を切れば、狭いままでも全列へ戻る。
+        set_auto_hide_columns_enabled(false);
+        view.refresh_column_layout();
+        assert_eq!(shown(), default_visible_columns(), "無効なら外さない");
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// 全列オートフィットで列が縮み、空いた幅へ隠れていた列が戻ったら、**戻った列も測る**
+    /// （#1422・PR#2381 レビュー P2）。測らないと、戻った列は既定幅のまま省略され、その幅で
+    /// 非表示の判定もされない。
+    ///
+    /// 新しく作ったビューは幅の上書きを持たないので、「見えている全列に上書きがある」＝
+    /// 「見えている全列を測った」と読める。
+    #[test]
+    fn fitting_all_columns_also_fits_the_columns_it_brings_back() {
+        use crate::application::item_model::FileItemModel;
+        use crate::domain::file_system::{FileItem, FileType};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE,
+            WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let _guard = auto_hide::AutoHideGuard::set(true);
+        // 保存へ渡す幅は常時オートフィットが off のときだけ載る（`stage_pending_widths`）。
+        let _fit = autofit::AutoFitGuard::set(false);
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                800,
+                600,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let hwnd = view.handle;
+        let resize = |width: i32| unsafe {
+            let _ = SetWindowPos(hwnd, None, 0, 0, width, 600, SWP_NOZORDER);
+        };
+        // 名前もサイズも短い 1 件。内容へ合わせると両列とも既定幅より大きく縮む。
+        view.set_model(Box::new(FileItemModel::new(vec![FileItem::new(
+            "a.txt".to_string(),
+            std::path::PathBuf::from("a.txt"),
+            FileType::File,
+            1,
+            None,
+            0,
+        )])));
+
+        resize(4000);
+        let (full, frame) = {
+            let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+            let full: i32 = state.metrics.columns.iter().map(|c| c.width).sum();
+            (full, 4000 - state.client_width)
+        };
+        // 既定幅では 1px 足りず、最も先に外れる種類列だけが隠れる幅。
+        resize(full - 1 + frame);
+        let ids = |state: &ViewState| -> Vec<ColumnId> {
+            state.metrics.columns.iter().map(|c| c.column).collect()
+        };
+        {
+            let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+            assert!(
+                !ids(state).contains(&columns::TYPE),
+                "前提が崩れている: 種類列が隠れていない"
+            );
+        }
+
+        assert!(view.autofit_all_columns(), "オートフィットできない");
+
+        let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+        assert!(
+            ids(state).contains(&columns::TYPE),
+            "前提が崩れている: 縮めても種類列が戻らない"
+        );
+        let unmeasured: Vec<ColumnId> = ids(state)
+            .into_iter()
+            .filter(|c| !state.columns.widths.contains_key(c))
+            .collect();
+        assert!(
+            unmeasured.is_empty(),
+            "戻ってきた列が測られていない: {unmeasured:?}"
+        );
+        let pending = state.columns.pending_widths.clone().unwrap_or_default();
+        // 1 回目に測った列（名前）と、戻ってきて 2 回目に測った列（種類）の両方が保存へ渡る。
+        // pending は上書きなので、回ごとに渡すと最後の回の列しか残らない。
+        for column in [columns::NAME, columns::TYPE] {
+            assert!(
+                pending.contains_key(column.as_str()),
+                "{} の幅が保存へ渡らない: {pending:?}",
+                column.as_str()
+            );
+        }
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
     }
 
     /// 右ボタンの押下の振り分け（#1436）を実物のビューへ送って固定する。
