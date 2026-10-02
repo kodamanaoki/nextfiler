@@ -373,6 +373,9 @@ impl WindowState {
             // 常時非表示パターン（#1457）。設定変更時は `on_settings_changed` が
             // `apply_config` で取り込み直し、変わっていれば全ペイン再列挙＋ツリー取り直し。
             global_hide: super::global_hide_state::GlobalHideState::new(config),
+            // 自然順・常時オートフィットの反映済みの値（#2384）。一覧・ツリーのモデルは構築時の
+            // 旗で作られるので、窓を作った時点の旗を起点にする。設定 OK はこの値との差分で反映する。
+            applied_view: super::applied_view_settings::AppliedViewSettings::from_current_flags(),
             icons: icon_tuning.clone(),
             tree_watch: Default::default(),
             undo: Default::default(),
