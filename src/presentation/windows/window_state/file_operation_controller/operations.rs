@@ -3171,6 +3171,11 @@ impl FileOperationController {
             Some(parent) => parent.join(&new_name),
             None => path.clone(),
         };
+        // `old_name` は呼び出し元の名前（一覧の `item.name` / ツリーの `node_text`）。どちらも
+        // 列挙の実名で、表示用の置き換えは描画の直前にしか効かない（#1987）。タグ集約一覧では
+        // 行のパス（付与キー）より実体の綴り（`cFileName`）を持つので、`path.file_name()` より
+        // 正しい。唯一食い違うのは `String` で表せない名前（未対サロゲートが U+FFFD に落ちる,
+        // #1563）で、その記録は `is_undoable` が Undo 不可にする（#2376）。
         let record = OperationRecord::Rename {
             fs: fs.clone(),
             old_path: path.clone(),
