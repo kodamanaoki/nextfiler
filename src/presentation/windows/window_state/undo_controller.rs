@@ -251,14 +251,23 @@ impl OperationRecord {
     /// 逆操作）が常にごみ箱送りになり、クラウド FS の永続削除を Undo 経由で引き起こさない。
     pub fn is_undoable(&self) -> bool {
         match self {
-            OperationRecord::Rename { fs, .. }
-            | OperationRecord::Create { fs, .. }
+            // 改名は元の名前を `String` で戻すので、`String` で表せない名前（未対サロゲート,
+            // #1563）は正確に戻せない。一覧の表示名は U+FFFD に落ちていて、そのまま戻すと
+            // 別の名前を黙って作る（#2376）。[`restorable_name`] 参照。
+            OperationRecord::Rename { fs, old_path, .. } => {
+                fs.as_shell_actionable().is_some() && restorable_name(old_path)
+            }
+            OperationRecord::Create { fs, .. }
             | OperationRecord::Shortcut { fs, .. }
             | OperationRecord::Link { fs, .. } => fs.as_shell_actionable().is_some(),
-            // 一括リネーム（#935）は単一 Rename と同じ可逆条件（ローカル FS 限定）。加えて、
-            // 戻す対象が 1 件も無い（全件失敗等で実績が空）なら Undo しても意味が無いため不可とする。
+            // 一括リネーム（#935）は単一 Rename と同じ可逆条件（ローカル FS 限定・元の名前を
+            // 正確に戻せる）。1 バッチ = 1 操作なので、1 件でも戻せない名前があれば全体を不可とする
+            // ——一部だけ戻すと、利用者が見た「1 回の操作」が半端に残る。加えて、戻す対象が
+            // 1 件も無い（全件失敗等で実績が空）なら Undo しても意味が無いため不可とする。
             OperationRecord::BatchRename { fs, undo } => {
-                !undo.is_empty() && fs.as_shell_actionable().is_some()
+                !undo.is_empty()
+                    && fs.as_shell_actionable().is_some()
+                    && undo.entries.iter().all(|e| restorable_name(&e.old_path))
             }
             // 複製（#1427）は `Create` と同じ可逆条件（生成物のごみ箱送りなのでローカル FS 限定）。
             // 加えて実績が空なら消す対象が無いので不可（一括リネームと同じ扱い）。
@@ -297,6 +306,20 @@ impl OperationRecord {
             OperationRecord::Opaque { .. } => false,
         }
     }
+}
+
+/// 改名前の名前 `old_path` の末尾を、改名の Undo で**正確に**戻せるか（#2376）。
+///
+/// 改名 API（`request_rename` / `rename_batch`）は名前を `String` で受けるので、`String` で
+/// 表せない名前——未対サロゲートを含む NTFS の名前（#1563）——は戻せない。記録の `old_name` は
+/// 一覧の表示名で、そこでは U+FFFD に落ちている。それを `RestoreName`（構文の検証だけ, #2366）で
+/// 戻すと、元の名前ではなく `a\u{FFFD}b.txt` という**別の名前を黙って作る**。
+///
+/// 判定は `old_name` ではなく `old_path` で行う。パスは列挙の UTF-16 から組まれていて実名を
+/// 失っていない（`old_name` を見ても U+FFFD が元から名前にあったのかと区別できない）。末尾を
+/// 持たないパスは対象外として真——ローカルの改名対象には無く、他の FS は元から Undo できない。
+fn restorable_name(old_path: &Path) -> bool {
+    old_path.file_name().is_none_or(|name| name.to_str().is_some())
 }
 
 /// copy/move 投入時に保持し、完了通知の `TransferUndoInfo`（実宛先）と突き合わせて
@@ -2881,6 +2904,51 @@ mod tests {
             fs: local_fs(),
             undo: BatchRenameUndo::default(),
         };
+        assert!(!rec.is_undoable());
+    }
+
+    // ─── #2376 元の名前を正確に戻せない改名 ─────────────────────────────────
+
+    /// `C:\d\` 直下の `a<未対サロゲート>b.txt`。`String` では表せない（一覧の表示名は
+    /// `a\u{FFFD}b.txt` に落ちる, #1563）。
+    fn unpaired_surrogate_path() -> PathBuf {
+        use std::os::windows::ffi::OsStringExt;
+        let mut wide: Vec<u16> = "C:\\d\\a".encode_utf16().collect();
+        wide.push(0xD800);
+        wide.extend("b.txt".encode_utf16());
+        PathBuf::from(std::ffi::OsString::from_wide(&wide))
+    }
+
+    /// 元の名前を `String` で表せない単独リネームは Undo できない（#2376）。表示名の
+    /// `a\u{FFFD}b.txt` へ戻すと、元の名前ではない別のファイル名を黙って作る。
+    #[test]
+    fn rename_with_unpaired_surrogate_name_is_not_undoable() {
+        let rename_from = |old_path: PathBuf| OperationRecord::Rename {
+            fs: local_fs(),
+            old_path,
+            old_name: "a\u{FFFD}b.txt".to_string(),
+            new_path: PathBuf::from("C:\\d\\x.txt"),
+            new_name: "x.txt".to_string(),
+        };
+        assert!(
+            !rename_from(unpaired_surrogate_path()).is_undoable(),
+            "表せない名前へは戻せない"
+        );
+        // 対照: 名前そのものに U+FFFD を持つ（実名が表せる）なら戻せる。`old_name` ではなく
+        // `old_path` で判定していることを固定する。
+        assert!(rename_from(PathBuf::from("C:\\d\\a\u{FFFD}b.txt")).is_undoable());
+    }
+
+    /// 一括リネームは 1 件でも戻せない名前があれば全体を Undo 不可にする（#2376。1 バッチ =
+    /// 1 操作なので一部だけ戻さない）。
+    #[test]
+    fn batch_rename_with_one_unrestorable_entry_is_not_undoable() {
+        let mut rec = batch_rename_record(local_fs());
+        let OperationRecord::BatchRename { undo, .. } = &mut rec else {
+            unreachable!()
+        };
+        undo.entries[1].old_path = unpaired_surrogate_path();
+        undo.entries[1].old_name = "a\u{FFFD}b.txt".to_string();
         assert!(!rec.is_undoable());
     }
 
