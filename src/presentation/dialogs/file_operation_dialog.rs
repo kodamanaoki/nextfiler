@@ -989,7 +989,7 @@ impl DialogState {
             {
                 drop(state);
                 if vk == VK_TAB.0 || vk == VK_ESCAPE.0 {
-                    // 対になる `WM_CHAR`（`	` / ESC）は用済み。入力欄へ届くと警告音が鳴る。
+                    // 対になる `WM_CHAR`（`\t` / ESC）は用済み。入力欄へ届くと警告音が鳴る。
                     let mut pending = MSG::default();
                     unsafe {
                         let _ =
