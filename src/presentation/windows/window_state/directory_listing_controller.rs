@@ -5750,6 +5750,42 @@ mod tests {
         );
     }
 
+    /// 保存済みの副キー（#1462 `sort_then`）は、開き直しで作るモデルへ副キーごと戻る。主キーが
+    /// 既定（名前昇順）でも副キーがあれば既定の並びではないので、適用を省いてはいけない。
+    #[test]
+    fn saved_secondary_sort_keys_are_restored_into_the_model() {
+        let state = create_test_state();
+        let config = crate::domain::config::AppConfig {
+            view_defaults: Some(crate::domain::config::ViewProperties {
+                sort_role: Some("name".to_string()),
+                sort_descending: Some(false),
+                sort_then: Some(vec!["size:desc".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let path = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
+
+        let saved =
+            DirectoryListingController::resolve_sort_from_repo(&FixedConfigStore(config), &path);
+        let model = DirectoryListingController::build_list_model(
+            vec![mk_item("a.txt"), mk_item("b.txt")],
+            &path,
+            saved,
+            None,
+            RowDecorators::collect(&state),
+        );
+
+        let expected = SortSpec::single(SortRole::Name, false).toggled_secondary(SortRole::Size);
+        let expected = expected.toggled_secondary(SortRole::Size);
+        assert_eq!(saved, Some(expected), "設定から副キーまで解決すること");
+        assert_eq!(
+            model.sort_spec(),
+            expected,
+            "モデルへ副キーまで適用すること"
+        );
+    }
+
     // ---- 更新をまたぐマークとスクロール位置の維持 (#1407) --------------------------
     //
     // フル再列挙は `set_model` でモデルごと差し替わり、そこでチェック集合もスクロール位置も

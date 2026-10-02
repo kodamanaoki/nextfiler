@@ -964,11 +964,16 @@ fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width
             if let Some((n, descending)) = key_slot {
                 draw_sort_indicator(hdc, x + spec.width, header_h, descending, state);
                 if n > 0 {
-                    // 三角の左（余白 2px を挟む）へ序数。三角は右端の区切り手前に `indicator_reserve`
-                    // （余白込み）を占める。
-                    let right = x + spec.width - CELL_PADDING - indicator_reserve + CELL_PADDING;
+                    // 三角の左へ、余白（96 DPI で 2px）を挟んで序数。三角の左端は
+                    // `draw_sort_indicator` と同じ式（区切り手前の `CELL_PADDING` から底辺幅）で求める。
+                    // `indicator_reserve` から逆算すると `CELL_PADDING` が未スケールな分だけ DPI で
+                    // 余白が変わり、96 DPI では数字と三角が接してしまう。
+                    let scale = |v: i32| v * state.dpi as i32 / 96;
+                    let triangle_left = x + spec.width - CELL_PADDING - scale(8);
+                    let gap = scale(2);
+                    let right = triangle_left - gap;
                     let rect = RECT {
-                        left: right - ordinal_reserve,
+                        left: right - (ordinal_reserve - gap),
                         top: 0,
                         right,
                         bottom: header_h,

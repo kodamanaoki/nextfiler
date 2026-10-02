@@ -444,19 +444,25 @@ fn collect_candidates(
     lists.into_iter().map(Shortlist::into_texts).collect()
 }
 
-/// ヘッダーラベル（実測幅 `label`）由来の下限。左右パディングに、三角（主キー）と序数
-/// （副キー、#1462）の予約幅を足す。どちらも常に見込む（列がいつ主・副キーになっても省略されない）。
-fn header_label_floor(label: i32, scale: impl Fn(i32) -> i32) -> i32 {
-    label
-        + super::CELL_PADDING * 2
-        + scale(super::SORT_INDICATOR_WIDTH)
-        + scale(super::SORT_ORDINAL_WIDTH)
+/// ヘッダーラベル（実測幅 `label`）由来の下限。左右パディングに、三角（主キー）の予約幅を足し、
+/// ソートできる列（`sortable`）にはさらに序数（副キー、#1462）の予約幅を足す。どちらも現在の
+/// ソートに関わらず常に見込む（列がいつ主・副キーになっても省略されない）。ソートできない列
+/// （場所・状態など）は副キーにならないので序数の幅は要らない。三角の幅は #1499 以来すべての
+/// 列で見込んでおり、ここでは変えない。
+fn header_label_floor(label: i32, sortable: bool, scale: impl Fn(i32) -> i32) -> i32 {
+    let ordinal = if sortable {
+        scale(super::SORT_ORDINAL_WIDTH)
+    } else {
+        0
+    };
+    label + super::CELL_PADDING * 2 + scale(super::SORT_INDICATOR_WIDTH) + ordinal
 }
 
 /// 列 `index` の内容が収まる幅（device px）。`candidates` は [`collect_candidates`] が絞った
 /// セル文字列。
 ///
-/// ヘッダーラベル（＋ソートインジケータの予約幅）を下限にし、そこへ各セルの幅を重ねる。
+/// ヘッダーラベル（＋ソートインジケータと副キー序数の予約幅、[`header_label_floor`]）を下限にし、
+/// そこへ各セルの幅を重ねる。
 /// **インジケータ幅は現在ソート中かに関わらず常に見込む**——ソート列が移ると同じ幅でラベルが
 /// 削られるため、「合わせた直後は入っていたのに並べ替えたら…になる」を避ける。
 ///
@@ -485,7 +491,7 @@ fn fitted_width(state: &ViewState, hdc: HDC, index: usize, candidates: Vec<Strin
         0
     } else {
         let label = unsafe { crate::presentation::text_draw::measure_width(hdc, header) };
-        header_label_floor(label, scale)
+        header_label_floor(label, columns::sort_role(spec.column).is_some(), scale)
     };
     for text in candidates {
         let w = unsafe { crate::presentation::text_draw::measure_width(hdc, &text) } + extra;
@@ -520,23 +526,27 @@ fn clamp_width(widest: i32, min: i32, client_width: i32) -> i32 {
 mod tests {
     use super::*;
 
-    /// ヘッダーラベル由来の下限は、三角（主キー）と序数（副キー、#1462）の予約幅を常に含む。
-    /// 序数分を落とすと、列があとから副キーになったときにラベルが省略記号になる。
+    /// ヘッダーラベル由来の下限は、ソートできる列では三角（主キー）と序数（副キー、#1462）の
+    /// 予約幅を常に含む。序数分を落とすと、列があとから副キーになったときにラベルが省略記号になる。
     #[test]
     fn header_floor_always_reserves_triangle_and_ordinal() {
+        use super::super::{CELL_PADDING, SORT_INDICATOR_WIDTH, SORT_ORDINAL_WIDTH};
         let identity = |v: i32| v;
         assert_eq!(
-            header_label_floor(50, identity),
-            50 + super::super::CELL_PADDING * 2
-                + super::super::SORT_INDICATOR_WIDTH
-                + super::super::SORT_ORDINAL_WIDTH
+            header_label_floor(50, true, identity),
+            50 + CELL_PADDING * 2 + SORT_INDICATOR_WIDTH + SORT_ORDINAL_WIDTH
         );
         let double = |v: i32| v * 2;
         assert_eq!(
-            header_label_floor(50, double) - header_label_floor(50, identity),
-            double(super::super::SORT_INDICATOR_WIDTH + super::super::SORT_ORDINAL_WIDTH)
-                - (super::super::SORT_INDICATOR_WIDTH + super::super::SORT_ORDINAL_WIDTH),
+            header_label_floor(50, true, double) - header_label_floor(50, true, identity),
+            SORT_INDICATOR_WIDTH + SORT_ORDINAL_WIDTH,
             "予約幅は DPI スケールに従う"
+        );
+        // ソートできない列（場所・状態など）は副キーにならないので序数の幅を見込まない。三角の
+        // 幅は従来どおり見込む。
+        assert_eq!(
+            header_label_floor(50, false, identity),
+            50 + CELL_PADDING * 2 + SORT_INDICATOR_WIDTH
         );
     }
 

@@ -4624,7 +4624,8 @@ mod tests {
         );
     }
 
-    /// `current` を要求済みソートとして記録した実ビューで、`column` のヘッダーを通常クリックし、
+    /// `current` を要求済みソートとして記録した実ビューで、`column` のヘッダーをクリック（`ctrl` が
+    /// 真なら Ctrl+クリック）し、
     /// 確定した保留中のソート要求を返す（ヘッダーに当たらなければ `None`）。
     fn header_click_result(
         current: SortSpec,
