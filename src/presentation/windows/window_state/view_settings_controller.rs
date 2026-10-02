@@ -746,7 +746,7 @@ mod tests {
             ViewSettingsController::current_sort(&state),
             Some(SortSpec::single(SortRole::Name, true))
         );
-        assert_eq!(saved(), Some(("name".to_string(), true)));
+        assert_eq!(saved(), Some(("name".to_string(), true, Vec::new())));
 
         ViewSettingsController::set_sort_role(&mut state, SortRole::Size);
         assert_eq!(
@@ -754,7 +754,7 @@ mod tests {
             Some(SortSpec::single(SortRole::Size, true)),
             "基準を変えても降順は保つ"
         );
-        assert_eq!(saved(), Some(("size".to_string(), true)));
+        assert_eq!(saved(), Some(("size".to_string(), true, Vec::new())));
 
         ViewSettingsController::cycle_sort_role(&mut state, true);
         assert_eq!(
@@ -842,6 +842,33 @@ mod tests {
             Some(SortSpec::single(SortRole::Name, true)),
             "Type の次は巡回の先頭（Name）へ戻り、副キーは消える"
         );
+    }
+
+    /// 副キーを足すと config の `sort_then` へ保存され、同じフォルダーの解決で同じ `SortSpec` が戻る。
+    #[test]
+    fn then_by_command_applies_and_persists_secondary() {
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+        use std::sync::Arc;
+
+        let mut state = create_test_state();
+        seed(&mut state, 20, 5);
+        let store = Arc::new(RecordingConfigStore::new());
+        state.services.config_repository = Some(store.clone());
+        let url = active_url(&state);
+
+        ViewSettingsController::set_sort_role(&mut state, SortRole::Type);
+        ViewSettingsController::toggle_secondary_sort(&mut state, SortRole::ModifiedTime);
+        ViewSettingsController::toggle_secondary_sort(&mut state, SortRole::ModifiedTime);
+        let expected = SortSpec::single(SortRole::Type, false)
+            .toggled_secondary(SortRole::ModifiedTime)
+            .toggled_secondary(SortRole::ModifiedTime);
+
+        use crate::domain::config::ConfigStore;
+        let saved = store.load().resolved_sort(&url).expect("保存済み");
+        assert_eq!(saved.2, vec!["modified:desc".to_string()]);
+        let role = SortRole::from_config_str(&saved.0).expect("基準");
+        assert_eq!(SortSpec::from_config(role, saved.1, &saved.2), expected);
+        assert_eq!(model_sort_of(&state), Some(expected));
     }
 
     /// 副キーの解除コマンドは主キーを残して副キーだけを消し、結果はモデルへ適用される。
@@ -1643,6 +1670,7 @@ mod tests {
                         show_hidden: Some(true),
                         visible_columns: Some(vec!["name".to_string(), "size".to_string()]),
                         column_widths: Some(BTreeMap::from([("name".to_string(), 480)])),
+                        sort_then: None,
                         // 番兵（「グループ化しない」の明示保存）。キーを残す実装では既定へ戻らない。
                         group_role: Some(GROUP_ROLE_NONE.to_string()),
                     },

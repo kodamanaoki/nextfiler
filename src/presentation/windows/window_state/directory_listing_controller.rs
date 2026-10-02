@@ -425,8 +425,9 @@ impl DirectoryListingController {
     /// 越しに呼べる）。
     fn resolve_sort_from_repo(repo: &dyn ConfigStore, path: &VirtualPath) -> Option<SortSpec> {
         let config = repo.load();
-        let (role_str, descending) = config.resolved_sort(&path.to_canonical_url())?;
-        SortRole::from_config_str(&role_str).map(|role| SortSpec::single(role, descending))
+        let (role_str, descending, then) = config.resolved_sort(&path.to_canonical_url())?;
+        SortRole::from_config_str(&role_str)
+            .map(|role| SortSpec::from_config(role, descending, &then))
     }
 
     /// このフォルダー `path` の保存済み表示モード（詳細/グリッド）を解決する（#535）。フォルダー
@@ -710,9 +711,13 @@ impl DirectoryListingController {
         }
         let key = path.to_canonical_url();
         let mut config = repo.load();
-        // 副キーの永続化は別（#1462 の config 対応）。ここでは主キーだけを保存する。
         let (role, descending) = spec.primary();
-        config.set_folder_sort(key, role.as_config_str().to_string(), descending);
+        config.set_folder_sort(
+            key,
+            role.as_config_str().to_string(),
+            descending,
+            spec.secondary_config_strs(),
+        );
         let _ = repo.save(&config);
     }
 

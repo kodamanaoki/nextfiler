@@ -181,6 +181,46 @@ impl SortSpec {
         let (role, descending) = self.primary();
         Self::single(role, descending)
     }
+
+    /// 副キーを config 文字列（`"<role>:asc"` / `"<role>:desc"`、
+    /// `ViewProperties::sort_then`）にする。副キーが無ければ空。
+    pub fn secondary_config_strs(&self) -> Vec<String> {
+        self.secondary()
+            .iter()
+            .map(|&(role, descending)| {
+                let dir = if descending { "desc" } else { "asc" };
+                format!("{}:{dir}", role.as_config_str())
+            })
+            .collect()
+    }
+
+    /// 主キー（`role`, `descending`）と副キーの config 文字列から指定を組む。読めない要素と、
+    /// 主キー・既出の基準との重複、[`MAX_SORT_KEYS`] を超える分は捨てる。
+    pub fn from_config(role: SortRole, descending: bool, then: &[String]) -> Self {
+        let mut spec = Self::single(role, descending);
+        for entry in then {
+            if spec.len as usize >= MAX_SORT_KEYS {
+                break;
+            }
+            let Some((role_str, dir)) = entry.split_once(':') else {
+                continue;
+            };
+            let Some(role) = SortRole::from_config_str(role_str) else {
+                continue;
+            };
+            let descending = match dir {
+                "asc" => false,
+                "desc" => true,
+                _ => continue,
+            };
+            if spec.contains(role) {
+                continue;
+            }
+            spec.keys[spec.len as usize] = (role, descending);
+            spec.len += 1;
+        }
+        spec
+    }
 }
 
 /// イメージリストのアイコン参照（#898）。本体アイコン索引と、シェルが返すオーバーレイ索引
@@ -2763,6 +2803,47 @@ mod tests {
     // ============================================================
     // 多段ソート（#1462）
     // ============================================================
+
+    /// config 文字列への変換は往復でき、読めない要素・重複・主キーと同じ基準・4 つ目以降は捨てる。
+    #[test]
+    fn sort_spec_config_str_roundtrip_and_unknown_dropped() {
+        let spec = SortSpec::single(SortRole::Type, true)
+            .toggled_secondary(SortRole::Size)
+            .toggled_secondary(SortRole::Size)
+            .toggled_secondary(SortRole::ModifiedTime);
+        let strs = spec.secondary_config_strs();
+        assert_eq!(strs, vec!["size:desc", "modified:asc"]);
+        assert_eq!(SortSpec::from_config(SortRole::Type, true, &strs), spec);
+        assert!(
+            SortSpec::single(SortRole::Name, false)
+                .secondary_config_strs()
+                .is_empty()
+        );
+
+        let dirty: Vec<String> = [
+            "bogus:asc",
+            "size",
+            "size:sideways",
+            "type:asc",
+            "size:asc",
+            "size:desc",
+            "created:desc",
+            "modified:asc",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let parsed = SortSpec::from_config(SortRole::Type, false, &dirty);
+        assert_eq!(
+            parsed.keys(),
+            &[
+                (SortRole::Type, false),
+                (SortRole::Size, false),
+                (SortRole::CreatedTime, true)
+            ],
+            "未知・形式不正・主キー重複・既出重複は捨て、3 キーで打ち切る"
+        );
+    }
 
     /// 副キー付きの指定を組む（先頭が主キー）。
     fn spec_of(keys: &[(SortRole, bool)]) -> SortSpec {
