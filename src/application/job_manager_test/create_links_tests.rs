@@ -631,6 +631,73 @@ fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
     }
 }
 
+/// 先の項目で置き換えが成功したジョブでは、後の項目で残ったリンクを実績に載せても
+/// **「元に戻すで消せる」とは書かない**（#2365、セルフレビュー M1）。
+///
+/// 上書きが 1 件でも起きたジョブの履歴は取り消せない記録（`Opaque`）になる
+/// （`undo_controller::build_link_record`）ので、Undo は効かない。リンクの残存と理由は知らせる。
+#[test]
+fn a_left_link_is_not_promised_to_undo_after_an_earlier_replacement() {
+    let fs = Arc::new(MockFileSystem::new(vec![
+        "C:\\dst\\a.txt",
+        "C:\\dst\\b.txt",
+    ]));
+    // a.txt は置き換えが通る。b.txt は退避の削除・戻し・リンクの撤去がすべて失敗する。
+    fs.set_error(
+        PathBuf::from("C:\\dst\\b.txt.replaced"),
+        "in use".to_string(),
+    );
+    fs.set_permanent_delete_error(PathBuf::from("C:\\dst\\b.txt"), "access denied".to_string());
+    {
+        use crate::tests::mocks::GetItemStep::Created;
+        let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2);
+        fs.script_get_item(
+            PathBuf::from("C:\\dst\\b.txt"),
+            vec![Created(at), Created(at), Created(at)],
+        );
+    }
+    let items = sources(
+        &fs,
+        &[("C:\\src\\a.txt", "a.txt"), ("C:\\src\\b.txt", "b.txt")],
+    );
+
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::Symbolic { relative: false },
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let completions = notifier.completions.lock().unwrap();
+    let message = match completions.last() {
+        Some((_, Err(message))) => message.clone(),
+        other => panic!("失敗で終わること: {other:?}"),
+    };
+    assert!(
+        message.starts_with("Could not put b.txt back; it was kept as b.txt.replaced")
+            && message.contains("the created link is left under the original name")
+            && message.contains("access denied"),
+        "リンクの残存と理由は知らせること: {message}"
+    );
+    assert!(
+        !message.contains("undo"),
+        "Undo の効かないジョブで元に戻すを約束しないこと: {message}"
+    );
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos
+        .last()
+        .cloned()
+        .flatten()
+        .expect("実績は成否に関わらず載る");
+    assert!(info.overwrote, "前提: 先の項目で上書きが起きている");
+    assert_eq!(info.items.len(), 2, "前提: 残ったリンクも実績には載る");
+}
+
 /// 撤去も戻しも失敗したとき、元の名前にあるものが**作ったリンク自身か**を作成直後の控えと
 /// 照合してから実績に載せる（#2362、PR#2364 レビュー P2×2）。
 ///

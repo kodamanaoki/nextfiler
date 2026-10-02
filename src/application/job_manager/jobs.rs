@@ -887,7 +887,8 @@ enum LinkPlacement {
 /// （[`link_confirmed_in_place`]）——戻せたならその名前にあるのは既存で、消えた後に他のプロセスが
 /// 作った項目でもありうるから。Undo はリンクを消すだけで、既存は一時名のまま残る
 /// （一時名はエラーで知らせてある）。返すときは、エラーの `link_left` にもリンクを消せなかった
-/// 理由を入れ、元の名前にあるのが作ったリンクで Undo で消せることを文言で知らせる（#2365）。
+/// 理由を入れ、元の名前にあるのが作ったリンクであることを文言で知らせる（#2365。Undo で消せるかは
+/// 呼び出し側がジョブ全体の上書きの有無で `undoable` に確定する）。
 ///
 /// 到達は実測済み（`elevation_probe::probe_link_replace_both_deletes_fail`）: 親が「作成は
 /// できるが削除はできない」ACL で既存だけに明示の権限がある場所では、作ったリンクは親の ACE を
@@ -989,13 +990,17 @@ fn replace_existing_with_link(
             && matches!(err, AppError::LinkReplaceKeptAside { .. })
             && link_confirmed_in_place(dest_fs, &link, created.as_ref()))
         .then_some(link);
-        // 残ったリンクは実績に載るので、元の名前にあるのが作ったリンクで Undo で消せることと、
-        // 消せなかった理由を文言にも添える（#2365）。載らないときは添えない。
+        // 残ったリンクは実績に載るので、元の名前にあるのが作ったリンクであることと、消せなかった
+        // 理由を文言にも添える（#2365）。載らないときは添えない。Undo で消せるかはジョブ全体の
+        // 上書きの有無で決まるので、呼び出し側が `undoable` を確定する。
         if survivor.is_some()
             && let (AppError::LinkReplaceKeptAside { link_left, .. }, Some(undo_err)) =
                 (&mut err, link_removal_error)
         {
-            *link_left = Some(std::sync::Arc::new(undo_err));
+            *link_left = Some(crate::domain::error::LeftLink {
+                cause: std::sync::Arc::new(undo_err),
+                undoable: true,
+            });
         }
         return Err((err, survivor));
     }
@@ -1192,9 +1197,20 @@ impl FileJob for CreateLinksJob {
                         }
                         // 巻き戻しで消せずに残ったリンクは実在するので、失敗でも実績に載せて
                         // Undo で消せるようにする（#2362）。
-                        Err((e, survivor)) => {
+                        Err((mut e, survivor)) => {
                             if let Some(link) = survivor {
                                 created.push((item.path.clone(), link));
+                            }
+                            // 先の項目で置き換えが成功していると、履歴は取り消せない記録になり
+                            // （`build_link_record`）、残ったリンクも Undo では消せない。文言で
+                            // 「元に戻すで消せる」と約束しない（#2365、セルフレビュー M1）。
+                            if overwrote
+                                && let AppError::LinkReplaceKeptAside {
+                                    link_left: Some(left),
+                                    ..
+                                } = &mut e
+                            {
+                                left.undoable = false;
                             }
                             Err(e)
                         }
