@@ -1195,6 +1195,36 @@ impl JobManager {
             mode,
             unattended,
             timestamp_tolerance,
+            failure_recorded_for_undo: true,
+        })))
+    }
+
+    /// リンク作成の Redo を投入する（#1342）。中身は [`request_create_links`] と同じだが、
+    /// 失敗した回の実績は Undo 履歴に載らない（失敗した Redo は記録を redo 側へ戻すだけ。
+    /// `undo_controller::split_history_outcome`）ので、巻き戻しで残ったリンクを「元に戻すで
+    /// 消せる」と案内しない（#2365、PR#2378 レビュー P2）。
+    ///
+    /// 無人モードは効かせない（戻し転送と同じ理由。#1448）。
+    ///
+    /// [`request_create_links`]: Self::request_create_links
+    pub fn request_redo_create_links(
+        &self,
+        items: Vec<TransferSource>,
+        dest_dir: PathBuf,
+        dest_fs: Arc<dyn FileSystem>,
+        mode: crate::domain::link::LinkMode,
+    ) -> Option<JobId> {
+        if items.is_empty() {
+            return None;
+        }
+        Some(self.submit(Box::new(CreateLinksJob {
+            items,
+            dest_dir,
+            dest_fs,
+            mode,
+            unattended: None,
+            timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance::default(),
+            failure_recorded_for_undo: false,
         })))
     }
 

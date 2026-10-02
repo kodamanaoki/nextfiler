@@ -2643,14 +2643,7 @@ impl UndoController {
                         }
                     })
                     .collect();
-                jm.request_create_links(
-                    sources,
-                    dest_dir.clone(),
-                    fs.clone(),
-                    *mode,
-                    None,
-                    crate::domain::timestamp_tolerance::TimestampTolerance::default(),
-                )
+                jm.request_redo_create_links(sources, dest_dir.clone(), fs.clone(), *mode)
             }
             // 一括リネームの Redo: 前向きのプラン（old_path → new_name）を再適用する（#935）。
             OperationRecord::BatchRename { fs, undo } => jm.request_batch_rename(

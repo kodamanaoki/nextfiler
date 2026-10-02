@@ -698,6 +698,64 @@ fn a_left_link_is_not_promised_to_undo_after_an_earlier_replacement() {
     assert_eq!(info.items.len(), 2, "前提: 残ったリンクも実績には載る");
 }
 
+/// Redo で残ったリンクも**「元に戻すで消せる」とは書かない**（#2365、PR#2378 レビュー P2）。
+///
+/// 失敗した Redo は記録を redo 側へ戻すだけで（`undo_controller::split_history_outcome`）、
+/// 残ったリンクは Undo 履歴に載らない。上書きが起きていない 1 件目でも同じ。
+/// 同じ仕込みの通常の作成では約束すること（対照）も測る。
+#[test]
+fn a_left_link_from_a_failed_redo_is_not_promised_to_undo() {
+    for redo in [false, true] {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
+        fs.set_error(
+            PathBuf::from("C:\\dst\\a.txt.replaced"),
+            "in use".to_string(),
+        );
+        fs.set_permanent_delete_error(PathBuf::from("C:\\dst\\a.txt"), "access denied".to_string());
+        {
+            use crate::tests::mocks::GetItemStep::Created;
+            let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2);
+            fs.script_get_item(
+                PathBuf::from("C:\\dst\\a.txt"),
+                vec![Created(at), Created(at), Created(at)],
+            );
+        }
+        let items = sources(&fs, &[("C:\\src\\a.txt", "a.txt")]);
+
+        let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+        let dest_fs: Arc<dyn FileSystem> = fs.clone();
+        let mode = LinkMode::Symbolic { relative: false };
+        if redo {
+            mgr.request_redo_create_links(items, PathBuf::from("C:\\dst"), dest_fs, mode);
+        } else {
+            mgr.request_create_links(
+                items,
+                PathBuf::from("C:\\dst"),
+                dest_fs,
+                mode,
+                None,
+                TimestampTolerance::default(),
+            );
+        }
+        notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+        let completions = notifier.completions.lock().unwrap();
+        let message = match completions.last() {
+            Some((_, Err(message))) => message.clone(),
+            other => panic!("失敗で終わること（redo={redo}）: {other:?}"),
+        };
+        assert!(
+            message.contains("the created link is left under the original name"),
+            "リンクの残存は知らせること（redo={redo}）: {message}"
+        );
+        assert_eq!(
+            message.contains("undo removes it"),
+            !redo,
+            "Undo を約束するのは履歴に載る通常の作成だけ（redo={redo}）: {message}"
+        );
+    }
+}
+
 /// 撤去も戻しも失敗したとき、元の名前にあるものが**作ったリンク自身か**を作成直後の控えと
 /// 照合してから実績に載せる（#2362、PR#2364 レビュー P2×2）。
 ///

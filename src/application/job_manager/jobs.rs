@@ -1070,6 +1070,11 @@ pub struct CreateLinksJob {
     pub mode: crate::domain::link::LinkMode,
     pub unattended: Option<UnattendedPolicy>,
     pub timestamp_tolerance: TimestampTolerance,
+    /// 失敗した回の実績（作れたリンク・巻き戻しで残ったリンク）が Undo 履歴に載るか（#2365）。
+    /// 通常の作成は載る（`undo_controller::build_link_record`）。Redo は載らない——失敗した
+    /// Redo は記録を redo 側へ戻すだけ（`split_history_outcome`）。載らないのに残ったリンクを
+    /// 「元に戻すで消せる」と案内すると、Undo は何もしないか別の操作を取り消す。
+    pub failure_recorded_for_undo: bool,
 }
 
 impl FileJob for CreateLinksJob {
@@ -1202,9 +1207,10 @@ impl FileJob for CreateLinksJob {
                                 created.push((item.path.clone(), link));
                             }
                             // 先の項目で置き換えが成功していると、履歴は取り消せない記録になり
-                            // （`build_link_record`）、残ったリンクも Undo では消せない。文言で
-                            // 「元に戻すで消せる」と約束しない（#2365、セルフレビュー M1）。
-                            if overwrote
+                            // （`build_link_record`）、残ったリンクも Undo では消せない。Redo の
+                            // 失敗はそもそも Undo 履歴に載らない。どちらも文言で「元に戻すで
+                            // 消せる」と約束しない（#2365、セルフレビュー M1・PR#2378 P2）。
+                            if (overwrote || !self.failure_recorded_for_undo)
                                 && let AppError::LinkReplaceKeptAside {
                                     link_left: Some(left),
                                     ..
