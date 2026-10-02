@@ -246,6 +246,7 @@ label = "作業"
 | `view_mode` | `Option<String>` | 表示モード（`"details"` / `"grid"`） |
 | `sort_role` | `Option<String>` | ソート基準（`"name"` / `"size"` / `"modified"` / `"created"` / `"type"`） |
 | `sort_descending` | `Option<bool>` | ソートが降順か |
+| `sort_then` | `Option<Vec<String>>` | 副ソートキー（#1462）。要素は `"<role>:asc"` / `"<role>:desc"` で、主キーの次から優先順 |
 | `show_hidden` | `Option<bool>` | 隠しファイルを表示するか |
 | `visible_columns` | `Option<Vec<String>>` | 表示する列（列名の並び。`"name"` / `"size"` / `"type"` / `"modified"` / `"created"` / `"status"` / `"tags"`） |
 | `column_widths` | `Option<BTreeMap<String, i32>>` | 列名 → 幅（96 DPI 論理ピクセル） |
@@ -266,6 +267,11 @@ label = "作業"
 - `sort_role` / `view_mode` / `icon_size` などは domain 層が application / presentation 層の enum に
   依存しないよう**文字列**で保持し、`SortRole::from_config_str` / `IconSize::from_config_str` などが
   相互変換する。未知の文字列は変換側が `None` を返し、その項目だけがハードコード既定へ落ちる。
+- `sort_then` は**単独ではフォールバックしない**。`sort_role` を取った階層（フォルダー個別か
+  グローバル既定か）と同じ側から組で取り、そちらにキーが無ければ副キー無しになる。独立に
+  フォールバックさせると、フォルダーで「名前」だけに戻したのに既定の副キーが混ざって並ぶ。
+  読めない要素（未知の基準・`asc` / `desc` 以外・主キーや既出と同じ基準・4 つ目以降）は
+  `SortSpec::from_config` が捨てる。副キーが空なら保存時にキーごと消す。
 - `group_role` だけは 3 状態を持つ: **キー無し**（上位へフォールバック）/ **`"none"`**
   （グループ化しないと決めた）/ **ロール名**（その基準でグループ化）。「グループ化しない」を
   キーの削除で表すと、グローバル既定でグループ化しているときにフォルダー個別の解除が

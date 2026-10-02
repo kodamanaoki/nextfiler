@@ -97,6 +97,8 @@ config 文字列（`as_str()`）として使える。旧 `Column` enum は撤廃
    `compare_items` も足す。**`SortRole` は `_ =>` を持たない enum なので、これらの `match` は
    コンパイルエラーで漏れが出る**。ロールをグループ化メニューへ載せる分だけは `match` で
    守れないため、`command_registry` の `every_sort_role_has_a_group_menu_command` が受け持つ。
+   副キーとして足すコマンド（`sort-then-by-*`、#1462）も同じで、
+   `every_sort_role_has_a_then_by_command` が受け持つ。
 
 renderer・layouter・config 永続化・ソートインジケータは**変更不要**（レジストリ経由で自動追従）。
 
@@ -440,7 +442,9 @@ created / attributes の固定フィールドを持つ。追加のメタデー�
 - 列幅ドラッグ／永続化（#834）・オートフィット（#1499）: `ColumnState.widths` は `ColumnId` キー。
   オートフィットの対象列も並び順 index ではなく `ColumnId` で運ぶ（#1440）。
 - ソートパイプライン（#540 / #1480）: 列ヘッダークリック → `columns::sort_role(id)` → `SortRole`、
-  または並べ替えコマンド → `SortRole`。どちらも `ViewSettingsController::request_sort` へ合流する。
+  または並べ替えコマンド → `SortRole`。どちらも `SortSpec`（主キー＋副キー、#1462）に組んで
+  `ViewSettingsController::request_sort` へ合流する。ロールを足すと、ヘッダーの `Ctrl`+クリックでは
+  そのまま副キーに使える（`sort-then-by-*` コマンドは上の手順 5 で足す）。
 - 可視範囲ベースのロール解決（#534 / #1104 / #1116 / #1121）: 非同期解決列の投入単位・
   ストリーミング中の再 seed 規則は `src/application/roles_updater.rs` と
   [../specs/ui/listview.md](../specs/ui/listview.md)「解決を投入するタイミング」節。
