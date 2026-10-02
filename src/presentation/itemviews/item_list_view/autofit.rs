@@ -338,51 +338,73 @@ pub(super) fn autofit(hwnd: HWND, target: Target) -> bool {
     if state.mode != ViewMode::List || state.metrics.columns.is_empty() {
         return false;
     }
-    let targets: Vec<usize> = match target {
-        Target::All => (0..state.metrics.columns.len()).collect(),
-        Target::One(id) => state
-            .metrics
-            .columns
-            .iter()
-            .position(|spec| spec.column == id)
-            .into_iter()
-            .collect(),
-    };
-    if targets.is_empty() {
+    // 全列のときは、合わせた結果で列が出入りする（#1422）。内容へ縮めた列のぶん空いた幅へ
+    // 隠れていた列が戻ると、その列は既定幅のまま一度も測られていない。戻った列も測り、
+    // その幅で判定し直す——を、測っていない列が無くなるまで繰り返す。測った列は二度と
+    // 測らないので、繰り返しは列数で頭打ちになる。
+    let mut measured: Vec<ColumnId> = Vec::new();
+    let mut pending = std::collections::BTreeMap::new();
+    loop {
+        let targets: Vec<usize> = match target {
+            Target::All => state
+                .metrics
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, spec)| !measured.contains(&spec.column))
+                .map(|(i, _)| i)
+                .collect(),
+            Target::One(id) => state
+                .metrics
+                .columns
+                .iter()
+                .position(|spec| spec.column == id)
+                .into_iter()
+                .collect(),
+        };
+        if targets.is_empty() {
+            break;
+        }
+
+        // 描画と同じフォントを選んだ DC で測る（別のフォントで測ると、合わせたはずの幅に収まらない）。
+        let widths: Vec<(usize, i32)> = unsafe {
+            let hdc = GetDC(Some(hwnd));
+            if hdc.is_invalid() {
+                break;
+            }
+            let old = SelectObject(hdc, HGDIOBJ(state.font.0));
+            let guess = WidthGuess::from_dc(hdc);
+            // 候補の絞り込みは**一覧を 1 周する間に対象列ぶんまとめて**行う。列ごとに周回すると、
+            // 全列オートフィットで `ItemModel::data`（1 件あたり文字列を数本組み立てる）を列数倍
+            // 呼ぶことになり、絞り込みで削ったぶんがそのまま戻ってくる。
+            let shortlists = collect_candidates(state, &guess, &targets);
+            let widths = targets
+                .iter()
+                .zip(shortlists)
+                .map(|(&i, texts)| (i, fitted_width(state, hdc, i, texts)))
+                .collect();
+            SelectObject(hdc, old);
+            ReleaseDC(Some(hwnd), hdc);
+            widths
+        };
+
+        measured.extend(targets.iter().map(|&i| state.metrics.columns[i].column));
+        pending.extend(apply(state, &widths));
+        // 全列を内容へ合わせると合計がクライアント幅を超えうる。そのときは優先度の低い列から
+        // 隠す（#1422）。1 列だけのときは判定しない——合わせた当の列が真っ先に消えることがある
+        // （`refresh_auto_hide` の doc）。隠したときに `install_metrics` が立てる印は、残った列が
+        // もう合っているので常時オートフィットの `run_pending` が直後に落とす（合わせ直しは
+        // 起きない）。
+        if target != Target::All || !super::refresh_auto_hide(state) {
+            break;
+        }
+    }
+    if measured.is_empty() {
         return false;
     }
-
-    // 描画と同じフォントを選んだ DC で測る（別のフォントで測ると、合わせたはずの幅に収まらない）。
-    let widths: Vec<(usize, i32)> = unsafe {
-        let hdc = GetDC(Some(hwnd));
-        if hdc.is_invalid() {
-            return false;
-        }
-        let old = SelectObject(hdc, HGDIOBJ(state.font.0));
-        let guess = WidthGuess::from_dc(hdc);
-        // 候補の絞り込みは**一覧を 1 周する間に対象列ぶんまとめて**行う。列ごとに周回すると、
-        // 全列オートフィットで `ItemModel::data`（1 件あたり文字列を数本組み立てる）を列数倍
-        // 呼ぶことになり、絞り込みで削ったぶんがそのまま戻ってくる。
-        let shortlists = collect_candidates(state, &guess, &targets);
-        let measured = targets
-            .iter()
-            .zip(shortlists)
-            .map(|(&i, texts)| (i, fitted_width(state, hdc, i, texts)))
-            .collect();
-        SelectObject(hdc, old);
-        ReleaseDC(Some(hwnd), hdc);
-        measured
-    };
-
-    apply(state, &widths);
-    // 全列を内容へ合わせると合計がクライアント幅を超えうる。そのときは優先度の低い列から
-    // 隠す（#1422）。1 列だけのときは判定しない——合わせた当の列が真っ先に消えることがある
-    // （`refresh_auto_hide` の doc）。隠すと `install_metrics` が印を立てるが、各列の幅は
-    // 他の列に依存せず残った列はもう合っているので、常時オートフィットの `run_pending` が
-    // 直後に印を落としてそこで止まる（合わせ直しは起きない）。
-    if target == Target::All {
-        super::refresh_auto_hide(state);
-    }
+    // 保存へ渡すのは全回ぶんをまとめて 1 度だけ。回ごとに渡すと pending は上書きなので、
+    // 最後の回に測った列（＝戻ってきた列）の幅しか config へ届かない。
+    super::stage_pending_widths(state, pending);
     super::update_scrollbar(hwnd, state);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
@@ -390,12 +412,16 @@ pub(super) fn autofit(hwnd: HWND, target: Target) -> bool {
     true
 }
 
-/// 求めた幅（device px）を列へ入れ、上書き（96dpi 論理 px）と親へ渡す pending へ反映する。
+/// 求めた幅（device px）を列と上書き（96dpi 論理 px）へ入れ、親へ渡す pending に載せる分を返す。
 ///
 /// **オートフィットした列だけ**を pending に載せる。未指定の列まで載せるとフォルダー個別値として
 /// 固定され、`resolved_column_widths` の列単位フォールバックが壊れる（#834 と同じ規約）。
-/// 常時オートフィット中（#1829）は [`super::stage_pending_widths`] が保存そのものを止める。
-fn apply(state: &mut ViewState, widths: &[(usize, i32)]) {
+/// 載せるのは呼び出し側（[`autofit`]）で、全回ぶんをまとめて [`super::stage_pending_widths`] へ
+/// 1 度だけ渡す。常時オートフィット中（#1829）はそこが保存そのものを止める。
+fn apply(
+    state: &mut ViewState,
+    widths: &[(usize, i32)],
+) -> std::collections::BTreeMap<String, i32> {
     let mut pending = std::collections::BTreeMap::new();
     for &(index, width) in widths {
         let Some(spec) = state.metrics.columns.get_mut(index) else {
@@ -409,8 +435,8 @@ fn apply(state: &mut ViewState, widths: &[(usize, i32)]) {
             pending.insert(column.as_str().to_string(), logical);
         }
     }
-    super::stage_pending_widths(state, pending);
     state.layouter.set_columns(state.metrics.columns.clone());
+    pending
 }
 
 /// 対象列ぶんの実測候補を、一覧を 1 周する間にまとめて集める（#1499）。

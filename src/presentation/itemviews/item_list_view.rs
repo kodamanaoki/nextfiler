@@ -5083,6 +5083,107 @@ mod tests {
         }
     }
 
+    /// 全列オートフィットで列が縮み、空いた幅へ隠れていた列が戻ったら、**戻った列も測る**
+    /// （#1422・PR#2381 レビュー P2）。測らないと、戻った列は既定幅のまま省略され、その幅で
+    /// 非表示の判定もされない。
+    ///
+    /// 新しく作ったビューは幅の上書きを持たないので、「見えている全列に上書きがある」＝
+    /// 「見えている全列を測った」と読める。
+    #[test]
+    fn fitting_all_columns_also_fits_the_columns_it_brings_back() {
+        use crate::application::item_model::FileItemModel;
+        use crate::domain::file_system::{FileItem, FileType};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE,
+            WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let _guard = auto_hide::AutoHideGuard::set(true);
+        // 保存へ渡す幅は常時オートフィットが off のときだけ載る（`stage_pending_widths`）。
+        let _fit = autofit::AutoFitGuard::set(false);
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                800,
+                600,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let hwnd = view.handle;
+        let resize = |width: i32| unsafe {
+            let _ = SetWindowPos(hwnd, None, 0, 0, width, 600, SWP_NOZORDER);
+        };
+        // 名前もサイズも短い 1 件。内容へ合わせると両列とも既定幅より大きく縮む。
+        view.set_model(Box::new(FileItemModel::new(vec![FileItem::new(
+            "a.txt".to_string(),
+            std::path::PathBuf::from("a.txt"),
+            FileType::File,
+            1,
+            None,
+            0,
+        )])));
+
+        resize(4000);
+        let (full, frame) = {
+            let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+            let full: i32 = state.metrics.columns.iter().map(|c| c.width).sum();
+            (full, 4000 - state.client_width)
+        };
+        // 既定幅では 1px 足りず、最も先に外れる種類列だけが隠れる幅。
+        resize(full - 1 + frame);
+        let ids = |state: &ViewState| -> Vec<ColumnId> {
+            state.metrics.columns.iter().map(|c| c.column).collect()
+        };
+        {
+            let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+            assert!(
+                !ids(state).contains(&columns::TYPE),
+                "前提が崩れている: 種類列が隠れていない"
+            );
+        }
+
+        assert!(view.autofit_all_columns(), "オートフィットできない");
+
+        let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+        assert!(
+            ids(state).contains(&columns::TYPE),
+            "前提が崩れている: 縮めても種類列が戻らない"
+        );
+        let unmeasured: Vec<ColumnId> = ids(state)
+            .into_iter()
+            .filter(|c| !state.columns.widths.contains_key(c))
+            .collect();
+        assert!(
+            unmeasured.is_empty(),
+            "戻ってきた列が測られていない: {unmeasured:?}"
+        );
+        let pending = state.columns.pending_widths.clone().unwrap_or_default();
+        // 1 回目に測った列（名前）と、戻ってきて 2 回目に測った列（種類）の両方が保存へ渡る。
+        // pending は上書きなので、回ごとに渡すと最後の回の列しか残らない。
+        for column in [columns::NAME, columns::TYPE] {
+            assert!(
+                pending.contains_key(column.as_str()),
+                "{} の幅が保存へ渡らない: {pending:?}",
+                column.as_str()
+            );
+        }
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
     /// 右ボタンの押下の振り分け（#1436）を実物のビューへ送って固定する。
     ///
     /// 既定設定では**行の上は右ドラッグの保留**（#590）、余白はジェスチャの追跡。ダブルクリック
