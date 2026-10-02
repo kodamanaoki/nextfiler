@@ -3078,7 +3078,7 @@ OK ボタン押下時（`on_command` の `ID_OK`）の処理:
    で UI の値を反映する。登録フォルダーは `RegisteredFolderManager::to_vec()` の結果が入り、
    Google Drive / Box の `client_secret` はこの時点で DPAPI ストアへ保存される（`config` には残さない）。
 3. `config_store.save(&config)` で TOML へ保存する。
-4. 保存成功時、メインウィンドウへ `AppMessage::SettingsChanged` を `post_app_message` で投函する
+4. 保存成功時、`window_registry::broadcast` で**開いている全窓へ** `AppMessage::SettingsChanged` を投函する（#798）
    （搬送は `WM_APP_DISPATCH` 1 本。詳細は [非同期メッセージフロー](../../architecture/async_message_flow.md)）。
 
 > **走査順に依存しないための規約**: 同じ config セクションを触るパネルが複数ある
@@ -3170,8 +3170,8 @@ zip ツールで開いて保存し直すだけで変わるので、そこで弾�
 ```text
 設定ダイアログ OK
   → config_store.save(&config)
-  → post_app_message(main_window, AppMessage::SettingsChanged)   // WM_APP_DISPATCH で搬送
-  → メインウィンドウ（main_window/app_messages.rs）が受信
+  → window_registry::broadcast(|| AppMessage::SettingsChanged)  // 全窓へ（#798）。各窓へ WM_APP_DISPATCH で搬送
+  → 各メインウィンドウ（main_window/app_messages.rs）が受信
        config を再ロードし、差分を反映
 ```
 
@@ -3189,6 +3189,7 @@ zip ツールで開いて保存し直すだけで変わるので、そこで弾�
 | 言語 | 変更があれば `i18n::change_language` で切り替え、`LocaleController::reapply` で**コントロールへ置いてある文字列**を作り直す（メニューバー / 一覧の列ヘッダー / ステータスバー Part 0 / ツリーの見出し / パンくず・アドレスバー・タブの見出し / 支援技術向けの名前）。描画のたびに `fl!` を引くラベル（ホーム画面のカード見出し・一覧のプレースホルダー）は、これらの更新に巻き添えで描き直されるため明示的な無効化はしない（実機で対照と差が出なかった）。ローダーの差し替えだけでは既に書き込んだ文字列が残るため、作り直す対象はこの 1 か所に集約してある（#1667 / #1675）。**シェルの表示名（デスクトップ・ごみ箱・ネットワーク）は対象外**——OS の表示言語に従うのが正しい |
 | 自然順ソート | 実行時フラグ（プロセス共通）は無条件に更新し、**その窓の反映済みの値**（`UIState.applied_view`。窓を作った時点のフラグで初期化）と異なるときだけ、全ペイン・全タブの一覧とツリーへ `set_natural_sort` を適用して `roles_updater` を再 seed（名前の照合キーを全件作り直すため、差があるときに限る）。差をフラグと取らないのは、全窓へ配られる通知で 1 窓目がフラグを立て替えると 2 窓目以降が「変化なし」と判定して反映しなくなるため（#2384） |
 | 常時オートフィット | 自然順と同じ形で、フラグは無条件に更新し、その窓の反映済みの値と異なるときだけ全タブへ反映する（on: `request_auto_fit`、off: 解決済みの保存幅の引き直し, #1829 / #2384） |
+| 列の自動非表示 | フラグを無条件に更新し、全タブの一覧へ列構成の再計算（`refresh_column_layout`）を毎回要求する（`apply_auto_hide_columns`, #1422）。再計算は軽いので差分判定は挟まない——フラグとの差分で止めると 2 窓目以降へ届かない |
 | 即時フィルター中の「上へ」 | `filter.clear_on_go_up` を `UIComponents` のキャッシュへ写す（#1442）。「上へ」の打鍵ごとに `ConfigRepository::load` を通さないためのもので、次の「上へ」から効く |
 | 常駐運用（`[resident]`） | `resident::apply` を呼び、トレイアイコンの表示 / 非表示・`RegisterHotKey` の登録 / 解除を**差分だけ**反映する（冪等。全窓へ配られるので窓の数だけ呼ばれる）。失敗は primary の窓だけがトーストにする |
 

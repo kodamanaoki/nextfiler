@@ -1119,7 +1119,64 @@ mod tests {
         );
     }
 
+    /// この窓が反映済みでも、旗は `want` へ立て直す（#2384）。旗は窓をまたいで共有されるので、
+    /// 別の窓が逆の値で処理した後にこの窓の OK が来ると、反映済みの値と旗が食い違っている。
+    /// 早期 return の後ろで立てると、旗が `!want` のまま残り、以後に作るモデルが旧モードになる。
+    #[test]
+    fn flags_follow_want_even_when_the_window_already_applied_it() {
+        use crate::application::name_sort::{self, NaturalSortGuard};
+        use crate::presentation::itemviews::item_list_view::{self, AutoFitGuard};
+
+        let _natural = NaturalSortGuard::set(false);
+        let _fit = AutoFitGuard::set(false);
+        let mut state = create_test_state();
+        state.ui.applied_view.natural_sort = true;
+        state.ui.applied_view.auto_fit_columns = true;
+
+        assert!(!ViewSettingsController::apply_natural_sort(
+            &mut state, true
+        ));
+        assert!(
+            name_sort::natural_sort_enabled(),
+            "自然順の旗が want へ戻る"
+        );
+        assert!(!ViewSettingsController::apply_auto_fit_columns(
+            &mut state, true
+        ));
+        assert!(
+            item_list_view::auto_fit_columns_enabled(),
+            "オートフィットの旗が want へ戻る"
+        );
+    }
+
     // ─── 常時オートフィット（#1829） ───────────────────────────────────────
+
+    /// 常時オートフィットが変わっていない窓は、OK のたびに全タブへ合わせ直しを撃たない
+    /// （`applied_view` が旗から始まること。false 固定だと旗 on の窓が毎回 `request_auto_fit` する）。
+    #[test]
+    fn unchanged_auto_fit_does_not_refit_the_window() {
+        use crate::presentation::itemviews::item_list_view::AutoFitGuard;
+        use crate::tests::mocks::ui_mock::MockListView;
+
+        let _guard = AutoFitGuard::set(true);
+        let mut state = create_test_state();
+        seed(&mut state, 5, 5);
+        let mock = MockListView::new();
+        let calls = mock.calls.clone();
+        state.ui.pane_manager.panes[0].tabs[0].list_view = Some(Box::new(mock));
+
+        assert!(!ViewSettingsController::apply_auto_fit_columns(
+            &mut state, true
+        ));
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "request_auto_fit"),
+            "変わっていないのに合わせ直しを要求している"
+        );
+    }
 
     /// on への切り替えが、**アクティブでないタブの一覧にも**届く。
     ///

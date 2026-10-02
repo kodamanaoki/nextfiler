@@ -77,7 +77,6 @@ pub mod tree_view_state;
 pub mod ui_components;
 pub mod watch_state;
 
-pub use applied_view_settings::AppliedViewSettings;
 pub use archive_encoding_controller::ArchiveEncodingController;
 pub use archive_password_controller::ArchivePasswordController;
 pub use closed_tabs::{ClosedTab, ClosedTabHistory};
