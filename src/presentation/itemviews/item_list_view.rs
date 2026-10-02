@@ -1334,13 +1334,65 @@ fn sync_model_layout(state: &mut ViewState) -> usize {
 /// **列を作り直す全経路がここを通る**。以前は「ヘッダーラベルを作る → `layouter` へ渡す →
 /// `metrics` へ代入」の 4 行が 6 か所へ写されており、常時オートフィット（#1829）の追随を
 /// 足すには 6 か所すべてを覚えておく必要があった——`#1105` のゲート追随と同じ形の穴になる。
-fn install_metrics(state: &mut ViewState, metrics: LayoutMetrics, layouter: Option<Layouter>) {
+///
+/// 列の自動非表示（#1422）もここで掛ける。幅が足りない列は `metrics.columns` から外してから
+/// 据えるので、描画・当たり判定・オートフィット・支援技術への公開はすべて「見えている列」だけを
+/// 相手にする。`layouter` を `Some` で受けた経路は絞る前の列で `Layouter` を作っているので、
+/// 列を入れ直してから据える。
+fn install_metrics(state: &mut ViewState, mut metrics: LayoutMetrics, layouter: Option<Layouter>) {
+    if state.mode == ViewMode::List && auto_hide::auto_hide_columns_enabled() {
+        metrics.columns = auto_hide::effective_columns(&metrics.columns, state.client_width);
+    }
     match layouter {
-        Some(layouter) => state.layouter = layouter,
+        Some(mut layouter) => {
+            layouter.set_columns(metrics.columns.clone());
+            state.layouter = layouter;
+        }
         None => state.layouter.set_columns(metrics.columns.clone()),
     }
     state.metrics = metrics;
     relabel_headers(state);
+}
+
+/// 列の自動非表示（#1422）を今のクライアント幅と列幅で判定し直し、見える列が変わるときだけ
+/// 列を据え直す。据え直したら `true`。
+///
+/// 列構成は変えずに**幅だけ**が変わる経路——ペインのリサイズ（`WM_SIZE`）・全列オートフィット・
+/// 設定の切替——から呼ぶ。列を作り直す経路は [`install_metrics`] が判定するのでここは要らない。
+/// 隠れている列の幅は `metrics` に残っていないので、可視集合と保存幅（`state.columns.widths`
+/// は場所列も含めて全列の幅を持つ）から作り直して比べる。
+///
+/// **列をドラッグしているあいだは判定しない**。`ColumnState::resize` は掴んだ列を並び順 index で
+/// 持つので、途中で列が増減すると別の列の幅を書き換える。同じ理由で、ドラッグの確定
+/// （`finish_column_resize`）と 1 列だけのオートフィットからも呼ばない——広げた当の列が
+/// 優先度の低い列なら、手を離した瞬間にその列自身が消える。次のリサイズで判定される。
+fn refresh_auto_hide(state: &mut ViewState) -> bool {
+    if state.mode != ViewMode::List || state.columns.resize.is_some() {
+        return false;
+    }
+    let mut metrics = build_metrics_for(
+        state.mode,
+        state.dpi,
+        state.show_location,
+        state.visible_columns.as_deref(),
+        state.icon_size,
+        state.label.line_height(),
+    );
+    apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
+    let wanted: Vec<ColumnId> = if auto_hide::auto_hide_columns_enabled() {
+        auto_hide::effective_columns(&metrics.columns, state.client_width)
+            .iter()
+            .map(|c| c.column)
+            .collect()
+    } else {
+        metrics.columns.iter().map(|c| c.column).collect()
+    };
+    let current = state.metrics.columns.iter().map(|c| c.column);
+    if current.eq(wanted.iter().copied()) {
+        return false;
+    }
+    install_metrics(state, metrics, None);
+    true
 }
 
 /// ヘッダーラベルを現在のロケールで作り直す（#1829 で合流点として切り出し）。
@@ -2544,12 +2596,17 @@ unsafe extern "system" fn dispatch(
                     // 上限に張り付いた列は広げても省略されたまま、広いペインで決めた列は狭めると
                     // 画面外へはみ出したままになる。内容も列構成も変わらないので、ここで印を
                     // 立てないとその一覧を見ているあいだ二度と合わない。
-                    if width != state.client_width {
+                    let width_changed = width != state.client_width;
+                    if width_changed {
                         autofit::mark_dirty(state);
                     }
                     state.viewport_height = height;
                     state.client_width = width;
                     state.layouter.set_viewport_height(height);
+                    // 幅が変われば、収まる列も変わる（#1422）。広げれば隠れていた列が戻る。
+                    if width_changed {
+                        refresh_auto_hide(state);
+                    }
                     // ツリーモードは名前列をクライアント幅へ追従させる。
                     sync_tree_column_width(state);
                     // グリッドモードは幅が変わると列数が変わるため反映する（#535）。

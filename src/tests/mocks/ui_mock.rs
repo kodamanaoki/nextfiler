@@ -390,6 +390,14 @@ impl ListViewOperation for MockListView {
     fn request_auto_fit(&self) {
         self.calls.lock().unwrap().push("request_auto_fit".into());
     }
+    /// 列の自動非表示（#1422）の判定し直し。実際の判定は実ウィンドウが要るので、**呼ばれた
+    /// ことだけ**記録する（判定規則は `auto_hide` 側のテストが受け持つ）。
+    fn refresh_column_layout(&self) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("refresh_column_layout".into());
+    }
     /// 保存済み列幅（#834）の適用。設定を off へ戻したときの引き直し（#1829）が
     /// **どのタブへ、どの値で**届いたかを見るため、列名と幅まで記録する。
     fn apply_saved_column_widths(&self, widths: &std::collections::BTreeMap<String, i32>) {

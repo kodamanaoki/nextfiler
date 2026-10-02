@@ -375,6 +375,13 @@ pub(super) fn autofit(hwnd: HWND, target: Target) -> bool {
     };
 
     apply(state, &widths);
+    // 全列を内容へ合わせると合計がクライアント幅を超えうる。そのときは優先度の低い列から
+    // 隠す（#1422）。1 列だけのときは判定しない——合わせた当の列が真っ先に消えることがある
+    // （`refresh_auto_hide` の doc）。隠すと `install_metrics` が印を立てるので、常時
+    // オートフィットは残った列で 1 度だけ合わせ直し、そこで列が変わらず止まる。
+    if target == Target::All {
+        super::refresh_auto_hide(state);
+    }
     super::update_scrollbar(hwnd, state);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
