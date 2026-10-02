@@ -528,7 +528,7 @@ sort_descending = true
         // フォルダー個別ビュー設定が新表記のキーへ移り、値は保たれていること。
         assert_eq!(
             config.resolved_sort("sftp://example.com:22/home"),
-            Some(("size".to_string(), true))
+            Some(("size".to_string(), true, Vec::new()))
         );
         assert!(
             config.folder_view("sftp://@example.com:22/home").is_none(),
@@ -1599,7 +1599,7 @@ path = 'D:\\Another'
         // 開始フォルダーだけにソート（size 降順）を設定して保存。
         let start = "file:///C:/tmp/vp485";
         let mut config = AppConfig::default();
-        config.set_folder_sort(start.to_string(), "size".to_string(), true);
+        config.set_folder_sort(start.to_string(), "size".to_string(), true, Vec::new());
         repo.save(&config).expect("初期保存に失敗");
 
         // 完了ハンドラー相当: 実 load → 開始フォルダーの実効設定をスナップショット。
@@ -1638,7 +1638,7 @@ path = 'D:\\Another'
         for url in descendants {
             assert_eq!(
                 reloaded.resolved_sort(url),
-                Some(("size".to_string(), true)),
+                Some(("size".to_string(), true, Vec::new())),
                 "子孫 {url} は size 降順に揃うべき"
             );
             let entry = reloaded.folder_view(url).expect("子孫エントリが存在すべき");
@@ -1655,7 +1655,7 @@ path = 'D:\\Another'
         // 開始フォルダー自身は触っていない（子孫のみ適用）。
         assert_eq!(
             reloaded.resolved_sort(start),
-            Some(("size".to_string(), true))
+            Some(("size".to_string(), true, Vec::new()))
         );
     }
 }

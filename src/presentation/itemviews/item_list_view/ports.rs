@@ -232,20 +232,20 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn take_pending_drop(&self) -> Option<PendingDrop> {
         self.take_pending_drop()
     }
-    fn take_pending_sort(&self) -> Option<(SortRole, bool)> {
+    fn take_pending_sort(&self) -> Option<SortSpec> {
         self.take_pending_sort()
     }
-    fn current_sort(&self) -> (SortRole, bool) {
+    fn current_sort(&self) -> SortSpec {
         self.current_sort()
     }
-    fn note_requested_sort(&self, role: SortRole, descending: bool) {
-        self.note_requested_sort(role, descending);
+    fn note_requested_sort(&self, spec: SortSpec) {
+        self.note_requested_sort(spec);
     }
     fn forget_requested_sort(&self) {
         self.forget_requested_sort();
     }
     #[cfg(test)]
-    fn model_sort(&self) -> Option<(SortRole, bool)> {
+    fn model_sort(&self) -> Option<SortSpec> {
         self.model_sort()
     }
     fn begin_inline_rename(&self, index: usize) -> bool {
@@ -288,8 +288,8 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     ) -> Option<crate::presentation::itemviews::columns::ColumnId> {
         self.column_at_point(screen_x, screen_y)
     }
-    fn set_sort(&self, role: SortRole, descending: bool) {
-        self.set_sort(role, descending);
+    fn set_sort(&self, spec: SortSpec) {
+        self.set_sort(spec);
     }
     fn set_natural_sort(&self, natural: bool) {
         self.set_natural_sort(natural);
@@ -303,8 +303,8 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn sort_snapshot(&self) -> Option<crate::application::item_model::SortSnapshot> {
         self.sort_snapshot()
     }
-    fn apply_sorted_order(&self, role: SortRole, descending: bool, order: Vec<usize>) {
-        self.apply_sorted_order(role, descending, order);
+    fn apply_sorted_order(&self, spec: SortSpec, order: Vec<usize>) {
+        self.apply_sorted_order(spec, order);
     }
     fn stable_id(&self, index: usize) -> Option<usize> {
         self.stable_id(index)

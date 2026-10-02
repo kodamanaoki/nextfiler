@@ -2604,6 +2604,12 @@ mod tests {
             ("sort-next-role", menu::IDM_VIEW_SORT_NEXT_ROLE),
             ("sort-prev-role", menu::IDM_VIEW_SORT_PREV_ROLE),
             ("sort-menu", menu::IDM_VIEW_SORT_MENU),
+            ("sort-then-by-name", menu::IDM_VIEW_SORT_THEN_NAME),
+            ("sort-then-by-size", menu::IDM_VIEW_SORT_THEN_SIZE),
+            ("sort-then-by-modified", menu::IDM_VIEW_SORT_THEN_MODIFIED),
+            ("sort-then-by-created", menu::IDM_VIEW_SORT_THEN_CREATED),
+            ("sort-then-by-type", menu::IDM_VIEW_SORT_THEN_TYPE),
+            ("sort-clear-secondary", menu::IDM_VIEW_SORT_CLEAR_SECONDARY),
         ] {
             assert_eq!(
                 command_for_name(name).map(|c| c.id),

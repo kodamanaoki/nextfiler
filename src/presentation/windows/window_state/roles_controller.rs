@@ -376,19 +376,18 @@ impl RolesController {
     pub(crate) fn apply_sort_sync(
         state: &mut WindowState,
         pane_index: usize,
-        role: crate::application::item_model::SortRole,
-        descending: bool,
+        spec: crate::application::item_model::SortSpec,
     ) {
         if let Some(lv) = state.ui.pane_manager.panes[pane_index]
             .active_tab()
             .list_view
             .as_ref()
         {
-            lv.set_sort(role, descending);
+            lv.set_sort(spec);
         }
         RolesController::seed_roles_updater_for_pane(state, pane_index);
         // #478: 確定したソートをこのフォルダーへ即保存する（同期経路・stale フォールバック共通）。
-        DirectoryListingController::persist_sort_for_pane(state, pane_index, role, descending);
+        DirectoryListingController::persist_sort_for_pane(state, pane_index, spec);
     }
 
     /// 背景ソートジョブ完了（`AppMessage::SortDone`、#540 Phase 2b 経路B）。算出された新しい表示順を
@@ -404,8 +403,7 @@ impl RolesController {
             job_id,
             view_id,
             generation,
-            role,
-            descending,
+            spec,
             order,
         } = completion;
 
@@ -433,7 +431,7 @@ impl RolesController {
 
         if stale {
             // ソート中にモデルが変化（差分/再列挙）。陳腐化した order は使えないので同期で再ソートする。
-            RolesController::apply_sort_sync(state, pane_idx, role, descending);
+            RolesController::apply_sort_sync(state, pane_idx, spec);
             return;
         }
 
@@ -445,12 +443,12 @@ impl RolesController {
             .list_view
             .as_ref()
         {
-            lv.apply_sorted_order(role, descending, order);
+            lv.apply_sorted_order(spec, order);
         }
         RolesController::update_roles_viewport_for_active_tab(state, pane_idx);
         // #478: 背景ソート（世代一致）で確定したソートをこのフォルダーへ即保存する。
         // stale 経路は apply_sort_sync 側で保存されるため、ここは世代一致経路のみ担う。
-        DirectoryListingController::persist_sort_for_pane(state, pane_idx, role, descending);
+        DirectoryListingController::persist_sort_for_pane(state, pane_idx, spec);
     }
 
     /// 非アクティブになったタブ宛ての背景ソートの結果を捨てるとき、そのタブに残る要求も捨てる

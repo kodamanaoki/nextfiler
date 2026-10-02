@@ -117,6 +117,11 @@ pub struct ViewProperties {
     /// ソートが降順か。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort_descending: Option<bool>,
+    /// 副ソートキー（多段ソート、#1462）。要素は `"<role>:asc"` / `"<role>:desc"`
+    /// （`<role>` は `sort_role` と同じ文字列空間）。主キーの次から優先順に並ぶ。
+    /// `sort_role` と組で解決する（同じ階層から取る）ため、キー無し＝副キー無し。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_then: Option<Vec<String>>,
     /// 隠しファイルを表示するか。将来 #835 が使用。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_hidden: Option<bool>,
@@ -1429,30 +1434,44 @@ impl AppConfig {
     /// ソートを階層フォールバックで解決する（#478）: フォルダー個別 → グローバル既定。
     /// どちらにも `sort_role` が無ければ `None`（呼び出し側でハードコード既定を使う）。
     /// `sort_role` と `sort_descending` は独立にフォールバックし、role のみ保存された古い
-    /// エントリでは descending は既定（昇順）になる。
+    /// エントリでは descending は既定（昇順）になる。副キー（`sort_then`、#1462）は
+    /// `sort_role` を取った階層と同じ側から組で取る（フォルダー個別に `sort_role` があれば
+    /// そのフォルダーの `sort_then`、無ければ＝副キー無し。フォルダーに無ければ既定側の組）。
     ///
     /// 返す `sort_role` は文字列（"name" 等）。呼び出し側（application/presentation 層）で
     /// `SortRole::from_config_str` により enum へ変換する。
-    pub fn resolved_sort(&self, canonical_url: &str) -> Option<(String, bool)> {
+    pub fn resolved_sort(&self, canonical_url: &str) -> Option<(String, bool, Vec<String>)> {
         let folder = self.folder_view(canonical_url);
         let defaults = self.view_defaults.as_ref();
-        let role = folder
-            .and_then(|p| p.sort_role.clone())
-            .or_else(|| defaults.and_then(|p| p.sort_role.clone()))?;
+        let (role, then_source) = match folder.and_then(|p| p.sort_role.clone()) {
+            Some(role) => (role, folder),
+            None => (defaults.and_then(|p| p.sort_role.clone())?, defaults),
+        };
+        let then = then_source
+            .and_then(|p| p.sort_then.clone())
+            .unwrap_or_default();
         let descending = folder
             .and_then(|p| p.sort_descending)
             .or_else(|| defaults.and_then(|p| p.sort_descending))
             .unwrap_or(false);
-        Some((role, descending))
+        Some((role, descending, then))
     }
 
-    /// `canonical_url` のフォルダー個別ビュー設定へソート（`role`, `descending`）を upsert する（#478）。
-    /// 既存エントリがあればソート 2 フィールドのみ更新し、他フィールド（将来項目）は保持する。
+    /// `canonical_url` のフォルダー個別ビュー設定へソート（`role`, `descending`, 副キー）を upsert する（#478）。
+    /// 既存エントリがあればソート 3 フィールドのみ更新し、他フィールド（将来項目）は保持する。
     /// 無ければ新規エントリを追加する。
-    pub fn set_folder_sort(&mut self, canonical_url: String, role: String, descending: bool) {
+    /// `then` は副キー（[`ViewProperties::sort_then`]）。空ならキーごと消す（`None`）。
+    pub fn set_folder_sort(
+        &mut self,
+        canonical_url: String,
+        role: String,
+        descending: bool,
+        then: Vec<String>,
+    ) {
         let entry = self.folder_view_entry(canonical_url);
         entry.sort_role = Some(role);
         entry.sort_descending = Some(descending);
+        entry.sort_then = if then.is_empty() { None } else { Some(then) };
     }
 
     /// 表示モードを階層フォールバックで解決する（#535）: フォルダー個別 → グローバル既定。
@@ -1608,14 +1627,19 @@ impl AppConfig {
     /// 転写するために使う。各項目は既存の `resolved_*` を再利用して解決する
     /// （`column_widths` は列単位オーバーレイ、他は folder→defaults フォールバック）。
     pub fn resolved_view_properties(&self, canonical_url: &str) -> ViewProperties {
-        let (sort_role, sort_descending) = match self.resolved_sort(canonical_url) {
-            Some((role, descending)) => (Some(role), Some(descending)),
-            None => (None, None),
+        let (sort_role, sort_descending, sort_then) = match self.resolved_sort(canonical_url) {
+            Some((role, descending, then)) => (
+                Some(role),
+                Some(descending),
+                (!then.is_empty()).then_some(then),
+            ),
+            None => (None, None, None),
         };
         ViewProperties {
             view_mode: self.resolved_view_mode(canonical_url),
             sort_role,
             sort_descending,
+            sort_then,
             show_hidden: self.resolved_show_hidden(canonical_url),
             visible_columns: self.resolved_visible_columns(canonical_url),
             column_widths: self.resolved_column_widths(canonical_url),
@@ -6144,7 +6168,7 @@ nonexistent-group = "#FFFFFF"
         assert!(config.folder_view("file:///C:/Work/foo").is_some());
         assert_eq!(
             config.resolved_sort("file:///C:/Work/foo"),
-            Some(("size".to_string(), true))
+            Some(("size".to_string(), true, Vec::new()))
         );
 
         let a = VirtualPath::Physical(std::path::PathBuf::from(r"\\LOCALHOST\c$\x"));
@@ -6175,7 +6199,12 @@ nonexistent-group = "#FFFFFF"
             )])),
             ..Default::default()
         };
-        config.set_folder_sort("file:///C:/Work/foo".to_string(), "size".to_string(), false);
+        config.set_folder_sort(
+            "file:///C:/Work/foo".to_string(),
+            "size".to_string(),
+            false,
+            Vec::new(),
+        );
         let views = config.folder_views.as_ref().expect("present");
         assert_eq!(views.len(), 1, "重複が残ってはいけない: {views:?}");
         let entry = views.get("file:///C:/Work/foo").expect("今の綴りのキー");
@@ -6210,7 +6239,12 @@ nonexistent-group = "#FFFFFF"
             ])),
             ..Default::default()
         };
-        config.set_folder_sort("file:///C:/Work/foo".to_string(), "name".to_string(), false);
+        config.set_folder_sort(
+            "file:///C:/Work/foo".to_string(),
+            "name".to_string(),
+            false,
+            Vec::new(),
+        );
         let views = config.folder_views.as_ref().expect("present");
         assert_eq!(views.len(), 1, "完全一致以外は消える: {views:?}");
         let entry = views.get("file:///C:/Work/foo").expect("完全一致キー");
@@ -6452,7 +6486,7 @@ D = \"\"
         };
         assert_eq!(
             config.resolved_sort("C:\\pics"),
-            Some(("size".to_string(), true))
+            Some(("size".to_string(), true, Vec::new()))
         );
     }
 
@@ -6469,7 +6503,7 @@ D = \"\"
         };
         assert_eq!(
             config.resolved_sort("C:\\other"),
-            Some(("modified".to_string(), true))
+            Some(("modified".to_string(), true, Vec::new()))
         );
     }
 
@@ -6496,14 +6530,111 @@ D = \"\"
         };
         assert_eq!(
             config.resolved_sort("C:\\pics"),
-            Some(("type".to_string(), false))
+            Some(("type".to_string(), false, Vec::new()))
         );
+    }
+
+    /// `sort_then`（#1462）が TOML へ配列として書かれ、読み戻して一致する。
+    #[test]
+    fn sort_then_roundtrips_in_toml() {
+        let config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    sort_role: Some("type".to_string()),
+                    sort_then: Some(vec!["modified:desc".to_string(), "size:asc".to_string()]),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("serialize");
+        assert!(
+            toml_str.contains("sort_then = [\"modified:desc\", \"size:asc\"]"),
+            "{toml_str}"
+        );
+        let parsed: AppConfig = toml::from_str(&toml_str).expect("deserialize");
+        assert_eq!(parsed.folder_views, config.folder_views);
+    }
+
+    /// 副キーを空で保存すると `sort_then` キーは書かれず、前に保存した副キーも消える。
+    #[test]
+    fn set_folder_sort_with_empty_secondaries_writes_no_sort_then_key() {
+        let mut config = AppConfig::default();
+        config.set_folder_sort(
+            "C:\\pics".to_string(),
+            "size".to_string(),
+            true,
+            vec!["name:asc".to_string()],
+        );
+        assert!(toml::to_string(&config).unwrap().contains("sort_then"));
+        config.set_folder_sort("C:\\pics".to_string(), "size".to_string(), true, Vec::new());
+        let toml_str = toml::to_string(&config).expect("serialize");
+        assert!(!toml_str.contains("sort_then"), "{toml_str}");
+        assert_eq!(
+            config.resolved_sort("C:\\pics"),
+            Some(("size".to_string(), true, Vec::new()))
+        );
+    }
+
+    /// 副キーは `sort_role` を取った階層と組で取る（フォルダーに `sort_role` だけがあれば、
+    /// 既定側の `sort_then` は混ざらない）。フォルダーに何も無ければ既定の組をそのまま使う。
+    #[test]
+    fn resolved_sort_secondaries_follow_role_source() {
+        let config = AppConfig {
+            view_defaults: Some(ViewProperties {
+                sort_role: Some("name".to_string()),
+                sort_then: Some(vec!["size:desc".to_string()]),
+                ..Default::default()
+            }),
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    sort_role: Some("type".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.resolved_sort("C:\\pics"),
+            Some(("type".to_string(), false, Vec::new())),
+            "フォルダー個別の sort_role には既定側の sort_then を付けない"
+        );
+        assert_eq!(
+            config.resolved_sort("C:\\other"),
+            Some(("name".to_string(), false, vec!["size:desc".to_string()])),
+            "フォルダーに無ければ既定の role と sort_then を組で取る"
+        );
+    }
+
+    /// サブツリー一括適用のスナップショット（`resolved_view_properties`）が副キーも運ぶ。
+    #[test]
+    fn resolved_view_properties_carries_sort_then() {
+        let mut config = AppConfig::default();
+        config.set_folder_sort(
+            "C:\\pics".to_string(),
+            "type".to_string(),
+            false,
+            vec!["modified:desc".to_string()],
+        );
+        assert_eq!(
+            config.resolved_view_properties("C:\\pics").sort_then,
+            Some(vec!["modified:desc".to_string()])
+        );
+        config.set_folder_sort(
+            "C:\\pics".to_string(),
+            "type".to_string(),
+            false,
+            Vec::new(),
+        );
+        assert_eq!(config.resolved_view_properties("C:\\pics").sort_then, None);
     }
 
     #[test]
     fn test_set_folder_sort_inserts_new_entry() {
         let mut config = AppConfig::default();
-        config.set_folder_sort("C:\\pics".to_string(), "size".to_string(), true);
+        config.set_folder_sort("C:\\pics".to_string(), "size".to_string(), true, Vec::new());
         let views = config.folder_views.as_ref().expect("inserted");
         assert_eq!(views.len(), 1);
         let entry = views.get("C:\\pics").expect("pics entry");
@@ -6896,7 +7027,12 @@ D = \"\"
             )])),
             ..Default::default()
         };
-        config.set_folder_sort("C:\\pics".to_string(), "modified".to_string(), true);
+        config.set_folder_sort(
+            "C:\\pics".to_string(),
+            "modified".to_string(),
+            true,
+            Vec::new(),
+        );
         let views = config.folder_views.as_ref().expect("present");
         assert_eq!(views.len(), 1, "既存エントリを重複追加しない");
         let entry = views.get("C:\\pics").expect("pics entry");
@@ -7093,7 +7229,7 @@ D = \"\"
         config.apply_view_properties_to("C:\\new\\deep".to_string(), &snapshot);
         assert_eq!(
             config.resolved_sort("C:\\new\\deep"),
-            Some(("size".to_string(), false))
+            Some(("size".to_string(), false, Vec::new()))
         );
     }
 

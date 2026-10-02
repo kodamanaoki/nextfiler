@@ -1,4 +1,4 @@
-use crate::application::item_model::{IconRef, ItemModel, SortRole};
+use crate::application::item_model::{IconRef, ItemModel, SortSpec};
 use crate::application::mark_pattern::MarkPatternSpec;
 use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::{FileItem, NameEquivalence};
@@ -351,25 +351,25 @@ pub trait ListViewOperation {
     fn take_pending_drop(&self) -> Option<PendingDrop> {
         None
     }
-    /// 列ヘッダークリックで確定したソート要求 `(SortRole, descending)` を取り出す（#540 Phase 2）。
+    /// 列ヘッダークリックで確定したソート要求 [`SortSpec`] を取り出す（#540 Phase 2）。
     /// 取り出すとクリアする。既定 `None`。
-    fn take_pending_sort(&self) -> Option<(SortRole, bool)> {
+    fn take_pending_sort(&self) -> Option<SortSpec> {
         None
     }
-    /// 利用者から見た現在のソート `(SortRole, descending)`（#1480）。最後に要求したソートを
-    /// モデルの値より優先する。既定は名前・昇順。
-    fn current_sort(&self) -> (SortRole, bool) {
-        (SortRole::default(), false)
+    /// 利用者から見た現在のソート [`SortSpec`]（#1480）。最後に要求したソートを
+    /// モデルの値より優先する。既定は名前・昇順の単一キー。
+    fn current_sort(&self) -> SortSpec {
+        SortSpec::default()
     }
     /// ヘッダー以外の経路（ソートコマンド、#1480）で要求したソートを、次のヘッダークリックの
     /// トグル基準として記録する。既定 no-op。
-    fn note_requested_sort(&self, _role: SortRole, _descending: bool) {}
+    fn note_requested_sort(&self, _spec: SortSpec) {}
     /// 記録した要求を捨て、トグル基準とチェック表示をモデルの実際の並びへ戻す（#1480）。
     /// 背景ソートの結果が適用されずに捨てられたときに使う。既定 no-op。
     fn forget_requested_sort(&self) {}
     /// モデルが実際に持っているソート（要求の記録を見ない）。テスト専用。既定 `None`。
     #[cfg(test)]
-    fn model_sort(&self) -> Option<(SortRole, bool)> {
+    fn model_sort(&self) -> Option<SortSpec> {
         None
     }
     /// インラインリネーム（#899）を表示順 `index` の行で開始する。名前セルの矩形に `EDIT` を
@@ -432,9 +432,9 @@ pub trait ListViewOperation {
     ) -> Option<crate::presentation::itemviews::columns::ColumnId> {
         None
     }
-    /// ソートロールと昇順/降順を **同期で** 適用し、表示順を再構築する（#540 Phase 2a）。選択・
+    /// ソート指定（主キー + 副キー）を **同期で** 適用し、表示順を再構築する（#540 Phase 2a）。選択・
     /// スクロールを保持する。フラットモデル以外では no-op。既定 no-op。
-    fn set_sort(&self, _role: SortRole, _descending: bool) {}
+    fn set_sort(&self, _spec: SortSpec) {}
     /// 自然順ソート（#1357）の切り替えを適用し、表示順を再構築する。選択・スクロールを保持する。
     /// 一覧・ツリーの**両方**に効く。既定 no-op。
     fn set_natural_sort(&self, _natural: bool) {}
@@ -459,7 +459,7 @@ pub trait ListViewOperation {
     }
     /// 背景ソートが算出した新しい表示順 `order` を適用する（#540 Phase 2b 経路B）。選択・スクロールを
     /// 保持する。フラットモデル以外では no-op。既定 no-op。
-    fn apply_sorted_order(&self, _role: SortRole, _descending: bool, _order: Vec<usize>) {}
+    fn apply_sorted_order(&self, _spec: SortSpec, _order: Vec<usize>) {}
     /// 表示順 `index` の安定 ID（フラットモデルは source index）。ソート後の `roles_updater`
     /// 再登録で安定キーを揃えるのに使う（#540 Phase 2）。既定 `None`。
     fn stable_id(&self, _index: usize) -> Option<usize> {

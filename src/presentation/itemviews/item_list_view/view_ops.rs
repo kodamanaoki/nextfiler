@@ -175,40 +175,37 @@ impl ItemListView {
         state.dnd.pending_drop.take()
     }
 
-    /// 列ヘッダークリックで確定したソート要求 `(SortRole, descending)` を取り出す（#540 Phase 2）。
+    /// 列ヘッダークリックで確定したソート要求 [`SortSpec`] を取り出す（#540 Phase 2）。
     /// 取り出すとクリアする。親（`listview_notify_handler`）が `ILVN_HEADER_CLICK` 受信時に呼ぶ。
-    pub fn take_pending_sort(&self) -> Option<(SortRole, bool)> {
+    pub fn take_pending_sort(&self) -> Option<SortSpec> {
         let state = unsafe { state_mut(self.handle) }?;
         state.sort.pending.take()
     }
 
-    /// 利用者から見た現在のソート `(SortRole, descending)`（#1480）。最後に要求したソート
+    /// 利用者から見た現在のソート [`SortSpec`]（#1480）。最後に要求したソート
     /// （背景ソートの完了前でも要求どおり）を優先し、無ければモデルの値を返す。ヘッダーの
     /// 昇降トグルの基準・メニューのチェック・ソートコマンドの「今の値」はすべてこれを読む。
-    /// ビュー未初期化なら既定（名前・昇順）。
-    pub fn current_sort(&self) -> (SortRole, bool) {
+    /// ビュー未初期化なら既定（名前・昇順の単一キー）。
+    pub fn current_sort(&self) -> SortSpec {
         unsafe { state_mut(self.handle) }
             .map(|state| current_sort_of(state))
-            .unwrap_or((SortRole::default(), false))
+            .unwrap_or_default()
     }
 
     /// モデルが実際に持っているソート（要求の記録を見ない）。テストで「要求」と「適用」を
     /// 区別して観測するための口。モデル未設定なら `None`。
     #[cfg(test)]
-    pub fn model_sort(&self) -> Option<(SortRole, bool)> {
+    pub fn model_sort(&self) -> Option<SortSpec> {
         let state = unsafe { state_mut(self.handle) }?;
-        state
-            .model
-            .as_deref()
-            .map(|m| (m.sort_role(), m.descending()))
+        state.model.as_deref().map(|m| m.sort_spec())
     }
 
     /// ヘッダー以外の経路（ソートコマンド、#1480）で要求したソートを、次のヘッダークリックの
     /// トグル基準として記録する。記録しないと、背景ソートの完了前にヘッダーを押したとき
     /// 古い要求を基準に昇降を決めてしまう。
-    pub fn note_requested_sort(&self, role: SortRole, descending: bool) {
+    pub fn note_requested_sort(&self, spec: SortSpec) {
         if let Some(state) = unsafe { state_mut(self.handle) } {
-            state.sort.requested = Some((role, descending));
+            state.sort.requested = Some(spec);
         }
     }
 
@@ -512,14 +509,14 @@ impl ItemListView {
         state.model.as_deref().and_then(|m| m.group_role())
     }
 
-    /// ソートロールと昇順/降順を **同期で** 適用して表示順を再構築する（#540 Phase 2a）。
+    /// ソート指定（主キー + 副キー）を **同期で** 適用して表示順を再構築する（#540 Phase 2a）。
     /// 小さい一覧や背景ソートの同期フォールバックで使う。フラットモデル以外では何もしない。
-    pub fn set_sort(&self, role: SortRole, descending: bool) {
+    pub fn set_sort(&self, spec: SortSpec) {
         self.reorder_with_selection(|model| {
             if model.as_flat_mut().is_none() {
                 return false;
             }
-            model.set_sort(role, descending);
+            model.set_sort(spec);
             true
         });
     }
@@ -605,12 +602,12 @@ impl ItemListView {
 
     /// 背景ソートが算出した新しい表示順 `order` を適用する（#540 Phase 2b 経路B）。
     /// 選択・スクロールは [`set_sort`](Self::set_sort) と同じく安定 ID で保持する。
-    pub fn apply_sorted_order(&self, role: SortRole, descending: bool, order: Vec<usize>) {
+    pub fn apply_sorted_order(&self, spec: SortSpec, order: Vec<usize>) {
         self.reorder_with_selection(move |model| {
             if model.as_flat_mut().is_none() {
                 return false;
             }
-            model.apply_sorted_order(role, descending, order);
+            model.apply_sorted_order(spec, order);
             true
         });
     }

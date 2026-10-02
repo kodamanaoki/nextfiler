@@ -104,6 +104,12 @@ natural = true
 
 項目数が非常に多いフォルダーで並べ替えを速くしたい場合は `false` にする手もあります。
 
+並べ替えの基準（列見出しのクリック・`Ctrl`+クリックで重ねた第 2・第 3 の基準を含む）は
+フォルダーごとに自動で保存されます。保存先は `[folder_views."<フォルダー>"]` の
+`sort_role` / `sort_descending` / `sort_then` で、`sort_then` は
+`["modified:desc", "name:asc"]` のように「基準:向き」を優先順に並べたものです。基準の綴りは
+`name` / `size` / `modified` / `created` / `type`、向きは `asc`（昇順）/ `desc`（降順）です。
+
 ### 絞り込み中の「上へ」
 
 ```toml

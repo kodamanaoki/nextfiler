@@ -67,6 +67,162 @@ impl SortRole {
     }
 }
 
+/// ソートキー（主 + 副）の最大数（#1462）。
+pub const MAX_SORT_KEYS: usize = 3;
+
+/// 多段ソートの指定（#1462）。先頭が主キー、以降が副キーで、各キーは `(基準, 降順か)` の組。
+/// 主キーは常に 1 つある。
+///
+/// 固定長配列で持つので `Copy`（ジョブ・メッセージ・ビューの間を値で渡せる）。既定は
+/// 名前昇順の単一キー（従来の既定ソートと同じ）。
+#[derive(Copy, Clone, Debug)]
+pub struct SortSpec {
+    keys: [(SortRole, bool); MAX_SORT_KEYS],
+    len: u8,
+}
+
+/// 有効な `keys()` だけで比較する（使われていない末尾の枠の値は等価性に影響させない）。
+impl PartialEq for SortSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.keys() == other.keys()
+    }
+}
+
+impl Eq for SortSpec {}
+
+impl Default for SortSpec {
+    fn default() -> Self {
+        Self::single(SortRole::Name, false)
+    }
+}
+
+impl SortSpec {
+    /// 副キーを持たない単一キーの指定。
+    pub fn single(role: SortRole, descending: bool) -> Self {
+        Self {
+            keys: [
+                (role, descending),
+                (SortRole::Name, false),
+                (SortRole::Name, false),
+            ],
+            len: 1,
+        }
+    }
+
+    /// 主キー（基準, 降順か）。
+    pub fn primary(&self) -> (SortRole, bool) {
+        self.keys[0]
+    }
+
+    /// 主キー + 副キーの全体（長さ 1..=[`MAX_SORT_KEYS`]）。
+    pub fn keys(&self) -> &[(SortRole, bool)] {
+        &self.keys[..self.len as usize]
+    }
+
+    /// 副キーだけ（無ければ空）。
+    pub fn secondary(&self) -> &[(SortRole, bool)] {
+        &self.keys[1..self.len as usize]
+    }
+
+    /// 主キーまたは副キーに `role` を含むか。
+    pub fn contains(&self, role: SortRole) -> bool {
+        self.keys().iter().any(|&(r, _)| r == role)
+    }
+
+    /// 主キーの基準だけを `role` へ替える。副キーは消す（基準を替える操作の規則）。
+    /// 主キーの向きは保つ。既に主キーが `role` なら何も変えない（副キーも残る）。
+    pub fn with_primary_role(&self, role: SortRole) -> Self {
+        let (cur, descending) = self.primary();
+        if cur == role {
+            return *self;
+        }
+        Self::single(role, descending)
+    }
+
+    /// 主キーの向きだけを替える。基準と副キーは保つ。
+    pub fn with_primary_descending(&self, descending: bool) -> Self {
+        let mut out = *self;
+        out.keys[0].1 = descending;
+        out
+    }
+
+    /// Ctrl+クリック相当の副キー操作。主キーの列なら主の向きを反転（副キー保持）、副キーの列なら
+    /// 昇順→降順→解除の巡回、未使用の列なら昇順の副キーとして追加する。満杯（[`MAX_SORT_KEYS`]）
+    /// なら最後の副キーを置き換える。
+    pub fn toggled_secondary(&self, role: SortRole) -> Self {
+        let (primary, descending) = self.primary();
+        if primary == role {
+            return self.with_primary_descending(!descending);
+        }
+        let len = self.len as usize;
+        let mut out = *self;
+        if let Some(pos) = (1..len).find(|&i| self.keys[i].0 == role) {
+            if !self.keys[pos].1 {
+                out.keys[pos].1 = true;
+            } else {
+                for i in pos..len - 1 {
+                    out.keys[i] = out.keys[i + 1];
+                }
+                out.len -= 1;
+            }
+            return out;
+        }
+        if len < MAX_SORT_KEYS {
+            out.keys[len] = (role, false);
+            out.len += 1;
+        } else {
+            out.keys[MAX_SORT_KEYS - 1] = (role, false);
+        }
+        out
+    }
+
+    /// 副キーを全て消した指定（主キーはそのまま）。
+    pub fn cleared_secondary(&self) -> Self {
+        let (role, descending) = self.primary();
+        Self::single(role, descending)
+    }
+
+    /// 副キーを config 文字列（`"<role>:asc"` / `"<role>:desc"`、
+    /// `ViewProperties::sort_then`）にする。副キーが無ければ空。
+    pub fn secondary_config_strs(&self) -> Vec<String> {
+        self.secondary()
+            .iter()
+            .map(|&(role, descending)| {
+                let dir = if descending { "desc" } else { "asc" };
+                format!("{}:{dir}", role.as_config_str())
+            })
+            .collect()
+    }
+
+    /// 主キー（`role`, `descending`）と副キーの config 文字列から指定を組む。読めない要素と、
+    /// 主キー・既出の基準との重複、[`MAX_SORT_KEYS`] を超える分は捨てる。
+    pub fn from_config(role: SortRole, descending: bool, then: &[String]) -> Self {
+        let mut spec = Self::single(role, descending);
+        for entry in then {
+            if spec.len as usize >= MAX_SORT_KEYS {
+                break;
+            }
+            let Some((role_str, dir)) = entry.split_once(':') else {
+                continue;
+            };
+            let Some(role) = SortRole::from_config_str(role_str) else {
+                continue;
+            };
+            let descending = match dir {
+                "asc" => false,
+                "desc" => true,
+                _ => continue,
+            };
+            if spec.contains(role) {
+                continue;
+            }
+            spec.keys[spec.len as usize] = (role, descending);
+            spec.len += 1;
+        }
+        spec
+    }
+}
+
 /// イメージリストのアイコン参照（#898）。本体アイコン索引と、シェルが返すオーバーレイ索引
 /// （ショートカットの矢印・OneDrive 等の同期状態バッジ）の対。
 ///
@@ -262,22 +418,28 @@ pub trait ItemModel {
         }
     }
 
-    /// 現在のソートロール。
+    /// 現在のソートロール（多段ソートでは主キーの基準）。
     fn sort_role(&self) -> SortRole;
 
     /// ソートロールを設定し、表示順を再構築する。
     fn set_sort_role(&mut self, role: SortRole);
 
-    /// 現在のソートが降順か。昇順の既定（ツリー・テストスタブ）は常に `false`。
+    /// 現在のソートが降順か（多段ソートでは主キーの向き）。昇順の既定（ツリー・テストスタブ）は
+    /// 常に `false`。
     fn descending(&self) -> bool {
         false
     }
 
-    /// ソートロールと昇順/降順を設定し、表示順を再構築する。降順をサポートしない実装
-    /// （ツリー・テストスタブ）は `descending` を無視してロールのみ適用する。
-    fn set_sort(&mut self, role: SortRole, descending: bool) {
-        let _ = descending;
-        self.set_sort_role(role);
+    /// 現在のソート指定（主キー + 副キー, #1462）。多段ソートをサポートしない実装
+    /// （ツリー・テストスタブ）は主キーだけの単一指定を返す。
+    fn sort_spec(&self) -> SortSpec {
+        SortSpec::single(self.sort_role(), self.descending())
+    }
+
+    /// ソート指定を設定し、表示順を再構築する。降順・副キーをサポートしない実装
+    /// （ツリー・テストスタブ）は主キーの基準のみ適用する。
+    fn set_sort(&mut self, spec: SortSpec) {
+        self.set_sort_role(spec.primary().0);
     }
 
     /// 名前を自然順（連番を数値として比較, #1357）で並べるかを切り替え、表示順を再構築する。
@@ -297,9 +459,9 @@ pub trait ItemModel {
 
     /// 背景ソートが算出した新しい表示順を適用する（#540 Phase 2b 経路B）。
     /// 既定は同期 [`set_sort`](Self::set_sort) へフォールバック（`order` を無視して再ソート）。
-    fn apply_sorted_order(&mut self, role: SortRole, descending: bool, order: Vec<usize>) {
+    fn apply_sorted_order(&mut self, spec: SortSpec, order: Vec<usize>) {
         let _ = order;
-        self.set_sort(role, descending);
+        self.set_sort(spec);
     }
 
     /// グループ化に使うロール。未グループ化なら `None`。
@@ -545,12 +707,13 @@ fn index_insert_into(
     }
 }
 
-/// 2 つの事前計算済みキーを `sort` ロールで比較する。`order` のソートと、差分挿入時の
+/// 2 つの事前計算済みキーを `spec` で比較する。`order` のソートと、差分挿入時の
 /// 二分探索による挿入点決定で共用する。`..`（`ParentDir`）を常に先頭、ディレクトリを
-/// ファイルより前に置き、同値は名前（小文字）で安定化する。`descending` が真のときは
-/// ロール比較＋名前タイブレークの並びだけを反転する（`..` 先頭・ディレクトリ優先の
-/// グルーピングは Explorer 同様に維持する）。`descending == false` の結果は旧 `item_cmp` と完全一致。
-fn key_cmp(a: &SortKey, b: &SortKey, sort: SortRole, descending: bool) -> std::cmp::Ordering {
+/// ファイルより前に置き、続けて `spec` の各キーを順に、そのキーの向きで比較する（#1462）。
+/// 全キーが同値なら名前（小文字）で安定化し、その向きは主キーに従う。降順はロール比較＋
+/// 名前タイブレークの並びだけを反転する（`..` 先頭・ディレクトリ優先のグルーピングは
+/// Explorer 同様に維持する）。単一キーの結果は旧 `item_cmp` と完全一致。
+fn key_cmp(a: &SortKey, b: &SortKey, spec: &SortSpec) -> std::cmp::Ordering {
     // `ParentDir` は常に先頭（昇順/降順に依らない）。
     if a.is_parent != b.is_parent {
         return b.is_parent.cmp(&a.is_parent);
@@ -559,22 +722,27 @@ fn key_cmp(a: &SortKey, b: &SortKey, sort: SortRole, descending: bool) -> std::c
     if a.is_dir != b.is_dir {
         return b.is_dir.cmp(&a.is_dir);
     }
-    let ord = match sort {
-        SortRole::Name => a.name_cmp(b),
-        SortRole::Size => a.effective_size().cmp(&b.effective_size()),
-        SortRole::ModifiedTime => a.mtime.cmp(&b.mtime),
-        SortRole::CreatedTime => a.ctime.cmp(&b.ctime),
-        SortRole::Type => a.ext_lower.cmp(&b.ext_lower),
+    for &(role, descending) in spec.keys() {
+        let ord = match role {
+            SortRole::Name => a.name_cmp(b),
+            SortRole::Size => a.effective_size().cmp(&b.effective_size()),
+            SortRole::ModifiedTime => a.mtime.cmp(&b.mtime),
+            SortRole::CreatedTime => a.ctime.cmp(&b.ctime),
+            SortRole::Type => a.ext_lower.cmp(&b.ext_lower),
+        };
+        if ord.is_ne() {
+            return if descending { ord.reverse() } else { ord };
+        }
     }
-    // 同値時は名前で安定化。
-    .then_with(|| a.name_cmp(b));
-    if descending { ord.reverse() } else { ord }
+    // 全キーが同値なら名前で安定化（向きは主キーに従う）。
+    let ord = a.name_cmp(b);
+    if spec.primary().1 { ord.reverse() } else { ord }
 }
 
-/// `order`（source index 列）を事前計算済み `keys` で `role`/`descending` に整列する。
+/// `order`（source index 列）を事前計算済み `keys` で `spec` に整列する。
 /// [`FileItemModel::refresh_order`] と背景ソートジョブ ([`SortSnapshot::into_sorted_order`]) で共用する。
-fn sort_order(keys: &[SortKey], order: &mut [usize], sort: SortRole, descending: bool) {
-    order.sort_by(|&a, &b| key_cmp(&keys[a], &keys[b], sort, descending));
+fn sort_order(keys: &[SortKey], order: &mut [usize], spec: &SortSpec) {
+    order.sort_by(|&a, &b| key_cmp(&keys[a], &keys[b], spec));
 }
 
 /// 背景ソート（#540 Phase 2b 経路B）のために [`FileItemModel`] から切り出した不変スナップショット。
@@ -589,11 +757,11 @@ pub struct SortSnapshot {
 }
 
 impl SortSnapshot {
-    /// スナップショットを `role`/`descending` で整列した新しい表示順 `order` を返す。
+    /// スナップショットを `spec` で整列した新しい表示順 `order` を返す。
     /// ワーカースレッドで実行する想定（重い `sort` を UI スレッドから外す）。
-    pub(crate) fn sorted_order(&self, sort: SortRole, descending: bool) -> Vec<usize> {
+    pub(crate) fn sorted_order(&self, spec: SortSpec) -> Vec<usize> {
         let mut order = self.order.clone();
-        sort_order(&self.keys, &mut order, sort, descending);
+        sort_order(&self.keys, &mut order, &spec);
         order
     }
 }
@@ -657,9 +825,9 @@ pub struct FileItemModel {
     keys: Arc<Vec<SortKey>>,
     /// 表示順 → `items` の source index（生存中のもののみ）。
     order: Vec<usize>,
-    sort: SortRole,
-    /// 現在のソートが降順か（#540 Phase 2: 列ヘッダー再クリックでトグル）。
-    descending: bool,
+    /// 現在のソート指定（主キー + 副キー、#1462）。向きは各キーが持つ
+    /// （#540 Phase 2: 列ヘッダー再クリックでトグル）。
+    sort: SortSpec,
     /// 名前を自然順（連番を数値として比較）で並べるか（#1357）。
     ///
     /// 構築時に [`name_sort::natural_sort_enabled`] から読み、以後は**このモデルの**キー生成を
@@ -749,8 +917,7 @@ impl FileItemModel {
             items,
             keys,
             order: (0..len).collect(),
-            sort: SortRole::default(),
-            descending: false,
+            sort: SortSpec::default(),
             natural,
             expanded: HashSet::new(),
             filter: None,
@@ -779,15 +946,9 @@ impl FileItemModel {
 
     /// `order` が現在の `self.sort` で [`key_cmp`] 昇順に整列しているか（不変条件の検証用）。
     fn order_is_sorted(&self) -> bool {
-        self.order.windows(2).all(|w| {
-            key_cmp(
-                &self.keys[w[0]],
-                &self.keys[w[1]],
-                self.sort,
-                self.descending,
-            )
-            .is_le()
-        })
+        self.order
+            .windows(2)
+            .all(|w| key_cmp(&self.keys[w[0]], &self.keys[w[1]], &self.sort).is_le())
     }
 
     /// 元データのスライス。
@@ -936,7 +1097,7 @@ impl FileItemModel {
             &self.items,
             base,
             role,
-            self.descending,
+            self.sort.primary().1,
             &self.collapsed_groups,
             chrono::Local::now(),
         );
@@ -949,7 +1110,7 @@ impl FileItemModel {
     /// 比較ごとの文字列アロケートを生じない（#540）。
     fn rebuild_order(&mut self) {
         // `order`（可変借用）と `keys`（不変借用）はフィールドが異なるため同時借用できる。
-        sort_order(&self.keys, &mut self.order, self.sort, self.descending);
+        sort_order(&self.keys, &mut self.order, &self.sort);
         // ソート順が変わったので可視ビューも同じ並びへ作り直す（#642）。
         self.rebuild_view();
     }
@@ -979,15 +1140,16 @@ impl FileItemModel {
     /// オンデマンドで計算した配下の合計サイズ（#39）を比較キーへ載せる（#1426）。`sizes` は
     /// `(安定 ID ＝ source index, バイト数)` で、範囲外の ID は無視する。**表示順が実際に
     /// 変わったら `true`** を返す（呼び出し側は選択の追従・再描画・`roles_updater` の再 seed を
-    /// 行う）。ロールが `Size` でも並びが動かないことは普通にある（昇順で末尾のフォルダーを測る、
+    /// 行う）。サイズでソート中でも並びが動かないことは普通にある（昇順で末尾のフォルダーを測る、
     /// 対象が 1 件だけ、など）ので、**並べ替えた事実ではなく結果の差**を答える——動いていないのに
     /// `true` を返すと、ビューが編集中のインラインリネーム（#899）を畳んでしまう。
     ///
-    /// 現在のロールが `Size` のときは**このメソッド自身が並べ替える**。キーだけ書き換えて
-    /// 呼び出し側の再ソートに委ねると、忘れた経路で「`order` は現在のロールで整列済み」という
-    /// 不変条件が黙って破れ、次に届いた監視差分の二分探索（[`insertion_point`](Self::insertion_point)）が
-    /// 誤った位置へ挿入する。ロールが `Size` でなければ並びは変わらない（他のロールは
-    /// サイズを見ない）ので、キーを書くだけで不変条件は保たれる。
+    /// 現在のソート指定が**主キーか副キー（#1462）に** `Size` を含むときは**このメソッド自身が
+    /// 並べ替える**。キーだけ書き換えて呼び出し側の再ソートに委ねると、忘れた経路で「`order` は
+    /// 現在の指定で整列済み」という不変条件が黙って破れ、次に届いた監視差分の二分探索
+    /// （[`insertion_point`](Self::insertion_point)）が誤った位置へ挿入する。主キーだけを見て
+    /// 副キーのサイズを見落としても同じことが起きる。どのキーにも `Size` が無ければ並びは
+    /// 変わらない（他のロールはサイズを見ない）ので、キーを書くだけで不変条件は保たれる。
     ///
     /// 背景ソート（#540 経路B）が飛行中だと `keys` は `Arc` 共有なので `make_mut` が写しを取る
     /// ＝ジョブは**計算前のキー**で並べ続ける。呼び出し側はタブの `sort_generation` を進めて、
@@ -1002,7 +1164,7 @@ impl FileItemModel {
             key.measured_size = Some(bytes);
             wrote = true;
         }
-        if !wrote || self.sort != SortRole::Size {
+        if !wrote || !self.sort.contains(SortRole::Size) {
             return false;
         }
         let before = self.order.clone();
@@ -1011,7 +1173,7 @@ impl FileItemModel {
     }
 
     /// 背景 stat（#2327）で陳腐化が分かった行の計算値を外す。[`set_measured_sizes`](Self::set_measured_sizes)
-    /// と同じ不変条件（ロールが `SortRole::Size` のときだけ自分で並びを回復する）を持つ——
+    /// と同じ不変条件（主キーか副キーに `SortRole::Size` を含むときだけ自分で並びを回復する）を持つ——
     /// 呼び出し側はロール横断の後始末（`sort_generation` を進める等）を担う。
     ///
     /// 存在しない id・既に `None` の id は無視する。1 件も変えなかったら `false`。
@@ -1026,7 +1188,7 @@ impl FileItemModel {
                 wrote = true;
             }
         }
-        if !wrote || self.sort != SortRole::Size {
+        if !wrote || !self.sort.contains(SortRole::Size) {
             return false;
         }
         let before = self.order.clone();
@@ -1045,14 +1207,13 @@ impl FileItemModel {
 
     /// 背景ソートが算出した新しい表示順 `order` を適用する（#540 Phase 2b 経路B）。
     /// `order` はスナップショット時点の `self.order` の置換である前提（呼び出し側が世代ガードで担保）。
-    pub fn apply_sorted_order(&mut self, role: SortRole, descending: bool, order: Vec<usize>) {
+    pub fn apply_sorted_order(&mut self, spec: SortSpec, order: Vec<usize>) {
         debug_assert_eq!(
             order.len(),
             self.order.len(),
             "sorted order length mismatch"
         );
-        self.sort = role;
-        self.descending = descending;
+        self.sort = spec;
         self.order = order;
         // 表示順が差し替わったので可視ビューも作り直す（#642）。
         self.rebuild_view();
@@ -1069,10 +1230,9 @@ impl FileItemModel {
              call sort_in_display_order on the listing before using diff APIs"
         );
         let keys = &self.keys;
-        let sort = self.sort;
-        let descending = self.descending;
+        let sort = &self.sort;
         self.order
-            .partition_point(|&aid| key_cmp(&keys[aid], &keys[arena_id], sort, descending).is_lt())
+            .partition_point(|&aid| key_cmp(&keys[aid], &keys[arena_id], sort).is_lt())
     }
 
     /// 表示順 `name` のアイテムを `order` 内で線形探索し、その表示インデックスを返す。
@@ -1554,22 +1714,24 @@ impl ItemModel for FileItemModel {
     }
 
     fn sort_role(&self) -> SortRole {
-        self.sort
+        self.sort.primary().0
     }
 
     fn set_sort_role(&mut self, role: SortRole) {
-        self.sort = role;
-        self.descending = false;
+        self.sort = SortSpec::single(role, false);
         self.rebuild_order();
     }
 
     fn descending(&self) -> bool {
-        self.descending
+        self.sort.primary().1
     }
 
-    fn set_sort(&mut self, role: SortRole, descending: bool) {
-        self.sort = role;
-        self.descending = descending;
+    fn sort_spec(&self) -> SortSpec {
+        self.sort
+    }
+
+    fn set_sort(&mut self, spec: SortSpec) {
+        self.sort = spec;
         self.rebuild_order();
     }
 
@@ -1581,8 +1743,8 @@ impl ItemModel for FileItemModel {
         Some(FileItemModel::sort_snapshot(self))
     }
 
-    fn apply_sorted_order(&mut self, role: SortRole, descending: bool, order: Vec<usize>) {
-        FileItemModel::apply_sorted_order(self, role, descending, order);
+    fn apply_sorted_order(&mut self, spec: SortSpec, order: Vec<usize>) {
+        FileItemModel::apply_sorted_order(self, spec, order);
     }
 
     fn is_expanded(&self, index: usize) -> bool {
@@ -1988,7 +2150,7 @@ mod tests {
         let mut items = numbered_items();
         sort_in_display_order(&mut items);
         let mut model = FileItemModel::new(items);
-        model.set_sort(SortRole::Name, true);
+        model.set_sort(SortSpec::single(SortRole::Name, true));
         assert_eq!(
             names(&model),
             vec!["..", "dir10", "dir2", "img10.png", "img2.png", "img1.png"]
@@ -2495,7 +2657,7 @@ mod tests {
         // 作成日時は逆向きに振ってあるので、並びも反対になる。
         model.set_sort_role(SortRole::CreatedTime);
         assert_eq!(names(&model), vec!["mtime-new", "mtime-mid", "mtime-old"]);
-        model.set_sort(SortRole::CreatedTime, true);
+        model.set_sort(SortSpec::single(SortRole::CreatedTime, true));
         assert_eq!(names(&model), vec!["mtime-old", "mtime-mid", "mtime-new"]);
     }
 
@@ -2572,7 +2734,7 @@ mod tests {
             for (i, ai) in items.iter().enumerate() {
                 for (j, bj) in items.iter().enumerate() {
                     assert_eq!(
-                        key_cmp(&keys[i], &keys[j], role, false),
+                        key_cmp(&keys[i], &keys[j], &SortSpec::single(role, false)),
                         ref_cmp(ai, bj, role),
                         "mismatch role={role:?} i={i} j={j}"
                     );
@@ -2592,7 +2754,7 @@ mod tests {
         ];
         let mut model = FileItemModel::new(items);
         // 降順 Name: `..` 先頭・ディレクトリ優先は不変、各グループ内だけ名前降順。
-        model.set_sort(SortRole::Name, true);
+        model.set_sort(SortSpec::single(SortRole::Name, true));
         assert!(model.descending());
         assert_eq!(
             names(&model),
@@ -2623,20 +2785,315 @@ mod tests {
             for descending in [false, true] {
                 // 同期版。
                 let mut sync_model = FileItemModel::new(base.clone());
-                sync_model.set_sort(role, descending);
+                sync_model.set_sort(SortSpec::single(role, descending));
                 let by_sync = names(&sync_model);
 
                 // 背景版: snapshot → sorted_order → apply_sorted_order。
                 let mut bg_model = FileItemModel::new(base.clone());
                 let snapshot = bg_model.sort_snapshot();
-                let new_order = snapshot.sorted_order(role, descending);
-                bg_model.apply_sorted_order(role, descending, new_order);
+                let new_order = snapshot.sorted_order(SortSpec::single(role, descending));
+                bg_model.apply_sorted_order(SortSpec::single(role, descending), new_order);
                 let by_bg = names(&bg_model);
 
                 assert_eq!(by_sync, by_bg, "role={role:?} descending={descending}");
                 assert_eq!(bg_model.descending(), descending);
             }
         }
+    }
+
+    // ============================================================
+    // 多段ソート（#1462）
+    // ============================================================
+
+    /// config 文字列への変換は往復でき、読めない要素・重複・主キーと同じ基準・4 つ目以降は捨てる。
+    #[test]
+    fn sort_spec_config_str_roundtrip_and_unknown_dropped() {
+        let spec = SortSpec::single(SortRole::Type, true)
+            .toggled_secondary(SortRole::Size)
+            .toggled_secondary(SortRole::Size)
+            .toggled_secondary(SortRole::ModifiedTime);
+        let strs = spec.secondary_config_strs();
+        assert_eq!(strs, vec!["size:desc", "modified:asc"]);
+        assert_eq!(SortSpec::from_config(SortRole::Type, true, &strs), spec);
+        assert!(
+            SortSpec::single(SortRole::Name, false)
+                .secondary_config_strs()
+                .is_empty()
+        );
+
+        let dirty: Vec<String> = [
+            "bogus:asc",
+            "size",
+            "size:sideways",
+            "type:asc",
+            "size:asc",
+            "size:desc",
+            "created:desc",
+            "modified:asc",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let parsed = SortSpec::from_config(SortRole::Type, false, &dirty);
+        assert_eq!(
+            parsed.keys(),
+            &[
+                (SortRole::Type, false),
+                (SortRole::Size, false),
+                (SortRole::CreatedTime, true)
+            ],
+            "未知・形式不正・主キー重複・既出重複は捨て、3 キーで打ち切る"
+        );
+    }
+
+    /// 副キー付きの指定を組む（先頭が主キー）。
+    fn spec_of(keys: &[(SortRole, bool)]) -> SortSpec {
+        let mut spec = SortSpec::single(keys[0].0, keys[0].1);
+        for &(role, descending) in &keys[1..] {
+            spec = spec.toggled_secondary(role);
+            if descending {
+                spec = spec.toggled_secondary(role);
+            }
+        }
+        assert_eq!(spec.keys(), keys, "組み立てた指定が意図どおり");
+        spec
+    }
+
+    /// 拡張子・更新日時の組み合わせが揃った、副キーの効きを見るための一覧。
+    fn multi_key_items() -> Vec<FileItem> {
+        vec![
+            item("a.txt", FileType::File, 10, 100),
+            item("b.txt", FileType::File, 30, 300),
+            item("c.zip", FileType::File, 20, 200),
+            item("d.txt", FileType::File, 20, 200),
+        ]
+    }
+
+    /// Ctrl+クリックの副キー巡回: 追加（昇順）→ 降順 → 解除。解除後は元の指定へ戻る。
+    #[test]
+    fn sort_spec_ctrl_toggle_cycles_asc_desc_then_removes() {
+        let base = SortSpec::single(SortRole::Name, false);
+        let added = base.toggled_secondary(SortRole::Size);
+        assert_eq!(
+            added.keys(),
+            &[(SortRole::Name, false), (SortRole::Size, false)]
+        );
+        let desc = added.toggled_secondary(SortRole::Size);
+        assert_eq!(
+            desc.keys(),
+            &[(SortRole::Name, false), (SortRole::Size, true)]
+        );
+        let removed = desc.toggled_secondary(SortRole::Size);
+        assert_eq!(removed, base);
+    }
+
+    /// 主キー列の Ctrl+クリックは主の向きだけを反転し、副キーは保つ。
+    #[test]
+    fn sort_spec_toggle_on_primary_flips_direction_keeping_secondaries() {
+        let spec = spec_of(&[(SortRole::Type, false), (SortRole::ModifiedTime, true)]);
+        let flipped = spec.toggled_secondary(SortRole::Type);
+        assert_eq!(
+            flipped.keys(),
+            &[(SortRole::Type, true), (SortRole::ModifiedTime, true)]
+        );
+    }
+
+    /// 満杯（3 キー）で未使用の基準を足すと、最後の副キーが置き換わる。
+    #[test]
+    fn sort_spec_toggle_beyond_max_replaces_last_secondary() {
+        let full = spec_of(&[
+            (SortRole::Name, false),
+            (SortRole::Size, true),
+            (SortRole::Type, false),
+        ]);
+        assert_eq!(full.keys().len(), MAX_SORT_KEYS);
+        let replaced = full.toggled_secondary(SortRole::ModifiedTime);
+        assert_eq!(
+            replaced.keys(),
+            &[
+                (SortRole::Name, false),
+                (SortRole::Size, true),
+                (SortRole::ModifiedTime, false)
+            ]
+        );
+    }
+
+    /// 主キーの基準を替えると副キーは消え、主の向きは保つ。同じ基準なら何も変えない。
+    #[test]
+    fn sort_spec_with_primary_role_clears_secondaries() {
+        let spec = spec_of(&[(SortRole::Type, true), (SortRole::Size, false)]);
+        assert_eq!(
+            spec.with_primary_role(SortRole::Name),
+            SortSpec::single(SortRole::Name, true)
+        );
+        assert_eq!(spec.with_primary_role(SortRole::Type), spec);
+        // 向きだけを替える操作は副キーを保つ。
+        assert_eq!(
+            spec.with_primary_descending(false).secondary(),
+            spec.secondary()
+        );
+        assert_eq!(
+            spec.cleared_secondary(),
+            SortSpec::single(SortRole::Type, true)
+        );
+    }
+
+    /// 主キーが同値の行は副キーで並ぶ（Type → 更新日時 降順で、同じ拡張子の中が新しい順）。
+    #[test]
+    fn multi_key_sort_orders_ties_by_secondary() {
+        let mut model = FileItemModel::new(multi_key_items());
+        model.set_sort(SortSpec::single(SortRole::Type, false));
+        assert_eq!(
+            names(&model),
+            vec!["a.txt", "b.txt", "d.txt", "c.zip"],
+            "副キー無しは名前タイブレーク（前提）"
+        );
+        model.set_sort(spec_of(&[
+            (SortRole::Type, false),
+            (SortRole::ModifiedTime, true),
+        ]));
+        assert_eq!(names(&model), vec!["b.txt", "d.txt", "a.txt", "c.zip"]);
+    }
+
+    /// 各キーの向きは独立している（主キー降順でも副キーは昇順のまま）。
+    #[test]
+    fn multi_key_directions_are_independent_per_key() {
+        let mut model = FileItemModel::new(multi_key_items());
+        model.set_sort(spec_of(&[
+            (SortRole::Type, true),
+            (SortRole::ModifiedTime, false),
+        ]));
+        assert_eq!(names(&model), vec!["c.zip", "a.txt", "d.txt", "b.txt"]);
+    }
+
+    /// 単一キーの指定は、全ロール × 昇降で従来の規則（`..` 先頭・ディレクトリ優先、続けて
+    /// ロール比較＋名前タイブレークを降順なら丸ごと反転）と一致する。
+    #[test]
+    fn single_key_spec_matches_legacy_order_for_all_roles() {
+        use std::cmp::Ordering;
+        fn legacy_cmp(a: &FileItem, b: &FileItem, role: SortRole, descending: bool) -> Ordering {
+            let pa = a.file_type == FileType::ParentDir;
+            let pb = b.file_type == FileType::ParentDir;
+            if pa != pb {
+                return pb.cmp(&pa);
+            }
+            if a.is_dir() != b.is_dir() {
+                return b.is_dir().cmp(&a.is_dir());
+            }
+            let ord = match role {
+                SortRole::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortRole::Size => a.size.cmp(&b.size),
+                SortRole::ModifiedTime => a.last_modified.cmp(&b.last_modified),
+                SortRole::CreatedTime => a.created.cmp(&b.created),
+                SortRole::Type => a
+                    .path
+                    .extension()
+                    .map(|e| e.to_ascii_lowercase())
+                    .cmp(&b.path.extension().map(|e| e.to_ascii_lowercase())),
+            }
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            if descending { ord.reverse() } else { ord }
+        }
+        let items = [
+            item("..", FileType::ParentDir, 0, 0),
+            item("Zebra.TXT", FileType::File, 30, 100),
+            item("apple.txt", FileType::File, 10, 300),
+            item("Banana.zip", FileType::File, 10, 300),
+            item("dir_b", FileType::Directory, 0, 50),
+            item("Dir_A", FileType::Directory, 0, 50),
+            item("noext", FileType::File, 10, 200),
+            item("cherry.txt", FileType::File, 10, 300),
+        ];
+        let keys: Vec<SortKey> = items
+            .iter()
+            .map(|it| SortKey::from_item(it, false))
+            .collect();
+        for &role in ALL_SORT_ROLES {
+            for descending in [false, true] {
+                let spec = SortSpec::single(role, descending);
+                for (i, ai) in items.iter().enumerate() {
+                    for (j, bj) in items.iter().enumerate() {
+                        assert_eq!(
+                            key_cmp(&keys[i], &keys[j], &spec),
+                            legacy_cmp(ai, bj, role, descending),
+                            "role={role:?} descending={descending} i={i} j={j}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// 背景ソート（スナップショット → ワーカー相当 → 適用）が、副キー付きの指定でも同期ソートと
+    /// 同じ表示順になる。
+    #[test]
+    fn background_sort_pipeline_matches_sync_for_multi_key_specs() {
+        let specs = [
+            spec_of(&[(SortRole::Type, false), (SortRole::ModifiedTime, true)]),
+            spec_of(&[(SortRole::Type, true), (SortRole::Size, false)]),
+            spec_of(&[
+                (SortRole::Size, true),
+                (SortRole::Type, false),
+                (SortRole::CreatedTime, true),
+            ]),
+        ];
+        let mut base = multi_key_items();
+        base.push(item("zdir", FileType::Directory, 0, 50));
+        base.push(item("..", FileType::ParentDir, 0, 0));
+        for spec in specs {
+            let mut sync_model = FileItemModel::new(base.clone());
+            sync_model.set_sort(spec);
+
+            let mut bg_model = FileItemModel::new(base.clone());
+            let order = bg_model.sort_snapshot().sorted_order(spec);
+            bg_model.apply_sorted_order(spec, order);
+
+            assert_eq!(names(&sync_model), names(&bg_model), "spec={spec:?}");
+            assert_eq!(bg_model.sort_spec(), spec);
+        }
+    }
+
+    /// 副キー付きのソート中でも、差分挿入は二分探索で全件再ソートと同じ位置へ入る。
+    #[test]
+    fn insert_item_keeps_multi_key_order() {
+        let spec = spec_of(&[(SortRole::Type, false), (SortRole::ModifiedTime, true)]);
+        let mut model = FileItemModel::new(multi_key_items());
+        model.set_sort(spec);
+        let extra = [
+            item("e.txt", FileType::File, 5, 250),
+            item("f.zip", FileType::File, 5, 50),
+            item("g.txt", FileType::File, 5, 10),
+        ];
+        let mut all = multi_key_items();
+        for it in extra {
+            all.push(it.clone());
+            model.insert_item(it);
+        }
+        let mut expected = FileItemModel::new(all);
+        expected.set_sort(spec);
+        assert_eq!(names(&model), names(&expected));
+    }
+
+    /// サイズが副キーのときも、測った合計サイズで並べ直す（主キーがサイズのときだけ並べ直すと、
+    /// 次の差分挿入の二分探索が前提を失う）。
+    #[test]
+    fn measured_sizes_reorder_when_size_is_a_secondary_key() {
+        let mut model = FileItemModel::new(folders_for_measurement());
+        model.set_sort(spec_of(&[(SortRole::Type, false), (SortRole::Size, false)]));
+        assert_eq!(
+            names(&model),
+            vec!["..", "adir", "bdir", "cdir", "file.txt"],
+            "計算前は全フォルダーが 0 バイト扱い（前提）"
+        );
+        let (a, c) = (sid(&model, "adir"), sid(&model, "cdir"));
+        assert!(
+            model.set_measured_sizes([(a, 900), (c, 300)]),
+            "サイズが副キーでも並びが変わったと答えるべき"
+        );
+        assert_eq!(
+            names(&model),
+            vec!["..", "bdir", "cdir", "adir", "file.txt"]
+        );
     }
 
     #[test]
@@ -2652,7 +3109,7 @@ mod tests {
         assert_eq!(pos, 1);
         assert_eq!(names(&model), vec!["a.txt", "b.txt", "c.txt"]);
         // 古い snapshot は挿入前の 2 件のままで整列できる（陳腐化＝呼び出し側が世代で破棄）。
-        let order = snapshot.sorted_order(SortRole::Name, false);
+        let order = snapshot.sorted_order(SortSpec::single(SortRole::Name, false));
         assert_eq!(order.len(), 2);
     }
 
@@ -2714,7 +3171,7 @@ mod tests {
         let (a, c) = (sid(&model, "adir"), sid(&model, "cdir"));
         // 既定ロール（Name）で測ってから、サイズ列の降順へ切り替える。
         assert!(!model.set_measured_sizes([(a, 900), (c, 300)]));
-        model.set_sort(SortRole::Size, true);
+        model.set_sort(SortSpec::single(SortRole::Size, true));
 
         assert_eq!(
             names(&model),
@@ -2842,15 +3299,15 @@ mod tests {
             let mut sync_model = FileItemModel::new(folders_for_measurement());
             let (a, c) = (sid(&sync_model, "adir"), sid(&sync_model, "cdir"));
             sync_model.set_measured_sizes([(a, 900), (c, 300)]);
-            sync_model.set_sort(SortRole::Size, descending);
+            sync_model.set_sort(SortSpec::single(SortRole::Size, descending));
 
             // 背景版: 計算値を載せてから snapshot → sorted_order（ワーカー相当）→ 適用。
             let mut bg_model = FileItemModel::new(folders_for_measurement());
             bg_model.set_measured_sizes([(a, 900), (c, 300)]);
             let order = bg_model
                 .sort_snapshot()
-                .sorted_order(SortRole::Size, descending);
-            bg_model.apply_sorted_order(SortRole::Size, descending, order);
+                .sorted_order(SortSpec::single(SortRole::Size, descending));
+            bg_model.apply_sorted_order(SortSpec::single(SortRole::Size, descending), order);
 
             assert_eq!(names(&sync_model), expected, "descending={descending}");
             assert_eq!(names(&bg_model), expected, "descending={descending}");
@@ -2906,7 +3363,7 @@ mod tests {
         sort_in_display_order(&mut items);
         let mut model = FileItemModel::new(items);
 
-        model.set_sort(SortRole::Size, false);
+        model.set_sort(SortSpec::single(SortRole::Size, false));
         let by_item_at: Vec<String> = (0..model.count())
             .map(|i| model.item_at(i).unwrap().name.clone())
             .collect();
@@ -2928,7 +3385,7 @@ mod tests {
             item("mid", FileType::File, 200, 0),
         ];
         let mut model = FileItemModel::new(items);
-        model.set_sort(SortRole::Size, true);
+        model.set_sort(SortSpec::single(SortRole::Size, true));
         assert_eq!(names(&model), vec!["big", "mid", "small"]);
     }
 
@@ -3068,7 +3525,7 @@ mod tests {
         let mut model = FileItemModel::new(items);
         model.set_filter(Some("a_"));
         // フィルター中にサイズ昇順へソート → 該当分がサイズ順で並ぶ。
-        model.set_sort(SortRole::Size, false);
+        model.set_sort(SortSpec::single(SortRole::Size, false));
         assert_eq!(names(&model), vec!["a_small", "a_big"]);
     }
 
@@ -3583,7 +4040,7 @@ mod tests {
     fn descending_sort_reverses_the_group_order() {
         // グループの見出しが A→Z なのに中身が Z→A、という非単調な並びを作らない。
         let mut model = grouped_model();
-        model.set_sort(SortRole::Name, true);
+        model.set_sort(SortSpec::single(SortRole::Name, true));
         let labels: Vec<String> = model
             .group_spans()
             .iter()

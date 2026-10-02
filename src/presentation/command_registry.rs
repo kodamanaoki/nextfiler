@@ -322,7 +322,7 @@ pub struct CommandContext {
     /// アクティブコンテンツペインの現在のソート（利用者から見た基準と降順か、#1480）。
     /// 並べ替えコマンドの「基準 5 つ」と「昇順/降順」はこの 1 つの値からラジオ的に
     /// それぞれ**ちょうど 1 つだけ**チェックする。`None` はビュー未初期化でチェック無し。
-    pub sort: Option<(crate::application::item_model::SortRole, bool)>,
+    pub sort: Option<crate::application::item_model::SortSpec>,
 }
 
 // ===== 有効条件の述語 =====
@@ -597,7 +597,7 @@ fn is_dual_pane(ctx: &CommandContext) -> bool {
 
 /// 現在のソートの基準が `role` か（#1480）。ビュー未初期化（`None`）ではどれも偽。
 fn is_sort_role(ctx: &CommandContext, role: crate::application::item_model::SortRole) -> bool {
-    ctx.sort.map(|(r, _)| r) == Some(role)
+    ctx.sort.map(|s| s.primary().0) == Some(role)
 }
 fn is_sort_name(ctx: &CommandContext) -> bool {
     is_sort_role(ctx, crate::application::item_model::SortRole::Name)
@@ -615,10 +615,31 @@ fn is_sort_type(ctx: &CommandContext) -> bool {
     is_sort_role(ctx, crate::application::item_model::SortRole::Type)
 }
 fn is_sort_ascending(ctx: &CommandContext) -> bool {
-    ctx.sort.map(|(_, descending)| !descending) == Some(true)
+    ctx.sort.map(|s| !s.primary().1) == Some(true)
 }
 fn is_sort_descending(ctx: &CommandContext) -> bool {
-    ctx.sort.map(|(_, descending)| descending) == Some(true)
+    ctx.sort.map(|s| s.primary().1) == Some(true)
+}
+
+/// 並べ替えの副キー（#1462）に `role` が含まれるか。主キーと同じ基準は含まれない（偽）。
+fn is_sort_then(ctx: &CommandContext, role: crate::application::item_model::SortRole) -> bool {
+    ctx.sort
+        .is_some_and(|s| s.secondary().iter().any(|&(r, _)| r == role))
+}
+fn is_sort_then_name(ctx: &CommandContext) -> bool {
+    is_sort_then(ctx, crate::application::item_model::SortRole::Name)
+}
+fn is_sort_then_size(ctx: &CommandContext) -> bool {
+    is_sort_then(ctx, crate::application::item_model::SortRole::Size)
+}
+fn is_sort_then_modified(ctx: &CommandContext) -> bool {
+    is_sort_then(ctx, crate::application::item_model::SortRole::ModifiedTime)
+}
+fn is_sort_then_created(ctx: &CommandContext) -> bool {
+    is_sort_then(ctx, crate::application::item_model::SortRole::CreatedTime)
+}
+fn is_sort_then_type(ctx: &CommandContext) -> bool {
+    is_sort_then(ctx, crate::application::item_model::SortRole::Type)
 }
 
 /// グループ表示の基準が `role`（`None` はグループ化しない）か（#880 / #1500）。6 項目は排他。
@@ -3235,6 +3256,84 @@ pub const COMMANDS: &[Command] = &[
         checked: None,
     },
     Command {
+        id: menu::IDM_VIEW_SORT_THEN_NAME,
+        name: "sort-then-by-name",
+        name_key: "cmd-view-sort-then-name",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_then_name),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_THEN_SIZE,
+        name: "sort-then-by-size",
+        name_key: "cmd-view-sort-then-size",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_then_size),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_THEN_MODIFIED,
+        name: "sort-then-by-modified",
+        name_key: "cmd-view-sort-then-modified",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_then_modified),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_THEN_CREATED,
+        name: "sort-then-by-created",
+        name_key: "cmd-view-sort-then-created",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_then_created),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_THEN_TYPE,
+        name: "sort-then-by-type",
+        name_key: "cmd-view-sort-then-type",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_then_type),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_CLEAR_SECONDARY,
+        name: "sort-clear-secondary",
+        name_key: "cmd-view-sort-clear-secondary",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
+    Command {
         id: menu::IDM_VIEW_GROUP_NONE,
         name: "group-none",
         name_key: "cmd-view-group-none",
@@ -5453,6 +5552,57 @@ mod tests {
         }
     }
 
+    /// 副キーのコマンド（#1462）の対応表。網羅 `match` なので、新しいロールを足すとここが
+    /// コンパイルエラーになる（then-by コマンドの掲載漏れを防ぐ）。
+    fn then_command_for(role: crate::application::item_model::SortRole) -> usize {
+        use crate::application::item_model::SortRole;
+        match role {
+            SortRole::Name => menu::IDM_VIEW_SORT_THEN_NAME,
+            SortRole::Size => menu::IDM_VIEW_SORT_THEN_SIZE,
+            SortRole::ModifiedTime => menu::IDM_VIEW_SORT_THEN_MODIFIED,
+            SortRole::CreatedTime => menu::IDM_VIEW_SORT_THEN_CREATED,
+            SortRole::Type => menu::IDM_VIEW_SORT_THEN_TYPE,
+        }
+    }
+
+    /// 全 `SortRole` に「次に◯◯で並べ替え」コマンドがあり、副キーにその基準を含むときだけ
+    /// チェックされる（主キーと同じ基準では偽）。
+    #[test]
+    fn every_sort_role_has_a_then_by_command() {
+        use crate::application::item_model::{SortRole, SortSpec};
+        let all = [
+            SortRole::Name,
+            SortRole::Size,
+            SortRole::ModifiedTime,
+            SortRole::CreatedTime,
+            SortRole::Type,
+        ];
+        for role in all {
+            let id = then_command_for(role);
+            let command = by_id(id).unwrap_or_else(|| panic!("{role:?} の then-by が無い"));
+            let checked = command.checked.expect("then-by は checked を持つ");
+            let ctx = |sort| CommandContext {
+                sort: Some(sort),
+                ..Default::default()
+            };
+            assert!(
+                !checked(&ctx(SortSpec::single(role, false))),
+                "主キーだけでは偽"
+            );
+            assert!(!checked(&CommandContext::default()), "ビュー未初期化では偽");
+            let other = all.iter().copied().find(|r| *r != role).unwrap();
+            let with_secondary = SortSpec::single(other, true).toggled_secondary(role);
+            assert!(checked(&ctx(with_secondary)), "副キーに含まれれば真");
+            // 同じ基準が主キーのとき（副キーに無い）は偽。
+            let primary_is_role = SortSpec::single(role, false).toggled_secondary(other);
+            assert!(!checked(&ctx(primary_is_role)), "{role:?} が主キーなら偽");
+        }
+        assert!(
+            by_id(menu::IDM_VIEW_SORT_CLEAR_SECONDARY).is_some_and(|c| c.checked.is_none()),
+            "解除コマンドは checked を持たない"
+        );
+    }
+
     /// グループ表示の基準（#880）は、どの基準でも**ちょうど 1 つだけ**チェックされること。
     ///
     /// 「グループ化しない」を含めて 6 項目が排他。ここが 2 つ点くと現在の基準が読めなくなり、
@@ -5522,7 +5672,9 @@ mod tests {
         for (_, role) in SORT_ROLE_RADIOS {
             for descending in [false, true] {
                 let ctx = CommandContext {
-                    sort: Some((*role, descending)),
+                    sort: Some(crate::application::item_model::SortSpec::single(
+                        *role, descending,
+                    )),
                     ..CommandContext::default()
                 };
                 let checked_ids: Vec<usize> = SORT_ROLE_RADIOS
@@ -5546,7 +5698,9 @@ mod tests {
         for (_, role) in SORT_ROLE_RADIOS {
             for descending in [false, true] {
                 let ctx = CommandContext {
-                    sort: Some((*role, descending)),
+                    sort: Some(crate::application::item_model::SortSpec::single(
+                        *role, descending,
+                    )),
                     ..CommandContext::default()
                 };
                 let asc = sort_checked(menu::IDM_VIEW_SORT_ASCENDING, &ctx);
@@ -5622,6 +5776,12 @@ mod tests {
             .chain([
                 menu::IDM_VIEW_SORT_ASCENDING,
                 menu::IDM_VIEW_SORT_DESCENDING,
+                // 副キー（#1462）の 5 つ。
+                menu::IDM_VIEW_SORT_THEN_NAME,
+                menu::IDM_VIEW_SORT_THEN_SIZE,
+                menu::IDM_VIEW_SORT_THEN_MODIFIED,
+                menu::IDM_VIEW_SORT_THEN_CREATED,
+                menu::IDM_VIEW_SORT_THEN_TYPE,
             ])
             .collect();
         expected.sort_unstable();
