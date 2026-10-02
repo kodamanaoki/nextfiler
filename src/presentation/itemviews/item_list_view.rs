@@ -88,6 +88,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 mod accessible;
+mod auto_hide;
 mod autofit;
 mod dnd;
 mod gesture;
