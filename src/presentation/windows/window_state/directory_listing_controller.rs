@@ -5,7 +5,7 @@ use super::preview_advance_controller::{AdvanceLanding, AdvanceOrigin};
 use super::tab::SelectionRestore;
 use super::{DirWatcherController, NavigationController, RolesController, StatusUiController};
 use super::{SlideshowController, StopReason};
-use crate::application::item_model::{FileItemModel, ItemModel, SortRole};
+use crate::application::item_model::{FileItemModel, ItemModel, SortRole, SortSpec};
 use crate::application::visibility_filter::{VisibilityFilter, VisibilitySource};
 use crate::domain::FileItem;
 use crate::domain::config::ConfigStore;
@@ -374,7 +374,7 @@ impl DirectoryListingController {
     fn build_list_model(
         items: Vec<FileItem>,
         path: &VirtualPath,
-        saved_sort: Option<(SortRole, bool)>,
+        saved_sort: Option<SortSpec>,
         saved_group: Option<SortRole>,
         decorators: RowDecorators,
     ) -> Box<dyn ItemModel> {
@@ -385,11 +385,10 @@ impl DirectoryListingController {
         // 検索の所在は起点からの相対、タグ集約の所在は絶対だが、列としては同じ「どこにあるか」
         // で、表示側は載っている値を出すだけ（`file_item_roles`）。
         let mut model = FileItemModel::with_location(items, path.is_synthetic_view());
-        if let Some((role, descending)) = saved_sort {
-            // presorted は Name 昇順表示順。既定（Name 昇順）と一致するなら再ソート不要。
-            let is_default_order = role == SortRole::Name && !descending;
-            if !is_default_order {
-                model.set_sort(role, descending);
+        if let Some(spec) = saved_sort {
+            // presorted は Name 昇順表示順。既定（Name 昇順の単一キー）と一致するなら再ソート不要。
+            if spec != SortSpec::default() {
+                model.set_sort(spec);
             }
         }
         // #880: グループ表示の基準。ソートを適用した後に設定する（グループ化はソート済みの
@@ -416,7 +415,7 @@ impl DirectoryListingController {
 
     /// このフォルダー `path` の保存済みソートを解決する（#478）。フォルダー個別 → グローバル既定の
     /// 順にフォールバックし、どちらにも無ければ（または `config_repository` 未設定なら）`None`。
-    fn resolve_saved_sort(state: &WindowState, path: &VirtualPath) -> Option<(SortRole, bool)> {
+    fn resolve_saved_sort(state: &WindowState, path: &VirtualPath) -> Option<SortSpec> {
         let repo = state.services.config_repository.as_ref()?;
         DirectoryListingController::resolve_sort_from_repo(repo.as_ref(), path)
     }
@@ -424,13 +423,10 @@ impl DirectoryListingController {
     /// `repo` から `path` の保存済みソートを解決する純粋ヘルパ（`state` を借用しないので、
     /// pane を可変借用中の経路（`apply_items_to_pane`）から `config_repository` の Arc clone
     /// 越しに呼べる）。
-    fn resolve_sort_from_repo(
-        repo: &dyn ConfigStore,
-        path: &VirtualPath,
-    ) -> Option<(SortRole, bool)> {
+    fn resolve_sort_from_repo(repo: &dyn ConfigStore, path: &VirtualPath) -> Option<SortSpec> {
         let config = repo.load();
         let (role_str, descending) = config.resolved_sort(&path.to_canonical_url())?;
-        SortRole::from_config_str(&role_str).map(|role| (role, descending))
+        SortRole::from_config_str(&role_str).map(|role| SortSpec::single(role, descending))
     }
 
     /// このフォルダー `path` の保存済み表示モード（詳細/グリッド）を解決する（#535）。フォルダー
@@ -700,12 +696,7 @@ impl DirectoryListingController {
     /// 確定したソートを、アクティブタブの現在フォルダーへ即保存する（#478・クラッシュ耐性のため
     /// ピン留め等と同じ即時保存方針）。検索結果（`search://`）はフォルダーではなく毎検索でキーが
     /// 変わり config を肥大させるため保存しない。`config_repository` 未設定（テスト）なら no-op。
-    pub(crate) fn persist_sort_for_pane(
-        state: &WindowState,
-        pane_index: usize,
-        role: SortRole,
-        descending: bool,
-    ) {
+    pub(crate) fn persist_sort_for_pane(state: &WindowState, pane_index: usize, spec: SortSpec) {
         let Some(repo) = &state.services.config_repository else {
             return;
         };
@@ -719,6 +710,8 @@ impl DirectoryListingController {
         }
         let key = path.to_canonical_url();
         let mut config = repo.load();
+        // 副キーの永続化は別（#1462 の config 対応）。ここでは主キーだけを保存する。
+        let (role, descending) = spec.primary();
         config.set_folder_sort(key, role.as_config_str().to_string(), descending);
         let _ = repo.save(&config);
     }

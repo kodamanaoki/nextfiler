@@ -1,7 +1,7 @@
 use super::WindowState;
 use super::tree_controller::TreeController;
 use super::{DirectoryListingController, NavigationController, RolesController};
-use crate::application::item_model::SortRole;
+use crate::application::item_model::{SortRole, SortSpec};
 use windows::Win32::Foundation::HWND;
 
 pub struct ViewSettingsController;
@@ -305,7 +305,7 @@ impl ViewSettingsController {
 
     /// アクティブペインの利用者から見た現在のソート（#1480）。メニュー / パレットのチェックと
     /// ソートコマンドの「今の値」はここを読む。ビュー未初期化なら `None`。
-    pub fn current_sort(state: &WindowState) -> Option<(SortRole, bool)> {
+    pub fn current_sort(state: &WindowState) -> Option<SortSpec> {
         state
             .ui
             .pane_manager
@@ -315,36 +315,53 @@ impl ViewSettingsController {
             .map(|lv| lv.current_sort())
     }
 
-    /// アクティブペインのソート基準を `role` にする（#1480）。昇順/降順は保つ。
+    /// アクティブペインの主キーの基準を `role` にする（#1480）。主キーの昇順/降順は保つ。
+    /// 基準を替えるので副キーは消える（#1462。既に主キーが `role` なら副キーも残る）。
     pub fn set_sort_role(state: &mut WindowState, role: SortRole) {
-        let Some((_, descending)) = Self::current_sort(state) else {
+        let Some(spec) = Self::current_sort(state) else {
             return;
         };
         let pane_index = state.ui.pane_manager.active_pane_index();
-        Self::request_sort(state, pane_index, role, descending);
+        Self::request_sort(state, pane_index, spec.with_primary_role(role));
     }
 
-    /// アクティブペインの昇順/降順を設定する（#1480）。基準は保つ。
+    /// アクティブペインの主キーの昇順/降順を設定する（#1480）。基準と副キーは保つ。
     pub fn set_sort_descending(state: &mut WindowState, descending: bool) {
-        let Some((role, _)) = Self::current_sort(state) else {
+        let Some(spec) = Self::current_sort(state) else {
             return;
         };
         let pane_index = state.ui.pane_manager.active_pane_index();
-        Self::request_sort(state, pane_index, role, descending);
+        Self::request_sort(state, pane_index, spec.with_primary_descending(descending));
     }
 
-    /// アクティブペインのソート基準を次（`forward`）/ 前へ巡回する（#1480）。昇順/降順は保つ。
+    /// アクティブペインの主キーの基準を次（`forward`）/ 前へ巡回する（#1480）。昇順/降順は保つ。
+    /// 主キーの基準を替えるので副キーは消える（#1462）。
     pub fn cycle_sort_role(state: &mut WindowState, forward: bool) {
-        let Some((role, descending)) = Self::current_sort(state) else {
+        let Some(spec) = Self::current_sort(state) else {
             return;
         };
         let pane_index = state.ui.pane_manager.active_pane_index();
-        Self::request_sort(
-            state,
-            pane_index,
-            cycled_sort_role(role, forward),
-            descending,
-        );
+        let next = cycled_sort_role(spec.primary().0, forward);
+        Self::request_sort(state, pane_index, spec.with_primary_role(next));
+    }
+
+    /// アクティブペインの副キーに `role` を足す / 向きを巡回する / 外す（#1462、
+    /// [`SortSpec::toggled_secondary`] の規則）。
+    pub fn toggle_secondary_sort(state: &mut WindowState, role: SortRole) {
+        let Some(spec) = Self::current_sort(state) else {
+            return;
+        };
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        Self::request_sort(state, pane_index, spec.toggled_secondary(role));
+    }
+
+    /// アクティブペインの副キーを全て消す（#1462）。主キーはそのまま。
+    pub fn clear_secondary_sort(state: &mut WindowState) {
+        let Some(spec) = Self::current_sort(state) else {
+            return;
+        };
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        Self::request_sort(state, pane_index, spec.cleared_secondary());
     }
 
     /// 利用者が要求したソートを適用する唯一の入口（列ヘッダークリック #540 / ソートコマンド #1480）。
@@ -354,12 +371,7 @@ impl ViewSettingsController {
     /// 保つ）。どちらの経路でも、要求をビューのトグル基準へ記録する——ヘッダーは押した時点で
     /// 自分で記録済みだが、コマンド経路はここで記録しないと次のヘッダークリックが古い値で
     /// 昇降を決める。フラットモデル以外（ツリー）では `set_sort` が何もしない。
-    pub fn request_sort(
-        state: &mut WindowState,
-        pane_index: usize,
-        role: SortRole,
-        descending: bool,
-    ) {
+    pub fn request_sort(state: &mut WindowState, pane_index: usize, spec: SortSpec) {
         let count = {
             let Some(lv) = state
                 .ui
@@ -370,13 +382,13 @@ impl ViewSettingsController {
             else {
                 return;
             };
-            lv.note_requested_sort(role, descending);
+            lv.note_requested_sort(spec);
             lv.get_item_count()
         };
 
         // 小さい一覧は同期ソートで即適用する（背景ジョブのオーバーヘッド・適用遅延を避ける）。
         if count < ASYNC_SORT_THRESHOLD {
-            RolesController::apply_sort_sync(state, pane_index, role, descending);
+            RolesController::apply_sort_sync(state, pane_index, spec);
             return;
         }
 
@@ -392,7 +404,7 @@ impl ViewSettingsController {
             (prepared, state.services.job_manager.as_ref())
         else {
             // スナップショットを取れない（非フラット）／JobManager 不在なら同期へフォールバック。
-            RolesController::apply_sort_sync(state, pane_index, role, descending);
+            RolesController::apply_sort_sync(state, pane_index, spec);
             return;
         };
         // 進行中の旧ソートがあればキャンセルしてから新ジョブを投入する（再要求の上書き）。
@@ -402,7 +414,7 @@ impl ViewSettingsController {
         {
             jm.request_cancel(old);
         }
-        let job_id = jm.request_sort(view_id, generation, snapshot, role, descending);
+        let job_id = jm.request_sort(view_id, generation, snapshot, spec);
         state.ui.pane_manager.panes[pane_index]
             .active_tab_mut()
             .in_flight_sort = Some(job_id);
@@ -732,14 +744,14 @@ mod tests {
         ViewSettingsController::set_sort_descending(&mut state, true);
         assert_eq!(
             ViewSettingsController::current_sort(&state),
-            Some((SortRole::Name, true))
+            Some(SortSpec::single(SortRole::Name, true))
         );
         assert_eq!(saved(), Some(("name".to_string(), true)));
 
         ViewSettingsController::set_sort_role(&mut state, SortRole::Size);
         assert_eq!(
             ViewSettingsController::current_sort(&state),
-            Some((SortRole::Size, true)),
+            Some(SortSpec::single(SortRole::Size, true)),
             "基準を変えても降順は保つ"
         );
         assert_eq!(saved(), Some(("size".to_string(), true)));
@@ -747,13 +759,13 @@ mod tests {
         ViewSettingsController::cycle_sort_role(&mut state, true);
         assert_eq!(
             ViewSettingsController::current_sort(&state),
-            Some((SortRole::ModifiedTime, true))
+            Some(SortSpec::single(SortRole::ModifiedTime, true))
         );
         ViewSettingsController::cycle_sort_role(&mut state, false);
         ViewSettingsController::cycle_sort_role(&mut state, false);
         assert_eq!(
             ViewSettingsController::current_sort(&state),
-            Some((SortRole::Name, true))
+            Some(SortSpec::single(SortRole::Name, true))
         );
         // モデル自体も並べ替わっている（同期経路）。
         let model_sort = state.ui.pane_manager.panes[0]
@@ -761,7 +773,7 @@ mod tests {
             .list_view
             .as_ref()
             .and_then(|lv| lv.model_sort());
-        assert_eq!(model_sort, Some((SortRole::Name, true)));
+        assert_eq!(model_sort, Some(SortSpec::single(SortRole::Name, true)));
 
         // 要求はモデルとは別にトグル基準として記録されている。背景ソートの完了前（モデル未変更）
         // を、モデルだけを書き戻して作る。
@@ -771,12 +783,118 @@ mod tests {
             .list_view
             .as_ref()
             .expect("list view");
-        lv.set_sort(SortRole::Name, false);
+        lv.set_sort(SortSpec::single(SortRole::Name, false));
         assert_eq!(
             lv.current_sort(),
-            (SortRole::Size, true),
+            SortSpec::single(SortRole::Size, true),
             "コマンドの要求がヘッダーのトグル基準へ記録されること"
         );
+    }
+
+    /// アクティブペインのビューが実際に持つソート（モデル側）。
+    fn model_sort_of(state: &WindowState) -> Option<SortSpec> {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .and_then(|lv| lv.model_sort())
+    }
+
+    /// 基準を替える操作（`sort-by-*` / 巡回）は副キーを消し、向きだけ替える操作は副キーを保つ。
+    /// どちらもモデルへ適用される（要求の記録だけでなく実際の並び）。
+    #[test]
+    fn set_sort_role_clears_secondaries_and_set_descending_keeps_them() {
+        let mut state = create_test_state();
+        seed(&mut state, 20, 5);
+
+        ViewSettingsController::toggle_secondary_sort(&mut state, SortRole::Size);
+        let with_secondary =
+            SortSpec::single(SortRole::Name, false).toggled_secondary(SortRole::Size);
+        assert_eq!(
+            ViewSettingsController::current_sort(&state),
+            Some(with_secondary)
+        );
+        assert_eq!(model_sort_of(&state), Some(with_secondary));
+
+        ViewSettingsController::set_sort_descending(&mut state, true);
+        let expected = with_secondary.with_primary_descending(true);
+        assert_eq!(ViewSettingsController::current_sort(&state), Some(expected));
+        assert_eq!(
+            model_sort_of(&state),
+            Some(expected),
+            "向きだけなら副キーを保つ"
+        );
+
+        ViewSettingsController::set_sort_role(&mut state, SortRole::Type);
+        let single = SortSpec::single(SortRole::Type, true);
+        assert_eq!(ViewSettingsController::current_sort(&state), Some(single));
+        assert_eq!(
+            model_sort_of(&state),
+            Some(single),
+            "基準を替えると副キーは消える"
+        );
+
+        // 巡回も主キーの基準を替える操作なので副キーを消す。
+        ViewSettingsController::toggle_secondary_sort(&mut state, SortRole::Name);
+        ViewSettingsController::cycle_sort_role(&mut state, true);
+        assert_eq!(
+            model_sort_of(&state),
+            Some(SortSpec::single(SortRole::Name, true)),
+            "Type の次は巡回の先頭（Name）へ戻り、副キーは消える"
+        );
+    }
+
+    /// 副キーの解除コマンドは主キーを残して副キーだけを消し、結果はモデルへ適用される。
+    #[test]
+    fn clear_secondary_sort_keeps_only_the_primary() {
+        let mut state = create_test_state();
+        seed(&mut state, 20, 5);
+        ViewSettingsController::set_sort_role(&mut state, SortRole::Size);
+        ViewSettingsController::toggle_secondary_sort(&mut state, SortRole::Type);
+        ViewSettingsController::toggle_secondary_sort(&mut state, SortRole::Type);
+        assert_eq!(
+            model_sort_of(&state).map(|s| s.secondary().to_vec()),
+            Some(vec![(SortRole::Type, true)]),
+            "副キーを足して降順へ巡回済み（前提）"
+        );
+
+        ViewSettingsController::clear_secondary_sort(&mut state);
+        let single = SortSpec::single(SortRole::Size, false);
+        assert_eq!(ViewSettingsController::current_sort(&state), Some(single));
+        assert_eq!(model_sort_of(&state), Some(single));
+    }
+
+    /// 世代不一致（背景ソート中にモデルが変わった）の同期フォールバックは、主キーだけでなく
+    /// 副キーまで含めた指定全体を掛け直す。
+    #[test]
+    fn stale_background_sort_reapplies_the_full_spec() {
+        use crate::application::job_manager::{JobId, SortDoneCompletion};
+        use crate::presentation::windows::window_state::RolesController;
+
+        let mut state = create_test_state();
+        seed(&mut state, 5, 5);
+        let job = JobId::from_raw(9);
+        let (view_id, generation) = {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.in_flight_sort = Some(job);
+            (tab.view_id, tab.sort_generation)
+        };
+        let spec = SortSpec::single(SortRole::Type, false).toggled_secondary(SortRole::Size);
+        RolesController::handle_sort_done(
+            &mut state,
+            SortDoneCompletion {
+                job_id: job,
+                view_id,
+                generation: generation.wrapping_add(1),
+                spec,
+                order: Vec::new(),
+            },
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab().in_flight_sort,
+            None
+        );
+        assert_eq!(model_sort_of(&state), Some(spec));
     }
 
     /// 非アクティブになったタブ宛ての背景ソートの結果を捨てるとき、そのタブの要求も捨てる
@@ -801,8 +919,7 @@ mod tests {
             job_id,
             view_id,
             generation,
-            role: SortRole::Size,
-            descending: true,
+            spec: SortSpec::single(SortRole::Size, true),
             order: Vec::new(),
         };
         let request = |state: &WindowState| {
@@ -810,7 +927,7 @@ mod tests {
                 .list_view
                 .as_ref()
                 .expect("list view")
-                .note_requested_sort(SortRole::Size, true)
+                .note_requested_sort(SortSpec::single(SortRole::Size, true))
         };
         request(&state);
         // 完了前に別タブへ移る。
@@ -824,7 +941,7 @@ mod tests {
         assert_eq!(tab.in_flight_sort, Some(job));
         assert_eq!(
             tab.list_view.as_ref().map(|lv| lv.current_sort()),
-            Some((SortRole::Size, true))
+            Some(SortSpec::single(SortRole::Size, true))
         );
 
         RolesController::handle_sort_done(&mut state, completion(job));
@@ -832,7 +949,7 @@ mod tests {
         assert_eq!(tab.in_flight_sort, None);
         assert_eq!(
             tab.list_view.as_ref().map(|lv| lv.current_sort()),
-            Some((SortRole::Name, false)),
+            Some(SortSpec::single(SortRole::Name, false)),
             "要求を捨て、チェックはモデルの実際の並びへ戻る"
         );
     }

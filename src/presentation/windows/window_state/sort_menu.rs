@@ -20,7 +20,7 @@
 
 use super::popup_host::{self, PopupRequest};
 use super::{ViewSettingsController, WindowState};
-use crate::application::item_model::SortRole;
+use crate::application::item_model::SortSpec;
 use crate::presentation::command_registry::{self, CommandContext};
 use crate::presentation::components::menu;
 use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle, numbered_label};
@@ -59,7 +59,7 @@ const LAYOUT: [Option<usize>; 8] = [
 ///
 /// チェックは、メニュー / パレットの表示と食い違わないよう、コマンドレジストリの `checked`
 /// 述語をそのまま呼んで決める（比較規則を 2 か所に持たない）。
-fn entries(sort: Option<(SortRole, bool)>) -> Vec<Entry> {
+fn entries(sort: Option<SortSpec>) -> Vec<Entry> {
     let ctx = CommandContext {
         sort,
         ..Default::default()
@@ -105,7 +105,7 @@ pub unsafe fn open(window: HWND) {
 }
 
 /// 行をポップアップへ積む。番号は区切りを除いた通し番号。
-fn build_menu(state: &WindowState, sort: Option<(SortRole, bool)>) -> Option<MenuBuilder> {
+fn build_menu(state: &WindowState, sort: Option<SortSpec>) -> Option<MenuBuilder> {
     let theme = &state.ui.theme_state.theme;
     let mut builder = MenuBuilder::new_popup()
         .ok()?
@@ -132,6 +132,7 @@ fn build_menu(state: &WindowState, sort: Option<(SortRole, bool)>) -> Option<Men
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::item_model::SortRole;
 
     const ALL_ROLES: [SortRole; 5] = [
         SortRole::Name,
@@ -154,7 +155,7 @@ mod tests {
     /// (サイズ, 降順) なら「サイズ」と「降順」だけにチェックが付く。
     #[test]
     fn entries_check_the_current_role_and_direction() {
-        let checked: Vec<usize> = items(&entries(Some((SortRole::Size, true))))
+        let checked: Vec<usize> = items(&entries(Some(SortSpec::single(SortRole::Size, true))))
             .into_iter()
             .filter(|(_, c)| *c)
             .map(|(id, _)| id)
@@ -176,7 +177,7 @@ mod tests {
     fn entries_match_the_registry_check_predicates() {
         for role in ALL_ROLES {
             for descending in [false, true] {
-                let sort = Some((role, descending));
+                let sort = Some(SortSpec::single(role, descending));
                 let ctx = CommandContext {
                     sort,
                     ..Default::default()

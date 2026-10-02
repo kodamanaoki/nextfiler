@@ -236,10 +236,10 @@ fn handle_icon_size_changed(state: &mut WindowState, pane_index: usize) {
 }
 
 /// 列ヘッダークリック（`ILVN_HEADER_CLICK`、#540 Phase 2）。通知元ペインのビューから確定した
-/// ソート要求 `(SortRole, descending)` を引き取り、ソートコマンド（#1480）と同じ入口
+/// ソート要求 `SortSpec` を引き取り、ソートコマンド（#1480）と同じ入口
 /// [`ViewSettingsController::request_sort`] へ渡す（件数に応じた同期/背景の振り分けはそちら）。
 fn handle_header_click(state: &mut WindowState, pane_index: usize) {
-    let Some((role, descending)) = state.ui.pane_manager.panes[pane_index]
+    let Some(spec) = state.ui.pane_manager.panes[pane_index]
         .active_tab()
         .list_view
         .as_ref()
@@ -247,7 +247,7 @@ fn handle_header_click(state: &mut WindowState, pane_index: usize) {
     else {
         return;
     };
-    ViewSettingsController::request_sort(state, pane_index, role, descending);
+    ViewSettingsController::request_sort(state, pane_index, spec);
 }
 
 /// 内部 D&D（#587）のドロップ確定（`ILVN_DROP`）。通知元ペインのビューから確定情報を引き取り、

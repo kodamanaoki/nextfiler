@@ -322,7 +322,7 @@ pub struct CommandContext {
     /// アクティブコンテンツペインの現在のソート（利用者から見た基準と降順か、#1480）。
     /// 並べ替えコマンドの「基準 5 つ」と「昇順/降順」はこの 1 つの値からラジオ的に
     /// それぞれ**ちょうど 1 つだけ**チェックする。`None` はビュー未初期化でチェック無し。
-    pub sort: Option<(crate::application::item_model::SortRole, bool)>,
+    pub sort: Option<crate::application::item_model::SortSpec>,
 }
 
 // ===== 有効条件の述語 =====
@@ -597,7 +597,7 @@ fn is_dual_pane(ctx: &CommandContext) -> bool {
 
 /// 現在のソートの基準が `role` か（#1480）。ビュー未初期化（`None`）ではどれも偽。
 fn is_sort_role(ctx: &CommandContext, role: crate::application::item_model::SortRole) -> bool {
-    ctx.sort.map(|(r, _)| r) == Some(role)
+    ctx.sort.map(|s| s.primary().0) == Some(role)
 }
 fn is_sort_name(ctx: &CommandContext) -> bool {
     is_sort_role(ctx, crate::application::item_model::SortRole::Name)
@@ -615,10 +615,10 @@ fn is_sort_type(ctx: &CommandContext) -> bool {
     is_sort_role(ctx, crate::application::item_model::SortRole::Type)
 }
 fn is_sort_ascending(ctx: &CommandContext) -> bool {
-    ctx.sort.map(|(_, descending)| !descending) == Some(true)
+    ctx.sort.map(|s| !s.primary().1) == Some(true)
 }
 fn is_sort_descending(ctx: &CommandContext) -> bool {
-    ctx.sort.map(|(_, descending)| descending) == Some(true)
+    ctx.sort.map(|s| s.primary().1) == Some(true)
 }
 
 /// グループ表示の基準が `role`（`None` はグループ化しない）か（#880 / #1500）。6 項目は排他。
@@ -5522,7 +5522,9 @@ mod tests {
         for (_, role) in SORT_ROLE_RADIOS {
             for descending in [false, true] {
                 let ctx = CommandContext {
-                    sort: Some((*role, descending)),
+                    sort: Some(crate::application::item_model::SortSpec::single(
+                        *role, descending,
+                    )),
                     ..CommandContext::default()
                 };
                 let checked_ids: Vec<usize> = SORT_ROLE_RADIOS
@@ -5546,7 +5548,9 @@ mod tests {
         for (_, role) in SORT_ROLE_RADIOS {
             for descending in [false, true] {
                 let ctx = CommandContext {
-                    sort: Some((*role, descending)),
+                    sort: Some(crate::application::item_model::SortSpec::single(
+                        *role, descending,
+                    )),
                     ..CommandContext::default()
                 };
                 let asc = sort_checked(menu::IDM_VIEW_SORT_ASCENDING, &ctx);

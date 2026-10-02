@@ -2777,18 +2777,17 @@ impl FileJob for RoleResolveJob {
 // 重い `order.sort_by(key_cmp)` を UI スレッドから外す。結果（新しい表示順）は execute の戻り値では
 // 運べないため、専用の `SortDoneNotifier` 経由でカスタムウィンドウメッセージとして UI へ送る。
 
-use crate::application::item_model::{SortRole, SortSnapshot};
+use crate::application::item_model::{SortSnapshot, SortSpec};
 
 /// 背景ソートジョブ。Concurrent レーンで `thread::spawn` 実行される。
 ///
-/// `snapshot`（モデルのキー＋表示順スナップショット）を `role`/`descending` で整列し、
+/// `snapshot`（モデルのキー＋表示順スナップショット）を `spec`（主キー + 副キー）で整列し、
 /// `sort_notifier` 経由で UI スレッドへ新しい表示順を渡す。
 pub struct SortJob {
     pub view_id: ViewId,
     pub generation: u64,
     pub snapshot: SortSnapshot,
-    pub role: SortRole,
-    pub descending: bool,
+    pub spec: SortSpec,
     pub sort_notifier: Arc<dyn super::SortDoneNotifier>,
 }
 
@@ -2811,7 +2810,7 @@ impl FileJob for SortJob {
             return Ok(());
         }
         // 重いソートはここ（ワーカースレッド）で実行する。
-        let order = self.snapshot.sorted_order(self.role, self.descending);
+        let order = self.snapshot.sorted_order(self.spec);
         // 算出後の二度目のキャンセル確認。長い並べ替えの後に上書きされた結果を捨てる。
         if ctx
             .cancellation_token
@@ -2824,8 +2823,7 @@ impl FileJob for SortJob {
                 job_id: ctx.job_id,
                 view_id: self.view_id,
                 generation: self.generation,
-                role: self.role,
-                descending: self.descending,
+                spec: self.spec,
                 order,
             });
         Ok(())

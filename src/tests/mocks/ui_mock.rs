@@ -84,9 +84,9 @@ pub struct MockListView {
     pub group_role: Arc<Mutex<Option<crate::application::item_model::SortRole>>>,
     /// モデルへ適用されたソート（`set_sort`、#1480）。既定は名前・昇順。`group_role` と同じく
     /// モックはモデルを保持しないので、ここへ記録して「適用されたか」を観測する。
-    pub sort: Arc<Mutex<(crate::application::item_model::SortRole, bool)>>,
+    pub sort: Arc<Mutex<crate::application::item_model::SortSpec>>,
     /// 最後に要求されたソート（`note_requested_sort`、#1480）。実ビューの `sort.requested`。
-    pub requested_sort: Arc<Mutex<Option<(crate::application::item_model::SortRole, bool)>>>,
+    pub requested_sort: Arc<Mutex<Option<crate::application::item_model::SortSpec>>>,
     /// `apply_resolved_cell_text` で反映された非同期セルテキスト（#1105）。キーは
     /// **(安定 ID, 列)** で実ビューの `cell_overrides` と同じ。空文字は削除として扱う。
     pub cell_texts: Arc<Mutex<HashMap<(usize, ColumnId), String>>>,
@@ -500,31 +500,36 @@ impl ListViewOperation for MockListView {
     fn group_role(&self) -> Option<crate::application::item_model::SortRole> {
         *self.group_role.lock().unwrap()
     }
-    fn set_sort(&self, role: crate::application::item_model::SortRole, descending: bool) {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("set_sort({role:?}, {descending})"));
-        *self.sort.lock().unwrap() = (role, descending);
+    fn set_sort(&self, spec: crate::application::item_model::SortSpec) {
+        // 単一キーは従来どおり `set_sort(Role, desc)`、副キーがあれば全キーを並べる。
+        let keys = spec
+            .keys()
+            .iter()
+            .map(|(role, descending)| format!("{role:?}:{descending}"))
+            .collect::<Vec<_>>();
+        let (role, descending) = spec.primary();
+        let text = if spec.secondary().is_empty() {
+            format!("set_sort({role:?}, {descending})")
+        } else {
+            format!("set_sort([{}])", keys.join(", "))
+        };
+        self.calls.lock().unwrap().push(text);
+        *self.sort.lock().unwrap() = spec;
     }
-    fn current_sort(&self) -> (crate::application::item_model::SortRole, bool) {
+    fn current_sort(&self) -> crate::application::item_model::SortSpec {
         self.requested_sort
             .lock()
             .unwrap()
             .unwrap_or(*self.sort.lock().unwrap())
     }
-    fn note_requested_sort(
-        &self,
-        role: crate::application::item_model::SortRole,
-        descending: bool,
-    ) {
-        *self.requested_sort.lock().unwrap() = Some((role, descending));
+    fn note_requested_sort(&self, spec: crate::application::item_model::SortSpec) {
+        *self.requested_sort.lock().unwrap() = Some(spec);
     }
     fn forget_requested_sort(&self) {
         *self.requested_sort.lock().unwrap() = None;
     }
     #[cfg(test)]
-    fn model_sort(&self) -> Option<(crate::application::item_model::SortRole, bool)> {
+    fn model_sort(&self) -> Option<crate::application::item_model::SortSpec> {
         Some(*self.sort.lock().unwrap())
     }
     fn set_group_role(&self, role: Option<crate::application::item_model::SortRole>) {

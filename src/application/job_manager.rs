@@ -536,8 +536,7 @@ pub struct SortDoneCompletion {
     pub view_id: crate::application::roles_updater::ViewId,
     /// 投入時のモデル世代。適用時に `Tab.sort_generation` と一致するかで陳腐化を判定する。
     pub generation: u64,
-    pub role: crate::application::item_model::SortRole,
-    pub descending: bool,
+    pub spec: crate::application::item_model::SortSpec,
     /// 算出された新しい表示順（source index 列）。
     pub order: Vec<usize>,
 }
@@ -1642,15 +1641,13 @@ impl JobManager {
         view_id: crate::application::roles_updater::ViewId,
         generation: u64,
         snapshot: crate::application::item_model::SortSnapshot,
-        role: crate::application::item_model::SortRole,
-        descending: bool,
+        spec: crate::application::item_model::SortSpec,
     ) -> JobId {
         self.submit(Box::new(SortJob {
             view_id,
             generation,
             snapshot,
-            role,
-            descending,
+            spec,
             sort_notifier: self.sort_notifier.clone(),
         }))
     }
