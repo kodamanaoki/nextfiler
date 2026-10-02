@@ -486,6 +486,11 @@ pub struct UIState {
     /// [`DirectoryListingController::resolve_visibility`]: super::DirectoryListingController::resolve_visibility
     pub global_hide: super::global_hide_state::GlobalHideState,
 
+    /// この窓の一覧・ツリーへ反映済みの表示設定（自然順ソート・常時オートフィット）。プロセス共通の旗
+    /// とは別に窓ごとに持ち、設定 OK の反映はこの値との差分で決める（#2384）。
+    /// 詳細は [`applied_view_settings`](super::applied_view_settings)。
+    pub applied_view: super::applied_view_settings::AppliedViewSettings,
+
     /// アイコン取得の効き方 (#1374)。設定から解決した判定（モード・拡張子指定・タイムアウト）と、
     /// タイムアウト由来の簡易化の学習結果を持つ。**UI スレッドからアイコンを取る経路
     /// （ツリーのルート構築・ドライブ着脱・ピン追加・ホーム画面のカード）はここを見る。**

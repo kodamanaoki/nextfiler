@@ -29,7 +29,11 @@ fn cycled_sort_role(role: SortRole, forward: bool) -> SortRole {
 
 impl ViewSettingsController {
     /// 自然順ソート（#1357）の設定を、開いている全ペイン・全タブの一覧とツリーへ反映する。
-    /// 実際に切り替わったら `true`、既に `want` なら何もせず `false`。
+    /// 実際に切り替わったら `true`、この窓が既に `want` を反映済みなら何もせず `false`。
+    ///
+    /// 旗（`name_sort`）はプロセス共通だが、設定 OK は全窓へ配られる。差分は旗でなく窓ごとの
+    /// 反映済みの値（`applied_view`）と取る——旗と比べると 1 窓目が旗を立て替えた後の 2 窓目
+    /// 以降が自分のタブへ反映しない（#2384）。旗は無条件に立てる。
     ///
     /// 名前の照合キーを全件作り直すため、**値が変わったときだけ**走る。一覧とツリーの両方へ
     /// 効かせないと、同じフォルダーが左ペインと一覧で違う順に並んで見える。
@@ -41,10 +45,11 @@ impl ViewSettingsController {
     /// 掛け直してくれる（要求そのものを捨てない）。
     pub fn apply_natural_sort(state: &mut WindowState, want: bool) -> bool {
         use crate::application::name_sort;
-        if want == name_sort::natural_sort_enabled() {
+        name_sort::set_natural_sort_enabled(want);
+        if want == state.ui.applied_view.natural_sort {
             return false;
         }
-        name_sort::set_natural_sort_enabled(want);
+        state.ui.applied_view.natural_sort = want;
         for pane in state.ui.pane_manager.panes.iter_mut() {
             for tab in &mut pane.tabs {
                 if let Some(lv) = &tab.list_view {
@@ -64,7 +69,11 @@ impl ViewSettingsController {
     }
 
     /// 常時オートフィット（#1829）の設定を、開いている全ペイン・全タブの一覧へ反映する。
-    /// 実際に切り替わったら `true`、既に `want` なら何もせず `false`。
+    /// 実際に切り替わったら `true`、この窓が既に `want` を反映済みなら何もせず `false`。
+    ///
+    /// 旗（`item_list_view`）はプロセス共通だが、設定 OK は全窓へ配られる。差分は旗でなく窓ごとの
+    /// 反映済みの値（`applied_view`）と取る——旗と比べると 2 窓目以降が反映しない（#2384）。
+    /// 旗は無条件に立てる。
     ///
     /// **off へ倒すときは保存済みの列幅（#834）を引き直す。** on の間の幅は内容から決まっていて
     /// config には無いので、フラグを落とすだけだと「合わせた幅のまま固まって、次のナビゲーション
@@ -75,10 +84,11 @@ impl ViewSettingsController {
     /// on へ倒すときは各ビューへ合わせ直しを要求する（`request_auto_fit`）。
     pub fn apply_auto_fit_columns(state: &mut WindowState, want: bool) -> bool {
         use crate::presentation::itemviews::item_list_view;
-        if want == item_list_view::auto_fit_columns_enabled() {
+        item_list_view::set_auto_fit_columns_enabled(want);
+        if want == state.ui.applied_view.auto_fit_columns {
             return false;
         }
-        item_list_view::set_auto_fit_columns_enabled(want);
+        state.ui.applied_view.auto_fit_columns = want;
         if want {
             for pane in state.ui.pane_manager.panes.iter() {
                 for tab in &pane.tabs {
@@ -1043,7 +1053,130 @@ mod tests {
         );
     }
 
+    /// 設定 OK は全窓へ配られ、旗はプロセスに 1 つ。1 窓目が旗を立て替えた後でも、2 窓目の
+    /// タブへ自然順が届く（旗と比べて早期 return すると 2 窓目は反映しない・#2384）。
+    #[test]
+    fn natural_sort_reaches_the_second_window_too() {
+        use crate::application::name_sort::NaturalSortGuard;
+        use crate::tests::mocks::ui_mock::MockListView;
+
+        let _guard = NaturalSortGuard::set(false);
+        let mut first = create_test_state();
+        let mut second = create_test_state();
+        seed(&mut second, 5, 5);
+        let mock = MockListView::new();
+        let calls = mock.calls.clone();
+        second.ui.pane_manager.panes[0].tabs[0].list_view = Some(Box::new(mock));
+
+        assert!(ViewSettingsController::apply_natural_sort(&mut first, true));
+        assert!(
+            ViewSettingsController::apply_natural_sort(&mut second, true),
+            "旗は 1 窓目が立て替え済みでも、2 窓目は未反映なので true"
+        );
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "set_natural_sort(true)"),
+            "2 窓目のタブの一覧へ届く"
+        );
+        assert!(
+            !ViewSettingsController::apply_natural_sort(&mut second, true),
+            "反映済みなら false"
+        );
+    }
+
+    /// 自然順が変わっていない窓は、OK のたびに全件を並べ替え直さない（`applied_view` が旗から
+    /// 始まること。false 固定だと旗 on の窓が無駄に再ソートする）。
+    #[test]
+    fn unchanged_natural_sort_does_not_resort_the_window() {
+        use crate::application::name_sort::NaturalSortGuard;
+        use crate::tests::mocks::ui_mock::MockListView;
+
+        let _guard = NaturalSortGuard::set(true);
+        let mut state = create_test_state();
+        seed(&mut state, 5, 5);
+        let mock = MockListView::new();
+        let calls = mock.calls.clone();
+        state.ui.pane_manager.panes[0].tabs[0].list_view = Some(Box::new(mock));
+        let before = state.ui.pane_manager.panes[0].tabs[0].sort_generation;
+
+        assert!(!ViewSettingsController::apply_natural_sort(
+            &mut state, true
+        ));
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.starts_with("set_natural_sort")),
+            "変わっていないのに一覧へ反映している"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs[0].sort_generation, before,
+            "世代も進めない"
+        );
+    }
+
+    /// この窓が反映済みでも、旗は `want` へ立て直す（#2384）。旗は窓をまたいで共有されるので、
+    /// 別の窓が逆の値で処理した後にこの窓の OK が来ると、反映済みの値と旗が食い違っている。
+    /// 早期 return の後ろで立てると、旗が `!want` のまま残り、以後に作るモデルが旧モードになる。
+    #[test]
+    fn flags_follow_want_even_when_the_window_already_applied_it() {
+        use crate::application::name_sort::{self, NaturalSortGuard};
+        use crate::presentation::itemviews::item_list_view::{self, AutoFitGuard};
+
+        let _natural = NaturalSortGuard::set(false);
+        let _fit = AutoFitGuard::set(false);
+        let mut state = create_test_state();
+        state.ui.applied_view.natural_sort = true;
+        state.ui.applied_view.auto_fit_columns = true;
+
+        assert!(!ViewSettingsController::apply_natural_sort(
+            &mut state, true
+        ));
+        assert!(
+            name_sort::natural_sort_enabled(),
+            "自然順の旗が want へ戻る"
+        );
+        assert!(!ViewSettingsController::apply_auto_fit_columns(
+            &mut state, true
+        ));
+        assert!(
+            item_list_view::auto_fit_columns_enabled(),
+            "オートフィットの旗が want へ戻る"
+        );
+    }
+
     // ─── 常時オートフィット（#1829） ───────────────────────────────────────
+
+    /// 常時オートフィットが変わっていない窓は、OK のたびに全タブへ合わせ直しを撃たない
+    /// （`applied_view` が旗から始まること。false 固定だと旗 on の窓が毎回 `request_auto_fit` する）。
+    #[test]
+    fn unchanged_auto_fit_does_not_refit_the_window() {
+        use crate::presentation::itemviews::item_list_view::AutoFitGuard;
+        use crate::tests::mocks::ui_mock::MockListView;
+
+        let _guard = AutoFitGuard::set(true);
+        let mut state = create_test_state();
+        seed(&mut state, 5, 5);
+        let mock = MockListView::new();
+        let calls = mock.calls.clone();
+        state.ui.pane_manager.panes[0].tabs[0].list_view = Some(Box::new(mock));
+
+        assert!(!ViewSettingsController::apply_auto_fit_columns(
+            &mut state, true
+        ));
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "request_auto_fit"),
+            "変わっていないのに合わせ直しを要求している"
+        );
+    }
 
     /// on への切り替えが、**アクティブでないタブの一覧にも**届く。
     ///
@@ -1198,6 +1331,71 @@ mod tests {
                 .iter()
                 .any(|c| c == "refresh_column_layout"),
             "同値でも 2 窓目の一覧へ届く"
+        );
+    }
+
+    /// 常時オートフィット on も、1 窓目が旗を立て替えた後の 2 窓目のタブへ届く（#2384）。
+    #[test]
+    fn turning_auto_fit_on_reaches_the_second_window_too() {
+        use crate::presentation::itemviews::item_list_view::AutoFitGuard;
+        use crate::tests::mocks::ui_mock::MockListView;
+
+        let _guard = AutoFitGuard::set(false);
+        let mut first = create_test_state();
+        let mut second = create_test_state();
+        seed(&mut second, 5, 5);
+        let mock = MockListView::new();
+        let calls = mock.calls.clone();
+        second.ui.pane_manager.panes[0].tabs[0].list_view = Some(Box::new(mock));
+
+        assert!(ViewSettingsController::apply_auto_fit_columns(
+            &mut first, true
+        ));
+        assert!(ViewSettingsController::apply_auto_fit_columns(
+            &mut second,
+            true
+        ));
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "request_auto_fit"),
+            "2 窓目のタブへ合わせ直しが届く"
+        );
+    }
+
+    /// off へ戻す側も 2 窓目で保存幅の引き直しが走る（#2384）。
+    #[test]
+    fn turning_auto_fit_off_reaches_the_second_window_too() {
+        use crate::presentation::itemviews::item_list_view::AutoFitGuard;
+        use crate::tests::mocks::ui_mock::MockListView;
+
+        let _guard = AutoFitGuard::set(true);
+        let mut first = create_test_state();
+        let mut second = create_test_state();
+        seed(&mut second, 5, 5);
+        let mock = MockListView::new();
+        let calls = mock.calls.clone();
+        second.ui.pane_manager.panes[0].tabs[0].list_view = Some(Box::new(mock));
+        second.services.config_repository = Some(std::sync::Arc::new(
+            crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore::new(),
+        ));
+
+        assert!(ViewSettingsController::apply_auto_fit_columns(
+            &mut first, false
+        ));
+        assert!(ViewSettingsController::apply_auto_fit_columns(
+            &mut second,
+            false
+        ));
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.starts_with("apply_saved_column_widths(")),
+            "2 窓目のタブへ保存幅の引き直しが届く"
         );
     }
 
