@@ -17,7 +17,7 @@
 //!
 //! `%NAME%` は環境変数参照（#1537）。展開は**テンプレートのリテラル部分だけ**で、マクロで
 //! 差し込んだ値には掛けない——ファイル名に `%` を含むパスを壊さないため。`NAME` は `%` を
-//! 含まない非空・空白なしの文字列で、満たさない `%`（`100%`・`50% off`）はリテラルのまま通す。
+//! 含まない非空・空白と `$` なしの文字列で、満たさない `%`（`100%`・`50% off`）はリテラルのまま通す。
 //! 未定義の変数は `%NAME%` のまま出る。
 //!
 //! # 右クリックメニューへの露出（#1440）
@@ -208,10 +208,13 @@ pub fn parse_template(template: &str) -> Vec<Token> {
         if let Some(after_percent) = after.strip_prefix('%') {
             // 対の `%` までを NAME 候補にする。対が無い・空・空白入りなら環境変数とみなさず、
             // 先頭の `%` だけをリテラルにして次の `%` から走査し直す（`50% %PATH%` で PATH を拾う）。
+            // `$` 入りも環境変数とみなさない。`%$F%` の `$F` を NAME として飲み込まないため。
             let name = after_percent
                 .find('%')
                 .map(|end| &after_percent[..end])
-                .filter(|name| !name.is_empty() && !name.contains(char::is_whitespace));
+                .filter(|name| {
+                    !name.is_empty() && !name.contains(char::is_whitespace) && !name.contains('$')
+                });
             match name {
                 Some(name) => {
                     if !literal.is_empty() {
@@ -407,6 +410,15 @@ mod tests {
                 "括弧入りの名前も拾う",
                 "%ProgramFiles(x86)%",
                 vec![Token::Env("ProgramFiles(x86)".to_string())],
+            ),
+            (
+                "$ 入りは環境変数でなくマクロを生かす",
+                "%$F%",
+                vec![
+                    literal("%"),
+                    Token::Macro(CommandMacro::FullPath),
+                    literal("%"),
+                ],
             ),
             (
                 "$$ の後の環境変数は生きる",
