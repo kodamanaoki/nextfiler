@@ -1955,10 +1955,7 @@ mod tests {
 
         // 参照先パスが文言へ差し込まれることを見るので i18n を実際に読み込む
         // （未初期化だとメッセージキーがそのまま返り、差し込みを検証できない）。
-        static INIT_I18N: std::sync::Once = std::sync::Once::new();
-        INIT_I18N.call_once(|| {
-            let _ = crate::infrastructure::i18n::init(None);
-        });
+        crate::tests::i18n::init_i18n();
 
         let lnk = PathBuf::from("C:\\broken.lnk");
         with_modal_pump(&mut state, |s, w| {

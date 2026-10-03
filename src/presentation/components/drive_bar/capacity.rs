@@ -447,10 +447,7 @@ mod tests {
     fn tooltip_interpolates_both_drive_and_capacity() {
         // 差し込みを見るので i18n を実際に読み込む（未初期化だと message-id がそのまま返り、
         // 引数が落ちていても気付けない）。
-        static INIT_I18N: std::sync::Once = std::sync::Once::new();
-        INIT_I18N.call_once(|| {
-            let _ = crate::infrastructure::i18n::init(None);
-        });
+        crate::tests::i18n::init_i18n();
 
         // 実行環境の言語（en/ja）で語順・区切りが変わるため、文面ではなく**両引数が現れること**を
         // 見る。容量は整形済みの不透明な文字列として渡るのでセンチネルで足りる。

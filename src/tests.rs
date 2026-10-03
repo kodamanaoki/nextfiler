@@ -1,4 +1,5 @@
 pub mod abnormal_names;
+pub mod i18n;
 pub mod links;
 pub mod long_paths;
 pub mod mocks;

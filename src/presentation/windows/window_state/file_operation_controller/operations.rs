@@ -8602,7 +8602,7 @@ mod tests {
 
         // `fl!` は未初期化だとメッセージ ID をそのまま返し、`{$name}` が展開されない
         // （＝どの綴りが載ったかを検査できない）。既に初期化済みならエラーは無視でよい。
-        let _ = crate::infrastructure::i18n::init(None);
+        crate::tests::i18n::init_i18n();
 
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let sources = TransferSource::all_from(
@@ -8628,7 +8628,7 @@ mod tests {
         use crate::tests::mocks::MockFileSystem;
         use std::sync::Arc;
 
-        let _ = crate::infrastructure::i18n::init(None);
+        crate::tests::i18n::init_i18n();
 
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let dest = VirtualPath::from_string("D:\\dest\u{202E}pmet");
@@ -8702,7 +8702,7 @@ mod tests {
         use crate::tests::mocks::MockFileSystem;
         use std::sync::Arc;
 
-        let _ = crate::infrastructure::i18n::init(None);
+        crate::tests::i18n::init_i18n();
 
         let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let dest = VirtualPath::from_string("C:\\dest");

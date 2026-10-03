@@ -150,7 +150,7 @@ mod tests {
     /// 書庫名や `address_bar_path()` で、名前と同じく任意の綴りを含みうる。
     #[test]
     fn summarize_targets_opens_bidi_controls_in_the_destination() {
-        let _ = crate::infrastructure::i18n::init(None);
+        crate::tests::i18n::init_i18n();
         let dest = "D:\\back\u{202E}pud";
         let names = vec!["report.txt".to_string()];
         let result = summarize_targets(&names, Some(dest));
@@ -168,7 +168,7 @@ mod tests {
     /// 名前も宛先も**両方**開くこと。片方だけ通す実装で緑にならないよう、同時に含める。
     #[test]
     fn summarize_targets_opens_bidi_controls_on_both_sides() {
-        let _ = crate::infrastructure::i18n::init(None);
+        crate::tests::i18n::init_i18n();
         let first = "photo\u{202E}exe.png";
         let dest = "D:\\back\u{202E}pud";
         let names = vec![first.to_string(), "b.txt".to_string()];

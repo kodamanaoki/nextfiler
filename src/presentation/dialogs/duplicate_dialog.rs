@@ -640,16 +640,6 @@ impl DuplicateDialog {
 mod tests {
     use super::*;
     use crate::application::duplicate_finder::{DuplicateCandidate, DuplicateGroup};
-    use std::sync::Once;
-
-    /// `fl!` は未初期化だとキー文字列をそのまま返すため、文言を比べるテストは初期化してから
-    /// 走らせる（#1186 で踏んだ罠——ID 同士の比較は常に一致して緑になる）。
-    fn init_i18n() {
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| {
-            let _ = crate::infrastructure::i18n::init(None);
-        });
-    }
 
     fn candidate(dir: &str, name: &str) -> DuplicateCandidate {
         DuplicateCandidate {
@@ -729,7 +719,7 @@ mod tests {
     /// 一覧の 4 列と削除対象のパスは同じ行から出る（画面と操作対象がずれない）。
     #[test]
     fn columns_and_delete_target_come_from_the_same_row() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let rows = duplicate_rows(&scan());
         let cols = rows[1].columns();
         assert_eq!(cols[0], "1");
@@ -757,7 +747,7 @@ mod tests {
     /// サマリには組数・件数と、1 件ずつ残したときに空く量が出る。
     #[test]
     fn summary_reports_groups_files_and_reclaimable_size() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let text = summary_text(&scan());
         // 2 組 5 ファイル。1 件ずつ残すと 100 × 1 + 100 × 2 = 300 バイト空く。
         assert!(text.contains('2'), "組数が出ていない: {text}");
@@ -772,7 +762,7 @@ mod tests {
     /// 受け取られる。
     #[test]
     fn summary_never_hides_unreadable_or_skipped() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let scan = DuplicateScan {
             unreadable_files: 3,
             unreadable_dirs: 2,
@@ -788,7 +778,7 @@ mod tests {
     /// 選択状況には件数だけでなく**空く量**を出す（この機能を使う動機に答えるため）。
     #[test]
     fn selection_text_reports_count_and_size() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let rows = duplicate_rows(&scan());
         let selected: Vec<&DuplicateRow> = vec![&rows[1], &rows[3]];
         let text = selection_text(&selected);

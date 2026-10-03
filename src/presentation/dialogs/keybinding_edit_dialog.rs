@@ -945,10 +945,7 @@ mod tests {
     /// キーを付け替える画面に古いキーが並び、絞り込みもその表記に当たる（セルフレビュー high）。
     #[test]
     fn target_labels_carry_no_menu_accelerator() {
-        static INIT_I18N: std::sync::Once = std::sync::Once::new();
-        INIT_I18N.call_once(|| {
-            let _ = crate::infrastructure::i18n::init(None);
-        });
+        crate::tests::i18n::init_i18n();
         for c in command_registry::COMMANDS {
             let label = target_label(&Target::Builtin(c.id));
             assert!(!label.is_empty(), "{} の表示名が空", c.name);

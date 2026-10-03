@@ -438,10 +438,7 @@ mod tests {
     /// 消すと「保存したのに設定を開き直したら無くなった」に見える（実体は残っている）。
     #[test]
     fn the_list_shows_every_entry_including_incomplete_ones() {
-        static INIT_I18N: std::sync::Once = std::sync::Once::new();
-        INIT_I18N.call_once(|| {
-            let _ = crate::infrastructure::i18n::init(None);
-        });
+        crate::tests::i18n::init_i18n();
 
         assert_eq!(
             list_label(&entry(Some("差分"), Some("diff.exe"))),
