@@ -128,8 +128,16 @@ impl KeyboardHandler {
             // 正規化の**後**に判定するのが肝。1 文字の入力はドライブレター補完（`n` → `N:\`）を
             // 先に受け、語形から外れて起動対象にならない＝パス優先が構造として守られる。
             //
+            //
+            // 文字を変えない Enter（#2420）は対象外。いまの場所の表示名（SharePoint サイトの
+            // `hr` など）が語形に合い、同名のエイリアスがあると、再読込のつもりがコマンド起動になる。
+            //
             // [`open_goto`]: Self::open_goto
-            let alias = if state.ui.ui_components.omnibar_mode == OmnibarMode::Edit {
+            let alias = if state.ui.ui_components.omnibar_mode == OmnibarMode::Edit
+                && !Self::is_unchanged_address_text(
+                    &raw_path,
+                    state.ui.ui_components.address_text_origin.as_ref(),
+                ) {
                 use crate::presentation::command_registry::user_entries;
                 use crate::presentation::windows::window_state::UserCommandController;
                 user_entries::address_input_command(&alias_candidate, || {
@@ -293,7 +301,13 @@ impl KeyboardHandler {
             }
 
             let active_idx = state.ui.pane_manager.active_pane_index();
-            let virtual_path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
+            // 未変更の Enter は、COMBOBOX へ書いた表示名ではなく控えた場所で解決する（#2420）。
+            // GD/Box の表示パス変換（下）は手で打った表示パスのために残る。
+            let virtual_path = Self::address_input_target(
+                &raw_path,
+                state.ui.ui_components.address_text_origin.as_ref(),
+                &path_str,
+            );
 
             // ID ベースのクラウド（Google Drive / Box）を実 VirtualPath（gdrive://... 等）で
             // 直接開いた場合、未ログインならログイン確認ダイアログを表示する。旧・サービス別
@@ -325,6 +339,8 @@ impl KeyboardHandler {
             // 解決できる必要がある。旧・GD/Box の near-identical 2 ブロックを、統合スキーム
             // レジストリの id_based 記述子を回す単一ループ + try_resolve_id_cloud_display へ集約
             // する（#780）。ログイン確認・無効パスエラーは Handled として即 return する。
+            // 未変更 Enter は上の `address_input_target`（#2420）が控えで先に解決するため、ここへ来る
+            // のは手で打った表示パス。
             let virtual_path = if matches!(virtual_path, VirtualPath::Physical(_)) {
                 let mut converted = None;
                 for d in crate::application::navigator::scheme_descriptors()
@@ -602,6 +618,32 @@ impl KeyboardHandler {
             return format!("{}{}", prefix, trim_url_body_trailing_slashes(prefix, body));
         }
         Self::normalize_drive_letter_input(raw.trim_end_matches('/'))
+    }
+
+    /// アドレス欄の確定で解決する場所を決める（#2420）。
+    ///
+    /// 生の文字が `refresh_address_drive_bar` の書いた文字（`origin.0`）と完全一致なら、控えた場所
+    /// （`origin.1`）を返す。Shell の「デスクトップ」やセクションのローカライズ名は
+    /// `from_string` で戻らず、相対物理パスになって「パスが見つかりません」になるため。
+    /// 1 文字でも違えば手で打った入力なので、従来どおり `from_string(path_str)` で解釈する。
+    fn address_input_target(
+        raw: &str,
+        origin: Option<&(String, crate::domain::virtual_path::VirtualPath)>,
+        path_str: &str,
+    ) -> crate::domain::virtual_path::VirtualPath {
+        match origin {
+            Some((_, target)) if Self::is_unchanged_address_text(raw, origin) => target.clone(),
+            _ => crate::domain::virtual_path::VirtualPath::from_string(path_str),
+        }
+    }
+
+    /// アドレス欄の生の文字が、`refresh_address_drive_bar` の書いたまま（未変更）か（#2420）。
+    /// 場所の解決（[`Self::address_input_target`]）とエイリアス判定の除外が同じ定義を引く。
+    fn is_unchanged_address_text(
+        raw: &str,
+        origin: Option<&(String, crate::domain::virtual_path::VirtualPath)>,
+    ) -> bool {
+        origin.is_some_and(|(text, _)| text == raw)
     }
 
     /// アドレスバーで確定した生入力を、**エイリアス判定に渡す値**と**場所として解決する値**へ
@@ -1447,6 +1489,7 @@ fn resolve_cloud_display_path(
 mod tests {
     use super::KeyboardHandler;
     use super::{TabCycle, TabStop};
+    use crate::domain::virtual_path::VirtualPath;
 
     /// `Tab` / `Shift+Tab` の全遷移（#827 / #1532）。
     ///
@@ -2318,5 +2361,62 @@ mod tests {
                 .is_none(),
             "保持は解除される"
         );
+    }
+
+    /// 文字を変えない Enter は、控えた場所（#2420）へ戻ること。表示名「デスクトップ」を
+    /// `from_string` へ通すと相対物理パスになり「パスが見つかりません」になる。
+    /// `address_input_target` の判定が `from_string` 直通へ戻ると落ちる。`handle_return_key` 側の
+    /// 配線（呼び出し・`raw_path` と `path_str` の渡し分け）は `GetFocus` に依存するため
+    /// ここでは検査しておらず、実機検証が見る。
+    #[test]
+    fn address_input_target_uses_origin_when_text_is_unchanged() {
+        let shell = VirtualPath::from_string("shell:Desktop");
+        let origin = ("デスクトップ".to_string(), shell.clone());
+
+        let got =
+            KeyboardHandler::address_input_target("デスクトップ", Some(&origin), "デスクトップ");
+
+        assert_eq!(got, shell);
+    }
+
+    /// 1 文字でも編集されたら手入力として `from_string` で解釈すること（控えに引きずられない）。
+    /// origin が無い場合も同じ。控えを無条件に使うと、打ち直した `C:\Windows` へ移動できなくなる。
+    #[test]
+    fn address_input_target_parses_edited_text() {
+        let origin = (
+            "デスクトップ".to_string(),
+            VirtualPath::from_string("shell:Desktop"),
+        );
+
+        for raw in ["デスクトップ2", r"C:\Windows"] {
+            assert_eq!(
+                KeyboardHandler::address_input_target(raw, Some(&origin), raw),
+                VirtualPath::from_string(raw),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            KeyboardHandler::address_input_target(r"C:\Windows", None, r"C:\Windows"),
+            VirtualPath::from_string(r"C:\Windows")
+        );
+    }
+
+    /// 未変更の判定（エイリアス判定の除外にも使う）は控えとの完全一致だけで、控えが無ければ偽。
+    /// 未変更の Enter をエイリアス起動から外す条件が緩む（前方一致・空白無視）・反転すると落ちる。
+    #[test]
+    fn unchanged_address_text_is_an_exact_match_with_the_origin() {
+        let origin = ("hr".to_string(), VirtualPath::from_string("shell:Desktop"));
+
+        assert!(KeyboardHandler::is_unchanged_address_text(
+            "hr",
+            Some(&origin)
+        ));
+        for raw in ["hr2", "h", " hr", "HR"] {
+            assert!(
+                !KeyboardHandler::is_unchanged_address_text(raw, Some(&origin)),
+                "{raw:?}"
+            );
+        }
+        assert!(!KeyboardHandler::is_unchanged_address_text("hr", None));
     }
 }

@@ -346,6 +346,9 @@ impl StatusUiController {
             let path = pane.get_current_path();
 
             ab.set_path(&display_name);
+            // 書いた文字と場所を対で控える（#2420）。表示名は from_string で戻らないため、
+            // 文字を変えない Enter はこの控えで場所へ戻す。
+            let origin = (display_name.clone(), path.clone());
 
             // Synch drive bar
             // canonical URL ではなくネイティブパス（C:\...）を渡す。
@@ -356,6 +359,7 @@ impl StatusUiController {
             {
                 db.select_drive_from_path(&path.address_bar_path());
             }
+            state.ui.ui_components.address_text_origin = Some(origin);
         }
     }
 
@@ -1532,6 +1536,31 @@ mod tests {
         StatusUiController::refresh_address_drive_bar(&mut state, true);
 
         assert_eq!(address_bar.path(), "デスクトップ");
+    }
+
+    /// COMBOBOX へ書いた文字と、それが指す場所が対で控えられること（#2420）。
+    /// Shell の表示名・セクションのローカライズ名は `from_string` で元の場所へ戻らないため、
+    /// 控えが無い（または書いた文字と食い違う）と、未変更の Enter が「パスが見つかりません」になる。
+    /// 控えの記録が外れると `address_text_origin` が `None` のままになり落ちる。
+    #[test]
+    fn refresh_address_drive_bar_records_the_origin_of_the_text() {
+        let (mut state, address_bar, _drive_bar) = state_with_address_and_drive_bar(
+            vec!["C:\\"],
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
+        );
+
+        let shell = VirtualPath::from_string("shell:Desktop");
+        let pinned = VirtualPath::from_physical(PathBuf::from("pinned://"));
+        for current in [shell, pinned] {
+            navigate_to(&mut state, current.clone());
+            StatusUiController::refresh_address_drive_bar(&mut state, true);
+
+            assert_eq!(
+                state.ui.ui_components.address_text_origin,
+                Some((address_bar.path(), current.clone())),
+                "{current:?}"
+            );
+        }
     }
 
     /// フィルターモード中は `force` に関わらず全体が抑止され、DriveBar 同期も走らないこと。

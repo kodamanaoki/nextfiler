@@ -62,6 +62,8 @@ Omnibar 化で後から追加されたメソッドには**トレイト側に既�
 | `set_caret_to_end()` | 選択を解いてキャレットを末尾へ置く。EDIT 子へ `EM_SETSEL(len, len)` を送る。即時フィルターのプリセット（#1356）がトークンを足した後に呼び、`activate` の全選択のまま次の 1 打で足した分ごと消えないようにする |
 | `delete_word_backwards()` | 直前のパスセグメントを削除する（Ctrl+Backspace、§4） |
 
+**表示した文字と遷移先の対（#2420）。** `refresh_address_drive_bar` が書く文字は `VirtualPath::from_string` で元の場所へ戻るとは限りません（Shell の「デスクトップ」、セクションのローカライズ名、`OneDrive` / `SharePoint` など）。そのため、書いた文字とそれが指す場所を `UIComponents::address_text_origin` に対で控えます。`Edit` の Enter は、生の文字が控えの文字と完全に一致すれば控えた場所へ移動します（`KeyboardHandler::address_input_target`）。1 文字でも違えば手入力として従来どおり `from_string` で解釈します。未変更の Enter はエイリアスの打鍵即実行（§10）の対象からも外します（表示名が同名のエイリアスに当たって、再読込のつもりがコマンド起動にならないように）。履歴項目が表示と遷移先を分けて持つ `add_history_display`（§3.2）と同じ考え方です。表示名を**別の場所から**打って移動する名前解決（Explorer の「デスクトップ」入力）は持ちません。
+
 ### 3.2 ドロップダウン項目
 
 | メソッド | 説明 |

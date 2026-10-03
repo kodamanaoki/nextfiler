@@ -15,6 +15,13 @@ pub struct UIComponents {
     /// （具象型のままだと HWND を必要とする本物しか置けず、`refresh_address_drive_bar` の
     /// アドレスバー／ドライブバー同期を回帰テストで固定できない #983）。
     pub address_bar: Option<Box<dyn AddressBarOperation>>,
+    /// `refresh_address_drive_bar` が COMBOBOX へ書いた文字と、それが指す場所（#2420）。
+    ///
+    /// 表示名（Shell の「デスクトップ」・セクションのローカライズ名・OneDrive 等）は
+    /// `VirtualPath::from_string` では元の場所へ戻らないので、文字を変えない Enter はこちらで
+    /// 場所へ戻す。他の `set_path`（照合語・履歴 nav・空）が書いた文字は、控えと食い違えば
+    /// `from_string` へ落ち、一致する場合（履歴 nav の `C:\foo` など）は同じ場所を指す。
+    pub address_text_origin: Option<(String, crate::domain::virtual_path::VirtualPath)>,
     /// パンくずバー（#676）。`address_bar` と同じ矩形に重なり、
     /// [`OmnibarMode::Breadcrumb`] のときだけ可視になる（編集時は COMBOBOX と入れ替わる）。
     pub breadcrumb_bar: Option<BreadcrumbBar>,
