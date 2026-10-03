@@ -674,7 +674,12 @@ pub enum AppError {
     ///   戻ってから再度「元に戻す」で消せる。
     ///
     /// どちらも空文字列なら無い（両方空では作らない）。値は名前を [`summarize_names`] で
-    /// 畳んだ文字列。操作は続行できるので `Recoverable`。
+    /// 畳んだ文字列。
+    ///
+    /// 操作は続行できるが**モーダル**（`Blocking`）。どのリンクを残したかと、`held` の次の一手
+    /// （接続が戻ってから再度「元に戻す」）を読ませる通知で、トーストには入りきらない——実機で
+    /// 測ると（2026-10-03）「元に戻すで、次のリンクは別の項目に置き換わっていたた…」で切れ、
+    /// 名前が読めなかった（#1706 / #1868 と同じ理由）。
     #[error("Some links were not removed by undo{}{}", link_undo_part("replaced by another item", .replaced), link_undo_part("could not be checked", .held))]
     LinkUndoIncomplete { replaced: String, held: String },
 
@@ -1113,7 +1118,6 @@ impl AppError {
             | AppError::LinkPrivilegeRequired
             | AppError::HardLinkAcrossVolumes
             | AppError::LinkReplacesSource(_)
-            | AppError::LinkUndoIncomplete { .. }
             | AppError::SplitTooManyParts(_)
             | AppError::SplitPartsMissing(_)
             // 無効化済み FS への操作は、利用者が自分で切断・削除した結果なので確認を求めない
@@ -1396,8 +1400,9 @@ mod tests {
     }
 
     /// `LinkUndoIncomplete` が残した種類で文言を選び、両言語の文言がその引数をすべて参照して
-    /// いること（#2369）。キーの取り違え・引数名の誤記で落ちる。重大度は操作を続けられる
-    /// `Recoverable`。
+    /// いること（#2369）。キーの取り違え・引数名の誤記で落ちる。重大度は**モーダル**——残した
+    /// リンクの名前と次の一手がトーストでは切れて読めない（実機で測った。バリアントの doc）。
+    /// トーストへ戻す退行で落ちる。
     #[test]
     fn link_undo_incomplete_picks_a_key_and_both_locales_use_its_args() {
         let sources = [
@@ -1415,7 +1420,7 @@ mod tests {
                 held: held.into(),
             };
             assert_eq!(err.message_key(), key);
-            assert_eq!(err.severity(), ErrorSeverity::Recoverable);
+            assert_eq!(err.severity(), ErrorSeverity::Blocking);
             assert_eq!(
                 err.message_args().len(),
                 usize::from(!replaced.is_empty()) + usize::from(!held.is_empty())
