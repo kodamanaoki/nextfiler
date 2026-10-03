@@ -15,6 +15,18 @@ pub const BUTTON_HEIGHT: i32 = 30;
 pub const BUTTON_GAP: i32 = 12;
 pub const MARGIN_RIGHT: i32 = 12;
 
+/// 左上 `origin`・大きさ `width`×`height` の窓を、`work` の内側へ収まるよう寄せた左上（#1537）。
+///
+/// 収まっているなら動かさない。`work` より大きい窓は**左上を揃える**——下端や右端を揃えると
+/// タイトルバーが画面外に出て、掴んで動かすこともできなくなるため。
+fn fit_into_work_area(origin: (i32, i32), width: i32, height: i32, work: &RECT) -> (i32, i32) {
+    let (x, y) = origin;
+    (
+        x.min(work.right - width).max(work.left),
+        y.min(work.bottom - height).max(work.top),
+    )
+}
+
 pub fn scale_to_dpi(v: i32, dpi: u32) -> i32 {
     v * dpi as i32 / 96
 }
@@ -38,19 +50,47 @@ pub struct WindowCreateParams<'a> {
 }
 
 impl DialogHelper {
-    /// 親ウィンドウの中央に配置するための座標を計算する
+    /// 親ウィンドウの中央に配置するための座標を計算する。
+    ///
+    /// 中央に置いた結果が**親のモニターの作業領域からはみ出すなら内側へ寄せる**（#1537）。
+    /// 親より背の高いダイアログ（設定ダイアログから開くユーザーコマンドの編集ダイアログ等）を
+    /// そのまま中央に置くと上端が画面外へ出て、タイトルバーを掴めなくなる。
     pub fn center_in_parent(parent: HWND, width: i32, height: i32) -> (i32, i32) {
         let mut rect = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(parent, &mut rect);
-        }
+        let has_parent_rect = unsafe { GetWindowRect(parent, &mut rect) }.is_ok();
         let p_width = rect.right - rect.left;
         let p_height = rect.bottom - rect.top;
 
-        (
+        let centered = (
             rect.left + (p_width - width) / 2,
             rect.top + (p_height - height) / 2,
-        )
+        );
+        // 親が無い（矩形が取れない）ときは従来どおり。どのモニターへ寄せるかの手掛かりが無い。
+        if !has_parent_rect {
+            return centered;
+        }
+        match Self::work_area_of(parent) {
+            Some(work) => fit_into_work_area(centered, width, height, &work),
+            None => centered,
+        }
+    }
+
+    /// `window` のあるモニターの作業領域（スクリーン座標）。
+    fn work_area_of(window: HWND) -> Option<RECT> {
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+
+        unsafe {
+            let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            GetMonitorInfoW(monitor, &mut info)
+                .as_bool()
+                .then_some(info.rcWork)
+        }
     }
 
     /// ウィンドウのスタイルと拡張スタイルに基づいて、クライアント領域を確保するためのウィンドウサイズを計算する。
@@ -544,6 +584,70 @@ mod tests {
         GetWindowLongPtrW, WS_CLIPCHILDREN, WS_POPUP, WS_TABSTOP,
     };
     use windows::core::w;
+
+    /// 中央配置の結果を作業領域へ収める（#1537）。実機では主モニター 150% で、設定ダイアログの
+    /// 中央に置いたユーザーコマンド編集ダイアログの上端が y=-30 になり、タイトルバーが画面外へ
+    /// 出ていた。
+    #[test]
+    fn a_dialog_is_pulled_back_inside_the_work_area() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2088,
+        };
+        // (説明, 中央配置の左上, 幅, 高さ, 期待する左上)
+        let cases = [
+            ("収まっていれば動かさない", (100, 200), 800, 600, (100, 200)),
+            ("上へはみ出せば上端へ", (342, -30), 922, 1190, (342, 0)),
+            (
+                "下へはみ出せば上へずらす",
+                (100, 1800),
+                800,
+                600,
+                (100, 1488),
+            ),
+            (
+                "右へはみ出せば左へずらす",
+                (3500, 100),
+                800,
+                600,
+                (3040, 100),
+            ),
+            ("左へはみ出せば左端へ", (-50, 100), 800, 600, (0, 100)),
+            // 作業領域より大きい窓はタイトルバー（左上）を見える側に揃える。
+            (
+                "領域より大きければ左上を揃える",
+                (-10, -10),
+                4000,
+                2200,
+                (0, 0),
+            ),
+        ];
+        for (desc, origin, width, height, expected) in cases {
+            assert_eq!(
+                fit_into_work_area(origin, width, height, &work),
+                expected,
+                "{desc}"
+            );
+        }
+
+        // 原点にない作業領域（副モニター・上にタスクバー）でもその内側へ寄せる。
+        let secondary = RECT {
+            left: 3840,
+            top: 509,
+            right: 5760,
+            bottom: 1541,
+        };
+        assert_eq!(
+            fit_into_work_area((3700, 400), 615, 793, &secondary),
+            (3840, 509)
+        );
+        assert_eq!(
+            fit_into_work_area((5500, 1000), 615, 793, &secondary),
+            (5145, 748)
+        );
+    }
 
     /// 検証用のダイアログ相当。実物と同じく登録クラスではないただの窓で、
     /// `IsDialogMessageW` が見るのはクラスではなく子のスタイルなので、これで足りる。
