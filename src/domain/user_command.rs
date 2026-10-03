@@ -185,6 +185,53 @@ pub enum Token {
     Env(String),
 }
 
+/// `%` の直後の文字列から環境変数名を切り出す（`%NAME%` の `NAME`）。
+///
+/// 対の `%` までを NAME 候補にする。対が無い・空・空白入りなら環境変数とみなさない
+/// （呼び出し側は先頭の `%` だけをリテラルにして次の `%` から走査し直す。`50% %PATH%` で
+/// PATH を拾うため）。`$` 入りも環境変数とみなさない。`%$F%` の `$F` を NAME として
+/// 飲み込まないため。
+fn env_name(after_percent: &str) -> Option<&str> {
+    after_percent
+        .find('%')
+        .map(|end| &after_percent[..end])
+        .filter(|name| {
+            !name.is_empty() && !name.contains(char::is_whitespace) && !name.contains('$')
+        })
+}
+
+/// `%NAME%` だけを切り出す（`$` は解釈しない）。実行ファイルの欄のように、マクロを持たない
+/// 文字列へ環境変数展開を掛けるために使う。切り出し規則は [`parse_template`] と同じ。
+pub fn parse_env_only(text: &str) -> Vec<Token> {
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut literal = String::new();
+    let mut rest = text;
+
+    while let Some(at) = rest.find('%') {
+        literal.push_str(&rest[..at]);
+        let after_percent = &rest[at + 1..];
+        match env_name(after_percent) {
+            Some(name) => {
+                if !literal.is_empty() {
+                    tokens.push(Token::Literal(std::mem::take(&mut literal)));
+                }
+                tokens.push(Token::Env(name.to_string()));
+                rest = &after_percent[name.len() + 1..];
+            }
+            None => {
+                literal.push('%');
+                rest = after_percent;
+            }
+        }
+    }
+
+    literal.push_str(rest);
+    if !literal.is_empty() {
+        tokens.push(Token::Literal(literal));
+    }
+    tokens
+}
+
 /// 引数テンプレートをトークン列へ分解する。
 ///
 /// `%NAME%` は環境変数参照（[`Token::Env`]）として切り出す。
@@ -206,15 +253,7 @@ pub fn parse_template(template: &str) -> Vec<Token> {
         let after = &rest[at..];
 
         if let Some(after_percent) = after.strip_prefix('%') {
-            // 対の `%` までを NAME 候補にする。対が無い・空・空白入りなら環境変数とみなさず、
-            // 先頭の `%` だけをリテラルにして次の `%` から走査し直す（`50% %PATH%` で PATH を拾う）。
-            // `$` 入りも環境変数とみなさない。`%$F%` の `$F` を NAME として飲み込まないため。
-            let name = after_percent
-                .find('%')
-                .map(|end| &after_percent[..end])
-                .filter(|name| {
-                    !name.is_empty() && !name.contains(char::is_whitespace) && !name.contains('$')
-                });
+            let name = env_name(after_percent);
             match name {
                 Some(name) => {
                     if !literal.is_empty() {

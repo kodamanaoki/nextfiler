@@ -873,6 +873,7 @@ impl UserCommandController {
             focused_name: node.as_deref().and_then(Self::node_name),
             marked: node.into_iter().collect(),
             other_pane: Self::other_pane_dir(state, pane_index),
+            ..Default::default()
         }
     }
 
@@ -982,6 +983,7 @@ impl UserCommandController {
             focused_name: None,
             // 逆ペインは 2 ペイン表示のときだけ。こちらもローカルの実体フォルダーに限る。
             other_pane: Self::other_pane_dir(state, pane_index),
+            ..Default::default()
         }
     }
 
