@@ -220,6 +220,12 @@ dispatch_commands! {
         FolderSizeController::start(state, active_idx);
     }
 
+    // ディスク使用量の計算（#1481）。走査は同じで、占有（ハードリンクは 1 回）も求める。
+    menu::IDM_TOOLS_FOLDER_SIZE_ON_DISK => {
+        use crate::presentation::windows::window_state::FolderSizeController;
+        FolderSizeController::start_on_disk(state, active_idx);
+    }
+
     // ファイルタイプサマリー（#1467）。列挙済みの項目を畳むだけなのでジョブは要らないが、
     // **開くのは投函してから**（#1957）。この腕は `&mut WindowState` を握っている最中で、
     // ダイアログのモーダルループはその借用と重なる。集計はここで済ませて値だけ載せる

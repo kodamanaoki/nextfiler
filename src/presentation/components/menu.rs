@@ -764,6 +764,12 @@ define_menu_ids! {
     /// 対象。既定キーは持たない（メニューとコマンドパレットから起動）。
     IDM_TOOLS_FOLDER_SIZE;
 
+    /// ディスク使用量の計算（#1481）。論理合計に加えディスク占有（NTFS 圧縮・スパース・WOF・
+    /// クラウドのオンライン専用を反映、ハードリンクは 1 回）を求める。ファイルごとにハンドルを
+    /// 開くので [`IDM_TOOLS_FOLDER_SIZE`] より重い。ローカルのみ。既定キーは持たない
+    /// （メニューとコマンドパレットから起動）。
+    IDM_TOOLS_FOLDER_SIZE_ON_DISK;
+
     /// ファイルタイプサマリー（#1467）。今の一覧（チェックがあればその項目）の拡張子別の件数・
     /// サイズを集計して読むだけのダイアログに出す。**既に列挙済みの項目を畳むだけ**なので
     /// I/O は無く、FS の別も問わない。フォルダーは 1 行にまとめ、配下は数えない
@@ -1361,6 +1367,8 @@ const MENUBAR: &[MenuSection] = &[
         items: &[
             MenuNode::Item(IDM_TOOLS_FIND_EMPTY_FOLDERS),
             MenuNode::Item(IDM_TOOLS_FOLDER_SIZE),
+            // ディスク使用量（#1481）。論理サイズの計算の隣に置く——同じ走査で占有も求める版。
+            MenuNode::Item(IDM_TOOLS_FOLDER_SIZE_ON_DISK),
             // ファイルタイプサマリー（#1467）。フォルダーサイズの隣に置く——どちらも
             // 「今いる場所の量」に答えるもので、配下まで数えるかどうかだけが違う。
             MenuNode::Item(IDM_TOOLS_FILE_TYPE_SUMMARY),

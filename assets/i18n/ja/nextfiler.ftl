@@ -291,6 +291,8 @@ menu-view-refresh-context = 最新の情報に更新(&E)
 menu-tools = ツール(&T)
 menu-find-empty-folders = 空フォルダーを検索(&E)
 menu-folder-size = フォルダーサイズを計算(&Z)
+# ディスク使用量（#1481）。ツールメニューで空いている O を使う（U はユーザーコマンド）。
+menu-folder-size-on-disk = ディスク使用量を計算(&O)
 # ファイルタイプサマリー（#1467）。ツールメニューで空いているニーモニックは Y。
 menu-file-type-summary = ファイルタイプサマリー(&Y)...
 menu-export-list = ファイル一覧をエクスポート(&L)...
@@ -339,6 +341,10 @@ status-folder-size-computing = フォルダーサイズ 計算中... {$size}
 status-folder-size-masked = フォルダーサイズ {$size}（マスク {$mask}）
 status-folder-size-masked-partial = フォルダーサイズ {$size}（マスク {$mask}・一部読み取れず）
 status-folder-size-masked-computing = フォルダーサイズ 計算中... {$size}（マスク {$mask}）
+# ディスク使用量の計算（#1481）。上の各文言の {$size} を、論理サイズと占有サイズの組へ差し替える。
+# ハードリンクの重複を除いたときは dedup 版を使う。
+folder-size-with-allocated = {$size}（ディスク上 {$allocated}）
+folder-size-with-allocated-dedup = {$size}（ディスク上 {$allocated}・ハードリンク重複 {$links} 件を除く）
 # ステータスバーとドライブバー（ドロップダウン項目 / ツールチップ）で共有（#680, #881）。
 status-disk = 空き {$free} / 全体 {$total}
 # ドライブバーのツールチップ（#881）。$capacity は整形済みの status-disk 文字列。
@@ -640,6 +646,7 @@ cmd-folder-sync = フォルダーの同期
 cmd-find-empty-folders = 空フォルダーを検索
 cmd-search-saved-filter = 保存したフィルターで検索
 cmd-folder-size = フォルダーサイズを計算（配下を合計）
+cmd-folder-size-on-disk = ディスク使用量を計算（占有サイズ・ハードリンクは 1 回）
 cmd-file-type-summary = ファイルタイプサマリー（拡張子別の件数・サイズ）
 cmd-export-list = ファイル一覧をエクスポート（CSV / TSV）
 cmd-file-verify = ファイルの検証（ハッシュ計算・照合・デジタル署名）

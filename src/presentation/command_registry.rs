@@ -1734,6 +1734,21 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_target,
         checked: None,
     },
+    // ディスク使用量の計算（#1481）。占有サイズはローカルのファイルをハンドルで開かないと
+    // 取れない（クラウド／アーカイブ／疑似 FS には対応する実体が無い）ので `needs_local_dest`。
+    Command {
+        id: menu::IDM_TOOLS_FOLDER_SIZE_ON_DISK,
+        name: "folder-size-on-disk",
+        name_key: "cmd-folder-size-on-disk",
+        menu_key: Some("menu-folder-size-on-disk"),
+        glyph: None,
+        aliases: &["disk-usage"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_local_dest,
+        checked: None,
+    },
     // ファイルタイプサマリー（#1467）。**選択が無くても今の一覧を数える**ので `always`
     // （選択があればそちらを既定の対象にするだけで、選択は必須ではない）。列挙済みの項目を
     // 畳むだけなので FS の別でも絞らない。
@@ -5111,6 +5126,27 @@ mod tests {
             ..full()
         };
         assert!(!enabled(menu::IDM_FILE_CREATE_SHORTCUT, &no_target));
+    }
+
+    /// ディスク使用量の計算（#1481）は、対象があり、かつカレントがローカルのときだけ有効。
+    /// 占有サイズはローカルのファイルをハンドルで開かないと取れない。通常のフォルダーサイズ計算
+    /// （`needs_target` のみ）は FS の別で絞らないので、対照として並べて確かめる。
+    #[test]
+    fn folder_size_on_disk_needs_a_target_and_a_local_destination() {
+        assert!(enabled(menu::IDM_TOOLS_FOLDER_SIZE_ON_DISK, &full()));
+
+        let cloud = CommandContext {
+            local_dest: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_TOOLS_FOLDER_SIZE_ON_DISK, &cloud));
+        assert!(enabled(menu::IDM_TOOLS_FOLDER_SIZE, &cloud));
+
+        let no_target = CommandContext {
+            has_target: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_TOOLS_FOLDER_SIZE_ON_DISK, &no_target));
     }
 
     /// リンク作成（#1342）は**対象があれば有効**で、カレントがローカルかは見ない。

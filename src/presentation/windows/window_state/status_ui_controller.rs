@@ -51,6 +51,8 @@ enum StatusSegment {
         computing: bool,
         partial: bool,
         mask: Option<String>,
+        /// ディスク占有（#1481）も求めた計算のときだけ `Some((占有の合計, 重複除外したハードリンク数))`。
+        allocated: Option<(u64, usize)>,
     },
     Disk {
         free: u64,
@@ -78,7 +80,7 @@ fn build_status_segments(
     filtered: bool,
     total: usize,
     sel: SelectionSummary,
-    folder_size: Option<(u64, bool, bool, Option<String>)>,
+    folder_size: Option<FolderSizeSegment>,
     disk: Option<(u64, u64)>,
     auto_update_paused: bool,
     held: Option<(&str, bool)>,
@@ -107,12 +109,13 @@ fn build_status_segments(
     }
     // フォルダーサイズ（#39）は選択セグメントの隣に置く。選択の「合計サイズ」がファイルぶん
     // しか数えていないのに対し、こちらは配下まで数えた値なので、並べて見えるほうが違いが分かる。
-    if let Some((size, computing, partial, mask)) = folder_size {
+    if let Some((size, computing, partial, mask, allocated)) = folder_size {
         segments.push(StatusSegment::FolderSize {
             size,
             computing,
             partial,
             mask,
+            allocated,
         });
     }
     if let Some((free, total)) = disk {
@@ -127,6 +130,9 @@ fn build_status_segments(
     segments
 }
 
+/// [`StatusSegment::FolderSize`] の材料（サイズ・計算中か・但し書きか・マスク・占有）。
+type FolderSizeSegment = (u64, bool, bool, Option<String>, Option<(u64, usize)>);
+
 /// フォルダーサイズ（#39）のセグメントに出す値を決める。出さないなら `None`。
 ///
 /// **投入元のペインとタブを見ているときだけ出す。** Part 0 の他のセグメント（件数・選択・
@@ -138,7 +144,7 @@ fn build_status_segments(
 /// そのタブのサイズ列に残っており、合計だけ消えると辻褄が合わない。タブ切替は
 /// `active_tab_index` を変えて `refresh_pane`（`NavKind::Replace`）するだけなので、
 /// ナビゲーション側の破棄（`moves_elsewhere`）には掛からない。
-fn folder_size_segment(state: &WindowState) -> Option<(u64, bool, bool, Option<String>)> {
+fn folder_size_segment(state: &WindowState) -> Option<FolderSizeSegment> {
     let f = state.ui.folder_size.as_ref()?;
     if f.pane_index != state.ui.pane_manager.active_pane_index() {
         return None;
@@ -147,11 +153,22 @@ fn folder_size_segment(state: &WindowState) -> Option<(u64, bool, bool, Option<S
     if pane.active_tab().view_id != f.view_id {
         return None;
     }
+    // 占有を求めた計算では、占有を取れず論理サイズで代用した分も但し書きの理由になる（#1481）。
+    // 通常の計算は従来どおり `is_partial` だけ。
+    let partial = if f.on_disk {
+        f.totals.is_partial() || f.totals.alloc_unknown > 0
+    } else {
+        f.totals.is_partial()
+    };
+    let allocated = f
+        .on_disk
+        .then_some((f.totals.allocated, f.totals.deduped_links));
     Some((
         f.totals.bytes,
         f.running,
-        f.totals.is_partial(),
+        partial,
         f.mask.clone(),
+        allocated,
     ))
 }
 
@@ -176,8 +193,24 @@ fn render_segment(segment: &StatusSegment) -> String {
             computing,
             partial,
             ref mask,
+            allocated,
         } => {
-            let size = format_size(size);
+            let size = match allocated {
+                None => format_size(size),
+                // 占有（#1481）は論理サイズの文字列へ括って添え、下の出し分け（マスク・計算中・
+                // 但し書き）はそのまま使う。キーの組み合わせを増やさない。
+                Some((allocated, 0)) => crate::fl!(
+                    "folder-size-with-allocated",
+                    size = format_size(size),
+                    allocated = format_size(allocated)
+                ),
+                Some((allocated, links)) => crate::fl!(
+                    "folder-size-with-allocated-dedup",
+                    size = format_size(size),
+                    allocated = format_size(allocated),
+                    links = links
+                ),
+            };
             match (mask, computing, partial) {
                 // マスク付きは但し書きより優先する専用文言（#2229）。「一部読み取れず」は
                 // マスク付きの文言のほうへ添える——両方成立するとき、マスクの事実を落として
@@ -1686,6 +1719,7 @@ mod tests {
             },
             running: false,
             mask: None,
+            on_disk: false,
         });
     }
 
@@ -1698,7 +1732,7 @@ mod tests {
 
         assert_eq!(
             folder_size_segment(&state),
-            Some((4_096, false, false, None))
+            Some((4_096, false, false, None, None))
         );
     }
 
@@ -1739,7 +1773,7 @@ mod tests {
         state.ui.pane_manager.panes[0].set_active_tab_index(0);
         assert_eq!(
             folder_size_segment(&state),
-            Some((4_096, false, false, None))
+            Some((4_096, false, false, None, None))
         );
     }
 
@@ -1770,7 +1804,7 @@ mod tests {
             false,
             5,
             SelectionSummary::default(),
-            Some((1024, true, false, None)),
+            Some((1024, true, false, None, None)),
             None,
             false,
             None,
@@ -1782,6 +1816,7 @@ mod tests {
                 computing: true,
                 partial: false,
                 mask: None,
+                allocated: None,
             }
         );
 
@@ -1790,7 +1825,7 @@ mod tests {
             false,
             5,
             SelectionSummary::default(),
-            Some((1024, false, true, None)),
+            Some((1024, false, true, None, None)),
             None,
             false,
             None,
@@ -1802,6 +1837,7 @@ mod tests {
                 computing: false,
                 partial: true,
                 mask: None,
+                allocated: None,
             }
         );
     }
@@ -1816,7 +1852,7 @@ mod tests {
             false,
             5,
             SelectionSummary::default(),
-            Some((1024, false, false, Some("*.jpg".to_string()))),
+            Some((1024, false, false, Some("*.jpg".to_string()), None)),
             None,
             false,
             None,
@@ -1828,6 +1864,7 @@ mod tests {
                 computing: false,
                 partial: false,
                 mask: Some("*.jpg".to_string()),
+                allocated: None,
             }
         );
 
@@ -1848,9 +1885,99 @@ mod tests {
                 computing: false,
                 partial: false,
                 mask: None,
+                allocated: None,
             }),
             "マスク付きは通常の文言（status-folder-size）と区別されるべき"
         );
+    }
+
+    /// 占有つきで測った状態を据える（#1481）。
+    fn with_on_disk_measurement(
+        state: &mut WindowState,
+        on_disk: bool,
+        allocated: u64,
+        deduped_links: usize,
+        alloc_unknown: usize,
+    ) {
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        with_measurement(state, 0, view_id);
+        let f = state.ui.folder_size.as_mut().unwrap();
+        f.on_disk = on_disk;
+        f.totals.allocated = allocated;
+        f.totals.deduped_links = deduped_links;
+        f.totals.alloc_unknown = alloc_unknown;
+    }
+
+    /// 通常の計算（on_disk=false）は、占有の値が totals に入っていても文言が従来と一致する。
+    #[test]
+    fn plain_folder_size_ignores_allocation_fields() {
+        let mut state = create_test_state();
+        with_on_disk_measurement(&mut state, false, 1_000, 2, 3);
+        let seg = folder_size_segment(&state).unwrap();
+        assert_eq!(seg, (4_096, false, false, None, None));
+        let (size, computing, partial, mask, allocated) = seg;
+        assert_eq!(
+            render_segment(&StatusSegment::FolderSize {
+                size,
+                computing,
+                partial,
+                mask,
+                allocated
+            }),
+            crate::fl!("status-folder-size", size = format_size(4_096))
+        );
+    }
+
+    /// 占有モードは占有を添える。ハードリンク除外が 0 件なら件数なしの文言、あれば件数つき。
+    #[test]
+    fn on_disk_folder_size_shows_allocated_and_dedup_count() {
+        let mut state = create_test_state();
+        with_on_disk_measurement(&mut state, true, 2_048, 0, 0);
+        let (size, computing, partial, mask, allocated) = folder_size_segment(&state).unwrap();
+        assert_eq!(allocated, Some((2_048, 0)));
+        let text = render_segment(&StatusSegment::FolderSize {
+            size,
+            computing,
+            partial,
+            mask,
+            allocated,
+        });
+        let combined = crate::fl!(
+            "folder-size-with-allocated",
+            size = format_size(4_096),
+            allocated = format_size(2_048)
+        );
+        assert_eq!(text, crate::fl!("status-folder-size", size = combined));
+
+        with_on_disk_measurement(&mut state, true, 2_048, 5, 0);
+        let (size, computing, partial, mask, allocated) = folder_size_segment(&state).unwrap();
+        assert_eq!(allocated, Some((2_048, 5)));
+        let text = render_segment(&StatusSegment::FolderSize {
+            size,
+            computing,
+            partial,
+            mask,
+            allocated,
+        });
+        let combined = crate::fl!(
+            "folder-size-with-allocated-dedup",
+            size = format_size(4_096),
+            allocated = format_size(2_048),
+            links = 5usize
+        );
+        assert_eq!(text, crate::fl!("status-folder-size", size = combined));
+    }
+
+    /// 占有を取れず代用した分（alloc_unknown）は、占有モードでだけ但し書きの理由になる。
+    #[test]
+    fn alloc_unknown_makes_only_the_on_disk_result_partial() {
+        let mut state = create_test_state();
+        with_on_disk_measurement(&mut state, true, 2_048, 0, 1);
+        assert!(!state.ui.folder_size.as_ref().unwrap().totals.is_partial());
+        assert!(folder_size_segment(&state).unwrap().2);
+
+        with_on_disk_measurement(&mut state, false, 2_048, 0, 1);
+        assert!(!folder_size_segment(&state).unwrap().2);
     }
 
     /// フォルダーサイズは選択セグメントの後、ディスク容量の前に並ぶ（#39）。並び順は
@@ -1868,7 +1995,7 @@ mod tests {
             false,
             5,
             sel,
-            Some((4096, false, false, None)),
+            Some((4096, false, false, None, None)),
             Some((1, 2)),
             false,
             None,
