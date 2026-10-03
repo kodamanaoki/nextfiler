@@ -12,8 +12,10 @@
 //! **フォルダーは、中身を透過的に読めない reparse point には降りない**（#2409。判定は
 //! [`crate::domain::file_system::FileItem::is_opaque_reparse_point`]、コピー・同期・重複検索と
 //! 同じ #2402 の基準）。ジャンクション / シンボリックリンクに加え、DFS link（降りると DFS
-//! クライアントが別の共有を列挙し、その中身まで数える）・HSM・ProjFS などの名前代理でない
-//! フォルダーも飛ばす。透過 tag のフォルダー（expose モードの Cloud Files）は降りる。
+//! クライアントが別の共有を列挙し、選んだ木の外＝別のサーバー・ボリュームの中身まで数える）・
+//! HSM・ProjFS などの名前代理でないフォルダーも飛ばす。透過 tag のフォルダー（expose モードの
+//! Cloud Files）は降りる。DFS 名前空間のルートは 0 バイト＋但し書きになる（リンク先は、その
+//! DFS link 自体を起点に選べば下の例外で測れる）。
 //!
 //! **ファイルは名前代理だけ飛ばす**（[`crate::domain::file_system::FileItem::is_link_reparse_point`],
 //! #1481）。ファイルは数えるだけで中身を読まない（列挙のサイズと、属性オープンでの占有 probe
@@ -641,6 +643,40 @@ mod tests {
         assert_eq!(totals.files, 2, "AppExecLink も重複除去ファイルも数える");
         assert_eq!(totals.bytes, 7);
         assert_eq!(totals.skipped_links, 0);
+    }
+
+    /// ファイルでも名前代理（シンボリックリンク 0xA000000C）と tag 0（tag を持たない FS）の
+    /// reparse point は数えずに飛ばす（#1481。#2409 でフォルダーと判定が分かれた後も保つ）。
+    ///
+    /// 落ちる条件: 判定を `is_dir() && is_opaque_reparse_point()` だけにする（ファイル側の
+    /// `is_link_reparse_point()` を落とす。リンクが `files` / `bytes` に入る）。
+    #[test]
+    fn name_surrogate_and_untagged_reparse_files_are_skipped() {
+        let fs = MockFileSystem::new(vec![]);
+        let reparse_file = |name: &str, tag: u32| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(r"C:\root").join(name),
+                FileType::Symlink,
+                123,
+                None,
+                REPARSE | 0x20,
+            )
+            .with_reparse_tag(tag)
+        };
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![
+                reparse_file("link.txt", 0xA000_000C),
+                reparse_file("untagged.txt", 0),
+                file("a.txt", r"C:\root", 10),
+            ],
+        );
+
+        let totals = measure(&fs, r"C:\root").unwrap();
+        assert_eq!(totals.skipped_links, 2);
+        assert_eq!(totals.files, 1, "リンクをファイルとして数えてはならない");
+        assert_eq!(totals.bytes, 10);
     }
 
     /// ユーザーが明示的に選んだ起点は、それ自体が reparse point でも 1 回は降りる。
