@@ -1,6 +1,6 @@
 use crate::domain::archive_provider::is_archive_extension;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileType, ListingSink};
+use crate::domain::file_system::{FileItem, FileType, ListingSink, is_transparent_reparse_tag};
 use crate::infrastructure::filetime_utils::filetime_to_system_time;
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
@@ -315,15 +315,12 @@ pub fn list_directory(
                     & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0)
                     != 0;
 
-                let file_type = if is_directory {
-                    FileType::Directory
-                } else if is_archive_extension(&name) {
-                    FileType::Archive
-                } else if is_reparse_point {
-                    FileType::Symlink
-                } else {
-                    FileType::File
-                };
+                let file_type = classify_file_type(
+                    is_directory,
+                    is_reparse_point,
+                    find_data.dwReserved0,
+                    &name,
+                );
 
                 let size =
                     ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
@@ -559,6 +556,30 @@ pub fn list_drives() -> Result<Vec<String>, AppError> {
     Ok(drives)
 }
 
+/// 一覧（[`list_directory`]）と単項目取得（[`get_item`]）が共有する種別の分類（#2402）。
+///
+/// 中身を透過的に読める reparse tag（重複除去・WOF・Cloud Files。
+/// [`is_transparent_reparse_tag`]）のファイルは実体として読めるので `FileType::File` にする。
+/// リンク型（`Symlink`）にすると、走査・コピーが「リンクなので辿らない／複製する」側へ倒れて
+/// 重複除去ファイルの中身を落とす。`Archive` 判定は reparse より前に置いたまま。
+/// `tag` は reparse 属性が立っているときだけ意味を持つ（`dwReserved0`）。
+fn classify_file_type(
+    is_directory: bool,
+    is_reparse_point: bool,
+    tag: u32,
+    name: &str,
+) -> FileType {
+    if is_directory {
+        FileType::Directory
+    } else if is_archive_extension(name) {
+        FileType::Archive
+    } else if is_reparse_point && !is_transparent_reparse_tag(tag) {
+        FileType::Symlink
+    } else {
+        FileType::File
+    }
+}
+
 pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
     for component in path.components() {
         if let std::path::Component::Normal(name) = component {
@@ -607,15 +628,8 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
             & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0)
             != 0;
 
-        let file_type = if is_directory {
-            FileType::Directory
-        } else if is_archive_extension(&name) {
-            FileType::Archive
-        } else if is_reparse_point {
-            FileType::Symlink
-        } else {
-            FileType::File
-        };
+        let file_type =
+            classify_file_type(is_directory, is_reparse_point, find_data.dwReserved0, &name);
 
         let size = ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
         let last_modified = filetime_to_system_time(find_data.ftLastWriteTime);

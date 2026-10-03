@@ -79,3 +79,64 @@ pub fn is_reparse_point(path: &Path) -> bool {
 pub fn link_is_gone(link: &Path) -> bool {
     std::fs::symlink_metadata(link).is_err()
 }
+
+/// 通常ファイルへ、指定の reparse tag を持つ**合成の** reparse point を張る（#2402）。
+///
+/// 重複除去（`0x8000_0013`）や AF_UNIX（`0x8000_0023`）など、Microsoft tag の見え方を
+/// `list_directory` / `get_item` で測るための材料。バッファは tag・データ長・予約・データ 16 バイト
+/// （Microsoft tag は GUID 無しの形式）。非管理者で張れる。失敗は環境不備として panic する。
+///
+/// **合成 tag のファイルは担当フィルターが無いので、中身を読むと `ERROR_REPARSE_TAG_MISMATCH`
+/// 等（1920）で失敗する。読まないこと。** 後始末は置き場の temp の削除で足りる（非 cloud tag は消せる）。
+///
+/// **Cloud Files の tag（`0x9000xxxA` 系）は張らない。** sync root 外でも cldflt が開くこと
+/// 自体を 363 で拒み、非管理者では消せず `%TEMP%` に残骸が残る（実測）。
+pub fn set_reparse_tag(path: &Path, tag: u32) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{CloseHandle, GENERIC_WRITE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let data = [0u8; 16];
+    let mut buf = Vec::with_capacity(8 + data.len());
+    buf.extend_from_slice(&tag.to_le_bytes());
+    buf.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&data);
+
+    unsafe {
+        let handle = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("reparse tag を張る対象を開けない: {} ({e})", path.display()));
+        let result = DeviceIoControl(
+            handle,
+            FSCTL_SET_REPARSE_POINT,
+            Some(buf.as_ptr().cast()),
+            buf.len() as u32,
+            None,
+            0,
+            None,
+            None,
+        );
+        let _ = CloseHandle(handle);
+        result.unwrap_or_else(|e| {
+            panic!(
+                "FSCTL_SET_REPARSE_POINT({tag:#x}) に失敗: {} ({e})",
+                path.display()
+            )
+        });
+    }
+}

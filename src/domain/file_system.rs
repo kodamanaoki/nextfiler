@@ -3147,7 +3147,10 @@ mod tests {
             0xA000_000C, // シンボリックリンク
             0x9001_601A, // Cloud に似た別 tag
         ] {
-            assert!(!is_transparent_reparse_tag(tag), "{tag:#x} は透過でないはず");
+            assert!(
+                !is_transparent_reparse_tag(tag),
+                "{tag:#x} は透過でないはず"
+            );
         }
     }
 

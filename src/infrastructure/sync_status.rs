@@ -25,8 +25,10 @@
 //! （`PINNED` / `UNPINNED` / `RECALL_ON_DATA_ACCESS` は隠されない）。pwsh から `0x420` /
 //! `0x9000601A` が見えたのは pwsh が expose モードだったため。そこで属性の照会だけ
 //! **スレッド単位**で `PHCM_EXPOSE_PLACEHOLDERS` にして戻す（[`ExposePlaceholders`]）。
-//! プロセス全体を expose にすると `list_directory` が OneDrive / iCloud の全ファイルを
-//! reparse point（`FileType::Symlink`）として分類してしまうので、範囲はこの 1 呼び出しに限る。
+//! プロセス全体を expose にすると OneDrive / iCloud の全項目に reparse 属性が立ち、
+//! `is_reparse_point()` でフォルダーへ降りるかを決める走査（エクスポート・検索など）が
+//! OneDrive のフォルダーへ降りなくなるので、範囲はこの 1 呼び出しに限る。
+//! （cloud tag のファイルは #2402 以降 `FileType::File` 型になるので、`Symlink` 扱いにはならない。）
 //!
 //! COM は `JobManager` の Concurrent レーンが各ワーカースレッド起動時に STA
 //! (`COINIT_APARTMENTTHREADED`) で初期化済み（[`crate::infrastructure::com_scope::ComScope`]）
