@@ -421,6 +421,7 @@ error-excluded-transfer-all-excluded = All selected items match the exclude patt
 error-filtered-delete-unsupported-location = Filtered delete isn't available in the Recycle Bin or the pinned list
 # Lift Folder Contents (#1439) only accepts folders.
 error-lift-folders-only = Lift Folder Contents works only on folders
+error-lift-scattered = Items from different folders can't be lifted together
 
 # Confirmation shown before a copy / move runs (#1484). Off by default; only appears when turned on.
 confirm-transfer-copy-title = Confirm copy

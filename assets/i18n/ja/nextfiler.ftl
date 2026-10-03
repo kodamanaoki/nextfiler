@@ -421,6 +421,7 @@ error-excluded-transfer-all-excluded = 選んだ項目はすべて除外パタ�
 error-filtered-delete-unsupported-location = ごみ箱やピン留めの一覧では条件付き削除を使えません
 # フォルダーの中身を引き上げ（#1439）はフォルダーだけを対象にする。
 error-lift-folders-only = フォルダーの中身を引き上げるには、フォルダーだけを選んでください
+error-lift-scattered = 別々のフォルダーの項目は一緒に引き上げできません
 
 # コピー / 移動の実行前確認（#1484）。既定では出ず、設定で有効にしたときだけ出る。
 confirm-transfer-copy-title = コピーの確認

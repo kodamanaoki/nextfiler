@@ -815,12 +815,7 @@ impl FileOperationController {
         // はユーザーとパブリックのデスクトップが混在するので、親が全件で一致するときだけ
         // 返し、割れていれば 1 つに定まらない（`None`＝非可逆の記録）。
         if focused == FocusedPane::ListView && Self::is_shell_listing(&current_path) {
-            let entries = Self::pane_selection_entries(state);
-            let mut parents = entries.iter().map(|(p, _, _, _)| p.parent());
-            let first = parents.next().flatten()?;
-            return parents
-                .all(|parent| parent == Some(first))
-                .then(|| first.to_path_buf());
+            return shell_listing_common_parent(&Self::pane_selection_entries(state));
         }
         let tree_selected = TreeController::get_tree_selected_vpath(state);
         Some(
@@ -2647,6 +2642,9 @@ impl FileOperationController {
                 if crate::application::navigator::is_cross_fs_listing(&current) {
                     return Self::cross_fs_listing_rename_target(state);
                 }
+                if Self::is_shell_listing(&current) {
+                    return Self::shell_listing_rename_target(state);
+                }
             }
             FocusedPane::TreeView => {
                 if TreeController::renamable_selected_tree_node(state).is_none() {
@@ -2673,6 +2671,50 @@ impl FileOperationController {
                     .map(|key| (path.clone(), key.clone()))
             })
             .collect();
+        Ok((items, fs, table))
+    }
+
+    /// Shell 一覧（`shell:Desktop` 等、ごみ箱を除く）からの改名対象を決める（#2414）。
+    ///
+    /// ペインの FS は `ShellFileSystem`（`as_writable` を持たない）で、そのまま渡すと改名が断られる。
+    /// 行の `FileItem.path` は実パスなので、転送（#2408）と同じ [`Self::shell_listing_sources`] で
+    /// ローカル FS へ解く。名前は**実名**（パス末尾）——行の表示名は拡張子が落ち、`desktop.ini` の
+    /// 別名にもなるので、改名ダイアログの初期値や衝突判定に使えない。全行が同じローカル FS なので
+    /// [`Self::cross_fs_listing_rename_target`] にある `Scattered` の判定は要らない。
+    fn shell_listing_rename_target(state: &mut WindowState) -> Result<RenameTarget, RenameRefusal> {
+        let items = Self::pane_selection_entries(state);
+        if items.is_empty() {
+            return Err(RenameRefusal::Empty);
+        }
+        let sources =
+            Self::shell_listing_sources(state, &items).map_err(RenameRefusal::Unresolvable)?;
+        let fs = state.services.file_system.clone();
+
+        // タグの出所キー（#2069）。`items` と `sources` は同順・同数。
+        let tag_keys = TagController::transfer_tag_keys(
+            state,
+            items
+                .iter()
+                .zip(&sources)
+                .map(|((item_path, name, _, _), src)| {
+                    (
+                        item_path.as_path(),
+                        name.as_str(),
+                        &src.fs,
+                        src.path.clone(),
+                    )
+                }),
+        );
+        let table = sources
+            .iter()
+            .filter_map(|src| {
+                tag_keys
+                    .get(src.fs.as_ref(), &src.path)
+                    .map(|key| (src.path.clone(), key.clone()))
+            })
+            .collect();
+
+        let items = sources.into_iter().map(|s| (s.path, s.name)).collect();
         Ok((items, fs, table))
     }
 
@@ -3874,6 +3916,12 @@ impl FileOperationController {
     /// `TransferSource::path` には**行の `PathBuf` をそのまま**入れる。判定には
     /// `to_string_lossy` を通すが、未対サロゲートを含む名前（#1789）を U+FFFD へ置換した
     /// 別パスを運んではならない。
+    ///
+    /// `TransferSource::name` は行の表示名でなく**パス末尾（実名）**にする（#2414）。行の `name` は
+    /// `SIGDN_PARENTRELATIVEFORUI` で、拡張子の非表示設定で拡張子が落ち、`desktop.ini` の
+    /// `LocalizedResourceName` で別名にもなる。`CreateLinksJob` と引き上げの Undo 戻し
+    /// （`flatten_descend`）は `name` を宛先名に使うので、表示名のままだと拡張子の無い
+    /// 別名のファイルを作ってしまう。取れなければ（ルート等）行の `name`。
     fn shell_listing_sources(
         state: &WindowState,
         items: &[SelectionEntry],
@@ -3899,7 +3947,10 @@ impl FileOperationController {
             }
             sources.push(TransferSource {
                 path: path.clone(),
-                name: name.clone(),
+                name: path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| name.clone()),
                 fs: state.services.file_system.clone(),
                 rel_dir: Vec::new(),
                 // 配置は `apply_placement` が後から載せる。
@@ -4195,8 +4246,52 @@ impl FileOperationController {
             return;
         }
 
-        let fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
-        let sources: Vec<TransferSource> = Self::same_fs_sources(&items, &fs)
+        // Shell 一覧（`shell:Desktop` 等、ごみ箱を除く）の行は実パスで、ペインの FS は
+        // `ShellFileSystem`（#2414）。出所は転送（#2408）と同じくローカル FS へ解き、宛先は
+        // カレント（`::{GUID}`）でなく**行の親**。親が割れる（ユーザーとパブリックの
+        // デスクトップ）なら 1 つに定まらないので断る。
+        let (sources, fs, dest, shell_tag_keys) = if Self::is_shell_listing(&current) {
+            let sources = match Self::shell_listing_sources(state, &items) {
+                Ok(sources) => sources,
+                Err(failure) => {
+                    Self::notify_source_resolve_failure(state, window, &failure);
+                    return;
+                }
+            };
+            let Some(parent) = shell_listing_common_parent(&items) else {
+                crate::presentation::error_notification::ErrorPresenter::post_message(
+                    window,
+                    &crate::fl!("error-title-default"),
+                    &crate::fl!("error-lift-scattered"),
+                );
+                LayoutController::restore_focus(state);
+                return;
+            };
+            let tag_keys = TagController::transfer_tag_keys(
+                state,
+                items
+                    .iter()
+                    .zip(&sources)
+                    .map(|((item_path, name, _, _), src)| {
+                        (
+                            item_path.as_path(),
+                            name.as_str(),
+                            &src.fs,
+                            src.path.clone(),
+                        )
+                    }),
+            );
+            (
+                sources,
+                state.services.file_system.clone(),
+                VirtualPath::from_physical(parent),
+                Some(tag_keys),
+            )
+        } else {
+            let fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
+            (Self::same_fs_sources(&items, &fs), fs, current, None)
+        };
+        let sources: Vec<TransferSource> = sources
             .into_iter()
             .map(|s| s.with_descend(Some(Descend::Lift)))
             .collect();
@@ -4212,19 +4307,21 @@ impl FileOperationController {
         // 展開された子は `DescendedPlacement::top_src` から親のキーへ結び付けて追従する
         // （`tag_follow::descended_source_key`）。ここで親のキーを落とすと子も追従しなくなる。
         // 表の鍵は `(出所 FS, 境界パス)`（#2073）なので、ジョブへ渡す項目列の FS をそのまま添える。
-        let src_listing = Self::selection_listing_for(state, FocusedPane::ListView);
-        let tag_keys = crate::application::tag_follow::source_keys_of(
-            Some(&src_listing),
-            sources
-                .iter()
-                .map(|s| (&s.fs, s.path.as_path(), s.name.as_str())),
-        );
+        let tag_keys = shell_tag_keys.unwrap_or_else(|| {
+            let src_listing = Self::selection_listing_for(state, FocusedPane::ListView);
+            crate::application::tag_follow::source_keys_of(
+                Some(&src_listing),
+                sources
+                    .iter()
+                    .map(|s| (&s.fs, s.path.as_path(), s.name.as_str())),
+            )
+        });
         let policy = super::transfer_policy(state);
         Self::submit_transfer_with_policy(
             state,
             true,
             sources,
-            current,
+            dest,
             fs,
             window,
             undo_src_dir,
@@ -7361,6 +7458,9 @@ impl FileOperationController {
             if crate::application::navigator::is_cross_fs_listing(&current) {
                 return Self::cross_fs_listing_compress_target(state);
             }
+            if Self::is_shell_listing(&current) {
+                return Self::shell_listing_compress_target(state);
+            }
         }
 
         let (items, fs) = Self::selection_operation_target(state).ok_or(
@@ -7398,6 +7498,45 @@ impl FileOperationController {
         };
 
         Ok((items, fs, dest_dir))
+    }
+
+    /// Shell 一覧（`shell:Desktop` 等、ごみ箱を除く）からの圧縮対象を決める（#2414）。
+    ///
+    /// ペインの FS は `ShellFileSystem`（圧縮能力なし）なので、行を転送（#2408）と同じ
+    /// [`Self::shell_listing_sources`] でローカル FS へ解き、そのローカル FS で圧縮する。
+    /// `shell:Desktop` はユーザーとパブリックのデスクトップが混在し、カレントは書庫を置く場所に
+    /// ならない（`::{GUID}`）ので、宛先は**行の親**——全行の親が揃わなければ
+    /// [`CompressRefusal::Scattered`]（[`Self::cross_fs_listing_compress_target`] と同じ規則）。
+    /// 名前は実名（[`Self::shell_listing_sources`] の doc 参照）。
+    fn shell_listing_compress_target(
+        state: &mut WindowState,
+    ) -> Result<CompressTarget, CompressRefusal> {
+        let items = Self::pane_selection_entries(state);
+        if items.is_empty() {
+            return Err(CompressRefusal::Empty);
+        }
+        let sources =
+            Self::shell_listing_sources(state, &items).map_err(CompressRefusal::Unresolvable)?;
+        let fs = state.services.file_system.clone();
+        if fs.as_compressible().is_none() {
+            return Err(CompressRefusal::Unsupported);
+        }
+
+        let first_parent = sources[0]
+            .path
+            .parent()
+            .ok_or(CompressRefusal::NoParent)?
+            .to_path_buf();
+        for src in &sources {
+            match src.path.parent() {
+                None => return Err(CompressRefusal::NoParent),
+                Some(parent) if parent != first_parent => return Err(CompressRefusal::Scattered),
+                Some(_) => {}
+            }
+        }
+
+        let items = sources.into_iter().map(|s| (s.path, s.name)).collect();
+        Ok((items, fs, first_parent))
     }
 
     /// 横断集約一覧（`pinned://` / `tag://{id}`）からの圧縮対象を決める（#2106）。
@@ -7806,24 +7945,49 @@ impl FileOperationController {
         let current = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
             .clone();
-        let (path, fs, initial_dest) = if state.ui.layout_state.last_focused_pane
-            == FocusedPane::ListView
-            && crate::application::navigator::is_cross_fs_listing(&current)
-        {
-            Self::cross_fs_listing_extract_target(state)?
-        } else {
-            let paths = Self::get_selected_paths(state);
-            if paths.len() != 1 {
-                return Err(ExtractRefusal::Empty);
-            }
-            let fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
-            (paths[0].clone(), fs, current.to_input_default())
-        };
+        let list_focused = state.ui.layout_state.last_focused_pane == FocusedPane::ListView;
+        let (path, fs, initial_dest) =
+            if list_focused && crate::application::navigator::is_cross_fs_listing(&current) {
+                Self::cross_fs_listing_extract_target(state)?
+            } else if list_focused && Self::is_shell_listing(&current) {
+                Self::shell_listing_extract_target(state)?
+            } else {
+                let paths = Self::get_selected_paths(state);
+                if paths.len() != 1 {
+                    return Err(ExtractRefusal::Empty);
+                }
+                let fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
+                (paths[0].clone(), fs, current.to_input_default())
+            };
 
         if fs.as_compressible().is_none() {
             return Err(ExtractRefusal::Unsupported);
         }
         Ok((path, fs, initial_dest))
+    }
+
+    /// Shell 一覧（`shell:Desktop` 等、ごみ箱を除く）の書庫の行を展開の対象にする（#2414）。
+    ///
+    /// ペインの FS は `ShellFileSystem`（圧縮能力なし）なので、行を転送（#2408）と同じ
+    /// [`Self::shell_listing_sources`] でローカル FS へ解く。既定の展開先は**書庫の親**——
+    /// カレントは `::{GUID}` で展開先の初期値にならない（[`Self::cross_fs_listing_extract_target`]
+    /// と同じ規約）。
+    fn shell_listing_extract_target(
+        state: &mut WindowState,
+    ) -> Result<ExtractTarget, ExtractRefusal> {
+        let items = Self::pane_selection_entries(state);
+        if items.len() != 1 {
+            return Err(ExtractRefusal::Empty);
+        }
+        let mut sources =
+            Self::shell_listing_sources(state, &items).map_err(ExtractRefusal::Unresolvable)?;
+        let source = sources.remove(0);
+        let initial_dest = source
+            .path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok((source.path, source.fs, initial_dest))
     }
 
     /// 横断集約一覧（`pinned://` / `tag://{id}`）の書庫の行を展開の対象にする（#2113）。
@@ -8653,6 +8817,18 @@ fn unzip_sources(sources: &[TransferSource]) -> (Vec<PathBuf>, Vec<String>) {
 
 /// `paths` の全要素が同一の親ディレクトリを持つときその親を返す。空・親なし・親が割れている
 /// ときは `None`。外部ドロップ（#588）の move Undo 戻し先の確定に使う（単一親のときのみ可逆）。
+/// Shell 一覧（`shell:Desktop` 等）の選択行が共有する親フォルダー（#2408 / #2414）。
+///
+/// 行は実パスで、`shell:Desktop` はユーザーとパブリックのデスクトップが混在する。親が全行で
+/// 一致するときだけ `Some`、割れている・親の無い行がある・行が空なら `None`。
+fn shell_listing_common_parent(items: &[SelectionEntry]) -> Option<PathBuf> {
+    let mut parents = items.iter().map(|(p, _, _, _)| p.parent());
+    let first = parents.next().flatten()?;
+    parents
+        .all(|parent| parent == Some(first))
+        .then(|| first.to_path_buf())
+}
+
 fn common_parent(paths: &[PathBuf]) -> Option<PathBuf> {
     let mut iter = paths.iter().map(|p| p.parent());
     let first = iter.next().flatten()?;
@@ -14000,6 +14176,139 @@ mod tests {
             None,
             "親が割れた選択の戻し先は一意に定まらない"
         );
+    }
+
+    const SHELL_DESKTOP_GUID: &str = "::{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}";
+
+    fn shell_desktop_state(rows: &[&str]) -> WindowState {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        shell_source_state(
+            Arc::new(MockFileSystem::new(vec![])),
+            VirtualPath::from_shell(SHELL_DESKTOP_GUID.to_string()),
+            rows,
+        )
+    }
+
+    /// 転送元の名前は行の表示名でなくパス末尾（実名）（#2414）。行の名前（フィクスチャでは
+    /// `pin0`）は拡張子が落ち `desktop.ini` の別名にもなる表示名で、`CreateLinksJob` と引き上げの
+    /// Undo 戻しがそれを宛先名に使う。表示名のままだと `pin0` になって落ちる。
+    #[test]
+    fn shell_listing_sources_name_rows_by_their_file_name() {
+        let mut state = shell_desktop_state(&[DESKTOP_ROW]);
+        let sources = FileOperationController::selection_transfer_sources(
+            &mut state,
+            TransferPlacement::Flat,
+        )
+        .expect("実パスの行は転送元にできる");
+        assert_eq!(sources[0].name, "nf_probe");
+    }
+
+    /// Shell 一覧の改名は行の実パスをローカル FS で、実名で行う（#2414）。ペインの FS
+    /// （`ShellFileSystem`）を返す旧形は改名を断られ、表示名のままだと `pin0` になる。
+    #[test]
+    fn rename_target_in_a_shell_listing_uses_the_local_fs_and_file_name() {
+        use crate::domain::file_system::is_same_filesystem;
+
+        let mut state = shell_desktop_state(&[DESKTOP_ROW]);
+        let (items, fs, _table) =
+            FileOperationController::rename_target(&mut state).expect("実パスの行は改名できる");
+        let pane_fs = state.ui.pane_manager.panes[1].get_current_fs();
+        assert_eq!(
+            items,
+            vec![(PathBuf::from(DESKTOP_ROW), "nf_probe".to_string())]
+        );
+        assert!(is_same_filesystem(
+            fs.as_ref(),
+            state.services.file_system.as_ref()
+        ));
+        assert!(!is_same_filesystem(fs.as_ref(), pane_fs.as_ref()));
+    }
+
+    /// Shell 一覧でも `::{GUID}` の行とごみ箱の内部表現の行は改名の対象にならない（#2414）。
+    /// 理由の variant まで固定する。
+    #[test]
+    fn rename_target_in_a_shell_listing_refuses_recycle_and_guid_rows() {
+        let mut state = shell_desktop_state(&["::{21EC2020-3AEA-1069-A2DD-08002B30309D}"]);
+        assert_eq!(
+            FileOperationController::rename_target(&mut state).err(),
+            Some(RenameRefusal::Unresolvable(
+                SourceResolveFailure::NotFileSystemRows {
+                    count: 1,
+                    first_name: "pin0".to_string(),
+                }
+            ))
+        );
+
+        let mut state = shell_desktop_state(&[BIN_ROW]);
+        assert_eq!(
+            FileOperationController::rename_target(&mut state).err(),
+            Some(RenameRefusal::Unresolvable(
+                SourceResolveFailure::RecycleBinItems
+            ))
+        );
+    }
+
+    /// Shell 一覧の圧縮は行の親へ、ローカル FS で書く（#2414）。親が割れたら `Scattered`。
+    #[test]
+    fn compress_target_in_a_shell_listing_writes_next_to_the_rows() {
+        use crate::domain::file_system::is_same_filesystem;
+
+        let mut state = shell_desktop_state(&[DESKTOP_ROW]);
+        let (items, fs, dest_dir) =
+            FileOperationController::compress_target(&mut state).expect("実パスの行は圧縮できる");
+        assert_eq!(dest_dir, PathBuf::from("C:\\Users\\u\\Desktop"));
+        assert_eq!(
+            items,
+            vec![(PathBuf::from(DESKTOP_ROW), "nf_probe".to_string())]
+        );
+        assert!(is_same_filesystem(
+            fs.as_ref(),
+            state.services.file_system.as_ref()
+        ));
+
+        let mut state = shell_desktop_state(&[DESKTOP_ROW, "C:\\Users\\Public\\Desktop\\x"]);
+        assert_eq!(
+            FileOperationController::compress_target(&mut state).err(),
+            Some(CompressRefusal::Scattered)
+        );
+    }
+
+    /// Shell 一覧の書庫の展開は、書庫の親を既定の展開先にしローカル FS で行う（#2414）。
+    #[test]
+    fn extract_target_in_a_shell_listing_defaults_to_the_archive_parent() {
+        use crate::domain::file_system::is_same_filesystem;
+
+        let mut state = shell_desktop_state(&[DESKTOP_ROW]);
+        let (path, fs, initial_dest) = FileOperationController::extract_target(&mut state)
+            .expect("実パスの行は展開の対象にできる");
+        assert_eq!(path, PathBuf::from(DESKTOP_ROW));
+        assert_eq!(initial_dest, "C:\\Users\\u\\Desktop");
+        assert!(is_same_filesystem(
+            fs.as_ref(),
+            state.services.file_system.as_ref()
+        ));
+    }
+
+    /// 親の一致判定（#2414）。一致なら Some、割れ・空なら None。
+    #[test]
+    fn shell_listing_common_parent_requires_every_row_to_agree() {
+        fn entry(path: &str) -> SelectionEntry {
+            (PathBuf::from(path), "n".to_string(), None, true)
+        }
+        assert_eq!(
+            shell_listing_common_parent(&[entry(DESKTOP_ROW), entry("C:\\Users\\u\\Desktop\\b")]),
+            Some(PathBuf::from("C:\\Users\\u\\Desktop"))
+        );
+        assert_eq!(
+            shell_listing_common_parent(&[
+                entry(DESKTOP_ROW),
+                entry("C:\\Users\\Public\\Desktop\\x")
+            ]),
+            None
+        );
+        assert_eq!(shell_listing_common_parent(&[]), None);
     }
 
     /// Shell 一覧のドラッグ元は実パス（`CF_HDROP`）で、仮想ストリームではない。ごみ箱は両方 `None`
