@@ -791,7 +791,7 @@ dark = "#A5D364"
 | 列幅のオートフィット | `effective_cell_text` 経由で同じ綴りを測る |
 | グループ見出し | `item_list_view::group_header_text`（種別グループのラベルは拡張子そのもの） |
 | 支援技術（MSAA / UIA）の名前 | `accessible::get_accName` / `uia::row` / `uia::cell`（3 つとも画面と同じ綴り） |
-| パンくず・そのフライアウト | `breadcrumb::segment_label` / `flyout_children` / `apply_tag_labels` |
+| パンくず・そのフライアウト | `breadcrumb::segment_label` / `flyout_children` / `apply_tag_labels` / `address_bar_view`（Shell の表示名を載せ直す） |
 | タブ | `Tab::get_name` |
 | ホーム画面のカード（最近のファイル・ドライブ） | `home_view::renderer::draw_text`（この画面で文字を出す唯一の口） |
 | インフォチップ | `info_tip::build_content` |

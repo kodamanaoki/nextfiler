@@ -158,6 +158,9 @@ pub struct MockFileSystem {
     /// `list_drives()` が返すドライブ一覧。既定は本番ローカル FS と同じ**末尾 `\` 付き**の
     /// 1 台構成（`"C:\"`）。複数台やホットプラグ後の一覧は `with_drives` で差し替える。
     pub drives: Arc<Mutex<Vec<String>>>,
+    /// `get_display_name` が返す表示名（パス → 名前）。登録の無いパスはトレイト既定と同じ答え（`file_name()`）。
+    /// Shell の表示名（`shell:Desktop` → 「デスクトップ」）を引く経路の結線を見るテストが使う（#2415）。
+    pub display_names: HashMap<PathBuf, String>,
     /// `timestamp_change_support()` の戻り値。既定は `None`（非対応）。
     ///
     /// 「更新日時だけ対応」（Google Drive 相当）は `read_timestamps` を持たないため、
@@ -428,6 +431,7 @@ impl MockFileSystem {
             flat_id_children: Arc::new(Mutex::new(HashMap::new())),
             requires_create: false,
             drives: Arc::new(Mutex::new(vec!["C:\\".to_string()])),
+            display_names: HashMap::new(),
             timestamp_support: TimestampSupport::None,
             item_last_modified: None,
             attribute_change: false,
@@ -510,6 +514,13 @@ impl MockFileSystem {
     /// 合わせて `"C:\"` 形式で渡すこと（#972 はこの末尾 `\` の不一致で起きた）。
     pub fn with_drives(self, drives: Vec<&str>) -> Self {
         *self.drives.lock().unwrap() = drives.into_iter().map(String::from).collect();
+        self
+    }
+
+    /// `get_display_name(path)` が `name` を返すようにする（#2415）。
+    pub fn with_display_name(mut self, path: &str, name: &str) -> Self {
+        self.display_names
+            .insert(PathBuf::from(path), name.to_string());
         self
     }
 
@@ -822,6 +833,19 @@ impl FileSystem for MockFileSystem {
             ));
         }
         Ok(self.drives.lock().unwrap().clone())
+    }
+
+    fn get_display_name(&self, path: &Path) -> Option<String> {
+        if let Some(name) = self.display_names.get(path) {
+            return Some(name.clone());
+        }
+        // 登録が無ければトレイト既定と同じ答え（既存のテストの前提を変えない）。
+        path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .or_else(|| {
+                path.is_absolute()
+                    .then(|| path.to_string_lossy().to_string())
+            })
     }
 
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
