@@ -38,6 +38,8 @@ pub struct MockListView {
     pub placeholder: Arc<Mutex<ViewPlaceholder>>,
     /// `begin_inline_rename` が要求された表示 index（#899）。未要求は `None`。
     pub inline_rename_at: Arc<Mutex<Option<usize>>>,
+    /// `begin_inline_rename` へ渡された初期テキストの上書き（#2414）。未要求・上書き無しは `None`。
+    pub inline_rename_initial: Arc<Mutex<Option<String>>>,
     /// 中クリックされた行の表示 index（#1418）。実ビューは `WM_MBUTTONUP` で立てる値で、
     /// `take_pending_middle_click` が取り出すとクリアされる。テストはここへ仕込んでから
     /// `ILVN_MIDDLE_CLICK` を送る。
@@ -138,6 +140,7 @@ impl MockListView {
             visible: Arc::new(Mutex::new(true)),
             placeholder: Arc::new(Mutex::new(ViewPlaceholder::None)),
             inline_rename_at: Arc::new(Mutex::new(None)),
+            inline_rename_initial: Arc::new(Mutex::new(None)),
             pending_middle_click: Arc::new(Mutex::new(None)),
             pending_rename: Arc::new(Mutex::new(None)),
             pending_advance: Arc::new(Mutex::new(None)),
@@ -352,12 +355,13 @@ impl ListViewOperation for MockListView {
     }
     /// インラインリネーム（#899）の開始要求を記録し、開始できたことにする。呼ばれたか / どの
     /// 行かを `inline_rename_at` で検証できる（`..` では**そもそも呼ばれない**ことも見たい）。
-    fn begin_inline_rename(&self, index: usize) -> bool {
+    fn begin_inline_rename(&self, index: usize, initial: Option<&str>) -> bool {
         self.calls
             .lock()
             .unwrap()
             .push(format!("begin_inline_rename({index})"));
         *self.inline_rename_at.lock().unwrap() = Some(index);
+        *self.inline_rename_initial.lock().unwrap() = initial.map(str::to_string);
         true
     }
     fn take_pending_middle_click(&self) -> Option<usize> {

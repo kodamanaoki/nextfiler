@@ -1990,8 +1990,9 @@ impl ItemListView {
 
     /// インラインリネーム（#899）を表示順 `index` の行で開始する。開始できたら `true`。
     /// 範囲外・`..` では `false` を返し、呼び出し側はダイアログへフォールバックする。
-    pub fn begin_inline_rename(&self, index: usize) -> bool {
-        inline_edit::begin(self.handle, index)
+    /// `initial` は行の表示名の代わりに使う初期テキスト（#2414）。
+    pub fn begin_inline_rename(&self, index: usize, initial: Option<&str>) -> bool {
+        inline_edit::begin(self.handle, index, initial)
     }
 
     /// インラインリネーム（#1050）をノードハンドル `node` の行で開始する。開始できたら `true`。
@@ -2012,7 +2013,7 @@ impl ItemListView {
         }) else {
             return false;
         };
-        inline_edit::begin(self.handle, index)
+        inline_edit::begin(self.handle, index, None)
     }
 
     /// インラインリネームが確定した `(表示 index, 新しい名前)` を取り出す（取り出すとクリア）。

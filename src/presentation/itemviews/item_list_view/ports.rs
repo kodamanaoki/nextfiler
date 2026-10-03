@@ -248,8 +248,8 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn model_sort(&self) -> Option<SortSpec> {
         self.model_sort()
     }
-    fn begin_inline_rename(&self, index: usize) -> bool {
-        self.begin_inline_rename(index)
+    fn begin_inline_rename(&self, index: usize, initial: Option<&str>) -> bool {
+        self.begin_inline_rename(index, initial)
     }
     fn take_pending_rename(&self) -> Option<(usize, String)> {
         self.take_pending_rename()

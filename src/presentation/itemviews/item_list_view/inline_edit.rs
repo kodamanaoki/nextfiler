@@ -187,7 +187,10 @@ pub(super) fn take_pending_node(state: &mut ViewState) -> Option<(usize, String)
 /// 範囲外・`..`（親ディレクトリ）では開始しない（呼び出し側がダイアログへフォールバックする）。
 /// ツリーモードでは確定キーにするノードハンドルを控える（#1050）。**改名してよいノードかの
 /// 判断はここでは行わない**（ビューは FS もセクション構成も知らない）。呼び出し側の責務。
-pub(super) fn begin(hwnd: HWND, index: usize) -> bool {
+///
+/// `initial` があれば EDIT の初期テキスト・basename の選択範囲・`state.inline.original`（無変更判定）に
+/// 行の表示名の代わりにそれを使う（#2414）。`..` の判定は行の表示名のまま。
+pub(super) fn begin(hwnd: HWND, index: usize, initial: Option<&str>) -> bool {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return false;
     };
@@ -223,11 +226,8 @@ pub(super) fn begin(hwnd: HWND, index: usize) -> bool {
     };
 
     // 名前を編集対象にし、拡張子を除く basename を選択する。
-    let text: Vec<u16> = roles
-        .name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let edit_name = initial.map_or_else(|| roles.name.clone(), str::to_string);
+    let text: Vec<u16> = edit_name.encode_utf16().chain(std::iter::once(0)).collect();
     let mut style = WS_CHILD.0 | WS_VISIBLE.0 | ES_AUTOHSCROLL as u32;
     if state.mode == ViewMode::Grid {
         // グリッドのラベルは中央寄せなので、編集中も揃えたままにする。
@@ -262,7 +262,7 @@ pub(super) fn begin(hwnd: HWND, index: usize) -> bool {
         );
         let _ = SetWindowSubclass(edit, Some(edit_subclass_proc), EDIT_SUBCLASS_ID, 0);
         // 拡張子を除く部分を選択（Explorer と同じ）。ディレクトリ・先頭ドットは全選択。
-        let sel_end = basename_selection_end(&roles.name, roles.is_dir);
+        let sel_end = basename_selection_end(&edit_name, roles.is_dir);
         SendMessageW(
             edit,
             EM_SETSEL,
@@ -276,7 +276,7 @@ pub(super) fn begin(hwnd: HWND, index: usize) -> bool {
     state.inline.node = node;
     state.inline.is_dir = roles.is_dir;
     state.inline.cycle = 0;
-    state.inline.original = roles.name;
+    state.inline.original = edit_name;
     state.inline.finishing = false;
     // `EDIT` の地は**その行の地**（#1430）。`state.inline.index` は上で入れてあるので
     // `ground` がそこから引く（`WM_CTLCOLOREDIT` の `SetBkColor` も同じ口を使う）。
@@ -441,7 +441,7 @@ fn reveal_and_begin(hwnd: HWND, index: usize) {
     if scrolled {
         notify_viewport_changed(hwnd);
     }
-    begin(hwnd, index);
+    begin(hwnd, index, None);
 }
 
 /// `Tab` の続行先をどう開くか（#1453）。どちらも表示 index だが、**その index が意味を持つ
