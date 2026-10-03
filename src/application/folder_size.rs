@@ -643,45 +643,6 @@ mod tests {
         assert_eq!(totals.skipped_links, 0);
     }
 
-    /// 実 FS（`LocalFileSystem`）でも、tag を合成した DFS / HSM のフォルダーは `skipped_links` に
-    /// 入り、降りない（#2409）。tag は `list_directory` に `0x410`＋tag で載り、中の列挙は担当
-    /// フィルターが無いので 1920 で失敗する。
-    ///
-    /// 落ちる条件: フォルダーの判定を `is_link_reparse_point()` に戻す（降りて 1920 になり、
-    /// `unreadable` 2・`dirs` 2 になる。修正前に実測）。Cloud tag は消せなくなるので合成しない。
-    #[test]
-    fn synthetic_opaque_folder_tags_are_skipped_on_local_fs() {
-        let _com = crate::infrastructure::com_scope::ComScope::new();
-        let temp = crate::tests::recycle_bin::temp_dir();
-        let root = temp.path().to_path_buf();
-        std::fs::write(root.join("a.txt"), b"0123456789").expect("a.txt");
-        for (name, tag) in [("dfs", 0x8000_000A), ("hsm", 0x8000_0004)] {
-            let d = root.join(name);
-            std::fs::create_dir(&d).expect("dir");
-            crate::tests::links::set_reparse_tag(&d, tag);
-        }
-
-        let fs = crate::infrastructure::local_filesystem::LocalFileSystem::new();
-        let totals = measure_tree(
-            &fs,
-            &VirtualPath::from_physical(root.clone()),
-            None,
-            &|_| {},
-            None,
-            None,
-        )
-        .expect("measure");
-
-        assert_eq!(totals.skipped_links, 2, "実際: {totals:?}");
-        assert_eq!(
-            totals.unreadable, 0,
-            "読めなかったのではなく飛ばした: {totals:?}"
-        );
-        assert_eq!(totals.dirs, 0);
-        assert_eq!(totals.files, 1);
-        assert_eq!(totals.bytes, 10);
-    }
-
     /// ユーザーが明示的に選んだ起点は、それ自体が reparse point でも 1 回は降りる。
     /// 「このジャンクションの中身は何バイトか」に 0 と答えるのは答えになっていない。
     #[test]

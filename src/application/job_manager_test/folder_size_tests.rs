@@ -408,3 +408,59 @@ fn folder_size_job_on_disk_substitutes_for_non_physical_target() {
     assert_eq!(last.alloc_unknown, 2);
     assert_eq!(last.allocated, 30);
 }
+
+/// フォルダーサイズ・ディスク使用量とも、実 FS（`LocalFileSystem`）で tag を合成した DFS link /
+/// HSM のフォルダーへ降りず、`skipped_links` に数える（#2409）。tag は `list_directory` に
+/// `0x410`＋tag で載り、中の列挙は担当フィルターが無いので 1920 で失敗する。
+///
+/// 落ちる条件: `measure_tree` のフォルダーの判定を `is_link_reparse_point()` に戻す（降りて 1920
+/// になり、`unreadable` 2・`dirs` 2 になる。修正前に実測）。Cloud tag は消せなくなるので合成しない。
+#[test]
+fn folder_size_job_skips_synthetic_opaque_reparse_folders() {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+    use crate::tests::links::set_reparse_tag;
+
+    let temp_dir = tempfile::TempDir::new().expect("tempdir");
+    let dir = temp_dir.path().join("target");
+    std::fs::create_dir(&dir).expect("フォルダー作成");
+    std::fs::write(dir.join("x.txt"), vec![7u8; 5000]).expect("ファイル作成");
+    for (name, tag) in [("dfs", 0x8000_000A), ("hsm", 0x8000_0004)] {
+        let d = dir.join(name);
+        std::fs::create_dir(&d).expect("フォルダー作成");
+        set_reparse_tag(&d, tag);
+    }
+
+    for on_disk in [false, true] {
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+        let collected: Arc<Mutex<Vec<FolderSizeEntry>>> = Arc::new(Mutex::new(Vec::new()));
+        let job = FolderSizeJob {
+            targets: vec![FolderSizeTarget {
+                path: VirtualPath::from_physical(dir.clone()),
+                name: "target".to_string(),
+                size: 0,
+                is_dir: true,
+                cache_key: None,
+                modified: None,
+            }],
+            fs,
+            collected: collected.clone(),
+            notifier: Arc::new(RecordingNotifier::default()),
+            mask: None,
+            on_disk,
+        };
+        assert!(run(&job, &AtomicBool::new(false)).is_ok());
+
+        let totals = collected.lock().unwrap()[0]
+            .outcome
+            .clone()
+            .expect("測れるはず");
+        assert_eq!(totals.skipped_links, 2, "on_disk={on_disk}: {totals:?}");
+        assert_eq!(
+            totals.unreadable, 0,
+            "on_disk={on_disk}: 読めなかったのではなく飛ばした: {totals:?}"
+        );
+        assert_eq!(totals.dirs, 0, "on_disk={on_disk}");
+        assert_eq!(totals.files, 1, "on_disk={on_disk}");
+        assert_eq!(totals.bytes, 5000, "on_disk={on_disk}");
+    }
+}
