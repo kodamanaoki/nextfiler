@@ -57,7 +57,10 @@ macro_rules! command_macros {
 
             /// 1 回の展開で**複数の値**へ広がるか（チェック項目の一覧）。
             ///
-            /// 作業ディレクトリのように 1 つの値しか受け取れない場所では使えない。
+            /// 作業ディレクトリのように 1 つの値しか受け取れない場所では、**実際に 2 件以上へ
+            /// 広がったとき**だけ使えない（#2395）。1 件に落ちる場面（チェックが 1 件以下の
+            /// とき。`$MF` は `per_item` の各回・ツリー起点も）では正当な 1 つのパスになるので、
+            /// 検査はこの属性ではなく値の件数で行う（`user_command_launch::working_dir_conflict`）。
             pub const fn is_multi_valued(self) -> bool {
                 match self { $( CommandMacro::$variant => $multi, )* }
             }
