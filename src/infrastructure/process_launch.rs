@@ -45,18 +45,40 @@ const BACKSLASH: u16 = b'\\' as u16;
 
 /// Win32 の引用規則で引数 1 個を囲んで `out` へ足す。
 ///
-/// 閉じ引用符の直前の `\` は引用符をエスケープしてしまうため、そこだけ倍にする
-/// （`C:\` → `"C:\\"`）。これを怠るとドライブ直下や末尾が `\` のパスで
-/// `CommandLineToArgvW` が引用符を食べ、起動先へ壊れたパス（`C:"`）が渡る。
+/// `CommandLineToArgvW` で元の 1 個の文字列へ戻る形にする。`\` は**直後が `"` のときだけ**
+/// 意味を持つので、そこだけ手当てする:
+///
+/// - 閉じ引用符の直前の `\` は引用符をエスケープしてしまうため倍にする（`C:\` → `"C:\\"`）。
+///   怠るとドライブ直下や末尾が `\` のパスで引用符が食われ、起動先へ壊れたパス（`C:"`）が渡る。
+/// - 値の中の `"` は `\"` にし、その直前に連なる `\` も倍にする（`a\"b` → `"a\\\"b"`）。
+///   パスには `"` が現れないので以前は扱っていなかったが、ユーザーコマンドの `$I`（#1537）は
+///   任意の入力を 1 引数として渡すため、`a" b` が `"a" b"` になって `a` と `b` の 2 引数に
+///   割れていた（PR #2394 レビュー P2）。
+///
+/// `"` を含まない値の出力はこれまでと同じ（パスの呼び出し元に影響しない）。
 pub fn push_quoted(out: &mut Vec<u16>, value: &OsStr) {
     use std::os::windows::ffi::OsStrExt;
 
-    let wide: Vec<u16> = value.encode_wide().collect();
-    let trailing = wide.iter().rev().take_while(|&&c| c == BACKSLASH).count();
-
     out.push(QUOTE);
-    out.extend_from_slice(&wide);
-    out.extend(std::iter::repeat_n(BACKSLASH, trailing));
+    let mut backslashes = 0usize;
+    for unit in value.encode_wide() {
+        match unit {
+            BACKSLASH => backslashes += 1,
+            QUOTE => {
+                // 連なる `\` を倍にし、`"` 自身もエスケープする。
+                out.extend(std::iter::repeat_n(BACKSLASH, backslashes * 2 + 1));
+                out.push(QUOTE);
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n(BACKSLASH, backslashes));
+                out.push(unit);
+                backslashes = 0;
+            }
+        }
+    }
+    // 閉じ引用符の直前に来る `\` は倍にする。
+    out.extend(std::iter::repeat_n(BACKSLASH, backslashes * 2));
     out.push(QUOTE);
 }
 
@@ -233,6 +255,62 @@ mod tests {
         let mut out = Vec::new();
         push_quoted(&mut out, Path::new(path).as_os_str());
         String::from_utf16(&out).expect("妥当な UTF-16")
+    }
+
+    /// `push_quoted` で囲んだ値が、`CommandLineToArgvW` で**元の 1 個の文字列**へ戻る
+    /// （PR #2394 レビュー P2）。
+    ///
+    /// 期待する綴りを手で並べるのではなく、起動先が実際に使う解析器へ通して往復で見る。
+    /// 綴りの表だと「書いた期待値ごと間違えた」を拾えない。先頭に実行ファイル役の引数を
+    /// 置くのは、`CommandLineToArgvW` が先頭の引数だけ別の規則（`\` を解釈しない）で読むため。
+    #[test]
+    fn quoted_values_round_trip_through_command_line_to_argv() {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::UI::Shell::CommandLineToArgvW;
+
+        for value in [
+            "plain",
+            "with space",
+            r"C:\",
+            r"C:\dir\",
+            r"C:\Program Files\x",
+            r#"a" b"#,
+            r#""quoted""#,
+            r#"a\"b"#,
+            r#"a\\"b"#,
+            r#"end\\"#,
+            r#"x\" y\"#,
+            "",
+        ] {
+            let mut line: Vec<u16> = "tool.exe ".encode_utf16().collect();
+            push_quoted(&mut line, OsStr::new(value));
+            line.push(0);
+
+            let mut argc = 0;
+            let argv = unsafe { CommandLineToArgvW(PCWSTR(line.as_ptr()), &mut argc) };
+            assert!(!argv.is_null(), "{value:?} の解析に失敗");
+            let args: Vec<String> = (0..argc as usize)
+                .map(|i| unsafe { (*argv.add(i)).to_string() }.expect("妥当な UTF-16"))
+                .collect();
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(argv.cast())));
+            }
+
+            assert_eq!(
+                args,
+                vec!["tool.exe".to_string(), value.to_string()],
+                "{value:?} が 1 個の引数として戻るべき（組み立て: {}）",
+                String::from_utf16_lossy(&line[..line.len() - 1])
+            );
+        }
+    }
+
+    /// `"` を含まない値（パス）の綴りは従来どおり（PR #2394 で引用規則を広げても変えない）。
+    #[test]
+    fn values_without_quotes_keep_their_spelling() {
+        assert_eq!(quoted(r"C:\"), r#""C:\\""#);
+        assert_eq!(quoted(r"C:\a b\c"), r#""C:\a b\c""#);
+        assert_eq!(quoted(r"\\server\share\"), r#""\\server\share\\""#);
     }
 
     /// [`safe_search_path`] に**現在ディレクトリを持ち込まない**（#1360 / PR #1629）。

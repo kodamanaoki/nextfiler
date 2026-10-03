@@ -25,6 +25,13 @@
 //! 埋めて起動すると、外部ツールは「引数が足りない」ではなく**別の対象**（多くはカレント
 //! ディレクトリ）に対して動いてしまう。
 //!
+//! # 環境変数と `$I`（#1537）
+//!
+//! `%NAME%` は定義されていれば値へ展開する（引数・作業ディレクトリ・実行ファイル）。未定義なら
+//! `%NAME%` のまま出す。展開結果は引用しない（利用者が `"%X%"` と書いて囲む）。差し込んだ
+//! マクロの値（パス）には展開を掛けない——ファイル名の `%` を守るため。`$I` の入力が空文字列
+//! のときは値なし扱いで起動しない（空の引数を渡すと外部ツールが別の対象で動くため）。
+//!
 //! # 1 件ずつ繰り返し起動する登録（#1345）
 //!
 //! [`MacroValues::per_marked_item`] が「チェック項目 1 件ぶんずつの値」の並びを作る。**何回
@@ -36,6 +43,7 @@
 use crate::domain::user_command::{CommandMacro, Token};
 use crate::infrastructure::process_launch::{push_quoted, spawn_detached, to_wide};
 use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use windows::Win32::System::Threading::PROCESS_CREATION_FLAGS;
 
@@ -62,6 +70,16 @@ pub struct MacroValues {
     pub marked: Vec<PathBuf>,
     /// 逆ペインのカレントフォルダー（`$O`）。1 ペイン表示なら `None`。
     pub other_pane: Option<PathBuf>,
+    /// 逆ペインのカーソル項目のフルパス（`$OF` / `$OC` / `$OX`）。1 ペイン表示・`..`・
+    /// ローカル実体でない場合は `None`。
+    pub other_focused: Option<PathBuf>,
+    /// 逆ペインのチェック項目すべて（`$MO`）。未チェックならカーソル項目 1 件が入る。
+    pub other_marked: Vec<PathBuf>,
+    /// `$I` の入力値。尋ねる前・空入力は `None`（空文字列は値なし扱い。空の引数を渡すと
+    /// 外部ツールが別の対象で動くため）。
+    pub input: Option<OsString>,
+    /// NextFiler の実行ファイルのフォルダー（`$~`）。
+    pub app_dir: Option<PathBuf>,
 }
 
 /// 値が無くて起動できなかったマクロ。UI はどれが足りないかを文言に差し込む。
@@ -80,7 +98,8 @@ impl MacroValues {
     /// チェック項目 1 件ぶんずつの値へ割る（#1345）。並びは [`marked`](Self::marked) の順。
     ///
     /// 各要素では `$F` / `$N` / `$MF` がその 1 件だけを指し、`$D` / `$O` は据え置く——
-    /// 場所を指すマクロは項目ごとに変わらない。
+    /// 場所を指すマクロは項目ごとに変わらない。逆ペインの値（`$OF` 系・`$MO`）・`$I`・`$~` も
+    /// 同じく据え置く（チェック項目 1 件ごとには変わらない）。
     ///
     /// # `focused_name` を引き継ぐ条件
     ///
@@ -103,6 +122,10 @@ impl MacroValues {
                 current_dir: self.current_dir.clone(),
                 marked: vec![path.clone()],
                 other_pane: self.other_pane.clone(),
+                other_focused: self.other_focused.clone(),
+                other_marked: self.other_marked.clone(),
+                input: self.input.clone(),
+                app_dir: self.app_dir.clone(),
             })
             .collect()
     }
@@ -130,6 +153,32 @@ impl MacroValues {
                 .map(|path| path.as_os_str().to_os_string())
                 .collect(),
             CommandMacro::OtherPane => self.one(self.other_pane.as_deref()),
+            CommandMacro::OtherFullPath => self.one(self.other_focused.as_deref()),
+            CommandMacro::OtherName => self.one(
+                self.other_focused
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map(Path::new),
+            ),
+            CommandMacro::OtherStem => self
+                .other_focused
+                .as_deref()
+                .and_then(Path::file_name)
+                .map(|name| vec![stem_of(name)])
+                .unwrap_or_default(),
+            CommandMacro::OtherMarked => self
+                .other_marked
+                .iter()
+                .map(|path| path.as_os_str().to_os_string())
+                .collect(),
+            // 空入力は値なし（空の引数で起動しない）。
+            CommandMacro::Input => self
+                .input
+                .iter()
+                .filter(|input| !input.is_empty())
+                .cloned()
+                .collect(),
+            CommandMacro::AppDir => self.one(self.app_dir.as_deref()),
         }
     }
 
@@ -140,16 +189,43 @@ impl MacroValues {
     }
 }
 
+/// ファイル名から拡張子を除いたもの（`$OX`）。規則は
+/// [`split_stem_ext`](crate::domain::file_name::split_stem_ext) と同じ（最後の `.` 以降が
+/// 拡張子。先頭ドットのみ・末尾ドットは拡張子扱いしない）。未対サロゲートを含みうるので
+/// `String` を通さず UTF-16 単位で処理する。
+fn stem_of(name: &OsStr) -> OsString {
+    let wide: Vec<u16> = name.encode_wide().collect();
+    let dot = u16::from(b'.');
+    let end = match wide.iter().rposition(|&unit| unit == dot) {
+        Some(index) if index > 0 && index + 1 < wide.len() => index,
+        _ => wide.len(),
+    };
+    OsString::from_wide(&wide[..end])
+}
+
+/// 環境変数の引き当て。注入できるようにして、テストが実環境に依存しないようにする。
+type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+
 /// `program` と展開済みテンプレートから、起動用のコマンドライン（NUL 終端）を組み立てる。
 fn command_line_for(
     program: &str,
     tokens: &[Token],
     values: &MacroValues,
 ) -> Result<Vec<u16>, MissingMacro> {
-    let mut command_line: Vec<u16> = Vec::new();
-    push_program(&mut command_line, program);
+    command_line_with(program, tokens, values, &|name| std::env::var_os(name))
+}
 
-    let args = expand(tokens, values, true)?;
+fn command_line_with(
+    program: &str,
+    tokens: &[Token],
+    values: &MacroValues,
+    env: EnvLookup<'_>,
+) -> Result<Vec<u16>, MissingMacro> {
+    let mut command_line: Vec<u16> = Vec::new();
+    let program = OsString::from_wide(&expand_env_only(program, env));
+    push_program(&mut command_line, &program);
+
+    let args = expand_with(tokens, values, true, env)?;
     if !args.is_empty() {
         command_line.push(SPACE);
         command_line.extend_from_slice(&args);
@@ -160,12 +236,37 @@ fn command_line_for(
 }
 
 /// 実行ファイルを 1 引数として置く。利用者が既に `"` で囲んでいればそのまま通す。
-fn push_program(out: &mut Vec<u16>, program: &str) {
-    if program.starts_with('"') {
-        out.extend(program.encode_utf16());
+fn push_program(out: &mut Vec<u16>, program: &OsStr) {
+    if program.encode_wide().next() == Some(u16::from(b'"')) {
+        out.extend(program.encode_wide());
     } else {
-        push_quoted(out, OsStr::new(program));
+        push_quoted(out, program);
     }
+}
+
+/// 環境変数 1 つぶんを UTF-16 で出す。未定義なら `%name%` のまま。
+fn push_env(out: &mut Vec<u16>, name: &str, env: EnvLookup<'_>) {
+    match env(name) {
+        Some(value) => out.extend(value.encode_wide()),
+        None => {
+            out.push(u16::from(b'%'));
+            out.extend(name.encode_utf16());
+            out.push(u16::from(b'%'));
+        }
+    }
+}
+
+/// `$` を解釈せず `%NAME%` だけを展開する（実行ファイルの欄用）。
+fn expand_env_only(text: &str, env: EnvLookup<'_>) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for token in crate::domain::user_command::parse_env_only(text) {
+        match token {
+            Token::Literal(text) => out.extend(text.encode_utf16()),
+            Token::Env(name) => push_env(&mut out, &name, env),
+            Token::Macro(_) => unreachable!("parse_env_only はマクロを返さない"),
+        }
+    }
+    out
 }
 
 /// トークン列を UTF-16 の文字列へ展開する。
@@ -173,15 +274,18 @@ fn push_program(out: &mut Vec<u16>, program: &str) {
 /// `quote_values` が真なら差し込む値を Win32 の引用規則で囲む（コマンドライン用）。作業
 /// ディレクトリのように「1 引数として解釈されない」文字列を作るときは囲まない——`"` ごと
 /// パスの一部として扱われ、存在しないディレクトリになる。
-fn expand(
+fn expand_with(
     tokens: &[Token],
     values: &MacroValues,
     quote_values: bool,
+    env: EnvLookup<'_>,
 ) -> Result<Vec<u16>, MissingMacro> {
     let mut out: Vec<u16> = Vec::new();
     for token in tokens {
         match token {
             Token::Literal(text) => out.extend(text.encode_utf16()),
+            // 展開結果は引用しない。差し込んだマクロの値には掛けない（下の腕で直接出す）。
+            Token::Env(name) => push_env(&mut out, name, env),
             Token::Macro(command_macro) => {
                 let expanded = values.values(*command_macro);
                 if expanded.is_empty() {
@@ -209,11 +313,19 @@ fn working_dir_for(
     template: Option<&str>,
     values: &MacroValues,
 ) -> Result<Option<Vec<u16>>, MissingMacro> {
+    working_dir_with(template, values, &|name| std::env::var_os(name))
+}
+
+fn working_dir_with(
+    template: Option<&str>,
+    values: &MacroValues,
+    env: EnvLookup<'_>,
+) -> Result<Option<Vec<u16>>, MissingMacro> {
     let Some(template) = template.filter(|t| !t.trim().is_empty()) else {
         return Ok(None);
     };
     let tokens = crate::domain::user_command::parse_template(template);
-    let mut expanded = expand(&tokens, values, false)?;
+    let mut expanded = expand_with(&tokens, values, false, env)?;
     if expanded.is_empty() {
         return Ok(None);
     }
@@ -583,5 +695,188 @@ mod tests {
             text(&command_line_for("tool.exe", &parse_template("$N"), &renamed).unwrap()),
             r#""tool.exe" "表示名""#
         );
+    }
+
+    fn with_other() -> MacroValues {
+        MacroValues {
+            other_focused: Some(PathBuf::from(r"D:\backup\x y.tar.gz")),
+            other_marked: vec![
+                PathBuf::from(r"D:\backup\x y.tar.gz"),
+                PathBuf::from(r"D:\backup\z.txt"),
+            ],
+            ..values()
+        }
+    }
+
+    /// 注入した環境変数 `X`→`VAL` だけが定義されている世界。
+    fn fake_env(name: &str) -> Option<OsString> {
+        (name == "X").then(|| OsString::from("VAL"))
+    }
+
+    fn built_with_env(program: &str, template: &str, values: &MacroValues) -> String {
+        text(
+            &command_line_with(program, &parse_template(template), values, &fake_env)
+                .expect("値は揃っている"),
+        )
+    }
+
+    /// 逆ペインのマクロは other_focused / other_marked から展開される（#1537）。
+    #[test]
+    fn other_pane_macros_expand_to_the_other_pane_values() {
+        let values = with_other();
+        assert_eq!(
+            text(&command_line_for("t.exe", &parse_template("$OF $OC $OX $MO"), &values).unwrap()),
+            r#""t.exe" "D:\backup\x y.tar.gz" "x y.tar.gz" "x y.tar" "D:\backup\x y.tar.gz" "D:\backup\z.txt""#
+        );
+    }
+
+    /// `$OX` は `split_stem_ext` と同じ規則（#1537）。
+    #[test]
+    fn other_stem_follows_split_stem_ext() {
+        for name in [
+            "a.txt",
+            "archive.tar.gz",
+            "noext",
+            ".gitignore",
+            "trailing.",
+            "dir.d",
+        ] {
+            let values = MacroValues {
+                other_focused: Some(PathBuf::from(format!(r"D:\{name}"))),
+                ..Default::default()
+            };
+            assert_eq!(
+                values.values(CommandMacro::OtherStem),
+                vec![OsString::from(
+                    crate::domain::file_name::split_stem_ext(name).0
+                )],
+                "{name}"
+            );
+        }
+        let table = [
+            ("a.txt", "a"),
+            ("archive.tar.gz", "archive.tar"),
+            ("noext", "noext"),
+            (".gitignore", ".gitignore"),
+            ("trailing.", "trailing."),
+        ];
+        for (name, stem) in table {
+            assert_eq!(stem_of(OsStr::new(name)), OsString::from(stem), "{name}");
+        }
+    }
+
+    /// 未対サロゲートを含む名前でも `$OX` は欠落・置換しない。
+    #[test]
+    fn other_stem_keeps_lone_surrogates() {
+        let raw = [0xD800, 0x002E, 0x0074];
+        assert_eq!(
+            stem_of(&OsString::from_wide(&raw)),
+            OsString::from_wide(&[0xD800])
+        );
+    }
+
+    #[test]
+    fn missing_other_focus_blocks_launch() {
+        let values = MacroValues {
+            other_focused: None,
+            other_marked: Vec::new(),
+            ..values()
+        };
+        assert_eq!(
+            command_line_for("t.exe", &parse_template("$OF"), &values),
+            Err(MissingMacro(CommandMacro::OtherFullPath))
+        );
+        assert_eq!(
+            command_line_for("t.exe", &parse_template("$MO"), &values),
+            Err(MissingMacro(CommandMacro::OtherMarked))
+        );
+    }
+
+    /// 空入力は値なし（空の引数で外部ツールを起こさない）。
+    #[test]
+    fn empty_input_is_missing() {
+        let empty = MacroValues {
+            input: Some(OsString::new()),
+            ..values()
+        };
+        assert_eq!(
+            command_line_for("t.exe", &parse_template("$I"), &empty),
+            Err(MissingMacro(CommandMacro::Input))
+        );
+        let some = MacroValues {
+            input: Some(OsString::from("x y")),
+            ..values()
+        };
+        assert_eq!(
+            text(&command_line_for("t.exe", &parse_template("$I"), &some).unwrap()),
+            r#""t.exe" "x y""#
+        );
+    }
+
+    #[test]
+    fn app_dir_expands() {
+        let values = MacroValues {
+            app_dir: Some(PathBuf::from(r"C:\Program Files\NextFiler")),
+            ..values()
+        };
+        assert_eq!(
+            text(&command_line_for("t.exe", &parse_template(r"$~\tool.exe"), &values).unwrap()),
+            r#""t.exe" "C:\Program Files\NextFiler"\tool.exe"#
+        );
+    }
+
+    /// リテラルの `%X%` は展開し、差し込んだパスの `%X%` は展開しない。
+    #[test]
+    fn env_vars_expand_in_literals_but_not_in_substituted_paths() {
+        let values = MacroValues {
+            focused: Some(PathBuf::from(r"C:\p\%X%.txt")),
+            ..values()
+        };
+        assert_eq!(
+            built_with_env("t.exe", "--a=%X% $F", &values),
+            r#""t.exe" --a=VAL "C:\p\%X%.txt""#
+        );
+    }
+
+    #[test]
+    fn undefined_env_var_stays_literal() {
+        assert_eq!(
+            built_with_env("t.exe", "--a=%NOPE%", &values()),
+            r#""t.exe" --a=%NOPE%"#
+        );
+    }
+
+    #[test]
+    fn env_vars_expand_in_program_and_working_dir() {
+        let values = values();
+        assert_eq!(
+            built_with_env(r"%X%\tool.exe", "", &values),
+            r#""VAL\tool.exe""#
+        );
+        assert_eq!(
+            built_with_env(r#""%X%\tool.exe""#, "", &values),
+            r#""VAL\tool.exe""#
+        );
+        let dir = working_dir_with(Some(r"%X%\w"), &values, &fake_env)
+            .unwrap()
+            .unwrap();
+        assert_eq!(text(&dir), r"VAL\w");
+    }
+
+    #[test]
+    fn per_marked_item_keeps_other_pane_and_input() {
+        let values = MacroValues {
+            input: Some(OsString::from("in")),
+            app_dir: Some(PathBuf::from(r"C:\app")),
+            ..with_other()
+        };
+        let split = values.per_marked_item();
+        assert_eq!(split.len(), 2);
+        for item in &split {
+            assert_eq!(item.other_focused, values.other_focused);
+            assert_eq!(item.other_marked, values.other_marked);
+            assert_eq!(item.input, values.input);
+            assert_eq!(item.app_dir, values.app_dir);
+        }
     }
 }

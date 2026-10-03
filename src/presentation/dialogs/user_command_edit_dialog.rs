@@ -48,7 +48,11 @@ const ID_ARGS_LABEL: i32 = 106;
 const ID_ARGS_EDIT: i32 = 107;
 const ID_WORKDIR_LABEL: i32 = 108;
 const ID_WORKDIR_EDIT: i32 = 109;
+/// 凡例の見出し（1 行・全幅）。マクロの行は下の 2 列へ分けて置く（#1537）。
 const ID_MACRO_LEGEND: i32 = 110;
+/// 凡例の左列・右列。スコープのチェックボックス（120〜）とぶつからない位置に置く。
+const ID_MACRO_LEGEND_LEFT: i32 = 130;
+const ID_MACRO_LEGEND_RIGHT: i32 = 131;
 const ID_PATTERNS_LABEL: i32 = 114;
 const ID_PATTERNS_EDIT: i32 = 115;
 const ID_WHEN_LABEL: i32 = 117;
@@ -63,8 +67,9 @@ const ID_SCOPE_CHECK_FIRST: i32 = 120;
 const ID_OK_BTN: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
-/// 引数テンプレートとマクロ凡例を並べるので、標準の 400 では狭い。
-const DIALOG_WIDTH: i32 = 480;
+/// 引数テンプレートとマクロ凡例を並べるので、標準の 400 では狭い。凡例を 2 列にした
+/// （#1537）ので、1 列あたりに「綴り — 説明」が折り返さず収まる幅として 600 にしてある。
+const DIALOG_WIDTH: i32 = 600;
 const MARGIN: i32 = 20;
 const FIELD_X: i32 = MARGIN;
 const FIELD_W: i32 = DIALOG_WIDTH - MARGIN * 2;
@@ -101,14 +106,24 @@ const CHECK_INDENT: i32 = 12;
 /// 足りなくなり、凡例（[`LEGEND_H`]）と同じ「足した分が静かに切れる」形になる。
 const SCOPE_BLOCK_H: i32 = CHECK_H * ContextMenuScope::ALL.len() as i32;
 const LEGEND_Y: i32 = SCOPE_FIRST_Y + SCOPE_BLOCK_H + FIELD_GAP;
-/// 凡例は「見出し 1 行 + マクロ 1 行ずつ」。行数から高さを出すので、マクロを足しても
+/// 凡例に並べる項目の数（マクロ全部 + 環境変数の 1 行, #1537）。
+const LEGEND_ENTRY_COUNT: usize = CommandMacro::ALL.len() + 1;
+/// 凡例の 1 列あたりの行数。項目を左列から先に詰め、左列が多い側になる。
+const LEGEND_ROWS: i32 = LEGEND_ENTRY_COUNT.div_ceil(2) as i32;
+const LEGEND_COLUMN_GAP: i32 = 16;
+const LEGEND_COLUMN_W: i32 = (FIELD_W - LEGEND_COLUMN_GAP) / 2;
+const LEGEND_BODY_Y: i32 = LEGEND_Y + LEGEND_LINE_H;
+/// 凡例は「見出し 1 行 + 2 列に分けたマクロの行」。行数から高さを出すので、マクロを足しても
 /// 切れない（定数で持つと足した分だけ静かに隠れる）。
+///
+/// 1 列だった頃は 1 マクロ 1 行で、#1537 でマクロが 11 個になると主モニター（150%）の
+/// 作業領域に収まらない高さになったため 2 列にした。
 ///
 /// 行の高さは**実測**（ダイアログフォントで 144dpi 実測 30px ＝ 96dpi 換算 20px）。
 /// ラベル 1 行分の [`LABEL_H`] を流用して 16〜18 に置くと、最後の 1 行が枠の下へ落ちて
 /// 静かに切れる——実際 16 では `$O` の行が出なかった（#867 の実機検証で発見）。
 const LEGEND_LINE_H: i32 = 20;
-const LEGEND_H: i32 = LEGEND_LINE_H * (CommandMacro::ALL.len() as i32 + 1);
+const LEGEND_H: i32 = LEGEND_LINE_H * (LEGEND_ROWS + 1);
 const BUTTON_Y: i32 = LEGEND_Y + LEGEND_H + FIELD_GAP + BUTTON_AREA_TOP_MARGIN;
 const BUTTON_AREA_TOP: i32 = BUTTON_Y - BUTTON_AREA_TOP_MARGIN;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12;
@@ -191,7 +206,21 @@ const FIELD_LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
         CHECK_H,
     ),
     (ID_SCOPE_LABEL, FIELD_X, SCOPE_LABEL_Y, FIELD_W, LABEL_H),
-    (ID_MACRO_LEGEND, FIELD_X, LEGEND_Y, FIELD_W, LEGEND_H),
+    (ID_MACRO_LEGEND, FIELD_X, LEGEND_Y, FIELD_W, LEGEND_LINE_H),
+    (
+        ID_MACRO_LEGEND_LEFT,
+        FIELD_X,
+        LEGEND_BODY_Y,
+        LEGEND_COLUMN_W,
+        LEGEND_LINE_H * LEGEND_ROWS,
+    ),
+    (
+        ID_MACRO_LEGEND_RIGHT,
+        FIELD_X + LEGEND_COLUMN_W + LEGEND_COLUMN_GAP,
+        LEGEND_BODY_Y,
+        LEGEND_COLUMN_W,
+        LEGEND_LINE_H * LEGEND_ROWS,
+    ),
 ];
 
 /// コントロール id がスコープのチェックボックス（#1440）なら、そのスコープを返す。
@@ -202,18 +231,28 @@ fn scope_at(ctrl_id: i32) -> Option<ContextMenuScope> {
     ContextMenuScope::ALL.get(index).copied()
 }
 
-/// 使えるマクロの一覧（1 行 1 マクロ）。[`CommandMacro::ALL`] から組み立てる。
-fn macro_legend() -> String {
-    let mut legend = crate::fl!("user-command-edit-macro-legend");
-    for command_macro in CommandMacro::ALL {
-        legend.push_str("\r\n");
-        legend.push_str(command_macro.spelling());
-        legend.push_str(" — ");
-        legend.push_str(&crate::infrastructure::i18n::tr(
-            command_macro.description_key(),
-        ));
-    }
-    legend
+/// 凡例の項目（1 項目 1 行）。[`CommandMacro::ALL`] の宣言順に並べ、最後に環境変数
+/// （`%NAME%`, #1537）の行を足す。
+fn legend_entries() -> Vec<String> {
+    CommandMacro::ALL
+        .iter()
+        .map(|command_macro| {
+            format!(
+                "{} — {}",
+                command_macro.spelling(),
+                crate::infrastructure::i18n::tr(command_macro.description_key())
+            )
+        })
+        .chain([crate::fl!("user-command-edit-macro-legend-env")])
+        .collect()
+}
+
+/// 凡例の左列・右列の本文。左列へ [`LEGEND_ROWS`] 件を先に詰め、残りを右列へ置く。
+fn legend_columns() -> (String, String) {
+    let entries = legend_entries();
+    let split = (LEGEND_ROWS as usize).min(entries.len());
+    let (left, right) = entries.split_at(split);
+    (left.join("\r\n"), right.join("\r\n"))
 }
 
 struct DialogState {
@@ -250,7 +289,9 @@ impl DialogState {
                 ID_WHEN_LABEL => crate::fl!("user-command-edit-label-when"),
                 ID_PER_ITEM_CHECK => crate::fl!("user-command-edit-label-per-item"),
                 ID_SCOPE_LABEL => crate::fl!("user-command-edit-label-context-menus"),
-                ID_MACRO_LEGEND => macro_legend(),
+                ID_MACRO_LEGEND => crate::fl!("user-command-edit-macro-legend"),
+                ID_MACRO_LEGEND_LEFT => legend_columns().0,
+                ID_MACRO_LEGEND_RIGHT => legend_columns().1,
                 _ => scope_at(ctrl_id)
                     .map(|scope| crate::infrastructure::i18n::tr(scope.label_key()))
                     .unwrap_or_default(),
@@ -831,27 +872,45 @@ mod tests {
             let _ = crate::infrastructure::i18n::init(None);
         });
 
-        let legend = macro_legend();
-        for command_macro in CommandMacro::ALL {
-            assert!(
-                legend.contains(command_macro.spelling()),
-                "{} が凡例に無い: {legend}",
-                command_macro.spelling()
-            );
-            let description = crate::infrastructure::i18n::tr(command_macro.description_key());
-            assert_ne!(
-                description,
-                command_macro.description_key(),
-                "{} の説明が i18n に無い（キーがそのまま返っている）",
-                command_macro.spelling()
-            );
-            assert!(legend.contains(&description), "{description} が凡例に無い");
-        }
+        // 左列・右列を宣言順に連結すると、マクロ全部 + 環境変数の行がこの順に並ぶ。
+        let (left, right) = legend_columns();
+        let lines: Vec<&str> = left.lines().chain(right.lines()).collect();
         assert_eq!(
-            legend.lines().count(),
-            CommandMacro::ALL.len() + 1,
-            "見出し 1 行 + マクロ 1 行ずつ"
+            lines.len(),
+            LEGEND_ENTRY_COUNT,
+            "マクロ 1 行ずつ + 環境変数の 1 行: {lines:#?}"
         );
+        assert_eq!(
+            left.lines().count(),
+            LEGEND_ROWS as usize,
+            "左列は確保した行数ちょうど"
+        );
+        assert!(
+            right.lines().count() <= LEGEND_ROWS as usize,
+            "右列が確保した行数を超えている"
+        );
+
+        // 欠けた i18n キーは ID そのままではなく `No localization for id: "..."` で返る
+        // （`i18n::tr` の doc）。以前はキーとの不一致だけを見ていて、説明の欠落を素通りしていた。
+        let untranslated = |text: &str| text.contains("No localization");
+        for (command_macro, line) in CommandMacro::ALL.iter().zip(&lines) {
+            // `$O` と `$OF` のように綴りが接頭辞で重なるので、`contains` ではなく行頭で見る。
+            let prefix = format!("{} — ", command_macro.spelling());
+            assert!(
+                line.starts_with(&prefix),
+                "{} の行が宣言順の位置に無い: {line}",
+                command_macro.spelling()
+            );
+            assert!(
+                !untranslated(line),
+                "{} の説明が i18n に無い: {line}",
+                command_macro.spelling()
+            );
+        }
+        let env_line = lines.last().expect("環境変数の行");
+        assert!(env_line.contains('%'), "最後は環境変数の行: {env_line}");
+        assert!(!untranslated(env_line), "環境変数の行が i18n に無い");
+        assert!(!untranslated(&crate::fl!("user-command-edit-macro-legend")));
     }
 
     /// スコープのチェックボックスは [`ContextMenuScope::ALL`] から作る（#1440）。
@@ -973,10 +1032,24 @@ mod tests {
     /// そちらは実機の描画でしか確かめられない（#867 の検証で実測して 20 にした）。
     #[test]
     fn the_legend_area_grows_with_the_macro_count() {
+        assert_eq!(LEGEND_ENTRY_COUNT, CommandMacro::ALL.len() + 1);
         assert_eq!(
             LEGEND_H,
-            LEGEND_LINE_H * (CommandMacro::ALL.len() as i32 + 1)
+            LEGEND_LINE_H * ((CommandMacro::ALL.len() as i32 + 2) / 2 + 1)
         );
+        // 2 列のどちらも確保した行数に収まる（左列へ多い側を詰める）。
+        const { assert!(LEGEND_ROWS * 2 >= LEGEND_ENTRY_COUNT as i32) };
+        // 列どうしが重ならず、右列がダイアログの内側に収まる。
+        const { assert!(LEGEND_COLUMN_W * 2 + LEGEND_COLUMN_GAP <= FIELD_W) };
+        // 主モニター（2560x1440 @150% ＝ 960 DIP、タスクバーを除く作業領域は約 912）に
+        // タイトルバーごと収まる高さ。1 列のまま #1537 のマクロを足すと 876 になり、
+        // タイトルバー込みで作業領域をはみ出していた。
+        const {
+            assert!(
+                DIALOG_CLIENT_HEIGHT <= 820,
+                "主モニターの作業領域に収まらない"
+            )
+        };
         const { assert!(BUTTON_Y > LEGEND_Y + LEGEND_H, "ボタンが凡例に重なっている") };
         const {
             assert!(
