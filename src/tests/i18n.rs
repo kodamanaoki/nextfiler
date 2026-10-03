@@ -38,16 +38,16 @@ pub fn init_i18n() {
 mod tests {
     use super::*;
 
-    /// 解決結果と比べる、ftl に実在する引数なしキー。
+    /// 解決結果と比べる、ftl に実在する引数なしキー。解決も比較もこの 1 つから引く。
     const PROBE_KEY: &str = "common-ok";
 
-    /// 補助が no-op だと、`fl!` が訳文でなくキーを返して落ちる。
-    /// 単独実行（他テストが先に初期化しない状態）で意味を持つ。
+    /// 2 回呼んでも壊れず、呼んだ後は実際に訳文が返る（キーのままではない）。
+    /// ローダーが入っていることは `init_i18n` 自身が assert するので、ここが見るのは解決結果。
     #[test]
     fn init_i18n_leaves_the_loader_initialized() {
         init_i18n();
         init_i18n();
-        let resolved = crate::fl!("common-ok");
+        let resolved = crate::infrastructure::i18n::tr(PROBE_KEY);
         assert_ne!(resolved, PROBE_KEY, "キーのままなら未初期化");
     }
 }

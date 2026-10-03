@@ -10,11 +10,10 @@
 //!
 //! # 縛りの形
 //!
-//! - `src/` の Rust ファイルで、コメントと文字列リテラルを潰したソースに直接呼び出しの
-//!   形が現れてよいのは許可リスト（製品の起動 `src/main.rs` と集約先 `src/tests/i18n.rs`）
-//!   だけ。
-//! - 各テストモジュールが持っていた局所の初期化ガード（`Once` の静的変数）の識別子が
-//!   `src/` に現れない。
+//! `src/` の Rust ファイルで、コメントと文字列リテラルを潰したソースに直接呼び出しの
+//! 形が現れてよいのは許可リスト（製品の起動 `src/main.rs` と集約先 `src/tests/i18n.rs`）
+//! だけ。各テストモジュールが持っていた局所の `Once` ガードは、どんな名前で書いても中で
+//! 直接呼ぶしかないので、この 1 本で捕まる。
 //!
 //! # 対象にしないもの
 //!
@@ -29,11 +28,6 @@ use common::{lex, line_of, rel, rust_files};
 /// 直接呼び出しの目印。ソースに連続して書かないよう実行時に組み立てる。
 fn banned_call() -> String {
     format!("{}{}", "i18n::in", "it(")
-}
-
-/// 局所ガードの識別子。同上。
-fn banned_guard() -> String {
-    format!("{}{}", "INIT_", "I18N")
 }
 
 /// 許可リスト。腐っていないことは [`the_allow_list_is_alive`] が見る。
@@ -82,23 +76,6 @@ fn no_test_calls_i18n_init_directly() {
 }
 
 #[test]
-fn no_local_init_guard_remains() {
-    let needle = banned_guard();
-    let mut offenders = Vec::new();
-    for (path, text) in src_files() {
-        for line in violations(&text, &needle) {
-            offenders.push(format!("  {path}:{line}"));
-        }
-    }
-    assert!(
-        offenders.is_empty(),
-        "テストモジュール局所の i18n 初期化ガードが残っている（#2404）:\n{}\n\
-         `crate::tests::i18n::init_i18n()` に寄せる。",
-        offenders.join("\n")
-    );
-}
-
-#[test]
 fn the_allow_list_is_alive() {
     let needle = banned_call();
     let files = src_files();
@@ -135,11 +112,4 @@ fn extractor_does_not_match_the_sanctioned_helper() {
     let needle = banned_call();
     let src = "fn f() { crate::tests::i18n::init_i18n(); }";
     assert!(violations(src, &needle).is_empty());
-}
-
-#[test]
-fn extractor_detects_the_local_guard() {
-    let guard = banned_guard();
-    let src = format!("static {guard}: Once = Once::new();");
-    assert_eq!(violations(&src, &guard), vec![1]);
 }
