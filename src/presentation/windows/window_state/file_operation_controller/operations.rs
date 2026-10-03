@@ -771,6 +771,11 @@ impl FileOperationController {
     /// 宛先になる（ツリー側は疑似ルートを除外していたが、一覧側にその除外が無かった）。
     /// `None` を受けた `submit_transfer` はその move を非可逆として記録する——外部ドロップで
     /// 複数の親が混ざるとき（`common_parent` が `None`）とまったく同じ扱い。
+    ///
+    /// **Shell 一覧（`shell:Desktop` 等, ごみ箱を除く）では行の物理的な親**（#2408）。カレントの
+    /// 解析名（`::{GUID}`）は戻し先にならないので、選択全体の親が全件で一致するときだけ返す。
+    /// 親は条件付き・除外してのコピー / 移動で落とす前の選択から求めるので、落とした行だけが
+    /// 別の親にあると `None`（戻せない側）へ倒れる——誤った場所へ戻す側には外れない。
     pub(super) fn selection_src_parent(state: &WindowState) -> Option<PathBuf> {
         Self::selection_src_parent_for(state, state.ui.layout_state.last_focused_pane)
     }
@@ -13864,7 +13869,8 @@ mod tests {
 
     /// ごみ箱（基点にした検索を含む）の選択は転送の出所にならない（#2408）。行の
     /// `C:\$Recycle.Bin\…` を実パスとして通すと、元の名前でない内部表現のまま複製・移動される。
-    /// Shell 一覧の分岐へ入れる順序が `is_recycle_bin` より前だと、ここが `Ok` になって落ちる。
+    /// ごみ箱の判定が無い／Shell 一覧の分岐より後ろだと、ごみ箱そのもの（`Shell`）は Shell 一覧の
+    /// 分岐で `NotFileSystemRows` に、ごみ箱基点の検索（`Search`）は通常の分岐で `Ok` になって落ちる。
     #[test]
     fn a_recycle_bin_listing_refuses_transfer_sources() {
         use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
@@ -13964,6 +13970,62 @@ mod tests {
         );
         assert!(
             FileOperationController::drag_source_virtual_entries(&bin, HWND::default()).is_none()
+        );
+    }
+
+    /// Shell 一覧からの削除は実体（ローカル FS）に対して成立し、実パスでない行が混ざれば選択全体を
+    /// 断る（#2408）。ペインの現在 FS は書き込み手段の無い FS（`ShellFileSystem` の代役）に差し替える。
+    ///
+    /// ペインの FS を出所にする旧形は読み取り専用ガードで止まり、確認ダイアログが出ない（`None`）
+    /// ので 1 つ目の表明で落ちる。`::{GUID}` の行を黙って落として残りを消す形は 2 つ目で落ちる。
+    #[test]
+    fn delete_from_a_shell_listing_reaches_the_local_fs_and_refuses_non_filesystem_rows() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::tests::mocks::{MockFileSystem, MockReadOnlyFs};
+        use std::sync::Arc;
+
+        let desktop =
+            VirtualPath::from_shell("::{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}".to_string());
+        let read_only_pane = |state: &mut WindowState| {
+            state.ui.pane_manager.panes[1]
+                .active_tab_mut()
+                .navigator
+                .set_current_fs_for_test(Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![]))));
+        };
+
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            Arc::new(MockFileSystem::new(vec![])),
+            desktop.clone(),
+            &[DESKTOP_ROW],
+            None,
+        );
+        read_only_pane(&mut state);
+        let _rx = attach_listing_job_manager(&mut state);
+        dialogs.push_delete_confirm_result(false);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
+        assert_eq!(
+            *dialogs.delete_confirm_permanent.lock().unwrap(),
+            Some(false),
+            "実パスの行はローカル FS を出所にして削除の確認まで届く"
+        );
+
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            Arc::new(MockFileSystem::new(vec![])),
+            desktop,
+            &[DESKTOP_ROW, "::{21EC2020-3AEA-1069-A2DD-08002B30309D}"],
+            None,
+        );
+        read_only_pane(&mut state);
+        let _rx = attach_listing_job_manager(&mut state);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
+        assert_eq!(
+            *dialogs.delete_confirm_permanent.lock().unwrap(),
+            None,
+            "実パスでない行が混ざれば、確認を出す前に選択全体を断る"
         );
     }
 

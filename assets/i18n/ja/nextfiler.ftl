@@ -406,7 +406,7 @@ error-source-fs-unavailable = 転送元の場所を開けませんでした。�
 # 横断集約一覧で FS を解決できない行があるとき（#2115）。件数と先頭の名前を載せる
 error-source-rows-unresolvable = 「{$name}」の場所を開けませんでした（解決できない行: {$count} 件）。接続やサインインの状態を確認してください
 # Shell 一覧（shell:Desktop 等）・ごみ箱の選択を転送の出所にできないとき（#2408）
-error-source-recycle-bin-items = ごみ箱の項目はコピー・移動できません。先に元に戻してください
+error-source-recycle-bin-items = ごみ箱の項目はこの操作の対象にできません。先に元に戻してください
 error-source-rows-not-filesystem = 「{$name}」はファイルシステム上の場所ではないため操作できません（{$count} 件）
 # 別名でコピー / 移動（#1473）は 1 件だけを対象にする。複数のワイルドカード変換は第 2 段階。
 error-transfer-as-single-only = 別名でコピー / 移動は 1 件だけ選んで実行してください
