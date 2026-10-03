@@ -204,7 +204,7 @@ rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT).expect("結果が届�
 - **期待値にキーを直書きしない。** `fl!` / `i18n::tr` / `i18n::resolved_like` で期待値を作る
   （`tests/i18n_key_expectation_test.rs`）。
 - **単独実行で落ちるテストは `tools/audit_test_isolation.ps1` で洗い出せる。** lib テストを
-  1 本ずつ別プロセスで流す手動の監査（全件で十数分。CI では回さない）。#2401 の実行順依存は
+  1 本ずつ別プロセスで流す手動の監査（全件約 9,500 本・20 並列で 2 分弱。CI では回さない）。#2401 の実行順依存は
   これで検出できる。
 
 ---
