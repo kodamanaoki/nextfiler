@@ -2256,3 +2256,97 @@ fn excluded_listing_failure_is_reported_not_carried() {
         .expect("読めなかった枝は一覧に載る");
     assert_eq!(row.rel_dir, vec!["src".to_string()]);
 }
+
+// ---- 中身を透過的に読める reparse tag（重複除去など。#2402） ----
+
+/// `dir` の直下にファイルだけを `(名前, reparse tag)` で仕込む。属性は `REPARSE | ARCHIVE`
+/// （tag は合成なので、運ばれることはモックで確かめる——実 FS で読むと 1920 で失敗する）。
+fn put_dir_tagged_files(mock: &MockFileSystem, dir: &str, files: &[(&str, u32)]) {
+    let dir = PathBuf::from(dir);
+    mock.mark_as_dir(dir.clone());
+    let items = files
+        .iter()
+        .map(|(name, tag)| {
+            let path = dir.join(name);
+            mock.set_read_data(path.clone(), b"x".to_vec());
+            FileItem::new(
+                (*name).to_string(),
+                path,
+                FileType::File,
+                1,
+                None,
+                REPARSE | 0x20,
+            )
+            .with_reparse_tag(*tag)
+        })
+        .collect();
+    mock.set_directory_listing(dir, items);
+}
+
+const DEDUP_TAG: u32 = 0x8000_0013;
+const AF_UNIX_TAG: u32 = 0x8000_0023;
+
+/// 降下集約（集中複写）の展開は、重複除去の子を運ぶ項目に入れ、未完了に載せない。読めない
+/// tag（AF_UNIX）の子は今までどおり Skipped として載せる。
+///
+/// 落ちる条件: 降下集約の子の判定を `is_reparse_point()` に戻す。
+#[test]
+fn the_flatten_descent_carries_a_dedup_child() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir_tagged_files(
+        &fs,
+        "C:\\proj\\img",
+        &[("dedup.bin", DEDUP_TAG), ("sock", AF_UNIX_TAG)],
+    );
+
+    let (res, report) = run_job_report(copy_job(
+        vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
+        &fs_dyn,
+    ));
+    res.expect("コピーは成功するべき");
+
+    let mut srcs: Vec<PathBuf> = copied(&fs).into_iter().flat_map(|(s, _)| s).collect();
+    srcs.sort();
+    assert_eq!(srcs, vec![PathBuf::from("C:\\proj\\img\\dedup.bin")]);
+    assert_eq!(
+        report,
+        vec![(
+            PathBuf::from("C:\\proj\\img\\sock"),
+            UnfinishedKind::Skipped
+        )],
+        "未完了に載るのは読めない tag の子だけ"
+    );
+}
+
+/// 保持フィルターの展開も、重複除去の子を運ぶ項目に入れ、未完了に載せない。
+///
+/// 落ちる条件: 保持フィルター展開の子の判定を `is_reparse_point()` に戻す。
+#[test]
+fn the_masked_expansion_carries_a_dedup_child() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir_tagged_files(
+        &fs,
+        "C:\\proj\\a",
+        &[("dedup.bin", DEDUP_TAG), ("sock.bin", AF_UNIX_TAG)],
+    );
+
+    let (res, report) = run_job_report(copy_job(
+        vec![masked_dir("C:\\proj\\a", "*.bin", &fs_dyn)],
+        &fs_dyn,
+    ));
+    res.expect("コピーは成功するべき");
+
+    let mut srcs: Vec<PathBuf> = copied(&fs).into_iter().flat_map(|(s, _)| s).collect();
+    srcs.sort();
+    assert_eq!(srcs, vec![PathBuf::from("C:\\proj\\a\\dedup.bin")]);
+    assert_eq!(
+        report,
+        vec![(
+            PathBuf::from("C:\\proj\\a\\sock.bin"),
+            UnfinishedKind::Skipped
+        )],
+        "未完了に載るのは読めない tag の子だけ"
+    );
+}

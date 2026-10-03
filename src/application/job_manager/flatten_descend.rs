@@ -472,7 +472,8 @@ pub(super) fn expand_descended(
                 if child.file_type == FileType::ParentDir {
                     continue;
                 }
-                if child.is_reparse_point() {
+                // 中身を透過的に読める tag（重複除去など）は実体なので運ぶ（#2402）。
+                if child.is_opaque_reparse_point() {
                     log::warn!(
                         "降下集約は起点より下の reparse point へ降りない（#1516）: {:?}",
                         child.path
@@ -800,7 +801,8 @@ fn expand_masked(
             if child.file_type == FileType::ParentDir {
                 continue;
             }
-            if child.is_reparse_point() {
+            // 中身を透過的に読める tag（重複除去など）は実体なので運ぶ（#2402）。
+            if child.is_opaque_reparse_point() {
                 log::warn!(
                     "保持フィルターの展開は起点より下の reparse point へ降りない（#1516）: {:?}",
                     child.path

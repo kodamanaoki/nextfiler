@@ -9,9 +9,11 @@
 //! 材料にするため、両方から使えるところへ置いた。
 
 use super::*;
+use crate::domain::file_system::FileType;
 use crate::infrastructure::com_scope::ComScope;
 use crate::tests::links::{
-    is_reparse_point, link_is_gone, make_junction, try_dir_symlink, try_file_symlink,
+    is_reparse_point, link_is_gone, make_junction, set_reparse_tag, try_dir_symlink,
+    try_file_symlink,
 };
 use crate::tests::recycle_bin::{Recycled, SweptTempDir, temp_dir};
 use std::path::PathBuf;
@@ -119,6 +121,47 @@ fn list_directory_carries_reparse_tag_for_junction() {
     let f = find("targetfile.txt");
     assert_eq!(f.reparse_tag, 0);
     assert!(!f.is_link_reparse_point());
+}
+
+/// 重複除去（0x8000_0013）tag のファイルは `File` 型、リンク系の tag（AF_UNIX 0x8000_0023）は
+/// `Symlink` 型で返る。一覧（`list_directory`）と単項目取得（`get_item`）の**両方**で（#2402）。
+///
+/// 落ちる条件: `query.rs` の分類を reparse 属性だけの判定へ戻す、または一覧／単項目の
+/// どちらかの分類だけ書き漏らす。合成 tag のファイルは読むと 1920 になるので内容は読まない。
+#[test]
+fn list_directory_types_a_dedup_tagged_file_as_file() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let dedup = fx.root.join("dedup.bin");
+    let unix = fx.root.join("afunix.bin");
+    std::fs::write(&dedup, b"x").expect("dedup file");
+    std::fs::write(&unix, b"x").expect("afunix file");
+    set_reparse_tag(&dedup, 0x8000_0013);
+    set_reparse_tag(&unix, 0x8000_0023);
+
+    let fs = LocalFileSystem::new();
+    let mut sink = crate::domain::file_system::VecSink::default();
+    fs.list_directory(&fx.root, &mut sink, None).expect("list");
+    let find = |name: &str| {
+        sink.items
+            .iter()
+            .find(|i| i.name == name)
+            .unwrap_or_else(|| panic!("{name} が一覧に無い"))
+            .clone()
+    };
+
+    let check = |d: &FileItem, u: &FileItem, via: &str| {
+        assert_eq!(d.file_type, FileType::File, "{via}: dedup は File");
+        assert_eq!(d.reparse_tag, 0x8000_0013, "{via}");
+        assert!(d.is_reparse_point(), "{via}");
+        assert!(!d.is_opaque_reparse_point(), "{via}");
+        assert_eq!(u.file_type, FileType::Symlink, "{via}: AF_UNIX は Symlink");
+        assert!(u.is_opaque_reparse_point(), "{via}");
+    };
+    check(&find("dedup.bin"), &find("afunix.bin"), "list_directory");
+    let d = fs.get_item(&dedup).expect("get_item dedup");
+    let u = fs.get_item(&unix).expect("get_item afunix");
+    check(&d, &u, "get_item");
 }
 
 // ---------------------------------------------------------------- 削除

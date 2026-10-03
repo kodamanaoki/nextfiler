@@ -457,7 +457,9 @@ pub fn collect_entries(
             // 省略した事実は由来する上位項目に記録して返す。これを伝えないと、外部 MOVE の完了で
             // その上位項目が削除され、宛先に作られていないリンクが黙って失われる
             // （`post_move_delete_if_needed` が読む。`copy_one_item` の `skipped_descendant` と同じ）。
-            if child.file_type == FileType::Symlink || child.is_reparse_point() {
+            //
+            // 中身を透過的に読める tag（重複除去など）は実体なので運ぶ（#2402）。
+            if child.file_type == FileType::Symlink || child.is_opaque_reparse_point() {
                 retain_top(&mut retained_tops, top_index);
                 continue;
             }
@@ -504,6 +506,8 @@ mod tests {
         stat_calls: AtomicUsize,
         /// 列挙 1 回あたりの擬似的な遅さ。
         delay: Duration,
+        /// 名前 → reparse tag。該当する子は `REPARSE_POINT | ARCHIVE` 属性とその tag を付けて返す。
+        tags: Vec<(&'static str, u32)>,
     }
 
     impl CountingFs {
@@ -513,6 +517,17 @@ mod tests {
 
         fn with_stats(tree: Tree, stats: Stats) -> Arc<Self> {
             Self::build(tree, stats, Duration::ZERO)
+        }
+
+        fn with_tags(tree: Tree, tags: Vec<(&'static str, u32)>) -> Arc<Self> {
+            Arc::new(Self {
+                tree,
+                stats: Vec::new(),
+                list_calls: AtomicUsize::new(0),
+                stat_calls: AtomicUsize::new(0),
+                delay: Duration::ZERO,
+                tags,
+            })
         }
 
         fn slow(tree: Tree, delay: Duration) -> Arc<Self> {
@@ -526,6 +541,7 @@ mod tests {
                 list_calls: AtomicUsize::new(0),
                 stat_calls: AtomicUsize::new(0),
                 delay,
+                tags: Vec::new(),
             })
         }
     }
@@ -557,14 +573,19 @@ mod tests {
             let items = children
                 .iter()
                 .map(|(name, file_type, size)| {
-                    FileItem::new(
+                    let tag = self.tags.iter().find(|(n, _)| n == name).map(|(_, t)| *t);
+                    let item = FileItem::new(
                         (*name).to_string(),
                         PathBuf::from(format!("{key}/{name}")),
                         *file_type,
                         *size,
                         None,
-                        0,
-                    )
+                        if tag.is_some() { 0x420 } else { 0 },
+                    );
+                    match tag {
+                        Some(tag) => item.with_reparse_tag(tag),
+                        None => item,
+                    }
                 })
                 .collect();
             sink.push_batch(items);
@@ -731,6 +752,52 @@ mod tests {
             fs.stat_calls.load(Ordering::SeqCst),
             0,
             "弾く前に stat しない"
+        );
+    }
+
+    /// 中身を透過的に読める tag（重複除去）の子は実体として記述子に載り、上位項目を
+    /// `retained_tops` に入れない。読めない tag（AF_UNIX）の子は従来どおり落として帰属させる
+    /// （#2402）。
+    ///
+    /// 落ちる条件: 収集の判定を `is_reparse_point()` に戻す。
+    #[test]
+    fn a_dedup_child_is_collected_but_an_unreadable_tag_is_not() {
+        let fs = CountingFs::with_tags(
+            vec![(
+                "x://d",
+                vec![
+                    ("dedup.bin", FileType::File, 4),
+                    ("sock", FileType::File, 0),
+                    ("f.txt", FileType::File, 1),
+                ],
+            )],
+            vec![("dedup.bin", 0x8000_0013), ("sock", 0x8000_0023)],
+        );
+        let out =
+            collect_entries(fs.as_ref(), &[dir("d", "x://d")], &AtomicBool::new(false)).unwrap();
+        let mut got = names(&out);
+        got.sort();
+        assert_eq!(got, vec!["d", "d\\dedup.bin", "d\\f.txt"]);
+        assert_eq!(
+            out.retained_tops,
+            vec![0],
+            "AF_UNIX を落としたので上位項目は残る"
+        );
+
+        let only_dedup = CountingFs::with_tags(
+            vec![("x://d", vec![("dedup.bin", FileType::File, 4)])],
+            vec![("dedup.bin", 0x8000_0013)],
+        );
+        let out = collect_entries(
+            only_dedup.as_ref(),
+            &[dir("d", "x://d")],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(names(&out), vec!["d", "d\\dedup.bin"]);
+        assert!(
+            out.retained_tops.is_empty(),
+            "重複除去の子は運ぶので出所の削除を止めない"
         );
     }
 

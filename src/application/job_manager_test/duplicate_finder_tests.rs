@@ -361,6 +361,55 @@ fn reparse_points_are_skipped_and_counted() {
     );
 }
 
+/// 重複除去ファイル（reparse だが中身を透過的に読める）は候補に入り、同内容の通常ファイルと
+/// 組になる。読めない tag（AppExecLink）は従来どおり数えて飛ばす（#2402）。
+///
+/// 名前代理でない opaque なフォルダー（DFS link）へも降りない。AppExecLink は `Symlink` 型なので
+/// 種別の側でも止まるが、DFS link は `Directory` 型なので reparse の判定だけが止める。
+///
+/// 落ちる条件: 重複検索 `walk` の判定を `is_reparse_point()` に戻す（重複除去が組に入らない）、
+/// または `is_link_reparse_point()` へ緩める（DFS link の中の同内容ファイルが組に入る）。
+#[test]
+fn a_dedup_file_is_a_candidate_but_an_app_exec_link_is_skipped() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_read_data(path("dedup.bin"), b"payload".to_vec());
+    fs.set_read_data(path("exec.exe"), b"payload".to_vec());
+    let dedup = file_item("dedup.bin", 7, REPARSE | 0x20).with_reparse_tag(0x8000_0013);
+    let app_exec = {
+        let p = path("exec.exe");
+        FileItem::new(
+            "exec.exe".to_string(),
+            p,
+            FileType::Symlink,
+            7,
+            None,
+            REPARSE | 0x20,
+        )
+        .with_reparse_tag(0x8000_001B)
+    };
+    let dfs_link = dir_item("dfs", REPARSE | 0x10).with_reparse_tag(0x8000_000A);
+    fs.set_directory_listing(path("dfs"), vec![place(&fs, r"dfs\b.txt", b"payload")]);
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![place(&fs, "a.txt", b"payload"), dedup, app_exec, dfs_link],
+    );
+
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    assert!(
+        run(&scan_job(&fs, &collected), &AtomicBool::new(false))
+            .0
+            .is_ok()
+    );
+
+    let scan = collected.lock().unwrap().clone();
+    assert_eq!(
+        group_names(&scan),
+        vec![vec!["a.txt", "dedup.bin"]],
+        "重複除去ファイルは実体として組に入る"
+    );
+    assert_eq!(scan.skipped_links, 2, "AppExecLink と DFS link を数える");
+}
+
 /// **属性ビットを持たない FS のリンクも対象外にする。**
 ///
 /// SFTP / FTP はリンクを `FileType::Symlink` + `attributes = 0` で返す（属性ビットは
