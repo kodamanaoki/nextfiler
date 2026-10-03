@@ -1913,3 +1913,94 @@ fn probe_new_item_uac_denied() {
     });
     report_b("E4 dir newdir（UAC を拒否）", &r, &pr, n, &sb);
 }
+
+/// 異常名を直した改名の Undo（`RenameIntent::RestoreName`）は、改名の後で場所が管理者の権限を
+/// 要するようになると、昇格せずアクセス拒否で失敗する（#2377）。
+///
+/// 前向きも戻しも同じ親での `rename_without_shell`（`MoveFileExW`）なので、権限の条件は対称——
+/// 保護された場所では前向きの改名が先に拒まれて記録が積まれない。届くのは前向きの後で権限が
+/// 変わったときだけ。失敗は何度やっても同じで、対象は直した名前のまま残る。履歴の記録は元の
+/// スタックへ戻り（`apply_completion` の `Unchanged`）、権限が戻れば同じ Undo で戻せる。
+/// 砂場は [`Sandbox`] と同じ DACL だが、**改名の後で**絞るので自前で作る。
+#[test]
+#[ignore = "実 FS の DACL を変えるライブ検証（#2377）"]
+fn probe_restore_abnormal_name_after_acl_change() {
+    use crate::domain::error::AppError;
+    use crate::domain::file_system::RenameIntent;
+
+    let _com = ComScope::new();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("d");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(format!(r"\\?\{}\dot.", dir.display()), b"x").unwrap();
+
+    // 書ける間に異常名を直す（前向きの改名）。
+    let forward = crud::rename_batch(
+        &[(dir.join("dot."), "dot_x".into())],
+        RenameIntent::NewName,
+        owner(),
+        None,
+        None,
+    );
+    assert_eq!(forward.renamed, vec![0], "forward: {:?}", forward.error);
+
+    // その後で場所を管理者だけが書けるようにする。
+    let out = Command::new("icacls")
+        .arg(&dir)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-545:(OI)(CI)RX",
+        ])
+        .output()
+        .expect("icacls");
+    assert!(out.status.success(), "icacls: {:?}", out);
+    let reset = || {
+        let _ = Command::new("icacls")
+            .arg(&dir)
+            .args(["/reset", "/T", "/C", "/Q"])
+            .output();
+    };
+    if std::fs::write(dir.join("probe.txt"), b"x").is_ok() {
+        reset();
+        panic!("砂場に書けてしまう（昇格済みで実行している？）");
+    }
+
+    // Undo の戻しを 2 回（再試行でも進まないことを見る）。
+    let results: Vec<_> = (0..2)
+        .map(|_| {
+            crud::rename_batch(
+                &[(dir.join("dot_x"), "dot.".into())],
+                RenameIntent::RestoreName,
+                owner(),
+                None,
+                None,
+            )
+        })
+        .collect();
+    reset();
+    let left: Vec<_> = std::fs::read_dir(format!(r"\\?\{}", dir.display()))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    println!(
+        "restore: {:?}",
+        results
+            .iter()
+            .map(|r| (&r.renamed, &r.error))
+            .collect::<Vec<_>>()
+    );
+    println!("left: {:?}", left);
+
+    for r in &results {
+        assert!(r.renamed.is_empty());
+        assert!(
+            matches!(r.error, Some(AppError::WriteAccessDenied(_))),
+            "{:?}",
+            r.error
+        );
+    }
+    assert_eq!(left, vec![std::ffi::OsString::from("dot_x")]);
+}
