@@ -848,6 +848,11 @@ impl UserCommandController {
         // 並ぶだけになる（外部ツール側は成功するので、事故に見えない形で事故になる）。
         // 「実際に使っているマクロで判断する」のは、すぐ上の可否判定（PR #1286 レビュー
         // P2）と同じ規則の適用である。
+        //
+        // `$I` の初期値は**割る前**に取る。割った後の各要素の `focused` はチェック項目の
+        // 1 件ずつに置き換わるので、そこから取るとカーソル行ではなく 1 件目のチェック項目の
+        // 名前が出る（自己レビュー medium）。
+        let prompt_initial = Self::prompt_initial(&values);
         let values = if entry.per_item() && used.iter().any(|m| m.is_per_item()) {
             values.per_marked_item()
         } else {
@@ -883,19 +888,7 @@ impl UserCommandController {
                 "user-command-input-title",
                 name = entry.display_name().unwrap_or_default()
             ),
-            initial: values
-                .first()
-                .and_then(|first| {
-                    first.focused_name.clone().or_else(|| {
-                        first
-                            .focused
-                            .as_deref()
-                            .and_then(std::path::Path::file_name)
-                            .map(std::ffi::OsStr::to_os_string)
-                    })
-                })
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            initial: prompt_initial,
         });
         RunAction::Launch(Box::new(LaunchPlan {
             entry,
@@ -903,6 +896,26 @@ impl UserCommandController {
             confirm_from,
             prompt,
         }))
+    }
+
+    /// `$I` の入力欄の初期値（#1537）。カーソル項目の名前（`$N` と同じ導出）で、無ければ空。
+    ///
+    /// 入力欄は `String` しか受け取らないので、**`String` で表せない名前（未対サロゲート入り）
+    /// なら空にする**。`to_string_lossy` で埋めると U+FFFD 入りの存在しない名前が初期値になり、
+    /// そのまま OK すると外部ツールへ別の名前が渡る。
+    fn prompt_initial(values: &MacroValues) -> String {
+        values
+            .focused_name
+            .clone()
+            .or_else(|| {
+                values
+                    .focused
+                    .as_deref()
+                    .and_then(std::path::Path::file_name)
+                    .map(std::ffi::OsStr::to_os_string)
+            })
+            .and_then(|name| name.into_string().ok())
+            .unwrap_or_default()
     }
 
     /// `target` からマクロへ差し込める値を集める。
@@ -2509,6 +2522,34 @@ mod tests {
         }
     }
 
+    /// `per_item` で割っても、`$I` の初期値は**カーソル行**の名前（#1537 自己レビュー medium）。
+    ///
+    /// 割った後の値から取ると、各要素の `focused` はチェック項目 1 件ずつなので、カーソル行
+    /// ではなく 1 件目のチェック項目の名前が出る。カーソルをチェック項目と別の行に置かないと
+    /// 両者が一致してしまい測れないので、カーソルは 3 行目・チェックは 1〜2 行目にする。
+    #[test]
+    fn the_input_prompt_starts_from_the_cursor_row_even_when_split_per_item() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![per_item_entry("変換", "$F $I")]);
+        let mock = crate::tests::mocks::MockListView::new();
+        for name in ["b.txt", "c.txt", "a.txt"] {
+            mock.model_items.lock().unwrap().push(file_item(name));
+        }
+        *mock.item_count.lock().unwrap() = 3;
+        *mock.checked_indices.lock().unwrap() = vec![0, 1];
+        *mock.selected_index.lock().unwrap() = Some(2);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+
+        let Some(RunAction::Launch(plan)) = action_at(&state, 0) else {
+            panic!("起動計画になるはず");
+        };
+        assert_eq!(plan.launch_count(), 2, "チェック 2 件ぶんに割れている前提");
+        assert_eq!(
+            plan.prompt.as_ref().map(|prompt| prompt.initial.as_str()),
+            Some("a.txt")
+        );
+    }
+
     /// 2 ペインでは逆ペインのカーソル項目・チェック項目が `$OF` / `$MO` の値になる（#1537）。
     #[test]
     fn other_pane_items_supply_other_macros() {
@@ -2563,7 +2604,7 @@ mod tests {
     fn the_input_prompt_is_reached_from_the_entry_point() {
         use crate::tests::modal_pump::with_modal_pump;
 
-        // (説明, 入力の答え, 期待する入力回数, 期待する確認回数)
+        // (説明, 入力の答え, 期待する確認回数)。入力は毎回 1 回だけ尋ねられる。
         for (desc, answer, expected_confirms) in [
             ("入力したら件数確認へ進む", Some("x".to_string()), 1),
             ("入力をキャンセルしたら件数確認へ進まない", None, 0),
