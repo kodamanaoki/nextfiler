@@ -443,6 +443,10 @@ pub struct FileItem {
     /// 生で載せると [`is_hidden`](Self::is_hidden) が誤判定してごみ箱の一覧が丸ごと消えた
     /// （#1564）。変換は各 FS 実装の責任。
     pub attributes: u32,
+    /// `FILE_ATTRIBUTE_REPARSE_POINT` が立っているときだけ意味を持つ reparse tag。
+    /// 持たない FS／不明は 0。ローカル FS は `WIN32_FIND_DATAW.dwReserved0` から追加 I/O
+    /// ゼロで埋める（#1481）。
+    pub reparse_tag: u32,
     /// **再帰列挙の起点から見た、この項目の所在フォルダー**（#1303）。
     ///
     /// 起点直下の項目と、起点＝表示フォルダーである通常の一覧では `None`。検索結果
@@ -490,6 +494,7 @@ impl FileItem {
             last_modified,
             created: None,
             attributes,
+            reparse_tag: 0,
             relative_dir: None,
             subkind: None,
         }
@@ -510,6 +515,13 @@ impl FileItem {
     /// `None` を渡すだけになるため。**呼ばない = `None`** が既定で正しい。
     pub fn with_created(mut self, created: Option<SystemTime>) -> Self {
         self.created = created;
+        self
+    }
+
+    /// reparse tag [`reparse_tag`](Self::reparse_tag) を載せる（#1481）。供給できる FS だけが呼ぶ。
+    /// [`with_created`](Self::with_created) と同じく、呼ばない = 0（不明）が既定。
+    pub fn with_reparse_tag(mut self, tag: u32) -> Self {
+        self.reparse_tag = tag;
         self
     }
 
@@ -563,6 +575,20 @@ impl FileItem {
     pub fn is_reparse_point(&self) -> bool {
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
         self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+
+    /// 再帰走査が**降りてはならない**リンク（名前代理の reparse point）か（#1481）。
+    ///
+    /// ジャンクション（0xA0000003）・シンボリックリンク（0xA000000C）・WSL（0xA000001D）等の
+    /// 名前代理（`IsReparseTagNameSurrogate`: tag の bit 29）だけが対象。クラウドの
+    /// プレースホルダー（OneDrive の 0x9000601A 等）・WOF・重複除去などは名前代理でなく
+    /// 実体なので降りる／数えるべきで、ここでは false（名前代理でない reparse point は、
+    /// クラウド・WOF・重複除去・DFS 0x8000000A・AppExecLink 0x8000001B 等すべて降りる／数える側）。
+    /// tag が 0（不明。tag を持たない FS を
+    /// 含む）は従来どおりリンクとみなす保守側に倒す。
+    pub fn is_link_reparse_point(&self) -> bool {
+        const NAME_SURROGATE: u32 = 0x2000_0000;
+        self.is_reparse_point() && (self.reparse_tag == 0 || self.reparse_tag & NAME_SURROGATE != 0)
     }
 }
 
@@ -2994,6 +3020,25 @@ pub trait CompressibleFileSystem: Send + Sync {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    // ---- is_link_reparse_point（#1481）----
+
+    /// 名前代理の tag だけがリンク。クラウド・WOF などの実体 reparse は false、tag 不明（0）は
+    /// 保守側でリンク、属性なしは tag があっても false。
+    #[test]
+    fn is_link_reparse_point_checks_name_surrogate_bit() {
+        const REPARSE: u32 = 0x400;
+        let item = |attrs: u32, tag: u32| {
+            FileItem::new("x".into(), "x".into(), FileType::File, 0, None, attrs)
+                .with_reparse_tag(tag)
+        };
+        assert!(item(REPARSE, 0).is_link_reparse_point());
+        assert!(item(REPARSE, 0xA000_0003).is_link_reparse_point());
+        assert!(item(REPARSE, 0xA000_000C).is_link_reparse_point());
+        assert!(!item(REPARSE, 0x9000_601A).is_link_reparse_point());
+        assert!(!item(REPARSE, 0x8000_0017).is_link_reparse_point());
+        assert!(!item(0, 0xA000_0003).is_link_reparse_point());
+    }
 
     // ---- exists_from_lookup（#2139）----
 

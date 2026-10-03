@@ -131,6 +131,7 @@ impl DriveFile {
             last_modified,
             created,
             attributes: 0,
+            reparse_tag: 0,
             // 所在（#1303）は再帰列挙する側だけが知る。通常の一覧では常に None。
             relative_dir: None,
             // 細分種別（#1873）は「書き出しを要するネイティブ形式か」だけを運ぶ（#1874）。

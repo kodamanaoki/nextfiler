@@ -333,6 +333,13 @@ pub fn list_directory(
                 // `filetime_to_system_time` が `None` を返す。
                 let created = filetime_to_system_time(find_data.ftCreationTime);
                 let full_path = path.join(OsString::from_wide(name_wide));
+                // reparse tag（#1481）は同じ `WIN32_FIND_DATAW.dwReserved0` から追加 I/O 無しで
+                // 取る。reparse 属性が立っているときだけ有効な値。
+                let reparse_tag = if is_reparse_point {
+                    find_data.dwReserved0
+                } else {
+                    0
+                };
 
                 batch.push(
                     FileItem::new(
@@ -343,7 +350,8 @@ pub fn list_directory(
                         last_modified,
                         find_data.dwFileAttributes,
                     )
-                    .with_created(created),
+                    .with_created(created)
+                    .with_reparse_tag(reparse_tag),
                 );
 
                 // バッチが満ちたら逐次配信する。境界でキャンセルを確認し、
@@ -622,7 +630,12 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
             last_modified,
             find_data.dwFileAttributes,
         )
-        .with_created(created))
+        .with_created(created)
+        .with_reparse_tag(if is_reparse_point {
+            find_data.dwReserved0
+        } else {
+            0
+        }))
     }
 }
 
@@ -655,12 +668,181 @@ pub fn direct_modified(path: &Path) -> Option<std::time::SystemTime> {
     filetime_to_system_time(data.ftLastWriteTime)
 }
 
+/// ファイル 1 件の**ディスク占有サイズ**とハードリンクの同一性を求める（#1481）。
+///
+/// 正しい占有値が取れるのは、**属性だけで開いたハンドルの
+/// `GetFileInformationByHandleEx(FileStandardInfo).AllocationSize`** だけ（C: NTFS 4KiB で実測）。
+/// ディレクトリ列挙（`FindFirstFileW` 等）の AllocationSize は WOF 圧縮などで 0 と嘘をつき、
+/// ハードリンクの片側では古い値のままになる。実測: 通常 200000B→200704、NTFS 圧縮→16384、
+/// WOF 圧縮→16384、スパース→0、OneDrive のオンライン専用→0。
+///
+/// - **最初は `FILE_FLAG_OPEN_REPARSE_POINT` を付けない。** 付けると WOF 圧縮ファイルの値が
+///   取れなくなる。ただし AppExecLink（`%LOCALAPPDATA%\Microsoft\WindowsApps\*.exe`、
+///   tag 0x8000001B）のように reparse を解決できないファイルは `ERROR_CANT_ACCESS_FILE` で
+///   開けないので、「無い」系以外で失敗したときに限り `FILE_FLAG_OPEN_REPARSE_POINT` を足して
+///   1 回だけ開き直し、reparse point 自体の占有（実測 0）を取る。
+/// - 属性だけの（`FILE_READ_ATTRIBUTES`）オープンはクラウドのプレースホルダーを**実体化しない**
+///   （OneDrive で実測。ダウンロードが走らない）。
+/// - `link_id` は `NumberOfLinks > 1` のときだけ `FileIdInfo` から採る（ボリュームのシリアル,
+///   128-bit FileId）。`FileIdInfo` を返さない FS（一部の NAS）や全ゼロのときは `None`
+///   （重複を除けず、リンクは名前ごとに数える）。
+///
+/// **UI スレッドから呼ばない。** ハンドルを開くので到達不能な NAS で数十秒ブロックしうる
+/// （#1198）。呼び出しは背景スレッド（`FolderSizeJob`）からに限る。
+pub fn file_allocation(
+    path: &Path,
+) -> Result<crate::application::folder_size::FileAllocation, AppError> {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_STANDARD_INFO, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx,
+        OPEN_EXISTING,
+    };
+    use windows::core::Owned;
+
+    let path_wide = win32_path::existing_item_wide(path);
+    unsafe {
+        let open = |flags| {
+            CreateFileW(
+                PCWSTR(path_wide.as_ptr()),
+                FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                flags,
+                None,
+            )
+        };
+        let handle = match open(FILE_FLAG_BACKUP_SEMANTICS) {
+            Ok(h) => h,
+            // 「無い」系はそのまま失敗（開き直しても同じ）。
+            Err(e)
+                if e.code() == ERROR_FILE_NOT_FOUND.to_hresult()
+                    || e.code() == ERROR_PATH_NOT_FOUND.to_hresult() =>
+            {
+                return Err(to_io_error(&e));
+            }
+            // reparse を解決できないファイル（AppExecLink 等）は reparse point 自体を開く。
+            Err(_) => open(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .map_err(|e| to_io_error(&e))?,
+        };
+        // 所有権を包みに預けて、以後どの経路でも `CloseHandle` を忘れない。
+        let handle = Owned::new(handle);
+
+        let mut standard = FILE_STANDARD_INFO::default();
+        GetFileInformationByHandleEx(
+            *handle,
+            FileStandardInfo,
+            &mut standard as *mut FILE_STANDARD_INFO as *mut core::ffi::c_void,
+            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+        .map_err(|e| to_io_error(&e))?;
+
+        let link_id = if standard.NumberOfLinks > 1 {
+            let mut id = FILE_ID_INFO::default();
+            let got = GetFileInformationByHandleEx(
+                *handle,
+                FileIdInfo,
+                &mut id as *mut FILE_ID_INFO as *mut core::ffi::c_void,
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            );
+            let file_id = u128::from_le_bytes(id.FileId.Identifier);
+            (got.is_ok() && file_id != 0).then_some((id.VolumeSerialNumber, file_id))
+        } else {
+            None
+        };
+
+        Ok(crate::application::folder_size::FileAllocation {
+            allocated: standard.AllocationSize.max(0) as u64,
+            link_id,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::file_system::VecSink;
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows::core::HRESULT;
+
+    /// 占有サイズはクラスタ単位に切り上がる。1 バイトのファイルは 1 クラスタ以内、200000 バイトは
+    /// 論理サイズ以上でクラスタ（4096 の倍数。NTFS 既定。ここは dev/CI の C: 前提）。
+    #[test]
+    fn file_allocation_reports_cluster_rounded_size() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let small = temp.path().join("small.bin");
+        let big = temp.path().join("big.bin");
+        std::fs::write(&small, [1u8]).expect("write");
+        std::fs::write(&big, vec![7u8; 200_000]).expect("write");
+
+        let s = file_allocation(&small).expect("small");
+        assert!(s.allocated <= 65536, "実際: {}", s.allocated);
+        assert_eq!(s.link_id, None);
+
+        let b = file_allocation(&big).expect("big");
+        assert!(b.allocated >= 200_000, "実際: {}", b.allocated);
+        assert_eq!(b.allocated % 4096, 0, "クラスタ単位のはず: {}", b.allocated);
+        assert_eq!(b.link_id, None);
+    }
+
+    /// ハードリンクの 2 名は同じ link_id を返す（占有を 1 回だけ数える根拠）。
+    #[test]
+    fn file_allocation_shares_link_id_between_hardlinks() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let a = temp.path().join("a.bin");
+        let b = temp.path().join("b.bin");
+        std::fs::write(&a, vec![7u8; 5000]).expect("write");
+        std::fs::hard_link(&a, &b).expect("hard link");
+
+        let fa = file_allocation(&a).expect("a");
+        let fb = file_allocation(&b).expect("b");
+        assert!(fa.link_id.is_some(), "リンク数 2 なら Some のはず");
+        assert_eq!(fa.link_id, fb.link_id);
+    }
+
+    /// 開けなかった reparse ファイル（AppExecLink 等）も開き直しで `Ok` になる。
+    /// WindowsApps に reparse 属性（0x400）付きのファイルが無い環境では何も検証せず戻る。
+    #[test]
+    fn file_allocation_opens_unresolvable_reparse_files() {
+        use std::os::windows::fs::MetadataExt;
+
+        let Ok(local) = std::env::var("LOCALAPPDATA") else {
+            eprintln!("skip: LOCALAPPDATA が無い");
+            return;
+        };
+        let dir = Path::new(&local).join("Microsoft").join("WindowsApps");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            eprintln!("skip: WindowsApps が読めない");
+            return;
+        };
+        let mut checked = 0;
+        for entry in entries.flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.is_file() && meta.file_attributes() & 0x400 != 0 {
+                let path = entry.path();
+                assert!(
+                    file_allocation(&path).is_ok(),
+                    "開けるはず: {}",
+                    path.display()
+                );
+                checked += 1;
+            }
+        }
+        if checked == 0 {
+            eprintln!("skip: reparse 属性付きのファイルが WindowsApps に無い");
+        }
+    }
+
+    /// 無いパスは `Err`（呼び出し側が論理サイズで代用する）。
+    #[test]
+    fn file_allocation_missing_path_is_an_error() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        assert!(file_allocation(&temp.path().join("none.bin")).is_err());
+    }
 
     /// `u32` の HRESULT からエラーを組む。実際に届く値（`0x80070003`）の見た目のまま書く。
     fn error_from(hresult: u32) -> windows::core::Error {

@@ -290,6 +290,8 @@ menu-view-refresh-context = Refresh(&E)
 menu-tools = Tools(&T)
 menu-find-empty-folders = Find Empty Folders(&E)
 menu-folder-size = Calculate Folder Size(&Z)
+# Disk usage (#1481). O is the free mnemonic in the Tools menu (U is User Commands).
+menu-folder-size-on-disk = Calculate Usage on Disk(&O)
 # File type summary (#1467). Y is the free mnemonic in the Tools menu.
 menu-file-type-summary = File Type Summary(&Y)...
 menu-export-list = Export File List(&L)...
@@ -339,6 +341,10 @@ status-folder-size-computing = Folder size calculating... {$size}
 status-folder-size-masked = Folder size {$size} (mask {$mask})
 status-folder-size-masked-partial = Folder size {$size} (mask {$mask}, partly unreadable)
 status-folder-size-masked-computing = Folder size calculating... {$size} (mask {$mask})
+# Disk usage calculation (#1481). Replaces {$size} in the messages above with the logical size
+# plus the allocated size; the dedup variant is used when hard-link duplicates were excluded.
+folder-size-with-allocated = {$size} ({$allocated} on disk)
+folder-size-with-allocated-dedup = {$size} ({$allocated} on disk, {$links} duplicate hard links excluded)
 # Shared by the status bar and the drive bar (dropdown items / tooltip) (#680, #881).
 status-disk = Free {$free} / {$total}
 # Drive bar tooltip (#881). $capacity is the already-formatted status-disk text.
@@ -641,6 +647,7 @@ cmd-folder-sync = Synchronize folders
 cmd-find-empty-folders = Find empty folders
 cmd-search-saved-filter = Search with Saved Filter
 cmd-folder-size = Calculate folder size (sum of contents)
+cmd-folder-size-on-disk = Calculate disk usage (allocated size, hard links counted once)
 cmd-file-type-summary = File type summary (count and size by extension)
 cmd-export-list = Export file list (CSV / TSV)
 cmd-file-verify = Verify files (hashes and digital signatures)

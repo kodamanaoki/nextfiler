@@ -55,6 +55,9 @@ pub struct FolderSizeState {
     /// `Some` なら [`FolderSizeController::apply_to_size_column`] はサイズ列へ書かない
     /// （理由は同メソッドのドキュメント）。
     pub mask: Option<String>,
+    /// ディスク占有（#1481）も求める計算（「ディスク使用量を計算」）か。`true` ならステータスバーが
+    /// 占有サイズ（とハードリンクの重複除外）を添える。サイズ列とキャッシュは論理値のまま。
+    pub on_disk: bool,
 }
 
 /// 永続キャッシュ（#1415）に当たって `≈` で復元した 1 行。背景確認（#2327）の単位。
@@ -112,6 +115,15 @@ pub struct FolderSizeController;
 impl FolderSizeController {
     /// `IDM_TOOLS_FOLDER_SIZE` の本体。選択項目の合計サイズ計算を投入する。
     pub fn start(state: &mut WindowState, pane_index: usize) {
+        Self::start_with(state, pane_index, false);
+    }
+
+    /// `IDM_TOOLS_FOLDER_SIZE_ON_DISK` の本体（#1481）。論理合計に加えディスク占有も求める。
+    pub fn start_on_disk(state: &mut WindowState, pane_index: usize) {
+        Self::start_with(state, pane_index, true);
+    }
+
+    fn start_with(state: &mut WindowState, pane_index: usize, on_disk: bool) {
         let Some((fs, targets)) = Self::collect_targets(state, pane_index) else {
             return;
         };
@@ -137,11 +149,9 @@ impl FolderSizeController {
 
         let mask = Self::scope_mask(state);
         let collected = Arc::new(Mutex::new(Vec::new()));
-        let Some(job_id) =
-            state.services.job_manager.as_ref().and_then(|jm| {
-                jm.request_folder_size(targets, fs, collected.clone(), mask.clone())
-            })
-        else {
+        let Some(job_id) = state.services.job_manager.as_ref().and_then(|jm| {
+            jm.request_folder_size(targets, fs, collected.clone(), mask.clone(), on_disk)
+        }) else {
             return;
         };
 
@@ -153,6 +163,7 @@ impl FolderSizeController {
             totals: FolderSizeTotals::default(),
             running: true,
             mask,
+            on_disk,
         });
         super::StatusUiController::update_status_info(state);
     }
@@ -683,6 +694,7 @@ mod tests {
             totals: FolderSizeTotals::default(),
             running: true,
             mask: None,
+            on_disk: false,
         });
         (state, cells)
     }
@@ -1610,6 +1622,7 @@ mod tests {
             },
             running: true,
             mask: None,
+            on_disk: false,
         });
         (state, job_id)
     }
@@ -1745,6 +1758,7 @@ mod tests {
             totals: FolderSizeTotals::default(),
             running: true,
             mask: None,
+            on_disk: false,
         });
         assert!(state.services.job_manager.is_none());
         (state, job_id)
@@ -1814,6 +1828,58 @@ mod tests {
         FolderSizeController::start(&mut state, 0);
 
         assert!(state.ui.folder_size.is_none());
+    }
+
+    /// JobManager を載せて対象ありの状態を作り、`run` で計算を始めたあとの `on_disk` を返す。
+    fn on_disk_after_start(run: impl FnOnce(&mut WindowState)) -> bool {
+        let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\sub"]));
+        let (mut state, _local_fs) = state_with_distinct_local_fs(pane_fs);
+        super::super::pane_test_support::enable_role_resolve_jobs(&mut state);
+        focus_single_item(&mut state, dir_item("sub"));
+
+        run(&mut state);
+
+        state
+            .ui
+            .folder_size
+            .as_ref()
+            .expect("JobManager があり対象ありなら計算が始まるはず")
+            .on_disk
+    }
+
+    /// 「ディスク使用量を計算」（#1481）は占有も求める印を state へ残し、通常の計算は残さない。
+    /// ステータスバーが占有を添えるかはこの印だけで決まる。
+    #[test]
+    fn start_on_disk_marks_the_state_and_start_does_not() {
+        assert!(on_disk_after_start(
+            |s| FolderSizeController::start_on_disk(s, 0)
+        ));
+        assert!(!on_disk_after_start(|s| FolderSizeController::start(s, 0)));
+    }
+
+    /// 占有モードの完了でも、キャッシュへ記録されるのは論理値（`bytes`）。占有値を混ぜると、
+    /// 次回の `≈` 表示がサイズ列の値でなくなる。
+    #[test]
+    fn on_disk_finish_still_records_the_logical_size() {
+        let dir_target = target("sub", true);
+        let (mut state, cache) = cache_state(
+            vec![dir_item("sub")],
+            vec![FolderSizeEntry {
+                target: dir_target.clone(),
+                outcome: Ok(FolderSizeTotals {
+                    bytes: 12_345,
+                    files: 1,
+                    allocated: 4_096,
+                    ..Default::default()
+                }),
+            }],
+        );
+        state.ui.folder_size.as_mut().unwrap().on_disk = true;
+
+        FolderSizeController::handle_update(&mut state, finished(12_345));
+
+        let key = dir_target.cache_key.as_deref().unwrap();
+        assert_eq!(cache.lookup(key, None).map(|e| e.bytes), Some(12_345));
     }
 
     // ---- scope_mask（#2229）----

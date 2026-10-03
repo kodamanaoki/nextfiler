@@ -93,6 +93,34 @@ fn assert_close(actual: SystemTime, expected: SystemTime, what: &str) {
     );
 }
 
+// ---------------------------------------------------------------- 一覧
+
+/// `list_directory` はジャンクションの reparse tag（0xA0000003）を載せ、通常ファイルは 0（#1481）。
+#[test]
+fn list_directory_carries_reparse_tag_for_junction() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let link = fx.root.join("J");
+    make_junction(&link, &fx.target_dir);
+
+    let fs = LocalFileSystem::new();
+    let mut sink = crate::domain::file_system::VecSink::default();
+    fs.list_directory(&fx.root, &mut sink, None).expect("list");
+
+    let find = |name: &str| {
+        sink.items
+            .iter()
+            .find(|i| i.name == name)
+            .unwrap_or_else(|| panic!("{name} が一覧に無い"))
+    };
+    let j = find("J");
+    assert_eq!(j.reparse_tag, 0xA000_0003);
+    assert!(j.is_link_reparse_point());
+    let f = find("targetfile.txt");
+    assert_eq!(f.reparse_tag, 0);
+    assert!(!f.is_link_reparse_point());
+}
+
 // ---------------------------------------------------------------- 削除
 
 /// ごみ箱削除（D）はジャンクション自体だけを消し、リンク先の中身を巻き込まない。

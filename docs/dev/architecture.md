@@ -741,7 +741,7 @@ Application 層のうち、**FS の生成・配線や OS 機能の実行その�
 | `navigator/ancestry.rs`                    | 疑似ルートのパス定数（`CLOUD_ROOT_PATH` 等）で祖先チェーンの断絶を埋める |
 | `navigator/item_location.rs`               | 疑似ルートのパス定数（`PINNED_ROOT_PATH`）で合成一覧かを判定する |
 | `job_manager.rs`                           | ワーカースレッドの COM 初期化（`ComScope`）                          |
-| `job_manager/jobs.rs`                      | ジョブ本体が OS 機能を直接呼ぶ箇所（`shell_new::create_from_template` / `shortcut::create_shortcut`）と、フォルダーサイズの記録に使う直接 stat（`local_filesystem::query::direct_modified`。一覧に載る mtime は NTFS で中身の変化に追随しない、#2327）と、一覧のエクスポートが一時ファイルを直接書く箇所のアクセス拒否の写し（`local_filesystem::write_denied::admin_required_or`。昇格できない書き込みを専用の文言で伝える、#2343） |
+| `job_manager/jobs.rs`                      | ジョブ本体が OS 機能を直接呼ぶ箇所（`shell_new::create_from_template` / `shortcut::create_shortcut`）と、フォルダーサイズの記録に使う直接 stat（`local_filesystem::query::direct_modified`。一覧に載る mtime は NTFS で中身の変化に追随しない、#2327）と、ディスク使用量の計算が使う占有の取得（`local_filesystem::query::file_allocation`。列挙の AllocationSize は WOF 圧縮・ハードリンクで誤る、#1481）と、一覧のエクスポートが一時ファイルを直接書く箇所のアクセス拒否の写し（`local_filesystem::write_denied::admin_required_or`。昇格できない書き込みを専用の文言で伝える、#2343） |
 | `job_manager/scheduler.rs`                 | 資源キーの同一性判定（`path_identity::same_wide`。ボリューム GUID と `\\server\share` は大文字小文字を区別せずに比べる Win32 の序数比較）。#1475 |
 | `item_model.rs`                            | アイコン未解決時のプレースホルダー索引（`system_icon::placeholder_icon_index`）と、行の同一性判定（`path_identity`。検索結果のパスをキーにした差分で、Everything 経路の行と監視イベントの綴りの大小違いを同じ行とみなす、#2250） |
 | `smb_connection_service.rs`                | SMB 接続の実行（`SmbConnectionManager`）と接続情報の永続化           |

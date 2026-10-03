@@ -331,6 +331,7 @@ mod tests {
             dirs: 0,
             unreadable: 0,
             skipped_links: 0,
+            ..Default::default()
         }
     }
 
@@ -341,6 +342,7 @@ mod tests {
             dirs: 0,
             unreadable: 1,
             skipped_links: 0,
+            ..Default::default()
         }
     }
 

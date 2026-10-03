@@ -9,8 +9,10 @@
 //! 列挙しかしないので、`list_directory` を持つ FS すべて（ローカル / アーカイブ内 /
 //! クラウド / 接続型）でそのまま動く。
 //!
-//! **reparse point（ジャンクション / シンボリックリンク）は降りない。** `LocalFileSystem` は
-//! ジャンクションも通常の `Directory` として返すため、辿ると junction cycle
+//! **名前代理の reparse point（ジャンクション / シンボリックリンク）は降りない。**
+//! クラウドのプレースホルダー（OneDrive 等）のように名前代理でない reparse point は通常の
+//! 項目として降りる・数える（#1481）。tag を持たない FS（0）は従来どおりリンク扱い。
+//! `LocalFileSystem` はジャンクションも通常の `Directory` として返すため、辿ると junction cycle
 //! （例: `C:\Users\...\Application Data`）で走査が終わらない。加えて実体を二重に数えることに
 //! なる（リンク先は本来の場所でも数えられる）。飛ばした件数は
 //! [`FolderSizeTotals::skipped_links`] に残し、黙って落とさない。
@@ -23,6 +25,7 @@ use crate::application::item_condition::ItemCondition;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, FileType, VecSink};
 use crate::domain::virtual_path::VirtualPath;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 集計の対象 1 件（選択項目 1 つ）。
@@ -49,6 +52,48 @@ pub struct FolderSizeTarget {
     pub modified: Option<std::time::SystemTime>,
 }
 
+/// ファイル 1 件のディスク占有の実測値（#1481）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileAllocation {
+    /// 実際にディスクを占める量（NTFS 圧縮・スパース・クラウドのオンライン専用を反映）。
+    pub allocated: u64,
+    /// ハードリンクの同一性（ボリュームのシリアル, FileId128）。リンク数が 2 以上のときだけ
+    /// `Some`。同じ値の名前は同じ実体なので占有は 1 回だけ数える。
+    pub link_id: Option<(u64, u128)>,
+}
+
+/// ディスク占有の計測器（#1481）。
+///
+/// `seen` は対象をまたいで重複を除くためのもので、ジョブが 1 個作って全対象で使い回す。
+/// `probe` はファイル 1 件のハンドルを開くので、UI スレッドで呼ばせてはならない。
+pub struct AllocationTally<'a> {
+    pub probe: &'a dyn Fn(&std::path::Path) -> Result<FileAllocation, AppError>,
+    pub seen: HashSet<(u64, u128)>,
+}
+
+impl<'a> AllocationTally<'a> {
+    pub fn new(probe: &'a dyn Fn(&std::path::Path) -> Result<FileAllocation, AppError>) -> Self {
+        Self {
+            probe,
+            seen: HashSet::new(),
+        }
+    }
+
+    /// `path` の占有を `totals` へ足す。取れなければ論理サイズで代用して `alloc_unknown` に数える。
+    fn add_file(&mut self, totals: &mut FolderSizeTotals, path: &std::path::Path, logical: u64) {
+        match (self.probe)(path) {
+            Ok(a) => match a.link_id {
+                Some(id) if !self.seen.insert(id) => totals.deduped_links += 1,
+                _ => totals.allocated = totals.allocated.saturating_add(a.allocated),
+            },
+            Err(_) => {
+                totals.alloc_unknown += 1;
+                totals.allocated = totals.allocated.saturating_add(logical);
+            }
+        }
+    }
+}
+
 /// 集計結果。
 ///
 /// `bytes` 以外を持つのは、数字が何を含んで何を含まないかを言えるようにするため。
@@ -67,6 +112,14 @@ pub struct FolderSizeTotals {
     pub unreadable: usize,
     /// 降りずに飛ばした reparse point の件数（モジュールドキュメント参照）。
     pub skipped_links: usize,
+    /// ディスク占有の合計（#1481）。`AllocationTally` を渡した計測でだけ求める。
+    /// ハードリンクは 1 回だけ数え、占有を取れなかったファイルは論理サイズで代用する。
+    /// tally が無い計測では `allocated` / `deduped_links` / `alloc_unknown` は 0。
+    pub allocated: u64,
+    /// 既出のハードリンクとして占有を足さなかった件数。
+    pub deduped_links: usize,
+    /// 占有を取れず論理サイズで代用した件数。
+    pub alloc_unknown: usize,
 }
 
 impl FolderSizeTotals {
@@ -77,9 +130,13 @@ impl FolderSizeTotals {
         self.dirs += other.dirs;
         self.unreadable += other.unreadable;
         self.skipped_links += other.skipped_links;
+        self.allocated = self.allocated.saturating_add(other.allocated);
+        self.deduped_links += other.deduped_links;
+        self.alloc_unknown += other.alloc_unknown;
     }
 
     /// 数字に但し書きが要るか（読めなかった枝・飛ばしたリンクがあるか）。
+    /// 占有の代用（`alloc_unknown`）は含めない（キャッシュの可否は論理の完全性だけで決める）。
     pub fn is_partial(&self) -> bool {
         self.unreadable > 0 || self.skipped_links > 0
     }
@@ -96,6 +153,11 @@ pub struct FolderSizeEntry {
     pub outcome: Result<FolderSizeTotals, String>,
 }
 
+/// 占有モード（tally あり）で、1 フォルダー内でも途中経過を出すファイル数の間隔（#1481）。
+/// probe は 1 件約 70µs かかり、10 万件のフォルダーでは数秒間 `progress` が呼ばれず
+/// 止まって見えるため。tally 無しは従来どおりフォルダー境界だけ。
+const ALLOC_PROGRESS_EVERY_FILES: usize = 256;
+
 /// `root` 配下を再帰的に列挙し、合計サイズを求める。
 ///
 /// - `cancel` が立ったら [`AppError::OperationCancelled`] で抜ける。判定はフォルダー境界ごとで、
@@ -111,6 +173,14 @@ pub struct FolderSizeEntry {
 ///   「マスクに合う分だけ」を答えるための絞り込みであって、木の形そのものを刈るわけではない。
 ///   `mask` が `None`、または `ItemCondition::is_empty()` なら絞らない。
 ///
+/// - `alloc` が `Some` ならディスク占有も求める（#1481）。数えるファイルごとに probe し、
+///   **ファイル 1 件ごとにキャンセルを見る**（tally 無しはフォルダー境界のみ）。進捗も
+///   `ALLOC_PROGRESS_EVERY_FILES` 件ごとに出す。
+///
+/// 名前代理の reparse point（ジャンクション / シンボリックリンク）には降りない。クラウドの
+/// プレースホルダー（OneDrive 等）のように名前代理でない reparse point は通常の項目として
+/// 降りる・数える（#1481）。tag を持たない FS（0）は従来どおりリンク扱い。
+///
 /// 再帰ではなく明示スタックで持つのは、深い階層でネイティブスタックを溢れさせないため
 /// （アーカイブやクラウドのパスは Windows のパス長制限に縛られない）。
 pub fn measure_tree(
@@ -119,6 +189,7 @@ pub fn measure_tree(
     cancel: Option<&AtomicBool>,
     progress: &dyn Fn(FolderSizeTotals),
     mask: Option<&ItemCondition>,
+    mut alloc: Option<&mut AllocationTally<'_>>,
 ) -> Result<FolderSizeTotals, AppError> {
     // 1 回だけ組んで走査全体で使い回す（項目ごとに組むと小文字化やタイムゾーン解決が
     // 項目数ぶん繰り返される。`ItemCondition::matcher` のドキュメントと同じ理由）。
@@ -150,7 +221,7 @@ pub fn measure_tree(
             if item.file_type == FileType::ParentDir {
                 continue;
             }
-            if item.is_reparse_point() {
+            if item.is_link_reparse_point() {
                 totals.skipped_links += 1;
                 continue;
             }
@@ -166,6 +237,18 @@ pub fn measure_tree(
                         // `unreadable` には数えない）。
                         continue;
                     }
+                }
+                if let Some(tally) = alloc.as_deref_mut() {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(AppError::OperationCancelled);
+                    }
+                    tally.add_file(&mut totals, &item.path, item.size);
+                    totals.files += 1;
+                    totals.bytes = totals.bytes.saturating_add(item.size);
+                    if totals.files % ALLOC_PROGRESS_EVERY_FILES == 0 {
+                        progress(totals);
+                    }
+                    continue;
                 }
                 totals.files += 1;
                 totals.bytes = totals.bytes.saturating_add(item.size);
@@ -185,21 +268,41 @@ pub fn measure_tree(
 /// `mask` はフォルダー対象の配下だけに効く。**トップレベルの対象がファイルなら、`mask` に
 /// 関わらず必ず数える**——利用者が選択で明示的に指した 1 件を、保持フィルターの照合語だけで
 /// 黙って除くのは筋が通らない。
+///
+/// `alloc` が `Some` のとき、`target.path` が `Physical` なら probe で占有を求める。`Physical`
+/// でなければ（クラウド・書庫・接続型など。対応する実体が無く占有を求められない）tally を使わず
+/// 論理サイズで測り、そのファイル数を `alloc_unknown` に、バイト数を `allocated` に足して返す
+/// （代用の規則はここだけ。ファイル・フォルダーとも同じ）。`None` なら FS を叩かない。
 pub fn measure_target(
     fs: &dyn FileSystem,
     target: &FolderSizeTarget,
     cancel: Option<&AtomicBool>,
     progress: &dyn Fn(FolderSizeTotals),
     mask: Option<&ItemCondition>,
+    alloc: Option<&mut AllocationTally<'_>>,
 ) -> Result<FolderSizeTotals, AppError> {
-    if !target.is_dir {
-        return Ok(FolderSizeTotals {
+    let physical = matches!(target.path, VirtualPath::Physical(_));
+    let substitute = alloc.is_some() && !physical;
+    let alloc = if physical { alloc } else { None };
+
+    let mut totals = if !target.is_dir {
+        let mut totals = FolderSizeTotals {
             bytes: target.size,
             files: 1,
             ..Default::default()
-        });
+        };
+        if let (Some(tally), VirtualPath::Physical(p)) = (alloc, &target.path) {
+            tally.add_file(&mut totals, p, target.size);
+        }
+        totals
+    } else {
+        measure_tree(fs, &target.path, cancel, progress, mask, alloc)?
+    };
+    if substitute {
+        totals.alloc_unknown += totals.files;
+        totals.allocated = totals.allocated.saturating_add(totals.bytes);
     }
-    measure_tree(fs, &target.path, cancel, progress, mask)
+    Ok(totals)
 }
 
 #[cfg(test)]
@@ -239,12 +342,16 @@ mod tests {
         )
     }
 
+    fn dir_tagged(name: &str, parent: &str, tag: u32) -> FileItem {
+        dir_with(name, parent, REPARSE).with_reparse_tag(tag)
+    }
+
     fn dir(name: &str, parent: &str) -> FileItem {
         dir_with(name, parent, 0)
     }
 
     fn measure(fs: &MockFileSystem, root: &str) -> Result<FolderSizeTotals, AppError> {
-        measure_tree(fs, &vpath(root), None, &|_| {}, None)
+        measure_tree(fs, &vpath(root), None, &|_| {}, None, None)
     }
 
     /// 配下を再帰的に足し合わせること。深さ 2 まで降り、途中のフォルダー自身は 0 のまま
@@ -364,6 +471,82 @@ mod tests {
         );
     }
 
+    /// クラウドのプレースホルダー（OneDrive。tag 0x9000601A）のフォルダーは名前代理でない
+    /// ので降りて中を数える（#1481）。
+    #[test]
+    fn cloud_placeholder_folder_is_descended() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![dir_tagged("OneDrive", r"C:\root", 0x9000_601A)],
+        );
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root\OneDrive"),
+            vec![file("a.txt", r"C:\root\OneDrive", 70)],
+        );
+
+        let totals = measure(&fs, r"C:\root").unwrap();
+        assert_eq!(totals.bytes, 70);
+        assert_eq!(totals.files, 1);
+        assert_eq!(totals.dirs, 1);
+        assert_eq!(totals.skipped_links, 0);
+    }
+
+    /// クラウドのプレースホルダーのファイル（実ローカルでは Symlink 型になる）も数える（#1481）。
+    #[test]
+    fn cloud_placeholder_file_is_counted() {
+        let fs = MockFileSystem::new(vec![]);
+        let placeholder = FileItem::new(
+            "p.bin".to_string(),
+            PathBuf::from(r"C:\root").join("p.bin"),
+            FileType::Symlink,
+            500,
+            None,
+            REPARSE,
+        )
+        .with_reparse_tag(0x9000_601A);
+        fs.set_directory_listing(PathBuf::from(r"C:\root"), vec![placeholder]);
+
+        let totals = measure(&fs, r"C:\root").unwrap();
+        assert_eq!(totals.bytes, 500);
+        assert_eq!(totals.files, 1);
+        assert_eq!(totals.skipped_links, 0);
+    }
+
+    /// 名前代理（ジャンクション 0xA0000003・シンボリックリンク 0xA000000C）は降りない（#1481）。
+    #[test]
+    fn name_surrogate_reparse_is_skipped() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![
+                dir_tagged("junc", r"C:\root", 0xA000_0003),
+                dir_tagged("sym", r"C:\root", 0xA000_000C),
+            ],
+        );
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root\junc"),
+            vec![file("huge.bin", r"C:\root\junc", 1_000_000)],
+        );
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root\sym"),
+            vec![file("huge.bin", r"C:\root\sym", 1_000_000)],
+        );
+
+        let totals = measure(&fs, r"C:\root").unwrap();
+        assert_eq!(totals.bytes, 0);
+        assert_eq!(totals.skipped_links, 2);
+        let calls = fs.get_calls();
+        for d in [r"C:\root\junc", r"C:\root\sym"] {
+            assert!(
+                !calls.contains(&crate::tests::mocks::CallLog::ListDirectory(PathBuf::from(
+                    d
+                ))),
+                "{d} を列挙してはならない"
+            );
+        }
+    }
+
     /// ユーザーが明示的に選んだ起点は、それ自体が reparse point でも 1 回は降りる。
     /// 「このジャンクションの中身は何バイトか」に 0 と答えるのは答えになっていない。
     #[test]
@@ -382,7 +565,7 @@ mod tests {
             cache_key: None,
             modified: None,
         };
-        let totals = measure_target(&fs, &target, None, &|_| {}, None).unwrap();
+        let totals = measure_target(&fs, &target, None, &|_| {}, None, None).unwrap();
         assert_eq!(totals.bytes, 42);
     }
 
@@ -399,7 +582,7 @@ mod tests {
             modified: None,
         };
 
-        let totals = measure_target(&fs, &target, None, &|_| {}, None).unwrap();
+        let totals = measure_target(&fs, &target, None, &|_| {}, None, None).unwrap();
         assert_eq!(totals.bytes, 123);
         assert_eq!(totals.files, 1);
         assert!(
@@ -419,7 +602,8 @@ mod tests {
         );
         let cancel = AtomicBool::new(true);
 
-        let err = measure_tree(&fs, &vpath(r"C:\root"), Some(&cancel), &|_| {}, None).unwrap_err();
+        let err =
+            measure_tree(&fs, &vpath(r"C:\root"), Some(&cancel), &|_| {}, None, None).unwrap_err();
         assert!(matches!(err, AppError::OperationCancelled));
         assert!(fs.get_calls().is_empty(), "キャンセル時は列挙しない");
     }
@@ -446,6 +630,7 @@ mod tests {
             &|_| {
                 cancel.store(true, Ordering::Relaxed);
             },
+            None,
             None,
         )
         .unwrap_err();
@@ -480,6 +665,7 @@ mod tests {
             None,
             &|t| seen.lock().unwrap().push(t.bytes),
             None,
+            None,
         )
         .unwrap();
 
@@ -503,6 +689,7 @@ mod tests {
             dirs: 1,
             unreadable: 1,
             skipped_links: 0,
+            ..Default::default()
         });
 
         assert_eq!(sum.bytes, 30);
@@ -539,6 +726,7 @@ mod tests {
             None,
             &|_| {},
             Some(&parsed.condition),
+            None,
         )
         .unwrap();
 
@@ -547,7 +735,7 @@ mod tests {
         assert_eq!(totals.dirs, 1, "マスクがあってもフォルダーは必ず辿る");
 
         // 対照: マスクを外すと `y.txt` の分も足されて 35 になる。
-        let unmasked = measure_tree(&fs, &vpath(r"C:\root"), None, &|_| {}, None).unwrap();
+        let unmasked = measure_tree(&fs, &vpath(r"C:\root"), None, &|_| {}, None, None).unwrap();
         assert_eq!(unmasked.bytes, 35);
     }
 
@@ -566,12 +754,389 @@ mod tests {
         };
         let parsed = ItemCondition::parse("*.jpg");
 
-        let totals = measure_target(&fs, &target, None, &|_| {}, Some(&parsed.condition)).unwrap();
+        let totals =
+            measure_target(&fs, &target, None, &|_| {}, Some(&parsed.condition), None).unwrap();
 
         assert_eq!(
             totals.bytes, 123,
             "名前が一致しなくても、選んだファイルそのものは従来どおり数えるべき"
         );
         assert_eq!(totals.files, 1);
+    }
+
+    // ─── ディスク占有（#1481） ─────────────────────────────────────────────────
+
+    /// `MockProbe::new` の 1 行（パス, 占有, link_id）。
+    type ProbeRow<'a> = (&'a str, u64, Option<(u64, u128)>);
+
+    /// モック probe の応答表。載っていないパスは `Err`。呼ばれたパスを記録する。
+    struct MockProbe {
+        table: std::collections::HashMap<PathBuf, FileAllocation>,
+        calls: Mutex<Vec<PathBuf>>,
+    }
+
+    impl MockProbe {
+        fn new(entries: &[ProbeRow<'_>]) -> Self {
+            Self {
+                table: entries
+                    .iter()
+                    .map(|(p, allocated, link_id)| {
+                        (
+                            PathBuf::from(p),
+                            FileAllocation {
+                                allocated: *allocated,
+                                link_id: *link_id,
+                            },
+                        )
+                    })
+                    .collect(),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn probe(&self, path: &std::path::Path) -> Result<FileAllocation, AppError> {
+            self.calls.lock().unwrap().push(path.to_path_buf());
+            self.table
+                .get(path)
+                .copied()
+                .ok_or_else(|| AppError::PathNotFound(path.display().to_string()))
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.lock().unwrap().len()
+        }
+    }
+
+    fn file_target(path: &str, size: u64) -> FolderSizeTarget {
+        FolderSizeTarget {
+            path: vpath(path),
+            name: "f".to_string(),
+            size,
+            is_dir: false,
+            cache_key: None,
+            modified: None,
+        }
+    }
+
+    fn dir_target(path: &str) -> FolderSizeTarget {
+        FolderSizeTarget {
+            path: vpath(path),
+            name: "d".to_string(),
+            size: 0,
+            is_dir: true,
+            cache_key: None,
+            modified: None,
+        }
+    }
+
+    /// 占有は probe の返した値の和になる（論理サイズではない）。
+    #[test]
+    fn allocation_sums_probe_results() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![file("a.txt", r"C:\root", 10), file("b.txt", r"C:\root", 20)],
+        );
+        let mock = MockProbe::new(&[
+            (r"C:\root\a.txt", 4096, None),
+            (r"C:\root\b.txt", 8192, None),
+        ]);
+        let probe = |p: &std::path::Path| mock.probe(p);
+        let mut tally = AllocationTally::new(&probe);
+
+        let totals = measure_tree(
+            &fs,
+            &vpath(r"C:\root"),
+            None,
+            &|_| {},
+            None,
+            Some(&mut tally),
+        )
+        .unwrap();
+
+        assert_eq!(totals.allocated, 12288);
+        assert_eq!(totals.bytes, 30, "論理サイズは別に数える");
+        assert_eq!(totals.alloc_unknown, 0);
+        assert_eq!(totals.deduped_links, 0);
+    }
+
+    /// 同じ実体の 2 つの名前は占有を 1 回だけ数える。論理サイズは名前ごとに足す。
+    #[test]
+    fn hardlink_counted_once_within_tree() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![file("a.txt", r"C:\root", 10), file("b.txt", r"C:\root", 10)],
+        );
+        let id = Some((1, 7));
+        let mock = MockProbe::new(&[(r"C:\root\a.txt", 4096, id), (r"C:\root\b.txt", 4096, id)]);
+        let probe = |p: &std::path::Path| mock.probe(p);
+        let mut tally = AllocationTally::new(&probe);
+
+        let totals = measure_tree(
+            &fs,
+            &vpath(r"C:\root"),
+            None,
+            &|_| {},
+            None,
+            Some(&mut tally),
+        )
+        .unwrap();
+
+        assert_eq!(totals.allocated, 4096, "占有は 1 回だけ");
+        assert_eq!(totals.deduped_links, 1);
+        assert_eq!(totals.bytes, 20, "論理サイズは 2 回とも足す");
+        assert_eq!(totals.files, 2);
+    }
+
+    /// tally を共有すれば、対象をまたいでも二重に足さない。
+    #[test]
+    fn hardlink_counted_once_across_targets() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(PathBuf::from(r"C:\one"), vec![file("a.txt", r"C:\one", 10)]);
+        fs.set_directory_listing(PathBuf::from(r"C:\two"), vec![file("b.txt", r"C:\two", 10)]);
+        let id = Some((1, 7));
+        let mock = MockProbe::new(&[(r"C:\one\a.txt", 4096, id), (r"C:\two\b.txt", 4096, id)]);
+        let probe = |p: &std::path::Path| mock.probe(p);
+        let mut tally = AllocationTally::new(&probe);
+
+        let mut sum = FolderSizeTotals::default();
+        for t in [dir_target(r"C:\one"), dir_target(r"C:\two")] {
+            sum.add(measure_target(&fs, &t, None, &|_| {}, None, Some(&mut tally)).unwrap());
+        }
+
+        assert_eq!(sum.allocated, 4096);
+        assert_eq!(sum.deduped_links, 1);
+    }
+
+    /// 占有を取れなければ論理サイズで代用し、数える。論理の完全性は損なわないので
+    /// `is_partial` は立たない（キャッシュの可否は論理だけで決める）。
+    #[test]
+    fn probe_failure_falls_back_to_logical_size() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![file("a.txt", r"C:\root", 10)],
+        );
+        let mock = MockProbe::new(&[]);
+        let probe = |p: &std::path::Path| mock.probe(p);
+        let mut tally = AllocationTally::new(&probe);
+
+        let totals = measure_tree(
+            &fs,
+            &vpath(r"C:\root"),
+            None,
+            &|_| {},
+            None,
+            Some(&mut tally),
+        )
+        .unwrap();
+
+        assert_eq!(totals.alloc_unknown, 1);
+        assert_eq!(totals.allocated, 10);
+        assert!(!totals.is_partial());
+    }
+
+    /// tally が無ければ probe を一切呼ばず、占有は 0 のまま。
+    #[test]
+    fn no_tally_never_probes() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![file("a.txt", r"C:\root", 10)],
+        );
+        let mock = MockProbe::new(&[(r"C:\root\a.txt", 4096, None)]);
+
+        let totals = measure_tree(&fs, &vpath(r"C:\root"), None, &|_| {}, None, None).unwrap();
+
+        assert_eq!(mock.call_count(), 0);
+        assert_eq!(totals.allocated, 0);
+        assert_eq!(totals.alloc_unknown, 0);
+    }
+
+    /// ファイル対象も Physical なら probe して占有を足す（非 Physical の代用は別テスト）。
+    #[test]
+    fn file_target_is_probed_in_on_disk_mode() {
+        let fs = MockFileSystem::new(vec![]);
+        let mock = MockProbe::new(&[(r"C:\root\a.txt", 4096, None)]);
+        let probe = |p: &std::path::Path| mock.probe(p);
+        let mut tally = AllocationTally::new(&probe);
+
+        let totals = measure_target(
+            &fs,
+            &file_target(r"C:\root\a.txt", 10),
+            None,
+            &|_| {},
+            None,
+            Some(&mut tally),
+        )
+        .unwrap();
+
+        assert_eq!(mock.call_count(), 1);
+        assert_eq!(totals.allocated, 4096);
+        assert_eq!(totals.bytes, 10);
+    }
+
+    /// マスクで除外されたファイルは probe しない（占有にも足さない）。
+    #[test]
+    fn masked_out_files_are_not_probed() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![file("x.jpg", r"C:\root", 10), file("y.txt", r"C:\root", 20)],
+        );
+        let mock = MockProbe::new(&[
+            (r"C:\root\x.jpg", 4096, None),
+            (r"C:\root\y.txt", 4096, None),
+        ]);
+        let probe = |p: &std::path::Path| mock.probe(p);
+        let mut tally = AllocationTally::new(&probe);
+        let parsed = ItemCondition::parse("*.jpg");
+
+        let totals = measure_tree(
+            &fs,
+            &vpath(r"C:\root"),
+            None,
+            &|_| {},
+            Some(&parsed.condition),
+            Some(&mut tally),
+        )
+        .unwrap();
+
+        assert_eq!(
+            *mock.calls.lock().unwrap(),
+            vec![PathBuf::from(r"C:\root\x.jpg")]
+        );
+        assert_eq!(totals.allocated, 4096);
+    }
+
+    /// tally があるときはファイルごとにキャンセルを見る。probe の中で立てたら、同じフォルダーの
+    /// 次のファイルは probe しない。
+    #[test]
+    fn cancellation_checked_per_file_with_tally() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![file("a.txt", r"C:\root", 10), file("b.txt", r"C:\root", 10)],
+        );
+        let cancel = AtomicBool::new(false);
+        let calls = Mutex::new(0usize);
+        let probe = |_: &std::path::Path| {
+            *calls.lock().unwrap() += 1;
+            cancel.store(true, Ordering::Relaxed);
+            Ok(FileAllocation {
+                allocated: 4096,
+                link_id: None,
+            })
+        };
+        let mut tally = AllocationTally::new(&probe);
+
+        let err = measure_tree(
+            &fs,
+            &vpath(r"C:\root"),
+            Some(&cancel),
+            &|_| {},
+            None,
+            Some(&mut tally),
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, AppError::OperationCancelled));
+        assert_eq!(*calls.lock().unwrap(), 1, "2 件目は probe してはならない");
+    }
+
+    /// Physical でない `VirtualPath`（`to_fs_path()` が mock の登録パスと一致する `Shell`）。
+    fn non_physical(path: &str) -> VirtualPath {
+        VirtualPath::Shell(path.to_string())
+    }
+
+    /// Physical でないフォルダー対象は tally を使わず（probe 0 回）、論理サイズで代用して
+    /// ファイル数ぶんを `alloc_unknown` に数える。
+    #[test]
+    fn non_physical_folder_target_substitutes_logical_size() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![file("a.txt", r"C:\root", 10), file("b.txt", r"C:\root", 20)],
+        );
+        let mock = MockProbe::new(&[
+            (r"C:\root\a.txt", 4096, None),
+            (r"C:\root\b.txt", 4096, None),
+        ]);
+        let probe = |p: &std::path::Path| mock.probe(p);
+        let mut tally = AllocationTally::new(&probe);
+        let target = FolderSizeTarget {
+            path: non_physical(r"C:\root"),
+            ..dir_target(r"C:\root")
+        };
+
+        let totals = measure_target(&fs, &target, None, &|_| {}, None, Some(&mut tally)).unwrap();
+
+        assert_eq!(mock.call_count(), 0);
+        assert_eq!(totals.files, 2);
+        assert_eq!(totals.bytes, 30);
+        assert_eq!(totals.alloc_unknown, totals.files);
+        assert_eq!(totals.allocated, totals.bytes);
+    }
+
+    /// Physical でないファイル対象も probe せず、論理サイズで代用して 1 件を数える。
+    #[test]
+    fn non_physical_file_target_substitutes_logical_size() {
+        let fs = MockFileSystem::new(vec![]);
+        let mock = MockProbe::new(&[(r"C:\root\a.txt", 4096, None)]);
+        let probe = |p: &std::path::Path| mock.probe(p);
+        let mut tally = AllocationTally::new(&probe);
+        let target = FolderSizeTarget {
+            path: non_physical(r"C:\root\a.txt"),
+            ..file_target(r"C:\root\a.txt", 10)
+        };
+
+        let totals = measure_target(&fs, &target, None, &|_| {}, None, Some(&mut tally)).unwrap();
+
+        assert_eq!(mock.call_count(), 0);
+        assert_eq!(totals.alloc_unknown, 1);
+        assert_eq!(totals.allocated, 10);
+    }
+
+    /// 占有モードでは 1 フォルダー内でも途中経過を出す（600 件で 256・512 件目と終端の 3 回）。
+    /// tally 無しはフォルダー境界の 1 回だけ。
+    #[test]
+    fn progress_is_reported_within_a_folder_with_tally() {
+        let fs = MockFileSystem::new(vec![]);
+        let items: Vec<FileItem> = (0..600)
+            .map(|i| file(&format!("f{i}.txt"), r"C:\root", 1))
+            .collect();
+        fs.set_directory_listing(PathBuf::from(r"C:\root"), items);
+        let probe = |_: &std::path::Path| {
+            Ok(FileAllocation {
+                allocated: 4096,
+                link_id: None,
+            })
+        };
+
+        let count = std::cell::Cell::new(0usize);
+        let mut tally = AllocationTally::new(&probe);
+        measure_tree(
+            &fs,
+            &vpath(r"C:\root"),
+            None,
+            &|_| count.set(count.get() + 1),
+            None,
+            Some(&mut tally),
+        )
+        .unwrap();
+        assert!(count.get() >= 3, "実際: {}", count.get());
+
+        count.set(0);
+        measure_tree(
+            &fs,
+            &vpath(r"C:\root"),
+            None,
+            &|_| count.set(count.get() + 1),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(count.get(), 1);
     }
 }
