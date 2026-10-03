@@ -572,6 +572,27 @@ impl FileItem {
     /// これで弾かないと junction cycle（例: `C:\Users\...\Application Data`）に入って
     /// 終わらなくなる。`is_hidden` と同じ理由で定数値
     /// （`FILE_ATTRIBUTE_REPARSE_POINT == 0x400`）を直接照合する。
+    ///
+    /// **再帰走査（コピー・移動・同期・エクスポート・フラット表示・検索・空フォルダー／重複検索・
+    /// D&D の収集）がこれで一律に「降りない／飛ばす」のは、名前代理でない reparse point を
+    /// 取りこぼさないことを確かめたうえでの判断である（#2397）。** 本アプリのプロセス既定の
+    /// プレースホルダー互換モードは `PHCM_DISGUISE_PLACEHOLDER` で、`list_directory`
+    /// （`FindFirstFileW`）では次のように見える（2026-10-03 実測。Everything 経由の検索結果も同じ）。
+    ///
+    /// | 項目 | 既定モードの属性 | reparse |
+    /// |---|---|---|
+    /// | OneDrive のフォルダー（ピン留め含む） | `0x10` / `0x31` | 無し |
+    /// | ハイドレート済みファイル | `0x20` | 無し |
+    /// | 未ハイドレート（クラウドのみ）ファイル | `0x400020`（`RECALL_ON_DATA_ACCESS`） | 無し |
+    /// | 常にこのデバイスに保持（ピン留め）ファイル | `0x180020` | 無し |
+    /// | WOF 圧縮（`compact`）ファイル | `0x20` | 無し |
+    /// | AppExecLink（`WindowsApps` の `*.exe`） | `0x420`・tag `0x8000001B` | 有り |
+    ///
+    /// Cloud Files（OneDrive / iCloud）と WOF は reparse に見えないので、ここで止めても中身は
+    /// 落ちない。名前代理でないのに見えるのは AppExecLink（0 バイトのスタブで、読むと 1920）
+    /// などで、これは飛ばす側が正しい。pwsh / `fsutil` で `0x9000601A` が見えるのは expose
+    /// モードだからで、根拠にしない。expose を許すのは `sync_status.rs` の属性照会 1 回だけで、
+    /// それ以外へ広げないことを `tests/placeholder_mode_test.rs` が縛る。
     pub fn is_reparse_point(&self) -> bool {
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
         self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -580,12 +601,15 @@ impl FileItem {
     /// 再帰走査が**降りてはならない**リンク（名前代理の reparse point）か（#1481）。
     ///
     /// ジャンクション（0xA0000003）・シンボリックリンク（0xA000000C）・WSL（0xA000001D）等の
-    /// 名前代理（`IsReparseTagNameSurrogate`: tag の bit 29）だけが対象。クラウドの
-    /// プレースホルダー（OneDrive の 0x9000601A 等）・WOF・重複除去などは名前代理でなく
-    /// 実体なので降りる／数えるべきで、ここでは false（名前代理でない reparse point は、
-    /// クラウド・WOF・重複除去・DFS 0x8000000A・AppExecLink 0x8000001B 等すべて降りる／数える側）。
+    /// 名前代理（`IsReparseTagNameSurrogate`: tag の bit 29）だけが対象。名前代理でない
+    /// reparse point（クラウドのプレースホルダー 0x9000601A 等・WOF・重複除去・DFS 0x8000000A・
+    /// AppExecLink 0x8000001B 等）はここでは false で、降りる／数える側になる。
     /// tag が 0（不明。tag を持たない FS を
     /// 含む）は従来どおりリンクとみなす保守側に倒す。
+    ///
+    /// ただし本アプリの既定モードでは Cloud Files と WOF はそもそも reparse に見えない
+    /// （[`Self::is_reparse_point`] の表）。この判定と `is_reparse_point()` で結果が分かれるのは、
+    /// 実際には AppExecLink のように既定モードでも見える名前代理でない tag だけである。
     pub fn is_link_reparse_point(&self) -> bool {
         const NAME_SURROGATE: u32 = 0x2000_0000;
         self.is_reparse_point() && (self.reparse_tag == 0 || self.reparse_tag & NAME_SURROGATE != 0)
