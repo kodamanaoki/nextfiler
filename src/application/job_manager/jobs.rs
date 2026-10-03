@@ -4488,7 +4488,9 @@ impl DuplicateScanJob {
             // 辿るので**実体と同じ組に並ぶ**。ユーザーがリンクを残して実体を消せば、ここで
             // 避けたかった参照破壊がそのまま起きる。ローカルのリンクは両方の条件を満たすので、
             // 片方を足しても取りこぼしは増えない。
-            if item.file_type == FileType::Symlink || item.is_reparse_point() {
+            //
+            // 中身を透過的に読める tag（重複除去など）は実体なので候補に入れる（#2402）。
+            if item.file_type == FileType::Symlink || item.is_opaque_reparse_point() {
                 scan.skipped_links += 1;
                 continue;
             }

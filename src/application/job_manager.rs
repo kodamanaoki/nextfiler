@@ -2455,7 +2455,10 @@ fn copy_one_item(
                     //
                     // 飛ばした項目は「運べなかったもの」として扱う。リンクを運ばないまま Move が
                     // 出所を消すと、リンク先の実体は無傷でもリンクそのものが黙って消えるため。
-                    if child.is_reparse_point() {
+                    //
+                    // 中身を透過的に読める tag（重複除去など）は実体なので飛ばさず運ぶ（#2402）。
+                    // ここで飛ばすのは読めない reparse point（リンク・AppExecLink 等）だけ。
+                    if child.is_opaque_reparse_point() {
                         skipped_descendant = true;
                         // 降りなかったリンクも一覧に載せる（#1904）。運ばれていないのは
                         // 競合スキップと同じで、**利用者から見て宛先に無い**ことに変わりはない。

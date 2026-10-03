@@ -131,10 +131,11 @@ pub fn classify_level(
         if item.file_type == FileType::ParentDir {
             continue;
         }
-        // reparse point は左右どちらの側でも同期対象から外す。ジャンクションを辿ると
+        // リンク等の reparse point は左右どちらの側でも同期対象から外す（中身を透過的に読める
+        // tag——重複除去など——は実体なので同期する。#2402）。ジャンクションを辿ると
         // junction cycle で走査が終わらず、辿らずにコピーすると実体が複製されて元の
         // フォルダーより肥大するため、どちらも「同期しない」が安全側。
-        if item.is_reparse_point() {
+        if item.is_opaque_reparse_point() {
             out.skipped_links += 1;
             continue;
         }
@@ -177,7 +178,8 @@ pub fn classify_level(
         if item.file_type == FileType::ParentDir {
             continue;
         }
-        if item.is_reparse_point() {
+        // 中身を透過的に読める tag（重複除去など）は実体なので「右のみ」にも数える（#2402）。
+        if item.is_opaque_reparse_point() {
             out.skipped_links += 1;
             continue;
         }
@@ -554,6 +556,47 @@ mod tests {
         assert_eq!(out.skipped_links, 2);
         assert_eq!(out.entries.len(), 1);
         assert_eq!(out.entries[0].relative, "a.txt");
+    }
+
+    /// 重複除去ファイル（reparse だが中身を透過的に読める）。
+    fn dedup_file(name: &str, size: u64) -> FileItem {
+        item(name, FileType::File, size, 100, REPARSE | 0x20).with_reparse_tag(0x8000_0013)
+    }
+
+    /// 左だけにある重複除去ファイルはコピー対象になり、スキップ数に数えない（#2402）。
+    ///
+    /// 落ちる条件: source 側の判定を `is_reparse_point()` に戻す。
+    #[test]
+    fn a_dedup_file_only_on_the_left_is_a_copy_entry() {
+        let out = classify(vec![dedup_file("d.bin", 10)], vec![]);
+        assert_eq!(out.skipped_links, 0);
+        assert_eq!(out.entries.len(), 1);
+        assert_eq!(out.entries[0].relative, "d.bin");
+        assert!(out.entries[0].source.is_some());
+        assert!(out.entries[0].diff.missing);
+    }
+
+    /// 右だけにある重複除去ファイルは「右のみ」の項目になり、スキップ数に数えない（#2402）。
+    ///
+    /// 落ちる条件: target 側の判定を `is_reparse_point()` に戻す。
+    #[test]
+    fn a_dedup_file_only_on_the_right_is_a_right_only_entry() {
+        let out = classify(vec![], vec![dedup_file("d.bin", 10)]);
+        assert_eq!(out.skipped_links, 0);
+        assert_eq!(out.entries.len(), 1);
+        assert_eq!(out.entries[0].relative, "d.bin");
+        assert!(out.entries[0].source.is_none());
+    }
+
+    /// 読めない tag（AppExecLink）は従来どおり両側でスキップ数に数える（#2402）。
+    #[test]
+    fn an_app_exec_link_is_still_skipped_on_both_sides() {
+        let app_exec = |name: &str| {
+            item(name, FileType::Symlink, 0, 100, REPARSE | 0x20).with_reparse_tag(0x8000_001B)
+        };
+        let out = classify(vec![app_exec("a.exe")], vec![app_exec("b.exe")]);
+        assert_eq!(out.skipped_links, 2);
+        assert!(out.entries.is_empty());
     }
 
     #[test]

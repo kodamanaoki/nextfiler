@@ -299,3 +299,119 @@ fn the_selected_root_is_descended_once_even_if_it_is_a_junction() {
         "{outcomes:?}"
     );
 }
+
+/// 出所をモック FS にして `cross_fs_copy_items` を走らせる（同期。合成 tag は実 FS で読めない）。
+fn copy_from_mock(
+    src: &Arc<MockFileSystem>,
+    srcs: Vec<PathBuf>,
+    dest: &Arc<MockFileSystem>,
+) -> (
+    Vec<ItemOutcome>,
+    Vec<crate::domain::file_system::UnfinishedItem>,
+    Result<(), AppError>,
+) {
+    let src_fs: Arc<dyn FileSystem> = Arc::new(DestFs(src.clone()));
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(DestFs(dest.clone()));
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
+    cross_fs_copy_items(
+        srcs,
+        None,
+        None,
+        src_fs,
+        PathBuf::from(DEST_ROOT),
+        dest_fs,
+        &|_| {},
+        None,
+        &mut conflict,
+        false,
+        None,
+    )
+}
+
+/// 配下の重複除去ファイル（reparse だが中身を透過的に読める）は実体として運ぶ。
+/// 読めない tag（AF_UNIX）は今までどおり運ばず、未完了一覧に載せて `CopiedPartial` にする
+/// （#2402）。
+///
+/// 合成 tag のファイルを実 FS で読むと 1920 で失敗するので、出所はモックにしている。
+///
+/// 落ちる条件: `copy_one_item` の子の判定を `is_reparse_point()` に戻す
+/// （重複除去の子が書かれず、`Copied` でなく `CopiedPartial` になる）。
+#[test]
+fn a_dedup_file_inside_the_tree_is_copied() {
+    use crate::domain::file_system::{FileItem, FileType};
+    let src = Arc::new(MockFileSystem::new(vec![]));
+    let tree = PathBuf::from(r"C:\src\tree");
+    src.mark_as_dir(tree.clone());
+    let dedup_path = tree.join("dedup.bin");
+    let sock_path = tree.join("sock");
+    src.set_read_data(dedup_path.clone(), b"dedup-body".to_vec());
+    src.set_directory_listing(
+        tree.clone(),
+        vec![
+            FileItem::new(
+                "dedup.bin".to_string(),
+                dedup_path,
+                FileType::File,
+                10,
+                None,
+                0x400 | 0x20,
+            )
+            .with_reparse_tag(0x8000_0013),
+        ],
+    );
+    let dest = Arc::new(MockFileSystem::new(vec![]));
+    let (outcomes, unfinished, result) = copy_from_mock(&src, vec![tree.clone()], &dest);
+    assert!(result.is_ok(), "コピーが失敗した: {result:?}");
+    assert_eq!(
+        dest.get_write_data(&PathBuf::from(DEST_ROOT).join("tree").join("dedup.bin")),
+        Some(b"dedup-body".to_vec()),
+        "重複除去ファイルが宛先へ運ばれていない"
+    );
+    assert!(
+        unfinished.is_empty(),
+        "未完了に載ってはならない: {unfinished:?}"
+    );
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [ItemOutcome {
+                kind: ItemOutcomeKind::Copied { .. },
+                ..
+            }]
+        ),
+        "運びきったので完全コピー（Move は出所を消してよい）: {outcomes:?}"
+    );
+
+    // 比較: 読めない tag は今までどおり運ばず、未完了に載せて部分コピーにする。
+    src.set_directory_listing(
+        tree.clone(),
+        vec![
+            FileItem::new(
+                "sock".to_string(),
+                sock_path.clone(),
+                FileType::File,
+                0,
+                None,
+                0x400 | 0x20,
+            )
+            .with_reparse_tag(0x8000_0023),
+        ],
+    );
+    let dest = Arc::new(MockFileSystem::new(vec![]));
+    let (outcomes, unfinished, result) = copy_from_mock(&src, vec![tree], &dest);
+    assert!(result.is_ok(), "コピーが失敗した: {result:?}");
+    assert_eq!(written_named(&dest, "sock"), 0);
+    assert_eq!(unfinished.len(), 1, "{unfinished:?}");
+    assert_eq!(unfinished[0].src, sock_path);
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [ItemOutcome {
+                kind: ItemOutcomeKind::CopiedPartial { .. },
+                ..
+            }]
+        ),
+        "{outcomes:?}"
+    );
+}
