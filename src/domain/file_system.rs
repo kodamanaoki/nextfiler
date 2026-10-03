@@ -573,9 +573,10 @@ impl FileItem {
     /// 終わらなくなる。`is_hidden` と同じ理由で定数値
     /// （`FILE_ATTRIBUTE_REPARSE_POINT == 0x400`）を直接照合する。
     ///
-    /// **再帰走査（コピー・移動・同期・エクスポート・フラット表示・検索・空フォルダー／重複検索・
-    /// D&D の収集）がこれで一律に「降りない／飛ばす」のは、Cloud Files（OneDrive / iCloud）と
-    /// WOF を取りこぼさないことを確かめたうえでの判断である（#2397）。** 本アプリのプロセス既定の
+    /// **再帰走査が reparse を属性で「降りない／飛ばす」のは、Cloud Files（OneDrive / iCloud）と
+    /// WOF を取りこぼさないことを確かめたうえでの判断である（#2397）。** ただし走査ごとに使う
+    /// 判定は下の 3 分類のとおりで、子を運ぶ走査は透過 tag を飛ばさない
+    /// [`Self::is_opaque_reparse_point`] で判定する（#2402）。本アプリのプロセス既定の
     /// プレースホルダー互換モードは `PHCM_DISGUISE_PLACEHOLDER` で、`list_directory`
     /// （`FindFirstFileW`）では次のように見える（2026-10-03 実測。Everything 経由の検索結果も同じ）。
     ///
@@ -590,8 +591,8 @@ impl FileItem {
     ///
     /// Cloud Files（OneDrive / iCloud）と WOF は reparse に見えないので、ここで止めても中身は
     /// 落ちない。AppExecLink（0 バイトのスタブで、読むと 1920）は既定モードでも見えるが、
-    /// 中身を読めないのでコピー系が飛ばすのは正しい（サイズ計算はファイルを読まず 0 バイトとして
-    /// 数えてよいので、ファイルだけ [`Self::is_link_reparse_point`] で数える側に置く）。pwsh / `fsutil` で `0x9000601A` が
+    /// 中身を読めないのでコピー系が飛ばすのは正しい（フォルダーサイズは数える。下の混合型）。
+    /// pwsh / `fsutil` で `0x9000601A` が
     /// 見えるのは expose モードだからで、根拠にしない。expose へ切り替えるのは `sync_status.rs`
     /// の中だけで、それ以外のファイルへ広げないことを `tests/placeholder_mode_test.rs` が縛る。
     ///
@@ -626,7 +627,8 @@ impl FileItem {
         self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
 
-    /// 名前代理の reparse point（リンク）か。フォルダーサイズがファイルを数えずに飛ばす判定（#1481）。
+    /// 名前代理の reparse point（リンク。tag 不明を含む）か。フォルダーサイズがファイルを数えずに
+    /// 飛ばす判定（#1481）。
     ///
     /// ジャンクション（0xA0000003）・シンボリックリンク（0xA000000C）・WSL（0xA000001D）等の
     /// 名前代理（`IsReparseTagNameSurrogate`: tag の bit 29）だけが対象。名前代理でない
