@@ -591,11 +591,31 @@ impl FileItem {
     /// Cloud Files（OneDrive / iCloud）と WOF は reparse に見えないので、ここで止めても中身は
     /// 落ちない。AppExecLink（0 バイトのスタブで、読むと 1920）は既定モードでも見えるが、
     /// 中身を読めないのでコピー系が飛ばすのは正しい（サイズ計算は 0 バイトとして数えてよいので
-    /// [`Self::is_link_reparse_point`] で降りる側に置く）。**それ以外の名前代理でない tag
-    /// （重複除去 0x80000013・DFS 0x8000000A・HSM 等）は未実測**で、既定モードでも見える
-    /// 環境ではここで飛ばされ、中身が落ちうる。pwsh / `fsutil` で `0x9000601A` が見えるのは
-    /// expose モードだからで、根拠にしない。expose へ切り替えるのは `sync_status.rs` の中だけで、
-    /// それ以外のファイルへ広げないことを `tests/placeholder_mode_test.rs` が縛る。
+    /// [`Self::is_link_reparse_point`] で降りる側に置く）。pwsh / `fsutil` で `0x9000601A` が
+    /// 見えるのは expose モードだからで、根拠にしない。expose へ切り替えるのは `sync_status.rs`
+    /// の中だけで、それ以外のファイルへ広げないことを `tests/placeholder_mode_test.rs` が縛る。
+    ///
+    /// **Cloud Files 以外の名前代理でない tag は、既定モードでもそのまま見える（#2402）。**
+    /// 既定モードで reparse を隠すのは cldflt の互換モードだけで、アプリの API は NTFS の
+    /// 属性と tag を加工しない。tag を `FSCTL_SET_REPARSE_POINT` で合成して `list_directory` で
+    /// 測った（2026-10-03。`\\localhost\C$` 越しの SMB でも、tag が EaSize に載って同じだった）。
+    ///
+    /// | tag | ファイル | フォルダー | 読む |
+    /// |---|---|---|---|
+    /// | 重複除去 `0x80000013`・DFS `0x8000000A`・DFSR・HSM・HSM2・SIS・StorageSync・WCI・ProjFS | `0x420`＋tag | `0x410`＋tag | 担当フィルターが無いと 1920 |
+    /// | AF_UNIX `0x80000023`（実物のソケット） | `0x420`＋tag | — | 1920 |
+    ///
+    /// 本物の重複除去 / DFS はこの環境（Windows 11 Home）に無く未実測だが、フィルターも
+    /// 隠さないことは外部の報告が裏付ける（hashdeep が Server 2012 の重複除去ファイルを
+    /// `0x80000013` の reparse として飛ばした。Windows の SMB サーバーは DFS link の tag を
+    /// EaSize に入れて返す）。そこで、**子をファイル・フォルダーを問わず飛ばす走査**
+    /// （コピー・降下集約・同期・重複検索・D&D の収集）は、中身を透過的に読める tag
+    /// （[`is_transparent_reparse_tag`]）を飛ばさない [`Self::is_opaque_reparse_point`] で判定する。
+    ///
+    /// **フォルダーへ降りるかだけを決める走査**（属性一括変更・表示プロパティ・エクスポート・
+    /// 検索・タイムスタンプ転写・空フォルダー検索）と、起点の後始末の安全策は、この判定のまま
+    /// でよい。透過 tag のうちフォルダーに付くのは Cloud Files だけで（重複除去・WOF はファイル
+    /// 専用）、それは既定モードでは上の表のとおり reparse に見えないからである。
     pub fn is_reparse_point(&self) -> bool {
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
         self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -617,6 +637,36 @@ impl FileItem {
         const NAME_SURROGATE: u32 = 0x2000_0000;
         self.is_reparse_point() && (self.reparse_tag == 0 || self.reparse_tag & NAME_SURROGATE != 0)
     }
+
+    /// 再帰走査が**降りない／運ばない** reparse point か（#2402）。中身を透過的に読める tag
+    /// （[`is_transparent_reparse_tag`]）以外のすべてで、[`Self::is_link_reparse_point`] を含む。
+    ///
+    /// 名前代理でない tag でも、DFS・HSM・AppExecLink・AF_UNIX・WSL の特殊ファイル・未知の
+    /// tag はここで true（飛ばす側）。担当フィルターが無ければ読むと 1920 になり、DFS は別の
+    /// 共有へのマウントに相当し、HSM は読むとテープやクラウドからの取り戻しが走る。tag が 0
+    /// （不明。tag を持たない FS を含む）も保守側で true。
+    pub fn is_opaque_reparse_point(&self) -> bool {
+        self.is_reparse_point() && !is_transparent_reparse_tag(self.reparse_tag)
+    }
+}
+
+/// 中身を透過的に読める（担当フィルターが実体として見せる）reparse tag か（#2402）。
+///
+/// 重複除去 `0x80000013`（ファイルの中身はチャンクストアから dedup.sys が組み立てる）・WOF
+/// `0x80000017`（wof.sys はどの Windows にもある）・Cloud Files の 16 種
+/// （`IO_REPARSE_TAG_CLOUD`〜`CLOUD_F` = `0x9000_X01A`）だけ。本アプリの既定モードでは
+/// WOF と Cloud Files は reparse に見えない（[`FileItem::is_reparse_point`] の表）ので、
+/// 実際に効くのは重複除去で、残り 2 つは expose へ切り替わったときの保険。
+///
+/// ここに足してよいのは「読めば実体の中身が返り、読む以上の副作用が無い」tag だけ。DFS
+/// （`0x8000000A`。別の共有へ入る）と HSM / Azure File Sync（読むと取り戻しが走る）は入れない。
+pub fn is_transparent_reparse_tag(tag: u32) -> bool {
+    const DEDUP: u32 = 0x8000_0013;
+    const WOF: u32 = 0x8000_0017;
+    // CLOUD〜CLOUD_F は bit 12〜15 だけが違う。
+    const CLOUD_MASK: u32 = 0xFFFF_0FFF;
+    const CLOUD: u32 = 0x9000_001A;
+    tag == DEDUP || tag == WOF || tag & CLOUD_MASK == CLOUD
 }
 
 /// FS がタイムスタンプ変更をどこまで受け付けるか（#939）。
@@ -3065,6 +3115,58 @@ mod tests {
         assert!(!item(REPARSE, 0x9000_601A).is_link_reparse_point());
         assert!(!item(REPARSE, 0x8000_0017).is_link_reparse_point());
         assert!(!item(0, 0xA000_0003).is_link_reparse_point());
+    }
+
+    // ---- is_transparent_reparse_tag / is_opaque_reparse_point（#2402）----
+
+    /// 透過扱いは重複除去・WOF・Cloud Files の 16 種だけ。DFS・HSM・取り戻し系・読めない
+    /// スタブ・名前代理・不明（0）は飛ばす側。
+    ///
+    /// 落ちる条件: 許可リストを広げる（DFS / HSM を入れる等）、Cloud のマスクを崩す。
+    #[test]
+    fn transparent_reparse_tags_are_dedup_wof_and_cloud_only() {
+        for tag in [
+            0x8000_0013, // 重複除去
+            0x8000_0017, // WOF
+            0x9000_001A, // CLOUD
+            0x9000_601A, // CLOUD_6（OneDrive）
+            0x9000_F01A, // CLOUD_F
+        ] {
+            assert!(is_transparent_reparse_tag(tag), "{tag:#x} は透過のはず");
+        }
+        for tag in [
+            0,
+            0x8000_000A, // DFS
+            0xC000_0004, // HSM
+            0x8000_0006, // HSM2
+            0x8000_001E, // Azure File Sync
+            0x8000_001B, // AppExecLink
+            0x8000_0023, // AF_UNIX
+            0x9000_001C, // ProjFS
+            0xA000_0003, // ジャンクション
+            0xA000_000C, // シンボリックリンク
+            0x9001_601A, // Cloud に似た別 tag
+        ] {
+            assert!(!is_transparent_reparse_tag(tag), "{tag:#x} は透過でないはず");
+        }
+    }
+
+    /// 走査が飛ばすのは「reparse かつ透過でない」もの。属性なしは tag があっても false、tag 不明
+    /// （0）は保守側で true、リンクはすべて含む。
+    #[test]
+    fn is_opaque_reparse_point_skips_all_but_transparent_tags() {
+        const REPARSE: u32 = 0x400;
+        let item = |attrs: u32, tag: u32| {
+            FileItem::new("x".into(), "x".into(), FileType::File, 0, None, attrs)
+                .with_reparse_tag(tag)
+        };
+        assert!(item(REPARSE, 0).is_opaque_reparse_point());
+        assert!(item(REPARSE, 0xA000_0003).is_opaque_reparse_point());
+        assert!(item(REPARSE, 0x8000_001B).is_opaque_reparse_point());
+        assert!(item(REPARSE, 0x8000_000A).is_opaque_reparse_point());
+        assert!(!item(REPARSE, 0x8000_0013).is_opaque_reparse_point());
+        assert!(!item(REPARSE, 0x9000_601A).is_opaque_reparse_point());
+        assert!(!item(0, 0x8000_001B).is_opaque_reparse_point());
     }
 
     // ---- exists_from_lookup（#2139）----
