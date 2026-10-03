@@ -2791,9 +2791,16 @@ Google Drive / Box は項目 ID）。表示やクリップボードへ出す正�
     （例: `C:\Users\...\Application Data`）で走査が終わらず、リンク先の実体を二重に数えることにも
     なるためである。ただし**ユーザーが明示的に選んだ起点だけは、それ自体が reparse point でも
     1 回降りる**（「このジャンクションの中身は何バイトか」に 0 と答えるのは答えになっていない）。
-  - 名前代理かどうかは reparse tag の `IsReparseTagNameSurrogate`（bit 29）で決める（#1481）。
-    名前代理でない reparse point（AppExecLink など）はリンクではないので、通常の項目として降りて数える（中身を読めない AppExecLink も 0 バイトとして数える）。
-    tag を持たない FS（`0`）の reparse point は従来どおりリンクとして飛ばす。OneDrive などクラウドの
+  - **フォルダーは、コピー・同期・重複検索と同じ基準（#2402）で降りない**（#2409）。中身を透過的に
+    読める tag（重複除去・WOF・Cloud Files）以外の reparse point のフォルダーはすべて飛ばし、
+    「一部読み取れず」の根拠に数える。DFS link（`0x8000000A`）へ降りると DFS クライアントが
+    別の共有を列挙し、その中身まで合計に入る——ジャンクションを飛ばす理由（リンク先の二重計上）と
+    同じである。HSM・ProjFS などの名前代理でないフォルダーも飛ばす側になる（本物の DFS・ProjFS は
+    未実測で、tag を合成したフォルダーでは降りると列挙が 1920 で失敗することを確かめた）。
+  - **ファイルは名前代理（reparse tag の `IsReparseTagNameSurrogate`: bit 29）だけ飛ばす**（#1481）。
+    ファイルは数えるだけで中身を読まないので、名前代理でない reparse point（AppExecLink など）は
+    通常の項目として数える（中身を読めない AppExecLink も 0 バイトとして数える）。
+    tag を持たない FS（`0`）の reparse point は、フォルダー・ファイルとも従来どおりリンクとして飛ばす。OneDrive などクラウドの
     プレースホルダーは、本アプリの既定のプレースホルダー互換モードでは reparse point に見えない
     ので、この区別に関係なく数えられる（#2397。pwsh / `fsutil` で tag `0x9000601A` が見えるのは
     expose モードのため）。
