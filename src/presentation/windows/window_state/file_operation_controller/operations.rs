@@ -624,6 +624,11 @@ enum RenameRefusal {
     /// ツリーの選択ノードが疑似ノード（セクション見出し・ドライブ・クラウドルート・ピン留め）で、
     /// 改名の対象にならない（#1050 / #2129）。`F2` のその場編集と同じく無音で空振りする。
     PseudoTreeNode,
+    /// Shell 一覧（「PC」`::{20D04FE0-…}` 等）の行がドライブなど**根**（パス末尾の無い実パス）で、
+    /// 改名の対象にならない（#2414）。ツリーのドライブノード（[`Self::PseudoTreeNode`]）と同じく
+    /// 無音で空振りする——通すと `C:\` をローカル FS の改名へ投げ、旧名に表示名
+    /// （`ローカル ディスク (C:)`）を載せた戻せない記録が残る。
+    RootRow,
 }
 
 impl RenameRefusal {
@@ -639,6 +644,7 @@ impl RenameRefusal {
             Self::PinnedRow => Some(crate::fl!("toast-rename-pinned")),
             Self::Scattered => Some(crate::fl!("toast-rename-scattered")),
             Self::PseudoTreeNode => None,
+            Self::RootRow => None,
         }
     }
 }
@@ -2689,6 +2695,9 @@ impl FileOperationController {
         }
         let sources =
             Self::shell_listing_sources(state, &items).map_err(RenameRefusal::Unresolvable)?;
+        if sources.iter().any(|s| s.path.file_name().is_none()) {
+            return Err(RenameRefusal::RootRow);
+        }
         let fs = state.services.file_system.clone();
 
         // タグの出所キー（#2069）。`items` と `sources` は同順・同数。
@@ -2836,7 +2845,8 @@ impl FileOperationController {
     /// Shell 一覧の 1 行を、改名できる実パスとして検証する（その場編集用, #2414）。
     ///
     /// [`Self::shell_listing_sources`] に 1 要素を渡し、`::{GUID}` の行・ごみ箱の内部表現の行を
-    /// [`RenameRefusal::Unresolvable`] で断る。返すのは行の実パス。FS はローカル FS
+    /// [`RenameRefusal::Unresolvable`] で、ドライブ等の根の行を [`RenameRefusal::RootRow`] で断る
+    /// （[`Self::shell_listing_rename_target`] と同じ規則）。返すのは行の実パス。FS はローカル FS
     /// （`state.services.file_system`）で、呼び出し側が添える。
     fn shell_listing_row(
         state: &WindowState,
@@ -2850,7 +2860,11 @@ impl FileOperationController {
         );
         let mut sources = Self::shell_listing_sources(state, std::slice::from_ref(&entry))
             .map_err(RenameRefusal::Unresolvable)?;
-        Ok(sources.remove(0).path)
+        let path = sources.remove(0).path;
+        if path.file_name().is_none() {
+            return Err(RenameRefusal::RootRow);
+        }
+        Ok(path)
     }
 
     /// インラインリネーム（#899、`F2`）の入口。フォーカスのあるペインの対象でその場編集を
@@ -8920,20 +8934,18 @@ fn unzip_sources(sources: &[TransferSource]) -> (Vec<PathBuf>, Vec<String>) {
         .unzip()
 }
 
-/// `paths` の全要素が同一の親ディレクトリを持つときその親を返す。空・親なし・親が割れている
-/// ときは `None`。外部ドロップ（#588）の move Undo 戻し先の確定に使う（単一親のときのみ可逆）。
 /// Shell 一覧（`shell:Desktop` 等）の選択行が共有する親フォルダー（#2408 / #2414）。
 ///
 /// 行は実パスで、`shell:Desktop` はユーザーとパブリックのデスクトップが混在する。親が全行で
-/// 一致するときだけ `Some`、割れている・親の無い行がある・行が空なら `None`。
+/// 一致するときだけ `Some`、割れている・親の無い行がある・行が空なら `None`（規則は
+/// [`common_parent`] そのもの）。
 fn shell_listing_common_parent(items: &[SelectionEntry]) -> Option<PathBuf> {
-    let mut parents = items.iter().map(|(p, _, _, _)| p.parent());
-    let first = parents.next().flatten()?;
-    parents
-        .all(|parent| parent == Some(first))
-        .then(|| first.to_path_buf())
+    let paths: Vec<PathBuf> = items.iter().map(|(p, _, _, _)| p.clone()).collect();
+    common_parent(&paths)
 }
 
+/// `paths` の全要素が同一の親ディレクトリを持つときその親を返す。空・親なし・親が割れている
+/// ときは `None`。外部ドロップ（#588）の move Undo 戻し先の確定に使う（単一親のときのみ可逆）。
 fn common_parent(paths: &[PathBuf]) -> Option<PathBuf> {
     let mut iter = paths.iter().map(|p| p.parent());
     let first = iter.next().flatten()?;
@@ -14539,6 +14551,76 @@ mod tests {
 
         assert!(!committed);
         assert!(state.ui.undo.pending.is_empty());
+    }
+
+    /// 「PC」（`::{20D04FE0-…}`）も Shell 一覧で、ドライブの行は絶対パス（`C:\`）なので実パスの
+    /// 判定を通る。根の行は改名の対象にしない（#2414 セルフレビュー high）——通すと `C:\` を
+    /// ローカル FS の改名へ投げ、旧名に表示名を載せた戻せない記録が残る。ダイアログ経路
+    /// （`rename_target`）と、`Tab` 続行が素通りする確定（`commit_inline_rename`）の両方で断る。
+    #[test]
+    fn a_drive_row_in_a_shell_listing_is_not_renamed() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let mut state = shell_desktop_state(&["C:\\"]);
+        assert_eq!(
+            FileOperationController::rename_target(&mut state).err(),
+            Some(RenameRefusal::RootRow)
+        );
+
+        let mut state = shell_desktop_state(&["C:\\"]);
+        let _rx = attach_listing_job_manager(&mut state);
+        let committed = FileOperationController::commit_inline_rename(
+            &mut state,
+            HWND::default(),
+            1,
+            0,
+            "renamed".to_string(),
+        );
+        assert!(!committed, "ドライブの行は投入しない");
+        assert!(state.ui.undo.pending.is_empty());
+    }
+
+    /// `F2` の入口（`handle_inline_rename`）の Shell 分岐（#2414 セルフレビュー medium）。
+    ///
+    /// - 実パスの行は**実名**から編集を始める。入口が `start_inline_rename_at(.., false)` を渡す
+    ///   変異だと表示名（`pin0`）で始まり、拡張子を落とす改名になる。
+    /// - `::{GUID}` の行・ドライブの行は編集を始めない（入口で行を検証する）。
+    #[test]
+    fn inline_rename_entry_in_a_shell_listing_starts_with_the_file_name() {
+        use crate::tests::mocks::MockListView;
+
+        for (row, expected_start, expected_initial) in [
+            (DESKTOP_ROW, Some(0), Some("nf_probe".to_string())),
+            ("::{21EC2020-3AEA-1069-A2DD-08002B30309D}", None, None),
+            ("C:\\", None, None),
+        ] {
+            let mut state = shell_desktop_state(&[row]);
+            let active_idx = state.ui.pane_manager.active_pane_index();
+            let lv = MockListView::new();
+            lv.model_items
+                .lock()
+                .unwrap()
+                .push(crate::domain::FileItem::new(
+                    "pin0".to_string(),
+                    PathBuf::from(row),
+                    crate::domain::FileType::File,
+                    0,
+                    None,
+                    0,
+                ));
+            *lv.item_count.lock().unwrap() = 1;
+            *lv.selected_index.lock().unwrap() = Some(0);
+            let started = lv.inline_rename_at.clone();
+            let initial = lv.inline_rename_initial.clone();
+            state.ui.pane_manager.panes[active_idx]
+                .active_tab_mut()
+                .list_view = Some(Box::new(lv));
+
+            FileOperationController::handle_inline_rename(&mut state, HWND::default());
+
+            assert_eq!(*started.lock().unwrap(), expected_start, "row={row}");
+            assert_eq!(*initial.lock().unwrap(), expected_initial, "row={row}");
+        }
     }
 
     /// Shell 一覧のドラッグ元は実パス（`CF_HDROP`）で、仮想ストリームではない。ごみ箱は両方 `None`
