@@ -97,6 +97,7 @@ toast-user-command-missing-value = No target available for { $macro_name }
 toast-user-command-failed = Failed to start the external command
 toast-user-command-unknown-alias = The user command bound to this key no longer exists
 user-commands-truncated = { $count } more not shown
+user-command-input-title = Input for { $name }
 open-with-truncated = { $count } more not shown
 # Pattern mark presets (#1487)
 mark-preset-truncated = { $count } more not shown

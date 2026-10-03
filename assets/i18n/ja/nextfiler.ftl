@@ -97,6 +97,7 @@ toast-user-command-missing-value = { $macro_name } に渡せる対象があり�
 toast-user-command-failed = 外部コマンドを起動できませんでした
 toast-user-command-unknown-alias = 割り当て先のユーザーコマンドが見つかりません
 user-commands-truncated = ほか { $count } 件は表示していません
+user-command-input-title = { $name } への入力
 open-with-truncated = ほか { $count } 件は表示していません
 # パターンマークのプリセット（#1487）
 mark-preset-truncated = ほか { $count } 件は表示していません

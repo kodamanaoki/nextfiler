@@ -246,9 +246,32 @@ pub struct LaunchPlan {
     values: Vec<MacroValues>,
     /// 起動回数がこの数**以上**なら起こす前に確認する。`None` は確認しない（閾値 `0`）。
     confirm_from: Option<usize>,
+    /// `$I`（#1537）を使う登録で、起動前に入力を尋ねるための材料。使わなければ `None`。
+    prompt: Option<InputPrompt>,
+}
+
+/// `$I` の入力ダイアログに出す材料（#1537）。
+#[derive(Debug, PartialEq, Eq)]
+struct InputPrompt {
+    /// ダイアログのタイトル（登録名入り）。
+    title: String,
+    /// 入力欄の初期値（カーソル項目の名前。無ければ空）。
+    initial: String,
 }
 
 impl LaunchPlan {
+    /// 起動前に何かダイアログを出すべきか（入力 `$I` と件数確認のどちらか）。
+    fn needs_dialog(&self) -> bool {
+        self.prompt.is_some() || self.needs_confirm()
+    }
+
+    /// 尋ねた入力を全起動へ配る。`per_item` でも尋ねるのは 1 回で、全起動が同じ値を使う。
+    fn fill_input(&mut self, input: std::ffi::OsString) {
+        for values in &mut self.values {
+            values.input = Some(input.clone());
+        }
+    }
+
     /// 起こすプロセスの数。関門の判定と文言に使う。
     ///
     /// 数えるのが**起動回数**であって対象の件数でないのは、この関門が守るのが「N 個の
@@ -628,15 +651,13 @@ impl UserCommandController {
                 // OS の中で投函済みの `AppMessage` を同じスレッドの `wnd_proc` へ配送する。
                 // 訊かない登録（＝ほとんど全部）はそのまま起動するので、投函を挟むのは
                 // 実際に尋ねるときだけである。
-                if plan.needs_confirm() {
+                if plan.needs_dialog() {
                     use crate::presentation::windows::main_window::app_message::{
                         AppMessage, ModalDialogKind, post_app_message,
                     };
                     post_app_message(
                         window,
-                        AppMessage::ShowModalDialog(ModalDialogKind::UserCommandBulkConfirm {
-                            plan,
-                        }),
+                        AppMessage::ShowModalDialog(ModalDialogKind::UserCommandPrompt { plan }),
                     );
                     return;
                 }
@@ -648,35 +669,65 @@ impl UserCommandController {
         }
     }
 
-    /// 件数の確認を経てから起動する（[`ModalDialogKind::UserCommandBulkConfirm`] の配送先,
-    /// #1345）。
+    /// 入力（`$I`, #1537）と件数確認（#1345）を、この順に訊いてから起動する
+    /// （[`ModalDialogKind::UserCommandPrompt`] の配送先）。
+    ///
+    /// 入力を先に訊くのは、キャンセルされたときに件数確認まで進ませないため。入力は
+    /// `per_item` でも 1 回だけで、全起動へ同じ値を配る。
     ///
     /// 借用は 2 区間（`E` の `confirm_bulk_edit_and_run` と同じ形）。起動そのものは
     /// `WindowState` を要らないので、閉じた後に取り直すのは失敗の通知だけである。
-    /// 件数の関門は [`LaunchPlan::needs_confirm`] が計画に載せて運んでいるので、ここに
-    /// 判断は残っていない。
+    /// 尋ねるかどうかは [`LaunchPlan`] が運んでいるので、ここに判断は残っていない。
     ///
-    /// [`ModalDialogKind::UserCommandBulkConfirm`]:
-    ///     crate::presentation::windows::main_window::app_message::ModalDialogKind::UserCommandBulkConfirm
+    /// [`ModalDialogKind::UserCommandPrompt`]:
+    ///     crate::presentation::windows::main_window::app_message::ModalDialogKind::UserCommandPrompt
     ///
     /// # Safety
     ///
     /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
-    pub unsafe fn confirm_bulk_run(window: HWND, plan: LaunchPlan) {
+    pub unsafe fn prompt_and_run(window: HWND, mut plan: LaunchPlan) {
         // --- 1. 開く前 ---
-        let Some(dialog_service) = (unsafe { popup_host::state_of(window) })
-            .map(|state| state.services.dialog_service.clone())
+        let Some((dialog_service, font, history_manager, registered_folder_manager)) =
+            (unsafe { popup_host::state_of(window) }).map(|state| {
+                (
+                    state.services.dialog_service.clone(),
+                    state.ui.theme_state.ui_font.unwrap_or_default(),
+                    state.services.history_manager.clone(),
+                    state.services.registered_folder_manager.clone(),
+                )
+            })
         else {
             return;
         };
         // --- 2. モーダル中: 借用ゼロ ---
-        let title = crate::fl!("confirm-user-command-many-title");
-        let message = crate::fl!(
-            "confirm-user-command-many-message",
-            count = plan.launch_count()
-        );
-        if !dialog_service.show_confirm_dialog(Some(window), &title, &message) {
-            return;
+        if let Some(prompt) = &plan.prompt {
+            match dialog_service.show_input_dialog(
+                window,
+                &prompt.title,
+                &prompt.initial,
+                Vec::new(),
+                font,
+                history_manager,
+                registered_folder_manager,
+            ) {
+                Ok(Some(text)) => plan.fill_input(std::ffi::OsString::from(text)),
+                // キャンセル。トーストも出さず、件数確認へも進まない。
+                Ok(None) => return,
+                Err(error) => {
+                    log::warn!("ユーザーコマンドの入力ダイアログに失敗: {error}");
+                    return;
+                }
+            }
+        }
+        if plan.needs_confirm() {
+            let title = crate::fl!("confirm-user-command-many-title");
+            let message = crate::fl!(
+                "confirm-user-command-many-message",
+                count = plan.launch_count()
+            );
+            if !dialog_service.show_confirm_dialog(Some(window), &title, &message) {
+                return;
+            }
         }
         // --- 3. 閉じた後 ---
         // 起動は `WindowState` を要らないので借用を取り直す前に済ませ、取り直すのは
@@ -773,7 +824,13 @@ impl UserCommandController {
         // 可否は**割る前の値**で見る。割った後の要素はどれも 1 件なので結論は同じだが、
         // チェックが空のときに「割った結果が 0 要素＝起動 0 回で成功」へ静かに落ちるのを
         // 防ぐ（`$MF` の値が無いことは `Missing` であって、何もしない状態ではない）。
-        if let Some(&missing) = used.iter().find(|&&m| !values.has_value(m)) {
+        //
+        // `$I` は尋ねる前は値が無いので、ここで見ると登録が常に止まる。尋ねた後の値の有無
+        // （空入力）は、組み立て側の `has_value` が同じ判断で拒否する。
+        if let Some(&missing) = used
+            .iter()
+            .find(|&&m| !m.is_prompted() && !values.has_value(m))
+        {
             // 理由は利用者が次に取れる行動で選ぶ。ローカルの実体をまったく開いていない
             // なら「ローカルのみ」（場所を移せば解決する）、開いているのに値が無いなら
             // どのマクロが埋まらなかったか（選択やペイン構成の問題）を示す。
@@ -821,10 +878,30 @@ impl UserCommandController {
             0 => None,
             threshold => Some(threshold),
         };
+        let prompt = used.iter().any(|m| m.is_prompted()).then(|| InputPrompt {
+            title: crate::fl!(
+                "user-command-input-title",
+                name = entry.display_name().unwrap_or_default()
+            ),
+            initial: values
+                .first()
+                .and_then(|first| {
+                    first.focused_name.clone().or_else(|| {
+                        first
+                            .focused
+                            .as_deref()
+                            .and_then(std::path::Path::file_name)
+                            .map(std::ffi::OsStr::to_os_string)
+                    })
+                })
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        });
         RunAction::Launch(Box::new(LaunchPlan {
             entry,
             values,
             confirm_from,
+            prompt,
         }))
     }
 
@@ -867,13 +944,17 @@ impl UserCommandController {
         vpath: &crate::domain::virtual_path::VirtualPath,
     ) -> MacroValues {
         let node = Self::local_node_path(vpath);
+        let (other_focused, other_marked) = Self::other_pane_items(state, pane_index);
         MacroValues {
             focused: node.clone(),
             current_dir: node.clone(),
             focused_name: node.as_deref().and_then(Self::node_name),
             marked: node.into_iter().collect(),
             other_pane: Self::other_pane_dir(state, pane_index),
-            ..Default::default()
+            other_focused,
+            other_marked,
+            input: None,
+            app_dir: Self::app_dir(),
         }
     }
 
@@ -932,14 +1013,54 @@ impl UserCommandController {
         use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
 
         let panes = &state.ui.pane_manager.panes;
-        let other_index = (panes.len() > 1).then(|| usize::from(pane_index == 0));
-        other_index
+        Self::other_pane_index(state, pane_index)
             .filter(|&other| FileOperationController::local_physical_dest_ok(state, other))
             .and_then(|other| {
                 panes
                     .get(other)
                     .map(|pane| pane.get_current_path().fs_boundary_path())
             })
+    }
+
+    /// 逆ペインの番号。2 ペイン表示のときだけ（`$O` 系すべての「逆」の導出元）。
+    fn other_pane_index(state: &WindowState, pane_index: usize) -> Option<usize> {
+        (state.ui.pane_manager.panes.len() > 1).then(|| usize::from(pane_index == 0))
+    }
+
+    /// 逆ペインのカーソル項目（`$OF` / `$OC` / `$OX`）とチェック項目（`$MO`）。
+    ///
+    /// `$O` が `dest_ok`（フォルダー）で、`$OF` / `$MO` が `source_ok`（項目）なのは、
+    /// アクティブ側の `$D` / `$F` と同じ使い分け。`..` は落とし、チェックが無ければ
+    /// カーソル項目へ落ちる規則もアクティブ側と同じ関数（`get_selected_paths`）に従う。
+    fn other_pane_items(
+        state: &WindowState,
+        pane_index: usize,
+    ) -> (Option<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+        use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
+
+        let Some(other) = Self::other_pane_index(state, pane_index)
+            .filter(|&other| FileOperationController::local_physical_source_ok(state, other))
+        else {
+            return (None, Vec::new());
+        };
+        let focused = NavigationController::get_focused_item(state, other)
+            .filter(|item| item.file_type != crate::domain::FileType::ParentDir)
+            .map(|item| item.path);
+        let marked = state
+            .ui
+            .pane_manager
+            .panes
+            .get(other)
+            .map(|pane| pane.get_selected_paths())
+            .unwrap_or_default();
+        (focused, marked)
+    }
+
+    /// NextFiler の実行ファイルのフォルダー（`$~`）。
+    fn app_dir() -> Option<std::path::PathBuf> {
+        std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
     }
 
     /// アクティブペインの一覧から作る値。
@@ -949,6 +1070,7 @@ impl UserCommandController {
         let source_ok = FileOperationController::local_physical_source_ok(state, pane_index);
         let dest_ok = FileOperationController::local_physical_dest_ok(state, pane_index);
         let panes = &state.ui.pane_manager.panes;
+        let (other_focused, other_marked) = Self::other_pane_items(state, pane_index);
 
         // `..` は落とす（path が親フォルダー自身なので、通すと親を対象に動く）。
         let focused = source_ok
@@ -983,7 +1105,10 @@ impl UserCommandController {
             focused_name: None,
             // 逆ペインは 2 ペイン表示のときだけ。こちらもローカルの実体フォルダーに限る。
             other_pane: Self::other_pane_dir(state, pane_index),
-            ..Default::default()
+            other_focused,
+            other_marked,
+            input: None,
+            app_dir: Self::app_dir(),
         }
     }
 
@@ -2350,6 +2475,128 @@ mod tests {
         let calls = confirm_calls.lock().unwrap();
         let (_, message) = &calls[0];
         assert!(message.contains('3'), "文言に起動回数が載るべき: {message}");
+    }
+
+    /// `$I` は尋ねる前に値が無いので、可否判定で止めず、計画に入力の要否を載せる（#1537）。
+    /// 初期値はカーソル項目の名前。`$I` を使わない登録には載らない。
+    #[test]
+    fn input_macro_does_not_block_and_plans_a_prompt() {
+        let mut state = local_state();
+        set_user_commands(
+            &mut state,
+            vec![
+                entry("尋ねる", "tool.exe", "$I"),
+                entry("尋ねない", "tool.exe", "$F"),
+            ],
+        );
+        focus_item(&mut state, file_item("a.txt"));
+
+        match action_at(&state, 0) {
+            Some(RunAction::Launch(plan)) => {
+                let prompt = plan.prompt.as_ref().expect("$I は入力を尋ねるはず");
+                assert_eq!(prompt.initial, "a.txt");
+                assert!(prompt.title.contains("尋ねる"), "{}", prompt.title);
+                assert!(plan.needs_dialog());
+            }
+            other => panic!("$I だけの登録は起動計画になるはず: {other:?}"),
+        }
+        match action_at(&state, 1) {
+            Some(RunAction::Launch(plan)) => {
+                assert_eq!(plan.prompt, None);
+                assert!(!plan.needs_dialog());
+            }
+            other => panic!("起動できるはず: {other:?}"),
+        }
+    }
+
+    /// 2 ペインでは逆ペインのカーソル項目・チェック項目が `$OF` / `$MO` の値になる（#1537）。
+    #[test]
+    fn other_pane_items_supply_other_macros() {
+        let mut state = local_state();
+        push_second_pane(&mut state);
+        // 逆ペイン（1）: x / y をチェック、カーソルは先頭。
+        let mock = crate::tests::mocks::MockListView::new();
+        for name in ["x.txt", "y.txt"] {
+            mock.model_items.lock().unwrap().push(file_item(name));
+        }
+        *mock.item_count.lock().unwrap() = 2;
+        *mock.checked_indices.lock().unwrap() = vec![0, 1];
+        *mock.selected_index.lock().unwrap() = Some(0);
+        state.ui.pane_manager.panes[1].active_tab_mut().list_view = Some(Box::new(mock));
+
+        let values = UserCommandController::macro_values(&state, 0, &MacroTarget::ActivePane);
+        assert_eq!(values.other_focused, Some(item_path("x.txt")));
+        assert_eq!(
+            values.other_marked,
+            vec![item_path("x.txt"), item_path("y.txt")]
+        );
+        // ツリー起点でも逆ペインはその基準 pane から数える。
+        let tree = MacroTarget::TreeNode(crate::domain::virtual_path::VirtualPath::from_physical(
+            PathBuf::from("C:\\"),
+        ));
+        let values = UserCommandController::macro_values(&state, 0, &tree);
+        assert_eq!(values.other_focused, Some(item_path("x.txt")));
+
+        // 逆ペインのカーソルが `..` なら $OF は無い。
+        let mock = crate::tests::mocks::MockListView::new();
+        mock.model_items.lock().unwrap().push(parent_dir_item());
+        *mock.item_count.lock().unwrap() = 1;
+        *mock.selected_index.lock().unwrap() = Some(0);
+        state.ui.pane_manager.panes[1].active_tab_mut().list_view = Some(Box::new(mock));
+        let values = UserCommandController::macro_values(&state, 0, &MacroTarget::ActivePane);
+        assert_eq!(values.other_focused, None);
+    }
+
+    /// 1 ペイン表示では逆ペインの項目が無い（#1537）。
+    #[test]
+    fn other_pane_items_are_empty_in_single_pane_mode() {
+        let mut state = local_state();
+        focus_item(&mut state, file_item("a.txt"));
+        let values = UserCommandController::macro_values(&state, 0, &MacroTarget::ActivePane);
+        assert_eq!(values.other_focused, None);
+        assert!(values.other_marked.is_empty());
+    }
+
+    /// `$I` の入力は入口から届き、入力 → 件数確認の順に 1 回ずつ訊く。入力のキャンセルは
+    /// 件数確認へ進まない（#1537）。
+    #[test]
+    fn the_input_prompt_is_reached_from_the_entry_point() {
+        use crate::tests::modal_pump::with_modal_pump;
+
+        // (説明, 入力の答え, 期待する入力回数, 期待する確認回数)
+        for (desc, answer, expected_confirms) in [
+            ("入力したら件数確認へ進む", Some("x".to_string()), 1),
+            ("入力をキャンセルしたら件数確認へ進まない", None, 0),
+        ] {
+            let dialogs = crate::tests::mocks::MockDialogService::new();
+            let input_calls = dialogs.input_calls.clone();
+            let confirm_calls = dialogs.confirm_calls.clone();
+            dialogs.input_results.lock().unwrap().push_back(answer);
+            dialogs.confirm_results.lock().unwrap().push_back(false);
+
+            let mut state = local_state();
+            state.services.dialog_service = Arc::new(dialogs);
+            set_user_commands_with_threshold(
+                &mut state,
+                vec![per_item_entry("変換", "$F $I")],
+                Some(3),
+            );
+            check_items(&mut state, &["a.txt", "b.txt", "c.txt"]);
+            let entry = UserCommandController::config(&state).user_commands()[0].clone();
+            with_modal_pump(&mut state, |s, w| {
+                UserCommandController::run_entry(s, entry, MacroTarget::ActivePane, w);
+            });
+            assert_eq!(
+                input_calls.lock().unwrap().len(),
+                1,
+                "{desc}: 入力は 1 回だけ"
+            );
+            assert_eq!(
+                confirm_calls.lock().unwrap().len(),
+                expected_confirms,
+                "{desc}"
+            );
+        }
     }
 
     /// 途中の失敗で止めず、返すのは**最初の失敗だけ**（#1345）。

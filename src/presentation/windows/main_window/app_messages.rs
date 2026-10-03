@@ -1917,8 +1917,8 @@ pub(crate) unsafe fn open_modal_dialog(
                     hwnd, *plan,
                 )
             }
-            Kind::UserCommandBulkConfirm { plan } => {
-                crate::presentation::windows::window_state::UserCommandController::confirm_bulk_run(
+            Kind::UserCommandPrompt { plan } => {
+                crate::presentation::windows::window_state::UserCommandController::prompt_and_run(
                     hwnd, *plan,
                 )
             }
