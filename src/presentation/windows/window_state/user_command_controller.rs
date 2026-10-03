@@ -833,18 +833,34 @@ impl UserCommandController {
         //
         // `$I` は尋ねる前は値が無いので、ここで見ると登録が常に止まる。尋ねた後の値の有無
         // （空入力）は、組み立て側の `has_value` が同じ判断で拒否する。
-        if let Some(&missing) = used
+        let missing: Vec<CommandMacro> = used
             .iter()
-            .find(|&&m| !m.is_prompted() && !values.has_value(m))
-        {
-            // 理由は利用者が次に取れる行動で選ぶ。ローカルの実体をまったく開いていない
-            // なら「ローカルのみ」（場所を移せば解決する）、開いているのに値が無いなら
-            // どのマクロが埋まらなかったか（選択やペイン構成の問題）を示す。
-            return RunAction::Warn(if Self::has_any_local_target(state, pane_index, target) {
-                UserCommandBlocked::Missing(missing)
-            } else {
-                UserCommandBlocked::NotLocal
-            });
+            .copied()
+            .filter(|&m| !m.is_prompted() && !values.has_value(m))
+            .collect();
+        if let Some(&first) = missing.first() {
+            // 理由は利用者が次に取れる行動で選ぶ。足りないマクロの**側**がローカルの実体を
+            // まったく開いていないなら「ローカルのみ」（場所を移せば解決する）、開いているのに
+            // 値が無いならどのマクロが埋まらなかったか（選択やペイン構成の問題）を示す。
+            //
+            // 側はマクロごとに見る（#2396）。起点全体で一括に見ると、アクティブがクラウド・
+            // 逆ペインがローカルのとき `$OF` の値欠け（逆ペインのカーソルが `..`）まで
+            // 「ローカルのみ」になり、利用者は原因にたどり着けない。
+            //
+            // 足りないマクロを**全部**見てから決めるのは、どこに書いたかで理由が変わらない
+            // ようにするため。`used` は引数→作業ディレクトリの順に連結しているので、先頭だけで
+            // 決めると引数 `$OF`・作業ディレクトリ `$D` と、その逆とで別のトーストになる。
+            // 場所を移さない限り解決しない側が 1 つでもあれば、そちらを先に伝える。
+            return RunAction::Warn(
+                if missing
+                    .iter()
+                    .all(|&m| Self::is_local_for(state, pane_index, target, m))
+                {
+                    UserCommandBlocked::Missing(first)
+                } else {
+                    UserCommandBlocked::NotLocal
+                },
+            );
         }
 
         // `per_item` を書いた登録は、チェック項目 1 件ごとに 1 回ずつ起こす（#1345）。
@@ -1146,23 +1162,56 @@ impl UserCommandController {
         }
     }
 
-    /// マクロへ渡せるローカルの実体が `target` にあるか（無ければ理由は「ローカル限定」）。
+    /// `command_macro` が値を取る**側**が、マクロへ渡せるローカルの実体を開いているか
+    /// （偽なら値欠けの理由は「ローカル限定」, #2396）。
     ///
-    /// 一覧起点で両方を見るのは、検索結果（`search://`）ではカレントが実体を持たない一方で項目は
-    /// 実ローカルファイルであり、逆に `..` しかない空フォルダーでは項目が無くてもカレントは
-    /// 渡せるため。片方だけで判定すると、そのどちらかで「ローカルなのに使えない」になる。
-    /// ツリー起点はノード 1 つが項目でも場所でもあるので、見るのはそのノードだけ（#1735）。
-    fn has_any_local_target(state: &WindowState, pane_index: usize, target: &MacroTarget) -> bool {
+    /// - 起点側（`$F` / `$N` / `$D` / `$MF`）は起点そのものを見る。一覧起点でカーソル側と
+    ///   カレント側の両方を見るのは、検索結果（`search://`）ではカレントが実体を持たない一方で
+    ///   項目は実ローカルファイルであり、逆に `..` しかない空フォルダーでは項目が無くても
+    ///   カレントは渡せるため。片方だけで判定すると、そのどちらかで「ローカルなのに使えない」に
+    ///   なる。ツリー／タブ起点はノード 1 つが項目でも場所でもあるので、見るのはそのノードだけ
+    ///   （#1735）。
+    /// - 逆ペイン側（`$O` 系・`$MO`）は逆ペインを見る。「逆」の基準は値の導出
+    ///   （[`macro_values`](Self::macro_values)）と同じで、タブ起点では押したタブのペインから
+    ///   数える。1 ペイン表示で逆ペインが無いのは場所ではなくペイン構成の問題なので真を返す
+    ///   （＝どのマクロが埋まらなかったかを示す）。
+    /// - `$I` / `$~` は場所に依らないので真。
+    ///
+    /// 新しいマクロを足したときにここで側を決めさせるため、`match` に既定の腕を置かない。
+    fn is_local_for(
+        state: &WindowState,
+        pane_index: usize,
+        target: &MacroTarget,
+        command_macro: CommandMacro,
+    ) -> bool {
         use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
 
-        match target {
-            MacroTarget::ActivePane => {
-                FileOperationController::local_physical_source_ok(state, pane_index)
-                    || FileOperationController::local_physical_dest_ok(state, pane_index)
+        let pane_is_local = |index: usize| {
+            FileOperationController::local_physical_source_ok(state, index)
+                || FileOperationController::local_physical_dest_ok(state, index)
+        };
+        match command_macro {
+            CommandMacro::FullPath
+            | CommandMacro::Name
+            | CommandMacro::Dir
+            | CommandMacro::Marked => match target {
+                MacroTarget::ActivePane => pane_is_local(pane_index),
+                MacroTarget::TreeNode(vpath) | MacroTarget::Tab { path: vpath, .. } => {
+                    Self::local_node_path(vpath).is_some()
+                }
+            },
+            CommandMacro::OtherPane
+            | CommandMacro::OtherFullPath
+            | CommandMacro::OtherName
+            | CommandMacro::OtherStem
+            | CommandMacro::OtherMarked => {
+                let base = match target {
+                    MacroTarget::Tab { pane_index, .. } => *pane_index,
+                    MacroTarget::ActivePane | MacroTarget::TreeNode(_) => pane_index,
+                };
+                Self::other_pane_index(state, base).is_none_or(pane_is_local)
             }
-            MacroTarget::TreeNode(vpath) | MacroTarget::Tab { path: vpath, .. } => {
-                Self::local_node_path(vpath).is_some()
-            }
+            CommandMacro::Input | CommandMacro::AppDir => true,
         }
     }
 
@@ -1977,6 +2026,160 @@ mod tests {
                 CommandMacro::OtherPane
             ))),
             "1 ペイン表示なら $O が埋まらない"
+        );
+    }
+
+    // ===== 値欠けの理由はマクロの側ごとに決める（#2396）=====
+
+    /// アクティブ（0 番）がクラウド・逆ペイン（1 番）がローカルの 2 ペイン状態。
+    /// 逆ペインのカーソルは `..` に置く（`$OF` 系・`$MO` に値が無い）。
+    fn cloud_active_with_local_other_on_parent_row() -> WindowState {
+        let cloud = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let mut state = create_test_state_with_fs(cloud);
+        // アプリのローカル FS を据えてから 2 枚目を足す（2 枚目はこの FS を使う）。
+        state.services.file_system = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        push_second_pane(&mut state);
+        put_other_pane_cursor_on_parent_row(&mut state);
+        state
+    }
+
+    /// アクティブ（0 番）がローカル・逆ペイン（1 番）がクラウドの 2 ペイン状態。
+    fn local_active_with_cloud_other() -> WindowState {
+        let mut state = local_state();
+        let local = state.services.file_system.clone();
+        // 2 枚目はアプリの FS を使うので、足す間だけクラウドへ差し替える。
+        state.services.file_system = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        push_second_pane(&mut state);
+        state.services.file_system = local;
+        state
+    }
+
+    fn put_other_pane_cursor_on_parent_row(state: &mut WindowState) {
+        let mock = crate::tests::mocks::MockListView::new();
+        mock.model_items.lock().unwrap().push(parent_dir_item());
+        *mock.item_count.lock().unwrap() = 1;
+        *mock.selected_index.lock().unwrap() = Some(0);
+        state.ui.pane_manager.panes[1].active_tab_mut().list_view = Some(Box::new(mock));
+    }
+
+    /// アクティブがクラウドでも、足りないのが**逆ペイン側**のマクロで逆ペインがローカルなら、
+    /// そのマクロを名指しする（「ローカルのみ」にしない, #2396）。
+    ///
+    /// 起点全体のローカル性で一括に決めると、逆ペインのカーソルが `..` なだけの状態が
+    /// 「ローカルのファイルだけです」になり、利用者は原因（逆ペインのカーソル位置）に
+    /// たどり着けない。
+    #[test]
+    fn an_other_pane_macro_names_itself_when_only_the_active_pane_is_cloud() {
+        // (テンプレート, 名指しされるマクロ)
+        let cases = [
+            ("$OF", CommandMacro::OtherFullPath),
+            ("$OC", CommandMacro::OtherName),
+            ("$OX", CommandMacro::OtherStem),
+            ("$MO", CommandMacro::OtherMarked),
+        ];
+        for (template, expected) in cases {
+            let mut state = cloud_active_with_local_other_on_parent_row();
+            set_user_commands(&mut state, vec![entry("ツール", "tool.exe", template)]);
+            assert_eq!(
+                action_at(&state, 0),
+                Some(RunAction::Warn(UserCommandBlocked::Missing(expected))),
+                "{template}: 逆ペインはローカルなので、埋まらなかったマクロを示す"
+            );
+        }
+    }
+
+    /// 逆ペインがクラウドなら、`$O` の値欠けは「ローカルのみ」（アクティブがローカルでも,
+    /// #2396）。
+    ///
+    /// 解決するには逆ペインの場所を移すしかない。マクロ名を示しても、利用者が選択やペイン
+    /// 構成を見直して解決できる問題ではない。
+    #[test]
+    fn an_other_pane_macro_is_local_only_when_the_other_pane_is_cloud() {
+        let mut state = local_active_with_cloud_other();
+        set_user_commands(
+            &mut state,
+            vec![
+                entry("差分", "diff.exe", "$D $O"),
+                entry("ツール", "tool.exe", "$OF"),
+            ],
+        );
+
+        for index in [0, 1] {
+            assert_eq!(
+                action_at(&state, index),
+                Some(RunAction::Warn(UserCommandBlocked::NotLocal)),
+                "登録 {index}: 逆ペインがクラウドなので「ローカルのみ」"
+            );
+        }
+    }
+
+    /// 足りないマクロの側が混ざるときは、書いた場所に依らず「ローカルのみ」が勝つ（#2396）。
+    ///
+    /// 1 つのテンプレート内では使っているマクロが宣言順（アクティブ側が先）に並ぶが、
+    /// 引数と作業ディレクトリは**引数が先**に連結される。先頭の 1 つだけで決めると、引数
+    /// `$OF`・作業ディレクトリ `$D` は `Missing($OF)` を出し、利用者が逆ペインのカーソルを
+    /// 直したあとで初めて「ローカルのみ」が出る——2 段階でしか原因が見えない。
+    #[test]
+    fn a_missing_active_macro_wins_as_local_only_regardless_of_order() {
+        let mut state = cloud_active_with_local_other_on_parent_row();
+        let with_working_dir = |name: &str, args: &str, working_dir: &str| UserCommandConfig {
+            working_dir: Some(working_dir.to_string()),
+            ..entry(name, "tool.exe", args)
+        };
+        set_user_commands(
+            &mut state,
+            vec![
+                with_working_dir("逆ペインが引数", "$OF", "$D"),
+                with_working_dir("逆ペインが作業ディレクトリ", "$D", "$OF"),
+                entry("同じテンプレート", "tool.exe", "$OF $F"),
+            ],
+        );
+
+        for index in [0, 1, 2] {
+            assert_eq!(
+                action_at(&state, index),
+                Some(RunAction::Warn(UserCommandBlocked::NotLocal)),
+                "登録 {index}: アクティブ側のマクロは場所を移さないと埋まらない"
+            );
+        }
+    }
+
+    /// ツリー起点でも、逆ペイン側のマクロは逆ペインのローカル性で判定する（#2396）。
+    ///
+    /// クラウドのノードを押しても、足りないのが逆ペイン（ローカル）の `$OF` なら名指しする。
+    #[test]
+    fn a_cloud_tree_node_names_a_missing_other_pane_macro() {
+        let mut state = cloud_active_with_local_other_on_parent_row();
+        set_user_commands(&mut state, vec![entry("ツール", "tool.exe", "$OF")]);
+
+        let node = MacroTarget::TreeNode(VirtualPath::GoogleDrive {
+            segments: vec![("root".to_string(), "Google Drive".to_string())],
+        });
+        assert_eq!(
+            action_at_for(&state, 0, &node),
+            Some(RunAction::Warn(UserCommandBlocked::Missing(
+                CommandMacro::OtherFullPath
+            )))
+        );
+    }
+
+    /// タブ起点では「逆」を**押したタブのペイン**から数えて判定する（#2396）。
+    ///
+    /// 1 番（ローカル）のタブを押したときの逆ペインは 0 番（クラウド）なので、`$OF` の値欠けは
+    /// 「ローカルのみ」。アクティブペイン（0 番）から数える実装だと逆ペインは 1 番＝ローカルに
+    /// なり、`Missing($OF)` を返してしまう。
+    #[test]
+    fn a_tab_counts_the_other_pane_from_its_own_pane() {
+        let mut state = cloud_active_with_local_other_on_parent_row();
+        set_user_commands(&mut state, vec![entry("ツール", "tool.exe", "$OF")]);
+
+        let tab = MacroTarget::Tab {
+            pane_index: 1,
+            path: VirtualPath::from_physical(PathBuf::from("C:\\")),
+        };
+        assert_eq!(
+            action_at_for(&state, 0, &tab),
+            Some(RunAction::Warn(UserCommandBlocked::NotLocal))
         );
     }
 
