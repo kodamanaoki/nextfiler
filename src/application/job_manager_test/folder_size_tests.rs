@@ -130,6 +130,7 @@ fn size_job(
         collected: collected.clone(),
         notifier: notifier.clone(),
         mask: None,
+        on_disk: false,
     };
     (job, notifier, collected)
 }
@@ -246,7 +247,13 @@ fn an_empty_target_list_does_not_create_a_job() {
     ));
     let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
 
-    let id = jm.request_folder_size(Vec::new(), fs, Arc::new(Mutex::new(Vec::new())), None);
+    let id = jm.request_folder_size(
+        Vec::new(),
+        fs,
+        Arc::new(Mutex::new(Vec::new())),
+        None,
+        false,
+    );
 
     assert!(id.is_none());
 }
@@ -282,6 +289,7 @@ fn folder_size_job_records_the_direct_stat_mtime() {
         collected: collected.clone(),
         notifier,
         mask: None,
+        on_disk: false,
     };
 
     assert!(run(&job, &AtomicBool::new(false)).is_ok());
@@ -308,4 +316,64 @@ fn folder_size_job_records_the_direct_stat_mtime() {
         diff.as_secs() < 1,
         "直接 stat の値と一致するはず: recorded={recorded:?}, expected={expected:?}"
     );
+}
+
+/// 実 FS の 1 フォルダー（5000 バイト。小さいファイルは MFT 常駐で占有 0 になりうるので大きめのファイル 1 つ）を `on_disk` 指定で測った合計。
+fn measure_real_folder(on_disk: bool) -> FolderSizeTotals {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    let temp_dir = tempfile::TempDir::new().expect("tempdir");
+    let dir = temp_dir.path().join("target");
+    std::fs::create_dir(&dir).expect("フォルダー作成");
+    std::fs::write(dir.join("x.txt"), vec![7u8; 5000]).expect("ファイル作成");
+
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let target = FolderSizeTarget {
+        path: VirtualPath::from_physical(dir),
+        name: "target".to_string(),
+        size: 0,
+        is_dir: true,
+        cache_key: None,
+        modified: None,
+    };
+    let notifier = Arc::new(RecordingNotifier::default());
+    let collected: Arc<Mutex<Vec<FolderSizeEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    *notifier.collected.lock().unwrap() = Some(collected.clone());
+    let job = FolderSizeJob {
+        targets: vec![target],
+        fs,
+        collected: collected.clone(),
+        notifier: notifier.clone(),
+        mask: None,
+        on_disk,
+    };
+
+    assert!(run(&job, &AtomicBool::new(false)).is_ok());
+
+    let entries = collected.lock().unwrap();
+    let totals = entries[0].outcome.clone().expect("測れるはず");
+    // 完了通知の総計にも同じ値が乗る（`add` 経由）。
+    assert_eq!(notifier.last().1.allocated, totals.allocated);
+    totals
+}
+
+/// `on_disk == false` は probe を呼ばず、占有関連はすべて 0 のまま（従来の計測を変えない）。
+#[test]
+fn folder_size_job_without_on_disk_leaves_allocation_zero() {
+    let totals = measure_real_folder(false);
+
+    assert_eq!(totals.bytes, 5000);
+    assert_eq!(totals.allocated, 0);
+    assert_eq!(totals.alloc_unknown, 0);
+    assert_eq!(totals.deduped_links, 0);
+}
+
+/// `on_disk == true` は実 FS の占有（クラスタ丸め。1 バイト以上のファイルで > 0）を求める。
+#[test]
+fn folder_size_job_with_on_disk_measures_allocation() {
+    let totals = measure_real_folder(true);
+
+    assert_eq!(totals.bytes, 5000, "論理サイズは変わらない");
+    assert!(totals.allocated > 0, "実際: {}", totals.allocated);
+    assert_eq!(totals.alloc_unknown, 0);
 }

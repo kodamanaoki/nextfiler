@@ -4129,6 +4129,9 @@ pub struct FolderSizeJob {
     /// 保持フィルター（#1347・#2229）の照合語。フォルダー対象の配下だけを絞る
     /// （トップレベルの対象がファイルなら関わらず数える。`measure_target` の規約）。
     pub mask: Option<String>,
+    /// ディスク使用量の計算（#1481）。`true` なら論理サイズに加えて占有サイズも求める
+    /// （ファイル 1 件ごとにハンドルを開くので重い）。`false` は従来どおり probe を一切呼ばない。
+    pub on_disk: bool,
 }
 
 /// 走査中の通知を間引く間隔。
@@ -4176,6 +4179,12 @@ impl FileJob for FolderSizeJob {
             .map(crate::application::item_condition::ItemCondition::parse)
             .map(|p| p.condition);
 
+        // 占有の計測器は全対象で 1 つ（ハードリンクの重複を対象をまたいで除くため）。
+        let probe = crate::infrastructure::local_filesystem::query::file_allocation;
+        let mut tally = self
+            .on_disk
+            .then(|| crate::application::folder_size::AllocationTally::new(&probe));
+
         for target in &self.targets {
             if ctx.cancellation_token.load(Ordering::Relaxed) {
                 self.notify(ctx, done, super::FolderSizePhase::Cancelled);
@@ -4210,13 +4219,30 @@ impl FileJob for FolderSizeJob {
                 None
             };
 
+            // 占有を求められるのはローカル（`Physical`）だけ。それ以外の対象は tally 無しで測り、
+            // 論理サイズで代用したことが但し書きに出るよう件数を `alloc_unknown` へ数える。
+            let physical = matches!(
+                target.path,
+                crate::domain::virtual_path::VirtualPath::Physical(_)
+            );
+            let alloc = if physical { tally.as_mut() } else { None };
+            let substitute = self.on_disk && !physical;
+
             match crate::application::folder_size::measure_target(
                 self.fs.as_ref(),
                 target,
                 Some(ctx.cancellation_token),
                 &report,
                 mask.as_ref(),
-            ) {
+                alloc,
+            )
+            .map(|mut totals| {
+                if substitute {
+                    totals.alloc_unknown += totals.files;
+                    totals.allocated = totals.allocated.saturating_add(totals.bytes);
+                }
+                totals
+            }) {
                 // キャンセルはこの 1 件の失敗ではなくジョブ全体の中断。エントリに畳むと
                 // 「読めなかったフォルダー」として残り、ユーザーが自分で止めたことが失敗に見える。
                 Err(AppError::OperationCancelled) => {

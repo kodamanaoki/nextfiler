@@ -1806,6 +1806,7 @@ impl JobManager {
         fs: Arc<dyn FileSystem>,
         collected: Arc<std::sync::Mutex<Vec<crate::application::folder_size::FolderSizeEntry>>>,
         mask: Option<String>,
+        on_disk: bool,
     ) -> Option<JobId> {
         if targets.is_empty() {
             return None;
@@ -1816,6 +1817,7 @@ impl JobManager {
             collected,
             notifier: self.folder_size_notifier.clone(),
             mask,
+            on_disk,
         })))
     }
 
