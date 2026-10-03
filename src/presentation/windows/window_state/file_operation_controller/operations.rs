@@ -11177,6 +11177,7 @@ mod tests {
         let pair = |from: &str, to: &str| (PathBuf::from(from), PathBuf::from(to));
         let info =
             |items: Vec<(PathBuf, PathBuf)>| crate::application::job_manager::TransferUndoInfo {
+                links: Default::default(),
                 items,
                 ..transfer_outcome("", "")
             };
@@ -13810,6 +13811,7 @@ mod tests {
         move_source_retained: bool,
     ) -> crate::application::job_manager::TransferUndoInfo {
         crate::application::job_manager::TransferUndoInfo {
+            links: Default::default(),
             items: (0..moved)
                 .map(|i| {
                     (
@@ -14203,6 +14205,7 @@ mod tests {
         dest: &str,
     ) -> crate::application::job_manager::TransferUndoInfo {
         crate::application::job_manager::TransferUndoInfo {
+            links: Default::default(),
             items: vec![(PathBuf::from(src), PathBuf::from(dest))],
             clean: true,
             overwrote: false,
@@ -14269,6 +14272,7 @@ mod tests {
             crate::application::job_manager::file_op::MOVE_ITEMS,
             true,
             Some(crate::application::job_manager::TransferUndoInfo {
+                links: Default::default(),
                 // 出所 FS（#2073）。`tag_keys` の表を組んだのと同じ FS でなければ突き合わない。
                 item_src_fs: vec![crate::application::job_manager::SourceFs(src_fs.clone())],
                 ..transfer_outcome(r"C:\src\a.txt", r"D:\dst\a.txt")
@@ -14562,6 +14566,7 @@ mod tests {
             crate::application::job_manager::file_op::MOVE_ITEMS,
             true,
             Some(crate::application::job_manager::TransferUndoInfo {
+                links: Default::default(),
                 items: vec![(PathBuf::from("abc123"), PathBuf::from(r"C:\報告書"))],
                 // 出所 FS（#2073）。`transfer_tag_keys` が組んだ表も同じ `gd` を鍵にしている。
                 item_src_fs: vec![crate::application::job_manager::SourceFs(gd.clone())],
@@ -14622,6 +14627,7 @@ mod tests {
             crate::application::job_manager::file_op::DELETE_ITEMS,
             true,
             Some(crate::application::job_manager::TransferUndoInfo {
+                links: Default::default(),
                 deleted_paths: vec![PathBuf::from("abc123")],
                 ..transfer_outcome("abc123", "abc123")
             }),
@@ -14707,6 +14713,7 @@ mod tests {
             crate::application::job_manager::file_op::MOVE_ITEMS,
             true,
             Some(crate::application::job_manager::TransferUndoInfo {
+                links: Default::default(),
                 items: vec![
                     (PathBuf::from("/home/a.txt"), PathBuf::from(r"C:\a.txt")),
                     (PathBuf::from("/home/a.txt"), PathBuf::from(r"C:\a (2).txt")),
@@ -14751,6 +14758,7 @@ mod tests {
             &store2,
             true,
             Some(&crate::application::job_manager::TransferUndoInfo {
+                links: Default::default(),
                 items: vec![
                     (PathBuf::from("/home/a.txt"), PathBuf::from(r"C:\a.txt")),
                     (PathBuf::from("/home/a.txt"), PathBuf::from(r"C:\a (2).txt")),
@@ -14842,6 +14850,7 @@ mod tests {
             crate::application::job_manager::file_op::DELETE_ITEMS,
             false,
             Some(crate::application::job_manager::TransferUndoInfo {
+                links: Default::default(),
                 deleted_paths: vec![PathBuf::from("/home/a.txt")],
                 deleted_src_fs: vec![crate::application::job_manager::SourceFs(fs_b.clone())],
                 ..transfer_outcome("/home/a.txt", "/home/a.txt")

@@ -833,6 +833,7 @@ mod tests {
         descended: HashMap<PathBuf, DescendedPlacement>,
     ) -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items,
             clean: true,
             overwrote: false,

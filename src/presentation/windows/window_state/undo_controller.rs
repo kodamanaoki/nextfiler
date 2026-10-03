@@ -64,6 +64,22 @@ pub struct DuplicateRecordItem {
     pub created: PathBuf,
 }
 
+/// リンク作成 1 件の実績（#1342 / #2369）。Undo は `link` を消し、Redo は `target` への
+/// リンクを `link` の名前で作り直す。
+///
+/// `identity` は作成直後に控えた同一性。Undo のジョブ（`UndoLinksJob`）が消す前に今の項目と
+/// 照合し、別の項目に入れ替わっていたもの・照会できないものを消さない。巻き戻しで残ったか
+/// 確かめられなかったリンク（#2369）も控えがあれば記録に載るので、Undo 時の照合が唯一の
+/// 安全弁になる。`None`（作成直後の照会が失敗した通常のリンク）は従来どおり照合せずに消す。
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkRecordItem {
+    /// リンク先（出所）。
+    pub target: PathBuf,
+    /// 作ったリンク（FS 境界形）。
+    pub link: PathBuf,
+    pub identity: Option<crate::domain::link::LinkIdentity>,
+}
+
 /// 属性一括変更（#939）の 1 項目。旧値 = Undo、新値 = Redo に使う。いずれも「設定する完全な
 /// 属性 u32」で、ジョブは絶対値を書くだけ。
 #[derive(Clone)]
@@ -203,17 +219,17 @@ pub enum OperationRecord {
         fs: Arc<dyn FileSystem>,
         items: Vec<(PathBuf, PathBuf)>,
     },
-    /// リンク（シンボリックリンク / ハードリンク / ジャンクション）作成（#1342）。`items` は
-    /// `(リンク先, 生成したリンク)` の対。
+    /// リンク（シンボリックリンク / ハードリンク / ジャンクション）作成（#1342）。
     ///
-    /// Undo = 生成したリンク群をごみ箱送り（reparse point のごみ箱送りはリンク自体だけを消す
-    /// ——`reparse_point_tests`）。Redo = `items` の名前で同じ `dest_dir` へ作り直す
-    /// （`dest_name` に記録した名前を載せる）。ローカル宛先限定。
+    /// Undo = 生成したリンク群を、控えと照合してからごみ箱送り（#2369。reparse point の
+    /// ごみ箱送りはリンク自体だけを消す——`reparse_point_tests`）。照会できなかった項目は
+    /// 消さずにこの記録へ残る（`split_history_outcome`）。Redo = `items` の名前で同じ
+    /// `dest_dir` へ作り直す（`dest_name` に記録した名前を載せる）。ローカル宛先限定。
     Link {
         fs: Arc<dyn FileSystem>,
         dest_dir: PathBuf,
         mode: crate::domain::link::LinkMode,
-        items: Vec<(PathBuf, PathBuf)>,
+        items: Vec<LinkRecordItem>,
     },
     /// 一括リネーム（#935, 親 #43）。**1 バッチ = 1 操作**として、実行した全リネームを
     /// `undo` に保持する。Undo = 各項目を `new_path → old_name` へ逆順で戻す。
@@ -546,11 +562,15 @@ pub struct PendingLink {
 /// ない）。上書きが起きていれば（`overwrote`）既存を恒久的に消しているので戻せず、`Opaque` へ
 /// 倒す——途中で止まった分（`clean == false` かつ `overwrote == false`）は、作れたリンクを消せば
 /// 戻るので `Link` のまま扱う。
+///
+/// 各項目には作成直後の控え（`links.identities`。#2369）を添える。Redo の完了もここで作り
+/// 直す（`rebuild_redo_record`）——作り直したリンクは別の項目なので、古い控えのままだと次の
+/// Undo の照合が必ず外れ、リンクを消せなくなる。
 fn build_link_record(
     pl: PendingLink,
     undo_info: Option<TransferUndoInfo>,
 ) -> Option<OperationRecord> {
-    let undo_info = undo_info?;
+    let mut undo_info = undo_info?;
     if undo_info.items.is_empty() {
         return None;
     }
@@ -559,11 +579,21 @@ fn build_link_record(
             op_type: crate::application::job_manager::file_op::CREATE_LINKS,
         });
     }
+    let identities = &mut undo_info.links.identities;
+    let items = undo_info
+        .items
+        .into_iter()
+        .map(|(target, link)| LinkRecordItem {
+            identity: identities.remove(&link),
+            target,
+            link,
+        })
+        .collect();
     Some(OperationRecord::Link {
         fs: pl.fs,
         dest_dir: pl.dest_dir,
         mode: pl.mode,
-        items: undo_info.items,
+        items,
     })
 }
 
@@ -1070,6 +1100,27 @@ fn rebuild_redo_record(
             }
             OperationRecord::BatchRename { fs, undo }
         }
+        // リンクのやり直しは新しいリンクを作るので、控え（#2369）を作り直したリンクのものへ
+        // 替える。古い控えのままだと次の Undo の照合が「入れ替わった」と判定して消さない。
+        // 前向きと同じ確定を通す。実績が無い・空なら（通知を載せない経路）元のレコードを保つ。
+        OperationRecord::Link {
+            fs,
+            dest_dir,
+            mode,
+            items,
+        } => {
+            let pending = PendingLink {
+                fs: fs.clone(),
+                dest_dir: dest_dir.clone(),
+                mode,
+            };
+            build_link_record(pending, undo_info).unwrap_or(OperationRecord::Link {
+                fs,
+                dest_dir,
+                mode,
+                items,
+            })
+        }
         other => other,
     }
 }
@@ -1216,6 +1267,8 @@ enum HistoryOutcome {
 /// Undo なら `new_path`（戻しは `new_path -> old_name`）、Redo なら `old_path` があるか。
 /// 0 件は `Unchanged`、全件は `Whole`（キャンセルが最後の項目の後に立った等。成功と同じ扱い）。
 ///
+/// リンク作成の Undo も、照合できずに残した項目があれば同じく分ける（[`split_link_undo`]。#2369）。
+///
 /// タグの変更は `tag_spans`（項目ごとの件数。entries と同順・合計が `tag_changes.len()`）が
 /// 整合するときだけ各項目の区間で振り分ける。整合しないと、区切りが無くてどの変更が戻った
 /// 項目のものか決められないので、`done` はタグ無し・`rest` へ全部を残す。全部を `rest` に残すと、
@@ -1231,6 +1284,11 @@ fn split_history_outcome(
 ) -> HistoryOutcome {
     if success {
         return HistoryOutcome::Whole;
+    }
+    if let (true, Some(info)) = (undo, info)
+        && let OperationRecord::Link { .. } = &entry.record
+    {
+        return split_link_undo(entry, info);
     }
     let (OperationRecord::BatchRename { fs, undo: batch }, Some(info)) = (&entry.record, info)
     else {
@@ -1303,6 +1361,56 @@ fn split_history_outcome(
     HistoryOutcome::Partial {
         done: Box::new(part(done_entries, done_changes, done_spans)),
         rest: Box::new(part(rest_entries, rest_changes, rest_spans)),
+    }
+}
+
+/// リンク作成の Undo が失敗で終わったときの記録の分け方（#2369）。
+///
+/// Undo のジョブ（`UndoLinksJob`）は、控えと照合できない項目（照会の失敗）を消さずに残し、
+/// 片付いた項目（ごみ箱へ送った・確かに無い・別の項目に入れ替わっていた）だけを
+/// `links.settled` に載せる。片付いた分は redo 側へ、残した分はこの記録のまま undo 側へ
+/// 分ける——全体を undo 側へ戻すと、接続が戻ってからの再度の Undo が送り済みの項目まで
+/// 照合し直し（確かに無い→片付いた）、全体を redo 側へ移すと残したリンクを二度と消せない。
+///
+/// 入れ替わっていた項目を redo 側へ移すのは、それがもう作ったリンクではないから。やり直すと
+/// 同じ名前で衝突の確認が出る（Redo は無人モードを効かせない）。
+///
+/// リンク作成はタグを動かさないので、`tag_changes` は分けずに残す側（`rest`）へ寄せる。
+fn split_link_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
+    let OperationRecord::Link {
+        fs,
+        dest_dir,
+        mode,
+        items,
+    } = &entry.record
+    else {
+        return HistoryOutcome::Unchanged;
+    };
+    let settled: std::collections::HashSet<&Path> =
+        info.links.settled.iter().map(PathBuf::as_path).collect();
+    let (done, rest): (Vec<LinkRecordItem>, Vec<LinkRecordItem>) = items
+        .iter()
+        .cloned()
+        .partition(|i| settled.contains(i.link.as_path()));
+    if done.is_empty() {
+        return HistoryOutcome::Unchanged;
+    }
+    if rest.is_empty() {
+        return HistoryOutcome::Whole;
+    }
+    let part = |items, tag_changes| HistoryEntry {
+        record: OperationRecord::Link {
+            fs: fs.clone(),
+            dest_dir: dest_dir.clone(),
+            mode: *mode,
+            items,
+        },
+        tag_changes,
+        tag_spans: None,
+    };
+    HistoryOutcome::Partial {
+        done: Box::new(part(done, Vec::new())),
+        rest: Box::new(part(rest, entry.tag_changes.clone())),
     }
 }
 
@@ -1402,9 +1510,14 @@ fn target_paths(
         // Shortcut: Undo は生成した .lnk（dest）を削除、Redo はリンク先（src）が要る。
         (OperationRecord::Shortcut { fs, items }, Undo) => Some((fs, dests(items))),
         (OperationRecord::Shortcut { fs, items }, Redo) => Some((fs, srcs(items))),
-        // リンク（#1342）: Undo は生成したリンク（dest）を削除、Redo はリンク先（src）が要る。
-        (OperationRecord::Link { fs, items, .. }, Undo) => Some((fs, dests(items))),
-        (OperationRecord::Link { fs, items, .. }, Redo) => Some((fs, srcs(items))),
+        // リンク（#1342）: Redo はリンク先（src）が要る。Undo は事前に確かめない（#2369）——
+        // Undo のジョブが項目ごとに控えと照合し、確かに無いものは片付いた扱いにする。ここで
+        // 1 件の不在を理由に記録ごと捨てると、同じ記録の残りのリンク（巻き戻しで残ったか
+        // 確かめられなかったリンクは実際に消えていることがある）まで取り消せなくなる。
+        (OperationRecord::Link { .. }, Undo) => None,
+        (OperationRecord::Link { fs, items, .. }, Redo) => {
+            Some((fs, items.iter().map(|i| i.target.clone()).collect()))
+        }
         // 一括リネーム（#935）: Undo は改名後の全パス、Redo は改名前の全パスが揃っている必要がある。
         (OperationRecord::BatchRename { fs, undo }, Undo) => Some((
             fs,
@@ -2518,12 +2631,12 @@ impl UndoController {
                 let names = file_names(&lnks);
                 jm.request_delete_items(TransferSource::all_from(lnks, names, fs), hwnd)
             }
-            // リンクの Undo: 生成したリンク群をごみ箱送り（#1342）。
-            OperationRecord::Link { fs, items, .. } => {
-                let links: Vec<PathBuf> = items.iter().map(|(_, l)| l.clone()).collect();
-                let names = file_names(&links);
-                jm.request_delete_items(TransferSource::all_from(links, names, fs), hwnd)
-            }
+            // リンクの Undo: 生成したリンク群を、控えと照合してからごみ箱送り（#1342 / #2369）。
+            OperationRecord::Link { fs, items, .. } => jm.request_undo_create_links(
+                items.iter().map(|i| (i.link.clone(), i.identity)).collect(),
+                fs.clone(),
+                hwnd,
+            ),
             // 一括リネームの Undo: 逆向きのプラン（new_path → old_name を逆順）を、前向きと
             // 同じ一括リネームジョブとして投入する（#935）。
             OperationRecord::BatchRename { fs, undo } => jm.request_batch_rename(
@@ -2654,7 +2767,7 @@ impl UndoController {
             } => {
                 let sources: Vec<TransferSource> = items
                     .iter()
-                    .map(|(target, link)| {
+                    .map(|LinkRecordItem { target, link, .. }| {
                         let link_name = link
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
@@ -2970,6 +3083,7 @@ mod tests {
     /// 実績（実際に改名できた対）を載せた完了通知。
     fn renamed_info(n: u32, clean: bool) -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: (1..=n)
                 .map(|i| {
                     (
@@ -3837,6 +3951,7 @@ mod tests {
         // ローカル FS の通常の削除では同じ集合になる）。
         let deleted: Vec<&str> = captured.iter().map(|(src, _)| *src).collect();
         TransferUndoInfo {
+            links: Default::default(),
             items: captured
                 .iter()
                 .map(|(src, name)| (PathBuf::from(src), trash(name)))
@@ -3858,6 +3973,7 @@ mod tests {
     /// 消えた同一性だけを載せる。`deleted` が空なら「何かは消えたがどれとは言えない」。
     fn delete_info_without_material(deleted: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: Vec::new(),
             deleted_paths: deleted.iter().map(PathBuf::from).collect(),
             deleted_src_fs: Vec::new(),
@@ -4064,6 +4180,7 @@ mod tests {
         );
         // グループ 1（ローカル）は消せた。グループ 2（クラウド）で失敗＝ジョブは Err。
         let info = TransferUndoInfo {
+            links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\a.txt"),
                 PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
@@ -4117,6 +4234,7 @@ mod tests {
         );
         // グループ 1（クラウド）は消せたが捕捉非対応で実績は空。グループ 2 で失敗。
         let info = TransferUndoInfo {
+            links: Default::default(),
             items: Vec::new(),
             clean: false,
             overwrote: false,
@@ -4207,6 +4325,7 @@ mod tests {
             }),
         );
         let info = TransferUndoInfo {
+            links: Default::default(),
             items: Vec::new(),
             clean: false,
             overwrote: false,
@@ -4265,6 +4384,7 @@ mod tests {
         let id = JobId::from_raw(30);
         s.pending.insert(id, JobHistoryContext::Redo(stale.into()));
         let fresh = TransferUndoInfo {
+            links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\a.txt"),
                 PathBuf::from("C:\\$Recycle.Bin\\x\\$RNEW.txt"),
@@ -4311,6 +4431,7 @@ mod tests {
             }),
         );
         let info = TransferUndoInfo {
+            links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\a.txt"),
                 PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
@@ -4427,6 +4548,7 @@ mod tests {
         state.ui.undo.redo_stack.push(opaque().into());
 
         let changed_any = |changed_any: bool| TransferUndoInfo {
+            links: Default::default(),
             items: Vec::new(),
             clean: false,
             overwrote: false,
@@ -4499,6 +4621,7 @@ mod tests {
             crate::application::job_manager::file_op::DELETE_ITEMS,
             true,
             Some(TransferUndoInfo {
+                links: Default::default(),
                 items: vec![(
                     PathBuf::from("C:\\a.txt"),
                     PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
@@ -4578,6 +4701,7 @@ mod tests {
     /// 復元の完了通知に載せる `TransferUndoInfo`（材料は持たず、運ぶのは実変更の印だけ）。
     fn restore_info(restored_any: bool) -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: Vec::new(),
             clean: false,
             overwrote: false,
@@ -4756,6 +4880,7 @@ mod tests {
 
     fn clean_info() -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\src\\a.txt"),
                 PathBuf::from("C:\\dst\\a.txt"),
@@ -5015,6 +5140,7 @@ mod tests {
     /// 受け取った実名をそのまま積んだもの。
     fn descended_info() -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: vec![
                 (
                     PathBuf::from("C:\\proj\\img\\a\\x.png"),
@@ -5062,6 +5188,7 @@ mod tests {
             HashMap::new()
         };
         let info = TransferUndoInfo {
+            links: Default::default(),
             items: vec![(
                 PathBuf::from("gdrive://child"),
                 PathBuf::from("gdrive://landed"),
@@ -5239,6 +5366,7 @@ mod tests {
             ..descending_move(&fs)
         };
         let info = TransferUndoInfo {
+            links: Default::default(),
             descended_placements: HashMap::new(),
             ..descended_info()
         };
@@ -5274,6 +5402,7 @@ mod tests {
             ..pending_copy(&fs, true)
         };
         let info = TransferUndoInfo {
+            links: Default::default(),
             items: vec![(src.clone(), dest.clone())],
             descended_placements: HashMap::from([(
                 src,
@@ -5337,6 +5466,7 @@ mod tests {
     fn a_descending_move_without_recorded_placements_stays_opaque() {
         let fs = local_fs();
         let info = TransferUndoInfo {
+            links: Default::default(),
             descended_placements: HashMap::new(),
             ..descended_info()
         };
@@ -5420,6 +5550,7 @@ mod tests {
             "導ける降下集約は部分 Undo も作る"
         );
         let info = TransferUndoInfo {
+            links: Default::default(),
             descended_placements: HashMap::new(),
             ..descended_info()
         };
@@ -5442,6 +5573,7 @@ mod tests {
         let src = PathBuf::from("C:\\proj\\img\\a*b.txt");
         let dest = PathBuf::from("C:\\dst\\img_a-b.txt");
         let info = TransferUndoInfo {
+            links: Default::default(),
             items: vec![(src.clone(), dest.clone())],
             descended_placements: HashMap::from([(
                 src,
@@ -5690,6 +5822,7 @@ mod tests {
             protected: true,
         };
         let info = || TransferUndoInfo {
+            links: Default::default(),
             acl_snapshots: vec![snapshot.clone()],
             ..clean_info()
         };
@@ -5762,6 +5895,7 @@ mod tests {
     fn overwrite_is_not_reversible() {
         let fs = local_fs();
         let info = TransferUndoInfo {
+            links: Default::default(),
             clean: false,
             ..clean_info()
         };
@@ -5775,6 +5909,7 @@ mod tests {
     /// 失うため非 clean かつ Undo 対象外になる。#544 の部分失敗テストでも使う。
     fn overwrite_info() -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\src\\a.txt"),
                 PathBuf::from("C:\\dst\\a.txt"),
@@ -5897,6 +6032,7 @@ mod tests {
         let cloud_src: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let local_dest: Arc<dyn FileSystem> = local_fs();
         let info = TransferUndoInfo {
+            links: Default::default(),
             items: vec![(
                 PathBuf::from("gdrive://file_a"),
                 PathBuf::from("C:\\dst\\a.txt"),
@@ -5962,6 +6098,7 @@ mod tests {
             JobHistoryContext::ForwardTransfer(pending_copy(&fs, false)),
         );
         let info = TransferUndoInfo {
+            links: Default::default(),
             clean: false,
             ..clean_info()
         };
@@ -6010,6 +6147,7 @@ mod tests {
             JobHistoryContext::ForwardTransfer(pending_copy(&fs, false)),
         );
         let empty = TransferUndoInfo {
+            links: Default::default(),
             items: Vec::new(),
             ..clean_info()
         };
@@ -6089,6 +6227,7 @@ mod tests {
         // 記録しない（#544 Phase 2, 中間状態を放置せず安全停止）。
         let fs = local_fs();
         let info = TransferUndoInfo {
+            links: Default::default(),
             move_source_retained: true,
             changed_any: false,
             deleted_paths: Vec::new(),
@@ -6155,6 +6294,7 @@ mod tests {
             JobHistoryContext::ForwardTransfer(pending_copy(&fs, false)),
         );
         let empty = TransferUndoInfo {
+            links: Default::default(),
             items: Vec::new(),
             ..clean_info()
         };
@@ -6395,6 +6535,7 @@ mod tests {
         };
         // 実績は b だけ（a は異常名などで作れなかった）。
         let undo_info = TransferUndoInfo {
+            links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\dir\\b.txt"),
                 PathBuf::from("C:\\dir/b~1.txt"),
@@ -6585,8 +6726,17 @@ mod tests {
         }
     }
 
+    fn link_item(target: &str, link: &str) -> LinkRecordItem {
+        LinkRecordItem {
+            target: PathBuf::from(target),
+            link: PathBuf::from(link),
+            identity: None,
+        }
+    }
+
     fn link_undo_info(items: Vec<(&str, &str)>, clean: bool, overwrote: bool) -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: items
                 .into_iter()
                 .map(|(src, dst)| (PathBuf::from(src), PathBuf::from(dst)))
@@ -6615,13 +6765,7 @@ mod tests {
                 dest_dir, items, ..
             } => {
                 assert_eq!(dest_dir, PathBuf::from("C:\\dst"));
-                assert_eq!(
-                    items,
-                    vec![(
-                        PathBuf::from("C:\\src\\a.txt"),
-                        PathBuf::from("C:\\dst\\a.txt")
-                    )]
-                );
+                assert_eq!(items, vec![link_item("C:\\src\\a.txt", "C:\\dst\\a.txt")]);
             }
             other => panic!("Link であること: {:?}", other.is_undoable()),
         }
@@ -6680,10 +6824,7 @@ mod tests {
                 fs: fs.clone(),
                 dest_dir: PathBuf::from("C:\\dst"),
                 mode: crate::domain::link::LinkMode::Symbolic { relative: false },
-                items: vec![(
-                    PathBuf::from("C:\\src\\a.txt"),
-                    PathBuf::from("C:\\dst\\a.txt"),
-                )],
+                items: vec![link_item("C:\\src\\a.txt", "C:\\dst\\a.txt")],
             }
             .into(),
         );
@@ -6716,6 +6857,157 @@ mod tests {
         );
     }
 
+    /// 作成日時が `secs` 秒の項目から取った控え（#2369）。
+    fn link_identity(secs: u64) -> crate::domain::link::LinkIdentity {
+        use crate::tests::mocks::GetItemStep::Created;
+        let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let probe = MockFileSystem::new(vec![]);
+        probe.script_get_item(PathBuf::from("C:\\probe"), vec![Created(at)]);
+        crate::domain::link::LinkIdentity::of(&probe.get_item(Path::new("C:\\probe")).unwrap())
+            .expect("日時のある項目から控えが取れる")
+    }
+
+    fn link_record(items: Vec<LinkRecordItem>) -> OperationRecord {
+        OperationRecord::Link {
+            fs: local_with(vec![]),
+            dest_dir: PathBuf::from("C:\\dst"),
+            mode: crate::domain::link::LinkMode::HardOrJunction,
+            items,
+        }
+    }
+
+    fn link_paths(record: &OperationRecord) -> Vec<PathBuf> {
+        match record {
+            OperationRecord::Link { items, .. } => items.iter().map(|i| i.link.clone()).collect(),
+            other => panic!("Link であること: {:?}", other.is_undoable()),
+        }
+    }
+
+    /// #2369: 記録の各項目は作成直後の控えを持つ。控えが取れなかったリンクは `None`
+    /// （Undo は照合せずに消す）。取り違えると Undo の照合が別のリンクの控えで外れる。
+    #[test]
+    fn build_link_record_attaches_identities() {
+        let pl = pending_link(crate::domain::link::LinkMode::HardOrJunction);
+        let mut info = link_undo_info(
+            vec![
+                ("C:\\src\\a.txt", "C:\\dst\\a.txt"),
+                ("C:\\src\\b.txt", "C:\\dst\\b.txt"),
+            ],
+            true,
+            false,
+        );
+        info.links
+            .identities
+            .insert(PathBuf::from("C:\\dst\\a.txt"), link_identity(2));
+        match build_link_record(pl, Some(info)).expect("実績があれば記録する") {
+            OperationRecord::Link { items, .. } => assert_eq!(
+                items,
+                vec![
+                    LinkRecordItem {
+                        identity: Some(link_identity(2)),
+                        ..link_item("C:\\src\\a.txt", "C:\\dst\\a.txt")
+                    },
+                    link_item("C:\\src\\b.txt", "C:\\dst\\b.txt"),
+                ]
+            ),
+            other => panic!("Link であること: {:?}", other.is_undoable()),
+        }
+    }
+
+    /// #2369: リンクの Undo が照会できずに残した項目は undo 側へ、片付いた項目は redo 側へ
+    /// 分ける。全体を undo 側へ戻すと送り済みまで照合し直し、全体を redo 側へ移すと残した
+    /// リンクを二度と消せない。
+    #[test]
+    fn link_undo_partial_keeps_held_on_undo_stack() {
+        let entry: HistoryEntry = link_record(vec![
+            link_item("C:\\src\\a.txt", "C:\\dst\\a.txt"),
+            link_item("C:\\src\\b.txt", "C:\\dst\\b.txt"),
+        ])
+        .into();
+        let mut info = link_undo_info(vec![], true, false);
+        info.links.settled = vec![PathBuf::from("C:\\dst\\a.txt")];
+
+        let HistoryOutcome::Partial { done, rest } =
+            split_history_outcome(&entry, true, false, Some(&info))
+        else {
+            panic!("片付いた分と残した分に分かれること");
+        };
+        assert_eq!(
+            link_paths(&done.record),
+            vec![PathBuf::from("C:\\dst\\a.txt")]
+        );
+        assert_eq!(
+            link_paths(&rest.record),
+            vec![PathBuf::from("C:\\dst\\b.txt")]
+        );
+
+        // 全件片付いていれば成功と同じ扱い、何も片付いていなければ記録はそのまま。
+        info.links.settled = vec![
+            PathBuf::from("C:\\dst\\a.txt"),
+            PathBuf::from("C:\\dst\\b.txt"),
+        ];
+        assert!(matches!(
+            split_history_outcome(&entry, true, false, Some(&info)),
+            HistoryOutcome::Whole
+        ));
+        info.links.settled.clear();
+        assert!(matches!(
+            split_history_outcome(&entry, true, false, Some(&info)),
+            HistoryOutcome::Unchanged
+        ));
+        // Redo の失敗は分けない（Redo は `settled` を書かない）。
+        info.links.settled = vec![PathBuf::from("C:\\dst\\a.txt")];
+        assert!(matches!(
+            split_history_outcome(&entry, false, false, Some(&info)),
+            HistoryOutcome::Unchanged
+        ));
+    }
+
+    /// #2369: リンクの Undo は投入前に存在を確かめない。1 件の不在で記録ごと捨てると、
+    /// 同じ記録の残りのリンクまで取り消せなくなる（照合と不在の扱いはジョブが項目ごとに行う）。
+    #[test]
+    fn link_undo_skips_presence_precheck() {
+        let fs: Arc<dyn FileSystem> =
+            Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]).shell_actionable());
+        let record = OperationRecord::Link {
+            fs,
+            dest_dir: PathBuf::from("C:\\dst"),
+            mode: crate::domain::link::LinkMode::HardOrJunction,
+            items: vec![
+                link_item("C:\\src\\a.txt", "C:\\dst\\a.txt"),
+                link_item("C:\\src\\b.txt", "C:\\dst\\missing.txt"),
+            ],
+        };
+        assert!(targets_present(&record, HistoryDirection::Undo));
+    }
+
+    /// #2369: Redo の完了は作り直したリンクの控えで記録を作り直す。古い控えのままだと次の
+    /// Undo の照合が「入れ替わった」と判定し、リンクを消せない。
+    #[test]
+    fn link_redo_refreshes_identity() {
+        let record = link_record(vec![LinkRecordItem {
+            identity: Some(link_identity(2)),
+            ..link_item("C:\\src\\a.txt", "C:\\dst\\a.txt")
+        }]);
+        let mut info = link_undo_info(vec![("C:\\src\\a.txt", "C:\\dst\\a.txt")], true, false);
+        info.links
+            .identities
+            .insert(PathBuf::from("C:\\dst\\a.txt"), link_identity(5));
+        match rebuild_redo_record(record.clone(), Some(info)) {
+            OperationRecord::Link { items, .. } => {
+                assert_eq!(items[0].identity, Some(link_identity(5)));
+            }
+            other => panic!("Link であること: {:?}", other.is_undoable()),
+        }
+        // 実績が無ければ元の記録を保つ（Undo 対象を取りこぼさない）。
+        match rebuild_redo_record(record, None) {
+            OperationRecord::Link { items, .. } => {
+                assert_eq!(items[0].identity, Some(link_identity(2)));
+            }
+            other => panic!("Link であること: {:?}", other.is_undoable()),
+        }
+    }
+
     /// #1342: リンクの Redo は記録した名前で同じ `dest_dir` へ作り直す。
     #[test]
     fn redo_of_links_recreates_with_the_recorded_names() {
@@ -6730,10 +7022,7 @@ mod tests {
                 fs: fs.clone(),
                 dest_dir: PathBuf::from("C:\\dst"),
                 mode: crate::domain::link::LinkMode::HardOrJunction,
-                items: vec![(
-                    PathBuf::from("C:\\src\\a.txt"),
-                    PathBuf::from("C:\\dst\\renamed.txt"),
-                )],
+                items: vec![link_item("C:\\src\\a.txt", "C:\\dst\\renamed.txt")],
             }
             .into(),
         );
@@ -7277,6 +7566,7 @@ mod tests {
     /// 全件適用できたときの実績（`TransferUndoInfo`）。一括変更は `(path, path)` 対で運ぶ。
     fn applied_info(paths: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: paths
                 .iter()
                 .map(|p| (PathBuf::from(p), PathBuf::from(p)))
@@ -7430,6 +7720,7 @@ mod tests {
     /// ジョブが載せた `(親ディレクトリ, 生成物の実パス)` の実績。
     fn created_info(created: &str) -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: vec![(PathBuf::from("C:\\dir"), PathBuf::from(created))],
             clean: true,
             overwrote: false,
@@ -7481,6 +7772,7 @@ mod tests {
                 base_name: "New File".to_string(),
             },
             Some(TransferUndoInfo {
+                links: Default::default(),
                 items: vec![(PathBuf::from("box://0"), PathBuf::from("box://12345"))],
                 clean: true,
                 overwrote: false,

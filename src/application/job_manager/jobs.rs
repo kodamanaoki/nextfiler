@@ -16,6 +16,7 @@ use crate::domain::job_ui::{
     ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide, JobUiDelegate,
     UnattendedPolicy,
 };
+use crate::domain::link::LinkIdentity;
 use crate::domain::timestamp_tolerance::TimestampTolerance;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -149,6 +150,7 @@ impl TransferUndoAccumulator {
             self.overwrote = true;
         }
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            links: Default::default(),
             items: self.items,
             clean: self.clean,
             overwrote: self.overwrote,
@@ -668,6 +670,7 @@ fn report_named_item_progress(
 /// 本ジョブでは同じパスを両側に入れて「適用できたパス」の集合として使う。
 fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
     *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+        links: Default::default(),
         items: applied.into_iter().map(|p| (p.clone(), p)).collect(),
         clean,
         // 属性/タイムスタンプ変更は上書きも move の出所残存も伴わない。
@@ -690,6 +693,7 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
 /// ——生成物が無いのに Undo レコードを積むと、`Z` が存在しないパスを削除しにいく。
 fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathBuf) {
     *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+        links: Default::default(),
         items: vec![(parent.to_path_buf(), created)],
         clean: true,
         // 生成は上書きも move の出所残存も伴わない。
@@ -854,6 +858,9 @@ enum LinkPlacement {
     },
 }
 
+/// 作ったリンクのパスと、作成直後の控え（取れなければ `None`。#2369）。
+type LinkPlaced = (PathBuf, Option<LinkIdentity>);
+
 /// 既存の項目をリンクで置き換える。**作成が失敗しても既存を失わない順序**で行う
 /// （PR#2095 レビュー P1）。
 ///
@@ -883,12 +890,16 @@ enum LinkPlacement {
 /// 失敗し、同じく既存の一時名を知らせる。**このリンクは実在するので、エラーの 2 要素目で
 /// 呼び出し側へ返す**——呼び出し側は Undo の実績（`created`）へ載せ、取り消せるようにする。
 /// 返さないと、利用者の手元に「Undo できないリンク」が残る。返すのは削除が失敗し、戻しも
-/// 失敗し、元の名前にあるものが作ったリンク自身だと照合できたときだけ
-/// （[`link_confirmed_in_place`]）——戻せたならその名前にあるのは既存で、消えた後に他のプロセスが
-/// 作った項目でもありうるから。Undo はリンクを消すだけで、既存は一時名のまま残る
+/// 失敗し、元の名前にあるものが作ったリンク自身だと照合できた（[`LinkPresence::InPlace`]）か、
+/// 照会が失敗して判定できない（[`LinkPresence::Unknown`]）が作成直後の控えはあるときだけ——
+/// 戻せたならその名前にあるのは既存で、消えた後に他のプロセスが作った項目でもありうるから。
+/// 判定不能でも控えがあれば載せ、Undo 時に控えと再照合する（#2369）。控えが無い判定不能は
+/// 同一性を確かめる手段が無いので載せない。返す控えは `LinkIdentity` で、成功時のリンクの控えと
+/// 同じ形で返す。Undo はリンクを消すだけで、既存は一時名のまま残る
 /// （一時名はエラーで知らせてある）。返すときは、エラーの `link_left` にもリンクを消せなかった
-/// 理由を入れ、元の名前にあるのが作ったリンクであることを文言で知らせる（#2365。Undo で消せるかは
-/// 呼び出し側がジョブ全体の上書きの有無で `undoable` に確定する）。
+/// 理由を入れ、元の名前にあるのが作ったリンク（判定不能なら「残っている可能性」）であることを
+/// 文言で知らせる（#2365・#2369。Undo で消せるかは呼び出し側がジョブ全体の上書きの有無で
+/// `undoable` に確定する）。
 ///
 /// 到達は実測済み（`elevation_probe::probe_link_replace_both_deletes_fail`）: 親が「作成は
 /// できるが削除はできない」ACL で既存だけに明示の権限がある場所では、作ったリンクは親の ACE を
@@ -918,7 +929,7 @@ fn replace_existing_with_link(
     existing_is_plain_dir: bool,
     target: &std::path::Path,
     kind: crate::domain::link::LinkKind,
-) -> Result<PathBuf, (AppError, Option<PathBuf>)> {
+) -> Result<LinkPlaced, (AppError, Option<(PathBuf, LinkIdentity)>)> {
     let backup_name = resolve_unique_name(&format!("{dest_name}.replaced"), |n| {
         name_exists(dest_fs, dest_dir, n)
     });
@@ -951,8 +962,13 @@ fn replace_existing_with_link(
         Err(e) => return Err((restore("リンクの作成に失敗", e), None)),
     };
     // 巻き戻しでリンクを消せなかったとき、元の名前にあるのがこのリンク自身かを照合するための
-    // 控え（#2362）。取れなければ `None`（照合できない＝判定不能として扱う）。
-    let created = dest_fs.get_item(&link).ok();
+    // 控え（#2362）。取れなければ `None`（照合できない＝判定不能として扱う）。Undo 時の
+    // 再照合にも使うので成功時も返す（#2369）。
+    let created = dest_fs
+        .get_item(&link)
+        .ok()
+        .as_ref()
+        .and_then(LinkIdentity::of);
 
     let removed = if existing_is_plain_dir {
         match w.remove_empty_dir(&backup) {
@@ -986,13 +1002,24 @@ fn replace_existing_with_link(
         let mut err = restore("既存を消せなかった", e);
         // 戻せたならその名前にあるのは既存なので、リンクとして載せると Undo が既存をごみ箱へ
         // 送る。戻せなかったときだけ、そこにあるのが作ったリンク自身かを確かめる。
-        let survivor = (link_removal_error.is_some()
+        let presence = if link_removal_error.is_some()
             && matches!(err, AppError::LinkReplaceKeptAside { .. })
-            && link_confirmed_in_place(dest_fs, &link, created.as_ref()))
-        .then_some(link);
-        // 残ったリンクは実績に載るので、元の名前にあるのが作ったリンクであることと、消せなかった
-        // 理由を文言にも添える（#2365）。載らないときは添えない。Undo で消せるかはジョブ全体の
-        // 上書きの有無で決まるので、呼び出し側が `undoable` を確定する。
+        {
+            Some(link_presence(dest_fs, &link, created.as_ref()))
+        } else {
+            None
+        };
+        // 判定不能でも控えがあれば載せる（Undo 時に再照合する。#2369）。控えが無ければ載せない。
+        let survivor = match (presence, created) {
+            (Some(LinkPresence::InPlace | LinkPresence::Unknown), Some(identity)) => {
+                Some((link, identity))
+            }
+            _ => None,
+        };
+        // 残ったリンクは実績に載るので、元の名前にあるのが作ったリンク（判定不能なら残って
+        // いる可能性）であることと、消せなかった理由を文言にも添える（#2365・#2369）。載らない
+        // ときは添えない。Undo で消せるかはジョブ全体の上書きの有無で決まるので、呼び出し側が
+        // `undoable` を確定する。
         if survivor.is_some()
             && let (AppError::LinkReplaceKeptAside { link_left, .. }, Some(undo_err)) =
                 (&mut err, link_removal_error)
@@ -1000,57 +1027,59 @@ fn replace_existing_with_link(
             *link_left = Some(crate::domain::error::LeftLink {
                 cause: std::sync::Arc::new(undo_err),
                 undoable: true,
+                confirmed: presence == Some(LinkPresence::InPlace),
             });
         }
         return Err((err, survivor));
     }
-    Ok(link)
+    Ok((link, created))
 }
 
-/// 巻き戻しで撤去に失敗したリンクが、まだ元の名前に残っていると**確かめられたか**（#2362）。
+/// 巻き戻しで撤去に失敗したリンクが、元の名前にまだ残っているか（#2362・#2369）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkPresence {
+    /// 作成直後の控えと一致する項目がある（作ったリンク自身）。
+    InPlace,
+    /// 確かに無い、または別の項目に入れ替わっている。
+    Gone,
+    /// 判定できない（照会自体が失敗した・控えが無い）。
+    Unknown,
+}
+
+/// 巻き戻しで撤去に失敗したリンクが、元の名前に残っているかを照合する（#2362・#2369）。
 ///
 /// **削除の `Err` は「消えていない」の証明にならない**（シェルの失敗は残存の確認より先に返る。
 /// `crud::run_delete_into`）。消えた後に他のプロセスが同じ名前で作った項目を載せると、Undo が
 /// それをごみ箱へ送る（Undo は記録したパスを再照合しない）。そこで作成直後に控えた `created` と
-/// 今の項目を照合し、**同じ項目だと確かめられたときだけ** `true` を返す:
+/// 今の項目を [`LinkIdentity::matches`] で照合する:
 ///
-/// - 同じ項目（種別・reparse point か・日時が一致）→ `true`。
-/// - 確かに無い（`PathNotFound`）・別の項目 → `false`。
-/// - 判定できない（照会自体が失敗した・控えが無い・日時が無い）→ `false`。同一性を示せない
-///   パスを消せる記録へ入れない。代償として、通信の途絶ではリンクが残っていても Undo に
-///   載らない——判定不能の実績を保持して Undo 時に再照合する形は #2369。
-///
-/// 照合の日時は作成日時（無ければ更新日時）。ローカルの `get_item` は `FindFirstFileW` で
-/// リンク自身の属性と日時を返す（辿らない）。ハードリンクは実体と日時を共有するが、他の
-/// プロセスが新しく作った項目なら作成日時が違う。
-fn link_confirmed_in_place(
+/// - 同じ項目 → [`LinkPresence::InPlace`]。
+/// - 確かに無い（`PathNotFound`）・別の項目 → [`LinkPresence::Gone`]。
+/// - 照会自体が失敗した・控えが無い（今の項目を照合できない）→ [`LinkPresence::Unknown`]。
+///   呼び出し側は、控えがあれば Undo 時の再照合に委ねて実績へ載せる（#2369）。
+fn link_presence(
     dest_fs: &dyn FileSystem,
     link: &std::path::Path,
-    created: Option<&crate::domain::file_system::FileItem>,
-) -> bool {
+    created: Option<&LinkIdentity>,
+) -> LinkPresence {
     let now = match dest_fs.get_item(link) {
         Ok(now) => now,
         Err(e) => {
-            if !matches!(e.root_cause(), AppError::PathNotFound(_)) {
-                log::warn!(
-                    "巻き戻しで残ったリンクの照会に失敗（同一性を確かめられないので実績に載せない）: {}: {e}",
-                    link.display()
-                );
+            if matches!(e.root_cause(), AppError::PathNotFound(_)) {
+                return LinkPresence::Gone;
             }
-            return false;
+            log::warn!(
+                "巻き戻しで残ったリンクの照会に失敗（残っているか判定できない）: {}: {e}",
+                link.display()
+            );
+            return LinkPresence::Unknown;
         }
     };
-    let Some(created) = created else {
-        return false;
-    };
-    let identity = |i: &crate::domain::file_system::FileItem| {
-        (
-            i.file_type,
-            i.is_reparse_point(),
-            i.created.or(i.last_modified),
-        )
-    };
-    identity(created).2.is_some() && identity(created) == identity(&now)
+    match created {
+        Some(created) if created.matches(&now) => LinkPresence::InPlace,
+        Some(_) => LinkPresence::Gone,
+        None => LinkPresence::Unknown,
+    }
 }
 
 /// リンク（シンボリックリンク / ハードリンク / ジャンクション）を作るジョブ（#1342）。
@@ -1099,6 +1128,9 @@ impl FileJob for CreateLinksJob {
 
         let total = self.items.len();
         let mut created: Vec<(PathBuf, PathBuf)> = Vec::new();
+        // 作ったリンクの作成直後の控え（#2369）。取れなかったリンクはキーが無い。
+        let mut identities: std::collections::HashMap<PathBuf, LinkIdentity> =
+            std::collections::HashMap::new();
         let mut overwrote = false;
         let mut error = None;
 
@@ -1177,9 +1209,17 @@ impl FileJob for CreateLinksJob {
 
             let kind = self.mode.kind_for(is_dir);
             let outcome = match placement {
-                LinkPlacement::Fresh(link_name) => {
-                    w.create_link(&self.dest_dir, &link_name, &item.path, kind)
-                }
+                LinkPlacement::Fresh(link_name) => w
+                    .create_link(&self.dest_dir, &link_name, &item.path, kind)
+                    .map(|link| {
+                        let identity = self
+                            .dest_fs
+                            .get_item(&link)
+                            .ok()
+                            .as_ref()
+                            .and_then(LinkIdentity::of);
+                        (link, identity)
+                    }),
                 LinkPlacement::Replace {
                     existing,
                     existing_is_plain_dir,
@@ -1196,14 +1236,15 @@ impl FileJob for CreateLinksJob {
                     ) {
                         // 置き換えに成功したときだけ「上書きした」と数える。失敗した回は既存を
                         // 元の名前（戻せなければ一時名）に残してあるので、何も失っていない。
-                        Ok(link) => {
+                        Ok(placed) => {
                             overwrote = true;
-                            Ok(link)
+                            Ok(placed)
                         }
                         // 巻き戻しで消せずに残ったリンクは実在するので、失敗でも実績に載せて
                         // Undo で消せるようにする（#2362）。
                         Err((mut e, survivor)) => {
-                            if let Some(link) = survivor {
+                            if let Some((link, identity)) = survivor {
+                                identities.insert(link.clone(), identity);
                                 created.push((item.path.clone(), link));
                             }
                             // 先の項目で置き換えが成功していると、履歴は取り消せない記録になり
@@ -1224,7 +1265,12 @@ impl FileJob for CreateLinksJob {
                 }
             };
             match outcome {
-                Ok(link) => created.push((item.path.clone(), link)),
+                Ok((link, identity)) => {
+                    if let Some(identity) = identity {
+                        identities.insert(link.clone(), identity);
+                    }
+                    created.push((item.path.clone(), link));
+                }
                 Err(e) => {
                     error = Some(e);
                     break;
@@ -1233,6 +1279,10 @@ impl FileJob for CreateLinksJob {
         }
 
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            links: super::LinkUndoFacts {
+                identities,
+                settled: Vec::new(),
+            },
             items: created,
             clean: error.is_none() && !overwrote,
             overwrote,
@@ -1285,6 +1335,7 @@ impl FileJob for RenameJob {
             && let Some(actual) = outcome.actual_paths.get(&0)
         {
             *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+                links: Default::default(),
                 items: vec![(self.target.clone(), actual.clone())],
                 clean: outcome.error.is_none(),
                 overwrote: false,
@@ -1346,6 +1397,7 @@ impl FileJob for BatchRenameJob {
         // 完了通知へ載せる契約に乗っている（copy/move が `?` より前に `undo.finish()` を通すのと
         // 同じ理由）。ここを「成功時のみ運ぶ」に変えると、本ジョブのキャンセル対応も同時に壊れる。
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            links: Default::default(),
             items: outcome
                 .undo
                 .entries
@@ -1652,6 +1704,7 @@ impl FileJob for DeleteJob {
             Ok(())
         })();
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            links: Default::default(),
             item_src_fs: Vec::new(),
             items: trashed,
             clean,
@@ -1666,6 +1719,143 @@ impl FileJob for DeleteJob {
         });
         result
     }
+}
+
+/// リンク作成の Undo（作ったリンクをごみ箱へ送る。#2369）。
+///
+/// op_type は削除と同じ `DELETE_ITEMS`。実体が「ごみ箱へ送って消える」という点で削除そのもので、
+/// 完了通知の扱い（履歴の絞り込み・タグ追従が `deleted_paths` を読む）を既存の削除に乗せるため。
+///
+/// 消す前に、控え（[`LinkIdentity`]）がある項目は今の項目と照合する（ジョブ側で行うので UI を
+/// 塞がない）。同じ項目なら送る。別の項目に入れ替わっていた・確かに無いものは消さずに片付いた
+/// 扱い（`links.settled`）。照会が失敗したものは消さず、`settled` にも入れない（接続が戻って
+/// から再度 Undo で消せる）。控えが無い項目は照合せずに送る（従来どおり）が、確かに無ければ
+/// 片付いた扱いにする。
+///
+/// 削除そのものが失敗したら、その失敗を返す（入れ替わり・保留の通知より優先する）。保留した
+/// 項目は記録に残るので次の Undo で再び照合され、入れ替わっていた項目は片付いた扱いで redo 側へ
+/// 移る——どちらも状態は失わず、失うのは今回の文言だけ。
+pub struct UndoLinksJob {
+    pub items: Vec<(PathBuf, Option<LinkIdentity>)>,
+    pub fs: Arc<dyn FileSystem>,
+    pub hwnd: Option<isize>,
+}
+
+impl FileJob for UndoLinksJob {
+    fn op_type(&self) -> usize {
+        file_op::DELETE_ITEMS
+    }
+
+    /// 実績は成否に関わらず書く（`DeleteJob` と同じ。途中で失敗しても消えた分は消えている）。
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let mut to_delete: Vec<PathBuf> = Vec::new();
+        let mut absent: Vec<PathBuf> = Vec::new();
+        let mut replaced: Vec<PathBuf> = Vec::new();
+        let mut held: Vec<PathBuf> = Vec::new();
+        let mut cancelled = false;
+        for (i, (link, identity)) in self.items.iter().enumerate() {
+            if ctx
+                .cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                // 残りは確かめていないので消さず、片付いた扱いにもしない。
+                held.extend(self.items[i..].iter().map(|(p, _)| p.clone()));
+                cancelled = true;
+                break;
+            }
+            // 控えの無い項目も照会する。不在の判定に同一性は要らず、確かに無いものを削除へ
+            // 渡すと失敗で終わって片付かない——投入前の存在確認を外した（`target_paths`）ので、
+            // ここで拾わないと記録が undo の先頭で失敗し続け、古い操作へ届かなくなる（#561）。
+            match (identity, self.fs.get_item(link)) {
+                (_, Err(e)) if matches!(e.root_cause(), AppError::PathNotFound(_)) => {
+                    absent.push(link.clone());
+                }
+                // 控えが無ければ照合できないので従来どおり送る（照会の失敗も削除に判定を任せる）。
+                (None, _) => to_delete.push(link.clone()),
+                (Some(identity), Ok(now)) if identity.matches(&now) => {
+                    to_delete.push(link.clone());
+                }
+                (Some(_), Ok(_)) => replaced.push(link.clone()),
+                (Some(_), Err(e)) => {
+                    log::warn!(
+                        "リンクの Undo: 照会に失敗したので消さずに残す: {}: {e}",
+                        link.display()
+                    );
+                    held.push(link.clone());
+                }
+            }
+        }
+
+        let mut trashed: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut deleted_paths: Vec<PathBuf> = Vec::new();
+        let mut deleted_src_fs: Vec<super::SourceFs> = Vec::new();
+        let mut changed_any = false;
+        let mut delete_result: Result<(), AppError> = Ok(());
+        if !to_delete.is_empty() {
+            if let Some(writable) = self.fs.as_writable() {
+                let names: Vec<String> = to_delete.iter().map(|p| item_file_name(p)).collect();
+                let (outcome, result) = writable.delete_items_partial(
+                    &to_delete,
+                    Some(&names),
+                    self.hwnd,
+                    Some(ctx.progress),
+                    Some(ctx.cancellation_token),
+                );
+                changed_any = outcome.deleted_any;
+                deleted_src_fs.extend(std::iter::repeat_n(
+                    super::SourceFs(self.fs.clone()),
+                    outcome.deleted.len(),
+                ));
+                deleted_paths = outcome.deleted;
+                trashed.extend(outcome.trashed.into_iter().map(|t| (t.src, t.trash)));
+                delete_result = result;
+            } else {
+                delete_result = Err(unsupported_write_err());
+            }
+        }
+
+        let mut settled = deleted_paths.clone();
+        settled.extend(absent);
+        settled.extend(replaced.iter().cloned());
+        *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            links: super::LinkUndoFacts {
+                identities: std::collections::HashMap::new(),
+                settled,
+            },
+            item_src_fs: Vec::new(),
+            items: trashed,
+            clean: true,
+            overwrote: false,
+            move_source_retained: false,
+            changed_any,
+            deleted_paths,
+            deleted_src_fs,
+            acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
+        });
+
+        delete_result?;
+        if cancelled {
+            return Err(AppError::OperationCancelled);
+        }
+        if replaced.is_empty() && held.is_empty() {
+            return Ok(());
+        }
+        let names = |paths: &[PathBuf]| {
+            crate::domain::error::summarize_names(paths.iter().map(|p| item_file_name(p)))
+        };
+        Err(AppError::LinkUndoIncomplete {
+            replaced: names(&replaced),
+            held: names(&held),
+        })
+    }
+}
+
+/// パスの末尾の名前（表示・進捗用）。取れなければパス全体。
+fn item_file_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 /// ごみ箱に送られた項目を元のパスへ復元するジョブ（Delete の Undo 逆操作。#541）。
@@ -1719,6 +1909,7 @@ impl FileJob for RestoreAllItemsJob {
         };
         let (outcome, result) = shell.restore_all_items(self.hwnd);
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            links: Default::default(),
             // 逆操作を持たない（`Opaque`）ので材料は要らない。運ぶのは実変更の印だけ。
             items: Vec::new(),
             clean: false,
@@ -2332,6 +2523,7 @@ impl FileJob for DuplicateJob {
             .collect();
         let (_snapshots, acl_res) = adjust_transfer_acl(self.fs.as_ref(), &dests, &self.acl);
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            links: Default::default(),
             item_src_fs: vec![super::SourceFs(self.fs.clone()); created.len()],
             items: created.clone(),
             clean,
