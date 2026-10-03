@@ -80,7 +80,14 @@ pub fn link_is_gone(link: &Path) -> bool {
     std::fs::symlink_metadata(link).is_err()
 }
 
-/// 通常ファイルへ、指定の reparse tag を持つ**合成の** reparse point を張る（#2402）。
+/// ファイル、または**空の**フォルダーへ、指定の reparse tag を持つ**合成の** reparse point を
+/// 張る（#2402）。
+///
+/// フォルダーへ張るときは空でなければならない（`FSCTL_SET_REPARSE_POINT` は中身のある
+/// フォルダーを `ERROR_DIR_NOT_EMPTY`（145）で拒む）。張った後に中身を作ることもできない
+/// （担当フィルターが無いので列挙も作成も 1920 になる。いずれも 2026-10-04 に DFS tag で
+/// 実測）。フォルダーへの実例は #2409 の
+/// `folder_size_job_skips_synthetic_opaque_reparse_folders`（DFS link・HSM のフォルダー）。
 ///
 /// 重複除去（`0x8000_0013`）や AF_UNIX（`0x8000_0023`）など、Microsoft tag の見え方を
 /// `list_directory` / `get_item` で測るための材料。バッファは tag・データ長・予約・データ 16 バイト

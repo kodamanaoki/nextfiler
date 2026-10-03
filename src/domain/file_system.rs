@@ -616,12 +616,17 @@ impl FileItem {
     /// 検索・タイムスタンプ転写・空フォルダー検索）と、起点の後始末の安全策は、この判定のまま
     /// でよい。透過 tag のうちフォルダーに付くのは Cloud Files だけで（重複除去・WOF はファイル
     /// 専用）、それは既定モードでは上の表のとおり reparse に見えないからである。
+    ///
+    /// **フォルダーサイズはこの 2 分類のどちらでもない混合型**（#2409）。フォルダーは
+    /// [`Self::is_opaque_reparse_point`] で降りるかを決め、ファイルは名前代理だけを
+    /// [`Self::is_link_reparse_point`] で飛ばす（数えるだけで中身を読まないので、AppExecLink 等も
+    /// 0 バイトとして数えてよい）。
     pub fn is_reparse_point(&self) -> bool {
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
         self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
 
-    /// 再帰走査が**降りてはならない**リンク（名前代理の reparse point）か（#1481）。
+    /// 名前代理の reparse point（リンク）か。フォルダーサイズがファイルを数えずに飛ばす判定（#1481）。
     ///
     /// ジャンクション（0xA0000003）・シンボリックリンク（0xA000000C）・WSL（0xA000001D）等の
     /// 名前代理（`IsReparseTagNameSurrogate`: tag の bit 29）だけが対象。名前代理でない

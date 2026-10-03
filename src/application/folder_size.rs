@@ -511,14 +511,18 @@ mod tests {
         assert_eq!(totals.skipped_links, 0);
     }
 
-    /// クラウドのプレースホルダーのファイル（実ローカルでは Symlink 型になる）も数える（#1481）。
+    /// クラウドのプレースホルダーのファイルも数える（#1481）。
+    ///
+    /// 実ローカルの既定モードでは Cloud Files はそもそも reparse に見えず、expose モードで
+    /// 見えても透過 tag なので `classify_file_type` が `File` 型にする（#2402）。ここでは
+    /// tag が見えている側を材料にし、種別も実態どおり `File` にする。
     #[test]
     fn cloud_placeholder_file_is_counted() {
         let fs = MockFileSystem::new(vec![]);
         let placeholder = FileItem::new(
             "p.bin".to_string(),
             PathBuf::from(r"C:\root").join("p.bin"),
-            FileType::Symlink,
+            FileType::File,
             500,
             None,
             REPARSE,
