@@ -93,6 +93,65 @@ pub fn apply_tag_labels(segments: &mut [BreadcrumbSegment], store: Option<&TagMa
 /// `current` のパンくずセグメント列を、**最上位の祖先が先頭・`current` 自身が末尾**で返す。
 ///
 /// 戻り値は必ず 1 要素以上（最低でも `current` 自身）を含む。
+/// 現在地からアドレス欄に出すもの一式（[`address_bar_view`] の結果）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AddressBarView {
+    /// パンくずのセグメント列（通常時に見えている側）。
+    pub segments: Vec<BreadcrumbSegment>,
+    /// COMBOBOX の文字（編集モードで見える側）。
+    pub text: String,
+}
+
+/// パンくずのセグメント列と COMBOBOX の文字を**同じ 1 か所で**決める（#2415）。
+///
+/// 両者は別々に組まれていて、Shell の場所（`shell:Desktop` / ごみ箱 / PC）では COMBOBOX だけが
+/// `shell_name`（`ShellFileSystem::get_display_name`）を通り「デスクトップ」になる一方、
+/// 通常時に見えているパンくずは [`segment_label`] → `file_name()` の生の解析名
+/// `shell:Desktop` を出していた。入口（argv / IPC / Enter / 復元）はどれもこの呼び出しへ
+/// 合流するので、直すのはここ 1 か所になる。
+///
+/// - Shell のセグメントは `shell_name` が引けた名前を [`display_safe`] に通して載せる。
+///   引けない（空も含む）ときは [`segment_label`] のまま——空ラベルは作らない（#1073）。
+///   移動先は `target`（`VirtualPath`）が持つので、名前に置き換えても行き先は変わらない。
+/// - 現在地（葉）の表示名は 1 回だけ引いて、末尾セグメントと COMBOBOX で共有する
+///   （COM 呼び出しの回数を従来の COMBOBOX と同じに保つ）。祖先に Shell がある入れ子
+///   （コントロール パネルの下位など）だけが追加で引く。
+/// - COMBOBOX の文字の決定順は従来どおり「セクションのローカライズ名 → Shell の表示名 →
+///   `address_bar_path()`」。こちらは編集の初期値なので無害化しない。
+/// - タグ集約のセグメントは [`apply_tag_labels`] がタグ名へ載せ直す。
+pub fn address_bar_view(
+    current: &VirtualPath,
+    tags: Option<&TagManager>,
+    shell_name: impl Fn(&str) -> Option<String>,
+) -> AddressBarView {
+    let resolve = |parsing_name: &str| shell_name(parsing_name).filter(|n| !n.trim().is_empty());
+    let leaf_shell_name = match current {
+        VirtualPath::Shell(s) => resolve(s),
+        _ => None,
+    };
+
+    let mut segments = build_segments(current);
+    apply_tag_labels(&mut segments, tags);
+    for segment in &mut segments {
+        let VirtualPath::Shell(parsing_name) = &segment.target else {
+            continue;
+        };
+        let name = if segment.target == *current {
+            leaf_shell_name.clone()
+        } else {
+            resolve(parsing_name)
+        };
+        if let Some(name) = name {
+            segment.label = display_safe(&name).into_owned();
+        }
+    }
+
+    let text = section_display_name(current)
+        .or(leaf_shell_name)
+        .unwrap_or_else(|| current.address_bar_path());
+    AddressBarView { segments, text }
+}
+
 pub fn build_segments(current: &VirtualPath) -> Vec<BreadcrumbSegment> {
     ancestor_chain(current)
         .into_iter()
@@ -563,5 +622,108 @@ mod tests {
             segments.last().unwrap().label,
             tag_display_name(None, &TagId::new("t9"))
         );
+    }
+
+    // ===== アドレス欄一式（パンくず + COMBOBOX, #2415）=====
+
+    /// 解析名 → 表示名の表を `shell_name` に見立てる（`ShellFileSystem::get_display_name` の代役）。
+    fn shell_names(
+        table: &'static [(&'static str, &'static str)],
+    ) -> impl Fn(&str) -> Option<String> {
+        move |parsing_name| {
+            table
+                .iter()
+                .find(|(k, _)| *k == parsing_name)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    /// `shell:Desktop` のパンくずは生の解析名でなく表示名を出し、COMBOBOX と一致する。
+    ///
+    /// 修正前はパンくずだけが [`segment_label`] の `file_name()`＝`shell:Desktop` を出し、
+    /// COMBOBOX（通常時は非表示）だけが「デスクトップ」だった。
+    #[test]
+    fn shell_segments_show_the_resolved_display_name() {
+        let path = VirtualPath::from_string("shell:Desktop");
+        // 前提: 載せ直す前のラベルは生の解析名。ここが変わったらこのテストの前提ごと見直す。
+        assert_eq!(segment_label(&path), "shell:Desktop");
+
+        let view = address_bar_view(
+            &path,
+            None,
+            shell_names(&[("shell:Desktop", "デスクトップ")]),
+        );
+        assert_eq!(view.segments.len(), 1, "{:?}", view.segments);
+        assert_eq!(view.segments[0].label, "デスクトップ");
+        assert_eq!(
+            view.segments[0].target, path,
+            "移動先は名前でなく元の場所のまま"
+        );
+        assert_eq!(view.text, "デスクトップ");
+    }
+
+    /// 入れ子の Shell（コントロール パネルの下位など）は祖先のセグメントも表示名になり、
+    /// 末尾のラベルと COMBOBOX が同じ名前を出す。片方だけ解決する退行で落ちる。
+    #[test]
+    fn breadcrumb_and_combo_agree_for_shell_locations() {
+        const CP: &str = "::{26EE0668-A00A-44D7-9371-BEB064C98683}";
+        const ALL: &str = r"::{26EE0668-A00A-44D7-9371-BEB064C98683}\0";
+        let path = VirtualPath::from_string(ALL);
+        let view = address_bar_view(
+            &path,
+            None,
+            shell_names(&[
+                (CP, "コントロール パネル"),
+                (ALL, "すべてのコントロール パネル項目"),
+            ]),
+        );
+
+        let labels: Vec<&str> = view.segments.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["コントロール パネル", "すべてのコントロール パネル項目"]
+        );
+        assert_eq!(view.segments[0].target, VirtualPath::from_string(CP));
+        assert_eq!(view.segments.last().unwrap().label, view.text);
+    }
+
+    /// 表示名が引けない（`None` / 空）ときは従来のラベルへ落ちる。空ラベルは `DrawTextW` を
+    /// 空スライスで呼ばせる（#1073）ので作らない。COMBOBOX も `address_bar_path()` へ落ちる。
+    #[test]
+    fn unresolvable_shell_segment_falls_back_to_raw_label() {
+        let path = VirtualPath::from_string("shell:Desktop");
+        for names in [&[][..], &[("shell:Desktop", "  ")][..]] {
+            let view = address_bar_view(&path, None, shell_names(names));
+            assert_eq!(view.segments[0].label, "shell:Desktop");
+            assert_eq!(view.text, path.address_bar_path());
+        }
+    }
+
+    /// 載せ直した表示名も無害化する（#1987）。[`segment_label`] が済ませた無害化を差し替えで
+    /// 戻さない。COMBOBOX は編集の初期値なので素のまま。
+    #[test]
+    fn resolved_shell_name_is_display_safe() {
+        let path = VirtualPath::from_string("shell:Desktop");
+        let view = address_bar_view(&path, None, shell_names(&[("shell:Desktop", "机\u{202E}")]));
+        assert_eq!(view.segments[0].label, "机<U+202E>");
+        assert_eq!(view.text, "机\u{202E}");
+    }
+
+    /// Shell 以外は `shell_name` を引かず、従来の [`build_segments`] + [`apply_tag_labels`] と
+    /// 同じ結果になる（非回帰）。
+    #[test]
+    fn non_shell_locations_are_unchanged() {
+        let local = VirtualPath::from_string(r"C:\Users\test");
+        let view = address_bar_view(&local, None, |_| panic!("Shell 以外で表示名を引いた"));
+        assert_eq!(view.segments, build_segments(&local));
+        assert_eq!(view.text, local.address_bar_path());
+
+        let tag = VirtualPath::TagQuery {
+            id: "t9".to_string(),
+        };
+        let mut expected = build_segments(&tag);
+        apply_tag_labels(&mut expected, None);
+        let view = address_bar_view(&tag, None, |_| None);
+        assert_eq!(view.segments, expected);
     }
 }
