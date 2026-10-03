@@ -3863,8 +3863,13 @@ impl FileOperationController {
         let mut first_bad_name: Option<String> = None;
         for (path, name, _, _) in items {
             let vpath = VirtualPath::from_string(&path.to_string_lossy());
-            let is_fs_path = matches!(&vpath, VirtualPath::Physical(p) if p.is_absolute())
-                && !vpath.is_recycle_bin_internal();
+            // ごみ箱の内部表現の行は、カレントがごみ箱と判定されない綴り（アドレス欄へ直打ちした
+            // `shell:RecycleBinFolder` は GUID の解析名へ正規化されず `is_recycle_bin` が偽）でも
+            // ごみ箱の行として断る——この形の行を並べるのはごみ箱だけで、案内も同じにする。
+            if vpath.is_recycle_bin_internal() {
+                return Err(SourceResolveFailure::RecycleBinItems);
+            }
+            let is_fs_path = matches!(&vpath, VirtualPath::Physical(p) if p.is_absolute());
             if !is_fs_path {
                 bad_count += 1;
                 if first_bad_name.is_none() {
@@ -13895,6 +13900,35 @@ mod tests {
                 "{current:?}"
             );
         }
+    }
+
+    /// アドレス欄へ `shell:RecycleBinFolder` と打って開いたごみ箱は、カレントが GUID の解析名へ
+    /// 正規化されず `is_recycle_bin` が偽になる（実機で観測, #2408）。それでも行が内部表現なら
+    /// ごみ箱の行として断る。行側の判定が無いと `NotFileSystemRows`（場所ではない、という案内）で
+    /// 落ちる。
+    #[test]
+    fn a_recycle_bin_opened_by_its_shell_alias_still_refuses_with_the_bin_reason() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let current = VirtualPath::from_string("shell:RecycleBinFolder");
+        assert!(
+            current.is_shell() && !current.is_recycle_bin(),
+            "前提: ごみ箱の文脈と判定されない綴り"
+        );
+        let mut state = shell_source_state(
+            Arc::new(MockFileSystem::new(vec![])),
+            current,
+            &[DESKTOP_ROW, BIN_ROW],
+        );
+        assert_eq!(
+            FileOperationController::selection_transfer_sources(
+                &mut state,
+                TransferPlacement::Flat
+            )
+            .err(),
+            Some(SourceResolveFailure::RecycleBinItems)
+        );
     }
 
     /// Shell 一覧からの move の Undo は、行の物理的な親へ戻す（#2408）。カレントの解析名
