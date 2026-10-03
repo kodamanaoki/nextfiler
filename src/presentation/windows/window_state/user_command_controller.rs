@@ -2347,17 +2347,26 @@ mod tests {
     /// 件数の確認より前の、起動判定の段で止まることを見る（`Launch` にならない）。
     #[test]
     fn a_multi_valued_working_directory_blocks_before_launch() {
-        // (説明, 作業ディレクトリ, 逆ペインのチェック, 期待するマクロ)
+        // (説明, 作業ディレクトリ, per_item, 逆ペインのチェック, 期待するマクロ)
         let cases = [
-            ("$MF に 2 件", "$MF", None, CommandMacro::Marked),
+            ("$MF に 2 件", "$MF", false, None, CommandMacro::Marked),
             (
                 "$MO に 2 件",
                 "$MO",
+                false,
+                Some(&["x", "y"][..]),
+                CommandMacro::OtherMarked,
+            ),
+            // `$MO` は `per_item` で割られない（逆ペインの値は据え置き）ので、per_item でも止まる。
+            (
+                "$MO に 2 件・per_item",
+                "$MO",
+                true,
                 Some(&["x", "y"][..]),
                 CommandMacro::OtherMarked,
             ),
         ];
-        for (desc, working_dir, other, expected) in cases {
+        for (desc, working_dir, per_item, other, expected) in cases {
             let mut state = local_state();
             check_items(&mut state, &["a", "b"]);
             if let Some(names) = other {
@@ -2367,7 +2376,8 @@ mod tests {
                 &mut state,
                 vec![UserCommandConfig {
                     working_dir: Some(working_dir.to_string()),
-                    ..entry("ここで", "tool.exe", "$I")
+                    per_item: per_item.then_some(true),
+                    ..entry("ここで", "tool.exe", "$I $F")
                 }],
             );
             assert_eq!(

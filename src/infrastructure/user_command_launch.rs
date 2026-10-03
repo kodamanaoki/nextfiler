@@ -312,14 +312,16 @@ fn expand_with(
 ///
 /// 作業ディレクトリは 1 つのパスしか受け取れないので、そこへ複数の値を差し込むと空白で
 /// 連結された存在しないパスになる。判定を `CommandMacro::is_multi_valued` ではなく**値の件数**
-/// で行うのは、`$MF` / `$MO` が 1 件に落ちる場面（チェック 1 件以下・`per_item` の各回・
-/// ツリーやタブからの起動）では正当な 1 つのパスになるため——「チェックしたフォルダーで
-/// 起動する」登録をそれで書ける。
+/// で行うのは、1 件に落ちる場面では正当な 1 つのパスになるため——「チェックしたフォルダーで
+/// 起動する」登録をそれで書ける。`$MF` はチェック 1 件以下・`per_item` の各回・ツリーや
+/// タブからの起動で、`$MO` は逆ペインのチェックが 1 件以下のときに 1 件になる（`$MO` は
+/// `per_item` で割られない）。
 ///
 /// 起動前の判定（UI 側）と組み立て（[`working_dir_with`]）が**同じ判断**を使うために公開する
 /// （[`MacroValues::has_value`] と同じ理由）。
 pub fn working_dir_conflict(template: Option<&str>, values: &MacroValues) -> Option<CommandMacro> {
-    let template = template?;
+    // 空欄の扱いは組み立て側（`working_dir_with`）と揃える。
+    let template = template.filter(|t| !t.trim().is_empty())?;
     let tokens = crate::domain::user_command::parse_template(template);
     crate::domain::user_command::macros_used(&tokens)
         .into_iter()
