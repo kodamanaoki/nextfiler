@@ -34,11 +34,14 @@ fn banned_call() -> String {
 const ALLOWED: [&str; 2] = ["src/main.rs", "src/tests/i18n.rs"];
 
 /// `needle` が（コメントと文字列を除いた）ソースに現れる行番号。
+///
+/// 行は**元のソース**で数える。`lex` は複数行のコメント・文字列を改行ごと空白で潰すので、
+/// マスク後で数えるとその後ろの行番号が詰まる（バイト位置は保たれる）。
 fn violations(src: &str, needle: &str) -> Vec<usize> {
     let masked = lex(src).masked;
     masked
         .match_indices(needle)
-        .map(|(at, _)| line_of(&masked, at))
+        .map(|(at, _)| line_of(src, at))
         .collect()
 }
 
@@ -96,6 +99,15 @@ fn extractor_detects_a_direct_call() {
     let needle = banned_call();
     let src = format!("fn f() {{\n    let _ = crate::infrastructure::{needle}None);\n}}\n");
     assert_eq!(violations(&src, &needle), vec![2]);
+}
+
+#[test]
+fn extractor_reports_the_source_line_after_multiline_comments_and_strings() {
+    let needle = banned_call();
+    let src = format!(
+        "/* a\nb */\nconst S: &str = \"x\ny\";\nconst R: &str = r#\"p\nq\"#;\nfn f() {{ crate::infrastructure::{needle}None); }}\n"
+    );
+    assert_eq!(violations(&src, &needle), vec![7]);
 }
 
 #[test]
