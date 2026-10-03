@@ -1279,9 +1279,14 @@ impl FileJob for CreateLinksJob {
             };
             match outcome {
                 Ok((link, identity)) => {
-                    if let Some(identity) = identity {
-                        identities.insert(link.clone(), identity);
-                    }
+                    // 同じパスの先のリンク（同名の出所で置き換えたこのジョブ自身のリンク）の
+                    // 控えを残さない。控えが取れなかったときに古い控えが残ると、Undo の照合が
+                    // 今あるリンクを「入れ替わった」と判定して消さずに履歴から外す（#2380、
+                    // PR#2400 P2）。
+                    match identity {
+                        Some(identity) => identities.insert(link.clone(), identity),
+                        None => identities.remove(&link),
+                    };
                     created.push((item.path.clone(), link));
                 }
                 Err(e) => {

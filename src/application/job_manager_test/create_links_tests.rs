@@ -998,6 +998,57 @@ fn a_surviving_link_is_matched_against_what_was_created() {
     }
 }
 
+/// 同名の出所で同じパスのリンクを作り直し、後のリンクの控えが取れなかったときは、先のリンクの
+/// 控えを残さない（#2380、PR#2400 P2）。残すと Undo の照合が今あるリンクを「入れ替わった」と
+/// 判定し、消さずに履歴から外す。
+#[test]
+fn a_later_link_without_identity_drops_the_earlier_identity_of_the_same_path() {
+    use crate::tests::mocks::GetItemStep::{Created, Fail};
+    use std::time::{Duration, SystemTime};
+    let at = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+
+    // モックの `create_link` は項目を足さないので、2 つ目も衝突させるために a.txt を既存に置く。
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
+    // 1 つ目: 衝突確認の既存・作成直後の控え。2 つ目: 衝突確認の既存（1 つ目のリンク）・控えの失敗。
+    fs.script_get_item(
+        PathBuf::from("C:\\dst\\a.txt"),
+        vec![
+            Created(at(1)),
+            Created(at(2)),
+            Created(at(2)),
+            Fail("network".into()),
+        ],
+    );
+    let items = sources(
+        &fs,
+        &[("C:\\src1\\a.txt", "a.txt"), ("C:\\src2\\a.txt", "a.txt")],
+    );
+
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::Symbolic { relative: false },
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos.last().cloned().flatten().expect("実績が載る");
+    assert_eq!(info.items.len(), 2, "前提: 2 つとも作れている");
+    assert!(
+        !info
+            .links
+            .identities
+            .contains_key(&PathBuf::from("C:\\dst\\a.txt")),
+        "後のリンクの控えが取れなければ、先のリンクの控えも残さない: {:?}",
+        info.links.identities
+    );
+}
+
 /// 作ったリンクは、Fresh でも Replace の成功でも、作成直後の控えを実績（`links.identities`）で
 /// 運ぶ（#2369）。控えが取れなかったリンクはキーが無い（Undo 時に同一性を確かめられない）。
 #[test]
