@@ -1297,6 +1297,18 @@ mod tests {
         create_test_state_with_fs(fs)
     }
 
+    /// 文言の中身（差し込まれた登録名・件数）を見るテストのために i18n を読み込む（#2401）。
+    ///
+    /// 未初期化の `fl!` はメッセージキーをそのまま返すので、差し込みを検証できない。
+    /// 同じバイナリの他テストが先に `i18n::init` を呼んだ順でだけ通る、という実行順依存に
+    /// なっていた（単独実行で落ちる）。
+    fn ensure_i18n() {
+        static INIT_I18N: std::sync::Once = std::sync::Once::new();
+        INIT_I18N.call_once(|| {
+            let _ = crate::infrastructure::i18n::init(None);
+        });
+    }
+
     /// index が指す登録で起動判定を行う（実行経路と同じ 2 段）。
     ///
     /// 本体（`run_action`）は登録そのものを受け取る形になった（PR #1534 レビュー P2）。
@@ -2589,6 +2601,7 @@ mod tests {
     #[test]
     fn the_confirmation_gate_is_reached_from_the_entry_point() {
         use crate::tests::modal_pump::with_modal_pump;
+        ensure_i18n();
 
         let dialogs = crate::tests::mocks::MockDialogService::new();
         let confirm_calls = dialogs.confirm_calls.clone();
@@ -2628,6 +2641,7 @@ mod tests {
     /// 初期値はカーソル項目の名前。`$I` を使わない登録には載らない。
     #[test]
     fn input_macro_does_not_block_and_plans_a_prompt() {
+        ensure_i18n();
         let mut state = local_state();
         set_user_commands(
             &mut state,
