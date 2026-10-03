@@ -57,6 +57,7 @@ toast-undo-nothing = Nothing left to undo
 toast-redo-nothing = Nothing left to redo
 toast-undo-not-reversible = The last operation cannot be undone
 toast-redo-not-reversible = This operation cannot be redone
+toast-undo-links-overwritten = Kept { $count } link(s) that overwrote items
 toast-undo-target-missing = Target not found; removed this operation from history
 toast-redo-target-missing = Target not found; removed this operation from history
 toast-clipboard-cut-local-only = Only local files can be cut to the clipboard

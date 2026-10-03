@@ -631,13 +631,14 @@ fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
     }
 }
 
-/// 先の項目で置き換えが成功したジョブでは、後の項目で残ったリンクを実績に載せても
-/// **「元に戻すで消せる」とは書かない**（#2365、セルフレビュー M1）。
+/// 先の項目で置き換えが成功したジョブでも、後の項目で残ったリンクは**「元に戻すで消せる」と
+/// 書く**（#2380。#2365 では Undo の記録ごと `Opaque` になるため約束しなかった）。
 ///
-/// 上書きが 1 件でも起きたジョブの履歴は取り消せない記録（`Opaque`）になる
-/// （`undo_controller::build_link_record`）ので、Undo は効かない。リンクの残存と理由は知らせる。
+/// 履歴は置き換えたリンク（`links.overwritten` の a.txt）だけを記録から外し
+/// （`undo_controller::build_link_record`）、残ったリンク（b.txt）は Undo で消せる。
+/// 置き換えたリンクの一覧に残ったリンクは入らない。
 #[test]
-fn a_left_link_is_not_promised_to_undo_after_an_earlier_replacement() {
+fn a_left_link_is_promised_to_undo_even_after_an_earlier_replacement() {
     let fs = Arc::new(MockFileSystem::new(vec![
         "C:\\dst\\a.txt",
         "C:\\dst\\b.txt",
@@ -685,8 +686,8 @@ fn a_left_link_is_not_promised_to_undo_after_an_earlier_replacement() {
         "リンクの残存と理由は知らせること: {message}"
     );
     assert!(
-        !message.contains("undo"),
-        "Undo の効かないジョブで元に戻すを約束しないこと: {message}"
+        message.contains("undo removes it"),
+        "残ったリンクは履歴に載るので元に戻すで消せると約束すること: {message}"
     );
     let undos = notifier.transfer_undos.lock().unwrap();
     let info = undos
@@ -696,6 +697,106 @@ fn a_left_link_is_not_promised_to_undo_after_an_earlier_replacement() {
         .expect("実績は成否に関わらず載る");
     assert!(info.overwrote, "前提: 先の項目で上書きが起きている");
     assert_eq!(info.items.len(), 2, "前提: 残ったリンクも実績には載る");
+    assert_eq!(
+        info.links.overwritten,
+        vec![PathBuf::from("C:\\dst\\a.txt")],
+        "置き換えたリンクだけが overwritten（残ったリンクは含まない）"
+    );
+}
+
+/// 置き換えたリンクだけが `links.overwritten` に載り、新規に作ったリンクは載らない（#2380）。
+#[test]
+fn a_mixed_job_reports_only_the_replaced_links_as_overwritten() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
+    let items = sources(
+        &fs,
+        &[("C:\\src\\a.txt", "a.txt"), ("C:\\src\\b.txt", "b.txt")],
+    );
+
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos
+        .last()
+        .unwrap()
+        .as_ref()
+        .expect("実績が書かれていること");
+    assert_eq!(info.items.len(), 2);
+    assert!(info.overwrote);
+    assert_eq!(
+        info.links.overwritten,
+        vec![PathBuf::from("C:\\dst\\a.txt")],
+        "置き換えた a.txt だけ。新規の b.txt は含まない"
+    );
+}
+
+/// 同名の出所を 2 つ選び、2 つ目がこのジョブ自身の作ったリンクを置き換えても、戻せない上書きには
+/// 数えない（#2380）。失ったのは自分の作ったリンクだけで、今あるリンクを消せば元に戻る。
+#[test]
+fn replacing_a_link_made_by_the_same_job_is_not_reported_as_overwritten() {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    // モックの `create_link` は項目を足さず 2 つ目が衝突しないので、実 FS で測る。
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (src1, src2, dst_dir) = (
+        dir.path().join("src1"),
+        dir.path().join("src2"),
+        dir.path().join("dst"),
+    );
+    for d in [&src1, &src2, &dst_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(src1.join("a.txt"), b"one").unwrap();
+    std::fs::write(src2.join("a.txt"), b"two").unwrap();
+
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let items = TransferSource::all_from(
+        vec![src1.join("a.txt"), src2.join("a.txt")],
+        vec!["a.txt".to_string(), "a.txt".to_string()],
+        &fs,
+    );
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    mgr.request_create_links(
+        items,
+        dst_dir.clone(),
+        fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+    assert_eq!(
+        std::fs::read(dst_dir.join("a.txt")).unwrap(),
+        b"two",
+        "前提: 2 つ目のリンクが 1 つ目を置き換えている"
+    );
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos
+        .last()
+        .unwrap()
+        .as_ref()
+        .expect("実績が書かれていること");
+    assert!(
+        info.overwrote,
+        "前提: 2 つ目は 1 つ目のリンクを置き換えている"
+    );
+    assert_eq!(info.items.len(), 2);
+    assert!(
+        info.links.overwritten.is_empty(),
+        "自分のリンクの置き換えは上書きに数えない: {:?}",
+        info.links.overwritten
+    );
 }
 
 /// Redo で残ったリンクも**「元に戻すで消せる」とは書かない**（#2365、PR#2378 レビュー P2）。
@@ -895,6 +996,57 @@ fn a_surviving_link_is_matched_against_what_was_created() {
         };
         assert_eq!(info.links.identities, expected_identities, "{label}");
     }
+}
+
+/// 同名の出所で同じパスのリンクを作り直し、後のリンクの控えが取れなかったときは、先のリンクの
+/// 控えを残さない（#2380、PR#2400 P2）。残すと Undo の照合が今あるリンクを「入れ替わった」と
+/// 判定し、消さずに履歴から外す。
+#[test]
+fn a_later_link_without_identity_drops_the_earlier_identity_of_the_same_path() {
+    use crate::tests::mocks::GetItemStep::{Created, Fail};
+    use std::time::{Duration, SystemTime};
+    let at = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+
+    // モックの `create_link` は項目を足さないので、2 つ目も衝突させるために a.txt を既存に置く。
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
+    // 1 つ目: 衝突確認の既存・作成直後の控え。2 つ目: 衝突確認の既存（1 つ目のリンク）・控えの失敗。
+    fs.script_get_item(
+        PathBuf::from("C:\\dst\\a.txt"),
+        vec![
+            Created(at(1)),
+            Created(at(2)),
+            Created(at(2)),
+            Fail("network".into()),
+        ],
+    );
+    let items = sources(
+        &fs,
+        &[("C:\\src1\\a.txt", "a.txt"), ("C:\\src2\\a.txt", "a.txt")],
+    );
+
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::Symbolic { relative: false },
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos.last().cloned().flatten().expect("実績が載る");
+    assert_eq!(info.items.len(), 2, "前提: 2 つとも作れている");
+    assert!(
+        !info
+            .links
+            .identities
+            .contains_key(&PathBuf::from("C:\\dst\\a.txt")),
+        "後のリンクの控えが取れなければ、先のリンクの控えも残さない: {:?}",
+        info.links.identities
+    );
 }
 
 /// 作ったリンクは、Fresh でも Replace の成功でも、作成直後の控えを実績（`links.identities`）で
