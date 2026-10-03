@@ -1913,3 +1913,108 @@ fn probe_new_item_uac_denied() {
     });
     report_b("E4 dir newdir（UAC を拒否）", &r, &pr, n, &sb);
 }
+
+/// 異常名を直した改名の Undo（`RenameIntent::RestoreName`）は、改名の後で場所が管理者の権限を
+/// 要するようになると、昇格せずアクセス拒否で失敗する（#2377）。
+///
+/// 前向きも戻しも同じ親での `rename_without_shell`（`MoveFileExW`）なので、権限の条件は対称——
+/// 保護された場所では前向きの改名が先に拒まれて記録が積まれない。届くのは前向きの後で権限が
+/// 変わったときだけ。測るのはインフラ層の顛末（何度やっても `WriteAccessDenied` で、対象は直した
+/// 名前のまま残り、確認窓も出ない）まで。履歴の記録が元のスタックへ残ることは
+/// `undo_controller` の `non_batch_rename_failure_keeps_record_even_with_actual` が固定する。
+///
+/// 戻しは [`observe`] で包む。経路の判定が退行して戻しがシェルへ積まれると、昇格の確認窓が出て
+/// 実行が止まったままになるので、窓は閉じたうえで「出た」こと自体を失敗にする。
+/// 砂場は [`Sandbox`] と同じ DACL だが、**改名の後で**絞るので自前で作る。
+#[test]
+#[ignore = "実 FS の DACL を変えるライブ検証（#2377）"]
+fn probe_restore_abnormal_name_after_acl_change() {
+    use crate::domain::error::AppError;
+    use crate::domain::file_system::RenameIntent;
+
+    /// 絞った DACL を Drop で戻す（panic しても `TempDir` が消せるように）。
+    struct AclReset(PathBuf);
+    impl Drop for AclReset {
+        fn drop(&mut self) {
+            let _ = Command::new("icacls")
+                .arg(&self.0)
+                .args(["/reset", "/T", "/C", "/Q"])
+                .output();
+        }
+    }
+
+    let _com = ComScope::new();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("d");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(format!(r"\\?\{}\dot.", dir.display()), b"x").unwrap();
+
+    // 書ける間に異常名を直す（前向きの改名）。
+    let forward = crud::rename_batch(
+        &[(dir.join("dot."), "dot_x".into())],
+        RenameIntent::NewName,
+        owner(),
+        None,
+        None,
+    );
+    assert_eq!(forward.renamed, vec![0], "forward: {:?}", forward.error);
+
+    // その後で場所を管理者だけが書けるようにする。
+    let out = Command::new("icacls")
+        .arg(&dir)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-545:(OI)(CI)RX",
+        ])
+        .output()
+        .expect("icacls");
+    let _reset = AclReset(dir.clone());
+    assert!(out.status.success(), "icacls: {:?}", out);
+    assert!(
+        std::fs::write(dir.join("probe.txt"), b"x").is_err(),
+        "砂場に書けてしまう（昇格済みで実行している？）"
+    );
+
+    // Undo の戻しを 2 回（再試行でも進まないことを見る）。
+    let target = dir.join("dot_x");
+    let (results, windows) = observe("restore dot_x -> dot.（2 回）", move || {
+        (0..2)
+            .map(|_| {
+                crud::rename_batch(
+                    &[(target.clone(), "dot.".into())],
+                    RenameIntent::RestoreName,
+                    owner(),
+                    None,
+                    None,
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    let left: Vec<_> = std::fs::read_dir(format!(r"\\?\{}", dir.display()))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    println!(
+        "restore: {:?}",
+        results
+            .iter()
+            .map(|r| (&r.renamed, &r.error))
+            .collect::<Vec<_>>()
+    );
+    println!("windows: {:?}", windows);
+    println!("left: {:?}", left);
+
+    assert!(windows.is_empty(), "確認窓が出た（シェル経路へ積まれた？）");
+    for r in &results {
+        assert!(r.renamed.is_empty());
+        assert!(
+            matches!(r.error, Some(AppError::WriteAccessDenied(_))),
+            "{:?}",
+            r.error
+        );
+    }
+    assert_eq!(left, vec![std::ffi::OsString::from("dot_x")]);
+}
