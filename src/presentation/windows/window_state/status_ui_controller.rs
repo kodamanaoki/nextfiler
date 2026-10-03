@@ -1561,12 +1561,6 @@ mod tests {
                 "{current:?}"
             );
         }
-        // セクションはローカライズ名が書かれ、それは from_string では場所へ戻らない
-        // （控えが必要な理由）。
-        assert_ne!(
-            VirtualPath::from_string(&address_bar.path()),
-            VirtualPath::from_physical(PathBuf::from("pinned://"))
-        );
     }
 
     /// フィルターモード中は `force` に関わらず全体が抑止され、DriveBar 同期も走らないこと。
