@@ -811,7 +811,11 @@ impl FileSystem for MockFileSystem {
     }
 
     fn namespace_parsing_name(&self, path: &Path) -> Option<PathBuf> {
-        self.namespace_parsing_names.lock().unwrap().get(path).cloned()
+        self.namespace_parsing_names
+            .lock()
+            .unwrap()
+            .get(path)
+            .cloned()
     }
 
     fn exists(&self, path: &Path) -> bool {

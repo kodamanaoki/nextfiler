@@ -1119,7 +1119,9 @@ mod tests {
         let mut nav = make_navigator(recycle_bin_alias_fs(), "C:\\dir", vec![]);
 
         let req = nav
-            .prepare_set_path(VirtualPath::from_shell("shell:RecycleBinFolder".to_string()))
+            .prepare_set_path(VirtualPath::from_shell(
+                "shell:RecycleBinFolder".to_string(),
+            ))
             .expect("ごみ箱の別名は開ける");
         assert_eq!(
             req.path,
@@ -1149,7 +1151,9 @@ mod tests {
 
         let mut synced = make_navigator(recycle_bin_alias_fs(), "C:\\dir", vec![]);
         synced
-            .set_path(VirtualPath::from_shell("shell:RecycleBinFolder".to_string()))
+            .set_path(VirtualPath::from_shell(
+                "shell:RecycleBinFolder".to_string(),
+            ))
             .expect("同期版 set_path も開ける");
         assert_eq!(
             synced.get_current_path(),

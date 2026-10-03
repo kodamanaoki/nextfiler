@@ -1327,7 +1327,10 @@ mod live_shell_tests {
 
         // 実パスを返す場所（名前空間のルート・実フォルダー）は対象外。
         assert_eq!(shell_location_namespace_parsing_name("shell:Desktop"), None);
-        assert_eq!(shell_location_namespace_parsing_name("shell:Downloads"), None);
+        assert_eq!(
+            shell_location_namespace_parsing_name("shell:Downloads"),
+            None
+        );
         // 既に正規形の入力は COM を引かずにそのまま（`shell:` で始まらない）。
         assert_eq!(
             shell_location_namespace_parsing_name(RECYCLE_BIN_PARSING_NAME),
