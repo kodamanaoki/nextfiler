@@ -3844,7 +3844,9 @@ impl FileOperationController {
     /// カレントが **Shell 一覧**（`shell:Desktop` 等の [`VirtualPath::Shell`]、ごみ箱を除く）か
     /// （#2408）。行の解析名は実パスで、ペインの `ShellFileSystem` ではなくローカル FS で運ぶ。
     ///
-    /// ごみ箱と判定されない綴り（`shell:RecycleBinFolder` の直打ち）はここを真で通る。その行は
+    /// ごみ箱と判定されない綴り（`shell:RecycleBinFolder`。直打ちは遷移の合流点で GUID の解析名へ
+    /// 揃う（#2416）が、列挙に失敗したタブの再読込など正規化を通らない経路では別名が残る）は
+    /// ここを真で通る。その行は
     /// 内部表現なので、出所の解決（[`Self::shell_listing_sources`]）と `CF_HDROP` の組み立て
     /// （[`Self::drag_source_local_paths`]）が**行側で**断る。
     fn is_shell_listing(current: &VirtualPath) -> bool {
@@ -3881,8 +3883,8 @@ impl FileOperationController {
         let mut first_bad_name: Option<String> = None;
         for (path, name, _, _) in items {
             let vpath = VirtualPath::from_string(&path.to_string_lossy());
-            // ごみ箱の内部表現の行は、カレントがごみ箱と判定されない綴り（アドレス欄へ直打ちした
-            // `shell:RecycleBinFolder` は GUID の解析名へ正規化されず `is_recycle_bin` が偽）でも
+            // ごみ箱の内部表現の行は、カレントがごみ箱と判定されない綴り（正規化（#2416）を通らずに
+            // 残った `shell:RecycleBinFolder` は `is_recycle_bin` が偽）でも
             // ごみ箱の行として断る——この形の行を並べるのはごみ箱だけで、案内も同じにする。
             if vpath.is_recycle_bin_internal() {
                 return Err(SourceResolveFailure::RecycleBinItems);
@@ -5635,8 +5637,8 @@ impl FileOperationController {
             return None;
         }
         // ごみ箱の内部表現（`C:\$Recycle.Bin\{SID}\$R…`）の行が 1 件でもあれば載せない（#2408）。
-        // カレントの綴りでは判定しきれない——アドレス欄へ直打ちした `shell:RecycleBinFolder` は
-        // `is_recycle_bin` が偽で上の Shell 一覧の扱いを通る。載せると外部へ難読名のまま運ばれ、
+        // カレントの綴りでは判定しきれない——正規化（#2416）を通らずに残った
+        // `shell:RecycleBinFolder` は `is_recycle_bin` が偽で上の Shell 一覧の扱いを通る。載せると外部へ難読名のまま運ばれ、
         // 移動なら `$I` の記録を残したまま実体だけが消える。判定は転送の出所（`shell_listing_sources`）
         // と同じ行側の述語。
         if items
@@ -13931,8 +13933,9 @@ mod tests {
         }
     }
 
-    /// アドレス欄へ `shell:RecycleBinFolder` と打って開いたごみ箱は、カレントが GUID の解析名へ
-    /// 正規化されず `is_recycle_bin` が偽になる（実機で観測, #2408）。それでも行が内部表現なら
+    /// カレントが `shell:RecycleBinFolder` のまま残ったごみ箱は `is_recycle_bin` が偽になる
+    /// （#2408 で実機観測。アドレス欄の直打ちは #2416 で遷移の合流点が GUID の解析名へ揃えるが、
+    /// 列挙に失敗したタブの再読込など正規化を通らない経路は残る）。それでも行が内部表現なら
     /// ごみ箱の行として断る。行側の判定が無いと `NotFileSystemRows`（場所ではない、という案内）で
     /// 落ちる。
     #[test]
@@ -14035,8 +14038,8 @@ mod tests {
             FileOperationController::drag_source_virtual_entries(&bin, HWND::default()).is_none()
         );
 
-        // アドレス欄へ直打ちした `shell:RecycleBinFolder` はカレントがごみ箱と判定されない
-        // （PR#2413 レビュー）。行が内部表現なら、カレントの綴りによらず CF_HDROP に載せない。
+        // 別名のまま残った `shell:RecycleBinFolder` はカレントがごみ箱と判定されない
+        // （PR#2413 レビュー。直打ちは #2416 で正規化されるが、正規化を通らない経路が残る）。行が内部表現なら、カレントの綴りによらず CF_HDROP に載せない。
         let alias = shell_source_state(
             Arc::new(MockFileSystem::new(vec![])),
             VirtualPath::from_string("shell:RecycleBinFolder"),
