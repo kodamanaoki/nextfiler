@@ -367,13 +367,6 @@ impl SettingsPanel for OpenPanel {
 mod tests {
     use super::*;
 
-    fn init_i18n() {
-        static INIT_I18N: std::sync::Once = std::sync::Once::new();
-        INIT_I18N.call_once(|| {
-            let _ = crate::infrastructure::i18n::init(None);
-        });
-    }
-
     fn rule(patterns: Option<&str>, command: Option<&str>) -> LaunchRuleConfig {
         LaunchRuleConfig {
             patterns: patterns.map(str::to_string),
@@ -433,7 +426,7 @@ mod tests {
     /// 一覧の行はパターンと前置きを並べ、不完全な行も**消さずに**出す。
     #[test]
     fn the_list_shows_every_rule_including_incomplete_ones() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
 
         assert_eq!(
             list_label(&rule(Some("*.log;*.txt"), Some("tail.exe"))),

@@ -156,14 +156,10 @@ impl ErrorPresenter {
 mod tests {
     use super::*;
     use crate::presentation::dialogs::service::ProgressDialog;
-    use std::sync::{Arc, Mutex, Once};
-
-    static INIT: Once = Once::new();
+    use std::sync::{Arc, Mutex};
 
     fn setup() {
-        INIT.call_once(|| {
-            let _ = crate::infrastructure::i18n::init(None);
-        });
+        crate::tests::i18n::init_i18n();
     }
 
     /// モックが記録する `(title, message)`。

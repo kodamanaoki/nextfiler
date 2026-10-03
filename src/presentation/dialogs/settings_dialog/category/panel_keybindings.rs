@@ -579,13 +579,6 @@ mod tests {
     use crate::presentation::components::menu;
     use std::collections::BTreeMap;
 
-    fn init_i18n() {
-        static INIT_I18N: std::sync::Once = std::sync::Once::new();
-        INIT_I18N.call_once(|| {
-            let _ = crate::infrastructure::i18n::init(None);
-        });
-    }
-
     /// 内蔵コマンドは全部並び、エイリアスを持つユーザー定義コマンドも並ぶ。
     ///
     /// 落ちるのは、レジストリのコマンドが一覧から漏れる（＝ GUI から割り当てられないコマンドが
@@ -619,7 +612,7 @@ mod tests {
     /// 絞り込みはキーからも引ける（「このキーに今何が割り当たっているか」の手段）。
     #[test]
     fn the_filter_matches_names_and_keys() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let config = Config {
             keybindings: Some(BTreeMap::from([(
                 "F9".to_string(),
@@ -649,7 +642,7 @@ mod tests {
     /// 文脈別の節に書いた割当だけ「一覧だけ / ツリーだけ」を添える。
     #[test]
     fn only_scoped_bindings_carry_a_suffix() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let draft = KeymapDraft::from_config(&Config::default());
         let plain = draft
             .bindings_for(&Target::Builtin(menu::IDM_DIR_NEW))

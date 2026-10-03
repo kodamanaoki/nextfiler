@@ -867,10 +867,7 @@ mod tests {
     /// 「使えるのに説明に無い」状態になる。行数と綴りの両方を見る。
     #[test]
     fn the_legend_lists_every_macro() {
-        static INIT_I18N: std::sync::Once = std::sync::Once::new();
-        INIT_I18N.call_once(|| {
-            let _ = crate::infrastructure::i18n::init(None);
-        });
+        crate::tests::i18n::init_i18n();
 
         // 左列・右列を宣言順に連結すると、マクロ全部 + 環境変数の行がこの順に並ぶ。
         let (left, right) = legend_columns();
@@ -920,10 +917,7 @@ mod tests {
     /// 書けるのにダイアログで選べない」ものができる。
     #[test]
     fn every_scope_gets_a_checkbox() {
-        static INIT_I18N: std::sync::Once = std::sync::Once::new();
-        INIT_I18N.call_once(|| {
-            let _ = crate::infrastructure::i18n::init(None);
-        });
+        crate::tests::i18n::init_i18n();
 
         let layout = field_layout();
         for (index, scope) in ContextMenuScope::ALL.iter().enumerate() {

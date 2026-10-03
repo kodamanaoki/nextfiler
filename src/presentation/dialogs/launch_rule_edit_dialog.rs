@@ -534,17 +534,10 @@ impl LaunchRuleEditDialog {
 mod tests {
     use super::*;
 
-    fn init_i18n() {
-        static INIT_I18N: std::sync::Once = std::sync::Once::new();
-        INIT_I18N.call_once(|| {
-            let _ = crate::infrastructure::i18n::init(None);
-        });
-    }
-
     /// ヒントの論理行数は [`HINT_LINES`] と一致し、文言はすべて i18n から出る。
     #[test]
     fn the_hint_is_built_from_every_key_it_declares() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
 
         let hint = hint_text();
         assert_eq!(

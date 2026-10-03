@@ -953,10 +953,7 @@ impl OverwriteConfirmDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Once;
     use std::time::{Duration, SystemTime};
-
-    static INIT: Once = Once::new();
 
     /// 文言そのものを見るテスト用に Fluent を立ち上げる。
     ///
@@ -964,9 +961,7 @@ mod tests {
     /// 「どの名前が載ったか」を検査できない（ID 同士の比較になって常に通ってしまう）。
     /// ロケールは実行環境まかせだが、検査するのは差し込んだ**名前**なので ja / en を問わない。
     fn setup() {
-        INIT.call_once(|| {
-            let _ = crate::infrastructure::i18n::init(None);
-        });
+        crate::tests::i18n::init_i18n();
     }
 
     fn side(size: Option<u64>, secs_from_epoch: Option<u64>) -> ConflictSide {

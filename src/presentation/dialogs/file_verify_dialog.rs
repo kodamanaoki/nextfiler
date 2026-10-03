@@ -855,16 +855,6 @@ mod tests {
     use super::*;
     use crate::application::file_hash::{HashOutcome, HashOutput, HashTarget, hash_stream};
     use std::path::PathBuf;
-    use std::sync::Once;
-
-    /// `fl!` は未初期化だとキー文字列をそのまま返すため、文言を比べるテストは
-    /// 初期化してから走らせる（#1186 で踏んだ罠——ID 同士の比較は常に一致して緑になる）。
-    fn init_i18n() {
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| {
-            let _ = crate::infrastructure::i18n::init(None);
-        });
-    }
 
     fn target(name: &str) -> HashTarget {
         HashTarget {
@@ -948,7 +938,7 @@ mod tests {
     /// 失敗が伝わらない。**
     #[test]
     fn unreadable_files_stay_in_the_list_with_the_reason() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![
             hashed("ok.bin", b"abc"),
             failed("locked.bin", "アクセスが拒否されました"),
@@ -967,7 +957,7 @@ mod tests {
     /// 一致したファイル名を返す。複数ファイルから「どれがその値か」を突き止める用途。
     #[test]
     fn verdict_names_the_file_that_matches() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![hashed("a.bin", b"abc"), hashed("b.bin", b"xyz")];
         let expected = sha256_of(&entries[1]);
 
@@ -986,7 +976,7 @@ mod tests {
     /// 大文字で貼られても、ファイル名付きの `sha256sum` 形式でも一致と判定する。
     #[test]
     fn verdict_accepts_published_formats() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![hashed("a.bin", b"abc")];
         let hex = sha256_of(&entries[0]);
         let matched = verdict_text(&hex, &entries);
@@ -1008,7 +998,7 @@ mod tests {
     /// 桁が足りない貼り付けに対して出すのは誤情報。
     #[test]
     fn unparsable_input_is_not_reported_as_mismatch() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![hashed("a.bin", b"abc")];
         let hex = sha256_of(&entries[0]);
 
@@ -1024,7 +1014,7 @@ mod tests {
     /// 未入力では何も言わない（開いた直後に「不一致」と出さない）。
     #[test]
     fn empty_expected_shows_no_verdict() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![hashed("a.bin", b"abc")];
         assert_eq!(verdict_text("", &entries), "");
         assert_eq!(verdict_text("   \r\n", &entries), "");
@@ -1034,7 +1024,7 @@ mod tests {
     /// 「他は不一致」に見える）。
     #[test]
     fn verdict_reports_count_when_several_files_match() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![hashed("a.bin", b"abc"), hashed("copy.bin", b"abc")];
         let verdict = verdict_text(&sha256_of(&entries[0]), &entries);
         assert_eq!(
@@ -1051,7 +1041,7 @@ mod tests {
     /// ただし**「不一致」とも言わない**——下の 3 本がその区別を押さえる。
     #[test]
     fn failed_entries_never_count_as_a_match() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![failed("locked.bin", "アクセスが拒否されました")];
         let verdict = verdict_text(&"a".repeat(64), &entries);
         assert_ne!(
@@ -1071,7 +1061,7 @@ mod tests {
     /// 可能性が残る。断定は改ざんを疑わせる誤情報になる。
     #[test]
     fn mismatch_is_not_asserted_while_some_targets_are_unverified() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![
             hashed("a.bin", b"abc"),
             failed("locked.bin", "アクセスが拒否されました"),
@@ -1097,7 +1087,7 @@ mod tests {
     /// 1 件も突き合わせられなかったときは、照合そのものが成立していないと言う。
     #[test]
     fn all_unreadable_reports_that_nothing_could_be_verified() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![
             failed("a.bin", "アクセスが拒否されました"),
             failed("b.bin", "ネットワークに接続できません"),
@@ -1112,7 +1102,7 @@ mod tests {
     /// （過剰な曖昧化の回帰止め）。
     #[test]
     fn mismatch_is_asserted_when_every_target_was_verified() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![hashed("a.bin", b"abc"), hashed("b.bin", b"xyz")];
         assert_eq!(
             verdict_text(&"0".repeat(64), &entries),
@@ -1123,7 +1113,7 @@ mod tests {
     /// 未検証が混ざっていても、一致が見つかったなら断定してよい（一致は結論的）。
     #[test]
     fn a_match_is_reported_even_when_other_targets_are_unverified() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let ok = hashed("a.bin", b"abc");
         let expected = sha256_of(&ok);
         let entries = vec![ok, failed("locked.bin", "アクセスが拒否されました")];
@@ -1140,7 +1130,7 @@ mod tests {
     /// サマリは成功件数を数え、失敗があるときだけ件数を添える。
     #[test]
     fn summary_mentions_failures_only_when_there_are_any() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let ok_only = summary_text(&[hashed("a.bin", b"abc")], true);
         let with_failure = summary_text(&[hashed("a.bin", b"abc"), failed("b.bin", "boom")], true);
 
@@ -1151,7 +1141,7 @@ mod tests {
     /// 「すべてコピー」は一覧と同じ行を、タブ区切りで出す。
     #[test]
     fn copy_all_matches_the_visible_rows() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![hashed("a.bin", b"abc")];
         let text = copy_all_text(&entries);
         let lines: Vec<&str> = text.split("\r\n").collect();
@@ -1167,7 +1157,7 @@ mod tests {
     /// （`compare_expected` の `NotComputed` が `Match` に化けていないこと）。
     #[test]
     fn expected_for_uncomputed_algorithm_is_not_a_match() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let mut r: &[u8] = b"abc";
         let outcome = hash_stream(&mut r, &[HashAlgorithm::Sha256], None, None, &|_| {}).unwrap();
         let entries = vec![FileHashEntry {
@@ -1219,7 +1209,7 @@ mod tests {
     /// 置くと、この画面の主用途である「ハッシュ値を 1 つコピーする」が崩れる。
     #[test]
     fn signature_rows_follow_the_hash_rows() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let ts = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         let entries = vec![signed_with(
             "setup.exe",
@@ -1252,7 +1242,7 @@ mod tests {
     /// #643 が苦労した「64 桁を切らずに収める」列幅を壊す。
     #[test]
     fn each_certificate_gets_its_own_row() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![signed_with(
             "setup.exe",
             SignatureTrust::Trusted,
@@ -1270,7 +1260,7 @@ mod tests {
     /// 署名を持ちようがない形式は署名の行を出さない。
     #[test]
     fn a_format_that_cannot_be_signed_shows_no_signature_rows() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![signed("photo.jpg", SignatureTrust::NotApplicable)];
         assert_eq!(verify_rows(&entries).len(), 3, "ハッシュ 3 行だけ");
     }
@@ -1279,7 +1269,7 @@ mod tests {
     /// 実行形式が未署名だという本当に見るべき事実がその中に埋もれる。
     #[test]
     fn unsigned_is_reported_only_for_formats_that_are_normally_signed() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let exe = vec![signed("setup.exe", SignatureTrust::NoSignature)];
         let data = vec![signed("notes.txt", SignatureTrust::NoSignature)];
 
@@ -1295,7 +1285,7 @@ mod tests {
     /// 言うかどうか」だけで、検出そのものを左右してはならない。
     #[test]
     fn a_real_signature_is_shown_whatever_the_extension_is() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![signed_with(
             "payload.dat",
             SignatureTrust::BadDigest,
@@ -1312,7 +1302,7 @@ mod tests {
     /// 用途では埋め込み署名と同じには扱えない。
     #[test]
     fn a_catalog_signature_is_labelled_as_such() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let mut entry = signed_with(
             "driver.sys",
             SignatureTrust::Trusted,
@@ -1348,7 +1338,7 @@ mod tests {
     /// 混同すると見ていないものを「無い」と断定することになる。
     #[test]
     fn an_unchecked_signature_produces_no_rows() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![hashed("setup.exe", b"abc")];
         assert_eq!(verify_rows(&entries).len(), 3);
     }
@@ -1356,7 +1346,7 @@ mod tests {
     /// 検証できなかったことも伏せない（理由を値の欄に出す）。
     #[test]
     fn a_verification_error_is_shown_with_its_reason() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let mut entry = hashed("setup.exe", b"abc");
         entry.signature = Some(Err("ハンドルが無効です".to_string()));
         let rows = verify_rows(&[entry]);
@@ -1369,7 +1359,7 @@ mod tests {
     /// 判定ごとに違う文言になる（「失効している」と「失効か分からない」が同じ文になっていない）。
     #[test]
     fn every_verdict_has_its_own_wording() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let verdicts = [
             SignatureTrust::Trusted,
             SignatureTrust::NoSignature,
@@ -1395,7 +1385,7 @@ mod tests {
     /// 判定できなかったときは HRESULT を添える（潰すと理由を追えない）。
     #[test]
     fn an_unknown_verdict_carries_the_status_code() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let text = trust_text(SignatureTrust::Other(0x8007_0005_u32 as i32));
         assert!(text.contains("0x80070005"), "実際: {text}");
     }
@@ -1403,7 +1393,7 @@ mod tests {
     /// サマリの内訳は**一覧に出る行と同じ基準**で数える（食い違うとどちらが正か決められない）。
     #[test]
     fn the_summary_counts_match_what_the_list_shows() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![
             signed("a.exe", SignatureTrust::Trusted),
             signed("b.exe", SignatureTrust::Revoked),
@@ -1440,7 +1430,7 @@ mod tests {
     /// 判定が付かなかったものも「要確認」に数える（黙って「有効」側へ寄せない）。
     #[test]
     fn undecidable_verdicts_count_as_needing_review() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let mut error_entry = hashed("a.exe", b"abc");
         error_entry.signature = Some(Err("boom".to_string()));
         let entries = vec![error_entry, signed("b.exe", SignatureTrust::Other(-1))];
@@ -1459,7 +1449,7 @@ mod tests {
     /// 「署名が無い」と読まれる。
     #[test]
     fn the_summary_says_when_signatures_were_not_checked() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![hashed("setup.exe", b"abc")];
         let skipped = summary_text(&entries, false);
         let checked = summary_text(&entries, true);
@@ -1475,7 +1465,7 @@ mod tests {
     /// （「署名 0 個」と書いても伝わる情報が無い）。
     #[test]
     fn the_summary_stays_quiet_when_nothing_could_be_signed() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![signed("photo.jpg", SignatureTrust::NotApplicable)];
         assert_eq!(
             summary_text(&entries, true),
@@ -1486,7 +1476,7 @@ mod tests {
     /// 「すべてコピー」には署名の行も入る（一覧と同じ内容がクリップボードへ行く）。
     #[test]
     fn copy_all_includes_the_signature_rows() {
-        init_i18n();
+        crate::tests::i18n::init_i18n();
         let entries = vec![signed_with(
             "setup.exe",
             SignatureTrust::Trusted,
