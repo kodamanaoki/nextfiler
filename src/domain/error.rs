@@ -940,7 +940,12 @@ impl AppError {
                 match (replaced.is_empty(), held.is_empty()) {
                     (false, true) => "error-link-undo-replaced",
                     (true, false) => "error-link-undo-held",
-                    _ => "error-link-undo-replaced-and-held",
+                    (false, false) => "error-link-undo-replaced-and-held",
+                    // 作り手（`UndoLinksJob`）は両方空では作らない（作ると文言の引数が欠ける）。
+                    (true, true) => {
+                        debug_assert!(false, "LinkUndoIncomplete は replaced か held を持つ");
+                        "error-link-undo-replaced-and-held"
+                    }
                 }
             }
             AppError::SmbConnectionError { .. } => "error-smb-connection",

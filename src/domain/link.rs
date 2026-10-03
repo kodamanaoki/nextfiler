@@ -14,6 +14,11 @@ use crate::domain::file_system::{FileItem, FileType};
 /// 照合の日時は作成日時（無ければ更新日時）。ローカルの `get_item` は `FindFirstFileW` で
 /// リンク自身の属性と日時を返す（辿らない）。ハードリンクは実体と日時を共有するが、他の
 /// プロセスが新しく作った項目なら作成日時が違う。
+///
+/// 割り切り: ハードリンクは実体の作成日時を共有するので、作った後に実体の作成日時を書き換える
+/// と（タイムスタンプの一括変更・日時を保つツール）、同じリンクでも一致しなくなる。Undo は
+/// 「入れ替わった」と判定して消さない側へ倒れる（他人の項目を消すより安全）。ファイル ID を
+/// 控えに加えれば区別できる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkIdentity {
     file_type: FileType,

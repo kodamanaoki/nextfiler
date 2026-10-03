@@ -146,24 +146,56 @@ fn absent_is_settled_without_delete() {
     assert_eq!(r.info.links.settled, vec![path("a.txt")]);
 }
 
-/// 控えが無い項目は照合せず（`get_item` を呼ばず）従来どおり削除する。控えの取れなかった
-/// 通常作成のリンクを Undo できなくする退行で落ちる。
+/// 控えが無い項目は照合せず従来どおり削除する——今の項目が何であっても、照会が失敗しても。
+/// 控えの取れなかった通常作成のリンクを Undo できなくする退行で落ちる。
 #[test]
 fn no_identity_is_deleted_as_before() {
+    for step in [Created(at(9)), Fail("network".into())] {
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        fs.script_get_item(path("a.txt"), vec![step]);
+        let r = run(&fs, vec![(path("a.txt"), None)]);
+        assert_eq!(r.result, Ok(()));
+        assert_eq!(r.deleted_calls, vec![vec![path("a.txt")]]);
+        assert_eq!(r.info.links.settled, vec![path("a.txt")]);
+    }
+}
+
+/// 控えが無くても、確かに無いなら削除を呼ばずに片付いた扱いにする（セルフレビュー M1）。
+/// 投入前の存在確認を外したので、無いものを削除へ渡すと失敗で終わって片付かず、記録が
+/// undo の先頭で失敗し続ける（#561 の詰まり）退行で落ちる。
+#[test]
+fn absent_without_identity_is_settled_without_delete() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    // 呼ばれれば消費される仕込み。残っていれば照会していない。
-    fs.script_get_item(path("a.txt"), vec![Fail("must not be called".into())]);
+    fs.script_get_item(path("a.txt"), vec![NotFound]);
     let r = run(&fs, vec![(path("a.txt"), None)]);
     assert_eq!(r.result, Ok(()));
-    assert_eq!(r.deleted_calls, vec![vec![path("a.txt")]]);
+    assert!(r.deleted_calls.is_empty(), "{:?}", r.deleted_calls);
     assert_eq!(r.info.links.settled, vec![path("a.txt")]);
-    let remaining = fs
-        .get_item_script
-        .lock()
-        .unwrap()
-        .get(&path("a.txt"))
-        .map_or(0, |q| q.len());
-    assert_eq!(remaining, 1, "控えの無い項目は照会しない");
+}
+
+/// 削除そのものが失敗したら、その失敗を返し、消えなかった項目は settled に入れない（記録に残し
+/// 次の Undo で再び照合する）。保留した項目も settled に入らない。失敗した削除を片付いた扱いに
+/// する・削除の失敗を入れ替わり／保留の文言で覆い隠す退行で落ちる。
+#[test]
+fn a_failed_delete_is_reported_and_not_settled() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
+    fs.set_error(path("a.txt"), "in use".to_string());
+    fs.script_get_item(path("a.txt"), vec![Created(at(2))]);
+    fs.script_get_item(path("b.txt"), vec![Fail("network".into())]);
+    let r = run(
+        &fs,
+        vec![
+            (path("a.txt"), Some(identity(2))),
+            (path("b.txt"), Some(identity(2))),
+        ],
+    );
+    let message = r.result.expect_err("Err で終わること");
+    assert!(message.contains("in use"), "{message}");
+    assert!(
+        r.info.links.settled.is_empty(),
+        "{:?}",
+        r.info.links.settled
+    );
 }
 
 /// 一致 1 件と判定不能 1 件の混在: 一致分だけを送り、settled は一致分のみ、エラーは held。

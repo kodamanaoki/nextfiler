@@ -1729,7 +1729,12 @@ impl FileJob for DeleteJob {
 /// 消す前に、控え（[`LinkIdentity`]）がある項目は今の項目と照合する（ジョブ側で行うので UI を
 /// 塞がない）。同じ項目なら送る。別の項目に入れ替わっていた・確かに無いものは消さずに片付いた
 /// 扱い（`links.settled`）。照会が失敗したものは消さず、`settled` にも入れない（接続が戻って
-/// から再度 Undo で消せる）。控えが無い項目は照合せずに送る（従来どおり）。
+/// から再度 Undo で消せる）。控えが無い項目は照合せずに送る（従来どおり）が、確かに無ければ
+/// 片付いた扱いにする。
+///
+/// 削除そのものが失敗したら、その失敗を返す（入れ替わり・保留の通知より優先する）。保留した
+/// 項目は記録に残るので次の Undo で再び照合され、入れ替わっていた項目は片付いた扱いで redo 側へ
+/// 移る——どちらも状態は失わず、失うのは今回の文言だけ。
 pub struct UndoLinksJob {
     pub items: Vec<(PathBuf, Option<LinkIdentity>)>,
     pub fs: Arc<dyn FileSystem>,
@@ -1758,17 +1763,20 @@ impl FileJob for UndoLinksJob {
                 cancelled = true;
                 break;
             }
-            let Some(identity) = identity else {
-                to_delete.push(link.clone());
-                continue;
-            };
-            match self.fs.get_item(link) {
-                Ok(now) if identity.matches(&now) => to_delete.push(link.clone()),
-                Ok(_) => replaced.push(link.clone()),
-                Err(e) if matches!(e.root_cause(), AppError::PathNotFound(_)) => {
+            // 控えの無い項目も照会する。不在の判定に同一性は要らず、確かに無いものを削除へ
+            // 渡すと失敗で終わって片付かない——投入前の存在確認を外した（`target_paths`）ので、
+            // ここで拾わないと記録が undo の先頭で失敗し続け、古い操作へ届かなくなる（#561）。
+            match (identity, self.fs.get_item(link)) {
+                (_, Err(e)) if matches!(e.root_cause(), AppError::PathNotFound(_)) => {
                     absent.push(link.clone());
                 }
-                Err(e) => {
+                // 控えが無ければ照合できないので従来どおり送る（照会の失敗も削除に判定を任せる）。
+                (None, _) => to_delete.push(link.clone()),
+                (Some(identity), Ok(now)) if identity.matches(&now) => {
+                    to_delete.push(link.clone());
+                }
+                (Some(_), Ok(_)) => replaced.push(link.clone()),
+                (Some(_), Err(e)) => {
                     log::warn!(
                         "リンクの Undo: 照会に失敗したので消さずに残す: {}: {e}",
                         link.display()
