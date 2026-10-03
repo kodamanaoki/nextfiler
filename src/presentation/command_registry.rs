@@ -195,19 +195,23 @@ pub struct CommandContext {
     /// 書き込み（#1477）が入って `ArchiveFileSystem::as_writable()` が `Some` を返すように
     /// なれば、ここも実行時ガードも自動的に開く。
     pub target_writable: bool,
-    /// アクティブペインのカレントが**横断集約一覧**（`pinned://`、将来の `tag://`）か（#1644）。
+    /// アクティブペインの一覧の行が、カレントの FS ではなく**行ごとに実 FS を引く**一覧か。
+    /// 横断集約一覧（`pinned://` / `tag://{id}`, #1644）と、Shell 一覧（`shell:Desktop` 等、
+    /// ごみ箱を除く, #2408。行の実パスをローカル FS で運ぶ）の 2 つ。
     ///
-    /// 横断集約一覧の項目は別の場所の実体を指しており、その FS はカレントの FS（読み取り専用の
-    /// セクション疑似 FS）ではない。つまり [`target_writable`](Self::target_writable) が偽でも
+    /// どちらも項目の FS はカレントの FS（読み取り専用のセクション疑似 FS／`ShellFileSystem`）
+    /// ではない。つまり [`target_writable`](Self::target_writable) が偽でも
     /// **対象そのものは書き換えられる**——ツリーにフォーカスがあるときと同じ形の食い違いで、
-    /// 同じ扱い（真のまま通し、実行側の最後の砦に任せる）にする。
+    /// 同じ扱い（真のまま通し、実行側の最後の砦に任せる）にする。開くのは移動と削除だけ
+    /// （[`needs_movable_target`] / [`needs_deletable_target`]）で、リネーム等は実行側に
+    /// per-item の経路が無いので据え置く。
     ///
     /// **検索結果は含めない**。あちらの対象 FS はペインの `SearchFileSystem` そのもの
     /// （基底 FS へ委譲する）なので、`target_writable` が既に正しく答えている。
     ///
-    /// 判定はカレントパスの形だけを見る（`is_cross_fs_listing`）ので、選択が動くたびに通る
-    /// ホットパス（#1266）へ入れても FS には触らない。
-    pub cross_fs_listing: bool,
+    /// 判定はカレントパスの形だけを見る（`FileOperationController::rows_resolve_own_fs`）ので、
+    /// 選択が動くたびに通るホットパス（#1266）へ入れても FS には触らない。
+    pub rows_resolve_own_fs: bool,
     /// 親フォルダーがある（ルートでは false）。
     pub has_parent: bool,
     /// Windows クリップボードに貼り付け可能なファイル（`CF_HDROP`）が載っている（#873）。
@@ -383,7 +387,7 @@ fn needs_writable_target(ctx: &CommandContext) -> bool {
 /// 作るだけになる。削除は #1757 で per-item の器が入ったので
 /// [`needs_deletable_target`] 側も同じ扱いにしてある。
 fn needs_movable_target(ctx: &CommandContext) -> bool {
-    ctx.has_target && (ctx.target_writable || ctx.cross_fs_listing)
+    ctx.has_target && (ctx.target_writable || ctx.rows_resolve_own_fs)
 }
 /// 操作対象があり、それを**消せる**ときだけ有効（削除 / 完全削除, #1328 / #1600 / #1757）。
 ///
@@ -407,7 +411,7 @@ fn needs_movable_target(ctx: &CommandContext) -> bool {
 fn needs_deletable_target(ctx: &CommandContext) -> bool {
     needs_writable_target(ctx)
         || needs_recycle_bin_target(ctx)
-        || (ctx.has_target && ctx.cross_fs_listing)
+        || (ctx.has_target && ctx.rows_resolve_own_fs)
 }
 /// カレントが書き込み可能で実体のある宛先を持ち、**一覧の**操作対象があるときだけ有効
 /// （選択項目をまとめて新しいフォルダーへ, #1412 / #2256）。
@@ -4549,7 +4553,7 @@ mod tests {
             target_writable: true,
             // 横断集約一覧（#1644）は「揃った状態」ではない——普通のフォルダーを開いている
             // 前提で、移動は `target_writable` だけで有効になる。分岐は専用テストで崩す。
-            cross_fs_listing: false,
+            rows_resolve_own_fs: false,
             has_parent: true,
             clipboard_has_files: true,
             has_real_dest: true,
@@ -4896,7 +4900,7 @@ mod tests {
         let pinned = CommandContext {
             writable: false,
             target_writable: false,
-            cross_fs_listing: true,
+            rows_resolve_own_fs: true,
             in_recycle_bin: false,
             ..full()
         };

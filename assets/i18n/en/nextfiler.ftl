@@ -405,6 +405,9 @@ error-root-not-transferable = Drives and cloud service roots cannot be copied or
 error-root-not-deletable = Drives and cloud service roots cannot be deleted
 error-source-fs-unavailable = Could not open the source location. Check the connection or sign-in state
 error-source-rows-unresolvable = Could not open the location of "{$name}" ({$count} unresolvable item(s)). Check the connection or sign-in state
+# When a selection in a Shell listing (shell:Desktop etc.) or the Recycle Bin cannot be a transfer source (#2408)
+error-source-recycle-bin-items = Recycle Bin items cannot be used for this operation. Restore them first
+error-source-rows-not-filesystem = "{$name}" is not a file system location and cannot be used ({$count} item(s))
 # Copy As / Move As (#1473) take exactly one item. Wildcard renaming of several items is a later stage.
 error-transfer-as-single-only = Copy As / Move As work on exactly one selected item
 error-filtered-transfer-no-match = No selected item matches the saved filter

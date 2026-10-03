@@ -496,6 +496,14 @@ pub(super) enum SourceResolveFailure {
     /// 横断集約一覧（`pinned://` / `tag://{id}`）の行で FS を解決できない（#1644）。
     /// `count` は解決できなかった行数、`first_name` はその先頭の表示名。
     CrossListingRows { count: usize, first_name: String },
+    /// ごみ箱の文脈（ごみ箱そのもの・ごみ箱を基点にした検索）の選択（#2408）。行の
+    /// `C:\$Recycle.Bin\{SID}\$R…` は削除済み項目の内部表現で、ローカル FS で引き直しても
+    /// 元の名前では見つからず、複製や移動の出所にしてよい実体でもない。
+    RecycleBinItems,
+    /// Shell 一覧（`shell:Desktop` 等）の行のうち、解析名が実ファイルシステムのパスでない行
+    /// （`::{GUID}` のコントロールパネル項目など, #2408）。`count` はその行数、`first_name` は
+    /// 先頭の表示名。
+    NotFileSystemRows { count: usize, first_name: String },
 }
 
 impl SourceResolveFailure {
@@ -507,6 +515,15 @@ impl SourceResolveFailure {
                 let count = *count;
                 crate::fl!(
                     "error-source-rows-unresolvable",
+                    name = first_name.clone(),
+                    count = count
+                )
+            }
+            Self::RecycleBinItems => crate::fl!("error-source-recycle-bin-items"),
+            Self::NotFileSystemRows { count, first_name } => {
+                let count = *count;
+                crate::fl!(
+                    "error-source-rows-not-filesystem",
                     name = first_name.clone(),
                     count = count
                 )
@@ -754,6 +771,11 @@ impl FileOperationController {
     /// 宛先になる（ツリー側は疑似ルートを除外していたが、一覧側にその除外が無かった）。
     /// `None` を受けた `submit_transfer` はその move を非可逆として記録する——外部ドロップで
     /// 複数の親が混ざるとき（`common_parent` が `None`）とまったく同じ扱い。
+    ///
+    /// **Shell 一覧（`shell:Desktop` 等, ごみ箱を除く）では行の物理的な親**（#2408）。カレントの
+    /// 解析名（`::{GUID}`）は戻し先にならないので、選択全体の親が全件で一致するときだけ返す。
+    /// 親は条件付き・除外してのコピー / 移動で落とす前の選択から求めるので、落とした行だけが
+    /// 別の親にあると `None`（戻せない側）へ倒れる——誤った場所へ戻す側には外れない。
     pub(super) fn selection_src_parent(state: &WindowState) -> Option<PathBuf> {
         Self::selection_src_parent_for(state, state.ui.layout_state.last_focused_pane)
     }
@@ -787,6 +809,18 @@ impl FileOperationController {
             && crate::application::navigator::is_synthetic_listing(&current_path)
         {
             return None;
+        }
+        // Shell 一覧（`shell:Desktop` 等, ごみ箱を除く）の行は実パスで、戻し先は**行の親**
+        // （#2408）。カレントの解析名（`::{GUID}`）は戻し転送の宛先にならない。`shell:Desktop`
+        // はユーザーとパブリックのデスクトップが混在するので、親が全件で一致するときだけ
+        // 返し、割れていれば 1 つに定まらない（`None`＝非可逆の記録）。
+        if focused == FocusedPane::ListView && Self::is_shell_listing(&current_path) {
+            let entries = Self::pane_selection_entries(state);
+            let mut parents = entries.iter().map(|(p, _, _, _)| p.parent());
+            let first = parents.next().flatten()?;
+            return parents
+                .all(|parent| parent == Some(first))
+                .then(|| first.to_path_buf());
         }
         let tree_selected = TreeController::get_tree_selected_vpath(state);
         Some(
@@ -3599,6 +3633,20 @@ impl FileOperationController {
                 // 素のコピー / 移動へ倒す。
                 placement = TransferPlacement::Flat;
                 Self::cross_fs_listing_sources(state, &items)?
+            } else if current.is_recycle_bin() {
+                // ごみ箱（基点にした検索を含む）の行は `C:\$Recycle.Bin\{SID}\$R…`＝削除済み項目の
+                // 内部表現で、ペインの FS（`ShellFileSystem`）は読めず、ローカル FS で引き直しても
+                // 元の名前では見つからない。複製・移動の出所にできないので、空の宛先フォルダーを
+                // 残す前に入口で断る（#2408。戻すのは「元に戻す」の仕事）。
+                return Err(SourceResolveFailure::RecycleBinItems);
+            } else if Self::is_shell_listing(&current) {
+                // Shell 一覧（`shell:Desktop` 等）の行の `FileItem.path` は
+                // `SIGDN_DESKTOPABSOLUTEPARSING`＝実ファイルシステムのパス（#1564）なのに、
+                // ペインの FS は読み書きの能力を持たない `ShellFileSystem`。そのまま出所にすると
+                // `open_read` が無く「Read operation is not supported」で失敗し、宛先に空の
+                // フォルダーだけが残る（#2408）。行ごとに実パスへ引き直し、ローカル FS を出所にする。
+                list_scope = true;
+                Self::shell_listing_sources(state, &items)?
             } else {
                 list_scope = true;
                 let fs = state.ui.pane_manager.panes[active_index].get_current_fs();
@@ -3787,6 +3835,80 @@ impl FileOperationController {
         if let Some(first_name) = first_unresolved_name {
             return Err(SourceResolveFailure::CrossListingRows {
                 count: unresolved_count,
+                first_name,
+            });
+        }
+        Ok(sources)
+    }
+
+    /// カレントが **Shell 一覧**（`shell:Desktop` 等の [`VirtualPath::Shell`]、ごみ箱を除く）か
+    /// （#2408）。行の解析名は実パスで、ペインの `ShellFileSystem` ではなくローカル FS で運ぶ。
+    ///
+    /// ごみ箱と判定されない綴り（`shell:RecycleBinFolder` の直打ち）はここを真で通る。その行は
+    /// 内部表現なので、出所の解決（[`Self::shell_listing_sources`]）と `CF_HDROP` の組み立て
+    /// （[`Self::drag_source_local_paths`]）が**行側で**断る。
+    fn is_shell_listing(current: &VirtualPath) -> bool {
+        current.is_shell() && !current.is_recycle_bin()
+    }
+
+    /// 一覧の行が、カレントの FS ではなく**行ごとに実 FS を引く**一覧か（#1644 / #2408）。
+    /// 横断集約一覧（`pinned://` / `tag://{id}`）と Shell 一覧の 2 つ。
+    ///
+    /// コマンドの有効判定（`CommandContext::rows_resolve_own_fs`）の材料。転送の出所解決
+    /// （[`Self::selection_sources_inner`]）が per-item に解く一覧と**同じ集合**を答える——ずれると、
+    /// 移動・削除が「実行すれば成立するのにメニューでは淡色」（またはその逆）になる。
+    pub(crate) fn rows_resolve_own_fs(current: &VirtualPath) -> bool {
+        crate::application::navigator::is_cross_fs_listing(current)
+            || Self::is_shell_listing(current)
+    }
+
+    /// Shell 一覧（`shell:Desktop` 等）の選択を、実パスの行ごとにローカル FS の出所へ写す（#2408）。
+    ///
+    /// 行の解析名が実ファイルシステムの絶対パス（ごみ箱の内部表現を除く）なら出所はローカル FS。
+    /// そうでない行（`::{GUID}` のコントロールパネル項目等）は**全行を回して**数え、1 件でも
+    /// あれば `Err`（行数と先頭の名前）——解決できた分だけ運ぶと、選んだうちの一部が黙って
+    /// 転送される（[`Self::cross_fs_listing_sources`] と同じ規則）。
+    ///
+    /// `TransferSource::path` には**行の `PathBuf` をそのまま**入れる。判定には
+    /// `to_string_lossy` を通すが、未対サロゲートを含む名前（#1789）を U+FFFD へ置換した
+    /// 別パスを運んではならない。
+    fn shell_listing_sources(
+        state: &WindowState,
+        items: &[SelectionEntry],
+    ) -> Result<Vec<TransferSource>, SourceResolveFailure> {
+        let mut sources = Vec::with_capacity(items.len());
+        let mut bad_count = 0usize;
+        let mut first_bad_name: Option<String> = None;
+        for (path, name, _, _) in items {
+            let vpath = VirtualPath::from_string(&path.to_string_lossy());
+            // ごみ箱の内部表現の行は、カレントがごみ箱と判定されない綴り（アドレス欄へ直打ちした
+            // `shell:RecycleBinFolder` は GUID の解析名へ正規化されず `is_recycle_bin` が偽）でも
+            // ごみ箱の行として断る——この形の行を並べるのはごみ箱だけで、案内も同じにする。
+            if vpath.is_recycle_bin_internal() {
+                return Err(SourceResolveFailure::RecycleBinItems);
+            }
+            let is_fs_path = matches!(&vpath, VirtualPath::Physical(p) if p.is_absolute());
+            if !is_fs_path {
+                bad_count += 1;
+                if first_bad_name.is_none() {
+                    first_bad_name = Some(name.clone());
+                }
+                continue;
+            }
+            sources.push(TransferSource {
+                path: path.clone(),
+                name: name.clone(),
+                fs: state.services.file_system.clone(),
+                rel_dir: Vec::new(),
+                // 配置は `apply_placement` が後から載せる。
+                dest_name: None,
+                descend: None,
+                subtree: None,
+            });
+        }
+        if let Some(first_name) = first_bad_name {
+            return Err(SourceResolveFailure::NotFileSystemRows {
+                count: bad_count,
                 first_name,
             });
         }
@@ -5498,13 +5620,29 @@ impl FileOperationController {
         let is_pinned_listing = crate::presentation::utils::is_pinned_root(
             state.ui.pane_manager.panes[active_index].get_current_path(),
         );
+        // Shell 一覧（ごみ箱を除く）の行も実パス（#2408）。現在 FS は `ShellFileSystem` なので
+        // 同じ理由で通す。ごみ箱の行は `$Recycle.Bin` の内部表現なので載せない（下の行側の判定）。
+        let is_shell_listing =
+            Self::is_shell_listing(state.ui.pane_manager.panes[active_index].get_current_path());
         if !is_pinned_listing
+            && !is_shell_listing
             && !is_same_filesystem(src_fs.as_ref(), state.services.file_system.as_ref())
         {
             return None;
         }
         let items = Self::get_selected_items(state);
         if items.is_empty() || !items.iter().all(|(p, _)| p.is_absolute()) {
+            return None;
+        }
+        // ごみ箱の内部表現（`C:\$Recycle.Bin\{SID}\$R…`）の行が 1 件でもあれば載せない（#2408）。
+        // カレントの綴りでは判定しきれない——アドレス欄へ直打ちした `shell:RecycleBinFolder` は
+        // `is_recycle_bin` が偽で上の Shell 一覧の扱いを通る。載せると外部へ難読名のまま運ばれ、
+        // 移動なら `$I` の記録を残したまま実体だけが消える。判定は転送の出所（`shell_listing_sources`）
+        // と同じ行側の述語。
+        if items
+            .iter()
+            .any(|(p, _)| crate::domain::virtual_path::is_recycle_bin_internal_path(p))
+        {
             return None;
         }
         Some(items.into_iter().map(|(p, _)| p).collect())
@@ -6163,6 +6301,12 @@ impl FileOperationController {
         let active_index = state.ui.pane_manager.active_pane_index();
         let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
         if is_same_filesystem(src_fs.as_ref(), state.services.file_system.as_ref()) {
+            return None;
+        }
+        // Shell 一覧・ごみ箱から仮想ストリームは作らない（#2408）。`ShellFileSystem` には
+        // `open_read` が無く、行は実パス（`drag_source_local_paths` が受ける）か内部表現。
+        let current_path = state.ui.pane_manager.panes[active_index].get_current_path();
+        if current_path.is_shell() || current_path.is_recycle_bin() {
             return None;
         }
         let top = Self::selected_virtual_sources(state);
@@ -13665,6 +13809,301 @@ mod tests {
             FileOperationController::selection_src_parent(&state),
             None,
             "合成一覧の戻し先は一意に定まらない（`pinned://` を返してはならない）"
+        );
+    }
+
+    /// Shell 一覧（`shell:Desktop` 等）の行の解析名は実ファイルシステムのパス（#2408）。
+    const DESKTOP_ROW: &str = "C:\\Users\\u\\Desktop\\nf_probe";
+    /// ごみ箱の行の解析名（削除済み項目の内部表現, #1564）。
+    const BIN_ROW: &str = "C:\\$Recycle.Bin\\S-1-5-21\\$R0AK2OO";
+
+    /// カレントを Shell の場所にした、`rows` 全選択の状態（#2408）。`cross_fs_source_state_with`
+    /// と同じ器で、カレントだけが違う。
+    fn shell_source_state(
+        local: std::sync::Arc<crate::tests::mocks::MockFileSystem>,
+        current: VirtualPath,
+        rows: &[&str],
+    ) -> WindowState {
+        cross_fs_source_state_with(local, current, rows, None)
+    }
+
+    /// Shell 一覧で選んだ実パスの行は、ペインの現在 FS（`ShellFileSystem`）ではなくローカル FS を
+    /// 出所にする（#2408）。
+    ///
+    /// ペインの FS を出所にする旧形は `open_read` が無く、コピーが「Read operation is not
+    /// supported」で失敗して宛先に空のフォルダーだけが残る——その形なら `fs` がペインの FS と
+    /// 一致するか、ローカル FS と一致しなくなって落ちる。
+    #[test]
+    fn a_shell_listing_resolves_physical_rows_to_the_local_fs() {
+        use crate::domain::file_system::is_same_filesystem;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let mut state = shell_source_state(
+            local,
+            VirtualPath::from_shell("::{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}".to_string()),
+            &[DESKTOP_ROW],
+        );
+
+        let sources = FileOperationController::selection_transfer_sources(
+            &mut state,
+            TransferPlacement::Flat,
+        )
+        .expect("実パスの行は転送元にできる");
+        let pane_fs = state.ui.pane_manager.panes[1].get_current_fs();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            sources[0].path,
+            PathBuf::from(DESKTOP_ROW),
+            "行のパスのまま"
+        );
+        assert!(
+            is_same_filesystem(sources[0].fs.as_ref(), state.services.file_system.as_ref()),
+            "出所はローカル FS"
+        );
+        assert!(
+            !is_same_filesystem(sources[0].fs.as_ref(), pane_fs.as_ref()),
+            "ペインの現在 FS（読み取り手段の無い ShellFileSystem）を出所にしてはならない"
+        );
+    }
+
+    /// Shell 一覧で実ファイルシステムのパスでない行（`::{GUID}`）は**全行を回して数え**、1 件でも
+    /// あれば選択全体を断る（#2408）。最初の失敗で返る実装だと `count` が 1 になり、解決できた
+    /// 分だけ運ぶ実装だと `Ok` になって落ちる。
+    #[test]
+    fn a_shell_listing_counts_every_row_that_is_not_a_filesystem_path() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let mut state = shell_source_state(
+            local,
+            VirtualPath::from_shell("::{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}".to_string()),
+            &[
+                "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+                DESKTOP_ROW,
+                "::{21EC2020-3AEA-1069-A2DD-08002B30309D}",
+            ],
+        );
+
+        let result = FileOperationController::selection_transfer_sources(
+            &mut state,
+            TransferPlacement::Flat,
+        );
+        assert_eq!(
+            result.err(),
+            Some(SourceResolveFailure::NotFileSystemRows {
+                count: 2,
+                first_name: "pin0".to_string(),
+            }),
+            "解析名が実パスでない 2 行すべてを数え、先頭の名前を報告する"
+        );
+    }
+
+    /// ごみ箱（基点にした検索を含む）の選択は転送の出所にならない（#2408）。行の
+    /// `C:\$Recycle.Bin\…` を実パスとして通すと、元の名前でない内部表現のまま複製・移動される。
+    /// ごみ箱の判定が無い／Shell 一覧の分岐より後ろだと、ごみ箱そのもの（`Shell`）は Shell 一覧の
+    /// 分岐で `NotFileSystemRows` に、ごみ箱基点の検索（`Search`）は通常の分岐で `Ok` になって落ちる。
+    #[test]
+    fn a_recycle_bin_listing_refuses_transfer_sources() {
+        use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        for current in [
+            VirtualPath::from_shell(RECYCLE_BIN_PARSING_NAME.to_string()),
+            VirtualPath::from_string(&format!("search://shell://{RECYCLE_BIN_PARSING_NAME}?q=x")),
+        ] {
+            assert!(current.is_recycle_bin(), "前提: ごみ箱の文脈 {current:?}");
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let mut state = shell_source_state(local, current.clone(), &[BIN_ROW]);
+
+            let result = FileOperationController::selection_transfer_sources(
+                &mut state,
+                TransferPlacement::Flat,
+            );
+            assert_eq!(
+                result.err(),
+                Some(SourceResolveFailure::RecycleBinItems),
+                "{current:?}"
+            );
+        }
+    }
+
+    /// アドレス欄へ `shell:RecycleBinFolder` と打って開いたごみ箱は、カレントが GUID の解析名へ
+    /// 正規化されず `is_recycle_bin` が偽になる（実機で観測, #2408）。それでも行が内部表現なら
+    /// ごみ箱の行として断る。行側の判定が無いと `NotFileSystemRows`（場所ではない、という案内）で
+    /// 落ちる。
+    #[test]
+    fn a_recycle_bin_opened_by_its_shell_alias_still_refuses_with_the_bin_reason() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let current = VirtualPath::from_string("shell:RecycleBinFolder");
+        assert!(
+            current.is_shell() && !current.is_recycle_bin(),
+            "前提: ごみ箱の文脈と判定されない綴り"
+        );
+        let mut state = shell_source_state(
+            Arc::new(MockFileSystem::new(vec![])),
+            current,
+            &[DESKTOP_ROW, BIN_ROW],
+        );
+        assert_eq!(
+            FileOperationController::selection_transfer_sources(
+                &mut state,
+                TransferPlacement::Flat
+            )
+            .err(),
+            Some(SourceResolveFailure::RecycleBinItems)
+        );
+    }
+
+    /// Shell 一覧からの move の Undo は、行の物理的な親へ戻す（#2408）。カレントの解析名
+    /// （`::{GUID}`）は戻し転送の宛先にならない。
+    #[test]
+    fn move_from_a_shell_listing_undoes_to_the_physical_parent() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let state = shell_source_state(
+            Arc::new(MockFileSystem::new(vec![])),
+            VirtualPath::from_shell("::{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}".to_string()),
+            &[DESKTOP_ROW, "C:\\Users\\u\\Desktop\\other"],
+        );
+        assert_eq!(
+            FileOperationController::selection_src_parent(&state),
+            Some(PathBuf::from("C:\\Users\\u\\Desktop")),
+            "同じ親の行なら、その親が戻し先"
+        );
+    }
+
+    /// `shell:Desktop` はユーザーとパブリックのデスクトップが混在する。親が割れた選択は戻し先が
+    /// 1 つに定まらず `None`（非可逆の記録）になる（#2408）。先頭行の親を無条件で返す実装だと
+    /// `Some` になって落ちる。
+    #[test]
+    fn move_from_a_shell_listing_with_scattered_parents_is_opaque() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let state = shell_source_state(
+            Arc::new(MockFileSystem::new(vec![])),
+            VirtualPath::from_shell("::{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}".to_string()),
+            &[DESKTOP_ROW, "C:\\Users\\Public\\Desktop\\shared"],
+        );
+        assert_eq!(
+            FileOperationController::selection_src_parent(&state),
+            None,
+            "親が割れた選択の戻し先は一意に定まらない"
+        );
+    }
+
+    /// Shell 一覧のドラッグ元は実パス（`CF_HDROP`）で、仮想ストリームではない。ごみ箱は両方 `None`
+    /// （#2408）。ローカル判定が現在 FS の同一性だけを見る旧形だと `local_paths` が `None` になり、
+    /// 仮想エントリの側が `ShellFileSystem` から作ろうとして落ちる。
+    #[test]
+    fn drag_source_from_a_shell_listing_is_local_paths_not_virtual() {
+        use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+        use windows::Win32::Foundation::HWND;
+
+        let state = shell_source_state(
+            Arc::new(MockFileSystem::new(vec![])),
+            VirtualPath::from_shell("::{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}".to_string()),
+            &[DESKTOP_ROW],
+        );
+        assert_eq!(
+            FileOperationController::drag_source_local_paths(&state),
+            Some(vec![PathBuf::from(DESKTOP_ROW)])
+        );
+        assert!(
+            FileOperationController::drag_source_virtual_entries(&state, HWND::default()).is_none()
+        );
+
+        let bin = shell_source_state(
+            Arc::new(MockFileSystem::new(vec![])),
+            VirtualPath::from_shell(RECYCLE_BIN_PARSING_NAME.to_string()),
+            &[BIN_ROW],
+        );
+        assert!(
+            FileOperationController::drag_source_local_paths(&bin).is_none(),
+            "ごみ箱の行は内部表現なので CF_HDROP に載せない"
+        );
+        assert!(
+            FileOperationController::drag_source_virtual_entries(&bin, HWND::default()).is_none()
+        );
+
+        // アドレス欄へ直打ちした `shell:RecycleBinFolder` はカレントがごみ箱と判定されない
+        // （PR#2413 レビュー）。行が内部表現なら、カレントの綴りによらず CF_HDROP に載せない。
+        let alias = shell_source_state(
+            Arc::new(MockFileSystem::new(vec![])),
+            VirtualPath::from_string("shell:RecycleBinFolder"),
+            &[DESKTOP_ROW, BIN_ROW],
+        );
+        assert!(
+            FileOperationController::drag_source_local_paths(&alias).is_none(),
+            "別名で開いたごみ箱の行も CF_HDROP に載せない"
+        );
+        assert!(
+            FileOperationController::drag_source_virtual_entries(&alias, HWND::default()).is_none()
+        );
+    }
+
+    /// Shell 一覧からの削除は実体（ローカル FS）に対して成立し、実パスでない行が混ざれば選択全体を
+    /// 断る（#2408）。ペインの現在 FS は書き込み手段の無い FS（`ShellFileSystem` の代役）に差し替える。
+    ///
+    /// ペインの FS を出所にする旧形は読み取り専用ガードで止まり、確認ダイアログが出ない（`None`）
+    /// ので 1 つ目の表明で落ちる。`::{GUID}` の行を黙って落として残りを消す形は 2 つ目で落ちる。
+    #[test]
+    fn delete_from_a_shell_listing_reaches_the_local_fs_and_refuses_non_filesystem_rows() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::tests::mocks::{MockFileSystem, MockReadOnlyFs};
+        use std::sync::Arc;
+
+        let desktop =
+            VirtualPath::from_shell("::{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}".to_string());
+        let read_only_pane = |state: &mut WindowState| {
+            state.ui.pane_manager.panes[1]
+                .active_tab_mut()
+                .navigator
+                .set_current_fs_for_test(Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![]))));
+        };
+
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            Arc::new(MockFileSystem::new(vec![])),
+            desktop.clone(),
+            &[DESKTOP_ROW],
+            None,
+        );
+        read_only_pane(&mut state);
+        let _rx = attach_listing_job_manager(&mut state);
+        dialogs.push_delete_confirm_result(false);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
+        assert_eq!(
+            *dialogs.delete_confirm_permanent.lock().unwrap(),
+            Some(false),
+            "実パスの行はローカル FS を出所にして削除の確認まで届く"
+        );
+
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            Arc::new(MockFileSystem::new(vec![])),
+            desktop,
+            &[DESKTOP_ROW, "::{21EC2020-3AEA-1069-A2DD-08002B30309D}"],
+            None,
+        );
+        read_only_pane(&mut state);
+        let _rx = attach_listing_job_manager(&mut state);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_paths(s, w)
+        });
+        assert_eq!(
+            *dialogs.delete_confirm_permanent.lock().unwrap(),
+            None,
+            "実パスでない行が混ざれば、確認を出す前に選択全体を断る"
         );
     }
 
