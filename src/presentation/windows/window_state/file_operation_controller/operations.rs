@@ -3996,7 +3996,7 @@ impl FileOperationController {
     /// ここを真で通る。その行は
     /// 内部表現なので、出所の解決（[`Self::shell_listing_sources`]）と `CF_HDROP` の組み立て
     /// （[`Self::drag_source_local_paths`]）が**行側で**断る。
-    fn is_shell_listing(current: &VirtualPath) -> bool {
+    pub(crate) fn is_shell_listing(current: &VirtualPath) -> bool {
         current.is_shell() && !current.is_recycle_bin()
     }
 
