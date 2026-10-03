@@ -1899,6 +1899,7 @@ mod tests {
                 op_type: crate::application::job_manager::file_op::CREATE_DIR,
                 result: Ok(()),
                 transfer_undo: Some(crate::application::job_manager::TransferUndoInfo {
+                    links: Default::default(),
                     items: vec![(PathBuf::from("C:\\"), PathBuf::from("C:\\actually-created"))],
                     clean: true,
                     overwrote: false,
@@ -2117,6 +2118,7 @@ mod tests {
                     },
                     transfer_undo: reported.map(|created| {
                         crate::application::job_manager::TransferUndoInfo {
+                            links: Default::default(),
                             items: vec![(PathBuf::from("C:\\"), PathBuf::from(created))],
                             clean: true,
                             overwrote: false,
@@ -5971,6 +5973,7 @@ mod tests {
             })
         };
         let info = |new: &str| TransferUndoInfo {
+            links: Default::default(),
             items: vec![(PathBuf::from("C:\\d\\a.txt"), PathBuf::from(new))],
             clean: true,
             overwrote: false,

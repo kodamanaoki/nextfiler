@@ -762,9 +762,11 @@ fn a_left_link_from_a_failed_redo_is_not_promised_to_undo() {
 /// - 別の項目に入れ替わっていた（削除の `Err` でも実は消えていて、他のプロセスが同じ名前で
 ///   作った）→ 載せない。載せると Undo が他人の項目をごみ箱へ送る。
 /// - 確かに無い → 載せない。
-/// - 照会が失敗した（SMB の途絶など）・控えが取れなかった → 同一性を示せないので**載せない**
-///   （PR#2364 再レビュー）。Undo は記録したパスを再照合しないので、判定不能を載せると
-///   控えなし × 同名の別項目への入れ替わりで他人の項目を消す。保持して Undo 時に再照合する形は #2369。
+/// - 照会が失敗した（SMB の途絶など）→ 作成直後の控えがあれば**載せる**（#2369）。控えを
+///   `links.identities` に運び、Undo 時に再照合する。文言は「残っている可能性」。
+/// - 控えが取れなかった × 照会失敗 → 同一性を示せないので**載せない**（PR#2364 再レビュー）。
+///   Undo は記録したパスを再照合しないので、控えなしを載せると同名の別項目への入れ替わりで
+///   他人の項目を消す。
 /// - 控えなし × 別項目への入れ替わり（再レビューの名指し）も載せない。
 #[test]
 fn a_surviving_link_is_matched_against_what_was_created() {
@@ -772,41 +774,60 @@ fn a_surviving_link_is_matched_against_what_was_created() {
     use std::time::{Duration, SystemTime};
     let at = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
     // `C:\dst\a.txt` への `get_item` は 3 回: 衝突確認の既存・作成直後の控え・撤去失敗後の照合。
+    // 記録の形: `None` は載せない、`Some(true)` は照合できて載せる、`Some(false)` は判定不能だが
+    // 控えがあるので載せる（#2369）。
     let cases = [
         (
             "同じリンク",
             vec![Created(at(1)), Created(at(2)), Created(at(2))],
-            true,
+            Some(true),
         ),
         (
             "入れ替わった",
             vec![Created(at(1)), Created(at(2)), Created(at(3))],
-            false,
+            None,
         ),
         (
             "確かに無い",
             vec![Created(at(1)), Created(at(2)), NotFound],
-            false,
+            None,
         ),
         (
             "照会が失敗",
             vec![Created(at(1)), Created(at(2)), Fail("network".into())],
-            false,
+            Some(false),
+        ),
+        (
+            "控えが無い × 照会が失敗",
+            vec![
+                Created(at(1)),
+                Fail("network".into()),
+                Fail("network".into()),
+            ],
+            None,
         ),
         (
             "控えが無い × 別項目に入れ替わった",
             vec![Created(at(1)), Fail("network".into()), Created(at(3))],
-            false,
+            None,
         ),
         (
             // 2 回目以降は仕込みが尽きて既定の項目（作成・更新日時とも無し）になる。日時の
             // 無い項目どうしは一致して見えても同一性の根拠にならない。
             "控えにも今の項目にも日時が無い",
             vec![Created(at(1))],
-            false,
+            None,
         ),
     ];
     for (label, steps, recorded) in cases {
+        let identity_at_2 = {
+            let probe = MockFileSystem::new(vec![]);
+            probe.script_get_item(PathBuf::from("C:\\dst\\a.txt"), vec![Created(at(2))]);
+            crate::domain::link::LinkIdentity::of(
+                &probe.get_item(&PathBuf::from("C:\\dst\\a.txt")).unwrap(),
+            )
+            .expect("日時のある項目から控えが取れる")
+        };
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
         fs.set_error(
             PathBuf::from("C:\\dst\\a.txt.replaced"),
@@ -838,11 +859,18 @@ fn a_surviving_link_is_matched_against_what_was_created() {
         // 文言のリンク残存は実績と同じ条件で出す（#2365）。照合できず載せなかったリンクを
         // 「元に戻すで消せる」と書くと、利用者は消せない Undo を探すことになる。
         match notifier.completions.lock().unwrap().last() {
-            Some((_, Err(message))) => assert_eq!(
-                message.contains("the created link is left under the original name"),
-                recorded,
-                "{label}: {message}"
-            ),
+            Some((_, Err(message))) => {
+                assert_eq!(
+                    message.contains("the created link is left under the original name"),
+                    recorded == Some(true),
+                    "{label}: {message}"
+                );
+                assert_eq!(
+                    message.contains("the created link may be left under the original name"),
+                    recorded == Some(false),
+                    "{label}: {message}"
+                );
+            }
             other => panic!("失敗で終わること（{label}）: {other:?}"),
         }
         let undos = notifier.transfer_undos.lock().unwrap();
@@ -851,7 +879,7 @@ fn a_surviving_link_is_matched_against_what_was_created() {
             .cloned()
             .flatten()
             .expect("実績は成否に関わらず載る");
-        let expected: Vec<(PathBuf, PathBuf)> = if recorded {
+        let expected: Vec<(PathBuf, PathBuf)> = if recorded.is_some() {
             vec![(
                 PathBuf::from("C:\\src\\a.txt"),
                 PathBuf::from("C:\\dst\\a.txt"),
@@ -860,7 +888,78 @@ fn a_surviving_link_is_matched_against_what_was_created() {
             Vec::new()
         };
         assert_eq!(info.items, expected, "{label}");
+        let expected_identities: std::collections::HashMap<_, _> = if recorded.is_some() {
+            [(PathBuf::from("C:\\dst\\a.txt"), identity_at_2)].into()
+        } else {
+            std::collections::HashMap::new()
+        };
+        assert_eq!(info.links.identities, expected_identities, "{label}");
     }
+}
+
+/// 作ったリンクは、Fresh でも Replace の成功でも、作成直後の控えを実績（`links.identities`）で
+/// 運ぶ（#2369）。控えが取れなかったリンクはキーが無い（Undo 時に同一性を確かめられない）。
+#[test]
+fn created_links_carry_their_identity() {
+    use crate::tests::mocks::GetItemStep::{Created, Fail};
+    use std::time::{Duration, SystemTime};
+    let at = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+    let identity = |path: &str, t: SystemTime| {
+        let probe = MockFileSystem::new(vec![]);
+        probe.script_get_item(PathBuf::from(path), vec![Created(t)]);
+        crate::domain::link::LinkIdentity::of(&probe.get_item(&PathBuf::from(path)).unwrap())
+            .expect("日時のある項目から控えが取れる")
+    };
+
+    // a.txt は既存あり（Replace・成功）、b.txt は無い（Fresh）、c.txt は無い（Fresh・控えが取れない）。
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
+    // a.txt: 衝突確認の既存・作成直後の控え。
+    fs.script_get_item(
+        PathBuf::from("C:\\dst\\a.txt"),
+        vec![Created(at(1)), Created(at(2))],
+    );
+    fs.script_get_item(PathBuf::from("C:\\dst\\b.txt"), vec![Created(at(3))]);
+    fs.script_get_item(
+        PathBuf::from("C:\\dst\\c.txt"),
+        vec![Fail("network".into())],
+    );
+    let items = sources(
+        &fs,
+        &[
+            ("C:\\src\\a.txt", "a.txt"),
+            ("C:\\src\\b.txt", "b.txt"),
+            ("C:\\src\\c.txt", "c.txt"),
+        ],
+    );
+
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    let dest_fs: Arc<dyn FileSystem> = fs.clone();
+    mgr.request_create_links(
+        items,
+        PathBuf::from("C:\\dst"),
+        dest_fs,
+        LinkMode::Symbolic { relative: false },
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos.last().cloned().flatten().expect("実績が載る");
+    assert_eq!(info.items.len(), 3);
+    let expected: std::collections::HashMap<_, _> = [
+        (
+            PathBuf::from("C:\\dst\\a.txt"),
+            identity("C:\\dst\\a.txt", at(2)),
+        ),
+        (
+            PathBuf::from("C:\\dst\\b.txt"),
+            identity("C:\\dst\\b.txt", at(3)),
+        ),
+    ]
+    .into();
+    assert_eq!(info.links.identities, expected);
+    assert!(info.links.settled.is_empty());
 }
 
 /// 置き換えの退避と戻しは**昇格の UI を出しうる改名（`rename`）を使わない**（#2347）。

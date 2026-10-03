@@ -270,6 +270,17 @@ impl std::fmt::Debug for SourceFs {
     }
 }
 
+/// リンクの同一性に関する控え（#2369。[`TransferUndoInfo::links`]）。
+#[derive(Debug, Clone, Default)]
+pub struct LinkUndoFacts {
+    /// リンク作成ジョブ（前向き・Redo）が作ったリンクのパス→作成直後の控え。
+    /// 取れなかったリンクはキーが無い。
+    pub identities: std::collections::HashMap<PathBuf, crate::domain::link::LinkIdentity>,
+    /// リンク Undo ジョブ（#2369 の M2 で追加予定）が「片付いた」とした項目（ごみ箱へ送った・
+    /// 確かに無い・別の項目に入れ替わっていた）。M1 では誰も埋めない。
+    pub settled: Vec<PathBuf>,
+}
+
 /// copy/move 完了時に UI（Undo 基盤 #560）へ運ぶ「実際に作られた宛先」情報。
 ///
 /// `items` はトップレベル項目の `(src, dest)` 対。`clean` は全項目が完全コピーされ、かつ
@@ -280,7 +291,7 @@ impl std::fmt::Debug for SourceFs {
 /// ここで畳まないのは、削除が**実際に消えた分だけ**を記録する形になったから——全件捕捉を
 /// 条件にすると、2 件中 1 件がロックで残ったときに消えた側まで復元できなくなる。突き合わせは
 /// `build_delete_record` が `items` に対して行う。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TransferUndoInfo {
     pub items: Vec<(PathBuf, PathBuf)>,
     pub clean: bool,
@@ -353,6 +364,9 @@ pub struct TransferUndoInfo {
     /// [`deleted_paths`](Self::deleted_paths) の各項目の出所 FS（#2073）。`deleted_paths` と
     /// **同順・同数**。理由と読み手は [`item_src_fs`](Self::item_src_fs) と同じ。削除ジョブだけが埋める。
     pub deleted_src_fs: Vec<SourceFs>,
+    /// リンクの同一性の控え（#2369）。リンク作成ジョブだけが `identities` を埋める。
+    /// `settled` は Undo ジョブが書く（今は誰も埋めない）。
+    pub links: LinkUndoFacts,
     /// **消えたと確かに言えるトップレベル項目**（#1764）。削除ジョブだけが埋める。
     ///
     /// [`changed_any`](Self::changed_any) が「何かは失われた」までしか言わないのに対し、

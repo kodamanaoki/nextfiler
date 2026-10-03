@@ -2970,6 +2970,7 @@ mod tests {
     /// 実績（実際に改名できた対）を載せた完了通知。
     fn renamed_info(n: u32, clean: bool) -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: (1..=n)
                 .map(|i| {
                     (
@@ -3837,6 +3838,7 @@ mod tests {
         // ローカル FS の通常の削除では同じ集合になる）。
         let deleted: Vec<&str> = captured.iter().map(|(src, _)| *src).collect();
         TransferUndoInfo {
+            links: Default::default(),
             items: captured
                 .iter()
                 .map(|(src, name)| (PathBuf::from(src), trash(name)))
@@ -3858,6 +3860,7 @@ mod tests {
     /// 消えた同一性だけを載せる。`deleted` が空なら「何かは消えたがどれとは言えない」。
     fn delete_info_without_material(deleted: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: Vec::new(),
             deleted_paths: deleted.iter().map(PathBuf::from).collect(),
             deleted_src_fs: Vec::new(),
@@ -4064,6 +4067,7 @@ mod tests {
         );
         // グループ 1（ローカル）は消せた。グループ 2（クラウド）で失敗＝ジョブは Err。
         let info = TransferUndoInfo {
+            links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\a.txt"),
                 PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
@@ -4117,6 +4121,7 @@ mod tests {
         );
         // グループ 1（クラウド）は消せたが捕捉非対応で実績は空。グループ 2 で失敗。
         let info = TransferUndoInfo {
+            links: Default::default(),
             items: Vec::new(),
             clean: false,
             overwrote: false,
@@ -4207,6 +4212,7 @@ mod tests {
             }),
         );
         let info = TransferUndoInfo {
+            links: Default::default(),
             items: Vec::new(),
             clean: false,
             overwrote: false,
@@ -4265,6 +4271,7 @@ mod tests {
         let id = JobId::from_raw(30);
         s.pending.insert(id, JobHistoryContext::Redo(stale.into()));
         let fresh = TransferUndoInfo {
+            links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\a.txt"),
                 PathBuf::from("C:\\$Recycle.Bin\\x\\$RNEW.txt"),
@@ -4311,6 +4318,7 @@ mod tests {
             }),
         );
         let info = TransferUndoInfo {
+            links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\a.txt"),
                 PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
@@ -4427,6 +4435,7 @@ mod tests {
         state.ui.undo.redo_stack.push(opaque().into());
 
         let changed_any = |changed_any: bool| TransferUndoInfo {
+            links: Default::default(),
             items: Vec::new(),
             clean: false,
             overwrote: false,
@@ -4499,6 +4508,7 @@ mod tests {
             crate::application::job_manager::file_op::DELETE_ITEMS,
             true,
             Some(TransferUndoInfo {
+                links: Default::default(),
                 items: vec![(
                     PathBuf::from("C:\\a.txt"),
                     PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
@@ -4578,6 +4588,7 @@ mod tests {
     /// 復元の完了通知に載せる `TransferUndoInfo`（材料は持たず、運ぶのは実変更の印だけ）。
     fn restore_info(restored_any: bool) -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: Vec::new(),
             clean: false,
             overwrote: false,
@@ -4756,6 +4767,7 @@ mod tests {
 
     fn clean_info() -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\src\\a.txt"),
                 PathBuf::from("C:\\dst\\a.txt"),
@@ -5015,6 +5027,7 @@ mod tests {
     /// 受け取った実名をそのまま積んだもの。
     fn descended_info() -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: vec![
                 (
                     PathBuf::from("C:\\proj\\img\\a\\x.png"),
@@ -5062,6 +5075,7 @@ mod tests {
             HashMap::new()
         };
         let info = TransferUndoInfo {
+            links: Default::default(),
             items: vec![(
                 PathBuf::from("gdrive://child"),
                 PathBuf::from("gdrive://landed"),
@@ -5239,6 +5253,7 @@ mod tests {
             ..descending_move(&fs)
         };
         let info = TransferUndoInfo {
+            links: Default::default(),
             descended_placements: HashMap::new(),
             ..descended_info()
         };
@@ -5274,6 +5289,7 @@ mod tests {
             ..pending_copy(&fs, true)
         };
         let info = TransferUndoInfo {
+            links: Default::default(),
             items: vec![(src.clone(), dest.clone())],
             descended_placements: HashMap::from([(
                 src,
@@ -5337,6 +5353,7 @@ mod tests {
     fn a_descending_move_without_recorded_placements_stays_opaque() {
         let fs = local_fs();
         let info = TransferUndoInfo {
+            links: Default::default(),
             descended_placements: HashMap::new(),
             ..descended_info()
         };
@@ -5420,6 +5437,7 @@ mod tests {
             "導ける降下集約は部分 Undo も作る"
         );
         let info = TransferUndoInfo {
+            links: Default::default(),
             descended_placements: HashMap::new(),
             ..descended_info()
         };
@@ -5442,6 +5460,7 @@ mod tests {
         let src = PathBuf::from("C:\\proj\\img\\a*b.txt");
         let dest = PathBuf::from("C:\\dst\\img_a-b.txt");
         let info = TransferUndoInfo {
+            links: Default::default(),
             items: vec![(src.clone(), dest.clone())],
             descended_placements: HashMap::from([(
                 src,
@@ -5690,6 +5709,7 @@ mod tests {
             protected: true,
         };
         let info = || TransferUndoInfo {
+            links: Default::default(),
             acl_snapshots: vec![snapshot.clone()],
             ..clean_info()
         };
@@ -5762,6 +5782,7 @@ mod tests {
     fn overwrite_is_not_reversible() {
         let fs = local_fs();
         let info = TransferUndoInfo {
+            links: Default::default(),
             clean: false,
             ..clean_info()
         };
@@ -5775,6 +5796,7 @@ mod tests {
     /// 失うため非 clean かつ Undo 対象外になる。#544 の部分失敗テストでも使う。
     fn overwrite_info() -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\src\\a.txt"),
                 PathBuf::from("C:\\dst\\a.txt"),
@@ -5897,6 +5919,7 @@ mod tests {
         let cloud_src: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let local_dest: Arc<dyn FileSystem> = local_fs();
         let info = TransferUndoInfo {
+            links: Default::default(),
             items: vec![(
                 PathBuf::from("gdrive://file_a"),
                 PathBuf::from("C:\\dst\\a.txt"),
@@ -5962,6 +5985,7 @@ mod tests {
             JobHistoryContext::ForwardTransfer(pending_copy(&fs, false)),
         );
         let info = TransferUndoInfo {
+            links: Default::default(),
             clean: false,
             ..clean_info()
         };
@@ -6010,6 +6034,7 @@ mod tests {
             JobHistoryContext::ForwardTransfer(pending_copy(&fs, false)),
         );
         let empty = TransferUndoInfo {
+            links: Default::default(),
             items: Vec::new(),
             ..clean_info()
         };
@@ -6089,6 +6114,7 @@ mod tests {
         // 記録しない（#544 Phase 2, 中間状態を放置せず安全停止）。
         let fs = local_fs();
         let info = TransferUndoInfo {
+            links: Default::default(),
             move_source_retained: true,
             changed_any: false,
             deleted_paths: Vec::new(),
@@ -6155,6 +6181,7 @@ mod tests {
             JobHistoryContext::ForwardTransfer(pending_copy(&fs, false)),
         );
         let empty = TransferUndoInfo {
+            links: Default::default(),
             items: Vec::new(),
             ..clean_info()
         };
@@ -6395,6 +6422,7 @@ mod tests {
         };
         // 実績は b だけ（a は異常名などで作れなかった）。
         let undo_info = TransferUndoInfo {
+            links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\dir\\b.txt"),
                 PathBuf::from("C:\\dir/b~1.txt"),
@@ -6587,6 +6615,7 @@ mod tests {
 
     fn link_undo_info(items: Vec<(&str, &str)>, clean: bool, overwrote: bool) -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: items
                 .into_iter()
                 .map(|(src, dst)| (PathBuf::from(src), PathBuf::from(dst)))
@@ -7277,6 +7306,7 @@ mod tests {
     /// 全件適用できたときの実績（`TransferUndoInfo`）。一括変更は `(path, path)` 対で運ぶ。
     fn applied_info(paths: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: paths
                 .iter()
                 .map(|p| (PathBuf::from(p), PathBuf::from(p)))
@@ -7430,6 +7460,7 @@ mod tests {
     /// ジョブが載せた `(親ディレクトリ, 生成物の実パス)` の実績。
     fn created_info(created: &str) -> TransferUndoInfo {
         TransferUndoInfo {
+            links: Default::default(),
             items: vec![(PathBuf::from("C:\\dir"), PathBuf::from(created))],
             clean: true,
             overwrote: false,
@@ -7481,6 +7512,7 @@ mod tests {
                 base_name: "New File".to_string(),
             },
             Some(TransferUndoInfo {
+                links: Default::default(),
                 items: vec![(PathBuf::from("box://0"), PathBuf::from("box://12345"))],
                 clean: true,
                 overwrote: false,

@@ -6,6 +6,38 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::domain::file_system::{FileItem, FileType};
+
+/// 作ったリンクの同一性の控え（#2369）。作成直後の `get_item` から取り、あとで同じ名前に
+/// あるものが作ったリンク自身かを照合する。
+///
+/// 照合の日時は作成日時（無ければ更新日時）。ローカルの `get_item` は `FindFirstFileW` で
+/// リンク自身の属性と日時を返す（辿らない）。ハードリンクは実体と日時を共有するが、他の
+/// プロセスが新しく作った項目なら作成日時が違う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkIdentity {
+    file_type: FileType,
+    is_reparse_point: bool,
+    stamp: std::time::SystemTime,
+}
+
+impl LinkIdentity {
+    /// 項目から控えを取る。日時（作成日時、無ければ更新日時）が無い項目は同一性の根拠に
+    /// ならないので `None`。
+    pub fn of(item: &FileItem) -> Option<Self> {
+        Some(Self {
+            file_type: item.file_type,
+            is_reparse_point: item.is_reparse_point(),
+            stamp: item.created.or(item.last_modified)?,
+        })
+    }
+
+    /// 今の項目がこの控えと同じ項目か。
+    pub fn matches(&self, item: &FileItem) -> bool {
+        Self::of(item) == Some(*self)
+    }
+}
+
 /// 利用者が選ぶ作り方（#1342）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkMode {
