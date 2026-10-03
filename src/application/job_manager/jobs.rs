@@ -1240,21 +1240,31 @@ impl FileJob for CreateLinksJob {
                         // 元の名前（戻せなければ一時名）に残してあるので、何も失っていない。
                         Ok(placed) => {
                             overwrote = true;
-                            overwritten.push(placed.0.clone());
+                            // 置き換えたのがこのジョブ自身の作ったリンク（同名の出所を 2 つ
+                            // 選んだ）なら、失ったのは自分の作ったものだけで、今あるリンクを消せば
+                            // 元に戻る。戻せない上書きには数えない（#2380）。綴りの違う同名
+                            // （大文字小文字）は一致しないので上書きに数える＝取り消さない側へ倒れる。
+                            if !created.iter().any(|(_, link)| *link == placed.0) {
+                                overwritten.push(placed.0.clone());
+                            }
                             Ok(placed)
                         }
                         // 巻き戻しで消せずに残ったリンクは実在するので、失敗でも実績に載せて
                         // Undo で消せるようにする（#2362）。
                         Err((mut e, survivor)) => {
+                            // 同じ名前で先に置き換えが成功していると、そのパスは履歴から外れる
+                            // （`build_link_record`）ので、残ったリンクも Undo では消せない。
+                            let mut recorded = self.failure_recorded_for_undo;
                             if let Some((link, identity)) = survivor {
+                                recorded &= !overwritten.contains(&link);
                                 identities.insert(link.clone(), identity);
                                 created.push((item.path.clone(), link));
                             }
-                            // 残ったリンクは、置き換えたリンクとは別に履歴へ載る
+                            // 残ったリンクは、別の名前の置き換えたリンクとは別に履歴へ載る
                             // （`build_link_record` は置き換えた分だけを外す。#2380）。Redo の
                             // 失敗はそもそも Undo 履歴に載らないので、文言で「元に戻すで
                             // 消せる」と約束しない（#2365、セルフレビュー M1・PR#2378 P2）。
-                            if !self.failure_recorded_for_undo
+                            if !recorded
                                 && let AppError::LinkReplaceKeptAside {
                                     link_left: Some(left),
                                     ..

@@ -565,10 +565,10 @@ pub struct PendingLink {
 /// 積む。`undo_info` が無い、または実績が空なら記録しない（実変更が無いので履歴に載せる理由が
 /// ない）。上書きは戻せないので、置き換えて作ったリンク（`links.overwritten`）は `items` から
 /// 外して名前だけを `overwritten` に持つ（#2380）。残り（新規に作った分・巻き戻しで残った分）は
-/// 消せば戻るので `Link` に載せる。残りが空なら `Opaque`。上書きが起きた（`overwrote`）のに
-/// `links.overwritten` が空——実績が欠けた経路——は、どのリンクが置き換えかを分けられないので
-/// 従来どおり `Opaque` へ倒す。途中で止まった分（`clean == false` かつ `overwrote == false`）は、
-/// 作れたリンクを消せば戻るので `Link` のまま扱う。
+/// 消せば戻るので `Link` に載せる。残りが空なら `Opaque`。判定は `overwrote` ではなく
+/// `links.overwritten` だけで行う——このジョブ自身の作ったリンクを同名の後の項目が置き換えた
+/// ときは `overwrote` が立つが、失ったのは自分のリンクだけで戻せる（`CreateLinksJob` はそれを
+/// `overwritten` に積まない）。同じパスが 2 回載ったら後の出所と控えで 1 項目に畳む。
 ///
 /// 各項目には作成直後の控え（`links.identities`。#2369）を添える。Redo の完了もここで作り
 /// 直す（`rebuild_redo_record`）——作り直したリンクは別の項目なので、古い控えのままだと次の
@@ -586,9 +586,6 @@ fn build_link_record(
             op_type: crate::application::job_manager::file_op::CREATE_LINKS,
         })
     };
-    if undo_info.overwrote && undo_info.links.overwritten.is_empty() {
-        return opaque();
-    }
     let overwritten_paths: std::collections::HashSet<PathBuf> =
         undo_info.links.overwritten.iter().cloned().collect();
     let identities = &mut undo_info.links.identities;
@@ -606,8 +603,19 @@ fn build_link_record(
                 overwritten.push(name);
             }
         } else {
+            // 同じパスが 2 回載るのは、このジョブ自身の作ったリンクを後の同名の項目が置き換えた
+            // ときと、巻き戻しで残したとき。そこにあるのは後のリンクなので、1 項目に畳んで後の
+            // 出所を残す（Redo が作り直すのも今あるリンク）。控えは後のリンクのもの（`identities`
+            // は後から入れた値で上書きされている）。
+            let identity = identities.remove(&link).or_else(|| {
+                items
+                    .iter()
+                    .find(|i: &&LinkRecordItem| i.link == link)
+                    .and_then(|i| i.identity)
+            });
+            items.retain(|i: &LinkRecordItem| i.link != link);
             items.push(LinkRecordItem {
-                identity: identities.remove(&link),
+                identity,
                 target,
                 link,
             });
@@ -2612,13 +2620,8 @@ impl UndoController {
         let preserve_dir_timestamps = policy.preserve_dir_timestamps;
         let config_timestamp_tolerance = policy.timestamp_tolerance;
         // 上書きして作ったリンクは Undo で消さない。黙って一部だけ戻さず件数を知らせる（#2380）。
+        // 投入できなかったときは取り消し自体が起きないので知らせない。
         let overwritten_links = link_undo_overwritten_count(&entry.record);
-        if overwritten_links > 0 {
-            Self::toast_warning(
-                state,
-                crate::fl!("toast-undo-links-overwritten", count = overwritten_links),
-            );
-        }
         let job_id = Self::with_jm(state, |jm| match &entry.record {
             OperationRecord::Rename {
                 fs,
@@ -2733,6 +2736,13 @@ impl UndoController {
             }
             OperationRecord::Opaque { .. } => None,
         });
+        // 上書きして作ったリンクは Undo で消さない。黙って一部だけ戻さず件数を知らせる（#2380）。
+        if job_id.is_some() && overwritten_links > 0 {
+            Self::toast_warning(
+                state,
+                crate::fl!("toast-undo-links-overwritten", count = overwritten_links),
+            );
+        }
         Self::finish_submit(
             state,
             job_id,
@@ -6857,21 +6867,6 @@ mod tests {
         );
     }
 
-    /// #1342 / #2380: 上書きが起きた（`overwrote`）のにどのリンクが置き換えか分からない
-    /// （`links.overwritten` が空。実績が欠けた経路）ときは、保守的に `Opaque` へ倒す。
-    #[test]
-    fn an_overwriting_link_result_is_opaque() {
-        let pl = pending_link(crate::domain::link::LinkMode::Symbolic { relative: false });
-        let undo_info = link_undo_info(vec![("C:\\src\\a.txt", "C:\\dst\\a.txt")], false, true);
-        let record = build_link_record(pl, Some(undo_info)).expect("実績があれば記録する");
-        assert!(matches!(
-            record,
-            OperationRecord::Opaque {
-                op_type: crate::application::job_manager::file_op::CREATE_LINKS
-            }
-        ));
-    }
-
     /// #1342: 途中失敗・キャンセルで作れた分だけの実績（`clean == false` かつ `overwrote ==
     /// false`）は、作れたリンクを消せば戻るので `Link` のまま扱う。
     #[test]
@@ -7038,8 +7033,9 @@ mod tests {
         assert_eq!(link_overwritten_names(&record), vec!["a.txt".to_string()]);
     }
 
-    /// #2380: 同名の出所を 2 つ選び、2 つ目が 1 つ目のリンクを置き換えると実績に同じパスが
-    /// 2 回載る。残るリンクは 1 つなので、知らせる件数も 1。
+    /// #2380: 既存の a.txt を 1 つ目が置き換え、同名の 2 つ目がそのリンクを置き換えると、実績に
+    /// 同じパスが 2 回載る（`overwritten` には 1 つ目の分だけ）。残るリンクは 1 つなので、両方を
+    /// 外し、知らせる件数も 1。
     #[test]
     fn build_link_record_counts_a_twice_replaced_name_once() {
         let pl = pending_link(crate::domain::link::LinkMode::HardOrJunction);
@@ -7052,13 +7048,45 @@ mod tests {
             true,
             true,
         );
-        info.links.overwritten = vec![
-            PathBuf::from("C:\\dst\\a.txt"),
-            PathBuf::from("C:\\dst\\a.txt"),
-        ];
+        info.links.overwritten = vec![PathBuf::from("C:\\dst\\a.txt")];
         let record = build_link_record(pl, Some(info)).expect("実績があれば記録する");
         assert_eq!(link_paths(&record), vec![PathBuf::from("C:\\dst\\b.txt")]);
         assert_eq!(link_overwritten_names(&record), vec!["a.txt".to_string()]);
+    }
+
+    /// #2380: 新規に作った a.txt を同名の 2 つ目が置き換えると（自分のリンクの置き換えは上書きに
+    /// 数えない）、実績に同じパスが 2 回載る。今あるのは後のリンクなので、後の出所と控えで
+    /// 1 項目に畳む。畳まないと Undo が同じパスを 2 度照合し、Redo が同名を 2 度作る。
+    #[test]
+    fn build_link_record_folds_a_link_path_recorded_twice() {
+        let pl = pending_link(crate::domain::link::LinkMode::HardOrJunction);
+        let mut info = link_undo_info(
+            vec![
+                ("C:\\src1\\a.txt", "C:\\dst\\a.txt"),
+                ("C:\\src2\\a.txt", "C:\\dst\\a.txt"),
+            ],
+            true,
+            true,
+        );
+        info.links
+            .identities
+            .insert(PathBuf::from("C:\\dst\\a.txt"), link_identity(7));
+        let record = build_link_record(pl, Some(info)).expect("実績があれば記録する");
+        match record {
+            OperationRecord::Link {
+                items, overwritten, ..
+            } => {
+                assert_eq!(
+                    items,
+                    vec![LinkRecordItem {
+                        identity: Some(link_identity(7)),
+                        ..link_item("C:\\src2\\a.txt", "C:\\dst\\a.txt")
+                    }]
+                );
+                assert!(overwritten.is_empty());
+            }
+            other => panic!("Link であること: {:?}", other.is_undoable()),
+        }
     }
 
     /// #2380: 置き換えたリンクしか無ければ Undo で消せるものが無いので `Opaque`。
@@ -7120,21 +7148,24 @@ mod tests {
         let rebuilt = rebuild_redo_record(record.clone(), Some(info));
         assert_eq!(link_overwritten_names(&rebuilt), vec!["a.txt".to_string()]);
 
-        // Redo で a.txt と b.txt を置き換えた: 元の a.txt のあとに b.txt を足し（重複なし）、
-        // c.txt は残りの項目。
+        // Undo のあとに他のプロセスが b.txt を作り、Redo の衝突確認で上書きした: b.txt は
+        // `items` から外れて元の a.txt のあとに足され、c.txt は残りの項目。
+        let record = with_overwritten(
+            link_record(vec![
+                link_item("C:\\src\\b.txt", "C:\\dst\\b.txt"),
+                link_item("C:\\src\\c.txt", "C:\\dst\\c.txt"),
+            ]),
+            &["a.txt"],
+        );
         let mut info = link_undo_info(
             vec![
                 ("C:\\src\\b.txt", "C:\\dst\\b.txt"),
                 ("C:\\src\\c.txt", "C:\\dst\\c.txt"),
-                ("C:\\src\\a.txt", "C:\\dst\\a.txt"),
             ],
             true,
             true,
         );
-        info.links.overwritten = vec![
-            PathBuf::from("C:\\dst\\b.txt"),
-            PathBuf::from("C:\\dst\\a.txt"),
-        ];
+        info.links.overwritten = vec![PathBuf::from("C:\\dst\\b.txt")];
         let rebuilt = rebuild_redo_record(record, Some(info));
         assert_eq!(
             link_overwritten_names(&rebuilt),

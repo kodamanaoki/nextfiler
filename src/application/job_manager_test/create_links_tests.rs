@@ -740,6 +740,65 @@ fn a_mixed_job_reports_only_the_replaced_links_as_overwritten() {
     );
 }
 
+/// 同名の出所を 2 つ選び、2 つ目がこのジョブ自身の作ったリンクを置き換えても、戻せない上書きには
+/// 数えない（#2380）。失ったのは自分の作ったリンクだけで、今あるリンクを消せば元に戻る。
+#[test]
+fn replacing_a_link_made_by_the_same_job_is_not_reported_as_overwritten() {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    // モックの `create_link` は項目を足さず 2 つ目が衝突しないので、実 FS で測る。
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (src1, src2, dst_dir) = (
+        dir.path().join("src1"),
+        dir.path().join("src2"),
+        dir.path().join("dst"),
+    );
+    for d in [&src1, &src2, &dst_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(src1.join("a.txt"), b"one").unwrap();
+    std::fs::write(src2.join("a.txt"), b"two").unwrap();
+
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let items = TransferSource::all_from(
+        vec![src1.join("a.txt"), src2.join("a.txt")],
+        vec!["a.txt".to_string(), "a.txt".to_string()],
+        &fs,
+    );
+    let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+    mgr.request_create_links(
+        items,
+        dst_dir.clone(),
+        fs,
+        LinkMode::HardOrJunction,
+        None,
+        TimestampTolerance::default(),
+    );
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+    assert_eq!(
+        std::fs::read(dst_dir.join("a.txt")).unwrap(),
+        b"two",
+        "前提: 2 つ目のリンクが 1 つ目を置き換えている"
+    );
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos
+        .last()
+        .unwrap()
+        .as_ref()
+        .expect("実績が書かれていること");
+    assert!(
+        info.overwrote,
+        "前提: 2 つ目は 1 つ目のリンクを置き換えている"
+    );
+    assert_eq!(info.items.len(), 2);
+    assert!(
+        info.links.overwritten.is_empty(),
+        "自分のリンクの置き換えは上書きに数えない: {:?}",
+        info.links.overwritten
+    );
+}
+
 /// Redo で残ったリンクも**「元に戻すで消せる」とは書かない**（#2365、PR#2378 レビュー P2）。
 ///
 /// 失敗した Redo は記録を redo 側へ戻すだけで（`undo_controller::split_history_outcome`）、
