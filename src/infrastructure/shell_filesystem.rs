@@ -17,7 +17,7 @@ use windows::Win32::Storage::EnhancedStorage::{
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToFileTime;
 use windows::Win32::System::SystemServices::{
@@ -149,6 +149,27 @@ fn merge_attributes(sfgao: u32, real_attributes: Option<u32>) -> u32 {
         }
         _ => from_namespace,
     }
+}
+
+/// 実属性に REPARSE_POINT が立つ項目の reparse tag（#2407）。それ以外は 0。
+///
+/// シェルのプロパティストアに tag は無い。`tag == 0` は再帰走査の判定
+/// （[`FileItem::is_opaque_reparse_point`] / [`FileItem::is_link_reparse_point`]）で
+/// 保守側＝飛ばす側に倒れるので、載せないと重複除去ファイル（`0x80000013`）がフォルダーサイズや
+/// 重複検索から黙って落ちる。ShellFS が実フォルダーを列挙するのは、Physical へ書き換わらない
+/// `shell:Desktop`（名前空間ルート）・ごみ箱・ごみ箱基点の検索の上で選んだフォルダーを、
+/// ジョブがタブの FS のまま降りるとき。
+///
+/// 解析名が絶対パス（実ファイルシステムの項目）のときだけ、ローカルの単項目取得
+/// （`FindFirstFileW` 1 回）で引く。`::{…}` 形の名前空間項目は対象外。REPARSE 付きの項目に
+/// 限るので、一覧のほとんどの行は追加の I/O を踏まない。
+fn reparse_tag_of(path: &Path, attributes: u32) -> u32 {
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 || !path.is_absolute() {
+        return 0;
+    }
+    crate::infrastructure::local_filesystem::query::get_item(path)
+        .map(|item| item.reparse_tag)
+        .unwrap_or(0)
 }
 
 /// [`page_like_namespace_folder`] を測る価値があるかの足切り（#1580）。**COM を触らない**。
@@ -610,18 +631,22 @@ impl FileSystem for ShellFileSystem {
                     // 名前空間では既定値（0 / None / None / 実属性なし）に落ちる。
                     let props = read_item_properties(child);
 
+                    // `FileItem::attributes` の契約は FILE_ATTRIBUTE_* なので必ず変換する。
+                    // SFGAO を生で入れると `SFGAO_CANMOVE`(0x2) が隠し扱いになる（#1564）。
+                    let attributes = merge_attributes(sfgao.0, props.real_attributes);
+                    let path = PathBuf::from(parsing_name);
+                    let reparse_tag = reparse_tag_of(&path, attributes);
                     items.push(
                         FileItem::new(
                             name,
-                            PathBuf::from(parsing_name),
+                            path,
                             file_type,
                             props.size,
                             props.last_modified,
-                            // `FileItem::attributes` の契約は FILE_ATTRIBUTE_* なので必ず変換する。
-                            // SFGAO を生で入れると `SFGAO_CANMOVE`(0x2) が隠し扱いになる（#1564）。
-                            merge_attributes(sfgao.0, props.real_attributes),
+                            attributes,
                         )
-                        .with_created(props.created),
+                        .with_created(props.created)
+                        .with_reparse_tag(reparse_tag),
                     );
                 }
             }
@@ -685,16 +710,18 @@ impl FileSystem for ShellFileSystem {
 
             let props = read_item_properties(&item);
 
+            // `list_directory` と同じ理由で FILE_ATTRIBUTE_* へ変換する（#1564 / #1571）。
+            let attributes = merge_attributes(sfgao.0, props.real_attributes);
             Ok(FileItem::new(
                 name,
                 path.to_path_buf(),
                 file_type,
                 props.size,
                 props.last_modified,
-                // `list_directory` と同じ理由で FILE_ATTRIBUTE_* へ変換する（#1564 / #1571）。
-                merge_attributes(sfgao.0, props.real_attributes),
+                attributes,
             )
-            .with_created(props.created))
+            .with_created(props.created)
+            .with_reparse_tag(reparse_tag_of(path, attributes)))
         }
     }
 
@@ -1011,6 +1038,64 @@ mod live_shell_tests {
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         std::fs::set_permissions(&file, perms).expect("clear readonly");
+    }
+
+    /// 実フォルダーの列挙が reparse tag を載せる（#2407）。一覧と `get_item` の両方で。
+    ///
+    /// プロパティストアは tag を持たないので、載らないと `tag == 0` が走査の判定で保守側
+    /// （飛ばす側）へ倒れ、重複除去ファイルが `shell:Desktop` やごみ箱で選んだフォルダーの
+    /// フォルダーサイズ・重複検索から落ちる。リンク系の tag（AF_UNIX）とジャンクションは
+    /// 実 tag が載ったうえで今までどおり飛ばす側に残ることも見る（tag を一律に透過扱いへ
+    /// 倒す取り違えはここで落ちる）。合成 tag のファイルは読むと 1920 なので内容は読まない。
+    ///
+    /// 落ちる条件: [`reparse_tag_of`] を外す、または一覧／単項目のどちらかだけで呼ぶ。
+    #[test]
+    fn listing_carries_the_reparse_tag_of_real_items() {
+        use crate::tests::links::{make_junction, set_reparse_tag};
+        let _com = ComScope::new();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let dedup = dir.path().join("dedup.bin");
+        let unix = dir.path().join("afunix.bin");
+        let target = dir.path().join("target");
+        let junction = dir.path().join("junction");
+        std::fs::write(&dedup, b"x").expect("dedup file");
+        std::fs::write(&unix, b"x").expect("afunix file");
+        std::fs::create_dir(&target).expect("target dir");
+        set_reparse_tag(&dedup, 0x8000_0013);
+        set_reparse_tag(&unix, 0x8000_0023);
+        make_junction(&junction, &target);
+
+        let fs = ShellFileSystem::new();
+        let items =
+            collect_directory(&fs, dir.path()).expect("一時フォルダーはシェル経由でも列挙できる");
+        // 表示名は拡張子の表示設定に従うので前方一致で探す（上のテストと同じ理由）。
+        let find = |prefix: &str| {
+            items
+                .iter()
+                .find(|i| i.name.starts_with(prefix))
+                .unwrap_or_else(|| panic!("{prefix} が一覧に無い: {items:?}"))
+                .clone()
+        };
+        let check = |d: &FileItem, u: &FileItem, j: &FileItem, via: &str| {
+            assert!(d.is_reparse_point(), "{via}: 実属性の REPARSE_POINT は載る");
+            assert_eq!(d.reparse_tag, 0x8000_0013, "{via}");
+            assert!(!d.is_opaque_reparse_point(), "{via}: 重複除去は走査が運ぶ");
+            assert_eq!(u.reparse_tag, 0x8000_0023, "{via}");
+            assert!(u.is_opaque_reparse_point(), "{via}: AF_UNIX は飛ばす");
+            assert_eq!(j.reparse_tag, 0xA000_0003, "{via}");
+            assert!(
+                j.is_link_reparse_point(),
+                "{via}: ジャンクションへは降りない"
+            );
+        };
+        check(
+            &find("dedup"),
+            &find("afunix"),
+            &find("junction"),
+            "list_directory",
+        );
+        let get = |p: &Path| fs.get_item(p).expect("get_item");
+        check(&get(&dedup), &get(&unix), &get(&junction), "get_item");
     }
 
     /// 作成日時（#1500）が `PKEY_DateCreated` から入り、**更新日時の写しではない**こと。

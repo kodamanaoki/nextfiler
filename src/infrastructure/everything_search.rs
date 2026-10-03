@@ -246,6 +246,19 @@ pub(crate) fn hits_to_items(
                 })
                 .clone();
             let is_directory = hit.is_folder || hit.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+            // reparse tag は載せない（`reparse_tag` は 0 のまま）。Everything の IPC（QUERY2）の
+            // 要求フラグに tag は無く、取るには結果 1 件ごとに `FindFirstFileW` を引くしかない。
+            // そのため重複除去ファイル（tag 0x80000013）は、ローカル一覧（`classify_file_type`
+            // が File にする）と違ってここでは `Symlink` になる（#2407）。
+            //
+            // 載せないで済むのは、この `FileItem` が**表示にしか使われない**から。検索ビューの FS
+            // （`SearchFileSystem`）は結果項目の `get_item` / `list_directory` を基底のローカル FS へ
+            // 委譲するので、コピー（`copy_one_item` は `get_item` で引き直す）・D&D（上位の
+            // `Symlink` は `resolve_kind` が `get_item` で引き直す）・集中複写・重複検索・
+            // フォルダーサイズは、どれも tag の載ったローカルの項目を見る。表示側は `Symlink` と
+            // `File` を区別しない（開く操作は同じ分岐、色分けも拡張子規則）。この行の
+            // `FileItem` をそのまま走査の判定（`is_opaque_reparse_point` 等）へ渡す経路を
+            // 足すなら、先に tag を引くこと。
             let is_reparse = hit.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
             let file_type = if is_directory {
                 FileType::Directory
