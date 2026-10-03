@@ -153,6 +153,11 @@ pub struct FolderSizeEntry {
     pub outcome: Result<FolderSizeTotals, String>,
 }
 
+/// 占有モード（tally あり）で、1 フォルダー内でも途中経過を出すファイル数の間隔（#1481）。
+/// probe は 1 件約 70µs かかり、10 万件のフォルダーでは数秒間 `progress` が呼ばれず
+/// 止まって見えるため。tally 無しは従来どおりフォルダー境界だけ。
+const ALLOC_PROGRESS_EVERY_FILES: usize = 256;
+
 /// `root` 配下を再帰的に列挙し、合計サイズを求める。
 ///
 /// - `cancel` が立ったら [`AppError::OperationCancelled`] で抜ける。判定はフォルダー境界ごとで、
@@ -169,7 +174,8 @@ pub struct FolderSizeEntry {
 ///   `mask` が `None`、または `ItemCondition::is_empty()` なら絞らない。
 ///
 /// - `alloc` が `Some` ならディスク占有も求める（#1481）。数えるファイルごとに probe し、
-///   **ファイル 1 件ごとにキャンセルを見る**（tally 無しはフォルダー境界のみ）。
+///   **ファイル 1 件ごとにキャンセルを見る**（tally 無しはフォルダー境界のみ）。進捗も
+///   `ALLOC_PROGRESS_EVERY_FILES` 件ごとに出す。
 ///
 /// 名前代理の reparse point（ジャンクション / シンボリックリンク）には降りない。クラウドの
 /// プレースホルダー（OneDrive 等）のように名前代理でない reparse point は通常の項目として
@@ -237,6 +243,12 @@ pub fn measure_tree(
                         return Err(AppError::OperationCancelled);
                     }
                     tally.add_file(&mut totals, &item.path, item.size);
+                    totals.files += 1;
+                    totals.bytes = totals.bytes.saturating_add(item.size);
+                    if totals.files % ALLOC_PROGRESS_EVERY_FILES == 0 {
+                        progress(totals);
+                    }
+                    continue;
                 }
                 totals.files += 1;
                 totals.bytes = totals.bytes.saturating_add(item.size);
@@ -257,8 +269,10 @@ pub fn measure_tree(
 /// 関わらず必ず数える**——利用者が選択で明示的に指した 1 件を、保持フィルターの照合語だけで
 /// 黙って除くのは筋が通らない。
 ///
-/// `alloc` が `Some` のとき、ファイル対象は `Physical` なら probe し、そうでなければ占有を
-/// 求められないので論理サイズで代用して `alloc_unknown` に数える。`None` なら FS を叩かない。
+/// `alloc` が `Some` のとき、`target.path` が `Physical` なら probe で占有を求める。`Physical`
+/// でなければ（クラウド・書庫・接続型など。対応する実体が無く占有を求められない）tally を使わず
+/// 論理サイズで測り、そのファイル数を `alloc_unknown` に、バイト数を `allocated` に足して返す
+/// （代用の規則はここだけ。ファイル・フォルダーとも同じ）。`None` なら FS を叩かない。
 pub fn measure_target(
     fs: &dyn FileSystem,
     target: &FolderSizeTarget,
@@ -267,24 +281,28 @@ pub fn measure_target(
     mask: Option<&ItemCondition>,
     alloc: Option<&mut AllocationTally<'_>>,
 ) -> Result<FolderSizeTotals, AppError> {
-    if !target.is_dir {
+    let physical = matches!(target.path, VirtualPath::Physical(_));
+    let substitute = alloc.is_some() && !physical;
+    let alloc = if physical { alloc } else { None };
+
+    let mut totals = if !target.is_dir {
         let mut totals = FolderSizeTotals {
             bytes: target.size,
             files: 1,
             ..Default::default()
         };
-        if let Some(tally) = alloc {
-            match &target.path {
-                VirtualPath::Physical(p) => tally.add_file(&mut totals, p, target.size),
-                _ => {
-                    totals.alloc_unknown += 1;
-                    totals.allocated = target.size;
-                }
-            }
+        if let (Some(tally), VirtualPath::Physical(p)) = (alloc, &target.path) {
+            tally.add_file(&mut totals, p, target.size);
         }
-        return Ok(totals);
+        totals
+    } else {
+        measure_tree(fs, &target.path, cancel, progress, mask, alloc)?
+    };
+    if substitute {
+        totals.alloc_unknown += totals.files;
+        totals.allocated = totals.allocated.saturating_add(totals.bytes);
     }
-    measure_tree(fs, &target.path, cancel, progress, mask, alloc)
+    Ok(totals)
 }
 
 #[cfg(test)]
@@ -936,7 +954,7 @@ mod tests {
         assert_eq!(totals.alloc_unknown, 0);
     }
 
-    /// ファイル対象も Physical なら probe する。Physical でなければ論理サイズで代用して数える。
+    /// ファイル対象も Physical なら probe して占有を足す（非 Physical の代用は別テスト）。
     #[test]
     fn file_target_is_probed_in_on_disk_mode() {
         let fs = MockFileSystem::new(vec![]);
@@ -1025,5 +1043,100 @@ mod tests {
 
         assert!(matches!(err, AppError::OperationCancelled));
         assert_eq!(*calls.lock().unwrap(), 1, "2 件目は probe してはならない");
+    }
+
+    /// Physical でない `VirtualPath`（`to_fs_path()` が mock の登録パスと一致する `Shell`）。
+    fn non_physical(path: &str) -> VirtualPath {
+        VirtualPath::Shell(path.to_string())
+    }
+
+    /// Physical でないフォルダー対象は tally を使わず（probe 0 回）、論理サイズで代用して
+    /// ファイル数ぶんを `alloc_unknown` に数える。
+    #[test]
+    fn non_physical_folder_target_substitutes_logical_size() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![file("a.txt", r"C:\root", 10), file("b.txt", r"C:\root", 20)],
+        );
+        let mock = MockProbe::new(&[
+            (r"C:\root\a.txt", 4096, None),
+            (r"C:\root\b.txt", 4096, None),
+        ]);
+        let probe = |p: &std::path::Path| mock.probe(p);
+        let mut tally = AllocationTally::new(&probe);
+        let target = FolderSizeTarget {
+            path: non_physical(r"C:\root"),
+            ..dir_target(r"C:\root")
+        };
+
+        let totals = measure_target(&fs, &target, None, &|_| {}, None, Some(&mut tally)).unwrap();
+
+        assert_eq!(mock.call_count(), 0);
+        assert_eq!(totals.files, 2);
+        assert_eq!(totals.bytes, 30);
+        assert_eq!(totals.alloc_unknown, totals.files);
+        assert_eq!(totals.allocated, totals.bytes);
+    }
+
+    /// Physical でないファイル対象も probe せず、論理サイズで代用して 1 件を数える。
+    #[test]
+    fn non_physical_file_target_substitutes_logical_size() {
+        let fs = MockFileSystem::new(vec![]);
+        let mock = MockProbe::new(&[(r"C:\root\a.txt", 4096, None)]);
+        let probe = |p: &std::path::Path| mock.probe(p);
+        let mut tally = AllocationTally::new(&probe);
+        let target = FolderSizeTarget {
+            path: non_physical(r"C:\root\a.txt"),
+            ..file_target(r"C:\root\a.txt", 10)
+        };
+
+        let totals = measure_target(&fs, &target, None, &|_| {}, None, Some(&mut tally)).unwrap();
+
+        assert_eq!(mock.call_count(), 0);
+        assert_eq!(totals.alloc_unknown, 1);
+        assert_eq!(totals.allocated, 10);
+    }
+
+    /// 占有モードでは 1 フォルダー内でも途中経過を出す（600 件で 256・512 件目と終端の 3 回）。
+    /// tally 無しはフォルダー境界の 1 回だけ。
+    #[test]
+    fn progress_is_reported_within_a_folder_with_tally() {
+        let fs = MockFileSystem::new(vec![]);
+        let items: Vec<FileItem> = (0..600)
+            .map(|i| file(&format!("f{i}.txt"), r"C:\root", 1))
+            .collect();
+        fs.set_directory_listing(PathBuf::from(r"C:\root"), items);
+        let probe = |_: &std::path::Path| {
+            Ok(FileAllocation {
+                allocated: 4096,
+                link_id: None,
+            })
+        };
+
+        let count = std::cell::Cell::new(0usize);
+        let mut tally = AllocationTally::new(&probe);
+        measure_tree(
+            &fs,
+            &vpath(r"C:\root"),
+            None,
+            &|_| count.set(count.get() + 1),
+            None,
+            Some(&mut tally),
+        )
+        .unwrap();
+        assert!(count.get() >= 3, "実際: {}", count.get());
+
+        count.set(0);
+        measure_tree(
+            &fs,
+            &vpath(r"C:\root"),
+            None,
+            &|_| count.set(count.get() + 1),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(count.get(), 1);
     }
 }

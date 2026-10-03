@@ -4219,30 +4219,15 @@ impl FileJob for FolderSizeJob {
                 None
             };
 
-            // 占有を求められるのはローカル（`Physical`）だけ。それ以外の対象は tally 無しで測り、
-            // 論理サイズで代用したことが但し書きに出るよう件数を `alloc_unknown` へ数える。
-            let physical = matches!(
-                target.path,
-                crate::domain::virtual_path::VirtualPath::Physical(_)
-            );
-            let alloc = if physical { tally.as_mut() } else { None };
-            let substitute = self.on_disk && !physical;
-
+            // Physical でない対象の論理サイズ代用は `measure_target` が担う（tally を渡すだけ）。
             match crate::application::folder_size::measure_target(
                 self.fs.as_ref(),
                 target,
                 Some(ctx.cancellation_token),
                 &report,
                 mask.as_ref(),
-                alloc,
-            )
-            .map(|mut totals| {
-                if substitute {
-                    totals.alloc_unknown += totals.files;
-                    totals.allocated = totals.allocated.saturating_add(totals.bytes);
-                }
-                totals
-            }) {
+                tally.as_mut(),
+            ) {
                 // キャンセルはこの 1 件の失敗ではなくジョブ全体の中断。エントリに畳むと
                 // 「読めなかったフォルダー」として残り、ユーザーが自分で止めたことが失敗に見える。
                 Err(AppError::OperationCancelled) => {

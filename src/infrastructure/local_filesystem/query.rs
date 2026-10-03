@@ -676,7 +676,11 @@ pub fn direct_modified(path: &Path) -> Option<std::time::SystemTime> {
 /// ハードリンクの片側では古い値のままになる。実測: 通常 200000B→200704、NTFS 圧縮→16384、
 /// WOF 圧縮→16384、スパース→0、OneDrive のオンライン専用→0。
 ///
-/// - **`FILE_FLAG_OPEN_REPARSE_POINT` は付けない。** 付けると WOF 圧縮ファイルの値が取れなくなる。
+/// - **最初は `FILE_FLAG_OPEN_REPARSE_POINT` を付けない。** 付けると WOF 圧縮ファイルの値が
+///   取れなくなる。ただし AppExecLink（`%LOCALAPPDATA%\Microsoft\WindowsApps\*.exe`、
+///   tag 0x8000001B）のように reparse を解決できないファイルは `ERROR_CANT_ACCESS_FILE` で
+///   開けないので、「無い」系以外で失敗したときに限り `FILE_FLAG_OPEN_REPARSE_POINT` を足して
+///   1 回だけ開き直し、reparse point 自体の占有（実測 0）を取る。
 /// - 属性だけの（`FILE_READ_ATTRIBUTES`）オープンはクラウドのプレースホルダーを**実体化しない**
 ///   （OneDrive で実測。ダウンロードが走らない）。
 /// - `link_id` は `NumberOfLinks > 1` のときだけ `FileIdInfo` から採る（ボリュームのシリアル,
@@ -688,25 +692,41 @@ pub fn direct_modified(path: &Path) -> Option<std::time::SystemTime> {
 pub fn file_allocation(
     path: &Path,
 ) -> Result<crate::application::folder_size::FileAllocation, AppError> {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileIdInfo,
-        FileStandardInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_STANDARD_INFO, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx,
+        OPEN_EXISTING,
     };
     use windows::core::Owned;
 
     let path_wide = win32_path::existing_item_wide(path);
     unsafe {
-        let handle = CreateFileW(
-            PCWSTR(path_wide.as_ptr()),
-            FILE_READ_ATTRIBUTES.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            None,
-        )
-        .map_err(|e| to_io_error(&e))?;
+        let open = |flags| {
+            CreateFileW(
+                PCWSTR(path_wide.as_ptr()),
+                FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                flags,
+                None,
+            )
+        };
+        let handle = match open(FILE_FLAG_BACKUP_SEMANTICS) {
+            Ok(h) => h,
+            // 「無い」系はそのまま失敗（開き直しても同じ）。
+            Err(e)
+                if e.code() == ERROR_FILE_NOT_FOUND.to_hresult()
+                    || e.code() == ERROR_PATH_NOT_FOUND.to_hresult() =>
+            {
+                return Err(to_io_error(&e));
+            }
+            // reparse を解決できないファイル（AppExecLink 等）は reparse point 自体を開く。
+            Err(_) => open(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .map_err(|e| to_io_error(&e))?,
+        };
         // 所有権を包みに預けて、以後どの経路でも `CloseHandle` を忘れない。
         let handle = Owned::new(handle);
 
@@ -780,6 +800,41 @@ mod tests {
         let fb = file_allocation(&b).expect("b");
         assert!(fa.link_id.is_some(), "リンク数 2 なら Some のはず");
         assert_eq!(fa.link_id, fb.link_id);
+    }
+
+    /// 開けなかった reparse ファイル（AppExecLink 等）も開き直しで `Ok` になる。
+    /// WindowsApps に reparse 属性（0x400）付きのファイルが無い環境では何も検証せず戻る。
+    #[test]
+    fn file_allocation_opens_unresolvable_reparse_files() {
+        use std::os::windows::fs::MetadataExt;
+
+        let Ok(local) = std::env::var("LOCALAPPDATA") else {
+            eprintln!("skip: LOCALAPPDATA が無い");
+            return;
+        };
+        let dir = Path::new(&local).join("Microsoft").join("WindowsApps");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            eprintln!("skip: WindowsApps が読めない");
+            return;
+        };
+        let mut checked = 0;
+        for entry in entries.flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.is_file() && meta.file_attributes() & 0x400 != 0 {
+                let path = entry.path();
+                assert!(
+                    file_allocation(&path).is_ok(),
+                    "開けるはず: {}",
+                    path.display()
+                );
+                checked += 1;
+            }
+        }
+        if checked == 0 {
+            eprintln!("skip: reparse 属性付きのファイルが WindowsApps に無い");
+        }
     }
 
     /// 無いパスは `Err`（呼び出し側が論理サイズで代用する）。

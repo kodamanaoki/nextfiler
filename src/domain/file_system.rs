@@ -582,7 +582,9 @@ impl FileItem {
     /// ジャンクション（0xA0000003）・シンボリックリンク（0xA000000C）・WSL（0xA000001D）等の
     /// 名前代理（`IsReparseTagNameSurrogate`: tag の bit 29）だけが対象。クラウドの
     /// プレースホルダー（OneDrive の 0x9000601A 等）・WOF・重複除去などは名前代理でなく
-    /// 実体なので降りる／数えるべきで、ここでは false。tag が 0（不明。tag を持たない FS を
+    /// 実体なので降りる／数えるべきで、ここでは false（名前代理でない reparse point は、
+    /// クラウド・WOF・重複除去・DFS 0x8000000A・AppExecLink 0x8000001B 等すべて降りる／数える側）。
+    /// tag が 0（不明。tag を持たない FS を
     /// 含む）は従来どおりリンクとみなす保守側に倒す。
     pub fn is_link_reparse_point(&self) -> bool {
         const NAME_SURROGATE: u32 = 0x2000_0000;

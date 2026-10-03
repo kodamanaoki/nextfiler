@@ -377,3 +377,34 @@ fn folder_size_job_with_on_disk_measures_allocation() {
     assert!(totals.allocated > 0, "実際: {}", totals.allocated);
     assert_eq!(totals.alloc_unknown, 0);
 }
+
+/// Physical でない対象は `on_disk: true` でも占有を求められないので、論理サイズで代用して
+/// 完了通知の総計に `alloc_unknown == files` / `allocated == bytes` が乗る。
+#[test]
+fn folder_size_job_on_disk_substitutes_for_non_physical_target() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\cloud"),
+        vec![
+            file_item("a.txt", r"C:\cloud", 10),
+            file_item("b.txt", r"C:\cloud", 20),
+        ],
+    );
+    let target = FolderSizeTarget {
+        path: VirtualPath::Shell(r"C:\cloud".to_string()),
+        ..dir_target(r"C:\cloud", "cloud")
+    };
+    let (mut job, notifier, collected) = size_job(&fs, vec![target]);
+    job.on_disk = true;
+
+    assert!(run(&job, &AtomicBool::new(false)).is_ok());
+
+    let entries = collected.lock().unwrap();
+    let totals = entries[0].outcome.clone().expect("測れるはず");
+    assert_eq!(totals.files, 2);
+    assert_eq!(totals.alloc_unknown, totals.files);
+    assert_eq!(totals.allocated, totals.bytes);
+    let last = notifier.last().1;
+    assert_eq!(last.alloc_unknown, 2);
+    assert_eq!(last.allocated, 30);
+}
