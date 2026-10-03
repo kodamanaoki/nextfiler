@@ -590,8 +590,8 @@ impl FileItem {
     ///
     /// Cloud Files（OneDrive / iCloud）と WOF は reparse に見えないので、ここで止めても中身は
     /// 落ちない。AppExecLink（0 バイトのスタブで、読むと 1920）は既定モードでも見えるが、
-    /// 中身を読めないのでコピー系が飛ばすのは正しい（サイズ計算は 0 バイトとして数えてよいので
-    /// [`Self::is_link_reparse_point`] で降りる側に置く）。pwsh / `fsutil` で `0x9000601A` が
+    /// 中身を読めないのでコピー系が飛ばすのは正しい（サイズ計算はファイルを読まず 0 バイトとして
+    /// 数えてよいので、ファイルだけ [`Self::is_link_reparse_point`] で数える側に置く）。pwsh / `fsutil` で `0x9000601A` が
     /// 見えるのは expose モードだからで、根拠にしない。expose へ切り替えるのは `sync_status.rs`
     /// の中だけで、それ以外のファイルへ広げないことを `tests/placeholder_mode_test.rs` が縛る。
     ///
@@ -626,9 +626,13 @@ impl FileItem {
     /// ジャンクション（0xA0000003）・シンボリックリンク（0xA000000C）・WSL（0xA000001D）等の
     /// 名前代理（`IsReparseTagNameSurrogate`: tag の bit 29）だけが対象。名前代理でない
     /// reparse point（クラウドのプレースホルダー 0x9000601A 等・WOF・重複除去・DFS 0x8000000A・
-    /// AppExecLink 0x8000001B 等）はここでは false で、降りる／数える側になる。
+    /// AppExecLink 0x8000001B 等）はここでは false。
     /// tag が 0（不明。tag を持たない FS を
     /// 含む）は従来どおりリンクとみなす保守側に倒す。
+    ///
+    /// 使うのはフォルダーサイズの**ファイル**の判定だけ（数えるだけで中身を読まないので、
+    /// AppExecLink を 0 バイトとして数えてよい）。フォルダーへ降りるかは、フォルダーサイズも
+    /// [`Self::is_opaque_reparse_point`] で決める（#2409。DFS link へ降りると別の共有を数える）。
     ///
     /// ただし本アプリの既定モードでは Cloud Files と WOF はそもそも reparse に見えない
     /// （[`Self::is_reparse_point`] の表）。この判定と `is_reparse_point()` で結果が分かれるのは、

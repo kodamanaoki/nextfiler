@@ -156,7 +156,7 @@ fn merge_attributes(sfgao: u32, real_attributes: Option<u32>) -> u32 {
 /// シェルのプロパティストアに tag は無い。`tag == 0` は再帰走査の判定
 /// （[`FileItem::is_opaque_reparse_point`] / [`FileItem::is_link_reparse_point`]）で
 /// 保守側＝飛ばす側に倒れるので、載せないと重複除去ファイル（`0x80000013`）が
-/// **フォルダーサイズ**（`is_link_reparse_point` で飛ばす）の合計から落ちる。ShellFS が
+/// **フォルダーサイズ**（ファイルは `is_link_reparse_point` で飛ばす）の合計から落ちる。ShellFS が
 /// 実フォルダーを列挙するのは、Physical へ書き換わらない `shell:Desktop`（名前空間ルート）・
 /// ごみ箱・ごみ箱基点の検索の上で選んだフォルダーを、ジョブがタブの FS のまま降りるとき。
 /// 同じ経路の重複検索・コピーも tag で候補へ入るようになるが、ShellFS は `open_read` を

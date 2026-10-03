@@ -9,9 +9,18 @@
 //! 列挙しかしないので、`list_directory` を持つ FS すべて（ローカル / アーカイブ内 /
 //! クラウド / 接続型）でそのまま動く。
 //!
-//! **名前代理の reparse point（ジャンクション / シンボリックリンク）は降りない。**
-//! 名前代理でない reparse point（AppExecLink など）は通常の項目として降りる・数える（#1481）。
-//! tag を持たない FS（0）は従来どおりリンク扱い。なお OneDrive などクラウドのプレースホルダーは
+//! **フォルダーは、中身を透過的に読めない reparse point には降りない**（#2409。判定は
+//! [`crate::domain::file_system::FileItem::is_opaque_reparse_point`]、コピー・同期・重複検索と
+//! 同じ #2402 の基準）。ジャンクション / シンボリックリンクに加え、DFS link（降りると DFS
+//! クライアントが別の共有を列挙し、選んだ木の外＝別のサーバー・ボリュームの中身まで数える）・
+//! HSM・ProjFS などの名前代理でないフォルダーも飛ばす。透過 tag のフォルダー（expose モードの
+//! Cloud Files）は降りる。DFS 名前空間のルートは 0 バイト＋但し書きになる（リンク先は、その
+//! DFS link 自体を起点に選べば下の例外で測れる）。
+//!
+//! **ファイルは名前代理だけ飛ばす**（[`crate::domain::file_system::FileItem::is_link_reparse_point`],
+//! #1481）。ファイルは数えるだけで中身を読まない（列挙のサイズと、属性オープンでの占有 probe
+//! だけ）ので、AppExecLink は 0 バイトとして、HSM のファイルは論理サイズで数えてよい。
+//! tag を持たない FS（0）はどちらでもリンク扱い。なお OneDrive などクラウドのプレースホルダーは
 //! 本アプリの既定モードでは reparse に見えないので、この区別に関係なく数えられる
 //! （[`crate::domain::file_system::FileItem::is_reparse_point`] の表, #2397）。
 //! `LocalFileSystem` はジャンクションも通常の `Directory` として返すため、辿ると junction cycle
@@ -179,9 +188,10 @@ const ALLOC_PROGRESS_EVERY_FILES: usize = 256;
 ///   **ファイル 1 件ごとにキャンセルを見る**（tally 無しはフォルダー境界のみ）。進捗も
 ///   `ALLOC_PROGRESS_EVERY_FILES` 件ごとに出す。
 ///
-/// 名前代理の reparse point（ジャンクション / シンボリックリンク）には降りない。名前代理でない
-/// reparse point（AppExecLink など）は通常の項目として降りる・数える（#1481）。tag を持たない
-/// FS（0）は従来どおりリンク扱い。
+/// reparse point の扱いはモジュールドキュメントのとおり。フォルダーは
+/// [`FileItem::is_opaque_reparse_point`](crate::domain::file_system::FileItem::is_opaque_reparse_point)
+/// で降りるかを決め（#2409）、ファイルは名前代理だけ飛ばす（#1481）。tag を持たない FS（0）は
+/// どちらでもリンク扱い。
 ///
 /// 再帰ではなく明示スタックで持つのは、深い階層でネイティブスタックを溢れさせないため
 /// （アーカイブやクラウドのパスは Windows のパス長制限に縛られない）。
@@ -223,7 +233,12 @@ pub fn measure_tree(
             if item.file_type == FileType::ParentDir {
                 continue;
             }
-            if item.is_link_reparse_point() {
+            // フォルダーは中身を透過的に読めない reparse point すべてで止め（#2409。DFS link は別の
+            // 共有を数え、HSM・ProjFS は降りると 1920 か取り戻しになる）、ファイルは名前代理だけ
+            // 飛ばす（数えるだけで中身を読まないので、AppExecLink は 0 バイトとして数えてよい。#1481）。
+            if item.is_link_reparse_point()
+                || (item.file_type.is_dir() && item.is_opaque_reparse_point())
+            {
                 totals.skipped_links += 1;
                 continue;
             }
@@ -549,6 +564,119 @@ mod tests {
                 "{d} を列挙してはならない"
             );
         }
+    }
+
+    /// 名前代理でない opaque なフォルダー（DFS link 0x8000000A・HSM 0x80000004・ProjFS
+    /// 0x9000001C）にも降りない（#2409）。DFS link へ降りると DFS クライアントが別の共有を列挙し、
+    /// その中身まで合計に入る。
+    ///
+    /// 落ちる条件: フォルダーの判定を `is_link_reparse_point()` に戻す（子の 1,000,000 バイトが
+    /// 足され、`dirs` にも数える）。
+    #[test]
+    fn opaque_non_surrogate_folders_are_skipped() {
+        let fs = MockFileSystem::new(vec![]);
+        let tagged = [
+            ("dfs", 0x8000_000A),
+            ("hsm", 0x8000_0004),
+            ("projfs", 0x9000_001C),
+        ];
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            tagged
+                .iter()
+                .map(|(name, tag)| dir_tagged(name, r"C:\root", *tag))
+                .collect(),
+        );
+        for (name, _) in tagged {
+            let d = format!(r"C:\root\{name}");
+            fs.set_directory_listing(PathBuf::from(&d), vec![file("huge.bin", &d, 1_000_000)]);
+        }
+
+        let totals = measure(&fs, r"C:\root").unwrap();
+        assert_eq!(
+            totals.bytes, 0,
+            "別の共有・取り戻し先の中身を数えてはならない"
+        );
+        assert_eq!(totals.skipped_links, 3);
+        assert_eq!(totals.dirs, 0, "降りないフォルダーは数に入れない");
+        assert_eq!(totals.unreadable, 0);
+        let calls = fs.get_calls();
+        for (name, _) in tagged {
+            let d = format!(r"C:\root\{name}");
+            assert!(
+                !calls.contains(&crate::tests::mocks::CallLog::ListDirectory(PathBuf::from(
+                    &d
+                ))),
+                "{d} を列挙してはならない"
+            );
+        }
+    }
+
+    /// ファイルは名前代理でない reparse point を数える（#1481 の扱いを #2409 でも保つ）。
+    /// AppExecLink（`Symlink` 型・0x8000001B）は 0 バイト、重複除去（0x80000013）は論理サイズで。
+    ///
+    /// 落ちる条件: ファイル側まで `is_opaque_reparse_point()` で飛ばす（AppExecLink が
+    /// `skipped_links` に入り `files` が減る）。
+    #[test]
+    fn non_surrogate_reparse_files_are_still_counted() {
+        let fs = MockFileSystem::new(vec![]);
+        let tagged_file = |name: &str, file_type: FileType, size: u64, tag: u32| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(r"C:\root").join(name),
+                file_type,
+                size,
+                None,
+                REPARSE | 0x20,
+            )
+            .with_reparse_tag(tag)
+        };
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![
+                tagged_file("app.exe", FileType::Symlink, 0, 0x8000_001B),
+                tagged_file("dedup.bin", FileType::File, 7, 0x8000_0013),
+            ],
+        );
+
+        let totals = measure(&fs, r"C:\root").unwrap();
+        assert_eq!(totals.files, 2, "AppExecLink も重複除去ファイルも数える");
+        assert_eq!(totals.bytes, 7);
+        assert_eq!(totals.skipped_links, 0);
+    }
+
+    /// ファイルでも名前代理（シンボリックリンク 0xA000000C）と tag 0（tag を持たない FS）の
+    /// reparse point は数えずに飛ばす（#1481。#2409 でフォルダーと判定が分かれた後も保つ）。
+    ///
+    /// 落ちる条件: 判定を `is_dir() && is_opaque_reparse_point()` だけにする（ファイル側の
+    /// `is_link_reparse_point()` を落とす。リンクが `files` / `bytes` に入る）。
+    #[test]
+    fn name_surrogate_and_untagged_reparse_files_are_skipped() {
+        let fs = MockFileSystem::new(vec![]);
+        let reparse_file = |name: &str, tag: u32| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(r"C:\root").join(name),
+                FileType::Symlink,
+                123,
+                None,
+                REPARSE | 0x20,
+            )
+            .with_reparse_tag(tag)
+        };
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![
+                reparse_file("link.txt", 0xA000_000C),
+                reparse_file("untagged.txt", 0),
+                file("a.txt", r"C:\root", 10),
+            ],
+        );
+
+        let totals = measure(&fs, r"C:\root").unwrap();
+        assert_eq!(totals.skipped_links, 2);
+        assert_eq!(totals.files, 1, "リンクをファイルとして数えてはならない");
+        assert_eq!(totals.bytes, 10);
     }
 
     /// ユーザーが明示的に選んだ起点は、それ自体が reparse point でも 1 回は降りる。
