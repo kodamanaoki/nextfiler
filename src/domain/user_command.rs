@@ -15,6 +15,11 @@
 //! 差し込まずリテラルとして通す——外部ツールのオプションに `$` が現れることがあり、
 //! そこでエラーにすると「NextFiler が知らない綴りは書けない」ことになるため。
 //!
+//! `%NAME%` は環境変数参照（#1537）。展開は**テンプレートのリテラル部分だけ**で、マクロで
+//! 差し込んだ値には掛けない——ファイル名に `%` を含むパスを壊さないため。`NAME` は `%` を
+//! 含まない非空・空白なしの文字列で、満たさない `%`（`100%`・`50% off`）はリテラルのまま通す。
+//! 未定義の変数は `%NAME%` のまま出る。
+//!
 //! # 右クリックメニューへの露出（#1440）
 //!
 //! 登録ごとに「どの右クリックメニューへ出すか」を [`ContextMenuScope`] で持つ。ここが持つのは
@@ -80,6 +85,24 @@ command_macros! {
     Dir       => "$D",  "user-command-macro-dir",        false, false, "アクティブペインのカレントフォルダー。";
     Marked    => "$MF", "user-command-macro-marked",     true,  true,  "チェック項目すべて（未チェックならカーソル項目）。";
     OtherPane => "$O",  "user-command-macro-other-pane", false, false, "逆ペインのカレントフォルダー。";
+    // 逆ペイン側の項目・入力・アプリ位置は per_item を全部偽にする。per_item が反復するのは
+    // アクティブペインのチェック項目だけで、これらの値は反復しても据え置きのため。
+    OtherFullPath => "$OF", "user-command-macro-other-full-path", false, false, "逆ペインのカーソル項目のフルパス（#1537）。";
+    OtherName => "$OC", "user-command-macro-other-name", false, false, "逆ペインのカーソル項目の名前（拡張子込み, #1537）。";
+    OtherStem => "$OX", "user-command-macro-other-stem", false, false, "逆ペインのカーソル項目の拡張子を除いた名前（#1537）。";
+    OtherMarked => "$MO", "user-command-macro-other-marked", true, false, "逆ペインのチェック項目すべて（未チェックならカーソル項目, #1537）。";
+    Input => "$I", "user-command-macro-input", false, false, "実行時に入力ダイアログで尋ねた文字列（#1537）。";
+    AppDir => "$~", "user-command-macro-app-dir", false, false, "NextFiler の実行ファイルがあるフォルダー（#1537）。";
+}
+
+impl CommandMacro {
+    /// 値が選択状態から来ず、**起動直前に利用者へ尋ねる**マクロか（#1537）。
+    ///
+    /// 尋ねる前は値が存在しないので、「値があるか」の可否判定（`has_value`）の対象から
+    /// 外さなければならない。外さないと `$I` だけの登録が常に起動不可になる。
+    pub const fn is_prompted(self) -> bool {
+        matches!(self, CommandMacro::Input)
+    }
 }
 
 /// 右クリックメニューのスコープを **1 か所** から生成する（#1440）。
@@ -155,10 +178,16 @@ pub enum Token {
     Literal(String),
     /// 値を差し込む位置。
     Macro(CommandMacro),
+    /// 環境変数参照 `%NAME%`（#1537）。NAME は `%` を含まない非空文字列。
+    ///
+    /// 定義されているかはここでは判断しない。解決は infrastructure が行い、未定義なら
+    /// `%NAME%` をそのまま出す。
+    Env(String),
 }
 
 /// 引数テンプレートをトークン列へ分解する。
 ///
+/// `%NAME%` は環境変数参照（[`Token::Env`]）として切り出す。
 /// マクロの照合は**綴りが長いものを優先**する。現在の集合では `$MF` と `$M` のように
 /// 一方が他方の接頭辞になる組み合わせは無いが、将来 `$M` を足したときに `$MF` が
 /// 黙って `$M` + `F` に割れるのを防ぐ（[`ArchiveFormat::matched_extension`] と同じ理由）。
@@ -172,9 +201,32 @@ pub fn parse_template(template: &str) -> Vec<Token> {
     let mut literal = String::new();
     let mut rest = template;
 
-    while let Some(dollar) = rest.find('$') {
-        literal.push_str(&rest[..dollar]);
-        let after = &rest[dollar..];
+    while let Some(at) = rest.find(['$', '%']) {
+        literal.push_str(&rest[..at]);
+        let after = &rest[at..];
+
+        if let Some(after_percent) = after.strip_prefix('%') {
+            // 対の `%` までを NAME 候補にする。対が無い・空・空白入りなら環境変数とみなさず、
+            // 先頭の `%` だけをリテラルにして次の `%` から走査し直す（`50% %PATH%` で PATH を拾う）。
+            let name = after_percent
+                .find('%')
+                .map(|end| &after_percent[..end])
+                .filter(|name| !name.is_empty() && !name.contains(char::is_whitespace));
+            match name {
+                Some(name) => {
+                    if !literal.is_empty() {
+                        tokens.push(Token::Literal(std::mem::take(&mut literal)));
+                    }
+                    tokens.push(Token::Env(name.to_string()));
+                    rest = &after_percent[name.len() + 1..];
+                }
+                None => {
+                    literal.push('%');
+                    rest = after_percent;
+                }
+            }
+            continue;
+        }
 
         if let Some(escaped) = after.strip_prefix("$$") {
             literal.push('$');
@@ -287,6 +339,79 @@ mod tests {
                 "複数値マクロも 1 トークン",
                 "$MF",
                 vec![Token::Macro(CommandMacro::Marked)],
+            ),
+            (
+                "$OF は逆ペインのフルパス",
+                "$OF",
+                vec![Token::Macro(CommandMacro::OtherFullPath)],
+            ),
+            (
+                "小文字でも照合する",
+                "$oc",
+                vec![Token::Macro(CommandMacro::OtherName)],
+            ),
+            (
+                "$OX は逆ペインの拡張子なし名",
+                "$OX",
+                vec![Token::Macro(CommandMacro::OtherStem)],
+            ),
+            (
+                "$MO は逆ペインのチェック項目",
+                "$MO",
+                vec![Token::Macro(CommandMacro::OtherMarked)],
+            ),
+            ("$I は入力", "$I", vec![Token::Macro(CommandMacro::Input)]),
+            (
+                "$~ はアプリのフォルダー",
+                "$~",
+                vec![Token::Macro(CommandMacro::AppDir)],
+            ),
+            (
+                "$~ の後ろのリテラルは続く",
+                "$~\\tools",
+                vec![Token::Macro(CommandMacro::AppDir), literal("\\tools")],
+            ),
+            (
+                "$O の直後が空白なら $O 止まり",
+                "$O F",
+                vec![Token::Macro(CommandMacro::OtherPane), literal(" F")],
+            ),
+            ("$OFX は未知語", "$OFX", vec![literal("$OFX")]),
+            ("$IN は未知語", "$IN", vec![literal("$IN")]),
+            (
+                "環境変数参照",
+                "%PATH%",
+                vec![Token::Env("PATH".to_string())],
+            ),
+            (
+                "環境変数の前後のリテラル",
+                "a%X%b",
+                vec![literal("a"), Token::Env("X".to_string()), literal("b")],
+            ),
+            (
+                "空白入りは環境変数でなく次の % から読み直す",
+                "50% %PATH%",
+                vec![literal("50% "), Token::Env("PATH".to_string())],
+            ),
+            ("%% は空の NAME でリテラル", "%%", vec![literal("%%")]),
+            ("対の無い % はリテラル", "100%", vec![literal("100%")]),
+            (
+                "マクロの直後の % は識別子の続きでない",
+                "$F%X%",
+                vec![
+                    Token::Macro(CommandMacro::FullPath),
+                    Token::Env("X".to_string()),
+                ],
+            ),
+            (
+                "括弧入りの名前も拾う",
+                "%ProgramFiles(x86)%",
+                vec![Token::Env("ProgramFiles(x86)".to_string())],
+            ),
+            (
+                "$$ の後の環境変数は生きる",
+                "$$%X%",
+                vec![literal("$"), Token::Env("X".to_string())],
             ),
             ("$$ は $ 1 文字へ畳む", "$$F", vec![literal("$F")]),
             (
@@ -506,6 +631,12 @@ mod tests {
             (CommandMacro::Dir, false, false),
             (CommandMacro::Marked, true, true),
             (CommandMacro::OtherPane, false, false),
+            (CommandMacro::OtherFullPath, false, false),
+            (CommandMacro::OtherName, false, false),
+            (CommandMacro::OtherStem, false, false),
+            (CommandMacro::OtherMarked, false, true),
+            (CommandMacro::Input, false, false),
+            (CommandMacro::AppDir, false, false),
         ];
         assert_eq!(
             cases.len(),
@@ -524,6 +655,18 @@ mod tests {
                 command_macro.is_multi_valued(),
                 multi,
                 "{} の is_multi_valued",
+                command_macro.spelling()
+            );
+        }
+    }
+
+    #[test]
+    fn only_input_is_prompted() {
+        for command_macro in CommandMacro::ALL {
+            assert_eq!(
+                command_macro.is_prompted(),
+                *command_macro == CommandMacro::Input,
+                "{} の is_prompted",
                 command_macro.spelling()
             );
         }

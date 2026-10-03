@@ -130,6 +130,13 @@ impl MacroValues {
                 .map(|path| path.as_os_str().to_os_string())
                 .collect(),
             CommandMacro::OtherPane => self.one(self.other_pane.as_deref()),
+            // #1537 M2 で実装
+            CommandMacro::OtherFullPath
+            | CommandMacro::OtherName
+            | CommandMacro::OtherStem
+            | CommandMacro::OtherMarked
+            | CommandMacro::Input
+            | CommandMacro::AppDir => Vec::new(),
         }
     }
 
@@ -182,6 +189,8 @@ fn expand(
     for token in tokens {
         match token {
             Token::Literal(text) => out.extend(text.encode_utf16()),
+            // #1537 M2 で実装
+            Token::Env(name) => out.extend(format!("%{name}%").encode_utf16()),
             Token::Macro(command_macro) => {
                 let expanded = values.values(*command_macro);
                 if expanded.is_empty() {
