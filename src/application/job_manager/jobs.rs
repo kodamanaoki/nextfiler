@@ -1721,6 +1721,135 @@ impl FileJob for DeleteJob {
     }
 }
 
+/// リンク作成の Undo（作ったリンクをごみ箱へ送る。#2369）。
+///
+/// op_type は削除と同じ `DELETE_ITEMS`。実体が「ごみ箱へ送って消える」という点で削除そのもので、
+/// 完了通知の扱い（履歴の絞り込み・タグ追従が `deleted_paths` を読む）を既存の削除に乗せるため。
+///
+/// 消す前に、控え（[`LinkIdentity`]）がある項目は今の項目と照合する（ジョブ側で行うので UI を
+/// 塞がない）。同じ項目なら送る。別の項目に入れ替わっていた・確かに無いものは消さずに片付いた
+/// 扱い（`links.settled`）。照会が失敗したものは消さず、`settled` にも入れない（接続が戻って
+/// から再度 Undo で消せる）。控えが無い項目は照合せずに送る（従来どおり）。
+pub struct UndoLinksJob {
+    pub items: Vec<(PathBuf, Option<LinkIdentity>)>,
+    pub fs: Arc<dyn FileSystem>,
+    pub hwnd: Option<isize>,
+}
+
+impl FileJob for UndoLinksJob {
+    fn op_type(&self) -> usize {
+        file_op::DELETE_ITEMS
+    }
+
+    /// 実績は成否に関わらず書く（`DeleteJob` と同じ。途中で失敗しても消えた分は消えている）。
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let mut to_delete: Vec<PathBuf> = Vec::new();
+        let mut absent: Vec<PathBuf> = Vec::new();
+        let mut replaced: Vec<PathBuf> = Vec::new();
+        let mut held: Vec<PathBuf> = Vec::new();
+        let mut cancelled = false;
+        for (i, (link, identity)) in self.items.iter().enumerate() {
+            if ctx
+                .cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                // 残りは確かめていないので消さず、片付いた扱いにもしない。
+                held.extend(self.items[i..].iter().map(|(p, _)| p.clone()));
+                cancelled = true;
+                break;
+            }
+            let Some(identity) = identity else {
+                to_delete.push(link.clone());
+                continue;
+            };
+            match self.fs.get_item(link) {
+                Ok(now) if identity.matches(&now) => to_delete.push(link.clone()),
+                Ok(_) => replaced.push(link.clone()),
+                Err(e) if matches!(e.root_cause(), AppError::PathNotFound(_)) => {
+                    absent.push(link.clone());
+                }
+                Err(e) => {
+                    log::warn!(
+                        "リンクの Undo: 照会に失敗したので消さずに残す: {}: {e}",
+                        link.display()
+                    );
+                    held.push(link.clone());
+                }
+            }
+        }
+
+        let mut trashed: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut deleted_paths: Vec<PathBuf> = Vec::new();
+        let mut deleted_src_fs: Vec<super::SourceFs> = Vec::new();
+        let mut changed_any = false;
+        let mut delete_result: Result<(), AppError> = Ok(());
+        if !to_delete.is_empty() {
+            if let Some(writable) = self.fs.as_writable() {
+                let names: Vec<String> = to_delete.iter().map(|p| item_file_name(p)).collect();
+                let (outcome, result) = writable.delete_items_partial(
+                    &to_delete,
+                    Some(&names),
+                    self.hwnd,
+                    Some(ctx.progress),
+                    Some(ctx.cancellation_token),
+                );
+                changed_any = outcome.deleted_any;
+                deleted_src_fs.extend(std::iter::repeat_n(
+                    super::SourceFs(self.fs.clone()),
+                    outcome.deleted.len(),
+                ));
+                deleted_paths = outcome.deleted;
+                trashed.extend(outcome.trashed.into_iter().map(|t| (t.src, t.trash)));
+                delete_result = result;
+            } else {
+                delete_result = Err(unsupported_write_err());
+            }
+        }
+
+        let mut settled = deleted_paths.clone();
+        settled.extend(absent);
+        settled.extend(replaced.iter().cloned());
+        *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            links: super::LinkUndoFacts {
+                identities: std::collections::HashMap::new(),
+                settled,
+            },
+            item_src_fs: Vec::new(),
+            items: trashed,
+            clean: true,
+            overwrote: false,
+            move_source_retained: false,
+            changed_any,
+            deleted_paths,
+            deleted_src_fs,
+            acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
+        });
+
+        delete_result?;
+        if cancelled {
+            return Err(AppError::OperationCancelled);
+        }
+        if replaced.is_empty() && held.is_empty() {
+            return Ok(());
+        }
+        let names = |paths: &[PathBuf]| {
+            crate::domain::error::summarize_names(paths.iter().map(|p| item_file_name(p)))
+        };
+        Err(AppError::LinkUndoIncomplete {
+            replaced: names(&replaced),
+            held: names(&held),
+        })
+    }
+}
+
+/// パスの末尾の名前（表示・進捗用）。取れなければパス全体。
+fn item_file_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
 /// ごみ箱に送られた項目を元のパスへ復元するジョブ（Delete の Undo 逆操作。#541）。
 ///
 /// 復元は `ShellActionFileSystem::restore_items`（IContextMenu 経由）で行うため、

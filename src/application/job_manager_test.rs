@@ -62,5 +62,7 @@ mod transfer_report_tests;
 mod transfer_timestamps_tests;
 #[path = "job_manager_test/tree_expansion_tests.rs"]
 mod tree_expansion_tests;
+#[path = "job_manager_test/undo_links_tests.rs"]
+mod undo_links_tests;
 #[path = "job_manager_test/virtual_path_cross_fs_tests.rs"]
 mod virtual_path_cross_fs_tests;

@@ -69,7 +69,7 @@ const TRANSFER_REQUESTS: [&str; 4] = [
 /// どちらかへ分類しないと通らない**——4 つの綴りを決め打ちしただけでは、新しい転送系ジョブが
 /// 生えたときに投入地点の検査が黙って素通りする（それでは「4 本目が生えたら赤になる」という
 /// この検査の触れ込みが嘘になる）。
-const NON_TRANSFER_REQUESTS: [&str; 37] = [
+const NON_TRANSFER_REQUESTS: [&str; 38] = [
     // 読み取り・解決だけで、何も作らない。
     "request_cancel",
     "request_list_directory",
@@ -100,6 +100,9 @@ const NON_TRANSFER_REQUESTS: [&str; 37] = [
     // 削除。宛先を持たず、確認は `submit_delete` 側の門番が受け持つ（#1484 の削除 2 種）。
     "request_delete_items",
     "request_delete_items_permanently",
+    // リンク作成の Undo（#2369）。作ったリンクをごみ箱へ送るだけで、削除と同じく宛先を
+    // 持たず、運ぶことも無い。
+    "request_undo_create_links",
     // ごみ箱からの復元。宛先は「元あった場所」で、利用者が選ぶ新しい宛先を持たない。
     "request_restore_items",
     "request_restore_all_items",

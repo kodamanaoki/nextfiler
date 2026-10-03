@@ -663,6 +663,21 @@ pub enum AppError {
         link_left: Option<LeftLink>,
     },
 
+    /// リンク作成の「元に戻す」で、消さずに残したリンクがある（#2369）。
+    ///
+    /// Undo は作成直後の控え（`LinkIdentity`）と今の項目を照合し、**同じ項目だと確かめられた
+    /// ものだけ**をごみ箱へ送る。残すのは 2 種類:
+    ///
+    /// - `replaced` … 別の項目に入れ替わっていた。消すと利用者の（他のプロセスが作った）項目を
+    ///   消してしまう。Undo としては片付いた扱い（再実行しても同じ結果）。
+    /// - `held` … 照会が失敗して同一性を確かめられなかった。消さずに Undo 側へ残すので、接続が
+    ///   戻ってから再度「元に戻す」で消せる。
+    ///
+    /// どちらも空文字列なら無い（両方空では作らない）。値は名前を [`summarize_names`] で
+    /// 畳んだ文字列。操作は続行できるので `Recoverable`。
+    #[error("Some links were not removed by undo{}{}", link_undo_part("replaced by another item", .replaced), link_undo_part("could not be checked", .held))]
+    LinkUndoIncomplete { replaced: String, held: String },
+
     #[error("SMB connection error: {message}")]
     SmbConnectionError {
         message: ErrorDetail,
@@ -734,6 +749,15 @@ pub struct LeftLink {
     /// 元の名前にあるのが作ったリンクだと照合できたか。`false` は照会が失敗して確かめられ
     /// なかった——残っていない可能性もある（#2369）。
     pub confirmed: bool,
+}
+
+/// [`AppError::LinkUndoIncomplete`] の `Display` の 1 区画。空なら空文字列。
+fn link_undo_part(reason: &str, names: &str) -> String {
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!("; {reason}: {names}")
+    }
 }
 
 /// [`AppError::LinkReplaceKeptAside`] の `Display`（ログ・完了通知の生文言）で、巻き戻しで
@@ -912,6 +936,13 @@ impl AppError {
                     }),
                 ..
             } => "error-link-replace-kept-aside-link-maybe-left-no-undo",
+            AppError::LinkUndoIncomplete { replaced, held } => {
+                match (replaced.is_empty(), held.is_empty()) {
+                    (false, true) => "error-link-undo-replaced",
+                    (true, false) => "error-link-undo-held",
+                    _ => "error-link-undo-replaced-and-held",
+                }
+            }
             AppError::SmbConnectionError { .. } => "error-smb-connection",
             AppError::SmbAuthError { .. } => "error-smb-auth",
             AppError::SmbTimeout { .. } => "error-smb-timeout",
@@ -1033,6 +1064,16 @@ impl AppError {
                 }
                 args
             }
+            AppError::LinkUndoIncomplete { replaced, held } => {
+                let mut args = Vec::new();
+                if !replaced.is_empty() {
+                    args.push(("replaced", replaced.clone().into()));
+                }
+                if !held.is_empty() {
+                    args.push(("held", held.clone().into()));
+                }
+                args
+            }
             AppError::SmbConnectionError { message, .. } => vec![("message", message.clone())],
             AppError::SmbAuthError { server } => vec![("server", server.clone().into())],
             AppError::SmbTimeout { server } => vec![("server", server.clone().into())],
@@ -1067,6 +1108,7 @@ impl AppError {
             | AppError::LinkPrivilegeRequired
             | AppError::HardLinkAcrossVolumes
             | AppError::LinkReplacesSource(_)
+            | AppError::LinkUndoIncomplete { .. }
             | AppError::SplitTooManyParts(_)
             | AppError::SplitPartsMissing(_)
             // 無効化済み FS への操作は、利用者が自分で切断・削除した結果なので確認を求めない
@@ -1344,6 +1386,47 @@ mod tests {
                     undoable.is_some_and(|(undoable, _)| undoable),
                     "{locale} の {key}: {line}"
                 );
+            }
+        }
+    }
+
+    /// `LinkUndoIncomplete` が残した種類で文言を選び、両言語の文言がその引数をすべて参照して
+    /// いること（#2369）。キーの取り違え・引数名の誤記で落ちる。重大度は操作を続けられる
+    /// `Recoverable`。
+    #[test]
+    fn link_undo_incomplete_picks_a_key_and_both_locales_use_its_args() {
+        let sources = [
+            ("en", include_str!("../../assets/i18n/en/nextfiler.ftl")),
+            ("ja", include_str!("../../assets/i18n/ja/nextfiler.ftl")),
+        ];
+        let cases = [
+            ("a.txt", "", "error-link-undo-replaced"),
+            ("", "b.txt", "error-link-undo-held"),
+            ("a.txt", "b.txt", "error-link-undo-replaced-and-held"),
+        ];
+        for (replaced, held, key) in cases {
+            let err = AppError::LinkUndoIncomplete {
+                replaced: replaced.into(),
+                held: held.into(),
+            };
+            assert_eq!(err.message_key(), key);
+            assert_eq!(err.severity(), ErrorSeverity::Recoverable);
+            assert_eq!(
+                err.message_args().len(),
+                usize::from(!replaced.is_empty()) + usize::from(!held.is_empty())
+            );
+            for (locale, src) in sources {
+                let prefix = format!("{key} = ");
+                let line = src
+                    .lines()
+                    .find(|l| l.starts_with(&prefix))
+                    .unwrap_or_else(|| panic!("{locale} に {key} があること"));
+                for (arg, _) in err.message_args() {
+                    assert!(
+                        line.contains(&format!("{{${arg}}}")),
+                        "{locale} の {key} が {arg} を参照すること: {line}"
+                    );
+                }
             }
         }
     }
