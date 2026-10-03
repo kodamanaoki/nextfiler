@@ -310,7 +310,7 @@ impl StatusUiController {
         // パンくずのセグメント列と COMBOBOX の文字は同じ 1 か所で決める（#2415）。別々に
         // 組むと Shell の場所で COMBOBOX だけが表示名になり、見えているパンくずは解析名の
         // まま食い違った。タグ名（#1318）・Shell の表示名の載せ直しもこの中。
-        let shell_fs = state.services.shell_fs.clone();
+        let shell_fs = &state.services.shell_fs;
         let crate::presentation::breadcrumb::AddressBarView {
             segments,
             text: display_name,
@@ -1460,6 +1460,28 @@ mod tests {
             Some("D:\\".to_string()),
             "a non-disk path leaves the previous selection in place (no C: fallback here)"
         );
+    }
+
+    /// #2415: Shell の現在地では `services.shell_fs` の表示名がアドレス欄へ届くこと。
+    ///
+    /// パンくずと COMBOBOX は同じ `breadcrumb::address_bar_view` の結果から配るので、両者の
+    /// 一致と Shell セグメントの載せ直しはそちらのテストが見る。ここが見るのは**本番側の結線**
+    /// ——`shell_fs.get_display_name` を渡しているか（`|_| None` へ化けると「デスクトップ」が
+    /// 消えて `shell:Desktop` に落ちる）。パンくず自体は実 HWND を要る具象型
+    /// （`BreadcrumbBar`）で差し替えられないため、同じ結果を受け取る COMBOBOX で観測する。
+    #[test]
+    fn refresh_address_drive_bar_shows_the_shell_display_name() {
+        let fs = Arc::new(
+            MockFileSystem::new(vec![]).with_display_name("shell:Desktop", "デスクトップ"),
+        );
+        let mut state = create_test_state_with_fs(fs);
+        navigate_to(&mut state, VirtualPath::from_string("shell:Desktop"));
+        let address_bar = MockAddressBar::new();
+        state.ui.ui_components.address_bar = Some(Box::new(address_bar.clone()));
+
+        StatusUiController::refresh_address_drive_bar(&mut state, true);
+
+        assert_eq!(address_bar.path(), "デスクトップ");
     }
 
     /// フィルターモード中は `force` に関わらず全体が抑止され、DriveBar 同期も走らないこと。

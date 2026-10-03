@@ -90,9 +90,6 @@ pub fn apply_tag_labels(segments: &mut [BreadcrumbSegment], store: Option<&TagMa
     }
 }
 
-/// `current` のパンくずセグメント列を、**最上位の祖先が先頭・`current` 自身が末尾**で返す。
-///
-/// 戻り値は必ず 1 要素以上（最低でも `current` 自身）を含む。
 /// 現在地からアドレス欄に出すもの一式（[`address_bar_view`] の結果）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct AddressBarView {
@@ -113,9 +110,12 @@ pub struct AddressBarView {
 /// - Shell のセグメントは `shell_name` が引けた名前を [`display_safe`] に通して載せる。
 ///   引けない（空も含む）ときは [`segment_label`] のまま——空ラベルは作らない（#1073）。
 ///   移動先は `target`（`VirtualPath`）が持つので、名前に置き換えても行き先は変わらない。
-/// - 現在地（葉）の表示名は 1 回だけ引いて、末尾セグメントと COMBOBOX で共有する
-///   （COM 呼び出しの回数を従来の COMBOBOX と同じに保つ）。祖先に Shell がある入れ子
-///   （コントロール パネルの下位など）だけが追加で引く。
+/// - 現在地（葉）の表示名は 1 回だけ引いて、末尾セグメントと COMBOBOX で共有する。
+///   呼ぶ側（`refresh_address_drive_bar`）は COMBOBOX の編集中スキップより**前に**これを呼ぶ
+///   ——パンくずは編集中も追従させるので、葉の 1 回は編集中でも引く。祖先に Shell がある
+///   入れ子（コントロール パネルの下位など）は、Shell の祖先 1 つにつき 1 回ずつ追加で引く。
+///   祖先は `VirtualPath::parent()` が `\` で切った文字列なので、解析名として引けなければ
+///   `None` で従来のラベルへ落ちる。
 /// - COMBOBOX の文字の決定順は従来どおり「セクションのローカライズ名 → Shell の表示名 →
 ///   `address_bar_path()`」。こちらは編集の初期値なので無害化しない。
 /// - タグ集約のセグメントは [`apply_tag_labels`] がタグ名へ載せ直す。
@@ -152,6 +152,9 @@ pub fn address_bar_view(
     AddressBarView { segments, text }
 }
 
+/// `current` のパンくずセグメント列を、**最上位の祖先が先頭・`current` 自身が末尾**で返す。
+///
+/// 戻り値は必ず 1 要素以上（最低でも `current` 自身）を含む。
 pub fn build_segments(current: &VirtualPath) -> Vec<BreadcrumbSegment> {
     ancestor_chain(current)
         .into_iter()
