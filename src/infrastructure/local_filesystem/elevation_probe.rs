@@ -93,6 +93,31 @@ impl Drop for Sandbox {
     }
 }
 
+/// 絞った DACL を Drop で戻す（panic しても `TempDir` が消せるように）。
+struct AclReset(PathBuf);
+
+impl Drop for AclReset {
+    fn drop(&mut self) {
+        let _ = Command::new("icacls")
+            .arg(&self.0)
+            .args(["/reset", "/T", "/C", "/Q"])
+            .output();
+    }
+}
+
+/// フォルダー配下の読み取り専用属性を Drop で外す（panic しても `TempDir` が消せるように）。
+/// 改名された後の項目も拾うよう、ファイルでなくフォルダーを持つ。
+struct ReadonlyReset(PathBuf);
+
+impl Drop for ReadonlyReset {
+    fn drop(&mut self) {
+        let _ = Command::new("attrib")
+            .args(["-r", "/s"])
+            .arg(self.0.join("*"))
+            .output();
+    }
+}
+
 /// 観測した 1 枚の窓。
 #[derive(Debug, Clone)]
 struct SeenWindow {
@@ -1436,7 +1461,10 @@ fn probe_link_replace_both_deletes_fail() {
         std::fs::create_dir(&dir).unwrap();
         let existing = dir.join("x.txt");
         std::fs::write(&existing, b"old").unwrap();
-        if dropbox {
+        // 戻しは Drop の逆順で走る: 開いたハンドル → DACL → 読み取り専用属性 → `TempDir`。
+        // ドロップボックス ACL の下では属性を書き換えられないので、属性のガードを先に宣言する。
+        let _readonly_reset = readonly.then(|| ReadonlyReset(dir.clone()));
+        let _acl_reset = dropbox.then(|| {
             let out = Command::new("icacls")
                 .arg(&dir)
                 .args([
@@ -1447,6 +1475,7 @@ fn probe_link_replace_both_deletes_fail() {
                 ])
                 .output()
                 .unwrap();
+            let reset = AclReset(dir.clone());
             assert!(out.status.success(), "{out:?}");
             let out = Command::new("icacls")
                 .arg(&existing)
@@ -1454,7 +1483,8 @@ fn probe_link_replace_both_deletes_fail() {
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{out:?}");
-        }
+            reset
+        });
         if readonly {
             let mut p = std::fs::metadata(&existing).unwrap().permissions();
             p.set_readonly(true);
@@ -1540,15 +1570,6 @@ fn probe_link_replace_both_deletes_fail() {
             .collect();
         names.sort();
         println!("  dir の中身: {names:?}");
-
-        let _ = Command::new("icacls")
-            .arg(&dir)
-            .args(["/reset", "/T", "/C", "/Q"])
-            .output();
-        let _ = Command::new("attrib")
-            .args(["-r", "/s"])
-            .arg(dir.join("*"))
-            .output();
     }
 }
 
@@ -1931,17 +1952,6 @@ fn probe_new_item_uac_denied() {
 fn probe_restore_abnormal_name_after_acl_change() {
     use crate::domain::error::AppError;
     use crate::domain::file_system::RenameIntent;
-
-    /// 絞った DACL を Drop で戻す（panic しても `TempDir` が消せるように）。
-    struct AclReset(PathBuf);
-    impl Drop for AclReset {
-        fn drop(&mut self) {
-            let _ = Command::new("icacls")
-                .arg(&self.0)
-                .args(["/reset", "/T", "/C", "/Q"])
-                .output();
-        }
-    }
 
     let _com = ComScope::new();
     let tmp = tempfile::tempdir().expect("tempdir");
