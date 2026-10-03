@@ -814,10 +814,7 @@ impl FileOperationController {
         // （#2408）。カレントの解析名（`::{GUID}`）は戻し転送の宛先にならない。`shell:Desktop`
         // はユーザーとパブリックのデスクトップが混在するので、親が全件で一致するときだけ
         // 返し、割れていれば 1 つに定まらない（`None`＝非可逆の記録）。
-        if focused == FocusedPane::ListView
-            && current_path.is_shell()
-            && !current_path.is_recycle_bin()
-        {
+        if focused == FocusedPane::ListView && Self::is_shell_listing(&current_path) {
             let entries = Self::pane_selection_entries(state);
             let mut parents = entries.iter().map(|(p, _, _, _)| p.parent());
             let first = parents.next().flatten()?;
@@ -3642,7 +3639,7 @@ impl FileOperationController {
                 // 元の名前では見つからない。複製・移動の出所にできないので、空の宛先フォルダーを
                 // 残す前に入口で断る（#2408。戻すのは「元に戻す」の仕事）。
                 return Err(SourceResolveFailure::RecycleBinItems);
-            } else if current.is_shell() {
+            } else if Self::is_shell_listing(&current) {
                 // Shell 一覧（`shell:Desktop` 等）の行の `FileItem.path` は
                 // `SIGDN_DESKTOPABSOLUTEPARSING`＝実ファイルシステムのパス（#1564）なのに、
                 // ペインの FS は読み書きの能力を持たない `ShellFileSystem`。そのまま出所にすると
@@ -3842,6 +3839,27 @@ impl FileOperationController {
             });
         }
         Ok(sources)
+    }
+
+    /// カレントが **Shell 一覧**（`shell:Desktop` 等の [`VirtualPath::Shell`]、ごみ箱を除く）か
+    /// （#2408）。行の解析名は実パスで、ペインの `ShellFileSystem` ではなくローカル FS で運ぶ。
+    ///
+    /// ごみ箱と判定されない綴り（`shell:RecycleBinFolder` の直打ち）はここを真で通る。その行は
+    /// 内部表現なので、出所の解決（[`Self::shell_listing_sources`]）と `CF_HDROP` の組み立て
+    /// （[`Self::drag_source_local_paths`]）が**行側で**断る。
+    fn is_shell_listing(current: &VirtualPath) -> bool {
+        current.is_shell() && !current.is_recycle_bin()
+    }
+
+    /// 一覧の行が、カレントの FS ではなく**行ごとに実 FS を引く**一覧か（#1644 / #2408）。
+    /// 横断集約一覧（`pinned://` / `tag://{id}`）と Shell 一覧の 2 つ。
+    ///
+    /// コマンドの有効判定（`CommandContext::rows_resolve_own_fs`）の材料。転送の出所解決
+    /// （[`Self::selection_sources_inner`]）が per-item に解く一覧と**同じ集合**を答える——ずれると、
+    /// 移動・削除が「実行すれば成立するのにメニューでは淡色」（またはその逆）になる。
+    pub(crate) fn rows_resolve_own_fs(current: &VirtualPath) -> bool {
+        crate::application::navigator::is_cross_fs_listing(current)
+            || Self::is_shell_listing(current)
     }
 
     /// Shell 一覧（`shell:Desktop` 等）の選択を、実パスの行ごとにローカル FS の出所へ写す（#2408）。
@@ -5603,9 +5621,9 @@ impl FileOperationController {
             state.ui.pane_manager.panes[active_index].get_current_path(),
         );
         // Shell 一覧（ごみ箱を除く）の行も実パス（#2408）。現在 FS は `ShellFileSystem` なので
-        // 同じ理由で通す。ごみ箱の行は `$Recycle.Bin` の内部表現なので載せない。
-        let current_path = state.ui.pane_manager.panes[active_index].get_current_path();
-        let is_shell_listing = current_path.is_shell() && !current_path.is_recycle_bin();
+        // 同じ理由で通す。ごみ箱の行は `$Recycle.Bin` の内部表現なので載せない（下の行側の判定）。
+        let is_shell_listing =
+            Self::is_shell_listing(state.ui.pane_manager.panes[active_index].get_current_path());
         if !is_pinned_listing
             && !is_shell_listing
             && !is_same_filesystem(src_fs.as_ref(), state.services.file_system.as_ref())
@@ -5614,6 +5632,17 @@ impl FileOperationController {
         }
         let items = Self::get_selected_items(state);
         if items.is_empty() || !items.iter().all(|(p, _)| p.is_absolute()) {
+            return None;
+        }
+        // ごみ箱の内部表現（`C:\$Recycle.Bin\{SID}\$R…`）の行が 1 件でもあれば載せない（#2408）。
+        // カレントの綴りでは判定しきれない——アドレス欄へ直打ちした `shell:RecycleBinFolder` は
+        // `is_recycle_bin` が偽で上の Shell 一覧の扱いを通る。載せると外部へ難読名のまま運ばれ、
+        // 移動なら `$I` の記録を残したまま実体だけが消える。判定は転送の出所（`shell_listing_sources`）
+        // と同じ行側の述語。
+        if items
+            .iter()
+            .any(|(p, _)| crate::domain::virtual_path::is_recycle_bin_internal_path(p))
+        {
             return None;
         }
         Some(items.into_iter().map(|(p, _)| p).collect())
@@ -14004,6 +14033,21 @@ mod tests {
         );
         assert!(
             FileOperationController::drag_source_virtual_entries(&bin, HWND::default()).is_none()
+        );
+
+        // アドレス欄へ直打ちした `shell:RecycleBinFolder` はカレントがごみ箱と判定されない
+        // （PR#2413 レビュー）。行が内部表現なら、カレントの綴りによらず CF_HDROP に載せない。
+        let alias = shell_source_state(
+            Arc::new(MockFileSystem::new(vec![])),
+            VirtualPath::from_string("shell:RecycleBinFolder"),
+            &[DESKTOP_ROW, BIN_ROW],
+        );
+        assert!(
+            FileOperationController::drag_source_local_paths(&alias).is_none(),
+            "別名で開いたごみ箱の行も CF_HDROP に載せない"
+        );
+        assert!(
+            FileOperationController::drag_source_virtual_entries(&alias, HWND::default()).is_none()
         );
     }
 

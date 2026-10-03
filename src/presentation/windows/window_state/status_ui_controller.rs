@@ -664,12 +664,11 @@ impl StatusUiController {
                 FocusedPane::ListView => writable,
                 FocusedPane::TreeView => true,
             },
-            // 横断集約一覧（#1644）。項目の FS はカレント（読み取り専用のセクション疑似 FS）では
-            // ないので、`target_writable` が偽でも移動できる。ツリーと同じ「一致が確定しない
-            // ときは真のまま通す」扱いにするための材料で、判定はパスの形だけを見る。
-            // 検索結果は含めない——あちらの対象 FS はペインの `SearchFileSystem` そのもので、
-            // `target_writable` が既に正しく答えている。
-            cross_fs_listing: crate::application::navigator::is_cross_fs_listing(
+            // 横断集約一覧（#1644）と Shell 一覧（#2408）。項目の FS はカレント（読み取り専用の
+            // セクション疑似 FS／`ShellFileSystem`）ではないので、`target_writable` が偽でも
+            // 移動・削除できる。ツリーと同じ「一致が確定しないときは真のまま通す」扱いにする
+            // ための材料で、判定はパスの形だけを見る。述語は転送の出所解決と同じ 1 か所。
+            rows_resolve_own_fs: FileOperationController::rows_resolve_own_fs(
                 pane.get_current_path(),
             ),
             has_parent: pane.get_current_path().parent().is_some(),
@@ -1177,6 +1176,57 @@ mod tests {
             tree.target_writable,
             "ツリーの対象は別 FS を指しうるので、ここでは塞がない"
         );
+    }
+
+    /// Shell 一覧（`shell:Desktop` 等）の行はローカル FS で運ぶので、カレントの FS
+    /// （`ShellFileSystem`、書き込み不可）に引きずられず移動・削除が有効になる（#2408）。
+    /// リネーム等の per-item 経路の無いコマンドは淡色のまま。ごみ箱は対象外。
+    ///
+    /// 文脈の材料が `is_cross_fs_listing` だけを見る旧形だと `rows_resolve_own_fs` が偽で、
+    /// 実行すれば成立する移動・削除がメニュー・パレット・右クリックで押せないまま落ちる。
+    #[test]
+    fn move_and_delete_open_up_inside_a_shell_listing() {
+        use crate::presentation::command_registry::enabled;
+        use crate::presentation::components::menu;
+        use crate::tests::mocks::MockReadOnlyFs;
+
+        let mut state = create_test_state();
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+        tab.navigator
+            .set_current_path_for_test(VirtualPath::from_shell(
+                "::{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}".to_string(),
+            ));
+        tab.navigator
+            .set_current_fs_for_test(Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![]))));
+
+        let ctx = StatusUiController::command_context(&state);
+        assert!(!ctx.target_writable, "前提: カレントの FS は書き込み不可");
+        assert!(ctx.rows_resolve_own_fs, "Shell 一覧の行は実 FS を引く");
+        // 対象の有無は一覧ビューの選択で決まる（テスト状態には一覧が無い）ので、ここで立てる。
+        let ctx = crate::presentation::command_registry::CommandContext {
+            has_target: true,
+            ..ctx
+        };
+        for id in [
+            menu::IDM_EDIT_MOVE,
+            menu::IDM_EDIT_DELETE,
+            menu::IDM_EDIT_DELETE_PERMANENT,
+        ] {
+            assert!(enabled(id, &ctx), "Shell 一覧で id={id} が淡色のまま");
+        }
+        for id in [menu::IDM_EDIT_RENAME, menu::IDM_BATCH_RENAME] {
+            assert!(!enabled(id, &ctx), "Shell 一覧で id={id} まで開いている");
+        }
+
+        // ごみ箱は含めない（削除は `in_recycle_bin` 側の専用経路、移動は出所にならない）。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_shell(
+                crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+            ));
+        assert!(!StatusUiController::command_context(&state).rows_resolve_own_fs);
     }
 
     /// ツリーへフォーカスが移っただけ（選択は動かない）でも、コマンド可否が
