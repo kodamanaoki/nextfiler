@@ -155,21 +155,33 @@ fn merge_attributes(sfgao: u32, real_attributes: Option<u32>) -> u32 {
 ///
 /// シェルのプロパティストアに tag は無い。`tag == 0` は再帰走査の判定
 /// （[`FileItem::is_opaque_reparse_point`] / [`FileItem::is_link_reparse_point`]）で
-/// 保守側＝飛ばす側に倒れるので、載せないと重複除去ファイル（`0x80000013`）がフォルダーサイズや
-/// 重複検索から黙って落ちる。ShellFS が実フォルダーを列挙するのは、Physical へ書き換わらない
-/// `shell:Desktop`（名前空間ルート）・ごみ箱・ごみ箱基点の検索の上で選んだフォルダーを、
-/// ジョブがタブの FS のまま降りるとき。
+/// 保守側＝飛ばす側に倒れるので、載せないと重複除去ファイル（`0x80000013`）が
+/// **フォルダーサイズ**（`is_link_reparse_point` で飛ばす）の合計から落ちる。ShellFS が
+/// 実フォルダーを列挙するのは、Physical へ書き換わらない `shell:Desktop`（名前空間ルート）・
+/// ごみ箱・ごみ箱基点の検索の上で選んだフォルダーを、ジョブがタブの FS のまま降りるとき。
+/// 同じ経路の重複検索・コピーも tag で候補へ入るようになるが、ShellFS は `open_read` を
+/// 持たないので中身を読む段で失敗する（#2408）。
 ///
-/// 解析名が絶対パス（実ファイルシステムの項目）のときだけ、ローカルの単項目取得
-/// （`FindFirstFileW` 1 回）で引く。`::{…}` 形の名前空間項目は対象外。REPARSE 付きの項目に
-/// 限るので、一覧のほとんどの行は追加の I/O を踏まない。
+/// 照会はローカルの単項目取得（`FindFirstFileW` 1 回）。**UI スレッドから呼ばれる
+/// `get_item` でも走る**ので、[`needs_reparse_tag_lookup`] が真の行（REPARSE 付き・実パス）に
+/// 限る。照会に失敗したら 0（保守側）。
 fn reparse_tag_of(path: &Path, attributes: u32) -> u32 {
-    if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 || !path.is_absolute() {
+    if !needs_reparse_tag_lookup(path, attributes) {
         return 0;
     }
     crate::infrastructure::local_filesystem::query::get_item(path)
         .map(|item| item.reparse_tag)
         .unwrap_or(0)
+}
+
+/// [`reparse_tag_of`] が照会する価値のある行か（#2407）。**I/O を触らない**。
+///
+/// 実属性に REPARSE_POINT が無い行（一覧のほとんど。ごみ箱は数千行になる）と、解析名が
+/// 絶対パスでない名前空間項目（`::{…}`）は照会しない。この足切りを外しても照会結果は
+/// 0 のままで値の上では区別できないため、`only_reparse_rows_with_a_real_path_are_looked_up`
+/// で直接縛る。
+fn needs_reparse_tag_lookup(path: &Path, attributes: u32) -> bool {
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && path.is_absolute()
 }
 
 /// [`page_like_namespace_folder`] を測る価値があるかの足切り（#1580）。**COM を触らない**。
@@ -1044,7 +1056,7 @@ mod live_shell_tests {
     ///
     /// プロパティストアは tag を持たないので、載らないと `tag == 0` が走査の判定で保守側
     /// （飛ばす側）へ倒れ、重複除去ファイルが `shell:Desktop` やごみ箱で選んだフォルダーの
-    /// フォルダーサイズ・重複検索から落ちる。リンク系の tag（AF_UNIX）とジャンクションは
+    /// フォルダーサイズから落ちる。リンク系の tag（AF_UNIX）とジャンクションは
     /// 実 tag が載ったうえで今までどおり飛ばす側に残ることも見る（tag を一律に透過扱いへ
     /// 倒す取り違えはここで落ちる）。合成 tag のファイルは読むと 1920 なので内容は読まない。
     ///
@@ -1811,6 +1823,34 @@ mod tests {
     /// **電源オプションとプログラムと機能は同じ値**なので、この純粋関数では区別できない——
     /// それが分かることこそがこのテストの意味で、区別は
     /// [`page_like_namespace_folder`] の実 COM 側でしか付かない。
+    /// 照会は REPARSE 付き・実パスの行だけ（#2407）。外すと一覧の全行・UI スレッドの
+    /// `get_item` に `FindFirstFileW` が 1 回ずつ増えるが、結果の tag は 0 のままで他の
+    /// テストでは区別できない。
+    #[test]
+    fn only_reparse_rows_with_a_real_path_are_looked_up() {
+        const REPARSE: u32 = FILE_ATTRIBUTE_REPARSE_POINT.0;
+        let real = Path::new(r"C:\Users\u\Desktop\f.bin");
+        let bin = Path::new(r"C:\$Recycle.Bin\S-1-5-21-1\$Rabc.bin");
+        let namespace = Path::new("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+        assert!(needs_reparse_tag_lookup(real, REPARSE));
+        assert!(
+            needs_reparse_tag_lookup(bin, REPARSE | 0x20),
+            "ごみ箱の行も実パス"
+        );
+        assert!(
+            !needs_reparse_tag_lookup(real, 0x20),
+            "REPARSE 無しは照会しない"
+        );
+        assert!(
+            !needs_reparse_tag_lookup(namespace, REPARSE),
+            "名前空間項目は照会しない"
+        );
+        assert!(!needs_reparse_tag_lookup(
+            Path::new("shell:Desktop"),
+            REPARSE
+        ));
+    }
+
     #[test]
     fn only_non_filesystem_folders_are_probed() {
         // 実測（開発機・2026-08-15。`SFGAO_VALIDATE` 以外の全ビット）。
