@@ -574,8 +574,8 @@ impl FileItem {
     /// （`FILE_ATTRIBUTE_REPARSE_POINT == 0x400`）を直接照合する。
     ///
     /// **再帰走査（コピー・移動・同期・エクスポート・フラット表示・検索・空フォルダー／重複検索・
-    /// D&D の収集）がこれで一律に「降りない／飛ばす」のは、名前代理でない reparse point を
-    /// 取りこぼさないことを確かめたうえでの判断である（#2397）。** 本アプリのプロセス既定の
+    /// D&D の収集）がこれで一律に「降りない／飛ばす」のは、Cloud Files（OneDrive / iCloud）と
+    /// WOF を取りこぼさないことを確かめたうえでの判断である（#2397）。** 本アプリのプロセス既定の
     /// プレースホルダー互換モードは `PHCM_DISGUISE_PLACEHOLDER` で、`list_directory`
     /// （`FindFirstFileW`）では次のように見える（2026-10-03 実測。Everything 経由の検索結果も同じ）。
     ///
@@ -589,10 +589,13 @@ impl FileItem {
     /// | AppExecLink（`WindowsApps` の `*.exe`） | `0x420`・tag `0x8000001B` | 有り |
     ///
     /// Cloud Files（OneDrive / iCloud）と WOF は reparse に見えないので、ここで止めても中身は
-    /// 落ちない。名前代理でないのに見えるのは AppExecLink（0 バイトのスタブで、読むと 1920）
-    /// などで、これは飛ばす側が正しい。pwsh / `fsutil` で `0x9000601A` が見えるのは expose
-    /// モードだからで、根拠にしない。expose を許すのは `sync_status.rs` の属性照会 1 回だけで、
-    /// それ以外へ広げないことを `tests/placeholder_mode_test.rs` が縛る。
+    /// 落ちない。AppExecLink（0 バイトのスタブで、読むと 1920）は既定モードでも見えるが、
+    /// 中身を読めないのでコピー系が飛ばすのは正しい（サイズ計算は 0 バイトとして数えてよいので
+    /// [`Self::is_link_reparse_point`] で降りる側に置く）。**それ以外の名前代理でない tag
+    /// （重複除去 0x80000013・DFS 0x8000000A・HSM 等）は未実測**で、既定モードでも見える
+    /// 環境ではここで飛ばされ、中身が落ちうる。pwsh / `fsutil` で `0x9000601A` が見えるのは
+    /// expose モードだからで、根拠にしない。expose へ切り替えるのは `sync_status.rs` の中だけで、
+    /// それ以外のファイルへ広げないことを `tests/placeholder_mode_test.rs` が縛る。
     pub fn is_reparse_point(&self) -> bool {
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
         self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -609,7 +612,7 @@ impl FileItem {
     ///
     /// ただし本アプリの既定モードでは Cloud Files と WOF はそもそも reparse に見えない
     /// （[`Self::is_reparse_point`] の表）。この判定と `is_reparse_point()` で結果が分かれるのは、
-    /// 実際には AppExecLink のように既定モードでも見える名前代理でない tag だけである。
+    /// 既定モードでも見える名前代理でない tag（実測で確かめたのは AppExecLink だけ）である。
     pub fn is_link_reparse_point(&self) -> bool {
         const NAME_SURROGATE: u32 = 0x2000_0000;
         self.is_reparse_point() && (self.reparse_tag == 0 || self.reparse_tag & NAME_SURROGATE != 0)

@@ -2775,7 +2775,7 @@ Google Drive / Box は項目 ID）。表示やクリップボードへ出す正�
     なるためである。ただし**ユーザーが明示的に選んだ起点だけは、それ自体が reparse point でも
     1 回降りる**（「このジャンクションの中身は何バイトか」に 0 と答えるのは答えになっていない）。
   - 名前代理かどうかは reparse tag の `IsReparseTagNameSurrogate`（bit 29）で決める（#1481）。
-    名前代理でない reparse point（AppExecLink など）は実体なので、通常の項目として降りて数える。
+    名前代理でない reparse point（AppExecLink など）はリンクではないので、通常の項目として降りて数える（中身を読めない AppExecLink も 0 バイトとして数える）。
     tag を持たない FS（`0`）の reparse point は従来どおりリンクとして飛ばす。OneDrive などクラウドの
     プレースホルダーは、本アプリの既定のプレースホルダー互換モードでは reparse point に見えない
     ので、この区別に関係なく数えられる（#2397。pwsh / `fsutil` で tag `0x9000601A` が見えるのは
