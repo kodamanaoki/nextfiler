@@ -95,6 +95,7 @@ toast-user-command-none-for-target = 選択中の項目に一致する外部コ�
 toast-user-command-local-only = 外部コマンドに渡せるのはローカル項目だけです
 toast-user-command-missing-value = { $macro_name } に渡せる対象がありません
 toast-user-command-failed = 外部コマンドを起動できませんでした
+toast-user-command-multi-valued-workdir = 作業ディレクトリの { $macro_name } が複数の項目を指しています（作業ディレクトリは 1 つだけです）
 toast-user-command-unknown-alias = 割り当て先のユーザーコマンドが見つかりません
 user-commands-truncated = ほか { $count } 件は表示していません
 user-command-input-title = { $name } への入力

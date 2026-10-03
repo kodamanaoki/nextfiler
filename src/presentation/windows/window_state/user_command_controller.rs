@@ -315,6 +315,9 @@ enum UserCommandBlocked {
     NotLocal,
     /// 使っているマクロの値が今の状態から取れない（1 ペイン表示で `$O` を使う等）。
     Missing(CommandMacro),
+    /// 作業ディレクトリのマクロ（`$MF` / `$MO`）が複数の項目を指している（#2395）。
+    /// 作業ディレクトリは 1 つしか受け取れない。
+    MultiValuedWorkingDir(CommandMacro),
     /// `CreateProcessW` が失敗した（実行ファイルが無い・登録の打ち間違い）。
     LaunchFailed,
 }
@@ -787,6 +790,9 @@ impl UserCommandController {
                     UserCommandError::Missing(command_macro) => {
                         UserCommandBlocked::Missing(command_macro)
                     }
+                    UserCommandError::MultiValuedWorkingDir(command_macro) => {
+                        UserCommandBlocked::MultiValuedWorkingDir(command_macro)
+                    }
                     UserCommandError::LaunchFailed => UserCommandBlocked::LaunchFailed,
                 });
             }
@@ -873,6 +879,21 @@ impl UserCommandController {
         // 無いからである。壁を外すと症状は「無反応」＝原因が最も読めない形になる。
         if values.is_empty() {
             return RunAction::Warn(UserCommandBlocked::Missing(CommandMacro::Marked));
+        }
+
+        // 作業ディレクトリへ複数の値を差し込む登録は起こさない（#2395）。空白で連結した
+        // 存在しないパスになる。
+        //
+        // 判定は**割った後**の各回で行う。`per_item` の各回では `$MF` が 1 件を指すので
+        // 正当な 1 つのパスになる（割る前に見ると、その登録まで止まる）。入力（`$I`）や件数の
+        // 確認より前に止めるのは、訊いた後で結局起動しないのを避けるため。
+        if let Some(command_macro) = values.iter().find_map(|values| {
+            crate::infrastructure::user_command_launch::working_dir_conflict(
+                entry.working_dir(),
+                values,
+            )
+        }) {
+            return RunAction::Warn(UserCommandBlocked::MultiValuedWorkingDir(command_macro));
         }
 
         // 閾値はここで読んで計画に載せる。起動側で読み直すと、判定と関門が別々の世代の
@@ -1172,6 +1193,10 @@ impl UserCommandController {
             UserCommandBlocked::NotLocal => crate::fl!("toast-user-command-local-only"),
             UserCommandBlocked::Missing(command_macro) => crate::fl!(
                 "toast-user-command-missing-value",
+                macro_name = command_macro.spelling()
+            ),
+            UserCommandBlocked::MultiValuedWorkingDir(command_macro) => crate::fl!(
+                "toast-user-command-multi-valued-workdir",
                 macro_name = command_macro.spelling()
             ),
             UserCommandBlocked::LaunchFailed => crate::fl!("toast-user-command-failed"),
@@ -2296,6 +2321,105 @@ mod tests {
                 }],
             );
             check_items(&mut state, &["a.txt", "b.txt", "c.txt"]);
+            let Some(RunAction::Launch(plan)) = action_at(&state, 0) else {
+                panic!("{desc}: 起動できるべき");
+            };
+            assert_eq!(plan.launch_count(), expected, "{desc}");
+        }
+    }
+
+    /// 2 ペインにして、逆ペインに `names` を並べて全部にチェックを付ける（`$MO` の対象, #1537）。
+    fn check_other_items(state: &mut WindowState, names: &[&str]) {
+        push_second_pane(state);
+        let mock = crate::tests::mocks::MockListView::new();
+        for name in names {
+            mock.model_items.lock().unwrap().push(file_item(name));
+        }
+        *mock.item_count.lock().unwrap() = names.len() as i32;
+        *mock.checked_indices.lock().unwrap() = (0..names.len() as i32).collect();
+        *mock.selected_index.lock().unwrap() = Some(0);
+        state.ui.pane_manager.panes[1].active_tab_mut().list_view = Some(Box::new(mock));
+    }
+
+    /// 作業ディレクトリの `$MF` / `$MO` が複数の項目を指すなら起動しない（#2395）。
+    ///
+    /// 通すと値が空白で連結された存在しないパスが `CreateProcessW` へ渡る。入力（`$I`）や
+    /// 件数の確認より前の、起動判定の段で止まることを見る（`Launch` にならない）。
+    #[test]
+    fn a_multi_valued_working_directory_blocks_before_launch() {
+        // (説明, 作業ディレクトリ, 逆ペインのチェック, 期待するマクロ)
+        let cases = [
+            ("$MF に 2 件", "$MF", None, CommandMacro::Marked),
+            (
+                "$MO に 2 件",
+                "$MO",
+                Some(&["x", "y"][..]),
+                CommandMacro::OtherMarked,
+            ),
+        ];
+        for (desc, working_dir, other, expected) in cases {
+            let mut state = local_state();
+            check_items(&mut state, &["a", "b"]);
+            if let Some(names) = other {
+                check_other_items(&mut state, names);
+            }
+            set_user_commands(
+                &mut state,
+                vec![UserCommandConfig {
+                    working_dir: Some(working_dir.to_string()),
+                    ..entry("ここで", "tool.exe", "$I")
+                }],
+            );
+            assert_eq!(
+                action_at(&state, 0),
+                Some(RunAction::Warn(UserCommandBlocked::MultiValuedWorkingDir(
+                    expected
+                ))),
+                "{desc}"
+            );
+        }
+    }
+
+    /// 作業ディレクトリの `$MF` / `$MO` が **1 件**を指すなら起動できる（#2395）。
+    ///
+    /// 判定を `is_multi_valued` や「割る前の値」で行うと、チェックしたフォルダーで起動する
+    /// 登録（チェック 1 件）や、`per_item` で 1 件ずつ起動する登録まで止まる。
+    #[test]
+    fn a_multi_valued_working_directory_passes_with_per_item_or_one_mark() {
+        // (説明, 作業ディレクトリ, per_item, アクティブのチェック, 逆ペインのチェック, 起動回数)
+        let cases = [
+            ("$MF・チェック 1 件", "$MF", false, &["a"][..], None, 1),
+            (
+                "$MF・per_item で 2 件",
+                "$MF",
+                true,
+                &["a", "b"][..],
+                None,
+                2,
+            ),
+            (
+                "$MO・逆ペイン 1 件",
+                "$MO",
+                false,
+                &["a"][..],
+                Some(&["x"][..]),
+                1,
+            ),
+        ];
+        for (desc, working_dir, per_item, marks, other, expected) in cases {
+            let mut state = local_state();
+            check_items(&mut state, marks);
+            if let Some(names) = other {
+                check_other_items(&mut state, names);
+            }
+            set_user_commands(
+                &mut state,
+                vec![UserCommandConfig {
+                    working_dir: Some(working_dir.to_string()),
+                    per_item: per_item.then_some(true),
+                    ..entry("ここで", "tool.exe", "")
+                }],
+            );
             let Some(RunAction::Launch(plan)) = action_at(&state, 0) else {
                 panic!("{desc}: 起動できるべき");
             };

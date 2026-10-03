@@ -308,11 +308,29 @@ fn expand_with(
     Ok(out)
 }
 
+/// 作業ディレクトリのテンプレートで、**実際に 2 件以上の値へ広がる**マクロを返す（#2395）。
+///
+/// 作業ディレクトリは 1 つのパスしか受け取れないので、そこへ複数の値を差し込むと空白で
+/// 連結された存在しないパスになる。判定を `CommandMacro::is_multi_valued` ではなく**値の件数**
+/// で行うのは、`$MF` / `$MO` が 1 件に落ちる場面（チェック 1 件以下・`per_item` の各回・
+/// ツリーやタブからの起動）では正当な 1 つのパスになるため——「チェックしたフォルダーで
+/// 起動する」登録をそれで書ける。
+///
+/// 起動前の判定（UI 側）と組み立て（[`working_dir_with`]）が**同じ判断**を使うために公開する
+/// （[`MacroValues::has_value`] と同じ理由）。
+pub fn working_dir_conflict(template: Option<&str>, values: &MacroValues) -> Option<CommandMacro> {
+    let template = template?;
+    let tokens = crate::domain::user_command::parse_template(template);
+    crate::domain::user_command::macros_used(&tokens)
+        .into_iter()
+        .find(|&command_macro| values.values(command_macro).len() > 1)
+}
+
 /// 作業ディレクトリのテンプレートを展開する（NUL 終端）。テンプレートが空なら `None`。
 fn working_dir_for(
     template: Option<&str>,
     values: &MacroValues,
-) -> Result<Option<Vec<u16>>, MissingMacro> {
+) -> Result<Option<Vec<u16>>, UserCommandError> {
     working_dir_with(template, values, &|name| std::env::var_os(name))
 }
 
@@ -320,10 +338,15 @@ fn working_dir_with(
     template: Option<&str>,
     values: &MacroValues,
     env: EnvLookup<'_>,
-) -> Result<Option<Vec<u16>>, MissingMacro> {
+) -> Result<Option<Vec<u16>>, UserCommandError> {
     let Some(template) = template.filter(|t| !t.trim().is_empty()) else {
         return Ok(None);
     };
+    // 複数の値を空白で連結して 1 本のパスにはしない（#2395）。UI 側の判定を通らない経路が
+    // できても、存在しないパスで起動することはない。
+    if let Some(command_macro) = working_dir_conflict(Some(template), values) {
+        return Err(UserCommandError::MultiValuedWorkingDir(command_macro));
+    }
     let tokens = crate::domain::user_command::parse_template(template);
     let mut expanded = expand_with(&tokens, values, false, env)?;
     if expanded.is_empty() {
@@ -371,6 +394,9 @@ pub fn run_user_command(
 pub enum UserCommandError {
     /// テンプレートが使っているマクロの値が今の状態から取れない。
     Missing(CommandMacro),
+    /// 作業ディレクトリのマクロが複数の値へ広がった（#2395）。作業ディレクトリは 1 つしか
+    /// 受け取れない。
+    MultiValuedWorkingDir(CommandMacro),
     /// `CreateProcessW` が失敗した（実行ファイルが無い・パスの打ち間違い）。
     LaunchFailed,
 }
@@ -616,8 +642,69 @@ mod tests {
         };
         assert_eq!(
             working_dir_for(Some("$O"), &no_other_pane),
-            Err(MissingMacro(CommandMacro::OtherPane))
+            Err(UserCommandError::Missing(CommandMacro::OtherPane))
         );
+    }
+
+    /// 作業ディレクトリが止まるのは、マクロが**実際に 2 件以上へ広がったとき**だけ（#2395）。
+    ///
+    /// `is_multi_valued` で判定すると、チェック 1 件の `$MF`（チェックしたフォルダーで起動する
+    /// 登録）まで止まる。逆に判定を外すと、2 件が空白で連結された存在しないパスになる。
+    #[test]
+    fn working_dir_conflict_only_when_values_actually_spread() {
+        let two = values(); // marked は 2 件
+        let one = MacroValues {
+            marked: vec![PathBuf::from(r"C:\work\sub")],
+            other_marked: vec![PathBuf::from(r"D:\backup\x")],
+            ..values()
+        };
+        let other_two = MacroValues {
+            other_marked: vec![PathBuf::from(r"D:\a"), PathBuf::from(r"D:\b")],
+            ..one.clone()
+        };
+        // (説明, テンプレート, 値, 期待)
+        let cases = [
+            ("2 件の $MF", Some("$MF"), &two, Some(CommandMacro::Marked)),
+            (
+                "リテラルに続く 2 件の $MF",
+                Some(r"$MF\sub"),
+                &two,
+                Some(CommandMacro::Marked),
+            ),
+            (
+                "2 件の $MO",
+                Some("$MO"),
+                &other_two,
+                Some(CommandMacro::OtherMarked),
+            ),
+            ("1 件の $MF", Some("$MF"), &one, None),
+            ("1 件の $MO", Some("$MO"), &one, None),
+            ("$D は単一値", Some("$D"), &two, None),
+            ("テンプレートなし", None, &two, None),
+        ];
+        for (desc, template, values, expected) in cases {
+            assert_eq!(working_dir_conflict(template, values), expected, "{desc}");
+        }
+    }
+
+    /// 組み立て側も複数値を連結せずに拒否する（#2395）。UI の判定を通らない経路ができても、
+    /// 空白で連結した存在しないパスで `CreateProcessW` を呼ばない番人。
+    #[test]
+    fn working_dir_with_rejects_multiple_values() {
+        assert_eq!(
+            working_dir_for(Some("$MF"), &values()),
+            Err(UserCommandError::MultiValuedWorkingDir(
+                CommandMacro::Marked
+            ))
+        );
+        let one = MacroValues {
+            marked: vec![PathBuf::from(r"C:\My Work")],
+            ..values()
+        };
+        let dir = working_dir_for(Some("$MF"), &one)
+            .expect("1 件なら展開できる")
+            .expect("テンプレートがある");
+        assert_eq!(text(&dir), r"C:\My Work");
     }
 
     /// 妥当な UTF-16 でないファイル名（未対のサロゲート）も欠落させない。
