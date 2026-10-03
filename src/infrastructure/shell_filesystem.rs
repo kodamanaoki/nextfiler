@@ -269,6 +269,46 @@ pub fn shell_location_filesystem_path(parsing_name: &str) -> Option<PathBuf> {
     if path.is_absolute() { Some(path) } else { None }
 }
 
+/// `shell:` 形式の別名が名前空間の場所（ごみ箱・PC 等）を指すなら、シェル自身の解析名
+/// （`::{CLSID}` 形）を返す（#2416）。
+///
+/// `shell:RecycleBinFolder` はごみ箱の一覧を開くが、文字列のままでは
+/// [`is_recycle_bin_root_parsing_name`] のような**解析名で照合する判定**が偽になり、復元・
+/// ごみ箱内の削除・ごみ箱基点の検索が効かなかった。遷移の合流点で正規形へ揃えれば、判定を
+/// 別名ごとに増やさずに済み、パスを鍵にする他の消費者（ビュー設定・ツリー選択）とも同一性が揃う。
+///
+/// 返すのは次の全てを満たすときだけ（それ以外は `None`＝そのまま開く）:
+///
+/// - 入力が `shell:` で始まる。`::{…}` で来る経路（ツリー・メニュー・ジャンプリスト）は既に
+///   正規形なので COM を引かない。
+/// - `SIGDN_DESKTOPABSOLUTEPARSING` が `::{` で始まる。`shell:Desktop` は実パス
+///   （`C:\Users\<u>\Desktop`）を返すので対象外で、名前空間のルートとして ShellFS のまま開く
+///   （[`shell_location_filesystem_path`] がルートを除外するのと同じ理由）。
+/// - 入力と異なる。
+///
+/// 実測（2026-10-03）: `shell:RecycleBinFolder` / `shell:recyclebinfolder` /
+/// `shell:::{645FF040-…}` → `::{645FF040-5081-101B-9F08-00AA002F954E}`、
+/// `shell:MyComputerFolder` → `::{20D04FE0-…}`、`shell:Libraries` → `::{031E4825-…}`、
+/// `shell:ControlPanelFolder` → `::{26EE0668-…}\0`。
+///
+/// COM 未初期化のスレッドからも呼べるよう自前で [`ComScope`] を持つ。
+///
+/// [`ComScope`]: crate::infrastructure::com_scope::ComScope
+pub fn shell_location_namespace_parsing_name(parsing_name: &str) -> Option<String> {
+    if !parsing_name.starts_with("shell:") {
+        return None;
+    }
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    // SAFETY: COM は直上の `ComScope` で初期化済み。
+    let item = unsafe { parse_shell_item(parsing_name) }?;
+    // SAFETY: item は有効な IShellItem。GetDisplayName が返す PWSTR は CoTaskMemAlloc
+    //         確保済みで、[`pwstr_to_os_string`] が解放する。
+    let display = unsafe { item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) }.ok()?;
+    // SAFETY: 上記 GetDisplayName の契約どおりの PWSTR。
+    let canonical = unsafe { pwstr_to_os_string(display) }.into_string().ok()?;
+    (canonical.starts_with("::{") && canonical != parsing_name).then_some(canonical)
+}
+
 /// `SFGAO_FOLDER` が立っているのに、**一覧として見せる中身を持たない**名前空間フォルダーか
 /// （コントロールパネルのアプレット。#1580）。
 ///
@@ -683,6 +723,10 @@ impl FileSystem for ShellFileSystem {
 
     fn filesystem_location(&self, path: &Path) -> Option<PathBuf> {
         shell_location_filesystem_path(path.to_str()?)
+    }
+
+    fn namespace_parsing_name(&self, path: &Path) -> Option<PathBuf> {
+        shell_location_namespace_parsing_name(path.to_str()?).map(PathBuf::from)
     }
 
     fn as_shell_actionable(&self) -> Option<&dyn ShellActionFileSystem> {
@@ -1254,6 +1298,51 @@ mod live_shell_tests {
         assert_eq!(
             fs.filesystem_location(Path::new("shell:Downloads")),
             shell_location_filesystem_path("shell:Downloads")
+        );
+    }
+
+    /// `shell:` の別名が名前空間の場所を指すなら `::{CLSID}` 形へ写す（#2416）。ごみ箱の別名が
+    /// ごみ箱の解析名と**一致**しなければ、`is_recycle_bin` に乗る復元・削除・検索が効かない。
+    #[test]
+    fn namespace_parsing_name_maps_shell_aliases_to_the_clsid_form() {
+        use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
+
+        for alias in [
+            "shell:RecycleBinFolder",
+            "shell:recyclebinfolder",
+            "shell:::{645FF040-5081-101B-9F08-00AA002F954E}",
+        ] {
+            let canonical = shell_location_namespace_parsing_name(alias);
+            assert!(
+                canonical
+                    .as_deref()
+                    .is_some_and(is_recycle_bin_root_parsing_name),
+                "{alias} はごみ箱の解析名へ写るはず（得られたのは {canonical:?}）"
+            );
+        }
+        assert!(
+            shell_location_namespace_parsing_name("shell:MyComputerFolder")
+                .is_some_and(|s| s.eq_ignore_ascii_case(THIS_PC)),
+        );
+
+        // 実パスを返す場所（名前空間のルート・実フォルダー）は対象外。
+        assert_eq!(shell_location_namespace_parsing_name("shell:Desktop"), None);
+        assert_eq!(shell_location_namespace_parsing_name("shell:Downloads"), None);
+        // 既に正規形の入力は COM を引かずにそのまま（`shell:` で始まらない）。
+        assert_eq!(
+            shell_location_namespace_parsing_name(RECYCLE_BIN_PARSING_NAME),
+            None
+        );
+        assert_eq!(
+            shell_location_namespace_parsing_name("shell:NoSuchKnownFolder2416"),
+            None
+        );
+
+        // FileSystem トレイト経由でも同じ答えになる。
+        let fs = ShellFileSystem::new();
+        assert_eq!(
+            fs.namespace_parsing_name(Path::new("shell:RecycleBinFolder")),
+            shell_location_namespace_parsing_name("shell:RecycleBinFolder").map(PathBuf::from)
         );
     }
 

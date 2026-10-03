@@ -271,7 +271,14 @@ impl Navigator {
     /// `filesystem_location` が `None` を返すので対象にならない（詳細は
     /// [`shell_location_filesystem_path`](crate::infrastructure::shell_filesystem::shell_location_filesystem_path)）。
     ///
-    /// Shell でなかった場合・Shell だが実フォルダーへ解決しない場合は、解決した FS をそのまま
+    /// 実フォルダーへ解決しない Shell の場所のうち、名前空間の場所を指す `shell:` の別名
+    /// （`shell:RecycleBinFolder` 等）は、[`FileSystem::namespace_parsing_name`] が返す正規の
+    /// 解析名（`::{645FF040-…}`）の `Shell` へ揃える（#2416）。ごみ箱の文脈の判定
+    /// （[`VirtualPath::is_recycle_bin`]）は解析名で照合するので、別名のまま開くと一覧は同じなのに
+    /// 復元・ごみ箱内の削除・ごみ箱基点の検索が効かなかった。判定側で別名を受けると、パスを鍵に
+    /// する他の消費者（フォルダー別のビュー設定・ツリーの選択同期）で同一性が割れたまま残る。
+    ///
+    /// Shell でなかった場合・Shell だがどちらの正規化も要らない場合は、解決した FS をそのまま
     /// 返す。`Physical` パスの実表記（大文字小文字・8.3 短縮名の展開、#2260）への正規化は
     /// [`canonical_physical`] が別に担う——呼び出し元がそれぞれの規約に沿って呼ぶ
     /// （`set_path` は列挙の直前、`prepare_set_path` 経由の非同期列挙は `list_for_request`）。
@@ -286,14 +293,24 @@ impl Navigator {
         let fs = self
             .router
             .resolve(&path, &self.current_fs, &self.current_path)?;
-        if let VirtualPath::Shell(parsing_name) = &path
-            && let Some(location) = fs.filesystem_location(Path::new(parsing_name))
-        {
-            let physical = VirtualPath::Physical(location);
-            let physical_fs =
-                self.router
-                    .resolve(&physical, &self.current_fs, &self.current_path)?;
-            return Ok((physical, physical_fs));
+        if let VirtualPath::Shell(parsing_name) = &path {
+            let parsing_name = Path::new(parsing_name);
+            if let Some(location) = fs.filesystem_location(parsing_name) {
+                let physical = VirtualPath::Physical(location);
+                let physical_fs =
+                    self.router
+                        .resolve(&physical, &self.current_fs, &self.current_path)?;
+                return Ok((physical, physical_fs));
+            }
+            // 名前空間の場所の別名（`shell:RecycleBinFolder` 等）は正規の解析名へ揃える（#2416）。
+            // 別名のままだと解析名で照合する判定（`is_recycle_bin` 等）が偽になる。
+            if let Some(canonical) = fs.namespace_parsing_name(parsing_name) {
+                let shell = VirtualPath::Shell(canonical.to_string_lossy().into_owned());
+                let shell_fs = self
+                    .router
+                    .resolve(&shell, &self.current_fs, &self.current_path)?;
+                return Ok((shell, shell_fs));
+            }
         }
         Ok((path, fs))
     }
@@ -419,6 +436,11 @@ impl Navigator {
     /// 開かれ、同期・比較・書き込みが成立しない。判定・変換は共通の [`Self::resolve_location`]
     /// に委ねる（Shell に限らない `Physical` の実表記整えは別途 `set_path` / `list_for_request`
     /// が `canonical_physical` で行う）。
+    ///
+    /// 同じ場所で、名前空間の場所の `shell:` 別名（`shell:RecycleBinFolder` 等）も正規の解析名
+    /// （`::{645FF040-…}`）へ揃える（#2416。理由は [`Self::resolve_location`]）。下の「戻る・
+    /// 進む等は正規化しない」もこちらに同じく効くので、修正前に保存された履歴の別名へ戻る経路
+    /// だけは別名のまま開く。
     ///
     /// ごみ箱の内部表現ガード（`is_recycle_bin_internal`）は、正規化の**前**（生の入力）と
     /// **後**（変換後の実パス）の両方で見る——変換先が `C:\$Recycle.Bin\{SID}\$R…` 形になる
@@ -1075,6 +1097,83 @@ mod tests {
 
         let req = nav.prepare_go_back().expect("戻れる");
         assert_eq!(req.path, shell, "履歴の値をそのまま運ぶ");
+    }
+
+    /// ごみ箱の別名（`shell:RecycleBinFolder`）を開いた現在地を作るためのモック（#2416）。
+    fn recycle_bin_alias_fs() -> Arc<MockFileSystem> {
+        use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
+        Arc::new(
+            MockFileSystem::new(vec![
+                "C:\\dir",
+                "shell:RecycleBinFolder",
+                RECYCLE_BIN_PARSING_NAME,
+            ])
+            .with_namespace_parsing_name("shell:RecycleBinFolder", RECYCLE_BIN_PARSING_NAME),
+        )
+    }
+
+    /// 名前空間の場所の `shell:` 別名は正規の解析名へ揃える（#2416）。別名のまま開くと一覧は
+    /// ごみ箱なのに `is_recycle_bin` が偽になり、復元・ごみ箱内の削除・基点検索が効かない。
+    #[test]
+    fn prepare_set_path_normalizes_a_namespace_alias_to_its_parsing_name() {
+        let mut nav = make_navigator(recycle_bin_alias_fs(), "C:\\dir", vec![]);
+
+        let req = nav
+            .prepare_set_path(VirtualPath::from_shell("shell:RecycleBinFolder".to_string()))
+            .expect("ごみ箱の別名は開ける");
+        assert_eq!(
+            req.path,
+            VirtualPath::from_shell(
+                crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string()
+            ),
+            "正規の解析名へ揃うはず（得られたのは {:?}）",
+            req.path
+        );
+        assert!(req.path.is_recycle_bin(), "ごみ箱の文脈として判定される");
+    }
+
+    /// `prepare_settle`（新規タブの初回列挙）と同期版 `set_path` も、別名を同じ解析名へ揃える
+    /// （#2416）。`resolve_location` を通らない合流点があるとここで落ちる。
+    #[test]
+    fn prepare_settle_and_set_path_normalize_a_namespace_alias_the_same_way() {
+        let expected = VirtualPath::from_shell(
+            crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+        );
+
+        let mut settled = make_navigator(recycle_bin_alias_fs(), "C:\\dir", vec![]);
+        settled.set_current_path_for_test(VirtualPath::from_shell(
+            "shell:RecycleBinFolder".to_string(),
+        ));
+        let req = settled.prepare_settle().expect("別名の現在地は開ける");
+        assert_eq!(req.path, expected, "prepare_settle も解析名へ揃える");
+
+        let mut synced = make_navigator(recycle_bin_alias_fs(), "C:\\dir", vec![]);
+        synced
+            .set_path(VirtualPath::from_shell("shell:RecycleBinFolder".to_string()))
+            .expect("同期版 set_path も開ける");
+        assert_eq!(
+            synced.get_current_path(),
+            &expected,
+            "同期版 set_path も解析名へ揃える"
+        );
+    }
+
+    /// 戻る（履歴を運ぶ経路）は別名も正規化しない（#2416。#2299 と同じ `adopt_history` の
+    /// 不変条件）。修正前に保存された履歴の別名はこの形で残る——既知の残存として固定する。
+    #[test]
+    fn prepare_go_back_carries_a_namespace_alias_history_entry_as_is() {
+        let mut nav = make_navigator(recycle_bin_alias_fs(), "C:\\dir", vec![]);
+        let alias = VirtualPath::from_shell("shell:RecycleBinFolder".to_string());
+        assert!(nav.adopt_history(
+            vec![
+                alias.clone(),
+                VirtualPath::from_physical(PathBuf::from("C:\\dir"))
+            ],
+            1
+        ));
+
+        let req = nav.prepare_go_back().expect("戻れる");
+        assert_eq!(req.path, alias, "履歴の値をそのまま運ぶ");
     }
 
     #[test]

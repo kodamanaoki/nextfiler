@@ -1005,6 +1005,13 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// `path` が名前空間の場所の**別名**なら、その正規の解析名を返す（#2416）。正規化が要らない
+    /// 場所は `None`。Shell では `shell:RecycleBinFolder` → `::{645FF040-…}` のように、
+    /// [`filesystem_location`](Self::filesystem_location) が `None` の場所を `::{CLSID}` 形へ写す。
+    fn namespace_parsing_name(&self, _path: &Path) -> Option<PathBuf> {
+        None
+    }
+
     /// 名前をどこまで同一視する FS か（#970 / #1162）。
     ///
     /// 既定は [`NameEquivalence::IgnoreCase`]（Windows ローカル FS の挙動）。大小を区別する

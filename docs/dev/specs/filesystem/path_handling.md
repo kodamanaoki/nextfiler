@@ -220,6 +220,17 @@ search://file:///C:/Users/foo?q=report&type=pdf&modified_since=2026-01-01&conten
 5. SharePoint URL に該当 → `SharePoint`
 6. それ以外（ネイティブパス・UNC 等） → `Physical`
 
+`from_string()` は `shell:` の別名を**そのまま** `Shell` にする。実際に開く場所への揃えは遷移の合流点
+（`Navigator::prepare_set_path` / `set_path`。内部の `resolve_location`）が行う:
+
+- 実フォルダーへ解決する場所（`shell:Downloads` 等）は `Physical` へ正規化する（#2299）。
+- 名前空間の場所を指す別名（`shell:RecycleBinFolder` / `shell:MyComputerFolder` 等）は、シェルが返す
+  `::{CLSID}` 形の解析名の `Shell` へ揃える（#2416）。ごみ箱の文脈（復元・ごみ箱内の削除・ごみ箱基点の
+  検索）は解析名で判定するため、別名のままでは一覧が同じでも効かない。
+- `shell:Desktop` のような名前空間のルートは実パスを返すが、どちらの対象にもならず `Shell` のまま開く。
+- 戻る・進む・履歴ジャンプ・再読込は正規化しない（履歴の値と現在地を一致させるため）。修正前に保存された
+  履歴の別名へ戻ったときだけ、別名のまま開く。
+
 正規 URL スキーム（`scheme://`）と従来形式（ネイティブパス `C:\...`、実 https URL、`::{GUID}`）の双方を受理する。後者は後方互換ではなくアドレスバー入力 UX のため。OneDrive / SharePoint / Dropbox の URL は、エンコード済み・未エンコードのどちらの入力も受け付ける（`normalize_https_url_for_input()` で冪等正規化。共有リンクは除く）。3 者とも `address_bar_path()` がデコード済みの綴りを出すため、**アドレスバーの表示値をそのまま打ち直しても同じ値へ戻る**（#1779。表示と入力は対で塞ぐ）。
 
 スキーム別の分解規則:

@@ -244,6 +244,9 @@ pub struct MockFileSystem {
     /// （実フォルダーへ解決しない Shell の場所を模す）。`with_filesystem_location` で登録した
     /// パスだけ `Some` を返す。
     pub filesystem_locations: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
+    /// [`FileSystem::namespace_parsing_name`] が返す正規の解析名（#2416）。既定は空
+    /// （別名を持たない場所を模す）。`with_namespace_parsing_name` で登録したパスだけ `Some`。
+    pub namespace_parsing_names: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -446,6 +449,7 @@ impl MockFileSystem {
             link_creation_supported: Arc::new(Mutex::new(true)),
             name_equivalence: Arc::new(Mutex::new(NameEquivalence::IgnoreCase)),
             filesystem_locations: Arc::new(Mutex::new(HashMap::new())),
+            namespace_parsing_names: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -454,6 +458,16 @@ impl MockFileSystem {
     /// `None`（デスクトップのような名前空間のルートを模す既定）のまま。
     pub fn with_filesystem_location(self, from: &str, to: &str) -> Self {
         self.filesystem_locations
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from(from), PathBuf::from(to));
+        self
+    }
+
+    /// `namespace_parsing_name(from)` が `Some(to)` を返すよう登録する（#2416）。名前空間の
+    /// 場所の別名（`shell:RecycleBinFolder` 等）を模すためのノブ。
+    pub fn with_namespace_parsing_name(self, from: &str, to: &str) -> Self {
+        self.namespace_parsing_names
             .lock()
             .unwrap()
             .insert(PathBuf::from(from), PathBuf::from(to));
@@ -794,6 +808,10 @@ impl FileSystem for MockFileSystem {
 
     fn filesystem_location(&self, path: &Path) -> Option<PathBuf> {
         self.filesystem_locations.lock().unwrap().get(path).cloned()
+    }
+
+    fn namespace_parsing_name(&self, path: &Path) -> Option<PathBuf> {
+        self.namespace_parsing_names.lock().unwrap().get(path).cloned()
     }
 
     fn exists(&self, path: &Path) -> bool {
