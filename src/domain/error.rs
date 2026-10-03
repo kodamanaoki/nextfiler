@@ -746,9 +746,10 @@ const NAME_LIST_LIMIT: usize = 5;
 pub struct LeftLink {
     /// リンクを消せなかった理由。
     pub cause: std::sync::Arc<AppError>,
-    /// 「元に戻す」でこのリンクを消せるか。実績には載っていても、同じジョブで先に置き換えが
-    /// 成功していると履歴は取り消せない記録（`Opaque`）になり（`build_link_record`）、失敗した Redo は
-    /// そもそも Undo 履歴に載らない（`split_history_outcome`）。
+    /// 「元に戻す」でこのリンクを消せるか。実績には載っていても、失敗した Redo はそもそも
+    /// Undo 履歴に載らない（`split_history_outcome`）ので、Redo の失敗だけが `false` にする
+    /// （同じジョブで先に置き換えが成功していても、残ったリンクは置き換えたリンクとは別に
+    /// 履歴へ載る。#2380）。
     /// 載っただけで「元に戻すで消せる」と書くと、利用者は効かない Undo を探すことになる。
     pub undoable: bool,
     /// 元の名前にあるのが作ったリンクだと照合できたか。`false` は照会が失敗して確かめられ

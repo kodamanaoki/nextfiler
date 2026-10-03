@@ -898,8 +898,8 @@ type LinkPlaced = (PathBuf, Option<LinkIdentity>);
 /// 同じ形で返す。Undo はリンクを消すだけで、既存は一時名のまま残る
 /// （一時名はエラーで知らせてある）。返すときは、エラーの `link_left` にもリンクを消せなかった
 /// 理由を入れ、元の名前にあるのが作ったリンク（判定不能なら「残っている可能性」）であることを
-/// 文言で知らせる（#2365・#2369。Undo で消せるかは呼び出し側がジョブ全体の上書きの有無で
-/// `undoable` に確定する）。
+/// 文言で知らせる（#2365・#2369。Undo で消せるかは呼び出し側が Redo かどうかで
+/// `undoable` に確定する。#2380）。
 ///
 /// 到達は実測済み（`elevation_probe::probe_link_replace_both_deletes_fail`）: 親が「作成は
 /// できるが削除はできない」ACL で既存だけに明示の権限がある場所では、作ったリンクは親の ACE を
@@ -1018,8 +1018,8 @@ fn replace_existing_with_link(
         };
         // 残ったリンクは実績に載るので、元の名前にあるのが作ったリンク（判定不能なら残って
         // いる可能性）であることと、消せなかった理由を文言にも添える（#2365・#2369）。載らない
-        // ときは添えない。Undo で消せるかはジョブ全体の上書きの有無で決まるので、呼び出し側が
-        // `undoable` を確定する。
+        // ときは添えない。Undo で消せるかは Redo かどうかで決まる（Redo の失敗は履歴に載らない）ので、
+        // 呼び出し側が `undoable` を確定する（#2380）。
         if survivor.is_some()
             && let (AppError::LinkReplaceKeptAside { link_left, .. }, Some(undo_err)) =
                 (&mut err, link_removal_error)
@@ -1132,6 +1132,8 @@ impl FileJob for CreateLinksJob {
         let mut identities: std::collections::HashMap<PathBuf, LinkIdentity> =
             std::collections::HashMap::new();
         let mut overwrote = false;
+        // 置き換えに成功したリンクのパス（#2380）。
+        let mut overwritten: Vec<PathBuf> = Vec::new();
         let mut error = None;
 
         for (i, item) in self.items.iter().enumerate() {
@@ -1238,6 +1240,7 @@ impl FileJob for CreateLinksJob {
                         // 元の名前（戻せなければ一時名）に残してあるので、何も失っていない。
                         Ok(placed) => {
                             overwrote = true;
+                            overwritten.push(placed.0.clone());
                             Ok(placed)
                         }
                         // 巻き戻しで消せずに残ったリンクは実在するので、失敗でも実績に載せて
@@ -1247,11 +1250,11 @@ impl FileJob for CreateLinksJob {
                                 identities.insert(link.clone(), identity);
                                 created.push((item.path.clone(), link));
                             }
-                            // 先の項目で置き換えが成功していると、履歴は取り消せない記録になり
-                            // （`build_link_record`）、残ったリンクも Undo では消せない。Redo の
-                            // 失敗はそもそも Undo 履歴に載らない。どちらも文言で「元に戻すで
+                            // 残ったリンクは、置き換えたリンクとは別に履歴へ載る
+                            // （`build_link_record` は置き換えた分だけを外す。#2380）。Redo の
+                            // 失敗はそもそも Undo 履歴に載らないので、文言で「元に戻すで
                             // 消せる」と約束しない（#2365、セルフレビュー M1・PR#2378 P2）。
-                            if (overwrote || !self.failure_recorded_for_undo)
+                            if !self.failure_recorded_for_undo
                                 && let AppError::LinkReplaceKeptAside {
                                     link_left: Some(left),
                                     ..
@@ -1282,6 +1285,7 @@ impl FileJob for CreateLinksJob {
             links: super::LinkUndoFacts {
                 identities,
                 settled: Vec::new(),
+                overwritten,
             },
             items: created,
             clean: error.is_none() && !overwrote,
@@ -1821,6 +1825,7 @@ impl FileJob for UndoLinksJob {
             links: super::LinkUndoFacts {
                 identities: std::collections::HashMap::new(),
                 settled,
+                overwritten: Vec::new(),
             },
             item_src_fs: Vec::new(),
             items: trashed,
