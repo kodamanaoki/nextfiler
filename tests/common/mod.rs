@@ -143,7 +143,7 @@ pub fn line_of(src: &str, byte: usize) -> usize {
 
 /// テキストとして読めないファイルが置かれてよい場所（ディレクトリは末尾 `/`、単体は
 /// リポジトリ相対パス）。全ファイル走査の検査（`tests/product_name_test.rs` /
-/// `tests/publishing_test.rs`）が共有する。
+/// `tests/publishing_test.rs` / `tests/control_char_test.rs`）が共有する。
 ///
 /// - `tests/fixtures/` — 書庫の展開を検証するためのデータ（`.zip` / `.7z` / `.iso` など）。
 /// - `assets/icons/nextfiler.ico` — アプリアイコン（#2193）。`gen_app_icon` が SVG から作る
