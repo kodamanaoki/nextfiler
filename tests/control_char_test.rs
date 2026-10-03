@@ -15,9 +15,11 @@
 //! - **TAB は [`TAB_ALLOWED`] のファイルにだけ許す。** Rust は rustfmt が空白で揃え、文書も
 //!   空白で字下げしているので、生の TAB は `\t` が化けたものとみなせる。許可したファイルから
 //!   TAB が消えたら赤にする——許可リストの行が空回りしたまま残らないように。
-//! - **CR は見ない。** 改行の正規化は `.gitattributes` の `eol=lf` と
+//! - **CR は直後が LF でないものだけを見る。** `\r` も JSON や `printf` で化け、行頭へ戻るので
+//!   端末では見えない。一方で改行の正規化は `.gitattributes` の `eol=lf` と
 //!   `tests/source_reading_eol_test.rs`（#2039）の担当で、宣言前に checkout した作業ツリーには
-//!   CRLF が残りうる。ここで見ると、その機械でだけ赤になる。
+//!   CRLF が残りうる。CRLF の CR まで見ると、その機械でだけ赤になる。
+//! - **`\n` の化けは捕まえられない。** LF そのものと区別できないため。
 //!
 //! # 走査の外へ落ちないこと
 //!
@@ -57,6 +59,7 @@ fn likely_escape(c: char) -> Option<&'static str> {
         '\u{07}' => Some(r"\a"),
         '\u{08}' => Some(r"\b"),
         '\t' => Some(r"\t"),
+        '\r' => Some(r"\r"),
         '\u{0B}' => Some(r"\v"),
         '\u{0C}' => Some(r"\f"),
         '\u{1B}' => Some(r"\e"),
@@ -73,12 +76,16 @@ struct Finding {
 }
 
 /// `text` の中で、許されない C0 文字の位置を返す。`allow_tab` が偽なら TAB も違反に数える。
+/// CR は CRLF の一部（行末）なら通し、それ以外の位置にあれば違反に数える。
 fn control_chars(text: &str, allow_tab: bool) -> Vec<Finding> {
     let mut out = Vec::new();
+    let final_line = text.matches('\n').count();
     for (i, line) in text.split('\n').enumerate() {
+        let last = line.chars().count().saturating_sub(1);
         for (j, ch) in line.chars().enumerate() {
             let forbidden = match ch {
-                '\r' => false,
+                // 行末の CR は CRLF。ただし最終行（後ろに LF が無い）の CR は孤立。
+                '\r' => j != last || i == final_line,
                 '\t' => !allow_tab,
                 c => c.is_ascii_control() && (c as u32) < 0x20,
             };
@@ -160,7 +167,7 @@ fn no_control_characters_in_text_files() {
     assert!(
         report.is_empty(),
         "制御文字が混ざっている。Bash や JSON を経由した書き込みで、raw 文字列の中の \
-         `\\a` `\\b` `\\f` `\\t` などがエスケープとして解釈された可能性が高い（PR#2387）。\
+         `\\a` `\\b` `\\f` `\\r` `\\t` などがエスケープとして解釈された可能性が高い（PR#2387）。\
          生の TAB が正当なファイルなら TAB_ALLOWED へ理由つきで足すこと:\n{report}"
     );
 }
@@ -199,12 +206,24 @@ fn the_scan_finds_garbled_escapes_and_spares_line_breaks() {
     // 多バイト文字の後ろでも列は文字単位。
     assert_eq!(control_chars("日本\u{07}", false)[0].column, 3);
 
-    // TAB は許可の有無で分かれる。
+    // TAB は許可の有無で分かれる。許可したファイルでも TAB 以外は落とす。
     assert_eq!(control_chars("a\tb", false).len(), 1);
     assert!(control_chars("a\tb", true).is_empty());
+    let in_allowed: Vec<char> = control_chars("a\t\u{07}", true)
+        .into_iter()
+        .map(|f| f.ch)
+        .collect();
+    assert_eq!(in_allowed, vec!['\u{07}']);
+
+    // `r"C:\repo"` の `\r` が CR に化けた形（行の途中）と、LF の続かない末尾の CR は落とす。
+    let cr = control_chars("let p = r\"C:\repo\";\n", false);
+    assert_eq!((cr.len(), cr[0].line, cr[0].column), (1, 1, 13));
+    assert_eq!(control_chars("a\r", false).len(), 1);
+    assert_eq!(control_chars("a\r\rb\r\n", false).len(), 2);
 
     // 改行（LF / CRLF）とエスケープの綴りそのもの（バックスラッシュ + 英字）は通す。
     assert!(control_chars("a\nb\r\nc\n", false).is_empty());
+    assert!(control_chars("a\r\n\r\n", false).is_empty());
     assert!(control_chars(r#"let s = "\t\x07";"#, false).is_empty());
 
     // DEL は C0 ではないので対象外。
