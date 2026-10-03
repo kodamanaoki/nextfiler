@@ -195,6 +195,7 @@ impl BoxEntry {
             last_modified,
             created,
             attributes: 0,
+            reparse_tag: 0,
             // 所在（#1303）は再帰列挙する側だけが知る。通常の一覧では常に None。
             relative_dir: None,
             // `file_type` が `File` へ丸める `web_link` を、種別として別に運ぶ（#1873）。

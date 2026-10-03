@@ -333,6 +333,13 @@ pub fn list_directory(
                 // `filetime_to_system_time` が `None` を返す。
                 let created = filetime_to_system_time(find_data.ftCreationTime);
                 let full_path = path.join(OsString::from_wide(name_wide));
+                // reparse tag（#1481）は同じ `WIN32_FIND_DATAW.dwReserved0` から追加 I/O 無しで
+                // 取る。reparse 属性が立っているときだけ有効な値。
+                let reparse_tag = if is_reparse_point {
+                    find_data.dwReserved0
+                } else {
+                    0
+                };
 
                 batch.push(
                     FileItem::new(
@@ -343,7 +350,8 @@ pub fn list_directory(
                         last_modified,
                         find_data.dwFileAttributes,
                     )
-                    .with_created(created),
+                    .with_created(created)
+                    .with_reparse_tag(reparse_tag),
                 );
 
                 // バッチが満ちたら逐次配信する。境界でキャンセルを確認し、
@@ -622,7 +630,12 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
             last_modified,
             find_data.dwFileAttributes,
         )
-        .with_created(created))
+        .with_created(created)
+        .with_reparse_tag(if is_reparse_point {
+            find_data.dwReserved0
+        } else {
+            0
+        }))
     }
 }
 

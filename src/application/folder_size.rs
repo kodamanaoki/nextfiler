@@ -9,8 +9,10 @@
 //! 列挙しかしないので、`list_directory` を持つ FS すべて（ローカル / アーカイブ内 /
 //! クラウド / 接続型）でそのまま動く。
 //!
-//! **reparse point（ジャンクション / シンボリックリンク）は降りない。** `LocalFileSystem` は
-//! ジャンクションも通常の `Directory` として返すため、辿ると junction cycle
+//! **名前代理の reparse point（ジャンクション / シンボリックリンク）は降りない。**
+//! クラウドのプレースホルダー（OneDrive 等）のように名前代理でない reparse point は通常の
+//! 項目として降りる・数える（#1481）。tag を持たない FS（0）は従来どおりリンク扱い。
+//! `LocalFileSystem` はジャンクションも通常の `Directory` として返すため、辿ると junction cycle
 //! （例: `C:\Users\...\Application Data`）で走査が終わらない。加えて実体を二重に数えることに
 //! なる（リンク先は本来の場所でも数えられる）。飛ばした件数は
 //! [`FolderSizeTotals::skipped_links`] に残し、黙って落とさない。
@@ -111,6 +113,10 @@ pub struct FolderSizeEntry {
 ///   「マスクに合う分だけ」を答えるための絞り込みであって、木の形そのものを刈るわけではない。
 ///   `mask` が `None`、または `ItemCondition::is_empty()` なら絞らない。
 ///
+/// 名前代理の reparse point（ジャンクション / シンボリックリンク）には降りない。クラウドの
+/// プレースホルダー（OneDrive 等）のように名前代理でない reparse point は通常の項目として
+/// 降りる・数える（#1481）。tag を持たない FS（0）は従来どおりリンク扱い。
+///
 /// 再帰ではなく明示スタックで持つのは、深い階層でネイティブスタックを溢れさせないため
 /// （アーカイブやクラウドのパスは Windows のパス長制限に縛られない）。
 pub fn measure_tree(
@@ -150,7 +156,7 @@ pub fn measure_tree(
             if item.file_type == FileType::ParentDir {
                 continue;
             }
-            if item.is_reparse_point() {
+            if item.is_link_reparse_point() {
                 totals.skipped_links += 1;
                 continue;
             }
@@ -237,6 +243,10 @@ mod tests {
             None,
             attributes,
         )
+    }
+
+    fn dir_tagged(name: &str, parent: &str, tag: u32) -> FileItem {
+        dir_with(name, parent, REPARSE).with_reparse_tag(tag)
     }
 
     fn dir(name: &str, parent: &str) -> FileItem {
@@ -362,6 +372,82 @@ mod tests {
                 ))),
             "reparse point を列挙してはならない"
         );
+    }
+
+    /// クラウドのプレースホルダー（OneDrive。tag 0x9000601A）のフォルダーは名前代理でない
+    /// ので降りて中を数える（#1481）。
+    #[test]
+    fn cloud_placeholder_folder_is_descended() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![dir_tagged("OneDrive", r"C:\root", 0x9000_601A)],
+        );
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root\OneDrive"),
+            vec![file("a.txt", r"C:\root\OneDrive", 70)],
+        );
+
+        let totals = measure(&fs, r"C:\root").unwrap();
+        assert_eq!(totals.bytes, 70);
+        assert_eq!(totals.files, 1);
+        assert_eq!(totals.dirs, 1);
+        assert_eq!(totals.skipped_links, 0);
+    }
+
+    /// クラウドのプレースホルダーのファイル（実ローカルでは Symlink 型になる）も数える（#1481）。
+    #[test]
+    fn cloud_placeholder_file_is_counted() {
+        let fs = MockFileSystem::new(vec![]);
+        let placeholder = FileItem::new(
+            "p.bin".to_string(),
+            PathBuf::from(r"C:\root").join("p.bin"),
+            FileType::Symlink,
+            500,
+            None,
+            REPARSE,
+        )
+        .with_reparse_tag(0x9000_601A);
+        fs.set_directory_listing(PathBuf::from(r"C:\root"), vec![placeholder]);
+
+        let totals = measure(&fs, r"C:\root").unwrap();
+        assert_eq!(totals.bytes, 500);
+        assert_eq!(totals.files, 1);
+        assert_eq!(totals.skipped_links, 0);
+    }
+
+    /// 名前代理（ジャンクション 0xA0000003・シンボリックリンク 0xA000000C）は降りない（#1481）。
+    #[test]
+    fn name_surrogate_reparse_is_skipped() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![
+                dir_tagged("junc", r"C:\root", 0xA000_0003),
+                dir_tagged("sym", r"C:\root", 0xA000_000C),
+            ],
+        );
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root\junc"),
+            vec![file("huge.bin", r"C:\root\junc", 1_000_000)],
+        );
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root\sym"),
+            vec![file("huge.bin", r"C:\root\sym", 1_000_000)],
+        );
+
+        let totals = measure(&fs, r"C:\root").unwrap();
+        assert_eq!(totals.bytes, 0);
+        assert_eq!(totals.skipped_links, 2);
+        let calls = fs.get_calls();
+        for d in [r"C:\root\junc", r"C:\root\sym"] {
+            assert!(
+                !calls.contains(&crate::tests::mocks::CallLog::ListDirectory(PathBuf::from(
+                    d
+                ))),
+                "{d} を列挙してはならない"
+            );
+        }
     }
 
     /// ユーザーが明示的に選んだ起点は、それ自体が reparse point でも 1 回は降りる。
