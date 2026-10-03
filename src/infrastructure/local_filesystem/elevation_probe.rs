@@ -36,6 +36,8 @@ use windows::core::{BOOL, PCWSTR};
 
 /// 管理者だけが書ける砂場。Drop で DACL を戻して消す。
 struct Sandbox {
+    /// フィールドは宣言順に Drop されるので、`_tmp` より前に置いて DACL を先に戻す。
+    _acl_reset: AclReset,
     _tmp: tempfile::TempDir,
     /// 書ける側（移動元・コピー元に使う）。
     open: PathBuf,
@@ -69,6 +71,8 @@ impl Sandbox {
             ])
             .output()
             .expect("icacls");
+        // 下の表明で panic しても DACL が戻るよう、表明より前に作る。
+        let acl_reset = AclReset(locked.clone());
         assert!(out.status.success(), "icacls: {:?}", out);
         // 本当に書けないことを先に確かめる（書けたら以降の測定は無意味）。
         let probe = std::fs::write(locked.join("probe.txt"), b"x");
@@ -77,19 +81,11 @@ impl Sandbox {
             "砂場に書けてしまう（昇格済みで実行している？）"
         );
         Self {
+            _acl_reset: acl_reset,
             _tmp: tmp,
             open,
             locked,
         }
-    }
-}
-
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        let _ = Command::new("icacls")
-            .arg(&self.locked)
-            .args(["/reset", "/T", "/C", "/Q"])
-            .output();
     }
 }
 
