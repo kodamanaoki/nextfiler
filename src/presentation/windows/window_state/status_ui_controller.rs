@@ -1245,6 +1245,63 @@ mod tests {
         assert!(!StatusUiController::command_context(&state).shell_listing);
     }
 
+    /// 同期フォルダー一覧（`sync://`, #2440）は転送の出所こそ行ごとに解く
+    /// （`is_cross_fs_listing`）が、コマンド可否の材料 `rows_resolve_own_fs` は**偽のまま**で、
+    /// 読み取り専用のカレントでは移動・削除が淡色になる。ピン留め（`pinned://`）は対照で真。
+    ///
+    /// **落ちる条件**: `rows_resolve_own_fs` が `is_cross_fs_listing` をそのまま返す（メニューでは
+    /// 押せるのに、実行側の門番が断る状態になる）。
+    #[test]
+    fn move_and_delete_stay_closed_inside_the_synced_listing() {
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        use crate::infrastructure::synced_folders_filesystem::SYNCED_ROOT_PATH;
+        use crate::presentation::command_registry::{CommandContext, enabled};
+        use crate::presentation::components::menu;
+        use crate::tests::mocks::MockReadOnlyFs;
+
+        let mut state = create_test_state();
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+        tab.navigator
+            .set_current_path_for_test(VirtualPath::Physical(std::path::PathBuf::from(
+                SYNCED_ROOT_PATH,
+            )));
+        tab.navigator
+            .set_current_fs_for_test(Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![]))));
+
+        let ctx = StatusUiController::command_context(&state);
+        assert!(!ctx.target_writable, "前提: カレントの FS は書き込み不可");
+        assert!(
+            !ctx.rows_resolve_own_fs,
+            "同期フォルダー一覧は行ごと解決に含めない"
+        );
+        let ctx = CommandContext {
+            has_target: true,
+            ..ctx
+        };
+        for id in [
+            menu::IDM_EDIT_MOVE,
+            menu::IDM_EDIT_DELETE,
+            menu::IDM_EDIT_DELETE_PERMANENT,
+        ] {
+            assert!(
+                !enabled(id, &ctx),
+                "同期フォルダー一覧で id={id} が開いている"
+            );
+        }
+
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Physical(std::path::PathBuf::from(
+                PINNED_ROOT_PATH,
+            )));
+        assert!(
+            StatusUiController::command_context(&state).rows_resolve_own_fs,
+            "対照: ピン留め一覧は行ごと解決（移動・削除が開く）"
+        );
+    }
+
     /// ツリーへフォーカスが移っただけ（選択は動かない）でも、コマンド可否が
     /// 「対象はツリーのノード」へ追随すること（#677）。
     #[test]

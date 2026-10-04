@@ -70,6 +70,16 @@ pub fn is_pinned_root(vpath: &VirtualPath) -> bool {
     )
 }
 
+/// 「同期フォルダー」セクション見出し（`sync://`, #1508）か。
+pub fn is_synced_root(vpath: &VirtualPath) -> bool {
+    matches!(
+        vpath,
+        VirtualPath::Physical(p)
+            if p.to_string_lossy()
+                == crate::infrastructure::synced_folders_filesystem::SYNCED_ROOT_PATH
+    )
+}
+
 /// 「タグ」セクション見出し（`tag://`, #1318）か。
 ///
 /// **集約ロケーション（`tag://{id}`）は偽。** あちらは `VirtualPath::TagQuery` で、判定は

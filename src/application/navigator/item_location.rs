@@ -225,7 +225,10 @@ pub fn is_synthetic_listing(current: &VirtualPath) -> bool {
     is_cross_fs_listing(current)
 }
 
-/// 項目ごとに**出所 FS が違いうる**一覧か（#1644 / #1318）。`pinned://` と `tag://{id}`。
+/// 項目ごとに**出所 FS が違いうる**一覧か（#1644 / #1318）。`pinned://` / `sync://` と `tag://{id}`。
+///
+/// `sync://`（#1508 / #2440）の行は同期クライアントのルート（`C:\Users\x\OneDrive` 等の絶対
+/// ローカルパス）で、カレントのセクション疑似 FS では引けない。行ごとに引き直す。
 ///
 /// [`is_synthetic_listing`] との差は**検索結果**で、こちらには含めない。検索は
 /// 「1 つの基底 FS を再帰走査した結果」なので、項目の FS は必ずその基底 1 つ——ペインが
@@ -246,7 +249,9 @@ pub fn is_synthetic_listing(current: &VirtualPath) -> bool {
 pub fn is_cross_fs_listing(current: &VirtualPath) -> bool {
     match current {
         VirtualPath::Physical(p) => {
-            p.to_string_lossy() == crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH
+            let p = p.to_string_lossy();
+            p == crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH
+                || p == crate::infrastructure::synced_folders_filesystem::SYNCED_ROOT_PATH
         }
         VirtualPath::TagQuery { .. } => true,
         _ => false,
@@ -685,6 +690,11 @@ mod tests {
         assert!(is_synthetic_listing(&pinned));
         assert!(is_cross_fs_listing(&pinned));
 
+        // 同期フォルダー（#2440）も両方とも真（行は絶対ローカルパスで、行ごとに FS を引く）。
+        let synced = physical("sync://");
+        assert!(is_synthetic_listing(&synced));
+        assert!(is_cross_fs_listing(&synced));
+
         // 普通のフォルダーはどちらでもない。
         let dir = physical(r"C:\work");
         assert!(!is_synthetic_listing(&dir));
@@ -725,8 +735,9 @@ mod tests {
     #[test]
     fn section_headers_yield_nothing() {
         for spec in super::super::section_specs() {
-            // ホームとピン留めは別扱い（ピンは合成一覧、ホームは子を持たない）。
-            if spec.root_path == "pinned://" {
+            // ホームとピン留めは別扱い（ピンは合成一覧、ホームは子を持たない）。同期フォルダー
+            // （#2440）もピンと同じ合成一覧で、行は自身の絶対パスが正規 URL になる。
+            if spec.root_path == "pinned://" || spec.root_path == "sync://" {
                 continue;
             }
             assert_eq!(
@@ -736,6 +747,14 @@ mod tests {
                 spec.root_path
             );
         }
+        assert_eq!(
+            item_canonical_url(
+                &physical("sync://"),
+                &item("OneDrive", r"C:\Users\x\OneDrive")
+            ),
+            Some(physical(r"C:\Users\x\OneDrive").to_canonical_url()),
+            "同期フォルダーの行は自身の絶対パスが正規 URL（ピンと同じ合成一覧）"
+        );
         assert_eq!(
             item_canonical_url(
                 &VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".to_string()),

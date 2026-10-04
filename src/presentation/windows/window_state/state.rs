@@ -629,6 +629,10 @@ pub struct FrozenDragSource {
     pub sources: Option<Vec<crate::domain::file_system::TransferSource>>,
     /// 選択にルート（ドライブ／クラウドサービスのルート／セクション見出し）が含まれるか（#1164）。
     pub contains_root: bool,
+    /// 選択が「同期フォルダー」のルートか（#2440, `synced_root_selection` の結果）。真なら move は
+    /// 拒否し、既定の効果はコピーにする。遷移後に生の状態から読み直すとカレントもフォーカスも
+    /// 変わっているので、凍結時に確定させる。
+    pub synced_roots: bool,
     /// move の Undo 戻し先（`selection_src_parent` の結果）。`None` は戻し先を一意に定められない
     /// （合成一覧＝項目ごとに親が違う）ことを表し、その move は非可逆として記録される。
     pub src_parent: Option<std::path::PathBuf>,

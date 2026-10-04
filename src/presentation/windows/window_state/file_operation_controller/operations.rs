@@ -619,6 +619,9 @@ enum RenameRefusal {
     /// `pinned://` の行はピンという登録レコードで、実体を改名する意味が未定義
     /// （ツリーのピン留めノード #1050 と同じく拒否する）。
     PinnedRow,
+    /// `sync://` の行は同期クライアントのルートそのもので、ここから改名するとクラウド側まで
+    /// 影響する（#2440）。ツリーの同期ノードは [`Self::PseudoTreeNode`] で既に拒否している。
+    SyncedRow,
     /// 横断集約一覧の選択行が複数の接続先にまたがっており、1 回の改名にまとめられない。
     Scattered,
     /// ツリーの選択ノードが疑似ノード（セクション見出し・ドライブ・クラウドルート・ピン留め）で、
@@ -642,6 +645,7 @@ impl RenameRefusal {
             Self::Empty => None,
             Self::Unresolvable(_) => None,
             Self::PinnedRow => Some(crate::fl!("toast-rename-pinned")),
+            Self::SyncedRow => Some(crate::fl!("toast-rename-synced-root")),
             Self::Scattered => Some(crate::fl!("toast-rename-scattered")),
             Self::PseudoTreeNode => None,
             Self::RootRow => None,
@@ -1844,6 +1848,11 @@ impl FileOperationController {
             Self::warn_and_restore(state, crate::fl!("toast-move-into-new-folder-failed"));
             return None;
         }
+        // 同期フォルダーのルートは動かせない（#2440）。
+        if Self::synced_root_selection(state) {
+            Self::warn_and_restore(state, crate::fl!("toast-synced-root-not-movable"));
+            return None;
+        }
         // 解決失敗（#2115）はここでは合流点を通さない——この入口は専用トースト
         // `toast-move-into-new-folder-failed` を既に持ち、理由を問わず同じ案内でよい。
         let sources =
@@ -2227,10 +2236,11 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        // ツリーの「同期フォルダー」節直下は同期クライアントのルートそのもの。消すとクラウド側も
-        // 全削除になる（#1508）。ピン節の「Delete＝ピン解除」に慣れた利用者が押す想定で、
-        // 実階層側の同じフォルダーは従来どおり（構造判定なので区別できる）。
-        if Self::synced_root_tree_selection(state) {
+        // 「同期フォルダー」節直下（ツリーのノード・`sync://` 一覧の行）は同期クライアントの
+        // ルートそのもの。消すとクラウド側も全削除になる（#1508 / #2440）。ピン節の
+        // 「Delete＝ピン解除」に慣れた利用者が押す想定で、実階層側の同じフォルダーは従来どおり
+        // （構造判定なので区別できる）。
+        if Self::synced_root_selection(state) {
             crate::presentation::error_notification::ErrorPresenter::post_message(
                 window,
                 &crate::fl!("error-title-default"),
@@ -2307,17 +2317,28 @@ impl FileOperationController {
         true
     }
 
-    /// ツリーにフォーカスがあり、選択ノードが「同期フォルダー」節直下の行か（#1508）。
-    /// 削除と条件付き削除の入口が共有する述語（`is_pinned_section_node` と同じ構造判定）。
-    pub(super) fn synced_root_tree_selection(state: &WindowState) -> bool {
-        state.ui.layout_state.last_focused_pane == FocusedPane::TreeView
-            && state
+    /// 選択が「同期フォルダー」のルートそのものか（#1508 / #2440）。次の 2 つのどちらか。
+    ///
+    /// - ツリーにフォーカスがあり、選択ノードが「同期フォルダー」節直下の行
+    ///   （`is_pinned_section_node` と同じ構造判定）
+    /// - 一覧にフォーカスがあり、アクティブペインのカレントが `sync://`（行は同期クライアントの
+    ///   ルート。`is_cross_fs_listing` に入れたので、改名・移動・削除が届いてしまう）
+    ///
+    /// 削除・条件付き削除・移動・D&D の入口が共有する述語。消す・動かすとクラウド側まで影響する。
+    pub(crate) fn synced_root_selection(state: &WindowState) -> bool {
+        match state.ui.layout_state.last_focused_pane {
+            FocusedPane::TreeView => state
                 .ui
                 .tree_view_state
                 .view
                 .as_ref()
                 .and_then(|tv| tv.selected_node())
-                .is_some_and(|node| TreeController::is_synced_section_node(state, node))
+                .is_some_and(|node| TreeController::is_synced_section_node(state, node)),
+            FocusedPane::ListView => crate::presentation::utils::is_synced_root(
+                state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
+                    .get_current_path(),
+            ),
+        }
     }
 
     /// 選択が「ピンというレコード」なら、その正規 URL 群を返す（#1755）。
@@ -2753,10 +2774,26 @@ impl FileOperationController {
         Ok((items, fs, table))
     }
 
-    /// 横断集約一覧（`pinned://` / `tag://{id}`）からの改名対象を決める（#2114）。
+    /// 行を改名できない一覧（`pinned://` / `sync://`）のカレントなら、その拒否理由を返す。
+    ///
+    /// `pinned://` の行は登録レコード（ピン）で実体を改名する意味が未定義、`sync://` の行は
+    /// 同期クライアントのルートそのもので改名するとクラウド側まで影響する（#2440）。
+    /// 一括（[`Self::cross_fs_listing_rename_target`]）と 1 行（[`Self::cross_fs_listing_row_fs`]）で
+    /// 同じ規則を共有する。
+    fn record_row_refusal(current: &VirtualPath) -> Option<RenameRefusal> {
+        if crate::presentation::utils::is_pinned_root(current) {
+            Some(RenameRefusal::PinnedRow)
+        } else if crate::presentation::utils::is_synced_root(current) {
+            Some(RenameRefusal::SyncedRow)
+        } else {
+            None
+        }
+    }
+
+    /// 横断集約一覧（`pinned://` / `sync://` / `tag://{id}`）からの改名対象を決める（#2114）。
     ///
     /// `pinned://` の行は登録レコード（ピン）で、実体を改名する意味が未定義——ツリーの
-    /// ピン留めノード（#1050）と同じく拒否する。それ以外の行は
+    /// ピン留めノード（#1050）と同じく拒否する（`sync://` の行も同様, #2440）。それ以外の行は
     /// [`Self::cross_fs_listing_sources`]（#1644）で行ごとに実 FS を引き、全行が同一 FS
     /// （[`is_same_filesystem`]）でなければ拒否する——`request_batch_rename` は FS 1 本を要求し、
     /// Undo も「1 バッチ＝1 操作」（[`Self::submit_batch_rename`]）なので、複数 FS にまたがる
@@ -2779,8 +2816,8 @@ impl FileOperationController {
         }
         // 対象の有無を先に見る——ピン 0 件の `pinned://` で押しても、対象が無いのに
         // 「ピン留めは改名できません」と出さない。
-        if crate::presentation::utils::is_pinned_root(&current) {
-            return Err(RenameRefusal::PinnedRow);
+        if let Some(refusal) = Self::record_row_refusal(&current) {
+            return Err(refusal);
         }
         let sources =
             Self::cross_fs_listing_sources(state, &items).map_err(RenameRefusal::Unresolvable)?;
@@ -2841,7 +2878,7 @@ impl FileOperationController {
     /// 横断集約一覧の 1 行を、実 FS へ解決する（`F2` のその場編集用, #2114）。
     ///
     /// [`Self::cross_fs_listing_sources`] は一覧の**選択全体**を対象にするが、その場編集は
-    /// フォーカス行 1 件だけを見る。`pinned://` の行はピンなので拒否し、それ以外は
+    /// フォーカス行 1 件だけを見る。`pinned://` / `sync://` の行は拒否し（[`Self::record_row_refusal`]）、それ以外は
     /// `pane_index` のペインの navigator（[`Self::resolve_fs_in_pane`]）で行の FS を解決する
     /// ——`ILVN_RENAME_COMMIT` の通知元ペイン（[`Self::commit_inline_rename`]）はアクティブペイン
     /// とは限らないため、アクティブペイン固定の [`Self::resolve_node_fs`] は使えない。
@@ -2854,8 +2891,8 @@ impl FileOperationController {
         let current = state.ui.pane_manager.panes[pane_index]
             .get_current_path()
             .clone();
-        if crate::presentation::utils::is_pinned_root(&current) {
-            return Err(RenameRefusal::PinnedRow);
+        if let Some(refusal) = Self::record_row_refusal(&current) {
+            return Err(refusal);
         }
         let vpath = VirtualPath::from_string(&row_path.to_string_lossy());
         let fs = Self::resolve_fs_in_pane(state, pane_index, &vpath).ok_or_else(|| {
@@ -4052,8 +4089,13 @@ impl FileOperationController {
     /// コマンドの有効判定（`CommandContext::rows_resolve_own_fs`）の材料。転送の出所解決
     /// （[`Self::selection_sources_inner`]）が per-item に解く一覧と**同じ集合**を答える——ずれると、
     /// 移動・削除が「実行すれば成立するのにメニューでは淡色」（またはその逆）になる。
+    ///
+    /// **`sync://` だけは `is_cross_fs_listing` でも偽にする**（#2440）。行は行ごとに FS を引く
+    /// （コピーは通る）が、同期ルートの移動・削除は門番（`synced_root_selection`）が拒否する
+    /// ので、メニューでは開かない——押せるのに断られる、を作らない。
     pub(crate) fn rows_resolve_own_fs(current: &VirtualPath) -> bool {
-        crate::application::navigator::is_cross_fs_listing(current)
+        (crate::application::navigator::is_cross_fs_listing(current)
+            && !crate::presentation::utils::is_synced_root(current))
             || Self::is_shell_listing(current)
     }
 
@@ -4549,6 +4591,17 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
+        // 同期フォルダーのルートは動かせない（#2440）。動かすとクラウド側まで影響する。コピーは
+        // 通す。ルート判定の直後に置く——空の選択に言わず、ルートの拒否文言を優先する。
+        if is_move && Self::synced_root_selection(state) {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-synced-root-not-movable"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
         // 対象と出所 FS は項目ごとに一組で決める（#1545 / #1644）。合成一覧ではローカルと
         // クラウドが混在しうるので、ここで per-item に解決しておく。**ルート判定の後**に置く
         // ——解決はルーターを通す（未サインインのクラウドなら確認、アーカイブなら実体を開く）
@@ -4967,11 +5020,21 @@ impl FileOperationController {
             return;
         }
 
+        // 同期フォルダーのルートは動かせない（#2440）。移動の効果は黙殺し（カーソルが
+        // `drop_effect_at` で不可を提示済み）、既定の効果はコピーにする。
+        let synced = frozen
+            .as_ref()
+            .map_or_else(|| Self::synced_root_selection(state), |f| f.synced_roots);
+        if synced && drop.effect == DropEffectKind::Move {
+            LayoutController::restore_focus(state);
+            return;
+        }
         let same_fs = all_same_filesystem(&sources, dest_fs.as_ref());
         let is_move = match drop.effect {
             DropEffectKind::Copy => false,
             DropEffectKind::Move => true,
             DropEffectKind::Link => return, // 上で分岐済み。
+            DropEffectKind::Default if synced => false,
             // 既定: 同一ボリューム（ドライブ）なら移動・別ボリュームならコピー（Explorer 準拠）。
             DropEffectKind::Default => default_is_move(
                 same_fs,
@@ -5479,6 +5542,7 @@ impl FileOperationController {
         state.ui.frozen_drag_source = Some(FrozenDragSource {
             sources,
             contains_root: Self::selection_contains_root(state),
+            synced_roots: Self::synced_root_selection(state),
             src_parent: Self::selection_src_parent(state),
             transfer_tag_keys,
             tag_keys: TagController::drag_source_keys(state),
@@ -5549,11 +5613,21 @@ impl FileOperationController {
             return None;
         }
 
+        // 同期フォルダーのルートは動かせない（#2440）。Shift（移動）は不可、既定はコピー。
+        // `handle_internal_drop` も同じ規則で、カーソルの可否と投入が食い違わない。
+        let synced = frozen
+            .as_ref()
+            .map_or_else(|| Self::synced_root_selection(state), |f| f.synced_roots);
         let same_fs = all_same_filesystem(&sources, dest_fs.as_ref());
         let is_move = if ctrl {
             false
         } else if shift {
+            if synced {
+                return None;
+            }
             true
+        } else if synced {
+            false
         } else {
             default_is_move(
                 same_fs,
@@ -7031,6 +7105,16 @@ impl FileOperationController {
         // 選択が空なら黙って戻る（`..` にカーソルがあるだけの状態を含む, #1274）。登録フォルダー
         // の有無より前に置くのは、対象が無いのに「登録フォルダーがありません」と言わないため。
         if Self::selection_operation_items(state).is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+        // 同期フォルダーのルートは動かせない（#2440）。コピーは通す。
+        if is_move && Self::synced_root_selection(state) {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-synced-root-not-movable"),
+            );
             LayoutController::restore_focus(state);
             return;
         }
@@ -14846,6 +14930,357 @@ mod tests {
             assert!(
                 dialogs.delete_confirm_names.lock().unwrap().is_empty(),
                 "実体の削除の確認を出してはいけない（permanent={permanent}）"
+            );
+        }
+    }
+
+    /// 同期クライアントのルート（絶対ローカルパス, #1508）。
+    const SYNC_ROOT_A: &str = r"C:\Users\x\OneDrive";
+    const SYNC_ROOT_B: &str = r"C:\Users\x\Dropbox";
+
+    /// `sync://` 一覧を開いて `roots` を全選択し、ダイアログ観測を据えた状態（#2440）。
+    /// 宛先はペイン 0（ローカル・書き込み可・カレント `C:\`）。
+    fn synced_listing_state(
+        roots: &[&str],
+    ) -> (
+        WindowState,
+        std::sync::Arc<crate::tests::mocks::MockFileSystem>,
+        std::sync::Arc<crate::tests::mocks::MockDialogService>,
+    ) {
+        use crate::infrastructure::synced_folders_filesystem::SYNCED_ROOT_PATH;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local.clone(),
+            VirtualPath::from_physical(PathBuf::from(SYNCED_ROOT_PATH)),
+            roots,
+            None,
+        );
+        (state, local, dialogs)
+    }
+
+    /// ツリーの「同期フォルダー」節の行（`SYNC_ROOT_A`）を選択した状態（#2440）。
+    /// `real` が真なら、同期節ではない実階層のノード（`C:\dir\sub`）を選ぶ（対照用）。
+    /// アクティブペインは 0（ローカル・書き込み可）で、一覧の選択は空。
+    fn synced_tree_state(
+        real: bool,
+    ) -> (
+        WindowState,
+        std::sync::Arc<crate::tests::mocks::MockDialogService>,
+    ) {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::infrastructure::synced_folders_filesystem::SYNCED_ROOT_PATH;
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+        use crate::tests::mocks::{MockFileSystem, MockListView, MockTreeView};
+        use std::sync::Arc;
+
+        let dir = |path: &str, name: &str| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(path),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )
+        };
+        let (mut state, dialogs) =
+            create_test_state_observing_dialogs(Arc::new(MockFileSystem::new(vec![])));
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view =
+            Some(Box::new(MockListView::new()));
+        let tv = MockTreeView::new(vec![
+            dir(SYNCED_ROOT_PATH, SYNCED_ROOT_PATH),
+            dir(r"C:\dir", "dir"),
+        ]);
+        let roots = tv.root_nodes();
+        tv.expand_node(roots[0]);
+        let synced =
+            TreeViewOperation::set_children(&tv, roots[0], vec![dir(SYNC_ROOT_A, "OneDrive")]);
+        tv.expand_node(roots[1]);
+        let sub = TreeViewOperation::set_children(&tv, roots[1], vec![dir(r"C:\dir\sub", "sub")]);
+        TreeViewOperation::select_node(&tv, if real { sub[0] } else { synced[0] });
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        let map = &mut state.ui.tree_view_state.item_map;
+        map.insert(
+            roots[0],
+            VirtualPath::Physical(PathBuf::from(SYNCED_ROOT_PATH)),
+        );
+        map.insert(roots[1], VirtualPath::Physical(PathBuf::from(r"C:\dir")));
+        map.insert(synced[0], VirtualPath::Physical(PathBuf::from(SYNC_ROOT_A)));
+        map.insert(sub[0], VirtualPath::Physical(PathBuf::from(r"C:\dir\sub")));
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+        (state, dialogs)
+    }
+
+    /// `sync://` 一覧の行のコピーは、行ごとに**ローカル FS** を出所にする（#2440）。
+    ///
+    /// **落ちる条件**: `is_cross_fs_listing` から `sync://` を外す（出所がカレントの
+    /// セクション疑似 FS へ戻り、`is_same_filesystem` が偽になる／行の絶対パスが引けない）。
+    #[test]
+    fn copying_from_the_synced_listing_resolves_each_row_to_the_local_fs() {
+        use crate::domain::file_system::is_same_filesystem;
+
+        let (mut state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A, SYNC_ROOT_B]);
+        let sources = FileOperationController::selection_transfer_sources(
+            &mut state,
+            TransferPlacement::Flat,
+        )
+        .expect("同期ルートの行は転送元にできる");
+        assert_eq!(sources.len(), 2);
+        let local = state.services.file_system.clone();
+        for (src, want) in sources.iter().zip([SYNC_ROOT_A, SYNC_ROOT_B]) {
+            assert!(
+                is_same_filesystem(src.fs.as_ref(), local.as_ref()),
+                "行の出所はローカル FS（セクション疑似 FS ではない）"
+            );
+            assert_eq!(src.path, PathBuf::from(want), "行の絶対パスのまま");
+        }
+    }
+
+    /// `sync://` 一覧の行は削除できない（通常・恒久・条件付きのどれも確認の手前で断る, #2440）。
+    ///
+    /// **落ちる条件**: `synced_root_selection` が一覧フォーカス（カレント `sync://`）を見ない
+    /// ——`is_cross_fs_listing` に入れた結果、削除が行ごとの実 FS（同期ルートそのもの）へ届き、
+    /// 確認ダイアログまで進む。
+    #[test]
+    fn deleting_from_the_synced_listing_is_refused_without_a_confirm() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let refused = crate::fl!("error-synced-root-not-deletable");
+        for permanent in [false, true] {
+            let (mut state, _local, dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
+            dialogs
+                .delete_confirm_results
+                .lock()
+                .unwrap()
+                .push_back(true);
+            with_modal_pump(&mut state, |s, w| {
+                if permanent {
+                    FileOperationController::handle_delete_paths_permanently(s, w)
+                } else {
+                    FileOperationController::handle_delete_paths(s, w)
+                }
+            });
+            assert!(
+                dialogs.delete_confirm_names.lock().unwrap().is_empty(),
+                "確認ダイアログを出してはいけない（permanent={permanent}）"
+            );
+            let calls = dialogs.error_calls.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "断りをちょうど 1 回（permanent={permanent}）"
+            );
+            assert_eq!(calls[0].1, refused);
+        }
+
+        // 条件付き削除も同じ（走査ジョブを投入せず、専用の断り文言）。
+        let (mut state, _local, dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
+        let _rx = attach_listing_job_manager(&mut state);
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_delete_filtered(s, w, "*", "all")
+        });
+        let calls = dialogs.error_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].1,
+            crate::fl!("error-filtered-delete-unsupported-location")
+        );
+        assert!(dialogs.delete_confirm_names.lock().unwrap().is_empty());
+    }
+
+    /// `sync://` 一覧・ツリーの同期ノードからの**移動**は、どの入口でも断り、コピーは通る（#2440）。
+    ///
+    /// **落ちる条件**: 移動の門番（`transfer_paths_inner` / `handle_transfer_to_registered_folder`
+    /// / `plan_move_into_new_dir`）のどれかを外す。コピー側の対照は、門番が `is_move` を見ずに
+    /// 全転送を止める退行を捕まえる。
+    #[test]
+    fn moving_from_the_synced_listing_is_refused() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let refused = crate::fl!("error-synced-root-not-movable");
+        for is_move in [true, false] {
+            // 転送（コピー / 移動）。
+            let (mut state, _local, dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
+            let _rx = attach_listing_job_manager(&mut state);
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_transfer_paths(
+                    s,
+                    w,
+                    is_move,
+                    TransferPlacement::Flat,
+                )
+            });
+            {
+                let calls = dialogs.error_calls.lock().unwrap();
+                if is_move {
+                    assert_eq!(calls.len(), 1, "移動は断る");
+                    assert_eq!(calls[0].1, refused);
+                    assert!(state.ui.undo.pending.is_empty(), "ジョブは投入されない");
+                } else {
+                    assert!(calls.is_empty(), "コピーは門番で止まらない: {calls:?}");
+                    assert_eq!(state.ui.undo.pending.len(), 1, "コピーのジョブが投入される");
+                }
+            }
+
+            // 登録フォルダーへの転送。
+            let (mut state, _local, dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
+            let _rx = attach_listing_job_manager(&mut state);
+            state
+                .services
+                .registered_folder_manager
+                .add(r"D:\dest".to_string());
+            dialogs.push_registered_folder_result((Some(r"D:\dest".to_string()), false));
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_transfer_to_registered_folder(s, w, is_move)
+            });
+            let calls = dialogs.error_calls.lock().unwrap();
+            if is_move {
+                assert_eq!(calls.len(), 1, "登録フォルダーへの移動も断る");
+                assert_eq!(calls[0].1, refused);
+                assert!(state.ui.undo.pending.is_empty(), "ジョブは投入されない");
+            } else {
+                assert!(calls.is_empty(), "コピーは門番で止まらない: {calls:?}");
+                assert_eq!(state.ui.undo.pending.len(), 1, "コピーのジョブが投入される");
+            }
+        }
+
+        // ツリーの同期ノード（一覧は空）。実階層のノードは対照として通る。
+        for (real, want_refused) in [(false, true), (true, false)] {
+            let (mut state, dialogs) = synced_tree_state(real);
+            let _rx = attach_listing_job_manager(&mut state);
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_transfer_paths(s, w, true, TransferPlacement::Flat)
+            });
+            let calls = dialogs.error_calls.lock().unwrap();
+            assert_eq!(
+                calls.iter().any(|c| c.1 == refused),
+                want_refused,
+                "ツリー real={real}: {calls:?}"
+            );
+        }
+
+        // 「新規フォルダーへ移動」の計画段（作成の前）も断る。実階層のノードは対照。
+        let parent = VirtualPath::Physical(PathBuf::from(r"C:\dest"));
+        let (mut state, _dialogs) = synced_tree_state(false);
+        assert!(
+            FileOperationController::plan_move_into_new_dir(&mut state, &parent, "new").is_none(),
+            "同期ノードは新規フォルダーへ移動できない"
+        );
+        let (mut state, _dialogs) = synced_tree_state(true);
+        assert!(
+            FileOperationController::plan_move_into_new_dir(&mut state, &parent, "new").is_some(),
+            "対照: 実階層のノードは計画が組める（門番が全部を止めていない）"
+        );
+    }
+
+    /// `sync://` 一覧の行の改名は、一括・1 行（その場編集の確定）の両方で断る（#2440）。
+    ///
+    /// **落ちる条件**: `record_row_refusal` が `sync://` を見ない（改名が同期ルートそのものへ届く）。
+    #[test]
+    fn renaming_a_synced_row_is_refused() {
+        let (mut state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
+        assert_eq!(
+            FileOperationController::rename_target(&mut state).err(),
+            Some(RenameRefusal::SyncedRow)
+        );
+        assert_eq!(
+            FileOperationController::cross_fs_listing_row_fs(
+                &mut state,
+                1,
+                "OneDrive",
+                Path::new(SYNC_ROOT_A)
+            )
+            .err(),
+            Some(RenameRefusal::SyncedRow)
+        );
+        assert_eq!(
+            RenameRefusal::SyncedRow.toast_message(),
+            Some(crate::fl!("toast-rename-synced-root"))
+        );
+    }
+
+    /// `sync://` 一覧からのドロップは既定がコピーで、移動は不可（#2440）。凍結ソースも同じ。
+    ///
+    /// **落ちる条件**: `drop_effect_at` / `handle_internal_drop` が `synced_root_selection`
+    /// （凍結なら `FrozenDragSource::synced_roots`）を見ない——同一ボリュームなので既定が移動に
+    /// なり、同期ルートが動く。
+    #[test]
+    fn drop_from_the_synced_listing_defaults_to_copy() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+
+        let target = DropDestination::View {
+            view: HWND::default(),
+            x: 0,
+            y: 0,
+        };
+
+        let (mut state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
+        // (ctrl, shift, 期待)
+        let cases = [
+            (false, false, Some(DropEffectKind::Copy)),
+            (true, false, Some(DropEffectKind::Copy)),
+            (false, true, None),
+        ];
+        for (ctrl, shift, want) in cases {
+            assert_eq!(
+                FileOperationController::drop_effect_at(&mut state, target, ctrl, shift),
+                want,
+                "ライブ ctrl={ctrl} shift={shift}"
+            );
+        }
+
+        // 凍結後は、生の状態（フォーカスがツリーへ移り選択が変わる）を読まず凍結値に従う。
+        FileOperationController::freeze_drag_source(&mut state);
+        assert!(
+            state
+                .ui
+                .frozen_drag_source
+                .as_ref()
+                .is_some_and(|f| f.synced_roots),
+            "凍結時に同期ルートであることを確定させる"
+        );
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+        for (ctrl, shift, want) in cases {
+            assert_eq!(
+                FileOperationController::drop_effect_at(&mut state, target, ctrl, shift),
+                want,
+                "凍結 ctrl={ctrl} shift={shift}"
+            );
+        }
+
+        // 投入側。移動の効果は黙殺、既定・コピーの効果は投入される。
+        for (effect, submitted) in [
+            (DropEffectKind::Move, false),
+            (DropEffectKind::Default, true),
+            (DropEffectKind::Copy, true),
+        ] {
+            let (mut state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
+            let _rx = attach_listing_job_manager(&mut state);
+            FileOperationController::handle_internal_drop(
+                &mut state,
+                HWND::default(),
+                PendingDrop { target, effect },
+            );
+            // 投入されたジョブは Undo 文脈（`ForwardTransfer`）として登録される。
+            let queued: Vec<bool> = state
+                .ui
+                .undo
+                .pending
+                .values()
+                .map(|ctx| match ctx {
+                    JobHistoryContext::ForwardTransfer(pt) => pt.is_move,
+                    _ => panic!("転送以外の文脈が登録された"),
+                })
+                .collect();
+            assert_eq!(
+                queued,
+                if submitted { vec![false] } else { vec![] },
+                "{effect:?}: 投入されるのはコピーだけ（移動は黙殺）"
             );
         }
     }
