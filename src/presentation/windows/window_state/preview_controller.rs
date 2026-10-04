@@ -375,17 +375,35 @@ impl PreviewController {
     /// パス（`inner/a.png`）なので、それだけだと `L:\*` のような場所のパターンに当たらない——
     /// 中のファイルを選ぶと、ドライブごと外したはずの NAS 上の書庫を開いて展開しに行く。
     /// ネストした書庫も最外の実体ファイルで照合する。
+    ///
+    /// **接続型 FS（SFTP / FTP / WebDAV / S3）は行の URL でも照合する（#2435）。** 行の `path` は
+    /// サーバー上の絶対パス（`/home/alice/a.txt`）で接続先を含まないので、それだけだと
+    /// `sftp://*@nas.local:*` のようなサーバー単位のパターンが書けない。所在はカレント（検索結果
+    /// なら基点）から [`row_location_of`] で組み、照合にはアドレスバーと「パスのコピー」が見せる
+    /// デコード済みの形（`address_bar_path`）を使う——正規 URL はパーセントエンコード済みで、
+    /// 利用者が見たまま書いた `/写真` が当たらない。
+    ///
+    /// [`row_location_of`]: crate::application::navigator::row_location_of
     fn holds_back(
         exclusion: &crate::application::preview_exclusion::PreviewExclusion,
         folder: &VirtualPath,
         path: &std::path::Path,
         name: &str,
     ) -> bool {
+        let base = match folder {
+            VirtualPath::Search { base, .. } => base.as_ref(),
+            _ => folder,
+        };
         exclusion.excludes_file(path, name)
             || (folder.is_in_archive()
                 && folder
                     .outermost_physical_path()
                     .is_some_and(|archive| exclusion.excludes_place(archive)))
+            || (base.is_connection() && {
+                let url =
+                    crate::application::navigator::row_location_of(folder, path).address_bar_path();
+                exclusion.excludes_place(std::path::Path::new(&url))
+            })
     }
 
     /// 除外パターン（#1471）で止めたファイルを読み込む（`IDM_PREVIEW_LOAD_EXCLUDED`）。
@@ -2293,6 +2311,149 @@ mod tests {
         assert!(!PreviewController::holds_back(
             &exclusion, &local, entry, "a.png"
         ));
+    }
+
+    /// 接続型 FS の行は、接続先を含む URL でも照合する（#2435）。行の `path` はサーバー上の
+    /// 絶対パスでホストを持たないので、`holds_back` が URL を組まないとサーバー単位の
+    /// パターンが全接続先で外れる。別の接続先には当たらないこと。
+    #[test]
+    fn a_file_on_an_excluded_connection_host_is_held_back() {
+        let cases = [
+            (
+                "sftp://*@nas.local:*",
+                "sftp://alice@nas.local:22/home/alice",
+                "sftp://alice@other.local:22/home/alice",
+                "/home/alice/a.txt",
+            ),
+            (
+                "ftp://nas.local:*",
+                "ftp://nas.local:21/pub",
+                "ftp://other.local:21/pub",
+                "/pub/a.txt",
+            ),
+            (
+                "davs://*@nas.local:*",
+                "davs://alice@nas.local:443/dav",
+                "davs://alice@other.local:443/dav",
+                "/dav/a.txt",
+            ),
+            (
+                "s3://*@s3.nas.local:*",
+                "s3://AKIA@s3.nas.local:443/bucket",
+                "s3://AKIA@s3.other.local:443/bucket",
+                "/bucket/a.txt",
+            ),
+        ];
+        for (pattern, excluded, other, row) in cases {
+            let exclusion =
+                crate::application::preview_exclusion::PreviewExclusion::from_patterns(&[pattern]);
+            let excluded = VirtualPath::from_string(excluded);
+            let other = VirtualPath::from_string(other);
+            assert!(excluded.is_connection(), "{excluded:?}");
+            assert!(other.is_connection(), "{other:?}");
+            let row = std::path::Path::new(row);
+            assert!(
+                PreviewController::holds_back(&exclusion, &excluded, row, "a.txt"),
+                "{pattern} は {excluded:?} に当たるべき"
+            );
+            assert!(
+                !PreviewController::holds_back(&exclusion, &other, row, "a.txt"),
+                "{pattern} は {other:?} に当たってはならない"
+            );
+        }
+    }
+
+    /// 接続先を指すパターンは祖先として配下に当たり、デコード済みの名前（アドレスバーの形）で
+    /// 書いても当たる。正規 URL（パーセントエンコード済み）に照合すると `写真` が外れる。
+    #[test]
+    fn a_connection_folder_pattern_covers_its_subtree_in_the_displayed_form() {
+        let exclusion = crate::application::preview_exclusion::PreviewExclusion::from_patterns(&[
+            "sftp://alice@NAS.local:22/home/alice/写真",
+        ]);
+        let folder = VirtualPath::from_string("sftp://alice@nas.local:22/home/alice/写真/2024");
+        assert!(PreviewController::holds_back(
+            &exclusion,
+            &folder,
+            std::path::Path::new("/home/alice/写真/2024/a.png"),
+            "a.png"
+        ));
+        let sibling = VirtualPath::from_string("sftp://alice@nas.local:22/home/alice/写真2");
+        assert!(!PreviewController::holds_back(
+            &exclusion,
+            &sibling,
+            std::path::Path::new("/home/alice/写真2/a.png"),
+            "a.png"
+        ));
+    }
+
+    /// 接続型 FS を基点にした検索結果の行も、基点から所在を組んで照合する。カレントは
+    /// `search://` なので、基点を見ないと接続先が分からない。
+    #[test]
+    fn a_search_row_on_an_excluded_connection_host_is_held_back() {
+        let exclusion = crate::application::preview_exclusion::PreviewExclusion::from_patterns(&[
+            "sftp://*@nas.local:*",
+        ]);
+        let search = |base: &str| VirtualPath::Search {
+            base: Box::new(VirtualPath::from_string(base)),
+            query: Box::new(crate::domain::virtual_path::SearchQuery::new("a")),
+        };
+        let row = std::path::Path::new("/home/alice/sub/a.txt");
+        assert!(PreviewController::holds_back(
+            &exclusion,
+            &search("sftp://alice@nas.local:22/home/alice"),
+            row,
+            "a.txt"
+        ));
+        assert!(!PreviewController::holds_back(
+            &exclusion,
+            &search("sftp://alice@other.local:22/home/alice"),
+            row,
+            "a.txt"
+        ));
+    }
+
+    /// URL 形のパターンはローカル・UNC・書庫に当たらず、従来のパスだけのパターン（`/home/*`）は
+    /// 従来どおりどの接続先の同名パスにも当たる。
+    #[test]
+    fn connection_url_patterns_leave_other_places_as_they_were() {
+        let url_only =
+            crate::application::preview_exclusion::PreviewExclusion::from_patterns(&["sftp://*"]);
+        let local = VirtualPath::from_string(r"C:\work");
+        assert!(!PreviewController::holds_back(
+            &url_only,
+            &local,
+            std::path::Path::new(r"C:\work\a.txt"),
+            "a.txt"
+        ));
+        let unc = VirtualPath::from_string(r"\\nas\share");
+        assert!(!PreviewController::holds_back(
+            &url_only,
+            &unc,
+            std::path::Path::new(r"\\nas\share\a.txt"),
+            "a.txt"
+        ));
+        let archive = VirtualPath::from_archive(
+            std::path::PathBuf::from(r"C:\photos.zip"),
+            std::path::PathBuf::from("inner"),
+        );
+        assert!(!PreviewController::holds_back(
+            &url_only,
+            &archive,
+            std::path::Path::new("inner/a.png"),
+            "a.png"
+        ));
+
+        let path_only =
+            crate::application::preview_exclusion::PreviewExclusion::from_patterns(&["/home/*"]);
+        for host in ["nas.local", "other.local"] {
+            let folder = VirtualPath::from_string(&format!("sftp://alice@{host}:22/home/alice"));
+            assert!(PreviewController::holds_back(
+                &path_only,
+                &folder,
+                std::path::Path::new("/home/alice/a.txt"),
+                "a.txt"
+            ));
+        }
     }
 
     /// 除外の変更が、いま映しているファイルの判定を変えないなら出し直さない。手で読み込んだ
