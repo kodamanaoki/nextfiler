@@ -286,6 +286,10 @@ impl WindowState {
                 .window
                 .preview_width
                 .unwrap_or(layout_defaults.preview_width_px),
+            // 自動読み込みの除外（#1471）。設定変更時は `PreviewController::apply_config` が組み直す。
+            preview_exclusion: crate::application::preview_exclusion::PreviewExclusion::from_config(
+                config,
+            ),
             ..Default::default()
         };
 

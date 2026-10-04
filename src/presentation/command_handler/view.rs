@@ -344,6 +344,12 @@ dispatch_commands! {
         crate::presentation::windows::window_state::PreviewController::load_full_text(state);
     }
 
+    menu::IDM_PREVIEW_LOAD_EXCLUDED => {
+        // 除外パターン（#1471）で止めたファイルを読み込む。投函が要らないのは
+        // `IDM_PREVIEW_LOAD_FULL` と同じ理由。
+        crate::presentation::windows::window_state::PreviewController::load_excluded(state);
+    }
+
     // 画像プレビューの操作（#1488）。向きを変えるのは表示だけでファイルの中身は書き換えない
     // （選択が動けば元の向きへ戻る）。対象が無い場合はコントローラーがトーストで返すので、
     // ここは腕から `PreviewController::image_op` / `copy_image` を呼ぶだけにする

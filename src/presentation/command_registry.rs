@@ -3604,6 +3604,22 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // 除外パターンで止めたファイルを読み込む（#1471）。「止めていない」はコントローラー側が
+    // トーストで返す（#2002 と同じ切り分け）。メニューバーには載せない——常設の入口は
+    // プレビューの右クリックとコマンドパレット。既定キーも配らない。
+    Command {
+        id: menu::IDM_PREVIEW_LOAD_EXCLUDED,
+        name: "preview-load-excluded",
+        name_key: "cmd-preview-load-excluded",
+        menu_key: Some("menu-preview-load-excluded"),
+        glyph: None,
+        aliases: &["preview-load", "load-preview"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
     // 画像プレビューの操作（#1488）。有効条件は常に真にしてある——「画像を映していない」
     // 「ペインを閉じている」はコントローラー側がトーストで返す（#1361・#2002 と同じ切り分け）。
     // 有効条件へ入れると `CommandContext` がプレビューの内部状態（いま映している内容の種別）を

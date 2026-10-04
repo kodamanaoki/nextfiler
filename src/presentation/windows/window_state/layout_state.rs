@@ -61,6 +61,14 @@ pub struct LayoutState {
     /// 「いま映しているファイル」を読むためである（プレビューは選択と非同期に更新される）。
     /// テキスト以外を映しているあいだも持つ（種別で分けても使い道が無く、判定が 1 つ増える）。
     pub preview_request: Option<crate::application::preview::PreviewRequest>,
+    /// 除外パターン（#1471）に当たって**投げずに預けた**生成要求。
+    ///
+    /// 「読み込む」（`IDM_PREVIEW_LOAD_EXCLUDED`）が同じ要求をそのまま投げるために持つ。
+    /// 選択から組み直さない理由は [`preview_request`](Self::preview_request) と同じ。
+    /// 表示対象が変われば `forget_text_source` が一緒に捨てる。
+    pub preview_deferred: Option<crate::application::preview::PreviewRequest>,
+    /// プレビューの自動読み込みの除外（#1471）。起動時と設定変更時に組み直す。
+    pub preview_exclusion: crate::application::preview_exclusion::PreviewExclusion,
     /// 「隣のフォルダーへ続ける」（#1408）で親フォルダーを列挙している最中の控え。
     ///
     /// 越境は 2 段の非同期になる: 親を列挙する（ここで待つ）→ 隣のフォルダーを選んでナビゲート
@@ -206,6 +214,8 @@ impl Default for LayoutState {
             preview_encoding_override: None,
             preview_shown: None,
             preview_request: None,
+            preview_deferred: None,
+            preview_exclusion: Default::default(),
             preview_pending_encoding: None,
             preview_advance: None,
             slideshow: None,

@@ -65,7 +65,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `columns` | `Option<ColumnsConfig>` | 詳細表示の列の共通設定（常時オートフィット・列の自動非表示）。詳細は [1.26](#126-詳細表示の列columns) |
 | `navigation` | `Option<NavigationConfig>` | マウス・カーソルによる移動の既定動作（余白のダブルクリックで「上へ」）。詳細は [1.17](#117-移動の既定動作navigation) |
 | `mouse_gestures` | `Option<MouseGestureConfig>` | 一覧・ツリーの右ドラッグによるマウスジェスチャ（有効/無効・行の上での既定動作・方向列とコマンドの割当）。詳細は [1.34](#134-マウスジェスチャmouse_gestures) |
-| `preview` | `Option<PreviewConfig>` | プレビューのファイル送りで、フォルダーの端まで送ったとき隣のフォルダーへ続けて閲覧するか（オプトイン）と、スライドショーの間隔。詳細は [1.30](#130-プレビューのファイル送りとスライドショーpreview) |
+| `preview` | `Option<PreviewConfig>` | プレビューのファイル送りで、フォルダーの端まで送ったとき隣のフォルダーへ続けて閲覧するか（オプトイン）と、スライドショーの間隔、自動読み込みの除外パターン。詳細は [1.30](#130-プレビューpreview) |
 | `file_operations` | `Option<FileOperationsConfig>` | コピー / 移動の振る舞い（アクセス権・フォルダーの更新日時・無人モード）。詳細は [1.18](#118-コピー--移動の振る舞いfile_operations) |
 | `confirmations` | `Option<ConfirmationsConfig>` | 操作前に確認を出すか（種別ごと）と、コピー / 移動の宛先を確認するか、マークが無いまま操作を起こしたときの既定動作。詳細は [1.19](#119-操作確認ポリシーconfirmations) |
 | `watch` | `Option<WatchConfig>` | ディレクトリ監視（自動更新）のチューニング。詳細は [1.14](#114-自動更新watch) |
@@ -2383,37 +2383,51 @@ new_tab_position = "adjacent"
 `src/presentation/keyboard/tab_ops.rs`・
 `src/presentation/windows/window_state/navigation_controller.rs`。
 
-### 1.30 プレビューのファイル送りとスライドショー（preview）
+### 1.30 プレビュー（preview）
 
 [プレビューのファイル送り](commands.md#プレビューのファイル送り)（#1408）がフォルダーの端まで
 送ったとき、隣のフォルダーへ続けて閲覧するかと、[スライドショー](commands.md#プレビューのスライドショー)
-（#2015）の自動送りの間隔。セクションごと無い設定ファイルは既定（フォルダーの端で止まる・5 秒間隔）
-として扱います。
+（#2015）の自動送りの間隔、自動読み込みの除外パターン（#1471）。セクションごと無い設定ファイルは
+既定（フォルダーの端で止まる・5 秒間隔・除外なし）として扱います。
 
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
 | `advance_across_folders` | `Option<bool>` | フォルダーの端まで送ったとき、隣のフォルダーへ続けて閲覧するか。未設定は**無効**（オプトイン） |
 | `slideshow_interval_secs` | `Option<i64>` | スライドショーの自動送りの間隔（秒）。未設定は **5**。1〜3600 の範囲へ丸める |
+| `excludes` | `Option<Vec<String>>` | 選んでも自動では読み込まないファイルのパターン（`*` / `?` / `[...]`）。未設定は除外なし |
 
 ```toml
 [preview]
 advance_across_folders = true
 slideshow_interval_secs = 3
+excludes = ['\\*', 'L:\*', '*.iso']
 ```
 
 - **既定は false。** 送りがペインの現在フォルダーを変える（履歴も積む）方向の変更なので、
   移動の既定動作 `navigation`・即時フィルター `filter` と同じオプトインにしてあります。
 - true にすると、フォルダーの端に達したとき隣のフォルダーへ続けて閲覧します。false（未設定を
   含む）では端で止まり、トーストで知らせます。
-- 設定ダイアログの「表示」カテゴリからも切り替えられます。
+- 設定ダイアログの「プレビュー」カテゴリからも切り替えられます。
 - `slideshow_interval_secs` は範囲外の値（0 や負数、3600 超）を書いても設定ファイル全体は
   捨てられず、読み出し時に 1〜3600 へ丸めます（`[panes] inactive_opacity` と同じ規約）。
   スライドショーの開始のたびに読むので、走行中に変えた値は次に始めたときから効きます。
-  設定ダイアログの「表示」カテゴリの数値欄からも編集でき、空欄にすると既定へ戻ります。
+  設定ダイアログの「プレビュー」カテゴリの数値欄からも編集でき、空欄にすると既定へ戻ります。
+- `excludes`（#1471）の各要素は、区切り（`\` `/`）かドライブの `:` を含めば**場所**、含まなければ
+  **名前**として読みます。
+  - 場所: `\\*`（ネットワーク上のすべて）・`L:\*`（ドライブ丸ごと）・`C:\work\big`（そのフォルダー
+    自身と配下）。照合規則は自動更新の除外 [`[watch] excludes`](#114-自動更新watch) と同じです。
+    クラウドや書庫では各ファイルシステムの内部パスに当たります。
+  - 名前: `*.pdf` / `*.iso`。ファイル名全体と大文字小文字を無視して照合します。
+- 除外に当たったファイルも、詳細（種類・サイズ・更新日時・属性）は一覧が持っている値で表示します。
+  本文は、プレビューの右クリック「このファイルを読み込む」かコマンド `preview-load-excluded` で
+  読み込みます。除外した場所のフォルダー情報では、アイコンも引きません（描画時の
+  `SHGetFileInfoW` が低速な共有で待たされるため）。
+- 設定ダイアログの「プレビュー」カテゴリの複数行の欄（1 行 1 件）からも編集できます。変えた
+  除外は、いま表示しているファイルにも選び直さずに効きます。
 
 実装: `src/domain/config.rs`（`PreviewConfig`・`AppConfig::preview_advance_across_folders`・
-`AppConfig::preview_slideshow_interval_secs`）・
-`src/presentation/dialogs/settings_dialog/category/panel_display.rs`（チェックボックスと数値欄）。
+`AppConfig::preview_slideshow_interval_secs`）・`src/application/preview_exclusion.rs`（除外の解釈）・
+`src/presentation/dialogs/settings_dialog/category/panel_preview.rs`（設定パネル）。
 
 ### 1.31 検索（search）
 
