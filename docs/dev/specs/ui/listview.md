@@ -763,7 +763,7 @@ FS が混在する選択では、門番（`evaluate_drop`）も項目ごとに�
 
 項目向けメニュー（対象の行がフォルダーで、ローカルの実体を持つとき＝`local_physical_source_ok`。検索結果も含み、ごみ箱・クラウド・アーカイブ・疑似 FS は出ません）と、フォルダー向けメニュー（「ターミナルをここで開く」と同じ `local_ok` の帯。対象はカレントフォルダー）に、サブメニュー「ドライブ文字としてマウント」を出します。中身は**メニューを組んだ時点の空き文字**（`dos_device::free_drive_letters`）を `M:` のように並べたもので、空きが無ければ無効な 1 行だけです。
 
-項目 id は動的帯 `MOUNT_LETTER_CMD_FIRST`（0x7500〜、26 枠）ですが、**並び順ではなく文字そのもの**を写します（`A` = 先頭）。対象フォルダーと並べた文字は `PopupRequest` の `data`（`ListMenuData`）で選択の確定まで運び、選ばれたら `AppMessage::MountFolderRequested` を投函して `DriveMountController::mount` に合流します。帯の id は `WM_COMMAND` へ流しません（受信側はフォルダーを知らないため。引き当てられなくても流さない）。空きは実行直前に `dos_device::mount` がもう一度確かめます（メニューを開いている間に他で同じ文字が張られても、上に積み重ねません）。
+項目 id は動的帯 `MOUNT_LETTER_CMD_FIRST`（0x7440〜、26 枠）ですが、**並び順ではなく文字そのもの**を写します（`A` = 先頭）。対象フォルダーと並べた文字は `PopupRequest` の `data`（`ListMenuData`）で選択の確定まで運び、選ばれたら `AppMessage::MountFolderRequested` を投函して `DriveMountController::mount` に合流します。帯の id は `WM_COMMAND` へ流しません（受信側はフォルダーを知らないため。引き当てられなくても流さない）。空きは実行直前に `dos_device::mount` がもう一度確かめます（メニューを開いている間に他で同じ文字が張られても、上に積み重ねません）。
 
 ### ユーザーコマンドの掲載（#1440）
 
