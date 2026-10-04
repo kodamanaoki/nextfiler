@@ -3142,6 +3142,22 @@ pub const COMMANDS: &[Command] = &[
         enabled: is_tree_visible,
         checked: None,
     },
+    // ツリーの絞り込み入力へ入る（#1447）。ツリーにフォーカスがあるときの `/`（特殊段）と同じ
+    // 入口で、余白メニューとコマンドパレットからも届くようにする。既定キーは持たない
+    // （`/` は束縛表の外の特殊段で、#1379 の方針どおり空きキーも配らない）。
+    Command {
+        id: menu::IDM_TREE_FILTER,
+        name: "tree-filter",
+        name_key: "cmd-tree-filter",
+        menu_key: Some("menu-tree-filter"),
+        glyph: None,
+        aliases: &["filter-tree"],
+        in_palette: true,
+        scope: Scope::Tree,
+        category: Category::View,
+        enabled: is_tree_visible,
+        checked: None,
+    },
     Command {
         id: menu::IDM_VIEW_TOOLBAR,
         name: "toggle-toolbar",

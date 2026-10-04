@@ -10,6 +10,7 @@ use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
 use crate::presentation::itemviews::item_list_view::ItemListView;
 use crate::presentation::windows::window_state::DirectoryListingController;
+use crate::presentation::windows::window_state::OmnibarController;
 use crate::presentation::windows::window_state::TreeController;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::HWND;
@@ -603,6 +604,8 @@ impl MainWindowInitializer {
         if let Some(view) = state.ui.tree_view_state.view.take() {
             Self::build_tree_roots(state, view.as_ref());
             state.ui.tree_view_state.view = Some(view);
+            // モデルが作り直されると絞り込みが失われるので、ツリー絞り込み中なら掛け直す（#1447）。
+            OmnibarController::reapply_tree_filter(state);
         }
     }
 

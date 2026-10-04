@@ -253,6 +253,7 @@ menu-view-tree = フォルダーツリー(&T)
 menu-tree-reveal-current = 現在のフォルダーまで展開(&E)
 menu-tree-collapse-all = すべて折りたたむ(&C)
 menu-tree-collapse-others = 現在のフォルダー以外を折りたたむ(&O)
+menu-tree-filter = ツリーを絞り込む(&F)
 # アクセスキーは表示メニュー内で重複させない（#1666）。T / S / B は既に使われているので
 # 「toolbar」「status Bar」から残っている文字を採る（#1505）。
 menu-view-toolbar = ツールバー(&O)
@@ -367,6 +368,7 @@ status-disk = 空き {$free} / 全体 {$total}
 # ドライブバーのツールチップ（#881）。$capacity は整形済みの status-disk 文字列。
 drive-bar-tooltip = {$drive}  —  {$capacity}
 omnibar-filter-placeholder = フィルター (例: *.jpg size:>1MB m/…/)
+omnibar-tree-filter-placeholder = ツリーを絞り込み (例: proj *.d m/…/)
 omnibar-command-placeholder = コマンド
 omnibar-search-placeholder = 検索
 omnibar-mark-placeholder = マークするパターン (*.txt、-D、m/…/、size:>1MB なども可)
@@ -533,6 +535,7 @@ cmd-view-tree = ツリー表示の切替
 cmd-tree-reveal-current = ツリーを現在のフォルダーまで展開
 cmd-tree-collapse-all = ツリーをすべて折りたたむ
 cmd-tree-collapse-others = ツリーを現在のフォルダー以外折りたたむ
+cmd-tree-filter = ツリーを絞り込む
 cmd-view-toolbar = ツールバーの表示切替
 cmd-view-status-bar = ステータスバーの表示切替
 cmd-view-grid = グリッド/詳細表示の切替
@@ -784,7 +787,7 @@ shortcut-special-tree-collapse = フォルダーを折りたたみ／親フォ�
 shortcut-special-preview-find = プレビューの本文内を検索
 shortcut-special-preview-find-step = 次 / 前の候補へ
 shortcut-special-preview-rotate = 画像を左 / 右へ 90 度回転
-shortcut-special-filter = 即時フィルター（現在の一覧を絞り込む）
+shortcut-special-filter = 即時フィルター（現在の一覧を絞り込む。ツリーにフォーカスがあるときはツリーを絞り込む）
 shortcut-special-filter-hold = 即時フィルターを保持（フォルダーを移動しても維持。入力中に Shift+Enter）
 shortcut-special-search = 検索モード（search:// の結果一覧へ）
 shortcut-special-palette = コマンドパレット

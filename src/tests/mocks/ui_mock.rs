@@ -1279,7 +1279,11 @@ impl TreeViewOperation for MockTreeView {
     fn apply_accessible_name(&self) {
         *self.accessible_name_calls.lock().unwrap() += 1;
     }
-    fn set_focus(&self) {}
+    /// フォーカスの移動先をテストが見られるよう `calls` へ記録する（`MockListView` と同じ流儀。
+    /// ツリー絞り込み #1447 の `Enter` / 解除がツリーへフォーカスを戻すことの固定に使う）。
+    fn set_focus(&self) {
+        self.calls.lock().unwrap().push("set_focus".to_string());
+    }
     fn invalidate(&self) {}
     fn set_visible(&self, _: bool) {}
     fn set_model(&self, _: Box<dyn ItemModel>) {}

@@ -253,6 +253,7 @@ menu-view-tree = Folder Tree(&T)
 menu-tree-reveal-current = Expand to Current Folder(&E)
 menu-tree-collapse-all = Collapse All(&C)
 menu-tree-collapse-others = Collapse All But Current Folder(&O)
+menu-tree-filter = Filter Tree(&F)
 # アクセスキーは表示メニュー内で重複させない（#1666）。T / S / B は既に使われているので
 # 「toolbar」「status Bar」から残っている文字を採る（#1505）。
 menu-view-toolbar = Toolbar(&O)
@@ -367,6 +368,7 @@ status-disk = Free {$free} / {$total}
 # Drive bar tooltip (#881). $capacity is the already-formatted status-disk text.
 drive-bar-tooltip = {$drive}  —  {$capacity}
 omnibar-filter-placeholder = Filter (e.g. *.jpg size:>1MB m/…/)
+omnibar-tree-filter-placeholder = Filter tree (e.g. proj *.d m/…/)
 omnibar-command-placeholder = Command
 omnibar-search-placeholder = Search
 omnibar-mark-placeholder = Pattern to mark (*.txt, -D, m/…/, size:>1MB work too)
@@ -534,6 +536,7 @@ cmd-view-tree = Toggle Tree View
 cmd-tree-reveal-current = Expand Tree to Current Folder
 cmd-tree-collapse-all = Collapse All Tree Nodes
 cmd-tree-collapse-others = Collapse Tree Except Current Folder
+cmd-tree-filter = Filter Tree
 cmd-view-toolbar = Toggle Toolbar
 cmd-view-status-bar = Toggle Status Bar
 cmd-view-grid = Toggle Grid/Details View
@@ -786,7 +789,7 @@ shortcut-special-tree-collapse = Collapse the folder / move to the parent folder
 shortcut-special-preview-find = Find in the preview text
 shortcut-special-preview-find-step = Go to the next / previous match
 shortcut-special-preview-rotate = Rotate the image left / right by 90°
-shortcut-special-filter = Instant filter (narrow down the current listing)
+shortcut-special-filter = Instant filter (narrow down the current listing; filters the tree when the tree has focus)
 shortcut-special-filter-hold = Hold the quick filter across folders (Shift+Enter while typing)
 shortcut-special-search = Search mode (go to the search:// results)
 shortcut-special-palette = Command palette

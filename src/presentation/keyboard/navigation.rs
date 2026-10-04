@@ -101,6 +101,12 @@ impl KeyboardHandler {
                     }
                     return Some(LRESULT(0));
                 }
+                // ツリー絞り込み（#1447）: 絞り込みを維持したままツリーへフォーカスを移す
+                // （一覧の Filter の Enter と同型）。Shift+Enter も同じ（保持はしない）。
+                OmnibarMode::TreeFilter => {
+                    OmnibarController::focus_tree_keeping_filter(state);
+                    return Some(LRESULT(0));
+                }
                 // パス入力の確定は下の既存経路へ。パンくずモードは COMBOBOX 自体が
                 // 隠れておりフォーカスも持たないため、ここには来ない（#676）。
                 OmnibarMode::Edit | OmnibarMode::Breadcrumb => {}
@@ -2270,6 +2276,7 @@ mod tests {
         let modes = [
             OmnibarMode::Edit,
             OmnibarMode::Filter,
+            OmnibarMode::TreeFilter,
             OmnibarMode::Command,
             OmnibarMode::Search,
             OmnibarMode::Mark,
@@ -2285,6 +2292,9 @@ mod tests {
             match from {
                 OmnibarMode::Edit => OmnibarController::activate_edit(&mut state, window),
                 OmnibarMode::Filter => OmnibarController::activate(&mut state, window),
+                OmnibarMode::TreeFilter => {
+                    OmnibarController::activate_tree_filter(&mut state, window)
+                }
                 OmnibarMode::Command => OmnibarController::activate_command(&mut state, window),
                 OmnibarMode::Search => OmnibarController::activate_search(&mut state, window),
                 OmnibarMode::Mark => OmnibarController::activate_mark(&mut state, window),

@@ -167,13 +167,14 @@ impl KeyboardHandler {
         }
 
         // 0. 即時フィルター起動（'/'）。list/tree フォーカス時のみここへ届く（#642 / Omnibar #644）。
-        //    検索より前に処理し、'/' を検索入力へ流さない。
+        //    検索より前に処理し、'/' を検索入力へ流さない。ツリーにフォーカスがあるときはツリーの
+        //    絞り込み（#1447）、それ以外は一覧の絞り込み。振り分けは `activate_for_focus` が持つ。
         if ctx.vkey == constants::KEY_SLASH && !ctx.ctrl_pressed {
             use crate::presentation::windows::window_state::OmnibarController;
             if state.ui.search_state.is_searching {
                 SearchController::end_search(state, window);
             }
-            OmnibarController::activate(state, window);
+            OmnibarController::activate_for_focus(state, window);
             return LRESULT(0);
         }
 

@@ -152,6 +152,9 @@ define_menu_ids! {
     /// 現在のフォルダーへ至る枝だけを残して畳む（#1468）。[`IDM_TREE_COLLAPSE_ALL`] が
     /// 現在地まで見失うのに対し、こちらは畳んだうえで現在地を出したままにする。
     IDM_TREE_COLLAPSE_OTHERS;
+    /// ツリーを絞り込む入力へ入る（#1447）。ツリーにフォーカスがあるときの `/` と同じ
+    /// ツリー絞り込みモード（`OmnibarMode::TreeFilter`）へ入る。ツリーの余白メニューにも並べる。
+    IDM_TREE_FILTER;
     /// ツールバー（コマンドバー #677）の表示・非表示をトグルする（#1505）。隠すのは
     /// ヘッダー帯の下段だけで、アドレスバー行は残る。`window.show_toolbar` へ永続化する。
     IDM_VIEW_TOOLBAR;
@@ -1990,7 +1993,7 @@ mod tests {
                         (key, label_of(key))
                     })
                     .collect();
-            assert_eq!(tree_blank.len(), 3, "ツリー余白メニューの項目数");
+            assert_eq!(tree_blank.len(), 4, "ツリー余白メニューの項目数");
             measured += collect_duplicates(
                 locale,
                 "ツリーの余白（コンテキスト）",

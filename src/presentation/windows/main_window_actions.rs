@@ -711,6 +711,7 @@ pub(crate) const TREE_BLANK_MENU_COMMANDS: &[usize] = &[
     menu::IDM_TREE_REVEAL_CURRENT,
     menu::IDM_TREE_COLLAPSE_ALL,
     menu::IDM_TREE_COLLAPSE_OTHERS,
+    menu::IDM_TREE_FILTER,
 ];
 
 impl MainWindowActions {

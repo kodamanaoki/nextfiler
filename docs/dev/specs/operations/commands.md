@@ -323,6 +323,7 @@ args = "$D $O"
 | `tree-reveal-current` | `reveal-current` `tree-sync` | ツリーを現在のフォルダーまで展開 | ○ |
 | `tree-collapse-all` | `collapse-all` `collapse` | ツリーをすべて折りたたむ | ○ |
 | `tree-collapse-others` | `collapse-others` | ツリーを現在のフォルダー以外折りたたむ | ○ |
+| `tree-filter` | `filter-tree` | ツリーを絞り込む | ○ |
 | `toggle-toolbar` | `toolbar` `command-bar` | ツールバーの表示切替 | ○ |
 | `toggle-status-bar` | `status-bar` | ステータスバーの表示切替 | ○ |
 | `toggle-grid` | `grid` `thumbnails` `gallery` | グリッド/詳細表示の切替 | ○ |

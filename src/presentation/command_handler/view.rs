@@ -549,6 +549,14 @@ dispatch_commands! {
         TreeController::collapse_to_current_path(state, window);
     }
 
+    menu::IDM_TREE_FILTER => {
+        // ツリーの絞り込み入力へ入る（#1447）。ツリーにフォーカスがあるときの `/` と同じモード。
+        // コマンドの出どころ（メニュー・パレット）によらずツリーを絞るので、フォーカスの振り分け
+        // （`activate_for_focus`）は通さず直接入る。
+        use crate::presentation::windows::window_state::OmnibarController;
+        OmnibarController::activate_tree_filter(state, window);
+    }
+
     // ツールバー / ステータスバーの表示切替（#1505）。状態を反転して
     // `apply_bar_visibility` へ渡すだけにする——帯の高さが変わったことに追随するもの
     // （Mica の延長量・トーストの下端余白・レイアウト）はすべてそこが持つ。
