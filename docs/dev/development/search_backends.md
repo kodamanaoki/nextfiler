@@ -5,7 +5,8 @@
 アーカイブの [`ArchiveProvider`](archive_providers.md) と同型で、新バックエンドの追加は
 「provider 実装 1 つ + レジストリ登録 1 行」で完結する。基底はローカルフォルダーに限らず、
 クラウドフォルダー（Google Drive / OneDrive / SharePoint / Dropbox / Box）も受け（#652）、
-ごみ箱（シェル名前空間）も受ける（#1586）。
+接続型（SFTP / FTP / WebDAV / S3）のフォルダーも受け（#1388）、ごみ箱（シェル名前空間）も
+受ける（#1586）。
 
 ## アーキテクチャ概要
 
@@ -36,6 +37,8 @@ Infrastructure
   CloudSearchBackend                src/infrastructure/search_filesystem.rs
     └── クラウド基底（#652 / #1301）。SearchBaseResolver で基底 FS を引き、その能力宣言に
         従ってサーバーサイド検索と再帰走査を選ぶ。
+  ConnectionSearchBackend           src/infrastructure/search_filesystem.rs
+    └── 接続型基底（#1388）。SearchBaseResolver で基底 FS を引き、再帰走査だけで集める。
   RecycleBinSearchBackend           src/infrastructure/search_filesystem.rs
     └── ごみ箱基底（#1586）。ShellFileSystem の SearchableFileSystem に平坦な列挙を任せる。
   EverythingIndex / EverythingSearchBackend
@@ -412,6 +415,60 @@ FS は、列挙で返した `FileItem.path` を**そのまま `list_directory` �
   `VirtualPath::from_string(item.path)` で復元するため、`gdrive://{id}` は単一セグメントに
   なる。開く・入るは id ベースなので機能するが、祖先チェーンは失われる。
 
+## 接続型基底のバックエンド
+
+### ConnectionSearchBackend（#1388）
+
+- **対応する基底**: `VirtualPath::is_connection()` が真のもの（SFTP / FTP・FTPS / WebDAV /
+  S3）。`is_cloud()` とは別の述語で、両方が真になるバリアントは無い。
+- **対応するクエリ条件**: `supports` では全種別。`in:`（複数起点）だけは `create` で
+  `search-unsupported-in-location` を返す（`local_search_roots` がローカルの親子関係を前提に
+  しているため。クラウド基底と同じ理由）。
+- **実装**: `SearchBaseResolver` で基底 FS（接続プール付きの `ConnectionFileSystem` /
+  S3 FS）を引き、`SearchFileSystem::new` で**再帰走査だけ**を行う。接続型 FS はどれも
+  `as_searchable()` を持たない（SFTP / FTP にはサーバー側の検索 API が無く、WebDAV の
+  `SEARCH`（RFC 5323）は実装するサーバーがほとんど無い）。
+
+#### 走査が繋がる理由
+
+走査の起点は `base.to_fs_path()`＝サーバー上の絶対パス（`/home/alice`、S3 は
+`/バケット/キー`）で、各 FS が列挙で返す `FileItem.path` も同じ形なので、そのまま
+`list_directory` へ渡せる。正規 URL（`sftp://…`）を起点にすると実在しないパスを引き、
+**結果が静かに 0 件になる**（クラウドの裸 id と同じ罠。`connection_backend_walk_root_is_the_server_path`）。
+
+「場所」列の区切りは `/`（`location_separator` が `is_cloud() || is_connection()` を見る）。
+アドレスバーが `sftp://host/home/alice/sub` と見せている書き方に合わせる。
+
+#### 内容検索（content:）を引き受ける理由
+
+クラウドでは走査へ落ちたとき `content:` を断る（サービスの全文検索が本来の領分のため）。
+接続型にはその代替が無く、断ると内容検索の手段そのものが無くなるので、ローカルと同じ
+[内容照合](#内容検索content-800)をそのまま使う。**候補ファイルを 1 件ずつダウンロードして
+読む**ことになるが、暴走は既存の上限で抑える:
+
+- 列挙が返すサイズが `MAX_CONTENT_SCAN_BYTES`（8 MiB）を超えるファイルは開かない。
+- サイズが陳腐化していても `open_read_bounded` が上限 + 1 バイトで打ち切る（接続型 FS は
+  既定実装＝`open_read` + `take` で、読み口はストリームなので上限分しか転送しない）。
+- 名前・種類・更新日時の条件を先に当てるので、条件で絞ってから使うほど転送は減る。
+
+#### 速度・キャンセル・追従
+
+- 1 フォルダーにつき 1 往復（FTP は制御チャネルが直列なのでさらに遅い）。結果は
+  `push_batch` で逐次表示され、キャンセルはフォルダー境界と内容照合のファイルごとに効く。
+- 配下フォルダーの列挙エラー（切断・権限）は他の基底と同じく黙ってスキップする。接続そのものが
+  切れた場合はプール側が 1 回だけ再接続を試み、それでも駄目なら以降のフォルダーは空として扱われ、
+  結果が途中までになる。
+- 接続型 FS は `as_watchable()` を持たないので、配下の変更への追従（#2250）は起きない
+  （`as_live_search` が `None` を返す）。
+
+#### 結果項目からの操作
+
+行の `path` は境界パスなので、正規 URL が要る経路は `child_location_of` /
+`VirtualPath::sibling_from_fs_path`（#1774）を通る（フォルダー行に入る・新しいタブ・タグ・
+ピン留め・複製 #2261）。転送・改名・削除は `SearchFileSystem` が境界パスのまま基底 FS へ委譲する。
+外部アプリで開く・ビューアー・シェルのコンテキストメニュー・プロパティは、その場所を直接
+開いたときと同じく非ローカルとして止まる（WebDAV は `as_web_openable` の委譲でブラウザーで開ける）。
+
 ## ごみ箱基底のバックエンド
 
 ### RecycleBinSearchBackend（#1586）
@@ -682,6 +739,7 @@ impl SearchBackendProvider for MyBackend {
 **より特殊なバックエンドを既定（`RecursiveWalkSearchBackend`）より前に置く**。実際の登録順
 （[`RecycleBinSearchBackend`](#ごみ箱基底のバックエンド)・
 [`EverythingSearchBackend`](#everything-バックエンド651)・`CloudSearchBackend`・
+[`ConnectionSearchBackend`](#接続型基底のバックエンド)・
 `RecursiveWalkSearchBackend`）:
 
 ```rust
@@ -699,7 +757,8 @@ pub fn build_search_backends(
             tags.clone(),
             everything,
         )), // ← Everything はこれで入った（#651。特殊は前へ）
-        Arc::new(CloudSearchBackend::new(base_resolver, tags.clone())),
+        Arc::new(CloudSearchBackend::new(base_resolver.clone(), tags.clone())),
+        Arc::new(ConnectionSearchBackend::new(base_resolver, tags.clone())),
         Arc::new(RecursiveWalkSearchBackend::new(local_fs, tags)),
     ]
 }
