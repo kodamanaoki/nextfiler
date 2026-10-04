@@ -6269,6 +6269,118 @@ fn lift_contents_submits_nothing_when_the_confirmation_is_refused() {
     );
 }
 
+/// Shell 一覧（`shell:Desktop`）でフォルダー行を選んだ状態にする（#2414）。行の表示名は
+/// パス末尾と違えておく（Shell 一覧の表示名は拡張子非表示・`desktop.ini` に従う）。
+fn setup_for_shell_lift(setup: &mut TestSetup, rows: &[&str]) -> Arc<MockDialogService> {
+    use crate::presentation::windows::window_state::FocusedPane;
+
+    let dialogs = setup.attach_dialog_service();
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .navigator
+        .set_current_path_for_test(VirtualPath::from_shell(
+            "::{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}".to_string(),
+        ));
+    let items: Vec<FileItem> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            FileItem::new(
+                format!("表示名{i}"),
+                std::path::PathBuf::from(row),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )
+        })
+        .collect();
+    let checked: Vec<i32> = (0..rows.len() as i32).collect();
+    attach_checked_items(setup, items, &checked);
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    dialogs
+}
+
+/// Shell 一覧からの引き上げは、カレント（`::{GUID}`）ではなく**行の親**へ運ぶ（#2414）。
+///
+/// 観測は投入時に登録される Undo の文脈（宛先ディレクトリと宛先 FS を持つ）。落ちる条件:
+/// 宛先をカレント（`::{B4BFCC3A…}`）のまま渡す、宛先 FS をペインの `ShellFileSystem` にする、
+/// または Shell 一覧の分岐が無く書き込み不可で断って投入まで届かない。
+#[test]
+fn lift_contents_in_a_shell_listing_moves_into_the_rows_parent() {
+    use crate::domain::file_system::is_same_filesystem;
+    use crate::presentation::windows::window_state::FileOperationController;
+    use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup_for_shell_lift(
+        &mut setup,
+        &[r"C:\Users\u\Desktop\a", r"C:\Users\u\Desktop\b"],
+    );
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+    dialogs.push_confirm_result(true);
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_lift_contents(s, w)
+    });
+
+    let errors = dialogs.error_calls.lock().unwrap().clone();
+    assert!(errors.is_empty(), "断る理由は無い: {errors:?}");
+    let pending = setup
+        .state
+        .ui
+        .undo
+        .pending
+        .values()
+        .find_map(|ctx| match ctx {
+            JobHistoryContext::ForwardTransfer(p) => Some(p),
+            _ => None,
+        })
+        .expect("引き上げ（move）を投入して Undo の文脈を登録するべき");
+    assert!(pending.is_move);
+    assert_eq!(
+        pending.dest_dir,
+        std::path::PathBuf::from(r"C:\Users\u\Desktop"),
+        "宛先は行の親（実デスクトップ）"
+    );
+    assert!(
+        is_same_filesystem(
+            pending.dest_fs.as_ref(),
+            setup.state.services.file_system.as_ref()
+        ),
+        "宛先 FS はローカル FS"
+    );
+}
+
+/// `shell:Desktop` はユーザーとパブリックのデスクトップが混在する。親が割れた選択は宛先が
+/// 1 つに定まらないので、確認を出さずに断る（#2414）。落ちる条件: 先頭行の親へ黙って運ぶ。
+#[test]
+fn lift_contents_in_a_shell_listing_refuses_rows_from_different_folders() {
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup_for_shell_lift(
+        &mut setup,
+        &[r"C:\Users\u\Desktop\a", r"C:\Users\Public\Desktop\b"],
+    );
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_lift_contents(s, w)
+    });
+
+    let errors = dialogs.error_calls.lock().unwrap().clone();
+    assert_eq!(errors.len(), 1, "割れた親を知らせるべき: {errors:?}");
+    assert_eq!(errors[0].1, crate::fl!("error-lift-scattered"));
+    assert!(
+        dialogs.confirm_calls.lock().unwrap().is_empty(),
+        "断ったのに確認ダイアログを出した"
+    );
+    assert_eq!(
+        setup.state.ui.processing_tasks_count, 0,
+        "断ったのに投入した"
+    );
+}
+
 /// フォルダー以外が選択に混ざっていれば断る（#1439）。
 ///
 /// 落ちる条件: エラーを出さずにファイルだけ黙って除外する、またはフォルダーごと投入する

@@ -55,6 +55,16 @@ pub(super) struct InlineEdit {
     node: Option<usize>,
     /// 編集開始時の名前。無変更なら改名を投げないための基準。
     original: String,
+    /// 行を表示名でなく**実名（パス末尾）で編集する一覧**か（Shell 一覧, #2414）。
+    ///
+    /// 無変更の `Tab` 続行（[`reveal_and_begin`]）は親を通らずビューの中で隣の行を開くので、
+    /// 親が渡す上書きが届かない。この旗が立っていれば、隣の行も行のパス末尾から始める——
+    /// 立てないと隣の行が表示名（拡張子が落ちる）で開き、そのまま Enter で拡張子を落とす改名になる。
+    ///
+    /// **一覧の性質であって、その行で実名が取れたかではない**（PR#2425 レビュー P2）。続行が
+    /// パス末尾の無い行（「PC」のドライブ `C:\`）を通っても落とさない——落とすと、そこから
+    /// `Shift+Tab` で戻った実体の行が表示名で始まる。
+    named_by_path: bool,
     /// 編集対象がディレクトリか（#1453 の `F2` 巡回で拡張子を持たない扱いにするため）。
     is_dir: bool,
     /// `F2` 再押下での選択範囲の段（#1453）。0 = 幹 / 1 = 拡張子 / 2 = 全体。開始直後は
@@ -187,7 +197,11 @@ pub(super) fn take_pending_node(state: &mut ViewState) -> Option<(usize, String)
 /// 範囲外・`..`（親ディレクトリ）では開始しない（呼び出し側がダイアログへフォールバックする）。
 /// ツリーモードでは確定キーにするノードハンドルを控える（#1050）。**改名してよいノードかの
 /// 判断はここでは行わない**（ビューは FS もセクション構成も知らない）。呼び出し側の責務。
-pub(super) fn begin(hwnd: HWND, index: usize) -> bool {
+///
+/// `initial` があれば EDIT の初期テキスト・basename の選択範囲・`state.inline.original`（無変更判定）に
+/// 行の表示名の代わりにそれを使う（#2414）。`..` の判定は行の表示名のまま。`named_by_path` は
+/// 続行へ引き継ぐ「実名で編集する一覧か」（[`InlineEdit::named_by_path`]）。
+pub(super) fn begin(hwnd: HWND, index: usize, initial: Option<&str>, named_by_path: bool) -> bool {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return false;
     };
@@ -223,11 +237,8 @@ pub(super) fn begin(hwnd: HWND, index: usize) -> bool {
     };
 
     // 名前を編集対象にし、拡張子を除く basename を選択する。
-    let text: Vec<u16> = roles
-        .name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let edit_name = initial.map_or_else(|| roles.name.clone(), str::to_string);
+    let text: Vec<u16> = edit_name.encode_utf16().chain(std::iter::once(0)).collect();
     let mut style = WS_CHILD.0 | WS_VISIBLE.0 | ES_AUTOHSCROLL as u32;
     if state.mode == ViewMode::Grid {
         // グリッドのラベルは中央寄せなので、編集中も揃えたままにする。
@@ -262,7 +273,7 @@ pub(super) fn begin(hwnd: HWND, index: usize) -> bool {
         );
         let _ = SetWindowSubclass(edit, Some(edit_subclass_proc), EDIT_SUBCLASS_ID, 0);
         // 拡張子を除く部分を選択（Explorer と同じ）。ディレクトリ・先頭ドットは全選択。
-        let sel_end = basename_selection_end(&roles.name, roles.is_dir);
+        let sel_end = basename_selection_end(&edit_name, roles.is_dir);
         SendMessageW(
             edit,
             EM_SETSEL,
@@ -276,7 +287,8 @@ pub(super) fn begin(hwnd: HWND, index: usize) -> bool {
     state.inline.node = node;
     state.inline.is_dir = roles.is_dir;
     state.inline.cycle = 0;
-    state.inline.original = roles.name;
+    state.inline.original = edit_name;
+    state.inline.named_by_path = named_by_path;
     state.inline.finishing = false;
     // `EDIT` の地は**その行の地**（#1430）。`state.inline.index` は上で入れてあるので
     // `ground` がそこから引く（`WM_CTLCOLOREDIT` の `SetBkColor` も同じ口を使う）。
@@ -420,10 +432,21 @@ pub(super) fn finish(hwnd: HWND, commit: bool, advance: i32) {
 /// 画面のためだけではない: 動かさないと `Tab` で送った後に `Esc` で抜けたとき、カーソルが
 /// 編集していた行ではなく最初の行に残り、以後の `Delete` などが別の行に当たる。
 fn reveal_and_begin(hwnd: HWND, index: usize) {
-    let scrolled = {
+    let (scrolled, initial, named_by_path) = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
+        // 実名で編集する一覧なら隣の行も実名で（#2414、`named_by_path` の doc）。旗は行に
+        // よらず引き継ぐ。
+        let named_by_path = state.inline.named_by_path;
+        let initial = continuation_initial(
+            named_by_path,
+            state
+                .model
+                .as_deref()
+                .and_then(|m| m.item_at(index))
+                .map(|item| item.path.as_path()),
+        );
         state.selection.select_single(index);
         let offset = state.layouter.offset_to_reveal(index);
         let scrolled = offset != state.layouter.scroll_offset();
@@ -432,7 +455,7 @@ fn reveal_and_begin(hwnd: HWND, index: usize) {
             // スクロールバーの反映と再描画。`begin` の `edit_rect` はこの後の位置で計算される。
             sync_scroll_pos(hwnd, state);
         }
-        scrolled
+        (scrolled, initial, named_by_path)
     };
     // 借用の外で、可視範囲が動いたことを親へ知らせる（#1116）。`sync_scroll_pos` が合わせるのは
     // スクロールバーと再描画だけで、通知は送らない。送らないと `Tab` を繰り返して初期の先読み
@@ -441,7 +464,21 @@ fn reveal_and_begin(hwnd: HWND, index: usize) {
     if scrolled {
         notify_viewport_changed(hwnd);
     }
-    begin(hwnd, index);
+    begin(hwnd, index, initial.as_deref(), named_by_path);
+}
+
+/// 無変更の `Tab` 続行で隣の行（パス `row_path`）を開くときの初期テキスト（#2414）。
+///
+/// 直前の編集が実名で始まっていなければ `None`（行の表示名のまま）。始まっていたなら、その行の
+/// パス末尾。パス末尾が取れない行も `None` へ倒す——確定時の門番（親の `commit_inline_rename`）が
+/// 行を検証するので、ここで開始を止める必要は無い。
+fn continuation_initial(named_by_path: bool, row_path: Option<&std::path::Path>) -> Option<String> {
+    if !named_by_path {
+        return None;
+    }
+    row_path
+        .and_then(|path| path.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
 }
 
 /// `Tab` の続行先をどう開くか（#1453）。どちらも表示 index だが、**その index が意味を持つ
@@ -798,8 +835,27 @@ fn cycle_selection(edit: HWND) {
 mod tests {
     use super::{
         AdvancePlan, COLORREF, FocusLoss, ROW_HEIGHT, advance_index, advance_plan,
-        basename_selection_end, focus_loss, grid_edit_height, row_ground, selection_cycle,
+        basename_selection_end, continuation_initial, focus_loss, grid_edit_height, row_ground,
+        selection_cycle,
     };
+
+    /// 無変更の `Tab` 続行（ビューの中で隣の行を開く経路）は、直前の編集が実名で始まっていれば
+    /// 隣の行もパス末尾から始める（#2414）。旗を見ない実装だと Shell 一覧の隣の行が表示名
+    /// （拡張子が落ちる）で開き、見ない側へ倒すと通常の一覧の行まで上書きされる。
+    #[test]
+    fn a_tab_continuation_keeps_naming_rows_by_their_path() {
+        let row = std::path::Path::new(r"C:\Users\u\Desktop\report.txt");
+        assert_eq!(
+            continuation_initial(true, Some(row)).as_deref(),
+            Some("report.txt")
+        );
+        assert_eq!(continuation_initial(false, Some(row)), None);
+        assert_eq!(continuation_initial(true, None), None);
+        // 根の行（`C:\`）はパス末尾が無いので表示名で開くしかないが、旗は `reveal_and_begin` が
+        // 行によらず引き継ぐ（PR#2425 レビュー P2）。その次の行はまた実名で始まる。
+        let root = std::path::Path::new(r"C:\");
+        assert_eq!(continuation_initial(true, Some(root)), None);
+    }
 
     /// #1430: 編集枠の地は**その行の地**。帯の行なら帯の色、それ以外はビューの地。
     ///

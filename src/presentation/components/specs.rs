@@ -376,7 +376,11 @@ pub trait ListViewOperation {
     /// 重ね、拡張子を除く basename を選択した状態でフォーカスを移す。開始できたら `true`。
     /// ツリーモード・範囲外・`..` など開始できない場合は `false` を返し、呼び出し側は従来の
     /// リネームダイアログへフォールバックする。既定 `false`（インライン編集を持たないビュー）。
-    fn begin_inline_rename(&self, _index: usize) -> bool {
+    ///
+    /// `initial` があれば、行の表示名の代わりにそれを EDIT の初期テキスト（basename の選択範囲・
+    /// 「変更なし」の比較元もそれ）にする（#2414）。行の表示名が実名でない一覧（Shell 一覧は
+    /// 拡張子が落ちる・`desktop.ini` の別名になる）で、実名から編集を始めるための口。
+    fn begin_inline_rename(&self, _index: usize, _initial: Option<&str>) -> bool {
         false
     }
     /// インラインリネームが確定した `(表示 index, 入力された新しい名前)` を取り出す（取り出すと

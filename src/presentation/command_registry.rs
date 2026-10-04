@@ -203,8 +203,8 @@ pub struct CommandContext {
     /// ではない。つまり [`target_writable`](Self::target_writable) が偽でも
     /// **対象そのものは書き換えられる**——ツリーにフォーカスがあるときと同じ形の食い違いで、
     /// 同じ扱い（真のまま通し、実行側の最後の砦に任せる）にする。開くのは移動と削除だけ
-    /// （[`needs_movable_target`] / [`needs_deletable_target`]）で、リネーム等は実行側に
-    /// per-item の経路が無いので据え置く。
+    /// （[`needs_movable_target`] / [`needs_deletable_target`]）。Shell 一覧に限って開く
+    /// 改名・引き上げは [`shell_listing`](Self::shell_listing) が受け持つ。
     ///
     /// **検索結果は含めない**。あちらの対象 FS はペインの `SearchFileSystem` そのもの
     /// （基底 FS へ委譲する）なので、`target_writable` が既に正しく答えている。
@@ -212,6 +212,14 @@ pub struct CommandContext {
     /// 判定はカレントパスの形だけを見る（`FileOperationController::rows_resolve_own_fs`）ので、
     /// 選択が動くたびに通るホットパス（#1266）へ入れても FS には触らない。
     pub rows_resolve_own_fs: bool,
+    /// アクティブペインが **Shell 一覧**（`shell:Desktop` 等、ごみ箱を除く, #2414）を開いている。
+    ///
+    /// [`rows_resolve_own_fs`](Self::rows_resolve_own_fs) の Shell 側だけ。行は実パスで、実行側が
+    /// 全行を 1 本のローカル FS へ解くので、改名・一括改名（[`needs_renamable_target`]）と引き上げ
+    /// （[`needs_liftable_target`]）も実る。横断集約一覧を含めないのは、`pinned://` の行（ピン）は
+    /// 改名を断り、引き上げは宛先（行の親）が一覧ごとに定まらないため——開くと「押せるのに
+    /// 警告で返る」になる。判定はパスの形だけ（`FileOperationController::is_shell_listing`）。
+    pub shell_listing: bool,
     /// 親フォルダーがある（ルートでは false）。
     pub has_parent: bool,
     /// Windows クリップボードに貼り付け可能なファイル（`CF_HDROP`）が載っている（#873）。
@@ -389,6 +397,14 @@ fn needs_writable_target(ctx: &CommandContext) -> bool {
 fn needs_movable_target(ctx: &CommandContext) -> bool {
     ctx.has_target && (ctx.target_writable || ctx.rows_resolve_own_fs)
 }
+/// 操作対象があり、それを**改名できる**ときだけ有効（名前の変更 / 一括リネーム, #1328 / #2414）。
+///
+/// [`needs_writable_target`] に **Shell 一覧**を足したもの。カレントの FS（`ShellFileSystem`）は
+/// 書き込めないが、行は実パスで、実行側（`FileOperationController::rename_target`）がローカル FS へ
+/// 解いて改名する。横断集約一覧は足さない（[`CommandContext::shell_listing`] の doc）。
+fn needs_renamable_target(ctx: &CommandContext) -> bool {
+    needs_writable_target(ctx) || (ctx.has_target && ctx.shell_listing)
+}
 /// 操作対象があり、それを**消せる**ときだけ有効（削除 / 完全削除, #1328 / #1600 / #1757）。
 ///
 /// [`needs_writable_target`] に**ごみ箱と横断集約一覧を足したもの**。ごみ箱の項目は
@@ -421,6 +437,14 @@ fn needs_deletable_target(ctx: &CommandContext) -> bool {
 /// ずれると、押せるのにチェックボックスの出ないダイアログが開く（＝素の作成と同じ結末）。
 fn needs_writable_and_list_target(ctx: &CommandContext) -> bool {
     ctx.writable && ctx.has_target && ctx.list_focused && ctx.has_real_dest
+}
+/// フォルダーの中身を引き上げられるときだけ有効（#1439 / #2414）。
+///
+/// [`needs_writable_and_list_target`]（宛先はカレント）に **Shell 一覧**を足したもの。Shell 一覧の
+/// カレント（`::{GUID}`）は宛先にならないが、実行側（`handle_lift_contents`）は行の親を宛先にして
+/// ローカル FS で運ぶ（親が割れていれば実行時に断る）。
+fn needs_liftable_target(ctx: &CommandContext) -> bool {
+    needs_writable_and_list_target(ctx) || (ctx.shell_listing && ctx.has_target && ctx.list_focused)
 }
 /// 親フォルダーがあるときだけ有効（上へ）。
 fn needs_parent(ctx: &CommandContext) -> bool {
@@ -1166,7 +1190,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::List,
         category: Category::FileOps,
-        enabled: needs_writable_and_list_target,
+        enabled: needs_liftable_target,
         checked: None,
     },
     Command {
@@ -1205,7 +1229,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        enabled: needs_writable_target,
+        enabled: needs_renamable_target,
         checked: None,
     },
     Command {
@@ -1220,7 +1244,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        enabled: needs_writable_target,
+        enabled: needs_renamable_target,
         checked: None,
     },
     Command {
@@ -4554,6 +4578,8 @@ mod tests {
             // 横断集約一覧（#1644）は「揃った状態」ではない——普通のフォルダーを開いている
             // 前提で、移動は `target_writable` だけで有効になる。分岐は専用テストで崩す。
             rows_resolve_own_fs: false,
+            // Shell 一覧（#2414）も同じく「揃った状態」ではない。分岐は専用テストで崩す。
+            shell_listing: false,
             has_parent: true,
             clipboard_has_files: true,
             has_real_dest: true,
@@ -4943,6 +4969,57 @@ mod tests {
         // カレントへ書くもの（新規フォルダー・貼り付け）は横断集約一覧では依然できない。
         assert!(!enabled(menu::IDM_DIR_NEW, &pinned));
         assert!(!enabled(menu::IDM_CLIPBOARD_PASTE, &pinned));
+    }
+
+    /// Shell 一覧（#2414）では、カレントの FS（`ShellFileSystem`）が書き込めなくても改名・一括
+    /// リネーム・引き上げが押せる。実行側が行の実パスをローカル FS へ解くため。開くのはそこまでで、
+    /// 複製・タイムスタンプ等（Shell 一覧の per-item 経路が無い）と、カレントへ書くもの（新規
+    /// フォルダー・貼り付け）は淡色のまま。横断集約一覧（`shell_listing` が偽）では改名は開かない
+    /// ——`move_and_delete_open_up_inside_a_cross_fs_listing` が縛る。
+    #[test]
+    fn rename_and_lift_open_up_inside_a_shell_listing() {
+        let shell = CommandContext {
+            writable: false,
+            target_writable: false,
+            has_real_dest: true,
+            rows_resolve_own_fs: true,
+            shell_listing: true,
+            in_recycle_bin: false,
+            ..full()
+        };
+        for id in [
+            menu::IDM_EDIT_RENAME,
+            menu::IDM_BATCH_RENAME,
+            menu::IDM_EDIT_LIFT_CONTENTS,
+        ] {
+            assert!(enabled(id, &shell), "Shell 一覧で id={id} が淡色のまま");
+            assert!(
+                !enabled(
+                    id,
+                    &CommandContext {
+                        has_target: false,
+                        ..shell
+                    }
+                ),
+                "対象が無いのに id={id} が押せる"
+            );
+        }
+        // 引き上げは一覧の選択だけが対象（ツリーのノードは対象にしない, #1439）。
+        assert!(!enabled(
+            menu::IDM_EDIT_LIFT_CONTENTS,
+            &CommandContext {
+                list_focused: false,
+                ..shell
+            }
+        ));
+        for id in [
+            menu::IDM_FILE_DUPLICATE,
+            menu::IDM_FILE_TIMESTAMP,
+            menu::IDM_DIR_NEW,
+            menu::IDM_CLIPBOARD_PASTE,
+        ] {
+            assert!(!enabled(id, &shell), "Shell 一覧で id={id} まで開いている");
+        }
     }
 
     /// 対象が無ければ、書き込み可能な場所でも対象を書き換えるコマンドは無効（#1328）。

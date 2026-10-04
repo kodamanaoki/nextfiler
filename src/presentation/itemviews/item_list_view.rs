@@ -1990,8 +1990,11 @@ impl ItemListView {
 
     /// インラインリネーム（#899）を表示順 `index` の行で開始する。開始できたら `true`。
     /// 範囲外・`..` では `false` を返し、呼び出し側はダイアログへフォールバックする。
-    pub fn begin_inline_rename(&self, index: usize) -> bool {
-        inline_edit::begin(self.handle, index)
+    /// `initial` は行の表示名の代わりに使う初期テキスト（#2414）。
+    pub fn begin_inline_rename(&self, index: usize, initial: Option<&str>) -> bool {
+        // 呼び出し側が実名を渡した＝実名で編集する一覧（Shell 一覧, #2414）。根の行
+        // （パス末尾が無い）は親が編集を始めない（`start_inline_rename_at`）ので、ここへは来ない。
+        inline_edit::begin(self.handle, index, initial, initial.is_some())
     }
 
     /// インラインリネーム（#1050）をノードハンドル `node` の行で開始する。開始できたら `true`。
@@ -2012,7 +2015,7 @@ impl ItemListView {
         }) else {
             return false;
         };
-        inline_edit::begin(self.handle, index)
+        inline_edit::begin(self.handle, index, None, false)
     }
 
     /// インラインリネームが確定した `(表示 index, 新しい名前)` を取り出す（取り出すとクリア）。

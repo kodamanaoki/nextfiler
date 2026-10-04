@@ -624,6 +624,11 @@ enum RenameRefusal {
     /// ツリーの選択ノードが疑似ノード（セクション見出し・ドライブ・クラウドルート・ピン留め）で、
     /// 改名の対象にならない（#1050 / #2129）。`F2` のその場編集と同じく無音で空振りする。
     PseudoTreeNode,
+    /// Shell 一覧（「PC」`::{20D04FE0-…}` 等）の行がドライブなど**根**（パス末尾の無い実パス）で、
+    /// 改名の対象にならない（#2414）。ツリーのドライブノード（[`Self::PseudoTreeNode`]）と同じく
+    /// 無音で空振りする——通すと `C:\` をローカル FS の改名へ投げ、旧名に表示名
+    /// （`ローカル ディスク (C:)`）を載せた戻せない記録が残る。
+    RootRow,
 }
 
 impl RenameRefusal {
@@ -639,6 +644,7 @@ impl RenameRefusal {
             Self::PinnedRow => Some(crate::fl!("toast-rename-pinned")),
             Self::Scattered => Some(crate::fl!("toast-rename-scattered")),
             Self::PseudoTreeNode => None,
+            Self::RootRow => None,
         }
     }
 }
@@ -815,12 +821,7 @@ impl FileOperationController {
         // はユーザーとパブリックのデスクトップが混在するので、親が全件で一致するときだけ
         // 返し、割れていれば 1 つに定まらない（`None`＝非可逆の記録）。
         if focused == FocusedPane::ListView && Self::is_shell_listing(&current_path) {
-            let entries = Self::pane_selection_entries(state);
-            let mut parents = entries.iter().map(|(p, _, _, _)| p.parent());
-            let first = parents.next().flatten()?;
-            return parents
-                .all(|parent| parent == Some(first))
-                .then(|| first.to_path_buf());
+            return shell_listing_common_parent(&Self::pane_selection_entries(state));
         }
         let tree_selected = TreeController::get_tree_selected_vpath(state);
         Some(
@@ -2169,7 +2170,8 @@ impl FileOperationController {
         };
         lv.set_selected_item(index);
         lv.ensure_visible(index);
-        let started = Self::start_inline_rename_at(lv.as_ref(), index as usize);
+        let rows_named_by_path = Self::is_shell_listing(pane.get_current_path());
+        let started = Self::start_inline_rename_at(lv.as_ref(), index as usize, rows_named_by_path);
         // 行は見つかったので、開始できてもできなくても保留は使い切る。残すと次の再列挙で
         // 何度も編集が始まってしまう。
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
@@ -2647,6 +2649,9 @@ impl FileOperationController {
                 if crate::application::navigator::is_cross_fs_listing(&current) {
                     return Self::cross_fs_listing_rename_target(state);
                 }
+                if Self::is_shell_listing(&current) {
+                    return Self::shell_listing_rename_target(state);
+                }
             }
             FocusedPane::TreeView => {
                 if TreeController::renamable_selected_tree_node(state).is_none() {
@@ -2673,6 +2678,53 @@ impl FileOperationController {
                     .map(|key| (path.clone(), key.clone()))
             })
             .collect();
+        Ok((items, fs, table))
+    }
+
+    /// Shell 一覧（`shell:Desktop` 等、ごみ箱を除く）からの改名対象を決める（#2414）。
+    ///
+    /// ペインの FS は `ShellFileSystem`（`as_writable` を持たない）で、そのまま渡すと改名が断られる。
+    /// 行の `FileItem.path` は実パスなので、転送（#2408）と同じ [`Self::shell_listing_sources`] で
+    /// ローカル FS へ解く。名前は**実名**（パス末尾）——行の表示名は拡張子が落ち、`desktop.ini` の
+    /// 別名にもなるので、改名ダイアログの初期値や衝突判定に使えない。全行が同じローカル FS なので
+    /// [`Self::cross_fs_listing_rename_target`] にある `Scattered` の判定は要らない。
+    fn shell_listing_rename_target(state: &mut WindowState) -> Result<RenameTarget, RenameRefusal> {
+        let items = Self::pane_selection_entries(state);
+        if items.is_empty() {
+            return Err(RenameRefusal::Empty);
+        }
+        let sources =
+            Self::shell_listing_sources(state, &items).map_err(RenameRefusal::Unresolvable)?;
+        if sources.iter().any(|s| s.path.file_name().is_none()) {
+            return Err(RenameRefusal::RootRow);
+        }
+        let fs = state.services.file_system.clone();
+
+        // タグの出所キー（#2069）。`items` と `sources` は同順・同数。
+        let tag_keys = TagController::transfer_tag_keys(
+            state,
+            items
+                .iter()
+                .zip(&sources)
+                .map(|((item_path, name, _, _), src)| {
+                    (
+                        item_path.as_path(),
+                        name.as_str(),
+                        &src.fs,
+                        src.path.clone(),
+                    )
+                }),
+        );
+        let table = sources
+            .iter()
+            .filter_map(|src| {
+                tag_keys
+                    .get(src.fs.as_ref(), &src.path)
+                    .map(|key| (src.path.clone(), key.clone()))
+            })
+            .collect();
+
+        let items = sources.into_iter().map(|s| (s.path, s.name)).collect();
         Ok((items, fs, table))
     }
 
@@ -2790,6 +2842,31 @@ impl FileOperationController {
         Ok((vpath.fs_boundary_path(), fs))
     }
 
+    /// Shell 一覧の 1 行を、改名できる実パスとして検証する（その場編集用, #2414）。
+    ///
+    /// [`Self::shell_listing_sources`] に 1 要素を渡し、`::{GUID}` の行・ごみ箱の内部表現の行を
+    /// [`RenameRefusal::Unresolvable`] で、ドライブ等の根の行を [`RenameRefusal::RootRow`] で断る
+    /// （[`Self::shell_listing_rename_target`] と同じ規則）。返すのは行の実パス。FS はローカル FS
+    /// （`state.services.file_system`）で、呼び出し側が添える。
+    fn shell_listing_row(
+        state: &WindowState,
+        item: &crate::domain::FileItem,
+    ) -> Result<PathBuf, RenameRefusal> {
+        let entry: SelectionEntry = (
+            item.path.clone(),
+            item.name.clone(),
+            None,
+            item.file_type == crate::domain::FileType::Directory,
+        );
+        let mut sources = Self::shell_listing_sources(state, std::slice::from_ref(&entry))
+            .map_err(RenameRefusal::Unresolvable)?;
+        let path = sources.remove(0).path;
+        if path.file_name().is_none() {
+            return Err(RenameRefusal::RootRow);
+        }
+        Ok(path)
+    }
+
     /// インラインリネーム（#899、`F2`）の入口。フォーカスのあるペインの対象でその場編集を
     /// 開始する。
     ///
@@ -2807,6 +2884,10 @@ impl FileOperationController {
     /// **横断集約一覧（`pinned://` / `tag://{id}`）はフォーカス行ごとに実 FS を引く**（#2114）。
     /// ペインのカレント FS で書き込み可否を見ると、常に読み取り専用のセクション疑似 FS を見て
     /// 断ることになる。
+    ///
+    /// **Shell 一覧（`shell:Desktop` 等）は行の実パスをローカル FS で改名する**（#2414）。ペインの
+    /// `ShellFileSystem` は書き込み能力を持たず、行の表示名は拡張子が落ちるので、初期テキストは
+    /// 実名（パス末尾）にする。
     pub fn handle_inline_rename(state: &mut WindowState, window: HWND) {
         // ツリーにフォーカスがあるときの対象は**ツリーの選択フォルダー**（[`Self::get_selected_items`]
         // と同じ規則）。一覧には常にフォーカス行が残っているため、ここで分けないと「ツリー上の
@@ -2872,13 +2953,54 @@ impl FileOperationController {
                         .get(active_idx)
                         .and_then(|pane| pane.active_tab().list_view.as_ref())
                         .is_some_and(|lv| {
-                            Self::start_inline_rename_at(lv.as_ref(), index)
+                            Self::start_inline_rename_at(lv.as_ref(), index, false)
                                 == InlineRenameStart::Started
                         });
                     if !started {
                         Self::handle_rename_path(state, window);
                     }
                 }
+            }
+            return;
+        }
+        // Shell 一覧（`shell:Desktop` 等、ごみ箱を除く）の行は実パスで、ペインの FS は
+        // `ShellFileSystem`（#2414）。`writable_or_warn(active_fs)` は常に断るので手前で分け、
+        // 行を実パスのローカル FS として検証し、実名から編集を始める。
+        if Self::is_shell_listing(&current) {
+            if Self::get_selected_items(state).len() > 1 {
+                Self::handle_rename_path(state, window);
+                return;
+            }
+            let focused = state
+                .ui
+                .pane_manager
+                .panes
+                .get(active_idx)
+                .and_then(|pane| pane.active_tab().list_view.as_ref())
+                .and_then(|lv| {
+                    lv.get_focused_item_index()
+                        .filter(|&i| i >= 0)
+                        .and_then(|i| lv.item_at(i as usize).map(|item| (i as usize, item)))
+                });
+            let Some((index, item)) = focused else {
+                Self::handle_rename_path(state, window);
+                return;
+            };
+            if let Err(refusal) = Self::shell_listing_row(state, &item) {
+                Self::refuse_rename(state, window, refusal);
+                return;
+            }
+            let outcome = state
+                .ui
+                .pane_manager
+                .panes
+                .get(active_idx)
+                .and_then(|pane| pane.active_tab().list_view.as_ref())
+                .map_or(InlineRenameStart::Fallback, |lv| {
+                    Self::start_inline_rename_at(lv.as_ref(), index, true)
+                });
+            if outcome == InlineRenameStart::Fallback {
+                Self::handle_rename_path(state, window);
             }
             return;
         }
@@ -2905,7 +3027,7 @@ impl FileOperationController {
             .and_then(|pane| pane.active_tab().list_view.as_ref())
         {
             Some(lv) => match lv.get_focused_item_index().filter(|&i| i >= 0) {
-                Some(index) => Self::start_inline_rename_at(lv.as_ref(), index as usize),
+                Some(index) => Self::start_inline_rename_at(lv.as_ref(), index as usize, false),
                 None => InlineRenameStart::Fallback,
             },
             None => InlineRenameStart::Fallback,
@@ -2917,9 +3039,14 @@ impl FileOperationController {
     }
 
     /// フォーカス行 `index` でその場編集を開始できるか判断し、可能なら開始する。
+    ///
+    /// `rows_named_by_path` が真なら、EDIT の初期テキストを行の表示名でなく**パス末尾（実名）**
+    /// にする（#2414）。Shell 一覧の行の `name` は拡張子が落ち、`desktop.ini` の別名にもなるので、
+    /// そのまま編集させると確定時に拡張子の無い名前へ改名してしまう。
     fn start_inline_rename_at(
         lv: &dyn crate::presentation::components::specs::ListViewOperation,
         index: usize,
+        rows_named_by_path: bool,
     ) -> InlineRenameStart {
         // `..` の `FileItem` は **path が親ディレクトリ自身**（`local_filesystem/query.rs` の合成）
         // なので、これを通すと親フォルダーを改名できてしまう。一括リネーム（#935）と同じく入口で落とす。
@@ -2929,7 +3056,23 @@ impl FileOperationController {
         {
             return InlineRenameStart::Ignored;
         }
-        if lv.begin_inline_rename(index) {
+        let initial = if rows_named_by_path {
+            // パス末尾の無い行（「PC」のドライブ `C:\`）は改名しない（`RenameRefusal::RootRow`）。
+            // 編集を始めると、ビューには「実名で編集する一覧」が伝わらず（`initial` が `None`）、
+            // そこからの `Tab` 続行が表示名で開く（PR#2425 レビュー P2）。保留経由
+            // （`try_begin_pending_inline_rename`）でもこの行は開かない。
+            let Some(name) = lv.item_at(index).and_then(|item| {
+                item.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            }) else {
+                return InlineRenameStart::Ignored;
+            };
+            Some(name)
+        } else {
+            None
+        };
+        if lv.begin_inline_rename(index, initial.as_deref()) {
             InlineRenameStart::Started
         } else {
             InlineRenameStart::Fallback
@@ -2994,6 +3137,31 @@ impl FileOperationController {
                 return false;
             }
             (path, fs)
+        } else if Self::is_shell_listing(&current) {
+            // Shell 一覧の行は実パス・ローカル FS・**実名**で改名する（#2414）。Tab 続行
+            // （#1453）は入口の門番を通らないので、確定時にも行を検証する。キーは
+            // `shell_listing_rename_target` と同じ `identity_key_of(current, 行の name, 行の path)`。
+            let path = match Self::shell_listing_row(state, &item) {
+                Ok(path) => path,
+                Err(refusal) => {
+                    Self::refuse_rename(state, window, refusal);
+                    return false;
+                }
+            };
+            let real_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| item.name.clone());
+            return Self::submit_single_rename(
+                state,
+                window,
+                pane_index,
+                path,
+                real_name,
+                new_name,
+                state.services.file_system.clone(),
+                old_key,
+            );
         } else {
             (item.path.clone(), current_fs)
         };
@@ -3849,7 +4017,7 @@ impl FileOperationController {
     /// ここを真で通る。その行は
     /// 内部表現なので、出所の解決（[`Self::shell_listing_sources`]）と `CF_HDROP` の組み立て
     /// （[`Self::drag_source_local_paths`]）が**行側で**断る。
-    fn is_shell_listing(current: &VirtualPath) -> bool {
+    pub(crate) fn is_shell_listing(current: &VirtualPath) -> bool {
         current.is_shell() && !current.is_recycle_bin()
     }
 
@@ -3874,6 +4042,12 @@ impl FileOperationController {
     /// `TransferSource::path` には**行の `PathBuf` をそのまま**入れる。判定には
     /// `to_string_lossy` を通すが、未対サロゲートを含む名前（#1789）を U+FFFD へ置換した
     /// 別パスを運んではならない。
+    ///
+    /// `TransferSource::name` は行の表示名でなく**パス末尾（実名）**にする（#2414）。行の `name` は
+    /// `SIGDN_PARENTRELATIVEFORUI` で、拡張子の非表示設定で拡張子が落ち、`desktop.ini` の
+    /// `LocalizedResourceName` で別名にもなる。`CreateLinksJob` と引き上げの Undo 戻し
+    /// （`flatten_descend`）は `name` を宛先名に使うので、表示名のままだと拡張子の無い
+    /// 別名のファイルを作ってしまう。取れなければ（ルート等）行の `name`。
     fn shell_listing_sources(
         state: &WindowState,
         items: &[SelectionEntry],
@@ -3899,7 +4073,10 @@ impl FileOperationController {
             }
             sources.push(TransferSource {
                 path: path.clone(),
-                name: name.clone(),
+                name: path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| name.clone()),
                 fs: state.services.file_system.clone(),
                 rel_dir: Vec::new(),
                 // 配置は `apply_placement` が後から載せる。
@@ -4195,8 +4372,52 @@ impl FileOperationController {
             return;
         }
 
-        let fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
-        let sources: Vec<TransferSource> = Self::same_fs_sources(&items, &fs)
+        // Shell 一覧（`shell:Desktop` 等、ごみ箱を除く）の行は実パスで、ペインの FS は
+        // `ShellFileSystem`（#2414）。出所は転送（#2408）と同じくローカル FS へ解き、宛先は
+        // カレント（`::{GUID}`）でなく**行の親**。親が割れる（ユーザーとパブリックの
+        // デスクトップ）なら 1 つに定まらないので断る。
+        let (sources, fs, dest, shell_tag_keys) = if Self::is_shell_listing(&current) {
+            let sources = match Self::shell_listing_sources(state, &items) {
+                Ok(sources) => sources,
+                Err(failure) => {
+                    Self::notify_source_resolve_failure(state, window, &failure);
+                    return;
+                }
+            };
+            let Some(parent) = shell_listing_common_parent(&items) else {
+                crate::presentation::error_notification::ErrorPresenter::post_message(
+                    window,
+                    &crate::fl!("error-title-default"),
+                    &crate::fl!("error-lift-scattered"),
+                );
+                LayoutController::restore_focus(state);
+                return;
+            };
+            let tag_keys = TagController::transfer_tag_keys(
+                state,
+                items
+                    .iter()
+                    .zip(&sources)
+                    .map(|((item_path, name, _, _), src)| {
+                        (
+                            item_path.as_path(),
+                            name.as_str(),
+                            &src.fs,
+                            src.path.clone(),
+                        )
+                    }),
+            );
+            (
+                sources,
+                state.services.file_system.clone(),
+                VirtualPath::from_physical(parent),
+                Some(tag_keys),
+            )
+        } else {
+            let fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
+            (Self::same_fs_sources(&items, &fs), fs, current, None)
+        };
+        let sources: Vec<TransferSource> = sources
             .into_iter()
             .map(|s| s.with_descend(Some(Descend::Lift)))
             .collect();
@@ -4212,19 +4433,21 @@ impl FileOperationController {
         // 展開された子は `DescendedPlacement::top_src` から親のキーへ結び付けて追従する
         // （`tag_follow::descended_source_key`）。ここで親のキーを落とすと子も追従しなくなる。
         // 表の鍵は `(出所 FS, 境界パス)`（#2073）なので、ジョブへ渡す項目列の FS をそのまま添える。
-        let src_listing = Self::selection_listing_for(state, FocusedPane::ListView);
-        let tag_keys = crate::application::tag_follow::source_keys_of(
-            Some(&src_listing),
-            sources
-                .iter()
-                .map(|s| (&s.fs, s.path.as_path(), s.name.as_str())),
-        );
+        let tag_keys = shell_tag_keys.unwrap_or_else(|| {
+            let src_listing = Self::selection_listing_for(state, FocusedPane::ListView);
+            crate::application::tag_follow::source_keys_of(
+                Some(&src_listing),
+                sources
+                    .iter()
+                    .map(|s| (&s.fs, s.path.as_path(), s.name.as_str())),
+            )
+        });
         let policy = super::transfer_policy(state);
         Self::submit_transfer_with_policy(
             state,
             true,
             sources,
-            current,
+            dest,
             fs,
             window,
             undo_src_dir,
@@ -7361,6 +7584,9 @@ impl FileOperationController {
             if crate::application::navigator::is_cross_fs_listing(&current) {
                 return Self::cross_fs_listing_compress_target(state);
             }
+            if Self::is_shell_listing(&current) {
+                return Self::shell_listing_compress_target(state);
+            }
         }
 
         let (items, fs) = Self::selection_operation_target(state).ok_or(
@@ -7398,6 +7624,45 @@ impl FileOperationController {
         };
 
         Ok((items, fs, dest_dir))
+    }
+
+    /// Shell 一覧（`shell:Desktop` 等、ごみ箱を除く）からの圧縮対象を決める（#2414）。
+    ///
+    /// ペインの FS は `ShellFileSystem`（圧縮能力なし）なので、行を転送（#2408）と同じ
+    /// [`Self::shell_listing_sources`] でローカル FS へ解き、そのローカル FS で圧縮する。
+    /// `shell:Desktop` はユーザーとパブリックのデスクトップが混在し、カレントは書庫を置く場所に
+    /// ならない（`::{GUID}`）ので、宛先は**行の親**——全行の親が揃わなければ
+    /// [`CompressRefusal::Scattered`]（[`Self::cross_fs_listing_compress_target`] と同じ規則）。
+    /// 名前は実名（[`Self::shell_listing_sources`] の doc 参照）。
+    fn shell_listing_compress_target(
+        state: &mut WindowState,
+    ) -> Result<CompressTarget, CompressRefusal> {
+        let items = Self::pane_selection_entries(state);
+        if items.is_empty() {
+            return Err(CompressRefusal::Empty);
+        }
+        let sources =
+            Self::shell_listing_sources(state, &items).map_err(CompressRefusal::Unresolvable)?;
+        let fs = state.services.file_system.clone();
+        if fs.as_compressible().is_none() {
+            return Err(CompressRefusal::Unsupported);
+        }
+
+        let first_parent = sources[0]
+            .path
+            .parent()
+            .ok_or(CompressRefusal::NoParent)?
+            .to_path_buf();
+        for src in &sources {
+            match src.path.parent() {
+                None => return Err(CompressRefusal::NoParent),
+                Some(parent) if parent != first_parent => return Err(CompressRefusal::Scattered),
+                Some(_) => {}
+            }
+        }
+
+        let items = sources.into_iter().map(|s| (s.path, s.name)).collect();
+        Ok((items, fs, first_parent))
     }
 
     /// 横断集約一覧（`pinned://` / `tag://{id}`）からの圧縮対象を決める（#2106）。
@@ -7806,24 +8071,49 @@ impl FileOperationController {
         let current = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
             .clone();
-        let (path, fs, initial_dest) = if state.ui.layout_state.last_focused_pane
-            == FocusedPane::ListView
-            && crate::application::navigator::is_cross_fs_listing(&current)
-        {
-            Self::cross_fs_listing_extract_target(state)?
-        } else {
-            let paths = Self::get_selected_paths(state);
-            if paths.len() != 1 {
-                return Err(ExtractRefusal::Empty);
-            }
-            let fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
-            (paths[0].clone(), fs, current.to_input_default())
-        };
+        let list_focused = state.ui.layout_state.last_focused_pane == FocusedPane::ListView;
+        let (path, fs, initial_dest) =
+            if list_focused && crate::application::navigator::is_cross_fs_listing(&current) {
+                Self::cross_fs_listing_extract_target(state)?
+            } else if list_focused && Self::is_shell_listing(&current) {
+                Self::shell_listing_extract_target(state)?
+            } else {
+                let paths = Self::get_selected_paths(state);
+                if paths.len() != 1 {
+                    return Err(ExtractRefusal::Empty);
+                }
+                let fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
+                (paths[0].clone(), fs, current.to_input_default())
+            };
 
         if fs.as_compressible().is_none() {
             return Err(ExtractRefusal::Unsupported);
         }
         Ok((path, fs, initial_dest))
+    }
+
+    /// Shell 一覧（`shell:Desktop` 等、ごみ箱を除く）の書庫の行を展開の対象にする（#2414）。
+    ///
+    /// ペインの FS は `ShellFileSystem`（圧縮能力なし）なので、行を転送（#2408）と同じ
+    /// [`Self::shell_listing_sources`] でローカル FS へ解く。既定の展開先は**書庫の親**——
+    /// カレントは `::{GUID}` で展開先の初期値にならない（[`Self::cross_fs_listing_extract_target`]
+    /// と同じ規約）。
+    fn shell_listing_extract_target(
+        state: &mut WindowState,
+    ) -> Result<ExtractTarget, ExtractRefusal> {
+        let items = Self::pane_selection_entries(state);
+        if items.len() != 1 {
+            return Err(ExtractRefusal::Empty);
+        }
+        let mut sources =
+            Self::shell_listing_sources(state, &items).map_err(ExtractRefusal::Unresolvable)?;
+        let source = sources.remove(0);
+        let initial_dest = source
+            .path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok((source.path, source.fs, initial_dest))
     }
 
     /// 横断集約一覧（`pinned://` / `tag://{id}`）の書庫の行を展開の対象にする（#2113）。
@@ -8649,6 +8939,16 @@ fn unzip_sources(sources: &[TransferSource]) -> (Vec<PathBuf>, Vec<String>) {
         .iter()
         .map(|s| (s.path.clone(), s.name.clone()))
         .unzip()
+}
+
+/// Shell 一覧（`shell:Desktop` 等）の選択行が共有する親フォルダー（#2408 / #2414）。
+///
+/// 行は実パスで、`shell:Desktop` はユーザーとパブリックのデスクトップが混在する。親が全行で
+/// 一致するときだけ `Some`、割れている・親の無い行がある・行が空なら `None`（規則は
+/// [`common_parent`] そのもの）。
+fn shell_listing_common_parent(items: &[SelectionEntry]) -> Option<PathBuf> {
+    let paths: Vec<PathBuf> = items.iter().map(|(p, _, _, _)| p.clone()).collect();
+    common_parent(&paths)
 }
 
 /// `paths` の全要素が同一の親ディレクトリを持つときその親を返す。空・親なし・親が割れている
@@ -10391,7 +10691,7 @@ mod tests {
                 0,
             ));
             assert_eq!(
-                FileOperationController::start_inline_rename_at(&lv, 0),
+                FileOperationController::start_inline_rename_at(&lv, 0, false),
                 *expected,
                 "{why}"
             );
@@ -14002,6 +14302,352 @@ mod tests {
         );
     }
 
+    const SHELL_DESKTOP_GUID: &str = "::{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}";
+
+    fn shell_desktop_state(rows: &[&str]) -> WindowState {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        shell_source_state(
+            Arc::new(MockFileSystem::new(vec![])),
+            VirtualPath::from_shell(SHELL_DESKTOP_GUID.to_string()),
+            rows,
+        )
+    }
+
+    /// 転送元の名前は行の表示名でなくパス末尾（実名）（#2414）。行の名前（フィクスチャでは
+    /// `pin0`）は拡張子が落ち `desktop.ini` の別名にもなる表示名で、`CreateLinksJob` と引き上げの
+    /// Undo 戻しがそれを宛先名に使う。表示名のままだと `pin0` になって落ちる。
+    #[test]
+    fn shell_listing_sources_name_rows_by_their_file_name() {
+        let mut state = shell_desktop_state(&[DESKTOP_ROW]);
+        let sources = FileOperationController::selection_transfer_sources(
+            &mut state,
+            TransferPlacement::Flat,
+        )
+        .expect("実パスの行は転送元にできる");
+        assert_eq!(sources[0].name, "nf_probe");
+    }
+
+    /// Shell 一覧の改名は行の実パスをローカル FS で、実名で行う（#2414）。ペインの FS
+    /// （`ShellFileSystem`）を返す旧形は改名を断られ、表示名のままだと `pin0` になる。
+    #[test]
+    fn rename_target_in_a_shell_listing_uses_the_local_fs_and_file_name() {
+        use crate::domain::file_system::is_same_filesystem;
+
+        let mut state = shell_desktop_state(&[DESKTOP_ROW]);
+        let (items, fs, _table) =
+            FileOperationController::rename_target(&mut state).expect("実パスの行は改名できる");
+        let pane_fs = state.ui.pane_manager.panes[1].get_current_fs();
+        assert_eq!(
+            items,
+            vec![(PathBuf::from(DESKTOP_ROW), "nf_probe".to_string())]
+        );
+        assert!(is_same_filesystem(
+            fs.as_ref(),
+            state.services.file_system.as_ref()
+        ));
+        assert!(!is_same_filesystem(fs.as_ref(), pane_fs.as_ref()));
+    }
+
+    /// Shell 一覧でも `::{GUID}` の行とごみ箱の内部表現の行は改名の対象にならない（#2414）。
+    /// 理由の variant まで固定する。
+    #[test]
+    fn rename_target_in_a_shell_listing_refuses_recycle_and_guid_rows() {
+        let mut state = shell_desktop_state(&["::{21EC2020-3AEA-1069-A2DD-08002B30309D}"]);
+        assert_eq!(
+            FileOperationController::rename_target(&mut state).err(),
+            Some(RenameRefusal::Unresolvable(
+                SourceResolveFailure::NotFileSystemRows {
+                    count: 1,
+                    first_name: "pin0".to_string(),
+                }
+            ))
+        );
+
+        let mut state = shell_desktop_state(&[BIN_ROW]);
+        assert_eq!(
+            FileOperationController::rename_target(&mut state).err(),
+            Some(RenameRefusal::Unresolvable(
+                SourceResolveFailure::RecycleBinItems
+            ))
+        );
+    }
+
+    /// Shell 一覧の圧縮は行の親へ、ローカル FS で書く（#2414）。親が割れたら `Scattered`。
+    #[test]
+    fn compress_target_in_a_shell_listing_writes_next_to_the_rows() {
+        use crate::domain::file_system::is_same_filesystem;
+
+        let mut state = shell_desktop_state(&[DESKTOP_ROW]);
+        let (items, fs, dest_dir) =
+            FileOperationController::compress_target(&mut state).expect("実パスの行は圧縮できる");
+        assert_eq!(dest_dir, PathBuf::from("C:\\Users\\u\\Desktop"));
+        assert_eq!(
+            items,
+            vec![(PathBuf::from(DESKTOP_ROW), "nf_probe".to_string())]
+        );
+        assert!(is_same_filesystem(
+            fs.as_ref(),
+            state.services.file_system.as_ref()
+        ));
+
+        let mut state = shell_desktop_state(&[DESKTOP_ROW, "C:\\Users\\Public\\Desktop\\x"]);
+        assert_eq!(
+            FileOperationController::compress_target(&mut state).err(),
+            Some(CompressRefusal::Scattered)
+        );
+    }
+
+    /// Shell 一覧の書庫の展開は、書庫の親を既定の展開先にしローカル FS で行う（#2414）。
+    #[test]
+    fn extract_target_in_a_shell_listing_defaults_to_the_archive_parent() {
+        use crate::domain::file_system::is_same_filesystem;
+
+        let mut state = shell_desktop_state(&[DESKTOP_ROW]);
+        let (path, fs, initial_dest) = FileOperationController::extract_target(&mut state)
+            .expect("実パスの行は展開の対象にできる");
+        assert_eq!(path, PathBuf::from(DESKTOP_ROW));
+        assert_eq!(initial_dest, "C:\\Users\\u\\Desktop");
+        assert!(is_same_filesystem(
+            fs.as_ref(),
+            state.services.file_system.as_ref()
+        ));
+    }
+
+    /// 親の一致判定（#2414）。一致なら Some、割れ・空なら None。
+    #[test]
+    fn shell_listing_common_parent_requires_every_row_to_agree() {
+        fn entry(path: &str) -> SelectionEntry {
+            (PathBuf::from(path), "n".to_string(), None, true)
+        }
+        assert_eq!(
+            shell_listing_common_parent(&[entry(DESKTOP_ROW), entry("C:\\Users\\u\\Desktop\\b")]),
+            Some(PathBuf::from("C:\\Users\\u\\Desktop"))
+        );
+        assert_eq!(
+            shell_listing_common_parent(&[
+                entry(DESKTOP_ROW),
+                entry("C:\\Users\\Public\\Desktop\\x")
+            ]),
+            None
+        );
+        assert_eq!(shell_listing_common_parent(&[]), None);
+    }
+
+    /// Shell 一覧の行（表示名 `pin0`・実パス）でその場編集を始めると、初期テキストは実名
+    /// （パス末尾）になる（#2414）。`rows_named_by_path` が偽なら従来どおり上書き無し。
+    #[test]
+    fn inline_rename_in_a_shell_listing_starts_with_the_file_name() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::tests::mocks::MockListView;
+
+        for (rows_named_by_path, expected) in [(true, Some("nf_probe".to_string())), (false, None)]
+        {
+            let lv = MockListView::new();
+            lv.model_items.lock().unwrap().push(FileItem::new(
+                "pin0".to_string(),
+                PathBuf::from(DESKTOP_ROW),
+                FileType::File,
+                0,
+                None,
+                0,
+            ));
+            *lv.item_count.lock().unwrap() = 1;
+            assert_eq!(
+                FileOperationController::start_inline_rename_at(&lv, 0, rows_named_by_path),
+                InlineRenameStart::Started
+            );
+            assert_eq!(*lv.inline_rename_initial.lock().unwrap(), expected);
+        }
+
+        // パス末尾の無い行（ドライブ）は Shell 一覧では編集を始めない（PR#2425 レビュー P2）。
+        // 始めるとビューへ「実名で編集する一覧」が伝わらず、そこからの `Tab` 続行が表示名で開く。
+        let lv = MockListView::new();
+        lv.model_items.lock().unwrap().push(FileItem::new(
+            "ローカル ディスク (C:)".to_string(),
+            PathBuf::from("C:\\"),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        ));
+        *lv.item_count.lock().unwrap() = 1;
+        assert_eq!(
+            FileOperationController::start_inline_rename_at(&lv, 0, true),
+            InlineRenameStart::Ignored
+        );
+        assert_eq!(*lv.inline_rename_at.lock().unwrap(), None, "編集を始めない");
+    }
+
+    /// `Tab` 続行などの保留（`try_begin_pending_inline_rename`）も、Shell 一覧なら実名から
+    /// 編集を始める（#2414）。ペインのカレントを見ずに `false` を渡す変異で落ちる。
+    #[test]
+    fn a_pending_inline_edit_in_a_shell_listing_starts_with_the_file_name() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::tests::mocks::MockListView;
+
+        let mut state = shell_desktop_state(&[]);
+        let lv = MockListView::new();
+        let initial = lv.inline_rename_initial.clone();
+        lv.model_items.lock().unwrap().push(FileItem::new(
+            "pin0".to_string(),
+            PathBuf::from(DESKTOP_ROW),
+            FileType::File,
+            0,
+            None,
+            0,
+        ));
+        *lv.item_count.lock().unwrap() = 1;
+        state.ui.pane_manager.panes[1].active_tab_mut().list_view = Some(Box::new(lv));
+        state.ui.pane_manager.panes[1]
+            .active_tab_mut()
+            .pending_inline_rename = Some(PendingInlineEdit::by_item(
+            "pin0".to_string(),
+            PathBuf::from(DESKTOP_ROW),
+        ));
+
+        FileOperationController::try_begin_pending_inline_rename(&mut state, 1);
+
+        assert_eq!(initial.lock().unwrap().as_deref(), Some("nf_probe"));
+    }
+
+    /// Shell 一覧のその場編集の確定は、行の実パスをローカル FS へ、実名を旧名として投入する
+    /// （#2414）。ペインの `ShellFileSystem` へ投げる旧形は確定時に失敗し、行の表示名
+    /// （`pin0`）を旧名にすると Undo が `pin0` へ戻そうとする。
+    #[test]
+    fn commit_inline_rename_in_a_shell_listing_targets_the_local_fs() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+
+        let mut state = shell_desktop_state(&[DESKTOP_ROW]);
+        let _rx = attach_listing_job_manager(&mut state);
+
+        let committed = FileOperationController::commit_inline_rename(
+            &mut state,
+            HWND::default(),
+            1,
+            0,
+            "renamed".to_string(),
+        );
+
+        assert!(committed, "改名ジョブが投入されること");
+        let ctx = state
+            .ui
+            .undo
+            .pending
+            .values()
+            .next()
+            .expect("Undo 文脈が登録されること");
+        match ctx {
+            JobHistoryContext::Forward(OperationRecord::Rename {
+                fs,
+                old_path,
+                old_name,
+                ..
+            }) => {
+                assert!(is_same_filesystem(
+                    fs.as_ref(),
+                    state.services.file_system.as_ref()
+                ));
+                assert_eq!(old_path, &PathBuf::from(DESKTOP_ROW));
+                assert_eq!(old_name, "nf_probe", "旧名は実名");
+            }
+            _ => panic!("Rename 文脈で登録されるべき"),
+        }
+    }
+
+    /// 確定時にも行を検証する（`Tab` 続行は入口の門番を通らない, #2114 の教訓）。`::{GUID}` 行は
+    /// 投入されない。
+    #[test]
+    fn commit_inline_rename_in_a_shell_listing_refuses_a_non_filesystem_row() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let mut state = shell_desktop_state(&["::{21EC2020-3AEA-1069-A2DD-08002B30309D}"]);
+        let _rx = attach_listing_job_manager(&mut state);
+
+        let committed = FileOperationController::commit_inline_rename(
+            &mut state,
+            HWND::default(),
+            1,
+            0,
+            "renamed".to_string(),
+        );
+
+        assert!(!committed);
+        assert!(state.ui.undo.pending.is_empty());
+    }
+
+    /// 「PC」（`::{20D04FE0-…}`）も Shell 一覧で、ドライブの行は絶対パス（`C:\`）なので実パスの
+    /// 判定を通る。根の行は改名の対象にしない（#2414 セルフレビュー high）——通すと `C:\` を
+    /// ローカル FS の改名へ投げ、旧名に表示名を載せた戻せない記録が残る。ダイアログ経路
+    /// （`rename_target`）と、`Tab` 続行が素通りする確定（`commit_inline_rename`）の両方で断る。
+    #[test]
+    fn a_drive_row_in_a_shell_listing_is_not_renamed() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let mut state = shell_desktop_state(&["C:\\"]);
+        assert_eq!(
+            FileOperationController::rename_target(&mut state).err(),
+            Some(RenameRefusal::RootRow)
+        );
+
+        let mut state = shell_desktop_state(&["C:\\"]);
+        let _rx = attach_listing_job_manager(&mut state);
+        let committed = FileOperationController::commit_inline_rename(
+            &mut state,
+            HWND::default(),
+            1,
+            0,
+            "renamed".to_string(),
+        );
+        assert!(!committed, "ドライブの行は投入しない");
+        assert!(state.ui.undo.pending.is_empty());
+    }
+
+    /// `F2` の入口（`handle_inline_rename`）の Shell 分岐（#2414 セルフレビュー medium）。
+    ///
+    /// - 実パスの行は**実名**から編集を始める。入口が `start_inline_rename_at(.., false)` を渡す
+    ///   変異だと表示名（`pin0`）で始まり、拡張子を落とす改名になる。
+    /// - `::{GUID}` の行・ドライブの行は編集を始めない（入口で行を検証する）。
+    #[test]
+    fn inline_rename_entry_in_a_shell_listing_starts_with_the_file_name() {
+        use crate::tests::mocks::MockListView;
+
+        for (row, expected_start, expected_initial) in [
+            (DESKTOP_ROW, Some(0), Some("nf_probe".to_string())),
+            ("::{21EC2020-3AEA-1069-A2DD-08002B30309D}", None, None),
+            ("C:\\", None, None),
+        ] {
+            let mut state = shell_desktop_state(&[row]);
+            let active_idx = state.ui.pane_manager.active_pane_index();
+            let lv = MockListView::new();
+            lv.model_items
+                .lock()
+                .unwrap()
+                .push(crate::domain::FileItem::new(
+                    "pin0".to_string(),
+                    PathBuf::from(row),
+                    crate::domain::FileType::File,
+                    0,
+                    None,
+                    0,
+                ));
+            *lv.item_count.lock().unwrap() = 1;
+            *lv.selected_index.lock().unwrap() = Some(0);
+            let started = lv.inline_rename_at.clone();
+            let initial = lv.inline_rename_initial.clone();
+            state.ui.pane_manager.panes[active_idx]
+                .active_tab_mut()
+                .list_view = Some(Box::new(lv));
+
+            FileOperationController::handle_inline_rename(&mut state, HWND::default());
+
+            assert_eq!(*started.lock().unwrap(), expected_start, "row={row}");
+            assert_eq!(*initial.lock().unwrap(), expected_initial, "row={row}");
+        }
+    }
+
     /// Shell 一覧のドラッグ元は実パス（`CF_HDROP`）で、仮想ストリームではない。ごみ箱は両方 `None`
     /// （#2408）。ローカル判定が現在 FS の同一性だけを見る旧形だと `local_paths` が `None` になり、
     /// 仮想エントリの側が `ShellFileSystem` から作ろうとして落ちる。
@@ -14240,7 +14886,7 @@ mod tests {
         use crate::tests::mocks::MockListView;
         let lv = MockListView::new();
         assert_eq!(
-            FileOperationController::start_inline_rename_at(&lv, 0),
+            FileOperationController::start_inline_rename_at(&lv, 0, false),
             InlineRenameStart::Started,
             "行が取れなくてもビューが開始できると答えたならそれに従う"
         );

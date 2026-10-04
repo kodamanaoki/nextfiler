@@ -666,6 +666,8 @@ impl StatusUiController {
             rows_resolve_own_fs: FileOperationController::rows_resolve_own_fs(
                 pane.get_current_path(),
             ),
+            // そのうち Shell 一覧だけ（#2414）。改名・引き上げを開く材料。述語は実行側の分岐と同じ。
+            shell_listing: FileOperationController::is_shell_listing(pane.get_current_path()),
             has_parent: pane.get_current_path().parent().is_some(),
             // 貼り付け（#873）の可否。クリップボードを開かない軽量な形式問い合わせなので、
             // メニューを開くたび・`WM_CLIPBOARDUPDATE` のたびに取り直してよい。
@@ -1175,7 +1177,8 @@ mod tests {
 
     /// Shell 一覧（`shell:Desktop` 等）の行はローカル FS で運ぶので、カレントの FS
     /// （`ShellFileSystem`、書き込み不可）に引きずられず移動・削除が有効になる（#2408）。
-    /// リネーム等の per-item 経路の無いコマンドは淡色のまま。ごみ箱は対象外。
+    /// 改名・一括リネームも開く（#2414）。複製等の per-item 経路の無いコマンドは淡色のまま。
+    /// ごみ箱は対象外。
     ///
     /// 文脈の材料が `is_cross_fs_listing` だけを見る旧形だと `rows_resolve_own_fs` が偽で、
     /// 実行すれば成立する移動・削除がメニュー・パレット・右クリックで押せないまま落ちる。
@@ -1198,6 +1201,7 @@ mod tests {
         let ctx = StatusUiController::command_context(&state);
         assert!(!ctx.target_writable, "前提: カレントの FS は書き込み不可");
         assert!(ctx.rows_resolve_own_fs, "Shell 一覧の行は実 FS を引く");
+        assert!(ctx.shell_listing, "改名・引き上げを開く材料（#2414）");
         // 対象の有無は一覧ビューの選択で決まる（テスト状態には一覧が無い）ので、ここで立てる。
         let ctx = crate::presentation::command_registry::CommandContext {
             has_target: true,
@@ -1210,7 +1214,12 @@ mod tests {
         ] {
             assert!(enabled(id, &ctx), "Shell 一覧で id={id} が淡色のまま");
         }
+        // 改名・一括リネームも実行側がローカル FS へ解くので開く（#2414）。per-item 経路の無い
+        // 複製・タイムスタンプは淡色のまま。
         for id in [menu::IDM_EDIT_RENAME, menu::IDM_BATCH_RENAME] {
+            assert!(enabled(id, &ctx), "Shell 一覧で id={id} が淡色のまま");
+        }
+        for id in [menu::IDM_FILE_DUPLICATE, menu::IDM_FILE_TIMESTAMP] {
             assert!(!enabled(id, &ctx), "Shell 一覧で id={id} まで開いている");
         }
 
@@ -1222,6 +1231,7 @@ mod tests {
                 crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
             ));
         assert!(!StatusUiController::command_context(&state).rows_resolve_own_fs);
+        assert!(!StatusUiController::command_context(&state).shell_listing);
     }
 
     /// ツリーへフォーカスが移っただけ（選択は動かない）でも、コマンド可否が
