@@ -159,16 +159,11 @@ use std::path::{Path, PathBuf};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{DeleteOutcome, TrashedItem, WritableFileSystem};
 use crate::infrastructure::local_filesystem::{LocalFileSystem, shell_action};
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, HLOCAL, LocalFree, STILL_ACTIVE,
-};
-use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use crate::infrastructure::synced_folders_filesystem::current_user_sid;
+use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::core::PWSTR;
 
 /// ごみ箱を使うテストの一時ディレクトリ名に入れる目印。
 ///
@@ -948,59 +943,6 @@ fn volume_root(root: &Path) -> Option<&Path> {
 /// 食い違う（＝掃き出しが毎回「覗けなかった」と読む）。
 fn user_recycle_bin(volume: &Path) -> Option<PathBuf> {
     Some(volume.join(RECYCLE_BIN_DIR).join(current_user_sid()?))
-}
-
-/// このプロセスのユーザー SID（`S-1-5-21-…` 形式）。引けなければ `None`。
-///
-/// プロセスの間ずっと変わらないので 1 回だけ引く。ACE を自分に向けて組むテスト
-/// （`create_links_tests`。#2359）も使う。
-pub fn current_user_sid() -> Option<&'static str> {
-    static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    SID.get_or_init(query_user_sid).as_deref()
-}
-
-/// プロセストークンからユーザー SID を引く。
-fn query_user_sid() -> Option<String> {
-    let mut token = HANDLE::default();
-    // SAFETY: `GetCurrentProcess` は疑似ハンドルを返すだけで失敗しない。`token` は有効な
-    //         書き込み先で、成功したときだけ中身が入る。
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
-    // SAFETY: `token` は直上の `OpenProcessToken` が返した `TOKEN_QUERY` 付きの有効なハンドル。
-    let sid = unsafe { token_user_sid(token) };
-    // SAFETY: 同上。閉じるのはここだけ。
-    let _ = unsafe { CloseHandle(token) };
-    sid
-}
-
-/// `TokenUser` を読み、SID を文字列にする。
-///
-/// # Safety
-/// `token` は `TOKEN_QUERY` を持つ有効なトークンハンドルであること。
-unsafe fn token_user_sid(token: HANDLE) -> Option<String> {
-    // SAFETY: 呼び出し側の契約により `token` は有効。1 回目は長さを聞くだけ（バッファ不足で
-    //         `Err` が返るので握る）、2 回目はその長さぶん確保した領域へ書かせる。`raw` は
-    //         成功したときだけ確保され、その場で `LocalFree` する。
-    unsafe {
-        let mut len = 0u32;
-        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
-        // `TOKEN_USER` はポインターを含むので `Vec<u8>` では整列が足りない。`u64` で確保して
-        // 整列を型に持たせる（`len` が 0 でも 1 要素は取り、空スライスを参照しない）。
-        let mut buf = vec![0u64; (len as usize).div_ceil(std::mem::size_of::<u64>()).max(1)];
-        GetTokenInformation(
-            token,
-            TokenUser,
-            Some(buf.as_mut_ptr().cast()),
-            len,
-            &mut len,
-        )
-        .ok()?;
-        let user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let mut raw = PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut raw).ok()?;
-        let text = raw.to_string().ok();
-        let _ = LocalFree(Some(HLOCAL(raw.0 as *mut std::ffi::c_void)));
-        text
-    }
 }
 
 /// `dir`（＝このユーザーのごみ箱）で、`$R…` と対になっている `$I…` の名前（#1953）。

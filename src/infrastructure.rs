@@ -87,6 +87,7 @@ pub mod smb_connection_repository;
 pub mod smb_filesystem;
 pub mod startup_registration;
 pub mod sync_status;
+pub mod synced_folders_filesystem;
 pub mod system_icon;
 pub mod tab_set_repository;
 pub mod tag_aggregate_filesystem;
