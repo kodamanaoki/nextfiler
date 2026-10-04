@@ -105,3 +105,37 @@ impl PathPatterns {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn patterns(raw: &[&str]) -> PathPatterns {
+        PathPatterns::new(raw)
+    }
+
+    /// 共有を指すパターンは、`Path::parent()` が区切り付きで返すルート（`\\server\share\`）を
+    /// 経由しても配下に当たる。末尾の区切りを落とさないと、サーバーを外したつもりで外れない。
+    #[test]
+    fn a_share_pattern_covers_its_subtree() {
+        let p = patterns(&[r"\\server\share"]);
+        assert!(p.matches_at_or_under(Path::new(r"\\server\share\deep\a.txt")));
+        assert!(!p.matches_at_or_under(Path::new(r"\\server\other\a.txt")));
+    }
+
+    /// `Z:\*` はドライブのルート自身（区切り付きでしか表せない）にも当たる。
+    #[test]
+    fn a_drive_pattern_covers_the_root_itself() {
+        let p = patterns(&[r"Z:\*"]);
+        assert!(p.matches_at_or_under(Path::new(r"Z:\")));
+        assert!(!p.matches_at_or_under(Path::new(r"C:\")));
+    }
+
+    /// 大文字小文字・前後の空白・末尾の区切りは同一性にも照合にも効かない。空要素は捨てる。
+    #[test]
+    fn spelling_variants_are_normalized() {
+        assert_eq!(patterns(&[r" C:\Work\ "]), patterns(&[r"c:\work"]));
+        assert!(patterns(&["", "  "]).is_empty());
+        assert!(patterns(&[r"C:\WORK"]).matches_at_or_under(Path::new(r"c:\work\x")));
+    }
+}

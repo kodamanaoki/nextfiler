@@ -19,6 +19,7 @@
 //!
 //! 場所のパターンは項目の `path` の文字列表現に当てる。ローカル・UNC・割り当てドライブでは
 //! 実パスそのもの、クラウドや書庫では各 FS の内部パスになる（`gdrive://*` のようにも書ける）。
+//! 書庫の中は、呼び出し側（`PreviewController::holds_back`）が書庫ファイルの場所でも照合する。
 //!
 //! # 設定を配るのではなく解決器を配る
 //!
@@ -99,6 +100,7 @@ impl PreviewExclusion {
     }
 
     /// 何も除外しないか。
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.places.is_empty() && self.name_regexes.is_empty()
     }
