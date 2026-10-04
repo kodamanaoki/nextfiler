@@ -689,6 +689,8 @@ List / Grid のダブルクリックは、**ヒットテストの結果で 2 つ
 
 `DropEffectKind::Default`（修飾なし）は宛先解決後に親が「同一ボリュームなら move・別ボリュームなら copy」へ確定します。`Ctrl+Shift`（`Link`）はローカル宛先限定です。ドラッグ中はビュー端ホバーでの自動スクロール（80ms 間隔）が働きます（#590）。
 
+OLE で届くドロップ（`external_drop_target.rs`）は、上で決めた効果を**ドラッグ元が許す効果**（`DragEnter`/`DragOver`/`Drop` の入力 `*pdweffect`＝`dwOKEffects`）で絞ります（#2447、`constrain_effect`）。修飾キーで明示した効果が許されなければ不可、修飾なしの既定が許されなければコピー → 移動 → ショートカットの順に許された最初の効果へ倒します（既定そのものが不可なら倒さない）。右ドラッグのメニューも許されない項目を淡色にします。自インスタンス発のドラッグも OLE を通る限り同じで、動かせない出所（同期フォルダーのルート）はコピーとリンクだけを許して始めます。
+
 **右ボタンドラッグ（#590）とマウスジェスチャ（#1436）は排他**です。押下位置がドラッグ候補の行なら、既定（`[mouse_gestures] on_items = "drag"`）は従来どおり `dnd::DndState::rdrag` へ入り右ドラッグを優先します。`on_items = "gesture"` にすると行の上の押下も `item_list_view/gesture.rs` の追跡へ回り、その代わり行の上からの右ドラッグはできなくなります。余白の押下は元々ドラッグ候補が無いため、ジェスチャが有効な限り常にこちらです。分岐点は `WM_RBUTTONDOWN` の 1 か所（`gesture::enabled()` / `gesture::on_items()`）で、閾値未満のまま離されたときの通常の右クリックへの合流（`open_context_menu_at_press`）は両者で共有します。詳細は[設定仕様 1.34](../operations/configuration.md#134-マウスジェスチャmouse_gestures)。
 
 #### 宛先の指し方（`DropDestination`, #1730）

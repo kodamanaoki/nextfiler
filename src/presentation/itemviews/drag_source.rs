@@ -105,36 +105,64 @@ fn read_performed_effect(data: &IDataObject) -> Option<DROPEFFECT> {
 /// 必要）のときだけ `true`。`NONE`（最適化 move＝ターゲットが元削除済み・またはキャンセル）／
 /// `COPY` は削除しない（誤削除＝データ損失を防ぐ）。内部（NextFiler）へのドロップは `IDropTarget`
 /// が `COPY` を返すため `false`。
-fn should_delete_source(returned: DROPEFFECT, performed: Option<DROPEFFECT>) -> bool {
-    performed.unwrap_or(returned) == DROPEFFECT_MOVE
+///
+/// **`ok_effects` に MOVE が無いドラッグでは何が届いても消さない**（#2447）。移動を許さずに
+/// 始めたのに、規約を守らないドロップ先の MOVE の誤報で出所を消すと、門番（同期ルートは動かせない
+/// 等）を出所側で破ることになる。
+fn should_delete_source(
+    ok_effects: DROPEFFECT,
+    returned: DROPEFFECT,
+    performed: Option<DROPEFFECT>,
+) -> bool {
+    ok_effects.0 & DROPEFFECT_MOVE.0 != 0 && performed.unwrap_or(returned) == DROPEFFECT_MOVE
 }
 
-/// 選択ローカルパス群で `SHDoDragDrop` を起動する（モーダル）。戻り値は「move 完了につき元ファイルを
-/// 削除すべきか」（判定は [`should_delete_source`]）。
-pub fn run_file_drag(hwnd: HWND, paths: &[impl AsRef<Path>], right: bool) -> bool {
+/// ローカルファイルのドラッグの `dwOKEffects`（#2447）。`allow_move` が偽（同期フォルダーのルート
+/// など動かせない出所）ならコピーとリンクだけを許す。ドロップ先（Explorer も自前の
+/// `ExternalDropTarget` も）はこの許可で効果を絞るので、既定がコピーになり Shift の移動は不可になる。
+///
+/// **link は常に含める**（タグノードへのドロップは `DROPEFFECT_LINK` で答える, #1770）。
+/// move を含めるのは、OLE がターゲット効果を `dwOKEffects` でマスクするため（無いと内部 move が NONE）。
+pub fn file_drag_ok_effects(allow_move: bool) -> DROPEFFECT {
+    if allow_move {
+        DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK
+    } else {
+        DROPEFFECT_COPY | DROPEFFECT_LINK
+    }
+}
+
+/// 選択ローカルパス群で `SHDoDragDrop` を起動する（モーダル）。`ok_effects` はドラッグ元として許す
+/// 効果（[`file_drag_ok_effects`]）。
+///
+/// 戻り値は、ドラッグを始められなかったら `None`（空の選択・シェル製 `IDataObject` を作れない
+/// ＝親フォルダーの違う項目の混在など。呼び出し側は手動の内部 D&D へフォールバックする）、
+/// 始めたら `Some(move 完了につき元ファイルを削除すべきか)`（判定は [`should_delete_source`]）。
+pub fn run_file_drag(
+    hwnd: HWND,
+    paths: &[impl AsRef<Path>],
+    right: bool,
+    ok_effects: DROPEFFECT,
+) -> Option<bool> {
     if paths.is_empty() {
-        return false;
+        return None;
     }
     let pathbufs: Vec<PathBuf> = paths.iter().map(|p| p.as_ref().to_path_buf()).collect();
-    let Some(data) = create_shell_data_object(&pathbufs) else {
-        return false;
-    };
+    let data = create_shell_data_object(&pathbufs)?;
     // 右ボタンドラッグなら右ボタン解放でドロップ確定。ドロップ先がメニュー（コピー/移動/ショートカット）
     // を出す（外部は Explorer、NextFiler は ExternalDropTarget が表示, #590）。
     let source = make_drop_source(right);
 
-    let Ok(effect) = (unsafe {
-        SHDoDragDrop(
-            Some(hwnd),
-            &data,
-            &source,
-            DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
-        )
-    }) else {
-        return false;
+    // `SHDoDragDrop` が失敗しても OLE のドラッグには入っている（モーダルを抜けた後）ので、
+    // フォールバックさせず「始めたが消さない」で返す。
+    let Ok(effect) = (unsafe { SHDoDragDrop(Some(hwnd), &data, &source, ok_effects) }) else {
+        return Some(false);
     };
 
-    should_delete_source(effect, read_performed_effect(&data))
+    Some(should_delete_source(
+        ok_effects,
+        effect,
+        read_performed_effect(&data),
+    ))
 }
 
 #[cfg(test)]
@@ -146,14 +174,58 @@ mod tests {
     fn empty_selection_does_not_start_a_drag() {
         // 選択なしでドラッグ開始要求が来ても `SHDoDragDrop`（モーダル）へ入らずに抜ける。
         // ここを通すと空のデータオブジェクトで OS のドラッグループが始まってしまう。
-        assert!(!run_file_drag(HWND::default(), &[] as &[PathBuf], false));
-        assert!(!run_file_drag(HWND::default(), &[] as &[PathBuf], true));
+        let ok = file_drag_ok_effects(true);
+        assert_eq!(
+            run_file_drag(HWND::default(), &[] as &[PathBuf], false, ok),
+            None
+        );
+        assert_eq!(
+            run_file_drag(HWND::default(), &[] as &[PathBuf], true, ok),
+            None
+        );
+    }
+
+    /// 全許可のドラッグ。既存の削除判定のテストはこの前提で書かれている。
+    const ALL: DROPEFFECT = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
+
+    /// 動かせない出所（#2447）のドラッグは COPY|LINK だけを許す。**落ちる条件**: MOVE が混ざる
+    /// （ドロップ先が既定の移動を選べてしまう）、LINK が落ちる（タグノードで禁止カーソルになる）、
+    /// 通常のドラッグから MOVE が落ちる（OLE が内部 move を NONE へマスクする）。
+    #[test]
+    fn immovable_drag_offers_copy_and_link_only() {
+        assert_eq!(
+            file_drag_ok_effects(false),
+            DROPEFFECT_COPY | DROPEFFECT_LINK
+        );
+        assert_eq!(file_drag_ok_effects(true), ALL);
+    }
+
+    /// 移動を許さずに始めたドラッグは、ドロップ先が MOVE と答えても（返却・performed のどちらでも）
+    /// 出所を消さない（#2447）。**落ちる条件**: 規約を守らないドロップ先の誤報で同期ルートが消える。
+    #[test]
+    fn source_is_never_deleted_without_move_permission() {
+        let copy_link = file_drag_ok_effects(false);
+        assert!(!should_delete_source(copy_link, DROPEFFECT_MOVE, None));
+        assert!(!should_delete_source(
+            copy_link,
+            DROPEFFECT_MOVE,
+            Some(DROPEFFECT_MOVE)
+        ));
+        assert!(!should_delete_source(
+            copy_link,
+            DROPEFFECT_COPY,
+            Some(DROPEFFECT_MOVE)
+        ));
     }
 
     #[test]
     fn performed_move_deletes_source() {
         // 通常 move: ターゲットはコピーしただけなので source 側が消す。
-        assert!(should_delete_source(DROPEFFECT_MOVE, Some(DROPEFFECT_MOVE)));
+        assert!(should_delete_source(
+            ALL,
+            DROPEFFECT_MOVE,
+            Some(DROPEFFECT_MOVE)
+        ));
     }
 
     #[test]
@@ -162,6 +234,7 @@ mod tests {
         // performed を優先しないと二重削除になる。ここが誤ると「消したはずのファイルをもう一度
         // 消す」＝別物を巻き込むデータ損失になる。
         assert!(!should_delete_source(
+            ALL,
             DROPEFFECT_MOVE,
             Some(DROPEFFECT_NONE)
         ));
@@ -171,6 +244,7 @@ mod tests {
     fn performed_copy_overrides_returned_move() {
         // performed は返却効果より権威がある。COPY と通知されたら消さない。
         assert!(!should_delete_source(
+            ALL,
             DROPEFFECT_MOVE,
             Some(DROPEFFECT_COPY)
         ));
@@ -180,16 +254,17 @@ mod tests {
     fn returned_effect_is_used_without_performed() {
         // `CFSTR_PERFORMEDDROPEFFECT` を返さないターゲット（Explorer 以外に多い）向けの
         // フォールバック。
-        assert!(should_delete_source(DROPEFFECT_MOVE, None));
-        assert!(!should_delete_source(DROPEFFECT_COPY, None));
-        assert!(!should_delete_source(DROPEFFECT_LINK, None));
-        assert!(!should_delete_source(DROPEFFECT_NONE, None));
+        assert!(should_delete_source(ALL, DROPEFFECT_MOVE, None));
+        assert!(!should_delete_source(ALL, DROPEFFECT_COPY, None));
+        assert!(!should_delete_source(ALL, DROPEFFECT_LINK, None));
+        assert!(!should_delete_source(ALL, DROPEFFECT_NONE, None));
     }
 
     #[test]
     fn performed_none_wins_over_returned_copy() {
         // キャンセル相当。どちらの経路でも削除しない。
         assert!(!should_delete_source(
+            ALL,
             DROPEFFECT_COPY,
             Some(DROPEFFECT_NONE)
         ));
