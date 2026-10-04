@@ -146,6 +146,42 @@ pub enum AppMessage {
         drive: std::path::PathBuf,
     },
 
+    /// フォルダーをドライブ文字へマウントする（`subst` 相当, #1414）。マウントの唯一の入口
+    /// （受け側は `DriveMountController::mount`）。コマンドのポップアップの選択も、一覧の
+    /// 右クリックも、`WM_COMMAND` では対象のフォルダーを運べないのでこれへ合流する。
+    MountFolderRequested {
+        folder: std::path::PathBuf,
+        letter: char,
+    },
+
+    /// `letter:` のマウントを解除する（#1414）。解除の唯一の入口（受け側は
+    /// `DriveMountController::unmount`）。ドライブバー・ツリーは押した対象の文字を運ぶ。
+    UnmountDriveRequested {
+        letter: char,
+    },
+
+    /// ドライブの増減を、ツリー・ドライブバー・ホームへ再同期する（#1414）。`subst` を
+    /// 張った/外した窓から他の窓へ配る。受け側は `main_window::lifecycle::refresh_drive_views`
+    /// （`WM_DEVICECHANGE` と同じ関数）。
+    DrivesChanged,
+
+    /// `letter:` の `subst` を外した（#1414）。外した窓から他の窓へ配る。受け側は
+    /// [`DrivesChanged`](Self::DrivesChanged) と同じ再同期に加え、そのドライブを開いていた
+    /// タブを実体のフォルダー `target` 側の同じ場所へ据え直す（`FsInvalidation::UnmountedDrive`）。
+    DriveUnmounted {
+        letter: char,
+        target: std::path::PathBuf,
+    },
+
+    /// マウント先の空き文字を選ぶポップアップを開く（#1414）。`folder` はマウントするフォルダー。
+    ///
+    /// [`ShowPopupMenu`](Self::ShowPopupMenu) と**同じ理由**で投函する（コマンドの経路は
+    /// `&mut WindowState` を握っている）。`PopupMenuKind` は `Copy` でフォルダーを運べないので
+    /// 別のバリアントにしてある（`ShowOpenWithMenu` と同じ）。
+    ShowMountLetterMenu {
+        folder: std::path::PathBuf,
+    },
+
     /// ドライブの取り外し要求（#1495）の結果。背景スレッド（`nf-eject`）から要求元の窓
     /// （閉じていれば生存窓）へ戻す。`drive` は `E:\` 形式のルート。
     DriveEjectFinished {

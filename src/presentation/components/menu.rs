@@ -764,6 +764,17 @@ define_menu_ids! {
     /// 既定キーは持たない（メニューとコマンドパレットから起動）。
     IDM_EJECT_DRIVE;
 
+    /// アクティブペインの**カレントフォルダー**をドライブ文字へマウントする（`subst` 相当, #1414）。
+    /// 空いている文字をポップアップで選ばせる（選択は `AppMessage::MountFolderRequested` へ
+    /// 投函され、`DriveMountController::mount` に合流する）。ローカルの実体フォルダー限定。
+    /// 既定キーは持たない（メニューとコマンドパレットから起動）。
+    IDM_MOUNT_AS_DRIVE;
+
+    /// アクティブペインのカレントがある `subst` ドライブのマウントを解除する（#1414）。
+    /// カレントが subst ドライブ上のときだけ有効。入口は `DriveMountController::unmount` に
+    /// 合流する。既定キーは持たない（メニューとコマンドパレットから起動）。
+    IDM_UNMOUNT_DRIVE;
+
     /// ファイル検証（#643）。選択ファイルの MD5 / SHA-1 / SHA-256 を計算し、既知のハッシュを
     /// 貼り付けて一致を判定する。対象は選択中の**ファイル**（フォルダーと `..` は除く）で、
     /// `open_read` を持つ FS すべて（ローカル / アーカイブ内 / クラウド / 接続型）が対象。
@@ -1195,6 +1206,30 @@ pub fn cascade_dest_cmd_index(id: usize) -> Option<usize> {
 /// カスケード宛先メニューの帯に載せられる宛先の最大件数（#1359）。
 pub const CASCADE_DEST_CMD_CAPACITY: usize = CASCADE_DEST_CMD_LAST - CASCADE_DEST_CMD_FIRST + 1;
 
+/// マウント先のドライブ文字を選ぶ帯の先頭（#1414）。26 枠（`A:`〜`Z:`）。タブセット帯の
+/// 直後の空き（カスケード宛先帯の手前）に置く。
+///
+/// 他の帯と違い、id は**並び順 index ではなく文字そのもの**（`FIRST + (letter - 'A')`）を
+/// 写す。空き文字の一覧は開いた瞬間のスナップショットだが、id が文字を直接表すので、
+/// `WM_COMMAND` を通しても（一覧右クリックのサブメニューなど）別の文字へ取り違えない。
+pub const MOUNT_LETTER_CMD_FIRST: usize = 0x7440;
+/// マウント先の文字帯の末尾（26 枠）。
+pub const MOUNT_LETTER_CMD_LAST: usize = MOUNT_LETTER_CMD_FIRST + 25;
+
+/// ドライブ文字（大文字小文字を問わない英字）に対応するコマンド id。英字以外は `None`。
+pub fn mount_letter_cmd_id(letter: char) -> Option<usize> {
+    letter
+        .is_ascii_alphabetic()
+        .then(|| MOUNT_LETTER_CMD_FIRST + (letter.to_ascii_uppercase() as u8 - b'A') as usize)
+}
+
+/// コマンド id がマウント先の文字帯に属するなら、その文字（大文字）を返す（#1414）。
+pub fn mount_letter_of_cmd(cmd: usize) -> Option<char> {
+    (MOUNT_LETTER_CMD_FIRST..=MOUNT_LETTER_CMD_LAST)
+        .contains(&cmd)
+        .then(|| (b'A' + (cmd - MOUNT_LETTER_CMD_FIRST) as u8) as char)
+}
+
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
 pub enum MenuNode {
@@ -1430,6 +1465,10 @@ const MENUBAR: &[MenuSection] = &[
             // ドライブの安全な取り外し（#1495）。端末系とは性質が違う（デバイス操作）ので
             // 区切りを挟む。
             MenuNode::Item(IDM_EJECT_DRIVE),
+            // フォルダーのドライブ文字へのマウントと解除（#1414）。同じ「ドライブの割り当て」の
+            // 操作なので取り外しの直後に並べる。
+            MenuNode::Item(IDM_MOUNT_AS_DRIVE),
+            MenuNode::Item(IDM_UNMOUNT_DRIVE),
             MenuNode::Separator,
             // 分割・結合（#868）。既定のキー割当を持たないので、ここが唯一の常設の入口
             // （ほかはコマンドパレットと `[keybindings]` での任意割当）。低頻度の操作ほど
@@ -1677,6 +1716,11 @@ mod tests {
                 CASCADE_DEST_CMD_FIRST,
                 CASCADE_DEST_CMD_LAST,
             ),
+            (
+                "マウント先の文字帯",
+                MOUNT_LETTER_CMD_FIRST,
+                MOUNT_LETTER_CMD_LAST,
+            ),
         ];
 
         for &(band, first, last) in &bands {
@@ -1703,6 +1747,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// マウント先の文字帯（#1414）は A..=Z の全部が id ↔ 文字で往復し、帯の外は `None`。
+    ///
+    /// 小文字は大文字へ読み替える。ずれると「選んだのと違うドライブ文字へマウントする」形で
+    /// 現れる。
+    #[test]
+    fn mount_letter_band_roundtrip() {
+        for letter in 'A'..='Z' {
+            let id = mount_letter_cmd_id(letter).expect("A..=Z は帯に載る");
+            assert_eq!(mount_letter_of_cmd(id), Some(letter));
+            assert_eq!(mount_letter_cmd_id(letter.to_ascii_lowercase()), Some(id));
+        }
+        assert_eq!(mount_letter_cmd_id('A'), Some(MOUNT_LETTER_CMD_FIRST));
+        assert_eq!(mount_letter_cmd_id('Z'), Some(MOUNT_LETTER_CMD_LAST));
+        assert_eq!(mount_letter_cmd_id('1'), None);
+        assert_eq!(mount_letter_cmd_id('é'), None);
+        assert_eq!(mount_letter_of_cmd(MOUNT_LETTER_CMD_FIRST - 1), None);
+        assert_eq!(mount_letter_of_cmd(MOUNT_LETTER_CMD_LAST + 1), None);
+        assert_eq!(mount_letter_of_cmd(IDM_MOUNT_AS_DRIVE), None);
+        assert_eq!(mount_letter_of_cmd(TAB_SET_CMD_BASE), None);
+        assert_eq!(mount_letter_of_cmd(CASCADE_DEST_CMD_FIRST), None);
+        assert_eq!(mount_letter_of_cmd(0), None);
     }
 
     /// タグ帯（#1317）も id ↔ index が往復すること。

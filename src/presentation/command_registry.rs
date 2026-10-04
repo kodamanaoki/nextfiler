@@ -239,6 +239,11 @@ pub struct CommandContext {
     /// 判定の I/O は背景スレッドが済ませたキャッシュ（`application::removable_drives`）を
     /// 読むだけで、パスの形の判定と合わせて UI スレッドで払ってよい軽さ（ホットパスで埋める）。
     pub drive_ejectable: bool,
+    /// アクティブペインのカレントが**`subst` で張られたドライブ上**（`E:\…` の `E:` が
+    /// `QueryDosDeviceW` で subst と判定できる, #1414）。マウント解除の有効条件。
+    ///
+    /// `QueryDosDeviceW` は I/O をしないので UI スレッドで払ってよい（ホットパスで埋める）。
+    pub drive_is_subst: bool,
     /// アクティブペインのカレントが**ごみ箱の文脈**か（#1326 / #1586）。ごみ箱（シェル名前
     /// 空間）とその配下に加え、**ごみ箱を基点にした検索結果**（`search://`）でも真になる。
     ///
@@ -508,6 +513,10 @@ fn needs_local_folder(ctx: &CommandContext) -> bool {
 /// （ドライブの安全な取り外し, #1495）。
 fn needs_ejectable_drive(ctx: &CommandContext) -> bool {
     ctx.drive_ejectable
+}
+/// カレントが `subst` ドライブ上のときだけ有効（マウント解除, #1414）。
+fn needs_subst_drive(ctx: &CommandContext) -> bool {
+    ctx.drive_is_subst
 }
 /// 操作対象があり、かつカレントが**実体のあるフォルダー**のときだけ有効
 /// （ファイルの分割 / 結合, #868）。
@@ -1890,6 +1899,37 @@ pub const COMMANDS: &[Command] = &[
         scope: Scope::Any,
         category: Category::FileOps,
         enabled: needs_ejectable_drive,
+        checked: None,
+    },
+    // フォルダーのドライブ文字へのマウント（`subst` 相当, #1414）。対象はカレントフォルダーで、
+    // `DefineDosDeviceW` に渡せるのは OS のファイルシステムパスだけなのでローカル限定。
+    Command {
+        id: menu::IDM_MOUNT_AS_DRIVE,
+        name: "mount-as-drive",
+        name_key: "cmd-mount-as-drive",
+        menu_key: Some("menu-mount-as-drive"),
+        // 「ツール」系（#877 / #940 / #941）と同じくコマンドバーには載せない。
+        glyph: None,
+        aliases: &["subst", "mount", "map-drive-letter"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_local_folder,
+        checked: None,
+    },
+    // マウントの解除（#1414）。カレントが subst ドライブ上のときだけ有効。誰が張った subst でも
+    // 外せる（記録を持たない）。
+    Command {
+        id: menu::IDM_UNMOUNT_DRIVE,
+        name: "unmount-drive",
+        name_key: "cmd-unmount-drive",
+        menu_key: Some("menu-unmount-drive"),
+        glyph: None,
+        aliases: &["unsubst", "unmount"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_subst_drive,
         checked: None,
     },
     // エクスプローラーで開く（#1360）。ターミナルと同じくカレントフォルダーが対象で、
@@ -4675,6 +4715,8 @@ mod tests {
             local_dest: true,
             // 取り外し可能なドライブ上（#1495）。
             drive_ejectable: true,
+            // subst ドライブ上（#1414）。
+            drive_is_subst: true,
             // ごみ箱を開いている状態（#1326）。復元系はここが偽だと無効になる。
             in_recycle_bin: true,
             // 検索結果ロケーション（#2261）は `has_real_dest: true` の「揃った状態」とは
@@ -5414,6 +5456,35 @@ mod tests {
             drive_ejectable: false,
             ..full()
         }));
+    }
+
+    /// マウント解除（#1414）は、カレントが subst ドライブ上でないと無効。
+    #[test]
+    fn unmount_drive_requires_a_subst_drive() {
+        assert!(enabled(menu::IDM_UNMOUNT_DRIVE, &full()));
+        assert!(!enabled(
+            menu::IDM_UNMOUNT_DRIVE,
+            &CommandContext {
+                drive_is_subst: false,
+                ..full()
+            }
+        ));
+    }
+
+    /// マウント（#1414）は、カレントがローカルの実体フォルダーのときだけ有効で、選択は問わない。
+    #[test]
+    fn mount_as_drive_requires_a_local_folder() {
+        assert!(enabled(menu::IDM_MOUNT_AS_DRIVE, &full()));
+        let no_target = CommandContext {
+            has_target: false,
+            ..full()
+        };
+        assert!(enabled(menu::IDM_MOUNT_AS_DRIVE, &no_target));
+        let cloud = CommandContext {
+            local_dest: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_MOUNT_AS_DRIVE, &cloud));
     }
 
     /// 「カレントフォルダーを外部で開く」3 コマンド（#877 / #1360）は**同じ**有効条件で動く。

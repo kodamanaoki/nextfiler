@@ -23,6 +23,7 @@ pub mod device_eject;
 pub mod diff_temp;
 pub mod diff_tool;
 pub mod directory_watcher;
+pub mod dos_device;
 pub(crate) mod dos_time;
 pub mod dpapi_crypto;
 pub mod drives_root_filesystem;

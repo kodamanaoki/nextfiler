@@ -196,6 +196,20 @@ dispatch_commands! {
         );
     }
 
+    // フォルダーのドライブ文字へのマウント / 解除（#1414）。対象はカレントフォルダーで、選択項目は
+    // 見ない。マウントは `AppMessage::MountFolderRequested`、解除は `UnmountDriveRequested` を
+    // 経て `DriveMountController` の唯一の合流点へ入る。
+    menu::IDM_MOUNT_AS_DRIVE => {
+        crate::presentation::windows::window_state::DriveMountController::mount_current_folder(
+            state, window,
+        );
+    }
+    menu::IDM_UNMOUNT_DRIVE => {
+        crate::presentation::windows::window_state::DriveMountController::unmount_current_drive(
+            state, window,
+        );
+    }
+
     // ユーザー定義外部コマンドのランチャー（#867）。押した時点の設定でポップアップを組み、
     // 選ばれた登録を上の動的帯と同じ経路で起動する。
     //

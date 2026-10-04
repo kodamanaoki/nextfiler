@@ -495,33 +495,11 @@ pub unsafe fn handle(
             Some(LRESULT(0))
         }
         WM_DEVICECHANGE => {
-            // ドライブ（ボリューム）の接続/取り外しはトップレベルウィンドウへ自動ブロードキャスト
-            // される（RegisterDeviceNotification 不要）。到着/取り外し完了のみを拾い、ツリーの
-            // 「ドライブ」セクションとドライブバーを現在の list_drives() へ再同期する（#661）。
-            // lparam のドライブレターは解釈せず list_drives() を真実に差分するため冪等・堅牢。
-            use crate::presentation::windows::window_state::TreeController;
             let event = wparam.0 as u32;
             if (event == DBT_DEVICEARRIVAL || event == DBT_DEVICEREMOVECOMPLETE)
                 && !state_ptr.is_null()
             {
-                let state = unsafe { &mut *state_ptr };
-                // 取り外し（#1495）: 消えたドライブを「取り外し中」から外し、取り外し可否の
-                // キャッシュを背景で調べ直す。`list_drives` は論理ドライブのビットマスクを
-                // 読むだけ（ブロックしない）。判定の I/O は背景スレッドでしか走らせない。
-                if let Ok(drives) = crate::infrastructure::local_filesystem::query::list_drives() {
-                    crate::application::removable_drives::retain_ejecting_present(
-                        drives.iter().filter_map(|d| d.chars().next()),
-                    );
-                }
-                crate::presentation::windows::window_state::EjectController::refresh_ejectable_async();
-                TreeController::refresh_drives_section(state, hwnd);
-                StatusUiController::refresh_drive_bar_items(state);
-                // ホーム（#681）のドライブカードも同じ真実（`list_drives()`）から作り直す。
-                // ここを呼ばないと、`home://` を開いたまま USB を抜き差ししてもカードが
-                // 離脱して戻るまで古いままになる。
-                crate::presentation::windows::window_state::HomeController::request_reload(
-                    state, hwnd,
-                );
+                refresh_drive_views(unsafe { &mut *state_ptr }, hwnd);
                 Some(LRESULT(1))
             } else {
                 None
@@ -529,6 +507,33 @@ pub unsafe fn handle(
         }
         _ => None,
     }
+}
+
+/// ドライブの増減を、ツリーの「ドライブ」セクション・ドライブバー・ホームへ再同期する。
+///
+/// ドライブ（ボリューム）の接続/取り外しはトップレベルウィンドウへ自動ブロードキャスト
+/// される（RegisterDeviceNotification 不要）ので、`WM_DEVICECHANGE` の到着/取り外し完了を
+/// 拾って呼ぶ（#661）。`subst`（#1414）の張る/外すも同じ通知が OS から来るが、連続操作では
+/// まとめられて届かないことがあるため、自分で操作した後は `AppMessage::DrivesChanged` 経由で
+/// ここを直接呼ぶ。lparam のドライブレターは解釈せず `list_drives()` を真実に差分するため
+/// 冪等・堅牢（何度呼んでも、通知と自前の再同期が重なっても害は無い）。
+pub(crate) fn refresh_drive_views(state: &mut WindowState, hwnd: HWND) {
+    use crate::presentation::windows::window_state::TreeController;
+    // 取り外し（#1495）: 消えたドライブを「取り外し中」から外し、取り外し可否の
+    // キャッシュを背景で調べ直す。`list_drives` は論理ドライブのビットマスクを
+    // 読むだけ（ブロックしない）。判定の I/O は背景スレッドでしか走らせない。
+    if let Ok(drives) = crate::infrastructure::local_filesystem::query::list_drives() {
+        crate::application::removable_drives::retain_ejecting_present(
+            drives.iter().filter_map(|d| d.chars().next()),
+        );
+    }
+    crate::presentation::windows::window_state::EjectController::refresh_ejectable_async();
+    TreeController::refresh_drives_section(state, hwnd);
+    StatusUiController::refresh_drive_bar_items(state);
+    // ホーム（#681）のドライブカードも同じ真実（`list_drives()`）から作り直す。
+    // ここを呼ばないと、`home://` を開いたまま USB を抜き差ししてもカードが
+    // 離脱して戻るまで古いままになる。
+    crate::presentation::windows::window_state::HomeController::request_reload(state, hwnd);
 }
 
 /// セッション終了で台帳の全窓ぶん config を保存する（#2194）。

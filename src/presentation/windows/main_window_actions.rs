@@ -4,7 +4,8 @@ use crate::presentation::itemviews::shell_context_menu::ShellContextMenu;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::popup_host::{self, PopupRequest};
 use crate::presentation::windows::window_state::{
-    ArchiveEncodingController, ArchivePasswordController, FileOperationController, WindowState,
+    ArchiveEncodingController, ArchivePasswordController, DriveMountController,
+    FileOperationController, WindowState,
 };
 use crate::presentation::windows::window_state::{
     MacroTarget, MenuTarget, NavigationController, PaneLifecycleController, StatusUiController,
@@ -150,6 +151,16 @@ fn tags_submenu(
             .add_item(menu::IDM_TAGS_RULES, &crate::fl!("menu-tags-rules"))
             .add_item(menu::IDM_TAGS_SWEEP, &crate::fl!("menu-tags-sweep")),
     )
+}
+
+/// 一覧の右クリックメニューが選択の確定まで持ち越す値（`PopupRequest` の `data`）。
+struct ListMenuData {
+    /// 並べたユーザーコマンド（#1440）。
+    entries: crate::presentation::windows::window_state::MenuEntries,
+    /// 「ドライブ文字としてマウント」サブメニュー（#1414）を並べたときだけ、マウント対象の
+    /// フォルダーと**並べた空き文字**。帯の id は文字そのものを写すので、開いた後に空きが
+    /// 変わっても取り違えず、運んだ一覧に無い文字は何もしない。
+    mount: Option<(std::path::PathBuf, Vec<char>)>,
 }
 
 pub struct MainWindowActions;
@@ -675,6 +686,28 @@ fn tab_menu_message(
     })
 }
 
+/// ツリーのノードの vpath がドライブのルート（`E:\`）なら、その文字（大文字）を返す（#1414）。
+///
+/// ドライブセクション直下かの構造判定は呼び出し側が行う。`E:\Sub` のようなサブフォルダーは
+/// 対象外。
+fn tree_drive_root_letter(vpath: &VirtualPath) -> Option<char> {
+    let VirtualPath::Physical(p) = vpath else {
+        return None;
+    };
+    if p.parent().is_some() {
+        return None;
+    }
+    crate::application::removable_drives::drive_letter_of_path(p).map(|c| c.to_ascii_uppercase())
+}
+
+/// ツリーのノードの vpath が `subst` で張られたドライブのルートなら、その文字を返す（#1414）。
+///
+/// `QueryDosDeviceW` は即座に戻るので右クリックのたびに引いてよい。
+fn tree_subst_drive_letter(vpath: &VirtualPath) -> Option<char> {
+    let letter = tree_drive_root_letter(vpath)?;
+    crate::infrastructure::dos_device::subst_target(letter).map(|_| letter)
+}
+
 /// ツリーのノードの vpath が取り外し可能なドライブのルート（`E:\`）なら、そのルートを返す（#1495）。
 ///
 /// 取り外し可否はキャッシュ読みだけ（I/O 無し）。ドライブセクション直下かの構造判定は
@@ -853,7 +886,12 @@ impl MainWindowActions {
             popup_host::with_state(
                 window,
                 |state| Self::build_list_context_menu(state, window, hwnd_target, idx, origin),
-                |state, cmd, user_entries| {
+                |state,
+                 cmd,
+                 ListMenuData {
+                     entries: user_entries,
+                     mount,
+                 }| {
                     // シェル項目（#797）は `IContextMenu::InvokeCommand` で実行する。装着は
                     // ここで解き、**実行は借用を閉じてから**——`InvokeCommand` はダイアログを
                     // 出しうる＝また `wnd_proc` へ再入する（#1725）。
@@ -881,14 +919,31 @@ impl MainWindowActions {
                         );
                     }
 
-                    move || match shell {
+                    // マウント先の文字（#1414）。帯の id は `WM_COMMAND` へ流さない（受信側は
+                    // フォルダーを知らない）。引き当てられなくても流さない。
+                    let mount_letter = menu::mount_letter_of_cmd(cmd);
+
+                    move || {
+                        match shell {
                         Some(scm) => scm.invoke(cmd as u32, window),
                         // シェルの id は自前のディスパッチ表に無い。装着が外れていた場合は
                         // **何もしない**（`WM_COMMAND` へ回すと無関係のコマンドに化ける）。
                         // ユーザーコマンドは上で実行済み。
                         None if is_shell || is_user_command => {}
+                        None if mount_letter.is_some() => {
+                            if let Some((folder, letters)) = mount
+                                && let Some(letter) =
+                                    crate::presentation::windows::window_state::drive_mount_controller::chosen_mount_letter(cmd, &letters)
+                            {
+                                crate::presentation::windows::main_window::app_message::post_app_message(
+                                    window,
+                                    crate::presentation::windows::main_window::app_message::AppMessage::MountFolderRequested { folder, letter },
+                                );
+                            }
+                        }
                         // 独自項目: 従来どおり `WM_COMMAND` へ回す。
                         None => popup_host::forward_as_command(window, cmd),
+                    }
                     }
                 },
             );
@@ -907,7 +962,7 @@ impl MainWindowActions {
         hwnd_target: HWND,
         idx: usize,
         origin: ContextMenuOrigin,
-    ) -> Option<PopupRequest<crate::presentation::windows::window_state::MenuEntries>> {
+    ) -> Option<PopupRequest<ListMenuData>> {
         unsafe {
             // メニューを開くスクリーン座標。**対象の行を決めるヒットテストとは別物**（#1753）
             // ——キーボード由来は押した場所が無いので、位置だけカーソルへ落とす。
@@ -940,6 +995,8 @@ impl MainWindowActions {
 
             let mut has_selection = false;
             let mut selected_is_dir = false;
+            // 押した行がフォルダーのときの OS パス（マウント対象, #1414）。
+            let mut selected_dir_path: Option<std::path::PathBuf> = None;
             let mut selected_is_registered = false;
             let mut selected_is_pinned = false;
             // 押した行の表示名（#1358）。`patterns` を書いたユーザーコマンドの掲載を絞るのに
@@ -953,6 +1010,7 @@ impl MainWindowActions {
                 {
                     if item.file_type == crate::domain::FileType::Directory {
                         selected_is_dir = true;
+                        selected_dir_path = Some(item.path.clone());
                     }
                     if item.file_type != crate::domain::FileType::ParentDir {
                         target_name = Some(item.name.clone());
@@ -1001,6 +1059,8 @@ impl MainWindowActions {
                 state.ui.theme_state.theme.colors(),
                 state.ui.theme_state.theme.scale(16),
             );
+            // 「ドライブ文字としてマウント」の対象と空き文字（#1414）。並べたときだけ `Some`。
+            let mut mount_target: Option<(std::path::PathBuf, Vec<char>)> = None;
             {
                 let builder = MenuBuilder::new_popup().ok()?;
                 // Windows 11 スタイルの自前ポップアップ（#853）で出す。サブメニューは
@@ -1244,14 +1304,35 @@ impl MainWindowActions {
                         } else {
                             crate::fl!("menu-pin-add")
                         };
-                        builder
+                        let builder = builder
                             .add_separator()
                             .add_icon_item(
                                 menu::IDM_TOGGLE_REGISTERED_FOLDER_ITEM,
                                 &reg_label,
                                 glyph::FAVORITE_FOLDER,
                             )
-                            .add_icon_item(menu::IDM_TOGGLE_PINNED_ITEM, &pin_label, glyph::PIN)
+                            .add_icon_item(menu::IDM_TOGGLE_PINNED_ITEM, &pin_label, glyph::PIN);
+                        // ドライブ文字としてマウント（#1414）。ローカルの実体のフォルダー
+                        // （検索結果を含む）だけ。対象は**この行**。空きはここで 1 度だけ取る。
+                        match selected_dir_path.as_ref().filter(|_| {
+                            FileOperationController::local_physical_source_ok(state, idx)
+                        }) {
+                            Some(folder) => {
+                                let letters =
+                                    crate::infrastructure::dos_device::free_drive_letters();
+                                match DriveMountController::letter_submenu(icon_style, &letters) {
+                                    Some(submenu) => {
+                                        mount_target = Some((folder.clone(), letters));
+                                        builder.add_submenu(
+                                            submenu,
+                                            &crate::fl!("menu-mount-as-drive-submenu"),
+                                        )
+                                    }
+                                    None => builder,
+                                }
+                            }
+                            None => builder,
+                        }
                     } else {
                         builder
                     }
@@ -1323,7 +1404,7 @@ impl MainWindowActions {
                     // 右クリック直下の常設項目にすると誤操作が重い（ツールメニューと
                     // コマンドパレットから起動する）。
                     let builder = if local_ok {
-                        builder
+                        let builder = builder
                             .add_separator()
                             .add_icon_item(
                                 menu::IDM_TOOLS_OPEN_TERMINAL,
@@ -1334,7 +1415,25 @@ impl MainWindowActions {
                                 menu::IDM_TOOLS_OPEN_IN_EXPLORER,
                                 &crate::fl!("menu-open-in-explorer"),
                                 glyph::FOLDER,
-                            )
+                            );
+                        // ドライブ文字としてマウント（#1414）。対象はカレントフォルダー
+                        // （`DriveMountController::mount_current_folder` と同じ境界パス）。
+                        let letters = crate::infrastructure::dos_device::free_drive_letters();
+                        match DriveMountController::letter_submenu(icon_style, &letters) {
+                            Some(submenu) => {
+                                mount_target = Some((
+                                    state.ui.pane_manager.panes[idx]
+                                        .get_current_path()
+                                        .fs_boundary_path(),
+                                    letters,
+                                ));
+                                builder.add_submenu(
+                                    submenu,
+                                    &crate::fl!("menu-mount-as-drive-submenu"),
+                                )
+                            }
+                            None => builder,
+                        }
                     } else {
                         builder
                     };
@@ -1486,7 +1585,12 @@ impl MainWindowActions {
 
                 // 起動対象を決めるための**並べた登録そのもの**を、選択の確定まで持ち越す
                 // （#1440 / PR #1923 レビュー P3）。
-                Some(PopupRequest::new(builder, owner, (point.x, point.y)).with_data(user_entries))
+                Some(
+                    PopupRequest::new(builder, owner, (point.x, point.y)).with_data(ListMenuData {
+                        entries: user_entries,
+                        mount: mount_target,
+                    }),
+                )
             }
         }
     }
@@ -1559,6 +1663,12 @@ impl MainWindowActions {
                         Some((menu::IDM_UNPIN, crate::fl!("menu-pin-remove")))
                     } else if is_cloud_root_vpath(&vpath) {
                         Some((menu::IDM_CLOUD_MANAGE, crate::fl!("menu-cloud-manage")))
+                    } else if tree_subst_drive_letter(&vpath).is_some()
+                        && TreeController::is_drives_section_node(state, node)
+                    {
+                        // マウント解除（#1414）。subst ドライブは実体側が取り外し可能でも
+                        // 取り外しを出さない（取り外しの判定より前に置く）。
+                        Some((menu::IDM_UNMOUNT_DRIVE, crate::fl!("menu-unmount-drive")))
                     } else if tree_ejectable_drive_root(&vpath).is_some()
                         && TreeController::is_drives_section_node(state, node)
                     {
@@ -1655,6 +1765,14 @@ impl MainWindowActions {
                                 .and_then(|(_, vpath)| tree_ejectable_drive_root(vpath))
                         })
                         .flatten();
+                    // マウント解除（#1414）も押したノードの文字で運ぶ（`WM_COMMAND` へ流すと
+                    // アクティブペインのドライブが対象になる）。
+                    let unmount_letter = (cmd == menu::IDM_UNMOUNT_DRIVE)
+                        .then(|| {
+                            data.as_ref()
+                                .and_then(|(_, vpath)| tree_drive_root_letter(vpath))
+                        })
+                        .flatten();
                     if is_user_command
                         && let Some((user_entries, vpath)) = data
                         && let Some(entry) = user_entries.entry_for_command_id(cmd)
@@ -1667,6 +1785,15 @@ impl MainWindowActions {
                         );
                     }
                     move || {
+                        if cmd == menu::IDM_UNMOUNT_DRIVE {
+                            if let Some(letter) = unmount_letter {
+                                crate::presentation::windows::main_window::app_message::post_app_message(
+                                    window,
+                                    crate::presentation::windows::main_window::app_message::AppMessage::UnmountDriveRequested { letter },
+                                );
+                            }
+                            return;
+                        }
                         if cmd == menu::IDM_EJECT_DRIVE {
                             // 対象を引けなければ何もしない（アクティブペインのドライブへ化けさせない）。
                             if let Some(drive) = eject_drive {
@@ -2153,6 +2280,20 @@ impl MainWindowActions {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// ドライブのルートだけが文字になる（サブフォルダー・非 Physical は `None`）。
+    /// 解除の対象文字の取り出しで、`E:\Sub` の右クリックが `E:` の解除へ化けないことを守る。
+    #[test]
+    fn tree_drive_root_letter_only_for_drive_roots() {
+        let physical = |s: &str| VirtualPath::Physical(std::path::PathBuf::from(s));
+        assert_eq!(tree_drive_root_letter(&physical("e:\\")), Some('E'));
+        assert_eq!(tree_drive_root_letter(&physical("E:\\")), Some('E'));
+        assert_eq!(tree_drive_root_letter(&physical("E:\\Sub")), None);
+        assert_eq!(
+            tree_drive_root_letter(&VirtualPath::Shell("shell:Desktop".to_string())),
+            None
+        );
+    }
 
     /// 「パスのコピー」サブメニューが [`menu::COPY_PATH_SUBMENU`] のとおりに組まれること（#1413）。
     ///

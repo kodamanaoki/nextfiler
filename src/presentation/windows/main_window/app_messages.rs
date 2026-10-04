@@ -507,6 +507,45 @@ pub unsafe fn handle(
                     );
                 }
             }
+            // フォルダーのドライブ文字へのマウント / 解除（#1414）。入口はすべてここへ合流する。
+            AppMessage::MountFolderRequested { folder, letter } => {
+                if !state_ptr.is_null() {
+                    crate::presentation::windows::window_state::DriveMountController::mount(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        folder,
+                        letter,
+                    );
+                }
+            }
+            AppMessage::UnmountDriveRequested { letter } => {
+                if !state_ptr.is_null() {
+                    crate::presentation::windows::window_state::DriveMountController::unmount(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        letter,
+                    );
+                }
+            }
+            // 他の窓が `subst` を張った/外した（#1414）。`WM_DEVICECHANGE` と同じ再同期。
+            AppMessage::DrivesChanged => {
+                if !state_ptr.is_null() {
+                    crate::presentation::windows::main_window::lifecycle::refresh_drive_views(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                    );
+                }
+            }
+            AppMessage::DriveUnmounted { letter, target } => {
+                if !state_ptr.is_null() {
+                    crate::presentation::windows::window_state::DriveMountController::on_unmounted(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        letter,
+                        target,
+                    );
+                }
+            }
             AppMessage::DriveEjectFinished {
                 drive,
                 letters,
@@ -746,6 +785,11 @@ pub unsafe fn handle(
                         crate::presentation::windows::window_state::tab_set_menu::open(hwnd, purpose)
                     }
                 }
+            },
+            AppMessage::ShowMountLetterMenu { folder } => unsafe {
+                crate::presentation::windows::window_state::DriveMountController::open_letter_popup(
+                    hwnd, folder,
+                );
             },
             AppMessage::ShowOpenWithMenu(request) => unsafe {
                 crate::presentation::windows::window_state::open_with_menu::open(hwnd, request);
