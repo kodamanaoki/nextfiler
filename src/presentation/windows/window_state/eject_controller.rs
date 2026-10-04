@@ -125,7 +125,7 @@ impl EjectController {
         log::info!("eject of {label} requested (releasing watches on {letters:?})");
 
         // NextFiler 自身の監視ハンドルを放す。先に張り直さないと自分が「使用中」で拒否させる。
-        Self::reapply_everywhere(state, hwnd);
+        Self::reapply_everywhere(state, hwnd, false);
 
         // HWND は `Send` でないので整数で運ぶ。用途は完了時の宛先の引き直し
         // （`alive_or_primary`）と `PostMessage` だけで、スレッド側からその窓を操作しない。
@@ -155,7 +155,7 @@ impl EjectController {
             .is_ok();
         if !spawned {
             removable_drives::end_ejecting(&letters);
-            Self::reapply_everywhere(state, hwnd);
+            Self::reapply_everywhere(state, hwnd, true);
             Self::toast(
                 state,
                 ToastOptions::error(crate::fl!("toast-eject-failed", drive = label.as_str())),
@@ -181,7 +181,7 @@ impl EjectController {
             Ok(()) => log::info!("eject of {label} succeeded"),
             Err(error) => {
                 removable_drives::end_ejecting(letters);
-                Self::reapply_everywhere(state, hwnd);
+                Self::reapply_everywhere(state, hwnd, true);
                 log::warn!(
                     "eject of {label} failed: {:?} (veto: {:?}, detail: {})",
                     error.failure,
@@ -205,11 +205,18 @@ impl EjectController {
     }
 
     /// 自窓と他窓の監視を今の方針へ張り直す。
-    fn reapply_everywhere(state: &mut WindowState, hwnd: HWND) {
+    ///
+    /// `resync` は除外を**戻す**とき（取り外しの失敗）に立てる。監視を外していた間（再試行を
+    /// 含めて数秒）の変更はイベントとして届かず、張り直しは再列挙しないので、自動更新の再開
+    /// （`toggle_auto_update`）と同じく一覧の再列挙とツリーの再取得で取り込み直す。
+    fn reapply_everywhere(state: &mut WindowState, hwnd: HWND, resync: bool) {
         DirWatcherController::reapply_watch_policy(state, hwnd);
+        if resync {
+            DirWatcherController::resync_after_resume(state, hwnd);
+        }
         for other in window_registry::all() {
             if other != hwnd {
-                post_app_message(other, AppMessage::ReapplyWatchPolicy);
+                post_app_message(other, AppMessage::ReapplyWatchPolicy { resync });
             }
         }
     }

@@ -134,7 +134,10 @@ pub enum AppMessage {
 
     /// 全監視を今の方針へ張り直す（#1495）。取り外し中のドライブ配下を外す／戻すとき、
     /// 要求した窓以外の窓へ配る。受け側は `DirWatcherController::reapply_watch_policy`。
-    ReapplyWatchPolicy,
+    /// `resync` が真なら、監視を止めていた間の変更も取り込み直す（取り外し失敗で除外を戻すとき）。
+    ReapplyWatchPolicy {
+        resync: bool,
+    },
 
     /// ドライブバー・ツリーから、**押した対象のドライブ**の安全な取り外しを要求する（#1495）。
     /// `drive` は `E:\` 形式のルート。受け側は `EjectController::start`。`WM_COMMAND` は id しか

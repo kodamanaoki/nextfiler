@@ -478,9 +478,13 @@ pub unsafe fn handle(
                 }
             }
             // 取り外し（#1495）で監視方針が変わった。要求元以外の窓が張り直す。
-            AppMessage::ReapplyWatchPolicy => {
+            AppMessage::ReapplyWatchPolicy { resync } => {
                 if !state_ptr.is_null() {
-                    DirWatcherController::reapply_watch_policy(unsafe { &mut *state_ptr }, hwnd);
+                    let state = unsafe { &mut *state_ptr };
+                    DirWatcherController::reapply_watch_policy(state, hwnd);
+                    if resync {
+                        DirWatcherController::resync_after_resume(state, hwnd);
+                    }
                 }
             }
             // ドライブバー・ツリーの右クリック（#1495）。取り外しの入口の 1 つ。
