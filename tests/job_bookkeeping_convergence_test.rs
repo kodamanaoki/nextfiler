@@ -213,7 +213,9 @@ fn every_job_submission_path_sets_an_operation_label() {
         (OPERATIONS, "handle_external_drop"),
         (OPERATIONS, "submit_clipboard_paste"),
         (OPERATIONS, "submit_virtual_move_delete"),
-        (OPERATIONS, "open_transfer_to_registered_folder"),
+        // 登録フォルダーへの転送の投入は、一覧ダイアログとカスケード宛先メニュー（#1359）の
+        // 共通部へ移った。
+        (OPERATIONS, "finish_registered_transfer"),
         (OPERATIONS, "submit_duplicate"),
         (OPERATIONS, "open_partial_extract"),
         // フォルダーの中身を引き上げ（#1439）。宛先がカレント固定の移動で、入口が別。
