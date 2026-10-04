@@ -8,8 +8,8 @@ use crate::infrastructure::local_filesystem::archive_source::ArchiveSource;
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 use unrar::error::{Code, UnrarError};
 use unrar::{Archive, CursorBeforeHeader, List, OpenArchive, Process};
@@ -37,14 +37,21 @@ impl RarArchiveProvider {
     /// `archive_path` を一覧モードで開く。預かっている鍵があれば `Archive::with_password`
     /// （`RARSetPassword`）で渡す。この provider が書庫を開く入口はここと
     /// [`Self::open_for_processing`] の 2 つだけ。
+    ///
+    /// 返すガードは [`UNRAR`] のもの。**書庫を閉じ終えるまで持つ**——呼び出し側は
+    /// `let (unrar, archive) = …` の順で束縛し（逆順に落ちるので書庫が先に閉じる）、
+    /// libunrar を使わない後始末（`ensure_not_truncated`）の前に手放す。
     fn open_for_listing(
         &self,
         archive_path: &Path,
-    ) -> Result<OpenArchive<List, CursorBeforeHeader>, AppError> {
+    ) -> Result<(UnrarGuard, OpenArchive<List, CursorBeforeHeader>), AppError> {
         let key = self.key(archive_path)?;
-        self.archive(archive_path, key.as_deref())
+        let guard = lock_unrar();
+        let archive = self
+            .archive(archive_path, key.as_deref())
             .open_for_listing()
-            .map_err(|e| classify(e, archive_path))
+            .map_err(|e| classify(e, archive_path))?;
+        Ok((guard, archive))
     }
 
     /// `archive_path` を展開モードで開く（`read_entry` 用）。鍵の扱いは
@@ -52,11 +59,14 @@ impl RarArchiveProvider {
     fn open_for_processing(
         &self,
         archive_path: &Path,
-    ) -> Result<OpenArchive<Process, CursorBeforeHeader>, AppError> {
+    ) -> Result<(UnrarGuard, OpenArchive<Process, CursorBeforeHeader>), AppError> {
         let key = self.key(archive_path)?;
-        self.archive(archive_path, key.as_deref())
+        let guard = lock_unrar();
+        let archive = self
+            .archive(archive_path, key.as_deref())
             .open_for_processing()
-            .map_err(|e| classify(e, archive_path))
+            .map_err(|e| classify(e, archive_path))?;
+        Ok((guard, archive))
     }
 
     /// `archive_path` に預かっている鍵を、libunrar へ渡せるバイト列にする。預かっていなければ
@@ -109,6 +119,28 @@ impl RarArchiveProvider {
             None => Archive::new(archive_path),
         }
     }
+}
+
+/// libunrar の利用をプロセス内で 1 本に絞る錠（#2451）。
+///
+/// **libunrar のエラー状態はプロセスに 1 つしかない**（`global.hpp` の `ErrHandler`）。
+/// `RAROpenArchiveEx` は冒頭で `ErrHandler.Clean()` し、rar でないと分かったときは
+/// その時点の `ErrHandler.GetErrorCode()` から `OpenResult` を決める（`dll.cpp`）。一方、
+/// 書き込みは走査・展開の至るところにある（誤鍵の `RARReadHeaderEx` が `RARX_BADPWD` を
+/// 立てる `arcread.cpp` など）。並走すると他スレッドの失敗がこちらの「rar でない」を
+/// 上書きし、ただの `.rar` が「パスワードが違います」（`BadPassword`）や `Io`（`RARX_OPEN`）
+/// で返る——尋ね直しの経路に乗り、鍵では決して開かない。
+///
+/// 粒度は「開いてから閉じるまで」。FFI 呼び出しごとに取るほうが待ちは短いが、走査の `for` を
+/// 全部手書きの `next()` に崩すことになる。rar は閲覧専用の形式で、同時に複数を開く場面は
+/// プレビューと一覧が重なる程度なので、操作単位で直列にする。
+static UNRAR: Mutex<()> = Mutex::new(());
+
+type UnrarGuard = MutexGuard<'static, ()>;
+
+/// [`UNRAR`] を取る。保持中のスレッドが panic しても `()` に壊れる状態は無いので続行する。
+fn lock_unrar() -> UnrarGuard {
+    UNRAR.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn normalize_path(name: &str) -> String {
@@ -480,7 +512,7 @@ impl ArchiveProvider for RarArchiveProvider {
         archive_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        let archive = self.open_for_listing(archive_path)?;
+        let (unrar, archive) = self.open_for_listing(archive_path)?;
 
         let mut entries = Vec::new();
         for result in archive {
@@ -498,6 +530,7 @@ impl ArchiveProvider for RarArchiveProvider {
                 last_modified: dos_bits_to_system_time(header.file_time),
             });
         }
+        drop(unrar);
         // 走査の正常終了は「最後まで読めた」を意味しない（本文途中の切断は `None` に畳まれる）。
         ensure_not_truncated(archive_path, cancel)?;
         Ok(entries)
@@ -509,7 +542,7 @@ impl ArchiveProvider for RarArchiveProvider {
         internal_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        let archive = self.open_for_listing(archive_path)?;
+        let (unrar, archive) = self.open_for_listing(archive_path)?;
 
         let target_dir = normalize_path(&internal_path.to_string_lossy());
         let target_prefix = if target_dir.is_empty() {
@@ -535,6 +568,7 @@ impl ArchiveProvider for RarArchiveProvider {
                 dos_bits_to_system_time(header.file_time),
             ));
         }
+        drop(unrar);
         ensure_not_truncated(archive_path, cancel)?;
 
         let mut entries = raw_entries
@@ -609,7 +643,7 @@ impl ArchiveProvider for RarArchiveProvider {
             return Ok(true);
         }
 
-        let archive = self.open_for_listing(archive_path)?;
+        let (unrar, archive) = self.open_for_listing(archive_path)?;
 
         let dir_prefix = format!("{}/", path_str);
 
@@ -621,6 +655,7 @@ impl ArchiveProvider for RarArchiveProvider {
             }
         }
 
+        drop(unrar);
         // 「確かに無い」と答える前に、切断以降に在ったかもしれない可能性を消す（#2150）。
         ensure_not_truncated(archive_path, cancel)?;
         Ok(false)
@@ -667,7 +702,7 @@ impl RarArchiveProvider {
     ) -> Result<Vec<u8>, AppError> {
         let path_str = normalize_path(&entry_path.to_string_lossy());
 
-        let mut cursor = self.open_for_processing(archive_path)?;
+        let (unrar, mut cursor) = self.open_for_processing(archive_path)?;
 
         loop {
             let header = cursor
@@ -699,6 +734,7 @@ impl RarArchiveProvider {
             }
         }
 
+        drop(unrar);
         ensure_not_truncated(archive_path, cancel)?;
         Err(AppError::ArchiveError(
             format!("Entry not found: {path_str}").into(),
@@ -976,6 +1012,55 @@ mod tests {
         assert!(
             matches!(err, AppError::ArchiveError(_)),
             "ArchiveError 以外で戻った: {err:?}"
+        );
+    }
+
+    /// **他スレッドの rar 操作の失敗が、こちらの「rar でない」に混ざらない**（#2451）。
+    /// libunrar のエラー状態はプロセスに 1 つで、誤鍵の書庫を走査するスレッドが立てる
+    /// `RARX_BADPWD` を、rar でないファイルを開いたスレッドが自分の結果として読む。錠が無いと
+    /// 2000 回中数十回 `ArchivePasswordIncorrect` で返った（フル `--lib` で
+    /// `a_non_rar_file_is_still_an_archive_error` が稀に落ちていた原因）。[`UNRAR`] を外す
+    /// 変異で落ちる。
+    ///
+    /// 回数はこちらでなく**誤鍵側で決める**。こちらの回数を固定すると、錠が無いときは誤鍵側が
+    /// 走り出す前に終わって重ならないことがある。誤鍵側が走り終えるまで開き続ければ、重なりは
+    /// 錠の有無によらず保証される。
+    #[test]
+    fn a_concurrent_wrong_password_does_not_leak_into_another_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let not_rar = dir.path().join("plain.rar");
+        std::fs::write(&not_rar, b"this is not a rar archive").expect("write");
+
+        let hammers: Vec<_> = (0..2)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let encrypted = fixture_path("rar5_encrypted_headers.rar");
+                    let provider = provider_with_key(&encrypted, "wrong");
+                    for _ in 0..100 {
+                        let _ = provider.list_entries(&encrypted, None);
+                    }
+                })
+            })
+            .collect();
+
+        let provider = RarArchiveProvider::default();
+        let mut opens = 0;
+        let mut leaked = Vec::new();
+        while opens == 0 || !hammers.iter().all(|h| h.is_finished()) {
+            opens += 1;
+            match provider.exists(&not_rar, Path::new("hello.txt"), None) {
+                Err(AppError::ArchiveError(_)) => {}
+                other => leaked.push(other.expect_err("rar でないファイルで成功した")),
+            }
+        }
+        for hammer in hammers {
+            hammer.join().expect("hammer thread");
+        }
+        assert!(
+            leaked.is_empty(),
+            "{opens} 回中 {} 回 ArchiveError 以外: {:?}",
+            leaked.len(),
+            leaked.first()
         );
     }
 
