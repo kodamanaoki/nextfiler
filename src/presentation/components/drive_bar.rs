@@ -26,9 +26,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetWindowLongPtrW, HMENU, HWND_TOP, IDC_ARROW, LoadCursorW, RegisterClassExW, SWP_NOACTIVATE,
-    SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_GETDLGCODE,
-    WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETFOCUS,
-    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
+    SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CONTEXTMENU, WM_ERASEBKGND,
+    WM_GETDLGCODE, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT,
+    WM_SETFOCUS, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -188,6 +188,8 @@ impl DriveBar {
                     event_handler::on_hover_fade_tick(state, window)
                 }
                 WM_LBUTTONDOWN => event_handler::handle_lbutton_down(state, window),
+                // 取り外し（#1495）。右クリックと Shift+F10 / アプリケーションキーの両方。
+                WM_CONTEXTMENU => event_handler::handle_context_menu(state, window, lparam),
                 WM_GETDLGCODE => event_handler::handle_getdlgcode(),
                 WM_KEYDOWN => {
                     event_handler::handle_key_down(state, window, message, wparam, lparam)

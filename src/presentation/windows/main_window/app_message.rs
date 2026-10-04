@@ -136,6 +136,13 @@ pub enum AppMessage {
     /// 要求した窓以外の窓へ配る。受け側は `DirWatcherController::reapply_watch_policy`。
     ReapplyWatchPolicy,
 
+    /// ドライブバー・ツリーから、**押した対象のドライブ**の安全な取り外しを要求する（#1495）。
+    /// `drive` は `E:\` 形式のルート。受け側は `EjectController::start`。`WM_COMMAND` は id しか
+    /// 運べずアクティブペインの現在ドライブを対象にしてしまうため、対象を運ぶこちらを使う。
+    EjectDriveRequested {
+        drive: std::path::PathBuf,
+    },
+
     /// ドライブの取り外し要求（#1495）の結果。背景スレッド（`nf-eject`）から要求元の窓
     /// （閉じていれば生存窓）へ戻す。`drive` は `E:\` 形式のルート。
     DriveEjectFinished {

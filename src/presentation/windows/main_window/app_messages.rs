@@ -483,6 +483,16 @@ pub unsafe fn handle(
                     DirWatcherController::reapply_watch_policy(unsafe { &mut *state_ptr }, hwnd);
                 }
             }
+            // ドライブバー・ツリーの右クリック（#1495）。取り外しの入口の 1 つ。
+            AppMessage::EjectDriveRequested { drive } => {
+                if !state_ptr.is_null() {
+                    crate::presentation::windows::window_state::EjectController::start(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        drive,
+                    );
+                }
+            }
             AppMessage::DriveEjectFinished { drive, result } => {
                 if !state_ptr.is_null() {
                     crate::presentation::windows::window_state::EjectController::on_finished(

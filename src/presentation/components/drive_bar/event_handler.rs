@@ -14,8 +14,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_F4, VK_RETURN, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CBN_SELCHANGE, DLGC_WANTARROWS, DLGC_WANTCHARS, DefWindowProcW, GetClientRect, GetDlgCtrlID,
-    GetParent, SendMessageW, WM_COMMAND,
+    CBN_SELCHANGE, DLGC_WANTARROWS, DLGC_WANTCHARS, DefWindowProcW, GA_ROOT, GetAncestor,
+    GetClientRect, GetDlgCtrlID, GetParent, SendMessageW, WM_COMMAND,
 };
 
 fn invalidate(window: HWND) {
@@ -70,6 +70,91 @@ pub(crate) unsafe fn handle_lbutton_down(state: &DriveBarState, window: HWND) ->
     unsafe {
         let _ = SetFocus(Some(window));
         open_dropdown(state, window);
+        LRESULT(0)
+    }
+}
+
+/// 取り外しの項目 ID（0 は「キャンセル」なので 1 始まり）。
+const EJECT_ITEM_ID: usize = 1;
+
+/// バーが表示している選択中のドライブが取り外し可能なら、そのドライブルート（`E:\`）を返す。
+///
+/// `drives` は供給元 `list_drives()` の形（`"E:\"`）。取り外し可否は呼び出し側が渡す
+/// キャッシュ読み（I/O 無し）で、UI スレッドから呼んでよい。
+pub(crate) fn eject_target(
+    drives: &[String],
+    selected: Option<usize>,
+    is_ejectable: impl Fn(char) -> bool,
+) -> Option<String> {
+    let drive = drives.get(selected?)?;
+    let mut chars = drive.chars();
+    let letter = chars.next()?.to_ascii_uppercase();
+    if !letter.is_ascii_alphabetic() || chars.next() != Some(':') {
+        return None;
+    }
+    is_ejectable(letter).then(|| format!("{letter}:\\"))
+}
+
+/// WM_CONTEXTMENU ハンドラー（#1495）。バーが表示している選択中のドライブが取り外し可能なら、
+/// 「ドライブの安全な取り外し」1 項目のポップアップを出し、選ばれたらトップレベル窓へ
+/// `EjectDriveRequested` を投函する（`WindowState` を持たない子窓なので `post` で渡す）。
+///
+/// 取り外せない・未選択のときは何も出さず `LRESULT(0)` で握りつぶす。`DefWindowProc` へ流すと
+/// 親（メインウィンドウ）へ転送されるが、そこはバー上の右クリックに対してメニューを持たない
+/// （ツリー以外のヒットは何も出さない）ので、流しても結果は同じ。
+pub(crate) unsafe fn handle_context_menu(
+    state: &DriveBarState,
+    window: HWND,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let target = {
+            let drives = state.drives.borrow();
+            eject_target(&drives, state.selected.get(), |letter| {
+                crate::application::removable_drives::is_ejectable_drive(letter)
+            })
+        };
+        let Some(drive_root) = target else {
+            return LRESULT(0);
+        };
+        let Ok(mut builder) = MenuBuilder::new_popup() else {
+            return LRESULT(0);
+        };
+        if let Some(style) = state.menu_style.get() {
+            builder = builder.with_style(style);
+        }
+        builder = builder.add_item(EJECT_ITEM_ID, &crate::fl!("menu-eject-drive"));
+
+        // マウス由来は押した点（スクリーン座標）。キーボード由来（Shift+F10 / アプリケーション
+        // キー）は (-1, -1) で押した場所が無いので、`open_dropdown` と同じバーの下端左へ出す。
+        let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+        let (px, py) = if x == -1 && y == -1 {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(window, &mut rc);
+            let mut pt = POINT {
+                x: rc.left,
+                y: rc.bottom,
+            };
+            let _ = ClientToScreen(window, &mut pt);
+            (pt.x, pt.y)
+        } else {
+            (x, y)
+        };
+
+        let cmd =
+            crate::presentation::windows::window_state::popup_host::open(builder, window, (px, py));
+        if cmd == EJECT_ITEM_ID {
+            let top = GetAncestor(window, GA_ROOT);
+            if !top.0.is_null() {
+                crate::presentation::windows::main_window::app_message::post_app_message(
+                    top,
+                    crate::presentation::windows::main_window::app_message::AppMessage::EjectDriveRequested {
+                        drive: std::path::PathBuf::from(drive_root),
+                    },
+                );
+            }
+        }
         LRESULT(0)
     }
 }
@@ -195,5 +280,30 @@ unsafe fn notify_parent(window: HWND) {
             Some(WPARAM(wparam)),
             Some(LPARAM(window.0 as isize)),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::eject_target;
+
+    fn drives() -> Vec<String> {
+        vec!["C:\\".to_string(), "E:\\".to_string()]
+    }
+
+    #[test]
+    fn eject_target_only_for_ejectable_selected_drive() {
+        let only_e = |c: char| c == 'E';
+        // 選択なし
+        assert_eq!(eject_target(&drives(), None, only_e), None);
+        // 選択が取り外し不可
+        assert_eq!(eject_target(&drives(), Some(0), only_e), None);
+        // 選択が取り外し可
+        assert_eq!(
+            eject_target(&drives(), Some(1), only_e),
+            Some("E:\\".to_string())
+        );
+        // 範囲外
+        assert_eq!(eject_target(&drives(), Some(2), only_e), None);
     }
 }

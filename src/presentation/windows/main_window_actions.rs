@@ -675,6 +675,23 @@ fn tab_menu_message(
     })
 }
 
+/// ツリーのノードの vpath が取り外し可能なドライブのルート（`E:\`）なら、そのルートを返す（#1495）。
+///
+/// 取り外し可否はキャッシュ読みだけ（I/O 無し）。ドライブセクション直下かの構造判定は
+/// 呼び出し側（[`TreeController::is_drives_section_node`]）が行う。
+fn tree_ejectable_drive_root(vpath: &VirtualPath) -> Option<std::path::PathBuf> {
+    let VirtualPath::Physical(p) = vpath else {
+        return None;
+    };
+    // ドライブのルート自身だけ（`E:\Sub` のようなサブフォルダーは対象外）。
+    if p.parent().is_some() {
+        return None;
+    }
+    let letter = crate::application::removable_drives::drive_letter_of_path(p)?;
+    crate::application::removable_drives::is_ejectable_drive(letter)
+        .then(|| std::path::PathBuf::from(format!("{letter}:\\")))
+}
+
 /// ツリーの**余白**（ノードの無い場所）を右クリックしたときに並べる項目（#1752）。
 ///
 /// **場所に依らない項目だけ**を置く。余白には対象ノードが無いので、ノードを取る項目
@@ -1529,6 +1546,12 @@ impl MainWindowActions {
                         Some((menu::IDM_UNPIN, crate::fl!("menu-pin-remove")))
                     } else if is_cloud_root_vpath(&vpath) {
                         Some((menu::IDM_CLOUD_MANAGE, crate::fl!("menu-cloud-manage")))
+                    } else if tree_ejectable_drive_root(&vpath).is_some()
+                        && TreeController::is_drives_section_node(state, node)
+                    {
+                        // 取り外し（#1495）。ドライブセクション直下の行だけ（構造で判定。
+                        // ピン留めした `E:\` は出さない）。
+                        Some((menu::IDM_EJECT_DRIVE, crate::fl!("menu-eject-drive")))
                     } else {
                         None
                     };
@@ -1610,6 +1633,15 @@ impl MainWindowActions {
                     // 余白のメニュー（#1752）には帯を並べていないのでデータは `None` で、
                     // ここは素通りして `WM_COMMAND` へ流れる。
                     let is_user_command = menu::user_cmd_index(cmd).is_some();
+                    // 取り外し（#1495）は押したノードのドライブを `AppMessage` で運ぶ。
+                    // `WM_COMMAND` は id しか運べず、アクティブペインの現在ドライブが対象に
+                    // なってしまう。
+                    let eject_drive = (cmd == menu::IDM_EJECT_DRIVE)
+                        .then(|| {
+                            data.as_ref()
+                                .and_then(|(_, vpath)| tree_ejectable_drive_root(vpath))
+                        })
+                        .flatten();
                     if is_user_command
                         && let Some((user_entries, vpath)) = data
                         && let Some(entry) = user_entries.entry_for_command_id(cmd)
@@ -1622,6 +1654,16 @@ impl MainWindowActions {
                         );
                     }
                     move || {
+                        if cmd == menu::IDM_EJECT_DRIVE {
+                            // 対象を引けなければ何もしない（アクティブペインのドライブへ化けさせない）。
+                            if let Some(drive) = eject_drive {
+                                crate::presentation::windows::main_window::app_message::post_app_message(
+                                    window,
+                                    crate::presentation::windows::main_window::app_message::AppMessage::EjectDriveRequested { drive },
+                                );
+                            }
+                            return;
+                        }
                         // 帯の id である以上その先に他の解釈は無いので、引き当てられなくても
                         // `WM_COMMAND` へは流さない（無関係のコマンドに化ける）。
                         if !is_user_command {
