@@ -20,6 +20,7 @@
 //!   （[`FileItem::is_hidden`] と同じ作法）。
 
 use crate::domain::file_system::FileItem;
+use crate::domain::virtual_path::VirtualPath;
 use std::time::SystemTime;
 
 /// 出力形式。
@@ -132,13 +133,19 @@ impl ExportRow {
     }
 }
 
-/// 項目 1 つを「パス」列の文字列にする関数。presentation 側（クリップボードへのパスのコピーと
-/// 同じ規則）が組んでジョブへ渡す。
+/// 行 1 つを「パス」列の文字列にする関数。presentation 側（クリップボードへのパスのコピーと
+/// 同じ規則）が組んでジョブへ渡す。第 1 引数は**その行の所在**（`is_dir`・`subkind` は項目から取る）。
+///
+/// 所在はジョブが組む（#2434）。トップレベルの行は対象確定時の
+/// [`ExportTarget::location`](crate::application::job_manager::jobs::ExportTarget::location)、
+/// 子の行は親の所在の `sibling_from_fs_path(&child.path)`。列挙が返す `item.path` は FS 境界の
+/// パスで、接続型 FS（SFTP / FTP / WebDAV / S3）とアーカイブではスキーム・ホスト・書庫の所在を
+/// 持たないので、項目の `path` だけから所在を読むとそれらが落ちる。
 ///
 /// **子の行も親の表示パスへ名前を継がず、この関数で項目そのものから作る。** 表示パスは FS で
 /// 形が違い（Google Drive / Box は `…open?id={id}` のような ID の URL、OneDrive は
 /// エンコード済みの webUrl）、名前を継ぐとどこも指さない文字列になる（PR レビュー指摘）。
-pub type DisplayPathFn = std::sync::Arc<dyn Fn(&FileItem) -> String + Send + Sync>;
+pub type DisplayPathFn = std::sync::Arc<dyn Fn(&VirtualPath, &FileItem) -> String + Send + Sync>;
 
 /// `FILE_ATTRIBUTE_READONLY` / `HIDDEN` / `SYSTEM` / `ARCHIVE` の順に立っているものを
 /// `R`/`H`/`S`/`A` で連結する。domain 層と同じく、`windows` クレートへ依存させないため

@@ -4822,6 +4822,10 @@ impl FileJob for FilteredDeleteScanJob {
 pub struct ExportTarget {
     /// 出力する行の材料。
     pub item: FileItem,
+    /// この行の所在。「パス」列（[`DisplayPathFn`](crate::application::list_export::DisplayPathFn)）
+    /// の第 1 引数になり、配下の行の所在もここから組む。`item.path` は FS 境界のパスで、接続型
+    /// FS・アーカイブではスキーム等を持たないので、所在は対象を確定する側が別に持つ（#2434）。
+    pub location: VirtualPath,
     /// 再帰で配下へ降りるための `(FS, その FS 上のパス)`。`None` なら降りない
     /// ——合成一覧などで出所 FS を引けない対象がこれにあたる。
     pub source: Option<(Arc<dyn FileSystem>, PathBuf)>,
@@ -4845,8 +4849,8 @@ pub struct ExportOutcome {
 pub struct ExportListJob {
     pub targets: Vec<ExportTarget>,
     pub options: crate::application::list_export::ExportOptions,
-    /// 「パス」列の作り方。トップレベルの行も配下の行も**項目そのもの**からこれで作る
-    /// （[`DisplayPathFn`](crate::application::list_export::DisplayPathFn) の doc）。
+    /// 「パス」列の作り方。トップレベルの行も配下の行も**項目そのもの**と、その行の所在から
+    /// これで作る（[`DisplayPathFn`](crate::application::list_export::DisplayPathFn) の doc）。
     pub display_path: crate::application::list_export::DisplayPathFn,
     /// 出力先。保存ダイアログが `SIGDN_FILESYSPATH` で返す物理パスだけが来るので、
     /// `VirtualPath` ではなく `PathBuf` で持ち、書き出しも `std::fs` で行う。
@@ -4871,6 +4875,7 @@ impl ExportListJob {
     /// 1 行を書く。**書く前にキャンセルを確かめる**——整形・書き込みの途中でも止められる。
     fn emit<W: std::io::Write>(
         &self,
+        location: &VirtualPath,
         item: &FileItem,
         ctx: &JobContext,
         sink: &mut ExportSink<'_, W>,
@@ -4878,8 +4883,10 @@ impl ExportListJob {
         if ctx.cancellation_token.load(Ordering::Relaxed) {
             return Err(AppError::OperationCancelled);
         }
-        let row =
-            crate::application::list_export::ExportRow::from_item(item, (self.display_path)(item));
+        let row = crate::application::list_export::ExportRow::from_item(
+            item,
+            (self.display_path)(location, item),
+        );
         sink.out
             .write_all(&crate::application::list_export::render_row(
                 &row,
@@ -4900,14 +4907,14 @@ impl ExportListJob {
         ctx: &JobContext,
         sink: &mut ExportSink<'_, W>,
     ) -> Result<(), AppError> {
-        self.emit(&target.item, ctx, sink)?;
+        self.emit(&target.location, &target.item, ctx, sink)?;
         if !self.options.recursive || !target.item.is_dir() || target.item.is_reparse_point() {
             return Ok(());
         }
         let Some((fs, path)) = &target.source else {
             return Ok(());
         };
-        self.walk_children(fs.as_ref(), path, ctx, sink)
+        self.walk_children(fs.as_ref(), path, &target.location, ctx, sink)
     }
 
     /// `dir` 配下を深さ優先で列挙し、名前の大文字小文字を無視した順で書く。
@@ -4917,12 +4924,16 @@ impl ExportListJob {
     /// しない。フラット id のクラウド FS（Google Drive / Box）では `path` を組み立てる手段が
     /// 無く、FS が返した値だけが次の階層へ降りる材料になる）。
     ///
+    /// 子の所在は `dir_location.sibling_from_fs_path(&item.path)` で組む。`item.path` は FS 境界の
+    /// パスなので、所在へ直さないと接続型 FS・アーカイブでスキームが落ちる（#2434）。
+    ///
     /// 列挙に失敗した枝は `unreadable` を増やして飛ばし、走査は続ける（`DuplicateScanJob::walk`
     /// と同じ——1 枝の失敗でエクスポート全体を諦めない）。
     fn walk_children<W: std::io::Write>(
         &self,
         fs: &dyn FileSystem,
         dir: &Path,
+        dir_location: &VirtualPath,
         ctx: &JobContext,
         sink: &mut ExportSink<'_, W>,
     ) -> Result<(), AppError> {
@@ -4948,9 +4959,10 @@ impl ExportListJob {
         children.sort_by_key(|item| item.name.to_lowercase());
 
         for item in children {
-            self.emit(&item, ctx, sink)?;
+            let loc = dir_location.sibling_from_fs_path(&item.path);
+            self.emit(&loc, &item, ctx, sink)?;
             if item.is_dir() && !item.is_reparse_point() {
-                self.walk_children(fs, &item.path, ctx, sink)?;
+                self.walk_children(fs, &item.path, &loc, ctx, sink)?;
             }
         }
         Ok(())

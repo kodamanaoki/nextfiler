@@ -2955,7 +2955,10 @@ fn export_list_gives_folders_a_descent_source_in_a_normal_listing() {
     );
     assert!(request.targets[1].source.is_none(), "ファイルには付けない");
     assert_eq!(
-        crate::presentation::windows::window_state::list_export_controller::display_path(&dir.item),
+        crate::presentation::windows::window_state::list_export_controller::display_path(
+            &dir.location,
+            &dir.item,
+        ),
         r"C:\test_dir\sub",
         "パス列はクリップボードへのパスのコピーと同じ実パス"
     );

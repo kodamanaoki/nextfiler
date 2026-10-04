@@ -39,13 +39,19 @@ fn target_for(fs: &Arc<MockFileSystem>, item: FileItem) -> ExportTarget {
     } else {
         None
     };
-    ExportTarget { item, source }
+    let location =
+        crate::domain::virtual_path::VirtualPath::from_string(&item.path.to_string_lossy());
+    ExportTarget {
+        item,
+        location,
+        source,
+    }
 }
 
 /// 「パス」列の作り方。印（`@`）を付けて、**項目の `path` からこの関数で作った**ことが
 /// 出力で見分けられるようにする（親の表示パスへ名前を継ぐ実装ではこの形にならない）。
 fn marked_display_path() -> crate::application::list_export::DisplayPathFn {
-    Arc::new(|item: &FileItem| format!("@{}", item.path.to_string_lossy()))
+    Arc::new(|_location, item: &FileItem| format!("@{}", item.path.to_string_lossy()))
 }
 
 /// ジョブを単体で（ワーカースレッドを介さず）実行する。
@@ -171,6 +177,60 @@ fn child_path_comes_from_the_child_item_not_the_parent_display_path() {
     );
 }
 
+/// **接続型 FS の配下の行は、親の所在から組んだ所在で出る**（#2434）。
+///
+/// SFTP の列挙が返す子の `path` は `/home/alice/dir/a.txt` という境界パスで、項目だけから所在を
+/// 読むと `Physical` に化けてスキーム・ホスト・ポートが落ちる。孫（再帰の 2 段目）も同じ。
+/// 基点が `PerItem`（ピン留め等）の行の正規 URL であっても、降りた子は境界パスなので同じ形になる。
+#[test]
+fn descendants_of_a_connection_fs_keep_scheme_and_host() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let dir_path = PathBuf::from("/home/alice/dir");
+    let boundary = |p: &str, ft: FileType| {
+        let name = p.rsplit('/').next().unwrap().to_string();
+        FileItem::new(name, PathBuf::from(p), ft, 1, None, 0)
+    };
+    fs.set_directory_listing(
+        dir_path.clone(),
+        vec![
+            boundary("/home/alice/dir/a.txt", FileType::File),
+            boundary("/home/alice/dir/sub", FileType::Directory),
+        ],
+    );
+    fs.set_directory_listing(
+        PathBuf::from("/home/alice/dir/sub"),
+        vec![boundary("/home/alice/dir/sub/b.txt", FileType::File)],
+    );
+    let location = crate::domain::virtual_path::VirtualPath::from_string(
+        "sftp://alice@host:22/home/alice/dir",
+    );
+    let top = boundary("/home/alice/dir", FileType::Directory);
+    let target = ExportTarget {
+        item: top,
+        location,
+        source: Some((fs.clone() as Arc<dyn FileSystem>, dir_path)),
+    };
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dest = dir.path().join("out.csv");
+    let outcome = Arc::new(Mutex::new(ExportOutcome::default()));
+    let mut job = export_job(vec![target], dest.clone(), &outcome, true);
+    job.display_path = Arc::new(|location, _item| location.to_canonical_url());
+    assert!(run(&job, &AtomicBool::new(false)).is_ok());
+
+    let text = std::fs::read_to_string(&dest).unwrap();
+    let rows: Vec<&str> = text.lines().skip(1).collect();
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    for row in &rows {
+        assert!(
+            row.contains("sftp://") && row.contains("host:22"),
+            "スキームとホスト・ポートが残るべき: {row}"
+        );
+    }
+    assert!(rows[1].ends_with("/home/alice/dir/a.txt"), "{rows:?}");
+    assert!(rows[3].ends_with("/home/alice/dir/sub/b.txt"), "{rows:?}");
+}
+
 /// 再帰オフでは配下は出ない（トップレベルの行だけ）。
 #[test]
 fn non_recursive_does_not_descend() {
@@ -293,7 +353,7 @@ fn cancellation_during_writing_stops_and_leaves_nothing_behind() {
     job.display_path = {
         let token = token.clone();
         let made = made.clone();
-        Arc::new(move |item: &FileItem| {
+        Arc::new(move |_location, item: &FileItem| {
             if made.fetch_add(1, Ordering::SeqCst) == 1 {
                 token.store(true, Ordering::SeqCst);
             }
@@ -325,6 +385,7 @@ fn output_file_matches_render_result() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let item = file_item("top.txt", 1, 0);
     let targets = vec![target_for(&fs, item.clone())];
+    let targets_location = targets[0].location.clone();
 
     let dir = tempfile::tempdir().expect("temp dir");
     let dest = dir.path().join("out.csv");
@@ -333,7 +394,10 @@ fn output_file_matches_render_result() {
     assert!(run(&job, &AtomicBool::new(false)).is_ok());
 
     let expected = render(
-        &[ExportRow::from_item(&item, (job.display_path)(&item))],
+        &[ExportRow::from_item(
+            &item,
+            (job.display_path)(&targets_location, &item),
+        )],
         &job.options,
     );
     let actual = std::fs::read(&dest).unwrap();
