@@ -72,6 +72,8 @@ pub struct DriveBar {
 
 **右クリック（`Shift+F10` / アプリケーションキー）は、バーが表示している選択中のドライブが取り外し可能なときだけ**「ドライブの安全な取り外し」1 項目のポップアップを出します（#1495）。取り外し可否は背景スレッドが調べたキャッシュ（`removable_drives::is_ejectable_drive`）の読みだけで、UI スレッドで I/O はしません。キーボード由来（`lparam` が `(-1, -1)`）はドロップダウンと同じ島の下端左へ出します。選ばれたら `GetAncestor(GA_ROOT)` のトップレベル窓へ `AppMessage::EjectDriveRequested { drive }` を投函し、`EjectController::start` に合流します（バーは `WindowState` を持たないため。`WM_COMMAND` は id しか運べず、アクティブペインの現在ドライブが対象になってしまうので使いません）。取り外せない・未選択のときは何も出さず `WM_CONTEXTMENU` を握りつぶします（従来も親へ転送されて何も出なかったので挙動は変わりません）。
 
+**選択中のドライブが `subst` で張られたもの（#1414）なら、代わりに「マウント解除」を出します。** 判定は `dos_device::subst_target`（`QueryDosDeviceW` は I/O をしない）。実体側のドライブが取り外し可能でも subst の行では取り外しを出しません（ツリーと同じ）。選ばれたら `AppMessage::UnmountDriveRequested { letter }` を投函し、`DriveMountController::unmount` に合流します。出す項目は純関数 `context_actions` が決めます。
+
 ---
 
 ## 6. 空き容量の表示（#881）
@@ -135,7 +137,7 @@ hover の出入りは短いフェードで繋ぎます（#682。入場 167ms / �
 | `WM_MOUSEMOVE` / `WM_MOUSELEAVE` | hover 追跡。hover 開始で空き容量ツールチップを張り替える（#881） |
 | `WM_TIMER`（ID 1） | hover フェードのコマ送り（#682）。進行中だけ張る |
 | `WM_LBUTTONDOWN` | ドロップダウンを開く |
-| `WM_CONTEXTMENU` | 選択中のドライブが取り外し可能なときだけ「ドライブの安全な取り外し」メニューを出す（#1495） |
+| `WM_CONTEXTMENU` | 選択中のドライブが `subst` なら「マウント解除」（#1414）、そうでなく取り外し可能なら「ドライブの安全な取り外し」（#1495）のメニューを出す。どちらでもなければ何も出さない |
 | `WM_KEYDOWN` / `WM_GETDLGCODE` | 下矢印 / F4 / Space / Enter でドロップダウンを開く |
 | `WM_SETFOCUS` / `WM_KILLFOCUS` | フォーカス枠の表示 |
 
