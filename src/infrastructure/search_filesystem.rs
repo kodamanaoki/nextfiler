@@ -28,7 +28,7 @@
 //! **基底 FS はローカルとは限らない（#652）。** 走査は `base_fs: Arc<dyn FileSystem>` に対する
 //! `list_directory` の再帰でしかないため、クラウド FS を渡せばクラウドフォルダー配下の検索に
 //! そのままなる。どの基底をどの FS で走査するかはバックエンド
-//! （[`RecursiveWalkSearchBackend`] / [`CloudSearchBackend`]）が決める。
+//! （[`RecursiveWalkSearchBackend`] / [`CloudSearchBackend`] / [`ConnectionSearchBackend`]）が決める。
 
 use crate::application::navigator::child_location_of;
 use crate::domain::error::{AppError, ErrorDetail};
