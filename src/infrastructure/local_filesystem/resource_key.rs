@@ -24,6 +24,7 @@
 //! UNC へ正規化してから解くことで、同じ共有への操作が同じキーへ収束する。
 
 use crate::domain::file_system::ResourceKey;
+use crate::infrastructure::dos_device;
 use crate::infrastructure::local_filesystem::acl;
 use crate::infrastructure::network_path::is_network_path;
 use std::path::{Path, PathBuf};
@@ -31,7 +32,6 @@ use windows::Win32::Foundation::{ERROR_MORE_DATA, NO_ERROR};
 use windows::Win32::NetworkManagement::WNet::{
     UNIVERSAL_NAME_INFO_LEVEL, UNIVERSAL_NAME_INFOW, WNetGetConnectionW, WNetGetUniversalNameW,
 };
-use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows::core::{PCWSTR, PWSTR};
 
 /// `path` から並列実行キーを解く。解決に失敗したら [`ResourceKey::All`]。
@@ -74,7 +74,8 @@ fn resolve(path: &Path, hops: usize) -> ResourceKey {
 
 /// `path` のドライブレターが `subst` なら、実体のパスへ読み替えたものを返す。
 ///
-/// `QueryDosDeviceW("X:")` は `subst` なら `\??\C:\tmp\dir` の形を返す。実ボリューム
+/// `QueryDosDeviceW("X:")` は `subst` なら `\??\C:\tmp\dir` の形を返す（解釈は
+/// [`dos_device::subst_target`] に集約）。実ボリューム
 /// （`\Device\HarddiskVolumeN`）や割り当て済みネットワークドライブ（`\Device\LanmanRedirector\…`）
 /// の形はここでは扱わない——前者は `GetVolumePathNameW` が成功するのでここへ来ず、後者は
 /// ネットワーク判定が先に拾う。
@@ -83,17 +84,9 @@ fn subst_target(path: &Path) -> Option<PathBuf> {
     if !is_drive_letter(&text) {
         return None;
     }
-    let device: Vec<u16> = text[..2].encode_utf16().chain(std::iter::once(0)).collect();
-    let mut buf = vec![0u16; 1024];
-    // SAFETY: `device` は NUL 終端の `"X:"`。`buf` は書き込み先の可変バッファ。
-    let len = unsafe { QueryDosDeviceW(PCWSTR(device.as_ptr()), Some(&mut buf)) } as usize;
-    if len == 0 {
-        return None;
-    }
-    // 返るのは NUL 区切りの列（最後は空文字列で終わる）。先頭の 1 つが現在の対応。
-    let first_end = buf.iter().position(|&c| c == 0).unwrap_or(0);
-    let target = String::from_utf16_lossy(&buf[..first_end]);
-    let real = target.strip_prefix(r"\??\")?;
+    let real = dos_device::subst_target(text.chars().next()?)?;
+    // 実体がドライブ文字のものだけ扱う（従来どおり。UNC 実体は返さない）。
+    let real = real.to_str()?;
     if !is_drive_letter(real) {
         return None;
     }
