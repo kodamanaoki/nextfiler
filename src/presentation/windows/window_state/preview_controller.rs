@@ -400,8 +400,8 @@ impl PreviewController {
                     .outermost_physical_path()
                     .is_some_and(|archive| exclusion.excludes_place(archive)))
             || (base.is_connection() && {
-                let url = crate::application::navigator::row_location_of(folder, path)
-                    .address_bar_path();
+                let url =
+                    crate::application::navigator::row_location_of(folder, path).address_bar_path();
                 exclusion.excludes_place(std::path::Path::new(&url))
             })
     }
@@ -2390,10 +2390,9 @@ mod tests {
     /// `search://` なので、基点を見ないと接続先が分からない。
     #[test]
     fn a_search_row_on_an_excluded_connection_host_is_held_back() {
-        let exclusion =
-            crate::application::preview_exclusion::PreviewExclusion::from_patterns(&[
-                "sftp://*@nas.local*",
-            ]);
+        let exclusion = crate::application::preview_exclusion::PreviewExclusion::from_patterns(&[
+            "sftp://*@nas.local*",
+        ]);
         let search = |base: &str| VirtualPath::Search {
             base: Box::new(VirtualPath::from_string(base)),
             query: Box::new(crate::domain::virtual_path::SearchQuery::new("a")),
