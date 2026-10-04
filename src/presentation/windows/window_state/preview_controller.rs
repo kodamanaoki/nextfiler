@@ -126,15 +126,16 @@ impl PreviewController {
         if pane_index >= state.ui.pane_manager.panes.len() {
             return;
         }
-        state.ui.layout_state.preview_advanced_to = state.ui.pane_manager.panes[pane_index]
-            .active_tab()
+        let tab = state.ui.pane_manager.panes[pane_index].active_tab();
+        let view_id = tab.view_id;
+        state.ui.layout_state.preview_advanced_to = tab
             .list_view
             .as_ref()
             .and_then(|lv| {
                 lv.get_focused_item_index()
                     .and_then(|index| lv.item_at(index as usize))
             })
-            .map(|it| it.path);
+            .map(|it| (view_id, it.path));
         Self::update_for_selection(state, pane_index);
     }
 
@@ -202,12 +203,17 @@ impl PreviewController {
         }
         // 送りの着地行にカーソルが居るあいだは、マークが残っていてもダイジェストにしない
         // （[`follow_cursor`](Self::follow_cursor)）。カーソルが離れたら印を落とす。
+        // 印はウィンドウ共通なので、送り元のビューも照合する。パスだけだと、同じフォルダーを
+        // 開いた逆ペイン・別タブへフォーカスを移したとき、送っていない側でダイジェストが消える。
+        let view_id = state.ui.pane_manager.panes[pane_index].active_tab().view_id;
         let on_advanced_row = state
             .ui
             .layout_state
             .preview_advanced_to
             .as_ref()
-            .is_some_and(|path| focused.as_ref().is_some_and(|it| &it.path == path));
+            .is_some_and(|(advanced_view, path)| {
+                *advanced_view == view_id && focused.as_ref().is_some_and(|it| &it.path == path)
+            });
         if on_advanced_row {
             summary = SelectionSummary::default();
         } else {

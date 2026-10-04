@@ -467,7 +467,7 @@ mod tests {
     use crate::domain::file_system::{FileItem, FileType};
     use crate::presentation::windows::window_state::DirectoryListingController;
     use crate::presentation::windows::window_state::pane_test_support::{
-        attach_mock_list_view, create_test_state, mk_item,
+        attach_mock_list_view, create_test_state, mk_item, push_second_pane,
     };
 
     fn parent_dir_item() -> FileItem {
@@ -734,6 +734,55 @@ mod tests {
             matches!(shown(&state), PreviewShown::Multi { count: 2, .. }),
             "カーソルが着地行を離れたらダイジェストへ戻ること: {:?}",
             shown(&state)
+        );
+    }
+
+    /// 送りの着地の例外は**送り元のビュー**だけに効くこと（#2430 PR レビュー）。左右で同じ
+    /// フォルダーを開き、右で 2 件マークしてカーソルを `b.txt` に置いた状態で、左の送りを
+    /// `b.txt` に着地させてから右を見ると、右は送っていないのでダイジェストのままであること。
+    /// 印をパスだけで照合すると、右でもダイジェストが消えて単一プレビューになる。
+    #[test]
+    fn the_advance_exception_does_not_leak_into_another_pane_on_the_same_folder() {
+        use crate::presentation::windows::window_state::layout_state::PreviewShown;
+        let items = || vec![mk_item("a.txt"), mk_item("b.txt"), mk_item("c.txt")];
+        let mut state = state_with_items(items(), "a.txt");
+        push_second_pane(&mut state);
+        state.ui.pane_manager.panes[1].active_tab_mut().list_view =
+            Some(Box::new(crate::tests::mocks::MockListView::new()));
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            1,
+            items(),
+            Some("b.txt"),
+            true,
+        )
+        .expect("apply_items_to_pane should succeed");
+        {
+            let right = state.ui.pane_manager.panes[1]
+                .active_tab()
+                .list_view
+                .as_ref()
+                .expect("一覧がある");
+            right.toggle_selection(0);
+            right.toggle_selection(2);
+            right.set_selected_item(1);
+        }
+
+        // 左（ペイン 0）で送り、b.txt へ着地させる。
+        PreviewAdvanceController::advance(&mut state, AdvanceDirection::Next);
+        assert_eq!(focused_index(&state), Some(1), "前提: 左の着地は b.txt");
+
+        // 右（ペイン 1, カーソルも b.txt）へフォーカスを移したときの追随。
+        PreviewController::update_for_selection(&mut state, 1);
+        let shown = state
+            .ui
+            .layout_state
+            .preview_shown
+            .clone()
+            .expect("プレビュー表示中なら対象が決まっているはず");
+        assert!(
+            matches!(shown, PreviewShown::Multi { count: 2, .. }),
+            "送っていない右ペインはマーク基準のダイジェストのままであること: {shown:?}"
         );
     }
 

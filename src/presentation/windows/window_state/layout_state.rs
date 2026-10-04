@@ -62,7 +62,14 @@ pub struct LayoutState {
     /// `ILVN_COMMAND_TARGET_CHANGED`（次の `WM_PAINT` の出口で飛ぶ）でも消えないよう、
     /// 1 回限りの引数ではなく状態として持つ。カーソルが別の行へ動いたら
     /// `PreviewController::update_for_selection` が落とす。
-    pub preview_advanced_to: Option<std::path::PathBuf>,
+    ///
+    /// **送り元のビュー（タブの `view_id`）も一緒に持つ。** 印はウィンドウ共通なので、パスだけだと
+    /// 同じフォルダーを開いた逆ペイン・別タブへフォーカスを移したとき、送っていない側の
+    /// ダイジェストまで消える。
+    pub preview_advanced_to: Option<(
+        crate::application::roles_updater::ViewId,
+        std::path::PathBuf,
+    )>,
     /// いま映しているファイルの生成要求（#2002）。「本文をすべて読み込む」で**同じ要求を
     /// 全文の上限で投げ直す**ために持つ。
     ///
