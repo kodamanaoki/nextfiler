@@ -11,8 +11,7 @@
 //! 入口を足すたびに再発する（#1274）。
 
 use crate::domain::config::AppConfig;
-use crate::domain::wildcard::wildcard_to_regex;
-use regex::Regex;
+use crate::domain::path_patterns::PathPatterns;
 use std::path::Path;
 use std::time::Duration;
 
@@ -33,20 +32,6 @@ pub const MIN_DEBOUNCE_MS: u32 = 10;
 /// 止めたい利用者には一時停止トグルか除外リストを使ってもらう。
 pub const MAX_DEBOUNCE_MS: u32 = 10_000;
 
-/// 除外の照合に使う正規形（パターン側・パス側の両方に掛ける）。
-///
-/// - 前後の空白を落とし、小文字化する（Windows のパスは大文字小文字を区別しない）。
-/// - **末尾の区切りを落とす。** `Path::parent()` で祖先を遡ると、ルートだけは区切り付きで
-///   返る（`\\server\share\deep` の親は `\\server\share\`、`C:\work` の親は `C:\`）。
-///   落とさないと、利用者が自然に書く `\\server\share` がその共有の配下に当たらない
-///   ——**サーバーを丸ごと外したつもりで外れていない**、という最も痛い外し方をする。
-fn normalize_for_match(text: &str) -> String {
-    text.trim()
-        .trim_end_matches(['\\', '/'])
-        .trim()
-        .to_lowercase()
-}
-
 /// 監視を張るかどうかとデバウンス窓を決める解決器（#1375）。
 ///
 /// [`AppConfig`] から [`Self::from_config`] で作り、設定変更のたびに作り直す。
@@ -55,13 +40,9 @@ pub struct WatchTuning {
     debounce: Duration,
     /// 自動更新を止める項目数の閾値。`None` は無制限（既定）。
     max_items: Option<usize>,
-    /// 除外パターンの正規化済み原文（trim + 小文字化、空要素を除いたもの）。
-    ///
-    /// [`excludes`](Self::excludes) と 1 対 1 で、[`PartialEq`] はこちらで比べる。[`Regex`] は
-    /// 等価比較を持たないため、コンパイル結果ではなく**入力**を同一性の根拠にする。
-    patterns: Vec<String>,
-    /// `patterns` を全体一致の正規表現へコンパイルしたもの。照合相手のパスも小文字化して使う。
-    excludes: Vec<Regex>,
+    /// 除外パターン。照合規則（正規化・祖先への遡り）は [`PathPatterns`] が持つ
+    /// （プレビューの除外 #1471 と共用）。
+    excludes: PathPatterns,
 }
 
 impl Default for WatchTuning {
@@ -70,8 +51,7 @@ impl Default for WatchTuning {
         Self {
             debounce: Duration::from_millis(DEFAULT_DEBOUNCE_MS as u64),
             max_items: None,
-            patterns: Vec::new(),
-            excludes: Vec::new(),
+            excludes: PathPatterns::default(),
         }
     }
 }
@@ -85,7 +65,7 @@ impl PartialEq for WatchTuning {
     fn eq(&self, other: &Self) -> bool {
         self.debounce == other.debounce
             && self.max_items == other.max_items
-            && self.patterns == other.patterns
+            && self.excludes == other.excludes
     }
 }
 
@@ -105,25 +85,10 @@ impl WatchTuning {
         // `0` は「閾値なし」の表明。`Option` と `0` の 2 通りで同じ意味を書けるのは、TOML から
         // 消さずに無効化したい利用者が `max_items = 0` と書くのが自然なため。
         let max_items = watch.max_items.filter(|n| *n > 0);
-        let patterns: Vec<String> = watch
-            .excludes
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(|p| normalize_for_match(p))
-            .filter(|p| !p.is_empty())
-            .collect();
-        // `wildcard_to_regex` は不正な文字集合をリテラルへ倒すので `Regex::new` は事実上
-        // 失敗しないが、万一失敗したパターンは「除外しない」側へ落とす（監視が止まるより
-        // 余計に張るほうが安全側）。
-        let excludes = patterns
-            .iter()
-            .filter_map(|p| Regex::new(&wildcard_to_regex(p).0).ok())
-            .collect();
+        let excludes = PathPatterns::new(watch.excludes.as_deref().unwrap_or_default());
         Self {
             debounce,
             max_items,
-            patterns,
             excludes,
         }
     }
@@ -140,36 +105,10 @@ impl WatchTuning {
     /// 張られない。配下だけを外したい（自身は監視する）という書き分けはできないが、
     /// 「不安定な場所を丸ごと触らない」という用途にその区別は要らない。
     ///
-    /// UNC はサーバー名だけでは遡り切れない（`\\server\share` が根）ため、サーバー単位で
-    /// 外すときは `\\server\*` と書く（このパターンはパス自身に直接一致する）。
-    ///
-    /// 照合は小文字化した文字列同士で行う（Windows のパスは大文字小文字を区別しない）。
-    /// 対を成さないサロゲートを含む名前は `to_string_lossy` で置換文字になるが、ここが決めるのは
-    /// 「監視を張るか」だけで同一性の判定ではないため、#1563 の照合キーとは扱いが違う。
+    /// 照合規則（UNC のサーバー単位の書き方・大文字小文字・ルートの区切り）は
+    /// [`PathPatterns::matches_at_or_under`] を参照。
     pub fn is_excluded(&self, path: &Path) -> bool {
-        if self.excludes.is_empty() {
-            return false;
-        }
-        let mut current = Some(path);
-        while let Some(p) = current {
-            // 区切り付きと区切り無しの**両方**で照合する。ルートの表し方が経路で変わるため、
-            // どちらか一方だけでは自然な書き方が外れる:
-            //
-            // - 区切り無しだけ … `Z:\*`（ドライブ丸ごと）がドライブルート自身に当たらない。
-            // - 区切り付きだけ … `\\server\share` が配下に当たらない（`Path::parent()` は
-            //   ルートを `\\server\share\` と区切り付きで返す）。
-            let raw = p.to_string_lossy().trim().to_lowercase();
-            let trimmed = normalize_for_match(&raw);
-            if self
-                .excludes
-                .iter()
-                .any(|re| re.is_match(&raw) || re.is_match(&trimmed))
-            {
-                return true;
-            }
-            current = p.parent();
-        }
-        false
+        self.excludes.matches_at_or_under(path)
     }
 
     /// `path` に監視を張ってよいか。

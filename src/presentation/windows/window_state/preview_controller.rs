@@ -347,10 +347,109 @@ impl PreviewController {
             text_limit: TEXT_PREVIEW_LIMIT_BYTES,
         };
 
+        // 除外パターン（#1471）に当たるなら投げずに預ける。詳細は上で出してある（一覧が持つ
+        // 値だけで組むので I/O は無い）。**旧要求の無効化は投げる場合と同じく要る**——直前の
+        // ファイルのジョブが後から届いて、案内文を古い本文で上書きするのを防ぐ。
+        let folder = state.ui.pane_manager.panes[pane_index].get_current_path();
+        if Self::holds_back(
+            &state.ui.layout_state.preview_exclusion,
+            folder,
+            &item.path,
+            &item.name,
+        ) {
+            Self::invalidate(state);
+            state.ui.layout_state.preview_deferred = Some(request);
+            Self::show_message(state, crate::fl!("preview-excluded"));
+            return;
+        }
+
         // 文字コードの手動指定（#1361）は表示対象が変わった時点で解除する——指定は「いま
         // 化けているこのファイルを読み直す」ための救済であって、以後のすべてのファイルへ
         // 効かせる設定ではない。だから初回投入は引き継ぎ無し（`None`）で投げる。
         Self::submit_preview(state, request, None);
+    }
+
+    /// `folder` に並ぶファイル（`path` / `name`）の自動読み込みを `exclusion` が止めるか（#1471）。
+    ///
+    /// **書庫の中は書庫ファイルの場所でも照合する。** 書庫のエントリの `path` は書庫内の相対
+    /// パス（`inner/a.png`）なので、それだけだと `L:\*` のような場所のパターンに当たらない——
+    /// 中のファイルを選ぶと、ドライブごと外したはずの NAS 上の書庫を開いて展開しに行く。
+    /// ネストした書庫も最外の実体ファイルで照合する。
+    fn holds_back(
+        exclusion: &crate::application::preview_exclusion::PreviewExclusion,
+        folder: &VirtualPath,
+        path: &std::path::Path,
+        name: &str,
+    ) -> bool {
+        exclusion.excludes_file(path, name)
+            || (folder.is_in_archive()
+                && folder
+                    .outermost_physical_path()
+                    .is_some_and(|archive| exclusion.excludes_place(archive)))
+    }
+
+    /// 除外パターン（#1471）で止めたファイルを読み込む（`IDM_PREVIEW_LOAD_EXCLUDED`）。
+    ///
+    /// 預けておいた要求をそのまま投げる。止めていない（除外に当たっていない・ペインが閉じて
+    /// いる）ときはトーストで返す——`Command::enabled` で塞がないのは #2002 と同じ理由で、
+    /// `CommandContext` にプレビューの内部状態を持ち込まないため。
+    pub fn load_excluded(state: &mut WindowState) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let deferred = Self::is_active(state)
+            .then(|| state.ui.layout_state.preview_deferred.take())
+            .flatten();
+        let Some(request) = deferred else {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-preview-load-excluded-unavailable"
+                )));
+            }
+            return;
+        };
+        Self::submit_preview(state, request, None);
+    }
+
+    /// 設定変更（`on_settings_changed`）で除外パターン（#1471）を取り込む。
+    ///
+    /// いま映しているファイルの判定が変わったときだけ出し直す。同一性（[`PreviewShown`]）は
+    /// 除外の有無を含まないので、落とさないと「同じ対象」として弾かれ、選び直すまで古い
+    /// 判定のまま（読み込まない / 読み込んだまま）残る。
+    ///
+    /// **判定が変わらないなら出し直さない。** 無関係なパターン（`*.iso`）を足しただけで、
+    /// 文字コードの手動指定（#1361）・全文読み込み（#2002）・「このファイルを読み込む」で
+    /// 開いた本文が消えるのは、利用者から見て設定と関係の無い取り消しになる。比べるのは
+    /// 旧除外と新除外の**判定どうし**で、預けているかどうかではない（手で読み込んだファイルは
+    /// 預けていないが、旧除外でも当たっている）。
+    pub fn apply_config(state: &mut WindowState, config: &crate::domain::config::AppConfig) {
+        let next = crate::application::preview_exclusion::PreviewExclusion::from_config(config);
+        if next == state.ui.layout_state.preview_exclusion {
+            return;
+        }
+        // 判定材料は**映している対象の同一性**から取る。要求（`preview_request`）は画像・PDF
+        // などテキスト以外の結果が届いた時点で `forget_text_source` が消すので、それを見ると
+        // 表示を終えたファイルが「ファイルを映していない」扱いになり、無関係な変更で消える。
+        let layout = &state.ui.layout_state;
+        let shown_file = match layout.preview_shown.as_ref() {
+            Some(PreviewShown::File { path, name, .. }) => Some((path.clone(), name.clone())),
+            _ => None,
+        };
+        let changed = match shown_file {
+            Some((path, name)) => {
+                let pane_index = state.ui.pane_manager.active_pane_index();
+                let folder = state.ui.pane_manager.panes[pane_index].get_current_path();
+                Self::holds_back(&layout.preview_exclusion, folder, &path, &name)
+                    != Self::holds_back(&next, folder, &path, &name)
+            }
+            // ファイルを映していない（フォルダー情報・複数選択）。出し直しはジョブを投げないので
+            // 判定を比べずに描き直す（フォルダーのアイコンを引くかどうかが変わりうる）。
+            None => true,
+        };
+        state.ui.layout_state.preview_exclusion = next;
+        if changed {
+            state.ui.layout_state.preview_shown = None;
+            Self::update_for_selection(state, state.ui.pane_manager.active_pane_index());
+        }
     }
 
     /// プレビュー生成ジョブを投入する（#795 の投入経路の共通部）。
@@ -449,7 +548,7 @@ impl PreviewController {
         let pane = &state.ui.pane_manager.panes[pane_index];
         let (title, icon_path, lines) = if let Some(dir) = folder {
             // フォーカス中のサブフォルダー: 名前＋種類＋更新日時。
-            let icon_path = (!Self::path_is_virtual(&dir.path)).then(|| dir.path.clone());
+            let icon_path = Self::folder_icon_path(state, &dir.path);
             let mut lines = vec![crate::fl!("file-type-dir")];
             if let Some(m) = dir.last_modified {
                 let dt: chrono::DateTime<chrono::Local> = m.into();
@@ -466,7 +565,7 @@ impl PreviewController {
             );
             let item_count = Self::current_folder_item_count(pane);
             let current_pb = std::path::PathBuf::from(current.to_string_lossy().to_string());
-            let icon_path = (!Self::path_is_virtual(&current_pb)).then_some(current_pb);
+            let icon_path = Self::folder_icon_path(state, &current_pb);
             let lines = vec![
                 crate::fl!("file-type-dir"),
                 crate::fl!("preview-folder-items", count = item_count.to_string()),
@@ -481,6 +580,15 @@ impl PreviewController {
                 lines,
             });
         }
+    }
+
+    /// フォルダー情報に描くシステムアイコンの取得元。仮想パスと、除外パターン（#1471）の
+    /// 場所に当たるフォルダーは `None`——アイコンは描画のたびに `SHGetFileInfoW` で引くので、
+    /// 低速な共有を外したつもりでもここで UI スレッドが待たされる。
+    fn folder_icon_path(state: &WindowState, path: &std::path::Path) -> Option<std::path::PathBuf> {
+        let skip = Self::path_is_virtual(path)
+            || state.ui.layout_state.preview_exclusion.excludes_place(path);
+        (!skip).then(|| path.to_path_buf())
     }
 
     /// 選択ファイルの詳細情報行（種類/サイズ/更新日時/属性）を i18n 済みで組み立てる（#796）。
@@ -711,6 +819,8 @@ impl PreviewController {
         }
         if cmd == menu::IDM_PREVIEW_LOAD_FULL {
             Self::load_full_text(state);
+        } else if cmd == menu::IDM_PREVIEW_LOAD_EXCLUDED {
+            Self::load_excluded(state);
         } else if cmd == menu::IDM_PREVIEW_COPY_IMAGE {
             Self::copy_image(state, window);
         } else if cmd == menu::IDM_PREVIEW_COPY_TEXT {
@@ -1061,6 +1171,19 @@ impl PreviewController {
                                 theme.scale(16),
                             ))
                             .with_style(MenuPopupStyle::from_theme(theme));
+                        // 除外パターンで止めているなら「読み込む」を先頭に出す（#1471）。
+                        // 止めていないときは項目ごと出さない（無効項目を常設すると、PDF や
+                        // フォルダー情報のたびに意味の無い行が並ぶ）。
+                        let builder = if state.ui.layout_state.preview_deferred.is_some() {
+                            builder
+                                .add_item(
+                                    menu::IDM_PREVIEW_LOAD_EXCLUDED,
+                                    &crate::fl!("menu-preview-load-excluded"),
+                                )
+                                .add_separator()
+                        } else {
+                            builder
+                        };
                         let builder = Self::build_advance_items(builder, slideshow_running);
                         let opened_at = state.ui.layout_state.preview_generation;
                         return Some(
@@ -1204,6 +1327,9 @@ impl PreviewController {
         // 「本文をすべて読み込む」が前のファイルを読みに行く。**
         state.ui.layout_state.preview_request = None;
         state.ui.layout_state.preview_pending_encoding = None;
+        // 除外で預けた要求（#1471）も同じ。残すと、対象が変わった後の「読み込む」が前の
+        // ファイルを読みに行く。
+        state.ui.layout_state.preview_deferred = None;
     }
 
     /// プレビュー内容の生成が要るか。右ペインが可視のときだけ（#1531 で一本化）。
@@ -1995,6 +2121,227 @@ mod tests {
             request_limit(&state),
             Some(TEXT_PREVIEW_LIMIT_BYTES),
             "選択で投入する要求は既定の上限で読むこと"
+        );
+    }
+
+    // ─── 自動読み込みの除外（#1471）───────────────────────────────────────
+
+    fn exclude(state: &mut WindowState, patterns: &[&str]) {
+        state.ui.layout_state.preview_exclusion =
+            crate::application::preview_exclusion::PreviewExclusion::from_patterns(patterns);
+    }
+
+    fn deferred_name(state: &WindowState) -> Option<&str> {
+        state
+            .ui
+            .layout_state
+            .preview_deferred
+            .as_ref()
+            .map(|r| r.display_name.as_str())
+    }
+
+    /// 除外に当たるファイルを選んでも生成要求を投げず、預けるだけにする（#1471 の本体）。
+    ///
+    /// `preview_request` は `submit_preview` だけが入れるので、`None` のままであることが
+    /// 「読み込みを始めていない」の観測点になる。
+    #[test]
+    fn an_excluded_file_submits_no_preview_job() {
+        let mut state = state_with_preview_open();
+        exclude(&mut state, &["*.pdf"]);
+
+        navigate(&mut state, vec![mk_item("a.pdf")], "a.pdf");
+
+        assert!(
+            state.ui.layout_state.preview_request.is_none(),
+            "除外したファイルの要求を投げてはいけない"
+        );
+        assert_eq!(
+            deferred_name(&state),
+            Some("a.pdf"),
+            "読み込む操作のために預けておく"
+        );
+        assert!(
+            matches!(shown(&state), PreviewShown::File { name, .. } if name == "a.pdf"),
+            "対象の同一性は除外の有無によらずそのファイル: {:?}",
+            shown(&state)
+        );
+    }
+
+    /// 除外に当たらないファイルは従来どおり投げる。上のテストだけだと「常に投げない」
+    /// 実装でも緑になる。
+    #[test]
+    fn a_file_outside_the_exclusion_is_still_submitted() {
+        let mut state = state_with_preview_open();
+        exclude(&mut state, &["*.pdf"]);
+
+        navigate(&mut state, vec![mk_item("a.txt")], "a.txt");
+
+        assert!(state.ui.layout_state.preview_request.is_some());
+        assert_eq!(deferred_name(&state), None);
+    }
+
+    /// 「読み込む」は預けた要求をそのまま投げる。
+    #[test]
+    fn loading_an_excluded_file_submits_the_deferred_request() {
+        let mut state = state_with_preview_open();
+        exclude(&mut state, &["*.pdf"]);
+        navigate(&mut state, vec![mk_item("a.pdf")], "a.pdf");
+
+        PreviewController::load_excluded(&mut state);
+
+        let request = state.ui.layout_state.preview_request.as_ref();
+        assert_eq!(
+            request.map(|r| r.display_name.as_str()),
+            Some("a.pdf"),
+            "預けた要求が投げられること"
+        );
+        assert_eq!(
+            request.map(|r| r.text_limit),
+            Some(TEXT_PREVIEW_LIMIT_BYTES),
+            "読み込みは選択由来と同じ既定の上限で読む（全文ではない）"
+        );
+        assert_eq!(deferred_name(&state), None, "投げたら預かりは空になる");
+    }
+
+    /// 除外したファイルから別のファイルへ移ったら預かりを捨てる。残すと、後から押した
+    /// 「読み込む」が前のファイルを読みに行く。
+    #[test]
+    fn moving_off_an_excluded_file_forgets_the_deferred_request() {
+        let mut state = state_with_preview_open();
+        exclude(&mut state, &["*.pdf"]);
+        let items = || vec![mk_item("a.pdf"), dir_item("sub")];
+        navigate(&mut state, items(), "a.pdf");
+        assert_eq!(deferred_name(&state), Some("a.pdf"));
+
+        navigate(&mut state, items(), "sub");
+
+        assert_eq!(deferred_name(&state), None);
+    }
+
+    /// 設定変更で除外を外したら、選び直さなくても同じファイルを読み込む。同一性
+    /// （`preview_shown`）は除外の有無を含まないので、落とさないと「同じ対象」で弾かれる。
+    #[test]
+    fn removing_the_exclusion_loads_the_file_without_reselecting_it() {
+        let mut state = state_with_preview_open();
+        exclude(&mut state, &["*.pdf"]);
+        navigate(&mut state, vec![mk_item("a.pdf")], "a.pdf");
+        assert!(state.ui.layout_state.preview_request.is_none());
+
+        PreviewController::apply_config(&mut state, &crate::domain::config::AppConfig::default());
+
+        assert!(
+            state.ui.layout_state.preview_request.is_some(),
+            "除外を外したら読み込まれること"
+        );
+    }
+
+    /// 設定変更が除外を変えないなら出し直さない（世代が進まない）。テーマ変更などの
+    /// 無関係な OK のたびに「読み込み中」が挟まるのを防ぐ。
+    #[test]
+    fn an_unrelated_settings_change_does_not_regenerate_the_preview() {
+        let mut state = state_with_preview_open();
+        navigate(&mut state, vec![mk_item("a.txt")], "a.txt");
+        let generation = state.ui.layout_state.preview_generation;
+
+        PreviewController::apply_config(&mut state, &crate::domain::config::AppConfig::default());
+
+        assert_eq!(state.ui.layout_state.preview_generation, generation);
+    }
+
+    /// 除外した場所のフォルダーはアイコンを引かない（描画時の `SHGetFileInfoW` が低速な
+    /// 共有で UI スレッドを止める）。名前のパターンはフォルダーに効かない。
+    #[test]
+    fn a_folder_in_an_excluded_place_draws_no_icon() {
+        let mut state = state_with_preview_open();
+        exclude(&mut state, &[r"\\*", "*.pdf"]);
+
+        let unc = std::path::Path::new(r"\\nas\share\photos");
+        assert_eq!(PreviewController::folder_icon_path(&state, unc), None);
+        let local = std::path::Path::new(r"C:\old.pdf");
+        assert_eq!(
+            PreviewController::folder_icon_path(&state, local),
+            Some(local.to_path_buf())
+        );
+    }
+
+    /// 書庫の中のファイルは、書庫ファイルの場所でも照合する。エントリの `path` は書庫内の
+    /// 相対パスなので、それだけだと `L:\*` に当たらず、外したはずのドライブの書庫を展開しに行く。
+    #[test]
+    fn a_file_inside_an_archive_in_an_excluded_place_is_held_back() {
+        let exclusion =
+            crate::application::preview_exclusion::PreviewExclusion::from_patterns(&[r"L:\*"]);
+        let entry = std::path::Path::new("inner/a.png");
+        let on_nas = VirtualPath::from_archive(
+            std::path::PathBuf::from(r"L:\photos.zip"),
+            std::path::PathBuf::from("inner"),
+        );
+        assert!(PreviewController::holds_back(
+            &exclusion, &on_nas, entry, "a.png"
+        ));
+        // ネストした書庫も最外の実体で照合する。
+        let nested =
+            VirtualPath::enter_archive(&on_nas, std::path::PathBuf::from("inner/deep.zip"));
+        assert!(nested.is_in_archive());
+        assert!(PreviewController::holds_back(
+            &exclusion, &nested, entry, "a.png"
+        ));
+
+        let local = VirtualPath::from_archive(
+            std::path::PathBuf::from(r"C:\photos.zip"),
+            std::path::PathBuf::from("inner"),
+        );
+        assert!(!PreviewController::holds_back(
+            &exclusion, &local, entry, "a.png"
+        ));
+    }
+
+    /// 除外の変更が、いま映しているファイルの判定を変えないなら出し直さない。手で読み込んだ
+    /// ファイル（旧除外でも当たる）に無関係なパターンを足しても、案内文へ戻さない。
+    #[test]
+    fn an_unrelated_exclusion_change_keeps_a_manually_loaded_file() {
+        let mut state = state_with_preview_open();
+        exclude(&mut state, &["*.pdf"]);
+        navigate(&mut state, vec![mk_item("a.pdf")], "a.pdf");
+        PreviewController::load_excluded(&mut state);
+        // 画像・PDF などテキスト以外の結果が届いた後の状態（`handle_preview_ready` は
+        // 非テキストで `forget_text_source` を呼び、要求を忘れる）。要求を判定材料にすると
+        // ここで「ファイルを映していない」扱いになり出し直してしまう（PR#2432 レビュー P2）。
+        PreviewController::forget_text_source(&mut state);
+        assert!(state.ui.layout_state.preview_request.is_none());
+        let generation = state.ui.layout_state.preview_generation;
+
+        let config = crate::domain::config::AppConfig {
+            preview: Some(crate::domain::config::PreviewConfig {
+                excludes: Some(vec!["*.pdf".to_string(), "*.iso".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        PreviewController::apply_config(&mut state, &config);
+
+        assert_eq!(
+            state.ui.layout_state.preview_generation, generation,
+            "判定が変わらないので出し直さない"
+        );
+        assert_eq!(deferred_name(&state), None, "案内文（預かり）へ戻さない");
+    }
+
+    /// 預けた要求が無いとき・ペインを閉じているときの「読み込む」は何も投げない。
+    #[test]
+    fn loading_without_a_held_back_file_submits_nothing() {
+        let mut state = state_with_preview_open();
+        navigate(&mut state, vec![dir_item("sub")], "sub");
+        PreviewController::load_excluded(&mut state);
+        assert!(state.ui.layout_state.preview_request.is_none());
+
+        let mut state = state_with_preview_open();
+        exclude(&mut state, &["*.pdf"]);
+        navigate(&mut state, vec![mk_item("a.pdf")], "a.pdf");
+        state.ui.layout_state.preview_visible = false;
+        PreviewController::load_excluded(&mut state);
+        assert!(
+            state.ui.layout_state.preview_request.is_none(),
+            "閉じたペインへは投げない"
         );
     }
 

@@ -2998,6 +2998,12 @@ pub struct PreviewConfig {
     /// 設定がまるごと既定へ戻ってしまう。
     #[serde(default)]
     pub slideshow_interval_secs: Option<i64>,
+    /// 選んでも自動では読み込まないファイルのパターン（#1471）。区切りかドライブの `:` を
+    /// 含む要素は場所（`\\*` / `L:\*` / `C:\big`、そのフォルダー自身と配下）、含まない要素は
+    /// 名前（`*.pdf`）。解釈は [`PreviewExclusion`](crate::application::preview_exclusion::PreviewExclusion)。
+    /// `None`/未設定は何も除外しない（現行挙動）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excludes: Option<Vec<String>>,
 }
 
 /// 操作確認ポリシー（#1484）。`[confirmations]` セクション。
@@ -5512,6 +5518,22 @@ show_tree_view = true
             ..Default::default()
         };
         assert_eq!(roundtrip(config).preview_slideshow_interval_secs(), 12);
+    }
+
+    /// プレビューの除外パターン（#1471）は TOML 往復で順序ごと保たれる。UNC の `\\` が
+    /// エスケープの往復で崩れると、ネットワーク全体を外したつもりで外れない。
+    #[test]
+    fn preview_excludes_survive_a_roundtrip() {
+        let patterns = vec![r"\\*".to_string(), "*.pdf".to_string()];
+        let config = AppConfig {
+            preview: Some(PreviewConfig {
+                excludes: Some(patterns.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let back = roundtrip(config).preview.and_then(|c| c.excludes);
+        assert_eq!(back, Some(patterns));
     }
 
     /// `[columns]` は他のキーを 1 つも書いていない config からでも読める（#1289 の規約）。
