@@ -563,10 +563,18 @@ mod tests {
             let state = unsafe { state_mut(view.handle) }.expect("ビューの状態が無い");
             super::super::command_target_summary(state)
         };
-        with_selection(&view, |s| {
-            s.select_single(1);
-            s.set_checked(2, true);
-        });
+        // マーク 0 件なら、チェック集合へ書き込むだけの件数更新（ストリーミング列挙のバッチ追加・
+        // 差分適用が通る）では要約が変わらない＝通知を増やさない。
+        with_selection(&view, |s| s.select_single(1));
+        let before = summary_now();
+        with_selection(&view, |s| s.set_count(10));
+        assert_eq!(
+            summary_now(),
+            before,
+            "マーク 0 件の件数更新で要約が変わった"
+        );
+
+        with_selection(&view, |s| s.set_checked(2, true));
         let before = summary_now();
         with_selection(&view, |s| s.set_checked(5, true));
         assert_ne!(summary_now(), before, "マークの追加で要約が変わらない");

@@ -1182,7 +1182,12 @@ struct CommandTargetSummary {
     /// `has_checked` が真のまま・フォーカスも動かずにマークだけが増減するケース（マーク反転・
     /// パターンでマーク・全マークトグルの 2 回目など）でも要約を変えて通知を飛ばし、表示を
     /// 追随させる。真偽値の `has_checked` や件数では足りない（反転で件数が偶然一致する）。
-    check_epoch: u64,
+    ///
+    /// **マークが 1 件も無いときは `None` に固定する。** `set_count` / `remap` / `reset` は
+    /// マークの有無に関係なくチェック集合へ書き込んで版数を進めるので、そのまま載せると
+    /// ストリーミング列挙のバッチ追加・即時フィルターの打鍵・監視の差分適用のたびに通知が
+    /// 飛ぶ。マーク 0 件のとき「N 個選択」はカーソル行で決まり、そちらは `focus` が拾う。
+    check_epoch: Option<u64>,
 }
 
 /// 現在の選択状態からコマンド対象の要約を導出する。
@@ -1193,7 +1198,10 @@ fn command_target_summary(state: &ViewState) -> CommandTargetSummary {
         has_items: state.selection.count() > 0,
         focus: state.selection.current(),
         selected_count: state.selection.selected_count(),
-        check_epoch: state.selection.check_epoch(),
+        check_epoch: state
+            .selection
+            .has_any_checked()
+            .then(|| state.selection.check_epoch()),
     }
 }
 
