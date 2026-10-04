@@ -7123,7 +7123,7 @@ impl FileOperationController {
         is_move: bool,
     ) {
         let Some((active_index, sources, tag_keys)) =
-            Self::registered_transfer_sources(state, window)
+            Self::registered_transfer_sources(state, window, is_move)
         else {
             return;
         };
@@ -7147,7 +7147,7 @@ impl FileOperationController {
     /// モーダルループを回すので、ダイアログと同じく投函してから開く（#1942）。
     pub fn handle_transfer_to_cascade_menu(state: &mut WindowState, window: HWND, is_move: bool) {
         let Some((active_index, sources, tag_keys)) =
-            Self::registered_transfer_sources(state, window)
+            Self::registered_transfer_sources(state, window, is_move)
         else {
             return;
         };
@@ -7167,6 +7167,7 @@ impl FileOperationController {
     fn registered_transfer_sources(
         state: &mut WindowState,
         window: HWND,
+        is_move: bool,
     ) -> Option<(
         usize,
         Vec<crate::domain::file_system::TransferSource>,
@@ -7186,7 +7187,7 @@ impl FileOperationController {
                 &crate::fl!("error-synced-root-not-movable"),
             );
             LayoutController::restore_focus(state);
-            return;
+            return None;
         }
         if state.services.registered_folder_manager.get().is_empty() {
             use crate::presentation::components::toast_notification::ToastOptions;
@@ -10114,8 +10115,12 @@ mod tests {
     fn cascade_transfer_submits_to_the_chosen_folder() {
         let (mut state, _local, _dialogs, _rx) = state_with_one_marked_file();
         let (active_index, sources, tag_keys) =
-            FileOperationController::registered_transfer_sources(&mut state, HWND::default())
-                .expect("マークした 1 件と登録フォルダーがあるので対象が決まる");
+            FileOperationController::registered_transfer_sources(
+                &mut state,
+                HWND::default(),
+                false,
+            )
+            .expect("マークした 1 件と登録フォルダーがあるので対象が決まる");
 
         FileOperationController::finish_registered_transfer(
             &mut state,
@@ -10154,8 +10159,12 @@ mod tests {
 
         let (mut state, local, _dialogs, _rx) = state_with_one_marked_file();
         let (active_index, sources, tag_keys) =
-            FileOperationController::registered_transfer_sources(&mut state, HWND::default())
-                .expect("対象が決まる");
+            FileOperationController::registered_transfer_sources(
+                &mut state,
+                HWND::default(),
+                false,
+            )
+            .expect("対象が決まる");
         let search = VirtualPath::Search {
             base: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\x"))),
             query: Box::new(SearchQuery::new("a")),
@@ -15383,7 +15392,10 @@ mod tests {
                 .services
                 .registered_folder_manager
                 .add(r"D:\dest".to_string());
-            dialogs.push_registered_folder_result((Some(r"D:\dest".to_string()), false));
+            dialogs.push_registered_folder_result((
+                Some(crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderPick::Path(r"D:\dest".to_string())),
+                false,
+            ));
             with_modal_pump(&mut state, |s, w| {
                 FileOperationController::handle_transfer_to_registered_folder(s, w, is_move)
             });
