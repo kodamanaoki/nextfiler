@@ -3056,15 +3056,22 @@ impl FileOperationController {
         {
             return InlineRenameStart::Ignored;
         }
-        let initial = rows_named_by_path
-            .then(|| {
-                lv.item_at(index).and_then(|item| {
-                    item.path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                })
-            })
-            .flatten();
+        let initial = if rows_named_by_path {
+            // パス末尾の無い行（「PC」のドライブ `C:\`）は改名しない（`RenameRefusal::RootRow`）。
+            // 編集を始めると、ビューには「実名で編集する一覧」が伝わらず（`initial` が `None`）、
+            // そこからの `Tab` 続行が表示名で開く（PR#2425 レビュー P2）。保留経由
+            // （`try_begin_pending_inline_rename`）でもこの行は開かない。
+            let Some(name) = lv.item_at(index).and_then(|item| {
+                item.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            }) else {
+                return InlineRenameStart::Ignored;
+            };
+            Some(name)
+        } else {
+            None
+        };
         if lv.begin_inline_rename(index, initial.as_deref()) {
             InlineRenameStart::Started
         } else {
@@ -14453,6 +14460,24 @@ mod tests {
             );
             assert_eq!(*lv.inline_rename_initial.lock().unwrap(), expected);
         }
+
+        // パス末尾の無い行（ドライブ）は Shell 一覧では編集を始めない（PR#2425 レビュー P2）。
+        // 始めるとビューへ「実名で編集する一覧」が伝わらず、そこからの `Tab` 続行が表示名で開く。
+        let lv = MockListView::new();
+        lv.model_items.lock().unwrap().push(FileItem::new(
+            "ローカル ディスク (C:)".to_string(),
+            PathBuf::from("C:\\"),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        ));
+        *lv.item_count.lock().unwrap() = 1;
+        assert_eq!(
+            FileOperationController::start_inline_rename_at(&lv, 0, true),
+            InlineRenameStart::Ignored
+        );
+        assert_eq!(*lv.inline_rename_at.lock().unwrap(), None, "編集を始めない");
     }
 
     /// `Tab` 続行などの保留（`try_begin_pending_inline_rename`）も、Shell 一覧なら実名から
