@@ -16,6 +16,7 @@ use crate::domain::tag::TagId;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::tag_aggregate_filesystem::tag_display_name;
 use crate::presentation::utils::section_display_name;
+use std::path::Path;
 
 /// パンくずの 1 セグメント。
 #[derive(Debug, Clone, PartialEq)]
@@ -119,10 +120,15 @@ pub struct AddressBarView {
 /// - COMBOBOX の文字の決定順は従来どおり「セクションのローカライズ名 → Shell の表示名 →
 ///   `address_bar_path()`」。こちらは編集の初期値なので無害化しない。
 /// - タグ集約のセグメントは [`apply_tag_labels`] がタグ名へ載せ直す。
+/// - 実パスの既知フォルダー（`C:\Users\<u>\Downloads` 等）のセグメントは `known_folder_name`
+///   （`known_folder_names::localized_name`）が引けた名前を載せる（#2429）。タブ名（#2320）と同じ
+///   表なので、同じ場所がタブでは「ダウンロード」、パンくずでは `Downloads` と食い違わない。
+///   祖先も対象（`Downloads\sub` の「ダウンロード」）。COMBOBOX は編集できる実パスのまま。
 pub fn address_bar_view(
     current: &VirtualPath,
     tags: Option<&TagManager>,
     shell_name: impl Fn(&str) -> Option<String>,
+    known_folder_name: impl Fn(&Path) -> Option<String>,
 ) -> AddressBarView {
     let resolve = |parsing_name: &str| shell_name(parsing_name).filter(|n| !n.trim().is_empty());
     let leaf_shell_name = match current {
@@ -133,13 +139,13 @@ pub fn address_bar_view(
     let mut segments = build_segments(current);
     apply_tag_labels(&mut segments, tags);
     for segment in &mut segments {
-        let VirtualPath::Shell(parsing_name) = &segment.target else {
-            continue;
-        };
-        let name = if segment.target == *current {
-            leaf_shell_name.clone()
-        } else {
-            resolve(parsing_name)
+        let name = match &segment.target {
+            VirtualPath::Shell(_) if segment.target == *current => leaf_shell_name.clone(),
+            VirtualPath::Shell(parsing_name) => resolve(parsing_name),
+            VirtualPath::Physical(path) => {
+                known_folder_name(path).filter(|n| !n.trim().is_empty())
+            }
+            _ => None,
         };
         if let Some(name) = name {
             segment.label = display_safe(&name).into_owned();
@@ -203,7 +209,16 @@ pub struct FlyoutChildren {
 /// 一覧」に親へ戻る項目が混ざる（実機で確認）。
 ///
 /// `dirs` の並びは呼び出し元（列挙ジョブ）が決めた順をそのまま保つ。
-pub fn flyout_children(parent: &VirtualPath, dirs: &[FileItem], limit: usize) -> FlyoutChildren {
+///
+/// 実パスの既知フォルダーは `known_folder_name` の名前を出す（#2429。選んだ先のパンくずと同じ
+/// 名前）。ただし列挙が付けた名前が実フォルダー名と同じときだけ——違うならピン留めの別名など
+/// 利用者が付けた名前なので、そちらを残す。
+pub fn flyout_children(
+    parent: &VirtualPath,
+    dirs: &[FileItem],
+    limit: usize,
+    known_folder_name: impl Fn(&Path) -> Option<String>,
+) -> FlyoutChildren {
     let listed: Vec<&FileItem> = dirs
         .iter()
         .filter(|dir| dir.name != "." && dir.name != "..")
@@ -218,7 +233,17 @@ pub fn flyout_children(parent: &VirtualPath, dirs: &[FileItem], limit: usize) ->
                 .unwrap_or_else(|| VirtualPath::from_string(&raw));
             // 表示名は列挙が付けた名前を第一にする（ドライブの "C:\" や pinned の別名など、
             // パスからは復元できない名前がある）。空のときだけセグメント規則へ落とす。
-            let label = if dir.name.trim().is_empty() {
+            let known = match &target {
+                VirtualPath::Physical(path)
+                    if target.file_name().as_deref() == Some(dir.name.as_str()) =>
+                {
+                    known_folder_name(path).filter(|n| !n.trim().is_empty())
+                }
+                _ => None,
+            };
+            let label = if let Some(name) = known {
+                display_safe(&name).into_owned()
+            } else if dir.name.trim().is_empty() {
                 segment_label(&target)
             } else {
                 // 列挙が付けた名前はここが唯一の表示口なので、ここで無害化する（#1987）。
@@ -381,6 +406,15 @@ mod tests {
         )
     }
 
+    /// 既知フォルダーの表が空の環境（英語環境と同じ）でのフライアウト。
+    fn flyout_children_no_known(
+        parent: &VirtualPath,
+        dirs: &[FileItem],
+        limit: usize,
+    ) -> FlyoutChildren {
+        flyout_children(parent, dirs, limit, |_| None)
+    }
+
     /// #1987: 帯のラベルとフライアウトの項目名で双方向制御文字を開く。
     ///
     /// パンくずは 1 本の帯にセグメントが横並びになる面なので、1 つが反転すると隣の
@@ -393,7 +427,7 @@ mod tests {
 
         let parent = VirtualPath::from_string(r"C:\Users");
         let dirs = [dir("資料\u{202E}", "C:\\Users\\資料\u{202E}")];
-        let children = flyout_children(&parent, &dirs, FLYOUT_ITEM_LIMIT);
+        let children = flyout_children_no_known(&parent, &dirs, FLYOUT_ITEM_LIMIT);
         assert_eq!(children.entries[0].label, "資料<U+202E>");
         assert_eq!(children.entries[0].target, path, "移動先まで開いている");
     }
@@ -405,7 +439,7 @@ mod tests {
             dir("test", r"C:\Users\test"),
             dir("Public", r"C:\Users\Public"),
         ];
-        let children = flyout_children(&parent, &dirs, FLYOUT_ITEM_LIMIT);
+        let children = flyout_children_no_known(&parent, &dirs, FLYOUT_ITEM_LIMIT);
 
         assert_eq!(children.dropped, 0);
         // 並びは列挙が決めた順のまま（ジョブが名前順に整えている）。
@@ -429,7 +463,7 @@ mod tests {
         // 移動先セグメントの表示名が落ち、移動した先のパンくずが file_id を晒す。
         let parent = VirtualPath::from_string("gdrive://root");
         let dirs = [dir("作業フォルダー", "gdrive://abc123")];
-        let children = flyout_children(&parent, &dirs, FLYOUT_ITEM_LIMIT);
+        let children = flyout_children_no_known(&parent, &dirs, FLYOUT_ITEM_LIMIT);
 
         let entry = &children.entries[0];
         assert_eq!(entry.label, "作業フォルダー");
@@ -449,7 +483,7 @@ mod tests {
     fn flyout_children_of_box_keep_display_names() {
         let parent = VirtualPath::from_string("box://0");
         let dirs = [dir("案件", "box://999")];
-        let children = flyout_children(&parent, &dirs, FLYOUT_ITEM_LIMIT);
+        let children = flyout_children_no_known(&parent, &dirs, FLYOUT_ITEM_LIMIT);
 
         assert_eq!(children.entries[0].label, "案件");
         assert_eq!(
@@ -468,7 +502,7 @@ mod tests {
         let dirs: Vec<FileItem> = (0..10)
             .map(|i| dir(&format!("d{i}"), &format!(r"C:\many\d{i}")))
             .collect();
-        let children = flyout_children(&parent, &dirs, 4);
+        let children = flyout_children_no_known(&parent, &dirs, 4);
 
         assert_eq!(children.entries.len(), 4);
         assert_eq!(children.dropped, 6);
@@ -485,7 +519,7 @@ mod tests {
             dir(".", r"C:\Windows\System32"),
             dir("drivers", r"C:\Windows\System32\drivers"),
         ];
-        let children = flyout_children(&parent, &dirs, FLYOUT_ITEM_LIMIT);
+        let children = flyout_children_no_known(&parent, &dirs, FLYOUT_ITEM_LIMIT);
 
         assert_eq!(
             children
@@ -505,7 +539,7 @@ mod tests {
         let parent = VirtualPath::from_string(r"C:\many");
         let mut dirs = vec![dir("..", r"C:\")];
         dirs.extend((0..5).map(|i| dir(&format!("d{i}"), &format!(r"C:\many\d{i}"))));
-        let children = flyout_children(&parent, &dirs, 2);
+        let children = flyout_children_no_known(&parent, &dirs, 2);
 
         assert_eq!(
             children
@@ -521,7 +555,7 @@ mod tests {
     #[test]
     fn flyout_children_of_an_empty_folder_are_empty_not_a_placeholder() {
         // 「サブフォルダーがありません」は表示側の文言。ここは 0 件をそのまま返す。
-        let children = flyout_children(
+        let children = flyout_children_no_known(
             &VirtualPath::from_string(r"C:\leaf"),
             &[],
             FLYOUT_ITEM_LIMIT,
@@ -534,7 +568,7 @@ mod tests {
     fn a_nameless_child_falls_back_to_the_segment_label() {
         // 疑似 FS が名前を持たない項目を返しても、空ラベル（押せるのに見えない項目）は作らない。
         let parent = VirtualPath::from_string("drives://");
-        let children = flyout_children(&parent, &[dir("  ", r"C:\")], FLYOUT_ITEM_LIMIT);
+        let children = flyout_children_no_known(&parent, &[dir("  ", r"C:\")], FLYOUT_ITEM_LIMIT);
         assert_eq!(children.entries[0].label, r"C:\");
     }
 
@@ -655,6 +689,7 @@ mod tests {
             &path,
             None,
             shell_names(&[("shell:Desktop", "デスクトップ")]),
+            no_known_folder_lookup,
         );
         assert_eq!(view.segments.len(), 1, "{:?}", view.segments);
         assert_eq!(view.segments[0].label, "デスクトップ");
@@ -679,6 +714,7 @@ mod tests {
                 (CP, "コントロール パネル"),
                 (ALL, "すべてのコントロール パネル項目"),
             ]),
+            no_known_folder_lookup,
         );
 
         let labels: Vec<&str> = view.segments.iter().map(|s| s.label.as_str()).collect();
@@ -696,7 +732,7 @@ mod tests {
     fn unresolvable_shell_segment_falls_back_to_raw_label() {
         let path = VirtualPath::from_string("shell:Desktop");
         for names in [&[][..], &[("shell:Desktop", "  ")][..]] {
-            let view = address_bar_view(&path, None, shell_names(names));
+            let view = address_bar_view(&path, None, shell_names(names), no_known_folder_lookup);
             assert_eq!(view.segments[0].label, "shell:Desktop");
             assert_eq!(view.text, path.address_bar_path());
         }
@@ -707,17 +743,27 @@ mod tests {
     #[test]
     fn resolved_shell_name_is_display_safe() {
         let path = VirtualPath::from_string("shell:Desktop");
-        let view = address_bar_view(&path, None, shell_names(&[("shell:Desktop", "机\u{202E}")]));
+        let view = address_bar_view(
+            &path,
+            None,
+            shell_names(&[("shell:Desktop", "机\u{202E}")]),
+            no_known_folder_lookup,
+        );
         assert_eq!(view.segments[0].label, "机<U+202E>");
         assert_eq!(view.text, "机\u{202E}");
     }
 
-    /// Shell 以外は `shell_name` を引かず、従来の [`build_segments`] + [`apply_tag_labels`] と
-    /// 同じ結果になる（非回帰）。
+    /// Shell 以外は `shell_name` を引かず、既知フォルダーでなければ従来の [`build_segments`] +
+    /// [`apply_tag_labels`] と同じ結果になる（非回帰）。
     #[test]
     fn non_shell_locations_are_unchanged() {
         let local = VirtualPath::from_string(r"C:\Users\test");
-        let view = address_bar_view(&local, None, |_| panic!("Shell 以外で表示名を引いた"));
+        let view = address_bar_view(
+            &local,
+            None,
+            |_| panic!("Shell 以外で表示名を引いた"),
+            |_| None,
+        );
         assert_eq!(view.segments, build_segments(&local));
         assert_eq!(view.text, local.address_bar_path());
 
@@ -726,7 +772,98 @@ mod tests {
         };
         let mut expected = build_segments(&tag);
         apply_tag_labels(&mut expected, None);
-        let view = address_bar_view(&tag, None, |_| None);
+        let view = address_bar_view(&tag, None, |_| None, |_| None);
         assert_eq!(view.segments, expected);
+    }
+
+    // ===== 既知フォルダーのローカライズ名（#2429）=====
+
+    /// Shell の場所では既知フォルダーの表を引かない（Physical 以外は対象外）。
+    fn no_known_folder_lookup(path: &Path) -> Option<String> {
+        panic!("Physical 以外で既知フォルダーの名前を引いた: {}", path.display())
+    }
+
+    /// `known_folder_names::localized_name` の代役。`C:\Users\u\Downloads` だけが既知フォルダー。
+    fn known_folders(name: &'static str) -> impl Fn(&Path) -> Option<String> {
+        move |path| (path == Path::new(r"C:\Users\u\Downloads")).then(|| name.to_string())
+    }
+
+    /// 既知フォルダーそのものの末尾セグメントはローカライズ名（タブ名と同じ）。COMBOBOX は
+    /// 編集できる実パスのまま、移動先も実パスのまま。
+    #[test]
+    fn known_folder_segment_uses_localized_name() {
+        let path = VirtualPath::from_string(r"C:\Users\u\Downloads");
+        let view = address_bar_view(&path, None, |_| None, known_folders("ダウンロード"));
+        let last = view.segments.last().unwrap();
+        assert_eq!(last.label, "ダウンロード");
+        assert_eq!(last.target, path, "移動先は名前でなく実パスのまま");
+        assert_eq!(view.text, path.address_bar_path());
+        assert_eq!(view.text, r"C:\Users\u\Downloads");
+        // 既知フォルダーでない祖先は実フォルダー名のまま。
+        assert_eq!(view.segments[view.segments.len() - 2].label, "u");
+    }
+
+    /// 既知フォルダーの配下では、祖先のセグメントがローカライズ名になり葉は実名のまま。
+    /// 葉だけを差し替える実装で落ちる。
+    #[test]
+    fn known_folder_ancestor_segment_uses_localized_name() {
+        let path = VirtualPath::from_string(r"C:\Users\u\Downloads\sub");
+        let view = address_bar_view(&path, None, |_| None, known_folders("ダウンロード"));
+        let labels: Vec<&str> = view.segments.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels[labels.len() - 2..], ["ダウンロード", "sub"]);
+        assert_eq!(
+            view.segments[labels.len() - 2].target,
+            VirtualPath::from_string(r"C:\Users\u\Downloads")
+        );
+        assert_eq!(view.text, r"C:\Users\u\Downloads\sub");
+    }
+
+    /// 載せた既知フォルダー名も無害化する（#1987）。空の名前では差し替えない（#1073）。
+    #[test]
+    fn known_folder_label_is_display_safe_and_never_empty() {
+        let path = VirtualPath::from_string(r"C:\Users\u\Downloads");
+        let view = address_bar_view(&path, None, |_| None, known_folders("ダウン\u{202E}"));
+        assert_eq!(view.segments.last().unwrap().label, "ダウン<U+202E>");
+
+        let view = address_bar_view(&path, None, |_| None, known_folders("  "));
+        assert_eq!(view.segments.last().unwrap().label, "Downloads");
+    }
+
+    /// フライアウトの子も既知フォルダーはローカライズ名（選んだ先のパンくずと同じ名前）。
+    /// 既知フォルダーでない兄弟は列挙の名前のまま。
+    #[test]
+    fn flyout_child_known_folder_uses_localized_name() {
+        let parent = VirtualPath::from_string(r"C:\Users\u");
+        let dirs = [
+            dir("Downloads", r"C:\Users\u\Downloads"),
+            dir("work", r"C:\Users\u\work"),
+        ];
+        let children = flyout_children(
+            &parent,
+            &dirs,
+            FLYOUT_ITEM_LIMIT,
+            known_folders("ダウンロード"),
+        );
+        let labels: Vec<&str> = children.entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["ダウンロード", "work"]);
+        assert_eq!(
+            children.entries[0].target,
+            VirtualPath::from_string(r"C:\Users\u\Downloads")
+        );
+    }
+
+    /// 列挙が実フォルダー名と違う名前を付けた子（ピン留めの別名など）は、利用者が付けた名前を
+    /// 残す。既知フォルダー名で上書きする実装で落ちる。
+    #[test]
+    fn flyout_child_keeps_custom_alias() {
+        let parent = VirtualPath::from_string("pinned://");
+        let dirs = [dir("DL", r"C:\Users\u\Downloads")];
+        let children = flyout_children(
+            &parent,
+            &dirs,
+            FLYOUT_ITEM_LIMIT,
+            known_folders("ダウンロード"),
+        );
+        assert_eq!(children.entries[0].label, "DL");
     }
 }

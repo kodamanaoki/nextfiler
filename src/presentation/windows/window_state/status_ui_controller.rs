@@ -309,7 +309,8 @@ impl StatusUiController {
 
         // パンくずのセグメント列と COMBOBOX の文字は同じ 1 か所で決める（#2415）。別々に
         // 組むと Shell の場所で COMBOBOX だけが表示名になり、見えているパンくずは解析名の
-        // まま食い違った。タグ名（#1318）・Shell の表示名の載せ直しもこの中。
+        // まま食い違った。タグ名（#1318）・Shell の表示名・既知フォルダー名（#2429。タブ名と
+        // 同じ表で、I/O しない）の載せ直しもこの中。
         let shell_fs = &state.services.shell_fs;
         let crate::presentation::breadcrumb::AddressBarView {
             segments,
@@ -318,6 +319,7 @@ impl StatusUiController {
             pane.get_current_path(),
             state.ui.tags.store().map(|s| s.as_ref()),
             |parsing_name| shell_fs.get_display_name(std::path::Path::new(parsing_name)),
+            crate::infrastructure::known_folder_names::localized_name,
         );
         // パンくずは入力を持たないため、編集中フォーカスによるスキップ（下の force 判定）の
         // 対象外で、常に現在パスへ追従させる（#676）。

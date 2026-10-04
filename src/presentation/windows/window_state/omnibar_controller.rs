@@ -337,7 +337,13 @@ impl OmnibarController {
                 return None;
             }
         };
-        let children = flyout_children(&pending.target, &dirs, FLYOUT_ITEM_LIMIT);
+        // 既知フォルダーはパンくずと同じローカライズ名で並べる（#2429）。
+        let children = flyout_children(
+            &pending.target,
+            &dirs,
+            FLYOUT_ITEM_LIMIT,
+            crate::infrastructure::known_folder_names::localized_name,
+        );
         Some((children, pending.anchor))
     }
 
