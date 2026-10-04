@@ -68,13 +68,22 @@ fn build_table() -> Vec<(PathBuf, String)> {
     })
 }
 
-/// 既知フォルダーの実パス。解決できなければ `None`。
+/// 既知フォルダーのパスを引くときのフラグ。**存在確認をさせない**（PR#2427 レビュー P2）。
+///
+/// 既定（`KF_FLAG_DEFAULT`）はパスの存在を確かめるため、切断中・到達不能な NAS へリダイレクト
+/// された既知フォルダーでは、ネットワーク除外（[`build_table_with`]）に届く前のこの取得自体が
+/// ネットワークのタイムアウトを待つ。`SEM_FAILCRITICALERRORS` はこの確認を省かない。現在の
+/// パスだけを引き、存在しないローカルのフォルダーは後段の表示名の取得失敗で落とす。
+const KNOWN_FOLDER_FLAGS: windows::Win32::UI::Shell::KNOWN_FOLDER_FLAG =
+    windows::Win32::UI::Shell::KF_FLAG_DONT_VERIFY;
+
+/// 既知フォルダーの実パス（存在は確かめない）。解決できなければ `None`。
 fn known_folder_path(rfid: &windows::core::GUID) -> Option<PathBuf> {
-    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    use windows::Win32::UI::Shell::SHGetKnownFolderPath;
     // SAFETY: `rfid` は有効な KNOWNFOLDERID。成功時の PWSTR は CoTaskMemAlloc 確保で、
     //         文字列へ写した後に解放する。
     let path = unsafe {
-        let pwstr = SHGetKnownFolderPath(rfid, KF_FLAG_DEFAULT, None).ok()?;
+        let pwstr = SHGetKnownFolderPath(rfid, KNOWN_FOLDER_FLAGS, None).ok()?;
         let path = pwstr.to_string().unwrap_or_default();
         windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const _));
         path
@@ -212,6 +221,18 @@ mod tests {
                 PathBuf::from(r"C:\Users\u\Pictures"),
                 "ピクチャ".to_string()
             )]
+        );
+    }
+
+    /// パスの取得は存在確認を省く（PR#2427 レビュー P2）。確認させると、NAS へリダイレクト
+    /// された既知フォルダーでネットワーク除外より前に待たされる。表の規則のテストは解決済みの
+    /// パスを渡すので、この前段はフラグで固定するしかない。
+    #[test]
+    fn known_folder_path_does_not_verify_existence() {
+        use windows::Win32::UI::Shell::KF_FLAG_DONT_VERIFY;
+        assert_eq!(
+            KNOWN_FOLDER_FLAGS.0 & KF_FLAG_DONT_VERIFY.0,
+            KF_FLAG_DONT_VERIFY.0
         );
     }
 
