@@ -45,8 +45,12 @@ impl EjectController {
     ///
     /// 走行中の再要求は 1 本にまとめる（走行中に来たら終了後にもう 1 回だけ走る）。
     pub fn refresh_ejectable_async() {
+        // 再要求の印は走行中かを見る**前**に立てる。後に立てると、走行中と見えた直後に判定
+        // スレッドが印を下ろして最後の確認まで済ませ、この再要求が誰にも拾われずに消える
+        // （起動時の判定中に挿した USB が次のデバイスイベントまで現れない）。先に立てておけば、
+        // 走行中と見えた以上スレッドの最後の `PROBE_RERUN.swap` がこの印を必ず見る。
+        PROBE_RERUN.store(true, Ordering::SeqCst);
         if PROBE_IN_FLIGHT.swap(true, Ordering::SeqCst) {
-            PROBE_RERUN.store(true, Ordering::SeqCst);
             return;
         }
         let spawned = std::thread::Builder::new()
@@ -105,19 +109,25 @@ impl EjectController {
             return;
         };
         let label = format!("{letter}:");
-        if !removable_drives::begin_ejecting(letter) {
+        // 同じデバイスにぶら下がる文字（別パーティション・カードリーダーの別スロット）も
+        // まとめて取り外し中にする。1 文字だけだと、別の文字を開いている監視が残って拒否される。
+        let Some(letters) = removable_drives::begin_ejecting(letter) else {
             Self::toast(
                 state,
                 ToastOptions::info(crate::fl!("toast-eject-busy", drive = label.as_str())),
             );
             return;
-        }
+        };
 
         // NextFiler 自身の監視ハンドルを放す。先に張り直さないと自分が「使用中」で拒否させる。
         Self::reapply_everywhere(state, hwnd);
 
+        // HWND は `Send` でないので整数で運ぶ。用途は完了時の宛先の引き直し
+        // （`alive_or_primary`）と `PostMessage` だけで、スレッド側からその窓を操作しない。
+        // 窓が先に閉じても、`alive_or_primary` が生存窓へ振り替えるので無効なハンドルへは投函しない。
         let origin = hwnd.0 as isize;
         let root = drive_root.clone();
+        let group = letters.clone();
         let spawned = std::thread::Builder::new()
             .name("nf-eject".to_string())
             .spawn(move || {
@@ -131,6 +141,7 @@ impl EjectController {
                         target,
                         AppMessage::DriveEjectFinished {
                             drive: root,
+                            letters: group,
                             result,
                         },
                     );
@@ -138,7 +149,7 @@ impl EjectController {
             })
             .is_ok();
         if !spawned {
-            removable_drives::end_ejecting(letter);
+            removable_drives::end_ejecting(&letters);
             Self::reapply_everywhere(state, hwnd);
             Self::toast(
                 state,
@@ -148,10 +159,13 @@ impl EjectController {
     }
 
     /// 取り外し要求の結果を受けて、利用者へ知らせる（[`AppMessage::DriveEjectFinished`]）。
+    ///
+    /// `letters` は [`start`](Self::start) で取り外し中にした文字（同じデバイスの全文字）。
     pub fn on_finished(
         state: &mut WindowState,
         hwnd: HWND,
         drive: PathBuf,
+        letters: &[char],
         result: Result<(), EjectError>,
     ) {
         let letter = device_eject::drive_letter_of(&drive);
@@ -161,9 +175,7 @@ impl EjectController {
             // 成功時は「取り外し中」を残す。ドライブが消えた `WM_DEVICECHANGE` で外れる。
             Ok(()) => {}
             Err(error) => {
-                if let Some(letter) = letter {
-                    removable_drives::end_ejecting(letter);
-                }
+                removable_drives::end_ejecting(letters);
                 Self::reapply_everywhere(state, hwnd);
                 log::warn!(
                     "eject of {label} failed: {:?} (veto: {:?}, detail: {})",
@@ -213,12 +225,14 @@ fn probe_ejectable_drives() {
             return;
         }
     };
-    let ejectable: Vec<char> = drives
+    // 取り外し対象のノードも控える（同じデバイスの別の文字をまとめて除外するため）。
+    let ejectable: Vec<(char, u32)> = drives
         .iter()
         .filter_map(|root| {
             let root = std::path::Path::new(root);
             let letter = device_eject::drive_letter_of(root)?;
-            device_eject::is_ejectable(root).then_some(letter)
+            let node = device_eject::resolve_eject_target(root).ok()?;
+            Some((letter, node))
         })
         .collect();
     removable_drives::set_ejectable(ejectable);
@@ -302,5 +316,40 @@ mod tests {
         for (result, key) in cases {
             assert_eq!(eject_toast_key(&result), key, "{result:?}");
         }
+    }
+
+    /// 失敗したら開始時に除外した**全文字**の監視を戻し、成功なら除外を残す（ドライブが消えた
+    /// `WM_DEVICECHANGE` で外れる）。成功で外すと、消えかけのドライブへ監視を張り直しに行く。
+    /// 失敗で外し忘れると、そのドライブは以後ずっと自動更新されない。
+    ///
+    /// プロセス全体の状態を使うので、他のテストと重ならない文字（R/S/T/U）を使う。
+    #[test]
+    fn finishing_releases_the_group_only_on_failure() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use std::path::Path;
+        let mut state = create_test_state();
+        let hwnd = HWND(std::ptr::null_mut());
+
+        removable_drives::set_ejectable([('R', 41), ('S', 41)]);
+        assert_eq!(removable_drives::begin_ejecting('R'), Some(vec!['R', 'S']));
+        EjectController::on_finished(
+            &mut state,
+            hwnd,
+            PathBuf::from(r"R:\"),
+            &['R', 'S'],
+            err(EjectFailure::InUse, None),
+        );
+        let released = !removable_drives::is_ejecting_path(Path::new(r"R:\a"))
+            && !removable_drives::is_ejecting_path(Path::new(r"S:\a"));
+
+        removable_drives::set_ejectable([('T', 42), ('U', 42)]);
+        assert_eq!(removable_drives::begin_ejecting('T'), Some(vec!['T', 'U']));
+        EjectController::on_finished(&mut state, hwnd, PathBuf::from(r"T:\"), &['T', 'U'], Ok(()));
+        let kept = removable_drives::is_ejecting_path(Path::new(r"U:\a"));
+        removable_drives::end_ejecting(&['T', 'U']);
+        removable_drives::set_ejectable(std::iter::empty());
+
+        assert!(released, "失敗したら同じデバイスの全文字の除外を外す");
+        assert!(kept, "成功したらドライブが消えるまで除外を残す");
     }
 }

@@ -147,6 +147,8 @@ pub enum AppMessage {
     /// （閉じていれば生存窓）へ戻す。`drive` は `E:\` 形式のルート。
     DriveEjectFinished {
         drive: std::path::PathBuf,
+        /// 開始時に取り外し中にした文字（同じデバイスの全文字）。失敗時にこれを外す。
+        letters: Vec<char>,
         result: Result<(), crate::infrastructure::device_eject::EjectError>,
     },
 

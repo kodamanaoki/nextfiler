@@ -386,6 +386,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `registered_folder_manager.rs` | 登録フォルダー（ブックマーク）の管理。詳細: [`specs/operations/registered_folders.md`](specs/operations/registered_folders.md) |
 | `pinned_folder_manager.rs`     | 左ペイン「ピン留め」セクションのピン一覧の管理（#657。登録フォルダーとは独立）        |
 | `smb_connection_service.rs`    | SMB 接続のユースケース                                                                                                                |
+| `removable_drives.rs`          | 取り外し可能ドライブの状態（#1495）。「取り外し可能な文字 → 取り外し対象のデバイスノード」と「取り外し中の文字」を持つ純粋な状態で、I/O はしない（判定は `EjectController` の背景スレッドが書き込む）。**このレイヤーで唯一のプロセス全体の `static`**——デバイスは全窓に共通で、取り外し中の除外は全窓の監視（`WatchState::allows`）に効かせる必要があるため |
 
 #### navigator/ サブモジュール
 
@@ -488,6 +489,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `single_instance.rs` (`single_instance/`)   | シングルインスタンス化と名前付きパイプ IPC（#487）           |
 | `config_repository.rs` / `config_migration.rs` / `smb_connection_repository.rs` | 設定・SMB 接続情報の永続化。設定スキーマのバージョニングと移行: [`development/config_migration.md`](development/config_migration.md) |
 | `tab_set_repository.rs`                     | タブセット（#1396）の永続化（`tab_sets.toml`）。キャッシュを持たず操作のたびに読む |
+| `device_eject.rs`                           | ドライブ文字 → ディスクのデバイスノード → 取り外し可能なノード（ディスク自身か直接の親まで）を解決し、`CM_Request_Device_EjectW` で安全な取り外しを要求する（#1495）。拒否の種類（`PNP_VETO_TYPE`）を利用者向けの理由へ分類する。すべてブロックしうる I/O で、背景スレッド専用 |
 | `folder_size_cache_repository.rs`           | フォルダーサイズの永続キャッシュ（#1415）の読み書き（`folder_sizes.toml`）。作り直せるので壊れた原本は退避せず空で始める |
 | `settings_archive.rs`                       | 設定一式（`config.toml` / `tags.toml` / `tab_sets.toml`）の書き出し / 読み込み（#1504）。zip + マニフェストの形・検証・原子的な置き換え: [`specs/operations/configuration.md`](specs/operations/configuration.md) |
 | `filetime_utils.rs`                         | ファイル日時のフォーマット・変換ユーティリティ               |
@@ -564,6 +566,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `navigation_controller.rs`       | ナビゲーション（移動・履歴・選択復帰）の制御 |
 | `directory_listing_controller.rs`| ディレクトリ列挙の投入と結果反映     |
 | `dir_watcher_controller.rs`      | フォルダー監視の張り替えと変更通知の反映（#693 の `as_watchable()` 経由） |
+| `eject_controller.rs`            | ドライブの安全な取り外し（#1495）。入口（コマンド・ドライブバー・ツリー）の合流点で、全窓の監視を外してから背景で取り外しを要求し、結果をトーストで知らせる。取り外し可否の判定も背景で回す |
 | `roles_controller.rs`            | 可視範囲のロール（アイコン・サムネイル等）解決の制御 |
 | `search_controller.rs` / `search_state.rs` | インクリメンタルサーチ制御・状態 |
 | `omnibar_controller.rs`          | Omnibar（統合入力欄）のモード調停（#644） |

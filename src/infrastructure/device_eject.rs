@@ -24,7 +24,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_DEVICE_CD_ROM, FILE_DEVICE_DVD, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_SHARE_WRITE, GetDriveTypeW, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -296,6 +296,12 @@ fn resolve_inner(drive_root: &Path) -> Result<u32, EjectError> {
             format!("not a drive letter root: {}", drive_root.display()),
         )
     })?;
+    if !is_local_device_drive(letter) {
+        return Err(EjectError::new(
+            EjectFailure::NotRemovable,
+            format!("{letter}: is not a local device drive"),
+        ));
+    }
     let volume = wide_nul(OsStr::new(&format!("\\\\.\\{letter}:")));
     let handle = open_device(&volume).ok_or_else(|| {
         EjectError::new(
@@ -324,24 +330,49 @@ fn resolve_inner(drive_root: &Path) -> Result<u32, EjectError> {
         )
     })?;
 
-    loop {
+    // 見るのはディスク（光学）ノード自身とその直接の親まで。USB メモリ・UASP・カードリーダーの
+    // 「取り外し可能」はこの範囲に立つ。さらに上（PCIe ブリッジ・Thunderbolt ドック・
+    // ホットプラグ対応コントローラー）まで辿ると、内蔵ディスクがバスごと取り外し可能と判定され、
+    // 配下の無関係なデバイスまでまとめて外してしまう。
+    for depth in 0..=MAX_ANCESTOR_DEPTH {
         if is_removable_node(node) {
             return Ok(node);
+        }
+        if depth == MAX_ANCESTOR_DEPTH {
+            break;
         }
         let mut parent = 0u32;
         // SAFETY: `parent` は DEVINST 一つ分の出力先。
         let cr = unsafe { CM_Get_Parent(&mut parent, node, 0) };
         if cr != CR_SUCCESS {
-            return Err(EjectError::new(
-                EjectFailure::NotRemovable,
-                format!(
-                    "no removable ancestor for {letter}: (CM_Get_Parent={})",
-                    cr.0
-                ),
-            ));
+            break;
         }
         node = parent;
     }
+    Err(EjectError::new(
+        EjectFailure::NotRemovable,
+        format!("no removable node near the disk of {letter}:"),
+    ))
+}
+
+/// 「取り外し可能」を探すのはディスクノードから何段上までか（0 = ディスク自身のみ）。
+const MAX_ANCESTOR_DEPTH: u32 = 1;
+
+/// `GetDriveTypeW` の値（windows crate では `Win32_System_WindowsProgramming` feature の下にあり、
+/// 3 定数のために feature を足さない。`network_path.rs` の `DRIVE_REMOTE` と同じ扱い）。
+const DRIVE_REMOVABLE: u32 = 2;
+const DRIVE_FIXED: u32 = 3;
+const DRIVE_CDROM: u32 = 5;
+
+/// 取り外しの対象になりうる種類のドライブか（`GetDriveTypeW`）。
+///
+/// ネットワーク（割り当てドライブ）・RAM ディスク・不明は対象外。ここで先に落とさないと、
+/// 割り当てドライブに対して `\\.\X:` を開きに行き、NAS の応答待ちで判定スレッドが止まる。
+fn is_local_device_drive(letter: char) -> bool {
+    let root = wide_nul(OsStr::new(&format!("{letter}:\\")));
+    // SAFETY: `root` は NUL 終端済みで呼び出し中生存する。
+    let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+    matches!(kind, DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_CDROM)
 }
 
 /// ドライブルート（`E:\`）から、取り外し要求の対象となる DEVINST を求める。
@@ -372,14 +403,16 @@ pub fn request_eject(drive_root: &Path) -> Result<(), EjectError> {
         let cr = unsafe {
             CM_Request_Device_EjectW(devinst, Some(&mut veto_type), Some(&mut name_buf), 0)
         };
-        if cr != CR_SUCCESS {
+        // 拒否は `CR_REMOVE_VETOED` の戻り値でも返る。戻り値だけで失敗を決めると拒否の種類と
+        // 相手の名前を捨て、使用中の再試行も効かなくなるので、拒否情報を先に見る。
+        if veto_type == PNP_VetoTypeUnknown {
+            if cr == CR_SUCCESS {
+                return Ok(());
+            }
             return Err(EjectError::new(
                 EjectFailure::Other,
                 format!("CM_Request_Device_EjectW failed: CONFIGRET={}", cr.0),
             ));
-        }
-        if veto_type == PNP_VetoTypeUnknown {
-            return Ok(());
         }
         let len = name_buf
             .iter()

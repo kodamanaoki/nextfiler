@@ -112,10 +112,10 @@ mod tests {
     fn ejecting_drive_blocks_watch_until_released() {
         use crate::application::removable_drives::{begin_ejecting, end_ejecting};
         let state = WatchState::new(&AppConfig::default());
-        assert!(begin_ejecting('Q'));
+        assert!(begin_ejecting('Q').is_some());
         let blocked = !state.allows(Path::new(r"Q:\a"), Some(0));
         let others_ok = state.allows(Path::new(r"C:\a"), Some(0));
-        end_ejecting('Q');
+        end_ejecting(&['Q']);
         assert!(blocked, "取り外し中のドライブ配下は監視しない");
         assert!(others_ok, "他のドライブは巻き込まない");
         assert!(state.allows(Path::new(r"Q:\a"), Some(0)));

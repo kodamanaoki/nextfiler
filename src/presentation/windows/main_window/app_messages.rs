@@ -493,12 +493,17 @@ pub unsafe fn handle(
                     );
                 }
             }
-            AppMessage::DriveEjectFinished { drive, result } => {
+            AppMessage::DriveEjectFinished {
+                drive,
+                letters,
+                result,
+            } => {
                 if !state_ptr.is_null() {
                     crate::presentation::windows::window_state::EjectController::on_finished(
                         unsafe { &mut *state_ptr },
                         hwnd,
                         drive,
+                        &letters,
                         result,
                     );
                 }
