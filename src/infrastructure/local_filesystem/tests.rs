@@ -3609,6 +3609,27 @@ fn display_name_of_known_folder_matches_shell_display_name() {
     );
 }
 
+/// 既知フォルダーの名前は `file_name()` より優先される（#2320）。表は実機の言語で決まる
+/// （英語環境では空）ので、偽の表で環境によらず表明する。表が答えない場所は従来どおり。
+#[test]
+fn display_name_prefers_known_folder_name_over_file_name() {
+    let known = |path: &Path| {
+        (path == Path::new(r"C:\Users\u\Downloads")).then(|| "ダウンロード".to_string())
+    };
+    assert_eq!(
+        display_name_of(Path::new(r"C:\Users\u\Downloads"), known).as_deref(),
+        Some("ダウンロード")
+    );
+    assert_eq!(
+        display_name_of(Path::new(r"C:\Users\u\Downloads\sub"), known).as_deref(),
+        Some("sub")
+    );
+    assert_eq!(
+        display_name_of(Path::new(r"C:\"), known).as_deref(),
+        Some("C:")
+    );
+}
+
 /// 既知フォルダーでない場所の表示名は従来どおり（#2320 の退行防止）。通常のフォルダーは
 /// フォルダー名（既知フォルダーと同名でも）、ドライブルートは `C:`。
 #[test]

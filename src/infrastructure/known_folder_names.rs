@@ -14,7 +14,8 @@
 //! - ネットワーク越しの既知フォルダー（NAS へのリダイレクト）は表へ入れない（英名のまま）。
 //!   判定は I/O なしの [`network_path::is_network_path`](super::network_path::is_network_path)。
 //! - 表示言語の切替はサインアウトが前提なので表は作り直さない。実行中に既知フォルダーの
-//!   場所を移した場合は、再起動まで旧い場所に名前が付いたままになる。
+//!   場所を移した場合は、再起動まで旧い場所に名前が付いたままになる。初回に解決できなかった
+//!   既知フォルダー（メディアを抜いたドライブ上など）も、再起動まで英名のまま。
 //!
 //! # 表示専用
 //!
@@ -53,43 +54,54 @@ fn known_folder_ids() -> [&'static windows::core::GUID; 11] {
 }
 
 fn build_table() -> Vec<(PathBuf, String)> {
-    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     // 初回はふつう UI スレッド（STA 初期化済み → `S_FALSE` で釣り合う）。テストなど未初期化の
     // スレッドから来ても、シェル API を投げる間だけ初期化しておく。
     let _com = super::com_scope::ComScope::new();
-    let mut table = Vec::new();
-    for rfid in known_folder_ids() {
-        // SAFETY: `rfid` は有効な KNOWNFOLDERID。成功時の PWSTR は CoTaskMemAlloc 確保で、
-        //         文字列へ写した後に解放する。
-        let path = unsafe {
-            let Ok(pwstr) = SHGetKnownFolderPath(rfid, KF_FLAG_DEFAULT, None) else {
-                continue;
-            };
-            let path = pwstr.to_string().unwrap_or_default();
-            windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const _));
-            path
-        };
-        if path.is_empty() {
-            continue;
-        }
-        let path = PathBuf::from(path);
-        if super::network_path::is_network_path(&path) {
-            continue;
-        }
-        let Some(name) = super::drives_root_filesystem::shell_display_name(&path.to_string_lossy())
-        else {
-            continue;
-        };
-        // フォルダー名と同じなら（英語環境など）載せても答えは変わらない。
-        if path
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy() == name)
-        {
-            continue;
-        }
-        table.push((path, name));
-    }
-    table
+    // ネットワーク除外ではリムーバブル・メディア無しのドライブ（既知フォルダーを SD カードへ
+    // 移した構成）は外れない。そこでの「ディスクを挿入してください」や長い待ちを即エラーにする。
+    super::drives_root_filesystem::with_fail_critical_errors(|| {
+        build_table_with(
+            known_folder_ids().into_iter().filter_map(known_folder_path),
+            super::network_path::is_network_path,
+            |path| super::drives_root_filesystem::shell_display_name(&path.to_string_lossy()),
+        )
+    })
+}
+
+/// 既知フォルダーの実パス。解決できなければ `None`。
+fn known_folder_path(rfid: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    // SAFETY: `rfid` は有効な KNOWNFOLDERID。成功時の PWSTR は CoTaskMemAlloc 確保で、
+    //         文字列へ写した後に解放する。
+    let path = unsafe {
+        let pwstr = SHGetKnownFolderPath(rfid, KF_FLAG_DEFAULT, None).ok()?;
+        let path = pwstr.to_string().unwrap_or_default();
+        windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const _));
+        path
+    };
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// 表を組む規則。実機の解決（パス・ネットワーク判定・表示名）を引数で受け、規則だけをテストできる
+/// ようにしてある。
+/// - ネットワーク越しのパスは**表示名を引く前に**外す（引くこと自体が NAS へ触る）。
+/// - 表示名を引けない行、フォルダー名と同じ行（英語環境など。載せても答えは変わらない）は載せない。
+fn build_table_with(
+    paths: impl IntoIterator<Item = PathBuf>,
+    is_network: impl Fn(&Path) -> bool,
+    display_name: impl Fn(&Path) -> Option<String>,
+) -> Vec<(PathBuf, String)> {
+    paths
+        .into_iter()
+        .filter(|path| !is_network(path))
+        .filter_map(|path| {
+            let name = display_name(&path)?;
+            let same_as_folder = path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy() == name);
+            (!same_as_folder).then_some((path, name))
+        })
+        .collect()
 }
 
 /// 表から `path` に完全一致する行の名前を引く。大文字小文字と末尾の区切りは無視する。
@@ -101,8 +113,9 @@ fn lookup<'a>(table: &'a [(PathBuf, String)], path: &Path) -> Option<&'a str> {
         .map(|(_, name)| name.as_str())
 }
 
-/// `C:\Users\u\Downloads\` → `C:\Users\u\Downloads`。ドライブルート（`C:\`）は既知フォルダーに
-/// ならないので、ルートを壊さない配慮は要らないが、空にはしない。
+/// `C:\Users\u\Downloads\` → `C:\Users\u\Downloads`。**照合専用**で、`C:\` は `C:` になる
+/// （ドライブルートは既知フォルダーにならないので照合の答えは変わらない）。区切りだけの
+/// パスは空にせずそのまま返す。
 fn trim_trailing_separators(path: &Path) -> &Path {
     // `String` を経由せず `OsStr` のまま切る（未対サロゲートを潰さない、#1563）。
     let bytes = path.as_os_str().as_encoded_bytes();
@@ -174,9 +187,60 @@ mod tests {
         assert_eq!(lookup(&[], Path::new(r"C:\Users\u\Downloads")), None);
     }
 
-    /// `trim_trailing_separators` はルートを空にしない。
+    /// ネットワーク越しの既知フォルダーは、**表示名を引く前に**外す（引くこと自体が NAS へ触り
+    /// UI スレッドを止めうる）。
+    #[test]
+    fn build_table_skips_network_paths_without_querying_display_name() {
+        let table = build_table_with(
+            [
+                PathBuf::from(r"\\nas\share\Downloads"),
+                PathBuf::from(r"C:\Users\u\Pictures"),
+            ],
+            |path| path.to_string_lossy().starts_with(r"\\"),
+            |path| {
+                assert!(
+                    !path.to_string_lossy().starts_with(r"\\"),
+                    "ネットワーク越しのパスの表示名を引いた: {}",
+                    path.display()
+                );
+                Some("ピクチャ".to_string())
+            },
+        );
+        assert_eq!(
+            table,
+            vec![(
+                PathBuf::from(r"C:\Users\u\Pictures"),
+                "ピクチャ".to_string()
+            )]
+        );
+    }
+
+    /// 表示名を引けない行、フォルダー名と同じ行（英語環境）は載せない。
+    #[test]
+    fn build_table_skips_unresolved_and_same_as_folder_names() {
+        let table = build_table_with(
+            [
+                PathBuf::from(r"C:\Users\u\Downloads"),
+                PathBuf::from(r"D:\Music"),
+                PathBuf::from(r"C:\Users\u\Videos"),
+            ],
+            |_| false,
+            |path| match path.file_name()?.to_str()? {
+                "Downloads" => Some("Downloads".to_string()),
+                "Music" => None,
+                _ => Some("ビデオ".to_string()),
+            },
+        );
+        assert_eq!(
+            table,
+            vec![(PathBuf::from(r"C:\Users\u\Videos"), "ビデオ".to_string())]
+        );
+    }
+
+    /// 照合専用の末尾切り。区切りだけのパスは空にしない。`C:\` は `C:` になる（照合専用）。
     #[test]
     fn trim_keeps_non_trailing_paths_intact() {
+        assert_eq!(trim_trailing_separators(Path::new(r"C:\")), Path::new("C:"));
         assert_eq!(
             trim_trailing_separators(Path::new(r"C:\a\")),
             Path::new(r"C:\a")
