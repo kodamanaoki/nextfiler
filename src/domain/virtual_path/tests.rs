@@ -4895,6 +4895,38 @@ fn test_is_cloud_covers_all_cloud_variants() {
 }
 
 #[test]
+fn is_connection_covers_exactly_connection_variants() {
+    assert!(sample_sftp("/home/alice").is_connection());
+    assert!(sample_ftp("/home/alice", false).is_connection());
+    assert!(sample_ftp("/home/alice", true).is_connection());
+    assert!(sample_webdav("/dav", true).is_connection());
+    assert!(sample_s3("/my-bucket", true).is_connection());
+    // 接続型でないもの。クラウドとは別系統で、どちらも真になるバリアントは無い。
+    assert!(!sample_dropbox().is_connection());
+    assert!(!sample_google_drive().is_connection());
+    assert!(!VirtualPath::Physical(PathBuf::from(r"C:\tmp")).is_connection());
+    assert!(!VirtualPath::Shell("::{GUID}".to_string()).is_connection());
+    assert!(!VirtualPath::from_archive(PathBuf::from("a.zip"), PathBuf::from("x")).is_connection());
+    assert!(!VirtualPath::from_string("search://C:/x?q=y").is_connection());
+    assert!(!sample_sftp("/home/alice").is_cloud());
+}
+
+/// 接続型を基点にした検索 URL が、基点を保ったまま往復する（#1388）。
+#[test]
+fn search_url_round_trips_with_sftp_base() {
+    let url = "search://sftp://alice@example.com:22/home/alice?q=report";
+    let parsed = VirtualPath::from_string(url);
+    match &parsed {
+        VirtualPath::Search { base, query } => {
+            assert_eq!(**base, sample_sftp("/home/alice"));
+            assert_eq!(query.term, "report");
+        }
+        other => panic!("search バリアントになるべき: {other:?}"),
+    }
+    assert_eq!(parsed.to_canonical_url(), url);
+}
+
+#[test]
 fn test_service_type_maps_each_variant() {
     assert_eq!(
         sample_sharepoint().service_type(),

@@ -818,6 +818,28 @@ impl VirtualPath {
         }
     }
 
+    /// 接続型プロトコル（SFTP / FTP・FTPS / WebDAV / S3）か。
+    ///
+    /// [`is_cloud`](Self::is_cloud) と別の述語にしてあるのは、両者が**認証・列挙の作法の違う
+    /// 別系統**だから（接続型は OAuth を持たず、接続プロファイルと資格情報で繋ぐ）。
+    /// どちらも真になるバリアントは無い。アドレスはサーバー上の絶対パス（`/home/...`）を
+    /// 持ち、FS 境界の表記は [`to_fs_path`](Self::to_fs_path) が返すその 1 本。
+    pub fn is_connection(&self) -> bool {
+        match self {
+            Self::Sftp { .. } | Self::Ftp { .. } | Self::WebDav { .. } | Self::S3 { .. } => true,
+            Self::Physical(_)
+            | Self::Archive { .. }
+            | Self::Shell(_)
+            | Self::SharePoint { .. }
+            | Self::OneDrive { .. }
+            | Self::GoogleDrive { .. }
+            | Self::Dropbox { .. }
+            | Self::Box { .. }
+            | Self::Search { .. }
+            | Self::TagQuery { .. } => false,
+        }
+    }
+
     /// クラウドバリアントに対応する認証サービス種別。非クラウドは `None`。
     /// OneDrive は URL で Personal（MSA: `onedrive.live.com` / `1drv.ms`）と
     /// Business（`-my.sharepoint.com`）を判別する（`parser` の URL 判定と同基準）。
