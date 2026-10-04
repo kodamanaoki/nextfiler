@@ -376,12 +376,14 @@ impl PreviewController {
         if next == state.ui.layout_state.preview_exclusion {
             return;
         }
+        // 判定材料は**映している対象の同一性**から取る。要求（`preview_request`）は画像・PDF
+        // などテキスト以外の結果が届いた時点で `forget_text_source` が消すので、それを見ると
+        // 表示を終えたファイルが「ファイルを映していない」扱いになり、無関係な変更で消える。
         let layout = &state.ui.layout_state;
-        let shown_file = layout
-            .preview_deferred
-            .as_ref()
-            .or(layout.preview_request.as_ref())
-            .map(|r| (r.path.clone(), r.display_name.clone()));
+        let shown_file = match layout.preview_shown.as_ref() {
+            Some(PreviewShown::File { path, name, .. }) => Some((path.clone(), name.clone())),
+            _ => None,
+        };
         let changed = match shown_file {
             Some((path, name)) => {
                 let pane_index = state.ui.pane_manager.active_pane_index();
@@ -2257,6 +2259,11 @@ mod tests {
         exclude(&mut state, &["*.pdf"]);
         navigate(&mut state, vec![mk_item("a.pdf")], "a.pdf");
         PreviewController::load_excluded(&mut state);
+        // 画像・PDF などテキスト以外の結果が届いた後の状態（`handle_preview_ready` は
+        // 非テキストで `forget_text_source` を呼び、要求を忘れる）。要求を判定材料にすると
+        // ここで「ファイルを映していない」扱いになり出し直してしまう（PR#2432 レビュー P2）。
+        PreviewController::forget_text_source(&mut state);
+        assert!(state.ui.layout_state.preview_request.is_none());
         let generation = state.ui.layout_state.preview_generation;
 
         let config = crate::domain::config::AppConfig {
