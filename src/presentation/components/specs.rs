@@ -552,10 +552,13 @@ pub trait ListViewOperation {
     fn total_item_count(&self) -> usize {
         0
     }
-    /// ハイライト選択の要約（件数 / ファイルのみのサイズ合計 / ファイルを含むか, #680）。
+    /// 操作対象の要約（件数 / ファイルのみのサイズ合計 / ファイルを含むか, #680 / #2424）。
+    ///
+    /// 数えるのは `Pane::get_selected_file_items` と同じ集合——チェック（マーク）があれば
+    /// チェック集合、無ければフォーカス行 1 件（`..` は数えない）。ハイライトではない。
     ///
     /// ステータスバーが選択変更のたびに呼ぶため、実装は `FileItem` を複製せずモデル上で
-    /// 集計し、走査量を選択件数に留めること（一覧の総件数に依存させない）。既定は空。
+    /// 集計し、走査量をマーク件数に留めること（一覧の総件数に依存させない）。既定は空。
     fn selection_summary(&self) -> crate::presentation::utils::SelectionSummary {
         crate::presentation::utils::SelectionSummary::default()
     }

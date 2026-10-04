@@ -1173,6 +1173,44 @@ mod tests {
         );
     }
 
+    /// ステータスバーの「N 個選択」（`selection_summary`）は操作の対象と同じ件数を数える（#2424）。
+    /// モックの要約がチェック集合の分岐を持たない（常にフォーカス行を数える）と、「マーク 1 件・
+    /// フォーカスは `..`」で 0 件になって落ちる。実ビュー側の規則は
+    /// `item_list_view::selection_ops::tests` が守る。
+    #[test]
+    fn selection_summary_counts_the_same_items_as_the_operation_targets() {
+        let mut pane = create_dummy_pane();
+        let (focused, checked) = attach_parent_dir_listing(&mut pane);
+        let summary_count = |pane: &Pane| {
+            pane.active_tab()
+                .list_view
+                .as_ref()
+                .expect("一覧が無い")
+                .selection_summary()
+                .count
+        };
+
+        for (focus, marks, expected) in [
+            (Some(1), vec![], 1),  // マーク無し → カーソル行
+            (Some(0), vec![], 0),  // マーク無し・カーソルが `..` → 数えない
+            (Some(0), vec![1], 1), // マーク 1 件 → カーソル（`..`）ではなくマーク
+            (Some(1), vec![0], 0), // `..` だけがマーク → フォールバックせず 0
+        ] {
+            *focused.lock().unwrap() = focus;
+            *checked.lock().unwrap() = marks.clone();
+            assert_eq!(
+                pane.get_selected_file_items().len(),
+                expected,
+                "操作対象 focus={focus:?} marks={marks:?}"
+            );
+            assert_eq!(
+                summary_count(&pane),
+                expected,
+                "要約 focus={focus:?} marks={marks:?}"
+            );
+        }
+    }
+
     /// チェック集合に `..` が混ざっても落とす（#1274）。
     ///
     /// 実ビューの `select_all` / `toggle_selection` は `..` を除外するが、除外の根拠を

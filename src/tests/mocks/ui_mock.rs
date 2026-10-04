@@ -843,15 +843,13 @@ impl ListViewOperation for MockListView {
             .unwrap()
             .push("clear_all_selection_and_focus".to_string());
     }
-    /// 選択の要約（#680）。**ハイライト選択**（`set_selected_item` が動かすほう）を数える。
+    /// 選択の要約（#680 / #2424）。**操作の対象と同じ集合**を数える——チェック
+    /// （`checked_indices`）が 1 件でもあればそれ、無ければフォーカス行（`selected_index`、
+    /// モックの [`get_focused_item_index`](Self::get_focused_item_index) と同じ値）の 1 件。
     ///
-    /// **チェックではない。** 実ビューの [`ItemListView::selection_summary`] は
-    /// `selection.selected_iter()`、つまりハイライト選択だけを畳み込む。ステータスバーの
-    /// 「N 個選択」もこれで、チェックの件数は出ない（#1667 の実機検証で確認: `select_all`＝
-    /// チェックでは表示が変わらず、行クリック＝ハイライトで「1 個選択」が出た）。ここへ
-    /// `checked_indices` を数える実装を書くと、モック越しのテストだけが別の量を見る。
-    ///
-    /// モックのハイライト選択は 1 行（`selected_index`）なので、件数は 0 か 1 になる。
+    /// 実ビューの [`ItemListView::selection_summary`] と同じ規則で、`Pane::get_selected_file_items`
+    /// が操作へ渡す集合とも一致する。#2424 より前はハイライトだけを数えていた（5 行マークしても
+    /// 「1 個選択」）。ここを旧規則のままにすると、モック越しのテストだけが別の量を見る。
     ///
     /// **畳み込みは本番（[`summarize_selection`]）へ委譲する。** `..` を落とすか・サイズを
     /// ディレクトリ以外だけ足すかといった規則をここへ書き写すと、本番の規則を変えたときに
@@ -869,12 +867,15 @@ impl ListViewOperation for MockListView {
             .lock()
             .unwrap()
             .push("selection_summary".to_string());
+        let checked = self.checked_indices.lock().unwrap().clone();
         let selected = *self.selected_index.lock().unwrap();
         let items = self.model_items.lock().unwrap();
-        let item = selected
-            .and_then(|i| usize::try_from(i).ok())
-            .and_then(|i| items.get(i));
-        crate::presentation::utils::summarize_selection(item.into_iter())
+        let at = |i: i32| usize::try_from(i).ok().and_then(|i| items.get(i));
+        if checked.is_empty() {
+            crate::presentation::utils::summarize_selection(selected.and_then(at).into_iter())
+        } else {
+            crate::presentation::utils::summarize_selection(checked.into_iter().filter_map(at))
+        }
     }
     /// ファイルタイプサマリー（#1467）。全件は**可視分**（`model_items`）、選択は
     /// **チェック集合**（`checked_indices`）から数える。
