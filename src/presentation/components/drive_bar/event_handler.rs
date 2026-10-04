@@ -74,25 +74,44 @@ pub(crate) unsafe fn handle_lbutton_down(state: &DriveBarState, window: HWND) ->
     }
 }
 
-/// 取り外しの項目 ID（0 は「キャンセル」なので 1 始まり）。
-const EJECT_ITEM_ID: usize = 1;
+/// 右クリックメニューの項目（#1495 / #1414）。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DriveBarAction {
+    /// `subst` のマウント解除。文字（大文字）。
+    Unmount(char),
+    /// 安全な取り外し。ドライブルート（`E:\`）。
+    Eject(String),
+}
 
-/// バーが表示している選択中のドライブが取り外し可能なら、そのドライブルート（`E:\`）を返す。
+/// バーが表示している選択中のドライブに対して出す項目を、メニューの並び順で返す。
 ///
-/// `drives` は供給元 `list_drives()` の形（`"E:\"`）。取り外し可否は呼び出し側が渡す
-/// キャッシュ読み（I/O 無し）で、UI スレッドから呼んでよい。
-pub(crate) fn eject_target(
+/// `subst` ドライブは**解除だけ**（実体側が取り外し可能でも取り外しは出さない。ツリーと同じ）。
+/// どちらでもなければ空（メニューを出さない）。`drives` は供給元 `list_drives()` の形
+/// （`"E:\"`）。`is_ejectable` / `is_subst` は呼び出し側が渡す判定（I/O を伴わない/即座に戻る
+/// もの）で、UI スレッドから呼んでよい。
+pub(crate) fn context_actions(
     drives: &[String],
     selected: Option<usize>,
     is_ejectable: impl Fn(char) -> bool,
-) -> Option<String> {
-    let drive = drives.get(selected?)?;
+    is_subst: impl Fn(char) -> bool,
+) -> Vec<DriveBarAction> {
+    let Some(drive) = selected.and_then(|i| drives.get(i)) else {
+        return Vec::new();
+    };
     let mut chars = drive.chars();
-    let letter = chars.next()?.to_ascii_uppercase();
+    let Some(letter) = chars.next().map(|c| c.to_ascii_uppercase()) else {
+        return Vec::new();
+    };
     if !letter.is_ascii_alphabetic() || chars.next() != Some(':') {
-        return None;
+        return Vec::new();
     }
-    is_ejectable(letter).then(|| format!("{letter}:\\"))
+    if is_subst(letter) {
+        vec![DriveBarAction::Unmount(letter)]
+    } else if is_ejectable(letter) {
+        vec![DriveBarAction::Eject(format!("{letter}:\\"))]
+    } else {
+        Vec::new()
+    }
 }
 
 /// WM_CONTEXTMENU ハンドラー（#1495）。バーが表示している選択中のドライブが取り外し可能なら、
@@ -108,22 +127,32 @@ pub(crate) unsafe fn handle_context_menu(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        let target = {
+        let actions = {
             let drives = state.drives.borrow();
-            eject_target(&drives, state.selected.get(), |letter| {
-                crate::application::removable_drives::is_ejectable_drive(letter)
-            })
+            context_actions(
+                &drives,
+                state.selected.get(),
+                crate::application::removable_drives::is_ejectable_drive,
+                |letter| crate::infrastructure::dos_device::subst_target(letter).is_some(),
+            )
         };
-        let Some(drive_root) = target else {
+        if actions.is_empty() {
             return LRESULT(0);
-        };
+        }
         let Ok(mut builder) = MenuBuilder::new_popup() else {
             return LRESULT(0);
         };
         if let Some(style) = state.menu_style.get() {
             builder = builder.with_style(style);
         }
-        builder = builder.add_item(EJECT_ITEM_ID, &crate::fl!("menu-eject-drive"));
+        // 項目 id は並び順の 1 始まり（0 は「キャンセル」）。
+        for (i, action) in actions.iter().enumerate() {
+            let label = match action {
+                DriveBarAction::Unmount(_) => crate::fl!("menu-unmount-drive"),
+                DriveBarAction::Eject(_) => crate::fl!("menu-eject-drive"),
+            };
+            builder = builder.add_item(i + 1, &label);
+        }
 
         // マウス由来は押した点（スクリーン座標）。キーボード由来（Shift+F10 / アプリケーション
         // キー）は (-1, -1) で押した場所が無いので、`open_dropdown` と同じバーの下端左へ出す。
@@ -144,15 +173,20 @@ pub(crate) unsafe fn handle_context_menu(
 
         let cmd =
             crate::presentation::windows::window_state::popup_host::open(builder, window, (px, py));
-        if cmd == EJECT_ITEM_ID {
+        let chosen = cmd.checked_sub(1).and_then(|i| actions.into_iter().nth(i));
+        if let Some(action) = chosen {
             let top = GetAncestor(window, GA_ROOT);
             if !top.0.is_null() {
-                crate::presentation::windows::main_window::app_message::post_app_message(
-                    top,
-                    crate::presentation::windows::main_window::app_message::AppMessage::EjectDriveRequested {
+                use crate::presentation::windows::main_window::app_message::{
+                    AppMessage, post_app_message,
+                };
+                let message = match action {
+                    DriveBarAction::Unmount(letter) => AppMessage::UnmountDriveRequested { letter },
+                    DriveBarAction::Eject(drive_root) => AppMessage::EjectDriveRequested {
                         drive: std::path::PathBuf::from(drive_root),
                     },
-                );
+                };
+                post_app_message(top, message);
             }
         }
         LRESULT(0)
@@ -285,25 +319,37 @@ unsafe fn notify_parent(window: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::eject_target;
+    use super::{DriveBarAction, context_actions};
 
     fn drives() -> Vec<String> {
         vec!["C:\\".to_string(), "E:\\".to_string()]
     }
 
     #[test]
-    fn eject_target_only_for_ejectable_selected_drive() {
+    fn context_actions_follow_selected_drive_kind() {
         let only_e = |c: char| c == 'E';
+        let none = |_: char| false;
+        let only_e_subst = |c: char| c == 'E';
         // 選択なし
-        assert_eq!(eject_target(&drives(), None, only_e), None);
-        // 選択が取り外し不可
-        assert_eq!(eject_target(&drives(), Some(0), only_e), None);
-        // 選択が取り外し可
+        assert!(context_actions(&drives(), None, only_e, none).is_empty());
+        // どちらでもない（C）
+        assert!(context_actions(&drives(), Some(0), only_e, none).is_empty());
+        // 取り外し可で subst でない → Eject のみ
         assert_eq!(
-            eject_target(&drives(), Some(1), only_e),
-            Some("E:\\".to_string())
+            context_actions(&drives(), Some(1), only_e, none),
+            vec![DriveBarAction::Eject("E:\\".to_string())]
+        );
+        // subst かつ取り外し可 → Unmount のみ（Eject は出さない）
+        assert_eq!(
+            context_actions(&drives(), Some(1), only_e, only_e_subst),
+            vec![DriveBarAction::Unmount('E')]
+        );
+        // subst で取り外し不可 → Unmount のみ
+        assert_eq!(
+            context_actions(&drives(), Some(1), none, only_e_subst),
+            vec![DriveBarAction::Unmount('E')]
         );
         // 範囲外
-        assert_eq!(eject_target(&drives(), Some(2), only_e), None);
+        assert!(context_actions(&drives(), Some(2), only_e, only_e_subst).is_empty());
     }
 }

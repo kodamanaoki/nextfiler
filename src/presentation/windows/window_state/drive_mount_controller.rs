@@ -114,10 +114,24 @@ impl DriveMountController {
     /// 共有する。
     pub fn letter_menu(state: &WindowState, letters: &[char]) -> Option<MenuBuilder> {
         let theme = &state.ui.theme_state.theme;
-        let mut builder = MenuBuilder::new_popup()
+        let builder = MenuBuilder::new_popup()
             .ok()?
             .with_icon_style(MenuIconStyle::from_tokens(theme.colors(), theme.scale(16)))
             .with_style(MenuPopupStyle::from_theme(theme));
+        Some(Self::add_letter_items(builder, letters))
+    }
+
+    /// 右クリックメニューのサブメニュー用。`add_submenu` へ渡す（スタイルは親から引き継ぐ）。
+    pub fn letter_submenu(
+        icon_style: Option<MenuIconStyle>,
+        letters: &[char],
+    ) -> Option<MenuBuilder> {
+        let builder = MenuBuilder::new_popup().ok()?.with_icon_style(icon_style);
+        Some(Self::add_letter_items(builder, letters))
+    }
+
+    /// 空き文字の項目（`M:`）を積む。0 件なら無効な 1 行。ポップアップとサブメニューの共通部。
+    fn add_letter_items(mut builder: MenuBuilder, letters: &[char]) -> MenuBuilder {
         let mut any = false;
         for &letter in letters {
             if let Some(id) = menu::mount_letter_cmd_id(letter) {
@@ -128,7 +142,7 @@ impl DriveMountController {
         if !any {
             builder = builder.add_disabled_item(0, &crate::fl!("mount-letter-menu-empty"));
         }
-        Some(builder)
+        builder
     }
 
     /// `folder` を `letter:` へマウントする。**マウントの唯一の合流点**。
