@@ -13,11 +13,12 @@
 //! で戻す。ノードの同一性は折り畳んでも不変な不透明ハンドル（アリーナ index）で識別するため、
 //! 非同期完了が可視リストの並び替え後に届いても正しいノードへ反映できる。
 
+use crate::application::item_condition::{ItemCondition, ItemConditionMatcher};
 use crate::application::item_model::{IconRef, ItemModel, ItemRoles, SortRole, file_item_roles};
 use crate::application::name_sort;
 use crate::domain::file_system::FileItem;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// アリーナに格納する 1 ノード。
 struct Node {
@@ -77,6 +78,15 @@ pub struct TreeItemModel {
     /// ツリーは展開/折り畳みで表示順 index が動くため、List のような表示 index キーではなく
     /// **安定なノードハンドル（アリーナ index）キー**で保持する。`data()` が placeholder へ優先適用する。
     icon_overrides: HashMap<usize, IconRef>,
+    /// 絞り込み（照合語, 条件）。`None` なら未絞り込み（#1447）。
+    ///
+    /// #1447: 絞り込みは**表示だけ**を変え、展開フラグは変えない。探索は**ロード済みノードのみ**
+    /// （未ロードの子は列挙せず、ロード要求も出さない）。絞り込み中は展開フラグを無視して
+    /// 「自身が一致、または一致する子孫を持つ」ノードだけを `visible` に積む。
+    filter: Option<(String, ItemCondition)>,
+    /// 絞り込み中に「表示中の子を 1 つ以上持つ」ノード（`rebuild_visible` で前計算）。
+    /// 未絞り込み時は空。
+    filter_parents: HashSet<usize>,
 }
 
 impl TreeItemModel {
@@ -90,6 +100,8 @@ impl TreeItemModel {
             sort: SortRole::default(),
             natural: name_sort::natural_sort_enabled(),
             icon_overrides: HashMap::new(),
+            filter: None,
+            filter_parents: HashSet::new(),
         };
         let root_indices: Vec<usize> = roots
             .into_iter()
@@ -147,11 +159,81 @@ impl TreeItemModel {
     /// 展開ノードをプレオーダーでたどり `visible` を作り直す。
     fn rebuild_visible(&mut self) {
         let mut visible = Vec::new();
-        let roots = self.roots.clone();
-        for root in roots {
-            self.push_visible(root, &mut visible);
+        let mut parents = HashSet::new();
+        if let Some((_, cond)) = &self.filter {
+            let matcher = cond.matcher();
+            for &root in &self.roots {
+                self.push_filtered(root, &matcher, &mut visible, &mut parents);
+            }
+        } else {
+            for &root in &self.roots {
+                self.push_visible(root, &mut visible);
+            }
         }
         self.visible = visible;
+        self.filter_parents = parents;
+    }
+
+    /// 絞り込み用の `push_visible`（#1447）。展開フラグを無視してロード済みの子を全部辿り、
+    /// 自身が一致または一致する子孫を持つときだけ積む。積んだら `true`。
+    /// 子を積んだノードは `parents` へ記録する。
+    fn push_filtered(
+        &self,
+        node: usize,
+        cond: &ItemConditionMatcher<'_>,
+        out: &mut Vec<usize>,
+        parents: &mut HashSet<usize>,
+    ) -> bool {
+        let item = &self.nodes[node].item;
+        let self_match = cond.matches(item, &item.name.to_lowercase());
+        let pos = out.len();
+        out.push(node);
+        for &child in &self.nodes[node].children {
+            self.push_filtered(child, cond, out, parents);
+        }
+        let has_shown_child = out.len() > pos + 1;
+        if has_shown_child {
+            parents.insert(node);
+        }
+        if !self_match && !has_shown_child {
+            out.truncate(pos);
+            return false;
+        }
+        true
+    }
+
+    /// 絞り込みを設定する（#1447）。`query` が `None`・空白のみ・解釈後に条件が 1 つも残らない
+    /// ときは解除（`FileItemModel::set_filter` と同じ判定）。展開フラグは変えない。
+    pub fn set_filter(&mut self, query: Option<&str>) {
+        self.filter = query.and_then(|q| {
+            let trimmed = q.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let condition = ItemCondition::parse(trimmed).condition;
+            (!condition.is_empty()).then_some((trimmed.to_string(), condition))
+        });
+        self.rebuild_visible();
+    }
+
+    /// 現在の照合語（trim 済み）。絞り込み無効なら `None`。
+    pub fn filter_query(&self) -> Option<&str> {
+        self.filter.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    /// ノード `node` が構造上可視か（存在し、全祖先が展開済み。ルートは常に真）。
+    /// 絞り込みとは無関係で、未絞り込み時は `visible_index_of(node).is_some()` と一致する。
+    pub fn is_structurally_visible(&self, node: usize) -> bool {
+        let Some(mut n) = self.nodes.get(node) else {
+            return false;
+        };
+        while let Some(parent) = n.parent {
+            n = &self.nodes[parent];
+            if !n.expanded {
+                return false;
+            }
+        }
+        true
     }
 
     /// `node` を可視へ積み、展開済みなら子も再帰的に積む。
@@ -526,9 +608,18 @@ impl ItemModel for TreeItemModel {
         // 展開トグル（▶）を出すか: ディレクトリで、かつ「未ロード（中身不明）」または
         // 「ロード済みで子あり」のとき。ロード済みで子が 0 件なら末端として三角を出さない
         // （ネイティブ TreeView と同じ）。
-        let has_expander = node.expandable && (!node.loaded || !node.children.is_empty());
+        let (has_expander, expanded) = if self.filter.is_some() {
+            // 絞り込み中（#1447）: 表示中の子があるノードだけ、祖先として展開済みに描く。
+            let shown = self.filter_parents.contains(&arena);
+            (shown, shown)
+        } else {
+            (
+                node.expandable && (!node.loaded || !node.children.is_empty()),
+                node.expanded,
+            )
+        };
         // ツリーは「場所」列（#653）を持たないため show_location は常に false。
-        let mut roles = file_item_roles(&node.item, node.level, has_expander, node.expanded, false);
+        let mut roles = file_item_roles(&node.item, node.level, has_expander, expanded, false);
         // 非同期解決済みの実アイコンがあれば placeholder へ優先適用する。
         if let Some(&icon) = self.icon_overrides.get(&arena) {
             roles.icon = icon;
@@ -555,12 +646,22 @@ impl ItemModel for TreeItemModel {
         TreeItemModel::set_natural_sort(self, natural)
     }
 
+    fn is_filtered(&self) -> bool {
+        self.filter.is_some()
+    }
+
     fn is_expanded(&self, index: usize) -> bool {
-        self.arena_index(index)
-            .is_some_and(|arena| self.nodes[arena].expanded)
+        // 絞り込み中は常に false（←キーが親へ移れるように, #1447）。
+        self.filter.is_none()
+            && self
+                .arena_index(index)
+                .is_some_and(|arena| self.nodes[arena].expanded)
     }
 
     fn set_expanded(&mut self, index: usize, expanded: bool) {
+        if self.filter.is_some() {
+            return;
+        }
         let Some(arena) = self.arena_index(index) else {
             return;
         };
@@ -1150,5 +1251,158 @@ mod tests {
         assert_eq!(model.count(), 1);
         assert!(!model.is_node_loaded(node));
         assert!(!model.is_node_expanded(node));
+    }
+
+    /// root( a( a1.txt, a2.log ), b( b1.txt ), c.log ) を全展開で組む。
+    fn filter_fixture() -> (TreeItemModel, usize, usize, usize) {
+        let mut m = TreeItemModel::new(vec![dir("root")]);
+        let root = m.root_nodes()[0];
+        m.set_node_expanded(root, true);
+        let k = m.set_node_children(root, vec![dir("a"), dir("b"), file("c.log", 1)]);
+        let (a, b) = (k[0], k[1]);
+        m.set_node_expanded(a, true);
+        m.set_node_children(a, vec![file("a1.txt", 1), file("a2.log", 1)]);
+        m.set_node_expanded(b, true);
+        m.set_node_children(b, vec![file("b1.txt", 1)]);
+        (m, root, a, b)
+    }
+
+    #[test]
+    fn tree_filter_shows_matches_and_their_ancestors_only() {
+        let (mut m, ..) = filter_fixture();
+        m.set_filter(Some("a1"));
+        assert_eq!(names(&m), vec!["root", "a", "a1.txt"]);
+    }
+
+    #[test]
+    fn tree_filter_searches_collapsed_but_loaded_subtrees() {
+        let (mut m, _root, a, _b) = filter_fixture();
+        m.set_node_expanded(a, false);
+        assert!(!names(&m).contains(&"a1.txt".to_string()));
+        m.set_filter(Some("a1"));
+        assert_eq!(names(&m), vec!["root", "a", "a1.txt"]);
+        assert!(!m.is_node_expanded(a), "展開フラグは変えない");
+    }
+
+    #[test]
+    fn tree_filter_does_not_search_unloaded_children() {
+        let mut m = TreeItemModel::new(vec![dir("a"), dir("zzz")]);
+        m.set_filter(Some("zzz"));
+        assert_eq!(names(&m), vec!["zzz"]);
+        assert!(m.pending_load(0).is_none());
+        m.set_filter(Some("q"));
+        assert_eq!(m.count(), 0);
+    }
+
+    #[test]
+    fn clearing_tree_filter_restores_the_previous_visible_list() {
+        let (mut m, root, a, b) = filter_fixture();
+        m.set_node_expanded(b, false);
+        let before = names(&m);
+        let flags: Vec<bool> = [root, a, b]
+            .iter()
+            .map(|&n| m.is_node_expanded(n))
+            .collect();
+        m.set_filter(Some("b1"));
+        assert_ne!(names(&m), before);
+        m.set_filter(None);
+        assert_eq!(names(&m), before);
+        let after: Vec<bool> = [root, a, b]
+            .iter()
+            .map(|&n| m.is_node_expanded(n))
+            .collect();
+        assert_eq!(flags, after);
+    }
+
+    #[test]
+    fn set_children_while_filtered_reveals_new_matches() {
+        let (mut m, _root, _a, b) = filter_fixture();
+        m.set_filter(Some("new"));
+        assert_eq!(m.count(), 0);
+        m.set_node_children(b, vec![file("new.txt", 1)]);
+        assert_eq!(names(&m), vec!["root", "b", "new.txt"]);
+    }
+
+    #[test]
+    fn set_expanded_is_a_no_op_while_filtered() {
+        let (mut m, _root, a, _b) = filter_fixture();
+        m.set_filter(Some("a1"));
+        m.set_expanded(1, false);
+        m.toggle(1);
+        assert!(m.is_node_expanded(a));
+        assert_eq!(names(&m), vec!["root", "a", "a1.txt"]);
+    }
+
+    #[test]
+    fn is_expanded_is_false_while_filtered() {
+        let (mut m, ..) = filter_fixture();
+        assert!(m.is_expanded(0));
+        m.set_filter(Some("a1"));
+        assert!(!m.is_expanded(0));
+        assert!(!m.is_expanded(1));
+    }
+
+    #[test]
+    fn data_reports_expander_only_for_nodes_with_shown_children_while_filtered() {
+        let (mut m, ..) = filter_fixture();
+        m.set_filter(Some("a1"));
+        let roles: Vec<_> = (0..m.count()).map(|i| m.data(i).unwrap()).collect();
+        assert!(roles[0].expandable && roles[0].expanded);
+        assert!(roles[1].expandable && roles[1].expanded);
+        assert!(!roles[2].expandable && !roles[2].expanded);
+        // 一致するが表示中の子を持たないフォルダーには展開記号を出さない。
+        let mut m2 = TreeItemModel::new(vec![dir("x")]);
+        m2.set_filter(Some("x"));
+        let r = m2.data(0).unwrap();
+        assert!(!r.expandable && !r.expanded);
+    }
+
+    #[test]
+    fn structural_visibility_ignores_the_filter() {
+        let (mut m, root, a, b) = filter_fixture();
+        let a1 = m.node_children(a)[0];
+        let b1 = m.node_children(b)[0];
+        m.set_node_expanded(b, false);
+        m.set_filter(Some("zzz"));
+        assert_eq!(m.count(), 0);
+        assert!(m.is_structurally_visible(root));
+        assert!(
+            m.is_structurally_visible(a1),
+            "絞り込みで隠れても構造上は可視"
+        );
+        assert!(m.is_structurally_visible(b));
+        assert!(!m.is_structurally_visible(b1), "畳まれた配下は偽");
+        assert!(!m.is_structurally_visible(9999));
+        m.set_filter(None);
+        for n in [root, a, b, a1, b1] {
+            assert_eq!(
+                m.is_structurally_visible(n),
+                m.visible_index_of(n).is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn empty_condition_is_unfiltered() {
+        let (mut m, ..) = filter_fixture();
+        let all = names(&m);
+        m.set_filter(Some("content:x"));
+        assert!(!m.is_filtered());
+        assert_eq!(names(&m), all);
+    }
+
+    #[test]
+    fn is_filtered_reflects_query() {
+        let (mut m, ..) = filter_fixture();
+        assert!(!m.is_filtered());
+        assert_eq!(m.filter_query(), None);
+        m.set_filter(Some("  a1 "));
+        assert!(m.is_filtered());
+        assert_eq!(m.filter_query(), Some("a1"));
+        m.set_filter(Some("   "));
+        assert!(!m.is_filtered());
+        m.set_filter(Some("a1"));
+        m.set_filter(None);
+        assert!(!m.is_filtered());
     }
 }
