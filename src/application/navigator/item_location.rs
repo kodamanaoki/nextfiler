@@ -63,8 +63,8 @@ pub fn canonical_url_of(current: &VirtualPath, name: &str, path: &Path) -> Optio
 pub fn child_location_of(current: &VirtualPath, name: &str, path: &Path) -> Option<VirtualPath> {
     // 検索結果の行が持つのは**基底 FS の境界パス**で、それ自身の正規 URL ではない（#1774）。
     // 基点は 1 つに決まっているので、そこからロケーションを復元する。
-    if let VirtualPath::Search { base, .. } = current {
-        return Some(base.sibling_from_fs_path(path));
+    if let VirtualPath::Search { .. } = current {
+        return Some(row_location_of(current, path));
     }
     // 項目ごとに出所 FS が違う一覧（`pinned://` / `tag://{id}`）の項目は、それ自身が完全な
     // ロケーション。復元する基点が無い代わりに、行の値がすでに正規 URL になっている。
@@ -84,6 +84,24 @@ pub fn child_location_of(current: &VirtualPath, name: &str, path: &Path) -> Opti
             .join(name)
             .unwrap_or_else(|| VirtualPath::from_string(&path.to_string_lossy())),
     })
+}
+
+/// 一覧の 1 行が持つ `path`（FS 境界パス）を、**行が持つ表示形を保ったまま**ロケーションへ直す。
+///
+/// 接続型 FS（SFTP / FTP / WebDAV / S3）とアーカイブの行は `/home/alice/a.txt` や書庫内パス
+/// `sub/f.txt` という**境界形**を持ち、`VirtualPath::from_string` で読むと `Physical` に化けて
+/// スキーム・ホスト・ポートを失う。カレント（検索結果なら基点）から組めば所在が残る。
+///
+/// [`child_location_of`] との使い分け: あちらは同一性キー用で、`join(name)` で子を組み直し、
+/// 組めない場所は `None` にする。こちらは**行の値を信じる全域規則**で、境界形と正規 URL が
+/// 食い違う FS だけを組み直し、他は `from_string` に落ちる（値は従来と同一）。Physical の
+/// `\\?\` や Graph の `webUrl` を `join(name)` で組み直さないのはそのため。`None` は返さない
+/// （Shell やセクション見出しも `from_string` に落ちる＝従来どおり）。
+pub fn row_location_of(current: &VirtualPath, path: &Path) -> VirtualPath {
+    match current {
+        VirtualPath::Search { base, .. } => base.sibling_from_fs_path(path),
+        _ => current.sibling_from_fs_path(path),
+    }
 }
 
 /// 自動付与ルールの「場所」の限定（#1455）を判定するための**祖先の証人**。
@@ -1103,5 +1121,88 @@ mod tests {
         let current = physical(r"C:\work");
         let row = item("a.txt", r"C:\work\a.txt");
         assert_eq!(search_hit_parent(&current, &row), None);
+    }
+
+    // ---- 行の境界パスからのロケーション（#2434）----
+
+    #[test]
+    fn row_location_keeps_sftp_scheme_host_and_port() {
+        let current = VirtualPath::from_string("sftp://alice@host:22/home/alice");
+        let loc = row_location_of(&current, Path::new("/home/alice/a.txt"));
+        assert!(matches!(loc, VirtualPath::Sftp { .. }), "{loc:?}");
+        assert_eq!(
+            loc.to_canonical_url(),
+            VirtualPath::from_string("sftp://alice@host:22/home/alice/a.txt").to_canonical_url()
+        );
+    }
+
+    #[test]
+    fn row_location_keeps_s3_endpoint_and_access_key() {
+        let current = VirtualPath::from_string("s3://AKIA@s3.example.com:443/my-bucket/dir");
+        let loc = row_location_of(&current, Path::new("/my-bucket/dir/a.txt"));
+        assert!(matches!(loc, VirtualPath::S3 { .. }), "{loc:?}");
+        assert_eq!(
+            loc.to_canonical_url(),
+            VirtualPath::from_string("s3://AKIA@s3.example.com:443/my-bucket/dir/a.txt")
+                .to_canonical_url()
+        );
+    }
+
+    #[test]
+    fn row_location_in_an_archive_keeps_the_archive_path() {
+        let current = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\a.zip"))),
+            internal_path: PathBuf::from("sub"),
+        };
+        assert_eq!(
+            row_location_of(&current, Path::new("sub/f.txt")),
+            VirtualPath::Archive {
+                archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\a.zip"))),
+                internal_path: PathBuf::from("sub/f.txt"),
+            }
+        );
+    }
+
+    #[test]
+    fn row_location_in_a_search_is_rebuilt_from_the_base() {
+        let base = VirtualPath::from_string("sftp://alice@host:22/home/alice");
+        let current = search_over(&base);
+        let loc = row_location_of(&current, Path::new("/home/alice/x/a.txt"));
+        assert!(matches!(loc, VirtualPath::Sftp { .. }), "{loc:?}");
+        assert_eq!(
+            loc,
+            base.sibling_from_fs_path(Path::new("/home/alice/x/a.txt"))
+        );
+    }
+
+    /// `from_string` に落ちる場所では値が従来と同一（退行の見張り）。
+    #[test]
+    fn row_location_is_unchanged_where_the_boundary_form_is_canonical() {
+        let cases: &[(VirtualPath, &str)] = &[
+            (VirtualPath::from_string(r"C:\a"), r"C:\a\b.txt"),
+            (VirtualPath::from_string(r"C:\a"), r"\\?\C:\a\b.txt"),
+            (
+                VirtualPath::from_string("https://contoso-my.sharepoint.com/personal/u/Documents"),
+                "https://contoso-my.sharepoint.com/personal/u/Documents/r.xlsx",
+            ),
+            (
+                VirtualPath::from_string("gdrive://root:Google%20Drive/fld123:報告"),
+                "gdrive://abc123",
+            ),
+            (
+                VirtualPath::Shell(
+                    crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+                ),
+                r"C:\$Recycle.Bin\S-1-5-21\$Ra.txt",
+            ),
+            (physical("pinned://"), r"C:\work\a.txt"),
+        ];
+        for (current, path) in cases {
+            assert_eq!(
+                row_location_of(current, Path::new(path)),
+                VirtualPath::from_string(path),
+                "{current:?} / {path}"
+            );
+        }
     }
 }

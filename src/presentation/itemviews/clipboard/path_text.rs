@@ -42,6 +42,7 @@
 //! （`file_operation_controller`）が組み立て直さないようにしてある——落とすと壊れるのが
 //! 「貼り付けたテキストが 404 を指す」という、テストを持たない側の症状だったため（#1859）。
 
+use crate::application::navigator::row_location_of;
 use crate::domain::cloud_web_url::{
     BoxItemKind, box_web_url, google_drive_web_url, webdav_web_url,
 };
@@ -191,15 +192,17 @@ impl SelectedEntry {
     /// 種別を運び忘れても壊れるのは「貼り付けたテキストのリンク先」だけで、コンパイラも
     /// 既存のテストも黙る（#1859 で実際にそうなった）。
     ///
-    /// パスは `FileItem::path`（クラウドでは `box://{id}` のような正規 URL）から
-    /// [`VirtualPath`] を復元する。`is_dir` は [`FileType::is_dir`]——`..`
-    /// （`FileType::ParentDir`）も真になるが、呼び出し側の `get_selected_file_items` が
-    /// 先に除いているので届かない。
+    /// `FileItem::path` は FS **境界パス**（SFTP の `/home/alice/a.txt`、書庫内の `sub/f.txt`）で、
+    /// そのスキーム・ホストを持たない。所在は一覧を表示しているカレント `current` から
+    /// [`row_location_of`] で組む（`from_string` で読むと `Physical` に化ける, #2434）。
+    ///
+    /// `is_dir` は [`FileType::is_dir`]——`..`（`FileType::ParentDir`）も真になるが、
+    /// 呼び出し側の `get_selected_file_items` が先に除いているので届かない。
     ///
     /// [`FileType::is_dir`]: crate::domain::file_system::FileType::is_dir
-    pub fn from_file_item(item: FileItem) -> Self {
+    pub fn from_file_item(item: FileItem, current: &VirtualPath) -> Self {
         Self {
-            path: VirtualPath::from_string(&item.path.to_string_lossy()),
+            path: row_location_of(current, &item.path),
             name: item.name,
             is_dir: item.file_type.is_dir(),
             subkind: item.subkind,
@@ -481,7 +484,7 @@ mod tests {
             0,
         )
         .with_subkind(Some(ItemSubkind::Bookmark));
-        let selected = SelectedEntry::from_file_item(item);
+        let selected = SelectedEntry::from_file_item(item, &box_root());
         assert_eq!(selected.subkind, Some(ItemSubkind::Bookmark));
         assert!(!selected.is_dir);
         assert_eq!(
@@ -499,9 +502,61 @@ mod tests {
             0,
         );
         assert_eq!(
-            text(&[SelectedEntry::from_file_item(plain)], PathTextKind::Full),
+            text(
+                &[SelectedEntry::from_file_item(plain, &box_root())],
+                PathTextKind::Full
+            ),
             "https://app.box.com/file/123"
         );
+    }
+
+    fn box_root() -> VirtualPath {
+        VirtualPath::Box {
+            segments: vec![("0".into(), "Box".into())],
+        }
+    }
+
+    fn row(name: &str, path: &str) -> FileItem {
+        use crate::domain::file_system::FileType;
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(path),
+            FileType::File,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// 接続型 FS の行は境界パスを持つ。`from_string` で読むと Physical になり、貼り付けた
+    /// テキストからスキーム・ホスト・ポートが落ちる（#2434）。
+    #[test]
+    fn from_file_item_on_sftp_keeps_scheme_host_port() {
+        let current = VirtualPath::from_string("sftp://alice@host:22/home/alice");
+        let entry = SelectedEntry::from_file_item(row("a.txt", "/home/alice/a.txt"), &current);
+        assert_eq!(
+            text(std::slice::from_ref(&entry), PathTextKind::Full),
+            VirtualPath::from_string("sftp://alice@host:22/home/alice/a.txt").address_bar_path()
+        );
+        let full = text(std::slice::from_ref(&entry), PathTextKind::Full);
+        assert!(full.starts_with("sftp://"), "{full}");
+        assert!(full.contains("host"), "{full}");
+        // 親フォルダーのコピーも SFTP の URL になる。
+        let parent = text(&[entry], PathTextKind::Parent);
+        assert!(parent.starts_with("sftp://"), "{parent}");
+        assert!(parent.ends_with("/home/alice"), "{parent}");
+    }
+
+    #[test]
+    fn from_file_item_in_an_archive_becomes_a_canonical_url() {
+        let current = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\a.zip"))),
+            internal_path: PathBuf::from("sub"),
+        };
+        let entry = SelectedEntry::from_file_item(row("f.txt", "sub/f.txt"), &current);
+        let full = text(&[entry], PathTextKind::Full);
+        assert!(full.starts_with("archive://"), "{full}");
+        assert!(full.contains("f.txt"), "{full}");
     }
 
     #[test]

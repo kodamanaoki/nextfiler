@@ -81,9 +81,11 @@ impl ListExportController {
         if items.is_empty() {
             return None;
         }
-        let mode = DescentMode::of(pane.get_current_path(), pane.get_current_fs());
+        let current = pane.get_current_path().clone();
+        let mode = DescentMode::of(&current, pane.get_current_fs());
         let navigator = &mut pane.active_tab_mut().navigator;
-        let (targets, recursion) = build_targets(items, mode, |vpath| navigator.resolve_fs(vpath));
+        let (targets, recursion) =
+            build_targets(items, mode, &current, |vpath| navigator.resolve_fs(vpath));
         let has_dirs = targets.iter().any(|t| t.item.is_dir());
         let dialog = ExportDialogRequest {
             item_count: targets.len(),
@@ -223,13 +225,16 @@ pub(crate) fn completion_toast(
 }
 
 /// 「パス」列の文字列。クリップボードへのパスのコピー（`path_text`）と同じ規則で、
-/// ローカルは実パス、アーカイブ内・クラウドは正規 URL / webUrl になる。
+/// ローカルは実パス、アーカイブ内・クラウド・接続型 FS は正規 URL / webUrl になる。
+///
+/// `location` は**その行の所在**（ジョブが組む。[`DisplayPathFn`](crate::application::list_export::DisplayPathFn)）。
+/// 項目の `path` は FS 境界のパスで、SFTP などではスキームが落ちているので、ここでは読まない。
 ///
 /// ジョブのスレッドから呼ばれる（配下の行もこれで作る）。`path_text` は `VirtualPath` を
 /// 文字列にするだけで UI の状態に触れない。
-pub(crate) fn display_path(item: &FileItem) -> String {
+pub(crate) fn display_path(location: &VirtualPath, item: &FileItem) -> String {
     crate::presentation::itemviews::clipboard::path_text::path_text(
-        &VirtualPath::from_string(&item.path.to_string_lossy()),
+        location,
         item.is_dir(),
         item.subkind,
     )
@@ -267,9 +272,14 @@ impl DescentMode {
 /// **項目ごとに引く一覧で 1 件でも引けなければ、再帰そのものを無効にする**（全行の手段を
 /// 外す）——引けた分だけ降りると、利用者が選んだうちの一部のフォルダーだけが黙って中身抜きに
 /// なる。`resolve` は `Navigator::resolve_fs`（テストでは差し替える）。
+///
+/// 各行の所在（[`ExportTarget::location`]）もここで確定する。`PerItem` の行は正規 URL を
+/// 持つのでそれを読み、それ以外は `current`（検索なら基点）から組む——行の `path` は FS 境界の
+/// パスで、接続型 FS・アーカイブでは `from_string` で読むとスキームが落ちる（#2434）。
 pub(crate) fn build_targets(
     items: Vec<FileItem>,
     mode: DescentMode,
+    current: &VirtualPath,
     mut resolve: impl FnMut(&VirtualPath) -> Result<Arc<dyn FileSystem>, AppError>,
 ) -> (Vec<ExportTarget>, Recursion) {
     let mut recursion = match mode {
@@ -278,26 +288,33 @@ pub(crate) fn build_targets(
     };
     let mut targets = Vec::with_capacity(items.len());
     for item in items {
+        let location = match &mode {
+            DescentMode::PerItem => VirtualPath::from_string(&item.path.to_string_lossy()),
+            DescentMode::PaneFs(_) | DescentMode::Search => {
+                crate::application::navigator::row_location_of(current, &item.path)
+            }
+        };
         let source = match &mode {
             _ if !item.is_dir() => None,
             DescentMode::Search => None,
             DescentMode::PaneFs(fs) => Some((fs.clone(), item.path.clone())),
-            DescentMode::PerItem => {
-                let vpath = VirtualPath::from_string(&item.path.to_string_lossy());
-                match resolve(&vpath) {
-                    Ok(fs) => Some((fs, vpath.fs_boundary_path())),
-                    Err(e) => {
-                        log::warn!(
-                            "一覧エクスポート: 項目 {} の FS を解決できない: {e}",
-                            item.name
-                        );
-                        recursion = Recursion::Unresolvable;
-                        None
-                    }
+            DescentMode::PerItem => match resolve(&location) {
+                Ok(fs) => Some((fs, location.fs_boundary_path())),
+                Err(e) => {
+                    log::warn!(
+                        "一覧エクスポート: 項目 {} の FS を解決できない: {e}",
+                        item.name
+                    );
+                    recursion = Recursion::Unresolvable;
+                    None
                 }
-            }
+            },
         };
-        targets.push(ExportTarget { item, source });
+        targets.push(ExportTarget {
+            item,
+            location,
+            source,
+        });
     }
     if recursion != Recursion::Available {
         for target in &mut targets {
@@ -318,6 +335,10 @@ mod tests {
         FileItem::new(name, PathBuf::from(path), file_type, 1, None, 0)
     }
 
+    fn local_current() -> VirtualPath {
+        VirtualPath::from_string(r"C:\work")
+    }
+
     fn mock_fs() -> Arc<dyn FileSystem> {
         Arc::new(MockFileSystem::new(vec![]))
     }
@@ -331,6 +352,7 @@ mod tests {
                 item("gdrive://zzz:missing", FileType::Directory),
             ],
             DescentMode::PerItem,
+            &local_current(),
             |vpath| {
                 if vpath.to_canonical_url().starts_with("gdrive") {
                     Err(AppError::PathNotFound("unresolvable".to_string()))
@@ -356,6 +378,7 @@ mod tests {
                 item(r"C:\a.txt", FileType::File),
             ],
             DescentMode::PerItem,
+            &local_current(),
             |vpath| {
                 asked.push(vpath.to_canonical_url());
                 Ok(mock_fs())
@@ -373,6 +396,7 @@ mod tests {
         let (targets, recursion) = build_targets(
             vec![item(r"C:\dir", FileType::Directory)],
             DescentMode::Search,
+            &local_current(),
             |_| panic!("検索結果で FS を引いてはならない"),
         );
         assert_eq!(recursion, Recursion::SearchResults);
@@ -394,6 +418,60 @@ mod tests {
             DescentMode::of(&local, mock_fs()),
             DescentMode::PaneFs(_)
         ));
+    }
+
+    fn sftp_current() -> VirtualPath {
+        VirtualPath::from_string("sftp://alice@host:22/home/alice")
+    }
+
+    /// 通常の一覧（SFTP）: 行の `path` は境界パスだが、所在はカレントから組まれて Sftp になる
+    /// （`from_string` で読むと Physical に化けてスキームが落ちる、#2434）。
+    #[test]
+    fn pane_fs_row_location_is_built_from_the_current_location() {
+        let (targets, _) = build_targets(
+            vec![item("/home/alice/dir", FileType::Directory)],
+            DescentMode::PaneFs(mock_fs()),
+            &sftp_current(),
+            |_| panic!("PaneFs では FS を引かない"),
+        );
+        assert_eq!(
+            targets[0].location,
+            VirtualPath::from_string("sftp://alice@host:22/home/alice/dir")
+        );
+        assert!(matches!(targets[0].location, VirtualPath::Sftp { .. }));
+    }
+
+    /// 検索結果（基点が SFTP）: 所在は基点から組まれる。
+    #[test]
+    fn search_row_location_is_built_from_the_search_base() {
+        let current = VirtualPath::Search {
+            base: Box::new(sftp_current()),
+            query: Box::new(crate::domain::virtual_path::SearchQuery::new("x")),
+        };
+        let (targets, _) = build_targets(
+            vec![item("/home/alice/dir/a.txt", FileType::File)],
+            DescentMode::Search,
+            &current,
+            |_| panic!("検索結果で FS を引いてはならない"),
+        );
+        assert_eq!(
+            targets[0].location,
+            VirtualPath::from_string("sftp://alice@host:22/home/alice/dir/a.txt")
+        );
+    }
+
+    /// 項目ごとに引く一覧: 行の `path` は正規 URL なので、そのまま所在になる。
+    #[test]
+    fn per_item_row_location_is_the_row_url() {
+        let url = "sftp://alice@host:22/home/alice/dir";
+        let (targets, _) = build_targets(
+            vec![item(url, FileType::Directory)],
+            DescentMode::PerItem,
+            &local_current(),
+            |_| Ok(mock_fs()),
+        );
+        assert_eq!(targets[0].location, VirtualPath::from_string(url));
+        assert!(matches!(targets[0].location, VirtualPath::Sftp { .. }));
     }
 
     /// 完了の知らせ: 成功は info、読めない枝があれば warning、失敗・キャンセルは出さない。
