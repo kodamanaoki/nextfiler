@@ -149,8 +149,10 @@ pub fn mount(letter: char, target: &Path) -> Result<(), MountError> {
 pub fn unmount(letter: char) -> Result<(), UnmountError> {
     let letter = normalize_letter(letter).ok_or(UnmountError::InvalidLetter(letter))?;
     let mut raw = query_first_definition(letter).ok_or(UnmountError::NotMounted)?;
-    let prefix: Vec<u16> = r"\??\".encode_utf16().collect();
-    if !raw.starts_with(&prefix) {
+    // subst かどうかの判定は [`subst_target`]（＝ UI の掲載条件）と同じ 1 つの規則で行う。
+    // `\??\` 始まりだけで通すと、`\??\Volume{…}\` のように UI には「解除」を出さない定義を
+    // コマンドやメッセージ経由で外せてしまう。
+    if parse_subst_target(&OsString::from_wide(&raw).to_string_lossy()).is_none() {
         return Err(UnmountError::NotSubst);
     }
     raw.push(0);

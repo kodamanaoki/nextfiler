@@ -923,15 +923,17 @@ impl MainWindowActions {
                     // フォルダーを知らない）。引き当てられなくても流さない。
                     let mount_letter = menu::mount_letter_of_cmd(cmd);
 
-                    move || match shell {
+                    move || {
+                        match shell {
                         Some(scm) => scm.invoke(cmd as u32, window),
                         // シェルの id は自前のディスパッチ表に無い。装着が外れていた場合は
                         // **何もしない**（`WM_COMMAND` へ回すと無関係のコマンドに化ける）。
                         // ユーザーコマンドは上で実行済み。
                         None if is_shell || is_user_command => {}
                         None if mount_letter.is_some() => {
-                            if let (Some(letter), Some((folder, letters))) = (mount_letter, mount)
-                                && letters.contains(&letter)
+                            if let Some((folder, letters)) = mount
+                                && let Some(letter) =
+                                    crate::presentation::windows::window_state::drive_mount_controller::chosen_mount_letter(cmd, &letters)
                             {
                                 crate::presentation::windows::main_window::app_message::post_app_message(
                                     window,
@@ -941,6 +943,7 @@ impl MainWindowActions {
                         }
                         // 独自項目: 従来どおり `WM_COMMAND` へ回す。
                         None => popup_host::forward_as_command(window, cmd),
+                    }
                     }
                 },
             );

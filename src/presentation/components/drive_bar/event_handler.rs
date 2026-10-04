@@ -114,11 +114,12 @@ pub(crate) fn context_actions(
     }
 }
 
-/// WM_CONTEXTMENU ハンドラー（#1495）。バーが表示している選択中のドライブが取り外し可能なら、
-/// 「ドライブの安全な取り外し」1 項目のポップアップを出し、選ばれたらトップレベル窓へ
+/// WM_CONTEXTMENU ハンドラー（#1495 / #1414）。バーが表示している選択中のドライブに対して
+/// [`context_actions`] が決めた項目（`subst` なら「マウント解除」、取り外し可能なら「ドライブの
+/// 安全な取り外し」）のポップアップを出し、選ばれたらトップレベル窓へ `UnmountDriveRequested` /
 /// `EjectDriveRequested` を投函する（`WindowState` を持たない子窓なので `post` で渡す）。
 ///
-/// 取り外せない・未選択のときは何も出さず `LRESULT(0)` で握りつぶす。`DefWindowProc` へ流すと
+/// 出す項目が無い・未選択のときは何も出さず `LRESULT(0)` で握りつぶす。`DefWindowProc` へ流すと
 /// 親（メインウィンドウ）へ転送されるが、そこはバー上の右クリックに対してメニューを持たない
 /// （ツリー以外のヒットは何も出さない）ので、流しても結果は同じ。
 pub(crate) unsafe fn handle_context_menu(

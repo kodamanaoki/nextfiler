@@ -24,7 +24,7 @@
 //! 開くのは投函の先（[`DriveMountController::open_letter_popup`]）。
 
 use super::popup_host::{self, PopupRequest};
-use super::{FileOperationController, WindowState};
+use super::{FileOperationController, FsInvalidation, FsInvalidationController, WindowState};
 use crate::application::removable_drives;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::dos_device::{self, MountError, UnmountError};
@@ -91,9 +91,7 @@ impl DriveMountController {
                     Some(PopupRequest::new(builder, window, anchor).with_data((folder, letters)))
                 },
                 move |_state, cmd, (folder, letters): (PathBuf, Vec<char>)| {
-                    // id は文字そのものを写すので、開いたときの一覧とずれても取り違えない。
-                    // 一覧に無い文字（帯の外・無効項目の 0）は何もしない。
-                    let letter = menu::mount_letter_of_cmd(cmd).filter(|c| letters.contains(c));
+                    let letter = chosen_mount_letter(cmd, &letters);
                     move || {
                         if let Some(letter) = letter {
                             post_app_message(
@@ -148,64 +146,74 @@ impl DriveMountController {
     /// `folder` を `letter:` へマウントする。**マウントの唯一の合流点**。
     pub fn mount(state: &mut WindowState, hwnd: HWND, folder: PathBuf, letter: char) {
         let label = format!("{}:", letter.to_ascii_uppercase());
-        let options = match dos_device::mount(letter, &folder) {
-            Ok(()) => {
-                log::info!("mounted {} as {label}", folder.display());
-                ToastOptions::success(crate::fl!(
-                    "toast-mount-done",
-                    drive = label.as_str(),
-                    path = folder.display().to_string()
-                ))
-            }
-            Err(MountError::LetterInUse(_)) => {
-                log::warn!("mount of {} as {label}: letter in use", folder.display());
-                ToastOptions::warning(crate::fl!("toast-mount-in-use", drive = label.as_str()))
-            }
-            Err(error) => {
-                log::error!("mount of {} as {label} failed: {error}", folder.display());
-                ToastOptions::error(crate::fl!("toast-mount-failed", drive = label.as_str()))
-            }
-        };
-        Self::toast(state, options);
+        let result = dos_device::mount(letter, &folder);
+        match &result {
+            Ok(()) => log::info!("mounted {} as {label}", folder.display()),
+            Err(error) => log::warn!("mount of {} as {label} failed: {error}", folder.display()),
+        }
+        let outcome = mount_outcome(&result);
+        let message = toast_message(outcome.message_key(), &label, &folder.display().to_string());
+        Self::toast(state, outcome.level.options(message));
         Self::drives_changed_everywhere(state, hwnd);
     }
 
     /// `letter:` のマウントを解除する。**解除の唯一の合流点**。誰が張った `subst` でも外せる。
+    ///
+    /// 外したドライブを開いていたタブは、全窓で**実体のフォルダー側の同じ場所**へ据え直す
+    /// （[`on_unmounted`](Self::on_unmounted)）。`subst` の解除は使用中でも必ず成功し、監視は
+    /// 実体のフォルダーを掴んだままなので変更通知も来ない——放っておくと消えたパスの一覧が
+    /// 残り、次の操作で初めて失敗する。そのため実体のパスは**外す前に**読んでおく。
+    ///
+    /// 実行中のジョブは止めない。開いたハンドルは実体を指すので書き込み中のファイルは続くが、
+    /// そのジョブがこれから `letter:` のパスで開く項目は失敗し、ジョブの失敗として報告される。
     pub fn unmount(state: &mut WindowState, hwnd: HWND, letter: char) {
         let label = format!("{}:", letter.to_ascii_uppercase());
-        let options = match dos_device::unmount(letter) {
-            Ok(()) => {
-                log::info!("unmounted {label}");
-                ToastOptions::success(crate::fl!("toast-unmount-done", drive = label.as_str()))
+        let target = dos_device::subst_target(letter);
+        let result = dos_device::unmount(letter);
+        match &result {
+            Ok(()) => log::info!("unmounted {label} (was {target:?})"),
+            Err(error) => log::warn!("unmount of {label} failed: {error}"),
+        }
+        let outcome = unmount_outcome(&result);
+        let message = toast_message(outcome.message_key(), &label, "");
+        Self::toast(state, outcome.level.options(message));
+        match (result, target) {
+            (Ok(()), Some(target)) => {
+                let letter = letter.to_ascii_uppercase();
+                for other in window_registry::all() {
+                    if other != hwnd {
+                        post_app_message(
+                            other,
+                            AppMessage::DriveUnmounted {
+                                letter,
+                                target: target.clone(),
+                            },
+                        );
+                    }
+                }
+                Self::on_unmounted(state, hwnd, letter, target);
             }
-            Err(UnmountError::NotMounted) => {
-                log::info!("unmount of {label}: not mounted");
-                ToastOptions::info(crate::fl!(
-                    "toast-unmount-not-mounted",
-                    drive = label.as_str()
-                ))
-            }
-            Err(UnmountError::NotSubst) => {
-                log::warn!("unmount of {label}: not a subst mapping");
-                ToastOptions::warning(crate::fl!(
-                    "toast-unmount-not-subst",
-                    drive = label.as_str()
-                ))
-            }
-            Err(error) => {
-                log::error!("unmount of {label} failed: {error}");
-                ToastOptions::error(crate::fl!("toast-unmount-failed", drive = label.as_str()))
-            }
-        };
-        Self::toast(state, options);
-        Self::drives_changed_everywhere(state, hwnd);
+            _ => Self::drives_changed_everywhere(state, hwnd),
+        }
+    }
+
+    /// `letter:` が外れた後始末（この窓ぶん）。ドライブ表示を再同期し、そのドライブを開いて
+    /// いたタブを `target` 側の同じ場所へ据え直す（[`AppMessage::DriveUnmounted`] の受け側も
+    /// ここ）。
+    pub fn on_unmounted(state: &mut WindowState, hwnd: HWND, letter: char, target: PathBuf) {
+        refresh_drive_views(state, hwnd);
+        FsInvalidationController::invalidate(
+            state,
+            hwnd,
+            &FsInvalidation::UnmountedDrive { letter, target },
+        );
     }
 
     /// アクティブペインのカレントがあるドライブの解除を要求する（コマンドの入口）。
     ///
     /// ドライブ文字が取れなければ（クラウド・UNC・疑似ルートなど）警告トースト。取れれば
-    /// `UnmountDriveRequested` を**投函する**——ドライブバーとツリー（M3）が同じメッセージで
-    /// 合流するので、入口がどれでも `unmount` の前に同じ 1 段（メッセージ）を通る。
+    /// `UnmountDriveRequested` を**投函する**——ドライブバーとツリーの右クリックが同じ
+    /// メッセージで合流するので、入口がどれでも `unmount` の前に同じ 1 段（メッセージ）を通る。
     pub fn unmount_current_drive(state: &mut WindowState, hwnd: HWND) {
         let letter = state
             .ui
@@ -222,7 +230,7 @@ impl DriveMountController {
             }
             None => Self::toast(
                 state,
-                ToastOptions::warning(crate::fl!("toast-eject-no-drive")),
+                ToastOptions::warning(crate::fl!("toast-unmount-no-drive")),
             ),
         }
     }
@@ -242,5 +250,155 @@ impl DriveMountController {
         if let Some(toast) = &mut state.ui.toast_manager {
             toast.show(options);
         }
+    }
+}
+
+/// トーストの重さ。結果 → 文言キーの対応を純関数で持つための写し。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Success,
+    Info,
+    Warning,
+    Error,
+}
+
+impl Level {
+    fn options(self, message: String) -> ToastOptions {
+        match self {
+            Self::Success => ToastOptions::success(message),
+            Self::Info => ToastOptions::info(message),
+            Self::Warning => ToastOptions::warning(message),
+            Self::Error => ToastOptions::error(message),
+        }
+    }
+}
+
+/// 結果を知らせるトーストの文言キーと重さ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Outcome {
+    key: &'static str,
+    level: Level,
+}
+
+impl Outcome {
+    const fn new(key: &'static str, level: Level) -> Self {
+        Self { key, level }
+    }
+
+    /// 文言キー（ローダーを引かない。本文は [`toast_message`] が作る）。
+    fn message_key(&self) -> &'static str {
+        self.key
+    }
+}
+
+/// マウントの結果を知らせる文言キーと重さ。
+fn mount_outcome(result: &Result<(), MountError>) -> Outcome {
+    match result {
+        Ok(()) => Outcome::new("toast-mount-done", Level::Success),
+        Err(MountError::LetterInUse(_)) => Outcome::new("toast-mount-in-use", Level::Warning),
+        Err(MountError::InvalidLetter(_) | MountError::Os(_)) => {
+            Outcome::new("toast-mount-failed", Level::Error)
+        }
+    }
+}
+
+/// 解除の結果を知らせる文言キーと重さ。
+fn unmount_outcome(result: &Result<(), UnmountError>) -> Outcome {
+    match result {
+        Ok(()) => Outcome::new("toast-unmount-done", Level::Success),
+        Err(UnmountError::NotMounted) => Outcome::new("toast-unmount-not-mounted", Level::Info),
+        Err(UnmountError::NotSubst) => Outcome::new("toast-unmount-not-subst", Level::Warning),
+        Err(UnmountError::InvalidLetter(_) | UnmountError::Os(_)) => {
+            Outcome::new("toast-unmount-failed", Level::Error)
+        }
+    }
+}
+
+/// 文言キーを本文へ（`fl!` はリテラルのキーしか取らないため、`eject_message` と同じく
+/// キーごとに書き分ける）。`path` を使うのはマウント完了だけ。
+fn toast_message(key: &str, drive: &str, path: &str) -> String {
+    match key {
+        "toast-mount-done" => crate::fl!("toast-mount-done", drive = drive, path = path),
+        "toast-mount-in-use" => crate::fl!("toast-mount-in-use", drive = drive),
+        "toast-mount-failed" => crate::fl!("toast-mount-failed", drive = drive),
+        "toast-unmount-done" => crate::fl!("toast-unmount-done", drive = drive),
+        "toast-unmount-not-mounted" => crate::fl!("toast-unmount-not-mounted", drive = drive),
+        "toast-unmount-not-subst" => crate::fl!("toast-unmount-not-subst", drive = drive),
+        _ => crate::fl!("toast-unmount-failed", drive = drive),
+    }
+}
+
+/// 文字帯のメニューで選ばれた id を、マウントする文字へ解決する（ポップアップと一覧の
+/// 右クリックで共有）。
+///
+/// id は文字そのものを写すので、開いたときの一覧とずれても別の文字へ化けない。それでも
+/// **並べた一覧に無い文字は選ばれなかったことにする**（帯の外・無効項目の 0・帯の内でも
+/// 並べていない文字）——並べていない文字を張る経路を残さない。
+pub(crate) fn chosen_mount_letter(cmd: usize, letters: &[char]) -> Option<char> {
+    menu::mount_letter_of_cmd(cmd).filter(|c| letters.contains(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chosen_mount_letter_only_resolves_listed_letters() {
+        let listed = ['M', 'Z'];
+        let id = |c| menu::mount_letter_cmd_id(c).unwrap();
+        assert_eq!(chosen_mount_letter(id('M'), &listed), Some('M'));
+        assert_eq!(chosen_mount_letter(id('Z'), &listed), Some('Z'));
+        assert_eq!(
+            chosen_mount_letter(id('N'), &listed),
+            None,
+            "並べていない文字"
+        );
+        assert_eq!(
+            chosen_mount_letter(0, &listed),
+            None,
+            "無効項目・キャンセル"
+        );
+        assert_eq!(chosen_mount_letter(menu::IDM_MOUNT_AS_DRIVE, &listed), None);
+    }
+
+    /// 結果ごとの文言と重さ。「使用中」を失敗（error）にすると、利用者の操作で直せる状況を
+    /// 異常として見せてしまう。「マウントされていない」は既に望みの状態なので info。
+    #[test]
+    fn outcomes_map_to_their_toasts() {
+        let check = |outcome: Outcome, key: &str, level: Level| {
+            assert_eq!(outcome.message_key(), key);
+            assert_eq!(outcome.level, level, "{key}");
+        };
+        check(mount_outcome(&Ok(())), "toast-mount-done", Level::Success);
+        check(
+            mount_outcome(&Err(MountError::LetterInUse('M'))),
+            "toast-mount-in-use",
+            Level::Warning,
+        );
+        check(
+            mount_outcome(&Err(MountError::InvalidLetter('1'))),
+            "toast-mount-failed",
+            Level::Error,
+        );
+        check(
+            unmount_outcome(&Ok(())),
+            "toast-unmount-done",
+            Level::Success,
+        );
+        check(
+            unmount_outcome(&Err(UnmountError::NotMounted)),
+            "toast-unmount-not-mounted",
+            Level::Info,
+        );
+        check(
+            unmount_outcome(&Err(UnmountError::NotSubst)),
+            "toast-unmount-not-subst",
+            Level::Warning,
+        );
+        check(
+            unmount_outcome(&Err(UnmountError::InvalidLetter('1'))),
+            "toast-unmount-failed",
+            Level::Error,
+        );
     }
 }

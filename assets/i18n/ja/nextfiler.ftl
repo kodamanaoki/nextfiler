@@ -92,6 +92,7 @@ toast-unmount-done = { $drive } のマウントを解除しました
 toast-unmount-not-mounted = { $drive } はマウントされていません
 toast-unmount-not-subst = { $drive } はフォルダーのマウントで作られたものではないため、ここでは解除できません
 toast-unmount-failed = { $drive } のマウントを解除できませんでした
+toast-unmount-no-drive = 現在の場所はドライブ文字の上にありません
 mount-letter-menu-empty = 空いているドライブ文字がありません
 toast-viewer-not-configured = ビューアーアプリが登録されていません
 toast-viewer-file-only = ビューアーで開けるのはファイルだけです

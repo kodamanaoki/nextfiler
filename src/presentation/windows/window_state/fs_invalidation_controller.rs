@@ -19,10 +19,12 @@
 //! `Arc` と、転送が返す接続セッションに届かない。
 
 use super::{NavigationController, WindowState};
+use crate::application::removable_drives::drive_letter_of_path;
 use crate::domain::auth::ServiceType;
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::dialogs::connect_flow;
+use std::path::{Component, Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 
 /// 何を無効化したか。
@@ -37,6 +39,11 @@ pub enum FsInvalidation {
     /// Microsoft 365 のログアウトのように **1 回の操作で 2 種別を落とす**場合は、種別ごとに
     /// 呼ぶ（SharePoint と OneDrive for Business は別の場所として開かれている）。
     CloudService(ServiceType),
+    /// `subst` で張ったドライブ文字の解除（#1414）。`target` は解除前の実体のフォルダー。
+    ///
+    /// 他の種別と違い、**場所そのものは消えていない**（同じフォルダーが実体のパスで残る）ので、
+    /// 退避先はホームではなく実体のパスへ読み替えた同じ場所にする（[`destination`](Self::destination)）。
+    UnmountedDrive { letter: char, target: PathBuf },
 }
 
 impl FsInvalidation {
@@ -54,14 +61,68 @@ impl FsInvalidation {
             // クラウドは `VirtualPath` 側の純粋判別子で引く（#777）。OneDrive の
             // Personal / Business は URL で分かれるため、ここも自動で分かれる。
             Self::CloudService(service) => target.service_type() == Some(*service),
+            // 書庫の中も、書庫ファイルがそのドライブ上にあれば対象（多段ネストは外側まで辿る）。
+            Self::UnmountedDrive { letter, .. } => {
+                outermost_physical(target).and_then(drive_letter_of_path) == Some(*letter)
+            }
         }
+    }
+
+    /// 対象だったタブの退避先。
+    ///
+    /// 解除したドライブ（#1414）は、ドライブ上のパスを実体のフォルダーへ読み替えた**同じ場所**。
+    /// 書庫の中はその書庫ファイルを読み替える。読み替えられない形（検索結果）はホームへ倒す
+    /// ——検索の基底を差し替えても、走査済みの結果は旧パスのまま残る。
+    fn destination(&self, path: &VirtualPath) -> VirtualPath {
+        match self {
+            Self::UnmountedDrive { letter, target } => rebase_onto_target(path, *letter, target)
+                .unwrap_or_else(FsInvalidationController::home),
+            Self::Endpoints(_) | Self::CloudService(_) => FsInvalidationController::home(),
+        }
+    }
+}
+
+/// 書庫を外側まで辿った、いちばん外の物理パス。物理パスでも書庫でもなければ `None`。
+fn outermost_physical(path: &VirtualPath) -> Option<&Path> {
+    match path {
+        VirtualPath::Physical(p) => Some(p),
+        VirtualPath::Archive { archive_path, .. } => outermost_physical(archive_path),
+        _ => None,
+    }
+}
+
+/// `letter:` 上のパスを `target` 配下へ読み替える（#1414）。書庫の中は書庫ファイルの場所を
+/// 読み替えて内部パスはそのまま。`letter:` 上でない・読み替えられない形は `None`。
+fn rebase_onto_target(path: &VirtualPath, letter: char, target: &Path) -> Option<VirtualPath> {
+    match path {
+        VirtualPath::Physical(p) => {
+            if drive_letter_of_path(p) != Some(letter) {
+                return None;
+            }
+            // `E:\a\b` → `target\a\b`。ドライブ直下（`E:\`）なら実体そのもの。
+            let mut rebased = target.to_path_buf();
+            rebased.extend(
+                p.components()
+                    .skip_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir)),
+            );
+            Some(VirtualPath::Physical(rebased))
+        }
+        VirtualPath::Archive {
+            archive_path,
+            internal_path,
+        } => Some(VirtualPath::Archive {
+            archive_path: Box::new(rebase_onto_target(archive_path, letter, target)?),
+            internal_path: internal_path.clone(),
+        }),
+        _ => None,
     }
 }
 
 pub struct FsInvalidationController;
 
 impl FsInvalidationController {
-    /// 無効化されたファイルシステムを開いている**全タブ**をホームへ退避させる。
+    /// 無効化されたファイルシステムを開いている**全タブ**を退避させる（行き先は
+    /// [`FsInvalidation::destination`]。解除したドライブ以外はホーム）。
     ///
     /// アクティブタブは通常のナビゲーション（列挙あり）、背面タブは列挙せずに現在地だけを
     /// 据え直す（[`Navigator::relocate_without_listing`]）。背面タブは表示されていないので
@@ -89,23 +150,32 @@ impl FsInvalidationController {
             }
 
             for tab_index in hits.iter().copied().filter(|&i| i != active_index) {
+                let dest = invalidation.destination(
+                    state.ui.pane_manager.panes[pane_index].tabs[tab_index]
+                        .navigator
+                        .get_current_path(),
+                );
                 Self::relocate_background_tab(
                     state,
                     pane_index,
                     tab_index,
-                    Self::home(),
+                    dest,
                     "was open on an invalidated file system",
                 );
             }
 
             if hits.contains(&active_index) {
-                log::info!("pane {pane_index} was open on an invalidated file system; going home");
+                let dest = invalidation.destination(
+                    state.ui.pane_manager.panes[pane_index].tabs[active_index]
+                        .navigator
+                        .get_current_path(),
+                );
+                log::info!(
+                    "pane {pane_index} was open on an invalidated file system; going to {}",
+                    dest.to_string_lossy()
+                );
                 NavigationController::navigate_to_path_as_fallback(
-                    state,
-                    window,
-                    pane_index,
-                    Self::home(),
-                    None,
+                    state, window, pane_index, dest, None,
                 );
             }
         }
@@ -559,6 +629,90 @@ mod tests {
         assert!(!FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]).matches(&dropbox));
         assert!(
             !FsInvalidation::CloudService(ServiceType::Dropbox).matches(&sftp("nas.local", 22))
+        );
+    }
+
+    fn physical(s: &str) -> VirtualPath {
+        VirtualPath::Physical(std::path::PathBuf::from(s))
+    }
+
+    fn unmounted_e(target: &str) -> FsInvalidation {
+        FsInvalidation::UnmountedDrive {
+            letter: 'E',
+            target: std::path::PathBuf::from(target),
+        }
+    }
+
+    /// 解除したドライブ上のパスは、実体のフォルダー配下の**同じ場所**へ読み替わる（#1414）。
+    /// ドライブ直下は実体そのもの、書庫の中は書庫ファイルの場所だけを読み替える。
+    /// 読み替えを落とすと、解除のたびに開いていたタブがホームへ飛ぶ（場所は残っているのに）。
+    #[test]
+    fn unmounted_drive_paths_are_rebased_onto_the_real_folder() {
+        let inv = unmounted_e(r"C:\real\dir");
+        assert_eq!(
+            inv.destination(&physical(r"E:\a\b")),
+            physical(r"C:\real\dir\a\b")
+        );
+        assert_eq!(inv.destination(&physical(r"E:\")), physical(r"C:\real\dir"));
+        assert_eq!(
+            inv.destination(&physical(r"e:\a")),
+            physical(r"C:\real\dir\a")
+        );
+        let in_archive = VirtualPath::Archive {
+            archive_path: Box::new(physical(r"E:\x.zip")),
+            internal_path: std::path::PathBuf::from("inner"),
+        };
+        assert_eq!(
+            inv.destination(&in_archive),
+            VirtualPath::Archive {
+                archive_path: Box::new(physical(r"C:\real\dir\x.zip")),
+                internal_path: std::path::PathBuf::from("inner"),
+            }
+        );
+        // 実体が UNC でも同じ形で繋がる。
+        assert_eq!(
+            unmounted_e(r"\\srv\share\dir").destination(&physical(r"E:\a")),
+            physical(r"\\srv\share\dir\a")
+        );
+    }
+
+    /// 対象は解除した文字の上（書庫の中・検索の基底を含む）だけ。別の文字・UNC・接続型は
+    /// 巻き込まない。読み替えられない形（検索結果）はホームへ倒す。
+    #[test]
+    fn unmounted_drive_matches_only_its_letter() {
+        let inv = unmounted_e(r"C:\real");
+        assert!(inv.matches(&physical(r"E:\a")));
+        assert!(inv.matches(&VirtualPath::Archive {
+            archive_path: Box::new(physical(r"E:\x.zip")),
+            internal_path: std::path::PathBuf::from("inner"),
+        }));
+        assert!(!inv.matches(&physical(r"D:\a")));
+        assert!(!inv.matches(&physical(r"\\srv\share\a")));
+        assert!(!inv.matches(&sftp("nas.local", 22)));
+        assert_eq!(
+            inv.destination(&sftp("nas.local", 22)),
+            FsInvalidationController::home()
+        );
+    }
+
+    /// 解除したドライブを開いていた背面タブは実体のパスへ据え直り、別ドライブのタブは動かない。
+    #[test]
+    fn background_tab_on_an_unmounted_drive_moves_to_the_real_folder() {
+        let mut state = create_test_state();
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let on_e = state.ui.pane_manager.panes[0].add_tab(physical(r"E:\a"));
+        open_tab_on(&mut state, on_e, physical(r"E:\a"), fs.clone());
+        let on_d = state.ui.pane_manager.panes[0].add_tab(physical(r"D:\b"));
+        open_tab_on(&mut state, on_d, physical(r"D:\b"), fs);
+        state.ui.pane_manager.panes[0].set_active_tab_index(0);
+
+        FsInvalidationController::invalidate(&mut state, HWND::default(), &unmounted_e(r"C:\real"));
+
+        assert_eq!(current_path_of(&state, on_e), physical(r"C:\real\a"));
+        assert_eq!(
+            current_path_of(&state, on_d),
+            physical(r"D:\b"),
+            "別ドライブは動かさない"
         );
     }
 }

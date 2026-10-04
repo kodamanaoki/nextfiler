@@ -92,6 +92,7 @@ toast-unmount-done = Unmounted { $drive }
 toast-unmount-not-mounted = { $drive } is not mounted
 toast-unmount-not-subst = { $drive } was not created by mounting a folder and cannot be unmounted here
 toast-unmount-failed = Could not unmount { $drive }
+toast-unmount-no-drive = The current location is not on a drive letter
 mount-letter-menu-empty = No free drive letters
 toast-viewer-not-configured = No viewer application is registered
 toast-viewer-file-only = Only files can be opened in the viewer

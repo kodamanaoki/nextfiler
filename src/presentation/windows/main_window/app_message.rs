@@ -165,6 +165,14 @@ pub enum AppMessage {
     /// （`WM_DEVICECHANGE` と同じ関数）。
     DrivesChanged,
 
+    /// `letter:` の `subst` を外した（#1414）。外した窓から他の窓へ配る。受け側は
+    /// [`DrivesChanged`](Self::DrivesChanged) と同じ再同期に加え、そのドライブを開いていた
+    /// タブを実体のフォルダー `target` 側の同じ場所へ据え直す（`FsInvalidation::UnmountedDrive`）。
+    DriveUnmounted {
+        letter: char,
+        target: std::path::PathBuf,
+    },
+
     /// マウント先の空き文字を選ぶポップアップを開く（#1414）。`folder` はマウントするフォルダー。
     ///
     /// [`ShowPopupMenu`](Self::ShowPopupMenu) と**同じ理由**で投函する（コマンドの経路は

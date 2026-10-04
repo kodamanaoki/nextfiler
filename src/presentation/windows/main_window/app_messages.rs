@@ -536,6 +536,16 @@ pub unsafe fn handle(
                     );
                 }
             }
+            AppMessage::DriveUnmounted { letter, target } => {
+                if !state_ptr.is_null() {
+                    crate::presentation::windows::window_state::DriveMountController::on_unmounted(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        letter,
+                        target,
+                    );
+                }
+            }
             AppMessage::DriveEjectFinished {
                 drive,
                 letters,
