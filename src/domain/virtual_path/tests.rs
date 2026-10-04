@@ -3380,6 +3380,7 @@ fn pseudo_paths_normalize_display_and_round_trip() {
         ("pinned://", "Pinned"),
         ("drives://", "Drives"),
         ("cloud://", "Cloud Drives"),
+        ("sync://", "Synced folders"),
         ("wsl://", "WSL"),
         // クラウドサービスのルート。表示はフレンドリ名。
         ("onedrive-root://", "OneDrive"),
@@ -3418,7 +3419,7 @@ fn pseudo_paths_normalize_display_and_round_trip() {
 // サービスルート／サイトノードの親は test_service_root_parents_point_to_cloud_section が見る。
 #[test]
 fn section_pseudo_roots_have_no_parent() {
-    for raw in ["pinned://", "drives://", "cloud://", "wsl://"] {
+    for raw in ["pinned://", "drives://", "cloud://", "sync://", "wsl://"] {
         let root = VirtualPath::Physical(PathBuf::from(raw));
         assert_eq!(root.parent(), None, "parent: raw={}", raw);
     }

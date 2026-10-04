@@ -183,7 +183,7 @@ mod tests {
     #[test]
     fn section_root_is_its_own_chain() {
         // セクション見出し自身は親を持たない（ops.rs で None）
-        for root in ["drives://", "cloud://", "pinned://", "wsl://"] {
+        for root in ["drives://", "cloud://", "pinned://", "sync://", "wsl://"] {
             let path = VirtualPath::from_string(root);
             assert_eq!(urls(&path), vec![root.to_string()], "root={root}");
         }

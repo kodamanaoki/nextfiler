@@ -27,6 +27,7 @@ use crate::infrastructure::drives_root_filesystem::{DRIVES_ROOT_PATH, build_driv
 use crate::infrastructure::home_root_filesystem::{HOME_ROOT_PATH, build_home_children};
 use crate::infrastructure::pinned_root_filesystem::{PINNED_ROOT_PATH, build_pinned_children};
 use crate::infrastructure::section_root_filesystem::SectionRootFileSystem;
+use crate::infrastructure::synced_folders_filesystem::{SYNCED_ROOT_PATH, build_synced_children};
 use crate::infrastructure::tag_aggregate_filesystem::{TAG_ROOT_PATH, build_tag_children};
 use crate::infrastructure::wsl_root_filesystem::{WSL_ROOT_PATH, build_wsl_children};
 use std::path::PathBuf;
@@ -195,6 +196,29 @@ pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
                     CLOUD_ROOT_PATH,
                     || crate::fl!("tree-section-cloud"),
                     Box::new(move || build_cloud_children(&config_store)),
+                ))
+            }),
+            is_cloud: false,
+            is_section: true,
+            id_based: false,
+            requires_login: false,
+        },
+        // 同期フォルダー（#1508）。cloud（API 直結）とは別節: cloud はサービス有効トグルに
+        // 連動する API 接続、こちらはローカルの実パス（OneDrive 等の同期クライアントが
+        // 作ったフォルダー）。0 件なら見出しごと出さない（WSL と同じ）。
+        SchemeDescriptor {
+            root_path: SYNCED_ROOT_PATH,
+            display_name: || crate::fl!("tree-section-synced"),
+            kind: SchemeKind::Section,
+            service_type: None,
+            svg_res_id: None,
+            root_vpath: None,
+            enabled: None,
+            make_fs: Some(|_local_fs, _cloud_fs| {
+                Arc::new(SectionRootFileSystem::new(
+                    SYNCED_ROOT_PATH,
+                    || crate::fl!("tree-section-synced"),
+                    Box::new(build_synced_children),
                 ))
             }),
             is_cloud: false,
@@ -650,6 +674,7 @@ mod tests {
         assert!(is_section_root("drives://"));
         assert!(is_section_root("cloud://"));
         assert!(is_section_root("wsl://"));
+        assert!(is_section_root("sync://"));
         assert!(!is_section_root("C:\\"));
         assert!(!is_section_root("gdrive://root"));
         // WSL の実体は UNC パスで、セクション見出しではない。
@@ -664,7 +689,7 @@ mod tests {
         assert!(section_spec_for("C:\\").is_none());
     }
 
-    /// セクション見出しは表示順（ピン留め→タグ→ドライブ→クラウドドライブ→WSL）で射影される。
+    /// セクション見出しは表示順（ピン留め→タグ→ドライブ→クラウドドライブ→同期フォルダー→WSL）で射影される。
     /// 件数だけを見ていると、追加したセクションが末尾以外へ紛れ込んでも気づけない。
     #[test]
     fn test_section_specs_are_in_display_order() {
@@ -677,6 +702,7 @@ mod tests {
                 "tag://",
                 "drives://",
                 "cloud://",
+                "sync://",
                 "wsl://"
             ]
         );
@@ -1004,7 +1030,7 @@ mod tests {
             .into_iter()
             .filter(|d| d.kind == SchemeKind::Section)
             .collect();
-        assert_eq!(sections.len(), 6, "セクションの増減時はガード対象も見直す");
+        assert_eq!(sections.len(), 7, "セクションの増減時はガード対象も見直す");
 
         for d in &sections {
             let make_fs = d.make_fs.expect("セクションは make_fs を持つ");

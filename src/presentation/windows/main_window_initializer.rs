@@ -29,6 +29,7 @@ impl MainWindowInitializer {
         use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
         use crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH;
         use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        use crate::infrastructure::synced_folders_filesystem::{SYNCED_ROOT_PATH, synced_folders};
         use crate::infrastructure::system_icon::resolve_icon;
         use crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH;
         use crate::infrastructure::wsl_root_filesystem::{WSL_ROOT_PATH, wsl_distributions};
@@ -362,6 +363,39 @@ impl MainWindowInitializer {
             Some(idx)
         };
 
+        // 3.5) 同期フォルダー — セクション見出し（sync:// 疑似 FS, #1508）。子は検出済みの
+        //    実パス（OneDrive・Dropbox 等の同期ルート）。0 件ならセクション自体を出さない。
+        //    子のアイコンはピン留めの実パス子と同じ規則（初期値は resolve_icon、resolved=false で
+        //    ロール解決にシェルのアイコンへ上書きさせる）。
+        let synced_children: Vec<RootSpec> = synced_folders()
+            .into_iter()
+            .map(|f| RootSpec {
+                item: FileItem::new(f.name, f.path.clone(), FileType::Directory, 0, None, 0),
+                icon: dir_icon(&f.path),
+                vpath: VirtualPath::Physical(f.path),
+                resolved: false,
+            })
+            .collect();
+        let synced_idx = if synced_children.is_empty() {
+            None
+        } else {
+            let idx = specs.len();
+            specs.push(RootSpec {
+                item: FileItem::new(
+                    crate::fl!("tree-section-synced"),
+                    std::path::PathBuf::from(SYNCED_ROOT_PATH),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ),
+                vpath: VirtualPath::Physical(std::path::PathBuf::from(SYNCED_ROOT_PATH)),
+                icon: header_icon(SYNCED_ROOT_PATH),
+                resolved: true,
+            });
+            Some(idx)
+        };
+
         // 4) WSL — セクション見出し（wsl:// 疑似 FS, #658）。子は登録済みディストリビューション。
         //    WSL 未導入（＝ 0 件）ならセクション自体を出さない（クラウド全無効と同じ扱い）。
         //    列挙はレジストリ読み取りだけなので、未導入環境でも起動時間に効かない。
@@ -533,6 +567,19 @@ impl MainWindowInitializer {
                 register(state, *node, spec);
             }
             expand_section(CLOUD_ROOT_PATH, cloud_node);
+        }
+
+        // 同期フォルダー節の直下へ検出済みの同期ルートを展開済みで追加する（#1508）。
+        // 並び（表示名順）は synced_folders() 側で決まっているため名前ソートしない。
+        if let Some(idx) = synced_idx
+            && let Some(&synced_node) = root_handles.get(idx)
+        {
+            let items: Vec<FileItem> = synced_children.iter().map(|s| s.item.clone()).collect();
+            let handles = tv.set_children_ordered(synced_node, items);
+            for (node, spec) in handles.iter().zip(synced_children.iter()) {
+                register(state, *node, spec);
+            }
+            expand_section(SYNCED_ROOT_PATH, synced_node);
         }
 
         // WSL セクション直下にディストリビューションを展開済みで追加する（#658）。

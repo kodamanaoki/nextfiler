@@ -1929,6 +1929,7 @@ tree-section-pinned = Pinned
 tree-section-tags = Tags
 tree-section-drives = Drives
 tree-section-cloud = Cloud Drives
+tree-section-synced = Synced folders
 tree-section-wsl = WSL
 tree-sharepoint = SharePoint
 tree-onedrive = OneDrive

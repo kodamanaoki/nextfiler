@@ -76,12 +76,13 @@ impl TreeController {
         if matches.len() <= 1 {
             return matches.first().copied();
         }
-        // 同一フォルダーがピン留めセクションと実階層の両方に登録され得る（#657。既定ピンの
-        // デスクトップ等はホーム配下とも重複する）。HashMap の走査順に依存すると選択同期が
-        // 実行ごとに別ノードへ飛ぶため、次の順で決定化する:
+        // 同一フォルダーがピン留め／同期フォルダーの両セクションと実階層の両方に登録され得る
+        // （#657。既定ピンのデスクトップ等はホーム配下とも重複する。#1508: 同期フォルダーの子
+        // `C:\Users\x\OneDrive` も実階層「ドライブ→C:→Users→x→OneDrive」と重複する）。
+        // HashMap の走査順に依存すると選択同期が実行ごとに別ノードへ飛ぶため、次の順で決定化する:
         // 1) 現在選択中のノードが一致するならそれを維持（ピンをクリックした直後の再同期で
         //    選択がピンから実階層へ飛ばない）
-        // 2) ピン留めセクション配下でないノード（実階層側）を優先
+        // 2) ピン留め／同期フォルダーのセクション配下でないノード（実階層側）を優先
         // 3) 同格はハンドル最小
         let tv = state.ui.tree_view_state.view.as_ref();
         if let Some(tv) = tv
@@ -90,27 +91,41 @@ impl TreeController {
         {
             return Some(selected);
         }
-        let pinned_root_vpath = VirtualPath::Physical(PathBuf::from(
-            crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH,
-        ));
-        let pinned_descendants: std::collections::HashSet<NodeHandle> = state
-            .ui
-            .tree_view_state
-            .item_map
-            .iter()
-            .find(|(_, p)| **p == pinned_root_vpath)
-            .map(|(node, _)| *node)
-            .zip(tv)
-            .map(|(root, tv)| Self::collect_descendant_tree_handles(tv.as_ref(), root))
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+        let mut section_descendants: std::collections::HashSet<NodeHandle> =
+            std::collections::HashSet::new();
+        if let Some(tv) = tv {
+            for root_path in [
+                crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH,
+                crate::infrastructure::synced_folders_filesystem::SYNCED_ROOT_PATH,
+            ] {
+                let root_vpath = VirtualPath::Physical(PathBuf::from(root_path));
+                if let Some((root, _)) = state
+                    .ui
+                    .tree_view_state
+                    .item_map
+                    .iter()
+                    .find(|(_, p)| **p == root_vpath)
+                {
+                    section_descendants
+                        .extend(Self::collect_descendant_tree_handles(tv.as_ref(), *root));
+                }
+            }
+        }
+        Self::pick_preferring_outside(&matches, &section_descendants)
+    }
+
+    /// 重複候補から、セクション配下（`excluded`）でないものを優先してハンドル最小を選ぶ。
+    /// 全候補がセクション配下ならその中の最小。
+    fn pick_preferring_outside(
+        matches: &[NodeHandle],
+        excluded: &std::collections::HashSet<NodeHandle>,
+    ) -> Option<NodeHandle> {
         matches
             .iter()
             .copied()
-            .filter(|h| !pinned_descendants.contains(h))
+            .filter(|h| !excluded.contains(h))
             .min()
-            .or_else(|| matches.into_iter().min())
+            .or_else(|| matches.iter().copied().min())
     }
 
     /// 後方互換: PathBuf を VirtualPath に変換して検索する
@@ -7664,6 +7679,32 @@ mod tests {
                 .and_then(|tv| tv.selected_node()),
             Some(work),
             "現在のフォルダーが選択されているべき"
+        );
+    }
+
+    /// 重複 vpath の決定化（#1508）: セクション（ピン留め／同期フォルダー）配下のノードより
+    /// 実階層側を優先する。同期節配下が優先されると、選択同期が節の子へ飛ぶ。
+    #[test]
+    fn pick_preferring_outside_prefers_real_hierarchy_over_section_children() {
+        let excluded: std::collections::HashSet<NodeHandle> = [3, 5].into_iter().collect();
+        // 3 は同期節の子（最小ハンドル）、9 が実階層。実階層が勝つ。
+        assert_eq!(
+            TreeController::pick_preferring_outside(&[3, 9], &excluded),
+            Some(9)
+        );
+        // 実階層が複数ならハンドル最小。
+        assert_eq!(
+            TreeController::pick_preferring_outside(&[12, 9, 5], &excluded),
+            Some(9)
+        );
+        // 全候補がセクション配下ならその中の最小。
+        assert_eq!(
+            TreeController::pick_preferring_outside(&[5, 3], &excluded),
+            Some(3)
+        );
+        assert_eq!(
+            TreeController::pick_preferring_outside(&[], &excluded),
+            None
         );
     }
 }
