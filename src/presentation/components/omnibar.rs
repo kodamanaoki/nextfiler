@@ -49,6 +49,14 @@ pub enum OmnibarMode {
     /// （#1343）をファジー絞り込みで出す。確定でそのタブへ切り替える／閉じたタブを開き直す。
     /// 器も打鍵の扱いも [`Command`](OmnibarMode::Command) と同じ（`CommandInputKeyHandler` を共用）。
     Tabs,
+    /// ツリー絞り込みモード（#1447）。ツリーにフォーカスがあるとき `/` で起動。入力でツリーの
+    /// ノードを絞り込む（一致ノードとその祖先だけを表示）。照合規則は
+    /// [`Filter`](OmnibarMode::Filter) と共通。器も打鍵の扱いも Filter と同じ。
+    /// フィルター同様、背景 refresh はパスを書き込まない。
+    ///
+    /// Filter / Search / Mark と違って**一覧の起点（`omnibar_origin`）を持たない**——ツリーは窓に
+    /// 1 本の共有ビューなので、ペインを移っても起点の再構築・消失があっても畳まない。
+    TreeFilter,
 }
 
 impl OmnibarMode {
@@ -63,7 +71,7 @@ impl OmnibarMode {
     /// 帯が**現在地そのもの**を表しているモードか。
     ///
     /// [`Breadcrumb`](Self::Breadcrumb)（見る姿）と [`Edit`](Self::Edit)（打ち直す姿）は同じ
-    /// 現在地の 2 つの姿。残る Filter / Command / Search / Mark / Tabs は、ビューから呼び出して用が
+    /// 現在地の 2 つの姿。残る Filter / TreeFilter / Command / Search / Mark / Tabs は、ビューから呼び出して用が
     /// 済んだら畳む**一時的な入力モード**で、帯は現在地を表していない。
     ///
     /// この線引きは「現在パスを書いてよいか」（[`allows_path_refresh`](Self::allows_path_refresh)）
@@ -74,7 +82,7 @@ impl OmnibarMode {
 
     /// 現在パスの背景 refresh が Omnibar へ書き込んでよいモードか。
     ///
-    /// Filter / Command / Search / Mark / Tabs は入力中の照合語を保持する必要があるため偽
+    /// Filter / TreeFilter / Command / Search / Mark / Tabs は入力中の照合語を保持する必要があるため偽
     /// （[#531] と同型の上書き防止）。判定は
     /// [`shows_current_path`](Self::shows_current_path) と同一 ―― 現在地を表していない帯へ
     /// 現在地を書き込む理由が無いため。
@@ -97,7 +105,7 @@ mod tests {
     /// 済ませられないようにしておく。
     #[test]
     fn each_mode_declares_what_the_bar_currently_is() {
-        use OmnibarMode::{Breadcrumb, Command, Edit, Filter, Mark, Search, Tabs};
+        use OmnibarMode::{Breadcrumb, Command, Edit, Filter, Mark, Search, Tabs, TreeFilter};
 
         // (モード, COMBOBOX を出す, 現在地を表している, パスの背景 refresh を許す)
         let cases: &[(OmnibarMode, bool, bool, bool)] = &[
@@ -108,6 +116,7 @@ mod tests {
             (Search, true, false, false),
             (Mark, true, false, false),
             (Tabs, true, false, false),
+            (TreeFilter, true, false, false),
         ];
 
         for &(mode, uses_edit, shows_path, allows_refresh) in cases {

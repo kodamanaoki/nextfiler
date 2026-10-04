@@ -38,6 +38,8 @@ impl ControlEventHandler {
         if id == ID_ADDRESSBAR {
             // フィルターモード（#644）中は COMBOBOX の意味が「照合語入力」になる。
             let filter_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Filter;
+            // ツリー絞り込み（#1447）中は COMBOBOX の意味が「ツリーの照合語入力」になる。
+            let tree_filter_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::TreeFilter;
             // コマンドパレット（#42）中は COMBOBOX の意味が「コマンド照合語入力」になる。
             let command_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Command;
             // 検索モード（#649）中は COMBOBOX の意味が「検索語入力」になる。
@@ -107,9 +109,15 @@ impl ControlEventHandler {
                 return Some(LRESULT(0));
             }
 
+            // ツリー絞り込み（#1447）: 打鍵のたびにツリーへ照合語を適用する。
+            if tree_filter_mode && code == CBN_EDITCHANGE {
+                OmnibarController::on_tree_query_changed(state);
+                return Some(LRESULT(0));
+            }
+
             // フィルター/検索中は履歴ドロップダウンを抑止する（照合語・検索語の入力とパス履歴の
             // 意味衝突を避ける）。
-            if (filter_mode || search_mode)
+            if (filter_mode || tree_filter_mode || search_mode)
                 && code == CBN_DROPDOWN
                 && let Some(ab) = &state.ui.ui_components.address_bar
             {

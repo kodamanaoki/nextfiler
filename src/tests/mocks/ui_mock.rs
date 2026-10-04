@@ -1279,7 +1279,11 @@ impl TreeViewOperation for MockTreeView {
     fn apply_accessible_name(&self) {
         *self.accessible_name_calls.lock().unwrap() += 1;
     }
-    fn set_focus(&self) {}
+    /// フォーカスの移動先をテストが見られるよう `calls` へ記録する（`MockListView` と同じ流儀。
+    /// ツリー絞り込み #1447 の `Enter` / 解除がツリーへフォーカスを戻すことの固定に使う）。
+    fn set_focus(&self) {
+        self.calls.lock().unwrap().push("set_focus".to_string());
+    }
     fn invalidate(&self) {}
     fn set_visible(&self, _: bool) {}
     fn set_model(&self, _: Box<dyn ItemModel>) {}
@@ -1352,7 +1356,14 @@ impl TreeViewOperation for MockTreeView {
         self.model.borrow().is_node_expanded(node)
     }
     fn is_node_visible(&self, node: usize) -> bool {
-        self.model.borrow().visible_index_of(node).is_some()
+        self.model.borrow().is_structurally_visible(node)
+    }
+    fn set_tree_filter(&self, query: Option<&str>) {
+        self.model.borrow_mut().set_filter(query);
+    }
+    fn tree_filter_active(&self) -> bool {
+        use crate::application::item_model::ItemModel;
+        self.model.borrow().is_filtered()
     }
     fn reset_node_children(&self, node: usize) {
         self.model.borrow_mut().reset_node_children(node)
@@ -1367,6 +1378,14 @@ impl TreeViewOperation for MockTreeView {
         self.model.borrow_mut().collapse_all();
     }
     fn select_node(&self, node: usize) {
+        // 実ビューと同じく、絞り込み中（#1447）に表示外のノードを選ぶと選択を外す。
+        {
+            let model = self.model.borrow();
+            if model.filter_query().is_some() && model.visible_index_of(node).is_none() {
+                *self.selected.borrow_mut() = None;
+                return;
+            }
+        }
         *self.selected.borrow_mut() = Some(node);
         // 実ビューの `select_node` は対象行が見えるまでスクロールする（`offset_to_reveal`）。
         // ビューポート窓を持つときは同じだけ窓をずらし、スクロールで初めて可視になる行を

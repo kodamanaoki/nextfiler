@@ -173,18 +173,27 @@ const TEXT_MAX_WIDTH: i32 = 320;
 /// 本文の左右に最低限確保する余白（ビューが極端に狭いとき用）。
 const TEXT_MIN_PADDING: i32 = 8;
 
+/// プレースホルダーを描く対象のビューか。
+///
+/// ツリーはルートが常に居るビューで「空フォルダー」の概念を持たないので、原則として描かない。
+/// 例外は絞り込み中（#1447）で、一致が 0 件だとルートごと消えて説明の無い空白になるため、
+/// 一覧と同じ「フィルターに一致する項目はありません」を出す。
+fn draws_in_mode(mode: ViewMode, model: Option<&dyn ItemModel>) -> bool {
+    mode != ViewMode::Tree || model.is_some_and(|m| m.is_filtered())
+}
+
 /// 行が空のときにプレースホルダーを行領域の中央へ描く（#897）。
 ///
-/// `paint` から行描画の直後・同じクリップ内で呼ぶ。ツリー（左ペイン）は対象外で、
-/// List / Grid のみ描く。ヘッダー高が 0 の Grid ではクライアント全体が中央基準になる。
+/// `paint` から行描画の直後・同じクリップ内で呼ぶ。ツリー（左ペイン）は絞り込み中（#1447）
+/// だけ描き、それ以外は List / Grid のみ描く。ヘッダー高が 0 の Grid ではクライアント全体が
+/// 中央基準になる。
 pub(super) fn draw(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
     width: i32,
     height: i32,
 ) {
-    // ツリーはルートが常に居るビューで、「空フォルダー」の概念を持たない。
-    if state.mode == ViewMode::Tree {
+    if !draws_in_mode(state.mode, state.model.as_deref()) {
         return;
     }
     let Some(visual) = resolve_for_model(state.model.as_deref(), &state.placeholder) else {
@@ -503,5 +512,37 @@ mod tests {
             ),
             Some(PlaceholderVisual::NoFilterMatch)
         );
+    }
+    /// ツリーは絞り込み中（#1447）に一致 0 件のときだけ「一致する項目はありません」を描く。
+    /// ツリーを常に対象外へ戻すと、一致が無い入力でツリーが説明の無い空白になる。
+    #[test]
+    fn tree_draws_placeholder_only_while_filtered() {
+        use crate::application::tree_item_model::TreeItemModel;
+        use std::path::PathBuf;
+
+        let root = FileItem::new(
+            "work".to_string(),
+            PathBuf::from(r"C:\work"),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        );
+        let mut tree = TreeItemModel::new(vec![root]);
+        assert!(
+            !draws_in_mode(ViewMode::Tree, Some(&tree)),
+            "未絞り込みのツリーは描かない"
+        );
+        assert!(!draws_in_mode(ViewMode::Tree, None));
+
+        tree.set_filter(Some("zzz"));
+        assert!(draws_in_mode(ViewMode::Tree, Some(&tree)));
+        assert_eq!(tree.count(), 0, "前提: 一致 0 件");
+        assert_eq!(
+            resolve_for_model(Some(&tree), &ViewPlaceholder::None),
+            Some(PlaceholderVisual::NoFilterMatch),
+        );
+
+        assert!(draws_in_mode(ViewMode::List, None), "一覧は従来どおり描く");
     }
 }

@@ -642,6 +642,50 @@ impl ItemListView {
         self.set_filter_impl(Some(query), true);
     }
 
+    /// ツリーの絞り込み照合語を設定する（`None` / 空で解除 #1447）。
+    ///
+    /// 展開状態は変えない。選択は前の選択ノードが絞り込み後も表示されていれば保ち、無ければ
+    /// 解除する。祖先への着地（`restore_selection_to_node`）は使わない——絞り込みで無関係な
+    /// 祖先へ選択を移さないため。ナビ通知（`ILVN_TREE_SELECTION_CHANGED`）も出さない。
+    pub fn set_tree_filter(&self, query: Option<&str>) {
+        inline_edit::cancel(self.handle);
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        if state.model.as_deref().and_then(|m| m.as_tree()).is_none() {
+            return;
+        }
+        let prev_node = current_selected_node(state);
+        let (count, kept) = {
+            let Some(tree) = state.model.as_deref_mut().and_then(|m| m.as_tree_mut()) else {
+                return;
+            };
+            tree.set_filter(query);
+            (
+                tree.count(),
+                prev_node.and_then(|n| tree.visible_index_of(n)),
+            )
+        };
+        sync_model_layout(state);
+        state.selection.set_count(count);
+        match kept {
+            Some(index) => state.selection.select_single(index),
+            None => {
+                state.selection.clear_selection();
+                state.tree.last_selected_node = None;
+            }
+        }
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
+    /// ツリーが絞り込み中か（#1447）。
+    pub fn tree_filter_active(&self) -> bool {
+        unsafe { state_mut(self.handle) }
+            .and_then(|s| s.model.as_deref())
+            .is_some_and(|m| m.as_tree().is_some() && m.is_filtered())
+    }
+
     /// `set_filter` / `set_held_filter` の共通本体（#2229）。
     fn set_filter_impl(&self, query: Option<&str>, keep_dirs: bool) {
         // 絞り込みで行が隠れると編集中の表示 index が別項目を指す。畳む（#899）。
@@ -649,7 +693,7 @@ impl ItemListView {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
-        // フラットモデルのみ対応（ツリーは何もしない）。
+        // フラットモデルのみ対応（ツリーは [`set_tree_filter`](Self::set_tree_filter) #1447）。
         if state.model.as_deref().and_then(|m| m.as_tree()).is_some() || state.model.is_none() {
             return;
         }

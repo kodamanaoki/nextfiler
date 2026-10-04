@@ -323,6 +323,7 @@ args = "$D $O"
 | `tree-reveal-current` | `reveal-current` `tree-sync` | ツリーを現在のフォルダーまで展開 | ○ |
 | `tree-collapse-all` | `collapse-all` `collapse` | ツリーをすべて折りたたむ | ○ |
 | `tree-collapse-others` | `collapse-others` | ツリーを現在のフォルダー以外折りたたむ | ○ |
+| `tree-filter` | `filter-tree` | ツリーを絞り込む | ○ |
 | `toggle-toolbar` | `toolbar` `command-bar` | ツールバーの表示切替 | ○ |
 | `toggle-status-bar` | `status-bar` | ステータスバーの表示切替 | ○ |
 | `toggle-grid` | `grid` `thumbnails` `gallery` | グリッド/詳細表示の切替 | ○ |
@@ -4686,6 +4687,13 @@ Google Drive / Box は項目 ID）。表示やクリップボードへ出す正�
     `type:` / `after:` / `before:` / `size:` / `attr:` を空白で並べると AND で絞り込める
     （#1356）。書き方は[検索モード](#検索モード)と同じ。`content:` / `empty:` / `tag:` は
     一覧の再描画では評価できないため効かない。
+  - **ツリーにフォーカスがあるときの `/` はツリーを絞り込む**（#1447。コマンド `tree-filter`・
+    ツリー余白メニューからも入れる）。照合規則は同じで、一致したフォルダーとその祖先だけを
+    出す。探すのは読み込み済みのノードだけで、未展開のフォルダーの中は探さない。`Enter` は
+    絞り込んだままツリーへフォーカスを移し（`Shift+Enter` も同じ。保持は無い）、`Escape` で
+    解除すると元の展開状態へ戻って現在のフォルダーを表示する。一覧の絞り込みと違って、
+    ペインの切り替えや一覧のフォルダー移動では畳まれない。詳細は
+    [ツリービュー仕様](../ui/treeview.md#ツリーの絞り込み1447)。
 
 #### 検索モード
 

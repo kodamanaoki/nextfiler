@@ -743,6 +743,11 @@ pub trait TreeViewOperation {
     /// ノード `node` が可視ツリー上に存在するか（＝全祖先が展開済み。ビューポート可視とは別）。
     /// ツリー監視は「可視ツリー上かつ展開中」のノードだけを対象にする (#537)。
     fn is_node_visible(&self, node: usize) -> bool;
+    /// ツリーの絞り込み照合語を設定する（`None` / 空で解除 #1447）。一致ノードとその祖先だけを
+    /// 表示し、展開状態は変えない。選択は絞り込み後も表示されているノードに限って保つ。
+    fn set_tree_filter(&self, query: Option<&str>);
+    /// ツリーが絞り込み中か（#1447）。
+    fn tree_filter_active(&self) -> bool;
     /// ノード `node` を「未展開・未ロード・子なし」へ戻す（クラウドルート refresh 用）。
     fn reset_node_children(&self, node: usize);
     /// ノード `node` をプログラム的に展開する（子取得は駆動側が別途行う）。

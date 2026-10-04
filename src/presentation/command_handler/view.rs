@@ -519,6 +519,10 @@ dispatch_commands! {
             // ツリー表示 ON: 同一 URL でも強制的に現在パスへ同期する。
             PanelHost::reload(state, window);
         } else {
+            // 消えるツリーの絞り込みを畳む（#1447）。
+            crate::presentation::windows::window_state::OmnibarController::dismiss_tree_filter_for_hidden_tree(
+                state, window,
+            );
             state.ui.layout_state.last_focused_pane =
                 crate::presentation::windows::window_state::FocusedPane::ListView;
             LayoutController::restore_active_pane_focus(state);
@@ -547,6 +551,14 @@ dispatch_commands! {
         // コントローラー側が持つ（ここで 2 つのコマンドを順に呼ぶと、後始末が 2 度走る）。
         use crate::presentation::windows::window_state::TreeController;
         TreeController::collapse_to_current_path(state, window);
+    }
+
+    menu::IDM_TREE_FILTER => {
+        // ツリーの絞り込み入力へ入る（#1447）。ツリーにフォーカスがあるときの `/` と同じモード。
+        // コマンドの出どころ（メニュー・パレット）によらずツリーを絞るので、フォーカスの振り分け
+        // （`activate_for_focus`）は通さず直接入る。
+        use crate::presentation::windows::window_state::OmnibarController;
+        OmnibarController::activate_tree_filter(state, window);
     }
 
     // ツールバー / ステータスバーの表示切替（#1505）。状態を反転して

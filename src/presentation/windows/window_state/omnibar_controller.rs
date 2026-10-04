@@ -13,8 +13,11 @@
 //! 実際の切り替えは [`apply_mode_visibility`](OmnibarController::apply_mode_visibility) が行う。
 //!
 //! - パンくず空白部クリック / `4` キーで [`activate_edit`](OmnibarController::activate_edit)（編集モードへ）。
-//! - `/`（リスト/ツリーにフォーカス時）で [`activate`](OmnibarController::activate)（フィルターモードへ）。
-//! - 入力変更（`CBN_EDITCHANGE`）で [`on_query_changed`](OmnibarController::on_query_changed)。
+//! - `/`（リストにフォーカス時）で [`activate`](OmnibarController::activate)（フィルターモードへ）。
+//!   ツリーにフォーカスがあるときは [`activate_tree_filter`](OmnibarController::activate_tree_filter)
+//!   （ツリー絞り込みモードへ。#1447）。
+//! - 入力変更（`CBN_EDITCHANGE`）で [`on_query_changed`](OmnibarController::on_query_changed)
+//!   （ツリー絞り込み中は [`on_tree_query_changed`](OmnibarController::on_tree_query_changed)）。
 //! - `Escape` で各 `deactivate*`（パンくずモードへ戻る）。
 //!
 //! フィルター/コマンド/検索モード中は現在パスの背景 refresh を抑止し、照合語が上書きされない
@@ -25,7 +28,7 @@
 
 use super::popup_host::{self, PopupRequest};
 use super::ui_components::{BreadcrumbFlyoutPending, OmnibarOrigin};
-use super::{LayoutController, WindowState};
+use super::{FocusedPane, LayoutController, WindowState};
 use crate::application::job_manager::ExpansionTarget;
 use crate::application::mark_pattern::{MarkPatternError, MarkPatternSpec};
 use crate::domain::config::MarkPatternPresetConfig;
@@ -45,6 +48,25 @@ use crate::presentation::windows::window_state::{
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
 pub struct OmnibarController;
+
+/// 一時モードが**何に結びついているか**（[`OmnibarController::mode_binding`]）。
+///
+/// ペイン切替（`dismiss_pane_unbound_modes`）・起点の再構築（`on_model_rebuilt`）・起点の消失
+/// （`dismiss_if_origin_gone`）の 3 つの門番が、この分類 1 本から「畳むか」を決める。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ModeBinding {
+    /// 何にも結びつかない（Breadcrumb / Edit）。そもそも畳む対象でない（`is_transient`）。
+    Unbound,
+    /// アクティブペインに結びつく候補ドロップダウン（Command / Tabs）。ペインが移れば畳み、
+    /// 起点の再列挙では畳まない。
+    Pane,
+    /// 起点の一覧（[`OmnibarOrigin`]）に結びつく（Filter / Search / Mark）。ペインが移っても
+    /// 畳まず、起点が消えた・別の場所へ移ったら畳む。
+    Origin,
+    /// ツリー（窓に 1 本の共有ビュー）に結びつく（TreeFilter, #1447）。ペインが移っても、
+    /// 一覧の再構築・起点の消失があっても畳まない（作用先の一覧を持たない）。
+    Tree,
+}
 
 impl OmnibarController {
     /// 現在モードに合わせてパンくずと COMBOBOX の可視を入れ替える（#676）。
@@ -901,22 +923,23 @@ impl OmnibarController {
         Self::restore_path_display(state);
     }
 
-    /// ペインに結びつかない一時モード（Command / Tabs）を畳む。
+    /// アクティブペインに結びつく一時モード（Command / Tabs）を畳む。
     ///
     /// **アクティブペインを移す入口**（対ペインへのフォーカス切替 #1404）が移る前に呼ぶ。
     /// Filter / Search / Mark は起点の一覧に結びついている（[`OmnibarOrigin`]）ので、ペインを
-    /// 移っても畳まない——絞り込んだ一覧を見ながら反対側を操作できる（#2216）。Command / Tabs は
+    /// 移っても畳まない——絞り込んだ一覧を見ながら反対側を操作できる（#2216）。TreeFilter は
+    /// 窓に 1 本の共有ツリーに作用するのでペインに関係なく畳まない（#1447）。Command / Tabs は
     /// 候補のドロップダウンで、アクティブペインだけ移すと帯に候補が残ったままになるため畳む。
-    /// 分類は [`is_origin_bound`](Self::is_origin_bound) の網羅 `match` なので、モードを足すと
-    /// 「起点に結びつくか」をそこで決めるまで通らない。
+    /// 分類は [`mode_binding`](Self::mode_binding) の網羅 `match` なので、モードを足すと
+    /// 「何に結びつくか」をそこで決めるまで通らない。
     pub fn dismiss_pane_unbound_modes(state: &mut WindowState, window: HWND) {
         let mode = state.ui.ui_components.omnibar_mode;
-        if Self::is_transient(mode) && !Self::is_origin_bound(mode) {
+        if Self::is_transient(mode) && Self::mode_binding(mode) == ModeBinding::Pane {
             Self::fold_current_mode(state, window);
         }
     }
 
-    /// 一時的な入力モード（Filter / Command / Search / Mark / Tabs）を、`keep` 以外なら畳む。
+    /// 一時的な入力モード（Filter / TreeFilter / Command / Search / Mark / Tabs）を、`keep` 以外なら畳む。
     ///
     /// モードは同時に 1 つしか立たない（`omnibar_mode` は単一の値）ので、「`keep` 以外を全部
     /// 畳む」は「今のモードが `keep` でなければ畳む」と同じ。各 `activate_*` は自分のモードを
@@ -937,11 +960,19 @@ impl OmnibarController {
     fn dismiss_transient_modes_except(state: &mut WindowState, window: HWND, keep: OmnibarMode) {
         let mode = state.ui.ui_components.omnibar_mode;
         if mode != keep && Self::is_transient(mode) {
-            Self::fold_current_mode(state, window);
+            if mode == OmnibarMode::TreeFilter {
+                // 次のモードへ移るための後始末ではツリーへフォーカスを送らない（#1447）。送ると
+                // 同期の `ILVN_GOT_FOCUS` で `last_focused_pane` が TreeView に変わり、一覧から
+                // `:` で開いたパレットが一覧向けのコマンドを候補から落とす。ツリーへ戻すのは
+                // `Esc`（`fold_current_mode`）だけ。
+                Self::deactivate_tree_filter_inner(state, window, false);
+            } else {
+                Self::fold_current_mode(state, window);
+            }
         }
     }
 
-    /// 一時的な入力モード（Filter / Command / Search / Mark / Tabs）か。
+    /// 一時的な入力モード（Filter / TreeFilter / Command / Search / Mark / Tabs）か。
     ///
     /// Breadcrumb は既定の姿、Edit は「同じ帯のもう 1 つの姿」（[`OmnibarMode`] の doc）で、
     /// 別モードへ入るときに畳む対象ではない。`match` は網羅なので、モードを足すと
@@ -950,6 +981,7 @@ impl OmnibarController {
         match mode {
             OmnibarMode::Breadcrumb | OmnibarMode::Edit => false,
             OmnibarMode::Filter
+            | OmnibarMode::TreeFilter
             | OmnibarMode::Command
             | OmnibarMode::Search
             | OmnibarMode::Mark
@@ -957,24 +989,27 @@ impl OmnibarController {
         }
     }
 
-    /// 起点の一覧（[`OmnibarOrigin`]）に結びつくモードか。
+    /// モードが何に結びつくか（[`ModeBinding`]）。
     ///
-    /// 結びつくのは入力が一覧に作用する Filter / Search / Mark で、これらは**アクティブペインが
-    /// 移っても畳まない**（絞り込んだ一覧を見ながら反対側を操作できる, #2216）代わりに、
-    /// **起点の一覧が消えた・別の場所へ移ったら畳む**（`on_model_rebuilt` /
-    /// `dismiss_if_origin_gone`）。Command / Tabs は候補のドロップダウンで一覧に作用しないため
-    /// 逆——ペインが移れば畳み、起点の再列挙では畳まない。Breadcrumb / Edit はそもそも
-    /// 畳む対象でない（`is_transient`）。
+    /// - [`Origin`](ModeBinding::Origin)（Filter / Search / Mark）: 入力が起点の一覧に作用する。
+    ///   **アクティブペインが移っても畳まない**（絞り込んだ一覧を見ながら反対側を操作できる,
+    ///   #2216）代わりに、**起点の一覧が消えた・別の場所へ移ったら畳む**（`on_model_rebuilt` /
+    ///   `dismiss_if_origin_gone`）。
+    /// - [`Pane`](ModeBinding::Pane)（Command / Tabs）: 候補のドロップダウンで一覧に作用しないため
+    ///   逆——ペインが移れば畳み、起点の再列挙では畳まない。
+    /// - [`Tree`](ModeBinding::Tree)（TreeFilter, #1447）: 作用先は窓に 1 本の共有ツリー。
+    ///   ペイン切替でも起点の再構築・消失でも畳まない。
+    /// - [`Unbound`](ModeBinding::Unbound)（Breadcrumb / Edit）: そもそも畳む対象でない
+    ///   （`is_transient`）。
     ///
     /// この 3 か所（ペイン切替の分類・起点消失の門番・再列挙の門番）が以前は別々の非網羅
     /// `matches!` だったため、モードを足しても黙って通った（#1392 で `Tabs` を落とした型）。
-    fn is_origin_bound(mode: OmnibarMode) -> bool {
+    fn mode_binding(mode: OmnibarMode) -> ModeBinding {
         match mode {
-            OmnibarMode::Breadcrumb
-            | OmnibarMode::Edit
-            | OmnibarMode::Command
-            | OmnibarMode::Tabs => false,
-            OmnibarMode::Filter | OmnibarMode::Search | OmnibarMode::Mark => true,
+            OmnibarMode::Breadcrumb | OmnibarMode::Edit => ModeBinding::Unbound,
+            OmnibarMode::Command | OmnibarMode::Tabs => ModeBinding::Pane,
+            OmnibarMode::Filter | OmnibarMode::Search | OmnibarMode::Mark => ModeBinding::Origin,
+            OmnibarMode::TreeFilter => ModeBinding::Tree,
         }
     }
 
@@ -985,8 +1020,8 @@ impl OmnibarController {
     ///
     /// 起点の一覧が消えた・移ったときに畳む経路だけは `fold_pane_bound_mode` が別に持つ——
     /// あちらはフォーカスを一覧へ戻すかを呼び出し側が選ぶ（`focus_list`）ため `deactivate_*_inner`
-    /// を直に呼ぶ。対象は [`is_origin_bound`](Self::is_origin_bound) が `true` のモードに限られ、
-    /// そちらの `match` も網羅。
+    /// を直に呼ぶ。対象は [`mode_binding`](Self::mode_binding) が
+    /// [`Origin`](ModeBinding::Origin) のモードに限られ、そちらの `match` も網羅。
     ///
     /// 畳んだら `true`。Breadcrumb は畳む相手が無いので何もせず `false`——`Esc` はこれで
     /// 「モード解除で消費した」か「終了確認へ進む」かを分ける。
@@ -995,12 +1030,130 @@ impl OmnibarController {
             OmnibarMode::Breadcrumb => return false,
             OmnibarMode::Edit => Self::deactivate_edit(state, window),
             OmnibarMode::Filter => Self::deactivate(state, window),
+            OmnibarMode::TreeFilter => Self::deactivate_tree_filter(state, window),
             OmnibarMode::Command => Self::deactivate_command(state, window),
             OmnibarMode::Search => Self::deactivate_search(state, window),
             OmnibarMode::Mark => Self::deactivate_mark(state, window),
             OmnibarMode::Tabs => Self::deactivate_tabs(state, window),
         }
         true
+    }
+
+    // ===== ツリー絞り込み（#1447 / OmnibarMode::TreeFilter）=====
+
+    /// `/` の入口。ツリーにフォーカスがある（かつツリーが表示中）ならツリー絞り込み
+    /// （[`activate_tree_filter`](Self::activate_tree_filter)）、それ以外は一覧の絞り込み
+    /// （[`activate`](Self::activate)）へ入る。
+    ///
+    /// 振り分けの基準は `last_focused_pane`（削除・コピーなど「対象を取る」コマンドと同じ選び方）。
+    pub fn activate_for_focus(state: &mut WindowState, window: HWND) {
+        let tree_focused = state.ui.layout_state.show_tree_view
+            && state.ui.layout_state.last_focused_pane == FocusedPane::TreeView;
+        if tree_focused {
+            Self::activate_tree_filter(state, window);
+        } else {
+            Self::activate(state, window);
+        }
+    }
+
+    /// ツリー絞り込みモードか。
+    pub fn is_tree_filter_active(state: &WindowState) -> bool {
+        state.ui.ui_components.omnibar_mode == OmnibarMode::TreeFilter
+    }
+
+    /// ツリー絞り込みモードへ入る。Omnibar を空にし、cue banner を出してフォーカスする。
+    /// 既にツリー絞り込みモードなら入力欄へフォーカスを戻して全選択するだけ（照合語は保つ）。
+    ///
+    /// Filter と違って起点（[`OmnibarOrigin`]）は記録しない——作用先は窓に 1 本の共有ツリーで、
+    /// 一覧のペインやタブに結びつかない（[`ModeBinding::Tree`]）。
+    pub fn activate_tree_filter(state: &mut WindowState, window: HWND) {
+        // 他モードから直接来た場合に前モードの後始末を飛ばさない（`activate` と同じ）。
+        Self::dismiss_transient_modes_except(state, window, OmnibarMode::TreeFilter);
+        let already = Self::is_tree_filter_active(state);
+        Self::set_mode(state, window, OmnibarMode::TreeFilter);
+        let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
+            return;
+        };
+        if !already {
+            ab.set_path("");
+            ab.set_cue_banner(Some(&crate::fl!("omnibar-tree-filter-placeholder")));
+            // 履歴ドロップダウンが出ていれば閉じる（意味衝突の抑止。Filter と同じ）。
+            ab.close_dropdown();
+        }
+        ab.set_focus();
+        ab.select_all();
+    }
+
+    /// 入力テキストが変わったとき（`CBN_EDITCHANGE`）に呼ぶ。ツリーへ照合語を適用し、
+    /// アイコン解決と状態バーを更新する。空白だけなら解除（全ノード表示）。
+    pub fn on_tree_query_changed(state: &mut WindowState) {
+        let query = state
+            .ui
+            .ui_components
+            .address_bar
+            .as_ref()
+            .map(|ab| ab.get_path())
+            .unwrap_or_default();
+        let trimmed = query.trim();
+        let arg = (!trimmed.is_empty()).then_some(trimmed);
+        if let Some(tv) = state.ui.tree_view_state.view.as_ref() {
+            tv.set_tree_filter(arg);
+        }
+        // 可視集合が変わったので、絞り込み後の表示でロール解決（アイコン）を張り直す（#642 と同型）。
+        TreeController::submit_role_resolves_for_visible_tree_nodes(state);
+        StatusUiController::update_status_bar(state);
+    }
+
+    /// ツリーのルート再構築（`rebuild_tree_roots`）でモデルが作り直されたあとに呼び、
+    /// ツリー絞り込み中なら入力欄の照合語を新しいモデルへ掛け直す。モードが違えば何もしない。
+    pub fn reapply_tree_filter(state: &mut WindowState) {
+        if Self::is_tree_filter_active(state) {
+            Self::on_tree_query_changed(state);
+        }
+    }
+
+    /// 絞り込みを維持したままツリーへフォーカスを移す（`Enter` / `Shift+Enter`。モードは
+    /// TreeFilter のまま。一覧の Filter の `Enter` と同型）。
+    pub fn focus_tree_keeping_filter(state: &WindowState) {
+        if let Some(tv) = state.ui.tree_view_state.view.as_ref() {
+            tv.set_focus();
+        }
+    }
+
+    /// ツリーを非表示にしたとき（メニューの［フォルダーツリー］・設定の反映）に呼ぶ。
+    /// ツリー絞り込み中なら畳む（#1447）。
+    ///
+    /// [`ModeBinding::Tree`] はペイン切替でも一覧の再構築でも畳まない分類なので、ツリー自体が
+    /// 消える経路はここで明示的に畳む。残すと帯の打鍵が見えないツリーを絞り込み、`Enter` /
+    /// `Esc` が非表示のツリーへフォーカスを送ってキー入力が吸われる。フォーカスは呼び出し側が
+    /// 一覧へ戻すので、ここでは動かさない。
+    pub fn dismiss_tree_filter_for_hidden_tree(state: &mut WindowState, window: HWND) {
+        if Self::is_tree_filter_active(state) {
+            Self::deactivate_tree_filter_inner(state, window, false);
+        }
+    }
+
+    /// ツリー絞り込みモードを抜ける（パスモードへ戻る）。絞り込みを解除し、Omnibar へ現在パスを
+    /// 復元し、ツリーへフォーカスを戻して現在地を表示する。
+    pub fn deactivate_tree_filter(state: &mut WindowState, window: HWND) {
+        Self::deactivate_tree_filter_inner(state, window, true);
+    }
+
+    /// [`deactivate_tree_filter`](Self::deactivate_tree_filter) の本体。`focus_tree` が偽なら
+    /// フォーカスを動かさない。`omnibar_origin` は触らない（TreeFilter は起点を使わない）。
+    fn deactivate_tree_filter_inner(state: &mut WindowState, window: HWND, focus_tree: bool) {
+        if let Some(tv) = state.ui.tree_view_state.view.as_ref() {
+            tv.set_tree_filter(None);
+        }
+        Self::set_mode(state, window, OmnibarMode::Breadcrumb);
+        Self::restore_path_display(state);
+        if focus_tree {
+            Self::focus_tree_keeping_filter(state);
+        }
+        // 絞り込み中は隠れていた現在地を、全ノード表示へ戻ったツリーで見せる。
+        TreeController::sync_tree_with_current_path(state, window);
+        TreeController::submit_role_resolves_for_visible_tree_nodes(state);
+        StatusUiController::update_status_bar(state);
     }
 
     // ===== コマンドパレット（#42 / OmnibarMode::Command）=====
@@ -1769,7 +1922,7 @@ impl OmnibarController {
     /// タブなら、その表示中一覧へ再適用する。無ければ何もしない（新モデルは未フィルターのまま）。
     ///
     /// [`on_model_rebuilt`](Self::on_model_rebuilt) の冒頭から呼ぶ——保持はモードと独立に
-    /// フォルダー移動をまたいで効くため、Filter/Search/Mark の判定（`is_origin_bound`）より
+    /// フォルダー移動をまたいで効くため、Filter/Search/Mark の判定（`mode_binding`）より
     /// 前に適用する。
     pub(crate) fn apply_held_filter(state: &mut WindowState, pane_index: usize) {
         let Some(tab_index) = state
@@ -1824,7 +1977,7 @@ impl OmnibarController {
         // （Filter/Search/Mark）の判定より前に、そのペインの表示中タブへ毎回再適用する。
         Self::apply_held_filter(state, pane_index);
         let mode = state.ui.ui_components.omnibar_mode;
-        if !Self::is_origin_bound(mode) {
+        if Self::mode_binding(mode) != ModeBinding::Origin {
             return;
         }
         let keep = match Self::resolve_origin(state) {
@@ -1862,7 +2015,7 @@ impl OmnibarController {
     /// [`on_model_rebuilt`](Self::on_model_rebuilt) が同じ判定を行う。フォーカスは動かさない
     /// （閉じた後のフォーカス復帰は呼び出し側が行う）。
     pub fn dismiss_if_origin_gone(state: &mut WindowState, window: HWND) {
-        if !Self::is_origin_bound(state.ui.ui_components.omnibar_mode)
+        if Self::mode_binding(state.ui.ui_components.omnibar_mode) != ModeBinding::Origin
             || Self::resolve_origin(state).is_some()
         {
             return;
@@ -1875,7 +2028,8 @@ impl OmnibarController {
     /// [`fold_current_mode`](Self::fold_current_mode) と対になる表で、違いは `focus_list` だけ
     /// （呼び出し元は起点が背景にいるとき一覧へフォーカスを移さない）。`match` は網羅なので、
     /// モードを足すと「ここでも畳むのか」を決めるまで通らない——それ以外の腕が空なのは
-    /// [`is_origin_bound`](Self::is_origin_bound) の門番で弾かれて到達しないため。
+    /// [`mode_binding`](Self::mode_binding) が [`Origin`](ModeBinding::Origin) の門番で弾かれて
+    /// 到達しないため。
     fn fold_pane_bound_mode(state: &mut WindowState, window: HWND, focus_list: bool) {
         match state.ui.ui_components.omnibar_mode {
             OmnibarMode::Filter => Self::deactivate_inner(state, window, focus_list),
@@ -1883,6 +2037,7 @@ impl OmnibarController {
             OmnibarMode::Mark => Self::deactivate_mark_inner(state, window, focus_list),
             OmnibarMode::Breadcrumb
             | OmnibarMode::Edit
+            | OmnibarMode::TreeFilter
             | OmnibarMode::Command
             | OmnibarMode::Tabs => {}
         }
@@ -3265,6 +3420,7 @@ mod tests {
             OmnibarMode::Mark => OmnibarController::activate_mark(state, HWND::default()),
             OmnibarMode::Tabs => OmnibarController::activate_tabs(state, HWND::default()),
             OmnibarMode::Breadcrumb | OmnibarMode::Edit => unreachable!("一時モードではない"),
+            OmnibarMode::TreeFilter => unreachable!("一覧の表の外。ツリー側の表で固定する"),
         }
         assert_eq!(
             state.ui.ui_components.omnibar_mode, mode,
@@ -3286,6 +3442,7 @@ mod tests {
             OmnibarMode::Search | OmnibarMode::Mark => ui.omnibar_origin.is_some(),
             OmnibarMode::Tabs => !ui.omnibar_tab_rows.is_empty(),
             OmnibarMode::Breadcrumb | OmnibarMode::Edit => unreachable!("一時モードではない"),
+            OmnibarMode::TreeFilter => unreachable!("一覧の表の外。ツリー側の表で固定する"),
         }
     }
 
@@ -3299,6 +3456,7 @@ mod tests {
             OmnibarMode::Mark => OmnibarController::activate_mark(state, window),
             OmnibarMode::Tabs => OmnibarController::activate_tabs(state, window),
             OmnibarMode::Edit => OmnibarController::activate_edit(state, window),
+            OmnibarMode::TreeFilter => OmnibarController::activate_tree_filter(state, window),
             OmnibarMode::Breadcrumb => unreachable!("activate を持たない"),
         }
     }
@@ -3764,5 +3922,322 @@ mod tests {
         })));
 
         assert_eq!(OmnibarController::held_scope_mask(&state), None);
+    }
+
+    // ===== ツリー絞り込み（#1447 / OmnibarMode::TreeFilter）=====
+
+    /// モックへの呼び出し記録。
+    type Calls = Arc<Mutex<Vec<String>>>;
+
+    /// `state_with_two_panes` にツリー（ルート 2 つ）を据え、ツリーへフォーカスがある状態にする。
+    /// 戻り値の `list_calls` はペイン番号順、`tree_calls` はツリーへの呼び出し記録。
+    fn tree_focused_state() -> (WindowState, MockAddressBar, Vec<Calls>, Calls) {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::windows::window_state::FocusedPane;
+        use crate::tests::mocks::MockTreeView;
+
+        let (mut state, ab, list_calls) = state_with_two_panes();
+        let roots = [r"C:\work", r"D:\other"]
+            .iter()
+            .map(|p| {
+                FileItem::new(
+                    p[3..].to_string(),
+                    PathBuf::from(p),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                )
+            })
+            .collect();
+        let tv = MockTreeView::new(roots);
+        let tree_calls = tv.calls.clone();
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state.ui.layout_state.show_tree_view = true;
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+        (state, ab, list_calls, tree_calls)
+    }
+
+    fn tree_filtered(state: &WindowState) -> bool {
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .is_some_and(|tv| tv.tree_filter_active())
+    }
+
+    fn list_filtered(state: &WindowState) -> bool {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .is_some_and(|lv| lv.filter_active())
+    }
+
+    /// ツリーにフォーカスがある状態でツリー絞り込みへ入り、照合語 `a` を打つ。
+    fn begin_tree_filter(state: &mut WindowState, ab: &MockAddressBar) {
+        OmnibarController::activate_tree_filter(state, HWND::default());
+        ab.set_path("a");
+        OmnibarController::on_tree_query_changed(state);
+    }
+
+    /// ツリーにフォーカスがある `/` はツリー絞り込みへ入り、打鍵はツリーだけを絞る。一覧は
+    /// 絞られず、モードは Filter にならず、起点も記録されない。
+    ///
+    /// 落ちる条件: `/` の入口がフォーカスを見ずに常に一覧の `activate` へ行く（モードが Filter・
+    /// 一覧が絞られる・ツリーが絞られない）。
+    #[test]
+    fn slash_on_tree_focus_enters_tree_filter_and_list_is_untouched() {
+        let (mut state, ab, list_calls, _tree_calls) = tree_focused_state();
+
+        OmnibarController::activate_for_focus(&mut state, HWND::default());
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::TreeFilter);
+        assert!(!tree_filtered(&state), "入っただけでは絞らない（空の入力）");
+
+        ab.set_path("a");
+        OmnibarController::on_tree_query_changed(&mut state);
+
+        assert!(tree_filtered(&state), "照合語でツリーが絞られる");
+        assert!(!list_filtered(&state), "一覧は絞られない");
+        for calls in &list_calls {
+            assert!(
+                !calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.starts_with("set_filter")),
+                "一覧へ照合語が流れてはいけない: {:?}",
+                calls.lock().unwrap()
+            );
+        }
+        assert!(state.ui.ui_components.omnibar_origin.is_none());
+
+        // 空白だけに戻せば解除。
+        ab.set_path("  ");
+        OmnibarController::on_tree_query_changed(&mut state);
+        assert!(!tree_filtered(&state));
+    }
+
+    /// 一覧にフォーカスがある `/`（ツリーが非表示でフォーカスだけ残っている場合も含む）は
+    /// 従来どおり一覧の絞り込み。ツリーは絞られない。
+    #[test]
+    fn slash_on_list_focus_still_enters_list_filter() {
+        use crate::presentation::windows::window_state::FocusedPane;
+        for (focus, show_tree) in [
+            (FocusedPane::ListView, true),
+            (FocusedPane::TreeView, false),
+        ] {
+            let (mut state, ab, list_calls, _tree_calls) = tree_focused_state();
+            state.ui.layout_state.last_focused_pane = focus;
+            state.ui.layout_state.show_tree_view = show_tree;
+
+            OmnibarController::activate_for_focus(&mut state, HWND::default());
+            ab.set_path("a");
+            OmnibarController::on_query_changed(&mut state);
+
+            assert_eq!(
+                state.ui.ui_components.omnibar_mode,
+                OmnibarMode::Filter,
+                "{focus:?} / ツリー表示={show_tree}"
+            );
+            assert!(received(&list_calls[0], FILTER_A));
+            assert!(!tree_filtered(&state));
+        }
+    }
+
+    /// `Esc`（`fold_current_mode`）でツリー絞り込みが解け、パンくずへ戻り、ツリーへフォーカスが戻る。
+    #[test]
+    fn escape_folds_tree_filter_and_clears_it() {
+        let (mut state, ab, _list_calls, tree_calls) = tree_focused_state();
+        begin_tree_filter(&mut state, &ab);
+        assert!(tree_filtered(&state), "前提: ツリーが絞られている");
+        tree_calls.lock().unwrap().clear();
+
+        assert!(OmnibarController::fold_current_mode(
+            &mut state,
+            HWND::default()
+        ));
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert!(!tree_filtered(&state));
+        assert!(
+            received(&tree_calls, "set_focus"),
+            "ツリーへフォーカスが戻る: {:?}",
+            tree_calls.lock().unwrap()
+        );
+    }
+
+    /// ツリーを非表示にしたら、ツリー絞り込みを畳む。フォーカスは非表示のツリーへ送らない。
+    ///
+    /// 落ちる条件: 非表示の経路が TreeFilter を残す（帯の打鍵が見えないツリーを絞り、`Enter` /
+    /// `Esc` が非表示のツリーへフォーカスを送る）／畳むときに非表示のツリーへ `set_focus` する。
+    #[test]
+    fn hiding_the_tree_folds_tree_filter_without_focusing_it() {
+        let (mut state, ab, _list_calls, tree_calls) = tree_focused_state();
+        begin_tree_filter(&mut state, &ab);
+        tree_calls.lock().unwrap().clear();
+        state.ui.layout_state.show_tree_view = false;
+
+        OmnibarController::dismiss_tree_filter_for_hidden_tree(&mut state, HWND::default());
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert!(!tree_filtered(&state));
+        assert!(
+            !received(&tree_calls, "set_focus"),
+            "非表示のツリーへフォーカスを送らない: {:?}",
+            tree_calls.lock().unwrap()
+        );
+
+        // TreeFilter でなければ何もしない（一覧の Filter を巻き込まない）。
+        OmnibarController::activate(&mut state, HWND::default());
+        OmnibarController::dismiss_tree_filter_for_hidden_tree(&mut state, HWND::default());
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
+    }
+
+    /// `Enter` はモードも絞り込みも保ったままツリーへフォーカスだけを移す。
+    #[test]
+    fn enter_in_tree_filter_moves_focus_to_the_tree_and_keeps_the_filter() {
+        let (mut state, ab, _list_calls, tree_calls) = tree_focused_state();
+        begin_tree_filter(&mut state, &ab);
+        tree_calls.lock().unwrap().clear();
+
+        OmnibarController::focus_tree_keeping_filter(&state);
+
+        assert!(received(&tree_calls, "set_focus"));
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::TreeFilter);
+        assert!(tree_filtered(&state));
+    }
+
+    /// ツリー絞り込み中に一覧の `/`（`activate`）を押すと、ツリーの絞り込みを畳んでから一覧の
+    /// Filter へ入る。逆（一覧の Filter 中にツリーで `/`）も同じ。
+    ///
+    /// 落ちる条件: `dismiss_transient_modes_except` が TreeFilter を畳まない（ツリーが絞られた
+    /// まま取り残される）。
+    #[test]
+    fn entering_list_filter_folds_tree_filter() {
+        let (mut state, ab, _list_calls, tree_calls) = tree_focused_state();
+        begin_tree_filter(&mut state, &ab);
+        tree_calls.lock().unwrap().clear();
+
+        OmnibarController::activate(&mut state, HWND::default());
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
+        assert!(!tree_filtered(&state), "ツリーの絞り込みは解除される");
+        assert!(
+            !received(&tree_calls, "set_focus"),
+            "次のモードへ移る後始末でツリーへフォーカスを送らない: {:?}",
+            tree_calls.lock().unwrap()
+        );
+
+        // 逆向き: 一覧の Filter 中にツリーへ移って `/`。
+        ab.set_path("b");
+        OmnibarController::on_query_changed(&mut state);
+        assert!(list_filtered(&state), "前提: 一覧が絞られている");
+
+        OmnibarController::activate_for_focus(&mut state, HWND::default());
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::TreeFilter);
+        assert!(!list_filtered(&state), "一覧の絞り込みは解除される");
+        assert!(state.ui.ui_components.omnibar_origin.is_none());
+    }
+
+    /// ツリー絞り込み中に一覧から `:` でパレットを開くと、ツリーの絞り込みは畳むがツリーへ
+    /// フォーカスを送らない（PR#2450 レビュー P2）。
+    ///
+    /// 落ちる条件: 後始末がツリーへ `set_focus` する（実機では同期の `ILVN_GOT_FOCUS` で
+    /// `last_focused_pane` が TreeView に変わり、パレットが一覧向けのコマンドを候補から落とす。
+    /// モックは通知を起こさないので、`set_focus` の呼び出しそのものを見る）。
+    #[test]
+    fn opening_the_palette_from_tree_filter_does_not_focus_the_tree() {
+        let (mut state, ab, _list_calls, tree_calls) = tree_focused_state();
+        begin_tree_filter(&mut state, &ab);
+        state.ui.layout_state.last_focused_pane = super::super::FocusedPane::ListView;
+        tree_calls.lock().unwrap().clear();
+
+        OmnibarController::activate_command(&mut state, HWND::default());
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Command);
+        assert!(!tree_filtered(&state), "ツリーの絞り込みは解除される");
+        assert!(
+            !received(&tree_calls, "set_focus"),
+            "ツリーへフォーカスを送らない: {:?}",
+            tree_calls.lock().unwrap()
+        );
+        assert_eq!(
+            state.ui.layout_state.last_focused_pane,
+            super::super::FocusedPane::ListView
+        );
+    }
+
+    /// 既に TreeFilter 中のツリーで再度 `/`: 入力欄の照合語は保ったまま、絞り込みも維持される。
+    #[test]
+    fn slash_again_in_tree_filter_keeps_the_query() {
+        let (mut state, ab, _list_calls, _tree_calls) = tree_focused_state();
+        begin_tree_filter(&mut state, &ab);
+
+        OmnibarController::activate_for_focus(&mut state, HWND::default());
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::TreeFilter);
+        assert_eq!(ab.path(), "a");
+        assert!(tree_filtered(&state));
+    }
+
+    /// ペインを移っても、一覧の再構築・起点の消失があっても、ツリー絞り込みは畳まれない
+    /// （ツリーは窓に 1 本の共有ビューで、一覧の起点を持たない）。
+    ///
+    /// 落ちる条件: `mode_binding` が TreeFilter を Pane / Origin と分類する。
+    #[test]
+    fn pane_switch_and_model_rebuilt_do_not_fold_tree_filter() {
+        let (mut state, ab, _list_calls, _tree_calls) = tree_focused_state();
+        begin_tree_filter(&mut state, &ab);
+        let window = HWND::default();
+
+        OmnibarController::dismiss_pane_unbound_modes(&mut state, window);
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::TreeFilter);
+        assert!(tree_filtered(&state));
+
+        // 同じフォルダーの再構築・別フォルダーへ移った再構築のどちらでも畳まない。
+        OmnibarController::on_model_rebuilt(&mut state, window, 0);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\elsewhere")));
+        OmnibarController::on_model_rebuilt(&mut state, window, 0);
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::TreeFilter);
+        assert!(tree_filtered(&state));
+
+        // 起点（TreeFilter は持たない）が引けなくても畳まない。ペインが消えた後も同じ。
+        state.ui.pane_manager.panes.truncate(1);
+        OmnibarController::dismiss_if_origin_gone(&mut state, window);
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::TreeFilter);
+        assert!(tree_filtered(&state));
+    }
+
+    /// ルート再構築でモデルが作り直されて絞り込みを失っても、`reapply_tree_filter` が入力欄の
+    /// 照合語で掛け直す。ツリー絞り込み中でなければ何もしない。
+    #[test]
+    fn reapply_tree_filter_restores_the_query_after_roots_rebuild() {
+        let (mut state, ab, _list_calls, _tree_calls) = tree_focused_state();
+        begin_tree_filter(&mut state, &ab);
+        // モデル差し替え相当: 新しいモデルは未フィルター。
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .set_tree_filter(None);
+        assert!(!tree_filtered(&state), "前提: 絞り込みが失われた");
+
+        OmnibarController::reapply_tree_filter(&mut state);
+
+        assert!(tree_filtered(&state));
+
+        // ツリー絞り込み中でなければ何もしない（入力欄に語が残っていても）。
+        OmnibarController::fold_current_mode(&mut state, HWND::default());
+        ab.set_path("a");
+        OmnibarController::reapply_tree_filter(&mut state);
+        assert!(!tree_filtered(&state));
     }
 }

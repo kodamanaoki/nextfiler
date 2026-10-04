@@ -253,7 +253,11 @@ impl KeyEventFilter {
                     // 検索モード（#649）のキー処理はフィルターと同一（Esc/Enter を横取りして
                     // アプリ側処理へ、F4/↑/↓ は履歴走査を防ぐため握り潰し）なので共用する。
                     // マークモード（#860）も同様（Enter で確定・Esc で解除）。
-                    OmnibarMode::Filter | OmnibarMode::Search | OmnibarMode::Mark => {
+                    // ツリー絞り込み（#1447）も同じ（Enter でツリーへフォーカス・Esc で解除）。
+                    OmnibarMode::Filter
+                    | OmnibarMode::TreeFilter
+                    | OmnibarMode::Search
+                    | OmnibarMode::Mark => {
                         return ActiveControl::FilterInput;
                     }
                     // タブ一覧（#1392）も同じ器・同じ打鍵（↑/↓ で候補選択、Enter/Esc だけ横取り）。
@@ -635,6 +639,54 @@ mod tests {
 
         let result = unsafe { filter.process_keydown(&key_msg(list_view_hwnd, VK_DOWN.0)) };
         assert!(!result);
+    }
+
+    /// Omnibar の入力欄にフォーカスがあるとき、モードがキーの振り分け先を決める。
+    /// 一覧 / ツリーの絞り込み・検索・マークは `FilterInput`（Esc/Enter を横取り・履歴キーを握り潰す）、
+    /// コマンド・タブ一覧は `CommandInput`、パス編集とパンくずは `AddressBar`。
+    ///
+    /// 落ちる条件: TreeFilter が `FilterInput` 以外へ振られる（`Esc` / `Enter` がアプリへ届かず、
+    /// ツリー絞り込みから抜けられない・履歴ドロップダウンが開く）。
+    #[test]
+    fn omnibar_mode_decides_which_handler_owns_the_input_box() {
+        use crate::presentation::components::omnibar::OmnibarMode;
+        use crate::tests::mocks::MockAddressBar;
+
+        let main_hwnd = test_hwnd(1);
+        let ab_hwnd = test_hwnd(4);
+        let provider = RecordingProvider::new();
+        provider.set_focus(ab_hwnd);
+        provider.set_parent(ab_hwnd, main_hwnd);
+        let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
+
+        let cases = [
+            (OmnibarMode::Filter, "FilterInput"),
+            (OmnibarMode::TreeFilter, "FilterInput"),
+            (OmnibarMode::Search, "FilterInput"),
+            (OmnibarMode::Mark, "FilterInput"),
+            (OmnibarMode::Command, "CommandInput"),
+            (OmnibarMode::Tabs, "CommandInput"),
+            (OmnibarMode::Edit, "AddressBar"),
+            (OmnibarMode::Breadcrumb, "AddressBar"),
+        ];
+        for (mode, expected) in cases {
+            let mut state = create_test_state();
+            let mut ab = MockAddressBar::new();
+            ab.handle = ab_hwnd;
+            state.ui.ui_components.address_bar = Some(Box::new(ab));
+            state.ui.ui_components.omnibar_mode = mode;
+
+            let active = unsafe {
+                filter.determine_active_control(&state, ab_hwnd, &key_msg(ab_hwnd, VK_TAB.0))
+            };
+            let actual = match active {
+                ActiveControl::FilterInput => "FilterInput",
+                ActiveControl::CommandInput => "CommandInput",
+                ActiveControl::AddressBar => "AddressBar",
+                _ => "other",
+            };
+            assert_eq!(actual, expected, "{mode:?}");
+        }
     }
 
     #[test]
