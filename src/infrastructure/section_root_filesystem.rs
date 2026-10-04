@@ -1,9 +1,10 @@
-//! セクション疑似ルート（`drives://` / `cloud://` / `pinned://`）共通の読み取り専用疑似 FS。
+//! セクション疑似ルート（`pinned://` / `tag://` / `drives://` / `cloud://` / `wsl://` /
+//! `sync://`）共通の読み取り専用疑似 FS。
 //!
-//! 3 セクションは `FileSystem` 実装が完全同一で、差は「自ルートパス」「見出しの
+//! 各セクションは `FileSystem` 実装が完全同一で、差は「自ルートパス」「見出しの
 //! ローカライズ名」「自ルート直下の子項目を供給するロジック」の 3 点だけ。この 3 点を
 //! パラメーター化した単一実装へ統合する（#664）。子供給は各セクションの `build_*_children`
-//! （`drives_root_filesystem` / `cloud_root_filesystem` / `pinned_root_filesystem`）を
+//! （`drives_root_filesystem` / `cloud_root_filesystem` / `pinned_root_filesystem` など）を
 //! クロージャで注入する。ルート解決・ツリー展開との配線は
 //! [`section_spec`](crate::application::navigator) のレジストリが担う。
 //!
@@ -97,18 +98,20 @@ mod tests {
     use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
     use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
     use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+    use crate::infrastructure::synced_folders_filesystem::SYNCED_ROOT_PATH;
     use crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH;
     use crate::infrastructure::wsl_root_filesystem::WSL_ROOT_PATH;
 
     /// 本 FS を使う実セクションの疑似ルート（表示順）。実装は完全に共通なので、ガードは
     /// **実際に配線される定数**を差し替えて同じ検査を回す（リテラル手打ち 1 本だと、
     /// `drives://` に固有の綴りへ依存した実装へ退行しても気づけない）。
-    const SECTION_ROOTS: [&str; 5] = [
+    const SECTION_ROOTS: [&str; 6] = [
         PINNED_ROOT_PATH,
         TAG_ROOT_PATH,
         DRIVES_ROOT_PATH,
         CLOUD_ROOT_PATH,
         WSL_ROOT_PATH,
+        SYNCED_ROOT_PATH,
     ];
 
     /// 見出しの表示名。`display_name` は関数ポインタでキャプチャできないため定義で渡す。

@@ -1647,7 +1647,7 @@ impl Drop for DenyAceGuard {
 fn a_junction_residue_does_not_silently_leave_the_existing_renamed() {
     use crate::infrastructure::local_filesystem::LocalFileSystem;
 
-    let sid = crate::tests::recycle_bin::current_user_sid().expect("ユーザー SID");
+    let sid = crate::infrastructure::user_sid::current_user_sid().expect("ユーザー SID");
     let dir = tempfile::tempdir().expect("temp dir");
     let src_dir = dir.path().join("src");
     let dst_dir = dir.path().join("dst");

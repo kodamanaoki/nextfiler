@@ -405,6 +405,7 @@ tag-temporary-label = { $name } (temporary)
 error-transfer-into-view = Cannot copy or move items into search results or tag views
 error-root-not-transferable = Drives and cloud service roots cannot be copied or moved
 error-root-not-deletable = Drives and cloud service roots cannot be deleted
+error-synced-root-not-deletable = Synced folders in the tree can't be deleted from here. To delete the folder itself, open it from its real location.
 error-source-fs-unavailable = Could not open the source location. Check the connection or sign-in state
 error-source-rows-unresolvable = Could not open the location of "{$name}" ({$count} unresolvable item(s)). Check the connection or sign-in state
 # When a selection in a Shell listing (shell:Desktop etc.) or the Recycle Bin cannot be a transfer source (#2408)
@@ -1929,6 +1930,7 @@ tree-section-pinned = Pinned
 tree-section-tags = Tags
 tree-section-drives = Drives
 tree-section-cloud = Cloud Drives
+tree-section-synced = Synced folders
 tree-section-wsl = WSL
 tree-sharepoint = SharePoint
 tree-onedrive = OneDrive

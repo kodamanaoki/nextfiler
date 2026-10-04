@@ -1,0 +1,8 @@
+<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Synced folders">
+  <!-- 雲のシルエットに同期の円弧矢印 2 本を重ねたアイコン（同期フォルダーセクション見出し用） -->
+  <path d="M12.5 13H4.5C2.57 13 1 11.43 1 9.5 1 7.74 2.3 6.28 4 6.04 4.45 4.29 6.05 3 8 3c2.21 0 4.03 1.64 4.31 3.77C13.83 7.07 15 8.4 15 10c0 1.66-1.12 3-2.5 3z" fill="#4A90D9"/>
+  <path d="M10.2 8.2A2.4 2.4 0 0 0 5.9 7.6" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round"/>
+  <path d="M5.9 5.9v1.9h1.9" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M5.8 10.2a2.4 2.4 0 0 0 4.3.6" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round"/>
+  <path d="M10.1 12.1v-1.9H8.2" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

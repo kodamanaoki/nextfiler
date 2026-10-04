@@ -404,6 +404,7 @@ tag-temporary-label = { $name }（一時）
 error-transfer-into-view = 検索結果やタグの一覧へはコピー/移動できません
 error-root-not-transferable = ドライブやクラウドサービスのルートはコピーまたは移動できません
 error-root-not-deletable = ドライブやクラウドサービスのルートは削除できません
+error-synced-root-not-deletable = ツリーの「同期フォルダー」からは削除できません。フォルダー自体を削除する場合は、実際の場所から操作してください。
 error-source-fs-unavailable = 転送元の場所を開けませんでした。接続やサインインの状態を確認してください
 # 横断集約一覧で FS を解決できない行があるとき（#2115）。件数と先頭の名前を載せる
 error-source-rows-unresolvable = 「{$name}」の場所を開けませんでした（解決できない行: {$count} 件）。接続やサインインの状態を確認してください
@@ -1919,6 +1920,7 @@ tree-section-pinned = ピン留め
 tree-section-tags = タグ
 tree-section-drives = ドライブ
 tree-section-cloud = クラウドドライブ
+tree-section-synced = 同期フォルダー
 tree-section-wsl = WSL
 tree-sharepoint = SharePoint
 tree-onedrive = OneDrive

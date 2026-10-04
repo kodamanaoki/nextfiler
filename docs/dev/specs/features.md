@@ -14,9 +14,9 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 | **ローカル**             | Windows ファイルシステム（UNC パスを含む）                |
 | **シェルネームスペース** | PC・ごみ箱などのシェルネームスペースのブラウズ            |
 | **圧縮ファイル**         | 圧縮ファイルのブラウズ（読み取り専用。ZIP / RAR / 7z / tar 系 / gz / bz2 / xz / zst / lz4 / CAB / ISO / LZH）。アーカイブ内のアーカイブも多段で開ける |
-| **クラウド**             | SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox / Box。サービスごとに有効／無効を設定でき、既定はすべて無効。iCloud Drive は公開 API が無いため対象外（iCloud for Windows の同期フォルダーをローカルとして扱う） |
+| **クラウド**             | SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox / Box。サービスごとに有効／無効を設定でき、既定はすべて無効。iCloud Drive は公開 API が無いため対象外（iCloud for Windows の同期フォルダーをローカルとして扱う）。デスクトップクライアントの同期フォルダー（OneDrive / iCloud Drive / Dropbox ほか Cloud Files API に乗るもの）は自動検出してツリーの「同期フォルダー」セクションに並べる（#1508） |
 | **ネットワーク**         | SMB（UNC パスとして扱う）/ SFTP（`sftp://`）/ FTP・FTPS（`ftp://` / `ftps://`）/ WebDAV（`webdav://` / `davs://`）/ S3・S3 互換（`s3://` / `s3http://`） |
-| **疑似フォルダー**       | ツリーのセクション見出し（`pinned://` / `tag://` / `drives://` / `cloud://`）、クラウドの合成ルート（`onedrive-root://` / `sharepoint-root://`）、検索結果（`search://`）、タグの横断集約（`tag://{id}`） |
+| **疑似フォルダー**       | ツリーのセクション見出し（`pinned://` / `tag://` / `drives://` / `cloud://` / `sync://` / `wsl://`）、クラウドの合成ルート（`onedrive-root://` / `sharepoint-root://`）、検索結果（`search://`）、タグの横断集約（`tag://{id}`） |
 
 - ローカル・リモート・仮想を問わず、パスは [`VirtualPath`](../architecture/virtual_path.md) で統一して表現します。
 - パスからファイルシステム実装への解決は `SchemeProvider` レジストリが担い、スキームの追加は
@@ -302,7 +302,7 @@ NextFiler の機能要件・実行モデルに関する仕様です。
   それぞれの置き場所が出ます。名前パターンや条件（`*.bak` / `type:image` / `after:` / 特定
   フォルダー配下）で**自動的にタグを付けるルール**も定義できます。
 - **ウィンドウ構成**: 1 画面 / 2 画面分割、タブ、フォルダーツリーを切り替えられます。ツリーは
-  「ピン留め」「タグ」「ドライブ」「クラウドドライブ」のセクションを持ちます。`Ctrl+↓` で
+  「ピン留め」「タグ」「ドライブ」「クラウドドライブ」「同期フォルダー」「WSL」のセクションを持ちます（同期フォルダーと WSL は該当が無ければ出ません）。`Ctrl+↓` で
   開いているタブ（と最近閉じたタブ）の一覧を開き、絞り込んで切り替えられます。
 - **タブセット**: 両ペインのタブ構成（ロックを含む）に名前を付けて保存し、後から置き換え / 追記で
   開けます（`tab-set-save` / `tab-set-open` / `tab-set-append` / `tab-set-delete`、#1396）。

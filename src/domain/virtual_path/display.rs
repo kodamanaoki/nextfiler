@@ -342,6 +342,7 @@ impl VirtualPathDisplay for VirtualPath {
                     "pinned://" => Some("Pinned"),
                     "drives://" => Some("Drives"),
                     "cloud://" => Some("Cloud Drives"),
+                    "sync://" => Some("Synced folders"),
                     "wsl://" => Some("WSL"),
                     "tag://" => Some("Tags"),
                     _ => None,

@@ -184,6 +184,9 @@ fn load_svg_icon_or_stock(resource_id: u16, fallback: SHSTOCKICONID) -> HICON {
 /// 差し替えた日に見出しとタブで別の絵が出る。
 pub const TAG_SECTION_SVG_RES_ID: u16 = 116;
 
+/// 「同期フォルダー」セクション見出しの SVG リソース ID（#1508）。
+pub const SYNCED_SECTION_SVG_RES_ID: u16 = 117;
+
 pub enum SectionHeaderIcon {
     /// カスタム SVG リソース（`res_id`）。取得不能時は `stock` ストックアイコンへ。
     Svg { res_id: u16, stock: SHSTOCKICONID },
@@ -198,6 +201,7 @@ pub fn section_header_icon(path_str: &str) -> Option<SectionHeaderIcon> {
     use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
     use crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH;
     use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+    use crate::infrastructure::synced_folders_filesystem::SYNCED_ROOT_PATH;
     use crate::infrastructure::wsl_root_filesystem::WSL_ROOT_PATH;
     if path_str == HOME_ROOT_PATH {
         // 「ホーム」は UsersFiles シェルフォルダーのアイコンを流用する（#681）。ホームノードは
@@ -225,6 +229,12 @@ pub fn section_header_icon(path_str: &str) -> Option<SectionHeaderIcon> {
         // 「タグ」は値札 SVG（res 116, #1318）。集約ビューのタブと同じリソースを引く。
         Some(SectionHeaderIcon::Svg {
             res_id: TAG_SECTION_SVG_RES_ID,
+            stock: SIID_FOLDER,
+        })
+    } else if path_str == SYNCED_ROOT_PATH {
+        // 「同期フォルダー」は雲＋同期矢印の SVG（res 117, #1508）。
+        Some(SectionHeaderIcon::Svg {
+            res_id: SYNCED_SECTION_SVG_RES_ID,
             stock: SIID_FOLDER,
         })
     } else if path_str == WSL_ROOT_PATH {

@@ -102,7 +102,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `left_locked_tabs` / `right_locked_tabs` | `Option<Vec<usize>>` | `None` | ロック中のタブ（#1395）。`left_tabs` / `right_tabs` の並びに対する index で、ロックが 1 つも無ければ書かない。範囲外の index は読み飛ばす。`left_tabs` の要素を表形式にしないのは、旧ビルドがそれを読めずに config 全体を既定へ落とすため（未知のフィールドなら読み飛ばされる） |
 | `preview_visible` | `bool` | `false` | プレビュー / 詳細情報ペインの表示状態（F3 でトグル） |
 | `preview_width` | `Option<i32>` | `None` | プレビューペインの幅（96 DPI 論理ピクセル）。`None` は `LayoutState` の既定幅 |
-| `collapsed_tree_sections` | `Option<Vec<String>>` | `None` | ツリーで**折りたたみ中**のセクション見出しの疑似ルートパス（`"drives://"` / `"pinned://"` / `"cloud://"` / `"wsl://"`）。ここに無いセクションは展開扱い |
+| `collapsed_tree_sections` | `Option<Vec<String>>` | `None` | ツリーで**折りたたみ中**のセクション見出しの疑似ルートパス（`"drives://"` / `"pinned://"` / `"cloud://"` / `"sync://"` / `"wsl://"`）。ここに無いセクションは展開扱い |
 | `expanded_tree_nodes` | `Option<Vec<String>>` | `None` | ツリーで**展開中**のフォルダーノードのパス（#1456）。再起動後に開き直す。載るのは**ローカルの絶対パスだけ**で、並びは浅い順、上限 200 件。セクション見出しは `collapsed_tree_sections` が持つのでここには入らない |
 | `new_tab_location` | `Option<String>` | `None` | 新規タブの初期表示（`"current"` = 現在のフォルダー / `"home"` = ホーム画面 `home://`）。未設定・未知の値はいずれも `"current"` 扱い |
 | `new_tab_find_existing` | `Option<String>` | `None` | 「新しいタブで開く」で同じ場所のタブが既にあるとき合流するか（`"never"` = 常に新規タブ / `"pane"` = そのペインのタブへ切り替える）。未設定・未知の値はいずれも `"never"` 扱い。`Ctrl+Insert` とタブバーの + は対象外 |
@@ -393,7 +393,7 @@ recent_enabled = false
   反映（またはアプリ再起動）時の再公開で消える。ジャンプリストはユーザープロファイル配下に
   永続化され NextFiler の終了後も残るため、消えることまでを含めて設定の意味とする。
 - 載せる対象は**ピン留めできる場所と同じ集合**（`is_real_location`）。ツリーのセクション見出し
-  （`pinned://` / `drives://` / `cloud://` / `wsl://`）とシェル名前空間（ごみ箱等）は載せない。
+  （`pinned://` / `drives://` / `cloud://` / `sync://` / `wsl://`）とシェル名前空間（ごみ箱等）は載せない。
 - 各カテゴリの上限は 10 件。実際に表示される件数は Windows 側の設定
   （「ジャンプ リストに表示する最近使った項目の数」）に従い、溢れた分は表示されない。
   同設定を切ると**カスタムカテゴリごと表示されなくなる**（アプリ側では制御できない）。
