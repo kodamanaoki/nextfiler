@@ -69,19 +69,20 @@ fn is_search_location(path: &Path) -> bool {
 /// ローカル基底の「場所」列（#653 / #1303）が階層を区切る文字＝Windows のパス区切り。
 pub const LOCAL_LOCATION_SEPARATOR: char = '\\';
 
-/// クラウド基底の「場所」列が階層を区切る文字＝URL の区切り。
+/// クラウド基底の「場所」列が階層を区切る文字＝URL の区切り。接続型（SFTP / FTP / WebDAV / S3）
+/// もアドレスがサーバー上の `/` 区切りのパスなので同じ文字を使う。
 pub const CLOUD_LOCATION_SEPARATOR: char = '/';
 
 /// 「場所」列の区切り文字を基底の種別から決める（#1303）。**単一ソース。**
 ///
 /// パンくず・アドレスバーがその場所を見せている書き方に合わせる——ローカルは
-/// `C:\Users\me\docs`、クラウドは `https://.../Documents/docs`。列だけ別の流儀にすると、
-/// 同じ階層が画面の場所によって違う顔で出る。
+/// `C:\Users\me\docs`、クラウドは `https://.../Documents/docs`、接続型は `sftp://.../docs`。
+/// 列だけ別の流儀にすると、同じ階層が画面の場所によって違う顔で出る。
 ///
 /// 1 つの検索結果ビューの基底は 1 つなので、**同じ列に 2 種類が混ざることはない**
 /// （混在して見えるのは基底の違う別タブを見比べたときだけで、それは違って当然）。
 fn location_separator(base: &VirtualPath) -> char {
-    if base.is_cloud() {
+    if base.is_cloud() || base.is_connection() {
         CLOUD_LOCATION_SEPARATOR
     } else {
         LOCAL_LOCATION_SEPARATOR
@@ -842,7 +843,8 @@ impl SearchFileSystem {
             // そこから下が所在ロケーションを失ったまま流れる。
             //
             // **いま `walk` に来る基底はすべて導出を持つ**（`RecursiveWalkSearchBackend` は
-            // 絶対 `Physical` 限定、`CloudSearchBackend` は `is_cloud` 限定。ごみ箱は
+            // 絶対 `Physical` 限定、`CloudSearchBackend` は `is_cloud` 限定、`ConnectionSearchBackend` は
+            // `is_connection` 限定。ごみ箱は
             // `RecycleBinSearchBackend` がサーバーサイド検索だけで引き受け、走査へ落とさない）。
             // それでも `None` を伝えるのは、導出を持たない基底が将来 `walk` へ来たときに
             // **嘘の所在を作らない**ため——`Some(&self.base)` へ倒すと「基点直下」と言うことに
@@ -1606,6 +1608,70 @@ impl SearchBackendProvider for CloudSearchBackend {
     }
 }
 
+/// 接続型プロトコル（SFTP / FTP・FTPS / WebDAV / S3）フォルダーを基底とする検索バックエンド
+/// （#1388）。
+///
+/// **再帰走査だけ**で集める（[`SearchFileSystem::new`]）。接続型 FS はサーバーサイド検索 API を
+/// 持たない（`as_searchable` が無い）ので、選択肢が走査一択になる。起点は基底 FS の境界表記
+/// （`to_fs_path()`＝サーバー上のパス）で、子は列挙が返した `FileItem.path` をそのまま辿る。
+///
+/// 能力:
+/// - **基底**: [`VirtualPath::is_cloud`] ではなく [`VirtualPath::is_connection`] が真のもの。
+///   クエリ条件は見ない（接続の可否は `create` の中の解決で分かる）。
+/// - **`content:` を引き受ける。** クラウドと違い代替の全文検索が無く、断ると手段が無い。
+///   候補は 1 件ずつ読むことになるが、既知サイズが 8MiB 上限を超えるものは開かず、未知サイズでも
+///   `open_read_bounded` で打ち切る（走査バックエンド共通の挙動のまま）。
+/// - **`in:`（複数起点）は断る。** ローカルの親子関係を前提にした `local_search_roots` が使えない
+///   （クラウド基底と同じ理由）。
+/// - **追従（#2250）は自然に外れる。** 接続型 FS は監視を持たないので、`as_live_search` 側で
+///   購読できず、ライブ更新は起きない。
+pub struct ConnectionSearchBackend {
+    /// 基底 `VirtualPath` を、接続型 FS へ解決する入口。
+    resolver: Arc<dyn LocationFileSystemResolver>,
+    tags: Arc<dyn TagStoreSource>,
+}
+
+impl ConnectionSearchBackend {
+    pub fn new(
+        resolver: Arc<dyn LocationFileSystemResolver>,
+        tags: Arc<dyn TagStoreSource>,
+    ) -> Self {
+        Self { resolver, tags }
+    }
+}
+
+impl SearchBackendProvider for ConnectionSearchBackend {
+    fn supports(&self, base: &VirtualPath, _query: &SearchQuery) -> bool {
+        base.is_connection()
+    }
+
+    fn create(
+        &self,
+        base: &VirtualPath,
+        query: &SearchQuery,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        if !base.is_connection() {
+            return Err(AppError::InvalidPath(
+                format!(
+                    "connection search backend supports only connection folders: {}",
+                    base.to_string_lossy()
+                )
+                .into(),
+            ));
+        }
+        if !query.roots.is_empty() {
+            return Err(AppError::SearchUnsupported(ErrorDetail::key(
+                "search-unsupported-in-location",
+            )));
+        }
+        let base_fs = self.resolver.resolve_location(base)?;
+        Ok(Arc::new(
+            SearchFileSystem::new(base_fs, base.clone(), query.clone())
+                .with_tag_store(self.tags.tag_store()),
+        ))
+    }
+}
+
 /// ごみ箱（シェル名前空間）を基底とする検索バックエンド（#1586）。
 ///
 /// ごみ箱は `VirtualPath::Shell` なので、[`RecursiveWalkSearchBackend`]（絶対ローカル基底）
@@ -1734,7 +1800,8 @@ pub fn build_search_backends(
             tags.clone(),
             everything,
         )),
-        Arc::new(CloudSearchBackend::new(base_resolver, tags.clone())),
+        Arc::new(CloudSearchBackend::new(base_resolver.clone(), tags.clone())),
+        Arc::new(ConnectionSearchBackend::new(base_resolver, tags.clone())),
         Arc::new(RecursiveWalkSearchBackend::new(local_fs, tags)),
     ]
 }
@@ -3892,6 +3959,240 @@ mod tests {
             vec![("report.txt".to_string(), Some("Work/2024".to_string()))]
         );
     }
+
+    // ─── 接続型（SFTP / FTP / WebDAV / S3）基底（#1388）─────────────────────
+
+    fn sftp_base(path: &str) -> VirtualPath {
+        VirtualPath::Sftp {
+            host: "example.com".to_string(),
+            port: 22,
+            user: "alice".to_string(),
+            path: path.to_string(),
+        }
+    }
+
+    /// `/home/alice` 配下に `report.txt`・`sub/Report2.txt`・`sub/deeper/report3.txt` を持つ接続型 FS。
+    fn sftp_tree_mock() -> Arc<MockFileSystem> {
+        let mock = Arc::new(MockFileSystem::new(vec![]));
+        mock.set_directory_listing(
+            PathBuf::from("/home/alice"),
+            vec![
+                cloud_item("report.txt", "/home/alice/report.txt", false),
+                cloud_item("other.txt", "/home/alice/other.txt", false),
+                cloud_item("sub", "/home/alice/sub", true),
+            ],
+        );
+        mock.set_directory_listing(
+            PathBuf::from("/home/alice/sub"),
+            vec![
+                cloud_item("Report2.txt", "/home/alice/sub/Report2.txt", false),
+                cloud_item("deeper", "/home/alice/sub/deeper", true),
+            ],
+        );
+        mock.set_directory_listing(
+            PathBuf::from("/home/alice/sub/deeper"),
+            vec![cloud_item(
+                "report3.txt",
+                "/home/alice/sub/deeper/report3.txt",
+                false,
+            )],
+        );
+        mock
+    }
+
+    /// 4 種の接続型基底だけを、条件によらず引き受ける。クラウド・ローカルは別バックエンドの領分。
+    #[test]
+    fn connection_backend_supports_only_connection_bases() {
+        let backend = ConnectionSearchBackend::new(stub_resolver(None), no_tags());
+        let q = SearchQuery::new("x");
+        let connection_bases = [
+            sftp_base("/home/alice"),
+            VirtualPath::Ftp {
+                host: "example.com".to_string(),
+                port: 21,
+                user: "alice".to_string(),
+                path: "/pub".to_string(),
+                secure: false,
+            },
+            VirtualPath::WebDav {
+                host: "cloud.example.com".to_string(),
+                port: 443,
+                user: "alice".to_string(),
+                path: "/dav".to_string(),
+                secure: true,
+            },
+            VirtualPath::S3 {
+                host: "s3.amazonaws.com".to_string(),
+                port: 443,
+                user: "AKIAEXAMPLE".to_string(),
+                path: "/bucket".to_string(),
+                secure: true,
+            },
+        ];
+        for base in &connection_bases {
+            assert!(
+                backend.supports(base, &q),
+                "接続型基底を引き受けるべき: {}",
+                base.to_string_lossy()
+            );
+            assert!(
+                backend.supports(base, &SearchQuery::parse_omnibar_text("content:needle")),
+                "content: 付きでも引き受けるべき: {}",
+                base.to_string_lossy()
+            );
+        }
+        assert!(!backend.supports(&abs_local_base(), &q));
+        assert!(!backend.supports(
+            &VirtualPath::Dropbox {
+                url: "https://www.dropbox.com/home".to_string(),
+            },
+            &q
+        ));
+        assert!(!backend.supports(&gdrive_root(), &q));
+        // 非接続型を create に渡されたら静かに走査せず断る。
+        assert!(matches!(
+            backend.create(&abs_local_base(), &q),
+            Err(AppError::InvalidPath(_))
+        ));
+    }
+
+    /// 本番のレジストリ（`build_search_backends`）に登録されており、SFTP 基点の検索が
+    /// 先頭一致で接続型バックエンドへ届いて走査される。
+    #[test]
+    fn registry_selects_connection_backend_for_sftp_base() {
+        let mock = sftp_tree_mock();
+        let backends = build_search_backends(
+            Arc::new(LocalFileSystem::new()),
+            stub_resolver(Some(mock.clone())),
+            no_tags(),
+            SearchIndexToggle::default(),
+        );
+        let base = sftp_base("/home/alice");
+        let q = SearchQuery::new("report");
+        let backend = backends
+            .iter()
+            .find(|b| b.supports(&base, &q))
+            .expect("接続型基底に対応するバックエンドが登録されているべき");
+        let search_fs = backend.create(&base, &q).unwrap();
+        let mut names: Vec<String> = collect_directory(search_fs.as_ref(), &search_url())
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["Report2.txt", "report.txt", "report3.txt"]);
+    }
+
+    /// 走査の起点はサーバー上のパス（`to_fs_path()`）。正規 URL（`sftp://…`）を渡すと実 FS では
+    /// 存在しないパスを引き、結果が静かに 0 件になる。
+    #[test]
+    fn connection_backend_walk_root_is_the_server_path() {
+        let mock = Arc::new(MockFileSystem::new(vec![]));
+        mock.set_directory_listing(PathBuf::from("/home/alice"), vec![]);
+        let backend = ConnectionSearchBackend::new(stub_resolver(Some(mock.clone())), no_tags());
+        let search_fs = backend
+            .create(&sftp_base("/home/alice"), &SearchQuery::new("x"))
+            .unwrap();
+        collect_directory(search_fs.as_ref(), &search_url()).unwrap();
+
+        assert_eq!(
+            mock.get_calls(),
+            vec![CallLog::ListDirectory(PathBuf::from("/home/alice"))],
+            "起点はサーバー上のパスで列挙するべき: {:?}",
+            mock.get_calls()
+        );
+    }
+
+    #[test]
+    fn connection_backend_walks_nested_folders() {
+        let mock = sftp_tree_mock();
+        let backend = ConnectionSearchBackend::new(stub_resolver(Some(mock.clone())), no_tags());
+        let search_fs = backend
+            .create(&sftp_base("/home/alice"), &SearchQuery::new("report"))
+            .unwrap();
+        let mut names: Vec<String> = collect_directory(search_fs.as_ref(), &search_url())
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["Report2.txt", "report.txt", "report3.txt"]);
+        assert!(
+            !names.iter().any(|n| n == ".."),
+            "親への項目は出さない: {names:?}"
+        );
+        assert!(
+            mock.get_calls().iter().any(|c| matches!(
+                c,
+                CallLog::ListDirectory(p) if p == Path::new("/home/alice/sub/deeper")
+            )),
+            "子フォルダーの列挙は item.path をそのまま渡すべき: {:?}",
+            mock.get_calls()
+        );
+    }
+
+    /// 「場所」列の区切りは接続型でも `/`（ローカルのバックスラッシュではない）。
+    #[test]
+    fn connection_results_location_uses_slash() {
+        let mock = sftp_tree_mock();
+        let backend = ConnectionSearchBackend::new(stub_resolver(Some(mock)), no_tags());
+        let search_fs = backend
+            .create(&sftp_base("/home/alice"), &SearchQuery::new("report3"))
+            .unwrap();
+        assert_eq!(
+            found_locations(search_fs.as_ref()),
+            vec![("report3.txt".to_string(), Some("sub/deeper".to_string()))]
+        );
+        assert_eq!(location_separator(&sftp_base("/home/alice")), '/');
+    }
+
+    /// `in:`（複数起点）は断る。黙って無視すると、限定したつもりが全体検索になる。
+    #[test]
+    fn connection_backend_refuses_in() {
+        let backend =
+            ConnectionSearchBackend::new(stub_resolver(Some(sftp_tree_mock())), no_tags());
+        let result = backend.create(
+            &sftp_base("/home/alice"),
+            &SearchQuery::parse_omnibar_text("report in:sub"),
+        );
+        match result {
+            Err(AppError::SearchUnsupported(_)) => {}
+            Err(e) => panic!("SearchUnsupported になるべき: {e:?}"),
+            Ok(_) => panic!("in: は断るべき"),
+        }
+    }
+
+    /// `content:` は接続型では走査で引き受ける（クラウドと違い代替の全文検索が無い）。
+    #[test]
+    fn connection_backend_accepts_content_search() {
+        let mock = Arc::new(MockFileSystem::new(vec![]));
+        mock.set_directory_listing(
+            PathBuf::from("/home/alice"),
+            vec![
+                cloud_item("a.txt", "/home/alice/a.txt", false),
+                cloud_item("b.txt", "/home/alice/b.txt", false),
+            ],
+        );
+        mock.set_read_data(
+            PathBuf::from("/home/alice/a.txt"),
+            b"has the needle".to_vec(),
+        );
+        mock.set_read_data(PathBuf::from("/home/alice/b.txt"), b"nothing".to_vec());
+        let backend = ConnectionSearchBackend::new(stub_resolver(Some(mock)), no_tags());
+        let search_fs = backend
+            .create(
+                &sftp_base("/home/alice"),
+                &SearchQuery::parse_omnibar_text("content:needle"),
+            )
+            .expect("content: は接続型で引き受ける");
+        let names: Vec<String> = collect_directory(search_fs.as_ref(), &search_url())
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        assert_eq!(names, vec!["a.txt"]);
+    }
+
     // ─── サーバーサイド検索（#1301）───────────────────────────────────────
 
     /// サーバーサイド検索を持つ基底 FS のスタブ。`supports_search` の答えと、`search` が
