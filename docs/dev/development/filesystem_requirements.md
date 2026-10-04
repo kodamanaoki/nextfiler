@@ -372,6 +372,11 @@ UI スレッドを待たせないこと。
   override しない。ローカル FS は `rename` がシェル経由（保護された場所で確認と UAC を出す）なので、
   `MoveFileExW` の直接改名（`crud::rename_without_shell`）で override している。呼び出し側は、後続の
   書き込みが昇格できない手順（リンクで置き換えるときの退避と戻し）でこちらを使う。
+  恒久削除も同じで、**削除で昇格の確認・UAC を出しうる FS は `delete_permanently_without_elevation` を
+  override すること**（#2368）。既定は `delete_items_permanently`（owner なし）。ローカル FS は
+  アクセス拒否で残った項目を昇格確認つきで再試行する（#1450）ので、その再試行だけを省いた削除
+  （`crud::delete_items_permanently_without_elevation`）で override している。呼び出し側はリンクで
+  置き換えるときの退避の削除と、巻き戻しで作ったリンクの撤去でこちらを使う。
 - **アクセス権（ACL）・所有者を、転送そのものの中で書き換えないこと**（#1476 / #1583）。ローカル
   FS は `IFileOperation` の `CopyItem` / `MoveItem` へ丸投げし、その最中はセキュリティ記述子に
   触らない。結果として Explorer と同じ規則になる——コピー / 複製は宛先の継承だけを持つ新しい
