@@ -1034,6 +1034,15 @@ const STABLE_COUNT_ATTEMPTS: usize = 3;
 ///
 /// **掃き出し同士は並べてよい**（互いの判定を壊さない）ので `RwLock` にして、掃き出しが
 /// `read`・隠す側が `write` を取る。
+///
+/// # 止めるのは掃き出しだけで、ごみ箱は止めない（#2443）
+///
+/// `write` を握っていても、**ごみ箱を動かす側**——[`Recycled`] の送り・回収、ジョブ内部の
+/// ごみ箱送り、別プロセスの `cargo test`——は走り続ける。だから隠す側の掃き出しも
+/// [`sweep_bin_complaint`] の「前後が揃わなければ見送る」に当たりうる（フル `--lib` の実測で
+/// 掃き出し 61 回中、前後の不一致は 1 実行あたり 11〜32 回、3 連続で揃わず見送った回も
+/// 出た）。関門へ送り手まで入れても、ジョブ内部と別プロセスには届かない——**見送った回を
+/// 判別できるようにして**（[`UNSETTLED_SWEEPS`]）、隠す側のテストがその回だけやり直す。
 static ENUM_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 thread_local! {
@@ -1043,6 +1052,15 @@ thread_local! {
     /// その中の [`sweep_bin_complaint`] が同じスレッドで `read` を取り直す——`std` の
     /// `RwLock` は書き手を優先するので、待っている `write` が 1 本あるだけで**自分で止まる**。
     static ENUM_GATE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// このスレッドの [`sweep_bin_complaint`] が、前後の数えが揃わず**突き合わせを見送った**
+    /// 回数（#2443）。
+    ///
+    /// 見送った回は「覗けなかった項目は無い」と読む設計なので、項目を隠しておいても目印は
+    /// 残らない。それは正しい振る舞いで、隠す側のテストが**判定の結果と取り違えない**ために
+    /// ここで数える。スレッドローカルにするのは、隠す側の `drop(swept)` が自スレッドで走り、
+    /// 並行する他テストの掃き出しを混ぜずに済むからである。
+    static UNSETTLED_SWEEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`ENUM_GATE`] の共有側。**既に握っているスレッドでは取らない**（[`ENUM_GATE_HELD`]）。
@@ -1205,6 +1223,9 @@ fn sweep_bin_complaint(root: &Path) -> Option<String> {
     // 掃き出しが目印を残す**ことになり、`%TEMP%` の残骸が単調に増える。それは掃き出しが
     // 防ぐために在るもの（#1708 / #1920）そのものである。見送る側の代償は「その回だけ
     // 見落とす」で、次の実行が拾い直す。
+    if settled.is_none() {
+        UNSETTLED_SWEEPS.with(|n| n.set(n.get() + 1));
+    }
     let blind = settled.map_or(0, |pairs| pairs.saturating_sub(found.on_volume));
 
     // 読み直す相手は [`purge_recycled`] が返す——`$R` が消えた対は `$I` の側が残骸になる。
@@ -2330,46 +2351,81 @@ mod tests {
     /// 逆戻り——が素通りする。
     ///
     /// **`Drop` が [`FAILURE_MARKER`] を 1 行出すのは、この試験では正しい振る舞いである。**
+    ///
+    /// # 突き合わせを見送った回はやり直す（#2443）
+    ///
+    /// [`ENUM_GATE`] が止めるのは他の掃き出しだけで、**ごみ箱を動かす側は止まらない**
+    /// （あちらの doc「止めるのは掃き出しだけで、ごみ箱は止めない」）。前後の数えが
+    /// [`STABLE_COUNT_ATTEMPTS`] 回とも揃わないと、掃き出しは設計どおり突き合わせを見送って
+    /// 撤去する——フル `--lib` で 1 回だけ落ちたのはこの形である。それはこの試験が守る退行
+    /// （**揃ったのに**撤去する）とは別物なので、[`UNSETTLED_SWEEPS`] で見分けて、見送った回
+    /// だけを `UNSETTLED_RETRIES` 回までやり直す。**見分けずにやり直すと本物の退行まで
+    /// 吸い込む**ので、揃ったのに撤去した回は 1 回目で落とす。
     #[test]
     fn a_sweep_that_cannot_see_every_item_keeps_its_temp_dir() {
         use std::os::windows::fs::OpenOptionsExt;
+
+        /// 見送りが続いた回のやり直し上限。1 回の見送りは 3 連続の不一致で、フル `--lib` でも
+        /// 1 実行に数回しか起きないので、5 回続くならごみ箱が動き続けている環境である。
+        const UNSETTLED_RETRIES: usize = 5;
 
         // `$I` を掴んでいる間は**並行して落ちた掃き出しも一様に目印を残す**ので、他の
         // 掃き出しを止めてから隠す（[`ENUM_GATE`]）。
         let _hidden = EnumGateExclusive::acquire();
         let _com = ComScope::new();
 
-        let swept = temp_dir();
-        let root = swept.path().to_path_buf();
-        let file = root.join("enum_blind_probe.txt");
-        std::fs::write(&file, b"x").expect("write");
+        let mut attempt = 0;
+        // 束縛は逆順に落ちるので、`_guard` は `locked` より前に置く（ループ内の宣言順と同じ理由）。
+        let (_guard, locked, root, trash, meta) = loop {
+            attempt += 1;
+            let swept = temp_dir();
+            let root = swept.path().to_path_buf();
+            let file = root.join("enum_blind_probe.txt");
+            std::fs::write(&file, b"x").expect("write");
 
-        // `$R` の後始末はこのガードが持つ。`locked` を先に手放してから落ちるように、
-        // 宣言はここ（＝`locked` より前）に置く。
-        let (guard, result) = Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
-        result.expect("ごみ箱へ送れる");
-        let trash = guard.trash_paths();
-        assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない");
-        let meta = recycled_metadata_path(&trash[0]).expect("捕捉した `$R` は消してよい形のはず");
+            // `$R` の後始末はこのガードが持つ。`locked` を先に手放してから落ちるように、
+            // 宣言はここ（＝`locked` より前）に置く。
+            let (guard, result) =
+                Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
+            result.expect("ごみ箱へ送れる");
+            let trash = guard.trash_paths();
+            assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない");
+            let meta =
+                recycled_metadata_path(&trash[0]).expect("捕捉した `$R` は消してよい形のはず");
 
-        let locked = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&meta)
-            .expect("`$I` を削除共有なしで開ける");
+            let locked = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&meta)
+                .expect("`$I` を削除共有なしで開ける");
 
-        // 前提: この状態でシェルの列挙は項目を返さない。ここが崩れると（＝列挙に出るように
-        // なると）この試験は別のものを測っていることになる。
-        let volume = volume_root(&root).expect("一時ディレクトリのボリューム");
-        let hidden = shell_action::items_deleted_under(&root, volume).expect("ごみ箱を列挙できる");
-        assert!(
-            hidden.paths.is_empty(),
-            "前提: `$I` を掴んでいる間はシェルの列挙に出ない: {:?}",
-            hidden.paths
-        );
+            // 前提: この状態でシェルの列挙は項目を返さない。ここが崩れると（＝列挙に出るように
+            // なると）この試験は別のものを測っていることになる。
+            let volume = volume_root(&root).expect("一時ディレクトリのボリューム");
+            let hidden =
+                shell_action::items_deleted_under(&root, volume).expect("ごみ箱を列挙できる");
+            assert!(
+                hidden.paths.is_empty(),
+                "前提: `$I` を掴んでいる間はシェルの列挙に出ない: {:?}",
+                hidden.paths
+            );
 
-        // ロックを握ったまま落とす。宣言順に任せると `locked` が先に外れて掃き出しが成功する。
-        drop(swept);
+            // ロックを握ったまま落とす。宣言順に任せると `locked` が先に外れて掃き出しが成功する。
+            let unsettled_before = UNSETTLED_SWEEPS.with(std::cell::Cell::get);
+            drop(swept);
+            let unsettled = UNSETTLED_SWEEPS.with(std::cell::Cell::get) > unsettled_before;
+
+            if root.exists() || !unsettled {
+                break (guard, locked, root, trash, meta);
+            }
+            // 見送って撤去した回。`$R`/`$I` は `guard` が掴みを解いてから消す。
+            assert!(
+                attempt < UNSETTLED_RETRIES,
+                "{UNSETTLED_RETRIES} 回続けて前後の数えが揃わなかった（ごみ箱が動き続けている）"
+            );
+            drop(locked);
+            drop(guard);
+        };
 
         assert!(
             root.exists(),
