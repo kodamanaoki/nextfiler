@@ -114,6 +114,30 @@ impl PreviewController {
         }
     }
 
+    /// プレビュー送り（#1408）・スライドショー（#2015）の着地点で呼ぶ。カーソル行を出し、
+    /// カーソルがその行に居るあいだはマークが 2 件以上あってもダイジェストへ戻さない（#2430）。
+    ///
+    /// 送りは「カーソルだけを動かし、チェック集合は触らない」ので、マーク基準のダイジェストの
+    /// ままだと送っても表示が変わらず、スライドショーは見えないまま末尾まで進んで終わる。
+    /// 印（`preview_advanced_to`）を状態に置くのは、送りの後に遅れて届く
+    /// `ILVN_COMMAND_TARGET_CHANGED` が通常の [`update_for_selection`](Self::update_for_selection)
+    /// を呼んでも着地行を保つため。
+    pub fn follow_cursor(state: &mut WindowState, pane_index: usize) {
+        if pane_index >= state.ui.pane_manager.panes.len() {
+            return;
+        }
+        state.ui.layout_state.preview_advanced_to = state.ui.pane_manager.panes[pane_index]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .and_then(|lv| {
+                lv.get_focused_item_index()
+                    .and_then(|index| lv.item_at(index as usize))
+            })
+            .map(|it| it.path);
+        Self::update_for_selection(state, pane_index);
+    }
+
     /// 選択・一覧が変わったときに呼ぶ。プレビュー表示中なら選択状態に応じて表示を切り替える（#796）:
     /// - 2 件以上マーク（チェック）→ 「N 個選択・合計サイズ」ダイジェスト。
     /// - マーク 0〜1 件でカーソルがファイル → 内容プレビュー（非同期）＋詳細情報（同期）。
@@ -134,6 +158,9 @@ impl PreviewController {
     /// **モック越しのテストはハイライトとマークを区別できない**（`MockListView` の
     /// `get_selected_item_indices` はチェック集合を返す）。テストは `selection_summary` を読んだこと
     /// で集合の出どころを固定している。
+    ///
+    /// 例外は**プレビュー送り・スライドショーの着地行**で、カーソルがそこに居るあいだはマークが
+    /// 残っていてもその行を出す（[`follow_cursor`](Self::follow_cursor)）。
     ///
     /// [`selection_summary`]: crate::presentation::components::specs::ListViewOperation::selection_summary
     ///
@@ -172,6 +199,19 @@ impl PreviewController {
                     .and_then(|index| lv.item_at(index as usize))
                     .filter(|it| it.file_type != FileType::ParentDir);
             }
+        }
+        // 送りの着地行にカーソルが居るあいだは、マークが残っていてもダイジェストにしない
+        // （[`follow_cursor`](Self::follow_cursor)）。カーソルが離れたら印を落とす。
+        let on_advanced_row = state
+            .ui
+            .layout_state
+            .preview_advanced_to
+            .as_ref()
+            .is_some_and(|path| focused.as_ref().is_some_and(|it| &it.path == path));
+        if on_advanced_row {
+            summary = SelectionSummary::default();
+        } else {
+            state.ui.layout_state.preview_advanced_to = None;
         }
 
         // いま出すべきものを 1 値に確定し、直前に出したものと同じなら何もしない（#1569）。
