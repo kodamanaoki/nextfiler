@@ -2941,17 +2941,18 @@ impl TreeController {
     fn is_direct_child_of_section(state: &WindowState, node: NodeHandle, root_path: &str) -> bool {
         let section = VirtualPath::Physical(PathBuf::from(root_path));
         // 選択が動くたびに通る `command_context`（#1266 のホットパス）から呼ばれるので、
-        // item_map 全走査や子の列挙は避け、親を 1 回引いて見出しと突き合わせる（O(1)）。
-        let Some(parent) = state
-            .ui
-            .tree_view_state
-            .view
-            .as_ref()
-            .and_then(|tv| tv.node_parent(node))
-        else {
+        // item_map 全走査は避け、親を 1 回引いて見出しと突き合わせる。
+        let Some(tv) = state.ui.tree_view_state.view.as_ref() else {
             return false;
         };
+        let Some(parent) = tv.node_parent(node) else {
+            return false;
+        };
+        // 親の子リストに今も居るかも確かめる。`remove_child` は子リストから外すだけで、切り離された
+        // ハンドルにも `parent` が残る——親だけで判定すると、古いハンドルまで節の子と答える。
+        // 節の子は少数（同期・ピン）なので列挙してもホットパスの負担にならない。
         state.ui.tree_view_state.item_map.get(&parent) == Some(&section)
+            && tv.node_children(parent).contains(&node)
     }
 
     /// そのノードが「ドライブ」セクション（`drives://`）直下のドライブ行か（#1495）。
@@ -7903,8 +7904,8 @@ mod tests {
             .select_node(node);
     }
 
-    /// 同期節直下のノードでは移動・削除・切り取り系 12 個が淡色、実階層では全部有効、ピン節では
-    /// 削除（ピン解除へ振り替わる）だけ有効（#2449）。コピーは同期ノードでも有効。
+    /// 同期節直下のノードでは移動・削除・切り取り系 12 個が淡色、実階層とピン節では全部有効
+    /// （ピン節の削除はピン解除へ振り替わる, #2449）。コピーは同期ノードでも有効。
     ///
     /// **落ちる条件**: `CommandContext::synced_root_target` が埋まらない／12 個の述語のどれかが
     /// 無視する／ピン節や実階層まで巻き込む。各ケースで `has_target` が真なのを先に確かめ、
@@ -7953,8 +7954,13 @@ mod tests {
         focus_tree_on(&mut state, pinned);
         let ctx = StatusUiController::command_context(&state);
         assert!(ctx.has_target, "前提: ピンノードは対象になる");
-        for id in [menu::IDM_EDIT_DELETE, menu::IDM_EDIT_DELETE_PERMANENT] {
-            assert!(enabled(id, &ctx), "ピンノードで削除 id={id} が淡色");
+        assert!(
+            !ctx.synced_root_target,
+            "ピン節のノードは同期ルートではない"
+        );
+        // ピン節はこの PR で塞がない（削除はピン解除へ振り替わる。移動等も従来どおり）。
+        for id in gated {
+            assert!(enabled(id, &ctx), "ピンノードで id={id} が淡色");
         }
     }
 

@@ -1143,12 +1143,18 @@ impl MainWindowActions {
                                 menu::IDM_CLIPBOARD_COPY,
                                 &crate::fl!("menu-clipboard-copy"),
                                 glyph::COPY,
-                            )
-                            .add_icon_item(
-                                menu::IDM_CLIPBOARD_CUT,
-                                &crate::fl!("menu-clipboard-cut"),
-                                glyph::CUT,
                             );
+                        // 切り取りも移動と同じくレジストリの可否で淡色にする（#2449）。`sync://`
+                        // 一覧の行（同期ルート）は門番が断るので、常に有効で出すと押せるのに断られる。
+                        let cut_label = crate::fl!("menu-clipboard-cut");
+                        let builder = if crate::presentation::command_registry::enabled(
+                            menu::IDM_CLIPBOARD_CUT,
+                            &write_ctx,
+                        ) {
+                            builder.add_icon_item(menu::IDM_CLIPBOARD_CUT, &cut_label, glyph::CUT)
+                        } else {
+                            builder.add_disabled_item(menu::IDM_CLIPBOARD_CUT, &cut_label)
+                        };
                         // 選択フォルダーへの直接貼り付け（#1501）。クリップボードにファイルが
                         // 載っていて、対象がちょうど 1 件のフォルダーのときだけ**項目ごと出す**
                         // （淡色ではなく非掲載。ターミナル・ショートカット作成と同じ扱いで、
