@@ -670,6 +670,9 @@ impl StatusUiController {
             ),
             // そのうち Shell 一覧だけ（#2414）。改名・引き上げを開く材料。述語は実行側の分岐と同じ。
             shell_listing: FileOperationController::is_shell_listing(pane.get_current_path()),
+            // 同期フォルダーのルート（#2449）。門番と同じ述語を呼び、規則を 2 か所に持たない。
+            // 構造とパスの形だけを見るので FS は引かない（ホットパス, #1266）。
+            synced_root_target: FileOperationController::synced_root_selection(state),
             has_parent: pane.get_current_path().parent().is_some(),
             // 貼り付け（#873）の可否。クリップボードを開かない軽量な形式問い合わせなので、
             // メニューを開くたび・`WM_CLIPBOARDUPDATE` のたびに取り直してよい。

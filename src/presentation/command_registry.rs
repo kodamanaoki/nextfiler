@@ -220,6 +220,16 @@ pub struct CommandContext {
     /// 改名を断り、引き上げは宛先（行の親）が一覧ごとに定まらないため——開くと「押せるのに
     /// 警告で返る」になる。判定はパスの形だけ（`FileOperationController::is_shell_listing`）。
     pub shell_listing: bool,
+    /// 選択が**同期フォルダーのルートそのもの**（#2449）。
+    ///
+    /// 門番 `FileOperationController::synced_root_selection` と同じ 1 本の判定（ツリーの同期節直下の
+    /// ノード、または一覧フォーカスでカレントが `sync://`）。構造とパスの形だけを見るので FS は引かない
+    /// （選択が動くたびに通るホットパス, #1266）。消す・動かすとクラウド側まで影響するため、門番は
+    /// 移動・削除・切り取りを断る。真ならそれらを淡色にする（[`needs_movable_target`] /
+    /// [`needs_deletable_target`] / [`needs_movable_source`]）。ツリーフォーカスでは `target_writable`
+    /// が常に真なので、これが無いと「押せるのに断られる」になる。ピン節のノードは対象外
+    /// （削除はピン解除へ振り替わる）。
+    pub synced_root_target: bool,
     /// 親フォルダーがある（ルートでは false）。
     pub has_parent: bool,
     /// Windows クリップボードに貼り付け可能なファイル（`CF_HDROP`）が載っている（#873）。
@@ -405,8 +415,20 @@ fn needs_writable_target(ctx: &CommandContext) -> bool {
 /// 決まらず、実行側にも per-item に解く経路が無い——有効にしても「押せるのに警告で返る」を
 /// 作るだけになる。削除は #1757 で per-item の器が入ったので
 /// [`needs_deletable_target`] 側も同じ扱いにしてある。
+///
+/// **同期フォルダーのルートは除く**（#2449）。門番（`synced_root_selection`）が断るので、
+/// [`CommandContext::synced_root_target`] が真なら淡色にする。
 fn needs_movable_target(ctx: &CommandContext) -> bool {
-    ctx.has_target && (ctx.target_writable || ctx.rows_resolve_own_fs)
+    ctx.has_target && !ctx.synced_root_target && (ctx.target_writable || ctx.rows_resolve_own_fs)
+}
+/// 操作対象があり、それを**動かし元にできる**ときだけ有効（切り取り・登録フォルダーへの移動・
+/// 階層メニューへの移動, #2449）。
+///
+/// これらは対象の FS を見ないので [`needs_target`] だったが、同期フォルダーのルートは門番が
+/// 断るため、[`CommandContext::synced_root_target`] が真なら淡色にする。コピー系は対象の
+/// 書き換えを伴わないので `needs_target` のまま。
+fn needs_movable_source(ctx: &CommandContext) -> bool {
+    needs_target(ctx) && !ctx.synced_root_target
 }
 /// 操作対象があり、それを**改名できる**ときだけ有効（名前の変更 / 一括リネーム, #1328 / #2414）。
 ///
@@ -435,10 +457,14 @@ fn needs_renamable_target(ctx: &CommandContext) -> bool {
 /// しても「押せるのに警告で返る」だけだった。器が入った今は移動と同じ扱いで、`tag://{id}` の
 /// 行は実体の削除、`pinned://` の行はピン留めの解除（#1755）へ実行側が振り分ける
 /// ——どちらも押せて実る。
+///
+/// **同期フォルダーのルートは除く**（#2449）。門番が断るので
+/// [`CommandContext::synced_root_target`] が真なら淡色にする（ピン節のノードは対象外）。
 fn needs_deletable_target(ctx: &CommandContext) -> bool {
-    needs_writable_target(ctx)
-        || needs_recycle_bin_target(ctx)
-        || (ctx.has_target && ctx.rows_resolve_own_fs)
+    !ctx.synced_root_target
+        && (needs_writable_target(ctx)
+            || needs_recycle_bin_target(ctx)
+            || (ctx.has_target && ctx.rows_resolve_own_fs))
 }
 /// カレントが書き込み可能で実体のある宛先を持ち、**一覧の**操作対象があるときだけ有効
 /// （選択項目をまとめて新しいフォルダーへ, #1412 / #2256）。
@@ -1291,7 +1317,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        enabled: needs_target,
+        enabled: needs_movable_source,
         checked: None,
     },
     // ショートカット（`.lnk`）作成（#882）。生成先はアクティブペインのカレントで、Ctrl+Shift
@@ -2378,7 +2404,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::List,
         category: Category::FileOps,
-        enabled: needs_target,
+        enabled: needs_movable_source,
         checked: None,
     },
     // 登録フォルダーの階層メニュー（カスケード宛先メニュー, #1359）。既定キーは付けない
@@ -2407,7 +2433,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::List,
         category: Category::FileOps,
-        enabled: needs_target,
+        enabled: needs_movable_source,
         checked: None,
     },
     // ===== キーボード専用（ショートカット一覧の表示名, #906）=====
@@ -4709,6 +4735,8 @@ mod tests {
             rows_resolve_own_fs: false,
             // Shell 一覧（#2414）も同じく「揃った状態」ではない。分岐は専用テストで崩す。
             shell_listing: false,
+            // 同期フォルダーのルート（#2449）も「揃った状態」ではない。専用テストで崩す。
+            synced_root_target: false,
             has_parent: true,
             clipboard_has_files: true,
             has_real_dest: true,
@@ -5135,6 +5163,50 @@ mod tests {
             );
         }
         assert!(enabled(menu::IDM_EDIT_COPY, &synced), "コピーは押せる");
+    }
+
+    /// 同期フォルダーのルート（#2449）が選択なら、書き込み可でも移動・削除・切り取りは淡色。
+    /// コピーは押せる。偽に戻せば全部開く。
+    ///
+    /// **落ちる条件**: 12 個の述語のどれかが `synced_root_target` を無視する／コピー系まで巻き込む。
+    #[test]
+    fn synced_root_target_grays_out_move_delete_and_cut_even_when_target_writable() {
+        let ids = [
+            menu::IDM_EDIT_MOVE,
+            menu::IDM_EDIT_MOVE_KEEP_FOLDERS,
+            menu::IDM_EDIT_MOVE_FLATTEN,
+            menu::IDM_EDIT_MOVE_AS,
+            menu::IDM_EDIT_MOVE_FILTERED,
+            menu::IDM_EDIT_MOVE_EXCLUDING,
+            menu::IDM_EDIT_DELETE,
+            menu::IDM_EDIT_DELETE_PERMANENT,
+            menu::IDM_EDIT_DELETE_FILTERED,
+            menu::IDM_CLIPBOARD_CUT,
+            menu::IDM_TRANSFER_REGISTERED_MOVE,
+            menu::IDM_TRANSFER_CASCADE_MOVE,
+        ];
+        let ctx = |synced_root_target| CommandContext {
+            has_target: true,
+            target_writable: true,
+            rows_resolve_own_fs: true,
+            synced_root_target,
+            ..Default::default()
+        };
+        let synced = ctx(true);
+        for id in ids {
+            assert!(!enabled(id, &synced), "同期ルートで id={id} が開いている");
+        }
+        for id in [
+            menu::IDM_EDIT_COPY,
+            menu::IDM_CLIPBOARD_COPY,
+            menu::IDM_TRANSFER_REGISTERED_COPY,
+        ] {
+            assert!(enabled(id, &synced), "コピー id={id} は押せる");
+        }
+        let normal = ctx(false);
+        for id in ids {
+            assert!(enabled(id, &normal), "通常の対象で id={id} が閉じている");
+        }
     }
 
     /// Shell 一覧（#2414）では、カレントの FS（`ShellFileSystem`）が書き込めなくても改名・一括

@@ -2940,15 +2940,18 @@ impl TreeController {
     /// `node` が `root_path` のセクション見出しの直下の子か（構造判定）。
     fn is_direct_child_of_section(state: &WindowState, node: NodeHandle, root_path: &str) -> bool {
         let section = VirtualPath::Physical(PathBuf::from(root_path));
-        let Some(h_section) = Self::find_tree_item_by_virtual_path(state, &section) else {
-            return false;
-        };
-        state
+        // 選択が動くたびに通る `command_context`（#1266 のホットパス）から呼ばれるので、
+        // item_map 全走査や子の列挙は避け、親を 1 回引いて見出しと突き合わせる（O(1)）。
+        let Some(parent) = state
             .ui
             .tree_view_state
             .view
             .as_ref()
-            .is_some_and(|tv| tv.node_children(h_section).contains(&node))
+            .and_then(|tv| tv.node_parent(node))
+        else {
+            return false;
+        };
+        state.ui.tree_view_state.item_map.get(&parent) == Some(&section)
     }
 
     /// そのノードが「ドライブ」セクション（`drives://`）直下のドライブ行か（#1495）。
@@ -7884,6 +7887,109 @@ mod tests {
                 *expected,
                 "{why}"
             );
+        }
+    }
+
+    /// ツリーのノードを選んでフォーカスをツリーへ置く（#2449 のテスト用）。
+    fn focus_tree_on(state: &mut WindowState, node: NodeHandle) {
+        use crate::presentation::windows::window_state::FocusedPane;
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .expect("ツリービュー")
+            .select_node(node);
+    }
+
+    /// 同期節直下のノードでは移動・削除・切り取り系 12 個が淡色、実階層では全部有効、ピン節では
+    /// 削除（ピン解除へ振り替わる）だけ有効（#2449）。コピーは同期ノードでも有効。
+    ///
+    /// **落ちる条件**: `CommandContext::synced_root_target` が埋まらない／12 個の述語のどれかが
+    /// 無視する／ピン節や実階層まで巻き込む。各ケースで `has_target` が真なのを先に確かめ、
+    /// 「対象なし」による偽の淡色で通らないようにしている。
+    #[test]
+    fn synced_section_node_grays_out_move_and_delete_but_real_folder_keeps_them() {
+        use crate::presentation::command_registry::enabled;
+        use crate::presentation::components::menu;
+        use crate::presentation::windows::window_state::StatusUiController;
+
+        let gated = [
+            menu::IDM_EDIT_MOVE,
+            menu::IDM_EDIT_MOVE_KEEP_FOLDERS,
+            menu::IDM_EDIT_MOVE_FLATTEN,
+            menu::IDM_EDIT_MOVE_AS,
+            menu::IDM_EDIT_MOVE_FILTERED,
+            menu::IDM_EDIT_MOVE_EXCLUDING,
+            menu::IDM_EDIT_DELETE,
+            menu::IDM_EDIT_DELETE_PERMANENT,
+            menu::IDM_EDIT_DELETE_FILTERED,
+            menu::IDM_CLIPBOARD_CUT,
+            menu::IDM_TRANSFER_REGISTERED_MOVE,
+            menu::IDM_TRANSFER_CASCADE_MOVE,
+        ];
+        let (mut state, _section, synced, pinned, real) = synced_pinned_and_real_tree();
+
+        focus_tree_on(&mut state, synced);
+        let ctx = StatusUiController::command_context(&state);
+        assert!(ctx.has_target, "前提: 同期ノードは対象になる");
+        assert!(ctx.synced_root_target);
+        for id in gated {
+            assert!(!enabled(id, &ctx), "同期ノードで id={id} が有効");
+        }
+        for id in [menu::IDM_EDIT_COPY, menu::IDM_CLIPBOARD_COPY] {
+            assert!(enabled(id, &ctx), "同期ノードでもコピー id={id} は有効");
+        }
+
+        focus_tree_on(&mut state, real);
+        let ctx = StatusUiController::command_context(&state);
+        assert!(ctx.has_target, "前提: 実階層ノードは対象になる");
+        assert!(!ctx.synced_root_target);
+        for id in gated {
+            assert!(enabled(id, &ctx), "実階層ノードで id={id} が淡色");
+        }
+
+        focus_tree_on(&mut state, pinned);
+        let ctx = StatusUiController::command_context(&state);
+        assert!(ctx.has_target, "前提: ピンノードは対象になる");
+        for id in [menu::IDM_EDIT_DELETE, menu::IDM_EDIT_DELETE_PERMANENT] {
+            assert!(enabled(id, &ctx), "ピンノードで削除 id={id} が淡色");
+        }
+    }
+
+    /// `command_context().synced_root_target` は門番 `synced_root_selection` と常に一致する（#2449）。
+    /// ツリーの同期／実／ピン各ノード、一覧フォーカスのカレントが `sync://` の場合と通常パスの場合。
+    ///
+    /// **落ちる条件**: 材料が門番と別の規則で組まれる（片側だけ条件が変わる）。
+    #[test]
+    fn synced_root_target_matches_the_gatekeeper() {
+        use crate::infrastructure::synced_folders_filesystem::SYNCED_ROOT_PATH;
+        use crate::presentation::windows::window_state::StatusUiController;
+        use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
+
+        let (mut state, _section, synced, pinned, real) = synced_pinned_and_real_tree();
+        let mut saw_true = false;
+        for node in [synced, real, pinned] {
+            focus_tree_on(&mut state, node);
+            let ctx = StatusUiController::command_context(&state);
+            let gate = FileOperationController::synced_root_selection(&state);
+            assert_eq!(ctx.synced_root_target, gate, "ツリー node={node}");
+            saw_true |= gate;
+        }
+        assert!(saw_true, "前提: 真になるケースが少なくとも 1 つある");
+
+        use crate::presentation::windows::window_state::FocusedPane;
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        for (path, expected) in [(SYNCED_ROOT_PATH, true), (r"C:\dir", false)] {
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .navigator
+                .set_current_path_for_test(VirtualPath::Physical(PathBuf::from(path)));
+            let ctx = StatusUiController::command_context(&state);
+            let gate = FileOperationController::synced_root_selection(&state);
+            assert_eq!(gate, expected, "前提: 門番の答え path={path}");
+            assert_eq!(ctx.synced_root_target, gate, "一覧 path={path}");
         }
     }
 
