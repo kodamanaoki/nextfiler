@@ -118,6 +118,34 @@ impl LocalFileSystem {
     }
 }
 
+/// [`LocalFileSystem::get_display_name`] の本体。既知フォルダーの名前の引き方を `known_folder`
+/// として受け取るのは、表が実機の言語で決まる（英語環境では空）ため——偽の表で「既知フォルダー
+/// なら表の名前が勝つ」を環境によらず表明できるようにする（#2320）。
+fn display_name_of(
+    path: &Path,
+    known_folder: impl FnOnce(&Path) -> Option<String>,
+) -> Option<String> {
+    if let Some(name) = known_folder(path) {
+        Some(name)
+    } else if let Some(name) = path.file_name() {
+        Some(name.to_string_lossy().to_string())
+    } else if let Some(distro) = crate::domain::virtual_path::wsl_distro_name(path) {
+        // WSL の共有ルート（`\\wsl.localhost\Ubuntu`）は file_name() が None なので、
+        // 下の分岐だと生の UNC 文字列がタブ名になる。ディストリビューション名を出す（#658）。
+        Some(distro)
+    } else if path.is_absolute() {
+        // C:\ のようなパスの場合、末尾の \ を除いた名前（C:）を返すか、そのまま返す
+        let s = path.to_string_lossy().to_string();
+        if s.ends_with('\\') && s.len() > 1 {
+            Some(s[..s.len() - 1].to_string())
+        } else {
+            Some(s)
+        }
+    } else {
+        None
+    }
+}
+
 impl FileSystem for LocalFileSystem {
     fn list_directory(
         &self,
@@ -148,24 +176,16 @@ impl FileSystem for LocalFileSystem {
         query::real_case_path(path)
     }
 
+    /// 表示名（タブ名など）。既知フォルダー（ダウンロード等）はそのものに限り Explorer と同じ
+    /// ローカライズ名を返す（#2320。引くのは起動後 1 回だけ作る表で、ここでは I/O しない）。
+    /// **表示専用**——リネーム・比較など名前を同一性に使う経路は `file_name()` を見ること。
+    /// 範囲はこの名前を使うタブ名（と閉じたタブ等の派生）だけで、パンくず・ツリー・一覧の行は
+    /// 実フォルダー名のまま。
     fn get_display_name(&self, path: &Path) -> Option<String> {
-        if let Some(name) = path.file_name() {
-            Some(name.to_string_lossy().to_string())
-        } else if let Some(distro) = crate::domain::virtual_path::wsl_distro_name(path) {
-            // WSL の共有ルート（`\\wsl.localhost\Ubuntu`）は file_name() が None なので、
-            // 下の分岐だと生の UNC 文字列がタブ名になる。ディストリビューション名を出す（#658）。
-            Some(distro)
-        } else if path.is_absolute() {
-            // C:\ のようなパスの場合、末尾の \ を除いた名前（C:）を返すか、そのまま返す
-            let s = path.to_string_lossy().to_string();
-            if s.ends_with('\\') && s.len() > 1 {
-                Some(s[..s.len() - 1].to_string())
-            } else {
-                Some(s)
-            }
-        } else {
-            None
-        }
+        display_name_of(
+            path,
+            crate::infrastructure::known_folder_names::localized_name,
+        )
     }
 
     /// 相手は一覧から手にしている実在の項目なので、他の項目単位の操作と同じ入口を通す
