@@ -22,7 +22,8 @@
 //! 書庫の中は、呼び出し側（`PreviewController::holds_back`）が書庫ファイルの場所でも照合する。
 //! 接続型 FS（SFTP / FTP / WebDAV / S3）の `path` はサーバー上の絶対パスで接続先を含まないので、
 //! 同じ呼び出し側がアドレスバーの形の URL（`sftp://alice@nas.local:22/home/alice/a.txt`）でも
-//! 照合する（#2435）。`sftp://*@nas.local*` のようにサーバー単位で書ける。
+//! 照合する（#2435）。`sftp://*@nas.local:*` のようにサーバー単位で書ける。URL は常にポートを
+//! 含むので、ホスト名の直後に `:` を書けば `nas.local2` のような別ホストを巻き込まない。
 //!
 //! # 設定を配るのではなく解決器を配る
 //!
@@ -207,14 +208,27 @@ mod tests {
         assert!(!e.excludes_file(Path::new(r"C:\a.txt"), "a.txt"));
     }
 
-    /// 接続先を含む URL 形のパターン（#2435）。`*` は区切りもまたぐのでホスト単位で書け、
-    /// 接続先を指す行は祖先として配下に当たる。大文字小文字は区別しない。別ホストには当たらない。
+    /// 接続先を含む URL 形のパターン（#2435）。接続先を指す行は祖先として配下に当たる。
+    /// 大文字小文字は区別しない。別ホストには当たらない。
+    ///
+    /// **ホスト名の直後に `:` を書く形（仕様書が勧める形）が、名前の伸びた別ホストやパス中の
+    /// 同じ文字列を巻き込まないこと。** `*` は区切りもまたぐので、`sftp://*@nas.local*` と
+    /// 書くと `nas.local2` にも、別ホストの `me@nas.local.txt` にも当たる。
     #[test]
     fn a_connection_url_pattern_covers_its_host() {
-        let host = exclusion(&["sftp://*@nas.local*"]);
+        let host = exclusion(&["sftp://*@nas.local:*"]);
         assert!(host.excludes_place(Path::new("sftp://alice@nas.local:22/home/a.txt")));
         assert!(host.excludes_place(Path::new("SFTP://Alice@NAS.local:22/home")));
         assert!(!host.excludes_place(Path::new("sftp://alice@other.local:22/home/a.txt")));
+        assert!(!host.excludes_place(Path::new("sftp://alice@nas.local2:22/home/a.txt")));
+        assert!(!host.excludes_place(Path::new(
+            "sftp://bob@other.local:22/home/bob/me@nas.local.txt"
+        )));
+
+        // ユーザー名の無い接続（匿名 FTP など）は `@` を持たないので、ホストから書く。
+        let anonymous = exclusion(&["ftp://nas.local:*"]);
+        assert!(anonymous.excludes_place(Path::new("ftp://nas.local:21/pub/a.txt")));
+        assert!(!anonymous.excludes_place(Path::new("ftp://mynas.local:21/pub/a.txt")));
 
         let root = exclusion(&["sftp://alice@nas.local:22"]);
         assert!(root.excludes_place(Path::new("sftp://alice@nas.local:22/home/alice/a.txt")));

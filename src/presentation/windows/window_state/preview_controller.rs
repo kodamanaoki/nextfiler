@@ -378,7 +378,7 @@ impl PreviewController {
     ///
     /// **接続型 FS（SFTP / FTP / WebDAV / S3）は行の URL でも照合する（#2435）。** 行の `path` は
     /// サーバー上の絶対パス（`/home/alice/a.txt`）で接続先を含まないので、それだけだと
-    /// `sftp://*@nas.local*` のようなサーバー単位のパターンが書けない。所在はカレント（検索結果
+    /// `sftp://*@nas.local:*` のようなサーバー単位のパターンが書けない。所在はカレント（検索結果
     /// なら基点）から [`row_location_of`] で組み、照合にはアドレスバーと「パスのコピー」が見せる
     /// デコード済みの形（`address_bar_path`）を使う——正規 URL はパーセントエンコード済みで、
     /// 利用者が見たまま書いた `/写真` が当たらない。
@@ -2320,25 +2320,25 @@ mod tests {
     fn a_file_on_an_excluded_connection_host_is_held_back() {
         let cases = [
             (
-                "sftp://*@nas.local*",
+                "sftp://*@nas.local:*",
                 "sftp://alice@nas.local:22/home/alice",
                 "sftp://alice@other.local:22/home/alice",
                 "/home/alice/a.txt",
             ),
             (
-                "ftp://*nas.local*",
+                "ftp://nas.local:*",
                 "ftp://nas.local:21/pub",
                 "ftp://other.local:21/pub",
                 "/pub/a.txt",
             ),
             (
-                "davs://*@nas.local*",
+                "davs://*@nas.local:*",
                 "davs://alice@nas.local:443/dav",
                 "davs://alice@other.local:443/dav",
                 "/dav/a.txt",
             ),
             (
-                "s3://*@s3.nas.local*",
+                "s3://*@s3.nas.local:*",
                 "s3://AKIA@s3.nas.local:443/bucket",
                 "s3://AKIA@s3.other.local:443/bucket",
                 "/bucket/a.txt",
@@ -2391,7 +2391,7 @@ mod tests {
     #[test]
     fn a_search_row_on_an_excluded_connection_host_is_held_back() {
         let exclusion = crate::application::preview_exclusion::PreviewExclusion::from_patterns(&[
-            "sftp://*@nas.local*",
+            "sftp://*@nas.local:*",
         ]);
         let search = |base: &str| VirtualPath::Search {
             base: Box::new(VirtualPath::from_string(base)),
