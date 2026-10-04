@@ -5022,8 +5022,12 @@ mod tests {
     /// `rows_resolve_own_fs` が偽のまま、読み取り専用のカレントでは移動・削除が淡色になる
     /// （押せるのに断られる、を作らない）。コピーは対象があれば押せる。
     ///
-    /// **落ちる条件**: `rows_resolve_own_fs` が `sync://` を真にする（`status_ui_controller` 側の
-    /// 実カレントを使うテストとセットで、材料の導出を縛る）。
+    /// このテストが縛るのは**述語の性質**（`rows_resolve_own_fs` 偽・カレント書き込み不可なら移動・
+    /// 削除が淡色、コピーは押せる）だけで、`sync://` からの材料の導出は通らない。導出は
+    /// `status_ui_controller` 側の同名テストが実カレントで縛る。
+    ///
+    /// **落ちる条件**: `needs_movable_target` / `needs_deletable_target` が `rows_resolve_own_fs`
+    /// 以外の材料（例: `has_target` だけ）で開くように変わる。
     #[test]
     fn move_and_delete_stay_closed_inside_the_synced_listing() {
         let synced = CommandContext {

@@ -1848,7 +1848,9 @@ impl FileOperationController {
             Self::warn_and_restore(state, crate::fl!("toast-move-into-new-folder-failed"));
             return None;
         }
-        // 同期フォルダーのルートは動かせない（#2440）。
+        // 同期フォルダーのルートは動かせない（#2440）。今の UI からは到達しない防御——提示は一覧
+        // フォーカスに限られ（`can_offer_move_into_new_dir`）、`sync://` 一覧ではカレントが読み取り
+        // 専用で作成自体が断られる。提示条件や作成先の規則が変わっても同期ルートを動かさないために置く。
         if Self::synced_root_selection(state) {
             Self::warn_and_restore(state, crate::fl!("toast-synced-root-not-movable"));
             return None;
@@ -2236,6 +2238,12 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
+        // 選択が空なら黙って戻る。**ルート判定より前**に置くこと——空の選択に対して
+        // 「ルートは削除できません」を出さないため（`handle_transfer_paths` と同じ順）。
+        if Self::selection_operation_items(state).is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
         // 「同期フォルダー」節直下（ツリーのノード・`sync://` 一覧の行）は同期クライアントの
         // ルートそのもの。消すとクラウド側も全削除になる（#1508 / #2440）。ピン節の
         // 「Delete＝ピン解除」に慣れた利用者が押す想定で、実階層側の同じフォルダーは従来どおり
@@ -2246,12 +2254,6 @@ impl FileOperationController {
                 &crate::fl!("error-title-default"),
                 &crate::fl!("error-synced-root-not-deletable"),
             );
-            LayoutController::restore_focus(state);
-            return;
-        }
-        // 選択が空なら黙って戻る。**ルート判定より前**に置くこと——空の選択に対して
-        // 「ルートは削除できません」を出さないため（`handle_transfer_paths` と同じ順）。
-        if Self::selection_operation_items(state).is_empty() {
             LayoutController::restore_focus(state);
             return;
         }
@@ -6014,7 +6016,6 @@ impl FileOperationController {
         // 同期フォルダーのルートは切り取れない（#2440）。切り取りは貼り付け先で移動になり、
         // 同期ルートが動く。OS クリップボードへ載せる前に止める（コピーは通る）。
         if cut && Self::synced_root_selection(state) {
-            use crate::presentation::components::toast_notification::ToastOptions;
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(crate::fl!(
                     "toast-synced-root-not-movable"
