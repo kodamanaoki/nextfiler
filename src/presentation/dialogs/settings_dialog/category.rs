@@ -52,6 +52,7 @@ pub mod panel_migemo;
 pub mod panel_navigation;
 pub mod panel_open;
 pub mod panel_parallel;
+pub mod panel_preview;
 pub mod panel_saved_filters;
 pub mod panel_search;
 pub mod panel_settings_transfer;
@@ -121,6 +122,17 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_display::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // プレビュー（#1471）。ファイル送り（#1408）・スライドショーの間隔（#2015）・自動読み込みの
+    // 除外パターン。「表示」パネルに余白が無く除外の欄を足せないので、#1408 / #2015 と合わせて
+    // 移した。
+    CategorySpec {
+        id: "preview",
+        i18n_key: "dialog-settings-category-preview",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_preview::create(hwnd, font, dpi, deps.config)
         }),
     },
     // タブ（#1992）。タブを開くときと閉じたあとの既定をまとめる。「表示」の隣に置くのは、
