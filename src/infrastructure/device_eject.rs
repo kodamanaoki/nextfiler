@@ -98,6 +98,19 @@ pub fn veto_reason(veto_type: i32) -> EjectFailure {
     }
 }
 
+/// 拒否元の名前のうち、利用者へ見せる意味があるものだけを返す（純粋関数）。
+///
+/// 名前がアプリ・サービスを指すのは `WindowsApp` / `WindowsService` のときだけ。開いた
+/// ハンドルが残っている（`OutstandingOpen`）ときの名前はボリュームのデバイスインスタンス
+/// パス（実測: `STORAGE\Volume\_??_USBSTOR#Disk&Ven_…`）で、トーストに出しても読めない。
+#[allow(non_upper_case_globals)] // windows crate の定数名（PNP_Veto*）をそのまま pattern に使う
+pub fn user_facing_veto_name(veto_type: i32, name: &str) -> Option<String> {
+    match PNP_VETO_TYPE(veto_type) {
+        PNP_VetoWindowsApp | PNP_VetoWindowsService if !name.is_empty() => Some(name.to_string()),
+        _ => None,
+    }
+}
+
 /// `E:\` / `E:` 形式のドライブルートからドライブ文字（大文字）を取り出す。
 /// サブフォルダー付き、UNC、`\\?\` 系、相対パスは `None`（I/O はしない）。
 pub fn drive_letter_of(path: &Path) -> Option<char> {
@@ -421,8 +434,11 @@ pub fn request_eject(drive_root: &Path) -> Result<(), EjectError> {
         let name = String::from_utf16_lossy(&name_buf[..len]);
         Err(EjectError {
             failure: veto_reason(veto_type.0),
-            veto_name: if name.is_empty() { None } else { Some(name) },
-            detail: format!("veto type {}", veto_type.0),
+            veto_name: user_facing_veto_name(veto_type.0, &name),
+            detail: format!(
+                "veto type {} (CONFIGRET={}, veto name {name:?})",
+                veto_type.0, cr.0
+            ),
         })
     })
 }
@@ -469,6 +485,28 @@ mod tests {
         // 範囲外の値でも panic せず Other。
         assert_eq!(veto_reason(-1), EjectFailure::Other);
         assert_eq!(veto_reason(999), EjectFailure::Other);
+    }
+
+    /// 拒否元の名前は、アプリ・サービスを指すときだけ利用者へ見せる。開いたハンドルによる
+    /// 拒否の名前はボリュームのデバイスパスで、トーストに出しても読めない（実機で観測）。
+    #[test]
+    fn veto_name_is_shown_only_for_apps_and_services() {
+        assert_eq!(
+            user_facing_veto_name(PNP_VetoWindowsApp.0, "notepad.exe"),
+            Some("notepad.exe".to_string())
+        );
+        assert_eq!(
+            user_facing_veto_name(PNP_VetoWindowsService.0, "SysMain"),
+            Some("SysMain".to_string())
+        );
+        assert_eq!(
+            user_facing_veto_name(
+                PNP_VetoOutstandingOpen.0,
+                r"STORAGE\Volume\_??_USBSTOR#Disk&Ven_ELECOM"
+            ),
+            None
+        );
+        assert_eq!(user_facing_veto_name(PNP_VetoWindowsApp.0, ""), None);
     }
 
     #[test]

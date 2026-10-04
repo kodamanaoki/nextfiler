@@ -31,7 +31,10 @@ use windows::Win32::Foundation::HWND;
 /// 監視ハンドルが閉じるのを待つ間隔と、使用中の拒否を再試行する間隔。
 const SETTLE: Duration = Duration::from_millis(300);
 /// 使用中（`InUse`）で拒否されたときの再試行回数の上限（初回を除く）。
-const MAX_RETRIES: u32 = 5;
+///
+/// 実機の USB メモリでは拒否 1 回に約 0.3 秒掛かり、間隔と合わせて 1 回 0.6 秒ほど。3 回なら
+/// 利用者が理由を知るまで約 2 秒で済む（5 回では 3.6 秒待たせた）。
+const MAX_RETRIES: u32 = 3;
 
 /// 判定スレッドが走行中か。
 static PROBE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -119,6 +122,8 @@ impl EjectController {
             return;
         };
 
+        log::info!("eject of {label} requested (releasing watches on {letters:?})");
+
         // NextFiler 自身の監視ハンドルを放す。先に張り直さないと自分が「使用中」で拒否させる。
         Self::reapply_everywhere(state, hwnd);
 
@@ -173,7 +178,7 @@ impl EjectController {
         let key = eject_toast_key(&result);
         match &result {
             // 成功時は「取り外し中」を残す。ドライブが消えた `WM_DEVICECHANGE` で外れる。
-            Ok(()) => {}
+            Ok(()) => log::info!("eject of {label} succeeded"),
             Err(error) => {
                 removable_drives::end_ejecting(letters);
                 Self::reapply_everywhere(state, hwnd);
@@ -245,7 +250,18 @@ fn probe_ejectable_drives() {
 fn eject_with_retry(root: &std::path::Path) -> Result<(), EjectError> {
     let mut retries = 0;
     loop {
-        match device_eject::request_eject(root) {
+        // 1 回の要求がどれだけ待たされたかを残す。拒否までに長く掛かるドライバー・常駐ソフトが
+        // あると、再試行の回数がそのまま利用者の待ち時間に掛かる。
+        let started = std::time::Instant::now();
+        let result = device_eject::request_eject(root);
+        log::info!(
+            "eject {}: attempt {} -> {:?} in {} ms",
+            root.display(),
+            retries + 1,
+            result.as_ref().map_err(|e| e.failure),
+            started.elapsed().as_millis()
+        );
+        match result {
             Err(e) if e.failure == EjectFailure::InUse && retries < MAX_RETRIES => {
                 retries += 1;
                 std::thread::sleep(SETTLE);
