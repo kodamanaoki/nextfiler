@@ -956,10 +956,18 @@ impl SearchFileSystem {
             {
                 Ok(reader) => reader,
                 Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
+                // 接続型の基点で接続そのものを失ったら打ち切る（#1388、`walk` の列挙と同じ規則）。
+                // 不一致に畳むと、後に列挙が無い限り欠けた結果のまま `Ok` で終わる。
+                Err(e) if self.base.is_connection() && is_connection_lost(&e) => return Err(e),
                 Err(_) => return Ok(false),
             };
         let mut buf = Vec::new();
-        if reader.read_to_end(&mut buf).is_err() {
+        if let Err(e) = reader.read_to_end(&mut buf) {
+            // 読み取り途中の切断も同じ（読み口はストリームなので、ここで初めて切断が見える）。
+            let e = AppError::Io(e);
+            if self.base.is_connection() && is_connection_lost(&e) {
+                return Err(e);
+            }
             return Ok(false);
         }
         // 実サイズが上限超だった（陳腐化した size でここまで来た）ならスキップ。
@@ -1656,8 +1664,9 @@ impl SearchBackendProvider for CloudSearchBackend {
 ///   断っている理由と同じ形で残る**——名前・種類で絞らずに `content:` だけを指定すると、上限以下の
 ///   全ファイルを転送する。従量課金の S3 では GET のリクエストと転送量がそのまま課金になる。
 ///   それでも引き受けるのは、断っても利用者に別の手段が無く、絞り込みで費用を下げられるため。
-/// - **配下で接続を失ったら打ち切る。** [`SearchFileSystem::walk`] が `is_connection_lost` の
-///   エラーをエラーとして返す（読めないフォルダーを飛ばすのは権限不足などフォルダー固有の失敗だけ）。
+/// - **配下で接続を失ったら打ち切る。** [`SearchFileSystem::walk`] の列挙と内容照合の読み取りが、
+///   `is_connection_lost` のエラーをエラーとして返す（読めないフォルダー・ファイルを飛ばすのは
+///   権限不足などフォルダー／ファイル固有の失敗だけ）。
 /// - **`in:`（複数起点）は断る。** ローカルの親子関係を前提にした `local_search_roots` が使えない
 ///   （クラウド基底と同じ理由）。
 /// - **追従（#2250）は自然に外れる。** 接続型 FS は監視を持たないので、`as_live_search` 側で
@@ -4337,6 +4346,132 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, vec!["report.txt", "report2.txt"]);
+    }
+
+    /// 内容照合（`content:`）で、指定のファイルの読み取りだけを切断で失敗させる基底 FS。
+    /// `at_open` が真なら開く時点で、偽なら読み口が最初の `read` で切断を返す。
+    struct FailingReadFs {
+        inner: Arc<MockFileSystem>,
+        fail_at: PathBuf,
+        at_open: bool,
+    }
+
+    /// 最初の `read` で接続断を返す読み口（ストリームの途中で切れた形）。
+    struct ResetReader;
+
+    impl std::io::Read for ResetReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset",
+            ))
+        }
+    }
+
+    impl FileSystem for FailingReadFs {
+        fn list_directory(
+            &self,
+            path: &Path,
+            sink: &mut dyn ListingSink,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            self.inner.list_directory(path, sink, cancel)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            self.inner.list_drives()
+        }
+        fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+            self.inner.get_item(path)
+        }
+        fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+            self.inner.open_read(path)
+        }
+        fn open_read_bounded(
+            &self,
+            path: &Path,
+            limit: u64,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+            if path == self.fail_at {
+                if self.at_open {
+                    return Err(connection_reset());
+                }
+                return Ok(Box::new(ResetReader));
+            }
+            self.inner.open_read_bounded(path, limit, cancel)
+        }
+    }
+
+    /// `base` 直下にファイル `a.txt`（読むと切断）と `b.txt`（`needle` を含む）だけを持つ木。
+    /// サブフォルダーが無いので、列挙の側で接続の喪失に気づく機会は無い。
+    fn files_failing_read_at_a(base: &str, at_open: bool) -> Arc<FailingReadFs> {
+        let mock = Arc::new(MockFileSystem::new(vec![]));
+        mock.set_directory_listing(
+            PathBuf::from(base),
+            vec![
+                cloud_item("a.txt", &format!("{base}/a.txt"), false),
+                cloud_item("b.txt", &format!("{base}/b.txt"), false),
+            ],
+        );
+        mock.set_read_data(PathBuf::from(format!("{base}/b.txt")), b"needle".to_vec());
+        Arc::new(FailingReadFs {
+            inner: mock,
+            fail_at: PathBuf::from(format!("{base}/a.txt")),
+            at_open,
+        })
+    }
+
+    /// 内容照合で開く時点の接続喪失も、接続型の基点ではエラーにする（PR#2431 の指摘）。
+    /// 不一致に畳むと、後に列挙が無いので欠けた結果のまま `Ok` で終わる。
+    #[test]
+    fn connection_content_search_stops_when_open_loses_the_connection() {
+        let fs = files_failing_read_at_a("/home/alice", true);
+        let search_fs = SearchFileSystem::new(
+            fs,
+            sftp_base("/home/alice"),
+            SearchQuery::parse_omnibar_text("content:needle"),
+        );
+        let result = collect_directory(&search_fs, &search_url());
+        assert!(
+            matches!(result, Err(AppError::Io(_))),
+            "開く時点の接続喪失はエラーで返すべき: {result:?}"
+        );
+    }
+
+    /// 読み取り途中の切断（ストリームで初めて見える）も同じくエラーにする。
+    #[test]
+    fn connection_content_search_stops_when_the_read_loses_the_connection() {
+        let fs = files_failing_read_at_a("/home/alice", false);
+        let search_fs = SearchFileSystem::new(
+            fs,
+            sftp_base("/home/alice"),
+            SearchQuery::parse_omnibar_text("content:needle"),
+        );
+        let result = collect_directory(&search_fs, &search_url());
+        assert!(
+            matches!(result, Err(AppError::Io(_))),
+            "読み取り途中の切断はエラーで返すべき: {result:?}"
+        );
+    }
+
+    /// ローカル基点では内容照合の読み取り失敗は従来どおり不一致で、走査は続く。
+    #[test]
+    fn local_content_search_still_treats_a_failed_read_as_a_mismatch() {
+        let fs = files_failing_read_at_a("C:/base", false);
+        let search_fs = SearchFileSystem::new(
+            fs,
+            VirtualPath::Physical(PathBuf::from("C:/base")),
+            SearchQuery::parse_omnibar_text("content:needle"),
+        );
+        let names: Vec<String> = collect_directory(&search_fs, &search_url())
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        assert_eq!(names, vec!["b.txt"]);
     }
 
     /// ローカル基点は切断系のエラーでも従来どおり飛ばす（NAS の一時的な不調で検索全体を

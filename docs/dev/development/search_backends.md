@@ -469,6 +469,11 @@ FS は、列挙で返した `FileItem.path` を**そのまま `list_directory` �
   結果が完了したように**出る。ローカル基底はこの打ち切りをせず従来どおり飛ばす（NAS の一時的な
   不調で検索全体を止めない）。`connection_walk_stops_when_the_connection_is_lost` /
   `local_walk_still_skips_a_disconnected_folder`。
+- **内容照合（`content:`）の読み取りでも同じ規則**で、開く時点の接続喪失と、読み取り途中の
+  切断（読み口はストリームなので `read` で初めて見える）をエラーとして返す。不一致に畳むと、
+  サブフォルダーの無い場所ではその後に列挙が来ないので、欠けた結果のまま正常終了する
+  （PR#2431 の指摘）。`connection_content_search_stops_when_open_loses_the_connection` /
+  `connection_content_search_stops_when_the_read_loses_the_connection`。
 - 接続型 FS は `as_watchable()` を持たないので、配下の変更への追従（#2250）は起きない
   （`as_live_search` が `None` を返す）。
 
