@@ -356,8 +356,8 @@ fn an_overwrite_replaces_the_file_and_marks_the_undo_info_unclean() {
         .expect("CreateLink が呼ばれること");
     let delete_index = calls
         .iter()
-        .position(|c| matches!(c, CallLog::DeleteItemsPermanently(_)))
-        .expect("退避を消す DeleteItemsPermanently が呼ばれること");
+        .position(|c| matches!(c, CallLog::DeletePermanentlyWithoutElevation(_)))
+        .expect("退避を消す DeletePermanentlyWithoutElevation が呼ばれること");
     assert!(
         rename_index < link_index && link_index < delete_index,
         "退避 → 作成 → 退避の削除 の順であること: {calls:?}"
@@ -371,7 +371,7 @@ fn an_overwrite_replaces_the_file_and_marks_the_undo_info_unclean() {
     );
     assert_eq!(
         calls[delete_index],
-        CallLog::DeleteItemsPermanently(vec![PathBuf::from("C:\\dst\\a.txt.replaced")]),
+        CallLog::DeletePermanentlyWithoutElevation(vec![PathBuf::from("C:\\dst\\a.txt.replaced")]),
         "消すのは退避した側で、作ったリンクではない"
     );
 
@@ -429,7 +429,9 @@ fn a_failed_replacement_restores_the_existing_item() {
     assert!(
         !calls.iter().any(|c| matches!(
             c,
-            CallLog::DeleteItemsPermanently(_) | CallLog::RemoveEmptyDir(_)
+            CallLog::DeleteItemsPermanently(_)
+                | CallLog::DeletePermanentlyWithoutElevation(_)
+                | CallLog::RemoveEmptyDir(_)
         )),
         "作成に失敗したのに何かを消している: {calls:?}"
     );
@@ -1160,6 +1162,56 @@ fn a_replacement_never_goes_through_the_elevating_rename() {
     }
 }
 
+/// 置き換えの退避の削除と巻き戻しのリンク撤去は**昇格しうる恒久削除（`delete_items_permanently`）
+/// を使わない**（#2368）。
+///
+/// ローカル FS の `delete_items_permanently` は、アクセス拒否で残った項目を昇格確認（UAC）つきで
+/// 再試行する（#1450）。リンクの作成は昇格できないので、ここで承認させても意味が無い。成功する回
+/// （退避の削除が 1 回）と退避の削除が失敗する回（退避の削除 → 作ったリンクの撤去の 2 回）の
+/// 両方で測る。
+#[test]
+fn a_replacement_never_goes_through_the_elevating_delete() {
+    for fail_backup_delete in [false, true] {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
+        if fail_backup_delete {
+            fs.set_permanent_delete_error(
+                PathBuf::from("C:\\dst\\a.txt.replaced"),
+                "in use".to_string(),
+            );
+        }
+        let items = sources(&fs, &[("C:\\src\\a.txt", "a.txt")]);
+
+        let (mgr, notifier) = manager(OverwriteChoice::Overwrite);
+        let dest_fs: Arc<dyn FileSystem> = fs.clone();
+        mgr.request_create_links(
+            items,
+            PathBuf::from("C:\\dst"),
+            dest_fs,
+            LinkMode::Symbolic { relative: false },
+            None,
+            TimestampTolerance::default(),
+        );
+        notifier.wait_for_completion(file_op::CREATE_LINKS);
+
+        let calls = fs.get_calls();
+        let unelevated = calls
+            .iter()
+            .filter(|c| matches!(c, CallLog::DeletePermanentlyWithoutElevation(_)))
+            .count();
+        assert_eq!(
+            unelevated,
+            if fail_backup_delete { 2 } else { 1 },
+            "退避の削除（と失敗時のリンクの撤去）は昇格しない削除で行う（fail_backup_delete={fail_backup_delete}）: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| matches!(c, CallLog::DeleteItemsPermanently(_))),
+            "昇格の UI を出しうる恒久削除を使っている（fail_backup_delete={fail_backup_delete}）: {calls:?}"
+        );
+    }
+}
+
 /// 既存がリンク先そのものなら「上書き」を断る（PR#2095 レビュー P1）。
 ///
 /// 1 ペインの宛先初期値は出所のフォルダー自身。既定のまま上書きを選ぶと、ハードリンクは元を
@@ -1189,6 +1241,7 @@ fn an_overwrite_onto_the_link_target_itself_is_refused() {
                 | CallLog::RenameWithoutElevation(..)
                 | CallLog::CreateLink(..)
                 | CallLog::DeleteItemsPermanently(_)
+                | CallLog::DeletePermanentlyWithoutElevation(_)
                 | CallLog::RemoveEmptyDir(_)
         )),
         "自分自身への上書きで何かに触れている: {calls:?}"
@@ -1239,7 +1292,7 @@ fn an_overwrite_of_a_directory_uses_remove_empty_dir() {
     let remove_index = calls
         .iter()
         .position(|c| matches!(c, CallLog::RemoveEmptyDir(_)))
-        .expect("退避を消す RemoveEmptyDir が呼ばれること（DeleteItemsPermanently ではない）");
+        .expect("退避を消す RemoveEmptyDir が呼ばれること（恒久削除ではない）");
     assert!(
         rename_index < link_index && link_index < remove_index,
         "退避 → 作成 → 退避の削除 の順であること: {calls:?}"
@@ -1249,10 +1302,11 @@ fn an_overwrite_of_a_directory_uses_remove_empty_dir() {
         CallLog::RemoveEmptyDir(PathBuf::from("C:\\dst\\dir.replaced"))
     );
     assert!(
-        !calls
-            .iter()
-            .any(|c| matches!(c, CallLog::DeleteItemsPermanently(_))),
-        "フォルダーの上書きは DeleteItemsPermanently を経由しないこと"
+        !calls.iter().any(|c| matches!(
+            c,
+            CallLog::DeleteItemsPermanently(_) | CallLog::DeletePermanentlyWithoutElevation(_)
+        )),
+        "フォルダーの上書きは DeleteItemsPermanently / DeletePermanentlyWithoutElevation を経由しないこと"
     );
 }
 
@@ -1299,13 +1353,13 @@ fn an_overwrite_of_a_nonempty_directory_fails_without_deleting_it() {
     // 巻き戻し: 作ったリンクだけを消し、退避を元の名前へ戻す。
     let deletes: Vec<&CallLog> = calls
         .iter()
-        .filter(|c| matches!(c, CallLog::DeleteItemsPermanently(_)))
+        .filter(|c| matches!(c, CallLog::DeletePermanentlyWithoutElevation(_)))
         .collect();
     assert_eq!(
         deletes,
-        vec![&CallLog::DeleteItemsPermanently(vec![PathBuf::from(
-            "C:\\dst\\dir"
-        )])],
+        vec![&CallLog::DeletePermanentlyWithoutElevation(vec![
+            PathBuf::from("C:\\dst\\dir")
+        ])],
         "恒久削除の対象は作ったリンク（元の名前に座っている）だけで、退避したフォルダーではない: {calls:?}"
     );
     let renames: Vec<&CallLog> = calls
