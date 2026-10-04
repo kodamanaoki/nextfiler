@@ -1196,7 +1196,7 @@ mod tests {
                 ),
                 r"C:\$Recycle.Bin\S-1-5-21\$Ra.txt",
             ),
-            (physical("pinned://"), r"C:\work.txt"),
+            (physical("pinned://"), r"C:\work\a.txt"),
         ];
         for (current, path) in cases {
             assert_eq!(
