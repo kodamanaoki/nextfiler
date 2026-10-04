@@ -166,6 +166,19 @@ pub(super) fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
 
 /// [`try_begin_external_drag`] の本体（武装の管理を除いた部分）。
 fn run_external_drag(hwnd: HWND, right: bool) -> bool {
+    // 同期フォルダーのルート（`sync://` 一覧の行・ツリーの同期ノード, #2440）は OLE ドラッグを
+    // 始めず、手動の内部 D&D へ回す（`false`）。自前のドロップ先（`ExternalDropTarget`）は
+    // ドラッグ元の許す操作を見ず `external_drop_effect_at` で既定（同一ボリュームなら移動）を
+    // 決めるので、`CF_HDROP` のドラッグを始めると移動の門番（`drop_effect_at` /
+    // `handle_internal_drop`）を迂回して同期ルートが動く。また `sync://` では
+    // `drag_source_virtual_entries` がセクション疑似 FS を出所にして壊れる。外部（Explorer）への
+    // ドラッグはこの一覧では提供しない。右ドラッグも同じ（何も始まらない）。
+    if with_window_state(hwnd, |_p, state| {
+        FileOperationController::synced_root_selection(state)
+    }) == Some(true)
+    {
+        return false;
+    }
     // ローカルソース: `CF_HDROP`（物理パス）でシェル製 IDataObject を起動（#589）。
     if let Some(Some(paths)) = with_window_state(hwnd, |_p, state| {
         FileOperationController::drag_source_local_paths(state)

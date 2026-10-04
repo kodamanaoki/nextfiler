@@ -5948,8 +5948,14 @@ impl FileOperationController {
         // 同じ理由で通す。ごみ箱の行は `$Recycle.Bin` の内部表現なので載せない（下の行側の判定）。
         let is_shell_listing =
             Self::is_shell_listing(state.ui.pane_manager.panes[active_index].get_current_path());
+        // sync:// 一覧の行も絶対ローカルパス（同期クライアントのルート, #2440）。同じ理由で通す。
+        // 移動の拒否は呼び出し側の門番（`handle_clipboard_transfer` の切り取り・D&D）が持つ。
+        let is_synced_listing = crate::presentation::utils::is_synced_root(
+            state.ui.pane_manager.panes[active_index].get_current_path(),
+        );
         if !is_pinned_listing
             && !is_shell_listing
+            && !is_synced_listing
             && !is_same_filesystem(src_fs.as_ref(), state.services.file_system.as_ref())
         {
             return None;
@@ -6001,6 +6007,19 @@ impl FileOperationController {
         // `None` を返し、**ローカルフォルダーにいるのに**「ローカル限定」「コピー非対応」という
         // 誤った理由で警告してしまう。空はここで分ける。
         if Self::get_selected_items(state).is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        // 同期フォルダーのルートは切り取れない（#2440）。切り取りは貼り付け先で移動になり、
+        // 同期ルートが動く。OS クリップボードへ載せる前に止める（コピーは通る）。
+        if cut && Self::synced_root_selection(state) {
+            use crate::presentation::components::toast_notification::ToastOptions;
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-synced-root-not-movable"
+                )));
+            }
             LayoutController::restore_focus(state);
             return;
         }
@@ -15200,6 +15219,46 @@ mod tests {
         assert_eq!(
             RenameRefusal::SyncedRow.toast_message(),
             Some(crate::fl!("toast-rename-synced-root"))
+        );
+    }
+
+    /// `sync://` 一覧の行を切り取ろうとしても、カット状態にならない（#2440）。
+    ///
+    /// **落ちる条件**: `handle_clipboard_transfer` の切り取りの門番を外す——OS クリップボードへ
+    /// 載せて `mark_cut` まで進み、貼り付け先で同期ルートが移動になる。門番は OS クリップボードへ
+    /// 触れる前に止めるので、このテストは正常系では OS クリップボードへ書かない。
+    #[test]
+    fn cutting_from_the_synced_listing_is_refused() {
+        // 既存のカット表示を種にしておく。門番が効けば**何にも触れず**に戻るので残り、効かなければ
+        // `clear_cut` が先に走って消える（テストでは OLE が未初期化で投入に失敗し、そこで戻る）。
+        let seed = [PathBuf::from(r"C:\seed\kept.txt")];
+
+        let (mut state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
+        state.ui.clipboard.mark_cut(&seed);
+        FileOperationController::handle_clipboard_transfer(&mut state, HWND::default(), true);
+        assert!(
+            state.ui.clipboard.is_cut_active(),
+            "切り取りは門番で止まり、既存のカット表示にも触れない"
+        );
+
+        // ツリーの同期ノードも同じ。
+        let (mut state, _dialogs) = synced_tree_state(false);
+        state.ui.clipboard.mark_cut(&seed);
+        FileOperationController::handle_clipboard_transfer(&mut state, HWND::default(), true);
+        assert!(state.ui.clipboard.is_cut_active());
+    }
+
+    /// `sync://` 一覧の行は絶対ローカルパスなので、`CF_HDROP` のソース（コピー・シェルの対象）になる
+    /// （#2440）。
+    ///
+    /// **落ちる条件**: `drag_source_local_paths` が `sync://` を通さない（現在 FS がセクション疑似 FS
+    /// なので `None` になり、コピーが「コピー非対応」で止まる）。
+    #[test]
+    fn drag_source_local_paths_accepts_synced_rows() {
+        let (state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A, SYNC_ROOT_B]);
+        assert_eq!(
+            FileOperationController::drag_source_local_paths(&state),
+            Some(vec![PathBuf::from(SYNC_ROOT_A), PathBuf::from(SYNC_ROOT_B)])
         );
     }
 
