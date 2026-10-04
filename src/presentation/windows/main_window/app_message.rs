@@ -132,6 +132,17 @@ pub enum AppMessage {
     },
     TreeFsChanged,
 
+    /// 全監視を今の方針へ張り直す（#1495）。取り外し中のドライブ配下を外す／戻すとき、
+    /// 要求した窓以外の窓へ配る。受け側は `DirWatcherController::reapply_watch_policy`。
+    ReapplyWatchPolicy,
+
+    /// ドライブの取り外し要求（#1495）の結果。背景スレッド（`nf-eject`）から要求元の窓
+    /// （閉じていれば生存窓）へ戻す。`drive` は `E:\` 形式のルート。
+    DriveEjectFinished {
+        drive: std::path::PathBuf,
+        result: Result<(), crate::infrastructure::device_eject::EjectError>,
+    },
+
     /// 一覧へ差分適用する監視イベント（#548）の per-item stat 完了（#1206）。`get_item` は
     /// ネットワークドライブで実測 12〜20 秒ブロックするため背景スレッドでまとめて取り、判定
     /// ロジックだけを UI スレッドで回す。

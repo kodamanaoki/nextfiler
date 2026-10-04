@@ -254,6 +254,7 @@ args = "$D $O"
 | `open-terminal` | `terminal` `console` `shell` `powershell` `wt` `cmd` | ターミナルをここで開く | ○ |
 | `open-terminal-admin` | `admin-terminal` `elevated` `runas` `sudo` | 管理者としてターミナルをここで開く | ○ |
 | `open-in-explorer` | `explorer` `file-explorer` `reveal` `open-folder` | エクスプローラーで開く | ○ |
+| `eject-drive` | `eject` `safely-remove` | 現在のドライブを安全に取り外す（#1495。カレントが取り外し可能なローカルドライブ上のときだけ有効。既定キーなし） | ○ |
 | `user-commands` | `launcher` `external` `tools` | ユーザーコマンド | ○ |
 | `tag-items` | `quick-tag` | タグを付ける（数字キーで選ぶ） | ○ |
 | `clear-tags` | `untag` `remove-tags` | タグをすべて外す | ○ |

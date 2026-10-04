@@ -188,6 +188,14 @@ dispatch_commands! {
         FileExecuteController::open_in_explorer_here(state, window);
     }
 
+    // ドライブの安全な取り外し（#1495）。対象はカレントフォルダーのあるドライブで、選択項目は
+    // 見ない。取り外しの入口はすべて `EjectController::start` に合流する。
+    menu::IDM_EJECT_DRIVE => {
+        crate::presentation::windows::window_state::EjectController::eject_current_drive(
+            state, window,
+        );
+    }
+
     // ユーザー定義外部コマンドのランチャー（#867）。押した時点の設定でポップアップを組み、
     // 選ばれた登録を上の動的帯と同じ経路で起動する。
     //

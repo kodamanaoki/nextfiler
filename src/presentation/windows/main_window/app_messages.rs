@@ -477,6 +477,22 @@ pub unsafe fn handle(
                     );
                 }
             }
+            // 取り外し（#1495）で監視方針が変わった。要求元以外の窓が張り直す。
+            AppMessage::ReapplyWatchPolicy => {
+                if !state_ptr.is_null() {
+                    DirWatcherController::reapply_watch_policy(unsafe { &mut *state_ptr }, hwnd);
+                }
+            }
+            AppMessage::DriveEjectFinished { drive, result } => {
+                if !state_ptr.is_null() {
+                    crate::presentation::windows::window_state::EjectController::on_finished(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        drive,
+                        result,
+                    );
+                }
+            }
             AppMessage::TreeFsChanged => {
                 if !state_ptr.is_null() {
                     unsafe {

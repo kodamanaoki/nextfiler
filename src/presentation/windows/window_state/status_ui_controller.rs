@@ -693,6 +693,15 @@ impl StatusUiController {
                 state,
                 state.ui.pane_manager.active_pane_index(),
             ),
+            // ドライブの安全な取り外し（#1495）。ローカルの物理パスのドライブ文字が、背景で
+            // 取り外し可能と判定済みか。判定の I/O はここでは走らず、キャッシュを読むだけ。
+            drive_ejectable: match pane.get_current_path() {
+                VirtualPath::Physical(p) => {
+                    crate::application::removable_drives::drive_letter_of_path(p)
+                        .is_some_and(crate::application::removable_drives::is_ejectable_drive)
+                }
+                _ => false,
+            },
             // 履歴の戻る / 進む（#900）はタブごとの Navigator が持つ。ペインではなく
             // アクティブタブを見る（タブを切り替えれば履歴も切り替わる）。
             can_go_back: pane.active_tab().navigator.can_go_back(),
