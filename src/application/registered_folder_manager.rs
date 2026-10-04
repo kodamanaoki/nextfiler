@@ -62,6 +62,19 @@ impl RegisteredFolderManager {
         }
     }
 
+    /// 指定インデックスの登録フォルダーの「階層メニューで展開」フラグ（#1359）を設定する。
+    /// 範囲外なら何もせず false を返す。成功で true。
+    pub fn set_cascade(&self, index: usize, cascade: bool) -> bool {
+        let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
+        match folders.get_mut(index) {
+            Some(folder) => {
+                folder.cascade = cascade;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// 設定から状態を読み込む。既存の内容を置き換える。
     pub fn load_state(&self, folders: &[RegisteredFolder]) {
         let mut guard = self.folders.lock().unwrap_or_else(|e| e.into_inner());
@@ -130,6 +143,25 @@ impl RegisteredFolderManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_cascade_flips_only_the_target() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\A".to_string());
+        manager.add("C:\\B".to_string());
+        manager.add("C:\\C".to_string());
+
+        assert!(manager.set_cascade(1, true));
+        let flags: Vec<bool> = manager.get().iter().map(|f| f.cascade).collect();
+        assert_eq!(flags, vec![false, true, false]);
+
+        assert!(manager.set_cascade(1, false));
+        assert!(manager.get().iter().all(|f| !f.cascade));
+
+        // 範囲外は false を返し、何も変わらない。
+        assert!(!manager.set_cascade(3, true));
+        assert!(manager.get().iter().all(|f| !f.cascade));
+    }
 
     #[test]
     fn test_add_and_get() {

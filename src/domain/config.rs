@@ -49,11 +49,24 @@ pub enum ConfigLoadFailure {
 pub struct RegisteredFolder {
     pub path: String,
     pub label: Option<String>,
+    /// #1359: カスケード宛先メニュー（copy-to-folder-menu / move-to-folder-menu）で
+    /// このフォルダー配下を階層サブメニューとして展開する。既定 false で、false のときは
+    /// 保存時にキーごと省略する（既存の設定ファイルの見た目を変えない）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cascade: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl RegisteredFolder {
     pub fn new(path: String) -> Self {
-        Self { path, label: None }
+        Self {
+            path,
+            label: None,
+            cascade: false,
+        }
     }
 
     /// UI表示に使う文字列を返す。label が None の場合はパスの末尾コンポーネントを使う。
@@ -188,6 +201,8 @@ where
         path: Option<String>,
         #[serde(default)]
         label: Option<String>,
+        #[serde(default)]
+        cascade: bool,
     }
     let entries: Option<Vec<Entry>> = Option::deserialize(deserializer)?;
     Ok(entries.map(|list| {
@@ -200,6 +215,7 @@ where
                 Some(RegisteredFolder {
                     path,
                     label: entry.label,
+                    cascade: entry.cascade,
                 })
             })
             .collect()
@@ -5858,6 +5874,31 @@ auto_fit = true
         let toml_str = toml::to_string(&config).expect("serialize");
         assert!(!toml_str.contains("should-not-appear"));
         assert!(!toml_str.contains("client_secret"));
+    }
+
+    /// #1359: `cascade` は欠落で false、true は往復で残り、false は保存で省略される。
+    #[test]
+    fn registered_folder_cascade_roundtrips_and_defaults_false() {
+        let loaded: AppConfig = toml::from_str(
+            "registered_folders = [\n  { path = 'C:\\a' },\n  { path = 'C:\\b', cascade = true },\n  { path = 'C:\\c', cascade = false },\n]\n",
+        )
+        .expect("deserialize");
+        let folders = loaded.registered_folders.clone().expect("folders");
+        assert_eq!(folders.len(), 3);
+        assert!(!folders[0].cascade, "cascade 欠落は false");
+        assert!(folders[1].cascade, "cascade = true は true");
+        assert!(!folders[2].cascade);
+
+        let serialized = toml::to_string(&loaded).expect("serialize");
+        assert_eq!(
+            serialized.matches("cascade").count(),
+            1,
+            "true のエントリだけ cascade を書く: {serialized}"
+        );
+        assert!(serialized.contains("cascade = true"));
+        let again = roundtrip(loaded);
+        let folders = again.registered_folders.expect("folders");
+        assert!(!folders[0].cascade && folders[1].cascade && !folders[2].cascade);
     }
 
     #[test]

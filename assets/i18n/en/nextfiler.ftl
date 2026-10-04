@@ -1877,6 +1877,7 @@ settings-theme-effects-description = Clearing a box paints backgrounds opaque an
 settings-font-family-label = Font Family
 settings-font-size-label = Font Size
 settings-bookmarks-btn-add = Add
+settings-bookmarks-cascade = Expand as cascading menu
 
 # Pattern mark presets (#1487)
 dialog-settings-category-mark-presets = Pattern Marks

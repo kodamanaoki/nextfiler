@@ -1867,6 +1867,7 @@ settings-theme-effects-description = チェックを外すと背景を不透明�
 settings-font-family-label = フォント名
 settings-font-size-label = フォントサイズ
 settings-bookmarks-btn-add = 追加
+settings-bookmarks-cascade = 階層メニューで展開
 
 # パターンマークのプリセット（#1487）
 dialog-settings-category-mark-presets = パターンマーク

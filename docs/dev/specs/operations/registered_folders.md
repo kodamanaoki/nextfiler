@@ -15,8 +15,15 @@
 pub struct RegisteredFolder {
     pub path: String,           // ローカルパス または クラウド URL
     pub label: Option<String>,  // 表示ラベル（None なら path から導出）
+    pub cascade: bool,          // #1359: カスケード宛先メニューで階層サブメニューとして展開する（既定 false）
 }
 ```
+
+| フィールド | 型 | 既定 | 保存 |
+| --- | --- | --- | --- |
+| `path` | `String` | （必須） | 常に出力 |
+| `label` | `Option<String>` | `None` | `None` なら省略 |
+| `cascade` | `bool` | `false` | `false` なら省略（`true` のときだけ `cascade = true`） |
 
 - `path` を欠く（または空白だけの）エントリは読み込み時に**そのエントリだけ**が捨てられる（#1289）。
   設定ファイル全体や他のエントリは巻き添えにならない。詳細は

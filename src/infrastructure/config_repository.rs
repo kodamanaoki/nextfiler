@@ -1493,6 +1493,30 @@ unknown_key_kept_by_hand = 42
         assert!(content.contains("{ path = 'D:\\Archive' }"));
     }
 
+    /// #1359: cascade=true のエントリだけがインラインテーブルに `cascade = true` を持ち、
+    /// false のエントリにはキーが出ない。
+    #[test]
+    fn test_registered_folders_cascade_serialized_only_when_true() {
+        use crate::domain::config::RegisteredFolder;
+
+        let mut config = AppConfig::default();
+        let mut cascading = RegisteredFolder::new("C:\\Cascade".to_string());
+        cascading.cascade = true;
+        config.registered_folders = Some(vec![
+            cascading,
+            RegisteredFolder::new("D:\\Plain".to_string()),
+        ]);
+
+        let content = serialize_config(&config).expect("シリアライズに失敗しました");
+
+        assert!(
+            content.contains("{ path = 'C:\\Cascade', cascade = true }"),
+            "cascade = true が出ていない: {content}"
+        );
+        assert!(content.contains("{ path = 'D:\\Plain' }"));
+        assert_eq!(content.matches("cascade").count(), 1, "{content}");
+    }
+
     /// 新形式（インライン配列）で保存したファイルを再 load し、内容が往復することを確認する。
     #[test]
     fn test_registered_folders_inline_roundtrip() {
