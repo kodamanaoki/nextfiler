@@ -161,8 +161,9 @@ impl PreviewAdvanceController {
         // ビューの借用を手放した後に呼ぶ（プログラム的スクロールは親へ通知されないため、
         // #1116 と同じ手当て）。
         RolesController::update_roles_viewport_for_active_tab(state, pane_index);
-        // 上のモジュール doc のとおり、合流点を明示的に呼ぶ。
-        PreviewController::update_for_selection(state, pane_index);
+        // 上のモジュール doc のとおり、合流点を明示的に呼ぶ。マークが 2 件以上残っていても
+        // ダイジェストではなく送り先を出す（#2430）。
+        PreviewController::follow_cursor(state, pane_index);
     }
 
     /// フォルダーの端に達した。設定が on なら隣のフォルダーへ続ける（#1408）。
@@ -466,7 +467,7 @@ mod tests {
     use crate::domain::file_system::{FileItem, FileType};
     use crate::presentation::windows::window_state::DirectoryListingController;
     use crate::presentation::windows::window_state::pane_test_support::{
-        attach_mock_list_view, create_test_state, mk_item,
+        attach_mock_list_view, create_test_state, mk_item, push_second_pane,
     };
 
     fn parent_dir_item() -> FileItem {
@@ -666,6 +667,122 @@ mod tests {
         assert!(
             matches!(shown, crate::presentation::windows::window_state::layout_state::PreviewShown::File { name, .. } if name == "second.txt"),
             "送り先（second.txt）を映していること: {shown:?}"
+        );
+    }
+
+    /// 2 件以上マークしたままでも、送ると送り先のファイルを映すこと（#2430）。マークがあると
+    /// プレビューはダイジェストを出すが、送りはマークを残すので、ダイジェストのままだと
+    /// 「送ったのに変わらない」（スライドショーも見えないまま末尾まで進む）。
+    ///
+    /// 送りの後に遅れて届く通知（実機では次の `WM_PAINT` の出口で `ILVN_COMMAND_TARGET_CHANGED`
+    /// が飛び、通常の `update_for_selection` を呼ぶ）でも送り先を保ち、カーソルが別の行へ
+    /// 動いたらダイジェストへ戻ることまで見る。
+    #[test]
+    fn advancing_with_marks_left_shows_the_destination_instead_of_the_digest() {
+        use crate::presentation::windows::window_state::layout_state::PreviewShown;
+        let mut state = state_with_items(
+            vec![mk_item("a.txt"), mk_item("b.txt"), mk_item("c.txt")],
+            "a.txt",
+        );
+        let shown = |state: &WindowState| {
+            state
+                .ui
+                .layout_state
+                .preview_shown
+                .clone()
+                .expect("プレビュー表示中なら対象が決まっているはず")
+        };
+        {
+            let lv = state.ui.pane_manager.panes[0]
+                .active_tab()
+                .list_view
+                .as_ref()
+                .expect("一覧がある");
+            lv.toggle_selection(0);
+            lv.toggle_selection(1);
+        }
+        PreviewController::update_for_selection(&mut state, 0);
+        assert!(
+            matches!(shown(&state), PreviewShown::Multi { count: 2, .. }),
+            "前提: 2 件マークでダイジェスト"
+        );
+
+        PreviewAdvanceController::advance(&mut state, AdvanceDirection::Next);
+        assert!(
+            matches!(shown(&state), PreviewShown::File { ref name, .. } if name == "b.txt"),
+            "マークが残っていても送り先（b.txt）を映すこと: {:?}",
+            shown(&state)
+        );
+
+        // 遅れて届く選択通知でダイジェストへ戻らないこと。
+        PreviewController::update_for_selection(&mut state, 0);
+        assert!(
+            matches!(shown(&state), PreviewShown::File { ref name, .. } if name == "b.txt"),
+            "送りの後の通知でも送り先を保つこと: {:?}",
+            shown(&state)
+        );
+
+        // カーソルを別の行へ動かすとマーク基準のダイジェストへ戻る。
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("一覧がある")
+            .set_selected_item(2);
+        PreviewController::update_for_selection(&mut state, 0);
+        assert!(
+            matches!(shown(&state), PreviewShown::Multi { count: 2, .. }),
+            "カーソルが着地行を離れたらダイジェストへ戻ること: {:?}",
+            shown(&state)
+        );
+    }
+
+    /// 送りの着地の例外は**送り元のビュー**だけに効くこと（#2430 PR レビュー）。左右で同じ
+    /// フォルダーを開き、右で 2 件マークしてカーソルを `b.txt` に置いた状態で、左の送りを
+    /// `b.txt` に着地させてから右を見ると、右は送っていないのでダイジェストのままであること。
+    /// 印をパスだけで照合すると、右でもダイジェストが消えて単一プレビューになる。
+    #[test]
+    fn the_advance_exception_does_not_leak_into_another_pane_on_the_same_folder() {
+        use crate::presentation::windows::window_state::layout_state::PreviewShown;
+        let items = || vec![mk_item("a.txt"), mk_item("b.txt"), mk_item("c.txt")];
+        let mut state = state_with_items(items(), "a.txt");
+        push_second_pane(&mut state);
+        state.ui.pane_manager.panes[1].active_tab_mut().list_view =
+            Some(Box::new(crate::tests::mocks::MockListView::new()));
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            1,
+            items(),
+            Some("b.txt"),
+            true,
+        )
+        .expect("apply_items_to_pane should succeed");
+        {
+            let right = state.ui.pane_manager.panes[1]
+                .active_tab()
+                .list_view
+                .as_ref()
+                .expect("一覧がある");
+            right.toggle_selection(0);
+            right.toggle_selection(2);
+            right.set_selected_item(1);
+        }
+
+        // 左（ペイン 0）で送り、b.txt へ着地させる。
+        PreviewAdvanceController::advance(&mut state, AdvanceDirection::Next);
+        assert_eq!(focused_index(&state), Some(1), "前提: 左の着地は b.txt");
+
+        // 右（ペイン 1, カーソルも b.txt）へフォーカスを移したときの追随。
+        PreviewController::update_for_selection(&mut state, 1);
+        let shown = state
+            .ui
+            .layout_state
+            .preview_shown
+            .clone()
+            .expect("プレビュー表示中なら対象が決まっているはず");
+        assert!(
+            matches!(shown, PreviewShown::Multi { count: 2, .. }),
+            "送っていない右ペインはマーク基準のダイジェストのままであること: {shown:?}"
         );
     }
 

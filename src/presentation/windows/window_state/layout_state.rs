@@ -54,6 +54,22 @@ pub struct LayoutState {
     /// 直前にプレビューへ出した対象（#1569）。`PreviewController::update_for_selection` が
     /// 「同じものを出し直さない」判定に使う。
     pub preview_shown: Option<PreviewShown>,
+    /// プレビュー送り（#1408）・スライドショー（#2015）が着地した行の実体パス（#2430）。
+    ///
+    /// 2 件以上マークしているとプレビューはダイジェストを出すが、送りはマークを残したまま
+    /// カーソルだけを動かすので、そのままでは「送ったのに変わらない」。カーソルがこの行に
+    /// 居るあいだはダイジェストより送り先を優先する。送りの後に遅れて届く
+    /// `ILVN_COMMAND_TARGET_CHANGED`（次の `WM_PAINT` の出口で飛ぶ）でも消えないよう、
+    /// 1 回限りの引数ではなく状態として持つ。カーソルが別の行へ動いたら
+    /// `PreviewController::update_for_selection` が落とす。
+    ///
+    /// **送り元のビュー（タブの `view_id`）も一緒に持つ。** 印はウィンドウ共通なので、パスだけだと
+    /// 同じフォルダーを開いた逆ペイン・別タブへフォーカスを移したとき、送っていない側の
+    /// ダイジェストまで消える。
+    pub preview_advanced_to: Option<(
+        crate::application::roles_updater::ViewId,
+        std::path::PathBuf,
+    )>,
     /// いま映しているファイルの生成要求（#2002）。「本文をすべて読み込む」で**同じ要求を
     /// 全文の上限で投げ直す**ために持つ。
     ///
@@ -205,6 +221,7 @@ impl Default for LayoutState {
             preview_text_source: None,
             preview_encoding_override: None,
             preview_shown: None,
+            preview_advanced_to: None,
             preview_request: None,
             preview_pending_encoding: None,
             preview_advance: None,
