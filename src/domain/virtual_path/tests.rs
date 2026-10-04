@@ -4904,7 +4904,7 @@ fn is_connection_covers_exactly_connection_variants() {
     // 接続型でないもの。クラウドとは別系統で、どちらも真になるバリアントは無い。
     assert!(!sample_dropbox().is_connection());
     assert!(!sample_google_drive().is_connection());
-    assert!(!VirtualPath::Physical(PathBuf::from(r"C:	mp")).is_connection());
+    assert!(!VirtualPath::Physical(PathBuf::from(r"C:\tmp")).is_connection());
     assert!(!VirtualPath::Shell("::{GUID}".to_string()).is_connection());
     assert!(!VirtualPath::from_archive(PathBuf::from("a.zip"), PathBuf::from("x")).is_connection());
     assert!(!VirtualPath::from_string("search://C:/x?q=y").is_connection());
