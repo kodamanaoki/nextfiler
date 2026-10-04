@@ -3579,3 +3579,47 @@ fn direct_modified_sees_a_change_inside_the_folder() {
         "存在しないパスは None のはず"
     );
 }
+
+/// 実パスの既知フォルダー（ダウンロード）の表示名は Explorer と同じシェル表示名（#2320）。
+/// 日本語環境では「ダウンロード」、英語環境では両方 `Downloads` で、環境によらず一致する。
+/// 配線が外れると日本語環境で `Downloads` になって落ちる。
+#[test]
+fn display_name_of_known_folder_matches_shell_display_name() {
+    use windows::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    let _com = ComScope::new();
+    // SAFETY: 成功時の PWSTR は CoTaskMemAlloc 確保で、文字列へ写した後に解放する。
+    let downloads = unsafe {
+        let pwstr = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None)
+            .expect("FOLDERID_Downloads を解決できるはず");
+        let path = pwstr.to_string().expect("UTF-16 として読めるはず");
+        windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const _));
+        std::path::PathBuf::from(path)
+    };
+    if crate::infrastructure::network_path::is_network_path(&downloads) {
+        // NAS へリダイレクトされた環境では表へ入れない仕様（英名のまま）。
+        return;
+    }
+    let expected = crate::infrastructure::drives_root_filesystem::shell_display_name(
+        &downloads.to_string_lossy(),
+    )
+    .expect("ダウンロードのシェル表示名を引けるはず");
+    assert_eq!(
+        LocalFileSystem::new().get_display_name(&downloads),
+        Some(expected)
+    );
+}
+
+/// 既知フォルダーでない場所の表示名は従来どおり（#2320 の退行防止）。通常のフォルダーは
+/// フォルダー名（既知フォルダーと同名でも）、ドライブルートは `C:`。
+#[test]
+fn display_name_of_ordinary_folder_and_drive_root_unchanged() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let dir = temp_dir.path().join("Downloads");
+    std::fs::create_dir(&dir).unwrap();
+    let fs = LocalFileSystem::new();
+    assert_eq!(fs.get_display_name(&dir).as_deref(), Some("Downloads"));
+    assert_eq!(
+        fs.get_display_name(Path::new(r"C:\")).as_deref(),
+        Some("C:")
+    );
+}

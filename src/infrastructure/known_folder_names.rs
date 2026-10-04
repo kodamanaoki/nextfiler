@@ -1,0 +1,190 @@
+//! 既知フォルダー（ダウンロード・ドキュメント等）の実パス → ローカライズ表示名の表（#2320）。
+//!
+//! Explorer は `C:\Users\<u>\Downloads` を `desktop.ini` の `LocalizedResourceName` に従って
+//! 「ダウンロード」と出す。#2299 で `shell:Downloads` 等が `Physical` へ正規化されてから、
+//! タブ名は実パスの `file_name()`（`Downloads`）になっていた。ここはその名前を供給する。
+//!
+//! # 表は 1 回だけ作り、引くときは I/O しない
+//!
+//! タブ名は遷移・タブ挿入・`sync_tabs` のたびに UI スレッドで組まれる。そのたびにシェル API を
+//! 投げると、NAS 上のフォルダーでは `desktop.ini` 読みで数十秒止まりうる（`SHGetFileInfoW` は
+//! コールドで秒単位）。そこで既知フォルダーの実パスと表示名を**プロセスで 1 回だけ**引いて
+//! 表にし、タブ名を組むときは文字列の照合だけで答える。
+//!
+//! - ネットワーク越しの既知フォルダー（NAS へのリダイレクト）は表へ入れない（英名のまま）。
+//!   判定は I/O なしの [`network_path::is_network_path`](super::network_path::is_network_path)。
+//! - 表示言語の切替はサインアウトが前提なので表は作り直さない。実行中に既知フォルダーの
+//!   場所を移した場合は、再起動まで旧い場所に名前が付いたままになる。
+//!
+//! # 表示専用
+//!
+//! ここが返す名前はタブ名などの**表示**にだけ使う。リネーム・比較・同期など名前を同一性に
+//! 使う経路は実パス（`file_name()`）を見ること。
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// `path` が既知フォルダーそのものなら、そのローカライズ表示名を返す。配下は対象外。
+pub fn localized_name(path: &Path) -> Option<String> {
+    static TABLE: OnceLock<Vec<(PathBuf, String)>> = OnceLock::new();
+    lookup(TABLE.get_or_init(build_table), path).map(str::to_string)
+}
+
+/// 表の対象。ユーザーフォルダーのうち Explorer がローカライズ名で出すもの。
+fn known_folder_ids() -> [&'static windows::core::GUID; 11] {
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Contacts, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
+        FOLDERID_Favorites, FOLDERID_Links, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_SavedGames,
+        FOLDERID_SavedSearches, FOLDERID_Videos,
+    };
+    [
+        &FOLDERID_Desktop,
+        &FOLDERID_Documents,
+        &FOLDERID_Downloads,
+        &FOLDERID_Music,
+        &FOLDERID_Pictures,
+        &FOLDERID_Videos,
+        &FOLDERID_Favorites,
+        &FOLDERID_Links,
+        &FOLDERID_Contacts,
+        &FOLDERID_SavedGames,
+        &FOLDERID_SavedSearches,
+    ]
+}
+
+fn build_table() -> Vec<(PathBuf, String)> {
+    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    // 初回はふつう UI スレッド（STA 初期化済み → `S_FALSE` で釣り合う）。テストなど未初期化の
+    // スレッドから来ても、シェル API を投げる間だけ初期化しておく。
+    let _com = super::com_scope::ComScope::new();
+    let mut table = Vec::new();
+    for rfid in known_folder_ids() {
+        // SAFETY: `rfid` は有効な KNOWNFOLDERID。成功時の PWSTR は CoTaskMemAlloc 確保で、
+        //         文字列へ写した後に解放する。
+        let path = unsafe {
+            let Ok(pwstr) = SHGetKnownFolderPath(rfid, KF_FLAG_DEFAULT, None) else {
+                continue;
+            };
+            let path = pwstr.to_string().unwrap_or_default();
+            windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const _));
+            path
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(path);
+        if super::network_path::is_network_path(&path) {
+            continue;
+        }
+        let Some(name) = super::drives_root_filesystem::shell_display_name(&path.to_string_lossy())
+        else {
+            continue;
+        };
+        // フォルダー名と同じなら（英語環境など）載せても答えは変わらない。
+        if path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy() == name)
+        {
+            continue;
+        }
+        table.push((path, name));
+    }
+    table
+}
+
+/// 表から `path` に完全一致する行の名前を引く。大文字小文字と末尾の区切りは無視する。
+fn lookup<'a>(table: &'a [(PathBuf, String)], path: &Path) -> Option<&'a str> {
+    let path = trim_trailing_separators(path);
+    table
+        .iter()
+        .find(|(known, _)| super::path_identity::same_path(trim_trailing_separators(known), path))
+        .map(|(_, name)| name.as_str())
+}
+
+/// `C:\Users\u\Downloads\` → `C:\Users\u\Downloads`。ドライブルート（`C:\`）は既知フォルダーに
+/// ならないので、ルートを壊さない配慮は要らないが、空にはしない。
+fn trim_trailing_separators(path: &Path) -> &Path {
+    // `String` を経由せず `OsStr` のまま切る（未対サロゲートを潰さない、#1563）。
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'\\' | b'/') {
+        end -= 1;
+    }
+    if end == 0 || end == bytes.len() {
+        return path;
+    }
+    // SAFETY: 切る位置は ASCII の区切りの直前で、`as_encoded_bytes` の妥当な境界。
+    Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&bytes[..end]) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table() -> Vec<(PathBuf, String)> {
+        vec![
+            (
+                PathBuf::from(r"C:\Users\u\Downloads"),
+                "ダウンロード".to_string(),
+            ),
+            (
+                PathBuf::from(r"C:\Users\u\OneDrive\Documents"),
+                "ドキュメント".to_string(),
+            ),
+        ]
+    }
+
+    /// 実パスの表記ゆれ（大文字小文字・末尾の区切り）でも同じ既知フォルダーとして引ける。
+    #[test]
+    fn lookup_matches_case_insensitively_and_ignores_trailing_separator() {
+        let table = table();
+        for path in [
+            r"C:\Users\u\Downloads",
+            r"c:\users\U\DOWNLOADS",
+            r"C:\Users\u\Downloads\",
+        ] {
+            assert_eq!(
+                lookup(&table, Path::new(path)),
+                Some("ダウンロード"),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            lookup(&table, Path::new(r"C:\Users\u\OneDrive\Documents")),
+            Some("ドキュメント")
+        );
+    }
+
+    /// 名前が付くのは既知フォルダーそのものだけ。配下や名前の前方一致には付けない。
+    #[test]
+    fn lookup_does_not_match_descendant_or_sibling() {
+        let table = table();
+        for path in [
+            r"C:\Users\u\Downloads\sub",
+            r"C:\Users\u\Downloads2",
+            r"C:\Users\u",
+            r"C:\",
+        ] {
+            assert_eq!(lookup(&table, Path::new(path)), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn lookup_none_for_empty_table() {
+        assert_eq!(lookup(&[], Path::new(r"C:\Users\u\Downloads")), None);
+    }
+
+    /// `trim_trailing_separators` はルートを空にしない。
+    #[test]
+    fn trim_keeps_non_trailing_paths_intact() {
+        assert_eq!(
+            trim_trailing_separators(Path::new(r"C:\a\")),
+            Path::new(r"C:\a")
+        );
+        assert_eq!(
+            trim_trailing_separators(Path::new(r"C:\a")),
+            Path::new(r"C:\a")
+        );
+        assert_eq!(trim_trailing_separators(Path::new(r"\")), Path::new(r"\"));
+    }
+}

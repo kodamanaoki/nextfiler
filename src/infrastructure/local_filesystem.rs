@@ -148,8 +148,13 @@ impl FileSystem for LocalFileSystem {
         query::real_case_path(path)
     }
 
+    /// 表示名（タブ名など）。既知フォルダー（ダウンロード等）はそのものに限り Explorer と同じ
+    /// ローカライズ名を返す（#2320。引くのは起動後 1 回だけ作る表で、ここでは I/O しない）。
+    /// **表示専用**——リネーム・比較など名前を同一性に使う経路は `file_name()` を見ること。
     fn get_display_name(&self, path: &Path) -> Option<String> {
-        if let Some(name) = path.file_name() {
+        if let Some(name) = crate::infrastructure::known_folder_names::localized_name(path) {
+            Some(name)
+        } else if let Some(name) = path.file_name() {
             Some(name.to_string_lossy().to_string())
         } else if let Some(distro) = crate::domain::virtual_path::wsl_distro_name(path) {
             // WSL の共有ルート（`\\wsl.localhost\Ubuntu`）は file_name() が None なので、
