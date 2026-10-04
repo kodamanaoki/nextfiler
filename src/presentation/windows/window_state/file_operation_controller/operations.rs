@@ -6081,10 +6081,10 @@ impl FileOperationController {
             FocusedPane::ListView => {
                 let pane = &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()];
                 // 行の `path` は FS 境界パス。所在はカレントから組む（#2434）。
-                let current = pane.get_current_path().clone();
+                let current = pane.get_current_path();
                 pane.get_selected_file_items()
                     .into_iter()
-                    .map(|item| SelectedEntry::from_file_item(item, &current))
+                    .map(|item| SelectedEntry::from_file_item(item, current))
                     .collect()
             }
         }

@@ -1137,14 +1137,13 @@ mod tests {
     }
 
     #[test]
-    fn row_location_keeps_s3_bucket_host() {
-        let current = VirtualPath::from_string("s3://bucket/dir");
-        let loc = row_location_of(&current, Path::new("/bucket/dir/a.txt"));
+    fn row_location_keeps_s3_endpoint_and_access_key() {
+        let current = VirtualPath::from_string("s3://AKIA@s3.example.com:443/my-bucket/dir");
+        let loc = row_location_of(&current, Path::new("/my-bucket/dir/a.txt"));
         assert!(matches!(loc, VirtualPath::S3 { .. }), "{loc:?}");
         assert_eq!(
             loc.to_canonical_url(),
-            current
-                .sibling_from_fs_path(Path::new("/bucket/dir/a.txt"))
+            VirtualPath::from_string("s3://AKIA@s3.example.com:443/my-bucket/dir/a.txt")
                 .to_canonical_url()
         );
     }

@@ -194,9 +194,10 @@ impl SelectedEntry {
     ///
     /// `FileItem::path` は FS **境界パス**（SFTP の `/home/alice/a.txt`、書庫内の `sub/f.txt`）で、
     /// そのスキーム・ホストを持たない。所在は一覧を表示しているカレント `current` から
-    /// [`row_location_of`] で組む（`from_string` で読むと `Physical` に化ける, #2434）。`is_dir` は [`FileType::is_dir`]——`..`
-    /// （`FileType::ParentDir`）も真になるが、呼び出し側の `get_selected_file_items` が
-    /// 先に除いているので届かない。
+    /// [`row_location_of`] で組む（`from_string` で読むと `Physical` に化ける, #2434）。
+    ///
+    /// `is_dir` は [`FileType::is_dir`]——`..`（`FileType::ParentDir`）も真になるが、
+    /// 呼び出し側の `get_selected_file_items` が先に除いているので届かない。
     ///
     /// [`FileType::is_dir`]: crate::domain::file_system::FileType::is_dir
     pub fn from_file_item(item: FileItem, current: &VirtualPath) -> Self {
