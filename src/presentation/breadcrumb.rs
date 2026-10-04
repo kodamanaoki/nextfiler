@@ -206,7 +206,10 @@ pub struct FlyoutChildren {
 /// `handle_tree_expansion_complete` も同じ位置で落としている。ここを忘れると「サブフォルダーの
 /// 一覧」に親へ戻る項目が混ざる（実機で確認）。
 ///
-/// `dirs` の並びは呼び出し元（列挙ジョブ）が決めた順をそのまま保つ。
+/// `dirs` の並びは呼び出し元（列挙ジョブ）が決めた順を保つ。ただし既知フォルダー名へ載せ替えた
+/// 項目だけは、その名前を並びの鍵にして入れ直す——列挙ジョブは実名（`Downloads`）で並べている
+/// ので、そのままだと見えている「ダウンロード」が D の位置に混ざり、目で探せない（#2429）。
+/// 載せ替えていない項目の鍵は列挙名のままなので、互いの順は変わらない。上限で切るのは並べた後。
 ///
 /// 実パスの既知フォルダーは `known_folder_name` の名前を出す（#2429。選んだ先のパンくずと同じ
 /// 名前）。ただし列挙が付けた名前が実フォルダー名と同じときだけ——違うならピン留めの別名など
@@ -221,34 +224,52 @@ pub fn flyout_children(
         .iter()
         .filter(|dir| dir.name != "." && dir.name != "..")
         .collect();
-    let entries: Vec<FlyoutEntry> = listed
-        .iter()
+    // 載せ替えていない項目（鍵＝列挙名）は列挙の順のまま並べ、載せ替えた項目は後で差し込む。
+    let mut keyed: Vec<(String, FlyoutEntry)> = Vec::with_capacity(listed.len());
+    let mut relabeled: Vec<(String, FlyoutEntry)> = Vec::new();
+    for dir in &listed {
+        let raw = dir.path.to_string_lossy();
+        let target = parent
+            .id_based_child(&raw, &dir.name)
+            .unwrap_or_else(|| VirtualPath::from_string(&raw));
+        // 表示名の優先順は「既知フォルダー名（列挙名が実名のとき）→ 列挙が付けた名前 →
+        // セグメント規則」。列挙名を既知フォルダー名より下げないのは、ドライブの "C:\" や
+        // pinned の別名など、パスからは復元できない名前があるため。空のときだけセグメント
+        // 規則へ落とす。
+        let known = match &target {
+            VirtualPath::Physical(path)
+                if target.file_name().as_deref() == Some(dir.name.as_str()) =>
+            {
+                known_folder_name(path).filter(|n| !n.trim().is_empty())
+            }
+            _ => None,
+        };
+        if let Some(name) = known {
+            let label = display_safe(&name).into_owned();
+            relabeled.push((name, FlyoutEntry { label, target }));
+            continue;
+        }
+        let label = if dir.name.trim().is_empty() {
+            segment_label(&target)
+        } else {
+            // 列挙が付けた名前はここが唯一の表示口なので、ここで無害化する（#1987）。
+            display_safe(&dir.name).into_owned()
+        };
+        keyed.push((dir.name.clone(), FlyoutEntry { label, target }));
+    }
+    // 載せ替えた項目は、新しい名前を鍵に列挙ジョブと同じ比較（`jobs.rs` の
+    // `a.name.cmp(&b.name)`）の位置へ差し込む。
+    for (name, entry) in relabeled {
+        let at = keyed
+            .iter()
+            .position(|(key, _)| *key > name)
+            .unwrap_or(keyed.len());
+        keyed.insert(at, (name, entry));
+    }
+    let entries: Vec<FlyoutEntry> = keyed
+        .into_iter()
         .take(limit)
-        .map(|dir| {
-            let raw = dir.path.to_string_lossy();
-            let target = parent
-                .id_based_child(&raw, &dir.name)
-                .unwrap_or_else(|| VirtualPath::from_string(&raw));
-            // 表示名は列挙が付けた名前を第一にする（ドライブの "C:\" や pinned の別名など、
-            // パスからは復元できない名前がある）。空のときだけセグメント規則へ落とす。
-            let known = match &target {
-                VirtualPath::Physical(path)
-                    if target.file_name().as_deref() == Some(dir.name.as_str()) =>
-                {
-                    known_folder_name(path).filter(|n| !n.trim().is_empty())
-                }
-                _ => None,
-            };
-            let label = if let Some(name) = known {
-                display_safe(&name).into_owned()
-            } else if dir.name.trim().is_empty() {
-                segment_label(&target)
-            } else {
-                // 列挙が付けた名前はここが唯一の表示口なので、ここで無害化する（#1987）。
-                display_safe(&dir.name).into_owned()
-            };
-            FlyoutEntry { label, target }
-        })
+        .map(|(_, entry)| entry)
         .collect();
     FlyoutChildren {
         // 落とした件数は「上限で並べなかった数」だけを数える（`.` / `..` は元から項目ではない）。
@@ -846,11 +867,55 @@ mod tests {
             known_folders("ダウンロード"),
         );
         let labels: Vec<&str> = children.entries.iter().map(|e| e.label.as_str()).collect();
-        assert_eq!(labels, ["ダウンロード", "work"]);
+        assert_eq!(labels, ["work", "ダウンロード"]);
         assert_eq!(
-            children.entries[0].target,
+            children.entries[1].target,
             VirtualPath::from_string(r"C:\Users\u\Downloads")
         );
+    }
+
+    /// 載せ替えた項目は見えている名前の位置へ並び直す（列挙ジョブは実名で並べているので、
+    /// そのままだと「ダウンロード」が D の位置に混ざる）。載せ替えていない項目どうしの順は
+    /// 列挙のまま——並べ直していない入力（`b`, `a`）も崩さない。上限は並べた後で切る。
+    #[test]
+    fn flyout_relabeled_child_moves_to_its_displayed_name_position() {
+        let parent = VirtualPath::from_string(r"C:\Users\u");
+        let dirs = [
+            dir("Desktop", r"C:\Users\u\Desktop"),
+            dir("Downloads", r"C:\Users\u\Downloads"),
+            dir("b", r"C:\Users\u\b"),
+            dir("a", r"C:\Users\u\a"),
+        ];
+        let children = flyout_children(
+            &parent,
+            &dirs,
+            FLYOUT_ITEM_LIMIT,
+            known_folders("ダウンロード"),
+        );
+        let labels: Vec<&str> = children.entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["Desktop", "b", "a", "ダウンロード"]);
+
+        let capped = flyout_children(&parent, &dirs, 2, known_folders("ダウンロード"));
+        let labels: Vec<&str> = capped.entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["Desktop", "b"]);
+        assert_eq!(capped.dropped, 2);
+    }
+
+    /// フライアウトに載せた既知フォルダー名も無害化し（#1987）、空の名前では載せ替えない（#1073）。
+    #[test]
+    fn flyout_known_folder_label_is_display_safe_and_never_empty() {
+        let parent = VirtualPath::from_string(r"C:\Users\u");
+        let dirs = [dir("Downloads", r"C:\Users\u\Downloads")];
+        let children = flyout_children(
+            &parent,
+            &dirs,
+            FLYOUT_ITEM_LIMIT,
+            known_folders("ダウン\u{202E}"),
+        );
+        assert_eq!(children.entries[0].label, "ダウン<U+202E>");
+
+        let children = flyout_children(&parent, &dirs, FLYOUT_ITEM_LIMIT, known_folders("  "));
+        assert_eq!(children.entries[0].label, "Downloads");
     }
 
     /// 列挙が実フォルダー名と違う名前を付けた子（ピン留めの別名など）は、利用者が付けた名前を
