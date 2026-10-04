@@ -2917,10 +2917,30 @@ impl TreeController {
     /// **右クリックメニュー（「ピン留めを解除」の掲出）と削除（#1755）が共有する 1 か所**。
     /// 同型の規則を 2 か所に持つと、片方を直した時点でもう片方が取り残される（#1753）。
     pub fn is_pinned_section_node(state: &WindowState, node: NodeHandle) -> bool {
-        let pinned_root = VirtualPath::Physical(PathBuf::from(
+        Self::is_direct_child_of_section(
+            state,
+            node,
             crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH,
-        ));
-        let Some(h_pinned) = Self::find_tree_item_by_virtual_path(state, &pinned_root) else {
+        )
+    }
+
+    /// そのノードが「同期フォルダー」セクション（`sync://`, #1508）**直下の行**か。
+    ///
+    /// 同期ルートの実体は同期クライアントのルートで、消すとクラウド側も全削除される。ピン節の
+    /// 「Delete＝ピン解除」に慣れた利用者が押す想定なので、ツリーのこの行からの削除は拒否する
+    /// （削除の入口が共有する述語）。実階層に現れる同じフォルダーは対象外で、構造で判定する。
+    pub fn is_synced_section_node(state: &WindowState, node: NodeHandle) -> bool {
+        Self::is_direct_child_of_section(
+            state,
+            node,
+            crate::infrastructure::synced_folders_filesystem::SYNCED_ROOT_PATH,
+        )
+    }
+
+    /// `node` が `root_path` のセクション見出しの直下の子か（構造判定）。
+    fn is_direct_child_of_section(state: &WindowState, node: NodeHandle, root_path: &str) -> bool {
+        let section = VirtualPath::Physical(PathBuf::from(root_path));
+        let Some(h_section) = Self::find_tree_item_by_virtual_path(state, &section) else {
             return false;
         };
         state
@@ -2928,7 +2948,7 @@ impl TreeController {
             .tree_view_state
             .view
             .as_ref()
-            .is_some_and(|tv| tv.node_children(h_pinned).contains(&node))
+            .is_some_and(|tv| tv.node_children(h_section).contains(&node))
     }
 
     /// 「ピン留め」セクション（`pinned://`, #657）から `pin_path`（正規 URL）一致のピンノードを
@@ -7705,6 +7725,79 @@ mod tests {
         assert_eq!(
             TreeController::pick_preferring_outside(&[], &excluded),
             None
+        );
+    }
+
+    /// 「同期フォルダー」節・「ピン留め」節・実階層の 3 者に同じフォルダー（`C:\dir\sub`）が
+    /// 現れるツリーを作る（#1508）。返り値: `(state, 同期節見出し, 同期節の子, ピン節の子, 実階層ノード)`。
+    ///
+    /// 子の取り付け順は同期節 → ピン節 → 実階層。ハンドルは取り付け順に増えるので、同期節の子が
+    /// **最小ハンドル**になる——重複解決が節を除外しない実装へ退行すると、同期節の子が勝って
+    /// テストが落ちる。
+    fn synced_pinned_and_real_tree() -> (WindowState, NodeHandle, NodeHandle, NodeHandle, NodeHandle)
+    {
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        use crate::infrastructure::synced_folders_filesystem::SYNCED_ROOT_PATH;
+
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![
+                section_root(SYNCED_ROOT_PATH),
+                section_root(PINNED_ROOT_PATH),
+                (
+                    VirtualPath::Physical(PathBuf::from("C:\\dir")),
+                    dir_item("C:\\dir"),
+                ),
+            ],
+        );
+        let synced = expand_and_load(&mut state, roots[0], vec![dir_item("C:\\dir\\sub")]);
+        let pinned = expand_and_load(&mut state, roots[1], vec![dir_item("C:\\dir\\sub")]);
+        let real = expand_and_load(&mut state, roots[2], vec![dir_item("C:\\dir\\sub")]);
+        (state, roots[0], synced[0], pinned[0], real[0])
+    }
+
+    /// 同期フォルダー節の子の判定は**構造**（`sync://` 直下か）で行う（#1508）。実階層の同じ
+    /// フォルダー・ピン節の子・見出し自身は偽。
+    #[test]
+    fn is_synced_section_node_distinguishes_section_child_from_real_folder() {
+        let (state, section, synced, pinned, real) = synced_pinned_and_real_tree();
+
+        // (ノード, 同期節の子か, 説明)
+        let cases: &[(NodeHandle, bool, &str)] = &[
+            (synced, true, "同期フォルダー節の直下は対象"),
+            (real, false, "実階層の同じフォルダーは対象外"),
+            (pinned, false, "ピン留め節の子は対象外"),
+            (section, false, "節の見出し自身は対象外"),
+        ];
+        for (node, expected, why) in cases {
+            assert_eq!(
+                TreeController::is_synced_section_node(&state, *node),
+                *expected,
+                "{why}"
+            );
+        }
+    }
+
+    /// 同じ vpath が同期節の子・ピン節の子・実階層に並ぶとき、選択が無ければ実階層が選ばれる
+    /// （#1508）。節の子へ飛ぶと、選択同期が同期節の行へ移ってしまう。
+    #[test]
+    fn find_tree_item_prefers_real_hierarchy_over_synced_and_pinned_children() {
+        let (state, _section, _synced, _pinned, real) = synced_pinned_and_real_tree();
+        assert!(
+            state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .and_then(|tv| tv.selected_node())
+                .is_none(),
+            "前提: 選択なし"
+        );
+        let vpath = VirtualPath::Physical(PathBuf::from("C:\\dir\\sub"));
+        assert_eq!(
+            TreeController::find_tree_item_by_virtual_path(&state, &vpath),
+            Some(real)
         );
     }
 }

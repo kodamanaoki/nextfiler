@@ -159,7 +159,7 @@ use std::path::{Path, PathBuf};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{DeleteOutcome, TrashedItem, WritableFileSystem};
 use crate::infrastructure::local_filesystem::{LocalFileSystem, shell_action};
-use crate::infrastructure::synced_folders_filesystem::current_user_sid;
+use crate::infrastructure::user_sid::current_user_sid;
 use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,

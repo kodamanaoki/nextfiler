@@ -16,22 +16,21 @@
 //!
 //! ## UI スレッドを止めない
 //!
-//! UNC の同期ルートは存在確認をせず除外する（`Path::exists()` は SMB で数十秒ブロックしうる）。
+//! ネットワーク越し（UNC・マップされたネットワークドライブ）の同期ルートは存在確認をせず除外する
+//! （`Path::exists()` は SMB で数十秒ブロックしうる）。判定は `is_network_path`（I/O なし）。
 //! ローカルパスの存在確認も `SEM_FAILCRITICALERRORS` で包み、未準備ドライブのダイアログを出さない。
 //!
 //! 読み取り専用（`as_writable` / `as_compressible` は `None`）。
 
 use crate::domain::file_system::{FileItem, FileType};
 use crate::infrastructure::drives_root_filesystem::with_fail_critical_errors;
+use crate::infrastructure::network_path::is_network_path;
 use crate::infrastructure::registry::{RegKey, enum_subkeys};
+use crate::infrastructure::user_sid::current_user_sid;
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
-use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::SHLoadIndirectString;
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
 
 /// `sync://` 疑似パス本体。
 pub const SYNCED_ROOT_PATH: &str = "sync://";
@@ -49,75 +48,34 @@ pub struct SyncedFolder {
     pub path: PathBuf,
 }
 
-/// このプロセスのユーザー SID（`S-1-5-21-…` 形式）。引けなければ `None`。
+/// 値名（SID）で `UserSyncRoots` の値を引く読み取り口。無ければ `None`。
+type UserRootReader = Box<dyn Fn(&str) -> Option<String>>;
+
+/// SyncRootManager の登録 1 件ぶん（レジストリの読み取り口と生の表示名リソース）。
+pub(crate) struct SyncRootEntry {
+    /// `UserSyncRoots` の値を値名（SID）で引く。
+    pub read_user_root: UserRootReader,
+    /// `DisplayNameResource` の生の値。
+    pub display_name_resource: Option<String>,
+}
+
+/// 登録の列から、`sid` 自身の同期ルートだけを選んで [`SyncedFolder`] にする（純関数）。
 ///
-/// プロセスの間ずっと変わらないので 1 回だけ引く。ごみ箱の自分のぶんの特定
-/// （`$Recycle.Bin\<SID>`）、ACE を自分に向けて組むテスト（`create_links_tests`。#2359）、
-/// 同期フォルダー登録の自分のぶんの選別（`UserSyncRoots` の値名が SID。#1508）が使う。
-pub fn current_user_sid() -> Option<&'static str> {
-    static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    SID.get_or_init(query_user_sid).as_deref()
-}
-
-/// プロセストークンからユーザー SID を引く。
-fn query_user_sid() -> Option<String> {
-    let mut token = HANDLE::default();
-    // SAFETY: `GetCurrentProcess` は疑似ハンドルを返すだけで失敗しない。`token` は有効な
-    //         書き込み先で、成功したときだけ中身が入る。
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
-    // SAFETY: `token` は直上の `OpenProcessToken` が返した `TOKEN_QUERY` 付きの有効なハンドル。
-    let sid = unsafe { token_user_sid(token) };
-    // SAFETY: 同上。閉じるのはここだけ。
-    let _ = unsafe { CloseHandle(token) };
-    sid
-}
-
-/// `TokenUser` を読み、SID を文字列にする。
-///
-/// # Safety
-/// `token` は `TOKEN_QUERY` を持つ有効なトークンハンドルであること。
-unsafe fn token_user_sid(token: HANDLE) -> Option<String> {
-    // SAFETY: 呼び出し側の契約により `token` は有効。1 回目は長さを聞くだけ（バッファ不足で
-    //         `Err` が返るので握る）、2 回目はその長さぶん確保した領域へ書かせる。`raw` は
-    //         成功したときだけ確保され、その場で `LocalFree` する。
-    unsafe {
-        let mut len = 0u32;
-        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
-        // `TOKEN_USER` はポインターを含むので `Vec<u8>` では整列が足りない。`u64` で確保して
-        // 整列を型に持たせる（`len` が 0 でも 1 要素は取り、空スライスを参照しない）。
-        let mut buf = vec![0u64; (len as usize).div_ceil(std::mem::size_of::<u64>()).max(1)];
-        GetTokenInformation(
-            token,
-            TokenUser,
-            Some(buf.as_mut_ptr().cast()),
-            len,
-            &mut len,
-        )
-        .ok()?;
-        let user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let mut raw = PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut raw).ok()?;
-        let text = raw.to_string().ok();
-        let _ = LocalFree(Some(HLOCAL(raw.0 as *mut std::ffi::c_void)));
-        text
-    }
-}
-
-/// SyncRootManager に登録された、現ユーザーの同期ルートを返す（存在確認はしない）。
-fn sync_manager_roots() -> Vec<SyncedFolder> {
-    let Some(sid) = current_user_sid() else {
-        return Vec::new();
-    };
-    enum_subkeys(HKEY_LOCAL_MACHINE, SYNC_ROOT_MANAGER_KEY)
+/// - 自分の SID の値が無い登録（他ユーザー分だけ）は捨てる。
+/// - 表示名は `resolve(DisplayNameResource)`、`None`・空ならフォルダー名。どちらも無ければ捨てる。
+pub(crate) fn select_user_sync_roots(
+    sid: &str,
+    entries: Vec<SyncRootEntry>,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> Vec<SyncedFolder> {
+    entries
         .into_iter()
-        .filter_map(|id| {
-            let base = format!(r"{SYNC_ROOT_MANAGER_KEY}\{id}");
-            // 値名が SID のものだけが自分の登録。無ければ他ユーザーのものなので捨てる。
-            let roots = RegKey::open(HKEY_LOCAL_MACHINE, &format!(r"{base}\UserSyncRoots"))?;
-            let path = PathBuf::from(roots.read_string(sid)?);
-            let display = RegKey::open(HKEY_LOCAL_MACHINE, &base)
-                .and_then(|k| k.read_string("DisplayNameResource"))
-                .and_then(|raw| resolve_display_name(&raw));
+        .filter_map(|entry| {
+            let path = PathBuf::from((entry.read_user_root)(sid)?);
+            let display = entry
+                .display_name_resource
+                .and_then(|raw| resolve(&raw))
+                .filter(|n| !n.is_empty());
             let name = display.or_else(|| {
                 path.file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -126,6 +84,28 @@ fn sync_manager_roots() -> Vec<SyncedFolder> {
             Some(SyncedFolder { name, path })
         })
         .collect()
+}
+
+/// SyncRootManager に登録された、現ユーザーの同期ルートを返す（存在確認はしない）。
+fn sync_manager_roots() -> Vec<SyncedFolder> {
+    let Some(sid) = current_user_sid() else {
+        return Vec::new();
+    };
+    let entries = enum_subkeys(HKEY_LOCAL_MACHINE, SYNC_ROOT_MANAGER_KEY)
+        .into_iter()
+        .filter_map(|id| {
+            let base = format!(r"{SYNC_ROOT_MANAGER_KEY}\{id}");
+            // `UserSyncRoots` が無い登録は同期ルートを持たない。
+            let roots = RegKey::open(HKEY_LOCAL_MACHINE, &format!(r"{base}\UserSyncRoots"))?;
+            let display_name_resource = RegKey::open(HKEY_LOCAL_MACHINE, &base)
+                .and_then(|k| k.read_string("DisplayNameResource"));
+            Some(SyncRootEntry {
+                read_user_root: Box::new(move |name| roots.read_string(name)),
+                display_name_resource,
+            })
+        })
+        .collect();
+    select_user_sync_roots(sid, entries, resolve_display_name)
 }
 
 /// `DisplayNameResource` を表示名へ解決する。`@dll,-id` 形式は `SHLoadIndirectString` で引き、
@@ -200,13 +180,15 @@ pub(crate) fn merge_synced_folders(
     out
 }
 
-/// ローカル絶対パスで実在するディレクトリか。UNC は確認せず偽（SMB で UI スレッドが止まる）。
+/// 存在確認へ進んでよい形か（純関数）。相対パスとネットワーク越しは偽。
+fn is_eligible_local_path(p: &Path, is_network: impl Fn(&Path) -> bool) -> bool {
+    p.is_absolute() && !is_network(p)
+}
+
+/// ローカル絶対パスで実在するディレクトリか。ネットワーク越し（UNC・ネットワークドライブ）は
+/// 確認せず偽（SMB で UI スレッドが止まる）。
 fn is_local_existing_dir(p: &Path) -> bool {
-    let s = p.to_string_lossy();
-    if s.starts_with(r"\\") || !p.is_absolute() {
-        return false;
-    }
-    with_fail_critical_errors(|| p.is_dir())
+    is_eligible_local_path(p, is_network_path) && with_fail_critical_errors(|| p.is_dir())
 }
 
 /// 検出した同期フォルダーを表示名順で返す。無ければ空。実在するローカルディレクトリだけ。
@@ -295,9 +277,75 @@ mod tests {
         }
     }
 
+    const ME: &str = "S-1-5-21-1-2-3-1001";
+    const OTHER: &str = "S-1-5-21-1-2-3-1002";
+
+    /// `UserSyncRoots` が `(値名=SID, パス)` を 1 つだけ持つ登録。
+    fn entry(user_root: (&'static str, &'static str), display: Option<&str>) -> SyncRootEntry {
+        SyncRootEntry {
+            read_user_root: Box::new(move |name| {
+                (user_root.0 == name).then(|| user_root.1.to_string())
+            }),
+            display_name_resource: display.map(str::to_string),
+        }
+    }
+
+    fn identity(raw: &str) -> Option<String> {
+        Some(raw.to_string())
+    }
+
     #[test]
-    fn current_user_sid_is_well_formed() {
-        let sid = current_user_sid().expect("SID が引ける");
-        assert!(sid.starts_with("S-1-5-"), "SID の形でない: {sid}");
+    fn select_drops_other_users_roots() {
+        let got = select_user_sync_roots(
+            ME,
+            vec![
+                entry((OTHER, r"C:\Users\b\OneDrive"), Some("Theirs")),
+                entry((ME, r"C:\Users\a\OneDrive"), Some("Mine")),
+            ],
+            identity,
+        );
+        assert_eq!(got, vec![folder("Mine", r"C:\Users\a\OneDrive")]);
+    }
+
+    #[test]
+    fn select_falls_back_to_folder_name() {
+        let root = r"C:\Users\a\iCloudDrive";
+        // resolve の結果（`None` は解決失敗、`Some("")` は空）と DisplayNameResource の組。
+        let cases = [
+            (None, Some("")),
+            (Some(""), Some("")),
+            (Some("@x.dll,-1"), None),
+            (Some("@x.dll,-1"), Some("")),
+        ];
+        for (display, resolved) in cases {
+            let resolve = |_: &str| resolved.map(str::to_string);
+            let got = select_user_sync_roots(ME, vec![entry((ME, root), display)], resolve);
+            assert_eq!(
+                got,
+                vec![folder("iCloudDrive", root)],
+                "display: {display:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn select_drops_entry_without_any_name() {
+        let got = select_user_sync_roots(ME, vec![entry((ME, r"C:\"), None)], identity);
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn eligible_path_rejects_relative_and_network() {
+        let never = |_: &Path| false;
+        assert!(is_eligible_local_path(
+            Path::new(r"C:\Users\a\OneDrive"),
+            never
+        ));
+        assert!(!is_eligible_local_path(Path::new(r"OneDrive\x"), never));
+        assert!(!is_eligible_local_path(
+            Path::new(r"\\srv\share\x"),
+            is_network_path
+        ));
+        assert!(!is_eligible_local_path(Path::new(r"Z:\Sync"), |_| true));
     }
 }

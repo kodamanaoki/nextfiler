@@ -75,10 +75,12 @@ impl FileOperationController {
             return;
         }
 
-        // ごみ箱の一覧・ピンのレコードは条件付き削除の対象にならない（`handle_delete_selection`
-        // と同じ判定だが、文言は条件付き削除専用——「削除できません」ではなく「使えません」で、
-        // 通常削除へ倒れないことを伝える）。
-        if Self::is_recycle_bin_list_selection(state) || Self::pin_record_selection(state).is_some()
+        // ごみ箱の一覧・ピンのレコード・ツリーの同期フォルダー節の行は条件付き削除の対象に
+        // ならない（`handle_delete_selection` と同じ判定だが、文言は条件付き削除専用——
+        // 「削除できません」ではなく「使えません」で、通常削除へ倒れないことを伝える）。
+        if Self::is_recycle_bin_list_selection(state)
+            || Self::pin_record_selection(state).is_some()
+            || Self::synced_root_tree_selection(state)
         {
             crate::presentation::error_notification::ErrorPresenter::post_message(
                 window,

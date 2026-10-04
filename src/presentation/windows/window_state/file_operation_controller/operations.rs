@@ -2227,6 +2227,18 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
+        // ツリーの「同期フォルダー」節直下は同期クライアントのルートそのもの。消すとクラウド側も
+        // 全削除になる（#1508）。ピン節の「Delete＝ピン解除」に慣れた利用者が押す想定で、
+        // 実階層側の同じフォルダーは従来どおり（構造判定なので区別できる）。
+        if Self::synced_root_tree_selection(state) {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-synced-root-not-deletable"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
         // 選択が空なら黙って戻る。**ルート判定より前**に置くこと——空の選択に対して
         // 「ルートは削除できません」を出さないため（`handle_transfer_paths` と同じ順）。
         if Self::selection_operation_items(state).is_empty() {
@@ -2293,6 +2305,19 @@ impl FileOperationController {
         };
         Self::unpin_paths(state, &paths);
         true
+    }
+
+    /// ツリーにフォーカスがあり、選択ノードが「同期フォルダー」節直下の行か（#1508）。
+    /// 削除と条件付き削除の入口が共有する述語（`is_pinned_section_node` と同じ構造判定）。
+    pub(super) fn synced_root_tree_selection(state: &WindowState) -> bool {
+        state.ui.layout_state.last_focused_pane == FocusedPane::TreeView
+            && state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .and_then(|tv| tv.selected_node())
+                .is_some_and(|node| TreeController::is_synced_section_node(state, node))
     }
 
     /// 選択が「ピンというレコード」なら、その正規 URL 群を返す（#1755）。
