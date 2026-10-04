@@ -1033,13 +1033,14 @@ struct ViewState {
     tip_palette: TipPalette,
     /// 最後に親へ通知したコマンド対象の要約（#677）。[`command_target_summary`] の戻り値。
     last_command_target: CommandTargetSummary,
-    /// ステータスバー向け選択サマリのキャッシュ `(集計時の選択 epoch, 結果)`（#680）。
+    /// ステータスバー向け選択サマリのキャッシュ `(集計時のチェック集合の版数, 結果)`（#680 / #2424）。
     ///
-    /// `ILVN_COMMAND_TARGET_CHANGED` はフォーカスが動くだけでも発火するため、選択集合が
-    /// 変わっていない通知で選択件数ぶんの再集計をやり直さないよう、
-    /// [`SelectionManager::epoch`](crate::presentation::itemviews::selection_manager::SelectionManager::epoch)
-    /// をキーに保持する。一覧の差し替え・差分適用・フィルター・並べ替えも選択集合への書き込みを
-    /// 伴うため epoch が進み、内容が変わったときは自然に無効化される。
+    /// `ILVN_COMMAND_TARGET_CHANGED` はフォーカスが動くだけでも発火するため、マークが
+    /// 変わっていない通知でマーク件数ぶんの再集計をやり直さないよう、
+    /// [`SelectionManager::check_epoch`](crate::presentation::itemviews::selection_manager::SelectionManager::check_epoch)
+    /// をキーに保持する。一覧の差し替え・差分適用・フィルター・並べ替えもチェック集合への書き込みを
+    /// 伴うため版数が進み、内容が変わったときは自然に無効化される。マークが無いとき（カーソル行
+    /// 1 件へのフォールバック）は使わない（[`ItemListView::selection_summary`] 参照）。
     selection_summary_cache: Option<(u64, crate::presentation::utils::SelectionSummary)>,
     /// 列幅上書き・列リサイズの進行状態（#834）。
     columns: ColumnState,
@@ -1177,6 +1178,11 @@ struct CommandTargetSummary {
     /// でも要約を変えて `ILVN_COMMAND_TARGET_CHANGED` を発火させ、プレビューの複数選択ダイジェスト
     /// ↔ 単一プレビューの追随を漏らさないためのカウント。`BTreeSet::len` で O(1)。
     selected_count: usize,
+    /// チェック集合の版数（#2424）。ステータスバーの「N 個選択」はマーク件数を数えるので、
+    /// `has_checked` が真のまま・フォーカスも動かずにマークだけが増減するケース（マーク反転・
+    /// パターンでマーク・全マークトグルの 2 回目など）でも要約を変えて通知を飛ばし、表示を
+    /// 追随させる。真偽値の `has_checked` や件数では足りない（反転で件数が偶然一致する）。
+    check_epoch: u64,
 }
 
 /// 現在の選択状態からコマンド対象の要約を導出する。
@@ -1187,6 +1193,7 @@ fn command_target_summary(state: &ViewState) -> CommandTargetSummary {
         has_items: state.selection.count() > 0,
         focus: state.selection.current(),
         selected_count: state.selection.selected_count(),
+        check_epoch: state.selection.check_epoch(),
     }
 }
 

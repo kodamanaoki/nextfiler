@@ -238,8 +238,8 @@ pub fn supports_apply_view_props(vpath: &VirtualPath) -> bool {
     !is_non_folder_listing(vpath)
 }
 
-/// ハイライト選択（`is_selected`）の要約（#680）。`..` を除く選択件数、ファイルのみのサイズ
-/// 合計、ファイルを 1 つ以上含むか。フォルダーはサイズに含めない（Explorer 準拠・再帰計算
+/// 操作対象（マーク、無ければカーソル行。#2424）の要約（#680）。`..` を除く件数、ファイルのみの
+/// サイズ合計、ファイルを 1 つ以上含むか。フォルダーはサイズに含めない（Explorer 準拠・再帰計算
 /// しない）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SelectionSummary {

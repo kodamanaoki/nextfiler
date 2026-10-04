@@ -280,7 +280,8 @@ pub struct SelectionManager {
     /// で行う（引けなければ起点なし扱い）。[`Self::reset`] で消す。[`Self::set_count`] /
     /// [`Self::remap`] では触らない（安定 ID なので並びが変わっても失効させる理由がない）。
     mark_anchor: Option<usize>,
-    /// チェック集合の版数（#2294 スクロールマーカーのキャッシュキー）。
+    /// チェック集合の版数（#2294 スクロールマーカーのキャッシュキー。#2424 でステータスバーの
+    /// 選択サマリのキャッシュキーと、コマンド対象の要約の差分検知にも使う）。
     ///
     /// [`Self::checked_mut`] と [`Self::write_checked_for_range`]（チェック集合を書き込む唯一
     /// 2 経路）が触れるたびに進める。[`Self::epoch`] と同じく、実際に変わったかは見ずに常に
@@ -679,6 +680,15 @@ impl SelectionManager {
     /// チェックされているインデックス（昇順）。
     pub fn checked_indices(&self) -> Vec<usize> {
         self.checked.iter().copied().collect()
+    }
+
+    /// チェックされているインデックスを昇順で走査する（`Vec` を確保しない, #2424）。
+    ///
+    /// ステータスバーの選択サマリ（操作対象＝チェック集合の集計）が使う。10 万件をマークした
+    /// 状態では [`Self::checked_indices`] の `Vec` 確保だけで無視できない（[`Self::selected_iter`]
+    /// と同じ理由）。
+    pub fn checked_iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.checked.iter().copied()
     }
 
     /// チェックが 1 つでもあるか。
@@ -1245,6 +1255,17 @@ mod tests {
         m.set_focus(2);
         m.clear_selection();
         assert_eq!(m.check_epoch(), before);
+    }
+
+    #[test]
+    fn checked_iter_matches_checked_indices() {
+        let mut m = manager(10);
+        assert_eq!(m.checked_iter().count(), 0);
+        m.set_checked(7, true);
+        m.set_checked(2, true);
+        m.toggle_check(5);
+        assert_eq!(m.checked_iter().collect::<Vec<_>>(), m.checked_indices());
+        assert_eq!(m.checked_iter().collect::<Vec<_>>(), vec![2, 5, 7]);
     }
 
     // ─── 表示が変わった項目の記録（#1695） ─────────────────────────────
