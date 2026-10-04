@@ -124,13 +124,20 @@ pub fn free_drive_letters() -> Vec<char> {
 ///
 /// 埋まっていれば何も触らず [`MountError::LetterInUse`]。`\\?\` / `\\?\UNC\` 付きの
 /// `target` は通常表記へ戻してから渡す。
+///
+/// `target` が別の `subst` ドライブ上なら、**連鎖を実体まで解いてから**張る
+/// （[`resolve_subst_chain`]）。DOS デバイスは名前空間のリンクで、`M:` → `E:\sub` と張ると
+/// `M:` は `E:` に依存したまま残り、`E:` を外した瞬間に `M:` も行き先を失う（PR#2457 レビュー
+/// P2）。実体へ張っておけば、どの文字をどの順で外しても他の文字は影響を受けない。
 pub fn mount(letter: char, target: &Path) -> Result<(), MountError> {
     let letter = normalize_letter(letter).ok_or(MountError::InvalidLetter(letter))?;
     if !is_letter_free(letter) {
         return Err(MountError::LetterInUse(letter));
     }
     let units: Vec<u16> = target.as_os_str().encode_wide().collect();
-    let mut wide = strip_verbatim_prefix(&units);
+    let plain = PathBuf::from(OsString::from_wide(&strip_verbatim_prefix(&units)));
+    let resolved = resolve_subst_chain(&plain);
+    let mut wide: Vec<u16> = resolved.as_os_str().encode_wide().collect();
     wide.push(0);
     let device = device_name(letter);
     // SAFETY: どちらも NUL 終端。
@@ -142,6 +149,38 @@ pub fn mount(letter: char, target: &Path) -> Result<(), MountError> {
         )
     }
     .map_err(MountError::Os)
+}
+
+/// `subst` の連鎖を辿る上限（`resource_key` と同じ値。循環を追いかけない）。
+const MAX_SUBST_HOPS: usize = 4;
+
+/// `path` が `subst` ドライブ上なら、実体のパスへ読み替える（連鎖は実体まで辿る）。
+/// subst でないドライブ・UNC・上限を超えた連鎖は、その時点のパスのまま返す。
+pub fn resolve_subst_chain(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_SUBST_HOPS {
+        match subst_target_of_path(&current) {
+            Some(real) => current = real,
+            None => break,
+        }
+    }
+    current
+}
+
+/// `X:\a\b` の `X:` が subst なら `<実体>\a\b`。ドライブ文字で始まらない・subst でなければ `None`。
+fn subst_target_of_path(path: &Path) -> Option<PathBuf> {
+    let text = path.to_str()?;
+    let mut chars = text.chars();
+    let letter = chars.next().filter(char::is_ascii_alphabetic)?;
+    if chars.next() != Some(':') {
+        return None;
+    }
+    let mut joined = subst_target(letter)?;
+    let rest = text[2..].trim_start_matches(['\\', '/']);
+    if !rest.is_empty() {
+        joined.push(rest);
+    }
+    Some(joined)
 }
 
 /// `letter:` の `subst` 割り当てを外す。subst でなければ（実ボリューム・ネットワークドライブ等）
@@ -173,15 +212,19 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// 空き文字の取り合い（判定→mount の間）を並列テスト同士で起こさない。
+    /// 文字を張るテストを**テスト全体で**直列にする。張る瞬間だけ守っても、あるテストが外した
+    /// 文字を別のテストがすぐ張り直すと、前者の「外した後は未定義」の表明が崩れる。
     static LETTER_LOCK: Mutex<()> = Mutex::new(());
 
-    /// 空き文字を取って mount し、Drop で必ず外す。
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        LETTER_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 空き文字を取って mount し、Drop で必ず外す。呼ぶ側は [`serial`] を握っていること。
     struct Mounted(char);
 
     impl Mounted {
         fn new(target: &Path) -> Option<Self> {
-            let _g = LETTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             for letter in free_drive_letters().into_iter().rev() {
                 if mount(letter, target).is_ok() {
                     return Some(Self(letter));
@@ -235,6 +278,7 @@ mod tests {
 
     #[test]
     fn mount_then_unmount_roundtrip() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let Some(m) = Mounted::new(dir.path()) else {
             eprintln!("空きドライブレターが無いため測れない");
@@ -255,6 +299,7 @@ mod tests {
 
     #[test]
     fn mount_refuses_taken_letter() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let Some(m) = Mounted::new(dir.path()) else {
             eprintln!("空きドライブレターが無いため測れない");
@@ -283,8 +328,39 @@ mod tests {
         assert!(subst_target(letter).is_none());
     }
 
+    /// subst 上のフォルダーを張ると、連鎖を実体まで解いて張る（PR#2457 レビュー P2）。
+    /// `E:` → 実体、`M:` → `E:\sub` の形で `E:` を外しても `M:` が生き残ること。
+    /// 解かずに張ると `M:` は `E:` に依存し、`E:` を外した瞬間に `M:\` が開けなくなる。
+    #[test]
+    fn mount_resolves_a_subst_chain_to_the_real_folder() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub").join("f.txt"), b"x").unwrap();
+        let Some(outer) = Mounted::new(dir.path()) else {
+            eprintln!("空きドライブレターが無いため測れない");
+            return;
+        };
+        let Some(inner) = Mounted::new(Path::new(&format!(r"{}:\sub", outer.0))) else {
+            eprintln!("空きドライブレターが無いため測れない");
+            return;
+        };
+        let target = subst_target(inner.0).expect("subst として読める");
+        assert_eq!(
+            target.as_os_str().to_ascii_lowercase(),
+            dir.path().join("sub").as_os_str().to_ascii_lowercase(),
+            "外側の文字ではなく実体へ張る"
+        );
+        unmount(outer.0).unwrap();
+        assert!(
+            Path::new(&format!(r"{}:\f.txt", inner.0)).exists(),
+            "外側を外しても内側は開ける"
+        );
+    }
+
     #[test]
     fn mount_long_target() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let mut long = PathBuf::from(format!(r"\\?\{}", dir.path().display()));
         for _ in 0..6 {
