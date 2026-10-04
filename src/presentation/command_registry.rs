@@ -2341,6 +2341,35 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_target,
         checked: None,
     },
+    // 登録フォルダーの階層メニュー（カスケード宛先メニュー, #1359）。既定キーは付けない
+    // （修飾 + 英字は恒久予約）。パレット・`[keybindings]` の名前指定・登録フォルダー
+    // ダイアログの［階層から選ぶ…］から届く。
+    Command {
+        id: menu::IDM_TRANSFER_CASCADE_COPY,
+        name: "copy-to-folder-menu",
+        name_key: "cmd-transfer-cascade-copy",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_TRANSFER_CASCADE_MOVE,
+        name: "move-to-folder-menu",
+        name_key: "cmd-transfer-cascade-move",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
     // ===== キーボード専用（ショートカット一覧の表示名, #906）=====
     //
     // 束縛テーブル（[`keyboard::binding`](crate::presentation::keyboard::binding)）には載って

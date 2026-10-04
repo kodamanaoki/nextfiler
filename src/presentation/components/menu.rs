@@ -405,6 +405,12 @@ define_menu_ids! {
     IDM_TRANSFER_REGISTERED_COPY;
     /// `Shift+M`: 選択項目を登録フォルダーへ移動転送。
     IDM_TRANSFER_REGISTERED_MOVE;
+    /// 選択項目を登録フォルダーの階層メニュー（カスケード宛先メニュー, #1359）で選んだ
+    /// フォルダーへコピー転送。既定キーなし（パレット・`[keybindings]` の名前指定・
+    /// 登録フォルダーダイアログの［階層から選ぶ…］から）。
+    IDM_TRANSFER_CASCADE_COPY;
+    /// [`IDM_TRANSFER_CASCADE_COPY`] の移動版（#1359）。
+    IDM_TRANSFER_CASCADE_MOVE;
 
     // -- ツリーフォーカス版（同キーだが list と別動作）--
     /// ツリー `I`: ツリー選択パスのシェルのプロパティシート（コマンド名 `folder-information`）。
@@ -1161,6 +1167,29 @@ pub fn tab_set_cmd_index(id: usize) -> Option<usize> {
 /// 帯に載せられるタブセットの最大件数（#1396）。
 pub const TAB_SET_CMD_CAPACITY: usize = TAB_SET_CMD_LAST - TAB_SET_CMD_BASE + 1;
 
+/// カスケード宛先メニュー（#1359）の宛先フォルダー選択帯の先頭。
+///
+/// 項目は**開いた階層の分だけ後から増える**（子フォルダーは開いたときに列挙する）ので、
+/// 並び順の index では振れない。メニューを出している間だけ生きる対応表
+/// （`cascade_dest_menu::CascadeInbox`）が、項目を作るたびにここから順に払い出して宛先パスと
+/// 組にする。[`MARK_PRESET_CMD_FIRST`] と同じ扱いで、この帯の id は `WM_COMMAND` へ流さず
+/// ポップアップを閉じた直後にその場で解決する。
+pub const CASCADE_DEST_CMD_FIRST: usize = 0x7500;
+/// カスケード宛先メニューの選択帯の末尾。シェル帯（`0x8000`）の手前まで全部使う——
+/// 1 階層あたり最大 100 件＋「このフォルダーへ」を、何階層もたどる用途なので広く取る。
+/// 使い切ったら以降の項目は選べない形で出す（他の帯へはみ出さない）。
+pub const CASCADE_DEST_CMD_LAST: usize = 0x7FFF;
+
+/// コマンド id がカスケード宛先メニューの帯に属するなら、その通し番号を返す（#1359）。
+pub fn cascade_dest_cmd_index(id: usize) -> Option<usize> {
+    (CASCADE_DEST_CMD_FIRST..=CASCADE_DEST_CMD_LAST)
+        .contains(&id)
+        .then(|| id - CASCADE_DEST_CMD_FIRST)
+}
+
+/// カスケード宛先メニューの帯に載せられる宛先の最大件数（#1359）。
+pub const CASCADE_DEST_CMD_CAPACITY: usize = CASCADE_DEST_CMD_LAST - CASCADE_DEST_CMD_FIRST + 1;
+
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
 pub enum MenuNode {
@@ -1638,6 +1667,11 @@ mod tests {
                 SAVED_FILTER_CMD_LAST,
             ),
             ("タブセット帯", TAB_SET_CMD_BASE, TAB_SET_CMD_LAST),
+            (
+                "カスケード宛先メニュー帯",
+                CASCADE_DEST_CMD_FIRST,
+                CASCADE_DEST_CMD_LAST,
+            ),
         ];
 
         for &(band, first, last) in &bands {

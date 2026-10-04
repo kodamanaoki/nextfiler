@@ -175,7 +175,10 @@ impl ProgressDialog for MockProgressDialog {
     }
 }
 
-type RegisteredFolderDialogResult = (Option<String>, bool);
+type RegisteredFolderDialogResult = (
+    Option<crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderPick>,
+    bool,
+);
 /// 圧縮ダイアログ（#866 / #1650 / #1454 / #1478）の戻り値 ＝ (入力されたアーカイブ名,
 /// コンボで選ばれた形式, パスワード欄の文字列, 圧縮レベル, 個別圧縮のチェック状態)。
 type CompressDialogResult = (String, ArchiveFormat, String, CompressionLevel, bool);
@@ -1088,7 +1091,7 @@ impl DialogService for MockDialogService {
         >,
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
         _action_label: Option<String>,
-    ) -> (Option<String>, bool) {
+    ) -> RegisteredFolderDialogResult {
         self.registered_folder_results
             .lock()
             .unwrap()

@@ -25,6 +25,8 @@ use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 const ID_LISTBOX: i32 = 101;
 const ID_BTN_GO: i32 = 102;
 const ID_BTN_CLOSE: i32 = 104;
+/// ［階層から選ぶ…］（#1359）。転送先として開いたときだけ作る。
+const ID_BTN_CASCADE: i32 = 105;
 
 // レイアウト定数（96 DPI 基準）
 const DIALOG_CLIENT_W: i32 = 440;
@@ -40,6 +42,8 @@ const BUTTON_AREA_TOP: i32 = LISTBOX_Y + LISTBOX_H + LISTBOX_SEPARATOR_GAP; // 2
 const BUTTON_AREA_TOP_MARGIN: i32 = MARGIN; // 区切り線とボタンの間のマージン
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_AREA_TOP_MARGIN; // 236
 const BTN_GO_X: i32 = LISTBOX_X; // 12
+const BTN_CASCADE_X: i32 = BTN_GO_X + BTN_W + 8; // 116
+const BTN_CASCADE_W: i32 = 136;
 // 閉じるボタン右端をリストボックス右端に揃える
 const BTN_CLOSE_X: i32 = LISTBOX_X + LISTBOX_W - BTN_W; // 332
 const DIALOG_CLIENT_H: i32 = BUTTON_Y + BTN_H + MARGIN; // 278
@@ -52,14 +56,26 @@ pub struct RegisteredFolderDialog {
     parent: HWND,
 }
 
+/// ダイアログで選ばれたもの。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegisteredFolderPick {
+    /// 一覧の登録フォルダー（`RegisteredFolder::path`）。
+    Path(String),
+    /// ［階層から選ぶ…］（#1359）。呼び出し側がカスケード宛先メニューを開く。転送先として
+    /// 開いたとき（`action_label` が `Some`）しか返らない。
+    Cascade,
+}
+
 struct DialogState {
-    result: Option<String>,
+    result: Option<RegisteredFolderPick>,
     changed: bool,
     manager: Arc<RegisteredFolderManager>,
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
     action_label: String,
+    /// ［階層から選ぶ…］を出すか（#1359。転送先として開いたときだけ）。
+    offer_cascade: bool,
 }
 
 impl DialogState {
@@ -69,6 +85,7 @@ impl DialogState {
         h_font: HFONT,
         dpi: u32,
         action_label: &str,
+        offer_cascade: bool,
     ) -> anyhow::Result<()> {
         // ListBox
         let listbox = ControlBuilder::new(window, dpi)
@@ -89,6 +106,16 @@ impl DialogState {
             .rect(BTN_GO_X, BUTTON_Y, BTN_W, BTN_H)
             .id(ID_BTN_GO)
             .build()?;
+        if offer_cascade {
+            ControlBuilder::new(window, dpi)
+                .class(w!("BUTTON"))
+                .text(&crate::fl!("dialog-registered-folders-btn-cascade"))
+                .group_member(GroupMember::Button)
+                .style(WS_CHILD | WS_VISIBLE)
+                .rect(BTN_CASCADE_X, BUTTON_Y, BTN_CASCADE_W, BTN_H)
+                .id(ID_BTN_CASCADE)
+                .build()?;
+        }
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("dialog-registered-folders-btn-close"))
@@ -100,7 +127,7 @@ impl DialogState {
 
         DialogHelper::apply_font_to_controls(
             window,
-            &[ID_LISTBOX, ID_BTN_GO, ID_BTN_CLOSE],
+            &[ID_LISTBOX, ID_BTN_GO, ID_BTN_CASCADE, ID_BTN_CLOSE],
             h_font,
         );
 
@@ -224,7 +251,7 @@ impl DialogHandler for DialogState {
                 let idx = vkey - 0x31;
                 let folders = self.manager.get();
                 if let Some(folder) = folders.get(idx) {
-                    self.result = Some(folder.path.clone());
+                    self.result = Some(RegisteredFolderPick::Path(folder.path.clone()));
                     DialogHelper::restore_parent_and_close(window);
                     return Some(LRESULT(0));
                 }
@@ -234,7 +261,7 @@ impl DialogHandler for DialogState {
             {
                 let folders = self.manager.get();
                 if let Some(folder) = folders.get(idx) {
-                    self.result = Some(folder.path.clone());
+                    self.result = Some(RegisteredFolderPick::Path(folder.path.clone()));
                     DialogHelper::restore_parent_and_close(window);
                     return Some(LRESULT(0));
                 }
@@ -251,6 +278,7 @@ impl DialogHandler for DialogState {
                 self.h_font,
                 self.dpi,
                 &self.action_label.clone(),
+                self.offer_cascade,
             )
         } {
             log::error!(
@@ -292,9 +320,13 @@ impl DialogHandler for DialogState {
                 if let Some(idx) = Self::get_selected_index(window) {
                     let folders = self.manager.get();
                     if let Some(folder) = folders.get(idx) {
-                        self.result = Some(folder.path.clone());
+                        self.result = Some(RegisteredFolderPick::Path(folder.path.clone()));
                     }
                 }
+                DialogHelper::restore_parent_and_close(window);
+            }
+            ID_BTN_CASCADE => {
+                self.result = Some(RegisteredFolderPick::Cascade);
                 DialogHelper::restore_parent_and_close(window);
             }
             // 2 = IDCANCEL (IsDialogMessageW が VK_ESCAPE を変換して送ってくる場合)
@@ -317,7 +349,7 @@ impl DialogHandler for DialogState {
         if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
             DialogHelper::apply_font_to_controls(
                 window,
-                &[ID_LISTBOX, ID_BTN_GO, ID_BTN_CLOSE],
+                &[ID_LISTBOX, ID_BTN_GO, ID_BTN_CASCADE, ID_BTN_CLOSE],
                 new_font,
             );
             if let Some(old) = self.owned_font.replace(new_font) {
@@ -354,6 +386,13 @@ impl DialogHandler for DialogState {
                 s(BTN_GO_X, dpi),
                 s(BUTTON_Y, dpi),
                 s(BTN_W, dpi),
+                s(BTN_H, dpi),
+            ),
+            (
+                ID_BTN_CASCADE,
+                s(BTN_CASCADE_X, dpi),
+                s(BUTTON_Y, dpi),
+                s(BTN_CASCADE_W, dpi),
                 s(BTN_H, dpi),
             ),
             (
@@ -394,13 +433,14 @@ impl RegisteredFolderDialog {
 
     /// ダイアログを表示する。
     /// action_label: 実行ボタンのラベル（None の場合はデフォルト「移動/Go」）
-    /// 戻り値: (選択されたパス or None, 変更があったか)
+    /// `action_label` が `Some`（転送先として開いたとき）だけ［階層から選ぶ…］（#1359）を出す。
+    /// 戻り値: (選ばれたもの or None, 変更があったか)
     pub fn show(
         &self,
         manager: Arc<RegisteredFolderManager>,
         h_font: HFONT,
         action_label: Option<String>,
-    ) -> (Option<String>, bool) {
+    ) -> (Option<RegisteredFolderPick>, bool) {
         let class_name = w!("NextFilerRegisteredFolderDialog");
 
         let dpi = unsafe {
@@ -408,6 +448,7 @@ impl RegisteredFolderDialog {
             if d == 0 { 96 } else { d }
         };
 
+        let offer_cascade = action_label.is_some();
         let label = action_label.unwrap_or_else(|| crate::fl!("dialog-registered-folders-btn-go"));
         let state = Rc::new(RefCell::new(DialogState {
             result: None,
@@ -417,6 +458,7 @@ impl RegisteredFolderDialog {
             owned_font: None,
             dpi,
             action_label: label,
+            offer_cascade,
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
@@ -489,6 +531,29 @@ mod tests {
         .expect("検証用ウィンドウを作れない")
     }
 
+    /// ナビゲーション用（`action_label` が `None`）には［階層から選ぶ…］を作らない（#1359）。
+    /// 作ると、移動先を選ぶだけの一覧から転送の導線が押せてしまう。
+    #[test]
+    fn the_cascade_button_exists_only_when_opened_as_a_transfer_destination() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\".to_string());
+        for offer in [false, true] {
+            let host = host();
+            unsafe {
+                DialogState::create_controls(host, &manager, HFONT::default(), 96, "移動", offer)
+                    .expect("コントロールを作れない");
+            }
+            assert_eq!(
+                unsafe { GetDlgItem(Some(host), ID_BTN_CASCADE) }.is_ok(),
+                offer,
+                "offer_cascade = {offer}"
+            );
+            unsafe {
+                let _ = DestroyWindow(host);
+            }
+        }
+    }
+
     /// リストボックスは `LBS_NOTIFY` で選んで使うもの（`delete_confirm_dialog` の `LBS_NOSEL` と
     /// 違って読むだけではない）。実行・閉じるを含めた 3 つが巡回に載っていること（#1682）。
     #[test]
@@ -497,15 +562,16 @@ mod tests {
         let manager = RegisteredFolderManager::new();
         manager.add("C:\\".to_string());
         unsafe {
-            DialogState::create_controls(host, &manager, HFONT::default(), 96, "移動")
+            DialogState::create_controls(host, &manager, HFONT::default(), 96, "移動", true)
                 .expect("コントロールを作れない");
         }
 
         let control = |id: i32| unsafe { GetDlgItem(Some(host), id) }.expect("コントロールが無い");
-        // 巡回は生成順（Z オーダー）に従う。
+        // 巡回は生成順（Z オーダー）に従う。［階層から選ぶ…］（#1359）も巡回に載る。
         let ring = [
             control(ID_LISTBOX),
             control(ID_BTN_GO),
+            control(ID_BTN_CASCADE),
             control(ID_BTN_CLOSE),
         ];
 

@@ -64,6 +64,9 @@ pub const MARK_CONSUMING_COMMANDS: &[(usize, MarkTarget)] = &[
     (menu::IDM_EDIT_MOVE_EXCLUDING, MarkTarget::FollowsFocus),
     (menu::IDM_TRANSFER_REGISTERED_COPY, MarkTarget::FollowsFocus),
     (menu::IDM_TRANSFER_REGISTERED_MOVE, MarkTarget::FollowsFocus),
+    // カスケード宛先メニュー（#1359）もポップアップを投函してから採る（#2271 と同じ）。
+    (menu::IDM_TRANSFER_CASCADE_COPY, MarkTarget::FollowsFocus),
+    (menu::IDM_TRANSFER_CASCADE_MOVE, MarkTarget::FollowsFocus),
     // 新しいフォルダーへ移す（#1412）は、そもそも一覧にフォーカスがあるときしか移動を提示
     // しない（`can_offer_move_into_new_dir`）ので、ツリーにフォーカスがあればマークを消費しない。
     (menu::IDM_DIR_NEW_WITH_SELECTION, MarkTarget::FollowsFocus),

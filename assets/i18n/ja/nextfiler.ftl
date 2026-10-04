@@ -402,6 +402,9 @@ toast-name-pattern-invalid-regex = 正規表現の誤り: {$reason}
 # 「開いたのに何も無い」「上限で切った」を黙らせないためにある。
 breadcrumb-flyout-empty = サブフォルダーはありません
 breadcrumb-flyout-truncated = 他 {$count} 件は表示していません
+cascade-dest-here = このフォルダーへ
+cascade-dest-loading = 読み込み中…
+cascade-dest-error = サブフォルダーを読み込めませんでした
 nav-history-truncated = 他 {$count} 件は表示していません
 search-result-name = 検索: {$term}
 flatten-result-name = サブフォルダーを含む: {$name}
@@ -519,6 +522,8 @@ cmd-file-unblock = ブロックの解除
 cmd-pin-folder = ピン留めの切替
 cmd-transfer-registered-copy = 登録フォルダーへコピー
 cmd-transfer-registered-move = 登録フォルダーへ移動
+cmd-transfer-cascade-copy = 登録フォルダーの階層から選んでコピー
+cmd-transfer-cascade-move = 登録フォルダーの階層から選んで移動
 cmd-view-refresh = 更新
 cmd-view-auto-update = 自動更新の一時停止
 cmd-view-tree = ツリー表示の切替
@@ -914,6 +919,7 @@ dialog-registered-folders-btn-delete = 削除
 dialog-registered-folders-btn-up = ↑
 dialog-registered-folders-btn-down = ↓
 dialog-registered-folders-btn-close = 閉じる
+dialog-registered-folders-btn-cascade = 階層から選ぶ…
 
 toolbar-up = 上へ
 toolbar-copy = コピー

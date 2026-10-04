@@ -7028,11 +7028,61 @@ impl FileOperationController {
         window: HWND,
         is_move: bool,
     ) {
+        let Some((active_index, sources, tag_keys)) =
+            Self::registered_transfer_sources(state, window)
+        else {
+            return;
+        };
+        Self::post_modal(
+            window,
+            ModalDialogKind::TransferToRegisteredFolder {
+                is_move,
+                active_index,
+                sources,
+                tag_keys,
+            },
+        );
+    }
+
+    /// 選択項目を、登録フォルダーの階層メニュー（カスケード宛先メニュー, #1359）で選んだ
+    /// フォルダーへ転送する（`copy-to-folder-menu` / `move-to-folder-menu`）。
+    ///
+    /// 対象の確定と門番は [`handle_transfer_to_registered_folder`](Self::handle_transfer_to_registered_folder)
+    /// と同じ 1 か所（[`registered_transfer_sources`](Self::registered_transfer_sources)）から
+    /// 引く。違うのは宛先の選び方（一覧ダイアログか階層ポップアップか）だけ。ポップアップは
+    /// モーダルループを回すので、ダイアログと同じく投函してから開く（#1942）。
+    pub fn handle_transfer_to_cascade_menu(state: &mut WindowState, window: HWND, is_move: bool) {
+        let Some((active_index, sources, tag_keys)) =
+            Self::registered_transfer_sources(state, window)
+        else {
+            return;
+        };
+        Self::post_modal(
+            window,
+            ModalDialogKind::TransferCascadeMenu {
+                is_move,
+                active_index,
+                sources,
+                tag_keys,
+            },
+        );
+    }
+
+    /// 登録フォルダーへの転送（一覧ダイアログ・カスケード宛先メニュー, #1359）の対象を確定する。
+    /// 転送しない（対象が無い・登録 0 件・対象の FS を引けない）ときは知らせて `None`。
+    fn registered_transfer_sources(
+        state: &mut WindowState,
+        window: HWND,
+    ) -> Option<(
+        usize,
+        Vec<crate::domain::file_system::TransferSource>,
+        TagSourceKeys,
+    )> {
         // 選択が空なら黙って戻る（`..` にカーソルがあるだけの状態を含む, #1274）。登録フォルダー
         // の有無より前に置くのは、対象が無いのに「登録フォルダーがありません」と言わないため。
         if Self::selection_operation_items(state).is_empty() {
             LayoutController::restore_focus(state);
-            return;
+            return None;
         }
         if state.services.registered_folder_manager.get().is_empty() {
             use crate::presentation::components::toast_notification::ToastOptions;
@@ -7042,7 +7092,7 @@ impl FileOperationController {
                 )));
             }
             LayoutController::restore_focus(state);
-            return;
+            return None;
         }
         // 対象と出所 FS を項目ごとに一組で解決する。宛先は登録フォルダーから選ぶだけなので
         // 配置は常に `Flat`（階層再現・集中複写はこの入口に無い）。
@@ -7055,19 +7105,10 @@ impl FileOperationController {
             Ok(sources_and_keys) => sources_and_keys,
             Err(failure) => {
                 Self::notify_source_resolve_failure(state, window, &failure);
-                return;
+                return None;
             }
         };
-        let active_index = state.ui.pane_manager.active_pane_index();
-        Self::post_modal(
-            window,
-            ModalDialogKind::TransferToRegisteredFolder {
-                is_move,
-                active_index,
-                sources,
-                tag_keys,
-            },
-        );
+        Some((state.ui.pane_manager.active_pane_index(), sources, tag_keys))
     }
 
     /// 登録フォルダーの一覧を転送先として開く
@@ -7115,12 +7156,57 @@ impl FileOperationController {
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
-        let Some(dest_path_str) = selected_path else {
+        use crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderPick;
+        let dest = match selected_path {
+            Some(RegisteredFolderPick::Path(path)) => {
+                Some(crate::domain::virtual_path::VirtualPath::from_string(&path))
+            }
+            // ［階層から選ぶ…］（#1359）。同じ対象のまま、宛先の選び方だけを階層ポップアップへ
+            // 替える。ここで直に開かず投函するのは、ダイアログのモーダルループを抜けてから
+            // ポップアップのモーダルループへ入るため（入れ子にしない）。
+            Some(RegisteredFolderPick::Cascade) => {
+                Self::post_modal(
+                    window,
+                    ModalDialogKind::TransferCascadeMenu {
+                        is_move,
+                        active_index,
+                        sources,
+                        tag_keys,
+                    },
+                );
+                return;
+            }
+            None => None,
+        };
+        Self::finish_registered_transfer(
+            state,
+            window,
+            is_move,
+            active_index,
+            sources,
+            tag_keys,
+            dest,
+        );
+    }
+
+    /// 登録フォルダーへの転送（一覧ダイアログ・カスケード宛先メニュー, #1359）の宛先が決まった
+    /// 後の共通部。`dest` が `None`（選ばずに閉じた）ならフォーカスを戻すだけ。
+    ///
+    /// 宛先 FS は `active_index` のペインのナビゲーターで解く（出所 FS は投函側で確定済み,
+    /// #2079）。合成ビューの拒否・冗長判定・投入はどちらの入口でもここ 1 か所。
+    pub(crate) fn finish_registered_transfer(
+        state: &mut WindowState,
+        window: HWND,
+        is_move: bool,
+        active_index: usize,
+        sources: Vec<TransferSource>,
+        tag_keys: TagSourceKeys,
+        dest: Option<crate::domain::virtual_path::VirtualPath>,
+    ) {
+        let Some(vp) = dest else {
             LayoutController::restore_focus(state);
             return;
         };
-
-        let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
         // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない。判定は
         // `handle_transfer_paths` / 部分展開（`open_partial_extract`）と同じ 1 か所から引く
         // （#2256）。
@@ -9851,7 +9937,14 @@ mod tests {
             query: Box::new(SearchQuery::new("a")),
         }
         .to_canonical_url();
-        dialogs.push_registered_folder_result((Some(search_dest), false));
+        dialogs.push_registered_folder_result((
+            Some(
+                crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderPick::Path(
+                    search_dest,
+                ),
+            ),
+            false,
+        ));
 
         with_modal_pump(&mut state, |s, w| {
             FileOperationController::handle_transfer_to_registered_folder(s, w, false)
@@ -9866,6 +9959,143 @@ mod tests {
             "出所 FS へ転送の解決要求が届いてはいけない: {:?}",
             local.get_calls()
         );
+    }
+
+    /// 登録フォルダーへの転送のテスト用に、一覧で 1 件マークした状態を作る（#1359）。
+    /// 返す受信口は列挙ジョブの通知先で、テストの間生かしておく。
+    fn state_with_one_marked_file() -> (
+        WindowState,
+        std::sync::Arc<crate::tests::mocks::MockFileSystem>,
+        std::sync::Arc<crate::tests::mocks::MockDialogService>,
+        std::sync::mpsc::Receiver<VirtualPath>,
+    ) {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, create_test_state_observing_dialogs,
+        };
+        use crate::tests::mocks::{MockFileSystem, MockListView};
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = create_test_state_observing_dialogs(local.clone());
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        let rx = attach_listing_job_manager(&mut state);
+
+        let lv = MockListView::new();
+        lv.model_items.lock().unwrap().push(FileItem::new(
+            "a.txt".to_string(),
+            PathBuf::from(r"C:\a.txt"),
+            FileType::File,
+            0,
+            None,
+            0,
+        ));
+        lv.checked_indices.lock().unwrap().push(0);
+        *lv.item_count.lock().unwrap() = 1;
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        state.ui.pane_manager.panes[active_idx]
+            .active_tab_mut()
+            .list_view = Some(Box::new(lv));
+        state
+            .services
+            .registered_folder_manager
+            .add(r"D:\dest".to_string());
+        (state, local, dialogs, rx)
+    }
+
+    /// カスケード宛先メニュー（#1359）で選んだフォルダーへ、ダイアログ経路と同じ共通部
+    /// （`finish_registered_transfer`）が転送を投入すること。宛先が選ばれなかった（`None`）
+    /// ときは何も投入しないこと。
+    #[test]
+    fn cascade_transfer_submits_to_the_chosen_folder() {
+        let (mut state, _local, _dialogs, _rx) = state_with_one_marked_file();
+        let (active_index, sources, tag_keys) =
+            FileOperationController::registered_transfer_sources(&mut state, HWND::default())
+                .expect("マークした 1 件と登録フォルダーがあるので対象が決まる");
+
+        FileOperationController::finish_registered_transfer(
+            &mut state,
+            HWND::default(),
+            false,
+            active_index,
+            sources.clone(),
+            tag_keys.clone(),
+            None,
+        );
+        assert!(
+            state.ui.undo.pending.is_empty(),
+            "選ばずに閉じたら投入しない"
+        );
+
+        FileOperationController::finish_registered_transfer(
+            &mut state,
+            HWND::default(),
+            false,
+            active_index,
+            sources,
+            tag_keys,
+            Some(VirtualPath::from_string(r"D:\dest\sub\deeper")),
+        );
+        assert_eq!(
+            state.ui.undo.pending.len(),
+            1,
+            "階層で選んだフォルダーへ転送ジョブが投入されること"
+        );
+    }
+
+    /// カスケード宛先メニューの宛先も合成ビューを拒むこと（#2256 の門番が共通部にあること）。
+    #[test]
+    fn cascade_transfer_refuses_a_synthetic_view() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        let (mut state, local, _dialogs, _rx) = state_with_one_marked_file();
+        let (active_index, sources, tag_keys) =
+            FileOperationController::registered_transfer_sources(&mut state, HWND::default())
+                .expect("対象が決まる");
+        let search = VirtualPath::Search {
+            base: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\x"))),
+            query: Box::new(SearchQuery::new("a")),
+        };
+        FileOperationController::finish_registered_transfer(
+            &mut state,
+            HWND::default(),
+            false,
+            active_index,
+            sources,
+            tag_keys,
+            Some(search),
+        );
+        assert!(state.ui.undo.pending.is_empty(), "合成ビューへは投入しない");
+        assert!(local.get_calls().is_empty(), "{:?}", local.get_calls());
+    }
+
+    /// `copy-to-folder-menu` は対象を確定してカスケード宛先メニューを投函すること（#1359）。
+    ///
+    /// 配送先は自前ポップアップのモーダルループで、`with_modal_pump` からは回せない
+    /// （`cannot_pump` が名前付きで panic する）。**その panic を「投函された」ことの観測点に
+    /// 使う**——投函されなければ panic せず、別の種類が投函されれば名前が合わない。
+    #[test]
+    #[should_panic(expected = "ModalDialogKind::TransferCascadeMenu")]
+    fn the_cascade_command_posts_the_cascade_popup() {
+        let (mut state, _local, _dialogs, _rx) = state_with_one_marked_file();
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_transfer_to_cascade_menu(s, w, false)
+        });
+    }
+
+    /// 登録フォルダーダイアログの［階層から選ぶ…］（#1359）は、同じ対象のままカスケード宛先
+    /// メニューを投函し直すこと。観測点は上と同じ（回せない配送先の panic）。
+    #[test]
+    #[should_panic(expected = "ModalDialogKind::TransferCascadeMenu")]
+    fn the_dialog_cascade_choice_posts_the_cascade_popup() {
+        let (mut state, _local, dialogs, _rx) = state_with_one_marked_file();
+        dialogs.push_registered_folder_result((
+            Some(crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderPick::Cascade),
+            false,
+        ));
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_transfer_to_registered_folder(s, w, false)
+        });
     }
 
     /// 書庫まるごと展開は、ダイアログが検索結果ロケーションを返しても投入しない（#2256）。
@@ -16280,7 +16510,14 @@ mod tests {
             .services
             .registered_folder_manager
             .add(r"D:\dest".to_string());
-        dialogs.push_registered_folder_result((Some(r"D:\dest".to_string()), false));
+        dialogs.push_registered_folder_result((
+            Some(
+                crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderPick::Path(
+                    r"D:\dest".to_string(),
+                ),
+            ),
+            false,
+        ));
         let _rx = attach_listing_job_manager(&mut state);
 
         with_modal_pump(&mut state, |s, w| {
@@ -16341,7 +16578,14 @@ mod tests {
             .services
             .registered_folder_manager
             .add(r"D:\dest".to_string());
-        dialogs.push_registered_folder_result((Some(r"D:\dest".to_string()), false));
+        dialogs.push_registered_folder_result((
+            Some(
+                crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderPick::Path(
+                    r"D:\dest".to_string(),
+                ),
+            ),
+            false,
+        ));
         let _rx = attach_listing_job_manager(&mut state);
 
         with_modal_pump(&mut state, |s, w| {

@@ -476,7 +476,10 @@ mod tests {
             >,
             _h_font: windows::Win32::Graphics::Gdi::HFONT,
             _action_label: Option<String>,
-        ) -> (Option<String>, bool) {
+        ) -> (
+            Option<crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderPick>,
+            bool,
+        ) {
             (None, false)
         }
     }

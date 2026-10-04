@@ -389,7 +389,8 @@ pub trait DialogService: Send + Sync {
 
     /// 登録フォルダー一覧ダイアログを表示する。
     /// action_label: 実行ボタンのラベル（None の場合はデフォルト「移動/Go」）
-    /// 戻り値: (移動先パス or None, 変更があったか)
+    /// 戻り値: (選ばれたもの or None, 変更があったか)。`action_label` が `Some`（転送先として
+    /// 開く）のときだけ［階層から選ぶ…］（`RegisteredFolderPick::Cascade`, #1359）が返りうる。
     fn show_registered_folder_dialog(
         &self,
         parent: HWND,
@@ -398,7 +399,10 @@ pub trait DialogService: Send + Sync {
         >,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
         action_label: Option<String>,
-    ) -> (Option<String>, bool);
+    ) -> (
+        Option<crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderPick>,
+        bool,
+    );
 
     /// 上書き確認ダイアログを表示する（クロスFS コピー・移動用）。
     ///
@@ -833,7 +837,10 @@ impl DialogService for WindowsDialogService {
         >,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
         action_label: Option<String>,
-    ) -> (Option<String>, bool) {
+    ) -> (
+        Option<crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderPick>,
+        bool,
+    ) {
         let dialog =
             crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderDialog::new(
                 parent,

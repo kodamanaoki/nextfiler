@@ -488,6 +488,9 @@ pub enum ExpansionTarget {
     /// なく**モーダル中のダイアログ**へ転送する。宛先のダイアログと照合する親の綴りは、主窓側の
     /// 控え（`dialog_path_completion`）が `job_id` と組で持つ。
     DialogPathCompletion,
+    /// カスケード宛先メニュー（#1359）のサブメニューの子フォルダー。結果はポップアップの
+    /// 受け箱へ入れる。どのノード宛てかは主窓側の控え（`cascade_dest`）が `job_id` と組で持つ。
+    CascadeDestMenu,
 }
 
 /// `AppMessage::TreeExpandComplete` のペイロード。
