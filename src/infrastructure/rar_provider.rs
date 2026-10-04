@@ -132,8 +132,14 @@ impl RarArchiveProvider {
 /// で返る——尋ね直しの経路に乗り、鍵では決して開かない。
 ///
 /// 粒度は「開いてから閉じるまで」。FFI 呼び出しごとに取るほうが待ちは短いが、走査の `for` を
-/// 全部手書きの `next()` に崩すことになる。rar は閲覧専用の形式で、同時に複数を開く場面は
-/// プレビューと一覧が重なる程度なので、操作単位で直列にする。
+/// 全部手書きの `next()` に崩すことになる（open だけに絞っても、open の最中に他スレッドが
+/// 書き込めば同じなので、書き込み側も止めることになり結局全呼び出しを囲む）。
+///
+/// **代償: 別の書庫どうしでも rar の操作はすべて 1 本に並ぶ。** 一覧・プレビューだけでなく、
+/// 書庫からのコピー（`ArchiveFileSystem::open_read` はエントリごとに `read_entry`）・フォルダー
+/// サイズ・ネスト書庫の取り出しも通る。NAS 上の rar の読み取りが止まっている間は、無関係な
+/// ローカルの rar の一覧も待つ。**錠の待ちは `cancel` を見ない**（効くのは錠を得た後の
+/// `ensure_not_truncated` から）。
 static UNRAR: Mutex<()> = Mutex::new(());
 
 type UnrarGuard = MutexGuard<'static, ()>;
@@ -1036,8 +1042,16 @@ mod tests {
                 std::thread::spawn(|| {
                     let encrypted = fixture_path("rar5_encrypted_headers.rar");
                     let provider = provider_with_key(&encrypted, "wrong");
+                    // 前提: 叩く側は `RARX_BADPWD` を立てる経路に乗っている（乗っていなければ
+                    // 何も汚さず、錠が無くても緑になる）。
                     for _ in 0..100 {
-                        let _ = provider.list_entries(&encrypted, None);
+                        assert!(
+                            matches!(
+                                provider.list_entries(&encrypted, None),
+                                Err(AppError::ArchivePasswordIncorrect(_))
+                            ),
+                            "誤鍵の走査が BadPassword の経路を通っていない"
+                        );
                     }
                 })
             })
