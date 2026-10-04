@@ -427,6 +427,15 @@ impl WritableFileSystem for LocalFileSystem {
         delete_items_permanently_with_logging(paths, owner, progress_callback, cancellation_token)
     }
 
+    fn delete_permanently_without_elevation(&self, paths: &[PathBuf]) -> Result<(), AppError> {
+        // 2 パス目（昇格の再試行。#1450）を行わない恒久削除（#2368）。
+        crud::delete_items_permanently_without_elevation(paths).inspect_err(|e| {
+            log::error!(
+                "LocalFileSystem::delete_permanently_without_elevation: paths={paths:?}: {e}"
+            );
+        })
+    }
+
     fn copy_items(
         &self,
         srcs: &[PathBuf],

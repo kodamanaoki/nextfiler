@@ -1414,6 +1414,10 @@ fn probe_link_replace_backup_does_not_prompt() {
 ///
 /// 手順は `replace_existing_with_link` と同じ API（`rename_without_elevation` → `create_link`
 /// → `delete_items_permanently`）を直接呼ぶ。窓が出たら `observe` が閉じる（＝キャンセル）。
+///
+/// #2368 で置き換えの削除は昇格しない恒久削除へ移ったので、3・4 の `delete_items_permanently` は
+/// **旧経路の対照**として残してある（B / C / E の 4 で昇格確認が出る）。今の経路は
+/// [`probe_link_replace_deletes_do_not_prompt`] が測る。
 #[test]
 #[ignore = "実 FS とシェルを動かすライブ検証（#2362）"]
 fn probe_link_replace_both_deletes_fail() {
@@ -1566,6 +1570,173 @@ fn probe_link_replace_both_deletes_fail() {
             .collect();
         names.sort();
         println!("  dir の中身: {names:?}");
+    }
+}
+
+/// リンクで置き換える手順 3（退避の削除）とその巻き戻し（作ったリンクの撤去）が、昇格しない
+/// 恒久削除（`delete_permanently_without_elevation`）で**窓を出さずに**失敗することを測る（#2368）。
+///
+/// - E: [`probe_link_replace_both_deletes_fail`] の E と同じ条件。旧経路（`delete_items_permanently`）
+///   では 4 のリンクの撤去で昇格確認が出た。ここでは窓を出さずアクセス拒否で失敗すること。
+/// - F / H: 既存が読み取り専用で、既存の DACL が属性の書き込みを許さない（改名に要る DELETE は
+///   ある）。退避はできるが退避の削除は失敗する——手順 3 が単独で失敗する条件。旧経路でも
+///   1 パス目の失敗コードがアクセス拒否（`COPYENGINE_E_ACCESS_DENIED_SRC`）でなく 2 パス目へ
+///   回らないので窓は出なかった（実測 2026-10-04）。退避の改名と削除が要る権利は同じ DELETE で、
+///   手順 3 が昇格確認へ届くのは退避の後に ACL が変わる競争くらいしかない。
+/// - G: 既存の DACL が (RX,D) だけで読み取り専用でない——退避の削除は成功する（対照）。
+///
+/// 窓が出たら `observe` が閉じる（＝拒む）ので UAC は要らない。
+#[test]
+#[ignore = "実 FS とシェルを動かすライブ検証（#2368）"]
+fn probe_link_replace_deletes_do_not_prompt() {
+    use crate::domain::error::AppError;
+    use crate::domain::file_system::WritableFileSystem;
+    use crate::domain::link::LinkKind;
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    let _com = ComScope::new();
+    let sid = {
+        let out = Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .expect("whoami");
+        let s = String::from_utf8_lossy(&out.stdout).to_string();
+        s.trim()
+            .rsplit(',')
+            .next()
+            .unwrap()
+            .trim_matches('"')
+            .to_string()
+    };
+
+    /// 既存の権限の作り方。
+    #[derive(Clone, Copy, PartialEq)]
+    enum Setup {
+        /// 親が「作成はできるが削除はできない」ACL で既存だけに明示の F。退避の後に退避を
+        /// 共有削除なしで開く。
+        DropboxLockedBackup,
+        /// 既存の継承を切り、DACL を `perm` だけにする。
+        ExistingOnly(&'static str),
+    }
+    for (label, setup, readonly) in [
+        (
+            "E ドロップボックス + 退避後に共有削除なしで開かれる",
+            Setup::DropboxLockedBackup,
+            false,
+        ),
+        (
+            "F 読み取り専用 + 既存は (RX,D) のみ",
+            Setup::ExistingOnly("(RX,D)"),
+            true,
+        ),
+        ("G 既存は (RX,D) のみ", Setup::ExistingOnly("(RX,D)"), false),
+        (
+            "H 読み取り専用 + 既存は (R,D) のみ",
+            Setup::ExistingOnly("(R,D)"),
+            true,
+        ),
+    ] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("target.txt");
+        std::fs::write(&target, b"t").unwrap();
+        let dir = tmp.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let existing = dir.join("x.txt");
+        std::fs::write(&existing, b"old").unwrap();
+        // 戻しは Drop の逆順で走る: 開いたハンドル → DACL → 読み取り専用属性 → `TempDir`。
+        let _readonly_reset = ReadonlyReset(dir.clone());
+        if readonly {
+            let mut p = std::fs::metadata(&existing).unwrap().permissions();
+            p.set_readonly(true);
+            std::fs::set_permissions(&existing, p).unwrap();
+        }
+        let icacls = |path: &std::path::Path, args: &[&str]| {
+            let out = Command::new("icacls")
+                .arg(path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let _acl_reset = AclReset(dir.clone());
+        match setup {
+            Setup::DropboxLockedBackup => {
+                icacls(
+                    &dir,
+                    &[
+                        "/inheritance:r",
+                        "/grant:r",
+                        &format!("*{sid}:(OI)(CI)(RX,WD,AD)"),
+                        "*S-1-5-18:(OI)(CI)F",
+                    ],
+                );
+                icacls(&existing, &["/grant", &format!("*{sid}:F")]);
+            }
+            Setup::ExistingOnly(perm) => icacls(
+                &existing,
+                &[
+                    "/inheritance:r",
+                    "/grant:r",
+                    &format!("*{sid}:{perm}"),
+                    "*S-1-5-18:F",
+                ],
+            ),
+        }
+
+        println!("\n##### {label} #####");
+        let fs = LocalFileSystem::new();
+        fs.rename_without_elevation(&existing, "x.txt.replaced")
+            .expect("1 退避は成功すること");
+        let backup = dir.join("x.txt.replaced");
+        let _locked = (setup == Setup::DropboxLockedBackup).then(|| {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3) // READ | WRITE（DELETE なし）
+                .open(&backup)
+                .unwrap()
+        });
+        let link = fs
+            .create_link(
+                &dir,
+                "x.txt",
+                &target,
+                LinkKind::Symbolic { relative: false },
+            )
+            .expect("2 作成は成功すること");
+
+        let (r3, w3) = observe("3 退避の削除", move || {
+            LocalFileSystem::new()
+                .delete_permanently_without_elevation(std::slice::from_ref(&backup))
+        });
+        println!("  3 退避の削除: {r3:?} 窓={}", w3.len());
+        assert!(w3.is_empty(), "3 で窓を出さないこと（{label}）: {w3:?}");
+        match label.as_bytes()[0] {
+            b'E' => assert!(
+                matches!(r3, Err(AppError::ItemsNotDeletedInUse { .. })),
+                "E の退避は使用中で消せないこと: {r3:?}"
+            ),
+            b'G' => {
+                assert!(r3.is_ok(), "G の退避は消せること: {r3:?}");
+                continue;
+            }
+            _ => assert!(r3.is_err(), "{label} の退避は消せないこと: {r3:?}"),
+        }
+
+        let (r4, w4) = observe("4 リンクの撤去", move || {
+            LocalFileSystem::new().delete_permanently_without_elevation(std::slice::from_ref(&link))
+        });
+        println!("  4 リンクの撤去（巻き戻し）: {r4:?} 窓={}", w4.len());
+        assert!(w4.is_empty(), "4 で窓を出さないこと（{label}）: {w4:?}");
+        if setup == Setup::DropboxLockedBackup {
+            // 2 パス目を省いてもアクセス拒否の分類は保つ（`LinkReplaceKeptAside` の文言の材料）。
+            assert!(
+                matches!(r4, Err(AppError::ItemsNotDeletedAccessDenied(_))),
+                "E の作ったリンクはアクセス拒否で消せないこと: {r4:?}"
+            );
+        } else {
+            assert!(r4.is_ok(), "{label} の作ったリンクは消せること: {r4:?}");
+        }
     }
 }
 

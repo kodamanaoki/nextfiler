@@ -870,8 +870,9 @@ type LinkPlaced = (PathBuf, Option<LinkIdentity>);
 ///    ので、先に既存を消す順序では「上書きを選んだだけで既存が消え、宛先に何も残らない」。
 /// 3. 退避を消す。実フォルダーは `remove_empty_dir`（空でなければ失敗）、それ以外
 ///    （ファイル・ファイルリンク・ジャンクション / フォルダーへのシンボリックリンク）は
-///    恒久削除——reparse point をこちらへ回すのは `remove_empty_dir` が #1402 の安全弁で
-///    reparse point を拒むからで、恒久削除はリンク自体だけを消す（`reparse_point_tests`）。
+///    昇格しない恒久削除（[`delete_permanently_without_elevation`]。#2368）——reparse point を
+///    こちらへ回すのは `remove_empty_dir` が #1402 の安全弁で reparse point を拒むからで、
+///    恒久削除はリンク自体だけを消す（`reparse_point_tests`）。
 ///    消せなければ作ったリンクを消し、退避を元の名前へ戻してエラーを返す（中身のある
 ///    フォルダーは木を消さずに残る）。
 ///
@@ -903,8 +904,8 @@ type LinkPlaced = (PathBuf, Option<LinkIdentity>);
 ///
 /// 到達は実測済み（`elevation_probe::probe_link_replace_both_deletes_fail`）: 親が「作成は
 /// できるが削除はできない」ACL で既存だけに明示の権限がある場所では、作ったリンクは親の ACE を
-/// 継承して DELETE を持たず、シェルの昇格確認を拒む（または昇格できない）と消せない
-/// （`ItemsNotDeletedAccessDenied`）。そこへ退避の後に他のプロセスが退避を共有削除なしで
+/// 継承して DELETE を持たず、昇格しない削除なので消せない（`ItemsNotDeletedAccessDenied`。
+/// 以前はシェルの昇格確認が出た。#2368）。そこへ退避の後に他のプロセスが退避を共有削除なしで
 /// 開くと、3 も `ItemsNotDeletedInUse` で失敗する。
 ///
 /// # 退避と戻しは昇格させない（#2347）
@@ -918,7 +919,14 @@ type LinkPlaced = (PathBuf, Option<LinkIdentity>);
 /// 代償: 保護されていない場所でも、既存を他のプロセスが開いていて改名できないときはシェルの
 /// 再試行 UI を出さずに失敗する（使用中なら保持者を名指しする。#1348）。
 ///
+/// 退避の削除と、巻き戻しで作ったリンクを撤去する削除も同じ理由で昇格させない（#2368）。
+/// どちらも [`delete_permanently_without_elevation`] で行う。通常の恒久削除は、アクセス拒否で
+/// 残った項目をシェルの昇格確認（UAC）つきで再試行するが、承認してもリンクは作れないので
+/// ここでは意味が無い。1 パス目（シェル経由）は同じなので、reparse point はリンク自体だけを
+/// 消し、使用中なら保持者を名指しする点は変わらない。
+///
 /// [`rename_without_elevation`]: crate::domain::file_system::WritableFileSystem::rename_without_elevation
+/// [`delete_permanently_without_elevation`]: crate::domain::file_system::WritableFileSystem::delete_permanently_without_elevation
 #[allow(clippy::too_many_arguments)]
 fn replace_existing_with_link(
     w: &dyn crate::domain::file_system::WritableFileSystem,
@@ -980,16 +988,12 @@ fn replace_existing_with_link(
             Err(e) => Err(e),
         }
     } else {
-        w.delete_items_permanently(std::slice::from_ref(&backup), None, None, None, None)
+        w.delete_permanently_without_elevation(std::slice::from_ref(&backup))
     };
     if let Err(e) = removed {
-        let link_removal_error = match w.delete_items_permanently(
-            std::slice::from_ref(&link),
-            None,
-            None,
-            None,
-            None,
-        ) {
+        let link_removal_error = match w
+            .delete_permanently_without_elevation(std::slice::from_ref(&link))
+        {
             Ok(()) => None,
             Err(undo_err) => {
                 log::error!(

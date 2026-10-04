@@ -272,6 +272,10 @@ pub enum CallLog {
     DeleteItems(Vec<PathBuf>),
     /// ごみ箱を経由しない恒久削除（#862）。
     DeleteItemsPermanently(Vec<PathBuf>),
+    /// `WritableFileSystem::delete_permanently_without_elevation`（#2368）。
+    /// [`DeleteItemsPermanently`](Self::DeleteItemsPermanently) と分けて記録するのは、昇格の
+    /// UI を出しうる恒久削除を使っていないことをテストで言うため。
+    DeletePermanentlyWithoutElevation(Vec<PathBuf>),
     /// `WritableFileSystem::remove_empty_dir`（#2029）。呼ばれた順が深い順であることを
     /// テストで見る。
     RemoveEmptyDir(PathBuf),
@@ -702,8 +706,6 @@ impl MockFileSystem {
         self.get_item_errors.lock().unwrap().insert(path, error);
     }
 
-    /// `delete_items_permanently(path)` だけを失敗させる（#2362）。理由は
-    /// [`permanent_delete_errors`](Self::permanent_delete_errors) を参照。
     /// `get_item(path)` の結果を呼び出し順に仕込む（#2362）。理由は
     /// [`get_item_script`](Self::get_item_script) を参照。
     pub fn script_get_item(&self, path: PathBuf, steps: Vec<GetItemStep>) {
@@ -713,11 +715,55 @@ impl MockFileSystem {
             .insert(path, steps.into());
     }
 
+    /// 恒久削除（`delete_items_permanently` と、昇格しない
+    /// `delete_permanently_without_elevation`（#2368））の `path` だけを失敗させる（#2362）。
+    /// 理由は [`permanent_delete_errors`](Self::permanent_delete_errors) を参照。
     pub fn set_permanent_delete_error(&self, path: PathBuf, error: String) {
         self.permanent_delete_errors
             .lock()
             .unwrap()
             .insert(path, error);
+    }
+
+    /// 恒久削除の共通の振る舞い。`log` を記録し、`should_fail` を見て、`errors` と
+    /// `permanent_delete_errors` で失敗させ、1 件目の失敗で止まる。`delete_items_permanently*` と
+    /// `delete_permanently_without_elevation`（#2368）の違いは記録する variant だけ。
+    fn permanent_delete_outcome(
+        &self,
+        paths: &[PathBuf],
+        log: CallLog,
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        // 失敗の文言でどちらの経路かを切り分けられるよう、呼ばれた variant を添える。
+        let which = match &log {
+            CallLog::DeletePermanentlyWithoutElevation(_) => "delete_permanently_without_elevation",
+            _ => "delete_items_permanently",
+        };
+        self.calls.lock().unwrap().push(log);
+
+        if *self.should_fail.lock().unwrap() {
+            return (
+                DeleteOutcome::none(),
+                Err(AppError::Unknown(format!("Mock error: {which}").into())),
+            );
+        }
+
+        let errors = self.errors.lock().unwrap();
+        let permanent_errors = self.permanent_delete_errors.lock().unwrap();
+        let mut deleted: Vec<PathBuf> = Vec::new();
+        let mut result = Ok(());
+        for path in paths {
+            if let Some(err) = errors.get(path).or_else(|| permanent_errors.get(path)) {
+                result = Err(AppError::Unknown(err.clone().into()));
+                break;
+            }
+            deleted.push(path.clone());
+        }
+        drop(permanent_errors);
+        drop(errors);
+        (
+            DeleteOutcome::without_material(paths, deleted, false, &result),
+            result,
+        )
     }
 
     /// Pre-populate a file's byte content so that `open_read()` can serve it.
@@ -1581,37 +1627,17 @@ impl WritableFileSystem for MockFileSystem {
             return (DeleteOutcome::none(), Err(AppError::OperationCancelled));
         }
 
-        self.calls
-            .lock()
-            .unwrap()
-            .push(CallLog::DeleteItemsPermanently(paths.to_vec()));
+        self.permanent_delete_outcome(paths, CallLog::DeleteItemsPermanently(paths.to_vec()))
+    }
 
-        if *self.should_fail.lock().unwrap() {
-            return (
-                DeleteOutcome::none(),
-                Err(AppError::Unknown(
-                    "Mock error: delete_items_permanently".to_string().into(),
-                )),
-            );
-        }
-
-        let errors = self.errors.lock().unwrap();
-        let permanent_errors = self.permanent_delete_errors.lock().unwrap();
-        let mut deleted: Vec<PathBuf> = Vec::new();
-        let mut result = Ok(());
-        for path in paths {
-            if let Some(err) = errors.get(path).or_else(|| permanent_errors.get(path)) {
-                result = Err(AppError::Unknown(err.clone().into()));
-                break;
-            }
-            deleted.push(path.clone());
-        }
-        drop(permanent_errors);
-        drop(errors);
-        (
-            DeleteOutcome::without_material(paths, deleted, false, &result),
-            result,
+    /// 昇格しない恒久削除（#2368）。記録する variant が違うだけで、失敗の仕込みは
+    /// [`Self::delete_items_permanently_partial`] と同じ。
+    fn delete_permanently_without_elevation(&self, paths: &[PathBuf]) -> Result<(), AppError> {
+        self.permanent_delete_outcome(
+            paths,
+            CallLog::DeletePermanentlyWithoutElevation(paths.to_vec()),
         )
+        .1
     }
 
     fn copy_items(

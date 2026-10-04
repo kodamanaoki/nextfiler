@@ -298,6 +298,38 @@ fn delete_of_a_file_symlink_keeps_the_link_target() {
     fx.assert_target_file_intact("ファイルシンボリックリンクの削除");
 }
 
+/// 昇格しない恒久削除（#2368。リンク置き換えの退避の削除と巻き戻しのリンク撤去）も 1 パス目は
+/// 通常の恒久削除と同じなので、リンク自体だけを消し、通常のファイルは消せる。
+#[test]
+fn permanent_delete_without_elevation_removes_only_the_link() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let plain = fx.root.join("plain.txt");
+    std::fs::write(&plain, b"x").unwrap();
+    let junction = fx.root.join("J_noelev");
+    make_junction(&junction, &fx.target_dir);
+
+    let fs = LocalFileSystem::new();
+    fs.delete_permanently_without_elevation(&[plain.clone(), junction.clone()])
+        .expect("昇格しない恒久削除");
+
+    assert!(
+        std::fs::symlink_metadata(&plain).is_err(),
+        "通常のファイルが消えていない"
+    );
+    assert!(link_is_gone(&junction), "ジャンクション自体が消えていない");
+    fx.assert_target_dir_intact("昇格しない恒久削除");
+
+    let file_link = fx.root.join("FS_noelev.txt");
+    if !try_file_symlink(&file_link, &fx.target_file) {
+        return;
+    }
+    fs.delete_permanently_without_elevation(std::slice::from_ref(&file_link))
+        .expect("ファイルシンボリックリンクの昇格しない恒久削除");
+    assert!(link_is_gone(&file_link), "リンク自体が消えていない");
+    fx.assert_target_file_intact("ファイルシンボリックリンクの昇格しない恒久削除");
+}
+
 // ------------------------------------------------- タイムスタンプ変更
 
 /// タイムスタンプ変更（T）はジャンクション自体の日時を変え、リンク先の日時は変えない（#1402）。

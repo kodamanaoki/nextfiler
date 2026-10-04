@@ -925,6 +925,7 @@ pub fn delete_items_partial(
         owner,
         progress_callback,
         cancellation_token,
+        ElevationRetry::Offer,
     );
     let (deleted, trashed) = report.resolve();
     let outcome = DeleteOutcome::from_progress(
@@ -964,12 +965,32 @@ pub fn delete_items_permanently_partial(
         owner,
         progress_callback,
         cancellation_token,
+        ElevationRetry::Offer,
     );
     // 恒久削除に復元の材料は無い（ごみ箱内パスが生まれない）ので、返るのは同一性と印だけ。
     let (deleted, _) = report.resolve();
     let outcome =
         DeleteOutcome::without_material(paths, deleted, report.destroyed_without_identity, &result);
     (outcome, result)
+}
+
+/// 昇格を要さずに恒久削除する（#2368）。2 パス目（#1450。`FOF_NOERRORUI` を外した昇格の再試行）
+/// を行わないので、管理者だけが書ける場所の項目は昇格確認（UAC）を出さずアクセス拒否で失敗する。
+///
+/// 1 パス目（シェル経由）は [`delete_items_permanently`] と同じなので、reparse point は
+/// リンク自体だけを消すこと・保持者の名指し（#1348）・`ItemsNotDeletedAccessDenied` の分類は
+/// 変わらない。用途はリンク置き換えの退避の削除と巻き戻しのリンク撤去
+/// （`job_manager::jobs::replace_existing_with_link`）。
+pub fn delete_items_permanently_without_elevation(paths: &[PathBuf]) -> Result<(), AppError> {
+    run_delete(
+        paths,
+        DeleteMode::Permanent,
+        None,
+        None,
+        None,
+        ElevationRetry::Never,
+    )
+    .1
 }
 
 /// 削除の可逆性。`IFileOperation` の `FOF_ALLOWUNDO` の有無に対応する。
@@ -979,6 +1000,16 @@ enum DeleteMode {
     Trash,
     /// 恒久削除（非可逆）。ごみ箱内パスは生まれないため捕捉結果は空になる。
     Permanent,
+}
+
+/// アクセス拒否で残った項目に対し、昇格確認（UAC）を伴う 2 パス目（#1450）を許すか。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ElevationRetry {
+    /// 2 パス目を行う（通常の削除）。
+    Offer,
+    /// 2 パス目を行わない（#2368）。対象の算出（アクセス拒否の分類の材料）は行うが、
+    /// 昇格の再試行だけをしない。
+    Never,
 }
 
 /// 削除前にスナップショットしたトップレベル項目の `(元パス, 照合キー)`。
@@ -1088,6 +1119,7 @@ fn run_delete(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    elevation: ElevationRetry,
 ) -> (DeleteReport, Result<(), AppError>) {
     use crate::infrastructure::local_filesystem::transfer::match_key;
 
@@ -1125,6 +1157,7 @@ fn run_delete(
         owner,
         progress_callback,
         cancellation_token,
+        elevation,
     );
     report.captured = captured.borrow().clone();
     (report, result)
@@ -1134,6 +1167,7 @@ fn run_delete(
 ///
 /// 「実績を書く」と「途中で抜ける」を同じ関数に同居させると `?` が実績を捨てるので、
 /// **書き込み先を引数に持たせて `?` を許す**形にしている（`TransferUndoAccumulator` と同じ手）。
+#[allow(clippy::too_many_arguments)]
 fn run_delete_into(
     report: &mut DeleteReport,
     captured: &Rc<RefCell<Vec<(PathBuf, PathBuf)>>>,
@@ -1142,6 +1176,7 @@ fn run_delete_into(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    elevation: ElevationRetry,
 ) -> Result<(), AppError> {
     use crate::infrastructure::local_filesystem::progress_sink::TransferCapture;
 
@@ -1272,9 +1307,10 @@ fn run_delete_into(
                     crate::infrastructure::local_filesystem::query::exists,
                     crate::infrastructure::local_filesystem::transfer::match_key,
                 );
-                if !elevation_targets.is_empty() {
+                let retry = elevation_retry_to_run(elevation, &elevation_targets);
+                if !retry.is_empty() {
                     shell_failure = run_elevated_delete_retry(
-                        &elevation_targets,
+                        retry,
                         mode,
                         owner_hwnd,
                         progress_callback,
@@ -1437,6 +1473,18 @@ fn elevation_retry_targets(
         })
         .cloned()
         .collect()
+}
+
+/// 2 パス目（昇格の再試行）で実際に削除し直す対象（#2368）。`Never` なら空。
+///
+/// `targets`（[`elevation_retry_targets`] の結果）そのものは `Never` でも捨てない——取りこぼしの
+/// 報告で「アクセス拒否だった」と言う材料（[`residue_error`] の `any_access_denied`）になるため。
+/// ここで分けるのは再試行の実行だけ。
+fn elevation_retry_to_run(elevation: ElevationRetry, targets: &[PathBuf]) -> &[PathBuf] {
+    match elevation {
+        ElevationRetry::Offer => targets,
+        ElevationRetry::Never => &[],
+    }
 }
 
 /// 取りこぼしの報告を選ぶ（#1348 / #1450）。保持者が名指せれば `ItemsNotDeletedInUse`、
@@ -2257,6 +2305,18 @@ mod tests {
         assert_eq!(renamed, vec![0]);
         assert_eq!(failed, None);
         assert!(!any_not);
+    }
+
+    /// 昇格しない削除（#2368）は 2 パス目を何も走らせず、通常の削除は対象をそのまま走らせる。
+    /// `Never` で対象を返すと、リンク置き換えの巻き戻しで昇格確認が再び出る。
+    #[test]
+    fn elevation_retry_runs_only_when_offered() {
+        let targets = vec![PathBuf::from("C:\\d\\a"), PathBuf::from("C:\\d\\b")];
+        assert_eq!(
+            elevation_retry_to_run(ElevationRetry::Offer, &targets),
+            targets.as_slice()
+        );
+        assert!(elevation_retry_to_run(ElevationRetry::Never, &targets).is_empty());
     }
 
     #[test]

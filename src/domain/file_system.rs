@@ -2737,6 +2737,19 @@ pub trait WritableFileSystem: Send + Sync {
         }
     }
 
+    /// 確認と UAC を**出さずに**恒久削除する（#2368）。権限が足りなければ昇格を提案せず
+    /// 失敗する。[`rename_without_elevation`](Self::rename_without_elevation) と対。
+    ///
+    /// 用途はリンク置き換えの退避の削除と巻き戻しのリンク撤去
+    /// （`job_manager::jobs::replace_existing_with_link`）。リンクの作成は直接 API で昇格
+    /// できないので、削除だけ昇格させても利用者が承認する意味が無い。
+    ///
+    /// 既定は [`delete_items_permanently`](Self::delete_items_permanently)（owner・進捗・
+    /// キャンセルなし）への委譲。昇格の UI を出すローカル FS だけが override する。
+    fn delete_permanently_without_elevation(&self, paths: &[PathBuf]) -> Result<(), AppError> {
+        self.delete_items_permanently(paths, None, None, None, None)
+    }
+
     /// batch copy
     ///
     /// `owner` はネイティブ操作（Win32 `IFileOperation` 等）へ渡す親ウィンドウハンドル。
