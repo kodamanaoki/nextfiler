@@ -4587,7 +4587,7 @@ mod tests {
             &mut state,
             vec![(VirtualPath::from_string(r"C:\open"), dir_item(r"C:\open"))],
         );
-        expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\open")]);
+        expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\open\a")]);
 
         let expanded_before = TreeController::collect_expanded_nodes(&state);
         let watch_before = TreeController::watchable_tree_nodes(&state);
