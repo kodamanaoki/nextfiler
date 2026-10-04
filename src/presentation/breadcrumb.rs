@@ -142,9 +142,7 @@ pub fn address_bar_view(
         let name = match &segment.target {
             VirtualPath::Shell(_) if segment.target == *current => leaf_shell_name.clone(),
             VirtualPath::Shell(parsing_name) => resolve(parsing_name),
-            VirtualPath::Physical(path) => {
-                known_folder_name(path).filter(|n| !n.trim().is_empty())
-            }
+            VirtualPath::Physical(path) => known_folder_name(path).filter(|n| !n.trim().is_empty()),
             _ => None,
         };
         if let Some(name) = name {
@@ -780,7 +778,10 @@ mod tests {
 
     /// Shell の場所では既知フォルダーの表を引かない（Physical 以外は対象外）。
     fn no_known_folder_lookup(path: &Path) -> Option<String> {
-        panic!("Physical 以外で既知フォルダーの名前を引いた: {}", path.display())
+        panic!(
+            "Physical 以外で既知フォルダーの名前を引いた: {}",
+            path.display()
+        )
     }
 
     /// `known_folder_names::localized_name` の代役。`C:\Users\u\Downloads` だけが既知フォルダー。
