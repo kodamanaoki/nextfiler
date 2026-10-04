@@ -7114,9 +7114,11 @@ impl FileOperationController {
     /// 一覧のカーソル行が対象になる）。ツリー分岐を #1545 の規約に揃えておくのは、入口が
     /// 増えたときに旧形へ戻さないため。
     ///
-    /// 揃えたのは**対象と FS の解決だけ**。コピー / 移動が入口で通すルートの拒否（#1164）と
-    /// move の読み取り専用出所の拒否（#1328）は、この入口には元から無く、本 Issue でも足して
-    /// いない（宛先を登録フォルダーから選ぶだけの入口で門番を増やすかは別途の判断）。
+    /// 揃えたのは**対象と FS の解決だけ**。この入口の門番は、共通部
+    /// [`registered_transfer_sources`](Self::registered_transfer_sources) にある同期フォルダーの
+    /// ルートの移動拒否（#2440, コピーは通す）だけ。コピー / 移動が入口で通すルートの拒否
+    /// （#1164）と move の読み取り専用出所の拒否（#1328）は、この入口には元から無く、今も
+    /// 足していない（宛先を登録フォルダーから選ぶだけの入口で門番を増やすかは別途の判断）。
     pub fn handle_transfer_to_registered_folder(
         state: &mut WindowState,
         window: HWND,
@@ -7143,7 +7145,9 @@ impl FileOperationController {
     ///
     /// 対象の確定と門番は [`handle_transfer_to_registered_folder`](Self::handle_transfer_to_registered_folder)
     /// と同じ 1 か所（[`registered_transfer_sources`](Self::registered_transfer_sources)）から
-    /// 引く。違うのは宛先の選び方（一覧ダイアログか階層ポップアップか）だけ。ポップアップは
+    /// 引く——門番は同期フォルダーのルートの移動拒否（#2440）だけで、ルート（#1164）と
+    /// 読み取り専用出所（#1328）の拒否は無い（理由は一覧ダイアログ側の doc）。違うのは
+    /// 宛先の選び方（一覧ダイアログか階層ポップアップか）だけ。ポップアップは
     /// モーダルループを回すので、ダイアログと同じく投函してから開く（#1942）。
     pub fn handle_transfer_to_cascade_menu(state: &mut WindowState, window: HWND, is_move: bool) {
         let Some((active_index, sources, tag_keys)) =
