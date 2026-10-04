@@ -14,7 +14,9 @@ use crate::domain::file_system::{
 };
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::components::specs::{DropDestination, DropEffectKind, PendingDrop};
+use crate::presentation::components::specs::{
+    DropDestination, DropEffectKind, DropMenuItems, PendingDrop,
+};
 use crate::presentation::dialogs::file_operation_dialog::CompressChoice;
 use crate::presentation::itemviews::clipboard::path_text::{
     PathFormat, PathFormatter, PathTextKind, SelectedEntry,
@@ -5468,12 +5470,12 @@ impl FileOperationController {
 
     /// 右ボタンドラッグのドロップ時メニュー（#590）。コピー/移動/ショートカット作成/キャンセルを
     /// `(screen_x, screen_y)` に表示し、選択された効果を返す（キャンセル／閉じたら `None`）。
-    /// `allow_link` が false ならショートカット項目を無効表示する。
+    /// `items` で選べない項目（ドラッグ元が許さない効果・ショートカット不適格, #2447）は無効表示にする。
     pub fn show_drop_menu(
         window: HWND,
         screen_x: i32,
         screen_y: i32,
-        allow_link: bool,
+        items: DropMenuItems,
         style: Option<crate::presentation::components::popup_menu::MenuPopupStyle>,
     ) -> Option<DropEffectKind> {
         use crate::presentation::components::menu_builder::MenuBuilder;
@@ -5488,14 +5490,17 @@ impl FileOperationController {
         if let Some(style) = style {
             builder = builder.with_style(style);
         }
-        let mut builder = builder
-            .add_item(ID_COPY, &crate::fl!("drag-menu-copy"))
-            .add_item(ID_MOVE, &crate::fl!("drag-menu-move"));
-        builder = if allow_link {
-            builder.add_item(ID_LINK, &crate::fl!("drag-menu-shortcut"))
-        } else {
-            builder.add_disabled_item(ID_LINK, &crate::fl!("drag-menu-shortcut"))
-        };
+        for (id, enabled, label) in [
+            (ID_COPY, items.copy, crate::fl!("drag-menu-copy")),
+            (ID_MOVE, items.move_, crate::fl!("drag-menu-move")),
+            (ID_LINK, items.link, crate::fl!("drag-menu-shortcut")),
+        ] {
+            builder = if enabled {
+                builder.add_item(id, &label)
+            } else {
+                builder.add_disabled_item(id, &label)
+            };
+        }
         let builder = builder
             .add_separator()
             .add_item(ID_CANCEL, &crate::fl!("drag-menu-cancel"));
