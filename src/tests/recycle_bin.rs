@@ -1034,6 +1034,15 @@ const STABLE_COUNT_ATTEMPTS: usize = 3;
 ///
 /// **掃き出し同士は並べてよい**（互いの判定を壊さない）ので `RwLock` にして、掃き出しが
 /// `read`・隠す側が `write` を取る。
+///
+/// # 止めるのは掃き出しだけで、ごみ箱は止めない（#2443）
+///
+/// `write` を握っていても、**ごみ箱を動かす側**——[`Recycled`] の送り・回収、ジョブ内部の
+/// ごみ箱送り、別プロセスの `cargo test`——は走り続ける。だから隠す側の掃き出しも
+/// [`sweep_bin_complaint`] の「前後が揃わなければ見送る」に当たりうる（フル `--lib` の実測で
+/// 掃き出し 61 回中、前後の不一致は 1 実行あたり 11〜32 回、3 連続で揃わず見送った回も
+/// 出た）。関門へ送り手まで入れても、ジョブ内部と別プロセスには届かない——**見送った回を
+/// 判別できるようにして**（[`UNSETTLED_SWEEPS`]）、隠す側のテストがその回だけやり直す。
 static ENUM_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 thread_local! {
@@ -1043,6 +1052,15 @@ thread_local! {
     /// その中の [`sweep_bin_complaint`] が同じスレッドで `read` を取り直す——`std` の
     /// `RwLock` は書き手を優先するので、待っている `write` が 1 本あるだけで**自分で止まる**。
     static ENUM_GATE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// このスレッドの [`sweep_bin_complaint`] が、前後の数えが揃わず**突き合わせを見送った**
+    /// 回数（#2443）。数えるのは [`settle`] が [`Settlement::Moved`] で終えた回だけ。
+    ///
+    /// 見送った回は「覗けなかった項目は無い」と読む設計なので、項目を隠しておいても目印は
+    /// 残らない。それは正しい振る舞いで、隠す側のテストが**判定の結果と取り違えない**ために
+    /// ここで数える。スレッドローカルにするのは、隠す側の `drop(swept)` が自スレッドで走り、
+    /// 並行する他テストの掃き出しを混ぜずに済むからである。
+    static UNSETTLED_SWEEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`ENUM_GATE`] の共有側。**既に握っているスレッドでは取らない**（[`ENUM_GATE_HELD`]）。
@@ -1072,6 +1090,40 @@ fn enum_gate_shared() -> SharedGate {
     let guard = ENUM_GATE.read().unwrap_or_else(|e| e.into_inner());
     ENUM_GATE_HELD.with(|held| held.set(true));
     SharedGate(Some(guard))
+}
+
+/// 列挙を挟んだ前後の数えが揃ったか（[`settle`] の答え）。
+#[derive(Debug, PartialEq, Eq)]
+enum Settlement {
+    /// 前後が一致した。値は対の数（突き合わせの母数）。
+    Settled(usize),
+    /// [`STABLE_COUNT_ATTEMPTS`] 回とも前後が食い違った（ごみ箱が動き続けた）。
+    Moved,
+    /// どちらかを数えられなかった（苦情は呼び出し側が別に積む）。
+    Uncounted,
+}
+
+/// `measure`（前を数える → 列挙する → 後を数える 1 回ぶん）を、前後が揃うまで最大
+/// [`STABLE_COUNT_ATTEMPTS`] 回繰り返す（#1953）。`measure` の `Err` はそのまま返す。
+///
+/// **[`Settlement::Moved`] で終えた回だけ [`UNSETTLED_SWEEPS`] を数える**（#2443）。
+/// 数えられなかった回（[`Settlement::Uncounted`]）は苦情を出して目印を残す側なので、
+/// 「見送って撤去した」とは別物である。判定と計数を同じ関数に置くのは、計数の条件を
+/// 単体で縛るため（[`tests::settling_counts_only_the_attempts_that_ran_out`]）。
+fn settle<E>(
+    mut measure: impl FnMut() -> Result<(Option<HashSet<Vec<u16>>>, Option<HashSet<Vec<u16>>>), E>,
+) -> Result<Settlement, E> {
+    for _ in 0..STABLE_COUNT_ATTEMPTS {
+        match measure()? {
+            (Some(b), Some(a)) if b == a => return Ok(Settlement::Settled(b.len())),
+            // 数えられなかった回は打ち切る——同じ理由で失敗し続ける。
+            (None, _) | (_, None) => return Ok(Settlement::Uncounted),
+            // 列挙の間にごみ箱が動いた。**その差は「覗けなかった」ではない**ので測り直す。
+            (Some(_), Some(_)) => {}
+        }
+    }
+    UNSETTLED_SWEEPS.with(|n| n.set(n.get() + 1));
+    Ok(Settlement::Moved)
 }
 
 /// 「元の場所」が `root` 配下にあるごみ箱項目を消す（#1920 / #1922）。**回収し切れなければ
@@ -1167,32 +1219,23 @@ fn sweep_bin_complaint(root: &Path) -> Option<String> {
     // 列挙を挟んで前後で数え、**前後が一致した回**だけを突き合わせに使う（上の節）。
     let mut count_error: Option<String> = None;
     let mut found: Option<shell_action::DeletedUnder> = None;
-    let mut settled: Option<usize> = None;
-    for _ in 0..STABLE_COUNT_ATTEMPTS {
+    let settlement = settle(|| {
         let before = count_pairs(bin.as_deref(), &mut count_error);
-        let got = match shell_action::items_deleted_under(root, volume) {
-            Ok(v) => v,
-            Err(e) => {
-                return Some(format!(
-                    "残骸をごみ箱から選べなかった（残骸がごみ箱に残る）: {e:?} / {}",
-                    root.display()
-                ));
-            }
-        };
+        let got = shell_action::items_deleted_under(root, volume).map_err(|e| {
+            format!(
+                "残骸をごみ箱から選べなかった（残骸がごみ箱に残る）: {e:?} / {}",
+                root.display()
+            )
+        })?;
         let after = count_pairs(bin.as_deref(), &mut count_error);
         // 列挙をやり直した回もあるので、**消す相手は最後に測った回**のものを使う。
         found = Some(got);
-        match (before, after) {
-            (Some(b), Some(a)) if b == a => {
-                settled = Some(b.len());
-                break;
-            }
-            // 数えられなかった回は打ち切る——同じ理由で失敗し続ける（苦情は下で積む）。
-            (None, _) | (_, None) => break,
-            // 列挙の間にごみ箱が動いた。**その差は「覗けなかった」ではない**ので測り直す。
-            (Some(_), Some(_)) => {}
-        }
-    }
+        Ok((before, after))
+    });
+    let settlement = match settlement {
+        Ok(s) => s,
+        Err(complaint) => return Some(complaint),
+    };
     let found = found.expect("試行回数は 1 以上なのでループは必ず 1 回は回る");
     if let Some(why) = count_error {
         reasons.push(why);
@@ -1205,7 +1248,10 @@ fn sweep_bin_complaint(root: &Path) -> Option<String> {
     // 掃き出しが目印を残す**ことになり、`%TEMP%` の残骸が単調に増える。それは掃き出しが
     // 防ぐために在るもの（#1708 / #1920）そのものである。見送る側の代償は「その回だけ
     // 見落とす」で、次の実行が拾い直す。
-    let blind = settled.map_or(0, |pairs| pairs.saturating_sub(found.on_volume));
+    let blind = match settlement {
+        Settlement::Settled(pairs) => pairs.saturating_sub(found.on_volume),
+        Settlement::Moved | Settlement::Uncounted => 0,
+    };
 
     // 読み直す相手は [`purge_recycled`] が返す——`$R` が消えた対は `$I` の側が残骸になる。
     // 消せなかった `$I` は [`purge_and_note`] が書き留めるので、次の実行が再試行できる（#1969）。
@@ -2316,6 +2362,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// **見送りを数えるのは、前後が揃わないまま試行を使い切った回だけ**（#2443）。
+    ///
+    /// [`a_sweep_that_cannot_see_every_item_keeps_its_temp_dir`] はこの計数で「見送って撤去した
+    /// 回」と「揃ったのに撤去した退行」を見分ける。揃った回まで数えると本物の退行がやり直しに
+    /// 吸い込まれて別の文言で落ち、数え損ねると flaky が戻るだけで誰も気付かない——どちらも
+    /// 実ごみ箱では確定的に作れないので、判定をここで縛る。
+    ///
+    /// 計数はスレッドローカルで、単体のこのスレッドでは他の掃き出しが走らないので増分は決定的。
+    #[test]
+    fn settling_counts_only_the_attempts_that_ran_out() {
+        type Pairs = Option<HashSet<Vec<u16>>>;
+        let set = |names: &[&str]| -> Pairs {
+            Some(names.iter().map(|n| n.encode_utf16().collect()).collect())
+        };
+        // 渡した組を順に返し、呼ばれた回数を数える。
+        let run = |script: Vec<(Pairs, Pairs)>| {
+            let mut script = script.into_iter();
+            let mut calls = 0;
+            let before = UNSETTLED_SWEEPS.with(std::cell::Cell::get);
+            let got = settle(|| -> Result<_, ()> {
+                calls += 1;
+                Ok(script.next().expect("想定より多く測った"))
+            })
+            .expect("measure は失敗しない");
+            let counted = UNSETTLED_SWEEPS.with(std::cell::Cell::get) - before;
+            (got, calls, counted)
+        };
+
+        assert_eq!(
+            run(vec![(set(&["$IA"]), set(&["$IA"]))]),
+            (Settlement::Settled(1), 1, 0),
+            "1 回目で揃った回"
+        );
+        assert_eq!(
+            run(vec![
+                (set(&["$IA"]), set(&["$IA", "$IB"])),
+                (set(&["$IA", "$IB"]), set(&["$IA", "$IB"])),
+            ]),
+            (Settlement::Settled(2), 2, 0),
+            "測り直して揃った回は数えない"
+        );
+        // 件数が同じでも中身が入れ替わっていれば揃っていない（長さで比べる変異で落ちる）。
+        let swapped: Vec<(Pairs, Pairs)> = (0..STABLE_COUNT_ATTEMPTS)
+            .map(|_| (set(&["$IA"]), set(&["$IB"])))
+            .collect();
+        assert_eq!(
+            run(swapped),
+            (Settlement::Moved, STABLE_COUNT_ATTEMPTS, 1),
+            "使い切った回だけを 1 回数える"
+        );
+        assert_eq!(
+            run(vec![(None, set(&["$IA"]))]),
+            (Settlement::Uncounted, 1, 0),
+            "数えられなかった回は打ち切り、見送りとは数えない"
+        );
+
+        // `measure` の失敗はそのまま返し、数えない。
+        let before = UNSETTLED_SWEEPS.with(std::cell::Cell::get);
+        assert_eq!(
+            settle(|| Err::<(Pairs, Pairs), _>("列挙失敗")),
+            Err("列挙失敗")
+        );
+        assert_eq!(UNSETTLED_SWEEPS.with(std::cell::Cell::get), before);
+    }
+
     /// **列挙から隠れた項目が在る回は、目印の一時ディレクトリを残す**（#1953）。
     ///
     /// `$I` を他プロセスに開かれた項目は、シェルの列挙から**項目ごと消える**。掃き出しから
@@ -2330,46 +2441,81 @@ mod tests {
     /// 逆戻り——が素通りする。
     ///
     /// **`Drop` が [`FAILURE_MARKER`] を 1 行出すのは、この試験では正しい振る舞いである。**
+    ///
+    /// # 突き合わせを見送った回はやり直す（#2443）
+    ///
+    /// [`ENUM_GATE`] が止めるのは他の掃き出しだけで、**ごみ箱を動かす側は止まらない**
+    /// （あちらの doc「止めるのは掃き出しだけで、ごみ箱は止めない」）。前後の数えが
+    /// [`STABLE_COUNT_ATTEMPTS`] 回とも揃わないと、掃き出しは設計どおり突き合わせを見送って
+    /// 撤去する——フル `--lib` で 1 回だけ落ちたのはこの形である。それはこの試験が守る退行
+    /// （**揃ったのに**撤去する）とは別物なので、[`UNSETTLED_SWEEPS`] で見分けて、見送った回
+    /// だけを、初回を含めて `UNSETTLED_ATTEMPTS` 回まで試す。**見分けずにやり直すと本物の退行まで
+    /// 吸い込む**ので、揃ったのに撤去した回は 1 回目で落とす。
     #[test]
     fn a_sweep_that_cannot_see_every_item_keeps_its_temp_dir() {
         use std::os::windows::fs::OpenOptionsExt;
+
+        /// 試行回数の上限（初回を含む）。1 回の見送りは 3 連続の不一致で、フル `--lib` でも
+        /// 1 実行に数回しか起きないので、5 回続くならごみ箱が動き続けている環境である。
+        const UNSETTLED_ATTEMPTS: usize = 5;
 
         // `$I` を掴んでいる間は**並行して落ちた掃き出しも一様に目印を残す**ので、他の
         // 掃き出しを止めてから隠す（[`ENUM_GATE`]）。
         let _hidden = EnumGateExclusive::acquire();
         let _com = ComScope::new();
 
-        let swept = temp_dir();
-        let root = swept.path().to_path_buf();
-        let file = root.join("enum_blind_probe.txt");
-        std::fs::write(&file, b"x").expect("write");
+        let mut attempt = 0;
+        // 束縛は逆順に落ちるので、`_guard` は `locked` より前に置く（ループ内の宣言順と同じ理由）。
+        let (_guard, locked, root, trash, meta) = loop {
+            attempt += 1;
+            let swept = temp_dir();
+            let root = swept.path().to_path_buf();
+            let file = root.join("enum_blind_probe.txt");
+            std::fs::write(&file, b"x").expect("write");
 
-        // `$R` の後始末はこのガードが持つ。`locked` を先に手放してから落ちるように、
-        // 宣言はここ（＝`locked` より前）に置く。
-        let (guard, result) = Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
-        result.expect("ごみ箱へ送れる");
-        let trash = guard.trash_paths();
-        assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない");
-        let meta = recycled_metadata_path(&trash[0]).expect("捕捉した `$R` は消してよい形のはず");
+            // `$R` の後始末はこのガードが持つ。`locked` を先に手放してから落ちるように、
+            // 宣言はここ（＝`locked` より前）に置く。
+            let (guard, result) =
+                Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
+            result.expect("ごみ箱へ送れる");
+            let trash = guard.trash_paths();
+            assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない");
+            let meta =
+                recycled_metadata_path(&trash[0]).expect("捕捉した `$R` は消してよい形のはず");
 
-        let locked = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&meta)
-            .expect("`$I` を削除共有なしで開ける");
+            let locked = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&meta)
+                .expect("`$I` を削除共有なしで開ける");
 
-        // 前提: この状態でシェルの列挙は項目を返さない。ここが崩れると（＝列挙に出るように
-        // なると）この試験は別のものを測っていることになる。
-        let volume = volume_root(&root).expect("一時ディレクトリのボリューム");
-        let hidden = shell_action::items_deleted_under(&root, volume).expect("ごみ箱を列挙できる");
-        assert!(
-            hidden.paths.is_empty(),
-            "前提: `$I` を掴んでいる間はシェルの列挙に出ない: {:?}",
-            hidden.paths
-        );
+            // 前提: この状態でシェルの列挙は項目を返さない。ここが崩れると（＝列挙に出るように
+            // なると）この試験は別のものを測っていることになる。
+            let volume = volume_root(&root).expect("一時ディレクトリのボリューム");
+            let hidden =
+                shell_action::items_deleted_under(&root, volume).expect("ごみ箱を列挙できる");
+            assert!(
+                hidden.paths.is_empty(),
+                "前提: `$I` を掴んでいる間はシェルの列挙に出ない: {:?}",
+                hidden.paths
+            );
 
-        // ロックを握ったまま落とす。宣言順に任せると `locked` が先に外れて掃き出しが成功する。
-        drop(swept);
+            // ロックを握ったまま落とす。宣言順に任せると `locked` が先に外れて掃き出しが成功する。
+            let unsettled_before = UNSETTLED_SWEEPS.with(std::cell::Cell::get);
+            drop(swept);
+            let unsettled = UNSETTLED_SWEEPS.with(std::cell::Cell::get) > unsettled_before;
+
+            if root.exists() || !unsettled {
+                break (guard, locked, root, trash, meta);
+            }
+            // 見送って撤去した回。`$R`/`$I` は `guard` が掴みを解いてから消す。
+            assert!(
+                attempt < UNSETTLED_ATTEMPTS,
+                "{UNSETTLED_ATTEMPTS} 回続けて前後の数えが揃わなかった（ごみ箱が動き続けている）"
+            );
+            drop(locked);
+            drop(guard);
+        };
 
         assert!(
             root.exists(),
