@@ -20,6 +20,9 @@
 //! 場所のパターンは項目の `path` の文字列表現に当てる。ローカル・UNC・割り当てドライブでは
 //! 実パスそのもの、クラウドや書庫では各 FS の内部パスになる（`gdrive://*` のようにも書ける）。
 //! 書庫の中は、呼び出し側（`PreviewController::holds_back`）が書庫ファイルの場所でも照合する。
+//! 接続型 FS（SFTP / FTP / WebDAV / S3）の `path` はサーバー上の絶対パスで接続先を含まないので、
+//! 同じ呼び出し側がアドレスバーの形の URL（`sftp://alice@nas.local:22/home/alice/a.txt`）でも
+//! 照合する（#2435）。`sftp://*@nas.local*` のようにサーバー単位で書ける。
 //!
 //! # 設定を配るのではなく解決器を配る
 //!
@@ -202,6 +205,20 @@ mod tests {
         assert!(e.excludes_file(Path::new(r"C:\a.iso"), "a.iso"));
         assert!(e.excludes_file(Path::new(r"\\nas\s\a.txt"), "a.txt"));
         assert!(!e.excludes_file(Path::new(r"C:\a.txt"), "a.txt"));
+    }
+
+    /// 接続先を含む URL 形のパターン（#2435）。`*` は区切りもまたぐのでホスト単位で書け、
+    /// 接続先を指す行は祖先として配下に当たる。大文字小文字は区別しない。別ホストには当たらない。
+    #[test]
+    fn a_connection_url_pattern_covers_its_host() {
+        let host = exclusion(&["sftp://*@nas.local*"]);
+        assert!(host.excludes_place(Path::new("sftp://alice@nas.local:22/home/a.txt")));
+        assert!(host.excludes_place(Path::new("SFTP://Alice@NAS.local:22/home")));
+        assert!(!host.excludes_place(Path::new("sftp://alice@other.local:22/home/a.txt")));
+
+        let root = exclusion(&["sftp://alice@nas.local:22"]);
+        assert!(root.excludes_place(Path::new("sftp://alice@nas.local:22/home/alice/a.txt")));
+        assert!(!root.excludes_place(Path::new("sftp://alice@nas.local:2222/home/a.txt")));
     }
 
     /// 等価判定は書いた内容で決まる（設定変更で出し直すかの判定に使う）。
