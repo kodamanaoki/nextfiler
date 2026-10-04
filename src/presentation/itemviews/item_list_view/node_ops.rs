@@ -293,16 +293,23 @@ impl ItemListView {
     /// ノード `node` を単独選択・フォーカスし、可視へスクロールする（プログラム的選択）。
     /// `ILVN_TREE_SELECTION_CHANGED` は**送出しない**（ナビのループ防止）。`last_selected_node`
     /// を更新し、直後のユーザー操作が同一ノードなら重複通知しないようにする。
+    ///
+    /// 対象が表示されていなければ何もしない。ただし絞り込み中（#1447）は選択と
+    /// `last_selected_node` を外す（現在地が絞り込みで隠れるのは普通に起きるため）。
     pub fn select_node(&self, node: usize) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
-        let Some(index) = state
-            .model
-            .as_deref()
-            .and_then(|m| m.as_tree())
-            .and_then(|t| t.visible_index_of(node))
-        else {
+        let tree = state.model.as_deref().and_then(|m| m.as_tree());
+        let filtered = tree.is_some_and(|t| t.filter_query().is_some());
+        let Some(index) = tree.and_then(|t| t.visible_index_of(node)) else {
+            // 絞り込み（#1447）で対象が表示外なら、前の選択を残さない。残すと強調が現在地と
+            // 食い違い、その行をクリックしても `last_selected_node` と同じなので移動しない。
+            if filtered {
+                state.selection.clear_selection();
+                state.tree.last_selected_node = None;
+                self.invalidate();
+            }
             return;
         };
         state.selection.select_single(index);

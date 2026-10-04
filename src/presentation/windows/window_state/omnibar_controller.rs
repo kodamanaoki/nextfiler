@@ -1112,6 +1112,19 @@ impl OmnibarController {
         }
     }
 
+    /// ツリーを非表示にしたとき（メニューの［フォルダーツリー］・設定の反映）に呼ぶ。
+    /// ツリー絞り込み中なら畳む（#1447）。
+    ///
+    /// [`ModeBinding::Tree`] はペイン切替でも一覧の再構築でも畳まない分類なので、ツリー自体が
+    /// 消える経路はここで明示的に畳む。残すと帯の打鍵が見えないツリーを絞り込み、`Enter` /
+    /// `Esc` が非表示のツリーへフォーカスを送ってキー入力が吸われる。フォーカスは呼び出し側が
+    /// 一覧へ戻すので、ここでは動かさない。
+    pub fn dismiss_tree_filter_for_hidden_tree(state: &mut WindowState, window: HWND) {
+        if Self::is_tree_filter_active(state) {
+            Self::deactivate_tree_filter_inner(state, window, false);
+        }
+    }
+
     /// ツリー絞り込みモードを抜ける（パスモードへ戻る）。絞り込みを解除し、Omnibar へ現在パスを
     /// 復元し、ツリーへフォーカスを戻して現在地を表示する。
     pub fn deactivate_tree_filter(state: &mut WindowState, window: HWND) {
@@ -4045,6 +4058,33 @@ mod tests {
             "ツリーへフォーカスが戻る: {:?}",
             tree_calls.lock().unwrap()
         );
+    }
+
+    /// ツリーを非表示にしたら、ツリー絞り込みを畳む。フォーカスは非表示のツリーへ送らない。
+    ///
+    /// 落ちる条件: 非表示の経路が TreeFilter を残す（帯の打鍵が見えないツリーを絞り、`Enter` /
+    /// `Esc` が非表示のツリーへフォーカスを送る）／畳むときに非表示のツリーへ `set_focus` する。
+    #[test]
+    fn hiding_the_tree_folds_tree_filter_without_focusing_it() {
+        let (mut state, ab, _list_calls, tree_calls) = tree_focused_state();
+        begin_tree_filter(&mut state, &ab);
+        tree_calls.lock().unwrap().clear();
+        state.ui.layout_state.show_tree_view = false;
+
+        OmnibarController::dismiss_tree_filter_for_hidden_tree(&mut state, HWND::default());
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert!(!tree_filtered(&state));
+        assert!(
+            !received(&tree_calls, "set_focus"),
+            "非表示のツリーへフォーカスを送らない: {:?}",
+            tree_calls.lock().unwrap()
+        );
+
+        // TreeFilter でなければ何もしない（一覧の Filter を巻き込まない）。
+        OmnibarController::activate(&mut state, HWND::default());
+        OmnibarController::dismiss_tree_filter_for_hidden_tree(&mut state, HWND::default());
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
     }
 
     /// `Enter` はモードも絞り込みも保ったままツリーへフォーカスだけを移す。

@@ -1683,6 +1683,10 @@ pub unsafe fn handle(
         if want_tree != have_tree {
             state.ui.layout_state.show_tree_view = want_tree;
             if !want_tree {
+                // 消えるツリーの絞り込みを畳む（#1447）。
+                crate::presentation::windows::window_state::OmnibarController::dismiss_tree_filter_for_hidden_tree(
+                    state, hwnd,
+                );
                 state.ui.layout_state.last_focused_pane =
                     crate::presentation::windows::window_state::FocusedPane::ListView;
             }

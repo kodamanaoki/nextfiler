@@ -3408,6 +3408,9 @@ fn handle_vscroll(hwnd: HWND, state: &mut ViewState, command: u32) {
 /// 強調表示・矢印移動の起点が無くなる。可視の既存選択があればそこへフォーカスを寄せ、無ければ
 /// 先頭の可視行（`..` は避ける）を単独選択してフォーカスする。フィルター無効時・既にフォーカス行が
 /// あるとき・空一覧では何もしない（通常操作には干渉しない）。
+///
+/// ツリーの絞り込み（#1447）にも同じく効く（`TreeItemModel::is_filtered`）。選択は通知なしで
+/// 置くので、ツリーでも移動は起きない。
 fn ensure_filter_focus(state: &mut ViewState) {
     // model 借用を閉じたブロック内で対象行を決め、所有値だけ取り出す（後段で selection を可変借用）。
     let target: Option<(usize, bool)> = {

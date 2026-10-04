@@ -1378,6 +1378,14 @@ impl TreeViewOperation for MockTreeView {
         self.model.borrow_mut().collapse_all();
     }
     fn select_node(&self, node: usize) {
+        // 実ビューと同じく、絞り込み中（#1447）に表示外のノードを選ぶと選択を外す。
+        {
+            let model = self.model.borrow();
+            if model.filter_query().is_some() && model.visible_index_of(node).is_none() {
+                *self.selected.borrow_mut() = None;
+                return;
+            }
+        }
         *self.selected.borrow_mut() = Some(node);
         // 実ビューの `select_node` は対象行が見えるまでスクロールする（`offset_to_reveal`）。
         // ビューポート窓を持つときは同じだけ窓をずらし、スクロールで初めて可視になる行を

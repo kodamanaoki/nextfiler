@@ -519,6 +519,10 @@ dispatch_commands! {
             // ツリー表示 ON: 同一 URL でも強制的に現在パスへ同期する。
             PanelHost::reload(state, window);
         } else {
+            // 消えるツリーの絞り込みを畳む（#1447）。
+            crate::presentation::windows::window_state::OmnibarController::dismiss_tree_filter_for_hidden_tree(
+                state, window,
+            );
             state.ui.layout_state.last_focused_pane =
                 crate::presentation::windows::window_state::FocusedPane::ListView;
             LayoutController::restore_active_pane_focus(state);
