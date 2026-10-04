@@ -1057,17 +1057,25 @@ impl MainWindowActions {
                             )
                             .add_separator()
                     } else {
+                        let builder = builder.add_icon_item(
+                            menu::IDM_EDIT_COPY,
+                            &crate::fl!("menu-edit-copy"),
+                            glyph::COPY,
+                        );
+                        // 移動は削除・名前の変更（下）と同じくレジストリの可否で淡色にする（#2440）。
+                        // 項目の id は `IDM_EDIT_CUT`（`IDM_EDIT_MOVE` と同じ処理へ配送）だが、
+                        // 可否の登録は `IDM_EDIT_MOVE` にしかないのでそちらで引く。常に有効で出すと、
+                        // 読み取り専用の場所や `sync://` 一覧で押せるのに断られる。
+                        let move_label = crate::fl!("menu-edit-move");
+                        let builder = if crate::presentation::command_registry::enabled(
+                            menu::IDM_EDIT_MOVE,
+                            &write_ctx,
+                        ) {
+                            builder.add_icon_item(menu::IDM_EDIT_CUT, &move_label, glyph::MOVE)
+                        } else {
+                            builder.add_disabled_item(menu::IDM_EDIT_CUT, &move_label)
+                        };
                         let builder = builder
-                            .add_icon_item(
-                                menu::IDM_EDIT_COPY,
-                                &crate::fl!("menu-edit-copy"),
-                                glyph::COPY,
-                            )
-                            .add_icon_item(
-                                menu::IDM_EDIT_CUT,
-                                &crate::fl!("menu-edit-move"),
-                                glyph::MOVE,
-                            )
                             // クリップボード（OS）へのコピー/切り取り（#872）。ペイン間転送の
                             // 上記 2 項目とは別動作で、Explorer など他アプリへ渡す。
                             .add_icon_item(
