@@ -362,8 +362,6 @@ pub unsafe fn handle(
                                 completion.result,
                             );
                         }
-                        // 移動先・宛先ダイアログの補完（#2317）。控えと照合して値で取り出し、
-                        // 借用を閉じてからダイアログへ同期で送る。
                         // カスケード宛先メニュー（#1359）。受け箱へ入れてポップアップへ投函する
                         // だけで、モーダルを回さず再入もしない。
                         ExpansionTarget::CascadeDestMenu => {
@@ -373,6 +371,8 @@ pub unsafe fn handle(
                                 completion.result,
                             );
                         }
+                        // 移動先・宛先ダイアログの補完（#2317）。控えと照合して値で取り出し、
+                        // 借用を閉じてからダイアログへ同期で送る。
                         ExpansionTarget::DialogPathCompletion => {
                             let forward = DialogPathCompletionController::on_ready(
                                 unsafe { &mut *state_ptr },

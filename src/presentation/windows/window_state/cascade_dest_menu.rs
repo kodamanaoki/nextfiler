@@ -271,6 +271,13 @@ impl LazySubmenuSource for CascadeInbox {
         let Some(node) = inner.nodes.get_mut(key) else {
             return;
         };
+        // 投げるのは 1 ノード 1 回だけ。開き直し（ホバーで出入り・揃ったときの開き直し）の
+        // たびに列挙を投げると、遅い NAS で Concurrent レーンが同じ列挙で埋まる。
+        //
+        // **失敗（`Failed`）もやり直さない。** 揃ったとき（失敗を含む）にセッションは同じ階層を
+        // 開き直して `request` をもう一度呼ぶので、ここで失敗から投げ直すと「失敗 → 開き直し →
+        // 投げ直し → 失敗」が止まらない。失敗はそのメニューを閉じるまで残り、開き直せば
+        // 改めて読む（仕様: registered_folders.md §3.3）。
         if !matches!(node.listing, Listing::NotRequested) {
             return;
         }
@@ -308,6 +315,10 @@ impl CascadeDestController {
             inbox.deliver(key, Err(()));
             return;
         };
+        // 別のサブメニューへ移っても、投げた列挙は**取り消さない**（パンくずのフライアウトは
+        // 前の要求を取り消すが、あちらは一覧を 1 枚出して終わる）。ここでは戻ってきたときに
+        // 結果をそのまま使えるほうが、同じ遅い列挙をやり直すより速い。取り消すのはメニューを
+        // 閉じたとき（`close`）。
         if let Some(slot) = state.ui.ui_components.cascade_dest.as_mut() {
             slot.pending.push((job_id, key));
         }
@@ -401,6 +412,9 @@ pub unsafe fn open(window: HWND, transfer: CascadeTransfer) {
             move |state| {
                 let folders = state.services.registered_folder_manager.get();
                 if folders.is_empty() {
+                    // 投函から配送までの間に登録が空になった。開かない（`act` も呼ばれない）ので、
+                    // ダイアログの経路で選ばずに閉じたときと同じくフォーカスだけ戻す。
+                    super::layout_controller::LayoutController::restore_focus(state);
                     return None;
                 }
                 // 前のメニューの控えが残っていれば畳む（閉じ損ねの保険）。
@@ -695,6 +709,89 @@ mod tests {
         assert_eq!(
             inner.dest_for(menu::CASCADE_DEST_CMD_FIRST),
             Some(VirtualPath::from_string(r"C:\0"))
+        );
+    }
+
+    /// 列挙の要求は 1 ノード 1 回だけ投げ、投函できなければ「読み込めない」へ倒すこと。
+    ///
+    /// 前者が崩れると、サブメニューを開き直すたび（揃ったときの開き直しを含む）に同じ列挙が
+    /// 積まれ、遅い NAS で Concurrent レーンが埋まる。後者が崩れると「読み込み中…」のまま
+    /// 二度と変わらない。
+    ///
+    /// 主窓には**存在しないハンドル**を渡して投函を失敗させる。`HWND(null)` は使えない——
+    /// `PostMessageW(NULL, …)` はスレッドのキューへの投函として成功する。
+    #[test]
+    fn request_lists_each_node_once_and_fails_when_it_cannot_post() {
+        let invalid = HWND(0x7FFF_FFF0usize as *mut _);
+        assert!(
+            !unsafe { IsWindow(Some(invalid)) }.as_bool(),
+            "前提: 窓ではない"
+        );
+        let inbox = CascadeInbox::new(invalid);
+        let (fresh, loading, ready) = {
+            let mut inner = inbox.inner.borrow_mut();
+            let fresh = inner.add_node(VirtualPath::from_string(r"C:\a"), HereId::Unassigned);
+            let loading = inner.add_node(VirtualPath::from_string(r"C:\b"), HereId::Unassigned);
+            let ready = inner.add_node(VirtualPath::from_string(r"C:\c"), HereId::Unassigned);
+            inner.nodes[loading].listing = Listing::Loading;
+            inner.store(ready, Ok(FlyoutChildren::default()));
+            (fresh, loading, ready)
+        };
+
+        inbox.request(fresh, HWND::default());
+        assert!(
+            matches!(inbox.inner.borrow().nodes[fresh].listing, Listing::Failed),
+            "投函できなければ読み込み中のまま残さない"
+        );
+
+        let ready_children_before = inbox.inner.borrow().nodes.len();
+        inbox.request(loading, HWND::default());
+        inbox.request(ready, HWND::default());
+        inbox.request(fresh, HWND::default());
+        let inner = inbox.inner.borrow();
+        assert!(matches!(inner.nodes[loading].listing, Listing::Loading));
+        assert!(matches!(inner.nodes[ready].listing, Listing::Ready { .. }));
+        assert!(
+            matches!(inner.nodes[fresh].listing, Listing::Failed),
+            "失敗からは投げ直さない（開き直しで無限に回らない）"
+        );
+        assert_eq!(inner.nodes.len(), ready_children_before);
+    }
+
+    /// 主窓で列挙を投入できない（FS を解決できない・ジョブを投げられない）ときは、ノードを
+    /// 「読み込めない」にして控えに積まないこと。積むと、来ない完了を待ち続ける。
+    #[test]
+    fn a_listing_that_cannot_be_submitted_fails_instead_of_waiting() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        let mut state = create_test_state();
+        state.services.job_manager = None;
+        let inbox = Rc::new(CascadeInbox::new(HWND::default()));
+        let key = {
+            let mut inner = inbox.inner.borrow_mut();
+            let key = inner.add_node(VirtualPath::from_string(r"C:\root"), HereId::Unassigned);
+            inner.nodes[key].listing = Listing::Loading;
+            key
+        };
+        state.ui.ui_components.cascade_dest = Some(CascadeDestSlot {
+            inbox: inbox.clone(),
+            active_index: 0,
+            pending: Vec::new(),
+        });
+
+        CascadeDestController::on_listing_request(&mut state, key);
+
+        assert!(matches!(
+            inbox.inner.borrow().nodes[key].listing,
+            Listing::Failed
+        ));
+        assert!(
+            state
+                .ui
+                .ui_components
+                .cascade_dest
+                .as_ref()
+                .is_some_and(|slot| slot.pending.is_empty())
         );
     }
 
