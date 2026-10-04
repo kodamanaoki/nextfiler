@@ -210,7 +210,8 @@ Apps Script（`json`）と Vids（`mp4`）は Drive が 1 形式しか返さな�
 
 #### RegisteredFolder
 
-登録フォルダー（ブックマーク）の 1 件分。`path` と任意の `label` を持つ。
+登録フォルダー（ブックマーク）の 1 件分。`path` と任意の `label`、`cascade`（bool、既定 false、
+false のときは保存時に省略。#1359: カスケード宛先メニューで階層サブメニューとして展開する）を持つ。
 データモデルと UI の詳細は [登録フォルダー仕様](registered_folders.md) を参照。
 
 #### TabDecorationEntry

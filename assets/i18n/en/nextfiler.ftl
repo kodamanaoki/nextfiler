@@ -403,6 +403,9 @@ toast-name-pattern-invalid-regex = Bad regular expression: {$reason}
 # "opened but nothing in it" and "cut off at the cap" are never silent.
 breadcrumb-flyout-empty = No subfolders
 breadcrumb-flyout-truncated = {$count} more not shown
+cascade-dest-here = This Folder
+cascade-dest-loading = Loading…
+cascade-dest-error = Could not read subfolders
 nav-history-truncated = {$count} more not shown
 search-result-name = Search: {$term}
 flatten-result-name = With subfolders: {$name}
@@ -520,6 +523,8 @@ cmd-file-unblock = Unblock
 cmd-pin-folder = Toggle Pinned Folder
 cmd-transfer-registered-copy = Copy to Registered Folder
 cmd-transfer-registered-move = Move to Registered Folder
+cmd-transfer-cascade-copy = Copy to Folder in Registered Folder Tree
+cmd-transfer-cascade-move = Move to Folder in Registered Folder Tree
 cmd-view-refresh = Refresh
 cmd-view-auto-update = Pause auto update
 cmd-view-tree = Toggle Tree View
@@ -916,6 +921,7 @@ dialog-registered-folders-btn-delete = Delete
 dialog-registered-folders-btn-up = ↑
 dialog-registered-folders-btn-down = ↓
 dialog-registered-folders-btn-close = Close
+dialog-registered-folders-btn-cascade = Browse Tree…
 
 toolbar-up = Up
 toolbar-copy = Copy
@@ -1877,6 +1883,7 @@ settings-theme-effects-description = Clearing a box paints backgrounds opaque an
 settings-font-family-label = Font Family
 settings-font-size-label = Font Size
 settings-bookmarks-btn-add = Add
+settings-bookmarks-cascade = Expand as cascading menu
 
 # Pattern mark presets (#1487)
 dialog-settings-category-mark-presets = Pattern Marks

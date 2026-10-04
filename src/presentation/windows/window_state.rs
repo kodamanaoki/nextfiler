@@ -4,6 +4,7 @@
 
 pub mod archive_encoding_controller;
 pub mod archive_password_controller;
+pub mod cascade_dest_menu;
 pub mod closed_tabs;
 pub mod dialog_path_completion;
 pub mod diff_controller;

@@ -29,9 +29,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
 
+use std::collections::HashMap;
+
 use super::layout::{self, Hit};
 use super::window::{self, RenderItem};
-use super::{MenuPopupStyle, PopupItem, PopupItemKind};
+use super::{LazySubmenuSource, MenuPopupStyle, PopupItem, PopupItemKind};
 
 /// サブメニューを hover で開くまでの猶予（ミリ秒）。標準メニューと同じく、項目の上を
 /// 通り過ぎただけで開かないための間。
@@ -55,6 +57,14 @@ struct Level {
 /// メニュー表示中の状態。
 struct Session<'a> {
     root: &'a [PopupItem],
+    /// 遅延サブメニュー（#1359）の供給側。遅延項目を持たないメニューでは `None`。
+    lazy: Option<&'a dyn LazySubmenuSource>,
+    /// 遅延サブメニューの、**開いたときに引いた中身**（key → 項目）。
+    ///
+    /// 階層の経路（[`Level::path`]）は表示順インデックスの列なので、遅延項目の下を辿るには
+    /// 中身の実体がどこかに要る。供給側の中身は取得の完了で変わるため、開くたびと完了の通知の
+    /// たびにここを引き直す——**開いている階層の窓と、ここの写しが常に同じ版**になるように。
+    materialized: HashMap<usize, Vec<PopupItem>>,
     style: MenuPopupStyle,
     owner: HWND,
     /// 親から子の順に積んだポップアップ。先頭がルートで、少なくとも 1 枚ある。
@@ -77,6 +87,7 @@ pub(crate) unsafe fn run(
     style: MenuPopupStyle,
     owner: HWND,
     anchor: (i32, i32),
+    lazy: Option<&dyn LazySubmenuSource>,
 ) -> Option<usize> {
     if items.is_empty() {
         return Some(0);
@@ -92,6 +103,8 @@ pub(crate) unsafe fn run(
 
     let mut session = Session {
         root: items,
+        lazy,
+        materialized: HashMap::new(),
         style,
         owner,
         levels: vec![Level {
@@ -211,6 +224,12 @@ impl Session<'_> {
                 WM_KEYUP | WM_SYSKEYUP | WM_SYSCHAR | WM_DEADCHAR => true,
                 WM_TIMER if msg.hwnd == self.root_hwnd() => {
                     self.on_timer(msg.wParam.0);
+                    true
+                }
+                // 遅延サブメニュー（#1359）の中身が揃った。宛先はルートに限る（供給側へ渡した
+                // `notify`）。番号だけで受けると、他所から同じ番号が来たときに誤作動する。
+                window::WM_POPUP_LAZY_READY if msg.hwnd == self.root_hwnd() => {
+                    self.on_lazy_ready(msg.wParam.0);
                     true
                 }
                 // 支援技術からの既定アクション（`accessible::do_default_action`）。宛先の
@@ -462,7 +481,12 @@ impl Session<'_> {
                     && self
                         .items_at(level)
                         .and_then(|items| items.get(index))
-                        .is_some_and(|item| matches!(item.kind, PopupItemKind::Submenu(_)))
+                        .is_some_and(|item| {
+                            matches!(
+                                item.kind,
+                                PopupItemKind::Submenu(_) | PopupItemKind::LazySubmenu { .. }
+                            )
+                        })
                 {
                     unsafe { self.open_submenu(level, index, false) };
                 }
@@ -486,7 +510,7 @@ impl Session<'_> {
 
     /// `level` の項目一覧。階層の経路が壊れていれば `None`。
     fn items_at(&self, level: usize) -> Option<&[PopupItem]> {
-        items_of(self.root, &self.levels[level].path)
+        items_of(self.root, &self.materialized, &self.levels[level].path)
     }
 
     /// `level` の各項目が選べるかの並び。
@@ -575,7 +599,9 @@ impl Session<'_> {
                 self.result = *id;
                 self.finished = true;
             }
-            PopupItemKind::Submenu(_) => unsafe { self.open_submenu(level, index, true) },
+            PopupItemKind::Submenu(_) | PopupItemKind::LazySubmenu { .. } => unsafe {
+                self.open_submenu(level, index, true)
+            },
             PopupItemKind::OsSubmenu(hmenu) => unsafe {
                 self.open_os_submenu(level, index, *hmenu)
             },
@@ -602,9 +628,27 @@ impl Session<'_> {
         }
         self.close_below(level);
 
+        // 遅延サブメニュー（#1359）なら、開くたびに供給側のいまの中身を引き直す（取得中なら
+        // 仮の姿のまま開き、揃ったら `on_lazy_ready` が描き直す）。下の階層は上で閉じたので、
+        // 写しを差し替えても開いている窓と食い違わない。
+        let lazy_key = self
+            .items_at(level)
+            .and_then(|items| items.get(index))
+            .and_then(|item| match item.kind {
+                PopupItemKind::LazySubmenu { key } => Some(key),
+                _ => None,
+            });
+        if let Some(key) = lazy_key {
+            let Some(source) = self.lazy else {
+                return;
+            };
+            source.request(key, self.root_hwnd());
+            self.materialized.insert(key, source.snapshot(key));
+        }
+
         let mut path = self.levels[level].path.clone();
         path.push(index);
-        let Some(items) = items_of(self.root, &path) else {
+        let Some(items) = items_of(self.root, &self.materialized, &path) else {
             return;
         };
         if items.is_empty() {
@@ -711,6 +755,42 @@ impl Session<'_> {
         Some((rect.right, y))
     }
 
+    /// 遅延サブメニュー `key` の中身が揃った（#1359）。その階層が開いていれば、同じ場所へ
+    /// 開き直して新しい中身を見せる。開いていなければ何もしない（次に開くときに引く）。
+    ///
+    /// 開き直すのは窓の大きさ（項目数・幅）が変わるため。選択していた位置は保つ——
+    /// 「読み込み中」の間にキーボードで「このフォルダーへ」を選んでいた人の選択を飛ばさない。
+    ///
+    /// # Safety
+    /// モーダルループの中から呼ぶこと。
+    unsafe fn on_lazy_ready(&mut self, key: usize) {
+        let Some(level) = (1..self.levels.len()).find(|&level| {
+            let Some(&index) = self.levels[level].path.last() else {
+                return false;
+            };
+            self.items_at(level - 1)
+                .and_then(|items| items.get(index))
+                .is_some_and(
+                    |item| matches!(item.kind, PopupItemKind::LazySubmenu { key: k } if k == key),
+                )
+        }) else {
+            return;
+        };
+        let index = *self.levels[level]
+            .path
+            .last()
+            .expect("見つけた階層は 1 段以上の経路を持つ");
+        let selected = self.selected(level);
+        self.close_below(level - 1);
+        unsafe { self.open_submenu(level - 1, index, false) };
+        if let Some(selected) = selected
+            && self.levels.len() > level
+            && self.selectable_flags(level).get(selected) == Some(&true)
+        {
+            self.select(level, Some(selected));
+        }
+    }
+
     /// 何も選ばずに閉じる。
     fn cancel(&mut self) {
         self.result = 0;
@@ -718,12 +798,18 @@ impl Session<'_> {
     }
 }
 
-/// モデルの階層を `path` に沿って辿る。
-fn items_of<'a>(root: &'a [PopupItem], path: &[usize]) -> Option<&'a [PopupItem]> {
+/// モデルの階層を `path` に沿って辿る。遅延サブメニュー（#1359）は `materialized` に
+/// 引いてある中身を辿る（まだ引いていなければ `None`）。
+fn items_of<'a>(
+    root: &'a [PopupItem],
+    materialized: &'a HashMap<usize, Vec<PopupItem>>,
+    path: &[usize],
+) -> Option<&'a [PopupItem]> {
     let mut current = root;
     for &index in path {
         match current.get(index).map(|item| &item.kind) {
             Some(PopupItemKind::Submenu(sub)) => current = sub,
+            Some(PopupItemKind::LazySubmenu { key }) => current = materialized.get(key)?,
             _ => return None,
         }
     }
@@ -768,6 +854,78 @@ fn work_area(anchor: POINT) -> RECT {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn item(label: &str, kind: PopupItemKind) -> PopupItem {
+        PopupItem {
+            label: label.to_string(),
+            glyph: None,
+            enabled: true,
+            checked: false,
+            kind,
+        }
+    }
+
+    fn labels(items: Option<&[PopupItem]>) -> Option<Vec<&str>> {
+        items.map(|items| items.iter().map(|item| item.label.as_str()).collect())
+    }
+
+    /// 遅延サブメニュー（#1359）の下の階層を、引いてある中身から辿れること。
+    ///
+    /// ここが辿れないと、遅延項目の下の階層は**開いた直後から**経路解決に失敗し、選択・実行・
+    /// さらに下の階層を開くことがすべて黙って何もしなくなる。まだ引いていない key は辿れない
+    /// （`None`）——開く前に `open_submenu` が引くことが前提。
+    #[test]
+    fn items_of_follows_materialized_lazy_children() {
+        let root = vec![
+            item("plain", PopupItemKind::Command { id: 1 }),
+            item("lazy", PopupItemKind::LazySubmenu { key: 7 }),
+            item(
+                "eager",
+                PopupItemKind::Submenu(vec![item("inner", PopupItemKind::Command { id: 2 })]),
+            ),
+        ];
+        let mut materialized = HashMap::new();
+
+        assert_eq!(
+            labels(items_of(&root, &materialized, &[1])),
+            None,
+            "引く前の遅延項目は辿れない"
+        );
+
+        materialized.insert(
+            7,
+            vec![
+                item("here", PopupItemKind::Command { id: 3 }),
+                item("child", PopupItemKind::LazySubmenu { key: 8 }),
+            ],
+        );
+        materialized.insert(
+            8,
+            vec![item("grandchild", PopupItemKind::Command { id: 4 })],
+        );
+
+        assert_eq!(
+            labels(items_of(&root, &materialized, &[1])),
+            Some(vec!["here", "child"])
+        );
+        assert_eq!(
+            labels(items_of(&root, &materialized, &[1, 1])),
+            Some(vec!["grandchild"]),
+            "遅延項目の下の遅延項目も辿れる"
+        );
+        assert_eq!(
+            labels(items_of(&root, &materialized, &[2])),
+            Some(vec!["inner"]),
+            "従来のサブメニューは変わらず辿れる"
+        );
+        assert_eq!(
+            labels(items_of(&root, &materialized, &[0])),
+            None,
+            "コマンド項目の下は無い"
+        );
+    }
+
     /// `on_key` が使わなかったキーが `TranslateMessage` を通ること（#1410）。
     ///
     /// **`WM_CHAR` を作るのは `TranslateMessage` だけ**なので、ここが抜けると下の `WM_CHAR`

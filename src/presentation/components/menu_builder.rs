@@ -9,7 +9,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use crate::presentation::components::popup_menu::{self, MenuPopupStyle, PopupItem, PopupItemKind};
+use crate::presentation::components::popup_menu::{
+    self, LazySubmenuSource, MenuPopupStyle, PopupItem, PopupItemKind,
+};
 use crate::presentation::glyph_icon;
 use crate::presentation::theme::ColorTokens;
 
@@ -95,6 +97,8 @@ pub struct MenuBuilder {
     style: Option<MenuPopupStyle>,
     /// 中身を OS が `HMENU` へ埋めたか（[`mark_os_populated`](Self::mark_os_populated)）。
     os_populated: bool,
+    /// 遅延サブメニュー（#1359）の中身の供給側（[`with_lazy_source`](Self::with_lazy_source)）。
+    lazy_source: Option<std::rc::Rc<dyn LazySubmenuSource>>,
 }
 
 impl MenuBuilder {
@@ -116,6 +120,7 @@ impl MenuBuilder {
             items: Vec::new(),
             style: None,
             os_populated: false,
+            lazy_source: None,
         }
     }
 
@@ -126,6 +131,14 @@ impl MenuBuilder {
     /// 親にだけ与えればよい。
     pub fn with_style(mut self, style: MenuPopupStyle) -> Self {
         self.style = Some(style);
+        self
+    }
+
+    /// 遅延サブメニュー（[`add_lazy_submenu`](Self::add_lazy_submenu), #1359）の中身の供給側を
+    /// 与える。**ルートのビルダーにだけ**与える（[`show_popup`](Self::show_popup) が使うのは
+    /// ルートのもの。[`add_submenu`](Self::add_submenu) で挿した子のものは引き継がない）。
+    pub fn with_lazy_source(mut self, source: std::rc::Rc<dyn LazySubmenuSource>) -> Self {
+        self.lazy_source = Some(source);
         self
     }
 
@@ -279,6 +292,36 @@ impl MenuBuilder {
         self
     }
 
+    /// 中身を開くときに [`with_lazy_source`](Self::with_lazy_source) の供給側から引く
+    /// サブメニューを追加する（#1359）。`key` は供給側の識別子。
+    ///
+    /// # 標準メニューへ落ちたとき
+    ///
+    /// `HMENU` 側には**サブメニューでなく `fallback_id` のコマンド項目**として積む。標準の
+    /// `TrackPopupMenu` で中身を後から差し込むには `WM_INITMENUPOPUP` で同期的に埋めるしか
+    /// なく、遅い FS で UI スレッドが止まる（#1087）。自前ポップアップを作れなかったときだけの
+    /// 経路なので、「その項目自身を選ぶ」ことだけはできる形へ倒す。モデル側と `HMENU` 側の
+    /// 形がここだけ食い違うのはこのため。
+    pub fn add_lazy_submenu(mut self, key: usize, text: &str, fallback_id: usize) -> Self {
+        let wide_str = windows::core::HSTRING::from(text);
+        unsafe {
+            let _ = AppendMenuW(
+                self.h_menu,
+                MENU_ITEM_FLAGS(MF_STRING.0),
+                fallback_id,
+                PCWSTR(wide_str.as_ptr()),
+            );
+        }
+        self.items.push(PopupItem {
+            label: text.to_string(),
+            glyph: None,
+            enabled: true,
+            checked: false,
+            kind: PopupItemKind::LazySubmenu { key },
+        });
+        self
+    }
+
     pub fn add_separator(mut self) -> Self {
         unsafe {
             let _ = AppendMenuW(
@@ -337,7 +380,15 @@ impl MenuBuilder {
     pub(crate) unsafe fn show_popup(&self, window: HWND, x: i32, y: i32) -> usize {
         reset_cursor_to_arrow();
         if let Some(style) = self.style
-            && let Some(cmd) = unsafe { popup_menu::track(&self.items, style, window, (x, y)) }
+            && let Some(cmd) = unsafe {
+                popup_menu::track(
+                    &self.items,
+                    style,
+                    window,
+                    (x, y),
+                    self.lazy_source.as_deref(),
+                )
+            }
         {
             return cmd;
         }
@@ -606,6 +657,42 @@ mod tests {
             PopupItemKind::OsSubmenu(handle) => assert_eq!(handle, sub_menu),
             _ => panic!("OS が埋めたサブメニューとして積まれること"),
         }
+
+        drop(builder);
+        // SAFETY: 上で作った HMENU を、以後参照しないので破棄する。
+        unsafe {
+            let _ = DestroyMenu(h_menu);
+        }
+    }
+
+    /// 遅延サブメニュー（#1359）は、モデルでは遅延項目、`HMENU` では `fallback_id` のコマンド
+    /// 項目として積まれること。`HMENU` 側を空のサブメニューにすると、標準メニューへ落ちた
+    /// ときに中身の無い矢印項目になって何も選べない。
+    #[test]
+    fn a_lazy_submenu_is_lazy_in_the_model_and_a_command_in_the_hmenu() {
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyMenu, GetMenuItemCount, GetSubMenu};
+
+        let builder = MenuBuilder::new_popup()
+            .expect("HMENU を確保できること")
+            .add_lazy_submenu(42, "作業", 0x7501);
+        let h_menu = builder.h_menu;
+
+        match builder.items[0].kind {
+            PopupItemKind::LazySubmenu { key } => assert_eq!(key, 42),
+            _ => panic!("遅延サブメニューとして積まれること"),
+        }
+
+        assert_eq!(unsafe { GetMenuItemCount(Some(h_menu)) }, 1);
+        // SAFETY: 1 項目あることを上で確かめた位置を読む。
+        let (_, _, id) = unsafe { read_item_at(h_menu, 0) };
+        assert_eq!(
+            id as usize, 0x7501,
+            "標準メニューでは fallback_id のコマンド"
+        );
+        assert!(
+            unsafe { GetSubMenu(h_menu, 0) }.is_invalid(),
+            "標準メニューではサブメニューにしない"
+        );
 
         drop(builder);
         // SAFETY: 上で作った HMENU を、以後参照しないので破棄する。

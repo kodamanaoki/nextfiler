@@ -4,6 +4,7 @@ use crate::domain::config::AppConfig;
 use crate::domain::error::AppError;
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
+use crate::presentation::windows::window_state::cascade_dest_menu::{self, CascadeDestController};
 use crate::presentation::windows::window_state::{
     DialogPathCompletionController, OmnibarController, PreviewAdvanceController, WindowOpen,
     WindowState, file_operation_controller::FileOperationController,
@@ -356,6 +357,15 @@ pub unsafe fn handle(
                         // だけでモーダルを回さないので、`&mut WindowState` をそのまま渡せる。
                         ExpansionTarget::PathCompletion => {
                             OmnibarController::on_path_completion_ready(
+                                unsafe { &mut *state_ptr },
+                                completion.job_id,
+                                completion.result,
+                            );
+                        }
+                        // カスケード宛先メニュー（#1359）。受け箱へ入れてポップアップへ投函する
+                        // だけで、モーダルを回さず再入もしない。
+                        ExpansionTarget::CascadeDestMenu => {
+                            CascadeDestController::on_ready(
                                 unsafe { &mut *state_ptr },
                                 completion.job_id,
                                 completion.result,
@@ -771,6 +781,13 @@ pub unsafe fn handle(
             AppMessage::DialogPathCompletion(request) => {
                 if !state_ptr.is_null() {
                     DialogPathCompletionController::on_request(unsafe { &mut *state_ptr }, request);
+                }
+            }
+            // カスケード宛先メニュー（#1359）の列挙要求。ポップアップのモーダルループの中から
+            // 配られるが、ここは投入するだけでモーダルを回さない。
+            AppMessage::CascadeDestListing { key } => {
+                if !state_ptr.is_null() {
+                    CascadeDestController::on_listing_request(unsafe { &mut *state_ptr }, key);
                 }
             }
             AppMessage::BreadcrumbEditRequested => {
@@ -2114,6 +2131,20 @@ pub(crate) unsafe fn open_modal_dialog(
                 active_index,
                 sources,
                 tag_keys,
+            ),
+            Kind::TransferCascadeMenu {
+                is_move,
+                active_index,
+                sources,
+                tag_keys,
+            } => cascade_dest_menu::open(
+                hwnd,
+                cascade_dest_menu::CascadeTransfer {
+                    is_move,
+                    active_index,
+                    sources,
+                    tag_keys,
+                },
             ),
             Kind::ArchivePassword { request } => {
                 DirectoryListingController::open_archive_password(hwnd, *request)

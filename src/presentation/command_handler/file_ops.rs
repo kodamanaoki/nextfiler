@@ -368,6 +368,12 @@ dispatch_commands! {
     menu::IDM_TRANSFER_REGISTERED_MOVE => {
         FileOperationController::handle_transfer_to_registered_folder(state, window, true);
     }
+    menu::IDM_TRANSFER_CASCADE_COPY => {
+        FileOperationController::handle_transfer_to_cascade_menu(state, window, false);
+    }
+    menu::IDM_TRANSFER_CASCADE_MOVE => {
+        FileOperationController::handle_transfer_to_cascade_menu(state, window, true);
+    }
 
     // ===== ツリーフォーカス版（#878）。ツリー選択パスが対象。パス未選択時は no-op。 =====
     menu::IDM_TREE_INFO => {
@@ -667,7 +673,14 @@ impl FileOpsHandler {
             LayoutController::save_config(state, None);
         }
 
-        if let Some(path_str) = nav_path {
+        // ナビゲーション用には［階層から選ぶ…］を出さない（`action_label` が `None`）ので、
+        // `Cascade` は届かない（#1359）。
+        if let Some(
+            crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderPick::Path(
+                path_str,
+            ),
+        ) = nav_path
+        {
             let path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
             // アクティブペインはダイアログを閉じた**後**に読み直す（開く前の値だと、
             // モーダル中に切り替わっていたときに取り違える）。

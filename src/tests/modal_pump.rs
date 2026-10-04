@@ -237,6 +237,9 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         K::TransferReport { .. } => Some("TransferReport"),
         K::AttributeChange { .. } => Some("AttributeChange"),
         K::TimestampChange { .. } => Some("TimestampChange"),
+
+        // --- 自前ポップアップ（`popup_menu::session` のモーダルループ, #1359）。---
+        K::TransferCascadeMenu { .. } => Some("TransferCascadeMenu"),
     }
 }
 

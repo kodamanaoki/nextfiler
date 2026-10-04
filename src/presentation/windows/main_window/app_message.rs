@@ -332,6 +332,13 @@ pub enum AppMessage {
     /// [`WM_NF_PATH_COMPLETION_LISTING`] でダイアログへ転送する。同期送信（[`send_app_message`]）で
     /// 届く。
     DialogPathCompletion(DialogPathCompletionRequest),
+    /// カスケード宛先メニュー（#1359）のサブメニュー `key` の子フォルダーを列挙する要求。
+    ///
+    /// 投函するのはポップアップの受け箱（`cascade_dest_menu::CascadeInbox`）で、ポップアップの
+    /// モーダルループが主窓へ配る。主窓は FS を解決して列挙を投入し、完了を受け箱へ入れる。
+    CascadeDestListing {
+        key: usize,
+    },
     /// パンくずのシェブロン（または「…」）が押された（#825）。その階層の子フォルダーを
     /// フライアウトで出す。
     ///
@@ -958,6 +965,16 @@ pub enum ModalDialogKind {
         /// （#467）。門番（対象 FS の解決）は投函側で済んでいる。
         sources: Vec<crate::domain::file_system::TransferSource>,
         /// 転送追従の出所キー表。投函時に確定させて連れていく（#2069）。
+        tag_keys: crate::application::tag_follow::TagSourceKeys,
+    },
+    /// 登録フォルダーの階層ポップアップ（カスケード宛先メニュー, #1359）を転送先として開く。
+    ///
+    /// 載せ物は [`TransferToRegisteredFolder`](Self::TransferToRegisteredFolder) と同じで、
+    /// 宛先の選び方だけが違う。ダイアログではなく自前ポップアップのモーダルループを回す。
+    TransferCascadeMenu {
+        is_move: bool,
+        active_index: usize,
+        sources: Vec<crate::domain::file_system::TransferSource>,
         tag_keys: crate::application::tag_follow::TagSourceKeys,
     },
     /// 暗号化書庫の鍵の入力（#1397, ダイアログの投函は #1942）。

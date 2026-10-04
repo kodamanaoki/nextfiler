@@ -82,6 +82,10 @@ pub struct UIComponents {
     /// 受け取りは主窓の役目なので、完了をどのダイアログへ・どの親の綴りとして転送するかを
     /// ここに控える。モーダルは同時に 1 枚なので 1 本で足りる。
     pub dialog_path_completion: Option<DialogPathCompletionSlot>,
+    /// カスケード宛先メニュー（#1359）を出している間の控え。子フォルダーの列挙はポップアップの
+    /// モーダルループの外（主窓）で投入・受け取りするので、どのメニューのどのノード宛てかを
+    /// ここに持つ。メニューは同時に 1 枚なので 1 本。
+    pub cascade_dest: Option<super::cascade_dest_menu::CascadeDestSlot>,
     /// コマンドパレット（#42）で現在ドロップダウンに並んでいる実行対象の列（表示順）。
     /// COMBOBOX のリスト位置（`CB_GETCURSEL`）から実行対象を引くために保持する。
     /// itemdata ポインタの再解釈を避けるため、対応はこの並列 Vec で行う。

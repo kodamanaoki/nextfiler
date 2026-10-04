@@ -2860,7 +2860,14 @@ mod tests {
             state.services.file_operation_notifier.clone(),
         ));
 
-        dialog_service.push_registered_folder_result((Some("D:\\dest".to_string()), false));
+        dialog_service.push_registered_folder_result((
+            Some(
+                crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderPick::Path(
+                    "D:\\dest".to_string(),
+                ),
+            ),
+            false,
+        ));
 
         with_modal_pump(&mut state, |s, w| {
             FileOperationController::handle_transfer_to_registered_folder(s, w, false)
@@ -2886,7 +2893,14 @@ mod tests {
             state.services.file_operation_notifier.clone(),
         ));
 
-        dialog_service.push_registered_folder_result((Some("D:\\dest".to_string()), false));
+        dialog_service.push_registered_folder_result((
+            Some(
+                crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderPick::Path(
+                    "D:\\dest".to_string(),
+                ),
+            ),
+            false,
+        ));
 
         with_modal_pump(&mut state, |s, w| {
             FileOperationController::handle_transfer_to_registered_folder(s, w, true)

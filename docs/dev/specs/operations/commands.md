@@ -283,6 +283,8 @@ args = "$D $O"
 | `pin-folder` | `pin` `unpin` | ピン留めの切替 | ○ |
 | `copy-to-registered` | `transfer-copy` | 登録フォルダーへコピー | ○ |
 | `move-to-registered` | `transfer-move` | 登録フォルダーへ移動 | ○ |
+| `copy-to-folder-menu` | — | 登録フォルダーの階層から選んでコピー（#1359。既定キーなし） | ○ |
+| `move-to-folder-menu` | — | 登録フォルダーの階層から選んで移動（#1359。既定キーなし） | ○ |
 
 #### キーボード専用（パレット非掲載）
 
