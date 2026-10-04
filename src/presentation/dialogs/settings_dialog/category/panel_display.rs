@@ -1027,6 +1027,7 @@ mod tests {
             preview: Some(PreviewConfig {
                 advance_across_folders: Some(true),
                 slideshow_interval_secs: Some(99),
+                excludes: None,
             }),
             ..Default::default()
         };
