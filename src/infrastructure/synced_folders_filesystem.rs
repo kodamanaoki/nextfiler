@@ -12,7 +12,8 @@
 //!    OneDrive・iCloud for Windows 等がここに載る。`<id>\UserSyncRoots` の**値名が SID**で、
 //!    現ユーザーの SID の値だけが自分の同期ルートのパス（他ユーザー分は捨てる）。
 //! 2. **Dropbox の `info.json`**（補助）: Dropbox は Cloud Files に乗らない版があるため、
-//!    `%LOCALAPPDATA%\Dropbox\info.json` の `personal` / `business` を読む。
+//!    `info.json` の `personal` / `business` を読む。保存先は公式に `%LOCALAPPDATA%\Dropbox\` と
+//!    `%APPDATA%\Dropbox\` の 2 通りあるので両方を読む（同じパスは併合で 1 件になる）。
 //!
 //! ## UI スレッドを止めない
 //!
@@ -146,15 +147,27 @@ pub(crate) fn parse_dropbox_info(json: &str) -> Vec<SyncedFolder> {
         .collect()
 }
 
-/// `%LOCALAPPDATA%\Dropbox\info.json` から Dropbox のルートを読む。無ければ空。
+/// Dropbox の `info.json` の置き場所の候補（読む順）。Dropbox 公式の記述では Windows の保存先は
+/// `%LOCALAPPDATA%\Dropbox\info.json` と `%APPDATA%\Dropbox\info.json` の 2 通りで、
+/// 片方だけ読むともう片方に置く環境で同期フォルダーを取りこぼす。
+fn dropbox_info_candidates(local_app_data: Option<&Path>, app_data: Option<&Path>) -> Vec<PathBuf> {
+    [local_app_data, app_data]
+        .into_iter()
+        .flatten()
+        .map(|base| base.join("Dropbox").join("info.json"))
+        .collect()
+}
+
+/// Dropbox の `info.json`（両保存先）から Dropbox のルートを読む。無ければ空。
+/// 両方にあって同じパスを指す場合は [`merge_synced_folders`] が 1 件にまとめる。
 fn dropbox_roots() -> Vec<SyncedFolder> {
-    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
-        return Vec::new();
-    };
-    let file = Path::new(&base).join("Dropbox").join("info.json");
-    std::fs::read_to_string(file)
-        .map(|s| parse_dropbox_info(&s))
-        .unwrap_or_default()
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+    dropbox_info_candidates(local.as_deref(), roaming.as_deref())
+        .into_iter()
+        .filter_map(|file| std::fs::read_to_string(file).ok())
+        .flat_map(|s| parse_dropbox_info(&s))
+        .collect()
 }
 
 /// 重複判定用のキー（末尾区切りを除き、大小無視）。
@@ -241,6 +254,27 @@ mod tests {
         ] {
             assert!(parse_dropbox_info(json).is_empty(), "入力: {json:?}");
         }
+    }
+
+    /// 公式の 2 つの保存先をどちらも候補に入れる（APPDATA 側だけの環境で取りこぼさない）。
+    #[test]
+    fn dropbox_info_candidates_cover_local_and_roaming_app_data() {
+        let local = Path::new(r"C:\Users\a\AppData\Local");
+        let roaming = Path::new(r"C:\Users\a\AppData\Roaming");
+        assert_eq!(
+            dropbox_info_candidates(Some(local), Some(roaming)),
+            vec![
+                PathBuf::from(r"C:\Users\a\AppData\Local\Dropbox\info.json"),
+                PathBuf::from(r"C:\Users\a\AppData\Roaming\Dropbox\info.json"),
+            ]
+        );
+        assert_eq!(
+            dropbox_info_candidates(None, Some(roaming)),
+            vec![PathBuf::from(
+                r"C:\Users\a\AppData\Roaming\Dropbox\info.json"
+            )]
+        );
+        assert!(dropbox_info_candidates(None, None).is_empty());
     }
 
     #[test]
