@@ -5046,6 +5046,39 @@ mod tests {
         assert!(!enabled(menu::IDM_CLIPBOARD_PASTE, &pinned));
     }
 
+    /// 同期フォルダー一覧（`sync://`, #2440）は行ごとに FS を引く（コピーは通る）が、移動・削除は
+    /// 同期ルートそのものを動かす・消すので門番が断る。メニューでは**開かない**——
+    /// `rows_resolve_own_fs` が偽のまま、読み取り専用のカレントでは移動・削除が淡色になる
+    /// （押せるのに断られる、を作らない）。コピーは対象があれば押せる。
+    ///
+    /// このテストが縛るのは**述語の性質**（`rows_resolve_own_fs` 偽・カレント書き込み不可なら移動・
+    /// 削除が淡色、コピーは押せる）だけで、`sync://` からの材料の導出は通らない。導出は
+    /// `status_ui_controller` 側の同名テストが実カレントで縛る。
+    ///
+    /// **落ちる条件**: `needs_movable_target` / `needs_deletable_target` が `rows_resolve_own_fs`
+    /// 以外の材料（例: `has_target` だけ）で開くように変わる。
+    #[test]
+    fn move_and_delete_stay_closed_inside_the_synced_listing() {
+        let synced = CommandContext {
+            writable: false,
+            target_writable: false,
+            rows_resolve_own_fs: false,
+            in_recycle_bin: false,
+            ..full()
+        };
+        for id in [
+            menu::IDM_EDIT_MOVE,
+            menu::IDM_EDIT_DELETE,
+            menu::IDM_EDIT_DELETE_PERMANENT,
+        ] {
+            assert!(
+                !enabled(id, &synced),
+                "同期フォルダー一覧で id={id} が開いている"
+            );
+        }
+        assert!(enabled(menu::IDM_EDIT_COPY, &synced), "コピーは押せる");
+    }
+
     /// Shell 一覧（#2414）では、カレントの FS（`ShellFileSystem`）が書き込めなくても改名・一括
     /// リネーム・引き上げが押せる。実行側が行の実パスをローカル FS へ解くため。開くのはそこまでで、
     /// 複製・タイムスタンプ等（Shell 一覧の per-item 経路が無い）と、カレントへ書くもの（新規

@@ -1057,17 +1057,25 @@ impl MainWindowActions {
                             )
                             .add_separator()
                     } else {
+                        let builder = builder.add_icon_item(
+                            menu::IDM_EDIT_COPY,
+                            &crate::fl!("menu-edit-copy"),
+                            glyph::COPY,
+                        );
+                        // 移動は削除・名前の変更（下）と同じくレジストリの可否で淡色にする（#2440）。
+                        // 項目の id は `IDM_EDIT_CUT`（`IDM_EDIT_MOVE` と同じ処理へ配送）だが、
+                        // 可否の登録は `IDM_EDIT_MOVE` にしかないのでそちらで引く。常に有効で出すと、
+                        // 読み取り専用の場所や `sync://` 一覧で押せるのに断られる。
+                        let move_label = crate::fl!("menu-edit-move");
+                        let builder = if crate::presentation::command_registry::enabled(
+                            menu::IDM_EDIT_MOVE,
+                            &write_ctx,
+                        ) {
+                            builder.add_icon_item(menu::IDM_EDIT_CUT, &move_label, glyph::MOVE)
+                        } else {
+                            builder.add_disabled_item(menu::IDM_EDIT_CUT, &move_label)
+                        };
                         let builder = builder
-                            .add_icon_item(
-                                menu::IDM_EDIT_COPY,
-                                &crate::fl!("menu-edit-copy"),
-                                glyph::COPY,
-                            )
-                            .add_icon_item(
-                                menu::IDM_EDIT_CUT,
-                                &crate::fl!("menu-edit-move"),
-                                glyph::MOVE,
-                            )
                             // クリップボード（OS）へのコピー/切り取り（#872）。ペイン間転送の
                             // 上記 2 項目とは別動作で、Explorer など他アプリへ渡す。
                             .add_icon_item(
@@ -1443,11 +1451,15 @@ impl MainWindowActions {
                 // ただし pinned:// 一覧は例外扱い: `drag_source_local_paths` は各ピンの実体絶対パスを
                 // 通すが、ピンは別々の親フォルダーにあり得る。本シェルメニューは単一親前提のため、
                 // 疑似 FS たる pinned:// 一覧は従来メニューのまま（Issue の「疑似 FS は据え置き」に合わせる）。
-                let is_pinned_listing = crate::presentation::utils::is_pinned_root(
-                    state.ui.pane_manager.panes[idx].get_current_path(),
-                );
+                // sync:// 一覧（#2440）も除外する: 行は同期クライアントのルートで、シェルメニューの
+                // 削除・切り取り・改名の verb は移動・削除の門番を迂回して同期ルートを動かせる。
+                let rows_are_protected_listing = {
+                    let current = state.ui.pane_manager.panes[idx].get_current_path();
+                    crate::presentation::utils::is_pinned_root(current)
+                        || crate::presentation::utils::is_synced_root(current)
+                };
                 if has_selection
-                        && !is_pinned_listing
+                        && !rows_are_protected_listing
                         && let Some(paths) = FileOperationController::drag_source_local_paths(state)
                         // シェルが `HMENU` へ直接埋める中身は項目モデルを持たないため、
                         // このサブメニューだけは標準メニューで開く（#853 / #797）。
