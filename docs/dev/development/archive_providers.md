@@ -531,6 +531,16 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   展開サイズで事前に判定し、上限を超えるエントリはエラーにする。判定が健全なのは libunrar が
   出力を申告値（`DestUnpSize`）でクランプするため。結果として、上限を超える RAR エントリの
   プレビューはメタ表示に、その中の `.lnk` / `.url` は従来経路へフォールバックする。
+- **libunrar の利用はプロセス内で直列（#2451）**: libunrar のエラー状態はプロセスに 1 つ
+  （vendor の `global.hpp` の `ErrHandler`）で、`RAROpenArchiveEx` は rar でないと判定したときに
+  その時点のグローバル値から `OpenResult` を決める（`dll.cpp`）。並走する走査の失敗（誤鍵の
+  `RARX_BADPWD` など）が混ざり、ただの `.rar` が `ArchivePasswordIncorrect` や `Io` で返っていた。
+  書庫を開く入口 2 つ（`open_for_listing` / `open_for_processing`）が `static UNRAR` を取り、
+  書庫を閉じるまで持つ（`ensure_not_truncated` の前に手放す）。**libunrar を呼ぶコードを足すときは
+  必ずこの 2 つを通す。** 代償として、別の書庫どうしでも rar の操作はすべて 1 本に並ぶ——書庫からの
+  コピー（`open_read` はエントリごとに `read_entry`）・フォルダーサイズ・ネスト書庫の取り出しも
+  含み、NAS 上の rar の読み取りが止まっている間はローカルの rar の一覧・プレビューも待つ。
+  **錠の待ちは `cancel` を見ない**（キャンセルが効くのは錠を得た後）。
 - **失敗は `UnrarError::code` で分類する（#2141）**: unrar の読み口（エントリ走査）は
   `ArchiveSource` に乗らないので `SourceFailure` の記録は無く、`classify` がファイル側のコード
   （`EOpen` / `EClose` / `EWrite` / `ECreate`）を
