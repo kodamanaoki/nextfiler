@@ -437,6 +437,12 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     fn is_node_visible(&self, node: usize) -> bool {
         self.is_node_visible(node)
     }
+    fn set_tree_filter(&self, query: Option<&str>) {
+        self.set_tree_filter(query);
+    }
+    fn tree_filter_active(&self) -> bool {
+        self.tree_filter_active()
+    }
     fn reset_node_children(&self, node: usize) {
         self.reset_node_children(node);
     }

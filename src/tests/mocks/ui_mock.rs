@@ -1352,7 +1352,14 @@ impl TreeViewOperation for MockTreeView {
         self.model.borrow().is_node_expanded(node)
     }
     fn is_node_visible(&self, node: usize) -> bool {
-        self.model.borrow().visible_index_of(node).is_some()
+        self.model.borrow().is_structurally_visible(node)
+    }
+    fn set_tree_filter(&self, query: Option<&str>) {
+        self.model.borrow_mut().set_filter(query);
+    }
+    fn tree_filter_active(&self) -> bool {
+        use crate::application::item_model::ItemModel;
+        self.model.borrow().is_filtered()
     }
     fn reset_node_children(&self, node: usize) {
         self.model.borrow_mut().reset_node_children(node)

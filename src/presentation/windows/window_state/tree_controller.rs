@@ -4578,6 +4578,33 @@ mod tests {
         );
     }
 
+    /// 即時絞り込み（#1447）で表示から外れても、監視対象と展開状態の永続化は構造上の可視で
+    /// 判定し続ける。絞り込みは表示だけの層で、展開を畳んだのではない。
+    #[test]
+    fn watchable_and_persisted_nodes_ignore_tree_filter() {
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![(VirtualPath::from_string(r"C:\open"), dir_item(r"C:\open"))],
+        );
+        expand_and_load(&mut state, roots[0], vec![dir_item(r"C:\open")]);
+
+        let expanded_before = TreeController::collect_expanded_nodes(&state);
+        let watch_before = TreeController::watchable_tree_nodes(&state);
+        assert_eq!(expanded_before, vec![r"C:\open".to_string()]);
+        assert_eq!(watch_before.len(), 1);
+
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        tv.set_tree_filter(Some("一致しない語"));
+        assert!(tv.tree_filter_active());
+
+        assert_eq!(
+            TreeController::collect_expanded_nodes(&state),
+            expanded_before
+        );
+        assert_eq!(TreeController::watchable_tree_nodes(&state), watch_before);
+    }
+
     /// 並びは浅い順（同じ深さはパス順）で、上限を超えたぶんは**深い側**が落ちる。
     ///
     /// 順序は装飾ではない。復元は祖先から順に開く前提なので、深い枝を先に置いて truncate

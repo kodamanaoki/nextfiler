@@ -185,12 +185,13 @@ impl ItemListView {
             .is_some_and(|t| t.is_node_expanded(node))
     }
 
-    /// ノード `node` が可視ツリー上に存在するか（全祖先が展開済み。ビューポート可視とは別 #537）。
+    /// ノード `node` が構造上可視か（全祖先が展開済み。ビューポート可視とは別 #537）。
+    /// 即時絞り込み（#1447）とは無関係——監視対象収集と展開状態の永続化が使う。
     pub fn is_node_visible(&self, node: usize) -> bool {
         unsafe { state_mut(self.handle) }
             .and_then(|s| s.model.as_deref())
             .and_then(|m| m.as_tree())
-            .is_some_and(|t| t.visible_index_of(node).is_some())
+            .is_some_and(|t| t.is_structurally_visible(node))
     }
 
     /// 現在ユーザー選択（フォーカス）されているノードハンドル。ネイティブ TreeView の
