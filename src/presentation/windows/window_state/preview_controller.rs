@@ -6,7 +6,7 @@
 //! `ViewportRolesUpdater` と同じ陳腐化戦略を単一ターゲット向けに簡約したもの）。
 //!
 //! 表示面は右ドッキングペイン。幅/ON-OFF は `WindowConfig` へ永続化し（#796）、単一ファイル選択時は
-//! 内容プレビューの下に詳細情報（名前/種類/サイズ/更新日時/属性）を併記する。複数選択・非選択は
+//! 内容プレビューの下に詳細情報（名前/種類/サイズ/更新日時/属性）を併記する。複数マーク・非選択は
 //! ダイジェスト/フォルダー情報を表示する。
 //!
 //! ## 表示面は右ペインだけ（#1531）
@@ -29,7 +29,7 @@ use crate::presentation::components::menu;
 use crate::presentation::components::preview_host::{
     ImageOp, PreviewColors, PreviewContent, PreviewDetails, PreviewHost,
 };
-use crate::presentation::utils::format_size;
+use crate::presentation::utils::{SelectionSummary, format_size};
 use crate::presentation::windows::window_state::WindowState;
 use crate::presentation::windows::window_state::layout_state::{PreviewShown, PreviewTextSource};
 use crate::presentation::windows::window_state::popup_host::{self, PopupRequest};
@@ -115,9 +115,27 @@ impl PreviewController {
     }
 
     /// 選択・一覧が変わったときに呼ぶ。プレビュー表示中なら選択状態に応じて表示を切り替える（#796）:
-    /// - 2 件以上選択 → 「N 個選択・合計サイズ」ダイジェスト。
-    /// - 単一ファイル → 内容プレビュー（非同期）＋詳細情報（同期）。
-    /// - フォルダー/対象なし → フォルダー情報（アイコン＋名前＋項目数）。
+    /// - 2 件以上マーク（チェック）→ 「N 個選択・合計サイズ」ダイジェスト。
+    /// - マーク 0〜1 件でカーソルがファイル → 内容プレビュー（非同期）＋詳細情報（同期）。
+    /// - カーソルがフォルダー/対象なし → フォルダー情報（アイコン＋名前＋項目数）。
+    ///
+    /// ## ダイジェストはステータスバーと同じ要約から作る（#2430）
+    ///
+    /// 件数と合計サイズは [`selection_summary`] をそのまま使う。ステータスバーの「N 個選択」と
+    /// 同じ値（マークがあればマーク、無ければカーソル行。`..` は数えない＝操作の対象と同じ集合,
+    /// #2424）なので、両者の基準が割れない。以前はハイライト選択（`get_selected_item_indices`）を
+    /// 集めており、ハイライトは実質カーソル行 1 件なので、何行マークしてもダイジェストにならな
+    /// かった。要約は実ビューでマークの世代ごとにキャッシュされ、カーソル移動のたびに呼んでも
+    /// 一覧の総件数を走査しない。
+    ///
+    /// マークが 1 件のときはダイジェストにせず**カーソル行**を出す。マーク行に固定すると、1 件
+    /// マークした後はカーソルを動かしてもプレビューが追随しなくなる。
+    ///
+    /// **モック越しのテストはハイライトとマークを区別できない**（`MockListView` の
+    /// `get_selected_item_indices` はチェック集合を返す）。テストは `selection_summary` を読んだこと
+    /// で集合の出どころを固定している。
+    ///
+    /// [`selection_summary`]: crate::presentation::components::specs::ListViewOperation::selection_summary
     ///
     /// ## 呼び出し元は 2 系統ある（#1569）
     ///
@@ -140,23 +158,15 @@ impl PreviewController {
             return;
         }
 
-        // 選択（is_selected）とフォーカスのスナップショットを収集する。借用はこのブロックで閉じ、
+        // 操作対象の要約とフォーカスのスナップショットを収集する。借用はこのブロックで閉じ、
         // 以後の分岐が state を可変借用できるようにする。ParentDir（`..`）は常に除外する。
-        let mut selected: Vec<FileItem> = Vec::new();
+        let mut summary = SelectionSummary::default();
         let mut focused: Option<FileItem> = None;
         {
             let tab = state.ui.pane_manager.panes[pane_index].active_tab();
             if let Some(lv) = tab.list_view.as_ref() {
-                // ハイライト選択（チェック集合ではない）を対象にする。選択数ぶんだけ走査するので
-                // 大規模フォルダーでも軽い。`..` は常に除外する。
-                for idx in lv.get_selected_item_indices() {
-                    if idx >= 0
-                        && let Some(it) = lv.item_at(idx as usize)
-                        && it.file_type != FileType::ParentDir
-                    {
-                        selected.push(it);
-                    }
-                }
+                // ステータスバーと同じ要約（マーク、無ければカーソル行。#2430）。
+                summary = lv.selection_summary();
                 focused = lv
                     .get_focused_item_index()
                     .and_then(|index| lv.item_at(index as usize))
@@ -165,7 +175,7 @@ impl PreviewController {
         }
 
         // いま出すべきものを 1 値に確定し、直前に出したものと同じなら何もしない（#1569）。
-        let shown = Self::desired_content(state, pane_index, &selected, focused.as_ref());
+        let shown = Self::desired_content(state, pane_index, summary, focused.as_ref());
         if state.ui.layout_state.preview_shown.as_ref() == Some(&shown) {
             return;
         }
@@ -174,17 +184,15 @@ impl PreviewController {
         // 越境の着地のどれもここを通る。
         super::SlideshowController::on_preview_changed(state);
 
-        // 複数選択 → ダイジェスト。旧要求は無効化して遅延結果の混入を防ぐ。
-        if selected.len() >= 2 {
+        // 2 件以上マーク → ダイジェスト。旧要求は無効化して遅延結果の混入を防ぐ。
+        if summary.count >= 2 {
             Self::invalidate(state);
-            Self::show_multi_digest(state, &selected);
+            Self::show_multi_digest(state, summary);
             return;
         }
 
-        // 単一選択があればそれを、無ければフォーカス項目を対象にする。
-        let target = selected.into_iter().next().or(focused);
-
-        match target {
+        // マーク 0〜1 件はフォーカス項目を対象にする。
+        match focused {
             // 単一ファイル: 内容＋詳細を表示する。
             Some(item) if !item.file_type.is_dir() => {
                 Self::show_file(state, pane_index, item);
@@ -199,28 +207,24 @@ impl PreviewController {
     }
 
     /// この選択状態で出すべき内容の同一性（#1569）。分岐は `update_for_selection` の描画側と
-    /// **同じ順序**でなぞる（複数選択 → 単一ファイル → フォルダー/対象なし）。
+    /// **同じ順序**でなぞる（2 件以上マーク → 単一ファイル → フォルダー/対象なし）。
     fn desired_content(
         state: &WindowState,
         pane_index: usize,
-        selected: &[FileItem],
+        summary: SelectionSummary,
         focused: Option<&FileItem>,
     ) -> PreviewShown {
-        if selected.len() >= 2 {
+        if summary.count >= 2 {
             return PreviewShown::Multi {
-                count: selected.len(),
-                total_size: selected
-                    .iter()
-                    .filter(|it| !it.file_type.is_dir())
-                    .map(|it| it.size)
-                    .sum(),
+                count: summary.count,
+                total_size: summary.size,
             };
         }
         // どの一覧を見ているかも鍵に含める。項目の `path` だけでは、接続情報を持たない FS
         // （SFTP/FTP のリモート絶対パス）で別ホストの同名同サイズのファイルと衝突する。
         let pane = &state.ui.pane_manager.panes[pane_index];
         let folder_url = pane.get_current_path().to_canonical_url();
-        match selected.first().or(focused) {
+        match focused {
             Some(item) if !item.file_type.is_dir() => PreviewShown::File {
                 folder_url,
                 path: item.path.clone(),
@@ -380,19 +384,13 @@ impl PreviewController {
         Self::submit_preview(state, request, keep_encoding);
     }
 
-    /// 複数選択のダイジェスト（件数＋合計サイズ）を中央表示する。詳細ストリップは消す。
-    fn show_multi_digest(state: &mut WindowState, selected: &[FileItem]) {
-        let count = selected.len();
-        // 合計サイズはファイルのみ（フォルダーはサイズを持たない）。
-        let total: u64 = selected
-            .iter()
-            .filter(|it| !it.file_type.is_dir())
-            .map(|it| it.size)
-            .sum();
+    /// 複数マークのダイジェスト（件数＋合計サイズ）を中央表示する。詳細ストリップは消す。
+    /// 合計サイズはファイルのみ（フォルダーはサイズを持たない。[`SelectionSummary::size`]）。
+    fn show_multi_digest(state: &mut WindowState, summary: SelectionSummary) {
         let msg = crate::fl!(
             "preview-multi",
-            count = count.to_string(),
-            size = format_size(total)
+            count = summary.count.to_string(),
+            size = format_size(summary.size)
         );
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_details(None);
@@ -2070,31 +2068,206 @@ mod tests {
     /// 件数が変われば出し直し、内訳だけが入れ替わって合計が同じなら出し直さない。
     #[test]
     fn the_multi_selection_digest_is_keyed_by_count_and_total_size() {
-        let two = PreviewController::desired_content(
-            &state_with_preview_open(),
-            0,
-            &[mk_item("a.txt"), mk_item("b.txt")],
-            None,
-        );
-        let two_other_names = PreviewController::desired_content(
-            &state_with_preview_open(),
-            0,
-            &[mk_item("c.txt"), mk_item("d.txt")],
-            None,
-        );
-        let three = PreviewController::desired_content(
-            &state_with_preview_open(),
-            0,
-            &[mk_item("a.txt"), mk_item("b.txt"), mk_item("c.txt")],
-            None,
-        );
+        let summary = |count, size| SelectionSummary {
+            count,
+            size,
+            has_file: true,
+        };
+        let digest = |s| {
+            PreviewController::desired_content(
+                &state_with_preview_open(),
+                0,
+                s,
+                Some(&mk_item("cursor.txt")),
+            )
+        };
+        let two = digest(summary(2, 10));
+        let three = digest(summary(3, 10));
+        let two_larger = digest(summary(2, 11));
 
-        assert!(matches!(two, PreviewShown::Multi { count: 2, .. }));
+        assert!(matches!(
+            two,
+            PreviewShown::Multi {
+                count: 2,
+                total_size: 10
+            }
+        ));
         assert_eq!(
-            two, two_other_names,
+            two,
+            digest(summary(2, 10)),
             "件数も合計サイズも同じなら同じダイジェスト＝出し直さない"
         );
         assert_ne!(two, three, "件数が変われば出し直すこと");
+        assert_ne!(two, two_larger, "合計サイズが変われば出し直すこと");
+    }
+
+    // ─── ダイジェストはマーク基準（#2430）─────────────────────────────────
+
+    fn sized(name: &str, size: u64) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            std::path::PathBuf::from(format!("C:\\{name}")),
+            FileType::File,
+            size,
+            None,
+            0,
+        )
+    }
+
+    /// `MockListView` のマーク・カーソル・呼び出し記録・モデルを覗く Arc。
+    struct MarkObserver {
+        checked_indices: std::sync::Arc<std::sync::Mutex<Vec<i32>>>,
+        selected_index: std::sync::Arc<std::sync::Mutex<Option<i32>>>,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        model_items: std::sync::Arc<std::sync::Mutex<Vec<FileItem>>>,
+    }
+
+    /// 観測用の Arc を握った `MockListView` をペイン 0 に差し込み、`items` を列挙する。
+    fn state_with_marks(items: Vec<FileItem>) -> (WindowState, MarkObserver) {
+        let mut state = create_test_state();
+        let mock = crate::tests::mocks::MockListView::new();
+        let observer = MarkObserver {
+            checked_indices: mock.checked_indices.clone(),
+            selected_index: mock.selected_index.clone(),
+            calls: mock.calls.clone(),
+            model_items: mock.model_items.clone(),
+        };
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+        state.ui.layout_state.preview_visible = true;
+        let first = items[0].name.clone();
+        navigate(&mut state, items, &first);
+        (state, observer)
+    }
+
+    fn mark(observer: &MarkObserver, marks: &[i32], cursor: i32) {
+        *observer.checked_indices.lock().unwrap() = marks.to_vec();
+        *observer.selected_index.lock().unwrap() = Some(cursor);
+    }
+
+    /// 2 件以上マークするとカーソルがどこにあってもダイジェストになり、件数とサイズは
+    /// ステータスバーと同じ要約（`selection_summary`）の値であること。
+    ///
+    /// モックの `get_selected_item_indices` はチェック集合を返すので、ハイライトを集める旧実装も
+    /// 件数だけなら通ってしまう。**要約を読んだこと**を呼び出し記録で固定する（実ビューの要約が
+    /// ハイライトでなくマークを数えることは `selection_ops::tests` が守る）。
+    #[test]
+    fn marks_drive_the_digest_even_when_the_cursor_is_elsewhere() {
+        let (mut state, observer) = state_with_marks(vec![
+            sized("a.txt", 1),
+            sized("b.txt", 20),
+            sized("c.txt", 300),
+            sized("d.txt", 4000),
+        ]);
+        mark(&observer, &[0, 1, 2], 3);
+        observer.calls.lock().unwrap().clear();
+
+        selection_changed(&mut state);
+        let read_summary = observer
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "selection_summary");
+
+        assert_eq!(
+            shown(&state),
+            &PreviewShown::Multi {
+                count: 3,
+                total_size: 321
+            },
+            "カーソル行（d.txt）ではなくマーク 3 件のダイジェストを出すこと"
+        );
+        let status_bar = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("一覧がある")
+            .selection_summary();
+        assert_eq!(
+            (status_bar.count, status_bar.size),
+            (3, 321),
+            "ステータスバーと同じ値"
+        );
+        assert!(
+            read_summary,
+            "ダイジェストはステータスバーと同じ要約から作ること"
+        );
+    }
+
+    /// マークが 1 件だけならダイジェストにせず、カーソル行を出すこと（マーク行に固定しない）。
+    #[test]
+    fn a_single_mark_still_previews_the_cursor_row() {
+        let (mut state, observer) = state_with_marks(vec![
+            sized("a.txt", 1),
+            sized("b.txt", 20),
+            sized("c.txt", 300),
+        ]);
+        mark(&observer, &[0], 2);
+
+        selection_changed(&mut state);
+
+        match shown(&state) {
+            PreviewShown::File { name, .. } => assert_eq!(name, "c.txt", "カーソル行を出すこと"),
+            other => panic!("単一ファイルのプレビューになること: {other:?}"),
+        }
+    }
+
+    /// `..` とファイル 1 件のマークはダイジェストにしないこと。`..` は操作の対象にもステータス
+    /// バーの件数にも入らない（1 件）ので、ダイジェストの「2 件以上」もそれに揃える。
+    #[test]
+    fn a_mark_on_the_parent_dir_does_not_count_toward_the_digest() {
+        let parent = FileItem::new(
+            "..".to_string(),
+            std::path::PathBuf::from("C:\\"),
+            FileType::ParentDir,
+            0,
+            None,
+            0,
+        );
+        let (mut state, observer) =
+            state_with_marks(vec![parent, sized("a.txt", 1), sized("b.txt", 20)]);
+        assert_eq!(
+            observer
+                .model_items
+                .lock()
+                .unwrap()
+                .first()
+                .map(|it| it.file_type),
+            Some(FileType::ParentDir),
+            "前提: 先頭が `..` の一覧になっていること"
+        );
+        mark(&observer, &[0, 1], 2);
+
+        selection_changed(&mut state);
+
+        match shown(&state) {
+            PreviewShown::File { name, .. } => assert_eq!(name, "b.txt", "カーソル行を出すこと"),
+            other => panic!("`..` を数えてダイジェストにしないこと: {other:?}"),
+        }
+    }
+
+    /// マークを外して 0 件に戻すと、ダイジェストからカーソル行の単一プレビューへ戻ること。
+    #[test]
+    fn clearing_the_marks_goes_back_to_the_cursor_row() {
+        let (mut state, observer) = state_with_marks(vec![
+            sized("a.txt", 1),
+            sized("b.txt", 20),
+            sized("c.txt", 300),
+        ]);
+        mark(&observer, &[0, 1], 2);
+        selection_changed(&mut state);
+        assert!(matches!(
+            shown(&state),
+            PreviewShown::Multi { count: 2, .. }
+        ));
+
+        mark(&observer, &[], 2);
+        selection_changed(&mut state);
+
+        match shown(&state) {
+            PreviewShown::File { name, .. } => assert_eq!(name, "c.txt"),
+            other => panic!("単一ファイルのプレビューへ戻ること: {other:?}"),
+        }
     }
 
     /// 対象なし（空フォルダー）では現在フォルダーの情報を出し、フォルダーが変われば追随すること。
