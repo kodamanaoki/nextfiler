@@ -6,6 +6,9 @@
 //! 展開/折りたたみと多いが、判定をこの 1 か所に集めておけば入口が増えても取りこぼさない
 //! （入口ごとにガードを書くと入口を足すたびに再発する, #1274）。
 //!
+//! 取り外し中のドライブ（#1495）配下もここで除く。NextFiler 自身が握る監視ハンドルが
+//! 「使用中」で取り外しを拒否させるため、取り外し要求の前に全窓で監視方針を張り直す。
+//!
 //! # 一時停止は保存しない
 //!
 //! [`paused`](WatchState::is_paused) はセッション限りの状態で、config へ書かない。大量の
@@ -55,11 +58,14 @@ impl WatchState {
 
     /// `path` に監視を張ってよいか。
     ///
-    /// 一時停止が最優先で、以下は設定（除外パターン → 項目数閾値）に委ねる。`item_count` は
+    /// 一時停止が最優先で、次に取り外し中のドライブ配下を除き（#1495。NextFiler 自身の監視ハンドルが
+    /// 取り外しを拒否させないため）、以下は設定（除外パターン → 項目数閾値）に委ねる。`item_count` は
     /// **分かっている場合だけ** `Some` を渡す（一覧は表示中モデルの件数を知っているが、
     /// ツリーのノードは知らない）。
     pub fn allows(&self, path: &Path, item_count: Option<usize>) -> bool {
-        !self.paused && self.tuning.allows(path, item_count)
+        !self.paused
+            && !crate::application::removable_drives::is_ejecting_path(path)
+            && self.tuning.allows(path, item_count)
     }
 
     /// 設定を取り込む。**監視を張り直す必要があるなら `true`**。
@@ -98,6 +104,21 @@ mod tests {
         assert!(!state.allows(Path::new(r"C:\work"), Some(0)));
         assert!(!state.toggle_paused());
         assert!(state.allows(Path::new(r"C:\work"), Some(0)));
+    }
+
+    /// 取り外し中のドライブ配下には監視を張らず、解放すれば張れる。グローバル状態を使うので
+    /// 他テストと衝突しないドライブ文字（Q）を使う。
+    #[test]
+    fn ejecting_drive_blocks_watch_until_released() {
+        use crate::application::removable_drives::{begin_ejecting, end_ejecting};
+        let state = WatchState::new(&AppConfig::default());
+        assert!(begin_ejecting('Q').is_some());
+        let blocked = !state.allows(Path::new(r"Q:\a"), Some(0));
+        let others_ok = state.allows(Path::new(r"C:\a"), Some(0));
+        end_ejecting(&['Q']);
+        assert!(blocked, "取り外し中のドライブ配下は監視しない");
+        assert!(others_ok, "他のドライブは巻き込まない");
+        assert!(state.allows(Path::new(r"Q:\a"), Some(0)));
     }
 
     /// 設定は起動時から効く（`new` が解決済みのチューニングを持つ）。

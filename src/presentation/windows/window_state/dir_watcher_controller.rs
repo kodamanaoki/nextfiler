@@ -344,7 +344,7 @@ impl DirWatcherController {
     /// 一覧は全ペインを再列挙し（アクティブでないペインも止まっていたので同じだけ古い）、
     /// ツリーは監視対象と同じノードの子を取り直す。どちらも既存の非同期経路
     /// （列挙ジョブ / 展開ジョブ）に乗せるので UI スレッドは止まらない。
-    fn resync_after_resume(state: &mut WindowState, window: HWND) {
+    pub(crate) fn resync_after_resume(state: &mut WindowState, window: HWND) {
         for pane_index in 0..state.ui.pane_manager.panes.len() {
             let _ = NavigationController::refresh_pane(state, pane_index, None);
         }

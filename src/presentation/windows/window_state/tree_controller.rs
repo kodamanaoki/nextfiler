@@ -2951,6 +2951,26 @@ impl TreeController {
             .is_some_and(|tv| tv.node_children(h_section).contains(&node))
     }
 
+    /// そのノードが「ドライブ」セクション（`drives://`）直下のドライブ行か（#1495）。
+    ///
+    /// [`is_pinned_section_node`](Self::is_pinned_section_node) と同じく**構造で判定**する。
+    /// ピン留めした `E:\` は `pinned://` の子でありドライブ行ではないので、vpath が同じでも
+    /// 偽になる（取り外しの項目を出さない）。
+    pub fn is_drives_section_node(state: &WindowState, node: NodeHandle) -> bool {
+        let drives_root = VirtualPath::Physical(PathBuf::from(
+            crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH,
+        ));
+        let Some(h_drives) = Self::find_tree_item_by_virtual_path(state, &drives_root) else {
+            return false;
+        };
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .is_some_and(|tv| tv.node_children(h_drives).contains(&node))
+    }
+
     /// 「ピン留め」セクション（`pinned://`, #657）から `pin_path`（正規 URL）一致のピンノードを
     /// 差分削除する。`add_pin_to_tree` と同じく `rebuild_tree_roots` を使わずツリー全体の
     /// 展開状態・現在の選択を保つ（`remove_child` は選択ノードを維持したまま再描画する）。
@@ -5305,6 +5325,42 @@ mod tests {
         for (node, expected, why) in cases {
             assert_eq!(
                 TreeController::is_pinned_section_node(&state, *node),
+                *expected,
+                "{why}"
+            );
+        }
+    }
+
+    /// ドライブ行の判定も**構造**（`drives://` セクション直下か）で行う（#1495）。
+    /// ピン留めした同じドライブルートや見出し自身は、vpath が同じでも偽。
+    #[test]
+    fn is_drives_section_node_is_structural() {
+        use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![
+                section_root(PINNED_ROOT_PATH),
+                section_root(DRIVES_ROOT_PATH),
+            ],
+        );
+        let pinned = expand_and_load(&mut state, roots[0], vec![dir_item("E:\\")]);
+        let drives = expand_and_load(&mut state, roots[1], vec![dir_item("E:\\")]);
+
+        let cases: &[(NodeHandle, bool, &str)] = &[
+            (drives[0], true, "drives:// 直下のドライブ行"),
+            (
+                pinned[0],
+                false,
+                "pinned:// 直下の同じ E:\\ はドライブ行ではない",
+            ),
+            (roots[1], false, "見出し自身はドライブ行ではない"),
+        ];
+        for (node, expected, why) in cases {
+            assert_eq!(
+                TreeController::is_drives_section_node(&state, *node),
                 *expected,
                 "{why}"
             );

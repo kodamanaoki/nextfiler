@@ -477,6 +477,41 @@ pub unsafe fn handle(
                     );
                 }
             }
+            // 取り外し（#1495）で監視方針が変わった。要求元以外の窓が張り直す。
+            AppMessage::ReapplyWatchPolicy { resync } => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    DirWatcherController::reapply_watch_policy(state, hwnd);
+                    if resync {
+                        DirWatcherController::resync_after_resume(state, hwnd);
+                    }
+                }
+            }
+            // ドライブバー・ツリーの右クリック（#1495）。取り外しの入口の 1 つ。
+            AppMessage::EjectDriveRequested { drive } => {
+                if !state_ptr.is_null() {
+                    crate::presentation::windows::window_state::EjectController::start(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        drive,
+                    );
+                }
+            }
+            AppMessage::DriveEjectFinished {
+                drive,
+                letters,
+                result,
+            } => {
+                if !state_ptr.is_null() {
+                    crate::presentation::windows::window_state::EjectController::on_finished(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        drive,
+                        &letters,
+                        result,
+                    );
+                }
+            }
             AppMessage::TreeFsChanged => {
                 if !state_ptr.is_null() {
                     unsafe {

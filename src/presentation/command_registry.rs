@@ -233,6 +233,12 @@ pub struct CommandContext {
     /// （`.lnk`）はシェルのローカルパスを指す仕組みなので、クラウド／アーカイブ／疑似 FS を
     /// 開いているときは生成先にできない。`writable` では弾けない（クラウドは書き込み可）。
     pub local_dest: bool,
+    /// アクティブペインのカレントが**ローカルのドライブ文字パス**（`E:\…`）にあり、そのドライブが
+    /// 取り外し可能と判定済み（#1495）。ドライブの安全な取り外しの有効条件。
+    ///
+    /// 判定の I/O は背景スレッドが済ませたキャッシュ（`application::removable_drives`）を
+    /// 読むだけで、パスの形の判定と合わせて UI スレッドで払ってよい軽さ（ホットパスで埋める）。
+    pub drive_ejectable: bool,
     /// アクティブペインのカレントが**ごみ箱の文脈**か（#1326 / #1586）。ごみ箱（シェル名前
     /// 空間）とその配下に加え、**ごみ箱を基点にした検索結果**（`search://`）でも真になる。
     ///
@@ -497,6 +503,11 @@ fn needs_local_dest(ctx: &CommandContext) -> bool {
 /// （クラウド／アーカイブ／疑似 FS には対応する実体が無い）。
 fn needs_local_folder(ctx: &CommandContext) -> bool {
     ctx.local_dest
+}
+/// カレントがローカルのドライブ文字パスで、そのドライブが取り外し可能と判定済みのときだけ有効
+/// （ドライブの安全な取り外し, #1495）。
+fn needs_ejectable_drive(ctx: &CommandContext) -> bool {
+    ctx.drive_ejectable
 }
 /// 操作対象があり、かつカレントが**実体のあるフォルダー**のときだけ有効
 /// （ファイルの分割 / 結合, #868）。
@@ -1862,6 +1873,23 @@ pub const COMMANDS: &[Command] = &[
         scope: Scope::Any,
         category: Category::FileOps,
         enabled: needs_local_folder,
+        checked: None,
+    },
+    // ドライブの安全な取り外し（#1495）。対象はカレントフォルダーのあるドライブ。ローカルの
+    // ドライブ文字パスで、背景で「取り外し可能」と判定済みのときだけ有効（判定はキャッシュを読む
+    // だけで、UI スレッドで I/O はしない）。
+    Command {
+        id: menu::IDM_EJECT_DRIVE,
+        name: "eject-drive",
+        name_key: "cmd-eject-drive",
+        menu_key: Some("menu-eject-drive"),
+        // 「ツール」系（#877 / #940 / #941）と同じくコマンドバーには載せない。
+        glyph: None,
+        aliases: &["eject", "safely-remove"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_ejectable_drive,
         checked: None,
     },
     // エクスプローラーで開く（#1360）。ターミナルと同じくカレントフォルダーが対象で、
@@ -4600,6 +4628,8 @@ mod tests {
             clipboard_has_files: true,
             has_real_dest: true,
             local_dest: true,
+            // 取り外し可能なドライブ上（#1495）。
+            drive_ejectable: true,
             // ごみ箱を開いている状態（#1326）。復元系はここが偽だと無効になる。
             in_recycle_bin: true,
             // 検索結果ロケーション（#2261）は `has_real_dest: true` の「揃った状態」とは
@@ -5292,6 +5322,20 @@ mod tests {
             ..full()
         };
         assert!(!enabled(menu::IDM_TOOLS_OPEN_TERMINAL, &cloud));
+    }
+
+    /// ドライブの安全な取り外し（#1495）は、カレントが取り外し可能なドライブ上でないと無効。
+    #[test]
+    fn eject_drive_requires_an_ejectable_drive() {
+        let cmd = COMMANDS
+            .iter()
+            .find(|c| c.id == menu::IDM_EJECT_DRIVE)
+            .expect("eject-drive is registered");
+        assert!((cmd.enabled)(&full()));
+        assert!(!(cmd.enabled)(&CommandContext {
+            drive_ejectable: false,
+            ..full()
+        }));
     }
 
     /// 「カレントフォルダーを外部で開く」3 コマンド（#877 / #1360）は**同じ**有効条件で動く。

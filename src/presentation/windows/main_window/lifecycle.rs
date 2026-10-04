@@ -396,6 +396,9 @@ pub unsafe fn handle(
                     log::info!("Token refresh timer started at window creation");
                 }
 
+                // 取り外し可能なドライブの初回判定（#1495）。背景で調べる（多重は 1 本に畳まれる）。
+                crate::presentation::windows::window_state::EjectController::refresh_ejectable_async();
+
                 // 表示中ローカルフォルダーの存在確認タイマー (#552) を常時起動する。親より上の
                 // 階層の外部削除は監視 (#536/#552 parent_watcher) では検知できないため、1 秒ごとに
                 // 全ペインのフォルダー存在を確認し、消えていれば最寄りの祖先へフォールバックする。
@@ -502,6 +505,15 @@ pub unsafe fn handle(
                 && !state_ptr.is_null()
             {
                 let state = unsafe { &mut *state_ptr };
+                // 取り外し（#1495）: 消えたドライブを「取り外し中」から外し、取り外し可否の
+                // キャッシュを背景で調べ直す。`list_drives` は論理ドライブのビットマスクを
+                // 読むだけ（ブロックしない）。判定の I/O は背景スレッドでしか走らせない。
+                if let Ok(drives) = crate::infrastructure::local_filesystem::query::list_drives() {
+                    crate::application::removable_drives::retain_ejecting_present(
+                        drives.iter().filter_map(|d| d.chars().next()),
+                    );
+                }
+                crate::presentation::windows::window_state::EjectController::refresh_ejectable_async();
                 TreeController::refresh_drives_section(state, hwnd);
                 StatusUiController::refresh_drive_bar_items(state);
                 // ホーム（#681）のドライブカードも同じ真実（`list_drives()`）から作り直す。

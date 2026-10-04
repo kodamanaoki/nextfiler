@@ -749,6 +749,12 @@ define_menu_ids! {
     /// 右クリックから起動）。
     IDM_TOOLS_OPEN_IN_EXPLORER;
 
+    /// 現在のドライブを安全に取り外す（#1495）。対象はアクティブペインの**カレントフォルダーが
+    /// あるドライブ**で、選択項目は見ない。ローカルのドライブ文字パスで、そのドライブが
+    /// 取り外し可能と判定済みのときだけ有効。入口は `EjectController::start` に合流する。
+    /// 既定キーは持たない（メニューとコマンドパレットから起動）。
+    IDM_EJECT_DRIVE;
+
     /// ファイル検証（#643）。選択ファイルの MD5 / SHA-1 / SHA-256 を計算し、既知のハッシュを
     /// 貼り付けて一致を判定する。対象は選択中の**ファイル**（フォルダーと `..` は除く）で、
     /// `open_read` を持つ FS すべて（ローカル / アーカイブ内 / クラウド / 接続型）が対象。
@@ -1386,6 +1392,10 @@ const MENUBAR: &[MenuSection] = &[
             // 開き方で」という並びにする。
             MenuNode::Item(IDM_TOOLS_OPEN_TERMINAL_ADMIN),
             MenuNode::Item(IDM_TOOLS_OPEN_IN_EXPLORER),
+            MenuNode::Separator,
+            // ドライブの安全な取り外し（#1495）。端末系とは性質が違う（デバイス操作）ので
+            // 区切りを挟む。
+            MenuNode::Item(IDM_EJECT_DRIVE),
             MenuNode::Separator,
             // 分割・結合（#868）。既定のキー割当を持たないので、ここが唯一の常設の入口
             // （ほかはコマンドパレットと `[keybindings]` での任意割当）。低頻度の操作ほど
