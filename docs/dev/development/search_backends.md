@@ -38,7 +38,7 @@ Infrastructure
     └── クラウド基底（#652 / #1301）。SearchBaseResolver で基底 FS を引き、その能力宣言に
         従ってサーバーサイド検索と再帰走査を選ぶ。
   ConnectionSearchBackend           src/infrastructure/search_filesystem.rs
-    └── 接続型基底（#1388）。SearchBaseResolver で基底 FS を引き、再帰走査だけで集める。
+    └── 接続型基底（#1388）。LocationFileSystemResolver で基底 FS を引き、再帰走査だけで集める。
   RecycleBinSearchBackend           src/infrastructure/search_filesystem.rs
     └── ごみ箱基底（#1586）。ShellFileSystem の SearchableFileSystem に平坦な列挙を任せる。
   EverythingIndex / EverythingSearchBackend
@@ -424,8 +424,8 @@ FS は、列挙で返した `FileItem.path` を**そのまま `list_directory` �
 - **対応するクエリ条件**: `supports` では全種別。`in:`（複数起点）だけは `create` で
   `search-unsupported-in-location` を返す（`local_search_roots` がローカルの親子関係を前提に
   しているため。クラウド基底と同じ理由）。
-- **実装**: `SearchBaseResolver` で基底 FS（接続プール付きの `ConnectionFileSystem` /
-  S3 FS）を引き、`SearchFileSystem::new` で**再帰走査だけ**を行う。接続型 FS はどれも
+- **実装**: `LocationFileSystemResolver` で基底 FS（SFTP / FTP は接続プール付きの
+  `ConnectionFileSystem`、WebDAV は `WebDavFileSystem`、S3 は `S3FileSystem`）を引き、`SearchFileSystem::new` で**再帰走査だけ**を行う。接続型 FS はどれも
   `as_searchable()` を持たない（SFTP / FTP にはサーバー側の検索 API が無く、WebDAV の
   `SEARCH`（RFC 5323）は実装するサーバーがほとんど無い）。
 
@@ -451,13 +451,24 @@ FS は、列挙で返した `FileItem.path` を**そのまま `list_directory` �
   既定実装＝`open_read` + `take` で、読み口はストリームなので上限分しか転送しない）。
 - 名前・種類・更新日時の条件を先に当てるので、条件で絞ってから使うほど転送は減る。
 
+**費用はクラウドで断っている理由と同じ形で残る。** `content:` だけを指定すると上限以下の全ファイル
+を転送し、従量課金の S3 では GET のリクエスト数と転送量がそのまま課金になる。UI での事前警告は
+出さず、仕様（`features.md` / `commands.md`）で明示する。断らないのは、断っても利用者に別の手段が
+無く、絞り込みで費用を下げられるため。
+
 #### 速度・キャンセル・追従
 
 - 1 フォルダーにつき 1 往復（FTP は制御チャネルが直列なのでさらに遅い）。結果は
   `push_batch` で逐次表示され、キャンセルはフォルダー境界と内容照合のファイルごとに効く。
-- 配下フォルダーの列挙エラー（切断・権限）は他の基底と同じく黙ってスキップする。接続そのものが
-  切れた場合はプール側が 1 回だけ再接続を試み、それでも駄目なら以降のフォルダーは空として扱われ、
-  結果が途中までになる。
+- 配下フォルダーの列挙エラーのうち、**フォルダー固有のもの**（権限不足・不在など）は他の基底と
+  同じく飛ばして続ける（中身を確かめられないので非空として扱う）。
+- **接続そのものを失ったエラーは配下でも打ち切ってエラーにする**（`is_connection_lost`:
+  切断系の `Io`・接続拒否・到達不能・認証失敗・`FileSystemRetired`）。飛ばして続けると、残りの
+  フォルダーごとに再接続を試み（SFTP / FTP はプールが 1 回再接続し、その接続にタイムアウト
+  30 秒がかかる。WebDAV / S3 は HTTP クライアントの接続タイムアウト）、長く止まった末に**欠けた
+  結果が完了したように**出る。ローカル基底はこの打ち切りをせず従来どおり飛ばす（NAS の一時的な
+  不調で検索全体を止めない）。`connection_walk_stops_when_the_connection_is_lost` /
+  `local_walk_still_skips_a_disconnected_folder`。
 - 接続型 FS は `as_watchable()` を持たないので、配下の変更への追従（#2250）は起きない
   （`as_live_search` が `None` を返す）。
 

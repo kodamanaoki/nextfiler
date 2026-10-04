@@ -821,7 +821,7 @@ impl VirtualPath {
     /// 接続型プロトコル（SFTP / FTP・FTPS / WebDAV / S3）か。
     ///
     /// [`is_cloud`](Self::is_cloud) と別の述語にしてあるのは、両者が**認証・列挙の作法の違う
-    /// 別系統**だから（接続型は OAuth を持たず、`ConnectionProvider` のセッションで繋ぐ）。
+    /// 別系統**だから（接続型は OAuth を持たず、接続プロファイルと資格情報で繋ぐ）。
     /// どちらも真になるバリアントは無い。アドレスはサーバー上の絶対パス（`/home/...`）を
     /// 持ち、FS 境界の表記は [`to_fs_path`](Self::to_fs_path) が返すその 1 本。
     pub fn is_connection(&self) -> bool {

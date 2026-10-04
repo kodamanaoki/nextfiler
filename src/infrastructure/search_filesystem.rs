@@ -31,6 +31,7 @@
 //! （[`RecursiveWalkSearchBackend`] / [`CloudSearchBackend`] / [`ConnectionSearchBackend`]）が決める。
 
 use crate::application::navigator::child_location_of;
+use crate::domain::connection_provider::is_disconnect_io_error;
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::exclude_patterns::ExcludePatterns;
 use crate::domain::file_system::{
@@ -72,6 +73,33 @@ pub const LOCAL_LOCATION_SEPARATOR: char = '\\';
 /// クラウド基底の「場所」列が階層を区切る文字＝URL の区切り。接続型（SFTP / FTP / WebDAV / S3）
 /// もアドレスがサーバー上の `/` 区切りのパスなので同じ文字を使う。
 pub const CLOUD_LOCATION_SEPARATOR: char = '/';
+
+/// 接続型の基底 FS が返したエラーが、そのフォルダー固有でなく**接続そのものの喪失**か（#1388）。
+///
+/// 4 プロトコルとも切断・タイムアウトは切断系の [`ErrorKind`](std::io::ErrorKind) を保った
+/// `AppError::Io` へ写像している（プールの自動再接続と同じ基準、[`is_disconnect_io_error`]）。
+/// 再接続そのものの失敗（接続拒否・到達不能）、認証の失敗、プールの無効化（#1593）も同じく、
+/// 以降のどのフォルダーも読めないことを意味する。権限不足・不在はフォルダー固有なので含めない。
+fn is_connection_lost(error: &AppError) -> bool {
+    use std::io::ErrorKind;
+    is_disconnect_io_error(error)
+        || matches!(
+            error,
+            AppError::FileSystemRetired(_)
+                | AppError::AuthenticationError(_)
+                | AppError::CredentialsNotConfigured(_)
+        )
+        || matches!(
+            error,
+            AppError::Io(e) if matches!(
+                e.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::NetworkDown
+            )
+        )
+}
 
 /// 「場所」列の区切り文字を基底の種別から決める（#1303）。**単一ソース。**
 ///
@@ -746,6 +774,10 @@ impl SearchFileSystem {
             Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
             // 検索起点自身が読めない場合は「0件」と区別するためエラーを返す
             Err(e) if is_root => return Err(e),
+            // 接続型の基点で接続そのものが失われたら、配下でも打ち切る（#1388）。飛ばして続けると
+            // 残りのフォルダーごとにプールが再接続を試み（1 回あたり最大で接続タイムアウト）、
+            // 長く止まった末に**欠けた結果が完了したように**出る。
+            Err(e) if self.base.is_connection() && is_connection_lost(&e) => return Err(e),
             // 読めないフォルダーは中身を確認できない＝空と言い切れないため非空を返す。
             Err(_) => return Ok(false),
         }
@@ -1620,7 +1652,12 @@ impl SearchBackendProvider for CloudSearchBackend {
 ///   クエリ条件は見ない（接続の可否は `create` の中の解決で分かる）。
 /// - **`content:` を引き受ける。** クラウドと違い代替の全文検索が無く、断ると手段が無い。
 ///   候補は 1 件ずつ読むことになるが、既知サイズが 8MiB 上限を超えるものは開かず、未知サイズでも
-///   `open_read_bounded` で打ち切る（走査バックエンド共通の挙動のまま）。
+///   `open_read_bounded` で打ち切る（走査バックエンド共通の挙動のまま）。**費用はクラウドで
+///   断っている理由と同じ形で残る**——名前・種類で絞らずに `content:` だけを指定すると、上限以下の
+///   全ファイルを転送する。従量課金の S3 では GET のリクエストと転送量がそのまま課金になる。
+///   それでも引き受けるのは、断っても利用者に別の手段が無く、絞り込みで費用を下げられるため。
+/// - **配下で接続を失ったら打ち切る。** [`SearchFileSystem::walk`] が `is_connection_lost` の
+///   エラーをエラーとして返す（読めないフォルダーを飛ばすのは権限不足などフォルダー固有の失敗だけ）。
 /// - **`in:`（複数起点）は断る。** ローカルの親子関係を前提にした `local_search_roots` が使えない
 ///   （クラウド基底と同じ理由）。
 /// - **追従（#2250）は自然に外れる。** 接続型 FS は監視を持たないので、`as_live_search` 側で
@@ -4191,6 +4228,134 @@ mod tests {
             .map(|i| i.name.clone())
             .collect();
         assert_eq!(names, vec!["a.txt"]);
+    }
+
+    /// 1 つのフォルダーの列挙だけを指定のエラーで失敗させる基底 FS。他は `MockFileSystem` に委譲する。
+    struct FailingListFs {
+        inner: Arc<MockFileSystem>,
+        fail_at: PathBuf,
+        error: fn() -> AppError,
+    }
+
+    impl FileSystem for FailingListFs {
+        fn list_directory(
+            &self,
+            path: &Path,
+            sink: &mut dyn ListingSink,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            if path == self.fail_at {
+                return Err((self.error)());
+            }
+            self.inner.list_directory(path, sink, cancel)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            self.inner.list_drives()
+        }
+        fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+            self.inner.get_item(path)
+        }
+    }
+
+    /// `/base` 直下に `sub`（列挙が失敗する）と、その後ろに `sub2/report2.txt` を持つ木。
+    /// `base` は `/home/alice` 相当のサーバーパスでもローカルパスでも同じ形で使う。
+    fn tree_failing_at_sub(base: &str, error: fn() -> AppError) -> (Arc<FailingListFs>, PathBuf) {
+        let mock = Arc::new(MockFileSystem::new(vec![]));
+        mock.set_directory_listing(
+            PathBuf::from(base),
+            vec![
+                cloud_item("report.txt", &format!("{base}/report.txt"), false),
+                cloud_item("sub", &format!("{base}/sub"), true),
+                cloud_item("sub2", &format!("{base}/sub2"), true),
+            ],
+        );
+        mock.set_directory_listing(
+            PathBuf::from(format!("{base}/sub2")),
+            vec![cloud_item(
+                "report2.txt",
+                &format!("{base}/sub2/report2.txt"),
+                false,
+            )],
+        );
+        let sub2 = PathBuf::from(format!("{base}/sub2"));
+        (
+            Arc::new(FailingListFs {
+                inner: mock,
+                fail_at: PathBuf::from(format!("{base}/sub")),
+                error,
+            }),
+            sub2,
+        )
+    }
+
+    fn connection_reset() -> AppError {
+        AppError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset",
+        ))
+    }
+
+    /// 接続型の基点で接続が失われたら、配下のフォルダーでも走査を打ち切ってエラーにする（#1388）。
+    /// 飛ばして続けると、残りのフォルダーごとに再接続を待った末、欠けた結果が完了したように出る。
+    #[test]
+    fn connection_walk_stops_when_the_connection_is_lost() {
+        let (fs, sub2) = tree_failing_at_sub("/home/alice", connection_reset);
+        let search_fs = SearchFileSystem::new(
+            fs.clone(),
+            sftp_base("/home/alice"),
+            SearchQuery::new("report"),
+        );
+        let result = collect_directory(&search_fs, &search_url());
+        assert!(
+            matches!(result, Err(AppError::Io(_))),
+            "接続の喪失はエラーで返すべき: {result:?}"
+        );
+        assert!(
+            !fs.inner
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::ListDirectory(p) if *p == sub2)),
+            "接続を失った後のフォルダーを列挙しに行ってはならない"
+        );
+    }
+
+    /// フォルダー固有の失敗（権限不足）は接続型でも従来どおり飛ばして続ける。
+    #[test]
+    fn connection_walk_skips_a_folder_it_may_not_read() {
+        let (fs, _) = tree_failing_at_sub("/home/alice", || {
+            AppError::PermissionDenied("denied".to_string())
+        });
+        let search_fs =
+            SearchFileSystem::new(fs, sftp_base("/home/alice"), SearchQuery::new("report"));
+        let mut names: Vec<String> = collect_directory(&search_fs, &search_url())
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["report.txt", "report2.txt"]);
+    }
+
+    /// ローカル基点は切断系のエラーでも従来どおり飛ばす（NAS の一時的な不調で検索全体を
+    /// 止めない）。打ち切りは接続型の基点に限る。
+    #[test]
+    fn local_walk_still_skips_a_disconnected_folder() {
+        let (fs, _) = tree_failing_at_sub("C:/base", connection_reset);
+        let search_fs = SearchFileSystem::new(
+            fs,
+            VirtualPath::Physical(PathBuf::from("C:/base")),
+            SearchQuery::new("report"),
+        );
+        let mut names: Vec<String> = collect_directory(&search_fs, &search_url())
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["report.txt", "report2.txt"]);
     }
 
     // ─── サーバーサイド検索（#1301）───────────────────────────────────────
