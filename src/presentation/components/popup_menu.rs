@@ -90,8 +90,38 @@ pub enum PopupItemKind {
     /// 中身を OS（`IContextMenu`）が `HMENU` へ埋めたサブメニュー（#797）。
     /// 開くときだけ `TrackPopupMenu` へ委ねる。
     OsSubmenu(HMENU),
+    /// 中身を**開くときに** [`LazySubmenuSource`] から引くサブメニュー（#1359）。
+    ///
+    /// `key` は供給側が振った識別子で、セッションはその意味を知らない。中身は開くたびに
+    /// [`LazySubmenuSource::snapshot`] で引き直し、供給側が「揃った」と知らせてきたら
+    /// （[`WM_POPUP_LAZY_READY`](window::WM_POPUP_LAZY_READY)）開いている階層を描き直す。
+    LazySubmenu {
+        /// 供給側の識別子。
+        key: usize,
+    },
     /// 区切り線。選択もホバーもしない。
     Separator,
+}
+
+/// 遅延サブメニュー（[`PopupItemKind::LazySubmenu`]）の中身を供給する側（#1359）。
+///
+/// # なぜ「いまの中身」と「取りに行く」を分けるのか
+///
+/// 中身の取得（フォルダーの列挙など）は遅い FS で数十秒かかりうるので、モーダルループの中で
+/// 待てない（UI スレッドの停止, #1087）。セッションは開く時点の中身（取得中なら「読み込み中」
+/// を含む仮の姿）をすぐ出し、取得の完了をメッセージで受けて描き直す。
+///
+/// 供給側はモーダルループの間ずっと借りられるので、内部可変（`RefCell` など）で状態を持つ。
+pub trait LazySubmenuSource {
+    /// `key` のいまの中身。取得前・取得中・取得後で変わってよい。空なら開かない。
+    fn snapshot(&self, key: usize) -> Vec<PopupItem>;
+
+    /// `key` の中身の取得を始める。**冪等であること**（開き直すたびに呼ばれる）。
+    ///
+    /// 揃ったら `notify` へ [`WM_POPUP_LAZY_READY`](window::WM_POPUP_LAZY_READY)（`wParam` =
+    /// `key`）を `PostMessageW` すること。`SendMessageW` は使わない——受け取るのは `notify` の
+    /// ウィンドウプロシージャでなく、セッションのモーダルループ（`GetMessageW`）だから。
+    fn request(&self, key: usize, notify: HWND);
 }
 
 /// ポップアップ 1 項目。
@@ -119,7 +149,9 @@ impl PopupItem {
     fn has_submenu(&self) -> bool {
         matches!(
             self.kind,
-            PopupItemKind::Submenu(_) | PopupItemKind::OsSubmenu(_)
+            PopupItemKind::Submenu(_)
+                | PopupItemKind::OsSubmenu(_)
+                | PopupItemKind::LazySubmenu { .. }
         )
     }
 
@@ -142,13 +174,17 @@ impl PopupItem {
 ///
 /// UI スレッドから、有効な `owner` を渡して呼ぶこと。内部で自前のモーダルループを回すため、
 /// 呼び出し元のスタックが戻るのはメニューが閉じたあと（`TrackPopupMenu` と同じ）。
+///
+/// `lazy` は [`PopupItemKind::LazySubmenu`] の中身の供給側（#1359）。遅延項目を持たない
+/// メニューは `None` を渡す（遅延項目があるのに `None` なら、その項目は開かない）。
 pub unsafe fn track(
     items: &[PopupItem],
     style: MenuPopupStyle,
     owner: HWND,
     anchor: (i32, i32),
+    lazy: Option<&dyn LazySubmenuSource>,
 ) -> Option<usize> {
-    unsafe { session::run(items, style, owner, anchor) }
+    unsafe { session::run(items, style, owner, anchor, lazy) }
 }
 
 /// 項目の文言を測る／描くときの `DT_*` フラグ。

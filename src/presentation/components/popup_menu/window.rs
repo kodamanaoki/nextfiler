@@ -35,6 +35,15 @@ pub(crate) const CLASS_NAME: PCWSTR = w!("NextFilerPopupMenu");
 /// 判定すると、他所から同じ番号が飛んできたときに誤作動する）。
 pub(crate) const WM_POPUP_INVOKE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x0853;
 
+/// 遅延サブメニュー（#1359）の中身が揃ったことを、供給側
+/// （[`LazySubmenuSource`](super::LazySubmenuSource)）からモーダルループへ知らせる私用メッセージ。
+///
+/// `wParam` が供給側の `key`、宛先はルートのポップアップ（[`LazySubmenuSource::request`] に
+/// 渡した `notify`）。ループ側は宛先がルートであることも確かめる。
+///
+/// [`LazySubmenuSource::request`]: super::LazySubmenuSource::request
+pub const WM_POPUP_LAZY_READY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x0854;
+
 static CLASS_ONCE: Once = Once::new();
 
 /// 描画に要る 1 項目ぶんの情報。モデル（[`PopupItem`](super::PopupItem)）から写して持つ。
