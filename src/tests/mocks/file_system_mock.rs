@@ -733,14 +733,17 @@ impl MockFileSystem {
         paths: &[PathBuf],
         log: CallLog,
     ) -> (DeleteOutcome, Result<(), AppError>) {
+        // 失敗の文言でどちらの経路かを切り分けられるよう、呼ばれた variant を添える。
+        let which = match &log {
+            CallLog::DeletePermanentlyWithoutElevation(_) => "delete_permanently_without_elevation",
+            _ => "delete_items_permanently",
+        };
         self.calls.lock().unwrap().push(log);
 
         if *self.should_fail.lock().unwrap() {
             return (
                 DeleteOutcome::none(),
-                Err(AppError::Unknown(
-                    "Mock error: delete_items_permanently".to_string().into(),
-                )),
+                Err(AppError::Unknown(format!("Mock error: {which}").into())),
             );
         }
 

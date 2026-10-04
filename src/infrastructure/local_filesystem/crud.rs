@@ -1307,9 +1307,10 @@ fn run_delete_into(
                     crate::infrastructure::local_filesystem::query::exists,
                     crate::infrastructure::local_filesystem::transfer::match_key,
                 );
-                if !elevation_targets.is_empty() && elevation == ElevationRetry::Offer {
+                let retry = elevation_retry_to_run(elevation, &elevation_targets);
+                if !retry.is_empty() {
                     shell_failure = run_elevated_delete_retry(
-                        &elevation_targets,
+                        retry,
                         mode,
                         owner_hwnd,
                         progress_callback,
@@ -1472,6 +1473,18 @@ fn elevation_retry_targets(
         })
         .cloned()
         .collect()
+}
+
+/// 2 パス目（昇格の再試行）で実際に削除し直す対象（#2368）。`Never` なら空。
+///
+/// `targets`（[`elevation_retry_targets`] の結果）そのものは `Never` でも捨てない——取りこぼしの
+/// 報告で「アクセス拒否だった」と言う材料（[`residue_error`] の `any_access_denied`）になるため。
+/// ここで分けるのは再試行の実行だけ。
+fn elevation_retry_to_run(elevation: ElevationRetry, targets: &[PathBuf]) -> &[PathBuf] {
+    match elevation {
+        ElevationRetry::Offer => targets,
+        ElevationRetry::Never => &[],
+    }
 }
 
 /// 取りこぼしの報告を選ぶ（#1348 / #1450）。保持者が名指せれば `ItemsNotDeletedInUse`、
@@ -2292,6 +2305,18 @@ mod tests {
         assert_eq!(renamed, vec![0]);
         assert_eq!(failed, None);
         assert!(!any_not);
+    }
+
+    /// 昇格しない削除（#2368）は 2 パス目を何も走らせず、通常の削除は対象をそのまま走らせる。
+    /// `Never` で対象を返すと、リンク置き換えの巻き戻しで昇格確認が再び出る。
+    #[test]
+    fn elevation_retry_runs_only_when_offered() {
+        let targets = vec![PathBuf::from("C:\\d\\a"), PathBuf::from("C:\\d\\b")];
+        assert_eq!(
+            elevation_retry_to_run(ElevationRetry::Offer, &targets),
+            targets.as_slice()
+        );
+        assert!(elevation_retry_to_run(ElevationRetry::Never, &targets).is_empty());
     }
 
     #[test]
