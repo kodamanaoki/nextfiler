@@ -960,7 +960,15 @@ impl OmnibarController {
     fn dismiss_transient_modes_except(state: &mut WindowState, window: HWND, keep: OmnibarMode) {
         let mode = state.ui.ui_components.omnibar_mode;
         if mode != keep && Self::is_transient(mode) {
-            Self::fold_current_mode(state, window);
+            if mode == OmnibarMode::TreeFilter {
+                // 次のモードへ移るための後始末ではツリーへフォーカスを送らない（#1447）。送ると
+                // 同期の `ILVN_GOT_FOCUS` で `last_focused_pane` が TreeView に変わり、一覧から
+                // `:` で開いたパレットが一覧向けのコマンドを候補から落とす。ツリーへ戻すのは
+                // `Esc`（`fold_current_mode`）だけ。
+                Self::deactivate_tree_filter_inner(state, window, false);
+            } else {
+                Self::fold_current_mode(state, window);
+            }
         }
     }
 
@@ -4108,13 +4116,19 @@ mod tests {
     /// まま取り残される）。
     #[test]
     fn entering_list_filter_folds_tree_filter() {
-        let (mut state, ab, _list_calls, _tree_calls) = tree_focused_state();
+        let (mut state, ab, _list_calls, tree_calls) = tree_focused_state();
         begin_tree_filter(&mut state, &ab);
+        tree_calls.lock().unwrap().clear();
 
         OmnibarController::activate(&mut state, HWND::default());
 
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
         assert!(!tree_filtered(&state), "ツリーの絞り込みは解除される");
+        assert!(
+            !received(&tree_calls, "set_focus"),
+            "次のモードへ移る後始末でツリーへフォーカスを送らない: {:?}",
+            tree_calls.lock().unwrap()
+        );
 
         // 逆向き: 一覧の Filter 中にツリーへ移って `/`。
         ab.set_path("b");
@@ -4126,6 +4140,34 @@ mod tests {
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::TreeFilter);
         assert!(!list_filtered(&state), "一覧の絞り込みは解除される");
         assert!(state.ui.ui_components.omnibar_origin.is_none());
+    }
+
+    /// ツリー絞り込み中に一覧から `:` でパレットを開くと、ツリーの絞り込みは畳むがツリーへ
+    /// フォーカスを送らない（PR#2450 レビュー P2）。
+    ///
+    /// 落ちる条件: 後始末がツリーへ `set_focus` する（実機では同期の `ILVN_GOT_FOCUS` で
+    /// `last_focused_pane` が TreeView に変わり、パレットが一覧向けのコマンドを候補から落とす。
+    /// モックは通知を起こさないので、`set_focus` の呼び出しそのものを見る）。
+    #[test]
+    fn opening_the_palette_from_tree_filter_does_not_focus_the_tree() {
+        let (mut state, ab, _list_calls, tree_calls) = tree_focused_state();
+        begin_tree_filter(&mut state, &ab);
+        state.ui.layout_state.last_focused_pane = super::super::FocusedPane::ListView;
+        tree_calls.lock().unwrap().clear();
+
+        OmnibarController::activate_command(&mut state, HWND::default());
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Command);
+        assert!(!tree_filtered(&state), "ツリーの絞り込みは解除される");
+        assert!(
+            !received(&tree_calls, "set_focus"),
+            "ツリーへフォーカスを送らない: {:?}",
+            tree_calls.lock().unwrap()
+        );
+        assert_eq!(
+            state.ui.layout_state.last_focused_pane,
+            super::super::FocusedPane::ListView
+        );
     }
 
     /// 既に TreeFilter 中のツリーで再度 `/`: 入力欄の照合語は保ったまま、絞り込みも維持される。
