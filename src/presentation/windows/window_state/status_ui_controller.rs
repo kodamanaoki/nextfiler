@@ -702,6 +702,16 @@ impl StatusUiController {
                 }
                 _ => false,
             },
+            // マウント解除（#1414）。カレントのドライブ文字が `subst` で張られたものか。
+            // `QueryDosDeviceW` は I/O をしない（カーネルの名前空間を引くだけ）ので UI スレッドで払える。
+            drive_is_subst: match pane.get_current_path() {
+                VirtualPath::Physical(p) => {
+                    crate::application::removable_drives::drive_letter_of_path(p).is_some_and(|c| {
+                        crate::infrastructure::dos_device::subst_target(c).is_some()
+                    })
+                }
+                _ => false,
+            },
             // 履歴の戻る / 進む（#900）はタブごとの Navigator が持つ。ペインではなく
             // アクティブタブを見る（タブを切り替えれば履歴も切り替わる）。
             can_go_back: pane.active_tab().navigator.can_go_back(),

@@ -255,6 +255,8 @@ args = "$D $O"
 | `open-terminal-admin` | `admin-terminal` `elevated` `runas` `sudo` | 管理者としてターミナルをここで開く | ○ |
 | `open-in-explorer` | `explorer` `file-explorer` `reveal` `open-folder` | エクスプローラーで開く | ○ |
 | `eject-drive` | `eject` `safely-remove` | 現在のドライブを安全に取り外す（#1495。カレントが取り外し可能なローカルドライブ上のときだけ有効。既定キーなし） | ○ |
+| `mount-as-drive` | `subst` `mount` `map-drive-letter` | 現在のフォルダーを空いているドライブ文字としてマウントする（#1414。`subst` 相当。選ぶ文字はポップアップで出す。カレントがローカルの実体フォルダーのときだけ有効。既定キーなし） | ○ |
+| `unmount-drive` | `unsubst` `unmount` | 現在のドライブのマウントを解除する（#1414。カレントが `subst` で張られたドライブ上のときだけ有効。誰が張ったものでも外せる。既定キーなし） | ○ |
 | `user-commands` | `launcher` `external` `tools` | ユーザーコマンド | ○ |
 | `tag-items` | `quick-tag` | タグを付ける（数字キーで選ぶ） | ○ |
 | `clear-tags` | `untag` `remove-tags` | タグをすべて外す | ○ |
