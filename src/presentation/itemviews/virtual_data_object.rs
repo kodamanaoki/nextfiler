@@ -61,8 +61,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop,
-    ReleaseStgMedium,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop, ReleaseStgMedium,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
@@ -807,13 +806,11 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
 }
 
 /// 仮想ドラッグの `dwOKEffects`（[`run_virtual_file_drag`] の doc を参照）。move は書き込み可能な
-/// ソースだけ、link は常に。
+/// ソースだけ、link は常に。規則はローカルのドラッグと 1 本（[`file_drag_ok_effects`]、#2447）。
+///
+/// [`file_drag_ok_effects`]: super::drag_source::file_drag_ok_effects
 fn ok_effects(allow_move: bool) -> DROPEFFECT {
-    if allow_move {
-        DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK
-    } else {
-        DROPEFFECT_COPY | DROPEFFECT_LINK
-    }
+    super::drag_source::file_drag_ok_effects(allow_move)
 }
 
 /// 非ローカルソース（クラウド／アーカイブ）の選択エントリで `DoDragDrop` を起動する（モーダル）。
@@ -923,6 +920,7 @@ mod tests {
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use windows::Win32::System::Com::{DATADIR_SET, IBindCtx};
+    use windows::Win32::System::Ole::DROPEFFECT_LINK;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW,
         RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,

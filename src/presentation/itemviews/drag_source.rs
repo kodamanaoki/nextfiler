@@ -117,7 +117,7 @@ fn should_delete_source(
     ok_effects.0 & DROPEFFECT_MOVE.0 != 0 && performed.unwrap_or(returned) == DROPEFFECT_MOVE
 }
 
-/// ローカルファイルのドラッグの `dwOKEffects`（#2447）。`allow_move` が偽（同期フォルダーのルート
+/// ファイルのドラッグの `dwOKEffects`（#2447）。ローカル（`CF_HDROP`）と仮想ドラッグ（#597）で共有。`allow_move` が偽（同期フォルダーのルート
 /// など動かせない出所）ならコピーとリンクだけを許す。ドロップ先（Explorer も自前の
 /// `ExternalDropTarget` も）はこの許可で効果を絞るので、既定がコピーになり Shift の移動は不可になる。
 ///

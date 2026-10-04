@@ -341,7 +341,9 @@ fn effect_to_dropeffect(kind: DropEffectKind) -> DROPEFFECT {
 ///   `None`。**別の効果へすり替えない**（Shift で移動を頼んだのにコピーされるのは驚きが大きい）。
 /// - 修飾なし＝既定: `effect_for(false, false)` が `None`（宛先・ソースとして不可）なら `None`。
 ///   `Some` で許されていればそれ。許されなければ（コピーしか許さないドラッグ元への既定の移動など）
-///   コピー → 移動 → ショートカットの順に、`Some` で許された最初の効果へ倒す。
+///   コピー → 移動 → ショートカットの順に、`Some` で許された最初の効果へ倒す。ショートカットまで
+///   倒すのは、リンクしか許さないドラッグ元（Explorer は既定でショートカットを作る）で禁止に
+///   ならないため。コピーか移動が許されている限りそちらが先に採られる。
 fn constrain_effect(
     allowed: DROPEFFECT,
     ctrl: bool,

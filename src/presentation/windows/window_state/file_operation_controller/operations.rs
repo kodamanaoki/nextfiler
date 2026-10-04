@@ -15,7 +15,7 @@ use crate::domain::file_system::{
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::{
-    DropDestination, DropEffectKind, DropMenuItems, PendingDrop,
+    DragStartPlan, DropDestination, DropEffectKind, DropMenuItems, PendingDrop,
 };
 use crate::presentation::dialogs::file_operation_dialog::CompressChoice;
 use crate::presentation::itemviews::clipboard::path_text::{
@@ -5937,6 +5937,27 @@ impl FileOperationController {
             policy,
             confirm_with,
         }))
+    }
+
+    /// 一覧からドラッグを始めるときの運び方（#2447）。
+    ///
+    /// 同期フォルダーのルート（`sync://` 一覧の行・ツリーの同期ノード, #2440）は動かせないので、
+    /// OLE ドラッグはコピーとリンクだけを許して始める——ドロップ先（Explorer も自前の
+    /// `ExternalDropTarget` も）はこの許可で効果を絞る。ローカルパスで運べない同期ルートは
+    /// 仮想ドラッグにも回さない（`sync://` では `drag_source_virtual_entries` がセクション疑似 FS を
+    /// 出所にして壊れる）ので手動の内部 D&D（門番は `drop_effect_at` / `handle_internal_drop`）。
+    pub fn drag_start_plan(state: &WindowState) -> DragStartPlan {
+        let synced = Self::synced_root_selection(state);
+        match Self::drag_source_local_paths(state) {
+            Some(paths) => DragStartPlan::Local {
+                paths,
+                ok_effects: crate::presentation::itemviews::drag_source::file_drag_ok_effects(
+                    !synced,
+                ),
+            },
+            None if synced => DragStartPlan::Manual,
+            None => DragStartPlan::Virtual,
+        }
     }
 
     /// NextFiler → 外部ドラッグ（#589）のソース。現在の選択が **全てローカル物理パス**のときだけ
@@ -15519,6 +15540,41 @@ mod tests {
         assert_eq!(
             FileOperationController::drag_source_local_paths(&state),
             Some(vec![PathBuf::from(SYNC_ROOT_A), PathBuf::from(SYNC_ROOT_B)])
+        );
+    }
+
+    /// `sync://` 一覧の行のドラッグはコピーとリンクだけを許して OLE で始め、通常のローカル
+    /// 一覧は移動も許す（#2447）。**落ちる条件**: 同期ルートのドラッグに MOVE が混ざる・
+    /// 同期判定が配線から外れる（ドロップ先は許可で絞るので、既定の移動で同期ルートが動く）、
+    /// 通常のドラッグから MOVE が落ちる（OLE が内部 move を NONE へマスクする）。
+    #[test]
+    fn drag_start_plan_restricts_synced_rows_to_copy_and_link() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+
+        let (state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A, SYNC_ROOT_B]);
+        assert_eq!(
+            FileOperationController::drag_start_plan(&state),
+            DragStartPlan::Local {
+                paths: vec![PathBuf::from(SYNC_ROOT_A), PathBuf::from(SYNC_ROOT_B)],
+                ok_effects: DROPEFFECT_COPY | DROPEFFECT_LINK,
+            }
+        );
+
+        // 対照: 同期でない通常のローカル一覧の行は移動も許す。
+        let (state, _dialogs) = cross_fs_source_state_observing_dialogs(
+            Arc::new(MockFileSystem::new(vec![])),
+            VirtualPath::from_physical(PathBuf::from(r"C:\src")),
+            &[r"C:\src\a"],
+            None,
+        );
+        assert_eq!(
+            FileOperationController::drag_start_plan(&state),
+            DragStartPlan::Local {
+                paths: vec![PathBuf::from(r"C:\src\a")],
+                ok_effects: DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+            }
         );
     }
 
