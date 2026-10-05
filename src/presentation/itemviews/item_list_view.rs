@@ -41,7 +41,7 @@ use crate::presentation::keyboard::binding;
 use crate::presentation::motion::{self, FadeClock, HoverFade};
 use crate::presentation::theme::{ColorTokens, Theme, ThemeMode};
 use crate::presentation::windows::window_state::{
-    FileOperationController, MarkMemoryController, WindowState,
+    CaptureUndo, FileOperationController, MarkMemoryController, WindowState,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;

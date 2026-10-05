@@ -25,26 +25,50 @@ pub struct SavedMarks {
     pub paths: HashSet<PathBuf>,
 }
 
+/// [`MarkMemoryController::capture`] が上書きした前の世代（#2448）。
+///
+/// 控えた後で操作が始まらなかったとき（右ドラッグを始められなかった等）に
+/// [`revert`](Self::revert) へ渡し、何も起きなかった操作が前の世代を潰さないようにする。
+#[must_use = "操作が始まらなかったときに revert で控えを取り消す"]
+pub struct CaptureUndo {
+    /// 上書きした場合だけ `Some(上書き前のスロット)`。マーク 0 件などで上書きしなかったら
+    /// `None`——取り消しても何もしない（その間に控えられた別の世代を潰さない）。
+    replaced: Option<Option<SavedMarks>>,
+}
+
+impl CaptureUndo {
+    /// 控えを取り消し、スロットを [`MarkMemoryController::capture`] の前へ戻す。
+    pub fn revert(self, state: &mut WindowState) {
+        if let Some(previous) = self.replaced {
+            state.ui.mark_memory = previous;
+        }
+    }
+}
+
 pub struct MarkMemoryController;
 
 impl MarkMemoryController {
     /// アクティブペインのアクティブタブのマークを控える。マークが 0 件なら何もしない
-    /// （前の世代を残す）。
-    pub fn capture(state: &mut WindowState) {
+    /// （前の世代を残す）。戻り値は上書きした前の世代で、操作が実行されると決まっている
+    /// 呼び出し側は捨ててよい。
+    pub fn capture(state: &mut WindowState) -> CaptureUndo {
+        let unchanged = CaptureUndo { replaced: None };
         let active_pane_idx = state.ui.pane_manager.active_pane_index();
         let Some(pane) = state.ui.pane_manager.panes.get(active_pane_idx) else {
-            return;
+            return unchanged;
         };
         let tab = pane.active_tab();
         let Some(list_view) = &tab.list_view else {
-            return;
+            return unchanged;
         };
         let paths: HashSet<PathBuf> = list_view.checked_paths().into_iter().collect();
         if paths.is_empty() {
-            return;
+            return unchanged;
         }
         let location = tab.navigator.get_current_path().clone();
-        state.ui.mark_memory = Some(SavedMarks { location, paths });
+        CaptureUndo {
+            replaced: Some(state.ui.mark_memory.replace(SavedMarks { location, paths })),
+        }
     }
 
     /// 控えたマークを復元する。スロットが無い・場所が違う・現在の一覧に一致する行が 0 件の
@@ -123,7 +147,7 @@ mod tests {
         seed_items(&mut state, &["a.txt", "b.txt", "c.txt"]);
         mark_by_name(&state, &["a.txt", "b.txt", "c.txt"]);
 
-        MarkMemoryController::capture(&mut state);
+        let _ = MarkMemoryController::capture(&mut state);
         mark_by_name(&state, &[]);
         assert!(checked_paths(&state).is_empty(), "前提: 一旦全解除");
 
@@ -144,11 +168,11 @@ mod tests {
         seed_items(&mut state, &["a.txt", "b.txt"]);
         mark_by_name(&state, &["a.txt"]);
 
-        MarkMemoryController::capture(&mut state);
+        let _ = MarkMemoryController::capture(&mut state);
         mark_by_name(&state, &[]);
 
         // 2 回目は空のまま capture する（前の世代を潰さないこと）。
-        MarkMemoryController::capture(&mut state);
+        let _ = MarkMemoryController::capture(&mut state);
 
         MarkMemoryController::restore(&mut state);
 
@@ -165,7 +189,7 @@ mod tests {
         seed_items(&mut state, &["a.txt", "b.txt", "c.txt"]);
         mark_by_name(&state, &["a.txt"]);
 
-        MarkMemoryController::capture(&mut state);
+        let _ = MarkMemoryController::capture(&mut state);
         mark_by_name(&state, &["c.txt"]);
 
         MarkMemoryController::restore(&mut state);
@@ -183,7 +207,7 @@ mod tests {
         seed_items(&mut state, &["a.txt", "b.txt"]);
         mark_by_name(&state, &["a.txt"]);
 
-        MarkMemoryController::capture(&mut state);
+        let _ = MarkMemoryController::capture(&mut state);
         mark_by_name(&state, &["b.txt"]);
 
         state.ui.pane_manager.panes[0]
@@ -206,7 +230,7 @@ mod tests {
         seed_items(&mut state, &["a.txt", "b.txt", "c.txt"]);
         mark_by_name(&state, &["a.txt", "b.txt", "c.txt"]);
 
-        MarkMemoryController::capture(&mut state);
+        let _ = MarkMemoryController::capture(&mut state);
 
         // b.txt が消えた状態を模す（一覧から外れる）。
         seed_items(&mut state, &["a.txt", "c.txt"]);
@@ -229,7 +253,7 @@ mod tests {
         seed_items(&mut state, &["a.txt", "b.txt", "c.txt"]);
         mark_by_name(&state, &["a.txt"]);
 
-        MarkMemoryController::capture(&mut state);
+        let _ = MarkMemoryController::capture(&mut state);
 
         // a.txt が消え、利用者は c.txt をマークし直している。
         seed_items(&mut state, &["b.txt", "c.txt"]);
@@ -255,6 +279,66 @@ mod tests {
         assert_eq!(
             checked_paths(&state),
             [mk_item("b.txt").path].into_iter().collect::<HashSet<_>>(),
+        );
+    }
+
+    /// 始まらなかった操作（#2448: 右ドラッグを始められなかった）の控えを取り消すと、
+    /// 上書きされた前の世代が戻る。
+    #[test]
+    fn revert_after_capture_restores_the_previous_generation() {
+        let mut state = create_test_state();
+        seed_items(&mut state, &["a.txt", "b.txt", "c.txt"]);
+        mark_by_name(&state, &["a.txt"]);
+        let _ = MarkMemoryController::capture(&mut state);
+
+        mark_by_name(&state, &["b.txt"]);
+        let undo = MarkMemoryController::capture(&mut state);
+        undo.revert(&mut state);
+
+        mark_by_name(&state, &["c.txt"]);
+        MarkMemoryController::restore(&mut state);
+
+        assert_eq!(
+            checked_paths(&state),
+            [mk_item("a.txt").path].into_iter().collect::<HashSet<_>>(),
+            "取り消した控え（b.txt）ではなく前の世代（a.txt）が復元されること"
+        );
+    }
+
+    /// 最初の控えを取り消すと、スロットは空へ戻る（今のマークを覚えたまま残さない）。
+    #[test]
+    fn revert_of_the_first_capture_leaves_no_generation() {
+        let mut state = create_test_state();
+        seed_items(&mut state, &["a.txt", "b.txt"]);
+        mark_by_name(&state, &["a.txt"]);
+
+        let undo = MarkMemoryController::capture(&mut state);
+        undo.revert(&mut state);
+
+        assert!(
+            state.ui.mark_memory.is_none(),
+            "控える前のスロット（空）へ戻ること"
+        );
+    }
+
+    /// マーク 0 件で上書きしなかった控えの取り消しは何もしない——前の世代を消さない。
+    #[test]
+    fn revert_of_a_no_op_capture_keeps_the_slot() {
+        let mut state = create_test_state();
+        seed_items(&mut state, &["a.txt", "b.txt"]);
+        mark_by_name(&state, &["a.txt"]);
+        let _ = MarkMemoryController::capture(&mut state);
+
+        mark_by_name(&state, &[]);
+        let undo = MarkMemoryController::capture(&mut state);
+        undo.revert(&mut state);
+
+        MarkMemoryController::restore(&mut state);
+
+        assert_eq!(
+            checked_paths(&state),
+            [mk_item("a.txt").path].into_iter().collect::<HashSet<_>>(),
+            "上書きしなかった控えの取り消しで前の世代が消えないこと"
         );
     }
 }

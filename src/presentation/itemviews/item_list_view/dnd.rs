@@ -104,7 +104,11 @@ fn with_window_state<R>(view: HWND, f: impl FnOnce(HWND, &mut WindowState) -> R)
 /// `allow_pinned_reorder` が偽なら武装せず畳む。右ボタンドラッグ（#590）がそれで、あちらは
 /// ドロップ時にコピー / 移動 / ショートカットのメニューを出す——並べ替えにはその 3 択が無いので、
 /// 「押せるのに何も起きない項目」を見せないためにジェスチャーごと従来の転送に残す。
-fn begin_drag_source(view: HWND, allow_pinned_reorder: bool) {
+///
+/// 戻り値は直前のマークの控え（#1394）の取り消し口。ドラッグが始まらなかったら
+/// [`try_begin_external_drag`] がこれで控えを取り消す（#2448）。控えなかった（ツリーから・
+/// 状態が引けない）ら `None`。
+fn begin_drag_source(view: HWND, allow_pinned_reorder: bool) -> Option<CaptureUndo> {
     with_window_state(view, |_parent, state| {
         // 一覧からのドラッグもマークを対象に取る操作なので、直前のマークを控える（#1394）。
         // ツリーも同じ `ItemListView`（tree モード）でここを通るが、運ぶのはツリーのノードで
@@ -115,16 +119,16 @@ fn begin_drag_source(view: HWND, allow_pinned_reorder: bool) {
             .view
             .as_ref()
             .is_some_and(|tv| tv.get_handle() == view);
-        if !from_tree {
-            MarkMemoryController::capture(state);
-        }
+        let undo = (!from_tree).then(|| MarkMemoryController::capture(state));
         FileOperationController::clear_drag_source(state);
         if allow_pinned_reorder {
             FileOperationController::arm_pinned_drag(state, view);
         } else {
             FileOperationController::disarm_pinned_drag(state);
         }
-    });
+        undo
+    })
+    .flatten()
 }
 
 /// いま掴んでいる行がツリーのピン（＝ドラッグの意味が並べ替えになる行）か（#1899）。
@@ -151,16 +155,23 @@ fn disarm_pinned_drag(view: HWND) {
 /// 振り分けさせる。外部 move 確定なら元を削除する（ローカル＝完全削除 / クラウド＝delete ジョブ）。
 /// OLE ドラッグを行ったなら `true`、何もできなければ `false`（呼び出し側は手動内部 D&D へ
 /// フォールバック）。
+///
+/// **始まらなかったドラッグは直前のマークの控え（#1394）を残さない**（#2448）。控えは
+/// モーダルのドロップでマークが変わる前に取る必要があるので先に取り、`false` なら取り消す。
+/// 右ドラッグはそこで何もせず終わり、左ドラッグは続く手動内部 D&D の [`begin_drag`] が
+/// 控え直す。
 pub(super) fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
     // 新しいドラッグの開始。前のドラッグが残した凍結ソース（#902）を捨て、ピン留めの
     // 並べ替え（#1899）を武装する。
-    begin_drag_source(hwnd, !right);
+    let mark_capture = begin_drag_source(hwnd, !right);
     let started = run_external_drag(hwnd, right);
     if started {
         // OLE ドラッグ（`SHDoDragDrop`）はモーダルなので、ここへ戻った時点でドロップまで
         // 済んでいる＝ドラッグの終端。**`false` のときは畳まない**——手動内部 D&D へ
         // フォールバックしてドラッグが続くため（そちらは `finish_drag`/`cancel_drag` が畳む）。
         disarm_pinned_drag(hwnd);
+    } else if let Some(undo) = mark_capture {
+        with_window_state(hwnd, |_parent, state| undo.revert(state));
     }
     started
 }
@@ -272,8 +283,9 @@ fn exceeds_drag_threshold(start: POINT, cur: POINT) -> bool {
 pub(super) fn begin_drag(hwnd: HWND, grabbed: usize) {
     // 新しいドラッグの開始。前のドラッグが残した凍結ソース（#902）を必ず捨て、ピン留めの
     // 並べ替え（#1899）を武装する（`try_begin_external_drag` が false を返してここへ落ちた
-    // 場合は二重に呼ばれるが冪等）。
-    begin_drag_source(hwnd, true);
+    // 場合は二重に呼ばれるが冪等）。手動内部 D&D は必ず始まるので、マークの控え（#1394）は
+    // 取り消さない。
+    let _ = begin_drag_source(hwnd, true);
     {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
