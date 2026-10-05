@@ -73,7 +73,20 @@ SmbConnectionRepository::load_credential()
         ↓ 資格情報なし → username + 空パスワードで接続（旧実装踏襲）
         ↓ username もなし → None（匿名接続にフォールバック）
 SmbConnectionManager::connect()        ← 復元した資格情報で再接続
+    ↓ 認証系の失敗（is_smb_auth_failure: SmbAuthError / アクセス拒否 5）
+エラーダイアログ → SmbConnectDialog::show(SmbConnectInitial::from_profile)
+    └─ server / share / username / domain を埋め、パスワードは空（再入力させる）
+       接続 → 成功なら SmbConnectionService::add() → 一覧更新
+            → 認証系の失敗なら直前の入力値で再表示（キャンセルで一覧へ戻る）
+            → それ以外の失敗はエラー表示で終了
 ```
+
+認証系の失敗に 67（共有名不明）は含めない。新規接続では共有名の誤りだが、保存済み接続の再接続では共有の消失で、
+資格情報の再入力では直らない（#2480）。到達不能などその他の失敗はエラー文を出して終わる。
+
+接続ダイアログは一覧ダイアログを親にして**直に入れ子で**開く（［新規］も同じ `prompt_and_connect` を通る）。
+一覧ダイアログの wndproc は `&mut WindowState` を握らないので #1940 の借用の重なりは起きず、
+`ModalDialogKind::SmbConnect` の投函（メイン窓を親にし、接続後にペインを移動する）は使わない。
 
 **起動時の自動再接続は無い**（#135 の要件では「オプション」で、実装されていない）。
 
@@ -197,7 +210,11 @@ pub struct ConnectionProfile {
 - `"fileserver.local"` + `"docs"` → `smb_fileserver_local_docs.dat`
 - `"my-server"` + `"share name"` → `smb_my-server_share_name.dat`
 
-`save_credentials` チェックボックスをオフにした場合、資格情報ファイルは作成されない。
+`save_credentials` チェックボックスをオフにした場合（匿名接続を含む）、資格情報ファイルは作成されず、
+同じ接続先の既存ファイルは**削除される**（`SmbConnectionService::add`。「保存しない」は状態の宣言で、
+古い資格情報を残すと次の［再接続］がそれを優先して再び失敗するため。SFTP / FTP と同じ規約, #2480）。
+キーは接続先だけで決まり username を含まないので、username を変えて入れ直しても同じファイルが消える。
+UNC の自動接続（`ensure_smb_connected`）が資格情報なしで成功した場合も同じく削除される。
 
 ---
 
@@ -243,8 +260,12 @@ Win32 `WNetAddConnection2W` の戻り値は `map_wnet_error()` で `AppError` �
 
 ### UIでのエラー表示
 
-- `SmbAuthError` → エラーダイアログを表示してから接続ダイアログを再表示（再入力を促す）
+- 認証系（`is_smb_auth_failure`: `SmbAuthError` とアクセス拒否 5）→ エラーダイアログを表示してから接続ダイアログを再表示（再入力を促す）。
+  接続ダイアログからの接続（メニュー / アドレスバー / 接続一覧の［新規］）と、接続一覧の［再接続］（§2.2）の両方が対象。
+  再表示されるダイアログの初期値は、接続一覧では直前の入力（［再接続］の初回はプロファイル）の server / share / username / domain、
+  アドレスバー経路では最初に渡された server / share だけ（`ModalDialogKind::SmbConnect` が username を運ばない）
 - その他エラー → エラーダイアログを表示して終了
+- UNC の自動接続（`ensure_smb_connected`）だけは認証系に加えて 67（共有名不明）でも接続ダイアログへ回す（§2.2）
 
 ---
 
