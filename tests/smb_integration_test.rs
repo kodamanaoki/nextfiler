@@ -1,7 +1,6 @@
 #[cfg(target_os = "windows")]
 mod smb_integration {
     use nextfiler::domain::file_system::{FileItem, FileSystem, FileType, collect_directory};
-    use nextfiler::infrastructure::smb_filesystem::SmbConnectionManager;
     use nextfiler::tests::mocks::MockFileSystem;
     use std::io::{Read, Write};
     use std::path::PathBuf;
@@ -60,13 +59,5 @@ mod smb_integration {
         writer.flush().unwrap();
 
         assert_eq!(mock.get_write_data(&dst).unwrap(), content);
-    }
-
-    /// 資格情報が保存されていない共有への再接続試行は
-    /// Win32 呼び出しなしに Ok(false) を返すことを検証する。
-    #[test]
-    fn test_smb_reconnect_no_credentials_returns_false() {
-        let result = SmbConnectionManager::try_reconnect("nonexistent-server", "nonexistent-share");
-        assert!(matches!(result, Ok(false)));
     }
 }

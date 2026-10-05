@@ -1,5 +1,5 @@
 use crate::domain::error::{AppError, ErrorDetail};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{NO_ERROR, WIN32_ERROR};
 use windows::Win32::NetworkManagement::WNet::{
@@ -9,20 +9,9 @@ use windows::Win32::NetworkManagement::WNet::{
 use windows::core::PCWSTR;
 
 static CONNECTED_SHARES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-static STORED_CREDENTIALS: OnceLock<Mutex<HashMap<String, StoredCredential>>> = OnceLock::new();
 
 fn connected_shares() -> &'static Mutex<HashSet<String>> {
     CONNECTED_SHARES.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn stored_credentials() -> &'static Mutex<HashMap<String, StoredCredential>> {
-    STORED_CREDENTIALS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-struct StoredCredential {
-    username: Option<String>,
-    password: Option<String>,
-    domain: Option<String>,
 }
 
 /// UNCパス（\\server\share 形式）への接続を確立する。
@@ -82,46 +71,8 @@ pub(super) fn connect_share(
     if let Ok(mut shares) = connected_shares().lock() {
         shares.insert(unc_path.to_string());
     }
-    if let Ok(mut creds) = stored_credentials().lock() {
-        creds.insert(
-            unc_path.to_string(),
-            StoredCredential {
-                username: user_str,
-                password: password.map(str::to_string),
-                domain: domain.map(str::to_string),
-            },
-        );
-    }
 
     Ok(())
-}
-
-/// ERROR_NETNAME_DELETED (64) 発生時に1回だけ自動再接続を試みる。
-/// 保存済みの資格情報が存在する場合のみ再接続する。
-/// 成功時は `Ok(true)`、資格情報なし・再接続失敗時は状況に応じた `Err` または `Ok(false)` を返す。
-pub(super) fn try_reconnect_share(unc_path: &str) -> Result<bool, AppError> {
-    let cred = {
-        let Ok(guard) = stored_credentials().lock() else {
-            return Ok(false);
-        };
-        guard.get(unc_path).map(|c| StoredCredential {
-            username: c.username.clone(),
-            password: c.password.clone(),
-            domain: c.domain.clone(),
-        })
-    };
-
-    let Some(cred) = cred else {
-        return Ok(false);
-    };
-
-    connect_share(
-        unc_path,
-        cred.username.as_deref(),
-        cred.password.as_deref(),
-        cred.domain.as_deref(),
-    )?;
-    Ok(true)
 }
 
 /// UNCパスへの接続を切断する。

@@ -58,7 +58,11 @@ SmbConnectionService::add()
                   → %APPDATA%/nextfiler/smb_{server}_{share}.dat
 ```
 
-### 2.2 再接続（起動時・セッション復元）
+### 2.2 手動再接続（接続管理ダイアログ）
+
+`SmbConnectionService::reconnect()` を呼ぶのは、接続管理ダイアログ
+（[`smb_connections_dialog.rs`](../../../../src/presentation/dialogs/smb_connections_dialog.rs)）で
+共有を選んで［再接続］を押したときだけ。
 
 ```
 SmbConnectionService::reconnect()
@@ -71,10 +75,34 @@ SmbConnectionRepository::load_credential()
 SmbConnectionManager::connect()        ← 復元した資格情報で再接続
 ```
 
-### 2.3 自動再接続（セッション切断検出）
+**起動時の自動再接続は無い**（#135 の要件では「オプション」で、実装されていない）。
 
-`ERROR_NETNAME_DELETED (64)` が発生した場合、`SmbConnectionManager::try_reconnect()` が **1回だけ** 自動再接続を試みる。
-2回目以降の失敗はエラーとして上位層に伝播する。
+- UNC のタブはセッション保存時に除外され、復元されない（`layout_controller.rs` の `is_kept`）。起動時に
+  開きにいく UNC が無いので、再接続を掛ける契機も無い。
+- 接続は `CONNECT_TEMPORARY`・ドライブ文字なしで張る。`CONNECT_TEMPORARY` は「次回ログオンへ記憶しない」
+  という意味でしかなく、接続そのものはログオンセッションに属する。アプリは終了時に切断しない
+  （`disconnect_share` を呼ぶのは接続管理ダイアログの［削除］だけ）ので、**同じログオン中はアプリを再起動しても
+  OS 側に接続が残りうる**（Win32 の契約からの推論で、実測していない）。一方、接続済みかどうかのアプリ側の記録
+  （`is_connected`）はプロセス内だけで、再起動すると空になる。
+
+再起動後に UNC を開くとき、アドレスバー / 移動先ダイアログの入口だけは `ensure_smb_connected` を通る:
+資格情報なしで `SmbConnectionManager::connect()` を試し、`SmbAuthError`・アクセス拒否（5）・共有名不明（67）なら
+接続ダイアログへ回し、それ以外の失敗は通知して終える（到達性の事前チェックは §8.2）。**この経路は保存済みの
+資格情報を使わない**（#2478）。お気に入り・履歴・ツリー・argv などそれ以外の入口は `ensure_smb_connected` を通らず、
+一覧の列挙（`LocalFileSystem`）が直接共有へ触る。
+
+### 2.3 セッション切断時
+
+**アプリは WNet の接続を張り直さない。** UNC の一覧・ファイル操作は `LocalFileSystem` 経由で Win32 API を直接呼び、
+`SmbConnectionManager` を通らない。`ERROR_NETNAME_DELETED (64)` などのネットワーク断は一覧の列挙失敗として
+表示し、表示中の場所は「在るかもしれない」側に倒して外さない（`presence_from_error`）。接続の張り直しは OS
+（SMB リダイレクター）に任せる。手で張り直すには接続管理ダイアログの［再接続］（§2.2）を使う。
+
+- 一過性のネットワークエラーで操作を続けるのは、ネットワーク越しの書庫の読み口と展開先の書き込みだけ
+  （開き直して続きから。[commands.md](../operations/commands.md) の #2074 / #2081）。接続を張り直すわけではない。
+- サーバーが応答しないとき OS のタイムアウトを待たずに失敗するのは、§8.2 の事前チェックを掛けた経路
+  （一覧の列挙・UNC の自動接続・argv）だけ。コピーなどのジョブやプレビューの読み取りには掛からない。また到達可の
+  判定は 30 秒キャッシュするので（§8.1）、切断の直後は一覧でも素通りしうる。
 
 ### 2.4 切断・削除
 
@@ -225,7 +253,7 @@ Win32 `WNetAddConnection2W` の戻り値は `map_wnet_error()` で `AppError` �
 | 制約 | 詳細 |
 |------|------|
 | Windows 専用 | `WNetAddConnection2W` は Win32 API。Linux・macOS では動作しない |
-| 自動再接続は1回のみ | `ERROR_NETNAME_DELETED` に対して1回だけ再接続を試みる。それ以降はエラー |
+| アプリ側の自動再接続なし | 起動時にも、セッション切断（`ERROR_NETNAME_DELETED`）時にもアプリは WNet の接続を張り直さない。張り直しは OS（SMB リダイレクター）に任せ、アプリから張り直す手段は接続管理ダイアログの［再接続］だけ（§2.2 / §2.3） |
 | 同一マシン限定のパスワード復号 | DPAPI の制約。マシン移行時は再入力が必要 |
 | 到達性は TCP 445 だけで見る | 445 を通さない経路で開ける共有——139（NetBIOS）だけの SMB、SMB over QUIC（UDP 443）、`@` も `DavWWWRoot` も付かない綴りで WebClient が拾う WebDAV——は、445 が予算内に応答しないと到達不能と判定して開けない。`[network] reachability_timeout_ms = 0` で事前チェックを切る（§8） |
 | `display_name` 未使用 | `ConnectionProfile.display_name` は将来の UI 拡張用。現在は常に未設定 |
