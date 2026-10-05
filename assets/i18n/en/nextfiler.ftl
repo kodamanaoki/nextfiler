@@ -617,7 +617,7 @@ preview-truncated-full = …(truncated — this file is too large to show any fu
 preview-meta-unsupported = This format can't be previewed
 preview-meta-too-large = File too large to preview
 preview-meta-failed = Couldn't generate a preview
-preview-meta-handler-unresponsive = The preview handler stopped responding, so the preview was abandoned
+preview-meta-handler-unresponsive = The program that previews this file type stopped responding, so the preview was abandoned
 preview-meta-archive-password-required = "{$name}" is password protected. Enter the password from View › "Enter Archive Password" to read it
 preview-meta-archive-password-incorrect = The stored password for "{$name}" is incorrect. Enter it again from View › "Enter Archive Password"
 # プレビュー本文内検索（#1362）

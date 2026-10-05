@@ -639,6 +639,7 @@ mod com {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::RecvTimeoutError;
 
@@ -789,11 +790,13 @@ mod tests {
         )
     }
 
+    /// 生成を関門で止めたまま `start` が**戻ってくること自体**が「待たない」ことの証明になる
+    /// （待つ実装ならここで永久に止まる）。所要時間は表明しない——負荷の高い機械では
+    /// スレッドの起動だけで数百 ms かかり、遅延の検査に化ける（#1689）。
     #[test]
     fn blocking_loader_does_not_block_start() {
         let (gate, loader, _) = gated();
         let (done_tx, done_rx) = channel();
-        let t0 = Instant::now();
         let session = HandlerSession::start(
             1,
             loader,
@@ -803,11 +806,6 @@ mod tests {
             }),
         )
         .expect("spawn");
-        assert!(
-            t0.elapsed() < Duration::from_millis(500),
-            "生成を待たずに返る: {:?}",
-            t0.elapsed()
-        );
         assert_eq!(
             done_rx.recv_timeout(Duration::from_millis(200)),
             Err(RecvTimeoutError::Timeout),
@@ -816,11 +814,12 @@ mod tests {
         assert_eq!(session.outcome(), Outcome::Pending);
         gate.send(true).unwrap();
         done_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(ASYNC_RESULT_TIMEOUT)
             .expect("合図の後に完了が届く");
         assert_eq!(session.outcome(), Outcome::Ok);
     }
 
+    /// 止まったワーカーの破棄が戻ってくること自体が「待たない」ことの証明（同上）。
     #[test]
     fn dispose_of_hung_session_returns_immediately() {
         let (gate, loader, unloaded) = gated();
@@ -834,23 +833,13 @@ mod tests {
             }),
         )
         .expect("spawn");
-        let t0 = Instant::now();
         session.dispose();
         drop(session);
-        assert!(
-            t0.elapsed() < Duration::from_millis(500),
-            "止まったワーカーを待たない: {:?}",
-            t0.elapsed()
-        );
         assert!(!unloaded.load(Ordering::SeqCst));
         // 戻ってきたら、先に投函しておいた Unload を拾って片付ける。
         gate.send(true).unwrap();
-        done_rx.recv_timeout(Duration::from_secs(5)).expect("完了");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !unloaded.load(Ordering::SeqCst) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(unloaded.load(Ordering::SeqCst), "戻った後に Unload される");
+        done_rx.recv_timeout(ASYNC_RESULT_TIMEOUT).expect("完了");
+        crate::tests::wait::until(|| unloaded.load(Ordering::SeqCst), "戻った後の Unload");
     }
 
     #[test]
@@ -867,7 +856,7 @@ mod tests {
         )
         .expect("spawn");
         gate.send(false).unwrap();
-        done_rx.recv_timeout(Duration::from_secs(5)).expect("完了");
+        done_rx.recv_timeout(ASYNC_RESULT_TIMEOUT).expect("完了");
         assert_eq!(session.outcome(), Outcome::Failed);
     }
 }
