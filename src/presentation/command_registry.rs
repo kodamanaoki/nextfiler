@@ -230,6 +230,14 @@ pub struct CommandContext {
     /// が常に真なので、これが無いと「押せるのに断られる」になる。ピン節のノードは対象外
     /// （削除はピン解除へ振り替わる）。
     pub synced_root_target: bool,
+    /// ツリーにフォーカスがあり、選択ノードが**改名できない疑似ノード**（#2461）。
+    ///
+    /// セクション見出し・ドライブ・クラウドルート・ピン留め・同期フォルダー項目など。改名の合流点
+    /// `FileOperationController::rename_target` の拒否と同じ 1 本の述語
+    /// （`FileOperationController::unrenamable_tree_selection`）で埋める。ツリーフォーカスでは
+    /// `target_writable` が常に真なので、これが無いと名前の変更・一括リネームが「押せるのに
+    /// 何も起きない」になる。真なら [`needs_renamable_target`] で淡色にする。
+    pub unrenamable_tree_target: bool,
     /// 親フォルダーがある（ルートでは false）。
     pub has_parent: bool,
     /// Windows クリップボードに貼り付け可能なファイル（`CF_HDROP`）が載っている（#873）。
@@ -435,8 +443,12 @@ fn needs_movable_source(ctx: &CommandContext) -> bool {
 /// [`needs_writable_target`] に **Shell 一覧**を足したもの。カレントの FS（`ShellFileSystem`）は
 /// 書き込めないが、行は実パスで、実行側（`FileOperationController::rename_target`）がローカル FS へ
 /// 解いて改名する。横断集約一覧は足さない（[`CommandContext::shell_listing`] の doc）。
+///
+/// **ツリーの疑似ノードは除く**（#2461）。合流点が断るので
+/// [`CommandContext::unrenamable_tree_target`] が真なら淡色にする。
 fn needs_renamable_target(ctx: &CommandContext) -> bool {
-    needs_writable_target(ctx) || (ctx.has_target && ctx.shell_listing)
+    !ctx.unrenamable_tree_target
+        && (needs_writable_target(ctx) || (ctx.has_target && ctx.shell_listing))
 }
 /// 操作対象があり、それを**消せる**ときだけ有効（削除 / 完全削除, #1328 / #1600 / #1757）。
 ///
@@ -4737,6 +4749,8 @@ mod tests {
             shell_listing: false,
             // 同期フォルダーのルート（#2449）も「揃った状態」ではない。専用テストで崩す。
             synced_root_target: false,
+            // ツリーの改名できない疑似ノード（#2461）も「揃った状態」ではない。専用テストで崩す。
+            unrenamable_tree_target: false,
             has_parent: true,
             clipboard_has_files: true,
             has_real_dest: true,
@@ -5202,6 +5216,33 @@ mod tests {
             menu::IDM_TRANSFER_REGISTERED_COPY,
         ] {
             assert!(enabled(id, &synced), "コピー id={id} は押せる");
+        }
+        let normal = ctx(false);
+        for id in ids {
+            assert!(enabled(id, &normal), "通常の対象で id={id} が閉じている");
+        }
+    }
+
+    /// ツリーの改名できない疑似ノード（#2461）では、`target_writable` が真でも名前の変更と一括
+    /// リネームが淡色。同じ対象のコピー・削除は巻き込まない。偽に戻せば開く。
+    ///
+    /// **落ちる条件**: `needs_renamable_target` が `unrenamable_tree_target` を無視する／改名以外の
+    /// コマンドまで巻き込む。
+    #[test]
+    fn unrenamable_tree_target_grays_out_rename_and_batch_rename() {
+        let ids = [menu::IDM_EDIT_RENAME, menu::IDM_BATCH_RENAME];
+        let ctx = |unrenamable_tree_target| CommandContext {
+            has_target: true,
+            target_writable: true,
+            unrenamable_tree_target,
+            ..Default::default()
+        };
+        let pseudo = ctx(true);
+        for id in ids {
+            assert!(!enabled(id, &pseudo), "疑似ノードで id={id} が開いている");
+        }
+        for id in [menu::IDM_EDIT_COPY, menu::IDM_EDIT_DELETE] {
+            assert!(enabled(id, &pseudo), "改名以外の id={id} は巻き込まない");
         }
         let normal = ctx(false);
         for id in ids {
