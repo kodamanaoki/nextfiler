@@ -73,18 +73,6 @@ pub struct DropMenuItems {
     pub link: bool,
 }
 
-impl DropMenuItems {
-    /// `allowed` はドラッグ元が許す効果、`link_eligible` は宛先・ソースがショートカット作成に適うか。
-    pub fn new(allowed: windows::Win32::System::Ole::DROPEFFECT, link_eligible: bool) -> Self {
-        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
-        Self {
-            copy: allowed.0 & DROPEFFECT_COPY.0 != 0,
-            move_: allowed.0 & DROPEFFECT_MOVE.0 != 0,
-            link: link_eligible && allowed.0 & DROPEFFECT_LINK.0 != 0,
-        }
-    }
-}
-
 /// 一覧（ツリーも同じビュー）からドラッグを始めるときの運び方（#2447）。
 /// `FileOperationController::drag_start_plan` が選択から決め、`item_list_view::dnd` が従う。
 #[derive(Debug, PartialEq, Eq)]
@@ -1084,32 +1072,4 @@ pub trait ToolbarOperation {
     /// 実装側（本番とモックの両方）に写り、呼び出し側のテストでは落とせなくなる。
     /// 詳細は [`ListViewOperation::apply_accessible_name`]。
     fn apply_accessible_name(&self) {}
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
-
-    /// ドラッグ元が許さない効果の項目が有効のままになる（COPY|LINK のドラッグで［移動］が
-    /// 選べる）と落ちる。ショートカットは許可に加えて宛先適格も要る。
-    #[test]
-    fn drop_menu_items_follow_allowed_effects() {
-        let items = DropMenuItems::new(DROPEFFECT_COPY | DROPEFFECT_LINK, true);
-        assert_eq!(
-            items,
-            DropMenuItems {
-                copy: true,
-                move_: false,
-                link: true
-            }
-        );
-        let items = DropMenuItems::new(DROPEFFECT_COPY | DROPEFFECT_LINK, false);
-        assert!(items.copy && !items.move_ && !items.link);
-        let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
-        let items = DropMenuItems::new(all, false);
-        assert!(items.copy && items.move_ && !items.link);
-        let items = DropMenuItems::new(all, true);
-        assert!(items.copy && items.move_ && items.link);
-    }
 }

@@ -203,7 +203,7 @@ impl ExternalDropTarget {
 
     /// 自インスタンス由来の仮想ドラッグ（#597）の内部ドロップを確定する。ソース＝アクティブペインの
     /// 選択、宛先＝`target`。効果は左ドラッグなら修飾キー、右ドラッグならドロップ時メニューで決め、
-    /// `handle_internal_drop`（クロス FS 転送）へ合流する。投入したら `true`。
+    /// `handle_internal_drop`（クロス FS 転送）へ合流する。投入したらその効果を返す。
     fn submit_virtual_internal_drop(
         &self,
         target: DropDestination,
@@ -212,7 +212,7 @@ impl ExternalDropTarget {
         ctrl: bool,
         shift: bool,
         allowed: DROPEFFECT,
-    ) -> bool {
+    ) -> Option<DropEffectKind> {
         // 右ドラッグでもタグノード（#1770）ではメニューを出さない。コピー / 移動 /
         // ショートカットのどれを選んでも付与になるメニューを見せるより、左ドラッグと同じ
         // 判定へそのまま倒す。
@@ -227,7 +227,7 @@ impl ExternalDropTarget {
                     )
                 })
                 .map_or((false, None), |(allow, style)| (allow, Some(style)));
-            let items = DropMenuItems::new(allowed, link_eligible);
+            let items = drop_menu_items(allowed, link_eligible);
             unsafe { GetParent(self.surface.hwnd()) }
                 .ok()
                 .and_then(|p| FileOperationController::show_drop_menu(p, pt.x, pt.y, items, style))
@@ -241,14 +241,12 @@ impl ExternalDropTarget {
                 .flatten()
             })
         };
-        let Some(effect) = effect else {
-            return false;
-        };
+        let effect = effect?;
         self.with_state(|parent, state| {
             let drop = PendingDrop { target, effect };
             FileOperationController::handle_internal_drop(state, parent, drop);
         })
-        .is_some()
+        .map(|()| effect)
     }
 
     /// その宛先へのドロップがタグの付与か（#1770）。`WindowState` が既に無ければ偽
@@ -344,13 +342,15 @@ fn effect_to_dropeffect(kind: DropEffectKind) -> DROPEFFECT {
 ///   コピー → 移動 → ショートカットの順に、`Some` で許された最初の効果へ倒す。ショートカットまで
 ///   倒すのは、リンクしか許さないドラッグ元（Explorer は既定でショートカットを作る）で禁止に
 ///   ならないため。コピーか移動が許されている限りそちらが先に採られる。
+///
+/// 「許されている」の判定は [`permits`]（効果自身のビットに加えて、受理を伝えるビットも要る）。
 fn constrain_effect(
     allowed: DROPEFFECT,
     ctrl: bool,
     shift: bool,
     mut effect_for: impl FnMut(bool, bool) -> Option<DropEffectKind>,
 ) -> Option<DropEffectKind> {
-    let permits = |kind: DropEffectKind| effect_to_dropeffect(kind).0 & allowed.0 != 0;
+    let permits = |kind: DropEffectKind| permits(allowed, kind);
     if ctrl || shift {
         return effect_for(ctrl, shift).filter(|&k| permits(k));
     }
@@ -363,21 +363,45 @@ fn constrain_effect(
         .find_map(|(c, s)| effect_for(c, s).filter(|&k| permits(k)))
 }
 
-/// `Drop` がドラッグ元へ返す効果（#2447）。
+/// その効果を受理したことを `Drop` がドラッグ元へ伝える効果（#588 / #2447）。
 ///
-/// 受理したら、move でも `COPY` を返してドラッグ元に出所を消させない（本ジョブが copy+delete を
-/// 非同期に行うため、#588）。ただしドラッグ元が `COPY` を許していなければ、許可のうち出所を
-/// 消させない `LINK` を返し、それも無ければ `NONE`——**許されない効果は返さない**
-/// （[`constrain_effect`] と同じ規約）。`MOVE` を返すとドラッグ元が出所を消すので、MOVE しか
-/// 許さないドラッグ元にも返さない。受理しなかったら `NONE`。
-fn accepted_effect(submitted: bool, allowed: DROPEFFECT) -> DROPEFFECT {
-    if !submitted {
-        return DROPEFFECT_NONE;
+/// **move でも `COPY`。** 本ジョブが copy+delete を非同期に行うので、`MOVE` を返すとドラッグ元が
+/// 出所を消して二重削除・競合になる。ピンの並べ替え（Move）も転送ではないので `COPY`
+/// （元フォルダーは消させない）。ショートカット作成・タグ付与（Link）は `LINK`。
+fn ack_effect(kind: DropEffectKind) -> DROPEFFECT {
+    match kind {
+        DropEffectKind::Link => DROPEFFECT_LINK,
+        DropEffectKind::Copy | DropEffectKind::Move | DropEffectKind::Default => DROPEFFECT_COPY,
     }
-    [DROPEFFECT_COPY, DROPEFFECT_LINK]
-        .into_iter()
-        .find(|e| allowed.0 & e.0 != 0)
-        .unwrap_or(DROPEFFECT_NONE)
+}
+
+/// ドラッグ元の許可 `allowed` でその効果を選んでよいか（#2447）。
+///
+/// 効果自身のビットに加えて、**受理を伝えるビット（[`ack_effect`]）も許されていること。**
+/// 移動は `COPY` で受理を伝えるので、`MOVE` しか許さない（`MOVE|LINK` も）ドラッグ元からは
+/// 移動しない——移動してから `NONE`（＝受理しなかった）や `LINK`（＝リンクを作った）を返すと、
+/// ドラッグ元は失敗や別の操作と受け取り、再試行や出所の片付けで非同期ジョブと競合する。
+/// 選べない効果はカーソル・右ドラッグメニュー・投入のどれでも選ばれないので、投入した
+/// ドロップの返却（[`accepted_effect`]）は必ず許可の内側に収まる。
+fn permits(allowed: DROPEFFECT, kind: DropEffectKind) -> bool {
+    let need = effect_to_dropeffect(kind).0 | ack_effect(kind).0;
+    allowed.0 & need == need
+}
+
+/// 右ドラッグのメニュー項目の可否（#2447）。各項目は [`permits`] で、ショートカットは加えて
+/// 宛先・ソースが作成に適う（`link_eligible`）ときだけ。
+fn drop_menu_items(allowed: DROPEFFECT, link_eligible: bool) -> DropMenuItems {
+    DropMenuItems {
+        copy: permits(allowed, DropEffectKind::Copy),
+        move_: permits(allowed, DropEffectKind::Move),
+        link: link_eligible && permits(allowed, DropEffectKind::Link),
+    }
+}
+
+/// `Drop` がドラッグ元へ返す効果。投入した効果 `submitted` を [`ack_effect`] で伝え、
+/// 投入しなかったら `NONE`。
+fn accepted_effect(submitted: Option<DropEffectKind>) -> DROPEFFECT {
+    submitted.map_or(DROPEFFECT_NONE, ack_effect)
 }
 
 impl IDropTarget_Impl for ExternalDropTarget_Impl {
@@ -472,28 +496,28 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         if virtual_drag {
             let ctrl = grfkeystate.0 & MK_CONTROL.0 != 0;
             let shift = grfkeystate.0 & MK_SHIFT.0 != 0;
-            let submitted = target.is_some_and(|target| {
+            let submitted = target.and_then(|target| {
                 self.submit_virtual_internal_drop(target, pt, right, ctrl, shift, allowed)
             });
-            let effect = accepted_effect(submitted, allowed);
+            let effect = accepted_effect(submitted);
             self.write_effect(pdweffect, effect);
             self.surface.notify_drag_leave();
             return Ok(());
         }
 
-        // 効果の決定: 右ドラッグはドロップ時メニュー、左ドラッグは修飾キー。メニューが返した効果を
-        // handle_external_drop へ修飾キー相当（ctrl/shift）に翻訳して渡す。
+        // 効果の決定: 右ドラッグはドロップ時メニュー、左ドラッグは修飾キー。決めた効果を
+        // handle_external_drop へ修飾キー相当（ctrl/shift）に翻訳して渡し、受理の返却にも使う。
         //
         // **宛先が無いなら右ドラッグでもメニューを出さない。** 帯では `tab_at` が + ボタン・
         // シェブロン・タブの無い余白で `None` を返す（ビューは常に `Some`）。ここを素通しすると
         // 禁止カーソルの場所で離してもメニューが開き、選んでも下の門番が転送を拒否する＝
         // 押せるのに何も起きない項目を見せることになる（PR#1739 レビュー P2）。
-        let modifiers: Option<(bool, bool)> = target.and_then(|target| {
+        let chosen: Option<DropEffectKind> = target.and_then(|target| {
             // タグノード（#1770）では右ドラッグでもメニューを出さない（理由は
             // `submit_virtual_internal_drop` と同じ）。修飾キーはどのみち付与では見ない。
             if !right || self.drop_assigns_tag(target) {
-                // 効果を許可で絞り、`handle_external_drop` が解釈する修飾キー相当へ翻訳して渡す
-                // （#2447）。借用は `paths` の読みだけで、このブロックを抜けると閉じる。
+                // 効果を許可で絞る（#2447）。借用は `paths` の読みだけで、このブロックを抜けると
+                // 閉じる。
                 let paths = self.paths.borrow();
                 return constrain_effect(
                     allowed,
@@ -507,8 +531,7 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
                         })
                         .flatten()
                     },
-                )
-                .map(modifiers_for);
+                );
             }
             let (link_eligible, style) = self
                 .with_state(|_p, state| {
@@ -522,11 +545,10 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
                     )
                 })
                 .map_or((false, None), |(allow, style)| (allow, Some(style)));
-            let items = DropMenuItems::new(allowed, link_eligible);
+            let items = drop_menu_items(allowed, link_eligible);
             unsafe { GetParent(self.surface.hwnd()) }
                 .ok()
                 .and_then(|p| FileOperationController::show_drop_menu(p, pt.x, pt.y, items, style))
-                .map(modifiers_for)
         });
 
         // move でも本ジョブが copy+delete を行うため、ソースへは COPY を返してソースアプリ側の
@@ -537,8 +559,9 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         // 答えを待たずに戻ると「受理しなかった」と伝えた操作を後から実行することになる。
         // 借用の区間割りは `handle_external_drop` が自分で持つ（`show_drop_menu` を borrow の
         // 外で呼んでいるのと同じ形）。
-        let submitted = match (modifiers, target) {
-            (Some((ctrl, shift)), Some(target)) if !paths.is_empty() => {
+        let submitted = match (chosen, target) {
+            (Some(kind), Some(target)) if !paths.is_empty() => {
+                let (ctrl, shift) = modifiers_for(kind);
                 match unsafe { GetParent(self.surface.hwnd()) } {
                     Ok(parent) => unsafe {
                         FileOperationController::handle_external_drop(
@@ -547,11 +570,12 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
                     },
                     Err(_) => false,
                 }
+                .then_some(kind)
             }
-            _ => false,
+            _ => None,
         };
 
-        let effect = accepted_effect(submitted, allowed);
+        let effect = accepted_effect(submitted);
         self.write_effect(pdweffect, effect);
         self.surface.notify_drag_leave();
         Ok(())
@@ -584,19 +608,74 @@ mod tests {
         );
     }
 
-    /// 受理を伝える効果はドラッグ元の許可に収める（#2447）。**落ちる条件**: 許されない COPY を
-    /// 返す・MOVE を返してドラッグ元に出所を消させる・全許可のときに COPY でなくなる。
+    /// 選べる効果は受理を伝えるビットまで許されたものだけで、投入したドロップの返却は必ず
+    /// 許可の内側に収まる（#2447 / PR#2462 レビュー P2）。**落ちる条件**: MOVE しか許さない
+    /// （`MOVE|LINK` も）ドラッグ元から移動を選べる＝投入してから `NONE` や `LINK` を返す、
+    /// 返却が許可の外に出る・`MOVE` を返してドラッグ元に出所を消させる、全許可の結果が変わる。
     #[test]
-    fn accepted_effect_stays_within_allowed_effects() {
+    fn permitted_effects_are_acknowledged_within_allowed_effects() {
+        use DropEffectKind::{Copy, Link, Move};
         let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
-        assert_eq!(accepted_effect(true, all), DROPEFFECT_COPY);
+        // 許可の全組み合わせで、選べる効果の返却は許可の内側・MOVE ではない。
+        for bits in 0..8u32 {
+            let allowed = DROPEFFECT(bits & all.0);
+            for kind in [Copy, Move, Link] {
+                if permits(allowed, kind) {
+                    let ack = accepted_effect(Some(kind));
+                    assert_ne!(ack, DROPEFFECT_NONE, "allowed={bits} {kind:?}");
+                    assert_eq!(ack.0 & !allowed.0, 0, "allowed={bits} {kind:?}");
+                    assert_ne!(ack, DROPEFFECT_MOVE, "allowed={bits} {kind:?}");
+                }
+            }
+        }
+        // MOVE しか許さないドラッグ元からは、カーソル・メニュー・投入のどれでも何も選ばれない。
+        for (c, s) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(constrain_effect(DROPEFFECT_MOVE, c, s, fake_effect), None);
+        }
         assert_eq!(
-            accepted_effect(true, DROPEFFECT_COPY | DROPEFFECT_LINK),
-            DROPEFFECT_COPY
+            drop_menu_items(DROPEFFECT_MOVE, true),
+            DropMenuItems {
+                copy: false,
+                move_: false,
+                link: false
+            }
         );
-        assert_eq!(accepted_effect(true, DROPEFFECT_LINK), DROPEFFECT_LINK);
-        assert_eq!(accepted_effect(true, DROPEFFECT_MOVE), DROPEFFECT_NONE);
-        assert_eq!(accepted_effect(false, all), DROPEFFECT_NONE);
+        // MOVE|LINK は移動ではなくショートカットへ倒す（移動して LINK を返さない）。
+        let move_link = DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        assert_eq!(
+            constrain_effect(move_link, false, false, fake_effect),
+            Some(Link)
+        );
+        assert_eq!(constrain_effect(move_link, false, true, fake_effect), None);
+        // 全許可は従来どおり。move の受理も COPY で伝える。
+        assert_eq!(accepted_effect(Some(Move)), DROPEFFECT_COPY);
+        assert_eq!(accepted_effect(Some(Link)), DROPEFFECT_LINK);
+        assert_eq!(accepted_effect(None), DROPEFFECT_NONE);
+        assert!(permits(all, Move) && permits(all, Copy) && permits(all, Link));
+    }
+
+    /// 右ドラッグのメニューは許されない項目を淡色にする。**落ちる条件**: COPY|LINK のドラッグで
+    /// ［移動］が選べる、ショートカットが宛先の適格を見ない。
+    #[test]
+    fn drop_menu_items_follow_allowed_effects() {
+        let copy_link = DROPEFFECT_COPY | DROPEFFECT_LINK;
+        assert_eq!(
+            drop_menu_items(copy_link, true),
+            DropMenuItems {
+                copy: true,
+                move_: false,
+                link: true
+            }
+        );
+        let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        assert_eq!(
+            drop_menu_items(all, false),
+            DropMenuItems {
+                copy: true,
+                move_: true,
+                link: false
+            }
+        );
     }
 
     /// effect_for のフェイク: 既定=Move・Ctrl=Copy・Shift=Move・Ctrl+Shift=Link。
@@ -629,7 +708,9 @@ mod tests {
             assert_eq!(got, [d, c, s, cs], "allowed = {}", allowed.0);
         }
 
-        // 既定が Copy のフェイク（別ボリューム）でも MOVE のみ許すなら Move へ倒す。
+        // 既定が Copy のフェイク（別ボリューム）で MOVE|COPY を許すなら Copy のまま、COPY を
+        // 許さず MOVE しか無ければ Move へも倒さない（移動の受理は COPY で伝えるので、
+        // 移動してから許されない返却をすることになる。PR#2462 レビュー P2）。
         let copy_default = |c: bool, s: bool| match (c, s) {
             (false, false) | (true, false) => Some(Copy),
             (false, true) => Some(Move),
@@ -637,7 +718,7 @@ mod tests {
         };
         assert_eq!(
             constrain_effect(DROPEFFECT_MOVE, false, false, copy_default),
-            Some(Move)
+            None
         );
 
         // 既定が None（宛先・ソースとして不可）なら、Ctrl が Some を返す形でも倒さない。
