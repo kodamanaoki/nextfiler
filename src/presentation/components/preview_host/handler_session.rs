@@ -17,6 +17,11 @@
 //!   同じサロゲートは次の生成でもまた止まるので、待たずにフォールバックへ落とし、宙吊りの
 //!   スレッドを積み上げない。戻ってきたら（遅れて完了が届いたら）隔離を解く。
 //! - スレッドは 1 表示ごとに分ける。`Unload` が止まっても次の表示はそれを待たない。
+//! - ただし**同じハンドラー（CLSID）の生成は [`MAX_LOADING_PER_CLSID`] 本までしか並べない**
+//!   （#2482）。超えた要求はスレッドを立てずに 1 枠だけ保留し（後から来た要求が上書きする）、
+//!   先行が戻った時点で始める。隔離は最初の締切まで働かないので、上限が無いと止まった
+//!   サロゲートへ選択を送り続ける間に生成が数十本並び、戻った後もそれらの処理待ちで次の表示が
+//!   10 秒以上遅れた（実測）。
 //!
 //! holder（ハンドラー窓を収める子ウィンドウ）は**ワーカーが作って所有する**。破棄はワーカーが
 //! 自分で行い、UI 側からは非同期の窓操作（`ShowWindowAsync` / `SWP_ASYNCWINDOWPOS`）だけを
@@ -58,6 +63,12 @@ pub const HANDLER_WATCH_INTERVAL_MS: u32 = 500;
 /// かかる。それより十分長く、しかし「固まった」と感じる前に打ち切れる値にしてある。
 pub const HANDLER_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// 同じハンドラー（CLSID）で同時に走らせる生成の上限（#2482）。
+///
+/// 1 本にしてある。同じサロゲートの中では生成はほぼ直列にしか進まないので、並べても速くならず、
+/// 止まったときに放棄する本数が増えるだけになる。
+pub const MAX_LOADING_PER_CLSID: usize = 1;
+
 /// ワーカーを起こすだけのスレッドメッセージ。中身は channel で運ぶ。
 const WM_WAKE: u32 = WM_APP + 0x363;
 
@@ -71,6 +82,22 @@ pub enum Begin {
     /// このハンドラーで生成を始めてよい。
     Start(SessionId),
     /// このハンドラーは前回応答せず、まだ戻ってきていない。待たずにフォールバックへ落とす。
+    Quarantined,
+    /// 同じハンドラーの生成が上限まで走っている。スレッドを立てずに保留する
+    /// （先行が決着したら [`SessionTable::poll_pending`] が答えを出す）。
+    Deferred,
+}
+
+/// 保留中の要求の行き先（[`SessionTable::poll_pending`]）。
+#[derive(Debug, PartialEq, Eq)]
+pub enum Pending {
+    /// 保留している要求は無い。
+    Idle,
+    /// まだ先行が走っている。待ち続ける。
+    Waiting,
+    /// 空いたので始めてよい。
+    Start(SessionId),
+    /// 先行が締切を過ぎてハンドラーが隔離された。待たずにフォールバックへ落とす。
     Quarantined,
 }
 
@@ -97,26 +124,51 @@ pub struct SessionTable {
     loading: HashMap<SessionId, (u128, Instant)>,
     /// 締切を過ぎて放棄したセッション → CLSID。完了が届くまで、その CLSID を隔離する。
     hung: HashMap<SessionId, u128>,
+    /// 上限に当たって保留している、いまペインに映すべき要求の CLSID（#2482）。`current` とは
+    /// 同時に立たない（どちらも「いま映すべきもの」）。
+    pending: Option<u128>,
 }
 
 impl SessionTable {
-    /// `clsid` で新しく表示を始める。隔離中なら始めない。いずれにせよ前のセッションは
-    /// もう映さない。
+    /// `clsid` で新しく表示を始める。隔離中なら始めず、同じハンドラーの生成が上限まで走って
+    /// いれば保留する。いずれにせよ前のセッション（と前の保留）はもう映さない。
     pub fn begin(&mut self, clsid: u128, now: Instant) -> Begin {
         self.current = None;
-        if self.is_quarantined(clsid) {
-            return Begin::Quarantined;
+        self.pending = Some(clsid);
+        match self.poll_pending(now) {
+            Pending::Start(id) => Begin::Start(id),
+            Pending::Quarantined => Begin::Quarantined,
+            Pending::Waiting => Begin::Deferred,
+            Pending::Idle => unreachable!("直前に保留を置いている"),
         }
+    }
+
+    /// 保留している要求を進められるか見る。先行が決着した（[`Self::on_done`] /
+    /// [`Self::on_tick`]）後に呼ぶ。`Start` / `Quarantined` を返したら保留は消える。
+    pub fn poll_pending(&mut self, now: Instant) -> Pending {
+        let Some(clsid) = self.pending else {
+            return Pending::Idle;
+        };
+        if self.is_quarantined(clsid) {
+            self.pending = None;
+            return Pending::Quarantined;
+        }
+        let running = self.loading.values().filter(|(c, _)| *c == clsid).count();
+        if running >= MAX_LOADING_PER_CLSID {
+            return Pending::Waiting;
+        }
+        self.pending = None;
         self.next_id += 1;
         let id = self.next_id;
         self.loading.insert(id, (clsid, now + HANDLER_TIMEOUT));
         self.current = Some(id);
-        Begin::Start(id)
+        Pending::Start(id)
     }
 
-    /// 映している（映そうとしている）セッションを手放す。内容の差し替え・ペインの破棄。
+    /// 映している（映そうとしている）セッションと保留を手放す。内容の差し替え・ペインの破棄。
     pub fn release_current(&mut self) {
         self.current = None;
+        self.pending = None;
     }
 
     /// 始めたセッションを、ワーカーを立てられなかったので無かったことにする。締切の表に
@@ -131,8 +183,9 @@ impl SessionTable {
     /// 完了が届いた。
     pub fn on_done(&mut self, id: SessionId, ok: bool) -> DoneAction {
         // 放棄したものが戻ってきた＝そのサロゲートは動いている。**その CLSID の隔離をまるごと
-        // 解く**——速く送り続けた間に放棄したセッションは数十本になり、全部が戻るのを待つと、
-        // 動いているハンドラーを長く呼ばないままになる（実機: 再開から 25 秒後も 10 本残った）。
+        // 解く**——上限（#2482）より前は速く送り続けた間に放棄したセッションが数十本になり、
+        // 全部が戻るのを待つと動いているハンドラーを長く呼ばないままになった（実機: 再開から
+        // 25 秒後も 10 本残った）。上限を 2 本以上にしても同じ理由で全部は待たない。
         // 後から戻る残りは、表に無いので下で `Discard` になる。
         if let Some(clsid) = self.hung.remove(&id) {
             self.hung.retain(|_, c| *c != clsid);
@@ -735,9 +788,6 @@ mod tests {
         let Begin::Start(first) = t.begin(A, t0) else {
             panic!()
         };
-        let Begin::Start(second) = t.begin(A, t0) else {
-            panic!()
-        };
         let Begin::Start(other) = t.begin(B, t0) else {
             panic!()
         };
@@ -747,8 +797,6 @@ mod tests {
         assert_eq!(t.on_done(first, false), DoneAction::Discard);
         assert!(!t.is_quarantined(A), "1 本戻れば A は動いている");
         assert!(t.is_quarantined(B), "別のハンドラーの隔離は残す");
-        // 遅れて戻る残りも映さない。
-        assert_eq!(t.on_done(second, true), DoneAction::Discard);
         assert_eq!(t.on_done(other, false), DoneAction::Discard);
         assert!(!t.is_quarantined(B));
     }
@@ -834,6 +882,88 @@ mod tests {
             "隔離中は締切を張らない（スレッドを立てない）"
         );
         assert!(matches!(t.begin(B, t0), Begin::Start(_)));
+    }
+
+    // ─── 同じハンドラーの並行生成の上限（#2482） ───
+
+    #[test]
+    fn second_load_of_same_clsid_is_deferred_until_first_returns() {
+        let mut t = SessionTable::default();
+        let t0 = Instant::now();
+        let Begin::Start(first) = t.begin(A, t0) else {
+            panic!()
+        };
+        assert_eq!(
+            t.begin(A, t0),
+            Begin::Deferred,
+            "先行が走っている間は立てない"
+        );
+        assert_eq!(
+            t.begin(A, t0),
+            Begin::Deferred,
+            "後の要求が保留を上書きする"
+        );
+        assert_eq!(t.current(), None);
+        assert_eq!(t.poll_pending(t0), Pending::Waiting);
+
+        // 先行は差し替え済みなので映さないが、空いたので保留が始まる。
+        assert_eq!(t.on_done(first, true), DoneAction::Discard);
+        let Pending::Start(latest) = t.poll_pending(t0) else {
+            panic!("先行が戻れば保留が始まる")
+        };
+        assert_eq!(t.current(), Some(latest));
+        assert_eq!(t.poll_pending(t0), Pending::Idle, "保留は 1 回だけ始まる");
+        assert_eq!(t.on_done(latest, true), DoneAction::Show);
+    }
+
+    #[test]
+    fn deferred_request_falls_back_when_occupant_times_out() {
+        let mut t = SessionTable::default();
+        let t0 = Instant::now();
+        t.begin(A, t0);
+        assert_eq!(t.begin(A, t0), Begin::Deferred);
+        assert_eq!(
+            t.on_tick(t0 + HANDLER_TIMEOUT),
+            None,
+            "映すべきものは保留側なのでセッションの切り替えは無い"
+        );
+        assert_eq!(t.poll_pending(t0 + HANDLER_TIMEOUT), Pending::Quarantined);
+        assert_eq!(t.poll_pending(t0 + HANDLER_TIMEOUT), Pending::Idle);
+        assert!(!t.is_watching());
+    }
+
+    /// 止まったハンドラーへ締切まで選択を送り続けても、放棄するのは上限ぶんだけ（受け入れ条件）。
+    #[test]
+    fn rapid_selection_on_hung_handler_abandons_at_most_cap() {
+        let mut t = SessionTable::default();
+        let t0 = Instant::now();
+        for i in 0..50 {
+            t.begin(A, t0 + Duration::from_millis(i * 300 % 14_000));
+        }
+        t.on_tick(t0 + HANDLER_TIMEOUT);
+        assert_eq!(t.hung.len(), MAX_LOADING_PER_CLSID);
+    }
+
+    #[test]
+    fn other_clsid_is_not_deferred() {
+        let mut t = SessionTable::default();
+        let t0 = Instant::now();
+        t.begin(A, t0);
+        assert!(matches!(t.begin(B, t0), Begin::Start(_)));
+    }
+
+    #[test]
+    fn release_drops_deferred_request() {
+        let mut t = SessionTable::default();
+        let t0 = Instant::now();
+        let Begin::Start(first) = t.begin(A, t0) else {
+            panic!()
+        };
+        assert_eq!(t.begin(A, t0), Begin::Deferred);
+        t.release_current();
+        assert_eq!(t.on_done(first, true), DoneAction::Discard);
+        assert_eq!(t.poll_pending(t0), Pending::Idle, "手放した要求は始めない");
+        assert!(!t.is_watching());
     }
 
     // ─── ワーカー ───
