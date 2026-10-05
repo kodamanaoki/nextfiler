@@ -70,6 +70,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `confirmations` | `Option<ConfirmationsConfig>` | 操作前に確認を出すか（種別ごと）と、コピー / 移動の宛先を確認するか、マークが無いまま操作を起こしたときの既定動作。詳細は [1.19](#119-操作確認ポリシーconfirmations) |
 | `watch` | `Option<WatchConfig>` | ディレクトリ監視（自動更新）のチューニング。詳細は [1.14](#114-自動更新watch) |
 | `icons` | `Option<IconConfig>` | アイコン取得の応答性チューニング（簡易モード・拡張子指定・タイムアウト）。詳細は [1.16](#116-アイコンicons) |
+| `network` | `Option<NetworkConfig>` | ネットワーク共有の到達性の事前チェック（TCP 445 を試す予算）。詳細は [1.36](#136-ネットワーク到達性の事前チェックnetwork) |
 
 > `#[derive(Default)]` を持ち、すべてのフィールドが欠けてもデフォルト値で動作する。
 > `Option<T>` または `#[serde(default)]` のフィールドは、設定ファイルに無くても

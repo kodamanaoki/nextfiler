@@ -76,10 +76,15 @@ enum TabLookup {
 
 /// 列挙失敗の後処理で、表示中パスの自己消失判定（`handle_self_deletion`）を飛ばすか（#1376）。
 ///
-/// 到達不能（`Unresolved` の包みは剥がして見る）では、判定の `GetFileAttributesW` が UI スレッドで
-/// 到達不能共有へ掛かり、SMB の否定キャッシュが冷えていると約 21 秒止まる。
-fn skips_self_deletion_probe(e: &AppError) -> bool {
-    matches!(e.root_cause(), AppError::NetworkUnreachable { .. })
+/// 到達不能（`Unresolved` の包みは剥がして見る）で、かつ表示中パスがネットワーク越しのとき。
+/// 判定の `GetFileAttributesW` が UI スレッドで到達不能共有へ掛かり、SMB の否定キャッシュが
+/// 冷えていると約 21 秒止まる。
+///
+/// 判定が見るのは**表示中**のパスで、エラーは**移動先**のもの。表示中がローカルなら判定は
+/// 速いので飛ばさない——消えたローカルフォルダーから到達不能な共有へ移ろうとしたとき、
+/// 祖先へのフォールバックがその回だけ省かれないように。
+fn skips_self_deletion_probe(e: &AppError, displayed_is_network: bool) -> bool {
+    displayed_is_network && matches!(e.root_cause(), AppError::NetworkUnreachable { .. })
 }
 
 /// 列挙の失敗を**知らせるか**（#1961）。
@@ -774,7 +779,7 @@ impl DirectoryListingController {
     ///     crate::presentation::windows::window_state::NavigationController::retry_failed_initial_listings
     ///
     /// **ネットワークパスは同期列挙を見送る**（#1376）。到達不能なサーバーへの列挙は OS が
-    /// 約 21 秒ブロックし、ここはウィンドウを作る前のメインスレッドなので、窓が出ない。
+    /// 約 21 秒ブロックし、ここは WM_CREATE の中（UI スレッド）なので、その間ウィンドウが出ない。
     /// 見送りは失敗と同じ印（`initial_listing_failed`）と「読み込み中」で表す——開き直しが
     /// 非同期レーンで到達性を確かめて列挙する（失敗ならトースト）ので、必要なのは「あとで
     /// 通常経路で開き直す」という同じ結末だから。この印の読み手は開き直しだけで、
@@ -1671,7 +1676,19 @@ impl DirectoryListingController {
         // ただし到達不能の失敗では呼ばない（#1376）。これは UI スレッドで表示中パスに
         // `GetFileAttributesW` を掛けるので、プローブで速く失敗させても SMB の否定キャッシュは
         // 冷えたままで、ここで初回約 21 秒 UI が止まる。到達不能は「消えた」の根拠にもならない。
-        if !skips_self_deletion_probe(&e)
+        let displayed_is_network = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_idx)
+            .and_then(|p| {
+                p.active_tab()
+                    .navigator
+                    .get_current_path()
+                    .as_physical_path()
+            })
+            .is_some_and(|p| crate::infrastructure::network_path::is_network_path(p));
+        if !skips_self_deletion_probe(&e, displayed_is_network)
             && DirWatcherController::handle_self_deletion(state, window, pane_idx)
         {
             return;
@@ -2662,13 +2679,20 @@ mod tests {
     #[test]
     fn unreachable_skips_self_deletion_probe() {
         let unreachable = AppError::NetworkUnreachable { server: "s".into() };
-        assert!(skips_self_deletion_probe(&unreachable));
-        assert!(skips_self_deletion_probe(&AppError::Unresolved(Arc::new(
-            unreachable
-        ))));
-        assert!(!skips_self_deletion_probe(&AppError::Io(
-            std::io::Error::other("x")
-        )));
+        assert!(skips_self_deletion_probe(&unreachable, true));
+        assert!(skips_self_deletion_probe(
+            &AppError::Unresolved(Arc::new(AppError::NetworkUnreachable {
+                server: "s".into()
+            })),
+            true
+        ));
+        assert!(!skips_self_deletion_probe(
+            &AppError::Io(std::io::Error::other("x")),
+            true
+        ));
+        // 表示中がローカルなら判定は速いので飛ばさない（消えたローカルからの移動失敗で
+        // 祖先へのフォールバックを落とさない）。
+        assert!(!skips_self_deletion_probe(&unreachable, false));
     }
 
     /// `..`（ParentDir）のみの一覧を作る（ローカル FS の空フォルダー相当）。

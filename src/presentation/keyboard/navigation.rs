@@ -495,25 +495,29 @@ impl KeyboardHandler {
     /// [`ModalDialogKind::SmbConnect`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::SmbConnect
     /// [`NetworkHandler::open_smb_connect`]: crate::presentation::command_handler::network::NetworkHandler::open_smb_connect
     fn ensure_smb_connected(window: HWND, server: &str, share: &str) -> SmbStep {
-        if SmbConnectionManager::is_connected(server, share) {
-            return SmbStep::Connected;
-        }
-
         // 到達性の先読み（#1376）。ここは UI スレッドで、`WNetAddConnection2W` は到達不能な
         // サーバーに対し約 21 秒ブロックする。先読みは最大でも予算（既定 2.5 秒）で返るので、
         // 待ちは短くなる。到達不能なら接続ダイアログも出さずに通知だけして終える。
+        //
+        // 引き換えに、未接続で判定できない（名前解決が遅い）ホストと、445 を拒否するホスト
+        // （Windows は拒否が返るまで約 2 秒 SYN を再送する）では、その待ちが接続の前に上乗せ
+        // される。判定はホスト単位でキャッシュされるので、入り直すたびには繰り返さない。
         let unc = PathBuf::from(format!(r"\\{server}\{share}"));
-        if let Some(step) = smb_precheck(false, || {
+        match smb_gate(SmbConnectionManager::is_connected(server, share), || {
             crate::infrastructure::network_reachability::check_path(&unc)
         }) {
-            crate::presentation::error_notification::ErrorPresenter::post_notify(
-                window,
-                &crate::fl!("smb-connect-dialog-title"),
-                &crate::domain::error::AppError::NetworkUnreachable {
-                    server: server.to_string(),
-                },
-            );
-            return step;
+            Some(SmbStep::Failed) => {
+                crate::presentation::error_notification::ErrorPresenter::post_notify(
+                    window,
+                    &crate::fl!("smb-connect-dialog-title"),
+                    &crate::domain::error::AppError::NetworkUnreachable {
+                        server: server.to_string(),
+                    },
+                );
+                return SmbStep::Failed;
+            }
+            Some(step) => return step,
+            None => {}
         }
 
         // 認証情報なしで自動接続を試みる
@@ -1431,15 +1435,16 @@ enum SmbStep {
     NeedsDialog,
 }
 
-/// 未接続の共有へ `connect` する前の到達性の関門（#1376）。接続済みならプローブしない。
-/// `Some(Failed)` なら接続を試みずに終える。`None` は従来の接続へ進む（到達可・不明）。
-fn smb_precheck(
+/// UNC 自動接続の入口の関門（#1376）。接続済みなら `Some(Connected)` でプローブしない。
+/// 未接続で到達不能なら `Some(Failed)`（接続を試みずに終える）。`None` は従来の接続へ進む
+/// （到達可・不明）。
+fn smb_gate(
     connected: bool,
     reach: impl FnOnce() -> crate::infrastructure::network_reachability::Reachability,
 ) -> Option<SmbStep> {
     use crate::infrastructure::network_reachability::Reachability;
     if connected {
-        return None;
+        return Some(SmbStep::Connected);
     }
     (reach() == Reachability::Unreachable).then_some(SmbStep::Failed)
 }
@@ -1525,19 +1530,22 @@ fn resolve_cloud_display_path(
 mod tests {
     /// 接続済みならプローブしない／未接続で到達不能なら Failed／それ以外は従来の接続へ。
     #[test]
-    fn smb_precheck_gates_on_reachability() {
+    fn smb_gate_gates_on_reachability() {
         use crate::infrastructure::network_reachability::Reachability as R;
-        assert!(smb_precheck(true, || panic!("接続済みでプローブした")).is_none());
         assert!(matches!(
-            smb_precheck(false, || R::Unreachable),
+            smb_gate(true, || panic!("接続済みでプローブした")),
+            Some(SmbStep::Connected)
+        ));
+        assert!(matches!(
+            smb_gate(false, || R::Unreachable),
             Some(SmbStep::Failed)
         ));
-        assert!(smb_precheck(false, || R::Reachable).is_none());
-        assert!(smb_precheck(false, || R::Unknown).is_none());
+        assert!(smb_gate(false, || R::Reachable).is_none());
+        assert!(smb_gate(false, || R::Unknown).is_none());
     }
 
     use super::KeyboardHandler;
-    use super::{SmbStep, TabCycle, TabStop, smb_precheck};
+    use super::{SmbStep, TabCycle, TabStop, smb_gate};
     use crate::domain::virtual_path::VirtualPath;
 
     /// `Tab` / `Shift+Tab` の全遷移（#827 / #1532）。

@@ -619,15 +619,10 @@ impl Navigator {
         // 応答の無いサーバーは、OS の問い合わせ（到達不能 IP の UNC は初回約 21 秒ブロック）へ
         // 進む前にここで失敗させる（#1376）。正規化（`canonical_physical`）も実 I/O を伴うので
         // その前に置く。判定できない（Unknown）・到達可は従来どおり進む。
-        if let VirtualPath::Physical(p) = &req.path {
-            use crate::infrastructure::network_reachability::{
-                Reachability, check_path, server_of,
-            };
-            if check_path(p) == Reachability::Unreachable {
-                return Err(AppError::NetworkUnreachable {
-                    server: server_of(p).unwrap_or_default(),
-                });
-            }
+        if let VirtualPath::Physical(p) = &req.path
+            && let Some(server) = crate::infrastructure::network_reachability::unreachable_host(p)
+        {
+            return Err(AppError::NetworkUnreachable { server });
         }
         // 確定パスの正規化を列挙の前に済ませ、初回バッチへ同梱する確定情報を組み立てる
         // (#557)。列挙は実表記へ直したパス（`listing_path`）で行う（#2260）。
