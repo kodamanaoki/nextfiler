@@ -227,6 +227,51 @@ Win32 `WNetAddConnection2W` の戻り値は `map_wnet_error()` で `AppError` �
 | Windows 専用 | `WNetAddConnection2W` は Win32 API。Linux・macOS では動作しない |
 | 自動再接続は1回のみ | `ERROR_NETNAME_DELETED` に対して1回だけ再接続を試みる。それ以降はエラー |
 | 同一マシン限定のパスワード復号 | DPAPI の制約。マシン移行時は再入力が必要 |
+| 到達性は TCP 445 だけで見る | 445 を閉じて 139（NetBIOS）だけで SMB を提供するホストでは、拒否が予算内に返らないと到達不能と判定する（§8） |
 | `display_name` 未使用 | `ConnectionProfile.display_name` は将来の UI 拡張用。現在は常に未設定 |
 | 永続化失敗は静音 | `SmbConnectionService::add()` で JSON 保存が失敗してもエラーを表示せず、接続は維持する |
 | 破損 JSON は空リスト扱い | `connections\smb.json` が壊れた場合、全接続設定が失われたように見える（自動修復なし） |
+
+---
+
+## 8. 到達性の事前チェック（#1376）
+
+到達不能な IP の UNC へ `GetFileAttributesW` / `FindFirstFileW` / `WNetAddConnection2W` を掛けると、
+初回は約 21 秒ブロックする（直後の再問い合わせは SMB リダイレクターの否定キャッシュで即座に返る）。
+名前解決できないホストは約 1.3 秒で失敗するので対象ではない。そこで共有へ触る前に、サーバーの
+TCP 445 へ予算内（既定 2500ms、[設定](../operations/configuration.md) の `[network]`）で接続を試みる。
+
+実装: [`src/infrastructure/network_reachability.rs`](../../../../src/infrastructure/network_reachability.rs)
+
+### 8.1 判定
+
+| 結果 | 条件 | 扱い |
+| --- | --- | --- |
+| `Reachable` | 接続成功、または拒否（`ConnectionRefused`） | 従来どおり進む（SMB の可否は OS が決める） |
+| `Unreachable` | 全アドレスがタイムアウト・ホスト/ネットワーク未到達 | `AppError::NetworkUnreachable`（Recoverable＝トースト）で即失敗 |
+| `Unknown` | 対象外・名前解決の失敗や予算超過・その他のエラー・無効（予算 0） | 従来どおり進む |
+
+- **「分からない」を「到達不能」に潰さない**（`PathPresence` の 3 値と同じ方針）。止めるのは応答が無いと
+  確かめられたときだけ。
+- 対象ホストは UNC（`\server\…` / `\?\UNC\server\…`）と、マップドライブを `WNetGetConnectionW` で
+  UNC へ解いたもの。`tsclient`（RDP のドライブ転送）・`wsl$` / `wsl.localhost`（9P）・`@` を含むホスト
+  （WebDAV リダイレクター）は SMB ではないので対象外。
+- 結果はホスト単位でプロセス全域にキャッシュする（到達可 30 秒・不能 10 秒、不明は保存しない）。
+- Windows は拒否を受けても SYN を再送し、拒否が返るまで約 2.05 秒かかる。既定の予算はこれを上回るよう
+  2500ms にしてある。
+
+### 8.2 掛ける場所
+
+| 経路 | スレッド | 扱い |
+| --- | --- | --- |
+| 一覧の列挙（`Navigator::list_for_request`。移動・戻る/進む・更新・新規タブ・背景タブの活性化などすべて） | ワーカー | 正規化（`canonical_physical`）の前に判定し、到達不能なら列挙へ進まない |
+| 列挙失敗の後処理（`report_listing_failure_with`） | UI | `NetworkUnreachable` では表示中パスの自己消失判定（`GetFileAttributesW`）を呼ばない。速く失敗させた結果、否定キャッシュが冷えたままここへ来ると UI が約 21 秒止まるため |
+| 起動時の初回列挙（`apply_initial_listing`） | UI（WM_CREATE） | ネットワークパスは同期列挙を見送り「読み込み中」にして、HWND 確定後の開き直し（非同期・上の判定つき）に任せる |
+| 起動時の存在確認（`startup_tabs` のプローブ） | メイン | ネットワークパスは確かめず「在る」とする。欠落は非同期列挙の失敗処理に任せる |
+| argv の分類（`command_from_args`） | メイン（窓の前） | 到達不能なら `is_dir()` を呼ばずフォルダー扱い |
+| アドレスバー / 移動先ダイアログの UNC 自動接続（`ensure_smb_connected`） | UI | 未接続なら `WNetAddConnection2W` の前に判定し、到達不能なら通知して終える（UI は最大で予算ぶん待つ） |
+
+ツリーの展開（`TreeExpansionJob`）は対象外（ワーカーで動き UI を止めない）。
+
+列挙の失敗の見せ方は従来どおり: 表示中の場所（新規タブ・更新）ならエラーのプレースホルダー、
+別の場所への移動なら元の一覧を残して通知だけ出す（#897）。

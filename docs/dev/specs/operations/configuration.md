@@ -2699,6 +2699,31 @@ command = '"C:\Program Files\WinMerge\WinMergeU.exe" /u /e'
 
 ---
 
+### 1.36 ネットワーク到達性の事前チェック（network）
+
+ネットワーク共有を列挙する前に、サーバーの TCP 445 へ短い予算で接続を試みる（#1376）。
+応答が無ければ OS の長いタイムアウト（到達不能 IP の UNC は初回約 21 秒）を待たずに
+`AppError::NetworkUnreachable`（トースト）で失敗させる。仕組みは
+[SMB 仕様 §8](../filesystem/smb.md#8-到達性の事前チェック1376) を参照。セクションごと無い設定ファイルは既定として扱う。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `reachability_timeout_ms` | `Option<u32>` | 接続を試みる予算（ミリ秒）。未設定は **2500**。`0` は無効（従来どおり OS に任せる）。それ以外は 100〜10000 へ丸める |
+
+```toml
+[network]
+reachability_timeout_ms = 2500
+```
+
+- **既定は 2 秒を割らない。** Windows は接続の拒否（RST）を受けても SYN を再送し、拒否が返るまで
+  約 2.05 秒かかる（実測）。予算がこれより短いと、生きていて 445 を閉じているホストを
+  「応答なし」と区別できず、到達不能と誤って列挙を止める。
+- 解釈は `AppConfig::network_reachability_timeout_ms` 1 か所。値は起動時（`main.rs` の argv 分類の前と
+  `WindowState::new`）と設定の適用時に `network_reachability::set_timeout_ms` へ配る。
+- 設定ダイアログには載せない（config.toml のみ）。
+
+実装: `src/domain/config.rs`（`NetworkConfig`）・`src/infrastructure/network_reachability.rs`。
+
 ## 2. 永続化フォーマット
 
 ### 2.1 形式と保存場所
