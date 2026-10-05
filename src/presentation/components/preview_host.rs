@@ -928,15 +928,26 @@ impl PreviewHost {
                     fallback,
                     unresponsive_fallback,
                 } => {
+                    let host = self.hwnd;
                     state.content = start_handler(
-                        self.hwnd,
+                        host,
                         state,
-                        clsid,
-                        file_path,
-                        tempdir,
-                        loading,
-                        fallback,
-                        unresponsive_fallback,
+                        HandlerStart {
+                            clsid,
+                            tempdir,
+                            loading,
+                            fallback,
+                            unresponsive_fallback,
+                        },
+                        |rect| {
+                            Box::new(handler_session::ComLoader {
+                                host: host.0 as isize,
+                                clsid,
+                                file_path,
+                                rect,
+                            })
+                        },
+                        std::time::Instant::now(),
                     );
                 }
                 // 本文は EDIT へ流し込む（#1362）。**照合対象は正規化後の 1 本**にする——
@@ -1366,7 +1377,7 @@ unsafe extern "system" fn preview_wnd_proc(
             }
             WM_TIMER if wparam.0 == handler_session::HANDLER_WATCH_TIMER => {
                 if let Some(state) = state_of(hwnd) {
-                    on_handler_watch(hwnd, state);
+                    on_handler_watch(hwnd, state, std::time::Instant::now());
                 }
                 LRESULT(0)
             }
@@ -2470,27 +2481,38 @@ fn icon_size(dpi: u32) -> i32 {
 
 // ─── IPreviewHandler ホスティング（#849 / #1363） ─────────────────────────────
 
-/// ワーカースレッドでハンドラーの生成を始め、その間に出す内容を返す（#1363）。
-///
-/// 応答しなかったハンドラー（隔離中の CLSID）なら、スレッドを立てずに
-/// `unresponsive_fallback` を返す。スレッドを立てられなかったときは `fallback`。
-#[allow(clippy::too_many_arguments)]
-fn start_handler(
-    host: HWND,
-    state: &mut HostState,
+/// ハンドラーで表示を始めるのに要るもの（[`PreviewContent::Handler`] からファイルパスを
+/// 除いたもの。パスはローダーが持つ）。
+struct HandlerStart {
     clsid: u128,
-    file_path: std::path::PathBuf,
     tempdir: Option<tempfile::TempDir>,
     loading: String,
     fallback: Box<PreviewContent>,
     unresponsive_fallback: Box<PreviewContent>,
-) -> PreviewContent {
-    use handler_session::{Begin, ComLoader, HandlerSession, post_done_to};
+}
 
-    let id = match state
-        .handler_sessions
-        .begin(clsid, std::time::Instant::now())
-    {
+/// ワーカースレッドでハンドラーの生成を始め、その間に出す内容を返す（#1363）。
+///
+/// 応答しなかったハンドラー（隔離中の CLSID）なら、スレッドを立てずに
+/// `unresponsive_fallback` を返す。スレッドを立てられなかったときは `fallback`。
+/// `loader` はホストのクライアント矩形を受けてローダーを作る（テストでは偽物を渡す）。
+fn start_handler(
+    host: HWND,
+    state: &mut HostState,
+    req: HandlerStart,
+    loader: impl FnOnce(RECT) -> Box<dyn handler_session::HandlerLoader>,
+    now: std::time::Instant,
+) -> PreviewContent {
+    use handler_session::{Begin, HandlerSession, post_done_to};
+
+    let HandlerStart {
+        clsid,
+        tempdir,
+        loading,
+        fallback,
+        unresponsive_fallback,
+    } = req;
+    let id = match state.handler_sessions.begin(clsid, now) {
         Begin::Start(id) => id,
         Begin::Quarantined => {
             log::debug!("preview: handler quarantined clsid={clsid:032x}");
@@ -2502,13 +2524,7 @@ fn start_handler(
     unsafe {
         let _ = GetClientRect(host, &mut rect);
     }
-    let loader = Box::new(ComLoader {
-        host: host.0 as isize,
-        clsid,
-        file_path,
-        rect,
-    });
-    match HandlerSession::start(id, loader, tempdir, post_done_to(host, id)) {
+    match HandlerSession::start(id, loader(rect), tempdir, post_done_to(host, id)) {
         Ok(session) => {
             state.active_handler = Some(HostedHandler {
                 session,
@@ -2529,7 +2545,8 @@ fn start_handler(
         }
         Err(e) => {
             log::warn!("preview: failed to spawn handler worker: {e}");
-            state.handler_sessions.release_current();
+            // 締切の表からも外す。残すと完了が永遠に届かず、その CLSID を恒久に隔離する。
+            state.handler_sessions.abandon(id);
             *fallback
         }
     }
@@ -2559,6 +2576,12 @@ fn on_handler_done(host: HWND, state: &mut HostState, id: handler_session::Sessi
                 // 生成中にペインの大きさが変わっていても合うよう、見せる前に矩形を送り直す。
                 h.session.set_bounds(rc);
                 h.session.show();
+                // 読み込み中にペインへフォーカスが来ていたら、見せたところでハンドラーへ渡す
+                // （`WM_SETFOCUS` は見せる前には渡さないので、ここで追いつかせる）。
+                // SAFETY: UI スレッドでフォーカスの持ち主を読むだけ。
+                if unsafe { GetFocus() } == host {
+                    h.session.set_focus();
+                }
             }
         }
         DoneAction::Fallback => {
@@ -2581,8 +2604,8 @@ fn on_handler_done(host: HWND, state: &mut HostState, id: handler_session::Sessi
 }
 
 /// 締切の見回り（[`handler_session::HANDLER_WATCH_TIMER`]）。
-fn on_handler_watch(host: HWND, state: &mut HostState) {
-    if let Some(id) = state.handler_sessions.on_tick(std::time::Instant::now()) {
+fn on_handler_watch(host: HWND, state: &mut HostState, now: std::time::Instant) {
+    if let Some(id) = state.handler_sessions.on_tick(now) {
         log::debug!("preview: handler timed out id={id}; showing unresponsive fallback");
         // 映すべきセッションが応答しなかった。取っ手を落とし（holder を隠して Unload を投函。
         // ワーカーが戻ってくればそれを拾って片付ける）、応答なしの表示へ切り替える。
@@ -3118,5 +3141,203 @@ mod tests {
                 ImageOp::FlipVertical
             ]
         );
+    }
+
+    // ─── IPreviewHandler のワーカーとの結線（#1363） ───
+
+    mod handler_wiring {
+        use super::super::handler_session::{HANDLER_TIMEOUT, HandlerLoader, HostedOps, Outcome};
+        use super::*;
+        use std::sync::atomic::AtomicIsize;
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        use std::time::Instant;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+
+        const CLSID: u128 = 0x1363;
+
+        struct NoopOps;
+        impl HostedOps for NoopOps {
+            fn set_rect(&self, _: RECT) {}
+            fn set_focus(&self) {}
+            fn unload(self: Box<Self>) {}
+        }
+
+        /// 即座に成否を返す偽のローダー。
+        struct Immediate(bool);
+        impl HandlerLoader for Immediate {
+            fn load(self: Box<Self>, _: &AtomicIsize) -> Option<Box<dyn HostedOps>> {
+                self.0.then(|| Box::new(NoopOps) as Box<dyn HostedOps>)
+            }
+        }
+
+        /// 合図が来るまで戻らない偽のローダー（応答しないハンドラー）。
+        struct Gated(Receiver<()>);
+        impl HandlerLoader for Gated {
+            fn load(self: Box<Self>, _: &AtomicIsize) -> Option<Box<dyn HostedOps>> {
+                self.0
+                    .recv()
+                    .ok()
+                    .map(|_| Box::new(NoopOps) as Box<dyn HostedOps>)
+            }
+        }
+
+        fn meta(title: &str) -> Box<PreviewContent> {
+            Box::new(PreviewContent::Meta {
+                icon_path: None,
+                title: title.into(),
+                lines: Vec::new(),
+            })
+        }
+
+        fn req() -> HandlerStart {
+            HandlerStart {
+                clsid: CLSID,
+                tempdir: None,
+                loading: "loading".into(),
+                fallback: meta("failed"),
+                unresponsive_fallback: meta("unresponsive"),
+            }
+        }
+
+        /// 内容の見出し（メタならタイトル、メッセージならその文言）。
+        fn label(content: &PreviewContent) -> &str {
+            match content {
+                PreviewContent::Meta { title, .. } => title,
+                PreviewContent::Message(m) => m,
+                _ => "<other>",
+            }
+        }
+
+        fn host() -> PreviewHost {
+            let parent = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WINDOW_STYLE::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("message-only な親ウィンドウ");
+            PreviewHost::create(parent, light()).expect("プレビューホスト")
+        }
+
+        /// `start_handler` を通して表示を始め、ホストの内容へ載せる（`set_content` と同じ形）。
+        fn start(host: &PreviewHost, loader: Box<dyn HandlerLoader>, now: Instant) {
+            let state = unsafe { &mut *host.state };
+            let mut loader = Some(loader);
+            state.content = start_handler(host.hwnd, state, req(), |_| loader.take().unwrap(), now);
+        }
+
+        // ホストの状態は窓が所有する生ポインタの先にある（本体の wnd_proc と同じ持ち方）。
+        // テストは 1 スレッドで、返した参照を同時に 2 つ持たない。
+        #[allow(clippy::mut_from_ref)]
+        fn state(host: &PreviewHost) -> &mut HostState {
+            unsafe { &mut *host.state }
+        }
+
+        fn current_id(host: &PreviewHost) -> u64 {
+            state(host)
+                .active_handler
+                .as_ref()
+                .expect("生成中の取っ手")
+                .session
+                .id()
+        }
+
+        fn wait_settled(host: &PreviewHost) {
+            crate::tests::wait::until(
+                || {
+                    state(host)
+                        .active_handler
+                        .as_ref()
+                        .is_some_and(|h| h.session.outcome() != Outcome::Pending)
+                },
+                "ワーカーの完了",
+            );
+        }
+
+        #[test]
+        fn failed_handler_shows_its_fallback_and_stops_watching() {
+            let host = host();
+            start(&host, Box::new(Immediate(false)), Instant::now());
+            assert_eq!(label(&state(&host).content), "loading");
+            let id = current_id(&host);
+            wait_settled(&host);
+            on_handler_done(host.hwnd, state(&host), id);
+            assert_eq!(label(&state(&host).content), "failed");
+            assert!(state(&host).active_handler.is_none());
+            assert!(!state(&host).handler_sessions.is_watching());
+        }
+
+        #[test]
+        fn successful_handler_is_shown() {
+            let host = host();
+            start(&host, Box::new(Immediate(true)), Instant::now());
+            let id = current_id(&host);
+            wait_settled(&host);
+            on_handler_done(host.hwnd, state(&host), id);
+            assert!(
+                state(&host)
+                    .active_handler
+                    .as_ref()
+                    .is_some_and(|h| h.shown)
+            );
+            assert!(!state(&host).handler_sessions.is_watching());
+        }
+
+        #[test]
+        fn completion_after_replacement_is_ignored() {
+            let mut host = host();
+            start(&host, Box::new(Immediate(true)), Instant::now());
+            let id = current_id(&host);
+            host.set_content(PreviewContent::Message("other".into()));
+            assert!(state(&host).active_handler.is_none());
+            on_handler_done(host.hwnd, state(&host), id);
+            assert_eq!(label(&state(&host).content), "other");
+            assert!(state(&host).active_handler.is_none());
+        }
+
+        #[test]
+        fn unresponsive_handler_times_out_quarantines_then_recovers() {
+            let host = host();
+            let (gate, rx): (Sender<()>, Receiver<()>) = channel();
+            let t0 = Instant::now();
+            start(&host, Box::new(Gated(rx)), t0);
+            let id = current_id(&host);
+
+            // 締切の直前は何も起きない。
+            on_handler_watch(
+                host.hwnd,
+                state(&host),
+                t0 + HANDLER_TIMEOUT - std::time::Duration::from_millis(1),
+            );
+            assert_eq!(label(&state(&host).content), "loading");
+
+            on_handler_watch(host.hwnd, state(&host), t0 + HANDLER_TIMEOUT);
+            assert_eq!(label(&state(&host).content), "unresponsive");
+            assert!(state(&host).active_handler.is_none());
+
+            // 戻ってくるまでは同じハンドラーを呼ばない（スレッドを立てない）。
+            start(&host, Box::new(Immediate(true)), t0 + HANDLER_TIMEOUT);
+            assert_eq!(label(&state(&host).content), "unresponsive");
+            assert!(state(&host).active_handler.is_none());
+
+            // 戻ってきたら隔離が解け、次は普通に始まる。
+            gate.send(()).unwrap();
+            on_handler_done(host.hwnd, state(&host), id);
+            start(&host, Box::new(Immediate(true)), t0 + HANDLER_TIMEOUT);
+            assert_eq!(label(&state(&host).content), "loading");
+            assert!(state(&host).active_handler.is_some());
+        }
     }
 }

@@ -23,7 +23,11 @@
 //! 掛ける。同期の窓操作は、相手のスレッドが止まっていれば UI スレッドも一緒に止まる。
 //!
 //! **隔離できないもの**: サロゲートを持たない in-proc ハンドラーはこのワーカーの中で動くので、
-//! フリーズはこの仕組みで切り離せるが、クラッシュはプロセスごと落ちる。
+//! クラッシュはプロセスごと落ちる。そのハンドラーが自前のコードで止まった（メッセージを汲まない）
+//! 場合、holder 越しに UI の窓と結ばれているので、ホストの破棄（ウィンドウを閉じる）は待たされる。
+//! holder を初期化（ファイルの同期 I/O）の**後**に作るのは、NAS で止まる間まで結ばれないため。
+//! out-of-proc のハンドラーが止まっただけなら、ワーカーは COM の待ちの中で送信メッセージを汲むので
+//! UI は待たされない。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -113,6 +117,15 @@ impl SessionTable {
     /// 映している（映そうとしている）セッションを手放す。内容の差し替え・ペインの破棄。
     pub fn release_current(&mut self) {
         self.current = None;
+    }
+
+    /// 始めたセッションを、ワーカーを立てられなかったので無かったことにする。締切の表に
+    /// 残すと、完了が永遠に届かないまま締切を過ぎ、その CLSID を恒久に隔離してしまう。
+    pub fn abandon(&mut self, id: SessionId) {
+        self.loading.remove(&id);
+        if self.current == Some(id) {
+            self.current = None;
+        }
     }
 
     /// 完了が届いた。
@@ -351,6 +364,30 @@ pub fn post_done_to(host: HWND, id: SessionId) -> Box<dyn FnOnce() + Send> {
     })
 }
 
+/// ワーカーの OLE 初期化（RAII）。UI スレッドと同じく `OleInitialize` にする——in-proc で動く
+/// ハンドラーはこのスレッドで窓を作り、`RegisterDragDrop` や OLE クリップボードを使いうる。
+/// `CoInitializeEx` だけでは、それらが `CO_E_NOTINITIALIZED` で黙って失敗する。
+struct OleScope {
+    initialized: bool,
+}
+
+impl OleScope {
+    fn new() -> Self {
+        // SAFETY: このスレッドを STA + OLE として初期化するだけ。
+        let initialized = unsafe { windows::Win32::System::Ole::OleInitialize(None) }.is_ok();
+        Self { initialized }
+    }
+}
+
+impl Drop for OleScope {
+    fn drop(&mut self) {
+        if self.initialized {
+            // SAFETY: `new` で成功した初期化と対にする。
+            unsafe { windows::Win32::System::Ole::OleUninitialize() };
+        }
+    }
+}
+
 fn worker_main(
     loader: Box<dyn HandlerLoader>,
     rx: Receiver<Command>,
@@ -359,14 +396,22 @@ fn worker_main(
     outcome: &Mutex<Outcome>,
     notify: Box<dyn FnOnce() + Send>,
 ) {
-    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let _ole = OleScope::new();
     // SAFETY: このスレッドのメッセージキューを作るだけ。
     unsafe {
         let mut msg = MSG::default();
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
         let _ = tid_tx.send(windows::Win32::System::Threading::GetCurrentThreadId());
     }
-    let loaded = loader.load(holder);
+    // ローダーが panic しても完了は必ず届ける。届かないと、締切を過ぎたところでその CLSID が
+    // 恒久に隔離される（戻ってくる見込みが無いので解けない）。
+    let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loader.load(holder)))
+        .ok()
+        .flatten();
+    if loaded.is_none() {
+        // holder はワーカーが既に壊している。UI がその古い値へ窓操作を投げないよう消す。
+        holder.store(0, Ordering::Release);
+    }
     *outcome.lock().unwrap_or_else(|e| e.into_inner()) = if loaded.is_some() {
         Outcome::Ok
     } else {
@@ -396,6 +441,7 @@ fn worker_main(
                     if let Some(o) = ops.take() {
                         o.unload();
                     }
+                    holder.store(0, Ordering::Release);
                     return;
                 }
             }
@@ -523,7 +569,25 @@ mod com {
         use windows::core::{GUID, Interface};
 
         unsafe {
-            // holder を先に作って UI へ見せておく。生成が止まっても UI はそれを隠せる。
+            let guid = GUID::from_u128(clsid);
+            // プレビューハンドラーは prevhost.exe サロゲート（LOCAL_SERVER）での隔離実行を
+            // 前提に登録されているものが多く（AppID に DllSurrogate）、in-proc で生成すると
+            // DoPreview が失敗する（例: Adobe PDF Preview Handler は E_FAIL）。Explorer と
+            // 同様にサロゲートを優先し、サロゲート未登録のハンドラーのみ in-proc へ落とす。
+            // **両フラグの同時指定は COM が INPROC を優先するので不可。**
+            let obj: windows::core::IUnknown =
+                match CoCreateInstance(&guid, None, CLSCTX_LOCAL_SERVER) {
+                    Ok(o) => o,
+                    Err(_) => CoCreateInstance(&guid, None, CLSCTX_INPROC_SERVER)?,
+                };
+            initialize_handler_object(&obj, file_path)?;
+            let handler: IPreviewHandler = obj.cast()?;
+
+            // **holder はここまで済んでから作る。** holder は UI スレッドの窓の子なので、作った
+            // 時点で両スレッドが結ばれ、UI 側の同期の窓操作（ホストの破棄など）がこのスレッドを
+            // 待つようになる。上の初期化はファイルを同期 I/O で開く（NAS なら数十秒止まり、その
+            // 間メッセージを汲まない）ので、その間に結ばれていると UI まで止まる。作った値は
+            // すぐ UI へ見せる——この先（`DoPreview`）で止まっても UI はそれを隠せる。
             let holder = CreateWindowExW(
                 Default::default(),
                 w!("Static"),
@@ -540,37 +604,18 @@ mod com {
             )?;
             holder_out.store(holder.0 as isize, Ordering::Release);
 
-            let result = (|| -> windows::core::Result<IPreviewHandler> {
-                let guid = GUID::from_u128(clsid);
-                // プレビューハンドラーは prevhost.exe サロゲート（LOCAL_SERVER）での隔離実行を
-                // 前提に登録されているものが多く（AppID に DllSurrogate）、in-proc で生成すると
-                // DoPreview が失敗する（例: Adobe PDF Preview Handler は E_FAIL）。Explorer と
-                // 同様にサロゲートを優先し、サロゲート未登録のハンドラーのみ in-proc へ落とす。
-                // **両フラグの同時指定は COM が INPROC を優先するので不可。**
-                let obj: windows::core::IUnknown =
-                    match CoCreateInstance(&guid, None, CLSCTX_LOCAL_SERVER) {
-                        Ok(o) => o,
-                        Err(_) => CoCreateInstance(&guid, None, CLSCTX_INPROC_SERVER)?,
-                    };
-                initialize_handler_object(&obj, file_path)?;
-                let handler: IPreviewHandler = obj.cast()?;
-                let mut hrc = RECT::default();
-                let _ = GetClientRect(holder, &mut hrc);
-                let hosted = (|| -> windows::core::Result<()> {
-                    handler.SetWindow(holder, &hrc)?;
-                    handler.SetRect(&hrc)?;
-                    handler.DoPreview()?;
-                    Ok(())
-                })();
-                if let Err(e) = hosted {
-                    let _ = handler.Unload();
-                    return Err(e);
-                }
-                Ok(handler)
+            let mut hrc = RECT::default();
+            let _ = GetClientRect(holder, &mut hrc);
+            let hosted = (|| -> windows::core::Result<()> {
+                handler.SetWindow(holder, &hrc)?;
+                handler.SetRect(&hrc)?;
+                handler.DoPreview()?;
+                Ok(())
             })();
-            match result {
-                Ok(handler) => Ok(ComHosted { handler, holder }),
+            match hosted {
+                Ok(()) => Ok(ComHosted { handler, holder }),
                 Err(e) => {
+                    let _ = handler.Unload();
                     let _ = DestroyWindow(holder);
                     Err(e)
                 }
@@ -719,6 +764,22 @@ mod tests {
         );
         assert!(t.is_quarantined(A));
         assert!(t.is_quarantined(B));
+    }
+
+    #[test]
+    fn abandoned_session_never_quarantines() {
+        // ワーカーを立てられなかったセッションは完了が届かない。締切の表に残ると、締切を
+        // 過ぎたところでその CLSID を恒久に隔離してしまう。
+        let mut t = SessionTable::default();
+        let t0 = Instant::now();
+        let Begin::Start(id) = t.begin(A, t0) else {
+            panic!()
+        };
+        t.abandon(id);
+        assert_eq!(t.current(), None);
+        assert!(!t.is_watching());
+        assert_eq!(t.on_tick(t0 + HANDLER_TIMEOUT), None);
+        assert!(!t.is_quarantined(A));
     }
 
     #[test]
