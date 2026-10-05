@@ -257,6 +257,8 @@ TCP 445 へ予算内（既定 2500ms、[設定](../operations/configuration.md) 
   予算切れは `Unreachable`（応答が無かった）。
 - **アドレスは並列に試す。** 名前が IPv6 と IPv4 の両方へ解決され IPv6 の 445 だけが捨てられる環境でも、
   IPv4 で通れば到達可になる（1 本ずつ順に試すと、先頭で予算を使い切って残りを試さないまま到達不能と言う）。
+  並列に試すのは先頭 8 件までで、それを超えて**試していないアドレスが残ったときは、試した分が全部無応答でも
+  `Unknown`**（残りで通るかもしれないので到達不能と言い切らない）。
 - 対象ホストは UNC（`\\server\…` / `\\?\UNC\server\…`）と、マップドライブ（`GetDriveTypeW` が
   `DRIVE_REMOTE` のときだけ `WNetGetUniversalNameW`、駄目なら `WNetGetConnectionW` で UNC へ解く）。
   `tsclient`（RDP のドライブ転送）・`wsl$` / `wsl.localhost`（9P）・`@` を含むホスト（WebDAV

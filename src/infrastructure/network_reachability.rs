@@ -172,6 +172,9 @@ pub fn probe_host(host: &str, port: u16, timeout: Duration) -> Reachability {
 /// 1 本ずつ順に試すと、先頭のアドレス（IPv6 など）が黙って捨てられたときに予算を使い切り、
 /// 残りを試さないまま「到達不能」と言ってしまう。並列なら全アドレスが予算いっぱい試される。
 fn probe_addrs(addrs: Vec<SocketAddr>, budget: Duration, connect: Connector) -> Reachability {
+    // 上限で切り落としたアドレスは試していない。試した分が全部無応答でも、残りで通るかもしれない
+    // ので、そのときは到達不能と言い切らない（PR#2475 レビュー P2）。
+    let untried = addrs.len() > MAX_ADDRS;
     let addrs: Vec<_> = addrs.into_iter().take(MAX_ADDRS).collect();
     let total = addrs.len();
     let (tx, rx) = mpsc::channel();
@@ -209,7 +212,7 @@ fn probe_addrs(addrs: Vec<SocketAddr>, budget: Duration, connect: Connector) -> 
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    if total > 0 && unreachable == total {
+    if total > 0 && unreachable == total && !untried {
         Reachability::Unreachable
     } else {
         Reachability::Unknown
@@ -454,6 +457,27 @@ mod tests {
     }
 
     /// 到達不能と言うのは全アドレスが応答しなかったときだけ。1 本でも別種の失敗なら不明。
+    #[test]
+    fn probe_addrs_untried_addresses_are_not_unreachable() {
+        // 上限（8 件）を超える 9 件。試せる先頭 8 件は無応答で、試さない 9 件目だけが通るホスト。
+        let addrs: Vec<SocketAddr> = (1..=MAX_ADDRS + 1)
+            .map(|i| addr(&format!("192.0.2.{i}:445")))
+            .collect();
+        let last = *addrs.last().unwrap();
+        let connect: Connector = Arc::new(move |a, _| {
+            if a == last {
+                Ok(())
+            } else {
+                Err(io::Error::from(io::ErrorKind::TimedOut))
+            }
+        });
+        assert_ne!(
+            probe_addrs(addrs, Duration::from_millis(100), connect),
+            Reachability::Unreachable,
+            "試していないアドレスが残るのに到達不能と言い切った"
+        );
+    }
+
     #[test]
     fn probe_addrs_unreachable_only_when_all_time_out() {
         let a = addr("192.0.2.1:445");
