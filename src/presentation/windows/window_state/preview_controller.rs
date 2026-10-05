@@ -1449,8 +1449,8 @@ impl PreviewController {
                     file_path: h.file_path,
                     tempdir: h._tempdir,
                     loading: crate::fl!("preview-loading"),
-                    fallback: Box::new(Self::meta_content(h.fallback_meta)),
-                    unresponsive_fallback: Box::new(Self::meta_content(unresponsive)),
+                    fallback: Box::new(Self::meta_content_unlogged(h.fallback_meta)),
+                    unresponsive_fallback: Box::new(Self::meta_content_unlogged(unresponsive)),
                 }
             }
             PreviewResult::Meta(m) => Self::meta_content(m),
@@ -1499,6 +1499,13 @@ impl PreviewController {
             m.reason,
             m.path.display()
         );
+        Self::meta_content_unlogged(m)
+    }
+
+    /// [`Self::meta_content`] のうち、ログを出さない本体。ハンドラーへ**預けるだけ**の
+    /// フォールバック（#1363。出すかどうかはホストが決め、出したときにホストがログを出す）は
+    /// こちらで組む——組んだ時点でログを出すと、映していないメタ表示を観測点が報告する。
+    fn meta_content_unlogged(m: crate::application::preview::PreviewMeta) -> PreviewContent {
         let reason = match m.reason {
             MetaReason::Unsupported => crate::fl!("preview-meta-unsupported"),
             MetaReason::TooLarge => crate::fl!("preview-meta-too-large"),

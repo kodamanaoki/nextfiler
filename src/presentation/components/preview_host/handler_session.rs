@@ -183,7 +183,7 @@ pub trait HostedOps {
 /// ワーカーの中でハンドラーを生成する。`holder` には作った holder を（作った時点で）書く——
 /// 生成が止まっても UI がそれを隠せるように。
 pub trait HandlerLoader: Send + 'static {
-    fn load(self: Box<Self>, holder: &AtomicIsize) -> Result<Box<dyn HostedOps>, ()>;
+    fn load(self: Box<Self>, holder: &AtomicIsize) -> Option<Box<dyn HostedOps>>;
 }
 
 /// 生成の成否。
@@ -367,13 +367,13 @@ fn worker_main(
         let _ = tid_tx.send(windows::Win32::System::Threading::GetCurrentThreadId());
     }
     let loaded = loader.load(holder);
-    *outcome.lock().unwrap_or_else(|e| e.into_inner()) = if loaded.is_ok() {
+    *outcome.lock().unwrap_or_else(|e| e.into_inner()) = if loaded.is_some() {
         Outcome::Ok
     } else {
         Outcome::Failed
     };
     notify();
-    let Ok(ops) = loaded else {
+    let Some(ops) = loaded else {
         return;
     };
     let mut ops = Some(ops);
@@ -433,7 +433,7 @@ pub struct ComLoader {
 }
 
 impl HandlerLoader for ComLoader {
-    fn load(self: Box<Self>, holder_out: &AtomicIsize) -> Result<Box<dyn HostedOps>, ()> {
+    fn load(self: Box<Self>, holder_out: &AtomicIsize) -> Option<Box<dyn HostedOps>> {
         // SAFETY: このワーカーは `ComScope` で STA を初期化済み。
         unsafe {
             com::create_hosted_handler(
@@ -445,12 +445,13 @@ impl HandlerLoader for ComLoader {
             )
         }
         .map(|h| Box::new(h) as Box<dyn HostedOps>)
-        .map_err(|e| {
+        .inspect_err(|e| {
             log::debug!(
                 "preview: handler create failed clsid={:032x} err={e:?}",
                 self.clsid
             );
         })
+        .ok()
     }
 }
 
@@ -765,12 +766,12 @@ mod tests {
     }
 
     impl HandlerLoader for GatedLoader {
-        fn load(self: Box<Self>, _: &AtomicIsize) -> Result<Box<dyn HostedOps>, ()> {
+        fn load(self: Box<Self>, _: &AtomicIsize) -> Option<Box<dyn HostedOps>> {
             match self.gate.recv() {
-                Ok(true) => Ok(Box::new(FakeHosted {
+                Ok(true) => Some(Box::new(FakeHosted {
                     unloaded: self.unloaded,
                 })),
-                _ => Err(()),
+                _ => None,
             }
         }
     }

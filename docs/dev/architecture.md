@@ -200,7 +200,7 @@ src/
 │   │   ├── menu.rs / menu_builder.rs # メニューバー
 │   │   ├── omnibar.rs             # Omnibar（統合入力欄）のモード定義
 │   │   ├── pane.rs                # ペイン管理
-│   │   ├── preview_host.rs        # プレビュー描画ホスト
+│   │   ├── preview_host.rs        # プレビュー描画ホスト（+ handler_session: IPreviewHandler のワーカー）
 │   │   ├── specs.rs               # ビュー操作トレイト・DPI 対応サイズ定数
 │   │   ├── status_bar.rs          # ステータスバー
 │   │   ├── tab_control.rs         # タブコントロール（+ event_handler/renderer/state）
@@ -599,7 +599,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `cloud_status_icons.rs` | クラウド接続状態アイコン                                   |
 | `date_time_field.rs`    | 日時入力欄。自前描画でダークテーマへ追随（`date_time_field/` に model/renderer/state を分割） |
 | `pane.rs`               | ペイン管理                                                 |
-| `preview_host.rs`       | プレビュー描画ホスト（解決済みのプレビュー内容を子ウィンドウへ描画、#795） |
+| `preview_host.rs`       | プレビュー描画ホスト（解決済みのプレビュー内容を子ウィンドウへ描画、#795）。`IPreviewHandler` の COM 呼び出しは `preview_host/handler_session.rs` が表示ごとの専用 STA スレッドで行い、無応答なら打ち切る（#1363） |
 | `tab_control.rs`        | タブコントロール（`tab_control/` に event_handler/renderer/state を分割） |
 | `info_tip.rs`           | 項目 hover のインフォチップ（#896）                        |
 | `tooltip.rs`            | 矩形単位のツールチップ（`TOOLTIPS_CLASS` の薄いラッパー）   |

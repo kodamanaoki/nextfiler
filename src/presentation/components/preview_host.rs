@@ -870,9 +870,11 @@ impl PreviewHost {
 
     /// 描画内容を差し替えて再描画を要求する。旧内容（画像ハンドル等）はここで drop され解放される。
     ///
-    /// [`PreviewContent::Handler`] を受けた場合は UI スレッド（STA）で IPreviewHandler を生成し
-    /// `DoPreview` までを行う。生成に失敗したら `fallback`（メタ表示）へ落とす（クラッシュしない）。
-    /// いずれの内容へ切り替える場合も、まず旧ハンドラーを `Unload` して解放する。
+    /// [`PreviewContent::Handler`] を受けた場合は専用のワーカースレッドに IPreviewHandler の生成と
+    /// `DoPreview` を始めさせ、**待たずに**「読み込み中」を出す（#1363）。完了は
+    /// [`handler_session::NFPV_HANDLER_DONE`] で届き、失敗なら `fallback`、締切までに届かなければ
+    /// `unresponsive_fallback`（どちらもメタ表示）へ落とす。
+    /// いずれの内容へ切り替える場合も、まず旧ハンドラーを手放す（`Unload` を投函する）。
     pub fn set_content(&mut self, content: PreviewContent) {
         if self.state.is_null() {
             return;
@@ -2560,6 +2562,7 @@ fn on_handler_done(host: HWND, state: &mut HostState, id: handler_session::Sessi
             }
         }
         DoneAction::Fallback => {
+            log::debug!("preview: handler failed id={id}; showing fallback");
             let fallback = state
                 .active_handler
                 .take()
@@ -2580,7 +2583,7 @@ fn on_handler_done(host: HWND, state: &mut HostState, id: handler_session::Sessi
 /// 締切の見回り（[`handler_session::HANDLER_WATCH_TIMER`]）。
 fn on_handler_watch(host: HWND, state: &mut HostState) {
     if let Some(id) = state.handler_sessions.on_tick(std::time::Instant::now()) {
-        log::debug!("preview: handler timed out id={id}");
+        log::debug!("preview: handler timed out id={id}; showing unresponsive fallback");
         // 映すべきセッションが応答しなかった。取っ手を落とし（holder を隠して Unload を投函。
         // ワーカーが戻ってくればそれを拾って片付ける）、応答なしの表示へ切り替える。
         if let Some(mut h) = state.active_handler.take_if(|h| h.session.id() == id)
