@@ -321,6 +321,11 @@ impl WindowState {
             migemo_config.dict_path.as_ref().map(std::path::Path::new),
         );
 
+        // ネットワーク到達性プローブの予算（#1376）。列挙の前に読まれるので起動時に張る。
+        crate::infrastructure::network_reachability::set_timeout_ms(
+            config.network_reachability_timeout_ms(),
+        );
+
         // アイコン取得のチューニング（#1374）。UI スレッド側（`ui.icons`）と背景の解決器
         // （`role_resolver` / `thumbnail_resolver`）へ同じ値を配る。複製はタイムアウト由来の
         // 簡易化を共有するので、どちらが先に遅い共有を踏んでも他方が即座に従う。

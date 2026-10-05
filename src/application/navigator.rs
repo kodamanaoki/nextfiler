@@ -616,6 +616,19 @@ impl Navigator {
         cancel: Option<&AtomicBool>,
         on_batch: Option<&dyn Fn(Vec<FileItem>, Option<NavCommit>)>,
     ) -> Result<PreparedListing, AppError> {
+        // 応答の無いサーバーは、OS の問い合わせ（到達不能 IP の UNC は初回約 21 秒ブロック）へ
+        // 進む前にここで失敗させる（#1376）。正規化（`canonical_physical`）も実 I/O を伴うので
+        // その前に置く。判定できない（Unknown）・到達可は従来どおり進む。
+        if let VirtualPath::Physical(p) = &req.path {
+            use crate::infrastructure::network_reachability::{
+                Reachability, check_path, server_of,
+            };
+            if check_path(p) == Reachability::Unreachable {
+                return Err(AppError::NetworkUnreachable {
+                    server: server_of(p).unwrap_or_default(),
+                });
+            }
+        }
         // 確定パスの正規化を列挙の前に済ませ、初回バッチへ同梱する確定情報を組み立てる
         // (#557)。列挙は実表記へ直したパス（`listing_path`）で行う（#2260）。
         // Push と Settle（新規タブの初回列挙, #2013）のみ set_path と同じパス正規化を行う。
@@ -1711,6 +1724,52 @@ mod tests {
             vec![PathBuf::from(r"C:\TMP\SRC")],
             "対照が成立していない（Replace が正規化した）"
         );
+    }
+
+    /// 到達不能と判定された共有は列挙へ進まず `NetworkUnreachable` で即座に失敗する（#1376）。
+    /// 判定できない（Unknown）ときは従来どおり列挙する。
+    #[test]
+    fn list_for_request_fails_fast_when_unreachable() {
+        use crate::infrastructure::network_reachability::{Reachability, with_probe_override};
+        let unc = r"\\10.255.255.1\share";
+        for kind in [NavKind::Push, NavKind::Replace, NavKind::Settle] {
+            let fs = Arc::new(MockFileSystem::new(vec![unc]));
+            let req = NavigationRequest {
+                path: VirtualPath::from_physical(PathBuf::from(unc)),
+                fs: fs.clone(),
+                kind,
+                target_name: None,
+                visibility: VisibilitySource::default(),
+            };
+            let err = with_probe_override(
+                |_| Reachability::Unreachable,
+                || Navigator::list_for_request(&req, None, None),
+            )
+            .err()
+            .expect("到達不能なら失敗する");
+            assert!(
+                matches!(&err, AppError::NetworkUnreachable { server } if server == "10.255.255.1"),
+                "{kind:?}: {err:?}"
+            );
+            assert!(
+                fs.get_calls().is_empty(),
+                "{kind:?}: 列挙へ進んではならない"
+            );
+
+            // 対照: Unknown は従来どおり列挙される。
+            with_probe_override(
+                |_| Reachability::Unknown,
+                || Navigator::list_for_request(&req, None, None),
+            )
+            .unwrap();
+            assert!(
+                fs.get_calls()
+                    .contains(&crate::tests::mocks::CallLog::ListDirectory(PathBuf::from(
+                        unc
+                    ))),
+                "{kind:?}: Unknown では列挙される"
+            );
+        }
     }
 
     /// `folder_views` の `show_hidden = true` を `url` のフォルダーにだけ持つ設定。

@@ -105,7 +105,7 @@ fn subst_target(path: &Path) -> Option<PathBuf> {
 /// （[`WNetGetUniversalNameW`] / [`WNetGetConnectionW`]）。呼び出し側はディスパッチャ
 /// スレッドで呼ぶこと——UI スレッドを止めない。UNC を直接指した入力（`\\server\share\...`
 /// や拡張長パス接頭辞越し）は文字列操作だけで解決し、API は呼ばない。
-fn unc_of(path: &Path) -> Option<String> {
+pub(crate) fn unc_of(path: &Path) -> Option<String> {
     let raw = path.to_string_lossy();
     let text = raw.as_ref();
 

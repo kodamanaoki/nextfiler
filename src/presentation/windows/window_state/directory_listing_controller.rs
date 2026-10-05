@@ -74,6 +74,14 @@ enum TabLookup {
     Gone,
 }
 
+/// 列挙失敗の後処理で、表示中パスの自己消失判定（`handle_self_deletion`）を飛ばすか（#1376）。
+///
+/// 到達不能（`Unresolved` の包みは剥がして見る）では、判定の `GetFileAttributesW` が UI スレッドで
+/// 到達不能共有へ掛かり、SMB の否定キャッシュが冷えていると約 21 秒止まる。
+fn skips_self_deletion_probe(e: &AppError) -> bool {
+    matches!(e.root_cause(), AppError::NetworkUnreachable { .. })
+}
+
 /// 列挙の失敗を**知らせるか**（#1961）。
 ///
 /// 一覧のプレースホルダー（#897）はどちらでも立てる——「読み込み中」のまま固まらせない役目は
@@ -1629,7 +1637,12 @@ impl DirectoryListingController {
         // 出さず最寄りの祖先へフォールバックする (#552)。BackSpace で削除済み親へ移動
         // しようとしたケース等。それ以外（権限・ネットワーク等で表示元は健在）は従来
         // どおりエラー表示する。
-        if DirWatcherController::handle_self_deletion(state, window, pane_idx) {
+        // ただし到達不能の失敗では呼ばない（#1376）。これは UI スレッドで表示中パスに
+        // `GetFileAttributesW` を掛けるので、プローブで速く失敗させても SMB の否定キャッシュは
+        // 冷えたままで、ここで初回約 21 秒 UI が止まる。到達不能は「消えた」の根拠にもならない。
+        if !skips_self_deletion_probe(&e)
+            && DirWatcherController::handle_self_deletion(state, window, pane_idx)
+        {
             return;
         }
         // #897: 「読み込み中」のまま固まらないよう、失敗の事実と要因をビューへ渡す。
@@ -2599,6 +2612,18 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use windows::Win32::Foundation::HWND;
+
+    #[test]
+    fn unreachable_skips_self_deletion_probe() {
+        let unreachable = AppError::NetworkUnreachable { server: "s".into() };
+        assert!(skips_self_deletion_probe(&unreachable));
+        assert!(skips_self_deletion_probe(&AppError::Unresolved(Arc::new(
+            unreachable
+        ))));
+        assert!(!skips_self_deletion_probe(&AppError::Io(
+            std::io::Error::other("x")
+        )));
+    }
 
     /// `..`（ParentDir）のみの一覧を作る（ローカル FS の空フォルダー相当）。
     fn parent_dir_item() -> FileItem {

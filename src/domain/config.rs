@@ -570,6 +570,10 @@ pub struct AppConfig {
     /// 既定（通常モード・拡張子指定なし・タイムアウト無効）＝**現行挙動**として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icons: Option<IconConfig>,
+    /// ネットワーク共有の到達性プローブ（#1376）。セクションごと無い旧 config は既定
+    /// （2500ms の予算で TCP 445 を確かめてから列挙する）として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkConfig>,
     /// タブの色分け・カスタム名（#1437）。`path` は `folder_views` と同じ `VirtualPath` の
     /// 正規 URL（`to_canonical_url()`）で持ち、同じパスを開いた全タブへ同じ色・名前が付く。
     ///
@@ -934,6 +938,23 @@ impl AppConfig {
                 .as_ref()
                 .and_then(|c| c.unattended.as_deref()),
         )
+    }
+
+    /// ネットワーク到達性プローブの予算（ミリ秒、#1376）。**未設定は 2500**、`0` は無効、
+    /// それ以外は 100〜10000 へ丸める。読む場所はこの 1 か所。
+    pub fn network_reachability_timeout_ms(&self) -> u32 {
+        match self
+            .network
+            .as_ref()
+            .and_then(|c| c.reachability_timeout_ms)
+        {
+            None => NETWORK_REACHABILITY_TIMEOUT_DEFAULT_MS,
+            Some(0) => 0,
+            Some(ms) => ms.clamp(
+                NETWORK_REACHABILITY_TIMEOUT_MIN_MS,
+                NETWORK_REACHABILITY_TIMEOUT_MAX_MS,
+            ),
+        }
     }
 
     /// 更新日時の比較で「同時刻」とみなす許容差（#1485）。**未設定は既定 2 秒**。
@@ -3205,6 +3226,27 @@ pub struct IconConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u32>,
 }
+
+/// ネットワーク共有の到達性プローブの設定（#1376）。`[network]` セクション。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkConfig {
+    /// 列挙の前に TCP 445 へ接続を試みる予算（ミリ秒）。`None`/未設定は
+    /// [`NETWORK_REACHABILITY_TIMEOUT_DEFAULT_MS`]、`0` はプローブ無効（従来どおり OS に任せる）。
+    /// それ以外は読み出し時に 100〜10000ms へ丸める。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reachability_timeout_ms: Option<u32>,
+}
+
+/// [`NetworkConfig::reachability_timeout_ms`] の既定値（ミリ秒）。
+///
+/// **2 秒を割らない。** Windows は接続の拒否（RST）を受けても SYN を再送し、拒否が返るまで
+/// 約 2.05 秒かかる（#1376 で実測）。予算がこれより短いと、生きていて 445 を閉じている
+/// ホストを「応答なし」と区別できず、到達不能と誤って列挙を止める。
+pub const NETWORK_REACHABILITY_TIMEOUT_DEFAULT_MS: u32 = 2500;
+/// [`NetworkConfig::reachability_timeout_ms`] の下限（`0` を除く）。
+pub const NETWORK_REACHABILITY_TIMEOUT_MIN_MS: u32 = 100;
+/// [`NetworkConfig::reachability_timeout_ms`] の上限。
+pub const NETWORK_REACHABILITY_TIMEOUT_MAX_MS: u32 = 10_000;
 
 /// タスクバーのジャンプリスト設定（#799）。`[jump_list]` セクション。
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -8141,5 +8183,32 @@ input_history = []
         let history = loaded.history.expect("history should be present");
         assert_eq!(history.history, vec!["C:\\old".to_string()]);
         assert!(history.cursor_positions.is_empty());
+    }
+
+    #[test]
+    fn network_reachability_timeout_default_zero_and_clamp() {
+        let with = |ms: Option<u32>| AppConfig {
+            network: Some(NetworkConfig {
+                reachability_timeout_ms: ms,
+            }),
+            ..AppConfig::default()
+        };
+        // セクションごと無い・値が無いは既定。
+        assert_eq!(AppConfig::default().network_reachability_timeout_ms(), 2500);
+        assert_eq!(with(None).network_reachability_timeout_ms(), 2500);
+        // 0 は無効（丸めない）。
+        assert_eq!(with(Some(0)).network_reachability_timeout_ms(), 0);
+        // それ以外は 100..=10000 へ。
+        assert_eq!(with(Some(1)).network_reachability_timeout_ms(), 100);
+        assert_eq!(with(Some(2500)).network_reachability_timeout_ms(), 2500);
+        assert_eq!(with(Some(99_999)).network_reachability_timeout_ms(), 10_000);
+        // TOML から読める。
+        let c: AppConfig = toml::from_str(
+            "[network]
+reachability_timeout_ms = 0
+",
+        )
+        .unwrap();
+        assert_eq!(c.network_reachability_timeout_ms(), 0);
     }
 }
