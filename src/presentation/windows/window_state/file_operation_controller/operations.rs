@@ -491,25 +491,31 @@ enum PasteDestRefusal {
 ///
 /// 理由は性質の違う 2 群に分かれる。
 ///
-/// - **FS を引けない**（[`Self::TreeNode`] / [`Self::CrossListingRows`]）——サインアウト・接続断
-///   など、出所になるはずの FS の解決そのものに失敗した。接続が戻れば通りうる。
+/// - **FS を引けない**（[`Self::TreeNode`] / [`Self::CrossListingRows`]）——出所になるはずの FS を
+///   特定できなかった（ツリーの選択ノードが無い・サインアウト・接続断など）。選び直すか接続が
+///   戻れば通りうる。
 /// - **出所にできない場所**（[`Self::RecycleBinItems`] / [`Self::NotFileSystemRows`], #2408）——
 ///   FS は引ける（ペインの `ShellFileSystem` もローカル FS もある）が、行が複製・移動の出所に
 ///   してよい実体を指していないので断る。何度やり直しても通らない。
 ///
 /// [`FileOperationController::selection_transfer_sources`] 系（と Shell 一覧・横断集約一覧の
-/// 改名・圧縮・展開の対象解決）が `Err` で返す。利用者へ伝える出し口は
+/// 改名・圧縮・展開の対象解決、Shell 一覧の引き上げ）が `Err` で返す。利用者へ伝える出し口は
 /// [`FileOperationController::notify_source_resolve_failure`] の 1 か所。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum SourceResolveFailure {
     /// （FS を引けない）ツリーの選択ノードが無い／ノードの FS を引けない（サインアウト・接続断, #1545）。
     TreeNode,
-    /// （FS を引けない）横断集約一覧（`pinned://` / `tag://{id}`）の行で FS を解決できない（#1644）。
+    /// （FS を引けない）横断集約一覧（`pinned://` / `tag://{id}` / `sync://`）の行で FS を解決できない（#1644）。
     /// `count` は解決できなかった行数、`first_name` はその先頭の表示名。
     CrossListingRows { count: usize, first_name: String },
     /// （出所にできない場所）ごみ箱の文脈（ごみ箱そのもの・ごみ箱を基点にした検索）の選択（#2408）。行の
     /// `C:\$Recycle.Bin\{SID}\$R…` は削除済み項目の内部表現で、ローカル FS で引き直しても
     /// 元の名前では見つからず、複製や移動の出所にしてよい実体でもない。
+    ///
+    /// 出どころは 2 つ。カレントがごみ箱と判定される一覧の転送（`selection_sources_inner`）と、
+    /// ごみ箱と判定されない綴り（正規化を通らずに残った `shell:RecycleBinFolder`, #2416）の
+    /// Shell 一覧で行がこの内部表現だったとき（[`FileOperationController::shell_listing_sources`]
+    /// が行側で判定）。Shell 一覧の改名・圧縮・展開・引き上げに届くのは後者だけ。
     RecycleBinItems,
     /// （出所にできない場所）Shell 一覧（`shell:Desktop` 等）の行のうち、解析名が実ファイルシステムのパスでない行
     /// （`::{GUID}` のコントロールパネル項目など, #2408）。`count` はその行数、`first_name` は
@@ -8838,7 +8844,7 @@ impl FileOperationController {
     /// 出所を組めなかったこと（FS を引けない・出所にできない場所, [`SourceResolveFailure`]）を
     /// 利用者に伝え、フォーカスを一覧へ戻す（#2115）。
     ///
-    /// 転送・リンク作成・登録フォルダーへの転送・削除・圧縮・改名の**唯一の出し口**。入口ごとに
+    /// 転送・リンク作成・登録フォルダーへの転送・削除・圧縮・展開・改名・引き上げの**唯一の出し口**。入口ごとに
     /// 文言を持つと、入口が増えたときに無音の no-op が戻る（削除と圧縮が実際にそうなっていた）。
     /// モーダルにしているのは転送（#1545）が元から使っている見せ方で、単体テストからも
     /// `with_modal_pump` 越しに観測できるため。D&D は対象外——可否はカーソル（`drop_effect_at`）
