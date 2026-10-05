@@ -156,15 +156,17 @@ fn disarm_pinned_drag(view: HWND) {
 /// OLE ドラッグを行ったなら `true`、何もできなければ `false`（呼び出し側は手動内部 D&D へ
 /// フォールバック）。
 ///
-/// **始まらなかったドラッグは直前のマークの控え（#1394）を残さない**（#2448）。控えは
-/// モーダルのドロップでマークが変わる前に取る必要があるので先に取り、`false` なら取り消す。
-/// 右ドラッグはそこで何もせず終わり、左ドラッグは続く手動内部 D&D の [`begin_drag`] が
-/// 控え直す。
+/// **始まらなかった／何も運ばずに終わったドラッグは直前のマークの控え（#1394）を残さない**
+/// （#2448 / #2463）。控えはモーダルのドロップでマークが変わる前に取る必要があるので先に取り、
+/// 始まらなかった（`false`）か、始まっても何も運ばなかった（Esc・ドロップ先なし・自前ドロップ先の
+/// 右メニューのキャンセル）なら取り消す。始まらなかった右ドラッグはそこで何もせず終わり、左ドラッグは
+/// 続く手動内部 D&D の [`begin_drag`] が控え直す。
 pub(super) fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
     // 新しいドラッグの開始。前のドラッグが残した凍結ソース（#902）を捨て、ピン留めの
     // 並べ替え（#1899）を武装する。
     let mark_capture = begin_drag_source(hwnd, !right);
-    let started = run_external_drag(hwnd, right);
+    let outcome = run_external_drag(hwnd, right);
+    let started = !matches!(outcome, ExternalDragOutcome::NotStarted);
     if started {
         // OLE ドラッグ（`SHDoDragDrop`）はモーダルなので、ここへ戻った時点でドロップまで
         // 済んでいる＝ドラッグの終端。**`false` のときは畳まない**——手動内部 D&D へ
@@ -173,44 +175,56 @@ pub(super) fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
     }
     if let Some(undo) = mark_capture {
         with_window_state(hwnd, |_parent, state| {
-            settle_mark_capture(state, started, undo);
+            let keep = matches!(outcome, ExternalDragOutcome::Started { transferred: true });
+            settle_mark_capture(state, keep, undo);
         });
     }
     started
 }
 
-/// [`begin_drag_source`] が取ったマークの控え（#1394）の後始末。ドラッグが始まったなら残し、
-/// 始まらなかったなら取り消して前の世代へ戻す（#2448）。
-fn settle_mark_capture(state: &mut WindowState, started: bool, undo: CaptureUndo) {
-    if !started {
+/// [`begin_drag_source`] が取ったマークの控え（#1394）の後始末。`keep` は「この控えを直前のマークと
+/// して残すか」。ドラッグが何かを運んだなら残し、始まらなかった／何も運ばずに終わったなら取り消して
+/// 前の世代へ戻す（#2448 / #2463）。
+fn settle_mark_capture(state: &mut WindowState, keep: bool, undo: CaptureUndo) {
+    if !keep {
         undo.revert(state);
     }
 }
 
+/// [`run_external_drag`] の結果。
+enum ExternalDragOutcome {
+    /// OLE ドラッグを始められなかった（呼び出し側は手動内部 D&D へフォールバック）。
+    NotStarted,
+    /// OLE ドラッグを行った。`transferred` は何かを運んだか。
+    Started { transferred: bool },
+}
+
 /// [`try_begin_external_drag`] の本体（武装の管理を除いた部分）。
-fn run_external_drag(hwnd: HWND, right: bool) -> bool {
+fn run_external_drag(hwnd: HWND, right: bool) -> ExternalDragOutcome {
     // 運び方（とドラッグ元として許す効果）は選択から決める（#2447。同期ルートはコピーと
     // リンクだけ）。判断は `drag_start_plan` に集め、ここは従うだけ。
     let Some(plan) = with_window_state(hwnd, |_p, state| {
         FileOperationController::drag_start_plan(state)
     }) else {
-        return false;
+        return ExternalDragOutcome::NotStarted;
     };
     match plan {
-        DragStartPlan::Manual => return false,
+        DragStartPlan::Manual => return ExternalDragOutcome::NotStarted,
         // ローカルソース: `CF_HDROP`（物理パス）でシェル製 IDataObject を起動（#589）。
         DragStartPlan::Local { paths, ok_effects } => {
             // 始められなかった（親フォルダーの違う項目の混在などでシェル製 `IDataObject` を
             // 作れない）ら `false` で手動の内部 D&D へ回す。黙って何も起きないよりよい。
-            let Some(needs_delete) = crate::presentation::itemviews::drag_source::run_file_drag(
+            let Some(outcome) = crate::presentation::itemviews::drag_source::run_file_drag(
                 hwnd, &paths, right, ok_effects,
             ) else {
-                return false;
+                return ExternalDragOutcome::NotStarted;
             };
-            if needs_delete {
+            if outcome.delete_source {
                 FileOperationController::remove_moved_out_sources(&paths);
             }
-            return true;
+            return ExternalDragOutcome::Started {
+                transferred: outcome.transferred,
+            };
         }
         DragStartPlan::Virtual => {}
     }
@@ -233,9 +247,10 @@ fn run_external_drag(hwnd: HWND, right: bool) -> bool {
         // 投入する。戻り値は「消してよい top-level」に絞り込まれている——配下のリンクを省略した
         // 項目は運びきっていないので含まれない（#1535）。手元の `items` を復元して渡してはいけない。
         let fallback_fs = fs.clone();
-        let moved_out = crate::presentation::itemviews::virtual_data_object::run_virtual_file_drag(
+        let outcome = crate::presentation::itemviews::virtual_data_object::run_virtual_file_drag(
             main_hwnd, fs, entries, items, right,
         );
+        let moved_out = outcome.delete_targets;
         if !moved_out.is_empty() {
             with_window_state(hwnd, |parent, state| {
                 FileOperationController::submit_virtual_move_delete(
@@ -246,17 +261,19 @@ fn run_external_drag(hwnd: HWND, right: bool) -> bool {
                 );
             });
         }
-        return true;
+        return ExternalDragOutcome::Started {
+            transferred: outcome.transferred,
+        };
     }
 
-    false
+    ExternalDragOutcome::NotStarted
 }
 
 /// 右ボタンドラッグの保留中（`WM_RBUTTONDOWN` で立てた状態）に呼ばれ、閾値を超えていれば右ドラッグを
 /// 開始する（#590）。`SHDoDragDrop` は右ボタン解放で確定し、ドロップ先がコピー/移動/ショートカットの
 /// メニューを出す。非ローカルソースも遅延レンダリングの独自 `IDataObject`（#597）で右ドラッグする。
-/// 始められなかった（運べる項目が無い・データオブジェクトを作れない）ら何もせず、マークの控え
-/// （#1394）も残さない（#2448）。
+/// 始められなかった（運べる項目が無い・データオブジェクトを作れない）か、始めても何も運ばなかった
+/// ら何もせず、マークの控え（#1394）も残さない（#2448 / #2463）。
 pub(super) fn maybe_begin_right_drag(hwnd: HWND) {
     let Some((start, grabbed)) = (unsafe { state_mut(hwnd) }).and_then(|s| s.dnd.rdrag) else {
         return;
@@ -1107,10 +1124,10 @@ mod tests {
             .collect()
     }
 
-    /// 始まらなかったドラッグ（#2448: 右ドラッグを始められなかった）は、ドラッグ開始で取った
-    /// 控えを取り消し、前の世代を残す。
+    /// 何も運ばなかったドラッグ（#2448: 始められなかった／#2463: Esc・ドロップ先なし・右メニューの
+    /// キャンセル）は、ドラッグ開始で取った控えを取り消し、前の世代を残す。
     #[test]
-    fn drag_that_did_not_start_keeps_the_previous_mark_generation() {
+    fn drag_that_transferred_nothing_keeps_the_previous_mark_generation() {
         let mut state = state_with_previous_generation();
         let undo = MarkMemoryController::capture(&mut state);
 
@@ -1119,9 +1136,9 @@ mod tests {
         assert_eq!(saved_paths(&state), vec![mk_item("a.txt").path]);
     }
 
-    /// 始まったドラッグはマークを対象に取った操作なので、取った控えを残す（#1394）。
+    /// 何かを運んだドラッグはマークを対象に取った操作なので、取った控えを残す（#1394）。
     #[test]
-    fn drag_that_started_keeps_the_new_mark_generation() {
+    fn drag_that_transferred_keeps_the_new_mark_generation() {
         let mut state = state_with_previous_generation();
         let undo = MarkMemoryController::capture(&mut state);
 

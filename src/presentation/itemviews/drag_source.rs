@@ -25,8 +25,8 @@ use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYME
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropSource, IDropSource_Impl,
-    ReleaseStgMedium,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropSource,
+    IDropSource_Impl, ReleaseStgMedium,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::SHDoDragDrop;
@@ -117,6 +117,26 @@ fn should_delete_source(
     ok_effects.0 & DROPEFFECT_MOVE.0 != 0 && performed.unwrap_or(returned) == DROPEFFECT_MOVE
 }
 
+/// ドラッグが「何かを運んだ」か（#2463）。マークの控え（#1394）を残すか取り消すかの判定。
+///
+/// `performed`（`CFSTR_PERFORMEDDROPEFFECT`）が届いたなら、値が `NONE` でも転送ありに数える
+/// （最適化 move ではドロップ先が元を消し済みで `NONE` を通知する）。返却が `NONE` で `performed`
+/// も無いのは、Esc・ドロップ先なし・ドロップ先が受理しなかった（自前ドロップ先の右メニューの
+/// キャンセルを含む）ときで、何も運んでいない。ローカル（[`run_file_drag`]）と仮想ドラッグ
+/// （[`super::virtual_data_object`]）の両経路がここを通る。
+pub(crate) fn drag_transferred(returned: DROPEFFECT, performed: Option<DROPEFFECT>) -> bool {
+    returned != DROPEFFECT_NONE || performed.is_some()
+}
+
+/// [`run_file_drag`] の結果。
+#[derive(Debug, PartialEq)]
+pub struct FileDragOutcome {
+    /// move 完了につき元ファイルを削除すべきか（判定は [`should_delete_source`]）。
+    pub delete_source: bool,
+    /// ドラッグが何かを運んだか（判定は [`drag_transferred`]）。
+    pub transferred: bool,
+}
+
 /// ファイルのドラッグの `dwOKEffects`（#2447）。ローカル（`CF_HDROP`）と仮想ドラッグ（#597）で共有。`allow_move` が偽（同期フォルダーのルート
 /// など動かせない出所）ならコピーとリンクだけを許す。ドロップ先（Explorer も自前の
 /// `ExternalDropTarget` も）はこの許可で効果を絞るので、既定がコピーになり Shift の移動は不可になる。
@@ -136,13 +156,13 @@ pub fn file_drag_ok_effects(allow_move: bool) -> DROPEFFECT {
 ///
 /// 戻り値は、ドラッグを始められなかったら `None`（空の選択・シェル製 `IDataObject` を作れない
 /// ＝親フォルダーの違う項目の混在など。呼び出し側は手動の内部 D&D へフォールバックする）、
-/// 始めたら `Some(move 完了につき元ファイルを削除すべきか)`（判定は [`should_delete_source`]）。
+/// 始めたら `Some(`[`FileDragOutcome`]`)`。
 pub fn run_file_drag(
     hwnd: HWND,
     paths: &[impl AsRef<Path>],
     right: bool,
     ok_effects: DROPEFFECT,
-) -> Option<bool> {
+) -> Option<FileDragOutcome> {
     if paths.is_empty() {
         return None;
     }
@@ -155,21 +175,25 @@ pub fn run_file_drag(
     // `SHDoDragDrop` の失敗は、ドラッグループの前か後か（＝利用者がもうドロップを終えたか）を
     // 区別できない。後なら手動の内部 D&D を始めると同じジェスチャーで 2 度ドラッグになるので、
     // フォールバックさせず「始めたが消さない」で返す（キャンセルは成功 HRESULT で `Ok` 側）。
+    // 転送の有無も判別できない（ドロップ後かもしれない）ので「運んだ」側に倒し、マークの控えを
+    // 取り消さず残す（#2463）。
     let Ok(effect) = (unsafe { SHDoDragDrop(Some(hwnd), &data, &source, ok_effects) }) else {
-        return Some(false);
+        return Some(FileDragOutcome {
+            delete_source: false,
+            transferred: true,
+        });
     };
 
-    Some(should_delete_source(
-        ok_effects,
-        effect,
-        read_performed_effect(&data),
-    ))
+    let performed = read_performed_effect(&data);
+    Some(FileDragOutcome {
+        delete_source: should_delete_source(ok_effects, effect, performed),
+        transferred: drag_transferred(effect, performed),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Ole::DROPEFFECT_NONE;
 
     #[test]
     fn empty_selection_does_not_start_a_drag() {
@@ -184,6 +208,24 @@ mod tests {
             run_file_drag(HWND::default(), &[] as &[PathBuf], true, ok),
             None
         );
+    }
+
+    /// 受理されたドラッグだけが転送ありになる（#2463）。**落ちる条件**: キャンセル（NONE・performed
+    /// 無し）を転送ありと数える、受理（COPY/MOVE/LINK）を取り消しと数える。
+    #[test]
+    fn transfer_is_reported_only_when_the_drop_target_accepted() {
+        assert!(!drag_transferred(DROPEFFECT_NONE, None));
+        for e in [DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_LINK] {
+            assert!(drag_transferred(e, None), "{e:?}");
+        }
+    }
+
+    /// 最適化 move は performed が NONE でも転送あり（#2463）。**落ちる条件**: performed を見ない
+    /// （最適化移動のあとで前の世代へ戻ってしまう）。
+    #[test]
+    fn optimized_move_counts_as_a_transfer() {
+        assert!(drag_transferred(DROPEFFECT_NONE, Some(DROPEFFECT_NONE)));
+        assert!(drag_transferred(DROPEFFECT_NONE, Some(DROPEFFECT_MOVE)));
     }
 
     /// 全許可のドラッグ。既存の削除判定のテストはこの前提で書かれている。
