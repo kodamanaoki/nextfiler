@@ -244,9 +244,9 @@ impl ExternalDropTarget {
         let effect = effect?;
         self.with_state(|parent, state| {
             let drop = PendingDrop { target, effect };
-            FileOperationController::handle_internal_drop(state, parent, drop);
+            FileOperationController::handle_internal_drop(state, parent, drop)
         })
-        .map(|()| effect)
+        .and_then(|accepted| accepted.then_some(effect))
     }
 
     /// その宛先へのドロップがタグの付与か（#1770）。`WindowState` が既に無ければ偽

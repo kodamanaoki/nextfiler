@@ -4980,7 +4980,11 @@ impl FileOperationController {
     /// 内部 D&D（#587）のドロップを処理する。ソース選択（アクティブペイン/ツリー）を解決し、
     /// 宛先ビュー上の座標からターゲットディレクトリを求め、修飾キーで copy/move を確定して
     /// `submit_transfer` へ合流する。可否は [`evaluate_drop`] で門番する。
-    pub fn handle_internal_drop(state: &mut WindowState, window: HWND, drop: PendingDrop) {
+    ///
+    /// 戻り値は投入・適用したか（並べ替え・タグ付与の適用、ショートカットまたは転送の投入。
+    /// 転送は確認ダイアログへ回したものも含む）。
+    /// 手動 D&D のマークの控え（#2463）と、仮想ドラッグの内部ドロップがドラッグ元へ返す効果に使う。
+    pub fn handle_internal_drop(state: &mut WindowState, window: HWND, drop: PendingDrop) -> bool {
         // ソースは「いまフォーカス中の選択」（メニュー copy/move と同じ get_selected_items）。
         // ただしスプリング遷移（#902）が起きていれば、遷移前に凍結したソースを使う——遷移で
         // このペインの一覧・選択が作り直されているため、いま読むと別のファイルを転送する。
@@ -4994,7 +4998,7 @@ impl FileOperationController {
             Some(ResolvedDrop::PinnedReorder(reorder)) => {
                 Self::apply_pinned_reorder(state, reorder);
                 LayoutController::restore_focus(state);
-                return;
+                return true;
             }
             // タグノードへのドロップ（#1770）。転送ではないので門番も修飾キーも通さず、
             // 凍結ソース（`frozen` はここで消費済み）と同じ材料からキーを引く。
@@ -5002,10 +5006,10 @@ impl FileOperationController {
                 let keys = Self::drag_tag_keys(state, frozen.as_ref());
                 TagController::assign_dropped(state, &tag, &keys);
                 LayoutController::restore_focus(state);
-                return;
+                return true;
             }
             Some(ResolvedDrop::Transfer(dest, fs)) => (dest, fs),
-            None => return,
+            None => return false,
         };
 
         // 合成一覧では項目ごとに出所 FS が違いうる（#1644）。解決できない項目が混ざる選択は
@@ -5030,19 +5034,19 @@ impl FileOperationController {
         };
         let Some(sources) = sources.filter(|s| !s.is_empty()) else {
             LayoutController::restore_focus(state);
-            return;
+            return false;
         };
 
         let target_dir = dest.fs_boundary_path();
 
         // Ctrl+Shift ＝ ショートカット作成（#590）。copy/move とは別経路。
         if drop.effect == DropEffectKind::Link {
-            if Self::link_sources_eligible(state, &sources, dest_fs.as_ref()) {
+            let submitted = Self::link_sources_eligible(state, &sources, dest_fs.as_ref()) && {
                 let (paths, names) = unzip_sources(&sources);
-                Self::handle_shortcut_drop(state, paths, names, target_dir, dest_fs);
-            }
+                Self::handle_shortcut_drop(state, paths, names, target_dir, dest_fs)
+            };
             LayoutController::restore_focus(state);
-            return;
+            return submitted;
         }
 
         // ルート（ドライブ／クラウドサービスのルート／セクション見出し）は copy/move の転送元に
@@ -5055,7 +5059,7 @@ impl FileOperationController {
             .map_or_else(|| Self::selection_contains_root(state), |f| f.contains_root)
         {
             LayoutController::restore_focus(state);
-            return;
+            return false;
         }
 
         // 同期フォルダーのルートは動かせない（#2440）。移動の効果は黙殺し（カーソルが
@@ -5065,13 +5069,13 @@ impl FileOperationController {
             .map_or_else(|| Self::synced_root_selection(state), |f| f.synced_roots);
         if synced && drop.effect == DropEffectKind::Move {
             LayoutController::restore_focus(state);
-            return;
+            return false;
         }
         let same_fs = all_same_filesystem(&sources, dest_fs.as_ref());
         let is_move = match drop.effect {
             DropEffectKind::Copy => false,
             DropEffectKind::Move => true,
-            DropEffectKind::Link => return, // 上で分岐済み。
+            DropEffectKind::Link => return false, // 上で分岐済み。
             DropEffectKind::Default if synced => false,
             // 既定: 同一ボリューム（ドライブ）なら移動・別ボリュームならコピー（Explorer 準拠）。
             DropEffectKind::Default => default_is_move(
@@ -5083,6 +5087,7 @@ impl FileOperationController {
 
         // Eligible のみ投入。Redundant / DestReadOnly / IntoSelfOrChild は黙って無視
         // （ハイライトで既に可否を提示している）。
+        let mut submitted = false;
         if evaluate_drop(is_move, &sources, &target_dir, dest_fs.as_ref())
             == DropEligibility::Eligible
         {
@@ -5095,7 +5100,13 @@ impl FileOperationController {
                 Some(f) => (f.src_parent.clone(), f.transfer_tag_keys.clone()),
                 None => (Self::selection_src_parent(state), live_tag_keys),
             };
-            Self::submit_transfer(
+            // **`submit_transfer` の `None` は「受理しなかった」ではない。** 操作前の確認
+            // （#1484）・引き上げ・マスク付きの転送は確認ダイアログを投函して `None` で戻り、
+            // 承認されれば後から投入される。ここで偽を返すと、仮想ドラッグのドラッグ元には
+            // `NONE`（受理しなかった）と伝わったのに転送が走り、マークの控えも取り消される。
+            // 投入へ進んだ時点で受理とする（マスクが自分自身へ向かう拒否もここに含まれるが、
+            // そちらはトーストで知らせ済みで、控えが残るだけの過大申告にとどまる）。
+            let _ = Self::submit_transfer(
                 state,
                 is_move,
                 sources,
@@ -5106,8 +5117,10 @@ impl FileOperationController {
                 tag_keys,
                 PasteFollowUp::default(),
             );
+            submitted = true;
         }
         LayoutController::restore_focus(state);
+        submitted
     }
 
     /// ショートカット（`.lnk`）作成ドロップ（#590）。各リンク先に対し宛先ディレクトリ内の一意な
@@ -5118,21 +5131,22 @@ impl FileOperationController {
         names: Vec<String>,
         target_dir: PathBuf,
         dest_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
-    ) {
+    ) -> bool {
         let targets: Vec<(PathBuf, String)> = paths.into_iter().zip(names).collect();
         let items = Self::plan_shortcuts(dest_fs.as_ref(), &target_dir, &targets);
-        Self::submit_shortcuts(state, items, dest_fs);
+        Self::submit_shortcuts(state, items, dest_fs)
     }
 
     /// 生成計画 `items`（`(リンク先, .lnk フルパス)`）をジョブへ投入し、Undo（生成物削除）も
     /// 記録する（#590, #882）。空なら何もしない。ドロップ（#590）とコマンド（#882）の共通後段。
+    /// 戻り値は投入したか（`items` 非空＝真。ジョブ投入の成否までは見ない）。
     fn submit_shortcuts(
         state: &mut WindowState,
         items: Vec<(PathBuf, PathBuf)>,
         dest_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
-    ) {
+    ) -> bool {
         if items.is_empty() {
-            return;
+            return false;
         }
         state.ui.current_op_label = Some(OpLabel::new(crate::fl!("progress-operation-shortcut")));
         let record = OperationRecord::Shortcut {
@@ -5142,6 +5156,7 @@ impl FileOperationController {
         Self::with_job_manager_recorded(state, Some(record), |jm| {
             jm.request_create_shortcuts(items)
         });
+        true
     }
 
     /// 選択項目 `targets`（`(リンク先, 表示名)`）から、`dir` 直下へ作る `.lnk` の生成計画
@@ -15756,6 +15771,89 @@ mod tests {
                 "{effect:?}: 投入されるのはコピーだけ（移動は黙殺）"
             );
         }
+    }
+
+    /// `handle_internal_drop` の戻り値は「投入・適用したか」（#2463）。手動 D&D のマークの控えと
+    /// 仮想ドラッグの効果の返却がこれを使うので、固定値にすると、何も運ばないドロップでも控えが残る／
+    /// 受理されないドロップを受理したと返す。
+    ///
+    /// **落ちる条件**: 戻り値が常に真（黙殺された移動・宛先が解決できないドロップで真になる）か、
+    /// 常に偽（投入された転送で偽になる）。
+    #[test]
+    fn handle_internal_drop_reports_whether_it_submitted() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, create_test_state,
+        };
+
+        let target = DropDestination::View {
+            view: HWND::default(),
+            x: 0,
+            y: 0,
+        };
+
+        // 投入される転送（コピー・既定）は真、同期ルートの移動は黙殺されるので偽。
+        for (effect, want) in [
+            (DropEffectKind::Copy, true),
+            (DropEffectKind::Default, true),
+            (DropEffectKind::Move, false),
+        ] {
+            let (mut state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
+            let _rx = attach_listing_job_manager(&mut state);
+            assert_eq!(
+                FileOperationController::handle_internal_drop(
+                    &mut state,
+                    HWND::default(),
+                    PendingDrop { target, effect },
+                ),
+                want,
+                "{effect:?}"
+            );
+        }
+
+        // 確認（#1484）へ回したコピーも真。`submit_transfer` は確認を投函して `None` で戻るが、
+        // 承認されれば転送が走る——偽にすると仮想ドラッグのドラッグ元へ NONE と伝えたうえで
+        // 転送し、マークの控えも取り消してしまう。
+        {
+            use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+            let (mut state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
+            let _rx = attach_listing_job_manager(&mut state);
+            let config_store = std::sync::Arc::new(RecordingConfigStore::new());
+            config_store.0.lock().unwrap().confirmations =
+                Some(crate::domain::config::ConfirmationsConfig {
+                    before_copy: Some(true),
+                    ..Default::default()
+                });
+            state.services.config_repository = Some(config_store);
+            assert!(
+                FileOperationController::transfer_needs_confirm(&state, false),
+                "前提: コピーは確認へ回る"
+            );
+            assert!(
+                FileOperationController::handle_internal_drop(
+                    &mut state,
+                    HWND::default(),
+                    PendingDrop {
+                        target,
+                        effect: DropEffectKind::Copy,
+                    },
+                ),
+                "確認へ回した転送は受理"
+            );
+        }
+
+        // 宛先が解決できない（一覧を持つペインが無い）ドロップは偽。
+        let mut state = create_test_state();
+        assert!(
+            !FileOperationController::handle_internal_drop(
+                &mut state,
+                HWND::default(),
+                PendingDrop {
+                    target,
+                    effect: DropEffectKind::Copy,
+                },
+            ),
+            "宛先が解決できなければ何も投入しない"
+        );
     }
 
     /// リネーム確定は「改名後の名前」を対象ペインのタブへ積む（#1049）。完了後の再列挙で

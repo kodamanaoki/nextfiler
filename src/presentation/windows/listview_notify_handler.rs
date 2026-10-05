@@ -128,10 +128,7 @@ pub unsafe fn handle(
             handle_side_arrow(state, window, pane_index, false);
             Some(LRESULT(0))
         }
-        ILVN_DROP => {
-            handle_drop(state, window, pane_index);
-            Some(LRESULT(0))
-        }
+        ILVN_DROP => Some(LRESULT(handle_drop(state, window, pane_index) as isize)),
         ILVN_HEADER_CLICK => {
             handle_header_click(state, pane_index);
             Some(LRESULT(0))
@@ -260,18 +257,21 @@ fn handle_header_click(state: &mut WindowState, pane_index: usize) {
 
 /// 内部 D&D（#587）のドロップ確定（`ILVN_DROP`）。通知元ペインのビューから確定情報を引き取り、
 /// 転送を投入する。
-fn handle_drop(state: &mut WindowState, window: HWND, pane_index: usize) {
+///
+/// 戻り値は `ILVN_DROP` の LRESULT になる（1＝受理）。ドラッグ元のビューがマークの控えの後始末に
+/// 使う（#2463）。
+fn handle_drop(state: &mut WindowState, window: HWND, pane_index: usize) -> bool {
     let Some(drop) = state.ui.pane_manager.panes[pane_index]
         .active_tab()
         .list_view
         .as_ref()
         .and_then(|lv| lv.take_pending_drop())
     else {
-        return;
+        return false;
     };
     crate::presentation::windows::window_state::FileOperationController::handle_internal_drop(
         state, window, drop,
-    );
+    )
 }
 
 /// フォーカス獲得（`ILVN_GOT_FOCUS`）: アクティブペインを切り替え、フォーカス追跡を更新する。

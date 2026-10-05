@@ -33,6 +33,9 @@ pub(super) struct DndState {
     /// 内部 D&D（#587）でこのビューがドラッグ元として進行中か。`true` の間はマウスキャプチャを
     /// 保持し、`WM_MOUSEMOVE`/`WM_LBUTTONUP` をドラッグ処理へ回す。
     pub dragging: bool,
+    /// 手動内部 D&D が開始時に取ったマークの控え（#1394）。`finish_drag`/`cancel_drag` が後始末
+    /// する（何も運ばなければ取り消す。#2463）。
+    pub mark_capture: Option<CaptureUndo>,
     /// ドラッグ中に最後に `ILVM_DRAG_OVER` を送った対象ビュー（ソース側のみ使用）。対象が変わった
     /// ら旧対象へ `ILVM_DRAG_LEAVE` を送ってハイライトを消すための追跡。
     pub last_over_view: Option<HWND>,
@@ -313,9 +316,9 @@ fn exceeds_drag_threshold(start: POINT, cur: POINT) -> bool {
 pub(super) fn begin_drag(hwnd: HWND, grabbed: usize) {
     // 新しいドラッグの開始。前のドラッグが残した凍結ソース（#902）を必ず捨て、ピン留めの
     // 並べ替え（#1899）を武装する（`try_begin_external_drag` が false を返してここへ落ちた
-    // 場合は二重に呼ばれるが冪等）。手動内部 D&D は必ず始まるので、マークの控え（#1394）は
-    // 取り消さない。
-    let _ = begin_drag_source(hwnd, true);
+    // 場合は二重に呼ばれるが冪等）。マークの控え（#1394）は終端（`finish_drag`/`cancel_drag`）
+    // まで持ち越し、何も運ばなければ取り消す（#2463）。
+    let mark_capture = begin_drag_source(hwnd, true);
     {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
@@ -323,6 +326,8 @@ pub(super) fn begin_drag(hwnd: HWND, grabbed: usize) {
         if !state.selection.has_any_checked() {
             state.selection.select_single(grabbed);
         }
+        // 既に入っていれば前のドラッグの取り残し。後始末せず捨てる。
+        state.dnd.mark_capture = mark_capture;
         state.dnd.dragging = true;
         state.dnd.last_over_view = None;
         state.dnd.drop_highlight = DropHighlight::None;
@@ -426,7 +431,9 @@ pub(super) fn finish_drag(hwnd: HWND, mk: usize) {
     // ReleaseCapture は `WM_CAPTURECHANGED`→`cancel_drag` を誘発するため、先に状態を畳む
     // （`cancel_drag` は `dragging=false` で no-op になる）。
     let mut notify = false;
+    let mut mark_capture = None;
     if let Some(state) = unsafe { state_mut(hwnd) } {
+        mark_capture = state.dnd.mark_capture.take();
         if let Some(t) = target {
             let mut c = screen;
             unsafe {
@@ -457,8 +464,11 @@ pub(super) fn finish_drag(hwnd: HWND, mk: usize) {
     unsafe {
         let _ = ReleaseCapture();
     }
-    if notify {
-        notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_DROP);
+    // 受理（LRESULT 1）されたときだけ直前のマークの控えを残す。ドロップ先なし・黙殺されたドロップは
+    // 何も運ばなかったので取り消す（#2463）。
+    let accepted = notify && notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_DROP).0 != 0;
+    if let Some(undo) = mark_capture {
+        with_window_state(hwnd, |_p, state| settle_mark_capture(state, accepted, undo));
     }
     // ドラッグの終端。`notify_parent` は `SendMessage` なので、ここへ来た時点でドロップの
     // 処理（並べ替えを含む）は済んでいる（#1899）。
@@ -479,8 +489,9 @@ pub(super) fn cancel_drag(hwnd: HWND) {
         state.dnd.dragging = false;
         state.dnd.last_over_view = None;
         state.dnd.drop_highlight = DropHighlight::None;
-        prev
+        (prev, state.dnd.mark_capture.take())
     };
+    let (prev, mark_capture) = prev;
     set_drag_in_progress(false);
     set_global_drag_cursor(None);
     if let Some(p) = prev {
@@ -489,6 +500,10 @@ pub(super) fn cancel_drag(hwnd: HWND) {
         }
     }
     set_default_cursor();
+    // 何も運ばずに終わったので、直前のマークの控えを取り消す（#2463）。
+    if let Some(undo) = mark_capture {
+        with_window_state(hwnd, |_p, state| settle_mark_capture(state, false, undo));
+    }
     // ドラッグの終端（Esc・キャプチャ喪失）。ドロップに至らなかった経路もここで武装を畳む
     // ——畳み損ねると次の外部ドラッグが並べ替えに化ける（#1899）。
     disarm_pinned_drag(hwnd);
