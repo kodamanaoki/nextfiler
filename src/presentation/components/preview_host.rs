@@ -3341,10 +3341,6 @@ mod tests {
             })
         }
 
-        fn req() -> HandlerStart {
-            req_for(CLSID)
-        }
-
         fn req_for(clsid: u128) -> HandlerStart {
             HandlerStart {
                 clsid,
