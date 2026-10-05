@@ -7114,9 +7114,13 @@ impl FileOperationController {
     /// 一覧のカーソル行が対象になる）。ツリー分岐を #1545 の規約に揃えておくのは、入口が
     /// 増えたときに旧形へ戻さないため。
     ///
-    /// 揃えたのは**対象と FS の解決だけ**。コピー / 移動が入口で通すルートの拒否（#1164）と
-    /// move の読み取り専用出所の拒否（#1328）は、この入口には元から無く、本 Issue でも足して
-    /// いない（宛先を登録フォルダーから選ぶだけの入口で門番を増やすかは別途の判断）。
+    /// 揃えたのは**対象と FS の解決だけ**で、出所側の門番はコピー / 移動の入口と揃っていない。
+    /// 共通部 [`registered_transfer_sources`](Self::registered_transfer_sources) で効くのは、
+    /// 同期フォルダーのルートの移動拒否（#2440, コピーは通す）と、出所の解決が断るごみ箱の行・
+    /// Shell 一覧の非ファイルシステム行（#2408）。コピー / 移動が入口で通すルートの拒否（#1164）と move の読み取り専用出所の
+    /// 拒否（#1328）は、この入口には元から無く、今も足していない（宛先を登録フォルダーから
+    /// 選ぶだけの入口で門番を増やすかは別途の判断）。宛先側の拒否（合成ビュー, #2256）は
+    /// 宛先が決まった後の [`finish_registered_transfer`](Self::finish_registered_transfer) にある。
     pub fn handle_transfer_to_registered_folder(
         state: &mut WindowState,
         window: HWND,
@@ -7141,9 +7145,12 @@ impl FileOperationController {
     /// 選択項目を、登録フォルダーの階層メニュー（カスケード宛先メニュー, #1359）で選んだ
     /// フォルダーへ転送する（`copy-to-folder-menu` / `move-to-folder-menu`）。
     ///
-    /// 対象の確定と門番は [`handle_transfer_to_registered_folder`](Self::handle_transfer_to_registered_folder)
-    /// と同じ 1 か所（[`registered_transfer_sources`](Self::registered_transfer_sources)）から
-    /// 引く。違うのは宛先の選び方（一覧ダイアログか階層ポップアップか）だけ。ポップアップは
+    /// 対象の確定と出所側の門番は [`handle_transfer_to_registered_folder`](Self::handle_transfer_to_registered_folder)
+    /// と同じ 1 か所（[`registered_transfer_sources`](Self::registered_transfer_sources)）から、
+    /// 宛先側の拒否と投入は同じ [`finish_registered_transfer`](Self::finish_registered_transfer)
+    /// から引く——どちらの門番がありどれが無い（#1164 / #1328）かは一覧ダイアログ側の doc の
+    /// とおりで、この入口に固有の門番は無い。違うのは宛先の選び方（一覧ダイアログか階層
+    /// ポップアップか）だけ。ポップアップは
     /// モーダルループを回すので、ダイアログと同じく投函してから開く（#1942）。
     pub fn handle_transfer_to_cascade_menu(state: &mut WindowState, window: HWND, is_move: bool) {
         let Some((active_index, sources, tag_keys)) =
