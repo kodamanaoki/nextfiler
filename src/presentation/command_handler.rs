@@ -244,7 +244,7 @@ macro_rules! command_chain {
                 // **前**に置くのは、門番がカーソル行をマークへ読み替えた後に控えると、利用者が
                 // 付けていないマークを「直前のマーク」として覚えてしまうため。
                 if Self::consumes_list_marks(state, id as usize) {
-                    crate::presentation::windows::window_state::MarkMemoryController::capture(
+                    let _ = crate::presentation::windows::window_state::MarkMemoryController::capture(
                         state,
                     );
                 }

@@ -104,7 +104,11 @@ fn with_window_state<R>(view: HWND, f: impl FnOnce(HWND, &mut WindowState) -> R)
 /// `allow_pinned_reorder` が偽なら武装せず畳む。右ボタンドラッグ（#590）がそれで、あちらは
 /// ドロップ時にコピー / 移動 / ショートカットのメニューを出す——並べ替えにはその 3 択が無いので、
 /// 「押せるのに何も起きない項目」を見せないためにジェスチャーごと従来の転送に残す。
-fn begin_drag_source(view: HWND, allow_pinned_reorder: bool) {
+///
+/// 戻り値は直前のマークの控え（#1394）の取り消し口。ドラッグが始まらなかったら
+/// [`try_begin_external_drag`] がこれで控えを取り消す（#2448）。控えなかった（ツリーから・
+/// 状態が引けない）ら `None`。
+fn begin_drag_source(view: HWND, allow_pinned_reorder: bool) -> Option<CaptureUndo> {
     with_window_state(view, |_parent, state| {
         // 一覧からのドラッグもマークを対象に取る操作なので、直前のマークを控える（#1394）。
         // ツリーも同じ `ItemListView`（tree モード）でここを通るが、運ぶのはツリーのノードで
@@ -115,16 +119,16 @@ fn begin_drag_source(view: HWND, allow_pinned_reorder: bool) {
             .view
             .as_ref()
             .is_some_and(|tv| tv.get_handle() == view);
-        if !from_tree {
-            MarkMemoryController::capture(state);
-        }
+        let undo = (!from_tree).then(|| MarkMemoryController::capture(state));
         FileOperationController::clear_drag_source(state);
         if allow_pinned_reorder {
             FileOperationController::arm_pinned_drag(state, view);
         } else {
             FileOperationController::disarm_pinned_drag(state);
         }
-    });
+        undo
+    })
+    .flatten()
 }
 
 /// いま掴んでいる行がツリーのピン（＝ドラッグの意味が並べ替えになる行）か（#1899）。
@@ -151,10 +155,15 @@ fn disarm_pinned_drag(view: HWND) {
 /// 振り分けさせる。外部 move 確定なら元を削除する（ローカル＝完全削除 / クラウド＝delete ジョブ）。
 /// OLE ドラッグを行ったなら `true`、何もできなければ `false`（呼び出し側は手動内部 D&D へ
 /// フォールバック）。
+///
+/// **始まらなかったドラッグは直前のマークの控え（#1394）を残さない**（#2448）。控えは
+/// モーダルのドロップでマークが変わる前に取る必要があるので先に取り、`false` なら取り消す。
+/// 右ドラッグはそこで何もせず終わり、左ドラッグは続く手動内部 D&D の [`begin_drag`] が
+/// 控え直す。
 pub(super) fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
     // 新しいドラッグの開始。前のドラッグが残した凍結ソース（#902）を捨て、ピン留めの
     // 並べ替え（#1899）を武装する。
-    begin_drag_source(hwnd, !right);
+    let mark_capture = begin_drag_source(hwnd, !right);
     let started = run_external_drag(hwnd, right);
     if started {
         // OLE ドラッグ（`SHDoDragDrop`）はモーダルなので、ここへ戻った時点でドロップまで
@@ -162,7 +171,20 @@ pub(super) fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
         // フォールバックしてドラッグが続くため（そちらは `finish_drag`/`cancel_drag` が畳む）。
         disarm_pinned_drag(hwnd);
     }
+    if let Some(undo) = mark_capture {
+        with_window_state(hwnd, |_parent, state| {
+            settle_mark_capture(state, started, undo);
+        });
+    }
     started
+}
+
+/// [`begin_drag_source`] が取ったマークの控え（#1394）の後始末。ドラッグが始まったなら残し、
+/// 始まらなかったなら取り消して前の世代へ戻す（#2448）。
+fn settle_mark_capture(state: &mut WindowState, started: bool, undo: CaptureUndo) {
+    if !started {
+        undo.revert(state);
+    }
 }
 
 /// [`try_begin_external_drag`] の本体（武装の管理を除いた部分）。
@@ -232,7 +254,9 @@ fn run_external_drag(hwnd: HWND, right: bool) -> bool {
 
 /// 右ボタンドラッグの保留中（`WM_RBUTTONDOWN` で立てた状態）に呼ばれ、閾値を超えていれば右ドラッグを
 /// 開始する（#590）。`SHDoDragDrop` は右ボタン解放で確定し、ドロップ先がコピー/移動/ショートカットの
-/// メニューを出す。非ローカルソースは右ドラッグ非対応のため何もしない（ドラッグ操作として無視）。
+/// メニューを出す。非ローカルソースも遅延レンダリングの独自 `IDataObject`（#597）で右ドラッグする。
+/// 始められなかった（運べる項目が無い・データオブジェクトを作れない）ら何もせず、マークの控え
+/// （#1394）も残さない（#2448）。
 pub(super) fn maybe_begin_right_drag(hwnd: HWND) {
     let Some((start, grabbed)) = (unsafe { state_mut(hwnd) }).and_then(|s| s.dnd.rdrag) else {
         return;
@@ -272,8 +296,9 @@ fn exceeds_drag_threshold(start: POINT, cur: POINT) -> bool {
 pub(super) fn begin_drag(hwnd: HWND, grabbed: usize) {
     // 新しいドラッグの開始。前のドラッグが残した凍結ソース（#902）を必ず捨て、ピン留めの
     // 並べ替え（#1899）を武装する（`try_begin_external_drag` が false を返してここへ落ちた
-    // 場合は二重に呼ばれるが冪等）。
-    begin_drag_source(hwnd, true);
+    // 場合は二重に呼ばれるが冪等）。手動内部 D&D は必ず始まるので、マークの控え（#1394）は
+    // 取り消さない。
+    let _ = begin_drag_source(hwnd, true);
     {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
@@ -1043,6 +1068,67 @@ unsafe fn build_badge_cursor(with_plus: bool) -> Option<HCURSOR> {
 mod tests {
     use super::*;
     use crate::application::item_model::ItemRoles;
+    use crate::presentation::windows::window_state::DirectoryListingController;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        attach_mock_list_view, create_test_state, mk_item,
+    };
+
+    /// 一覧に `a.txt` / `b.txt` を並べ、`a.txt` の世代を控えたうえで `b.txt` をマークした状態。
+    fn state_with_previous_generation() -> WindowState {
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        let items = ["a.txt", "b.txt"].iter().map(|n| mk_item(n)).collect();
+        DirectoryListingController::apply_items_to_pane(&mut state, 0, items, None, true)
+            .expect("apply_items_to_pane should succeed");
+        mark_only(&state, "a.txt");
+        let _ = MarkMemoryController::capture(&mut state);
+        mark_only(&state, "b.txt");
+        state
+    }
+
+    fn mark_only(state: &WindowState, name: &str) {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("一覧がある")
+            .set_checks_by_path(&[mk_item(name).path].into_iter().collect());
+    }
+
+    fn saved_paths(state: &WindowState) -> Vec<std::path::PathBuf> {
+        state
+            .ui
+            .mark_memory
+            .as_ref()
+            .expect("控えがある")
+            .paths
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// 始まらなかったドラッグ（#2448: 右ドラッグを始められなかった）は、ドラッグ開始で取った
+    /// 控えを取り消し、前の世代を残す。
+    #[test]
+    fn drag_that_did_not_start_keeps_the_previous_mark_generation() {
+        let mut state = state_with_previous_generation();
+        let undo = MarkMemoryController::capture(&mut state);
+
+        settle_mark_capture(&mut state, false, undo);
+
+        assert_eq!(saved_paths(&state), vec![mk_item("a.txt").path]);
+    }
+
+    /// 始まったドラッグはマークを対象に取った操作なので、取った控えを残す（#1394）。
+    #[test]
+    fn drag_that_started_keeps_the_new_mark_generation() {
+        let mut state = state_with_previous_generation();
+        let undo = MarkMemoryController::capture(&mut state);
+
+        settle_mark_capture(&mut state, true, undo);
+
+        assert_eq!(saved_paths(&state), vec![mk_item("b.txt").path]);
+    }
 
     /// 一覧のファイル行（`is_dir=false`）。
     fn file_row() -> ItemRoles {

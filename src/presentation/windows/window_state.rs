@@ -108,7 +108,7 @@ pub use layout_controller::LayoutController;
 pub use list_export_controller::{ListExportController, PendingExportList};
 pub use locale_controller::LocaleController;
 pub use mark_copy_controller::{MarkCopyController, MarkCopyDirection};
-pub use mark_memory::{MarkMemoryController, SavedMarks};
+pub use mark_memory::{CaptureUndo, MarkMemoryController, SavedMarks};
 pub use migemo_state::{MigemoState, MigemoStatus};
 pub use navigation_controller::NavigationController;
 pub use omnibar_controller::OmnibarController;
