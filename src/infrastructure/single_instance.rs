@@ -436,9 +436,38 @@ pub fn first_window_starts_hidden(
 pub fn command_from_args() -> (IpcCommand, LaunchSwitches) {
     let (switches, args) = split_switches(std::env::args_os().skip(1));
     (
-        classify_paths_with(normalize_args(args), |p| p.is_dir(), switches),
+        classify_paths_with(
+            normalize_args(args),
+            |p| {
+                arg_is_dir(
+                    p,
+                    crate::infrastructure::network_path::is_network_path(p),
+                    crate::infrastructure::network_reachability::check_path,
+                    Path::is_dir,
+                )
+            },
+            switches,
+        ),
         switches,
     )
+}
+
+/// argv のパスをフォルダーとして扱うか（#1376）。
+///
+/// 到達不能なネットワークパスには `is_dir()` を呼ばない（約 21 秒ブロックする）。**フォルダー
+/// 扱い**にして、後段の非同期列挙が即座に `NetworkUnreachable` で失敗してトーストを出す。
+/// 到達可・不明は従来どおり実体に問う。ローカルパスでは到達性を見ない。
+fn arg_is_dir(
+    path: &Path,
+    is_network: bool,
+    check: impl FnOnce(&Path) -> crate::infrastructure::network_reachability::Reachability,
+    is_dir: impl FnOnce(&Path) -> bool,
+) -> bool {
+    use crate::infrastructure::network_reachability::Reachability;
+    if is_network && check(path) == Reachability::Unreachable {
+        return true;
+    }
+    is_dir(path)
 }
 
 /// argv（実行ファイル名を除く）を、[`IpcCommand`] へ載せられるパス列へ正規化する。
@@ -474,6 +503,29 @@ mod tests {
     /// 挙動をそのまま検証するテストはこれを渡す。
     fn no_archives(_: &VirtualPath) -> bool {
         false
+    }
+
+    /// 到達不能なネットワーク引数は `is_dir` に触らずフォルダー扱い。
+    #[test]
+    fn unreachable_network_arg_is_treated_as_folder() {
+        use crate::infrastructure::network_reachability::Reachability as R;
+        let p = Path::new(r"\\srv\share\f.txt");
+        assert!(arg_is_dir(
+            p,
+            true,
+            |_| R::Unreachable,
+            |_| panic!("到達不能なのに is_dir を呼んだ")
+        ));
+        assert!(!arg_is_dir(p, true, |_| R::Reachable, |_| false));
+        assert!(arg_is_dir(p, true, |_| R::Unknown, |_| true));
+        assert!(!arg_is_dir(p, true, |_| R::Unknown, |_| false));
+        // ローカルでは到達性を見ない。
+        assert!(arg_is_dir(
+            Path::new(r"C:\x"),
+            false,
+            |_| panic!("check を呼んだ"),
+            |_| true
+        ));
     }
 
     #[test]

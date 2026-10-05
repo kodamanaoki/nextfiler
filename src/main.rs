@@ -91,6 +91,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // かどうかを判定する。既存インスタンスがあれば、そこへコマンドを送って自身は起動せず終了する。
     use nextfiler::infrastructure::single_instance;
     let ipc_pipe_name = single_instance::pipe_name();
+    // argv の分類は到達性プローブを使うので、config を読んだこの時点で予算を張る（#1376）。
+    infrastructure::network_reachability::set_timeout_ms(config.network_reachability_timeout_ms());
     let (startup_command, launch_switches) = single_instance::command_from_args();
     // 第 1 インスタンスならサーバーを保持する。単独起動へフォールバックするのは Undetermined
     // （既存インスタンスの有無が不明）のときだけ。Secondary（既存インスタンス確認済み）は

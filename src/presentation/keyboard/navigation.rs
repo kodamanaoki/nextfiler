@@ -499,6 +499,23 @@ impl KeyboardHandler {
             return SmbStep::Connected;
         }
 
+        // 到達性の先読み（#1376）。ここは UI スレッドで、`WNetAddConnection2W` は到達不能な
+        // サーバーに対し約 21 秒ブロックする。先読みは最大でも予算（既定 2.5 秒）で返るので、
+        // 待ちは短くなる。到達不能なら接続ダイアログも出さずに通知だけして終える。
+        let unc = PathBuf::from(format!(r"\\{server}\{share}"));
+        if let Some(step) = smb_precheck(false, || {
+            crate::infrastructure::network_reachability::check_path(&unc)
+        }) {
+            crate::presentation::error_notification::ErrorPresenter::post_notify(
+                window,
+                &crate::fl!("smb-connect-dialog-title"),
+                &crate::domain::error::AppError::NetworkUnreachable {
+                    server: server.to_string(),
+                },
+            );
+            return step;
+        }
+
         // 認証情報なしで自動接続を試みる
         log::info!(
             "SMB auto-connect attempt (no credentials): \\\\{}\\{}",
@@ -1414,6 +1431,19 @@ enum SmbStep {
     NeedsDialog,
 }
 
+/// 未接続の共有へ `connect` する前の到達性の関門（#1376）。接続済みならプローブしない。
+/// `Some(Failed)` なら接続を試みずに終える。`None` は従来の接続へ進む（到達可・不明）。
+fn smb_precheck(
+    connected: bool,
+    reach: impl FnOnce() -> crate::infrastructure::network_reachability::Reachability,
+) -> Option<SmbStep> {
+    use crate::infrastructure::network_reachability::Reachability;
+    if connected {
+        return None;
+    }
+    (reach() == Reachability::Unreachable).then_some(SmbStep::Failed)
+}
+
 /// [`KeyboardHandler::try_resolve_id_cloud_display`] の結果。表示形式パス
 /// （"Google Drive/..." 等）を ID クラウド VirtualPath へ解決する試行の 3 状態。
 enum IdCloudResolve {
@@ -1493,8 +1523,21 @@ fn resolve_cloud_display_path(
 
 #[cfg(test)]
 mod tests {
+    /// 接続済みならプローブしない／未接続で到達不能なら Failed／それ以外は従来の接続へ。
+    #[test]
+    fn smb_precheck_gates_on_reachability() {
+        use crate::infrastructure::network_reachability::Reachability as R;
+        assert!(smb_precheck(true, || panic!("接続済みでプローブした")).is_none());
+        assert!(matches!(
+            smb_precheck(false, || R::Unreachable),
+            Some(SmbStep::Failed)
+        ));
+        assert!(smb_precheck(false, || R::Reachable).is_none());
+        assert!(smb_precheck(false, || R::Unknown).is_none());
+    }
+
     use super::KeyboardHandler;
-    use super::{TabCycle, TabStop};
+    use super::{SmbStep, TabCycle, TabStop, smb_precheck};
     use crate::domain::virtual_path::VirtualPath;
 
     /// `Tab` / `Shift+Tab` の全遷移（#827 / #1532）。
