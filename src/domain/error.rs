@@ -694,6 +694,11 @@ pub enum AppError {
 
     #[error("SMB timeout: {server}")]
     SmbTimeout { server: String },
+
+    /// 列挙の前の到達性プローブで、サーバーから応答が無いと分かった（#1376）。
+    /// OS の長いタイムアウトを待たずに失敗させるためのもので、再試行で直りうる。
+    #[error("Network unreachable: {server}")]
+    NetworkUnreachable { server: String },
 }
 
 /// エラーの深刻度（回復可能性）。UI 側の通知経路（トースト vs モーダルダイアログ）を
@@ -957,6 +962,7 @@ impl AppError {
             AppError::SmbConnectionError { .. } => "error-smb-connection",
             AppError::SmbAuthError { .. } => "error-smb-auth",
             AppError::SmbTimeout { .. } => "error-smb-timeout",
+            AppError::NetworkUnreachable { .. } => "error-network-unreachable",
         }
     }
 
@@ -1088,6 +1094,7 @@ impl AppError {
             AppError::SmbConnectionError { message, .. } => vec![("message", message.clone())],
             AppError::SmbAuthError { server } => vec![("server", server.clone().into())],
             AppError::SmbTimeout { server } => vec![("server", server.clone().into())],
+            AppError::NetworkUnreachable { server } => vec![("server", server.clone().into())],
         }
     }
 
@@ -1125,6 +1132,8 @@ impl AppError {
             // （#1593）。モーダルにすると、接続を消した直後に実行中ジョブの数だけダイアログが
             // 積み上がる。
             | AppError::FileSystemRetired(_)
+            // 応答の無いサーバーは利用者が電源やケーブルを直せば再試行で通る。モーダルで止めない。
+            | AppError::NetworkUnreachable { .. }
             | AppError::SplitPartsAmbiguous(_) => ErrorSeverity::Recoverable,
             _ => ErrorSeverity::Blocking,
         }
@@ -1596,6 +1605,17 @@ mod tests {
         ] {
             assert_eq!(err.severity(), ErrorSeverity::Blocking, "for {err:?}");
         }
+    }
+
+    #[test]
+    fn severity_network_unreachable_is_recoverable() {
+        let err = AppError::NetworkUnreachable { server: "s".into() };
+        assert_eq!(err.severity(), ErrorSeverity::Recoverable);
+        assert_eq!(err.message_key(), "error-network-unreachable");
+        assert_eq!(
+            err.message_args(),
+            vec![("server", ErrorDetail::Raw("s".to_string()))]
+        );
     }
 
     #[test]

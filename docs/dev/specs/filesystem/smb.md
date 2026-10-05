@@ -227,6 +227,59 @@ Win32 `WNetAddConnection2W` の戻り値は `map_wnet_error()` で `AppError` �
 | Windows 専用 | `WNetAddConnection2W` は Win32 API。Linux・macOS では動作しない |
 | 自動再接続は1回のみ | `ERROR_NETNAME_DELETED` に対して1回だけ再接続を試みる。それ以降はエラー |
 | 同一マシン限定のパスワード復号 | DPAPI の制約。マシン移行時は再入力が必要 |
+| 到達性は TCP 445 だけで見る | 445 を通さない経路で開ける共有——139（NetBIOS）だけの SMB、SMB over QUIC（UDP 443）、`@` も `DavWWWRoot` も付かない綴りで WebClient が拾う WebDAV——は、445 が予算内に応答しないと到達不能と判定して開けない。`[network] reachability_timeout_ms = 0` で事前チェックを切る（§8） |
 | `display_name` 未使用 | `ConnectionProfile.display_name` は将来の UI 拡張用。現在は常に未設定 |
 | 永続化失敗は静音 | `SmbConnectionService::add()` で JSON 保存が失敗してもエラーを表示せず、接続は維持する |
 | 破損 JSON は空リスト扱い | `connections\smb.json` が壊れた場合、全接続設定が失われたように見える（自動修復なし） |
+
+---
+
+## 8. 到達性の事前チェック（#1376）
+
+到達不能な IP の UNC へ `GetFileAttributesW` / `FindFirstFileW` / `WNetAddConnection2W` を掛けると、
+初回は約 21 秒ブロックする（直後の再問い合わせは SMB リダイレクターの否定キャッシュで即座に返る）。
+名前解決できないホストは約 1.3 秒で失敗するので対象ではない。そこで共有へ触る前に、サーバーの
+TCP 445 へ予算内（既定 2500ms、[設定](../operations/configuration.md) の `[network]`）で接続を試みる。
+
+実装: [`src/infrastructure/network_reachability.rs`](../../../../src/infrastructure/network_reachability.rs)
+
+### 8.1 判定
+
+| 結果 | 条件 | 扱い |
+| --- | --- | --- |
+| `Reachable` | いずれかのアドレスへ接続成功、または拒否（`ConnectionRefused`） | 従来どおり進む（SMB の可否は OS が決める） |
+| `Unreachable` | 解決した**全**アドレスへの接続が予算いっぱい応答しない（タイムアウト）・ホスト/ネットワーク未到達 | `AppError::NetworkUnreachable`（Recoverable＝トースト）で即失敗 |
+| `Unknown` | 対象外・名前解決の失敗・名前解決だけで予算を使い切った・その他のエラー・無効（予算 0） | 従来どおり進む |
+
+- **「分からない」を「到達不能」に潰さない**（`PathPresence` の 3 値と同じ方針）。止めるのは応答が無いと
+  確かめられたときだけ。
+- **予算切れの意味は段で違う。** 名前解決の予算切れは `Unknown`（接続を 1 本も試していない）、接続の
+  予算切れは `Unreachable`（応答が無かった）。
+- **アドレスは並列に試す。** 名前が IPv6 と IPv4 の両方へ解決され IPv6 の 445 だけが捨てられる環境でも、
+  IPv4 で通れば到達可になる（1 本ずつ順に試すと、先頭で予算を使い切って残りを試さないまま到達不能と言う）。
+  並列に試すのは先頭 8 件までで、それを超えて**試していないアドレスが残ったときは、試した分が全部無応答でも
+  `Unknown`**（残りで通るかもしれないので到達不能と言い切らない）。
+- 対象ホストは UNC（`\\server\…` / `\\?\UNC\server\…`）と、マップドライブ（`GetDriveTypeW` が
+  `DRIVE_REMOTE` のときだけ `WNetGetUniversalNameW`、駄目なら `WNetGetConnectionW` で UNC へ解く）。
+  `tsclient`（RDP のドライブ転送）・`wsl$` / `wsl.localhost`（9P）・`@` を含むホスト（WebDAV
+  リダイレクター）・共有名が `DavWWWRoot` のもの（WebClient が 80 番で拾う WebDAV）は SMB ではないので対象外。
+- 結果はホスト単位でプロセス全域にキャッシュする（到達可 30 秒・不能 10 秒・不明 10 秒）。
+- Windows は拒否を受けても SYN を再送し、拒否が返るまで約 2.05 秒かかる。既定の予算はこれを上回るよう
+  2500ms にしてある。
+
+### 8.2 掛ける場所
+
+| 経路 | スレッド | 扱い |
+| --- | --- | --- |
+| 一覧の列挙（`Navigator::list_for_request`。移動・戻る/進む・更新・新規タブ・背景タブの活性化などすべて） | ワーカー | 正規化（`canonical_physical`）の前に判定し、到達不能なら列挙へ進まない |
+| 列挙失敗の後処理（`report_listing_failure_with`） | UI | `NetworkUnreachable` で表示中パスがネットワーク越しなら、表示中パスの自己消失判定（`GetFileAttributesW`）を呼ばない。速く失敗させた結果、否定キャッシュが冷えたままここへ来ると UI が約 21 秒止まるため。表示中がローカルなら判定は速いので従来どおり呼ぶ |
+| 起動時の初回列挙（`apply_initial_listing`） | UI（WM_CREATE） | ネットワークパスは同期列挙を見送り「読み込み中」にして、HWND 確定後の開き直し（非同期・上の判定つき）に任せる |
+| 起動時の存在確認（`startup_tabs` のプローブ） | メイン | ネットワークパスは確かめず「在る」とする。欠落は非同期列挙の失敗処理に任せる |
+| argv の分類（`command_from_args`） | メイン（窓の前） | 到達不能なら `is_dir()` を呼ばずフォルダー扱い |
+| タブのアイコン（`icon_helper::get_tab_icon`。タブを足すたび） | UI | ネットワーク越しのパスは実体へ `SHGetFileInfoW` を掛けず、ドライブルートは標準のネットワークドライブアイコン、それ以外は属性だけの汎用フォルダーアイコンにする。実パスの問い合わせはシェルが `WNetGetResourceInformationW` 経由で各ネットワークプロバイダー（WebDAV の WinHTTP を含む）へ回し、到達不能なら約 21 秒返らない（復元タブ・argv のタブで窓ごと止まっていたのはここ。停止中のスタックで実測）。到達性の判定は掛けない（判定の予算ぶんでもタブ 1 枚ごとに UI が待つため） |
+| アドレスバー / 移動先ダイアログの UNC 自動接続（`ensure_smb_connected`） | UI | 未接続なら `WNetAddConnection2W` の前に判定し、到達不能なら通知して終える（UI は最大で予算ぶん待つ）。**判定できない（名前解決が遅い）ホストと 445 を拒否するホスト（拒否が返るまで約 2 秒）では、その待ちが接続の前に上乗せされる**——判定のキャッシュで入り直すたびには繰り返さない |
+
+ツリーの展開（`TreeExpansionJob`）は対象外（ワーカーで動き UI を止めない）。
+
+列挙の失敗の見せ方は従来どおり: 表示中の場所（新規タブ・更新）ならエラーのプレースホルダー、
+別の場所への移動なら元の一覧を残して通知だけ出す（#897）。

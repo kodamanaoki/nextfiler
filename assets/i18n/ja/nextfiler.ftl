@@ -1195,6 +1195,7 @@ error-smb-auth = 認証に失敗しました: {$server}
 error-smb-auth-title = SMB認証エラー
 error-smb-timeout = 接続がタイムアウトしました: {$server}
 error-smb-timeout-title = SMBタイムアウト
+error-network-unreachable = サーバー { $server } に接続できません（応答がありません）。ネットワーク接続とサーバーの電源を確認してください。
 
 # AppError の payload（`{$message}` など）へ差し込む詳細文（#1652）。
 #

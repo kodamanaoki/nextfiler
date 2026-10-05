@@ -196,11 +196,13 @@ impl WindowState {
         };
 
         let build_pane = |side: PaneSide| {
-            let start = startup_tabs(
-                config,
-                side,
-                &crate::presentation::utils::path_probably_exists,
-            );
+            let start = startup_tabs(config, side, &|p| {
+                startup_path_probe(
+                    p,
+                    crate::infrastructure::network_path::is_network_path(p),
+                    crate::presentation::utils::path_probably_exists,
+                )
+            });
             let pane = make_pane(&start);
             // 固定フォルダーは利用者の自由入力なので、書庫を「その場所」として解釈し直す
             // （#1212 のアドレスバーと同じ規則）。**実体として書庫か**を答えられるのは
@@ -319,6 +321,11 @@ impl WindowState {
         migemo.apply_config(
             migemo_config.is_enabled(),
             migemo_config.dict_path.as_ref().map(std::path::Path::new),
+        );
+
+        // ネットワーク到達性プローブの予算（#1376）。列挙の前に読まれるので起動時に張る。
+        crate::infrastructure::network_reachability::set_timeout_ms(
+            config.network_reachability_timeout_ms(),
         );
 
         // アイコン取得のチューニング（#1374）。UI スレッド側（`ui.icons`）と背景の解決器
@@ -455,5 +462,34 @@ impl WindowState {
         };
 
         WindowState { ui, services }
+    }
+}
+
+/// `startup_tabs` へ渡す存在確認（#1376）。ネットワークパスは確かめずに「在る」を返す。
+///
+/// 存在確認は `guarded_start_path` が欠けた固定フォルダーを `C:\` へ倒すためのもので、
+/// 到達不能なサーバーへ触ると窓を作る前のメインスレッドが約 21 秒止まる。ネットワーク上の
+/// 欠落は、HWND 確定後の非同期列挙の失敗処理（通知・祖先フォールバック）に任せる。
+fn startup_path_probe(
+    path: &std::path::Path,
+    is_network: bool,
+    exists: impl FnOnce(&std::path::Path) -> bool,
+) -> bool {
+    is_network || exists(path)
+}
+
+#[cfg(test)]
+mod startup_probe_tests {
+    use super::startup_path_probe;
+    use std::path::Path;
+
+    /// ネットワークパスでは `exists` に触らず true、ローカルでは結果をそのまま返す。
+    #[test]
+    fn startup_probe_keeps_network_path() {
+        assert!(startup_path_probe(Path::new(r"\\srv\share"), true, |_| {
+            panic!("ネットワークパスで存在確認を呼んだ")
+        }));
+        assert!(startup_path_probe(Path::new(r"C:\x"), false, |_| true));
+        assert!(!startup_path_probe(Path::new(r"C:\x"), false, |_| false));
     }
 }

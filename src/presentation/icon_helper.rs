@@ -5,7 +5,7 @@ use windows::Win32::UI::Shell::{
     Common::ITEMIDLIST, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SMALLICON,
     SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGSI_SMALLICON, SHGetFileInfoW,
     SHGetStockIconInfo, SHParseDisplayName, SHSTOCKICONID, SHSTOCKICONINFO, SIID_DESKTOPPC,
-    SIID_FIND, SIID_FOLDER, SIID_MYNETWORK,
+    SIID_DRIVENET, SIID_FIND, SIID_FOLDER, SIID_MYNETWORK,
 };
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::core::PCWSTR;
@@ -34,6 +34,37 @@ pub fn get_system_image_list(small: bool) -> HIMAGELIST {
     }
 }
 
+/// 物理パスのタブアイコンをどこから取るか（#1376）。
+#[derive(Debug, PartialEq, Eq)]
+enum TabIconSource {
+    /// 実パスへ `SHGetFileInfoW` で問い合わせる（ローカル）。
+    RealPath,
+    /// ネットワーク越しのドライブルート（`L:\` 等）。標準のネットワークドライブアイコン。
+    NetworkDriveRoot,
+    /// ネットワーク越しのそれ以外。属性だけから決まる汎用フォルダーアイコン。
+    GenericFolder,
+}
+
+/// ネットワーク越しの物理パスでは実体に問い合わせない（#1376）。
+///
+/// タブを足すたびに UI スレッドから呼ばれる。実パスの `SHGetFileInfoW` はシェルが
+/// `WNetGetResourceInformationW` を経て各ネットワークプロバイダー（WebDAV の WinHTTP を含む）へ
+/// 問い合わせるので、到達不能なサーバーでは約 21 秒返らない（停止中のスタックで実測）。
+/// 起動時の復元タブ・argv のタブはまさにここで窓ごと止まっていた。ネットワーク越しの判定
+/// （`is_network_path`）は文字列とドライブ種別だけで実体に触らない。
+fn tab_icon_source(path: &str, is_network: bool) -> TabIconSource {
+    if !is_network {
+        return TabIconSource::RealPath;
+    }
+    let b = path.as_bytes();
+    let drive_root = matches!(b, [l, b':'] | [l, b':', b'\\' | b'/'] if l.is_ascii_alphabetic());
+    if drive_root {
+        TabIconSource::NetworkDriveRoot
+    } else {
+        TabIconSource::GenericFolder
+    }
+}
+
 /// タブ表示用アイコンを取得する。
 ///
 /// 戻り値は呼び出し元が所有する `HICON`。
@@ -58,18 +89,29 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                     };
                 }
                 let path_hstring = windows::core::HSTRING::from(path_str.as_ref());
-                // 実パスから本来のアイコンを取得する。
-                // ドライブルート (C:\) はドライブアイコン、通常フォルダーはフォルダーアイコンになる。
-                let mut shfi: SHFILEINFOW = std::mem::zeroed();
-                let result = SHGetFileInfoW(
-                    PCWSTR(path_hstring.as_ptr()),
-                    FILE_FLAGS_AND_ATTRIBUTES(0),
-                    Some(&mut shfi),
-                    std::mem::size_of::<SHFILEINFOW>() as u32,
-                    SHGFI_ICON | SHGFI_SMALLICON,
-                );
-                if result != 0 && !shfi.hIcon.is_invalid() {
-                    return shfi.hIcon;
+                match tab_icon_source(
+                    &path_str,
+                    crate::infrastructure::network_path::is_network_path(p),
+                ) {
+                    // ネットワーク越しのドライブルートは標準のネットワークドライブアイコン。
+                    TabIconSource::NetworkDriveRoot => return load_stock_icon_copy(SIID_DRIVENET),
+                    // それ以外のネットワーク越しは実体に問わず、下の汎用フォルダーへ落とす。
+                    TabIconSource::GenericFolder => {}
+                    TabIconSource::RealPath => {
+                        // 実パスから本来のアイコンを取得する。
+                        // ドライブルート (C:\) はドライブアイコン、通常フォルダーはフォルダーアイコンになる。
+                        let mut shfi: SHFILEINFOW = std::mem::zeroed();
+                        let result = SHGetFileInfoW(
+                            PCWSTR(path_hstring.as_ptr()),
+                            FILE_FLAGS_AND_ATTRIBUTES(0),
+                            Some(&mut shfi),
+                            std::mem::size_of::<SHFILEINFOW>() as u32,
+                            SHGFI_ICON | SHGFI_SMALLICON,
+                        );
+                        if result != 0 && !shfi.hIcon.is_invalid() {
+                            return shfi.hIcon;
+                        }
+                    }
                 }
                 // 実パスにアクセスできない場合は汎用フォルダーアイコンにフォールバック
                 let mut shfi: SHFILEINFOW = std::mem::zeroed();
@@ -350,6 +392,32 @@ pub unsafe fn apply_app_icon(hwnd: windows::Win32::Foundation::HWND, dpi: u32) {
                 )
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tab_icon_source_tests {
+    use super::{TabIconSource, tab_icon_source};
+
+    /// ネットワーク越しのタブでは実体へ問い合わせない（#1376。到達不能なら約 21 秒止まる）。
+    #[test]
+    fn network_tab_icon_never_queries_the_real_path() {
+        assert_eq!(
+            tab_icon_source(r"\\10.255.255.1\share", true),
+            TabIconSource::GenericFolder
+        );
+        assert_eq!(
+            tab_icon_source(r"L:\work", true),
+            TabIconSource::GenericFolder
+        );
+        assert_eq!(
+            tab_icon_source(r"L:\", true),
+            TabIconSource::NetworkDriveRoot
+        );
+        assert_eq!(tab_icon_source("L:", true), TabIconSource::NetworkDriveRoot);
+        // ローカルは従来どおり実パスから。
+        assert_eq!(tab_icon_source(r"C:\", false), TabIconSource::RealPath);
+        assert_eq!(tab_icon_source(r"C:\home", false), TabIconSource::RealPath);
     }
 }
 

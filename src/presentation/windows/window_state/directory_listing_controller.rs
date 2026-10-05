@@ -74,6 +74,19 @@ enum TabLookup {
     Gone,
 }
 
+/// 列挙失敗の後処理で、表示中パスの自己消失判定（`handle_self_deletion`）を飛ばすか（#1376）。
+///
+/// 到達不能（`Unresolved` の包みは剥がして見る）で、かつ表示中パスがネットワーク越しのとき。
+/// 判定の `GetFileAttributesW` が UI スレッドで到達不能共有へ掛かり、SMB の否定キャッシュが
+/// 冷えていると約 21 秒止まる。
+///
+/// 判定が見るのは**表示中**のパスで、エラーは**移動先**のもの。表示中がローカルなら判定は
+/// 速いので飛ばさない——消えたローカルフォルダーから到達不能な共有へ移ろうとしたとき、
+/// 祖先へのフォールバックがその回だけ省かれないように。
+fn skips_self_deletion_probe(e: &AppError, displayed_is_network: bool) -> bool {
+    displayed_is_network && matches!(e.root_cause(), AppError::NetworkUnreachable { .. })
+}
+
 /// 列挙の失敗を**知らせるか**（#1961）。
 ///
 /// 一覧のプレースホルダー（#897）はどちらでも立てる——「読み込み中」のまま固まらせない役目は
@@ -764,6 +777,13 @@ impl DirectoryListingController {
     ///     crate::presentation::windows::window_state::Tab::initial_listing_failed
     /// [`NavigationController::retry_failed_initial_listings`]:
     ///     crate::presentation::windows::window_state::NavigationController::retry_failed_initial_listings
+    ///
+    /// **ネットワークパスは同期列挙を見送る**（#1376）。到達不能なサーバーへの列挙は OS が
+    /// 約 21 秒ブロックし、ここは WM_CREATE の中（UI スレッド）なので、その間ウィンドウが出ない。
+    /// 見送りは失敗と同じ印（`initial_listing_failed`）と「読み込み中」で表す——開き直しが
+    /// 非同期レーンで到達性を確かめて列挙する（失敗ならトースト）ので、必要なのは「あとで
+    /// 通常経路で開き直す」という同じ結末だから。この印の読み手は開き直しだけで、
+    /// 「失敗」と「見送り」を区別して困る箇所は無い。
     pub fn apply_initial_listing(state: &mut WindowState, pane_index: usize) {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
@@ -779,12 +799,25 @@ impl DirectoryListingController {
         // ここに掛ける。掛けないと、復元先に `Thumbs.db` があれば起動直後だけ見えて最初の
         // 再列挙で消える。規則を sink に載せる（`list_current_visible`）のは、再帰する列挙
         // （検索・平坦化）の降下も同じ規則で絞るため（#2338）。
-        let visibility = Self::resolve_visibility(state, tab.navigator.get_current_path());
-        let listed = tab.navigator.list_current_visible(visibility);
+        let listed = if Self::defers_initial_listing(tab.navigator.get_current_path()) {
+            None
+        } else {
+            let visibility = Self::resolve_visibility(state, tab.navigator.get_current_path());
+            Some(tab.navigator.list_current_visible(visibility))
+        };
 
         let items = match listed {
-            Ok(items) => items,
-            Err(e) => {
+            Some(Ok(items)) => items,
+            None => {
+                log::info!(
+                    "ネットワークパスなので起動時の同期列挙を見送る（HWND 確定後に開き直す）"
+                );
+                state.ui.pane_manager.panes[pane_index]
+                    .active_tab_mut()
+                    .initial_listing_failed = true;
+                Vec::new()
+            }
+            Some(Err(e)) => {
                 log::warn!("起動時の初回列挙に失敗（HWND 確定後に開き直す）: {e}");
                 state.ui.pane_manager.panes[pane_index]
                     .active_tab_mut()
@@ -827,6 +860,17 @@ impl DirectoryListingController {
             {
                 lv.set_placeholder(ViewPlaceholder::Loading);
             }
+        }
+    }
+
+    /// 起動時の同期列挙を見送るか（#1376）。疑似ルートでない物理パスのネットワーク越しのみ。
+    fn defers_initial_listing(path: &VirtualPath) -> bool {
+        match path {
+            VirtualPath::Physical(p) => {
+                !crate::domain::virtual_path::is_pseudo_root_path(p)
+                    && crate::infrastructure::network_path::is_network_path(p)
+            }
+            _ => false,
         }
     }
 
@@ -1629,7 +1673,24 @@ impl DirectoryListingController {
         // 出さず最寄りの祖先へフォールバックする (#552)。BackSpace で削除済み親へ移動
         // しようとしたケース等。それ以外（権限・ネットワーク等で表示元は健在）は従来
         // どおりエラー表示する。
-        if DirWatcherController::handle_self_deletion(state, window, pane_idx) {
+        // ただし到達不能の失敗では呼ばない（#1376）。これは UI スレッドで表示中パスに
+        // `GetFileAttributesW` を掛けるので、プローブで速く失敗させても SMB の否定キャッシュは
+        // 冷えたままで、ここで初回約 21 秒 UI が止まる。到達不能は「消えた」の根拠にもならない。
+        let displayed_is_network = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_idx)
+            .and_then(|p| {
+                p.active_tab()
+                    .navigator
+                    .get_current_path()
+                    .as_physical_path()
+            })
+            .is_some_and(|p| crate::infrastructure::network_path::is_network_path(p));
+        if !skips_self_deletion_probe(&e, displayed_is_network)
+            && DirWatcherController::handle_self_deletion(state, window, pane_idx)
+        {
             return;
         }
         // #897: 「読み込み中」のまま固まらないよう、失敗の事実と要因をビューへ渡す。
@@ -2599,6 +2660,40 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use windows::Win32::Foundation::HWND;
+
+    /// ネットワークパスの Physical だけが起動時の同期列挙を見送られる。
+    #[test]
+    fn startup_defers_network_listing() {
+        let d = |s: &str| {
+            DirectoryListingController::defers_initial_listing(&VirtualPath::Physical(
+                PathBuf::from(s),
+            ))
+        };
+        assert!(d(r"\\srv\share"));
+        assert!(d(r"\\srv\share\sub"));
+        assert!(!d(r"C:\x"));
+        assert!(!d("drives://"));
+        assert!(!d("cloud://"));
+    }
+
+    #[test]
+    fn unreachable_skips_self_deletion_probe() {
+        let unreachable = AppError::NetworkUnreachable { server: "s".into() };
+        assert!(skips_self_deletion_probe(&unreachable, true));
+        assert!(skips_self_deletion_probe(
+            &AppError::Unresolved(Arc::new(AppError::NetworkUnreachable {
+                server: "s".into()
+            })),
+            true
+        ));
+        assert!(!skips_self_deletion_probe(
+            &AppError::Io(std::io::Error::other("x")),
+            true
+        ));
+        // 表示中がローカルなら判定は速いので飛ばさない（消えたローカルからの移動失敗で
+        // 祖先へのフォールバックを落とさない）。
+        assert!(!skips_self_deletion_probe(&unreachable, false));
+    }
 
     /// `..`（ParentDir）のみの一覧を作る（ローカル FS の空フォルダー相当）。
     fn parent_dir_item() -> FileItem {

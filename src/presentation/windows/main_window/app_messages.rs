@@ -1648,6 +1648,12 @@ pub unsafe fn handle(
             jm.set_parallel_transfers(config.parallel_transfers());
         }
 
+        // ネットワーク到達性プローブの予算（#1376）の反映。列挙のたびに読まれるので、以後の
+        // ナビゲーションから効く。
+        crate::infrastructure::network_reachability::set_timeout_ms(
+            config.network_reachability_timeout_ms(),
+        );
+
         // 自動更新のチューニング（#1375）の反映。デバウンス窓は監視スレッド生成時に渡し切り、
         // 除外・閾値も装着時にしか見ないため、**変わったときは張り直す**まで込みで反映になる。
         // 一時停止はセッション状態なのでここでは触らない（設定 OK で勝手に再開しない）。

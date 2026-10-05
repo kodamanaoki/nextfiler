@@ -1200,6 +1200,7 @@ error-smb-auth = Authentication failed: {$server}
 error-smb-auth-title = SMB Authentication Error
 error-smb-timeout = Connection timed out: {$server}
 error-smb-timeout-title = SMB Timeout
+error-network-unreachable = Cannot reach server { $server } (no response). Check the network connection and that the server is running.
 
 # Detail sentences substituted into an AppError payload such as `{$message}` (#1652).
 #
