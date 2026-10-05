@@ -487,22 +487,31 @@ enum PasteDestRefusal {
     Unresolvable,
 }
 
-/// 選択の出所 FS を解決できなかった理由（#2115）。
+/// 選択から出所を組めなかった理由（#2115）。
 ///
-/// [`FileOperationController::selection_transfer_sources`] 系が `Err` で返す。利用者へ伝える
-/// 出し口は [`FileOperationController::notify_source_resolve_failure`] の 1 か所。
+/// 理由は性質の違う 2 群に分かれる。
+///
+/// - **FS を引けない**（[`Self::TreeNode`] / [`Self::CrossListingRows`]）——サインアウト・接続断
+///   など、出所になるはずの FS の解決そのものに失敗した。接続が戻れば通りうる。
+/// - **出所にできない場所**（[`Self::RecycleBinItems`] / [`Self::NotFileSystemRows`], #2408）——
+///   FS は引ける（ペインの `ShellFileSystem` もローカル FS もある）が、行が複製・移動の出所に
+///   してよい実体を指していないので断る。何度やり直しても通らない。
+///
+/// [`FileOperationController::selection_transfer_sources`] 系（と Shell 一覧・横断集約一覧の
+/// 改名・圧縮・展開の対象解決）が `Err` で返す。利用者へ伝える出し口は
+/// [`FileOperationController::notify_source_resolve_failure`] の 1 か所。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum SourceResolveFailure {
-    /// ツリーの選択ノードが無い／ノードの FS を引けない（サインアウト・接続断, #1545）。
+    /// （FS を引けない）ツリーの選択ノードが無い／ノードの FS を引けない（サインアウト・接続断, #1545）。
     TreeNode,
-    /// 横断集約一覧（`pinned://` / `tag://{id}`）の行で FS を解決できない（#1644）。
+    /// （FS を引けない）横断集約一覧（`pinned://` / `tag://{id}`）の行で FS を解決できない（#1644）。
     /// `count` は解決できなかった行数、`first_name` はその先頭の表示名。
     CrossListingRows { count: usize, first_name: String },
-    /// ごみ箱の文脈（ごみ箱そのもの・ごみ箱を基点にした検索）の選択（#2408）。行の
+    /// （出所にできない場所）ごみ箱の文脈（ごみ箱そのもの・ごみ箱を基点にした検索）の選択（#2408）。行の
     /// `C:\$Recycle.Bin\{SID}\$R…` は削除済み項目の内部表現で、ローカル FS で引き直しても
     /// 元の名前では見つからず、複製や移動の出所にしてよい実体でもない。
     RecycleBinItems,
-    /// Shell 一覧（`shell:Desktop` 等）の行のうち、解析名が実ファイルシステムのパスでない行
+    /// （出所にできない場所）Shell 一覧（`shell:Desktop` 等）の行のうち、解析名が実ファイルシステムのパスでない行
     /// （`::{GUID}` のコントロールパネル項目など, #2408）。`count` はその行数、`first_name` は
     /// 先頭の表示名。
     NotFileSystemRows { count: usize, first_name: String },
@@ -543,7 +552,9 @@ impl SourceResolveFailure {
 enum CompressRefusal {
     /// 対象が無い（`..` にカーソルがあるだけ等）。無音で戻る既存の挙動を保つ。
     Empty,
-    /// 対象・FS を解決できない（サインアウト・接続断・横断集約一覧の項目の FS 解決失敗等）。
+    /// 出所を組めない——対象・FS を解決できない（サインアウト・接続断・横断集約一覧の項目の
+    /// FS 解決失敗等）か、出所にできない場所（Shell 一覧のごみ箱の行・非ファイルシステム行,
+    /// #2408）。内訳は [`SourceResolveFailure`]。
     Unresolvable(SourceResolveFailure),
     /// 対象の FS が圧縮に対応していない。
     Unsupported,
@@ -585,7 +596,9 @@ impl CompressRefusal {
 enum ExtractRefusal {
     /// 対象が 1 件でない（`..` にカーソルがあるだけ・複数選択）。無音で戻る既存の挙動を保つ。
     Empty,
-    /// 横断集約一覧の行の FS を解決できない（サインアウト・接続断等）。
+    /// 出所を組めない——横断集約一覧の行の FS を解決できない（サインアウト・接続断等）か、
+    /// 出所にできない場所（Shell 一覧のごみ箱の行・非ファイルシステム行, #2408）。内訳は
+    /// [`SourceResolveFailure`]。
     Unresolvable(SourceResolveFailure),
     /// 書庫を持つ FS が展開（圧縮能力）に対応していない。
     Unsupported,
@@ -616,7 +629,9 @@ impl ExtractRefusal {
 enum RenameRefusal {
     /// 対象が無い（`..` にカーソルがあるだけ等）。無音で戻る既存の挙動を保つ。
     Empty,
-    /// 対象・FS を解決できない（サインアウト・接続断・横断集約一覧の項目の FS 解決失敗等）。
+    /// 出所を組めない——対象・FS を解決できない（サインアウト・接続断・横断集約一覧の項目の
+    /// FS 解決失敗等）か、出所にできない場所（Shell 一覧のごみ箱の行・非ファイルシステム行,
+    /// #2408）。内訳は [`SourceResolveFailure`]。
     Unresolvable(SourceResolveFailure),
     /// `pinned://` の行はピンという登録レコードで、実体を改名する意味が未定義
     /// （ツリーのピン留めノード #1050 と同じく拒否する）。
@@ -7196,8 +7211,10 @@ impl FileOperationController {
     }
 
     /// 登録フォルダーへの転送（一覧ダイアログ・カスケード宛先メニュー, #1359）の対象を確定する。
-    /// 転送しない（対象が無い・移動で同期ルートを含む・登録 0 件・対象の FS を引けない）ときは
-    /// 知らせて `None`。
+    /// 転送しない（対象が無い・移動で同期ルートを含む・登録 0 件・出所を組めない）ときは
+    /// 知らせて `None`。出所を組めないのは、対象の FS を引けない（サインアウト・接続断 #1545、
+    /// 合成一覧の行のサービスを解決できない #1644）か、出所にできない場所（ごみ箱の行・Shell
+    /// 一覧の非ファイルシステム行, #2408）かのどちらか（[`SourceResolveFailure`]）。
     fn registered_transfer_sources(
         state: &mut WindowState,
         window: HWND,
@@ -7235,8 +7252,9 @@ impl FileOperationController {
         }
         // 対象と出所 FS を項目ごとに一組で解決する。宛先は登録フォルダーから選ぶだけなので
         // 配置は常に `Flat`（階層再現・集中複写はこの入口に無い）。
-        // 対象の FS を引けなかった（ツリーならサインアウト・接続断 #1545、合成一覧ならその行の
-        // サービスを解決できない #1644）ときは合流点（#2115）へ倒す。
+        // 出所を組めなかった——対象の FS を引けない（ツリーならサインアウト・接続断 #1545、
+        // 合成一覧ならその行のサービスを解決できない #1644）か、出所にできない場所（ごみ箱の行・
+        // Shell 一覧の非ファイルシステム行, #2408）——ときは合流点（#2115）へ倒す。
         let (sources, tag_keys) = match Self::selection_transfer_sources_scoped_with_tag_keys(
             state,
             TransferPlacement::Flat,
@@ -8817,7 +8835,8 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
-    /// 出所 FS を解決できなかったことを利用者に伝え、フォーカスを一覧へ戻す（#2115）。
+    /// 出所を組めなかったこと（FS を引けない・出所にできない場所, [`SourceResolveFailure`]）を
+    /// 利用者に伝え、フォーカスを一覧へ戻す（#2115）。
     ///
     /// 転送・リンク作成・登録フォルダーへの転送・削除・圧縮・改名の**唯一の出し口**。入口ごとに
     /// 文言を持つと、入口が増えたときに無音の no-op が戻る（削除と圧縮が実際にそうなっていた）。
