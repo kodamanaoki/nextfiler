@@ -75,7 +75,7 @@ pub enum Begin {
 }
 
 /// 完了が届いたときに UI がすること。
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoneAction {
     /// いま映すべきセッションが成功した。holder を見せる。
     Show,
@@ -130,8 +130,12 @@ impl SessionTable {
 
     /// 完了が届いた。
     pub fn on_done(&mut self, id: SessionId, ok: bool) -> DoneAction {
-        // 放棄したものが戻ってきた＝そのサロゲートは動いている。隔離を解く。
-        if self.hung.remove(&id).is_some() {
+        // 放棄したものが戻ってきた＝そのサロゲートは動いている。**その CLSID の隔離をまるごと
+        // 解く**——速く送り続けた間に放棄したセッションは数十本になり、全部が戻るのを待つと、
+        // 動いているハンドラーを長く呼ばないままになる（実機: 再開から 25 秒後も 10 本残った）。
+        // 後から戻る残りは、表に無いので下で `Discard` になる。
+        if let Some(clsid) = self.hung.remove(&id) {
+            self.hung.retain(|_, c| *c != clsid);
             return DoneAction::Discard;
         }
         self.loading.remove(&id);
@@ -722,6 +726,31 @@ mod tests {
         assert_eq!(t.on_done(id, true), DoneAction::Discard);
         assert!(!t.is_quarantined(A));
         assert!(matches!(t.begin(A, t0), Begin::Start(_)));
+    }
+
+    #[test]
+    fn one_returning_session_lifts_quarantine_for_its_clsid() {
+        let mut t = SessionTable::default();
+        let t0 = Instant::now();
+        let Begin::Start(first) = t.begin(A, t0) else {
+            panic!()
+        };
+        let Begin::Start(second) = t.begin(A, t0) else {
+            panic!()
+        };
+        let Begin::Start(other) = t.begin(B, t0) else {
+            panic!()
+        };
+        t.on_tick(t0 + HANDLER_TIMEOUT);
+        assert!(t.is_quarantined(A) && t.is_quarantined(B));
+
+        assert_eq!(t.on_done(first, false), DoneAction::Discard);
+        assert!(!t.is_quarantined(A), "1 本戻れば A は動いている");
+        assert!(t.is_quarantined(B), "別のハンドラーの隔離は残す");
+        // 遅れて戻る残りも映さない。
+        assert_eq!(t.on_done(second, true), DoneAction::Discard);
+        assert_eq!(t.on_done(other, false), DoneAction::Discard);
+        assert!(!t.is_quarantined(B));
     }
 
     #[test]

@@ -742,6 +742,28 @@ impl PreviewController {
         super::SlideshowController::on_preview_changed(state);
     }
 
+    /// プレビューホストが IPreviewHandler の生成の決着を知らせてきた
+    /// （`AppMessage::PreviewHandlerSettled`、#1363）。
+    ///
+    /// `handle_preview_ready` が `set_content` の後に呼ぶ [`Self::content_shown`] は、ハンドラー
+    /// 系ではまだ「読み込み中」を映した時点でしかない（生成はワーカーで続く）。実際の内容が
+    /// 映ったここから数え直さないと、スライドショーは生成にかかった時間ぶん短く映すか、
+    /// 生成が間隔より長ければ映る前に次へ送ってしまう。
+    pub fn on_handler_settled(state: &mut WindowState) {
+        Self::content_shown(state);
+    }
+
+    /// プレビューがまだ IPreviewHandler の生成を待っているか（#1363）。スライドショーは
+    /// その間は次へ送らない。
+    pub fn awaiting_handler(state: &WindowState) -> bool {
+        state
+            .ui
+            .ui_components
+            .preview_host
+            .as_ref()
+            .is_some_and(|h| h.is_awaiting_handler())
+    }
+
     // ─── 文字コードの手動指定（#1361）─────────────────────────────────────
 
     /// 「文字コードを指定して再表示」（`IDM_PREVIEW_ENCODING`）。候補のポップアップを出し、

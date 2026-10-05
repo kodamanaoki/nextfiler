@@ -960,6 +960,14 @@ pub unsafe fn handle(
                     crate::presentation::windows::window_state::JumpListController::refresh(state);
                 }
             }
+            AppMessage::PreviewHandlerSettled => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    crate::presentation::windows::window_state::PreviewController::on_handler_settled(
+                        state,
+                    );
+                }
+            }
             AppMessage::SettingsChanged => on_settings_changed(hwnd, state_ptr),
             AppMessage::RunUserCommandAlias { alias } => {
                 if !state_ptr.is_null() {

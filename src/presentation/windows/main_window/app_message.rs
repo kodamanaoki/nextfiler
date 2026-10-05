@@ -481,6 +481,12 @@ pub enum AppMessage {
     /// を待たずに載せられる。ウィンドウ生成中（`WM_CREATE`）ではなくメッセージループ開始後に
     /// 処理させるため、`ApplyTheme` と同じくキューへ積む。
     PublishJumpList,
+    /// プレビューの IPreviewHandler の生成が決着した（表示・失敗・応答なし、#1363）。
+    ///
+    /// 生成はワーカースレッドで進み、`set_content` は待たずに「読み込み中」で戻るので、
+    /// `handle_preview_ready` の時点ではまだ何も映っていない。実際の内容が映ったこの時点から
+    /// スライドショーの間隔を数え直す。投函するのはプレビューホスト（`WindowState` を持たない）。
+    PreviewHandlerSettled,
     SettingsChanged,
     /// マウスジェスチャ・ダブルクリックから、`[keybindings]` 系で名指しされたユーザー定義コマンド
     /// を実行する（#1344 / #1409）。

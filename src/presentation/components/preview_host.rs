@@ -401,6 +401,11 @@ struct HostState {
     active_handler: Option<HostedHandler>,
     /// ハンドラー生成の締切と、応答しなかったハンドラーの隔離（#1363）。
     handler_sessions: handler_session::SessionTable,
+    /// 締切の見回りタイマーを張っているか（[`arm_watch`]）。
+    watch_armed: bool,
+    /// 見回りタイマーを張った回数（張り直しを検出するテスト用）。
+    #[cfg(test)]
+    watch_arm_count: u32,
     /// 単一ファイル選択時の詳細情報（#796）。`None` のときは詳細ストリップを描かない。
     details: Option<PreviewDetails>,
     /// 本文（等幅）と詳細（UI）のフォント。`dpi` と対で更新する（#1126）。
@@ -518,6 +523,9 @@ impl PreviewHost {
             content: PreviewContent::Message(String::new()),
             active_handler: None,
             handler_sessions: handler_session::SessionTable::default(),
+            watch_armed: false,
+            #[cfg(test)]
+            watch_arm_count: 0,
             details: None,
             fonts: HostFonts::for_dpi(dpi),
             colors,
@@ -695,6 +703,21 @@ impl PreviewHost {
                 .text_body
                 .as_ref()
                 .is_some_and(|b| b.has_block_selection()),
+        }
+    }
+
+    /// IPreviewHandler の生成を待っているか（#1363。まだ「読み込み中」を映している）。
+    /// スライドショーはこの間は次へ送らない。
+    pub fn is_awaiting_handler(&self) -> bool {
+        if self.state.is_null() {
+            return false;
+        }
+        // SAFETY: state はウィンドウが所有する生存中の Box を指す（UI スレッドのみ）。
+        unsafe {
+            (*self.state)
+                .active_handler
+                .as_ref()
+                .is_some_and(|h| !h.shown)
         }
     }
 
@@ -2532,15 +2555,7 @@ fn start_handler(
                 unresponsive_fallback: Some(unresponsive_fallback),
                 shown: false,
             });
-            // SAFETY: 自窓へのタイマー。既に張っていれば張り直すだけ。
-            unsafe {
-                SetTimer(
-                    Some(host),
-                    handler_session::HANDLER_WATCH_TIMER,
-                    handler_session::HANDLER_WATCH_INTERVAL_MS,
-                    None,
-                );
-            }
+            arm_watch(host, state);
             PreviewContent::Message(loading)
         }
         Err(e) => {
@@ -2600,6 +2615,9 @@ fn on_handler_done(host: HWND, state: &mut HostState, id: handler_session::Sessi
         }
         DoneAction::Discard => {}
     }
+    if matches!(action, DoneAction::Show | DoneAction::Fallback) {
+        notify_settled(host);
+    }
     stop_watch_if_idle(host, state);
 }
 
@@ -2618,16 +2636,51 @@ fn on_handler_watch(host: HWND, state: &mut HostState, now: std::time::Instant) 
         unsafe {
             let _ = InvalidateRect(Some(host), None, true);
         }
+        notify_settled(host);
     }
     stop_watch_if_idle(host, state);
 }
 
-fn stop_watch_if_idle(host: HWND, state: &HostState) {
-    if !state.handler_sessions.is_watching() {
+/// 締切の見回りを張る。**張ってあれば張り直さない**——同じ ID への `SetTimer` は経過を
+/// 0 へ戻すので、見回りの間隔より速く選択を送り続けると `WM_TIMER` が一度も鳴らず、
+/// 締切を過ぎた読み込みが隔離されないまま宙吊りのスレッドが積み上がる（PR レビュー P2）。
+fn arm_watch(host: HWND, state: &mut HostState) {
+    if state.watch_armed {
+        return;
+    }
+    state.watch_armed = true;
+    #[cfg(test)]
+    {
+        state.watch_arm_count += 1;
+    }
+    // SAFETY: 自窓へのタイマー。
+    unsafe {
+        SetTimer(
+            Some(host),
+            handler_session::HANDLER_WATCH_TIMER,
+            handler_session::HANDLER_WATCH_INTERVAL_MS,
+            None,
+        );
+    }
+}
+
+fn stop_watch_if_idle(host: HWND, state: &mut HostState) {
+    if state.watch_armed && !state.handler_sessions.is_watching() {
+        state.watch_armed = false;
         // SAFETY: 自窓のタイマーを止めるだけ。
         unsafe {
             let _ = KillTimer(Some(host), handler_session::HANDLER_WATCH_TIMER);
         }
+    }
+}
+
+/// ハンドラーの生成が決着したことをメイン窓へ知らせる（スライドショーの間隔の数え直し）。
+fn notify_settled(host: HWND) {
+    use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
+    // SAFETY: 祖先を引くだけ。
+    let top = unsafe { GetAncestor(host, GA_ROOT) };
+    if !top.0.is_null() && top != host {
+        post_app_message(top, AppMessage::PreviewHandlerSettled);
     }
 }
 
@@ -3293,6 +3346,42 @@ mod tests {
                     .is_some_and(|h| h.shown)
             );
             assert!(!state(&host).handler_sessions.is_watching());
+        }
+
+        /// 見回りを張ったまま次の表示を始めても張り直さない（張り直すと経過が 0 に戻り、速く
+        /// 送り続ける間は締切を一度も見回れない。PR レビュー P2）。
+        #[test]
+        fn starting_while_watching_does_not_rearm_the_watch() {
+            let host = host();
+            let (gate_a, rx_a) = channel();
+            let (gate_b, rx_b) = channel();
+            let t0 = Instant::now();
+            start(&host, Box::new(Gated(rx_a)), t0);
+            assert_eq!(state(&host).watch_arm_count, 1);
+            start(&host, Box::new(Gated(rx_b)), t0);
+            assert_eq!(state(&host).watch_arm_count, 1, "張ってあれば張り直さない");
+
+            // 両方が締切を過ぎて放棄されれば見回りは止まり、次の開始でまた張る。
+            on_handler_watch(host.hwnd, state(&host), t0 + HANDLER_TIMEOUT);
+            assert!(!state(&host).watch_armed);
+            gate_a.send(()).unwrap();
+            gate_b.send(()).unwrap();
+            start(&host, Box::new(Immediate(true)), t0 + HANDLER_TIMEOUT);
+            // CLSID は隔離中なので始まらない。張らない。
+            assert_eq!(state(&host).watch_arm_count, 1);
+        }
+
+        /// 生成を待っている間だけ「待っている」と答える（スライドショーはその間送らない）。
+        #[test]
+        fn awaiting_handler_until_settled() {
+            let host = host();
+            assert!(!host.is_awaiting_handler());
+            start(&host, Box::new(Immediate(true)), Instant::now());
+            assert!(host.is_awaiting_handler());
+            let id = current_id(&host);
+            wait_settled(&host);
+            on_handler_done(host.hwnd, state(&host), id);
+            assert!(!host.is_awaiting_handler());
         }
 
         #[test]
