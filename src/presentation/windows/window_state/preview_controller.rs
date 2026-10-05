@@ -1437,13 +1437,22 @@ impl PreviewController {
             // 全文の上限まで読んだ結果がこの経路へ来ることは無い。
             PreviewResult::Text(t) => PreviewContent::Text(Self::text_body(t, true)),
             // OS の IPreviewHandler でホストする（PDF 等、#849）。実ホスティングは PreviewHost が
-            // UI スレッドで行い、失敗時は同梱のフォールバック（メタ表示）へ落とす。
-            PreviewResult::Handler(h) => PreviewContent::Handler {
-                clsid: h.clsid,
-                file_path: h.file_path,
-                tempdir: h._tempdir,
-                fallback: Box::new(Self::meta_content(h.fallback_meta)),
-            },
+            // ワーカースレッドに行わせ（#1363）、失敗時・無応答時は同梱のフォールバック
+            // （メタ表示）へ落とす。
+            PreviewResult::Handler(h) => {
+                let unresponsive = crate::application::preview::PreviewMeta {
+                    reason: MetaReason::HandlerUnresponsive,
+                    ..h.fallback_meta.clone()
+                };
+                PreviewContent::Handler {
+                    clsid: h.clsid,
+                    file_path: h.file_path,
+                    tempdir: h._tempdir,
+                    loading: crate::fl!("preview-loading"),
+                    fallback: Box::new(Self::meta_content(h.fallback_meta)),
+                    unresponsive_fallback: Box::new(Self::meta_content(unresponsive)),
+                }
+            }
             PreviewResult::Meta(m) => Self::meta_content(m),
         }
     }
@@ -1494,6 +1503,7 @@ impl PreviewController {
             MetaReason::Unsupported => crate::fl!("preview-meta-unsupported"),
             MetaReason::TooLarge => crate::fl!("preview-meta-too-large"),
             MetaReason::DecodeFailed => crate::fl!("preview-meta-failed"),
+            MetaReason::HandlerUnresponsive => crate::fl!("preview-meta-handler-unresponsive"),
             MetaReason::ArchivePasswordRequired { archive } => {
                 crate::fl!(
                     "preview-meta-archive-password-required",

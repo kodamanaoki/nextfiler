@@ -379,6 +379,9 @@ pub enum MetaReason {
     ArchivePasswordRequired { archive: String },
     /// 預かっている鍵が拒否された（`AppError::ArchivePasswordIncorrect` の書庫名）。
     ArchivePasswordIncorrect { archive: String },
+    /// IPreviewHandler が締切までに応答しなかった（または前回応答せず隔離中、#1363）。
+    /// 解決（resolver）は返さない。ホストが打ち切ったときに出す表示の理由。
+    HandlerUnresponsive,
 }
 
 /// フォールバックのメタデータ表示内容（アイコン＋情報）。

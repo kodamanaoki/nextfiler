@@ -616,6 +616,7 @@ preview-truncated-full = …（以下省略。ファイルが大きすぎるた�
 preview-meta-unsupported = この形式はプレビューに対応していません
 preview-meta-too-large = ファイルが大きいためプレビューを省略しました
 preview-meta-failed = プレビューを生成できませんでした
+preview-meta-handler-unresponsive = プレビューハンドラーが応答しないため、表示を打ち切りました
 preview-meta-archive-password-required = 「{$name}」はパスワードで保護されています。表示メニューの「書庫のパスワードを入力」で鍵を預けると読めます
 preview-meta-archive-password-incorrect = 「{$name}」の預かっているパスワードが違います。表示メニューの「書庫のパスワードを入力」で入れ直してください
 # プレビュー本文内検索（#1362）
