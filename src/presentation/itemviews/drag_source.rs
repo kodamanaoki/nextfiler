@@ -152,8 +152,9 @@ pub fn run_file_drag(
     // を出す（外部は Explorer、NextFiler は ExternalDropTarget が表示, #590）。
     let source = make_drop_source(right);
 
-    // `SHDoDragDrop` が失敗しても OLE のドラッグには入っている（モーダルを抜けた後）ので、
-    // フォールバックさせず「始めたが消さない」で返す。
+    // `SHDoDragDrop` の失敗は、ドラッグループの前か後か（＝利用者がもうドロップを終えたか）を
+    // 区別できない。後なら手動の内部 D&D を始めると同じジェスチャーで 2 度ドラッグになるので、
+    // フォールバックさせず「始めたが消さない」で返す（キャンセルは成功 HRESULT で `Ok` 側）。
     let Ok(effect) = (unsafe { SHDoDragDrop(Some(hwnd), &data, &source, ok_effects) }) else {
         return Some(false);
     };

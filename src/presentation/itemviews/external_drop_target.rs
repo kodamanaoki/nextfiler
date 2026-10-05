@@ -363,6 +363,23 @@ fn constrain_effect(
         .find_map(|(c, s)| effect_for(c, s).filter(|&k| permits(k)))
 }
 
+/// `Drop` がドラッグ元へ返す効果（#2447）。
+///
+/// 受理したら、move でも `COPY` を返してドラッグ元に出所を消させない（本ジョブが copy+delete を
+/// 非同期に行うため、#588）。ただしドラッグ元が `COPY` を許していなければ、許可のうち出所を
+/// 消させない `LINK` を返し、それも無ければ `NONE`——**許されない効果は返さない**
+/// （[`constrain_effect`] と同じ規約）。`MOVE` を返すとドラッグ元が出所を消すので、MOVE しか
+/// 許さないドラッグ元にも返さない。受理しなかったら `NONE`。
+fn accepted_effect(submitted: bool, allowed: DROPEFFECT) -> DROPEFFECT {
+    if !submitted {
+        return DROPEFFECT_NONE;
+    }
+    [DROPEFFECT_COPY, DROPEFFECT_LINK]
+        .into_iter()
+        .find(|e| allowed.0 & e.0 != 0)
+        .unwrap_or(DROPEFFECT_NONE)
+}
+
 impl IDropTarget_Impl for ExternalDropTarget_Impl {
     fn DragEnter(
         &self,
@@ -458,11 +475,7 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
             let submitted = target.is_some_and(|target| {
                 self.submit_virtual_internal_drop(target, pt, right, ctrl, shift, allowed)
             });
-            let effect = if submitted {
-                DROPEFFECT_COPY
-            } else {
-                DROPEFFECT_NONE
-            };
+            let effect = accepted_effect(submitted, allowed);
             self.write_effect(pdweffect, effect);
             self.surface.notify_drag_leave();
             return Ok(());
@@ -538,11 +551,7 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
             _ => false,
         };
 
-        let effect = if submitted {
-            DROPEFFECT_COPY
-        } else {
-            DROPEFFECT_NONE
-        };
+        let effect = accepted_effect(submitted, allowed);
         self.write_effect(pdweffect, effect);
         self.surface.notify_drag_leave();
         Ok(())
@@ -573,6 +582,21 @@ mod tests {
             effect_to_dropeffect(DropEffectKind::Default),
             DROPEFFECT_COPY
         );
+    }
+
+    /// 受理を伝える効果はドラッグ元の許可に収める（#2447）。**落ちる条件**: 許されない COPY を
+    /// 返す・MOVE を返してドラッグ元に出所を消させる・全許可のときに COPY でなくなる。
+    #[test]
+    fn accepted_effect_stays_within_allowed_effects() {
+        let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        assert_eq!(accepted_effect(true, all), DROPEFFECT_COPY);
+        assert_eq!(
+            accepted_effect(true, DROPEFFECT_COPY | DROPEFFECT_LINK),
+            DROPEFFECT_COPY
+        );
+        assert_eq!(accepted_effect(true, DROPEFFECT_LINK), DROPEFFECT_LINK);
+        assert_eq!(accepted_effect(true, DROPEFFECT_MOVE), DROPEFFECT_NONE);
+        assert_eq!(accepted_effect(false, all), DROPEFFECT_NONE);
     }
 
     /// effect_for のフェイク: 既定=Move・Ctrl=Copy・Shift=Move・Ctrl+Shift=Link。

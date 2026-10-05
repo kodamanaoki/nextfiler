@@ -15578,6 +15578,50 @@ mod tests {
         );
     }
 
+    /// ツリーの同期ノード（#2440 / #2449 の `is_synced_section_node`）から掴んだドラッグも、
+    /// 一覧と同じ判定でコピーとリンクだけを許す（#2447）。アクティブペインが非ローカルで
+    /// `CF_HDROP` を作れないときは、同期ノードなら手動の内部 D&D、そうでなければ仮想ドラッグ。
+    ///
+    /// **落ちる条件**: 同期の判定が一覧側（カレントが `sync://`）だけに残りツリーから全許可で
+    /// 運べる、`Manual` の分岐が消えて同期ルートが仮想ドラッグ（セクション疑似 FS を出所に
+    /// して壊れる）へ落ちる、実階層のノードまで移動を禁じる。
+    #[test]
+    fn drag_start_plan_restricts_synced_tree_nodes_to_copy_and_link() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+
+        let (state, _dialogs) = synced_tree_state(false);
+        assert_eq!(
+            FileOperationController::drag_start_plan(&state),
+            DragStartPlan::Local {
+                paths: vec![PathBuf::from(SYNC_ROOT_A)],
+                ok_effects: DROPEFFECT_COPY | DROPEFFECT_LINK,
+            }
+        );
+        // 対照: 実階層のノードは移動も許す。
+        let (state, _dialogs) = synced_tree_state(true);
+        assert_eq!(
+            FileOperationController::drag_start_plan(&state),
+            DragStartPlan::Local {
+                paths: vec![PathBuf::from(r"C:\dir\sub")],
+                ok_effects: DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+            }
+        );
+
+        // アクティブペインが非ローカル（共有ローカル FS と別の FS）で `CF_HDROP` を作れない。
+        let non_local = |real: bool| {
+            let (mut state, _dialogs) = synced_tree_state(real);
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .navigator
+                .set_current_fs_for_test(Arc::new(MockFileSystem::new(vec![])));
+            FileOperationController::drag_start_plan(&state)
+        };
+        assert_eq!(non_local(false), DragStartPlan::Manual);
+        assert_eq!(non_local(true), DragStartPlan::Virtual);
+    }
+
     /// `sync://` 一覧からのドロップは既定がコピーで、移動は不可（#2440）。凍結ソースも同じ。
     ///
     /// **落ちる条件**: `drop_effect_at` / `handle_internal_drop` が `synced_root_selection`
