@@ -7964,6 +7964,37 @@ mod tests {
         }
     }
 
+    /// 同期節・ピン節の直下と節の見出しでは名前の変更・一括リネームが淡色、実階層の子では有効
+    /// （#2461）。
+    ///
+    /// **落ちる条件**: `CommandContext::unrenamable_tree_target` が埋まらない／実階層まで巻き込む。
+    /// 各ケースで `has_target` が真なのを先に確かめ、「対象なし」による偽の淡色で通らないように
+    /// している。
+    #[test]
+    fn pseudo_tree_nodes_gray_out_rename_but_real_folder_keeps_it() {
+        use crate::presentation::command_registry::enabled;
+        use crate::presentation::components::menu;
+        use crate::presentation::windows::window_state::StatusUiController;
+
+        let (mut state, section, synced, pinned, real) = synced_pinned_and_real_tree();
+        // (ノード, 改名できるか, 説明)
+        let cases: &[(NodeHandle, bool, &str)] = &[
+            (section, false, "節の見出し"),
+            (synced, false, "同期フォルダー節の直下"),
+            (pinned, false, "ピン留め節の直下"),
+            (real, true, "実階層の子フォルダー"),
+        ];
+        for (node, renamable, why) in cases {
+            focus_tree_on(&mut state, *node);
+            let ctx = StatusUiController::command_context(&state);
+            assert!(ctx.has_target, "前提: {why}は対象になる");
+            assert_eq!(ctx.unrenamable_tree_target, !renamable, "{why}");
+            for id in [menu::IDM_EDIT_RENAME, menu::IDM_BATCH_RENAME] {
+                assert_eq!(enabled(id, &ctx), *renamable, "{why}: id={id}");
+            }
+        }
+    }
+
     /// `command_context().synced_root_target` は門番 `synced_root_selection` と常に一致する（#2449）。
     /// ツリーの同期／実／ピン各ノード、一覧フォーカスのカレントが `sync://` の場合と通常パスの場合。
     ///

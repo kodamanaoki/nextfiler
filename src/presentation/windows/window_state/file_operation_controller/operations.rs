@@ -2321,6 +2321,19 @@ impl FileOperationController {
         true
     }
 
+    /// ツリーにフォーカスがあり、選択ノードが**改名できない疑似ノード**か（#2461）。
+    ///
+    /// 疑似ノード（セクション見出し・ドライブ・クラウドルート・ピン留め・同期フォルダー項目）の
+    /// 判定は [`TreeController::renamable_selected_tree_node`] そのもの。改名の合流点
+    /// （[`Self::rename_target`]）の拒否と、メニュー・パレットの淡色
+    /// （`CommandContext::unrenamable_tree_target`）が共有する 1 本の述語で、規則を 2 か所に
+    /// 持たない。構造とパスの形だけを見るので FS は引かない（選択が動くたびに通るホットパス, #1266）。
+    /// 選択が無いときも真になるが、そのときは `has_target` が偽で既に淡色。
+    pub(crate) fn unrenamable_tree_selection(state: &WindowState) -> bool {
+        state.ui.layout_state.last_focused_pane == FocusedPane::TreeView
+            && TreeController::renamable_selected_tree_node(state).is_none()
+    }
+
     /// 選択が「同期フォルダー」のルートそのものか（#1508 / #2440）。次の 2 つのどちらか。
     ///
     /// - ツリーにフォーカスがあり、選択ノードが「同期フォルダー」節直下の行
@@ -2704,7 +2717,7 @@ impl FileOperationController {
                 }
             }
             FocusedPane::TreeView => {
-                if TreeController::renamable_selected_tree_node(state).is_none() {
+                if Self::unrenamable_tree_selection(state) {
                     return Err(RenameRefusal::PseudoTreeNode);
                 }
             }
@@ -11163,7 +11176,8 @@ mod tests {
 
     /// ツリーフォーカス時の名前変更（#1050）。実ディレクトリのノードだけが対象で、疑似ノード
     /// （セクション見出し・ピン留め項目）は `F2`・`R`・一括リネーム（`IDM_BATCH_RENAME`）の
-    /// いずれでも**空振り**する。
+    /// いずれでも**空振り**する。メニュー・パレットの［名前の変更］［一括リネーム］の淡色も
+    /// 合流点の拒否と一致する（#2461。食い違うと「押せるのに何も起きない」になる）。
     ///
     /// ピン留め項目は実フォルダーのパスを持つため、ダイアログ経路へ落とすとピンの参照先その
     /// ものを改名できてしまう。入口（その場編集／ダイアログ／一括ダイアログ）で対象が食い違わ
@@ -11175,7 +11189,10 @@ mod tests {
         use crate::domain::file_system::{FileItem, FileType};
         use crate::domain::virtual_path::VirtualPath;
         use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        use crate::presentation::command_registry;
+        use crate::presentation::components::menu;
         use crate::presentation::components::specs::TreeViewOperation;
+        use crate::presentation::windows::window_state::StatusUiController;
         use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
         use crate::tests::mocks::{MockFileSystem, MockTreeView};
         use std::sync::Arc;
@@ -11200,6 +11217,7 @@ mod tests {
                 false,
                 "ピン留め項目は実フォルダーのパスを持つが対象外（ダイアログへも落とさない）",
             ),
+            (2, false, "ルートノードは実フォルダーのパスでも対象外"),
             (3, true, "実階層のフォルダーはその場編集"),
         ];
         // `F2`（その場編集の入口）・`R`（ダイアログの入口）・一括（`IDM_BATCH_RENAME` の
@@ -11258,6 +11276,17 @@ mod tests {
                     (!*starts_inline).then_some(RenameRefusal::PseudoTreeNode),
                     "{entry_name}: {why}（rename_target の拒否理由）"
                 );
+                // メニュー・パレットの淡色も合流点の拒否と一致する（#2461）。疑似ノードで押せるのに
+                // 空振りする、を作らない。`has_target` を先に確かめ、対象なしの淡色で通さない。
+                let ctx = StatusUiController::command_context(&state);
+                assert!(ctx.has_target, "{entry_name}: {why}（前提: 対象がある）");
+                for id in [menu::IDM_EDIT_RENAME, menu::IDM_BATCH_RENAME] {
+                    assert_eq!(
+                        command_registry::enabled(id, &ctx),
+                        *starts_inline,
+                        "{entry_name}: {why}（id={id} の有効状態）"
+                    );
+                }
 
                 with_modal_pump(&mut state, entry);
 

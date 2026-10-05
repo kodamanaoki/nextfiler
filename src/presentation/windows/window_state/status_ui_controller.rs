@@ -673,6 +673,9 @@ impl StatusUiController {
             // 同期フォルダーのルート（#2449）。門番と同じ述語を呼び、規則を 2 か所に持たない。
             // 構造とパスの形だけを見るので FS は引かない（ホットパス, #1266）。
             synced_root_target: FileOperationController::synced_root_selection(state),
+            // ツリーの改名できない疑似ノード（#2461）。改名の合流点の拒否と同じ述語を呼ぶ。
+            // 構造とパスの形だけを見るので FS は引かない（ホットパス, #1266）。
+            unrenamable_tree_target: FileOperationController::unrenamable_tree_selection(state),
             has_parent: pane.get_current_path().parent().is_some(),
             // 貼り付け（#873）の可否。クリップボードを開かない軽量な形式問い合わせなので、
             // メニューを開くたび・`WM_CLIPBOARDUPDATE` のたびに取り直してよい。
