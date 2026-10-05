@@ -742,6 +742,28 @@ impl PreviewController {
         super::SlideshowController::on_preview_changed(state);
     }
 
+    /// プレビューホストが IPreviewHandler の生成の決着を知らせてきた
+    /// （`AppMessage::PreviewHandlerSettled`、#1363）。
+    ///
+    /// `handle_preview_ready` が `set_content` の後に呼ぶ [`Self::content_shown`] は、ハンドラー
+    /// 系ではまだ「読み込み中」を映した時点でしかない（生成はワーカーで続く）。実際の内容が
+    /// 映ったここから数え直さないと、スライドショーは生成にかかった時間ぶん短く映すか、
+    /// 生成が間隔より長ければ映る前に次へ送ってしまう。
+    pub fn on_handler_settled(state: &mut WindowState) {
+        Self::content_shown(state);
+    }
+
+    /// プレビューがまだ IPreviewHandler の生成を待っているか（#1363）。スライドショーは
+    /// その間は次へ送らない。
+    pub fn awaiting_handler(state: &WindowState) -> bool {
+        state
+            .ui
+            .ui_components
+            .preview_host
+            .as_ref()
+            .is_some_and(|h| h.is_awaiting_handler())
+    }
+
     // ─── 文字コードの手動指定（#1361）─────────────────────────────────────
 
     /// 「文字コードを指定して再表示」（`IDM_PREVIEW_ENCODING`）。候補のポップアップを出し、
@@ -1437,13 +1459,22 @@ impl PreviewController {
             // 全文の上限まで読んだ結果がこの経路へ来ることは無い。
             PreviewResult::Text(t) => PreviewContent::Text(Self::text_body(t, true)),
             // OS の IPreviewHandler でホストする（PDF 等、#849）。実ホスティングは PreviewHost が
-            // UI スレッドで行い、失敗時は同梱のフォールバック（メタ表示）へ落とす。
-            PreviewResult::Handler(h) => PreviewContent::Handler {
-                clsid: h.clsid,
-                file_path: h.file_path,
-                tempdir: h._tempdir,
-                fallback: Box::new(Self::meta_content(h.fallback_meta)),
-            },
+            // ワーカースレッドに行わせ（#1363）、失敗時・無応答時は同梱のフォールバック
+            // （メタ表示）へ落とす。
+            PreviewResult::Handler(h) => {
+                let unresponsive = crate::application::preview::PreviewMeta {
+                    reason: MetaReason::HandlerUnresponsive,
+                    ..h.fallback_meta.clone()
+                };
+                PreviewContent::Handler {
+                    clsid: h.clsid,
+                    file_path: h.file_path,
+                    tempdir: h._tempdir,
+                    loading: crate::fl!("preview-loading"),
+                    fallback: Box::new(Self::meta_content_unlogged(h.fallback_meta)),
+                    unresponsive_fallback: Box::new(Self::meta_content_unlogged(unresponsive)),
+                }
+            }
             PreviewResult::Meta(m) => Self::meta_content(m),
         }
     }
@@ -1490,10 +1521,18 @@ impl PreviewController {
             m.reason,
             m.path.display()
         );
+        Self::meta_content_unlogged(m)
+    }
+
+    /// [`Self::meta_content`] のうち、ログを出さない本体。ハンドラーへ**預けるだけ**の
+    /// フォールバック（#1363。出すかどうかはホストが決め、出したときにホストがログを出す）は
+    /// こちらで組む——組んだ時点でログを出すと、映していないメタ表示を観測点が報告する。
+    fn meta_content_unlogged(m: crate::application::preview::PreviewMeta) -> PreviewContent {
         let reason = match m.reason {
             MetaReason::Unsupported => crate::fl!("preview-meta-unsupported"),
             MetaReason::TooLarge => crate::fl!("preview-meta-too-large"),
             MetaReason::DecodeFailed => crate::fl!("preview-meta-failed"),
+            MetaReason::HandlerUnresponsive => crate::fl!("preview-meta-handler-unresponsive"),
             MetaReason::ArchivePasswordRequired { archive } => {
                 crate::fl!(
                     "preview-meta-archive-password-required",

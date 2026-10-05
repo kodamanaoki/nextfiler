@@ -30,12 +30,11 @@
 
 use crate::application::preview::PreviewBitmap;
 use crate::presentation::theme::ColorTokens;
-use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
 use std::sync::Once;
 
 pub mod block_selection;
 pub mod find_bar;
+pub mod handler_session;
 pub mod image_view;
 pub mod orientation;
 pub mod search;
@@ -62,15 +61,14 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::MK_CONTROL;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, ReleaseCapture, SetCapture, SetFocus};
-use windows::Win32::UI::Shell::IPreviewHandler;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE, GA_ROOT,
     GA_ROOTOWNER, GWLP_USERDATA, GetAncestor, GetClientRect, GetParent, GetWindowLongPtrW,
-    IDC_ARROW, LoadCursorW, MSG, MoveWindow, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW,
-    SendMessageW, SetWindowLongPtrW, ShowWindow, WHEEL_DELTA, WM_CAPTURECHANGED, WM_COMMAND,
-    WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_LBUTTONDBLCLK,
+    IDC_ARROW, KillTimer, LoadCursorW, MSG, MoveWindow, PostMessageW, RegisterClassW, SW_HIDE,
+    SW_SHOW, SendMessageW, SetTimer, SetWindowLongPtrW, ShowWindow, WHEEL_DELTA, WM_CAPTURECHANGED,
+    WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_SETFOCUS,
-    WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE, WindowFromPoint,
+    WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -288,47 +286,37 @@ pub enum PreviewContent {
         title: String,
         lines: Vec<String>,
     },
-    /// OS の IPreviewHandler でホストする（PDF 等、#849）。`set_content` が UI スレッド（STA）で
-    /// COM ハンドラーを生成し `DoPreview` する。生成失敗時は `fallback`（メタ表示）へ落とす。
+    /// OS の IPreviewHandler でホストする（PDF 等、#849）。`set_content` が専用のワーカー
+    /// スレッドで COM ハンドラーを生成させ、**完了を待たずに** `loading` を出しておく（#1363）。
+    /// 生成に失敗したら `fallback`、締切までに応答が無ければ `unresponsive_fallback` へ落とす。
     Handler {
         /// プレビューハンドラーの CLSID（`GUID` を `u128` で表現）。
         clsid: u128,
         /// ハンドラーへ渡す実ファイルパス（ローカルは元パス、仮想は一時ファイル）。
         file_path: std::path::PathBuf,
-        /// 仮想ファイルの一時ディレクトリ guard。ホスティングが生きている間 drop されない。
+        /// 仮想ファイルの一時ディレクトリ guard。ワーカーへ渡し、ハンドラーを片付けた後に落ちる。
         tempdir: Option<tempfile::TempDir>,
+        /// 生成を待つ間に出す文言。
+        loading: String,
         /// ホスティング失敗時に表示するフォールバック内容（`Meta`）。
         fallback: Box<PreviewContent>,
+        /// ハンドラーが応答しなかったときに表示するフォールバック内容（`Meta`、#1363）。
+        unresponsive_fallback: Box<PreviewContent>,
     },
 }
 
-/// 生存中の IPreviewHandler（PDF 等）と、その描画を収める holder 子ウィンドウ・一時ディレクトリ
-/// guard。UI スレッド（STA）でのみ生成・破棄する（`IPreviewHandler` はアパートメント束縛）。
+/// ワーカースレッドでホスト中の IPreviewHandler（PDF 等）への取っ手（#1363）。
+///
+/// ハンドラー本体と holder 窓はワーカーが所有し、ここは命令を投函するだけ。drop すると
+/// ワーカーへ `Unload` を投函して holder を隠す（待たない）。
 struct HostedHandler {
-    handler: IPreviewHandler,
-    /// ハンドラーを収める自前の子ウィンドウ（PreviewHost の子）。ハンドラーは `SetWindow(holder, …)` で
-    /// この中へ（サロゲート越しにクロスプロセスで）自身のウィンドウを作る。`Unload()`/`Release()`
-    /// では out-of-proc ハンドラー（例: Adobe PDF）のウィンドウが即座に消えないため、破棄時に
-    /// 自プロセス所有の `holder` を `DestroyWindow` し、ウィンドウマネージャにその子（ハンドラー窓）
-    /// ごと片付けさせる。
-    holder: HWND,
-    /// 仮想ファイルの一時ディレクトリ guard。ハンドラーがファイルを掴んでいる間（この構造体が
-    /// 生きている間）保持し、drop 時にファイルごと消える。
-    _tempdir: Option<tempfile::TempDir>,
-}
-
-impl Drop for HostedHandler {
-    fn drop(&mut self) {
-        unsafe {
-            // まずハンドラーへ Unload を促し、続けて holder を破棄する。holder は自プロセス所有なので
-            // DestroyWindow でき、その配下のハンドラー窓（別プロセス窓を含む）も一緒に破棄される。
-            // これをしないと Unload/Release だけでは孤児のプレビュー窓がペインに残る。
-            let _ = self.handler.Unload();
-            if !self.holder.0.is_null() {
-                let _ = DestroyWindow(self.holder);
-            }
-        }
-    }
+    session: handler_session::HandlerSession,
+    /// 生成に失敗したときに出す内容。
+    fallback: Option<Box<PreviewContent>>,
+    /// 応答しなかったときに出す内容。
+    unresponsive_fallback: Option<Box<PreviewContent>>,
+    /// 生成が済んで holder を見せたか。見せる前は自前描画（「読み込み中」）を続ける。
+    shown: bool,
 }
 
 /// 単一ファイル選択時に内容プレビューと併記する詳細情報（#796）。i18n 済みの文字列だけを持ち、
@@ -408,8 +396,16 @@ impl Drop for BgBrush {
 /// `WM_PAINT`・`WM_SIZE` は同一スレッドで直列）。
 struct HostState {
     content: PreviewContent,
-    /// ホスト中の IPreviewHandler。ハンドラー描画中は `Some`。内容差し替え時に drop（＝Unload）する。
+    /// ホスト中の IPreviewHandler。生成中・表示中は `Some`。内容差し替え時に drop（＝Unload の
+    /// 投函）する。
     active_handler: Option<HostedHandler>,
+    /// ハンドラー生成の締切と、応答しなかったハンドラーの隔離（#1363）。
+    handler_sessions: handler_session::SessionTable,
+    /// 締切の見回りタイマーを張っているか（[`arm_watch`]）。
+    watch_armed: bool,
+    /// 見回りタイマーを張った回数（張り直しを検出するテスト用）。
+    #[cfg(test)]
+    watch_arm_count: u32,
     /// 単一ファイル選択時の詳細情報（#796）。`None` のときは詳細ストリップを描かない。
     details: Option<PreviewDetails>,
     /// 本文（等幅）と詳細（UI）のフォント。`dpi` と対で更新する（#1126）。
@@ -526,6 +522,10 @@ impl PreviewHost {
         let state = Box::new(HostState {
             content: PreviewContent::Message(String::new()),
             active_handler: None,
+            handler_sessions: handler_session::SessionTable::default(),
+            watch_armed: false,
+            #[cfg(test)]
+            watch_arm_count: 0,
             details: None,
             fonts: HostFonts::for_dpi(dpi),
             colors,
@@ -706,6 +706,21 @@ impl PreviewHost {
         }
     }
 
+    /// IPreviewHandler の生成を待っているか（#1363。まだ「読み込み中」を映している）。
+    /// スライドショーはこの間は次へ送らない。
+    pub fn is_awaiting_handler(&self) -> bool {
+        if self.state.is_null() {
+            return false;
+        }
+        // SAFETY: state はウィンドウが所有する生存中の Box を指す（UI スレッドのみ）。
+        unsafe {
+            (*self.state)
+                .active_handler
+                .as_ref()
+                .is_some_and(|h| !h.shown)
+        }
+    }
+
     /// 画像を映しているか（#1488）。右クリックメニューの枝分かれに使う。
     pub fn shows_image(&self) -> bool {
         if self.state.is_null() {
@@ -878,9 +893,11 @@ impl PreviewHost {
 
     /// 描画内容を差し替えて再描画を要求する。旧内容（画像ハンドル等）はここで drop され解放される。
     ///
-    /// [`PreviewContent::Handler`] を受けた場合は UI スレッド（STA）で IPreviewHandler を生成し
-    /// `DoPreview` までを行う。生成に失敗したら `fallback`（メタ表示）へ落とす（クラッシュしない）。
-    /// いずれの内容へ切り替える場合も、まず旧ハンドラーを `Unload` して解放する。
+    /// [`PreviewContent::Handler`] を受けた場合は専用のワーカースレッドに IPreviewHandler の生成と
+    /// `DoPreview` を始めさせ、**待たずに**「読み込み中」を出す（#1363）。完了は
+    /// [`handler_session::NFPV_HANDLER_DONE`] で届き、失敗なら `fallback`、締切までに届かなければ
+    /// `unresponsive_fallback`（どちらもメタ表示）へ落とす。
+    /// いずれの内容へ切り替える場合も、まず旧ハンドラーを手放す（`Unload` を投函する）。
     pub fn set_content(&mut self, content: PreviewContent) {
         if self.state.is_null() {
             return;
@@ -895,7 +912,9 @@ impl PreviewHost {
         // WM_PAINT・WM_SIZE と直列するため排他は不要。
         unsafe {
             let state = &mut *self.state;
-            // 内容差し替え時は必ず旧ハンドラーを解放（Drop で Unload + holder 破棄）してから進める。
+            // 内容差し替え時は必ず旧ハンドラーを手放してから進める（Drop で holder を隠し、
+            // Unload をワーカーへ投函する。待たない、#1363）。
+            state.handler_sessions.release_current();
             state.active_handler = None;
             // 別のファイルを映すので、前の内容に対する操作の状態は持ち越さない（#1362）。
             // 画像はフィットへ、検索は閉じて語も捨てる。
@@ -928,22 +947,32 @@ impl PreviewHost {
                     clsid,
                     file_path,
                     tempdir,
+                    loading,
                     fallback,
-                } => match create_hosted_handler(self.hwnd, clsid, &file_path) {
-                    Ok((handler, holder)) => {
-                        state.active_handler = Some(HostedHandler {
-                            handler,
-                            holder,
-                            _tempdir: tempdir,
-                        });
-                        // ハンドラー子ウィンドウがクライアント領域を覆うため、自前描画は空にする。
-                        state.content = PreviewContent::Message(String::new());
-                    }
-                    Err(_) => {
-                        // ホスティング失敗 → フォールバックのメタ表示へ（クラッシュしない）。
-                        state.content = *fallback;
-                    }
-                },
+                    unresponsive_fallback,
+                } => {
+                    let host = self.hwnd;
+                    state.content = start_handler(
+                        host,
+                        state,
+                        HandlerStart {
+                            clsid,
+                            tempdir,
+                            loading,
+                            fallback,
+                            unresponsive_fallback,
+                        },
+                        |rect| {
+                            Box::new(handler_session::ComLoader {
+                                host: host.0 as isize,
+                                clsid,
+                                file_path,
+                                rect,
+                            })
+                        },
+                        std::time::Instant::now(),
+                    );
+                }
                 // 本文は EDIT へ流し込む（#1362）。**照合対象は正規化後の 1 本**にする——
                 // EDIT が持つ文字列と検索が数える文字列がずれると、選択が別の場所に付く。
                 PreviewContent::Text(body) => {
@@ -1155,24 +1184,15 @@ unsafe extern "system" fn preview_wnd_proc(
             WM_SIZE => {
                 // ハンドラー保持中は holder 子ウィンドウとプレビューハンドラーの描画矩形を新しい
                 // クライアント矩形へ追随させる。
+                // holder はワーカー所有なので、位置変更もハンドラーへの `SetRect` も投函だけで
+                // 済ませる（相手が止まっていても待たない、#1363）。
                 let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostState;
                 if !state_ptr.is_null()
                     && let Some(hosted) = (*state_ptr).active_handler.as_ref()
                 {
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
-                    // holder を host クライアント全体へ広げ、ハンドラーへは holder ローカル矩形を渡す。
-                    let _ = MoveWindow(
-                        hosted.holder,
-                        rc.left,
-                        rc.top,
-                        rc.right - rc.left,
-                        rc.bottom - rc.top,
-                        true,
-                    );
-                    let mut hrc = RECT::default();
-                    let _ = GetClientRect(hosted.holder, &mut hrc);
-                    let _ = hosted.handler.SetRect(&hrc);
+                    hosted.session.set_bounds(rc);
                 }
                 // 本文の EDIT と検索バーも新しいクライアント矩形へ追随させる（#1362）。
                 if let Some(state) = state_of(hwnd) {
@@ -1191,10 +1211,11 @@ unsafe extern "system" fn preview_wnd_proc(
                         && let Some(body) = state.text_body.as_ref()
                     {
                         body.set_focus();
-                    } else if let Some(hosted) = state.active_handler.as_ref() {
+                    } else if let Some(hosted) = state.active_handler.as_ref().filter(|h| h.shown) {
                         // PDF 等（#849）はハンドラー窓が中身を描いており、こちらが持っていても
                         // ページ送りが効かない。ハンドラーへ渡して立ち寄り先として意味を持たせる。
-                        let _ = hosted.handler.SetFocus();
+                        // 渡すのはワーカーで、ここは投函するだけ（#1363）。
+                        hosted.session.set_focus();
                     }
                 }
                 LRESULT(0)
@@ -1370,6 +1391,19 @@ unsafe extern "system" fn preview_wnd_proc(
                 }
                 LRESULT(0)
             }
+            // --- IPreviewHandler のワーカー（#1363）---
+            handler_session::NFPV_HANDLER_DONE => {
+                if let Some(state) = state_of(hwnd) {
+                    on_handler_done(hwnd, state, wparam.0 as handler_session::SessionId);
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == handler_session::HANDLER_WATCH_TIMER => {
+                if let Some(state) = state_of(hwnd) {
+                    on_handler_watch(hwnd, state, std::time::Instant::now());
+                }
+                LRESULT(0)
+            }
             WM_DESTROY => {
                 let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HostState;
                 if !state_ptr.is_null() {
@@ -1421,7 +1455,8 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
 
         // ハンドラー描画中は自前の内容描画をしない（子ウィンドウがクライアント領域を覆う）。
         // 背景/区切り線の塗りは WS_CLIPCHILDREN によりハンドラー子ウィンドウ領域を避けて行われる。
-        if state.active_handler.is_some() {
+        // 生成を待っている間（holder を見せる前）は「読み込み中」を描き続ける（#1363）。
+        if state.active_handler.as_ref().is_some_and(|h| h.shown) {
             return;
         }
 
@@ -2467,135 +2502,185 @@ fn icon_size(dpi: u32) -> i32 {
     META_ICON_SIZE * dpi as i32 / 96
 }
 
-// ─── IPreviewHandler ホスティング（#849） ─────────────────────────────────────
+// ─── IPreviewHandler ホスティング（#849 / #1363） ─────────────────────────────
 
-/// UI スレッド（STA）で CLSID からプレビューハンドラーを生成し、`host` 内に作った holder 子ウィンドウ
-/// の中で `DoPreview` する。成功したら `(ハンドラー, holder)` を返す。
-///
-/// ハンドラーを `host` 直下ではなく専用 holder の中でホストするのは、out-of-proc ハンドラー（例: Adobe
-/// PDF）が `Unload()`/`Release()` してもウィンドウを即座に破棄しないため。破棄時に自プロセス所有の
-/// holder を `DestroyWindow` すれば、その配下のハンドラー窓ごと片付けられる。
-///
-/// 生成した COM オブジェクトを `IInitializeWithFile` → `IInitializeWithItem` → `IInitializeWithStream`
-/// の順で初期化し（ハンドラーが実装する初期化 IF に追随）、`IPreviewHandler` へ cast して
-/// `SetWindow`/`SetRect`/`DoPreview` する。いずれかで失敗したら holder を破棄して `Err` を返し、
-/// 呼び出し側はフォールバック（メタ表示）へ落とす。
-///
-/// # Safety
-/// STA 初期化済み（`OleInitialize`）の UI スレッドから呼ぶこと。`host` は有効なホストウィンドウ。
-unsafe fn create_hosted_handler(
-    host: HWND,
+/// ハンドラーで表示を始めるのに要るもの（[`PreviewContent::Handler`] からファイルパスを
+/// 除いたもの。パスはローダーが持つ）。
+struct HandlerStart {
     clsid: u128,
-    file_path: &Path,
-) -> windows::core::Result<(IPreviewHandler, HWND)> {
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance,
-    };
-    use windows::core::{GUID, Interface};
+    tempdir: Option<tempfile::TempDir>,
+    loading: String,
+    fallback: Box<PreviewContent>,
+    unresponsive_fallback: Box<PreviewContent>,
+}
 
-    unsafe {
-        let guid = GUID::from_u128(clsid);
-        // プレビューハンドラーは prevhost.exe サロゲート（LOCAL_SERVER）での隔離実行を前提に登録されて
-        // いるものが多く（AppID に DllSurrogate）、in-proc で生成すると DoPreview が失敗する
-        // （例: Adobe PDF Preview Handler は E_FAIL）。Explorer と同様にサロゲート（LOCAL_SERVER）を
-        // 優先し、サロゲート未登録のハンドラーのみ in-proc へフォールバックする。
-        let obj: windows::core::IUnknown = match CoCreateInstance(&guid, None, CLSCTX_LOCAL_SERVER)
-        {
-            Ok(o) => o,
-            Err(_) => CoCreateInstance(&guid, None, CLSCTX_INPROC_SERVER)?,
-        };
+/// ワーカースレッドでハンドラーの生成を始め、その間に出す内容を返す（#1363）。
+///
+/// 応答しなかったハンドラー（隔離中の CLSID）なら、スレッドを立てずに
+/// `unresponsive_fallback` を返す。スレッドを立てられなかったときは `fallback`。
+/// `loader` はホストのクライアント矩形を受けてローダーを作る（テストでは偽物を渡す）。
+fn start_handler(
+    host: HWND,
+    state: &mut HostState,
+    req: HandlerStart,
+    loader: impl FnOnce(RECT) -> Box<dyn handler_session::HandlerLoader>,
+    now: std::time::Instant,
+) -> PreviewContent {
+    use handler_session::{Begin, HandlerSession, post_done_to};
 
-        initialize_handler_object(&obj, file_path)?;
-        let handler: IPreviewHandler = obj.cast()?;
-
-        // ハンドラーを収める holder 子ウィンドウを host のクライアント全体に作る。
-        let mut rc = RECT::default();
-        let _ = GetClientRect(host, &mut rc);
-        let holder = CreateWindowExW(
-            Default::default(),
-            w!("Static"),
-            w!(""),
-            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
-            rc.left,
-            rc.top,
-            rc.right - rc.left,
-            rc.bottom - rc.top,
-            Some(host),
-            None,
-            None,
-            None,
-        )?;
-
-        // holder のクライアント矩形（0,0,w,h）を渡す。失敗時は holder を破棄してから返す。
-        let mut hrc = RECT::default();
-        let _ = GetClientRect(holder, &mut hrc);
-        let host_result = (|| -> windows::core::Result<()> {
-            handler.SetWindow(holder, &hrc)?;
-            handler.SetRect(&hrc)?;
-            handler.DoPreview()?;
-            Ok(())
-        })();
-        if let Err(e) = host_result {
-            let _ = handler.Unload();
-            let _ = DestroyWindow(holder);
-            return Err(e);
+    let HandlerStart {
+        clsid,
+        tempdir,
+        loading,
+        fallback,
+        unresponsive_fallback,
+    } = req;
+    let id = match state.handler_sessions.begin(clsid, now) {
+        Begin::Start(id) => id,
+        Begin::Quarantined => {
+            log::debug!("preview: handler quarantined clsid={clsid:032x}");
+            return *unresponsive_fallback;
         }
-        Ok((handler, holder))
+    };
+    let mut rect = RECT::default();
+    // SAFETY: UI スレッドから自窓のクライアント矩形を読むだけ。
+    unsafe {
+        let _ = GetClientRect(host, &mut rect);
+    }
+    match HandlerSession::start(id, loader(rect), tempdir, post_done_to(host, id)) {
+        Ok(session) => {
+            state.active_handler = Some(HostedHandler {
+                session,
+                fallback: Some(fallback),
+                unresponsive_fallback: Some(unresponsive_fallback),
+                shown: false,
+            });
+            arm_watch(host, state);
+            PreviewContent::Message(loading)
+        }
+        Err(e) => {
+            log::warn!("preview: failed to spawn handler worker: {e}");
+            // 締切の表からも外す。残すと完了が永遠に届かず、その CLSID を恒久に隔離する。
+            state.handler_sessions.abandon(id);
+            *fallback
+        }
     }
 }
 
-/// プレビューハンドラーの COM オブジェクトを、対応する初期化インターフェースで初期化する。
-///
-/// `IInitializeWithFile`（実ファイルパス）→ `IInitializeWithItem`（`IShellItem`）→
-/// `IInitializeWithStream`（`IStream`）の順に試し、いずれもハンドラーが実装していなければ
-/// `E_NOINTERFACE` を返す。すべて読み取り専用（`STGM_READ`）で開く。
-///
-/// # Safety
-/// STA 初期化済みの UI スレッドから呼ぶこと。
-unsafe fn initialize_handler_object(
-    obj: &windows::core::IUnknown,
-    file_path: &Path,
-) -> windows::core::Result<()> {
-    use windows::Win32::Foundation::E_NOINTERFACE;
-    use windows::Win32::System::Com::STGM_READ;
-    use windows::Win32::UI::Shell::PropertiesSystem::{IInitializeWithFile, IInitializeWithStream};
-    use windows::Win32::UI::Shell::{
-        IInitializeWithItem, IShellItem, SHCreateItemFromParsingName, SHCreateStreamOnFileEx,
+/// ワーカーが生成を終えた（[`handler_session::NFPV_HANDLER_DONE`]）。
+fn on_handler_done(host: HWND, state: &mut HostState, id: handler_session::SessionId) {
+    use handler_session::{DoneAction, Outcome};
+
+    let ok = match state.active_handler.as_ref() {
+        Some(h) if h.session.id() == id => h.session.outcome() == Outcome::Ok,
+        // 手放した後のセッション。成否を問わず映さないので、表には「戻ってきた」ことだけ
+        // 伝えればよい（放棄したものなら隔離が解ける）。
+        _ => false,
     };
-    use windows::core::Interface;
+    let action = state.handler_sessions.on_done(id, ok);
+    log::debug!("preview: handler done id={id} ok={ok} action={action:?}");
+    match action {
+        DoneAction::Show => {
+            if let Some(h) = state.active_handler.as_mut() {
+                h.shown = true;
+                let mut rc = RECT::default();
+                // SAFETY: UI スレッドから自窓のクライアント矩形を読むだけ。
+                unsafe {
+                    let _ = GetClientRect(host, &mut rc);
+                }
+                // 生成中にペインの大きさが変わっていても合うよう、見せる前に矩形を送り直す。
+                h.session.set_bounds(rc);
+                h.session.show();
+                // 読み込み中にペインへフォーカスが来ていたら、見せたところでハンドラーへ渡す
+                // （`WM_SETFOCUS` は見せる前には渡さないので、ここで追いつかせる）。
+                // SAFETY: UI スレッドでフォーカスの持ち主を読むだけ。
+                if unsafe { GetFocus() } == host {
+                    h.session.set_focus();
+                }
+            }
+        }
+        DoneAction::Fallback => {
+            log::debug!("preview: handler failed id={id}; showing fallback");
+            let fallback = state
+                .active_handler
+                .take()
+                .and_then(|mut h| h.fallback.take());
+            if let Some(content) = fallback {
+                state.content = *content;
+            }
+            // SAFETY: 自窓の再描画を要求するだけ。
+            unsafe {
+                let _ = InvalidateRect(Some(host), None, true);
+            }
+        }
+        DoneAction::Discard => {}
+    }
+    if matches!(action, DoneAction::Show | DoneAction::Fallback) {
+        notify_settled(host);
+    }
+    stop_watch_if_idle(host, state);
+}
 
+/// 締切の見回り（[`handler_session::HANDLER_WATCH_TIMER`]）。
+fn on_handler_watch(host: HWND, state: &mut HostState, now: std::time::Instant) {
+    if let Some(id) = state.handler_sessions.on_tick(now) {
+        log::debug!("preview: handler timed out id={id}; showing unresponsive fallback");
+        // 映すべきセッションが応答しなかった。取っ手を落とし（holder を隠して Unload を投函。
+        // ワーカーが戻ってくればそれを拾って片付ける）、応答なしの表示へ切り替える。
+        if let Some(mut h) = state.active_handler.take_if(|h| h.session.id() == id)
+            && let Some(content) = h.unresponsive_fallback.take()
+        {
+            state.content = *content;
+        }
+        // SAFETY: 自窓の再描画を要求するだけ。
+        unsafe {
+            let _ = InvalidateRect(Some(host), None, true);
+        }
+        notify_settled(host);
+    }
+    stop_watch_if_idle(host, state);
+}
+
+/// 締切の見回りを張る。**張ってあれば張り直さない**——同じ ID への `SetTimer` は経過を
+/// 0 へ戻すので、見回りの間隔より速く選択を送り続けると `WM_TIMER` が一度も鳴らず、
+/// 締切を過ぎた読み込みが隔離されないまま宙吊りのスレッドが積み上がる（PR レビュー P2）。
+fn arm_watch(host: HWND, state: &mut HostState) {
+    if state.watch_armed {
+        return;
+    }
+    state.watch_armed = true;
+    #[cfg(test)]
+    {
+        state.watch_arm_count += 1;
+    }
+    // SAFETY: 自窓へのタイマー。
     unsafe {
-        let wide: Vec<u16> = file_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let path_pcwstr = PCWSTR(wide.as_ptr());
+        SetTimer(
+            Some(host),
+            handler_session::HANDLER_WATCH_TIMER,
+            handler_session::HANDLER_WATCH_INTERVAL_MS,
+            None,
+        );
+    }
+}
 
-        // 1. IInitializeWithFile（最も一般的・実ファイルパスを直接渡す）。
-        if let Ok(init) = obj.cast::<IInitializeWithFile>() {
-            return init.Initialize(path_pcwstr, STGM_READ.0);
+fn stop_watch_if_idle(host: HWND, state: &mut HostState) {
+    if state.watch_armed && !state.handler_sessions.is_watching() {
+        state.watch_armed = false;
+        // SAFETY: 自窓のタイマーを止めるだけ。
+        unsafe {
+            let _ = KillTimer(Some(host), handler_session::HANDLER_WATCH_TIMER);
         }
+    }
+}
 
-        // 2. IInitializeWithItem（IShellItem 経由）。
-        if let Ok(init) = obj.cast::<IInitializeWithItem>() {
-            let item: IShellItem = SHCreateItemFromParsingName(path_pcwstr, None)?;
-            return init.Initialize(&item, STGM_READ.0);
-        }
-
-        // 3. IInitializeWithStream（読み取り専用の IStream 経由）。
-        if let Ok(init) = obj.cast::<IInitializeWithStream>() {
-            let stream = SHCreateStreamOnFileEx(
-                path_pcwstr,
-                STGM_READ.0,
-                windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL.0,
-                false,
-                None,
-            )?;
-            return init.Initialize(&stream, STGM_READ.0);
-        }
-
-        Err(E_NOINTERFACE.into())
+/// ハンドラーの生成が決着したことをメイン窓へ知らせる（スライドショーの間隔の数え直し）。
+fn notify_settled(host: HWND) {
+    use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
+    // SAFETY: 祖先を引くだけ。
+    let top = unsafe { GetAncestor(host, GA_ROOT) };
+    if !top.0.is_null() && top != host {
+        post_app_message(top, AppMessage::PreviewHandlerSettled);
     }
 }
 
@@ -3109,5 +3194,239 @@ mod tests {
                 ImageOp::FlipVertical
             ]
         );
+    }
+
+    // ─── IPreviewHandler のワーカーとの結線（#1363） ───
+
+    mod handler_wiring {
+        use super::super::handler_session::{HANDLER_TIMEOUT, HandlerLoader, HostedOps, Outcome};
+        use super::*;
+        use std::sync::atomic::AtomicIsize;
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        use std::time::Instant;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+
+        const CLSID: u128 = 0x1363;
+
+        struct NoopOps;
+        impl HostedOps for NoopOps {
+            fn set_rect(&self, _: RECT) {}
+            fn set_focus(&self) {}
+            fn unload(self: Box<Self>) {}
+        }
+
+        /// 即座に成否を返す偽のローダー。
+        struct Immediate(bool);
+        impl HandlerLoader for Immediate {
+            fn load(self: Box<Self>, _: &AtomicIsize) -> Option<Box<dyn HostedOps>> {
+                self.0.then(|| Box::new(NoopOps) as Box<dyn HostedOps>)
+            }
+        }
+
+        /// 合図が来るまで戻らない偽のローダー（応答しないハンドラー）。
+        struct Gated(Receiver<()>);
+        impl HandlerLoader for Gated {
+            fn load(self: Box<Self>, _: &AtomicIsize) -> Option<Box<dyn HostedOps>> {
+                self.0
+                    .recv()
+                    .ok()
+                    .map(|_| Box::new(NoopOps) as Box<dyn HostedOps>)
+            }
+        }
+
+        fn meta(title: &str) -> Box<PreviewContent> {
+            Box::new(PreviewContent::Meta {
+                icon_path: None,
+                title: title.into(),
+                lines: Vec::new(),
+            })
+        }
+
+        fn req() -> HandlerStart {
+            HandlerStart {
+                clsid: CLSID,
+                tempdir: None,
+                loading: "loading".into(),
+                fallback: meta("failed"),
+                unresponsive_fallback: meta("unresponsive"),
+            }
+        }
+
+        /// 内容の見出し（メタならタイトル、メッセージならその文言）。
+        fn label(content: &PreviewContent) -> &str {
+            match content {
+                PreviewContent::Meta { title, .. } => title,
+                PreviewContent::Message(m) => m,
+                _ => "<other>",
+            }
+        }
+
+        fn host() -> PreviewHost {
+            let parent = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WINDOW_STYLE::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("message-only な親ウィンドウ");
+            PreviewHost::create(parent, light()).expect("プレビューホスト")
+        }
+
+        /// `start_handler` を通して表示を始め、ホストの内容へ載せる（`set_content` と同じ形）。
+        fn start(host: &PreviewHost, loader: Box<dyn HandlerLoader>, now: Instant) {
+            let state = unsafe { &mut *host.state };
+            let mut loader = Some(loader);
+            state.content = start_handler(host.hwnd, state, req(), |_| loader.take().unwrap(), now);
+        }
+
+        // ホストの状態は窓が所有する生ポインタの先にある（本体の wnd_proc と同じ持ち方）。
+        // テストは 1 スレッドで、返した参照を同時に 2 つ持たない。
+        #[allow(clippy::mut_from_ref)]
+        fn state(host: &PreviewHost) -> &mut HostState {
+            unsafe { &mut *host.state }
+        }
+
+        fn current_id(host: &PreviewHost) -> u64 {
+            state(host)
+                .active_handler
+                .as_ref()
+                .expect("生成中の取っ手")
+                .session
+                .id()
+        }
+
+        fn wait_settled(host: &PreviewHost) {
+            crate::tests::wait::until(
+                || {
+                    state(host)
+                        .active_handler
+                        .as_ref()
+                        .is_some_and(|h| h.session.outcome() != Outcome::Pending)
+                },
+                "ワーカーの完了",
+            );
+        }
+
+        #[test]
+        fn failed_handler_shows_its_fallback_and_stops_watching() {
+            let host = host();
+            start(&host, Box::new(Immediate(false)), Instant::now());
+            assert_eq!(label(&state(&host).content), "loading");
+            let id = current_id(&host);
+            wait_settled(&host);
+            on_handler_done(host.hwnd, state(&host), id);
+            assert_eq!(label(&state(&host).content), "failed");
+            assert!(state(&host).active_handler.is_none());
+            assert!(!state(&host).handler_sessions.is_watching());
+        }
+
+        #[test]
+        fn successful_handler_is_shown() {
+            let host = host();
+            start(&host, Box::new(Immediate(true)), Instant::now());
+            let id = current_id(&host);
+            wait_settled(&host);
+            on_handler_done(host.hwnd, state(&host), id);
+            assert!(
+                state(&host)
+                    .active_handler
+                    .as_ref()
+                    .is_some_and(|h| h.shown)
+            );
+            assert!(!state(&host).handler_sessions.is_watching());
+        }
+
+        /// 見回りを張ったまま次の表示を始めても張り直さない（張り直すと経過が 0 に戻り、速く
+        /// 送り続ける間は締切を一度も見回れない。PR レビュー P2）。
+        #[test]
+        fn starting_while_watching_does_not_rearm_the_watch() {
+            let host = host();
+            let (gate_a, rx_a) = channel();
+            let (gate_b, rx_b) = channel();
+            let t0 = Instant::now();
+            start(&host, Box::new(Gated(rx_a)), t0);
+            assert_eq!(state(&host).watch_arm_count, 1);
+            start(&host, Box::new(Gated(rx_b)), t0);
+            assert_eq!(state(&host).watch_arm_count, 1, "張ってあれば張り直さない");
+
+            // 両方が締切を過ぎて放棄されれば見回りは止まり、次の開始でまた張る。
+            on_handler_watch(host.hwnd, state(&host), t0 + HANDLER_TIMEOUT);
+            assert!(!state(&host).watch_armed);
+            gate_a.send(()).unwrap();
+            gate_b.send(()).unwrap();
+            start(&host, Box::new(Immediate(true)), t0 + HANDLER_TIMEOUT);
+            // CLSID は隔離中なので始まらない。張らない。
+            assert_eq!(state(&host).watch_arm_count, 1);
+        }
+
+        /// 生成を待っている間だけ「待っている」と答える（スライドショーはその間送らない）。
+        #[test]
+        fn awaiting_handler_until_settled() {
+            let host = host();
+            assert!(!host.is_awaiting_handler());
+            start(&host, Box::new(Immediate(true)), Instant::now());
+            assert!(host.is_awaiting_handler());
+            let id = current_id(&host);
+            wait_settled(&host);
+            on_handler_done(host.hwnd, state(&host), id);
+            assert!(!host.is_awaiting_handler());
+        }
+
+        #[test]
+        fn completion_after_replacement_is_ignored() {
+            let mut host = host();
+            start(&host, Box::new(Immediate(true)), Instant::now());
+            let id = current_id(&host);
+            host.set_content(PreviewContent::Message("other".into()));
+            assert!(state(&host).active_handler.is_none());
+            on_handler_done(host.hwnd, state(&host), id);
+            assert_eq!(label(&state(&host).content), "other");
+            assert!(state(&host).active_handler.is_none());
+        }
+
+        #[test]
+        fn unresponsive_handler_times_out_quarantines_then_recovers() {
+            let host = host();
+            let (gate, rx): (Sender<()>, Receiver<()>) = channel();
+            let t0 = Instant::now();
+            start(&host, Box::new(Gated(rx)), t0);
+            let id = current_id(&host);
+
+            // 締切の直前は何も起きない。
+            on_handler_watch(
+                host.hwnd,
+                state(&host),
+                t0 + HANDLER_TIMEOUT - std::time::Duration::from_millis(1),
+            );
+            assert_eq!(label(&state(&host).content), "loading");
+
+            on_handler_watch(host.hwnd, state(&host), t0 + HANDLER_TIMEOUT);
+            assert_eq!(label(&state(&host).content), "unresponsive");
+            assert!(state(&host).active_handler.is_none());
+
+            // 戻ってくるまでは同じハンドラーを呼ばない（スレッドを立てない）。
+            start(&host, Box::new(Immediate(true)), t0 + HANDLER_TIMEOUT);
+            assert_eq!(label(&state(&host).content), "unresponsive");
+            assert!(state(&host).active_handler.is_none());
+
+            // 戻ってきたら隔離が解け、次は普通に始まる。
+            gate.send(()).unwrap();
+            on_handler_done(host.hwnd, state(&host), id);
+            start(&host, Box::new(Immediate(true)), t0 + HANDLER_TIMEOUT);
+            assert_eq!(label(&state(&host).content), "loading");
+            assert!(state(&host).active_handler.is_some());
+        }
     }
 }

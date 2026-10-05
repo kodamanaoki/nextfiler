@@ -227,6 +227,8 @@ impl SlideshowController {
     fn advance_in_progress(state: &WindowState, pane_index: usize) -> bool {
         state.ui.layout_state.preview_in_flight.is_some()
             || state.ui.layout_state.preview_advance.is_some()
+            // 解決が済んでも、IPreviewHandler の生成はワーカーで続いている（#1363）。
+            || super::PreviewController::awaiting_handler(state)
             || state.ui.pane_manager.panes[pane_index]
                 .active_tab()
                 .pending_advance_landing
