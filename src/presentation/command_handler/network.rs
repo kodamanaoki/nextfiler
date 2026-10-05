@@ -266,16 +266,19 @@ impl NetworkHandler {
             // 認証失敗時は入力ダイアログを再表示して再入力を促す特殊フロー。汎用の ErrorPresenter::post_notify
             // では操作文脈と再入力導線を表現できないため、意図的に notify を経由しない例外とする（#696）。
             Err(e) if is_smb_auth_failure(&e) => {
+                // 本文はログオン失敗だけ固定文。アクセス拒否（5）は「認証は通ったが権限が無い」
+                // こともあるので、原因をそのまま見せる（#2480）。
+                let message = match &e {
+                    crate::domain::error::AppError::SmbAuthError { .. } => crate::fl!(
+                        "error-smb-auth",
+                        server = format!(r"\\{}\{}", result.server, result.share)
+                    ),
+                    _ => ErrorPresenter::localize(&e),
+                };
                 DialogHelper::show_error_message(
                     window,
                     &crate::fl!("error-smb-auth-title"),
-                    &crate::fl!(
-                        "smb-connect-dialog-error-connect-failed",
-                        message = crate::fl!(
-                            "error-smb-auth",
-                            server = format!(r"\\{}\{}", result.server, result.share)
-                        )
-                    ),
+                    &crate::fl!("smb-connect-dialog-error-connect-failed", message = message),
                 );
                 // 認証エラー時はダイアログを再度表示して再入力を促す。**直に開かず投函する**
                 // ——ここは配送中で、直に開くと 2 枚目のモーダルループがこのループの中で回る。

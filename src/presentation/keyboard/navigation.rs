@@ -529,13 +529,8 @@ impl KeyboardHandler {
         match SmbConnectionManager::connect(server, share, None) {
             Ok(()) => {
                 log::info!("SMB auto-connect succeeded: \\\\{}\\{}", server, share);
-                let result = crate::application::smb_connection_service::SmbConnectResult {
-                    server: server.to_string(),
-                    share: share.to_string(),
-                    credential: None,
-                    save_credentials: false,
-                };
-                if let Err(e) = SmbConnectionService::add(&result) {
+                // `add` ではなく記録だけ。既存の username と保存済み資格情報に触らない（#2480）。
+                if let Err(e) = SmbConnectionService::remember_auto_connected(server, share) {
                     log::error!("Failed to persist SMB connection: {}", e);
                 }
                 return SmbStep::Connected;

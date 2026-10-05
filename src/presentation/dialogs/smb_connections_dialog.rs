@@ -347,7 +347,7 @@ impl DialogHandler for DialogState {
             ID_BTN_RECONNECT => {
                 if let Some(idx) = Self::selected_index(window) {
                     let configs = SmbConnectionService::list();
-                    if let Some(cfg) = configs.get(idx as usize).cloned() {
+                    if let Some(cfg) = configs.get(idx as usize) {
                         let server = cfg.host.clone();
                         let share = cfg.path.clone().unwrap_or_default();
                         match SmbConnectionService::reconnect(&server, &share) {
@@ -372,7 +372,12 @@ impl DialogHandler for DialogState {
                                     Self::prompt_and_connect(
                                         window,
                                         self.h_font,
-                                        SmbConnectInitial::from_profile(&cfg),
+                                        SmbConnectInitial::from_profile(
+                                            cfg,
+                                            SmbConnectionService::has_saved_credential(
+                                                &server, &share,
+                                            ),
+                                        ),
                                     );
                                 }
                             }

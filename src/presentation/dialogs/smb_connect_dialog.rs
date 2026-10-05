@@ -87,16 +87,21 @@ pub struct SmbConnectInitial {
     pub share: String,
     pub username: Option<String>,
     pub domain: Option<String>,
+    /// 「資格情報を保存する」の初期チェック。利用者が保存を選んでいた接続を、再入力のついでに
+    /// 既定値で「保存しない」へ黙って変えないため（保存しない接続は古い資格情報が消える, #2480）。
+    pub save_credentials: bool,
 }
 
 impl SmbConnectInitial {
     /// 保存済みプロファイルから初期値を組む（［再接続］が認証で失敗した後の再入力用）。
-    pub fn from_profile(p: &ConnectionProfile) -> Self {
+    /// `has_saved_credential` はその接続先に資格情報が保存されているか。
+    pub fn from_profile(p: &ConnectionProfile, has_saved_credential: bool) -> Self {
         Self {
             server: p.host.clone(),
             share: p.path.clone().unwrap_or_default(),
             username: p.username.clone(),
             domain: p.domain.clone(),
+            save_credentials: has_saved_credential,
         }
     }
 
@@ -113,6 +118,7 @@ impl SmbConnectInitial {
             share: r.share.clone(),
             username,
             domain,
+            save_credentials: r.save_credentials,
         }
     }
 }
@@ -410,11 +416,17 @@ impl DialogHandler for DialogState {
             Self::set_edit_text(window, ID_SHARE_EDIT, &self.initial.share);
         }
         // username があれば認証情報欄を開いて埋め、パスワードへフォーカスする。
-        // パスワードと「保存する」は触らない（空・未チェックのまま再入力させる）。
+        // パスワードは常に空で再入力させる。「保存する」は初期値（保存済みだったか）に従う。
         if let Some(username) = &self.initial.username {
-            unsafe {
-                if let Ok(ctrl) = GetDlgItem(Some(window), ID_USE_CREDS) {
-                    SendMessageW(ctrl, BM_SETCHECK, Some(WPARAM(BST_CHECKED as usize)), None);
+            let mut checks = vec![ID_USE_CREDS];
+            if self.initial.save_credentials {
+                checks.push(ID_SAVE_CREDS);
+            }
+            for id in checks {
+                unsafe {
+                    if let Ok(ctrl) = GetDlgItem(Some(window), id) {
+                        SendMessageW(ctrl, BM_SETCHECK, Some(WPARAM(BST_CHECKED as usize)), None);
+                    }
                 }
             }
             Self::set_cred_fields_enabled(window, true);
@@ -652,7 +664,7 @@ mod tests {
     /// プロファイルの server / share / username / domain をそのまま写す。匿名なら None
     #[test]
     fn smb_connect_initial_from_profile_copies_identity() {
-        let got = SmbConnectInitial::from_profile(&profile(Some("alice"), Some("CORP")));
+        let got = SmbConnectInitial::from_profile(&profile(Some("alice"), Some("CORP")), true);
         assert_eq!(
             got,
             SmbConnectInitial {
@@ -660,17 +672,19 @@ mod tests {
                 share: "share".into(),
                 username: Some("alice".into()),
                 domain: Some("CORP".into()),
+                save_credentials: true,
             }
         );
 
-        let anon = SmbConnectInitial::from_profile(&profile(None, None));
+        let anon = SmbConnectInitial::from_profile(&profile(None, None), false);
+        assert!(!anon.save_credentials);
         assert_eq!(anon.username, None);
         assert_eq!(anon.domain, None);
         assert_eq!(anon.server, "srv");
         assert_eq!(anon.share, "share");
     }
 
-    /// 入力結果からは認証情報の username / domain だけを引き継ぐ
+    /// 入力結果からは認証情報の username / domain と「保存する」を引き継ぐ（パスワードは持たない）
     #[test]
     fn smb_connect_initial_from_result_copies_username_and_domain() {
         let r = SmbConnectResult {
@@ -686,11 +700,15 @@ mod tests {
         let got = SmbConnectInitial::from_result(&r);
         assert_eq!(got.username.as_deref(), Some("bob"));
         assert_eq!(got.domain.as_deref(), Some("D"));
+        assert!(got.save_credentials);
 
         let anon = SmbConnectResult {
             credential: None,
+            save_credentials: false,
             ..r
         };
-        assert_eq!(SmbConnectInitial::from_result(&anon).username, None);
+        let anon = SmbConnectInitial::from_result(&anon);
+        assert_eq!(anon.username, None);
+        assert!(!anon.save_credentials);
     }
 }

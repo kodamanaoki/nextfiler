@@ -155,6 +155,21 @@ impl SmbConnectionService {
         Self::add_impl(&RealSmbStore::default(), result)
     }
 
+    /// 資格情報なしの自動接続（UNC を開いたときの `ensure_smb_connected`）の成功を記録する。
+    ///
+    /// [`add`](Self::add) と違い、**同じ接続先のプロファイルが既にあれば何もしない**。利用者は
+    /// UNC を開いただけで資格情報について何も宣言しておらず、既存の username と保存済み資格情報を
+    /// 上書き・削除してはならない（OS 側に残った接続やログオン資格情報で匿名の connect が通ると、
+    /// 保存したパスワードが消えて次の［再接続］が失敗する, #2480）。
+    pub fn remember_auto_connected(server: &str, share: &str) -> Result<(), AppError> {
+        Self::remember_auto_connected_impl(&RealSmbStore::default(), server, share)
+    }
+
+    /// 接続先に保存済みの資格情報があるか（再入力ダイアログの「保存する」の初期値）。
+    pub fn has_saved_credential(server: &str, share: &str) -> bool {
+        Self::has_saved_credential_impl(&RealSmbStore::default(), server, share)
+    }
+
     /// 接続を切断し、設定と資格情報を削除する。
     pub fn remove(server: &str, share: &str) -> Result<(), AppError> {
         Self::remove_impl(&RealSmbStore::default(), &RealSmbDriver, server, share)
@@ -202,6 +217,43 @@ impl SmbConnectionService {
         }
 
         Ok(())
+    }
+
+    pub(crate) fn remember_auto_connected_impl(
+        store: &dyn SmbStore,
+        server: &str,
+        share: &str,
+    ) -> Result<(), AppError> {
+        if store
+            .load_all()
+            .iter()
+            .any(|p| matches_endpoint(p, server, share))
+        {
+            return Ok(());
+        }
+        Self::add_impl(
+            store,
+            &SmbConnectResult {
+                server: server.to_string(),
+                share: share.to_string(),
+                credential: None,
+                save_credentials: false,
+            },
+        )
+    }
+
+    pub(crate) fn has_saved_credential_impl(
+        store: &dyn SmbStore,
+        server: &str,
+        share: &str,
+    ) -> bool {
+        let profiles = store.load_all();
+        let profile = profiles
+            .iter()
+            .find(|p| matches_endpoint(p, server, share))
+            .cloned()
+            .unwrap_or_else(|| smb_endpoint_profile(server, share));
+        store.load_credential(&profile).is_some()
     }
 
     pub(crate) fn remove_impl(
@@ -581,6 +633,56 @@ mod tests {
         SmbConnectionService::add_impl(&store, &make_connect_result("srv", "share")).unwrap();
 
         assert_eq!(saved_password(&store, "srv", "share"), None);
+    }
+
+    /// remember_auto_connected(): 既存プロファイルがあれば username も保存済み資格情報も残す
+    #[test]
+    fn auto_connect_keeps_existing_profile_and_credential() {
+        let store = MockSmbStore::default();
+        SmbConnectionService::add_impl(
+            &store,
+            &make_connect_result_with_creds("srv", "share", "alice", "saved"),
+        )
+        .unwrap();
+
+        SmbConnectionService::remember_auto_connected_impl(&store, "srv", "share").unwrap();
+
+        let profiles = store.load_all();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].username.as_deref(), Some("alice"));
+        assert_eq!(
+            saved_password(&store, "srv", "share").as_deref(),
+            Some("saved")
+        );
+    }
+
+    /// remember_auto_connected(): 未登録の接続先なら匿名プロファイルを追加する
+    #[test]
+    fn auto_connect_adds_profile_when_absent() {
+        let store = MockSmbStore::default();
+
+        SmbConnectionService::remember_auto_connected_impl(&store, "srv", "share").unwrap();
+
+        let profiles = store.load_all();
+        assert_eq!(profiles.len(), 1);
+        assert!(profiles[0].username.is_none());
+    }
+
+    /// has_saved_credential(): 保存済みなら true、「保存しない」で入れ直した後は false
+    #[test]
+    fn has_saved_credential_reflects_store() {
+        let store = MockSmbStore::default();
+        assert!(!SmbConnectionService::has_saved_credential_impl(
+            &store, "srv", "share"
+        ));
+        SmbConnectionService::add_impl(
+            &store,
+            &make_connect_result_with_creds("srv", "share", "alice", "pw"),
+        )
+        .unwrap();
+        assert!(SmbConnectionService::has_saved_credential_impl(
+            &store, "srv", "share"
+        ));
     }
 
     /// reconnect(): username 無し（匿名）なら credential 無しで接続する

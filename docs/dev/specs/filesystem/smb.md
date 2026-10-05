@@ -52,10 +52,12 @@ SmbConnectionManager::connect()        ← Win32 WNetAddConnection2W
     ↓ 成功
 SmbConnectionService::add()
     ├─ connections/smb.json に ConnectionProfile を保存（ユーザー名・ドメイン等）
-    └─ save_credentials=true の場合のみ
-        └─ SmbConnectionRepository::save_credential()
-               └─ Credential::UsernamePassword を CryptProtectData で暗号化
-                  → %APPDATA%/nextfiler/smb_{server}_{share}.dat
+    ├─ save_credentials=true の場合
+    │   └─ SmbConnectionRepository::save_credential()
+    │          └─ Credential::UsernamePassword を CryptProtectData で暗号化
+    │             → %APPDATA%/nextfiler/smb_{server}_{share}.dat
+    └─ それ以外（「保存しない」・匿名）
+        └─ SmbConnectionRepository::delete_credential()   ← 同じ接続先の古い .dat を消す（§4.2, #2480）
 ```
 
 ### 2.2 手動再接続（接続管理ダイアログ）
@@ -87,6 +89,9 @@ SmbConnectionManager::connect()        ← 復元した資格情報で再接続
 接続ダイアログは一覧ダイアログを親にして**直に入れ子で**開く（［新規］も同じ `prompt_and_connect` を通る）。
 一覧ダイアログの wndproc は `&mut WindowState` を握らないので #1940 の借用の重なりは起きず、
 `ModalDialogKind::SmbConnect` の投函（メイン窓を親にし、接続後にペインを移動する）は使わない。
+
+再入力ダイアログの server / share も編集できる。書き換えて接続すると、`add` は別の接続先として**新しい行を足し**、
+元の行はそのまま残る（元の接続先の設定を消すのは［削除］だけ）。
 
 **起動時の自動再接続は無い**（#135 の要件では「オプション」で、実装されていない）。
 
@@ -214,7 +219,15 @@ pub struct ConnectionProfile {
 同じ接続先の既存ファイルは**削除される**（`SmbConnectionService::add`。「保存しない」は状態の宣言で、
 古い資格情報を残すと次の［再接続］がそれを優先して再び失敗するため。SFTP / FTP と同じ規約, #2480）。
 キーは接続先だけで決まり username を含まないので、username を変えて入れ直しても同じファイルが消える。
-UNC の自動接続（`ensure_smb_connected`）が資格情報なしで成功した場合も同じく削除される。
+
+UNC の自動接続（`ensure_smb_connected`）が資格情報なしで成功した場合は `add` を通らず
+`SmbConnectionService::remember_auto_connected` で記録する。**同じ接続先のプロファイルが既にあれば何もしない**
+（username も .dat も残す）。利用者は UNC を開いただけで資格情報について何も宣言しておらず、OS 側に残った接続や
+ログオン資格情報で匿名の connect が通ったときに保存済みのパスワードを消してはならないため（#2480）。
+
+接続ダイアログを再入力のために開き直すとき、「保存する」の初期チェックは、［再接続］の初回ならその接続先に .dat が
+在るか、2 回目以降なら直前の入力に従う。既定値のまま押しただけで、保存を選んでいた接続が「保存しない」へ変わらない
+ようにするため。
 
 ---
 
