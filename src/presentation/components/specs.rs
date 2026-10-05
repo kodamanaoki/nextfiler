@@ -63,6 +63,32 @@ pub enum DropEffectKind {
     Default,
 }
 
+/// 右ドラッグのドロップ時メニュー（#590）で選べる項目（#2447）。ドラッグ元が許す効果
+/// （OLE の `dwOKEffects`）と、宛先・ソースの都合（ショートカットはローカル宛先限定）の両方で絞る。
+/// 選べない項目は無効（淡色）表示にする。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DropMenuItems {
+    pub copy: bool,
+    pub move_: bool,
+    pub link: bool,
+}
+
+/// 一覧（ツリーも同じビュー）からドラッグを始めるときの運び方（#2447）。
+/// `FileOperationController::drag_start_plan` が選択から決め、`item_list_view::dnd` が従う。
+#[derive(Debug, PartialEq, Eq)]
+pub enum DragStartPlan {
+    /// 全項目がローカル物理パス。`CF_HDROP`（シェル製 `IDataObject`）で OLE ドラッグを始め、
+    /// ドラッグ元として `ok_effects` だけを許す（動かせない出所はコピーとリンクだけ）。
+    Local {
+        paths: Vec<std::path::PathBuf>,
+        ok_effects: windows::Win32::System::Ole::DROPEFFECT,
+    },
+    /// 非ローカル（クラウド／アーカイブ）。遅延レンダリングの仮想ドラッグを試みる（#597）。
+    Virtual,
+    /// OLE を始めず手動の内部 D&D へ回す。
+    Manual,
+}
+
 /// ドロップの宛先の指し方（#1730）。
 ///
 /// D&D の門番（`FileOperationController` の `resolve_drop_target` とそれを引く 4 か所）は

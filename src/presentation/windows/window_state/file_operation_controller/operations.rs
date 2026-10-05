@@ -14,7 +14,9 @@ use crate::domain::file_system::{
 };
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::components::specs::{DropDestination, DropEffectKind, PendingDrop};
+use crate::presentation::components::specs::{
+    DragStartPlan, DropDestination, DropEffectKind, DropMenuItems, PendingDrop,
+};
 use crate::presentation::dialogs::file_operation_dialog::CompressChoice;
 use crate::presentation::itemviews::clipboard::path_text::{
     PathFormat, PathFormatter, PathTextKind, SelectedEntry,
@@ -5468,12 +5470,12 @@ impl FileOperationController {
 
     /// 右ボタンドラッグのドロップ時メニュー（#590）。コピー/移動/ショートカット作成/キャンセルを
     /// `(screen_x, screen_y)` に表示し、選択された効果を返す（キャンセル／閉じたら `None`）。
-    /// `allow_link` が false ならショートカット項目を無効表示する。
+    /// `items` で選べない項目（ドラッグ元が許さない効果・ショートカット不適格, #2447）は無効表示にする。
     pub fn show_drop_menu(
         window: HWND,
         screen_x: i32,
         screen_y: i32,
-        allow_link: bool,
+        items: DropMenuItems,
         style: Option<crate::presentation::components::popup_menu::MenuPopupStyle>,
     ) -> Option<DropEffectKind> {
         use crate::presentation::components::menu_builder::MenuBuilder;
@@ -5488,14 +5490,17 @@ impl FileOperationController {
         if let Some(style) = style {
             builder = builder.with_style(style);
         }
-        let mut builder = builder
-            .add_item(ID_COPY, &crate::fl!("drag-menu-copy"))
-            .add_item(ID_MOVE, &crate::fl!("drag-menu-move"));
-        builder = if allow_link {
-            builder.add_item(ID_LINK, &crate::fl!("drag-menu-shortcut"))
-        } else {
-            builder.add_disabled_item(ID_LINK, &crate::fl!("drag-menu-shortcut"))
-        };
+        for (id, enabled, label) in [
+            (ID_COPY, items.copy, crate::fl!("drag-menu-copy")),
+            (ID_MOVE, items.move_, crate::fl!("drag-menu-move")),
+            (ID_LINK, items.link, crate::fl!("drag-menu-shortcut")),
+        ] {
+            builder = if enabled {
+                builder.add_item(id, &label)
+            } else {
+                builder.add_disabled_item(id, &label)
+            };
+        }
         let builder = builder
             .add_separator()
             .add_item(ID_CANCEL, &crate::fl!("drag-menu-cancel"));
@@ -5932,6 +5937,27 @@ impl FileOperationController {
             policy,
             confirm_with,
         }))
+    }
+
+    /// 一覧からドラッグを始めるときの運び方（#2447）。
+    ///
+    /// 同期フォルダーのルート（`sync://` 一覧の行・ツリーの同期ノード, #2440）は動かせないので、
+    /// OLE ドラッグはコピーとリンクだけを許して始める——ドロップ先（Explorer も自前の
+    /// `ExternalDropTarget` も）はこの許可で効果を絞る。ローカルパスで運べない同期ルートは
+    /// 仮想ドラッグにも回さない（`sync://` では `drag_source_virtual_entries` がセクション疑似 FS を
+    /// 出所にして壊れる）ので手動の内部 D&D（門番は `drop_effect_at` / `handle_internal_drop`）。
+    pub fn drag_start_plan(state: &WindowState) -> DragStartPlan {
+        let synced = Self::synced_root_selection(state);
+        match Self::drag_source_local_paths(state) {
+            Some(paths) => DragStartPlan::Local {
+                paths,
+                ok_effects: crate::presentation::itemviews::drag_source::file_drag_ok_effects(
+                    !synced,
+                ),
+            },
+            None if synced => DragStartPlan::Manual,
+            None => DragStartPlan::Virtual,
+        }
     }
 
     /// NextFiler → 外部ドラッグ（#589）のソース。現在の選択が **全てローカル物理パス**のときだけ
@@ -15515,6 +15541,85 @@ mod tests {
             FileOperationController::drag_source_local_paths(&state),
             Some(vec![PathBuf::from(SYNC_ROOT_A), PathBuf::from(SYNC_ROOT_B)])
         );
+    }
+
+    /// `sync://` 一覧の行のドラッグはコピーとリンクだけを許して OLE で始め、通常のローカル
+    /// 一覧は移動も許す（#2447）。**落ちる条件**: 同期ルートのドラッグに MOVE が混ざる・
+    /// 同期判定が配線から外れる（ドロップ先は許可で絞るので、既定の移動で同期ルートが動く）、
+    /// 通常のドラッグから MOVE が落ちる（OLE が内部 move を NONE へマスクする）。
+    #[test]
+    fn drag_start_plan_restricts_synced_rows_to_copy_and_link() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+
+        let (state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A, SYNC_ROOT_B]);
+        assert_eq!(
+            FileOperationController::drag_start_plan(&state),
+            DragStartPlan::Local {
+                paths: vec![PathBuf::from(SYNC_ROOT_A), PathBuf::from(SYNC_ROOT_B)],
+                ok_effects: DROPEFFECT_COPY | DROPEFFECT_LINK,
+            }
+        );
+
+        // 対照: 同期でない通常のローカル一覧の行は移動も許す。
+        let (state, _dialogs) = cross_fs_source_state_observing_dialogs(
+            Arc::new(MockFileSystem::new(vec![])),
+            VirtualPath::from_physical(PathBuf::from(r"C:\src")),
+            &[r"C:\src\a"],
+            None,
+        );
+        assert_eq!(
+            FileOperationController::drag_start_plan(&state),
+            DragStartPlan::Local {
+                paths: vec![PathBuf::from(r"C:\src\a")],
+                ok_effects: DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+            }
+        );
+    }
+
+    /// ツリーの同期ノード（#2440 / #2449 の `is_synced_section_node`）から掴んだドラッグも、
+    /// 一覧と同じ判定でコピーとリンクだけを許す（#2447）。アクティブペインが非ローカルで
+    /// `CF_HDROP` を作れないときは、同期ノードなら手動の内部 D&D、そうでなければ仮想ドラッグ。
+    ///
+    /// **落ちる条件**: 同期の判定が一覧側（カレントが `sync://`）だけに残りツリーから全許可で
+    /// 運べる、`Manual` の分岐が消えて同期ルートが仮想ドラッグ（セクション疑似 FS を出所に
+    /// して壊れる）へ落ちる、実階層のノードまで移動を禁じる。
+    #[test]
+    fn drag_start_plan_restricts_synced_tree_nodes_to_copy_and_link() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+
+        let (state, _dialogs) = synced_tree_state(false);
+        assert_eq!(
+            FileOperationController::drag_start_plan(&state),
+            DragStartPlan::Local {
+                paths: vec![PathBuf::from(SYNC_ROOT_A)],
+                ok_effects: DROPEFFECT_COPY | DROPEFFECT_LINK,
+            }
+        );
+        // 対照: 実階層のノードは移動も許す。
+        let (state, _dialogs) = synced_tree_state(true);
+        assert_eq!(
+            FileOperationController::drag_start_plan(&state),
+            DragStartPlan::Local {
+                paths: vec![PathBuf::from(r"C:\dir\sub")],
+                ok_effects: DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+            }
+        );
+
+        // アクティブペインが非ローカル（共有ローカル FS と別の FS）で `CF_HDROP` を作れない。
+        let non_local = |real: bool| {
+            let (mut state, _dialogs) = synced_tree_state(real);
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .navigator
+                .set_current_fs_for_test(Arc::new(MockFileSystem::new(vec![])));
+            FileOperationController::drag_start_plan(&state)
+        };
+        assert_eq!(non_local(false), DragStartPlan::Manual);
+        assert_eq!(non_local(true), DragStartPlan::Virtual);
     }
 
     /// `sync://` 一覧からのドロップは既定がコピーで、移動は不可（#2440）。凍結ソースも同じ。

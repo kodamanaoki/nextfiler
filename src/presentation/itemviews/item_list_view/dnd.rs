@@ -12,6 +12,7 @@
 //! 側に残す。`wnd_proc` からは `pub(super)` の各ハンドラーを呼ぶ。
 
 use super::*;
+use crate::presentation::components::specs::DragStartPlan;
 
 /// ドラッグ滞留で発火するスプリングローディングの対象（#590 / #902）。`ILVM_DRAG_OVER` で
 /// カーソル直下から求め、変わるたび `SPRING_TIMER_ID` を張り直す。
@@ -166,29 +167,30 @@ pub(super) fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
 
 /// [`try_begin_external_drag`] の本体（武装の管理を除いた部分）。
 fn run_external_drag(hwnd: HWND, right: bool) -> bool {
-    // 同期フォルダーのルート（`sync://` 一覧の行・ツリーの同期ノード, #2440）は OLE ドラッグを
-    // 始めず、手動の内部 D&D へ回す（`false`）。自前のドロップ先（`ExternalDropTarget`）は
-    // ドラッグ元の許す操作を見ず `external_drop_effect_at` で既定（同一ボリュームなら移動）を
-    // 決めるので、`CF_HDROP` のドラッグを始めると移動の門番（`drop_effect_at` /
-    // `handle_internal_drop`）を迂回して同期ルートが動く。また `sync://` では
-    // `drag_source_virtual_entries` がセクション疑似 FS を出所にして壊れる。外部（Explorer）への
-    // ドラッグはこの一覧では提供しない。右ドラッグも同じ（何も始まらない）。
-    if with_window_state(hwnd, |_p, state| {
-        FileOperationController::synced_root_selection(state)
-    }) == Some(true)
-    {
+    // 運び方（とドラッグ元として許す効果）は選択から決める（#2447。同期ルートはコピーと
+    // リンクだけ）。判断は `drag_start_plan` に集め、ここは従うだけ。
+    let Some(plan) = with_window_state(hwnd, |_p, state| {
+        FileOperationController::drag_start_plan(state)
+    }) else {
         return false;
-    }
-    // ローカルソース: `CF_HDROP`（物理パス）でシェル製 IDataObject を起動（#589）。
-    if let Some(Some(paths)) = with_window_state(hwnd, |_p, state| {
-        FileOperationController::drag_source_local_paths(state)
-    }) {
-        let needs_delete =
-            crate::presentation::itemviews::drag_source::run_file_drag(hwnd, &paths, right);
-        if needs_delete {
-            FileOperationController::remove_moved_out_sources(&paths);
+    };
+    match plan {
+        DragStartPlan::Manual => return false,
+        // ローカルソース: `CF_HDROP`（物理パス）でシェル製 IDataObject を起動（#589）。
+        DragStartPlan::Local { paths, ok_effects } => {
+            // 始められなかった（親フォルダーの違う項目の混在などでシェル製 `IDataObject` を
+            // 作れない）ら `false` で手動の内部 D&D へ回す。黙って何も起きないよりよい。
+            let Some(needs_delete) = crate::presentation::itemviews::drag_source::run_file_drag(
+                hwnd, &paths, right, ok_effects,
+            ) else {
+                return false;
+            };
+            if needs_delete {
+                FileOperationController::remove_moved_out_sources(&paths);
+            }
+            return true;
         }
-        return true;
+        DragStartPlan::Virtual => {}
     }
 
     // 非ローカルソース（クラウド／アーカイブ）: 遅延レンダリングの独自 IDataObject を起動（#597）。
