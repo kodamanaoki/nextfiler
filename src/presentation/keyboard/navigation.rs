@@ -540,15 +540,16 @@ impl KeyboardHandler {
                 }
                 return SmbStep::Connected;
             }
-            Err(crate::domain::error::AppError::SmbAuthError { .. })
-            | Err(crate::domain::error::AppError::SmbConnectionError {
-                win32_code: Some(5),
-                ..
-            })
-            | Err(crate::domain::error::AppError::SmbConnectionError {
-                win32_code: Some(67),
-                ..
-            }) => {
+            Err(e)
+                if crate::application::smb_connection_service::is_smb_auth_failure(&e)
+                    || matches!(
+                        e,
+                        crate::domain::error::AppError::SmbConnectionError {
+                            win32_code: Some(67),
+                            ..
+                        }
+                    ) =>
+            {
                 // 認証が必要、または共有名が誤っている → 接続ダイアログへフォールスルー
                 log::info!(
                     "SMB auto-connect requires credentials: \\\\{}\\{}",

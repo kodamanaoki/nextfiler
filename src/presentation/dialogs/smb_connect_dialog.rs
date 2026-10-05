@@ -6,9 +6,9 @@ use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, ES_AUTOHSCROLL, ES_PASSWORD, GetDlgItem,
-    GetWindowTextLengthW, GetWindowTextW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos,
-    SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, ES_AUTOHSCROLL, ES_PASSWORD,
+    GetDlgItem, GetWindowTextLengthW, GetWindowTextW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
     WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 
@@ -78,14 +78,51 @@ const ALL_CONTROL_IDS: [i32; 14] = [
 ];
 
 pub use crate::application::smb_connection_service::SmbConnectResult;
+use crate::domain::connection_profile::ConnectionProfile;
+
+/// 接続ダイアログへ渡す初期値。パスワードは持たない（再入力させる）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SmbConnectInitial {
+    pub server: String,
+    pub share: String,
+    pub username: Option<String>,
+    pub domain: Option<String>,
+}
+
+impl SmbConnectInitial {
+    /// 保存済みプロファイルから初期値を組む（［再接続］が認証で失敗した後の再入力用）。
+    pub fn from_profile(p: &ConnectionProfile) -> Self {
+        Self {
+            server: p.host.clone(),
+            share: p.path.clone().unwrap_or_default(),
+            username: p.username.clone(),
+            domain: p.domain.clone(),
+        }
+    }
+
+    /// 直前の入力結果から初期値を組む（認証失敗後の再入力用）。
+    pub fn from_result(r: &SmbConnectResult) -> Self {
+        let (username, domain) = match &r.credential {
+            Some(Credential::UsernamePassword {
+                username, domain, ..
+            }) => (Some(username.clone()), domain.clone()),
+            _ => (None, None),
+        };
+        Self {
+            server: r.server.clone(),
+            share: r.share.clone(),
+            username,
+            domain,
+        }
+    }
+}
 
 struct DialogState {
     result: Option<SmbConnectResult>,
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
-    initial_server: String,
-    initial_share: String,
+    initial: SmbConnectInitial,
 }
 
 impl DialogState {
@@ -231,6 +268,15 @@ impl DialogState {
         }
     }
 
+    fn set_edit_text(window: HWND, ctrl_id: i32, text: &str) {
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+                let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = SetWindowTextW(ctrl, windows::core::PCWSTR(wide.as_ptr()));
+            }
+        }
+    }
+
     fn get_edit_text(window: HWND, ctrl_id: i32) -> String {
         unsafe {
             let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) else {
@@ -357,26 +403,29 @@ impl DialogHandler for DialogState {
             return LRESULT(0);
         }
         // 初期値をエディットコントロールに設定する
-        unsafe {
-            if !self.initial_server.is_empty()
-                && let Ok(ctrl) = GetDlgItem(Some(window), ID_SERVER_EDIT)
-            {
-                let wide: Vec<u16> = self
-                    .initial_server
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let _ = SetWindowTextW(ctrl, windows::core::PCWSTR(wide.as_ptr()));
+        if !self.initial.server.is_empty() {
+            Self::set_edit_text(window, ID_SERVER_EDIT, &self.initial.server);
+        }
+        if !self.initial.share.is_empty() {
+            Self::set_edit_text(window, ID_SHARE_EDIT, &self.initial.share);
+        }
+        // username があれば認証情報欄を開いて埋め、パスワードへフォーカスする。
+        // パスワードと「保存する」は触らない（空・未チェックのまま再入力させる）。
+        if let Some(username) = &self.initial.username {
+            unsafe {
+                if let Ok(ctrl) = GetDlgItem(Some(window), ID_USE_CREDS) {
+                    SendMessageW(ctrl, BM_SETCHECK, Some(WPARAM(BST_CHECKED as usize)), None);
+                }
             }
-            if !self.initial_share.is_empty()
-                && let Ok(ctrl) = GetDlgItem(Some(window), ID_SHARE_EDIT)
-            {
-                let wide: Vec<u16> = self
-                    .initial_share
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let _ = SetWindowTextW(ctrl, windows::core::PCWSTR(wide.as_ptr()));
+            Self::set_cred_fields_enabled(window, true);
+            Self::set_edit_text(window, ID_USER_EDIT, username);
+            if let Some(domain) = &self.initial.domain {
+                Self::set_edit_text(window, ID_DOMAIN_EDIT, domain);
+            }
+            unsafe {
+                if let Ok(ctrl) = GetDlgItem(Some(window), ID_PASS_EDIT) {
+                    let _ = SetFocus(Some(ctrl));
+                }
             }
         }
         LRESULT(0)
@@ -532,12 +581,12 @@ pub struct SmbConnectDialog;
 impl SmbConnectDialog {
     /// モーダルダイアログを表示する。
     /// OKが押されて検証に成功すれば `Some(result)`、それ以外は `None`。
-    /// `initial_server` / `initial_share` を指定すると対応フィールドに初期値が入力される。
+    /// `initial` の各フィールドが対応する入力欄の初期値になる。`username` が `Some` なら
+    /// 認証情報欄を開いて埋め、パスワード欄へフォーカスする（パスワードは常に空）。
     pub fn show(
         parent: HWND,
         h_font: HFONT,
-        initial_server: Option<&str>,
-        initial_share: Option<&str>,
+        initial: &SmbConnectInitial,
     ) -> Option<SmbConnectResult> {
         // 親ウィンドウのDPIを取得し、コントロールとウィンドウサイズをスケーリングする
         let dpi = unsafe { GetDpiForWindow(parent) };
@@ -548,8 +597,7 @@ impl SmbConnectDialog {
             h_font,
             owned_font: None,
             dpi,
-            initial_server: initial_server.unwrap_or("").to_string(),
-            initial_share: initial_share.unwrap_or("").to_string(),
+            initial: initial.clone(),
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
@@ -581,5 +629,68 @@ impl SmbConnectDialog {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(username: Option<&str>, domain: Option<&str>) -> ConnectionProfile {
+        ConnectionProfile {
+            scheme: "smb".to_string(),
+            host: "srv".to_string(),
+            port: None,
+            path: Some("share".to_string()),
+            username: username.map(str::to_string),
+            domain: domain.map(str::to_string),
+            display_name: None,
+            credential_kind: None,
+        }
+    }
+
+    /// プロファイルの server / share / username / domain をそのまま写す。匿名なら None
+    #[test]
+    fn smb_connect_initial_from_profile_copies_identity() {
+        let got = SmbConnectInitial::from_profile(&profile(Some("alice"), Some("CORP")));
+        assert_eq!(
+            got,
+            SmbConnectInitial {
+                server: "srv".into(),
+                share: "share".into(),
+                username: Some("alice".into()),
+                domain: Some("CORP".into()),
+            }
+        );
+
+        let anon = SmbConnectInitial::from_profile(&profile(None, None));
+        assert_eq!(anon.username, None);
+        assert_eq!(anon.domain, None);
+        assert_eq!(anon.server, "srv");
+        assert_eq!(anon.share, "share");
+    }
+
+    /// 入力結果からは認証情報の username / domain だけを引き継ぐ
+    #[test]
+    fn smb_connect_initial_from_result_copies_username_and_domain() {
+        let r = SmbConnectResult {
+            server: "srv".into(),
+            share: "share".into(),
+            credential: Some(Credential::UsernamePassword {
+                username: "bob".into(),
+                domain: Some("D".into()),
+                password: "pw".into(),
+            }),
+            save_credentials: true,
+        };
+        let got = SmbConnectInitial::from_result(&r);
+        assert_eq!(got.username.as_deref(), Some("bob"));
+        assert_eq!(got.domain.as_deref(), Some("D"));
+
+        let anon = SmbConnectResult {
+            credential: None,
+            ..r
+        };
+        assert_eq!(SmbConnectInitial::from_result(&anon).username, None);
     }
 }
