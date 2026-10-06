@@ -1,5 +1,6 @@
 pub mod acl;
 pub mod auth;
+pub mod bulk_dir_spec;
 pub mod cloud_web_url;
 pub mod config;
 pub mod confirm_policy;
