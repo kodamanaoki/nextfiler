@@ -30,6 +30,7 @@ impl FileOperationLogic {
             op::FIND_DUPLICATES => crate::fl!("op-find-duplicates-title"),
             op::COLLECT_FILTERED_DELETE => crate::fl!("op-filtered-delete-scan-title"),
             op::EXPORT_LIST => crate::fl!("op-export-list-title"),
+            op::COPY_DIR_TREE => crate::fl!("op-copy-dir-tree-title"),
             op::COMPARE_CONTENT => crate::fl!("op-compare-content-title"),
             op::FETCH_FOR_DIFF => crate::fl!("op-fetch-for-diff-title"),
             // 利用者が起こす操作なのに未知へ落ちていた 3 つ（#2020）。ジョブ履歴の種別は
@@ -81,6 +82,7 @@ mod tests {
             (op::FIND_DUPLICATES, "op-find-duplicates-title"),
             (op::COLLECT_FILTERED_DELETE, "op-filtered-delete-scan-title"),
             (op::EXPORT_LIST, "op-export-list-title"),
+            (op::COPY_DIR_TREE, "op-copy-dir-tree-title"),
             (op::COMPARE_CONTENT, "op-compare-content-title"),
             (op::FETCH_FOR_DIFF, "op-fetch-for-diff-title"),
             (op::UPDATE_TIMESTAMPS, "dialog-timestamp-title"),

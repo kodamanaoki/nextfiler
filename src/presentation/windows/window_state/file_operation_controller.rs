@@ -1,4 +1,5 @@
 mod context;
+mod copy_dir_tree;
 pub(super) mod filtered_delete;
 mod folder_registration;
 mod operations;
@@ -274,6 +275,19 @@ impl FileOperationController {
                 .clone()
         });
 
+        // フォルダー構造のコピー（#1365）の結果。取り出しはどの結末でも行い、エントリを残さない。
+        // クリップボードへの設定とトーストは進捗ダイアログを閉じた後（この関数の末尾）。
+        let dir_tree = state
+            .ui
+            .pending_copy_dir_tree
+            .remove(&job_id)
+            .map(|outcome| {
+                outcome
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            });
+
         // フォルダー比較の内容比較（#1349）の完了。取り出しはどの結末でも行い、エントリを
         // 残さない。マークは進捗ダイアログを閉じた後（この関数の末尾）。
         let compared = state.ui.pending_compare_mark.remove(&job_id);
@@ -415,6 +429,14 @@ impl FileOperationController {
             super::ListExportController::on_complete(state, pending, &result);
         }
 
+        // フォルダー構造のコピー（#1365）。**成功のときだけ**クリップボードへ載せる——失敗は
+        // エラー通知（汎用経路）が、キャンセルは利用者の意思が表している。
+        if let Some(outcome) = dir_tree
+            && result.is_ok()
+        {
+            Self::finish_copy_dir_tree(state, window, &outcome);
+        }
+
         // 一括フォルダー作成（#1365）の結果を知らせる。キャンセルは利用者の意思なので重ねない。
         if let Some(outcome) = create_dirs
             && !matches!(result, Err(AppError::OperationCancelled))
@@ -503,6 +525,39 @@ impl FileOperationController {
             && result.is_ok()
         {
             Self::enter_created_dir(state, window, pending, created);
+        }
+    }
+
+    /// フォルダー構造のコピー（#1365）の完了処理。行が無ければクリップボードに触れずに知らせ、
+    /// あれば CRLF 連結でテキストとして載せる。読めなかった枝があれば、その数を添えた警告にする
+    /// （載せた構造は**不完全**で、黙って成功と言ってはいけない）。
+    fn finish_copy_dir_tree(
+        state: &mut WindowState,
+        window: HWND,
+        outcome: &crate::application::job_manager::CopyDirTreeOutcome,
+    ) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        let options = if outcome.lines.is_empty() {
+            ToastOptions::info(crate::fl!("toast-dir-tree-empty"))
+        } else if !crate::presentation::itemviews::clipboard::set_clipboard_text(
+            window,
+            &copy_dir_tree::join_lines(&outcome.lines),
+        ) {
+            ToastOptions::warning(crate::fl!("toast-clipboard-failed"))
+        } else if outcome.unreadable > 0 {
+            ToastOptions::warning(crate::fl!(
+                "toast-dir-tree-copied-partial",
+                count = outcome.lines.len(),
+                unreadable = outcome.unreadable
+            ))
+        } else {
+            ToastOptions::info(crate::fl!(
+                "toast-dir-tree-copied",
+                count = outcome.lines.len()
+            ))
+        };
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(options);
         }
     }
 
@@ -1305,6 +1360,7 @@ mod tests {
             pending_duplicate_scan: Default::default(),
             pending_export_list: Default::default(),
             pending_create_dirs: Default::default(),
+            pending_copy_dir_tree: Default::default(),
             pending_compare_mark: Default::default(),
             pending_diff_fetch: Default::default(),
             pending_filtered_delete: Default::default(),

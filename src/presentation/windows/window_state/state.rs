@@ -418,6 +418,12 @@ pub struct UIState {
         JobId,
         std::sync::Arc<std::sync::Mutex<crate::application::job_manager::CreateDirsOutcome>>,
     >,
+    /// 実行中のフォルダー構造のコピー（#1365）ごとの結果の受け皿。完了通知
+    /// （`op_type = COPY_DIR_TREE`）でこのエントリを引き、行をクリップボードへ載せる。
+    pub pending_copy_dir_tree: HashMap<
+        JobId,
+        std::sync::Arc<std::sync::Mutex<crate::application::job_manager::CopyDirTreeOutcome>>,
+    >,
     /// 実行中のフォルダー比較の内容比較ジョブ（#1349）ごとの索引・条件・投入時の一覧。完了通知
     /// （`op_type = COMPARE_CONTENT`）でこのエントリを引き、一致した組を記録してマークする。
     pub pending_compare_mark:

@@ -325,6 +325,11 @@ dispatch_commands! {
         FileOperationController::handle_copy_path_format(state, window, PathFormat::Short83);
     }
 
+    // フォルダー構造のコピー（#1365）。列挙はジョブで、クリップボードへ載せるのは完了通知。
+    menu::IDM_COPY_DIR_TREE => {
+        FileOperationController::handle_copy_dir_tree(state);
+    }
+
     menu::IDM_EDIT_DELETE => {
         FileOperationController::handle_delete_paths(state, window);
     }

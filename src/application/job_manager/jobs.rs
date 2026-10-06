@@ -5235,6 +5235,131 @@ impl FileJob for ExportListJob {
 }
 
 // ============================================================================
+// フォルダー構造のコピー（#1365）
+// ============================================================================
+
+/// [`CopyDirTreeJob`] へ渡す起点 1 件。
+pub struct DirTreeRoot {
+    /// 出力の相対パスの先頭になる名前（`emit_self` のとき、この起点自身の行にもなる）。
+    /// 一覧の行・ツリーのノードの表示名で、`path` から引き算で作らない。
+    pub name: String,
+    /// 配下を列挙する FS。
+    pub fs: Arc<dyn FileSystem>,
+    /// 列挙の起点の FS 上のパス（FS 境界形）。
+    pub path: PathBuf,
+    /// 起点自身の行を出すか。選択フォルダーは出し、「カレントの配下全体」ではカレント自身を出さない。
+    pub emit_self: bool,
+    /// 配下へ降りるか。reparse point の起点は行だけ出して降りない（配下の判定と同じ規則）。
+    pub descend: bool,
+}
+
+/// [`CopyDirTreeJob`] の結果。UI スレッドが完了時に読み出してクリップボードへ載せる。
+#[derive(Clone, Debug, Default)]
+pub struct CopyDirTreeOutcome {
+    /// 相対パスの行（`\` 区切り、深さ優先、同じ親の下は名前の小文字順）。
+    pub lines: Vec<String>,
+    /// 列挙に失敗して飛ばした枝の数。
+    pub unreadable: usize,
+}
+
+/// 配下のフォルダーだけを相対パスの行として集めるジョブ（クリップボードへ載せるのは UI 側）。
+///
+/// 読み取りのみ（`ExportListJob` と同じ理由で `GenericNoRefresh` / Concurrent レーン）。走査の規則は
+/// [`ExportListJob::walk_children`] と同じ——深さ優先、名前の小文字順、`..` 除外、reparse point へは
+/// 降りない（行自体は出す）、子の FS 上のパスは列挙が返した `item.path` をそのまま使う、枝の
+/// 列挙失敗は `unreadable` に数えて続行する。**違いはファイルを出さないことだけ。**
+///
+/// 相対パスは**辿った名前を `\` で連結して作る**。ID ベースの FS（Google Drive / Box）では
+/// `item.path` が名前の連なりではなく、パスの引き算では作れない。区切りは FS を問わず `\`
+/// （貼り付け先の新規フォルダー作成が階層として読む綴りに揃える）。
+///
+/// 中断・失敗時は `outcome` へ何も書かない（途中までの一覧を完全な構造として載せない）。
+pub struct CopyDirTreeJob {
+    pub roots: Vec<DirTreeRoot>,
+    pub outcome: Arc<Mutex<CopyDirTreeOutcome>>,
+}
+
+impl CopyDirTreeJob {
+    /// `dir` 配下のフォルダーを `prefix` からの相対パスで `lines` へ足す。`prefix` が空なら
+    /// 行は子の名前から始まる。
+    fn walk(
+        fs: &dyn FileSystem,
+        dir: &Path,
+        prefix: &str,
+        ctx: &JobContext,
+        out: &mut CopyDirTreeOutcome,
+    ) -> Result<(), AppError> {
+        if ctx.cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        let mut listing = VecSink::default();
+        match fs.list_directory(dir, &mut listing, Some(ctx.cancellation_token)) {
+            Ok(()) => {}
+            Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
+            Err(e) => {
+                log::warn!("フォルダー構造の列挙に失敗（この枝は飛ばす）: {dir:?}: {e}");
+                out.unreadable += 1;
+                return Ok(());
+            }
+        }
+
+        let mut children: Vec<FileItem> = listing
+            .items
+            .into_iter()
+            .filter(|item| item.file_type != FileType::ParentDir && item.is_dir())
+            .collect();
+        children.sort_by_key(|item| item.name.to_lowercase());
+
+        for item in children {
+            let rel = if prefix.is_empty() {
+                item.name.clone()
+            } else {
+                format!("{prefix}\\{}", item.name)
+            };
+            out.lines.push(rel.clone());
+            if out.lines.len() % EXPORT_PROGRESS_EVERY == 1 {
+                ExportListJob::report_collecting(ctx, out.lines.len());
+            }
+            if !item.is_reparse_point() {
+                Self::walk(fs, &item.path, &rel, ctx, out)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FileJob for CopyDirTreeJob {
+    fn op_type(&self) -> usize {
+        file_op::COPY_DIR_TREE
+    }
+
+    /// 読み取りのみで他のファイル操作をブロックすべきでない（`ExportListJob` と同じ理由）。
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let mut out = CopyDirTreeOutcome::default();
+        for root in &self.roots {
+            if ctx.cancellation_token.load(Ordering::Relaxed) {
+                return Err(AppError::OperationCancelled);
+            }
+            let prefix = if root.emit_self {
+                out.lines.push(root.name.clone());
+                root.name.as_str()
+            } else {
+                ""
+            };
+            if root.descend {
+                Self::walk(root.fs.as_ref(), &root.path, prefix, ctx, &mut out)?;
+            }
+        }
+        *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = out;
+        Ok(())
+    }
+}
+
+// ============================================================================
 // 内容比較（#1349）
 // ============================================================================
 

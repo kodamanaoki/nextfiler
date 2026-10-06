@@ -1,7 +1,8 @@
 use super::FileOperationController;
 use super::context::OperationContext;
+use super::copy_dir_tree::NoTarget;
 use crate::application::batch_rename::{BatchRenameUndo, RenamedEntry};
-use crate::application::job_manager::{DuplicateNameResolveRequest, file_op};
+use crate::application::job_manager::{DirTreeRoot, DuplicateNameResolveRequest, file_op};
 use crate::application::tag_follow::TagSourceKeys;
 use crate::domain::archive_format::{ArchiveFormat, CompressOptions};
 use crate::domain::confirm_policy::ConfirmableOp;
@@ -6335,6 +6336,114 @@ impl FileOperationController {
             PathTextKind::Full,
             &PathFormatter::new(format, crate::infrastructure::win32_path::short_path),
         );
+    }
+
+    /// 配下のフォルダーだけを相対パスの複数行テキストにしてクリップボードへ載せる
+    /// （`IDM_COPY_DIR_TREE`, #1365）。別の場所の［新規フォルダー作成］へ貼り付けると階層ごと
+    /// 作られる（フォルダー構成のテンプレート複製）。
+    ///
+    /// 起点の決め方は [`dir_tree_roots`](Self::dir_tree_roots)。列挙はバックグラウンドの
+    /// ジョブ（UI スレッドで再帰しない）で、クリップボードへの設定とトーストは完了通知
+    /// （`handle_file_op_complete`）が行う。
+    pub fn handle_copy_dir_tree(state: &mut WindowState) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let Ok(roots) = Self::dir_tree_roots(state) else {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::info(crate::fl!("toast-dir-tree-empty")));
+            }
+            return;
+        };
+        let outcome = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::application::job_manager::CopyDirTreeOutcome::default(),
+        ));
+        state.ui.current_op_label =
+            Some(OpLabel::new(crate::fl!("progress-operation-copy-dir-tree")));
+        let outcome_for_job = outcome.clone();
+        // Undo 文脈は登録しない（何も変えない読み取りジョブ）。
+        let job_id = Self::with_job_manager_history(state, None, |jm| {
+            Some(jm.request_copy_dir_tree(roots, outcome_for_job))
+        });
+        if let Some(id) = job_id {
+            state.ui.pending_copy_dir_tree.insert(id, outcome);
+        }
+    }
+
+    /// フォルダー構造のコピー（#1365）の起点を決める。**走査の FS と起点パスは必ず一組で決める**
+    /// （`selection_operation_target` と同じ理由）。
+    ///
+    /// - ツリーフォーカス: 選択ノードが起点（行はノード名から始まる）。
+    /// - 一覧フォーカス: [`dir_tree_targets`](super::copy_dir_tree::dir_tree_targets) の規則。
+    ///   選択フォルダー、または選択が無ければカレントの配下全体（カレント自身は出さない）。
+    ///   「カレント全体」は通常の一覧でしか意味を持たない——検索結果・横断集約一覧・
+    ///   セクション見出しの一覧には「配下」が無いので対象なしにする。選択フォルダーの降り方は
+    ///   一覧エクスポートと同じ `list_export_controller::build_targets`
+    ///   の規則で、降りる手段の無い行（検索結果など）は自身の行だけを出す。
+    fn dir_tree_roots(state: &mut WindowState) -> Result<Vec<DirTreeRoot>, NoTarget> {
+        use super::copy_dir_tree::{DirTreeTargets, dir_tree_targets};
+        use crate::presentation::windows::window_state::list_export_controller::{
+            DescentMode, build_targets,
+        };
+
+        if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
+            let (items, fs) = Self::selection_operation_target(state).ok_or(NoTarget)?;
+            return Ok(items
+                .into_iter()
+                .map(|(path, name)| DirTreeRoot {
+                    name,
+                    fs: fs.clone(),
+                    path,
+                    emit_self: true,
+                    descend: true,
+                })
+                .collect());
+        }
+
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        let pane = &mut state.ui.pane_manager.panes[active_idx];
+        let scope = dir_tree_targets(pane.get_selected_file_items())?;
+        let current = pane.get_current_path().clone();
+        let pane_fs = pane.get_current_fs();
+        let mode = DescentMode::of(&current, pane_fs.clone());
+        match scope {
+            DirTreeTargets::CurrentWhole => match mode {
+                DescentMode::PaneFs(fs) => Ok(vec![DirTreeRoot {
+                    name: String::new(),
+                    fs,
+                    path: current.fs_boundary_path(),
+                    emit_self: false,
+                    descend: true,
+                }]),
+                DescentMode::PerItem | DescentMode::Search => Err(NoTarget),
+            },
+            DirTreeTargets::Folders(dirs) => {
+                let navigator = &mut pane.active_tab_mut().navigator;
+                let (targets, _) =
+                    build_targets(dirs, mode, &current, |vpath| navigator.resolve_fs(vpath));
+                Ok(targets
+                    .into_iter()
+                    .map(|t| {
+                        let descend = !t.item.is_reparse_point();
+                        match t.source {
+                            Some((fs, path)) => DirTreeRoot {
+                                name: t.item.name,
+                                fs,
+                                path,
+                                emit_self: true,
+                                descend,
+                            },
+                            None => DirTreeRoot {
+                                name: t.item.name,
+                                fs: pane_fs.clone(),
+                                path: t.item.path,
+                                emit_self: true,
+                                descend: false,
+                            },
+                        }
+                    })
+                    .collect())
+            }
+        }
     }
 
     /// クリップボードへのパステキスト化（#863）に必要な選択エントリを集める。

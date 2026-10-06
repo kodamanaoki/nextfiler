@@ -635,6 +635,9 @@ define_menu_ids! {
     /// 選択項目のフルパスを 8.3 短縮形式でコピーする（#1413）。短縮名を引けなかった項目は
     /// 元のパスのまま出し、件数をトーストで知らせる。
     IDM_COPY_PATH_SHORT;
+    /// 配下のフォルダーだけを相対パスの複数行テキストでコピーする（#1365）。別の場所の
+    /// ［新規フォルダー作成］へ貼り付けると階層ごと作られる（フォルダー構成のテンプレート複製）。
+    IDM_COPY_DIR_TREE;
 
     /// `O`: 逆ペインをアクティブペインのパスへ合わせる（#869）。2 ペイン表示時のみ有効で、
     /// 遷移は通常のナビゲーション（履歴に積む）として行い、フォーカスとアクティブペインは動かさない。
@@ -1242,7 +1245,7 @@ pub enum MenuNode {
 /// コンテキストメニューの「パスのコピー」サブメニューに並ぶ項目（#863 / #1413）。掲載順そのもの。
 ///
 /// 右クリックメニューの大半は選択やロケーションで中身が変わるため静的なレイアウトを持てないが、
-/// **このサブメニューだけは条件分岐が無く常に同じ 8 項目**なので、[`MENUBAR`] と同じ形で
+/// **このサブメニューだけは条件分岐が無く常に同じ 9 項目**なので、[`MENUBAR`] と同じ形で
 /// 定数として持てる。読み手は `main_window_actions::copy_path_submenu`
 /// （組み立て）と `submenu_access_keys_are_unique` （アクセスキーの重複検査）の 2 つで、
 /// **どちらも同じ 1 本の並びから導く**——書き写す形にすると、項目を足したときに片方だけ
@@ -1259,6 +1262,9 @@ pub const COPY_PATH_SUBMENU: &[MenuNode] = &[
     MenuNode::Item(IDM_COPY_PATH_DOUBLE_BACKSLASH),
     MenuNode::Item(IDM_COPY_PATH_EXTENDED),
     MenuNode::Item(IDM_COPY_PATH_SHORT),
+    MenuNode::Separator,
+    // 実体ではなくフォルダー構成を写す（#1365）。パスの書式違いとは用途が違うので区切る。
+    MenuNode::Item(IDM_COPY_DIR_TREE),
 ];
 
 /// メニューバー 1 個のサブメニュー（トップレベル項目）。
@@ -2041,7 +2047,7 @@ mod tests {
                     MenuNode::Separator => None,
                 })
                 .collect();
-            assert_eq!(submenu.len(), 8, "「パスのコピー」サブメニューの項目数");
+            assert_eq!(submenu.len(), 9, "「パスのコピー」サブメニューの項目数");
             measured += collect_duplicates(
                 locale,
                 "パスのコピー（コンテキスト）",

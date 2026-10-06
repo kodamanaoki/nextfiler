@@ -234,6 +234,8 @@ fn every_job_submission_path_sets_an_operation_label() {
         (OPERATIONS, "open_create_links"),
         // 一括フォルダー作成（#1365）。振り分けた入口はここへ合流して投入する。
         (OPERATIONS, "submit_create_dirs"),
+        // フォルダー構造のコピー（#1365）。読み取りのみの走査ジョブを入口が直接投入する。
+        (OPERATIONS, "handle_copy_dir_tree"),
         (FILE_OPS_PROPERTIES, "open_attribute_change"),
         (FILE_OPS_PROPERTIES, "submit_timestamp_change"),
         // ブロックの解除（#1373）。確認あり／なし両方の入口がここへ合流して投入する。

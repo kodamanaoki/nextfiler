@@ -24,14 +24,15 @@ mod transfer_timestamps;
 pub use diff_fetch::{DiffFetchJob, DiffFetchTarget};
 pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, ContentCompareJob,
-    CopyJob, CreateDirJob, CreateDirsJob, CreateDirsOutcome, CreateFileJob, CreateFromTemplateJob,
-    CreateLinksJob, CreateShortcutsJob, DeleteJob, DuplicateJob, DuplicateNameResolveJob,
-    DuplicateNameResolveRequest, DuplicateScanJob, ExportListJob, ExportOutcome, ExportTarget,
-    ExtractJob, FileHashJob, FileJob, FilteredDeleteScan, FilteredDeleteScanJob, FolderSizeJob,
-    JobContext, JobLane, JoinFilesJob, ListDirectoryJob, MoveJob, PreviewJob, RenameJob,
-    RestoreAllItemsJob, RestoreItemsJob, RoleResolveJob, ShortcutResolveJob,
-    ShortcutResolveRequest, SortJob, SplitFileJob, SyncApplyJob, SyncScanJob, TreeExpansionJob,
-    TreeExpansionProducer, UnblockJob, UndoLinksJob, UpdateTimestampsJob,
+    CopyDirTreeJob, CopyDirTreeOutcome, CopyJob, CreateDirJob, CreateDirsJob, CreateDirsOutcome,
+    CreateFileJob, CreateFromTemplateJob, CreateLinksJob, CreateShortcutsJob, DeleteJob,
+    DirTreeRoot, DuplicateJob, DuplicateNameResolveJob, DuplicateNameResolveRequest,
+    DuplicateScanJob, ExportListJob, ExportOutcome, ExportTarget, ExtractJob, FileHashJob, FileJob,
+    FilteredDeleteScan, FilteredDeleteScanJob, FolderSizeJob, JobContext, JobLane, JoinFilesJob,
+    ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob, RestoreItemsJob,
+    RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob, SplitFileJob,
+    SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UnblockJob, UndoLinksJob,
+    UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -208,6 +209,10 @@ pub mod file_op {
         /// `GenericNoRefresh`。結果（書き出した行数など）は汎用経路の受信側が進捗ダイアログを
         /// 閉じた後に完了トーストへ出す。
         EXPORT_LIST => GenericNoRefresh;
+        /// フォルダー構造のコピー（#1365。Concurrent レーン）。配下のフォルダーだけを相対パスの
+        /// 行として集めるだけで**何も変えない**ので `GenericNoRefresh`。クリップボードへ載せるのは
+        /// 汎用経路の受信側が進捗ダイアログを閉じた後。
+        COPY_DIR_TREE => GenericNoRefresh;
         /// フォルダー比較マークの内容比較ジョブ（#1349。Concurrent レーン）。同名・同サイズの
         /// ファイルの組が内容まで一致するかを段階比較で調べるだけで、**何も変えない**——
         /// `FIND_DUPLICATES` と同じ理由で `GenericNoRefresh`。結果は完了後に UI がマークへ使う。
@@ -1901,6 +1906,18 @@ impl JobManager {
             dest,
             outcome,
         }))
+    }
+
+    /// フォルダー構造のコピー（#1365）の走査を Concurrent レーンに投入する。
+    ///
+    /// 読み取りのみ（`op_type = COPY_DIR_TREE`）。UI スレッドは完了時に `outcome` を読み出して
+    /// クリップボードへ載せる。
+    pub fn request_copy_dir_tree(
+        &self,
+        roots: Vec<DirTreeRoot>,
+        outcome: Arc<std::sync::Mutex<CopyDirTreeOutcome>>,
+    ) -> JobId {
+        self.submit(Box::new(CopyDirTreeJob { roots, outcome }))
     }
 
     /// フォルダー比較マークの内容比較（#1349）を Concurrent レーンに投入する。
