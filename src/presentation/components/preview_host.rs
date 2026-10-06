@@ -401,6 +401,9 @@ struct HostState {
     active_handler: Option<HostedHandler>,
     /// ハンドラー生成の締切と、応答しなかったハンドラーの隔離（#1363）。
     handler_sessions: handler_session::SessionTable,
+    /// 同じハンドラーの生成が上限まで走っていたので保留した、いま映すべき要求（#2482）。
+    /// 先行が決着したら [`resume_pending`] が始めるか、隔離されていればフォールバックへ落とす。
+    pending_handler: Option<PendingHandler>,
     /// 締切の見回りタイマーを張っているか（[`arm_watch`]）。
     watch_armed: bool,
     /// 見回りタイマーを張った回数（張り直しを検出するテスト用）。
@@ -523,6 +526,7 @@ impl PreviewHost {
             content: PreviewContent::Message(String::new()),
             active_handler: None,
             handler_sessions: handler_session::SessionTable::default(),
+            pending_handler: None,
             watch_armed: false,
             #[cfg(test)]
             watch_arm_count: 0,
@@ -714,10 +718,10 @@ impl PreviewHost {
         }
         // SAFETY: state はウィンドウが所有する生存中の Box を指す（UI スレッドのみ）。
         unsafe {
-            (*self.state)
-                .active_handler
-                .as_ref()
-                .is_some_and(|h| !h.shown)
+            let state = &*self.state;
+            // 保留中（#2482）もまだ「読み込み中」を映している。
+            state.pending_handler.is_some()
+                || state.active_handler.as_ref().is_some_and(|h| !h.shown)
         }
     }
 
@@ -916,6 +920,7 @@ impl PreviewHost {
             // Unload をワーカーへ投函する。待たない、#1363）。
             state.handler_sessions.release_current();
             state.active_handler = None;
+            state.pending_handler = None;
             // 別のファイルを映すので、前の内容に対する操作の状態は持ち越さない（#1362）。
             // 画像はフィットへ、検索は閉じて語も捨てる。
             //
@@ -962,7 +967,8 @@ impl PreviewHost {
                             fallback,
                             unresponsive_fallback,
                         },
-                        |rect| {
+                        // 保留（#2482）されると後で呼ばれるので、要るものは持ち込む。
+                        move |rect| {
                             Box::new(handler_session::ComLoader {
                                 host: host.0 as isize,
                                 clsid,
@@ -1394,7 +1400,12 @@ unsafe extern "system" fn preview_wnd_proc(
             // --- IPreviewHandler のワーカー（#1363）---
             handler_session::NFPV_HANDLER_DONE => {
                 if let Some(state) = state_of(hwnd) {
-                    on_handler_done(hwnd, state, wparam.0 as handler_session::SessionId);
+                    on_handler_done(
+                        hwnd,
+                        state,
+                        wparam.0 as handler_session::SessionId,
+                        std::time::Instant::now(),
+                    );
                 }
                 LRESULT(0)
             }
@@ -2514,34 +2525,110 @@ struct HandlerStart {
     unresponsive_fallback: Box<PreviewContent>,
 }
 
+/// ホストのクライアント矩形を受けてローダーを作る（テストでは偽物を返す）。
+type LoaderFactory = Box<dyn FnOnce(RECT) -> Box<dyn handler_session::HandlerLoader>>;
+
+/// 上限に当たって保留した表示の要求（#2482）。始めるときの矩形はそのときのペインに合わせる
+/// ので、ローダーは作らずに作り方を持っておく。
+struct PendingHandler {
+    req: HandlerStart,
+    loader: LoaderFactory,
+}
+
 /// ワーカースレッドでハンドラーの生成を始め、その間に出す内容を返す（#1363）。
 ///
 /// 応答しなかったハンドラー（隔離中の CLSID）なら、スレッドを立てずに
-/// `unresponsive_fallback` を返す。スレッドを立てられなかったときは `fallback`。
-/// `loader` はホストのクライアント矩形を受けてローダーを作る（テストでは偽物を渡す）。
+/// `unresponsive_fallback` を返す。同じハンドラーの生成が上限まで走っていれば、スレッドを
+/// 立てずに保留して「読み込み中」を返す（#2482、[`resume_pending`] が後で始める）。
+/// スレッドを立てられなかったときは `fallback`。
 fn start_handler(
     host: HWND,
     state: &mut HostState,
     req: HandlerStart,
-    loader: impl FnOnce(RECT) -> Box<dyn handler_session::HandlerLoader>,
+    loader: impl FnOnce(RECT) -> Box<dyn handler_session::HandlerLoader> + 'static,
     now: std::time::Instant,
 ) -> PreviewContent {
-    use handler_session::{Begin, HandlerSession, post_done_to};
+    use handler_session::Begin;
+
+    state.pending_handler = None;
+    match state.handler_sessions.begin(req.clsid, now) {
+        Begin::Start(id) => spawn_session(host, state, id, req, loader),
+        Begin::Quarantined => {
+            log::debug!("preview: handler quarantined clsid={:032x}", req.clsid);
+            *req.unresponsive_fallback
+        }
+        Begin::Deferred => {
+            log::debug!("preview: handler deferred clsid={:032x}", req.clsid);
+            let loading = PreviewContent::Message(req.loading.clone());
+            state.pending_handler = Some(PendingHandler {
+                req,
+                loader: Box::new(loader),
+            });
+            loading
+        }
+    }
+}
+
+/// 保留していた要求を、先行の決着を受けて進める（#2482）。`on_handler_done` /
+/// `on_handler_watch` の後で呼ぶ。
+fn resume_pending(host: HWND, state: &mut HostState, now: std::time::Instant) {
+    use handler_session::Pending;
+
+    match state.handler_sessions.poll_pending(now) {
+        Pending::Idle | Pending::Waiting => {}
+        Pending::Start(id) => {
+            let Some(PendingHandler { req, loader }) = state.pending_handler.take() else {
+                // 表と取っ手は同時に立て・同時に落とすので来ない。来ても始めるものが無い。
+                state.handler_sessions.abandon(id);
+                return;
+            };
+            log::debug!("preview: deferred handler starts id={id}");
+            state.content = spawn_session(host, state, id, req, loader);
+            // スレッドを立てられず `fallback` になったときに備えて描き直す（読み込み中のままなら
+            // 同じ絵になるだけ）。
+            // SAFETY: 自窓の再描画を要求するだけ。
+            unsafe {
+                let _ = InvalidateRect(Some(host), None, true);
+            }
+            if state.active_handler.is_none() {
+                notify_settled(host);
+            }
+        }
+        Pending::Quarantined => {
+            if let Some(PendingHandler { req, .. }) = state.pending_handler.take() {
+                log::debug!(
+                    "preview: deferred handler quarantined clsid={:032x}",
+                    req.clsid
+                );
+                state.content = *req.unresponsive_fallback;
+            }
+            // SAFETY: 自窓の再描画を要求するだけ。
+            unsafe {
+                let _ = InvalidateRect(Some(host), None, true);
+            }
+            notify_settled(host);
+        }
+    }
+}
+
+/// 表へ載せた `id` のワーカーを立て、その間に出す内容を返す。立てられなければ表から外して
+/// `fallback` を返す。
+fn spawn_session(
+    host: HWND,
+    state: &mut HostState,
+    id: handler_session::SessionId,
+    req: HandlerStart,
+    loader: impl FnOnce(RECT) -> Box<dyn handler_session::HandlerLoader>,
+) -> PreviewContent {
+    use handler_session::{HandlerSession, post_done_to};
 
     let HandlerStart {
-        clsid,
+        clsid: _,
         tempdir,
         loading,
         fallback,
         unresponsive_fallback,
     } = req;
-    let id = match state.handler_sessions.begin(clsid, now) {
-        Begin::Start(id) => id,
-        Begin::Quarantined => {
-            log::debug!("preview: handler quarantined clsid={clsid:032x}");
-            return *unresponsive_fallback;
-        }
-    };
     let mut rect = RECT::default();
     // SAFETY: UI スレッドから自窓のクライアント矩形を読むだけ。
     unsafe {
@@ -2568,7 +2655,12 @@ fn start_handler(
 }
 
 /// ワーカーが生成を終えた（[`handler_session::NFPV_HANDLER_DONE`]）。
-fn on_handler_done(host: HWND, state: &mut HostState, id: handler_session::SessionId) {
+fn on_handler_done(
+    host: HWND,
+    state: &mut HostState,
+    id: handler_session::SessionId,
+    now: std::time::Instant,
+) {
     use handler_session::{DoneAction, Outcome};
 
     let ok = match state.active_handler.as_ref() {
@@ -2618,6 +2710,8 @@ fn on_handler_done(host: HWND, state: &mut HostState, id: handler_session::Sessi
     if matches!(action, DoneAction::Show | DoneAction::Fallback) {
         notify_settled(host);
     }
+    // 先行が戻って枠が空いたなら、保留していた要求を始める（#2482）。
+    resume_pending(host, state, now);
     stop_watch_if_idle(host, state);
 }
 
@@ -2638,6 +2732,8 @@ fn on_handler_watch(host: HWND, state: &mut HostState, now: std::time::Instant) 
         }
         notify_settled(host);
     }
+    // 先行が締切を過ぎて隔離されたなら、保留していた要求も応答なしへ落とす（#2482）。
+    resume_pending(host, state, now);
     stop_watch_if_idle(host, state);
 }
 
@@ -3209,6 +3305,7 @@ mod tests {
         };
 
         const CLSID: u128 = 0x1363;
+        const OTHER_CLSID: u128 = 0x2482;
 
         struct NoopOps;
         impl HostedOps for NoopOps {
@@ -3244,9 +3341,9 @@ mod tests {
             })
         }
 
-        fn req() -> HandlerStart {
+        fn req_for(clsid: u128) -> HandlerStart {
             HandlerStart {
-                clsid: CLSID,
+                clsid,
                 tempdir: None,
                 loading: "loading".into(),
                 fallback: meta("failed"),
@@ -3286,9 +3383,21 @@ mod tests {
 
         /// `start_handler` を通して表示を始め、ホストの内容へ載せる（`set_content` と同じ形）。
         fn start(host: &PreviewHost, loader: Box<dyn HandlerLoader>, now: Instant) {
+            start_for(host, CLSID, loader, now);
+        }
+
+        fn start_for(
+            host: &PreviewHost,
+            clsid: u128,
+            loader: Box<dyn HandlerLoader>,
+            now: Instant,
+        ) {
             let state = unsafe { &mut *host.state };
-            let mut loader = Some(loader);
-            state.content = start_handler(host.hwnd, state, req(), |_| loader.take().unwrap(), now);
+            // `set_content` と同じく、前の表示を手放してから始める。
+            state.handler_sessions.release_current();
+            state.active_handler = None;
+            state.pending_handler = None;
+            state.content = start_handler(host.hwnd, state, req_for(clsid), move |_| loader, now);
         }
 
         // ホストの状態は窓が所有する生ポインタの先にある（本体の wnd_proc と同じ持ち方）。
@@ -3326,7 +3435,7 @@ mod tests {
             assert_eq!(label(&state(&host).content), "loading");
             let id = current_id(&host);
             wait_settled(&host);
-            on_handler_done(host.hwnd, state(&host), id);
+            on_handler_done(host.hwnd, state(&host), id, Instant::now());
             assert_eq!(label(&state(&host).content), "failed");
             assert!(state(&host).active_handler.is_none());
             assert!(!state(&host).handler_sessions.is_watching());
@@ -3338,7 +3447,7 @@ mod tests {
             start(&host, Box::new(Immediate(true)), Instant::now());
             let id = current_id(&host);
             wait_settled(&host);
-            on_handler_done(host.hwnd, state(&host), id);
+            on_handler_done(host.hwnd, state(&host), id, Instant::now());
             assert!(
                 state(&host)
                     .active_handler
@@ -3358,7 +3467,9 @@ mod tests {
             let t0 = Instant::now();
             start(&host, Box::new(Gated(rx_a)), t0);
             assert_eq!(state(&host).watch_arm_count, 1);
-            start(&host, Box::new(Gated(rx_b)), t0);
+            // 同じハンドラーだと保留されて（#2482）張る機会自体が無いので、別のハンドラーで始める。
+            start_for(&host, OTHER_CLSID, Box::new(Gated(rx_b)), t0);
+            assert!(state(&host).pending_handler.is_none());
             assert_eq!(state(&host).watch_arm_count, 1, "張ってあれば張り直さない");
 
             // 両方が締切を過ぎて放棄されれば見回りは止まり、次の開始でまた張る。
@@ -3380,7 +3491,7 @@ mod tests {
             assert!(host.is_awaiting_handler());
             let id = current_id(&host);
             wait_settled(&host);
-            on_handler_done(host.hwnd, state(&host), id);
+            on_handler_done(host.hwnd, state(&host), id, Instant::now());
             assert!(!host.is_awaiting_handler());
         }
 
@@ -3391,7 +3502,7 @@ mod tests {
             let id = current_id(&host);
             host.set_content(PreviewContent::Message("other".into()));
             assert!(state(&host).active_handler.is_none());
-            on_handler_done(host.hwnd, state(&host), id);
+            on_handler_done(host.hwnd, state(&host), id, Instant::now());
             assert_eq!(label(&state(&host).content), "other");
             assert!(state(&host).active_handler.is_none());
         }
@@ -3423,10 +3534,98 @@ mod tests {
 
             // 戻ってきたら隔離が解け、次は普通に始まる。
             gate.send(()).unwrap();
-            on_handler_done(host.hwnd, state(&host), id);
+            on_handler_done(host.hwnd, state(&host), id, Instant::now());
             start(&host, Box::new(Immediate(true)), t0 + HANDLER_TIMEOUT);
             assert_eq!(label(&state(&host).content), "loading");
             assert!(state(&host).active_handler.is_some());
+        }
+
+        /// 同じハンドラーの生成が走っている間の要求はスレッドを立てずに保留し、先行が戻ったら
+        /// **最後の要求だけ**を始める（#2482）。保留を始め直さないと、最後に選んだファイルが
+        /// 「読み込み中」のまま残る。
+        #[test]
+        fn same_clsid_while_loading_waits_then_shows_latest() {
+            let host = host();
+            let (gate, rx) = channel();
+            let t0 = Instant::now();
+            start(&host, Box::new(Gated(rx)), t0);
+            let first = current_id(&host);
+
+            // 中間（失敗するローダー）は最後の要求に上書きされ、始まらない。
+            start(&host, Box::new(Immediate(false)), t0);
+            start(&host, Box::new(Immediate(true)), t0);
+            assert!(
+                state(&host).active_handler.is_none(),
+                "スレッドを立てていない"
+            );
+            assert!(state(&host).pending_handler.is_some());
+            assert_eq!(label(&state(&host).content), "loading");
+            assert!(
+                host.is_awaiting_handler(),
+                "保留中もスライドショーを送らない"
+            );
+
+            gate.send(()).unwrap();
+            on_handler_done(host.hwnd, state(&host), first, t0);
+            assert!(state(&host).pending_handler.is_none());
+            let latest = current_id(&host);
+            assert_ne!(latest, first);
+            wait_settled(&host);
+            on_handler_done(host.hwnd, state(&host), latest, t0);
+            assert!(
+                state(&host)
+                    .active_handler
+                    .as_ref()
+                    .is_some_and(|h| h.shown),
+                "最後の要求（成功するローダー）が映る"
+            );
+            assert!(!host.is_awaiting_handler());
+        }
+
+        /// 保留中に内容が差し替われば（本体の `set_content`）保留も捨て、先行が戻っても始めない。
+        /// 捨て忘れると取っ手と表がずれ、`is_awaiting_handler` が真のまま残ってスライドショーが
+        /// 止まる。
+        #[test]
+        fn set_content_drops_the_deferred_request() {
+            let mut host = host();
+            let (gate, rx) = channel();
+            let t0 = Instant::now();
+            start(&host, Box::new(Gated(rx)), t0);
+            let first = current_id(&host);
+            start(&host, Box::new(Immediate(true)), t0);
+            assert!(host.is_awaiting_handler());
+
+            host.set_content(PreviewContent::Message("other".into()));
+            assert!(state(&host).pending_handler.is_none());
+            assert!(!host.is_awaiting_handler());
+
+            gate.send(()).unwrap();
+            on_handler_done(host.hwnd, state(&host), first, t0);
+            assert!(
+                state(&host).active_handler.is_none(),
+                "捨てた要求は始めない"
+            );
+            assert_eq!(label(&state(&host).content), "other");
+        }
+
+        /// 先行が締切を過ぎてハンドラーが隔離されたら、保留していた要求も応答なしへ落とす。
+        /// 落とさないと「読み込み中」のまま誰も始めない。
+        #[test]
+        fn deferred_request_shows_unresponsive_when_occupant_times_out() {
+            let host = host();
+            let (gate, rx) = channel();
+            let t0 = Instant::now();
+            start(&host, Box::new(Gated(rx)), t0);
+            start(&host, Box::new(Immediate(true)), t0);
+            assert!(state(&host).pending_handler.is_some());
+
+            on_handler_watch(host.hwnd, state(&host), t0 + HANDLER_TIMEOUT);
+            assert_eq!(label(&state(&host).content), "unresponsive");
+            assert!(state(&host).pending_handler.is_none());
+            assert!(state(&host).active_handler.is_none());
+            assert!(!state(&host).watch_armed);
+            assert!(!host.is_awaiting_handler());
+            gate.send(()).unwrap();
         }
     }
 }
