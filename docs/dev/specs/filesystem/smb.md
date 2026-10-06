@@ -268,6 +268,7 @@ Win32 `WNetAddConnection2W` の戻り値は `map_wnet_error()` で `AppError` �
 | 67 | `ERROR_BAD_NET_NAME` | `SmbConnectionError` (共有名不明) |
 | 121 | `ERROR_SEM_TIMEOUT` | `SmbTimeout` |
 | 1231 | `ERROR_NETWORK_UNREACHABLE` | `SmbConnectionError` (ネットワーク未到達) |
+| 86 | `ERROR_INVALID_PASSWORD` | `SmbAuthError`（誤ったパスワード。`\\localhost\C$` で実測, #2480） |
 | 1326 | `ERROR_LOGON_FAILURE` | `SmbAuthError` |
 | その他 | — | `SmbConnectionError { win32_code: Some(n) }` |
 
