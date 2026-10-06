@@ -53,6 +53,15 @@ fn matches_endpoint(profile: &ConnectionProfile, server: &str, share: &str) -> b
     profile.host == server && profile.path.as_deref() == Some(share)
 }
 
+/// [`matches_endpoint`] の大小文字を区別しない版（SMB のサーバー名・共有名は大小文字を区別しない）。
+fn matches_endpoint_ignore_case(profile: &ConnectionProfile, server: &str, share: &str) -> bool {
+    profile.host.to_lowercase() == server.to_lowercase()
+        && profile
+            .path
+            .as_deref()
+            .is_some_and(|p| p.to_lowercase() == share.to_lowercase())
+}
+
 /// 接続結果から永続化する接続プロファイルを組み立てる。
 fn build_profile(result: &SmbConnectResult) -> ConnectionProfile {
     let (username, domain) = match &result.credential {
@@ -224,22 +233,25 @@ impl SmbConnectionService {
         server: &str,
         share: &str,
     ) -> Result<(), AppError> {
-        if store
-            .load_all()
+        // サーバー名・共有名は大小文字を区別しない（`\\srv\docs` と `\\SRV\DOCS` は同じ共有で、
+        // 資格情報の .dat も Windows のファイル名比較で同じファイルを指す）。完全一致で比べると
+        // 入力の大小文字違いでガードを素通りする。
+        let mut profiles = store.load_all();
+        if profiles
             .iter()
-            .any(|p| matches_endpoint(p, server, share))
+            .any(|p| matches_endpoint_ignore_case(p, server, share))
         {
             return Ok(());
         }
-        Self::add_impl(
-            store,
-            &SmbConnectResult {
-                server: server.to_string(),
-                share: share.to_string(),
-                credential: None,
-                save_credentials: false,
-            },
-        )
+        // `add_impl` は通さない——あれは「保存しない」の宣言として資格情報を消す経路で、
+        // 何も宣言していない自動接続が通ってよい道ではない。プロファイルを足すだけにする。
+        profiles.push(build_profile(&SmbConnectResult {
+            server: server.to_string(),
+            share: share.to_string(),
+            credential: None,
+            save_credentials: false,
+        }));
+        store.save_all(&profiles)
     }
 
     pub(crate) fn has_saved_credential_impl(
@@ -327,6 +339,12 @@ mod tests {
         credentials: RefCell<HashMap<String, Credential>>,
     }
 
+    /// 資格情報のキーは小文字へ畳む。本番の .dat は Windows のファイル名比較（大小文字を区別しない）
+    /// で引かれるので、`smb_SRV_DOCS` と `smb_srv_docs` は同じファイルを指す。それを模す（#2480）。
+    fn mock_key(profile: &ConnectionProfile) -> String {
+        profile.credential_key().to_lowercase()
+    }
+
     impl SmbStore for MockSmbStore {
         fn load_all(&self) -> Vec<ConnectionProfile> {
             self.profiles.borrow().clone()
@@ -342,19 +360,14 @@ mod tests {
         ) -> Result<(), AppError> {
             self.credentials
                 .borrow_mut()
-                .insert(profile.credential_key(), credential.clone());
+                .insert(mock_key(profile), credential.clone());
             Ok(())
         }
         fn load_credential(&self, profile: &ConnectionProfile) -> Option<Credential> {
-            self.credentials
-                .borrow()
-                .get(&profile.credential_key())
-                .cloned()
+            self.credentials.borrow().get(&mock_key(profile)).cloned()
         }
         fn delete_credential(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
-            self.credentials
-                .borrow_mut()
-                .remove(&profile.credential_key());
+            self.credentials.borrow_mut().remove(&mock_key(profile));
             Ok(())
         }
     }
@@ -646,6 +659,28 @@ mod tests {
         .unwrap();
 
         SmbConnectionService::remember_auto_connected_impl(&store, "srv", "share").unwrap();
+
+        let profiles = store.load_all();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].username.as_deref(), Some("alice"));
+        assert_eq!(
+            saved_password(&store, "srv", "share").as_deref(),
+            Some("saved")
+        );
+    }
+
+    /// remember_auto_connected(): 大小文字だけ違う UNC（`\\SRV\SHARE`）でも既存の接続先とみなし、
+    /// 保存済み資格情報を消さず行も増やさない（PR#2484 レビュー P2）
+    #[test]
+    fn auto_connect_case_variant_keeps_credential() {
+        let store = MockSmbStore::default();
+        SmbConnectionService::add_impl(
+            &store,
+            &make_connect_result_with_creds("srv", "share", "alice", "saved"),
+        )
+        .unwrap();
+
+        SmbConnectionService::remember_auto_connected_impl(&store, "SRV", "SHARE").unwrap();
 
         let profiles = store.load_all();
         assert_eq!(profiles.len(), 1);
