@@ -1689,8 +1689,6 @@ impl FileOperationController {
     ///
     /// 履歴（`ForwardCreateDirs`）と結果の受け皿（`pending_create_dirs`）を同じ `JobId` で
     /// 登録する。結果は完了通知の受信時に `handle_file_op_complete` がトーストへ変える。
-    // 呼び出し（`open_create_dir` の振り分け）は #1365 の M3 で足す。足したらこの属性を外す。
-    #[expect(dead_code)]
     pub(crate) fn submit_create_dirs(
         state: &mut WindowState,
         window: HWND,
@@ -1730,6 +1728,17 @@ impl FileOperationController {
             state.ui.pending_create_dirs.insert(id, outcome);
         }
         job_id
+    }
+
+    /// 一括作成の入力（#1365）を解釈できなかった理由をトーストの文言にする。
+    fn bulk_dir_input_error_message(e: &crate::domain::bulk_dir_spec::BulkDirInputError) -> String {
+        use crate::domain::bulk_dir_spec::BulkDirInputError;
+        match e {
+            BulkDirInputError::Empty => crate::fl!("toast-create-dirs-empty"),
+            BulkDirInputError::AbsolutePath(item) | BulkDirInputError::InvalidSegment(item) => {
+                crate::fl!("toast-create-dirs-invalid", item = item.as_str())
+            }
+        }
     }
 
     /// 新規フォルダー作成の本体（[`ModalDialogKind::CreateDir`] の配送先, #1942）。
@@ -1805,6 +1814,41 @@ impl FileOperationController {
                 log::warn!("新規フォルダー作成オプションの保存に失敗: {e}");
             }
         }
+
+        // 一括作成（#1365）の振り分け。区切り（`|`・改行・`\`・`/`）を含まない入力は解釈せず
+        // 従来の単一作成へ渡す——作れる名前の判定は FS に任せてきた（クラウドは `?` 等を許す）ので、
+        // 区切りの無い名前へ新しい検査を掛けると、作れていた名前を弾く退行になる。
+        let new_name = if new_name.contains(['|', '\n', '\r', '\\', '/']) {
+            let entries = match crate::domain::bulk_dir_spec::parse_bulk_dir_input(&new_name) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    Self::warn_and_restore(state, Self::bulk_dir_input_error_message(&e));
+                    return;
+                }
+            };
+            // 1 項目で、移動か進入を伴うなら従来の単一作成へ（中間の階層は FS 側が作る）。
+            // 移動と進入は「作った 1 つのフォルダー」を完了通知の実パスで引く仕組みで、
+            // 一括作成のジョブはその 1 つを持たない。
+            let single = entries.len() == 1;
+            if crate::domain::bulk_dir_spec::is_single_plain(&entries)
+                || (single && (move_selection || enter_created))
+            {
+                entries[0].join("\\")
+            } else if move_selection {
+                // 移動先が 1 つに決まらない。何も作らずに断る（作ってから移動だけ落とすと、
+                // 利用者がまとめたかった選択が散らばったまま、作成だけが起きる）。
+                Self::warn_and_restore(state, crate::fl!("toast-create-dirs-move-needs-single"));
+                return;
+            } else {
+                // 複数作成では進入しない（どれへ入るかが決まらない）。設定の記憶は上で済んでいる。
+                let parent = current.fs_boundary_path();
+                Self::submit_create_dirs(state, window, parent, entries, active_fs);
+                LayoutController::restore_focus(state);
+                return;
+            }
+        } else {
+            new_name
+        };
 
         // 移動の材料はここで揃える。**作成は必ず行う**——材料が揃わなくてもフォルダーを
         // 作らずに戻ると、利用者が打った名前ごと捨てることになる（部分失敗を自動で巻き戻さない

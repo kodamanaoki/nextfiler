@@ -1,6 +1,6 @@
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
-use windows::Win32::UI::Controls::EM_SETSEL;
+use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, GetKeyState, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DLGC_WANTMESSAGE, MSG, PM_REMOVE, PeekMessageW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR,
-    WM_GETDLGCODE, WM_KILLFOCUS, WM_MOVE,
+    WM_GETDLGCODE, WM_KILLFOCUS, WM_MOVE, WM_PASTE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -764,6 +764,10 @@ struct DialogState {
     /// 名前欄が空のままでは確定させない（#1871）。真にするのは新規フォルダー作成
     /// （[`FileOperationDialog::show_create_dir`]）だけ。
     require_name: bool,
+    /// 改行を含むテキストの貼り付けを `" | "` 区切りの 1 行へ畳む（#1365）。真にするのは
+    /// 新規フォルダー作成だけ——`|` と改行が「フォルダー名の区切り」になるのはそこだけで、
+    /// 他の入力（パス・名前）では従来どおり入力欄の既定の貼り付けに任せる。
+    join_pasted_lines: bool,
     /// 入力欄をプログラムで書き換えている最中か。書き換えで届く `EN_CHANGE` を打鍵と区別する
     /// （補完を始めない・履歴 / 登録フォルダーの循環を抜けない）。
     programmatic_edit: bool,
@@ -972,6 +976,30 @@ impl DialogState {
             } else {
                 code
             };
+        }
+
+        // 新規フォルダー作成（#1365）: 複数行の貼り付けを `" | "` 区切りの 1 行へ畳んで入れる。
+        // 1 行の入力欄は既定の貼り付けで改行以降を落とす／記号として入れるので、行ごとに
+        // フォルダーを作る「改行区切りのリストを貼る」使い方が成り立たない。改行を含まない
+        // テキストは既定の貼り付けに任せる（選択範囲の置き換え・取り消しの挙動を変えない）。
+        if message == WM_PASTE
+            && unsafe { (*state_ptr).try_borrow() }.is_ok_and(|state| state.join_pasted_lines)
+            && let Some(text) =
+                crate::presentation::itemviews::clipboard::get_clipboard_text(window)
+            && crate::domain::bulk_dir_spec::contains_line_break(&text)
+        {
+            let joined = crate::domain::bulk_dir_spec::join_pasted_lines(&text);
+            let wide: Vec<u16> = joined.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                // wParam = TRUE: 取り消し（Ctrl+Z）で貼り付け前へ戻せるようにする。
+                let _ = SendMessageW(
+                    window,
+                    EM_REPLACESEL,
+                    Some(WPARAM(1)),
+                    Some(LPARAM(wide.as_ptr() as isize)),
+                );
+            }
+            return LRESULT(0);
         }
 
         if message == WM_KILLFOCUS
@@ -2123,6 +2151,8 @@ impl FileOperationDialog {
                 })
                 .collect(),
             require_name,
+            // 名前を必須にするのも貼り付けを畳むのも新規フォルダー作成だけ（同じ入口の 2 つの性質）。
+            join_pasted_lines: require_name,
             programmatic_edit: false,
             completion: self.path_completion.map(|main| DialogCompletion {
                 main,

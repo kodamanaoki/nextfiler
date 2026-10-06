@@ -1923,6 +1923,58 @@ mod tests {
         assert!(state.ui.pending_move_into_new_dir.is_empty());
     }
 
+    // ─── 一括フォルダー作成の振り分け（#1365） ──────────────────────────────
+
+    /// 新規フォルダー作成ダイアログを `(入力, 移動するか)` で閉じた後の、控えの件数
+    /// `(一括作成の結果の受け皿, 続きの move)` を返す。
+    fn create_dir_routing(typed: &str, move_selection: bool) -> (usize, Vec<String>) {
+        let (mut state, dialog_service) = pane_with_selection_for_create_dir();
+        dialog_service.push_create_dir_result(Some((typed, move_selection)));
+        with_modal_pump(&mut state, |_, w| {
+            FileOperationController::handle_create_dir(w)
+        });
+        (
+            state.ui.pending_create_dirs.len(),
+            state
+                .ui
+                .pending_move_into_new_dir
+                .values()
+                .map(|p| p.name.clone())
+                .collect(),
+        )
+    }
+
+    /// 複数項目・階層を含む入力は一括作成のジョブ 1 本へ、区切りの無い名前は従来の単一作成へ
+    /// 振り分ける（#1365）。区切りの無い名前まで解釈器に通すと、クラウドで作れていた名前
+    /// （`?` を含む等）を弾く退行になるので、単一作成側に残ることも押さえる。
+    #[test]
+    fn bulk_input_is_routed_to_one_create_dirs_job() {
+        assert_eq!(create_dir_routing("a|b\\c", false).0, 1, "複数項目");
+        assert_eq!(create_dir_routing("a\\b", false).0, 1, "1 項目の階層");
+        assert_eq!(create_dir_routing("x\r\ny", false).0, 1, "改行区切り");
+        assert_eq!(create_dir_routing("newdir", false).0, 0, "区切りなし");
+        assert_eq!(create_dir_routing(" a |", false).0, 0, "畳むと 1 つの名前");
+    }
+
+    /// 1 項目なら移動を伴っても従来の単一作成で、移動の控えは階層ごとの名前で取る（#1365）。
+    /// 複数項目で移動を選んだら、移動先が決まらないので**何も作らない**。
+    #[test]
+    fn moving_the_selection_needs_a_single_bulk_entry() {
+        assert_eq!(
+            create_dir_routing("sub/leaf", true),
+            (0, vec!["sub\\leaf".to_string()])
+        );
+        assert_eq!(create_dir_routing("a|b", true), (0, Vec::new()));
+    }
+
+    /// 解釈できない入力（`..`・絶対パス）は何も投入しない（#1365）。移動を選んだ形で見るのは、
+    /// 単一作成へ素通しした実装なら移動の控えが残って見分けられるから。
+    #[test]
+    fn invalid_bulk_input_submits_nothing() {
+        assert_eq!(create_dir_routing("a\\..", true), (0, Vec::new()));
+        assert_eq!(create_dir_routing("\\abs", true), (0, Vec::new()));
+    }
+
     /// 完了通知が運ぶ**実際に作られた場所**を宛先にする（#1412）。
     ///
     /// 合成した `{親}/{名前}` を使うと、ローカルでは正規化前のパス、ID ベースのクラウドでは
