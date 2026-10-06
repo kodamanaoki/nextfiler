@@ -3582,6 +3582,32 @@ mod tests {
             assert!(!host.is_awaiting_handler());
         }
 
+        /// 保留中に内容が差し替われば（本体の `set_content`）保留も捨て、先行が戻っても始めない。
+        /// 捨て忘れると取っ手と表がずれ、`is_awaiting_handler` が真のまま残ってスライドショーが
+        /// 止まる。
+        #[test]
+        fn set_content_drops_the_deferred_request() {
+            let mut host = host();
+            let (gate, rx) = channel();
+            let t0 = Instant::now();
+            start(&host, Box::new(Gated(rx)), t0);
+            let first = current_id(&host);
+            start(&host, Box::new(Immediate(true)), t0);
+            assert!(host.is_awaiting_handler());
+
+            host.set_content(PreviewContent::Message("other".into()));
+            assert!(state(&host).pending_handler.is_none());
+            assert!(!host.is_awaiting_handler());
+
+            gate.send(()).unwrap();
+            on_handler_done(host.hwnd, state(&host), first, t0);
+            assert!(
+                state(&host).active_handler.is_none(),
+                "捨てた要求は始めない"
+            );
+            assert_eq!(label(&state(&host).content), "other");
+        }
+
         /// 先行が締切を過ぎてハンドラーが隔離されたら、保留していた要求も応答なしへ落とす。
         /// 落とさないと「読み込み中」のまま誰も始めない。
         #[test]

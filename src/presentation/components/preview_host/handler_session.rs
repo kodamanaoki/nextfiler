@@ -134,13 +134,9 @@ impl SessionTable {
     /// いれば保留する。いずれにせよ前のセッション（と前の保留）はもう映さない。
     pub fn begin(&mut self, clsid: u128, now: Instant) -> Begin {
         self.current = None;
-        self.pending = Some(clsid);
-        match self.poll_pending(now) {
-            Pending::Start(id) => Begin::Start(id),
-            Pending::Quarantined => Begin::Quarantined,
-            Pending::Waiting => Begin::Deferred,
-            Pending::Idle => unreachable!("直前に保留を置いている"),
-        }
+        let begin = self.try_start(clsid, now);
+        self.pending = (begin == Begin::Deferred).then_some(clsid);
+        begin
     }
 
     /// 保留している要求を進められるか見る。先行が決着した（[`Self::on_done`] /
@@ -149,20 +145,31 @@ impl SessionTable {
         let Some(clsid) = self.pending else {
             return Pending::Idle;
         };
-        if self.is_quarantined(clsid) {
+        let begin = self.try_start(clsid, now);
+        if begin != Begin::Deferred {
             self.pending = None;
-            return Pending::Quarantined;
+        }
+        match begin {
+            Begin::Start(id) => Pending::Start(id),
+            Begin::Quarantined => Pending::Quarantined,
+            Begin::Deferred => Pending::Waiting,
+        }
+    }
+
+    /// 隔離・上限を見て、始められるなら表へ載せていま映すべきセッションにする。
+    fn try_start(&mut self, clsid: u128, now: Instant) -> Begin {
+        if self.is_quarantined(clsid) {
+            return Begin::Quarantined;
         }
         let running = self.loading.values().filter(|(c, _)| *c == clsid).count();
         if running >= MAX_LOADING_PER_CLSID {
-            return Pending::Waiting;
+            return Begin::Deferred;
         }
-        self.pending = None;
         self.next_id += 1;
         let id = self.next_id;
         self.loading.insert(id, (clsid, now + HANDLER_TIMEOUT));
         self.current = Some(id);
-        Pending::Start(id)
+        Begin::Start(id)
     }
 
     /// 映している（映そうとしている）セッションと保留を手放す。内容の差し替え・ペインの破棄。
@@ -185,7 +192,8 @@ impl SessionTable {
         // 放棄したものが戻ってきた＝そのサロゲートは動いている。**その CLSID の隔離をまるごと
         // 解く**——上限（#2482）より前は速く送り続けた間に放棄したセッションが数十本になり、
         // 全部が戻るのを待つと動いているハンドラーを長く呼ばないままになった（実機: 再開から
-        // 25 秒後も 10 本残った）。上限を 2 本以上にしても同じ理由で全部は待たない。
+        // 25 秒後も 10 本残った）。上限 1 のいまは同じ CLSID が 2 本並ばないが、上限を上げても
+        // 全部は待たない。
         // 後から戻る残りは、表に無いので下で `Discard` になる。
         if let Some(clsid) = self.hung.remove(&id) {
             self.hung.retain(|_, c| *c != clsid);
@@ -801,6 +809,20 @@ mod tests {
         assert!(!t.is_quarantined(B));
     }
 
+    /// 同じハンドラーで放棄が複数本あっても、1 本戻れば隔離をまるごと解く。上限 1 のもとでは
+    /// `begin` 経由で 2 本並ばないので、表へ直接積んで押さえる（上限を上げたときの保険）。
+    #[test]
+    fn one_returning_session_lifts_quarantine_even_with_several_hung() {
+        let mut t = SessionTable::default();
+        t.hung.insert(1, A);
+        t.hung.insert(2, A);
+        t.hung.insert(3, B);
+        assert_eq!(t.on_done(1, true), DoneAction::Discard);
+        assert!(!t.is_quarantined(A), "残りの 1 本を待たない");
+        assert!(t.is_quarantined(B));
+        assert_eq!(t.on_done(2, true), DoneAction::Discard);
+    }
+
     #[test]
     fn completion_for_replaced_session_is_not_shown() {
         let mut t = SessionTable::default();
@@ -937,11 +959,17 @@ mod tests {
     fn rapid_selection_on_hung_handler_abandons_at_most_cap() {
         let mut t = SessionTable::default();
         let t0 = Instant::now();
+        let mut last = t0;
         for i in 0..50 {
-            t.begin(A, t0 + Duration::from_millis(i * 300 % 14_000));
+            last = t0 + Duration::from_millis(i * 280);
+            t.begin(A, last);
         }
-        t.on_tick(t0 + HANDLER_TIMEOUT);
+        assert!(t.loading.len() <= MAX_LOADING_PER_CLSID, "並べていない");
+        // **どの要求の締切も過ぎた時刻**で見回る。最初の締切だけで見ると、上限が無くても
+        // 期限切れは 1 本しか数えられない。
+        t.on_tick(last + HANDLER_TIMEOUT);
         assert_eq!(t.hung.len(), MAX_LOADING_PER_CLSID);
+        assert!(!t.is_watching());
     }
 
     #[test]
