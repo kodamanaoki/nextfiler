@@ -14,6 +14,14 @@
 //! 2. **Dropbox の `info.json`**（補助）: Dropbox は Cloud Files に乗らない版があるため、
 //!    `info.json` の `personal` / `business` を読む。保存先は公式に `%LOCALAPPDATA%\Dropbox\` と
 //!    `%APPDATA%\Dropbox\` の 2 通りあるので両方を読む（同じパスは併合で 1 件になる）。
+//! 3. **Google Drive for desktop のミラーフォルダー**（補助、#2467）: ミラーモードの My Drive と
+//!    「マイパソコン」で同期するフォルダーは Cloud Files に乗らず、レジストリ
+//!    （`HKCU\Software\Google\DriveFS`）にもパスが無い。唯一の置き場所は
+//!    `%LOCALAPPDATA%\Google\DriveFS\root_preference_sqlite.db` の `roots` テーブル
+//!    （`title` / `last_seen_absolute_path`）なので、OS 同梱の `winsqlite3.dll` で読み取り専用に開く
+//!    （WAL モードで DriveFS が開いたままでも直接読めることを実測済み）。ストリーミングの仮想
+//!    ドライブ（`G:`）は「ドライブ」側に出るので対象外。アンインストール後に DB と実フォルダーが
+//!    残っても出さないよう、本体 `GoogleDriveFS.exe` の存在を先に確かめる。
 //!
 //! ## UI スレッドを止めない
 //!
@@ -170,6 +178,280 @@ fn dropbox_roots() -> Vec<SyncedFolder> {
         .collect()
 }
 
+/// OS 同梱の `winsqlite3.dll`（Windows 10 以降）を読むだけの薄いラッパー（#2467）。
+/// 依存クレートと C のビルドを増やさないため、使う関数だけを実行時に解決する。静的インポート
+/// （raw-dylib）にしないのは、DLL が読めない環境で補助の検出源 1 つのためにアプリ全体が起動
+/// できなくなるのを避けるため。読めなければ検出源ごと空に縮退する。
+mod winsqlite {
+    use std::ffi::{CString, c_char, c_int, c_void};
+    use std::path::Path;
+    use std::sync::OnceLock;
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    use windows::core::{PCSTR, w};
+
+    pub(super) const SQLITE_OPEN_READONLY: c_int = 0x1;
+    #[cfg(test)]
+    pub(super) const SQLITE_OPEN_READWRITE: c_int = 0x2;
+    #[cfg(test)]
+    pub(super) const SQLITE_OPEN_CREATE: c_int = 0x4;
+    const SQLITE_OK: c_int = 0;
+    const SQLITE_ROW: c_int = 100;
+    const SQLITE_DONE: c_int = 101;
+
+    type OpenV2 =
+        unsafe extern "system" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
+    type Close = unsafe extern "system" fn(*mut c_void) -> c_int;
+    type BusyTimeout = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
+    type PrepareV2 = unsafe extern "system" fn(
+        *mut c_void,
+        *const c_char,
+        c_int,
+        *mut *mut c_void,
+        *mut *const c_char,
+    ) -> c_int;
+    type Step = unsafe extern "system" fn(*mut c_void) -> c_int;
+    type ColumnText = unsafe extern "system" fn(*mut c_void, c_int) -> *const u8;
+    type ColumnBytes = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
+    type Finalize = unsafe extern "system" fn(*mut c_void) -> c_int;
+
+    /// 解決済みの関数表。
+    struct Api {
+        open_v2: OpenV2,
+        close: Close,
+        busy_timeout: BusyTimeout,
+        prepare_v2: PrepareV2,
+        step: Step,
+        column_text: ColumnText,
+        column_bytes: ColumnBytes,
+        finalize: Finalize,
+    }
+
+    /// System32 の `winsqlite3.dll` だけを読み（アプリのディレクトリの同名 DLL は拾わない）、
+    /// 関数をすべて解決できたときだけ `Some`。DLL はプロセス終了まで解放しない。
+    fn api() -> Option<&'static Api> {
+        static API: OnceLock<Option<Api>> = OnceLock::new();
+        API.get_or_init(|| {
+            // SAFETY: 定数の DLL 名を System32 に限って読む。
+            let module =
+                unsafe { LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                    .ok()?;
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {{
+                    // SAFETY: `module` は読み込み済みで解放しない。名前は NUL 終端の定数。
+                    let f = unsafe { GetProcAddress(module, PCSTR(concat!($name, "\0").as_ptr())) }?;
+                    // SAFETY: SQLite の公開 API の C 宣言どおりのシグネチャへの変換（呼び出し規約は
+                    // x64 / ARM64 では C と同一）。同じサイズの関数ポインタ間の transmute。
+                    unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(f) }
+                }};
+            }
+            Some(Api {
+                open_v2: sym!("sqlite3_open_v2", OpenV2),
+                close: sym!("sqlite3_close", Close),
+                busy_timeout: sym!("sqlite3_busy_timeout", BusyTimeout),
+                prepare_v2: sym!("sqlite3_prepare_v2", PrepareV2),
+                step: sym!("sqlite3_step", Step),
+                column_text: sym!("sqlite3_column_text", ColumnText),
+                column_bytes: sym!("sqlite3_column_bytes", ColumnBytes),
+                finalize: sym!("sqlite3_finalize", Finalize),
+            })
+        })
+        .as_ref()
+    }
+
+    /// 開いた接続。破棄で閉じる（開くのに失敗しても確保されたハンドルは閉じる必要がある）。
+    pub(super) struct Db {
+        api: &'static Api,
+        raw: *mut c_void,
+    }
+
+    impl Drop for Db {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                // SAFETY: `self.raw` は `sqlite3_open_v2` が返したハンドルで、ここで一度だけ閉じる。
+                unsafe { (self.api.close)(self.raw) };
+            }
+        }
+    }
+
+    /// 準備済みの文。破棄で後始末する。
+    struct Stmt {
+        api: &'static Api,
+        raw: *mut c_void,
+    }
+
+    impl Drop for Stmt {
+        fn drop(&mut self) {
+            // SAFETY: `self.raw` は `sqlite3_prepare_v2` が返した文（NULL も許される）で、一度だけ解放する。
+            unsafe { (self.api.finalize)(self.raw) };
+        }
+    }
+
+    impl Db {
+        /// `flags` で開く。`busy_ms` は他接続の書き込み中に待つ上限。DLL が読めなければ `None`。
+        pub(super) fn open(path: &Path, flags: c_int, busy_ms: c_int) -> Option<Self> {
+            let api = api()?;
+            let name = CString::new(path.to_str()?).ok()?;
+            let mut raw = std::ptr::null_mut();
+            // SAFETY: `name` は NUL 終端の UTF-8。`raw` は書き込み先として有効。
+            let rc = unsafe { (api.open_v2)(name.as_ptr(), &mut raw, flags, std::ptr::null()) };
+            let db = Db { api, raw };
+            if rc != SQLITE_OK || raw.is_null() {
+                return None;
+            }
+            // SAFETY: `db.raw` は開けた有効なハンドル。
+            unsafe { (api.busy_timeout)(db.raw, busy_ms) };
+            Some(db)
+        }
+
+        fn prepare(&self, sql: &str) -> Option<Stmt> {
+            let sql = CString::new(sql).ok()?;
+            let mut raw = std::ptr::null_mut();
+            // SAFETY: `self.raw` は有効な接続、`sql` は NUL 終端（`n_byte = -1`）。
+            let rc = unsafe {
+                (self.api.prepare_v2)(self.raw, sql.as_ptr(), -1, &mut raw, std::ptr::null_mut())
+            };
+            let stmt = Stmt { api: self.api, raw };
+            (rc == SQLITE_OK && !raw.is_null()).then_some(stmt)
+        }
+
+        /// `sql` を実行し、各行の先頭 `cols` 列を文字列で返す（NULL は空文字列）。
+        /// 途中のどこかで失敗したら `None`（部分的な結果は返さない）。
+        pub(super) fn query_text_rows(&self, sql: &str, cols: usize) -> Option<Vec<Vec<String>>> {
+            let stmt = self.prepare(sql)?;
+            let mut rows = Vec::new();
+            loop {
+                // SAFETY: `stmt.raw` は準備済みの有効な文。
+                match unsafe { (self.api.step)(stmt.raw) } {
+                    SQLITE_ROW => {
+                        let row = (0..cols as c_int)
+                            .map(|i| {
+                                // SAFETY: 行が得られた直後。`column_text` の指す領域は次の step まで有効で、
+                                // 長さは直後の `column_bytes` が返す（text を先に呼ぶのが規約）。
+                                unsafe {
+                                    let p = (self.api.column_text)(stmt.raw, i);
+                                    if p.is_null() {
+                                        return String::new();
+                                    }
+                                    let n = (self.api.column_bytes)(stmt.raw, i).max(0) as usize;
+                                    String::from_utf8_lossy(std::slice::from_raw_parts(p, n))
+                                        .into_owned()
+                                }
+                            })
+                            .collect();
+                        rows.push(row);
+                    }
+                    SQLITE_DONE => return Some(rows),
+                    _ => return None,
+                }
+            }
+        }
+
+        /// 結果を捨てて文を 1 つ実行する（テストで DB を組み立てる用）。
+        #[cfg(test)]
+        pub(super) fn exec(&self, sql: &str) -> bool {
+            let Some(stmt) = self.prepare(sql) else {
+                return false;
+            };
+            loop {
+                // SAFETY: `stmt.raw` は準備済みの有効な文。
+                match unsafe { (self.api.step)(stmt.raw) } {
+                    SQLITE_ROW => {}
+                    SQLITE_DONE => return true,
+                    _ => return false,
+                }
+            }
+        }
+    }
+}
+
+/// Google Drive for desktop の DB の `roots` から読む SQL（列は `title`, `last_seen_absolute_path`）。
+/// 置き場所（`media`）がストリーミングの仮想ドライブ（実測で `fs_type = 10`。ローカルディスクは 4）の
+/// 行は「ドライブ」側に出るので除く。`media` に対応行が無い root は残す。
+const GOOGLE_DRIVE_ROOTS_SQL: &str = "SELECT r.title, r.last_seen_absolute_path FROM roots r \
+     LEFT JOIN media m ON m.media_id = r.media_id WHERE COALESCE(m.fs_type, 0) <> 10";
+
+/// UI スレッドで呼ばれるので、DriveFS の書き込み中に待つのはこの程度まで。
+const GOOGLE_DRIVE_BUSY_MS: i32 = 200;
+
+/// `roots` の行 `(title, last_seen_absolute_path)` を [`SyncedFolder`] にする（純関数）。
+///
+/// - パスの `\\?\` 接頭辞は外す（`\\?\UNC\srv\x` は `\\srv\x`。ネットワーク越しは後段で除外される）。
+/// - 空のパスは捨てる。表示名は `Google Drive - <title>`、title が空ならフォルダー名。
+pub(crate) fn google_drive_folders_from_rows(rows: Vec<(String, String)>) -> Vec<SyncedFolder> {
+    rows.into_iter()
+        .filter_map(|(title, raw)| {
+            let raw = raw.trim();
+            let path = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{rest}")
+            } else {
+                raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
+            };
+            if path.is_empty() {
+                return None;
+            }
+            let path = PathBuf::from(path);
+            let title = title.trim();
+            let label = if title.is_empty() {
+                path.file_name()?.to_string_lossy().into_owned()
+            } else {
+                title.to_string()
+            };
+            // ブランド名なので i18n しない（`OneDrive - Personal` と同じ形）。
+            Some(SyncedFolder {
+                name: format!("Google Drive - {label}"),
+                path,
+            })
+        })
+        .collect()
+}
+
+/// Google Drive for desktop の本体があるか。本体は `<root>\Google\Drive File Stream\<版>\GoogleDriveFS.exe`
+/// に置かれる（実測）ので、版フォルダーを 1 階層だけ見る。
+fn google_drive_installed(program_files: &[PathBuf]) -> bool {
+    program_files.iter().any(|root| {
+        std::fs::read_dir(root.join("Google").join("Drive File Stream"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.path().join("GoogleDriveFS.exe").is_file())
+    })
+}
+
+/// SQLite の DB から `roots` の行を読む。開けない・壊れている・表が無い等はすべて空。
+fn read_google_drive_rows(db: &Path) -> Vec<(String, String)> {
+    winsqlite::Db::open(db, winsqlite::SQLITE_OPEN_READONLY, GOOGLE_DRIVE_BUSY_MS)
+        .and_then(|db| db.query_text_rows(GOOGLE_DRIVE_ROOTS_SQL, 2))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|mut r| {
+            let path = r.pop()?;
+            let title = r.pop()?;
+            Some((title, path))
+        })
+        .collect()
+}
+
+/// Google Drive for desktop のミラーフォルダーを返す（存在確認はしない）。未導入なら空。
+fn google_drive_roots() -> Vec<SyncedFolder> {
+    let program_files: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(|v| std::env::var_os(v).map(PathBuf::from))
+        .collect();
+    if !google_drive_installed(&program_files) {
+        return Vec::new();
+    }
+    let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let db = local
+        .join("Google")
+        .join("DriveFS")
+        .join("root_preference_sqlite.db");
+    google_drive_folders_from_rows(read_google_drive_rows(&db))
+}
+
 /// 重複判定用のキー（末尾区切りを除き、大小無視）。
 fn path_key(p: &Path) -> String {
     p.to_string_lossy()
@@ -206,7 +488,9 @@ fn is_local_existing_dir(p: &Path) -> bool {
 
 /// 検出した同期フォルダーを表示名順で返す。無ければ空。実在するローカルディレクトリだけ。
 pub fn synced_folders() -> Vec<SyncedFolder> {
-    merge_synced_folders(sync_manager_roots(), dropbox_roots())
+    let mut secondary = dropbox_roots();
+    secondary.extend(google_drive_roots());
+    merge_synced_folders(sync_manager_roots(), secondary)
         .into_iter()
         .filter(|f| is_local_existing_dir(&f.path))
         .collect()
@@ -366,6 +650,115 @@ mod tests {
     fn select_drops_entry_without_any_name() {
         let got = select_user_sync_roots(ME, vec![entry((ME, r"C:\"), None)], identity);
         assert!(got.is_empty());
+    }
+
+    fn row(title: &str, path: &str) -> (String, String) {
+        (title.to_string(), path.to_string())
+    }
+
+    /// 実測（2026-10-06）の `roots` の形に加え、Files が報告する `\\?\` 付きの形も受ける。
+    #[test]
+    fn google_drive_rows_strip_extended_prefix_and_name() {
+        let got = google_drive_folders_from_rows(vec![
+            row("マイドライブ", r"C:\Users\a\マイドライブ"),
+            row("Work", r"\\?\D:\Work"),
+            row("Share", r"\\?\UNC\srv\share\x"),
+            row("", r"C:\tmp\backup"),
+            row("Empty", ""),
+            row("", r"\\?\"),
+        ]);
+        assert_eq!(
+            got,
+            vec![
+                folder("Google Drive - マイドライブ", r"C:\Users\a\マイドライブ"),
+                folder("Google Drive - Work", r"D:\Work"),
+                folder("Google Drive - Share", r"\\srv\share\x"),
+                folder("Google Drive - backup", r"C:\tmp\backup"),
+            ]
+        );
+    }
+
+    /// DriveFS が DB を WAL モードで開いたまま（実測の状況）でも、読み取り専用で直接読める。
+    #[test]
+    fn read_google_drive_rows_reads_wal_db_while_writer_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("root_preference_sqlite.db");
+        let writer = winsqlite::Db::open(
+            &db,
+            winsqlite::SQLITE_OPEN_READWRITE | winsqlite::SQLITE_OPEN_CREATE,
+            1000,
+        )
+        .unwrap();
+        for sql in [
+            "PRAGMA journal_mode=WAL",
+            // 実測（2026-10-06）の DriveFS のスキーマから使う列だけを抜いたもの。
+            "CREATE TABLE media (media_id TEXT PRIMARY KEY, last_mount_point TEXT NOT NULL, \
+             fs_type INTEGER NOT NULL)",
+            "CREATE TABLE roots (root_id INTEGER PRIMARY KEY, media_id TEXT NOT NULL, \
+             title TEXT NOT NULL, last_seen_absolute_path TEXT NOT NULL)",
+            "INSERT INTO media VALUES ('local', 'C:\\', 4), ('stream', 'G:\\', 10)",
+            "INSERT INTO roots (media_id, title, last_seen_absolute_path) VALUES \
+             ('local', 'マイドライブ', 'C:\\Users\\a\\マイドライブ'), \
+             ('stream', 'マイドライブ', 'G:\\マイドライブ'), \
+             ('unknown', 't', '\\\\?\\D:\\t')",
+        ] {
+            assert!(writer.exec(sql), "{sql}");
+        }
+        assert!(
+            dir.path().join("root_preference_sqlite.db-wal").exists(),
+            "WAL になっていない"
+        );
+        let expected = vec![
+            row("マイドライブ", r"C:\Users\a\マイドライブ"),
+            row("t", r"\\?\D:\t"),
+        ];
+        assert_eq!(
+            read_google_drive_rows(&db),
+            expected,
+            "書き手が開いている間"
+        );
+        // DriveFS の終了後（`-wal` / `-shm` が片付いた状態）でも読める。
+        drop(writer);
+        assert!(!dir.path().join("root_preference_sqlite.db-wal").exists());
+        assert_eq!(read_google_drive_rows(&db), expected, "書き手が閉じた後");
+    }
+
+    #[test]
+    fn read_google_drive_rows_tolerates_missing_or_garbage() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_google_drive_rows(&dir.path().join("none.db")).is_empty());
+        let garbage = dir.path().join("garbage.db");
+        std::fs::write(&garbage, b"not a sqlite database at all, just bytes").unwrap();
+        assert!(read_google_drive_rows(&garbage).is_empty());
+        // 表の無い（形の違う）DB も空。
+        let other = dir.path().join("other.db");
+        let w = winsqlite::Db::open(
+            &other,
+            winsqlite::SQLITE_OPEN_READWRITE | winsqlite::SQLITE_OPEN_CREATE,
+            1000,
+        )
+        .unwrap();
+        assert!(w.exec("CREATE TABLE x (a TEXT)"));
+        drop(w);
+        assert!(read_google_drive_rows(&other).is_empty());
+    }
+
+    /// 本体は版フォルダーの下。フォルダーだけ残っている（アンインストール後）なら未導入。
+    #[test]
+    fn google_drive_installed_requires_versioned_exe() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("Google").join("Drive File Stream");
+        let ver = base.join("131.0.2.0");
+        std::fs::create_dir_all(&ver).unwrap();
+        std::fs::write(base.join("GoogleDriveFS.exe"), b"").unwrap();
+        let roots = [root.path().to_path_buf()];
+        assert!(
+            !google_drive_installed(&roots),
+            "版フォルダー外の exe は数えない"
+        );
+        std::fs::write(ver.join("GoogleDriveFS.exe"), b"").unwrap();
+        assert!(google_drive_installed(&roots));
+        assert!(!google_drive_installed(&[]));
     }
 
     #[test]
