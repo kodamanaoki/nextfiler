@@ -1459,7 +1459,8 @@ enum HistoryOutcome {
     Unchanged,
     /// 記録の全体が動いた（成功、または失敗でも全項目が済んでいた）。
     Whole,
-    /// 一括リネームの一部だけが動いた。`done` は向こう側のスタックへ、`rest` は元のスタックへ。
+    /// 記録の一部だけが動いた（一括リネームの Undo / Redo・リンクの Undo・複製の Redo）。`done` は
+    /// 向こう側のスタックへ、`rest` は元のスタックへ。
     Partial {
         done: Box<HistoryEntry>,
         rest: Box<HistoryEntry>,
@@ -1468,7 +1469,7 @@ enum HistoryOutcome {
 
 /// Undo（`undo = true`）/ Redo の完了を、記録の動かし方へ分類する（#2358）。
 ///
-/// 成功は記録の全体が動いた（`Whole`）。失敗のとき、`BatchRename` だけは実績
+/// 成功は記録の全体が動いた（`Whole`）。失敗のとき、たとえば `BatchRename` は実績
 /// （`TransferUndoInfo::items`）から**項目ごとの済み／未済**が分かる。前向きの一括リネームが
 /// 部分成功を実績の 1 バッチとして積む（`build_batch_rename_record`）のと対称に、実際に動いた
 /// 分だけを向こう側のスタックへ移し、残りを元のスタックへ残す。全体を元へ戻すと、戻せなかった
@@ -7277,6 +7278,9 @@ mod tests {
     /// #2487: 複製のやり直しは記録を**今回の実績**で作り直す。ローカルの複製は一時名からの改名に
     /// 失敗すると一時名のまま完成品を返すので、記録の `created` のまま Undo 側へ積むと、次の
     /// Undo がその名前を後から使った別の項目を消しに行く。実績が無ければ元の記録を保つ。
+    ///
+    /// 一時名が返るのは改名が失敗した `Err` のときだけ（`duplicate_item`）なので、完了は失敗で
+    /// 届く。全件が実績にあれば記録は丸ごと Undo 側へ移る（`split_duplicate_redo` の `Whole`）。
     #[test]
     fn duplicate_redo_rebuilds_created_from_the_redo_result() {
         let record = OperationRecord::Duplicate {
@@ -7291,9 +7295,11 @@ mod tests {
         let id = JobId::from_raw(1);
         s.pending
             .insert(id, JobHistoryContext::Redo(record.clone().into()));
-        s.apply_completion(id, true, Some(info), vec![]);
+        s.apply_completion(id, false, Some(info), vec![]);
+        assert_eq!(s.undo_stack.len(), 1, "全件が実績にあれば 1 レコードのまま");
+        assert!(s.redo_stack.is_empty(), "Redo 側に何も残さない");
         assert_eq!(
-            dup_created(&s.undo_stack.last().expect("Undo 側へ積む").record),
+            dup_created(&s.undo_stack[0].record),
             vec![
                 (
                     "a~1.txt".to_string(),
@@ -7377,6 +7383,51 @@ mod tests {
             }
             _ => panic!("Partial であること"),
         }
+    }
+
+    /// #2487: 分割と着地の付け替えが重なる部分失敗——a は一時名に着地し、b は `AlreadyExists` で
+    /// 失敗する。振り分けは**計画上の**キーで行い、付け替えはその後。順序を逆にすると a の写しが
+    /// Redo 側へ落ち、Redo 側の b は計画上のキー（利用者の同名項目ではなく、次に作り直す宛先）を保つ。
+    #[test]
+    fn partial_duplicate_redo_with_a_moved_landing_keeps_each_items_tags() {
+        let items = two_dup_items();
+        let a_planned = copied_to(&items[0], "C:\\dir\\a~1.txt", "red");
+        let a_actual = copied_to(&items[0], "C:\\dir\\a~1.txt.nfdup-1-2", "red");
+        let b_planned = copied_to(&items[1], "C:\\dir\\b~1.txt", "blue");
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending.insert(
+            id,
+            JobHistoryContext::Redo(HistoryEntry {
+                record: OperationRecord::Duplicate {
+                    fs: local_with(vec![]),
+                    items,
+                },
+                tag_changes: vec![a_planned, b_planned.clone()],
+                tag_spans: None,
+            }),
+        );
+        s.apply_completion(
+            id,
+            false,
+            Some(dup_undo_info(&[(
+                "C:\\dir\\a.txt",
+                "C:\\dir\\a~1.txt.nfdup-1-2",
+            )])),
+            vec![],
+        );
+        assert_eq!(s.undo_stack.len(), 1);
+        assert_eq!(
+            s.undo_stack[0].tag_changes,
+            vec![a_actual],
+            "Undo 側は a の写しを実際の着地のキーで持つ"
+        );
+        assert_eq!(s.redo_stack.len(), 1);
+        assert_eq!(
+            s.redo_stack[0].tag_changes,
+            vec![b_planned],
+            "Redo 側は b の写しだけを計画上のキーで持つ"
+        );
     }
 
     /// #2487: やり直しの着地が記録と違った項目は、写すタグも実際の着地へ当てる（当てる変更と
