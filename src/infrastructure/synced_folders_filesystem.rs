@@ -687,7 +687,10 @@ mod tests {
         std::fs::create_dir_all(&ver).unwrap();
         std::fs::write(base.join("GoogleDriveFS.exe"), b"").unwrap();
         let roots = [root.path().to_path_buf()];
-        assert!(!google_drive_installed(&roots), "版フォルダー外の exe は数えない");
+        assert!(
+            !google_drive_installed(&roots),
+            "版フォルダー外の exe は数えない"
+        );
         std::fs::write(ver.join("GoogleDriveFS.exe"), b"").unwrap();
         assert!(google_drive_installed(&roots));
         assert!(!google_drive_installed(&[]));
