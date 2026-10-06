@@ -124,6 +124,10 @@ fn should_delete_source(
 /// も無いのは、Esc・ドロップ先なし・ドロップ先が受理しなかった（自前ドロップ先の右メニューの
 /// キャンセルを含む）ときで、何も運んでいない。ローカル（[`run_file_drag`]）と仮想ドラッグ
 /// （[`super::virtual_data_object`]）の両経路がここを通る。
+///
+/// **`performed = NONE` は取り消しでも届きうる**（[`should_delete_source`] の doc のとおり）。
+/// 最適化 move と区別できないので、そのときは残す側（#2463 以前と同じ）へ倒している——取り違えて
+/// 取り消す側へ倒すと、実際に運んだ操作の控えを消すことになる。
 pub(crate) fn drag_transferred(returned: DROPEFFECT, performed: Option<DROPEFFECT>) -> bool {
     returned != DROPEFFECT_NONE || performed.is_some()
 }

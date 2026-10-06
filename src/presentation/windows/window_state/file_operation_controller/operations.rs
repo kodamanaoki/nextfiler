@@ -5104,8 +5104,10 @@ impl FileOperationController {
             // （#1484）・引き上げ・マスク付きの転送は確認ダイアログを投函して `None` で戻り、
             // 承認されれば後から投入される。ここで偽を返すと、仮想ドラッグのドラッグ元には
             // `NONE`（受理しなかった）と伝わったのに転送が走り、マークの控えも取り消される。
-            // 投入へ進んだ時点で受理とする（マスクが自分自身へ向かう拒否もここに含まれるが、
-            // そちらはトーストで知らせ済みで、控えが残るだけの過大申告にとどまる）。
+            // 投入へ進んだ時点で受理とする。過大申告になるのは、確認ダイアログで利用者が
+            // 取り消した場合（仕様どおり控えは更新され、仮想ドラッグの元には COPY が返る——
+            // 元は内部ドロップで出所を消さないので害は無い）と、マスクが自分自身へ向かう拒否
+            // （トーストで知らせ済み）で、どちらも控えが残るだけにとどまる。
             let _ = Self::submit_transfer(
                 state,
                 is_move,
@@ -15854,6 +15856,73 @@ mod tests {
             ),
             "宛先が解決できなければ何も投入しない"
         );
+    }
+
+    /// 手動の内部 D&D の確定（`ILVN_DROP`）は、受理したかを LRESULT（1／0）でドラッグ元のビューへ
+    /// 返す（#2463）。ビューはこれだけを見て直前のマークの控えを残すか取り消すかを決める。
+    ///
+    /// **落ちる条件**: 通知の腕が `handle_drop` の結果を捨てて固定値を返す（0 固定なら受理された
+    /// 手動 D&D のたびに控えが取り消され、1 固定なら何も運ばないドロップでも残る）。
+    #[test]
+    fn internal_drop_notification_returns_whether_it_was_accepted() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::itemviews::item_list_view::ILVN_DROP;
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::tests::mocks::MockListView;
+        use windows::Win32::Foundation::{LPARAM, LRESULT};
+        use windows::Win32::UI::Controls::NMHDR;
+
+        /// ドラッグ元（ペイン 1）の一覧を、同期ルート 1 行をマークして `pending` を保留した
+        /// モックへ差し替え、その一覧から `ILVN_DROP` を送る。
+        fn send_drop(state: &mut WindowState, pending: Option<PendingDrop>) -> Option<LRESULT> {
+            let lv = MockListView::new();
+            lv.model_items.lock().unwrap().push(FileItem::new(
+                "pin0".to_string(),
+                PathBuf::from(SYNC_ROOT_A),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ));
+            lv.checked_indices.lock().unwrap().push(0);
+            *lv.item_count.lock().unwrap() = 1;
+            *lv.pending_drop.lock().unwrap() = pending;
+            state.ui.pane_manager.panes[1].active_tab_mut().list_view = Some(Box::new(lv));
+            let nmhdr = NMHDR {
+                hwndFrom: HWND::default(),
+                idFrom: crate::presentation::constants::id::LIST_VIEW_2 as usize,
+                code: ILVN_DROP,
+            };
+            let lparam = LPARAM(&nmhdr as *const NMHDR as isize);
+            unsafe {
+                crate::presentation::windows::listview_notify_handler::handle(
+                    state,
+                    HWND::default(),
+                    lparam,
+                    &nmhdr,
+                    ILVN_DROP,
+                )
+            }
+        }
+
+        let target = DropDestination::View {
+            view: HWND::default(),
+            x: 0,
+            y: 0,
+        };
+        for (effect, want) in [(DropEffectKind::Copy, 1), (DropEffectKind::Move, 0)] {
+            let (mut state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
+            let _rx = attach_listing_job_manager(&mut state);
+            assert_eq!(
+                send_drop(&mut state, Some(PendingDrop { target, effect })),
+                Some(LRESULT(want)),
+                "{effect:?}"
+            );
+        }
+
+        // 確定情報の無い通知は何も投入しない。
+        let (mut state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
+        assert_eq!(send_drop(&mut state, None), Some(LRESULT(0)));
     }
 
     /// リネーム確定は「改名後の名前」を対象ペインのタブへ積む（#1049）。完了後の再列挙で

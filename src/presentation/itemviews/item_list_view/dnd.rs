@@ -178,8 +178,7 @@ pub(super) fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
     }
     if let Some(undo) = mark_capture {
         with_window_state(hwnd, |_parent, state| {
-            let keep = matches!(outcome, ExternalDragOutcome::Started { transferred: true });
-            settle_mark_capture(state, keep, undo);
+            settle_mark_capture(state, outcome.keeps_mark_capture(), undo);
         });
     }
     started
@@ -195,11 +194,21 @@ fn settle_mark_capture(state: &mut WindowState, keep: bool, undo: CaptureUndo) {
 }
 
 /// [`run_external_drag`] の結果。
+#[derive(Clone, Copy, Debug)]
 enum ExternalDragOutcome {
     /// OLE ドラッグを始められなかった（呼び出し側は手動内部 D&D へフォールバック）。
     NotStarted,
     /// OLE ドラッグを行った。`transferred` は何かを運んだか。
     Started { transferred: bool },
+}
+
+impl ExternalDragOutcome {
+    /// ドラッグ開始で取ったマークの控え（#1394）を直前のマークとして残すか。始まって何かを
+    /// 運んだときだけ残す（#2448 / #2463）。始まらなかった左ドラッグは続く手動内部 D&D が
+    /// 控え直す。
+    fn keeps_mark_capture(self) -> bool {
+        matches!(self, Self::Started { transferred: true })
+    }
 }
 
 /// [`try_begin_external_drag`] の本体（武装の管理を除いた部分）。
@@ -321,12 +330,18 @@ pub(super) fn begin_drag(hwnd: HWND, grabbed: usize) {
     let mark_capture = begin_drag_source(hwnd, true);
     {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            // ビューの状態が引けずドラッグに入れない。何も運ばないので控えを取り消す。
+            if let Some(undo) = mark_capture {
+                with_window_state(hwnd, |_p, state| settle_mark_capture(state, false, undo));
+            }
             return;
         };
         if !state.selection.has_any_checked() {
             state.selection.select_single(grabbed);
         }
-        // 既に入っていれば前のドラッグの取り残し。後始末せず捨てる。
+        // 前のドラッグの控えは `finish_drag`/`cancel_drag` が必ず取り出す（`dragging` を下ろす
+        // のはその 2 つだけ）ので、ここで残っていることはない。
+        debug_assert!(state.dnd.mark_capture.is_none());
         state.dnd.mark_capture = mark_capture;
         state.dnd.dragging = true;
         state.dnd.last_over_view = None;
@@ -1160,6 +1175,15 @@ mod tests {
         settle_mark_capture(&mut state, true, undo);
 
         assert_eq!(saved_paths(&state), vec![mk_item("b.txt").path]);
+    }
+
+    /// 控えを残すのは「始まって何かを運んだ」OLE ドラッグだけ（#2463）。**落ちる条件**:
+    /// 始まっただけで残す（Esc・ドロップ先なしでも上書きされる）、運んだのに取り消す。
+    #[test]
+    fn only_a_transferring_ole_drag_keeps_the_mark_capture() {
+        assert!(ExternalDragOutcome::Started { transferred: true }.keeps_mark_capture());
+        assert!(!ExternalDragOutcome::Started { transferred: false }.keeps_mark_capture());
+        assert!(!ExternalDragOutcome::NotStarted.keeps_mark_capture());
     }
 
     /// 一覧のファイル行（`is_dir=false`）。

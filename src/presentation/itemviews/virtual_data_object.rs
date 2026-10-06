@@ -840,8 +840,8 @@ fn ok_effects(allow_move: bool) -> DROPEFFECT {
 /// 非同期転送が採用された（`StartOperation` が呼ばれた）場合は元削除を `EndOperation` に委ねるため
 /// 常に空。ドロップ先が非同期を採らず同期ドロップになった場合のみ、`DoDragDrop` 復帰時点で転送は
 /// 完了済みなので、書き込み可能ソース・MOVE のときに対象を返す。内部ドロップは
-/// `ExternalDropTarget` が `COPY` を返し performed を設定しない（`handle_internal_drop` が move 時に
-/// 元削除済み）ため空。
+/// `ExternalDropTarget` が受理したら `COPY`（タグ付与は `LINK`）、しなければ `NONE` を返し、
+/// どちらでも performed を設定しない（`handle_internal_drop` が move 時に元削除済み）ため空。
 ///
 /// **bool ではなく対象そのものを返す**のは、配下のリンクを省略した top-level を削除対象から外す
 /// 必要があるため（#1535）。bool だと呼び出し側が「全 top-level」を復元してしまい、非同期経路だけ
