@@ -918,7 +918,13 @@ impl FileJob for CreateDirsJob {
             }
             let r = self.create_entry(w, segments);
             outcome.created += r.created;
-            roots.extend(r.root);
+            // 前の項目が作った根の配下（`a` の後の `a\b`）は根に数えない。Undo は根ごとに
+            // ごみ箱へ送るので、入れ子のまま載せると先に `a` が消えた後で `a\b` を探して失敗する。
+            if let Some(root) = r.root
+                && !roots.iter().any(|known| root.starts_with(known))
+            {
+                roots.push(root);
+            }
             match r.error {
                 Some(e) => {
                     outcome.failed.push((segments.join("\\"), e.to_string()));

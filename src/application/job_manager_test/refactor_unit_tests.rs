@@ -1250,8 +1250,6 @@ fn create_dirs_treats_intermediate_made_by_earlier_entry_as_existing() {
         .into_iter()
         .map(|(_, r)| r)
         .collect();
-    assert_eq!(
-        roots,
-        vec![dir.path().join("a"), dir.path().join("a").join("c")]
-    );
+    // `a\c` は前の項目が作った `a` の配下なので根に数えない（入れ子の根は Undo を失敗させる）。
+    assert_eq!(roots, vec![dir.path().join("a")]);
 }
