@@ -1819,7 +1819,12 @@ impl FileOperationController {
         // 一括作成（#1365）の振り分け。区切り（`|`・改行・`\`・`/`）を含まない入力は解釈せず
         // 従来の単一作成へ渡す——作れる名前の判定は FS に任せてきた（クラウドは `?` 等を許す）ので、
         // 区切りの無い名前へ新しい検査を掛けると、作れていた名前を弾く退行になる。
-        let new_name = if new_name.contains(['|', '\n', '\r', '\\', '/']) {
+        //
+        // 区切りを含む入力は、**階層の無い 1 項目に畳めたとき以外**すべて一括作成のジョブで作る。
+        // 1 項目の階層（`a\b\c`）も従来の単一作成へは回さない——`CreateDirJob` は名前を分割せず
+        // FS へそのまま渡すので、`\` を名前に許す Google Drive では `a\b` という 1 つのフォルダーが
+        // でき、SFTP 等は親が無くて失敗する。一括作成のジョブは段ごとに作る。
+        let (new_name, bulk) = if new_name.contains(['|', '\n', '\r', '\\', '/']) {
             let entries = match crate::domain::bulk_dir_spec::parse_bulk_dir_input(&new_name) {
                 Ok(entries) => entries,
                 Err(e) => {
@@ -1827,29 +1832,23 @@ impl FileOperationController {
                     return;
                 }
             };
-            // 1 項目で、移動か進入を伴うなら従来の単一作成へ（中間の階層は FS 側が作る）。
-            // 移動と進入は「作った 1 つのフォルダー」を完了通知の実パスで引く仕組みで、
-            // 一括作成のジョブはその 1 つを持たない。
-            let single = entries.len() == 1;
-            if crate::domain::bulk_dir_spec::is_single_plain(&entries)
-                || (single && (move_selection || enter_created))
-            {
-                entries[0].join("\\")
-            } else if move_selection {
+            if crate::domain::bulk_dir_spec::is_single_plain(&entries) {
+                (entries[0][0].clone(), None)
+            } else if entries.len() > 1 && move_selection {
                 // 移動先が 1 つに決まらない。何も作らずに断る（作ってから移動だけ落とすと、
                 // 利用者がまとめたかった選択が散らばったまま、作成だけが起きる）。
                 Self::warn_and_restore(state, crate::fl!("toast-create-dirs-move-needs-single"));
                 return;
             } else {
-                // 複数作成では進入しない（どれへ入るかが決まらない）。設定の記憶は上で済んでいる。
-                let parent = current.fs_boundary_path();
-                Self::submit_create_dirs(state, window, parent, entries, active_fs);
-                LayoutController::restore_focus(state);
-                return;
+                // 1 項目なら移動・進入の宛先は結果が運ぶ末端の実パス（`CreateDirsOutcome::leaf`）。
+                // 控えに載せる名前は表示と門番の合成パス用で、階層を `\` でつないだもの。
+                (entries[0].join("\\"), Some(entries))
             }
         } else {
-            new_name
+            (new_name, None)
         };
+        // 複数作成では進入しない（どれへ入るかが決まらない）。設定の記憶は上で済んでいる。
+        let enter_created = enter_created && bulk.as_ref().is_none_or(|e| e.len() == 1);
 
         // 移動の材料はここで揃える。**作成は必ず行う**——材料が揃わなくてもフォルダーを
         // 作らずに戻ると、利用者が打った名前ごと捨てることになる（部分失敗を自動で巻き戻さない
@@ -1864,16 +1863,24 @@ impl FileOperationController {
         // URL/ID ベースのクラウドに対しては `fs_boundary_path()` が `to_path_buf()` へ
         // 委譲するので、挙動は変わらない。
         let current_path = current.fs_boundary_path();
-        let record = Self::create_dir_record(active_fs.clone(), &current_path, &new_name);
-        let (parent, name) = (current_path.clone(), new_name.clone());
-        state.ui.current_op_label = Some(
-            OpLabel::new(crate::fl!("progress-operation-create-dir"))
-                .with_target(summarize_targets(std::slice::from_ref(&new_name), None)),
-        );
-        let job_id =
-            Self::with_job_manager_history(state, Some(JobHistoryContext::Forward(record)), |fs| {
-                fs.request_create_dir(parent, name, active_fs, Some(window.into()))
-            });
+        let job_id = match bulk {
+            Some(entries) => {
+                Self::submit_create_dirs(state, window, current_path, entries, active_fs)
+            }
+            None => {
+                let record = Self::create_dir_record(active_fs.clone(), &current_path, &new_name);
+                let (parent, name) = (current_path.clone(), new_name.clone());
+                state.ui.current_op_label = Some(
+                    OpLabel::new(crate::fl!("progress-operation-create-dir"))
+                        .with_target(summarize_targets(std::slice::from_ref(&new_name), None)),
+                );
+                Self::with_job_manager_history(
+                    state,
+                    Some(JobHistoryContext::Forward(record)),
+                    |fs| fs.request_create_dir(parent, name, active_fs, Some(window.into())),
+                )
+            }
+        };
         if let (Some(job_id), Some(pending)) = (job_id, pending) {
             state.ui.pending_move_into_new_dir.insert(job_id, pending);
         }
@@ -1924,9 +1931,7 @@ impl FileOperationController {
             // ことは画面がそのままであることで伝わるので、トーストは出さない。
             return;
         }
-        let target = pending
-            .parent
-            .child_for_listing_item(&created.to_string_lossy(), &pending.name);
+        let target = created_dir_location(&pending.parent, &created, &pending.name);
         NavigationController::navigate_to_path(state, window, pending.pane_index, target, None);
     }
 
@@ -2033,9 +2038,7 @@ impl FileOperationController {
             Self::warn_and_restore(state, crate::fl!("toast-move-into-new-folder-failed"));
             return;
         };
-        let dest = pending
-            .parent
-            .child_for_listing_item(&created.to_string_lossy(), &pending.name);
+        let dest = created_dir_location(&pending.parent, &created, &pending.name);
         state.ui.current_op_label = Some(OpLabel::new(crate::fl!("progress-operation-move")));
         Self::submit_transfer(
             state,
@@ -6387,14 +6390,25 @@ impl FileOperationController {
 
         if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
             let (items, fs) = Self::selection_operation_target(state).ok_or(NoTarget)?;
+            // ツリーのノード名は表示名で、実名と違うことがある——ドライブのルートは
+            // `ローカル ディスク (C:)`（`:` を含み一括作成へ貼れない）、既知のフォルダーは
+            // 地域化された名前。行は貼り付け先で**作る名前**なので、ローカルでは実名（パスの
+            // 末尾）を使い、末尾の無いルートは自身の行を出さない（配下だけを出す）。
+            let local = fs.as_shell_actionable().is_some();
             return Ok(items
                 .into_iter()
-                .map(|(path, name)| DirTreeRoot {
-                    name,
-                    fs: fs.clone(),
-                    path,
-                    emit_self: true,
-                    descend: true,
+                .map(|(path, name)| {
+                    let leaf = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                    DirTreeRoot {
+                        emit_self: leaf.is_some(),
+                        name: match leaf {
+                            Some(leaf) if local => leaf,
+                            _ => name,
+                        },
+                        fs: fs.clone(),
+                        path,
+                        descend: true,
+                    }
                 })
                 .collect());
         }
@@ -9435,6 +9449,25 @@ impl FileOperationController {
             Some(String::new()),
         );
     }
+}
+
+/// 作成したフォルダー（`parent` の下の `name`、実パス `created`）の場所を組む（#1412 / #1483）。
+///
+/// `name` は 1 項目の階層入力（#1365）なら `a\b\c` の形で、子は**名前 1 段ずつ**しか組めない
+/// （`join` へ `a\b` を丸ごと渡すと、接続型 FS では `\` 入りの 1 つの名前になる）。中間の段は
+/// 名前で辿り、末端だけを実パスで結ぶ——中間の実パスは完了通知に載っていない。
+pub(super) fn created_dir_location(
+    parent: &VirtualPath,
+    created: &Path,
+    name: &str,
+) -> VirtualPath {
+    let mut segments: Vec<&str> = name.split('\\').collect();
+    let leaf = segments.pop().unwrap_or(name);
+    let base = segments.into_iter().fold(parent.clone(), |dir, seg| {
+        let next = dir.join(seg);
+        next.unwrap_or(dir)
+    });
+    base.child_for_listing_item(&created.to_string_lossy(), leaf)
 }
 
 /// `(パス, 表示名)` の列を、同順の 2 本の列へ開く（全項目が同一 FS の経路で使う）。

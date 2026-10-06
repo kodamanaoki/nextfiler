@@ -38,7 +38,7 @@ impl GdMockFs {
         }
     }
 
-    fn with_existing(self, name: &str, id: &str) -> Self {
+    pub(super) fn with_existing(self, name: &str, id: &str) -> Self {
         self.existing
             .lock()
             .unwrap()

@@ -68,7 +68,7 @@ toast-clipboard-failed = クリップボードへの設定に失敗しました
 toast-virtual-entries-failed = 対象の一覧を取得できませんでした
 # 一括フォルダー作成（#1365）
 toast-create-dirs-done = {$created} 個のフォルダーを作成しました
-toast-create-dirs-done-skipped = {$created} 個のフォルダーを作成しました（既存の {$skipped} 件はスキップ）
+toast-create-dirs-done-skipped = {$created} 個のフォルダーを作成しました（{$skipped} 件はスキップ）
 toast-create-dirs-partial = {$created} 個作成・{$skipped} 件スキップ・{$failed} 件失敗: {$first}（{$reason}）
 toast-create-dirs-invalid = フォルダー名に使えない指定があります: {$item}
 toast-create-dirs-empty = 作成するフォルダー名がありません

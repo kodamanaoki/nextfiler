@@ -1253,3 +1253,86 @@ fn create_dirs_treats_intermediate_made_by_earlier_entry_as_existing() {
     // `a\c` は前の項目が作った `a` の配下なので根に数えない（入れ子の根は Undo を失敗させる）。
     assert_eq!(roots, vec![dir.path().join("a")]);
 }
+
+/// 大文字小文字だけが違う項目（`A | a\b`）でも根を入れ子にしない（#1365）。2 つめの項目は
+/// 既存の `A` を入力の綴り `a` で辿るので、大文字小文字を区別する包含判定では `…\a\b` が
+/// `…\A` の配下に見えず、Undo が先に `A` を消した後で `a\b` を見失う。
+#[test]
+fn create_dirs_does_not_nest_roots_that_differ_only_in_case() {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let parent = dir.path().to_string_lossy().to_string();
+    let (job, _outcome) = create_dirs_job(fs, &parent, &[&["A"], &["a", "b"]]);
+
+    let (result, undo) = run_job_capturing_undo(&job);
+    assert!(result.is_ok(), "{result:?}");
+    let roots: Vec<PathBuf> = undo
+        .expect("実績")
+        .items
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect();
+    assert_eq!(roots, vec![dir.path().join("A")]);
+}
+
+/// id ベースの FS（Google Drive / Box）の `resolve_existing` は同名の**ファイル**も返す。
+/// それをフォルダーとして辿らず、その項目を失敗にする（#1365）。スキップに数えると、作られて
+/// いないフォルダーを「既存」と報告し、中間の段ならファイルの id を親にして作りにいく。
+#[test]
+fn create_dirs_fails_an_entry_whose_existing_match_is_a_file() {
+    // モックの `get_item` は、ディレクトリとして仕込んでいないパスをファイルとして返す。
+    let inner = Arc::new(MockFileSystem::new(vec![]));
+    let fs = Arc::new(
+        super::id_based_cross_fs_tests::GdMockFs::new(inner.clone())
+            .with_existing("a", "ID::file-a"),
+    );
+    let (job, outcome) = create_dirs_job(fs, "root-id", &[&["a", "x"], &["b"]]);
+
+    let (result, _undo) = run_job_capturing_undo(&job);
+    assert!(result.is_err());
+    let outcome = outcome.lock().unwrap();
+    assert_eq!(
+        outcome.skipped, 0,
+        "ファイルを既存のフォルダーとして数えない"
+    );
+    assert_eq!(outcome.failed.len(), 1);
+    assert_eq!(outcome.failed[0].0, "a\\x");
+    assert_eq!(
+        create_dir_calls(&inner),
+        vec![(PathBuf::from("root-id"), "b".to_string())],
+        "ファイルの id を親にして作りにいかない"
+    );
+}
+
+/// 1 項目なら末端の実パス（作った・既にあったを問わない）を結果に載せ、複数項目なら載せない
+/// （#1365）。1 項目の階層入力に続く「開く」「移動」の宛先は、Undo の根ではなくこれ。
+#[test]
+fn create_dirs_reports_the_leaf_only_for_a_single_entry() {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::create_dir(dir.path().join("a")).unwrap();
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let parent = dir.path().to_string_lossy().to_string();
+
+    let (job, outcome) = create_dirs_job(fs.clone(), &parent, &[&["a", "b"]]);
+    assert!(run_job_capturing_undo(&job).0.is_ok());
+    assert_eq!(
+        outcome.lock().unwrap().leaf,
+        Some(dir.path().join("a").join("b"))
+    );
+
+    // 末端まで既にあっても宛先は載る（何も作らなくても開ける）。
+    let (job, outcome) = create_dirs_job(fs.clone(), &parent, &[&["a", "b"]]);
+    assert!(run_job_capturing_undo(&job).0.is_ok());
+    assert_eq!(
+        outcome.lock().unwrap().leaf,
+        Some(dir.path().join("a").join("b"))
+    );
+
+    let (job, outcome) = create_dirs_job(fs, &parent, &[&["c"], &["d"]]);
+    assert!(run_job_capturing_undo(&job).0.is_ok());
+    assert_eq!(outcome.lock().unwrap().leaf, None);
+}

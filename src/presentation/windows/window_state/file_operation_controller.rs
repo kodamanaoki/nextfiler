@@ -301,25 +301,32 @@ impl FileOperationController {
         // `UndoController::handle_completion` へ渡すときに消費されるため、その前に読む）。
         // 取り出しはどの結末でも行い、エントリを残さない。投入は進捗ダイアログを閉じた後
         // （この関数の末尾）——ここで投入すると、閉じる処理が新しいジョブのダイアログを掴む。
-        let move_into_new_dir = state.ui.pending_move_into_new_dir.remove(&job_id).map(|p| {
-            let created = transfer_undo
+        //
+        // 1 項目の階層入力（#1365）は一括作成のジョブで作り、宛先は結果が運ぶ**末端**の実パス。
+        // `transfer_undo` の方は Undo の根（最上位の新しい段）で、末端とは別物——`a\b` の `a` が
+        // 既にあれば根は `a\b` だが、`a\b` 自体が既にあれば根は無い。
+        let created_dir = match &create_dirs {
+            Some(outcome) => outcome.leaf.clone(),
+            None => transfer_undo
                 .as_ref()
                 .and_then(|i| i.items.first())
-                .map(|(_, created)| created.clone());
-            (p, created)
-        });
+                .map(|(_, created)| created.clone()),
+        };
+        let move_into_new_dir = state
+            .ui
+            .pending_move_into_new_dir
+            .remove(&job_id)
+            .map(|p| (p, created_dir.clone()));
 
         // 新規フォルダー作成に続く進入（#1483）。生成物のパスが要る理由も、`transfer_undo` を
         // 消費される前に読む理由も、遷移を末尾まで遅らせる理由も 1 つ上と同じ。移動と違って
         // **どちらか片方だけでも両方でも成立する**——両方なら移動を投入してからそのフォルダーへ
         // 入る（中で移動の完了を見る形になる）。
-        let enter_created_dir = state.ui.pending_enter_created_dir.remove(&job_id).map(|p| {
-            let created = transfer_undo
-                .as_ref()
-                .and_then(|i| i.items.first())
-                .map(|(_, created)| created.clone());
-            (p, created)
-        });
+        let enter_created_dir = state
+            .ui
+            .pending_enter_created_dir
+            .remove(&job_id)
+            .map(|p| (p, created_dir));
 
         // クリップボード貼り付け（#873）の move 完了。**全トップレベル項目が実際に move された**
         // と実績（`transfer_undo`）から確認できたときだけ切り取り元アプリへ
@@ -2012,15 +2019,32 @@ mod tests {
         assert_eq!(create_dir_routing(" a |", false).0, 0, "畳むと 1 つの名前");
     }
 
-    /// 1 項目なら移動を伴っても従来の単一作成で、移動の控えは階層ごとの名前で取る（#1365）。
-    /// 複数項目で移動を選んだら、移動先が決まらないので**何も作らない**。
+    /// 1 項目の階層入力は移動を伴っても一括作成のジョブで作り（段ごとに作るので、名前に `\` を
+    /// 許すクラウドでも 1 つの名前にならない）、移動の控えは同じジョブに階層ごとの名前で付ける
+    /// （#1365）。複数項目で移動を選んだら、移動先が決まらないので**何も作らない**。
     #[test]
     fn moving_the_selection_needs_a_single_bulk_entry() {
         assert_eq!(
             create_dir_routing("sub/leaf", true),
-            (0, vec!["sub\\leaf".to_string()])
+            (1, vec!["sub\\leaf".to_string()])
         );
         assert_eq!(create_dir_routing("a|b", true), (0, Vec::new()));
+    }
+
+    /// 1 項目の階層入力（#1365）の「開く」「移動」の宛先は、中間を名前で辿り末端を実パスで結ぶ。
+    /// `join` へ `a\b` を丸ごと渡す実装だと、接続型 FS では `\` 入りの 1 つの名前の子になる。
+    #[test]
+    fn the_created_location_walks_intermediate_segments_by_name() {
+        use crate::domain::virtual_path::VirtualPath;
+
+        let parent = VirtualPath::from_string("sftp://user@host:22/home/u");
+        let got =
+            operations::created_dir_location(&parent, std::path::Path::new("/home/u/a/b"), "a\\b");
+        let expected = parent
+            .join("a")
+            .and_then(|a| a.join("b"))
+            .expect("sftp は名前で子を組める");
+        assert_eq!(got.to_canonical_url(), expected.to_canonical_url());
     }
 
     /// 解釈できない入力（`..`・絶対パス）は何も投入しない（#1365）。移動を選んだ形で見るのは、

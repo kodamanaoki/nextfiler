@@ -806,6 +806,10 @@ pub struct CreateDirsOutcome {
     pub skipped: usize,
     /// 失敗した項目。`(項目の表示（セグメントを `\` で連結）, エラー文言)`。
     pub failed: Vec<(String, String)>,
+    /// 項目が 1 つだけで、それを末端まで解決できたときの**末端の実パス**（作った・既にあったを
+    /// 問わない）。1 項目の階層入力（`a\b\c`）に続く「開く」「選択項目を移動」が宛先に使う
+    /// ——Undo の根（`transfer_undo`）は最上位の新しい段なので、宛先には使えない。
+    pub leaf: Option<PathBuf>,
 }
 
 /// 1 項目（親からの階層セグメント列）を作った結果。
@@ -816,6 +820,8 @@ struct CreateDirsEntryResult {
     root: Option<PathBuf>,
     /// 失敗の原因。途中まで作れていても `created` / `root` は有効。
     error: Option<AppError>,
+    /// 末端まで解決できたときの末端のパス。
+    leaf: Option<PathBuf>,
 }
 
 /// 複数の階層パスをまとめて作るジョブ（#1365）。`entries` の各項目は親からのセグメント列。
@@ -843,6 +849,7 @@ impl CreateDirsJob {
             created: 0,
             root: None,
             error: None,
+            leaf: None,
         };
         let mut current = self.parent_path.clone();
         for seg in segments {
@@ -858,10 +865,11 @@ impl CreateDirsJob {
                 }
                 Err(e) => {
                     result.error = Some(e);
-                    break;
+                    return result;
                 }
             }
         }
+        result.leaf = Some(current);
         result
     }
 
@@ -873,6 +881,11 @@ impl CreateDirsJob {
         seg: &str,
     ) -> Result<(PathBuf, bool), AppError> {
         if let Some(p) = w.resolve_existing(dir, seg)? {
+            // id ベースの FS（Google Drive / Box）は同名の**ファイル**も返す。フォルダーで
+            // なければ、その下へは作れない（下の `try_exists` の分岐と同じ扱い）。
+            if !self.fs.get_item(&p)?.is_dir() {
+                return Err(AppError::AlreadyExists(seg.to_string()));
+            }
             return Ok((p, false));
         }
         let target = crate::domain::fs_boundary_path::join_child(dir, seg);
@@ -893,6 +906,16 @@ impl CreateDirsJob {
             Err(e) => Err(e),
         }
     }
+}
+
+/// `path` が `base` 自身かその配下か（大文字小文字を区別しない）。
+///
+/// 解釈時の重複除去は大文字小文字を区別しないが、`A | a\b` は別項目として残り、2 つめの項目は
+/// 既存の `A` を**入力の綴り** `a` で辿る。`Path::starts_with` は大文字小文字を区別するので、
+/// `…\a\b` を `…\A` の配下と見られず根が入れ子になる（Undo が先に `A` を消して `a\b` を見失う）。
+fn is_within_ignoring_case(path: &std::path::Path, base: &std::path::Path) -> bool {
+    let lower = |p: &std::path::Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    lower(path).starts_with(lower(base))
 }
 
 impl FileJob for CreateDirsJob {
@@ -921,9 +944,14 @@ impl FileJob for CreateDirsJob {
             // 前の項目が作った根の配下（`a` の後の `a\b`）は根に数えない。Undo は根ごとに
             // ごみ箱へ送るので、入れ子のまま載せると先に `a` が消えた後で `a\b` を探して失敗する。
             if let Some(root) = r.root
-                && !roots.iter().any(|known| root.starts_with(known))
+                && !roots
+                    .iter()
+                    .any(|known| is_within_ignoring_case(&root, known))
             {
                 roots.push(root);
+            }
+            if self.entries.len() == 1 && r.error.is_none() {
+                outcome.leaf = r.leaf;
             }
             match r.error {
                 Some(e) => {

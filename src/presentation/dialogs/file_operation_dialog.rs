@@ -1,6 +1,6 @@
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
-use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL};
+use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETLIMITTEXT, EM_SETSEL};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, GetKeyState, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
@@ -1567,6 +1567,14 @@ impl DialogHandler for DialogState {
 
         self.window = window;
         self.edit_handle = edit_h;
+        // 一括作成（#1365）はフォルダー構造のコピーを丸ごと貼り付ける。入力欄の既定の上限
+        // （約 3 万字）は打鍵と同じく `EM_REPLACESEL` にも掛かり、超えた分を**名前の途中で**
+        // 黙って落とす——切れた末尾の項目が別名のフォルダーとして作られる。0 で上限を外す。
+        if self.join_pasted_lines {
+            unsafe {
+                let _ = SendMessageW(edit_h, EM_SETLIMITTEXT, Some(WPARAM(0)), Some(LPARAM(0)));
+            }
+        }
         if let Some(completion) = self.completion.as_mut() {
             completion.popup = Some(CandidatePopup::new(window, edit_h));
         }

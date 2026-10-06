@@ -1172,6 +1172,23 @@ fn rebuild_redo_record(
             kind: CreateKind::Dir { .. },
             ..
         } => build_create_dir_record(record, undo_info.as_ref()),
+        // 一括作成のやり直し（#1365）は既にある段をスキップするので、新しく作った根が前回と
+        // 違いうる。Undo の後に利用者が `a` を作っていると、`a\x` のやり直しの根は `a\x` で、
+        // 古い根 `a` のままだと次の Undo が**利用者のフォルダーごと**ごみ箱へ送る。根は必ず
+        // 今回の実績から作り直す（実績が無い＝何も作らなかったなら空＝取り消せない）。
+        OperationRecord::CreateDirs {
+            fs,
+            parent,
+            entries,
+            ..
+        } => OperationRecord::CreateDirs {
+            created_roots: undo_info
+                .map(|i| i.items.into_iter().map(|(_, dest)| dest).collect())
+                .unwrap_or_default(),
+            fs,
+            parent,
+            entries,
+        },
         OperationRecord::BatchRename { fs, mut undo } => {
             if let Some(info) = &undo_info {
                 // やり直しは `old_path -> new_name`（`to_redo_plan`）なので実績の旧パスは `old_path`。
@@ -1401,6 +1418,16 @@ fn split_history_outcome(
         && let OperationRecord::Link { .. } = &entry.record
     {
         return split_link_undo(entry, info);
+    }
+    // 一括作成のやり直し（#1365）が一部の項目で失敗しても、作れた根があれば記録の全体を
+    // Undo 側へ移す（根は `rebuild_redo_record` が実績から作り直す）。元のスタックへ戻すと、
+    // 作ったフォルダーがどの記録にも載らず取り消せなくなる（前向きの一括作成が部分成功を
+    // 積むのと同じ扱い）。
+    if let (false, Some(info)) = (undo, info)
+        && let OperationRecord::CreateDirs { .. } = &entry.record
+        && !info.items.is_empty()
+    {
+        return HistoryOutcome::Whole;
     }
     let (OperationRecord::BatchRename { fs, undo: batch }, Some(info)) = (&entry.record, info)
     else {
@@ -6797,6 +6824,58 @@ mod tests {
         s.pending.insert(id, pending_create_dirs());
         s.apply_completion(id, true, None, vec![]);
         assert!(s.undo_stack.is_empty(), "実績が無ければ成功でも積まない");
+    }
+
+    /// 一括作成のやり直しは根を**今回の実績**から作り直す（#1365）。Undo の後に利用者が `a` を
+    /// 作っていると、`a\x` のやり直しで新しく作るのは `a\x` だけ。古い根 `a` のまま Undo
+    /// 側へ積むと、次の Undo が利用者のフォルダー `a` ごとごみ箱へ送る。
+    #[test]
+    fn create_dirs_redo_rebuilds_roots_from_the_redo_result() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending.insert(
+            id,
+            JobHistoryContext::Redo(create_dirs_record(local_with(vec![]), &["C:\\dir\\a"]).into()),
+        );
+        s.apply_completion(
+            id,
+            true,
+            Some(create_dirs_undo_info(&["C:\\dir\\a\\x"])),
+            vec![],
+        );
+        match &s.undo_stack.last().expect("Undo 側へ積む").record {
+            OperationRecord::CreateDirs { created_roots, .. } => {
+                assert_eq!(created_roots, &vec![PathBuf::from("C:\\dir\\a\\x")]);
+            }
+            _ => panic!("CreateDirs であること"),
+        }
+    }
+
+    /// やり直しが一部の項目で失敗しても、作れた根があれば Undo 側へ積む（#1365）。Redo 側へ
+    /// 戻すと、作ったフォルダーがどの記録にも載らず取り消せなくなる。何も作れなかった失敗は
+    /// 従来どおり Redo 側へ戻す。
+    #[test]
+    fn a_partially_failed_create_dirs_redo_moves_to_the_undo_side() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        let record = create_dirs_record(local_with(vec![]), &["C:\\dir\\a"]);
+        s.pending
+            .insert(id, JobHistoryContext::Redo(record.clone().into()));
+        s.apply_completion(
+            id,
+            false,
+            Some(create_dirs_undo_info(&["C:\\dir\\a"])),
+            vec![],
+        );
+        assert_eq!(s.undo_stack.len(), 1, "作れた根があれば Undo 側");
+        assert!(s.redo_stack.is_empty());
+
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(2);
+        s.pending.insert(id, JobHistoryContext::Redo(record.into()));
+        s.apply_completion(id, false, None, vec![]);
+        assert!(s.undo_stack.is_empty());
+        assert_eq!(s.redo_stack.len(), 1, "何も作れなければ Redo 側へ戻す");
     }
 
     // ─── 複製（#1427）───────────────────────────────────────────────────────
