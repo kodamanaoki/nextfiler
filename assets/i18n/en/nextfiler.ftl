@@ -66,6 +66,10 @@ toast-clipboard-cut-local-only = Only local files can be cut to the clipboard
 toast-clipboard-copy-unsupported = These items cannot be copied to the clipboard
 toast-clipboard-failed = Failed to set the clipboard
 toast-virtual-entries-failed = Failed to list the items to transfer
+# Bulk folder creation (#1365)
+toast-create-dirs-done = Created {$created} folder(s)
+toast-create-dirs-done-skipped = Created {$created} folder(s) ({$skipped} existing item(s) skipped)
+toast-create-dirs-partial = Created {$created}, skipped {$skipped}, failed {$failed}: {$first} ({$reason})
 toast-path-copied = Copied to the clipboard ({$count})
 toast-path-copied-short-fallback = Copied to the clipboard ({$count}). {$fallback} could not be converted to the 8.3 form and were copied as-is
 toast-clipboard-paste-failed = Cannot paste into this location

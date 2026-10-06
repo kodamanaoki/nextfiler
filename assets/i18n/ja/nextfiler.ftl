@@ -66,6 +66,10 @@ toast-clipboard-cut-local-only = 切り取りはローカルファイルのみ�
 toast-clipboard-copy-unsupported = この項目はクリップボードにコピーできません
 toast-clipboard-failed = クリップボードへの設定に失敗しました
 toast-virtual-entries-failed = 対象の一覧を取得できませんでした
+# 一括フォルダー作成（#1365）
+toast-create-dirs-done = {$created} 個のフォルダーを作成しました
+toast-create-dirs-done-skipped = {$created} 個のフォルダーを作成しました（既存の {$skipped} 件はスキップ）
+toast-create-dirs-partial = {$created} 個作成・{$skipped} 件スキップ・{$failed} 件失敗: {$first}（{$reason}）
 toast-path-copied = クリップボードにコピーしました ({$count} 件)
 toast-path-copied-short-fallback = クリップボードにコピーしました ({$count} 件)。{$fallback} 件は 8.3 形式を取得できず元のパスのままです
 toast-clipboard-paste-failed = この場所には貼り付けできません

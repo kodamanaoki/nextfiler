@@ -708,6 +708,31 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
     });
 }
 
+/// [`write_created_item`] の複数件版（#1365）。`(親, 作った根)` の対を根ごとに載せる。
+fn write_created_items(
+    ctx: &JobContext,
+    parent: &std::path::Path,
+    created: Vec<PathBuf>,
+    clean: bool,
+) {
+    *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+        links: Default::default(),
+        items: created
+            .into_iter()
+            .map(|c| (parent.to_path_buf(), c))
+            .collect(),
+        clean,
+        overwrote: false,
+        move_source_retained: false,
+        changed_any: false,
+        deleted_paths: Vec::new(),
+        deleted_src_fs: Vec::new(),
+        acl_snapshots: Vec::new(),
+        descended_placements: std::collections::HashMap::new(),
+        item_src_fs: Vec::new(),
+    });
+}
+
 fn unsupported_write_err() -> AppError {
     AppError::Io(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -768,6 +793,157 @@ impl FileJob for CreateDirJob {
         // 作り直しで `名前 (2)` になりうるので、`(親, 実パス)` の対の形を変えないこと。
         write_created_item(ctx, &self.parent_path, created);
         Ok(())
+    }
+}
+
+/// 一括フォルダー作成ジョブの結果（#1365）。完了トーストの材料で、ジョブが書き、
+/// presentation が完了通知の受信時に読む（`Arc<Mutex<_>>` で共有する）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreateDirsOutcome {
+    /// 新規に作ったフォルダーの総数（中間を含む）。
+    pub created: usize,
+    /// 葉まで既に在った項目の数。
+    pub skipped: usize,
+    /// 失敗した項目。`(項目の表示（セグメントを `\` で連結）, エラー文言)`。
+    pub failed: Vec<(String, String)>,
+}
+
+/// 1 項目（親からの階層セグメント列）を作った結果。
+struct CreateDirsEntryResult {
+    /// この項目で新規に作った段の数。
+    created: usize,
+    /// 最初に新規になった段のパス（その下の段は一緒に消えるので数えない）。
+    root: Option<PathBuf>,
+    /// 失敗の原因。途中まで作れていても `created` / `root` は有効。
+    error: Option<AppError>,
+}
+
+/// 複数の階層パスをまとめて作るジョブ（#1365）。`entries` の各項目は親からのセグメント列。
+///
+/// 段ごとに「既にあるか」を `resolve_existing` → `try_exists` で確かめ、無い段だけ
+/// `create_dir` する。**次の段の親には `create_dir` の戻り値を使う**——合成パスは id ベースの
+/// FS では無効（[`CreateDirJob`] の同種の注意を参照）。1 項目の失敗は他の項目を止めない。
+pub struct CreateDirsJob {
+    /// 作成先の**親**（FS 境界パス）。
+    pub parent_path: PathBuf,
+    pub entries: Vec<Vec<String>>,
+    pub fs: Arc<dyn FileSystem>,
+    pub hwnd: Option<isize>,
+    /// 結果の受け渡し先。ジョブ終了時（成否・キャンセルを問わず）に書く。
+    pub outcome: Arc<std::sync::Mutex<CreateDirsOutcome>>,
+}
+
+impl CreateDirsJob {
+    fn create_entry(
+        &self,
+        w: &dyn crate::domain::file_system::WritableFileSystem,
+        segments: &[String],
+    ) -> CreateDirsEntryResult {
+        let mut result = CreateDirsEntryResult {
+            created: 0,
+            root: None,
+            error: None,
+        };
+        let mut current = self.parent_path.clone();
+        for seg in segments {
+            match self.step(w, &current, seg) {
+                Ok((next, is_new)) => {
+                    if is_new {
+                        result.created += 1;
+                        if result.root.is_none() {
+                            result.root = Some(next.clone());
+                        }
+                    }
+                    current = next;
+                }
+                Err(e) => {
+                    result.error = Some(e);
+                    break;
+                }
+            }
+        }
+        result
+    }
+
+    /// `dir` の下の `seg` を解決する。戻り値は `(その段のパス, 新規に作ったか)`。
+    fn step(
+        &self,
+        w: &dyn crate::domain::file_system::WritableFileSystem,
+        dir: &std::path::Path,
+        seg: &str,
+    ) -> Result<(PathBuf, bool), AppError> {
+        if let Some(p) = w.resolve_existing(dir, seg)? {
+            return Ok((p, false));
+        }
+        let target = crate::domain::fs_boundary_path::join_child(dir, seg);
+        if self.fs.try_exists(&target)? {
+            // 同名のファイルがあるなら、その下へは作れない。
+            if !self.fs.get_item(&target)?.is_dir() {
+                return Err(AppError::AlreadyExists(seg.to_string()));
+            }
+            return Ok((target, false));
+        }
+        match w.create_dir(dir, seg, self.hwnd) {
+            Ok(created) => Ok((created, true)),
+            // パスベースの FS では合成パスが有効なので、競合で先に作られていても続けられる。
+            // id ベース（作成前に実体が要る FS）では合成パスが無効なので失敗にする。
+            Err(AppError::AlreadyExists(_)) if !w.requires_create_before_write() => {
+                Ok((target, false))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl FileJob for CreateDirsJob {
+    fn op_type(&self) -> usize {
+        file_op::CREATE_DIRS
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let Some(w) = self.fs.as_writable() else {
+            return Err(unsupported_write_err());
+        };
+        let mut outcome = CreateDirsOutcome::default();
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let mut first_error: Option<AppError> = None;
+        let mut cancelled = false;
+        for segments in &self.entries {
+            if ctx
+                .cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                cancelled = true;
+                break;
+            }
+            let r = self.create_entry(w, segments);
+            outcome.created += r.created;
+            roots.extend(r.root);
+            match r.error {
+                Some(e) => {
+                    outcome.failed.push((segments.join("\\"), e.to_string()));
+                    first_error.get_or_insert(e);
+                }
+                None if r.created == 0 => outcome.skipped += 1,
+                None => {}
+            }
+        }
+        // 実績は成否・キャンセルに関わらず書く。途中までの作成も履歴に残さないと、
+        // 次の Undo が 1 つ前の操作を取り消してしまう（厳密逆順の破れ）。
+        if !roots.is_empty() {
+            write_created_items(ctx, &self.parent_path, roots, outcome.failed.is_empty());
+        }
+        *self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = outcome;
+        if cancelled {
+            return Err(AppError::OperationCancelled);
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 

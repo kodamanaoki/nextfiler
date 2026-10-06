@@ -5,6 +5,7 @@ impl FileOperationLogic {
         use crate::application::job_manager::file_op as op;
         match op_type {
             op::CREATE_DIR => crate::fl!("toolbar-mkdir"),
+            op::CREATE_DIRS => crate::fl!("toolbar-mkdir"),
             op::CREATE_FILE => crate::fl!("op-create-file"),
             op::CREATE_FROM_TEMPLATE => crate::fl!("op-create-from-template"),
             op::RENAME => crate::fl!("toolbar-rename"),
@@ -58,6 +59,7 @@ mod tests {
     fn test_get_operation_name() {
         let test_cases = vec![
             (op::CREATE_DIR, "toolbar-mkdir"),
+            (op::CREATE_DIRS, "toolbar-mkdir"),
             (op::CREATE_FILE, "op-create-file"),
             (op::CREATE_FROM_TEMPLATE, "op-create-from-template"),
             (op::RENAME, "toolbar-rename"),

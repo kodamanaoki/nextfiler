@@ -213,6 +213,19 @@ pub enum OperationRecord {
         /// 投入先もそこから引く。
         items: Vec<DuplicateRecordItem>,
     },
+    /// 一括フォルダー作成（#1365）。**1 回の一括作成 = 1 レコード**。Undo = `created_roots`
+    /// （各項目で最初に新規になった段）だけをごみ箱へ送る——既存だった中間・葉は消さない。
+    /// Redo = `entries` を同じ `parent` へ `request_create_dirs` で投げ直す（既存の段は
+    /// スキップされる）。
+    CreateDirs {
+        fs: Arc<dyn FileSystem>,
+        /// 作成先の親（FS 境界形）。Redo の投入先。
+        parent: PathBuf,
+        /// 投入した項目（親からのセグメント列）。Redo で再投入する。
+        entries: Vec<Vec<String>>,
+        /// 実際に新規に作った根のパス。Undo の対象。
+        created_roots: Vec<PathBuf>,
+    },
     /// ショートカット（`.lnk`）作成（#590）。`items` は `(リンク先, 生成した .lnk)` の対。
     /// Undo = 生成した `.lnk` 群をごみ箱送り。Redo = `items` から再生成。ローカル宛先限定。
     Shortcut {
@@ -294,6 +307,11 @@ impl OperationRecord {
             OperationRecord::Duplicate { fs, items, .. } => {
                 !items.is_empty() && fs.as_shell_actionable().is_some()
             }
+            // 一括フォルダー作成（#1365）は `Duplicate` と同じ可逆条件（根のごみ箱送りなので
+            // ローカル FS 限定・実績が空なら不可）。
+            OperationRecord::CreateDirs {
+                fs, created_roots, ..
+            } => !created_roots.is_empty() && fs.as_shell_actionable().is_some(),
             // Delete の Undo（ごみ箱からの復元）は、削除時に捕捉したごみ箱内パス（`trash_paths`）
             // へ `restore_items`（undelete verb）を実行する（#563）。捕捉できた（＝ごみ箱送りに
             // 成功した）かつ復元能力を持つローカル FS のときのみ可逆。捕捉漏れ／恒久削除／クラウドは
@@ -515,6 +533,35 @@ pub struct PendingDuplicate {
     /// 投入した項目。実績と `source` で突き合わせる。複製先は各項目の `dest_dir` が持つ
     /// （#2261）。
     pub items: Vec<crate::application::job_manager::DuplicateItem>,
+}
+
+/// 一括フォルダー作成の投入時に保持し、完了時の実績（`TransferUndoInfo.items` の
+/// `(親, 作った根)` の対）と突き合わせて `CreateDirs` レコードを確定するための文脈（#1365）。
+pub struct PendingCreateDirs {
+    pub fs: Arc<dyn FileSystem>,
+    pub parent: PathBuf,
+    pub entries: Vec<Vec<String>>,
+}
+
+/// `PendingCreateDirs` と実績から `CreateDirs` レコードを確定する（#1365）。実績が空
+/// （1 つも新規に作っていない）なら `None`——空のレコードを積むと `Z` が「取り消せません」で
+/// 1 段消費し、その手前の操作へ届かなくなる。
+fn build_create_dirs_record(
+    pc: PendingCreateDirs,
+    undo_info: Option<TransferUndoInfo>,
+) -> Option<OperationRecord> {
+    let created_roots: Vec<PathBuf> = undo_info
+        .map(|i| i.items.into_iter().map(|(_, dest)| dest).collect())
+        .unwrap_or_default();
+    if created_roots.is_empty() {
+        return None;
+    }
+    Some(OperationRecord::CreateDirs {
+        fs: pc.fs,
+        parent: pc.parent,
+        entries: pc.entries,
+        created_roots,
+    })
 }
 
 /// `PendingDuplicate` と完了時の `TransferUndoInfo` から `Duplicate` レコードを確定する（#1427）。
@@ -1571,6 +1618,15 @@ fn target_paths(
         (OperationRecord::Duplicate { fs, items, .. }, Redo) => {
             Some((fs, items.iter().map(|i| i.item.source.clone()).collect()))
         }
+        // 一括フォルダー作成（#1365）: Undo は新規に作った根が在ることを要し、Redo は
+        // 作成先の親が在ることを要する。
+        (
+            OperationRecord::CreateDirs {
+                fs, created_roots, ..
+            },
+            Undo,
+        ) => Some((fs, created_roots.clone())),
+        (OperationRecord::CreateDirs { fs, parent, .. }, Redo) => Some((fs, vec![parent.clone()])),
         (
             OperationRecord::Delete {
                 fs, trash_paths, ..
@@ -2038,6 +2094,10 @@ pub enum JobHistoryContext {
     /// 1 件ずつ独立に成否が決まるので、部分失敗でも作れた分を 1 バッチとして取り消せるように
     /// するため（一括リネームと同じ扱い）。
     ForwardDuplicate(PendingDuplicate),
+    /// 一括フォルダー作成の前向き操作（#1365）。**成否に関わらず**完了通知の実績
+    /// （`TransferUndoInfo.items` = 新規に作った根）があれば `CreateDirs` を `undo_stack` へ
+    /// push する。部分失敗・キャンセルでも作れた分を 1 バッチとして取り消せるようにするため。
+    ForwardCreateDirs(PendingCreateDirs),
     /// リンク作成の前向き操作（#1342）。**成否に関わらず**完了通知の実績（`TransferUndoInfo`）と
     /// 突き合わせ、作れた分だけの `Link` を `undo_stack` へ push する。上書きして作った分は
     /// `Link` から外して名前だけ持ち（`overwritten`）、残りが無ければ `Opaque` を積む（#2380）。
@@ -2182,6 +2242,15 @@ impl UndoState {
                 // 記録する（#1427）。成功時のみ記録にすると、5 件中 4 件だけ作れた状態が履歴に
                 // 載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
                 if let Some(record) = build_duplicate_record(pd, undo_info) {
+                    self.undo_stack.push(entry(record));
+                    self.redo_stack.clear();
+                }
+            }
+            JobHistoryContext::ForwardCreateDirs(pc) => {
+                // 成功・部分失敗・キャンセルのいずれでも、新規に作れた根があれば記録する
+                // （#1365）。成功時のみ記録にすると、一部の項目が失敗した一括作成が履歴に
+                // 載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
+                if let Some(record) = build_create_dirs_record(pc, undo_info) {
                     self.undo_stack.push(entry(record));
                     self.redo_stack.clear();
                 }
@@ -2703,6 +2772,17 @@ impl UndoController {
                 let names = items.iter().map(|i| i.item.new_name.clone()).collect();
                 jm.request_delete_items(TransferSource::all_from(created, names, fs), hwnd)
             }
+            // 一括フォルダー作成の Undo: 新規に作った根だけをごみ箱送り（#1365）。既存だった
+            // 中間・葉は根の外なので消えない。
+            OperationRecord::CreateDirs {
+                fs, created_roots, ..
+            } => {
+                let names = file_names(created_roots);
+                jm.request_delete_items(
+                    TransferSource::all_from(created_roots.clone(), names, fs),
+                    hwnd,
+                )
+            }
             // Shortcut の Undo: 生成した .lnk 群をごみ箱送り（#590）。
             OperationRecord::Shortcut { fs, items } => {
                 let lnks: Vec<PathBuf> = items.iter().map(|(_, lnk)| lnk.clone()).collect();
@@ -2799,6 +2879,20 @@ impl UndoController {
                 fs.clone(),
                 hwnd,
                 copy_acl,
+            ),
+            // 一括フォルダー作成の Redo: 記録した項目を同じ親へ投げ直す（#1365）。Undo で
+            // ごみ箱へ送った根は無いので作り直され、既存の段はスキップされる。結果は使い捨て。
+            OperationRecord::CreateDirs {
+                fs,
+                parent,
+                entries,
+                ..
+            } => jm.request_create_dirs(
+                parent.clone(),
+                entries.clone(),
+                fs.clone(),
+                hwnd,
+                Default::default(),
             ),
             // Delete の Redo: 元 paths を再度ごみ箱送り（Undo で復元済みのため元の場所にある）。
             OperationRecord::Delete {
@@ -6587,6 +6681,122 @@ mod tests {
             !targets_present(&elsewhere, HistoryDirection::Redo),
             "記録した親が無ければ Redo は止まるべき"
         );
+    }
+
+    // ─── 一括フォルダー作成（#1365）─────────────────────────────────────────
+
+    fn create_dirs_record(fs: Arc<dyn FileSystem>, roots: &[&str]) -> OperationRecord {
+        OperationRecord::CreateDirs {
+            fs,
+            parent: PathBuf::from("C:\\dir"),
+            entries: vec![vec!["a".to_string(), "x".to_string()]],
+            created_roots: roots.iter().map(PathBuf::from).collect(),
+        }
+    }
+
+    fn create_dirs_undo_info(roots: &[&str]) -> TransferUndoInfo {
+        TransferUndoInfo {
+            links: Default::default(),
+            items: roots
+                .iter()
+                .map(|r| (PathBuf::from("C:\\dir"), PathBuf::from(r)))
+                .collect(),
+            clean: true,
+            overwrote: false,
+            move_source_retained: false,
+            changed_any: false,
+            deleted_paths: Vec::new(),
+            deleted_src_fs: Vec::new(),
+            acl_snapshots: Vec::new(),
+            descended_placements: std::collections::HashMap::new(),
+            item_src_fs: Vec::new(),
+        }
+    }
+
+    fn pending_create_dirs() -> JobHistoryContext {
+        JobHistoryContext::ForwardCreateDirs(PendingCreateDirs {
+            fs: local_with(vec![]),
+            parent: PathBuf::from("C:\\dir"),
+            entries: vec![vec!["a".to_string(), "x".to_string()]],
+        })
+    }
+
+    /// Undo が確かめるのは**根だけ**（既存だった中間・葉は消さないので見ない）。Redo は
+    /// 作り直す先の親が在ることだけを要する。
+    #[test]
+    fn create_dirs_record_undo_trashes_created_roots_only() {
+        let roots = ["C:\\dir\\a\\x", "C:\\dir\\b"];
+        let rec = create_dirs_record(local_with(vec![]), &roots);
+        let (_, undo) = target_paths(&rec, HistoryDirection::Undo).expect("対象あり");
+        assert_eq!(
+            undo,
+            roots.iter().map(PathBuf::from).collect::<Vec<_>>(),
+            "Undo の対象は created_roots だけ"
+        );
+        let (_, redo) = target_paths(&rec, HistoryDirection::Redo).expect("対象あり");
+        assert_eq!(redo, vec![PathBuf::from("C:\\dir")], "Redo の対象は親");
+
+        assert!(targets_present(
+            &create_dirs_record(local_with(roots.to_vec()), &roots),
+            HistoryDirection::Undo
+        ));
+        assert!(!targets_present(
+            &create_dirs_record(local_with(vec![roots[0]]), &roots),
+            HistoryDirection::Undo
+        ));
+        assert!(targets_present(
+            &create_dirs_record(local_with(vec!["C:\\dir"]), &roots),
+            HistoryDirection::Redo
+        ));
+    }
+
+    /// 可逆条件は `Duplicate` と同じ（ごみ箱送りなのでローカル FS 限定・実績が空なら不可）。
+    #[test]
+    fn create_dirs_is_undoable_only_on_a_shell_actionable_fs_with_roots() {
+        assert!(create_dirs_record(local_with(vec![]), &["C:\\dir\\b"]).is_undoable());
+        assert!(
+            !create_dirs_record(Arc::new(MockFileSystem::new(vec![])), &["C:\\dir\\b"])
+                .is_undoable()
+        );
+        assert!(!create_dirs_record(local_with(vec![]), &[]).is_undoable());
+    }
+
+    /// 前向きの記録は**失敗でも**実績（新規に作った根）があれば積む。成功時のみにすると、
+    /// 一部の項目が失敗した一括作成が履歴に載らず、次の Undo が 1 つ前の操作を取り消す。
+    /// 実績が空なら積まない（空のレコードは `Z` を 1 段無駄に消費する）。
+    #[test]
+    fn create_dirs_forward_is_recorded_even_on_partial_failure() {
+        let mut s = UndoState::default();
+        s.redo_stack.push(opaque().into());
+        let id = JobId::from_raw(1);
+        s.pending.insert(id, pending_create_dirs());
+        s.apply_completion(
+            id,
+            false,
+            Some(create_dirs_undo_info(&["C:\\dir\\a\\x"])),
+            vec![],
+        );
+        assert_eq!(s.undo_stack.len(), 1, "失敗でも根があれば積む");
+        assert!(s.redo_stack.is_empty(), "前向きの操作で redo は無効化する");
+        match &s.undo_stack[0].record {
+            OperationRecord::CreateDirs { created_roots, .. } => {
+                assert_eq!(created_roots, &vec![PathBuf::from("C:\\dir\\a\\x")]);
+            }
+            _ => panic!("CreateDirs であること"),
+        }
+
+        // 実績が空（全項目失敗・全部既存）なら積まず、redo も触らない。
+        let mut s = UndoState::default();
+        s.redo_stack.push(opaque().into());
+        let id = JobId::from_raw(2);
+        s.pending.insert(id, pending_create_dirs());
+        s.apply_completion(id, false, Some(create_dirs_undo_info(&[])), vec![]);
+        assert!(s.undo_stack.is_empty());
+        assert_eq!(s.redo_stack.len(), 1);
+        let id = JobId::from_raw(3);
+        s.pending.insert(id, pending_create_dirs());
+        s.apply_completion(id, true, None, vec![]);
+        assert!(s.undo_stack.is_empty(), "実績が無ければ成功でも積まない");
     }
 
     // ─── 複製（#1427）───────────────────────────────────────────────────────

@@ -265,6 +265,15 @@ impl FileOperationController {
         // 残さない。トーストは進捗ダイアログを閉じた後（この関数の末尾）。
         let exported = state.ui.pending_export_list.remove(&job_id);
 
+        // 一括フォルダー作成（#1365）の結果。取り出しはどの結末でも行い、エントリを残さない。
+        // トーストは進捗ダイアログを閉じた後（この関数の末尾）。
+        let create_dirs = state.ui.pending_create_dirs.remove(&job_id).map(|outcome| {
+            outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        });
+
         // フォルダー比較の内容比較（#1349）の完了。取り出しはどの結末でも行い、エントリを
         // 残さない。マークは進捗ダイアログを閉じた後（この関数の末尾）。
         let compared = state.ui.pending_compare_mark.remove(&job_id);
@@ -356,9 +365,14 @@ impl FileOperationController {
         // 抑止するのは**一覧を実際に出すときだけ**。報告する先が無ければ従来どおりモーダルを
         // 出す（黙って飲み込まない）。
         let report_will_explain = transfer_pending.is_some() && transfer_report.is_some();
+        // 一括フォルダー作成（#1365）は項目ごとの失敗を完了トーストが理由つきで伝える
+        // （`toast-create-dirs-partial`）ので、同じ失敗をエラーのモーダルで重ねない。
+        // 項目の失敗が無いのに `Err` のとき（書き込み非対応の FS など）は従来どおりモーダル。
+        let create_dirs_will_explain = create_dirs.as_ref().is_some_and(|o| !o.failed.is_empty());
         if let Err(error) = &result
             && !matches!(error, AppError::OperationCancelled)
             && !report_will_explain
+            && !create_dirs_will_explain
         {
             Self::handle_error(window, op_type, error);
         }
@@ -399,6 +413,13 @@ impl FileOperationController {
         // `on_complete` の doc）。
         if let Some(pending) = exported {
             super::ListExportController::on_complete(state, pending, &result);
+        }
+
+        // 一括フォルダー作成（#1365）の結果を知らせる。キャンセルは利用者の意思なので重ねない。
+        if let Some(outcome) = create_dirs
+            && !matches!(result, Err(AppError::OperationCancelled))
+        {
+            Self::show_create_dirs_toast(state, &outcome);
         }
 
         // 内容比較（#1349）が終わっていればマークする。中止・一覧の変化の扱いは
@@ -482,6 +503,37 @@ impl FileOperationController {
             && result.is_ok()
         {
             Self::enter_created_dir(state, window, pending, created);
+        }
+    }
+
+    /// 一括フォルダー作成（#1365）の完了トースト。失敗が無ければ作成数（スキップがあれば
+    /// その件数も）を情報で、あればエラー寄りのトーストで最初の失敗とその理由を知らせる。
+    fn show_create_dirs_toast(
+        state: &mut WindowState,
+        outcome: &crate::application::job_manager::CreateDirsOutcome,
+    ) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        let options = match outcome.failed.first() {
+            None if outcome.skipped > 0 => ToastOptions::info(crate::fl!(
+                "toast-create-dirs-done-skipped",
+                created = outcome.created,
+                skipped = outcome.skipped
+            )),
+            None => ToastOptions::info(crate::fl!(
+                "toast-create-dirs-done",
+                created = outcome.created
+            )),
+            Some((first, reason)) => ToastOptions::error(crate::fl!(
+                "toast-create-dirs-partial",
+                created = outcome.created,
+                skipped = outcome.skipped,
+                failed = outcome.failed.len(),
+                first = first.as_str(),
+                reason = reason.as_str()
+            )),
+        };
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(options);
         }
     }
 
@@ -1252,6 +1304,7 @@ mod tests {
             folder_size: None,
             pending_duplicate_scan: Default::default(),
             pending_export_list: Default::default(),
+            pending_create_dirs: Default::default(),
             pending_compare_mark: Default::default(),
             pending_diff_fetch: Default::default(),
             pending_filtered_delete: Default::default(),

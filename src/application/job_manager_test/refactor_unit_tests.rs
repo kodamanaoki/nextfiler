@@ -1094,3 +1094,164 @@ fn list_jobs_reports_the_concurrent_lane() {
     gate.store(true, Ordering::SeqCst);
     crate::tests::wait::until(|| !completions.lock().unwrap().is_empty(), "完了通知");
 }
+
+// ---- CreateDirsJob（#1365）----
+
+fn create_dirs_job(
+    fs: Arc<dyn FileSystem>,
+    parent: &str,
+    entries: &[&[&str]],
+) -> (CreateDirsJob, Arc<Mutex<CreateDirsOutcome>>) {
+    let outcome = Arc::new(Mutex::new(CreateDirsOutcome::default()));
+    let job = CreateDirsJob {
+        parent_path: PathBuf::from(parent),
+        entries: entries
+            .iter()
+            .map(|e| e.iter().map(|s| s.to_string()).collect())
+            .collect(),
+        fs,
+        hwnd: None,
+        outcome: outcome.clone(),
+    };
+    (job, outcome)
+}
+
+fn create_dir_calls(fs: &MockFileSystem) -> Vec<(PathBuf, String)> {
+    fs.get_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            CallLog::CreateDir(p, n) => Some((p, n)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 既にある段は作らず、無い段だけを作る。葉まで既にある項目はスキップに数える。
+#[test]
+fn create_dirs_skips_existing_and_creates_missing_segments() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\a"]));
+    fs.dir_paths
+        .lock()
+        .unwrap()
+        .push(PathBuf::from("C:\\test\\a"));
+    let (job, outcome) = create_dirs_job(fs.clone(), "C:\\test", &[&["a", "x"], &["b"]]);
+
+    assert_eq!(job.op_type(), file_op::CREATE_DIRS);
+    assert!(run_job(&job).is_ok());
+    assert_eq!(
+        create_dir_calls(&fs),
+        vec![
+            (PathBuf::from("C:\\test\\a"), "x".to_string()),
+            (PathBuf::from("C:\\test"), "b".to_string()),
+        ]
+    );
+    let outcome = outcome.lock().unwrap();
+    assert_eq!((outcome.created, outcome.skipped), (2, 0));
+    assert!(outcome.failed.is_empty());
+    drop(outcome);
+
+    // 葉まで既にある項目だけなら、何も作らずスキップに数える。
+    let (job, outcome) = create_dirs_job(fs.clone(), "C:\\test", &[&["a"]]);
+    let before = create_dir_calls(&fs).len();
+    assert!(run_job(&job).is_ok());
+    assert_eq!(create_dir_calls(&fs).len(), before, "既存の葉は作らない");
+    let outcome = outcome.lock().unwrap();
+    assert_eq!((outcome.created, outcome.skipped), (0, 1));
+}
+
+/// Undo の対象は各項目で最初に新規になった段（根）だけ。既存の `a` は含めない。
+#[test]
+fn create_dirs_returns_only_newly_created_roots() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\a"]));
+    fs.dir_paths
+        .lock()
+        .unwrap()
+        .push(PathBuf::from("C:\\test\\a"));
+    let (job, outcome) = create_dirs_job(fs, "C:\\test", &[&["a", "x", "y"]]);
+
+    let (result, undo) = run_job_capturing_undo(&job);
+    assert!(result.is_ok());
+    let undo = undo.expect("新規に作った項目があれば実績を載せる");
+    assert_eq!(
+        undo.items,
+        vec![(PathBuf::from("C:\\test"), PathBuf::from("C:\\test\\a\\x"))]
+    );
+    assert!(undo.clean);
+    // 根の下の段（y）も作った数には入る。
+    assert_eq!(outcome.lock().unwrap().created, 2);
+}
+
+/// 葉と同名のファイルがある項目は失敗にするが、後続の項目は作り続ける。実績は残し、
+/// 失敗があるので `clean` は偽、ジョブは `Err` を返す。
+#[test]
+fn create_dirs_continues_after_a_failed_entry() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\f"]));
+    let (job, outcome) = create_dirs_job(fs.clone(), "C:\\test", &[&["f"], &["g"]]);
+
+    let (result, undo) = run_job_capturing_undo(&job);
+    assert!(result.is_err(), "失敗した項目があれば Err");
+    assert_eq!(
+        create_dir_calls(&fs),
+        vec![(PathBuf::from("C:\\test"), "g".to_string())],
+        "失敗した項目の後続も作る"
+    );
+    let outcome = outcome.lock().unwrap();
+    assert_eq!(outcome.created, 1);
+    assert_eq!(outcome.failed.len(), 1);
+    assert_eq!(outcome.failed[0].0, "f");
+    let undo = undo.expect("作れた分の実績は失敗でも載せる");
+    assert_eq!(undo.items.len(), 1);
+    assert!(!undo.clean);
+}
+
+/// 次の段の親は `create_dir` の**戻り値**。id ベースの FS では合成パスが無効なため。
+#[test]
+fn create_dirs_chains_returned_path_as_parent() {
+    let inner = Arc::new(MockFileSystem::new(vec![]));
+    let fs = Arc::new(super::id_based_cross_fs_tests::GdMockFs::new(inner.clone()));
+    let (job, _outcome) = create_dirs_job(fs, "root-id", &[&["a", "b"]]);
+
+    let (result, undo) = run_job_capturing_undo(&job);
+    assert!(result.is_ok());
+    assert_eq!(
+        create_dir_calls(&inner),
+        vec![
+            (PathBuf::from("root-id"), "a".to_string()),
+            (PathBuf::from("ID::a"), "b".to_string()),
+        ],
+        "2 段目の親は 1 段目の戻り値（ID::a）であるべき"
+    );
+    assert_eq!(
+        undo.expect("実績").items,
+        vec![(PathBuf::from("root-id"), PathBuf::from("ID::a"))]
+    );
+}
+
+/// 前の項目が作った中間（`a`）は、同じジョブの後の項目から既存として扱われる。実 FS で測る
+/// （モックは作った項目を足さない）。
+#[test]
+fn create_dirs_treats_intermediate_made_by_earlier_entry_as_existing() {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let parent = dir.path().to_string_lossy().to_string();
+    let (job, outcome) = create_dirs_job(fs, &parent, &[&["a", "b"], &["a"], &["a", "c"]]);
+
+    let (result, undo) = run_job_capturing_undo(&job);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(dir.path().join("a").join("b").is_dir());
+    assert!(dir.path().join("a").join("c").is_dir());
+    let outcome = outcome.lock().unwrap();
+    assert_eq!((outcome.created, outcome.skipped), (3, 1));
+    let roots: Vec<PathBuf> = undo
+        .expect("実績")
+        .items
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect();
+    assert_eq!(
+        roots,
+        vec![dir.path().join("a"), dir.path().join("a").join("c")]
+    );
+}

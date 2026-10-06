@@ -1684,6 +1684,54 @@ impl FileOperationController {
         })
     }
 
+    /// 一括フォルダー作成（#1365）を投入する。`parent` は作成先の**親**の FS 境界パス、
+    /// `entries` の各項目は親からのセグメント列（`parse_bulk_dir_input` の結果）。
+    ///
+    /// 履歴（`ForwardCreateDirs`）と結果の受け皿（`pending_create_dirs`）を同じ `JobId` で
+    /// 登録する。結果は完了通知の受信時に `handle_file_op_complete` がトーストへ変える。
+    // 呼び出し（`open_create_dir` の振り分け）は #1365 の M3 で足す。足したらこの属性を外す。
+    #[expect(dead_code)]
+    pub(crate) fn submit_create_dirs(
+        state: &mut WindowState,
+        window: HWND,
+        parent: PathBuf,
+        entries: Vec<Vec<String>>,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) -> Option<crate::application::job_manager::JobId> {
+        let outcome = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::application::job_manager::CreateDirsOutcome::default(),
+        ));
+        let targets: Vec<String> = entries.iter().map(|e| e.join("\\")).collect();
+        state.ui.current_op_label = Some(
+            OpLabel::new(crate::fl!("progress-operation-create-dir"))
+                .with_target(summarize_targets(&targets, None)),
+        );
+        let pending =
+            crate::presentation::windows::window_state::undo_controller::PendingCreateDirs {
+                fs: active_fs.clone(),
+                parent: parent.clone(),
+                entries: entries.clone(),
+            };
+        let outcome_for_job = outcome.clone();
+        let job_id = Self::with_job_manager_history(
+            state,
+            Some(JobHistoryContext::ForwardCreateDirs(pending)),
+            |jm| {
+                jm.request_create_dirs(
+                    parent,
+                    entries,
+                    active_fs,
+                    Some(window.into()),
+                    outcome_for_job,
+                )
+            },
+        );
+        if let Some(id) = job_id {
+            state.ui.pending_create_dirs.insert(id, outcome);
+        }
+        job_id
+    }
+
     /// 新規フォルダー作成の本体（[`ModalDialogKind::CreateDir`] の配送先, #1942）。
     ///
     /// 借用を「開く前 / モーダル中 / 閉じた後」の 3 区間へ割る（`popup_host` と同じ形）。

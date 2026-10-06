@@ -24,8 +24,8 @@ mod transfer_timestamps;
 pub use diff_fetch::{DiffFetchJob, DiffFetchTarget};
 pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, ContentCompareJob,
-    CopyJob, CreateDirJob, CreateFileJob, CreateFromTemplateJob, CreateLinksJob,
-    CreateShortcutsJob, DeleteJob, DuplicateJob, DuplicateNameResolveJob,
+    CopyJob, CreateDirJob, CreateDirsJob, CreateDirsOutcome, CreateFileJob, CreateFromTemplateJob,
+    CreateLinksJob, CreateShortcutsJob, DeleteJob, DuplicateJob, DuplicateNameResolveJob,
     DuplicateNameResolveRequest, DuplicateScanJob, ExportListJob, ExportOutcome, ExportTarget,
     ExtractJob, FileHashJob, FileJob, FilteredDeleteScan, FilteredDeleteScanJob, FolderSizeJob,
     JobContext, JobLane, JoinFilesJob, ListDirectoryJob, MoveJob, PreviewJob, RenameJob,
@@ -127,6 +127,7 @@ pub mod file_op {
     // JobManager の各ジョブが完了通知で送る操作種別。`=>` の右は完了通知の扱い。
     define_file_ops! {
         CREATE_DIR => Generic;
+        CREATE_DIRS => Generic;
         CREATE_FILE => Generic;
         RENAME => Generic;
         CHANGE_ATTRIBUTES => Generic;
@@ -1150,6 +1151,26 @@ impl JobManager {
             name,
             fs,
             hwnd: hwnd.map(|h| h.0),
+        })))
+    }
+
+    /// 複数の階層パスをまとめて作るジョブを投入する（#1365）。`entries` の各項目は `parent_path`
+    /// からのセグメント列で、既にある段はそのまま使い、無い段だけ作る。結果は `outcome` へ
+    /// 書かれる（完了通知の受信時に読む）。
+    pub fn request_create_dirs(
+        &self,
+        parent_path: PathBuf,
+        entries: Vec<Vec<String>>,
+        fs: Arc<dyn FileSystem>,
+        hwnd: Option<WindowHandle>,
+        outcome: Arc<std::sync::Mutex<CreateDirsOutcome>>,
+    ) -> Option<JobId> {
+        Some(self.submit(Box::new(CreateDirsJob {
+            parent_path,
+            entries,
+            fs,
+            hwnd: hwnd.map(|h| h.0),
+            outcome,
         })))
     }
 
