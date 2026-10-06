@@ -1,7 +1,8 @@
 use super::FileOperationController;
 use super::context::OperationContext;
+use super::copy_dir_tree::NoTarget;
 use crate::application::batch_rename::{BatchRenameUndo, RenamedEntry};
-use crate::application::job_manager::{DuplicateNameResolveRequest, file_op};
+use crate::application::job_manager::{DirTreeRoot, DuplicateNameResolveRequest, file_op};
 use crate::application::tag_follow::TagSourceKeys;
 use crate::domain::archive_format::{ArchiveFormat, CompressOptions};
 use crate::domain::confirm_policy::ConfirmableOp;
@@ -1684,6 +1685,63 @@ impl FileOperationController {
         })
     }
 
+    /// 一括フォルダー作成（#1365）を投入する。`parent` は作成先の**親**の FS 境界パス、
+    /// `entries` の各項目は親からのセグメント列（`parse_bulk_dir_input` の結果）。
+    ///
+    /// 履歴（`ForwardCreateDirs`）と結果の受け皿（`pending_create_dirs`）を同じ `JobId` で
+    /// 登録する。結果は完了通知の受信時に `handle_file_op_complete` がトーストへ変える。
+    pub(crate) fn submit_create_dirs(
+        state: &mut WindowState,
+        window: HWND,
+        parent: PathBuf,
+        entries: Vec<Vec<String>>,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) -> Option<crate::application::job_manager::JobId> {
+        let outcome = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::application::job_manager::CreateDirsOutcome::default(),
+        ));
+        let targets: Vec<String> = entries.iter().map(|e| e.join("\\")).collect();
+        state.ui.current_op_label = Some(
+            OpLabel::new(crate::fl!("progress-operation-create-dir"))
+                .with_target(summarize_targets(&targets, None)),
+        );
+        let pending =
+            crate::presentation::windows::window_state::undo_controller::PendingCreateDirs {
+                fs: active_fs.clone(),
+                parent: parent.clone(),
+                entries: entries.clone(),
+            };
+        let outcome_for_job = outcome.clone();
+        let job_id = Self::with_job_manager_history(
+            state,
+            Some(JobHistoryContext::ForwardCreateDirs(pending)),
+            |jm| {
+                jm.request_create_dirs(
+                    parent,
+                    entries,
+                    active_fs,
+                    Some(window.into()),
+                    outcome_for_job,
+                )
+            },
+        );
+        if let Some(id) = job_id {
+            state.ui.pending_create_dirs.insert(id, outcome);
+        }
+        job_id
+    }
+
+    /// 一括作成の入力（#1365）を解釈できなかった理由をトーストの文言にする。
+    fn bulk_dir_input_error_message(e: &crate::domain::bulk_dir_spec::BulkDirInputError) -> String {
+        use crate::domain::bulk_dir_spec::BulkDirInputError;
+        match e {
+            BulkDirInputError::Empty => crate::fl!("toast-create-dirs-empty"),
+            BulkDirInputError::AbsolutePath(item) | BulkDirInputError::InvalidSegment(item) => {
+                crate::fl!("toast-create-dirs-invalid", item = item.as_str())
+            }
+        }
+    }
+
     /// 新規フォルダー作成の本体（[`ModalDialogKind::CreateDir`] の配送先, #1942）。
     ///
     /// 借用を「開く前 / モーダル中 / 閉じた後」の 3 区間へ割る（`popup_host` と同じ形）。
@@ -1758,6 +1816,40 @@ impl FileOperationController {
             }
         }
 
+        // 一括作成（#1365）の振り分け。区切り（`|`・改行・`\`・`/`）を含まない入力は解釈せず
+        // 従来の単一作成へ渡す——作れる名前の判定は FS に任せてきた（クラウドは `?` 等を許す）ので、
+        // 区切りの無い名前へ新しい検査を掛けると、作れていた名前を弾く退行になる。
+        //
+        // 区切りを含む入力は、**階層の無い 1 項目に畳めたとき以外**すべて一括作成のジョブで作る。
+        // 1 項目の階層（`a\b\c`）も従来の単一作成へは回さない——`CreateDirJob` は名前を分割せず
+        // FS へそのまま渡すので、`\` を名前に許す Google Drive では `a\b` という 1 つのフォルダーが
+        // でき、SFTP 等は親が無くて失敗する。一括作成のジョブは段ごとに作る。
+        let (new_name, bulk) = if new_name.contains(['|', '\n', '\r', '\\', '/']) {
+            let entries = match crate::domain::bulk_dir_spec::parse_bulk_dir_input(&new_name) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    Self::warn_and_restore(state, Self::bulk_dir_input_error_message(&e));
+                    return;
+                }
+            };
+            if crate::domain::bulk_dir_spec::is_single_plain(&entries) {
+                (entries[0][0].clone(), None)
+            } else if entries.len() > 1 && move_selection {
+                // 移動先が 1 つに決まらない。何も作らずに断る（作ってから移動だけ落とすと、
+                // 利用者がまとめたかった選択が散らばったまま、作成だけが起きる）。
+                Self::warn_and_restore(state, crate::fl!("toast-create-dirs-move-needs-single"));
+                return;
+            } else {
+                // 1 項目なら移動・進入の宛先は結果が運ぶ各段の実パス（`CreateDirsOutcome::chain`）。
+                // 控えに載せる名前は表示と門番の合成パス用で、階層を `\` でつないだもの。
+                (entries[0].join("\\"), Some(entries))
+            }
+        } else {
+            (new_name, None)
+        };
+        // 複数作成では進入しない（どれへ入るかが決まらない）。設定の記憶は上で済んでいる。
+        let enter_created = enter_created && bulk.as_ref().is_none_or(|e| e.len() == 1);
+
         // 移動の材料はここで揃える。**作成は必ず行う**——材料が揃わなくてもフォルダーを
         // 作らずに戻ると、利用者が打った名前ごと捨てることになる（部分失敗を自動で巻き戻さない
         // 既存方針, #543 / #544 と同じ）。揃わない理由はトーストで知らせる。
@@ -1771,16 +1863,24 @@ impl FileOperationController {
         // URL/ID ベースのクラウドに対しては `fs_boundary_path()` が `to_path_buf()` へ
         // 委譲するので、挙動は変わらない。
         let current_path = current.fs_boundary_path();
-        let record = Self::create_dir_record(active_fs.clone(), &current_path, &new_name);
-        let (parent, name) = (current_path.clone(), new_name.clone());
-        state.ui.current_op_label = Some(
-            OpLabel::new(crate::fl!("progress-operation-create-dir"))
-                .with_target(summarize_targets(std::slice::from_ref(&new_name), None)),
-        );
-        let job_id =
-            Self::with_job_manager_history(state, Some(JobHistoryContext::Forward(record)), |fs| {
-                fs.request_create_dir(parent, name, active_fs, Some(window.into()))
-            });
+        let job_id = match bulk {
+            Some(entries) => {
+                Self::submit_create_dirs(state, window, current_path, entries, active_fs)
+            }
+            None => {
+                let record = Self::create_dir_record(active_fs.clone(), &current_path, &new_name);
+                let (parent, name) = (current_path.clone(), new_name.clone());
+                state.ui.current_op_label = Some(
+                    OpLabel::new(crate::fl!("progress-operation-create-dir"))
+                        .with_target(summarize_targets(std::slice::from_ref(&new_name), None)),
+                );
+                Self::with_job_manager_history(
+                    state,
+                    Some(JobHistoryContext::Forward(record)),
+                    |fs| fs.request_create_dir(parent, name, active_fs, Some(window.into())),
+                )
+            }
+        };
         if let (Some(job_id), Some(pending)) = (job_id, pending) {
             state.ui.pending_move_into_new_dir.insert(job_id, pending);
         }
@@ -1815,9 +1915,9 @@ impl FileOperationController {
         state: &mut WindowState,
         window: HWND,
         pending: PendingEnterCreatedDir,
-        created: Option<PathBuf>,
+        created: Option<Vec<PathBuf>>,
     ) {
-        let Some(created) = created else {
+        let Some(created) = created.filter(|c| !c.is_empty()) else {
             // 作成は成功したのに実パスが載っていない。合成パスで代用すると id ベースの
             // クラウドで存在しない場所を開きにいくので、進入はしない。
             log::error!("作成は成功したが生成物のパスが完了通知に無い（進入を中止）");
@@ -1831,9 +1931,7 @@ impl FileOperationController {
             // ことは画面がそのままであることで伝わるので、トーストは出さない。
             return;
         }
-        let target = pending
-            .parent
-            .child_for_listing_item(&created.to_string_lossy(), &pending.name);
+        let target = created_dir_location(&pending.parent, &created, &pending.name);
         NavigationController::navigate_to_path(state, window, pending.pane_index, target, None);
     }
 
@@ -1921,7 +2019,8 @@ impl FileOperationController {
 
     /// 作成が終わったフォルダーへ、控えておいた選択項目を移動する（#1412）。
     ///
-    /// `created` は完了通知が運ぶ**実際に作られた場所**（FS 境界形）。合成した
+    /// `created` は完了通知が運ぶ**実際に作られた場所**（FS 境界形。各段の実パスの列で、末尾が
+    /// 作ったフォルダー——[`created_dir_location`] 参照）。合成した
     /// `{親}/{名前}` を使わないのは [`WritableFileSystem::create_dir`] の規約どおり——
     /// ローカルでは正規化後のパス、id ベースのクラウドでは新しく振られた id で、どちらも
     /// 投入時には分からない。
@@ -1931,18 +2030,16 @@ impl FileOperationController {
         state: &mut WindowState,
         window: HWND,
         pending: PendingMoveIntoNewDir,
-        created: Option<PathBuf>,
+        created: Option<Vec<PathBuf>>,
     ) {
-        let Some(created) = created else {
+        let Some(created) = created.filter(|c| !c.is_empty()) else {
             // 作成は成功したのに実パスが載っていない。合成パスで代用すると id ベースの
             // クラウドで別の場所（存在しない id）へ投げるので、移動はしない。
             log::error!("作成は成功したが生成物のパスが完了通知に無い（移動を中止）");
             Self::warn_and_restore(state, crate::fl!("toast-move-into-new-folder-failed"));
             return;
         };
-        let dest = pending
-            .parent
-            .child_for_listing_item(&created.to_string_lossy(), &pending.name);
+        let dest = created_dir_location(&pending.parent, &created, &pending.name);
         state.ui.current_op_label = Some(OpLabel::new(crate::fl!("progress-operation-move")));
         Self::submit_transfer(
             state,
@@ -6245,6 +6342,125 @@ impl FileOperationController {
         );
     }
 
+    /// 配下のフォルダーだけを相対パスの複数行テキストにしてクリップボードへ載せる
+    /// （`IDM_COPY_DIR_TREE`, #1365）。別の場所の［新規フォルダー作成］へ貼り付けると階層ごと
+    /// 作られる（フォルダー構成のテンプレート複製）。
+    ///
+    /// 起点の決め方は [`dir_tree_roots`](Self::dir_tree_roots)。列挙はバックグラウンドの
+    /// ジョブ（UI スレッドで再帰しない）で、クリップボードへの設定とトーストは完了通知
+    /// （`handle_file_op_complete`）が行う。
+    pub fn handle_copy_dir_tree(state: &mut WindowState) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let Ok(roots) = Self::dir_tree_roots(state) else {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::info(crate::fl!("toast-dir-tree-empty")));
+            }
+            return;
+        };
+        let outcome = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::application::job_manager::CopyDirTreeOutcome::default(),
+        ));
+        state.ui.current_op_label =
+            Some(OpLabel::new(crate::fl!("progress-operation-copy-dir-tree")));
+        let outcome_for_job = outcome.clone();
+        // Undo 文脈は登録しない（何も変えない読み取りジョブ）。
+        let job_id = Self::with_job_manager_history(state, None, |jm| {
+            Some(jm.request_copy_dir_tree(roots, outcome_for_job))
+        });
+        if let Some(id) = job_id {
+            state.ui.pending_copy_dir_tree.insert(id, outcome);
+        }
+    }
+
+    /// フォルダー構造のコピー（#1365）の起点を決める。**走査の FS と起点パスは必ず一組で決める**
+    /// （`selection_operation_target` と同じ理由）。
+    ///
+    /// - ツリーフォーカス: 選択ノードが起点（行はノード名から始まる）。
+    /// - 一覧フォーカス: [`dir_tree_targets`](super::copy_dir_tree::dir_tree_targets) の規則。
+    ///   選択フォルダー、または選択が無ければカレントの配下全体（カレント自身は出さない）。
+    ///   「カレント全体」は通常の一覧でしか意味を持たない——検索結果・横断集約一覧・
+    ///   セクション見出しの一覧には「配下」が無いので対象なしにする。選択フォルダーの降り方は
+    ///   一覧エクスポートと同じ `list_export_controller::build_targets`
+    ///   の規則で、降りる手段の無い行（検索結果など）は自身の行だけを出す。
+    fn dir_tree_roots(state: &mut WindowState) -> Result<Vec<DirTreeRoot>, NoTarget> {
+        use super::copy_dir_tree::{DirTreeTargets, dir_tree_targets};
+        use crate::presentation::windows::window_state::list_export_controller::{
+            DescentMode, build_targets,
+        };
+
+        if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
+            let (items, fs) = Self::selection_operation_target(state).ok_or(NoTarget)?;
+            // ツリーのノード名は表示名で、実名と違うことがある——ドライブのルートは
+            // `ローカル ディスク (C:)`（`:` を含み一括作成へ貼れない）、既知のフォルダーは
+            // 地域化された名前。行は貼り付け先で**作る名前**なので、ローカルでは実名（パスの
+            // 末尾）を使い、末尾の無いルートは自身の行を出さない（配下だけを出す）。
+            let local = fs.as_shell_actionable().is_some();
+            return Ok(items
+                .into_iter()
+                .map(|(path, name)| {
+                    let leaf = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                    DirTreeRoot {
+                        emit_self: leaf.is_some(),
+                        name: match leaf {
+                            Some(leaf) if local => leaf,
+                            _ => name,
+                        },
+                        fs: fs.clone(),
+                        path,
+                        descend: true,
+                    }
+                })
+                .collect());
+        }
+
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        let pane = &mut state.ui.pane_manager.panes[active_idx];
+        let scope = dir_tree_targets(pane.get_selected_file_items())?;
+        let current = pane.get_current_path().clone();
+        let pane_fs = pane.get_current_fs();
+        let mode = DescentMode::of(&current, pane_fs.clone());
+        match scope {
+            DirTreeTargets::CurrentWhole => match mode {
+                DescentMode::PaneFs(fs) => Ok(vec![DirTreeRoot {
+                    name: String::new(),
+                    fs,
+                    path: current.fs_boundary_path(),
+                    emit_self: false,
+                    descend: true,
+                }]),
+                DescentMode::PerItem | DescentMode::Search => Err(NoTarget),
+            },
+            DirTreeTargets::Folders(dirs) => {
+                let navigator = &mut pane.active_tab_mut().navigator;
+                let (targets, _) =
+                    build_targets(dirs, mode, &current, |vpath| navigator.resolve_fs(vpath));
+                Ok(targets
+                    .into_iter()
+                    .map(|t| {
+                        let descend = !t.item.is_reparse_point();
+                        match t.source {
+                            Some((fs, path)) => DirTreeRoot {
+                                name: t.item.name,
+                                fs,
+                                path,
+                                emit_self: true,
+                                descend,
+                            },
+                            None => DirTreeRoot {
+                                name: t.item.name,
+                                fs: pane_fs.clone(),
+                                path: t.item.path,
+                                emit_self: true,
+                                descend: false,
+                            },
+                        }
+                    })
+                    .collect())
+            }
+        }
+    }
+
     /// クリップボードへのパステキスト化（#863）に必要な選択エントリを集める。
     ///
     /// [`get_selected_items`](Self::get_selected_items) と同じ対象規則（フォーカスがツリーなら
@@ -9234,6 +9450,36 @@ impl FileOperationController {
             Some(String::new()),
         );
     }
+}
+
+/// 作成したフォルダー（`parent` の下の `name`）の場所を、各段の実パス `chain`（親に近い順、
+/// 末尾が作ったフォルダー）から組む（#1412 / #1483）。
+///
+/// `name` は 1 項目の階層入力（#1365）なら `a\b\c` の形で、`chain` は同じ段数を持つ。子は
+/// **1 段ずつ、その段の実パスで**結ぶ——`join` へ `a\b` を丸ごと渡すと接続型 FS では `\` 入りの
+/// 1 つの名前になり、中間を名前だけで組むと id ベースのクラウド（Google Drive / Box）では
+/// 祖先の鎖に実 id の無い段が混ざって、`..` やパンくずで戻った先を列挙できない。
+///
+/// 段数が合わない（単一作成で、名前に区切りを含まない）ときは末尾を名前全体で結ぶ。
+pub(super) fn created_dir_location(
+    parent: &VirtualPath,
+    chain: &[PathBuf],
+    name: &str,
+) -> VirtualPath {
+    let segments: Vec<&str> = name.split('\\').collect();
+    if segments.len() == chain.len() {
+        return segments
+            .iter()
+            .zip(chain)
+            .fold(parent.clone(), |dir, (seg, actual)| {
+                dir.child_for_listing_item(&actual.to_string_lossy(), seg)
+            });
+    }
+    let last = chain
+        .last()
+        .map(|p| p.to_string_lossy())
+        .unwrap_or_default();
+    parent.child_for_listing_item(&last, name)
 }
 
 /// `(パス, 表示名)` の列を、同順の 2 本の列へ開く（全項目が同一 FS の経路で使う）。

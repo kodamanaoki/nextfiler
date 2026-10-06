@@ -24,21 +24,21 @@ use std::sync::{Arc, Mutex};
 /// - `create_dir` / `create_file` は入力パスではなく **新しい実 id**（`ID::{name}`）を返す。
 /// - `resolve_existing` は名前→実 id のマップで既存を解決する。
 /// - ログ・書き込みは内部 `MockFileSystem` へ委譲する。
-struct GdMockFs {
+pub(super) struct GdMockFs {
     inner: Arc<MockFileSystem>,
     /// 名前 → 既存アイテムの実 id。`resolve_existing` がこれを引く。
     existing: Mutex<HashMap<String, PathBuf>>,
 }
 
 impl GdMockFs {
-    fn new(inner: Arc<MockFileSystem>) -> Self {
+    pub(super) fn new(inner: Arc<MockFileSystem>) -> Self {
         Self {
             inner,
             existing: Mutex::new(HashMap::new()),
         }
     }
 
-    fn with_existing(self, name: &str, id: &str) -> Self {
+    pub(super) fn with_existing(self, name: &str, id: &str) -> Self {
         self.existing
             .lock()
             .unwrap()

@@ -412,6 +412,18 @@ pub struct UIState {
     /// 完了通知（`op_type = EXPORT_LIST`）でこのエントリを引き、件数をトーストに出す。
     pub pending_export_list:
         HashMap<JobId, crate::presentation::windows::window_state::PendingExportList>,
+    /// 実行中の一括フォルダー作成（#1365）ごとの結果の受け皿。完了通知
+    /// （`op_type = CREATE_DIRS`）でこのエントリを引き、作成数・スキップ数・失敗をトーストに出す。
+    pub pending_create_dirs: HashMap<
+        JobId,
+        std::sync::Arc<std::sync::Mutex<crate::application::job_manager::CreateDirsOutcome>>,
+    >,
+    /// 実行中のフォルダー構造のコピー（#1365）ごとの結果の受け皿。完了通知
+    /// （`op_type = COPY_DIR_TREE`）でこのエントリを引き、行をクリップボードへ載せる。
+    pub pending_copy_dir_tree: HashMap<
+        JobId,
+        std::sync::Arc<std::sync::Mutex<crate::application::job_manager::CopyDirTreeOutcome>>,
+    >,
     /// 実行中のフォルダー比較の内容比較ジョブ（#1349）ごとの索引・条件・投入時の一覧。完了通知
     /// （`op_type = COMPARE_CONTENT`）でこのエントリを引き、一致した組を記録してマークする。
     pub pending_compare_mark:

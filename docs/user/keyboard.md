@@ -234,6 +234,7 @@ NextFiler はキーボードだけで操作できるように作られていま�
 | フルパスを二重バックスラッシュでコピー | `copy-path-double-backslash` |
 | フルパスを長いパス形式（`\\?\`）でコピー | `copy-path-extended` |
 | フルパスを 8.3 短縮形式でコピー | `copy-path-short` |
+| 配下のフォルダー構造を相対パスでコピー | `copy-dir-tree` |
 | 一括リネーム | `batch-rename` |
 | 隠しファイルの表示切り替え | `toggle-hidden` |
 | サブフォルダーを含めて表示 | `toggle-subfolders` |

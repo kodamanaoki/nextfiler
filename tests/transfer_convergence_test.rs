@@ -69,7 +69,7 @@ const TRANSFER_REQUESTS: [&str; 4] = [
 /// どちらかへ分類しないと通らない**——4 つの綴りを決め打ちしただけでは、新しい転送系ジョブが
 /// 生えたときに投入地点の検査が黙って素通りする（それでは「4 本目が生えたら赤になる」という
 /// この検査の触れ込みが嘘になる）。
-const NON_TRANSFER_REQUESTS: [&str; 38] = [
+const NON_TRANSFER_REQUESTS: [&str; 40] = [
     // 読み取り・解決だけで、何も作らない。
     "request_cancel",
     "request_list_directory",
@@ -89,6 +89,8 @@ const NON_TRANSFER_REQUESTS: [&str; 38] = [
     "request_sync_scan",
     // その場で作る・名前や属性を変える。運ぶ先が無い。
     "request_create_dir",
+    // 一括フォルダー作成（#1365）。作るだけで運ぶ先が無い（`request_create_dir` の複数版）。
+    "request_create_dirs",
     "request_create_file",
     "request_create_from_template",
     "request_rename",
@@ -125,6 +127,9 @@ const NON_TRANSFER_REQUESTS: [&str; 38] = [
     // 既存の実体だが、書き出すのは新しい 1 ファイルだけで、選択した実体そのものを別の場所へ
     // 運ぶわけではない（圧縮 / 展開と同じ判断）。
     "request_export_list",
+    // フォルダー構造のコピー（#1365）。配下のフォルダー名を集めてクリップボードへ載せるだけ
+    // ——読み取りのみで、実体を運ばない。
+    "request_copy_dir_tree",
     // フォルダー比較マークの内容比較（#1349）。読み取りのみで組の内容が一致するかを
     // 調べるだけ——結果はマーク判定の材料になるだけで、実体を運ばない。
     "request_content_compare",

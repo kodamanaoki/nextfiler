@@ -3421,6 +3421,8 @@ mod tests {
                 folder_size: None,
                 pending_duplicate_scan: Default::default(),
                 pending_export_list: Default::default(),
+                pending_create_dirs: Default::default(),
+                pending_copy_dir_tree: Default::default(),
                 pending_compare_mark: Default::default(),
                 pending_diff_fetch: Default::default(),
                 pending_filtered_delete: Default::default(),

@@ -1,4 +1,5 @@
 mod context;
+mod copy_dir_tree;
 pub(super) mod filtered_delete;
 mod folder_registration;
 mod operations;
@@ -265,6 +266,28 @@ impl FileOperationController {
         // 残さない。トーストは進捗ダイアログを閉じた後（この関数の末尾）。
         let exported = state.ui.pending_export_list.remove(&job_id);
 
+        // 一括フォルダー作成（#1365）の結果。取り出しはどの結末でも行い、エントリを残さない。
+        // トーストは進捗ダイアログを閉じた後（この関数の末尾）。
+        let create_dirs = state.ui.pending_create_dirs.remove(&job_id).map(|outcome| {
+            outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        });
+
+        // フォルダー構造のコピー（#1365）の結果。取り出しはどの結末でも行い、エントリを残さない。
+        // クリップボードへの設定とトーストは進捗ダイアログを閉じた後（この関数の末尾）。
+        let dir_tree = state
+            .ui
+            .pending_copy_dir_tree
+            .remove(&job_id)
+            .map(|outcome| {
+                outcome
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            });
+
         // フォルダー比較の内容比較（#1349）の完了。取り出しはどの結末でも行い、エントリを
         // 残さない。マークは進捗ダイアログを閉じた後（この関数の末尾）。
         let compared = state.ui.pending_compare_mark.remove(&job_id);
@@ -278,25 +301,33 @@ impl FileOperationController {
         // `UndoController::handle_completion` へ渡すときに消費されるため、その前に読む）。
         // 取り出しはどの結末でも行い、エントリを残さない。投入は進捗ダイアログを閉じた後
         // （この関数の末尾）——ここで投入すると、閉じる処理が新しいジョブのダイアログを掴む。
-        let move_into_new_dir = state.ui.pending_move_into_new_dir.remove(&job_id).map(|p| {
-            let created = transfer_undo
+        //
+        // 宛先は**各段の実パスの列**（親に近い順、末尾が作ったフォルダー）。1 項目の階層入力
+        // （#1365）は一括作成のジョブで作り、列は結果が運ぶ。`transfer_undo` の方は Undo の根
+        // （最上位の新しい段）で別物——`a\b` の `a` が既にあれば根は `a\b` だが、`a\b` 自体が
+        // 既にあれば根は無い。単一作成は段が 1 つなので、実績の 1 件がそのまま列になる。
+        let created_dir: Option<Vec<std::path::PathBuf>> = match &create_dirs {
+            Some(outcome) => outcome.chain.clone(),
+            None => transfer_undo
                 .as_ref()
                 .and_then(|i| i.items.first())
-                .map(|(_, created)| created.clone());
-            (p, created)
-        });
+                .map(|(_, created)| vec![created.clone()]),
+        };
+        let move_into_new_dir = state
+            .ui
+            .pending_move_into_new_dir
+            .remove(&job_id)
+            .map(|p| (p, created_dir.clone()));
 
         // 新規フォルダー作成に続く進入（#1483）。生成物のパスが要る理由も、`transfer_undo` を
         // 消費される前に読む理由も、遷移を末尾まで遅らせる理由も 1 つ上と同じ。移動と違って
         // **どちらか片方だけでも両方でも成立する**——両方なら移動を投入してからそのフォルダーへ
         // 入る（中で移動の完了を見る形になる）。
-        let enter_created_dir = state.ui.pending_enter_created_dir.remove(&job_id).map(|p| {
-            let created = transfer_undo
-                .as_ref()
-                .and_then(|i| i.items.first())
-                .map(|(_, created)| created.clone());
-            (p, created)
-        });
+        let enter_created_dir = state
+            .ui
+            .pending_enter_created_dir
+            .remove(&job_id)
+            .map(|p| (p, created_dir));
 
         // クリップボード貼り付け（#873）の move 完了。**全トップレベル項目が実際に move された**
         // と実績（`transfer_undo`）から確認できたときだけ切り取り元アプリへ
@@ -356,9 +387,14 @@ impl FileOperationController {
         // 抑止するのは**一覧を実際に出すときだけ**。報告する先が無ければ従来どおりモーダルを
         // 出す（黙って飲み込まない）。
         let report_will_explain = transfer_pending.is_some() && transfer_report.is_some();
+        // 一括フォルダー作成（#1365）は項目ごとの失敗を完了トーストが理由つきで伝える
+        // （`toast-create-dirs-partial`）ので、同じ失敗をエラーのモーダルで重ねない。
+        // 項目の失敗が無いのに `Err` のとき（書き込み非対応の FS など）は従来どおりモーダル。
+        let create_dirs_will_explain = create_dirs.as_ref().is_some_and(|o| !o.failed.is_empty());
         if let Err(error) = &result
             && !matches!(error, AppError::OperationCancelled)
             && !report_will_explain
+            && !create_dirs_will_explain
         {
             Self::handle_error(window, op_type, error);
         }
@@ -399,6 +435,21 @@ impl FileOperationController {
         // `on_complete` の doc）。
         if let Some(pending) = exported {
             super::ListExportController::on_complete(state, pending, &result);
+        }
+
+        // フォルダー構造のコピー（#1365）。**成功のときだけ**クリップボードへ載せる——失敗は
+        // エラー通知（汎用経路）が、キャンセルは利用者の意思が表している。
+        if let Some(outcome) = dir_tree
+            && result.is_ok()
+        {
+            Self::finish_copy_dir_tree(state, window, &outcome);
+        }
+
+        // 一括フォルダー作成（#1365）の結果を知らせる。キャンセルは利用者の意思なので重ねない。
+        if let Some(outcome) = create_dirs
+            && !matches!(result, Err(AppError::OperationCancelled))
+        {
+            Self::show_create_dirs_toast(state, &outcome);
         }
 
         // 内容比較（#1349）が終わっていればマークする。中止・一覧の変化の扱いは
@@ -482,6 +533,70 @@ impl FileOperationController {
             && result.is_ok()
         {
             Self::enter_created_dir(state, window, pending, created);
+        }
+    }
+
+    /// フォルダー構造のコピー（#1365）の完了処理。行が無ければクリップボードに触れずに知らせ、
+    /// あれば CRLF 連結でテキストとして載せる。読めなかった枝があれば、その数を添えた警告にする
+    /// （載せた構造は**不完全**で、黙って成功と言ってはいけない）。
+    fn finish_copy_dir_tree(
+        state: &mut WindowState,
+        window: HWND,
+        outcome: &crate::application::job_manager::CopyDirTreeOutcome,
+    ) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        let options = if outcome.lines.is_empty() {
+            ToastOptions::info(crate::fl!("toast-dir-tree-empty"))
+        } else if !crate::presentation::itemviews::clipboard::set_clipboard_text(
+            window,
+            &copy_dir_tree::join_lines(&outcome.lines),
+        ) {
+            ToastOptions::warning(crate::fl!("toast-clipboard-failed"))
+        } else if outcome.unreadable > 0 {
+            ToastOptions::warning(crate::fl!(
+                "toast-dir-tree-copied-partial",
+                count = outcome.lines.len(),
+                unreadable = outcome.unreadable
+            ))
+        } else {
+            ToastOptions::info(crate::fl!(
+                "toast-dir-tree-copied",
+                count = outcome.lines.len()
+            ))
+        };
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(options);
+        }
+    }
+
+    /// 一括フォルダー作成（#1365）の完了トースト。失敗が無ければ作成数（スキップがあれば
+    /// その件数も）を情報で、あればエラー寄りのトーストで最初の失敗とその理由を知らせる。
+    fn show_create_dirs_toast(
+        state: &mut WindowState,
+        outcome: &crate::application::job_manager::CreateDirsOutcome,
+    ) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        let options = match outcome.failed.first() {
+            None if outcome.skipped > 0 => ToastOptions::info(crate::fl!(
+                "toast-create-dirs-done-skipped",
+                created = outcome.created,
+                skipped = outcome.skipped
+            )),
+            None => ToastOptions::info(crate::fl!(
+                "toast-create-dirs-done",
+                created = outcome.created
+            )),
+            Some((first, reason)) => ToastOptions::error(crate::fl!(
+                "toast-create-dirs-partial",
+                created = outcome.created,
+                skipped = outcome.skipped,
+                failed = outcome.failed.len(),
+                first = first.as_str(),
+                reason = reason.as_str()
+            )),
+        };
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(options);
         }
     }
 
@@ -1252,6 +1367,8 @@ mod tests {
             folder_size: None,
             pending_duplicate_scan: Default::default(),
             pending_export_list: Default::default(),
+            pending_create_dirs: Default::default(),
+            pending_copy_dir_tree: Default::default(),
             pending_compare_mark: Default::default(),
             pending_diff_fetch: Default::default(),
             pending_filtered_delete: Default::default(),
@@ -1868,6 +1985,105 @@ mod tests {
             FileOperationController::handle_create_dir(w)
         });
         assert!(state.ui.pending_move_into_new_dir.is_empty());
+    }
+
+    // ─── 一括フォルダー作成の振り分け（#1365） ──────────────────────────────
+
+    /// 新規フォルダー作成ダイアログを `(入力, 移動するか)` で閉じた後の、控えの件数
+    /// `(一括作成の結果の受け皿, 続きの move)` を返す。
+    fn create_dir_routing(typed: &str, move_selection: bool) -> (usize, Vec<String>) {
+        let (mut state, dialog_service) = pane_with_selection_for_create_dir();
+        dialog_service.push_create_dir_result(Some((typed, move_selection)));
+        with_modal_pump(&mut state, |_, w| {
+            FileOperationController::handle_create_dir(w)
+        });
+        (
+            state.ui.pending_create_dirs.len(),
+            state
+                .ui
+                .pending_move_into_new_dir
+                .values()
+                .map(|p| p.name.clone())
+                .collect(),
+        )
+    }
+
+    /// 複数項目・階層を含む入力は一括作成のジョブ 1 本へ、区切りの無い名前は従来の単一作成へ
+    /// 振り分ける（#1365）。区切りの無い名前まで解釈器に通すと、クラウドで作れていた名前
+    /// （`?` を含む等）を弾く退行になるので、単一作成側に残ることも押さえる。
+    #[test]
+    fn bulk_input_is_routed_to_one_create_dirs_job() {
+        assert_eq!(create_dir_routing("a|b\\c", false).0, 1, "複数項目");
+        assert_eq!(create_dir_routing("a\\b", false).0, 1, "1 項目の階層");
+        assert_eq!(create_dir_routing("x\r\ny", false).0, 1, "改行区切り");
+        assert_eq!(create_dir_routing("newdir", false).0, 0, "区切りなし");
+        assert_eq!(create_dir_routing(" a |", false).0, 0, "畳むと 1 つの名前");
+    }
+
+    /// 1 項目の階層入力は移動を伴っても一括作成のジョブで作り（段ごとに作るので、名前に `\` を
+    /// 許すクラウドでも 1 つの名前にならない）、移動の控えは同じジョブに階層ごとの名前で付ける
+    /// （#1365）。複数項目で移動を選んだら、移動先が決まらないので**何も作らない**。
+    #[test]
+    fn moving_the_selection_needs_a_single_bulk_entry() {
+        assert_eq!(
+            create_dir_routing("sub/leaf", true),
+            (1, vec!["sub\\leaf".to_string()])
+        );
+        assert_eq!(create_dir_routing("a|b", true), (0, Vec::new()));
+    }
+
+    /// 1 項目の階層入力（#1365）の「開く」「移動」の宛先は、1 段ずつその段の実パスで結ぶ。
+    /// `join` へ `a\b` を丸ごと渡す実装だと、接続型 FS では `\` 入りの 1 つの名前の子になる。
+    #[test]
+    fn the_created_location_is_built_one_segment_at_a_time() {
+        use crate::domain::virtual_path::VirtualPath;
+
+        let parent = VirtualPath::from_string("sftp://user@host:22/home/u");
+        let got = operations::created_dir_location(
+            &parent,
+            &[PathBuf::from("/home/u/a"), PathBuf::from("/home/u/a/b")],
+            "a\\b",
+        );
+        let expected = parent
+            .join("a")
+            .and_then(|a| a.join("b"))
+            .expect("sftp は名前で子を組める");
+        assert_eq!(got.to_canonical_url(), expected.to_canonical_url());
+    }
+
+    /// id ベースのクラウドでは、中間の段も**実 id** で鎖に積む（#1365）。名前を id 欄へ積むと
+    /// `..` やパンくずで戻った先が存在しない id を列挙する（各 provider の補完は 1 段のときだけ）。
+    #[test]
+    fn the_created_location_keeps_the_real_id_of_intermediate_segments() {
+        use crate::domain::virtual_path::VirtualPath;
+
+        let parent = VirtualPath::GoogleDrive {
+            segments: vec![("root".into(), "Google Drive".into())],
+        };
+        let got = operations::created_dir_location(
+            &parent,
+            &[PathBuf::from("id-a"), PathBuf::from("id-b")],
+            "a\\b",
+        );
+        let VirtualPath::GoogleDrive { segments } = got else {
+            panic!("Google Drive の場所であること: {got:?}");
+        };
+        assert_eq!(
+            segments,
+            vec![
+                ("root".to_string(), "Google Drive".to_string()),
+                ("id-a".to_string(), "a".to_string()),
+                ("id-b".to_string(), "b".to_string()),
+            ]
+        );
+    }
+
+    /// 解釈できない入力（`..`・絶対パス）は何も投入しない（#1365）。移動を選んだ形で見るのは、
+    /// 単一作成へ素通しした実装なら移動の控えが残って見分けられるから。
+    #[test]
+    fn invalid_bulk_input_submits_nothing() {
+        assert_eq!(create_dir_routing("a\\..", true), (0, Vec::new()));
+        assert_eq!(create_dir_routing("\\abs", true), (0, Vec::new()));
     }
 
     /// 完了通知が運ぶ**実際に作られた場所**を宛先にする（#1412）。

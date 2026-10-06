@@ -5,6 +5,7 @@ impl FileOperationLogic {
         use crate::application::job_manager::file_op as op;
         match op_type {
             op::CREATE_DIR => crate::fl!("toolbar-mkdir"),
+            op::CREATE_DIRS => crate::fl!("toolbar-mkdir"),
             op::CREATE_FILE => crate::fl!("op-create-file"),
             op::CREATE_FROM_TEMPLATE => crate::fl!("op-create-from-template"),
             op::RENAME => crate::fl!("toolbar-rename"),
@@ -29,6 +30,7 @@ impl FileOperationLogic {
             op::FIND_DUPLICATES => crate::fl!("op-find-duplicates-title"),
             op::COLLECT_FILTERED_DELETE => crate::fl!("op-filtered-delete-scan-title"),
             op::EXPORT_LIST => crate::fl!("op-export-list-title"),
+            op::COPY_DIR_TREE => crate::fl!("op-copy-dir-tree-title"),
             op::COMPARE_CONTENT => crate::fl!("op-compare-content-title"),
             op::FETCH_FOR_DIFF => crate::fl!("op-fetch-for-diff-title"),
             // 利用者が起こす操作なのに未知へ落ちていた 3 つ（#2020）。ジョブ履歴の種別は
@@ -58,6 +60,7 @@ mod tests {
     fn test_get_operation_name() {
         let test_cases = vec![
             (op::CREATE_DIR, "toolbar-mkdir"),
+            (op::CREATE_DIRS, "toolbar-mkdir"),
             (op::CREATE_FILE, "op-create-file"),
             (op::CREATE_FROM_TEMPLATE, "op-create-from-template"),
             (op::RENAME, "toolbar-rename"),
@@ -79,6 +82,7 @@ mod tests {
             (op::FIND_DUPLICATES, "op-find-duplicates-title"),
             (op::COLLECT_FILTERED_DELETE, "op-filtered-delete-scan-title"),
             (op::EXPORT_LIST, "op-export-list-title"),
+            (op::COPY_DIR_TREE, "op-copy-dir-tree-title"),
             (op::COMPARE_CONTENT, "op-compare-content-title"),
             (op::FETCH_FOR_DIFF, "op-fetch-for-diff-title"),
             (op::UPDATE_TIMESTAMPS, "dialog-timestamp-title"),

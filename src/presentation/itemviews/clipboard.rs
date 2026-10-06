@@ -46,8 +46,8 @@ use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-    OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{
@@ -214,6 +214,44 @@ pub fn set_clipboard_text(owner: HWND, text: &str) -> bool {
         let _ = CloseClipboard();
     }
     ok
+}
+
+/// クリップボードの `CF_UNICODETEXT` を読む（#1365）。テキストが無い・開けないなら `None`。
+///
+/// # Safety 前提
+///
+/// UI スレッドから呼ぶこと。`owner` はクリップボードを開くウィンドウ。
+pub fn get_clipboard_text(owner: HWND) -> Option<String> {
+    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_err() {
+        return None;
+    }
+    if !open_clipboard_with_retry(owner) {
+        log::warn!("OpenClipboard failed; clipboard is busy");
+        return None;
+    }
+    let text = unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) }
+        .ok()
+        .and_then(|handle| {
+            let hglobal = HGLOBAL(handle.0);
+            let ptr = unsafe { GlobalLock(hglobal) } as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            // 末尾の NUL までを読む。確保サイズ（バイト）を上限にして、NUL の無いデータでも
+            // 確保の外を読まない。
+            let max = unsafe { GlobalSize(hglobal) } / 2;
+            let units = unsafe { std::slice::from_raw_parts(ptr, max) };
+            let len = units.iter().position(|&u| u == 0).unwrap_or(max);
+            let text = String::from_utf16_lossy(&units[..len]);
+            unsafe {
+                let _ = GlobalUnlock(hglobal);
+            }
+            Some(text)
+        });
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    text
 }
 
 /// プレビュー中の画像を `CF_DIB` でクリップボードへ載せる（#1488）。

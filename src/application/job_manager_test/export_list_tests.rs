@@ -413,3 +413,233 @@ fn completion_route_uses_the_progress_dialog_without_relisting() {
         file_op::CompletionRoute::GenericNoRefresh
     );
 }
+
+// ---------------------------------------------------------------------------
+// フォルダー構造のコピー（#1365）。`ExportListJob::walk_children` と同じ走査規則を、
+// ファイルを出さない・相対パスの行を作る形で使う `CopyDirTreeJob`。
+// ---------------------------------------------------------------------------
+
+fn tree_root(fs: &Arc<MockFileSystem>, rel: &str, emit_self: bool, descend: bool) -> DirTreeRoot {
+    let p = path(rel);
+    DirTreeRoot {
+        name: p.file_name().unwrap().to_string_lossy().into_owned(),
+        fs: fs.clone() as Arc<dyn FileSystem>,
+        path: p,
+        emit_self,
+        descend,
+    }
+}
+
+fn run_tree(roots: Vec<DirTreeRoot>) -> (Result<(), AppError>, CopyDirTreeOutcome) {
+    let outcome = Arc::new(Mutex::new(CopyDirTreeOutcome::default()));
+    let job = CopyDirTreeJob {
+        roots,
+        outcome: outcome.clone(),
+    };
+    assert_eq!(job.op_type(), file_op::COPY_DIR_TREE);
+    assert_eq!(job.lane(), JobLane::Concurrent);
+    let result = run(&job, &AtomicBool::new(false));
+    let out = outcome.lock().unwrap().clone();
+    (result, out)
+}
+
+/// フォルダーだけが、選択フォルダー名から始まる相対パスで、深さ優先・小文字順に並ぶ。
+#[test]
+fn copy_dir_tree_lists_dirs_only_relative_depth_first() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        path("T"),
+        vec![
+            dir_item(r"T\b", 0),
+            dir_item(r"T\a", 0),
+            file_item(r"T\f.txt", 1, 0),
+        ],
+    );
+    fs.set_directory_listing(
+        path(r"T\a"),
+        vec![file_item(r"T\a\y.txt", 1, 0), dir_item(r"T\a\x", 0)],
+    );
+    fs.set_directory_listing(path(r"T\a\x"), vec![]);
+    fs.set_directory_listing(path(r"T\b"), vec![]);
+
+    let (result, out) = run_tree(vec![tree_root(&fs, "T", true, true)]);
+    assert!(result.is_ok());
+    assert_eq!(out.lines, vec!["T", r"T\a", r"T\a\x", r"T\b"]);
+    assert_eq!(out.unreadable, 0);
+}
+
+/// 名前の大文字小文字は無視して並べ、`..` は出さない。
+#[test]
+fn copy_dir_tree_sorts_case_insensitively_and_skips_parent_dir() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let parent = FileItem::new(
+        "..".to_string(),
+        PathBuf::from(ROOT),
+        FileType::ParentDir,
+        0,
+        None,
+        0,
+    );
+    fs.set_directory_listing(
+        path("T"),
+        vec![
+            dir_item(r"T\beta", 0),
+            parent,
+            dir_item(r"T\Alpha", 0),
+            dir_item(r"T\gamma", 0),
+        ],
+    );
+    fs.set_directory_listing(path(r"T\beta"), vec![]);
+    fs.set_directory_listing(path(r"T\Alpha"), vec![]);
+    fs.set_directory_listing(path(r"T\gamma"), vec![]);
+
+    let (_, out) = run_tree(vec![tree_root(&fs, "T", true, true)]);
+    assert_eq!(out.lines, vec!["T", r"T\Alpha", r"T\beta", r"T\gamma"]);
+}
+
+/// 「カレントの配下全体」では起点自身の行を出さず、行は子の名前から始まる。
+#[test]
+fn copy_dir_tree_from_current_omits_the_base_itself() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![dir_item("sub1", 0), file_item("note.txt", 1, 0)],
+    );
+    fs.set_directory_listing(path("sub1"), vec![dir_item(r"sub1\a", 0)]);
+    fs.set_directory_listing(path(r"sub1\a"), vec![]);
+
+    let root = DirTreeRoot {
+        name: "work".to_string(),
+        fs: fs.clone() as Arc<dyn FileSystem>,
+        path: PathBuf::from(ROOT),
+        emit_self: false,
+        descend: true,
+    };
+    let (result, out) = run_tree(vec![root]);
+    assert!(result.is_ok());
+    assert_eq!(out.lines, vec!["sub1", r"sub1\a"], "起点の名前は行に出ない");
+}
+
+/// 相対パスは辿った名前の連結で作る。ID ベースの FS（子の `path` が名前の連なりでない）でも
+/// 行は表示名の連なりになり、次の階層へは `item.path` で降りる。
+#[test]
+fn copy_dir_tree_names_come_from_the_walk_not_from_the_paths() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let dir = |name: &str, id: &str| {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("gdrive://{id}")),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    };
+    fs.set_directory_listing(PathBuf::from("gdrive://ROOT"), vec![dir("child", "C1")]);
+    fs.set_directory_listing(PathBuf::from("gdrive://C1"), vec![dir("grand", "G1")]);
+    fs.set_directory_listing(PathBuf::from("gdrive://G1"), vec![]);
+
+    let root = DirTreeRoot {
+        name: "Template".to_string(),
+        fs: fs.clone() as Arc<dyn FileSystem>,
+        path: PathBuf::from("gdrive://ROOT"),
+        emit_self: true,
+        descend: true,
+    };
+    let (_, out) = run_tree(vec![root]);
+    assert_eq!(
+        out.lines,
+        vec!["Template", r"Template\child", r"Template\child\grand"]
+    );
+}
+
+/// reparse point の子は行だけ出して降りない（列挙を設定しない＝降りたら unreadable が増える）。
+/// 起点が reparse point（`descend = false`）のときも同じ。
+#[test]
+fn copy_dir_tree_does_not_descend_into_reparse_points() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        path("T"),
+        vec![dir_item(r"T\junction", REPARSE), dir_item(r"T\real", 0)],
+    );
+    fs.set_directory_listing(path(r"T\real"), vec![]);
+
+    let (result, out) = run_tree(vec![
+        tree_root(&fs, "T", true, true),
+        tree_root(&fs, "J", true, false),
+    ]);
+    assert!(result.is_ok());
+    assert_eq!(out.lines, vec!["T", r"T\junction", r"T\real", "J"]);
+    assert_eq!(out.unreadable, 0, "降りていないので列挙失敗も起きないはず");
+}
+
+/// 選んだ起点そのものがジャンクションなら、`descend` が真でも行だけを出して降りない（#1365）。
+/// ツリーのノードは reparse 属性を持たないので、ツリーから選んだ起点は常に `descend` が真で
+/// 届く——ジョブが起点の実体を引いて確かめないと、リンク先の構造まで丸ごとコピーする。
+#[test]
+fn copy_dir_tree_does_not_descend_into_a_reparse_root() {
+    let link = Arc::new(MockFileSystem::new(vec![]).item_attributes(REPARSE));
+    link.set_directory_listing(path("J"), vec![dir_item(r"J\inside", 0)]);
+    let (result, out) = run_tree(vec![tree_root(&link, "J", true, true)]);
+    assert!(result.is_ok());
+    assert_eq!(out.lines, vec!["J"], "リンクの中は出さない");
+
+    // 対照: 実体のフォルダーなら降りる（上の結果が列挙の失敗でないことの確認）。
+    let real = Arc::new(MockFileSystem::new(vec![]));
+    real.set_directory_listing(path("J"), vec![dir_item(r"J\inside", 0)]);
+    real.set_directory_listing(path(r"J\inside"), vec![]);
+    let (result, out) = run_tree(vec![tree_root(&real, "J", true, true)]);
+    assert!(result.is_ok());
+    assert_eq!(out.lines, vec!["J", r"J\inside"]);
+}
+
+/// 列挙に失敗した枝は `unreadable` に数えて続行し、他の枝は出る（失敗した枝の行自体は出る）。
+#[test]
+fn copy_dir_tree_counts_unreadable_branches_and_continues() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        path("T"),
+        vec![dir_item(r"T\locked", 0), dir_item(r"T\ok", 0)],
+    );
+    fs.set_directory_listing(path(r"T\ok"), vec![dir_item(r"T\ok\deep", 0)]);
+    fs.set_directory_listing(path(r"T\ok\deep"), vec![]);
+    // `locked` は列挙を設定しない＝列挙が失敗する。
+
+    let (result, out) = run_tree(vec![tree_root(&fs, "T", true, true)]);
+    assert!(
+        result.is_ok(),
+        "1 枝が読めないだけでジョブ全体を失敗にしない"
+    );
+    assert_eq!(
+        out.lines,
+        vec!["T", r"T\locked", r"T\ok", r"T\ok\deep"],
+        "他の枝は出る"
+    );
+    assert_eq!(out.unreadable, 1);
+}
+
+/// キャンセル済みなら `Err(OperationCancelled)` で、結果は書かれない。
+#[test]
+fn copy_dir_tree_cancelled_writes_no_outcome() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(path("T"), vec![dir_item(r"T\a", 0)]);
+    fs.set_directory_listing(path(r"T\a"), vec![]);
+
+    let outcome = Arc::new(Mutex::new(CopyDirTreeOutcome::default()));
+    let job = CopyDirTreeJob {
+        roots: vec![tree_root(&fs, "T", true, true)],
+        outcome: outcome.clone(),
+    };
+    let result = run(&job, &AtomicBool::new(true));
+    assert!(matches!(result, Err(AppError::OperationCancelled)));
+    assert!(outcome.lock().unwrap().lines.is_empty());
+}
+
+/// 完了経路は `GenericNoRefresh`（読み取りだけで何も変えない）。
+#[test]
+fn copy_dir_tree_completion_route_does_not_refresh() {
+    assert_eq!(
+        file_op::completion_route(file_op::COPY_DIR_TREE),
+        file_op::CompletionRoute::GenericNoRefresh
+    );
+}

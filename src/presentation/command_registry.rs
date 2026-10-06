@@ -1489,6 +1489,21 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_target,
         checked: None,
     },
+    // フォルダー構造のコピー（#1365）。**選択が無くてもカレント配下全体を対象にできる**ので
+    // `needs_target` ではなく `always`（`export-list` と同じ。対象が無いときはトーストで返す）。
+    Command {
+        id: menu::IDM_COPY_DIR_TREE,
+        name: "copy-dir-tree",
+        name_key: "cmd-copy-dir-tree",
+        menu_key: Some("menu-copy-dir-tree"),
+        glyph: Some(glyph::COPY),
+        aliases: &["copy-folder-tree", "dir-tree"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: always,
+        checked: None,
+    },
     Command {
         id: menu::IDM_CLIPBOARD_PASTE,
         name: "clipboard-paste",

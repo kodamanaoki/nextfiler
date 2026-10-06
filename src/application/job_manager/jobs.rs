@@ -708,6 +708,31 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
     });
 }
 
+/// [`write_created_item`] の複数件版（#1365）。`(親, 作った根)` の対を根ごとに載せる。
+fn write_created_items(
+    ctx: &JobContext,
+    parent: &std::path::Path,
+    created: Vec<PathBuf>,
+    clean: bool,
+) {
+    *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+        links: Default::default(),
+        items: created
+            .into_iter()
+            .map(|c| (parent.to_path_buf(), c))
+            .collect(),
+        clean,
+        overwrote: false,
+        move_source_retained: false,
+        changed_any: false,
+        deleted_paths: Vec::new(),
+        deleted_src_fs: Vec::new(),
+        acl_snapshots: Vec::new(),
+        descended_placements: std::collections::HashMap::new(),
+        item_src_fs: Vec::new(),
+    });
+}
+
 fn unsupported_write_err() -> AppError {
     AppError::Io(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -768,6 +793,195 @@ impl FileJob for CreateDirJob {
         // 作り直しで `名前 (2)` になりうるので、`(親, 実パス)` の対の形を変えないこと。
         write_created_item(ctx, &self.parent_path, created);
         Ok(())
+    }
+}
+
+/// 一括フォルダー作成ジョブの結果（#1365）。完了トーストの材料で、ジョブが書き、
+/// presentation が完了通知の受信時に読む（`Arc<Mutex<_>>` で共有する）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreateDirsOutcome {
+    /// 新規に作ったフォルダーの総数（中間を含む）。
+    pub created: usize,
+    /// 葉まで既に在った項目の数。
+    pub skipped: usize,
+    /// 失敗した項目。`(項目の表示（セグメントを `\` で連結）, エラー文言)`。
+    pub failed: Vec<(String, String)>,
+    /// 項目が 1 つだけで、それを末端まで解決できたときの**各段の実パス**（親に近い順。作った・
+    /// 既にあったを問わない）。1 項目の階層入力（`a\b\c`）に続く「開く」「選択項目を移動」が
+    /// 宛先に使う——Undo の根（`transfer_undo`）は最上位の新しい段なので、宛先には使えない。
+    ///
+    /// 末端だけでなく中間の段も持つのは、id ベースのクラウド（Google Drive / Box）の場所が
+    /// **祖先ごとに実 id を持つ鎖**だから。中間を名前で組むと、`..` やパンくずで戻った先が
+    /// 存在しない id を列挙する。
+    pub chain: Option<Vec<PathBuf>>,
+}
+
+/// 1 項目（親からの階層セグメント列）を作った結果。
+struct CreateDirsEntryResult {
+    /// この項目で新規に作った段の数。
+    created: usize,
+    /// 最初に新規になった段のパス（その下の段は一緒に消えるので数えない）。
+    root: Option<PathBuf>,
+    /// 失敗の原因。途中まで作れていても `created` / `root` は有効。
+    error: Option<AppError>,
+    /// 解決できた段の実パス（親に近い順）。失敗した項目では途中までしか無い。
+    chain: Vec<PathBuf>,
+}
+
+/// 複数の階層パスをまとめて作るジョブ（#1365）。`entries` の各項目は親からのセグメント列。
+///
+/// 段ごとに「既にあるか」を `resolve_existing` → `try_exists` で確かめ、無い段だけ
+/// `create_dir` する。**次の段の親には `create_dir` の戻り値を使う**——合成パスは id ベースの
+/// FS では無効（[`CreateDirJob`] の同種の注意を参照）。1 項目の失敗は他の項目を止めない。
+pub struct CreateDirsJob {
+    /// 作成先の**親**（FS 境界パス）。
+    pub parent_path: PathBuf,
+    pub entries: Vec<Vec<String>>,
+    pub fs: Arc<dyn FileSystem>,
+    pub hwnd: Option<isize>,
+    /// 結果の受け渡し先。ジョブ終了時（成否・キャンセルを問わず）に書く。
+    pub outcome: Arc<std::sync::Mutex<CreateDirsOutcome>>,
+}
+
+impl CreateDirsJob {
+    fn create_entry(
+        &self,
+        w: &dyn crate::domain::file_system::WritableFileSystem,
+        segments: &[String],
+    ) -> CreateDirsEntryResult {
+        let mut result = CreateDirsEntryResult {
+            created: 0,
+            root: None,
+            error: None,
+            chain: Vec::with_capacity(segments.len()),
+        };
+        let mut current = self.parent_path.clone();
+        for seg in segments {
+            match self.step(w, &current, seg) {
+                Ok((next, is_new)) => {
+                    if is_new {
+                        result.created += 1;
+                        if result.root.is_none() {
+                            result.root = Some(next.clone());
+                        }
+                    }
+                    result.chain.push(next.clone());
+                    current = next;
+                }
+                Err(e) => {
+                    result.error = Some(e);
+                    break;
+                }
+            }
+        }
+        result
+    }
+
+    /// `dir` の下の `seg` を解決する。戻り値は `(その段のパス, 新規に作ったか)`。
+    fn step(
+        &self,
+        w: &dyn crate::domain::file_system::WritableFileSystem,
+        dir: &std::path::Path,
+        seg: &str,
+    ) -> Result<(PathBuf, bool), AppError> {
+        if let Some(p) = w.resolve_existing(dir, seg)? {
+            // id ベースの FS（Google Drive / Box）は同名の**ファイル**も返す。フォルダーで
+            // なければ、その下へは作れない（下の `try_exists` の分岐と同じ扱い）。
+            if !self.fs.get_item(&p)?.is_dir() {
+                return Err(AppError::AlreadyExists(seg.to_string()));
+            }
+            return Ok((p, false));
+        }
+        let target = crate::domain::fs_boundary_path::join_child(dir, seg);
+        if self.fs.try_exists(&target)? {
+            // 同名のファイルがあるなら、その下へは作れない。
+            if !self.fs.get_item(&target)?.is_dir() {
+                return Err(AppError::AlreadyExists(seg.to_string()));
+            }
+            return Ok((target, false));
+        }
+        match w.create_dir(dir, seg, self.hwnd) {
+            Ok(created) => Ok((created, true)),
+            // パスベースの FS では合成パスが有効なので、競合で先に作られていても続けられる。
+            // id ベース（作成前に実体が要る FS）では合成パスが無効なので失敗にする。
+            Err(AppError::AlreadyExists(_)) if !w.requires_create_before_write() => {
+                Ok((target, false))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// `path` が `base` 自身かその配下か（大文字小文字を区別しない）。
+///
+/// 解釈時の重複除去は大文字小文字を区別しないが、`A | a\b` は別項目として残り、2 つめの項目は
+/// 既存の `A` を**入力の綴り** `a` で辿る。`Path::starts_with` は大文字小文字を区別するので、
+/// `…\a\b` を `…\A` の配下と見られず根が入れ子になる（Undo が先に `A` を消して `a\b` を見失う）。
+fn is_within_ignoring_case(path: &std::path::Path, base: &std::path::Path) -> bool {
+    let lower = |p: &std::path::Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    lower(path).starts_with(lower(base))
+}
+
+impl FileJob for CreateDirsJob {
+    fn op_type(&self) -> usize {
+        file_op::CREATE_DIRS
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let Some(w) = self.fs.as_writable() else {
+            return Err(unsupported_write_err());
+        };
+        let mut outcome = CreateDirsOutcome::default();
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let mut first_error: Option<AppError> = None;
+        let mut cancelled = false;
+        for segments in &self.entries {
+            if ctx
+                .cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                cancelled = true;
+                break;
+            }
+            let r = self.create_entry(w, segments);
+            outcome.created += r.created;
+            // 前の項目が作った根の配下（`a` の後の `a\b`）は根に数えない。Undo は根ごとに
+            // ごみ箱へ送るので、入れ子のまま載せると先に `a` が消えた後で `a\b` を探して失敗する。
+            if let Some(root) = r.root
+                && !roots
+                    .iter()
+                    .any(|known| is_within_ignoring_case(&root, known))
+            {
+                roots.push(root);
+            }
+            if self.entries.len() == 1 && r.error.is_none() {
+                outcome.chain = Some(r.chain);
+            }
+            match r.error {
+                Some(e) => {
+                    outcome.failed.push((segments.join("\\"), e.to_string()));
+                    first_error.get_or_insert(e);
+                }
+                None if r.created == 0 => outcome.skipped += 1,
+                None => {}
+            }
+        }
+        // 実績は成否・キャンセルに関わらず書く。途中までの作成も履歴に残さないと、
+        // 次の Undo が 1 つ前の操作を取り消してしまう（厳密逆順の破れ）。
+        if !roots.is_empty() {
+            write_created_items(ctx, &self.parent_path, roots, outcome.failed.is_empty());
+        }
+        *self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = outcome;
+        if cancelled {
+            return Err(AppError::OperationCancelled);
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -5048,6 +5262,142 @@ impl FileJob for ExportListJob {
 
         *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) =
             ExportOutcome { rows, unreadable };
+        Ok(())
+    }
+}
+
+// ============================================================================
+// フォルダー構造のコピー（#1365）
+// ============================================================================
+
+/// [`CopyDirTreeJob`] へ渡す起点 1 件。
+pub struct DirTreeRoot {
+    /// 出力の相対パスの先頭になる名前（`emit_self` のとき、この起点自身の行にもなる）。
+    /// 一覧の行・ツリーのノードの表示名で、`path` から引き算で作らない。
+    pub name: String,
+    /// 配下を列挙する FS。
+    pub fs: Arc<dyn FileSystem>,
+    /// 列挙の起点の FS 上のパス（FS 境界形）。
+    pub path: PathBuf,
+    /// 起点自身の行を出すか。選択フォルダーは出し、「カレントの配下全体」ではカレント自身を出さない。
+    pub emit_self: bool,
+    /// 配下へ降りるか。reparse point の起点は行だけ出して降りない（配下の判定と同じ規則）。
+    pub descend: bool,
+}
+
+/// [`CopyDirTreeJob`] の結果。UI スレッドが完了時に読み出してクリップボードへ載せる。
+#[derive(Clone, Debug, Default)]
+pub struct CopyDirTreeOutcome {
+    /// 相対パスの行（`\` 区切り、深さ優先、同じ親の下は名前の小文字順）。
+    pub lines: Vec<String>,
+    /// 列挙に失敗して飛ばした枝の数。
+    pub unreadable: usize,
+}
+
+/// 配下のフォルダーだけを相対パスの行として集めるジョブ（クリップボードへ載せるのは UI 側）。
+///
+/// 読み取りのみ（`ExportListJob` と同じ理由で `GenericNoRefresh` / Concurrent レーン）。走査の規則は
+/// [`ExportListJob::walk_children`] と同じ——深さ優先、名前の小文字順、`..` 除外、reparse point へは
+/// 降りない（行自体は出す）、子の FS 上のパスは列挙が返した `item.path` をそのまま使う、枝の
+/// 列挙失敗は `unreadable` に数えて続行する。**違いはファイルを出さないことだけ。**
+///
+/// 相対パスは**辿った名前を `\` で連結して作る**。ID ベースの FS（Google Drive / Box）では
+/// `item.path` が名前の連なりではなく、パスの引き算では作れない。区切りは FS を問わず `\`
+/// （貼り付け先の新規フォルダー作成が階層として読む綴りに揃える）。
+///
+/// 中断・失敗時は `outcome` へ何も書かない（途中までの一覧を完全な構造として載せない）。
+pub struct CopyDirTreeJob {
+    pub roots: Vec<DirTreeRoot>,
+    pub outcome: Arc<Mutex<CopyDirTreeOutcome>>,
+}
+
+impl CopyDirTreeJob {
+    /// `dir` 配下のフォルダーを `prefix` からの相対パスで `lines` へ足す。`prefix` が空なら
+    /// 行は子の名前から始まる。
+    fn walk(
+        fs: &dyn FileSystem,
+        dir: &Path,
+        prefix: &str,
+        ctx: &JobContext,
+        out: &mut CopyDirTreeOutcome,
+    ) -> Result<(), AppError> {
+        if ctx.cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        let mut listing = VecSink::default();
+        match fs.list_directory(dir, &mut listing, Some(ctx.cancellation_token)) {
+            Ok(()) => {}
+            Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
+            Err(e) => {
+                log::warn!("フォルダー構造の列挙に失敗（この枝は飛ばす）: {dir:?}: {e}");
+                out.unreadable += 1;
+                return Ok(());
+            }
+        }
+
+        let mut children: Vec<FileItem> = listing
+            .items
+            .into_iter()
+            .filter(|item| item.file_type != FileType::ParentDir && item.is_dir())
+            .collect();
+        children.sort_by_key(|item| item.name.to_lowercase());
+
+        for item in children {
+            let rel = if prefix.is_empty() {
+                item.name.clone()
+            } else {
+                format!("{prefix}\\{}", item.name)
+            };
+            out.lines.push(rel.clone());
+            if out.lines.len() % EXPORT_PROGRESS_EVERY == 1 {
+                ExportListJob::report_collecting(ctx, out.lines.len());
+            }
+            if !item.is_reparse_point() {
+                Self::walk(fs, &item.path, &rel, ctx, out)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FileJob for CopyDirTreeJob {
+    fn op_type(&self) -> usize {
+        file_op::COPY_DIR_TREE
+    }
+
+    /// 読み取りのみで他のファイル操作をブロックすべきでない（`ExportListJob` と同じ理由）。
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let mut out = CopyDirTreeOutcome::default();
+        for root in &self.roots {
+            if ctx.cancellation_token.load(Ordering::Relaxed) {
+                return Err(AppError::OperationCancelled);
+            }
+            let prefix = if root.emit_self {
+                out.lines.push(root.name.clone());
+                root.name.as_str()
+            } else {
+                ""
+            };
+            // 選んだ起点そのものがジャンクション / フォルダーのシンボリックリンクなら、子と同じく
+            // 行だけを出して降りない。`walk` の判定は列挙した子にしか効かず、ツリーのノードは
+            // reparse 属性を持たないので、起点はここで実体を引いて確かめる（一覧の行は呼び出し側が
+            // `descend` に畳んであるが、引き直しても結論は同じ）。起点を出さない「カレントの配下
+            // 全体」は利用者が既にその中に居るので確かめない。引けなければ従来どおり降りる
+            // （列挙の失敗は `walk` が数える）。
+            let is_link = root.emit_self
+                && root
+                    .fs
+                    .get_item(&root.path)
+                    .is_ok_and(|item| item.is_reparse_point());
+            if root.descend && !is_link {
+                Self::walk(root.fs.as_ref(), &root.path, prefix, ctx, &mut out)?;
+            }
+        }
+        *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = out;
         Ok(())
     }
 }

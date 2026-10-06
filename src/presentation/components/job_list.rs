@@ -251,6 +251,7 @@ mod tests {
             op::APPLY_VIEW_PROPS,
             op::COLLECT_FILTERED_DELETE,
             op::EXPORT_LIST,
+            op::COPY_DIR_TREE,
             op::COMPARE_CONTENT,
             op::FETCH_FOR_DIFF,
         ] {
