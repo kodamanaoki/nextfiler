@@ -179,10 +179,17 @@ fn dropbox_roots() -> Vec<SyncedFolder> {
 }
 
 /// OS 同梱の `winsqlite3.dll`（Windows 10 以降）を読むだけの薄いラッパー（#2467）。
-/// 依存クレートと C のビルドを増やさないため、使う関数だけを raw-dylib で直接宣言する。
+/// 依存クレートと C のビルドを増やさないため、使う関数だけを実行時に解決する。静的インポート
+/// （raw-dylib）にしないのは、DLL が読めない環境で補助の検出源 1 つのためにアプリ全体が起動
+/// できなくなるのを避けるため。読めなければ検出源ごと空に縮退する。
 mod winsqlite {
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::path::Path;
+    use std::sync::OnceLock;
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    use windows::core::{PCSTR, w};
 
     pub(super) const SQLITE_OPEN_READONLY: c_int = 0x1;
     #[cfg(test)]
@@ -193,75 +200,119 @@ mod winsqlite {
     const SQLITE_ROW: c_int = 100;
     const SQLITE_DONE: c_int = 101;
 
-    #[link(name = "winsqlite3", kind = "raw-dylib")]
-    unsafe extern "system" {
-        fn sqlite3_open_v2(
-            filename: *const c_char,
-            pp_db: *mut *mut c_void,
-            flags: c_int,
-            z_vfs: *const c_char,
-        ) -> c_int;
-        fn sqlite3_close(db: *mut c_void) -> c_int;
-        fn sqlite3_busy_timeout(db: *mut c_void, ms: c_int) -> c_int;
-        fn sqlite3_prepare_v2(
-            db: *mut c_void,
-            z_sql: *const c_char,
-            n_byte: c_int,
-            pp_stmt: *mut *mut c_void,
-            pz_tail: *mut *const c_char,
-        ) -> c_int;
-        fn sqlite3_step(stmt: *mut c_void) -> c_int;
-        fn sqlite3_column_text(stmt: *mut c_void, i: c_int) -> *const u8;
-        fn sqlite3_column_bytes(stmt: *mut c_void, i: c_int) -> c_int;
-        fn sqlite3_finalize(stmt: *mut c_void) -> c_int;
+    type OpenV2 =
+        unsafe extern "system" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
+    type Close = unsafe extern "system" fn(*mut c_void) -> c_int;
+    type BusyTimeout = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
+    type PrepareV2 = unsafe extern "system" fn(
+        *mut c_void,
+        *const c_char,
+        c_int,
+        *mut *mut c_void,
+        *mut *const c_char,
+    ) -> c_int;
+    type Step = unsafe extern "system" fn(*mut c_void) -> c_int;
+    type ColumnText = unsafe extern "system" fn(*mut c_void, c_int) -> *const u8;
+    type ColumnBytes = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
+    type Finalize = unsafe extern "system" fn(*mut c_void) -> c_int;
+
+    /// 解決済みの関数表。
+    struct Api {
+        open_v2: OpenV2,
+        close: Close,
+        busy_timeout: BusyTimeout,
+        prepare_v2: PrepareV2,
+        step: Step,
+        column_text: ColumnText,
+        column_bytes: ColumnBytes,
+        finalize: Finalize,
+    }
+
+    /// System32 の `winsqlite3.dll` だけを読み（アプリのディレクトリの同名 DLL は拾わない）、
+    /// 関数をすべて解決できたときだけ `Some`。DLL はプロセス終了まで解放しない。
+    fn api() -> Option<&'static Api> {
+        static API: OnceLock<Option<Api>> = OnceLock::new();
+        API.get_or_init(|| {
+            // SAFETY: 定数の DLL 名を System32 に限って読む。
+            let module =
+                unsafe { LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                    .ok()?;
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {{
+                    // SAFETY: `module` は読み込み済みで解放しない。名前は NUL 終端の定数。
+                    let f = unsafe { GetProcAddress(module, PCSTR(concat!($name, "\0").as_ptr())) }?;
+                    // SAFETY: SQLite の公開 API の C 宣言どおりのシグネチャへの変換（呼び出し規約は
+                    // x64 / ARM64 では C と同一）。同じサイズの関数ポインタ間の transmute。
+                    unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(f) }
+                }};
+            }
+            Some(Api {
+                open_v2: sym!("sqlite3_open_v2", OpenV2),
+                close: sym!("sqlite3_close", Close),
+                busy_timeout: sym!("sqlite3_busy_timeout", BusyTimeout),
+                prepare_v2: sym!("sqlite3_prepare_v2", PrepareV2),
+                step: sym!("sqlite3_step", Step),
+                column_text: sym!("sqlite3_column_text", ColumnText),
+                column_bytes: sym!("sqlite3_column_bytes", ColumnBytes),
+                finalize: sym!("sqlite3_finalize", Finalize),
+            })
+        })
+        .as_ref()
     }
 
     /// 開いた接続。破棄で閉じる（開くのに失敗しても確保されたハンドルは閉じる必要がある）。
-    pub(super) struct Db(*mut c_void);
+    pub(super) struct Db {
+        api: &'static Api,
+        raw: *mut c_void,
+    }
 
     impl Drop for Db {
         fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` は `sqlite3_open_v2` が返したハンドルで、ここで一度だけ閉じる。
-                unsafe { sqlite3_close(self.0) };
+            if !self.raw.is_null() {
+                // SAFETY: `self.raw` は `sqlite3_open_v2` が返したハンドルで、ここで一度だけ閉じる。
+                unsafe { (self.api.close)(self.raw) };
             }
         }
     }
 
     /// 準備済みの文。破棄で後始末する。
-    struct Stmt(*mut c_void);
+    struct Stmt {
+        api: &'static Api,
+        raw: *mut c_void,
+    }
 
     impl Drop for Stmt {
         fn drop(&mut self) {
-            // SAFETY: `self.0` は `sqlite3_prepare_v2` が返した文（NULL も許される）で、一度だけ解放する。
-            unsafe { sqlite3_finalize(self.0) };
+            // SAFETY: `self.raw` は `sqlite3_prepare_v2` が返した文（NULL も許される）で、一度だけ解放する。
+            unsafe { (self.api.finalize)(self.raw) };
         }
     }
 
     impl Db {
-        /// `flags` で開く。`busy_ms` は他接続の書き込み中に待つ上限。
+        /// `flags` で開く。`busy_ms` は他接続の書き込み中に待つ上限。DLL が読めなければ `None`。
         pub(super) fn open(path: &Path, flags: c_int, busy_ms: c_int) -> Option<Self> {
+            let api = api()?;
             let name = CString::new(path.to_str()?).ok()?;
             let mut raw = std::ptr::null_mut();
             // SAFETY: `name` は NUL 終端の UTF-8。`raw` は書き込み先として有効。
-            let rc = unsafe { sqlite3_open_v2(name.as_ptr(), &mut raw, flags, std::ptr::null()) };
-            let db = Db(raw);
+            let rc = unsafe { (api.open_v2)(name.as_ptr(), &mut raw, flags, std::ptr::null()) };
+            let db = Db { api, raw };
             if rc != SQLITE_OK || raw.is_null() {
                 return None;
             }
-            // SAFETY: `db.0` は開けた有効なハンドル。
-            unsafe { sqlite3_busy_timeout(db.0, busy_ms) };
+            // SAFETY: `db.raw` は開けた有効なハンドル。
+            unsafe { (api.busy_timeout)(db.raw, busy_ms) };
             Some(db)
         }
 
         fn prepare(&self, sql: &str) -> Option<Stmt> {
             let sql = CString::new(sql).ok()?;
             let mut raw = std::ptr::null_mut();
-            // SAFETY: `self.0` は有効な接続、`sql` は NUL 終端（`n_byte = -1`）。
+            // SAFETY: `self.raw` は有効な接続、`sql` は NUL 終端（`n_byte = -1`）。
             let rc = unsafe {
-                sqlite3_prepare_v2(self.0, sql.as_ptr(), -1, &mut raw, std::ptr::null_mut())
+                (self.api.prepare_v2)(self.raw, sql.as_ptr(), -1, &mut raw, std::ptr::null_mut())
             };
-            let stmt = Stmt(raw);
+            let stmt = Stmt { api: self.api, raw };
             (rc == SQLITE_OK && !raw.is_null()).then_some(stmt)
         }
 
@@ -271,19 +322,19 @@ mod winsqlite {
             let stmt = self.prepare(sql)?;
             let mut rows = Vec::new();
             loop {
-                // SAFETY: `stmt.0` は準備済みの有効な文。
-                match unsafe { sqlite3_step(stmt.0) } {
+                // SAFETY: `stmt.raw` は準備済みの有効な文。
+                match unsafe { (self.api.step)(stmt.raw) } {
                     SQLITE_ROW => {
                         let row = (0..cols as c_int)
                             .map(|i| {
                                 // SAFETY: 行が得られた直後。`column_text` の指す領域は次の step まで有効で、
                                 // 長さは直後の `column_bytes` が返す（text を先に呼ぶのが規約）。
                                 unsafe {
-                                    let p = sqlite3_column_text(stmt.0, i);
+                                    let p = (self.api.column_text)(stmt.raw, i);
                                     if p.is_null() {
                                         return String::new();
                                     }
-                                    let n = sqlite3_column_bytes(stmt.0, i).max(0) as usize;
+                                    let n = (self.api.column_bytes)(stmt.raw, i).max(0) as usize;
                                     String::from_utf8_lossy(std::slice::from_raw_parts(p, n))
                                         .into_owned()
                                 }
@@ -304,8 +355,8 @@ mod winsqlite {
                 return false;
             };
             loop {
-                // SAFETY: `stmt.0` は準備済みの有効な文。
-                match unsafe { sqlite3_step(stmt.0) } {
+                // SAFETY: `stmt.raw` は準備済みの有効な文。
+                match unsafe { (self.api.step)(stmt.raw) } {
                     SQLITE_ROW => {}
                     SQLITE_DONE => return true,
                     _ => return false,
@@ -316,7 +367,10 @@ mod winsqlite {
 }
 
 /// Google Drive for desktop の DB の `roots` から読む SQL（列は `title`, `last_seen_absolute_path`）。
-const GOOGLE_DRIVE_ROOTS_SQL: &str = "SELECT title, last_seen_absolute_path FROM roots";
+/// 置き場所（`media`）がストリーミングの仮想ドライブ（実測で `fs_type = 10`。ローカルディスクは 4）の
+/// 行は「ドライブ」側に出るので除く。`media` に対応行が無い root は残す。
+const GOOGLE_DRIVE_ROOTS_SQL: &str = "SELECT r.title, r.last_seen_absolute_path FROM roots r \
+     LEFT JOIN media m ON m.media_id = r.media_id WHERE COALESCE(m.fs_type, 0) <> 10";
 
 /// UI スレッドで呼ばれるので、DriveFS の書き込み中に待つのはこの程度まで。
 const GOOGLE_DRIVE_BUSY_MS: i32 = 200;
@@ -637,10 +691,16 @@ mod tests {
         .unwrap();
         for sql in [
             "PRAGMA journal_mode=WAL",
-            "CREATE TABLE roots (root_id INTEGER PRIMARY KEY, title TEXT NOT NULL, \
-             last_seen_absolute_path TEXT NOT NULL)",
-            "INSERT INTO roots (title, last_seen_absolute_path) VALUES \
-             ('マイドライブ', 'C:\\Users\\a\\マイドライブ'), ('t', '\\\\?\\D:\\t')",
+            // 実測（2026-10-06）の DriveFS のスキーマから使う列だけを抜いたもの。
+            "CREATE TABLE media (media_id TEXT PRIMARY KEY, last_mount_point TEXT NOT NULL, \
+             fs_type INTEGER NOT NULL)",
+            "CREATE TABLE roots (root_id INTEGER PRIMARY KEY, media_id TEXT NOT NULL, \
+             title TEXT NOT NULL, last_seen_absolute_path TEXT NOT NULL)",
+            "INSERT INTO media VALUES ('local', 'C:\\', 4), ('stream', 'G:\\', 10)",
+            "INSERT INTO roots (media_id, title, last_seen_absolute_path) VALUES \
+             ('local', 'マイドライブ', 'C:\\Users\\a\\マイドライブ'), \
+             ('stream', 'マイドライブ', 'G:\\マイドライブ'), \
+             ('unknown', 't', '\\\\?\\D:\\t')",
         ] {
             assert!(writer.exec(sql), "{sql}");
         }
@@ -648,14 +708,19 @@ mod tests {
             dir.path().join("root_preference_sqlite.db-wal").exists(),
             "WAL になっていない"
         );
+        let expected = vec![
+            row("マイドライブ", r"C:\Users\a\マイドライブ"),
+            row("t", r"\\?\D:\t"),
+        ];
         assert_eq!(
             read_google_drive_rows(&db),
-            vec![
-                row("マイドライブ", r"C:\Users\a\マイドライブ"),
-                row("t", r"\\?\D:\t")
-            ]
+            expected,
+            "書き手が開いている間"
         );
+        // DriveFS の終了後（`-wal` / `-shm` が片付いた状態）でも読める。
         drop(writer);
+        assert!(!dir.path().join("root_preference_sqlite.db-wal").exists());
+        assert_eq!(read_google_drive_rows(&db), expected, "書き手が閉じた後");
     }
 
     #[test]
