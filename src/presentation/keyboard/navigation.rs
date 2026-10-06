@@ -479,7 +479,8 @@ impl KeyboardHandler {
     }
 
     /// UNCパスへの接続を保証する。
-    /// 未接続の場合、まず認証情報なしで自動接続を試みる。
+    /// 未接続の場合、保存済み（DPAPI）の資格情報があればそれで、無ければ資格情報なしで自動接続を
+    /// 試みる（[`SmbConnectionService::auto_connect`], #2478）。
     /// 接続済みまたは接続成功時は [`SmbStep::Connected`]、到達不可などで接続できないときは
     /// [`SmbStep::Failed`]（エラーは提示済み）。
     ///
@@ -520,19 +521,11 @@ impl KeyboardHandler {
             None => {}
         }
 
-        // 認証情報なしで自動接続を試みる
-        log::info!(
-            "SMB auto-connect attempt (no credentials): \\\\{}\\{}",
-            server,
-            share
-        );
-        match SmbConnectionManager::connect(server, share, None) {
+        // 保存済み資格情報があればそれで、無ければ（または弾かれたら）資格情報なしで自動接続を試みる
+        // （#2478。試す順と、資格情報なしへ進む失敗は `auto_connect` が決める）。
+        match SmbConnectionService::auto_connect(server, share) {
             Ok(()) => {
                 log::info!("SMB auto-connect succeeded: \\\\{}\\{}", server, share);
-                // `add` ではなく記録だけ。既存の username と保存済み資格情報に触らない（#2480）。
-                if let Err(e) = SmbConnectionService::remember_auto_connected(server, share) {
-                    log::error!("Failed to persist SMB connection: {}", e);
-                }
                 return SmbStep::Connected;
             }
             Err(e)

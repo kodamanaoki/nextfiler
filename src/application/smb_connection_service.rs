@@ -34,6 +34,17 @@ pub fn is_smb_auth_failure(e: &AppError) -> bool {
     )
 }
 
+/// 同じサーバーへ別の資格情報の接続が既にある（`ERROR_SESSION_CREDENTIAL_CONFLICT`, 1219）か。
+fn is_session_credential_conflict(e: &AppError) -> bool {
+    matches!(
+        e,
+        AppError::SmbConnectionError {
+            win32_code: Some(1219),
+            ..
+        }
+    )
+}
+
 /// `server` / `share` から SMB の接続プロファイル（キー導出用）を組み立てる。
 fn smb_endpoint_profile(server: &str, share: &str) -> ConnectionProfile {
     ConnectionProfile {
@@ -174,6 +185,21 @@ impl SmbConnectionService {
         Self::remember_auto_connected_impl(&RealSmbStore::default(), server, share)
     }
 
+    /// UNC を開いたときの自動接続（アドレスバー / 移動先ダイアログの `ensure_smb_connected`, #2478）。
+    ///
+    /// 保存済み（DPAPI）の資格情報があれば先にそれで接続する。認証系の失敗と
+    /// `ERROR_SESSION_CREDENTIAL_CONFLICT (1219)` では資格情報なしの接続へ進む——資格情報なしの
+    /// `WNetAddConnection2W` はログオン中の資格情報・OS に残った同じサーバーへの接続で通ることがあり、
+    /// 保存済みを先に試したことで従来通っていた共有が開けなくなってはならない。それ以外の失敗
+    /// （共有名の誤り・到達不能など）は資格情報を替えても直らないので、2 回目を試さずに返す
+    /// （UI スレッドの待ちを倍にしない）。
+    ///
+    /// 資格情報なしで成功したら [`remember_auto_connected`](Self::remember_auto_connected) で記録する。
+    /// 保存済みで成功したときは既存のプロファイルに触らない。
+    pub fn auto_connect(server: &str, share: &str) -> Result<(), AppError> {
+        Self::auto_connect_impl(&RealSmbStore::default(), &RealSmbDriver, server, share)
+    }
+
     /// 接続先に保存済みの資格情報があるか（再入力ダイアログの「保存する」の初期値）。
     pub fn has_saved_credential(server: &str, share: &str) -> bool {
         Self::has_saved_credential_impl(&RealSmbStore::default(), server, share)
@@ -299,27 +325,81 @@ impl SmbConnectionService {
         server: &str,
         share: &str,
     ) -> Result<(), AppError> {
-        let profiles = store.load_all();
-        let profile = profiles.iter().find(|p| matches_endpoint(p, server, share));
-
-        let credential = match profile {
-            Some(p) if p.username.is_some() => {
-                // 保存済み資格情報を優先。無ければ username + 空パスワードで接続を試みる
-                // （旧実装踏襲: パスワード未保存でも username 付きで接続する）。
-                Some(
-                    store
-                        .load_credential(p)
-                        .unwrap_or_else(|| Credential::UsernamePassword {
-                            username: p.username.clone().unwrap_or_default(),
-                            domain: p.domain.clone(),
-                            password: String::new(),
-                        }),
-                )
-            }
-            _ => None,
-        };
+        // 保存済み資格情報を優先。無ければ username + 空パスワードで接続を試みる
+        // （旧実装踏襲: パスワード未保存でも username 付きで接続する）。後者は［再接続］だけの代替で、
+        // 自動接続（`auto_connect_impl`）は使わない——あちらはログオン中の資格情報での接続を優先する。
+        let credential = Self::saved_credential_impl(store, server, share).or_else(|| {
+            store
+                .load_all()
+                .into_iter()
+                .find(|p| matches_endpoint_ignore_case(p, server, share))
+                .and_then(|p| {
+                    p.username.map(|username| Credential::UsernamePassword {
+                        username,
+                        domain: p.domain,
+                        password: String::new(),
+                    })
+                })
+        });
 
         driver.connect(server, share, credential.as_ref())
+    }
+
+    /// 接続先の保存済み（DPAPI）資格情報。［再接続］と UNC の自動接続が共有する唯一の解決口（#2478）。
+    ///
+    /// プロファイルはサーバー名・共有名を大小文字を区別せずに引く（アドレスバーの入力は保存時と
+    /// 大小文字が揃うとは限らない）。プロファイルが無くても接続先だけで引く——.dat のキーは接続先だけで
+    /// 決まる（username を含まない）。
+    pub(crate) fn saved_credential_impl(
+        store: &dyn SmbStore,
+        server: &str,
+        share: &str,
+    ) -> Option<Credential> {
+        let profile = store
+            .load_all()
+            .into_iter()
+            .find(|p| matches_endpoint_ignore_case(p, server, share))
+            .unwrap_or_else(|| smb_endpoint_profile(server, share));
+        store.load_credential(&profile)
+    }
+
+    pub(crate) fn auto_connect_impl(
+        store: &dyn SmbStore,
+        driver: &dyn SmbDriver,
+        server: &str,
+        share: &str,
+    ) -> Result<(), AppError> {
+        if let Some(credential) = Self::saved_credential_impl(store, server, share) {
+            log::info!(
+                "SMB auto-connect attempt (saved credentials): \\\\{}\\{}",
+                server,
+                share
+            );
+            match driver.connect(server, share, Some(&credential)) {
+                Ok(()) => return Ok(()),
+                Err(e) if is_smb_auth_failure(&e) || is_session_credential_conflict(&e) => {
+                    log::info!(
+                        "SMB auto-connect with saved credentials failed, retrying without: \\\\{}\\{}: {}",
+                        server,
+                        share,
+                        e
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        log::info!(
+            "SMB auto-connect attempt (no credentials): \\\\{}\\{}",
+            server,
+            share
+        );
+        driver.connect(server, share, None)?;
+        // `add` ではなく記録だけ。既存の username と保存済み資格情報に触らない（#2480）。
+        if let Err(e) = Self::remember_auto_connected_impl(store, server, share) {
+            log::error!("Failed to persist SMB connection: {}", e);
+        }
+        Ok(())
     }
 }
 
@@ -377,6 +457,10 @@ mod tests {
         disconnect_result: Option<String>,
         connect_calls: RefCell<Vec<(String, String)>>,
         last_credential: RefCell<Option<(String, String)>>,
+        /// 呼ばれるたびに先頭から返す結果。空なら `connect_result` に従う。
+        script: RefCell<std::collections::VecDeque<Result<(), AppError>>>,
+        /// 各呼び出しで渡された資格情報の (username, password)。資格情報なしは `None`。
+        credentials: RefCell<Vec<Option<(String, String)>>>,
     }
 
     impl MockSmbDriver {
@@ -386,6 +470,8 @@ mod tests {
                 disconnect_result: None,
                 connect_calls: RefCell::new(vec![]),
                 last_credential: RefCell::new(None),
+                script: RefCell::default(),
+                credentials: RefCell::default(),
             }
         }
 
@@ -395,7 +481,15 @@ mod tests {
                 disconnect_result: None,
                 connect_calls: RefCell::new(vec![]),
                 last_credential: RefCell::new(None),
+                script: RefCell::default(),
+                credentials: RefCell::default(),
             }
+        }
+
+        fn scripted(results: Vec<Result<(), AppError>>) -> Self {
+            let driver = Self::succeeds();
+            *driver.script.borrow_mut() = results.into();
+            driver
         }
 
         fn disconnect_fails(msg: &str) -> Self {
@@ -404,6 +498,8 @@ mod tests {
                 disconnect_result: Some(msg.to_string()),
                 connect_calls: RefCell::new(vec![]),
                 last_credential: RefCell::new(None),
+                script: RefCell::default(),
+                credentials: RefCell::default(),
             }
         }
     }
@@ -424,6 +520,12 @@ mod tests {
                 } => Some((username.clone(), password.clone())),
                 _ => None,
             });
+            self.credentials
+                .borrow_mut()
+                .push(self.last_credential.borrow().clone());
+            if let Some(result) = self.script.borrow_mut().pop_front() {
+                return result;
+            }
             match &self.connect_result {
                 Some(e) => Err(AppError::SmbConnectionError {
                     message: e.to_string().into(),
@@ -746,5 +848,168 @@ mod tests {
         assert!(result.is_err(), "接続失敗時はエラーを返すべき");
         // 設定は変化しない
         assert_eq!(store.load_all().len(), 1);
+    }
+
+    fn win32(code: u32) -> AppError {
+        AppError::SmbConnectionError {
+            message: "m".into(),
+            win32_code: Some(code),
+        }
+    }
+
+    fn pair(username: &str, password: &str) -> Option<(String, String)> {
+        Some((username.to_string(), password.to_string()))
+    }
+
+    /// auto_connect(): 保存済み資格情報があれば、最初の接続でそれを渡す（#2478）
+    #[test]
+    fn auto_connect_uses_saved_credential_first() {
+        let store = MockSmbStore::default();
+        SmbConnectionService::add_impl(
+            &store,
+            &make_connect_result_with_creds("srv", "docs", "alice", "secret"),
+        )
+        .unwrap();
+        let driver = MockSmbDriver::succeeds();
+
+        SmbConnectionService::auto_connect_impl(&store, &driver, "srv", "docs").unwrap();
+
+        assert_eq!(*driver.credentials.borrow(), vec![pair("alice", "secret")]);
+    }
+
+    /// auto_connect(): 保存済みが認証で弾かれたら、資格情報なしで試し直す
+    /// （ログオン中の資格情報で通る共有を、古い保存済みのせいで開けなくしない）
+    #[test]
+    fn auto_connect_falls_back_to_no_credential_on_auth_failure() {
+        for failure in [AppError::SmbAuthError { server: "s".into() }, win32(5)] {
+            let store = MockSmbStore::default();
+            SmbConnectionService::add_impl(
+                &store,
+                &make_connect_result_with_creds("srv", "docs", "alice", "stale"),
+            )
+            .unwrap();
+            let driver = MockSmbDriver::scripted(vec![Err(failure), Ok(())]);
+
+            SmbConnectionService::auto_connect_impl(&store, &driver, "srv", "docs").unwrap();
+
+            assert_eq!(
+                *driver.credentials.borrow(),
+                vec![pair("alice", "stale"), None]
+            );
+            // 何も宣言していない自動接続は、保存済みの username と資格情報に触らない（#2480）
+            assert_eq!(store.load_all()[0].username.as_deref(), Some("alice"));
+            assert_eq!(
+                saved_password(&store, "srv", "docs").as_deref(),
+                Some("stale")
+            );
+        }
+    }
+
+    /// auto_connect(): 同じサーバーへ別の資格情報の接続が既にある（1219）なら資格情報なしへ進む
+    #[test]
+    fn auto_connect_falls_back_on_1219() {
+        let store = MockSmbStore::default();
+        SmbConnectionService::add_impl(
+            &store,
+            &make_connect_result_with_creds("srv", "docs", "alice", "secret"),
+        )
+        .unwrap();
+        let driver = MockSmbDriver::scripted(vec![Err(win32(1219)), Ok(())]);
+
+        SmbConnectionService::auto_connect_impl(&store, &driver, "srv", "docs").unwrap();
+
+        assert_eq!(
+            *driver.credentials.borrow(),
+            vec![pair("alice", "secret"), None]
+        );
+    }
+
+    /// auto_connect(): 資格情報で直らない失敗は 2 回目を試さずに返す（UI スレッドの待ちを倍にしない）
+    #[test]
+    fn auto_connect_returns_other_errors_without_retry() {
+        for code in [53, 67, 1231] {
+            let store = MockSmbStore::default();
+            SmbConnectionService::add_impl(
+                &store,
+                &make_connect_result_with_creds("srv", "docs", "alice", "secret"),
+            )
+            .unwrap();
+            let driver = MockSmbDriver::scripted(vec![Err(win32(code)), Ok(())]);
+
+            let result = SmbConnectionService::auto_connect_impl(&store, &driver, "srv", "docs");
+
+            assert!(
+                matches!(result, Err(AppError::SmbConnectionError { win32_code: Some(c), .. }) if c == code),
+                "{code}: {result:?}"
+            );
+            assert_eq!(driver.credentials.borrow().len(), 1, "{code}");
+        }
+    }
+
+    /// auto_connect(): 保存済みが無ければ従来どおり資格情報なしで 1 回だけ試し、成功を記録する
+    #[test]
+    fn auto_connect_without_saved_uses_no_credential_and_remembers() {
+        let store = MockSmbStore::default();
+        let driver = MockSmbDriver::succeeds();
+
+        SmbConnectionService::auto_connect_impl(&store, &driver, "srv", "docs").unwrap();
+
+        assert_eq!(*driver.credentials.borrow(), vec![None]);
+        let profiles = store.load_all();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].host, "srv");
+    }
+
+    /// auto_connect(): username だけ保存されてパスワードが無いときは、［再接続］の
+    /// 「username + 空パスワード」を使わず資格情報なしで試す
+    #[test]
+    fn auto_connect_ignores_username_without_saved_password() {
+        let store = MockSmbStore::default();
+        let mut result = make_connect_result_with_creds("srv", "docs", "alice", "unsaved");
+        result.save_credentials = false;
+        SmbConnectionService::add_impl(&store, &result).unwrap();
+        let driver = MockSmbDriver::succeeds();
+
+        SmbConnectionService::auto_connect_impl(&store, &driver, "srv", "docs").unwrap();
+
+        assert_eq!(*driver.credentials.borrow(), vec![None]);
+    }
+
+    /// auto_connect(): アドレスバーの入力の大小文字が保存時と違っても保存済みを引く
+    #[test]
+    fn auto_connect_matches_endpoint_ignoring_case() {
+        let store = MockSmbStore::default();
+        SmbConnectionService::add_impl(
+            &store,
+            &make_connect_result_with_creds("srv", "docs", "alice", "secret"),
+        )
+        .unwrap();
+        let driver = MockSmbDriver::succeeds();
+
+        SmbConnectionService::auto_connect_impl(&store, &driver, "SRV", "DOCS").unwrap();
+
+        assert_eq!(*driver.credentials.borrow(), vec![pair("alice", "secret")]);
+        assert_eq!(store.load_all().len(), 1, "行を増やさない");
+    }
+
+    /// auto_connect(): 保存済みで成功したらプロファイルと資格情報はそのまま
+    #[test]
+    fn auto_connect_saved_success_keeps_profile_and_credential() {
+        let store = MockSmbStore::default();
+        SmbConnectionService::add_impl(
+            &store,
+            &make_connect_result_with_creds("srv", "docs", "alice", "secret"),
+        )
+        .unwrap();
+        let before = store.load_all();
+        let driver = MockSmbDriver::succeeds();
+
+        SmbConnectionService::auto_connect_impl(&store, &driver, "srv", "docs").unwrap();
+
+        assert_eq!(store.load_all(), before);
+        assert_eq!(
+            saved_password(&store, "srv", "docs").as_deref(),
+            Some("secret")
+        );
     }
 }
