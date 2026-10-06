@@ -13,6 +13,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
@@ -23,28 +24,43 @@ use super::WindowState;
 pub struct SavedMarks {
     pub location: VirtualPath,
     pub paths: HashSet<PathBuf>,
+    /// 控えるたびに振る通し番号。[`CaptureUndo::revert`] が「スロットがまだ自分の入れた世代か」を
+    /// 見分けるためだけに使う（中身が同じ別の控えと区別するので、パス集合では代わりにならない）。
+    generation: u64,
 }
+
+/// [`SavedMarks::generation`] の採番元。ウィンドウをまたいで一意なら足りる。
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// [`MarkMemoryController::capture`] が上書きした前の世代（#2448）。
 ///
-/// 控えた後で操作が始まらなかったとき（右ドラッグを始められなかった等）に
-/// [`revert`](Self::revert) へ渡し、何も起きなかった操作が前の世代を潰さないようにする。
+/// 控えた後で操作が始まらなかった・何も転送せずに終わったとき（右ドラッグを始められなかった、
+/// ドラッグを Esc で取り消した等, #2463）に [`revert`](Self::revert) へ渡し、何も起きなかった
+/// 操作が前の世代を潰さないようにする。
 ///
-/// **控えた直後、別の `capture` を挟まずに取り消すこと。** `revert` はスロットを丸ごと控える前へ
-/// 戻すので、間に別の控えがあるとそちらの世代も一緒に消える（いまの利用箇所は同じ関数内で
-/// モーダルを挟まずに取り消している）。ドラッグ終端まで持ち越す使い方（#2463）を足すなら、
-/// スロットが自分の上書きした世代のままのときだけ戻す形にする。
+/// **ドラッグの終端まで持ち越してよい。** 手動の内部 D&D はメッセージループをまたいで持つので、
+/// 間に別の控え（ドラッグ中のキー操作など）が入りうる。`revert` はスロットが自分の入れた世代の
+/// ままのときだけ戻し、後から入った世代は潰さない。
 #[must_use = "操作が始まらなかったときに revert で控えを取り消す"]
 pub struct CaptureUndo {
-    /// 上書きした場合だけ `Some(上書き前のスロット)`。マーク 0 件などで上書きしなかったら
-    /// `None`——取り消しても何もしない（その間に控えられた別の世代を潰さない）。
-    replaced: Option<Option<SavedMarks>>,
+    /// 上書きした場合だけ `Some((上書き前のスロット, 入れた世代))`。マーク 0 件などで上書き
+    /// しなかったら `None`——取り消しても何もしない（その間に控えられた別の世代を潰さない）。
+    replaced: Option<(Option<SavedMarks>, u64)>,
 }
 
 impl CaptureUndo {
-    /// 控えを取り消し、スロットを [`MarkMemoryController::capture`] の前へ戻す。
+    /// 控えを取り消し、スロットを [`MarkMemoryController::capture`] の前へ戻す。スロットが
+    /// 既に別の控えで上書きされていたら何もしない（そちらが新しい「直前のマーク」）。
     pub fn revert(self, state: &mut WindowState) {
-        if let Some(previous) = self.replaced {
+        let Some((previous, installed)) = self.replaced else {
+            return;
+        };
+        if state
+            .ui
+            .mark_memory
+            .as_ref()
+            .is_some_and(|s| s.generation == installed)
+        {
             state.ui.mark_memory = previous;
         }
     }
@@ -71,8 +87,14 @@ impl MarkMemoryController {
             return unchanged;
         }
         let location = tab.navigator.get_current_path().clone();
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let previous = state.ui.mark_memory.replace(SavedMarks {
+            location,
+            paths,
+            generation,
+        });
         CaptureUndo {
-            replaced: Some(state.ui.mark_memory.replace(SavedMarks { location, paths })),
+            replaced: Some((previous, generation)),
         }
     }
 
@@ -344,6 +366,30 @@ mod tests {
             checked_paths(&state),
             [mk_item("a.txt").path].into_iter().collect::<HashSet<_>>(),
             "上書きしなかった控えの取り消しで前の世代が消えないこと"
+        );
+    }
+
+    /// ドラッグの終端まで持ち越した控え（#2463）を取り消しても、その間に入った別の控えは
+    /// 潰さない。**落ちる条件**: `revert` が世代を見ずにスロットを戻す（ドラッグ中の操作が
+    /// 控えた「直前のマーク」が、取り消したドラッグの巻き添えで消える）。
+    #[test]
+    fn revert_leaves_a_later_capture_alone() {
+        let mut state = create_test_state();
+        seed_items(&mut state, &["a.txt", "b.txt", "c.txt"]);
+        mark_by_name(&state, &["a.txt"]);
+        let carried = MarkMemoryController::capture(&mut state);
+
+        mark_by_name(&state, &["b.txt"]);
+        let _ = MarkMemoryController::capture(&mut state);
+        carried.revert(&mut state);
+
+        mark_by_name(&state, &["c.txt"]);
+        MarkMemoryController::restore(&mut state);
+
+        assert_eq!(
+            checked_paths(&state),
+            [mk_item("b.txt").path].into_iter().collect::<HashSet<_>>(),
+            "後から入った控え（b.txt）が残ること"
         );
     }
 }

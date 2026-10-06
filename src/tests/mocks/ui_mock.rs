@@ -44,6 +44,9 @@ pub struct MockListView {
     /// `take_pending_middle_click` が取り出すとクリアされる。テストはここへ仕込んでから
     /// `ILVN_MIDDLE_CLICK` を送る。
     pub pending_middle_click: Arc<Mutex<Option<usize>>>,
+    /// 内部 D&D のドロップ確定情報（#587）。`take_pending_drop` が取り出すとクリアされる。
+    /// テストはここへ仕込んでから `ILVN_DROP` を送る（#2463）。
+    pub pending_drop: Mutex<Option<crate::presentation::components::specs::PendingDrop>>,
     /// `take_pending_rename` が返す確定内容 `(表示 index, 新しい名前)`（#899）。テストはここへ
     /// 仕込んでから `ILVN_RENAME_COMMIT` を送る。
     pub pending_rename: Arc<Mutex<Option<(usize, String)>>>,
@@ -142,6 +145,7 @@ impl MockListView {
             inline_rename_at: Arc::new(Mutex::new(None)),
             inline_rename_initial: Arc::new(Mutex::new(None)),
             pending_middle_click: Arc::new(Mutex::new(None)),
+            pending_drop: Mutex::new(None),
             pending_rename: Arc::new(Mutex::new(None)),
             pending_advance: Arc::new(Mutex::new(None)),
             viewport: Arc::new(Mutex::new(None)),
@@ -366,6 +370,9 @@ impl ListViewOperation for MockListView {
     }
     fn take_pending_middle_click(&self) -> Option<usize> {
         self.pending_middle_click.lock().unwrap().take()
+    }
+    fn take_pending_drop(&self) -> Option<crate::presentation::components::specs::PendingDrop> {
+        self.pending_drop.lock().unwrap().take()
     }
     fn take_pending_rename(&self) -> Option<(usize, String)> {
         self.pending_rename.lock().unwrap().take()

@@ -834,25 +834,31 @@ fn ok_effects(allow_move: bool) -> DROPEFFECT {
 /// 時点でドロップ先のスレッドが待ち合わせる。空判定（早期 return）は上位項目の件数で行うので、
 /// ここも収集の完了を待たない。ドロップまで至らなかった場合は復帰時に収集を打ち切る。
 ///
-/// 戻り値は「**同期フォールバック**で呼び出し側が即時に削除すべき top-level」。空なら削除しない。
+/// 戻り値は [`VirtualDragOutcome`]。`delete_targets` は「**同期フォールバック**で呼び出し側が即時に
+/// 削除すべき top-level」で、空なら削除しない。`transferred` はドラッグが何かを運んだか（判定は
+/// [`virtual_drag_transferred`]。呼び出し側がマークの控えを残すか取り消すかに使う, #2463）。
 /// 非同期転送が採用された（`StartOperation` が呼ばれた）場合は元削除を `EndOperation` に委ねるため
 /// 常に空。ドロップ先が非同期を採らず同期ドロップになった場合のみ、`DoDragDrop` 復帰時点で転送は
 /// 完了済みなので、書き込み可能ソース・MOVE のときに対象を返す。内部ドロップは
-/// `ExternalDropTarget` が `COPY` を返し performed を設定しない（`handle_internal_drop` が move 時に
-/// 元削除済み）ため空。
+/// `ExternalDropTarget` が受理したら `COPY`（タグ付与は `LINK`）、しなければ `NONE` を返し、
+/// どちらでも performed を設定しない（`handle_internal_drop` が move 時に元削除済み）ため空。
 ///
 /// **bool ではなく対象そのものを返す**のは、配下のリンクを省略した top-level を削除対象から外す
 /// 必要があるため（#1535）。bool だと呼び出し側が「全 top-level」を復元してしまい、非同期経路だけ
 /// 直しても同期フォールバックに同じ穴が残る。判定は [`deletable_move_sources`] に集約している。
+/// エントリが空なら `DoDragDrop` へ入らず `transferred` は偽。
 pub fn run_virtual_file_drag(
     main_hwnd: HWND,
     fs: Arc<dyn FileSystem>,
     entries: Arc<EntrySet>,
     move_sources: Vec<(PathBuf, String)>,
     right: bool,
-) -> Vec<(PathBuf, String)> {
+) -> VirtualDragOutcome {
     if entries.is_empty() {
-        return Vec::new();
+        return VirtualDragOutcome {
+            delete_targets: Vec::new(),
+            transferred: false,
+        };
     }
     let allow_move = fs.as_writable().is_some();
     // 効果は `dwOKEffects` で伝わるため `CFSTR_PREFERREDDROPEFFECT` は供給しない（None）。
@@ -868,9 +874,18 @@ pub fn run_virtual_file_drag(
     let mut effect = DROPEFFECT_NONE;
     let _ = unsafe { DoDragDrop(&data, &source, ok_effects(allow_move), &mut effect) };
 
+    let started_async = async_started.load(Ordering::SeqCst);
+    let performed = performed_notified
+        .load(Ordering::SeqCst)
+        .then(|| performed.load(Ordering::SeqCst));
+    let transferred = virtual_drag_transferred(started_async, effect.0, performed);
+
     // 非同期転送が採用されたら元削除は EndOperation が遅延実行する（転送中の読み取りと衝突させない）。
-    if async_started.load(Ordering::SeqCst) {
-        return Vec::new();
+    if started_async {
+        return VirtualDragOutcome {
+            delete_targets: Vec::new(),
+            transferred,
+        };
     }
 
     // 非同期転送に入っていないなら、この時点で記述子はもう要求されない（同期ドロップなら
@@ -880,11 +895,26 @@ pub fn run_virtual_file_drag(
 
     // 同期フォールバック: DoDragDrop 復帰時点で転送は完了済み。performed（権威ある通知）を最優先し、
     // 通知が無いときだけ DoDragDrop の返却効果にフォールバックして move 判定する。
-    let performed = performed_notified
-        .load(Ordering::SeqCst)
-        .then(|| performed.load(Ordering::SeqCst));
     let effective = effective_effect(performed, effect.0);
-    sync_fallback_delete_targets(allow_move, effective, &pending, &sources)
+    VirtualDragOutcome {
+        delete_targets: sync_fallback_delete_targets(allow_move, effective, &pending, &sources),
+        transferred,
+    }
+}
+
+/// [`run_virtual_file_drag`] の結果。
+pub struct VirtualDragOutcome {
+    /// 同期フォールバックで呼び出し側が即時に削除すべき top-level（空なら削除しない）。
+    pub delete_targets: Vec<(PathBuf, String)>,
+    /// ドラッグが何かを運んだか（[`virtual_drag_transferred`]）。
+    pub transferred: bool,
+}
+
+/// 仮想ドラッグが何かを運んだか（#2463）。非同期転送が採用された（`StartOperation` が呼ばれた）なら
+/// 運んでいる。同期経路は [`drag_transferred`](super::drag_source::drag_transferred) と同じ規則。
+fn virtual_drag_transferred(async_started: bool, returned: u32, performed: Option<u32>) -> bool {
+    async_started
+        || super::drag_source::drag_transferred(DROPEFFECT(returned), performed.map(DROPEFFECT))
 }
 
 /// 非ローカルソース（クラウド／アーカイブ）の選択エントリを、クリップボードへ載せられる
@@ -1260,8 +1290,18 @@ mod tests {
                 vec![(PathBuf::from("gdrive://a"), "a.txt".to_string())],
                 false
             )
+            .delete_targets
             .is_empty()
         );
+    }
+
+    /// 非同期転送の採用は転送あり（#2463）。**落ちる条件**: `async_started` を見ない（非同期で運んだ
+    /// のに返却 NONE のまま控えを取り消す）、同期の受理を数えない。
+    #[test]
+    fn async_operation_counts_as_a_transfer() {
+        assert!(virtual_drag_transferred(true, 0, None));
+        assert!(!virtual_drag_transferred(false, 0, None));
+        assert!(virtual_drag_transferred(false, DROPEFFECT_COPY.0, None));
     }
 
     // ===================== 実効果の判定 =====================

@@ -4123,10 +4123,10 @@ fn record_only_drag(path: &std::path::Path, pinned_row: bool) -> bool {
     pinned_row && undraggable_source(path)
 }
 
-fn notify_parent(hwnd: HWND, ctrl_id: i32, code: u32) {
+fn notify_parent(hwnd: HWND, ctrl_id: i32, code: u32) -> LRESULT {
     let parent = match unsafe { GetParent(hwnd) } {
         Ok(p) => p,
-        Err(_) => return,
+        Err(_) => return LRESULT(0),
     };
     let mut nmhdr = NMHDR {
         hwndFrom: hwnd,
@@ -4139,7 +4139,7 @@ fn notify_parent(hwnd: HWND, ctrl_id: i32, code: u32) {
             WM_NOTIFY,
             Some(WPARAM(ctrl_id as usize)),
             Some(LPARAM(&mut nmhdr as *mut _ as isize)),
-        );
+        )
     }
 }
 
