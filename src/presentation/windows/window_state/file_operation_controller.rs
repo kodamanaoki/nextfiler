@@ -302,15 +302,16 @@ impl FileOperationController {
         // 取り出しはどの結末でも行い、エントリを残さない。投入は進捗ダイアログを閉じた後
         // （この関数の末尾）——ここで投入すると、閉じる処理が新しいジョブのダイアログを掴む。
         //
-        // 1 項目の階層入力（#1365）は一括作成のジョブで作り、宛先は結果が運ぶ**末端**の実パス。
-        // `transfer_undo` の方は Undo の根（最上位の新しい段）で、末端とは別物——`a\b` の `a` が
-        // 既にあれば根は `a\b` だが、`a\b` 自体が既にあれば根は無い。
-        let created_dir = match &create_dirs {
-            Some(outcome) => outcome.leaf.clone(),
+        // 宛先は**各段の実パスの列**（親に近い順、末尾が作ったフォルダー）。1 項目の階層入力
+        // （#1365）は一括作成のジョブで作り、列は結果が運ぶ。`transfer_undo` の方は Undo の根
+        // （最上位の新しい段）で別物——`a\b` の `a` が既にあれば根は `a\b` だが、`a\b` 自体が
+        // 既にあれば根は無い。単一作成は段が 1 つなので、実績の 1 件がそのまま列になる。
+        let created_dir: Option<Vec<std::path::PathBuf>> = match &create_dirs {
+            Some(outcome) => outcome.chain.clone(),
             None => transfer_undo
                 .as_ref()
                 .and_then(|i| i.items.first())
-                .map(|(_, created)| created.clone()),
+                .map(|(_, created)| vec![created.clone()]),
         };
         let move_into_new_dir = state
             .ui
@@ -2031,20 +2032,50 @@ mod tests {
         assert_eq!(create_dir_routing("a|b", true), (0, Vec::new()));
     }
 
-    /// 1 項目の階層入力（#1365）の「開く」「移動」の宛先は、中間を名前で辿り末端を実パスで結ぶ。
+    /// 1 項目の階層入力（#1365）の「開く」「移動」の宛先は、1 段ずつその段の実パスで結ぶ。
     /// `join` へ `a\b` を丸ごと渡す実装だと、接続型 FS では `\` 入りの 1 つの名前の子になる。
     #[test]
-    fn the_created_location_walks_intermediate_segments_by_name() {
+    fn the_created_location_is_built_one_segment_at_a_time() {
         use crate::domain::virtual_path::VirtualPath;
 
         let parent = VirtualPath::from_string("sftp://user@host:22/home/u");
-        let got =
-            operations::created_dir_location(&parent, std::path::Path::new("/home/u/a/b"), "a\\b");
+        let got = operations::created_dir_location(
+            &parent,
+            &[PathBuf::from("/home/u/a"), PathBuf::from("/home/u/a/b")],
+            "a\\b",
+        );
         let expected = parent
             .join("a")
             .and_then(|a| a.join("b"))
             .expect("sftp は名前で子を組める");
         assert_eq!(got.to_canonical_url(), expected.to_canonical_url());
+    }
+
+    /// id ベースのクラウドでは、中間の段も**実 id** で鎖に積む（#1365）。名前を id 欄へ積むと
+    /// `..` やパンくずで戻った先が存在しない id を列挙する（各 provider の補完は 1 段のときだけ）。
+    #[test]
+    fn the_created_location_keeps_the_real_id_of_intermediate_segments() {
+        use crate::domain::virtual_path::VirtualPath;
+
+        let parent = VirtualPath::GoogleDrive {
+            segments: vec![("root".into(), "Google Drive".into())],
+        };
+        let got = operations::created_dir_location(
+            &parent,
+            &[PathBuf::from("id-a"), PathBuf::from("id-b")],
+            "a\\b",
+        );
+        let VirtualPath::GoogleDrive { segments } = got else {
+            panic!("Google Drive の場所であること: {got:?}");
+        };
+        assert_eq!(
+            segments,
+            vec![
+                ("root".to_string(), "Google Drive".to_string()),
+                ("id-a".to_string(), "a".to_string()),
+                ("id-b".to_string(), "b".to_string()),
+            ]
+        );
     }
 
     /// 解釈できない入力（`..`・絶対パス）は何も投入しない（#1365）。移動を選んだ形で見るのは、

@@ -806,10 +806,14 @@ pub struct CreateDirsOutcome {
     pub skipped: usize,
     /// 失敗した項目。`(項目の表示（セグメントを `\` で連結）, エラー文言)`。
     pub failed: Vec<(String, String)>,
-    /// 項目が 1 つだけで、それを末端まで解決できたときの**末端の実パス**（作った・既にあったを
-    /// 問わない）。1 項目の階層入力（`a\b\c`）に続く「開く」「選択項目を移動」が宛先に使う
-    /// ——Undo の根（`transfer_undo`）は最上位の新しい段なので、宛先には使えない。
-    pub leaf: Option<PathBuf>,
+    /// 項目が 1 つだけで、それを末端まで解決できたときの**各段の実パス**（親に近い順。作った・
+    /// 既にあったを問わない）。1 項目の階層入力（`a\b\c`）に続く「開く」「選択項目を移動」が
+    /// 宛先に使う——Undo の根（`transfer_undo`）は最上位の新しい段なので、宛先には使えない。
+    ///
+    /// 末端だけでなく中間の段も持つのは、id ベースのクラウド（Google Drive / Box）の場所が
+    /// **祖先ごとに実 id を持つ鎖**だから。中間を名前で組むと、`..` やパンくずで戻った先が
+    /// 存在しない id を列挙する。
+    pub chain: Option<Vec<PathBuf>>,
 }
 
 /// 1 項目（親からの階層セグメント列）を作った結果。
@@ -820,8 +824,8 @@ struct CreateDirsEntryResult {
     root: Option<PathBuf>,
     /// 失敗の原因。途中まで作れていても `created` / `root` は有効。
     error: Option<AppError>,
-    /// 末端まで解決できたときの末端のパス。
-    leaf: Option<PathBuf>,
+    /// 解決できた段の実パス（親に近い順）。失敗した項目では途中までしか無い。
+    chain: Vec<PathBuf>,
 }
 
 /// 複数の階層パスをまとめて作るジョブ（#1365）。`entries` の各項目は親からのセグメント列。
@@ -849,7 +853,7 @@ impl CreateDirsJob {
             created: 0,
             root: None,
             error: None,
-            leaf: None,
+            chain: Vec::with_capacity(segments.len()),
         };
         let mut current = self.parent_path.clone();
         for seg in segments {
@@ -861,15 +865,15 @@ impl CreateDirsJob {
                             result.root = Some(next.clone());
                         }
                     }
+                    result.chain.push(next.clone());
                     current = next;
                 }
                 Err(e) => {
                     result.error = Some(e);
-                    return result;
+                    break;
                 }
             }
         }
-        result.leaf = Some(current);
         result
     }
 
@@ -951,7 +955,7 @@ impl FileJob for CreateDirsJob {
                 roots.push(root);
             }
             if self.entries.len() == 1 && r.error.is_none() {
-                outcome.leaf = r.leaf;
+                outcome.chain = Some(r.chain);
             }
             match r.error {
                 Some(e) => {
@@ -5378,7 +5382,18 @@ impl FileJob for CopyDirTreeJob {
             } else {
                 ""
             };
-            if root.descend {
+            // 選んだ起点そのものがジャンクション / フォルダーのシンボリックリンクなら、子と同じく
+            // 行だけを出して降りない。`walk` の判定は列挙した子にしか効かず、ツリーのノードは
+            // reparse 属性を持たないので、起点はここで実体を引いて確かめる（一覧の行は呼び出し側が
+            // `descend` に畳んであるが、引き直しても結論は同じ）。起点を出さない「カレントの配下
+            // 全体」は利用者が既にその中に居るので確かめない。引けなければ従来どおり降りる
+            // （列挙の失敗は `walk` が数える）。
+            let is_link = root.emit_self
+                && root
+                    .fs
+                    .get_item(&root.path)
+                    .is_ok_and(|item| item.is_reparse_point());
+            if root.descend && !is_link {
                 Self::walk(root.fs.as_ref(), &root.path, prefix, ctx, &mut out)?;
             }
         }

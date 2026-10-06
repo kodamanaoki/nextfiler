@@ -1309,30 +1309,40 @@ fn create_dirs_fails_an_entry_whose_existing_match_is_a_file() {
 /// 1 項目なら末端の実パス（作った・既にあったを問わない）を結果に載せ、複数項目なら載せない
 /// （#1365）。1 項目の階層入力に続く「開く」「移動」の宛先は、Undo の根ではなくこれ。
 #[test]
-fn create_dirs_reports_the_leaf_only_for_a_single_entry() {
+fn create_dirs_reports_the_chain_only_for_a_single_entry() {
     use crate::infrastructure::local_filesystem::LocalFileSystem;
 
     let dir = tempfile::tempdir().expect("temp dir");
     std::fs::create_dir(dir.path().join("a")).unwrap();
     let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
     let parent = dir.path().to_string_lossy().to_string();
+    let expected = Some(vec![dir.path().join("a"), dir.path().join("a").join("b")]);
 
     let (job, outcome) = create_dirs_job(fs.clone(), &parent, &[&["a", "b"]]);
     assert!(run_job_capturing_undo(&job).0.is_ok());
-    assert_eq!(
-        outcome.lock().unwrap().leaf,
-        Some(dir.path().join("a").join("b"))
-    );
+    assert_eq!(outcome.lock().unwrap().chain, expected);
 
     // 末端まで既にあっても宛先は載る（何も作らなくても開ける）。
     let (job, outcome) = create_dirs_job(fs.clone(), &parent, &[&["a", "b"]]);
     assert!(run_job_capturing_undo(&job).0.is_ok());
-    assert_eq!(
-        outcome.lock().unwrap().leaf,
-        Some(dir.path().join("a").join("b"))
-    );
+    assert_eq!(outcome.lock().unwrap().chain, expected);
 
     let (job, outcome) = create_dirs_job(fs, &parent, &[&["c"], &["d"]]);
     assert!(run_job_capturing_undo(&job).0.is_ok());
-    assert_eq!(outcome.lock().unwrap().leaf, None);
+    assert_eq!(outcome.lock().unwrap().chain, None);
+}
+
+/// id ベースの FS では、各段の実パスは `create_dir` が返した**実 id**（#1365）。中間の段を
+/// 名前で組むと、`..` やパンくずで戻った先が存在しない id を列挙する。
+#[test]
+fn create_dirs_chain_carries_the_real_id_of_every_segment() {
+    let inner = Arc::new(MockFileSystem::new(vec![]));
+    let fs = Arc::new(super::id_based_cross_fs_tests::GdMockFs::new(inner));
+    let (job, outcome) = create_dirs_job(fs, "root-id", &[&["a", "b"]]);
+
+    assert!(run_job_capturing_undo(&job).0.is_ok());
+    assert_eq!(
+        outcome.lock().unwrap().chain,
+        Some(vec![PathBuf::from("ID::a"), PathBuf::from("ID::b")])
+    );
 }

@@ -573,6 +573,26 @@ fn copy_dir_tree_does_not_descend_into_reparse_points() {
     assert_eq!(out.unreadable, 0, "降りていないので列挙失敗も起きないはず");
 }
 
+/// 選んだ起点そのものがジャンクションなら、`descend` が真でも行だけを出して降りない（#1365）。
+/// ツリーのノードは reparse 属性を持たないので、ツリーから選んだ起点は常に `descend` が真で
+/// 届く——ジョブが起点の実体を引いて確かめないと、リンク先の構造まで丸ごとコピーする。
+#[test]
+fn copy_dir_tree_does_not_descend_into_a_reparse_root() {
+    let link = Arc::new(MockFileSystem::new(vec![]).item_attributes(REPARSE));
+    link.set_directory_listing(path("J"), vec![dir_item(r"J\inside", 0)]);
+    let (result, out) = run_tree(vec![tree_root(&link, "J", true, true)]);
+    assert!(result.is_ok());
+    assert_eq!(out.lines, vec!["J"], "リンクの中は出さない");
+
+    // 対照: 実体のフォルダーなら降りる（上の結果が列挙の失敗でないことの確認）。
+    let real = Arc::new(MockFileSystem::new(vec![]));
+    real.set_directory_listing(path("J"), vec![dir_item(r"J\inside", 0)]);
+    real.set_directory_listing(path(r"J\inside"), vec![]);
+    let (result, out) = run_tree(vec![tree_root(&real, "J", true, true)]);
+    assert!(result.is_ok());
+    assert_eq!(out.lines, vec!["J", r"J\inside"]);
+}
+
 /// 列挙に失敗した枝は `unreadable` に数えて続行し、他の枝は出る（失敗した枝の行自体は出る）。
 #[test]
 fn copy_dir_tree_counts_unreadable_branches_and_continues() {

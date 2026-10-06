@@ -1840,7 +1840,7 @@ impl FileOperationController {
                 Self::warn_and_restore(state, crate::fl!("toast-create-dirs-move-needs-single"));
                 return;
             } else {
-                // 1 項目なら移動・進入の宛先は結果が運ぶ末端の実パス（`CreateDirsOutcome::leaf`）。
+                // 1 項目なら移動・進入の宛先は結果が運ぶ各段の実パス（`CreateDirsOutcome::chain`）。
                 // 控えに載せる名前は表示と門番の合成パス用で、階層を `\` でつないだもの。
                 (entries[0].join("\\"), Some(entries))
             }
@@ -1915,9 +1915,9 @@ impl FileOperationController {
         state: &mut WindowState,
         window: HWND,
         pending: PendingEnterCreatedDir,
-        created: Option<PathBuf>,
+        created: Option<Vec<PathBuf>>,
     ) {
-        let Some(created) = created else {
+        let Some(created) = created.filter(|c| !c.is_empty()) else {
             // 作成は成功したのに実パスが載っていない。合成パスで代用すると id ベースの
             // クラウドで存在しない場所を開きにいくので、進入はしない。
             log::error!("作成は成功したが生成物のパスが完了通知に無い（進入を中止）");
@@ -2019,7 +2019,8 @@ impl FileOperationController {
 
     /// 作成が終わったフォルダーへ、控えておいた選択項目を移動する（#1412）。
     ///
-    /// `created` は完了通知が運ぶ**実際に作られた場所**（FS 境界形）。合成した
+    /// `created` は完了通知が運ぶ**実際に作られた場所**（FS 境界形。各段の実パスの列で、末尾が
+    /// 作ったフォルダー——[`created_dir_location`] 参照）。合成した
     /// `{親}/{名前}` を使わないのは [`WritableFileSystem::create_dir`] の規約どおり——
     /// ローカルでは正規化後のパス、id ベースのクラウドでは新しく振られた id で、どちらも
     /// 投入時には分からない。
@@ -2029,9 +2030,9 @@ impl FileOperationController {
         state: &mut WindowState,
         window: HWND,
         pending: PendingMoveIntoNewDir,
-        created: Option<PathBuf>,
+        created: Option<Vec<PathBuf>>,
     ) {
-        let Some(created) = created else {
+        let Some(created) = created.filter(|c| !c.is_empty()) else {
             // 作成は成功したのに実パスが載っていない。合成パスで代用すると id ベースの
             // クラウドで別の場所（存在しない id）へ投げるので、移動はしない。
             log::error!("作成は成功したが生成物のパスが完了通知に無い（移動を中止）");
@@ -9451,23 +9452,34 @@ impl FileOperationController {
     }
 }
 
-/// 作成したフォルダー（`parent` の下の `name`、実パス `created`）の場所を組む（#1412 / #1483）。
+/// 作成したフォルダー（`parent` の下の `name`）の場所を、各段の実パス `chain`（親に近い順、
+/// 末尾が作ったフォルダー）から組む（#1412 / #1483）。
 ///
-/// `name` は 1 項目の階層入力（#1365）なら `a\b\c` の形で、子は**名前 1 段ずつ**しか組めない
-/// （`join` へ `a\b` を丸ごと渡すと、接続型 FS では `\` 入りの 1 つの名前になる）。中間の段は
-/// 名前で辿り、末端だけを実パスで結ぶ——中間の実パスは完了通知に載っていない。
+/// `name` は 1 項目の階層入力（#1365）なら `a\b\c` の形で、`chain` は同じ段数を持つ。子は
+/// **1 段ずつ、その段の実パスで**結ぶ——`join` へ `a\b` を丸ごと渡すと接続型 FS では `\` 入りの
+/// 1 つの名前になり、中間を名前だけで組むと id ベースのクラウド（Google Drive / Box）では
+/// 祖先の鎖に実 id の無い段が混ざって、`..` やパンくずで戻った先を列挙できない。
+///
+/// 段数が合わない（単一作成で、名前に区切りを含まない）ときは末尾を名前全体で結ぶ。
 pub(super) fn created_dir_location(
     parent: &VirtualPath,
-    created: &Path,
+    chain: &[PathBuf],
     name: &str,
 ) -> VirtualPath {
-    let mut segments: Vec<&str> = name.split('\\').collect();
-    let leaf = segments.pop().unwrap_or(name);
-    let base = segments.into_iter().fold(parent.clone(), |dir, seg| {
-        let next = dir.join(seg);
-        next.unwrap_or(dir)
-    });
-    base.child_for_listing_item(&created.to_string_lossy(), leaf)
+    let segments: Vec<&str> = name.split('\\').collect();
+    if segments.len() == chain.len() {
+        return segments
+            .iter()
+            .zip(chain)
+            .fold(parent.clone(), |dir, (seg, actual)| {
+                dir.child_for_listing_item(&actual.to_string_lossy(), seg)
+            });
+    }
+    let last = chain
+        .last()
+        .map(|p| p.to_string_lossy())
+        .unwrap_or_default();
+    parent.child_for_listing_item(&last, name)
 }
 
 /// `(パス, 表示名)` の列を、同順の 2 本の列へ開く（全項目が同一 FS の経路で使う）。
