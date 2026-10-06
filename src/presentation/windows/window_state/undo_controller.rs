@@ -1402,7 +1402,10 @@ fn duplicate_landing_tops(
             if *actual == i.created {
                 return None;
             }
-            Some((duplicate_top_key(i, &i.created)?, duplicate_top_key(i, actual)?))
+            Some((
+                duplicate_top_key(i, &i.created)?,
+                duplicate_top_key(i, actual)?,
+            ))
         })
         .collect()
 }
