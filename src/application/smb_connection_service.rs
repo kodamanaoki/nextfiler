@@ -347,20 +347,15 @@ impl SmbConnectionService {
 
     /// 接続先の保存済み（DPAPI）資格情報。［再接続］と UNC の自動接続が共有する唯一の解決口（#2478）。
     ///
-    /// プロファイルはサーバー名・共有名を大小文字を区別せずに引く（アドレスバーの入力は保存時と
-    /// 大小文字が揃うとは限らない）。プロファイルが無くても接続先だけで引く——.dat のキーは接続先だけで
-    /// 決まる（username を含まない）。
+    /// プロファイルを引かずに接続先だけで引く——.dat のキーは接続先だけで決まる（username を
+    /// 含まない）ので、プロファイルを経由しても同じファイルを指す。アドレスバーの入力の大小文字が
+    /// 保存時と違っても（`\\SRV\DOCS`）、.dat は Windows のファイル名比較で同じファイルに当たる。
     pub(crate) fn saved_credential_impl(
         store: &dyn SmbStore,
         server: &str,
         share: &str,
     ) -> Option<Credential> {
-        let profile = store
-            .load_all()
-            .into_iter()
-            .find(|p| matches_endpoint_ignore_case(p, server, share))
-            .unwrap_or_else(|| smb_endpoint_profile(server, share));
-        store.load_credential(&profile)
+        store.load_credential(&smb_endpoint_profile(server, share))
     }
 
     pub(crate) fn auto_connect_impl(
