@@ -133,8 +133,10 @@ pub(crate) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
         121 => AppError::SmbTimeout {
             server: context.to_string(),
         },
-        // ERROR_LOGON_FAILURE
-        1326 => AppError::SmbAuthError {
+        // ERROR_LOGON_FAILURE / ERROR_INVALID_PASSWORD。誤ったパスワードは 86 で返ることがある
+        // （`\\localhost\C$` へ存在しないユーザー・誤ったパスワードで 86 を実測, #2480）。
+        // 認証の失敗として扱わないと、再入力ダイアログが出ずにエラー文だけで終わる。
+        86 | 1326 => AppError::SmbAuthError {
             server: context.to_string(),
         },
         // ERROR_NETWORK_UNREACHABLE
@@ -217,6 +219,13 @@ mod tests {
     fn test_smb_auth_failure() {
         // ERROR_LOGON_FAILURE (1326) → SmbAuthError
         let err = map_wnet_error(WIN32_ERROR(1326), r"\\server\share");
+        assert!(matches!(err, AppError::SmbAuthError { .. }));
+    }
+
+    #[test]
+    fn test_smb_invalid_password_is_auth_failure() {
+        // ERROR_INVALID_PASSWORD (86) → SmbAuthError（誤ったパスワードの実測値, #2480）
+        let err = map_wnet_error(WIN32_ERROR(86), r"\\server\share");
         assert!(matches!(err, AppError::SmbAuthError { .. }));
     }
 

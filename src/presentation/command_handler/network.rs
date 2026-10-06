@@ -1,4 +1,4 @@
-use crate::application::smb_connection_service::SmbConnectionService;
+use crate::application::smb_connection_service::{SmbConnectionService, is_smb_auth_failure};
 use crate::domain::auth::ServiceType;
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::menu;
@@ -6,7 +6,7 @@ use crate::presentation::dialogs::cloud_connections_dialog::CloudConnectionsDial
 use crate::presentation::dialogs::connect_flow::{ConnectFlow, ConnectOutcome, ConnectionHolders};
 use crate::presentation::dialogs::connections_dialog::ConnectionsDialog;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
-use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
+use crate::presentation::dialogs::smb_connect_dialog::{SmbConnectDialog, SmbConnectInitial};
 use crate::presentation::dialogs::smb_connections_dialog::SmbConnectionsDialog;
 use crate::presentation::error_notification::ErrorPresenter;
 use crate::presentation::windows::main_window::app_message::{
@@ -219,7 +219,15 @@ impl NetworkHandler {
             return;
         };
         // 区間 2。
-        let Some(result) = SmbConnectDialog::show(window, h_font, server, share) else {
+        let Some(result) = SmbConnectDialog::show(
+            window,
+            h_font,
+            &SmbConnectInitial {
+                server: server.unwrap_or("").into(),
+                share: share.unwrap_or("").into(),
+                ..Default::default()
+            },
+        ) else {
             use crate::presentation::windows::window_state::LayoutController;
             if let Some(state) = unsafe { popup_host::state_of(window) } {
                 LayoutController::restore_active_pane_focus(state);
@@ -257,17 +265,20 @@ impl NetworkHandler {
             // SMB 接続失敗は AppError を「接続に失敗しました: {…}」という操作固有メッセージで包み、
             // 認証失敗時は入力ダイアログを再表示して再入力を促す特殊フロー。汎用の ErrorPresenter::post_notify
             // では操作文脈と再入力導線を表現できないため、意図的に notify を経由しない例外とする（#696）。
-            Err(crate::domain::error::AppError::SmbAuthError { .. }) => {
+            Err(e) if is_smb_auth_failure(&e) => {
+                // 本文はログオン失敗だけ固定文。アクセス拒否（5）は「認証は通ったが権限が無い」
+                // こともあるので、原因をそのまま見せる（#2480）。
+                let message = match &e {
+                    crate::domain::error::AppError::SmbAuthError { .. } => crate::fl!(
+                        "error-smb-auth",
+                        server = format!(r"\\{}\{}", result.server, result.share)
+                    ),
+                    _ => ErrorPresenter::localize(&e),
+                };
                 DialogHelper::show_error_message(
                     window,
                     &crate::fl!("error-smb-auth-title"),
-                    &crate::fl!(
-                        "smb-connect-dialog-error-connect-failed",
-                        message = crate::fl!(
-                            "error-smb-auth",
-                            server = format!(r"\\{}\{}", result.server, result.share)
-                        )
-                    ),
+                    &crate::fl!("smb-connect-dialog-error-connect-failed", message = message),
                 );
                 // 認証エラー時はダイアログを再度表示して再入力を促す。**直に開かず投函する**
                 // ——ここは配送中で、直に開くと 2 枚目のモーダルループがこのループの中で回る。

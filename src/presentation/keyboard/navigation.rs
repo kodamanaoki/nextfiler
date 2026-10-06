@@ -529,26 +529,22 @@ impl KeyboardHandler {
         match SmbConnectionManager::connect(server, share, None) {
             Ok(()) => {
                 log::info!("SMB auto-connect succeeded: \\\\{}\\{}", server, share);
-                let result = crate::application::smb_connection_service::SmbConnectResult {
-                    server: server.to_string(),
-                    share: share.to_string(),
-                    credential: None,
-                    save_credentials: false,
-                };
-                if let Err(e) = SmbConnectionService::add(&result) {
+                // `add` ではなく記録だけ。既存の username と保存済み資格情報に触らない（#2480）。
+                if let Err(e) = SmbConnectionService::remember_auto_connected(server, share) {
                     log::error!("Failed to persist SMB connection: {}", e);
                 }
                 return SmbStep::Connected;
             }
-            Err(crate::domain::error::AppError::SmbAuthError { .. })
-            | Err(crate::domain::error::AppError::SmbConnectionError {
-                win32_code: Some(5),
-                ..
-            })
-            | Err(crate::domain::error::AppError::SmbConnectionError {
-                win32_code: Some(67),
-                ..
-            }) => {
+            Err(e)
+                if crate::application::smb_connection_service::is_smb_auth_failure(&e)
+                    || matches!(
+                        e,
+                        crate::domain::error::AppError::SmbConnectionError {
+                            win32_code: Some(67),
+                            ..
+                        }
+                    ) =>
+            {
                 // 認証が必要、または共有名が誤っている → 接続ダイアログへフォールスルー
                 log::info!(
                     "SMB auto-connect requires credentials: \\\\{}\\{}",

@@ -18,6 +18,22 @@ pub struct SmbConnectResult {
     pub save_credentials: bool,
 }
 
+/// SMB 接続の失敗が「資格情報を入れ直せば直りうる」認証系か。
+///
+/// `SmbAuthError`（ログオン失敗）と、アクセス拒否（Win32 5）が該当する。
+/// 67（ネットワーク名が見つからない）は含めない——新規接続では「共有名の誤り」だが、
+/// 保存済みの接続の［再接続］では共有の消失を意味し、資格情報の再入力では直らないため。
+pub fn is_smb_auth_failure(e: &AppError) -> bool {
+    matches!(
+        e,
+        AppError::SmbAuthError { .. }
+            | AppError::SmbConnectionError {
+                win32_code: Some(5),
+                ..
+            }
+    )
+}
+
 /// `server` / `share` から SMB の接続プロファイル（キー導出用）を組み立てる。
 fn smb_endpoint_profile(server: &str, share: &str) -> ConnectionProfile {
     ConnectionProfile {
@@ -35,6 +51,15 @@ fn smb_endpoint_profile(server: &str, share: &str) -> ConnectionProfile {
 /// プロファイルが指定の `server` / `share` を指すか。
 fn matches_endpoint(profile: &ConnectionProfile, server: &str, share: &str) -> bool {
     profile.host == server && profile.path.as_deref() == Some(share)
+}
+
+/// [`matches_endpoint`] の大小文字を区別しない版（SMB のサーバー名・共有名は大小文字を区別しない）。
+fn matches_endpoint_ignore_case(profile: &ConnectionProfile, server: &str, share: &str) -> bool {
+    profile.host.to_lowercase() == server.to_lowercase()
+        && profile
+            .path
+            .as_deref()
+            .is_some_and(|p| p.to_lowercase() == share.to_lowercase())
 }
 
 /// 接続結果から永続化する接続プロファイルを組み立てる。
@@ -134,8 +159,24 @@ pub struct SmbConnectionService;
 impl SmbConnectionService {
     /// 接続成功後に設定を永続化する。
     /// `save_credentials` が true の場合のみ資格情報も DPAPI で保存する。
+    /// 保存しない場合（「保存しない」または匿名）は、同じ接続先の古い保存済み資格情報を削除する。
     pub fn add(result: &SmbConnectResult) -> Result<(), AppError> {
         Self::add_impl(&RealSmbStore::default(), result)
+    }
+
+    /// 資格情報なしの自動接続（UNC を開いたときの `ensure_smb_connected`）の成功を記録する。
+    ///
+    /// [`add`](Self::add) と違い、**同じ接続先のプロファイルが既にあれば何もしない**。利用者は
+    /// UNC を開いただけで資格情報について何も宣言しておらず、既存の username と保存済み資格情報を
+    /// 上書き・削除してはならない（OS 側に残った接続やログオン資格情報で匿名の connect が通ると、
+    /// 保存したパスワードが消えて次の［再接続］が失敗する, #2480）。
+    pub fn remember_auto_connected(server: &str, share: &str) -> Result<(), AppError> {
+        Self::remember_auto_connected_impl(&RealSmbStore::default(), server, share)
+    }
+
+    /// 接続先に保存済みの資格情報があるか（再入力ダイアログの「保存する」の初期値）。
+    pub fn has_saved_credential(server: &str, share: &str) -> bool {
+        Self::has_saved_credential_impl(&RealSmbStore::default(), server, share)
     }
 
     /// 接続を切断し、設定と資格情報を削除する。
@@ -177,9 +218,54 @@ impl SmbConnectionService {
             && let Some(cred) = &result.credential
         {
             store.save_credential(&new_profile, cred)?;
+        } else {
+            // 「保存しない」は状態の宣言。古い資格情報を残すと、次の［再接続］が保存済みを優先して
+            // 再び失敗する（SFTP / FTP と同じ規約, #2480）。資格情報のキーは接続先のみ
+            // （username を含まない）なので、new_profile で消せる。
+            store.delete_credential(&new_profile)?;
         }
 
         Ok(())
+    }
+
+    pub(crate) fn remember_auto_connected_impl(
+        store: &dyn SmbStore,
+        server: &str,
+        share: &str,
+    ) -> Result<(), AppError> {
+        // サーバー名・共有名は大小文字を区別しない（`\\srv\docs` と `\\SRV\DOCS` は同じ共有で、
+        // 資格情報の .dat も Windows のファイル名比較で同じファイルを指す）。完全一致で比べると
+        // 入力の大小文字違いでガードを素通りする。
+        let mut profiles = store.load_all();
+        if profiles
+            .iter()
+            .any(|p| matches_endpoint_ignore_case(p, server, share))
+        {
+            return Ok(());
+        }
+        // `add_impl` は通さない——あれは「保存しない」の宣言として資格情報を消す経路で、
+        // 何も宣言していない自動接続が通ってよい道ではない。プロファイルを足すだけにする。
+        profiles.push(build_profile(&SmbConnectResult {
+            server: server.to_string(),
+            share: share.to_string(),
+            credential: None,
+            save_credentials: false,
+        }));
+        store.save_all(&profiles)
+    }
+
+    pub(crate) fn has_saved_credential_impl(
+        store: &dyn SmbStore,
+        server: &str,
+        share: &str,
+    ) -> bool {
+        let profiles = store.load_all();
+        let profile = profiles
+            .iter()
+            .find(|p| matches_endpoint(p, server, share))
+            .cloned()
+            .unwrap_or_else(|| smb_endpoint_profile(server, share));
+        store.load_credential(&profile).is_some()
     }
 
     pub(crate) fn remove_impl(
@@ -253,6 +339,12 @@ mod tests {
         credentials: RefCell<HashMap<String, Credential>>,
     }
 
+    /// 資格情報のキーは小文字へ畳む。本番の .dat は Windows のファイル名比較（大小文字を区別しない）
+    /// で引かれるので、`smb_SRV_DOCS` と `smb_srv_docs` は同じファイルを指す。それを模す（#2480）。
+    fn mock_key(profile: &ConnectionProfile) -> String {
+        profile.credential_key().to_lowercase()
+    }
+
     impl SmbStore for MockSmbStore {
         fn load_all(&self) -> Vec<ConnectionProfile> {
             self.profiles.borrow().clone()
@@ -268,19 +360,14 @@ mod tests {
         ) -> Result<(), AppError> {
             self.credentials
                 .borrow_mut()
-                .insert(profile.credential_key(), credential.clone());
+                .insert(mock_key(profile), credential.clone());
             Ok(())
         }
         fn load_credential(&self, profile: &ConnectionProfile) -> Option<Credential> {
-            self.credentials
-                .borrow()
-                .get(&profile.credential_key())
-                .cloned()
+            self.credentials.borrow().get(&mock_key(profile)).cloned()
         }
         fn delete_credential(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
-            self.credentials
-                .borrow_mut()
-                .remove(&profile.credential_key());
+            self.credentials.borrow_mut().remove(&mock_key(profile));
             Ok(())
         }
     }
@@ -504,6 +591,133 @@ mod tests {
         let (username, password) = cred.as_ref().expect("credential が渡されていない");
         assert_eq!(username, "alice");
         assert_eq!(password, "");
+    }
+
+    /// is_smb_auth_failure(): ログオン失敗とアクセス拒否だけが認証系。67 は共有消失なので含めない
+    #[test]
+    fn is_smb_auth_failure_classifies_logon_and_access_denied() {
+        let conn = |code: Option<u32>| AppError::SmbConnectionError {
+            message: "m".into(),
+            win32_code: code,
+        };
+        assert!(is_smb_auth_failure(&AppError::SmbAuthError {
+            server: "s".into()
+        }));
+        assert!(is_smb_auth_failure(&conn(Some(5))));
+        assert!(!is_smb_auth_failure(&conn(Some(67))));
+        assert!(!is_smb_auth_failure(&conn(Some(53))));
+        assert!(!is_smb_auth_failure(&conn(None)));
+        assert!(!is_smb_auth_failure(&AppError::SmbTimeout {
+            server: "s".into()
+        }));
+    }
+
+    /// add(): 保存しない再入力は、古い保存済み資格情報を消す
+    #[test]
+    fn add_without_save_deletes_stale_credential() {
+        let store = MockSmbStore::default();
+        SmbConnectionService::add_impl(
+            &store,
+            &make_connect_result_with_creds("srv", "share", "alice", "old"),
+        )
+        .unwrap();
+        assert_eq!(
+            saved_password(&store, "srv", "share").as_deref(),
+            Some("old")
+        );
+
+        let mut again = make_connect_result_with_creds("srv", "share", "alice", "new");
+        again.save_credentials = false;
+        SmbConnectionService::add_impl(&store, &again).unwrap();
+
+        assert_eq!(saved_password(&store, "srv", "share"), None);
+    }
+
+    /// add(): 匿名での再接続成功も、古い保存済み資格情報を消す
+    #[test]
+    fn add_anonymous_deletes_stale_credential() {
+        let store = MockSmbStore::default();
+        SmbConnectionService::add_impl(
+            &store,
+            &make_connect_result_with_creds("srv", "share", "alice", "old"),
+        )
+        .unwrap();
+
+        SmbConnectionService::add_impl(&store, &make_connect_result("srv", "share")).unwrap();
+
+        assert_eq!(saved_password(&store, "srv", "share"), None);
+    }
+
+    /// remember_auto_connected(): 既存プロファイルがあれば username も保存済み資格情報も残す
+    #[test]
+    fn auto_connect_keeps_existing_profile_and_credential() {
+        let store = MockSmbStore::default();
+        SmbConnectionService::add_impl(
+            &store,
+            &make_connect_result_with_creds("srv", "share", "alice", "saved"),
+        )
+        .unwrap();
+
+        SmbConnectionService::remember_auto_connected_impl(&store, "srv", "share").unwrap();
+
+        let profiles = store.load_all();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].username.as_deref(), Some("alice"));
+        assert_eq!(
+            saved_password(&store, "srv", "share").as_deref(),
+            Some("saved")
+        );
+    }
+
+    /// remember_auto_connected(): 大小文字だけ違う UNC（`\\SRV\SHARE`）でも既存の接続先とみなし、
+    /// 保存済み資格情報を消さず行も増やさない（PR#2484 レビュー P2）
+    #[test]
+    fn auto_connect_case_variant_keeps_credential() {
+        let store = MockSmbStore::default();
+        SmbConnectionService::add_impl(
+            &store,
+            &make_connect_result_with_creds("srv", "share", "alice", "saved"),
+        )
+        .unwrap();
+
+        SmbConnectionService::remember_auto_connected_impl(&store, "SRV", "SHARE").unwrap();
+
+        let profiles = store.load_all();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].username.as_deref(), Some("alice"));
+        assert_eq!(
+            saved_password(&store, "srv", "share").as_deref(),
+            Some("saved")
+        );
+    }
+
+    /// remember_auto_connected(): 未登録の接続先なら匿名プロファイルを追加する
+    #[test]
+    fn auto_connect_adds_profile_when_absent() {
+        let store = MockSmbStore::default();
+
+        SmbConnectionService::remember_auto_connected_impl(&store, "srv", "share").unwrap();
+
+        let profiles = store.load_all();
+        assert_eq!(profiles.len(), 1);
+        assert!(profiles[0].username.is_none());
+    }
+
+    /// has_saved_credential(): 保存済みなら true、「保存しない」で入れ直した後は false
+    #[test]
+    fn has_saved_credential_reflects_store() {
+        let store = MockSmbStore::default();
+        assert!(!SmbConnectionService::has_saved_credential_impl(
+            &store, "srv", "share"
+        ));
+        SmbConnectionService::add_impl(
+            &store,
+            &make_connect_result_with_creds("srv", "share", "alice", "pw"),
+        )
+        .unwrap();
+        assert!(SmbConnectionService::has_saved_credential_impl(
+            &store, "srv", "share"
+        ));
     }
 
     /// reconnect(): username 無し（匿名）なら credential 無しで接続する

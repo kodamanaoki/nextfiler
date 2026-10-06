@@ -18,12 +18,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::application::smb_connection_service::SmbConnectionService;
+use crate::application::smb_connection_service::{SmbConnectionService, is_smb_auth_failure};
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreateParams};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
-use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
+use crate::presentation::dialogs::smb_connect_dialog::{SmbConnectDialog, SmbConnectInitial};
 
 // コントロール ID
 const ID_LISTVIEW: i32 = 101;
@@ -277,6 +277,49 @@ impl DialogState {
     }
 }
 
+impl DialogState {
+    /// 接続ダイアログを開いて接続し、成功したら保存して一覧を更新する。
+    /// 認証系の失敗（[`is_smb_auth_failure`]）なら、入力済みの username を埋めて開き直す。
+    fn prompt_and_connect(window: HWND, h_font: HFONT, mut initial: SmbConnectInitial) {
+        use crate::infrastructure::smb_filesystem::SmbConnectionManager;
+        loop {
+            let Some(r) = SmbConnectDialog::show(window, h_font, &initial) else {
+                return;
+            };
+            match SmbConnectionManager::connect(&r.server, &r.share, r.credential.as_ref()) {
+                Ok(()) => {
+                    if let Err(e) = SmbConnectionService::add(&r) {
+                        log::error!("SmbConnectionService::add failed: {}", e);
+                    }
+                    Self::refresh_list(window);
+                    return;
+                }
+                // このダイアログは独自 wndproc で WindowState / dialog_service / toast_manager を
+                // 持たず、かつ AppError を「接続に失敗しました: {…}」等の操作固有メッセージで包んで
+                // modal 内表示する。汎用の ErrorPresenter::post_notify は適用せず、意図的に例外とする（#696）。
+                Err(e) => {
+                    DialogHelper::show_error_message(
+                        window,
+                        &crate::fl!("smb-connections-dialog-title"),
+                        &crate::fl!(
+                            "smb-connect-dialog-error-connect-failed",
+                            message =
+                                crate::presentation::error_notification::ErrorPresenter::localize(
+                                    &e
+                                )
+                        ),
+                    );
+                    if is_smb_auth_failure(&e) {
+                        initial = SmbConnectInitial::from_result(&r);
+                        continue;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
 impl DialogHandler for DialogState {
     fn is_modal(&self) -> bool {
         true
@@ -299,32 +342,7 @@ impl DialogHandler for DialogState {
     fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
         match id {
             ID_BTN_NEW => {
-                let result = SmbConnectDialog::show(window, self.h_font, None, None);
-                if let Some(r) = result {
-                    use crate::infrastructure::smb_filesystem::SmbConnectionManager;
-                    match SmbConnectionManager::connect(&r.server, &r.share, r.credential.as_ref())
-                    {
-                        Ok(()) => {
-                            if let Err(e) = SmbConnectionService::add(&r) {
-                                log::error!("SmbConnectionService::add failed: {}", e);
-                            }
-                            Self::refresh_list(window);
-                        }
-                        // このダイアログは独自 wndproc で WindowState / dialog_service / toast_manager を
-                        // 持たず、かつ AppError を「接続に失敗しました: {…}」等の操作固有メッセージで包んで
-                        // modal 内表示する。汎用の ErrorPresenter::post_notify は適用せず、意図的に例外とする（#696）。
-                        Err(e) => {
-                            DialogHelper::show_error_message(
-                                window,
-                                &crate::fl!("smb-connections-dialog-title"),
-                                &crate::fl!(
-                                    "smb-connect-dialog-error-connect-failed",
-                                    message = crate::presentation::error_notification::ErrorPresenter::localize(&e)
-                                ),
-                            );
-                        }
-                    }
-                }
+                Self::prompt_and_connect(window, self.h_font, SmbConnectInitial::default());
             }
             ID_BTN_RECONNECT => {
                 if let Some(idx) = Self::selected_index(window) {
@@ -345,6 +363,23 @@ impl DialogHandler for DialogState {
                                         message = crate::presentation::error_notification::ErrorPresenter::localize(&e)
                                     ),
                                 );
+
+                                // 認証系の失敗なら username を埋めた接続ダイアログで再入力させる。
+                                // 一覧ダイアログの wndproc は &mut WindowState を握らないので、
+                                // 直に入れ子で開いてよい（［新規］と同じ）。#1940 の投函はメイン窓を
+                                // 親にしペイン移動まで行うので不適。
+                                if is_smb_auth_failure(&e) {
+                                    Self::prompt_and_connect(
+                                        window,
+                                        self.h_font,
+                                        SmbConnectInitial::from_profile(
+                                            cfg,
+                                            SmbConnectionService::has_saved_credential(
+                                                &server, &share,
+                                            ),
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
