@@ -179,6 +179,64 @@ pub fn retarget_landings(
             })
         })
         .collect();
+    rebase_landing_side(changes, &tops, landing_is_to)
+}
+
+/// 移動した項目 1 件の、計画上の着地と実際の着地（#2499）。どちらも FS 境界パス。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveLanding {
+    /// 計画上の着地（記録の着く側のパス）。
+    pub planned: PathBuf,
+    /// 実際の着地（OS の衝突確認で［両方残す］を選ぶと `a (2).txt` になりうる）。
+    pub actual: PathBuf,
+}
+
+/// 移動の Undo / Redo が記録した付け替えを、**着地が計画と違った項目だけ**実際の着地へ直す
+/// （#2499）。[`retarget_landings`] の移動版。
+///
+/// 移動は親が変わるので、出発側の名前から頂点を導く [`retarget_landings`] は使えない。頂点は
+/// **着地側のキーの祖先（自身を含む）のうち、FS 境界パスが計画上の着地と一致するもの**で特定する
+/// ——名前だけで探すと、同じ名前の入れ子（`a\a\f.txt`）や同じ名前の祖先で取り違える。頂点自身に
+/// 変更が無くても（未タグのフォルダーの配下だけにタグがある）、配下のキーの祖先として見つかる。
+///
+/// 直すのは計画と実際の親が同じ（衝突回避の改名）ときだけ。キーを名前から組めない（フラット ID の
+/// クラウド）・頂点が見つからない項目は直さない（記録どおり）。
+pub fn retarget_move_landings(
+    changes: &[TagKeyChange],
+    landings: &[MoveLanding],
+    landing_is_to: bool,
+) -> Vec<TagKeyChange> {
+    let land = |c: &TagKeyChange| match c {
+        TagKeyChange::Moved { to, .. } if landing_is_to => Some(to.clone()),
+        TagKeyChange::Moved { from, .. } => Some(from.clone()),
+        _ => None,
+    };
+    // (計画上の着地の頂点キー, 実際の着地の頂点キー)
+    let tops: Vec<(String, String)> = landings
+        .iter()
+        .filter(|l| l.planned != l.actual && l.planned.parent() == l.actual.parent())
+        .filter_map(|l| {
+            let name = l.actual.file_name()?.to_string_lossy().into_owned();
+            let top = changes.iter().filter_map(land).find_map(|key| {
+                key_and_ancestors(&key)
+                    .find(|a| VirtualPath::from_string(a).fs_boundary_path() == l.planned)
+                    .map(str::to_string)
+            })?;
+            let actual = renamed_identity_key(&top, &name)?;
+            Some((top, actual))
+        })
+        .collect();
+    rebase_landing_side(changes, &tops, landing_is_to)
+}
+
+/// 変更列の着地側（`landing_is_to` なら `to`、でなければ `from`）のキーを、`tops`（計画上の
+/// 頂点キー, 実際の頂点キー）の配下なら実際の頂点の下へ付け替える。各変更は 1 度だけ付け替える
+/// ——ある項目の実際の着地が別の項目の計画上の着地と同じでも、付け替えが連鎖しない。
+fn rebase_landing_side(
+    changes: &[TagKeyChange],
+    tops: &[(String, String)],
+    landing_is_to: bool,
+) -> Vec<TagKeyChange> {
     if tops.is_empty() {
         return changes.to_vec();
     }
@@ -1249,6 +1307,109 @@ mod tests {
             retarget_landings(&changes, &[landing("zzz.txt", "b.txt", "b (2).txt")], true),
             changes,
             "出発の名前が合わない（別の項目）なら変えない"
+        );
+    }
+
+    fn move_landing(planned: &str, actual: &str) -> MoveLanding {
+        MoveLanding {
+            planned: PathBuf::from(planned),
+            actual: PathBuf::from(actual),
+        }
+    }
+
+    /// #2499: 移動 `C:\src\a.txt -> C:\dst\a.txt` の戻しが `a (2).txt` に着地したら、打ち消しの
+    /// 着地（`from` 側）を直す。出発側（`to`）と、別の項目の変更には触らない。
+    #[test]
+    fn retarget_move_landings_moves_the_undo_landing_to_the_actual_name() {
+        let changes = vec![
+            moved(r"C:\src\a.txt", r"C:\dst\a.txt"),
+            moved(r"C:\src\b.txt", r"C:\dst\b.txt"),
+        ];
+        assert_eq!(
+            retarget_move_landings(
+                &changes,
+                &[move_landing(r"C:\src\a.txt", r"C:\src\a (2).txt")],
+                false
+            ),
+            vec![
+                moved(r"C:\src\a (2).txt", r"C:\dst\a.txt"),
+                moved(r"C:\src\b.txt", r"C:\dst\b.txt"),
+            ]
+        );
+    }
+
+    /// #2499: やり直し（`to` 側が着地）が `C:\dst\a (2).txt` に着地したら `to` を直す。計画
+    /// どおりの着地の項目はそのまま。
+    #[test]
+    fn retarget_move_landings_moves_the_redo_landing_and_keeps_the_rest() {
+        let changes = vec![
+            moved(r"C:\src\a.txt", r"C:\dst\a.txt"),
+            moved(r"C:\src\b.txt", r"C:\dst\b.txt"),
+        ];
+        assert_eq!(
+            retarget_move_landings(
+                &changes,
+                &[
+                    move_landing(r"C:\dst\a.txt", r"C:\dst\a (2).txt"),
+                    move_landing(r"C:\dst\b.txt", r"C:\dst\b.txt"),
+                ],
+                true
+            ),
+            vec![
+                moved(r"C:\src\a.txt", r"C:\dst\a (2).txt"),
+                moved(r"C:\src\b.txt", r"C:\dst\b.txt"),
+            ]
+        );
+    }
+
+    /// #2499: 頂点は名前でなくパスで特定する。フォルダー `C:\s\a`（未タグ）の配下 `a\f.txt` に
+    /// だけタグがある。名前 `a` で探すと内側の `a` を頂点と取り違え、`C:\s\a\a (2)\f.txt` へ
+    /// 付く（衝突相手の配下）。正しくは `C:\s\a (2)\a\f.txt`。
+    #[test]
+    fn retarget_move_landings_finds_the_top_by_path_not_by_name() {
+        let changes = vec![moved(r"C:\s\a\a\f.txt", r"C:\d\a\a\f.txt")];
+        assert_eq!(
+            retarget_move_landings(&changes, &[move_landing(r"C:\s\a", r"C:\s\a (2)")], false),
+            vec![moved(r"C:\s\a (2)\a\f.txt", r"C:\d\a\a\f.txt")]
+        );
+    }
+
+    /// #2499: 親が変わった着地・キーを名前から組めない（フラット ID のクラウド）着地・記録に
+    /// 頂点の見つからない着地は直さない（記録どおり）。
+    #[test]
+    fn retarget_move_landings_leaves_underivable_or_reparented_landings() {
+        let changes = vec![moved(r"C:\src\a.txt", r"C:\dst\a.txt")];
+        assert_eq!(
+            retarget_move_landings(
+                &changes,
+                &[move_landing(r"C:\src\a.txt", r"C:\other\a (2).txt")],
+                false
+            ),
+            changes,
+            "親が違うなら変えない"
+        );
+        assert_eq!(
+            retarget_move_landings(
+                &changes,
+                &[move_landing(r"C:\zzz\a.txt", r"C:\zzz\a (2).txt")],
+                false
+            ),
+            changes,
+            "頂点が記録に無いなら変えない"
+        );
+        let cloud = vec![TagKeyChange::Moved {
+            from: url(r"C:\src\a.txt"),
+            to: VirtualPath::from_string("gdrive://file_a").to_canonical_url(),
+            tags: Vec::new(),
+        }];
+        assert_eq!(
+            retarget_move_landings(
+                &cloud,
+                &[move_landing("gdrive://file_a", "gdrive://file_b")],
+                true
+            ),
+            cloud,
+            "フラット ID のクラウドは直さない"
         );
     }
 
