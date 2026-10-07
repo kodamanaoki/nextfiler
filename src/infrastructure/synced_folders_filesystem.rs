@@ -22,6 +22,16 @@
 //!    （WAL モードで DriveFS が開いたままでも直接読めることを実測済み）。ストリーミングの仮想
 //!    ドライブ（`G:`）は「ドライブ」側に出るので対象外。アンインストール後に DB と実フォルダーが
 //!    残っても出さないよう、本体 `GoogleDriveFS.exe` の存在を先に確かめる。
+//! 4. **Box Drive**（補助、#2468）: 旧来の作りの Box Drive は Cloud Files に乗らず、同期ルート
+//!    （既定 `%USERPROFILE%\Box`）は Box の仮想ボリュームへのジャンクションになっている（実測、2.54）。
+//!    Cloud Files 版への切り替えは段階的展開で、法人は既定で旧来のまま。パスは
+//!    `HKCU\Software\Box\Box\preferences` の `sync_directory_path` から読み、`user_is_currently_logged_in`
+//!    が 0 なら出さない。本体 `Box.exe` の存在も先に確かめる。Cloud Files 版なら SyncRootManager にも
+//!    載るが、同じパスは併合で 1 件になる。
+//!    仮想ボリュームは DriveType 4（DRIVE_REMOTE）を名乗るが、ジャンクションは C: 上にあるので
+//!    `is_network_path` を通り、後段の存在確認がボリュームに触る。実測では、稼働中は 0.1ms 前後で応答し、
+//!    Box Drive を終了するとジャンクションごと外れて存在確認は即座に偽になる（止まったボリュームを指す
+//!    ジャンクションは残らない）。プロセスが生きたまま応答しない場合の所要時間は未実測。
 //!
 //! ## UI スレッドを止めない
 //!
@@ -37,7 +47,7 @@ use crate::infrastructure::network_path::is_network_path;
 use crate::infrastructure::registry::{RegKey, enum_subkeys};
 use crate::infrastructure::user_sid::current_user_sid;
 use std::path::{Path, PathBuf};
-use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::Win32::UI::Shell::SHLoadIndirectString;
 use windows::core::PCWSTR;
 
@@ -375,6 +385,17 @@ const GOOGLE_DRIVE_ROOTS_SQL: &str = "SELECT r.title, r.last_seen_absolute_path 
 /// UI スレッドで呼ばれるので、DriveFS の書き込み中に待つのはこの程度まで。
 const GOOGLE_DRIVE_BUSY_MS: i32 = 200;
 
+/// 外部の設定から読んだパスの前後の空白と `\\?\` 接頭辞を外す（`\\?\UNC\srv\x` は `\\srv\x`。
+/// ネットワーク越しは後段で除外される）。
+fn strip_extended_prefix(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
+    }
+}
+
 /// `roots` の行 `(title, last_seen_absolute_path)` を [`SyncedFolder`] にする（純関数）。
 ///
 /// - パスの `\\?\` 接頭辞は外す（`\\?\UNC\srv\x` は `\\srv\x`。ネットワーク越しは後段で除外される）。
@@ -382,12 +403,7 @@ const GOOGLE_DRIVE_BUSY_MS: i32 = 200;
 pub(crate) fn google_drive_folders_from_rows(rows: Vec<(String, String)>) -> Vec<SyncedFolder> {
     rows.into_iter()
         .filter_map(|(title, raw)| {
-            let raw = raw.trim();
-            let path = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-                format!(r"\\{rest}")
-            } else {
-                raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
-            };
+            let path = strip_extended_prefix(&raw);
             if path.is_empty() {
                 return None;
             }
@@ -452,6 +468,69 @@ fn google_drive_roots() -> Vec<SyncedFolder> {
     google_drive_folders_from_rows(read_google_drive_rows(&db))
 }
 
+/// Box Drive の設定（ユーザー単位）。`sync_directory_path` / `user_is_currently_logged_in` を持つ（実測）。
+const BOX_PREFERENCES_KEY: &str = r"Software\Box\Box\preferences";
+/// Box Drive の導入情報（マシン全体）。`InstallPath` を持つ（実測）。
+const BOX_INSTALL_KEY: &str = r"SOFTWARE\Box\Box";
+
+/// Box Drive の設定値から同期フォルダーを作る（純関数）。
+///
+/// - 本体が無い（アンインストール後に設定だけ残った）、明示的にサインアウト中（`logged_in == Some(0)`）、
+///   パスが無い・空なら `None`。サインイン状態の値自体が無いときは出す（値の有無は版で変わりうる）。
+/// - パスの `\\?\` 接頭辞は外す。表示名はブランド名なので i18n しない。
+pub(crate) fn box_drive_folder(
+    sync_dir: Option<String>,
+    logged_in: Option<u32>,
+    installed: bool,
+) -> Option<SyncedFolder> {
+    if !installed || logged_in == Some(0) {
+        return None;
+    }
+    let path = strip_extended_prefix(&sync_dir?);
+    (!path.is_empty()).then(|| SyncedFolder {
+        name: "Box".to_string(),
+        path: PathBuf::from(path),
+    })
+}
+
+/// Box Drive の本体があるか。`InstallPath\Box.exe`、無ければ `<Program Files>\Box\Box\Box.exe`。
+fn box_drive_installed(install_path: Option<&Path>, program_files: &[PathBuf]) -> bool {
+    install_path
+        .map(|p| p.join("Box.exe"))
+        .into_iter()
+        .chain(
+            program_files
+                .iter()
+                .map(|root| root.join("Box").join("Box").join("Box.exe")),
+        )
+        .any(|exe| exe.is_file())
+}
+
+/// Box Drive の同期ルートを返す（存在確認はしない）。未導入・未サインインなら空。
+///
+/// パスは `sync_root_folder.txt` ではなくレジストリから読む。txt は BOM も改行も無い 1 バイト文字で、
+/// 非 ASCII のパスの文字コードが決まらない（REG_SZ は UTF-16）。
+fn box_drive_roots() -> Vec<SyncedFolder> {
+    let install_path = RegKey::open(HKEY_LOCAL_MACHINE, BOX_INSTALL_KEY)
+        .and_then(|k| k.read_string("InstallPath"))
+        .map(PathBuf::from);
+    let program_files: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(|v| std::env::var_os(v).map(PathBuf::from))
+        .collect();
+    let installed = box_drive_installed(install_path.as_deref(), &program_files);
+    let prefs = RegKey::open(HKEY_CURRENT_USER, BOX_PREFERENCES_KEY);
+    let sync_dir = prefs
+        .as_ref()
+        .and_then(|k| k.read_string("sync_directory_path"));
+    let logged_in = prefs
+        .as_ref()
+        .and_then(|k| k.read_dword("user_is_currently_logged_in"));
+    box_drive_folder(sync_dir, logged_in, installed)
+        .into_iter()
+        .collect()
+}
+
 /// 重複判定用のキー（末尾区切りを除き、大小無視）。
 fn path_key(p: &Path) -> String {
     p.to_string_lossy()
@@ -490,6 +569,7 @@ fn is_local_existing_dir(p: &Path) -> bool {
 pub fn synced_folders() -> Vec<SyncedFolder> {
     let mut secondary = dropbox_roots();
     secondary.extend(google_drive_roots());
+    secondary.extend(box_drive_roots());
     merge_synced_folders(sync_manager_roots(), secondary)
         .into_iter()
         .filter(|f| is_local_existing_dir(&f.path))
@@ -759,6 +839,75 @@ mod tests {
         std::fs::write(ver.join("GoogleDriveFS.exe"), b"").unwrap();
         assert!(google_drive_installed(&roots));
         assert!(!google_drive_installed(&[]));
+    }
+
+    /// 実測の形（Box Drive 2.54・サインイン中）。
+    #[test]
+    fn box_drive_folder_reads_path_when_installed_and_logged_in() {
+        assert_eq!(
+            box_drive_folder(Some(r"C:\Users\a\Box".into()), Some(1), true),
+            Some(folder("Box", r"C:\Users\a\Box"))
+        );
+        assert_eq!(
+            box_drive_folder(Some(r" D:\Box ".into()), None, true),
+            Some(folder("Box", r"D:\Box")),
+            "サインイン状態の値が無い版でも出す"
+        );
+    }
+
+    /// アンインストール後に設定だけ残った・サインアウト中・パスが無いときは出さない。
+    #[test]
+    fn box_drive_folder_skips_uninstalled_or_logged_out() {
+        let p = || Some(r"C:\Users\a\Box".to_string());
+        assert_eq!(box_drive_folder(p(), Some(1), false), None);
+        assert_eq!(box_drive_folder(p(), Some(0), true), None);
+        assert_eq!(box_drive_folder(None, Some(1), true), None);
+        assert_eq!(box_drive_folder(Some("  ".into()), Some(1), true), None);
+    }
+
+    #[test]
+    fn box_drive_folder_strips_extended_prefix() {
+        assert_eq!(
+            box_drive_folder(Some(r"\\?\C:\Users\a\Box".into()), Some(1), true),
+            Some(folder("Box", r"C:\Users\a\Box"))
+        );
+        assert_eq!(
+            box_drive_folder(Some(r"\\?\UNC\srv\share\Box".into()), Some(1), true),
+            Some(folder("Box", r"\\srv\share\Box")),
+            "UNC は相対パスでなく UNC に戻す（ネットワーク判定で落ちる形）"
+        );
+    }
+
+    #[test]
+    fn box_drive_installed_checks_install_path_then_program_files() {
+        let install = tempfile::tempdir().unwrap();
+        let pf = tempfile::tempdir().unwrap();
+        let pfs = [pf.path().to_path_buf()];
+        assert!(!box_drive_installed(Some(install.path()), &pfs));
+        assert!(!box_drive_installed(None, &[]));
+
+        std::fs::write(install.path().join("Box.exe"), b"").unwrap();
+        assert!(box_drive_installed(Some(install.path()), &[]));
+
+        let dir = pf.path().join("Box").join("Box");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Box.exe"), b"").unwrap();
+        assert!(box_drive_installed(None, &pfs));
+    }
+
+    /// Cloud Files 版へ切り替わって SyncRootManager にも載ったとき、二重に出さない。
+    #[test]
+    fn merge_dedupes_box_against_sync_root_manager() {
+        let merged = merge_synced_folders(
+            vec![folder("Box (SyncRootManager)", r"C:\Users\a\Box")],
+            box_drive_folder(Some(r"c:\users\A\Box".into()), Some(1), true)
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(
+            merged,
+            vec![folder("Box (SyncRootManager)", r"C:\Users\a\Box")]
+        );
     }
 
     #[test]
