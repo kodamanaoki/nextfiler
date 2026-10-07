@@ -307,7 +307,7 @@ Win32 `WNetAddConnection2W` の戻り値は `map_wnet_error()` で `AppError` �
 | 67 | `ERROR_BAD_NET_NAME` | `SmbConnectionError` (共有名不明) |
 | 121 | `ERROR_SEM_TIMEOUT` | `SmbTimeout` |
 | 1231 | `ERROR_NETWORK_UNREACHABLE` | `SmbConnectionError` (ネットワーク未到達) |
-| 1244 | `ERROR_NOT_AUTHENTICATED` | `SmbConnectionError`（共有名不明または未認証。Samba 系の NAS が存在しない共有へ資格情報なしで返す——`\\LS710D8F2\nonexistent-2491` で実測。実在する共有は資格情報なしで通り、架空ユーザーでは 86 が先に返った, #2491。資格情報の再入力では直らないので `SmbAuthError` へ写さない） |
+| 1244 | `ERROR_NOT_AUTHENTICATED` | `SmbConnectionError`（共有名不明または未認証。Samba 系の NAS が存在しない共有へ資格情報なしで返す——開発機の NAS で実測。実在する共有は資格情報なしで通り、架空ユーザーでは 86 が先に返った, #2491。資格情報の再入力では直らないので `SmbAuthError` へ写さない） |
 | 86 | `ERROR_INVALID_PASSWORD` | `SmbAuthError`（誤ったパスワード。`\\localhost\C$` で実測, #2480） |
 | 1326 | `ERROR_LOGON_FAILURE` | `SmbAuthError` |
 | その他 | — | `SmbConnectionError { win32_code: Some(n) }` |

@@ -145,7 +145,7 @@ pub(crate) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
             win32_code: Some(1231),
         },
         // ERROR_NOT_AUTHENTICATED。Samba 系の NAS は存在しない共有へ資格情報なしで接続すると
-        // 67 でなくこれを返す（`\\LS710D8F2\nonexistent-2491` で実測、実在する共有は資格情報なしで通り、
+        // 67 でなくこれを返す（開発機の NAS で実測、実在する共有は資格情報なしで通り、
         // 架空ユーザーでは 86 が先に返った, #2491）。`SmbAuthError` へは写さない——資格情報を
         // 入れ直しても直らないので、［再接続］の再入力ダイアログに回すと堂々巡りになる。
         1244 => AppError::SmbConnectionError {
@@ -243,9 +243,15 @@ mod tests {
         let err = map_wnet_error(WIN32_ERROR(1244), r"\\server\share");
         match err {
             AppError::SmbConnectionError {
-                message: ErrorDetail::Localized { key, .. },
+                message,
                 win32_code: Some(1244),
-            } => assert_eq!(key, "error-detail-smb-not-authenticated"),
+            } => assert_eq!(
+                message,
+                ErrorDetail::key_with(
+                    "error-detail-smb-not-authenticated",
+                    vec![("path", r"\\server\share".to_string())]
+                )
+            ),
             other => panic!("unexpected: {other:?}"),
         }
     }
