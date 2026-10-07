@@ -917,7 +917,10 @@ impl CreateDirsJob {
 /// 解釈時の重複除去は大文字小文字を区別しないが、`A | a\b` は別項目として残り、2 つめの項目は
 /// 既存の `A` を**入力の綴り** `a` で辿る。`Path::starts_with` は大文字小文字を区別するので、
 /// `…\a\b` を `…\A` の配下と見られず根が入れ子になる（Undo が先に `A` を消して `a\b` を見失う）。
-fn is_within_ignoring_case(path: &std::path::Path, base: &std::path::Path) -> bool {
+///
+/// 一括作成の Undo の部分失敗で項目を根へ振り分けるとき（`split_create_dirs_undo`, #2492）も
+/// 同じ比較を使う——根をここで畳んだのと違う規則で引くと、`a\b` が `A` の側に入らない。
+pub(crate) fn is_within_ignoring_case(path: &std::path::Path, base: &std::path::Path) -> bool {
     let lower = |p: &std::path::Path| PathBuf::from(p.to_string_lossy().to_lowercase());
     lower(path).starts_with(lower(base))
 }

@@ -19,6 +19,7 @@ use crate::infrastructure::com_scope::ComScope;
 mod diff_fetch;
 mod flatten_descend;
 mod jobs;
+pub(crate) use jobs::is_within_ignoring_case;
 mod scheduler;
 mod transfer_timestamps;
 pub use diff_fetch::{DiffFetchJob, DiffFetchTarget};

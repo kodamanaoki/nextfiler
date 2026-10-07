@@ -1733,10 +1733,16 @@ fn split_duplicate(
 /// 一括フォルダー作成の Undo が失敗で終わったときの記録の分け方（#2492）。
 ///
 /// Undo は新規に作った根（`created_roots`）をごみ箱へ送る。送れた根を Redo 側へ、残った根を
-/// Undo 側へ分ける（理由は [`split_duplicate`] の Undo と同じ）。投入した項目（`entries`）は、
-/// 送れた根の配下にあるものを `done` へ、それ以外を `rest` へ——`done` のやり直しが、まだ
-/// 消えていない根の配下を作り直そうとしない（既存の段はスキップされるが、根は実績から
-/// 作り直すので結果は同じ。投げ直す項目を絞るのは要らない作業をさせないため）。
+/// Undo 側へ分ける（理由は [`split_duplicate`] の Undo と同じ）。
+///
+/// 投入した項目（`entries`）は、**残った根の配下にあるものだけ**を `rest` へ、それ以外は
+/// すべて `done` へ振り分ける。逆向き（送れた根の配下だけを `done` へ）にすると、根に一致
+/// しない項目——作成ジョブは根を大文字小文字無視で畳むので `A | a\b` の `a\b` は `A` の配下、
+/// シェルの作り直し（#2344）で根が別名になった項目——が `rest` へ落ち、`done` のやり直しが
+/// ごみ箱へ送った配下を作り直さない（`done` の項目が 0 件なら、何も作らずに成功して取り消せない
+/// 記録が積まれる）。`done` へ多めに入れても、既に在る段はやり直しがスキップし、根は実績から
+/// 作り直すので害は無い。配下の判定は作成ジョブと同じ
+/// [`is_within_ignoring_case`](crate::application::job_manager::is_within_ignoring_case)。
 ///
 /// 一括作成はタグを動かさないので、`tag_changes` は残す側（`rest`）へ寄せる。
 fn split_create_dirs_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
@@ -1760,10 +1766,14 @@ fn split_create_dirs_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hist
     if rest_roots.is_empty() {
         return HistoryOutcome::Whole;
     }
-    let (done_entries, rest_entries): (Vec<Vec<String>>, Vec<Vec<String>>) =
+    let (rest_entries, done_entries): (Vec<Vec<String>>, Vec<Vec<String>>) =
         entries.iter().cloned().partition(|segments| {
-            let path = segments.iter().fold(parent.clone(), |p, s| p.join(s));
-            done_roots.iter().any(|r| path.starts_with(r))
+            let path = segments.iter().fold(parent.clone(), |p, s| {
+                crate::domain::fs_boundary_path::join_child(&p, s)
+            });
+            rest_roots
+                .iter()
+                .any(|r| crate::application::job_manager::is_within_ignoring_case(&path, r))
         });
     let part = |entries, created_roots, tag_changes| HistoryEntry {
         record: OperationRecord::CreateDirs {
@@ -2579,9 +2589,10 @@ impl UndoState {
                     self.redo_stack.clear();
                 }
             }
-            // 一括リネームの部分失敗は、前向きが部分成功を実績の 1 バッチとして積む
-            // （`build_batch_rename_record`）のと対称に、実際に動いた分だけが向こうのスタックへ
-            // 移り、残りが元のスタックに残る（#2358）。判定は `follow_tags` と同じ
+            // 項目ごとの済み／未済が実績から分かる記録（一括リネーム・リンクの Undo・複製・
+            // 一括作成とショートカットの Undo）の部分失敗は、前向きが部分成功を実績の 1 バッチ
+            // として積む（`build_batch_rename_record`）のと対称に、実際に動いた分だけが向こうの
+            // スタックへ移り、残りが元のスタックに残る（#2358 / #2492）。判定は `follow_tags` と同じ
             // `split_history_outcome`。
             JobHistoryContext::Undo(done) => {
                 let to_redo = |done: HistoryEntry| {
@@ -2756,8 +2767,8 @@ impl UndoController {
     ///   成否に関わらず実績のぶんだけ追うのは、部分失敗でも実際に動いたものは動いたから。
     /// - **Undo / Redo**: 積まれているレコードが持つ実績を、逆向き／同じ向きへ当て直す。
     ///   ここで導出をやり直さないのが要点（[`HistoryEntry`] のドキュメント参照）。失敗時は
-    ///   実体が動いていないので、ストアにも触らない（一括リネームの部分失敗だけは、動いた
-    ///   項目の分を当てる。[`split_history_outcome`]）。
+    ///   実体が動いていないので、ストアにも触らない（[`split_history_outcome`] が `Partial` を
+    ///   返す部分失敗だけは、動いた項目の分を当てる）。
     fn follow_tags(
         state: &mut WindowState,
         job_id: JobId,
@@ -2773,8 +2784,8 @@ impl UndoController {
         // 計画と違ったら、その分だけ実名へ直してから当てる（#2353）。
         //
         // 当てる範囲は `apply_completion` と同じ `split_history_outcome` で決める（片方だけだと
-        // スタックとタグがずれる。`history_tag_changes` と同じ理由）。一括リネームの部分失敗は、
-        // 実際に動いた項目の分だけ当てる（#2358）。
+        // スタックとタグがずれる。`history_tag_changes` と同じ理由）。部分失敗（`Partial`）は、
+        // 実際に動いた項目の分だけ当てる（#2358 / #2492）。
         let applicable = |e: &HistoryEntry, reverse: bool| {
             let changes = match split_history_outcome(e, reverse, success, undo_info) {
                 HistoryOutcome::Whole => history_tag_changes(e, reverse, undo_info),
@@ -7706,6 +7717,161 @@ mod tests {
             split_history_outcome(&entry, true, false, Some(&trash_undo_info(&[]))),
             HistoryOutcome::Unchanged
         ));
+        assert!(matches!(
+            split_history_outcome(
+                &entry,
+                true,
+                false,
+                Some(&trash_undo_info(&[
+                    "C:\\dir\\a.txt.lnk",
+                    "C:\\dir\\b.txt.lnk"
+                ]))
+            ),
+            HistoryOutcome::Whole
+        ));
+    }
+
+    /// #2492: 一括作成の Undo の部分失敗を完了処理に通すと、送れた根は Redo 側、残った根は
+    /// Undo 側に積まれる。作成ジョブは根を大文字小文字無視で畳むので、`A | a\b | C` の
+    /// `a\b` は根 `A` の配下——`Path::starts_with` で引くと `a\b` が残り側へ落ち、`A` の
+    /// やり直しがごみ箱へ送った `A\b` を作り直さない。分けた後の次の `Z` は残った `C` だけを見る。
+    #[test]
+    fn partial_create_dirs_undo_keeps_case_folded_entries_with_their_root() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending.insert(
+            id,
+            JobHistoryContext::Undo(
+                OperationRecord::CreateDirs {
+                    // A はごみ箱へ送られ、C だけが残っている。
+                    fs: local_with(vec!["C:\\dir\\C"]),
+                    parent: PathBuf::from("C:\\dir"),
+                    entries: vec![
+                        vec!["A".to_string()],
+                        vec!["a".to_string(), "b".to_string()],
+                        vec!["C".to_string()],
+                    ],
+                    created_roots: vec![PathBuf::from("C:\\dir\\A"), PathBuf::from("C:\\dir\\C")],
+                }
+                .into(),
+            ),
+        );
+        s.apply_completion(id, false, Some(trash_undo_info(&["C:\\dir\\A"])), vec![]);
+        let parts = |r: &OperationRecord| match r {
+            OperationRecord::CreateDirs {
+                entries,
+                created_roots,
+                ..
+            } => (entries.clone(), created_roots.clone()),
+            _ => panic!("CreateDirs であること"),
+        };
+        assert_eq!(s.redo_stack.len(), 1);
+        assert_eq!(
+            parts(&s.redo_stack[0].record),
+            (
+                vec![
+                    vec!["A".to_string()],
+                    vec!["a".to_string(), "b".to_string()]
+                ],
+                vec![PathBuf::from("C:\\dir\\A")]
+            ),
+            "a\\b は A と一緒にやり直す"
+        );
+        assert_eq!(s.undo_stack.len(), 1);
+        let rest = &s.undo_stack[0].record;
+        assert_eq!(
+            parts(rest),
+            (
+                vec![vec!["C".to_string()]],
+                vec![PathBuf::from("C:\\dir\\C")]
+            )
+        );
+        assert!(
+            targets_present(rest, HistoryDirection::Undo),
+            "次の Z は残った C を取り消せる"
+        );
+
+        // 逆に A が残り C が送れたなら、a\b は A と一緒に Undo 側に残る（配下の判定が大文字
+        // 小文字を区別すると a\b が C の側へ流れ、残った A の記録から外れる）。
+        let entry: HistoryEntry = OperationRecord::CreateDirs {
+            fs: local_with(vec![]),
+            parent: PathBuf::from("C:\\dir"),
+            entries: vec![
+                vec!["A".to_string()],
+                vec!["a".to_string(), "b".to_string()],
+                vec!["C".to_string()],
+            ],
+            created_roots: vec![PathBuf::from("C:\\dir\\A"), PathBuf::from("C:\\dir\\C")],
+        }
+        .into();
+        let info = trash_undo_info(&["C:\\dir\\C"]);
+        let HistoryOutcome::Partial { done, rest } =
+            split_history_outcome(&entry, true, false, Some(&info))
+        else {
+            panic!("Partial であること");
+        };
+        assert_eq!(
+            parts(&done.record),
+            (
+                vec![vec!["C".to_string()]],
+                vec![PathBuf::from("C:\\dir\\C")]
+            )
+        );
+        assert_eq!(
+            parts(&rest.record),
+            (
+                vec![
+                    vec!["A".to_string()],
+                    vec!["a".to_string(), "b".to_string()]
+                ],
+                vec![PathBuf::from("C:\\dir\\A")]
+            ),
+            "a\\b は残った A と一緒に Undo 側"
+        );
+    }
+
+    /// #2492: ショートカットの Undo の部分失敗を完了処理に通すと、送れた `.lnk` は Redo 側、
+    /// 残った `.lnk` は Undo 側に積まれ、次の `Z` は残りだけを見る。
+    #[test]
+    fn partial_shortcut_undo_stacks_trashed_and_rest() {
+        let items = vec![
+            (
+                PathBuf::from("C:\\t\\a.txt"),
+                PathBuf::from("C:\\dir\\a.txt.lnk"),
+            ),
+            (
+                PathBuf::from("C:\\t\\b.txt"),
+                PathBuf::from("C:\\dir\\b.txt.lnk"),
+            ),
+        ];
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending.insert(
+            id,
+            JobHistoryContext::Undo(
+                OperationRecord::Shortcut {
+                    fs: local_with(vec!["C:\\dir\\b.txt.lnk"]),
+                    items: items.clone(),
+                }
+                .into(),
+            ),
+        );
+        s.apply_completion(
+            id,
+            false,
+            Some(trash_undo_info(&["C:\\dir\\a.txt.lnk"])),
+            vec![],
+        );
+        let lnks = |r: &OperationRecord| match r {
+            OperationRecord::Shortcut { items, .. } => items.clone(),
+            _ => panic!("Shortcut であること"),
+        };
+        assert_eq!(s.redo_stack.len(), 1);
+        assert_eq!(lnks(&s.redo_stack[0].record), vec![items[0].clone()]);
+        assert_eq!(s.undo_stack.len(), 1);
+        let rest = &s.undo_stack[0].record;
+        assert_eq!(lnks(rest), vec![items[1].clone()]);
+        assert!(targets_present(rest, HistoryDirection::Undo));
     }
 
     /// #2487: 分割と着地の付け替えが重なる部分失敗——a は一時名に着地し、b は `AlreadyExists` で
