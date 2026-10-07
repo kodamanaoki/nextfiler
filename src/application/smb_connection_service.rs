@@ -44,8 +44,8 @@ pub fn is_smb_auth_failure(e: &AppError) -> bool {
 /// 1244 は開発機の NAS が存在しない共有へ資格情報なしで返した値（#2491。他の条件で返るかは未実測）。
 /// 31 は、その 1244 のあと 1 分足らずのあいだ、同じサーバー名への資格情報なしの試行にサーバーへ
 /// 行かずに返った値（共有名が違っても 31。資格情報付きの試行はサーバーまで届いた, #2497）。31 は
-/// 汎用の失敗で他の原因でも返るが、ここは新規の接続先への自動接続だけなので、ダイアログを出しても
-/// 直す手段が増えるだけで害は無い。
+/// 汎用の失敗で他の原因でも返るが、ここは新規の接続先への自動接続だけなので、ダイアログへ回す。
+/// ただし 31 の期間中に直るのは資格情報を入れたときだけで、資格情報なしの［接続］は再び 31 になる。
 /// いずれも新規の接続先なので、ダイアログで共有名も資格情報も直せる。［再接続］の分岐
 /// （[`is_smb_auth_failure`]）には足さない——保存済みの接続先にとっては、観測した意味（共有の
 /// 消失・直前の失敗の残り）では資格情報の再入力で直らない。
@@ -837,7 +837,7 @@ mod tests {
     /// needs_connect_dialog(): 認証系に加え、共有名の誤り（67 / 1244, #2491）と、その直後の失敗の残り
     /// （31, #2497）も接続ダイアログへ回す
     #[test]
-    fn needs_connect_dialog_includes_share_not_found_and_not_authenticated() {
+    fn needs_connect_dialog_includes_share_not_found_not_authenticated_and_gen_failure() {
         let conn = |code: Option<u32>| AppError::SmbConnectionError {
             message: "m".into(),
             win32_code: code,
