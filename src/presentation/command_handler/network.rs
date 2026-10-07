@@ -761,6 +761,11 @@ mod tests {
             smb_connect_target(Some(r"\\SRV\Share\sub"), "srv", "SHARE"),
             r"\\SRV\Share\sub"
         );
+        // `navigate_to` は区切りを揃える前の入力のまま来る（navigation.rs の `path_str` / `target_path`）
+        assert_eq!(
+            smb_connect_target(Some("//srv/share/sub"), "srv", "share"),
+            "//srv/share/sub"
+        );
     }
 
     /// smb_connect_target(): ダイアログで共有名かサーバー名を書き換えたら、接続した共有のルートへ（#2503）
