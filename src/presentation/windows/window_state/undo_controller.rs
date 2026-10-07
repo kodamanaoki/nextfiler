@@ -1414,6 +1414,9 @@ fn rebuild_undone_record(
 ///
 /// アクセス権の控え（キーは出所）も戻しの着地へ付け替える。書き戻しは着地のパスで突き合わせる
 /// ので、次の戻しが着く `src` と同じパスでないと当たらない。
+///
+/// 名前は**パスが実名を語る側からだけ**導く（[`path_name`]）。クラウド側は着地の ID が変わる
+/// だけで名前は変わらないので、ID を名前として配置へ入れない。
 fn rebuild_move_landings(
     record: OperationRecord,
     info: &TransferUndoInfo,
@@ -1462,19 +1465,40 @@ fn rebuild_move_landings(
             }
         }
     }
-    for (i, _, at) in landed {
+    for (i, before, at) in landed {
         if undo {
             items[i].0 = at;
         } else {
             items[i].1 = at;
         }
         let (src, dest) = &items[i];
-        placements
-            .dest_names
-            .insert(src.clone(), name_of(dest, String::new()));
-        undo_placements
-            .dest_names
-            .insert(dest.clone(), name_of(src, String::new()));
+        let src_name = |p: &Path| path_name(&src_fs, p);
+        let dest_name = |p: &Path| path_name(&dest_fs, p);
+        // 着いた側から始める操作（戻しならやり直し、やり直しなら次の戻し）は、反対側の記録の
+        // 名前で着かせる。反対側の名前を導けなければ、付け替えた元の配置、それも無ければ
+        // 着く前の名前（利用者が元々付けていた名前）。
+        // 着いた側へ向かう操作は、着地の名前で着かせる（導けなければ触らない）。
+        if undo {
+            let forward = dest_name(dest)
+                .or_else(|| placements.dest_names.get(src).cloned())
+                .or_else(|| src_name(&before));
+            if let Some(name) = forward {
+                placements.dest_names.insert(src.clone(), name);
+            }
+            if let Some(name) = src_name(src) {
+                undo_placements.dest_names.insert(dest.clone(), name);
+            }
+        } else {
+            let back = src_name(src)
+                .or_else(|| undo_placements.dest_names.get(dest).cloned())
+                .or_else(|| dest_name(&before));
+            if let Some(name) = back {
+                undo_placements.dest_names.insert(dest.clone(), name);
+            }
+            if let Some(name) = dest_name(dest) {
+                placements.dest_names.insert(src.clone(), name);
+            }
+        }
     }
     OperationRecord::Move {
         src_fs,
@@ -1486,6 +1510,18 @@ fn rebuild_move_landings(
         undo_placements,
         acl_snapshots,
     }
+}
+
+/// `path` の末尾を、その項目の**名前**として使ってよいときだけ返す（#2496）。
+///
+/// 名前として使えるのは、境界パスの末尾が実名を語るローカル FS だけ。Google Drive / Box の
+/// 境界パスの末尾は ID で、URL 型のクラウドはパーセントエンコード済み（#2033）。それを配置の
+/// `dest_name` に入れると、転送（`copy_one_item`）が実名（`item.name`）より優先して、戻った
+/// ファイルの名前が ID に化ける。クラウドでは衝突が無くても、やり直しのたびに ID が変わって
+/// 着地が記録と食い違うので、この経路を必ず通る。
+fn path_name(fs: &Arc<dyn FileSystem>, path: &Path) -> Option<String> {
+    fs.as_shell_actionable()?;
+    path.file_name().map(|n| n.to_string_lossy().into_owned())
 }
 
 /// `map` のキーを `renames`（旧キー → 新キー）どおりに付け替える（#2496）。**全部を取り出して
@@ -9472,6 +9508,86 @@ mod tests {
                 .get(&p("C:\\src\\a (3).txt"))
                 .map(String::as_str),
             Some("a (2).txt")
+        );
+    }
+
+    /// #2496（PR#2501 レビュー P2）: クラウド側の着地は ID が変わるだけで、パスの末尾は名前では
+    /// ない。やり直し・戻しで ID が変わっても、ID を名前として配置へ入れない（入れると
+    /// `copy_one_item` が実名より優先し、戻ったファイルの名前が ID に化ける）。ローカル側の
+    /// 名前は従来どおり実名で入る。
+    #[test]
+    fn a_cloud_landing_does_not_turn_its_id_into_a_name() {
+        let p = |s: &str| PathBuf::from(s);
+        let cloud: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let names = |r: &OperationRecord| match r {
+            OperationRecord::Move {
+                items,
+                placements,
+                undo_placements,
+                ..
+            } => (
+                items[0].clone(),
+                placements.dest_names.clone(),
+                undo_placements.dest_names.clone(),
+            ),
+            _ => panic!("Move が返るべき"),
+        };
+
+        // local → Drive の移動のやり直し。宛先の ID が変わる。
+        let to_cloud = HistoryEntry::from(OperationRecord::Move {
+            src_fs: local_fs(),
+            dest_fs: cloud.clone(),
+            dest_dir: p("gdrive://folder"),
+            items: vec![(p("C:\\src\\a.txt"), p("gdrive://old_id"))],
+            src_parent: p("C:\\src"),
+            placements: ItemPlacements::default(),
+            undo_placements: ItemPlacements::default(),
+            acl_snapshots: Vec::new(),
+        });
+        let mut info = renamed_info(0, false);
+        info.items = vec![(p("C:\\src\\a.txt"), p("gdrive://new_id"))];
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Redo(to_cloud), true, Some(info));
+        let (item, forward, back) = names(&s.undo_stack[0].record);
+        assert_eq!(item, (p("C:\\src\\a.txt"), p("gdrive://new_id")));
+        assert!(
+            forward.values().all(|n| n != "new_id"),
+            "ID が名前になった: {forward:?}"
+        );
+        assert_eq!(
+            back.get(&p("gdrive://new_id")).map(String::as_str),
+            Some("a.txt")
+        );
+
+        // Drive → local の移動の戻し。出所の ID が変わる。
+        let from_cloud = HistoryEntry::from(OperationRecord::Move {
+            src_fs: cloud,
+            dest_fs: local_fs(),
+            dest_dir: p("C:\\dst"),
+            items: vec![(p("gdrive://old_id"), p("C:\\dst\\a.txt"))],
+            src_parent: p("gdrive://folder"),
+            placements: ItemPlacements::default(),
+            undo_placements: ItemPlacements::default(),
+            acl_snapshots: Vec::new(),
+        });
+        let mut info = renamed_info(0, false);
+        info.items = vec![(p("C:\\dst\\a.txt"), p("gdrive://new_id"))];
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Undo(from_cloud),
+            true,
+            Some(info),
+        );
+        let (item, forward, back) = names(&s.redo_stack[0].record);
+        assert_eq!(item, (p("gdrive://new_id"), p("C:\\dst\\a.txt")));
+        assert!(
+            back.values().all(|n| n != "new_id"),
+            "ID が名前になった: {back:?}"
+        );
+        assert_eq!(
+            forward.get(&p("gdrive://new_id")).map(String::as_str),
+            Some("a.txt")
         );
     }
 
