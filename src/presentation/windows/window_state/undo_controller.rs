@@ -1170,7 +1170,7 @@ fn subset(
 ///
 /// 複製（Duplicate）も前向きと同じ [`build_duplicate_record`] で確定する（#2487）。
 ///
-/// 移動（Move）は別名に着地した項目の宛先を実績で直す（[`rebuild_redone_move`]。#2496）。
+/// 移動（Move）は別名に着地した項目の宛先を実績で直す（[`rebuild_move_landings`]。#2496）。
 ///
 /// それ以外（テンプレート / copy …）は宛先が変わらない、あるいは
 /// そもそも実績を載せないため、そのまま返す。WindowState を介さない純粋ロジック。
@@ -1337,7 +1337,7 @@ fn rebuild_redo_record(
             }
         }
         record @ OperationRecord::Move { .. } => match &undo_info {
-            Some(info) => rebuild_redone_move(record, info),
+            Some(info) => rebuild_move_landings(record, info, false),
             None => record,
         },
         other => other,
@@ -1393,88 +1393,88 @@ fn rebuild_undone_record(
         // 移動の戻しも衝突回避（OS の確認で［両方残す］）で別名に着地しうる（#2496）。戻し先に
         // 利用者が元の名前の項目を作っていると、戻った実体は `a (2).txt` で、古い `src` のままだと
         // 次の Redo が**利用者の `a.txt` の方**を移動する。出所を実際の着地へ直す。
-        OperationRecord::Move {
-            src_fs,
-            dest_fs,
-            dest_dir,
-            mut items,
-            src_parent,
-            mut placements,
-            undo_placements,
-            acl_snapshots,
-        } => {
-            let actual = actual_index(info);
-            for (src, dest) in &mut items {
-                let Some(landed) = actual.get(dest.as_path()) else {
-                    continue;
-                };
-                if *landed == src {
-                    continue;
-                }
-                // やり直しは元の名前で宛先へ戻す（記録の `dest` と食い違わせない）。
-                let name = placements
-                    .dest_names
-                    .remove(src.as_path())
-                    .unwrap_or_else(|| name_of(src, String::new()));
-                placements.dest_names.insert((*landed).clone(), name);
-                rekey(&mut placements.rel_dirs, src, landed);
-                *src = (*landed).clone();
-            }
-            OperationRecord::Move {
-                src_fs,
-                dest_fs,
-                dest_dir,
-                items,
-                src_parent,
-                placements,
-                undo_placements,
-                acl_snapshots,
-            }
-        }
+        record @ OperationRecord::Move { .. } => rebuild_move_landings(record, info, true),
         other => other,
     }
 }
 
-/// `map` の `from` の値を `to` へ付け替える（配置のキーを実際の着地へ直す, #2496）。
-fn rekey<V>(map: &mut HashMap<PathBuf, V>, from: &Path, to: &Path) {
-    if let Some(v) = map.remove(from) {
-        map.insert(to.to_path_buf(), v);
-    }
-}
-
-/// 移動のやり直しが別名に着地した項目の宛先を実績で直す（#2496）。[`rebuild_undone_record`] の
-/// Move と対称——やり直しの後に利用者が宛先へ同じ名前の項目を作っていると、着地は `a (2).txt`
-/// で、古い `dest` のままだと次の Undo が**利用者の `a.txt` の方**を戻す。戻し先の配置
-/// （`undo_placements`、宛先キー）も付け替え、戻しは元の名前で出所へ着くようにする。
-fn rebuild_redone_move(record: OperationRecord, info: &TransferUndoInfo) -> OperationRecord {
+/// 移動の戻し（`undo = true`）/ やり直しが別名に着地した項目を、実績で作り直す（#2496）。
+///
+/// 戻し先・宛先に利用者が同じ名前の項目を作っていると、OS の確認で［両方残す］を選んだ着地は
+/// `a (2).txt` になる。記録が古いパスのままだと、次の操作が**利用者の `a.txt` の方**を動かす。
+///
+/// 作り直した後の記録は**実体の在りかそのもの**を語る: `items` の着いた側（戻しなら `src`、
+/// やり直しなら `dest`）を着地へ直し、配置の名前も「やり直しはちょうど `dest` へ、戻しは
+/// ちょうど `src` へ着く」ようにそろえる。片側だけ直すと、次の戻し・やり直しがまた元の名前を
+/// 狙って利用者の項目と衝突する（そこで［置き換え］を選ぶと利用者の項目が失われる）。
+///
+/// 配置のキーの付け替えは**全項目ぶんを取り出してから入れ直す**。1 件ずつ付け替えると、
+/// ある項目の着地（`a (2).txt`）が同じ記録の別の項目の現在のキーと同じとき、後の取り出しが
+/// 先に入れた値を奪って名前が入れ替わる。
+///
+/// アクセス権の控え（キーは出所）も戻しの着地へ付け替える。書き戻しは着地のパスで突き合わせる
+/// ので、次の戻しが着く `src` と同じパスでないと当たらない。
+fn rebuild_move_landings(
+    record: OperationRecord,
+    info: &TransferUndoInfo,
+    undo: bool,
+) -> OperationRecord {
     let OperationRecord::Move {
         src_fs,
         dest_fs,
         dest_dir,
         mut items,
         src_parent,
-        placements,
+        mut placements,
         mut undo_placements,
-        acl_snapshots,
+        mut acl_snapshots,
     } = record
     else {
         return record;
     };
     let actual = actual_index(info);
-    for (src, dest) in &mut items {
-        let Some(landed) = actual.get(src.as_path()) else {
-            continue;
-        };
-        if *landed == dest {
-            continue;
+    // (項目の番号, 記録上の着いた側, 実際の着地)
+    let landed: Vec<(usize, PathBuf, PathBuf)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (src, dest))| {
+            let (sent, arrived) = if undo { (dest, src) } else { (src, dest) };
+            let at = actual.get(sent.as_path())?;
+            (*at != arrived).then(|| (i, arrived.clone(), (*at).clone()))
+        })
+        .collect();
+    let renames: Vec<(PathBuf, PathBuf)> = landed
+        .iter()
+        .map(|(_, from, to)| (from.clone(), to.clone()))
+        .collect();
+    // 着いた側をキーに持つ配置を付け替える（戻しは前向き＝出所キー、やり直しは戻し先＝宛先キー）。
+    let keyed = if undo {
+        &mut placements
+    } else {
+        &mut undo_placements
+    };
+    rekey_all(&mut keyed.rel_dirs, &renames);
+    rekey_all(&mut keyed.dest_names, &renames);
+    if undo {
+        for snapshot in &mut acl_snapshots {
+            if let Some((_, to)) = renames.iter().find(|(from, _)| *from == snapshot.path) {
+                snapshot.path = to.clone();
+            }
         }
-        let name = undo_placements
+    }
+    for (i, _, at) in landed {
+        if undo {
+            items[i].0 = at;
+        } else {
+            items[i].1 = at;
+        }
+        let (src, dest) = &items[i];
+        placements
             .dest_names
-            .remove(dest.as_path())
-            .unwrap_or_else(|| name_of(dest, String::new()));
-        undo_placements.dest_names.insert((*landed).clone(), name);
-        rekey(&mut undo_placements.rel_dirs, dest, landed);
-        *dest = (*landed).clone();
+            .insert(src.clone(), name_of(dest, String::new()));
+        undo_placements
+            .dest_names
+            .insert(dest.clone(), name_of(src, String::new()));
     }
     OperationRecord::Move {
         src_fs,
@@ -1486,6 +1486,16 @@ fn rebuild_redone_move(record: OperationRecord, info: &TransferUndoInfo) -> Oper
         undo_placements,
         acl_snapshots,
     }
+}
+
+/// `map` のキーを `renames`（旧キー → 新キー）どおりに付け替える（#2496）。**全部を取り出して
+/// から入れ直す**——1 件ずつだと、新キーが別の項目の旧キーと同じとき値を奪い合う。
+fn rekey_all<V>(map: &mut HashMap<PathBuf, V>, renames: &[(PathBuf, PathBuf)]) {
+    let taken: Vec<(PathBuf, V)> = renames
+        .iter()
+        .filter_map(|(from, to)| map.remove(from).map(|v| (to.clone(), v)))
+        .collect();
+    map.extend(taken);
 }
 
 /// Undo（`undo = true`）/ Redo の完了で**実際に当てるべき**タグの付け替え（#2353）。
@@ -1629,7 +1639,7 @@ enum HistoryOutcome {
     /// 記録の全体が動いた（成功、または失敗でも全項目が済んでいた）。
     Whole,
     /// 記録の一部だけが動いた（一括リネームの Undo / Redo・リンクの Undo・複製の Undo / Redo・
-    /// 一括作成とショートカットの Undo）。`done` は
+    /// 一括作成とショートカットの Undo・移動の Undo / Redo）。`done` は
     /// 向こう側のスタックへ、`rest` は元のスタックへ。
     Partial {
         done: Box<HistoryEntry>,
@@ -9279,11 +9289,13 @@ mod tests {
     }
 
     /// #2496: 戻しが別名（OS の［両方残す］）に着地したら、Redo の出所をその着地へ直す。古い
-    /// 出所のままだと次の `Y` が**利用者が作った同名の項目**を移動する。やり直しは元の名前で
-    /// 宛先へ戻るよう、前向きの配置も着地のキーへ付け替える。成功・部分失敗のどちらでも。
+    /// 出所のままだと次の `Y` が**利用者が作った同名の項目**を移動する。記録は実体の在りかを
+    /// 語る——やり直しはちょうど記録の宛先へ（前向きの配置を着地のキーへ付け替える）、次の戻しは
+    /// ちょうど着地へ（戻し先の名前を着地の名前に）着く。アクセス権の控えも着地へ付け替える
+    /// （書き戻しは着地のパスで突き合わせる）。成功・部分失敗のどちらでも。
     #[test]
     fn move_undo_renamed_landing_rebuilds_redo_source() {
-        let landed = PathBuf::from("C:\\src\\s1\\a1 (2).txt");
+        let landed = PathBuf::from("C:\\src\\a1 (2).txt");
         for success in [true, false] {
             let mut s = UndoState::default();
             let done: &[usize] = if success { &[0, 1, 2] } else { &[0] };
@@ -9291,11 +9303,15 @@ mod tests {
                 &mut s,
                 JobHistoryContext::Undo(move3(Vec::new(), None)),
                 success,
-                Some(move_progress(true, done, &[(0, "C:\\src\\s1\\a1 (2).txt")])),
+                Some(move_progress(true, done, &[(0, "C:\\src\\a1 (2).txt")])),
             );
             let redo = s.redo_stack.last().expect("Redo へ積まれる");
             let OperationRecord::Move {
-                items, placements, ..
+                items,
+                placements,
+                undo_placements,
+                acl_snapshots,
+                ..
             } = &redo.record
             else {
                 panic!("Move が返るべき");
@@ -9310,6 +9326,16 @@ mod tests {
                 Some(&vec!["s1".to_string()])
             );
             assert!(!placements.rel_dirs.contains_key(&src_of(0)));
+            assert_eq!(
+                undo_placements
+                    .dest_names
+                    .get(&dest_of(0))
+                    .map(String::as_str),
+                Some("a1 (2).txt"),
+                "次の戻しがまた元の名前を狙う"
+            );
+            assert!(acl_snapshots.iter().any(|s| s.path == landed));
+            assert!(acl_snapshots.iter().all(|s| s.path != src_of(0)));
             // 着地が記録どおりの項目は触らない。
             if success {
                 assert_eq!(items[1], (src_of(1), dest_of(1)));
@@ -9322,7 +9348,7 @@ mod tests {
     }
 
     /// #2496: やり直しが別名に着地したら、Undo 側の宛先をその着地へ直す。戻し先の配置（宛先キー）
-    /// も付け替え、戻しは元の名前で出所へ着く。
+    /// も付け替え、戻しはちょうど記録の出所へ、次のやり直しはちょうど着地へ着く。
     #[test]
     fn move_redo_renamed_landing_rebuilds_dest() {
         let landed = PathBuf::from("C:\\dst\\a2 (2).txt");
@@ -9339,6 +9365,7 @@ mod tests {
         );
         let OperationRecord::Move {
             items,
+            placements,
             undo_placements,
             ..
         } = &s.undo_stack.last().expect("Undo へ積まれる").record
@@ -9348,10 +9375,15 @@ mod tests {
         assert_eq!(items[1], (src_of(1), landed.clone()));
         assert_eq!(
             undo_placements.dest_names.get(&landed).map(String::as_str),
-            Some("orig2.txt")
+            Some("a2.txt")
         );
         assert!(!undo_placements.dest_names.contains_key(&dest_of(1)));
-        // 戻し先の名前を持たない項目が別名に着地したら、記録の宛先の名前で戻す。
+        assert_eq!(
+            placements.dest_names.get(&src_of(1)).map(String::as_str),
+            Some("a2 (2).txt"),
+            "次のやり直しがまた元の名前を狙う"
+        );
+        // 戻し先の階層を持つ項目が別名に着地したら、階層ごと着地のキーへ付け替える。
         let mut s = UndoState::default();
         complete_history(
             &mut s,
@@ -9377,6 +9409,69 @@ mod tests {
         assert_eq!(
             undo_placements.rel_dirs.get(&landed),
             Some(&vec!["u1".to_string()])
+        );
+    }
+
+    /// #2496: ある項目の着地（`a (2).txt`）が同じ記録の別の項目の出所と同じでも、配置が項目の
+    /// 間で入れ替わらない（1 件ずつ付け替えると、後の取り出しが先に入れた値を奪う）。
+    #[test]
+    fn move_undo_landing_on_another_items_key_keeps_each_placement() {
+        let p = |s: &str| PathBuf::from(s);
+        let entry = HistoryEntry::from(OperationRecord::Move {
+            src_fs: local_fs(),
+            dest_fs: local_fs(),
+            dest_dir: p("C:\\dst"),
+            items: vec![
+                (p("C:\\src\\a.txt"), p("C:\\dst\\a.txt")),
+                (p("C:\\src\\a (2).txt"), p("C:\\dst\\a (2).txt")),
+            ],
+            src_parent: p("C:\\src"),
+            placements: ItemPlacements {
+                rel_dirs: HashMap::from([
+                    (p("C:\\src\\a.txt"), vec!["r0".to_string()]),
+                    (p("C:\\src\\a (2).txt"), vec!["r1".to_string()]),
+                ]),
+                dest_names: HashMap::new(),
+            },
+            undo_placements: ItemPlacements::default(),
+            acl_snapshots: Vec::new(),
+        });
+        let mut info = renamed_info(0, false);
+        info.items = vec![
+            (p("C:\\dst\\a.txt"), p("C:\\src\\a (2).txt")),
+            (p("C:\\dst\\a (2).txt"), p("C:\\src\\a (3).txt")),
+        ];
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Undo(entry), true, Some(info));
+        let OperationRecord::Move {
+            items, placements, ..
+        } = &s.redo_stack[0].record
+        else {
+            panic!("Move が返るべき");
+        };
+        assert_eq!(items[0].0, p("C:\\src\\a (2).txt"));
+        assert_eq!(items[1].0, p("C:\\src\\a (3).txt"));
+        assert_eq!(
+            placements.rel_dirs.get(&p("C:\\src\\a (2).txt")),
+            Some(&vec!["r0".to_string()])
+        );
+        assert_eq!(
+            placements.rel_dirs.get(&p("C:\\src\\a (3).txt")),
+            Some(&vec!["r1".to_string()])
+        );
+        assert_eq!(
+            placements
+                .dest_names
+                .get(&p("C:\\src\\a (2).txt"))
+                .map(String::as_str),
+            Some("a.txt")
+        );
+        assert_eq!(
+            placements
+                .dest_names
+                .get(&p("C:\\src\\a (3).txt"))
+                .map(String::as_str),
+            Some("a (2).txt")
         );
     }
 
