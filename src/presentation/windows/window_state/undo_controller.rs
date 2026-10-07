@@ -1103,7 +1103,9 @@ fn subset(
 ///
 /// 新規フォルダー（Dir）は前向きと同じ [`build_create_dir_record`] で確定する（#2344）。
 ///
-/// それ以外（テンプレート / Duplicate / copy / move …）は宛先が変わらない、あるいは
+/// 複製（Duplicate）も前向きと同じ [`build_duplicate_record`] で確定する（#2487）。
+///
+/// それ以外（テンプレート / copy / move …）は宛先が変わらない、あるいは
 /// そもそも実績を載せないため、そのまま返す。WindowState を介さない純粋ロジック。
 fn rebuild_redo_record(
     record: OperationRecord,
@@ -1189,6 +1191,20 @@ fn rebuild_redo_record(
             parent,
             entries,
         },
+        // 複製のやり直し（#2487）も前向きと同じ確定（`build_duplicate_record`）を通す。ローカルの
+        // 複製は一時名からの改名に失敗すると一時名のまま完成品を返すので、記録の `created` のまま
+        // だと次の Undo が**その名前を後から使った別の項目**を消しに行く。実績が無い・空なら
+        // （通知を載せない経路・契約違反）元の記録を保つ（Undo 対象を取りこぼさない）。
+        OperationRecord::Duplicate { fs, items } => {
+            let pending = PendingDuplicate {
+                fs: fs.clone(),
+                items: items.iter().map(|i| i.item.clone()).collect(),
+            };
+            match undo_info.and_then(|info| build_duplicate_record(pending, Some(info))) {
+                Some(rebuilt) => rebuilt,
+                None => OperationRecord::Duplicate { fs, items },
+            }
+        }
         OperationRecord::BatchRename { fs, mut undo } => {
             if let Some(info) = &undo_info {
                 // やり直しは `old_path -> new_name`（`to_redo_plan`）なので実績の旧パスは `old_path`。
@@ -1317,6 +1333,11 @@ fn history_tag_changes(
     let Some(info) = undo_info else {
         return entry.tag_changes.clone();
     };
+    // 複製のやり直しの着地も記録と違いうる（#2487。一時名のまま完成品が返る）。写したタグは
+    // 実際の着地へ当てる——記録どおりだと、その名前を後から使った別の項目にタグが付く。
+    if !undo && let OperationRecord::Duplicate { items, .. } = &entry.record {
+        return retarget_duplicate_landings(&entry.tag_changes, items, info);
+    }
     let actual = actual_index(info);
     let landing = |from: &Path, depart_name: &str, planned: &str| {
         let actual = actual
@@ -1361,6 +1382,68 @@ fn history_tag_changes(
     tag_follow::retarget_landings(&entry.tag_changes, &renames, !undo)
 }
 
+/// 複製 1 件の生成物 `created` の同一性キー（タグの付与の頂点）。導けない（フラット ID の
+/// クラウド等）なら `None`——そのときは前向きでもタグを写していない（`TagFollowPlan::Duplicate`
+/// が同じ関数で宛先キーを組む）。
+fn duplicate_top_key(item: &DuplicateRecordItem, created: &Path) -> Option<String> {
+    crate::application::navigator::transferred_identity_key(&item.item.dest_dir, &[], created)
+}
+
+/// 複製の項目について、記録の生成物 `created` と実績の生成物が違うものの `(計画上の頂点キー,
+/// 実際の頂点キー)`（#2487）。実績に現れない項目・同じ着地・キーを導けない項目は含めない。
+fn duplicate_landing_tops(
+    items: &[DuplicateRecordItem],
+    info: &TransferUndoInfo,
+) -> Vec<(String, String)> {
+    items
+        .iter()
+        .filter_map(|i| {
+            let (_, actual) = info.items.iter().find(|(src, _)| *src == i.item.source)?;
+            if *actual == i.created {
+                return None;
+            }
+            Some((
+                duplicate_top_key(i, &i.created)?,
+                duplicate_top_key(i, actual)?,
+            ))
+        })
+        .collect()
+}
+
+/// 複製のやり直しで写すタグの宛先キーを、着地が記録と違った項目だけ実際の着地へ直す（#2487）。
+/// 写す変更（`Copied`）とその打ち消し（`Forgotten`）が対象で、複製は付け替え（`Moved`）を作らない。
+fn retarget_duplicate_landings(
+    changes: &[TagKeyChange],
+    items: &[DuplicateRecordItem],
+    info: &TransferUndoInfo,
+) -> Vec<TagKeyChange> {
+    let tops = duplicate_landing_tops(items, info);
+    if tops.is_empty() {
+        return changes.to_vec();
+    }
+    let rebase = |key: &String| {
+        tops.iter()
+            .find_map(|(planned, actual)| {
+                crate::application::navigator::rebase_identity_key(key, planned, actual)
+            })
+            .unwrap_or_else(|| key.clone())
+    };
+    changes
+        .iter()
+        .map(|c| match c {
+            TagKeyChange::Copied { to, tags } => TagKeyChange::Copied {
+                to: rebase(to),
+                tags: tags.clone(),
+            },
+            TagKeyChange::Forgotten { key, tags } => TagKeyChange::Forgotten {
+                key: rebase(key),
+                tags: tags.clone(),
+            },
+            moved @ TagKeyChange::Moved { .. } => moved.clone(),
+        })
+        .collect()
+}
+
 /// 実績の `(旧パス, 新パス)` 対を旧パスで引く索引。一括リネームで項目ごとに実績を線形探索すると
 /// 項目数 × 実績数になる（#2042 と同じ型）ので、1 回組んでから引く。
 fn actual_index(info: &TransferUndoInfo) -> HashMap<&Path, &PathBuf> {
@@ -1376,7 +1459,8 @@ enum HistoryOutcome {
     Unchanged,
     /// 記録の全体が動いた（成功、または失敗でも全項目が済んでいた）。
     Whole,
-    /// 一括リネームの一部だけが動いた。`done` は向こう側のスタックへ、`rest` は元のスタックへ。
+    /// 記録の一部だけが動いた（一括リネームの Undo / Redo・リンクの Undo・複製の Redo）。`done` は
+    /// 向こう側のスタックへ、`rest` は元のスタックへ。
     Partial {
         done: Box<HistoryEntry>,
         rest: Box<HistoryEntry>,
@@ -1385,7 +1469,7 @@ enum HistoryOutcome {
 
 /// Undo（`undo = true`）/ Redo の完了を、記録の動かし方へ分類する（#2358）。
 ///
-/// 成功は記録の全体が動いた（`Whole`）。失敗のとき、`BatchRename` だけは実績
+/// 成功は記録の全体が動いた（`Whole`）。失敗のとき、たとえば `BatchRename` は実績
 /// （`TransferUndoInfo::items`）から**項目ごとの済み／未済**が分かる。前向きの一括リネームが
 /// 部分成功を実績の 1 バッチとして積む（`build_batch_rename_record`）のと対称に、実際に動いた
 /// 分だけを向こう側のスタックへ移し、残りを元のスタックへ残す。全体を元へ戻すと、戻せなかった
@@ -1397,6 +1481,7 @@ enum HistoryOutcome {
 /// 0 件は `Unchanged`、全件は `Whole`（キャンセルが最後の項目の後に立った等。成功と同じ扱い）。
 ///
 /// リンク作成の Undo も、照合できずに残した項目があれば同じく分ける（[`split_link_undo`]。#2369）。
+/// 複製の Redo も、作り直せた項目と作れなかった項目を分ける（[`split_duplicate_redo`]。#2487）。
 ///
 /// タグの変更は `tag_spans`（項目ごとの件数。entries と同順・合計が `tag_changes.len()`）が
 /// 整合するときだけ各項目の区間で振り分ける。整合しないと、区切りが無くてどの変更が戻った
@@ -1428,6 +1513,11 @@ fn split_history_outcome(
         && !info.items.is_empty()
     {
         return HistoryOutcome::Whole;
+    }
+    if let (false, Some(info)) = (undo, info)
+        && let OperationRecord::Duplicate { .. } = &entry.record
+    {
+        return split_duplicate_redo(entry, info);
     }
     let (OperationRecord::BatchRename { fs, undo: batch }, Some(info)) = (&entry.record, info)
     else {
@@ -1552,6 +1642,63 @@ fn split_link_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
     HistoryOutcome::Partial {
         done: Box::new(part(done, Vec::new())),
         rest: Box::new(part(rest, entry.tag_changes.clone())),
+    }
+}
+
+/// 複製の Redo が失敗で終わったときの記録の分け方（#2487）。
+///
+/// 複製ジョブは 1 件の失敗で残りを捨てず、成否に関わらず作れた分を実績（`(複製元, 生成物)`）に
+/// 載せる。Undo の後に利用者が片方と同じ名前の項目を作っていると、やり直しは 1 件だけ作り直して
+/// もう 1 件が `AlreadyExists` で失敗する。記録の全体を Redo 側へ戻すと、**作り直した項目は
+/// どの記録にも載らず取り消せない**うえ、もう一度のやり直しでも `AlreadyExists` で失敗し続ける。
+/// 全体を Undo 側へ移す（一括作成と同じ扱い）と、失敗した項目の写しのタグが**利用者の同名項目**
+/// へ当たる。そこで一括リネームの部分失敗と同じく、作り直せた分（実績に `source` が現れた項目）を
+/// Undo 側へ、残りを Redo 側へ分ける。済みの判定は [`build_duplicate_record`] と同じ見方。
+///
+/// タグの変更（写しの `Copied`）は、各項目の**計画上の**生成物の頂点キーの配下にあるかで振り分ける
+/// （記録の `created` から組む。着地の付け替えは分けた後に [`history_tag_changes`] が行う）。
+/// どの項目にも属さない変更は `rest` へ寄せる——`done` へ寄せると、作られなかった項目の宛先に
+/// タグが当たりうる。
+fn split_duplicate_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
+    let OperationRecord::Duplicate { fs, items } = &entry.record else {
+        return HistoryOutcome::Unchanged;
+    };
+    let (done, rest): (Vec<DuplicateRecordItem>, Vec<DuplicateRecordItem>) = items
+        .iter()
+        .cloned()
+        .partition(|i| info.items.iter().any(|(src, _)| *src == i.item.source));
+    if done.is_empty() {
+        return HistoryOutcome::Unchanged;
+    }
+    if rest.is_empty() {
+        return HistoryOutcome::Whole;
+    }
+    let done_tops: Vec<String> = done
+        .iter()
+        .filter_map(|i| duplicate_top_key(i, &i.created))
+        .collect();
+    let (done_changes, rest_changes): (Vec<TagKeyChange>, Vec<TagKeyChange>) =
+        entry.tag_changes.iter().cloned().partition(|c| {
+            let key = match c {
+                TagKeyChange::Copied { to, .. } => to,
+                TagKeyChange::Forgotten { key, .. } => key,
+                TagKeyChange::Moved { to, .. } => to,
+            };
+            done_tops
+                .iter()
+                .any(|top| crate::application::navigator::is_key_at_or_under(key, top))
+        });
+    let part = |items, tag_changes| HistoryEntry {
+        record: OperationRecord::Duplicate {
+            fs: fs.clone(),
+            items,
+        },
+        tag_changes,
+        tag_spans: None,
+    };
+    HistoryOutcome::Partial {
+        done: Box::new(part(done, done_changes)),
+        rest: Box::new(part(rest, rest_changes)),
     }
 }
 
@@ -7088,6 +7235,232 @@ mod tests {
                 ),
             ],
             "各項目が自分の dest_dir へ再投入されること"
+        );
+    }
+
+    fn dup_record_item(source: &str, new_name: &str, created: &str) -> DuplicateRecordItem {
+        DuplicateRecordItem {
+            item: dup_item(source, new_name),
+            created: PathBuf::from(created),
+        }
+    }
+
+    /// `a.txt → a~1.txt` と `b.txt → b~1.txt` の 2 件を複製した記録。
+    fn two_dup_items() -> Vec<DuplicateRecordItem> {
+        vec![
+            dup_record_item("C:\\dir\\a.txt", "a~1.txt", "C:\\dir\\a~1.txt"),
+            dup_record_item("C:\\dir\\b.txt", "b~1.txt", "C:\\dir\\b~1.txt"),
+        ]
+    }
+
+    fn dup_undo_info(pairs: &[(&str, &str)]) -> TransferUndoInfo {
+        link_undo_info(pairs.to_vec(), false, false)
+    }
+
+    fn dup_created(record: &OperationRecord) -> Vec<(String, PathBuf)> {
+        match record {
+            OperationRecord::Duplicate { items, .. } => items
+                .iter()
+                .map(|i| (i.item.new_name.clone(), i.created.clone()))
+                .collect(),
+            other => panic!("Duplicate であること: {:?}", other.is_undoable()),
+        }
+    }
+
+    /// 項目の生成物（計画上）へ写すタグの変更。
+    fn copied_to(item: &DuplicateRecordItem, created: &str, tag: &str) -> TagKeyChange {
+        TagKeyChange::Copied {
+            to: duplicate_top_key(item, Path::new(created)).expect("ローカルはキーを組める"),
+            tags: vec![crate::domain::tag::TagId::new(tag)],
+        }
+    }
+
+    /// #2487: 複製のやり直しは記録を**今回の実績**で作り直す。ローカルの複製は一時名からの改名に
+    /// 失敗すると一時名のまま完成品を返すので、記録の `created` のまま Undo 側へ積むと、次の
+    /// Undo がその名前を後から使った別の項目を消しに行く。実績が無ければ元の記録を保つ。
+    ///
+    /// 一時名が返るのは改名が失敗した `Err` のときだけ（`duplicate_item`）なので、完了は失敗で
+    /// 届く。全件が実績にあれば記録は丸ごと Undo 側へ移る（`split_duplicate_redo` の `Whole`）。
+    #[test]
+    fn duplicate_redo_rebuilds_created_from_the_redo_result() {
+        let record = OperationRecord::Duplicate {
+            fs: local_with(vec![]),
+            items: two_dup_items(),
+        };
+        let info = dup_undo_info(&[
+            ("C:\\dir\\a.txt", "C:\\dir\\a~1.txt.nfdup-1-2"),
+            ("C:\\dir\\b.txt", "C:\\dir\\b~1.txt"),
+        ]);
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending
+            .insert(id, JobHistoryContext::Redo(record.clone().into()));
+        s.apply_completion(id, false, Some(info), vec![]);
+        assert_eq!(s.undo_stack.len(), 1, "全件が実績にあれば 1 レコードのまま");
+        assert!(s.redo_stack.is_empty(), "Redo 側に何も残さない");
+        assert_eq!(
+            dup_created(&s.undo_stack[0].record),
+            vec![
+                (
+                    "a~1.txt".to_string(),
+                    PathBuf::from("C:\\dir\\a~1.txt.nfdup-1-2")
+                ),
+                ("b~1.txt".to_string(), PathBuf::from("C:\\dir\\b~1.txt")),
+            ],
+            "生成物は実績のパスで、Redo の投入名は記録のまま"
+        );
+
+        // 実績が無い（通知を載せない経路）なら元の記録を保つ。
+        assert_eq!(
+            dup_created(&rebuild_redo_record(record.clone(), None)),
+            dup_created(&record)
+        );
+    }
+
+    /// #2487: やり直しが一部で失敗したら、作り直せた分を Undo 側へ、残りを Redo 側へ分ける。
+    /// 記録の全体を Redo 側へ戻すと、作り直した項目はどの記録にも載らず取り消せない。何も
+    /// 作れなかった失敗は従来どおり全体を Redo 側へ戻す。
+    #[test]
+    fn a_partially_failed_duplicate_redo_splits_done_and_rest() {
+        let record = OperationRecord::Duplicate {
+            fs: local_with(vec![]),
+            items: two_dup_items(),
+        };
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending
+            .insert(id, JobHistoryContext::Redo(record.clone().into()));
+        // b は利用者が同名を作っていて `AlreadyExists`。a だけ作り直せた。
+        s.apply_completion(
+            id,
+            false,
+            Some(dup_undo_info(&[("C:\\dir\\a.txt", "C:\\dir\\a~1.txt")])),
+            vec![],
+        );
+        assert_eq!(s.undo_stack.len(), 1, "作り直せた分は Undo 側");
+        assert_eq!(
+            dup_created(&s.undo_stack[0].record),
+            vec![("a~1.txt".to_string(), PathBuf::from("C:\\dir\\a~1.txt"))]
+        );
+        assert_eq!(s.redo_stack.len(), 1, "作れなかった分は Redo 側に残す");
+        assert_eq!(
+            dup_created(&s.redo_stack[0].record),
+            vec![("b~1.txt".to_string(), PathBuf::from("C:\\dir\\b~1.txt"))]
+        );
+
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(2);
+        s.pending.insert(id, JobHistoryContext::Redo(record.into()));
+        s.apply_completion(id, false, Some(dup_undo_info(&[])), vec![]);
+        assert!(s.undo_stack.is_empty());
+        assert_eq!(
+            dup_created(&s.redo_stack[0].record).len(),
+            2,
+            "何も作れなければ記録の全体を Redo 側へ戻す"
+        );
+    }
+
+    /// #2487: 部分失敗の分割はタグの写しも項目ごとに振り分ける。全部を作り直せた側へ寄せると、
+    /// 作れなかった項目の宛先——**利用者が作った同名項目**——にタグが付く。
+    #[test]
+    fn partial_duplicate_redo_splits_tag_changes_by_item() {
+        let items = two_dup_items();
+        let a = copied_to(&items[0], "C:\\dir\\a~1.txt", "red");
+        let b = copied_to(&items[1], "C:\\dir\\b~1.txt", "blue");
+        let entry = HistoryEntry {
+            record: OperationRecord::Duplicate {
+                fs: local_with(vec![]),
+                items,
+            },
+            tag_changes: vec![a.clone(), b.clone()],
+            tag_spans: None,
+        };
+        let info = dup_undo_info(&[("C:\\dir\\a.txt", "C:\\dir\\a~1.txt")]);
+        match split_history_outcome(&entry, false, false, Some(&info)) {
+            HistoryOutcome::Partial { done, rest } => {
+                assert_eq!(done.tag_changes, vec![a], "作り直せた a の写しだけ");
+                assert_eq!(rest.tag_changes, vec![b], "b の写しは Redo 側に残す");
+            }
+            _ => panic!("Partial であること"),
+        }
+    }
+
+    /// #2487: 分割と着地の付け替えが重なる部分失敗——a は一時名に着地し、b は `AlreadyExists` で
+    /// 失敗する。振り分けは**計画上の**キーで行い、付け替えはその後。順序を逆にすると a の写しが
+    /// Redo 側へ落ち、Redo 側の b は計画上のキー（利用者の同名項目ではなく、次に作り直す宛先）を保つ。
+    #[test]
+    fn partial_duplicate_redo_with_a_moved_landing_keeps_each_items_tags() {
+        let items = two_dup_items();
+        let a_planned = copied_to(&items[0], "C:\\dir\\a~1.txt", "red");
+        let a_actual = copied_to(&items[0], "C:\\dir\\a~1.txt.nfdup-1-2", "red");
+        let b_planned = copied_to(&items[1], "C:\\dir\\b~1.txt", "blue");
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending.insert(
+            id,
+            JobHistoryContext::Redo(HistoryEntry {
+                record: OperationRecord::Duplicate {
+                    fs: local_with(vec![]),
+                    items,
+                },
+                tag_changes: vec![a_planned, b_planned.clone()],
+                tag_spans: None,
+            }),
+        );
+        s.apply_completion(
+            id,
+            false,
+            Some(dup_undo_info(&[(
+                "C:\\dir\\a.txt",
+                "C:\\dir\\a~1.txt.nfdup-1-2",
+            )])),
+            vec![],
+        );
+        assert_eq!(s.undo_stack.len(), 1);
+        assert_eq!(
+            s.undo_stack[0].tag_changes,
+            vec![a_actual],
+            "Undo 側は a の写しを実際の着地のキーで持つ"
+        );
+        assert_eq!(s.redo_stack.len(), 1);
+        assert_eq!(
+            s.redo_stack[0].tag_changes,
+            vec![b_planned],
+            "Redo 側は b の写しだけを計画上のキーで持つ"
+        );
+    }
+
+    /// #2487: やり直しの着地が記録と違った項目は、写すタグも実際の着地へ当てる（当てる変更と
+    /// 積み直す変更の両方が `history_tag_changes` を通る）。着地が同じ項目はそのまま。
+    #[test]
+    fn duplicate_redo_retargets_copied_tags_to_the_actual_landing() {
+        let items = two_dup_items();
+        let entry = HistoryEntry {
+            record: OperationRecord::Duplicate {
+                fs: local_with(vec![]),
+                items: items.clone(),
+            },
+            tag_changes: vec![
+                copied_to(&items[0], "C:\\dir\\a~1.txt", "red"),
+                copied_to(&items[1], "C:\\dir\\b~1.txt", "blue"),
+            ],
+            tag_spans: None,
+        };
+        let info = dup_undo_info(&[
+            ("C:\\dir\\a.txt", "C:\\dir\\a~1.txt.nfdup-1-2"),
+            ("C:\\dir\\b.txt", "C:\\dir\\b~1.txt"),
+        ]);
+        assert_eq!(
+            history_tag_changes(&entry, false, Some(&info)),
+            vec![
+                copied_to(&items[0], "C:\\dir\\a~1.txt.nfdup-1-2", "red"),
+                copied_to(&items[1], "C:\\dir\\b~1.txt", "blue"),
+            ]
+        );
+        // Undo（生成物をごみ箱へ送る）は記録をそのまま打ち消す。
+        assert_eq!(
+            history_tag_changes(&entry, true, Some(&info)),
+            entry.tag_changes
         );
     }
 
