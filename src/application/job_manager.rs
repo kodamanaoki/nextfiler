@@ -19,6 +19,7 @@ use crate::infrastructure::com_scope::ComScope;
 mod diff_fetch;
 mod flatten_descend;
 mod jobs;
+pub(crate) use jobs::create_dirs_entry_key;
 mod scheduler;
 mod transfer_timestamps;
 pub use diff_fetch::{DiffFetchJob, DiffFetchTarget};

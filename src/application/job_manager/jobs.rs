@@ -708,19 +708,13 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
     });
 }
 
-/// [`write_created_item`] の複数件版（#1365）。`(親, 作った根)` の対を根ごとに載せる。
-fn write_created_items(
-    ctx: &JobContext,
-    parent: &std::path::Path,
-    created: Vec<PathBuf>,
-    clean: bool,
-) {
+/// [`write_created_item`] の複数件版（#1365）。`(項目のキー, その項目が属する根)` を項目ごとに
+/// 載せる（#2492）。根は値の重複を除いた並び（複数の項目が同じ根に属しうる）。
+/// キーは [`create_dirs_entry_key`]。
+fn write_created_items(ctx: &JobContext, items: Vec<(PathBuf, PathBuf)>, clean: bool) {
     *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
         links: Default::default(),
-        items: created
-            .into_iter()
-            .map(|c| (parent.to_path_buf(), c))
-            .collect(),
+        items,
         clean,
         overwrote: false,
         move_source_retained: false,
@@ -922,6 +916,18 @@ fn is_within_ignoring_case(path: &std::path::Path, base: &std::path::Path) -> bo
     lower(path).starts_with(lower(base))
 }
 
+/// 一括作成の項目（親からのセグメント列）の**同一性キー**（#2492）。`parent` へ各セグメントを
+/// [`join_child`](crate::domain::fs_boundary_path::join_child) で順に繋いだパス。
+///
+/// 実在パスではない——シェルの作り直し（#2344）で実パスは `A (2)` などになりうるし、id ベースの
+/// FS では合成パスは無効。ジョブが実績へ載せる側と、履歴が項目を引く側で同じ値を作るためだけの
+/// キーで、そこ以外では使わない。
+pub(crate) fn create_dirs_entry_key(parent: &std::path::Path, segments: &[String]) -> PathBuf {
+    segments.iter().fold(parent.to_path_buf(), |p, s| {
+        crate::domain::fs_boundary_path::join_child(&p, s)
+    })
+}
+
 impl FileJob for CreateDirsJob {
     fn op_type(&self) -> usize {
         file_op::CREATE_DIRS
@@ -933,6 +939,8 @@ impl FileJob for CreateDirsJob {
         };
         let mut outcome = CreateDirsOutcome::default();
         let mut roots: Vec<PathBuf> = Vec::new();
+        // `(項目のキー, その項目が属する根)`。何も作らず根にも属さない項目は載せない。
+        let mut items: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut first_error: Option<AppError> = None;
         let mut cancelled = false;
         for segments in &self.entries {
@@ -947,12 +955,27 @@ impl FileJob for CreateDirsJob {
             outcome.created += r.created;
             // 前の項目が作った根の配下（`a` の後の `a\b`）は根に数えない。Undo は根ごとに
             // ごみ箱へ送るので、入れ子のまま載せると先に `a` が消えた後で `a\b` を探して失敗する。
-            if let Some(root) = r.root
-                && !roots
+            let owner = match r.root {
+                Some(root) => match roots
                     .iter()
-                    .any(|known| is_within_ignoring_case(&root, known))
-            {
-                roots.push(root);
+                    .find(|known| is_within_ignoring_case(&root, known))
+                {
+                    Some(known) => Some(known.clone()),
+                    None => {
+                        roots.push(root.clone());
+                        Some(root)
+                    }
+                },
+                // 何も新規に作らなかった項目（`a\x` の後の `a`）も、辿った段が既知の根の配下なら
+                // その根に属する。
+                None => r
+                    .chain
+                    .iter()
+                    .find_map(|p| roots.iter().find(|known| is_within_ignoring_case(p, known)))
+                    .cloned(),
+            };
+            if let Some(owner) = owner {
+                items.push((create_dirs_entry_key(&self.parent_path, segments), owner));
             }
             if self.entries.len() == 1 && r.error.is_none() {
                 outcome.chain = Some(r.chain);
@@ -968,8 +991,8 @@ impl FileJob for CreateDirsJob {
         }
         // 実績は成否・キャンセルに関わらず書く。途中までの作成も履歴に残さないと、
         // 次の Undo が 1 つ前の操作を取り消してしまう（厳密逆順の破れ）。
-        if !roots.is_empty() {
-            write_created_items(ctx, &self.parent_path, roots, outcome.failed.is_empty());
+        if !items.is_empty() {
+            write_created_items(ctx, items, outcome.failed.is_empty());
         }
         *self
             .outcome
