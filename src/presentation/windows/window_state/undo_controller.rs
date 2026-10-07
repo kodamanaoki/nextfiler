@@ -1459,7 +1459,8 @@ enum HistoryOutcome {
     Unchanged,
     /// 記録の全体が動いた（成功、または失敗でも全項目が済んでいた）。
     Whole,
-    /// 記録の一部だけが動いた（一括リネームの Undo / Redo・リンクの Undo・複製の Redo）。`done` は
+    /// 記録の一部だけが動いた（一括リネームの Undo / Redo・リンクの Undo・複製の Undo / Redo・
+    /// 一括作成とショートカットの Undo）。`done` は
     /// 向こう側のスタックへ、`rest` は元のスタックへ。
     Partial {
         done: Box<HistoryEntry>,
@@ -1481,7 +1482,10 @@ enum HistoryOutcome {
 /// 0 件は `Unchanged`、全件は `Whole`（キャンセルが最後の項目の後に立った等。成功と同じ扱い）。
 ///
 /// リンク作成の Undo も、照合できずに残した項目があれば同じく分ける（[`split_link_undo`]。#2369）。
-/// 複製の Redo も、作り直せた項目と作れなかった項目を分ける（[`split_duplicate_redo`]。#2487）。
+/// 複製の Redo も、作り直せた項目と作れなかった項目を分ける（[`split_duplicate`]。#2487）。
+/// 生成物をごみ箱へ送る Undo（複製・一括作成・ショートカット）は、送れた項目と残った項目を
+/// 分ける（[`split_duplicate`] / [`split_create_dirs_undo`] / [`split_shortcut_undo`]。#2492）。
+/// 済みの判定は削除ジョブの `deleted_paths`。
 ///
 /// タグの変更は `tag_spans`（項目ごとの件数。entries と同順・合計が `tag_changes.len()`）が
 /// 整合するときだけ各項目の区間で振り分ける。整合しないと、区切りが無くてどの変更が戻った
@@ -1499,10 +1503,19 @@ fn split_history_outcome(
     if success {
         return HistoryOutcome::Whole;
     }
-    if let (true, Some(info)) = (undo, info)
-        && let OperationRecord::Link { .. } = &entry.record
-    {
-        return split_link_undo(entry, info);
+    if let (true, Some(info)) = (undo, info) {
+        match &entry.record {
+            OperationRecord::Link { .. } => return split_link_undo(entry, info),
+            // 生成物をごみ箱へ送る Undo（#2492）。削除ジョブは失敗しても消えた項目を
+            // `deleted_paths`（渡したパスのまま）に載せるので、送れた分と残りに分ける。
+            OperationRecord::Duplicate { .. } => {
+                let trashed = trashed_set(info);
+                return split_duplicate(entry, |i| trashed.contains(i.created.as_path()));
+            }
+            OperationRecord::CreateDirs { .. } => return split_create_dirs_undo(entry, info),
+            OperationRecord::Shortcut { .. } => return split_shortcut_undo(entry, info),
+            _ => {}
+        }
     }
     // 一括作成のやり直し（#1365）が一部の項目で失敗しても、作れた根があれば記録の全体を
     // Undo 側へ移す（根は `rebuild_redo_record` が実績から作り直す）。元のスタックへ戻すと、
@@ -1517,7 +1530,10 @@ fn split_history_outcome(
     if let (false, Some(info)) = (undo, info)
         && let OperationRecord::Duplicate { .. } = &entry.record
     {
-        return split_duplicate_redo(entry, info);
+        // 作り直せた項目は実績に `source` が現れる（[`build_duplicate_record`] と同じ見方）。
+        return split_duplicate(entry, |i| {
+            info.items.iter().any(|(src, _)| *src == i.item.source)
+        });
     }
     let (OperationRecord::BatchRename { fs, undo: batch }, Some(info)) = (&entry.record, info)
     else {
@@ -1645,28 +1661,40 @@ fn split_link_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
     }
 }
 
-/// 複製の Redo が失敗で終わったときの記録の分け方（#2487）。
+/// 削除ジョブが消したと確かに言える項目（[`TransferUndoInfo::deleted_paths`]。渡したパスのまま）。
+fn trashed_set(info: &TransferUndoInfo) -> std::collections::HashSet<&Path> {
+    info.deleted_paths.iter().map(PathBuf::as_path).collect()
+}
+
+/// 複製の Undo / Redo が失敗で終わったときの記録の分け方（Redo #2487 / Undo #2492）。`is_done` は
+/// その項目が今回済んだか。
 ///
-/// 複製ジョブは 1 件の失敗で残りを捨てず、成否に関わらず作れた分を実績（`(複製元, 生成物)`）に
-/// 載せる。Undo の後に利用者が片方と同じ名前の項目を作っていると、やり直しは 1 件だけ作り直して
-/// もう 1 件が `AlreadyExists` で失敗する。記録の全体を Redo 側へ戻すと、**作り直した項目は
-/// どの記録にも載らず取り消せない**うえ、もう一度のやり直しでも `AlreadyExists` で失敗し続ける。
-/// 全体を Undo 側へ移す（一括作成と同じ扱い）と、失敗した項目の写しのタグが**利用者の同名項目**
-/// へ当たる。そこで一括リネームの部分失敗と同じく、作り直せた分（実績に `source` が現れた項目）を
-/// Undo 側へ、残りを Redo 側へ分ける。済みの判定は [`build_duplicate_record`] と同じ見方。
+/// **Redo**: 複製ジョブは 1 件の失敗で残りを捨てず、成否に関わらず作れた分を実績
+/// （`(複製元, 生成物)`）に載せる。Undo の後に利用者が片方と同じ名前の項目を作っていると、
+/// やり直しは 1 件だけ作り直してもう 1 件が `AlreadyExists` で失敗する。記録の全体を Redo 側へ
+/// 戻すと、**作り直した項目はどの記録にも載らず取り消せない**うえ、もう一度のやり直しでも
+/// `AlreadyExists` で失敗し続ける。全体を Undo 側へ移す（一括作成と同じ扱い）と、失敗した項目の
+/// 写しのタグが**利用者の同名項目**へ当たる。そこで一括リネームの部分失敗と同じく、作り直せた分を
+/// Undo 側へ、残りを Redo 側へ分ける。
 ///
-/// タグの変更（写しの `Copied`）は、各項目の**計画上の**生成物の頂点キーの配下にあるかで振り分ける
-/// （記録の `created` から組む。着地の付け替えは分けた後に [`history_tag_changes`] が行う）。
-/// どの項目にも属さない変更は `rest` へ寄せる——`done` へ寄せると、作られなかった項目の宛先に
+/// **Undo**: 生成物のごみ箱送りが一部で失敗する（使用中のロック等）と、全体を Undo 側へ戻した
+/// 記録は次の `Z` の投入前チェック（`targets_present`）が送り済みの項目で成り立たず、記録ごと
+/// 破棄される——**残った生成物は二度と取り消せず、送れた項目もやり直せない**。送れた分を
+/// Redo 側へ、残りを Undo 側へ分ける。
+///
+/// タグの変更（写しの `Copied`）は、各項目の生成物（記録の `created`）の頂点キーの配下にあるかで
+/// 振り分ける（Redo では計画上の着地。付け替えは分けた後に [`history_tag_changes`] が行う）。
+/// どの項目にも属さない変更は `rest` へ寄せる——`done` へ寄せると、済まなかった項目の宛先に
 /// タグが当たりうる。
-fn split_duplicate_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
+fn split_duplicate(
+    entry: &HistoryEntry,
+    is_done: impl Fn(&DuplicateRecordItem) -> bool,
+) -> HistoryOutcome {
     let OperationRecord::Duplicate { fs, items } = &entry.record else {
         return HistoryOutcome::Unchanged;
     };
-    let (done, rest): (Vec<DuplicateRecordItem>, Vec<DuplicateRecordItem>) = items
-        .iter()
-        .cloned()
-        .partition(|i| info.items.iter().any(|(src, _)| *src == i.item.source));
+    let (done, rest): (Vec<DuplicateRecordItem>, Vec<DuplicateRecordItem>) =
+        items.iter().cloned().partition(|i| is_done(i));
     if done.is_empty() {
         return HistoryOutcome::Unchanged;
     }
@@ -1699,6 +1727,90 @@ fn split_duplicate_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> Histor
     HistoryOutcome::Partial {
         done: Box::new(part(done, done_changes)),
         rest: Box::new(part(rest, rest_changes)),
+    }
+}
+
+/// 一括フォルダー作成の Undo が失敗で終わったときの記録の分け方（#2492）。
+///
+/// Undo は新規に作った根（`created_roots`）をごみ箱へ送る。送れた根を Redo 側へ、残った根を
+/// Undo 側へ分ける（理由は [`split_duplicate`] の Undo と同じ）。投入した項目（`entries`）は、
+/// 送れた根の配下にあるものを `done` へ、それ以外を `rest` へ——`done` のやり直しが、まだ
+/// 消えていない根の配下を作り直そうとしない（既存の段はスキップされるが、根は実績から
+/// 作り直すので結果は同じ。投げ直す項目を絞るのは要らない作業をさせないため）。
+///
+/// 一括作成はタグを動かさないので、`tag_changes` は残す側（`rest`）へ寄せる。
+fn split_create_dirs_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
+    let OperationRecord::CreateDirs {
+        fs,
+        parent,
+        entries,
+        created_roots,
+    } = &entry.record
+    else {
+        return HistoryOutcome::Unchanged;
+    };
+    let trashed = trashed_set(info);
+    let (done_roots, rest_roots): (Vec<PathBuf>, Vec<PathBuf>) = created_roots
+        .iter()
+        .cloned()
+        .partition(|r| trashed.contains(r.as_path()));
+    if done_roots.is_empty() {
+        return HistoryOutcome::Unchanged;
+    }
+    if rest_roots.is_empty() {
+        return HistoryOutcome::Whole;
+    }
+    let (done_entries, rest_entries): (Vec<Vec<String>>, Vec<Vec<String>>) =
+        entries.iter().cloned().partition(|segments| {
+            let path = segments.iter().fold(parent.clone(), |p, s| p.join(s));
+            done_roots.iter().any(|r| path.starts_with(r))
+        });
+    let part = |entries, created_roots, tag_changes| HistoryEntry {
+        record: OperationRecord::CreateDirs {
+            fs: fs.clone(),
+            parent: parent.clone(),
+            entries,
+            created_roots,
+        },
+        tag_changes,
+        tag_spans: None,
+    };
+    HistoryOutcome::Partial {
+        done: Box::new(part(done_entries, done_roots, Vec::new())),
+        rest: Box::new(part(rest_entries, rest_roots, entry.tag_changes.clone())),
+    }
+}
+
+/// ショートカット作成の Undo が失敗で終わったときの記録の分け方（#2492）。生成した `.lnk` の
+/// うち、ごみ箱へ送れたものを Redo 側へ、残ったものを Undo 側へ分ける（理由は
+/// [`split_duplicate`] の Undo と同じ）。ショートカット作成はタグを動かさないので、
+/// `tag_changes` は残す側（`rest`）へ寄せる。
+fn split_shortcut_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
+    let OperationRecord::Shortcut { fs, items } = &entry.record else {
+        return HistoryOutcome::Unchanged;
+    };
+    let trashed = trashed_set(info);
+    let (done, rest): (Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, PathBuf)>) = items
+        .iter()
+        .cloned()
+        .partition(|(_, lnk)| trashed.contains(lnk.as_path()));
+    if done.is_empty() {
+        return HistoryOutcome::Unchanged;
+    }
+    if rest.is_empty() {
+        return HistoryOutcome::Whole;
+    }
+    let part = |items, tag_changes| HistoryEntry {
+        record: OperationRecord::Shortcut {
+            fs: fs.clone(),
+            items,
+        },
+        tag_changes,
+        tag_spans: None,
+    };
+    HistoryOutcome::Partial {
+        done: Box::new(part(done, Vec::new())),
+        rest: Box::new(part(rest, entry.tag_changes.clone())),
     }
 }
 
@@ -7280,7 +7392,7 @@ mod tests {
     /// Undo がその名前を後から使った別の項目を消しに行く。実績が無ければ元の記録を保つ。
     ///
     /// 一時名が返るのは改名が失敗した `Err` のときだけ（`duplicate_item`）なので、完了は失敗で
-    /// 届く。全件が実績にあれば記録は丸ごと Undo 側へ移る（`split_duplicate_redo` の `Whole`）。
+    /// 届く。全件が実績にあれば記録は丸ごと Undo 側へ移る（`split_duplicate` の `Whole`）。
     #[test]
     fn duplicate_redo_rebuilds_created_from_the_redo_result() {
         let record = OperationRecord::Duplicate {
@@ -7383,6 +7495,214 @@ mod tests {
             }
             _ => panic!("Partial であること"),
         }
+    }
+
+    /// 生成物をごみ箱へ送る Undo の削除ジョブの実績。`deleted` は消えたと確かに言える項目。
+    fn trash_undo_info(deleted: &[&str]) -> TransferUndoInfo {
+        TransferUndoInfo {
+            deleted_paths: deleted.iter().map(PathBuf::from).collect(),
+            changed_any: !deleted.is_empty(),
+            ..dup_undo_info(&[])
+        }
+    }
+
+    /// #2492: 複製の Undo が一部で失敗したら（使用中のロック等）、ごみ箱へ送れた分を Redo 側へ、
+    /// 残りを Undo 側へ分ける。全体を Undo 側へ戻すと、次の `Z` の投入前チェックが送り済みの
+    /// 項目で成り立たず記録ごと破棄される。何も送れなければ全体を Undo 側へ、全部送れたら
+    /// 全体を Redo 側へ。
+    #[test]
+    fn a_partially_failed_duplicate_undo_splits_trashed_and_rest() {
+        let record = OperationRecord::Duplicate {
+            fs: local_with(vec![]),
+            items: two_dup_items(),
+        };
+        let undo_once = |deleted: &[&str]| {
+            let mut s = UndoState::default();
+            let id = JobId::from_raw(1);
+            s.pending
+                .insert(id, JobHistoryContext::Undo(record.clone().into()));
+            s.apply_completion(id, false, Some(trash_undo_info(deleted)), vec![]);
+            s
+        };
+
+        // b~1 はロックされていて残った。
+        let s = undo_once(&["C:\\dir\\a~1.txt"]);
+        assert_eq!(s.redo_stack.len(), 1, "送れた分は Redo 側");
+        assert_eq!(
+            dup_created(&s.redo_stack[0].record),
+            vec![("a~1.txt".to_string(), PathBuf::from("C:\\dir\\a~1.txt"))]
+        );
+        assert_eq!(s.undo_stack.len(), 1, "残った分は Undo 側");
+        assert_eq!(
+            dup_created(&s.undo_stack[0].record),
+            vec![("b~1.txt".to_string(), PathBuf::from("C:\\dir\\b~1.txt"))]
+        );
+
+        let s = undo_once(&[]);
+        assert!(s.redo_stack.is_empty());
+        assert_eq!(
+            dup_created(&s.undo_stack[0].record).len(),
+            2,
+            "何も送れなければ記録の全体を Undo 側へ戻す"
+        );
+
+        let s = undo_once(&["C:\\dir\\a~1.txt", "C:\\dir\\b~1.txt"]);
+        assert!(s.undo_stack.is_empty());
+        assert_eq!(
+            dup_created(&s.redo_stack[0].record).len(),
+            2,
+            "全部送れていれば（キャンセルが最後の後に立った等）全体を Redo 側へ"
+        );
+    }
+
+    /// #2492: Undo の分割もタグの写しを項目ごとに振り分ける。`done`（送れた a）の写しだけを
+    /// 打ち消し、残った b の写しは b に付いたまま Undo 側の記録に残す。
+    #[test]
+    fn partial_duplicate_undo_splits_tag_changes_by_item() {
+        let items = two_dup_items();
+        let a = copied_to(&items[0], "C:\\dir\\a~1.txt", "red");
+        let b = copied_to(&items[1], "C:\\dir\\b~1.txt", "blue");
+        let entry = HistoryEntry {
+            record: OperationRecord::Duplicate {
+                fs: local_with(vec![]),
+                items,
+            },
+            tag_changes: vec![a.clone(), b.clone()],
+            tag_spans: None,
+        };
+        let info = trash_undo_info(&["C:\\dir\\a~1.txt"]);
+        match split_history_outcome(&entry, true, false, Some(&info)) {
+            HistoryOutcome::Partial { done, rest } => {
+                assert_eq!(done.tag_changes, vec![a], "送れた a の写しだけ打ち消す");
+                assert_eq!(rest.tag_changes, vec![b], "b の写しは Undo 側に残す");
+            }
+            _ => panic!("Partial であること"),
+        }
+    }
+
+    /// #2492: 分けた後の次の `Z` は**残った生成物だけ**を対象にする。修正前は記録の全体が
+    /// Undo 側に残り、送り済みの a~1 が無いことで `targets_present` が偽になって記録ごと
+    /// 破棄されていた。
+    #[test]
+    fn after_a_partial_duplicate_undo_the_next_undo_targets_only_the_rest() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending.insert(
+            id,
+            JobHistoryContext::Undo(
+                OperationRecord::Duplicate {
+                    // a~1 はごみ箱へ送られ、b~1 だけが残っている。
+                    fs: local_with(vec!["C:\\dir\\b~1.txt"]),
+                    items: two_dup_items(),
+                }
+                .into(),
+            ),
+        );
+        s.apply_completion(
+            id,
+            false,
+            Some(trash_undo_info(&["C:\\dir\\a~1.txt"])),
+            vec![],
+        );
+        let rest = &s.undo_stack.last().expect("残りは Undo 側").record;
+        let (_, targets) = target_paths(rest, HistoryDirection::Undo).expect("対象あり");
+        assert_eq!(targets, vec![PathBuf::from("C:\\dir\\b~1.txt")]);
+        assert!(
+            targets_present(rest, HistoryDirection::Undo),
+            "次の Z は残った b~1 を取り消せる"
+        );
+    }
+
+    /// #2492: 一括作成の Undo の部分失敗は、送れた根と残った根で分け、投入した項目も根の配下で
+    /// 振り分ける。
+    #[test]
+    fn a_partially_failed_create_dirs_undo_splits_roots_and_entries() {
+        let entry: HistoryEntry = OperationRecord::CreateDirs {
+            fs: local_with(vec![]),
+            parent: PathBuf::from("C:\\dir"),
+            entries: vec![
+                vec!["a".to_string(), "x".to_string()],
+                vec!["b".to_string()],
+            ],
+            created_roots: vec![PathBuf::from("C:\\dir\\a"), PathBuf::from("C:\\dir\\b")],
+        }
+        .into();
+        let parts = |o: &HistoryEntry| match &o.record {
+            OperationRecord::CreateDirs {
+                entries,
+                created_roots,
+                ..
+            } => (entries.clone(), created_roots.clone()),
+            _ => panic!("CreateDirs であること"),
+        };
+        let info = trash_undo_info(&["C:\\dir\\a"]);
+        match split_history_outcome(&entry, true, false, Some(&info)) {
+            HistoryOutcome::Partial { done, rest } => {
+                assert_eq!(
+                    parts(&done),
+                    (
+                        vec![vec!["a".to_string(), "x".to_string()]],
+                        vec![PathBuf::from("C:\\dir\\a")]
+                    ),
+                    "送れた根 a と、その配下の項目 a\\x は Redo 側"
+                );
+                assert_eq!(
+                    parts(&rest),
+                    (vec![vec!["b".to_string()]], vec![PathBuf::from("C:\\dir\\b")]),
+                    "残った根 b は Undo 側"
+                );
+            }
+            _ => panic!("Partial であること"),
+        }
+        assert!(matches!(
+            split_history_outcome(&entry, true, false, Some(&trash_undo_info(&[]))),
+            HistoryOutcome::Unchanged
+        ));
+        assert!(matches!(
+            split_history_outcome(
+                &entry,
+                true,
+                false,
+                Some(&trash_undo_info(&["C:\\dir\\a", "C:\\dir\\b"]))
+            ),
+            HistoryOutcome::Whole
+        ));
+    }
+
+    /// #2492: ショートカットの Undo の部分失敗は、送れた `.lnk` と残った `.lnk` で分ける。
+    #[test]
+    fn a_partially_failed_shortcut_undo_splits_lnks() {
+        let items = vec![
+            (
+                PathBuf::from("C:\\t\\a.txt"),
+                PathBuf::from("C:\\dir\\a.txt.lnk"),
+            ),
+            (
+                PathBuf::from("C:\\t\\b.txt"),
+                PathBuf::from("C:\\dir\\b.txt.lnk"),
+            ),
+        ];
+        let entry: HistoryEntry = OperationRecord::Shortcut {
+            fs: local_with(vec![]),
+            items: items.clone(),
+        }
+        .into();
+        let lnks = |o: &HistoryEntry| match &o.record {
+            OperationRecord::Shortcut { items, .. } => items.clone(),
+            _ => panic!("Shortcut であること"),
+        };
+        let info = trash_undo_info(&["C:\\dir\\a.txt.lnk"]);
+        match split_history_outcome(&entry, true, false, Some(&info)) {
+            HistoryOutcome::Partial { done, rest } => {
+                assert_eq!(lnks(&done), vec![items[0].clone()], "送れた a は Redo 側");
+                assert_eq!(lnks(&rest), vec![items[1].clone()], "残った b は Undo 側");
+            }
+            _ => panic!("Partial であること"),
+        }
+        assert!(matches!(
+            split_history_outcome(&entry, true, false, Some(&trash_undo_info(&[]))),
+            HistoryOutcome::Unchanged
+        ));
     }
 
     /// #2487: 分割と着地の付け替えが重なる部分失敗——a は一時名に着地し、b は `AlreadyExists` で
