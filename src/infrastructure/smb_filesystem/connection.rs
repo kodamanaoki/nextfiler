@@ -114,6 +114,15 @@ pub(crate) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
             message: detail("error-detail-smb-access-denied", context),
             win32_code: Some(5),
         },
+        // ERROR_GEN_FAILURE。開発機の NAS へ資格情報なしで失敗（1244）したあと、1 分足らずのあいだ
+        // 同じサーバー名への資格情報なしの試行は、サーバーへ行かずにこれが即答された（共有名が
+        // 違っても同じ。ホスト名と IP は別に数えられ、資格情報付きの試行はサーバーまで届いた, #2497）。
+        // 汎用の失敗なので他の原因でも返るが、`error-detail-smb-other` の「Win32=31」では利用者に
+        // 何も伝わらないため、観測した原因と対処を詳細文にする。
+        31 => AppError::SmbConnectionError {
+            message: detail("error-detail-smb-gen-failure", context),
+            win32_code: Some(31),
+        },
         // ERROR_BAD_NETPATH
         53 => AppError::SmbConnectionError {
             message: detail("error-detail-smb-server-unreachable", context),
@@ -236,6 +245,25 @@ mod tests {
         // ERROR_INVALID_PASSWORD (86) → SmbAuthError（誤ったパスワードの実測値, #2480）
         let err = map_wnet_error(WIN32_ERROR(86), r"\\server\share");
         assert!(matches!(err, AppError::SmbAuthError { .. }));
+    }
+
+    #[test]
+    fn test_smb_error_mapping_gen_failure() {
+        // ERROR_GEN_FAILURE (31) は汎用の「Win32=31」でなく、直前の失敗の残りを伝える詳細文を付ける（#2497）
+        let err = map_wnet_error(WIN32_ERROR(31), r"\\server\share");
+        match err {
+            AppError::SmbConnectionError {
+                message,
+                win32_code: Some(31),
+            } => assert_eq!(
+                message,
+                ErrorDetail::key_with(
+                    "error-detail-smb-gen-failure",
+                    vec![("path", r"\\server\share".to_string())]
+                )
+            ),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]
