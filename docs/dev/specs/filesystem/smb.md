@@ -74,6 +74,8 @@ SmbConnectionRepository::load_credential()
     └─ CryptUnprotectData → Credential::UsernamePassword 復号
         ↓ 資格情報なし → username + 空パスワードで接続（旧実装踏襲）
         ↓ username もなし → None（匿名接続にフォールバック）
+        （プロファイルは server / share を大小文字を区別せずに引く。.dat があれば username の有無に
+          かかわらず使う。解決は UNC の自動接続と同じ saved_credential_impl, #2478）
 SmbConnectionManager::connect()        ← 復元した資格情報で再接続
     ↓ 認証系の失敗（is_smb_auth_failure: SmbAuthError / アクセス拒否 5）
 エラーダイアログ → SmbConnectDialog::show(SmbConnectInitial::from_profile)
@@ -103,11 +105,46 @@ SmbConnectionManager::connect()        ← 復元した資格情報で再接続
   OS 側に接続が残りうる**（Win32 の契約からの推論で、実測していない）。一方、接続済みかどうかのアプリ側の記録
   （`is_connected`）はプロセス内だけで、再起動すると空になる。
 
-再起動後に UNC を開くとき、アドレスバー / 移動先ダイアログの入口だけは `ensure_smb_connected` を通る:
-資格情報なしで `SmbConnectionManager::connect()` を試し、`SmbAuthError`・アクセス拒否（5）・共有名不明（67）なら
-接続ダイアログへ回し、それ以外の失敗は通知して終える（到達性の事前チェックは §8.2）。**この経路は保存済みの
-資格情報を使わない**（#2478）。お気に入り・履歴・ツリー・argv などそれ以外の入口は `ensure_smb_connected` を通らず、
-一覧の列挙（`LocalFileSystem`）が直接共有へ触る。
+再起動後に UNC を開くとき、アドレスバー / 移動先ダイアログの入口だけは `ensure_smb_connected` を通り、
+`SmbConnectionService::auto_connect()` で接続する（到達性の事前チェックは §8.2）:
+
+```
+SmbConnectionService::auto_connect()
+    ↓ 保存済み資格情報（.dat）あり、かつこのプロセスで弾かれていない → その資格情報で connect
+    │     ├─ 成功 → remember_auto_connected（§4.2）
+    │     ├─ 保存済みが弾かれた（is_saved_credential_rejected: 認証系の失敗 86 / 1326 / 5 と、
+    │     │   アカウント制限 1327・パスワード期限切れ 1330・無効 1331・期限切れ 1793・ロックアウト 1909）
+    │     │     → 弾かれた接続先として記録し、下の資格情報なしへ進む
+    │     ├─ 1219（同じサーバーへ別の資格情報の接続がある）→ 記録せずに下の資格情報なしへ進む
+    │     └─ それ以外の失敗 → そのまま返す（2 回目は試さない）
+    ↓ 保存済みなし（username だけでパスワード未保存も含む）／弾かれた記録あり
+資格情報なしで connect → 成功なら remember_auto_connected（§4.2）
+    ↓ 失敗
+ensure_smb_connected: SmbAuthError・アクセス拒否（5）・共有名不明（67）なら接続ダイアログ、それ以外は通知
+```
+
+- 資格情報の解決は［再接続］・再入力ダイアログの「保存する」の初期値と同じ `saved_credential_impl`。接続先の
+  プロファイルを大小文字を区別せずに引き、そのプロファイルで .dat を読む（無ければ接続先だけの最小プロファイル）。
+  .dat のファイルは接続先だけで決まるが、**旧形式の .dat（パスワードだけ）は読み手のプロファイルの username /
+  domain で組み立てて新形式へ書き戻す**（`SmbConnectionRepository::load_credential`）ので、最小プロファイルで
+  読むと username が空のまま恒久的に移行されてしまう。
+- ［再接続］の「username + 空パスワード」の代替は使わない。資格情報なしの `WNetAddConnection2W` はログオン中の
+  資格情報や資格情報マネージャーで通ることがあり、そちらを優先する。
+- 保存済みが弾かれたときに資格情報なしへ進むのは、保存済みを先に試したことで従来開けていた共有を開けなくしない
+  ため。期限切れ・ロックアウトなどは `map_wnet_error` が `SmbAuthError` に写さないので、`is_smb_auth_failure`
+  （［再接続］とダイアログ再表示の分岐）とは別の分類で拾う。資格情報で直らない失敗（到達不能・共有名不明など）で
+  2 回目を試さないのは、UI スレッドの待ちを倍にしないため。
+- **弾かれた保存済みは、同じプロセスではその接続先へ二度と送らない**（プロセス内の記録、接続先は大小文字を区別
+  しない）。UNC を開くたびに誤ったパスワードを送ると、ドメインのアカウントロックアウトを誘発しうるため（保存した
+  username がログオンユーザーと同じ構成はありふれている）。記録を外すのは、接続ダイアログからの接続成功（`add`）と
+  ［再接続］の成功。再起動すると記録は消えるので、古い保存済みは起動ごとに最大 1 回だけ送られる。1219 は保存済みが
+  誤っている証拠ではないので記録しない。
+- 保存済みの資格情報でつながった後も、古い保存済みが弾かれて資格情報なしでつながった後も、既存のプロファイルと
+  .dat は書き換えない（何も宣言していない入口なので, #2480）。プロファイルが無ければ足す（.dat だけ残っていても
+  接続一覧に行が出て、［削除］で消せる）。
+
+お気に入り・履歴・ツリー・argv などそれ以外の入口は `ensure_smb_connected` を通らず、一覧の列挙
+（`LocalFileSystem`）が直接共有へ触る。
 
 ### 2.3 セッション切断時
 
@@ -220,7 +257,7 @@ pub struct ConnectionProfile {
 古い資格情報を残すと次の［再接続］がそれを優先して再び失敗するため。SFTP / FTP と同じ規約, #2480）。
 キーは接続先だけで決まり username を含まないので、username を変えて入れ直しても同じファイルが消える。
 
-UNC の自動接続（`ensure_smb_connected`）が資格情報なしで成功した場合は `add` を通らず
+UNC の自動接続（`ensure_smb_connected` → `auto_connect`）が資格情報なしで成功した場合は `add` を通らず
 `SmbConnectionService::remember_auto_connected` で記録する。**同じ接続先のプロファイルが既にあれば何もしない**
 （username も .dat も残す）。「同じ」はサーバー名・共有名を**大小文字を区別せず**比べる（`\\SRV\DOCS` と
 `\\srv\docs` は同じ共有で、.dat も Windows のファイル名比較で同じファイルを指す）。無ければプロファイルを足すだけで、
