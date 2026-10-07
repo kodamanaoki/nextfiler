@@ -431,14 +431,14 @@ impl TagFollowPlan {
         self.resolve_with_spans(store, success, info).0
     }
 
-    /// [`resolve`](Self::resolve) と同じ変更列に加え、`BatchRename` だけ**項目ごとの変更件数**
-    /// を返す（#2358）。
+    /// [`resolve`](Self::resolve) と同じ変更列に加え、`BatchRename`（#2358）と `Transfer`
+    /// （#2496）だけ**項目ごとの変更件数**を返す。
     ///
     /// 第 2 要素は実績 `info.items` の各 `(旧パス, 新パス)` について、その項目が生んだ変更の
     /// 件数を `(旧パス, 件数)` で**実績順**に積む。変更列は項目順に連結して作るので、各件数は
     /// 変更列の連続区間になり、合計は変更列の長さに一致する。`sources` に無い項目・名前や
-    /// キーを組めない項目は**件数 0 で積む**（実績と 1 対 1 に保つ）。`BatchRename` 以外は
-    /// `None`。キー名の照合では配下だけタグ付きの項目（頂点の変更が無い）や検索結果の同名を
+    /// キーを組めない項目は**件数 0 で積む**（実績と 1 対 1 に保つ）。`Transfer` は旧パスの代わりに
+    /// 出所（`items` の左）で積む。それ以外は `None`。キー名の照合では配下だけタグ付きの項目（頂点の変更が無い）や検索結果の同名を
     /// 区別できないので、前向きに記録する時点で区切りを残す。
     pub fn resolve_with_spans(
         &self,
@@ -446,13 +446,46 @@ impl TagFollowPlan {
         success: bool,
         info: Option<&crate::application::job_manager::TransferUndoInfo>,
     ) -> (Vec<TagKeyChange>, Option<Vec<(PathBuf, usize)>>) {
-        if let Self::BatchRename { sources } = self {
-            let outcome = info.map(|i| i.items.as_slice()).unwrap_or(&[]);
-            let keys = store.assigned_keys();
-            let (changes, spans) = batch_rename_changes(store, &keys, sources, outcome);
-            return (changes, Some(spans));
+        match self {
+            Self::BatchRename { sources } => {
+                let outcome = info.map(|i| i.items.as_slice()).unwrap_or(&[]);
+                let keys = store.assigned_keys();
+                let (changes, spans) = batch_rename_changes(store, &keys, sources, outcome);
+                (changes, Some(spans))
+            }
+            // 移動の Undo / Redo の部分失敗も項目ごとにタグを分ける（#2496）。
+            Self::Transfer { .. } => {
+                let (changes, spans) = self.resolve_transfer(store, info);
+                (changes, Some(spans))
+            }
+            _ => (self.resolve_changes(store, success, info), None),
         }
-        (self.resolve_changes(store, success, info), None)
+    }
+
+    /// [`Transfer`](Self::Transfer) の変更列と項目ごとの件数。実績が無ければ両方空。
+    fn resolve_transfer(
+        &self,
+        store: &TagManager,
+        info: Option<&crate::application::job_manager::TransferUndoInfo>,
+    ) -> (Vec<TagKeyChange>, Vec<(PathBuf, usize)>) {
+        let (
+            Self::Transfer {
+                is_move,
+                dest_dir,
+                sources,
+                rel_dirs,
+            },
+            Some(info),
+        ) = (self, info)
+        else {
+            return (Vec::new(), Vec::new());
+        };
+        // 付与表の走査は 1 操作につき 1 回。項目ごとに引き直すと項目数 × 付与数になる。
+        let keys = store.assigned_keys();
+        resolve_transfer_like(store, &keys, info, sources, *is_move, |src| {
+            let rel = rel_dirs.get(src).map(Vec::as_slice).unwrap_or(&[]);
+            Some((dest_dir, rel))
+        })
     }
 
     fn resolve_changes(
@@ -467,20 +500,7 @@ impl TagFollowPlan {
         // 付与表の走査は 1 操作につき 1 回。項目ごとに引き直すと項目数 × 付与数になる。
         let keys = store.assigned_keys();
         match self {
-            Self::Transfer {
-                is_move,
-                dest_dir,
-                sources,
-                rel_dirs,
-            } => {
-                let Some(info) = info else {
-                    return Vec::new();
-                };
-                resolve_transfer_like(store, &keys, info, sources, *is_move, |src| {
-                    let rel = rel_dirs.get(src).map(Vec::as_slice).unwrap_or(&[]);
-                    Some((dest_dir, rel))
-                })
-            }
+            Self::Transfer { .. } => self.resolve_transfer(store, info).0,
             Self::Duplicate { sources, dest_dirs } => {
                 let Some(info) = info else {
                     return Vec::new();
@@ -490,6 +510,7 @@ impl TagFollowPlan {
                 resolve_transfer_like(store, &keys, info, sources, false, |src| {
                     dest_dirs.get(src).map(|dest_dir| (dest_dir, &[][..]))
                 })
+                .0
             }
             Self::Rename { key, new_name } => {
                 // 衝突回避で付いた実名があればそれを使う（#2353）。無ければ投入時の名前。
@@ -574,6 +595,9 @@ fn batch_rename_changes(
 ///
 /// `dest_dir_for` は出所の境界パスから `(宛先ロケーション, rel_dir セグメント列)` を返す。
 /// `None` を返した項目は宛先を導けないので対象外（複製で `dest_dirs` に無い項目など）。
+///
+/// 第 2 要素は項目ごとの変更件数 `(出所, 件数)`（#2496）。規約は [`batch_rename_changes`] と
+/// 同じ——実績と同順・同数で、対象外の項目は 0。実績の列が壊れていて追従しないときは空。
 fn resolve_transfer_like<'a>(
     store: &TagManager,
     keys: &[String],
@@ -581,37 +605,38 @@ fn resolve_transfer_like<'a>(
     sources: &TagSourceKeys,
     is_move: bool,
     dest_dir_for: impl Fn(&Path) -> Option<(&'a VirtualPath, &'a [String])>,
-) -> Vec<TagKeyChange> {
+) -> (Vec<TagKeyChange>, Vec<(PathBuf, usize)>) {
     if info.item_src_fs.len() != info.items.len() {
         log::error!(
             "タグ追従: 実績の出所 FS の列（{}）が項目数（{}）と合わないため追従しない",
             info.item_src_fs.len(),
             info.items.len()
         );
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    let mut changes = Vec::new();
-    for ((src, dest), fs) in info.items.iter().zip(&info.item_src_fs) {
-        let from = match sources.get(fs.0.as_ref(), src) {
+    let item_changes = |src: &PathBuf, dest: &Path, fs: &dyn FileSystem| {
+        let from = match sources.get(fs, src) {
             Some(from) => from.clone(),
             // 展開（#1984 / #1439）で子へ分かれた項目。配置から出所キーを組み直す。
-            None => {
-                match descended_source_key(sources, fs.0.as_ref(), &info.descended_placements, src)
-                {
-                    Some(key) => key,
-                    None => continue, // 導けない（一覧が所在を載せていた等）は対象外。
-                }
-            }
+            // 導けない（一覧が所在を載せていた等）は対象外。
+            None => descended_source_key(sources, fs, &info.descended_placements, src)?,
         };
-        let Some((dest_dir, rel)) = dest_dir_for(src) else {
-            continue; // 宛先を導けない項目（複製で `dest_dirs` に無い等）は対象外。
-        };
-        let Some(to) = transferred_identity_key(dest_dir, rel, dest) else {
-            continue; // 宛先の同一性キーを導けない（フラット ID のクラウド）。
-        };
-        changes.extend(subtree_changes(store, keys, &from, &to, is_move));
+        // 宛先を導けない項目（複製で `dest_dirs` に無い等）は対象外。
+        let (dest_dir, rel) = dest_dir_for(src)?;
+        // 宛先の同一性キーを導けない（フラット ID のクラウド）。
+        let to = transferred_identity_key(dest_dir, rel, dest)?;
+        Some(subtree_changes(store, keys, &from, &to, is_move))
+    };
+    let mut changes = Vec::new();
+    let mut spans = Vec::with_capacity(info.items.len());
+    for ((src, dest), fs) in info.items.iter().zip(&info.item_src_fs) {
+        let before = changes.len();
+        if let Some(c) = item_changes(src, dest, fs.0.as_ref()) {
+            changes.extend(c);
+        }
+        spans.push((src.clone(), changes.len() - before));
     }
-    changes
+    (changes, spans)
 }
 
 /// 展開（`Descend::Flatten` / `Descend::Lift`）で子へ分かれた項目の出所キーを、投入時の表
@@ -1343,6 +1368,57 @@ mod tests {
         let (from_spans, _) = plan.resolve_with_spans(&store, true, Some(&only_a));
         assert_eq!(from_spans.len(), 2);
         assert_eq!(plan.resolve(&store, true, Some(&only_a)), from_spans);
+    }
+
+    /// #2496: 転送も項目ごとの件数を実績順に返す（移動の Undo / Redo の部分失敗でタグを分ける
+    /// 区切り）。出所キーを引けない項目も件数 0 で積み、合計は変更列の長さに一致する。
+    #[test]
+    fn transfer_resolve_with_spans_counts_changes_per_item() {
+        let (store, _, _) = store_with(&[
+            &url(r"C:\work\a\x.txt"),
+            &url(r"C:\work\a\y.txt"),
+            &url(r"C:\work\b"),
+        ]);
+        let fs = mock_fs();
+        let plan = transfer(
+            &fs,
+            true,
+            r"D:\dst",
+            &[
+                (r"C:\work\a", &url(r"C:\work\a")),
+                (r"C:\work\b", &url(r"C:\work\b")),
+                (r"C:\work\c", &url(r"C:\work\c")),
+            ],
+        );
+        let pair = |s: &str, d: &str| (PathBuf::from(s), PathBuf::from(d));
+        let items = vec![
+            pair(r"C:\work\c", r"D:\dst\c"),
+            pair(r"C:\work\a", r"D:\dst\a"),
+            pair(r"C:\work\unknown", r"D:\dst\unknown"),
+            pair(r"C:\work\b", r"D:\dst\b"),
+        ];
+        let src_fs = vec![SourceFs(fs.clone()); items.len()];
+        let outcome = info(items, src_fs, Vec::new(), Vec::new(), HashMap::new());
+
+        let (changes, spans) = plan.resolve_with_spans(&store, true, Some(&outcome));
+
+        assert_eq!(
+            spans,
+            Some(vec![
+                (PathBuf::from(r"C:\work\c"), 0),
+                (PathBuf::from(r"C:\work\a"), 2),
+                (PathBuf::from(r"C:\work\unknown"), 0),
+                (PathBuf::from(r"C:\work\b"), 1),
+            ])
+        );
+        assert_eq!(changes.len(), 3, "合計は変更列の長さに一致する");
+        assert_eq!(plan.resolve(&store, true, Some(&outcome)), changes);
+
+        // 実績が無ければ両方空（区切りは `Some` のまま）。
+        assert_eq!(
+            plan.resolve_with_spans(&store, true, None),
+            (Vec::new(), Some(Vec::new()))
+        );
     }
 
     /// 恒久削除は配下ごと落とす。

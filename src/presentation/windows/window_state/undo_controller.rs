@@ -13,7 +13,7 @@
 
 use super::OpLabel;
 use super::WindowState;
-use crate::application::batch_rename::{BatchRenameUndo, RenamedEntry};
+use crate::application::batch_rename::BatchRenameUndo;
 use crate::application::job_manager::file_op;
 use crate::application::job_manager::{JobId, JobManager, TransferUndoInfo};
 use crate::application::tag_follow::{self, TagFollowPlan, TagKeyChange};
@@ -389,6 +389,25 @@ pub struct ItemPlacements {
 }
 
 impl ItemPlacements {
+    /// `keys` に載る項目の配置だけを残す（移動の記録を分けるとき, #2496）。キーの向きは持ち主
+    /// が決める（前向きなら出所、戻し先なら宛先）。
+    fn only(&self, keys: &std::collections::HashSet<&Path>) -> Self {
+        Self {
+            rel_dirs: self
+                .rel_dirs
+                .iter()
+                .filter(|(k, _)| keys.contains(k.as_path()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            dest_names: self
+                .dest_names
+                .iter()
+                .filter(|(k, _)| keys.contains(k.as_path()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        }
+    }
+
     /// 転送へ渡す項目列から前向きの配置を写す（#1645 / #1479）。
     fn of_sources(sources: &[TransferSource]) -> Self {
         Self {
@@ -855,42 +874,54 @@ fn build_batch_rename_record(
 /// `entries` に無い項目は件数 0 なら読み飛ばす（変更を持たないので区間に影響しない）。順序が
 /// 合わない・件数を持つのに `entries` に無い・`entries` を覆いきれない・合計が `total`
 /// （`tag_changes.len()`）と合わないときは区切りとして使えないので `None`（警告を出す）。
-fn align_tag_spans(
-    entries: &[RenamedEntry],
-    spans: &[(PathBuf, usize)],
-    total: usize,
-) -> Option<Vec<usize>> {
-    let mut aligned = Vec::with_capacity(entries.len());
+///
+/// 移動（#2496）も同じ規則で使う。`keys` は記録の項目を実績の左（一括リネームは旧パス、移動は
+/// 出所）で並べたもの。
+fn align_tag_spans(keys: &[&Path], spans: &[(PathBuf, usize)], total: usize) -> Option<Vec<usize>> {
+    let mut aligned = Vec::with_capacity(keys.len());
     for (old, n) in spans {
-        if entries
-            .get(aligned.len())
-            .is_some_and(|e| e.old_path == *old)
-        {
+        if keys.get(aligned.len()).is_some_and(|k| *k == old.as_path()) {
             aligned.push(*n);
         } else if *n != 0 {
             log::warn!(
-                "一括リネームのタグ変更の区切りが記録の項目順と合わないため記録しない: {}",
+                "タグ変更の区切りが記録の項目順と合わないため記録しない: {}",
                 old.display()
             );
             return None;
         }
     }
-    if aligned.len() != entries.len() {
+    if aligned.len() != keys.len() {
         log::warn!(
-            "一括リネームのタグ変更の区切り（{} 件）が記録の項目（{} 件）を覆わないため記録しない",
+            "タグ変更の区切り（{} 件）が記録の項目（{} 件）を覆わないため記録しない",
             aligned.len(),
-            entries.len()
+            keys.len()
         );
         return None;
     }
     let sum: usize = aligned.iter().sum();
     if sum != total {
-        log::warn!(
-            "一括リネームのタグ変更の区切り（合計 {sum}）が変更件数（{total}）と合わないため記録しない"
-        );
+        log::warn!("タグ変更の区切り（合計 {sum}）が変更件数（{total}）と合わないため記録しない");
         return None;
     }
     Some(aligned)
+}
+
+/// 前向きの記録へ載せるタグ変更の区切り（#2358 / #2496）。項目ごとに分ける部分失敗を持つ
+/// 記録（一括リネーム・移動）だけが持ち、それ以外と整列できないときは `None`。
+fn record_tag_spans(
+    record: &OperationRecord,
+    spans: Option<&[(PathBuf, usize)]>,
+    total: usize,
+) -> Option<Vec<usize>> {
+    let spans = spans?;
+    let keys: Vec<&Path> = match record {
+        OperationRecord::BatchRename { undo, .. } => {
+            undo.entries.iter().map(|e| e.old_path.as_path()).collect()
+        }
+        OperationRecord::Move { items, .. } => items.iter().map(|(src, _)| src.as_path()).collect(),
+        _ => return None,
+    };
+    align_tag_spans(&keys, spans, total)
 }
 
 /// 単独リネームの記録を、完了通知が運んだ**実際の宛先**で確定する（#2353）。
@@ -1139,7 +1170,9 @@ fn subset(
 ///
 /// 複製（Duplicate）も前向きと同じ [`build_duplicate_record`] で確定する（#2487）。
 ///
-/// それ以外（テンプレート / copy / move …）は宛先が変わらない、あるいは
+/// 移動（Move）は別名に着地した項目の宛先を実績で直す（[`rebuild_move_landings`]。#2496）。
+///
+/// それ以外（テンプレート / copy …）は宛先が変わらない、あるいは
 /// そもそも実績を載せないため、そのまま返す。WindowState を介さない純粋ロジック。
 fn rebuild_redo_record(
     record: OperationRecord,
@@ -1303,6 +1336,10 @@ fn rebuild_redo_record(
                 },
             }
         }
+        record @ OperationRecord::Move { .. } => match &undo_info {
+            Some(info) => rebuild_move_landings(record, info, false),
+            None => record,
+        },
         other => other,
     }
 }
@@ -1312,8 +1349,9 @@ fn rebuild_redo_record(
 /// リネームの戻しも衝突回避で別名になりうる——改名の後に利用者が元の名前のファイルを作って
 /// いると、戻しで生まれるのは `a (2).txt` で、古い `old_path` のままだと次の Redo が**利用者の
 /// ファイルの方**を改名する。戻しの実績は `(new_path, 実際に戻った先)` の対で届く。
+/// 移動の戻し（#2496）も同じく、実績 `(dest, 実際に戻った先)` で出所を直す。
 ///
-/// リネーム以外と、実績の無い（実宛先を返さない FS の）戻しはそのまま返す。
+/// リネーム・移動以外と、実績の無い（実宛先を返さない FS の）戻しはそのまま返す。
 fn rebuild_undone_record(
     record: OperationRecord,
     undo_info: Option<&TransferUndoInfo>,
@@ -1352,8 +1390,148 @@ fn rebuild_undone_record(
             }
             OperationRecord::BatchRename { fs, undo }
         }
+        // 移動の戻しも衝突回避（OS の確認で［両方残す］）で別名に着地しうる（#2496）。戻し先に
+        // 利用者が元の名前の項目を作っていると、戻った実体は `a (2).txt` で、古い `src` のままだと
+        // 次の Redo が**利用者の `a.txt` の方**を移動する。出所を実際の着地へ直す。
+        record @ OperationRecord::Move { .. } => rebuild_move_landings(record, info, true),
         other => other,
     }
+}
+
+/// 移動の戻し（`undo = true`）/ やり直しが別名に着地した項目を、実績で作り直す（#2496）。
+///
+/// 戻し先・宛先に利用者が同じ名前の項目を作っていると、OS の確認で［両方残す］を選んだ着地は
+/// `a (2).txt` になる。記録が古いパスのままだと、次の操作が**利用者の `a.txt` の方**を動かす。
+///
+/// 作り直した後の記録は**実体の在りかそのもの**を語る: `items` の着いた側（戻しなら `src`、
+/// やり直しなら `dest`）を着地へ直し、配置の名前も「やり直しはちょうど `dest` へ、戻しは
+/// ちょうど `src` へ着く」ようにそろえる。片側だけ直すと、次の戻し・やり直しがまた元の名前を
+/// 狙って利用者の項目と衝突する（そこで［置き換え］を選ぶと利用者の項目が失われる）。
+///
+/// 配置のキーの付け替えは**全項目ぶんを取り出してから入れ直す**。1 件ずつ付け替えると、
+/// ある項目の着地（`a (2).txt`）が同じ記録の別の項目の現在のキーと同じとき、後の取り出しが
+/// 先に入れた値を奪って名前が入れ替わる。
+///
+/// アクセス権の控え（キーは出所）も戻しの着地へ付け替える。書き戻しは着地のパスで突き合わせる
+/// ので、次の戻しが着く `src` と同じパスでないと当たらない。
+///
+/// 名前は**パスが実名を語る側からだけ**導く（[`path_name`]）。クラウド側は着地の ID が変わる
+/// だけで名前は変わらないので、ID を名前として配置へ入れない。
+fn rebuild_move_landings(
+    record: OperationRecord,
+    info: &TransferUndoInfo,
+    undo: bool,
+) -> OperationRecord {
+    let OperationRecord::Move {
+        src_fs,
+        dest_fs,
+        dest_dir,
+        mut items,
+        src_parent,
+        mut placements,
+        mut undo_placements,
+        mut acl_snapshots,
+    } = record
+    else {
+        return record;
+    };
+    let actual = actual_index(info);
+    // (項目の番号, 記録上の着いた側, 実際の着地)
+    let landed: Vec<(usize, PathBuf, PathBuf)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (src, dest))| {
+            let (sent, arrived) = if undo { (dest, src) } else { (src, dest) };
+            let at = actual.get(sent.as_path())?;
+            (*at != arrived).then(|| (i, arrived.clone(), (*at).clone()))
+        })
+        .collect();
+    let renames: Vec<(PathBuf, PathBuf)> = landed
+        .iter()
+        .map(|(_, from, to)| (from.clone(), to.clone()))
+        .collect();
+    // 着いた側をキーに持つ配置を付け替える（戻しは前向き＝出所キー、やり直しは戻し先＝宛先キー）。
+    let keyed = if undo {
+        &mut placements
+    } else {
+        &mut undo_placements
+    };
+    rekey_all(&mut keyed.rel_dirs, &renames);
+    rekey_all(&mut keyed.dest_names, &renames);
+    if undo {
+        for snapshot in &mut acl_snapshots {
+            if let Some((_, to)) = renames.iter().find(|(from, _)| *from == snapshot.path) {
+                snapshot.path = to.clone();
+            }
+        }
+    }
+    for (i, before, at) in landed {
+        if undo {
+            items[i].0 = at;
+        } else {
+            items[i].1 = at;
+        }
+        let (src, dest) = &items[i];
+        let src_name = |p: &Path| path_name(&src_fs, p);
+        let dest_name = |p: &Path| path_name(&dest_fs, p);
+        // 着いた側から始める操作（戻しならやり直し、やり直しなら次の戻し）は、反対側の記録の
+        // 名前で着かせる。反対側の名前を導けなければ、付け替えた元の配置、それも無ければ
+        // 着く前の名前（利用者が元々付けていた名前）。
+        // 着いた側へ向かう操作は、着地の名前で着かせる（導けなければ触らない）。
+        if undo {
+            let forward = dest_name(dest)
+                .or_else(|| placements.dest_names.get(src).cloned())
+                .or_else(|| src_name(&before));
+            if let Some(name) = forward {
+                placements.dest_names.insert(src.clone(), name);
+            }
+            if let Some(name) = src_name(src) {
+                undo_placements.dest_names.insert(dest.clone(), name);
+            }
+        } else {
+            let back = src_name(src)
+                .or_else(|| undo_placements.dest_names.get(dest).cloned())
+                .or_else(|| dest_name(&before));
+            if let Some(name) = back {
+                undo_placements.dest_names.insert(dest.clone(), name);
+            }
+            if let Some(name) = dest_name(dest) {
+                placements.dest_names.insert(src.clone(), name);
+            }
+        }
+    }
+    OperationRecord::Move {
+        src_fs,
+        dest_fs,
+        dest_dir,
+        items,
+        src_parent,
+        placements,
+        undo_placements,
+        acl_snapshots,
+    }
+}
+
+/// `path` の末尾を、その項目の**名前**として使ってよいときだけ返す（#2496）。
+///
+/// 名前として使えるのは、境界パスの末尾が実名を語るローカル FS だけ。Google Drive / Box の
+/// 境界パスの末尾は ID で、URL 型のクラウドはパーセントエンコード済み（#2033）。それを配置の
+/// `dest_name` に入れると、転送（`copy_one_item`）が実名（`item.name`）より優先して、戻った
+/// ファイルの名前が ID に化ける。クラウドでは衝突が無くても、やり直しのたびに ID が変わって
+/// 着地が記録と食い違うので、この経路を必ず通る。
+fn path_name(fs: &Arc<dyn FileSystem>, path: &Path) -> Option<String> {
+    fs.as_shell_actionable()?;
+    path.file_name().map(|n| n.to_string_lossy().into_owned())
+}
+
+/// `map` のキーを `renames`（旧キー → 新キー）どおりに付け替える（#2496）。**全部を取り出して
+/// から入れ直す**——1 件ずつだと、新キーが別の項目の旧キーと同じとき値を奪い合う。
+fn rekey_all<V>(map: &mut HashMap<PathBuf, V>, renames: &[(PathBuf, PathBuf)]) {
+    let taken: Vec<(PathBuf, V)> = renames
+        .iter()
+        .filter_map(|(from, to)| map.remove(from).map(|v| (to.clone(), v)))
+        .collect();
+    map.extend(taken);
 }
 
 /// Undo（`undo = true`）/ Redo の完了で**実際に当てるべき**タグの付け替え（#2353）。
@@ -1497,7 +1675,7 @@ enum HistoryOutcome {
     /// 記録の全体が動いた（成功、または失敗でも全項目が済んでいた）。
     Whole,
     /// 記録の一部だけが動いた（一括リネームの Undo / Redo・リンクの Undo・複製の Undo / Redo・
-    /// 一括作成とショートカットの Undo）。`done` は
+    /// 一括作成とショートカットの Undo・移動の Undo / Redo）。`done` は
     /// 向こう側のスタックへ、`rest` は元のスタックへ。
     Partial {
         done: Box<HistoryEntry>,
@@ -1523,11 +1701,10 @@ enum HistoryOutcome {
 /// 生成物をごみ箱へ送る Undo（複製・一括作成・ショートカット）は、送れた項目と残った項目を
 /// 分ける（[`split_duplicate`] / [`split_create_dirs_undo`] / [`split_shortcut_undo`]。#2492）。
 /// 済みの判定は削除ジョブの `deleted_paths`。
+/// 移動の Undo / Redo も、運べた項目と残りを分ける（[`split_move`]。#2496）。
 ///
-/// タグの変更は `tag_spans`（項目ごとの件数。entries と同順・合計が `tag_changes.len()`）が
-/// 整合するときだけ各項目の区間で振り分ける。整合しないと、区切りが無くてどの変更が戻った
-/// 項目のものか決められないので、`done` はタグ無し・`rest` へ全部を残す。全部を `rest` に残すと、
-/// `rest` を後で Undo したときに全タグが旧キーへ揃う。
+/// 一括リネームと移動のタグの変更は、項目ごとの区切り `tag_spans` で振り分ける
+/// （[`partition_tag_changes`]）。
 ///
 /// `apply_completion`（スタック）と `follow_tags`（タグの適用）が同じ関数で判定する——片方だけだと
 /// スタックとタグがずれる（`history_tag_changes` と同じ理由）。
@@ -1539,6 +1716,10 @@ fn split_history_outcome(
 ) -> HistoryOutcome {
     if success {
         return HistoryOutcome::Whole;
+    }
+    // 移動の戻し転送・やり直しは向きを問わず、運べた項目と残りを分ける（#2496）。
+    if let (OperationRecord::Move { .. }, Some(info)) = (&entry.record, info) {
+        return split_move(entry, undo, info);
     }
     if let (true, Some(info)) = (undo, info) {
         match &entry.record {
@@ -1585,54 +1766,12 @@ fn split_history_outcome(
             actual.contains_key(from.as_path())
         })
         .collect();
-    let done_count = is_done.iter().filter(|d| **d).count();
-    if done_count == 0 {
-        return HistoryOutcome::Unchanged;
+    if let Some(outcome) = whole_or_unchanged(&is_done) {
+        return outcome;
     }
-    if done_count == is_done.len() {
-        return HistoryOutcome::Whole;
-    }
-
-    let spans = entry.tag_spans.as_ref().filter(|s| {
-        s.len() == batch.entries.len() && s.iter().sum::<usize>() == entry.tag_changes.len()
-    });
-    let mut done_entries = Vec::new();
-    let mut rest_entries = Vec::new();
-    let mut done_changes = Vec::new();
-    let mut rest_changes = Vec::new();
-    let mut done_spans = Vec::new();
-    let mut rest_spans = Vec::new();
-    let mut offset = 0;
-    for (i, e) in batch.entries.iter().enumerate() {
-        let n = spans.map_or(0, |s| s[i]);
-        let range = &entry.tag_changes[offset..offset + n];
-        offset += n;
-        if is_done[i] {
-            done_entries.push(e.clone());
-            done_changes.extend_from_slice(range);
-            done_spans.push(n);
-        } else {
-            rest_entries.push(e.clone());
-            rest_changes.extend_from_slice(range);
-            rest_spans.push(n);
-        }
-    }
-    let (done_changes, done_spans, rest_changes, rest_spans) = if spans.is_some() {
-        (
-            done_changes,
-            Some(done_spans),
-            rest_changes,
-            Some(rest_spans),
-        )
-    } else {
-        if !entry.tag_changes.is_empty() {
-            log::warn!(
-                "一括リネームの Undo / Redo が部分成功したが、タグ変更の区切りが無いため全部を未完了側へ残す"
-            );
-        }
-        (Vec::new(), None, entry.tag_changes.clone(), None)
-    };
-    let part = |entries, tag_changes, tag_spans| HistoryEntry {
+    let (done_entries, rest_entries) = partition_by(&batch.entries, &is_done);
+    let (done_tags, rest_tags) = partition_tag_changes(entry, &is_done);
+    let part = |entries, (tag_changes, tag_spans)| HistoryEntry {
         record: OperationRecord::BatchRename {
             fs: fs.clone(),
             undo: BatchRenameUndo { entries },
@@ -1641,8 +1780,149 @@ fn split_history_outcome(
         tag_spans,
     };
     HistoryOutcome::Partial {
-        done: Box::new(part(done_entries, done_changes, done_spans)),
-        rest: Box::new(part(rest_entries, rest_changes, rest_spans)),
+        done: Box::new(part(done_entries, done_tags)),
+        rest: Box::new(part(rest_entries, rest_tags)),
+    }
+}
+
+/// 項目ごとの済み／未済から、分けるまでもない結果（0 件 = `Unchanged`、全件 = `Whole`）を返す。
+/// 分ける必要があれば `None`。
+fn whole_or_unchanged(is_done: &[bool]) -> Option<HistoryOutcome> {
+    let done_count = is_done.iter().filter(|d| **d).count();
+    if done_count == 0 {
+        return Some(HistoryOutcome::Unchanged);
+    }
+    if done_count == is_done.len() {
+        return Some(HistoryOutcome::Whole);
+    }
+    None
+}
+
+/// `items` を `is_done`（同順・同数）で済んだ分と残りへ分ける。
+fn partition_by<T: Clone>(items: &[T], is_done: &[bool]) -> (Vec<T>, Vec<T>) {
+    let mut done = Vec::new();
+    let mut rest = Vec::new();
+    for (item, d) in items.iter().zip(is_done) {
+        if *d {
+            done.push(item.clone());
+        } else {
+            rest.push(item.clone());
+        }
+    }
+    (done, rest)
+}
+
+/// 片側の記録が持つタグ変更とその区切り。
+type TagPart = (Vec<TagKeyChange>, Option<Vec<usize>>);
+
+/// タグの変更を、記録の項目ごとの区切り `tag_spans` で済んだ分（`done`）と残り（`rest`）へ
+/// 振り分ける（一括リネーム #2358 / 移動 #2496）。`is_done` は記録の項目と同順・同数。
+///
+/// 区切りが整合しない（無い・項目数や合計が合わない）と、どの変更が済んだ項目のものか決め
+/// られないので、`done` はタグ無し・`rest` へ全部を残す。全部を `rest` に残すと、`rest` を
+/// 後で取り消したときに全タグが旧キーへ揃う。
+fn partition_tag_changes(entry: &HistoryEntry, is_done: &[bool]) -> (TagPart, TagPart) {
+    let spans = entry
+        .tag_spans
+        .as_ref()
+        .filter(|s| s.len() == is_done.len() && s.iter().sum::<usize>() == entry.tag_changes.len());
+    let Some(spans) = spans else {
+        if !entry.tag_changes.is_empty() {
+            log::warn!(
+                "Undo / Redo が部分成功したが、タグ変更の区切りが無いため全部を未完了側へ残す"
+            );
+        }
+        return ((Vec::new(), None), (entry.tag_changes.clone(), None));
+    };
+    let mut done = (Vec::new(), Vec::new());
+    let mut rest = (Vec::new(), Vec::new());
+    let mut offset = 0;
+    for (n, d) in spans.iter().zip(is_done) {
+        let range = &entry.tag_changes[offset..offset + n];
+        offset += n;
+        let side = if *d { &mut done } else { &mut rest };
+        side.0.extend_from_slice(range);
+        side.1.push(*n);
+    }
+    ((done.0, Some(done.1)), (rest.0, Some(rest.1)))
+}
+
+/// 移動の Undo（戻し転送）/ Redo（やり直し）が失敗で終わったときの記録の分け方（#2496）。
+///
+/// 戻し転送・やり直しは 1 件の失敗で残りを捨てず、運べた項目を実績 `(出所, 着地)` に載せる。
+/// 記録の全体を元のスタックへ戻すと、次の `Z` / `Y` の投入前チェック（`targets_present`）が
+/// 運び済みの項目で成り立たず記録ごと破棄される——**運べなかった項目は二度と取り消せず、
+/// 運べた項目もやり直せない**。運べた分を向こう側へ、残りを元のスタックへ分ける。
+///
+/// 済みの判定は実績の左（戻し転送・やり直しへ渡した出所）。Undo は宛先 `dest` を、Redo は出所
+/// `src` を渡している（`submit_reverse` / `submit_forward`）。どちらも記録の値をそのまま渡し、
+/// 実績は渡したパスのまま返る（ネイティブ経路は `build_outcomes` が入力の `src` を使う）。
+///
+/// 項目ごとの付随情報も項目と一緒に動かす: 前向きの配置 `placements`（出所キー）・戻し先の
+/// 配置 `undo_placements`（宛先キー）・アクセス権の控え `acl_snapshots`（出所キー）・タグ
+/// （[`partition_tag_changes`]）。どの項目にも属さない控えは `rest` へ寄せる——残る側こそ
+/// これから戻す。
+///
+/// **出所が残った（`move_source_retained`）ときは分けない。** FS 跨ぎの戻しで出所の削除に
+/// 失敗すると、運べた項目は両側に在る——どちらへ寄せても次の操作が残った実体と衝突する。
+fn split_move(entry: &HistoryEntry, undo: bool, info: &TransferUndoInfo) -> HistoryOutcome {
+    let OperationRecord::Move {
+        src_fs,
+        dest_fs,
+        dest_dir,
+        items,
+        src_parent,
+        placements,
+        undo_placements,
+        acl_snapshots,
+    } = &entry.record
+    else {
+        return HistoryOutcome::Unchanged;
+    };
+    if info.move_source_retained {
+        log::warn!("移動の Undo / Redo で出所が残ったため、記録を分けない");
+        return HistoryOutcome::Unchanged;
+    }
+    let actual = actual_index(info);
+    let is_done: Vec<bool> = items
+        .iter()
+        .map(|(src, dest)| actual.contains_key(if undo { dest } else { src }.as_path()))
+        .collect();
+    if let Some(outcome) = whole_or_unchanged(&is_done) {
+        return outcome;
+    }
+    let (done_items, rest_items) = partition_by(items, &is_done);
+    let (done_tags, rest_tags) = partition_tag_changes(entry, &is_done);
+    let done_srcs: std::collections::HashSet<&Path> =
+        done_items.iter().map(|(src, _)| src.as_path()).collect();
+    let (done_acl, rest_acl): (Vec<_>, Vec<_>) = acl_snapshots
+        .iter()
+        .cloned()
+        .partition(|s| done_srcs.contains(s.path.as_path()));
+    let part =
+        |items: Vec<(PathBuf, PathBuf)>, acl_snapshots, (tag_changes, tag_spans): TagPart| {
+            let srcs: std::collections::HashSet<&Path> =
+                items.iter().map(|(src, _)| src.as_path()).collect();
+            let dests: std::collections::HashSet<&Path> =
+                items.iter().map(|(_, dest)| dest.as_path()).collect();
+            HistoryEntry {
+                record: OperationRecord::Move {
+                    src_fs: src_fs.clone(),
+                    dest_fs: dest_fs.clone(),
+                    dest_dir: dest_dir.clone(),
+                    src_parent: src_parent.clone(),
+                    placements: placements.only(&srcs),
+                    undo_placements: undo_placements.only(&dests),
+                    acl_snapshots,
+                    items,
+                },
+                tag_changes,
+                tag_spans,
+            }
+        };
+    HistoryOutcome::Partial {
+        done: Box::new(part(done_items, done_acl, done_tags)),
+        rest: Box::new(part(rest_items, rest_acl, rest_tags)),
     }
 }
 
@@ -2400,9 +2680,9 @@ pub struct HistoryEntry {
     pub record: OperationRecord,
     /// この操作が付け替え／複写／消去したタグの付与。追従の対象が無ければ空。
     pub tag_changes: Vec<TagKeyChange>,
-    /// `BatchRename` の `undo.entries` と 1 対 1・同順で、各項目が `tag_changes` のうち何件を
-    /// 占めるか（連続区間。合計は `tag_changes.len()`）。それ以外の記録・不明のときは `None`
-    /// （#2358）。キー名の照合では、配下だけタグ付きの項目（頂点の変更が無い）や検索結果の
+    /// `BatchRename` の `undo.entries`（#2358）・`Move` の `items`（#2496）と 1 対 1・同順で、
+    /// 各項目が `tag_changes` のうち何件を占めるか（連続区間。合計は `tag_changes.len()`）。
+    /// それ以外の記録・不明のときは `None`。キー名の照合では、配下だけタグ付きの項目（頂点の変更が無い）や検索結果の
     /// 同名を区別できないので、前向きに記録する時点で項目ごとの件数を残す。
     pub tag_spans: Option<Vec<usize>>,
 }
@@ -2504,9 +2784,9 @@ impl UndoState {
         self.apply_completion_with_tag_spans(job_id, success, undo_info, tag_changes, None)
     }
 
-    /// [`apply_completion`](Self::apply_completion) に、一括リネームの項目ごとのタグ変更件数
-    /// （`(旧パス, 件数)`。#2358）を足した本体。`BatchRename` の前向き記録だけが使い、
-    /// [`HistoryEntry::tag_spans`] へ entries と同順に並べ直して載せる。
+    /// [`apply_completion`](Self::apply_completion) に、項目ごとのタグ変更件数
+    /// （`(実績の左, 件数)`）を足した本体。`BatchRename`（#2358）と `Move`（#2496）の前向き記録
+    /// だけが使い、[`HistoryEntry::tag_spans`] へ項目と同順に整列して載せる。
     pub fn apply_completion_with_tag_spans(
         &mut self,
         job_id: JobId,
@@ -2522,6 +2802,11 @@ impl UndoState {
             record,
             tag_changes: tag_changes.clone(),
             tag_spans: None,
+        };
+        // 項目ごとに分ける部分失敗を持つ記録（一括リネーム・移動）は、区切りも一緒に積む。
+        let entry_with_spans = |record: OperationRecord| HistoryEntry {
+            tag_spans: record_tag_spans(&record, tag_spans.as_deref(), tag_changes.len()),
+            ..entry(record)
         };
         match ctx {
             JobHistoryContext::Forward(record) => {
@@ -2539,7 +2824,7 @@ impl UndoState {
                 if success {
                     // 実宛先から可逆なら Copy/Move、不可逆なら Opaque を積む（厳密逆順を維持）。
                     self.undo_stack
-                        .push(entry(build_transfer_record(pt, undo_info)));
+                        .push(entry_with_spans(build_transfer_record(pt, undo_info)));
                     self.redo_stack.clear();
                 } else {
                     // 失敗でも実ファイルが部分的に変更されたか（完了済み項目／上書き／move 出所残存）。
@@ -2553,7 +2838,7 @@ impl UndoState {
                         // 完了済みの可逆な部分集合は手動 Undo（`Z`）で取り消せるよう記録する
                         // （#544, Explorer 準拠: 部分結果は保持し取り消しはユーザー起動）。可逆なレコードが
                         // 得られたときのみ積み、Opaque は積まない（古い Undo を塞がない）。
-                        self.undo_stack.push(entry(record));
+                        self.undo_stack.push(entry_with_spans(record));
                         self.redo_stack.clear();
                     } else if mutated {
                         // 可逆レコードは作らないが実変更は残った。履歴の分岐破壊を防ぐため redo のみ無効化。
@@ -2620,16 +2905,7 @@ impl UndoState {
                 // 履歴に載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう
                 // （厳密逆順の破れ）。1 件も改名できていなければ実変更が無いので記録しない。
                 if let Some(record) = build_batch_rename_record(pb, undo_info) {
-                    let spans = tag_spans.and_then(|spans| {
-                        let OperationRecord::BatchRename { undo, .. } = &record else {
-                            return None;
-                        };
-                        align_tag_spans(&undo.entries, &spans, tag_changes.len())
-                    });
-                    self.undo_stack.push(HistoryEntry {
-                        tag_spans: spans,
-                        ..entry(record)
-                    });
+                    self.undo_stack.push(entry_with_spans(record));
                     self.redo_stack.clear();
                 }
             }
@@ -8808,6 +9084,535 @@ mod tests {
             acl_snapshots: Vec::new(),
         };
         assert!(targets_present(&rec, HistoryDirection::Undo));
+    }
+
+    // ─── #2496 移動の Undo / Redo の部分失敗 ──────────────────────────────────
+
+    fn src_of(i: usize) -> PathBuf {
+        PathBuf::from(format!("C:\\src\\a{}.txt", i + 1))
+    }
+
+    fn dest_of(i: usize) -> PathBuf {
+        PathBuf::from(format!("C:\\dst\\a{}.txt", i + 1))
+    }
+
+    /// 3 件の移動記録（`C:\src\a{n}.txt -> C:\dst\a{n}.txt`）。項目ごとの付随情報を持たせる:
+    /// 前向きの配置（出所キー: 0・1 番に階層、2 番に名前）、戻し先の配置（宛先キー: 0 番に階層、
+    /// 1・2 番に名前）、アクセス権の控え（0・1 番と、どの項目にも属さない 1 件）。
+    fn move3(tag_changes: Vec<TagKeyChange>, tag_spans: Option<Vec<usize>>) -> HistoryEntry {
+        let snapshot = |p: &str| crate::domain::acl::AclSnapshot {
+            path: PathBuf::from(p),
+            acl: Vec::new(),
+            protected: false,
+        };
+        HistoryEntry {
+            record: OperationRecord::Move {
+                src_fs: local_fs(),
+                dest_fs: local_fs(),
+                dest_dir: PathBuf::from("C:\\dst"),
+                items: (0..3).map(|i| (src_of(i), dest_of(i))).collect(),
+                src_parent: PathBuf::from("C:\\src"),
+                placements: ItemPlacements {
+                    rel_dirs: HashMap::from([
+                        (src_of(0), vec!["s1".to_string()]),
+                        (src_of(1), vec!["s2".to_string()]),
+                    ]),
+                    dest_names: HashMap::from([(src_of(2), "n3.txt".to_string())]),
+                },
+                undo_placements: ItemPlacements {
+                    rel_dirs: HashMap::from([(dest_of(0), vec!["u1".to_string()])]),
+                    dest_names: HashMap::from([
+                        (dest_of(1), "orig2.txt".to_string()),
+                        (dest_of(2), "orig3.txt".to_string()),
+                    ]),
+                },
+                acl_snapshots: vec![
+                    snapshot("C:\\src\\a1.txt"),
+                    snapshot("C:\\src\\a2.txt"),
+                    snapshot("C:\\src\\other.txt"),
+                ],
+            },
+            tag_changes,
+            tag_spans,
+        }
+    }
+
+    /// 戻し（`undo`）／やり直しの実績。`done` は運べた項目の 0 始まり番号、`landed` は着地の
+    /// 上書き（番号 -> 着地パス）。戻しは `dest -> src`、やり直しは `src -> dest`。
+    fn move_progress(undo: bool, done: &[usize], landed: &[(usize, &str)]) -> TransferUndoInfo {
+        let mut info = renamed_info(0, false);
+        info.items = done
+            .iter()
+            .map(|&i| {
+                let (from, to) = if undo {
+                    (dest_of(i), src_of(i))
+                } else {
+                    (src_of(i), dest_of(i))
+                };
+                let to = landed
+                    .iter()
+                    .find(|(j, _)| *j == i)
+                    .map_or(to, |(_, p)| PathBuf::from(*p));
+                (from, to)
+            })
+            .collect();
+        info
+    }
+
+    fn move_items(entry: &HistoryEntry) -> Vec<(PathBuf, PathBuf)> {
+        match &entry.record {
+            OperationRecord::Move { items, .. } => items.clone(),
+            _ => panic!("Move が返るべき"),
+        }
+    }
+
+    /// #2496: 移動の Undo（戻し転送）が部分失敗したら、戻せた項目（0・2 番）だけが Redo へ、
+    /// 戻せなかった項目（1 番）は Undo に残る。全体を Undo へ戻すと、次の `Z` の投入前チェックが
+    /// 戻し済みの宛先で成り立たず記録ごと破棄され、残りは二度と戻せず戻せた分もやり直せない。
+    #[test]
+    fn move_undo_partial_failure_splits_done_to_redo_and_rest_to_undo() {
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Undo(move3(Vec::new(), None)),
+            false,
+            Some(move_progress(true, &[0, 2], &[])),
+        );
+        assert_eq!(s.redo_stack.len(), 1);
+        assert_eq!(s.undo_stack.len(), 1);
+        assert_eq!(
+            move_items(&s.redo_stack[0]),
+            vec![(src_of(0), dest_of(0)), (src_of(2), dest_of(2))]
+        );
+        assert_eq!(move_items(&s.undo_stack[0]), vec![(src_of(1), dest_of(1))]);
+    }
+
+    /// #2496: 分けた後の次の `Z` は残りの宛先だけを確かめる（戻し済みの宛先で破棄されない）。
+    #[test]
+    fn after_a_partial_move_undo_the_next_undo_targets_only_the_rest() {
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Undo(move3(Vec::new(), None)),
+            false,
+            Some(move_progress(true, &[0, 2], &[])),
+        );
+        let (_, paths) = target_paths(&s.undo_stack[0].record, HistoryDirection::Undo)
+            .expect("Move は対象を持つ");
+        assert_eq!(paths, vec![dest_of(1)]);
+    }
+
+    /// #2496: Redo（やり直し）も対称。運べた項目だけが Undo へ、残りは Redo に残る。
+    #[test]
+    fn move_redo_partial_failure_splits_done_to_undo_and_rest_to_redo() {
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(move3(Vec::new(), None)),
+            false,
+            Some(move_progress(false, &[1], &[])),
+        );
+        assert_eq!(move_items(&s.undo_stack[0]), vec![(src_of(1), dest_of(1))]);
+        assert_eq!(
+            move_items(&s.redo_stack[0]),
+            vec![(src_of(0), dest_of(0)), (src_of(2), dest_of(2))]
+        );
+        let (_, paths) = target_paths(&s.redo_stack[0].record, HistoryDirection::Redo)
+            .expect("Move は対象を持つ");
+        assert_eq!(paths, vec![src_of(0), src_of(2)]);
+    }
+
+    /// #2496: 項目ごとの付随情報（前向きの配置・戻し先の配置・アクセス権の控え・タグ）は項目と
+    /// 一緒に動く。どの項目にも属さない控えは残る側（これから戻す側）へ。
+    #[test]
+    fn partial_move_undo_carries_placements_acl_and_tags_with_items() {
+        let entry = move3(
+            vec![tag_moved(1), tag_moved(2), tag_moved(3), tag_moved(4)],
+            Some(vec![1, 1, 2]),
+        );
+        let info = move_progress(true, &[0, 2], &[]);
+        let HistoryOutcome::Partial { done, rest } =
+            split_history_outcome(&entry, true, false, Some(&info))
+        else {
+            panic!("Partial が返るべき");
+        };
+        let parts = |e: &HistoryEntry| match &e.record {
+            OperationRecord::Move {
+                placements,
+                undo_placements,
+                acl_snapshots,
+                ..
+            } => {
+                let mut fwd: Vec<PathBuf> = placements
+                    .rel_dirs
+                    .keys()
+                    .chain(placements.dest_names.keys())
+                    .cloned()
+                    .collect();
+                fwd.sort();
+                let mut back: Vec<PathBuf> = undo_placements
+                    .rel_dirs
+                    .keys()
+                    .chain(undo_placements.dest_names.keys())
+                    .cloned()
+                    .collect();
+                back.sort();
+                let acl: Vec<PathBuf> = acl_snapshots.iter().map(|s| s.path.clone()).collect();
+                (fwd, back, acl)
+            }
+            _ => panic!("Move が返るべき"),
+        };
+        assert_eq!(
+            parts(&done),
+            (
+                vec![src_of(0), src_of(2)],
+                vec![dest_of(0), dest_of(2)],
+                vec![src_of(0)],
+            )
+        );
+        assert_eq!(
+            parts(&rest),
+            (
+                vec![src_of(1)],
+                vec![dest_of(1)],
+                vec![src_of(1), PathBuf::from("C:\\src\\other.txt")],
+            )
+        );
+        assert_eq!(
+            done.tag_changes,
+            vec![tag_moved(1), tag_moved(3), tag_moved(4)]
+        );
+        assert_eq!(done.tag_spans, Some(vec![1, 2]));
+        assert_eq!(rest.tag_changes, vec![tag_moved(2)]);
+        assert_eq!(rest.tag_spans, Some(vec![1]));
+    }
+
+    /// #2496: 区切りが無ければ、どの変更が戻った項目のものか決められないので全部を残す側へ。
+    #[test]
+    fn partial_move_without_spans_keeps_all_tags_on_rest() {
+        let entry = move3(vec![tag_moved(1), tag_moved(2)], None);
+        let info = move_progress(true, &[0], &[]);
+        let HistoryOutcome::Partial { done, rest } =
+            split_history_outcome(&entry, true, false, Some(&info))
+        else {
+            panic!("Partial が返るべき");
+        };
+        assert!(done.tag_changes.is_empty());
+        assert_eq!(rest.tag_changes, vec![tag_moved(1), tag_moved(2)]);
+    }
+
+    /// #2496: 出所が残った（FS 跨ぎの戻しで出所の削除に失敗した）ときは分けない。運べた項目が
+    /// 両側に在り、どちらへ寄せても次の操作が残った実体と衝突する。全件・0 件も分けない。
+    #[test]
+    fn move_undo_with_source_retained_is_not_split() {
+        let entry = move3(Vec::new(), None);
+        let mut info = move_progress(true, &[0], &[]);
+        info.move_source_retained = true;
+        assert!(matches!(
+            split_history_outcome(&entry, true, false, Some(&info)),
+            HistoryOutcome::Unchanged
+        ));
+        let none = move_progress(true, &[], &[]);
+        assert!(matches!(
+            split_history_outcome(&entry, true, false, Some(&none)),
+            HistoryOutcome::Unchanged
+        ));
+        let all = move_progress(true, &[0, 1, 2], &[]);
+        assert!(matches!(
+            split_history_outcome(&entry, true, false, Some(&all)),
+            HistoryOutcome::Whole
+        ));
+    }
+
+    /// #2496: 戻しが別名（OS の［両方残す］）に着地したら、Redo の出所をその着地へ直す。古い
+    /// 出所のままだと次の `Y` が**利用者が作った同名の項目**を移動する。記録は実体の在りかを
+    /// 語る——やり直しはちょうど記録の宛先へ（前向きの配置を着地のキーへ付け替える）、次の戻しは
+    /// ちょうど着地へ（戻し先の名前を着地の名前に）着く。アクセス権の控えも着地へ付け替える
+    /// （書き戻しは着地のパスで突き合わせる）。成功・部分失敗のどちらでも。
+    #[test]
+    fn move_undo_renamed_landing_rebuilds_redo_source() {
+        let landed = PathBuf::from("C:\\src\\a1 (2).txt");
+        for success in [true, false] {
+            let mut s = UndoState::default();
+            let done: &[usize] = if success { &[0, 1, 2] } else { &[0] };
+            complete_history(
+                &mut s,
+                JobHistoryContext::Undo(move3(Vec::new(), None)),
+                success,
+                Some(move_progress(true, done, &[(0, "C:\\src\\a1 (2).txt")])),
+            );
+            let redo = s.redo_stack.last().expect("Redo へ積まれる");
+            let OperationRecord::Move {
+                items,
+                placements,
+                undo_placements,
+                acl_snapshots,
+                ..
+            } = &redo.record
+            else {
+                panic!("Move が返るべき");
+            };
+            assert_eq!(items[0], (landed.clone(), dest_of(0)), "success={success}");
+            assert_eq!(
+                placements.dest_names.get(&landed).map(String::as_str),
+                Some("a1.txt")
+            );
+            assert_eq!(
+                placements.rel_dirs.get(&landed),
+                Some(&vec!["s1".to_string()])
+            );
+            assert!(!placements.rel_dirs.contains_key(&src_of(0)));
+            assert_eq!(
+                undo_placements
+                    .dest_names
+                    .get(&dest_of(0))
+                    .map(String::as_str),
+                Some("a1 (2).txt"),
+                "次の戻しがまた元の名前を狙う"
+            );
+            assert!(acl_snapshots.iter().any(|s| s.path == landed));
+            assert!(acl_snapshots.iter().all(|s| s.path != src_of(0)));
+            // 着地が記録どおりの項目は触らない。
+            if success {
+                assert_eq!(items[1], (src_of(1), dest_of(1)));
+                assert_eq!(
+                    placements.dest_names.get(&src_of(2)).map(String::as_str),
+                    Some("n3.txt")
+                );
+            }
+        }
+    }
+
+    /// #2496: やり直しが別名に着地したら、Undo 側の宛先をその着地へ直す。戻し先の配置（宛先キー）
+    /// も付け替え、戻しはちょうど記録の出所へ、次のやり直しはちょうど着地へ着く。
+    #[test]
+    fn move_redo_renamed_landing_rebuilds_dest() {
+        let landed = PathBuf::from("C:\\dst\\a2 (2).txt");
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(move3(Vec::new(), None)),
+            true,
+            Some(move_progress(
+                false,
+                &[0, 1, 2],
+                &[(1, "C:\\dst\\a2 (2).txt")],
+            )),
+        );
+        let OperationRecord::Move {
+            items,
+            placements,
+            undo_placements,
+            ..
+        } = &s.undo_stack.last().expect("Undo へ積まれる").record
+        else {
+            panic!("Move が返るべき");
+        };
+        assert_eq!(items[1], (src_of(1), landed.clone()));
+        assert_eq!(
+            undo_placements.dest_names.get(&landed).map(String::as_str),
+            Some("a2.txt")
+        );
+        assert!(!undo_placements.dest_names.contains_key(&dest_of(1)));
+        assert_eq!(
+            placements.dest_names.get(&src_of(1)).map(String::as_str),
+            Some("a2 (2).txt"),
+            "次のやり直しがまた元の名前を狙う"
+        );
+        // 戻し先の階層を持つ項目が別名に着地したら、階層ごと着地のキーへ付け替える。
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(move3(Vec::new(), None)),
+            true,
+            Some(move_progress(
+                false,
+                &[0, 1, 2],
+                &[(0, "C:\\dst\\a1 (2).txt")],
+            )),
+        );
+        let OperationRecord::Move {
+            undo_placements, ..
+        } = &s.undo_stack.last().expect("Undo へ積まれる").record
+        else {
+            panic!("Move が返るべき");
+        };
+        let landed = PathBuf::from("C:\\dst\\a1 (2).txt");
+        assert_eq!(
+            undo_placements.dest_names.get(&landed).map(String::as_str),
+            Some("a1.txt")
+        );
+        assert_eq!(
+            undo_placements.rel_dirs.get(&landed),
+            Some(&vec!["u1".to_string()])
+        );
+    }
+
+    /// #2496: ある項目の着地（`a (2).txt`）が同じ記録の別の項目の出所と同じでも、配置が項目の
+    /// 間で入れ替わらない（1 件ずつ付け替えると、後の取り出しが先に入れた値を奪う）。
+    #[test]
+    fn move_undo_landing_on_another_items_key_keeps_each_placement() {
+        let p = |s: &str| PathBuf::from(s);
+        let entry = HistoryEntry::from(OperationRecord::Move {
+            src_fs: local_fs(),
+            dest_fs: local_fs(),
+            dest_dir: p("C:\\dst"),
+            items: vec![
+                (p("C:\\src\\a.txt"), p("C:\\dst\\a.txt")),
+                (p("C:\\src\\a (2).txt"), p("C:\\dst\\a (2).txt")),
+            ],
+            src_parent: p("C:\\src"),
+            placements: ItemPlacements {
+                rel_dirs: HashMap::from([
+                    (p("C:\\src\\a.txt"), vec!["r0".to_string()]),
+                    (p("C:\\src\\a (2).txt"), vec!["r1".to_string()]),
+                ]),
+                dest_names: HashMap::new(),
+            },
+            undo_placements: ItemPlacements::default(),
+            acl_snapshots: Vec::new(),
+        });
+        let mut info = renamed_info(0, false);
+        info.items = vec![
+            (p("C:\\dst\\a.txt"), p("C:\\src\\a (2).txt")),
+            (p("C:\\dst\\a (2).txt"), p("C:\\src\\a (3).txt")),
+        ];
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Undo(entry), true, Some(info));
+        let OperationRecord::Move {
+            items, placements, ..
+        } = &s.redo_stack[0].record
+        else {
+            panic!("Move が返るべき");
+        };
+        assert_eq!(items[0].0, p("C:\\src\\a (2).txt"));
+        assert_eq!(items[1].0, p("C:\\src\\a (3).txt"));
+        assert_eq!(
+            placements.rel_dirs.get(&p("C:\\src\\a (2).txt")),
+            Some(&vec!["r0".to_string()])
+        );
+        assert_eq!(
+            placements.rel_dirs.get(&p("C:\\src\\a (3).txt")),
+            Some(&vec!["r1".to_string()])
+        );
+        assert_eq!(
+            placements
+                .dest_names
+                .get(&p("C:\\src\\a (2).txt"))
+                .map(String::as_str),
+            Some("a.txt")
+        );
+        assert_eq!(
+            placements
+                .dest_names
+                .get(&p("C:\\src\\a (3).txt"))
+                .map(String::as_str),
+            Some("a (2).txt")
+        );
+    }
+
+    /// #2496（PR#2501 レビュー P2）: クラウド側の着地は ID が変わるだけで、パスの末尾は名前では
+    /// ない。やり直し・戻しで ID が変わっても、ID を名前として配置へ入れない（入れると
+    /// `copy_one_item` が実名より優先し、戻ったファイルの名前が ID に化ける）。ローカル側の
+    /// 名前は従来どおり実名で入る。
+    #[test]
+    fn a_cloud_landing_does_not_turn_its_id_into_a_name() {
+        let p = |s: &str| PathBuf::from(s);
+        let cloud: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let names = |r: &OperationRecord| match r {
+            OperationRecord::Move {
+                items,
+                placements,
+                undo_placements,
+                ..
+            } => (
+                items[0].clone(),
+                placements.dest_names.clone(),
+                undo_placements.dest_names.clone(),
+            ),
+            _ => panic!("Move が返るべき"),
+        };
+
+        // local → Drive の移動のやり直し。宛先の ID が変わる。
+        let to_cloud = HistoryEntry::from(OperationRecord::Move {
+            src_fs: local_fs(),
+            dest_fs: cloud.clone(),
+            dest_dir: p("gdrive://folder"),
+            items: vec![(p("C:\\src\\a.txt"), p("gdrive://old_id"))],
+            src_parent: p("C:\\src"),
+            placements: ItemPlacements::default(),
+            undo_placements: ItemPlacements::default(),
+            acl_snapshots: Vec::new(),
+        });
+        let mut info = renamed_info(0, false);
+        info.items = vec![(p("C:\\src\\a.txt"), p("gdrive://new_id"))];
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Redo(to_cloud), true, Some(info));
+        let (item, forward, back) = names(&s.undo_stack[0].record);
+        assert_eq!(item, (p("C:\\src\\a.txt"), p("gdrive://new_id")));
+        assert!(
+            forward.values().all(|n| n != "new_id"),
+            "ID が名前になった: {forward:?}"
+        );
+        assert_eq!(
+            back.get(&p("gdrive://new_id")).map(String::as_str),
+            Some("a.txt")
+        );
+
+        // Drive → local の移動の戻し。出所の ID が変わる。
+        let from_cloud = HistoryEntry::from(OperationRecord::Move {
+            src_fs: cloud,
+            dest_fs: local_fs(),
+            dest_dir: p("C:\\dst"),
+            items: vec![(p("gdrive://old_id"), p("C:\\dst\\a.txt"))],
+            src_parent: p("gdrive://folder"),
+            placements: ItemPlacements::default(),
+            undo_placements: ItemPlacements::default(),
+            acl_snapshots: Vec::new(),
+        });
+        let mut info = renamed_info(0, false);
+        info.items = vec![(p("C:\\dst\\a.txt"), p("gdrive://new_id"))];
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Undo(from_cloud),
+            true,
+            Some(info),
+        );
+        let (item, forward, back) = names(&s.redo_stack[0].record);
+        assert_eq!(item, (p("gdrive://new_id"), p("C:\\dst\\a.txt")));
+        assert!(
+            back.values().all(|n| n != "new_id"),
+            "ID が名前になった: {back:?}"
+        );
+        assert_eq!(
+            forward.get(&p("gdrive://new_id")).map(String::as_str),
+            Some("a.txt")
+        );
+    }
+
+    /// #2496: 前向きの移動は、項目ごとのタグ変更の区切りを記録に載せる（部分失敗でタグを
+    /// 項目と一緒に分ける材料）。コピーは載せない。
+    #[test]
+    fn forward_move_records_tag_spans_aligned_with_items() {
+        let fs = local_fs();
+        for is_move in [true, false] {
+            let mut s = UndoState::default();
+            let id = JobId::from_raw(1);
+            s.pending.insert(
+                id,
+                JobHistoryContext::ForwardTransfer(pending_copy(&fs, is_move)),
+            );
+            assert!(s.apply_completion_with_tag_spans(
+                id,
+                true,
+                Some(clean_info()),
+                vec![tag_moved(1)],
+                Some(vec![(PathBuf::from("C:\\src\\a.txt"), 1)]),
+            ));
+            let expected = is_move.then(|| vec![1]);
+            assert_eq!(s.undo_stack[0].tag_spans, expected, "is_move={is_move}");
+        }
     }
 
     // ─── #2366 リネームの Undo / Redo が FS へ運ぶ意図 ──────────────────────
