@@ -28,6 +28,10 @@
 //!    `HKCU\Software\Box\Box\preferences` の `sync_directory_path` から読み、`user_is_currently_logged_in`
 //!    が 0 なら出さない。本体 `Box.exe` の存在も先に確かめる。Cloud Files 版なら SyncRootManager にも
 //!    載るが、同じパスは併合で 1 件になる。
+//!    仮想ボリュームは DriveType 4（DRIVE_REMOTE）を名乗るが、ジャンクションは C: 上にあるので
+//!    `is_network_path` を通り、後段の存在確認がボリュームに触る。実測では、稼働中は 0.1ms 前後で応答し、
+//!    Box Drive を終了するとジャンクションごと外れて存在確認は即座に偽になる（止まったボリュームを指す
+//!    ジャンクションは残らない）。プロセスが生きたまま応答しない場合の所要時間は未実測。
 //!
 //! ## UI スレッドを止めない
 //!
