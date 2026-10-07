@@ -31,8 +31,7 @@ dispatch_commands! {
     // 握っている最中で、`run_modal_loop` はその借用と重なる。
     menu::IDM_NET_SMB_CONNECT => {
         Self::post_modal(window, ModalDialogKind::SmbConnect {
-            server: None,
-            share: None,
+            initial: SmbConnectInitial::default(),
             navigate_to: None,
         });
     }
@@ -199,15 +198,19 @@ impl NetworkHandler {
     ///
     /// `navigate_to` が `Some` なら、そのパスへ移動する（アドレスバー / 移動先ダイアログで
     /// UNC を開こうとして自動接続に失敗した経路。入力どおりの深さへ戻す）。`None` なら
-    /// 接続した共有そのものへ移動する（メニュー起動）。
+    /// 接続した共有そのものへ移動する（メニュー起動）。ダイアログで接続先を書き換えたときも
+    /// 接続した共有そのものへ移動する（[`smb_connect_target`]）。
+    ///
+    /// 接続に失敗したら、[`SmbConnectInitial::retry_after`] が開き直すと決めた失敗（認証系・
+    /// 共有名の誤り 67 / 1244・直前の失敗の残り 31, #2503）では、書き換えた後の入力でダイアログを
+    /// 開き直す。それ以外はエラーを出して終える。
     ///
     /// # Safety
     ///
     /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
     pub unsafe fn open_smb_connect(
         window: HWND,
-        server: Option<&str>,
-        share: Option<&str>,
+        initial: SmbConnectInitial,
         navigate_to: Option<&str>,
     ) {
         use crate::presentation::windows::window_state::popup_host;
@@ -219,15 +222,7 @@ impl NetworkHandler {
             return;
         };
         // 区間 2。
-        let Some(result) = SmbConnectDialog::show(
-            window,
-            h_font,
-            &SmbConnectInitial {
-                server: server.unwrap_or("").into(),
-                share: share.unwrap_or("").into(),
-                ..Default::default()
-            },
-        ) else {
+        let Some(result) = SmbConnectDialog::show(window, h_font, &initial) else {
             use crate::presentation::windows::window_state::LayoutController;
             if let Some(state) = unsafe { popup_host::state_of(window) } {
                 LayoutController::restore_active_pane_focus(state);
@@ -250,8 +245,8 @@ impl NetworkHandler {
                 let Some(state) = (unsafe { popup_host::state_of(window) }) else {
                     return;
                 };
-                let target = navigate_to.unwrap_or(unc.as_str());
-                let vpath = crate::domain::virtual_path::VirtualPath::from_string(target);
+                let target = smb_connect_target(navigate_to, &result.server, &result.share);
+                let vpath = crate::domain::virtual_path::VirtualPath::from_string(&target);
                 let active_idx = state.ui.pane_manager.active_pane_index();
                 // 入力経路（`navigate_to`）は書庫内パスを手入力されうるので、Enter と同じ
                 // 昇格を通す（#1212 / #1217）。メニュー経路は共有ルートなので素通りする。
@@ -263,11 +258,13 @@ impl NetworkHandler {
                 NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
             }
             // SMB 接続失敗は AppError を「接続に失敗しました: {…}」という操作固有メッセージで包み、
-            // 認証失敗時は入力ダイアログを再表示して再入力を促す特殊フロー。汎用の ErrorPresenter::post_notify
+            // 入力で直りうる失敗では入力ダイアログを再表示して再入力を促す特殊フロー。汎用の ErrorPresenter::post_notify
             // では操作文脈と再入力導線を表現できないため、意図的に notify を経由しない例外とする（#696）。
-            Err(e) if is_smb_auth_failure(&e) => {
+            Err(e) => {
                 // 本文はログオン失敗だけ固定文。アクセス拒否（5）は「認証は通ったが権限が無い」
-                // こともあるので、原因をそのまま見せる（#2480）。
+                // こともあるので、原因をそのまま見せる（#2480）。それ以外も `ErrorPresenter::localize`
+                // を通す（#1652）。`e.to_string()` は `thiserror` の `Display` で、(1) 前置きが英語固定、
+                // (2) 詳細文が `ErrorDetail::Localized` ならキーが生で出る、の 2 点で利用者に見せられない。
                 let message = match &e {
                     crate::domain::error::AppError::SmbAuthError { .. } => crate::fl!(
                         "error-smb-auth",
@@ -275,34 +272,28 @@ impl NetworkHandler {
                     ),
                     _ => ErrorPresenter::localize(&e),
                 };
+                let title = if is_smb_auth_failure(&e) {
+                    crate::fl!("error-smb-auth-title")
+                } else {
+                    crate::fl!("smb-connect-dialog-title")
+                };
                 DialogHelper::show_error_message(
                     window,
-                    &crate::fl!("error-smb-auth-title"),
+                    &title,
                     &crate::fl!("smb-connect-dialog-error-connect-failed", message = message),
                 );
-                // 認証エラー時はダイアログを再度表示して再入力を促す。**直に開かず投函する**
-                // ——ここは配送中で、直に開くと 2 枚目のモーダルループがこのループの中で回る。
-                Self::post_modal(
-                    window,
-                    ModalDialogKind::SmbConnect {
-                        server: server.map(str::to_string),
-                        share: share.map(str::to_string),
-                        navigate_to: navigate_to.map(str::to_string),
-                    },
-                );
-            }
-            Err(e) => {
-                // 本文は `ErrorPresenter::localize` を通す（#1652）。`e.to_string()` は
-                // `thiserror` の `Display` で、(1) 前置きが英語固定、(2) 詳細文が
-                // `ErrorDetail::Localized` ならキーが生で出る、の 2 点で利用者に見せられない。
-                DialogHelper::show_error_message(
-                    window,
-                    &crate::fl!("smb-connect-dialog-title"),
-                    &crate::fl!(
-                        "smb-connect-dialog-error-connect-failed",
-                        message = ErrorPresenter::localize(&e)
-                    ),
-                );
+                // 入力で直りうる失敗（認証系・共有名の誤り・直前の失敗の残り, #2503）ならダイアログを
+                // 書き換えた後の入力で開き直す。**直に開かず投函する**——ここは配送中で、直に開くと
+                // 2 枚目のモーダルループがこのループの中で回る。
+                if let Some(initial) = SmbConnectInitial::retry_after(&e, &result) {
+                    Self::post_modal(
+                        window,
+                        ModalDialogKind::SmbConnect {
+                            initial,
+                            navigate_to: navigate_to.map(str::to_string),
+                        },
+                    );
+                }
             }
         }
     }
@@ -734,5 +725,60 @@ impl NetworkHandler {
 
             StatusUiController::update_status_bar(state);
         }
+    }
+}
+
+/// SMB 接続ダイアログで接続できた後の移動先。
+///
+/// `navigate_to`（アドレスバー / 移動先ダイアログの入力）の共有が、いま接続した `server` / `share`
+/// と同じならそのパス（入力どおりの深さ）。ダイアログで接続先を書き換えていたら、元の入力は別の
+/// 共有を指すので、接続した共有そのもの（`\\server\share`）へ移動する（#2503）。比較は大小文字を
+/// 区別しない（SMB のサーバー名・共有名と同じ）。
+fn smb_connect_target(navigate_to: Option<&str>, server: &str, share: &str) -> String {
+    let unc = format!(r"\\{server}\{share}");
+    let Some(path) = navigate_to else {
+        return unc;
+    };
+    let same =
+        SmbConnectionManager::parse_unc(std::path::Path::new(path)).is_some_and(|(sv, sh)| {
+            sv.to_lowercase() == server.to_lowercase() && sh.to_lowercase() == share.to_lowercase()
+        });
+    if same { path.to_string() } else { unc }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::smb_connect_target;
+
+    /// smb_connect_target(): 接続先が入力の共有と同じなら入力どおりの深さへ（大小文字は区別しない）
+    #[test]
+    fn smb_connect_target_keeps_input_when_share_unchanged() {
+        assert_eq!(
+            smb_connect_target(Some(r"\\srv\share\sub\dir"), "srv", "share"),
+            r"\\srv\share\sub\dir"
+        );
+        assert_eq!(
+            smb_connect_target(Some(r"\\SRV\Share\sub"), "srv", "SHARE"),
+            r"\\SRV\Share\sub"
+        );
+    }
+
+    /// smb_connect_target(): ダイアログで共有名かサーバー名を書き換えたら、接続した共有のルートへ（#2503）
+    #[test]
+    fn smb_connect_target_goes_to_connected_share_when_edited() {
+        assert_eq!(
+            smb_connect_target(Some(r"\\srv\typo\sub"), "srv", "share"),
+            r"\\srv\share"
+        );
+        assert_eq!(
+            smb_connect_target(Some(r"\\old\share\sub"), "srv", "share"),
+            r"\\srv\share"
+        );
+    }
+
+    /// smb_connect_target(): メニュー起動（入力なし）は接続した共有のルートへ
+    #[test]
+    fn smb_connect_target_without_input_is_connected_share() {
+        assert_eq!(smb_connect_target(None, "srv", "share"), r"\\srv\share");
     }
 }

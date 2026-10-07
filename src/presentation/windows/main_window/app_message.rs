@@ -772,14 +772,15 @@ pub enum ModalDialogKind {
     TagRules,
     /// 移動先（Goto）ダイアログ（#878）。入力後の接続確認・逆解決まで受信側が続ける。
     GoTo,
-    /// SMB 接続（`\\server\share`）。`server` / `share` はアドレスバー・移動先ダイアログから
-    /// 自動接続に失敗して落ちてきたときの初期値で、メニュー起動時は `None`。
+    /// SMB 接続（`\\server\share`）。`initial` はダイアログの初期値: アドレスバー・移動先ダイアログ
+    /// から自動接続に失敗して落ちてきたときはその server / share、接続に失敗して開き直すときは
+    /// 書き換えた後の入力と username（#2503）、メニュー起動時は空。
     ///
     /// `navigate_to` が `Some` なら、接続できた後にそのパスへ移動する（Enter / 移動先ダイアログ
-    /// から来た経路。メニュー起動は接続先そのものへ移動するので `None`）。
+    /// から来た経路。メニュー起動は接続先そのものへ移動するので `None`）。開き直しても最初の入力のまま
+    /// 運ぶ（接続先を書き換えたかは移動の直前に見る）。
     SmbConnect {
-        server: Option<String>,
-        share: Option<String>,
+        initial: crate::presentation::dialogs::smb_connect_dialog::SmbConnectInitial,
         navigate_to: Option<String>,
     },
     /// SMB の接続一覧。

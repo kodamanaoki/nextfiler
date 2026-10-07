@@ -279,7 +279,8 @@ impl DialogState {
 
 impl DialogState {
     /// 接続ダイアログを開いて接続し、成功したら保存して一覧を更新する。
-    /// 認証系の失敗（[`is_smb_auth_failure`]）なら、入力済みの username を埋めて開き直す。
+    /// 入力で直りうる失敗（[`SmbConnectInitial::retry_after`]）なら、書き換えた後の入力と username を
+    /// 埋めて開き直す。
     fn prompt_and_connect(window: HWND, h_font: HFONT, mut initial: SmbConnectInitial) {
         use crate::infrastructure::smb_filesystem::SmbConnectionManager;
         loop {
@@ -309,11 +310,12 @@ impl DialogState {
                                 )
                         ),
                     );
-                    if is_smb_auth_failure(&e) {
-                        initial = SmbConnectInitial::from_result(&r);
-                        continue;
+                    // ダイアログから送った入力の失敗なので、共有名の誤り（67 / 1244）や直前の失敗の
+                    // 残り（31）でも開き直す（#2503）。［再接続］ボタン自身の失敗の分岐とは別。
+                    match SmbConnectInitial::retry_after(&e, &r) {
+                        Some(next) => initial = next,
+                        None => return,
                     }
-                    return;
                 }
             }
         }

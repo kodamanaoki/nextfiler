@@ -17,6 +17,7 @@ const BST_CHECKED: isize = 1;
 use windows::core::w;
 
 use crate::domain::credential::Credential;
+use crate::domain::error::AppError;
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{
@@ -120,6 +121,19 @@ impl SmbConnectInitial {
             domain,
             save_credentials: r.save_credentials,
         }
+    }
+
+    /// ダイアログから送った接続が `e` で失敗したとき、ダイアログを開き直すならその初期値
+    /// （書き換えた server / share と username / domain・「保存する」を引き継ぐ）。`None` なら閉じる。
+    ///
+    /// 分類は UNC の自動接続と同じ [`needs_connect_dialog`]（認証系に加え 67 / 1244 / 31, #2503）。
+    /// ダイアログから送った入力は利用者がその場で直せるので、共有名の誤りでも開き直す。
+    /// 保存済みの接続先への［再接続］ボタンそのものの失敗は、ここでなく `is_smb_auth_failure` で分ける。
+    ///
+    /// [`needs_connect_dialog`]: crate::application::smb_connection_service::needs_connect_dialog
+    pub fn retry_after(e: &AppError, r: &SmbConnectResult) -> Option<Self> {
+        crate::application::smb_connection_service::needs_connect_dialog(e)
+            .then(|| Self::from_result(r))
     }
 }
 
@@ -710,5 +724,69 @@ mod tests {
         let anon = SmbConnectInitial::from_result(&anon);
         assert_eq!(anon.username, None);
         assert!(!anon.save_credentials);
+    }
+
+    fn conn(code: Option<u32>) -> AppError {
+        AppError::SmbConnectionError {
+            message: "m".into(),
+            win32_code: code,
+        }
+    }
+
+    /// 書き換えた後の入力（最初に渡された値ではない）
+    fn edited_result() -> SmbConnectResult {
+        SmbConnectResult {
+            server: "srv2".into(),
+            share: "typo2".into(),
+            credential: Some(Credential::UsernamePassword {
+                username: "carol".into(),
+                domain: Some("D".into()),
+                password: "pw".into(),
+            }),
+            save_credentials: true,
+        }
+    }
+
+    /// retry_after(): 認証系に加え共有名の誤り（67 / 1244）と直前の失敗の残り（31）でも開き直し、
+    /// 初期値は書き換えた後の入力（#2503）
+    #[test]
+    fn retry_after_reopens_on_dialog_failures_with_edited_input() {
+        let r = edited_result();
+        let expected = SmbConnectInitial {
+            server: "srv2".into(),
+            share: "typo2".into(),
+            username: Some("carol".into()),
+            domain: Some("D".into()),
+            save_credentials: true,
+        };
+        for code in [5, 31, 67, 1244] {
+            assert_eq!(
+                SmbConnectInitial::retry_after(&conn(Some(code)), &r),
+                Some(expected.clone()),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            SmbConnectInitial::retry_after(&AppError::SmbAuthError { server: "s".into() }, &r),
+            Some(expected)
+        );
+    }
+
+    /// retry_after(): 到達不能・タイムアウト等、入力を直しても変わらない失敗では閉じる
+    #[test]
+    fn retry_after_closes_on_other_failures() {
+        let r = edited_result();
+        for code in [53, 64, 1219, 1231] {
+            assert_eq!(
+                SmbConnectInitial::retry_after(&conn(Some(code)), &r),
+                None,
+                "{code}"
+            );
+        }
+        assert_eq!(SmbConnectInitial::retry_after(&conn(None), &r), None);
+        assert_eq!(
+            SmbConnectInitial::retry_after(&AppError::SmbTimeout { server: "s".into() }, &r),
+            None
+        );
     }
 }
