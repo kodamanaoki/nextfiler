@@ -1116,6 +1116,11 @@ fn create_dirs_job(
     (job, outcome)
 }
 
+fn key(parent: &str, segments: &[&str]) -> PathBuf {
+    let segments: Vec<String> = segments.iter().map(|s| s.to_string()).collect();
+    crate::application::job_manager::create_dirs_entry_key(std::path::Path::new(parent), &segments)
+}
+
 fn create_dir_calls(fs: &MockFileSystem) -> Vec<(PathBuf, String)> {
     fs.get_calls()
         .into_iter()
@@ -1174,7 +1179,10 @@ fn create_dirs_returns_only_newly_created_roots() {
     let undo = undo.expect("新規に作った項目があれば実績を載せる");
     assert_eq!(
         undo.items,
-        vec![(PathBuf::from("C:\\test"), PathBuf::from("C:\\test\\a\\x"))]
+        vec![(
+            key("C:\\test", &["a", "x", "y"]),
+            PathBuf::from("C:\\test\\a\\x")
+        )]
     );
     assert!(undo.clean);
     // 根の下の段（y）も作った数には入る。
@@ -1223,7 +1231,7 @@ fn create_dirs_chains_returned_path_as_parent() {
     );
     assert_eq!(
         undo.expect("実績").items,
-        vec![(PathBuf::from("root-id"), PathBuf::from("ID::a"))]
+        vec![(key("root-id", &["a", "b"]), PathBuf::from("ID::a"))]
     );
 }
 
@@ -1244,12 +1252,13 @@ fn create_dirs_treats_intermediate_made_by_earlier_entry_as_existing() {
     assert!(dir.path().join("a").join("c").is_dir());
     let outcome = outcome.lock().unwrap();
     assert_eq!((outcome.created, outcome.skipped), (3, 1));
-    let roots: Vec<PathBuf> = undo
-        .expect("実績")
-        .items
-        .into_iter()
-        .map(|(_, r)| r)
-        .collect();
+    let items = undo.expect("実績").items;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for (_, r) in &items {
+        if !roots.contains(r) {
+            roots.push(r.clone());
+        }
+    }
     // `a\c` は前の項目が作った `a` の配下なので根に数えない（入れ子の根は Undo を失敗させる）。
     assert_eq!(roots, vec![dir.path().join("a")]);
 }
@@ -1268,13 +1277,46 @@ fn create_dirs_does_not_nest_roots_that_differ_only_in_case() {
 
     let (result, undo) = run_job_capturing_undo(&job);
     assert!(result.is_ok(), "{result:?}");
-    let roots: Vec<PathBuf> = undo
-        .expect("実績")
-        .items
-        .into_iter()
-        .map(|(_, r)| r)
-        .collect();
-    assert_eq!(roots, vec![dir.path().join("A")]);
+    let items = undo.expect("実績").items;
+    assert_eq!(
+        items,
+        vec![
+            (key(&parent, &["A"]), dir.path().join("A")),
+            (key(&parent, &["a", "b"]), dir.path().join("A")),
+        ],
+        "根は A だけで、a\\b も A に属する"
+    );
+}
+
+/// 項目ごとに「属する根」を実績へ載せる（#2492）。作らなかった項目でも、辿った段が既知の根の
+/// 配下ならその根に属し（`a\b` の後の `a`）、根の配下に畳まれた項目（`a\c`）も同じ。既存の
+/// フォルダーだけの項目は載せない。
+#[test]
+fn create_dirs_attributes_each_entry_to_its_root() {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::create_dir(dir.path().join("e")).unwrap();
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let parent = dir.path().to_string_lossy().to_string();
+    let (job, _outcome) = create_dirs_job(
+        fs,
+        &parent,
+        &[&["a", "b"], &["a"], &["a", "c"], &["x"], &["e"]],
+    );
+
+    let (result, undo) = run_job_capturing_undo(&job);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        undo.expect("実績").items,
+        vec![
+            (key(&parent, &["a", "b"]), dir.path().join("a")),
+            (key(&parent, &["a"]), dir.path().join("a")),
+            (key(&parent, &["a", "c"]), dir.path().join("a")),
+            (key(&parent, &["x"]), dir.path().join("x")),
+        ],
+        "既存の e だけの項目は載らない"
+    );
 }
 
 /// id ベースの FS（Google Drive / Box）の `resolve_existing` は同名の**ファイル**も返す。

@@ -225,6 +225,11 @@ pub enum OperationRecord {
         entries: Vec<Vec<String>>,
         /// 実際に新規に作った根のパス。Undo の対象。
         created_roots: Vec<PathBuf>,
+        /// `entries` と同順・同数。各項目が属する根（`created_roots` のどれか）。何も作らな
+        /// かった項目は `None`。Undo の部分失敗で項目を送れた根／残った根へ振り分けるのに使う
+        /// （#2492）。根はシェルの実パスで、昇格の作り直し（#2344）で入力の綴りと別名になりうる
+        /// ので、入力から引き直さずジョブが辿った根との対応をそのまま持つ。
+        entry_roots: Vec<Option<PathBuf>>,
     },
     /// ショートカット（`.lnk`）作成（#590）。`items` は `(リンク先, 生成した .lnk)` の対。
     /// Undo = 生成した `.lnk` 群をごみ箱送り。Redo = `items` から再生成。ローカル宛先限定。
@@ -550,9 +555,8 @@ fn build_create_dirs_record(
     pc: PendingCreateDirs,
     undo_info: Option<TransferUndoInfo>,
 ) -> Option<OperationRecord> {
-    let created_roots: Vec<PathBuf> = undo_info
-        .map(|i| i.items.into_iter().map(|(_, dest)| dest).collect())
-        .unwrap_or_default();
+    let (created_roots, entry_roots) =
+        create_dirs_facts(&pc.parent, &pc.entries, undo_info.as_ref());
     if created_roots.is_empty() {
         return None;
     }
@@ -561,7 +565,37 @@ fn build_create_dirs_record(
         parent: pc.parent,
         entries: pc.entries,
         created_roots,
+        entry_roots,
     })
+}
+
+/// 一括作成の実績（`items` = `(項目のキー, その項目が属する根)`）から、`(created_roots,
+/// entry_roots)` を作る（#2492）。`created_roots` は実績の根を出現順に重複除去したもの、
+/// `entry_roots` は `entries` の各項目をキー（`create_dirs_entry_key`）で実績から引いたもの
+/// （実績に無い＝何も作らなかった項目は `None`）。
+fn create_dirs_facts(
+    parent: &Path,
+    entries: &[Vec<String>],
+    info: Option<&TransferUndoInfo>,
+) -> (Vec<PathBuf>, Vec<Option<PathBuf>>) {
+    let items: &[(PathBuf, PathBuf)] = info.map(|i| i.items.as_slice()).unwrap_or(&[]);
+    let mut created_roots: Vec<PathBuf> = Vec::new();
+    for (_, root) in items {
+        if !created_roots.contains(root) {
+            created_roots.push(root.clone());
+        }
+    }
+    let entry_roots = entries
+        .iter()
+        .map(|segments| {
+            let key = crate::application::job_manager::create_dirs_entry_key(parent, segments);
+            items
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, root)| root.clone())
+        })
+        .collect();
+    (created_roots, entry_roots)
 }
 
 /// `PendingDuplicate` と完了時の `TransferUndoInfo` から `Duplicate` レコードを確定する（#1427）。
@@ -1183,14 +1217,17 @@ fn rebuild_redo_record(
             parent,
             entries,
             ..
-        } => OperationRecord::CreateDirs {
-            created_roots: undo_info
-                .map(|i| i.items.into_iter().map(|(_, dest)| dest).collect())
-                .unwrap_or_default(),
-            fs,
-            parent,
-            entries,
-        },
+        } => {
+            let (created_roots, entry_roots) =
+                create_dirs_facts(&parent, &entries, undo_info.as_ref());
+            OperationRecord::CreateDirs {
+                created_roots,
+                entry_roots,
+                fs,
+                parent,
+                entries,
+            }
+        }
         // 複製のやり直し（#2487）も前向きと同じ確定（`build_duplicate_record`）を通す。ローカルの
         // 複製は一時名からの改名に失敗すると一時名のまま完成品を返すので、記録の `created` のまま
         // だと次の Undo が**その名前を後から使った別の項目**を消しに行く。実績が無い・空なら
@@ -1735,14 +1772,14 @@ fn split_duplicate(
 /// Undo は新規に作った根（`created_roots`）をごみ箱へ送る。送れた根を Redo 側へ、残った根を
 /// Undo 側へ分ける（理由は [`split_duplicate`] の Undo と同じ）。
 ///
-/// 投入した項目（`entries`）は、**残った根の配下にあるものだけ**を `rest` へ、それ以外は
-/// すべて `done` へ振り分ける。逆向き（送れた根の配下だけを `done` へ）にすると、根に一致
-/// しない項目——作成ジョブは根を大文字小文字無視で畳むので `A | a\b` の `a\b` は `A` の配下、
-/// シェルの作り直し（#2344）で根が別名になった項目——が `rest` へ落ち、`done` のやり直しが
-/// ごみ箱へ送った配下を作り直さない（`done` の項目が 0 件なら、何も作らずに成功して取り消せない
-/// 記録が積まれる）。`done` へ多めに入れても、既に在る段はやり直しがスキップし、根は実績から
-/// 作り直すので害は無い。配下の判定は作成ジョブと同じ
-/// [`is_within_ignoring_case`](crate::application::job_manager::is_within_ignoring_case)。
+/// 投入した項目（`entries`）は、**`entry_roots` が送れた根の項目を `done`、それ以外（残った根・
+/// 何も作らなかった項目）を `rest`** へ振り分ける。対応で分けるのは、根がシェルの実パスで、
+/// 昇格の作り直し（#2344）により入力の綴りと別名（`A` → `A (2)`）になりうるため——入力から
+/// 合成したパスでは引けず、`A\x | B` で B だけ送れたときに `A\x` が送れた側へ入って、残った
+/// 記録の項目が空になる。`rest` に多めに入れても、既に在る段はやり直しがスキップし、根は実績
+/// から作り直すので害は無い。
+///
+/// `entry_roots` が `entries` と同数でない（契約違反）ときは、分けずに `Unchanged`。
 ///
 /// 一括作成はタグを動かさないので、`tag_changes` は残す側（`rest`）へ寄せる。
 fn split_create_dirs_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
@@ -1751,6 +1788,7 @@ fn split_create_dirs_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hist
         parent,
         entries,
         created_roots,
+        entry_roots,
     } = &entry.record
     else {
         return HistoryOutcome::Unchanged;
@@ -1766,28 +1804,44 @@ fn split_create_dirs_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hist
     if rest_roots.is_empty() {
         return HistoryOutcome::Whole;
     }
-    let (rest_entries, done_entries): (Vec<Vec<String>>, Vec<Vec<String>>) =
-        entries.iter().cloned().partition(|segments| {
-            let path = segments.iter().fold(parent.clone(), |p, s| {
-                crate::domain::fs_boundary_path::join_child(&p, s)
-            });
-            rest_roots
-                .iter()
-                .any(|r| crate::application::job_manager::is_within_ignoring_case(&path, r))
-        });
-    let part = |entries, created_roots, tag_changes| HistoryEntry {
+    if entry_roots.len() != entries.len() {
+        log::warn!(
+            "CreateDirs の entry_roots ({}) が entries ({}) と同数でないので、記録を分けない",
+            entry_roots.len(),
+            entries.len()
+        );
+        return HistoryOutcome::Unchanged;
+    }
+    let (mut done_entries, mut done_entry_roots) = (Vec::new(), Vec::new());
+    let (mut rest_entries, mut rest_entry_roots) = (Vec::new(), Vec::new());
+    for (segments, root) in entries.iter().zip(entry_roots) {
+        if root.as_ref().is_some_and(|r| done_roots.contains(r)) {
+            done_entries.push(segments.clone());
+            done_entry_roots.push(root.clone());
+        } else {
+            rest_entries.push(segments.clone());
+            rest_entry_roots.push(root.clone());
+        }
+    }
+    let part = |entries, created_roots, entry_roots, tag_changes| HistoryEntry {
         record: OperationRecord::CreateDirs {
             fs: fs.clone(),
             parent: parent.clone(),
             entries,
             created_roots,
+            entry_roots,
         },
         tag_changes,
         tag_spans: None,
     };
     HistoryOutcome::Partial {
-        done: Box::new(part(done_entries, done_roots, Vec::new())),
-        rest: Box::new(part(rest_entries, rest_roots, entry.tag_changes.clone())),
+        done: Box::new(part(done_entries, done_roots, done_entry_roots, Vec::new())),
+        rest: Box::new(part(
+            rest_entries,
+            rest_roots,
+            rest_entry_roots,
+            entry.tag_changes.clone(),
+        )),
     }
 }
 
@@ -6988,15 +7042,30 @@ mod tests {
             parent: PathBuf::from("C:\\dir"),
             entries: vec![vec!["a".to_string(), "x".to_string()]],
             created_roots: roots.iter().map(PathBuf::from).collect(),
+            entry_roots: vec![roots.first().map(PathBuf::from)],
         }
+    }
+
+    fn entry_key(segments: &[&str]) -> PathBuf {
+        let segments: Vec<String> = segments.iter().map(|s| s.to_string()).collect();
+        crate::application::job_manager::create_dirs_entry_key(Path::new("C:\\dir"), &segments)
     }
 
     fn create_dirs_undo_info(roots: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
             links: Default::default(),
+            // 先頭の根は項目 `a\x` に属し、残りは根自身をキーにする（`(項目のキー, 根)`）。
             items: roots
                 .iter()
-                .map(|r| (PathBuf::from("C:\\dir"), PathBuf::from(r)))
+                .enumerate()
+                .map(|(i, r)| {
+                    let key = if i == 0 {
+                        entry_key(&["a", "x"])
+                    } else {
+                        PathBuf::from(r)
+                    };
+                    (key, PathBuf::from(r))
+                })
                 .collect(),
             clean: true,
             overwrote: false,
@@ -7636,6 +7705,10 @@ mod tests {
                 vec!["b".to_string()],
             ],
             created_roots: vec![PathBuf::from("C:\\dir\\a"), PathBuf::from("C:\\dir\\b")],
+            entry_roots: vec![
+                Some(PathBuf::from("C:\\dir\\a")),
+                Some(PathBuf::from("C:\\dir\\b")),
+            ],
         }
         .into();
         let parts = |o: &HistoryEntry| match &o.record {
@@ -7752,6 +7825,11 @@ mod tests {
                         vec!["C".to_string()],
                     ],
                     created_roots: vec![PathBuf::from("C:\\dir\\A"), PathBuf::from("C:\\dir\\C")],
+                    entry_roots: vec![
+                        Some(PathBuf::from("C:\\dir\\A")),
+                        Some(PathBuf::from("C:\\dir\\A")),
+                        Some(PathBuf::from("C:\\dir\\C")),
+                    ],
                 }
                 .into(),
             ),
@@ -7802,6 +7880,11 @@ mod tests {
                 vec!["C".to_string()],
             ],
             created_roots: vec![PathBuf::from("C:\\dir\\A"), PathBuf::from("C:\\dir\\C")],
+            entry_roots: vec![
+                Some(PathBuf::from("C:\\dir\\A")),
+                Some(PathBuf::from("C:\\dir\\A")),
+                Some(PathBuf::from("C:\\dir\\C")),
+            ],
         }
         .into();
         let info = trash_undo_info(&["C:\\dir\\C"]);
@@ -7827,6 +7910,146 @@ mod tests {
                 vec![PathBuf::from("C:\\dir\\A")]
             ),
             "a\\b は残った A と一緒に Undo 側"
+        );
+    }
+
+    /// #2492: 根がシェルの作り直し（#2344）で別名（`A (2)`）になっても、項目は入力の綴りでなく
+    /// 実際に辿った根で振り分ける。`A\x | B` で B だけ送れたとき、入力から合成した `A\x` は
+    /// 残った根 `A (2)` に一致しないので、合成パスで引くと `A\x` が送れた側へ入って残った記録の
+    /// 項目が空になる（後で Redo しても何も作れない）。
+    #[test]
+    fn partial_create_dirs_undo_keeps_entries_with_a_renamed_root() {
+        let a2 = PathBuf::from("C:\\dir\\A (2)");
+        let b = PathBuf::from("C:\\dir\\B");
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending.insert(
+            id,
+            JobHistoryContext::Undo(
+                OperationRecord::CreateDirs {
+                    fs: local_with(vec!["C:\\dir\\A (2)"]),
+                    parent: PathBuf::from("C:\\dir"),
+                    entries: vec![
+                        vec!["A".to_string(), "x".to_string()],
+                        vec!["B".to_string()],
+                    ],
+                    created_roots: vec![a2.clone(), b.clone()],
+                    entry_roots: vec![Some(a2.clone()), Some(b.clone())],
+                }
+                .into(),
+            ),
+        );
+        s.apply_completion(id, false, Some(trash_undo_info(&["C:\\dir\\B"])), vec![]);
+        let parts = |r: &OperationRecord| match r {
+            OperationRecord::CreateDirs {
+                entries,
+                created_roots,
+                entry_roots,
+                ..
+            } => (entries.clone(), created_roots.clone(), entry_roots.clone()),
+            _ => panic!("CreateDirs であること"),
+        };
+        assert_eq!(s.redo_stack.len(), 1);
+        assert_eq!(
+            parts(&s.redo_stack[0].record),
+            (
+                vec![vec!["B".to_string()]],
+                vec![b.clone()],
+                vec![Some(b.clone())]
+            )
+        );
+        assert_eq!(s.undo_stack.len(), 1);
+        assert_eq!(
+            parts(&s.undo_stack[0].record),
+            (
+                vec![vec!["A".to_string(), "x".to_string()]],
+                vec![a2.clone()],
+                vec![Some(a2.clone())]
+            ),
+            "A\\x は残った根 A (2) と一緒に Undo 側に残る"
+        );
+    }
+
+    /// #2492: `entry_roots` が `entries` と同数でない記録は分けない（契約違反の防御）。
+    #[test]
+    fn create_dirs_undo_with_mismatched_entry_roots_is_not_split() {
+        let entry: HistoryEntry = OperationRecord::CreateDirs {
+            fs: local_with(vec![]),
+            parent: PathBuf::from("C:\\dir"),
+            entries: vec![vec!["A".to_string()], vec!["B".to_string()]],
+            created_roots: vec![PathBuf::from("C:\\dir\\A"), PathBuf::from("C:\\dir\\B")],
+            entry_roots: vec![Some(PathBuf::from("C:\\dir\\A"))],
+        }
+        .into();
+        assert!(matches!(
+            split_history_outcome(&entry, true, false, Some(&trash_undo_info(&["C:\\dir\\A"]))),
+            HistoryOutcome::Unchanged
+        ));
+    }
+
+    /// #2492: 実績 `(項目のキー, 根)` から、`created_roots`（重複除去）と項目ごとの `entry_roots`
+    /// （何も作らなかった項目は `None`）を組む。やり直しの作り直しも同じ対応を作る。
+    #[test]
+    fn create_dirs_record_maps_each_entry_to_its_root() {
+        let root_a = PathBuf::from("C:\\dir\\A");
+        let root_c2 = PathBuf::from("C:\\dir\\C (2)");
+        let entries = vec![
+            vec!["A".to_string()],
+            vec!["A".to_string(), "b".to_string()],
+            vec!["C".to_string()],
+            vec!["D".to_string()],
+        ];
+        let mut info = create_dirs_undo_info(&[]);
+        info.items = vec![
+            (entry_key(&["A"]), root_a.clone()),
+            (entry_key(&["A", "b"]), root_a.clone()),
+            (entry_key(&["C"]), root_c2.clone()),
+        ];
+        let expected_roots = vec![root_a.clone(), root_c2.clone()];
+        let expected_entry_roots = vec![
+            Some(root_a.clone()),
+            Some(root_a.clone()),
+            Some(root_c2.clone()),
+            None,
+        ];
+        let facts = |r: &OperationRecord| match r {
+            OperationRecord::CreateDirs {
+                created_roots,
+                entry_roots,
+                ..
+            } => (created_roots.clone(), entry_roots.clone()),
+            _ => panic!("CreateDirs であること"),
+        };
+
+        let built = build_create_dirs_record(
+            PendingCreateDirs {
+                fs: local_with(vec![]),
+                parent: PathBuf::from("C:\\dir"),
+                entries: entries.clone(),
+            },
+            Some(info.clone()),
+        )
+        .expect("根があれば記録する");
+        assert_eq!(
+            facts(&built),
+            (expected_roots.clone(), expected_entry_roots.clone())
+        );
+
+        // やり直し: 古い対応（別の根）を実績から作り直す。
+        let stale = OperationRecord::CreateDirs {
+            fs: local_with(vec![]),
+            parent: PathBuf::from("C:\\dir"),
+            entries,
+            created_roots: vec![PathBuf::from("C:\\dir\\old")],
+            entry_roots: vec![None, None, None, None],
+        };
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending.insert(id, JobHistoryContext::Redo(stale.into()));
+        s.apply_completion(id, true, Some(info), vec![]);
+        assert_eq!(
+            facts(&s.undo_stack.last().expect("Undo 側へ積む").record),
+            (expected_roots, expected_entry_roots)
         );
     }
 
