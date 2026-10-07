@@ -39,10 +39,11 @@ pub fn is_smb_auth_failure(e: &AppError) -> bool {
 /// UNC の自動接続（アドレスバー / 移動先ダイアログ）が失敗したとき、通知でなく接続ダイアログへ
 /// 回す失敗か。
 ///
-/// [`is_smb_auth_failure`] に、共有名の誤り——共有名不明（67）と、Samba 系の NAS が存在しない共有へ
-/// 返す `ERROR_NOT_AUTHENTICATED`（1244, #2491 で実測）——を足したもの。新規の接続先なので、
-/// ダイアログで共有名を直せる。［再接続］の分岐（[`is_smb_auth_failure`]）には足さない——保存済みの
-/// 接続先にとっては共有の消失で、資格情報の再入力では直らない。
+/// [`is_smb_auth_failure`] に、共有名不明（67）と `ERROR_NOT_AUTHENTICATED`（1244）を足したもの。
+/// 1244 は開発機の NAS が存在しない共有へ資格情報なしで返した値（#2491。他の条件で返るかは未実測）。
+/// どちらであっても新規の接続先なので、ダイアログで共有名も資格情報も直せる。［再接続］の分岐
+/// （[`is_smb_auth_failure`]）には足さない——保存済みの接続先にとっては、観測した意味（共有の
+/// 消失）では資格情報の再入力で直らない。
 pub fn needs_connect_dialog(e: &AppError) -> bool {
     is_smb_auth_failure(e)
         || matches!(

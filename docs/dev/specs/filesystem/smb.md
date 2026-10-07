@@ -85,7 +85,7 @@ SmbConnectionManager::connect()        ← 復元した資格情報で再接続
             → それ以外の失敗はエラー表示で終了
 ```
 
-認証系の失敗に 67（共有名不明）は含めない。新規接続では共有名の誤りだが、保存済み接続の再接続では共有の消失で、
+認証系の失敗に 67（共有名不明）と 1244（開発機の NAS が存在しない共有へ返した値, #2491）は含めない。新規接続では共有名の誤りだが、保存済み接続の再接続では共有の消失で、
 資格情報の再入力では直らない（#2480）。到達不能などその他の失敗はエラー文を出して終わる。
 
 接続ダイアログは一覧ダイアログを親にして**直に入れ子で**開く（［新規］も同じ `prompt_and_connect` を通る）。
@@ -307,10 +307,15 @@ Win32 `WNetAddConnection2W` の戻り値は `map_wnet_error()` で `AppError` �
 | 67 | `ERROR_BAD_NET_NAME` | `SmbConnectionError` (共有名不明) |
 | 121 | `ERROR_SEM_TIMEOUT` | `SmbTimeout` |
 | 1231 | `ERROR_NETWORK_UNREACHABLE` | `SmbConnectionError` (ネットワーク未到達) |
-| 1244 | `ERROR_NOT_AUTHENTICATED` | `SmbConnectionError`（共有名不明または未認証。Samba 系の NAS が存在しない共有へ資格情報なしで返す——開発機の NAS で実測。実在する共有は資格情報なしで通り、架空ユーザーでは 86 が先に返った, #2491。資格情報の再入力では直らないので `SmbAuthError` へ写さない） |
+| 1244 | `ERROR_NOT_AUTHENTICATED` | `SmbConnectionError`（共有名不明または未認証。67 と同じく `SmbAuthError` へ写さない。下の注を参照） |
 | 86 | `ERROR_INVALID_PASSWORD` | `SmbAuthError`（誤ったパスワード。`\\localhost\C$` で実測, #2480） |
 | 1326 | `ERROR_LOGON_FAILURE` | `SmbAuthError` |
 | その他 | — | `SmbConnectionError { win32_code: Some(n) }` |
+
+1244 の注（#2491）: 開発機の NAS は、存在しない共有へ資格情報なしで接続すると 67 でなく 1244 を返した（Windows の
+`\\localhost` は 67）。同じ NAS で、実在する共有は資格情報なしで通り、架空ユーザーでは共有の有無によらず 86 が先に返った。
+資格情報ありで存在しない共有へ繋いだときの値と、ゲスト接続を許さない構成で実在する共有へ資格情報なしで繋いだときの値は
+未実測。
 
 ### UIでのエラー表示
 

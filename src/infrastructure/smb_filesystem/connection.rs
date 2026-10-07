@@ -144,10 +144,11 @@ pub(crate) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
             message: detail("error-detail-smb-network-unreachable", context),
             win32_code: Some(1231),
         },
-        // ERROR_NOT_AUTHENTICATED。Samba 系の NAS は存在しない共有へ資格情報なしで接続すると
-        // 67 でなくこれを返す（開発機の NAS で実測、実在する共有は資格情報なしで通り、
-        // 架空ユーザーでは 86 が先に返った, #2491）。`SmbAuthError` へは写さない——資格情報を
-        // 入れ直しても直らないので、［再接続］の再入力ダイアログに回すと堂々巡りになる。
+        // ERROR_NOT_AUTHENTICATED。開発機の NAS は存在しない共有へ資格情報なしで接続すると
+        // 67 でなくこれを返した（実在する共有は資格情報なしで通り、架空ユーザーでは 86 が先に
+        // 返った, #2491）。資格情報ありで存在しない共有へ繋いだときの値と、ゲスト接続を許さない
+        // 構成で実在する共有へ資格情報なしで繋いだときの値は未実測。観測した意味は共有名の誤りなので、
+        // 67 と同じく `SmbAuthError` へは写さない（［再接続］の再入力ダイアログに回さない）。
         1244 => AppError::SmbConnectionError {
             message: detail("error-detail-smb-not-authenticated", context),
             win32_code: Some(1244),
