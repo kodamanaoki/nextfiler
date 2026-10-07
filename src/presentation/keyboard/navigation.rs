@@ -485,7 +485,7 @@ impl KeyboardHandler {
     /// [`SmbStep::Failed`]（エラーは提示済み）。
     ///
     /// 認証エラー（ERROR_LOGON_FAILURE / ERROR_ACCESS_DENIED）や共有名の誤り（67、および Samba 系の
-    /// NAS が返す 1244, #2491）では
+    /// NAS が返す 1244, #2491）、その直後の失敗の残り（31, #2497）では
     /// [`SmbStep::NeedsDialog`] を返し（分類は [`needs_connect_dialog`]）、**接続ダイアログはここで開かない**（#1940）。ここは
     /// `&mut WindowState` を握った経路の途中で、`run_modal_loop` はその借用と重なる。開くのは
     /// 呼び出し側が [`ModalDialogKind::SmbConnect`] を投函した先
@@ -531,7 +531,7 @@ impl KeyboardHandler {
                 return SmbStep::Connected;
             }
             Err(e) if crate::application::smb_connection_service::needs_connect_dialog(&e) => {
-                // 認証が必要、または共有名が誤っている → 接続ダイアログへフォールスルー
+                // 認証が必要、共有名が誤っている、または直前の失敗の残り → 接続ダイアログへフォールスルー
                 log::info!(
                     "SMB auto-connect requires credentials: \\\\{}\\{}",
                     server,

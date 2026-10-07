@@ -1238,6 +1238,7 @@ error-detail-smb-session-disconnected = セッションが切断されました:
 error-detail-smb-share-not-found = 共有名が見つかりません: {$path}
 error-detail-smb-network-unreachable = ネットワークに到達できません: {$path}
 error-detail-smb-not-authenticated = 共有名が見つからないか、認証されていません: {$path}
+error-detail-smb-gen-failure = 接続できませんでした。直前に接続に失敗した接続先へは、しばらく接続できないことがあります（資格情報を指定するか、1 分ほど待ってから再試行してください）: {$path}
 error-detail-smb-other = SMBエラー (Win32={$code}): {$path}
 
 # Dialogs
