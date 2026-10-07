@@ -381,6 +381,17 @@ const GOOGLE_DRIVE_ROOTS_SQL: &str = "SELECT r.title, r.last_seen_absolute_path 
 /// UI スレッドで呼ばれるので、DriveFS の書き込み中に待つのはこの程度まで。
 const GOOGLE_DRIVE_BUSY_MS: i32 = 200;
 
+/// 外部の設定から読んだパスの前後の空白と `\\?\` 接頭辞を外す（`\\?\UNC\srv\x` は `\\srv\x`。
+/// ネットワーク越しは後段で除外される）。
+fn strip_extended_prefix(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
+    }
+}
+
 /// `roots` の行 `(title, last_seen_absolute_path)` を [`SyncedFolder`] にする（純関数）。
 ///
 /// - パスの `\\?\` 接頭辞は外す（`\\?\UNC\srv\x` は `\\srv\x`。ネットワーク越しは後段で除外される）。
@@ -388,12 +399,7 @@ const GOOGLE_DRIVE_BUSY_MS: i32 = 200;
 pub(crate) fn google_drive_folders_from_rows(rows: Vec<(String, String)>) -> Vec<SyncedFolder> {
     rows.into_iter()
         .filter_map(|(title, raw)| {
-            let raw = raw.trim();
-            let path = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-                format!(r"\\{rest}")
-            } else {
-                raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
-            };
+            let path = strip_extended_prefix(&raw);
             if path.is_empty() {
                 return None;
             }
@@ -476,9 +482,7 @@ pub(crate) fn box_drive_folder(
     if !installed || logged_in == Some(0) {
         return None;
     }
-    let raw = sync_dir?;
-    let raw = raw.trim();
-    let path = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let path = strip_extended_prefix(&sync_dir?);
     (!path.is_empty()).then(|| SyncedFolder {
         name: "Box".to_string(),
         path: PathBuf::from(path),
@@ -862,6 +866,11 @@ mod tests {
         assert_eq!(
             box_drive_folder(Some(r"\\?\C:\Users\a\Box".into()), Some(1), true),
             Some(folder("Box", r"C:\Users\a\Box"))
+        );
+        assert_eq!(
+            box_drive_folder(Some(r"\\?\UNC\srv\share\Box".into()), Some(1), true),
+            Some(folder("Box", r"\\srv\share\Box")),
+            "UNC は相対パスでなく UNC に戻す（ネットワーク判定で落ちる形）"
         );
     }
 
