@@ -144,6 +144,15 @@ pub(crate) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
             message: detail("error-detail-smb-network-unreachable", context),
             win32_code: Some(1231),
         },
+        // ERROR_NOT_AUTHENTICATED。開発機の NAS は存在しない共有へ資格情報なしで接続すると
+        // 67 でなくこれを返した（実在する共有は資格情報なしで通り、架空ユーザーでは 86 が先に
+        // 返った, #2491）。資格情報ありで存在しない共有へ繋いだときの値と、ゲスト接続を許さない
+        // 構成で実在する共有へ資格情報なしで繋いだときの値は未実測。観測した意味は共有名の誤りなので、
+        // 67 と同じく `SmbAuthError` へは写さない（［再接続］の再入力ダイアログに回さない）。
+        1244 => AppError::SmbConnectionError {
+            message: detail("error-detail-smb-not-authenticated", context),
+            win32_code: Some(1244),
+        },
         code => AppError::SmbConnectionError {
             // `code` は文字列で渡す。数値のまま渡すと Fluent の数値整形に載り、桁区切りが
             // 入る実装へ変わった瞬間にエラーコードが `2,147,943,568` のように化ける
@@ -227,6 +236,25 @@ mod tests {
         // ERROR_INVALID_PASSWORD (86) → SmbAuthError（誤ったパスワードの実測値, #2480）
         let err = map_wnet_error(WIN32_ERROR(86), r"\\server\share");
         assert!(matches!(err, AppError::SmbAuthError { .. }));
+    }
+
+    #[test]
+    fn test_smb_error_mapping_not_authenticated() {
+        // ERROR_NOT_AUTHENTICATED (1244) は認証失敗へ写さず、専用の詳細文を付ける（#2491）
+        let err = map_wnet_error(WIN32_ERROR(1244), r"\\server\share");
+        match err {
+            AppError::SmbConnectionError {
+                message,
+                win32_code: Some(1244),
+            } => assert_eq!(
+                message,
+                ErrorDetail::key_with(
+                    "error-detail-smb-not-authenticated",
+                    vec![("path", r"\\server\share".to_string())]
+                )
+            ),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]

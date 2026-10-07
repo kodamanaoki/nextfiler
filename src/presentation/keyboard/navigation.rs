@@ -484,8 +484,9 @@ impl KeyboardHandler {
     /// 接続済みまたは接続成功時は [`SmbStep::Connected`]、到達不可などで接続できないときは
     /// [`SmbStep::Failed`]（エラーは提示済み）。
     ///
-    /// 認証エラー（ERROR_LOGON_FAILURE / ERROR_ACCESS_DENIED）や共有名の誤りでは
-    /// [`SmbStep::NeedsDialog`] を返し、**接続ダイアログはここで開かない**（#1940）。ここは
+    /// 認証エラー（ERROR_LOGON_FAILURE / ERROR_ACCESS_DENIED）や共有名の誤り（67、および Samba 系の
+    /// NAS が返す 1244, #2491）では
+    /// [`SmbStep::NeedsDialog`] を返し（分類は [`needs_connect_dialog`]）、**接続ダイアログはここで開かない**（#1940）。ここは
     /// `&mut WindowState` を握った経路の途中で、`run_modal_loop` はその借用と重なる。開くのは
     /// 呼び出し側が [`ModalDialogKind::SmbConnect`] を投函した先
     /// （[`NetworkHandler::open_smb_connect`]）で、接続後の移動もそちらが続ける。
@@ -495,6 +496,7 @@ impl KeyboardHandler {
     ///
     /// [`ModalDialogKind::SmbConnect`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::SmbConnect
     /// [`NetworkHandler::open_smb_connect`]: crate::presentation::command_handler::network::NetworkHandler::open_smb_connect
+    /// [`needs_connect_dialog`]: crate::application::smb_connection_service::needs_connect_dialog
     fn ensure_smb_connected(window: HWND, server: &str, share: &str) -> SmbStep {
         // 到達性の先読み（#1376）。ここは UI スレッドで、`WNetAddConnection2W` は到達不能な
         // サーバーに対し約 21 秒ブロックする。先読みは最大でも予算（既定 2.5 秒）で返るので、
@@ -528,16 +530,7 @@ impl KeyboardHandler {
                 log::info!("SMB auto-connect succeeded: \\\\{}\\{}", server, share);
                 return SmbStep::Connected;
             }
-            Err(e)
-                if crate::application::smb_connection_service::is_smb_auth_failure(&e)
-                    || matches!(
-                        e,
-                        crate::domain::error::AppError::SmbConnectionError {
-                            win32_code: Some(67),
-                            ..
-                        }
-                    ) =>
-            {
+            Err(e) if crate::application::smb_connection_service::needs_connect_dialog(&e) => {
                 // 認証が必要、または共有名が誤っている → 接続ダイアログへフォールスルー
                 log::info!(
                     "SMB auto-connect requires credentials: \\\\{}\\{}",

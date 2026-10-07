@@ -1242,6 +1242,7 @@ error-detail-smb-server-unreachable = Cannot connect to the server: {$path}
 error-detail-smb-session-disconnected = The session was disconnected: {$path}
 error-detail-smb-share-not-found = The share name was not found: {$path}
 error-detail-smb-network-unreachable = The network is unreachable: {$path}
+error-detail-smb-not-authenticated = The share was not found or the connection is not authenticated: {$path}
 error-detail-smb-other = SMB error (Win32={$code}): {$path}
 
 # Dialogs

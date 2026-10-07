@@ -1237,6 +1237,7 @@ error-detail-smb-server-unreachable = サーバーに接続できません: {$pa
 error-detail-smb-session-disconnected = セッションが切断されました: {$path}
 error-detail-smb-share-not-found = 共有名が見つかりません: {$path}
 error-detail-smb-network-unreachable = ネットワークに到達できません: {$path}
+error-detail-smb-not-authenticated = 共有名が見つからないか、認証されていません: {$path}
 error-detail-smb-other = SMBエラー (Win32={$code}): {$path}
 
 # Dialogs
