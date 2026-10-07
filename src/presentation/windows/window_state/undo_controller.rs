@@ -1790,10 +1790,10 @@ fn split_shortcut_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> History
         return HistoryOutcome::Unchanged;
     };
     let trashed = trashed_set(info);
-    let (done, rest): (Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, PathBuf)>) = items
+    let (done, rest): (Vec<_>, Vec<_>) = items
         .iter()
         .cloned()
-        .partition(|(_, lnk)| trashed.contains(lnk.as_path()));
+        .partition(|(_, lnk): &(PathBuf, PathBuf)| trashed.contains(lnk.as_path()));
     if done.is_empty() {
         return HistoryOutcome::Unchanged;
     }
@@ -7648,7 +7648,10 @@ mod tests {
                 );
                 assert_eq!(
                     parts(&rest),
-                    (vec![vec!["b".to_string()]], vec![PathBuf::from("C:\\dir\\b")]),
+                    (
+                        vec![vec!["b".to_string()]],
+                        vec![PathBuf::from("C:\\dir\\b")]
+                    ),
                     "残った根 b は Undo 側"
                 );
             }
