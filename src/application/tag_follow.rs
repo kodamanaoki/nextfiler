@@ -49,7 +49,7 @@ use crate::application::navigator::{
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::{DescendedPlacement, FileSystem, is_same_filesystem};
 use crate::domain::tag::TagId;
-use crate::domain::virtual_path::VirtualPath;
+use crate::domain::virtual_path::{VirtualPath, same_location};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -214,7 +214,7 @@ pub fn retarget_move_landings(
     // (計画上の着地の頂点キー, 実際の着地の頂点キー)
     let tops: Vec<(String, String)> = landings
         .iter()
-        .filter(|l| l.planned != l.actual && l.planned.parent() == l.actual.parent())
+        .filter(|l| l.planned != l.actual && same_parent(&l.planned, &l.actual))
         .filter_map(|l| {
             let name = l.actual.file_name()?.to_string_lossy().into_owned();
             let top = changes.iter().filter_map(land).find_map(|key| {
@@ -227,6 +227,17 @@ pub fn retarget_move_landings(
         })
         .collect();
     rebase_landing_side(changes, &tops, landing_is_to)
+}
+
+/// 2 つの境界パスの親が同じ場所か。物理パスは大小文字を畳んで比べる（[`same_location`]）——
+/// 実際の着地はシェルが実体の綴り（`C:\Work\a (2).txt`）で返し、記録は利用者が開いた綴り
+/// （`c:\work\a.txt`）のことがある。
+fn same_parent(a: &Path, b: &Path) -> bool {
+    let url = |p: &Path| VirtualPath::from_string(&p.to_string_lossy()).to_canonical_url();
+    match (a.parent(), b.parent()) {
+        (Some(x), Some(y)) => x == y || same_location(&url(x), &url(y)),
+        (x, y) => x == y,
+    }
 }
 
 /// 変更列の着地側（`landing_is_to` なら `to`、でなければ `from`）のキーを、`tops`（計画上の
@@ -1397,19 +1408,49 @@ mod tests {
             changes,
             "頂点が記録に無いなら変えない"
         );
+        // 境界パスは記録の形（末尾の ID）。頂点は見つかるが、キーを名前から組めない。
+        let cloud_key = VirtualPath::from_string("gdrive://file_a").to_canonical_url();
+        assert_eq!(
+            VirtualPath::from_string(&cloud_key).fs_boundary_path(),
+            PathBuf::from("file_a"),
+            "前提: 頂点はパスの一致で見つかる（素通りの理由が「頂点が無い」でないこと）"
+        );
         let cloud = vec![TagKeyChange::Moved {
             from: url(r"C:\src\a.txt"),
-            to: VirtualPath::from_string("gdrive://file_a").to_canonical_url(),
+            to: cloud_key,
             tags: Vec::new(),
         }];
         assert_eq!(
-            retarget_move_landings(
-                &cloud,
-                &[move_landing("gdrive://file_a", "gdrive://file_b")],
-                true
-            ),
+            retarget_move_landings(&cloud, &[move_landing("file_a", "file_b")], true),
             cloud,
             "フラット ID のクラウドは直さない"
+        );
+    }
+
+    /// #2499（セルフレビュー medium）: 実際の着地はシェルが実体の綴りで返し、記録は利用者が
+    /// 開いた綴りのことがある。親の大小文字が違うだけなら同じ親として直す——別の親と見なすと
+    /// タグは利用者が作った同名の `a.txt` に付く。
+    #[test]
+    fn retarget_move_landings_treats_a_case_only_parent_difference_as_the_same_parent() {
+        let changes = vec![moved(r"c:\work\a.txt", r"C:\dst\a.txt")];
+        assert_eq!(
+            retarget_move_landings(
+                &changes,
+                &[move_landing(r"c:\work\a.txt", r"C:\Work\a (2).txt")],
+                false
+            ),
+            vec![moved(r"c:\work\a (2).txt", r"C:\dst\a.txt")]
+        );
+    }
+
+    /// #2499: やり直しでも、頂点のフォルダー自身は未タグで配下だけにタグがある場合に、配下の
+    /// 着地を実際の頂点の下へ直す。
+    #[test]
+    fn retarget_move_landings_fixes_redo_descendants_without_a_change_for_the_top() {
+        let changes = vec![moved(r"C:\s\a\x.txt", r"C:\d\a\x.txt")];
+        assert_eq!(
+            retarget_move_landings(&changes, &[move_landing(r"C:\d\a", r"C:\d\a (2)")], true),
+            vec![moved(r"C:\s\a\x.txt", r"C:\d\a (2)\x.txt")]
         );
     }
 
