@@ -837,8 +837,8 @@ mod tests {
     #[test]
     fn box_drive_folder_reads_path_when_installed_and_logged_in() {
         assert_eq!(
-            box_drive_folder(Some(r"C:\Users\kodam\Box".into()), Some(1), true),
-            Some(folder("Box", r"C:\Users\kodam\Box"))
+            box_drive_folder(Some(r"C:\Users\a\Box".into()), Some(1), true),
+            Some(folder("Box", r"C:\Users\a\Box"))
         );
         assert_eq!(
             box_drive_folder(Some(r" D:\Box ".into()), None, true),
