@@ -116,11 +116,11 @@ SmbConnectionService::auto_connect()
     │     │   アカウント制限 1327・パスワード期限切れ 1330・無効 1331・期限切れ 1793・ロックアウト 1909）
     │     │     → 弾かれた接続先として記録し、下の資格情報なしへ進む
     │     ├─ 1219（同じサーバーへ別の資格情報の接続がある）→ 記録せずに下の資格情報なしへ進む
-    │     └─ それ以外の失敗 → そのまま返す（2 回目は試さない）
+    │     └─ それ以外の失敗（1244 を含む）→ そのまま返す（2 回目は試さない）
     ↓ 保存済みなし（username だけでパスワード未保存も含む）／弾かれた記録あり
 資格情報なしで connect → 成功なら remember_auto_connected（§4.2）
     ↓ 失敗
-ensure_smb_connected: SmbAuthError・アクセス拒否（5）・共有名不明（67）なら接続ダイアログ、それ以外は通知
+ensure_smb_connected: needs_connect_dialog（SmbAuthError・アクセス拒否 5・共有名不明 67・1244）なら接続ダイアログ、それ以外は通知
 ```
 
 - 資格情報の解決は［再接続］・再入力ダイアログの「保存する」の初期値と同じ `saved_credential_impl`。接続先の
@@ -132,7 +132,7 @@ ensure_smb_connected: SmbAuthError・アクセス拒否（5）・共有名不明
   資格情報や資格情報マネージャーで通ることがあり、そちらを優先する。
 - 保存済みが弾かれたときに資格情報なしへ進むのは、保存済みを先に試したことで従来開けていた共有を開けなくしない
   ため。期限切れ・ロックアウトなどは `map_wnet_error` が `SmbAuthError` に写さないので、`is_smb_auth_failure`
-  （［再接続］とダイアログ再表示の分岐）とは別の分類で拾う。資格情報で直らない失敗（到達不能・共有名不明など）で
+  （［再接続］とダイアログ再表示の分岐）とは別の分類で拾う。資格情報で直らない失敗（到達不能・共有名不明 67 / 1244 など）で
   2 回目を試さないのは、UI スレッドの待ちを倍にしないため。
 - **弾かれた保存済みは、同じプロセスではその接続先へ二度と送らない**（プロセス内の記録、接続先は大小文字を区別
   しない）。UNC を開くたびに誤ったパスワードを送ると、ドメインのアカウントロックアウトを誘発しうるため（保存した
@@ -307,6 +307,7 @@ Win32 `WNetAddConnection2W` の戻り値は `map_wnet_error()` で `AppError` �
 | 67 | `ERROR_BAD_NET_NAME` | `SmbConnectionError` (共有名不明) |
 | 121 | `ERROR_SEM_TIMEOUT` | `SmbTimeout` |
 | 1231 | `ERROR_NETWORK_UNREACHABLE` | `SmbConnectionError` (ネットワーク未到達) |
+| 1244 | `ERROR_NOT_AUTHENTICATED` | `SmbConnectionError`（共有名不明または未認証。Samba 系の NAS が存在しない共有へ資格情報なしで返す——`\\LS710D8F2\nonexistent-2491` で実測。実在する共有は資格情報なしで通り、架空ユーザーでは 86 が先に返った, #2491。資格情報の再入力では直らないので `SmbAuthError` へ写さない） |
 | 86 | `ERROR_INVALID_PASSWORD` | `SmbAuthError`（誤ったパスワード。`\\localhost\C$` で実測, #2480） |
 | 1326 | `ERROR_LOGON_FAILURE` | `SmbAuthError` |
 | その他 | — | `SmbConnectionError { win32_code: Some(n) }` |
@@ -318,7 +319,8 @@ Win32 `WNetAddConnection2W` の戻り値は `map_wnet_error()` で `AppError` �
   再表示されるダイアログの初期値は、接続一覧では直前の入力（［再接続］の初回はプロファイル）の server / share / username / domain、
   アドレスバー経路では最初に渡された server / share だけ（`ModalDialogKind::SmbConnect` が username を運ばない）
 - その他エラー → エラーダイアログを表示して終了
-- UNC の自動接続（`ensure_smb_connected`）だけは認証系に加えて 67（共有名不明）でも接続ダイアログへ回す（§2.2）
+- UNC の自動接続（`ensure_smb_connected`）だけは認証系に加えて 67（共有名不明）と 1244 でも接続ダイアログへ回す
+  （`needs_connect_dialog`, §2.2）。新規の接続先なので共有名を直せる。［再接続］には足さない（保存済みの接続先にとっては共有の消失）
 
 ---
 

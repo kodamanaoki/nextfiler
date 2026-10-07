@@ -144,6 +144,14 @@ pub(crate) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
             message: detail("error-detail-smb-network-unreachable", context),
             win32_code: Some(1231),
         },
+        // ERROR_NOT_AUTHENTICATED。Samba 系の NAS は存在しない共有へ資格情報なしで接続すると
+        // 67 でなくこれを返す（`\\LS710D8F2\nonexistent-2491` で実測、実在する共有は資格情報なしで通り、
+        // 架空ユーザーでは 86 が先に返った, #2491）。`SmbAuthError` へは写さない——資格情報を
+        // 入れ直しても直らないので、［再接続］の再入力ダイアログに回すと堂々巡りになる。
+        1244 => AppError::SmbConnectionError {
+            message: detail("error-detail-smb-not-authenticated", context),
+            win32_code: Some(1244),
+        },
         code => AppError::SmbConnectionError {
             // `code` は文字列で渡す。数値のまま渡すと Fluent の数値整形に載り、桁区切りが
             // 入る実装へ変わった瞬間にエラーコードが `2,147,943,568` のように化ける
@@ -227,6 +235,19 @@ mod tests {
         // ERROR_INVALID_PASSWORD (86) → SmbAuthError（誤ったパスワードの実測値, #2480）
         let err = map_wnet_error(WIN32_ERROR(86), r"\\server\share");
         assert!(matches!(err, AppError::SmbAuthError { .. }));
+    }
+
+    #[test]
+    fn test_smb_error_mapping_not_authenticated() {
+        // ERROR_NOT_AUTHENTICATED (1244) は認証失敗へ写さず、専用の詳細文を付ける（#2491）
+        let err = map_wnet_error(WIN32_ERROR(1244), r"\\server\share");
+        match err {
+            AppError::SmbConnectionError {
+                message: ErrorDetail::Localized { key, .. },
+                win32_code: Some(1244),
+            } => assert_eq!(key, "error-detail-smb-not-authenticated"),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]

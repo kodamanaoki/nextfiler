@@ -36,6 +36,24 @@ pub fn is_smb_auth_failure(e: &AppError) -> bool {
     )
 }
 
+/// UNC の自動接続（アドレスバー / 移動先ダイアログ）が失敗したとき、通知でなく接続ダイアログへ
+/// 回す失敗か。
+///
+/// [`is_smb_auth_failure`] に、共有名の誤り——共有名不明（67）と、Samba 系の NAS が存在しない共有へ
+/// 返す `ERROR_NOT_AUTHENTICATED`（1244, #2491 で実測）——を足したもの。新規の接続先なので、
+/// ダイアログで共有名を直せる。［再接続］の分岐（[`is_smb_auth_failure`]）には足さない——保存済みの
+/// 接続先にとっては共有の消失で、資格情報の再入力では直らない。
+pub fn needs_connect_dialog(e: &AppError) -> bool {
+    is_smb_auth_failure(e)
+        || matches!(
+            e,
+            AppError::SmbConnectionError {
+                win32_code: Some(67 | 1244),
+                ..
+            }
+        )
+}
+
 /// 保存済み資格情報そのものが弾かれた失敗か（自動接続で資格情報なしへ進み、以後その接続先へ
 /// 保存済みを送らない理由になる）。
 ///
@@ -801,9 +819,32 @@ mod tests {
         }));
         assert!(is_smb_auth_failure(&conn(Some(5))));
         assert!(!is_smb_auth_failure(&conn(Some(67))));
+        assert!(!is_smb_auth_failure(&conn(Some(1244))));
         assert!(!is_smb_auth_failure(&conn(Some(53))));
         assert!(!is_smb_auth_failure(&conn(None)));
         assert!(!is_smb_auth_failure(&AppError::SmbTimeout {
+            server: "s".into()
+        }));
+    }
+
+    /// needs_connect_dialog(): 認証系に加え、共有名の誤り（67 / 1244）も接続ダイアログへ回す（#2491）
+    #[test]
+    fn needs_connect_dialog_includes_share_not_found_and_not_authenticated() {
+        let conn = |code: Option<u32>| AppError::SmbConnectionError {
+            message: "m".into(),
+            win32_code: code,
+        };
+        assert!(needs_connect_dialog(&AppError::SmbAuthError {
+            server: "s".into()
+        }));
+        for code in [5, 67, 1244] {
+            assert!(needs_connect_dialog(&conn(Some(code))), "{code}");
+        }
+        for code in [53, 64, 1219, 1231] {
+            assert!(!needs_connect_dialog(&conn(Some(code))), "{code}");
+        }
+        assert!(!needs_connect_dialog(&conn(None)));
+        assert!(!needs_connect_dialog(&AppError::SmbTimeout {
             server: "s".into()
         }));
     }
@@ -1024,7 +1065,7 @@ mod tests {
     /// auto_connect(): 資格情報で直らない失敗は 2 回目を試さずに返す（UI スレッドの待ちを倍にしない）
     #[test]
     fn auto_connect_returns_other_errors_without_retry() {
-        for code in [53, 67, 1231] {
+        for code in [53, 67, 1231, 1244] {
             let store = MockSmbStore::default();
             SmbConnectionService::add_impl(
                 &store,
