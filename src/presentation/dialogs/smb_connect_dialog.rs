@@ -392,8 +392,8 @@ enum SmbConnectField {
 ///
 /// server / share / username / domain は前後の空白（タブ・全角空白を含む）を落とした値を入れる。
 /// 残すと UNC・`connections/smb.json` のプロファイル・資格情報の .dat のキー・接続後の移動先の判定
-/// （`smb_connect_target`）へ空白ごと流れ、同じ共有が別の接続先になる（#2506。アドレスバーの入力を
-/// 一律に落とす #1894 と揃える）。password は空白も文字の一部なので落とさない。
+/// （`smb_connect_target`）へ空白ごと流れ、同じ共有が別の接続先になる（#2506。アドレスバーで
+/// 場所として解決する値の前後の空白を落とす #1894 と揃える）。password は空白も文字の一部なので落とさない。
 fn collect_result(input: SmbConnectInput) -> Result<SmbConnectResult, SmbConnectField> {
     let server = input.server.trim();
     if server.is_empty() {
