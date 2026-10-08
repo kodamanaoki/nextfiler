@@ -3,6 +3,7 @@ use crate::application::smb_connection_service::SmbConnectionService;
 use crate::domain::auth::ServiceType;
 use crate::domain::virtual_path::{VirtualPath, trim_url_body_trailing_slashes, url_scheme};
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
+use crate::presentation::dialogs::smb_connect_dialog::SmbConnectInitial;
 use crate::presentation::windows::main_window::app_message::ModalDialogKind;
 use crate::presentation::windows::window_state::NavigationController;
 use crate::presentation::windows::window_state::{
@@ -188,8 +189,11 @@ impl KeyboardHandler {
                                 Self::post_modal(
                                     window,
                                     ModalDialogKind::SmbConnect {
-                                        server: Some(server),
-                                        share: Some(share),
+                                        initial: SmbConnectInitial {
+                                            server,
+                                            share,
+                                            ..Default::default()
+                                        },
                                         navigate_to: Some(path_str.clone()),
                                     },
                                 );
@@ -822,8 +826,11 @@ impl KeyboardHandler {
                                 Self::post_modal(
                                     window,
                                     ModalDialogKind::SmbConnect {
-                                        server: Some(server),
-                                        share: Some(share),
+                                        initial: SmbConnectInitial {
+                                            server,
+                                            share,
+                                            ..Default::default()
+                                        },
                                         navigate_to: Some(target_path.clone()),
                                     },
                                 );

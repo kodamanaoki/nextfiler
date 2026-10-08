@@ -2053,15 +2053,9 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::TagRules => TagController::open_rules(hwnd),
             Kind::GoTo => KeyboardHandler::open_goto(hwnd),
             Kind::SmbConnect {
-                server,
-                share,
+                initial,
                 navigate_to,
-            } => NetworkHandler::open_smb_connect(
-                hwnd,
-                server.as_deref(),
-                share.as_deref(),
-                navigate_to.as_deref(),
-            ),
+            } => NetworkHandler::open_smb_connect(hwnd, initial, navigate_to.as_deref()),
             Kind::CloudLoginConfirm(request) => {
                 crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator
                     ::confirm_and_login(hwnd, request)
