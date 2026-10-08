@@ -22,7 +22,8 @@ pub struct ConnectionProfile {
     /// スキーム固有のパス要素（SMB の共有名など）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// ユーザー名（匿名接続なら `None`）。
+    /// ユーザー名（FTP / WebDAV 等の匿名接続なら `None`）。SMB の `None` は匿名を意味しない——保存済みの
+    /// 資格情報があればそれを使い、無ければ資格情報を渡さない（`docs/dev/specs/filesystem/smb.md` §3.1）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     /// ドメイン（Windows ドメイン等、任意）。

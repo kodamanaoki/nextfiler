@@ -13,7 +13,8 @@ impl SmbConnectionManager {
     /// UNCパス（`\\server\share`）への接続を確立する。
     ///
     /// `credential` が `None`、または SMB が扱えない種別（[`Credential::UsernamePassword`] 以外）の
-    /// 場合は匿名接続を試みる。
+    /// 場合は資格情報を渡さず、ログオンセッションの既定の資格情報で接続を試みる（匿名ではない。
+    /// 契約は `connection::connect_share`）。
     pub fn connect(
         server: &str,
         share: &str,

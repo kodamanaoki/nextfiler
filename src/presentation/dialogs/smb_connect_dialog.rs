@@ -694,7 +694,7 @@ mod tests {
         }
     }
 
-    /// プロファイルの server / share / username / domain をそのまま写す。匿名なら None
+    /// プロファイルの server / share / username / domain をそのまま写す。資格情報なしなら None
     #[test]
     fn smb_connect_initial_from_profile_copies_identity() {
         let got = SmbConnectInitial::from_profile(&profile(Some("alice"), Some("CORP")), true);
@@ -900,7 +900,7 @@ mod tests {
         }
     }
 
-    /// collect_result(): 資格情報を使わないなら認証欄は見ず、匿名・保存しない
+    /// collect_result(): 資格情報を使わないなら認証欄は見ず、資格情報なし・保存しない
     #[test]
     fn collect_result_without_creds_ignores_cred_fields() {
         let got = collect_result(SmbConnectInput {

@@ -15,7 +15,13 @@ fn connected_shares() -> &'static Mutex<HashSet<String>> {
 }
 
 /// UNCパス（\\server\share 形式）への接続を確立する。
-/// credential が None の場合は匿名接続を試みる。
+///
+/// `None` の引数は NULL のまま `WNetAddConnection2W` へ渡す。NULL は匿名ではない（Win32 の契約）:
+/// - `username` が NULL → 既定のユーザー名（このプロセスのユーザーコンテキスト）
+/// - `password` が NULL → そのユーザーの現在の既定パスワード
+/// - `password` が空文字列 → パスワードを使わない
+///
+/// 出典: <https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetaddconnection2w>
 pub(super) fn connect_share(
     unc_path: &str,
     username: Option<&str>,
