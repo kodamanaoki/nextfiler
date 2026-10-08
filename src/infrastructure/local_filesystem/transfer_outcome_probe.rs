@@ -916,6 +916,59 @@ fn probe_merging_into_an_existing_folder() {
     );
 }
 
+/// **移動で既存フォルダーへマージしても、器はアプリの実績（`dests`）に載る**（#2502）。
+///
+/// 成功時の推定は「届かなかったと名乗った項目」を外す（`not_arrived_keys`）。マージの器が
+/// 実宛先なしの成功コード（＝スキップ）で届くなら、運べたフォルダーが実績から落ち、移動の
+/// Undo の戻しが成功しても記録が Undo に居残って次の `Z` で破棄される。コピーの器は
+/// `probe_merging_into_an_existing_folder` が測っている。こちらは移動をアプリの経路で測る。
+#[test]
+#[ignore = "実 FS とシェルを動かすライブ検証"]
+fn probe_merging_into_an_existing_folder_while_moving() {
+    use crate::infrastructure::local_filesystem::transfer::{ConflictHandling, move_items_partial};
+    let _com = ComScope::new();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(src.join("box")).unwrap();
+    std::fs::create_dir_all(dst.join("box")).unwrap();
+    std::fs::write(src.join("box").join("a.txt"), b"a").unwrap();
+    std::fs::write(dst.join("box").join("existing.txt"), b"e").unwrap();
+
+    // 衝突はフォルダーだけ（中身は衝突しない）なので確認は出ない。
+    let (outcome, result) = move_items_partial(
+        &[src.join("box")],
+        None,
+        &dst,
+        None,
+        None,
+        None,
+        ConflictHandling::ASK,
+    );
+    println!("\n=== merge into an existing folder while moving ===");
+    println!("  result = {result:?}");
+    for d in &outcome.dests {
+        println!(
+            "  dest: {:?} -> {:?} overwrote={}",
+            d.src, d.dest, d.overwrote
+        );
+    }
+    for u in &outcome.unfinished {
+        println!("  unfinished: {:?} {:?}", u.src, u.kind);
+    }
+
+    assert!(result.is_ok(), "マージの移動は成功で返ること: {result:?}");
+    assert!(dst.join("box").join("a.txt").exists(), "配下が運ばれること");
+    assert!(
+        outcome
+            .dests
+            .iter()
+            .any(|d| d.src.file_name() == Some(std::ffi::OsStr::new("box"))),
+        "マージした器が実績から落ちている（移動の Undo が成功でも居残る）: {:?}",
+        outcome.dests
+    );
+}
+
 /// **`FOF_NOERRORUI` を付けないと、項目の失敗でシェルがモーダルを出して止まる。**
 ///
 /// 無人モード（#1448）の「確認で止まらない」は、これを付けて初めて失敗時にも成立する。
