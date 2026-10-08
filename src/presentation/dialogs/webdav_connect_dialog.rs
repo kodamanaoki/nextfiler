@@ -375,82 +375,120 @@ impl DialogState {
     }
 
     fn validate_and_collect(&self, window: HWND) -> Option<WebDavConnectResult> {
-        let host = Self::get_edit_text(window, ID_HOST_EDIT);
-        if host.trim().is_empty() {
-            Self::error(
-                window,
-                &crate::fl!("webdav-connect-dialog-error-empty-host"),
-                ID_HOST_EDIT,
-            );
-            return None;
-        }
-
-        let secure = Self::is_checked(window, ID_SECURE);
-
-        // ポート: 空ならスキームの既定（HTTPS 443 / HTTP 80）、非空は u16 として妥当であること。
-        let port_raw = Self::get_edit_text(window, ID_PORT_EDIT);
-        let port = if port_raw.trim().is_empty() {
-            default_port(secure)
-        } else {
-            match port_raw.trim().parse::<u16>() {
-                Ok(p) if p > 0 => p,
-                _ => {
-                    Self::error(
-                        window,
-                        &crate::fl!("webdav-connect-dialog-error-invalid-port"),
+        let input = WebDavConnectInput {
+            host: Self::get_edit_text(window, ID_HOST_EDIT),
+            port: Self::get_edit_text(window, ID_PORT_EDIT),
+            path: Self::get_edit_text(window, ID_PATH_EDIT),
+            user: Self::get_edit_text(window, ID_USER_EDIT),
+            password: Self::get_edit_text(window, ID_PASS_EDIT),
+            secure: Self::is_checked(window, ID_SECURE),
+            anon: Self::is_checked(window, ID_ANON),
+            save_creds: Self::is_checked(window, ID_SAVE_CREDS),
+        };
+        match collect_result(input) {
+            Ok(result) => Some(result),
+            Err(field) => {
+                let (ctrl_id, message) = match field {
+                    WebDavConnectField::Host => (
+                        ID_HOST_EDIT,
+                        crate::fl!("webdav-connect-dialog-error-empty-host"),
+                    ),
+                    WebDavConnectField::Port => (
                         ID_PORT_EDIT,
-                    );
-                    return None;
-                }
+                        crate::fl!("webdav-connect-dialog-error-invalid-port"),
+                    ),
+                    WebDavConnectField::User => (
+                        ID_USER_EDIT,
+                        crate::fl!("webdav-connect-dialog-error-empty-user"),
+                    ),
+                    WebDavConnectField::Password => (
+                        ID_PASS_EDIT,
+                        crate::fl!("webdav-connect-dialog-error-empty-password"),
+                    ),
+                };
+                Self::error(window, &message, ctrl_id);
+                None
             }
-        };
-
-        let path = normalize_start_path(&Self::get_edit_text(window, ID_PATH_EDIT));
-        let anon = Self::is_checked(window, ID_ANON);
-
-        let (user, credential) = if anon {
-            // WebDAV の「認証なし」は Authorization ヘッダーを送らないこと。
-            (String::new(), None)
-        } else {
-            let user = Self::get_edit_text(window, ID_USER_EDIT);
-            if user.trim().is_empty() {
-                Self::error(
-                    window,
-                    &crate::fl!("webdav-connect-dialog-error-empty-user"),
-                    ID_USER_EDIT,
-                );
-                return None;
-            }
-            let password = Self::get_edit_text(window, ID_PASS_EDIT);
-            if password.is_empty() {
-                Self::error(
-                    window,
-                    &crate::fl!("webdav-connect-dialog-error-empty-password"),
-                    ID_PASS_EDIT,
-                );
-                return None;
-            }
-            (
-                user.clone(),
-                Some(Credential::UsernamePassword {
-                    username: user,
-                    domain: None,
-                    password,
-                }),
-            )
-        };
-
-        let save_credentials = Self::is_checked(window, ID_SAVE_CREDS);
-        Some(WebDavConnectResult {
-            host,
-            port,
-            path,
-            user,
-            secure,
-            credential,
-            save_credentials,
-        })
+        }
     }
+}
+
+/// ダイアログの各欄の生の入力。
+struct WebDavConnectInput {
+    host: String,
+    port: String,
+    path: String,
+    user: String,
+    password: String,
+    secure: bool,
+    anon: bool,
+    save_creds: bool,
+}
+
+/// 入力が足りない・不正な欄（判定の順に並べる）。
+#[derive(Debug, PartialEq, Eq)]
+enum WebDavConnectField {
+    Host,
+    Port,
+    User,
+    Password,
+}
+
+/// 入力を検証して接続結果を組む。空・不正の欄があればその欄を返す。
+///
+/// host / user は前後の空白（タブ・全角空白を含む）を落とした値を入れる（#2510。#2506 の SMB と揃える）。
+/// 残すと証明書 TOFU の記録・資格情報の保存・プロファイル・VirtualPath へ空白ごと流れ、
+/// 同じ接続先が別エントリになる。password は空白も文字の一部なので落とさない。
+/// 認証なし（anon）は user / password 欄を見ない。
+fn collect_result(input: WebDavConnectInput) -> Result<WebDavConnectResult, WebDavConnectField> {
+    let host = input.host.trim();
+    if host.is_empty() {
+        return Err(WebDavConnectField::Host);
+    }
+
+    // ポート: 空ならスキームの既定（HTTPS 443 / HTTP 80）、非空は u16 として妥当であること。
+    let port_raw = input.port.trim();
+    let port = if port_raw.is_empty() {
+        default_port(input.secure)
+    } else {
+        match port_raw.parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => return Err(WebDavConnectField::Port),
+        }
+    };
+
+    let path = normalize_start_path(&input.path);
+
+    let (user, credential) = if input.anon {
+        // WebDAV の「認証なし」は Authorization ヘッダーを送らないこと。
+        (String::new(), None)
+    } else {
+        let user = input.user.trim();
+        if user.is_empty() {
+            return Err(WebDavConnectField::User);
+        }
+        if input.password.is_empty() {
+            return Err(WebDavConnectField::Password);
+        }
+        (
+            user.to_string(),
+            Some(Credential::UsernamePassword {
+                username: user.to_string(),
+                domain: None,
+                password: input.password,
+            }),
+        )
+    };
+
+    Ok(WebDavConnectResult {
+        host: host.to_string(),
+        port,
+        path,
+        user,
+        secure: input.secure,
+        credential,
+        save_credentials: input.save_creds,
+    })
 }
 
 impl DialogHandler for DialogState {
@@ -713,5 +751,128 @@ mod tests {
     fn test_default_port_follows_scheme() {
         assert_eq!(default_port(true), 443);
         assert_eq!(default_port(false), 80);
+    }
+
+    fn input() -> WebDavConnectInput {
+        WebDavConnectInput {
+            host: "example.com".into(),
+            port: "8443".into(),
+            path: "".into(),
+            user: "alice".into(),
+            password: "pw".into(),
+            secure: true,
+            anon: false,
+            save_creds: true,
+        }
+    }
+
+    /// collect_result(): host / user の前後の空白（タブ・全角空白を含む）を落とす（#2510）
+    #[test]
+    fn collect_result_trims_host_and_user() {
+        let got = collect_result(WebDavConnectInput {
+            host: " \texample.com\u{3000}".into(),
+            user: "  alice ".into(),
+            path: " dav/ ".into(),
+            ..input()
+        })
+        .unwrap();
+        assert_eq!(got.host, "example.com");
+        assert_eq!(got.user, "alice");
+        assert_eq!(got.path, "/dav");
+        assert_eq!(got.port, 8443);
+        assert_eq!(
+            got.credential,
+            Some(Credential::UsernamePassword {
+                username: "alice".into(),
+                domain: None,
+                password: "pw".into(),
+            })
+        );
+        assert!(got.save_credentials);
+    }
+
+    /// collect_result(): password の空白は文字の一部なので落とさない
+    #[test]
+    fn collect_result_keeps_password_whitespace() {
+        let got = collect_result(WebDavConnectInput {
+            password: " p w ".into(),
+            ..input()
+        })
+        .unwrap();
+        let Some(Credential::UsernamePassword { password, .. }) = got.credential else {
+            panic!("credential missing");
+        };
+        assert_eq!(password, " p w ");
+    }
+
+    /// collect_result(): 空白だけの host / 不正なポート / 空白だけの user / 空の password は、その欄を返す（上の欄から順に判定）
+    #[test]
+    fn collect_result_rejects_blank_fields_in_order() {
+        let err = |i: WebDavConnectInput| collect_result(i).err();
+        assert_eq!(
+            err(WebDavConnectInput {
+                host: " \u{3000}".into(),
+                port: "abc".into(),
+                user: "".into(),
+                password: "".into(),
+                ..input()
+            }),
+            Some(WebDavConnectField::Host)
+        );
+        for port in ["0", "abc", "70000"] {
+            assert_eq!(
+                err(WebDavConnectInput {
+                    port: port.into(),
+                    user: "".into(),
+                    password: "".into(),
+                    ..input()
+                }),
+                Some(WebDavConnectField::Port),
+                "port {port:?}"
+            );
+        }
+        assert_eq!(
+            err(WebDavConnectInput {
+                user: " \t".into(),
+                password: "".into(),
+                ..input()
+            }),
+            Some(WebDavConnectField::User)
+        );
+        assert_eq!(
+            err(WebDavConnectInput {
+                password: "".into(),
+                ..input()
+            }),
+            Some(WebDavConnectField::Password)
+        );
+    }
+
+    /// collect_result(): 認証なしは user / password 欄を見ず、credential は None
+    #[test]
+    fn collect_result_anonymous_ignores_user_fields() {
+        let got = collect_result(WebDavConnectInput {
+            anon: true,
+            user: "".into(),
+            password: "".into(),
+            ..input()
+        })
+        .unwrap();
+        assert_eq!(got.user, "");
+        assert_eq!(got.credential, None);
+    }
+
+    /// collect_result(): port 欄が空白だけならスキームの既定（HTTPS 443 / HTTP 80）
+    #[test]
+    fn collect_result_default_port() {
+        for (secure, expected) in [(true, 443), (false, 80)] {
+            let got = collect_result(WebDavConnectInput {
+                port: " \u{3000}".into(),
+                secure,
+                ..input()
+            })
+            .unwrap();
+            assert_eq!(got.port, expected);
+        }
     }
 }

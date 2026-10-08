@@ -426,93 +426,134 @@ impl DialogState {
     }
 
     fn validate_and_collect(&self, window: HWND) -> Option<SftpConnectResult> {
-        let host = Self::get_edit_text(window, ID_HOST_EDIT);
-        if host.trim().is_empty() {
-            Self::error(
-                window,
-                &crate::fl!("sftp-connect-dialog-error-empty-host"),
-                ID_HOST_EDIT,
-            );
-            return None;
-        }
-
-        // ポート: 空なら既定 22、非空は u16 として妥当であること。
-        let port_raw = Self::get_edit_text(window, ID_PORT_EDIT);
-        let port = if port_raw.trim().is_empty() {
-            22
-        } else {
-            match port_raw.trim().parse::<u16>() {
-                Ok(p) if p > 0 => p,
-                _ => {
-                    Self::error(
-                        window,
-                        &crate::fl!("sftp-connect-dialog-error-invalid-port"),
+        let input = SftpConnectInput {
+            host: Self::get_edit_text(window, ID_HOST_EDIT),
+            port: Self::get_edit_text(window, ID_PORT_EDIT),
+            user: Self::get_edit_text(window, ID_USER_EDIT),
+            auth: Self::current_auth_method(window),
+            password: Self::get_edit_text(window, ID_PASS_EDIT),
+            key_path: Self::get_edit_text(window, ID_KEY_EDIT),
+            passphrase: Self::get_edit_text(window, ID_PHRASE_EDIT),
+            save_creds: Self::is_checked(window, ID_SAVE_CREDS),
+        };
+        match collect_result(input) {
+            Ok(result) => Some(result),
+            Err(field) => {
+                let (ctrl_id, message) = match field {
+                    SftpConnectField::Host => (
+                        ID_HOST_EDIT,
+                        crate::fl!("sftp-connect-dialog-error-empty-host"),
+                    ),
+                    SftpConnectField::Port => (
                         ID_PORT_EDIT,
-                    );
-                    return None;
-                }
-            }
-        };
-
-        let user = Self::get_edit_text(window, ID_USER_EDIT);
-        if user.trim().is_empty() {
-            Self::error(
-                window,
-                &crate::fl!("sftp-connect-dialog-error-empty-user"),
-                ID_USER_EDIT,
-            );
-            return None;
-        }
-
-        let credential = match Self::current_auth_method(window) {
-            AuthMethod::PrivateKey => {
-                let key_path = Self::get_edit_text(window, ID_KEY_EDIT);
-                if key_path.trim().is_empty() {
-                    Self::error(
-                        window,
-                        &crate::fl!("sftp-connect-dialog-error-empty-key"),
+                        crate::fl!("sftp-connect-dialog-error-invalid-port"),
+                    ),
+                    SftpConnectField::User => (
+                        ID_USER_EDIT,
+                        crate::fl!("sftp-connect-dialog-error-empty-user"),
+                    ),
+                    SftpConnectField::Key => (
                         ID_KEY_EDIT,
-                    );
-                    return None;
-                }
-                let phrase = Self::get_edit_text(window, ID_PHRASE_EDIT);
-                Credential::PrivateKey {
-                    username: user.clone(),
-                    key_path: PathBuf::from(key_path),
-                    passphrase: (!phrase.is_empty()).then_some(phrase),
-                }
-            }
-            // エージェント認証は鍵も署名もエージェントが持つため追加入力は無い（#949）。
-            AuthMethod::SshAgent => Credential::SshAgent {
-                username: user.clone(),
-            },
-            AuthMethod::Password => {
-                let password = Self::get_edit_text(window, ID_PASS_EDIT);
-                if password.is_empty() {
-                    Self::error(
-                        window,
-                        &crate::fl!("sftp-connect-dialog-error-empty-password"),
+                        crate::fl!("sftp-connect-dialog-error-empty-key"),
+                    ),
+                    SftpConnectField::Password => (
                         ID_PASS_EDIT,
-                    );
-                    return None;
-                }
-                Credential::UsernamePassword {
-                    username: user.clone(),
-                    domain: None,
-                    password,
-                }
+                        crate::fl!("sftp-connect-dialog-error-empty-password"),
+                    ),
+                };
+                Self::error(window, &message, ctrl_id);
+                None
             }
-        };
-
-        let save_credentials = Self::is_checked(window, ID_SAVE_CREDS);
-        Some(SftpConnectResult {
-            host,
-            port,
-            user,
-            credential,
-            save_credentials,
-        })
+        }
     }
+}
+
+/// ダイアログの各欄の生の入力。
+struct SftpConnectInput {
+    host: String,
+    port: String,
+    user: String,
+    auth: AuthMethod,
+    password: String,
+    key_path: String,
+    passphrase: String,
+    save_creds: bool,
+}
+
+/// 入力が足りない・不正な欄（判定の順に並べる）。
+#[derive(Debug, PartialEq, Eq)]
+enum SftpConnectField {
+    Host,
+    Port,
+    User,
+    Key,
+    Password,
+}
+
+/// 入力を検証して接続結果を組む。空・不正の欄があればその欄を返す。
+///
+/// host / user は前後の空白（タブ・全角空白を含む）を落とした値を入れる（#2510。#2506 の SMB と揃える）。
+/// 残すと ホスト鍵 TOFU の記録・資格情報の保存・プロファイル・VirtualPath へ空白ごと流れ、
+/// 同じ接続先が別エントリになる。鍵ファイルのパスも前後の空白を落とす（絶対パスの先頭は
+/// ドライブ名か `\\` で空白は入らず、末尾の空白は Win32 の正規化で落ちるため同じファイルを指す）。
+/// password / passphrase は空白も文字の一部なので落とさない。
+fn collect_result(input: SftpConnectInput) -> Result<SftpConnectResult, SftpConnectField> {
+    let host = input.host.trim();
+    if host.is_empty() {
+        return Err(SftpConnectField::Host);
+    }
+
+    // ポート: 空なら既定 22、非空は u16 として妥当であること。
+    let port_raw = input.port.trim();
+    let port = if port_raw.is_empty() {
+        22
+    } else {
+        match port_raw.parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => return Err(SftpConnectField::Port),
+        }
+    };
+
+    let user = input.user.trim();
+    if user.is_empty() {
+        return Err(SftpConnectField::User);
+    }
+
+    let credential = match input.auth {
+        AuthMethod::PrivateKey => {
+            let key_path = input.key_path.trim();
+            if key_path.is_empty() {
+                return Err(SftpConnectField::Key);
+            }
+            Credential::PrivateKey {
+                username: user.to_string(),
+                key_path: PathBuf::from(key_path),
+                passphrase: (!input.passphrase.is_empty()).then_some(input.passphrase),
+            }
+        }
+        // エージェント認証は鍵も署名もエージェントが持つため追加入力は無い（#949）。
+        AuthMethod::SshAgent => Credential::SshAgent {
+            username: user.to_string(),
+        },
+        AuthMethod::Password => {
+            if input.password.is_empty() {
+                return Err(SftpConnectField::Password);
+            }
+            Credential::UsernamePassword {
+                username: user.to_string(),
+                domain: None,
+                password: input.password,
+            }
+        }
+    };
+
+    Ok(SftpConnectResult {
+        host: host.to_string(),
+        port,
+        user: user.to_string(),
+        credential,
+        save_credentials: input.save_creds,
+    })
 }
 
 /// 秘密鍵ファイルを選ぶファイルオープンダイアログ。選択したパスを返す（キャンセルは `None`）。
@@ -763,5 +804,171 @@ impl SftpConnectDialog {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input() -> SftpConnectInput {
+        SftpConnectInput {
+            host: "example.com".into(),
+            port: "2222".into(),
+            user: "alice".into(),
+            auth: AuthMethod::Password,
+            password: "pw".into(),
+            key_path: "C:\\keys\\id".into(),
+            passphrase: "".into(),
+            save_creds: true,
+        }
+    }
+
+    /// collect_result(): host / user の前後の空白（タブ・全角空白を含む）を落とす（#2510）
+    #[test]
+    fn collect_result_trims_host_and_user() {
+        let got = collect_result(SftpConnectInput {
+            host: " \texample.com\u{3000}".into(),
+            user: "  alice ".into(),
+            ..input()
+        })
+        .unwrap();
+        assert_eq!(got.host, "example.com");
+        assert_eq!(got.user, "alice");
+        assert_eq!(
+            got.credential,
+            Credential::UsernamePassword {
+                username: "alice".into(),
+                domain: None,
+                password: "pw".into(),
+            }
+        );
+        assert_eq!(got.port, 2222);
+        assert!(got.save_credentials);
+    }
+
+    /// collect_result(): password / passphrase の空白は文字の一部なので落とさない
+    #[test]
+    fn collect_result_keeps_password_whitespace() {
+        let got = collect_result(SftpConnectInput {
+            password: " p w ".into(),
+            ..input()
+        })
+        .unwrap();
+        let Credential::UsernamePassword { password, .. } = got.credential else {
+            panic!("unexpected credential");
+        };
+        assert_eq!(password, " p w ");
+
+        let got = collect_result(SftpConnectInput {
+            auth: AuthMethod::PrivateKey,
+            passphrase: " ph rase ".into(),
+            ..input()
+        })
+        .unwrap();
+        let Credential::PrivateKey { passphrase, .. } = got.credential else {
+            panic!("unexpected credential");
+        };
+        assert_eq!(passphrase.as_deref(), Some(" ph rase "));
+    }
+
+    /// collect_result(): 空白だけの host / 不正なポート / 空白だけの user / 空白だけの鍵パス / 空の password は、その欄を返す
+    #[test]
+    fn collect_result_rejects_blank_fields_in_order() {
+        let err = |i: SftpConnectInput| collect_result(i).err();
+        assert_eq!(
+            err(SftpConnectInput {
+                host: " \u{3000}".into(),
+                port: "abc".into(),
+                user: "".into(),
+                password: "".into(),
+                ..input()
+            }),
+            Some(SftpConnectField::Host)
+        );
+        for port in ["0", "abc", "70000"] {
+            assert_eq!(
+                err(SftpConnectInput {
+                    port: port.into(),
+                    user: "".into(),
+                    password: "".into(),
+                    ..input()
+                }),
+                Some(SftpConnectField::Port),
+                "port {port:?}"
+            );
+        }
+        assert_eq!(
+            err(SftpConnectInput {
+                user: " \t".into(),
+                password: "".into(),
+                ..input()
+            }),
+            Some(SftpConnectField::User)
+        );
+        assert_eq!(
+            err(SftpConnectInput {
+                password: "".into(),
+                ..input()
+            }),
+            Some(SftpConnectField::Password)
+        );
+        assert_eq!(
+            err(SftpConnectInput {
+                auth: AuthMethod::PrivateKey,
+                key_path: " \u{3000}".into(),
+                ..input()
+            }),
+            Some(SftpConnectField::Key)
+        );
+    }
+
+    /// collect_result(): 鍵パスの前後の空白を落とし、passphrase が空なら None
+    #[test]
+    fn collect_result_trims_key_path() {
+        let got = collect_result(SftpConnectInput {
+            auth: AuthMethod::PrivateKey,
+            key_path: "  C:\\keys\\id_ed25519 ".into(),
+            ..input()
+        })
+        .unwrap();
+        assert_eq!(
+            got.credential,
+            Credential::PrivateKey {
+                username: "alice".into(),
+                key_path: PathBuf::from("C:\\keys\\id_ed25519"),
+                passphrase: None,
+            }
+        );
+    }
+
+    /// collect_result(): SSH エージェントは password / 鍵パスが空でも通り、username は trim 後
+    #[test]
+    fn collect_result_agent_needs_no_secret() {
+        let got = collect_result(SftpConnectInput {
+            auth: AuthMethod::SshAgent,
+            user: " alice ".into(),
+            password: "".into(),
+            key_path: "".into(),
+            ..input()
+        })
+        .unwrap();
+        assert_eq!(
+            got.credential,
+            Credential::SshAgent {
+                username: "alice".into()
+            }
+        );
+    }
+
+    /// collect_result(): port 欄が空白だけなら既定の 22
+    #[test]
+    fn collect_result_default_port() {
+        let got = collect_result(SftpConnectInput {
+            port: " \u{3000}".into(),
+            ..input()
+        })
+        .unwrap();
+        assert_eq!(got.port, 22);
     }
 }
