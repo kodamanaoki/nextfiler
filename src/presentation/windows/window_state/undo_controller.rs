@@ -1630,7 +1630,8 @@ fn history_tag_changes(
             .iter()
             .filter_map(|(src, dest)| {
                 let at = actual.get(src.as_path())?;
-                // 大小文字だけの違いは同じ着地（`rebuild_copy_landings` と同じ見方）。
+                // 大小文字だけの違いは同じ着地（`rebuild_copy_landings` と同じ見方）。移動は
+                // 記録の作り直しが綴りの違いも別名として扱う（#2507）ので、ここだけ先に落とす。
                 (!crate::infrastructure::path_identity::same_path(at, dest)).then(|| {
                     tag_follow::MoveLanding {
                         planned: dest.clone(),
@@ -1774,7 +1775,8 @@ enum HistoryOutcome {
 ///
 /// 成功は記録の全体が動いた（`Whole`）。ただし移動は成功でも［スキップ］した項目が残れば分ける
 /// （#2502。出所が残った成功と、実績が記録の項目より細かい成功は `Whole`）。コピーのやり直しも
-/// 同じく成功でも分ける（#2514。実績が記録の項目より細かい成功は `Whole`）。
+/// 同じく成功でも分ける（#2514。実績が記録の項目より細かい成功も、降りたフォルダーを配下の実績で
+/// 済みと見て分ける）。
 ///
 /// 失敗のとき、たとえば `BatchRename` は実績
 /// （`TransferUndoInfo::items`）から**項目ごとの済み／未済**が分かる。前向きの一括リネームが
@@ -1823,10 +1825,10 @@ fn split_history_outcome(
     // コピーのやり直しも**成功でも分ける**（#2514）——上書きの確認で［スキップ］した項目は成功で
     // 返り、実績に載らない。全体を Undo 側へ移すと、スキップした項目の宛先（利用者の同名
     // ファイル）が取り消しの対象に残り、次の `Z` がそれをごみ箱へ送る。実績が記録の項目より
-    // 細かい成功は移動と同じ理由で分けない（済みの判定が全件「未済」になる）。
-    if let (false, true, OperationRecord::Copy { items, .. }, Some(info)) =
+    // 細かい成功（無人モードが衝突したフォルダーへ降りた）も分ける——同じジョブでスキップした
+    // 最上位のファイルが混ざりうる。降りたフォルダーは配下の実績で済みと見る（`split_copy`）。
+    if let (false, true, OperationRecord::Copy { .. }, Some(info)) =
         (undo, success, &entry.record, info)
-        && reported_per_item(items, false, info)
     {
         return split_copy(entry, false, info);
     }
@@ -1905,8 +1907,7 @@ fn split_history_outcome(
     }
 }
 
-/// 移動の戻し・やり直しとコピーのやり直しの実績が、**記録の項目と同じ粒度**で出ているか
-/// （#2502 / #2514）。実績の左
+/// 移動の戻し・やり直しの実績が、**記録の項目と同じ粒度**で出ているか（#2502）。実績の左
 /// （送ったパス。戻しは `dest`、やり直しは `src`）がすべて記録の項目なら真。
 ///
 /// 無人モードのやり直しは、宛先の同名フォルダーへ降りて子を運ぶ（`expand_colliding_folders`）。
@@ -2332,11 +2333,13 @@ fn split_copy(entry: &HistoryEntry, undo: bool, info: &TransferUndoInfo) -> Hist
             .collect()
     } else {
         // 別名に着地した項目も済み。済んだ側は Undo へ積む前に `rebuild_redo_record` が宛先を
-        // 着地へ作り直す（#2514）。
-        let actual = actual_index(info);
+        // 着地へ作り直す（#2514）。無人モードが衝突したフォルダーへ降りると、実績の左はその
+        // 配下（子）になるので、**出所自身か配下が実績に載っていれば済み**と見る——出所自身の
+        // 一致だけだと、運び終えたフォルダーが未済になって Redo 側に居残る（`Path::starts_with`
+        // は自身との一致を含む。子のパスは出所の綴りから組まれる）。
         items
             .iter()
-            .map(|(src, _)| actual.contains_key(src.as_path()))
+            .map(|(src, _)| info.items.iter().any(|(from, _)| from.starts_with(src)))
             .collect()
     };
     if let Some(outcome) = whole_or_unchanged(&is_done) {
@@ -10205,20 +10208,54 @@ mod tests {
         assert_eq!(copy_items(&s.redo_stack[0]), vec![(src_of(1), dest_of(1))]);
     }
 
-    /// #2514: 実績が記録の項目より細かい成功（無人モードのやり直しが衝突したフォルダーへ降りて
-    /// 子を運んだ）は分けない。済みの判定が全件「未済」になり、運び終えた記録が Redo に居残る。
+    /// #2514（セルフレビュー medium）: 無人モードのやり直しが衝突したフォルダー（0 番）へ降りて
+    /// 子を運び、同じジョブで最上位のファイル（1 番）をスキップした。実績が記録の項目より細かい
+    /// 成功でも分ける——降りたフォルダーは配下の実績で済み、スキップしたファイルは Redo に残る。
+    /// 全体を Undo へ移すと、1 番の宛先（利用者の同名ファイル）を次の `Z` がごみ箱へ送る。
     #[test]
-    fn copy_redo_success_reported_below_the_items_is_not_split() {
-        let entry = copy3(Vec::new(), None);
-        let mut info = copy_redo_progress(&[0]);
-        info.items.push((
-            PathBuf::from("C:\\src\\d\\x.txt"),
-            PathBuf::from("C:\\dst\\d\\x.txt"),
-        ));
-        assert!(matches!(
-            split_history_outcome(&entry, false, true, Some(&info)),
-            HistoryOutcome::Whole
-        ));
+    fn copy_redo_success_descended_into_a_folder_still_keeps_the_skipped_file() {
+        let child = src_of(0).join("x.txt");
+        let mut info = copy_redo_progress(&[2]);
+        info.items.push((child, dest_of(0).join("x.txt")));
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(copy3(Vec::new(), None)),
+            true,
+            Some(info),
+        );
+        assert_eq!(
+            copy_items(&s.undo_stack[0]),
+            vec![(src_of(0), dest_of(0)), (src_of(2), dest_of(2))],
+            "降りたフォルダーは記録の宛先のまま（子の実績で作り直さない）"
+        );
+        assert_eq!(copy_items(&s.redo_stack[0]), vec![(src_of(1), dest_of(1))]);
+    }
+
+    /// #2514: ［スキップ］で分けた成功でも、写したタグは済んだ側だけを着地へ直して当て、区切りを
+    /// 保って Undo へ積む。スキップした項目の写しは Redo 側に残る（利用者のファイルへ当てない）。
+    #[test]
+    fn copy_redo_skip_retargets_tags_only_on_the_done_side() {
+        let copied = |p: &Path| TagKeyChange::Copied {
+            to: path_key(p),
+            tags: Vec::new(),
+        };
+        let entry = HistoryEntry {
+            tag_changes: (0..3).map(|i| copied(&dest_of(i))).collect(),
+            tag_spans: Some(vec![1, 1, 1]),
+            ..copy3(Vec::new(), None)
+        };
+        let landed = PathBuf::from("C:\\dst\\a1 (2).txt");
+        let mut info = copy_redo_progress(&[0, 2]);
+        info.items[0].1 = landed.clone();
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
+        let done = &s.undo_stack[0];
+        assert_eq!(done.tag_changes, vec![copied(&landed), copied(&dest_of(2))]);
+        assert_eq!(done.tag_spans, Some(vec![1, 1]));
+        let rest = &s.redo_stack[0];
+        assert_eq!(rest.tag_changes, vec![copied(&dest_of(1))]);
+        assert_eq!(rest.tag_spans, Some(vec![1]));
     }
 
     /// #2514: やり直しが別名（`a2 (2).txt`）に着地したら、次の Undo の対象は着地のパスになり、

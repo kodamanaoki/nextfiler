@@ -187,7 +187,8 @@ pub fn retarget_landings(
     rebase_landing_side(changes, &tops, side)
 }
 
-/// 移動した項目 1 件の、計画上の着地と実際の着地（#2499）。どちらも FS 境界パス。
+/// 移動した項目 1 件の、計画上の着地と実際の着地（#2499）。どちらも FS 境界パス。コピーの
+/// やり直しの着地（[`retarget_copy_landings`]。#2514）にも使う。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoveLanding {
     /// 計画上の着地（記録の着く側のパス）。
@@ -234,7 +235,8 @@ pub fn retarget_copy_landings(
     rebase_landing_side(changes, &landing_tops(changes, landings, side), side)
 }
 
-/// 変更のどのキーが着地側か（[`retarget_move_landings`] / [`retarget_copy_landings`]）。
+/// 変更のどのキーが着地側か（[`retarget_landings`] / [`retarget_move_landings`] /
+/// [`retarget_copy_landings`]）。
 #[derive(Clone, Copy)]
 enum LandingSide {
     /// 移動の着地側は `to`（やり直し）。
