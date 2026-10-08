@@ -302,85 +302,121 @@ impl DialogState {
     }
 
     fn validate_and_collect(&self, window: HWND) -> Option<FtpConnectResult> {
-        let host = Self::get_edit_text(window, ID_HOST_EDIT);
-        if host.trim().is_empty() {
-            Self::error(
-                window,
-                &crate::fl!("ftp-connect-dialog-error-empty-host"),
-                ID_HOST_EDIT,
-            );
-            return None;
-        }
-
-        // ポート: 空なら既定 21、非空は u16 として妥当であること。
-        let port_raw = Self::get_edit_text(window, ID_PORT_EDIT);
-        let port = if port_raw.trim().is_empty() {
-            21
-        } else {
-            match port_raw.trim().parse::<u16>() {
-                Ok(p) if p > 0 => p,
-                _ => {
-                    Self::error(
-                        window,
-                        &crate::fl!("ftp-connect-dialog-error-invalid-port"),
+        let input = FtpConnectInput {
+            host: Self::get_edit_text(window, ID_HOST_EDIT),
+            port: Self::get_edit_text(window, ID_PORT_EDIT),
+            user: Self::get_edit_text(window, ID_USER_EDIT),
+            password: Self::get_edit_text(window, ID_PASS_EDIT),
+            anon: Self::is_checked(window, ID_ANON),
+            secure: Self::is_checked(window, ID_SECURE),
+            save_creds: Self::is_checked(window, ID_SAVE_CREDS),
+        };
+        match collect_result(input) {
+            Ok(result) => Some(result),
+            Err(field) => {
+                let (ctrl_id, message) = match field {
+                    FtpConnectField::Host => (
+                        ID_HOST_EDIT,
+                        crate::fl!("ftp-connect-dialog-error-empty-host"),
+                    ),
+                    FtpConnectField::Port => (
                         ID_PORT_EDIT,
-                    );
-                    return None;
-                }
+                        crate::fl!("ftp-connect-dialog-error-invalid-port"),
+                    ),
+                    FtpConnectField::User => (
+                        ID_USER_EDIT,
+                        crate::fl!("ftp-connect-dialog-error-empty-user"),
+                    ),
+                    FtpConnectField::Password => (
+                        ID_PASS_EDIT,
+                        crate::fl!("ftp-connect-dialog-error-empty-password"),
+                    ),
+                };
+                Self::error(window, &message, ctrl_id);
+                None
             }
-        };
-
-        let secure = Self::is_checked(window, ID_SECURE);
-        let anon = Self::is_checked(window, ID_ANON);
-
-        let (user, credential) = if anon {
-            (
-                ANON_USER.to_string(),
-                Credential::UsernamePassword {
-                    username: ANON_USER.to_string(),
-                    domain: None,
-                    password: ANON_PASS.to_string(),
-                },
-            )
-        } else {
-            let user = Self::get_edit_text(window, ID_USER_EDIT);
-            if user.trim().is_empty() {
-                Self::error(
-                    window,
-                    &crate::fl!("ftp-connect-dialog-error-empty-user"),
-                    ID_USER_EDIT,
-                );
-                return None;
-            }
-            let password = Self::get_edit_text(window, ID_PASS_EDIT);
-            if password.is_empty() {
-                Self::error(
-                    window,
-                    &crate::fl!("ftp-connect-dialog-error-empty-password"),
-                    ID_PASS_EDIT,
-                );
-                return None;
-            }
-            (
-                user.clone(),
-                Credential::UsernamePassword {
-                    username: user,
-                    domain: None,
-                    password,
-                },
-            )
-        };
-
-        let save_credentials = Self::is_checked(window, ID_SAVE_CREDS);
-        Some(FtpConnectResult {
-            host,
-            port,
-            user,
-            secure,
-            credential,
-            save_credentials,
-        })
+        }
     }
+}
+
+/// ダイアログの各欄の生の入力。
+struct FtpConnectInput {
+    host: String,
+    port: String,
+    user: String,
+    password: String,
+    anon: bool,
+    secure: bool,
+    save_creds: bool,
+}
+
+/// 入力が足りない・不正な欄（判定の順に並べる）。
+#[derive(Debug, PartialEq, Eq)]
+enum FtpConnectField {
+    Host,
+    Port,
+    User,
+    Password,
+}
+
+/// 入力を検証して接続結果を組む。空・不正の欄があればその欄を返す。
+///
+/// host / user は前後の空白（タブ・全角空白を含む）を落とした値を入れる（#2510。#2506 の SMB と揃える）。
+/// 残すと証明書 TOFU の記録・資格情報の保存・プロファイル・VirtualPath へ空白ごと流れ、
+/// 同じ接続先が別エントリになる。password は空白も文字の一部なので落とさない。
+/// 匿名接続は `ANON_USER` / `ANON_PASS` の固定値を使い、user / password 欄は見ない。
+fn collect_result(input: FtpConnectInput) -> Result<FtpConnectResult, FtpConnectField> {
+    let host = input.host.trim();
+    if host.is_empty() {
+        return Err(FtpConnectField::Host);
+    }
+
+    // ポート: 空なら既定 21、非空は u16 として妥当であること。
+    let port_raw = input.port.trim();
+    let port = if port_raw.is_empty() {
+        21
+    } else {
+        match port_raw.parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => return Err(FtpConnectField::Port),
+        }
+    };
+
+    let (user, credential) = if input.anon {
+        (
+            ANON_USER.to_string(),
+            Credential::UsernamePassword {
+                username: ANON_USER.to_string(),
+                domain: None,
+                password: ANON_PASS.to_string(),
+            },
+        )
+    } else {
+        let user = input.user.trim();
+        if user.is_empty() {
+            return Err(FtpConnectField::User);
+        }
+        if input.password.is_empty() {
+            return Err(FtpConnectField::Password);
+        }
+        (
+            user.to_string(),
+            Credential::UsernamePassword {
+                username: user.to_string(),
+                domain: None,
+                password: input.password,
+            },
+        )
+    };
+
+    Ok(FtpConnectResult {
+        host: host.to_string(),
+        port,
+        user,
+        secure: input.secure,
+        credential,
+        save_credentials: input.save_creds,
+    })
 }
 
 impl DialogHandler for DialogState {
@@ -596,5 +632,128 @@ impl FtpConnectDialog {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input() -> FtpConnectInput {
+        FtpConnectInput {
+            host: "example.com".into(),
+            port: "2121".into(),
+            user: "alice".into(),
+            password: "pw".into(),
+            anon: false,
+            secure: true,
+            save_creds: true,
+        }
+    }
+
+    fn username_password(result: &FtpConnectResult) -> (&str, &str) {
+        let Credential::UsernamePassword {
+            username, password, ..
+        } = &result.credential
+        else {
+            panic!("unexpected credential");
+        };
+        (username, password)
+    }
+
+    /// collect_result(): host / user の前後の空白（タブ・全角空白を含む）を落とす（#2510）
+    #[test]
+    fn collect_result_trims_host_and_user() {
+        let got = collect_result(FtpConnectInput {
+            host: " \texample.com\u{3000}".into(),
+            user: "  alice ".into(),
+            ..input()
+        })
+        .unwrap();
+        assert_eq!(got.host, "example.com");
+        assert_eq!(got.user, "alice");
+        assert_eq!(username_password(&got).0, "alice");
+        assert_eq!(got.port, 2121);
+        assert!(got.secure);
+        assert!(got.save_credentials);
+    }
+
+    /// collect_result(): password の空白は文字の一部なので落とさない
+    #[test]
+    fn collect_result_keeps_password_whitespace() {
+        let got = collect_result(FtpConnectInput {
+            password: " p w ".into(),
+            ..input()
+        })
+        .unwrap();
+        assert_eq!(username_password(&got).1, " p w ");
+    }
+
+    /// collect_result(): 空白だけの host / 不正なポート / 空白だけの user / 空の password は、その欄を返す（上の欄から順に判定）
+    #[test]
+    fn collect_result_rejects_blank_fields_in_order() {
+        let err = |i: FtpConnectInput| collect_result(i).err();
+        assert_eq!(
+            err(FtpConnectInput {
+                host: " \u{3000}".into(),
+                port: "abc".into(),
+                user: "".into(),
+                password: "".into(),
+                ..input()
+            }),
+            Some(FtpConnectField::Host)
+        );
+        for port in ["0", "abc", "70000"] {
+            assert_eq!(
+                err(FtpConnectInput {
+                    port: port.into(),
+                    user: "".into(),
+                    password: "".into(),
+                    ..input()
+                }),
+                Some(FtpConnectField::Port),
+                "port {port:?}"
+            );
+        }
+        assert_eq!(
+            err(FtpConnectInput {
+                user: " \t".into(),
+                password: "".into(),
+                ..input()
+            }),
+            Some(FtpConnectField::User)
+        );
+        assert_eq!(
+            err(FtpConnectInput {
+                password: "".into(),
+                ..input()
+            }),
+            Some(FtpConnectField::Password)
+        );
+    }
+
+    /// collect_result(): 匿名接続は user / password 欄を見ず固定値を使う
+    #[test]
+    fn collect_result_anonymous_ignores_user_fields() {
+        let got = collect_result(FtpConnectInput {
+            anon: true,
+            user: "".into(),
+            password: "".into(),
+            ..input()
+        })
+        .unwrap();
+        assert_eq!(got.user, ANON_USER);
+        assert_eq!(username_password(&got), (ANON_USER, ANON_PASS));
+    }
+
+    /// collect_result(): port 欄が空白だけなら既定の 21
+    #[test]
+    fn collect_result_default_port() {
+        let got = collect_result(FtpConnectInput {
+            port: " \u{3000}".into(),
+            ..input()
+        })
+        .unwrap();
+        assert_eq!(got.port, 21);
     }
 }
