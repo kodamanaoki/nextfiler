@@ -490,7 +490,7 @@ impl SmbConnectionService {
         }
 
         log::info!(
-            "SMB auto-connect attempt (default credentials):\\\\{}\\{}",
+            "SMB auto-connect attempt (default credentials): \\\\{}\\{}",
             server,
             share
         );

@@ -18,7 +18,7 @@ fn connected_shares() -> &'static Mutex<HashSet<String>> {
 ///
 /// `None` の引数は NULL のまま `WNetAddConnection2W` へ渡す。NULL は匿名ではない（Win32 の契約）:
 /// - `username` が NULL → 既定のユーザー名（このプロセスのユーザーコンテキスト）
-/// - `password` が NULL → そのユーザーの現在の既定パスワード（資格情報マネージャーの保存分を含む）
+/// - `password` が NULL → そのユーザーの現在の既定パスワード
 /// - `password` が空文字列 → パスワードを使わない
 ///
 /// 出典: <https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetaddconnection2w>
