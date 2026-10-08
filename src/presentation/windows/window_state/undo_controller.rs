@@ -1775,8 +1775,8 @@ enum HistoryOutcome {
 ///
 /// 成功は記録の全体が動いた（`Whole`）。ただし移動は成功でも［スキップ］した項目が残れば分ける
 /// （#2502。出所が残った成功と、実績が記録の項目より細かい成功は `Whole`）。コピーのやり直しも
-/// 同じく成功でも分ける（#2514。実績が記録の項目より細かい成功も、降りたフォルダーを配下の実績で
-/// 済みと見て分ける）。
+/// 同じく成功でも分ける（#2514。実績が記録の項目より細かい成功も分け、降りたフォルダーは
+/// Redo 側に残す）。
 ///
 /// 失敗のとき、たとえば `BatchRename` は実績
 /// （`TransferUndoInfo::items`）から**項目ごとの済み／未済**が分かる。前向きの一括リネームが
@@ -1826,7 +1826,8 @@ fn split_history_outcome(
     // 返り、実績に載らない。全体を Undo 側へ移すと、スキップした項目の宛先（利用者の同名
     // ファイル）が取り消しの対象に残り、次の `Z` がそれをごみ箱へ送る。実績が記録の項目より
     // 細かい成功（無人モードが衝突したフォルダーへ降りた）も分ける——同じジョブでスキップした
-    // 最上位のファイルが混ざりうる。降りたフォルダーは配下の実績で済みと見る（`split_copy`）。
+    // 最上位のファイルが混ざりうる。降りたフォルダーは済みにせず Redo 側に残す（`split_copy`）。
+    // 全体を移すと、記録の宛先＝利用者の既存フォルダーを次の `Z` が中身ごとごみ箱へ送る。
     if let (false, true, OperationRecord::Copy { .. }, Some(info)) =
         (undo, success, &entry.record, info)
     {
@@ -2333,13 +2334,15 @@ fn split_copy(entry: &HistoryEntry, undo: bool, info: &TransferUndoInfo) -> Hist
             .collect()
     } else {
         // 別名に着地した項目も済み。済んだ側は Undo へ積む前に `rebuild_redo_record` が宛先を
-        // 着地へ作り直す（#2514）。無人モードが衝突したフォルダーへ降りると、実績の左はその
-        // 配下（子）になるので、**出所自身か配下が実績に載っていれば済み**と見る——出所自身の
-        // 一致だけだと、運び終えたフォルダーが未済になって Redo 側に居残る（`Path::starts_with`
-        // は自身との一致を含む。子のパスは出所の綴りから組まれる）。
+        // 着地へ作り直す（#2514）。済みは**出所自身が実績に載った項目だけ**。無人モードが
+        // 衝突したフォルダーへ降りると、実績の左はその配下（子）になるが、それを済みにしては
+        // いけない——記録の宛先は利用者の既存フォルダーで、次の `Z` が利用者の中身ごとごみ箱へ
+        // 送る（PR#2520 レビュー P1）。降りたフォルダーは Redo 側に残す（運んだ子は取り消しの
+        // 対象に載らない。記録を子へ展開するのは別 Issue）。
+        let actual = actual_index(info);
         items
             .iter()
-            .map(|(src, _)| info.items.iter().any(|(from, _)| from.starts_with(src)))
+            .map(|(src, _)| actual.contains_key(src.as_path()))
             .collect()
     };
     if let Some(outcome) = whole_or_unchanged(&is_done) {
@@ -10208,28 +10211,34 @@ mod tests {
         assert_eq!(copy_items(&s.redo_stack[0]), vec![(src_of(1), dest_of(1))]);
     }
 
-    /// #2514（セルフレビュー medium）: 無人モードのやり直しが衝突したフォルダー（0 番）へ降りて
-    /// 子を運び、同じジョブで最上位のファイル（1 番）をスキップした。実績が記録の項目より細かい
-    /// 成功でも分ける——降りたフォルダーは配下の実績で済み、スキップしたファイルは Redo に残る。
-    /// 全体を Undo へ移すと、1 番の宛先（利用者の同名ファイル）を次の `Z` がごみ箱へ送る。
+    /// #2514: 無人モードのやり直しが衝突したフォルダー（0 番）へ降りて子を運び、同じジョブで
+    /// 最上位のファイル（1 番）をスキップした。実績が記録の項目より細かい成功でも分ける——
+    /// 全体を Undo へ移すと、1 番の宛先（利用者の同名ファイル）を次の `Z` がごみ箱へ送る
+    /// （セルフレビュー medium）。降りたフォルダーも済みにしない——記録の宛先は利用者の既存
+    /// フォルダーで、Undo に載せると次の `Z` が利用者の中身ごとごみ箱へ送る（PR#2520 レビュー
+    /// P1）。成功でも失敗でも同じ。
     #[test]
-    fn copy_redo_success_descended_into_a_folder_still_keeps_the_skipped_file() {
-        let child = src_of(0).join("x.txt");
+    fn copy_redo_descended_folder_and_skipped_file_stay_on_redo() {
         let mut info = copy_redo_progress(&[2]);
-        info.items.push((child, dest_of(0).join("x.txt")));
-        let mut s = UndoState::default();
-        complete_history(
-            &mut s,
-            JobHistoryContext::Redo(copy3(Vec::new(), None)),
-            true,
-            Some(info),
-        );
-        assert_eq!(
-            copy_items(&s.undo_stack[0]),
-            vec![(src_of(0), dest_of(0)), (src_of(2), dest_of(2))],
-            "降りたフォルダーは記録の宛先のまま（子の実績で作り直さない）"
-        );
-        assert_eq!(copy_items(&s.redo_stack[0]), vec![(src_of(1), dest_of(1))]);
+        info.items
+            .push((src_of(0).join("x.txt"), dest_of(0).join("x.txt")));
+        for success in [true, false] {
+            let mut s = UndoState::default();
+            complete_history(
+                &mut s,
+                JobHistoryContext::Redo(copy3(Vec::new(), None)),
+                success,
+                Some(info.clone()),
+            );
+            let (_, undo_paths) = target_paths(&s.undo_stack[0].record, HistoryDirection::Undo)
+                .expect("Copy は対象を持つ");
+            assert_eq!(undo_paths, vec![dest_of(2)], "success={success}");
+            assert_eq!(
+                copy_items(&s.redo_stack[0]),
+                vec![(src_of(0), dest_of(0)), (src_of(1), dest_of(1))],
+                "success={success}"
+            );
+        }
     }
 
     /// #2514: ［スキップ］で分けた成功でも、写したタグは済んだ側だけを着地へ直して当て、区切りを
