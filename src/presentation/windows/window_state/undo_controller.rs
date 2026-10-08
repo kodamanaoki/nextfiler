@@ -1537,7 +1537,8 @@ fn rekey_all<V>(map: &mut HashMap<PathBuf, V>, renames: &[(PathBuf, PathBuf)]) {
 /// Undo（`undo = true`）/ Redo の完了で**実際に当てるべき**タグの付け替え（#2353）。
 ///
 /// 記録済みの `tag_changes` は計画どおりの着地で組まれている。リネームの戻し・やり直しが衝突回避で
-/// 別名に着地したら、その項目の着地側キーを実名へ直す（[`tag_follow::retarget_landings`]）。当てる
+/// 別名に着地したら、その項目の着地側キーを実名へ直す（[`tag_follow::retarget_landings`]。
+/// 移動は [`tag_follow::retarget_move_landings`]、#2499）。当てる
 /// 変更（`follow_tags`）と積み直す変更（`apply_completion`）の両方がここを通る——片方だけ直すと、
 /// 次の Undo / Redo が直していない側のキーを動かす。
 fn history_tag_changes(
@@ -1554,6 +1555,22 @@ fn history_tag_changes(
         return retarget_duplicate_landings(&entry.tag_changes, items, info);
     }
     let actual = actual_index(info);
+    // 移動の戻し・やり直しも OS の衝突確認で［両方残す］を選ぶと別名に着地する（#2499）。親が
+    // 変わるので改名用の付け替えは使えない。戻しは `dest` を送って `src` へ、やり直しは `src` を
+    // 送って `dest` へ着く（`submit_reverse` / `submit_forward`）。
+    if let OperationRecord::Move { items, .. } = &entry.record {
+        let landings: Vec<tag_follow::MoveLanding> = items
+            .iter()
+            .filter_map(|(src, dest)| {
+                let (sent, planned) = if undo { (dest, src) } else { (src, dest) };
+                Some(tag_follow::MoveLanding {
+                    planned: planned.clone(),
+                    actual: (*actual.get(sent.as_path())?).clone(),
+                })
+            })
+            .collect();
+        return tag_follow::retarget_move_landings(&entry.tag_changes, &landings, !undo);
+    }
     let landing = |from: &Path, depart_name: &str, planned: &str| {
         let actual = actual
             .get(from)?
@@ -9613,6 +9630,183 @@ mod tests {
             let expected = is_move.then(|| vec![1]);
             assert_eq!(s.undo_stack[0].tag_spans, expected, "is_move={is_move}");
         }
+    }
+
+    // ─── #2499 移動の Undo / Redo が別名に着地したときのタグ ─────────────────
+
+    fn path_key(p: &Path) -> String {
+        crate::domain::virtual_path::VirtualPath::Physical(p.to_path_buf()).to_canonical_url()
+    }
+
+    /// 項目 `i` の付け替え（`src -> dest`）。
+    fn moved_item(i: usize) -> TagKeyChange {
+        TagKeyChange::Moved {
+            from: path_key(&src_of(i)),
+            to: path_key(&dest_of(i)),
+            tags: Vec::new(),
+        }
+    }
+
+    fn moved_keys(from: &str, to: &str) -> TagKeyChange {
+        TagKeyChange::Moved {
+            from: path_key(Path::new(from)),
+            to: path_key(Path::new(to)),
+            tags: Vec::new(),
+        }
+    }
+
+    /// #2499: 戻しが `a1 (2).txt` に着地したら、当てる付け替えも積み直す付け替えも着地へ向ける。
+    /// 記録どおり `a1.txt` へ当てると、戻し先に利用者が作った同名の `a1.txt` にタグが付き、戻った
+    /// 実体からは外れる。着地が計画どおりの項目（1・2 番）はそのまま。
+    #[test]
+    fn move_undo_retargets_tags_to_the_actual_landing() {
+        let entry = move3(
+            vec![moved_item(0), moved_item(1), moved_item(2)],
+            Some(vec![1, 1, 1]),
+        );
+        let info = move_progress(true, &[0, 1, 2], &[(0, "C:\\src\\a1 (2).txt")]);
+        let expected = vec![
+            moved_keys("C:\\src\\a1 (2).txt", "C:\\dst\\a1.txt"),
+            moved_item(1),
+            moved_item(2),
+        ];
+        assert_eq!(history_tag_changes(&entry, true, Some(&info)), expected);
+
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Undo(entry), true, Some(info));
+        assert_eq!(
+            s.redo_stack.last().expect("Redo へ積まれる").tag_changes,
+            expected,
+            "積み直す付け替えも着地へ向く（次の Redo が着地から運ぶ）"
+        );
+    }
+
+    /// #2499: やり直しが `C:\dst\a2 (2).txt` に着地したら、`to` 側を着地へ直して Undo へ積む。
+    #[test]
+    fn move_redo_retargets_tags_to_the_actual_landing() {
+        let entry = move3(
+            vec![moved_item(0), moved_item(1), moved_item(2)],
+            Some(vec![1, 1, 1]),
+        );
+        let info = move_progress(false, &[0, 1, 2], &[(1, "C:\\dst\\a2 (2).txt")]);
+        let expected = vec![
+            moved_item(0),
+            moved_keys("C:\\src\\a2.txt", "C:\\dst\\a2 (2).txt"),
+            moved_item(2),
+        ];
+        assert_eq!(history_tag_changes(&entry, false, Some(&info)), expected);
+
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
+        assert_eq!(
+            s.undo_stack.last().expect("Undo へ積まれる").tag_changes,
+            expected
+        );
+    }
+
+    /// #2499: 項目 `a1.txt` の戻しが、同じ記録のもう 1 件の計画上の着地 `a2.txt` の名前に
+    /// 着地し、`a2.txt` の戻しは `a2 (2).txt` に着地した。付け替えは連鎖しない——`a1` のタグは
+    /// `a2.txt` へ、`a2` のタグは `a2 (2).txt` へ（入れ替わったり両方が `a2 (2).txt` へ寄ったり
+    /// しない）。
+    #[test]
+    fn move_undo_landing_on_another_items_name_does_not_swap_tags() {
+        let entry = move3(
+            vec![moved_item(0), moved_item(1), moved_item(2)],
+            Some(vec![1, 1, 1]),
+        );
+        let info = move_progress(
+            true,
+            &[0, 1, 2],
+            &[(0, "C:\\src\\a2.txt"), (1, "C:\\src\\a2 (2).txt")],
+        );
+        assert_eq!(
+            history_tag_changes(&entry, true, Some(&info)),
+            vec![
+                moved_keys("C:\\src\\a2.txt", "C:\\dst\\a1.txt"),
+                moved_keys("C:\\src\\a2 (2).txt", "C:\\dst\\a2.txt"),
+                moved_item(2),
+            ]
+        );
+    }
+
+    /// #2499（PR#2505 レビュー P2）: 小文字で開いた `c:\work\a.txt` の移動を Undo して、シェルが
+    /// 実体の綴り `C:\Work\a (2).txt` へ戻す → Redo（衝突なし）→ 戻し先に `a (2).txt` を作って
+    /// もう一度 Undo（`C:\Work\a (3).txt`）。記録は作り直しで実体の綴りになり、タグのキーは
+    /// 利用者の綴りのまま——2 回目の Undo でも付け替えが着地へ届く。
+    #[test]
+    fn move_undo_redo_undo_with_a_differently_spelled_parent_keeps_following_the_landing() {
+        let src = PathBuf::from("c:\\work\\a.txt");
+        let dest = PathBuf::from("C:\\dst\\a.txt");
+        let entry = HistoryEntry {
+            record: OperationRecord::Move {
+                src_fs: local_fs(),
+                dest_fs: local_fs(),
+                dest_dir: PathBuf::from("C:\\dst"),
+                items: vec![(src.clone(), dest.clone())],
+                src_parent: PathBuf::from("c:\\work"),
+                placements: ItemPlacements::default(),
+                undo_placements: ItemPlacements::default(),
+                acl_snapshots: Vec::new(),
+            },
+            tag_changes: vec![moved_keys("c:\\work\\a.txt", "C:\\dst\\a.txt")],
+            tag_spans: Some(vec![1]),
+        };
+        let info = |from: &Path, to: &str| {
+            let mut info = renamed_info(0, false);
+            info.items = vec![(from.to_path_buf(), PathBuf::from(to))];
+            info
+        };
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Undo(entry),
+            true,
+            Some(info(&dest, "C:\\Work\\a (2).txt")),
+        );
+        let redo = s.redo_stack.pop().expect("Redo へ積まれる");
+        assert_eq!(
+            move_items(&redo),
+            vec![(PathBuf::from("C:\\Work\\a (2).txt"), dest.clone())],
+            "前提: 記録は実体の綴りへ作り直される"
+        );
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(redo),
+            true,
+            Some(info(Path::new("C:\\Work\\a (2).txt"), "C:\\dst\\a.txt")),
+        );
+        let undo = s.undo_stack.pop().expect("Undo へ積まれる");
+        complete_history(
+            &mut s,
+            JobHistoryContext::Undo(undo),
+            true,
+            Some(info(&dest, "C:\\Work\\a (3).txt")),
+        );
+        assert_eq!(
+            s.redo_stack.last().expect("Redo へ積まれる").tag_changes,
+            vec![moved_keys("c:\\work\\a (3).txt", "C:\\dst\\a.txt")]
+        );
+    }
+
+    /// #2499: 部分失敗でも、運べた側（`done`）の付け替えを着地へ向けて当てる。運べなかった
+    /// 項目の付け替えは元のスタックに記録どおり残る。
+    #[test]
+    fn partial_move_undo_retargets_only_the_done_tags() {
+        let entry = move3(
+            vec![moved_item(0), moved_item(1), moved_item(2)],
+            Some(vec![1, 1, 1]),
+        );
+        let info = move_progress(true, &[0, 2], &[(0, "C:\\src\\a1 (2).txt")]);
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Undo(entry), false, Some(info));
+        assert_eq!(
+            s.redo_stack[0].tag_changes,
+            vec![
+                moved_keys("C:\\src\\a1 (2).txt", "C:\\dst\\a1.txt"),
+                moved_item(2),
+            ]
+        );
+        assert_eq!(s.undo_stack[0].tag_changes, vec![moved_item(1)]);
     }
 
     // ─── #2366 リネームの Undo / Redo が FS へ運ぶ意図 ──────────────────────
