@@ -1864,7 +1864,7 @@ fn partition_by<T: Clone>(items: &[T], is_done: &[bool]) -> (Vec<T>, Vec<T>) {
 type TagPart = (Vec<TagKeyChange>, Option<Vec<usize>>);
 
 /// タグの変更を、記録の項目ごとの区切り `tag_spans` で済んだ分（`done`）と残り（`rest`）へ
-/// 振り分ける（一括リネーム #2358 / 移動 #2496）。`is_done` は記録の項目と同順・同数。
+/// 振り分ける（一括リネーム #2358 / 移動 #2496 / コピー #2495）。`is_done` は記録の項目と同順・同数。
 ///
 /// 区切りが整合しない（無い・項目数や合計が合わない）と、どの変更が済んだ項目のものか決め
 /// られないので、`done` はタグ無し・`rest` へ全部を残す。全部を `rest` に残すと、`rest` を
@@ -2212,9 +2212,9 @@ fn split_shortcut_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> History
 /// 同じ）。
 ///
 /// 前向きの配置 `placements`（出所キー）は項目と一緒に動かす——やり直しが同じ配置で運び直す。
-/// タグの写し（`Copied`）は区切り `tag_spans` で振り分ける（[`partition_tag_changes`]）。宛先の
-/// 境界パスからはタグのキーを組めない（接続型 FS の境界形は正規 URL と別物）ので、キーでなく
-/// 前向きに記録した項目ごとの件数で分ける。
+/// タグの写し（`Copied`）は区切り `tag_spans` で振り分ける（[`partition_tag_changes`]）。キーの
+/// 照合では、配下だけタグ付きの項目（頂点の写しが無い）や検索結果の同名を区別できないので、
+/// 前向きに記録した項目ごとの件数で分ける（[`HistoryEntry::tag_spans`] と同じ理由）。
 fn split_copy_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
     let OperationRecord::Copy {
         src_fs,
