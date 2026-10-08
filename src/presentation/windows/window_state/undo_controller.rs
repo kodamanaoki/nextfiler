@@ -1694,7 +1694,7 @@ enum HistoryOutcome {
     /// 記録の全体が動いた（成功、または失敗でも全項目が済んでいた）。
     Whole,
     /// 記録の一部だけが動いた（一括リネームの Undo / Redo・リンクの Undo・複製の Undo / Redo・
-    /// 一括作成とショートカットとコピーの Undo・移動の Undo / Redo）。`done` は
+    /// 一括作成とショートカットの Undo・移動とコピーの Undo / Redo）。`done` は
     /// 向こう側のスタックへ、`rest` は元のスタックへ。
     Partial {
         done: Box<HistoryEntry>,
@@ -1719,10 +1719,11 @@ enum HistoryOutcome {
 /// 0 件は `Unchanged`、全件は `Whole`（キャンセルが最後の項目の後に立った等。成功と同じ扱い）。
 ///
 /// リンク作成の Undo も、照合できずに残した項目があれば同じく分ける（[`split_link_undo`]。#2369）。
-/// 複製の Redo も、作り直せた項目と作れなかった項目を分ける（[`split_duplicate`]。#2487）。
+/// 複製とコピーの Redo も、作り直せた項目と作れなかった項目を分ける（[`split_duplicate`]。#2487 /
+/// [`split_copy`]。#2513）。済みの判定は実績の左（やり直しへ渡した出所）。
 /// 生成物をごみ箱へ送る Undo（複製・一括作成・ショートカット・コピー）は、送れた項目と残った
 /// 項目を分ける（[`split_duplicate`] / [`split_create_dirs_undo`] / [`split_shortcut_undo`]。
-/// #2492 / [`split_copy_undo`]。#2495）。済みの判定は削除ジョブの `deleted_paths`。
+/// #2492 / [`split_copy`]。#2495）。済みの判定は削除ジョブの `deleted_paths`。
 /// 移動の Undo / Redo も、運べた項目と残りを分ける（[`split_move`]。#2496）。移動は**成功でも**分ける
 /// ——シェルの確認で［スキップ］した項目は成功で返り、実績に載らない（#2502）。
 ///
@@ -1764,7 +1765,7 @@ fn split_history_outcome(
             }
             OperationRecord::CreateDirs { .. } => return split_create_dirs_undo(entry, info),
             OperationRecord::Shortcut { .. } => return split_shortcut_undo(entry, info),
-            OperationRecord::Copy { .. } => return split_copy_undo(entry, info),
+            OperationRecord::Copy { .. } => return split_copy(entry, true, info),
             _ => {}
         }
     }
@@ -1785,6 +1786,13 @@ fn split_history_outcome(
         return split_duplicate(entry, |i| {
             info.items.iter().any(|(src, _)| *src == i.item.source)
         });
+    }
+    // コピーのやり直し（#2513）も、作り直せた宛先を Undo 側へ、残りを Redo 側へ分ける。全体を
+    // Redo 側へ戻すと、作り直した宛先がどの記録にも載らず取り消せない。
+    if let (false, Some(info)) = (undo, info)
+        && let OperationRecord::Copy { .. } = &entry.record
+    {
+        return split_copy(entry, false, info);
     }
     let (OperationRecord::BatchRename { fs, undo: batch }, Some(info)) = (&entry.record, info)
     else {
@@ -2207,15 +2215,22 @@ fn split_shortcut_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> History
     }
 }
 
-/// コピーの Undo が失敗で終わったときの記録の分け方（#2495）。生成した宛先のうち、ごみ箱へ
-/// 送れたものを Redo 側へ、残ったものを Undo 側へ分ける（理由は [`split_duplicate`] の Undo と
-/// 同じ）。
+/// コピーの Undo / Redo が失敗で終わったときの記録の分け方（Undo #2495 / Redo #2513）。
+///
+/// **Undo**: 生成した宛先のうち、ごみ箱へ送れたものを Redo 側へ、残ったものを Undo 側へ分ける
+/// （理由は [`split_duplicate`] の Undo と同じ）。済みの判定は削除ジョブの `deleted_paths`。
+///
+/// **Redo**: コピーのやり直しは 1 件の失敗で残りを捨てず、作り直せた分を実績 `(出所, 着地)` に
+/// 載せる。記録の全体を Redo 側へ戻すと、**作り直した宛先はどの記録にも載らず取り消せない**うえ、
+/// 次のやり直しがその宛先と衝突する（複製の Redo #2487 と同じ型）。作り直せた分を Undo 側へ、
+/// 残りを Redo 側へ分ける。済みの判定は実績の左——やり直しへ渡した出所 `src` で、渡したパスの
+/// まま返る（[`split_move`] の Redo と同じ）。
 ///
 /// 前向きの配置 `placements`（出所キー）は項目と一緒に動かす——やり直しが同じ配置で運び直す。
 /// タグの写し（`Copied`）は区切り `tag_spans` で振り分ける（[`partition_tag_changes`]）。キーの
 /// 照合では、配下だけタグ付きの項目（頂点の写しが無い）や検索結果の同名を区別できないので、
 /// 前向きに記録した項目ごとの件数で分ける（[`HistoryEntry::tag_spans`] と同じ理由）。
-fn split_copy_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
+fn split_copy(entry: &HistoryEntry, undo: bool, info: &TransferUndoInfo) -> HistoryOutcome {
     let OperationRecord::Copy {
         src_fs,
         dest_fs,
@@ -2226,11 +2241,19 @@ fn split_copy_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
     else {
         return HistoryOutcome::Unchanged;
     };
-    let trashed = trashed_set(info);
-    let is_done: Vec<bool> = items
-        .iter()
-        .map(|(_, dest)| trashed.contains(dest.as_path()))
-        .collect();
+    let is_done: Vec<bool> = if undo {
+        let trashed = trashed_set(info);
+        items
+            .iter()
+            .map(|(_, dest)| trashed.contains(dest.as_path()))
+            .collect()
+    } else {
+        let actual = actual_index(info);
+        items
+            .iter()
+            .map(|(src, _)| actual.contains_key(src.as_path()))
+            .collect()
+    };
     if let Some(outcome) = whole_or_unchanged(&is_done) {
         return outcome;
     }
@@ -3019,9 +3042,9 @@ impl UndoState {
                 }
             }
             // 項目ごとの済み／未済が実績から分かる記録（一括リネーム・リンクの Undo・複製・
-            // 一括作成とショートカットとコピーの Undo・移動）の部分失敗は、前向きが部分成功を実績の 1 バッチ
+            // 一括作成とショートカットの Undo・移動とコピー）の部分失敗は、前向きが部分成功を実績の 1 バッチ
             // として積む（`build_batch_rename_record`）のと対称に、実際に動いた分だけが向こうの
-            // スタックへ移り、残りが元のスタックに残る（#2358 / #2492 / #2495）。移動は成功でも、
+            // スタックへ移り、残りが元のスタックに残る（#2358 / #2492 / #2495 / #2513）。移動は成功でも、
             // ［スキップ］した項目が残れば同じく分かれる（#2502）。判定は `follow_tags` と同じ
             // `split_history_outcome`。
             JobHistoryContext::Undo(done) => {
@@ -9939,6 +9962,110 @@ mod tests {
         ));
         assert!(matches!(
             split_history_outcome(&entry, true, false, Some(&copy_undo_progress(&[0, 1, 2]))),
+            HistoryOutcome::Whole
+        ));
+    }
+
+    // ─── #2513 コピーの Redo の部分失敗 ──────────────────────────────────────
+
+    /// コピーのやり直しの実績。`redone` は作り直せた項目の 0 始まり番号。実績の左はやり直しへ
+    /// 渡した出所のまま返る。
+    fn copy_redo_progress(redone: &[usize]) -> TransferUndoInfo {
+        let mut info = renamed_info(0, false);
+        info.items = redone.iter().map(|&i| (src_of(i), dest_of(i))).collect();
+        info
+    }
+
+    /// #2513: コピーの Redo が部分失敗したら、作り直せた宛先（0・2 番）だけが Undo へ、作れ
+    /// なかった項目（1 番）は Redo に残る。全体を Redo へ戻すと、作り直した宛先はどの記録にも
+    /// 載らず取り消せないうえ、次の `Y` がその宛先と衝突する。
+    #[test]
+    fn copy_redo_partial_failure_splits_done_to_undo_and_rest_to_redo() {
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(copy3(Vec::new(), None)),
+            false,
+            Some(copy_redo_progress(&[0, 2])),
+        );
+        assert_eq!(s.undo_stack.len(), 1);
+        assert_eq!(s.redo_stack.len(), 1);
+        assert_eq!(
+            copy_items(&s.undo_stack[0]),
+            vec![(src_of(0), dest_of(0)), (src_of(2), dest_of(2))]
+        );
+        assert_eq!(copy_items(&s.redo_stack[0]), vec![(src_of(1), dest_of(1))]);
+    }
+
+    /// #2513: 分けた後の次の `Z` は作り直した宛先だけを確かめ、`Y` は残りの出所だけを運び直す。
+    #[test]
+    fn after_a_partial_copy_redo_the_next_steps_target_only_their_side() {
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(copy3(Vec::new(), None)),
+            false,
+            Some(copy_redo_progress(&[0, 2])),
+        );
+        let (_, undo_paths) = target_paths(&s.undo_stack[0].record, HistoryDirection::Undo)
+            .expect("Copy は対象を持つ");
+        assert_eq!(undo_paths, vec![dest_of(0), dest_of(2)]);
+        let (_, redo_paths) = target_paths(&s.redo_stack[0].record, HistoryDirection::Redo)
+            .expect("Copy は対象を持つ");
+        assert_eq!(redo_paths, vec![src_of(1)]);
+    }
+
+    /// #2513: Redo の分割でも、前向きの配置とタグの写しは項目と一緒に動く。
+    #[test]
+    fn partial_copy_redo_carries_placements_and_tags_with_items() {
+        let entry = copy3(
+            vec![tag_copied(1), tag_copied(2), tag_copied(3), tag_copied(4)],
+            Some(vec![1, 1, 2]),
+        );
+        let HistoryOutcome::Partial { done, rest } =
+            split_history_outcome(&entry, false, false, Some(&copy_redo_progress(&[1])))
+        else {
+            panic!("Partial が返るべき");
+        };
+        let placed = |e: &HistoryEntry| match &e.record {
+            OperationRecord::Copy { placements, .. } => {
+                let mut keys: Vec<PathBuf> = placements
+                    .rel_dirs
+                    .keys()
+                    .chain(placements.dest_names.keys())
+                    .cloned()
+                    .collect();
+                keys.sort();
+                keys
+            }
+            _ => panic!("Copy が返るべき"),
+        };
+        assert!(placed(&done).is_empty());
+        assert_eq!(placed(&rest), vec![src_of(0), src_of(2)]);
+        assert_eq!(done.tag_changes, vec![tag_copied(2)]);
+        assert_eq!(done.tag_spans, Some(vec![1]));
+        assert_eq!(
+            rest.tag_changes,
+            vec![tag_copied(1), tag_copied(3), tag_copied(4)]
+        );
+        assert_eq!(rest.tag_spans, Some(vec![1, 2]));
+    }
+
+    /// #2513: 1 件も作り直せなかったら記録はそのまま Redo 側へ、全件作り直せていたら全体を
+    /// Undo 側へ。成功は分けない（［スキップ］の扱いは #2514）。
+    #[test]
+    fn copy_redo_none_or_all_redone_is_not_split() {
+        let entry = copy3(Vec::new(), None);
+        assert!(matches!(
+            split_history_outcome(&entry, false, false, Some(&copy_redo_progress(&[]))),
+            HistoryOutcome::Unchanged
+        ));
+        assert!(matches!(
+            split_history_outcome(&entry, false, false, Some(&copy_redo_progress(&[0, 1, 2]))),
+            HistoryOutcome::Whole
+        ));
+        assert!(matches!(
+            split_history_outcome(&entry, false, true, Some(&copy_redo_progress(&[0]))),
             HistoryOutcome::Whole
         ));
     }
