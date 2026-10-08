@@ -1702,7 +1702,10 @@ enum HistoryOutcome {
 
 /// Undo（`undo = true`）/ Redo の完了を、記録の動かし方へ分類する（#2358）。
 ///
-/// 成功は記録の全体が動いた（`Whole`）。失敗のとき、たとえば `BatchRename` は実績
+/// 成功は記録の全体が動いた（`Whole`）。ただし移動は成功でも［スキップ］した項目が残れば分ける
+/// （#2502。出所が残った成功と、実績が記録の項目より細かい成功は `Whole`）。
+///
+/// 失敗のとき、たとえば `BatchRename` は実績
 /// （`TransferUndoInfo::items`）から**項目ごとの済み／未済**が分かる。前向きの一括リネームが
 /// 部分成功を実績の 1 バッチとして積む（`build_batch_rename_record`）のと対称に、実際に動いた
 /// 分だけを向こう側のスタックへ移し、残りを元のスタックへ残す。全体を元へ戻すと、戻せなかった
@@ -1718,7 +1721,8 @@ enum HistoryOutcome {
 /// 生成物をごみ箱へ送る Undo（複製・一括作成・ショートカット）は、送れた項目と残った項目を
 /// 分ける（[`split_duplicate`] / [`split_create_dirs_undo`] / [`split_shortcut_undo`]。#2492）。
 /// 済みの判定は削除ジョブの `deleted_paths`。
-/// 移動の Undo / Redo も、運べた項目と残りを分ける（[`split_move`]。#2496）。
+/// 移動の Undo / Redo も、運べた項目と残りを分ける（[`split_move`]。#2496）。移動は**成功でも**分ける
+/// ——シェルの確認で［スキップ］した項目は成功で返り、実績に載らない（#2502）。
 ///
 /// 一括リネームと移動のタグの変更は、項目ごとの区切り `tag_spans` で振り分ける
 /// （[`partition_tag_changes`]）。
@@ -1731,12 +1735,21 @@ fn split_history_outcome(
     success: bool,
     info: Option<&TransferUndoInfo>,
 ) -> HistoryOutcome {
+    // 移動の戻し転送・やり直しは向きを問わず、運べた項目と残りを分ける（失敗 #2496）。
+    // **成功でも分ける**（#2502）——シェルの確認で［スキップ］した項目は成功で返り、実績に
+    // 載らない。成功だけで全体を移すと、スキップして元の場所に残った項目で次の操作の投入前
+    // チェックが成り立たず、記録ごと破棄される。ただし出所が残った成功（変換して書き出した等）は
+    // 従来どおり全体を移す——`split_move` は分けずに `Unchanged` を返すので、成功した取り消しが
+    // 元のスタックに居残る。実績が記録の項目より細かい成功（無人モードのやり直しが衝突した
+    // フォルダーへ降りて子を運んだ等）も分けない——済みの判定が全件「未済」になり、運び終えた
+    // 記録が元のスタックに残って次の投入前チェックで破棄される。
+    if let (OperationRecord::Move { items, .. }, Some(info)) = (&entry.record, info)
+        && !(success && (info.move_source_retained || !reported_per_item(items, undo, info)))
+    {
+        return split_move(entry, undo, info);
+    }
     if success {
         return HistoryOutcome::Whole;
-    }
-    // 移動の戻し転送・やり直しは向きを問わず、運べた項目と残りを分ける（#2496）。
-    if let (OperationRecord::Move { .. }, Some(info)) = (&entry.record, info) {
-        return split_move(entry, undo, info);
     }
     if let (true, Some(info)) = (undo, info) {
         match &entry.record {
@@ -1802,6 +1815,21 @@ fn split_history_outcome(
     }
 }
 
+/// 移動の戻し・やり直しの実績が、**記録の項目と同じ粒度**で出ているか（#2502）。実績の左
+/// （送ったパス。戻しは `dest`、やり直しは `src`）がすべて記録の項目なら真。
+///
+/// 無人モードのやり直しは、宛先の同名フォルダーへ降りて子を運ぶ（`expand_colliding_folders`）。
+/// そのとき実績の左は子のパスで、記録の項目（フォルダー）とは突き合わない。
+fn reported_per_item(items: &[(PathBuf, PathBuf)], undo: bool, info: &TransferUndoInfo) -> bool {
+    let sent: std::collections::HashSet<&Path> = items
+        .iter()
+        .map(|(src, dest)| if undo { dest } else { src }.as_path())
+        .collect();
+    info.items
+        .iter()
+        .all(|(from, _)| sent.contains(from.as_path()))
+}
+
 /// 項目ごとの済み／未済から、分けるまでもない結果（0 件 = `Unchanged`、全件 = `Whole`）を返す。
 /// 分ける必要があれば `None`。
 fn whole_or_unchanged(is_done: &[bool]) -> Option<HistoryOutcome> {
@@ -1864,7 +1892,8 @@ fn partition_tag_changes(entry: &HistoryEntry, is_done: &[bool]) -> (TagPart, Ta
     ((done.0, Some(done.1)), (rest.0, Some(rest.1)))
 }
 
-/// 移動の Undo（戻し転送）/ Redo（やり直し）が失敗で終わったときの記録の分け方（#2496）。
+/// 移動の Undo（戻し転送）/ Redo（やり直し）が一部の項目だけで終わったときの記録の分け方
+/// （失敗 #2496・成功でも［スキップ］した項目が残るとき #2502）。
 ///
 /// 戻し転送・やり直しは 1 件の失敗で残りを捨てず、運べた項目を実績 `(出所, 着地)` に載せる。
 /// 記録の全体を元のスタックへ戻すと、次の `Z` / `Y` の投入前チェック（`targets_present`）が
@@ -2939,7 +2968,8 @@ impl UndoState {
             // 項目ごとの済み／未済が実績から分かる記録（一括リネーム・リンクの Undo・複製・
             // 一括作成とショートカットの Undo）の部分失敗は、前向きが部分成功を実績の 1 バッチ
             // として積む（`build_batch_rename_record`）のと対称に、実際に動いた分だけが向こうの
-            // スタックへ移り、残りが元のスタックに残る（#2358 / #2492）。判定は `follow_tags` と同じ
+            // スタックへ移り、残りが元のスタックに残る（#2358 / #2492）。移動は成功でも、［スキップ］した
+            // 項目が残れば同じく分かれる（#2502）。判定は `follow_tags` と同じ
             // `split_history_outcome`。
             JobHistoryContext::Undo(done) => {
                 let to_redo = |done: HistoryEntry| {
@@ -3115,7 +3145,7 @@ impl UndoController {
     /// - **Undo / Redo**: 積まれているレコードが持つ実績を、逆向き／同じ向きへ当て直す。
     ///   ここで導出をやり直さないのが要点（[`HistoryEntry`] のドキュメント参照）。失敗時は
     ///   実体が動いていないので、ストアにも触らない（[`split_history_outcome`] が `Partial` を
-    ///   返す部分失敗だけは、動いた項目の分を当てる）。
+    ///   返す部分失敗と、［スキップ］が残った移動の成功（#2502）だけは、動いた項目の分を当てる）。
     fn follow_tags(
         state: &mut WindowState,
         job_id: JobId,
@@ -3131,8 +3161,9 @@ impl UndoController {
         // 計画と違ったら、その分だけ実名へ直してから当てる（#2353）。
         //
         // 当てる範囲は `apply_completion` と同じ `split_history_outcome` で決める（片方だけだと
-        // スタックとタグがずれる。`history_tag_changes` と同じ理由）。部分失敗（`Partial`）は、
-        // 実際に動いた項目の分だけ当てる（#2358 / #2492）。
+        // スタックとタグがずれる。`history_tag_changes` と同じ理由）。部分だけ動いた（`Partial`。
+        // 部分失敗と、［スキップ］が残った移動の成功 #2502）は、実際に動いた項目の分だけ当てる
+        // （#2358 / #2492）。
         let applicable = |e: &HistoryEntry, reverse: bool| {
             let changes = match split_history_outcome(e, reverse, success, undo_info) {
                 HistoryOutcome::Whole => history_tag_changes(e, reverse, undo_info),
@@ -9337,6 +9368,88 @@ mod tests {
         let all = move_progress(true, &[0, 1, 2], &[]);
         assert!(matches!(
             split_history_outcome(&entry, true, false, Some(&all)),
+            HistoryOutcome::Whole
+        ));
+    }
+
+    /// #2502: 戻し転送でシェルの確認に［スキップ］と答えた項目は、転送が**成功**で返っても
+    /// 実績に載らない。成功だけで全体を Redo へ移すと、スキップして宛先に残った 1 番で次の `Y`
+    /// の投入前チェックが成り立たず記録ごと破棄される。戻せた分だけ Redo へ、残りは Undo に残す。
+    #[test]
+    fn move_undo_success_with_a_skipped_item_splits_done_to_redo_and_rest_to_undo() {
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Undo(move3(Vec::new(), None)),
+            true,
+            Some(move_progress(true, &[0, 2], &[])),
+        );
+        assert_eq!(
+            move_items(&s.redo_stack[0]),
+            vec![(src_of(0), dest_of(0)), (src_of(2), dest_of(2))]
+        );
+        assert_eq!(move_items(&s.undo_stack[0]), vec![(src_of(1), dest_of(1))]);
+        let (_, paths) = target_paths(&s.undo_stack[0].record, HistoryDirection::Undo)
+            .expect("Move は対象を持つ");
+        assert_eq!(paths, vec![dest_of(1)]);
+    }
+
+    /// #2502: やり直しも対称。成功でもスキップした項目は Redo に残り、運べた分だけが Undo へ。
+    #[test]
+    fn move_redo_success_with_a_skipped_item_splits_done_to_undo_and_rest_to_redo() {
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(move3(Vec::new(), None)),
+            true,
+            Some(move_progress(false, &[1], &[])),
+        );
+        assert_eq!(move_items(&s.undo_stack[0]), vec![(src_of(1), dest_of(1))]);
+        assert_eq!(
+            move_items(&s.redo_stack[0]),
+            vec![(src_of(0), dest_of(0)), (src_of(2), dest_of(2))]
+        );
+    }
+
+    /// #2502: 全件をスキップした戻し転送は、成功で返っても何も動いていない。記録は Undo に残す
+    /// （Redo へ移すと、宛先に残った実体で次の `Y` が成り立たず破棄される）。
+    #[test]
+    fn move_undo_success_with_every_item_skipped_stays_on_undo() {
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Undo(move3(Vec::new(), None)),
+            true,
+            Some(move_progress(true, &[], &[])),
+        );
+        assert!(s.redo_stack.is_empty());
+        assert_eq!(move_items(&s.undo_stack[0]).len(), 3);
+    }
+
+    /// #2502: 出所が残った**成功**（変換して書き出した等）は従来どおり全体を移す。成功でも
+    /// `split_move` へ渡すと、出所残存で分けずに `Unchanged` を返し、成功した取り消しが Undo に
+    /// 居残る。
+    #[test]
+    fn move_redo_success_reported_below_the_record_items_moves_whole() {
+        // 無人モードのやり直しが、宛先の同名フォルダーへ降りて子を運んだ形。実績の左は子の
+        // パスで、記録の項目と突き合わない。分けると全件「未済」で `Unchanged` になり、運び終えた
+        // 記録が Redo に居残って次の `Y` の投入前チェックで破棄される。
+        let entry = move3(Vec::new(), None);
+        let mut info = move_progress(false, &[], &[]);
+        info.items = vec![(src_of(0).join("child.txt"), dest_of(0).join("child.txt"))];
+        assert!(matches!(
+            split_history_outcome(&entry, false, true, Some(&info)),
+            HistoryOutcome::Whole
+        ));
+    }
+
+    #[test]
+    fn move_undo_success_with_source_retained_moves_whole() {
+        let entry = move3(Vec::new(), None);
+        let mut info = move_progress(true, &[0], &[]);
+        info.move_source_retained = true;
+        assert!(matches!(
+            split_history_outcome(&entry, true, true, Some(&info)),
             HistoryOutcome::Whole
         ));
     }

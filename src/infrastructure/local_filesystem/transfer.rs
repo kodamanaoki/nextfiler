@@ -895,7 +895,7 @@ fn transfer_items(
     //
     // **畳むのは 1 回だけ**。`match_key` は 1 件ごとに `GetLongPathNameW` を呼ぶので、
     // 900 件スキップした転送で 2 度組むとそのぶん往復が増える。
-    let folded = fold_verdicts(&verdicts.borrow());
+    let (folded, folded_keys) = fold_verdicts_keyed(&verdicts.borrow());
     let sink_unfinished = unfinished_from_verdicts(&folded, &top_levels, &dest);
     // 置き場所は**シェルが実際に作った宛先**から導く（#2257。[`ShellPlacements`]）。
     let captured = captured.borrow();
@@ -966,10 +966,18 @@ fn transfer_items(
             build_outcomes(intended, &captured, Uncaptured::Drop),
             Err(e),
         ),
-        None => (
-            build_outcomes(intended, &captured, Uncaptured::AssumeTransferred),
-            Ok(()),
-        ),
+        None => {
+            // 成功時の推定から**届かなかったと名乗った項目**を外す（#2502）。キーは畳んだときのもの。
+            let not_arrived = not_arrived_keys(&folded, &folded_keys);
+            (
+                build_outcomes(
+                    intended,
+                    &captured,
+                    Uncaptured::AssumeTransferred(&not_arrived),
+                ),
+                Ok(()),
+            )
+        }
     };
     (
         NativeCopyOutcome {
@@ -997,7 +1005,19 @@ fn transfer_items(
 pub(super) fn fold_verdicts(
     raw: &[(PathBuf, PostItemVerdict, u32)],
 ) -> Vec<(PathBuf, PostItemVerdict, u32)> {
+    fold_verdicts_keyed(raw).0
+}
+
+/// 畳んだ顛末 1 件 `(出所, 顛末, hr)`。
+type FoldedVerdict = (PathBuf, PostItemVerdict, u32);
+
+/// [`fold_verdicts`] の本体。畳んだ列と**同順・同数の照合キー**も返す——キー化は 1 件ごとに
+/// `GetLongPathNameW` を呼ぶので、後段（[`not_arrived_keys`]）が組み直さずに使い回す（#2502）。
+fn fold_verdicts_keyed(
+    raw: &[(PathBuf, PostItemVerdict, u32)],
+) -> (Vec<FoldedVerdict>, Vec<Vec<u16>>) {
     let mut order: Vec<(PathBuf, PostItemVerdict, u32)> = Vec::new();
+    let mut keys: Vec<Vec<u16>> = Vec::new();
     let mut index: std::collections::HashMap<Vec<u16>, usize> = std::collections::HashMap::new();
     for (src, verdict, hr) in raw {
         let key = match_key(src);
@@ -1005,12 +1025,13 @@ pub(super) fn fold_verdicts(
             // 後から来たイベントで**上書きする**（最後が本当の結末）。
             Some(&at) => order[at] = (src.clone(), *verdict, *hr),
             None => {
-                index.insert(key, order.len());
+                index.insert(key.clone(), order.len());
                 order.push((src.clone(), *verdict, *hr));
+                keys.push(key);
             }
         }
     }
-    order
+    (order, keys)
 }
 
 /// 届かなかった項目に、**投入時トップレベルとの関係**を付ける（#1904）。
@@ -1501,7 +1522,7 @@ fn hresult_detail(hr: u32) -> String {
 fn build_outcomes(
     intended: Vec<IntendedItem>,
     captured: &[(PathBuf, PathBuf)],
-    uncaptured: Uncaptured,
+    uncaptured: Uncaptured<'_>,
 ) -> Vec<TransferDest> {
     build_outcomes_keyed(intended, captured, uncaptured, match_key)
 }
@@ -1511,7 +1532,7 @@ fn build_outcomes(
 fn build_outcomes_keyed(
     intended: Vec<IntendedItem>,
     captured: &[(PathBuf, PathBuf)],
-    uncaptured: Uncaptured,
+    uncaptured: Uncaptured<'_>,
     key: impl Fn(&Path) -> Vec<u16>,
 ) -> Vec<TransferDest> {
     let index = index_by_key(captured.iter().map(|(s, d)| (s.as_path(), d)), &key);
@@ -1527,14 +1548,38 @@ fn build_outcomes_keyed(
                 })
             }
             None => match uncaptured {
-                Uncaptured::AssumeTransferred => Some(TransferDest {
-                    src: item.src,
-                    dest: item.intended_dest,
-                    overwrote: true,
-                }),
-                Uncaptured::Drop => None,
+                Uncaptured::AssumeTransferred(not_arrived)
+                    if !not_arrived.contains(&item.src_key) =>
+                {
+                    Some(TransferDest {
+                        src: item.src,
+                        dest: item.intended_dest,
+                        overwrote: true,
+                    })
+                }
+                Uncaptured::AssumeTransferred(_) | Uncaptured::Drop => None,
             },
         })
+        .collect()
+}
+
+/// 畳んだ顛末のうち、**最後のイベントが「運べた」でない**項目のキー（#2502）。
+///
+/// スキップ（エラー UI の［スキップ］・`FOFX_KEEPNEWERFILE`）は成功で返るので、成功時の推定
+/// （[`Uncaptured::AssumeTransferred`]）の対象になる。そこから外すための材料。保留のまま結末が
+/// 来なかった項目（`Pending`）も外す——在ること≠届くこと（[`unfinished_from_verdicts`] と同じ規約）。
+///
+/// `keys` は `folded` と同順・同数の照合キー（[`fold_verdicts_keyed`]）。ここでキー化し直さない
+/// ——900 件スキップした転送で `GetLongPathNameW` の往復が倍になる。
+fn not_arrived_keys(
+    folded: &[(PathBuf, PostItemVerdict, u32)],
+    keys: &[Vec<u16>],
+) -> std::collections::HashSet<Vec<u16>> {
+    folded
+        .iter()
+        .zip(keys)
+        .filter(|((_, verdict, _), _)| *verdict != PostItemVerdict::Transferred)
+        .map(|(_, key)| key.clone())
         .collect()
 }
 
@@ -1546,9 +1591,14 @@ fn build_outcomes_keyed(
 /// 実態に近い——`queue` できなかった項目がそのまま捕捉漏れとして現れるので、転送された扱いに
 /// すると存在しない宛先を Undo の対象に載せることになる。
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Uncaptured {
+enum Uncaptured<'a> {
     /// 転送されたものとして扱う（実宛先は想定宛先・上書き扱い）。成功時。
-    AssumeTransferred,
+    ///
+    /// **推定するのは何も名乗らなかった項目だけ**（#2502）。持っているキー（[`not_arrived_keys`]）
+    /// の項目はシェルが「届かなかった」と名乗っているので落とす。スキップは成功で返るため、
+    /// ここで推定に巻き込むと、移動の Undo / Redo で［スキップ］した項目が「運べた」として
+    /// 実績に載り、記録ごと向こう側のスタックへ移って次の操作で破棄された。
+    AssumeTransferred(&'a std::collections::HashSet<Vec<u16>>),
     /// 実績から落とす。失敗時。
     ///
     /// キャンセルはここへ来る**最悪の形**（#2038）——未転送の (n−k) 件は索引に無く、旧実装の
@@ -1914,6 +1964,7 @@ fn settle_partial(temp_path: &Path, dest: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     /// シェルでやり直す改名は、衝突で別名にも黙った置換にもならず、昇格の要否をシェルに任せる
     /// （#1450。`FOFX_REQUIREELEVATION` は保護されていない場所でも UAC を強いる。self-review M2）。
@@ -2787,7 +2838,11 @@ mod tests {
         // 事前存在なし＆実宛先が想定どおり → overwrote=false。
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", false)];
         let captured = vec![(PathBuf::from("C:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
-        let out = build_outcomes(items, &captured, Uncaptured::AssumeTransferred);
+        let out = build_outcomes(
+            items,
+            &captured,
+            Uncaptured::AssumeTransferred(&HashSet::new()),
+        );
         assert_eq!(out.len(), 1);
         assert!(!out[0].overwrote);
         assert_eq!(out[0].dest, PathBuf::from("C:\\d\\a.txt"));
@@ -2798,7 +2853,11 @@ mod tests {
         // 事前存在あり＆実宛先＝想定宛先 → overwrote=true（OS が置換した）。大文字小文字差は無視。
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", true)];
         let captured = vec![(PathBuf::from("c:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
-        let out = build_outcomes(items, &captured, Uncaptured::AssumeTransferred);
+        let out = build_outcomes(
+            items,
+            &captured,
+            Uncaptured::AssumeTransferred(&HashSet::new()),
+        );
         assert!(out[0].overwrote);
     }
 
@@ -2810,7 +2869,11 @@ mod tests {
             PathBuf::from("C:\\s\\a.txt"),
             PathBuf::from("C:\\d\\a (2).txt"),
         )];
-        let out = build_outcomes(items, &captured, Uncaptured::AssumeTransferred);
+        let out = build_outcomes(
+            items,
+            &captured,
+            Uncaptured::AssumeTransferred(&HashSet::new()),
+        );
         assert!(!out[0].overwrote);
         assert_eq!(out[0].dest, PathBuf::from("C:\\d\\a (2).txt"));
     }
@@ -2819,8 +2882,53 @@ mod tests {
     fn build_outcomes_missing_capture_is_unclean() {
         // 捕捉漏れ（成功したが Post コールバック未到達）は安全側で overwrote=true。
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", false)];
-        let out = build_outcomes(items, &[], Uncaptured::AssumeTransferred);
+        let out = build_outcomes(items, &[], Uncaptured::AssumeTransferred(&HashSet::new()));
         assert!(out[0].overwrote);
+    }
+
+    /// #2502: 成功時の推定は、**届かなかったと名乗った項目**（スキップ・保留）を巻き込まない。
+    /// 何も名乗らなかった項目だけを従来どおり「運べた（上書き扱い）」と推定する。推定の除外を
+    /// 消すと、スキップした `skip.txt` が実績に載って落ちる——移動の Undo / Redo でその項目が
+    /// 記録ごと向こう側へ移り、次の操作の投入前チェックで記録が破棄される。
+    #[test]
+    fn assume_transferred_spares_items_that_reported_a_skip() {
+        let items = vec![
+            intended("C:\\s\\ok.txt", "C:\\d\\ok.txt", false),
+            intended("C:\\s\\skip.txt", "C:\\d\\skip.txt", true),
+            intended("C:\\s\\pending.txt", "C:\\d\\pending.txt", false),
+            intended("C:\\s\\silent.txt", "C:\\d\\silent.txt", false),
+        ];
+        let captured = vec![(
+            PathBuf::from("C:\\s\\ok.txt"),
+            PathBuf::from("C:\\d\\ok.txt"),
+        )];
+        // 大文字小文字の違う綴りで名乗っても同じ項目として外す（照合は `match_key`）。
+        // `skip.txt` は保留の後に結末が来る（最後のイベントで判定する）。
+        let raw = vec![
+            ev("C:\\s\\ok.txt", PostItemVerdict::Transferred, 0),
+            ev("C:\\s\\skip.txt", PostItemVerdict::Pending, 0x0027_000B),
+            ev("C:\\S\\SKIP.TXT", PostItemVerdict::Skipped, 0x0027_0005),
+            ev("C:\\s\\pending.txt", PostItemVerdict::Pending, 0x0027_000B),
+        ];
+        let (folded, keys) = fold_verdicts_keyed(&raw);
+        assert_eq!(folded.len(), keys.len(), "キーは畳んだ列と同数であること");
+        let not_arrived = not_arrived_keys(&folded, &keys);
+        let out = build_outcomes(
+            items,
+            &captured,
+            Uncaptured::AssumeTransferred(&not_arrived),
+        );
+        let srcs: Vec<&Path> = out.iter().map(|d| d.src.as_path()).collect();
+        assert_eq!(
+            srcs,
+            vec![Path::new("C:\\s\\ok.txt"), Path::new("C:\\s\\silent.txt")],
+            "スキップ・保留と名乗った項目は実績に載らないこと"
+        );
+        assert!(!out[0].overwrote);
+        assert!(
+            out[1].overwrote,
+            "何も名乗らなかった項目は従来どおり推定する"
+        );
     }
 
     /// 失敗時の捕捉漏れは**実績から落とす**（#1720）。
@@ -2855,7 +2963,11 @@ mod tests {
                 PathBuf::from("C:\\d\\dir\\child.txt"),
             ),
         ];
-        let out = build_outcomes(items, &captured, Uncaptured::AssumeTransferred);
+        let out = build_outcomes(
+            items,
+            &captured,
+            Uncaptured::AssumeTransferred(&HashSet::new()),
+        );
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].dest, PathBuf::from("C:\\d\\dir"));
     }
@@ -2914,7 +3026,7 @@ mod tests {
         let out = build_outcomes_keyed(
             items,
             &captured,
-            Uncaptured::AssumeTransferred,
+            Uncaptured::AssumeTransferred(&HashSet::new()),
             counting_key,
         );
 
