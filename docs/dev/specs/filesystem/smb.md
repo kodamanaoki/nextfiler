@@ -56,7 +56,7 @@ SmbConnectionService::add()
     │   └─ SmbConnectionRepository::save_credential()
     │          └─ Credential::UsernamePassword を CryptProtectData で暗号化
     │             → %APPDATA%/nextfiler/smb_{server}_{share}.dat
-    └─ それ以外（「保存しない」・匿名）
+    └─ それ以外（「保存しない」・資格情報なし）
         └─ SmbConnectionRepository::delete_credential()   ← 同じ接続先の古い .dat を消す（§4.2, #2480）
 ```
 
@@ -82,8 +82,8 @@ SmbConnectionService::reconnect()
 SmbConnectionRepository::load_all()    ← connections/smb.json から ConnectionProfile 取得
 SmbConnectionRepository::load_credential()
     └─ CryptUnprotectData → Credential::UsernamePassword 復号
-        ↓ 資格情報なし → username + 空パスワードで接続（旧実装踏襲）
-        ↓ username もなし → None（匿名接続にフォールバック）
+        ↓ 資格情報なし → username + 空パスワード（＝パスワードを使わない, §3.1）で接続（旧実装踏襲）
+        ↓ username もなし → None（ログオンセッションの既定の資格情報で接続, §3.1）
         （プロファイルは server / share を大小文字を区別せずに引く。.dat があれば username の有無に
           かかわらず使う。解決は UNC の自動接続と同じ saved_credential_impl, #2478）
 SmbConnectionManager::connect()        ← 復元した資格情報で再接続
@@ -187,7 +187,7 @@ SMB は資格情報の共通抽象を用いる（詳細は [`docs/dev/specs/auth
 
 ### 3.1 メモリ上の資格情報（非永続）
 
-SMB では常に `Credential::UsernamePassword`（匿名接続なら `None`）。
+SMB では常に `Credential::UsernamePassword`（資格情報なしなら `None`）。
 
 ```rust
 // src/domain/credential.rs
@@ -199,8 +199,18 @@ pub enum Credential {
 }
 ```
 
-`SmbConnectionManager::connect()` に `None`、または `UsernamePassword` 以外の種別を渡すと
-匿名接続を試みる。
+`SmbConnectionManager::connect()` に `None`、または `UsernamePassword` 以外の種別を渡すと、
+`WNetAddConnection2W` へ username / password を NULL のまま渡す。**NULL は匿名ではない**
+（[`WNetAddConnection2W` の契約](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetaddconnection2w)）:
+
+| 引数 | 値 | 意味 |
+|------|----|------|
+| `lpUserName` | NULL | 既定のユーザー名（プロセスのユーザーコンテキスト） |
+| `lpPassword` | NULL | そのユーザーの現在の既定パスワード（資格情報マネージャーの保存分を含む） |
+| `lpPassword` | 空文字列 | パスワードを使わない |
+
+本書の「資格情報なし」は、NextFiler が資格情報を渡さない（NULL）ことを指し、OS 側ではログオンセッションの
+既定の資格情報で接続される。
 
 ### 3.2 永続化される接続プロファイル（パスワードなし）
 
@@ -268,7 +278,7 @@ pub struct ConnectionProfile {
 - `"fileserver.local"` + `"docs"` → `smb_fileserver_local_docs.dat`
 - `"my-server"` + `"share name"` → `smb_my-server_share_name.dat`
 
-`save_credentials` チェックボックスをオフにした場合（匿名接続を含む）、資格情報ファイルは作成されず、
+`save_credentials` チェックボックスをオフにした場合（資格情報なしの接続を含む）、資格情報ファイルは作成されず、
 同じ接続先の既存ファイルは**削除される**（`SmbConnectionService::add`。「保存しない」は状態の宣言で、
 古い資格情報を残すと次の［再接続］がそれを優先して再び失敗するため。SFTP / FTP と同じ規約, #2480）。
 キーは接続先だけで決まり username を含まないので、username を変えて入れ直しても同じファイルが消える。
@@ -278,7 +288,7 @@ UNC の自動接続（`ensure_smb_connected` → `auto_connect`）が資格情�
 （username も .dat も残す）。「同じ」はサーバー名・共有名を**大小文字を区別せず**比べる（`\\SRV\DOCS` と
 `\\srv\docs` は同じ共有で、.dat も Windows のファイル名比較で同じファイルを指す）。無ければプロファイルを足すだけで、
 資格情報の削除経路（`add`）は通らない。利用者は UNC を開いただけで資格情報について何も宣言しておらず、OS 側に残った接続や
-ログオン資格情報で匿名の connect が通ったときに保存済みのパスワードを消してはならないため（#2480）。
+ログオン資格情報で資格情報なしの connect が通ったときに保存済みのパスワードを消してはならないため（#2480）。
 
 接続ダイアログを再入力のために開き直すとき、「保存する」の初期チェックは、［再接続］の初回ならその接続先に .dat が
 在るか、2 回目以降なら直前の入力に従う。既定値のまま押しただけで、保存を選んでいた接続が「保存しない」へ変わらない

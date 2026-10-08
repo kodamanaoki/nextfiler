@@ -22,7 +22,8 @@ pub struct ConnectionProfile {
     /// スキーム固有のパス要素（SMB の共有名など）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// ユーザー名（匿名接続なら `None`）。
+    /// ユーザー名（匿名接続なら `None`）。SMB の `None` は匿名でなく、ログオンセッションの既定の
+    /// 資格情報で接続する（`WNetAddConnection2W` の契約）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     /// ドメイン（Windows ドメイン等、任意）。

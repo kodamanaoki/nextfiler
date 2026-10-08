@@ -12,7 +12,8 @@ const SMB_SCHEME: &str = "smb";
 /// SMB 接続ダイアログの結果。presentation 層のダイアログが入力を収集して本型を組み立て、
 /// `SmbConnectionService` へ渡す（application 層は presentation に依存しないため定義をこちらに置く）。
 ///
-/// `credential` は SMB では常に [`Credential::UsernamePassword`]（匿名接続なら `None`）。
+/// `credential` は SMB では常に [`Credential::UsernamePassword`]（資格情報なしなら `None`。匿名ではなく、
+/// ログオンセッションの既定の資格情報で接続する）。
 pub struct SmbConnectResult {
     pub server: String,
     pub share: String,
@@ -240,7 +241,7 @@ pub struct SmbConnectionService;
 impl SmbConnectionService {
     /// 接続成功後に設定を永続化する。
     /// `save_credentials` が true の場合のみ資格情報も DPAPI で保存する。
-    /// 保存しない場合（「保存しない」または匿名）は、同じ接続先の古い保存済み資格情報を削除する。
+    /// 保存しない場合（「保存しない」または資格情報なし）は、同じ接続先の古い保存済み資格情報を削除する。
     pub fn add(result: &SmbConnectResult) -> Result<(), AppError> {
         forget_rejected_saved(&result.server, &result.share);
         Self::add_impl(&RealSmbStore::default(), result)
@@ -250,7 +251,7 @@ impl SmbConnectionService {
     ///
     /// [`add`](Self::add) と違い、**同じ接続先のプロファイルが既にあれば何もしない**。利用者は
     /// UNC を開いただけで資格情報について何も宣言しておらず、既存の username と保存済み資格情報を
-    /// 上書き・削除してはならない（OS 側に残った接続やログオン資格情報で匿名の connect が通ると、
+    /// 上書き・削除してはならない（OS 側に残った接続やログオン資格情報で資格情報なしの connect が通ると、
     /// 保存したパスワードが消えて次の［再接続］が失敗する, #2480）。
     pub fn remember_auto_connected(server: &str, share: &str) -> Result<(), AppError> {
         Self::remember_auto_connected_impl(&RealSmbStore::default(), server, share)
@@ -290,7 +291,8 @@ impl SmbConnectionService {
     }
 
     /// 保存済み認証情報を使って再接続を試みる。
-    /// 認証情報が保存されていない場合は匿名接続を試みる。
+    /// 認証情報が保存されていない場合、プロファイルに username があれば username + 空パスワード
+    /// （パスワードを使わない）で、無ければ資格情報を渡さず（ログオンセッションの既定の資格情報で）接続を試みる。
     pub fn reconnect(server: &str, share: &str) -> Result<(), AppError> {
         let result = Self::reconnect_impl(&RealSmbStore::default(), &RealSmbDriver, server, share);
         if result.is_ok() {
@@ -477,7 +479,7 @@ impl SmbConnectionService {
                         set.insert(key);
                     }
                     log::info!(
-                        "SMB auto-connect with saved credentials failed, retrying without: \\\\{}\\{}: {}",
+                        "SMB auto-connect with saved credentials failed, retrying with default credentials: \\\\{}\\{}: {}",
                         server,
                         share,
                         e
@@ -488,7 +490,7 @@ impl SmbConnectionService {
         }
 
         log::info!(
-            "SMB auto-connect attempt (no credentials): \\\\{}\\{}",
+            "SMB auto-connect attempt (default credentials):\\\\{}\\{}",
             server,
             share
         );
@@ -881,9 +883,9 @@ mod tests {
         assert_eq!(saved_password(&store, "srv", "share"), None);
     }
 
-    /// add(): 匿名での再接続成功も、古い保存済み資格情報を消す
+    /// add(): 資格情報なしでの再接続成功も、古い保存済み資格情報を消す
     #[test]
-    fn add_anonymous_deletes_stale_credential() {
+    fn add_without_credential_deletes_stale_credential() {
         let store = MockSmbStore::default();
         SmbConnectionService::add_impl(
             &store,
@@ -939,7 +941,7 @@ mod tests {
         );
     }
 
-    /// remember_auto_connected(): 未登録の接続先なら匿名プロファイルを追加する
+    /// remember_auto_connected(): 未登録の接続先なら username 無しのプロファイルを追加する
     #[test]
     fn auto_connect_adds_profile_when_absent() {
         let store = MockSmbStore::default();
@@ -968,9 +970,9 @@ mod tests {
         ));
     }
 
-    /// reconnect(): username 無し（匿名）なら credential 無しで接続する
+    /// reconnect(): username 無しなら credential 無し（ログオンセッションの既定の資格情報）で接続する
     #[test]
-    fn reconnect_anonymous_passes_no_credential() {
+    fn reconnect_without_username_passes_no_credential() {
         let store = MockSmbStore::default();
         let driver = MockSmbDriver::succeeds();
 
