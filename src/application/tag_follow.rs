@@ -297,17 +297,14 @@ fn landing_tops(
             // 記録は着地の作り直し（`rebuild_move_landings`）で実体の綴りになるが、キーは前回の
             // 付け替えで利用者の綴りのまま残る。物理パスは大小文字を畳んで照合する。
             let planned_url = boundary_url(&l.planned);
-            let top = changes
-                .iter()
-                .filter_map(|c| side.key(c))
-                .find_map(|key| {
-                    key_and_ancestors(key)
-                        .find(|a| {
-                            VirtualPath::from_string(a).fs_boundary_path() == l.planned
-                                || same_location(a, &planned_url)
-                        })
-                        .map(str::to_string)
-                })?;
+            let top = changes.iter().filter_map(|c| side.key(c)).find_map(|key| {
+                key_and_ancestors(key)
+                    .find(|a| {
+                        VirtualPath::from_string(a).fs_boundary_path() == l.planned
+                            || same_location(a, &planned_url)
+                    })
+                    .map(str::to_string)
+            })?;
             let actual = renamed_identity_key(&top, &name)?;
             Some((top, actual))
         })
@@ -345,10 +342,7 @@ fn rebase_landing_side(
             .find_map(|(planned, actual)| rebase_identity_key(key, planned, actual))
             .unwrap_or_else(|| key.clone())
     };
-    changes
-        .iter()
-        .map(|c| side.rebase(c, retarget))
-        .collect()
+    changes.iter().map(|c| side.rebase(c, retarget)).collect()
 }
 
 /// `key` 自身と、`/` の区切りで切った祖先のキー（長い順）。正規 URL はセグメントを `/` で連ねた
