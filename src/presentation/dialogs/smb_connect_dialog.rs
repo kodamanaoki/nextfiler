@@ -322,93 +322,112 @@ impl DialogState {
     }
 
     fn validate_and_collect(&self, window: HWND) -> Option<SmbConnectResult> {
-        let server = Self::get_edit_text(window, ID_SERVER_EDIT);
-        if server.trim().is_empty() {
-            DialogHelper::show_error_message(
-                window,
-                &crate::fl!("smb-connect-dialog-title"),
-                &crate::fl!("smb-connect-dialog-error-empty-server"),
-            );
-            unsafe {
-                if let Ok(ctrl) = GetDlgItem(Some(window), ID_SERVER_EDIT) {
-                    let _ = SetFocus(Some(ctrl));
-                }
-            }
-            return None;
-        }
-
-        let share = Self::get_edit_text(window, ID_SHARE_EDIT);
-        if share.trim().is_empty() {
-            DialogHelper::show_error_message(
-                window,
-                &crate::fl!("smb-connect-dialog-title"),
-                &crate::fl!("smb-connect-dialog-error-empty-share"),
-            );
-            unsafe {
-                if let Ok(ctrl) = GetDlgItem(Some(window), ID_SHARE_EDIT) {
-                    let _ = SetFocus(Some(ctrl));
-                }
-            }
-            return None;
-        }
-
-        let use_creds = Self::is_checked(window, ID_USE_CREDS);
-        let credential = if use_creds {
-            let username = Self::get_edit_text(window, ID_USER_EDIT);
-            if username.trim().is_empty() {
-                DialogHelper::show_error_message(
-                    window,
-                    &crate::fl!("smb-connect-dialog-title"),
-                    &crate::fl!("smb-connect-dialog-error-empty-username"),
-                );
-                unsafe {
-                    if let Ok(ctrl) = GetDlgItem(Some(window), ID_USER_EDIT) {
-                        let _ = SetFocus(Some(ctrl));
-                    }
-                }
-                return None;
-            }
-
-            let password = Self::get_edit_text(window, ID_PASS_EDIT);
-            if password.is_empty() {
-                DialogHelper::show_error_message(
-                    window,
-                    &crate::fl!("smb-connect-dialog-title"),
-                    &crate::fl!("smb-connect-dialog-error-empty-password"),
-                );
-                unsafe {
-                    if let Ok(ctrl) = GetDlgItem(Some(window), ID_PASS_EDIT) {
-                        let _ = SetFocus(Some(ctrl));
-                    }
-                }
-                return None;
-            }
-
-            let domain_raw = Self::get_edit_text(window, ID_DOMAIN_EDIT);
-            let domain = if domain_raw.trim().is_empty() {
-                None
-            } else {
-                Some(domain_raw)
-            };
-
-            Some(Credential::UsernamePassword {
-                username,
-                domain,
-                password,
-            })
-        } else {
-            None
+        let input = SmbConnectInput {
+            server: Self::get_edit_text(window, ID_SERVER_EDIT),
+            share: Self::get_edit_text(window, ID_SHARE_EDIT),
+            use_creds: Self::is_checked(window, ID_USE_CREDS),
+            username: Self::get_edit_text(window, ID_USER_EDIT),
+            password: Self::get_edit_text(window, ID_PASS_EDIT),
+            domain: Self::get_edit_text(window, ID_DOMAIN_EDIT),
+            save_creds: Self::is_checked(window, ID_SAVE_CREDS),
         };
-
-        let save_credentials = use_creds && Self::is_checked(window, ID_SAVE_CREDS);
-
-        Some(SmbConnectResult {
-            server,
-            share,
-            credential,
-            save_credentials,
-        })
+        match collect_result(input) {
+            Ok(result) => Some(result),
+            Err(field) => {
+                let (ctrl_id, message) = match field {
+                    SmbConnectField::Server => (
+                        ID_SERVER_EDIT,
+                        crate::fl!("smb-connect-dialog-error-empty-server"),
+                    ),
+                    SmbConnectField::Share => (
+                        ID_SHARE_EDIT,
+                        crate::fl!("smb-connect-dialog-error-empty-share"),
+                    ),
+                    SmbConnectField::Username => (
+                        ID_USER_EDIT,
+                        crate::fl!("smb-connect-dialog-error-empty-username"),
+                    ),
+                    SmbConnectField::Password => (
+                        ID_PASS_EDIT,
+                        crate::fl!("smb-connect-dialog-error-empty-password"),
+                    ),
+                };
+                DialogHelper::show_error_message(
+                    window,
+                    &crate::fl!("smb-connect-dialog-title"),
+                    &message,
+                );
+                unsafe {
+                    if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+                        let _ = SetFocus(Some(ctrl));
+                    }
+                }
+                None
+            }
+        }
     }
+}
+
+/// ダイアログの各欄の生の入力。
+struct SmbConnectInput {
+    server: String,
+    share: String,
+    use_creds: bool,
+    username: String,
+    password: String,
+    domain: String,
+    save_creds: bool,
+}
+
+/// 入力が足りない欄（判定の順に並べる）。
+#[derive(Debug, PartialEq, Eq)]
+enum SmbConnectField {
+    Server,
+    Share,
+    Username,
+    Password,
+}
+
+/// 入力を検証して接続結果を組む。空の欄があればその欄を返す。
+///
+/// server / share / username / domain は前後の空白（タブ・全角空白を含む）を落とした値を入れる。
+/// 残すと UNC・`connections/smb.json` のプロファイル・資格情報の .dat のキー・接続後の移動先の判定
+/// （`smb_connect_target`）へ空白ごと流れ、同じ共有が別の接続先になる（#2506。アドレスバーの入力を
+/// 一律に落とす #1894 と揃える）。password は空白も文字の一部なので落とさない。
+fn collect_result(input: SmbConnectInput) -> Result<SmbConnectResult, SmbConnectField> {
+    let server = input.server.trim();
+    if server.is_empty() {
+        return Err(SmbConnectField::Server);
+    }
+    let share = input.share.trim();
+    if share.is_empty() {
+        return Err(SmbConnectField::Share);
+    }
+
+    let credential = if input.use_creds {
+        let username = input.username.trim();
+        if username.is_empty() {
+            return Err(SmbConnectField::Username);
+        }
+        if input.password.is_empty() {
+            return Err(SmbConnectField::Password);
+        }
+        let domain = input.domain.trim();
+        Some(Credential::UsernamePassword {
+            username: username.to_string(),
+            domain: (!domain.is_empty()).then(|| domain.to_string()),
+            password: input.password,
+        })
+    } else {
+        None
+    };
+
+    Ok(SmbConnectResult {
+        server: server.to_string(),
+        share: share.to_string(),
+        credential,
+        save_credentials: input.use_creds && input.save_creds,
+    })
 }
 
 impl DialogHandler for DialogState {
@@ -770,6 +789,130 @@ mod tests {
             SmbConnectInitial::retry_after(&AppError::SmbAuthError { server: "s".into() }, &r),
             Some(expected)
         );
+    }
+
+    fn input() -> SmbConnectInput {
+        SmbConnectInput {
+            server: "srv".into(),
+            share: "share".into(),
+            use_creds: true,
+            username: "user".into(),
+            password: "pw".into(),
+            domain: "dom".into(),
+            save_creds: true,
+        }
+    }
+
+    /// collect_result(): server / share / username / domain の前後の空白（タブ・全角空白を含む）を落とす（#2506）
+    #[test]
+    fn collect_result_trims_server_share_username_domain() {
+        let got = collect_result(SmbConnectInput {
+            server: " srv\t".into(),
+            share: "\u{3000}share ".into(),
+            username: "  user ".into(),
+            domain: "\tdom\u{3000}".into(),
+            ..input()
+        })
+        .unwrap();
+        assert_eq!(got.server, "srv");
+        assert_eq!(got.share, "share");
+        assert_eq!(
+            got.credential,
+            Some(Credential::UsernamePassword {
+                username: "user".into(),
+                domain: Some("dom".into()),
+                password: "pw".into(),
+            })
+        );
+        assert!(got.save_credentials);
+    }
+
+    /// collect_result(): password の空白は文字の一部なので落とさない
+    #[test]
+    fn collect_result_keeps_password_whitespace() {
+        let got = collect_result(SmbConnectInput {
+            password: " pa ss ".into(),
+            ..input()
+        })
+        .unwrap();
+        let Some(Credential::UsernamePassword { password, .. }) = got.credential else {
+            panic!("credential missing");
+        };
+        assert_eq!(password, " pa ss ");
+    }
+
+    /// collect_result(): 空白だけの domain は指定なし
+    #[test]
+    fn collect_result_blank_domain_is_none() {
+        let got = collect_result(SmbConnectInput {
+            domain: " \u{3000} ".into(),
+            ..input()
+        })
+        .unwrap();
+        let Some(Credential::UsernamePassword { domain, .. }) = got.credential else {
+            panic!("credential missing");
+        };
+        assert_eq!(domain, None);
+    }
+
+    /// collect_result(): 空白だけの server / share / username と空の password は、その欄を返す（上の欄から順に判定）
+    #[test]
+    fn collect_result_rejects_blank_fields_in_order() {
+        let all_blank = SmbConnectInput {
+            server: " ".into(),
+            share: "\t".into(),
+            username: "\u{3000}".into(),
+            password: String::new(),
+            ..input()
+        };
+        assert_eq!(
+            collect_result(all_blank).err(),
+            Some(SmbConnectField::Server)
+        );
+        let cases = [
+            (
+                SmbConnectInput {
+                    share: " \t ".into(),
+                    username: " ".into(),
+                    password: String::new(),
+                    ..input()
+                },
+                SmbConnectField::Share,
+            ),
+            (
+                SmbConnectInput {
+                    username: " \u{3000} ".into(),
+                    password: String::new(),
+                    ..input()
+                },
+                SmbConnectField::Username,
+            ),
+            (
+                SmbConnectInput {
+                    password: String::new(),
+                    ..input()
+                },
+                SmbConnectField::Password,
+            ),
+        ];
+        for (inp, expected) in cases {
+            assert_eq!(collect_result(inp).err(), Some(expected));
+        }
+    }
+
+    /// collect_result(): 資格情報を使わないなら認証欄は見ず、匿名・保存しない
+    #[test]
+    fn collect_result_without_creds_ignores_cred_fields() {
+        let got = collect_result(SmbConnectInput {
+            use_creds: false,
+            username: " ".into(),
+            password: String::new(),
+            save_creds: true,
+            ..input()
+        })
+        .unwrap();
+        assert_eq!(got.credential, None);
+        assert!(!got.save_credentials);
     }
 
     /// retry_after(): 到達不能・タイムアウト等、入力を直しても変わらない失敗では閉じる
