@@ -179,7 +179,12 @@ pub fn retarget_landings(
             })
         })
         .collect();
-    rebase_landing_side(changes, &tops, landing_is_to)
+    let side = if landing_is_to {
+        LandingSide::MovedTo
+    } else {
+        LandingSide::MovedFrom
+    };
+    rebase_landing_side(changes, &tops, side)
 }
 
 /// 移動した項目 1 件の、計画上の着地と実際の着地（#2499）。どちらも FS 境界パス。
@@ -207,13 +212,84 @@ pub fn retarget_move_landings(
     landings: &[MoveLanding],
     landing_is_to: bool,
 ) -> Vec<TagKeyChange> {
-    let land = |c: &TagKeyChange| match c {
-        TagKeyChange::Moved { to, .. } if landing_is_to => Some(to.clone()),
-        TagKeyChange::Moved { from, .. } => Some(from.clone()),
-        _ => None,
+    let side = if landing_is_to {
+        LandingSide::MovedTo
+    } else {
+        LandingSide::MovedFrom
     };
-    // (計画上の着地の頂点キー, 実際の着地の頂点キー)
-    let tops: Vec<(String, String)> = landings
+    rebase_landing_side(changes, &landing_tops(changes, landings, side), side)
+}
+
+/// コピーのやり直しが写したタグを、**着地が計画と違った項目だけ**実際の着地へ直す（#2514）。
+/// [`retarget_move_landings`] のコピー版で、頂点の特定も直す条件も同じ。
+///
+/// 着地側のキーは写しの宛先（`Copied::to`）と、その打ち消し（`Forgotten::key`）。記録どおりの
+/// キーへ当てると、衝突回避で別名（`a (2).txt`）に着地したとき、計画上の宛先に居る**利用者の
+/// 同名ファイル**にタグが付く。
+pub fn retarget_copy_landings(
+    changes: &[TagKeyChange],
+    landings: &[MoveLanding],
+) -> Vec<TagKeyChange> {
+    let side = LandingSide::Copied;
+    rebase_landing_side(changes, &landing_tops(changes, landings, side), side)
+}
+
+/// 変更のどのキーが着地側か（[`retarget_move_landings`] / [`retarget_copy_landings`]）。
+#[derive(Clone, Copy)]
+enum LandingSide {
+    /// 移動の着地側は `to`（やり直し）。
+    MovedTo,
+    /// 移動の着地側は `from`（戻し）。
+    MovedFrom,
+    /// コピーの写し（`Copied::to` / `Forgotten::key`）。
+    Copied,
+}
+
+impl LandingSide {
+    /// `change` の着地側のキー。この向きで着地を語らない変更は `None`。
+    fn key(self, change: &TagKeyChange) -> Option<&String> {
+        match (self, change) {
+            (Self::MovedTo, TagKeyChange::Moved { to, .. }) => Some(to),
+            (Self::MovedFrom, TagKeyChange::Moved { from, .. }) => Some(from),
+            (Self::Copied, TagKeyChange::Copied { to, .. }) => Some(to),
+            (Self::Copied, TagKeyChange::Forgotten { key, .. }) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// `change` の着地側のキーを `retarget` で付け替えた変更。
+    fn rebase(self, change: &TagKeyChange, retarget: impl Fn(&String) -> String) -> TagKeyChange {
+        match (self, change) {
+            (Self::MovedTo, TagKeyChange::Moved { from, to, tags }) => TagKeyChange::Moved {
+                from: from.clone(),
+                to: retarget(to),
+                tags: tags.clone(),
+            },
+            (Self::MovedFrom, TagKeyChange::Moved { from, to, tags }) => TagKeyChange::Moved {
+                from: retarget(from),
+                to: to.clone(),
+                tags: tags.clone(),
+            },
+            (Self::Copied, TagKeyChange::Copied { to, tags }) => TagKeyChange::Copied {
+                to: retarget(to),
+                tags: tags.clone(),
+            },
+            (Self::Copied, TagKeyChange::Forgotten { key, tags }) => TagKeyChange::Forgotten {
+                key: retarget(key),
+                tags: tags.clone(),
+            },
+            (_, other) => other.clone(),
+        }
+    }
+}
+
+/// 着地が計画と違った項目の `(計画上の着地の頂点キー, 実際の着地の頂点キー)`（#2499 / #2514）。
+fn landing_tops(
+    changes: &[TagKeyChange],
+    landings: &[MoveLanding],
+    side: LandingSide,
+) -> Vec<(String, String)> {
+    landings
         .iter()
         .filter(|l| l.planned != l.actual && same_parent(&l.planned, &l.actual))
         .filter_map(|l| {
@@ -221,19 +297,21 @@ pub fn retarget_move_landings(
             // 記録は着地の作り直し（`rebuild_move_landings`）で実体の綴りになるが、キーは前回の
             // 付け替えで利用者の綴りのまま残る。物理パスは大小文字を畳んで照合する。
             let planned_url = boundary_url(&l.planned);
-            let top = changes.iter().filter_map(land).find_map(|key| {
-                key_and_ancestors(&key)
-                    .find(|a| {
-                        VirtualPath::from_string(a).fs_boundary_path() == l.planned
-                            || same_location(a, &planned_url)
-                    })
-                    .map(str::to_string)
-            })?;
+            let top = changes
+                .iter()
+                .filter_map(|c| side.key(c))
+                .find_map(|key| {
+                    key_and_ancestors(key)
+                        .find(|a| {
+                            VirtualPath::from_string(a).fs_boundary_path() == l.planned
+                                || same_location(a, &planned_url)
+                        })
+                        .map(str::to_string)
+                })?;
             let actual = renamed_identity_key(&top, &name)?;
             Some((top, actual))
         })
-        .collect();
-    rebase_landing_side(changes, &tops, landing_is_to)
+        .collect()
 }
 
 /// 2 つの境界パスの親が同じ場所か。物理パスは大小文字を畳んで比べる（[`same_location`]）——
@@ -251,13 +329,13 @@ fn boundary_url(p: &Path) -> String {
     VirtualPath::from_string(&p.to_string_lossy()).to_canonical_url()
 }
 
-/// 変更列の着地側（`landing_is_to` なら `to`、でなければ `from`）のキーを、`tops`（計画上の
+/// 変更列の着地側（[`LandingSide`]）のキーを、`tops`（計画上の
 /// 頂点キー, 実際の頂点キー）の配下なら実際の頂点の下へ付け替える。各変更は 1 度だけ付け替える
 /// ——ある項目の実際の着地が別の項目の計画上の着地と同じでも、付け替えが連鎖しない。
 fn rebase_landing_side(
     changes: &[TagKeyChange],
     tops: &[(String, String)],
-    landing_is_to: bool,
+    side: LandingSide,
 ) -> Vec<TagKeyChange> {
     if tops.is_empty() {
         return changes.to_vec();
@@ -269,19 +347,7 @@ fn rebase_landing_side(
     };
     changes
         .iter()
-        .map(|c| match c {
-            TagKeyChange::Moved { from, to, tags } if landing_is_to => TagKeyChange::Moved {
-                from: from.clone(),
-                to: retarget(to),
-                tags: tags.clone(),
-            },
-            TagKeyChange::Moved { from, to, tags } => TagKeyChange::Moved {
-                from: retarget(from),
-                to: to.clone(),
-                tags: tags.clone(),
-            },
-            other => other.clone(),
-        })
+        .map(|c| side.rebase(c, retarget))
         .collect()
 }
 
@@ -1478,6 +1544,72 @@ mod tests {
         assert_eq!(
             retarget_move_landings(&changes, &[move_landing(r"C:\d\a", r"C:\d\a (2)")], true),
             vec![moved(r"C:\s\a\x.txt", r"C:\d\a (2)\x.txt")]
+        );
+    }
+
+    fn copied(to: &str) -> TagKeyChange {
+        TagKeyChange::Copied {
+            to: url(to),
+            tags: Vec::new(),
+        }
+    }
+
+    /// #2514: コピーのやり直しが `C:\dst\a (2).txt` に着地したら、写しの宛先（`Copied::to`）と
+    /// その打ち消し（`Forgotten::key`）を着地へ直す。頂点のフォルダーが未タグで配下だけに写しが
+    /// ある場合も直す。計画どおりの着地の項目と、着地を語らない付け替えには触らない。
+    #[test]
+    fn retarget_copy_landings_moves_copies_to_the_actual_landing() {
+        let changes = vec![
+            copied(r"C:\dst\a.txt"),
+            TagKeyChange::Forgotten {
+                key: url(r"C:\dst\a.txt"),
+                tags: Vec::new(),
+            },
+            copied(r"C:\dst\d\x.txt"),
+            copied(r"C:\dst\b.txt"),
+            moved(r"C:\dst\a.txt", r"C:\dst\z.txt"),
+        ];
+        assert_eq!(
+            retarget_copy_landings(
+                &changes,
+                &[
+                    move_landing(r"C:\dst\a.txt", r"C:\dst\a (2).txt"),
+                    move_landing(r"C:\dst\d", r"C:\dst\d (2)"),
+                    move_landing(r"C:\dst\b.txt", r"C:\dst\b.txt"),
+                ]
+            ),
+            vec![
+                copied(r"C:\dst\a (2).txt"),
+                TagKeyChange::Forgotten {
+                    key: url(r"C:\dst\a (2).txt"),
+                    tags: Vec::new(),
+                },
+                copied(r"C:\dst\d (2)\x.txt"),
+                copied(r"C:\dst\b.txt"),
+                moved(r"C:\dst\a.txt", r"C:\dst\z.txt"),
+            ]
+        );
+    }
+
+    /// #2514: 親が変わった着地・記録に頂点の見つからない着地は直さない（移動と同じ条件）。
+    #[test]
+    fn retarget_copy_landings_leaves_reparented_or_unknown_landings() {
+        let changes = vec![copied(r"C:\dst\a.txt")];
+        assert_eq!(
+            retarget_copy_landings(
+                &changes,
+                &[move_landing(r"C:\dst\a.txt", r"C:\other\a (2).txt")]
+            ),
+            changes,
+            "親が違うなら変えない"
+        );
+        assert_eq!(
+            retarget_copy_landings(
+                &changes,
+                &[move_landing(r"C:\zzz\a.txt", r"C:\zzz\a (2).txt")]
+            ),
+            changes,
+            "頂点が記録に無いなら変えない"
         );
     }
 
