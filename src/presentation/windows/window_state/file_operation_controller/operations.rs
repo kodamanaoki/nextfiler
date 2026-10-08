@@ -16855,6 +16855,134 @@ mod tests {
         assert_eq!(state.ui.undo.redo_stack.len(), 2);
     }
 
+    /// コピーの Redo が一部の項目だけ作り直して失敗したら、作り直せた宛先にだけタグがまた写り、
+    /// その分が Undo に載る（#2513）。残りは Redo に残る。全体を Redo に戻すと、作り直した宛先は
+    /// どの記録にも載らず `Z` で取り消せない。
+    ///
+    /// 前向きのタグ追従が返す項目ごとの区切りから通す（#2495 の通しテストと同じ理由）。
+    #[test]
+    fn a_partially_redone_copy_reapplies_only_the_copied_tags_it_redid() {
+        use crate::application::job_manager::{SourceFs, TransferUndoInfo, file_op};
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::tag::{TagColor, TagStore};
+        use crate::presentation::itemviews::tag_badges::TagState;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, create_test_state_with_fs,
+        };
+        use crate::tests::mocks::MockFileSystem;
+
+        let key = |p: &str| VirtualPath::from_string(p).to_canonical_url();
+        let (src_a, src_b) = (r"C:\src\a.txt", r"C:\src\b.txt");
+        let (dst_a, dst_b) = (r"C:\dst\a.txt", r"C:\dst\b.txt");
+        // 投入前チェック（#561）は存在だけを見るので、出所と宛先を実在させておく。
+        let mut state = create_test_state_with_fs(std::sync::Arc::new(
+            MockFileSystem::new(vec![src_a, src_b, dst_a, dst_b]).shell_actionable(),
+        ));
+        let store = std::sync::Arc::new(TagManager::new());
+        let tag = store.create("作業中", TagColor::Red).id;
+        store.assign(&key(src_a), &tag);
+        store.assign(&key(src_b), &tag);
+        state.ui.tags = TagState::new(store.clone());
+        let _rx = attach_listing_job_manager(&mut state);
+        let fs = state.services.file_system.clone();
+        let window = HWND(std::ptr::null_mut());
+
+        let sources = TransferSource::all_from(
+            vec![PathBuf::from(src_a), PathBuf::from(src_b)],
+            vec!["a.txt".to_string(), "b.txt".to_string()],
+            &fs,
+        );
+        let tag_keys = crate::application::tag_follow::TagSourceKeys::single_fs(
+            fs.clone(),
+            crate::application::tag_follow::source_keys(
+                Some(&VirtualPath::from_string(r"C:\src")),
+                [(Path::new(src_a), "a.txt"), (Path::new(src_b), "b.txt")],
+            ),
+        );
+        let job = FileOperationController::submit_transfer(
+            &mut state,
+            false,
+            sources,
+            VirtualPath::from_string(r"C:\dst"),
+            fs.clone(),
+            window,
+            Some(PathBuf::from(r"C:\src")),
+            tag_keys,
+            PasteFollowUp::default(),
+        )
+        .expect("ジョブが採番される");
+        let pair = |from: &str, to: &str| (PathBuf::from(from), PathBuf::from(to));
+        let copied = |pairs: Vec<(PathBuf, PathBuf)>| TransferUndoInfo {
+            item_src_fs: pairs.iter().map(|_| SourceFs(fs.clone())).collect(),
+            items: pairs,
+            ..transfer_outcome("", "")
+        };
+        UndoController::handle_completion(
+            &mut state,
+            job,
+            file_op::COPY_ITEMS,
+            true,
+            Some(copied(vec![pair(src_a, dst_a), pair(src_b, dst_b)])),
+        );
+        let has_tag = |p: &str| !store.tags_for(&key(p)).is_empty();
+        assert!(has_tag(dst_a) && has_tag(dst_b), "宛先へ写る");
+
+        let only_pending_job = |state: &WindowState| {
+            assert_eq!(state.ui.undo.pending.len(), 1);
+            *state.ui.undo.pending.keys().next().unwrap()
+        };
+
+        // `Z`: 両方の宛先をごみ箱へ送る。
+        UndoController::perform_undo(&mut state, window);
+        let undo = only_pending_job(&state);
+        UndoController::handle_completion(
+            &mut state,
+            undo,
+            file_op::DELETE_ITEMS,
+            true,
+            Some(TransferUndoInfo {
+                items: Vec::new(),
+                deleted_paths: vec![PathBuf::from(dst_a), PathBuf::from(dst_b)],
+                ..transfer_outcome("", "")
+            }),
+        );
+        assert!(!has_tag(dst_a) && !has_tag(dst_b), "写しは消える");
+        assert_eq!(state.ui.undo.redo_stack.len(), 1);
+
+        // `Y`: a だけ作り直せ、b は失敗する。
+        UndoController::perform_redo(&mut state, window);
+        let redo = only_pending_job(&state);
+        UndoController::handle_completion(
+            &mut state,
+            redo,
+            file_op::COPY_ITEMS,
+            false,
+            Some(copied(vec![pair(src_a, dst_a)])),
+        );
+        assert!(has_tag(dst_a), "作り直せた宛先へ写る");
+        assert!(!has_tag(dst_b), "作れなかった宛先へは写らない");
+        assert_eq!(state.ui.undo.undo_stack.len(), 1, "作り直せた分は Undo へ");
+        assert_eq!(state.ui.undo.redo_stack.len(), 1, "残りは Redo に残る");
+
+        // 次の `Z` は作り直した a だけを取り消す（記録が Redo に居残ると届かない）。
+        UndoController::perform_undo(&mut state, window);
+        let undo = only_pending_job(&state);
+        UndoController::handle_completion(
+            &mut state,
+            undo,
+            file_op::DELETE_ITEMS,
+            true,
+            Some(TransferUndoInfo {
+                items: Vec::new(),
+                deleted_paths: vec![PathBuf::from(dst_a)],
+                ..transfer_outcome("", "")
+            }),
+        );
+        assert!(!has_tag(dst_a));
+        assert!(state.ui.undo.undo_stack.is_empty());
+        assert_eq!(state.ui.undo.redo_stack.len(), 2);
+    }
+
     /// 転送の追従は**実績**で確定する。投入した項目でも実績に現れなければ触らない。
     #[test]
     fn a_move_that_reports_no_outcome_leaves_the_tag_alone() {
