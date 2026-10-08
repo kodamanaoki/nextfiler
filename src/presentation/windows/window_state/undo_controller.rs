@@ -2224,7 +2224,9 @@ fn split_shortcut_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> History
 /// 載せる。記録の全体を Redo 側へ戻すと、**作り直した宛先はどの記録にも載らず取り消せない**うえ、
 /// 次のやり直しがその宛先と衝突する（複製の Redo #2487 と同じ型）。作り直せた分を Undo 側へ、
 /// 残りを Redo 側へ分ける。済みの判定は実績の左——やり直しへ渡した出所 `src` で、渡したパスの
-/// まま返る（[`split_move`] の Redo と同じ）。
+/// まま返る（[`split_move`] の Redo と同じ）。ただし着地（実績の右）が記録の宛先と違う項目
+/// （衝突回避の別名）は済みにしない——記録の宛先を作り直すまで（#2514）、そこを取り消し対象に
+/// 載せると利用者の同名ファイルを指す。
 ///
 /// 前向きの配置 `placements`（出所キー）は項目と一緒に動かす——やり直しが同じ配置で運び直す。
 /// タグの写し（`Copied`）は区切り `tag_spans` で振り分ける（[`partition_tag_changes`]）。キーの
@@ -2248,10 +2250,17 @@ fn split_copy(entry: &HistoryEntry, undo: bool, info: &TransferUndoInfo) -> Hist
             .map(|(_, dest)| trashed.contains(dest.as_path()))
             .collect()
     } else {
+        // 記録の宛先と違う名前に着地した項目は「済み」にしない（Redo 側へ残す）。Copy の記録は
+        // 実績で作り直さない（#2514）ので、済みにすると計画上の宛先——衝突した利用者の同名
+        // ファイル——が Undo の対象に載り、次の `Z` がそれをごみ箱へ送る。
         let actual = actual_index(info);
         items
             .iter()
-            .map(|(src, _)| actual.contains_key(src.as_path()))
+            .map(|(src, dest)| {
+                actual.get(src.as_path()).is_some_and(|landed| {
+                    crate::infrastructure::path_identity::same_path(landed, dest)
+                })
+            })
             .collect()
     };
     if let Some(outcome) = whole_or_unchanged(&is_done) {
@@ -10049,6 +10058,29 @@ mod tests {
             vec![tag_copied(1), tag_copied(3), tag_copied(4)]
         );
         assert_eq!(rest.tag_spans, Some(vec![1, 2]));
+    }
+
+    /// #2513: 別名（`a2 (2).txt`）に着地した項目は済みにせず Redo 側へ残す。済みにすると記録の
+    /// 宛先 `a2.txt`（衝突した利用者のファイル）が Undo に載り、次の `Z` がそれをごみ箱へ送る。
+    /// 大小文字だけの違いは同じ着地とみなす。
+    #[test]
+    fn partial_copy_redo_keeps_items_that_landed_under_another_name() {
+        let entry = copy3(Vec::new(), None);
+        let mut info = copy_redo_progress(&[]);
+        info.items = vec![
+            (src_of(0), PathBuf::from("C:\\DST\\A1.TXT")),
+            (src_of(1), PathBuf::from("C:\\dst\\a2 (2).txt")),
+        ];
+        let HistoryOutcome::Partial { done, rest } =
+            split_history_outcome(&entry, false, false, Some(&info))
+        else {
+            panic!("Partial が返るべき");
+        };
+        assert_eq!(copy_items(&done), vec![(src_of(0), dest_of(0))]);
+        assert_eq!(
+            copy_items(&rest),
+            vec![(src_of(1), dest_of(1)), (src_of(2), dest_of(2))]
+        );
     }
 
     /// #2513: 1 件も作り直せなかったら記録はそのまま Redo 側へ、全件作り直せていたら全体を
