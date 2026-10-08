@@ -1173,8 +1173,9 @@ fn subset(
 /// 複製（Duplicate）も前向きと同じ [`build_duplicate_record`] で確定する（#2487）。
 ///
 /// 移動（Move）は別名に着地した項目の宛先を実績で直す（[`rebuild_move_landings`]。#2496）。
+/// コピー（Copy）も同じく直す（[`rebuild_copy_landings`]。#2514）。
 ///
-/// それ以外（テンプレート / copy …）は宛先が変わらない、あるいは
+/// それ以外（テンプレート …）は宛先が変わらない、あるいは
 /// そもそも実績を載せないため、そのまま返す。WindowState を介さない純粋ロジック。
 fn rebuild_redo_record(
     record: OperationRecord,
@@ -1342,7 +1343,54 @@ fn rebuild_redo_record(
             Some(info) => rebuild_move_landings(record, info, false),
             None => record,
         },
+        record @ OperationRecord::Copy { .. } => match &undo_info {
+            Some(info) => rebuild_copy_landings(record, info),
+            None => record,
+        },
         other => other,
+    }
+}
+
+/// コピーのやり直しが別名に着地した項目の宛先を、実績で作り直す（#2514）。
+///
+/// Undo の後に利用者が宛先へ同じ名前のファイルを作っていると、やり直しは衝突回避（OS の確認で
+/// ［両方残す］・無人モードの KeepBoth）で `a (2).txt` に着地する。記録の `dest` が `a.txt` の
+/// ままだと、次の Undo が**利用者の `a.txt` の方**をごみ箱へ送る。
+///
+/// 前向きの配置の名前（`placements.dest_names`。出所キー）も着地の名前へそろえる——次の
+/// やり直しがまた `a.txt` を狙って利用者のファイルと衝突しないように（[`rebuild_move_landings`]
+/// と同じ理由）。大小文字だけの違いは同じ着地とみなして触らない。実績に現れない項目（降下で
+/// 子を運んだ等）は記録のまま。
+fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> OperationRecord {
+    let OperationRecord::Copy {
+        src_fs,
+        dest_fs,
+        dest_dir,
+        mut items,
+        mut placements,
+    } = record
+    else {
+        return record;
+    };
+    let actual = actual_index(info);
+    for (src, dest) in &mut items {
+        let Some(at) = actual.get(src.as_path()) else {
+            continue;
+        };
+        if crate::infrastructure::path_identity::same_path(at, dest) {
+            continue;
+        }
+        *dest = (*at).clone();
+        if let Some(name) = path_name(&dest_fs, dest) {
+            placements.dest_names.insert(src.clone(), name);
+        }
+    }
+    OperationRecord::Copy {
+        src_fs,
+        dest_fs,
+        dest_dir,
+        items,
+        placements,
     }
 }
 
@@ -1540,7 +1588,8 @@ fn rekey_all<V>(map: &mut HashMap<PathBuf, V>, renames: &[(PathBuf, PathBuf)]) {
 ///
 /// 記録済みの `tag_changes` は計画どおりの着地で組まれている。リネームの戻し・やり直しが衝突回避で
 /// 別名に着地したら、その項目の着地側キーを実名へ直す（[`tag_follow::retarget_landings`]。
-/// 移動は [`tag_follow::retarget_move_landings`]、#2499）。当てる
+/// 移動は [`tag_follow::retarget_move_landings`]、#2499。コピーのやり直しは
+/// [`tag_follow::retarget_copy_landings`]、#2514）。当てる
 /// 変更（`follow_tags`）と積み直す変更（`apply_completion`）の両方がここを通る——片方だけ直すと、
 /// 次の Undo / Redo が直していない側のキーを動かす。
 fn history_tag_changes(
@@ -1572,6 +1621,26 @@ fn history_tag_changes(
             })
             .collect();
         return tag_follow::retarget_move_landings(&entry.tag_changes, &landings, !undo);
+    }
+    // コピーのやり直しも衝突回避で別名に着地する（#2514）。写したタグは実際の着地へ当てる
+    // ——記録どおりだと、計画上の宛先に居る利用者の同名ファイルにタグが付く。やり直しは `src` を
+    // 送って `dest` へ着く。戻し（宛先のごみ箱送り）は着地を作らない。
+    if !undo && let OperationRecord::Copy { items, .. } = &entry.record {
+        let landings: Vec<tag_follow::MoveLanding> = items
+            .iter()
+            .filter_map(|(src, dest)| {
+                let at = actual.get(src.as_path())?;
+                // 大小文字だけの違いは同じ着地（`rebuild_copy_landings` と同じ見方）。移動は
+                // 記録の作り直しが綴りの違いも別名として扱う（#2507）ので、ここだけ先に落とす。
+                (!crate::infrastructure::path_identity::same_path(at, dest)).then(|| {
+                    tag_follow::MoveLanding {
+                        planned: dest.clone(),
+                        actual: (*at).clone(),
+                    }
+                })
+            })
+            .collect();
+        return tag_follow::retarget_copy_landings(&entry.tag_changes, &landings);
     }
     let landing = |from: &Path, depart_name: &str, planned: &str| {
         let actual = actual
@@ -1705,7 +1774,9 @@ enum HistoryOutcome {
 /// Undo（`undo = true`）/ Redo の完了を、記録の動かし方へ分類する（#2358）。
 ///
 /// 成功は記録の全体が動いた（`Whole`）。ただし移動は成功でも［スキップ］した項目が残れば分ける
-/// （#2502。出所が残った成功と、実績が記録の項目より細かい成功は `Whole`）。
+/// （#2502。出所が残った成功と、実績が記録の項目より細かい成功は `Whole`）。コピーのやり直しも
+/// 同じく成功でも分ける（#2514。実績が記録の項目より細かい成功も分け、降りたフォルダーは
+/// Redo 側に残す）。
 ///
 /// 失敗のとき、たとえば `BatchRename` は実績
 /// （`TransferUndoInfo::items`）から**項目ごとの済み／未済**が分かる。前向きの一括リネームが
@@ -1750,6 +1821,17 @@ fn split_history_outcome(
         && !(success && (info.move_source_retained || !reported_per_item(items, undo, info)))
     {
         return split_move(entry, undo, info);
+    }
+    // コピーのやり直しも**成功でも分ける**（#2514）——上書きの確認で［スキップ］した項目は成功で
+    // 返り、実績に載らない。全体を Undo 側へ移すと、スキップした項目の宛先（利用者の同名
+    // ファイル）が取り消しの対象に残り、次の `Z` がそれをごみ箱へ送る。実績が記録の項目より
+    // 細かい成功（無人モードが衝突したフォルダーへ降りた）も分ける——同じジョブでスキップした
+    // 最上位のファイルが混ざりうる。降りたフォルダーは済みにせず Redo 側に残す（`split_copy`）。
+    // 全体を移すと、記録の宛先＝利用者の既存フォルダーを次の `Z` が中身ごとごみ箱へ送る。
+    if let (false, true, OperationRecord::Copy { .. }, Some(info)) =
+        (undo, success, &entry.record, info)
+    {
+        return split_copy(entry, false, info);
     }
     if success {
         return HistoryOutcome::Whole;
@@ -2215,7 +2297,8 @@ fn split_shortcut_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> History
     }
 }
 
-/// コピーの Undo / Redo が失敗で終わったときの記録の分け方（Undo #2495 / Redo #2513）。
+/// コピーの Undo / Redo が一部の項目だけで終わったときの記録の分け方（Undo #2495 / Redo #2513・
+/// 成功でも［スキップ］した項目が残るとき #2514）。
 ///
 /// **Undo**: 生成した宛先のうち、ごみ箱へ送れたものを Redo 側へ、残ったものを Undo 側へ分ける
 /// （理由は [`split_duplicate`] の Undo と同じ）。済みの判定は削除ジョブの `deleted_paths`。
@@ -2224,9 +2307,9 @@ fn split_shortcut_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> History
 /// 載せる。記録の全体を Redo 側へ戻すと、**作り直した宛先はどの記録にも載らず取り消せない**うえ、
 /// 次のやり直しがその宛先と衝突する（複製の Redo #2487 と同じ型）。作り直せた分を Undo 側へ、
 /// 残りを Redo 側へ分ける。済みの判定は実績の左——やり直しへ渡した出所 `src` で、渡したパスの
-/// まま返る（[`split_move`] の Redo と同じ）。ただし着地（実績の右）が記録の宛先と違う項目
-/// （衝突回避の別名）は済みにしない——記録の宛先を作り直すまで（#2514）、そこを取り消し対象に
-/// 載せると利用者の同名ファイルを指す。
+/// まま返る（[`split_move`] の Redo と同じ）。着地（実績の右）が記録の宛先と違う項目
+/// （衝突回避の別名）も済みで、Undo へ積む前に [`rebuild_copy_landings`] が宛先を着地へ直す。
+/// 上書きの確認で［スキップ］した項目は成功でも実績に載らず、残り（Redo 側）になる（#2514）。
 ///
 /// 前向きの配置 `placements`（出所キー）は項目と一緒に動かす——やり直しが同じ配置で運び直す。
 /// タグの写し（`Copied`）は区切り `tag_spans` で振り分ける（[`partition_tag_changes`]）。キーの
@@ -2250,17 +2333,16 @@ fn split_copy(entry: &HistoryEntry, undo: bool, info: &TransferUndoInfo) -> Hist
             .map(|(_, dest)| trashed.contains(dest.as_path()))
             .collect()
     } else {
-        // 記録の宛先と違う名前に着地した項目は「済み」にしない（Redo 側へ残す）。Copy の記録は
-        // 実績で作り直さない（#2514）ので、済みにすると計画上の宛先——衝突した利用者の同名
-        // ファイル——が Undo の対象に載り、次の `Z` がそれをごみ箱へ送る。
+        // 別名に着地した項目も済み。済んだ側は Undo へ積む前に `rebuild_redo_record` が宛先を
+        // 着地へ作り直す（#2514）。済みは**出所自身が実績に載った項目だけ**。無人モードが
+        // 衝突したフォルダーへ降りると、実績の左はその配下（子）になるが、それを済みにしては
+        // いけない——記録の宛先は利用者の既存フォルダーで、次の `Z` が利用者の中身ごとごみ箱へ
+        // 送る（PR#2520 レビュー P1）。降りたフォルダーは Redo 側に残す（運んだ子は取り消しの
+        // 対象に載らない。記録を子へ展開するのは別 Issue）。
         let actual = actual_index(info);
         items
             .iter()
-            .map(|(src, dest)| {
-                actual.get(src.as_path()).is_some_and(|landed| {
-                    crate::infrastructure::path_identity::same_path(landed, dest)
-                })
-            })
+            .map(|(src, _)| actual.contains_key(src.as_path()))
             .collect()
     };
     if let Some(outcome) = whole_or_unchanged(&is_done) {
@@ -3053,8 +3135,8 @@ impl UndoState {
             // 項目ごとの済み／未済が実績から分かる記録（一括リネーム・リンクの Undo・複製・
             // 一括作成とショートカットの Undo・移動とコピー）の部分失敗は、前向きが部分成功を実績の 1 バッチ
             // として積む（`build_batch_rename_record`）のと対称に、実際に動いた分だけが向こうの
-            // スタックへ移り、残りが元のスタックに残る（#2358 / #2492 / #2495 / #2513）。移動は成功でも、
-            // ［スキップ］した項目が残れば同じく分かれる（#2502）。判定は `follow_tags` と同じ
+            // スタックへ移り、残りが元のスタックに残る（#2358 / #2492 / #2495 / #2513）。移動とコピーの
+            // やり直しは成功でも、［スキップ］した項目が残れば同じく分かれる（#2502 / #2514）。判定は `follow_tags` と同じ
             // `split_history_outcome`。
             JobHistoryContext::Undo(done) => {
                 let to_redo = |done: HistoryEntry| {
@@ -3247,8 +3329,8 @@ impl UndoController {
         //
         // 当てる範囲は `apply_completion` と同じ `split_history_outcome` で決める（片方だけだと
         // スタックとタグがずれる。`history_tag_changes` と同じ理由）。部分だけ動いた（`Partial`。
-        // 部分失敗と、［スキップ］が残った移動の成功 #2502）は、実際に動いた項目の分だけ当てる
-        // （#2358 / #2492）。
+        // 部分失敗と、［スキップ］が残った移動・コピーのやり直しの成功 #2502 / #2514）は、実際に
+        // 動いた項目の分だけ当てる（#2358 / #2492）。
         let applicable = |e: &HistoryEntry, reverse: bool| {
             let changes = match split_history_outcome(e, reverse, success, undo_info) {
                 HistoryOutcome::Whole => history_tag_changes(e, reverse, undo_info),
@@ -10060,46 +10142,191 @@ mod tests {
         assert_eq!(rest.tag_spans, Some(vec![1, 2]));
     }
 
-    /// #2513: 別名（`a2 (2).txt`）に着地した項目は済みにせず Redo 側へ残す。済みにすると記録の
-    /// 宛先 `a2.txt`（衝突した利用者のファイル）が Undo に載り、次の `Z` がそれをごみ箱へ送る。
-    /// 大小文字だけの違いは同じ着地とみなす。
+    /// #2513 / #2514: 部分失敗のやり直しで別名（`a2 (2).txt`）に着地した項目も済みで、Undo へ
+    /// 積む記録の宛先は着地へ作り直す。記録の宛先 `a2.txt`（衝突した利用者のファイル）のまま
+    /// だと、次の `Z` がそれをごみ箱へ送る。大小文字だけの違いは同じ着地とみなして書き換えない。
     #[test]
-    fn partial_copy_redo_keeps_items_that_landed_under_another_name() {
-        let entry = copy3(Vec::new(), None);
+    fn partial_copy_redo_rebuilds_items_that_landed_under_another_name() {
         let mut info = copy_redo_progress(&[]);
         info.items = vec![
             (src_of(0), PathBuf::from("C:\\DST\\A1.TXT")),
             (src_of(1), PathBuf::from("C:\\dst\\a2 (2).txt")),
         ];
-        let HistoryOutcome::Partial { done, rest } =
-            split_history_outcome(&entry, false, false, Some(&info))
-        else {
-            panic!("Partial が返るべき");
-        };
-        assert_eq!(copy_items(&done), vec![(src_of(0), dest_of(0))]);
-        assert_eq!(
-            copy_items(&rest),
-            vec![(src_of(1), dest_of(1)), (src_of(2), dest_of(2))]
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(copy3(Vec::new(), None)),
+            false,
+            Some(info),
         );
+        assert_eq!(
+            copy_items(&s.undo_stack[0]),
+            vec![
+                (src_of(0), dest_of(0)),
+                (src_of(1), PathBuf::from("C:\\dst\\a2 (2).txt")),
+            ]
+        );
+        assert_eq!(copy_items(&s.redo_stack[0]), vec![(src_of(2), dest_of(2))]);
     }
 
     /// #2513: 1 件も作り直せなかったら記録はそのまま Redo 側へ、全件作り直せていたら全体を
-    /// Undo 側へ。成功は分けない（［スキップ］の扱いは #2514）。
+    /// Undo 側へ。成功でも同じ（#2514）。
     #[test]
     fn copy_redo_none_or_all_redone_is_not_split() {
         let entry = copy3(Vec::new(), None);
-        assert!(matches!(
-            split_history_outcome(&entry, false, false, Some(&copy_redo_progress(&[]))),
-            HistoryOutcome::Unchanged
-        ));
-        assert!(matches!(
-            split_history_outcome(&entry, false, false, Some(&copy_redo_progress(&[0, 1, 2]))),
-            HistoryOutcome::Whole
-        ));
-        assert!(matches!(
-            split_history_outcome(&entry, false, true, Some(&copy_redo_progress(&[0]))),
-            HistoryOutcome::Whole
-        ));
+        for success in [false, true] {
+            assert!(matches!(
+                split_history_outcome(&entry, false, success, Some(&copy_redo_progress(&[]))),
+                HistoryOutcome::Unchanged
+            ));
+            assert!(matches!(
+                split_history_outcome(
+                    &entry,
+                    false,
+                    success,
+                    Some(&copy_redo_progress(&[0, 1, 2]))
+                ),
+                HistoryOutcome::Whole
+            ));
+        }
+    }
+
+    // ─── #2514 コピーの Redo の［スキップ］と別名着地 ─────────────────────────
+
+    /// #2514: 上書きの確認で［スキップ］した項目（1 番）は、やり直しが成功で返っても実績に載らない。
+    /// 作り直せた宛先（0・2 番）だけが Undo へ、スキップした項目は Redo に残る。全体を Undo へ
+    /// 移すと、1 番の宛先——スキップの原因になった利用者の同名ファイル——を次の `Z` がごみ箱へ送る。
+    #[test]
+    fn copy_redo_skip_on_success_keeps_the_skipped_item_on_redo() {
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(copy3(Vec::new(), None)),
+            true,
+            Some(copy_redo_progress(&[0, 2])),
+        );
+        let (_, undo_paths) = target_paths(&s.undo_stack[0].record, HistoryDirection::Undo)
+            .expect("Copy は対象を持つ");
+        assert_eq!(undo_paths, vec![dest_of(0), dest_of(2)]);
+        assert_eq!(copy_items(&s.redo_stack[0]), vec![(src_of(1), dest_of(1))]);
+    }
+
+    /// #2514: 無人モードのやり直しが衝突したフォルダー（0 番）へ降りて子を運び、同じジョブで
+    /// 最上位のファイル（1 番）をスキップした。実績が記録の項目より細かい成功でも分ける——
+    /// 全体を Undo へ移すと、1 番の宛先（利用者の同名ファイル）を次の `Z` がごみ箱へ送る
+    /// （セルフレビュー medium）。降りたフォルダーも済みにしない——記録の宛先は利用者の既存
+    /// フォルダーで、Undo に載せると次の `Z` が利用者の中身ごとごみ箱へ送る（PR#2520 レビュー
+    /// P1）。成功でも失敗でも同じ。
+    #[test]
+    fn copy_redo_descended_folder_and_skipped_file_stay_on_redo() {
+        let mut info = copy_redo_progress(&[2]);
+        info.items
+            .push((src_of(0).join("x.txt"), dest_of(0).join("x.txt")));
+        for success in [true, false] {
+            let mut s = UndoState::default();
+            complete_history(
+                &mut s,
+                JobHistoryContext::Redo(copy3(Vec::new(), None)),
+                success,
+                Some(info.clone()),
+            );
+            let (_, undo_paths) = target_paths(&s.undo_stack[0].record, HistoryDirection::Undo)
+                .expect("Copy は対象を持つ");
+            assert_eq!(undo_paths, vec![dest_of(2)], "success={success}");
+            assert_eq!(
+                copy_items(&s.redo_stack[0]),
+                vec![(src_of(0), dest_of(0)), (src_of(1), dest_of(1))],
+                "success={success}"
+            );
+        }
+    }
+
+    /// #2514: ［スキップ］で分けた成功でも、写したタグは済んだ側だけを着地へ直して当て、区切りを
+    /// 保って Undo へ積む。スキップした項目の写しは Redo 側に残る（利用者のファイルへ当てない）。
+    #[test]
+    fn copy_redo_skip_retargets_tags_only_on_the_done_side() {
+        let copied = |p: &Path| TagKeyChange::Copied {
+            to: path_key(p),
+            tags: Vec::new(),
+        };
+        let entry = HistoryEntry {
+            tag_changes: (0..3).map(|i| copied(&dest_of(i))).collect(),
+            tag_spans: Some(vec![1, 1, 1]),
+            ..copy3(Vec::new(), None)
+        };
+        let landed = PathBuf::from("C:\\dst\\a1 (2).txt");
+        let mut info = copy_redo_progress(&[0, 2]);
+        info.items[0].1 = landed.clone();
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
+        let done = &s.undo_stack[0];
+        assert_eq!(done.tag_changes, vec![copied(&landed), copied(&dest_of(2))]);
+        assert_eq!(done.tag_spans, Some(vec![1, 1]));
+        let rest = &s.redo_stack[0];
+        assert_eq!(rest.tag_changes, vec![copied(&dest_of(1))]);
+        assert_eq!(rest.tag_spans, Some(vec![1]));
+    }
+
+    /// #2514: やり直しが別名（`a2 (2).txt`）に着地したら、次の Undo の対象は着地のパスになり、
+    /// 前向きの配置の名前も着地へそろう（次の `Y` がまた `a2.txt` を狙って利用者のファイルと
+    /// 衝突しない）。他の項目の配置はそのまま。
+    #[test]
+    fn copy_redo_landing_under_another_name_is_rebuilt_to_the_landing() {
+        let mut info = copy_redo_progress(&[0, 1, 2]);
+        info.items[1].1 = PathBuf::from("C:\\dst\\a2 (2).txt");
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(copy3(Vec::new(), None)),
+            true,
+            Some(info),
+        );
+        assert!(s.redo_stack.is_empty());
+        let (_, undo_paths) = target_paths(&s.undo_stack[0].record, HistoryDirection::Undo)
+            .expect("Copy は対象を持つ");
+        assert_eq!(
+            undo_paths,
+            vec![dest_of(0), PathBuf::from("C:\\dst\\a2 (2).txt"), dest_of(2)]
+        );
+        let OperationRecord::Copy { placements, .. } = &s.undo_stack[0].record else {
+            panic!("Copy が返るべき");
+        };
+        assert_eq!(
+            placements.dest_names.get(&src_of(1)).map(String::as_str),
+            Some("a2 (2).txt")
+        );
+        assert_eq!(
+            placements.dest_names.get(&src_of(2)).map(String::as_str),
+            Some("n3.txt")
+        );
+        assert!(!placements.dest_names.contains_key(&src_of(0)));
+    }
+
+    /// #2514: やり直しが別名に着地したら、写したタグを着地のキーへ当て、Undo へ積む変更も同じ
+    /// ものにする。記録どおり `a2.txt` へ当てると、利用者の同名ファイルに写しのタグが付く。
+    #[test]
+    fn copy_redo_retargets_copied_tags_to_the_actual_landing() {
+        let copied = |p: &Path| TagKeyChange::Copied {
+            to: path_key(p),
+            tags: Vec::new(),
+        };
+        let entry = HistoryEntry {
+            tag_changes: (0..3).map(|i| copied(&dest_of(i))).collect(),
+            tag_spans: Some(vec![1, 1, 1]),
+            ..copy3(Vec::new(), None)
+        };
+        let mut info = copy_redo_progress(&[0, 1, 2]);
+        let landed = PathBuf::from("C:\\dst\\a2 (2).txt");
+        info.items[1].1 = landed.clone();
+        let expected = vec![copied(&dest_of(0)), copied(&landed), copied(&dest_of(2))];
+        assert_eq!(history_tag_changes(&entry, false, Some(&info)), expected);
+
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
+        assert_eq!(
+            s.undo_stack.last().expect("Undo へ積まれる").tag_changes,
+            expected
+        );
     }
 
     // ─── #2499 移動の Undo / Redo が別名に着地したときのタグ ─────────────────
