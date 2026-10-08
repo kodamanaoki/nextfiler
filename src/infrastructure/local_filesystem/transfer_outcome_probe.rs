@@ -752,6 +752,121 @@ fn probe_choosing_skip_in_the_error_ui() {
     assert!(dst.join("ok.txt").exists(), "他の項目は運ばれていること");
 }
 
+/// **移動でエラー UI の「スキップ」を選んだ項目は、アプリの実績（`dests`）に載ってはいけない**
+/// （#2502）。
+///
+/// スキップは成功で返る（`probe_choosing_skip_in_the_error_ui`）。成功時の組み立ては捕捉漏れを
+/// 「運べた」と推定する（`Uncaptured::AssumeTransferred`）ので、スキップと名乗った項目まで
+/// 推定に巻き込むと、移動の Undo / Redo が記録ごと向こう側へ移り、次の操作の投入前チェックで
+/// 記録が破棄される。**アプリの経路（`transfer::move_items_partial`）そのもの**を測る。
+///
+/// 出所を共有無しで開いたままにして、同じボリューム内の移動（＝改名）を共有違反で止める。
+#[test]
+#[ignore = "実 FS とシェルを動かすライブ検証"]
+fn probe_choosing_skip_in_the_error_ui_while_moving() {
+    use crate::infrastructure::local_filesystem::transfer::{ConflictHandling, move_items_partial};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::mpsc;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetWindowThreadProcessId, PostMessageW, WM_COMMAND,
+    };
+
+    /// 「スキップ(&S)」の id（実測。`probe_error_ui_children`）。
+    const IDSKIP: usize = 7;
+
+    let (_tmp, src, dst) = fixture("locked.txt");
+    let hold = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(src.join("locked.txt"))
+        .expect("出所を排他で開けること");
+
+    let (tid_tx, tid_rx) = mpsc::channel::<u32>();
+    let srcs = vec![src.join("ok.txt"), src.join("locked.txt")];
+    let dst2 = dst.clone();
+    let worker = std::thread::spawn(move || {
+        let _com = ComScope::new();
+        // SAFETY: 現在のスレッド ID を取るだけ。
+        let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        let _ = tid_tx.send(tid);
+        // **Undo の戻し転送と同じ既定の扱い**（確認もエラー UI も出る）。
+        move_items_partial(&srcs, None, &dst2, None, None, None, ConflictHandling::ASK)
+    });
+
+    let tid = tid_rx.recv().expect("worker のスレッド ID");
+    let class: Vec<u16> = "#32770\0".encode_utf16().collect();
+    let pressed = std::cell::Cell::new(false);
+    crate::tests::wait::until(
+        || {
+            let mut prev: Option<HWND> = None;
+            loop {
+                // SAFETY: クラス名は null 終端 UTF-16。親 None ＝ トップレベルを走査。
+                match unsafe { FindWindowExW(None, prev, PCWSTR(class.as_ptr()), PCWSTR::null()) } {
+                    Ok(h) if !h.is_invalid() => {
+                        // SAFETY: `h` は有効なウィンドウ。**このワーカーのダイアログだけ**を押す。
+                        if unsafe { GetWindowThreadProcessId(h, None) } == tid {
+                            // SAFETY: `h` は有効。モーダルループの外からなので Post。
+                            unsafe {
+                                let _ =
+                                    PostMessageW(Some(h), WM_COMMAND, WPARAM(IDSKIP), LPARAM(0));
+                            }
+                            pressed.set(true);
+                            break;
+                        }
+                        prev = Some(h);
+                    }
+                    _ => break,
+                }
+            }
+            pressed.get() || worker.is_finished()
+        },
+        "シェルのエラー UI、または転送の完了",
+    );
+    let (outcome, result) = worker.join().expect("worker");
+    drop(hold);
+    println!("\n=== skip in the error UI while moving ===");
+    println!("  「スキップ」を押したか: {}", pressed.get());
+    println!("  result = {result:?}");
+    for d in &outcome.dests {
+        println!(
+            "  dest: {:?} -> {:?} overwrote={}",
+            d.src, d.dest, d.overwrote
+        );
+    }
+    for u in &outcome.unfinished {
+        println!("  unfinished: {:?} {:?}", u.src, u.kind);
+    }
+
+    assert!(pressed.get(), "エラー UI が出て「スキップ」を押せること");
+    assert!(
+        result.is_ok(),
+        "スキップを選んだ移動は成功で返ること: {result:?}"
+    );
+    assert!(dst.join("ok.txt").exists(), "他の項目は運ばれていること");
+    assert!(
+        src.join("locked.txt").exists(),
+        "スキップした項目は出所に残ること"
+    );
+    assert!(
+        outcome
+            .dests
+            .iter()
+            .all(|d| d.src.file_name() != Some(std::ffi::OsStr::new("locked.txt"))),
+        "スキップした項目が「運べた」として実績に載っている: {:?}",
+        outcome.dests
+    );
+    assert!(
+        outcome
+            .dests
+            .iter()
+            .any(|d| d.src.file_name() == Some(std::ffi::OsStr::new("ok.txt"))),
+        "運べた項目は実績に載ること: {:?}",
+        outcome.dests
+    );
+}
+
 /// **既存フォルダーへマージしたとき、その器は「運べた」と名乗るのか。**
 ///
 /// 「成功 hr ＋ 実宛先なし ⇒ スキップ」という判定（`classify_post_item`）が広すぎないかの
