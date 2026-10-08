@@ -195,7 +195,8 @@ pub struct MoveLanding {
 /// （#2499）。[`retarget_landings`] の移動版。
 ///
 /// 移動は親が変わるので、出発側の名前から頂点を導く [`retarget_landings`] は使えない。頂点は
-/// **着地側のキーの祖先（自身を含む）のうち、FS 境界パスが計画上の着地と一致するもの**で特定する
+/// **着地側のキーの祖先（自身を含む）のうち、FS 境界パスが計画上の着地と一致するもの**（物理パスは
+/// 大小文字を畳む）で特定する
 /// ——名前だけで探すと、同じ名前の入れ子（`a\a\f.txt`）や同じ名前の祖先で取り違える。頂点自身に
 /// 変更が無くても（未タグのフォルダーの配下だけにタグがある）、配下のキーの祖先として見つかる。
 ///
@@ -217,9 +218,15 @@ pub fn retarget_move_landings(
         .filter(|l| l.planned != l.actual && same_parent(&l.planned, &l.actual))
         .filter_map(|l| {
             let name = l.actual.file_name()?.to_string_lossy().into_owned();
+            // 記録は着地の作り直し（`rebuild_move_landings`）で実体の綴りになるが、キーは前回の
+            // 付け替えで利用者の綴りのまま残る。物理パスは大小文字を畳んで照合する。
+            let planned_url = boundary_url(&l.planned);
             let top = changes.iter().filter_map(land).find_map(|key| {
                 key_and_ancestors(&key)
-                    .find(|a| VirtualPath::from_string(a).fs_boundary_path() == l.planned)
+                    .find(|a| {
+                        VirtualPath::from_string(a).fs_boundary_path() == l.planned
+                            || same_location(a, &planned_url)
+                    })
                     .map(str::to_string)
             })?;
             let actual = renamed_identity_key(&top, &name)?;
@@ -233,11 +240,15 @@ pub fn retarget_move_landings(
 /// 実際の着地はシェルが実体の綴り（`C:\Work\a (2).txt`）で返し、記録は利用者が開いた綴り
 /// （`c:\work\a.txt`）のことがある。
 fn same_parent(a: &Path, b: &Path) -> bool {
-    let url = |p: &Path| VirtualPath::from_string(&p.to_string_lossy()).to_canonical_url();
     match (a.parent(), b.parent()) {
-        (Some(x), Some(y)) => x == y || same_location(&url(x), &url(y)),
+        (Some(x), Some(y)) => x == y || same_location(&boundary_url(x), &boundary_url(y)),
         (x, y) => x == y,
     }
+}
+
+/// 境界パスを正規 URL へ（[`same_location`] で比べるため）。
+fn boundary_url(p: &Path) -> String {
+    VirtualPath::from_string(&p.to_string_lossy()).to_canonical_url()
 }
 
 /// 変更列の着地側（`landing_is_to` なら `to`、でなければ `from`）のキーを、`tops`（計画上の
@@ -1440,6 +1451,22 @@ mod tests {
                 false
             ),
             vec![moved(r"c:\work\a (2).txt", r"C:\dst\a.txt")]
+        );
+    }
+
+    /// #2499（PR#2505 レビュー P2）: 記録は着地の作り直しで実体の綴り（`C:\Work\a (2).txt`）に
+    /// なるが、タグのキーは前回の付け替えで利用者の綴り（`c:/work/…`）のまま。次の衝突でも頂点を
+    /// 見つけて直す——厳密比較だと素通りし、利用者の同名の `a (2).txt` にタグが付く。
+    #[test]
+    fn retarget_move_landings_finds_a_top_whose_key_is_spelled_differently() {
+        let changes = vec![moved(r"c:\work\a (2).txt", r"C:\dst\a.txt")];
+        assert_eq!(
+            retarget_move_landings(
+                &changes,
+                &[move_landing(r"C:\Work\a (2).txt", r"C:\Work\a (3).txt")],
+                false
+            ),
+            vec![moved(r"c:\work\a (3).txt", r"C:\dst\a.txt")]
         );
     }
 

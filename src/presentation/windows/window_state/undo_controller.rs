@@ -9729,6 +9729,65 @@ mod tests {
         );
     }
 
+    /// #2499（PR#2505 レビュー P2）: 小文字で開いた `c:\work\a.txt` の移動を Undo して、シェルが
+    /// 実体の綴り `C:\Work\a (2).txt` へ戻す → Redo（衝突なし）→ 戻し先に `a (2).txt` を作って
+    /// もう一度 Undo（`C:\Work\a (3).txt`）。記録は作り直しで実体の綴りになり、タグのキーは
+    /// 利用者の綴りのまま——2 回目の Undo でも付け替えが着地へ届く。
+    #[test]
+    fn move_undo_redo_undo_with_a_differently_spelled_parent_keeps_following_the_landing() {
+        let src = PathBuf::from("c:\\work\\a.txt");
+        let dest = PathBuf::from("C:\\dst\\a.txt");
+        let entry = HistoryEntry {
+            record: OperationRecord::Move {
+                src_fs: local_fs(),
+                dest_fs: local_fs(),
+                dest_dir: PathBuf::from("C:\\dst"),
+                items: vec![(src.clone(), dest.clone())],
+                src_parent: PathBuf::from("c:\\work"),
+                placements: ItemPlacements::default(),
+                undo_placements: ItemPlacements::default(),
+                acl_snapshots: Vec::new(),
+            },
+            tag_changes: vec![moved_keys("c:\\work\\a.txt", "C:\\dst\\a.txt")],
+            tag_spans: Some(vec![1]),
+        };
+        let info = |from: &Path, to: &str| {
+            let mut info = renamed_info(0, false);
+            info.items = vec![(from.to_path_buf(), PathBuf::from(to))];
+            info
+        };
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Undo(entry),
+            true,
+            Some(info(&dest, "C:\\Work\\a (2).txt")),
+        );
+        let redo = s.redo_stack.pop().expect("Redo へ積まれる");
+        assert_eq!(
+            move_items(&redo),
+            vec![(PathBuf::from("C:\\Work\\a (2).txt"), dest.clone())],
+            "前提: 記録は実体の綴りへ作り直される"
+        );
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(redo),
+            true,
+            Some(info(Path::new("C:\\Work\\a (2).txt"), "C:\\dst\\a.txt")),
+        );
+        let undo = s.undo_stack.pop().expect("Undo へ積まれる");
+        complete_history(
+            &mut s,
+            JobHistoryContext::Undo(undo),
+            true,
+            Some(info(&dest, "C:\\Work\\a (3).txt")),
+        );
+        assert_eq!(
+            s.redo_stack.last().expect("Redo へ積まれる").tag_changes,
+            vec![moved_keys("c:\\work\\a (3).txt", "C:\\dst\\a.txt")]
+        );
+    }
+
     /// #2499: 部分失敗でも、運べた側（`done`）の付け替えを着地へ向けて当てる。運べなかった
     /// 項目の付け替えは元のスタックに記録どおり残る。
     #[test]
