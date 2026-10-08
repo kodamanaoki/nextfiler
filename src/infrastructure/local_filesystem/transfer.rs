@@ -895,7 +895,7 @@ fn transfer_items(
     //
     // **畳むのは 1 回だけ**。`match_key` は 1 件ごとに `GetLongPathNameW` を呼ぶので、
     // 900 件スキップした転送で 2 度組むとそのぶん往復が増える。
-    let folded = fold_verdicts(&verdicts.borrow());
+    let (folded, folded_keys) = fold_verdicts_keyed(&verdicts.borrow());
     let sink_unfinished = unfinished_from_verdicts(&folded, &top_levels, &dest);
     // 置き場所は**シェルが実際に作った宛先**から導く（#2257。[`ShellPlacements`]）。
     let captured = captured.borrow();
@@ -967,9 +967,8 @@ fn transfer_items(
             Err(e),
         ),
         None => {
-            // 成功時の推定から**届かなかったと名乗った項目**を外す（#2502）。キー化は届かな
-            // かった件数ぶんだけ（運べた項目は数えない）。
-            let not_arrived = not_arrived_keys(&folded);
+            // 成功時の推定から**届かなかったと名乗った項目**を外す（#2502）。キーは畳んだときのもの。
+            let not_arrived = not_arrived_keys(&folded, &folded_keys);
             (
                 build_outcomes(
                     intended,
@@ -1006,7 +1005,19 @@ fn transfer_items(
 pub(super) fn fold_verdicts(
     raw: &[(PathBuf, PostItemVerdict, u32)],
 ) -> Vec<(PathBuf, PostItemVerdict, u32)> {
+    fold_verdicts_keyed(raw).0
+}
+
+/// 畳んだ顛末 1 件 `(出所, 顛末, hr)`。
+type FoldedVerdict = (PathBuf, PostItemVerdict, u32);
+
+/// [`fold_verdicts`] の本体。畳んだ列と**同順・同数の照合キー**も返す——キー化は 1 件ごとに
+/// `GetLongPathNameW` を呼ぶので、後段（[`not_arrived_keys`]）が組み直さずに使い回す（#2502）。
+fn fold_verdicts_keyed(
+    raw: &[(PathBuf, PostItemVerdict, u32)],
+) -> (Vec<FoldedVerdict>, Vec<Vec<u16>>) {
     let mut order: Vec<(PathBuf, PostItemVerdict, u32)> = Vec::new();
+    let mut keys: Vec<Vec<u16>> = Vec::new();
     let mut index: std::collections::HashMap<Vec<u16>, usize> = std::collections::HashMap::new();
     for (src, verdict, hr) in raw {
         let key = match_key(src);
@@ -1014,12 +1025,13 @@ pub(super) fn fold_verdicts(
             // 後から来たイベントで**上書きする**（最後が本当の結末）。
             Some(&at) => order[at] = (src.clone(), *verdict, *hr),
             None => {
-                index.insert(key, order.len());
+                index.insert(key.clone(), order.len());
                 order.push((src.clone(), *verdict, *hr));
+                keys.push(key);
             }
         }
     }
-    order
+    (order, keys)
 }
 
 /// 届かなかった項目に、**投入時トップレベルとの関係**を付ける（#1904）。
@@ -1556,13 +1568,18 @@ fn build_outcomes_keyed(
 /// スキップ（エラー UI の［スキップ］・`FOFX_KEEPNEWERFILE`）は成功で返るので、成功時の推定
 /// （[`Uncaptured::AssumeTransferred`]）の対象になる。そこから外すための材料。保留のまま結末が
 /// 来なかった項目（`Pending`）も外す——在ること≠届くこと（[`unfinished_from_verdicts`] と同じ規約）。
+///
+/// `keys` は `folded` と同順・同数の照合キー（[`fold_verdicts_keyed`]）。ここでキー化し直さない
+/// ——900 件スキップした転送で `GetLongPathNameW` の往復が倍になる。
 fn not_arrived_keys(
     folded: &[(PathBuf, PostItemVerdict, u32)],
+    keys: &[Vec<u16>],
 ) -> std::collections::HashSet<Vec<u16>> {
     folded
         .iter()
-        .filter(|(_, verdict, _)| *verdict != PostItemVerdict::Transferred)
-        .map(|(src, _, _)| match_key(src))
+        .zip(keys)
+        .filter(|((_, verdict, _), _)| *verdict != PostItemVerdict::Transferred)
+        .map(|(_, key)| key.clone())
         .collect()
 }
 
@@ -2886,12 +2903,16 @@ mod tests {
             PathBuf::from("C:\\d\\ok.txt"),
         )];
         // 大文字小文字の違う綴りで名乗っても同じ項目として外す（照合は `match_key`）。
-        let folded = vec![
+        // `skip.txt` は保留の後に結末が来る（最後のイベントで判定する）。
+        let raw = vec![
             ev("C:\\s\\ok.txt", PostItemVerdict::Transferred, 0),
+            ev("C:\\s\\skip.txt", PostItemVerdict::Pending, 0x0027_000B),
             ev("C:\\S\\SKIP.TXT", PostItemVerdict::Skipped, 0x0027_0005),
             ev("C:\\s\\pending.txt", PostItemVerdict::Pending, 0x0027_000B),
         ];
-        let not_arrived = not_arrived_keys(&folded);
+        let (folded, keys) = fold_verdicts_keyed(&raw);
+        assert_eq!(folded.len(), keys.len(), "キーは畳んだ列と同数であること");
+        let not_arrived = not_arrived_keys(&folded, &keys);
         let out = build_outcomes(
             items,
             &captured,
