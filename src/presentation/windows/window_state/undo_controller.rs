@@ -10834,6 +10834,57 @@ mod tests {
         );
     }
 
+    /// #2508: Google Drive からローカルへ移した項目の Undo は、戻し転送がクラウドへ作り直すので
+    /// ID が変わる（実績の着地は新しい裸の ID）。当てる付け替えも積み直す付け替えも新しい ID の
+    /// キーへ向ける——記録どおり旧 ID のキーへ戻すと、戻った実体にタグが付かず旧キーは残骸になる。
+    #[test]
+    fn move_undo_from_gdrive_rekeys_the_tag_to_the_new_id() {
+        let gd_key = |id: &str| {
+            crate::domain::virtual_path::VirtualPath::from_string(&format!("gdrive://{id}"))
+                .to_canonical_url()
+        };
+        let landed = PathBuf::from("C:\\dst\\a.txt");
+        let entry = HistoryEntry {
+            record: OperationRecord::Move {
+                src_fs: Arc::new(MockFileSystem::new(vec![])),
+                dest_fs: local_fs(),
+                dest_dir: PathBuf::from("C:\\dst"),
+                items: vec![(PathBuf::from("gdrive://old_a"), landed.clone())],
+                src_parent: PathBuf::from("gdrive://folder"),
+                placements: ItemPlacements::default(),
+                undo_placements: ItemPlacements::default(),
+                acl_snapshots: Vec::new(),
+            },
+            tag_changes: vec![TagKeyChange::Moved {
+                from: gd_key("old_a"),
+                to: path_key(&landed),
+                tags: Vec::new(),
+            }],
+            tag_spans: Some(vec![1]),
+        };
+        let mut info = renamed_info(0, false);
+        info.items = vec![(landed.clone(), PathBuf::from("new_a"))];
+        let expected = vec![TagKeyChange::Moved {
+            from: gd_key("new_a"),
+            to: path_key(&landed),
+            tags: Vec::new(),
+        }];
+        assert_eq!(history_tag_changes(&entry, true, Some(&info)), expected);
+
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Undo(entry), true, Some(info));
+        let redo = s.redo_stack.last().expect("Redo へ積まれる");
+        assert_eq!(
+            redo.tag_changes, expected,
+            "積み直す付け替えも新しい ID（次の Redo が新しい ID のキーから外す）"
+        );
+        assert_eq!(
+            move_items(redo),
+            vec![(PathBuf::from("new_a"), landed)],
+            "前提: 記録も新しい ID へ作り直される（次の戻しの計画上の着地は裸の ID）"
+        );
+    }
+
     /// #2499: やり直しが `C:\dst\a2 (2).txt` に着地したら、`to` 側を着地へ直して Undo へ積む。
     #[test]
     fn move_redo_retargets_tags_to_the_actual_landing() {
