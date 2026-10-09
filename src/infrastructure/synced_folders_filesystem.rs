@@ -36,8 +36,9 @@
 //!    `SyncDrive`、実測 `P:\`）で「ドライブ」側に出るので対象外。拾うのは「同期」機能の組
 //!    （ローカルフォルダー ⇔ pCloud のフォルダー）で、ローカル側は `%LOCALAPPDATA%\pCloud\data.db`
 //!    （SQLite・WAL）の `syncfolder.localpath` にしか無く、SyncRootManager にも載らない（実測）。
-//!    pCloud は稼働中ずっと DB を排他ロックで握るので `immutable=1` で開き直して読む。`Logged` が
-//!    `"False"`（サインアウト中）なら出さず、本体 `AppPath` の存在も先に確かめる。
+//!    pCloud は稼働中ずっと DB を排他ロックで握るので `immutable=1` で開き直して読む。サインアウト
+//!    しても組は DB に残るので、サインイン状態（稼働中は `Logged`、終了後は DB の `auth` の有無）を
+//!    見て、サインアウト中なら出さない。本体 `AppPath` の存在も先に確かめる。
 //!
 //! ## UI スレッドを止めない
 //!
@@ -580,21 +581,29 @@ const PCLOUD_KEY: &str = r"SOFTWARE\pCloud";
 /// 片方向・双方向を区別せずに出す）。
 const PCLOUD_SYNC_SQL: &str = "SELECT localpath FROM syncfolder";
 
+/// サインイン中に保存される認証の有無だけを見る SQL（値そのものは読まない）。実測で、サインイン
+/// したまま終了すると `setting` に `auth` が残り、サインアウトすると消える。
+const PCLOUD_AUTH_SQL: &str = "SELECT 1 FROM setting WHERE id = 'auth' AND value <> ''";
+
+/// pCloud がサインイン中（または、サインインしたまま終了した）か（純関数）。
+///
+/// `Logged`（REG_SZ）は稼働中だけ意味を持ち（実測: サインイン `"True"`・サインアウト `"False"`）、
+/// 終了すると、どちらから終了しても空文字になる。そのときは DB に認証が残っているかで決める
+/// （`has_auth` は必要なときだけ呼ぶ）。稼働中に DB を見ないのは、排他ロック越しの読み取りが
+/// WAL を見ないため。サインアウトしても同期の組は DB に残るので、この判定が無いと出続ける。
+pub(crate) fn pcloud_signed_in(logged: Option<&str>, has_auth: impl FnOnce() -> bool) -> bool {
+    match logged.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v.eq_ignore_ascii_case("false") => false,
+        _ => has_auth(),
+    }
+}
+
 /// pCloud の同期の組のローカル側から同期フォルダーを作る（純関数）。
 ///
-/// - 本体が無い（アンインストール後に設定と DB だけ残った）、または明示的にサインアウト中
-///   （`Logged` が `"False"`）なら空。終了中は `Logged` が空文字になるが、組のローカルフォルダーは
-///   実在し続けるので出す（値が無い版も出す）。
-/// - パスの `\\?\` 接頭辞は外し、空は捨てる。表示名は `pCloud - <フォルダー名>`（ブランド名なので
-///   i18n しない）。ドライブ直下などフォルダー名が無ければパスそのもの。
-pub(crate) fn pcloud_folders(
-    local_paths: Vec<String>,
-    logged: Option<&str>,
-    installed: bool,
-) -> Vec<SyncedFolder> {
-    if !installed || logged.is_some_and(|v| v.trim().eq_ignore_ascii_case("false")) {
-        return Vec::new();
-    }
+/// パスの `\\?\` 接頭辞は外し、空は捨てる。表示名は `pCloud - <フォルダー名>`（ブランド名なので
+/// i18n しない）。ドライブ直下などフォルダー名が無ければパスそのもの。
+pub(crate) fn pcloud_folders(local_paths: Vec<String>) -> Vec<SyncedFolder> {
     local_paths
         .into_iter()
         .filter_map(|raw| {
@@ -615,41 +624,54 @@ pub(crate) fn pcloud_folders(
         .collect()
 }
 
-/// pCloud の DB から同期の組のローカル側を読む。開けない・壊れている・表が無い等はすべて空。
+/// pCloud の DB で `sql` を実行し、各行の先頭 `cols` 列を返す。開けない・壊れている・表が無い等は `None`。
 ///
 /// pCloud は稼働中（サインアウト中も）DB を排他ロックで握り、読み取り専用でも `database is locked`
 /// になる（実測）。待っても解けないので待たずに諦め、ロックを無視する `immutable=1` で開き直す。
 /// こちらは WAL を読まないため、組を足してから pCloud がチェックポイントするまでの間はその組が
-/// 見えない（終了時には必ずチェックポイントされる）。
-fn read_pcloud_rows(db: &Path) -> Vec<String> {
-    let query = |db: winsqlite::Db| db.query_text_rows(PCLOUD_SYNC_SQL, 1);
+/// 見えない（終了時には必ずチェックポイントされる）。また、ロックを取らないので pCloud が
+/// チェックポイントで本体へ書き戻している最中に読むと、その回は壊れた DB として空になりうる
+/// （次の列挙で戻る。混ざった値は後段の存在確認で落ちる）。
+fn query_pcloud_db(db: &Path, sql: &str, cols: usize) -> Option<Vec<Vec<String>>> {
+    let query = |db: winsqlite::Db| db.query_text_rows(sql, cols);
     winsqlite::Db::open(db, winsqlite::SQLITE_OPEN_READONLY, 0)
         .and_then(query)
         .or_else(|| winsqlite::Db::open_immutable(db).and_then(query))
+}
+
+/// pCloud の DB から同期の組のローカル側を読む。読めなければ空。
+fn read_pcloud_rows(db: &Path) -> Vec<String> {
+    query_pcloud_db(db, PCLOUD_SYNC_SQL, 1)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|mut r| r.pop())
         .collect()
 }
 
+/// pCloud の DB に認証が保存されているか。読めなければ偽。
+fn pcloud_db_has_auth(db: &Path) -> bool {
+    query_pcloud_db(db, PCLOUD_AUTH_SQL, 1).is_some_and(|rows| !rows.is_empty())
+}
+
 /// pCloud の同期フォルダーを返す（存在確認はしない）。未導入・サインアウト中なら空。
 ///
-/// `SyncDrive`（実測 `P:\`）は仮想ドライブで「ドライブ」側に出るので使わない。
+/// `SyncDrive`（実測 `P:\`）は仮想ドライブで「ドライブ」側に出るので使わない。本体 `AppPath` が
+/// 無ければ（アンインストール後に設定と DB だけ残った）出さない。
 fn pcloud_roots() -> Vec<SyncedFolder> {
     let key = RegKey::open(HKEY_CURRENT_USER, PCLOUD_KEY);
     let installed = key
         .as_ref()
         .and_then(|k| k.read_string("AppPath"))
         .is_some_and(|p| Path::new(p.trim()).is_file());
-    if !installed {
-        return Vec::new();
-    }
-    let logged = key.as_ref().and_then(|k| k.read_string("Logged"));
     let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
         return Vec::new();
     };
-    let rows = read_pcloud_rows(&local.join("pCloud").join("data.db"));
-    pcloud_folders(rows, logged.as_deref(), installed)
+    let db = local.join("pCloud").join("data.db");
+    let logged = key.as_ref().and_then(|k| k.read_string("Logged"));
+    if !installed || !pcloud_signed_in(logged.as_deref(), || pcloud_db_has_auth(&db)) {
+        return Vec::new();
+    }
+    pcloud_folders(read_pcloud_rows(&db))
 }
 
 /// 重複判定用のキー（末尾区切りを除き、大小無視）。
@@ -1036,36 +1058,41 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    /// 実測（2026-10-09）の `Logged`: サインイン中 `"True"`・終了中 `""`。どちらも組を全部出す。
+    /// 実測（2026-10-09）の `Logged`: 稼働中はサインイン `"True"`・サインアウト `"False"` で、
+    /// DB は見ない（排他ロック越しの読み取りは WAL を見ないため）。
     #[test]
-    fn pcloud_folders_reads_pairs_when_installed_and_not_logged_out() {
-        let rows = || paths(&[r"C:\tmp\pcloudsynctest", r"D:\Photos"]);
-        let expected = vec![
-            folder("pCloud - pcloudsynctest", r"C:\tmp\pcloudsynctest"),
-            folder("pCloud - Photos", r"D:\Photos"),
-        ];
-        for logged in [Some("True"), Some(""), None] {
-            assert_eq!(pcloud_folders(rows(), logged, true), expected, "{logged:?}");
+    fn pcloud_signed_in_trusts_logged_while_running() {
+        let must_not_read = || panic!("稼働中に DB を読んだ");
+        assert!(pcloud_signed_in(Some("True"), must_not_read));
+        assert!(!pcloud_signed_in(Some("False"), must_not_read));
+        assert!(!pcloud_signed_in(Some(" false "), must_not_read));
+    }
+
+    /// 終了後は、サインイン中から終了してもサインアウト後に終了しても `Logged` は `""`（実測）。
+    /// そのときは DB に残る認証の有無で決める。値が無い版も同じ扱い。
+    #[test]
+    fn pcloud_signed_in_falls_back_to_db_auth_after_exit() {
+        for logged in [Some(""), None] {
+            assert!(pcloud_signed_in(logged, || true), "{logged:?}");
+            assert!(!pcloud_signed_in(logged, || false), "{logged:?}");
         }
     }
 
-    /// サインアウト中（実測 `"False"`。組は DB に残る）とアンインストール後は出さない。
     #[test]
-    fn pcloud_folders_skips_uninstalled_or_logged_out() {
-        let rows = || paths(&[r"C:\tmp\pcloudsynctest"]);
-        assert!(pcloud_folders(rows(), Some("False"), true).is_empty());
-        assert!(pcloud_folders(rows(), Some(" false "), true).is_empty());
-        assert!(pcloud_folders(rows(), Some("True"), false).is_empty());
+    fn pcloud_folders_names_each_pair() {
+        assert_eq!(
+            pcloud_folders(paths(&[r"C:\tmp\pcloudsynctest", r"D:\Photos"])),
+            vec![
+                folder("pCloud - pcloudsynctest", r"C:\tmp\pcloudsynctest"),
+                folder("pCloud - Photos", r"D:\Photos"),
+            ]
+        );
     }
 
     #[test]
     fn pcloud_folders_strips_prefix_and_names_drive_root() {
         assert_eq!(
-            pcloud_folders(
-                paths(&[r"\\?\C:\Users\a\Sync", "", "  ", r"E:\"]),
-                None,
-                true
-            ),
+            pcloud_folders(paths(&[r"\\?\C:\Users\a\Sync", "", "  ", r"E:\"])),
             vec![
                 folder("pCloud - Sync", r"C:\Users\a\Sync"),
                 folder(r"pCloud - E:\", r"E:\"),
@@ -1093,19 +1120,13 @@ mod tests {
     }
 
     /// pCloud の稼働中の形（実測）: 書き手が排他ロック・WAL で DB を握ったままでも、待たずに読める。
-    /// 置き場所に特殊文字を含めて、URI の組み立てが実際に同じファイルを開くことも確かめる。
+    /// 置き場所に特殊文字を含めて、URI の組み立てが実際に同じファイルを開くことも確かめる
+    /// （`?` は Windows のファイル名に使えないので、その符号化は純関数のテストだけで見る）。
     #[test]
     fn read_pcloud_rows_reads_through_exclusive_lock() {
         let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("a b#%?日本");
-        let sub = if std::fs::create_dir(&sub).is_ok() {
-            sub
-        } else {
-            // `?` を名前に使えない FS では外す。
-            let s = dir.path().join("a b#%日本");
-            std::fs::create_dir(&s).unwrap();
-            s
-        };
+        let sub = dir.path().join("a b#%日本");
+        std::fs::create_dir(&sub).unwrap();
         let db = sub.join("data.db");
         let flags = winsqlite::SQLITE_OPEN_READWRITE | winsqlite::SQLITE_OPEN_CREATE;
         {
@@ -1118,6 +1139,8 @@ mod tests {
                  deviceid INTEGER)",
                 "INSERT INTO syncfolder (localpath, synctype) VALUES \
                  ('C:\\tmp\\pcloudsynctest', 3), ('\\\\?\\D:\\Photos', 1)",
+                "CREATE TABLE setting (id VARCHAR(16) PRIMARY KEY, value TEXT)",
+                "INSERT INTO setting VALUES ('userid', '1'), ('auth', 'x')",
             ] {
                 assert!(w.exec(sql), "{sql}");
             }
@@ -1132,13 +1155,43 @@ mod tests {
             .and_then(|d| d.query_text_rows(PCLOUD_SYNC_SQL, 1));
         assert_eq!(normal, None, "排他ロックが効いていない（前提が崩れた）");
 
+        // 上限は既存の待ち（`GOOGLE_DRIVE_BUSY_MS` = 200ms）を流用する退行を捕まえられる値にする。
+        // 待たない実装では数 ms で戻る。
         let started = std::time::Instant::now();
         assert_eq!(read_pcloud_rows(&db), expected, "排他ロック中");
+        assert!(pcloud_db_has_auth(&db), "排他ロック中");
         assert!(
             started.elapsed() < std::time::Duration::from_millis(150),
             "ロックを待っている: {:?}",
             started.elapsed()
         );
+    }
+
+    /// サインアウトで `auth` が消えた DB（実測。`userid` などは残る）、空の `auth`、表の無い DB は偽。
+    #[test]
+    fn pcloud_db_has_auth_requires_non_empty_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let flags = winsqlite::SQLITE_OPEN_READWRITE | winsqlite::SQLITE_OPEN_CREATE;
+        let make = |name: &str, rows: &str| {
+            let db = dir.path().join(name);
+            let w = winsqlite::Db::open(&db, flags, 1000).unwrap();
+            assert!(w.exec("CREATE TABLE setting (id VARCHAR(16) PRIMARY KEY, value TEXT)"));
+            if !rows.is_empty() {
+                assert!(w.exec(&format!("INSERT INTO setting VALUES {rows}")));
+            }
+            db
+        };
+        assert!(pcloud_db_has_auth(&make(
+            "in.db",
+            "('userid', '1'), ('auth', 'x')"
+        )));
+        assert!(!pcloud_db_has_auth(&make(
+            "out.db",
+            "('userid', '1'), ('username', 'u')"
+        )));
+        assert!(!pcloud_db_has_auth(&make("empty.db", "('auth', '')")));
+        assert!(!pcloud_db_has_auth(&make("none.db", "")));
+        assert!(!pcloud_db_has_auth(&dir.path().join("missing.db")));
     }
 
     #[test]
