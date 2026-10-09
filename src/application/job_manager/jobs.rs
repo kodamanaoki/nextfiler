@@ -37,6 +37,9 @@ struct TransferUndoAccumulator {
     /// Explorer 同様 OS が処理し旧内容は失われるため Undo 対象外で、#544 の部分失敗時の
     /// 部分 Undo 記録の抑止にも使う（#576）。
     overwrote: bool,
+    /// 既存物へ着地した項目の出所（#2521）。`add_native` だけが積む（ストリーミング /
+    /// `ConflictResolver` 経路は項目単位の事実を持たない）。
+    overwritten: Vec<PathBuf>,
     /// move の出所削除が失敗し「コピー済みだが出所も残る」中間状態が生じたか（#544 Phase 2）。
     /// true のとき完了済み項目は完全な move ではない（出所が残存）ため、失敗時の部分 Undo
     /// （dest を出所へ戻す）が現存する出所と衝突する。可逆 Move 記録を抑止するのに使う。
@@ -55,6 +58,7 @@ impl TransferUndoAccumulator {
             item_src_fs: Vec::new(),
             clean: true,
             overwrote: false,
+            overwritten: Vec::new(),
             move_source_retained: false,
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
@@ -113,6 +117,7 @@ impl TransferUndoAccumulator {
             if d.overwrote {
                 self.clean = false;
                 self.overwrote = true;
+                self.overwritten.push(d.src.clone());
             }
             self.items.push((d.src, d.dest));
             self.item_src_fs.push(super::SourceFs(src_fs.clone()));
@@ -154,6 +159,7 @@ impl TransferUndoAccumulator {
             items: self.items,
             clean: self.clean,
             overwrote: self.overwrote,
+            overwritten: self.overwritten,
             move_source_retained: self.move_source_retained,
             changed_any: false,
             deleted_paths: Vec::new(),
@@ -675,6 +681,7 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         clean,
         // 属性/タイムスタンプ変更は上書きも move の出所残存も伴わない。
         overwrote: false,
+        overwritten: Vec::new(),
         move_source_retained: false,
         changed_any: false,
         deleted_paths: Vec::new(),
@@ -698,6 +705,7 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         clean: true,
         // 生成は上書きも move の出所残存も伴わない。
         overwrote: false,
+        overwritten: Vec::new(),
         move_source_retained: false,
         changed_any: false,
         deleted_paths: Vec::new(),
@@ -717,6 +725,7 @@ fn write_created_items(ctx: &JobContext, items: Vec<(PathBuf, PathBuf)>, clean: 
         items,
         clean,
         overwrote: false,
+        overwritten: Vec::new(),
         move_source_retained: false,
         changed_any: false,
         deleted_paths: Vec::new(),
@@ -1546,6 +1555,7 @@ impl FileJob for CreateLinksJob {
             items: created,
             clean: error.is_none() && !overwrote,
             overwrote,
+            overwritten: Vec::new(),
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
@@ -1599,6 +1609,7 @@ impl FileJob for RenameJob {
                 items: vec![(self.target.clone(), actual.clone())],
                 clean: outcome.error.is_none(),
                 overwrote: false,
+                overwritten: Vec::new(),
                 move_source_retained: false,
                 changed_any: false,
                 deleted_paths: Vec::new(),
@@ -1667,6 +1678,7 @@ impl FileJob for BatchRenameJob {
             clean: outcome.error.is_none(),
             // rename は上書きせず（衝突はプランで除外済み）、move の出所残存とも無縁。
             overwrote: false,
+            overwritten: Vec::new(),
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
@@ -1970,6 +1982,7 @@ impl FileJob for DeleteJob {
             clean,
             // delete は上書き・move 出所残存いずれも無い（#544）。
             overwrote: false,
+            overwritten: Vec::new(),
             move_source_retained: false,
             changed_any,
             deleted_paths,
@@ -2087,6 +2100,7 @@ impl FileJob for UndoLinksJob {
             items: trashed,
             clean: true,
             overwrote: false,
+            overwritten: Vec::new(),
             move_source_retained: false,
             changed_any,
             deleted_paths,
@@ -2175,6 +2189,7 @@ impl FileJob for RestoreAllItemsJob {
             items: Vec::new(),
             clean: false,
             overwrote: false,
+            overwritten: Vec::new(),
             move_source_retained: false,
             changed_any: outcome.restored_any,
             deleted_paths: Vec::new(),
@@ -2790,6 +2805,7 @@ impl FileJob for DuplicateJob {
             clean,
             // 複製は一意名を解決してから作るので上書きは起きず、move の出所残存とも無縁。
             overwrote: false,
+            overwritten: Vec::new(),
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
@@ -5797,5 +5813,39 @@ mod rename_job_tests {
         .execute(&ctx)
         .expect("rename");
         assert!(ctx.transfer_undo.borrow().is_none());
+    }
+}
+
+#[cfg(test)]
+mod transfer_undo_accumulator_tests {
+    use super::*;
+    use crate::tests::mocks::MockFileSystem;
+
+    /// #2521: `add_native` は上書き（既存物への着地）をした項目の出所だけを `overwritten` に積む。
+    /// 判定を外す・逆にすると、利用者の既存物を Undo 側へ移さない判断材料が壊れる。
+    #[test]
+    fn add_native_records_overwritten_sources() {
+        let src_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\src"]));
+        let dests = vec![
+            TransferDest {
+                src: PathBuf::from("C:\\src\\over.txt"),
+                dest: PathBuf::from("C:\\dest\\over.txt"),
+                overwrote: true,
+            },
+            TransferDest {
+                src: PathBuf::from("C:\\src\\fresh.txt"),
+                dest: PathBuf::from("C:\\dest\\fresh.txt"),
+                overwrote: false,
+            },
+        ];
+        let paths = vec![
+            PathBuf::from("C:\\src\\over.txt"),
+            PathBuf::from("C:\\src\\fresh.txt"),
+        ];
+        let mut acc = TransferUndoAccumulator::new();
+        acc.add_native(&src_fs, &paths, dests);
+        assert_eq!(acc.overwritten, vec![PathBuf::from("C:\\src\\over.txt")]);
+        assert!(acc.overwrote);
+        assert_eq!(acc.items.len(), 2);
     }
 }

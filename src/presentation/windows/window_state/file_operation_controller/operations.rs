@@ -16261,6 +16261,7 @@ mod tests {
             // なるため、clean を条件にすると通常の上書き貼り付けで申告できなくなる）。
             clean: moved > 0,
             overwrote: false,
+            overwritten: Vec::new(),
             move_source_retained,
             // 転送は「戻せない形で失う」操作ではない（#1757）。
             changed_any: false,
@@ -16646,6 +16647,7 @@ mod tests {
             items: vec![(PathBuf::from(src), PathBuf::from(dest))],
             clean: true,
             overwrote: false,
+            overwritten: Vec::new(),
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),

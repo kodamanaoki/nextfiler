@@ -235,6 +235,37 @@ pub fn retarget_copy_landings(
     rebase_landing_side(changes, &landing_tops(changes, landings, side), side)
 }
 
+/// コピーの写し（`Copied::to` / `Forgotten::key`）を、着地側のキーが `tops`（FS 境界パス）の
+/// どれの配下（自身を含む）にあるかで振り分ける（#2521）。戻り値は `tops` と同順・同数。
+///
+/// コピーのやり直しが宛先の同名フォルダーへ降りて子を運んだとき、記録の項目（フォルダー）の写しを
+/// 運んだ子ごとに分けるためのもの。**どの `tops` の配下でもない変更は捨てる**——降りたフォルダー
+/// 自身と、運ばなかった（スキップした）子の写しの宛先は利用者の既存物で、当てると利用者の物に
+/// タグが付く。頂点の照合は [`landing_tops`] と同じ見方（物理パスは大小文字を畳む）。`tops` は
+/// 互いに入れ子にならないこと（降りた先の子は兄弟か、別のフォルダーの配下）。
+pub fn partition_copies_under(
+    changes: &[TagKeyChange],
+    tops: &[PathBuf],
+) -> Vec<Vec<TagKeyChange>> {
+    let urls: Vec<String> = tops.iter().map(|t| boundary_url(t)).collect();
+    let mut out = vec![Vec::new(); tops.len()];
+    for change in changes {
+        let Some(key) = LandingSide::Copied.key(change) else {
+            continue;
+        };
+        let hit = key_and_ancestors(key).find_map(|a| {
+            let at = VirtualPath::from_string(a).fs_boundary_path();
+            tops.iter()
+                .zip(&urls)
+                .position(|(top, url)| at == *top || same_location(a, url))
+        });
+        if let Some(i) = hit {
+            out[i].push(change.clone());
+        }
+    }
+    out
+}
+
 /// 変更のどのキーが着地側か（[`retarget_landings`] / [`retarget_move_landings`] /
 /// [`retarget_copy_landings`]）。
 #[derive(Clone, Copy)]
@@ -1004,6 +1035,7 @@ mod tests {
             items,
             clean: true,
             overwrote: false,
+            overwritten: Vec::new(),
             move_source_retained: false,
             changed_any: false,
             acl_snapshots: Vec::new(),
