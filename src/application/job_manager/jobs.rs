@@ -50,7 +50,7 @@ struct TransferUndoAccumulator {
     descended_placements:
         std::collections::HashMap<PathBuf, crate::domain::file_system::DescendedPlacement>,
     /// 跨 FS 転送が控えた配下の着地（#2531）。キーはトップレベル項目の出所。`Copied` /
-    /// `Converted` だけが入る（Move で出所が残る `CopiedPartial` 等のタグは動かさない）。
+    /// `Converted` だけが入る（`CopiedPartial` 等は宛先の木が出所と対応していない）。
     descendant_items: std::collections::HashMap<PathBuf, Vec<super::DescendantLanding>>,
 }
 

@@ -56,7 +56,7 @@ use crate::application::navigator::{
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::{DescendedPlacement, FileSystem, is_same_filesystem};
 use crate::domain::tag::TagId;
-use crate::domain::virtual_path::{VirtualPath, same_location};
+use crate::domain::virtual_path::{VirtualPath, location_match_key, same_location};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -254,15 +254,23 @@ pub fn descendant_flat_landings<'a>(
     } else {
         (LandingSide::MovedTo, LandingSide::MovedFrom)
     };
+    // 着地側がフラット ID の変更を、出発側の照合キーで 1 回だけ引けるようにしておく。子ごとに
+    // 変更列を走査して解析し直すと、配下の件数 × 変更数になる。
+    let mut by_depart: HashMap<String, &String> = HashMap::new();
+    for c in changes {
+        if let (Some(from), Some(to)) = (depart.key(c), land.key(c))
+            && is_flat_id_key(to)
+        {
+            by_depart.entry(location_match_key(from)).or_insert(to);
+        }
+    }
+    if by_depart.is_empty() {
+        return Vec::new();
+    }
     descendants
         .into_iter()
         .filter_map(|child| {
-            let sent = boundary_url(&child.src);
-            let landed = changes.iter().find_map(|c| {
-                let from = depart.key(c)?;
-                let to = land.key(c)?;
-                (is_flat_id_key(to) && same_location(from, &sent)).then_some(to)
-            })?;
+            let landed = by_depart.get(&location_match_key(&boundary_url(&child.src)))?;
             Some(MoveLanding {
                 planned: VirtualPath::from_string(landed).fs_boundary_path(),
                 actual: child.dest.clone(),
@@ -891,21 +899,35 @@ fn resolve_transfer_like<'a>(
         // フラット ID の出所では子のキーが `from` の配下に無く、上の接頭辞では拾えない（#2531）。
         // ジョブが降りながら控えた配下の着地から、子ごとにキーを組む。パス型の出所の子は既に
         // 上で拾われているので、ここで足すと二重になる。
+        //
+        // 出所が残る移動（`move_source_retained`：変換した項目を含む・出所の削除に失敗した）では
+        // 子を写す。子はまだ出所に在るので、移すと残っている実体からタグが剥がれる。
+        //
+        // フラット ID のキーは配下を持たないので、子は自分のキーの付与だけを見る。付与表の全キーを
+        // 子ごとに走査すると、配下の件数 × 付与数になる。
         if is_flat_id_key(&from) {
+            let child_is_move = is_move && !info.move_source_retained;
             for child in info.descendant_items.get(src).into_iter().flatten() {
                 let child_from =
                     VirtualPath::from_string(&child.src.to_string_lossy()).to_canonical_url();
-                let child_rel: Vec<String> = rel.iter().chain(&child.rel_dir).cloned().collect();
-                if let Some(child_to) = transferred_identity_key(dest_dir, &child_rel, &child.dest)
-                {
-                    changes.extend(subtree_changes(
-                        store,
-                        keys,
-                        &child_from,
-                        &child_to,
-                        is_move,
-                    ));
+                let tags = store.assigned_ids(&child_from);
+                if tags.is_empty() {
+                    continue;
                 }
+                let child_rel: Vec<String> = rel.iter().chain(&child.rel_dir).cloned().collect();
+                let Some(child_to) = transferred_identity_key(dest_dir, &child_rel, &child.dest)
+                else {
+                    continue;
+                };
+                changes.push(if child_is_move {
+                    TagKeyChange::Moved {
+                        from: child_from,
+                        to: child_to,
+                        tags,
+                    }
+                } else {
+                    TagKeyChange::Copied { to: child_to, tags }
+                });
             }
         }
         Some(changes)
@@ -2729,6 +2751,32 @@ mod tests {
             vec![red.clone()]
         );
         assert_eq!(store.assigned_ids(&url(r"D:\out\Top\S\b.txt")), vec![red]);
+    }
+
+    /// 出所が残る移動（変換した項目を含む・出所の削除に失敗した）では、配下のタグを移さず写す。
+    /// 子はまだ Drive に在るので、移すと残っている実体からタグが剥がれる（セルフレビュー high）。
+    /// 落ちる条件: `move_source_retained` を見ずに `Moved` を作る。
+    #[test]
+    fn a_move_that_keeps_its_sources_copies_descendant_tags() {
+        let (store, red, _) = store_with(&[&flat_key("gdrive://a")]);
+        let fs = mock_fs();
+        let plan = transfer(
+            &fs,
+            true,
+            r"D:\out",
+            &[("gdrive://top", &flat_key("gdrive://top"))],
+        );
+        let mut info = flat_folder_info(&fs);
+        info.move_source_retained = true;
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+
+        assert_eq!(
+            store.assigned_ids(&flat_key("gdrive://a")),
+            vec![red.clone()]
+        );
+        assert_eq!(store.assigned_ids(&url(r"D:\out\Top\a.txt")), vec![red]);
     }
 
     /// 配下の変更は頂点の項目の件数に入る（#2496 の部分失敗の分割が項目ごとの区間で切るため）。

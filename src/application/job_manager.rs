@@ -375,8 +375,10 @@ pub struct TransferUndoInfo {
     /// 出所の境界パス**（[`items`](Self::items) の `src`）。
     ///
     /// 転送の跨 FS 経路（`add_streaming`）だけが、`Copied` / `Converted` の項目について埋める
-    /// （`CopiedPartial` / `Skipped` / `Failed` は入れない——Move で出所が残るので、タグも
-    /// 動かすべきでない）。出所または宛先が ID ベース FS のときだけ中身がある。
+    /// （`CopiedPartial` / `Skipped` / `Failed` は入れない——宛先の木が出所と対応していない）。
+    /// `Converted` を入れるのはコピーで配下のタグを写すため。それを含む Move は出所が残る
+    /// （[`move_source_retained`](Self::move_source_retained)）ので、タグ追従は配下を移さず写す。
+    /// 出所または宛先が ID ベース FS のときだけ中身がある。
     ///
     /// キーを境界パスだけにするのは [`descended_placements`](Self::descended_placements) と同じ
     /// 理由——フラット ID の出所は ID で一意で、戻し（パス型 → ID ベース）は単一 FS の記録から
