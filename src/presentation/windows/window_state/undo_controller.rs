@@ -2473,18 +2473,8 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
         })
         .collect();
 
-    let mut done = (
-        Vec::new(),
-        ItemPlacements::default(),
-        Vec::new(),
-        Vec::new(),
-    );
-    let mut rest = (
-        Vec::new(),
-        ItemPlacements::default(),
-        Vec::new(),
-        Vec::new(),
-    );
+    let mut done = CopyRedoSide::default();
+    let mut rest = CopyRedoSide::default();
     let copy_placement = |to: &mut ItemPlacements, src: &PathBuf| {
         if let Some(rel) = placements.rel_dirs.get(src) {
             to.rel_dirs.insert(src.clone(), rel.clone());
@@ -2501,10 +2491,10 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
                 } else {
                     &mut rest
                 };
-                side.0.push((src.clone(), dest.clone()));
-                copy_placement(&mut side.1, src);
-                side.2.extend_from_slice(slice);
-                side.3.push(slice.len());
+                side.items.push((src.clone(), dest.clone()));
+                copy_placement(&mut side.placements, src);
+                side.tag_changes.extend_from_slice(slice);
+                side.tag_spans.push(slice.len());
             }
             CopyRedoFate::Expanded(children) => {
                 let tops: Vec<PathBuf> = children.iter().map(|(_, at)| at.clone()).collect();
@@ -2519,29 +2509,24 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
                                 .map(|c| c.as_os_str().to_string_lossy().into_owned()),
                         );
                     }
-                    done.0.push((child_src.clone(), child_dest.clone()));
-                    done.1.rel_dirs.insert(child_src.clone(), rel);
-                    done.3.push(group.len());
-                    done.2.extend(group);
+                    done.items.push((child_src.clone(), child_dest.clone()));
+                    done.placements.rel_dirs.insert(child_src.clone(), rel);
+                    done.tag_spans.push(group.len());
+                    done.tag_changes.extend(group);
                 }
             }
         }
     }
-    let part = |(items, placements, tag_changes, tag_spans): (
-        Vec<(PathBuf, PathBuf)>,
-        ItemPlacements,
-        Vec<TagKeyChange>,
-        Vec<usize>,
-    )| HistoryEntry {
+    let part = |side: CopyRedoSide| HistoryEntry {
         record: OperationRecord::Copy {
             src_fs: src_fs.clone(),
             dest_fs: dest_fs.clone(),
             dest_dir: dest_dir.clone(),
-            items,
-            placements,
+            items: side.items,
+            placements: side.placements,
         },
-        tag_changes,
-        tag_spans: Some(tag_spans),
+        tag_changes: side.tag_changes,
+        tag_spans: Some(side.tag_spans),
     };
     let (mut done, mut rest) = (part(done), part(rest));
     if spans.is_none() {
@@ -2559,6 +2544,15 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
         done: Box::new(done),
         rest: Box::new(rest),
     }
+}
+
+/// [`split_copy_redo`] が組む片側（済んだ側・残る側）の記録の材料。
+#[derive(Default)]
+struct CopyRedoSide {
+    items: Vec<(PathBuf, PathBuf)>,
+    placements: ItemPlacements,
+    tag_changes: Vec<TagKeyChange>,
+    tag_spans: Vec<usize>,
 }
 
 /// [`split_copy_redo`] の残る側が空（項目が 1 件も無い）か。
