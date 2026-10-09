@@ -296,8 +296,8 @@ fn landing_tops(
         .filter(|l| l.planned != l.actual && same_parent(&l.planned, &l.actual))
         .filter_map(|l| {
             let name = l.actual.file_name()?.to_string_lossy().into_owned();
-            // 記録は着地の作り直し（`rebuild_move_landings`）で実体の綴りになるが、キーは前回の
-            // 付け替えで利用者の綴りのまま残る。物理パスは大小文字を畳んで照合する。
+            // 別名に着地した記録は作り直し（`rebuild_move_landings`）で実体の綴りになるが、キーは
+            // 前回の付け替えで利用者の綴りのまま残る。物理パスは大小文字を畳んで照合する。
             let planned_url = boundary_url(&l.planned);
             let top = changes.iter().filter_map(|c| side.key(c)).find_map(|key| {
                 key_and_ancestors(key)

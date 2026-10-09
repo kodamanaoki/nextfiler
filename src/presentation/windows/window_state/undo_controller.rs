@@ -1467,6 +1467,11 @@ fn rebuild_undone_record(
 ///
 /// 名前は**パスが実名を語る側からだけ**導く（[`path_name`]）。クラウド側は着地の ID が変わる
 /// だけで名前は変わらないので、ID を名前として配置へ入れない。
+///
+/// 大小文字だけの違い（記録は利用者が開いた `c:\work\a.txt`、シェルは実体の綴り
+/// `C:\Work\a.txt` で返す）は同じ着地とみなして触らない（#2507。[`rebuild_copy_landings`] と
+/// 同じ見方）。別名として扱うと、記録だけが実体の綴りへ書き換わってタグのキーとずれ、要らない
+/// 配置の付け替えが毎回走る。
 fn rebuild_move_landings(
     record: OperationRecord,
     info: &TransferUndoInfo,
@@ -1493,7 +1498,8 @@ fn rebuild_move_landings(
         .filter_map(|(i, (src, dest))| {
             let (sent, arrived) = if undo { (dest, src) } else { (src, dest) };
             let at = actual.get(sent.as_path())?;
-            (*at != arrived).then(|| (i, arrived.clone(), (*at).clone()))
+            (!crate::infrastructure::path_identity::same_path(at, arrived))
+                .then(|| (i, arrived.clone(), (*at).clone()))
         })
         .collect();
     let renames: Vec<(PathBuf, PathBuf)> = landed
@@ -1614,9 +1620,13 @@ fn history_tag_changes(
             .iter()
             .filter_map(|(src, dest)| {
                 let (sent, planned) = if undo { (dest, src) } else { (src, dest) };
-                Some(tag_follow::MoveLanding {
-                    planned: planned.clone(),
-                    actual: (*actual.get(sent.as_path())?).clone(),
+                let at = actual.get(sent.as_path())?;
+                // 大小文字だけの違いは同じ着地（`rebuild_move_landings` と同じ見方。#2507）。
+                (!crate::infrastructure::path_identity::same_path(at, planned)).then(|| {
+                    tag_follow::MoveLanding {
+                        planned: planned.clone(),
+                        actual: (*at).clone(),
+                    }
                 })
             })
             .collect();
@@ -1630,8 +1640,7 @@ fn history_tag_changes(
             .iter()
             .filter_map(|(src, dest)| {
                 let at = actual.get(src.as_path())?;
-                // 大小文字だけの違いは同じ着地（`rebuild_copy_landings` と同じ見方）。移動は
-                // 記録の作り直しが綴りの違いも別名として扱う（#2507）ので、ここだけ先に落とす。
+                // 大小文字だけの違いは同じ着地（`rebuild_copy_landings` と同じ見方。移動も同じ）。
                 (!crate::infrastructure::path_identity::same_path(at, dest)).then(|| {
                     tag_follow::MoveLanding {
                         planned: dest.clone(),
@@ -10483,6 +10492,85 @@ mod tests {
             s.redo_stack.last().expect("Redo へ積まれる").tag_changes,
             vec![moved_keys("c:\\work\\a (3).txt", "C:\\dst\\a.txt")]
         );
+    }
+
+    /// 移動記録の付随情報（項目・配置・アクセス権の控えのパス）を比べられる形で取り出す。
+    #[allow(clippy::type_complexity)]
+    fn move_parts(
+        entry: &HistoryEntry,
+    ) -> (
+        Vec<(PathBuf, PathBuf)>,
+        HashMap<PathBuf, Vec<String>>,
+        HashMap<PathBuf, String>,
+        HashMap<PathBuf, Vec<String>>,
+        HashMap<PathBuf, String>,
+        Vec<PathBuf>,
+    ) {
+        let OperationRecord::Move {
+            items,
+            placements,
+            undo_placements,
+            acl_snapshots,
+            ..
+        } = &entry.record
+        else {
+            panic!("Move が返るべき");
+        };
+        (
+            items.clone(),
+            placements.rel_dirs.clone(),
+            placements.dest_names.clone(),
+            undo_placements.rel_dirs.clone(),
+            undo_placements.dest_names.clone(),
+            acl_snapshots.iter().map(|s| s.path.clone()).collect(),
+        )
+    }
+
+    /// #2507: 戻し・やり直しの着地が記録と大小文字だけ違う（シェルは実体の綴りで返す）なら、
+    /// 同じ着地とみなして記録を作り直さない。別名として扱うと、記録だけが実体の綴りへ書き換わって
+    /// タグのキーとずれ、要らない配置の付け替えが走る（`rebuild_copy_landings` と同じ見方）。
+    #[test]
+    fn move_case_only_landing_keeps_the_record() {
+        for (undo, landed) in [(true, "C:\\SRC\\A1.TXT"), (false, "C:\\DST\\A1.TXT")] {
+            let original = move_parts(&move3(Vec::new(), None));
+            let mut s = UndoState::default();
+            let ctx = if undo {
+                JobHistoryContext::Undo(move3(Vec::new(), None))
+            } else {
+                JobHistoryContext::Redo(move3(Vec::new(), None))
+            };
+            complete_history(
+                &mut s,
+                ctx,
+                true,
+                Some(move_progress(undo, &[0, 1, 2], &[(0, landed)])),
+            );
+            let moved = if undo {
+                s.redo_stack.last()
+            } else {
+                s.undo_stack.last()
+            }
+            .expect("向こう側へ積まれる");
+            assert_eq!(move_parts(moved), original, "undo={undo}");
+        }
+    }
+
+    /// #2507: 大小文字だけ違う着地では、当てるタグの付け替えも記録どおり（名前の綴りを着地から
+    /// 拾ってキーを書き換えない）。
+    #[test]
+    fn move_case_only_landing_keeps_the_recorded_tag_changes() {
+        let entry = move3(
+            vec![moved_item(0), moved_item(1), moved_item(2)],
+            Some(vec![1, 1, 1]),
+        );
+        for (undo, landed) in [(true, "C:\\SRC\\A1.TXT"), (false, "C:\\DST\\A1.TXT")] {
+            let info = move_progress(undo, &[0, 1, 2], &[(0, landed)]);
+            assert_eq!(
+                history_tag_changes(&entry, undo, Some(&info)),
+                entry.tag_changes,
+                "undo={undo}"
+            );
+        }
     }
 
     /// #2499: 部分失敗でも、運べた側（`done`）の付け替えを着地へ向けて当てる。運べなかった
