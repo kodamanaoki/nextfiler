@@ -1004,6 +1004,7 @@ mod tests {
             items,
             clean: true,
             overwrote: false,
+            overwritten: Vec::new(),
             move_source_retained: false,
             changed_any: false,
             acl_snapshots: Vec::new(),
