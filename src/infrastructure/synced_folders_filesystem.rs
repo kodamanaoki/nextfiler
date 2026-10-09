@@ -421,9 +421,16 @@ mod winsqlite {
 
 /// Google Drive for desktop の DB の `roots` から読む SQL（列は `title`, `last_seen_absolute_path`）。
 /// 置き場所（`media`）がストリーミングの仮想ドライブ（実測で `fs_type = 10`。ローカルディスクは 4）の
-/// 行は「ドライブ」側に出るので除く。`media` に対応行が無い root は残す。
+/// 行は「ドライブ」側に出るので除く。DriveFS がリムーバブル装置として拾って利用者が「無視」した
+/// メディア（`ignored = 1`。実測で pCloud の `P:\`）の root も同期先ではないので除く。
+/// `media` に対応行が無い root は残す。
 const GOOGLE_DRIVE_ROOTS_SQL: &str = "SELECT r.title, r.last_seen_absolute_path FROM roots r \
-     LEFT JOIN media m ON m.media_id = r.media_id WHERE COALESCE(m.fs_type, 0) <> 10";
+     LEFT JOIN media m ON m.media_id = r.media_id \
+     WHERE COALESCE(m.fs_type, 0) <> 10 AND COALESCE(m.ignored, 0) = 0";
+
+/// `media` に `ignored` 列が無い版の DB 用（[`GOOGLE_DRIVE_ROOTS_SQL`] の準備が失敗したときだけ使う）。
+const GOOGLE_DRIVE_ROOTS_SQL_WITHOUT_IGNORED: &str = "SELECT r.title, r.last_seen_absolute_path \
+     FROM roots r LEFT JOIN media m ON m.media_id = r.media_id WHERE COALESCE(m.fs_type, 0) <> 10";
 
 /// UI スレッドで呼ばれるので、DriveFS の書き込み中に待つのはこの程度まで。
 const GOOGLE_DRIVE_BUSY_MS: i32 = 200;
@@ -481,7 +488,10 @@ fn google_drive_installed(program_files: &[PathBuf]) -> bool {
 /// SQLite の DB から `roots` の行を読む。開けない・壊れている・表が無い等はすべて空。
 fn read_google_drive_rows(db: &Path) -> Vec<(String, String)> {
     winsqlite::Db::open(db, winsqlite::SQLITE_OPEN_READONLY, GOOGLE_DRIVE_BUSY_MS)
-        .and_then(|db| db.query_text_rows(GOOGLE_DRIVE_ROOTS_SQL, 2))
+        .and_then(|db| {
+            db.query_text_rows(GOOGLE_DRIVE_ROOTS_SQL, 2)
+                .or_else(|| db.query_text_rows(GOOGLE_DRIVE_ROOTS_SQL_WITHOUT_IGNORED, 2))
+        })
         .unwrap_or_default()
         .into_iter()
         .filter_map(|mut r| {
@@ -917,13 +927,16 @@ mod tests {
             "PRAGMA journal_mode=WAL",
             // 実測（2026-10-06）の DriveFS のスキーマから使う列だけを抜いたもの。
             "CREATE TABLE media (media_id TEXT PRIMARY KEY, last_mount_point TEXT NOT NULL, \
-             fs_type INTEGER NOT NULL)",
+             fs_type INTEGER NOT NULL, ignored BOOL NOT NULL)",
             "CREATE TABLE roots (root_id INTEGER PRIMARY KEY, media_id TEXT NOT NULL, \
              title TEXT NOT NULL, last_seen_absolute_path TEXT NOT NULL)",
-            "INSERT INTO media VALUES ('local', 'C:\\', 4), ('stream', 'G:\\', 10)",
+            // `ignored`: 実測（2026-10-09）で pCloud の `P:\` が fs_type 2・ignored 1 で登録されていた。
+            "INSERT INTO media VALUES ('local', 'C:\\', 4, 0), ('stream', 'G:\\', 10, 0), \
+             ('ignored', 'P:\\', 2, 1)",
             "INSERT INTO roots (media_id, title, last_seen_absolute_path) VALUES \
              ('local', 'マイドライブ', 'C:\\Users\\a\\マイドライブ'), \
              ('stream', 'マイドライブ', 'G:\\マイドライブ'), \
+             ('ignored', 'pCloud Drive', 'P:\\'), \
              ('unknown', 't', '\\\\?\\D:\\t')",
         ] {
             assert!(writer.exec(sql), "{sql}");
@@ -945,6 +958,36 @@ mod tests {
         drop(writer);
         assert!(!dir.path().join("root_preference_sqlite.db-wal").exists());
         assert_eq!(read_google_drive_rows(&db), expected, "書き手が閉じた後");
+    }
+
+    /// `media` に `ignored` 列が無い版の DB でも、全件を落とさず従来の除外（ストリーミング）だけで読む。
+    #[test]
+    fn read_google_drive_rows_without_ignored_column_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("root_preference_sqlite.db");
+        let w = winsqlite::Db::open(
+            &db,
+            winsqlite::SQLITE_OPEN_READWRITE | winsqlite::SQLITE_OPEN_CREATE,
+            1000,
+        )
+        .unwrap();
+        for sql in [
+            "CREATE TABLE media (media_id TEXT PRIMARY KEY, last_mount_point TEXT NOT NULL, \
+             fs_type INTEGER NOT NULL)",
+            "CREATE TABLE roots (root_id INTEGER PRIMARY KEY, media_id TEXT NOT NULL, \
+             title TEXT NOT NULL, last_seen_absolute_path TEXT NOT NULL)",
+            "INSERT INTO media VALUES ('local', 'C:\\', 4), ('stream', 'G:\\', 10)",
+            "INSERT INTO roots (media_id, title, last_seen_absolute_path) VALUES \
+             ('local', 'マイドライブ', 'C:\\Users\\a\\マイドライブ'), \
+             ('stream', 'マイドライブ', 'G:\\マイドライブ')",
+        ] {
+            assert!(w.exec(sql), "{sql}");
+        }
+        drop(w);
+        assert_eq!(
+            read_google_drive_rows(&db),
+            vec![row("マイドライブ", r"C:\Users\a\マイドライブ")]
+        );
     }
 
     #[test]
