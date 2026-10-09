@@ -49,6 +49,9 @@ struct TransferUndoAccumulator {
     /// 展開（`expand_descended`）が持ち帰った項目ごとの配置（#2033）。降下の指示が無ければ空。
     descended_placements:
         std::collections::HashMap<PathBuf, crate::domain::file_system::DescendedPlacement>,
+    /// 跨 FS 転送が控えた配下の着地（#2531）。キーはトップレベル項目の出所。`Copied` /
+    /// `Converted` だけが入る（`CopiedPartial` 等は宛先の木が出所と対応していない）。
+    descendant_items: std::collections::HashMap<PathBuf, super::DescendantItems>,
 }
 
 impl TransferUndoAccumulator {
@@ -62,6 +65,7 @@ impl TransferUndoAccumulator {
             move_source_retained: false,
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
         }
     }
 
@@ -89,6 +93,15 @@ impl TransferUndoAccumulator {
     /// 部分 Undo を可逆 Move として記録しない（中間状態を放置せず安全停止）。
     fn mark_move_source_retained(&mut self) {
         self.move_source_retained = true;
+    }
+
+    /// 出所が残った項目の配下に印を付ける（#2531）。`descendant_items` に在る `srcs` の項目だけ。
+    fn mark_sources_retained(&mut self, srcs: &[PathBuf]) {
+        for src in srcs {
+            if let Some(items) = self.descendant_items.get_mut(src) {
+                items.source_retained = true;
+            }
+        }
     }
 
     /// 複数の出所 FS にまたがる操作は「同一 FS で完結」していないため非可逆扱い。
@@ -156,6 +169,20 @@ impl TransferUndoAccumulator {
                 ItemOutcomeKind::Copied { dest } | ItemOutcomeKind::Converted { dest } => {
                     self.items.push((o.src.clone(), dest.clone()));
                     self.item_src_fs.push(super::SourceFs(src_fs.clone()));
+                    if !o.descendants.is_empty() {
+                        // `Converted` は出所を消さない。`Copied` は後段の一括削除が失敗したときだけ
+                        // `mark_sources_retained` で立て直す。
+                        self.descendant_items.insert(
+                            o.src.clone(),
+                            super::DescendantItems {
+                                landings: o.descendants.clone(),
+                                source_retained: matches!(
+                                    o.kind,
+                                    ItemOutcomeKind::Converted { .. }
+                                ),
+                            },
+                        );
+                    }
                 }
                 ItemOutcomeKind::CopiedPartial { .. }
                 | ItemOutcomeKind::Skipped
@@ -185,6 +212,7 @@ impl TransferUndoAccumulator {
             deleted_paths: Vec::new(),
             acl_snapshots: self.acl_snapshots,
             descended_placements: self.descended_placements,
+            descendant_items: self.descendant_items,
             item_src_fs: self.item_src_fs,
             deleted_src_fs: Vec::new(),
         });
@@ -237,6 +265,30 @@ pub(super) fn undo_accumulation_for_test(
     let mut acc = TransferUndoAccumulator::new();
     acc.add_streaming(src_fs, outcomes);
     (acc.items, acc.clean)
+}
+
+/// `add_streaming` が `descendant_items` へ写した結果だけを返す（#2531）。
+#[cfg(test)]
+pub(super) fn descendant_items_for_test(
+    src_fs: &Arc<dyn FileSystem>,
+    outcomes: &[ItemOutcome],
+) -> std::collections::HashMap<PathBuf, super::DescendantItems> {
+    let mut acc = TransferUndoAccumulator::new();
+    acc.add_streaming(src_fs, outcomes);
+    acc.descendant_items
+}
+
+/// `add_streaming` のあとに `mark_sources_retained` を呼んだ結果をテストから読む口（#2531）。
+#[cfg(test)]
+pub(super) fn descendant_items_after_marking_for_test(
+    src_fs: &Arc<dyn FileSystem>,
+    outcomes: &[ItemOutcome],
+    retained: &[PathBuf],
+) -> std::collections::HashMap<PathBuf, super::DescendantItems> {
+    let mut acc = TransferUndoAccumulator::new();
+    acc.add_streaming(src_fs, outcomes);
+    acc.mark_sources_retained(retained);
+    acc.descendant_items
 }
 
 /// 転送後のアクセス権の調整を宛先 FS へ委ねる（#1583）。コピーと移動で同じ 1 本を通す。
@@ -708,6 +760,7 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         deleted_src_fs: Vec::new(),
         acl_snapshots: Vec::new(),
         descended_placements: std::collections::HashMap::new(),
+        descendant_items: Default::default(),
         item_src_fs: Vec::new(),
     });
 }
@@ -732,6 +785,7 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         deleted_src_fs: Vec::new(),
         acl_snapshots: Vec::new(),
         descended_placements: std::collections::HashMap::new(),
+        descendant_items: Default::default(),
         item_src_fs: Vec::new(),
     });
 }
@@ -752,6 +806,7 @@ fn write_created_items(ctx: &JobContext, items: Vec<(PathBuf, PathBuf)>, clean: 
         deleted_src_fs: Vec::new(),
         acl_snapshots: Vec::new(),
         descended_placements: std::collections::HashMap::new(),
+        descendant_items: Default::default(),
         item_src_fs: Vec::new(),
     });
 }
@@ -1582,6 +1637,7 @@ impl FileJob for CreateLinksJob {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         });
 
@@ -1636,6 +1692,7 @@ impl FileJob for RenameJob {
                 deleted_src_fs: Vec::new(),
                 acl_snapshots: Vec::new(),
                 descended_placements: std::collections::HashMap::new(),
+                descendant_items: Default::default(),
                 item_src_fs: Vec::new(),
             });
         }
@@ -1705,6 +1762,7 @@ impl FileJob for BatchRenameJob {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         });
         match outcome.error {
@@ -2009,6 +2067,7 @@ impl FileJob for DeleteJob {
             deleted_src_fs,
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
         });
         result
     }
@@ -2127,6 +2186,7 @@ impl FileJob for UndoLinksJob {
             deleted_src_fs,
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
         });
 
         delete_result?;
@@ -2216,6 +2276,7 @@ impl FileJob for RestoreAllItemsJob {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         });
         result
@@ -2652,6 +2713,9 @@ impl FileJob for MoveJob {
                     // 可逆 Move として記録しないよう印を付ける（#544 Phase 2）。
                     if del_res.is_err() {
                         undo.mark_move_source_retained();
+                        // 一括削除はどれが消えたかを返さない。配下のタグを剥がさない側（写し）に
+                        // 倒すため、削除を試みた全件を「出所が残った」ものとして扱う。
+                        undo.mark_sources_retained(&copied);
                     }
 
                     // コピーのエラーを優先して伝播し、コピーが成功なら削除のエラーを伝播する。
@@ -2832,6 +2896,7 @@ impl FileJob for DuplicateJob {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
         });
         if cancelled {
             return Err(AppError::OperationCancelled);

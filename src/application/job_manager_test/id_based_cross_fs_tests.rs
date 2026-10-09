@@ -760,3 +760,230 @@ fn test_id_based_dest_creates_nothing_for_keep_both_when_source_cannot_be_read()
         open_write_paths(&calls)
     );
 }
+
+/// `Top/a.txt` と `Top/S/b.txt` を持つ出所の木（#2531）。
+fn descendants_source_tree() -> MockFileSystem {
+    let src = MockFileSystem::new(vec![]);
+    let top = PathBuf::from("C:\\src\\Top");
+    let sub = PathBuf::from("C:\\src\\Top\\S");
+    let a = PathBuf::from("C:\\src\\Top\\a.txt");
+    let b = PathBuf::from("C:\\src\\Top\\S\\b.txt");
+    src.mark_as_dir(top.clone());
+    src.mark_as_dir(sub.clone());
+    src.set_directory_listing(
+        top,
+        vec![
+            FileItem::new("a.txt".to_string(), a.clone(), FileType::File, 1, None, 0),
+            FileItem::new(
+                "S".to_string(),
+                sub.clone(),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+        ],
+    );
+    src.set_directory_listing(
+        sub,
+        vec![FileItem::new(
+            "b.txt".to_string(),
+            b.clone(),
+            FileType::File,
+            1,
+            None,
+            0,
+        )],
+    );
+    src.set_read_data(a, b"a".to_vec());
+    src.set_read_data(b, b"b".to_vec());
+    src
+}
+
+fn copy_descendants_tree(
+    src_fs: Arc<dyn FileSystem>,
+    dest_fs: Arc<dyn FileSystem>,
+) -> Vec<super::super::ItemOutcome> {
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let (outcomes, _unfinished, result) = cross_fs_copy_items(
+        vec![PathBuf::from("C:\\src\\Top")],
+        None,
+        None,
+        src_fs,
+        PathBuf::from("ROOT"),
+        dest_fs,
+        &no_op_progress,
+        None,
+        &mut conflict,
+        false,
+        None,
+    );
+    assert!(result.is_ok(), "copy failed: {:?}", result);
+    outcomes
+}
+
+fn landing(src: &str, dest: &str, rel: &[&str]) -> super::super::DescendantLanding {
+    super::super::DescendantLanding {
+        src: PathBuf::from(src),
+        dest: PathBuf::from(dest),
+        rel_dir: rel.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+fn sorted_by_src(
+    mut v: Vec<super::super::DescendantLanding>,
+) -> Vec<super::super::DescendantLanding> {
+    v.sort_by(|x, y| x.src.cmp(&y.src));
+    v
+}
+
+/// ID ベースの宛先へ運ぶと、配下の各項目の出所・実際の着地（実 id）・`rel_dir` が実績に載る
+/// （#2531）。フラット ID では子の境界パスが親の配下にならず、パスから導けないため。
+/// 落ちる条件: 配下を記録しない／着地に合成パスを入れる／`rel_dir` がずれる。
+#[test]
+fn cross_fs_copy_records_descendants_when_an_end_is_id_based() {
+    let dest_inner = Arc::new(MockFileSystem::new(vec![]));
+    let src_fs: Arc<dyn FileSystem> = Arc::new(descendants_source_tree());
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(GdMockFs::new(dest_inner));
+
+    let outcomes = copy_descendants_tree(src_fs, dest_fs);
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(
+        sorted_by_src(outcomes[0].descendants.clone()),
+        sorted_by_src(vec![
+            landing("C:\\src\\Top\\S", "ID::S", &["Top"]),
+            landing("C:\\src\\Top\\a.txt", "ID::a.txt", &["Top"]),
+            landing("C:\\src\\Top\\S\\b.txt", "ID::b.txt", &["Top", "S"]),
+        ]),
+        "S / a.txt / b.txt が実 id の着地と rel_dir 付きで載るべき"
+    );
+}
+
+/// 出所が ID ベースで宛先がパス型でも記録する（#2531）。判定は両端のどちらかで足りる。
+#[test]
+fn cross_fs_copy_records_descendants_when_only_the_source_is_id_based() {
+    let src_fs: Arc<dyn FileSystem> = Arc::new(GdMockFs::new(Arc::new(descendants_source_tree())));
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+
+    let outcomes = copy_descendants_tree(src_fs, dest_fs);
+    assert_eq!(
+        outcomes[0].descendants.len(),
+        3,
+        "出所だけが ID ベースでも配下 3 件を記録するべき: {:?}",
+        outcomes[0].descendants
+    );
+}
+
+/// 両端がパス型なら配下を記録しない（#2531）。子のキーは親のキーの配下になり接頭辞で拾えるので、
+/// 数万件の転送で使わない対をためない。落ちる条件: 判定なしに常に記録する。
+#[test]
+fn cross_fs_copy_does_not_record_descendants_between_path_based_fs() {
+    let src_fs: Arc<dyn FileSystem> = Arc::new(descendants_source_tree());
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+
+    let outcomes = copy_descendants_tree(src_fs, dest_fs);
+    assert_eq!(outcomes.len(), 1);
+    assert!(
+        matches!(
+            outcomes[0].kind,
+            super::super::ItemOutcomeKind::Copied { .. }
+        ),
+        "{:?}",
+        outcomes[0].kind
+    );
+    assert!(
+        outcomes[0].descendants.is_empty(),
+        "パス型どうしでは空のはず: {:?}",
+        outcomes[0].descendants
+    );
+}
+
+/// `add_streaming` は `Copied` / `Converted` の配下だけを `descendant_items` へ写す（#2531）。
+/// `CopiedPartial` は Move で出所が残るのでタグも動かさない。落ちる条件: 種別を見ずに写す／写さない。
+#[test]
+fn add_streaming_carries_descendants_only_for_complete_transfers() {
+    use super::super::{ItemOutcome, ItemOutcomeKind};
+    let src_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+    let one = |src: &str| vec![landing(&format!("{src}/c"), "ID::c", &["Top"])];
+    let outcomes = vec![
+        ItemOutcome {
+            src: PathBuf::from("gdrive://COPIED"),
+            kind: ItemOutcomeKind::Copied {
+                dest: PathBuf::from("C:\\d\\1"),
+            },
+            descendants: one("gdrive://COPIED"),
+        },
+        ItemOutcome {
+            src: PathBuf::from("gdrive://CONVERTED"),
+            kind: ItemOutcomeKind::Converted {
+                dest: PathBuf::from("C:\\d\\2"),
+            },
+            descendants: one("gdrive://CONVERTED"),
+        },
+        ItemOutcome {
+            src: PathBuf::from("gdrive://PARTIAL"),
+            kind: ItemOutcomeKind::CopiedPartial {
+                dest: PathBuf::from("C:\\d\\3"),
+            },
+            descendants: one("gdrive://PARTIAL"),
+        },
+        ItemOutcome {
+            src: PathBuf::from("gdrive://EMPTY"),
+            kind: ItemOutcomeKind::Copied {
+                dest: PathBuf::from("C:\\d\\4"),
+            },
+            descendants: Vec::new(),
+        },
+    ];
+    let map = super::super::jobs::descendant_items_for_test(&src_fs, &outcomes);
+    let mut keys: Vec<_> = map.keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            PathBuf::from("gdrive://CONVERTED"),
+            PathBuf::from("gdrive://COPIED")
+        ]
+    );
+    assert_eq!(
+        map[&PathBuf::from("gdrive://COPIED")],
+        super::super::DescendantItems {
+            landings: one("gdrive://COPIED"),
+            source_retained: false,
+        }
+    );
+    // 変換した項目は出所を消さない。
+    assert_eq!(
+        map[&PathBuf::from("gdrive://CONVERTED")],
+        super::super::DescendantItems {
+            landings: one("gdrive://CONVERTED"),
+            source_retained: true,
+        }
+    );
+}
+
+/// `mark_sources_retained` は、渡した出所の項目だけ `source_retained` を立てる（#2531）。
+/// 落ちる条件: 渡していない項目まで立てる／渡した項目を立てない／`descendant_items` に無い
+/// 出所で項目を作ってしまう。
+#[test]
+fn mark_sources_retained_flags_only_the_given_tops() {
+    use super::super::{ItemOutcome, ItemOutcomeKind};
+    let src_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+    let outcome = |src: &str| ItemOutcome {
+        src: PathBuf::from(src),
+        kind: ItemOutcomeKind::Copied {
+            dest: PathBuf::from("C:\\d\\x"),
+        },
+        descendants: vec![landing(&format!("{src}/c"), "ID::c", &["Top"])],
+    };
+    let outcomes = vec![outcome("gdrive://A"), outcome("gdrive://B")];
+    let map = super::super::jobs::descendant_items_after_marking_for_test(
+        &src_fs,
+        &outcomes,
+        &[PathBuf::from("gdrive://B"), PathBuf::from("gdrive://NONE")],
+    );
+    assert!(!map[&PathBuf::from("gdrive://A")].source_retained);
+    assert!(map[&PathBuf::from("gdrive://B")].source_retained);
+    assert_eq!(map.len(), 2);
+}

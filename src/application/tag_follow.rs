@@ -23,6 +23,12 @@
 //! フォルダーを 1 つ動かすだけで配下の付与すべてが対象になる。実体を列挙する必要は無く、
 //! 付与表（`tags.toml` の中身＝小さい）を走査して接頭辞で拾えばよい。
 //!
+//! **フラット ID のクラウド（Google Drive / Box）だけは接頭辞で拾えない**（#2531）。キーは項目
+//! 自身の ID（`gdrive://{id}`）で、子のキーは親のキーの配下にならない。跨 FS 転送のジョブが
+//! 降りながら控えた配下の着地（`TransferUndoInfo::descendant_items`）から、子ごとにキーを組む。
+//! 戻し転送で子が作り直されて ID が変わったときも、同じ材料で新しい ID へ付け替える
+//! （[`descendant_flat_landings`]）。
+//!
 //! # 展開する転送は配置から出所キーを組み直す
 //!
 //! 降下集約（`Descend::Flatten`、#1984）と引き上げ（`Descend::Lift`、#1439）は
@@ -50,7 +56,7 @@ use crate::application::navigator::{
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::{DescendedPlacement, FileSystem, is_same_filesystem};
 use crate::domain::tag::TagId;
-use crate::domain::virtual_path::{VirtualPath, same_location};
+use crate::domain::virtual_path::{VirtualPath, location_match_key, same_location};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -215,7 +221,8 @@ pub struct MoveLanding {
 /// 旧キーは残骸になる。着地側のキーが計画上の着地の ID と一致したら、実績の ID のキーへ付け替える
 /// （[`relanded_flat_id_key`]）。直せるのは記録の項目自身のキーだけ——フラット ID では配下のキーは
 /// 頂点の配下に無い。展開（降下集約・引き上げ）した移動では子がそれぞれ記録の項目で、自分の着地を
-/// 持つので、子ごとに付け替わる。展開していないフォルダーの配下は前向きでも追従していない。
+/// 持つので、子ごとに付け替わる。展開していないフォルダーの配下は、ジョブが控えた配下の着地を
+/// [`descendant_flat_landings`] で `landings` へ足すと子ごとに付け替わる（#2531）。
 pub fn retarget_move_landings(
     changes: &[TagKeyChange],
     landings: &[MoveLanding],
@@ -227,6 +234,62 @@ pub fn retarget_move_landings(
         LandingSide::MovedFrom
     };
     rebase_landing_side(changes, &landing_tops(changes, landings, side), side)
+}
+
+/// フラット ID のクラウドへ戻した**配下の項目**の着地（#2531）。[`retarget_move_landings`] へ
+/// 記録の項目の着地と一緒に渡す。
+///
+/// 戻し転送は配下も作り直すので、子の ID も変わる。記録の項目（頂点）の着地は実績の `items` に
+/// 載るが、子はフラット ID では頂点のキーの配下に無く、頂点の付け替えでは動かない。ジョブが降り
+/// ながら控えた配下の着地（`TransferUndoInfo::descendant_items`）から、出発側のキーの境界が子の
+/// 出所と一致し、着地側のキーがフラット ID の `Moved` を探して、`(旧 ID, 新 ID)` の着地にする。
+/// あとは [`landing_tops`] のフラット ID の分岐が新しい ID のキーへ付け替える。
+pub fn descendant_flat_landings<'a>(
+    changes: &[TagKeyChange],
+    descendants: impl IntoIterator<Item = &'a crate::application::job_manager::DescendantLanding>,
+    landing_is_to: bool,
+) -> Vec<MoveLanding> {
+    let (depart, land) = if landing_is_to {
+        (LandingSide::MovedFrom, LandingSide::MovedTo)
+    } else {
+        (LandingSide::MovedTo, LandingSide::MovedFrom)
+    };
+    // 着地側がフラット ID の変更を、出発側のキーで 1 回だけ引けるようにしておく。子ごとに
+    // 変更列を走査して解析し直すと、配下の件数 × 変更数になる。
+    //
+    // 索引は 2 本。`landing_tops` が「`fs_boundary_path() == planned || same_location(...)`」の
+    // 2 段で照合しているのと同じ見方——境界パスの完全一致を先に、無ければ照合キー（物理パスの
+    // 大小文字の違いを吸収）で引く。接続型 FS の境界パス（`/home/Top/a.txt`）は `boundary_url` で
+    // 接続先を復元できず、照合キーだけでは履歴の `sftp://host/home/Top/a.txt` と一致しない。
+    let mut by_boundary: HashMap<PathBuf, &String> = HashMap::new();
+    let mut by_match_key: HashMap<String, &String> = HashMap::new();
+    for c in changes {
+        if let (Some(from), Some(to)) = (depart.key(c), land.key(c))
+            && is_flat_id_key(to)
+        {
+            by_boundary
+                .entry(VirtualPath::from_string(from).fs_boundary_path())
+                .or_insert(to);
+            by_match_key.entry(location_match_key(from)).or_insert(to);
+        }
+    }
+    if by_boundary.is_empty() {
+        return Vec::new();
+    }
+    descendants
+        .into_iter()
+        .filter_map(|child| {
+            let landed = by_boundary.get(&child.src).copied().or_else(|| {
+                by_match_key
+                    .get(&location_match_key(&boundary_url(&child.src)))
+                    .copied()
+            })?;
+            Some(MoveLanding {
+                planned: VirtualPath::from_string(landed).fs_boundary_path(),
+                actual: child.dest.clone(),
+            })
+        })
+        .collect()
 }
 
 /// コピーのやり直しが写したタグを、**着地が計画と違った項目だけ**実際の着地へ直す（#2514）。
@@ -845,7 +908,44 @@ fn resolve_transfer_like<'a>(
         let (dest_dir, rel) = dest_dir_for(src)?;
         // 宛先の同一性キーを導けない（フラット ID のクラウド）。
         let to = transferred_identity_key(dest_dir, rel, dest)?;
-        Some(subtree_changes(store, keys, &from, &to, is_move))
+        let mut changes = subtree_changes(store, keys, &from, &to, is_move);
+        // フラット ID の出所では子のキーが `from` の配下に無く、上の接頭辞では拾えない（#2531）。
+        // ジョブが降りながら控えた配下の着地から、子ごとにキーを組む。パス型の出所の子は既に
+        // 上で拾われているので、ここで足すと二重になる。
+        //
+        // 出所が残る移動（このトップレベル項目の `source_retained`：変換した項目・出所の削除に
+        // 失敗した）では子を写す。子はまだ出所に在るので、移すと残っている実体からタグが剥がれる。
+        // ジョブ全体のフラグでは決めない——同じ移動で実際に消えた項目の配下まで写しになる。
+        //
+        // フラット ID のキーは配下を持たないので、子は自分のキーの付与だけを見る。付与表の全キーを
+        // 子ごとに走査すると、配下の件数 × 付与数になる。
+        if is_flat_id_key(&from) {
+            let items = info.descendant_items.get(src);
+            let child_is_move = is_move && !items.is_some_and(|d| d.source_retained);
+            for child in items.into_iter().flat_map(|d| &d.landings) {
+                let child_from =
+                    VirtualPath::from_string(&child.src.to_string_lossy()).to_canonical_url();
+                let tags = store.assigned_ids(&child_from);
+                if tags.is_empty() {
+                    continue;
+                }
+                let child_rel: Vec<String> = rel.iter().chain(&child.rel_dir).cloned().collect();
+                let Some(child_to) = transferred_identity_key(dest_dir, &child_rel, &child.dest)
+                else {
+                    continue;
+                };
+                changes.push(if child_is_move {
+                    TagKeyChange::Moved {
+                        from: child_from,
+                        to: child_to,
+                        tags,
+                    }
+                } else {
+                    TagKeyChange::Copied { to: child_to, tags }
+                });
+            }
+        }
+        Some(changes)
     };
     let mut changes = Vec::new();
     let mut spans = Vec::with_capacity(info.items.len());
@@ -878,10 +978,7 @@ fn descended_source_key(
 ) -> Option<String> {
     let placement = descended.get(src)?;
     let top_key = sources.get(fs, &placement.top_src)?;
-    if matches!(
-        VirtualPath::from_string(top_key),
-        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
-    ) {
+    if is_flat_id_key(top_key) {
         // フラット ID のクラウドは、子自身の境界パス（`gdrive://{id}` 形）が既にその項目
         // 自身を指す。祖先を連ねる必要が無い（[`identity_key_of`] と同じ規則）。
         // **`origin` は見ない**——Google Drive は名前に `/` を置けるので `origin_of` が
@@ -898,6 +995,15 @@ fn descended_source_key(
         target = target.join(seg)?;
     }
     Some(target.join(&origin.name)?.to_canonical_url())
+}
+
+/// `key` がフラット ID のクラウド（Google Drive / Box）のキーか。キーは項目自身の ID で、
+/// 子のキーは親のキーの配下にならない。
+fn is_flat_id_key(key: &str) -> bool {
+    matches!(
+        VirtualPath::from_string(key),
+        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
+    )
 }
 
 /// `from` とその配下の付与を `to` の下へ動かす（`is_move`）／複写する変更を組む。
@@ -1006,7 +1112,7 @@ fn source_key(current: Option<&VirtualPath>, name: &str, path: &Path) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::job_manager::{SourceFs, TransferUndoInfo};
+    use crate::application::job_manager::{DescendantItems, SourceFs, TransferUndoInfo};
     use crate::domain::tag::TagColor;
 
     fn physical(p: &str) -> VirtualPath {
@@ -1087,6 +1193,7 @@ mod tests {
             changed_any: false,
             acl_snapshots: Vec::new(),
             descended_placements: descended,
+            descendant_items: Default::default(),
             item_src_fs,
             deleted_src_fs,
             deleted_paths: deleted,
@@ -2579,5 +2686,297 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\d\x (2)")), vec![tag2]);
         assert!(store.assigned_ids(&child_a).is_empty());
         assert!(store.assigned_ids(&child_b).is_empty());
+    }
+
+    // ─── #2531: フラット ID のフォルダーを他の FS へ運んだときの配下 ────────────
+
+    fn flat_key(s: &str) -> String {
+        VirtualPath::from_string(s).to_canonical_url()
+    }
+
+    fn descendant(
+        src: &str,
+        dest: &str,
+        rel: &[&str],
+    ) -> crate::application::job_manager::DescendantLanding {
+        crate::application::job_manager::DescendantLanding {
+            src: PathBuf::from(src),
+            dest: PathBuf::from(dest),
+            rel_dir: rel.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// `gdrive://top` を `D:\out\Top` へ運んだ実績。配下は `a.txt`・`S`・`S\b.txt`。
+    fn flat_folder_info(fs: &Arc<dyn FileSystem>) -> TransferUndoInfo {
+        let mut info = transfer_info(fs, "gdrive://top", r"D:\out\Top");
+        info.descendant_items = HashMap::from([(
+            PathBuf::from("gdrive://top"),
+            DescendantItems {
+                landings: vec![
+                    descendant("gdrive://a", r"D:\out\Top\a.txt", &["Top"]),
+                    descendant("gdrive://s", r"D:\out\Top\S", &["Top"]),
+                    descendant("gdrive://b", r"D:\out\Top\S\b.txt", &["Top", "S"]),
+                ],
+                source_retained: false,
+            },
+        )]);
+        info
+    }
+
+    /// フラット ID のフォルダーを移すと、配下（子・孫）のタグが宛先の階層のキーへ移る。
+    /// 子のキー `gdrive://{id}` は親のキーの配下に無いので、接頭辞では拾えない。
+    /// 落ちる条件: 配下の着地（`descendant_items`）を読まない。
+    #[test]
+    fn moving_a_flat_id_folder_to_a_local_dir_moves_descendant_tags() {
+        let (store, red, _) = store_with(&[&flat_key("gdrive://a"), &flat_key("gdrive://b")]);
+        let fs = mock_fs();
+        let plan = transfer(
+            &fs,
+            true,
+            r"D:\out",
+            &[("gdrive://top", &flat_key("gdrive://top"))],
+        );
+
+        let changes = plan.resolve(&store, true, Some(&flat_folder_info(&fs)));
+        assert!(apply_all(&store, &changes));
+
+        assert!(store.assigned_ids(&flat_key("gdrive://a")).is_empty());
+        assert!(store.assigned_ids(&flat_key("gdrive://b")).is_empty());
+        assert_eq!(
+            store.assigned_ids(&url(r"D:\out\Top\a.txt")),
+            vec![red.clone()]
+        );
+        assert_eq!(store.assigned_ids(&url(r"D:\out\Top\S\b.txt")), vec![red]);
+    }
+
+    /// コピーなら配下のタグは写す（出所にも残る）。
+    #[test]
+    fn copying_a_flat_id_folder_copies_descendant_tags() {
+        let (store, red, _) = store_with(&[&flat_key("gdrive://b")]);
+        let fs = mock_fs();
+        let plan = transfer(
+            &fs,
+            false,
+            r"D:\out",
+            &[("gdrive://top", &flat_key("gdrive://top"))],
+        );
+
+        let changes = plan.resolve(&store, true, Some(&flat_folder_info(&fs)));
+        assert!(apply_all(&store, &changes));
+
+        assert_eq!(
+            store.assigned_ids(&flat_key("gdrive://b")),
+            vec![red.clone()]
+        );
+        assert_eq!(store.assigned_ids(&url(r"D:\out\Top\S\b.txt")), vec![red]);
+    }
+
+    /// 出所が残る移動（変換した項目を含む・出所の削除に失敗した）では、配下のタグを移さず写す。
+    /// 子はまだ Drive に在るので、移すと残っている実体からタグが剥がれる（セルフレビュー high）。
+    /// 落ちる条件: 項目の `source_retained` を見ずに `Moved` を作る。
+    #[test]
+    fn a_move_that_keeps_its_sources_copies_descendant_tags() {
+        let (store, red, _) = store_with(&[&flat_key("gdrive://a")]);
+        let fs = mock_fs();
+        let plan = transfer(
+            &fs,
+            true,
+            r"D:\out",
+            &[("gdrive://top", &flat_key("gdrive://top"))],
+        );
+        let mut info = flat_folder_info(&fs);
+        info.descendant_items
+            .get_mut(Path::new("gdrive://top"))
+            .unwrap()
+            .source_retained = true;
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+
+        assert_eq!(
+            store.assigned_ids(&flat_key("gdrive://a")),
+            vec![red.clone()]
+        );
+        assert_eq!(store.assigned_ids(&url(r"D:\out\Top\a.txt")), vec![red]);
+    }
+
+    /// 出所が残ったかは項目ごとに決まる。同じ移動で `Converted`（出所が残る）の B の隣にある、
+    /// 実際に削除された A の子は移る（`gdrive://a1` のタグが消え宛先に付く）。B の子は写す。
+    /// 落ちる条件: ジョブ全体のフラグ（`move_source_retained`）で子の移動か写しかを決める
+    /// （A の子まで写しになり、消えた A の子の付与が残骸になる）。
+    #[test]
+    fn a_move_keeps_descendants_of_a_deleted_top_moving_beside_a_retained_one() {
+        let (store, red, _) = store_with(&[&flat_key("gdrive://a1"), &flat_key("gdrive://b1")]);
+        let fs = mock_fs();
+        let plan = transfer(
+            &fs,
+            true,
+            r"D:\out",
+            &[
+                ("gdrive://ta", &flat_key("gdrive://ta")),
+                ("gdrive://tb", &flat_key("gdrive://tb")),
+            ],
+        );
+        let mut info = transfer_info(&fs, "gdrive://ta", r"D:\out\TA");
+        info.items
+            .push((PathBuf::from("gdrive://tb"), PathBuf::from(r"D:\out\TB")));
+        info.item_src_fs.push(info.item_src_fs[0].clone());
+        info.move_source_retained = true;
+        info.descendant_items = HashMap::from([
+            (
+                PathBuf::from("gdrive://ta"),
+                DescendantItems {
+                    landings: vec![descendant("gdrive://a1", r"D:\out\TA\a1.txt", &["TA"])],
+                    source_retained: false,
+                },
+            ),
+            (
+                PathBuf::from("gdrive://tb"),
+                DescendantItems {
+                    landings: vec![descendant("gdrive://b1", r"D:\out\TB\b1.txt", &["TB"])],
+                    source_retained: true,
+                },
+            ),
+        ]);
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+
+        assert!(store.assigned_ids(&flat_key("gdrive://a1")).is_empty());
+        assert_eq!(
+            store.assigned_ids(&url(r"D:\out\TA\a1.txt")),
+            vec![red.clone()]
+        );
+        assert_eq!(
+            store.assigned_ids(&flat_key("gdrive://b1")),
+            vec![red.clone()]
+        );
+        assert_eq!(store.assigned_ids(&url(r"D:\out\TB\b1.txt")), vec![red]);
+    }
+
+    /// 配下の変更は頂点の項目の件数に入る（#2496 の部分失敗の分割が項目ごとの区間で切るため）。
+    /// 落ちる条件: 配下の変更を項目のループの外で足す。
+    #[test]
+    fn descendant_changes_count_toward_their_top_item_span() {
+        let (store, _, _) = store_with(&[
+            &flat_key("gdrive://top"),
+            &flat_key("gdrive://a"),
+            &flat_key("gdrive://b"),
+        ]);
+        let fs = mock_fs();
+        let plan = transfer(
+            &fs,
+            true,
+            r"D:\out",
+            &[("gdrive://top", &flat_key("gdrive://top"))],
+        );
+
+        let (changes, spans) = plan.resolve_with_spans(&store, true, Some(&flat_folder_info(&fs)));
+        assert_eq!(changes.len(), 3);
+        assert_eq!(spans, Some(vec![(PathBuf::from("gdrive://top"), 3)]));
+    }
+
+    /// パス型の出所の子は接頭辞で拾われるので、配下の着地が実績に載っていても足さない。
+    /// 落ちる条件: 出所の形を見ずに配下を足す（同じ付け替えが 2 度積まれる）。
+    #[test]
+    fn descendants_of_a_path_keyed_source_are_not_followed_twice() {
+        let child = url(r"C:\work\Top\a.txt");
+        let (store, _, _) = store_with(&[&child]);
+        let fs = mock_fs();
+        let plan = transfer(
+            &fs,
+            true,
+            r"D:\out",
+            &[(r"C:\work\Top", &url(r"C:\work\Top"))],
+        );
+        let mut info = transfer_info(&fs, r"C:\work\Top", r"D:\out\Top");
+        info.descendant_items = HashMap::from([(
+            PathBuf::from(r"C:\work\Top"),
+            DescendantItems {
+                landings: vec![descendant(
+                    r"C:\work\Top\a.txt",
+                    r"D:\out\Top\a.txt",
+                    &["Top"],
+                )],
+                source_retained: false,
+            },
+        )]);
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert_eq!(
+            changes,
+            vec![TagKeyChange::Moved {
+                from: child,
+                to: url(r"D:\out\Top\a.txt"),
+                tags: store.assigned_ids(&url(r"C:\work\Top\a.txt")),
+            }]
+        );
+    }
+
+    /// 戻し（ローカル → Google Drive）は配下も作り直すので、子の ID も変わる。配下の着地から
+    /// 子の打ち消しの着地を新しい ID のキーへ直す。頂点の着地と一緒に渡しても互いを壊さない。
+    /// 落ちる条件: 配下の着地を足さない（子が旧 ID のキーへ戻って残骸になる）。
+    #[test]
+    fn undo_relands_descendant_tags_on_new_flat_ids() {
+        let changes = vec![
+            TagKeyChange::Moved {
+                from: flat_key("gdrive://top"),
+                to: url(r"D:\out\Top"),
+                tags: Vec::new(),
+            },
+            TagKeyChange::Moved {
+                from: flat_key("gdrive://b"),
+                to: url(r"D:\out\Top\S\b.txt"),
+                tags: Vec::new(),
+            },
+        ];
+        // 戻しのジョブは `D:\out\Top` を送り、配下を裸の新しい ID へ作り直す。
+        let reverse = [
+            descendant(r"D:\out\Top\S", "new_s", &["Top"]),
+            descendant(r"D:\out\Top\S\b.txt", "new_b", &["Top", "S"]),
+        ];
+        let mut landings = vec![move_landing("gdrive://top", "new_top")];
+        landings.extend(descendant_flat_landings(&changes, &reverse, false));
+
+        assert_eq!(
+            retarget_move_landings(&changes, &landings, false),
+            vec![
+                TagKeyChange::Moved {
+                    from: flat_key("gdrive://new_top"),
+                    to: url(r"D:\out\Top"),
+                    tags: Vec::new(),
+                },
+                TagKeyChange::Moved {
+                    from: flat_key("gdrive://new_b"),
+                    to: url(r"D:\out\Top\S\b.txt"),
+                    tags: Vec::new(),
+                },
+            ]
+        );
+    }
+
+    /// 接続型 FS（SFTP）へ移した記録の戻しでも、配下の着地を拾う。接続型の境界パスは
+    /// `/home/Top/b.txt` で、`boundary_url` では接続先を復元できず照合キーでは一致しない。
+    /// 落ちる条件: 子を照合キーだけで引く（境界パスの完全一致を見ない）。
+    #[test]
+    fn undo_relands_descendant_tags_landed_on_a_connection_fs() {
+        let sftp = VirtualPath::from_string("sftp://host/home/Top/b.txt");
+        assert_eq!(sftp.fs_boundary_path(), PathBuf::from("/home/Top/b.txt"));
+        let changes = vec![TagKeyChange::Moved {
+            from: flat_key("gdrive://b"),
+            to: sftp.to_canonical_url(),
+            tags: Vec::new(),
+        }];
+        let reverse = [descendant("/home/Top/b.txt", "new_b", &["Top"])];
+        let landings = descendant_flat_landings(&changes, &reverse, false);
+
+        assert_eq!(
+            retarget_move_landings(&changes, &landings, false),
+            vec![TagKeyChange::Moved {
+                from: flat_key("gdrive://new_b"),
+                to: sftp.to_canonical_url(),
+                tags: Vec::new(),
+            }]
+        );
     }
 }

@@ -114,13 +114,13 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
         // 成功・キャンセル・失敗いずれの場合も JobId を載せるため、常にペイロードを転送する。
         post_app_message(
             HWND(hwnd_val as *mut _),
-            AppMessage::FileOpComplete(CompletePayload {
+            AppMessage::FileOpComplete(Box::new(CompletePayload {
                 job_id,
                 op_type,
                 result,
                 transfer_undo,
                 transfer_report,
-            }),
+            })),
         );
     }
 }

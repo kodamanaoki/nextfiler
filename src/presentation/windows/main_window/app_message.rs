@@ -33,7 +33,9 @@ pub const WM_APP_DISPATCH: u32 = WM_APP;
 /// `app_messages::handle` の `match` 網羅性チェックが処理漏れをコンパイルエラー化する。
 pub enum AppMessage {
     // --- ジョブ / 通知（背景ワーカー → UI, PostMessageW, ペイロード内包）---
-    FileOpComplete(CompletePayload),
+    // 箱に入れるのは他のバリアントとの大きさの差を詰めるため（#2531 で `TransferUndoInfo` が
+    // 配下の着地を持ち、`clippy::large_enum_variant` の閾値を超えた）。
+    FileOpComplete(Box<CompletePayload>),
     FileOpProgress(ProgressPayload),
     FileOpCancel {
         job_id: JobId,

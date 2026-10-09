@@ -448,6 +448,7 @@ fn a_converted_copy_is_still_recorded_for_undo() {
         kind: ItemOutcomeKind::Converted {
             dest: PathBuf::from("C:\\dest\\メモ.docx"),
         },
+        descendants: Vec::new(),
     };
     let src_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["gdrive://DOC"]));
     let (items, clean) = super::super::jobs::undo_accumulation_for_test(&src_fs, &[converted]);
@@ -482,22 +483,26 @@ fn move_deletes_only_the_sources_it_carried_as_is() {
             kind: ItemOutcomeKind::Converted {
                 dest: PathBuf::from("C:\\dest\\メモ.docx"),
             },
+            descendants: Vec::new(),
         },
         ItemOutcome {
             src: PathBuf::from("gdrive://BIN"),
             kind: ItemOutcomeKind::Copied {
                 dest: PathBuf::from("C:\\dest\\写真.jpg"),
             },
+            descendants: Vec::new(),
         },
         ItemOutcome {
             src: PathBuf::from("gdrive://DIR"),
             kind: ItemOutcomeKind::CopiedPartial {
                 dest: PathBuf::from("C:\\dest\\フォルダー"),
             },
+            descendants: Vec::new(),
         },
         ItemOutcome {
             src: PathBuf::from("gdrive://SKIP"),
             kind: ItemOutcomeKind::Skipped,
+            descendants: Vec::new(),
         },
     ];
 
