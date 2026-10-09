@@ -1617,7 +1617,7 @@ fn history_tag_changes(
     // 変わるので改名用の付け替えは使えない。戻しは `dest` を送って `src` へ、やり直しは `src` を
     // 送って `dest` へ着く（`submit_reverse` / `submit_forward`）。
     if let OperationRecord::Move { items, .. } = &entry.record {
-        let landings: Vec<tag_follow::MoveLanding> = items
+        let mut landings: Vec<tag_follow::MoveLanding> = items
             .iter()
             .filter_map(|(src, dest)| {
                 let (sent, planned) = if undo { (dest, src) } else { (src, dest) };
@@ -1631,6 +1631,13 @@ fn history_tag_changes(
                 })
             })
             .collect();
+        // フラット ID のクラウドへ戻した配下は、作り直されて ID が変わる（#2531）。頂点の
+        // 付け替えでは動かないので、ジョブが控えた配下の着地を足す。
+        landings.extend(tag_follow::descendant_flat_landings(
+            &entry.tag_changes,
+            info.descendant_items.values().flatten(),
+            !undo,
+        ));
         return tag_follow::retarget_move_landings(&entry.tag_changes, &landings, !undo);
     }
     // コピーのやり直しも衝突回避で別名に着地する（#2514）。写したタグは実際の着地へ当てる
@@ -11220,6 +11227,56 @@ mod tests {
             move_items(redo),
             vec![(PathBuf::from("new_a"), landed)],
             "前提: 記録も新しい ID へ作り直される（次の戻しの計画上の着地は裸の ID）"
+        );
+    }
+
+    /// #2531: Google Drive からローカルへ移したフォルダーの Undo は、配下も作り直すので子の ID も
+    /// 変わる。子の付け替えは頂点の配下に無いので、ジョブが控えた配下の着地
+    /// （`descendant_items`）から新しい ID のキーへ向ける。落ちる条件: 配下の着地を渡さない
+    /// （子のタグが旧 ID のキーへ戻って残骸になる）。
+    #[test]
+    fn move_undo_retargets_descendant_tags_to_new_flat_ids() {
+        let gd_key = |id: &str| {
+            crate::domain::virtual_path::VirtualPath::from_string(&format!("gdrive://{id}"))
+                .to_canonical_url()
+        };
+        let landed = PathBuf::from("C:\\dst\\Top");
+        let child = PathBuf::from("C:\\dst\\Top\\b.txt");
+        let entry = HistoryEntry {
+            record: OperationRecord::Move {
+                src_fs: Arc::new(MockFileSystem::new(vec![])),
+                dest_fs: local_fs(),
+                dest_dir: PathBuf::from("C:\\dst"),
+                items: vec![(PathBuf::from("gdrive://old_top"), landed.clone())],
+                src_parent: PathBuf::from("gdrive://folder"),
+                placements: ItemPlacements::default(),
+                undo_placements: ItemPlacements::default(),
+                acl_snapshots: Vec::new(),
+            },
+            tag_changes: vec![TagKeyChange::Moved {
+                from: gd_key("old_b"),
+                to: path_key(&child),
+                tags: Vec::new(),
+            }],
+            tag_spans: Some(vec![1]),
+        };
+        let mut info = renamed_info(0, false);
+        info.items = vec![(landed.clone(), PathBuf::from("new_top"))];
+        info.descendant_items = HashMap::from([(
+            landed,
+            vec![crate::application::job_manager::DescendantLanding {
+                src: child.clone(),
+                dest: PathBuf::from("new_b"),
+                rel_dir: vec!["Top".to_string()],
+            }],
+        )]);
+        assert_eq!(
+            history_tag_changes(&entry, true, Some(&info)),
+            vec![TagKeyChange::Moved {
+                from: gd_key("new_b"),
+                to: path_key(&child),
+                tags: Vec::new(),
+            }]
         );
     }
 
