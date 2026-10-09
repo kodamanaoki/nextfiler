@@ -1815,7 +1815,8 @@ enum HistoryOutcome {
 /// ——シェルの確認で［スキップ］した項目は成功で返り、実績に載らない（#2502）。
 ///
 /// 一括リネーム・移動・コピーのタグの変更は、項目ごとの区切り `tag_spans` で振り分ける
-/// （[`partition_tag_changes`]）。
+/// （[`partition_tag_changes`]。移動とコピーのやり直しは [`item_tag_slices`] で切り、降りて展開した
+/// 項目のぶんは運んだ子ごとに分ける）。
 ///
 /// `apply_completion`（スタック）と `follow_tags`（タグの適用）が同じ関数で判定する——片方だけだと
 /// スタックとタグがずれる（`history_tag_changes` と同じ理由）。
@@ -1989,6 +1990,116 @@ fn partition_tag_changes(entry: &HistoryEntry, is_done: &[bool]) -> (TagPart, Ta
     ((done.0, Some(done.1)), (rest.0, Some(rest.1)))
 }
 
+/// 移動の Undo / Redo で、記録の各項目がどうなったか（[`split_move`] の 4 分類）。`Move` 以外は空。
+/// 判定は [`split_move`] と、結合した項目のタグを当てる [`landed_move_tag_changes`] で共有する。
+fn move_step_fates(
+    record: &OperationRecord,
+    undo: bool,
+    info: &TransferUndoInfo,
+) -> Vec<TransferStepFate> {
+    let OperationRecord::Move {
+        src_fs,
+        dest_fs,
+        items,
+        ..
+    } = record
+    else {
+        return Vec::new();
+    };
+    let actual = actual_index(info);
+    let overwritten: std::collections::HashSet<&Path> =
+        info.overwritten.iter().map(PathBuf::as_path).collect();
+    // 子へ降りる記録は、パスから実名と階層を導けるローカル FS 同士のときだけ作る。
+    let local = src_fs.as_shell_actionable().is_some() && dest_fs.as_shell_actionable().is_some();
+    items
+        .iter()
+        .map(|(src, dest)| {
+            let sent = if undo { dest } else { src };
+            if actual.contains_key(sent.as_path()) {
+                return if overwritten.contains(sent.as_path()) {
+                    TransferStepFate::Landed
+                } else {
+                    TransferStepFate::Done
+                };
+            }
+            let children: Vec<(PathBuf, PathBuf)> = info
+                .items
+                .iter()
+                .filter(|(from, _)| !overwritten.contains(from.as_path()))
+                .filter_map(|(from, _)| {
+                    let rel = from.strip_prefix(sent).ok()?;
+                    (!rel.as_os_str().is_empty()).then(|| {
+                        if undo {
+                            (src.join(rel), from.clone())
+                        } else {
+                            (from.clone(), dest.join(rel))
+                        }
+                    })
+                })
+                .collect();
+            if children.is_empty() {
+                TransferStepFate::Rest
+            } else if local {
+                TransferStepFate::Expanded(children)
+            } else {
+                log::warn!("移動の Undo / Redo が子へ降りたが、ローカルでないため展開せず残す");
+                TransferStepFate::Rest
+            }
+        })
+        .collect()
+}
+
+/// 移動の Undo / Redo で既存物へ結合した項目（[`TransferStepFate::Landed`]）のタグの変更（#2527）。
+///
+/// 結合した項目はどちらの記録にも載せない（[`split_move`]）が、**中身は実際に運ばれている**。
+/// 記録に載らないからと当てないと、運んだファイルのタグが元の（もう無い）キーに残り、利用者からは
+/// タグが消えたように見える。前向きの移動が結合でも実績どおりタグを追従させるのと同じく、今回の
+/// 完了でだけ当てる（記録には残さない——残すと次の操作が付け替えを打ち消す）。区切りが整合しない
+/// ときは、どの変更が結合した項目のものか決められないので当てない。出所が残ったとき（`split_move`
+/// が分けない）も当てない。
+fn landed_move_tag_changes(
+    entry: &HistoryEntry,
+    undo: bool,
+    info: &TransferUndoInfo,
+) -> Vec<TagKeyChange> {
+    if info.move_source_retained || info.overwritten.is_empty() {
+        return Vec::new();
+    }
+    let fates = move_step_fates(&entry.record, undo, info);
+    let (spans_ok, slices) = item_tag_slices(entry, fates.len());
+    if !spans_ok {
+        return Vec::new();
+    }
+    fates
+        .iter()
+        .zip(slices)
+        .filter(|(fate, _)| matches!(fate, TransferStepFate::Landed))
+        .flat_map(|(_, slice)| slice.iter().cloned())
+        .collect()
+}
+
+/// Undo / Redo の完了で、タグのストアへ当てる変更（`follow_tags`）。範囲は `apply_completion` と
+/// 同じ [`split_history_outcome`] で決め（片方だけだとスタックとタグがずれる）、移動で既存物へ
+/// 結合した項目のぶん（記録には載らない）を足す（[`landed_move_tag_changes`]。#2527）。
+fn history_applied_tag_changes(
+    entry: &HistoryEntry,
+    undo: bool,
+    success: bool,
+    undo_info: Option<&TransferUndoInfo>,
+) -> Vec<TagKeyChange> {
+    let mut changes = match split_history_outcome(entry, undo, success, undo_info) {
+        HistoryOutcome::Whole => return history_tag_changes(entry, undo, undo_info),
+        HistoryOutcome::Partial { done, .. } | HistoryOutcome::Rewritten { done } => {
+            history_tag_changes(&done, undo, undo_info)
+        }
+        HistoryOutcome::Unchanged => Vec::new(),
+    };
+    if let Some(info) = undo_info {
+        changes.extend(landed_move_tag_changes(entry, undo, info));
+    }
+    changes
+}
+
 /// 移動の Undo（戻し転送）/ Redo（やり直し）が一部の項目だけで終わったときの記録の分け方
 /// （失敗 #2496・成功でも［スキップ］した項目が残るとき #2502・結合と降下 #2527）。
 ///
@@ -2012,6 +2123,8 @@ fn partition_tag_changes(entry: &HistoryEntry, is_done: &[bool]) -> (TagPart, Ta
 ///   （`expand_colliding_folders`）。実績の左は送った側の配下で、送った側自身は載らない。運んだ子へ
 ///   記録を展開する——フォルダーごと済みにすると、着いた側（利用者の既存フォルダー）を次の操作が
 ///   中身ごと運び、残すと運んだ子が戻せない。スキップした子は実績に載らず、展開されない。
+///   降りるのは無人モードを効かせるやり直しだけで、戻し転送（`submit_reverse` は `unattended:
+///   None`）は現状降りない。Undo 側も同じ規則で読むのは、向きで判定を分けない防御のため。
 /// - **残る**: 運べなかった・［スキップ］した。元のスタックへ。
 ///
 /// 展開した子の配置は、次の操作が同じ場所へ運ぶよう宛先（戻しなら戻し先）からのセグメント列で
@@ -2053,47 +2166,7 @@ fn split_move(
         log::warn!("移動の Undo / Redo で出所が残ったため、記録を分けない");
         return HistoryOutcome::Unchanged;
     }
-    let actual = actual_index(info);
-    let overwritten: std::collections::HashSet<&Path> =
-        info.overwritten.iter().map(PathBuf::as_path).collect();
-    // 子へ降りる記録は、パスから実名と階層を導けるローカル FS 同士のときだけ作る。
-    let local = src_fs.as_shell_actionable().is_some() && dest_fs.as_shell_actionable().is_some();
-    let fates: Vec<TransferStepFate> = items
-        .iter()
-        .map(|(src, dest)| {
-            let sent = if undo { dest } else { src };
-            if actual.contains_key(sent.as_path()) {
-                return if overwritten.contains(sent.as_path()) {
-                    TransferStepFate::Landed
-                } else {
-                    TransferStepFate::Done
-                };
-            }
-            let children: Vec<(PathBuf, PathBuf)> = info
-                .items
-                .iter()
-                .filter(|(from, _)| !overwritten.contains(from.as_path()))
-                .filter_map(|(from, _)| {
-                    let rel = from.strip_prefix(sent).ok()?;
-                    (!rel.as_os_str().is_empty()).then(|| {
-                        if undo {
-                            (src.join(rel), from.clone())
-                        } else {
-                            (from.clone(), dest.join(rel))
-                        }
-                    })
-                })
-                .collect();
-            if children.is_empty() {
-                TransferStepFate::Rest
-            } else if local {
-                TransferStepFate::Expanded(children)
-            } else {
-                log::warn!("移動の Undo / Redo が子へ降りたが、ローカルでないため展開せず残す");
-                TransferStepFate::Rest
-            }
-        })
-        .collect();
+    let fates = move_step_fates(&entry.record, undo, info);
     let expanded = fates
         .iter()
         .any(|f| matches!(f, TransferStepFate::Expanded(_)));
@@ -2207,6 +2280,16 @@ fn split_move(
                         rel.extend(mid.iter().cloned());
                         rel
                     };
+                    // 降りた転送は子ごとに権限を調整し、調整前の控えを子の出所キーで実績に
+                    // 積む（`adjust_transfer_acl`）。記録の控えはフォルダー自身のものしか
+                    // 持たないので、子のぶんを実績から写す——写さないと次の戻しで子の権限が
+                    // 戻らない（#2527）。
+                    done.acl_snapshots.extend(
+                        info.acl_snapshots
+                            .iter()
+                            .filter(|s| s.path == *from)
+                            .cloned(),
+                    );
                     done.items.push((child_src.clone(), child_dest.clone()));
                     done.placements
                         .rel_dirs
@@ -3759,15 +3842,12 @@ impl UndoController {
         // スタックとタグがずれる。`history_tag_changes` と同じ理由）。部分だけ動いた（`Partial`。
         // 部分失敗と、［スキップ］が残った移動・コピーのやり直しの成功 #2502 / #2514）は、実際に
         // 動いた項目の分だけ当てる（#2358 / #2492）。
+        // 移動で既存物へ結合した項目は記録に載らないが、運んだ中身のタグは当てる（#2527）。
         let applicable = |e: &HistoryEntry, reverse: bool| {
-            let changes = match split_history_outcome(e, reverse, success, undo_info) {
-                HistoryOutcome::Whole => history_tag_changes(e, reverse, undo_info),
-                HistoryOutcome::Partial { done, .. } | HistoryOutcome::Rewritten { done } => {
-                    history_tag_changes(&done, reverse, undo_info)
-                }
-                HistoryOutcome::Unchanged => Vec::new(),
-            };
-            (reverse, changes)
+            (
+                reverse,
+                history_applied_tag_changes(e, reverse, success, undo_info),
+            )
         };
         let history = match state.ui.undo.pending.get(&job_id) {
             Some(JobHistoryContext::Undo(e)) => Some(applicable(e, true)),
@@ -11597,16 +11677,120 @@ mod tests {
             ..move_dir_entry()
         };
         let info = move_redo_descended_info(&["x.txt"]);
-        let applied = match split_history_outcome(&entry, false, true, Some(&info)) {
-            HistoryOutcome::Rewritten { done } => history_tag_changes(&done, false, Some(&info)),
-            _ => panic!("Rewritten が返るべき"),
-        };
+        let applied = history_applied_tag_changes(&entry, false, true, Some(&info));
         let mut s = UndoState::default();
         complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
         let done = &s.undo_stack[0];
         assert_eq!(done.tag_changes, vec![x]);
         assert_eq!(done.tag_spans, Some(vec![1]));
         assert_eq!(applied, done.tag_changes);
+    }
+
+    /// `S\a -> D\a` の移動記録に、フォルダー自身と配下 `x.txt` の付け替えを 1 項目ぶん載せたもの。
+    fn move_dir_entry_with_tags() -> (HistoryEntry, Vec<TagKeyChange>) {
+        let moved =
+            |from: PathBuf, to: PathBuf| moved_keys(from.to_str().unwrap(), to.to_str().unwrap());
+        let changes = vec![
+            moved(move_dir_src(), move_dir_dest()),
+            moved(move_dir_src().join("x.txt"), move_dir_dest().join("x.txt")),
+        ];
+        let entry = HistoryEntry {
+            tag_changes: changes.clone(),
+            tag_spans: Some(vec![2]),
+            ..move_dir_entry()
+        };
+        (entry, changes)
+    }
+
+    /// #2527（セルフレビュー medium）: 結合した項目は記録に載せないが、中身は実際に運ばれている。
+    /// 今回の完了では付け替えを当てる——当てないと、運んだ `x.txt` のタグがもう無い `S\a\x.txt` の
+    /// キーに残る。記録（Undo に積んだ `Opaque`）には残さない。Undo 向きの結合も同じ。
+    #[test]
+    fn move_merged_item_tags_follow_the_moved_content() {
+        let (entry, changes) = move_dir_entry_with_tags();
+        let redo = move_info(
+            vec![(move_dir_src(), move_dir_dest())],
+            vec![move_dir_src()],
+        );
+        assert_eq!(
+            history_applied_tag_changes(&entry, false, true, Some(&redo)),
+            changes
+        );
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(entry.clone()),
+            true,
+            Some(redo),
+        );
+        assert!(s.undo_stack[0].tag_changes.is_empty());
+
+        let undo = move_info(
+            vec![(move_dir_dest(), move_dir_src())],
+            vec![move_dir_dest()],
+        );
+        assert_eq!(
+            history_applied_tag_changes(&entry, true, true, Some(&undo)),
+            changes
+        );
+    }
+
+    /// #2527: 結合した項目と普通に運べた項目が混ざっても、当てるのは両方のぶん（運べた項目は記録
+    /// 経由、結合した項目は記録の外から）。区切りが整合しなければ結合した項目のぶんは当てない。
+    #[test]
+    fn move_merged_item_tags_are_applied_alongside_done_items() {
+        let (mut entry, changes) = move_dir_entry_with_tags();
+        let b = moved_keys("C:\\S\\b", "C:\\D\\b");
+        let OperationRecord::Move { items, .. } = &mut entry.record else {
+            panic!("Move が返るべき");
+        };
+        items.push((PathBuf::from("C:\\S\\b"), PathBuf::from("C:\\D\\b")));
+        entry.tag_changes.push(b.clone());
+        entry.tag_spans = Some(vec![2, 1]);
+        let info = move_info(
+            vec![
+                (move_dir_src(), move_dir_dest()),
+                (PathBuf::from("C:\\S\\b"), PathBuf::from("C:\\D\\b")),
+            ],
+            vec![move_dir_src()],
+        );
+        let mut want = vec![b.clone()];
+        want.extend(changes);
+        assert_eq!(
+            history_applied_tag_changes(&entry, false, true, Some(&info)),
+            want
+        );
+        entry.tag_spans = None;
+        assert!(history_applied_tag_changes(&entry, false, true, Some(&info)).is_empty());
+    }
+
+    /// #2527（セルフレビュー medium）: 降りた Redo は子ごとに権限を調整し、調整前の控えを子の出所
+    /// キーで実績に積む。展開した記録へ写さないと、次の `Z` で子の権限が戻らない。降りたフォルダー
+    /// 自身の控え（記録側）と、展開しなかった子の控えは載せない。
+    #[test]
+    fn move_redo_descended_carries_the_children_acl_snapshots() {
+        let snapshot = |p: PathBuf| crate::domain::acl::AclSnapshot {
+            path: p,
+            acl: Vec::new(),
+            protected: true,
+        };
+        let mut entry = move_dir_entry();
+        let OperationRecord::Move { acl_snapshots, .. } = &mut entry.record else {
+            panic!("Move が返るべき");
+        };
+        acl_snapshots.push(snapshot(move_dir_src()));
+        let mut info = move_redo_descended_info(&["x.txt"]);
+        info.acl_snapshots = vec![
+            snapshot(move_dir_src().join("x.txt")),
+            snapshot(PathBuf::from("C:\\elsewhere\\z.txt")),
+        ];
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
+        let OperationRecord::Move { acl_snapshots, .. } = &s.undo_stack[0].record else {
+            panic!("Move が返るべき");
+        };
+        let paths: Vec<&PathBuf> = acl_snapshots.iter().map(|s| &s.path).collect();
+        assert_eq!(paths, vec![&move_dir_src().join("x.txt")]);
     }
 
     // ─── #2366 リネームの Undo / Redo が FS へ運ぶ意図 ──────────────────────
