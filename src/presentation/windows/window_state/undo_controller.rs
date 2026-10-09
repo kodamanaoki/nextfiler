@@ -3323,6 +3323,8 @@ fn build_transfer_record(
 /// 途中失敗した copy/move（#544）の「完了済みの可逆な部分集合」から手動 Undo 用の
 /// Copy/Move レコードを組む。`build_transfer_record` と異なり `clean` を要求しない（失敗時は
 /// 常に非 clean だが、`info.items` は完全コピー済みのトップレベル項目のみを含むため）。
+/// 無人モードの降下は実績に降りた子を載せるが、それは `overwrote` が立つ（#2528）ので下の
+/// 抑止で落ちる。
 ///
 /// Explorer 準拠で部分結果は保持し、取り消したいユーザーが `Z`（Undo）で消せるようにするのが目的。
 /// 安全のため上書きを伴った操作（`overwrote`）は対象外とする（上書きで消えた旧ファイルの復元は
@@ -7733,6 +7735,38 @@ mod tests {
             descended: false,
         };
         assert!(build_partial_transfer_record(pt, Some(clean_info())).is_none());
+    }
+
+    /// #2528: 無人モードの降下を含む転送が途中で失敗したとき、実績は降りた子 `(S\d\x, D\d\x)` で、
+    /// `add_native` が `overwrote` を立てる。部分記録は積まない——積むと移動の Undo が `src_parent`
+    /// 直下（`S\x`）へ戻し、コピーの Redo が宛先直下（`D\x`）へ落とす。
+    #[test]
+    fn partial_record_of_a_descended_merge_is_not_built() {
+        for is_move in [false, true] {
+            let fs: Arc<dyn FileSystem> = local_fs();
+            let pt = PendingTransfer {
+                is_move,
+                src_fs: Some(fs.clone()),
+                dest_fs: fs,
+                dest_dir: PathBuf::from("C:\\dst"),
+                src_dir: Some(PathBuf::from("C:\\src")),
+                placements: ItemPlacements::default(),
+                descended: false,
+            };
+            let info = TransferUndoInfo {
+                items: vec![(
+                    PathBuf::from("C:\\src\\d\\x.txt"),
+                    PathBuf::from("C:\\dst\\d\\x.txt"),
+                )],
+                clean: false,
+                overwrote: true,
+                ..clean_info()
+            };
+            assert!(
+                build_partial_transfer_record(pt, Some(info)).is_none(),
+                "降りた子を項目にした部分記録を積んだ（is_move={is_move}）"
+            );
+        }
     }
 
     #[test]
