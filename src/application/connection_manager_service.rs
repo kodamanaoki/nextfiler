@@ -244,7 +244,8 @@ mod tests {
             endpoint_label(&profile("webdav", "host.example", 80, None)),
             "host.example:80"
         );
-        // 空ユーザー名は `@` を出さない（匿名 FTP の登録で username が空になる経路がある）。
+        // 空ユーザー名は `@` を出さない（登録経路は空を `None` にするが、手で編集した
+        // 保存ファイルなどから `Some("")` が来ても `@host` と書かない）。
         assert_eq!(
             endpoint_label(&profile("ftp", "host.example", 21, Some(""))),
             "host.example:21"

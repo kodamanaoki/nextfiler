@@ -2010,8 +2010,8 @@ round_trip_table! {
             sample_sftp("/home/alice/My Docs/資料"),
             "sftp://alice@example.com:22/home/alice/My%20Docs/%E8%B3%87%E6%96%99",
         ),
-        // user@ 省略時は空ユーザー。canonical でも `@` を出さない（匿名接続の入口）。
-        // FTP / WebDAV および `address_bar_path` と同じ扱い（#1232）。
+        // user@ 省略時は空ユーザー。canonical でも `@` を出さない（ユーザー名を書かない入口。
+        // 匿名とは別）。FTP / WebDAV および `address_bar_path` と同じ扱い（#1232）。
         rt(
             "sftp_empty_user",
             VirtualPath::Sftp {
@@ -2039,7 +2039,8 @@ round_trip_table! {
             sample_ftp("/", false),
             "ftp://alice@example.com:21/",
         ),
-        // user@ 省略時は空ユーザー。canonical でも `@` を出さない（匿名接続の入口）。
+        // user@ 省略時は空ユーザー。canonical でも `@` を出さない（ユーザー名を書かない入口。
+        // 匿名かどうかは資格情報で決まり、匿名 FTP は `anonymous@` を持つ）。
         rt(
             "ftp_empty_user",
             VirtualPath::Ftp {

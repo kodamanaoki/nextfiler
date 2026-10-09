@@ -569,7 +569,7 @@ fn parse_sftp(rest: &str) -> VirtualPath {
 
 /// `ftp://` / `ftps://` を除いた本体 `[user@]host[:port][/path]` を `VirtualPath::Ftp` へ解析する。
 /// `secure` は `ftps://`（TLS）か `ftp://`（平文）かを表す。`parse_sftp` と同じ規則:
-/// - `user@` は省略可（省略時は空ユーザー。接続時にプロファイル／ダイアログ／匿名で補完する）
+/// - `user@` は省略可（省略時は空ユーザー。接続時にプロファイル／ダイアログで補完する）
 /// - `:port` は省略可（省略時は FTP 既定 21）
 /// - `/path` は省略可（省略時はサーバールート `/`）。各セグメントはパーセントデコードする
 fn parse_ftp(rest: &str, secure: bool) -> VirtualPath {

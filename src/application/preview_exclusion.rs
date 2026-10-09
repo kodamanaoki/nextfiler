@@ -225,7 +225,7 @@ mod tests {
             "sftp://bob@other.local:22/home/bob/me@nas.local.txt"
         )));
 
-        // ユーザー名の無い接続（匿名 FTP など）は `@` を持たないので、ホストから書く。
+        // ユーザー名を書かない URL（匿名の WebDAV など）は `@` を持たないので、ホストから書く。
         let anonymous = exclusion(&["ftp://nas.local:*"]);
         assert!(anonymous.excludes_place(Path::new("ftp://nas.local:21/pub/a.txt")));
         assert!(!anonymous.excludes_place(Path::new("ftp://mynas.local:21/pub/a.txt")));
