@@ -1471,7 +1471,8 @@ fn rebuild_undone_record(
 /// 大小文字だけの違い（記録は利用者が開いた `c:\work\a.txt`、シェルは実体の綴り
 /// `C:\Work\a.txt` で返す）は同じ着地とみなして触らない（#2507。[`rebuild_copy_landings`] と
 /// 同じ見方）。別名として扱うと、記録だけが実体の綴りへ書き換わってタグのキーとずれ、要らない
-/// 配置の付け替えが毎回走る。
+/// 配置の付け替えが毎回走る。クラウドの境界パス（末尾は大小文字を区別する ID）にも同じ比較を
+/// 当てるが、新しく採番された ID が旧 ID と大小文字だけ違うことは事実上起きないので分けない。
 fn rebuild_move_landings(
     record: OperationRecord,
     info: &TransferUndoInfo,
