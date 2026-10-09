@@ -174,8 +174,9 @@ pub(crate) fn probe_cert(
     })
 }
 
-/// ユーザー名／パスワードでログインする。資格情報が `None`（またはユーザー空）のときは匿名接続を
-/// 試みる（`anonymous` / メールアドレス風パスワード）。SFTP と異なり秘密鍵・OAuth は非対応。
+/// ユーザー名／パスワードでログインする。資格情報が `None` のときは匿名接続を試みる（パスワードは
+/// メールアドレス風の `anonymous@nextfiler`、ユーザー名はプロファイルの値で、空なら `anonymous`）。
+/// SFTP と異なり秘密鍵・OAuth は非対応。
 fn authenticate(
     ftp: &mut RustlsFtpStream,
     profile_user: &str,
