@@ -4631,6 +4631,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         }
     }
@@ -5491,6 +5492,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
             // 出所 FS は 1 つ（複数 FS を可逆にしないための二重ガード。#1757）。
             clean: true,
@@ -5511,6 +5513,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
             clean: true,
             overwrote: false,
@@ -5727,6 +5730,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         };
 
@@ -5779,6 +5783,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         };
 
@@ -5871,6 +5876,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         };
 
@@ -5934,6 +5940,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         };
 
@@ -5982,6 +5989,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         };
 
@@ -6098,6 +6106,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         };
 
@@ -6174,6 +6183,7 @@ mod tests {
                 deleted_src_fs: Vec::new(),
                 acl_snapshots: Vec::new(),
                 descended_placements: std::collections::HashMap::new(),
+                descendant_items: Default::default(),
                 item_src_fs: Vec::new(),
             }),
         );
@@ -6252,6 +6262,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         }
     }
@@ -6435,6 +6446,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         }
     }
@@ -6910,6 +6922,7 @@ mod tests {
         let info = TransferUndoInfo {
             links: Default::default(),
             descended_placements: HashMap::new(),
+            descendant_items: Default::default(),
             ..descended_info()
         };
         let rec = build_transfer_record(pt, Some(info));
@@ -7010,6 +7023,7 @@ mod tests {
         let info = TransferUndoInfo {
             links: Default::default(),
             descended_placements: HashMap::new(),
+            descendant_items: Default::default(),
             ..descended_info()
         };
         assert!(matches!(
@@ -7094,6 +7108,7 @@ mod tests {
         let info = TransferUndoInfo {
             links: Default::default(),
             descended_placements: HashMap::new(),
+            descendant_items: Default::default(),
             ..descended_info()
         };
         assert!(
@@ -7465,6 +7480,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         }
     }
@@ -7589,6 +7605,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         };
         let pt = PendingTransfer {
@@ -7778,6 +7795,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
             ..clean_info()
         };
@@ -8089,6 +8107,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         }
     }
@@ -8277,6 +8296,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         };
         let record =
@@ -9225,6 +9245,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         }
     }
@@ -12302,6 +12323,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         }
     }
@@ -12454,6 +12476,7 @@ mod tests {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         }
     }
@@ -12507,6 +12530,7 @@ mod tests {
                 deleted_src_fs: Vec::new(),
                 acl_snapshots: Vec::new(),
                 descended_placements: std::collections::HashMap::new(),
+                descendant_items: Default::default(),
                 item_src_fs: Vec::new(),
             }),
         );

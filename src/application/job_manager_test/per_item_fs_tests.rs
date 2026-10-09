@@ -682,12 +682,14 @@ fn cross_fs_records_per_item_outcomes() {
             ItemOutcome {
                 src: dup,
                 kind: ItemOutcomeKind::Skipped,
+                descendants: Vec::new(),
             },
             ItemOutcome {
                 src: fresh,
                 kind: ItemOutcomeKind::Copied {
                     dest: PathBuf::from("C:\\dest\\fresh.txt"),
                 },
+                descendants: Vec::new(),
             },
         ],
         "項目単位の結果（Skipped / Copied）が順に記録されるべき"

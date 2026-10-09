@@ -1087,6 +1087,7 @@ mod tests {
             changed_any: false,
             acl_snapshots: Vec::new(),
             descended_placements: descended,
+            descendant_items: Default::default(),
             item_src_fs,
             deleted_src_fs,
             deleted_paths: deleted,

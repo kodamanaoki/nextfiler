@@ -371,6 +371,19 @@ pub struct TransferUndoInfo {
         std::path::PathBuf,
         crate::domain::file_system::DescendedPlacement,
     >,
+    /// 跨 FS 転送が降りながら控えた、配下の各項目の着地（#2531）。**キーはトップレベル項目の
+    /// 出所の境界パス**（[`items`](Self::items) の `src`）。
+    ///
+    /// 転送の跨 FS 経路（`add_streaming`）だけが、`Copied` / `Converted` の項目について埋める
+    /// （`CopiedPartial` / `Skipped` / `Failed` は入れない——Move で出所が残るので、タグも
+    /// 動かすべきでない）。出所または宛先が ID ベース FS のときだけ中身がある。
+    ///
+    /// キーを境界パスだけにするのは [`descended_placements`](Self::descended_placements) と同じ
+    /// 理由——フラット ID の出所は ID で一意で、戻し（パス型 → ID ベース）は単一 FS の記録から
+    /// 起きる。
+    ///
+    /// 読み手はタグ追従（`TagFollowPlan::resolve`）と Undo/Redo の着地の付け替え。
+    pub descendant_items: std::collections::HashMap<PathBuf, Vec<DescendantLanding>>,
     /// [`items`](Self::items) の各項目の**出所 FS**（#2073）。`items` と**同順・同数**。
     ///
     /// 出所の境界パスは FS を持たないので、横断集約一覧（`tag://{id}` / `pinned://`）で
@@ -2257,6 +2270,26 @@ pub struct ItemOutcome {
     /// 出所のパス（その項目の `src_fs` 上）。
     pub src: PathBuf,
     pub kind: ItemOutcomeKind,
+    /// 配下の各項目の着地（#2531）。出所または宛先が ID ベース FS の跨 FS 転送で
+    /// 降りながら控えたときだけ埋まる。失敗・キャンセル・スキップの項目は空。
+    pub descendants: Vec<DescendantLanding>,
+}
+
+/// トップレベル項目の配下 1 件の、出所と着地の対応（#2531）。
+///
+/// - `src`: 出所の境界パス（`src_fs` が列挙で返したもの）
+/// - `dest`: 実際の着地。`create_dir` / `create_file` の戻り値で、ID ベース FS では実 ID、
+///   パス型では合成パス
+/// - `rel_dir`: `copy_queue` の `rel_dir`。ジョブの宛先ディレクトリの下に切ったセグメント列で、
+///   先頭はトップレベル項目が宛先で名乗る名前
+///
+/// 読み手はタグ追従。フラット ID（Google Drive / Box）では子の境界パスが親の配下にならない
+/// ので、パスから導けず、降りながら控えるしかない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescendantLanding {
+    pub src: PathBuf,
+    pub dest: PathBuf,
+    pub rel_dir: Vec<String>,
 }
 
 /// 1 項目の処理結果の種別。
@@ -2310,6 +2343,10 @@ struct CrossFsCtx<'a> {
     /// ものがある」としか言わない——**どれが**残ったかは走査の中でしか分からない。完了時の
     /// 一覧はそこを名指しするためのものなので、降りている最中に控える。
     unfinished: std::cell::RefCell<Vec<crate::domain::file_system::UnfinishedItem>>,
+    /// 配下の `(出所, 着地, rel_dir)` を控えるか（#2531）。出所または宛先が ID ベース FS のとき
+    /// だけ `true`。パス型どうしでは子のキーが親のキーの配下になり、タグは接頭辞で拾えるので
+    /// 要らない。数万件の転送で、使わない対をためないために `CrossFsCtx` 構築時に 1 回だけ求める。
+    record_descendants: bool,
 }
 
 impl CrossFsCtx<'_> {
@@ -2415,7 +2452,9 @@ fn copy_one_item(
     dest_dir: &std::path::Path,
     processed_items: &mut usize,
     conflict: &mut ConflictResolver,
-) -> Result<ItemOutcomeKind, AppError> {
+) -> Result<(ItemOutcomeKind, Vec<DescendantLanding>), AppError> {
+    // 配下の着地（#2531）。ルート自身は含めない（`ItemOutcomeKind` の `dest` が運ぶ）。
+    let mut descendants: Vec<DescendantLanding> = Vec::new();
     // 戻り値となるトップレベル項目の宛先。ディレクトリ作成 or ファイル書き込みで設定する。
     let mut root_dest: Option<PathBuf> = None;
     // 配下に運べなかった項目（競合スキップ / 降りなかった reparse point）があれば true。
@@ -2470,6 +2509,12 @@ fn copy_one_item(
 
             if is_root {
                 root_dest = Some(created_dir.clone());
+            } else if ctx.record_descendants {
+                descendants.push(DescendantLanding {
+                    src: src_path.clone(),
+                    dest: created_dir.clone(),
+                    rel_dir: rel_dir.clone(),
+                });
             }
 
             // 出所の更新日時を控える（#1486）。`create_dir` の戻り値＝実パス / 実 id なので、
@@ -2624,7 +2669,7 @@ fn copy_one_item(
                         ctx.note_skipped(&src_path, &item.name, top_src, &rel_dir);
                         // トップレベルファイルのスキップは項目全体のスキップとして記録する。
                         if is_root {
-                            return Ok(ItemOutcomeKind::Skipped);
+                            return Ok((ItemOutcomeKind::Skipped, Vec::new()));
                         }
                         // 配下ファイルのスキップ: トップレベル（ディレクトリ）を完全コピー扱いに
                         // しないことで、Move が出所ディレクトリを削除して未コピー項目を失うのを防ぐ。
@@ -2763,6 +2808,12 @@ fn copy_one_item(
 
             if is_root {
                 root_dest = Some(write_target.clone());
+            } else if ctx.record_descendants {
+                descendants.push(DescendantLanding {
+                    src: src_path.clone(),
+                    dest: write_target.clone(),
+                    rel_dir: rel_dir.clone(),
+                });
             }
         }
 
@@ -2786,13 +2837,14 @@ fn copy_one_item(
     // **運び残しが優先。** 変換した項目と競合スキップが同じ木に混ざったら、それは
     // `CopiedPartial`——「運びきっていない」のほうが強い制約で、Undo の記録からも落とすべき
     // （宛先の木が出所の木と対応していない）。
-    if skipped_descendant {
-        Ok(ItemOutcomeKind::CopiedPartial { dest })
+    let kind = if skipped_descendant {
+        ItemOutcomeKind::CopiedPartial { dest }
     } else if converted {
-        Ok(ItemOutcomeKind::Converted { dest })
+        ItemOutcomeKind::Converted { dest }
     } else {
-        Ok(ItemOutcomeKind::Copied { dest })
-    }
+        ItemOutcomeKind::Copied { dest }
+    };
+    Ok((kind, descendants))
 }
 
 /// 異なる FS 間（またはネイティブ転送非対応）のストリーミングコピー。
@@ -2852,6 +2904,10 @@ pub(crate) fn cross_fs_copy_items(
         preserve_dir_timestamps,
         password_source,
         unfinished: std::cell::RefCell::new(Vec::new()),
+        record_descendants: w_dest_fs.requires_create_before_write()
+            || src_fs
+                .as_writable()
+                .is_some_and(|w| w.requires_create_before_write()),
     };
 
     let mut processed_items = 0;
@@ -2867,7 +2923,11 @@ pub(crate) fn cross_fs_copy_items(
             &mut processed_items,
             conflict,
         ) {
-            Ok(kind) => outcomes.push(ItemOutcome { src: top_src, kind }),
+            Ok((kind, descendants)) => outcomes.push(ItemOutcome {
+                src: top_src,
+                kind,
+                descendants,
+            }),
             Err(e) => {
                 // **失敗した項目も一覧へ**（#1904）。理由はこの `e` にしか無い——
                 // `ItemOutcomeKind::Failed` は種別しか持たないので、ここで拾わないと
@@ -2884,6 +2944,7 @@ pub(crate) fn cross_fs_copy_items(
                     outcomes.push(ItemOutcome {
                         src: top_src,
                         kind: ItemOutcomeKind::Failed,
+                        descendants: Vec::new(),
                     });
                     return (outcomes, ctx.unfinished.into_inner(), Err(e));
                 }
@@ -2911,6 +2972,7 @@ pub(crate) fn cross_fs_copy_items(
                 outcomes.push(ItemOutcome {
                     src: top_src,
                     kind: ItemOutcomeKind::Failed,
+                    descendants: Vec::new(),
                 });
                 return (outcomes, ctx.unfinished.into_inner(), Err(e));
             }

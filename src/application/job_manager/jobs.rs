@@ -49,6 +49,9 @@ struct TransferUndoAccumulator {
     /// 展開（`expand_descended`）が持ち帰った項目ごとの配置（#2033）。降下の指示が無ければ空。
     descended_placements:
         std::collections::HashMap<PathBuf, crate::domain::file_system::DescendedPlacement>,
+    /// 跨 FS 転送が控えた配下の着地（#2531）。キーはトップレベル項目の出所。`Copied` /
+    /// `Converted` だけが入る（Move で出所が残る `CopiedPartial` 等のタグは動かさない）。
+    descendant_items: std::collections::HashMap<PathBuf, Vec<super::DescendantLanding>>,
 }
 
 impl TransferUndoAccumulator {
@@ -62,6 +65,7 @@ impl TransferUndoAccumulator {
             move_source_retained: false,
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
         }
     }
 
@@ -136,6 +140,10 @@ impl TransferUndoAccumulator {
                 ItemOutcomeKind::Copied { dest } | ItemOutcomeKind::Converted { dest } => {
                     self.items.push((o.src.clone(), dest.clone()));
                     self.item_src_fs.push(super::SourceFs(src_fs.clone()));
+                    if !o.descendants.is_empty() {
+                        self.descendant_items
+                            .insert(o.src.clone(), o.descendants.clone());
+                    }
                 }
                 ItemOutcomeKind::CopiedPartial { .. }
                 | ItemOutcomeKind::Skipped
@@ -165,6 +173,7 @@ impl TransferUndoAccumulator {
             deleted_paths: Vec::new(),
             acl_snapshots: self.acl_snapshots,
             descended_placements: self.descended_placements,
+            descendant_items: self.descendant_items,
             item_src_fs: self.item_src_fs,
             deleted_src_fs: Vec::new(),
         });
@@ -217,6 +226,17 @@ pub(super) fn undo_accumulation_for_test(
     let mut acc = TransferUndoAccumulator::new();
     acc.add_streaming(src_fs, outcomes);
     (acc.items, acc.clean)
+}
+
+/// `add_streaming` が `descendant_items` へ写した結果だけを返す（#2531）。
+#[cfg(test)]
+pub(super) fn descendant_items_for_test(
+    src_fs: &Arc<dyn FileSystem>,
+    outcomes: &[ItemOutcome],
+) -> std::collections::HashMap<PathBuf, Vec<super::DescendantLanding>> {
+    let mut acc = TransferUndoAccumulator::new();
+    acc.add_streaming(src_fs, outcomes);
+    acc.descendant_items
 }
 
 /// 転送後のアクセス権の調整を宛先 FS へ委ねる（#1583）。コピーと移動で同じ 1 本を通す。
@@ -688,6 +708,7 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         deleted_src_fs: Vec::new(),
         acl_snapshots: Vec::new(),
         descended_placements: std::collections::HashMap::new(),
+        descendant_items: Default::default(),
         item_src_fs: Vec::new(),
     });
 }
@@ -712,6 +733,7 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         deleted_src_fs: Vec::new(),
         acl_snapshots: Vec::new(),
         descended_placements: std::collections::HashMap::new(),
+        descendant_items: Default::default(),
         item_src_fs: Vec::new(),
     });
 }
@@ -732,6 +754,7 @@ fn write_created_items(ctx: &JobContext, items: Vec<(PathBuf, PathBuf)>, clean: 
         deleted_src_fs: Vec::new(),
         acl_snapshots: Vec::new(),
         descended_placements: std::collections::HashMap::new(),
+        descendant_items: Default::default(),
         item_src_fs: Vec::new(),
     });
 }
@@ -1562,6 +1585,7 @@ impl FileJob for CreateLinksJob {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         });
 
@@ -1616,6 +1640,7 @@ impl FileJob for RenameJob {
                 deleted_src_fs: Vec::new(),
                 acl_snapshots: Vec::new(),
                 descended_placements: std::collections::HashMap::new(),
+                descendant_items: Default::default(),
                 item_src_fs: Vec::new(),
             });
         }
@@ -1685,6 +1710,7 @@ impl FileJob for BatchRenameJob {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         });
         match outcome.error {
@@ -1989,6 +2015,7 @@ impl FileJob for DeleteJob {
             deleted_src_fs,
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
         });
         result
     }
@@ -2107,6 +2134,7 @@ impl FileJob for UndoLinksJob {
             deleted_src_fs,
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
         });
 
         delete_result?;
@@ -2196,6 +2224,7 @@ impl FileJob for RestoreAllItemsJob {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
             item_src_fs: Vec::new(),
         });
         result
@@ -2812,6 +2841,7 @@ impl FileJob for DuplicateJob {
             deleted_src_fs: Vec::new(),
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
+            descendant_items: Default::default(),
         });
         if cancelled {
             return Err(AppError::OperationCancelled);

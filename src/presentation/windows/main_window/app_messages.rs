@@ -244,7 +244,7 @@ pub unsafe fn handle(
                     FileOperationController::handle_file_op_complete(
                         unsafe { &mut *state_ptr },
                         hwnd,
-                        payload,
+                        *payload,
                     );
                 }
             }
