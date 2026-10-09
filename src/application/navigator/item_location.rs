@@ -386,6 +386,36 @@ pub fn renamed_identity_key(old_key: &str, new_name: &str) -> Option<String> {
     Some(old.parent()?.join(new_name)?.to_canonical_url())
 }
 
+/// フラット ID のクラウド（Google Drive / Box）へ**作り直して**着地した項目の同一性キー
+/// （#2508）。`old_key` がその項目の旧キーでないなら `None`。
+///
+/// クラウドからよそへ移した項目の戻し（Undo）は、クラウドへ実体を作り直すので ID が変わる。
+/// キーは ID そのものなので、名前から組む [`renamed_identity_key`] では導けない——実績が報告した
+/// 着地（`actual`。境界形の裸の ID か `gdrive://{id}`）の ID から組む。
+///
+/// `planned` は記録上の着地（同じく裸の ID か `gdrive://{id}`）で、`old_key` の ID と一致した
+/// ときだけその項目の旧キーとみなす。着地の ID が空や区切りを含む（ID ではない）なら `None`。
+pub fn relanded_flat_id_key(old_key: &str, planned: &Path, actual: &Path) -> Option<String> {
+    let old = VirtualPath::from_string(old_key);
+    let scheme = match old {
+        VirtualPath::GoogleDrive { .. } => "gdrive://",
+        VirtualPath::Box { .. } => "box://",
+        _ => return None,
+    };
+    let id_of = |p: &Path| {
+        let s = p.to_string_lossy().into_owned();
+        s.strip_prefix(scheme).map(str::to_string).unwrap_or(s)
+    };
+    if old.fs_boundary_path().to_string_lossy() != id_of(planned) {
+        return None;
+    }
+    let new_id = id_of(actual);
+    if new_id.is_empty() || new_id.contains(['/', '\\']) {
+        return None;
+    }
+    location_identity_key(&VirtualPath::from_string(&format!("{scheme}{new_id}")))
+}
+
 /// `key` が `ancestor` 自身か、その配下か（#1319）。
 ///
 /// フォルダーを動かすと**配下の付与ぜんぶ**が付け替えの対象になる。「整理したらタグが全部
@@ -1015,6 +1045,56 @@ mod tests {
             None
         );
         assert_eq!(renamed_identity_key("box://99887", "new.docx"), None);
+    }
+
+    /// #2508: フラット ID のクラウドへ作り直して着地した項目は、実績の ID からキーを組む。
+    /// 記録上の着地は裸の ID でも `gdrive://{id}` でも同じ項目とみなす。
+    #[test]
+    fn a_relanded_flat_id_key_is_built_from_the_actual_id() {
+        let new_key = VirtualPath::from_string("gdrive://new1").to_canonical_url();
+        for planned in ["old1", "gdrive://old1"] {
+            assert_eq!(
+                relanded_flat_id_key("gdrive://old1", Path::new(planned), Path::new("new1"))
+                    .as_deref(),
+                Some(new_key.as_str()),
+                "{planned}"
+            );
+        }
+        assert_eq!(
+            relanded_flat_id_key(
+                "gdrive://old1",
+                Path::new("old1"),
+                Path::new("gdrive://new1")
+            )
+            .as_deref(),
+            Some(new_key.as_str())
+        );
+        assert_eq!(
+            relanded_flat_id_key("box://11", Path::new("11"), Path::new("22")),
+            Some(VirtualPath::from_string("box://22").to_canonical_url())
+        );
+    }
+
+    /// #2508: 別の項目（ID が違う）・ID でない着地・パスで組めるキーは対象外。
+    #[test]
+    fn a_relanded_flat_id_key_needs_the_same_item_and_an_id_landing() {
+        assert_eq!(
+            relanded_flat_id_key("gdrive://old1", Path::new("other"), Path::new("new1")),
+            None
+        );
+        assert_eq!(
+            relanded_flat_id_key("gdrive://old1", Path::new("old1"), Path::new("")),
+            None
+        );
+        assert_eq!(
+            relanded_flat_id_key("gdrive://old1", Path::new("old1"), Path::new(r"C:\a.txt")),
+            None
+        );
+        let local = physical(r"C:\work\a.txt").to_canonical_url();
+        assert_eq!(
+            relanded_flat_id_key(&local, Path::new(r"C:\work\a.txt"), Path::new("new1")),
+            None
+        );
     }
 
     /// フォルダーを動かすと**配下の付与ぜんぶ**が付け替えの対象になる。1 件ずつの移動より

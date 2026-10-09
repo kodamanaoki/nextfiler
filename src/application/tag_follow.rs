@@ -44,7 +44,8 @@
 //! 剥がす）。
 
 use crate::application::navigator::{
-    is_key_at_or_under, rebase_identity_key, renamed_identity_key, transferred_identity_key,
+    is_key_at_or_under, rebase_identity_key, relanded_flat_id_key, renamed_identity_key,
+    transferred_identity_key,
 };
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::{DescendedPlacement, FileSystem, is_same_filesystem};
@@ -206,8 +207,15 @@ pub struct MoveLanding {
 /// ——名前だけで探すと、同じ名前の入れ子（`a\a\f.txt`）や同じ名前の祖先で取り違える。頂点自身に
 /// 変更が無くても（未タグのフォルダーの配下だけにタグがある）、配下のキーの祖先として見つかる。
 ///
-/// 直すのは計画と実際の親が同じ（衝突回避の改名）ときだけ。キーを名前から組めない（フラット ID の
-/// クラウド）・頂点が見つからない項目は直さない（記録どおり）。
+/// 直すのは計画と実際の親が同じ（衝突回避の改名）ときだけ。頂点が見つからない項目は直さない
+/// （記録どおり）。
+///
+/// フラット ID のクラウド（Google Drive / Box）へ戻した項目は別扱い（#2508）。戻し転送は実体を
+/// 作り直すので ID が変わり、キー（＝ID）も変わる。旧 ID のキーへ戻すと、新しい実体には付かず
+/// 旧キーは残骸になる。着地側のキーが計画上の着地の ID と一致したら、実績の ID のキーへ付け替える
+/// （[`relanded_flat_id_key`]）。直せるのは記録の項目自身のキーだけ——フラット ID では配下のキーは
+/// 頂点の配下に無い。展開（降下集約・引き上げ）した移動では子がそれぞれ記録の項目で、自分の着地を
+/// 持つので、子ごとに付け替わる。展開していないフォルダーの配下は前向きでも追従していない。
 pub fn retarget_move_landings(
     changes: &[TagKeyChange],
     landings: &[MoveLanding],
@@ -350,8 +358,21 @@ fn landing_tops(
 ) -> Vec<(String, String)> {
     landings
         .iter()
-        .filter(|l| l.planned != l.actual && same_parent(&l.planned, &l.actual))
+        .filter(|l| l.planned != l.actual)
         .filter_map(|l| {
+            // フラット ID のクラウドへ作り直した着地（#2508）。キーは項目自身の ID なので、
+            // 旧 ID のキーそのものが頂点で、実績の新しい ID のキーへ付け替える。親の比較も
+            // 名前からの組み立ても効かない（境界形は ID 単体）。
+            let flat = changes.iter().filter_map(|c| side.key(c)).find_map(|key| {
+                let actual = relanded_flat_id_key(key, &l.planned, &l.actual)?;
+                Some((key.clone(), actual))
+            });
+            if flat.is_some() {
+                return flat;
+            }
+            if !same_parent(&l.planned, &l.actual) {
+                return None;
+            }
             let name = l.actual.file_name()?.to_string_lossy().into_owned();
             // 別名に着地した記録は作り直し（`rebuild_move_landings`）で実体の綴りになるが、キーは
             // 前回の付け替えで利用者の綴りのまま残る。物理パスは大小文字を畳んで照合する。
@@ -1557,10 +1578,10 @@ mod tests {
         );
     }
 
-    /// #2499: 親が変わった着地・キーを名前から組めない（フラット ID のクラウド）着地・記録に
-    /// 頂点の見つからない着地は直さない（記録どおり）。
+    /// #2499: 親が変わった着地・記録に頂点の見つからない着地は直さない（記録どおり）。フラット ID の
+    /// クラウドの着地は実績の ID で直る（下のテスト。#2508）。
     #[test]
-    fn retarget_move_landings_leaves_underivable_or_reparented_landings() {
+    fn retarget_move_landings_leaves_reparented_or_unrecorded_landings() {
         let changes = vec![moved(r"C:\src\a.txt", r"C:\dst\a.txt")];
         assert_eq!(
             retarget_move_landings(
@@ -1580,22 +1601,53 @@ mod tests {
             changes,
             "頂点が記録に無いなら変えない"
         );
-        // 境界パスは記録の形（末尾の ID）。頂点は見つかるが、キーを名前から組めない。
-        let cloud_key = VirtualPath::from_string("gdrive://file_a").to_canonical_url();
-        assert_eq!(
-            VirtualPath::from_string(&cloud_key).fs_boundary_path(),
-            PathBuf::from("file_a"),
-            "前提: 頂点はパスの一致で見つかる（素通りの理由が「頂点が無い」でないこと）"
-        );
-        let cloud = vec![TagKeyChange::Moved {
-            from: url(r"C:\src\a.txt"),
-            to: cloud_key,
+    }
+
+    /// #2508: Google Drive / Box からローカルへ移した項目の戻しはクラウドへ作り直すので ID が
+    /// 変わる。打ち消しの着地（`from` 側＝旧 ID のキー）を実績の新しい ID のキーへ直す——旧 ID へ
+    /// 戻すと新しい実体にタグが付かず、旧キーは残骸になる。記録上の着地は初回が `gdrive://{id}`、
+    /// 作り直した記録（2 回目以降の戻し）では裸の ID。ID の違う別の項目には触らない。
+    #[test]
+    fn retarget_move_landings_rekeys_a_flat_id_undo_landing_by_the_actual_id() {
+        let key = |s: &str| VirtualPath::from_string(s).to_canonical_url();
+        let changes = vec![
+            TagKeyChange::Moved {
+                from: key("gdrive://old_a"),
+                to: url(r"C:\dst\a.txt"),
+                tags: Vec::new(),
+            },
+            TagKeyChange::Moved {
+                from: key("gdrive://old_b"),
+                to: url(r"C:\dst\b.txt"),
+                tags: Vec::new(),
+            },
+        ];
+        for planned in ["gdrive://old_a", "old_a"] {
+            assert_eq!(
+                retarget_move_landings(&changes, &[move_landing(planned, "new_a")], false),
+                vec![
+                    TagKeyChange::Moved {
+                        from: key("gdrive://new_a"),
+                        to: url(r"C:\dst\a.txt"),
+                        tags: Vec::new(),
+                    },
+                    changes[1].clone(),
+                ],
+                "{planned}"
+            );
+        }
+        let boxed = vec![TagKeyChange::Moved {
+            from: key("box://11"),
+            to: url(r"C:\dst\a.txt"),
             tags: Vec::new(),
         }];
         assert_eq!(
-            retarget_move_landings(&cloud, &[move_landing("file_a", "file_b")], true),
-            cloud,
-            "フラット ID のクラウドは直さない"
+            retarget_move_landings(&boxed, &[move_landing("box://11", "22")], false),
+            vec![TagKeyChange::Moved {
+                from: key("box://22"),
+                to: url(r"C:\dst\a.txt"),
+                tags: Vec::new(),
+            }]
         );
     }
 
