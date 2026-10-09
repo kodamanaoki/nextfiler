@@ -32,6 +32,13 @@
 //!    `is_network_path` を通り、後段の存在確認がボリュームに触る。実測では、稼働中は 0.1ms 前後で応答し、
 //!    Box Drive を終了するとジャンクションごと外れて存在確認は即座に偽になる（止まったボリュームを指す
 //!    ジャンクションは残らない）。プロセスが生きたまま応答しない場合の所要時間は未実測。
+//! 5. **pCloud**（補助、#2470）: pCloud Drive 本体は仮想ドライブ（`HKCU\SOFTWARE\pCloud` の
+//!    `SyncDrive`、実測 `P:\`）で「ドライブ」側に出るので対象外。拾うのは「同期」機能の組
+//!    （ローカルフォルダー ⇔ pCloud のフォルダー）で、ローカル側は `%LOCALAPPDATA%\pCloud\data.db`
+//!    （SQLite・WAL）の `syncfolder.localpath` にしか無く、SyncRootManager にも載らない（実測）。
+//!    pCloud は稼働中ずっと DB を排他ロックで握るので `immutable=1` で開き直して読む。サインアウト
+//!    しても組は DB に残るので、サインイン状態（稼働中は `Logged`、終了後は DB の `auth` の有無）を
+//!    見て、サインアウト中なら出さない。本体 `AppPath` の存在も先に確かめる。
 //!
 //! ## UI スレッドを止めない
 //!
@@ -193,7 +200,7 @@ fn dropbox_roots() -> Vec<SyncedFolder> {
 /// （raw-dylib）にしないのは、DLL が読めない環境で補助の検出源 1 つのためにアプリ全体が起動
 /// できなくなるのを避けるため。読めなければ検出源ごと空に縮退する。
 mod winsqlite {
-    use std::ffi::{CString, c_char, c_int, c_void};
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::path::Path;
     use std::sync::OnceLock;
     use windows::Win32::System::LibraryLoader::{
@@ -202,6 +209,7 @@ mod winsqlite {
     use windows::core::{PCSTR, w};
 
     pub(super) const SQLITE_OPEN_READONLY: c_int = 0x1;
+    const SQLITE_OPEN_URI: c_int = 0x40;
     #[cfg(test)]
     pub(super) const SQLITE_OPEN_READWRITE: c_int = 0x2;
     #[cfg(test)]
@@ -225,6 +233,31 @@ mod winsqlite {
     type ColumnText = unsafe extern "system" fn(*mut c_void, c_int) -> *const u8;
     type ColumnBytes = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
     type Finalize = unsafe extern "system" fn(*mut c_void) -> c_int;
+
+    /// ドライブ文字で始まる絶対パスを `file:///C:/…?immutable=1` の URI にする（純関数）。
+    /// 区切りは `/` にし、英数字と `-._~/:` 以外のバイト（UTF-8）は `%XX` にする（`#` `?` `%` を
+    /// 素で書くと URI の区切りとして解釈され別のファイルを開く）。UNC・相対パスは `None`。
+    pub(super) fn immutable_uri(path: &Path) -> Option<String> {
+        let s = path.to_str()?;
+        let b = s.as_bytes();
+        if !(b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'))
+        {
+            return None;
+        }
+        let mut uri = String::from("file:///");
+        for &c in b {
+            match c {
+                b'\\' => uri.push('/'),
+                c if c.is_ascii_alphanumeric() || b"-._~/:".contains(&c) => uri.push(c as char),
+                c => uri.push_str(&format!("%{c:02X}")),
+            }
+        }
+        uri.push_str("?immutable=1");
+        Some(uri)
+    }
 
     /// 解決済みの関数表。
     struct Api {
@@ -301,8 +334,18 @@ mod winsqlite {
     impl Db {
         /// `flags` で開く。`busy_ms` は他接続の書き込み中に待つ上限。DLL が読めなければ `None`。
         pub(super) fn open(path: &Path, flags: c_int, busy_ms: c_int) -> Option<Self> {
+            Self::open_name(&CString::new(path.to_str()?).ok()?, flags, busy_ms)
+        }
+
+        /// ロックも WAL も見ずに読み取り専用で開く（`immutable=1`）。他プロセスが排他ロックで
+        /// 握っている DB を読むための最後の手段で、WAL にしか無い最近の変更は見えない。
+        pub(super) fn open_immutable(path: &Path) -> Option<Self> {
+            let uri = CString::new(immutable_uri(path)?).ok()?;
+            Self::open_name(&uri, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, 0)
+        }
+
+        fn open_name(name: &CStr, flags: c_int, busy_ms: c_int) -> Option<Self> {
             let api = api()?;
-            let name = CString::new(path.to_str()?).ok()?;
             let mut raw = std::ptr::null_mut();
             // SAFETY: `name` は NUL 終端の UTF-8。`raw` は書き込み先として有効。
             let rc = unsafe { (api.open_v2)(name.as_ptr(), &mut raw, flags, std::ptr::null()) };
@@ -531,6 +574,106 @@ fn box_drive_roots() -> Vec<SyncedFolder> {
         .collect()
 }
 
+/// pCloud Drive の設定（ユーザー単位）。`AppPath` / `Logged` / `SyncDrive` を持つ（実測、いずれも REG_SZ）。
+const PCLOUD_KEY: &str = r"SOFTWARE\pCloud";
+
+/// pCloud の DB から同期の組のローカル側を読む SQL（実測の `syncfolder` 表。`synctype` 1〜3 の
+/// 片方向・双方向を区別せずに出す）。
+const PCLOUD_SYNC_SQL: &str = "SELECT localpath FROM syncfolder";
+
+/// サインイン中に保存される認証の有無だけを見る SQL（値そのものは読まない）。実測で、サインイン
+/// したまま終了すると `setting` に `auth` が残り、サインアウトすると消える。
+const PCLOUD_AUTH_SQL: &str = "SELECT 1 FROM setting WHERE id = 'auth' AND value <> ''";
+
+/// pCloud がサインイン中（または、サインインしたまま終了した）か（純関数）。
+///
+/// `Logged`（REG_SZ）は稼働中だけ意味を持ち（実測: サインイン `"True"`・サインアウト `"False"`）、
+/// 終了すると、どちらから終了しても空文字になる。そのときは DB に認証が残っているかで決める
+/// （`has_auth` は必要なときだけ呼ぶ）。稼働中に DB を見ないのは、排他ロック越しの読み取りが
+/// WAL を見ないため。サインアウトしても同期の組は DB に残るので、この判定が無いと出続ける。
+pub(crate) fn pcloud_signed_in(logged: Option<&str>, has_auth: impl FnOnce() -> bool) -> bool {
+    match logged.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v.eq_ignore_ascii_case("false") => false,
+        _ => has_auth(),
+    }
+}
+
+/// pCloud の同期の組のローカル側から同期フォルダーを作る（純関数）。
+///
+/// パスの `\\?\` 接頭辞は外し、空は捨てる。表示名は `pCloud - <フォルダー名>`（ブランド名なので
+/// i18n しない）。ドライブ直下などフォルダー名が無ければパスそのもの。
+pub(crate) fn pcloud_folders(local_paths: Vec<String>) -> Vec<SyncedFolder> {
+    local_paths
+        .into_iter()
+        .filter_map(|raw| {
+            let path = strip_extended_prefix(&raw);
+            if path.is_empty() {
+                return None;
+            }
+            let path = PathBuf::from(path);
+            let label = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            Some(SyncedFolder {
+                name: format!("pCloud - {label}"),
+                path,
+            })
+        })
+        .collect()
+}
+
+/// pCloud の DB で `sql` を実行し、各行の先頭 `cols` 列を返す。開けない・壊れている・表が無い等は `None`。
+///
+/// pCloud は稼働中（サインアウト中も）DB を排他ロックで握り、読み取り専用でも `database is locked`
+/// になる（実測）。待っても解けないので待たずに諦め、ロックを無視する `immutable=1` で開き直す。
+/// こちらは WAL を読まないため、組を足してから pCloud がチェックポイントするまでの間はその組が
+/// 見えない（終了時には必ずチェックポイントされる）。また、ロックを取らないので pCloud が
+/// チェックポイントで本体へ書き戻している最中に読むと、その回は壊れた DB として空になりうる
+/// （次の列挙で戻る。混ざった値は後段の存在確認で落ちる）。
+fn query_pcloud_db(db: &Path, sql: &str, cols: usize) -> Option<Vec<Vec<String>>> {
+    let query = |db: winsqlite::Db| db.query_text_rows(sql, cols);
+    winsqlite::Db::open(db, winsqlite::SQLITE_OPEN_READONLY, 0)
+        .and_then(query)
+        .or_else(|| winsqlite::Db::open_immutable(db).and_then(query))
+}
+
+/// pCloud の DB から同期の組のローカル側を読む。読めなければ空。
+fn read_pcloud_rows(db: &Path) -> Vec<String> {
+    query_pcloud_db(db, PCLOUD_SYNC_SQL, 1)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|mut r| r.pop())
+        .collect()
+}
+
+/// pCloud の DB に認証が保存されているか。読めなければ偽。
+fn pcloud_db_has_auth(db: &Path) -> bool {
+    query_pcloud_db(db, PCLOUD_AUTH_SQL, 1).is_some_and(|rows| !rows.is_empty())
+}
+
+/// pCloud の同期フォルダーを返す（存在確認はしない）。未導入・サインアウト中なら空。
+///
+/// `SyncDrive`（実測 `P:\`）は仮想ドライブで「ドライブ」側に出るので使わない。本体 `AppPath` が
+/// 無ければ（アンインストール後に設定と DB だけ残った）出さない。
+fn pcloud_roots() -> Vec<SyncedFolder> {
+    let key = RegKey::open(HKEY_CURRENT_USER, PCLOUD_KEY);
+    let installed = key
+        .as_ref()
+        .and_then(|k| k.read_string("AppPath"))
+        .is_some_and(|p| Path::new(p.trim()).is_file());
+    let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let db = local.join("pCloud").join("data.db");
+    let logged = key.as_ref().and_then(|k| k.read_string("Logged"));
+    if !installed || !pcloud_signed_in(logged.as_deref(), || pcloud_db_has_auth(&db)) {
+        return Vec::new();
+    }
+    pcloud_folders(read_pcloud_rows(&db))
+}
+
 /// 重複判定用のキー（末尾区切りを除き、大小無視）。
 fn path_key(p: &Path) -> String {
     p.to_string_lossy()
@@ -570,6 +713,7 @@ pub fn synced_folders() -> Vec<SyncedFolder> {
     let mut secondary = dropbox_roots();
     secondary.extend(google_drive_roots());
     secondary.extend(box_drive_roots());
+    secondary.extend(pcloud_roots());
     merge_synced_folders(sync_manager_roots(), secondary)
         .into_iter()
         .filter(|f| is_local_existing_dir(&f.path))
@@ -908,6 +1052,165 @@ mod tests {
             merged,
             vec![folder("Box (SyncRootManager)", r"C:\Users\a\Box")]
         );
+    }
+
+    fn paths(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// 実測（2026-10-09）の `Logged`: 稼働中はサインイン `"True"`・サインアウト `"False"` で、
+    /// DB は見ない（排他ロック越しの読み取りは WAL を見ないため）。
+    #[test]
+    fn pcloud_signed_in_trusts_logged_while_running() {
+        let must_not_read = || panic!("稼働中に DB を読んだ");
+        assert!(pcloud_signed_in(Some("True"), must_not_read));
+        assert!(!pcloud_signed_in(Some("False"), must_not_read));
+        assert!(!pcloud_signed_in(Some(" false "), must_not_read));
+    }
+
+    /// 終了後は、サインイン中から終了してもサインアウト後に終了しても `Logged` は `""`（実測）。
+    /// そのときは DB に残る認証の有無で決める。値が無い版も同じ扱い。
+    #[test]
+    fn pcloud_signed_in_falls_back_to_db_auth_after_exit() {
+        for logged in [Some(""), None] {
+            assert!(pcloud_signed_in(logged, || true), "{logged:?}");
+            assert!(!pcloud_signed_in(logged, || false), "{logged:?}");
+        }
+    }
+
+    #[test]
+    fn pcloud_folders_names_each_pair() {
+        assert_eq!(
+            pcloud_folders(paths(&[r"C:\tmp\pcloudsynctest", r"D:\Photos"])),
+            vec![
+                folder("pCloud - pcloudsynctest", r"C:\tmp\pcloudsynctest"),
+                folder("pCloud - Photos", r"D:\Photos"),
+            ]
+        );
+    }
+
+    #[test]
+    fn pcloud_folders_strips_prefix_and_names_drive_root() {
+        assert_eq!(
+            pcloud_folders(paths(&[r"\\?\C:\Users\a\Sync", "", "  ", r"E:\"])),
+            vec![
+                folder("pCloud - Sync", r"C:\Users\a\Sync"),
+                folder(r"pCloud - E:\", r"E:\"),
+            ]
+        );
+    }
+
+    /// `#` `?` `%` を素で書くと URI の区切りになり、別のファイルを開く（または開けない）。
+    #[test]
+    fn immutable_uri_escapes_special_characters() {
+        assert_eq!(
+            winsqlite::immutable_uri(Path::new(r"C:\Users\a\AppData\Local\pCloud\data.db"))
+                .as_deref(),
+            Some("file:///C:/Users/a/AppData/Local/pCloud/data.db?immutable=1")
+        );
+        assert_eq!(
+            winsqlite::immutable_uri(Path::new(r"D:\a b\#1?%\日本.db")).as_deref(),
+            Some("file:///D:/a%20b/%231%3F%25/%E6%97%A5%E6%9C%AC.db?immutable=1")
+        );
+        assert_eq!(
+            winsqlite::immutable_uri(Path::new(r"\\srv\share\x.db")),
+            None
+        );
+        assert_eq!(winsqlite::immutable_uri(Path::new(r"data.db")), None);
+    }
+
+    /// pCloud の稼働中の形（実測）: 書き手が排他ロック・WAL で DB を握ったままでも、待たずに読める。
+    /// 置き場所に特殊文字を含めて、URI の組み立てが実際に同じファイルを開くことも確かめる
+    /// （`?` は Windows のファイル名に使えないので、その符号化は純関数のテストだけで見る）。
+    #[test]
+    fn read_pcloud_rows_reads_through_exclusive_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("a b#%日本");
+        std::fs::create_dir(&sub).unwrap();
+        let db = sub.join("data.db");
+        let flags = winsqlite::SQLITE_OPEN_READWRITE | winsqlite::SQLITE_OPEN_CREATE;
+        {
+            let w = winsqlite::Db::open(&db, flags, 1000).unwrap();
+            for sql in [
+                "PRAGMA journal_mode=WAL",
+                // 実測（2026-10-09）の pCloud のスキーマ（外部キーは除く）。
+                "CREATE TABLE syncfolder (id INTEGER PRIMARY KEY, folderid INTEGER, \
+                 localpath VARCHAR(4096), synctype INTEGER, flags INTEGER, inode INTEGER, \
+                 deviceid INTEGER)",
+                "INSERT INTO syncfolder (localpath, synctype) VALUES \
+                 ('C:\\tmp\\pcloudsynctest', 3), ('\\\\?\\D:\\Photos', 1)",
+                "CREATE TABLE setting (id VARCHAR(16) PRIMARY KEY, value TEXT)",
+                "INSERT INTO setting VALUES ('userid', '1'), ('auth', 'x')",
+            ] {
+                assert!(w.exec(sql), "{sql}");
+            }
+        }
+        let expected = paths(&[r"C:\tmp\pcloudsynctest", r"\\?\D:\Photos"]);
+        assert_eq!(read_pcloud_rows(&db), expected, "書き手が居ないとき");
+
+        let writer = winsqlite::Db::open(&db, flags, 1000).unwrap();
+        assert!(writer.exec("PRAGMA locking_mode=EXCLUSIVE"));
+        assert!(writer.exec("UPDATE syncfolder SET flags = 1"));
+        let normal = winsqlite::Db::open(&db, winsqlite::SQLITE_OPEN_READONLY, 0)
+            .and_then(|d| d.query_text_rows(PCLOUD_SYNC_SQL, 1));
+        assert_eq!(normal, None, "排他ロックが効いていない（前提が崩れた）");
+
+        // 上限は既存の待ち（`GOOGLE_DRIVE_BUSY_MS` = 200ms）を流用する退行を捕まえられる値にする。
+        // 待たない実装では数 ms で戻る。
+        let started = std::time::Instant::now();
+        assert_eq!(read_pcloud_rows(&db), expected, "排他ロック中");
+        assert!(pcloud_db_has_auth(&db), "排他ロック中");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(150),
+            "ロックを待っている: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// サインアウトで `auth` が消えた DB（実測。`userid` などは残る）、空の `auth`、表の無い DB は偽。
+    #[test]
+    fn pcloud_db_has_auth_requires_non_empty_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let flags = winsqlite::SQLITE_OPEN_READWRITE | winsqlite::SQLITE_OPEN_CREATE;
+        let make = |name: &str, rows: &str| {
+            let db = dir.path().join(name);
+            let w = winsqlite::Db::open(&db, flags, 1000).unwrap();
+            assert!(w.exec("CREATE TABLE setting (id VARCHAR(16) PRIMARY KEY, value TEXT)"));
+            if !rows.is_empty() {
+                assert!(w.exec(&format!("INSERT INTO setting VALUES {rows}")));
+            }
+            db
+        };
+        assert!(pcloud_db_has_auth(&make(
+            "in.db",
+            "('userid', '1'), ('auth', 'x')"
+        )));
+        assert!(!pcloud_db_has_auth(&make(
+            "out.db",
+            "('userid', '1'), ('username', 'u')"
+        )));
+        assert!(!pcloud_db_has_auth(&make("empty.db", "('auth', '')")));
+        assert!(!pcloud_db_has_auth(&make("none.db", "")));
+        assert!(!pcloud_db_has_auth(&dir.path().join("missing.db")));
+    }
+
+    #[test]
+    fn read_pcloud_rows_tolerates_missing_or_garbage() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_pcloud_rows(&dir.path().join("none.db")).is_empty());
+        let garbage = dir.path().join("garbage.db");
+        std::fs::write(&garbage, b"not a sqlite database at all, just bytes").unwrap();
+        assert!(read_pcloud_rows(&garbage).is_empty());
+        let other = dir.path().join("other.db");
+        let w = winsqlite::Db::open(
+            &other,
+            winsqlite::SQLITE_OPEN_READWRITE | winsqlite::SQLITE_OPEN_CREATE,
+            1000,
+        )
+        .unwrap();
+        assert!(w.exec("CREATE TABLE x (a TEXT)"));
+        drop(w);
+        assert!(read_pcloud_rows(&other).is_empty());
     }
 
     #[test]
