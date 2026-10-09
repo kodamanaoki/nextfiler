@@ -1780,8 +1780,8 @@ enum HistoryOutcome {
 ///
 /// 成功は記録の全体が動いた（`Whole`）。ただし移動は成功でも［スキップ］した項目が残れば分ける
 /// （#2502。出所が残った成功と、実績が記録の項目より細かい成功は `Whole`）。コピーのやり直しも
-/// 同じく成功でも分ける（#2514。実績が記録の項目より細かい成功も分け、降りたフォルダーは
-/// Redo 側に残す）。
+/// 同じく成功でも分ける（#2514。実績が記録の項目より細かい成功も分け、降りたフォルダーは運んだ
+/// 子へ展開し、既存物へ着地した項目は記録から外す。#2521）。
 ///
 /// 失敗のとき、たとえば `BatchRename` は実績
 /// （`TransferUndoInfo::items`）から**項目ごとの済み／未済**が分かる。前向きの一括リネームが
@@ -1832,7 +1832,7 @@ fn split_history_outcome(
     // ファイル）が取り消しの対象に残り、次の `Z` がそれをごみ箱へ送る。実績が記録の項目より
     // 細かい成功（無人モードが衝突したフォルダーへ降りた）も分ける——同じジョブでスキップした
     // 最上位のファイルが混ざりうる。降りたフォルダーは運んだ子へ展開し、既存物へ着地した
-    // （結合・上書き）項目は Redo 側に残す（`split_copy_redo`。#2521）。全体を移すと、記録の
+    // （結合・上書き）項目は記録から外す（`split_copy_redo`。#2521）。全体を移すと、記録の
     // 宛先＝利用者の既存フォルダーを次の `Z` が中身ごとごみ箱へ送る。
     if let (false, true, OperationRecord::Copy { .. }, Some(info)) =
         (undo, success, &entry.record, info)
@@ -2374,8 +2374,10 @@ enum CopyRedoFate {
     /// 衝突したフォルダーへ降りて、配下を運んだ（#2521）。運んだ子 `(子の出所, 子の計画上の
     /// 着地)` へ展開して Undo 側へ。
     Expanded(Vec<(PathBuf, PathBuf)>),
-    /// 運べなかった・［スキップ］した・既存物へ着地した（上書き・結合）。Redo 側へ。
+    /// 運べなかった・［スキップ］した。Redo 側へ。
     Rest,
+    /// 既存物へ着地した（上書き・フォルダーの結合）。どちらの側にも載せない（取り消せない）。
+    Landed,
 }
 
 /// コピーのやり直し（Redo）の記録の分け方（#2513 / #2514 / #2521）。[`split_copy`] の Redo 側。
@@ -2386,8 +2388,11 @@ enum CopyRedoFate {
 ///   [`rebuild_copy_landings`] が宛先を着地へ直す。
 /// - **既存物へ着地した**（`TransferUndoInfo::overwritten`）: OS の確認でフォルダーの結合を承認
 ///   した・［置き換え］を選んだ。実績は `(d, D\d)` で済みと見分けがつかないが、記録の宛先は
-///   **利用者の既存物**で、Undo へ移すと次の `Z` が利用者の中身ごとごみ箱へ送る。Redo 側に残す
-///   （結合で運び込んだ子は取り消しの対象に載らない。前向きの結合・上書きも `Opaque` で取り消せない）。
+///   **利用者の既存物**で、Undo へ移すと次の `Z` が利用者の中身ごとごみ箱へ送る。前向きの結合・
+///   上書きが `Opaque` になるのと同じく**取り消せない事実**として、どちらの記録からも外す。Redo に
+///   残すと次の `Y` が同じ結合・上書きをやり直す（無人の上書きなら、その後の利用者の編集を黙って
+///   上書きし直す）。済んだ側が空になるときは `Opaque` を Undo へ積む——何も積まないと、直後の
+///   `Z` が一つ前の無関係な操作を取り消す（#541 の柱。PR 前セルフレビュー medium）。
 /// - **降りた**: 無人モード（スキップ・両方残す）は衝突したフォルダーへ降りて子を運ぶ
 ///   （`expand_colliding_folders`）。実績の左は配下で、出所自身は載らない。運んだ子へ記録を
 ///   展開する——フォルダーごと済みにすると記録の宛先（利用者の既存フォルダー）を次の `Z` が
@@ -2420,7 +2425,7 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
         .map(|(src, dest)| {
             if actual.contains_key(src.as_path()) {
                 return if overwritten.contains(src.as_path()) {
-                    CopyRedoFate::Rest
+                    CopyRedoFate::Landed
                 } else {
                     CopyRedoFate::Done
                 };
@@ -2442,7 +2447,10 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
         })
         .collect();
     let expanded = fates.iter().any(|f| matches!(f, CopyRedoFate::Expanded(_)));
-    if !expanded {
+    // 既存物への着地はこのジョブの実績にしか現れないので、記録の項目自身でも降りた先の子でも、
+    // `overwritten` が空でなければ取り消せない変更が起きている。
+    let landed = !info.overwritten.is_empty();
+    if !expanded && !landed {
         let is_done: Vec<bool> = fates
             .iter()
             .map(|f| matches!(f, CopyRedoFate::Done))
@@ -2459,7 +2467,7 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
         .as_ref()
         .filter(|s| s.len() == items.len() && s.iter().sum::<usize>() == entry.tag_changes.len());
     if spans.is_none() && !entry.tag_changes.is_empty() {
-        log::warn!("コピーのやり直しを分けたが、タグ変更の区切りが無いため全部を未完了側へ残す");
+        log::warn!("コピーのやり直しを分けたが、タグ変更の区切りが無いため済んだ側へは当てない");
     }
     let mut offset = 0;
     let slices: Vec<&[TagKeyChange]> = items
@@ -2485,6 +2493,7 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
     };
     for (((src, dest), fate), slice) in items.iter().zip(&fates).zip(&slices) {
         match fate {
+            CopyRedoFate::Landed => {}
             CopyRedoFate::Done | CopyRedoFate::Rest => {
                 let side = if matches!(fate, CopyRedoFate::Done) {
                     &mut done
@@ -2528,10 +2537,19 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
         tag_changes: side.tag_changes,
         tag_spans: Some(side.tag_spans),
     };
+    let done_is_empty = done.items.is_empty();
     let (mut done, mut rest) = (part(done), part(rest));
+    if done_is_empty {
+        // ここへ来るのは既存物への着地があったときだけ（降りた展開なら子が済んだ側に在る）。
+        done = OperationRecord::Opaque {
+            op_type: file_op::COPY_ITEMS,
+        }
+        .into();
+    }
     if spans.is_none() {
         done.tag_changes.clear();
         done.tag_spans = None;
+        // 区切りが無ければ残る側へ全部を置く。残る側が空（`Rewritten`）なら当てる先が無く捨てる。
         rest.tag_changes = entry.tag_changes.clone();
         rest.tag_spans = None;
     }
@@ -10540,10 +10558,11 @@ mod tests {
     /// #2521: OS の確認でフォルダーの結合（または［置き換え］）を承認した項目（0 番）は、実績が
     /// `(出所, 記録の宛先)` で済みと見分けがつかないが、既存物へ着地した（`overwritten`）ので
     /// Undo に載せない——記録の宛先は利用者の既存フォルダーで、次の `Z` が中身ごとごみ箱へ送る。
-    /// 成功でも失敗でも同じ。
+    /// Redo にも残さない——次の `Y` が同じ結合・上書きをやり直す（前向きの結合も取り消せない）。
+    /// 作れなかった項目（1 番）は Redo に残る。成功でも失敗でも同じ。
     #[test]
-    fn copy_redo_merged_folder_stays_on_redo() {
-        let mut info = copy_redo_progress(&[0, 1, 2]);
+    fn copy_redo_merged_folder_leaves_both_records() {
+        let mut info = copy_redo_progress(&[0, 2]);
         info.overwrote = true;
         info.overwritten = vec![src_of(0)];
         for success in [true, false] {
@@ -10556,17 +10575,76 @@ mod tests {
             );
             let (_, undo_paths) = target_paths(&s.undo_stack[0].record, HistoryDirection::Undo)
                 .expect("Copy は対象を持つ");
-            assert_eq!(
-                undo_paths,
-                vec![dest_of(1), dest_of(2)],
-                "success={success}"
-            );
+            assert_eq!(undo_paths, vec![dest_of(2)], "success={success}");
             assert_eq!(
                 copy_items(&s.redo_stack[0]),
-                vec![(src_of(0), dest_of(0))],
+                vec![(src_of(1), dest_of(1))],
                 "success={success}"
             );
         }
+    }
+
+    /// #2521: 全項目が既存物へ着地した（結合・上書き）やり直しは、取り消せない変更として `Opaque`
+    /// を Undo へ積み、Redo には何も残さない。何も積まないと、直後の `Z` が一つ前の無関係な操作を
+    /// 取り消し、Redo に残すと次の `Y` が同じ上書きをやり直す（セルフレビュー medium）。
+    #[test]
+    fn copy_redo_all_landed_on_existing_records_opaque() {
+        let mut info = copy_redo_progress(&[0, 1, 2]);
+        info.overwrote = true;
+        info.overwritten = (0..3).map(src_of).collect();
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(copy3(Vec::new(), None)),
+            true,
+            Some(info),
+        );
+        assert!(s.redo_stack.is_empty());
+        assert_eq!(s.undo_stack.len(), 1);
+        assert!(matches!(
+            s.undo_stack[0].record,
+            OperationRecord::Opaque {
+                op_type: file_op::COPY_ITEMS
+            }
+        ));
+    }
+
+    /// #2521: 無人モードの［両方残す］で降りた子が衝突して別名（`x (2).txt`）に着地したら、次の
+    /// `Z` の対象はその着地で、計画上の `x.txt`（利用者の既存ファイル）ではない。次の `Y` の名前も
+    /// 着地へそろい、写したタグも着地へ付け替わる。展開した子が後段の作り直し
+    /// （`rebuild_copy_landings`）を通ることを固定する。
+    #[test]
+    fn copy_redo_descended_child_renamed_landing_is_rebuilt() {
+        let copied = |p: &Path| TagKeyChange::Copied {
+            to: path_key(p),
+            tags: Vec::new(),
+        };
+        let planned = dest_of(0).join("x.txt");
+        let landed = dest_of(0).join("x (2).txt");
+        let entry = HistoryEntry {
+            tag_changes: vec![copied(&planned)],
+            tag_spans: Some(vec![1, 0, 0]),
+            ..copy3(Vec::new(), None)
+        };
+        let mut info = copy_redo_progress(&[1, 2]);
+        info.items.push((src_of(0).join("x.txt"), landed.clone()));
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
+        let done = &s.undo_stack[0];
+        let (_, undo_paths) =
+            target_paths(&done.record, HistoryDirection::Undo).expect("Copy は対象を持つ");
+        assert_eq!(undo_paths, vec![landed.clone(), dest_of(1), dest_of(2)]);
+        let OperationRecord::Copy { placements, .. } = &done.record else {
+            panic!("Copy が返るべき");
+        };
+        assert_eq!(
+            placements
+                .dest_names
+                .get(&src_of(0).join("x.txt"))
+                .map(String::as_str),
+            Some("x (2).txt")
+        );
+        assert_eq!(done.tag_changes, vec![copied(&landed)]);
     }
 
     /// #2521: 展開した項目のタグの写しは、運んだ子の配下のものだけを子ごとの区切りで Undo へ
