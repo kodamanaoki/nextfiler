@@ -104,6 +104,13 @@ impl TransferUndoAccumulator {
 
     /// ネイティブ捕捉の結果（実宛先・上書き有無）を取り込む。上書きが起きた項目は逆操作で
     /// 旧内容を失うため非可逆扱い（clean=false）にする（#576）。
+    ///
+    /// **実績の左が投入した出所自身でないもの**は、無人モードが衝突したフォルダーへ降りて
+    /// 運んだ子（`expand_colliding_folders`, #1448）で、既存フォルダーへの結合にあたる。確認
+    /// ありの結合（`TransferDest::overwrote`）と同じく非可逆・上書き扱いにする（#2528）。件数だけで
+    /// 見ると、降りた子がちょうど 1 件・スキップと相殺、のときに clean のまま通り、記録の項目が
+    /// 子になって配置を引けず、Redo は宛先直下へ・移動の Undo は出所の直下へ落ちる。
+    /// `overwritten`（項目単位の着地）には積まない——Redo / Undo の分割が降りた子を展開から外す。
     fn add_native(
         &mut self,
         src_fs: &Arc<dyn FileSystem>,
@@ -112,6 +119,10 @@ impl TransferUndoAccumulator {
     ) {
         if dests.len() != paths.len() {
             self.clean = false;
+        }
+        if dests.iter().any(|d| !paths.contains(&d.src)) {
+            self.clean = false;
+            self.overwrote = true;
         }
         for d in dests {
             if d.overwrote {
@@ -2315,7 +2326,7 @@ impl FileJob for CopyJob {
                     );
                     // 同一インスタンスのネイティブ転送。ローカル FS は実宛先と上書き有無を捕捉して
                     // 返し（Undo 可能）、クラウド等は空 Vec を返す（捕捉非対応＝Undo 対象外）。
-                    // `add_native` が件数不一致・上書きを非可逆と判定する。
+                    // `add_native` が件数不一致・上書き・降下（既存フォルダーへの結合, #2528）を非可逆と判定する。
                     //
                     // **失敗しても実績を先に取り込む**（#1720）。`?` で先に抜けると、実際に転送
                     // された項目が履歴へ載らず、直後の Undo が一つ前の無関係な操作を取り消す。
@@ -2514,7 +2525,7 @@ impl FileJob for MoveJob {
                     );
                     // 同一インスタンスのネイティブ転送。ローカル FS は実宛先と上書き有無を捕捉して
                     // 返し（Undo 可能）、クラウド等は空 Vec を返す（捕捉非対応＝Undo 対象外）。
-                    // `add_native` が件数不一致・上書きを非可逆と判定する。
+                    // `add_native` が件数不一致・上書き・降下（既存フォルダーへの結合, #2528）を非可逆と判定する。
                     //
                     // Copy と同じく**失敗しても実績を先に取り込む**（#1720）。move は取りこぼしが
                     // あっても他の項目は実際に動いているので、履歴に載らないと戻す手段が消える。
@@ -5847,5 +5858,162 @@ mod transfer_undo_accumulator_tests {
         assert_eq!(acc.overwritten, vec![PathBuf::from("C:\\src\\over.txt")]);
         assert!(acc.overwrote);
         assert_eq!(acc.items.len(), 2);
+    }
+
+    fn dest(src: &str, dest: &str) -> TransferDest {
+        TransferDest {
+            src: PathBuf::from(src),
+            dest: PathBuf::from(dest),
+            overwrote: false,
+        }
+    }
+
+    /// #2528: 無人モードが衝突したフォルダーへ降りて子がちょうど 1 件だと、件数はそろうが実績の
+    /// 左は投入した出所自身ではない（降りた子）。既存フォルダーへの結合なので非 clean・上書き扱い。
+    /// 件数だけで見ると clean のまま通り、Redo が子を宛先直下へ落とす（移動なら Undo が出所の
+    /// 直下へ戻す）。
+    #[test]
+    fn add_native_marks_a_descended_single_child_as_merge() {
+        let src_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\src"]));
+        let paths = vec![PathBuf::from("C:\\src\\d")];
+        let mut acc = TransferUndoAccumulator::new();
+        acc.add_native(
+            &src_fs,
+            &paths,
+            vec![dest("C:\\src\\d\\x.txt", "C:\\dest\\d\\x.txt")],
+        );
+        assert!(!acc.clean, "降りた子 1 件は件数がそろっても clean ではない");
+        assert!(acc.overwrote, "既存フォルダーへの結合は上書きと同じく部分記録も抑止する");
+        assert!(
+            acc.overwritten.is_empty(),
+            "項目単位の着地には積まない（Redo の子への展開が子を除外する）"
+        );
+        assert_eq!(acc.items.len(), 1);
+    }
+
+    /// #2528: ［スキップ］で減った分と降りて増えた分が相殺して件数がそろう形も非 clean。
+    #[test]
+    fn add_native_marks_merge_when_skip_evens_the_count() {
+        let src_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\src"]));
+        let paths = vec![PathBuf::from("C:\\src\\d"), PathBuf::from("C:\\src\\f.txt")];
+        let mut acc = TransferUndoAccumulator::new();
+        acc.add_native(
+            &src_fs,
+            &paths,
+            vec![
+                dest("C:\\src\\d\\x.txt", "C:\\dest\\d\\x.txt"),
+                dest("C:\\src\\f.txt", "C:\\dest\\f.txt"),
+            ],
+        );
+        assert!(!acc.clean);
+        assert!(acc.overwrote);
+    }
+
+    /// #2528: トップレベル項目自身の別名着地（両方残す）は出所自身が実績に載るので clean のまま。
+    /// 判定を締めすぎると、取り消せるコピーまで Undo 対象から落ちる。
+    #[test]
+    fn add_native_keeps_a_renamed_top_level_landing_clean() {
+        let src_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\src"]));
+        let paths = vec![PathBuf::from("C:\\src\\f.txt")];
+        let mut acc = TransferUndoAccumulator::new();
+        acc.add_native(
+            &src_fs,
+            &paths,
+            vec![dest("C:\\src\\f.txt", "C:\\dest\\f - コピー.txt")],
+        );
+        assert!(acc.clean);
+        assert!(!acc.overwrote);
+    }
+}
+
+/// #2528: 無人モードの降下を実 FS のジョブで通す。降りたフォルダーの子が 1 件だけでも、記録は
+/// 取り消せる転送（clean）にならないこと。
+#[cfg(test)]
+mod unattended_descend_undo_tests {
+    use super::*;
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    /// 宛先に同名フォルダー `d`（中身 `keep.txt`）、出所 `d` は子 `x.txt` の 1 件だけ。
+    fn layout(tmp: &tempfile::TempDir) -> (PathBuf, PathBuf) {
+        let src = tmp.path().join("src");
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir_all(src.join("d")).unwrap();
+        std::fs::create_dir_all(dest.join("d")).unwrap();
+        std::fs::write(src.join("d").join("x.txt"), b"X").unwrap();
+        std::fs::write(dest.join("d").join("keep.txt"), b"KEEP").unwrap();
+        (src, dest)
+    }
+
+    fn source(path: PathBuf, fs: &Arc<dyn FileSystem>) -> TransferSource {
+        TransferSource {
+            dest_name: None,
+            descend: None,
+            subtree: None,
+            name: "d".into(),
+            path,
+            fs: fs.clone(),
+            rel_dir: Vec::new(),
+        }
+    }
+
+    fn run(job: &dyn FileJob) -> TransferUndoInfo {
+        let token = AtomicBool::new(false);
+        let progress = |_: ProgressInfo| {};
+        let ui = crate::domain::job_ui::NoopJobUiDelegate;
+        let ctx = JobContext {
+            job_id: super::super::JobId::from_raw(0),
+            progress: &progress,
+            cancellation_token: &token,
+            ui: &ui,
+            archive_password: None,
+            transfer_undo: std::cell::RefCell::new(None),
+            transfer_report: std::cell::RefCell::new(None),
+        };
+        job.execute(&ctx).expect("transfer");
+        ctx.transfer_undo.borrow_mut().take().expect("実績が載る")
+    }
+
+    #[test]
+    fn copy_job_unattended_descend_into_single_child_is_not_undoable() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let (src, dest) = layout(&tmp);
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+        let info = run(&CopyJob {
+            acl: Default::default(),
+            preserve_dir_timestamps: false,
+            unattended: Some(UnattendedPolicy::Skip),
+            timestamp_tolerance: Default::default(),
+            items: vec![source(src.join("d"), &fs)],
+            dest: dest.clone(),
+            dest_fs: fs.clone(),
+            hwnd: None,
+        });
+        assert!(dest.join("d").join("x.txt").exists(), "前提: 降りて子を運んだ");
+        assert_eq!(info.items.len(), 1, "前提: 実績は降りた子 1 件（件数がそろう）");
+        assert!(!info.clean, "既存フォルダーへの結合は取り消せる転送ではない");
+        assert!(info.overwrote);
+    }
+
+    #[test]
+    fn move_job_unattended_descend_into_single_child_is_not_undoable() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let (src, dest) = layout(&tmp);
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+        let info = run(&MoveJob {
+            acl: Default::default(),
+            preserve_dir_timestamps: false,
+            unattended: Some(UnattendedPolicy::KeepBoth),
+            timestamp_tolerance: Default::default(),
+            items: vec![source(src.join("d"), &fs)],
+            dest: dest.clone(),
+            dest_fs: fs.clone(),
+            hwnd: None,
+        });
+        assert!(dest.join("d").join("x.txt").exists(), "前提: 降りて子を運んだ");
+        assert_eq!(info.items.len(), 1, "前提: 実績は降りた子 1 件（件数がそろう）");
+        assert!(!info.clean, "既存フォルダーへの結合は取り消せる転送ではない");
+        assert!(info.overwrote);
     }
 }
