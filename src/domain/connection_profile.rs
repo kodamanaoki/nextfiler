@@ -22,8 +22,15 @@ pub struct ConnectionProfile {
     /// スキーム固有のパス要素（SMB の共有名など）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// ユーザー名（FTP / WebDAV 等の匿名接続なら `None`）。SMB の `None` は匿名を意味しない——保存済みの
-    /// 資格情報があればそれを使い、無ければ資格情報を渡さない（`docs/dev/specs/filesystem/smb.md` §3.1）。
+    /// ユーザー名（無ければ `None`）。**この値が `None` かどうかは匿名接続と対応しない**。匿名の
+    /// 決まり方はプロトコルごとに違う:
+    /// - FTP: 匿名接続も資格情報を持つ。`anonymous` ログイン用の `UsernamePassword` で、
+    ///   この値は `Some("anonymous")`、[`credential_kind`](Self::credential_kind) も通常の
+    ///   接続と同じ。匿名かどうかは資格情報の内容（`anonymous` でログインするか）で決まる。
+    /// - WebDAV: 資格情報の有無で決まる。匿名接続は資格情報を持たず（`credential_kind` が
+    ///   `None`）、この値も `None`。
+    /// - SMB: `None` は匿名を意味しない——保存済みの資格情報があればそれを使い、無ければ
+    ///   資格情報を渡さない（`docs/dev/specs/filesystem/smb.md` §3.1）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     /// ドメイン（Windows ドメイン等、任意）。
