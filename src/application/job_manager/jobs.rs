@@ -120,7 +120,16 @@ impl TransferUndoAccumulator {
         if dests.len() != paths.len() {
             self.clean = false;
         }
-        if dests.iter().any(|d| !paths.contains(&d.src)) {
+        // 両側を同じ正規化へ通して比べる（ローカル FS は `item.src` を正規化済みで返す）。綴りの
+        // 差で一致を外すと、降りていない転送まで黙って Undo 対象から落ちる。集合にするのは、
+        // 1 万件の転送で件数の 2 乗の比較にしないため。
+        let normalize = crate::domain::virtual_path::normalize_path_buf;
+        let submitted: std::collections::HashSet<PathBuf> =
+            paths.iter().map(|p| normalize(p)).collect();
+        if dests
+            .iter()
+            .any(|d| !submitted.contains(&normalize(&d.src)))
+        {
             self.clean = false;
             self.overwrote = true;
         }

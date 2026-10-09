@@ -7737,6 +7737,38 @@ mod tests {
         assert!(build_partial_transfer_record(pt, Some(clean_info())).is_none());
     }
 
+    /// #2528: 無人モードの降下を含む転送が途中で失敗したとき、実績は降りた子 `(S\d\x, D\d\x)` で、
+    /// `add_native` が `overwrote` を立てる。部分記録は積まない——積むと移動の Undo が `src_parent`
+    /// 直下（`S\x`）へ戻し、コピーの Redo が宛先直下（`D\x`）へ落とす。
+    #[test]
+    fn partial_record_of_a_descended_merge_is_not_built() {
+        for is_move in [false, true] {
+            let fs: Arc<dyn FileSystem> = local_fs();
+            let pt = PendingTransfer {
+                is_move,
+                src_fs: Some(fs.clone()),
+                dest_fs: fs,
+                dest_dir: PathBuf::from("C:\\dst"),
+                src_dir: Some(PathBuf::from("C:\\src")),
+                placements: ItemPlacements::default(),
+                descended: false,
+            };
+            let info = TransferUndoInfo {
+                items: vec![(
+                    PathBuf::from("C:\\src\\d\\x.txt"),
+                    PathBuf::from("C:\\dst\\d\\x.txt"),
+                )],
+                clean: false,
+                overwrote: true,
+                ..clean_info()
+            };
+            assert!(
+                build_partial_transfer_record(pt, Some(info)).is_none(),
+                "降りた子を項目にした部分記録を積んだ（is_move={is_move}）"
+            );
+        }
+    }
+
     #[test]
     fn partial_record_cross_fs_move_builds_move() {
         // FS 跨ぎ move の完了済み項目は戻し転送で取り消せる（#542 経路）ため Move を構築する。
