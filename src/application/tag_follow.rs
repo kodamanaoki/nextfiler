@@ -247,10 +247,36 @@ pub fn partition_copies_under(
     changes: &[TagKeyChange],
     tops: &[PathBuf],
 ) -> Vec<Vec<TagKeyChange>> {
+    partition_under(changes, tops, LandingSide::Copied)
+}
+
+/// 移動の付け替え（`Moved`）を、着地側のキーが `tops` のどれの配下（自身を含む）にあるかで
+/// 振り分ける（#2527）。[`partition_copies_under`] の移動版で、捨てる変更も同じ——降りた
+/// フォルダー自身と運ばなかった子の付け替えを当てると、利用者の既存フォルダーにタグが付く。
+/// 着地側はやり直しなら `to`（`landing_is_to`）、戻しなら `from`。
+pub fn partition_moves_under(
+    changes: &[TagKeyChange],
+    tops: &[PathBuf],
+    landing_is_to: bool,
+) -> Vec<Vec<TagKeyChange>> {
+    let side = if landing_is_to {
+        LandingSide::MovedTo
+    } else {
+        LandingSide::MovedFrom
+    };
+    partition_under(changes, tops, side)
+}
+
+/// [`partition_copies_under`] / [`partition_moves_under`] の本体。
+fn partition_under(
+    changes: &[TagKeyChange],
+    tops: &[PathBuf],
+    side: LandingSide,
+) -> Vec<Vec<TagKeyChange>> {
     let urls: Vec<String> = tops.iter().map(|t| boundary_url(t)).collect();
     let mut out = vec![Vec::new(); tops.len()];
     for change in changes {
-        let Some(key) = LandingSide::Copied.key(change) else {
+        let Some(key) = side.key(change) else {
             continue;
         };
         let hit = key_and_ancestors(key).find_map(|a| {
@@ -1355,6 +1381,47 @@ mod tests {
             planned: planned.to_string(),
             actual: actual.to_string(),
         }
+    }
+
+    /// #2527: 移動のやり直しが宛先の同名フォルダー `D\a` へ降りて子を運んだら、付け替えは着地側
+    /// （`to`）が運んだ子の配下にあるものだけを子ごとに分ける。降りたフォルダー自身（`D\a`）と
+    /// 運ばなかった子（`D\a\skip.txt`）の付け替えは捨てる——当てると利用者のフォルダーにタグが付く。
+    #[test]
+    fn partition_moves_under_splits_by_the_landing_to() {
+        let changes = vec![
+            moved(r"C:\S\a", r"C:\D\a"),
+            moved(r"C:\S\a\x.txt", r"C:\D\a\x.txt"),
+            moved(r"C:\S\a\sub\y.txt", r"C:\D\a\sub\y.txt"),
+            moved(r"C:\S\a\skip.txt", r"C:\D\a\skip.txt"),
+        ];
+        let tops = vec![PathBuf::from(r"C:\D\a\x.txt"), PathBuf::from(r"C:\D\a\sub")];
+        let got = partition_moves_under(&changes, &tops, true);
+        assert_eq!(
+            got,
+            vec![
+                vec![moved(r"C:\S\a\x.txt", r"C:\D\a\x.txt")],
+                vec![moved(r"C:\S\a\sub\y.txt", r"C:\D\a\sub\y.txt")],
+            ]
+        );
+    }
+
+    /// #2527: 戻し（Undo）の着地側は `from`。同じ変更でも、`from` 側の頂点で振り分ける——`to` 側で
+    /// 見ると 1 件も当たらない。
+    #[test]
+    fn partition_moves_under_splits_by_the_landing_from_on_undo() {
+        let changes = vec![
+            moved(r"C:\S\a", r"C:\D\a"),
+            moved(r"C:\S\a\x.txt", r"C:\D\a\x.txt"),
+        ];
+        let tops = vec![PathBuf::from(r"C:\S\a\x.txt")];
+        assert_eq!(
+            partition_moves_under(&changes, &tops, false),
+            vec![vec![moved(r"C:\S\a\x.txt", r"C:\D\a\x.txt")]]
+        );
+        assert_eq!(
+            partition_moves_under(&changes, &tops, true),
+            vec![Vec::<TagKeyChange>::new()]
+        );
     }
 
     /// #2353: フォルダー `a -> b` の改名の記録（配下 `x.txt` の付け替えを含む）。Undo の戻しが
