@@ -2040,7 +2040,7 @@ round_trip_table! {
             "ftp://alice@example.com:21/",
         ),
         // user@ 省略時は空ユーザー。canonical でも `@` を出さない（ユーザー名を書かない入口。
-        // 匿名かどうかは資格情報で決まり、匿名 FTP は `anonymous@` を持つ）。
+        // 匿名を意味しない。匿名 FTP は `anonymous@` を持つ）。
         rt(
             "ftp_empty_user",
             VirtualPath::Ftp {
