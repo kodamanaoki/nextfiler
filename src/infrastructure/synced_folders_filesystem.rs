@@ -20,7 +20,9 @@
 //!    `%LOCALAPPDATA%\Google\DriveFS\root_preference_sqlite.db` の `roots` テーブル
 //!    （`title` / `last_seen_absolute_path`）なので、OS 同梱の `winsqlite3.dll` で読み取り専用に開く
 //!    （WAL モードで DriveFS が開いたままでも直接読めることを実測済み）。ストリーミングの仮想
-//!    ドライブ（`G:`）は「ドライブ」側に出るので対象外。アンインストール後に DB と実フォルダーが
+//!    ドライブ（`G:`）は「ドライブ」側に出るので対象外。DriveFS がリムーバブル装置として拾い利用者が
+//!    「無視」したメディア（`media.ignored = 1`。実測で pCloud の `P:\`）の root も対象外。
+//!    アンインストール後に DB と実フォルダーが
 //!    残っても出さないよう、本体 `GoogleDriveFS.exe` の存在を先に確かめる。
 //! 4. **Box Drive**（補助、#2468）: 旧来の作りの Box Drive は Cloud Files に乗らず、同期ルート
 //!    （既定 `%USERPROFILE%\Box`）は Box の仮想ボリュームへのジャンクションになっている（実測、2.54）。
@@ -423,14 +425,11 @@ mod winsqlite {
 /// 置き場所（`media`）がストリーミングの仮想ドライブ（実測で `fs_type = 10`。ローカルディスクは 4）の
 /// 行は「ドライブ」側に出るので除く。DriveFS がリムーバブル装置として拾って利用者が「無視」した
 /// メディア（`ignored = 1`。実測で pCloud の `P:\`）の root も同期先ではないので除く。
-/// `media` に対応行が無い root は残す。
+/// `media` に対応行が無い root は残す。列の無い（形の違う）DB は表が無いときと同じく空になる
+/// （除外条件を落とした SQL へ読み直すと、書き込み中の BUSY でも無視したメディアが出てしまう）。
 const GOOGLE_DRIVE_ROOTS_SQL: &str = "SELECT r.title, r.last_seen_absolute_path FROM roots r \
      LEFT JOIN media m ON m.media_id = r.media_id \
      WHERE COALESCE(m.fs_type, 0) <> 10 AND COALESCE(m.ignored, 0) = 0";
-
-/// `media` に `ignored` 列が無い版の DB 用（[`GOOGLE_DRIVE_ROOTS_SQL`] の準備が失敗したときだけ使う）。
-const GOOGLE_DRIVE_ROOTS_SQL_WITHOUT_IGNORED: &str = "SELECT r.title, r.last_seen_absolute_path \
-     FROM roots r LEFT JOIN media m ON m.media_id = r.media_id WHERE COALESCE(m.fs_type, 0) <> 10";
 
 /// UI スレッドで呼ばれるので、DriveFS の書き込み中に待つのはこの程度まで。
 const GOOGLE_DRIVE_BUSY_MS: i32 = 200;
@@ -488,10 +487,7 @@ fn google_drive_installed(program_files: &[PathBuf]) -> bool {
 /// SQLite の DB から `roots` の行を読む。開けない・壊れている・表が無い等はすべて空。
 fn read_google_drive_rows(db: &Path) -> Vec<(String, String)> {
     winsqlite::Db::open(db, winsqlite::SQLITE_OPEN_READONLY, GOOGLE_DRIVE_BUSY_MS)
-        .and_then(|db| {
-            db.query_text_rows(GOOGLE_DRIVE_ROOTS_SQL, 2)
-                .or_else(|| db.query_text_rows(GOOGLE_DRIVE_ROOTS_SQL_WITHOUT_IGNORED, 2))
-        })
+        .and_then(|db| db.query_text_rows(GOOGLE_DRIVE_ROOTS_SQL, 2))
         .unwrap_or_default()
         .into_iter()
         .filter_map(|mut r| {
@@ -960,9 +956,10 @@ mod tests {
         assert_eq!(read_google_drive_rows(&db), expected, "書き手が閉じた後");
     }
 
-    /// `media` に `ignored` 列が無い版の DB でも、全件を落とさず従来の除外（ストリーミング）だけで読む。
+    /// `media` に `ignored` 列が無い（形の違う）DB は、除外条件を落として読み直さず空にする。
+    /// 読み直すと、同じ失敗（`None`）を返す書き込み中の BUSY でも無視したメディアの root が出てしまう。
     #[test]
-    fn read_google_drive_rows_without_ignored_column_falls_back() {
+    fn read_google_drive_rows_without_ignored_column_is_empty() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("root_preference_sqlite.db");
         let w = winsqlite::Db::open(
@@ -984,10 +981,7 @@ mod tests {
             assert!(w.exec(sql), "{sql}");
         }
         drop(w);
-        assert_eq!(
-            read_google_drive_rows(&db),
-            vec![row("マイドライブ", r"C:\Users\a\マイドライブ")]
-        );
+        assert!(read_google_drive_rows(&db).is_empty());
     }
 
     #[test]
