@@ -254,23 +254,36 @@ pub fn descendant_flat_landings<'a>(
     } else {
         (LandingSide::MovedTo, LandingSide::MovedFrom)
     };
-    // 着地側がフラット ID の変更を、出発側の照合キーで 1 回だけ引けるようにしておく。子ごとに
+    // 着地側がフラット ID の変更を、出発側のキーで 1 回だけ引けるようにしておく。子ごとに
     // 変更列を走査して解析し直すと、配下の件数 × 変更数になる。
-    let mut by_depart: HashMap<String, &String> = HashMap::new();
+    //
+    // 索引は 2 本。`landing_tops` が「`fs_boundary_path() == planned || same_location(...)`」の
+    // 2 段で照合しているのと同じ見方——境界パスの完全一致を先に、無ければ照合キー（物理パスの
+    // 大小文字の違いを吸収）で引く。接続型 FS の境界パス（`/home/Top/a.txt`）は `boundary_url` で
+    // 接続先を復元できず、照合キーだけでは履歴の `sftp://host/home/Top/a.txt` と一致しない。
+    let mut by_boundary: HashMap<PathBuf, &String> = HashMap::new();
+    let mut by_match_key: HashMap<String, &String> = HashMap::new();
     for c in changes {
         if let (Some(from), Some(to)) = (depart.key(c), land.key(c))
             && is_flat_id_key(to)
         {
-            by_depart.entry(location_match_key(from)).or_insert(to);
+            by_boundary
+                .entry(VirtualPath::from_string(from).fs_boundary_path())
+                .or_insert(to);
+            by_match_key.entry(location_match_key(from)).or_insert(to);
         }
     }
-    if by_depart.is_empty() {
+    if by_boundary.is_empty() {
         return Vec::new();
     }
     descendants
         .into_iter()
         .filter_map(|child| {
-            let landed = by_depart.get(&location_match_key(&boundary_url(&child.src)))?;
+            let landed = by_boundary.get(&child.src).copied().or_else(|| {
+                by_match_key
+                    .get(&location_match_key(&boundary_url(&child.src)))
+                    .copied()
+            })?;
             Some(MoveLanding {
                 planned: VirtualPath::from_string(landed).fs_boundary_path(),
                 actual: child.dest.clone(),
@@ -900,14 +913,16 @@ fn resolve_transfer_like<'a>(
         // ジョブが降りながら控えた配下の着地から、子ごとにキーを組む。パス型の出所の子は既に
         // 上で拾われているので、ここで足すと二重になる。
         //
-        // 出所が残る移動（`move_source_retained`：変換した項目を含む・出所の削除に失敗した）では
-        // 子を写す。子はまだ出所に在るので、移すと残っている実体からタグが剥がれる。
+        // 出所が残る移動（このトップレベル項目の `source_retained`：変換した項目・出所の削除に
+        // 失敗した）では子を写す。子はまだ出所に在るので、移すと残っている実体からタグが剥がれる。
+        // ジョブ全体のフラグでは決めない——同じ移動で実際に消えた項目の配下まで写しになる。
         //
         // フラット ID のキーは配下を持たないので、子は自分のキーの付与だけを見る。付与表の全キーを
         // 子ごとに走査すると、配下の件数 × 付与数になる。
         if is_flat_id_key(&from) {
-            let child_is_move = is_move && !info.move_source_retained;
-            for child in info.descendant_items.get(src).into_iter().flatten() {
+            let items = info.descendant_items.get(src);
+            let child_is_move = is_move && !items.is_some_and(|d| d.source_retained);
+            for child in items.into_iter().flat_map(|d| &d.landings) {
                 let child_from =
                     VirtualPath::from_string(&child.src.to_string_lossy()).to_canonical_url();
                 let tags = store.assigned_ids(&child_from);
@@ -1097,7 +1112,7 @@ fn source_key(current: Option<&VirtualPath>, name: &str, path: &Path) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::job_manager::{SourceFs, TransferUndoInfo};
+    use crate::application::job_manager::{DescendantItems, SourceFs, TransferUndoInfo};
     use crate::domain::tag::TagColor;
 
     fn physical(p: &str) -> VirtualPath {
@@ -2696,11 +2711,14 @@ mod tests {
         let mut info = transfer_info(fs, "gdrive://top", r"D:\out\Top");
         info.descendant_items = HashMap::from([(
             PathBuf::from("gdrive://top"),
-            vec![
-                descendant("gdrive://a", r"D:\out\Top\a.txt", &["Top"]),
-                descendant("gdrive://s", r"D:\out\Top\S", &["Top"]),
-                descendant("gdrive://b", r"D:\out\Top\S\b.txt", &["Top", "S"]),
-            ],
+            DescendantItems {
+                landings: vec![
+                    descendant("gdrive://a", r"D:\out\Top\a.txt", &["Top"]),
+                    descendant("gdrive://s", r"D:\out\Top\S", &["Top"]),
+                    descendant("gdrive://b", r"D:\out\Top\S\b.txt", &["Top", "S"]),
+                ],
+                source_retained: false,
+            },
         )]);
         info
     }
@@ -2755,7 +2773,7 @@ mod tests {
 
     /// 出所が残る移動（変換した項目を含む・出所の削除に失敗した）では、配下のタグを移さず写す。
     /// 子はまだ Drive に在るので、移すと残っている実体からタグが剥がれる（セルフレビュー high）。
-    /// 落ちる条件: `move_source_retained` を見ずに `Moved` を作る。
+    /// 落ちる条件: 項目の `source_retained` を見ずに `Moved` を作る。
     #[test]
     fn a_move_that_keeps_its_sources_copies_descendant_tags() {
         let (store, red, _) = store_with(&[&flat_key("gdrive://a")]);
@@ -2767,7 +2785,10 @@ mod tests {
             &[("gdrive://top", &flat_key("gdrive://top"))],
         );
         let mut info = flat_folder_info(&fs);
-        info.move_source_retained = true;
+        info.descendant_items
+            .get_mut(Path::new("gdrive://top"))
+            .unwrap()
+            .source_retained = true;
 
         let changes = plan.resolve(&store, true, Some(&info));
         assert!(apply_all(&store, &changes));
@@ -2777,6 +2798,60 @@ mod tests {
             vec![red.clone()]
         );
         assert_eq!(store.assigned_ids(&url(r"D:\out\Top\a.txt")), vec![red]);
+    }
+
+    /// 出所が残ったかは項目ごとに決まる。同じ移動で `Converted`（出所が残る）の B の隣にある、
+    /// 実際に削除された A の子は移る（`gdrive://a1` のタグが消え宛先に付く）。B の子は写す。
+    /// 落ちる条件: ジョブ全体のフラグ（`move_source_retained`）で子の移動か写しかを決める
+    /// （A の子まで写しになり、消えた A の子の付与が残骸になる）。
+    #[test]
+    fn a_move_keeps_descendants_of_a_deleted_top_moving_beside_a_retained_one() {
+        let (store, red, _) = store_with(&[&flat_key("gdrive://a1"), &flat_key("gdrive://b1")]);
+        let fs = mock_fs();
+        let plan = transfer(
+            &fs,
+            true,
+            r"D:\out",
+            &[
+                ("gdrive://ta", &flat_key("gdrive://ta")),
+                ("gdrive://tb", &flat_key("gdrive://tb")),
+            ],
+        );
+        let mut info = transfer_info(&fs, "gdrive://ta", r"D:\out\TA");
+        info.items
+            .push((PathBuf::from("gdrive://tb"), PathBuf::from(r"D:\out\TB")));
+        info.item_src_fs.push(info.item_src_fs[0].clone());
+        info.move_source_retained = true;
+        info.descendant_items = HashMap::from([
+            (
+                PathBuf::from("gdrive://ta"),
+                DescendantItems {
+                    landings: vec![descendant("gdrive://a1", r"D:\out\TA\a1.txt", &["TA"])],
+                    source_retained: false,
+                },
+            ),
+            (
+                PathBuf::from("gdrive://tb"),
+                DescendantItems {
+                    landings: vec![descendant("gdrive://b1", r"D:\out\TB\b1.txt", &["TB"])],
+                    source_retained: true,
+                },
+            ),
+        ]);
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+
+        assert!(store.assigned_ids(&flat_key("gdrive://a1")).is_empty());
+        assert_eq!(
+            store.assigned_ids(&url(r"D:\out\TA\a1.txt")),
+            vec![red.clone()]
+        );
+        assert_eq!(
+            store.assigned_ids(&flat_key("gdrive://b1")),
+            vec![red.clone()]
+        );
+        assert_eq!(store.assigned_ids(&url(r"D:\out\TB\b1.txt")), vec![red]);
     }
 
     /// 配下の変更は頂点の項目の件数に入る（#2496 の部分失敗の分割が項目ごとの区間で切るため）。
@@ -2817,11 +2892,14 @@ mod tests {
         let mut info = transfer_info(&fs, r"C:\work\Top", r"D:\out\Top");
         info.descendant_items = HashMap::from([(
             PathBuf::from(r"C:\work\Top"),
-            vec![descendant(
-                r"C:\work\Top\a.txt",
-                r"D:\out\Top\a.txt",
-                &["Top"],
-            )],
+            DescendantItems {
+                landings: vec![descendant(
+                    r"C:\work\Top\a.txt",
+                    r"D:\out\Top\a.txt",
+                    &["Top"],
+                )],
+                source_retained: false,
+            },
         )]);
 
         let changes = plan.resolve(&store, true, Some(&info));
@@ -2874,6 +2952,31 @@ mod tests {
                     tags: Vec::new(),
                 },
             ]
+        );
+    }
+
+    /// 接続型 FS（SFTP）へ移した記録の戻しでも、配下の着地を拾う。接続型の境界パスは
+    /// `/home/Top/b.txt` で、`boundary_url` では接続先を復元できず照合キーでは一致しない。
+    /// 落ちる条件: 子を照合キーだけで引く（境界パスの完全一致を見ない）。
+    #[test]
+    fn undo_relands_descendant_tags_landed_on_a_connection_fs() {
+        let sftp = VirtualPath::from_string("sftp://host/home/Top/b.txt");
+        assert_eq!(sftp.fs_boundary_path(), PathBuf::from("/home/Top/b.txt"));
+        let changes = vec![TagKeyChange::Moved {
+            from: flat_key("gdrive://b"),
+            to: sftp.to_canonical_url(),
+            tags: Vec::new(),
+        }];
+        let reverse = [descendant("/home/Top/b.txt", "new_b", &["Top"])];
+        let landings = descendant_flat_landings(&changes, &reverse, false);
+
+        assert_eq!(
+            retarget_move_landings(&changes, &landings, false),
+            vec![TagKeyChange::Moved {
+                from: flat_key("gdrive://new_b"),
+                to: sftp.to_canonical_url(),
+                tags: Vec::new(),
+            }]
         );
     }
 }

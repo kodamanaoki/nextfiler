@@ -948,6 +948,42 @@ fn add_streaming_carries_descendants_only_for_complete_transfers() {
     );
     assert_eq!(
         map[&PathBuf::from("gdrive://COPIED")],
-        one("gdrive://COPIED")
+        super::super::DescendantItems {
+            landings: one("gdrive://COPIED"),
+            source_retained: false,
+        }
     );
+    // 変換した項目は出所を消さない。
+    assert_eq!(
+        map[&PathBuf::from("gdrive://CONVERTED")],
+        super::super::DescendantItems {
+            landings: one("gdrive://CONVERTED"),
+            source_retained: true,
+        }
+    );
+}
+
+/// `mark_sources_retained` は、渡した出所の項目だけ `source_retained` を立てる（#2531）。
+/// 落ちる条件: 渡していない項目まで立てる／渡した項目を立てない／`descendant_items` に無い
+/// 出所で項目を作ってしまう。
+#[test]
+fn mark_sources_retained_flags_only_the_given_tops() {
+    use super::super::{ItemOutcome, ItemOutcomeKind};
+    let src_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+    let outcome = |src: &str| ItemOutcome {
+        src: PathBuf::from(src),
+        kind: ItemOutcomeKind::Copied {
+            dest: PathBuf::from("C:\\d\\x"),
+        },
+        descendants: vec![landing(&format!("{src}/c"), "ID::c", &["Top"])],
+    };
+    let outcomes = vec![outcome("gdrive://A"), outcome("gdrive://B")];
+    let map = super::super::jobs::descendant_items_after_marking_for_test(
+        &src_fs,
+        &outcomes,
+        &[PathBuf::from("gdrive://B"), PathBuf::from("gdrive://NONE")],
+    );
+    assert!(!map[&PathBuf::from("gdrive://A")].source_retained);
+    assert!(map[&PathBuf::from("gdrive://B")].source_retained);
+    assert_eq!(map.len(), 2);
 }

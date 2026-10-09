@@ -1635,7 +1635,7 @@ fn history_tag_changes(
         // 付け替えでは動かないので、ジョブが控えた配下の着地を足す。
         landings.extend(tag_follow::descendant_flat_landings(
             &entry.tag_changes,
-            info.descendant_items.values().flatten(),
+            info.descendant_items.values().flat_map(|d| &d.landings),
             !undo,
         ));
         return tag_follow::retarget_move_landings(&entry.tag_changes, &landings, !undo);
@@ -11264,11 +11264,14 @@ mod tests {
         info.items = vec![(landed.clone(), PathBuf::from("new_top"))];
         info.descendant_items = HashMap::from([(
             landed,
-            vec![crate::application::job_manager::DescendantLanding {
-                src: child.clone(),
-                dest: PathBuf::from("new_b"),
-                rel_dir: vec!["Top".to_string()],
-            }],
+            crate::application::job_manager::DescendantItems {
+                landings: vec![crate::application::job_manager::DescendantLanding {
+                    src: child.clone(),
+                    dest: PathBuf::from("new_b"),
+                    rel_dir: vec!["Top".to_string()],
+                }],
+                source_retained: false,
+            },
         )]);
         assert_eq!(
             history_tag_changes(&entry, true, Some(&info)),
