@@ -5883,7 +5883,10 @@ mod transfer_undo_accumulator_tests {
             vec![dest("C:\\src\\d\\x.txt", "C:\\dest\\d\\x.txt")],
         );
         assert!(!acc.clean, "降りた子 1 件は件数がそろっても clean ではない");
-        assert!(acc.overwrote, "既存フォルダーへの結合は上書きと同じく部分記録も抑止する");
+        assert!(
+            acc.overwrote,
+            "既存フォルダーへの結合は上書きと同じく部分記録も抑止する"
+        );
         assert!(
             acc.overwritten.is_empty(),
             "項目単位の着地には積まない（Redo の子への展開が子を除外する）"
@@ -5989,9 +5992,19 @@ mod unattended_descend_undo_tests {
             dest_fs: fs.clone(),
             hwnd: None,
         });
-        assert!(dest.join("d").join("x.txt").exists(), "前提: 降りて子を運んだ");
-        assert_eq!(info.items.len(), 1, "前提: 実績は降りた子 1 件（件数がそろう）");
-        assert!(!info.clean, "既存フォルダーへの結合は取り消せる転送ではない");
+        assert!(
+            dest.join("d").join("x.txt").exists(),
+            "前提: 降りて子を運んだ"
+        );
+        assert_eq!(
+            info.items.len(),
+            1,
+            "前提: 実績は降りた子 1 件（件数がそろう）"
+        );
+        assert!(
+            !info.clean,
+            "既存フォルダーへの結合は取り消せる転送ではない"
+        );
         assert!(info.overwrote);
     }
 
@@ -6011,9 +6024,19 @@ mod unattended_descend_undo_tests {
             dest_fs: fs.clone(),
             hwnd: None,
         });
-        assert!(dest.join("d").join("x.txt").exists(), "前提: 降りて子を運んだ");
-        assert_eq!(info.items.len(), 1, "前提: 実績は降りた子 1 件（件数がそろう）");
-        assert!(!info.clean, "既存フォルダーへの結合は取り消せる転送ではない");
+        assert!(
+            dest.join("d").join("x.txt").exists(),
+            "前提: 降りて子を運んだ"
+        );
+        assert_eq!(
+            info.items.len(),
+            1,
+            "前提: 実績は降りた子 1 件（件数がそろう）"
+        );
+        assert!(
+            !info.clean,
+            "既存フォルダーへの結合は取り消せる転送ではない"
+        );
         assert!(info.overwrote);
     }
 }
