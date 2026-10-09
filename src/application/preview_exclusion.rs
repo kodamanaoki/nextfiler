@@ -225,10 +225,10 @@ mod tests {
             "sftp://bob@other.local:22/home/bob/me@nas.local.txt"
         )));
 
-        // ユーザー名を書かない URL（匿名の WebDAV など）は `@` を持たないので、ホストから書く。
-        let anonymous = exclusion(&["ftp://nas.local:*"]);
-        assert!(anonymous.excludes_place(Path::new("ftp://nas.local:21/pub/a.txt")));
-        assert!(!anonymous.excludes_place(Path::new("ftp://mynas.local:21/pub/a.txt")));
+        // ユーザー名を書かずに開いた URL は `@` を持たないので、ホストから書く。
+        let no_user = exclusion(&["ftp://nas.local:*"]);
+        assert!(no_user.excludes_place(Path::new("ftp://nas.local:21/pub/a.txt")));
+        assert!(!no_user.excludes_place(Path::new("ftp://mynas.local:21/pub/a.txt")));
 
         let root = exclusion(&["sftp://alice@nas.local:22"]);
         assert!(root.excludes_place(Path::new("sftp://alice@nas.local:22/home/alice/a.txt")));

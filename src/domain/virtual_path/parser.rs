@@ -614,7 +614,7 @@ fn webdav_default_port(secure: bool) -> u16 {
 /// `webdav://` / `davs://` を除いた本体 `[user@]host[:port][/path]` を `VirtualPath::WebDav`
 /// へ解析する。`secure` は `davs://`（HTTPS）か `webdav://`（平文 HTTP）かを表す。
 /// `parse_ftp` と同じ規則:
-/// - `user@` は省略可（省略時は空ユーザー。接続時にプロファイル／ダイアログで補完する）
+/// - `user@` は省略可（省略時は空ユーザー。接続はプロファイル／ダイアログで解決し、匿名接続なら空のまま）
 /// - `:port` は省略可（省略時は HTTPS 443 / HTTP 80）
 /// - `/path` は省略可（省略時はサーバールート `/`）。各セグメントはパーセントデコードする
 ///

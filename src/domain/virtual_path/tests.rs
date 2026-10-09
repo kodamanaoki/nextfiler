@@ -2011,7 +2011,7 @@ round_trip_table! {
             "sftp://alice@example.com:22/home/alice/My%20Docs/%E8%B3%87%E6%96%99",
         ),
         // user@ 省略時は空ユーザー。canonical でも `@` を出さない（ユーザー名を書かない入口。
-        // 匿名とは別）。FTP / WebDAV および `address_bar_path` と同じ扱い（#1232）。
+        // 匿名を意味しない）。FTP / WebDAV および `address_bar_path` と同じ扱い（#1232）。
         rt(
             "sftp_empty_user",
             VirtualPath::Sftp {

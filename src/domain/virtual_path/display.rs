@@ -150,7 +150,7 @@ impl VirtualPathDisplay for VirtualPath {
                     })
                     .collect::<Vec<_>>()
                     .join("/");
-                // user@ 省略時（ユーザー名を書かない入口。匿名とは別）は `@` を出さない。FTP / WebDAV の
+                // user@ 省略時（ユーザー名を書かない入口。匿名を意味しない）は `@` を出さない。FTP / WebDAV の
                 // canonical、および同バリアントの `address_bar_path` と揃える（#1232）。
                 if user.is_empty() {
                     format!("sftp://{}:{}{}", host, port, encoded_path)
