@@ -150,8 +150,14 @@ pub trait ConnectionProvider: Send + Sync + 'static {
     /// `profile` + `credential` から 1 本のセッションを確立する（#885 の Credential を使用）。
     ///
     /// `timeout` は接続確立および以後の各操作へ適用する上限。実装は下層ソケットの
-    /// read/write タイムアウトへ設定し、無応答サーバーでのハングを防ぐ。`credential` が
-    /// `None` のときは匿名接続を試みる（対応しない provider は `Err` を返す）。
+    /// read/write タイムアウトへ設定し、無応答サーバーでのハングを防ぐ。
+    ///
+    /// `credential` が `None` のときは匿名接続を試みる（対応しない provider は `Err` を返す）。
+    /// FTP はパスワード `anonymous@nextfiler` でログインし（ユーザー名はプロファイルの値、空なら
+    /// `anonymous`）、SFTP は資格情報必須なので
+    /// [`AppError::AuthenticationError`] を返す（エージェントへも落ちない）。この規約はこの trait
+    /// の中だけのもの: SMB はこの trait に乗らず、SMB で資格情報を渡さない接続は匿名ではなく
+    /// ログオンセッションの既定の資格情報で接続する（`docs/dev/specs/filesystem/smb.md` §3.1）。
     fn connect(
         &self,
         profile: &ConnectionProfile,
