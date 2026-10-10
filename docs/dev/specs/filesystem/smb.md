@@ -179,6 +179,18 @@ ensure_smb_connected: needs_connect_dialog（SmbAuthError・アクセス拒否 5
 
 `SmbConnectionService::remove()` は切断失敗時もログ警告のみで設定を削除する（切断エラーはユーザーに通知しない）。
 
+### 2.5 ネットワークドライブ（ドライブ文字の割り当て）との関係（#1378）
+
+この文書の接続は**ドライブ文字を持たない**（`lpLocalName` が NULL・`CONNECT_TEMPORARY`）。共有をドライブ文字へ
+割り当てる `map-network-drive` / `disconnect-network-drive` は別機能で、OS 標準の割り当てダイアログ
+（`WNetConnectionDialog1W`）と `WNetCancelConnection2W(CONNECT_UPDATE_PROFILE)` を
+[`src/infrastructure/network_drive.rs`](../../../../src/infrastructure/network_drive.rs) から呼ぶ。
+
+- 資格情報は OS の資格情報マネージャーに入り、`connections\smb.json`・DPAPI ファイルには入らない。
+  接続管理ダイアログ（§2.2）の一覧にも出ない。
+- 逆に、接続管理ダイアログの［削除］はネットワークドライブを切らない（ドライブ文字の無い接続だけを扱う）。
+- 同じサーバーへ両方の接続があるとき、別の資格情報で張ろうとすると OS が 1219 で拒むのは従来どおり（WNet の制約）。
+
 ---
 
 ## 3. 資格情報の構造

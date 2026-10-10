@@ -237,7 +237,7 @@ impl DriveMountController {
 
     /// ドライブの増減を全窓へ再同期する。自窓は直ちに、他の窓は `DrivesChanged` を投函して
     /// （`EjectController::reapply_everywhere` と同型）。
-    fn drives_changed_everywhere(state: &mut WindowState, hwnd: HWND) {
+    pub(crate) fn drives_changed_everywhere(state: &mut WindowState, hwnd: HWND) {
         refresh_drive_views(state, hwnd);
         for other in window_registry::all() {
             if other != hwnd {
@@ -255,7 +255,7 @@ impl DriveMountController {
 
 /// トーストの重さ。結果 → 文言キーの対応を純関数で持つための写し。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Level {
+pub(super) enum Level {
     Success,
     Info,
     Warning,
@@ -263,7 +263,7 @@ enum Level {
 }
 
 impl Level {
-    fn options(self, message: String) -> ToastOptions {
+    pub(super) fn options(self, message: String) -> ToastOptions {
         match self {
             Self::Success => ToastOptions::success(message),
             Self::Info => ToastOptions::info(message),
@@ -275,18 +275,18 @@ impl Level {
 
 /// 結果を知らせるトーストの文言キーと重さ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Outcome {
-    key: &'static str,
-    level: Level,
+pub(super) struct Outcome {
+    pub(super) key: &'static str,
+    pub(super) level: Level,
 }
 
 impl Outcome {
-    const fn new(key: &'static str, level: Level) -> Self {
+    pub(super) const fn new(key: &'static str, level: Level) -> Self {
         Self { key, level }
     }
 
     /// 文言キー（ローダーを引かない。本文は [`toast_message`] が作る）。
-    fn message_key(&self) -> &'static str {
+    pub(super) fn message_key(&self) -> &'static str {
         self.key
     }
 }

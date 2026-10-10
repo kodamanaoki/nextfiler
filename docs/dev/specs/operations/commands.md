@@ -258,6 +258,8 @@ args = "$D $O"
 | `eject-drive` | `eject` `safely-remove` | 現在のドライブを安全に取り外す（#1495。カレントが取り外し可能なローカルドライブ上のときだけ有効。既定キーなし） | ○ |
 | `mount-as-drive` | `subst` `mount` `map-drive-letter` | 現在のフォルダーを空いているドライブ文字としてマウントする（#1414。`subst` 相当。選ぶ文字はポップアップで出す。カレントがローカルの実体フォルダーのときだけ有効。既定キーなし） | ○ |
 | `unmount-drive` | `unsubst` `unmount` | 現在のドライブのマウントを解除する（#1414。カレントが `subst` で張られたドライブ上のときだけ有効。誰が張ったものでも外せる。既定キーなし） | ○ |
+| `map-network-drive` | `net-use` `map-drive` | ネットワークドライブを割り当てる（#1378。`net use` 相当。OS 標準の割り当てダイアログを開く。カレントが UNC ならその共有を初期値にする。#1329 の接続管理（アプリ内の保存接続）とは別物。既定キーなし） | ○ |
+| `disconnect-network-drive` | `net-use-delete` `disconnect-drive` | 現在のネットワークドライブを切断する（#1378。カレントがネットワークドライブ上のときだけ有効。開いているファイルがあれば強制切断を確認する。既定キーなし） | ○ |
 | `user-commands` | `launcher` `external` `tools` | ユーザーコマンド | ○ |
 | `tag-items` | `quick-tag` | タグを付ける（数字キーで選ぶ） | ○ |
 | `clear-tags` | `untag` `remove-tags` | タグをすべて外す | ○ |

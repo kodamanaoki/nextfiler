@@ -676,6 +676,33 @@ mod tests {
         );
     }
 
+    /// ネットワークドライブの切断（#1378）は、実体が共有ルート（`\\srv\share`）そのもの。
+    /// `Z:\a\b` は共有配下の同じ場所へ、`Z:\` は共有ルートへ、書庫の中も書庫ファイルが読み替わる。
+    /// ルートの扱いが崩れると、切断のたびに開いていたタブがホームへ飛ぶ。
+    #[test]
+    fn network_drive_paths_are_rebased_onto_the_share() {
+        let inv = FsInvalidation::UnmountedDrive {
+            letter: 'Z',
+            target: std::path::PathBuf::from(r"\\srv\share"),
+        };
+        assert_eq!(
+            inv.destination(&physical(r"Z:\a\b")),
+            physical(r"\\srv\share\a\b")
+        );
+        assert_eq!(inv.destination(&physical(r"Z:\")), physical(r"\\srv\share"));
+        let in_archive = VirtualPath::Archive {
+            archive_path: Box::new(physical(r"Z:\x.zip")),
+            internal_path: std::path::PathBuf::from("inner"),
+        };
+        assert_eq!(
+            inv.destination(&in_archive),
+            VirtualPath::Archive {
+                archive_path: Box::new(physical(r"\\srv\share\x.zip")),
+                internal_path: std::path::PathBuf::from("inner"),
+            }
+        );
+    }
+
     /// 対象は解除した文字の上（書庫の中・検索の基底を含む）だけ。別の文字・UNC・接続型は
     /// 巻き込まない。読み替えられない形（検索結果）はホームへ倒す。
     #[test]

@@ -210,6 +210,20 @@ dispatch_commands! {
         );
     }
 
+    // ネットワークドライブ（OS のネットワーク接続）の割り当てと切断（#1378）。#1329 の接続管理
+    // （アプリ内の保存接続）とは別物。割り当ては OS 標準のダイアログを投函して開き、切断は
+    // `DisconnectNetworkDriveRequested` を経て `NetworkDriveController::disconnect` に合流する。
+    menu::IDM_MAP_NETWORK_DRIVE => {
+        crate::presentation::windows::window_state::NetworkDriveController::map_from_current(
+            state, window,
+        );
+    }
+    menu::IDM_DISCONNECT_NETWORK_DRIVE => {
+        crate::presentation::windows::window_state::NetworkDriveController::disconnect_current_drive(
+            state, window,
+        );
+    }
+
     // ユーザー定義外部コマンドのランチャー（#867）。押した時点の設定でポップアップを組み、
     // 選ばれた登録を上の動的帯と同じ経路で起動する。
     //

@@ -527,6 +527,39 @@ pub unsafe fn handle(
                     );
                 }
             }
+            // ネットワークドライブの切断（#1378）。入口はすべてここへ合流する。
+            AppMessage::DisconnectNetworkDriveRequested {
+                letter,
+                force,
+                expected,
+            } => {
+                if !state_ptr.is_null() {
+                    crate::presentation::windows::window_state::NetworkDriveController::disconnect(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        letter,
+                        force,
+                        expected.as_deref(),
+                    );
+                }
+            }
+            AppMessage::NetworkDriveDisconnectFinished {
+                letter,
+                remote,
+                force,
+                result,
+            } => {
+                if !state_ptr.is_null() {
+                    crate::presentation::windows::window_state::NetworkDriveController::on_disconnect_finished(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        letter,
+                        remote,
+                        force,
+                        result,
+                    );
+                }
+            }
             // 他の窓が `subst` を張った/外した（#1414）。`WM_DEVICECHANGE` と同じ再同期。
             AppMessage::DrivesChanged => {
                 if !state_ptr.is_null() {
@@ -2059,6 +2092,17 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::CloudLoginConfirm(request) => {
                 crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator
                     ::confirm_and_login(hwnd, request)
+            }
+            Kind::MapNetworkDrive { prefill } => {
+                crate::presentation::windows::window_state::NetworkDriveController::open_map_dialog(
+                    hwnd,
+                    prefill.as_deref(),
+                )
+            }
+            Kind::ConfirmForceDisconnect { letter, remote } => {
+                crate::presentation::windows::window_state::NetworkDriveController::confirm_force_disconnect(
+                    hwnd, letter, &remote,
+                )
             }
             Kind::SmbConnections => NetworkHandler::open_smb_connections(hwnd),
             Kind::SftpConnect { host, port, user } => {

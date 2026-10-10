@@ -74,11 +74,13 @@ pub(crate) unsafe fn handle_lbutton_down(state: &DriveBarState, window: HWND) ->
     }
 }
 
-/// 右クリックメニューの項目（#1495 / #1414）。
+/// 右クリックメニューの項目（#1495 / #1414 / #1378）。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DriveBarAction {
     /// `subst` のマウント解除。文字（大文字）。
     Unmount(char),
+    /// ネットワークドライブの切断（#1378）。文字（大文字）。
+    DisconnectNetwork(char),
     /// 安全な取り外し。ドライブルート（`E:\`）。
     Eject(String),
 }
@@ -86,14 +88,16 @@ pub(crate) enum DriveBarAction {
 /// バーが表示している選択中のドライブに対して出す項目を、メニューの並び順で返す。
 ///
 /// `subst` ドライブは**解除だけ**（実体側が取り外し可能でも取り外しは出さない。ツリーと同じ）。
-/// どちらでもなければ空（メニューを出さない）。`drives` は供給元 `list_drives()` の形
-/// （`"E:\"`）。`is_ejectable` / `is_subst` は呼び出し側が渡す判定（I/O を伴わない/即座に戻る
-/// もの）で、UI スレッドから呼んでよい。
+/// ネットワークドライブは**切断だけ**（#1378）。どれでもなければ空（メニューを出さない）。
+/// `drives` は供給元 `list_drives()` の形（`"E:\"`）。`is_ejectable` / `is_subst` /
+/// `is_network` は呼び出し側が渡す判定（I/O を伴わない/即座に戻るもの）で、UI スレッドから
+/// 呼んでよい。
 pub(crate) fn context_actions(
     drives: &[String],
     selected: Option<usize>,
     is_ejectable: impl Fn(char) -> bool,
     is_subst: impl Fn(char) -> bool,
+    is_network: impl Fn(char) -> bool,
 ) -> Vec<DriveBarAction> {
     let Some(drive) = selected.and_then(|i| drives.get(i)) else {
         return Vec::new();
@@ -107,6 +111,8 @@ pub(crate) fn context_actions(
     }
     if is_subst(letter) {
         vec![DriveBarAction::Unmount(letter)]
+    } else if is_network(letter) {
+        vec![DriveBarAction::DisconnectNetwork(letter)]
     } else if is_ejectable(letter) {
         vec![DriveBarAction::Eject(format!("{letter}:\\"))]
     } else {
@@ -135,6 +141,9 @@ pub(crate) unsafe fn handle_context_menu(
                 state.selected.get(),
                 crate::application::removable_drives::is_ejectable_drive,
                 |letter| crate::infrastructure::dos_device::subst_target(letter).is_some(),
+                |letter| {
+                    crate::infrastructure::network_drive::drive_connection(letter).is_network()
+                },
             )
         };
         if actions.is_empty() {
@@ -150,6 +159,7 @@ pub(crate) unsafe fn handle_context_menu(
         for (i, action) in actions.iter().enumerate() {
             let label = match action {
                 DriveBarAction::Unmount(_) => crate::fl!("menu-unmount-drive"),
+                DriveBarAction::DisconnectNetwork(_) => crate::fl!("menu-disconnect-network-drive"),
                 DriveBarAction::Eject(_) => crate::fl!("menu-eject-drive"),
             };
             builder = builder.add_item(i + 1, &label);
@@ -183,6 +193,13 @@ pub(crate) unsafe fn handle_context_menu(
                 };
                 let message = match action {
                     DriveBarAction::Unmount(letter) => AppMessage::UnmountDriveRequested { letter },
+                    DriveBarAction::DisconnectNetwork(letter) => {
+                        AppMessage::DisconnectNetworkDriveRequested {
+                            letter,
+                            force: false,
+                            expected: None,
+                        }
+                    }
                     DriveBarAction::Eject(drive_root) => AppMessage::EjectDriveRequested {
                         drive: std::path::PathBuf::from(drive_root),
                     },
@@ -332,25 +349,41 @@ mod tests {
         let none = |_: char| false;
         let only_e_subst = |c: char| c == 'E';
         // 選択なし
-        assert!(context_actions(&drives(), None, only_e, none).is_empty());
+        assert!(context_actions(&drives(), None, only_e, none, none).is_empty());
         // どちらでもない（C）
-        assert!(context_actions(&drives(), Some(0), only_e, none).is_empty());
+        assert!(context_actions(&drives(), Some(0), only_e, none, none).is_empty());
         // 取り外し可で subst でない → Eject のみ
         assert_eq!(
-            context_actions(&drives(), Some(1), only_e, none),
+            context_actions(&drives(), Some(1), only_e, none, none),
             vec![DriveBarAction::Eject("E:\\".to_string())]
         );
         // subst かつ取り外し可 → Unmount のみ（Eject は出さない）
         assert_eq!(
-            context_actions(&drives(), Some(1), only_e, only_e_subst),
+            context_actions(&drives(), Some(1), only_e, only_e_subst, none),
             vec![DriveBarAction::Unmount('E')]
         );
         // subst で取り外し不可 → Unmount のみ
         assert_eq!(
-            context_actions(&drives(), Some(1), none, only_e_subst),
+            context_actions(&drives(), Some(1), none, only_e_subst, none),
+            vec![DriveBarAction::Unmount('E')]
+        );
+        // ネットワークドライブ → 切断のみ（#1378）。ネットワークドライブは取り外し対象に
+        // ならないが、判定が両方立っても切断を優先する
+        let only_e_network = |c: char| c == 'E';
+        assert_eq!(
+            context_actions(&drives(), Some(1), none, none, only_e_network),
+            vec![DriveBarAction::DisconnectNetwork('E')]
+        );
+        assert_eq!(
+            context_actions(&drives(), Some(1), only_e, none, only_e_network),
+            vec![DriveBarAction::DisconnectNetwork('E')]
+        );
+        // subst が先（subst の実体がネットワーク上でも、文字そのものは subst）
+        assert_eq!(
+            context_actions(&drives(), Some(1), none, only_e_subst, only_e_network),
             vec![DriveBarAction::Unmount('E')]
         );
         // 範囲外
-        assert!(context_actions(&drives(), Some(2), only_e, only_e_subst).is_empty());
+        assert!(context_actions(&drives(), Some(2), only_e, only_e_subst, none).is_empty());
     }
 }
