@@ -5205,6 +5205,20 @@ fn child_for_listing_item_of_a_search_hit_is_the_row_location() {
     );
 }
 
+/// サーバーだけの `\\HOST`（#1489）は共有ルートと同じく「ルートの場所」——削除・改名・転送の
+/// 対象にしない。std では相対扱いなので、`is_absolute()` 前提の判定だけだと抜ける。
+#[test]
+fn bare_server_is_a_root_location() {
+    for s in [r"\\h", r"\\h\", "//h"] {
+        assert!(
+            VirtualPath::Physical(PathBuf::from(s)).is_root_location(),
+            "{s}"
+        );
+    }
+    assert!(VirtualPath::Physical(PathBuf::from(r"\\h\s")).is_root_location());
+    assert!(!VirtualPath::Physical(PathBuf::from(r"\\h\s\sub")).is_root_location());
+}
+
 /// シェルの「ネットワーク」一覧の行（`\\HOST`, #1489）は、名前で join せず行の値そのものへ入る。
 /// join に落ちるとネットワークノードの下のシェルパスになり、サーバーの共有一覧へ届かない。
 #[test]

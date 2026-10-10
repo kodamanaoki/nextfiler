@@ -451,10 +451,12 @@ impl KeyboardHandler {
         IdCloudResolve::Resolved(target)
     }
 
-    /// UNC の場所（`input`）へ移動する前の SMB の下ごしらえ（#1489）。**UNC を開く入口はすべて
-    /// ここを通す**——アドレスバー・移動先ダイアログ・一覧の行（[`open_directory_listing_item`]）・
-    /// ツリーの選択。入口ごとに書くと、資格情報ダイアログへの導線が入口の数だけ欠ける
-    /// （#1489 以前は前の 2 つにしか無く、ネットワーク一覧から開いた共有は素のエラーになった）。
+    /// UNC の場所（`input`）へ移動する前の SMB の下ごしらえ（#1489）。**利用者が明示的に UNC を
+    /// 開く入口はすべてここを通す**——アドレスバー・移動先ダイアログ・一覧の行
+    /// （[`open_directory_listing_item`]）。入口ごとに書くと、資格情報ダイアログへの導線が入口の
+    /// 数だけ欠ける（#1489 以前は前の 2 つにしか無く、ネットワーク一覧から開いた共有は素の
+    /// エラーになった）。ツリーの選択は通さない（矢印キーで通過するだけで UI を止めない。
+    /// 理由は `treeview_notify_handler::handle_selection_changed`）。
     ///
     /// - サーバーだけ（`\\HOST`）は接続を要しない。共有の列挙は一覧のジョブで背景に走る。
     /// - 共有（`\\server\share` 以下）は [`Self::ensure_smb_connected`] で繋ぐ。資格情報が要れば
@@ -464,18 +466,17 @@ impl KeyboardHandler {
     /// [`open_directory_listing_item`]: crate::presentation::windows::listview_notify_handler::open_directory_listing_item
     /// [`ModalDialogKind::SmbConnect`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::SmbConnect
     pub(crate) fn preflight_unc(window: HWND, input: &str) -> UncPreflight {
-        let normalized = input.replace('/', "\\");
-        let pb = PathBuf::from(&normalized);
-        if crate::domain::virtual_path::unc_server_root(&pb).is_some() {
-            return UncPreflight::Proceed;
-        }
-        let Some((server, share)) = SmbConnectionManager::parse_unc(&pb) else {
-            crate::presentation::error_notification::ErrorPresenter::post_message(
-                window,
-                &crate::fl!("unc-path-missing-share-title"),
-                &crate::fl!("unc-path-missing-share"),
-            );
-            return UncPreflight::Failed;
+        let (server, share) = match classify_unc(input) {
+            UncTarget::Server => return UncPreflight::Proceed,
+            UncTarget::Share { server, share } => (server, share),
+            UncTarget::Invalid => {
+                crate::presentation::error_notification::ErrorPresenter::post_message(
+                    window,
+                    &crate::fl!("unc-path-missing-share-title"),
+                    &crate::fl!("unc-path-missing-share"),
+                );
+                return UncPreflight::Failed;
+            }
         };
         match Self::ensure_smb_connected(window, &server, &share) {
             SmbStep::Connected => UncPreflight::Proceed,
@@ -1423,6 +1424,32 @@ pub(crate) enum UncPreflight {
     DialogPosted,
 }
 
+/// UNC 入力の振り分け（[`KeyboardHandler::preflight_unc`] の純粋部分, #1489）。
+#[derive(Debug, PartialEq, Eq)]
+enum UncTarget {
+    /// 共有名の無いサーバー（`\\HOST`）。接続は要らない。
+    Server,
+    /// 共有ルートまたはその配下。この共有へ繋いでから移動する。
+    Share { server: String, share: String },
+    /// どちらでもない（`\\` だけ等）。
+    Invalid,
+}
+
+/// 分解は `unc_share_parts`（`Prefix::UNC | VerbatimUNC`）。一覧・ツリーが通す判定
+/// （`unc_share_root`）と同じ関数に揃える——`SmbConnectionManager::parse_unc` は
+/// `\\?\UNC\…` を受けず、ピン留め等の行が「共有名が無い」で止まっていた。
+fn classify_unc(input: &str) -> UncTarget {
+    let normalized = input.replace('/', "\\");
+    let pb = PathBuf::from(&normalized);
+    if crate::domain::virtual_path::unc_server_root(&pb).is_some() {
+        return UncTarget::Server;
+    }
+    match crate::domain::virtual_path::unc_share_parts(&pb) {
+        Some((server, share)) => UncTarget::Share { server, share },
+        None => UncTarget::Invalid,
+    }
+}
+
 /// UNC 自動接続の入口の関門（#1376）。接続済みなら `Some(Connected)` でプローブしない。
 /// 未接続で到達不能なら `Some(Failed)`（接続を試みずに終える）。`None` は従来の接続へ進む
 /// （到達可・不明）。
@@ -1516,6 +1543,24 @@ fn resolve_cloud_display_path(
 
 #[cfg(test)]
 mod tests {
+    /// サーバーだけは接続しない／共有は（verbatim でも）分解して接続へ／それ以外は無効（#1489）。
+    #[test]
+    fn classify_unc_routes_server_share_and_invalid() {
+        use super::{UncTarget, classify_unc};
+        let share = |s: &str, h: &str| UncTarget::Share {
+            server: s.to_string(),
+            share: h.to_string(),
+        };
+        assert_eq!(classify_unc(r"\\nas"), UncTarget::Server);
+        assert_eq!(classify_unc("//nas/"), UncTarget::Server);
+        assert_eq!(classify_unc(r"\\nas\share"), share("nas", "share"));
+        assert_eq!(classify_unc(r"\\nas\share\sub"), share("nas", "share"));
+        assert_eq!(classify_unc("//nas/share"), share("nas", "share"));
+        // 一覧・ツリーの判定（`unc_share_root`）が受ける綴りは、ここでも共有として受ける。
+        assert_eq!(classify_unc(r"\\?\UNC\nas\share"), share("nas", "share"));
+        assert_eq!(classify_unc(r"\\"), UncTarget::Invalid);
+    }
+
     /// 接続済みならプローブしない／未接続で到達不能なら Failed／それ以外は従来の接続へ。
     #[test]
     fn smb_gate_gates_on_reachability() {

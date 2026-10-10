@@ -194,6 +194,15 @@ impl TreeController {
             for path in &paths_to_expand {
                 let h_item = if let Some(h) = Self::find_tree_item_by_virtual_path(state, path) {
                     h
+                } else if crate::domain::virtual_path::unc_server_root(&path.to_path_buf())
+                    .is_some()
+                {
+                    // サーバー `\\HOST` がネットワークの子に居ない（#1489）——IP や FQDN で入力した、
+                    // ネットワーク探索が無効、シェルが別の綴り（大文字の NetBIOS 名）で返した等。
+                    // ネットワークを取り直してもまず現れず、取り直しはシェルの Function Discovery
+                    // 列挙（数秒）と、展開中のサーバーの下を畳む `set_children` を伴う。追随では
+                    // 触らず、ハイライトが付かないだけにする。
+                    continue;
                 } else {
                     // 親ノードを展開して子を追加（非同期）
                     if let Some(parent_path) = path.parent()
@@ -278,8 +287,14 @@ impl TreeController {
                 // 折りたたみ永続化が毎回上書きされてしまう（既定カレントの `C:\` で「ドライブ」が
                 // 必ず再展開される）。折りたたみ中のセクション配下がカレントのときはツリー上の
                 // ハイライトが隠れるだけで、一覧表示には影響しない。
+                // シェルの「ネットワーク」ノード（#1489）も見出しと同じ扱い。UNC の祖先チェーンの
+                // 先頭に来るので、ここで展開すると UNC へ移るたびに畳んだネットワークが開く。
                 let is_section = crate::application::navigator::is_section_root(
                     &path.to_path_buf().to_string_lossy(),
+                ) || matches!(
+                    path,
+                    VirtualPath::Shell(s)
+                        if s == crate::domain::virtual_path::NETWORK_SHELL_PARSING_NAME
                 );
                 let skip_section = is_section && sections == SectionExpansion::Keep;
                 if path != &current_vpath

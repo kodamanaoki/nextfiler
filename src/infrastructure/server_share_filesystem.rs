@@ -57,16 +57,17 @@ impl Drop for EnumHandle {
     }
 }
 
-/// 列挙した `lpRemoteName`（`\\HOST\share`）から共有名を取り出す。`\\HOST\` 接頭（大小無視）
-/// でない・共有名が空・共有名が区切りを含む（配下の階層）ものは `None`。
-fn share_name_of(remote_name: &str, host: &str) -> Option<String> {
-    let prefix = format!(r"\\{host}\");
-    let head = remote_name.get(..prefix.len())?;
-    if !head.eq_ignore_ascii_case(&prefix) {
-        return None;
-    }
-    let share = &remote_name[prefix.len()..];
-    (!share.is_empty() && !share.contains(['\\', '/'])).then(|| share.to_string())
+/// 列挙した `lpRemoteName`（`\\HOST\share`）から共有名を取り出す。`\\` で始まらない・ホストか
+/// 共有名が空・共有名が区切りを含む（配下の階層）ものは `None`。
+///
+/// ホスト部は照合しない。WNet が入力と違う綴り（大小違い・FQDN を NetBIOS 名へ寄せた形）で
+/// 返すと、照合した場合は全行が捨てられて「空」と見分けがつかなくなる。列挙したのは入力の
+/// ホストなので、行の場所は呼び出し側が入力のホストで組み立てる。
+fn share_name_of(remote_name: &str) -> Option<String> {
+    let rest = remote_name.strip_prefix(r"\\")?;
+    let (host, share) = rest.split_once('\\')?;
+    (!host.is_empty() && !share.is_empty() && !share.contains(['\\', '/']))
+        .then(|| share.to_string())
 }
 
 /// `\\host` の共有（ディスク）を WNet で列挙して、名前の昇順（大小無視）で返す。
@@ -132,7 +133,7 @@ fn enumerate_shares(host: &str, cancel: Option<&AtomicBool>) -> Result<Vec<FileI
                 continue;
             }
             let remote = unsafe { entry.lpRemoteName.to_string() }.unwrap_or_default();
-            let Some(share) = share_name_of(&remote, host) else {
+            let Some(share) = share_name_of(&remote) else {
                 continue;
             };
             items.push(FileItem::new(
@@ -225,16 +226,16 @@ mod tests {
     }
 
     #[test]
-    fn share_name_of_filters_foreign_and_nested_names() {
-        assert_eq!(share_name_of(r"\\H\Docs", "h").as_deref(), Some("Docs"));
-        assert_eq!(share_name_of(r"\\h\", "h"), None);
-        assert_eq!(share_name_of(r"\\h", "h"), None);
-        assert_eq!(share_name_of(r"\\other\Docs", "h"), None);
-        assert_eq!(share_name_of(r"\\h\a\b", "h"), None);
-        assert_eq!(
-            share_name_of(r"\\サーバー\共有", "サーバー").as_deref(),
-            Some("共有")
-        );
+    fn share_name_of_takes_the_single_share_segment() {
+        assert_eq!(share_name_of(r"\\H\Docs").as_deref(), Some("Docs"));
+        // ホスト部の綴りが入力と違っても（FQDN → NetBIOS 名など）捨てない。
+        assert_eq!(share_name_of(r"\\NAS\Docs").as_deref(), Some("Docs"));
+        assert_eq!(share_name_of(r"\\h\"), None);
+        assert_eq!(share_name_of(r"\\h"), None);
+        assert_eq!(share_name_of(r"\\\Docs"), None);
+        assert_eq!(share_name_of(r"\\h\a\b"), None);
+        assert_eq!(share_name_of(r"h\Docs"), None);
+        assert_eq!(share_name_of(r"\\サーバー\共有").as_deref(), Some("共有"));
     }
 
     /// 実 `\\127.0.0.1` を列挙する。環境依存（管理共有しか無い・SMB が無効など）なので、

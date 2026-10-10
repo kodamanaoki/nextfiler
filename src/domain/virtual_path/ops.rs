@@ -418,6 +418,9 @@ impl VirtualPathOps for VirtualPath {
                 super::is_pseudo_root_path(p)
                     // ドライブルート（`C:\`）と UNC 共有ルート（WSL ディストロ含む）。
                     || (p.is_absolute() && p.parent().is_none())
+                    // サーバーだけの `\\HOST`（#1489）。std では相対扱いで上の判定を抜けるが、
+                    // 共有ルートと同じく入れ物であって項目ではない（削除・改名・転送の対象外）。
+                    || super::unc_server_root(p).is_some()
             }
             Self::GoogleDrive { segments } => segments
                 .last()

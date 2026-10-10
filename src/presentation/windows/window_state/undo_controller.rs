@@ -3102,7 +3102,7 @@ pub(crate) fn tree_node_parent_location(node: &VirtualPath) -> Option<VirtualPat
     node.parent().filter(|p| {
         // サーバーだけの UNC（`\\server`）とシェルの「ネットワーク」ノードも実フォルダーでは
         // ないので戻し先にしない（UNC 共有ルートの親がサーバーになった, #1489）。
-        !matches!(p, VirtualPath::Shell(_))
+        !matches!(p, VirtualPath::Shell(s) if s == crate::domain::virtual_path::NETWORK_SHELL_PARSING_NAME)
             && !matches!(p, VirtualPath::Physical(pb)
                 if pb.to_string_lossy().contains("://")
                     || crate::domain::virtual_path::unc_server_root(pb).is_some())

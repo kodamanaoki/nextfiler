@@ -340,8 +340,7 @@ mod tests {
     /// #2107 / #1489: 一般の UNC 共有ルートのパンくずに「ドライブ」セクションは無い。先頭は
     /// ネットワークノード、次がサーバー（`\\server`）で、共有ルートのラベルは `file_name()` が
     /// `None` なので `address_bar_path()` の綴り `\\server\share` に落ちる（`C:\` と同じ経路）。
-    ///
-    /// ネットワークノード自身のラベル（現状は解析名がそのまま出る）は本テストの対象外。
+    /// ネットワークノード自身のラベルはローカライズ名（`shell-network`）で、解析名を出さない。
     #[test]
     fn unc_share_segments_end_with_the_share_root_with_its_full_spelling() {
         let path = VirtualPath::from_string(r"\\server\share\folder");
@@ -372,7 +371,7 @@ mod tests {
         assert_eq!(
             segments[2].target,
             VirtualPath::from_string(r"\\server\share\"),
-            "先頭セグメントのクリック先は共有ルート自身（末尾 \\ 付き。Path::parent() の形）"
+            "共有のセグメントのクリック先は共有ルート自身（末尾 \\ 付き。Path::parent() の形）"
         );
         assert_eq!(segments.last().unwrap().target, path);
     }
