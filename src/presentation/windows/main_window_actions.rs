@@ -708,6 +708,18 @@ fn tree_subst_drive_letter(vpath: &VirtualPath) -> Option<char> {
     crate::infrastructure::dos_device::subst_target(letter).map(|_| letter)
 }
 
+/// ツリーのノードの vpath がネットワークドライブ（接続中か、永続割り当ての未接続）のルートなら、
+/// その文字を返す（#1378）。
+///
+/// `WNetGetConnectionW` は接続情報を引くだけでサーバーへは問い合わせないので、右クリックのたびに
+/// 引いてよい。
+fn tree_network_drive_letter(vpath: &VirtualPath) -> Option<char> {
+    let letter = tree_drive_root_letter(vpath)?;
+    crate::infrastructure::network_drive::drive_connection(letter)
+        .is_network()
+        .then_some(letter)
+}
+
 /// ツリーのノードの vpath が取り外し可能なドライブのルート（`E:\`）なら、そのルートを返す（#1495）。
 ///
 /// 取り外し可否はキャッシュ読みだけ（I/O 無し）。ドライブセクション直下かの構造判定は
@@ -1675,6 +1687,15 @@ impl MainWindowActions {
                         // マウント解除（#1414）。subst ドライブは実体側が取り外し可能でも
                         // 取り外しを出さない（取り外しの判定より前に置く）。
                         Some((menu::IDM_UNMOUNT_DRIVE, crate::fl!("menu-unmount-drive")))
+                    } else if tree_network_drive_letter(&vpath).is_some()
+                        && TreeController::is_drives_section_node(state, node)
+                    {
+                        // ネットワークドライブの切断（#1378）。ネットワークドライブは取り外しの
+                        // 対象にならないので、取り外しとは排他。
+                        Some((
+                            menu::IDM_DISCONNECT_NETWORK_DRIVE,
+                            crate::fl!("menu-disconnect-network-drive"),
+                        ))
                     } else if tree_ejectable_drive_root(&vpath).is_some()
                         && TreeController::is_drives_section_node(state, node)
                     {
@@ -1779,6 +1800,13 @@ impl MainWindowActions {
                                 .and_then(|(_, vpath)| tree_drive_root_letter(vpath))
                         })
                         .flatten();
+                    // ネットワークドライブの切断（#1378）も同じく押したノードの文字で運ぶ。
+                    let disconnect_letter = (cmd == menu::IDM_DISCONNECT_NETWORK_DRIVE)
+                        .then(|| {
+                            data.as_ref()
+                                .and_then(|(_, vpath)| tree_drive_root_letter(vpath))
+                        })
+                        .flatten();
                     if is_user_command
                         && let Some((user_entries, vpath)) = data
                         && let Some(entry) = user_entries.entry_for_command_id(cmd)
@@ -1796,6 +1824,15 @@ impl MainWindowActions {
                                 crate::presentation::windows::main_window::app_message::post_app_message(
                                     window,
                                     crate::presentation::windows::main_window::app_message::AppMessage::UnmountDriveRequested { letter },
+                                );
+                            }
+                            return;
+                        }
+                        if cmd == menu::IDM_DISCONNECT_NETWORK_DRIVE {
+                            if let Some(letter) = disconnect_letter {
+                                crate::presentation::windows::main_window::app_message::post_app_message(
+                                    window,
+                                    crate::presentation::windows::main_window::app_message::AppMessage::DisconnectNetworkDriveRequested { letter, force: false },
                                 );
                             }
                             return;
