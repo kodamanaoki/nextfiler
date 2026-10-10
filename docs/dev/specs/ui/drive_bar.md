@@ -74,6 +74,8 @@ pub struct DriveBar {
 
 **選択中のドライブが `subst` で張られたもの（#1414）なら、代わりに「マウント解除」を出します。** 判定は `dos_device::subst_target`（`QueryDosDeviceW` は I/O をしない）。実体側のドライブが取り外し可能でも subst の行では取り外しを出しません（ツリーと同じ）。選ばれたら `AppMessage::UnmountDriveRequested { letter }` を投函し、`DriveMountController::unmount` に合流します。出す項目は純関数 `context_actions` が決めます。
 
+**選択中のドライブがネットワークドライブ（#1378）なら「ネットワークドライブの切断」を出します。** 判定は `network_drive::drive_connection`（`WNetGetConnectionW` は接続情報を引くだけでサーバーへ問い合わせない）で、接続中に加えてサーバーへ繋がっていない永続割り当て（1201）も対象です。`subst` の判定が先です。選ばれたら `AppMessage::DisconnectNetworkDriveRequested { letter, force: false }` を投函し、`NetworkDriveController::disconnect` に合流します。
+
 ---
 
 ## 6. 空き容量の表示（#881）
@@ -137,7 +139,7 @@ hover の出入りは短いフェードで繋ぎます（#682。入場 167ms / �
 | `WM_MOUSEMOVE` / `WM_MOUSELEAVE` | hover 追跡。hover 開始で空き容量ツールチップを張り替える（#881） |
 | `WM_TIMER`（ID 1） | hover フェードのコマ送り（#682）。進行中だけ張る |
 | `WM_LBUTTONDOWN` | ドロップダウンを開く |
-| `WM_CONTEXTMENU` | 選択中のドライブが `subst` なら「マウント解除」（#1414）、そうでなく取り外し可能なら「ドライブの安全な取り外し」（#1495）のメニューを出す。どちらでもなければ何も出さない |
+| `WM_CONTEXTMENU` | 選択中のドライブが `subst` なら「マウント解除」（#1414）、ネットワークドライブなら「ネットワークドライブの切断」（#1378）、どちらでもなく取り外し可能なら「ドライブの安全な取り外し」（#1495）のメニューを出す。どれでもなければ何も出さない |
 | `WM_KEYDOWN` / `WM_GETDLGCODE` | 下矢印 / F4 / Space / Enter でドロップダウンを開く |
 | `WM_SETFOCUS` / `WM_KILLFOCUS` | フォーカス枠の表示 |
 
