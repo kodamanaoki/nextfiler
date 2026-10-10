@@ -789,24 +789,26 @@ fn distinguishing_suffixes(paths: &[&Path], accept: impl Fn(&[String]) -> bool) 
 
 /// 表示名が同じ行（大小無視）にだけ、区別がつく最短のパス片を ` (…)` で添える（#2553）。
 /// 衝突しない行は変えない。添えた名前が別の行の元の名前（`pCloud - Photos (a)` という同期フォルダー
-/// など）とぶつかる長さは使わず、さらに伸ばす。結果は表示名（大小無視）→パスの順に並べ直す。
+/// など）や、先に処理した別グループで添えた名前とぶつかる長さは使わず、さらに伸ばす（グループは
+/// 名前順に処理するので結果は入力順によらない）。結果は表示名（大小無視）→パスの順に並べ直す。
 pub(crate) fn disambiguate_duplicate_names(mut folders: Vec<SyncedFolder>) -> Vec<SyncedFolder> {
-    let mut groups: std::collections::HashMap<String, Vec<usize>> =
-        std::collections::HashMap::new();
+    let mut groups: std::collections::BTreeMap<String, Vec<usize>> =
+        std::collections::BTreeMap::new();
     for (i, f) in folders.iter().enumerate() {
         groups.entry(f.name.to_lowercase()).or_default().push(i);
     }
-    let originals: std::collections::HashSet<String> = groups.keys().cloned().collect();
-    for idx in groups.into_values().filter(|g| g.len() > 1) {
+    // 使用中の名前（大小無視）。元の名前すべてと、添え終えた名前を積む。
+    let mut taken: std::collections::HashSet<String> = groups.keys().cloned().collect();
+    for (base, idx) in groups.into_iter().filter(|(_, g)| g.len() > 1) {
         let paths: Vec<&Path> = idx.iter().map(|&i| folders[i].path.as_path()).collect();
-        let base = folders[idx[0]].name.to_lowercase();
         let suffixes = distinguishing_suffixes(&paths, |labels| {
             labels
                 .iter()
-                .all(|l| !originals.contains(&format!("{base} ({})", l.to_lowercase())))
+                .all(|l| !taken.contains(&format!("{base} ({})", l.to_lowercase())))
         });
         for (&i, suffix) in idx.iter().zip(suffixes) {
             folders[i].name = format!("{} ({suffix})", folders[i].name);
+            taken.insert(folders[i].name.to_lowercase());
         }
     }
     folders.sort_by_key(|f| (f.name.to_lowercase(), path_key(&f.path)));
@@ -1003,6 +1005,32 @@ mod tests {
             ]
         );
         assert_eq!(out[0].path, PathBuf::from(r"E:\Photos (a)"));
+    }
+
+    /// 別々の同名グループで添えた名前同士もぶつけない（PR レビュー指摘の例）。
+    /// `pCloud - Photos` 群は `(a) (b)` / `(x)`、`pCloud - Photos (a)` 群は `(b)` / `(c)` を
+    /// 最短として選びうるが、それだと `pCloud - Photos (a) (b)` が 2 行になる。
+    #[test]
+    fn disambiguate_avoids_collisions_between_generated_names() {
+        let input = vec![
+            folder("pCloud - Photos", r"C:\a) (b\Photos"),
+            folder("pCloud - Photos", r"D:\x\Photos"),
+            folder("pCloud - Photos (a)", r"E:\b\Photos (a)"),
+            folder("pCloud - Photos (a)", r"F:\c\Photos (a)"),
+        ];
+        let out = disambiguate_duplicate_names(input.clone());
+        let mut seen = std::collections::HashSet::new();
+        for f in &out {
+            assert!(
+                seen.insert(f.name.to_lowercase()),
+                "表示名が重複: {:?}",
+                names(&out)
+            );
+        }
+        // 入力順によらず同じ結果になる。
+        let mut reversed = input;
+        reversed.reverse();
+        assert_eq!(disambiguate_duplicate_names(reversed), out);
     }
 
     /// 要素へ分けると同じになる（途中の `.` は要素から消える）組はフルパスで区別する。
