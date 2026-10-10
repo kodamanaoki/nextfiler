@@ -947,7 +947,8 @@ mod tests {
     /// 上）で起きる。ここで `cancel` へ倒すと開いた直後に消える——実機の main で、離した 12ms 後に
     /// 消えるのを測った。
     ///
-    /// 判定（`release_target`）だけでなく、離しの処理が**閉じる経路を持たないこと**も縛る。
+    /// `release_target(None)` の表明は型からほぼ自明で、退行を止めるのは後半の走査。判定
+    /// （`release_target`）だけでなく、離しの処理が**閉じる経路を持たないこと**を縛る。
     /// モーダルループは HWND 無しでは回せないので、#1410 と同じく書き方の側で見る（コメントは
     /// 落とす）。
     #[test]
@@ -974,6 +975,20 @@ mod tests {
             !code.contains("cancel(") && !code.contains("finished"),
             "`on_button_up` に閉じる経路がある。押下で開くドロップダウンが離した直後に閉じる（#2556）:\n{code}"
         );
+        // 綴りの禁止だけだと、閉じる処理を別名のヘルパーへ包めば素通りする。呼んでよいのは
+        // 位置の判定と、項目の実行（`activate`。項目の上でしか呼ばれない）だけに限る。
+        const ALLOWED: [&str; 3] = ["level_at", "hit", "activate"];
+        for call in code.split("self.").skip(1) {
+            let name: String = call
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            assert!(
+                ALLOWED.contains(&name.as_str()),
+                "`on_button_up` が `self.{name}` を呼んでいる。離しで閉じる経路になりうる（#2556）。\
+                 呼んでよいのは {ALLOWED:?} だけ:\n{code}"
+            );
+        }
     }
 
     /// 項目の上での離しはその項目を実行し（押したまま移って離すドラッグ選択もこれ）、項目で
