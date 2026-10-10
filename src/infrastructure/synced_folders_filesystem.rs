@@ -20,8 +20,11 @@
 //!    `%LOCALAPPDATA%\Google\DriveFS\root_preference_sqlite.db` の `roots` テーブル
 //!    （`title` / `last_seen_absolute_path`）なので、OS 同梱の `winsqlite3.dll` で読み取り専用に開く
 //!    （WAL モードで DriveFS が開いたままでも直接読めることを実測済み）。ストリーミングの仮想
-//!    ドライブ（`G:`）は「ドライブ」側に出るので対象外。DriveFS がリムーバブル装置として拾い利用者が
-//!    「無視」したメディア（`media.ignored = 1`。実測で pCloud の `P:\`）の root も対象外。
+//!    ドライブ（`G:`）は「ドライブ」側に出る。DriveFS はストリーミングの My Drive を `roots` に
+//!    登録せず（ミラーからストリーミングへ切り替えると root が消える）、仮想ドライブ配下のフォルダーは
+//!    「マイパソコン」へ追加できない（「ファイル システムがサポートされていない」）ので、除外条件は
+//!    要らない（2026-10-10 実測、#2546）。DriveFS がリムーバブル装置として拾い利用者が
+//!    「無視」したメディア（`media.ignored = 1`。実測で pCloud の `P:\`）の root は対象外。
 //!    アンインストール後に DB と実フォルダーが
 //!    残っても出さないよう、本体 `GoogleDriveFS.exe` の存在を先に確かめる。
 //! 4. **Box Drive**（補助、#2468）: 旧来の作りの Box Drive は Cloud Files に乗らず、同期ルート
@@ -422,14 +425,18 @@ mod winsqlite {
 }
 
 /// Google Drive for desktop の DB の `roots` から読む SQL（列は `title`, `last_seen_absolute_path`）。
-/// 置き場所（`media`）がストリーミングの仮想ドライブ（実測で `fs_type = 10`。ローカルディスクは 4）の
-/// 行は「ドライブ」側に出るので除く。DriveFS がリムーバブル装置として拾って利用者が「無視」した
-/// メディア（`ignored = 1`。実測で pCloud の `P:\`）の root も同期先ではないので除く。
-/// `media` に対応行が無い root は残す。列の無い（形の違う）DB は表が無いときと同じく空になる
-/// （除外条件を落とした SQL へ読み直すと、書き込み中の BUSY でも無視したメディアが出てしまう）。
+/// DriveFS がリムーバブル装置として拾って利用者が「無視」した置き場所（`media.ignored = 1`。実測で
+/// pCloud の `P:\`）の root は同期先ではないので除く。`media` に対応行が無い root は残す。
+/// 列の無い（形の違う）DB は表が無いときと同じく空になる（除外条件を落とした SQL へ読み直すと、
+/// 書き込み中の BUSY でも無視したメディアが出てしまう）。
+///
+/// `media.fs_type` では絞らない（#2546）。値は OS が返すファイルシステム名の写し（NTFS = 4、
+/// FAT / FAT32 / exFAT = 2、DriveFS = 10）で、ストリーミングの仮想ドライブ `G:` は起動直後だけ 10 に
+/// なり、同じ起動中に OS 側の FAT32 が読まれて 2 へ上書きされる（実測、2026-10-10）。しかも
+/// DriveFS はその仮想ドライブに root を置かない（モジュール doc）ので、除く対象が無い。
 const GOOGLE_DRIVE_ROOTS_SQL: &str = "SELECT r.title, r.last_seen_absolute_path FROM roots r \
      LEFT JOIN media m ON m.media_id = r.media_id \
-     WHERE COALESCE(m.fs_type, 0) <> 10 AND COALESCE(m.ignored, 0) = 0";
+     WHERE COALESCE(m.ignored, 0) = 0";
 
 /// UI スレッドで呼ばれるので、DriveFS の書き込み中に待つのはこの程度まで。
 const GOOGLE_DRIVE_BUSY_MS: i32 = 200;
@@ -926,12 +933,14 @@ mod tests {
              fs_type INTEGER NOT NULL, ignored BOOL NOT NULL)",
             "CREATE TABLE roots (root_id INTEGER PRIMARY KEY, media_id TEXT NOT NULL, \
              title TEXT NOT NULL, last_seen_absolute_path TEXT NOT NULL)",
-            // `ignored`: 実測（2026-10-09）で pCloud の `P:\` が fs_type 2・ignored 1 で登録されていた。
-            "INSERT INTO media VALUES ('local', 'C:\\', 4, 0), ('stream', 'G:\\', 10, 0), \
-             ('ignored', 'P:\\', 2, 1)",
+            // 実測（2026-10-10）の形。ストリーミングの仮想ドライブ `G:` は起動ごとに media 行が増え、
+            // fs_type は起動直後の 10 と、その後 OS の FAT32 で上書きされた 2 が混在する。どちらにも
+            // root は載らない（#2546）。`ignored`: 実測（2026-10-09）で pCloud の `P:\` が
+            // fs_type 2・ignored 1 で登録されていた。
+            "INSERT INTO media VALUES ('local', 'C:\\', 4, 0), ('stream-old', 'G:\\', 2, 0), \
+             ('stream-new', 'G:\\', 10, 0), ('ignored', 'P:\\', 2, 1)",
             "INSERT INTO roots (media_id, title, last_seen_absolute_path) VALUES \
              ('local', 'マイドライブ', 'C:\\Users\\a\\マイドライブ'), \
-             ('stream', 'マイドライブ', 'G:\\マイドライブ'), \
              ('ignored', 'pCloud Drive', 'P:\\'), \
              ('unknown', 't', '\\\\?\\D:\\t')",
         ] {
@@ -973,10 +982,9 @@ mod tests {
              fs_type INTEGER NOT NULL)",
             "CREATE TABLE roots (root_id INTEGER PRIMARY KEY, media_id TEXT NOT NULL, \
              title TEXT NOT NULL, last_seen_absolute_path TEXT NOT NULL)",
-            "INSERT INTO media VALUES ('local', 'C:\\', 4), ('stream', 'G:\\', 10)",
+            "INSERT INTO media VALUES ('local', 'C:\\', 4), ('stream', 'G:\\', 2)",
             "INSERT INTO roots (media_id, title, last_seen_absolute_path) VALUES \
-             ('local', 'マイドライブ', 'C:\\Users\\a\\マイドライブ'), \
-             ('stream', 'マイドライブ', 'G:\\マイドライブ')",
+             ('local', 'マイドライブ', 'C:\\Users\\a\\マイドライブ')",
         ] {
             assert!(w.exec(sql), "{sql}");
         }
