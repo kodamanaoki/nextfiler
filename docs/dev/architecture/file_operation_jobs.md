@@ -384,9 +384,11 @@ pub struct JobContext<'a> {
   `cross_fs_copy_items` の各経路へ `&mut` で注入する。これにより「すべて上書き/スキップ」状態が
   ジョブ内の全グループ・全 FS を跨いで一貫する。
 - `cross_fs_copy_items` は **項目単位の結果**（`ItemOutcome`: `Copied { dest }` /
-  `Converted { dest }` / `CopiedPartial { dest }` / `Skipped` / `Failed`）を記録して返す。これは履歴登録・Undo の基盤。
-  `MoveJob` はこの記録を使って **完全コピー（`Copied`）した項目のみ** を出所 FS から削除するため、
-  部分失敗時に未コピー項目を消さない。`CopiedPartial`（配下に競合スキップされた項目が残る
+  `Converted { dest }` / `Landed { dest }` / `CopiedPartial { dest }` / `Skipped` / `Failed`）を記録して返す。これは履歴登録・Undo の基盤。
+  `MoveJob` はこの記録を使って **残らず運んだ（`Copied` / `Landed`）項目のみ** を出所 FS から削除するため、
+  部分失敗時に未コピー項目を消さない。`Landed`（宛先の既存フォルダーへ結合した・トップレベルの
+  ファイルを［上書き］した, #2532）は運び残しが無いので出所を消すが、Undo の記録では既存物への
+  着地（`TransferUndoInfo::overwritten`）として扱い、取り消せる項目にしない。`CopiedPartial`（配下に競合スキップされた項目が残る
   ディレクトリ）と `Converted`（変換して書き出した項目 #1874）は削除対象から除外する。判定は
   `sources_safe_to_delete` の 1 本。
   - **`Converted` を `CopiedPartial` に畳まない**（PR#1884 レビュー P2）。畳むと 2 つの帰結が同時に

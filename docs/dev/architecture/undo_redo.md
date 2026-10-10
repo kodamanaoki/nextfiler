@@ -157,7 +157,8 @@ Application   JobManager (job_manager.rs)
 
 - **上書きが発生した**（`overwrote`）。上書きは Explorer 同様 OS が処理し旧内容が失われるため、
   Undo で復元できない（#576 で「事前退避してアプリで復元」を撤回し OS 任せへ回帰）。
-- **部分失敗・スキップ・部分コピー**（`cross_fs_copy_items` の `ItemOutcome` が `Copied` 以外）。
+- **部分失敗・スキップ・部分コピー・既存物への着地**（`cross_fs_copy_items` の `ItemOutcome` が
+  `Copied` / `Converted` 以外）。
 - 複数の src_fs グループに跨る、宛先件数が一致しない、などの捕捉不整合。
 
 出所が複数 FS に跨る転送（横断集約一覧 `pinned://` からの一括操作, #1644）は、`clean` を落とすのに加えて
@@ -402,7 +403,10 @@ copy/move ジョブは実行中に `TransferUndoAccumulator`（`jobs.rs`）で�
   `overwritten` に積み、`clean = false` / `overwrote = true` にする——ネイティブ転送の
   `TransferDest.overwrote` と同じ扱いで、移動の Undo / Redo の分割（`split_move`）がその項目を
   記録から外す。ID ベースの宛先（`requires_create_before_write`）は同名を新しく作るか作成に失敗する
-  ので確かめない。
+  ので確かめない。**前向きの FS 跨ぎ移動では、着地が 1 件でもあればジョブ全体が取り消せない**
+  （成功は `build_transfer_record` が `Opaque` に、途中失敗は `overwrote` で
+  `build_partial_transfer_record` が部分記録を作らない）——ネイティブ転送の結合と同じ扱いで、
+  同じジョブの新しく運んだ項目も Undo の対象から外れる。
 - 上書きは `TransferDest.overwrote`（ネイティブ）と `ConflictResolver::overwrote()`（ストリーミング）で
   検出する。集約結果を `finish` が `JobContext.transfer_undo` へ書き出し、`notify_complete` →
   `CompletePayload.transfer_undo` として UI へ運ばれる。
