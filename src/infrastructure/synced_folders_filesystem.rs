@@ -22,6 +22,16 @@
 //!    出し続ける（他の Cloud Files 系と同じ）。ローカルに同期したフォルダーはクラウド全体の側で
 //!    ショートカット（`.lnk`）に置き換わるので、同期先をクラウド全体の外に置いた実測の範囲では 2 件の中身は
 //!    重ならない。
+//!    SeaDrive（Seafile の仮想ドライブ。2.0 以降）もここに載るので専用の検出器は要らない（#2473、
+//!    3.0.26 で実測）。登録はアカウントごとに `seadrive!<サーバー URL>!<アカウント>`（キー名に `/` を含む）で、
+//!    `DisplayNameResource` はリソース参照でなく生の `SeaDrive`、パスは `seadriveRoot`
+//!    （`HKCU\Software\SeaDrive\Seafile Drive Client\Settings`。全アカウント共通の親）配下の
+//!    アカウント別フォルダー。登録は起動のたびに作り直され、終了しても残り（OneDrive と同じく一覧に
+//!    出続ける）、アカウント削除（トークン失効時の自動削除も同じ経路）とアンインストールで消える。
+//!    3.x にログアウトは無く、アカウントの「Delete」がサインアウトに当たる（削除後に終了しても登録は
+//!    戻らない）。`seadriveRoot` とフォルダーはアンインストール後も残るので、検出源には使わない。
+//!    表示名はアカウントによらず `SeaDrive` なので、複数アカウントでは同名の行がパス順に並ぶ
+//!    （併合はパスでしか重ねない。複数アカウントは未実測）。
 //! 2. **Dropbox の `info.json`**（補助）: Dropbox は Cloud Files に乗らない版があるため、
 //!    `info.json` の `personal` / `business` を読む。保存先は公式に `%LOCALAPPDATA%\Dropbox\` と
 //!    `%APPDATA%\Dropbox\` の 2 通りあるので両方を読む（同じパスは併合で 1 件になる）。
@@ -894,6 +904,23 @@ mod tests {
                 "display: {display:?}"
             );
         }
+    }
+
+    /// `@` で始まらない `DisplayNameResource` はリソース参照でなく表示名そのもの（SeaDrive は
+    /// `SeaDrive` を生で書く。#2473 で実測）。前後の空白は落とし、空白だけなら `None`（呼び出し側の
+    /// `select_user_sync_roots` がフォルダー名へ送る。そちらは `select_falls_back_to_folder_name` が守る）。
+    #[test]
+    fn resolve_display_name_passes_plain_text_through() {
+        assert_eq!(
+            resolve_display_name("SeaDrive"),
+            Some("SeaDrive".to_string())
+        );
+        assert_eq!(
+            resolve_display_name("  SeaDrive \t"),
+            Some("SeaDrive".to_string())
+        );
+        assert_eq!(resolve_display_name(""), None);
+        assert_eq!(resolve_display_name("   "), None);
     }
 
     #[test]
