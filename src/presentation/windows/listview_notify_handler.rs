@@ -623,6 +623,24 @@ pub(crate) fn open_directory_listing_item(
     item: &crate::domain::FileItem,
 ) {
     let item_path = item.path.to_string_lossy();
+    // UNC の共有ルート（サーバーの共有一覧・ピン留めの行など、#1489）は、アドレスバーと同じ
+    // SMB の下ごしらえを通す。素で移動すると、資格情報の要る共有が接続ダイアログでなく
+    // 列挙エラーで終わる。
+    if crate::domain::virtual_path::unc_share_root(&item.path).is_some() {
+        use crate::presentation::keyboard::navigation::UncPreflight;
+        if let UncPreflight::Proceed =
+            crate::presentation::keyboard::KeyboardHandler::preflight_unc(window, &item_path)
+        {
+            NavigationController::navigate_to_path(
+                state,
+                window,
+                pane_index,
+                VirtualPath::Physical(item.path.clone()),
+                Some(String::new()),
+            );
+        }
+        return;
+    }
     match synthetic_listing(state, pane_index) {
         Some(SyntheticListing::OneDriveRoot) => {
             handle_onedrive_root_child_activated(state, window, pane_index, &item_path);

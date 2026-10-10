@@ -349,7 +349,8 @@ SharePoint URL として誤解釈される。これを防ぐため共有リン�
 | `Physical("C:\foo\bar")` | `Some(Physical("C:\foo"))` |
 | `Physical("C:\")` | `Some(Physical("drives://"))` — 「ドライブ」セクションへ (#656) |
 | `Physical(r"\\wsl.localhost\Ubuntu")` / `Physical(r"\\wsl$\Ubuntu")` | `Some(Physical("wsl://"))` — 「WSL」セクションへ (#658) |
-| `Physical(r"\\server\share")`（WSL 以外の UNC 共有ルート） | `None` — `drives://` はドライブレターしか含まず共有を含まない「偽の階層」なので、`is_root_location` と同じ「ルートに親は無い」側に揃える (#2107) |
+| `Physical(r"\\server\share")`（WSL 以外の UNC 共有ルート） | `Some(Physical(r"\\server"))` — その共有を持つサーバーの共有一覧へ (#1489。#2107 では `None`) |
+| `Physical(r"\\server")`（共有名の無いサーバー） | `Some(Shell("::{F02C1A0D-…}"))` — ツリー末尾の「ネットワーク」ノードへ (#1489) |
 | `Physical("drives://" 等の疑似ルート)` | `None` — `://` 入り Physical に親はない |
 | `Archive { internal: "folder/file.txt" }` | `Some(Archive { internal: "folder" })` |
 | `Archive { internal: "folder" }` | `Some(Archive { internal: "" })` — アーカイブルートへ |
@@ -374,8 +375,11 @@ URL バリアントの `parent()` は decode → セグメント除去 → encod
 共有（`\\wsl.localhost\Ubuntu` 等）はツリーの「WSL」セクション配下に属するので、他の判定より手前で
 拾って `wsl://` へ繋ぐ（判定は `virtual_path/wsl.rs` の `is_wsl_distro_root`。`\\wsl.localhost\` と
 旧来の `\\wsl$\` の双方を大小無視で受理する）。それ以外の一般の UNC 共有ルート（`\\server\share`、
-先頭コンポーネントが `Prefix::UNC` / `Prefix::VerbatimUNC`）には親が無い（`None`、#2107）——`drives://`
-はドライブレターしか含まないため、共有ルートをそこへ繋ぐと「偽の階層」ができてしまう。ドライブルート
+先頭コンポーネントが `Prefix::UNC` / `Prefix::VerbatimUNC`）の親はサーバー `\\server`（#1489）、
+`\\server` の親はネットワークノード——`drives://` はドライブレターしか含まないため、共有ルートを
+そこへ繋ぐと「偽の階層」ができてしまう（#2107 はこれを避けて親なしにしていた。#1489 でサーバーの
+共有一覧が開けるようになり、本来の階層へ繋いだ）。`\\server` は std では `Prefix::UNC` にならず相対扱い
+なので、判定は `virtual_path::unc_server_root` が持ち、`Path::parent()` より手前で捌く。ドライブルート
 （`C:\`、`Prefix::Disk` / `Prefix::VerbatimDisk`）だけが従来どおり「ドライブ」セクション
 （`drives://`）へ繋がる。
 

@@ -15,6 +15,9 @@ impl PathResolver {
         if let VirtualPath::Physical(p) = &path
             && p.is_relative()
             && (p.starts_with("\\") || p.starts_with("/"))
+            // サーバーだけの UNC（`\\server`）は std では相対扱いだが絶対の場所（#1489）。
+            // 連結すると `\\server\share\server` になる。
+            && crate::domain::virtual_path::unc_server_root(p).is_none()
             && let VirtualPath::Physical(current_p) = base
             && let Some(Component::Prefix(prefix)) = current_p.components().next()
         {
@@ -35,6 +38,16 @@ mod tests {
 
     fn phys(s: &str) -> VirtualPath {
         VirtualPath::Physical(PathBuf::from(s))
+    }
+
+    // #1489: サーバーだけの UNC は現在地の UNC 接頭辞に連結されない
+    #[test]
+    fn normalize_bare_server_is_not_root_relative() {
+        let result = PathResolver::normalize(&phys(r"\\server\share"), phys(r"\\server"));
+        assert_eq!(result, phys(r"\\server"));
+        // 通常のルート相対パスは従来どおり補完される。
+        let result = PathResolver::normalize(&phys(r"\\server\share"), phys(r"\foo"));
+        assert_eq!(result, phys(r"\\server\share\foo"));
     }
 
     // 基本的な `..` 解決

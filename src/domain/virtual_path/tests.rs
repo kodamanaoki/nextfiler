@@ -344,6 +344,23 @@ fn test_boundary_conditions() {
 
 // #958: ドライブ相対パス（ルート区切り `\` を欠く `X:` / `X:foo`）を
 // ドライブルート基準の絶対パスへ揃える。
+/// #1489: サーバーだけの UNC は `\server`（先頭の `\` を 1 つ失った別の場所）へ畳まれない。
+#[test]
+fn normalize_path_buf_keeps_bare_server_unc() {
+    for raw in [r"\\server", r"\\server\", "//server", "//server/"] {
+        assert_eq!(
+            normalize_path_buf(Path::new(raw)),
+            PathBuf::from(r"\\server"),
+            "{raw}"
+        );
+    }
+    // 共有以下は従来どおり。
+    assert_eq!(
+        normalize_path_buf(Path::new(r"\\server\share\a\..\b")),
+        PathBuf::from(r"\\server\share\b"),
+    );
+}
+
 #[test]
 fn test_normalize_path_buf_drive_relative() {
     // ドライブレター単独 → ドライブルート
@@ -2866,25 +2883,25 @@ fn test_parent_wsl_distribution_share_root() {
     );
 }
 
-/// #2107: 一般の UNC 共有ルート（`\\server\share`）に親は無い。
+/// #1489（#2107 を置き換え）: 一般の UNC 共有ルート（`\\server\share`）の親は、その共有を
+/// 持つサーバー `\\server`。
 ///
-/// 以前は `Path::parent()` が `None` を返す絶対パスをすべて「ドライブ直下」とみなし、
-/// `drives://`（ドライブレターしか含まない「偽の階層」）を親として返していた。
-/// `is_root_location` は既に `p.is_absolute() && p.parent().is_none()` で共有ルートを
-/// root と判定しており、`parent()` 側だけが食い違っていた。
+/// #2107 では `Path::parent()` が `None` を返す絶対パスをドライブ直下とみなして `drives://`
+/// （ドライブレターしか含まない「偽の階層」）を返す退行を避けるため親なしにしていた。
+/// サーバーの共有一覧ができたので、親は `drives://` ではなくサーバーになる。
 #[test]
-fn test_parent_unc_share_root_has_no_parent() {
-    for raw in [
-        r"\\server\share",
-        r"\\server\share\",
-        "//server/share",
-        r"\\サーバー\共有",
-        r"\\?\UNC\server\share",
+fn parent_of_unc_share_root_is_its_server() {
+    for (raw, server) in [
+        (r"\\server\share", r"\\server"),
+        (r"\\server\share\", r"\\server"),
+        ("//server/share", r"\\server"),
+        (r"\\サーバー\共有", r"\\サーバー"),
+        (r"\\?\UNC\server\share", r"\\server"),
     ] {
         assert_eq!(
             VirtualPath::Physical(PathBuf::from(raw)).parent(),
-            None,
-            "{raw} の parent() は None（drives:// は共有を含まない偽の階層）"
+            Some(VirtualPath::Physical(PathBuf::from(server))),
+            "{raw} の parent() はサーバー {server}（drives:// ではない）"
         );
     }
     // 共有ルート配下は通常どおり 1 段上のディレクトリ。
@@ -2899,13 +2916,45 @@ fn test_parent_unc_share_root_has_no_parent() {
         Some(VirtualPath::Physical(PathBuf::from("drives://"))),
         "C:\\ の parent() は従来どおり drives:// セクション"
     );
-    // 退行確認: WSL ディストリビューション共有ルートは UNC 判定より先に wsl:// へ拾われる
-    // （判定順の退行検出）。
+}
+
+/// #1489: サーバーだけの `\\server` の親はツリー末尾のシェル「ネットワーク」ノード。
+#[test]
+fn parent_of_server_root_is_network_node() {
+    for raw in [r"\\server", r"\\server\", "//server", r"\\サーバー"] {
+        assert_eq!(
+            VirtualPath::Physical(PathBuf::from(raw)).parent(),
+            Some(VirtualPath::Shell(
+                super::NETWORK_SHELL_PARSING_NAME.to_string()
+            )),
+            "{raw} の parent() はネットワークノード"
+        );
+    }
+}
+
+/// #1489: WSL ディストリビューション共有ルートの親は、一般の UNC 共有ルートの新しい親
+/// （サーバー）に奪われず `wsl://` セクションのまま（判定順の退行検出）。
+#[test]
+fn wsl_distro_root_parent_still_wsl_section() {
     assert_eq!(
         VirtualPath::Physical(PathBuf::from(r"\\wsl.localhost\Ubuntu")).parent(),
         Some(VirtualPath::Physical(PathBuf::from("wsl://"))),
         "WSL ディストリビューション共有ルートの parent() は wsl:// セクション"
     );
+}
+
+/// #1489: `\\server` の `file_name()` はホスト名（`Path::file_name()` が既に返す）。
+#[test]
+fn file_name_of_server_root_is_host() {
+    for (raw, host) in [(r"\\server", "server"), (r"\\サーバー", "サーバー")] {
+        assert_eq!(
+            VirtualPath::Physical(PathBuf::from(raw))
+                .file_name()
+                .as_deref(),
+            Some(host),
+            "{raw}"
+        );
+    }
 }
 
 /// #2107: 一般の UNC 共有ルートの `file_name()` は `C:\` と同じく `None`。
@@ -5153,6 +5202,31 @@ fn child_for_listing_item_of_a_search_hit_is_the_row_location() {
     assert_eq!(
         local.child_for_listing_item(r"C:\Work\Sub\Hit", "Hit"),
         VirtualPath::Physical(PathBuf::from(r"C:\Work\Sub\Hit"))
+    );
+}
+
+/// サーバーだけの `\\HOST`（#1489）は共有ルートと同じく「ルートの場所」——削除・改名・転送の
+/// 対象にしない。std では相対扱いなので、`is_absolute()` 前提の判定だけだと抜ける。
+#[test]
+fn bare_server_is_a_root_location() {
+    for s in [r"\\h", r"\\h\", "//h"] {
+        assert!(
+            VirtualPath::Physical(PathBuf::from(s)).is_root_location(),
+            "{s}"
+        );
+    }
+    assert!(VirtualPath::Physical(PathBuf::from(r"\\h\s")).is_root_location());
+    assert!(!VirtualPath::Physical(PathBuf::from(r"\\h\s\sub")).is_root_location());
+}
+
+/// シェルの「ネットワーク」一覧の行（`\\HOST`, #1489）は、名前で join せず行の値そのものへ入る。
+/// join に落ちるとネットワークノードの下のシェルパスになり、サーバーの共有一覧へ届かない。
+#[test]
+fn child_for_listing_item_of_a_network_host_is_the_bare_server() {
+    let network = VirtualPath::Shell(super::NETWORK_SHELL_PARSING_NAME.to_string());
+    assert_eq!(
+        network.child_for_listing_item(r"\\NAS", "NAS"),
+        VirtualPath::Physical(PathBuf::from(r"\\NAS"))
     );
 }
 

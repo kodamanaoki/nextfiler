@@ -53,6 +53,13 @@ fn raw_segment_label(segment: &VirtualPath) -> String {
         return name;
     }
 
+    // ツリー末尾の「ネットワーク」ノード。`\\server` の親としてチェーンの先頭に現れる（#1489）。
+    // 解析名（`::{F02C…}`）がそのままラベルに出ないよう、ツリーと同じ名前を引く。
+    if matches!(segment, VirtualPath::Shell(s) if s == crate::domain::virtual_path::NETWORK_SHELL_PARSING_NAME)
+    {
+        return crate::fl!("shell-network");
+    }
+
     if let VirtualPath::Physical(p) = segment
         && p.to_string_lossy().contains("://")
     {
@@ -330,25 +337,41 @@ mod tests {
         assert!(!drive.label.is_empty());
     }
 
-    /// #2107: 一般の UNC 共有ルートは `parent()` が親を返さないため、パンくずは共有ルート
-    /// から始まる（先頭に「ドライブ」セクションは無い）。共有ルートのラベルは `file_name()`
-    /// が `None` なので `address_bar_path()` の綴り `\\server\share` に落ちる（`C:\` と同じ経路）。
+    /// #2107 / #1489: 一般の UNC 共有ルートのパンくずに「ドライブ」セクションは無い。先頭は
+    /// ネットワークノード、次がサーバー（`\\server`）で、共有ルートのラベルは `file_name()` が
+    /// `None` なので `address_bar_path()` の綴り `\\server\share` に落ちる（`C:\` と同じ経路）。
+    /// ネットワークノード自身のラベルはローカライズ名（`shell-network`）で、解析名を出さない。
     #[test]
-    fn unc_share_segments_start_at_the_share_root_with_its_full_spelling() {
+    fn unc_share_segments_end_with_the_share_root_with_its_full_spelling() {
         let path = VirtualPath::from_string(r"\\server\share\folder");
         let segments = build_segments(&path);
 
         let labels: Vec<&str> = segments.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(
-            labels,
-            vec![r"\\server\share", "folder"],
-            "先頭に「ドライブ」セクションは無く、共有ルート自身から始まる"
+            labels.len(),
+            4,
+            "ネットワーク > サーバー > 共有 > folder: {labels:?}"
         );
-        assert!(!segments[0].label.is_empty());
+        assert!(
+            !labels[0].starts_with("::{"),
+            "ネットワークノードのラベルが解析名のまま: {:?}",
+            labels[0]
+        );
+        assert!(!labels[0].is_empty());
+        assert_eq!(
+            labels[1..],
+            ["server", r"\\server\share", "folder"],
+            "「ドライブ」セクションは無い"
+        );
         assert_eq!(
             segments[0].target,
+            VirtualPath::Shell(crate::domain::virtual_path::NETWORK_SHELL_PARSING_NAME.to_string()),
+        );
+        assert_eq!(segments[1].target, VirtualPath::from_string(r"\\server"));
+        assert_eq!(
+            segments[2].target,
             VirtualPath::from_string(r"\\server\share\"),
-            "先頭セグメントのクリック先は共有ルート自身（末尾 \\ 付き。Path::parent() の形）"
+            "共有のセグメントのクリック先は共有ルート自身（末尾 \\ 付き。Path::parent() の形）"
         );
         assert_eq!(segments.last().unwrap().target, path);
     }

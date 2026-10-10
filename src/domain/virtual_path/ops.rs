@@ -88,21 +88,26 @@ impl VirtualPathOps for VirtualPath {
                     // `None` を返すため、下の判定順が逆だとパンくず・ツリー同期が WSL を
                     // 一般の UNC 共有ルート（下の分岐、親なし）扱いにしてしまう。
                     Some(Self::Physical(std::path::PathBuf::from("wsl://")))
+                } else if super::unc_server_root(p).is_some() {
+                    // サーバーだけの `\\HOST`（#1489）の親はツリー末尾の「ネットワーク」ノード。
+                    // `Path::parent()` は `\\HOST` に対しても `\` 相当を返すので、必ず
+                    // `p.parent()` より前で捌く（後ろだとルート `\` へ上がってしまう）。
+                    Some(Self::Shell(super::NETWORK_SHELL_PARSING_NAME.to_string()))
                 } else if let Some(parent) = p.parent() {
                     Some(Self::Physical(parent.to_path_buf()))
-                } else if self.is_smb() {
-                    // 一般の UNC 共有ルート（`\\server\share`）に親は無い（#2107）。
-                    // `Path::parent()` は `None` を返すが、`drives://` はドライブレターしか
-                    // 含まない「偽の階層」なので、`is_root_location`（`p.is_absolute() &&
-                    // p.parent().is_none()`）と同じ扱いへ揃える。SharePoint / OneDrive / SFTP の
-                    // ルートと同じ「ルートに親は無い」側に付く。副次的にツリー同期が
-                    // `drives://` を再列挙しなくなる。
+                } else if let Some((server, _share)) = super::unc_share_parts(p) {
+                    // 一般の UNC 共有ルート（`\\server\share`）の親は、その共有を持つサーバー
+                    // `\\server`（#1489。#2107 では親なしだった）。`Path::parent()` は共有ルートで
+                    // `None` を返すが、`drives://` はドライブレターしか含まない「偽の階層」
+                    // なのでそちらへは繋がない。`\\server` の親は上の分岐でネットワークノードへ
+                    // 繋がる。
                     //
-                    // UNC かどうかは `is_smb()`（先頭コンポーネントの `Prefix::UNC |
-                    // VerbatimUNC`）の 1 本に寄せる。文字列ではなく `Prefix` 種別で見るので
-                    // `//server/share` も `\\サーバー\共有` も同じ枝に乗り、UNC prefix は暗黙の
-                    // ルートを持つため `is_absolute()` の再確認は要らない。
-                    None
+                    // サーバー名は `Prefix::UNC | VerbatimUNC` の server 部から取る。文字列では
+                    // なく `Prefix` 種別で見るので `//server/share` も `\\サーバー\共有` も
+                    // `\\?\UNC\server\share` も同じ枝に乗る。
+                    Some(Self::Physical(std::path::PathBuf::from(format!(
+                        r"\\{server}"
+                    ))))
                 } else if p.is_absolute() && p.components().next().is_some() {
                     // ドライブ直下（C:\ 等）の親は「ドライブ」セクション（#656）
                     Some(Self::Physical(std::path::PathBuf::from("drives://")))
@@ -413,6 +418,9 @@ impl VirtualPathOps for VirtualPath {
                 super::is_pseudo_root_path(p)
                     // ドライブルート（`C:\`）と UNC 共有ルート（WSL ディストロ含む）。
                     || (p.is_absolute() && p.parent().is_none())
+                    // サーバーだけの `\\HOST`（#1489）。std では相対扱いで上の判定を抜けるが、
+                    // 共有ルートと同じく入れ物であって項目ではない（削除・改名・転送の対象外）。
+                    || super::unc_server_root(p).is_some()
             }
             Self::GoogleDrive { segments } => segments
                 .last()
@@ -597,6 +605,9 @@ impl VirtualPathOps for VirtualPath {
             // WSL の共有ルート（`\\wsl.localhost\Ubuntu`）は `Path::file_name()` が `None` に
             // なるため、フレンドリ名（ディストリビューション名）へフォールバックする。
             // 無いとパンくずの末尾が生の UNC 文字列になる（#658）。
+            //
+            // サーバーだけの `\\HOST`（#1489）は `Path::file_name()` が既にホスト名を返す
+            // （`file_name_of_server_root_is_host` が固定）。
             //
             // 一般の UNC 共有ルート（`\\server\share`）は `C:\` と同じく `None` のまま変えない
             // （#2107）。消費側（パンくずの `segment_label` / タブ名は FS の `get_display_name` /

@@ -636,6 +636,7 @@ placeholder-loading = Loading…
 placeholder-empty-folder = This folder is empty
 placeholder-no-filter-match = No items match the filter
 placeholder-no-search-results = No items match your search
+placeholder-no-network-hosts = No computers found on the network. Network discovery may be turned off. Type \\servername in the address bar to open a server directly
 placeholder-listing-error = Couldn't list this folder: { $reason }
 # プレビューペイン（#795）
 preview-loading = Loading…

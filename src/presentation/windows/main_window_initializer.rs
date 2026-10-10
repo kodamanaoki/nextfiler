@@ -440,7 +440,7 @@ impl MainWindowInitializer {
         // 5) ネットワーク / 6) ごみ箱 — 単独シェルノードのまま末尾配置。
         let shell_tail_roots: [(&str, String); 2] = [
             (
-                "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}",
+                crate::domain::virtual_path::NETWORK_SHELL_PARSING_NAME,
                 crate::fl!("shell-network"),
             ),
             (

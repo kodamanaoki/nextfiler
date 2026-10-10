@@ -288,6 +288,12 @@ fn handle_selection_changed(state: &mut WindowState, window: windows::Win32::Fou
         return;
     }
 
+    // UNC の共有ルートでも SMB の下ごしらえ（`preflight_unc`）は**掛けない**（#1489）。選択の
+    // 変化は矢印キーで通り過ぎるだけでも起き、未接続の共有ごとに到達性の判定（最大で予算ぶん）と
+    // 接続が UI スレッドで走り、資格情報の要る共有では通過するたびに接続ダイアログが出る。
+    // 列挙は背景ジョブなので、繋がらなければ一覧のエラーになるだけ。資格情報の入力は一覧の
+    // 行を開く（Enter / ダブルクリック）かアドレスバーから。
+
     // item_map から VirtualPath を直接使用することで表示名（name）が保持される。
     // 描画・履歴登録は handle_list_dir_complete に集約。
     if state.ui.search_state.is_searching {

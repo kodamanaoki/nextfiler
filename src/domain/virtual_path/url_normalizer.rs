@@ -314,6 +314,12 @@ pub fn normalize_path_buf(path: &Path) -> PathBuf {
     if is_pseudo_root_path(path) {
         return path.to_path_buf();
     }
+    // サーバーだけの UNC（`\\server`, #1489）は components だとルート + 1 名前に分解され、
+    // 下の組み立てが `\server` へ畳んでしまう（先頭の `\\` を失い別の場所になる）。
+    // `\\server` の綴りに揃えて返す（末尾区切り・`//` の表記ゆれもここで畳む）。
+    if let Some(host) = super::unc_server_root(path) {
+        return PathBuf::from(format!(r"\\{host}"));
+    }
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {

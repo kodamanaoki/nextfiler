@@ -42,7 +42,7 @@ Infrastructure 層
 ダイアログは **`AppMessage::ShowModalDialog(ModalDialogKind::SmbConnect { .. })` を投函してから**開く（#1940）。メニューの腕もアドレスバー Enter も `&mut WindowState` を握っている最中で、`run_modal_loop` はその借用と重なるため。
 
 ```
-NetworkHandler::post_modal(ModalDialogKind::SmbConnect { .. })   ← メニュー / アドレスバー Enter / 移動先ダイアログ
+NetworkHandler::post_modal(ModalDialogKind::SmbConnect { .. })   ← メニュー / KeyboardHandler::preflight_unc（§9.3）
     ↓ 配送（ここで借用は 1 つも生きていない）
 NetworkHandler::open_smb_connect()
     ↓
@@ -434,9 +434,68 @@ TCP 445 へ予算内（既定 2500ms、[設定](../operations/configuration.md) 
 | 起動時の存在確認（`startup_tabs` のプローブ） | メイン | ネットワークパスは確かめず「在る」とする。欠落は非同期列挙の失敗処理に任せる |
 | argv の分類（`command_from_args`） | メイン（窓の前） | 到達不能なら `is_dir()` を呼ばずフォルダー扱い |
 | タブのアイコン（`icon_helper::get_tab_icon`。タブを足すたび） | UI | ネットワーク越しのパスは実体へ `SHGetFileInfoW` を掛けず、ドライブルートは標準のネットワークドライブアイコン、それ以外は属性だけの汎用フォルダーアイコンにする。実パスの問い合わせはシェルが `WNetGetResourceInformationW` 経由で各ネットワークプロバイダー（WebDAV の WinHTTP を含む）へ回し、到達不能なら約 21 秒返らない（復元タブ・argv のタブで窓ごと止まっていたのはここ。停止中のスタックで実測）。到達性の判定は掛けない（判定の予算ぶんでもタブ 1 枚ごとに UI が待つため） |
-| アドレスバー / 移動先ダイアログの UNC 自動接続（`ensure_smb_connected`） | UI | 未接続なら `WNetAddConnection2W` の前に判定し、到達不能なら通知して終える（UI は最大で予算ぶん待つ）。**判定できない（名前解決が遅い）ホストと 445 を拒否するホスト（拒否が返るまで約 2 秒）では、その待ちが接続の前に上乗せされる**——判定のキャッシュで入り直すたびには繰り返さない |
+| UNC を開く入口の自動接続（`preflight_unc` → `ensure_smb_connected`。アドレスバー・移動先ダイアログ・一覧の共有行、§9.3） | UI | 未接続なら `WNetAddConnection2W` の前に判定し、到達不能なら通知して終える（UI は最大で予算ぶん待つ）。**判定できない（名前解決が遅い）ホストと 445 を拒否するホスト（拒否が返るまで約 2 秒）では、その待ちが接続の前に上乗せされる**——判定のキャッシュで入り直すたびには繰り返さない |
 
 ツリーの展開（`TreeExpansionJob`）は対象外（ワーカーで動き UI を止めない）。
 
 列挙の失敗の見せ方は従来どおり: 表示中の場所（新規タブ・更新）ならエラーのプレースホルダー、
 別の場所への移動なら元の一覧を残して通知だけ出す（#897）。
+
+---
+
+## 9. ネットワークのブラウズ（#1489）
+
+ツリー末尾のシェルの「ネットワーク」ノード → サーバー（`\\HOST`）→ 共有（`\\HOST\share`）と辿れる。
+
+### 9.1 ホストの発見はシェルに任せる
+
+ホストの一覧はシェルの「ネットワーク」フォルダー（`::{F02C1A0D-…}`、`NETWORK_SHELL_PARSING_NAME`）を
+`ShellFileSystem` で列挙したもの（Explorer の「ネットワーク」と同じ。発見は OS の Function Discovery
+＝WSD / NetBIOS などが担う）。`NetServerEnum` や `WNetOpenEnum` でワークグループを辿る方式は、SMB1 の
+コンピューターブラウザーに依存し、Windows 11 では `net view` が 9.9 秒待って 6118
+（`ERROR_NO_BROWSER_SERVERS_FOUND`）になる（実測）ので使わない。
+
+ネットワーク探索が無効（Public プロファイル等）だと一覧は 0 件になる。そのときはプレースホルダー
+`NoNetworkHosts`（`placeholder-no-network-hosts`）で、探索が無効の可能性とアドレスバーへ `\\サーバー名` を
+入れて直接開く道を示す（空フォルダーと区別するため）。
+
+### 9.2 サーバーの共有一覧（`ServerShareFileSystem`）
+
+`\\HOST`（共有名なし）だけを扱う読み取り専用 FS
+（[`src/infrastructure/server_share_filesystem.rs`](../../../../src/infrastructure/server_share_filesystem.rs)）。
+`WNetOpenEnumW(RESOURCE_GLOBALNET, RESOURCETYPE_DISK)` でディスク共有を列挙し、行は `\\HOST\share` の
+フォルダー。IPC$ と隠し共有（`$` 終わり）は WNet が返さない。実測: 既知の NAS で 8ms、存在しないホストは
+約 2.7 秒後に 1707。一覧はジョブ（ワーカー）で取り、UI スレッドでは呼ばない（ツリーの隠しファイル再取得
+`refresh_tree_path` も `\\HOST` は飛ばす）。
+
+- Rust の `std::path` は `\\HOST` を `Prefix::UNC` にしない（`is_smb()` 偽・相対扱い）。形の判定は
+  `virtual_path::unc_server_root` を単一ソースにし、ルーター（`ServerSharesSchemeProvider`、Local より前）・
+  ツリー展開のフォールバック・正規化（`normalize_path_buf` が `\server` に畳まない）・ルート相対連結
+  （`PathResolver::normalize`）がこれを見る。
+- 親子: `\\HOST\share` の親は `\\HOST`、`\\HOST` の親はネットワークノード（#2107 の「共有ルートに親なし」を
+  改めた）。WSL の共有ルートの親は従来どおり `wsl://`。
+
+### 9.3 共有を開く前の接続（`preflight_unc`）
+
+利用者が明示的に UNC を開く入口——アドレスバー・移動先ダイアログ・一覧の行（`open_directory_listing_item`）——は
+すべて `KeyboardHandler::preflight_unc` を通る。共有の分解は一覧の判定と同じ `unc_share_parts`
+（`\\?\UNC\…` も受ける）。
+
+| 入力 | 扱い |
+| --- | --- |
+| `\\HOST` | そのまま移動（接続は要らない。列挙は背景） |
+| 共有ルート / 共有以下 | `ensure_smb_connected`（§8 の判定 → 自動接続）。資格情報が要れば `SmbConnect` を投函し、接続後に入力の深さへ移動 |
+| それ以外（`\\` だけ等） | `unc-path-missing-share` を通知 |
+
+一覧は**共有ルートちょうど**（`unc_share_root`。WSL は除く）の行だけを通す。配下のフォルダーは
+共有が既に開けている前提で素通しする。
+
+**ツリーの選択は通さない。** 選択の変化は矢印キーで通過するだけでも起き、未接続の共有ごとに到達性の判定と
+接続が UI スレッドで走り、資格情報の要る共有では通過のたびに接続ダイアログが出るため。ツリーから開いた
+共有が繋がらなければ一覧のエラー表示になる（列挙は背景ジョブ）。
+
+ツリーの追随（`sync_tree_to_current`）は、ネットワークノードをセクション見出しと同じく展開しない。
+`\\HOST` がネットワークの子に居ない（IP・FQDN での入力、探索が無効、シェルが別の綴りで返す）ときは
+ネットワークを取り直さず、ハイライトが付かないだけにする。
+
+`\\HOST` は共有ルートと同じく「ルートの場所」（`is_root_location`）で、削除・改名・転送の対象にならない。

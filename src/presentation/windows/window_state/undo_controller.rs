@@ -3099,8 +3099,14 @@ pub(crate) fn source_parent_location(
 /// セクション疑似ルート（`drives://` / `cloud://` 等, #656）が親になるルート級ノードは、
 /// 実 FS のディレクトリを親にできないので `None`。
 pub(crate) fn tree_node_parent_location(node: &VirtualPath) -> Option<VirtualPath> {
-    node.parent()
-        .filter(|p| !matches!(p, VirtualPath::Physical(pb) if pb.to_string_lossy().contains("://")))
+    node.parent().filter(|p| {
+        // サーバーだけの UNC（`\\server`）とシェルの「ネットワーク」ノードも実フォルダーでは
+        // ないので戻し先にしない（UNC 共有ルートの親がサーバーになった, #1489）。
+        !matches!(p, VirtualPath::Shell(s) if s == crate::domain::virtual_path::NETWORK_SHELL_PARSING_NAME)
+            && !matches!(p, VirtualPath::Physical(pb)
+                if pb.to_string_lossy().contains("://")
+                    || crate::domain::virtual_path::unc_server_root(pb).is_some())
+    })
 }
 
 /// 転送の項目列を、記録した配置ごと組み直す（#1645 / #1479 / #2030）。`paths` を引ける形で
@@ -7356,8 +7362,8 @@ mod tests {
             Some(VirtualPath::Physical(PathBuf::from("C:\\src")))
         );
 
-        // UNC 共有ルートは parent() 自体が None（#2107）。#2086 の「ルート級として断る」は
-        // この経路で成立している。
+        // UNC 共有ルートの親はサーバー `\\server`（#1489。#2107 では parent() 自体が None）。
+        // サーバールートは実フォルダーでないので戻し先にしない（#2086 の「ルート級として断る」）。
         let unc_share_root = VirtualPath::Physical(PathBuf::from(r"\\server\share"));
         assert_eq!(tree_node_parent_location(&unc_share_root), None);
     }

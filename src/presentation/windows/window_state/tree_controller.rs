@@ -194,6 +194,15 @@ impl TreeController {
             for path in &paths_to_expand {
                 let h_item = if let Some(h) = Self::find_tree_item_by_virtual_path(state, path) {
                     h
+                } else if crate::domain::virtual_path::unc_server_root(&path.to_path_buf())
+                    .is_some()
+                {
+                    // サーバー `\\HOST` がネットワークの子に居ない（#1489）——IP や FQDN で入力した、
+                    // ネットワーク探索が無効、シェルが別の綴り（大文字の NetBIOS 名）で返した等。
+                    // ネットワークを取り直してもまず現れず、取り直しはシェルの Function Discovery
+                    // 列挙（数秒）と、展開中のサーバーの下を畳む `set_children` を伴う。追随では
+                    // 触らず、ハイライトが付かないだけにする。
+                    continue;
                 } else {
                     // 親ノードを展開して子を追加（非同期）
                     if let Some(parent_path) = path.parent()
@@ -278,8 +287,14 @@ impl TreeController {
                 // 折りたたみ永続化が毎回上書きされてしまう（既定カレントの `C:\` で「ドライブ」が
                 // 必ず再展開される）。折りたたみ中のセクション配下がカレントのときはツリー上の
                 // ハイライトが隠れるだけで、一覧表示には影響しない。
+                // シェルの「ネットワーク」ノード（#1489）も見出しと同じ扱い。UNC の祖先チェーンの
+                // 先頭に来るので、ここで展開すると UNC へ移るたびに畳んだネットワークが開く。
                 let is_section = crate::application::navigator::is_section_root(
                     &path.to_path_buf().to_string_lossy(),
+                ) || matches!(
+                    path,
+                    VirtualPath::Shell(s)
+                        if s == crate::domain::virtual_path::NETWORK_SHELL_PARSING_NAME
                 );
                 let skip_section = is_section && sections == SectionExpansion::Keep;
                 if path != &current_vpath
@@ -1081,8 +1096,14 @@ impl TreeController {
             return;
         }
         // ローカル / Shell パスのフォールバック
-        let fs = if VirtualPath::is_shell_parsing_name(&path.to_string_lossy()) {
+        let fs: Arc<dyn FileSystem> = if VirtualPath::is_shell_parsing_name(&path.to_string_lossy())
+        {
             state.services.shell_fs.clone()
+        } else if crate::domain::virtual_path::unc_server_root(path).is_some() {
+            // サーバーだけの `\\HOST`（「ネットワーク」ノードの子）は共有を WNet で列挙する。
+            // ローカル FS の `FindFirstFileW("\\HOST\*")` では共有が出ない（#1489）。
+            // ツリーはルーターを持たないので、ルーターの provider と同じ FS をここで選ぶ。
+            Arc::new(crate::infrastructure::server_share_filesystem::ServerShareFileSystem::new())
         } else {
             state.services.file_system.clone()
         };
@@ -1561,6 +1582,14 @@ impl TreeController {
     }
 
     pub fn refresh_tree_path(state: &mut WindowState, path: &Path) {
+        // サーバーだけの `\\HOST`（#1489）の共有一覧は WNet 列挙で、不明ホストは数秒ブロックする。
+        // この関数は UI スレッドでの同期列挙なので扱わない（かつ下の `file_system` はローカル FS で、
+        // `FindFirstFileW("\\HOST\*")` は共有を返さず子を空に差し替えてしまう）。展開時の
+        // 非同期ロード（`load_tree_children`）だけが一覧を取る。共有に隠し属性は無いので、
+        // 隠しファイル表示トグルからの再取得が要らないことも同じ根拠。
+        if crate::domain::virtual_path::unc_server_root(path).is_some() {
+            return;
+        }
         let vpath = VirtualPath::from_string(&path.to_string_lossy());
         let Some(h_item) = Self::find_tree_item_by_virtual_path(state, &vpath) else {
             return;

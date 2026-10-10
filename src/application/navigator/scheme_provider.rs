@@ -31,7 +31,7 @@ use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::fs_resolver::LocationFileSystemResolver;
 use crate::domain::search_backend::SearchBackendProvider;
 use crate::domain::tag::TagId;
-use crate::domain::virtual_path::{VirtualPath, url_scheme};
+use crate::domain::virtual_path::{VirtualPath, unc_server_root, url_scheme};
 use crate::infrastructure::box_filesystem::BoxFileSystem;
 use crate::infrastructure::dropbox_filesystem::DropboxFileSystem;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
@@ -40,6 +40,7 @@ use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveTyp
 use crate::infrastructure::onedrive_root_filesystem::{ONEDRIVE_ROOT_PATH, OneDriveRootFileSystem};
 use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::search_filesystem::build_search_backends;
+use crate::infrastructure::server_share_filesystem::ServerShareFileSystem;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
 use crate::infrastructure::sharepoint_root_filesystem::{
@@ -302,6 +303,29 @@ impl SchemeProvider for SectionSchemeProvider {
         let spec = section_spec_for(&p.to_string_lossy())
             .expect("supports() guard guarantees a matching section spec");
         Ok((spec.make_fs)(&self.local_fs, &self.cloud_fs))
+    }
+}
+
+/// サーバーだけの UNC（`\\HOST`）の共有一覧（#1489）。
+///
+/// Rust の `std::path` は `\\HOST` を UNC と見なさず、[`LocalSchemeProvider`] へ落とすと
+/// `FindFirstFileW("\\HOST\*")` になって共有を列挙できない。`\\HOST\share` 以下は判定外
+/// （`unc_server_root` が `None`）なのでローカル FS へ流れる。
+struct ServerSharesSchemeProvider {
+    fs: Arc<dyn FileSystem>,
+}
+
+impl SchemeProvider for ServerSharesSchemeProvider {
+    fn supports(&self, path: &VirtualPath) -> bool {
+        matches!(path, VirtualPath::Physical(p) if unc_server_root(p).is_some())
+    }
+
+    fn resolve(
+        &self,
+        _path: &VirtualPath,
+        _ctx: &ResolveContext,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        Ok(self.fs.clone())
     }
 }
 
@@ -943,6 +967,10 @@ pub(super) fn build_scheme_providers(
         Arc::new(SectionSchemeProvider {
             local_fs: local_fs.clone(),
             cloud_fs: cloud_fs.clone(),
+        }),
+        // `\\HOST`（サーバーだけの UNC）。Local より前で先取りする（#1489）。
+        Arc::new(ServerSharesSchemeProvider {
+            fs: Arc::new(ServerShareFileSystem::new()),
         }),
         // ── 非 Physical バリアント ──
         Arc::new(ArchiveSchemeProvider {

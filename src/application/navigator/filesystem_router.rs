@@ -394,6 +394,34 @@ mod tests {
         }
     }
 
+    /// サーバーだけの `\\h`（#1489）はローカル FS でなく共有一覧 FS へ解決され、
+    /// `\\h\s` 以下は今までどおりローカル FS のまま。
+    #[test]
+    fn router_routes_bare_server_to_server_fs() {
+        use crate::domain::file_system::collect_directory;
+        let router = make_router(None);
+        let local = router.local_fs();
+
+        for input in [r"\\h", r"\\h\", "//h"] {
+            let path = VirtualPath::Physical(PathBuf::from(input));
+            let fs = router
+                .resolve(&path, &local, &dummy_physical())
+                .unwrap_or_else(|e| panic!("{input} は解決できるべき: {e:?}"));
+            assert!(!Arc::ptr_eq(&fs, &local), "{input} がローカル FS に落ちた");
+            // 共有一覧 FS は自ルート外（`\\h\s`）を弾く。ローカルの Mock は通す。
+            assert!(
+                collect_directory(fs.as_ref(), Path::new(r"\\h\s")).is_err(),
+                "{input}: 解決先が共有一覧 FS ではない"
+            );
+        }
+
+        for input in [r"\\h\s", r"\\h\s\sub"] {
+            let path = VirtualPath::Physical(PathBuf::from(input));
+            let fs = router.resolve(&path, &local, &dummy_physical()).unwrap();
+            assert!(Arc::ptr_eq(&fs, &local), "{input} はローカル FS のまま");
+        }
+    }
+
     /// **登録済みの全スキームが未対応判定に巻き込まれないこと**（#1302）。
     ///
     /// 未対応判定は「疑似ルートを全部通り過ぎた `scheme://`」という**順序**で成立している。

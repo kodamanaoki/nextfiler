@@ -344,6 +344,10 @@ fn placeholder_for_content(has_content: bool, path: &VirtualPath) -> ViewPlaceho
     } else if path.search_base().is_some() {
         // 検索結果（`search://`）の 0 件は「空フォルダー」ではなく「ヒットなし」。
         ViewPlaceholder::NoSearchResults
+    } else if matches!(path, VirtualPath::Shell(s) if s == crate::domain::virtual_path::NETWORK_SHELL_PARSING_NAME)
+    {
+        // シェルの「ネットワーク」の 0 件は「空フォルダー」ではなく「見つからない」（#1489）。
+        ViewPlaceholder::NoNetworkHosts
     } else {
         ViewPlaceholder::EmptyFolder
     }
@@ -2937,6 +2941,28 @@ mod tests {
             vec![parent_dir_item(), folder_item("only-a-folder")],
         );
         assert_eq!(landed, Some(0));
+    }
+
+    /// シェルの「ネットワーク」の 0 件は、空フォルダーではなく探索の案内になる（#1489）。
+    #[test]
+    fn placeholder_for_listing_of_empty_network_explains_discovery() {
+        let network =
+            VirtualPath::Shell(crate::domain::virtual_path::NETWORK_SHELL_PARSING_NAME.to_string());
+        assert_eq!(
+            placeholder_for_listing(&[], &network),
+            ViewPlaceholder::NoNetworkHosts
+        );
+        assert_eq!(
+            placeholder_for_listing(&[folder_item("NAS")], &network),
+            ViewPlaceholder::None
+        );
+        // 他のシェルフォルダー（ごみ箱）の 0 件は従来どおり空フォルダー。
+        let recycle =
+            VirtualPath::Shell(crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string());
+        assert_eq!(
+            placeholder_for_listing(&[], &recycle),
+            ViewPlaceholder::EmptyFolder
+        );
     }
 
     /// 空フォルダーの判定は `..` を数えない。`items.is_empty()` で判定すると、`..` を 1 件
