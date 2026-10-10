@@ -11655,6 +11655,40 @@ mod tests {
         }
     }
 
+    /// #2532: FS 跨ぎの移動のやり直しが既存フォルダーへ結合した（ストリーミング経路が
+    /// `overwritten` に積む）。記録の `dest_fs` がローカルでない（`as_shell_actionable()` が `None`）
+    /// 以外は上のテストと同じで、ローカル同士と同じく記録から外して `Opaque` を積み、Redo にも
+    /// 残さない。落ちる条件: FS 跨ぎで着地の扱いを変える（`D\a` が Undo の取り消せる項目に載り、
+    /// 次の `Z` が利用者の中身ごと出所へ運ぶ）。
+    #[test]
+    fn cross_fs_move_redo_landed_folder_is_not_undoable() {
+        let mut entry = move_dir_entry();
+        let OperationRecord::Move { dest_fs, .. } = &mut entry.record else {
+            panic!("Move が返るべき");
+        };
+        *dest_fs = Arc::new(MockFileSystem::new(vec![]));
+        assert!(
+            dest_fs.as_shell_actionable().is_none(),
+            "宛先がローカルでない前提"
+        );
+        let info = move_info(
+            vec![(move_dir_src(), move_dir_dest())],
+            vec![move_dir_src()],
+        );
+        for success in [true, false] {
+            let mut s = UndoState::default();
+            complete_history(
+                &mut s,
+                JobHistoryContext::Redo(entry.clone()),
+                success,
+                Some(info.clone()),
+            );
+            assert_eq!(s.undo_stack.len(), 1, "success={success}");
+            assert!(is_move_opaque(&s.undo_stack[0]), "success={success}");
+            assert!(s.redo_stack.is_empty(), "success={success}");
+        }
+    }
+
     /// #2527: 2 項目のうち結合した 1 件（`S\a`）だけが記録から外れ、普通に運べた項目は Undo へ移る。
     #[test]
     fn move_redo_drops_only_the_merged_item() {

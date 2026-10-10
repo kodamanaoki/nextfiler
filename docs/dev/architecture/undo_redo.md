@@ -394,7 +394,15 @@ copy/move ジョブは実行中に `TransferUndoAccumulator`（`jobs.rs`）で�
   トップレベル項目ごとの `TransferDest` を返す（`add_native`）。実宛先を捕捉できない FS（クラウド等）は
   空 `Vec` を返し、件数不一致から非可逆（`clean = false`）と判定される。
 - ストリーミング経路（クラウド等）は `cross_fs_copy_items` の `ItemOutcome` から宛先を得る
-  （`add_streaming`）。`Copied` 以外は `clean = false`。
+  （`add_streaming`）。`Copied` / `Converted` 以外は `clean = false`。
+- **宛先の既存物へ着地したトップレベル項目は `Landed`**（#2532）。パス型の宛先は `create_dir` が
+  既存で失敗しても合成パスへ続ける（S3 は冪等に成功する）ので、フォルダーの結合が戻り値に現れない。
+  `copy_one_item` は作る前に `try_exists` で確かめ、`Ok(false)` 以外（既存・確かめられない）を着地と
+  する。トップレベルのファイルを［上書き］したときも同じ。`add_streaming` はこれを実績に載せたうえで
+  `overwritten` に積み、`clean = false` / `overwrote = true` にする——ネイティブ転送の
+  `TransferDest.overwrote` と同じ扱いで、移動の Undo / Redo の分割（`split_move`）がその項目を
+  記録から外す。ID ベースの宛先（`requires_create_before_write`）は同名を新しく作るか作成に失敗する
+  ので確かめない。
 - 上書きは `TransferDest.overwrote`（ネイティブ）と `ConflictResolver::overwrote()`（ストリーミング）で
   検出する。集約結果を `finish` が `JobContext.transfer_undo` へ書き出し、`notify_complete` →
   `CompletePayload.transfer_undo` として UI へ運ばれる。

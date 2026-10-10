@@ -6340,7 +6340,10 @@ mod streaming_landing_undo_tests {
             dest.join("a").join("x.txt").exists() && dest.join("a").join("keep.txt").exists(),
             "前提: 既存フォルダーへ結合した"
         );
-        assert!(!src.join("a").exists(), "前提: 出所は消えた（移動が完了した）");
+        assert!(
+            !src.join("a").exists(),
+            "前提: 出所は消えた（移動が完了した）"
+        );
         assert_eq!(info.items.len(), 1, "結合した項目も実績に載る");
         assert_eq!(
             info.overwritten,
