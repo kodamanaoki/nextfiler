@@ -344,6 +344,23 @@ fn test_boundary_conditions() {
 
 // #958: ドライブ相対パス（ルート区切り `\` を欠く `X:` / `X:foo`）を
 // ドライブルート基準の絶対パスへ揃える。
+/// #1489: サーバーだけの UNC は `\server`（先頭の `\` を 1 つ失った別の場所）へ畳まれない。
+#[test]
+fn normalize_path_buf_keeps_bare_server_unc() {
+    for raw in [r"\\server", r"\\server\", "//server", "//server/"] {
+        assert_eq!(
+            normalize_path_buf(Path::new(raw)),
+            PathBuf::from(r"\\server"),
+            "{raw}"
+        );
+    }
+    // 共有以下は従来どおり。
+    assert_eq!(
+        normalize_path_buf(Path::new(r"\\server\share\a\..\b")),
+        PathBuf::from(r"\\server\share\b"),
+    );
+}
+
 #[test]
 fn test_normalize_path_buf_drive_relative() {
     // ドライブレター単独 → ドライブルート

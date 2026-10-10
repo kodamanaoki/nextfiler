@@ -53,6 +53,13 @@ fn raw_segment_label(segment: &VirtualPath) -> String {
         return name;
     }
 
+    // ツリー末尾の「ネットワーク」ノード。`\\server` の親としてチェーンの先頭に現れる（#1489）。
+    // 解析名（`::{F02C…}`）がそのままラベルに出ないよう、ツリーと同じ名前を引く。
+    if matches!(segment, VirtualPath::Shell(s) if s == crate::domain::virtual_path::NETWORK_SHELL_PARSING_NAME)
+    {
+        return crate::fl!("shell-network");
+    }
+
     if let VirtualPath::Physical(p) = segment
         && p.to_string_lossy().contains("://")
     {
@@ -346,6 +353,12 @@ mod tests {
             4,
             "ネットワーク > サーバー > 共有 > folder: {labels:?}"
         );
+        assert!(
+            !labels[0].starts_with("::{"),
+            "ネットワークノードのラベルが解析名のまま: {:?}",
+            labels[0]
+        );
+        assert!(!labels[0].is_empty());
         assert_eq!(
             labels[1..],
             ["server", r"\\server\share", "folder"],

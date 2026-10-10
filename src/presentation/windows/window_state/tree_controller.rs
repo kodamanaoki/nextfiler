@@ -1567,6 +1567,14 @@ impl TreeController {
     }
 
     pub fn refresh_tree_path(state: &mut WindowState, path: &Path) {
+        // サーバーだけの `\\HOST`（#1489）の共有一覧は WNet 列挙で、不明ホストは数秒ブロックする。
+        // この関数は UI スレッドでの同期列挙なので扱わない（かつ下の `file_system` はローカル FS で、
+        // `FindFirstFileW("\\HOST\*")` は共有を返さず子を空に差し替えてしまう）。展開時の
+        // 非同期ロード（`load_tree_children`）だけが一覧を取る。共有に隠し属性は無いので、
+        // 隠しファイル表示トグルからの再取得が要らないことも同じ根拠。
+        if crate::domain::virtual_path::unc_server_root(path).is_some() {
+            return;
+        }
         let vpath = VirtualPath::from_string(&path.to_string_lossy());
         let Some(h_item) = Self::find_tree_item_by_virtual_path(state, &vpath) else {
             return;

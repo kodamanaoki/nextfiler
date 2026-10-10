@@ -1645,10 +1645,11 @@ mod tests {
 
         // 親の無い場所は真。
         assert!(backspace_opens_drive_list(&VirtualPath::from_string(
-            r"\\server\share"
-        )));
-        assert!(backspace_opens_drive_list(&VirtualPath::from_string(
             "cloud://"
+        )));
+        // #1489: UNC 共有ルートの親はサーバーになったので、通常の「上へ」（偽）。
+        assert!(!backspace_opens_drive_list(&VirtualPath::from_string(
+            r"\\server\share"
         )));
         // ドライブ一覧自身は偽（既に着いている）。
         assert!(!backspace_opens_drive_list(&VirtualPath::from_string(
