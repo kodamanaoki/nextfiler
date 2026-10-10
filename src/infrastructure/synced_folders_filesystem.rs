@@ -907,8 +907,14 @@ mod tests {
     /// `SeaDrive` を生で書く。#2473 で実測）。前後の空白は落とし、空白だけなら `None` でフォルダー名へ送る。
     #[test]
     fn resolve_display_name_passes_plain_text_through() {
-        assert_eq!(resolve_display_name("SeaDrive"), Some("SeaDrive".to_string()));
-        assert_eq!(resolve_display_name("  SeaDrive \t"), Some("SeaDrive".to_string()));
+        assert_eq!(
+            resolve_display_name("SeaDrive"),
+            Some("SeaDrive".to_string())
+        );
+        assert_eq!(
+            resolve_display_name("  SeaDrive \t"),
+            Some("SeaDrive".to_string())
+        );
         assert_eq!(resolve_display_name(""), None);
         assert_eq!(resolve_display_name("   "), None);
     }
