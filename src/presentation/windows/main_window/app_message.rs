@@ -162,6 +162,24 @@ pub enum AppMessage {
         letter: char,
     },
 
+    /// `letter:` のネットワークドライブ（OS のネットワーク接続）を切断する（#1378）。切断の
+    /// 唯一の入口（受け側は `NetworkDriveController::disconnect`）。コマンドも、強制切断の
+    /// 確認（`force = true`）も、ドライブバー・ツリーの右クリックもこれへ合流する。
+    DisconnectNetworkDriveRequested {
+        letter: char,
+        /// 開いているファイルがあっても切る（確認を経たときだけ真）。
+        force: bool,
+    },
+
+    /// ネットワークドライブの切断（#1378）の結果。背景スレッド（`nf-net-disconnect`）から
+    /// 要求元の窓（閉じていれば生存窓）へ戻す。`remote` は切断前に控えた共有名。
+    NetworkDriveDisconnectFinished {
+        letter: char,
+        remote: String,
+        force: bool,
+        result: Result<(), crate::infrastructure::network_drive::DisconnectError>,
+    },
+
     /// ドライブの増減を、ツリー・ドライブバー・ホームへ再同期する（#1414）。`subst` を
     /// 張った/外した窓から他の窓へ配る。受け側は `main_window::lifecycle::refresh_drive_views`
     /// （`WM_DEVICECHANGE` と同じ関数）。
@@ -720,6 +738,21 @@ pub enum ModalDialogKind {
     FileTypeSummary {
         all: Box<crate::application::file_type_summary::FileTypeSummary>,
         selected: Option<Box<crate::application::file_type_summary::FileTypeSummary>>,
+    },
+    /// OS 標準の「ネットワーク ドライブの割り当て」ダイアログ（#1378）。
+    ///
+    /// `prefill` はカレントが UNC のときの共有名（`\\srv\share`）。ダイアログは OS が出す
+    /// モーダルなので投函して開く（`&mut WindowState` を握ったまま開かない）。
+    MapNetworkDrive {
+        prefill: Option<String>,
+    },
+    /// ネットワークドライブの強制切断の確認（#1378）。開いているファイルがあって通常の切断が
+    /// 拒否されたあとに出す。承諾なら `force = true` で切断を要求し直す。
+    ///
+    /// 対象（文字と共有名）は拒否された時点で確定させて運ぶ。
+    ConfirmForceDisconnect {
+        letter: char,
+        remote: String,
     },
     /// 設定一式の書き出し / 読み込み（#1504, 投函は #1957）。
     ///

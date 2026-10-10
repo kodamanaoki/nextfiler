@@ -262,6 +262,11 @@ pub struct CommandContext {
     ///
     /// `QueryDosDeviceW` は I/O をしないので UI スレッドで払ってよい（ホットパスで埋める）。
     pub drive_is_subst: bool,
+    /// アクティブペインのカレントが**ネットワークドライブ上**（`E:\…` の `E:` が
+    /// `WNetGetConnectionW` で接続中か永続割り当ての未接続と引ける, #1378）。切断の有効条件。
+    ///
+    /// 接続情報を引くだけでサーバーへは問い合わせない（ホットパスで埋める）。
+    pub drive_is_network: bool,
     /// アクティブペインのカレントが**ごみ箱の文脈**か（#1326 / #1586）。ごみ箱（シェル名前
     /// 空間）とその配下に加え、**ごみ箱を基点にした検索結果**（`search://`）でも真になる。
     ///
@@ -555,6 +560,10 @@ fn needs_ejectable_drive(ctx: &CommandContext) -> bool {
 /// カレントが `subst` ドライブ上のときだけ有効（マウント解除, #1414）。
 fn needs_subst_drive(ctx: &CommandContext) -> bool {
     ctx.drive_is_subst
+}
+/// カレントがネットワークドライブ上のときだけ有効（切断, #1378）。
+fn needs_network_drive(ctx: &CommandContext) -> bool {
+    ctx.drive_is_network
 }
 /// 操作対象があり、かつカレントが**実体のあるフォルダー**のときだけ有効
 /// （ファイルの分割 / 結合, #868）。
@@ -1983,6 +1992,35 @@ pub const COMMANDS: &[Command] = &[
         scope: Scope::Any,
         category: Category::FileOps,
         enabled: needs_subst_drive,
+        checked: None,
+    },
+    // ネットワークドライブの割り当てと切断（#1378）。OS のネットワーク接続（`net use`）で、
+    // #1329 の接続管理（アプリ内の保存接続）とは別物。割り当ては OS 標準のダイアログに任せる。
+    // `connections` の別名に `disconnect` があるので、切断の別名に `disconnect` 単体は使わない。
+    Command {
+        id: menu::IDM_MAP_NETWORK_DRIVE,
+        name: "map-network-drive",
+        name_key: "cmd-map-network-drive",
+        menu_key: Some("menu-map-network-drive"),
+        glyph: None,
+        aliases: &["net-use", "map-drive"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: always,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_DISCONNECT_NETWORK_DRIVE,
+        name: "disconnect-network-drive",
+        name_key: "cmd-disconnect-network-drive",
+        menu_key: Some("menu-disconnect-network-drive"),
+        glyph: None,
+        aliases: &["net-use-delete", "disconnect-drive"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_network_drive,
         checked: None,
     },
     // エクスプローラーで開く（#1360）。ターミナルと同じくカレントフォルダーが対象で、
@@ -4774,6 +4812,8 @@ mod tests {
             drive_ejectable: true,
             // subst ドライブ上（#1414）。
             drive_is_subst: true,
+            // ネットワークドライブ上（#1378）。
+            drive_is_network: true,
             // ごみ箱を開いている状態（#1326）。復元系はここが偽だと無効になる。
             in_recycle_bin: true,
             // 検索結果ロケーション（#2261）は `has_real_dest: true` の「揃った状態」とは
@@ -5594,6 +5634,27 @@ mod tests {
             menu::IDM_UNMOUNT_DRIVE,
             &CommandContext {
                 drive_is_subst: false,
+                ..full()
+            }
+        ));
+    }
+
+    /// ネットワークドライブの切断（#1378）は、カレントがネットワークドライブ上でないと無効。
+    /// 割り当ては場所を選ばず常に有効（OS のダイアログが文字と共有を選ぶ）。
+    #[test]
+    fn disconnect_network_drive_requires_a_network_drive() {
+        assert!(enabled(menu::IDM_DISCONNECT_NETWORK_DRIVE, &full()));
+        assert!(!enabled(
+            menu::IDM_DISCONNECT_NETWORK_DRIVE,
+            &CommandContext {
+                drive_is_network: false,
+                ..full()
+            }
+        ));
+        assert!(enabled(
+            menu::IDM_MAP_NETWORK_DRIVE,
+            &CommandContext {
+                drive_is_network: false,
                 ..full()
             }
         ));

@@ -718,6 +718,16 @@ impl StatusUiController {
                 }
                 _ => false,
             },
+            // ネットワークドライブの切断（#1378）。カレントのドライブ文字が接続中、または永続割り当ての
+            // 未接続か。`WNetGetConnectionW` は接続情報を引くだけでサーバーへは問い合わせない。
+            drive_is_network: match pane.get_current_path() {
+                VirtualPath::Physical(p) => {
+                    crate::application::removable_drives::drive_letter_of_path(p).is_some_and(|c| {
+                        crate::infrastructure::network_drive::drive_connection(c).is_network()
+                    })
+                }
+                _ => false,
+            },
             // 履歴の戻る / 進む（#900）はタブごとの Navigator が持つ。ペインではなく
             // アクティブタブを見る（タブを切り替えれば履歴も切り替わる）。
             can_go_back: pane.active_tab().navigator.can_go_back(),

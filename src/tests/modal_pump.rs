@@ -206,7 +206,9 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         | K::TabSetSave
         | K::TabSetDelete(_)
         // タブ名の変更（#1437）も `show_input_dialog` 越し。
-        | K::TabRename { .. } => None,
+        | K::TabRename { .. }
+        // 強制切断の確認（#1378）も `show_confirm_dialog` 越し。
+        | K::ConfirmForceDisconnect { .. } => None,
 
         // --- 生の `MessageBoxW`（#1957 で投函へ倒した 2 つ）。---
         K::CloudLoginConfirm(_) => Some("CloudLoginConfirm"),
@@ -227,6 +229,8 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         K::GoTo => Some("GoTo"),
         K::SmbConnect { .. } => Some("SmbConnect"),
         K::SmbConnections => Some("SmbConnections"),
+        // OS 標準のネットワークドライブ割り当てダイアログ（`WNetConnectionDialog1W`, #1378）。
+        K::MapNetworkDrive { .. } => Some("MapNetworkDrive"),
         K::SftpConnect { .. } => Some("SftpConnect"),
         K::FtpConnect { .. } => Some("FtpConnect"),
         K::WebDavConnect { .. } => Some("WebDavConnect"),

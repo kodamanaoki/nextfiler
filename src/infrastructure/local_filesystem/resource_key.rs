@@ -26,13 +26,14 @@
 use crate::domain::file_system::ResourceKey;
 use crate::infrastructure::dos_device;
 use crate::infrastructure::local_filesystem::acl;
+use crate::infrastructure::network_drive::{self, DriveConnection, share_of};
 use crate::infrastructure::network_path::is_network_path;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{ERROR_MORE_DATA, NO_ERROR};
 use windows::Win32::NetworkManagement::WNet::{
-    UNIVERSAL_NAME_INFO_LEVEL, UNIVERSAL_NAME_INFOW, WNetGetConnectionW, WNetGetUniversalNameW,
+    UNIVERSAL_NAME_INFO_LEVEL, UNIVERSAL_NAME_INFOW, WNetGetUniversalNameW,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
 
 /// `path` から並列実行キーを解く。解決に失敗したら [`ResourceKey::All`]。
 ///
@@ -125,8 +126,13 @@ pub(crate) fn unc_of(path: &Path) -> Option<String> {
     // `is_network_path` が真の入力にしか呼ばれないので、ローカルドライブがここへ来ることは
     // 通常無いが、念のため API 側の失敗は `None` として扱う）。
     if is_drive_letter(text) {
-        let drive = &text[..2];
-        return universal_name_of(text).or_else(|| connection_of(drive));
+        // 未接続の永続割り当て（`Unavailable`）は従来どおり引けない扱い（挙動を変えない）。
+        return universal_name_of(text).or_else(|| {
+            match network_drive::drive_connection(text.chars().next()?) {
+                DriveConnection::Connected(name) => Some(name),
+                _ => None,
+            }
+        });
     }
 
     None
@@ -191,52 +197,6 @@ fn universal_name_of(path: &str) -> Option<String> {
     // SAFETY: `lpUniversalName` は `buf`（まだ生存中）の内部を指す NUL 終端のワイド文字列。
     let wide_name = unsafe { info.lpUniversalName.as_wide() };
     Some(String::from_utf16_lossy(wide_name))
-}
-
-/// `WNetGetConnectionW` で `drive`（`"X:"` の形）が指す共有名を引く。
-fn connection_of(drive: &str) -> Option<String> {
-    let drive_wide: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
-
-    let mut len: u32 = 260;
-    let mut buf = vec![0u16; len as usize];
-    // SAFETY: `drive_wide` は NUL 終端。`buf` は書き込み先、`len` はその要素数（NUL 込み）。
-    let mut result = unsafe {
-        WNetGetConnectionW(
-            PCWSTR(drive_wide.as_ptr()),
-            Some(PWSTR(buf.as_mut_ptr())),
-            &mut len,
-        )
-    };
-    if result == ERROR_MORE_DATA {
-        buf = vec![0u16; len as usize];
-        // SAFETY: 同上。`len` は直前の呼び出しが返した必要サイズ。
-        result = unsafe {
-            WNetGetConnectionW(
-                PCWSTR(drive_wide.as_ptr()),
-                Some(PWSTR(buf.as_mut_ptr())),
-                &mut len,
-            )
-        };
-    }
-    if result != NO_ERROR {
-        return None;
-    }
-    if let Some(end) = buf.iter().position(|&c| c == 0) {
-        buf.truncate(end);
-    }
-    Some(String::from_utf16_lossy(&buf))
-}
-
-/// `\\server\share[\...]` から `\\server\share` を取り出す。`server` / `share` ともに
-/// 空でない 2 セグメントが要る（`\\server` だけなら share が無いので `None`）。
-///
-/// 大文字化などの正規化はしない——大小無視の比較は `JobManager` 側の比較器の仕事。
-fn share_of(unc: &str) -> Option<String> {
-    let trimmed = unc.trim_start_matches('\\');
-    let mut parts = trimmed.splitn(3, '\\');
-    let server = parts.next().filter(|s| !s.is_empty())?;
-    let share = parts.next().filter(|s| !s.is_empty())?;
-    Some(format!(r"\\{server}\{share}"))
 }
 
 #[cfg(test)]
