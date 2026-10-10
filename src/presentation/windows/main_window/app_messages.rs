@@ -528,13 +528,18 @@ pub unsafe fn handle(
                 }
             }
             // ネットワークドライブの切断（#1378）。入口はすべてここへ合流する。
-            AppMessage::DisconnectNetworkDriveRequested { letter, force } => {
+            AppMessage::DisconnectNetworkDriveRequested {
+                letter,
+                force,
+                expected,
+            } => {
                 if !state_ptr.is_null() {
                     crate::presentation::windows::window_state::NetworkDriveController::disconnect(
                         unsafe { &mut *state_ptr },
                         hwnd,
                         letter,
                         force,
+                        expected.as_deref(),
                     );
                 }
             }

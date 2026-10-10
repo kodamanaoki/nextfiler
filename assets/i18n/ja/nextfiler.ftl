@@ -110,6 +110,7 @@ toast-disconnect-network-drive-done = { $drive } ({ $path }) を切断しまし�
 toast-disconnect-network-drive-not-connected = ネットワークドライブは既に切断されています
 toast-disconnect-network-drive-in-use = ネットワークドライブが使用中のため切断できません
 toast-disconnect-network-drive-busy = { $drive } は切断中です
+toast-disconnect-network-drive-changed = { $drive } の接続先が変わったため切断しませんでした
 toast-disconnect-network-drive-failed = { $drive } を切断できませんでした（エラー { $code }）
 toast-disconnect-not-network = { $drive } はネットワークドライブではありません
 toast-disconnect-no-drive = 現在の場所はドライブ文字の上にありません

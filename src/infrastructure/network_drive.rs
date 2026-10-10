@@ -19,8 +19,9 @@ use windows::Win32::Foundation::{
     ERROR_CONNECTION_UNAVAIL, ERROR_MORE_DATA, HWND, NO_ERROR, WIN32_ERROR,
 };
 use windows::Win32::NetworkManagement::WNet::{
-    CONNECT_UPDATE_PROFILE, CONNECTDLGSTRUCTW, NETRESOURCEW, RESOURCETYPE_DISK,
-    WNetCancelConnection2W, WNetConnectionDialog1W, WNetGetConnectionW,
+    CONNDLG_USE_MRU, CONNECT_UPDATE_PROFILE, CONNECTDLGSTRUCT_FLAGS, CONNECTDLGSTRUCTW,
+    NETRESOURCEW, RESOURCETYPE_DISK, WNetCancelConnection2W, WNetConnectionDialog1W,
+    WNetGetConnectionW,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -136,6 +137,7 @@ pub fn map_with_dialog(owner: HWND, prefill: Option<&str>) -> Result<Option<char
         cbStructure: std::mem::size_of::<CONNECTDLGSTRUCTW>() as u32,
         hwndOwner: owner,
         lpConnRes: &mut resource,
+        dwFlags: DIALOG_FLAGS,
         ..Default::default()
     };
     // SAFETY: `dialog` / `resource` / `remote` はこの呼び出しの間生きている。
@@ -151,6 +153,19 @@ pub fn map_with_dialog(owner: HWND, prefill: Option<&str>) -> Result<Option<char
         ),
     }
 }
+
+/// 割り当てダイアログの `dwFlags`。初期値の有無にかかわらず `CONNDLG_USE_MRU` を付け、
+/// 共有名を入力できる（最近使ったパスの）コンボボックスにする。
+///
+/// 無印は初期値の有無で別々に壊れる（2026-10-10、UIA で実測）:
+/// - 初期値あり・無印: 値は入るがフォルダー欄が**無効**（`IsEnabled = false`）になり、別の共有へ
+///   書き換えられない。
+/// - 初期値なし・無印: `CONNECTDLGSTRUCTW` の仕様では読み取り専用のパス表示へ既定化され、
+///   共有名を入力する入口が成立しない。
+///
+/// `CONNDLG_USE_MRU` を付けると、どちらでもフォルダー欄は有効・編集可能で、初期値も入った
+/// まま残る。`CONNDLG_RO_PATH` は付けない（利用者が書き換えられなくなる）。
+const DIALOG_FLAGS: CONNECTDLGSTRUCT_FLAGS = CONNDLG_USE_MRU;
 
 /// `dwDevNum`（1 始まり、1 = `A`）を文字へ。範囲外は `None`。
 fn drive_letter_of_index(index: u32) -> Option<char> {
@@ -170,6 +185,8 @@ pub enum DisconnectError {
     InUse,
     /// その他の Win32 エラー。
     Other(u32),
+    /// 切る直前に引き直した接続先が、要求時に控えた接続先と違う（割り当て直された）。切っていない。
+    RemoteChanged,
 }
 
 /// `WNetCancelConnection2W` の戻り値を分類する純関数。
@@ -183,11 +200,26 @@ fn classify_disconnect(code: u32) -> Result<(), DisconnectError> {
     }
 }
 
+/// 2 つの接続先が同じ共有か（大文字小文字を区別しない。SMB のサーバー名・共有名は区別しない）。
+pub fn same_remote(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
 /// `letter:` のネットワーク接続を切る。`force` なら開いているファイルがあっても切る。
+///
+/// **切る直前に接続先を引き直し**、`expected_remote`（要求時に控えた接続先）と違えば切らずに
+/// [`DisconnectError::RemoteChanged`] を返す。要求から呼び出しまでに待ち（監視の解放）や
+/// 確認ダイアログが挟まり、その間に同じ文字が別の共有へ割り当て直されうるため。
 ///
 /// `CONNECT_UPDATE_PROFILE` を付けるので永続割り当ても消える。ブロックしうるため背景
 /// スレッドで呼ぶこと。
-pub fn disconnect(letter: char, force: bool) -> Result<(), DisconnectError> {
+pub fn disconnect(letter: char, force: bool, expected_remote: &str) -> Result<(), DisconnectError> {
+    match drive_connection(letter) {
+        DriveConnection::Connected(now) | DriveConnection::Unavailable(now)
+            if same_remote(&now, expected_remote) => {}
+        DriveConnection::NotNetwork => return Err(DisconnectError::NotConnected),
+        _ => return Err(DisconnectError::RemoteChanged),
+    }
     let drive = format!("{}:", letter.to_ascii_uppercase());
     let wide: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `wide` は NUL 終端。
@@ -229,6 +261,26 @@ pub fn share_root_of(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// フォルダー欄を編集可能に保つ `CONNDLG_USE_MRU` を常に付け、`CONNDLG_RO_PATH` は付けない。
+    /// 無印だと初期値ありでは欄が無効、初期値なしでは読み取り専用表示になり（実測と仕様,
+    /// PR#2557 P2）、共有名を入力・書き換えて割り当てる入口が成立しない。
+    #[test]
+    fn dialog_flags_keep_the_path_editable() {
+        assert_ne!(DIALOG_FLAGS.0 & CONNDLG_USE_MRU.0, 0);
+        assert_eq!(
+            DIALOG_FLAGS.0 & windows::Win32::NetworkManagement::WNet::CONNDLG_RO_PATH.0,
+            0
+        );
+    }
+
+    /// 接続先の照合は大文字小文字を区別しない（SMB は区別しない）。違う共有は別物。
+    /// 区別すると、OS が返す綴りの揺れだけで切断を拒んでしまう。
+    #[test]
+    fn same_remote_ignores_case_only() {
+        assert!(same_remote(r"\\SRV\Share", r"\\srv\share"));
+        assert!(!same_remote(r"\\srv\A", r"\\srv\B"));
+    }
 
     /// 赤い×の永続割り当て（1201）を切断対象から落とさない。それ以外の失敗は対象外。
     #[test]

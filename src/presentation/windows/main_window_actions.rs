@@ -1832,7 +1832,7 @@ impl MainWindowActions {
                             if let Some(letter) = disconnect_letter {
                                 crate::presentation::windows::main_window::app_message::post_app_message(
                                     window,
-                                    crate::presentation::windows::main_window::app_message::AppMessage::DisconnectNetworkDriveRequested { letter, force: false },
+                                    crate::presentation::windows::main_window::app_message::AppMessage::DisconnectNetworkDriveRequested { letter, force: false, expected: None },
                                 );
                             }
                             return;

@@ -110,6 +110,7 @@ toast-disconnect-network-drive-done = Disconnected { $drive } ({ $path })
 toast-disconnect-network-drive-not-connected = The network drive is already disconnected
 toast-disconnect-network-drive-in-use = The network drive is in use and cannot be disconnected
 toast-disconnect-network-drive-busy = { $drive } is already being disconnected
+toast-disconnect-network-drive-changed = { $drive } now points to a different share, so it was not disconnected
 toast-disconnect-network-drive-failed = Could not disconnect { $drive } (error { $code })
 toast-disconnect-not-network = { $drive } is not a network drive
 toast-disconnect-no-drive = The current location is not on a drive letter

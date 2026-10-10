@@ -197,6 +197,7 @@ pub(crate) unsafe fn handle_context_menu(
                         AppMessage::DisconnectNetworkDriveRequested {
                             letter,
                             force: false,
+                            expected: None,
                         }
                     }
                     DriveBarAction::Eject(drive_root) => AppMessage::EjectDriveRequested {

@@ -150,6 +150,7 @@ impl NetworkDriveController {
                     AppMessage::DisconnectNetworkDriveRequested {
                         letter,
                         force: false,
+                        expected: None,
                     },
                 );
             }
@@ -165,7 +166,17 @@ impl NetworkDriveController {
     /// ネットワークドライブでなければ警告で終わる。同じ文字の切断が進行中なら知らせて終わる。
     /// 切断前に全窓の監視をその文字から放す（モジュール冒頭の 2）。実行中のジョブは止めない——その
     /// ジョブがこれから `letter:` のパスで開く項目は失敗し、ジョブの失敗として報告される。
-    pub fn disconnect(state: &mut WindowState, hwnd: HWND, letter: char, force: bool) {
+    ///
+    /// `expected` は利用者が確認した接続先（強制切断の確認を経たときだけ `Some`）。今の接続先が
+    /// それと違えば切らない。どの入口でも、背景で切る直前にここで控えた接続先と照合し直す
+    /// （[`network_drive::disconnect`]）——待ちの間に割り当て直されても別の共有を切らない。
+    pub fn disconnect(
+        state: &mut WindowState,
+        hwnd: HWND,
+        letter: char,
+        force: bool,
+        expected: Option<&str>,
+    ) {
         let letter = letter.to_ascii_uppercase();
         let label = format!("{letter}:");
         let remote = match network_drive::drive_connection(letter) {
@@ -181,6 +192,19 @@ impl NetworkDriveController {
                 return;
             }
         };
+        if let Some(expected) = expected
+            && !network_drive::same_remote(expected, &remote)
+        {
+            log::warn!("disconnect of {label} skipped: remote changed ({expected} -> {remote})");
+            Self::toast(
+                state,
+                ToastOptions::warning(crate::fl!(
+                    "toast-disconnect-network-drive-changed",
+                    drive = label.as_str()
+                )),
+            );
+            return;
+        }
 
         // 取り外しと同じ「監視を張らない文字」の印を立てる（二重要求も弾く）。ネットワーク
         // ドライブは取り外し可能と判定されないので、印が付くのはこの 1 文字だけ。
@@ -211,7 +235,7 @@ impl NetworkDriveController {
             .spawn(move || {
                 // 監視スレッドの `Drop` は終了を待たないため、ハンドルが遅れて閉じる。
                 std::thread::sleep(SETTLE);
-                let result = network_drive::disconnect(letter, force);
+                let result = network_drive::disconnect(letter, force, &finished_remote);
                 let preferred = HWND(origin as *mut _);
                 if let Some(target) = window_registry::alive_or_primary(preferred) {
                     post_app_message(
@@ -289,6 +313,7 @@ impl NetworkDriveController {
                     Err(DisconnectError::OpenFiles) => "2401".to_string(),
                     Err(DisconnectError::InUse) => "2404".to_string(),
                     Err(DisconnectError::NotConnected) => "2250".to_string(),
+                    Err(DisconnectError::RemoteChanged) => String::new(),
                     Ok(()) => String::new(),
                 };
                 let message = disconnect_message(outcome.message_key(), &label, &remote, &code);
@@ -343,6 +368,8 @@ impl NetworkDriveController {
                 AppMessage::DisconnectNetworkDriveRequested {
                     letter,
                     force: true,
+                    // 確認した共有に結び付ける。確認中に割り当て直されたら切らない。
+                    expected: Some(remote.to_string()),
                 },
             );
         }
@@ -379,6 +406,10 @@ fn disconnect_step(result: &Result<(), DisconnectError>, force: bool) -> Disconn
             Level::Info,
         )),
         Err(DisconnectError::OpenFiles) if !force => DisconnectStep::ConfirmForce,
+        Err(DisconnectError::RemoteChanged) => DisconnectStep::Toast(Outcome::new(
+            "toast-disconnect-network-drive-changed",
+            Level::Warning,
+        )),
         Err(DisconnectError::InUse) => DisconnectStep::Toast(Outcome::new(
             "toast-disconnect-network-drive-in-use",
             Level::Warning,
@@ -405,6 +436,9 @@ fn disconnect_message(key: &str, drive: &str, path: &str, code: &str) -> String 
         }
         "toast-disconnect-network-drive-in-use" => {
             crate::fl!("toast-disconnect-network-drive-in-use")
+        }
+        "toast-disconnect-network-drive-changed" => {
+            crate::fl!("toast-disconnect-network-drive-changed", drive = drive)
         }
         _ => crate::fl!(
             "toast-disconnect-network-drive-failed",
@@ -498,5 +532,15 @@ mod tests {
             "toast-disconnect-network-drive-failed",
             Level::Error,
         );
+        // 割り当て直されていて切らなかった。強制していても確認へは戻さない（PR#2557 P2）。
+        check(
+            Err(DisconnectError::RemoteChanged),
+            "toast-disconnect-network-drive-changed",
+            Level::Warning,
+        );
+        assert!(matches!(
+            disconnect_step(&Err(DisconnectError::RemoteChanged), true),
+            DisconnectStep::Toast(_)
+        ));
     }
 }
