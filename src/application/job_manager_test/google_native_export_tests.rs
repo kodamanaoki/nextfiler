@@ -11,10 +11,11 @@
 //! 「名前だけ違う」形の緑になる。実際の Drive と同じく**読めない**ことにしておくと、
 //! 判定を落とした変異はエラーで落ちる。
 
-use super::super::{ItemOutcomeKind, cross_fs_copy_items};
+use super::super::{FileJob, ItemOutcomeKind, JobContext, MoveJob, cross_fs_copy_items};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ExportPlan, ExportableFileSystem, FileItem, FileSystem, ItemSubkind, ProgressInfo,
+    TransferSource, WritableFileSystem,
 };
 use crate::domain::google_export::{
     DocumentFormat, GoogleExportFormats, GoogleNativeKind, SpreadsheetFormat,
@@ -22,7 +23,7 @@ use crate::domain::google_export::{
 use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
 use crate::tests::mocks::file_system_mock::CallLog;
 use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -130,6 +131,17 @@ impl FileSystem for DriveMockFs {
 
     fn as_exportable(&self) -> Option<&dyn ExportableFileSystem> {
         Some(self)
+    }
+
+    /// 書き込み（Move の出所削除）は内側のモックに委ねる。`MoveJob` を 1 本回すテストが、出所
+    /// 削除まで本物の経路を通るために要る。
+    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+        self.inner.as_writable()
+    }
+
+    /// 能力を基底へ委譲する FS は同一性判定でも基底を名乗る（#1763 のガードテスト）。
+    fn delegation_base(&self) -> Option<&dyn FileSystem> {
+        Some(self.inner.as_ref())
     }
 }
 
@@ -555,6 +567,89 @@ fn converted_sources_are_marked_retained_and_copied_ones_are_not() {
         super::super::jobs::sources_kept_by_conversion_for_test(&outcomes),
         vec![PathBuf::from("gdrive://DOC")],
         "変換した出所だけが残存／そのまま運んだ・運び残した・スキップは数えない"
+    );
+}
+
+/// **`MoveJob` は変換した項目の出所だけを「残った」と記録し、そのまま運んだ項目は消す**（#2543）。
+///
+/// `sources_kept_by_conversion` の写像をジョブの中で実際に呼んでいることを固定する。純関数のテスト
+/// （上）だけだと、呼び出しが消えても緑のまま——そのとき Google ドキュメントを含む移動は成功経路で
+/// 可逆 Move として積まれ（Undo が `.docx` をまだ在る出所の隣へ戻す）、変換した頂点のタグは剥がれる。
+///
+/// 落ちる条件: `Converted` を残存に印付けない／そのまま運んだ `BIN` まで残存に入れる／`BIN` を
+/// 消さない。
+#[test]
+fn a_move_with_a_converted_item_marks_only_that_source_retained() {
+    let doc = PathBuf::from("gdrive://DOC");
+    let bin = PathBuf::from("gdrive://BIN");
+    let inner = Arc::new(MockFileSystem::new(vec!["gdrive://DOC", "gdrive://BIN"]));
+    inner.set_item_name(doc.clone(), "メモ");
+    inner.set_item_name(bin.clone(), "写真.jpg");
+    inner.set_read_data(bin.clone(), b"jpeg".to_vec());
+    let src = Arc::new(DriveMockFs::new(inner.clone()).with_native(
+        "gdrive://DOC",
+        GoogleNativeKind::Document,
+        EXPORTED,
+    ));
+    let src_fs: Arc<dyn FileSystem> = src;
+    let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest"]));
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+
+    let items = [(doc.clone(), "メモ"), (bin.clone(), "写真.jpg")]
+        .into_iter()
+        .map(|(path, name)| TransferSource {
+            dest_name: None,
+            descend: None,
+            subtree: None,
+            path,
+            name: name.to_string(),
+            fs: src_fs.clone(),
+            rel_dir: Vec::new(),
+        })
+        .collect();
+    let job = MoveJob {
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items,
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs,
+        hwnd: None,
+    };
+
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &no_op_progress,
+        cancellation_token: &cancel,
+        ui: &ui,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    let res = job.execute(&ctx);
+    let undo = ctx
+        .transfer_undo
+        .borrow_mut()
+        .take()
+        .expect("transfer_undo は載る");
+
+    assert!(res.is_ok(), "変換は失敗ではない: {res:?}");
+    assert_eq!(
+        undo.retained_sources,
+        HashSet::from([doc]),
+        "変換した出所だけが残存（そのまま運んだ BIN は入らない）"
+    );
+    assert!(
+        undo.move_source_retained,
+        "出所が 1 件でも残れば、可逆 Move を抑える印が立つ"
+    );
+    assert!(
+        inner.get_calls().contains(&CallLog::DeleteItems(vec![bin])),
+        "そのまま運んだ BIN だけが出所から消える: {:?}",
+        inner.get_calls()
     );
 }
 

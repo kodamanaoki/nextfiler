@@ -241,11 +241,19 @@ fn sources_safe_to_delete(outcomes: Vec<ItemOutcome>) -> Vec<PathBuf> {
 ///
 /// [`sources_safe_to_delete`] と対。変換して書き出した項目（`Converted`）だけが該当する。
 /// 出所の削除を試みて消えなかった項目は、削除の結果を見るまで分からないので、ここには入らない。
+///
+/// 網羅 `match` にしてあるのは対の関数と同じ理由——出所を残す種別を 1 つ足したときに、ここから
+/// 漏れる変異をコンパイラに止めさせる（漏れるとその頂点のタグが剥がれる）。
 fn sources_kept_by_conversion(outcomes: &[ItemOutcome]) -> Vec<PathBuf> {
     outcomes
         .iter()
-        .filter(|o| matches!(o.kind, ItemOutcomeKind::Converted { .. }))
-        .map(|o| o.src.clone())
+        .filter_map(|o| match o.kind {
+            ItemOutcomeKind::Converted { .. } => Some(o.src.clone()),
+            ItemOutcomeKind::Copied { .. }
+            | ItemOutcomeKind::CopiedPartial { .. }
+            | ItemOutcomeKind::Skipped
+            | ItemOutcomeKind::Failed => None,
+        })
         .collect()
 }
 
