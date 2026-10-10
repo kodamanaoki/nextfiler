@@ -36,7 +36,7 @@ pub fn split_input(text: &str) -> Option<(&str, &str)> {
 /// 親の綴りを、子を列挙してよい場所へ解決する。補完しない親なら `None`。
 ///
 /// 補完するのは**名前を継ぎ足せば辿れる場所**だけ——絶対の物理パス（ドライブか共有名つきの
-/// UNC）と、パス型の接続先（SFTP / FTP / WebDAV / S3）。ID ベースのクラウド
+/// UNC）と、パス型の接続先（SFTP / FTP / WebDAV / S3 / Seafile）。ID ベースのクラウド
 /// （Google Drive / Box）や URL 型のクラウド・シェル・検索結果は、名前を継いでもどこも指さない
 /// ので対象外にする。
 ///
@@ -57,6 +57,7 @@ pub fn parent_location(parent_text: &str) -> Option<VirtualPath> {
             | VirtualPath::Ftp { ref host, .. }
             | VirtualPath::WebDav { ref host, .. }
             | VirtualPath::S3 { ref host, .. }
+            | VirtualPath::Seafile { ref host, .. }
                 if !host.is_empty() =>
             {
                 Some(location)

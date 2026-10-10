@@ -1,6 +1,6 @@
 //! 接続の管理ダイアログ（#1329）。
 //!
-//! SFTP / FTP / WebDAV / S3 の**保存済み接続**を一覧し、新規・編集・切断・削除を行う。
+//! SFTP / FTP / WebDAV / S3 / Seafile の**保存済み接続**を一覧し、新規・編集・切断・削除を行う。
 //! SMB は OS の接続（WNet）を張るため別ダイアログ（[`SmbConnectionsDialog`]）、クラウドは
 //! データモデルが登録フォルダーで別系統のため [`CloudConnectionsDialog`] が担当する。
 //!
@@ -67,6 +67,7 @@ const MENU_NEW_SFTP: usize = 1;
 const MENU_NEW_FTP: usize = 2;
 const MENU_NEW_WEBDAV: usize = 3;
 const MENU_NEW_S3: usize = 4;
+const MENU_NEW_SEAFILE: usize = 5;
 
 const DIALOG_CLIENT_WIDTH: i32 = 560;
 const MARGIN_H: i32 = 12;
@@ -180,6 +181,7 @@ impl DialogState {
             self.holders.ftp.as_ref(),
             self.holders.webdav.as_ref(),
             self.holders.s3.as_ref(),
+            self.holders.seafile.as_ref(),
         ]);
         f(&service)
     }
@@ -456,6 +458,7 @@ impl DialogState {
                 (MENU_NEW_FTP, crate::fl!("connections-new-ftp")),
                 (MENU_NEW_WEBDAV, crate::fl!("connections-new-webdav")),
                 (MENU_NEW_S3, crate::fl!("connections-new-s3")),
+                (MENU_NEW_SEAFILE, crate::fl!("connections-new-seafile")),
             ];
             for (item_id, label) in &items {
                 let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
@@ -492,6 +495,7 @@ impl DialogState {
                 MENU_NEW_FTP => Some(ConnectionKind::Ftp),
                 MENU_NEW_WEBDAV => Some(ConnectionKind::WebDav),
                 MENU_NEW_S3 => Some(ConnectionKind::S3),
+                MENU_NEW_SEAFILE => Some(ConnectionKind::Seafile),
                 // 0 は「何も選ばずに閉じた」。
                 _ => None,
             }
@@ -999,7 +1003,13 @@ mod tests {
     #[test]
     fn test_popup_menu_ids_are_distinct_and_nonzero() {
         // `TrackPopupMenu` は 0 を「選択なし」に使う。0 を割り当てると取り消しと区別が付かない。
-        let ids = [MENU_NEW_SFTP, MENU_NEW_FTP, MENU_NEW_WEBDAV, MENU_NEW_S3];
+        let ids = [
+            MENU_NEW_SFTP,
+            MENU_NEW_FTP,
+            MENU_NEW_WEBDAV,
+            MENU_NEW_S3,
+            MENU_NEW_SEAFILE,
+        ];
         assert!(ids.iter().all(|id| *id != 0));
         let unique: std::collections::BTreeSet<_> = ids.iter().collect();
         assert_eq!(unique.len(), ids.len());
