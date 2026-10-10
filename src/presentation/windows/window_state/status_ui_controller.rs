@@ -719,7 +719,7 @@ impl StatusUiController {
                 _ => false,
             },
             // ネットワークドライブの切断（#1378）。カレントのドライブ文字が接続中、または永続割り当ての
-            // 未接続か。`WNetGetConnectionW` は接続情報を引くだけでサーバーへは問い合わせない。
+            // 未接続か。`WNetGetConnectionW` は接続情報を引くだけ（実測は `network_drive::drive_connection` の doc）。
             drive_is_network: match pane.get_current_path() {
                 VirtualPath::Physical(p) => {
                     crate::application::removable_drives::drive_letter_of_path(p).is_some_and(|c| {

@@ -711,7 +711,7 @@ fn tree_subst_drive_letter(vpath: &VirtualPath) -> Option<char> {
 /// ツリーのノードの vpath がネットワークドライブ（接続中か、永続割り当ての未接続）のルートなら、
 /// その文字を返す（#1378）。
 ///
-/// `WNetGetConnectionW` は接続情報を引くだけでサーバーへは問い合わせないので、右クリックのたびに
+/// `WNetGetConnectionW` は接続情報を引くだけ（実測は `network_drive::drive_connection` の doc）なので、右クリックのたびに
 /// 引いてよい。
 fn tree_network_drive_letter(vpath: &VirtualPath) -> Option<char> {
     let letter = tree_drive_root_letter(vpath)?;

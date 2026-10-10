@@ -503,11 +503,12 @@ NextFiler の機能要件・実行モデルに関する仕様です。
     使用して接続する」は OS が受け持ち、資格情報は Windows の資格情報マネージャーに入ります（NextFiler の
     DPAPI 保存には入りません）。表示言語と外観は OS のものです。カレントが UNC（`\\srv\share\...`）なら、
     その共有を入力欄の初期値にします。
-  - 切断は `NetworkDriveController::disconnect` の 1 点に合流します。**先にその文字を開いていたタブを全窓で
+  - 切断は `NetworkDriveController::disconnect` の 1 点に合流します。先に取り外し（#1495）と同じ「取り外し中」の
+    印をその文字に立てて全窓の監視を張り直し、NextFiler 自身の監視ハンドル（ツリー・一覧・他の窓）をその文字から
+    放してから、背景スレッドで `WNetCancelConnection2W` を呼びます。**切断に成功したら、その文字を開いていたタブを全窓で
     UNC 側の同じ場所へ据え直し**（`Z:\a` → `\\srv\share\a`。subst の解除と同じ
-    `FsInvalidation::UnmountedDrive` を UNC を実体として通す）、NextFiler 自身の監視ハンドルをその文字から
-    外してから、背景スレッドで `WNetCancelConnection2W` を呼びます。切断が失敗してもタブは UNC 側に
-    残ります（同じ場所なので中身は変わりません）。
+    `FsInvalidation::UnmountedDrive` を UNC を実体として通す）。切断に失敗したらタブは動かさず、印を外して
+    監視を戻し、外していた間の変更を再列挙で取り込み直します。同じ文字の切断が進行中なら二重には走らせません。
   - 切断は `CONNECT_UPDATE_PROFILE` 付きなので、**永続割り当て（次回サインインで復元されるもの）も消えます**。
     サーバーへ繋がっていない永続割り当て（エクスプローラーの赤い×。`WNetGetConnectionW` が 1201 を返す）も
     切断の対象です。

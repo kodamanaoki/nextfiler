@@ -15,15 +15,17 @@
 //! # 切断の流れ
 //!
 //! 1. 接続を控える（`drive_connection`）。ネットワークドライブでなければ警告で終わる。
-//! 2. そのドライブ文字を開いていたタブを、全窓で UNC 側の同じ場所へ据え直す。監視ハンドルが
-//!    文字から外れる（外さないと NextFiler 自身が「使用中」で切断を拒否させうる）。
+//! 2. 取り外し（#1495）と同じ「取り外し中」の印をその文字に立て、全窓の監視を張り直す。
+//!    `WatchState::allows` がその文字の配下を除くので、ツリー・一覧・他窓の監視がすべて放される
+//!    （放さないと NextFiler 自身のハンドルで `ERROR_OPEN_FILES` になり、強制切断の確認へ誘導する）。
 //! 3. 背景スレッドで少し待ってから切断する（監視スレッドの `Drop` は終了を待たない。
 //!    `EjectController` と同じ理由）。切断は使用中のファイルで待たされうるので UI スレッドで呼ばない。
-//! 4. 結果を `NetworkDriveDisconnectFinished` で戻す。開いているファイルによる拒否は強制切断の
-//!    確認へ進み、承諾されれば `force = true` で要求し直す。
+//! 4. 結果を `NetworkDriveDisconnectFinished` で戻す。成功なら、その文字を開いていたタブを全窓で
+//!    UNC 側の同じ場所へ据え直す（印は文字が消えた再同期で外れる）。失敗なら印を外して監視を戻す。
+//!    開いているファイルによる拒否は強制切断の確認へ進み、承諾されれば `force = true` で要求し直す。
 
 use super::drive_mount_controller::{Level, Outcome};
-use super::{DriveMountController, LayoutController, WindowState};
+use super::{DriveMountController, EjectController, LayoutController, WindowState};
 use crate::application::removable_drives;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::network_drive::{self, DisconnectError, DriveConnection};
@@ -94,14 +96,20 @@ impl NetworkDriveController {
                     DriveConnection::NotNetwork => prefill.unwrap_or_default().to_string(),
                 };
                 log::info!("network drive mapped: {label} -> {remote}");
-                Self::toast(
-                    state,
-                    ToastOptions::success(crate::fl!(
+                // 共有名が引けなければ、空の共有名を差し込まずに文字だけの文面にする。
+                let message = if remote.is_empty() {
+                    crate::fl!(
+                        "toast-map-network-drive-done-letter",
+                        drive = label.as_str()
+                    )
+                } else {
+                    crate::fl!(
                         "toast-map-network-drive-done",
                         drive = label.as_str(),
                         path = remote.as_str()
-                    )),
-                );
+                    )
+                };
+                Self::toast(state, ToastOptions::success(message));
                 DriveMountController::drives_changed_everywhere(state, window);
             }
             // キャンセル。フォーカスをダイアログを開く前の場所へ戻す。
@@ -154,8 +162,8 @@ impl NetworkDriveController {
 
     /// `letter:` のネットワーク接続を切る。**切断の唯一の合流点**。
     ///
-    /// ネットワークドライブでなければ警告で終わる。切断前に、その文字を開いていたタブを全窓で
-    /// UNC 側の同じ場所へ据え直す（モジュール冒頭の 2）。実行中のジョブは止めない——その
+    /// ネットワークドライブでなければ警告で終わる。同じ文字の切断が進行中なら知らせて終わる。
+    /// 切断前に全窓の監視をその文字から放す（モジュール冒頭の 2）。実行中のジョブは止めない——その
     /// ジョブがこれから `letter:` のパスで開く項目は失敗し、ジョブの失敗として報告される。
     pub fn disconnect(state: &mut WindowState, hwnd: HWND, letter: char, force: bool) {
         let letter = letter.to_ascii_uppercase();
@@ -174,23 +182,25 @@ impl NetworkDriveController {
             }
         };
 
+        // 取り外しと同じ「監視を張らない文字」の印を立てる（二重要求も弾く）。ネットワーク
+        // ドライブは取り外し可能と判定されないので、印が付くのはこの 1 文字だけ。
+        let Some(letters) = removable_drives::begin_ejecting(letter) else {
+            Self::toast(
+                state,
+                ToastOptions::info(crate::fl!(
+                    "toast-disconnect-network-drive-busy",
+                    drive = label.as_str()
+                )),
+            );
+            return;
+        };
+
         log::info!("disconnect of {label} ({remote}) requested (force: {force})");
 
-        // 先に据え直す。切断してからでは、消える文字のパスで一覧が残り、監視も文字を掴んだまま
-        // 自分が「使用中」にさせうる。
-        let target = PathBuf::from(&remote);
-        for other in window_registry::all() {
-            if other != hwnd {
-                post_app_message(
-                    other,
-                    AppMessage::DriveUnmounted {
-                        letter,
-                        target: target.clone(),
-                    },
-                );
-            }
-        }
-        DriveMountController::on_unmounted(state, hwnd, letter, target);
+        // 全窓の監視を張り直して、NextFiler 自身のハンドルをこの文字から放す。タブの据え直しは
+        // 待たない——ツリーの監視はドライブの増減が無いと張り直されず、一覧の監視は据え直し先の
+        // 列挙が終わるまで残るので、据え直しでは切断の時点でハンドルが閉じている保証が無い。
+        EjectController::reapply_everywhere(state, hwnd, false);
 
         // HWND は `Send` でないので整数で運ぶ（`EjectController::start` と同じ）。用途は完了時の
         // 宛先の引き直し（`alive_or_primary`）と `PostMessage` だけ。
@@ -217,6 +227,8 @@ impl NetworkDriveController {
             })
             .is_ok();
         if !spawned {
+            removable_drives::end_ejecting(&letters);
+            EjectController::reapply_everywhere(state, hwnd, true);
             Self::toast(
                 state,
                 ToastOptions::error(crate::fl!(
@@ -231,8 +243,10 @@ impl NetworkDriveController {
 
     /// 切断の結果を受けて、利用者へ知らせる（`AppMessage::NetworkDriveDisconnectFinished`）。
     ///
-    /// 開いているファイルによる拒否（`force` でないとき）は、トーストでなく強制切断の確認へ進む。
-    /// どの結果でも最後に全窓のドライブ表示を再同期する。
+    /// 成功なら、その文字を開いていたタブを全窓で UNC 側の同じ場所へ据え直す（ドライブ表示の
+    /// 再同期も兼ねる。「取り外し中」の印は文字が消えた再同期で外れる）。失敗なら印を外して
+    /// 全窓の監視を戻し、ドライブ表示を再同期する。開いているファイルによる拒否（`force` で
+    /// ないとき）は、トーストでなく強制切断の確認へ進む。
     pub fn on_disconnect_finished(
         state: &mut WindowState,
         hwnd: HWND,
@@ -243,8 +257,30 @@ impl NetworkDriveController {
     ) {
         let label = format!("{letter}:");
         match &result {
-            Ok(()) => log::info!("disconnected {label} ({remote})"),
-            Err(error) => log::warn!("disconnect of {label} ({remote}) failed: {error:?}"),
+            Ok(()) => {
+                log::info!("disconnected {label} ({remote})");
+                // 切断の後で据え直す（失敗したときにタブを動かさない）。
+                let target = PathBuf::from(&remote);
+                for other in window_registry::all() {
+                    if other != hwnd {
+                        post_app_message(
+                            other,
+                            AppMessage::DriveUnmounted {
+                                letter,
+                                target: target.clone(),
+                            },
+                        );
+                    }
+                }
+                DriveMountController::on_unmounted(state, hwnd, letter, target);
+            }
+            Err(error) => {
+                log::warn!("disconnect of {label} ({remote}) failed: {error:?}");
+                // 監視を外していた間の変更は届いていないので、張り直しと併せて取り込み直す。
+                removable_drives::end_ejecting(&[letter]);
+                EjectController::reapply_everywhere(state, hwnd, true);
+                DriveMountController::drives_changed_everywhere(state, hwnd);
+            }
         }
         match disconnect_step(&result, force) {
             DisconnectStep::Toast(outcome) => {
@@ -269,7 +305,6 @@ impl NetworkDriveController {
                 );
             }
         }
-        DriveMountController::drives_changed_everywhere(state, hwnd);
     }
 
     /// 強制切断の確認を出し、承諾なら `force = true` で切断を要求し直す
@@ -382,6 +417,34 @@ fn disconnect_message(key: &str, drive: &str, path: &str, code: &str) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 切断に失敗したら「取り外し中」の印を外して監視を戻す。外し忘れると、その文字は以後ずっと
+    /// 自動更新されない。二重要求は印で弾かれる（同じ文字へ切断が二重に走らない）。
+    ///
+    /// プロセス全体の状態を使うので、他のテスト（取り外しは R/S/T/U、監視は Q）と重ならない V を使う。
+    #[test]
+    fn failed_disconnect_releases_the_watch_exclusion() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use std::path::Path;
+        let mut state = create_test_state();
+        let hwnd = HWND(std::ptr::null_mut());
+
+        assert_eq!(removable_drives::begin_ejecting('V'), Some(vec!['V']));
+        let refused = removable_drives::begin_ejecting('V').is_none();
+        NetworkDriveController::on_disconnect_finished(
+            &mut state,
+            hwnd,
+            'V',
+            r"\\srv\share".to_string(),
+            true,
+            Err(DisconnectError::OpenFiles),
+        );
+        let released = !removable_drives::is_ejecting_path(Path::new(r"V:\a"));
+        removable_drives::end_ejecting(&['V']);
+
+        assert!(refused, "切断中の文字への二重要求は弾く");
+        assert!(released, "失敗したら監視の除外を外す");
+    }
 
     fn toast_of(step: DisconnectStep) -> Outcome {
         match step {

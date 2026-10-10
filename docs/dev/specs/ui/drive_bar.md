@@ -74,7 +74,7 @@ pub struct DriveBar {
 
 **選択中のドライブが `subst` で張られたもの（#1414）なら、代わりに「マウント解除」を出します。** 判定は `dos_device::subst_target`（`QueryDosDeviceW` は I/O をしない）。実体側のドライブが取り外し可能でも subst の行では取り外しを出しません（ツリーと同じ）。選ばれたら `AppMessage::UnmountDriveRequested { letter }` を投函し、`DriveMountController::unmount` に合流します。出す項目は純関数 `context_actions` が決めます。
 
-**選択中のドライブがネットワークドライブ（#1378）なら「ネットワークドライブの切断」を出します。** 判定は `network_drive::drive_connection`（`WNetGetConnectionW` は接続情報を引くだけでサーバーへ問い合わせない）で、接続中に加えてサーバーへ繋がっていない永続割り当て（1201）も対象です。`subst` の判定が先です。選ばれたら `AppMessage::DisconnectNetworkDriveRequested { letter, force: false }` を投函し、`NetworkDriveController::disconnect` に合流します。
+**選択中のドライブがネットワークドライブ（#1378）なら「ネットワークドライブの切断」を出します。** 判定は `network_drive::drive_connection`（`WNetGetConnectionW` はリダイレクターの接続情報を引くだけ。開発機の実測で接続中の NAS のドライブでも初回 2.9ms・以後 0.1ms 未満）で、接続中に加えてサーバーへ繋がっていない永続割り当て（1201）も対象です。`subst` の判定が先です。選ばれたら `AppMessage::DisconnectNetworkDriveRequested { letter, force: false }` を投函し、`NetworkDriveController::disconnect` に合流します。
 
 ---
 

@@ -209,7 +209,9 @@ impl EjectController {
     /// `resync` は除外を**戻す**とき（取り外しの失敗）に立てる。監視を外していた間（再試行を
     /// 含めて数秒）の変更はイベントとして届かず、張り直しは再列挙しないので、自動更新の再開
     /// （`toggle_auto_update`）と同じく一覧の再列挙とツリーの再取得で取り込み直す。
-    fn reapply_everywhere(state: &mut WindowState, hwnd: HWND, resync: bool) {
+    ///
+    /// ネットワークドライブの切断（#1378, `NetworkDriveController`）も同じ印で監視を放すので共用する。
+    pub(crate) fn reapply_everywhere(state: &mut WindowState, hwnd: HWND, resync: bool) {
         DirWatcherController::reapply_watch_policy(state, hwnd);
         if resync {
             DirWatcherController::resync_after_resume(state, hwnd);

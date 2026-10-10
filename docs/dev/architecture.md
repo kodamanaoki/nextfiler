@@ -480,6 +480,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `chunk_uploader.rs` / `upload_config.rs`    | クラウド向け分割アップロード。詳細: [`specs/operations/chunk_upload.md`](specs/operations/chunk_upload.md) |
 | `directory_watcher.rs`                      | ローカルフォルダーの外部変更監視。監視ハンドルが `DirectoryWatch` を実装し、能力を公開する `WatchableFileSystem` 側は `LocalFileSystem` が実装する。詳細: [`architecture/directory_watcher.md`](architecture/directory_watcher.md) |
 | `dos_device.rs`                             | ドライブ文字の割り当て（#1414、`subst` 相当）。`DefineDosDeviceW` / `QueryDosDeviceW` の薄い包みで、空き文字の判定・張る・外す・`subst` の実体の解釈を持つ。同じ文字への定義は積み重なるので、空きは張る直前に確かめ直し、外すときは現在の定義だけを完全一致で外す。即座に戻る（I/O をしない）ので UI スレッドから呼んでよい |
+| `network_drive.rs`                          | ネットワークドライブ（OS のネットワーク接続, #1378）。OS 標準の割り当てダイアログ（`WNetConnectionDialog1W`）・切断（`WNetCancelConnection2W`、`CONNECT_UPDATE_PROFILE` で永続割り当ても消す）・ドライブ文字の接続先の照会（`WNetGetConnectionW`。`local_filesystem::resource_key` の UNC 化もここを使う）。アプリ内の保存接続（`smb_filesystem` / #1329）には触れない |
 | `http_client.rs` / `graph_api_utils.rs`     | HTTP クライアントと Microsoft Graph API ユーティリティ       |
 | `async_utils.rs`                            | クラウド FS の非同期 HTTP を同期の `FileSystem` 契約へ橋渡しする（`block_on_async`） |
 | `fs_boundary.rs` / `transfer_utils.rs` / `temp_spill.rs` | FS 境界のパス規約の表明（#963）、クロスFS 転送の共通処理、仮想 FS の実体を一時ファイルへ書き出す処理（#849 / #1062） |
@@ -569,6 +570,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `dir_watcher_controller.rs`      | フォルダー監視の張り替えと変更通知の反映（#693 の `as_watchable()` 経由） |
 | `drive_mount_controller.rs`      | フォルダーのドライブ文字へのマウントと解除（#1414、`subst` 相当）。マウント（コマンドの空き文字ポップアップ・一覧右クリックのサブメニュー）と解除（コマンド・ドライブバー・ツリー）の各合流点で、結果をトーストで知らせ、全窓のドライブ表示を再同期する |
 | `eject_controller.rs`            | ドライブの安全な取り外し（#1495）。入口（コマンド・ドライブバー・ツリー）の合流点で、全窓の監視を外してから背景で取り外しを要求し、結果をトーストで知らせる。取り外し可否の判定も背景で回す |
+| `network_drive_controller.rs`   | ネットワークドライブの割り当てと切断（#1378）。割り当てはモーダル投函で OS 標準のダイアログを開き、切断（コマンド・ドライブバー・ツリー）は 1 点に合流して、取り外しと同じ印で全窓の監視を外してから背景で切り、成功したら開いていたタブを UNC 側へ据え直す |
 | `roles_controller.rs`            | 可視範囲のロール（アイコン・サムネイル等）解決の制御 |
 | `search_controller.rs` / `search_state.rs` | インクリメンタルサーチ制御・状態 |
 | `omnibar_controller.rs`          | Omnibar（統合入力欄）のモード調停（#644） |
