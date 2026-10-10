@@ -721,7 +721,11 @@ impl KeyboardHandler {
     /// 相対名の `join` そのものは残す——`..` や子フォルダー名の直接入力がこの分岐の本来の
     /// 目的で、共有リンク配下でそれを拒む #1808 のガードもこの内側にある。
     fn is_relative_name_input(input: &str) -> bool {
-        PathBuf::from(input).is_relative() && url_scheme(input).is_none()
+        PathBuf::from(input).is_relative()
+            && url_scheme(input).is_none()
+            // サーバーだけの `\\HOST`（#1489）は std では相対扱いだが、それ自体が完全な場所。
+            // 名前として `join` すると `C:\HOST` や現在の共有の中の `HOST` へ化ける。
+            && crate::domain::virtual_path::unc_server_root(std::path::Path::new(input)).is_none()
     }
 
     /// 入力が `scheme://` 形式なら、`://` の直後（ボディ開始）のバイト位置を返す。
@@ -2179,6 +2183,26 @@ mod tests {
             assert!(
                 !KeyboardHandler::is_relative_name_input(input),
                 "絶対パスは `join` しないこと: {input}"
+            );
+        }
+
+        // サーバーだけの UNC（#1489）。`is_relative()` は真を返すが、現在地の子の名前ではなく
+        // サーバーの共有一覧そのもの。`join` すると `C:\srv` や現在の共有の中の `srv` へ化ける。
+        for input in [r"\\srv", r"\\srv\", "//srv"] {
+            assert!(
+                std::path::Path::new(input).is_relative(),
+                "`\\\\HOST` は std では相対扱い（ゲートが要る根拠）: {input}"
+            );
+            assert!(
+                !KeyboardHandler::is_relative_name_input(input),
+                "サーバーだけの UNC を子の名前として `join` しないこと: {input}"
+            );
+            assert_eq!(
+                crate::domain::virtual_path::VirtualPath::from_string(input).normalize(),
+                crate::domain::virtual_path::VirtualPath::Physical(std::path::PathBuf::from(
+                    r"\\srv"
+                )),
+                "ダイアログの入力解決はサーバーの場所へ着く: {input}"
             );
         }
 
