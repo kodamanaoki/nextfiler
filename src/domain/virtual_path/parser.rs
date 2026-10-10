@@ -110,6 +110,17 @@ impl VirtualPath {
             debug!("[VirtualPath::from_string] → S3(secure) branch");
             return parse_s3(rest, true);
         }
+        // Seafile（#2537）。S3 と同じ割り当てで **`seafile://` が HTTPS**、`seafilehttp://` が
+        // 平文 HTTP。`seafilehttp://` は `seafile://` を接頭に持たない（`seafileh…`）ので
+        // 順序依存は無いが、長い綴りを先に判定して取り違えの余地を作らない。
+        if let Some(rest) = path_str.strip_prefix("seafilehttp://") {
+            debug!("[VirtualPath::from_string] → Seafile branch");
+            return parse_seafile(rest, false);
+        }
+        if let Some(rest) = path_str.strip_prefix("seafile://") {
+            debug!("[VirtualPath::from_string] → Seafile(secure) branch");
+            return parse_seafile(rest, true);
+        }
         if let Some(body) = path_str.strip_prefix("file://") {
             debug!("[VirtualPath::from_string] → file:// (Physical)");
             return Self::Physical(url_body_to_physical(body));
@@ -696,6 +707,58 @@ fn parse_s3(rest: &str, secure: bool) -> VirtualPath {
             .join("/")
     };
     VirtualPath::S3 {
+        host,
+        port,
+        user,
+        path: decoded_path,
+        secure,
+    }
+}
+
+/// Seafile の既定ポート。`seafile://`（HTTPS）は 443、`seafilehttp://`（平文 HTTP）は 80。
+///
+/// 非既定ポートは URL に明示する（`seafilehttp://localhost:8000/...`）。
+fn seafile_default_port(secure: bool) -> u16 {
+    if secure { 443 } else { 80 }
+}
+
+/// `seafile://` / `seafilehttp://` を除いた本体 `[user@]host[:port][/repo_id[/path]]` を
+/// `VirtualPath::Seafile` へ解析する。`secure` は `seafile://`（HTTPS）か `seafilehttp://`（平文 HTTP）かを表す。
+///
+/// [`parse_webdav`] と同じ規則:
+/// - `user@` は省略可（user はメールアドレスで `@` を含みうるため、`rsplit_once('@')` で
+///   **最後の `@`** を境界にする。`tester@example.com@host` は user=`tester@example.com`）
+///   省略時は空（接続時にプロファイル／ダイアログで補完する）。S3 と同じく user は
+///   パーセントデコードしない（正規 URL も user を生のまま書く）
+/// - `:port` は省略可（省略時は HTTPS 443 / HTTP 80）
+/// - `/path` は省略可（省略時はルート `/` ＝ ライブラリ一覧）。各セグメントはパーセントデコードする
+fn parse_seafile(rest: &str, secure: bool) -> VirtualPath {
+    let default_port = seafile_default_port(secure);
+    // authority（最初の `/` まで）と path を分割する。
+    let (authority, path) = match rest.find('/') {
+        Some(pos) => (&rest[..pos], &rest[pos..]),
+        None => (rest, "/"),
+    };
+    // `user@` を分離する（`@` は最後のものを境界とする）。
+    let (user, host_port) = match authority.rsplit_once('@') {
+        Some((u, hp)) => (u.to_string(), hp),
+        None => (String::new(), authority),
+    };
+    // `host:port` を分離する（最後の `:` を境界とする。IPv6 角括弧表記は非対応）。
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(default_port)),
+        None => (host_port.to_string(), default_port),
+    };
+    // path の各セグメントをデコードして格納する（絶対パスの先頭 `/` を保つ）。
+    let decoded_path = if path.is_empty() || path == "/" {
+        "/".to_string()
+    } else {
+        path.split('/')
+            .map(decode_segment)
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    VirtualPath::Seafile {
         host,
         port,
         user,

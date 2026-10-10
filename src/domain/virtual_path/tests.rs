@@ -2159,6 +2159,43 @@ round_trip_table! {
             "s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com:443/my-bucket/My%20Docs/%E8%B3%87%E6%96%99.txt",
         ),
     ],
+    Seafile: VirtualPath::Seafile { .. } => [
+        // **短い `seafile://` が HTTPS**、平文 HTTP が `seafilehttp://`（S3 と同じ割り当て）。
+        // ルート `/` はライブラリ一覧。user はログイン名（メールアドレス）で `@` を含む。
+        rt(
+            "seafile_root_is_library_list",
+            sample_seafile("/", true),
+            "seafile://tester@example.com@seafile.example.com:443/",
+        ),
+        // ライブラリは名前でなく repo_id で識別する。
+        rt(
+            "seafile_library",
+            sample_seafile("/0f3c1a2e-5b6d-4e7f-8a9b-0c1d2e3f4a5b", true),
+            "seafile://tester@example.com@seafile.example.com:443/0f3c1a2e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+        ),
+        rt(
+            "seafile_space_and_multibyte_item",
+            sample_seafile("/0f3c1a2e-5b6d-4e7f-8a9b-0c1d2e3f4a5b/a/日本語 b.txt", true),
+            "seafile://tester@example.com@seafile.example.com:443/0f3c1a2e-5b6d-4e7f-8a9b-0c1d2e3f4a5b/a/%E6%97%A5%E6%9C%AC%E8%AA%9E%20b.txt",
+        ),
+        rt(
+            "seafile_plain_http",
+            sample_seafile("/0f3c1a2e-5b6d-4e7f-8a9b-0c1d2e3f4a5b/docs", false),
+            "seafilehttp://tester@example.com@seafile.example.com:80/0f3c1a2e-5b6d-4e7f-8a9b-0c1d2e3f4a5b/docs",
+        ),
+        // user 省略（接続時にプロファイルから補完する入口）と非既定ポート。
+        rt(
+            "seafile_empty_user_and_custom_port",
+            VirtualPath::Seafile {
+                host: "localhost".to_string(),
+                port: 8000,
+                user: String::new(),
+                path: "/".to_string(),
+                secure: false,
+            },
+            "seafilehttp://localhost:8000/",
+        ),
+    ],
     Search: VirtualPath::Search { .. } => [
         rt(
             "search_local_base_term",
@@ -5541,6 +5578,182 @@ fn sample_s3(path: &str, secure: bool) -> VirtualPath {
     }
 }
 
+/// 往復表用の Seafile サンプル。`user` はログイン名（メールアドレス＝`@` を含む）。
+fn sample_seafile(path: &str, secure: bool) -> VirtualPath {
+    VirtualPath::Seafile {
+        host: "seafile.example.com".to_string(),
+        port: if secure { 443 } else { 80 },
+        user: "tester@example.com".to_string(),
+        path: path.to_string(),
+        secure,
+    }
+}
+
+// ─── Seafile（#2537）─────────────────────────────────────────────────
+
+#[test]
+fn test_seafile_parse_default_port_when_omitted() {
+    // :port 省略時は seafile=443（HTTPS）/ seafilehttp=80（平文 HTTP）。
+    assert_eq!(
+        VirtualPath::from_string("seafile://tester@example.com@seafile.example.com/REPO/a"),
+        sample_seafile("/REPO/a", true)
+    );
+    assert_eq!(
+        VirtualPath::from_string("seafilehttp://tester@example.com@seafile.example.com/REPO/a"),
+        sample_seafile("/REPO/a", false)
+    );
+}
+
+#[test]
+fn test_seafile_parse_splits_user_at_last_at_sign() {
+    // user はメールアドレスで `@` を含む。最後の `@` を user/host の境界にする。
+    let VirtualPath::Seafile { user, host, .. } =
+        VirtualPath::from_string("seafile://tester@example.com@seafile.example.com:443/")
+    else {
+        panic!("seafile:// must parse into the Seafile variant");
+    };
+    assert_eq!(user, "tester@example.com");
+    assert_eq!(host, "seafile.example.com");
+}
+
+#[test]
+fn test_seafile_short_scheme_is_https() {
+    let VirtualPath::Seafile { secure, .. } = VirtualPath::from_string("seafile://h/") else {
+        panic!("seafile:// must parse into the Seafile variant");
+    };
+    assert!(secure, "seafile:// must mean HTTPS");
+    let VirtualPath::Seafile { secure, .. } = VirtualPath::from_string("seafilehttp://h:8000/")
+    else {
+        panic!("seafilehttp:// must parse into the Seafile variant");
+    };
+    assert!(!secure, "seafilehttp:// must mean plain HTTP");
+}
+
+#[test]
+fn test_seafile_parent_join_file_name() {
+    assert_eq!(
+        sample_seafile("/REPO/a/b", true).expect_parent("seafile parent"),
+        sample_seafile("/REPO/a", true)
+    );
+    // ライブラリ直下の親はルート（ライブラリ一覧）。
+    assert_eq!(
+        sample_seafile("/REPO", true).expect_parent("seafile parent to root"),
+        sample_seafile("/", true)
+    );
+    assert_eq!(sample_seafile("/", true).parent(), None);
+    assert_eq!(
+        sample_seafile("/", true).expect_join("REPO"),
+        sample_seafile("/REPO", true)
+    );
+    assert_eq!(
+        sample_seafile("/REPO", true).expect_join("a"),
+        sample_seafile("/REPO/a", true)
+    );
+    assert_eq!(
+        sample_seafile("/REPO/a", true).file_name().as_deref(),
+        Some("a")
+    );
+    // ルートの表示名はホスト名。
+    assert_eq!(
+        sample_seafile("/", true).file_name().as_deref(),
+        Some("seafile.example.com")
+    );
+}
+
+#[test]
+fn test_seafile_is_root_location_only_for_library_list() {
+    assert!(sample_seafile("/", true).is_root_location());
+    // ライブラリは一覧の中の 1 項目（ローカルへのダウンロードは通してよい）。
+    assert!(!sample_seafile("/REPO", true).is_root_location());
+    assert!(!sample_seafile("/REPO/a", true).is_root_location());
+}
+
+#[test]
+fn test_seafile_normalize_resolves_dot_dot() {
+    assert_eq!(
+        sample_seafile("/REPO/a/../b", true).normalize(),
+        sample_seafile("/REPO/b", true)
+    );
+}
+
+#[test]
+fn test_seafile_predicates_and_boundary() {
+    let vp = sample_seafile("/REPO/docs", true);
+    assert!(vp.is_seafile());
+    assert!(!vp.is_s3());
+    assert!(!vp.is_webdav());
+    assert!(vp.is_connection());
+    // 接続型ファミリーなので OAuth 前提の「クラウド」判定には入らない。
+    assert!(!vp.is_cloud());
+    assert!(!vp.is_id_based());
+    assert!(!vp.is_synthetic_view());
+    assert_eq!(vp.service_type(), None);
+    assert_eq!(vp.as_physical_path(), None);
+    // FS 操作・転送境界には `/<repo_id>/<パス>` を渡す（正規 URL ではない）。
+    assert_eq!(vp.to_fs_path(), PathBuf::from("/REPO/docs"));
+    assert_eq!(vp.fs_boundary_path(), PathBuf::from("/REPO/docs"));
+    assert_eq!(
+        vp.to_path_buf(),
+        PathBuf::from("seafile://tester@example.com@seafile.example.com:443/REPO/docs")
+    );
+}
+
+#[test]
+fn test_seafile_partial_eq_distinguishes_user_secure_port_and_path() {
+    assert_ne!(sample_seafile("/R", false), sample_seafile("/R", true));
+    assert_ne!(sample_seafile("/R", true), sample_seafile("/S", true));
+    assert_ne!(
+        sample_seafile("/R", true),
+        VirtualPath::Seafile {
+            host: "seafile.example.com".to_string(),
+            port: 8443,
+            user: "tester@example.com".to_string(),
+            path: "/R".to_string(),
+            secure: true,
+        }
+    );
+    // user（ログイン名）違いは別の接続。
+    assert_ne!(
+        sample_seafile("/R", true),
+        VirtualPath::Seafile {
+            host: "seafile.example.com".to_string(),
+            port: 443,
+            user: "other@example.com".to_string(),
+            path: "/R".to_string(),
+            secure: true,
+        }
+    );
+    // S3 とは同一フィールドでも等しくない。
+    assert_ne!(
+        sample_seafile("/R", true),
+        VirtualPath::S3 {
+            host: "seafile.example.com".to_string(),
+            port: 443,
+            user: "tester@example.com".to_string(),
+            path: "/R".to_string(),
+            secure: true,
+        }
+    );
+}
+
+#[test]
+fn test_seafile_sibling_from_fs_path_keeps_endpoint() {
+    let base = sample_seafile("/REPO/a", true);
+    assert_eq!(
+        base.sibling_from_fs_path(Path::new("/OTHER/b")),
+        sample_seafile("/OTHER/b", true)
+    );
+}
+
+#[test]
+fn test_seafile_address_bar_path_is_human_readable() {
+    let vp = sample_seafile("/REPO/My Docs", true);
+    assert_eq!(
+        vp.address_bar_path(),
+        "seafile://tester@example.com@seafile.example.com:443/REPO/My Docs"
+    );
+}
+
 // ─── S3 / S3 互換（#407）─────────────────────────────────────────────
 
 #[test]
@@ -6371,7 +6584,15 @@ fn trim_url_body_keeps_the_archive_boundary_slash() {
 /// `/dir!/` になり、別のリモートパスを指す。
 #[test]
 fn trim_url_body_strips_every_trailing_slash_for_non_archive_schemes() {
-    for scheme in ["sftp://", "ftp://", "ftps://", "webdav://", "davs://"] {
+    for scheme in [
+        "sftp://",
+        "ftp://",
+        "ftps://",
+        "webdav://",
+        "davs://",
+        "seafile://",
+        "seafilehttp://",
+    ] {
         assert_eq!(
             trim_url_body_trailing_slashes(scheme, "user@host/dir!/"),
             "user@host/dir!",

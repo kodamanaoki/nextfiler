@@ -239,6 +239,34 @@ impl VirtualPathDisplay for VirtualPath {
                     format!("{}://{}@{}:{}{}", scheme, user, host, port, encoded_path)
                 }
             }
+            Self::Seafile {
+                host,
+                port,
+                user,
+                path,
+                secure,
+            } => {
+                // WebDAV と同じくセグメントをパーセントエンコードする。scheme は secure で
+                // 分岐し、S3 と同じく**短い `seafile://` が HTTPS**、平文 HTTP が `seafilehttp://`。
+                // user（メールアドレス）の `@` は生のまま書く——parser が最後の `@` で分けるので往復する。
+                let encoded_path = path
+                    .split('/')
+                    .map(|seg| {
+                        if seg.is_empty() {
+                            String::new()
+                        } else {
+                            encode_segment(seg)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let scheme = if *secure { "seafile" } else { "seafilehttp" };
+                if user.is_empty() {
+                    format!("{}://{}:{}{}", scheme, host, port, encoded_path)
+                } else {
+                    format!("{}://{}@{}:{}{}", scheme, user, host, port, encoded_path)
+                }
+            }
             Self::Search { base, query } => {
                 // base 自身がクエリを持つ（`?e=xxxx` を保持する SharePoint / OneDrive の
                 // 共有リンク、クエリ付き Dropbox URL、入れ子の search://）と、生の `?` が
@@ -488,6 +516,21 @@ impl VirtualPathDisplay for VirtualPath {
                 secure,
             } => {
                 let scheme = if *secure { "s3" } else { "s3http" };
+                if user.is_empty() {
+                    format!("{}://{}:{}{}", scheme, host, port, path)
+                } else {
+                    format!("{}://{}@{}:{}{}", scheme, user, host, port, path)
+                }
+            }
+            // Seafile も path（`/repo_id/パス`）はデコード済みのためそのまま表示する。
+            Self::Seafile {
+                host,
+                port,
+                user,
+                path,
+                secure,
+            } => {
+                let scheme = if *secure { "seafile" } else { "seafilehttp" };
                 if user.is_empty() {
                     format!("{}://{}:{}{}", scheme, host, port, path)
                 } else {

@@ -294,6 +294,31 @@ pub enum VirtualPath {
         path: String,
         secure: bool,
     },
+    /// Seafile（Web API）上のパス（#2537）。
+    ///
+    /// host / port はサーバーの identity、`user` は**ログイン名（メールアドレス）**。
+    /// 同じサーバーを別アカウントで使い分けられるよう identity に含める。
+    ///
+    /// `path` は **`/<repo_id>/<ライブラリ内パス>`** 形式で、ルート `/` はライブラリ一覧を指す。
+    /// ライブラリは名前でなく **repo_id（UUID）で識別する**——同名のライブラリが並ぶ
+    /// （自分で同名を作れる・共有された物が自分の物と同名になる、実測）ため、名前では
+    /// 一意にならない。名前は表示名（`get_display_name`）としてだけ使う。
+    ///
+    /// `secure` が真なら HTTPS（`seafile://`）、偽なら平文 HTTP（`seafilehttp://`）。
+    /// S3 と同じ割り当てで、短い綴りを TLS 側に置いている。
+    ///
+    /// API トークンは URL に含めず、接続リポジトリ（DPAPI 暗号化）が保持する。
+    ///
+    /// 例: Seafile { host: "seafile.example.com".into(), port: 443,
+    ///               user: "alice@example.com".into(),
+    ///               path: "/0f3c…-repo-id/docs".into(), secure: true }
+    Seafile {
+        host: String,
+        port: u16,
+        user: String,
+        path: String,
+        secure: bool,
+    },
     /// 検索結果のロケーション（#482）。
     /// base: 検索対象のルート（検索を開始したフォルダー）
     /// query: 検索条件
@@ -410,6 +435,22 @@ impl PartialEq for VirtualPath {
                     secure: s1,
                 },
                 Self::S3 {
+                    host: h2,
+                    port: p2,
+                    user: u2,
+                    path: pa2,
+                    secure: s2,
+                },
+            ) => h1 == h2 && p1 == p2 && u1 == u2 && pa1 == pa2 && s1 == s2,
+            (
+                Self::Seafile {
+                    host: h1,
+                    port: p1,
+                    user: u1,
+                    path: pa1,
+                    secure: s1,
+                },
+                Self::Seafile {
                     host: h2,
                     port: p2,
                     user: u2,
@@ -714,6 +755,11 @@ impl VirtualPath {
         matches!(self, Self::S3 { .. })
     }
 
+    /// Seafile（`seafile://` / `seafilehttp://`、#2537）かどうか
+    pub fn is_seafile(&self) -> bool {
+        matches!(self, Self::Seafile { .. })
+    }
+
     /// 書庫ルート（圧縮ファイル自身）か。`internal_path` が文字列として空か `"."`（`./` は含まない。
     /// `parent()` の Archive 枝が元から見ていた集合と同じ）。
     ///
@@ -776,7 +822,8 @@ impl VirtualPath {
             | Self::Sftp { .. }
             | Self::Ftp { .. }
             | Self::WebDav { .. }
-            | Self::S3 { .. } => false,
+            | Self::S3 { .. }
+            | Self::Seafile { .. } => false,
         }
     }
 
@@ -812,6 +859,7 @@ impl VirtualPath {
             | Self::Ftp { .. }
             | Self::WebDav { .. }
             | Self::S3 { .. }
+            | Self::Seafile { .. }
             | Self::Search { .. }
             // タグ集約はクラウドではない。**中身にクラウド項目が並ぶこと**とは別の話で、
             // ここが真になると「このロケーションはクラウド上にある」を前提にした分岐
@@ -828,7 +876,11 @@ impl VirtualPath {
     /// 持ち、FS 境界の表記は [`to_fs_path`](Self::to_fs_path) が返すその 1 本。
     pub fn is_connection(&self) -> bool {
         match self {
-            Self::Sftp { .. } | Self::Ftp { .. } | Self::WebDav { .. } | Self::S3 { .. } => true,
+            Self::Sftp { .. }
+            | Self::Ftp { .. }
+            | Self::WebDav { .. }
+            | Self::S3 { .. }
+            | Self::Seafile { .. } => true,
             Self::Physical(_)
             | Self::Archive { .. }
             | Self::Shell(_)
@@ -863,6 +915,7 @@ impl VirtualPath {
             | Self::Ftp { .. }
             | Self::WebDav { .. }
             | Self::S3 { .. }
+            | Self::Seafile { .. }
             | Self::Physical(_)
             | Self::Archive { .. }
             | Self::Shell(_)
@@ -886,6 +939,7 @@ impl VirtualPath {
             | Self::Ftp { .. }
             | Self::WebDav { .. }
             | Self::S3 { .. }
+            | Self::Seafile { .. }
             | Self::Search { .. }
             // タグの**付与キー**はフラット ID を採る（#1317）が、それは項目側の話。
             // ロケーションとしての `tag://{id}` は ID チェーンを持たない。
@@ -908,6 +962,7 @@ impl VirtualPath {
             Self::Sftp { path, .. }
             | Self::Ftp { path, .. }
             | Self::WebDav { path, .. }
+            | Self::Seafile { path, .. }
             | Self::S3 { path, .. } => PathBuf::from(path),
             Self::GoogleDrive { .. }
             | Self::Box { .. }
@@ -951,6 +1006,7 @@ impl VirtualPath {
             | VirtualPath::Ftp { .. }
             | VirtualPath::WebDav { .. }
             | VirtualPath::S3 { .. }
+            | VirtualPath::Seafile { .. }
             | VirtualPath::Search { .. }
             | VirtualPath::TagQuery { .. } => None,
         }
@@ -1097,6 +1153,7 @@ impl VirtualPath {
             VirtualPath::Sftp { path, .. }
             | VirtualPath::Ftp { path, .. }
             | VirtualPath::WebDav { path, .. }
+            | VirtualPath::Seafile { path, .. }
             | VirtualPath::S3 { path, .. } => PathBuf::from(path),
             // FS 側で base とクエリを復元できるよう正規 URL を丸ごと渡す
             VirtualPath::Search { .. } => PathBuf::from(self.to_canonical_url()),
@@ -1193,6 +1250,19 @@ impl VirtualPath {
                 path: raw.into_owned(),
                 secure: *secure,
             },
+            Self::Seafile {
+                host,
+                port,
+                user,
+                secure,
+                ..
+            } => Self::Seafile {
+                host: host.clone(),
+                port: *port,
+                user: user.clone(),
+                path: raw.into_owned(),
+                secure: *secure,
+            },
             // 以下は境界形がそのまま正規 URL へ戻る（あるいは戻せない）。**ワイルドカードに
             // しない**——バリアントが増えたときに黙ってここへ落ちると、まさに「入口の数だけ
             // 取りこぼす」形になる。名指しにしておけば追加した側がコンパイルエラーで気付く。
@@ -1241,6 +1311,7 @@ impl VirtualPath {
             VirtualPath::Sftp { .. }
             | VirtualPath::Ftp { .. }
             | VirtualPath::WebDav { .. }
+            | VirtualPath::Seafile { .. }
             | VirtualPath::S3 { .. } => PathBuf::from(self.to_canonical_url()),
             VirtualPath::Search { .. } | VirtualPath::TagQuery { .. } => {
                 PathBuf::from(self.to_canonical_url())
