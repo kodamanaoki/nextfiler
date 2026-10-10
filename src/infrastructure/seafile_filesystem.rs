@@ -39,6 +39,8 @@
 //! - [`filesystem`] — `FileSystem` / `WritableFileSystem` の実装。
 //! - [`client`] — reqwest 上の薄い Seafile クライアント（トークン認証・各 API）。
 //! - [`transfer`] — 同期 `Read`/`Write` と非同期 HTTP を橋渡しする転送ストリーム。
+//! - `repository` — 接続プロファイル（JSON）と API トークン（DPAPI）の永続化。
+//! - `connections` — 接続の共有ホルダー（ログイン・登録・スキーム解決・`ConnectionRegistry`）。
 
 pub mod client;
 pub mod error;
@@ -47,9 +49,14 @@ pub mod path;
 
 pub mod transfer;
 
+mod connections;
+mod repository;
+
 pub use client::{
     AuthTokenOutcome, SEAFILE_DEFAULT_PORT_HTTP, SEAFILE_DEFAULT_PORT_HTTPS, SeafileClient,
     SeafileDirent, SeafileEndpoint, SeafileItemKind, SeafileRepo,
 };
+pub use connections::{LoginOutcome, SeafileConnections, default_port, endpoint_profile};
 pub use filesystem::SeafileFileSystem;
 pub use path::SeafileLocation;
+pub use repository::SeafileConnectionRepository;

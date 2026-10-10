@@ -37,6 +37,7 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::domain::{FileItem, FileSystem};
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::s3_filesystem::S3Connections;
+use crate::infrastructure::seafile_filesystem::SeafileConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::infrastructure::unresolved_filesystem::UnresolvedFileSystem;
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
@@ -222,6 +223,7 @@ impl Navigator {
         ftp_connections: Arc<FtpConnections>,
         webdav_connections: Arc<WebDavConnections>,
         s3_connections: Arc<S3Connections>,
+        seafile_connections: Arc<SeafileConnections>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
         start_path: VirtualPath,
@@ -236,6 +238,7 @@ impl Navigator {
             ftp_connections,
             webdav_connections,
             s3_connections,
+            seafile_connections,
             archive_fs_factory,
             providers,
         );
@@ -916,6 +919,7 @@ mod tests {
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
             S3Connections::for_test(),
+            crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
             Box::new(MockFactory),
             providers,
             VirtualPath::from_physical(PathBuf::from(start_path)),
@@ -2466,6 +2470,7 @@ mod tests {
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
             S3Connections::for_test(),
+            crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>],
             start_path.clone(),
@@ -2598,6 +2603,7 @@ mod tests {
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
             S3Connections::for_test(),
+            crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
             Box::new(MockFactory),
             vec![],
             VirtualPath::from_physical(PathBuf::from("C:\\")),
@@ -2622,6 +2628,7 @@ mod tests {
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
             S3Connections::for_test(),
+            crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
             Box::new(MockFactory),
             vec![],
             VirtualPath::from_physical(PathBuf::from("C:\\")),
@@ -3155,6 +3162,7 @@ mod tests {
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
             S3Connections::for_test(),
+            crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
             Box::new(MockFactory),
             providers,
             start,

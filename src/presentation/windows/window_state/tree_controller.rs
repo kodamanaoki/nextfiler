@@ -3403,6 +3403,8 @@ mod tests {
         let webdav_connections =
             crate::infrastructure::webdav_filesystem::WebDavConnections::for_test();
         let s3_connections = crate::infrastructure::s3_filesystem::S3Connections::for_test();
+        let seafile_connections =
+            crate::infrastructure::seafile_filesystem::SeafileConnections::for_test();
         let tab_decoration_manager =
             Arc::new(crate::application::tab_decoration_manager::TabDecorationManager::new());
 
@@ -3416,6 +3418,7 @@ mod tests {
             ftp_connections.clone(),
             webdav_connections.clone(),
             s3_connections.clone(),
+            seafile_connections.clone(),
             archive_factory.clone_box(),
             Vec::new(),
             tab_decoration_manager.clone(),
@@ -3504,6 +3507,7 @@ mod tests {
                 ftp_connections,
                 webdav_connections,
                 s3_connections,
+                seafile_connections,
                 file_operation_notifier: notifier,
                 list_directory_notifier: Arc::new(
                     crate::application::job_manager::NoopListDirectoryNotifier,

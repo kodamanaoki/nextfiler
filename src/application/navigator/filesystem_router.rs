@@ -8,6 +8,7 @@ use crate::domain::fs_resolver::LocationFileSystemResolver;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::s3_filesystem::S3Connections;
+use crate::infrastructure::seafile_filesystem::SeafileConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
 use std::sync::Arc;
@@ -37,6 +38,7 @@ impl FileSystemRouter {
         ftp_connections: Arc<FtpConnections>,
         webdav_connections: Arc<WebDavConnections>,
         s3_connections: Arc<S3Connections>,
+        seafile_connections: Arc<SeafileConnections>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -51,6 +53,7 @@ impl FileSystemRouter {
             ftp_connections,
             webdav_connections,
             s3_connections,
+            seafile_connections,
             archive_fs_factory,
             providers,
         );
@@ -307,6 +310,7 @@ mod tests {
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
             S3Connections::for_test(),
+            crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         )
@@ -553,6 +557,7 @@ mod tests {
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
             S3Connections::for_test(),
+            crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -591,6 +596,7 @@ mod tests {
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
             S3Connections::for_test(),
+            crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
             Box::new(TrackingFactory {
                 create_count: create_count.clone(),
             }),
@@ -654,6 +660,7 @@ mod tests {
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
             S3Connections::for_test(),
+            crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
             Box::new(TrackingFactory {
                 create_count: create_count.clone(),
             }),
@@ -706,6 +713,7 @@ mod tests {
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
             S3Connections::for_test(),
+            crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
             Box::new(TrackingFactory {
                 create_count: create_count.clone(),
             }),
@@ -747,6 +755,7 @@ mod tests {
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
             S3Connections::for_test(),
+            crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
             Box::new(FixedFsFactory(inner_fs)),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -787,6 +796,7 @@ mod tests {
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
             S3Connections::for_test(),
+            crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -859,6 +869,7 @@ mod tests {
             FtpConnections::for_test(),
             WebDavConnections::for_test(),
             S3Connections::for_test(),
+            crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
             Box::new(MockFactory),
             vec![],
         );
@@ -979,6 +990,7 @@ mod tests {
                 FtpConnections::for_test(),
                 WebDavConnections::for_test(),
                 S3Connections::for_test(),
+                crate::infrastructure::seafile_filesystem::SeafileConnections::for_test(),
                 Box::new(MockFactory),
                 vec![Arc::new(MockArchiveProvider)],
             )
@@ -1209,6 +1221,54 @@ mod tests {
         assert!(
             result.is_err(),
             "S3 パスが LocalSchemeProvider に取られている"
+        );
+    }
+
+    // ─── Seafile（#2537）────────────────────────────────────────────────
+
+    /// `seafile://` / `seafilehttp://` が Seafile プロバイダーへ振り分けられること。
+    ///
+    /// 届いていれば [`AppError::CredentialsNotConfigured`]、どこにも一致しなければ
+    /// [`AppError::InvalidPath`] になる。ホストは実データの保存接続と衝突しない `.invalid`。
+    #[test]
+    fn seafile_dispatches_to_seafile_provider() {
+        let router = make_router(None);
+        let local = router.local_fs();
+        for secure in [true, false] {
+            let path = VirtualPath::Seafile {
+                host: "seafile-router-test.invalid".to_string(),
+                port: if secure { 443 } else { 80 },
+                user: "alice@example.com".to_string(),
+                path: "/0f3c0000-repo-id/docs".to_string(),
+                secure,
+            };
+            let err = router
+                .resolve(&path, &local, &dummy_physical())
+                .err()
+                .expect("未接続エンドポイントは解決できない");
+            assert!(
+                matches!(err, AppError::CredentialsNotConfigured(_)),
+                "Seafile プロバイダーへ到達しているべき（secure={secure}）。got {err:?}"
+            );
+        }
+    }
+
+    /// Seafile は他スキームのプロバイダー（Local など）に横取りされないこと。
+    #[test]
+    fn seafile_is_not_captured_by_local_provider() {
+        let router = make_router(None);
+        let local = router.local_fs();
+        let path = VirtualPath::Seafile {
+            host: "seafile-router-test.invalid".to_string(),
+            port: 8000,
+            user: String::new(),
+            path: "/".to_string(),
+            secure: false,
+        };
+        let result = router.resolve(&path, &local, &dummy_physical());
+        assert!(
+            result.is_err(),
+            "Seafile パスが LocalSchemeProvider に取られている"
         );
     }
 

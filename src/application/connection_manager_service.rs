@@ -38,6 +38,8 @@ pub fn protocol_label(scheme: &str) -> String {
         "davs" => "DAVS".to_string(),
         "s3" => "S3".to_string(),
         "s3http" => "S3HTTP".to_string(),
+        "seafile" => "Seafile".to_string(),
+        "seafilehttp" => "Seafile (HTTP)".to_string(),
         other => other.to_ascii_uppercase(),
     }
 }
@@ -227,6 +229,9 @@ mod tests {
         assert_eq!(protocol_label("s3"), "S3");
         assert_eq!(protocol_label("s3http"), "S3HTTP");
         assert_ne!(protocol_label("s3"), protocol_label("s3http"));
+        assert_eq!(protocol_label("seafile"), "Seafile");
+        assert_eq!(protocol_label("seafilehttp"), "Seafile (HTTP)");
+        assert_ne!(protocol_label("seafile"), protocol_label("seafilehttp"));
         assert_eq!(protocol_label("sftp"), "SFTP");
         assert_eq!(protocol_label("ftps"), "FTPS");
         // 大小は問わない。未知のスキームも消えずに出る。

@@ -22,6 +22,7 @@ use crate::domain::config::{AppConfig, ConfigStore};
 use crate::infrastructure::folder_size_cache_repository::FolderSizeCacheRepository;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::s3_filesystem::S3Connections;
+use crate::infrastructure::seafile_filesystem::SeafileConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::infrastructure::tab_set_repository::TabSetRepository;
 use crate::infrastructure::tag_repository::TagRepository;
@@ -59,6 +60,7 @@ pub struct SharedServices {
     pub ftp_connections: Arc<FtpConnections>,
     pub webdav_connections: Arc<WebDavConnections>,
     pub s3_connections: Arc<S3Connections>,
+    pub seafile_connections: Arc<SeafileConnections>,
     pub auth_services: Arc<AuthServices>,
     pub history_manager: Arc<HistoryManager>,
     pub registered_folder_manager: Arc<RegisteredFolderManager>,
@@ -167,6 +169,7 @@ impl SharedServices {
         // 共有する。HTTP のため接続プールは reqwest 内部に委ねる。
         let webdav_connections = Arc::new(WebDavConnections::new());
         let s3_connections = Arc::new(S3Connections::new());
+        let seafile_connections = Arc::new(SeafileConnections::new());
 
         // タブの色分け・カスタム名（#1437）。`config.toml` とは別ファイルを持たず、
         // `AppConfig::tab_decorations` から復元する（`folder_views` と同じキー空間）。
@@ -185,6 +188,7 @@ impl SharedServices {
             ftp_connections,
             webdav_connections,
             s3_connections,
+            seafile_connections,
             auth_services,
             history_manager,
             registered_folder_manager,

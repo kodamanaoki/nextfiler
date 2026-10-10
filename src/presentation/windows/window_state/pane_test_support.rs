@@ -51,6 +51,8 @@ pub(crate) fn create_test_state_observing_dialogs(
     let webdav_connections =
         crate::infrastructure::webdav_filesystem::WebDavConnections::for_test();
     let s3_connections = crate::infrastructure::s3_filesystem::S3Connections::for_test();
+    let seafile_connections =
+        crate::infrastructure::seafile_filesystem::SeafileConnections::for_test();
     let tab_decoration_manager =
         Arc::new(crate::application::tab_decoration_manager::TabDecorationManager::new());
 
@@ -64,6 +66,7 @@ pub(crate) fn create_test_state_observing_dialogs(
         ftp_connections.clone(),
         webdav_connections.clone(),
         s3_connections.clone(),
+        seafile_connections.clone(),
         archive_factory.clone_box(),
         Vec::new(),
         tab_decoration_manager.clone(),
@@ -152,6 +155,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             ftp_connections: ftp_connections.clone(),
             webdav_connections: webdav_connections.clone(),
             s3_connections: s3_connections.clone(),
+            seafile_connections: seafile_connections.clone(),
             file_operation_notifier: notifier,
             list_directory_notifier: Arc::new(
                 crate::application::job_manager::NoopListDirectoryNotifier,
@@ -220,6 +224,7 @@ pub(crate) fn push_second_pane(state: &mut WindowState) {
         state.services.ftp_connections.clone(),
         state.services.webdav_connections.clone(),
         state.services.s3_connections.clone(),
+        state.services.seafile_connections.clone(),
         state.services.archive_factory.clone_box(),
         Vec::new(),
         state.services.tab_decoration_manager.clone(),
