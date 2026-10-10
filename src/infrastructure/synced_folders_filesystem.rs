@@ -30,8 +30,18 @@
 //!    出続ける）、アカウント削除（トークン失効時の自動削除も同じ経路）とアンインストールで消える。
 //!    3.x にログアウトは無く、アカウントの「Delete」がサインアウトに当たる（削除後に終了しても登録は
 //!    戻らない）。`seadriveRoot` とフォルダーはアンインストール後も残るので、検出源には使わない。
-//!    表示名はアカウントによらず `SeaDrive` なので、複数アカウントでは同名の行がパス順に並ぶ
-//!    （併合はパスでしか重ねない。複数アカウントは未実測）。
+//!    表示名はアカウントによらず `SeaDrive` なので、複数アカウントでは同名になり、
+//!    下の「同名の区別」で `SeaDrive (admin)` のようにアカウント別フォルダー名が添えられる（複数アカウントは
+//!    未実測）。
+//!
+//! ## 同名の区別（#2553）
+//!
+//! 表示名が同じ行（大小無視）が複数あると、ツリーでも一覧でも見分けがつかない。区別はクライアントの
+//! 責務で Explorer も同名を並べるが、ここでは同名グループの中だけ、区別がつく最短のパス片を ` (…)` で
+//! 添える（[`disambiguate_duplicate_names`]）。グループ全員に共通する末尾の要素は外す
+//! （`pCloud - Photos` の `C:\a\Photos` / `D:\b\Photos` は `(a)` / `(b)`）。衝突しない行の名前は変えない。
+//! 表示名は同一性に使われない（ツリーは `VirtualPath`、一覧の再読込はパス優先で復元する）ので、
+//! 名前が変わっても展開・選択の状態は飛ばない。
 //! 2. **Dropbox の `info.json`**（補助）: Dropbox は Cloud Files に乗らない版があるため、
 //!    `info.json` の `personal` / `business` を読む。保存先は公式に `%LOCALAPPDATA%\Dropbox\` と
 //!    `%APPDATA%\Dropbox\` の 2 通りあるので両方を読む（同じパスは併合で 1 件になる）。
@@ -733,6 +743,78 @@ pub(crate) fn merge_synced_folders(
     out
 }
 
+/// パスの要素（接頭辞 `C:` と通常の名前。ルート区切りは除く）。
+fn path_parts(p: &Path) -> Vec<String> {
+    use std::path::Component;
+    p.components()
+        .filter_map(|c| match c {
+            Component::Prefix(x) => Some(x.as_os_str().to_string_lossy().into_owned()),
+            Component::Normal(x) => Some(x.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 同名グループ（2 件以上）に添える接尾辞を求める。グループ全員に共通する末尾の要素を外し
+/// （各行に 1 要素は残す）、残りの末尾 k 要素がグループ内で互いに異なり、かつ `accept`
+/// （添えた名前がグループ外の行の名前とぶつからないか）を満たす最小の k を使う。
+/// それでも決まらなければフルパス（要素へ分けると消える違い——`.` の有無など——も残る）。
+fn distinguishing_suffixes(paths: &[&Path], accept: impl Fn(&[String]) -> bool) -> Vec<String> {
+    let parts: Vec<Vec<String>> = paths.iter().map(|p| path_parts(p)).collect();
+    let min_len = parts.iter().map(Vec::len).min().unwrap_or(0);
+    let lower = |s: &String| s.to_lowercase();
+    let mut common = 0;
+    while common + 1 < min_len {
+        let tail = |v: &Vec<String>| lower(&v[v.len() - 1 - common]);
+        if parts.iter().all(|v| tail(v) == tail(&parts[0])) {
+            common += 1;
+        } else {
+            break;
+        }
+    }
+    let rest: Vec<&[String]> = parts.iter().map(|v| &v[..v.len() - common]).collect();
+    let max_len = rest.iter().map(|v| v.len()).max().unwrap_or(0);
+    for k in 1..=max_len {
+        let labels: Vec<String> = rest
+            .iter()
+            .map(|v| v[v.len().saturating_sub(k)..].join("\\"))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        if labels.iter().all(|l| seen.insert(l.to_lowercase())) && accept(&labels) {
+            return labels;
+        }
+    }
+    paths.iter().map(|p| p.display().to_string()).collect()
+}
+
+/// 表示名が同じ行（大小無視）にだけ、区別がつく最短のパス片を ` (…)` で添える（#2553）。
+/// 衝突しない行は変えない。添えた名前が別の行の元の名前（`pCloud - Photos (a)` という同期フォルダー
+/// など）や、先に処理した別グループで添えた名前とぶつかる長さは使わず、さらに伸ばす（グループは
+/// 名前順に処理するので結果は入力順によらない）。結果は表示名（大小無視）→パスの順に並べ直す。
+pub(crate) fn disambiguate_duplicate_names(mut folders: Vec<SyncedFolder>) -> Vec<SyncedFolder> {
+    let mut groups: std::collections::BTreeMap<String, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (i, f) in folders.iter().enumerate() {
+        groups.entry(f.name.to_lowercase()).or_default().push(i);
+    }
+    // 使用中の名前（大小無視）。元の名前すべてと、添え終えた名前を積む。
+    let mut taken: std::collections::HashSet<String> = groups.keys().cloned().collect();
+    for (base, idx) in groups.into_iter().filter(|(_, g)| g.len() > 1) {
+        let paths: Vec<&Path> = idx.iter().map(|&i| folders[i].path.as_path()).collect();
+        let suffixes = distinguishing_suffixes(&paths, |labels| {
+            labels
+                .iter()
+                .all(|l| !taken.contains(&format!("{base} ({})", l.to_lowercase())))
+        });
+        for (&i, suffix) in idx.iter().zip(suffixes) {
+            folders[i].name = format!("{} ({suffix})", folders[i].name);
+            taken.insert(folders[i].name.to_lowercase());
+        }
+    }
+    folders.sort_by_key(|f| (f.name.to_lowercase(), path_key(&f.path)));
+    folders
+}
+
 /// 存在確認へ進んでよい形か（純関数）。相対パスとネットワーク越しは偽。
 fn is_eligible_local_path(p: &Path, is_network: impl Fn(&Path) -> bool) -> bool {
     p.is_absolute() && !is_network(p)
@@ -745,15 +827,17 @@ fn is_local_existing_dir(p: &Path) -> bool {
 }
 
 /// 検出した同期フォルダーを表示名順で返す。無ければ空。実在するローカルディレクトリだけ。
+/// 同名の区別は実在を確かめた後に行う（実在しない片割れのせいで残る 1 件に接尾辞が付かないよう）。
 pub fn synced_folders() -> Vec<SyncedFolder> {
     let mut secondary = dropbox_roots();
     secondary.extend(google_drive_roots());
     secondary.extend(box_drive_roots());
     secondary.extend(pcloud_roots());
-    merge_synced_folders(sync_manager_roots(), secondary)
+    let existing = merge_synced_folders(sync_manager_roots(), secondary)
         .into_iter()
         .filter(|f| is_local_existing_dir(&f.path))
-        .collect()
+        .collect();
+    disambiguate_duplicate_names(existing)
 }
 
 /// 「同期フォルダー」セクション（`sync://`）直下の項目を構築する（#1508）。
@@ -840,10 +924,148 @@ mod tests {
         assert_eq!(names, ["Box", "Dropbox", "onedrive"]);
     }
 
+    fn names(v: &[SyncedFolder]) -> Vec<&str> {
+        v.iter().map(|f| f.name.as_str()).collect()
+    }
+
+    /// 衝突しない行は名前も並びも変えない（OneDrive・Box 等の表示は従来どおり）。
+    #[test]
+    fn disambiguate_leaves_unique_names_untouched() {
+        let input = vec![
+            folder("Box", r"C:\Users\a\Box"),
+            folder("Dropbox", r"C:\Users\a\Dropbox"),
+            folder("OneDrive - Personal", r"C:\Users\a\OneDrive"),
+        ];
+        assert_eq!(disambiguate_duplicate_names(input.clone()), input);
+    }
+
+    /// SeaDrive の複数アカウント：表示名は固定の `SeaDrive`、末尾がアカウント別フォルダー。
+    #[test]
+    fn disambiguate_uses_last_component_for_seadrive_accounts() {
+        let out = disambiguate_duplicate_names(vec![
+            folder("SeaDrive", r"C:\Users\a\seadrive_root\admin"),
+            folder("SeaDrive", r"C:\Users\a\seadrive_root\alice"),
+        ]);
+        assert_eq!(names(&out), ["SeaDrive (admin)", "SeaDrive (alice)"]);
+    }
+
+    /// グループ全員に共通する末尾（ここでは `Photos`）は区別に使えないので外し、その親で区別する。
+    #[test]
+    fn disambiguate_skips_common_tail() {
+        let out = disambiguate_duplicate_names(vec![
+            folder("pCloud - Photos", r"C:\a\Photos"),
+            folder("pCloud - Photos", r"D:\b\Photos"),
+        ]);
+        assert_eq!(names(&out), ["pCloud - Photos (a)", "pCloud - Photos (b)"]);
+        // 末尾以外が無ければドライブで区別する。
+        let out = disambiguate_duplicate_names(vec![folder("X", r"C:\x"), folder("X", r"D:\x")]);
+        assert_eq!(names(&out), ["X (C:)", "X (D:)"]);
+    }
+
+    /// 3 件で末尾 1 要素・2 要素が一部重なるときは、全員が区別できる長さまで伸ばす。
+    #[test]
+    fn disambiguate_extends_until_distinct_for_three() {
+        let out = disambiguate_duplicate_names(vec![
+            folder("S", r"C:\u\x\a"),
+            folder("S", r"C:\v\x\a"),
+            folder("S", r"C:\w\y\b"),
+        ]);
+        assert_eq!(names(&out), [r"S (u\x\a)", r"S (v\x\a)", r"S (w\y\b)"]);
+    }
+
+    /// 同名の判定と区別は大小無視（並べ替えキーと揃える）。
+    #[test]
+    fn disambiguate_groups_case_insensitively() {
+        let out = disambiguate_duplicate_names(vec![
+            folder("seadrive", r"C:\r\Admin"),
+            folder("SeaDrive", r"C:\r\admin2"),
+        ]);
+        assert_eq!(names(&out), ["seadrive (Admin)", "SeaDrive (admin2)"]);
+        // 大小だけ違う末尾は区別にならないので、もう 1 段遡る。
+        let out =
+            disambiguate_duplicate_names(vec![folder("S", r"C:\p\Acc"), folder("S", r"D:\q\acc")]);
+        assert_eq!(names(&out), ["S (p)", "S (q)"]);
+    }
+
+    /// 添えた名前が別の行の元の名前とぶつかる長さは使わず、ぶつからない長さまで伸ばす
+    /// （ぶつかったまま並ぶと #2553 の症状が戻る）。
+    #[test]
+    fn disambiguate_avoids_colliding_with_other_original_names() {
+        let out = disambiguate_duplicate_names(vec![
+            folder("pCloud - Photos", r"C:\a\Photos"),
+            folder("pCloud - Photos", r"D:\b\Photos"),
+            folder("pCloud - Photos (a)", r"E:\Photos (a)"),
+        ]);
+        assert_eq!(
+            names(&out),
+            [
+                "pCloud - Photos (a)",
+                r"pCloud - Photos (C:\a)",
+                r"pCloud - Photos (D:\b)",
+            ]
+        );
+        assert_eq!(out[0].path, PathBuf::from(r"E:\Photos (a)"));
+    }
+
+    /// 別々の同名グループで添えた名前同士もぶつけない（PR レビュー指摘の例）。
+    /// `pCloud - Photos` 群は `(a) (b)` / `(x)`、`pCloud - Photos (a)` 群は `(b)` / `(c)` を
+    /// 最短として選びうるが、それだと `pCloud - Photos (a) (b)` が 2 行になる。
+    #[test]
+    fn disambiguate_avoids_collisions_between_generated_names() {
+        let input = vec![
+            folder("pCloud - Photos", r"C:\a) (b\Photos"),
+            folder("pCloud - Photos", r"D:\x\Photos"),
+            folder("pCloud - Photos (a)", r"E:\b\Photos (a)"),
+            folder("pCloud - Photos (a)", r"F:\c\Photos (a)"),
+        ];
+        let out = disambiguate_duplicate_names(input.clone());
+        let mut seen = std::collections::HashSet::new();
+        for f in &out {
+            assert!(
+                seen.insert(f.name.to_lowercase()),
+                "表示名が重複: {:?}",
+                names(&out)
+            );
+        }
+        // 入力順によらず同じ結果になる。
+        let mut reversed = input;
+        reversed.reverse();
+        assert_eq!(disambiguate_duplicate_names(reversed), out);
+    }
+
+    /// 要素へ分けると同じになる（途中の `.` は要素から消える）組はフルパスで区別する。
+    #[test]
+    fn disambiguate_falls_back_to_full_path() {
+        let out =
+            disambiguate_duplicate_names(vec![folder("S", r"C:\a\.\b"), folder("S", r"C:\a\b")]);
+        assert_eq!(names(&out), [r"S (C:\a\.\b)", r"S (C:\a\b)"]);
+    }
+
+    /// 添えた後も表示名（大小無視）→パスの順に並ぶ（ツリーは名前ソートせずこの順で取り付ける）。
+    #[test]
+    fn disambiguate_keeps_display_name_order() {
+        let out = disambiguate_duplicate_names(vec![
+            folder("S", r"C:\z\beta"),
+            folder("S", r"C:\a\alpha"),
+            folder("S (b)", r"C:\other"),
+            folder("T", r"C:\t"),
+        ]);
+        assert_eq!(names(&out), ["S (alpha)", "S (b)", "S (beta)", "T"]);
+    }
+
     /// 実レジストリの列挙が不変条件を満たすこと。件数は環境依存なので主張しない。
     #[test]
     fn enumerated_synced_folders_are_well_formed() {
-        for f in synced_folders() {
+        let all = synced_folders();
+        let mut seen = std::collections::HashSet::new();
+        for f in &all {
+            assert!(
+                seen.insert(f.name.to_lowercase()),
+                "表示名が重複: {}",
+                f.name
+            );
+        }
+        for f in all {
             assert!(!f.name.is_empty(), "名前が空");
             assert!(f.path.is_absolute(), "絶対パスでない: {}", f.path.display());
             assert!(
