@@ -157,7 +157,8 @@ Application   JobManager (job_manager.rs)
 
 - **上書きが発生した**（`overwrote`）。上書きは Explorer 同様 OS が処理し旧内容が失われるため、
   Undo で復元できない（#576 で「事前退避してアプリで復元」を撤回し OS 任せへ回帰）。
-- **部分失敗・スキップ・部分コピー**（`cross_fs_copy_items` の `ItemOutcome` が `Copied` 以外）。
+- **部分失敗・スキップ・部分コピー・既存物への着地**（`cross_fs_copy_items` の `ItemOutcome` が
+  `Copied` / `Converted` 以外）。
 - 複数の src_fs グループに跨る、宛先件数が一致しない、などの捕捉不整合。
 
 出所が複数 FS に跨る転送（横断集約一覧 `pinned://` からの一括操作, #1644）は、`clean` を落とすのに加えて
@@ -394,7 +395,18 @@ copy/move ジョブは実行中に `TransferUndoAccumulator`（`jobs.rs`）で�
   トップレベル項目ごとの `TransferDest` を返す（`add_native`）。実宛先を捕捉できない FS（クラウド等）は
   空 `Vec` を返し、件数不一致から非可逆（`clean = false`）と判定される。
 - ストリーミング経路（クラウド等）は `cross_fs_copy_items` の `ItemOutcome` から宛先を得る
-  （`add_streaming`）。`Copied` 以外は `clean = false`。
+  （`add_streaming`）。`Copied` / `Converted` 以外は `clean = false`。
+- **宛先の既存物へ着地したトップレベル項目は `Landed`**（#2532）。パス型の宛先は `create_dir` が
+  既存で失敗しても合成パスへ続ける（S3 は冪等に成功する）ので、フォルダーの結合が戻り値に現れない。
+  `copy_one_item` は作る前に `try_exists` で確かめ、`Ok(false)` 以外（既存・確かめられない）を着地と
+  する。トップレベルのファイルを［上書き］したときも同じ。`add_streaming` はこれを実績に載せたうえで
+  `overwritten` に積み、`clean = false` / `overwrote = true` にする——ネイティブ転送の
+  `TransferDest.overwrote` と同じ扱いで、移動の Undo / Redo の分割（`split_move`）がその項目を
+  記録から外す。ID ベースの宛先（`requires_create_before_write`）は同名を新しく作るか作成に失敗する
+  ので確かめない。**前向きの FS 跨ぎ移動では、着地が 1 件でもあればジョブ全体が取り消せない**
+  （成功は `build_transfer_record` が `Opaque` に、途中失敗は `overwrote` で
+  `build_partial_transfer_record` が部分記録を作らない）——ネイティブ転送の結合と同じ扱いで、
+  同じジョブの新しく運んだ項目も Undo の対象から外れる。
 - 上書きは `TransferDest.overwrote`（ネイティブ）と `ConflictResolver::overwrote()`（ストリーミング）で
   検出する。集約結果を `finish` が `JobContext.transfer_undo` へ書き出し、`notify_complete` →
   `CompletePayload.transfer_undo` として UI へ運ばれる。

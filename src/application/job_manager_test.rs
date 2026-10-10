@@ -12,6 +12,8 @@ mod conflict_resolution_tests;
 mod content_compare_tests;
 #[path = "job_manager_test/create_links_tests.rs"]
 mod create_links_tests;
+#[path = "job_manager_test/cross_fs_landing_tests.rs"]
+mod cross_fs_landing_tests;
 #[path = "job_manager_test/cross_fs_reparse_tests.rs"]
 mod cross_fs_reparse_tests;
 #[path = "job_manager_test/diff_fetch_tests.rs"]

@@ -317,13 +317,15 @@ pub struct TransferUndoInfo {
     pub overwrote: bool,
     /// 宛先の**既存物へ着地した**項目の出所（#2521）。上書きしたファイルと、OS の確認で結合した
     /// フォルダー（無人モードの上書き・新しい方を残すがマージしたフォルダーも）。
-    /// [`overwrote`](Self::overwrote) の項目単位版で、ネイティブ転送（`add_native`）だけが埋める。
-    /// シェルの完了通知を取り逃して「運べた」と推定した項目も、安全側で上書き扱いになりここへ
-    /// 載る（`build_outcomes` の `AssumeTransferred`）——新しく作った項目でも取り消しの対象から
-    /// 外れうるが、利用者の物を消す向きには倒れない。
+    /// [`overwrote`](Self::overwrote) の項目単位版。ネイティブ転送（`add_native`）は
+    /// `TransferDest::overwrote` から、ストリーミング経路（FS 跨ぎ、`add_streaming`）は
+    /// [`ItemOutcomeKind::Landed`]（既存フォルダーへの結合・トップレベルファイルの［上書き］,
+    /// #2532）から埋める。シェルの完了通知を取り逃して「運べた」と推定した項目も、安全側で
+    /// 上書き扱いになりここへ載る（`build_outcomes` の `AssumeTransferred`）——新しく作った項目
+    /// でも取り消しの対象から外れうるが、利用者の物を消す向きには倒れない。
     ///
-    /// 読み手はコピーのやり直しの分割（`split_copy`）——ここに載った項目の宛先は利用者の既存物
-    /// なので、取り消しの対象（Undo 側）へ移さない。
+    /// 読み手はコピーのやり直しの分割（`split_copy`）と移動の Undo / Redo の分割（`split_move`）
+    /// ——ここに載った項目の着いた側は利用者の既存物なので、取り消しの対象へ移さない。
     pub overwritten: Vec<PathBuf>,
     /// move で「コピー済みだが出所も残る」中間状態が生じたか（#544 Phase 2）。出所が残るのは
     /// 出所削除で消えなかった項目と、変換して書き出した項目（`Converted`、#1874）。true のとき
@@ -2352,6 +2354,18 @@ pub enum ItemOutcomeKind {
     /// [`TransferUndoInfo::move_source_retained`] が表す——出所削除に失敗したときと同じ状態な
     /// ので、同じ印を立てて可逆 Move の記録だけを抑える。
     Converted { dest: PathBuf },
+    /// **宛先の既存物へ着地した**（#2532）——既にあったフォルダーへ結合した、または既にあった
+    /// ファイルを［上書き］した。配下は残らず運んだので、Move では出所を削除してよい（`Copied` と
+    /// 同じ）。ただし `dest` は利用者の既存物で、結合したフォルダーは運んだ物以外の中身を含みうる
+    /// ——Undo の記録へ取り消せる項目として載せると、次の取り消しが利用者の中身ごと運んでしまう。
+    /// ネイティブ転送の `TransferDest::overwrote` にあたる。
+    ///
+    /// **`Copied` と分けるのは、違う帰結が 1 つだけだから**（`Converted` と同じ理由）。フォルダーの
+    /// 結合は書き込み先 FS の `create_dir` が失敗しても合成パスを親にして続ける形で無言で起き
+    /// （[`copy_one_item`]）、ファイルの上書きは [`ConflictResolver::overwrote`] がジョブ全体の
+    /// 印しか持たない——`Copied` に畳むと「どの項目か」が消える。取り込み側
+    /// （`TransferUndoAccumulator::add_streaming`）がこれを `TransferUndoInfo::overwritten` へ積む。
+    Landed { dest: PathBuf },
     /// 競合により（トップレベル項目が）スキップされた。
     Skipped,
     /// 失敗した。
@@ -2473,8 +2487,9 @@ enum PlannedWriteTarget {
 /// 戻り値はその項目の結果種別。配下に**運べなかったもの**——競合スキップされたファイル、
 /// 降りなかった reparse point（#1516）、または**変換して書き出した項目**（#1874）——が 1 つでも
 /// 残る場合は `CopiedPartial`（Move で出所を削除してはならない）として記録し、未コピー項目の
-/// 消失を防ぐ。残らず**そのまま**複製できた場合のみ `Copied`。`processed_items` はファイル単位で
-/// 加算する。
+/// 消失を防ぐ。残らず**そのまま**複製できた場合は `Copied`、ただしトップレベル項目が宛先の
+/// 既存物へ着地した（既存フォルダーへの結合・既存ファイルの［上書き］, #2532）なら `Landed`。
+/// `processed_items` はファイル単位で加算する。
 ///
 /// **ユーザーが明示的に選んだ起点（`top_src`）だけは、それ自体が reparse point でも 1 回降りる。**
 /// フォルダーサイズ（`application::folder_size`）と同じ規約で、「このジャンクションをコピーしたい」
@@ -2502,6 +2517,10 @@ fn copy_one_item(
     // `skipped_descendant` と同じ扱いに寄せるのは、守りたい不変条件（Move は出所を消さない）が
     // 同一で、既に MoveJob 側が `Copied` だけを削除の対象にしているため——新しい仕掛けが要らない。
     let mut converted = false;
+    // トップレベル項目が宛先の既存物へ着地したか（#2532）。既存フォルダーへの結合と、既存
+    // ファイルの［上書き］。配下の結合は見ない——トップレベルが新しく作ったフォルダーなら配下も
+    // 新しく、トップレベルが結合したならその項目ごと取り消しの対象から外れる。
+    let mut landed = false;
     // 3 つめは**宛先の下に切るサブフォルダーのセグメント列**（#1904）。トップレベル項目
     // 自身は空（宛先直下）で、子は「親のぶん ＋ 親の名前」。一覧に載せた項目を再試行する
     // ときの着地点がこれで決まる——**フラット id 系ではパスから導けない**（`gdrive://PARENT`
@@ -2530,6 +2549,22 @@ fn copy_one_item(
         let target_path = join_child(&current_dest_dir, placed_name);
 
         if item.is_dir() {
+            // トップレベルのフォルダーが宛先に既にあるかを、**作る前に**確かめる（#2532）。
+            // パス型 FS は下の `create_dir` が既存で失敗しても合成パスを親にして続ける
+            // （ローカル `AlreadyExists` / WebDAV 405 / SFTP・FTP EEXIST / Graph `fail`）か、
+            // そもそも成功する（S3 のマーカー PUT は冪等）——どちらも利用者のフォルダーへ無言で
+            // 結合し、戻り値からは見分けられない。確かめられないとき（`Err`）は結合として扱う
+            // （取り消せる記録から外れるだけで、利用者の物を運ぶ向きには倒れない）。
+            //
+            // ID ベース FS（`requires_create_before_write`）は見ない。同名を新しく作る
+            // （Google Drive）か、作成の失敗を下で伝播する（Box の 409）ので結合は起きず、
+            // 合成パスは有効な id でもない。
+            if is_root
+                && !ctx.w_dest_fs.requires_create_before_write()
+                && !matches!(ctx.dest_fs.try_exists(&target_path), Ok(false))
+            {
+                landed = true;
+            }
             // ディレクトリを作成し、子の親には作成先の「実パス/実 id」を使う。
             // ID ベース FS（GD）では合成パスが無効 id になるため、戻り値の伝播が必須。
             let created_dir = match ctx
@@ -2675,7 +2710,13 @@ fn copy_one_item(
                 };
                 match conflict.resolve(&info) {
                     // 既存ハンドル（実 id）へ上書きする。新規 id を作らないため重複が生じない。
-                    ConflictResolution::Overwrite => PlannedWriteTarget::Resolved(existing_handle),
+                    // トップレベルなら項目単位の着地として控える（#2532）——ジョブ全体の
+                    // `ConflictResolver::overwrote` だけでは、Undo / Redo の分割がどの項目を
+                    // 記録から外すべきか分からない。
+                    ConflictResolution::Overwrite => {
+                        landed |= is_root;
+                        PlannedWriteTarget::Resolved(existing_handle)
+                    }
                     // 既存はそのまま残し、`foo~1.txt` のような別名で新規に書く（#801）。
                     // 名前の生成規則と FS 能力に応じた既存判定は `application::unique_name`
                     // が単一ソースで持つ（フラット ID 系は合成パスの `exists` が常に false に
@@ -2873,10 +2914,16 @@ fn copy_one_item(
     // **運び残しが優先。** 変換した項目と競合スキップが同じ木に混ざったら、それは
     // `CopiedPartial`——「運びきっていない」のほうが強い制約で、Undo の記録からも落とすべき
     // （宛先の木が出所の木と対応していない）。
+    //
+    // 既存物への着地（#2532）は変換より後ろ。変換は「Move が出所を消さない」を守る印で、着地は
+    // 「Undo の記録へ取り消せる項目として載せない」だけ——変換した項目は出所が残るので、Move の
+    // 記録はどのみち `move_source_retained` で取り消せないものになる。
     let kind = if skipped_descendant {
         ItemOutcomeKind::CopiedPartial { dest }
     } else if converted {
         ItemOutcomeKind::Converted { dest }
+    } else if landed {
+        ItemOutcomeKind::Landed { dest }
     } else {
         ItemOutcomeKind::Copied { dest }
     };

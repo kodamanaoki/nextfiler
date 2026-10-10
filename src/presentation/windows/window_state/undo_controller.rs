@@ -11655,6 +11655,87 @@ mod tests {
         }
     }
 
+    /// FS 跨ぎの移動記録（#2532）。出所はローカル、宛先はローカルでない FS（`as_shell_actionable()`
+    /// が `None`、WebDAV 等のサーバーパス）。項目は `(S\a, /D/a)` と `(S\b, /D/b)`。
+    fn cross_fs_move_entry() -> HistoryEntry {
+        let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        assert!(
+            dest_fs.as_shell_actionable().is_none(),
+            "宛先がローカルでない前提"
+        );
+        OperationRecord::Move {
+            src_fs: local_fs(),
+            dest_fs,
+            dest_dir: PathBuf::from("/D"),
+            items: vec![
+                (PathBuf::from("C:\\S\\a"), PathBuf::from("/D/a")),
+                (PathBuf::from("C:\\S\\b"), PathBuf::from("/D/b")),
+            ],
+            src_parent: PathBuf::from("C:\\S"),
+            placements: ItemPlacements::default(),
+            undo_placements: ItemPlacements::default(),
+            acl_snapshots: Vec::new(),
+        }
+        .into()
+    }
+
+    /// #2532: FS 跨ぎの移動のやり直しで、2 項目のうち `S\a` だけが既存フォルダー `/D/a` へ結合した
+    /// （ストリーミング経路が `overwritten` に出所を積む）。結合した項目だけが記録から外れ、
+    /// 新しく運んだ `S\b` は Undo へ移る。落ちる条件: FS 跨ぎの実績で着地の突き合わせを外す
+    /// （`/D/a` が Undo に載り、次の `Z` が利用者の中身ごと `S\a` へ運ぶ）／全体を `Opaque` に倒す
+    /// （取り消せる `S\b` まで Undo できなくなる）。
+    #[test]
+    fn cross_fs_move_redo_drops_only_the_landed_item() {
+        let info = move_info(
+            vec![
+                (PathBuf::from("C:\\S\\a"), PathBuf::from("/D/a")),
+                (PathBuf::from("C:\\S\\b"), PathBuf::from("/D/b")),
+            ],
+            vec![PathBuf::from("C:\\S\\a")],
+        );
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(cross_fs_move_entry()),
+            true,
+            Some(info),
+        );
+        assert_eq!(s.undo_stack.len(), 1);
+        assert_eq!(
+            move_items(&s.undo_stack[0]),
+            vec![(PathBuf::from("C:\\S\\b"), PathBuf::from("/D/b"))]
+        );
+        assert!(s.redo_stack.is_empty());
+    }
+
+    /// #2532: Undo の向き。戻し転送（宛先 FS → ローカル）の出所は記録の宛先なので、ストリーミング
+    /// 経路が `overwritten` に積むのは `/D/a`（送った側）で、戻し先 `S\a` に利用者が置いた物へ
+    /// 結合している。両項目とも結合なら Redo には `Opaque` を積み、Undo には残さない。落ちる条件:
+    /// Undo の向きで送った側（宛先パス）との突き合わせを外す（次の `Y` が利用者の `S\a` の中身まで
+    /// `/D` へ運ぶ）。
+    #[test]
+    fn cross_fs_move_undo_landed_into_existing_source_is_not_redoable() {
+        let info = move_info(
+            vec![
+                (PathBuf::from("/D/a"), PathBuf::from("C:\\S\\a")),
+                (PathBuf::from("/D/b"), PathBuf::from("C:\\S\\b")),
+            ],
+            vec![PathBuf::from("/D/a"), PathBuf::from("/D/b")],
+        );
+        for success in [true, false] {
+            let mut s = UndoState::default();
+            complete_history(
+                &mut s,
+                JobHistoryContext::Undo(cross_fs_move_entry()),
+                success,
+                Some(info.clone()),
+            );
+            assert_eq!(s.redo_stack.len(), 1, "success={success}");
+            assert!(is_move_opaque(&s.redo_stack[0]), "success={success}");
+            assert!(s.undo_stack.is_empty(), "success={success}");
+        }
+    }
+
     /// #2527: 2 項目のうち結合した 1 件（`S\a`）だけが記録から外れ、普通に運べた項目は Undo へ移る。
     #[test]
     fn move_redo_drops_only_the_merged_item() {
