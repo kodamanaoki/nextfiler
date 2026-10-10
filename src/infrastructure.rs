@@ -73,6 +73,7 @@ pub mod rest_cloud_filesystem;
 pub mod rest_cloud_test_support;
 pub mod restart_manager;
 pub mod s3_filesystem;
+pub mod seafile_filesystem;
 pub mod search_filesystem;
 pub mod section_root_filesystem;
 pub mod server_share_filesystem;
