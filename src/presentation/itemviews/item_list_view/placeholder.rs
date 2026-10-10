@@ -34,6 +34,10 @@ pub enum ViewPlaceholder {
     EmptyFolder,
     /// 検索（`search://`）が完了してヒット 0 件だった。
     NoSearchResults,
+    /// シェルの「ネットワーク」の列挙が完了して 0 件だった（#1489）。ネットワーク探索が無効
+    /// （Public プロファイル等）だと Explorer でも空になるので、「空です」でなく理由の候補と
+    /// `\サーバー名` を直接開く道を案内する。
+    NoNetworkHosts,
     /// 列挙が失敗した。要因は `AppError` の**メッセージキーと引数**で持つ（#1652）。
     ///
     /// 解決済みの文字列を持たないのは、**この値が再描画のたびに読まれる**から。文字列で
@@ -51,6 +55,7 @@ pub(super) enum PlaceholderVisual {
     Loading,
     EmptyFolder,
     NoSearchResults,
+    NoNetworkHosts,
     /// 即時フィルター（#642）が有効で該当 0 件。ビュー側で導出する唯一の種別。
     NoFilterMatch,
     Error,
@@ -87,6 +92,7 @@ pub(super) fn resolve(
     match requested {
         ViewPlaceholder::EmptyFolder => Some(PlaceholderVisual::EmptyFolder),
         ViewPlaceholder::NoSearchResults => Some(PlaceholderVisual::NoSearchResults),
+        ViewPlaceholder::NoNetworkHosts => Some(PlaceholderVisual::NoNetworkHosts),
         // None（未設定）は「まだ何も要求されていない」なので沈黙する。Loading/Error は上で処理済み。
         _ => None,
     }
@@ -135,7 +141,9 @@ fn glyph_for(visual: PlaceholderVisual) -> u16 {
         PlaceholderVisual::Loading => glyph::SYNC,
         PlaceholderVisual::EmptyFolder => glyph::FOLDER,
         // 検索・絞り込みのどちらも「探したが無い」なので同じ虫めがね。
-        PlaceholderVisual::NoSearchResults | PlaceholderVisual::NoFilterMatch => glyph::SEARCH,
+        PlaceholderVisual::NoSearchResults
+        | PlaceholderVisual::NoFilterMatch
+        | PlaceholderVisual::NoNetworkHosts => glyph::SEARCH,
         PlaceholderVisual::Error => glyph::ERROR,
     }
 }
@@ -147,6 +155,7 @@ fn text_for(visual: PlaceholderVisual, requested: &ViewPlaceholder) -> String {
         PlaceholderVisual::EmptyFolder => crate::fl!("placeholder-empty-folder"),
         PlaceholderVisual::NoSearchResults => crate::fl!("placeholder-no-search-results"),
         PlaceholderVisual::NoFilterMatch => crate::fl!("placeholder-no-filter-match"),
+        PlaceholderVisual::NoNetworkHosts => crate::fl!("placeholder-no-network-hosts"),
         PlaceholderVisual::Error => {
             // 要因は**ここで**解決する（#1652）。設定で言語を切り替えると再描画が走るので、
             // 解決済みの文字列を持ち回らないかぎり外側と一緒に追随する。
