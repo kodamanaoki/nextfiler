@@ -1364,6 +1364,16 @@ mod tests {
             secure: true,
         }
         .to_canonical_url();
+        // Seafile はライブラリを名前でなく repo_id で持つ（同名ライブラリが並ぶため、#2537）。
+        // 場所の列にも ID が出る——それを含めて「頭の切り出し」が崩れないことを見る。
+        let seafile_key = VirtualPath::Seafile {
+            host: "seafile.example.com".to_string(),
+            port: 443,
+            user: "alice@example.com".to_string(),
+            path: "/0f3c2b1a-0000-4000-8000-000000000000/Docs/plan.txt".to_string(),
+            secure: true,
+        }
+        .to_canonical_url();
         let sharepoint_key = VirtualPath::SharePoint {
             url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports/q1.xlsx"
                 .to_string(),
@@ -1376,6 +1386,11 @@ mod tests {
             1,
         )]);
         let s3 = StubFs::new(&[("/my-bucket/reports/q1.csv", FileType::File, 1)]);
+        let seafile = StubFs::new(&[(
+            "/0f3c2b1a-0000-4000-8000-000000000000/Docs/plan.txt",
+            FileType::File,
+            1,
+        )]);
         let sp = StubFs::new(&[(
             "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports/q1.xlsx",
             FileType::File,
@@ -1386,6 +1401,7 @@ mod tests {
         let (store, tag) = store_with(&[
             &webdav_key,
             &s3_key,
+            &seafile_key,
             &sharepoint_key,
             &local_url(r"\\server\share\folder\a.txt"),
         ]);
@@ -1396,6 +1412,7 @@ mod tests {
                 StubResolver::default()
                     .with("davs://", dav)
                     .with("s3://", s3)
+                    .with("seafile://", seafile)
                     .with("https://", sp)
                     .with("file://", unc),
             ),
@@ -1423,6 +1440,13 @@ mod tests {
                     "note.md".to_string(),
                     Some(
                         "davs://alice@cloud.example.com:443/remote.php/dav/files/alice/Docs"
+                            .to_string()
+                    )
+                ),
+                (
+                    "plan.txt".to_string(),
+                    Some(
+                        "seafile://alice@example.com@seafile.example.com:443/0f3c2b1a-0000-4000-8000-000000000000/Docs"
                             .to_string()
                     )
                 ),

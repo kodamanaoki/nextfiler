@@ -745,7 +745,7 @@ Application 層のうち、**FS の生成・配線や OS 機能の実行その�
 | 依存元                                     | 依存先と理由                                                        |
 | ------------------------------------------ | ------------------------------------------------------------------- |
 | `navigator/scheme_provider.rs` / `navigator/scheme_registry.rs` | 各スキームの `FileSystem` を**構築する**のが仕事のため、具象 FS 型と疑似ルートのパス定数を参照する |
-| `navigator/filesystem_router.rs` / `navigator.rs` | SFTP/FTP/WebDAV/S3 の接続ホルダー型（`SftpConnections` 等）を受け取る。`navigator.rs` は加えて、列挙の前にネットワーク共有の到達性を `network_reachability::unreachable_host` へ問う（#1376。DNS・TCP・MPR の I/O を伴うのでワーカー上の `list_for_request` からだけ呼ぶ。テストは thread_local の差し替えで判定を固定する） |
+| `navigator/filesystem_router.rs` / `navigator.rs` | SFTP/FTP/WebDAV/S3/Seafile の接続ホルダー型（`SftpConnections` 等）を受け取る。`navigator.rs` は加えて、列挙の前にネットワーク共有の到達性を `network_reachability::unreachable_host` へ問う（#1376。DNS・TCP・MPR の I/O を伴うのでワーカー上の `list_for_request` からだけ呼ぶ。テストは thread_local の差し替えで判定を固定する） |
 | `navigator/ancestry.rs`                    | 疑似ルートのパス定数（`CLOUD_ROOT_PATH` 等）で祖先チェーンの断絶を埋める |
 | `navigator/item_location.rs`               | 疑似ルートのパス定数（`PINNED_ROOT_PATH`）で合成一覧かを判定する |
 | `job_manager.rs`                           | ワーカースレッドの COM 初期化（`ComScope`）                          |

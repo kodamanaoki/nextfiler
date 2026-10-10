@@ -4046,7 +4046,7 @@ mod tests {
         mock
     }
 
-    /// 4 種の接続型基底だけを、条件によらず引き受ける。クラウド・ローカルは別バックエンドの領分。
+    /// 5 種の接続型基底だけを、条件によらず引き受ける。クラウド・ローカルは別バックエンドの領分。
     #[test]
     fn connection_backend_supports_only_connection_bases() {
         let backend = ConnectionSearchBackend::new(stub_resolver(None), no_tags());
@@ -4072,6 +4072,13 @@ mod tests {
                 port: 443,
                 user: "AKIAEXAMPLE".to_string(),
                 path: "/bucket".to_string(),
+                secure: true,
+            },
+            VirtualPath::Seafile {
+                host: "seafile.example.com".to_string(),
+                port: 443,
+                user: "alice@example.com".to_string(),
+                path: "/0f3c2b1a-0000-4000-8000-000000000000/docs".to_string(),
                 secure: true,
             },
         ];
