@@ -948,10 +948,7 @@ mod tests {
         ]);
         assert_eq!(names(&out), ["pCloud - Photos (a)", "pCloud - Photos (b)"]);
         // 末尾以外が無ければドライブで区別する。
-        let out = disambiguate_duplicate_names(vec![
-            folder("X", r"C:\x"),
-            folder("X", r"D:\x"),
-        ]);
+        let out = disambiguate_duplicate_names(vec![folder("X", r"C:\x"), folder("X", r"D:\x")]);
         assert_eq!(names(&out), ["X (C:)", "X (D:)"]);
     }
 
@@ -975,10 +972,8 @@ mod tests {
         ]);
         assert_eq!(names(&out), ["seadrive (Admin)", "SeaDrive (admin2)"]);
         // 大小だけ違う末尾は区別にならないので、もう 1 段遡る。
-        let out = disambiguate_duplicate_names(vec![
-            folder("S", r"C:\p\Acc"),
-            folder("S", r"D:\q\acc"),
-        ]);
+        let out =
+            disambiguate_duplicate_names(vec![folder("S", r"C:\p\Acc"), folder("S", r"D:\q\acc")]);
         assert_eq!(names(&out), ["S (p)", "S (q)"]);
     }
 
@@ -1000,7 +995,11 @@ mod tests {
         let all = synced_folders();
         let mut seen = std::collections::HashSet::new();
         for f in &all {
-            assert!(seen.insert(f.name.to_lowercase()), "表示名が重複: {}", f.name);
+            assert!(
+                seen.insert(f.name.to_lowercase()),
+                "表示名が重複: {}",
+                f.name
+            );
         }
         for f in all {
             assert!(!f.name.is_empty(), "名前が空");
