@@ -58,10 +58,43 @@ pub fn unc_share_parts(path: &Path) -> Option<(String, String)> {
     }
 }
 
+/// `path` が一般の UNC 共有ルート**ちょうど**（`\\server\share`）なら `(server, share)` を返す。
+/// 配下（`\\server\share\sub`）と WSL のディストリビューション（`\\wsl.localhost\Ubuntu`。
+/// SMB ではなく 9P で、接続も資格情報も要らない）は `None`。
+///
+/// 共有を開く前の SMB 接続（資格情報の要求）を掛ける対象の判定に使う（#1489）。
+pub fn unc_share_root(path: &Path) -> Option<(String, String)> {
+    if path.parent().is_some() || super::is_wsl_distro_root(path) {
+        return None;
+    }
+    unc_share_parts(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn unc_share_root_matches_only_the_share_itself() {
+        assert_eq!(
+            unc_share_root(&PathBuf::from(r"\\h\s")),
+            Some(("h".to_string(), "s".to_string()))
+        );
+        assert_eq!(
+            unc_share_root(&PathBuf::from("//h/s")),
+            Some(("h".to_string(), "s".to_string()))
+        );
+        for input in [
+            r"\\h\s\sub",
+            r"\\h",
+            r"C:\",
+            r"\\wsl.localhost\Ubuntu",
+            r"\\wsl$\Ubuntu",
+        ] {
+            assert_eq!(unc_share_root(&PathBuf::from(input)), None, "input={input}");
+        }
+    }
 
     #[test]
     fn unc_server_root_accepts_bare_server_only() {

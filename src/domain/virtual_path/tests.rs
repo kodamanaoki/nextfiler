@@ -5205,6 +5205,17 @@ fn child_for_listing_item_of_a_search_hit_is_the_row_location() {
     );
 }
 
+/// シェルの「ネットワーク」一覧の行（`\\HOST`, #1489）は、名前で join せず行の値そのものへ入る。
+/// join に落ちるとネットワークノードの下のシェルパスになり、サーバーの共有一覧へ届かない。
+#[test]
+fn child_for_listing_item_of_a_network_host_is_the_bare_server() {
+    let network = VirtualPath::Shell(super::NETWORK_SHELL_PARSING_NAME.to_string());
+    assert_eq!(
+        network.child_for_listing_item(r"\\NAS", "NAS"),
+        VirtualPath::Physical(PathBuf::from(r"\\NAS"))
+    );
+}
+
 /// 検索ビューの `join` は**名前を基点の直下に置く**だけで、行の所在は組まない（#2249）。
 ///
 /// 前者は移動先ダイアログの相対名・新規フォルダーの予定パスが頼る契約（`parent()` が基点を

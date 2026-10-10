@@ -23,7 +23,7 @@ pub use url_normalizer::{
     is_pseudo_root_path, normalize_path_buf, trim_url_body_trailing_slashes, url_scheme,
 };
 // FS 境界パスの連結・分解（`domain::fs_boundary_path`）にもクエリの割り方を配る（#1804）。
-pub use unc::{NETWORK_SHELL_PARSING_NAME, unc_server_root, unc_share_parts};
+pub use unc::{NETWORK_SHELL_PARSING_NAME, unc_server_root, unc_share_parts, unc_share_root};
 pub(crate) use url_normalizer::split_https_url_query;
 pub use wsl::{WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY, is_wsl_distro_root, wsl_distro_name};
 
@@ -1054,7 +1054,12 @@ impl VirtualPath {
         if self.is_synthetic_view() {
             return Self::from_string(raw_child_path);
         }
-        if raw_child_path.starts_with("::{") || std::path::Path::new(raw_child_path).is_absolute() {
+        // `\\HOST`（シェルの「ネットワーク」一覧の行、#1489）は std では相対扱いだが、それ自体が
+        // 完全なロケーション。名前で join するとネットワークノードの下のシェルパスに化ける。
+        if raw_child_path.starts_with("::{")
+            || std::path::Path::new(raw_child_path).is_absolute()
+            || unc_server_root(std::path::Path::new(raw_child_path)).is_some()
+        {
             Self::from_string(raw_child_path)
         } else if let Some(child) = self.id_based_child(raw_child_path, display_name) {
             child

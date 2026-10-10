@@ -167,40 +167,9 @@ impl KeyboardHandler {
 
             // UNCパス（\\server\share）の場合は SMB 接続チェックを行う
             if path_str.starts_with(r"\\") || path_str.starts_with("//") {
-                let normalized = path_str.replace('/', "\\");
-                let pb = PathBuf::from(&normalized);
-                match SmbConnectionManager::parse_unc(&pb) {
-                    None => {
-                        // \\server のみで共有名なし
-                        crate::presentation::error_notification::ErrorPresenter::post_message(
-                            window,
-                            &crate::fl!("unc-path-missing-share-title"),
-                            &crate::fl!("unc-path-missing-share"),
-                        );
-                        return Some(LRESULT(0));
-                    }
-                    Some((server, share)) => {
-                        match Self::ensure_smb_connected(window, &server, &share) {
-                            SmbStep::Connected => {}
-                            SmbStep::Failed => return Some(LRESULT(0)),
-                            SmbStep::NeedsDialog => {
-                                // 接続ダイアログは投函して開く（#1940）。繋がった後は入力どおりの
-                                // 深さへ移動するので、入力を連れていく。
-                                Self::post_modal(
-                                    window,
-                                    ModalDialogKind::SmbConnect {
-                                        initial: SmbConnectInitial {
-                                            server,
-                                            share,
-                                            ..Default::default()
-                                        },
-                                        navigate_to: Some(path_str.clone()),
-                                    },
-                                );
-                                return Some(LRESULT(0));
-                            }
-                        }
-                    }
+                match Self::preflight_unc(window, &path_str) {
+                    UncPreflight::Proceed => {}
+                    UncPreflight::Failed | UncPreflight::DialogPosted => return Some(LRESULT(0)),
                 }
             }
 
@@ -480,6 +449,54 @@ impl KeyboardHandler {
             return IdCloudResolve::Handled;
         }
         IdCloudResolve::Resolved(target)
+    }
+
+    /// UNC の場所（`input`）へ移動する前の SMB の下ごしらえ（#1489）。**UNC を開く入口はすべて
+    /// ここを通す**——アドレスバー・移動先ダイアログ・一覧の行（[`open_directory_listing_item`]）・
+    /// ツリーの選択。入口ごとに書くと、資格情報ダイアログへの導線が入口の数だけ欠ける
+    /// （#1489 以前は前の 2 つにしか無く、ネットワーク一覧から開いた共有は素のエラーになった）。
+    ///
+    /// - サーバーだけ（`\\HOST`）は接続を要しない。共有の列挙は一覧のジョブで背景に走る。
+    /// - 共有（`\\server\share` 以下）は [`Self::ensure_smb_connected`] で繋ぐ。資格情報が要れば
+    ///   [`ModalDialogKind::SmbConnect`] を投函し、繋がった後は `input` の深さへ移動する。
+    /// - どちらでもない（`\\` だけ等）は共有名が無い旨を通知する。
+    ///
+    /// [`open_directory_listing_item`]: crate::presentation::windows::listview_notify_handler::open_directory_listing_item
+    /// [`ModalDialogKind::SmbConnect`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::SmbConnect
+    pub(crate) fn preflight_unc(window: HWND, input: &str) -> UncPreflight {
+        let normalized = input.replace('/', "\\");
+        let pb = PathBuf::from(&normalized);
+        if crate::domain::virtual_path::unc_server_root(&pb).is_some() {
+            return UncPreflight::Proceed;
+        }
+        let Some((server, share)) = SmbConnectionManager::parse_unc(&pb) else {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("unc-path-missing-share-title"),
+                &crate::fl!("unc-path-missing-share"),
+            );
+            return UncPreflight::Failed;
+        };
+        match Self::ensure_smb_connected(window, &server, &share) {
+            SmbStep::Connected => UncPreflight::Proceed,
+            SmbStep::Failed => UncPreflight::Failed,
+            SmbStep::NeedsDialog => {
+                // 接続ダイアログは投函して開く（#1940）。繋がった後は入力どおりの深さへ移動する
+                // ので、入力を連れていく。
+                Self::post_modal(
+                    window,
+                    ModalDialogKind::SmbConnect {
+                        initial: SmbConnectInitial {
+                            server,
+                            share,
+                            ..Default::default()
+                        },
+                        navigate_to: Some(input.to_string()),
+                    },
+                );
+                UncPreflight::DialogPosted
+            }
+        }
     }
 
     /// UNCパスへの接続を保証する。
@@ -801,43 +818,15 @@ impl KeyboardHandler {
 
             // UNCパス（\\server\share）の場合は SMB 接続チェックを行う
             if target_path.starts_with(r"\\") || target_path.starts_with("//") {
-                let normalized = target_path.replace('/', "\\");
-                let pb = PathBuf::from(&normalized);
-                match SmbConnectionManager::parse_unc(&pb) {
-                    None => {
-                        crate::presentation::error_notification::ErrorPresenter::post_message(
-                            window,
-                            &crate::fl!("unc-path-missing-share-title"),
-                            &crate::fl!("unc-path-missing-share"),
-                        );
+                // 接続ダイアログは区間 3 からもう一度投函する（#1940）。ここで開くと、いま
+                // 閉じたばかりのループの中で 2 枚目のモーダルが回る。
+                match Self::preflight_unc(window, &target_path) {
+                    UncPreflight::Proceed => {}
+                    UncPreflight::Failed => {
                         LayoutController::restore_active_pane_focus(state);
                         return;
                     }
-                    Some((server, share)) => {
-                        match Self::ensure_smb_connected(window, &server, &share) {
-                            SmbStep::Connected => {}
-                            SmbStep::Failed => {
-                                LayoutController::restore_active_pane_focus(state);
-                                return;
-                            }
-                            SmbStep::NeedsDialog => {
-                                // 区間 3 からもう一度投函する（#1940）。ここで開くと、いま
-                                // 閉じたばかりのループの中で 2 枚目のモーダルが回る。
-                                Self::post_modal(
-                                    window,
-                                    ModalDialogKind::SmbConnect {
-                                        initial: SmbConnectInitial {
-                                            server,
-                                            share,
-                                            ..Default::default()
-                                        },
-                                        navigate_to: Some(target_path.clone()),
-                                    },
-                                );
-                                return;
-                            }
-                        }
-                    }
+                    UncPreflight::DialogPosted => return,
                 }
             }
 
@@ -1422,6 +1411,16 @@ enum SmbStep {
     Failed,
     /// 資格情報が要る（または共有名が誤っている）。接続ダイアログを投函すること。
     NeedsDialog,
+}
+
+/// [`KeyboardHandler::preflight_unc`] の結果（#1489）。
+pub(crate) enum UncPreflight {
+    /// そのまま移動してよい（サーバーだけ、または共有に繋がった）。
+    Proceed,
+    /// 繋がらない・共有名が無い。通知は提示済み。
+    Failed,
+    /// 接続ダイアログを投函した。移動はダイアログ側が続けるので、呼び出し側は何もしない。
+    DialogPosted,
 }
 
 /// UNC 自動接続の入口の関門（#1376）。接続済みなら `Some(Connected)` でプローブしない。
