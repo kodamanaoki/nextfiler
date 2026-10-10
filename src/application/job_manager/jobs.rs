@@ -37,8 +37,9 @@ struct TransferUndoAccumulator {
     /// Explorer 同様 OS が処理し旧内容は失われるため Undo 対象外で、#544 の部分失敗時の
     /// 部分 Undo 記録の抑止にも使う（#576）。
     overwrote: bool,
-    /// 既存物へ着地した項目の出所（#2521）。`add_native` だけが積む（ストリーミング /
-    /// `ConflictResolver` 経路は項目単位の事実を持たない）。
+    /// 既存物へ着地した項目の出所（#2521）。`add_native` は `TransferDest::overwrote` から、
+    /// `add_streaming` は `ItemOutcomeKind::Landed`（既存フォルダーへの結合・トップレベル
+    /// ファイルの［上書き］, #2532）から積む。
     overwritten: Vec<PathBuf>,
     /// move の出所削除が失敗し「コピー済みだが出所も残る」中間状態が生じたか（#544 Phase 2）。
     /// true のとき完了済み項目は完全な move ではない（出所が残存）ため、失敗時の部分 Undo
@@ -165,15 +166,27 @@ impl TransferUndoAccumulator {
     }
 
     /// ストリーミングコピーの結果（`ItemOutcome`）を取り込む。完全コピー以外は非可逆。
+    ///
+    /// **既存物へ着地した項目**（`Landed`, #2532）は、`add_native` の `TransferDest::overwrote` と
+    /// 同じく実績に載せたうえで非可逆・上書き扱いにし、項目単位の `overwritten` へ積む。載せない
+    /// と、移動の Undo / Redo の分割（`split_move`）がこの項目を「済み」として向こう側の記録へ
+    /// 移し、次の取り消しが利用者の既存フォルダーを中身ごと運ぶ。
     fn add_streaming(&mut self, src_fs: &Arc<dyn FileSystem>, outcomes: &[ItemOutcome]) {
         for o in outcomes {
+            if let ItemOutcomeKind::Landed { .. } = o.kind {
+                self.clean = false;
+                self.overwrote = true;
+                self.overwritten.push(o.src.clone());
+            }
             match &o.kind {
                 // 変換して書き出した項目（#1874）も**完全な転送として記録する**。宛先には
                 // 運ぶべきものが残らず作られており、Copy の取り消し（＝作った `.docx` を消す）は
                 // 何も失わない。Move で出所を消さないことは別の軸（`retained_sources`）が
                 // 担う——ここで `clean` を落とすと、安全に取り消せるコピーまで Undo 対象外に
                 // なる（PR#1884 レビュー P2）。
-                ItemOutcomeKind::Copied { dest } | ItemOutcomeKind::Converted { dest } => {
+                ItemOutcomeKind::Copied { dest }
+                | ItemOutcomeKind::Converted { dest }
+                | ItemOutcomeKind::Landed { dest } => {
                     self.items.push((o.src.clone(), dest.clone()));
                     self.item_src_fs.push(super::SourceFs(src_fs.clone()));
                     if !o.descendants.is_empty() {
@@ -234,7 +247,9 @@ fn sources_safe_to_delete(outcomes: Vec<ItemOutcome>) -> Vec<PathBuf> {
     outcomes
         .into_iter()
         .filter_map(|o| match o.kind {
-            ItemOutcomeKind::Copied { .. } => Some(o.src),
+            // 既存物へ着地した項目（#2532）も配下まで残らず運んでいる。着いた側が利用者の既存物
+            // だというのは Undo の記録の話で、出所を消してよいかとは関係しない。
+            ItemOutcomeKind::Copied { .. } | ItemOutcomeKind::Landed { .. } => Some(o.src),
             ItemOutcomeKind::Converted { .. }
             | ItemOutcomeKind::CopiedPartial { .. }
             | ItemOutcomeKind::Skipped
@@ -256,6 +271,7 @@ fn sources_kept_by_conversion(outcomes: &[ItemOutcome]) -> Vec<PathBuf> {
         .filter_map(|o| match o.kind {
             ItemOutcomeKind::Converted { .. } => Some(o.src.clone()),
             ItemOutcomeKind::Copied { .. }
+            | ItemOutcomeKind::Landed { .. }
             | ItemOutcomeKind::CopiedPartial { .. }
             | ItemOutcomeKind::Skipped
             | ItemOutcomeKind::Failed => None,
@@ -6040,6 +6056,90 @@ mod transfer_undo_accumulator_tests {
         assert!(acc.clean);
         assert!(!acc.overwrote);
     }
+
+    fn outcome(src: &str, kind: ItemOutcomeKind) -> ItemOutcome {
+        ItemOutcome {
+            src: PathBuf::from(src),
+            kind,
+            descendants: Vec::new(),
+        }
+    }
+
+    /// #2532: ストリーミング経路で既存物へ着地した項目（`Landed`）は、実績に載せたうえで項目単位の
+    /// `overwritten` に積み、非可逆・上書き扱いにする。普通に運べた項目は `overwritten` に入らない。
+    /// 落ちる条件: `Landed` を `Copied` と同じに畳む（移動の Undo / Redo の分割が結合した項目を
+    /// 「済み」として向こう側へ移し、次の取り消しが利用者の既存フォルダーを中身ごと運ぶ）／実績から
+    /// 落とす（`split_move` が「残る」と読み、元のスタックに居残った記録が次の操作で同じ結合を
+    /// やり直す）。
+    #[test]
+    fn add_streaming_records_landed_items_as_overwritten() {
+        let src_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\src"]));
+        let outcomes = vec![
+            outcome(
+                "C:\\src\\a",
+                ItemOutcomeKind::Landed {
+                    dest: PathBuf::from("/D/a"),
+                },
+            ),
+            outcome(
+                "C:\\src\\b",
+                ItemOutcomeKind::Copied {
+                    dest: PathBuf::from("/D/b"),
+                },
+            ),
+        ];
+        let mut acc = TransferUndoAccumulator::new();
+        acc.add_streaming(&src_fs, &outcomes);
+        assert_eq!(acc.overwritten, vec![PathBuf::from("C:\\src\\a")]);
+        assert!(!acc.clean, "既存物への着地は取り消せる転送ではない");
+        assert!(acc.overwrote, "部分記録（#544）も抑止する");
+        assert_eq!(
+            acc.items,
+            vec![
+                (PathBuf::from("C:\\src\\a"), PathBuf::from("/D/a")),
+                (PathBuf::from("C:\\src\\b"), PathBuf::from("/D/b")),
+            ],
+            "着地した項目も実績に載る（Undo / Redo の分割が「残る」と読まないため）"
+        );
+    }
+
+    /// #2532: 着地の無いストリーミングの実績は従来どおり clean で、`overwritten` は空。
+    /// 落ちる条件: 着地の判定を締めすぎて、取り消せる FS 跨ぎの移動まで Undo 対象から落とす。
+    #[test]
+    fn add_streaming_without_landing_stays_clean() {
+        let src_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\src"]));
+        let mut acc = TransferUndoAccumulator::new();
+        acc.add_streaming(
+            &src_fs,
+            &[outcome(
+                "C:\\src\\b",
+                ItemOutcomeKind::Copied {
+                    dest: PathBuf::from("/D/b"),
+                },
+            )],
+        );
+        assert!(acc.clean);
+        assert!(!acc.overwrote);
+        assert!(acc.overwritten.is_empty());
+    }
+
+    /// #2532: 既存物へ着地した項目も配下まで残らず運んだので、Move は出所を消す。出所が残る扱い
+    /// （`sources_kept_by_conversion`）にも入らない。落ちる条件: `Landed` を「消さない」側へ倒す
+    /// （移動したのに出所が残り、`move_source_retained` で記録も取れなくなる）。
+    #[test]
+    fn landed_sources_are_deleted_by_move_and_not_retained() {
+        let outcomes = vec![outcome(
+            "C:\\src\\a",
+            ItemOutcomeKind::Landed {
+                dest: PathBuf::from("/D/a"),
+            },
+        )];
+        assert!(sources_kept_by_conversion(&outcomes).is_empty());
+        assert_eq!(
+            sources_safe_to_delete(outcomes),
+            vec![PathBuf::from("C:\\src\\a")]
+        );
+    }
 }
 
 /// #2528: 無人モードの降下を実 FS のジョブで通す。降りたフォルダーの子が 1 件だけでも、記録は
@@ -6151,5 +6251,151 @@ mod unattended_descend_undo_tests {
             "既存フォルダーへの結合は取り消せる転送ではない"
         );
         assert!(info.overwrote);
+    }
+}
+
+/// #2532: FS 跨ぎ（ストリーミング経路）の移動を実 FS のジョブで通す。宛先の既存物へ着地した
+/// トップレベル項目が `overwritten` に載り、記録が取り消せる転送（clean）にならないこと。
+///
+/// 出所と宛先を**別インスタンス**の `LocalFileSystem` にしてストリーミング経路を強制する
+/// （`use_native_transfer` はインスタンス同一性で見る）。実クラウドが要らず、`create_dir` が既存で
+/// 失敗して合成パスへ続ける実際の振る舞い（`AlreadyExists`）をそのまま通せる。出所の削除は
+/// ごみ箱送りなので、一時ディレクトリは掃き出しつきの [`crate::tests::recycle_bin::temp_dir`]。
+#[cfg(test)]
+mod streaming_landing_undo_tests {
+    use super::*;
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+    fn source(path: PathBuf, fs: &Arc<dyn FileSystem>) -> TransferSource {
+        let name = path
+            .file_name()
+            .expect("名前がある")
+            .to_string_lossy()
+            .into_owned();
+        TransferSource {
+            dest_name: None,
+            descend: None,
+            subtree: None,
+            name,
+            path,
+            fs: fs.clone(),
+            rel_dir: Vec::new(),
+        }
+    }
+
+    /// `src_path` を `dest` へストリーミング経路で移動し、完了時の実績を返す。衝突の確認には
+    /// `NoopJobUiDelegate`（常に［上書き］）が答える。
+    fn run_move(src_path: PathBuf, dest: PathBuf) -> TransferUndoInfo {
+        let src_fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+        let dest_fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+        assert!(
+            !crate::domain::file_system::is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref()),
+            "前提: 別インスタンスなのでネイティブ転送でなくストリーミング経路を通る"
+        );
+        let token = AtomicBool::new(false);
+        let progress = |_: ProgressInfo| {};
+        let ui = crate::domain::job_ui::NoopJobUiDelegate;
+        let ctx = JobContext {
+            job_id: super::super::JobId::from_raw(0),
+            progress: &progress,
+            cancellation_token: &token,
+            ui: &ui,
+            archive_password: None,
+            transfer_undo: std::cell::RefCell::new(None),
+            transfer_report: std::cell::RefCell::new(None),
+        };
+        MoveJob {
+            acl: Default::default(),
+            preserve_dir_timestamps: false,
+            unattended: None,
+            timestamp_tolerance: Default::default(),
+            items: vec![source(src_path, &src_fs)],
+            dest,
+            dest_fs,
+            hwnd: None,
+        }
+        .execute(&ctx)
+        .expect("transfer");
+        ctx.transfer_undo.borrow_mut().take().expect("実績が載る")
+    }
+
+    /// 宛先に同名フォルダー `a`（利用者の `keep.txt` 入り）がある状態で `src\a` を移動すると、
+    /// 既存フォルダーへの結合になる。実績には載るが `overwritten` にも載り、clean ではない。
+    /// 落ちる条件（修正前の実装）: 結合が `Copied` に畳まれて clean のまま可逆 Move になり、次の
+    /// `Z` が利用者の `keep.txt` ごと `D\a` を出所へ運ぶ（#2532 の実機再現と同じ形）。
+    #[test]
+    fn move_job_streaming_into_existing_folder_records_landing() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let tmp = crate::tests::recycle_bin::temp_dir();
+        let src = tmp.path().join("src");
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir_all(src.join("a")).unwrap();
+        std::fs::create_dir_all(dest.join("a")).unwrap();
+        std::fs::write(src.join("a").join("x.txt"), b"X").unwrap();
+        std::fs::write(dest.join("a").join("keep.txt"), b"KEEP").unwrap();
+
+        let info = run_move(src.join("a"), dest.clone());
+
+        assert!(
+            dest.join("a").join("x.txt").exists() && dest.join("a").join("keep.txt").exists(),
+            "前提: 既存フォルダーへ結合した"
+        );
+        assert!(!src.join("a").exists(), "前提: 出所は消えた（移動が完了した）");
+        assert_eq!(info.items.len(), 1, "結合した項目も実績に載る");
+        assert_eq!(
+            info.overwritten,
+            vec![src.join("a")],
+            "既存フォルダーへの結合を項目単位の着地として積む"
+        );
+        assert!(!info.clean, "結合は取り消せる転送ではない");
+        assert!(info.overwrote);
+    }
+
+    /// トップレベルのファイルを［上書き］した移動も、項目単位の着地として積む。
+    /// 落ちる条件: 上書きをジョブ全体の `ConflictResolver::overwrote` だけで表し、
+    /// `overwritten` が空のまま（Undo / Redo の分割がどの項目を外すか分からない）。
+    #[test]
+    fn move_job_streaming_overwriting_a_top_level_file_records_landing() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let tmp = crate::tests::recycle_bin::temp_dir();
+        let src = tmp.path().join("src");
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(src.join("f.txt"), b"NEW").unwrap();
+        std::fs::write(dest.join("f.txt"), b"OLD").unwrap();
+
+        let info = run_move(src.join("f.txt"), dest.clone());
+
+        assert_eq!(
+            std::fs::read(dest.join("f.txt")).unwrap(),
+            b"NEW",
+            "前提: ［上書き］で運んだ"
+        );
+        assert_eq!(info.overwritten, vec![src.join("f.txt")]);
+        assert!(!info.clean);
+        assert!(info.overwrote);
+    }
+
+    /// 対照: 宛先に同名が無ければ従来どおり clean で、`overwritten` は空。
+    /// 落ちる条件: 既存の確かめ方を誤って（作った直後の自分のフォルダーを見る等）、取り消せる
+    /// FS 跨ぎの移動まで Undo 対象から落とす。
+    #[test]
+    fn move_job_streaming_into_fresh_folder_stays_clean() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let tmp = crate::tests::recycle_bin::temp_dir();
+        let src = tmp.path().join("src");
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir_all(src.join("a")).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(src.join("a").join("x.txt"), b"X").unwrap();
+
+        let info = run_move(src.join("a"), dest.clone());
+
+        assert!(dest.join("a").join("x.txt").exists(), "前提: 運んだ");
+        assert!(info.clean, "新しく作ったフォルダーへの移動は取り消せる");
+        assert!(!info.overwrote);
+        assert!(info.overwritten.is_empty());
+        assert_eq!(info.items, vec![(src.join("a"), dest.join("a"))]);
     }
 }
