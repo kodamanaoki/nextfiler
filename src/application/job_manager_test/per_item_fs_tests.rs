@@ -1003,7 +1003,7 @@ fn move_partial_failure_source_delete_fails_marks_retained() {
 }
 
 /// 出所の一括削除が途中で落ちたとき、**消えなかった項目だけ**を出所が残ったものとして記録する
-/// （#2543）。`a` は消え、`b` で止まる——`retained_sources` は `{b}` で、ジョブ全体の印も立つ。
+/// （#2543）。`a` は消え、`b` で止まる——`retained_sources` は `[(出所 FS, b)]` で、ジョブ全体の印も立つ。
 ///
 /// 落ちる条件: 削除を試みた全件を残存にする（`a` まで入る。消えた項目の配下のタグが残骸になる）／
 /// 旧 `delete_items` のまま実績を捨てる（`a` と `b` が区別できず、全件か 0 件になる）。
@@ -1039,9 +1039,16 @@ fn move_marks_only_the_sources_the_partial_delete_left_behind() {
     assert!(res.is_err(), "出所削除失敗でジョブは Err");
     let undo = undo.expect("失敗でも transfer_undo は載る");
     assert_eq!(
-        undo.retained_sources,
-        std::collections::HashSet::from([b]),
-        "消えなかった b だけが出所の残った項目（消えた a は入らない）"
+        undo.retained_sources.len(),
+        1,
+        "消えなかった b だけが出所の残った項目（消えた a は入らない）: {:?}",
+        undo.retained_sources
+    );
+    let retained = &undo.retained_sources[0];
+    assert_eq!(retained.1, b, "残ったのは b");
+    assert!(
+        crate::domain::file_system::is_same_filesystem(retained.0.0.as_ref(), src_fs.as_ref()),
+        "鍵には出所 FS が付く"
     );
     assert!(
         undo.move_source_retained,

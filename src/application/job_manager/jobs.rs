@@ -52,8 +52,9 @@ struct TransferUndoAccumulator {
     /// 跨 FS 転送が控えた配下の着地（#2531）。キーはトップレベル項目の出所。`Copied` /
     /// `Converted` だけが入る（`CopiedPartial` 等は宛先の木が出所と対応していない）。
     descendant_items: std::collections::HashMap<PathBuf, Vec<super::DescendantLanding>>,
-    /// 移動で出所が残ったトップレベル項目の出所（#2543）。`mark_sources_retained` だけが積む。
-    retained_sources: std::collections::HashSet<PathBuf>,
+    /// 移動で出所が残ったトップレベル項目の `(出所 FS, 出所)`（#2543）。`mark_sources_retained`
+    /// だけが積む。
+    retained_sources: Vec<(super::SourceFs, PathBuf)>,
 }
 
 impl TransferUndoAccumulator {
@@ -98,8 +99,13 @@ impl TransferUndoAccumulator {
     /// 完了済み項目の出所が残るため、失敗時の部分 Undo を可逆 Move として記録しない（中間状態を
     /// 放置せず安全停止、#544 Phase 2）。**ジョブ全体の印（`move_source_retained`）はここから
     /// 導く**——別々に立てると片方だけ立つ経路ができる。
-    fn mark_sources_retained(&mut self, srcs: &[PathBuf]) {
-        self.retained_sources.extend(srcs.iter().cloned());
+    ///
+    /// 鍵は出所 FS と境界パスの対（別の接続先の同じパスを区別する）。`src_fs` は `srcs` の出所 FS。
+    fn mark_sources_retained(&mut self, src_fs: &Arc<dyn FileSystem>, srcs: &[PathBuf]) {
+        self.retained_sources.extend(
+            srcs.iter()
+                .map(|p| (super::SourceFs(src_fs.clone()), p.clone())),
+        );
         if !srcs.is_empty() {
             self.move_source_retained = true;
         }
@@ -303,10 +309,10 @@ pub(super) fn retained_after_marking_for_test(
     src_fs: &Arc<dyn FileSystem>,
     outcomes: &[ItemOutcome],
     retained: &[PathBuf],
-) -> (std::collections::HashSet<PathBuf>, bool) {
+) -> (Vec<(super::SourceFs, PathBuf)>, bool) {
     let mut acc = TransferUndoAccumulator::new();
     acc.add_streaming(src_fs, outcomes);
-    acc.mark_sources_retained(retained);
+    acc.mark_sources_retained(src_fs, retained);
     (acc.retained_sources, acc.move_source_retained)
 }
 
@@ -2698,7 +2704,7 @@ impl FileJob for MoveJob {
                     // 中間状態で、可逆 Move の記録を抑える——さもないと Undo が `.docx` を、まだ在る
                     // Google ドキュメントの上へ戻そうとする。項目ごとに印を付ける（#2543）——
                     // ジョブ全体の印はそこから導かれる。
-                    undo.mark_sources_retained(&sources_kept_by_conversion(&outcomes));
+                    undo.mark_sources_retained(&src_fs, &sources_kept_by_conversion(&outcomes));
 
                     let copied: Vec<PathBuf> = sources_safe_to_delete(outcomes);
 
@@ -2747,7 +2753,7 @@ impl FileJob for MoveJob {
                             .filter(|p| !deleted.contains(p))
                             .cloned()
                             .collect();
-                        undo.mark_sources_retained(&left);
+                        undo.mark_sources_retained(&src_fs, &left);
                     }
 
                     // コピーのエラーを優先して伝播し、コピーが成功なら削除のエラーを伝播する。

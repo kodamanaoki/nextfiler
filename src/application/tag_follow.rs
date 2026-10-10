@@ -31,7 +31,7 @@
 //!
 //! **出所が残った項目は、頂点も配下も移さず写す**（#2543）。移動でも、変換して書き出した項目
 //! （Google ドキュメント → `.docx`）と出所の削除で消えなかった項目は出所にまだ実体が在る
-//! （`TransferUndoInfo::retained_sources`）。ジョブの「移動」をそのまま `Moved` にすると、残って
+//! （`TransferUndoInfo::retained_sources`。鍵は出所 FS と境界パスの対）。ジョブの「移動」をそのまま `Moved` にすると、残って
 //! いる実体からタグが剥がれて宛先の写しにだけ付く。判定は項目ごと——同じ移動で実際に消えた項目は
 //! 移す（ジョブ全体の `move_source_retained` で倒すと、消えた項目の付与が旧キーの残骸になる）。
 //!
@@ -918,7 +918,9 @@ fn resolve_transfer_like<'a>(
         // 削除で消えなかった）では、頂点も配下も移さず写す（#2543）。実体はまだ出所に在るので、
         // 移すと残っている実体からタグが剥がれる。ジョブ全体のフラグでは決めない——同じ移動で
         // 実際に消えた項目まで写しになり、消えた項目の付与が旧キーの残骸になる。
-        let item_is_move = is_move && !info.retained_sources.contains(src);
+        // 照合は `(出所 FS, 境界パス)` の対——横断集約一覧で別の接続先の同じパスを同時に移すと、
+        // パスだけでは消えた側まで残存になる（PR#2547 レビュー）。
+        let item_is_move = is_move && !info.is_source_retained(fs, src);
         let mut changes = subtree_changes(store, keys, &from, &to, item_is_move);
         // フラット ID の出所では子のキーが `from` の配下に無く、上の接頭辞では拾えない（#2531）。
         // ジョブが降りながら控えた配下の着地から、子ごとにキーを組む。パス型の出所の子は既に
@@ -2535,6 +2537,62 @@ mod tests {
         assert!(store.assigned_ids(&key_b).is_empty());
     }
 
+    /// 別の接続先の同じ境界パスで、片方（host-b）だけ出所の削除に失敗したとき、残存は
+    /// host-b の項目だけ——host-a は消えたので移り、host-b は写す（PR#2547 レビュー）。
+    /// 落ちる条件: 残存を境界パスだけで引く（消えた host-a まで写しになり、旧キーの付与が
+    /// 残骸になる）。
+    #[test]
+    fn a_retained_source_does_not_shadow_the_same_path_on_another_host() {
+        let fs_a = mock_fs();
+        let fs_b = mock_fs();
+        let key_a = VirtualPath::from_string("sftp://host-a/home/a.txt").to_canonical_url();
+        let key_b = VirtualPath::from_string("sftp://host-b/home/a.txt").to_canonical_url();
+
+        let store = TagManager::new();
+        let tag1 = store.create("tag1", TagColor::Red).id;
+        let tag2 = store.create("tag2", TagColor::Blue).id;
+        store.assign_all(&key_a, std::slice::from_ref(&tag1));
+        store.assign_all(&key_b, std::slice::from_ref(&tag2));
+
+        let mut sources = TagSourceKeys::default();
+        sources.insert(&fs_a, PathBuf::from("/home/a.txt"), key_a.clone());
+        sources.insert(&fs_b, PathBuf::from("/home/a.txt"), key_b.clone());
+        let plan = TagFollowPlan::Transfer {
+            is_move: true,
+            dest_dir: physical(r"C:\d"),
+            sources,
+            rel_dirs: HashMap::new(),
+        };
+
+        let mut info = info(
+            vec![
+                (PathBuf::from("/home/a.txt"), PathBuf::from(r"C:\d\a.txt")),
+                (
+                    PathBuf::from("/home/a.txt"),
+                    PathBuf::from(r"C:\d\a (2).txt"),
+                ),
+            ],
+            vec![SourceFs(fs_a.clone()), SourceFs(fs_b.clone())],
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+        );
+        // host-b だけ出所の削除に失敗した。
+        info.move_source_retained = true;
+        info.retained_sources = vec![(SourceFs(fs_b.clone()), PathBuf::from("/home/a.txt"))];
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert_eq!(changes.len(), 2, "両方の宛先へ 1 件ずつ: {changes:?}");
+        apply_all(&store, &changes);
+
+        // host-a は移った（旧キーの付与は無く、宛先に付く）。
+        assert!(store.assigned_ids(&key_a).is_empty());
+        assert_eq!(store.assigned_ids(&url(r"C:\d\a.txt")), vec![tag1]);
+        // host-b は出所が残ったので写し（旧キーの付与も残る）。
+        assert_eq!(store.assigned_ids(&key_b), vec![tag2.clone()]);
+        assert_eq!(store.assigned_ids(&url(r"C:\d\a (2).txt")), vec![tag2]);
+    }
+
     /// 部分失敗した恒久削除は、消えたと言える出所 FS の分だけ忘れる。境界パスが同じ別の
     /// 接続先の付与を巻き添えにしない。
     #[test]
@@ -2789,7 +2847,8 @@ mod tests {
             &[("gdrive://top", &flat_key("gdrive://top"))],
         );
         let mut info = flat_folder_info(&fs);
-        info.retained_sources.insert(PathBuf::from("gdrive://top"));
+        info.retained_sources
+            .push((SourceFs(fs.clone()), PathBuf::from("gdrive://top")));
 
         let changes = plan.resolve(&store, true, Some(&info));
         assert!(apply_all(&store, &changes));
@@ -2816,7 +2875,8 @@ mod tests {
             &[("gdrive://top", &flat_key("gdrive://top"))],
         );
         let mut info = flat_folder_info(&fs);
-        info.retained_sources.insert(PathBuf::from("gdrive://top"));
+        info.retained_sources
+            .push((SourceFs(fs.clone()), PathBuf::from("gdrive://top")));
 
         let changes = plan.resolve(&store, true, Some(&info));
         assert_eq!(
@@ -2847,7 +2907,8 @@ mod tests {
         let fs = mock_fs();
         let plan = transfer(&fs, true, r"D:\out", &[("/home/U", &top)]);
         let mut info = transfer_info(&fs, "/home/U", r"D:\out\U");
-        info.retained_sources.insert(PathBuf::from("/home/U"));
+        info.retained_sources
+            .push((SourceFs(fs.clone()), PathBuf::from("/home/U")));
 
         let changes = plan.resolve(&store, true, Some(&info));
         assert!(
@@ -2886,7 +2947,8 @@ mod tests {
             .push((PathBuf::from("gdrive://tb"), PathBuf::from(r"D:\out\TB")));
         info.item_src_fs.push(info.item_src_fs[0].clone());
         info.move_source_retained = true;
-        info.retained_sources.insert(PathBuf::from("gdrive://tb"));
+        info.retained_sources
+            .push((SourceFs(fs.clone()), PathBuf::from("gdrive://tb")));
         info.descendant_items = HashMap::from([
             (
                 PathBuf::from("gdrive://ta"),

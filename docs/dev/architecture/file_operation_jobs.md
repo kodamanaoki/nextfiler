@@ -394,7 +394,8 @@ pub struct JobContext<'a> {
     運び残しが無く、取り消し（作った `.docx` を消す）は何も失わないので、`items` には記録して
     `clean` も落とさない。Move での「宛先はできたが出所も残る」中間状態は**項目ごとに
     `TransferUndoInfo::retained_sources`** が表す（`Converted` の出所と、出所の削除で消えなかった
-    出所。#2543）。ジョブ全体の `move_source_retained` はそこから導く。出所削除に失敗したときと
+    出所。#2543。鍵は出所 FS と境界パスの対——`item_src_fs` と同じ理由で、横断集約一覧の別の接続先の
+    同じパスを区別する）。ジョブ全体の `move_source_retained` はそこから導く。出所削除に失敗したときと
     同じ状態なので同じ印を立て、可逆 Move の記録は成功・失敗の両経路（`build_transfer_record` /
     `build_partial_transfer_record`）で抑える。
   - **Move の出所削除は `delete_items_partial` で行う。** 途中で落ちても消えた項目

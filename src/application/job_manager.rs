@@ -401,8 +401,12 @@ pub struct TransferUndoInfo {
     /// [`move_source_retained`](Self::move_source_retained) はこれが空でないことと同値で、ジョブは
     /// `mark_sources_retained` だけで両方を立てる（片方だけ立つ経路を作らない）。
     ///
+    /// **鍵は `(出所 FS, 境界パス)` の対**（#2073 の [`item_src_fs`](Self::item_src_fs) と同じ理由——
+    /// 横断集約一覧で別の接続先の同じパスを同時に扱うと、パスだけでは消えた側まで残存になる）。
+    /// 引くには [`is_source_retained`](Self::is_source_retained) を使う。
+    ///
     /// 読み手はタグ追従（`TagFollowPlan::resolve`）で、該当項目の頂点と配下を移さず写す。
-    pub retained_sources: std::collections::HashSet<PathBuf>,
+    pub retained_sources: Vec<(SourceFs, PathBuf)>,
     /// [`items`](Self::items) の各項目の**出所 FS**（#2073）。`items` と**同順・同数**。
     ///
     /// 出所の境界パスは FS を持たないので、横断集約一覧（`tag://{id}` / `pinned://`）で
@@ -433,6 +437,19 @@ pub struct TransferUndoInfo {
     /// **控えめであること**が枠の役目。名指しできないだけで消えたものは
     /// [`changed_any`](Self::changed_any) が拾うので、迷ったらここへは載せない。
     pub deleted_paths: Vec<PathBuf>,
+}
+
+impl TransferUndoInfo {
+    /// 出所 FS `fs` の境界パス `src` が、移動で出所が残ったトップレベル項目か
+    /// （[`retained_sources`](Self::retained_sources)）。
+    ///
+    /// 読み手はタグ追従。FS の同一性は [`is_same_filesystem`](crate::domain::file_system::is_same_filesystem)
+    /// （`Arc` の番地。委譲ラッパーは剥がす）で判定する。
+    pub fn is_source_retained(&self, fs: &dyn FileSystem, src: &std::path::Path) -> bool {
+        self.retained_sources.iter().any(|(retained_fs, p)| {
+            p == src && crate::domain::file_system::is_same_filesystem(retained_fs.0.as_ref(), fs)
+        })
+    }
 }
 
 pub trait FileOperationNotifier: Send + Sync {

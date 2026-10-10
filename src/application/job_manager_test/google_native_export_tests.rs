@@ -23,7 +23,7 @@ use crate::domain::google_export::{
 use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
 use crate::tests::mocks::file_system_mock::CallLog;
 use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -638,9 +638,18 @@ fn a_move_with_a_converted_item_marks_only_that_source_retained() {
 
     assert!(res.is_ok(), "変換は失敗ではない: {res:?}");
     assert_eq!(
-        undo.retained_sources,
-        HashSet::from([doc]),
+        undo.retained_sources
+            .iter()
+            .map(|(_, p)| p.clone())
+            .collect::<Vec<_>>(),
+        vec![doc],
         "変換した出所だけが残存（そのまま運んだ BIN は入らない）"
+    );
+    assert!(
+        undo.retained_sources.iter().all(|(fs, _)| {
+            crate::domain::file_system::is_same_filesystem(fs.0.as_ref(), src_fs.as_ref())
+        }),
+        "鍵には出所 FS が付く"
     );
     assert!(
         undo.move_source_retained,

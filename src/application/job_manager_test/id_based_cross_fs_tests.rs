@@ -977,11 +977,19 @@ fn mark_sources_retained_flags_only_the_given_tops() {
         &[PathBuf::from("gdrive://B"), PathBuf::from("gdrive://NONE")],
     );
     assert_eq!(
-        set,
+        set.iter()
+            .map(|(_, p)| p.clone())
+            .collect::<std::collections::HashSet<_>>(),
         std::collections::HashSet::from([
             PathBuf::from("gdrive://B"),
             PathBuf::from("gdrive://NONE")
         ])
+    );
+    assert!(
+        set.iter().all(|(fs, _)| {
+            crate::domain::file_system::is_same_filesystem(fs.0.as_ref(), src_fs.as_ref())
+        }),
+        "鍵には出所 FS が付く"
     );
     assert!(flag);
 
