@@ -29,6 +29,12 @@
 //! 戻し転送で子が作り直されて ID が変わったときも、同じ材料で新しい ID へ付け替える
 //! （[`descendant_flat_landings`]）。
 //!
+//! **出所が残った項目は、頂点も配下も移さず写す**（#2543）。移動でも、変換して書き出した項目
+//! （Google ドキュメント → `.docx`）と出所の削除で消えなかった項目は出所にまだ実体が在る
+//! （`TransferUndoInfo::retained_sources`）。ジョブの「移動」をそのまま `Moved` にすると、残って
+//! いる実体からタグが剥がれて宛先の写しにだけ付く。判定は項目ごと——同じ移動で実際に消えた項目は
+//! 移す（ジョブ全体の `move_source_retained` で倒すと、消えた項目の付与が旧キーの残骸になる）。
+//!
 //! # 展開する転送は配置から出所キーを組み直す
 //!
 //! 降下集約（`Descend::Flatten`、#1984）と引き上げ（`Descend::Lift`、#1439）は
@@ -908,20 +914,20 @@ fn resolve_transfer_like<'a>(
         let (dest_dir, rel) = dest_dir_for(src)?;
         // 宛先の同一性キーを導けない（フラット ID のクラウド）。
         let to = transferred_identity_key(dest_dir, rel, dest)?;
-        let mut changes = subtree_changes(store, keys, &from, &to, is_move);
+        // 出所が残る移動（このトップレベル項目が `retained_sources` に在る：変換した項目・出所の
+        // 削除で消えなかった）では、頂点も配下も移さず写す（#2543）。実体はまだ出所に在るので、
+        // 移すと残っている実体からタグが剥がれる。ジョブ全体のフラグでは決めない——同じ移動で
+        // 実際に消えた項目まで写しになり、消えた項目の付与が旧キーの残骸になる。
+        let item_is_move = is_move && !info.retained_sources.contains(src);
+        let mut changes = subtree_changes(store, keys, &from, &to, item_is_move);
         // フラット ID の出所では子のキーが `from` の配下に無く、上の接頭辞では拾えない（#2531）。
         // ジョブが降りながら控えた配下の着地から、子ごとにキーを組む。パス型の出所の子は既に
         // 上で拾われているので、ここで足すと二重になる。
-        //
-        // 出所が残る移動（このトップレベル項目の `retained_sources`：変換した項目・出所の削除に
-        // 失敗した）では子を写す。子はまだ出所に在るので、移すと残っている実体からタグが剥がれる。
-        // ジョブ全体のフラグでは決めない——同じ移動で実際に消えた項目の配下まで写しになる。
         //
         // フラット ID のキーは配下を持たないので、子は自分のキーの付与だけを見る。付与表の全キーを
         // 子ごとに走査すると、配下の件数 × 付与数になる。
         if is_flat_id_key(&from) {
             let items = info.descendant_items.get(src);
-            let child_is_move = is_move && !info.retained_sources.contains(src);
             for child in items.into_iter().flatten() {
                 let child_from =
                     VirtualPath::from_string(&child.src.to_string_lossy()).to_canonical_url();
@@ -934,7 +940,7 @@ fn resolve_transfer_like<'a>(
                 else {
                     continue;
                 };
-                changes.push(if child_is_move {
+                changes.push(if item_is_move {
                     TagKeyChange::Moved {
                         from: child_from,
                         to: child_to,
@@ -2793,6 +2799,69 @@ mod tests {
             vec![red.clone()]
         );
         assert_eq!(store.assigned_ids(&url(r"D:\out\Top\a.txt")), vec![red]);
+    }
+
+    /// 出所が残る移動では、トップレベル項目自身のタグも移さず写す（#2543）。Google ドキュメント
+    /// を含むフォルダーは `Converted` で Drive に残るので、移すと残っている `Top` からタグが剥がれ、
+    /// ローカルの写しにだけ付く。
+    /// 落ちる条件: 頂点の `subtree_changes` にジョブの `is_move` をそのまま渡す。
+    #[test]
+    fn a_move_that_keeps_its_top_level_source_copies_its_tag() {
+        let (store, red, _) = store_with(&[&flat_key("gdrive://top")]);
+        let fs = mock_fs();
+        let plan = transfer(
+            &fs,
+            true,
+            r"D:\out",
+            &[("gdrive://top", &flat_key("gdrive://top"))],
+        );
+        let mut info = flat_folder_info(&fs);
+        info.retained_sources.insert(PathBuf::from("gdrive://top"));
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert_eq!(
+            changes,
+            vec![TagKeyChange::Copied {
+                to: url(r"D:\out\Top"),
+                tags: vec![red.clone()],
+            }]
+        );
+        assert!(apply_all(&store, &changes));
+
+        assert_eq!(
+            store.assigned_ids(&flat_key("gdrive://top")),
+            vec![red.clone()]
+        );
+        assert_eq!(store.assigned_ids(&url(r"D:\out\Top")), vec![red]);
+    }
+
+    /// パス型の出所（SFTP）で出所の削除に失敗したときも、頂点と接頭辞で拾う配下を移さず写す
+    /// （#2543）。配下は `descendant_items` でなく接頭辞で拾われるので、子だけ直した #2531 の経路
+    /// には乗らない。
+    /// 落ちる条件: 頂点か接頭辞配下のどちらかを `Moved` にする（出所側のタグが消える）。
+    #[test]
+    fn a_retained_path_keyed_source_copies_its_subtree_tags() {
+        let top = VirtualPath::from_string("sftp://host/home/U").to_canonical_url();
+        let child = VirtualPath::from_string("sftp://host/home/U/a.txt").to_canonical_url();
+        let (store, red, _) = store_with(&[&top, &child]);
+        let fs = mock_fs();
+        let plan = transfer(&fs, true, r"D:\out", &[("/home/U", &top)]);
+        let mut info = transfer_info(&fs, "/home/U", r"D:\out\U");
+        info.retained_sources.insert(PathBuf::from("/home/U"));
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(
+            changes
+                .iter()
+                .all(|c| matches!(c, TagKeyChange::Copied { .. })),
+            "出所が残った項目の変更はすべて写し: {changes:?}"
+        );
+        assert!(apply_all(&store, &changes));
+
+        assert_eq!(store.assigned_ids(&top), vec![red.clone()]);
+        assert_eq!(store.assigned_ids(&child), vec![red.clone()]);
+        assert_eq!(store.assigned_ids(&url(r"D:\out\U")), vec![red.clone()]);
+        assert_eq!(store.assigned_ids(&url(r"D:\out\U\a.txt")), vec![red]);
     }
 
     /// 出所が残ったかは項目ごとに決まる。同じ移動で `Converted`（出所が残る）の B の隣にある、
