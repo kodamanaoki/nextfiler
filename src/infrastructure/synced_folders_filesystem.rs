@@ -28,7 +28,10 @@
 //!    （`HKCU\Software\SeaDrive\Seafile Drive Client\Settings`。全アカウント共通の親）配下の
 //!    アカウント別フォルダー。登録は起動のたびに作り直され、終了しても残り（OneDrive と同じく一覧に
 //!    出続ける）、アカウント削除（トークン失効時の自動削除も同じ経路）とアンインストールで消える。
-//!    `seadriveRoot` とフォルダーはアンインストール後も残るので、検出源には使わない。
+//!    3.x にログアウトは無く、アカウントの「Delete」がサインアウトに当たる（削除後に終了しても登録は
+//!    戻らない）。`seadriveRoot` とフォルダーはアンインストール後も残るので、検出源には使わない。
+//!    表示名はアカウントによらず `SeaDrive` なので、複数アカウントでは同名の行がパス順に並ぶ
+//!    （併合はパスでしか重ねない。複数アカウントは未実測）。
 //! 2. **Dropbox の `info.json`**（補助）: Dropbox は Cloud Files に乗らない版があるため、
 //!    `info.json` の `personal` / `business` を読む。保存先は公式に `%LOCALAPPDATA%\Dropbox\` と
 //!    `%APPDATA%\Dropbox\` の 2 通りあるので両方を読む（同じパスは併合で 1 件になる）。
@@ -904,7 +907,8 @@ mod tests {
     }
 
     /// `@` で始まらない `DisplayNameResource` はリソース参照でなく表示名そのもの（SeaDrive は
-    /// `SeaDrive` を生で書く。#2473 で実測）。前後の空白は落とし、空白だけなら `None` でフォルダー名へ送る。
+    /// `SeaDrive` を生で書く。#2473 で実測）。前後の空白は落とし、空白だけなら `None`（呼び出し側の
+    /// `select_user_sync_roots` がフォルダー名へ送る。そちらは `select_falls_back_to_folder_name` が守る）。
     #[test]
     fn resolve_display_name_passes_plain_text_through() {
         assert_eq!(
