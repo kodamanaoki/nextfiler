@@ -3281,6 +3281,14 @@ fn build_transfer_record(
     };
     let same_fs = is_same_filesystem(src_fs.as_ref(), pt.dest_fs.as_ref());
     if pt.is_move {
+        // 出所が残った move（変換して書き出した項目を含む #1874）は、成功で返っても「宛先はできたが
+        // 出所も残る」中間状態。dest を出所へ戻す Undo が現存する出所と衝突するため非可逆にする
+        // （#2543）。失敗経路（`build_partial_transfer_record`）と同じ規則——`clean` は変換で落ちない
+        // ので、ここで見ないと可逆 Move が積まれ、Undo が `.docx` をまだ在る Google ドキュメントの
+        // 隣へ戻そうとする。
+        if info.move_source_retained {
+            return opaque;
+        }
         // 同一 FS（#560）はごみ箱能力（ローカル）を要件とする。FS跨ぎ（#542）は逆 move が
         // 「戻し転送 → 戻せた項目のみ削除」の cross_fs 経路（`request_move_items` が自動選択）を
         // 通り、ごみ箱能力に依存せず双方向（local⇔cloud）で安全に取り消せるため許可する。
@@ -7470,6 +7478,27 @@ mod tests {
             other => panic!("expected Move, got {:?}", std::mem::discriminant(other)),
         }
         assert!(rec.is_undoable());
+    }
+
+    /// 出所が残った move（変換して書き出した項目を含む）は、**成功で返っても** `Opaque`（#2543）。
+    /// `Converted` は `clean` を落とさないので、`move_source_retained` を見ないと可逆 Move が積まれ、
+    /// Undo が `.docx` をまだ在る Google ドキュメントの隣へ戻そうとする。失敗経路
+    /// （`partial_record_move_with_source_retained_is_none`）と同じ規則。
+    /// 落ちる条件: 成功経路で `move_source_retained` を見ない。
+    #[test]
+    fn transfer_record_move_with_source_retained_is_opaque() {
+        let fs = local_fs();
+        let info = TransferUndoInfo {
+            move_source_retained: true,
+            ..clean_info()
+        };
+        let rec = build_transfer_record(pending_copy(&fs, true), Some(info));
+        assert!(
+            matches!(rec, OperationRecord::Opaque { .. }),
+            "expected Opaque, got {:?}",
+            std::mem::discriminant(&rec)
+        );
+        assert!(!rec.is_undoable());
     }
 
     #[test]
