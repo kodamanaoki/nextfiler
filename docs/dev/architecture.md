@@ -468,6 +468,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `sftp_filesystem.rs` / `ftp_filesystem.rs`  | 上記基盤に差し込む SFTP（#539）/ FTP・FTPS（#871）のプロトコル実装 |
 | `webdav_filesystem.rs` (`webdav_filesystem/`) | WebDAV（`webdav://` / `davs://`、#870）。HTTP を話すため接続型基盤に乗らず、REST 基盤とも構造が異なるため **`FileSystem` を直接実装**する |
 | `smb_filesystem.rs`                         | SMB（ネットワーク共有）への**接続ライフサイクル管理**（`SmbConnectionManager`）。UNC パスのファイル操作自体は `LocalFileSystem` が扱うため、これ自体は `FileSystem` 実装ではない |
+| `server_share_filesystem.rs`                | サーバーだけの UNC（`\\HOST`）の共有一覧を `WNetOpenEnumW` で供給する読み取り専用の疑似 FS（#1489）。共有以下は `LocalFileSystem` が扱う。詳細: [`specs/filesystem/smb.md`](specs/filesystem/smb.md) §9 |
 | `shell_filesystem.rs`                       | シェルネームスペース（ごみ箱等）の `FileSystem` 実装     |
 | `search_filesystem.rs`                      | 検索結果（`search://`）を供給する疑似 FS（#482 / #650）      |
 | `tag_aggregate_filesystem.rs`               | タグの横断集約（`tag://{id}`）を供給する読み取り専用の疑似 FS と、「タグ」見出し（`tag://`）の子供給（#1318）。付与されたアイテムは場所を選ばないため、**項目ごとに**出所 FS を解決する（`LocationFileSystemResolver`）。詳細: [`specs/ui/tags.md`](specs/ui/tags.md) |
