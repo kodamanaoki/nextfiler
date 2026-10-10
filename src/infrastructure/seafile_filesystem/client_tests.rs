@@ -105,13 +105,15 @@ async fn test_auth_token_bad_credentials() {
     );
 }
 
-/// 誤 OTP（実測: 400、ヘッダー無し）も拒否。
+/// 誤 OTP（ライブ実測: 400。**`X-Seafile-OTP: required` ヘッダーが付く**）も拒否。OTP を送って
+/// いるのにヘッダーだけで「要求」と読むと、誤コードで欄が開き直るだけで拒否の文言が届かない。
 #[tokio::test]
 async fn test_auth_token_bad_otp_is_rejected_not_otp_required() {
     let mut server = Server::new_async().await;
     let _m = server
         .mock("POST", "/api2/auth-token/")
         .with_status(400)
+        .with_header("X-Seafile-OTP", "required")
         .with_body(r#"{"non_field_errors":["Two factor auth token is invalid."]}"#)
         .create_async()
         .await;

@@ -1054,6 +1054,35 @@ fn test_move_uses_fileops_move_and_reports_dest() {
     mv.assert();
 }
 
+/// 同じ親フォルダー内の移動（`dest_names` による別名）は、fileops/move が 400
+/// `The destination directory is the same as the source.`（ライブ実測）になるので使わず、
+/// 改名として行う。fileops を呼ぶ実装に戻ると 0 回の期待が破れて落ちる。
+#[test]
+fn test_move_within_same_parent_with_dest_name_renames_instead_of_fileops() {
+    let mut f = Fixture::new();
+    f.repo(R1, "Docs", false, "rw");
+    f.has_file(R1, "/a.txt");
+    f.absent(R1, "/z.txt");
+    let fileops = f.fileops("move", R1, "/", "a.txt", 0);
+    let rename = f.rename("file", R1, "/a.txt", "z.txt", "z.txt", 1);
+    let fs = f.fs();
+    let ui = FixedChoice(OverwriteChoice::Cancel);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let (_, result) = fs.as_writable().unwrap().move_items_partial(
+        &[PathBuf::from(format!("/{R1}/a.txt"))],
+        None,
+        Some(&[Some("z.txt".to_string())]),
+        Path::new(&format!("/{R1}")),
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
+    result.unwrap();
+    fileops.assert();
+    rename.assert();
+}
+
 #[test]
 fn test_duplicate_item_places_under_the_requested_name() {
     let mut f = Fixture::new();

@@ -8,7 +8,8 @@
 //! - `POST /api2/auth-token/`（form: `username`, `password`）→ `{"token": "<40hex>"}`。
 //!   誤パスワードは 400 `{"non_field_errors": [...]}`。**2FA が有効で OTP が無いと 400 +
 //!   レスポンスヘッダー `X-Seafile-OTP: required`**（本文は `Two factor auth token is missing.`）、
-//!   誤 OTP は 400 でヘッダー無し。OTP は要求ヘッダー `X-SEAFILE-OTP`。
+//!   誤 OTP も 400 で**同じヘッダーが付く**（本文は `Two factor auth token is invalid.`）ので、
+//!   「OTP を送ったか」で要求と拒否を分ける。OTP は要求ヘッダー `X-SEAFILE-OTP`。
 //! - 以後の API は `Authorization: Token <token>`。**これを付けるのは origin 配下の API
 //!   （`/api2/`・`/api/v2.1/`）だけ**で、upload / download リンク（`/seafhttp/…`）には付けない
 //!   （トークンは URL に入っており、実測で Authorization 無しで通る。余計なヘッダーでアクセス
@@ -243,7 +244,10 @@ impl SeafileClient {
     /// `POST /api2/auth-token/` でパスワード（と任意の OTP）から API トークンを得る。
     ///
     /// 実測: 2FA 有効で OTP 無し → 400 + `X-Seafile-OTP: required`（[`AuthTokenOutcome::OtpRequired`]）。
-    /// 誤パスワード／誤 OTP → 400（ヘッダー無し。[`AuthTokenOutcome::Rejected`]）。
+    /// 誤パスワード → 400（ヘッダー無し。[`AuthTokenOutcome::Rejected`]）。
+    /// **誤 OTP も 400 だが `X-Seafile-OTP: required` が付く**（`Two factor auth token is invalid.`。
+    /// ライブ実測 13.0.28）ので、**OTP を送ったのにヘッダーが付いた**応答は「要求」でなく拒否と読む。
+    /// 取り違えると誤コードで入力欄が再び開くだけで、拒否の文言が利用者に届かない。
     /// 2FA 無効の利用者に OTP ヘッダーを付けても 200。トークンは何度ログインしても同じ値。
     /// このリクエストには（既にトークンがあっても）Authorization を付けない。
     pub async fn auth_token(
@@ -282,7 +286,7 @@ impl SeafileClient {
                 .ok_or_else(|| unexpected(context, "no token in the response"));
         }
         if status == reqwest::StatusCode::BAD_REQUEST {
-            if otp_required {
+            if otp_required && otp.is_none() {
                 return Ok(AuthTokenOutcome::OtpRequired);
             }
             let message = crate::infrastructure::seafile_filesystem::error::extract_message(&body)

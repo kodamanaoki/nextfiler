@@ -60,3 +60,6 @@ pub use connections::{LoginOutcome, SeafileConnections, default_port, endpoint_p
 pub use filesystem::SeafileFileSystem;
 pub use path::SeafileLocation;
 pub use repository::SeafileConnectionRepository;
+
+#[cfg(test)]
+mod live_server_test;

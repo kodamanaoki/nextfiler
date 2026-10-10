@@ -374,6 +374,21 @@ impl SeafileFileSystem {
             return Err(AppError::OperationCancelled);
         }
 
+        // **同じ親フォルダー内の移動は fileops/move を使えない**: 実測で 400
+        // `The destination directory is the same as the source.`（`dest_names` による別名への
+        // 移動＝実質は改名）。改名として扱う。上書きは古い宛先を消してから改名する（出所は
+        // 改名が終わるまで無傷。消した古い宛先はサーバーのごみ箱に残る）。
+        if verb == Verb::Move && source.repo_id == dst_repo && source.parent == dst_dir {
+            if overwriting {
+                block_on_async(self.client.delete_file(dst_repo, &target_inner)).and_then(|r| r)?;
+            }
+            let actual = self.rename_kind(dst_repo, &source.inner, source.kind(), &target)?;
+            if actual != target {
+                return Err(server_renamed_error(&target, &actual));
+            }
+            return Ok(true);
+        }
+
         // 着地。宛先に同名が在ればサーバーが自動で別名にする（実測）ので、上書きでも既存は
         // まだ無傷。
         let landed_name = self.fileops(verb, source, dst_repo, dst_dir)?;
