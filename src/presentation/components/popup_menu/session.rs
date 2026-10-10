@@ -187,6 +187,8 @@ impl Session<'_> {
                 }
                 WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
                     // 外側の押下で閉じる。内側は離したときに実行する（標準メニューと同じ）。
+                    // 外側の**離し**では閉じない（`release_target`、#2556）。
+                    // 標準メニューと違い、閉じた押下は下のウィンドウへ通さない（消費する）。
                     if self.level_at(msg.pt).is_none() {
                         self.cancel();
                     }
@@ -350,12 +352,11 @@ impl Session<'_> {
         }
     }
 
+    /// ボタンを離した。項目の上なら実行し、それ以外（ポップアップの外を含む）は何もしない
+    /// （[`release_target`]）。
     unsafe fn on_button_up(&mut self, pt: POINT) {
-        let Some(level) = self.level_at(pt) else {
-            self.cancel();
-            return;
-        };
-        if let Hit::Item(index) = self.hit(level, pt) {
+        let over = self.level_at(pt).map(|level| (level, self.hit(level, pt)));
+        if let Some((level, index)) = release_target(over) {
             unsafe { self.activate(level, index) };
         }
     }
@@ -798,6 +799,20 @@ impl Session<'_> {
     }
 }
 
+/// ボタンを離した点 `over`（どの階層の上か・その階層でのヒット）から、実行する
+/// `(階層, 項目)` を決める。**項目の上でなければ `None`＝何もしない。閉じもしない。**
+///
+/// ポップアップの外での離しで閉じないのは `TrackPopupMenu` と同じ（#2556。Wine `track_menu` は
+/// メニュー外の離しを `TPM_POPUPMENU` なら追跡継続とし、実機でも開いたままを確認）。閉じるのは
+/// 外側の**押下**だけ。押下で開く呼び出し元（ドライブバーのドロップダウン）では、開いた押下の
+/// 離しがポップアップの外（バーの上）で起きる——ここで閉じると開いた直後に消える。
+fn release_target(over: Option<(usize, Hit)>) -> Option<(usize, usize)> {
+    match over {
+        Some((level, Hit::Item(index))) => Some((level, index)),
+        _ => None,
+    }
+}
+
 /// モデルの階層を `path` に沿って辿る。遅延サブメニュー（#1359）は `materialized` に
 /// 引いてある中身を辿る（まだ引いていなければ `None`）。
 fn items_of<'a>(
@@ -924,6 +939,66 @@ mod tests {
             None,
             "コマンド項目の下は無い"
         );
+    }
+
+    /// ポップアップの外での離しは閉じない（#2556）。
+    ///
+    /// ドライブバーは押下でドロップダウンを開くので、開いた押下の離しはポップアップの外（バーの
+    /// 上）で起きる。ここで `cancel` へ倒すと開いた直後に消える——実機の main で、離した 12ms 後に
+    /// 消えるのを測った。
+    ///
+    /// `release_target(None)` の表明は型からほぼ自明で、退行を止めるのは後半の走査。判定
+    /// （`release_target`）だけでなく、離しの処理が**閉じる経路を持たないこと**を縛る。
+    /// モーダルループは HWND 無しでは回せないので、#1410 と同じく書き方の側で見る（コメントは
+    /// 落とす）。
+    #[test]
+    fn release_outside_the_popup_does_nothing() {
+        assert_eq!(release_target(None), None);
+
+        let src = crate::source_of!("session.rs");
+        let body = src
+            .split("unsafe fn on_button_up(")
+            .nth(1)
+            .expect("`on_button_up` が見つからない。走査が壊れている");
+        let end = body
+            .find("\n    }\n")
+            .expect("`on_button_up` の終わりが見つからない。走査が壊れている");
+        let code: String = body[..end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect();
+        assert!(
+            code.contains("release_target("),
+            "`on_button_up` が `release_target` を通していない（#2556）:\n{code}"
+        );
+        assert!(
+            !code.contains("cancel(") && !code.contains("finished"),
+            "`on_button_up` に閉じる経路がある。押下で開くドロップダウンが離した直後に閉じる（#2556）:\n{code}"
+        );
+        // 綴りの禁止だけだと、閉じる処理を別名のヘルパーへ包めば素通りする。呼んでよいのは
+        // 位置の判定と、項目の実行（`activate`。項目の上でしか呼ばれない）だけに限る。
+        const ALLOWED: [&str; 3] = ["level_at", "hit", "activate"];
+        for call in code.split("self.").skip(1) {
+            let name: String = call
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            assert!(
+                ALLOWED.contains(&name.as_str()),
+                "`on_button_up` が `self.{name}` を呼んでいる。離しで閉じる経路になりうる（#2556）。\
+                 呼んでよいのは {ALLOWED:?} だけ:\n{code}"
+            );
+        }
+    }
+
+    /// 項目の上での離しはその項目を実行し（押したまま移って離すドラッグ選択もこれ）、項目で
+    /// ない場所（パディング・スクロール矢印）での離しは何もしない。
+    #[test]
+    fn release_activates_only_over_an_item() {
+        assert_eq!(release_target(Some((1, Hit::Item(3)))), Some((1, 3)));
+        assert_eq!(release_target(Some((0, Hit::None))), None);
+        assert_eq!(release_target(Some((0, Hit::ScrollUp))), None);
+        assert_eq!(release_target(Some((0, Hit::ScrollDown))), None);
     }
 
     /// `on_key` が使わなかったキーが `TranslateMessage` を通ること（#1410）。
