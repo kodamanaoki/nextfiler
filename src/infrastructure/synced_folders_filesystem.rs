@@ -756,9 +756,10 @@ fn path_parts(p: &Path) -> Vec<String> {
 }
 
 /// 同名グループ（2 件以上）に添える接尾辞を求める。グループ全員に共通する末尾の要素を外し
-/// （各行に 1 要素は残す）、残りの末尾 k 要素がグループ内で互いに異なる最小の k を使う。
-/// それでも区別できなければフルパス。
-fn distinguishing_suffixes(paths: &[&Path]) -> Vec<String> {
+/// （各行に 1 要素は残す）、残りの末尾 k 要素がグループ内で互いに異なり、かつ `accept`
+/// （添えた名前がグループ外の行の名前とぶつからないか）を満たす最小の k を使う。
+/// それでも決まらなければフルパス（要素へ分けると消える違い——`.` の有無など——も残る）。
+fn distinguishing_suffixes(paths: &[&Path], accept: impl Fn(&[String]) -> bool) -> Vec<String> {
     let parts: Vec<Vec<String>> = paths.iter().map(|p| path_parts(p)).collect();
     let min_len = parts.iter().map(Vec::len).min().unwrap_or(0);
     let lower = |s: &String| s.to_lowercase();
@@ -779,7 +780,7 @@ fn distinguishing_suffixes(paths: &[&Path]) -> Vec<String> {
             .map(|v| v[v.len().saturating_sub(k)..].join("\\"))
             .collect();
         let mut seen = std::collections::HashSet::new();
-        if labels.iter().all(|l| seen.insert(l.to_lowercase())) {
+        if labels.iter().all(|l| seen.insert(l.to_lowercase())) && accept(&labels) {
             return labels;
         }
     }
@@ -787,16 +788,23 @@ fn distinguishing_suffixes(paths: &[&Path]) -> Vec<String> {
 }
 
 /// 表示名が同じ行（大小無視）にだけ、区別がつく最短のパス片を ` (…)` で添える（#2553）。
-/// 衝突しない行は変えない。結果は表示名（大小無視）→パスの順に並べ直す。
+/// 衝突しない行は変えない。添えた名前が別の行の元の名前（`pCloud - Photos (a)` という同期フォルダー
+/// など）とぶつかる長さは使わず、さらに伸ばす。結果は表示名（大小無視）→パスの順に並べ直す。
 pub(crate) fn disambiguate_duplicate_names(mut folders: Vec<SyncedFolder>) -> Vec<SyncedFolder> {
     let mut groups: std::collections::HashMap<String, Vec<usize>> =
         std::collections::HashMap::new();
     for (i, f) in folders.iter().enumerate() {
         groups.entry(f.name.to_lowercase()).or_default().push(i);
     }
+    let originals: std::collections::HashSet<String> = groups.keys().cloned().collect();
     for idx in groups.into_values().filter(|g| g.len() > 1) {
         let paths: Vec<&Path> = idx.iter().map(|&i| folders[i].path.as_path()).collect();
-        let suffixes = distinguishing_suffixes(&paths);
+        let base = folders[idx[0]].name.to_lowercase();
+        let suffixes = distinguishing_suffixes(&paths, |labels| {
+            labels
+                .iter()
+                .all(|l| !originals.contains(&format!("{base} ({})", l.to_lowercase())))
+        });
         for (&i, suffix) in idx.iter().zip(suffixes) {
             folders[i].name = format!("{} ({suffix})", folders[i].name);
         }
@@ -939,7 +947,7 @@ mod tests {
         assert_eq!(names(&out), ["SeaDrive (admin)", "SeaDrive (alice)"]);
     }
 
-    /// 名前に既に入っている末尾（`Photos`）は区別に使えないので外し、その親で区別する。
+    /// グループ全員に共通する末尾（ここでは `Photos`）は区別に使えないので外し、その親で区別する。
     #[test]
     fn disambiguate_skips_common_tail() {
         let out = disambiguate_duplicate_names(vec![
@@ -975,6 +983,34 @@ mod tests {
         let out =
             disambiguate_duplicate_names(vec![folder("S", r"C:\p\Acc"), folder("S", r"D:\q\acc")]);
         assert_eq!(names(&out), ["S (p)", "S (q)"]);
+    }
+
+    /// 添えた名前が別の行の元の名前とぶつかる長さは使わず、ぶつからない長さまで伸ばす
+    /// （ぶつかったまま並ぶと #2553 の症状が戻る）。
+    #[test]
+    fn disambiguate_avoids_colliding_with_other_original_names() {
+        let out = disambiguate_duplicate_names(vec![
+            folder("pCloud - Photos", r"C:\a\Photos"),
+            folder("pCloud - Photos", r"D:\b\Photos"),
+            folder("pCloud - Photos (a)", r"E:\Photos (a)"),
+        ]);
+        assert_eq!(
+            names(&out),
+            [
+                "pCloud - Photos (a)",
+                r"pCloud - Photos (C:\a)",
+                r"pCloud - Photos (D:\b)",
+            ]
+        );
+        assert_eq!(out[0].path, PathBuf::from(r"E:\Photos (a)"));
+    }
+
+    /// 要素へ分けると同じになる（途中の `.` は要素から消える）組はフルパスで区別する。
+    #[test]
+    fn disambiguate_falls_back_to_full_path() {
+        let out =
+            disambiguate_duplicate_names(vec![folder("S", r"C:\a\.\b"), folder("S", r"C:\a\b")]);
+        assert_eq!(names(&out), [r"S (C:\a\.\b)", r"S (C:\a\b)"]);
     }
 
     /// 添えた後も表示名（大小無視）→パスの順に並ぶ（ツリーは名前ソートせずこの順で取り付ける）。
