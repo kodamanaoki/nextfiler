@@ -36,11 +36,13 @@
 //! - [`path`] — 境界パス `/<repo_id>/<パス>` と (repo_id, ライブラリ内パス) の相互変換。
 //! - [`error`] — HTTP ステータスと本文（`error_msg` / `detail` / `non_field_errors`）の
 //!   [`AppError`](crate::domain::error::AppError) 写像。
+//! - [`filesystem`] — `FileSystem` / `WritableFileSystem` の実装。
 //! - [`client`] — reqwest 上の薄い Seafile クライアント（トークン認証・各 API）。
 //! - [`transfer`] — 同期 `Read`/`Write` と非同期 HTTP を橋渡しする転送ストリーム。
 
 pub mod client;
 pub mod error;
+pub mod filesystem;
 pub mod path;
 
 pub mod transfer;
@@ -49,4 +51,5 @@ pub use client::{
     AuthTokenOutcome, SEAFILE_DEFAULT_PORT_HTTP, SEAFILE_DEFAULT_PORT_HTTPS, SeafileClient,
     SeafileDirent, SeafileEndpoint, SeafileItemKind, SeafileRepo,
 };
+pub use filesystem::SeafileFileSystem;
 pub use path::SeafileLocation;
