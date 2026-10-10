@@ -6,6 +6,7 @@ mod location_key;
 mod ops;
 mod parser;
 mod search_query;
+mod unc;
 mod url_normalizer;
 mod wsl;
 
@@ -22,6 +23,7 @@ pub use url_normalizer::{
     is_pseudo_root_path, normalize_path_buf, trim_url_body_trailing_slashes, url_scheme,
 };
 // FS 境界パスの連結・分解（`domain::fs_boundary_path`）にもクエリの割り方を配る（#1804）。
+pub use unc::{NETWORK_SHELL_PARSING_NAME, unc_server_root, unc_share_parts};
 pub(crate) use url_normalizer::split_https_url_query;
 pub use wsl::{WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY, is_wsl_distro_root, wsl_distro_name};
 

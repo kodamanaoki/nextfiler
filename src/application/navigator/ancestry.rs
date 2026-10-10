@@ -151,18 +151,21 @@ mod tests {
         assert_no_duplicates(&path);
     }
 
-    /// #2107: 一般の UNC 共有ルートに `parent()` が親を返さなくなったことで、チェーンは
-    /// 共有ルート自身から始まる（`drives://` を含まない）。以前は `parent()` が
-    /// `drives://` を返していたため、ツリー同期（`sync_tree_to_current`）が UNC 遷移の
-    /// たびにドライブ一覧を `Reload` していた。
+    /// #1489: 一般の UNC 共有ルートの親はサーバー `\\server`、その親はシェルの「ネットワーク」
+    /// ノードなので、チェーンはネットワークノードから始まる（`drives://` は含まない）。
+    /// #2107 では共有ルート自身から始まっていた。`drives://` を含まない点は変わらない——
+    /// 含めるとツリー同期（`sync_tree_to_current`）が UNC 遷移のたびにドライブ一覧を
+    /// `Reload` する。
     #[test]
-    fn unc_share_chain_starts_at_the_share_root() {
+    fn unc_share_chain_starts_at_the_network_node() {
         let path = VirtualPath::from_string(r"\\server\share\a\b");
         let chain = ancestor_chain(&path);
 
         assert_eq!(
             urls(&path),
             vec![
+                "shell://::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}".to_string(),
+                "file://server".to_string(),
                 "file://server/share/".to_string(),
                 "file://server/share/a".to_string(),
                 "file://server/share/a/b".to_string(),
@@ -170,7 +173,7 @@ mod tests {
             "chain={:?}",
             urls(&path)
         );
-        assert_eq!(chain.len(), 3, "chain={:?}", urls(&path));
+        assert_eq!(chain.len(), 5, "chain={:?}", urls(&path));
         assert_eq!(chain.last(), Some(&path));
         assert!(
             !urls(&path).contains(&"drives://".to_string()),

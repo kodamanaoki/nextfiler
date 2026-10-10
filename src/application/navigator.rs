@@ -497,7 +497,17 @@ impl Navigator {
     /// なければ現在パスの再列挙。
     pub fn prepare_go_up(&mut self) -> Result<NavigationRequest, AppError> {
         if let Some(parent) = self.current_path.parent() {
-            let current_name = self.current_path.file_name();
+            // UNC 共有ルート（`\\server\share`）は `file_name()` が `None` だが（#2107）、親の
+            // `\\server` の一覧では共有名の行になるので、上へ行った先でその行に戻す（#1489）。
+            let current_name = self
+                .current_path
+                .file_name()
+                .or_else(|| match &self.current_path {
+                    VirtualPath::Physical(p) => {
+                        crate::domain::virtual_path::unc_share_parts(p).map(|(_, share)| share)
+                    }
+                    _ => None,
+                });
             let mut req = self.prepare_set_path(parent)?;
             req.target_name = current_name;
             Ok(req)
@@ -1242,27 +1252,25 @@ mod tests {
         );
     }
 
-    /// #2107: 一般の UNC 共有ルート（`\\server\share`）に親は無いので、「上へ」は再列挙
-    /// （`prepare_refresh`）になる。SFTP のサーバールートと同じ扱い。
+    /// #1489: 一般の UNC 共有ルート（`\\server\share`）の「上へ」はそのサーバー `\\server`
+    /// （共有の一覧）へ行く通常の上移動（Push）で、元の共有の行にフォーカスを戻す。
+    /// #2107 では親なしの再列挙だった。
     #[test]
-    fn go_up_at_a_unc_share_root_stays_put() {
+    fn go_up_at_a_unc_share_root_goes_to_its_server() {
         let fs = Arc::new(MockFileSystem::new(vec![r"\\server\share"]));
         let mut nav = make_navigator(fs, r"\\server\share", vec![]);
 
-        let req = nav.prepare_go_up().expect("再列挙は失敗しない");
+        let req = nav.prepare_go_up().expect("上への移動は失敗しない");
         assert_eq!(
             req.path,
-            VirtualPath::Physical(PathBuf::from(r"\\server\share")),
-            "共有ルートに親は無いので現在地のまま"
+            VirtualPath::Physical(PathBuf::from(r"\\server")),
+            "共有ルートの親はサーバー"
         );
+        assert_eq!(req.kind, NavKind::Push, "通常の上移動（Replace ではない）");
         assert_eq!(
-            req.kind,
-            NavKind::Replace,
-            "上へ行けないので再列挙（Replace）になる"
-        );
-        assert_eq!(
-            req.target_name, None,
-            "再列挙にはフォーカスすべき元フォルダー名が無い"
+            req.target_name.as_deref(),
+            Some("share"),
+            "サーバーの一覧で元の共有の行にフォーカスする"
         );
     }
 

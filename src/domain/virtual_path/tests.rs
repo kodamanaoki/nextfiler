@@ -2866,25 +2866,25 @@ fn test_parent_wsl_distribution_share_root() {
     );
 }
 
-/// #2107: 一般の UNC 共有ルート（`\\server\share`）に親は無い。
+/// #1489（#2107 を置き換え）: 一般の UNC 共有ルート（`\\server\share`）の親は、その共有を
+/// 持つサーバー `\\server`。
 ///
-/// 以前は `Path::parent()` が `None` を返す絶対パスをすべて「ドライブ直下」とみなし、
-/// `drives://`（ドライブレターしか含まない「偽の階層」）を親として返していた。
-/// `is_root_location` は既に `p.is_absolute() && p.parent().is_none()` で共有ルートを
-/// root と判定しており、`parent()` 側だけが食い違っていた。
+/// #2107 では `Path::parent()` が `None` を返す絶対パスをドライブ直下とみなして `drives://`
+/// （ドライブレターしか含まない「偽の階層」）を返す退行を避けるため親なしにしていた。
+/// サーバーの共有一覧ができたので、親は `drives://` ではなくサーバーになる。
 #[test]
-fn test_parent_unc_share_root_has_no_parent() {
-    for raw in [
-        r"\\server\share",
-        r"\\server\share\",
-        "//server/share",
-        r"\\サーバー\共有",
-        r"\\?\UNC\server\share",
+fn parent_of_unc_share_root_is_its_server() {
+    for (raw, server) in [
+        (r"\\server\share", r"\\server"),
+        (r"\\server\share\", r"\\server"),
+        ("//server/share", r"\\server"),
+        (r"\\サーバー\共有", r"\\サーバー"),
+        (r"\\?\UNC\server\share", r"\\server"),
     ] {
         assert_eq!(
             VirtualPath::Physical(PathBuf::from(raw)).parent(),
-            None,
-            "{raw} の parent() は None（drives:// は共有を含まない偽の階層）"
+            Some(VirtualPath::Physical(PathBuf::from(server))),
+            "{raw} の parent() はサーバー {server}（drives:// ではない）"
         );
     }
     // 共有ルート配下は通常どおり 1 段上のディレクトリ。
@@ -2899,13 +2899,45 @@ fn test_parent_unc_share_root_has_no_parent() {
         Some(VirtualPath::Physical(PathBuf::from("drives://"))),
         "C:\\ の parent() は従来どおり drives:// セクション"
     );
-    // 退行確認: WSL ディストリビューション共有ルートは UNC 判定より先に wsl:// へ拾われる
-    // （判定順の退行検出）。
+}
+
+/// #1489: サーバーだけの `\\server` の親はツリー末尾のシェル「ネットワーク」ノード。
+#[test]
+fn parent_of_server_root_is_network_node() {
+    for raw in [r"\\server", r"\\server\", "//server", r"\\サーバー"] {
+        assert_eq!(
+            VirtualPath::Physical(PathBuf::from(raw)).parent(),
+            Some(VirtualPath::Shell(
+                super::NETWORK_SHELL_PARSING_NAME.to_string()
+            )),
+            "{raw} の parent() はネットワークノード"
+        );
+    }
+}
+
+/// #1489: WSL ディストリビューション共有ルートの親は、一般の UNC 共有ルートの新しい親
+/// （サーバー）に奪われず `wsl://` セクションのまま（判定順の退行検出）。
+#[test]
+fn wsl_distro_root_parent_still_wsl_section() {
     assert_eq!(
         VirtualPath::Physical(PathBuf::from(r"\\wsl.localhost\Ubuntu")).parent(),
         Some(VirtualPath::Physical(PathBuf::from("wsl://"))),
         "WSL ディストリビューション共有ルートの parent() は wsl:// セクション"
     );
+}
+
+/// #1489: `\\server` の `file_name()` はホスト名（`Path::file_name()` が既に返す）。
+#[test]
+fn file_name_of_server_root_is_host() {
+    for (raw, host) in [(r"\\server", "server"), (r"\\サーバー", "サーバー")] {
+        assert_eq!(
+            VirtualPath::Physical(PathBuf::from(raw))
+                .file_name()
+                .as_deref(),
+            Some(host),
+            "{raw}"
+        );
+    }
 }
 
 /// #2107: 一般の UNC 共有ルートの `file_name()` は `C:\` と同じく `None`。

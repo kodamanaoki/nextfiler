@@ -1081,8 +1081,14 @@ impl TreeController {
             return;
         }
         // ローカル / Shell パスのフォールバック
-        let fs = if VirtualPath::is_shell_parsing_name(&path.to_string_lossy()) {
+        let fs: Arc<dyn FileSystem> = if VirtualPath::is_shell_parsing_name(&path.to_string_lossy())
+        {
             state.services.shell_fs.clone()
+        } else if crate::domain::virtual_path::unc_server_root(path).is_some() {
+            // サーバーだけの `\\HOST`（「ネットワーク」ノードの子）は共有を WNet で列挙する。
+            // ローカル FS の `FindFirstFileW("\\HOST\*")` では共有が出ない（#1489）。
+            // ツリーはルーターを持たないので、ルーターの provider と同じ FS をここで選ぶ。
+            Arc::new(crate::infrastructure::server_share_filesystem::ServerShareFileSystem::new())
         } else {
             state.services.file_system.clone()
         };
