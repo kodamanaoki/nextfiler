@@ -22,9 +22,10 @@
 //!    （WAL モードで DriveFS が開いたままでも直接読めることを実測済み）。ストリーミングの仮想
 //!    ドライブ（`G:`）は「ドライブ」側に出る。DriveFS はストリーミングの My Drive を `roots` に
 //!    登録せず（ミラーからストリーミングへ切り替えると root が消える）、仮想ドライブ配下のフォルダーは
-//!    「マイパソコン」へ追加できない（「ファイル システムがサポートされていない」）ので、除外条件は
-//!    要らない（2026-10-10 実測、#2546）。DriveFS がリムーバブル装置として拾い利用者が
-//!    「無視」したメディア（`media.ignored = 1`。実測で pCloud の `P:\`）の root は対象外。
+//!    「マイパソコン」へ追加できない（「ファイル システムがサポートされていない」）ので、ストリーミングを
+//!    除く条件は要らない（2026-10-10 に DriveFS 132 で実測、#2546。旧版が `G:` に root を置くかは未実測）。
+//!    DriveFS がリムーバブル装置として拾い利用者が「無視」したメディア（`media.ignored = 1`。実測で
+//!    pCloud の `P:\`）の root は対象外。
 //!    アンインストール後に DB と実フォルダーが
 //!    残っても出さないよう、本体 `GoogleDriveFS.exe` の存在を先に確かめる。
 //! 4. **Box Drive**（補助、#2468）: 旧来の作りの Box Drive は Cloud Files に乗らず、同期ルート
@@ -432,8 +433,9 @@ mod winsqlite {
 ///
 /// `media.fs_type` では絞らない（#2546）。値は OS が返すファイルシステム名の写し（NTFS = 4、
 /// FAT / FAT32 / exFAT = 2、DriveFS = 10）で、ストリーミングの仮想ドライブ `G:` は起動直後だけ 10 に
-/// なり、同じ起動中に OS 側の FAT32 が読まれて 2 へ上書きされる（実測、2026-10-10）。しかも
-/// DriveFS はその仮想ドライブに root を置かない（モジュール doc）ので、除く対象が無い。
+/// なり、同じ起動中に OS 側の FAT32 が読まれて 2 へ上書きされる（実測、2026-10-10）。`<> 10` で
+/// 絞ると結果が起動直後かどうかで揺れるうえ、DriveFS はその仮想ドライブに root を置かない
+/// （モジュール doc）ので除く対象も無い。
 const GOOGLE_DRIVE_ROOTS_SQL: &str = "SELECT r.title, r.last_seen_absolute_path FROM roots r \
      LEFT JOIN media m ON m.media_id = r.media_id \
      WHERE COALESCE(m.ignored, 0) = 0";
@@ -934,13 +936,17 @@ mod tests {
             "CREATE TABLE roots (root_id INTEGER PRIMARY KEY, media_id TEXT NOT NULL, \
              title TEXT NOT NULL, last_seen_absolute_path TEXT NOT NULL)",
             // 実測（2026-10-10）の形。ストリーミングの仮想ドライブ `G:` は起動ごとに media 行が増え、
-            // fs_type は起動直後の 10 と、その後 OS の FAT32 で上書きされた 2 が混在する。どちらにも
-            // root は載らない（#2546）。`ignored`: 実測（2026-10-09）で pCloud の `P:\` が
-            // fs_type 2・ignored 1 で登録されていた。
+            // fs_type は起動直後の 10 と、その後 OS の FAT32 で上書きされた 2 が混在する。実測では
+            // どちらにも root は載らないが、`stream-new` の root は「SQL が fs_type を見ない」ことの
+            // 表明として置く（`<> 10` を戻すと落ちる。#2546）。`usb` は「マイパソコン」でバックアップ
+            // する exFAT の USB（fs_type 2・ignored 0）で、4 に限定すると落ちる。
+            // `ignored`: 実測（2026-10-09）で pCloud の `P:\` が fs_type 2・ignored 1 で登録されていた。
             "INSERT INTO media VALUES ('local', 'C:\\', 4, 0), ('stream-old', 'G:\\', 2, 0), \
-             ('stream-new', 'G:\\', 10, 0), ('ignored', 'P:\\', 2, 1)",
+             ('stream-new', 'G:\\', 10, 0), ('usb', 'E:\\', 2, 0), ('ignored', 'P:\\', 2, 1)",
             "INSERT INTO roots (media_id, title, last_seen_absolute_path) VALUES \
              ('local', 'マイドライブ', 'C:\\Users\\a\\マイドライブ'), \
+             ('stream-new', 'マイドライブ', 'G:\\マイドライブ'), \
+             ('usb', 'Photos', 'E:\\Photos'), \
              ('ignored', 'pCloud Drive', 'P:\\'), \
              ('unknown', 't', '\\\\?\\D:\\t')",
         ] {
@@ -952,6 +958,8 @@ mod tests {
         );
         let expected = vec![
             row("マイドライブ", r"C:\Users\a\マイドライブ"),
+            row("マイドライブ", r"G:\マイドライブ"),
+            row("Photos", r"E:\Photos"),
             row("t", r"\\?\D:\t"),
         ];
         assert_eq!(
