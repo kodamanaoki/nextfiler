@@ -2127,6 +2127,7 @@ mod tests {
                     acl_snapshots: Vec::new(),
                     descended_placements: std::collections::HashMap::new(),
                     descendant_items: Default::default(),
+                    retained_sources: Default::default(),
                     item_src_fs: Vec::new(),
                 }),
                 transfer_report: None,
@@ -2348,6 +2349,7 @@ mod tests {
                             acl_snapshots: Vec::new(),
                             descended_placements: std::collections::HashMap::new(),
                             descendant_items: Default::default(),
+                            retained_sources: Default::default(),
                             item_src_fs: Vec::new(),
                         }
                     }),
@@ -6219,6 +6221,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
             descendant_items: Default::default(),
+            retained_sources: Default::default(),
             item_src_fs: Vec::new(),
         };
         let id = JobId::from_raw(1);

@@ -28,7 +28,7 @@ Presentation  UndoController (undo_controller.rs)
                       └── pending: HashMap<JobId, JobHistoryContext>
                               │ 完了通知（CompletePayload.transfer_undo）で解決
 Application   JobManager (job_manager.rs)
-                ├── TransferUndoInfo { items, clean, overwrote, move_source_retained }
+                ├── TransferUndoInfo { items, clean, overwrote, move_source_retained, retained_sources }
                 ├── JobContext.transfer_undo: RefCell<Option<TransferUndoInfo>>
                 └── CopyJob / MoveJob / DeleteJob（jobs.rs）
                       └── TransferUndoAccumulator … 実宛先・上書き有無を集約して transfer_undo へ書き出す
@@ -172,6 +172,14 @@ Application   JobManager (job_manager.rs)
 が `!same_fs`（または dest にごみ箱能力なし）の copy を `Opaque` に倒す（戻し操作がクラウドからの
 永続削除になりスコープ外のため）。つまり「FS 跨ぎ copy が非可逆」なのは `clean` の責務ではなく
 `build_transfer_record` の可逆性判定による（ワーカー側で `clean` を落とすわけではない）。
+
+同じく `clean == true` のまま返る move に、**出所が残った move**（`move_source_retained`。変換して
+書き出した項目を含む #1874、または出所の削除で消えなかった）がある。変換は運び残しではないので
+`clean` は落ちない（Copy の取り消し＝作った `.docx` を消すことは安全で、`clean` を落とすとそれまで
+Undo 対象外になる）。`build_transfer_record` は成功経路でもこれを見て `Opaque` に倒す（#2543）——
+見ないと可逆 `Move` が積まれ、Undo が `dest` をまだ在る出所の隣へ戻そうとする。失敗経路の
+`build_partial_transfer_record` も同じ規則。残った項目の内訳は `TransferUndoInfo::retained_sources`
+が項目ごとに持ち、読み手はタグ追従。
 
 Delete の `clean` は意味が違い、**出所 FS が 1 つか**だけを表す（#1757 / #1764）。取りこぼしを
 ここで畳まないのは、削除が**実際に消えた分だけ**を記録する形だから——全件捕捉を条件にすると、

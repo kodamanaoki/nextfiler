@@ -325,9 +325,13 @@ pub struct TransferUndoInfo {
     /// 読み手はコピーのやり直しの分割（`split_copy`）——ここに載った項目の宛先は利用者の既存物
     /// なので、取り消しの対象（Undo 側）へ移さない。
     pub overwritten: Vec<PathBuf>,
-    /// move の出所削除が失敗し「コピー済みだが出所も残る」中間状態が生じたか（#544 Phase 2）。
-    /// true のとき完了済み項目は完全な move ではない（出所が残存）ため、失敗時の部分 Undo
-    /// （dest を出所へ戻す）は現存する出所と衝突する。可逆 Move 記録を抑止するのに使う。
+    /// move で「コピー済みだが出所も残る」中間状態が生じたか（#544 Phase 2）。出所が残るのは
+    /// 出所削除で消えなかった項目と、変換して書き出した項目（`Converted`、#1874）。true のとき
+    /// 完了済み項目は完全な move ではない（出所が残存）ため、dest を出所へ戻す Undo は現存する
+    /// 出所と衝突する。可逆 Move 記録を抑止するのに使う——成功・失敗の両経路で読む（#2543）。
+    ///
+    /// 内訳は [`retained_sources`](Self::retained_sources) が項目ごとに持ち、この印はそれが空で
+    /// ないことと同値（ジョブは `mark_sources_retained` だけで両方を立てる）。
     pub move_source_retained: bool,
     /// **この操作で実体が 1 件以上動いたか**（#1757 / #1784）。削除ジョブと復元ジョブが立てる。
     ///
@@ -381,10 +385,8 @@ pub struct TransferUndoInfo {
     ///
     /// 転送の跨 FS 経路（`add_streaming`）だけが、`Copied` / `Converted` の項目について埋める
     /// （`CopiedPartial` / `Skipped` / `Failed` は入れない——宛先の木が出所と対応していない）。
-    /// `Converted` を入れるのはコピーで配下のタグを写すため。移動で出所が残った項目は
-    /// [`DescendantItems::source_retained`] が立ち、タグ追従は**その項目の配下だけ**を移さず
-    /// 写す（ジョブ全体の [`move_source_retained`](Self::move_source_retained) では読まない——
-    /// 同じ移動で実際に消えた項目の配下まで写しになる）。
+    /// `Converted` を入れるのはコピーで配下のタグを写すため。移動で出所が残ったかは
+    /// [`retained_sources`](Self::retained_sources) が項目ごとに表す。
     /// 出所または宛先が ID ベース FS のときだけ中身がある。
     ///
     /// キーを境界パスだけにするのは [`descended_placements`](Self::descended_placements) と同じ
@@ -392,7 +394,19 @@ pub struct TransferUndoInfo {
     /// 起きる。
     ///
     /// 読み手はタグ追従（`TagFollowPlan::resolve`）と Undo/Redo の着地の付け替え。
-    pub descendant_items: std::collections::HashMap<PathBuf, DescendantItems>,
+    pub descendant_items: std::collections::HashMap<PathBuf, Vec<DescendantLanding>>,
+    /// 移動で出所が残ったトップレベル項目の出所（[`items`](Self::items) の `src` と同じ値）。
+    /// `Converted`（出所を消さない）と、出所の削除で消えなかった項目（#2543）。コピーでは空。
+    ///
+    /// [`move_source_retained`](Self::move_source_retained) はこれが空でないことと同値で、ジョブは
+    /// `mark_sources_retained` だけで両方を立てる（片方だけ立つ経路を作らない）。
+    ///
+    /// **鍵は `(出所 FS, 境界パス)` の対**（#2073 の [`item_src_fs`](Self::item_src_fs) と同じ理由——
+    /// 横断集約一覧で別の接続先の同じパスを同時に扱うと、パスだけでは消えた側まで残存になる）。
+    /// 引くには [`is_source_retained`](Self::is_source_retained) を使う。
+    ///
+    /// 読み手はタグ追従（`TagFollowPlan::resolve`）で、該当項目の頂点と配下を移さず写す。
+    pub retained_sources: Vec<(SourceFs, PathBuf)>,
     /// [`items`](Self::items) の各項目の**出所 FS**（#2073）。`items` と**同順・同数**。
     ///
     /// 出所の境界パスは FS を持たないので、横断集約一覧（`tag://{id}` / `pinned://`）で
@@ -423,6 +437,19 @@ pub struct TransferUndoInfo {
     /// **控えめであること**が枠の役目。名指しできないだけで消えたものは
     /// [`changed_any`](Self::changed_any) が拾うので、迷ったらここへは載せない。
     pub deleted_paths: Vec<PathBuf>,
+}
+
+impl TransferUndoInfo {
+    /// 出所 FS `fs` の境界パス `src` が、移動で出所が残ったトップレベル項目か
+    /// （[`retained_sources`](Self::retained_sources)）。
+    ///
+    /// 読み手はタグ追従。FS の同一性は [`is_same_filesystem`](crate::domain::file_system::is_same_filesystem)
+    /// （`Arc` の番地。委譲ラッパーは剥がす）で判定する。
+    pub fn is_source_retained(&self, fs: &dyn FileSystem, src: &std::path::Path) -> bool {
+        self.retained_sources.iter().any(|(retained_fs, p)| {
+            p == src && crate::domain::file_system::is_same_filesystem(retained_fs.0.as_ref(), fs)
+        })
+    }
 }
 
 pub trait FileOperationNotifier: Send + Sync {
@@ -2299,17 +2326,6 @@ pub struct DescendantLanding {
     pub src: PathBuf,
     pub dest: PathBuf,
     pub rel_dir: Vec<String>,
-}
-
-/// 跨 FS 転送が控えた、トップレベル項目 1 件ぶんの配下の着地（#2531）。
-/// [`TransferUndoInfo::descendant_items`] の値。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct DescendantItems {
-    pub landings: Vec<DescendantLanding>,
-    /// 移動で、このトップレベル項目の出所が残ったか（`Converted` は出所を消さない・出所の
-    /// 一括削除に失敗した）。コピーでは意味を持たない。タグ追従は、これが立った項目の配下を
-    /// 移さず写す（子はまだ出所に在る）。
-    pub source_retained: bool,
 }
 
 /// 1 項目の処理結果の種別。

@@ -392,8 +392,16 @@ pub struct JobContext<'a> {
   - **`Converted` を `CopiedPartial` に畳まない**（PR#1884 レビュー P2）。畳むと 2 つの帰結が同時に
     効き、Move の出所削除を抑えるのと**引き換えに宛先が Undo の記録から落ちる**。変換したコピーは
     運び残しが無く、取り消し（作った `.docx` を消す）は何も失わないので、`items` には記録して
-    `clean` も落とさない。Move での「宛先はできたが出所も残る」中間状態は `move_source_retained`
-    が表す——出所削除に失敗したときと同じ状態なので、同じ印を立てて可逆 Move の記録だけを抑える。
+    `clean` も落とさない。Move での「宛先はできたが出所も残る」中間状態は**項目ごとに
+    `TransferUndoInfo::retained_sources`** が表す（`Converted` の出所と、出所の削除で消えなかった
+    出所。#2543。鍵は出所 FS と境界パスの対——`item_src_fs` と同じ理由で、横断集約一覧の別の接続先の
+    同じパスを区別する）。ジョブ全体の `move_source_retained` はそこから導く。出所削除に失敗したときと
+    同じ状態なので同じ印を立て、可逆 Move の記録は成功・失敗の両経路（`build_transfer_record` /
+    `build_partial_transfer_record`）で抑える。
+  - **Move の出所削除は `delete_items_partial` で行う。** 途中で落ちても消えた項目
+    （`DeleteOutcome::deleted`）は残存に数えない（#1764 の実績同梱の規則を Move の出所削除にも
+    適用）。全件を残存にすると、消えた項目の配下のタグが残骸になる。タグ追従はこの集合を見て、
+    残った項目の頂点と配下を移さず写す。
   - **同じ不変条件を守る場所がもう 1 つある。** 外部 D&D の MOVE 完了は `ItemOutcome` を通らず、
     `presentation` の `deletable_move_sources` が `Collected::retained_tops` で判断する（#1535 の
     リンク省略と #1874 の変換を**同じ 1 本のリスト**へ入れる）。片方だけ直すと、外へドラッグ
