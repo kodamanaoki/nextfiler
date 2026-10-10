@@ -913,7 +913,7 @@ fn resolve_transfer_like<'a>(
         // ジョブが降りながら控えた配下の着地から、子ごとにキーを組む。パス型の出所の子は既に
         // 上で拾われているので、ここで足すと二重になる。
         //
-        // 出所が残る移動（このトップレベル項目の `source_retained`：変換した項目・出所の削除に
+        // 出所が残る移動（このトップレベル項目の `retained_sources`：変換した項目・出所の削除に
         // 失敗した）では子を写す。子はまだ出所に在るので、移すと残っている実体からタグが剥がれる。
         // ジョブ全体のフラグでは決めない——同じ移動で実際に消えた項目の配下まで写しになる。
         //
@@ -921,8 +921,8 @@ fn resolve_transfer_like<'a>(
         // 子ごとに走査すると、配下の件数 × 付与数になる。
         if is_flat_id_key(&from) {
             let items = info.descendant_items.get(src);
-            let child_is_move = is_move && !items.is_some_and(|d| d.source_retained);
-            for child in items.into_iter().flat_map(|d| &d.landings) {
+            let child_is_move = is_move && !info.retained_sources.contains(src);
+            for child in items.into_iter().flatten() {
                 let child_from =
                     VirtualPath::from_string(&child.src.to_string_lossy()).to_canonical_url();
                 let tags = store.assigned_ids(&child_from);
@@ -1112,7 +1112,7 @@ fn source_key(current: Option<&VirtualPath>, name: &str, path: &Path) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::job_manager::{DescendantItems, SourceFs, TransferUndoInfo};
+    use crate::application::job_manager::{SourceFs, TransferUndoInfo};
     use crate::domain::tag::TagColor;
 
     fn physical(p: &str) -> VirtualPath {
@@ -1194,6 +1194,7 @@ mod tests {
             acl_snapshots: Vec::new(),
             descended_placements: descended,
             descendant_items: Default::default(),
+            retained_sources: Default::default(),
             item_src_fs,
             deleted_src_fs,
             deleted_paths: deleted,
@@ -2711,14 +2712,11 @@ mod tests {
         let mut info = transfer_info(fs, "gdrive://top", r"D:\out\Top");
         info.descendant_items = HashMap::from([(
             PathBuf::from("gdrive://top"),
-            DescendantItems {
-                landings: vec![
-                    descendant("gdrive://a", r"D:\out\Top\a.txt", &["Top"]),
-                    descendant("gdrive://s", r"D:\out\Top\S", &["Top"]),
-                    descendant("gdrive://b", r"D:\out\Top\S\b.txt", &["Top", "S"]),
-                ],
-                source_retained: false,
-            },
+            vec![
+                descendant("gdrive://a", r"D:\out\Top\a.txt", &["Top"]),
+                descendant("gdrive://s", r"D:\out\Top\S", &["Top"]),
+                descendant("gdrive://b", r"D:\out\Top\S\b.txt", &["Top", "S"]),
+            ],
         )]);
         info
     }
@@ -2773,7 +2771,7 @@ mod tests {
 
     /// 出所が残る移動（変換した項目を含む・出所の削除に失敗した）では、配下のタグを移さず写す。
     /// 子はまだ Drive に在るので、移すと残っている実体からタグが剥がれる（セルフレビュー high）。
-    /// 落ちる条件: 項目の `source_retained` を見ずに `Moved` を作る。
+    /// 落ちる条件: 項目の `retained_sources` を見ずに `Moved` を作る。
     #[test]
     fn a_move_that_keeps_its_sources_copies_descendant_tags() {
         let (store, red, _) = store_with(&[&flat_key("gdrive://a")]);
@@ -2785,10 +2783,7 @@ mod tests {
             &[("gdrive://top", &flat_key("gdrive://top"))],
         );
         let mut info = flat_folder_info(&fs);
-        info.descendant_items
-            .get_mut(Path::new("gdrive://top"))
-            .unwrap()
-            .source_retained = true;
+        info.retained_sources.insert(PathBuf::from("gdrive://top"));
 
         let changes = plan.resolve(&store, true, Some(&info));
         assert!(apply_all(&store, &changes));
@@ -2822,20 +2817,15 @@ mod tests {
             .push((PathBuf::from("gdrive://tb"), PathBuf::from(r"D:\out\TB")));
         info.item_src_fs.push(info.item_src_fs[0].clone());
         info.move_source_retained = true;
+        info.retained_sources.insert(PathBuf::from("gdrive://tb"));
         info.descendant_items = HashMap::from([
             (
                 PathBuf::from("gdrive://ta"),
-                DescendantItems {
-                    landings: vec![descendant("gdrive://a1", r"D:\out\TA\a1.txt", &["TA"])],
-                    source_retained: false,
-                },
+                vec![descendant("gdrive://a1", r"D:\out\TA\a1.txt", &["TA"])],
             ),
             (
                 PathBuf::from("gdrive://tb"),
-                DescendantItems {
-                    landings: vec![descendant("gdrive://b1", r"D:\out\TB\b1.txt", &["TB"])],
-                    source_retained: true,
-                },
+                vec![descendant("gdrive://b1", r"D:\out\TB\b1.txt", &["TB"])],
             ),
         ]);
 
@@ -2892,14 +2882,11 @@ mod tests {
         let mut info = transfer_info(&fs, r"C:\work\Top", r"D:\out\Top");
         info.descendant_items = HashMap::from([(
             PathBuf::from(r"C:\work\Top"),
-            DescendantItems {
-                landings: vec![descendant(
-                    r"C:\work\Top\a.txt",
-                    r"D:\out\Top\a.txt",
-                    &["Top"],
-                )],
-                source_retained: false,
-            },
+            vec![descendant(
+                r"C:\work\Top\a.txt",
+                r"D:\out\Top\a.txt",
+                &["Top"],
+            )],
         )]);
 
         let changes = plan.resolve(&store, true, Some(&info));

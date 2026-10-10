@@ -1002,6 +1002,53 @@ fn move_partial_failure_source_delete_fails_marks_retained() {
     );
 }
 
+/// 出所の一括削除が途中で落ちたとき、**消えなかった項目だけ**を出所が残ったものとして記録する
+/// （#2543）。`a` は消え、`b` で止まる——`retained_sources` は `{b}` で、ジョブ全体の印も立つ。
+///
+/// 落ちる条件: 削除を試みた全件を残存にする（`a` まで入る。消えた項目の配下のタグが残骸になる）／
+/// 旧 `delete_items` のまま実績を捨てる（`a` と `b` が区別できず、全件か 0 件になる）。
+#[test]
+fn move_marks_only_the_sources_the_partial_delete_left_behind() {
+    let src_inner = MockFileSystem::new(vec![]);
+    let a = PathBuf::from("C:\\src\\a.txt");
+    let b = PathBuf::from("C:\\src\\b.txt");
+    src_inner.set_read_data(a.clone(), b"a".to_vec());
+    src_inner.set_read_data(b.clone(), b"b".to_vec());
+    // モックの `delete_items_partial` は `a` を消して `b` で止まる。
+    src_inner.set_error(b.clone(), "delete denied".to_string());
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+
+    let job = MoveJob {
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items: srcs(vec![
+            (a.clone(), String::new(), src_fs.clone()),
+            (b.clone(), String::new(), src_fs.clone()),
+        ]),
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs,
+        hwnd: None,
+    };
+
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let (res, undo) = run_job_capture(job, &ui);
+
+    assert!(res.is_err(), "出所削除失敗でジョブは Err");
+    let undo = undo.expect("失敗でも transfer_undo は載る");
+    assert_eq!(
+        undo.retained_sources,
+        std::collections::HashSet::from([b]),
+        "消えなかった b だけが出所の残った項目（消えた a は入らない）"
+    );
+    assert!(
+        undo.move_source_retained,
+        "項目が 1 件でも残ればジョブ全体の印も立つ"
+    );
+}
+
 // -------------------------------------------------------------------------
 // 削除の per-item FS 化（#1757）
 // -------------------------------------------------------------------------

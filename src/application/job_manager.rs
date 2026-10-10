@@ -381,10 +381,8 @@ pub struct TransferUndoInfo {
     ///
     /// 転送の跨 FS 経路（`add_streaming`）だけが、`Copied` / `Converted` の項目について埋める
     /// （`CopiedPartial` / `Skipped` / `Failed` は入れない——宛先の木が出所と対応していない）。
-    /// `Converted` を入れるのはコピーで配下のタグを写すため。移動で出所が残った項目は
-    /// [`DescendantItems::source_retained`] が立ち、タグ追従は**その項目の配下だけ**を移さず
-    /// 写す（ジョブ全体の [`move_source_retained`](Self::move_source_retained) では読まない——
-    /// 同じ移動で実際に消えた項目の配下まで写しになる）。
+    /// `Converted` を入れるのはコピーで配下のタグを写すため。移動で出所が残ったかは
+    /// [`retained_sources`](Self::retained_sources) が項目ごとに表す。
     /// 出所または宛先が ID ベース FS のときだけ中身がある。
     ///
     /// キーを境界パスだけにするのは [`descended_placements`](Self::descended_placements) と同じ
@@ -392,7 +390,15 @@ pub struct TransferUndoInfo {
     /// 起きる。
     ///
     /// 読み手はタグ追従（`TagFollowPlan::resolve`）と Undo/Redo の着地の付け替え。
-    pub descendant_items: std::collections::HashMap<PathBuf, DescendantItems>,
+    pub descendant_items: std::collections::HashMap<PathBuf, Vec<DescendantLanding>>,
+    /// 移動で出所が残ったトップレベル項目の出所（[`items`](Self::items) の `src` と同じ値）。
+    /// `Converted`（出所を消さない）と、出所の削除で消えなかった項目（#2543）。コピーでは空。
+    ///
+    /// [`move_source_retained`](Self::move_source_retained) はこれが空でないことと同値で、ジョブは
+    /// `mark_sources_retained` だけで両方を立てる（片方だけ立つ経路を作らない）。
+    ///
+    /// 読み手はタグ追従（`TagFollowPlan::resolve`）で、該当項目の頂点と配下を移さず写す。
+    pub retained_sources: std::collections::HashSet<PathBuf>,
     /// [`items`](Self::items) の各項目の**出所 FS**（#2073）。`items` と**同順・同数**。
     ///
     /// 出所の境界パスは FS を持たないので、横断集約一覧（`tag://{id}` / `pinned://`）で
@@ -2299,17 +2305,6 @@ pub struct DescendantLanding {
     pub src: PathBuf,
     pub dest: PathBuf,
     pub rel_dir: Vec<String>,
-}
-
-/// 跨 FS 転送が控えた、トップレベル項目 1 件ぶんの配下の着地（#2531）。
-/// [`TransferUndoInfo::descendant_items`] の値。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct DescendantItems {
-    pub landings: Vec<DescendantLanding>,
-    /// 移動で、このトップレベル項目の出所が残ったか（`Converted` は出所を消さない・出所の
-    /// 一括削除に失敗した）。コピーでは意味を持たない。タグ追従は、これが立った項目の配下を
-    /// 移さず写す（子はまだ出所に在る）。
-    pub source_retained: bool,
 }
 
 /// 1 項目の処理結果の種別。

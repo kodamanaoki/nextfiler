@@ -948,24 +948,17 @@ fn add_streaming_carries_descendants_only_for_complete_transfers() {
     );
     assert_eq!(
         map[&PathBuf::from("gdrive://COPIED")],
-        super::super::DescendantItems {
-            landings: one("gdrive://COPIED"),
-            source_retained: false,
-        }
+        one("gdrive://COPIED")
     );
-    // 変換した項目は出所を消さない。
     assert_eq!(
         map[&PathBuf::from("gdrive://CONVERTED")],
-        super::super::DescendantItems {
-            landings: one("gdrive://CONVERTED"),
-            source_retained: true,
-        }
+        one("gdrive://CONVERTED")
     );
 }
 
-/// `mark_sources_retained` は、渡した出所の項目だけ `source_retained` を立てる（#2531）。
-/// 落ちる条件: 渡していない項目まで立てる／渡した項目を立てない／`descendant_items` に無い
-/// 出所で項目を作ってしまう。
+/// `mark_sources_retained` は、渡した出所だけを集合に入れ、ジョブ全体の印を立てる（#2543）。
+/// 落ちる条件: 渡していない項目まで入れる／`descendant_items` に無い出所を落とす（頂点に配下が
+/// 無い項目の出所も残りうる）／印を立てない／空を渡したのに印を立てる。
 #[test]
 fn mark_sources_retained_flags_only_the_given_tops() {
     use super::super::{ItemOutcome, ItemOutcomeKind};
@@ -978,12 +971,22 @@ fn mark_sources_retained_flags_only_the_given_tops() {
         descendants: vec![landing(&format!("{src}/c"), "ID::c", &["Top"])],
     };
     let outcomes = vec![outcome("gdrive://A"), outcome("gdrive://B")];
-    let map = super::super::jobs::descendant_items_after_marking_for_test(
+    let (set, flag) = super::super::jobs::retained_after_marking_for_test(
         &src_fs,
         &outcomes,
         &[PathBuf::from("gdrive://B"), PathBuf::from("gdrive://NONE")],
     );
-    assert!(!map[&PathBuf::from("gdrive://A")].source_retained);
-    assert!(map[&PathBuf::from("gdrive://B")].source_retained);
-    assert_eq!(map.len(), 2);
+    assert_eq!(
+        set,
+        std::collections::HashSet::from([
+            PathBuf::from("gdrive://B"),
+            PathBuf::from("gdrive://NONE")
+        ])
+    );
+    assert!(flag);
+
+    // 何も渡さなければ、集合は空でジョブ全体の印も立たない。
+    let (set, flag) = super::super::jobs::retained_after_marking_for_test(&src_fs, &outcomes, &[]);
+    assert!(set.is_empty());
+    assert!(!flag);
 }

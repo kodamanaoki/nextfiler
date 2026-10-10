@@ -9,8 +9,8 @@ use crate::domain::FileSystem;
 use crate::domain::archive_format::CompressOptions;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, EmptyDirRemoval, FileTimestamps, ProgressInfo, ResourceKey, TransferSource,
-    is_same_filesystem, resource_key_of,
+    ByteProgressScope, DeleteOutcome, EmptyDirRemoval, FileTimestamps, ProgressInfo, ResourceKey,
+    TransferSource, is_same_filesystem, resource_key_of,
 };
 use crate::domain::job_ui::{
     ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide, JobUiDelegate,
@@ -51,7 +51,9 @@ struct TransferUndoAccumulator {
         std::collections::HashMap<PathBuf, crate::domain::file_system::DescendedPlacement>,
     /// 跨 FS 転送が控えた配下の着地（#2531）。キーはトップレベル項目の出所。`Copied` /
     /// `Converted` だけが入る（`CopiedPartial` 等は宛先の木が出所と対応していない）。
-    descendant_items: std::collections::HashMap<PathBuf, super::DescendantItems>,
+    descendant_items: std::collections::HashMap<PathBuf, Vec<super::DescendantLanding>>,
+    /// 移動で出所が残ったトップレベル項目の出所（#2543）。`mark_sources_retained` だけが積む。
+    retained_sources: std::collections::HashSet<PathBuf>,
 }
 
 impl TransferUndoAccumulator {
@@ -66,6 +68,7 @@ impl TransferUndoAccumulator {
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
             descendant_items: Default::default(),
+            retained_sources: Default::default(),
         }
     }
 
@@ -89,18 +92,16 @@ impl TransferUndoAccumulator {
         self.acl_snapshots.extend(snapshots);
     }
 
-    /// move の出所削除失敗を記録する（#544 Phase 2）。完了済み項目の出所が残るため、失敗時の
-    /// 部分 Undo を可逆 Move として記録しない（中間状態を放置せず安全停止）。
-    fn mark_move_source_retained(&mut self) {
-        self.move_source_retained = true;
-    }
-
-    /// 出所が残った項目の配下に印を付ける（#2531）。`descendant_items` に在る `srcs` の項目だけ。
+    /// 出所が残ったトップレベル項目を記録する（#2531 / #2543）。変換して書き出した項目と、
+    /// 出所の削除で消えなかった項目。
+    ///
+    /// 完了済み項目の出所が残るため、失敗時の部分 Undo を可逆 Move として記録しない（中間状態を
+    /// 放置せず安全停止、#544 Phase 2）。**ジョブ全体の印（`move_source_retained`）はここから
+    /// 導く**——別々に立てると片方だけ立つ経路ができる。
     fn mark_sources_retained(&mut self, srcs: &[PathBuf]) {
-        for src in srcs {
-            if let Some(items) = self.descendant_items.get_mut(src) {
-                items.source_retained = true;
-            }
+        self.retained_sources.extend(srcs.iter().cloned());
+        if !srcs.is_empty() {
+            self.move_source_retained = true;
         }
     }
 
@@ -163,25 +164,15 @@ impl TransferUndoAccumulator {
             match &o.kind {
                 // 変換して書き出した項目（#1874）も**完全な転送として記録する**。宛先には
                 // 運ぶべきものが残らず作られており、Copy の取り消し（＝作った `.docx` を消す）は
-                // 何も失わない。Move で出所を消さないことは別の軸（`move_source_retained`）が
+                // 何も失わない。Move で出所を消さないことは別の軸（`retained_sources`）が
                 // 担う——ここで `clean` を落とすと、安全に取り消せるコピーまで Undo 対象外に
                 // なる（PR#1884 レビュー P2）。
                 ItemOutcomeKind::Copied { dest } | ItemOutcomeKind::Converted { dest } => {
                     self.items.push((o.src.clone(), dest.clone()));
                     self.item_src_fs.push(super::SourceFs(src_fs.clone()));
                     if !o.descendants.is_empty() {
-                        // `Converted` は出所を消さない。`Copied` は後段の一括削除が失敗したときだけ
-                        // `mark_sources_retained` で立て直す。
-                        self.descendant_items.insert(
-                            o.src.clone(),
-                            super::DescendantItems {
-                                landings: o.descendants.clone(),
-                                source_retained: matches!(
-                                    o.kind,
-                                    ItemOutcomeKind::Converted { .. }
-                                ),
-                            },
-                        );
+                        self.descendant_items
+                            .insert(o.src.clone(), o.descendants.clone());
                     }
                 }
                 ItemOutcomeKind::CopiedPartial { .. }
@@ -213,6 +204,7 @@ impl TransferUndoAccumulator {
             acl_snapshots: self.acl_snapshots,
             descended_placements: self.descended_placements,
             descendant_items: self.descendant_items,
+            retained_sources: self.retained_sources,
             item_src_fs: self.item_src_fs,
             deleted_src_fs: Vec::new(),
         });
@@ -245,6 +237,24 @@ fn sources_safe_to_delete(outcomes: Vec<ItemOutcome>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Move で出所が残る項目のうち、**削除を試みる前から残ると分かっている**もの（#2543）。
+///
+/// [`sources_safe_to_delete`] と対。変換して書き出した項目（`Converted`）だけが該当する。
+/// 出所の削除を試みて消えなかった項目は、削除の結果を見るまで分からないので、ここには入らない。
+fn sources_kept_by_conversion(outcomes: &[ItemOutcome]) -> Vec<PathBuf> {
+    outcomes
+        .iter()
+        .filter(|o| matches!(o.kind, ItemOutcomeKind::Converted { .. }))
+        .map(|o| o.src.clone())
+        .collect()
+}
+
+/// [`sources_kept_by_conversion`] をテストから呼ぶ口（モジュール外からは見えないため）。
+#[cfg(test)]
+pub(super) fn sources_kept_by_conversion_for_test(outcomes: &[ItemOutcome]) -> Vec<PathBuf> {
+    sources_kept_by_conversion(outcomes)
+}
+
 /// [`sources_safe_to_delete`] をテストから呼ぶ口（モジュール外からは見えないため）。
 #[cfg(test)]
 pub(super) fn sources_safe_to_delete_for_test(outcomes: Vec<ItemOutcome>) -> Vec<PathBuf> {
@@ -272,23 +282,24 @@ pub(super) fn undo_accumulation_for_test(
 pub(super) fn descendant_items_for_test(
     src_fs: &Arc<dyn FileSystem>,
     outcomes: &[ItemOutcome],
-) -> std::collections::HashMap<PathBuf, super::DescendantItems> {
+) -> std::collections::HashMap<PathBuf, Vec<super::DescendantLanding>> {
     let mut acc = TransferUndoAccumulator::new();
     acc.add_streaming(src_fs, outcomes);
     acc.descendant_items
 }
 
-/// `add_streaming` のあとに `mark_sources_retained` を呼んだ結果をテストから読む口（#2531）。
+/// `add_streaming` のあとに `mark_sources_retained` を呼んだ結果（`retained_sources` と
+/// ジョブ全体の `move_source_retained`）をテストから読む口（#2543）。
 #[cfg(test)]
-pub(super) fn descendant_items_after_marking_for_test(
+pub(super) fn retained_after_marking_for_test(
     src_fs: &Arc<dyn FileSystem>,
     outcomes: &[ItemOutcome],
     retained: &[PathBuf],
-) -> std::collections::HashMap<PathBuf, super::DescendantItems> {
+) -> (std::collections::HashSet<PathBuf>, bool) {
     let mut acc = TransferUndoAccumulator::new();
     acc.add_streaming(src_fs, outcomes);
     acc.mark_sources_retained(retained);
-    acc.descendant_items
+    (acc.retained_sources, acc.move_source_retained)
 }
 
 /// 転送後のアクセス権の調整を宛先 FS へ委ねる（#1583）。コピーと移動で同じ 1 本を通す。
@@ -761,6 +772,7 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         acl_snapshots: Vec::new(),
         descended_placements: std::collections::HashMap::new(),
         descendant_items: Default::default(),
+        retained_sources: Default::default(),
         item_src_fs: Vec::new(),
     });
 }
@@ -786,6 +798,7 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         acl_snapshots: Vec::new(),
         descended_placements: std::collections::HashMap::new(),
         descendant_items: Default::default(),
+        retained_sources: Default::default(),
         item_src_fs: Vec::new(),
     });
 }
@@ -807,6 +820,7 @@ fn write_created_items(ctx: &JobContext, items: Vec<(PathBuf, PathBuf)>, clean: 
         acl_snapshots: Vec::new(),
         descended_placements: std::collections::HashMap::new(),
         descendant_items: Default::default(),
+        retained_sources: Default::default(),
         item_src_fs: Vec::new(),
     });
 }
@@ -1638,6 +1652,7 @@ impl FileJob for CreateLinksJob {
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
             descendant_items: Default::default(),
+            retained_sources: Default::default(),
             item_src_fs: Vec::new(),
         });
 
@@ -1693,6 +1708,7 @@ impl FileJob for RenameJob {
                 acl_snapshots: Vec::new(),
                 descended_placements: std::collections::HashMap::new(),
                 descendant_items: Default::default(),
+                retained_sources: Default::default(),
                 item_src_fs: Vec::new(),
             });
         }
@@ -1763,6 +1779,7 @@ impl FileJob for BatchRenameJob {
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
             descendant_items: Default::default(),
+            retained_sources: Default::default(),
             item_src_fs: Vec::new(),
         });
         match outcome.error {
@@ -2068,6 +2085,7 @@ impl FileJob for DeleteJob {
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
             descendant_items: Default::default(),
+            retained_sources: Default::default(),
         });
         result
     }
@@ -2187,6 +2205,7 @@ impl FileJob for UndoLinksJob {
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
             descendant_items: Default::default(),
+            retained_sources: Default::default(),
         });
 
         delete_result?;
@@ -2277,6 +2296,7 @@ impl FileJob for RestoreAllItemsJob {
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
             descendant_items: Default::default(),
+            retained_sources: Default::default(),
             item_src_fs: Vec::new(),
         });
         result
@@ -2666,21 +2686,16 @@ impl FileJob for MoveJob {
                     undo.add_streaming(&src_fs, &outcomes);
                     unfinished.extend(not_transferred);
 
-                    // 変換して書き出した項目が 1 つでもあれば、この Move は「宛先はできたが
-                    // 出所も残る」中間状態になる（#1874）。出所削除に失敗したときと同じ状態
-                    // なので同じ印を立て、可逆 Move の記録を抑える——さもないと Undo が
-                    // `.docx` を、まだ在る Google ドキュメントの上へ戻そうとする。
-                    if outcomes
-                        .iter()
-                        .any(|o| matches!(o.kind, ItemOutcomeKind::Converted { .. }))
-                    {
-                        undo.mark_move_source_retained();
-                    }
+                    // 変換して書き出した項目は出所が残る（#1874）。「宛先はできたが出所も残る」
+                    // 中間状態で、可逆 Move の記録を抑える——さもないと Undo が `.docx` を、まだ在る
+                    // Google ドキュメントの上へ戻そうとする。項目ごとに印を付ける（#2543）——
+                    // ジョブ全体の印はそこから導かれる。
+                    undo.mark_sources_retained(&sources_kept_by_conversion(&outcomes));
 
                     let copied: Vec<PathBuf> = sources_safe_to_delete(outcomes);
 
-                    let del_res = if copied.is_empty() {
-                        Ok(())
+                    let (del_outcome, del_res) = if copied.is_empty() {
+                        (DeleteOutcome::none(), Ok(()))
                     } else {
                         // 削除する項目に対応する表示名を引く（出所が GD のとき file_id でなく実名を出す）。
                         let copied_names: Vec<String> = copied
@@ -2695,27 +2710,36 @@ impl FileJob for MoveJob {
                         src_fs
                             .as_writable()
                             .map(|w| {
-                                // FS 跨ぎ move の出所削除。ごみ箱内パスは Undo に使わない（宛先側で
-                                // 逆操作するため）ので捕捉結果は捨てる。
-                                w.delete_items(
+                                // FS 跨ぎ move の出所削除。ごみ箱内パス（`trashed`）は Undo に使わない
+                                // （宛先側で逆操作するため）ので使わない。消えた項目（`deleted`）は
+                                // 下で出所が残ったものを割り出すのに使う。
+                                w.delete_items_partial(
                                     &copied,
                                     Some(&copied_names),
                                     self.hwnd,
                                     Some(ctx.progress),
                                     Some(ctx.cancellation_token),
                                 )
-                                .map(|_| ())
                             })
-                            .unwrap_or_else(|| Err(unsupported_write_err()))
+                            .unwrap_or_else(|| {
+                                (DeleteOutcome::none(), Err(unsupported_write_err()))
+                            })
                     };
 
                     // 出所削除に失敗したら「コピー済みだが出所も残る」中間状態。完了済み項目を
                     // 可逆 Move として記録しないよう印を付ける（#544 Phase 2）。
                     if del_res.is_err() {
-                        undo.mark_move_source_retained();
-                        // 一括削除はどれが消えたかを返さない。配下のタグを剥がさない側（写し）に
-                        // 倒すため、削除を試みた全件を「出所が残った」ものとして扱う。
-                        undo.mark_sources_retained(&copied);
+                        // 一括削除が途中で落ちても、消えた項目は実績に載る（#1764）。消えなかった
+                        // 項目だけを出所が残ったとして記録する——全件を残存にすると、消えた項目の
+                        // 配下のタグが残骸になる（#2531 PR レビュー P2）。
+                        let deleted: std::collections::HashSet<&PathBuf> =
+                            del_outcome.deleted.iter().collect();
+                        let left: Vec<PathBuf> = copied
+                            .iter()
+                            .filter(|p| !deleted.contains(p))
+                            .cloned()
+                            .collect();
+                        undo.mark_sources_retained(&left);
                     }
 
                     // コピーのエラーを優先して伝播し、コピーが成功なら削除のエラーを伝播する。
@@ -2897,6 +2921,7 @@ impl FileJob for DuplicateJob {
             acl_snapshots: Vec::new(),
             descended_placements: std::collections::HashMap::new(),
             descendant_items: Default::default(),
+            retained_sources: Default::default(),
         });
         if cancelled {
             return Err(AppError::OperationCancelled);

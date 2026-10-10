@@ -513,6 +513,51 @@ fn move_deletes_only_the_sources_it_carried_as_is() {
     );
 }
 
+/// Move で出所が残る項目のうち、削除を試みる前から分かっているのは `Converted` だけ（#2543）。
+///
+/// [`move_deletes_only_the_sources_it_carried_as_is`] と同じ 4 件で、答えが対になる。
+/// 落ちる条件: `Copied` や `CopiedPartial` を残存に数える（消した項目の配下のタグが写しになる／
+/// 未コピーの項目を残存扱いにする）／`Converted` を数えない（出所が残るのに頂点のタグが剥がれる）。
+#[test]
+fn converted_sources_are_marked_retained_and_copied_ones_are_not() {
+    use crate::application::job_manager::ItemOutcome;
+
+    let outcomes = vec![
+        ItemOutcome {
+            src: PathBuf::from("gdrive://DOC"),
+            kind: ItemOutcomeKind::Converted {
+                dest: PathBuf::from("C:\\dest\\メモ.docx"),
+            },
+            descendants: Vec::new(),
+        },
+        ItemOutcome {
+            src: PathBuf::from("gdrive://BIN"),
+            kind: ItemOutcomeKind::Copied {
+                dest: PathBuf::from("C:\\dest\\写真.jpg"),
+            },
+            descendants: Vec::new(),
+        },
+        ItemOutcome {
+            src: PathBuf::from("gdrive://DIR"),
+            kind: ItemOutcomeKind::CopiedPartial {
+                dest: PathBuf::from("C:\\dest\\フォルダー"),
+            },
+            descendants: Vec::new(),
+        },
+        ItemOutcome {
+            src: PathBuf::from("gdrive://SKIP"),
+            kind: ItemOutcomeKind::Skipped,
+            descendants: Vec::new(),
+        },
+    ];
+
+    assert_eq!(
+        super::super::jobs::sources_kept_by_conversion_for_test(&outcomes),
+        vec![PathBuf::from("gdrive://DOC")],
+        "変換した出所だけが残存／そのまま運んだ・運び残した・スキップは数えない"
+    );
+}
+
 /// **運び残しと変換が混ざったら `CopiedPartial`**（PR#1884 レビュー P2）。
 ///
 /// 変換だけを理由に `Converted` へ倒すと、競合スキップが残る木まで「全部運んだ」と記録される。
