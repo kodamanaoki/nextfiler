@@ -11,6 +11,13 @@
 //!    `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\<id>` に登録される。
 //!    OneDrive・iCloud for Windows 等がここに載る。`<id>\UserSyncRoots` の**値名が SID**で、
 //!    現ユーザーの SID の値だけが自分の同期ルートのパス（他ユーザー分は捨てる）。
+//!    Nutstore（坚果云）も専用の検出器は要らない（#2472、7.2.12 で実測）。サインインすると
+//!    クラウド全体を `Nutstore-mirror-root!<SID>!<アカウント>`（表示名 `Nutstore`、既定
+//!    `%USERPROFILE%\Nutstore\1`）で、「ローカルに同期」したフォルダーを 1 つずつ
+//!    `Nutstore-<名前>-<識別子>!<SID>!<アカウント>`（表示名 `Nutstore-<名前>`、同期先のパス）で
+//!    登録し、サインアウトすると全部を登録解除する（クラウド全体のフォルダーも消える）。サインイン
+//!    したまま終了すると登録は残るので出し続ける（他の Cloud Files 系と同じ）。ローカルに同期した
+//!    フォルダーはクラウド全体の側でショートカット（`.lnk`）に置き換わるので、2 件の中身は重ならない。
 //! 2. **Dropbox の `info.json`**（補助）: Dropbox は Cloud Files に乗らない版があるため、
 //!    `info.json` の `personal` / `business` を読む。保存先は公式に `%LOCALAPPDATA%\Dropbox\` と
 //!    `%APPDATA%\Dropbox\` の 2 通りあるので両方を読む（同じパスは併合で 1 件になる）。
