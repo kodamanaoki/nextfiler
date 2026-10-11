@@ -50,6 +50,7 @@ pub mod iso_provider;
 pub mod jump_list;
 pub mod keyboard_layout;
 pub mod known_folder_names;
+pub mod known_network_hosts;
 pub mod local_filesystem;
 pub mod lz4_provider;
 pub mod lzh_provider;

@@ -34,7 +34,7 @@ use windows::core::PWSTR;
 
 /// 1 回の `WNetEnumResourceW` に渡すバッファ（16 KiB 程度で数十件分。足りなければ
 /// `ERROR_MORE_DATA` で必要量が返るので広げて再試行する）。
-const ENUM_BUFFER_BYTES: usize = 16 * 1024;
+pub(crate) const ENUM_BUFFER_BYTES: usize = 16 * 1024;
 
 /// `\\HOST` 直下の共有一覧 FS。
 #[derive(Debug, Default, Clone, Copy)]
@@ -46,8 +46,8 @@ impl ServerShareFileSystem {
     }
 }
 
-/// `WNetCloseEnum` を確実に呼ぶ。
-struct EnumHandle(HANDLE);
+/// `WNetCloseEnum` を確実に呼ぶ（既知サーバーの列挙 #2561 と共用）。
+pub(crate) struct EnumHandle(pub(crate) HANDLE);
 
 impl Drop for EnumHandle {
     fn drop(&mut self) {

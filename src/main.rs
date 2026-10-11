@@ -214,7 +214,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(nextfiler::application::archive_password::ArchivePassword::new());
 
     let fs = Arc::new(LocalFileSystem::with_zip_encoding(archive_encoding.clone()));
-    let shell_fs = Arc::new(nextfiler::infrastructure::shell_filesystem::ShellFileSystem::new());
+    let shell_fs = Arc::new(
+        nextfiler::infrastructure::shell_filesystem::ShellFileSystem::with_network_hosts(Arc::new(
+            nextfiler::infrastructure::known_network_hosts::known_network_hosts,
+        )),
+    );
     let history_manager = Arc::new(HistoryManager::new());
     let registered_folder_manager = Arc::new(RegisteredFolderManager::new());
 
