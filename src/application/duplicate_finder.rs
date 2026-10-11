@@ -253,14 +253,23 @@ const HASH_CACHE_CAPACITY: usize = 100_000;
 /// 消えた（強参照が 0）エントリは使わない。委譲ラッパー（検索結果）を剥がさないのは、外れても
 /// 読み直すだけで済むから。
 ///
+/// ## 基準ファイルには使わない
+///
+/// 基準（`is_reference`）は引きも書きもしない。基準のサイズと日時は**ダイアログを開いた時点の
+/// ペインの一覧**を写したもので、ジョブの中で列挙し直していない。監視の無い FS や他の端末での
+/// 編集でペインが古いままだと、日時は実際には変わっているのに古い一覧の値で当たり、基準の旧い
+/// 中身と同じファイルを「基準の重複」として削除候補に出す。走査で見つけた候補は `walk` がその場で
+/// 列挙した値なので、この問題は無い。
+///
 /// ## 先頭と全体を混ぜない
 ///
 /// 先頭ハッシュは [`HashKey`]（`truncated` 込み）のまま持ち、全体ハッシュは別の欄に持つ。
 /// 打ち切った先頭ハッシュを全体として返すと、先頭一致を内容一致として報告することになる。
 /// 先頭を読み切った（`truncated == false`）値は既に全体ハッシュなので、全体の欄にも入れる。
-#[derive(Default)]
 pub struct DuplicateHashCache {
     entries: Mutex<HashMap<(usize, PathBuf), HashCacheEntry>>,
+    /// 件数の上限。本番は [`HASH_CACHE_CAPACITY`]。
+    capacity: usize,
 }
 
 struct HashCacheEntry {
@@ -281,9 +290,22 @@ impl HashCacheEntry {
     }
 }
 
+impl Default for DuplicateHashCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DuplicateHashCache {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(HASH_CACHE_CAPACITY)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            capacity,
+        }
     }
 
     /// FS インスタンスの番地。`Arc::as_ptr` の data 部分だけを取る（vtable は比べない）。
@@ -298,6 +320,9 @@ impl DuplicateHashCache {
         c: &DuplicateCandidate,
         read: impl FnOnce(&HashCacheEntry) -> Option<T>,
     ) -> Option<T> {
+        if c.is_reference {
+            return None;
+        }
         let modified = c.modified?;
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries
@@ -313,14 +338,14 @@ impl DuplicateHashCache {
         c: &DuplicateCandidate,
         write: impl FnOnce(&mut HashCacheEntry),
     ) {
-        let Some(modified) = c.modified else {
+        let Some(modified) = c.modified.filter(|_| !c.is_reference) else {
             return;
         };
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let key = (Self::fs_addr(fs), c.path.clone());
-        if !entries.contains_key(&key) && entries.len() >= HASH_CACHE_CAPACITY {
+        if !entries.contains_key(&key) && entries.len() >= self.capacity {
             entries.retain(|_, e| e.is_live());
-            if entries.len() >= HASH_CACHE_CAPACITY {
+            if entries.len() >= self.capacity {
                 entries.clear();
             }
         }
@@ -708,5 +733,63 @@ mod tests {
         assert!(live(&cache));
         drop(gone);
         assert!(!live(&cache), "消えた FS のエントリは使えない");
+    }
+
+    /// 基準ファイルは引きも書きもしない（一覧が古いままでも当たってしまうため）。
+    #[test]
+    fn cache_ignores_references() {
+        let cache = DuplicateHashCache::new();
+        let fs = mock_fs();
+        let plain = dated("a", 10, 1);
+        let reference = DuplicateCandidate {
+            is_reference: true,
+            ..plain.clone()
+        };
+        cache.store_whole(&fs, &reference, "r");
+        assert!(cache.entries.lock().unwrap().is_empty(), "基準は書かない");
+
+        cache.store_whole(&fs, &plain, "w");
+        assert_eq!(cache.lookup_whole(&fs, &reference), None, "基準は引かない");
+        assert_eq!(cache.lookup_whole(&fs, &plain).as_deref(), Some("w"));
+    }
+
+    /// 上限に達したら、まず FS が消えたエントリを捨てる。生きているものだけで満杯なら全部捨てる。
+    /// どちらでも、新しく書いた 1 件は残る。
+    #[test]
+    fn cache_evicts_dead_entries_first_then_clears_when_full() {
+        let cache = DuplicateHashCache::with_capacity(2);
+        let live = mock_fs();
+        let gone = mock_fs();
+        cache.store_whole(&live, &dated("a", 1, 1), "a");
+        cache.store_whole(&gone, &dated("b", 1, 1), "b");
+        drop(gone);
+
+        cache.store_whole(&live, &dated("c", 1, 1), "c");
+        assert_eq!(
+            cache.lookup_whole(&live, &dated("a", 1, 1)).as_deref(),
+            Some("a"),
+            "生きているエントリは残す"
+        );
+        assert_eq!(cache.entries.lock().unwrap().len(), 2);
+
+        cache.store_whole(&live, &dated("d", 1, 1), "d");
+        assert_eq!(
+            cache.lookup_whole(&live, &dated("a", 1, 1)),
+            None,
+            "満杯なら全部捨てる"
+        );
+        assert_eq!(
+            cache.lookup_whole(&live, &dated("d", 1, 1)).as_deref(),
+            Some("d")
+        );
+        assert_eq!(cache.entries.lock().unwrap().len(), 1);
+
+        // 既にあるキーの上書きは上限に数えない（捨てずに書き換える）。
+        cache.store_whole(&live, &dated("e", 1, 1), "e");
+        cache.store_whole(&live, &dated("e", 1, 1), "e2");
+        assert_eq!(
+            cache.lookup_whole(&live, &dated("d", 1, 1)).as_deref(),
+            Some("d")
+        );
     }
 }
