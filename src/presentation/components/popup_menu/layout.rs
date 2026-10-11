@@ -158,7 +158,8 @@ impl PopupLayout {
 
 /// 項目の並びとテキスト幅からレイアウトを決める。
 ///
-/// `max_height` は作業領域から決まるウィンドウ高さの上限。これを超えるとスクロール扱いになる。
+/// `max_height` はウィンドウ高さの上限。これを超えるとスクロール扱いになる。ルートでは
+/// [`root_max_height`]（除外矩形が無ければ作業領域の高さ）、サブメニューでは作業領域の高さが来る。
 pub(crate) fn compute_layout(items: &[ItemMetrics], m: Metrics, max_height: i32) -> PopupLayout {
     let mut width = m.min_width;
     for item in items {
@@ -388,7 +389,10 @@ pub(crate) fn place_root(
 /// 除外矩形が無ければ作業領域の高さ。あれば、その下と上の余白のうち広い側の高さ——
 /// [`place_root`] は下に収まらないときだけ上へ出すので、上限が広い側に収まっていれば
 /// どちらへ出ても除外矩形に重ならない（#2558）。除外矩形が作業領域をほぼ塞いで両側とも
-/// 余白が無いときは、重なりを避けようがないので作業領域の高さへ戻す。
+/// 余白が無いときは、重なりを避けようがないので作業領域の高さへ戻す。広い側でも
+/// [`compute_layout`] の下限（矢印帯 2 本＋1 段）に満たないときは下限が勝つので、そこでも
+/// 重なりうる（島 1 つぶんの高さでは広い側が作業領域の半分を下回らないので、ドライブバーでは
+/// 起きない）。
 pub(crate) fn root_max_height(work: RECT, exclude: Option<RECT>) -> i32 {
     let full = work.bottom - work.top;
     let Some(r) = exclude else {
