@@ -31,6 +31,7 @@
 use crate::application::preview::PreviewBitmap;
 use crate::domain::config::SidePaneTab;
 use crate::presentation::theme::ColorTokens;
+use crate::presentation::theme::typography::TextStyle;
 use std::sync::Once;
 
 pub mod block_selection;
@@ -53,12 +54,12 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection,
-    CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DIBSECTION,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER,
-    DeleteDC, DeleteObject, EndPaint, FF_DONTCARE, FF_MODERN, FIXED_PITCH, FW_BOLD, FW_NORMAL,
-    FillRect, FrameRect, GetObjectW, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
-    IntersectClipRect, InvalidateRect, OUT_TT_PRECIS, PAINTSTRUCT, RGBQUAD, RestoreDC, SaveDC,
-    SelectObject, SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor, TRANSPARENT,
+    CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DIBSECTION, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DeleteDC,
+    DeleteObject, EndPaint, FF_MODERN, FIXED_PITCH, FW_NORMAL, FillRect, FrameRect, GetObjectW,
+    HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, IntersectClipRect, InvalidateRect,
+    OUT_TT_PRECIS, PAINTSTRUCT, RGBQUAD, RestoreDC, SaveDC, SelectObject, SetBkColor, SetBkMode,
+    SetStretchBltMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::MK_CONTROL;
@@ -345,7 +346,7 @@ struct HostFonts {
     mono: Option<HFONT>,
     /// 詳細情報の見出し/ラベル/値に使う UI フォント（#796）。生成失敗時は `None`。
     ui: Option<HFONT>,
-    /// 選択中のタブ見出しに使う太字の UI フォント（#1507）。生成失敗時は `None`
+    /// 選択中のタブ見出しに使う SemiBold の UI フォント（#1507）。生成失敗時は `None`
     /// （そのときも下線が選択を示す）。
     ui_bold: Option<HFONT>,
 }
@@ -354,8 +355,8 @@ impl HostFonts {
     fn for_dpi(dpi: u32) -> Self {
         Self {
             mono: create_mono_font(dpi),
-            ui: create_ui_font(dpi, FW_NORMAL.0 as i32),
-            ui_bold: create_ui_font(dpi, FW_BOLD.0 as i32),
+            ui: create_ui_font(dpi, TextStyle::Body),
+            ui_bold: create_ui_font(dpi, TextStyle::BodyStrong),
         }
     }
 
@@ -1178,29 +1179,14 @@ fn create_mono_font(dpi: u32) -> Option<HFONT> {
 }
 
 /// 詳細情報（見出し/ラベル/値）用の UI フォントを DPI スケールで生成する。失敗時は `None`。
-/// `weight` は `FW_NORMAL` か、タブの選択表示に使う `FW_BOLD`（#1507）。
-fn create_ui_font(dpi: u32, weight: i32) -> Option<HFONT> {
-    // 96 DPI 基準で 13px 相当。プロポーショナルの Segoe UI。
-    let height = -(13 * dpi as i32 / 96);
-    let face = w!("Segoe UI");
-    let font = unsafe {
-        CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_TT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            face,
-        )
-    };
+/// `style` は `Body` か、タブの選択表示に使う `BodyStrong`（#1507）。
+fn create_ui_font(dpi: u32, style: TextStyle) -> Option<HFONT> {
+    // 一覧と同じタイプランプ（Body 14px・Segoe UI Variable、無ければ Segoe UI）で作る（#1507）。
+    // 以前の独自の Segoe UI 13px では、日本語が GDI のフォントリンクで別フェイスへ落ちるとき
+    // **13px だけ字面が膨らみ**（漢字 15px に対し数字 9px。14px なら 14 対 10 で、フォールバック先の
+    // Yu Gothic UI 単体の 13 対 10 とほぼ同じ比率）、詳細のラベル（日本語）と値（数字）の大きさが
+    // 揃って見えなかった。
+    let font = crate::presentation::theme::typography::create_font(style, dpi, None, None);
     if font.0.is_null() { None } else { Some(font) }
 }
 
@@ -3059,12 +3045,16 @@ mod tests {
         let mut fonts = HostFonts::for_dpi(96);
         let (mono, ui) = (fonts.mono.expect("mono"), fonts.ui.expect("ui"));
         assert_eq!(font_height(mono), Some(-13));
-        assert_eq!(font_height(ui), Some(-13));
+        // UI は一覧と同じタイプランプの Body（14px, #1507）。13px はフォントリンク先の日本語だけが
+        // 膨らみ、ラベルと値の大きさが揃わなかった。
+        assert_eq!(font_height(ui), Some(-14));
 
         fonts.update_dpi(144);
-        let scaled = -(13 * 144 / 96);
-        assert_eq!(font_height(fonts.mono.expect("mono")), Some(scaled));
-        assert_eq!(font_height(fonts.ui.expect("ui")), Some(scaled));
+        assert_eq!(
+            font_height(fonts.mono.expect("mono")),
+            Some(-(13 * 144 / 96))
+        );
+        assert_eq!(font_height(fonts.ui.expect("ui")), Some(-(14 * 144 / 96)));
     }
 
     #[test]
