@@ -1,7 +1,7 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::{DeleteOutcome, RestoreOutcome};
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{HWND, PROPERTYKEY};
+use windows::Win32::Foundation::{HANDLE, HWND, PROPERTYKEY};
 use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::PropertiesSystem::{
@@ -9,16 +9,16 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu,
-    IEnumShellItems, ILFree, IShellItem, IShellItem2, SEE_MASK_INVOKEIDLIST,
-    SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHELLEXECUTEINFOW,
-    SHEmptyRecycleBinW, SHGetIDListFromObject, SHParseDisplayName, SIGDN,
+    IEnumShellItems, ILFree, IShellItem, IShellItem2, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST,
+    SEE_MASK_NOCLOSEPROCESS, SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists,
+    SHELLEXECUTEINFOW, SHEmptyRecycleBinW, SHGetIDListFromObject, SHParseDisplayName, SIGDN,
     SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, ShellExecuteExW,
     ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, SW_SHOW, SW_SHOWNORMAL,
 };
-use windows::core::{BSTR, Interface, PCSTR, PCWSTR, w};
+use windows::core::{BSTR, Interface, Owned, PCSTR, PCWSTR, w};
 
 use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
 
@@ -1045,6 +1045,58 @@ fn display_name_os(item: &IShellItem, kind: SIGDN) -> Option<std::ffi::OsString>
 /// ない」と言い換えると、原因の違う失敗が同じ文言になる。
 pub(crate) fn edit(path: &Path, window: Option<isize>) -> Result<(), AppError> {
     shell_execute_code(path, Some(windows::core::w!("edit")), window, SW_SHOW).map_err(edit_error)
+}
+
+/// `edit` 動詞で `path` を開き、**起動したプロセスのハンドルを返す**（#1458）。
+///
+/// リモートファイルの編集で、関連付けのエディターの終了を待つために使う。`ShellExecuteExW` に
+/// `SEE_MASK_NOCLOSEPROCESS` を付けるとプロセスのハンドルが `hProcess` で返る。
+///
+/// - `Ok(None)`: `hProcess` が NULL。DDE での引き渡しや既存インスタンスへの転送で、**待てる
+///   プロセスが無い**（失敗ではない）。呼び出し側は終了を追わず、保存の検知だけで続ける。
+/// - 関連付けが無い（`SE_ERR_NOASSOC` / `ERROR_NO_ASSOCIATION`）は [`edit`] と同じく
+///   [`AppError::EditActionUnavailable`]。それ以外は畳まず [`AppError::Io`]。
+///
+/// `SEE_MASK_FLAG_NO_UI` でシェルのエラーダイアログを出させない（失敗はこちらがトーストで返す）。
+/// パスは [`shell_execute_code`] と同じく `OsStr` から直接 UTF-16 にする。
+pub fn shell_edit_tracked(path: &Path) -> Result<Option<Owned<HANDLE>>, AppError> {
+    /// `ShellExecuteExW` 失敗時の `GetLastError` で、動詞に応えるアプリが無いことを表す。
+    const ERROR_NO_ASSOCIATION: u32 = 1155;
+    /// `hInstApp` が運ぶ旧式のエラーコードで、同じ意味（[`edit_error`]）。
+    const SE_ERR_NOASSOC: usize = 31;
+
+    let path_wide = crate::infrastructure::process_launch::to_wide(path.as_os_str());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("edit"),
+        lpFile: PCWSTR(path_wide.as_ptr()),
+        nShow: SW_SHOW.0,
+        ..Default::default()
+    };
+
+    // SAFETY: `info` は `cbSize` を埋めた有効な `SHELLEXECUTEINFOW`。`lpVerb` は static な NUL 終端
+    //         文字列、`lpFile` は NUL 終端で呼び出しの間は生存している。
+    if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
+        let hresult_code = (error.code().0 as u32) & 0xFFFF;
+        return if hresult_code == ERROR_NO_ASSOCIATION || info.hInstApp.0 as usize == SE_ERR_NOASSOC
+        {
+            Err(AppError::EditActionUnavailable)
+        } else {
+            Err(AppError::Io(std::io::Error::other(format!(
+                "ShellExecuteExW(edit) failed: {error} (hInstApp: {})",
+                info.hInstApp.0 as usize
+            ))))
+        };
+    }
+
+    if info.hProcess.is_invalid() {
+        Ok(None)
+    } else {
+        // SAFETY: `SEE_MASK_NOCLOSEPROCESS` を付けた成功呼び出しが返した、呼び出し側が閉じる責任を
+        //         持つプロセスハンドル（所有権はここから `Owned` が持つ）。
+        Ok(Some(unsafe { Owned::new(info.hProcess) }))
+    }
 }
 
 /// [`edit`] の失敗コードを畳む。**シェルを起こさない純関数**にしてあるのは、対応そのもの

@@ -17,6 +17,7 @@ fn target(src: PathBuf, dest: PathBuf, size: u64) -> DiffFetchTarget {
         path: src,
         size,
         dest,
+        digest: None,
     }
 }
 
@@ -73,6 +74,7 @@ fn diff_fetch_writes_both_sides_read_only() {
             target(left_src, left_dest.clone(), 4),
             target(right_src, right_dest.clone(), 10),
         ],
+        purpose: FetchPurpose::Diff,
     };
     let (result, progress) = run(&job, &AtomicBool::new(false), &|_| {});
     assert!(result.is_ok(), "{result:?}");
@@ -99,6 +101,7 @@ fn diff_fetch_unreadable_source_fails_without_leftover() {
     let dest = temp.path().join("session").join("left").join("gone.txt");
     let job = DiffFetchJob {
         targets: vec![target(temp.path().join("gone.txt"), dest.clone(), 1)],
+        purpose: FetchPurpose::Diff,
     };
     let (result, _) = run(&job, &AtomicBool::new(false), &|_| {});
     assert!(result.is_err());
@@ -115,6 +118,7 @@ fn diff_fetch_cancel_midway_removes_partial_file() {
     let dest = temp.path().join("session").join("right").join("big.bin");
     let job = DiffFetchJob {
         targets: vec![target(src, dest.clone(), big.len() as u64)],
+        purpose: FetchPurpose::Diff,
     };
     let token = AtomicBool::new(false);
     // 最初のチャンクを書いた報告でキャンセルする。
@@ -133,11 +137,52 @@ fn diff_fetch_cancel_midway_removes_partial_file() {
 /// 何も変えないので再列挙しない汎用経路（進捗ダイアログとキャンセルは使う）。
 #[test]
 fn diff_fetch_is_a_generic_no_refresh_concurrent_job() {
-    let job = DiffFetchJob { targets: vec![] };
+    let job = DiffFetchJob {
+        targets: vec![],
+        purpose: FetchPurpose::Diff,
+    };
     assert_eq!(job.op_type(), file_op::FETCH_FOR_DIFF);
     assert_eq!(job.lane(), JobLane::Concurrent);
     assert_eq!(
         file_op::completion_route(file_op::FETCH_FOR_DIFF),
         file_op::CompletionRoute::GenericNoRefresh
     );
+}
+
+/// 編集用の取得（#1458）は、一時ファイルを読み取り専用にせず、書き出した内容の SHA-256 を
+/// `digest` へ返す。読み取り専用にする（差分用の後処理が漏れる）／digest を取らない実装だと落ちる。
+/// 複数チャンクにまたがる大きさにして、ハッシュ更新がチャンクごとに積み上がることも見る。
+#[test]
+fn edit_fetch_is_writable_and_records_digest() {
+    use sha2::{Digest as _, Sha256};
+    use std::sync::OnceLock;
+
+    let temp = tempfile::tempdir().unwrap();
+    let content: Vec<u8> = (0..700 * 1024).map(|i| (i % 251) as u8).collect();
+    let src = write(temp.path(), "doc.bin", &content);
+    let dest = temp.path().join("session").join("doc.bin");
+    let digest = Arc::new(OnceLock::new());
+    let mut fetch = target(src, dest.clone(), content.len() as u64);
+    fetch.digest = Some(digest.clone());
+    let job = DiffFetchJob {
+        targets: vec![fetch],
+        purpose: FetchPurpose::Edit,
+    };
+    assert_eq!(job.op_type(), file_op::FETCH_FOR_EDIT);
+    assert_eq!(job.lane(), JobLane::Concurrent);
+    assert_eq!(
+        file_op::completion_route(file_op::FETCH_FOR_EDIT),
+        file_op::CompletionRoute::GenericNoRefresh
+    );
+
+    let (result, _) = run(&job, &AtomicBool::new(false), &|_| {});
+    assert!(result.is_ok(), "{result:?}");
+
+    assert_eq!(std::fs::read(&dest).unwrap(), content);
+    assert!(
+        !std::fs::metadata(&dest).unwrap().permissions().readonly(),
+        "編集用は読み取り専用にしない"
+    );
+    let expected: [u8; 32] = Sha256::digest(&content).into();
+    assert_eq!(digest.get(), Some(&expected), "内容の SHA-256 が返ること");
 }

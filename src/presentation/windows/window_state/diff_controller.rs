@@ -359,6 +359,7 @@ impl DiffController {
                     name,
                     size,
                     dest: dest.clone(),
+                    digest: None,
                 });
                 dest
             }

@@ -22,7 +22,7 @@ mod jobs;
 pub(crate) use jobs::create_dirs_entry_key;
 mod scheduler;
 mod transfer_timestamps;
-pub use diff_fetch::{DiffFetchJob, DiffFetchTarget};
+pub use diff_fetch::{DiffFetchJob, DiffFetchTarget, FetchPurpose};
 pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, ContentCompareJob,
     CopyDirTreeJob, CopyDirTreeOutcome, CopyJob, CreateDirJob, CreateDirsJob, CreateDirsOutcome,
@@ -227,6 +227,11 @@ pub mod file_op {
         /// レーン）。進捗ダイアログとキャンセルを使い、完了後に UI が差分ツールを起動する。
         /// 一時ディレクトリへ書くだけで**表示中の実体は何も変えない**ので `GenericNoRefresh`。
         FETCH_FOR_DIFF => GenericNoRefresh;
+        /// 外部エディターで編集するリモートのファイルを一時ファイルへ取得するジョブ（#1458。
+        /// Concurrent レーン）。`FETCH_FOR_DIFF` と同じ取得で、書き込み可能なまま渡す。
+        /// 一時ディレクトリへ書くだけで**表示中の実体は何も変えない**ので `GenericNoRefresh`
+        /// （書き戻しは編集中の保存を検知したときに別途行う）。
+        FETCH_FOR_EDIT => GenericNoRefresh;
     }
 }
 
@@ -2071,7 +2076,23 @@ impl JobManager {
     /// `op_type = FETCH_FOR_DIFF`。UI スレッドは完了通知で、成功なら差分ツールを起動し、
     /// それ以外なら一時ディレクトリを消す。
     pub fn request_diff_fetch(&self, targets: Vec<DiffFetchTarget>) -> JobId {
-        self.submit(Box::new(DiffFetchJob { targets }))
+        self.submit(Box::new(DiffFetchJob {
+            targets,
+            purpose: FetchPurpose::Diff,
+        }))
+    }
+
+    /// 外部エディターで編集するリモートのファイルの取得（#1458）を Concurrent レーンに投入する。
+    ///
+    /// `op_type = FETCH_FOR_EDIT`。差分用（[`request_diff_fetch`](Self::request_diff_fetch)）との
+    /// 違いは、取得したファイルを読み取り専用にしないことと、`target.digest` へ内容の SHA-256 を
+    /// 返すこと。UI スレッドは完了通知で、成功ならエディターを起動して監視を始め、それ以外なら
+    /// 一時ディレクトリを消す。
+    pub fn request_edit_fetch(&self, target: DiffFetchTarget) -> JobId {
+        self.submit(Box::new(DiffFetchJob {
+            targets: vec![target],
+            purpose: FetchPurpose::Edit,
+        }))
     }
 
     /// 選択ファイルのプレビュー生成を Concurrent レーンに投入する（#795）。

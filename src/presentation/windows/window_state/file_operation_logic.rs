@@ -33,6 +33,7 @@ impl FileOperationLogic {
             op::COPY_DIR_TREE => crate::fl!("op-copy-dir-tree-title"),
             op::COMPARE_CONTENT => crate::fl!("op-compare-content-title"),
             op::FETCH_FOR_DIFF => crate::fl!("op-fetch-for-diff-title"),
+            op::FETCH_FOR_EDIT => crate::fl!("op-fetch-for-edit-title"),
             // 利用者が起こす操作なのに未知へ落ちていた 3 つ（#2020）。ジョブ履歴の種別は
             // ここから引くので、落ちると「操作(12)」のような行になる。
             op::UPDATE_TIMESTAMPS => crate::fl!("dialog-timestamp-title"),
@@ -85,6 +86,7 @@ mod tests {
             (op::COPY_DIR_TREE, "op-copy-dir-tree-title"),
             (op::COMPARE_CONTENT, "op-compare-content-title"),
             (op::FETCH_FOR_DIFF, "op-fetch-for-diff-title"),
+            (op::FETCH_FOR_EDIT, "op-fetch-for-edit-title"),
             (op::UPDATE_TIMESTAMPS, "dialog-timestamp-title"),
             (op::CREATE_SHORTCUTS, "cmd-create-shortcut"),
             (op::CREATE_LINKS, "cmd-create-link"),

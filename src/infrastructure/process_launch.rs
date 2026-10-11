@@ -32,13 +32,13 @@
 //! `OsStr` から直接 `Vec<u16>` へ載せる。
 
 use std::ffi::{OsStr, OsString};
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::SearchPathW;
 use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows::Win32::System::Threading::{
     CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{Owned, PCWSTR, PWSTR};
 
 const QUOTE: u16 = b'"' as u16;
 const BACKSLASH: u16 = b'\\' as u16;
@@ -206,6 +206,30 @@ pub fn spawn_detached(
     working_dir: Option<&[u16]>,
     flags: PROCESS_CREATION_FLAGS,
 ) -> windows::core::Result<()> {
+    // 受け取ったプロセスハンドルは、使わないのでここで閉じる（`Owned` の Drop）。
+    create_process(command_line, working_dir, flags).map(drop)
+}
+
+/// [`spawn_detached`] と同じ起動で、**プロセスのハンドルを呼び出し側へ渡す**（#1458）。
+///
+/// 外部エディターの終了を待つ（編集セッションを締める）ために使う。`hThread` はここで閉じ、
+/// `hProcess` だけを [`Owned`] で返す——落とせば Drop が `CloseHandle` するので、待たない
+/// 経路でも漏れない。引数の規約（NUL 終端・継承なし）は [`spawn_detached`] と同じ。
+pub fn spawn_tracked(
+    command_line: &mut [u16],
+    working_dir: Option<&[u16]>,
+    flags: PROCESS_CREATION_FLAGS,
+) -> windows::core::Result<Owned<HANDLE>> {
+    create_process(command_line, working_dir, flags)
+}
+
+/// `CreateProcessW` の呼び出し 1 本（[`spawn_detached`] / [`spawn_tracked`] の共通部）。
+/// `hThread` は閉じ、`hProcess` を所有ハンドルで返す。
+fn create_process(
+    command_line: &mut [u16],
+    working_dir: Option<&[u16]>,
+    flags: PROCESS_CREATION_FLAGS,
+) -> windows::core::Result<Owned<HANDLE>> {
     debug_assert_eq!(command_line.last(), Some(&0), "コマンドラインは NUL 終端");
     debug_assert!(
         working_dir.is_none_or(|dir| dir.last() == Some(&0)),
@@ -221,7 +245,7 @@ pub fn spawn_detached(
     // SAFETY: 2 つのワイド文字列は NUL 終端で、呼び出し中は生存している（`CreateProcessW` は
     //         コマンドラインバッファを書き換えることがあるため可変で渡す）。
     //         `lpApplicationName` は `None`（PATH 解決を OS へ委ねる）。
-    let result = unsafe {
+    unsafe {
         CreateProcessW(
             None,
             Some(PWSTR(command_line.as_mut_ptr())),
@@ -233,17 +257,15 @@ pub fn spawn_detached(
             working_dir.map_or(PCWSTR::null(), |dir| PCWSTR(dir.as_ptr())),
             &startup_info,
             &mut process_info,
-        )
-    };
-
-    if result.is_ok() {
-        // SAFETY: 成功時にだけ返る、まだ閉じていない有効なハンドル。
-        unsafe {
-            let _ = CloseHandle(process_info.hProcess);
-            let _ = CloseHandle(process_info.hThread);
-        }
+        )?;
     }
-    result
+
+    // SAFETY: 成功時にだけ返る、まだ閉じていない有効なハンドル 2 本。スレッドは使わないので閉じ、
+    //         プロセスの所有権は返り値の `Owned` が持つ。
+    unsafe {
+        let _ = CloseHandle(process_info.hThread);
+        Ok(Owned::new(process_info.hProcess))
+    }
 }
 
 #[cfg(test)]
