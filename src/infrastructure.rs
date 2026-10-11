@@ -65,6 +65,7 @@ pub mod overlay;
 pub mod path_identity;
 pub mod pinned_root_filesystem;
 pub mod preview_resolver;
+pub mod process_exit_wait;
 pub mod process_launch;
 pub mod rar_provider;
 pub mod recent_files;

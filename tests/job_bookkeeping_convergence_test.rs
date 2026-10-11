@@ -199,6 +199,7 @@ fn every_job_submission_path_sets_an_operation_label() {
     const FOLDER_COMPARE: &str =
         "src/presentation/windows/window_state/folder_compare_controller.rs";
     const DIFF: &str = "src/presentation/windows/window_state/diff_controller.rs";
+    const REMOTE_EDIT: &str = "src/presentation/windows/window_state/remote_edit_controller.rs";
 
     let found = collect_operation_label_assignments();
     let locations: BTreeSet<(String, String)> = found.into_iter().collect();
@@ -253,6 +254,10 @@ fn every_job_submission_path_sets_an_operation_label() {
         (FOLDER_COMPARE, "start_content_compare"),
         // 差分ツール用の取得（#1382）。リモートの側があるときだけ投入する（ローカル同士は即起動）。
         (DIFF, "request_remote"),
+        // リモートファイルの編集（#1458）。取得は `E` の判定がリモート編集を返したとき、
+        // 書き戻しは確認に［はい］と答えたとき（編集した項目そのものへ書くジョブを直に投入する）。
+        (REMOTE_EDIT, "start"),
+        (REMOTE_EDIT, "upload"),
     ]
     .into_iter()
     .map(|(file, function)| (file.to_string(), function.to_string()))

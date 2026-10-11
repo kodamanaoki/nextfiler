@@ -256,7 +256,7 @@ fn job_manager_provides_the_store_it_was_built_with() {
 /// 組んで渡す。`open_read` のままだと、暗号化エントリの比較は一度も尋ねずに失敗する。
 #[test]
 fn diff_fetch_job_asks_for_the_archive_password() {
-    use super::super::{DiffFetchJob, DiffFetchTarget};
+    use super::super::{DiffFetchJob, DiffFetchTarget, FetchPurpose};
 
     let src_fs = Arc::new(KeyedSourceFs::new());
     let temp = tempfile::tempdir().unwrap();
@@ -268,7 +268,9 @@ fn diff_fetch_job_asks_for_the_archive_password() {
             name: "a.txt".to_string(),
             size: 6,
             dest: dest.clone(),
+            digest: None,
         }],
+        purpose: FetchPurpose::Diff,
     };
     let store = ArchivePassword::new();
     let ui = AnswerK::default();

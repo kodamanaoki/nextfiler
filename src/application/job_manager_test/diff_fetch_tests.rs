@@ -17,6 +17,7 @@ fn target(src: PathBuf, dest: PathBuf, size: u64) -> DiffFetchTarget {
         path: src,
         size,
         dest,
+        digest: None,
     }
 }
 
@@ -73,6 +74,7 @@ fn diff_fetch_writes_both_sides_read_only() {
             target(left_src, left_dest.clone(), 4),
             target(right_src, right_dest.clone(), 10),
         ],
+        purpose: FetchPurpose::Diff,
     };
     let (result, progress) = run(&job, &AtomicBool::new(false), &|_| {});
     assert!(result.is_ok(), "{result:?}");
@@ -99,6 +101,7 @@ fn diff_fetch_unreadable_source_fails_without_leftover() {
     let dest = temp.path().join("session").join("left").join("gone.txt");
     let job = DiffFetchJob {
         targets: vec![target(temp.path().join("gone.txt"), dest.clone(), 1)],
+        purpose: FetchPurpose::Diff,
     };
     let (result, _) = run(&job, &AtomicBool::new(false), &|_| {});
     assert!(result.is_err());
@@ -115,6 +118,7 @@ fn diff_fetch_cancel_midway_removes_partial_file() {
     let dest = temp.path().join("session").join("right").join("big.bin");
     let job = DiffFetchJob {
         targets: vec![target(src, dest.clone(), big.len() as u64)],
+        purpose: FetchPurpose::Diff,
     };
     let token = AtomicBool::new(false);
     // 最初のチャンクを書いた報告でキャンセルする。
@@ -133,11 +137,116 @@ fn diff_fetch_cancel_midway_removes_partial_file() {
 /// 何も変えないので再列挙しない汎用経路（進捗ダイアログとキャンセルは使う）。
 #[test]
 fn diff_fetch_is_a_generic_no_refresh_concurrent_job() {
-    let job = DiffFetchJob { targets: vec![] };
+    let job = DiffFetchJob {
+        targets: vec![],
+        purpose: FetchPurpose::Diff,
+    };
     assert_eq!(job.op_type(), file_op::FETCH_FOR_DIFF);
     assert_eq!(job.lane(), JobLane::Concurrent);
     assert_eq!(
         file_op::completion_route(file_op::FETCH_FOR_DIFF),
         file_op::CompletionRoute::GenericNoRefresh
+    );
+}
+
+/// 編集用の取得（#1458）は、一時ファイルを読み取り専用にせず、書き出した内容の SHA-256 を
+/// `digest` へ返す。読み取り専用にする（差分用の後処理が漏れる）／digest を取らない実装だと落ちる。
+/// 複数チャンクにまたがる大きさにして、ハッシュ更新がチャンクごとに積み上がることも見る。
+#[test]
+fn edit_fetch_is_writable_and_records_digest() {
+    use sha2::{Digest as _, Sha256};
+    use std::sync::OnceLock;
+
+    let temp = tempfile::tempdir().unwrap();
+    let content: Vec<u8> = (0..700 * 1024).map(|i| (i % 251) as u8).collect();
+    let src = write(temp.path(), "doc.bin", &content);
+    let dest = temp.path().join("session").join("doc.bin");
+    let digest = Arc::new(OnceLock::new());
+    let mut fetch = target(src, dest.clone(), content.len() as u64);
+    fetch.digest = Some(digest.clone());
+    let job = DiffFetchJob {
+        targets: vec![fetch],
+        purpose: FetchPurpose::Edit,
+    };
+    assert_eq!(job.op_type(), file_op::FETCH_FOR_EDIT);
+    assert_eq!(job.lane(), JobLane::Concurrent);
+    assert_eq!(
+        file_op::completion_route(file_op::FETCH_FOR_EDIT),
+        file_op::CompletionRoute::GenericNoRefresh
+    );
+
+    let (result, _) = run(&job, &AtomicBool::new(false), &|_| {});
+    assert!(result.is_ok(), "{result:?}");
+
+    assert_eq!(std::fs::read(&dest).unwrap(), content);
+    assert!(
+        !std::fs::metadata(&dest).unwrap().permissions().readonly(),
+        "編集用は読み取り専用にしない"
+    );
+    let expected: [u8; 32] = Sha256::digest(&content).into();
+    assert_eq!(digest.get(), Some(&expected), "内容の SHA-256 が返ること");
+}
+
+/// 編集の書き戻し（#1458）は、**取得に使った項目のパスそのもの**へ写しの内容を書く。
+/// 宛先を「フォルダー＋名前」で組み直す実装（転送への回り道）だと、Google Drive の同名
+/// ファイルで別の実体へ書く（PR#2568 レビュー P1）——書いた先が項目のパスでなければ落ちる。
+/// 完了で一覧を読み直す（`Generic`）ことも見る。
+#[test]
+fn edit_write_back_writes_to_the_item_path_itself() {
+    use crate::tests::mocks::MockFileSystem;
+    use crate::tests::mocks::file_system_mock::CallLog;
+
+    let temp = tempfile::tempdir().unwrap();
+    let content: Vec<u8> = (0..300 * 1024).map(|i| (i % 253) as u8).collect();
+    let snapshot = write(temp.path(), "edit.txt", &content);
+    let remote = Arc::new(MockFileSystem::new(vec![]));
+    let item = PathBuf::from("gdrive://FILE_B");
+    let job = EditWriteBackJob {
+        source: snapshot,
+        dest_fs: remote.clone(),
+        dest_path: item.clone(),
+        name: "edit.txt".to_string(),
+    };
+    assert_eq!(job.op_type(), file_op::EDIT_WRITE_BACK);
+    assert_eq!(job.lane(), JobLane::Concurrent);
+    assert_eq!(
+        file_op::completion_route(file_op::EDIT_WRITE_BACK),
+        file_op::CompletionRoute::Generic
+    );
+
+    let token = AtomicBool::new(false);
+    let seen: Mutex<Vec<ProgressInfo>> = Mutex::new(Vec::new());
+    let result = {
+        let record = |info: ProgressInfo| seen.lock().unwrap().push(info);
+        let progress: &(dyn Fn(ProgressInfo) + Send + Sync) = &record;
+        let ui = crate::domain::job_ui::NoopJobUiDelegate;
+        let ctx = JobContext {
+            job_id: JobId::from_raw(0),
+            progress,
+            cancellation_token: &token,
+            ui: &ui,
+            archive_password: None,
+            transfer_undo: std::cell::RefCell::new(None),
+            transfer_report: std::cell::RefCell::new(None),
+        };
+        job.execute(&ctx)
+    };
+    assert!(result.is_ok(), "{result:?}");
+
+    assert_eq!(remote.get_write_data(&item), Some(content.clone()));
+    let writes: Vec<_> = remote
+        .get_calls()
+        .into_iter()
+        .filter(|c| matches!(c, CallLog::OpenWrite(..)))
+        .collect();
+    assert_eq!(
+        writes,
+        vec![CallLog::OpenWrite(item, Some(content.len() as u64))],
+        "項目のパスへ 1 回だけ書くべき"
+    );
+    let last = seen.into_inner().unwrap().pop().unwrap();
+    assert_eq!(
+        (last.processed_items, last.processed_bytes),
+        (1, content.len() as u64)
     );
 }

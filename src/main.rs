@@ -583,6 +583,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if removed > 0 {
             log::info!("差分ツールの古い一時ファイルを {removed} 件のセッション分消した");
         }
+        // リモート編集（#1458）の一時コピー。セッションの終わりに消すが、書き戻していない
+        // 編集が残っていたものは残してある（利用者の編集がそこにしか無い）。差分用より長く
+        // 待ってから消す。編集中のセッションはプロセスごとに作り直すので、起動直後のここには
+        // まだ無い。
+        let removed = diff_temp::sweep_stale(
+            &diff_temp::edit_root(),
+            std::time::SystemTime::now(),
+            diff_temp::EDIT_STALE_AFTER,
+        );
+        if removed > 0 {
+            log::info!("リモート編集の古い一時コピーを {removed} 件のセッション分消した");
+        }
     });
 
     // 常駐運用（#1441）の反映（上、窓を建てる前）で失敗した項目を `ConfigLoadFailed` と同じく

@@ -917,6 +917,24 @@ pub unsafe fn handle(
                 }
             }
 
+            AppMessage::RemoteEditSaved { id, hash } => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    crate::presentation::windows::window_state::RemoteEditController::on_saved(
+                        state, hwnd, id, hash,
+                    );
+                }
+            }
+
+            AppMessage::RemoteEditProcessExited { id, hash } => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    crate::presentation::windows::window_state::RemoteEditController::on_process_exit(
+                        state, hwnd, id, hash,
+                    );
+                }
+            }
+
             AppMessage::TagSweepFinished(keys) => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };
@@ -2072,6 +2090,11 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::BulkEditConfirm { plan } => {
                 crate::presentation::windows::window_state::FileExecuteController::confirm_bulk_edit_and_run(
                     hwnd, *plan,
+                )
+            }
+            Kind::RemoteEditUpload { id, hash } => {
+                crate::presentation::windows::window_state::RemoteEditController::confirm_upload(
+                    hwnd, id, hash,
                 )
             }
             Kind::UserCommandPrompt { plan } => {

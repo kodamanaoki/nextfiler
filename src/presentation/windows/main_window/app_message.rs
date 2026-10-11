@@ -436,6 +436,20 @@ pub enum AppMessage {
     /// `post_app_message` で載せる。UI 側はクリックでリリースページを開くトーストを出す。
     UpdateAvailable(crate::domain::update_check::ReleaseInfo),
 
+    /// リモート編集（#1458）の一時コピーが保存された。監視スレッドが内容のハッシュを取って
+    /// 投函する（大きなファイルのハッシュを UI スレッドで取らない）。
+    RemoteEditSaved {
+        id: crate::presentation::windows::window_state::remote_edit_controller::RemoteEditId,
+        hash: crate::application::remote_edit::ContentHash,
+    },
+    /// リモート編集（#1458）のエディターのプロセスが終わった。`hash` は終了時点の一時コピーの
+    /// 内容（読めなければ `None`）——終了の直前の保存は、まとめ待ちのある保存の通知より先に
+    /// 届きうるので、終了の側でも内容を運ぶ。
+    RemoteEditProcessExited {
+        id: crate::presentation::windows::window_state::remote_edit_controller::RemoteEditId,
+        hash: Option<crate::application::remote_edit::ContentHash>,
+    },
+
     /// 実体が見つからないタグ付与の走査が終わった（#1319）。中身は**落としてよいキー**。
     ///
     /// 走査（`FileSystem::exists`）を背景スレッドへ出すのは、到達できない NAS で 1 件が数十秒
@@ -797,6 +811,11 @@ pub enum ModalDialogKind {
     /// 起動の計画は押した時点で確定済み。配送先は訊いて起動するだけで `WindowState` を要らない。
     BulkEditConfirm {
         plan: Box<crate::presentation::windows::window_state::file_execute_controller::EditPlan>,
+    },
+    /// リモート編集（#1458）の書き戻しの確認。`hash` は尋ねている内容（判定が待つ内容と一致する）。
+    RemoteEditUpload {
+        id: crate::presentation::windows::window_state::remote_edit_controller::RemoteEditId,
+        hash: crate::application::remote_edit::ContentHash,
     },
     /// ユーザーコマンドの起動前の問い合わせ——`$I` の入力（#1537）と、項目ごとの繰り返しの件数確認（#1345）。投函は #1957。
     ///

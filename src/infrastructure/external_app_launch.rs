@@ -48,9 +48,11 @@
 //! アプリでは使い方の表示だけが出る——どちらも「押したのに何も起きなかった」に見える。
 
 use crate::domain::error::AppError;
-use crate::infrastructure::process_launch::{push_quoted, spawn_detached};
-use std::path::PathBuf;
+use crate::infrastructure::process_launch::{push_quoted, spawn_detached, spawn_tracked};
+use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::PROCESS_CREATION_FLAGS;
+use windows::core::Owned;
 
 const SPACE: u16 = b' ' as u16;
 
@@ -125,6 +127,32 @@ pub fn open_in_external_app(command: &str, paths: &[PathBuf]) -> Result<(), AppE
 fn launch(command: &str, paths: &[PathBuf]) -> windows::core::Result<()> {
     let mut command_line = command_line_for(command, paths);
     spawn_detached(&mut command_line, None, PROCESS_CREATION_FLAGS(0))
+}
+
+/// 登録済みの外部アプリ `command` で `path` 1 本を開き、**プロセスのハンドルを返す**（#1458）。
+///
+/// リモートファイルの編集（一時フォルダーへ取得したコピーをエディターで開く）で、エディターの
+/// 終了を待ってセッションを締めるために使う。組み立て（前置き規約・引用）は
+/// [`open_in_external_app`] と共有し、最後の起動だけが `spawn_tracked` に変わる。
+///
+/// 返るハンドルが指すのは**起動したプロセス**で、既存のウィンドウへ引き渡して即座に終わる
+/// アプリ（単一インスタンスのエディター）では、ユーザーが編集を終える前に終了する。呼び出し側は
+/// 終了を「編集の終わり」と決め打たず、保存の検知（ファイル監視）を主にすること。
+///
+/// 失敗の写し方は [`open_in_external_app`] と同じ（[`AppError::ExternalOpenFailed`]）。
+pub fn open_in_external_app_tracked(command: &str, path: &Path) -> Result<Owned<HANDLE>, AppError> {
+    let paths = [path.to_path_buf()];
+    let mut command_line = command_line_for(command, &paths);
+    match spawn_tracked(&mut command_line, None, PROCESS_CREATION_FLAGS(0)) {
+        Ok(process) => {
+            log::info!("open_in_external_app_tracked: {command} で起動");
+            Ok(process)
+        }
+        Err(error) => {
+            log::warn!("open_in_external_app_tracked: {command} を起動できず ({error})");
+            Err(AppError::ExternalOpenFailed(command.to_string()))
+        }
+    }
 }
 
 #[cfg(test)]

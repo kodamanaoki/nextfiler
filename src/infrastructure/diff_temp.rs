@@ -11,6 +11,11 @@
 //! - ファイル名は**表示名を保つ**（差分ツールの見出しと、拡張子による構文強調のため）。
 //!   ただし表示名は仮想 FS 由来なので、そのままパスへ連結しない（[`sanitize_file_name`]）。
 //!
+//! # 編集用のルート
+//!
+//! リモートファイルの編集（#1458）は同じ仕組みを別のルート（[`edit_root`] =
+//! `%TEMP%\nextfiler-edit`）で使う。掃く期限だけが違う（[`EDIT_STALE_AFTER`]）。
+//!
 //! # 後始末
 //!
 //! 差分ツールがいつ閉じられたかは分からない（WinMerge は既存のプロセスへ引き渡して即座に終わる
@@ -26,6 +31,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// `%TEMP%` の下に作る置き場所の名前。
 const ROOT_NAME: &str = "nextfiler-diff";
+
+/// 編集用の置き場所の名前（#1458）。差分用（24 時間で掃く）と分けるのは、編集は
+/// エディターで数日開きっぱなしになりうるため、掃く期限（[`EDIT_STALE_AFTER`]）が違うから。
+const EDIT_ROOT_NAME: &str = "nextfiler-edit";
 
 /// これより古いセッションは起動時に消す。
 pub const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -55,6 +64,18 @@ impl DiffSlot {
 pub fn root() -> PathBuf {
     std::env::temp_dir().join(ROOT_NAME)
 }
+
+/// 編集用の置き場所の根（`%TEMP%\nextfiler-edit`、#1458）。
+///
+/// セッションの切り方・名前の安全化・掃き出しは差分用と同じ関数（root を引数に取る）を使う。
+pub fn edit_root() -> PathBuf {
+    std::env::temp_dir().join(EDIT_ROOT_NAME)
+}
+
+/// 編集用のセッションを掃く期限（7 日）。編集中のファイルは保存のたびに更新されるが、
+/// セッションのディレクトリ自体の更新日時は動かないので、差分用の 24 時間では長く開いた
+/// エディターの下から消しかねない。
+pub const EDIT_STALE_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// 新しいセッションのディレクトリのパスを決める（作成はしない）。
 ///
@@ -234,7 +255,7 @@ pub fn sweep_stale(root: &Path, now: SystemTime, max_age: Duration) -> usize {
         }
         match remove_session(&path) {
             Ok(()) => removed += 1,
-            Err(e) => log::info!("差分ツールの一時ファイルを消せない（次回再試行）: {path:?}: {e}"),
+            Err(e) => log::info!("一時ファイルを消せない（次回再試行）: {path:?}: {e}"),
         }
     }
     removed
@@ -243,6 +264,15 @@ pub fn sweep_stale(root: &Path, now: SystemTime, max_age: Duration) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 編集用の根は差分用と別の場所（#1458）。差分用の 24 時間の掃き出しが編集中のコピーを
+    /// 消さないための分離なので、末尾の名前と期限の差を固定する。
+    #[test]
+    fn edit_root_is_separate_from_the_diff_root() {
+        assert!(edit_root().ends_with("nextfiler-edit"));
+        assert_ne!(edit_root(), root());
+        assert!(EDIT_STALE_AFTER > STALE_AFTER);
+    }
 
     #[test]
     fn sanitize_keeps_ordinary_names() {

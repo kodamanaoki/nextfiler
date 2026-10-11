@@ -124,6 +124,8 @@ enum EditAction {
     Launch(EditPlan),
     /// 開けない理由をトーストで知らせる。
     Warn(EditBlocked),
+    /// リモートの 1 件を一時フォルダーへ取得して編集する（#1458）。
+    Remote(super::remote_edit_controller::RemoteEditRequest),
     /// 対象そのものが無い（フォーカス行なし／選択が空）。コマンドは無効化済みなので黙って戻る。
     Nothing,
 }
@@ -196,8 +198,10 @@ enum EditBlocked {
     IsDirectory,
     /// ごみ箱の中の項目（#1672）。素通しすると削除済みファイルがエディターで開く。
     InRecycleBin,
-    /// 置き場所の FS が対象を外部へ渡せない（クラウド／接続型／アーカイブ／疑似 FS）。
-    /// 検索結果（`search://`）は基底へ委譲されるのでここには落ちない（#1278）。
+    /// 置き場所の FS が対象を外部へ渡せない（OS シェルの名前空間を明示指定のエディターへ
+    /// 渡そうとした等）。クラウド／接続型／書庫は #1458 で取得して編集する側
+    /// （[`EditAction::Remote`]）へ回るので、ここには落ちない。検索結果（`search://`）は
+    /// 基底へ委譲されるのでここには落ちない（#1278）。
     ///
     /// **見る条件は開き方で変わる**（#1490）。`edit` 動詞は FS 自身が実行するので
     /// 「OS シェルへパスを渡せるか」（`as_shell_actionable`）で足りるが、明示指定のエディターは
@@ -215,6 +219,11 @@ enum EditBlocked {
     /// [`NotShellActionable`](Self::NotShellActionable) と分けるのは、利用者に返す理由が
     /// 違うから——「ローカルファイルだけです」は解決できなかった行への案内にならない。
     Unresolvable,
+    /// リモートの項目を含む複数選択（#1458）。リモート編集は 1 件ずつ監視・確認する。
+    RemoteMultiple,
+    /// リモートだが書き戻せない（書庫などの置き場所・Google ネイティブ形式などバイト列の実体を
+    /// 持たない項目、#1458）。編集しても保存の行き先が無い。
+    NotWritable,
 }
 
 pub struct FileExecuteController;
@@ -277,7 +286,16 @@ impl FileExecuteController {
                 EditBlocked::Unresolvable => {
                     Self::notify_error(window, &AppError::ExternalOpenUnavailable);
                 }
+                EditBlocked::RemoteMultiple => {
+                    Self::show_warning(state, crate::fl!("toast-edit-remote-multiple"));
+                }
+                EditBlocked::NotWritable => {
+                    Self::show_warning(state, crate::fl!("toast-edit-not-writable"));
+                }
             },
+            EditAction::Remote(request) => {
+                super::RemoteEditController::start(state, request);
+            }
             EditAction::Nothing => {}
         }
     }
@@ -458,6 +476,42 @@ impl FileExecuteController {
             targets.push(resolved);
         }
 
+        // リモート（クラウド／接続型／S3／書庫）の項目は、一時フォルダーへ取得して編集し、
+        // 保存を書き戻す（#1458）。「リモート」の述語は差分ツールの取得（`DiffController::
+        // resolve_side`）と同じ——ローカル実体でもなく、OS シェルの名前空間（自前の
+        // `as_shell_actionable` を持つ FS。`open_read` を持たない）でもないもの。
+        if let Some(index) = targets
+            .iter()
+            .position(|(fs, _)| Self::is_fetchable_remote(state, fs.as_ref()))
+        {
+            // セッションは 1 件ずつ監視・確認するので、複数をまとめては始めない（どの確認が
+            // どのファイルのものかを取り違えさせない）。ローカルと混ざった選択も同じ理由で断る。
+            if targets.len() > 1 {
+                return EditAction::Warn(EditBlocked::RemoteMultiple);
+            }
+            let (fs, path) = targets.swap_remove(index);
+            // 書き戻せない置き場所（書庫など）では、編集しても保存の行き先が無い。
+            if fs.as_writable().is_none() {
+                return EditAction::Warn(EditBlocked::NotWritable);
+            }
+            let item = &files[0];
+            // バイト列の実体を持たない項目（Google ネイティブ形式・Box のブックマーク）は、
+            // 取得しても書き出した別形式（docx 等）か URL で、書き戻すと元の項目の位置へ
+            // それを上書きすることになる。
+            if item.subkind.is_some() {
+                return EditAction::Warn(EditBlocked::NotWritable);
+            }
+            let location = Self::remote_edit_location(state, pane_index, item);
+            return EditAction::Remote(super::remote_edit_controller::RemoteEditRequest {
+                fs,
+                path,
+                name: item.name.clone(),
+                size: item.size,
+                location,
+                command,
+            });
+        }
+
         let method = match command {
             Some(command) => {
                 if targets.iter().any(|(fs, _)| {
@@ -508,6 +562,56 @@ impl FileExecuteController {
             method,
             confirm_from,
         })
+    }
+
+    /// リモート編集の確認に出す置き場所（項目の親フォルダー, #1458）。分からなければ `None`。
+    ///
+    /// **表示にだけ使う。** 書き戻し先は取得に使った項目のパスそのもの（ID 方式の FS ならその
+    /// 実体）なので、ここが決まらなくても編集は始められる——断ると、クラウドの検索結果から
+    /// 編集できなくなる（PR#2568 レビュー P2）。
+    ///
+    /// - 普通のフォルダー一覧: 項目の親は**表示中のフォルダーそのもの**。項目のパスから逆算
+    ///   しない——ID 方式の FS（Google Drive / Box）の項目は `gdrive://{fileId}` という親を
+    ///   含まない形で、`parent()` は「クラウドドライブ」セクション（`cloud://`）になる。
+    /// - 検索結果: 行が運ぶ所在を引く既存の親解決（[`search_hit_parent`]。基点直下なら基点、
+    ///   配下なら `relative_dir` の所在）。
+    /// - それ以外（横断集約・再帰列挙の行）: 項目のパスから引き、ID 方式で区間が 1 つしか
+    ///   無いものは分からない。
+    ///
+    /// [`search_hit_parent`]: crate::application::navigator::search_hit_parent
+    fn remote_edit_location(
+        state: &WindowState,
+        pane_index: usize,
+        item: &crate::domain::FileItem,
+    ) -> Option<VirtualPath> {
+        let current = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)?
+            .get_current_path();
+        if current.is_search() {
+            return crate::application::navigator::search_hit_parent(current, item);
+        }
+        if !crate::application::navigator::is_cross_fs_listing(current)
+            && item.relative_dir.is_none()
+        {
+            return Some(current.clone());
+        }
+        match VirtualPath::from_string(&item.path.to_string_lossy()) {
+            VirtualPath::GoogleDrive { segments } | VirtualPath::Box { segments }
+                if segments.len() <= 1 =>
+            {
+                None
+            }
+            path => path.parent(),
+        }
+    }
+
+    /// 取得して編集する対象か（#1458）。ローカル実体でも OS シェルの名前空間でもない FS。
+    fn is_fetchable_remote(state: &WindowState, fs: &dyn crate::domain::FileSystem) -> bool {
+        !crate::domain::file_system::is_same_shell_backend(fs, state.services.file_system.as_ref())
+            && fs.as_shell_actionable().is_none()
     }
 
     /// `E` が開く対象の並び（#1490）。
@@ -3081,6 +3185,9 @@ mod tests {
                 }
             },
             EditAction::Warn(reason) => panic!("起動すべき: {reason:?}"),
+            EditAction::Remote(request) => {
+                panic!("起動すべき: リモート編集と判定された（{:?}）", request.path)
+            }
             EditAction::Nothing => panic!("起動すべき: 対象なしと判定された"),
         }
     }
@@ -3168,16 +3275,188 @@ mod tests {
         focus_item(&mut state, recycle_bin_item());
         assert_eq!(refusal(&mut state), Some(EditBlocked::InRecycleBin));
 
-        // シェルへ渡せない FS（クラウド／接続型／アーカイブ／疑似 FS）。
-        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        // ローカル実体でない OS シェルの名前空間を、明示指定のエディターへ渡そうとした。
+        // クラウド／接続型／書庫は #1458 で取得して編集する側へ回るので、この理由に残るのは
+        // シェル能力を持つ別の FS（`shell:` の名前空間など）だけ。
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
         let mut state = create_test_state_with_fs(pane_fs);
         state.services.file_system = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        set_editor(&mut state, Some("code.exe"), None, None);
         focus_item(&mut state, file_item("a.txt"));
         assert_eq!(
             refusal(&mut state),
             Some(EditBlocked::NotShellActionable),
             "アプリのローカル FS がシェル能力を持っていても、ペインの FS で決めるべき"
         );
+    }
+
+    /// ペインを `fs` の置かれた非ローカルのフォルダー（`sftp://host/dir`）へ移す（#1458）。
+    fn remote_state(fs: Arc<dyn crate::domain::FileSystem>) -> WindowState {
+        remote_state_at(fs, VirtualPath::from_string("sftp://host/dir"))
+    }
+
+    /// ペインを `fs` の置かれた非ローカルのフォルダー `path` へ移す（#1458）。
+    fn remote_state_at(fs: Arc<dyn crate::domain::FileSystem>, path: VirtualPath) -> WindowState {
+        use crate::application::navigator::{NavCommit, NavKind};
+
+        let mut state = local_state();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .begin_navigation(NavCommit {
+                path,
+                fs,
+                kind: NavKind::Push,
+                target_name: None,
+            });
+        state
+    }
+
+    /// ID で項目を指す FS（Google Drive）の項目は、パスに親を含まない（`gdrive://{fileId}`）。
+    /// 書き戻し先は**その ID そのもの**（名前で引き直すと同名の別ファイルへ書く）で、確認に
+    /// 出す場所は表示中のフォルダー——項目のパスから逆算すると「クラウドドライブ」
+    /// セクション（`cloud://`）になる。
+    #[test]
+    fn remote_edit_writes_to_the_item_itself_for_an_id_based_fs() {
+        use crate::presentation::windows::window_state::pane_test_support::gd_path;
+
+        let folder = gd_path(&[("root", "My Drive"), ("FOLDER", "Work")]);
+        let mut state = remote_state_at(Arc::new(MockFileSystem::new(vec![])), folder.clone());
+        focus_item(
+            &mut state,
+            crate::domain::FileItem::new(
+                "a.txt".to_string(),
+                PathBuf::from("gdrive://FILEID"),
+                crate::domain::FileType::File,
+                1,
+                None,
+                0,
+            ),
+        );
+
+        match FileExecuteController::edit_action(&mut state, 0) {
+            EditAction::Remote(request) => {
+                assert_eq!(request.path, PathBuf::from("gdrive://FILEID"));
+                assert_eq!(request.location, Some(folder));
+            }
+            EditAction::Warn(reason) => panic!("リモート編集にすべき: {reason:?}"),
+            _ => panic!("リモート編集にすべき"),
+        }
+    }
+
+    /// クラウド（Google Drive）の検索結果の行は単一区間のパス（`gdrive://{id}`）で、項目の
+    /// パスからは親が出ない。断ったら落ちる（書き戻し先は項目そのもので、場所は表示にしか
+    /// 使わない）。場所は行が運ぶ所在から引く——基点直下なら検索の基点（PR#2568 レビュー P2）。
+    #[test]
+    fn remote_edit_accepts_a_cloud_search_hit_and_shows_its_parent() {
+        use crate::application::navigator::{NavCommit, NavKind};
+        use crate::domain::virtual_path::SearchQuery;
+        use crate::presentation::windows::window_state::pane_test_support::gd_path;
+
+        let base = gd_path(&[("root", "My Drive"), ("FOLDER", "Work")]);
+        let mut state = local_state();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .begin_navigation(NavCommit {
+                path: VirtualPath::Search {
+                    base: Box::new(base.clone()),
+                    query: Box::new(SearchQuery::new("a")),
+                },
+                fs: Arc::new(MockFileSystem::new(vec![])),
+                kind: NavKind::Push,
+                target_name: None,
+            });
+        focus_item(
+            &mut state,
+            crate::domain::FileItem::new(
+                "a.txt".to_string(),
+                PathBuf::from("gdrive://FILEID"),
+                crate::domain::FileType::File,
+                1,
+                None,
+                0,
+            ),
+        );
+
+        match FileExecuteController::edit_action(&mut state, 0) {
+            EditAction::Remote(request) => {
+                assert_eq!(request.path, PathBuf::from("gdrive://FILEID"));
+                assert_eq!(request.location, Some(base));
+            }
+            EditAction::Warn(reason) => panic!("リモート編集にすべき: {reason:?}"),
+            _ => panic!("リモート編集にすべき"),
+        }
+    }
+
+    /// バイト列の実体を持たない項目（Google ネイティブ形式）は取得を始めずに断る。始めると、
+    /// 書き出した docx を元の文書の位置へ上書きで書き戻すことになる。
+    #[test]
+    fn edit_action_refuses_a_google_native_document() {
+        let mut state = remote_state(Arc::new(MockFileSystem::new(vec![])));
+        let mut item = remote_item("memo");
+        item.subkind = Some(crate::domain::file_system::ItemSubkind::GoogleNative(
+            crate::domain::google_export::GoogleNativeKind::Document,
+        ));
+        focus_item(&mut state, item);
+        assert_eq!(refusal(&mut state), Some(EditBlocked::NotWritable));
+    }
+
+    fn remote_item(name: &str) -> crate::domain::FileItem {
+        crate::domain::FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("sftp://host/dir/{name}")),
+            crate::domain::FileType::File,
+            42,
+            None,
+            0,
+        )
+    }
+
+    /// 書き込める非ローカルの 1 件は、取得して編集する計画になる（#1458）。書き戻し先は
+    /// 項目の親で、明示指定のエディターも運ぶ。従来どおり「ローカルファイルだけです」で
+    /// 断ったら、リモート編集の入口が塞がっている。
+    #[test]
+    fn edit_action_plans_remote_for_writable_connection_fs() {
+        let mut state = remote_state(Arc::new(MockFileSystem::new(vec![])));
+        set_editor(&mut state, Some("code.exe"), None, None);
+        focus_item(&mut state, remote_item("a.txt"));
+
+        match FileExecuteController::edit_action(&mut state, 0) {
+            EditAction::Remote(request) => {
+                assert_eq!(request.path, PathBuf::from("sftp://host/dir/a.txt"));
+                assert_eq!(request.name, "a.txt");
+                assert_eq!(request.size, 42);
+                assert_eq!(
+                    request.location,
+                    Some(VirtualPath::from_string("sftp://host/dir"))
+                );
+                assert_eq!(request.command.as_deref(), Some("code.exe"));
+            }
+            EditAction::Warn(reason) => panic!("リモート編集にすべき: {reason:?}"),
+            _ => panic!("リモート編集にすべき"),
+        }
+    }
+
+    /// 書き戻せない置き場所（書庫など）は取得を始めずに断る（#1458）。始めると、編集した
+    /// 内容の行き先が無いまま利用者に保存させることになる。
+    #[test]
+    fn edit_action_refuses_archive_as_not_writable() {
+        let mut state = remote_state(Arc::new(
+            crate::tests::mocks::file_system_mock::MockReadOnlyFs(MockFileSystem::new(vec![])),
+        ));
+        focus_item(&mut state, remote_item("a.txt"));
+        assert_eq!(refusal(&mut state), Some(EditBlocked::NotWritable));
+    }
+
+    /// リモートを含む複数選択は 1 件も始めない（#1458）。セッションごとに確認が出るので、
+    /// まとめて始めるとどの確認がどのファイルのものか取り違えさせる。
+    #[test]
+    fn edit_action_refuses_multi_with_remote() {
+        let mut state = remote_state(Arc::new(MockFileSystem::new(vec![])));
+        set_editor(&mut state, None, Some("together"), None);
+        check_items(&mut state, vec![remote_item("a.txt"), remote_item("b.txt")]);
+        assert_eq!(refusal(&mut state), Some(EditBlocked::RemoteMultiple));
     }
 
     /// フォーカス行が無ければ何もしない（トーストも出さない）。
@@ -3300,15 +3579,25 @@ mod tests {
         );
     }
 
-    /// 基底がクラウドの検索は従来どおり弾く（#1278 と同じ観点）。
+    /// 基底がクラウドの検索は、ローカルとしては開かず取得して編集する（#1458）。
+    ///
+    /// `SearchFileSystem` は読み出し・書き込み・シェル能力をすべて基底へ委譲するので、基底が
+    /// 非ローカルなら検索結果も「リモート」で、書き戻しも基底へ届く。#1278 の観点（基底で
+    /// 決める）はそのままで、行き先がローカル起動からリモート編集へ変わった。
     #[test]
-    fn edit_action_still_refuses_a_search_over_a_non_local_filesystem() {
+    fn edit_action_plans_remote_for_a_search_over_a_non_local_filesystem() {
         let cloud = Arc::new(MockFileSystem::new(vec![]).web_openable());
         let app = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
         let mut state = search_state(cloud, app);
         focus_item(&mut state, found_item(r"C:\docs\a.txt"));
 
-        assert_eq!(refusal(&mut state), Some(EditBlocked::NotShellActionable));
+        assert!(
+            matches!(
+                FileExecuteController::edit_action(&mut state, 0),
+                EditAction::Remote(_)
+            ),
+            "基底が非ローカルの検索結果はリモート編集にすべき"
+        );
     }
 
     /// ごみ箱の項目は編集しない（#1672 / #1886）。
