@@ -36,7 +36,7 @@ pub(crate) mod render;
 pub(crate) mod session;
 pub(crate) mod window;
 
-use windows::Win32::Foundation::{COLORREF, HWND};
+use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::HMENU;
 
 use crate::presentation::theme::{ColorTokens, Theme};
@@ -177,14 +177,18 @@ impl PopupItem {
 ///
 /// `lazy` は [`PopupItemKind::LazySubmenu`] の中身の供給側（#1359）。遅延項目を持たない
 /// メニューは `None` を渡す（遅延項目があるのに `None` なら、その項目は開かない）。
+///
+/// `exclude` は覆ってはいけない画面矩形（`TPMPARAMS.rcExclude` 相当、#2558）。押したコントロールの
+/// 下端へ出すドロップダウンが渡す。カーソル位置へ出すメニューは `None`。
 pub unsafe fn track(
     items: &[PopupItem],
     style: MenuPopupStyle,
     owner: HWND,
     anchor: (i32, i32),
+    exclude: Option<RECT>,
     lazy: Option<&dyn LazySubmenuSource>,
 ) -> Option<usize> {
-    unsafe { session::run(items, style, owner, anchor, lazy) }
+    unsafe { session::run(items, style, owner, anchor, exclude, lazy) }
 }
 
 /// 項目の文言を測る／描くときの `DT_*` フラグ。

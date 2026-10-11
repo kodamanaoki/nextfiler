@@ -158,7 +158,8 @@ impl PopupLayout {
 
 /// 項目の並びとテキスト幅からレイアウトを決める。
 ///
-/// `max_height` は作業領域から決まるウィンドウ高さの上限。これを超えるとスクロール扱いになる。
+/// `max_height` はウィンドウ高さの上限。これを超えるとスクロール扱いになる。ルートでは
+/// [`root_max_height`]（除外矩形が無ければ作業領域の高さ）、サブメニューでは作業領域の高さが来る。
 pub(crate) fn compute_layout(items: &[ItemMetrics], m: Metrics, max_height: i32) -> PopupLayout {
     let mut width = m.min_width;
     for item in items {
@@ -355,7 +356,19 @@ pub(crate) fn find_by_mnemonic(
 /// カーソル位置の右下へ置き、右／下で作業領域を越えるときは反対側へ**反転**させる
 /// （Explorer と同じ。単に内側へ寄せるとカーソルがメニューの下に隠れる）。反転しても
 /// 収まらないときは作業領域の内側へクランプする。
-pub(crate) fn place_root(anchor: (i32, i32), size: (i32, i32), work: RECT) -> (i32, i32) {
+///
+/// `exclude` は**覆ってはいけない矩形**（`TrackPopupMenuEx` の `TPMPARAMS.rcExclude` 相当、#2558）。
+/// ドロップダウンのように anchor が押したコントロールの下端にあるとき、上へ反転する基準を
+/// anchor ではなくその上端にする。anchor 基準のままだとポップアップの下端がコントロールの
+/// 下端に揃って重なり、押下で開くドライブバーでは**開いた押下の離しが項目の上に落ちて**
+/// 押しただけで項目が実行される。高さは [`root_max_height`] で上下の広い側に収めておくこと
+/// （収まっていないとクランプで結局重なる）。
+pub(crate) fn place_root(
+    anchor: (i32, i32),
+    size: (i32, i32),
+    work: RECT,
+    exclude: Option<RECT>,
+) -> (i32, i32) {
     let (w, h) = size;
     let mut x = anchor.0;
     let mut y = anchor.1;
@@ -363,12 +376,30 @@ pub(crate) fn place_root(anchor: (i32, i32), size: (i32, i32), work: RECT) -> (i
         x = anchor.0 - w;
     }
     if y + h > work.bottom {
-        y = anchor.1 - h;
+        y = exclude.map_or(anchor.1, |r| r.top) - h;
     }
     (
         x.clamp(work.left, (work.right - w).max(work.left)),
         y.clamp(work.top, (work.bottom - h).max(work.top)),
     )
+}
+
+/// ルートポップアップに許す高さの上限（device px）。これを超えるメニューはスクロールさせる。
+///
+/// 除外矩形が無ければ作業領域の高さ。あれば、その下と上の余白のうち広い側の高さ——
+/// [`place_root`] は下に収まらないときだけ上へ出すので、上限が広い側に収まっていれば
+/// どちらへ出ても除外矩形に重ならない（#2558）。除外矩形が作業領域をほぼ塞いで両側とも
+/// 余白が無いときは、重なりを避けようがないので作業領域の高さへ戻す。広い側でも
+/// [`compute_layout`] の下限（矢印帯 2 本＋1 段）に満たないときは下限が勝つので、そこでも
+/// 重なりうる（島 1 つぶんの高さでは広い側が作業領域の半分を下回らないので、ドライブバーでは
+/// 起きない）。
+pub(crate) fn root_max_height(work: RECT, exclude: Option<RECT>) -> i32 {
+    let full = work.bottom - work.top;
+    let Some(r) = exclude else {
+        return full;
+    };
+    let side = (work.bottom - r.bottom).max(r.top - work.top);
+    if side > 0 { side.min(full) } else { full }
 }
 
 /// サブメニューの左上位置（スクリーン座標）を決める。
@@ -694,21 +725,79 @@ mod tests {
     fn the_popup_flips_instead_of_sliding_when_it_would_leave_the_work_area() {
         let w = work(0, 0, 1000, 800);
         // 余裕があるならカーソルの右下。
-        assert_eq!(place_root((100, 100), (200, 300), w), (100, 100));
+        assert_eq!(place_root((100, 100), (200, 300), w, None), (100, 100));
         // 右で溢れるならカーソルの左へ反転する（ずらすだけだとカーソルが覆われる）。
-        assert_eq!(place_root((950, 100), (200, 300), w), (750, 100));
+        assert_eq!(place_root((950, 100), (200, 300), w, None), (750, 100));
         // 下で溢れるならカーソルの上へ反転する。
-        assert_eq!(place_root((100, 700), (200, 300), w), (100, 400));
+        assert_eq!(place_root((100, 700), (200, 300), w, None), (100, 400));
         // 反転しても入らないときは作業領域の内側へクランプする。
-        assert_eq!(place_root((100, 100), (200, 900), w), (100, 0));
+        assert_eq!(place_root((100, 100), (200, 900), w, None), (100, 0));
     }
 
     #[test]
     fn the_popup_respects_a_work_area_that_does_not_start_at_the_origin() {
         // 副モニターが左や上にある配置（負の座標）でクランプが効くこと。
         let w = work(-1920, -100, 0, 980);
-        assert_eq!(place_root((-100, 900), (200, 300), w), (-300, 600));
-        assert_eq!(place_root((-1900, -90), (200, 300), w), (-1900, -90));
+        assert_eq!(place_root((-100, 900), (200, 300), w, None), (-300, 600));
+        assert_eq!(place_root((-1900, -90), (200, 300), w, None), (-1900, -90));
+    }
+
+    /// 作業領域の下端近くにある島（ドライブバー）と、その下端左の anchor。
+    const ISLAND: RECT = RECT {
+        left: 100,
+        top: 650,
+        right: 300,
+        bottom: 700,
+    };
+
+    #[test]
+    fn flipping_up_clears_the_exclude_rect() {
+        let w = work(0, 0, 1000, 800);
+        // 下に入らないので上へ出す。基準は anchor（島の下端）ではなく島の上端（#2558）。
+        // anchor 基準の 400 だと下端 700 が島の下端に揃い、島を丸ごと覆う。
+        assert_eq!(
+            place_root((100, 700), (200, 300), w, Some(ISLAND)),
+            (100, 350)
+        );
+    }
+
+    #[test]
+    fn fitting_below_ignores_the_exclude_rect() {
+        let w = work(0, 0, 1000, 800);
+        // 下に収まるなら除外矩形があっても直下のまま。
+        assert_eq!(
+            place_root((100, 700), (200, 100), w, Some(ISLAND)),
+            (100, 700)
+        );
+    }
+
+    #[test]
+    fn root_max_height_takes_the_larger_side_of_the_exclude_rect() {
+        let w = work(0, 0, 1000, 800);
+        assert_eq!(root_max_height(w, None), 800);
+        // 下 100 / 上 650 なら上の 650。
+        assert_eq!(root_max_height(w, Some(ISLAND)), 650);
+        // 上端近くの島なら下の側。
+        let near_top = work(100, 20, 300, 70);
+        assert_eq!(root_max_height(w, Some(near_top)), 730);
+        // 島が作業領域を塞いで両側とも余白が無いときは作業領域の高さへ戻す。
+        assert_eq!(root_max_height(w, Some(work(0, 0, 1000, 800))), 800);
+    }
+
+    #[test]
+    fn a_tall_menu_stays_off_the_exclude_rect() {
+        let w = work(0, 0, 1000, 800);
+        for island in [ISLAND, work(100, 20, 300, 70), work(100, 380, 300, 430)] {
+            // 作業領域より高いメニューも、上限で切った高さなら島に重ならない。
+            let h = 2000.min(root_max_height(w, Some(island)));
+            let anchor = (island.left, island.bottom);
+            let (_, y) = place_root(anchor, (200, h), w, Some(island));
+            assert!(
+                y + h <= island.top || y >= island.bottom,
+                "島 {:?} に重なった: y={y} h={h}",
+                (island.top, island.bottom)
+            );
+        }
     }
 
     #[test]

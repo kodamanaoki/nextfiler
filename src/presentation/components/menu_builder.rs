@@ -1,11 +1,12 @@
 use windows::Win32::Foundation::COLORREF;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HGDIOBJ};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateMenu, CreatePopupMenu, HMENU, IDC_ARROW, LoadCursorW, MENU_ITEM_FLAGS,
     MENUITEMINFOW, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MIIM_BITMAP, SetCursor, SetMenuItemInfoW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu,
+    TPM_RIGHTBUTTON, TPM_TOPALIGN, TPM_VERTICAL, TPMPARAMS, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu,
+    TrackPopupMenuEx,
 };
 use windows::core::PCWSTR;
 
@@ -99,6 +100,8 @@ pub struct MenuBuilder {
     os_populated: bool,
     /// 遅延サブメニュー（#1359）の中身の供給側（[`with_lazy_source`](Self::with_lazy_source)）。
     lazy_source: Option<std::rc::Rc<dyn LazySubmenuSource>>,
+    /// ポップアップが覆ってはいけない画面矩形（[`with_exclude`](Self::with_exclude), #2558）。
+    exclude: Option<RECT>,
 }
 
 impl MenuBuilder {
@@ -121,6 +124,7 @@ impl MenuBuilder {
             style: None,
             os_populated: false,
             lazy_source: None,
+            exclude: None,
         }
     }
 
@@ -139,6 +143,17 @@ impl MenuBuilder {
     /// ルートのもの。[`add_submenu`](Self::add_submenu) で挿した子のものは引き継がない）。
     pub fn with_lazy_source(mut self, source: std::rc::Rc<dyn LazySubmenuSource>) -> Self {
         self.lazy_source = Some(source);
+        self
+    }
+
+    /// ポップアップが覆ってはいけない画面矩形を与える（#2558。`TPMPARAMS.rcExclude` 相当）。
+    ///
+    /// 押したコントロールの下端へ出すドロップダウンが、そのコントロールの画面矩形を渡す。
+    /// 下に収まらず上へ反転するときに、anchor ではなくこの矩形の上端の上へ出す。渡さないと
+    /// ポップアップがコントロールに重なり、押下で開く経路では開いた押下の離しが項目を実行する。
+    /// カーソル位置へ出すメニューは与えない。
+    pub fn with_exclude(mut self, rect: RECT) -> Self {
+        self.exclude = Some(rect);
         self
     }
 
@@ -386,19 +401,37 @@ impl MenuBuilder {
                     style,
                     window,
                     (x, y),
+                    self.exclude,
                     self.lazy_source.as_deref(),
                 )
             }
         {
             return cmd;
         }
+        let flags = TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
+        if let Some(exclude) = self.exclude {
+            // 標準メニューでも同じ約束を OS に頼む（`TPM_VERTICAL` で、縦に収まらないとき
+            // 除外矩形の上へ出す）。
+            let params = TPMPARAMS {
+                cbSize: std::mem::size_of::<TPMPARAMS>() as u32,
+                rcExclude: exclude,
+            };
+            let cmd = unsafe {
+                TrackPopupMenuEx(
+                    self.h_menu,
+                    (flags | TPM_VERTICAL).0,
+                    x,
+                    y,
+                    window,
+                    Some(&params),
+                )
+            };
+            return cmd.0 as usize;
+        }
         let cmd = unsafe {
             TrackPopupMenu(
                 self.h_menu,
-                TRACK_POPUP_MENU_FLAGS(
-                    (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON)
-                        .0,
-                ),
+                TRACK_POPUP_MENU_FLAGS(flags.0),
                 x,
                 y,
                 Some(0),

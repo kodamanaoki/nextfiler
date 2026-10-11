@@ -280,25 +280,37 @@ unsafe fn open_dropdown(state: &DriveBarState, window: HWND) {
         }
         let mut rc = RECT::default();
         let _ = GetClientRect(window, &mut rc);
-        let mut pt = POINT {
-            x: rc.left,
-            y: rc.bottom,
-        };
-        let _ = ClientToScreen(window, &mut pt);
+        let mut origin = POINT::default();
+        let _ = ClientToScreen(window, &mut origin);
+        let (anchor, island) = dropdown_placement(rc, origin);
+        builder = builder.with_exclude(island);
 
         // ポップアップはモーダルループなので、開くのは `popup_host` へ通す（#1725）。ここは
         // `WindowState` を一切持たない経路（バー自身の状態しか触らない）。
-        let cmd = crate::presentation::windows::window_state::popup_host::open(
-            builder,
-            window,
-            (pt.x, pt.y),
-        );
+        let cmd =
+            crate::presentation::windows::window_state::popup_host::open(builder, window, anchor);
 
         if cmd == 0 {
             return; // キャンセル
         }
         choose_drive(state, window, cmd - 1);
     }
+}
+
+/// ドロップダウンの anchor（島の下端左）と除外矩形（島そのもの）を画面座標で返す。
+///
+/// `client` はバーのクライアント矩形、`origin` はクライアント原点の画面座標。島を除外矩形に
+/// するのは #2558——下に収まらず上へ反転したとき、anchor（島の下端）基準だとポップアップが
+/// 島に重なり、開いた押下の離しが最下段の項目を実行する。anchor は除外矩形から作るので、
+/// 2 つが別々の座標で食い違うことは無い。
+fn dropdown_placement(client: RECT, origin: POINT) -> ((i32, i32), RECT) {
+    let island = RECT {
+        left: origin.x + client.left,
+        top: origin.y + client.top,
+        right: origin.x + client.right,
+        bottom: origin.y + client.bottom,
+    };
+    ((island.left, island.bottom), island)
 }
 
 /// `index` のドライブを選び、親へ通知してそのドライブルートへ移動させる。
@@ -337,7 +349,8 @@ unsafe fn notify_parent(window: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DriveBarAction, context_actions};
+    use super::{DriveBarAction, context_actions, dropdown_placement};
+    use windows::Win32::Foundation::{POINT, RECT};
 
     fn drives() -> Vec<String> {
         vec!["C:\\".to_string(), "E:\\".to_string()]
@@ -385,5 +398,52 @@ mod tests {
         );
         // 範囲外
         assert!(context_actions(&drives(), Some(2), only_e, only_e_subst, none).is_empty());
+    }
+
+    /// ドロップダウンは島を除外矩形にして開く（#2558）。
+    ///
+    /// 下に収まらず上へ反転したとき、除外矩形が無いとポップアップの下端が島の下端に揃って
+    /// 島を覆い、開いた押下の離しが最下段のドライブを実行する（実機の main で、押して離す
+    /// だけで `C:\` から最下段の `P:\` へ移動したのを測った）。配置の計算そのものは
+    /// `popup_menu::layout` のテストが縛るので、ここでは**この入口が島そのものを除外矩形に
+    /// して、同じ組から anchor を取ること**を見る。矩形の値は `dropdown_placement` の表明で、
+    /// 入口がそれを通していることは書き方の側で見る（ポップアップは HWND 無しでは開けない。
+    /// コメントは落とす）。
+    #[test]
+    fn the_dropdown_excludes_its_island() {
+        // クライアント (0,0)-(200,32) が画面 (100,1000) にあるバー。
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 32,
+        };
+        let (anchor, island) = dropdown_placement(client, POINT { x: 100, y: 1000 });
+        // 除外矩形は島の全体（高さ 0 や原点の換算漏れでは上への反転の基準が anchor と同じになる）。
+        assert_eq!(
+            (island.left, island.top, island.right, island.bottom),
+            (100, 1000, 300, 1032)
+        );
+        // anchor は島の下端左。
+        assert_eq!(anchor, (100, 1032));
+
+        let src = crate::source_of!("event_handler.rs");
+        let body = src
+            .split("unsafe fn open_dropdown(")
+            .nth(1)
+            .expect("`open_dropdown` が見つからない。走査が壊れている");
+        let end = body
+            .find("\n}\n")
+            .expect("`open_dropdown` の終わりが見つからない。走査が壊れている");
+        let code: String = body[..end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect();
+        assert!(
+            code.contains("let (anchor, island) = dropdown_placement(")
+                && code.contains(".with_exclude(island)")
+                && code.contains("popup_host::open(builder, window, anchor)"),
+            "`open_dropdown` が島を除外矩形として渡していない（#2558）:\n{code}"
+        );
     }
 }

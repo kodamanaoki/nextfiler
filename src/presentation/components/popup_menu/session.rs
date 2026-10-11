@@ -79,6 +79,8 @@ struct Session<'a> {
 
 /// ポップアップを出して、選ばれたコマンド id を返す。
 ///
+/// `exclude` は覆ってはいけない画面矩形（[`layout::place_root`] 参照、#2558）。
+///
 /// # Safety
 ///
 /// UI スレッドから、有効な `owner` を渡して呼ぶこと。
@@ -87,6 +89,7 @@ pub(crate) unsafe fn run(
     style: MenuPopupStyle,
     owner: HWND,
     anchor: (i32, i32),
+    exclude: Option<RECT>,
     lazy: Option<&dyn LazySubmenuSource>,
 ) -> Option<usize> {
     if items.is_empty() {
@@ -96,9 +99,10 @@ pub(crate) unsafe fn run(
         x: anchor.0,
         y: anchor.1,
     });
+    let max_height = layout::root_max_height(work, exclude);
     let (hwnd, width, height) =
-        unsafe { window::create(owner, render_items(items), style, work.bottom - work.top) }?;
-    let (x, y) = layout::place_root(anchor, (width, height), work);
+        unsafe { window::create(owner, render_items(items), style, max_height) }?;
+    let (x, y) = layout::place_root(anchor, (width, height), work, exclude);
     unsafe { window::show_at(hwnd, x, y, width, height) };
 
     let mut session = Session {
@@ -938,6 +942,32 @@ mod tests {
             labels(items_of(&root, &materialized, &[0])),
             None,
             "コマンド項目の下は無い"
+        );
+    }
+
+    /// ルートの高さの上限と位置の両方へ除外矩形を通す（#2558）。
+    ///
+    /// 片方だけでも `None` に戻ると、layout のテストもドライブバーのテストも緑のまま重なりが
+    /// 戻る——`place_root` 側なら反転したポップアップが島に重なり、`root_max_height` 側なら
+    /// 高いメニューがクランプで島を覆う。配線は HWND 無しでは通せないので書き方の側で見る。
+    #[test]
+    fn run_passes_the_exclude_rect_to_both_height_and_position() {
+        let src = crate::source_of!("session.rs");
+        let body = src
+            .split("pub(crate) unsafe fn run(")
+            .nth(1)
+            .expect("`run` が見つからない。走査が壊れている");
+        let end = body
+            .find("\n}\n")
+            .expect("`run` の終わりが見つからない。走査が壊れている");
+        let code: String = body[..end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect();
+        assert!(
+            code.contains("layout::root_max_height(work, exclude)")
+                && code.contains("layout::place_root(anchor, (width, height), work, exclude)"),
+            "`run` が除外矩形を高さの上限と位置の両方へ渡していない（#2558）:\n{code}"
         );
     }
 
