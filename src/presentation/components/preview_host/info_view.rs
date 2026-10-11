@@ -103,7 +103,9 @@ fn chip_metrics(dpi: u32) -> ChipMetrics {
 ///   「タグなし」の文言。0 なら残さない）。
 /// - `chips`: タグごとの（名前の描画幅, 「×」を出すか）。`add_text_w`: 「＋」の文字の幅。
 /// - 幅が足りなければ折り返す。**領域の下端に収まらない行は返さない**（描かない・当たらない。
-///   スクロールはしない）。最後に [`ChipKind::Add`] が入る。
+///   スクロールはしない）。**「＋」は必ず残す**——収まらなかったら、最後に収まった行の末尾に置く
+///   （入らなければその行の最後のチップを落として置く）。タグを付けられなくなるのを防ぐ。
+///   領域に 1 行ぶんも無いときだけ何も返さない。
 pub(super) fn tag_chip_layout(
     area: &RECT,
     dpi: u32,
@@ -118,6 +120,11 @@ pub(super) fn tag_chip_layout(
     let mut x = area.left + if lead_w > 0 { lead_w + m.gap } else { 0 };
     let mut y = top;
     let mut at_row_start = lead_w <= 0;
+    let first_x = x;
+    if top + m.height > area.bottom {
+        return out;
+    }
+    let add_w = (add_text_w + 2 * m.pad).min(avail);
     let items = chips
         .iter()
         .enumerate()
@@ -170,6 +177,33 @@ pub(super) fn tag_chip_layout(
         }
         x += w + m.gap;
         at_row_start = false;
+    }
+    if !out.iter().any(|c| c.kind == ChipKind::Add) {
+        // 下端で打ち切った: 最後に収まったチップの右に「＋」を置く。入らなければそのチップを
+        // 落としていく（先頭まで落としても行頭には必ず置ける）。
+        let (mut ax, mut ay) = out
+            .last()
+            .map_or((first_x, top), |c| (c.rect.right + m.gap, c.rect.top));
+        while ax + add_w > area.right && !out.is_empty() {
+            let Some(popped) = out.pop() else { break };
+            let mut left = popped.rect.left;
+            if let ChipKind::Remove(i) = popped.kind
+                && out.last().is_some_and(|c| c.kind == ChipKind::Open(i))
+                && let Some(open) = out.pop()
+            {
+                left = open.rect.left;
+            }
+            (ax, ay) = (left, popped.rect.top);
+        }
+        out.push(ChipRect {
+            kind: ChipKind::Add,
+            rect: RECT {
+                left: ax,
+                top: ay,
+                right: ax + add_w,
+                bottom: ay + m.height,
+            },
+        });
     }
     out
 }
@@ -684,8 +718,9 @@ mod tests {
         }
     }
 
-    /// 領域の下端に収まらない行は返さない（描かない・当たらない）。タグが無いときは先頭に
-    /// 「タグなし」の幅を残して「＋」だけが並ぶ。
+    /// 領域の下端に収まらない行は返さないが、「＋」は必ず残る（最後に収まった行の末尾へ。入らなければ
+    /// その行の最後のチップを落として置く）。タグが無いときは先頭に「タグなし」の幅を残して
+    /// 「＋」だけが並ぶ。領域が 1 行ぶんも無いときだけ何も返さない。
     #[test]
     fn chips_below_the_area_are_dropped_and_the_empty_case_keeps_the_lead() {
         let a = area(200, 24);
@@ -695,7 +730,30 @@ mod tests {
             layout.iter().all(|c| c.rect.bottom <= a.bottom),
             "下端を超える行は返さない"
         );
-        assert!(!layout.iter().any(|c| c.kind == ChipKind::Add));
+        assert_eq!(
+            layout.last().map(|c| c.kind),
+            Some(ChipKind::Add),
+            "収まらなくても「＋」は残る"
+        );
+        assert_eq!(layout.iter().filter(|c| c.kind == ChipKind::Add).count(), 1);
+        let m = chip_metrics(96);
+        let add = layout.last().expect("add");
+        assert!(
+            add.rect.right <= a.right,
+            "「＋」は領域の右端に収まる（最後のチップを落として置く）"
+        );
+        assert!(
+            layout
+                .iter()
+                .filter(|c| c.kind != ChipKind::Add)
+                .all(|c| c.rect.right <= add.rect.left || c.rect.top != add.rect.top),
+            "同じ行のチップと重ならない"
+        );
+        assert_eq!(add.rect.bottom - add.rect.top, m.height);
+
+        // 1 行ぶんも無い領域では何も返さない。
+        let tiny = area(200, 1);
+        assert!(tag_chip_layout(&tiny, 96, tiny.top, 0, &chips, 10).is_empty());
 
         let a = area(200, 100);
         let layout = tag_chip_layout(&a, 96, a.top, 50, &[], 10);

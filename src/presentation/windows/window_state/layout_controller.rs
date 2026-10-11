@@ -126,6 +126,10 @@ impl LayoutController {
         super::TreeController::refresh_tag_section(state);
         Self::refresh_section_listing_icons(state);
 
+        // 詳細タブ（#1507）のタグのチップは色を焼き込んで渡している（`build_info_tags`）ので、
+        // 色表を組み直したあとで組み直さないと古い色のまま残る。
+        super::PreviewController::refresh_info(state);
+
         // アプリ内アニメーションの手動設定（#1421）を `motion` の写しへ流し込む。ここへ相乗り
         // するのは、起動時・設定 OK・システム設定変更・DPI 変更がすべてこの関数を通るため
         // （フェードの購読者は値を直接見るので配線は要らない）。**変わったときだけ**タイマーの

@@ -34,7 +34,7 @@ use crate::presentation::components::preview_host::{
 use crate::presentation::utils::{SelectionSummary, format_size};
 use crate::presentation::windows::window_state::WindowState;
 use crate::presentation::windows::window_state::layout_state::{
-    InfoKey, PreviewShown, PreviewTextSource,
+    InfoKey, InfoShape, InfoShown, PreviewShown, PreviewTextSource,
 };
 use crate::presentation::windows::window_state::popup_host::{self, PopupRequest};
 use windows::Win32::Foundation::HWND;
@@ -160,6 +160,8 @@ impl PreviewController {
             // 残すと、開き直したときに同じ対象として弾かれて投入し直されず、選択が動くまで
             // 「読み込み中」のまま固まる。
             state.ui.layout_state.preview_shown = None;
+            // 詳細タブの同一性も落とす（開き直したとき、同じ対象として弾かれないように）。
+            state.ui.layout_state.info_shown = None;
             // 派生キャッシュを手放す（検索の照合表 #2002 と、回転した画像の DIB #1488）。
             // **閉じるのは `set_content` を通らない**ので、ここで落とさないと `Esc` を押さずに
             // `F3` で閉じた場合に残り続ける（8MiB の本文なら表が 64MB、回転した画像は元画像と
@@ -196,6 +198,8 @@ impl PreviewController {
     pub(crate) fn apply_tab(state: &mut WindowState, tab: SidePaneTab) {
         state.ui.layout_state.side_pane_tab = tab;
         state.ui.layout_state.preview_shown = None;
+        // 詳細の組み直しを強制する（開き直し・タブの切替でホストの中身が消えているため）。
+        state.ui.layout_state.info_shown = None;
         match tab {
             SidePaneTab::Details => {
                 super::SlideshowController::stop(state, super::StopReason::Silent);
@@ -231,9 +235,7 @@ impl PreviewController {
                 crate::fl!("info-tab-preview"),
             );
         }
-        if Self::is_active(state) && state.ui.layout_state.side_pane_tab == SidePaneTab::Details {
-            Self::show_info(state, state.ui.pane_manager.active_pane_index());
-        }
+        Self::refresh_info(state);
     }
 
     /// プレビュー送り（#1408）・スライドショー（#2015）の着地点で呼ぶ。カーソル行を出し、
@@ -309,46 +311,15 @@ impl PreviewController {
         }
         // 詳細タブ（#1507）ではプレビューを作らない。**ジョブを投入する経路はこの先にしか無い**
         // ので、ここ 1 か所で分岐すれば全ての呼び出し元（選択移動・フォルダー移動・再列挙・
-        // パスワード入力後）が詳細へ流れる。詳細は一覧が持つ値だけで組む（I/O 無し）ので、
-        // 同一性での重複排除はせず毎回組み直す。
+        // パスワード入力後）が詳細へ流れる。詳細は一覧が持つ値だけで組む（I/O 無し）。同じものを
+        // 出しているなら `show_info` が（`InfoShown` の比較で）何もしない。
         if state.ui.layout_state.side_pane_tab == SidePaneTab::Details {
             Self::show_info(state, pane_index);
             return;
         }
 
-        // 操作対象の要約とフォーカスのスナップショットを収集する。借用はこのブロックで閉じ、
-        // 以後の分岐が state を可変借用できるようにする。ParentDir（`..`）は常に除外する。
-        let mut summary = SelectionSummary::default();
-        let mut focused: Option<FileItem> = None;
-        {
-            let tab = state.ui.pane_manager.panes[pane_index].active_tab();
-            if let Some(lv) = tab.list_view.as_ref() {
-                // ステータスバーと同じ要約（マーク、無ければカーソル行。#2430）。
-                summary = lv.selection_summary();
-                focused = lv
-                    .get_focused_item_index()
-                    .and_then(|index| lv.item_at(index as usize))
-                    .filter(|it| it.file_type != FileType::ParentDir);
-            }
-        }
-        // 送りの着地行にカーソルが居るあいだは、マークが残っていてもダイジェストにしない
-        // （[`follow_cursor`](Self::follow_cursor)）。カーソルが離れたら印を落とす。
-        // 印はウィンドウ共通なので、送り元のビューも照合する。パスだけだと、同じフォルダーを
-        // 開いた逆ペイン・別タブへフォーカスを移したとき、送っていない側でダイジェストが消える。
-        let view_id = state.ui.pane_manager.panes[pane_index].active_tab().view_id;
-        let on_advanced_row = state
-            .ui
-            .layout_state
-            .preview_advanced_to
-            .as_ref()
-            .is_some_and(|(advanced_view, path)| {
-                *advanced_view == view_id && focused.as_ref().is_some_and(|it| &it.path == path)
-            });
-        if on_advanced_row {
-            summary = SelectionSummary::default();
-        } else {
-            state.ui.layout_state.preview_advanced_to = None;
-        }
+        // 操作対象の要約とフォーカスを確定する（詳細タブと共通。送りの着地行の扱いもここ）。
+        let (summary, focused) = Self::selection_target(state, pane_index);
 
         // いま出すべきものを 1 値に確定し、直前に出したものと同じなら何もしない（#1569）。
         let shown = Self::desired_content(state, pane_index, summary, focused.as_ref());
@@ -759,20 +730,128 @@ impl PreviewController {
         }
     }
 
-    /// 詳細タブ（#1507）の内容を組んでホストへ渡す。一覧が持つ値だけを使い、I/O はしない
-    /// （`Path::exists()` 等は NAS で数十秒止まる）。
-    pub(super) fn show_info(state: &mut WindowState, pane_index: usize) {
-        let pane = &state.ui.pane_manager.panes[pane_index];
+    /// 操作対象の要約とカーソル行（`..` 除く）。プレビューと詳細タブが**同じ判定**で対象を決める
+    /// ための共用口（#1507）。
+    ///
+    /// 送りの着地行（`preview_advanced_to`, #2430）にカーソルが居るあいだは、マークが 2 件以上
+    /// 残っていても要約を空にして、カーソル行を出させる。カーソルが離れたら印を落とす。
+    /// 印はウィンドウ共通なので、送り元のビューも照合する。パスだけだと、同じフォルダーを開いた
+    /// 逆ペイン・別タブへフォーカスを移したとき、送っていない側でダイジェストが消える。
+    fn selection_target(
+        state: &mut WindowState,
+        pane_index: usize,
+    ) -> (SelectionSummary, Option<FileItem>) {
+        let tab = state.ui.pane_manager.panes[pane_index].active_tab();
+        let view_id = tab.view_id;
         let mut summary = SelectionSummary::default();
         let mut focused: Option<FileItem> = None;
-        if let Some(lv) = pane.active_tab().list_view.as_ref() {
-            // 対象の決め方は `update_for_selection` と同じ（マーク、無ければカーソル行。`..` は除く）。
+        if let Some(lv) = tab.list_view.as_ref() {
+            // ステータスバーと同じ要約（マーク、無ければカーソル行。#2430）。
             summary = lv.selection_summary();
             focused = lv
                 .get_focused_item_index()
                 .and_then(|index| lv.item_at(index as usize))
                 .filter(|it| it.file_type != FileType::ParentDir);
         }
+        let on_advanced_row = state
+            .ui
+            .layout_state
+            .preview_advanced_to
+            .as_ref()
+            .is_some_and(|(advanced_view, path)| {
+                *advanced_view == view_id && focused.as_ref().is_some_and(|it| &it.path == path)
+            });
+        if on_advanced_row {
+            summary = SelectionSummary::default();
+        } else {
+            state.ui.layout_state.preview_advanced_to = None;
+        }
+        (summary, focused)
+    }
+
+    /// 詳細タブを組み直させる（#1507）。同一性を落としてから出し直す。タグの付け外し・テーマ・
+    /// ロケール・メタデータの到着のように、**選択が同じでも内容が変わる**経路の共用口。
+    /// 詳細タブを映していなければ何もしない（同一性だけは落とす）。
+    pub fn refresh_info(state: &mut WindowState) {
+        state.ui.layout_state.info_shown = None;
+        if Self::is_active(state) && state.ui.layout_state.side_pane_tab == SidePaneTab::Details {
+            Self::show_info(state, state.ui.pane_manager.active_pane_index());
+        }
+    }
+
+    /// 詳細タブの「場所」の基点。検索結果（`search://`）は検索の起点、それ以外は現在のパス。
+    fn location_base(current: &VirtualPath) -> &VirtualPath {
+        match current {
+            VirtualPath::Search { base, .. } => base,
+            other => other,
+        }
+    }
+
+    /// 検索結果・再帰列挙の項目の「場所」: 基点の表示に、列挙側が決めた相対ディレクトリをつなぐ。
+    /// 区切りは基点が URL 形（`://` を含む）なら `/`、それ以外は `\`。末尾に区切りがあれば重ねない。
+    ///
+    /// 絶対所在（`root` を持つ。タグ横断ビューなど起点を持たない一覧, #1772）は、それ自体が場所の
+    /// 全体なので基点とはつながない。
+    fn joined_location(
+        base_text: &str,
+        relative_dir: Option<&crate::domain::file_system::RelativeLocation>,
+    ) -> String {
+        match relative_dir {
+            None => base_text.to_string(),
+            Some(r) if r.root().is_some() => r.display().to_string(),
+            Some(r) => Self::join_location_text(base_text, r.display()),
+        }
+    }
+
+    /// [`joined_location`](Self::joined_location) の文字列結合の部分（純粋）。
+    fn join_location_text(base_text: &str, relative: &str) -> String {
+        if relative.is_empty() {
+            return base_text.to_string();
+        }
+        let sep = if base_text.contains("://") { '/' } else { '\\' };
+        if base_text.ends_with(['/', '\\']) {
+            format!("{base_text}{relative}")
+        } else {
+            format!("{base_text}{sep}{relative}")
+        }
+    }
+
+    /// 詳細タブ（#1507）の内容を組んでホストへ渡す。一覧が持つ値だけを使い、I/O はしない
+    /// （`Path::exists()` 等は NAS で数十秒止まる）。
+    pub(super) fn show_info(state: &mut WindowState, pane_index: usize) {
+        // 出すものの同一性が前回と同じなら何もしない。比較キーは行を走査せずに作る（マークは世代で
+        // 見る）ので、2 件以上マーク中にカーソルを動かしても全マーク行の走査とタグ照合は走らない。
+        let (summary, focused) = Self::selection_target(state, pane_index);
+        let pane = &state.ui.pane_manager.panes[pane_index];
+        let mark_epoch = pane
+            .active_tab()
+            .list_view
+            .as_ref()
+            .map_or(0, |lv| lv.mark_epoch());
+        let shape = if summary.count >= 2 {
+            InfoShape::Multi { mark_epoch }
+        } else if let Some(item) = focused.as_ref() {
+            InfoShape::Item {
+                path: item.path.clone(),
+                size: item.size,
+                modified: item.last_modified,
+                attributes: item.attributes,
+                created: item.created,
+                mark_epoch,
+            }
+        } else {
+            InfoShape::Folder
+        };
+        let shown = InfoShown {
+            pane: pane_index,
+            view_id: pane.active_tab().view_id,
+            folder_url: pane.get_current_path().to_canonical_url(),
+            shape,
+        };
+        if state.ui.layout_state.info_shown.as_ref() == Some(&shown) {
+            return;
+        }
+
         // メタデータを読む対象（カーソル行 1 件のローカル実ファイルだけ）。
         let info_target = if summary.count >= 2 {
             None
@@ -785,33 +864,31 @@ impl PreviewController {
 
         let pane = &state.ui.pane_manager.panes[pane_index];
         let metadata = state.ui.layout_state.info_metadata.as_ref().map(|(_, m)| m);
-        let current_location = || Self::current_location_text(pane.get_current_path());
+        // 検索結果（`search://…`）は URL でなく起点の表示を基点にする。
+        let base = Self::location_base(pane.get_current_path());
+        let base_text = Self::current_location_text(base);
         let mut view = if summary.count >= 2 {
             Self::build_info(InfoTarget::Multi(summary), None)
         } else if let Some(item) = focused.as_ref() {
-            // 所在は列挙側が決めた表示（検索結果・再帰列挙）を優先する。無ければ現在のフォルダー。
+            // 所在は列挙側が決めた相対ディレクトリ（検索結果・再帰列挙）を基点につなぐ。無ければ基点。
             // `item.path.parent()` は使わない——GD/Box のフラット ID ではパスが場所を表さない。
-            let location = item
-                .relative_dir
-                .as_ref()
-                .map(|r| r.display().to_string())
-                .unwrap_or_else(current_location);
+            let location = Self::joined_location(&base_text, item.relative_dir.as_ref());
             Self::build_info(InfoTarget::Item { item, location }, metadata)
         } else {
-            let current = pane.get_current_path();
-            let name = current
+            let name = base
                 .file_name()
-                .unwrap_or_else(|| current.to_string_lossy().to_string());
+                .unwrap_or_else(|| base.to_string_lossy().to_string());
             Self::build_info(
                 InfoTarget::Folder {
                     name,
-                    location: current_location(),
+                    location: base_text,
                 },
                 None,
             )
         };
         view.tags = Self::build_info_tags(state, pane_index);
         state.ui.layout_state.info_view = Some(view.clone());
+        state.ui.layout_state.info_shown = Some(shown);
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_info(Some(view));
         }
@@ -940,9 +1017,7 @@ impl PreviewController {
         // 値が無かった（`None`）場合も「読み終えた」として空の値を持つ。持たないと描き直しのたびに
         // 鍵が不一致になり、再投入が続く。
         layout.info_metadata = Some((key, payload.metadata.unwrap_or_default()));
-        if Self::is_active(state) && state.ui.layout_state.side_pane_tab == SidePaneTab::Details {
-            Self::show_info(state, state.ui.pane_manager.active_pane_index());
-        }
+        Self::refresh_info(state);
     }
 
     /// 現在のフォルダーの表示用の場所。アドレスバーと同じ組み立て（#2415）だが、Shell の表示名
@@ -3659,7 +3734,7 @@ mod tests {
     // ─── 詳細タブのタグ（#1507 M3）───────────────────────────────────────
 
     use crate::application::tag_manager::TagManager;
-    use crate::domain::tag::{TagColor, TagId, TagStore};
+    use crate::domain::tag::{TagColor, TagStore};
     use crate::presentation::itemviews::tag_badges::TagState;
     use crate::presentation::windows::window_state::TagController;
 
@@ -3737,7 +3812,9 @@ mod tests {
         store.assign(&key_of(&state, "a.txt"), &manual);
         store.set_rules(vec![TagRule::new(by_rule, "*.txt", "", true)]);
 
-        PreviewController::show_info(&mut state, 0);
+        // ストアを直接書き換えたので、選択が同じでも組み直させる（本番の付け外しは
+        // `refresh_tag_views` が同じことをする）。
+        PreviewController::refresh_info(&mut state);
 
         let tags = shown_tags(&state);
         assert!(
@@ -3837,6 +3914,219 @@ mod tests {
             },
             "アクティブペインの現在地が tag://{{id}} になる"
         );
-        let _: TagId = red;
+    }
+
+    // ─── 詳細タブの場所・重複排除・送りの着地（#1507 レビュー修正）────────────
+
+    /// 検索結果の「場所」は URL（`search://…`）でなく起点の表示になり、`sub` 配下はその下へつながる。
+    /// 起点が URL 形なら `/` で、そうでなければ `\` でつなぐ。`search://` が出たら落ちる。
+    #[test]
+    fn search_result_location_joins_base_and_relative_dir() {
+        use crate::domain::file_system::RelativeLocation;
+        use crate::domain::virtual_path::SearchQuery;
+        let base = VirtualPath::from_physical(std::path::PathBuf::from("C:\\work"));
+        let search = VirtualPath::Search {
+            base: Box::new(base.clone()),
+            query: Box::new(SearchQuery::default()),
+        };
+        let base_text =
+            PreviewController::current_location_text(PreviewController::location_base(&search));
+        assert!(!base_text.contains("search://"), "起点の表示: {base_text}");
+        assert_eq!(
+            base_text,
+            PreviewController::current_location_text(&base),
+            "検索結果の基点は起点そのもの"
+        );
+
+        // 起点直下（相対所在なし）→ 起点の表示。
+        assert_eq!(
+            PreviewController::joined_location(&base_text, None),
+            base_text
+        );
+        // `sub` 配下 → 起点の下。
+        let sub = RelativeLocation::new(vec![std::sync::Arc::from("sub")], '\\');
+        assert_eq!(
+            PreviewController::joined_location(&base_text, sub.as_ref()),
+            format!("{base_text}\\sub")
+        );
+        // 末尾に区切りがあれば重ねない。
+        assert_eq!(
+            PreviewController::join_location_text("C:\\work\\", "sub"),
+            "C:\\work\\sub"
+        );
+        // URL 形の起点は `/` でつなぐ。
+        assert_eq!(
+            PreviewController::join_location_text("sftp://host/dir", "sub"),
+            "sftp://host/dir/sub"
+        );
+        // 絶対所在（起点を持たない一覧）は基点とつながない。
+        let absolute = RelativeLocation::absolute("D:\\", vec![std::sync::Arc::from("x")], '\\');
+        assert_eq!(
+            PreviewController::joined_location("tag://t1", absolute.as_ref()),
+            "D:\\x"
+        );
+        // 検索でない現在パスはそのもの。
+        assert_eq!(
+            PreviewController::current_location_text(PreviewController::location_base(&base)),
+            PreviewController::current_location_text(&base)
+        );
+    }
+
+    /// 検索結果の一覧で組んだ詳細の「場所」行に `search://` が出ない（実際の組み立てまで通す）。
+    #[test]
+    fn search_result_details_show_the_base_not_the_search_url() {
+        use crate::domain::file_system::RelativeLocation;
+        use crate::domain::virtual_path::SearchQuery;
+        let (mut state, observer, _store) = state_with_tags(vec![sized("a.txt", 1)]);
+        let base = VirtualPath::from_physical(std::path::PathBuf::from("C:\\work"));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Search {
+                base: Box::new(base.clone()),
+                query: Box::new(SearchQuery::default()),
+            });
+        observer.model_items.lock().unwrap()[0].relative_dir =
+            RelativeLocation::new(vec![std::sync::Arc::from("sub")], '\\');
+
+        PreviewController::refresh_info(&mut state);
+
+        let rows = state
+            .ui
+            .layout_state
+            .info_view
+            .as_ref()
+            .expect("詳細")
+            .rows
+            .clone();
+        let location = rows
+            .iter()
+            .find(|(label, _)| *label == crate::fl!("info-row-location"))
+            .map(|(_, v)| v.clone())
+            .expect("場所の行");
+        assert!(!location.contains("search://"), "{location}");
+        assert_eq!(
+            location,
+            format!("{}\\sub", PreviewController::current_location_text(&base))
+        );
+    }
+
+    /// 同じ対象のまま `show_info` を呼んでも組み直さない。マーク 2 件のままカーソルだけ動かしても
+    /// 同じ（全マーク行の走査とタグ照合を回さない）。`info_view` を空にしてから呼んで、作り直されない
+    /// ことで観測する。強制する経路（`refresh_info`）は組み直す。
+    #[test]
+    fn info_pane_skips_rebuild_when_nothing_changed() {
+        let (mut state, observer, _store) = state_with_tags(vec![
+            sized("a.txt", 1),
+            sized("b.txt", 1),
+            sized("c.txt", 1),
+        ]);
+        mark(&observer, &[0, 1], 0);
+        PreviewController::show_info(&mut state, 0);
+        assert!(state.ui.layout_state.info_view.is_some());
+        let shown = state.ui.layout_state.info_shown.clone();
+        assert!(shown.is_some());
+
+        // 同じマーク集合でカーソルだけ動かす。
+        state.ui.layout_state.info_view = None;
+        observer.calls.lock().unwrap().clear();
+        mark(&observer, &[0, 1], 2);
+        PreviewController::show_info(&mut state, 0);
+        assert!(
+            state.ui.layout_state.info_view.is_none(),
+            "マーク集合が同じなら組み直さない"
+        );
+        assert_eq!(state.ui.layout_state.info_shown, shown);
+
+        // マーク集合が変われば組み直す。
+        mark(&observer, &[0, 1, 2], 2);
+        PreviewController::show_info(&mut state, 0);
+        assert!(state.ui.layout_state.info_view.is_some());
+
+        // 強制する経路は同一性を落として組み直す。
+        state.ui.layout_state.info_view = None;
+        PreviewController::refresh_info(&mut state);
+        assert!(state.ui.layout_state.info_view.is_some());
+    }
+
+    /// 重複排除があっても、タグの付け外し（マーク 2 件のまま集合も同じ）は詳細へ届く。
+    #[test]
+    fn tag_change_still_refreshes_info_pane() {
+        let (mut state, observer, store) =
+            state_with_tags(vec![sized("a.txt", 1), sized("b.txt", 1)]);
+        store.create("red", TagColor::Red);
+        mark(&observer, &[0, 1], 0);
+        PreviewController::show_info(&mut state, 0);
+        assert!(shown_tags(&state).is_empty());
+
+        TagController::handle_toggle_tag(&mut state, 0);
+        assert_eq!(
+            shown_tags(&state),
+            vec![("red".to_string(), true)],
+            "マーク集合が同じでも付与は詳細へ届く"
+        );
+    }
+
+    /// 詳細タブもプレビュー送りの着地（#2430）に従う: 2 件以上マーク中でも、着地した行の上に
+    /// カーソルが居るあいだはその行を出し、離れたらダイジェストへ戻る。
+    #[test]
+    fn details_tab_follows_advance_landing() {
+        let (mut state, observer, _store) = state_with_tags(vec![
+            sized("a.txt", 1),
+            sized("b.txt", 1),
+            sized("c.txt", 1),
+        ]);
+        mark(&observer, &[0, 1], 0);
+        PreviewController::show_info(&mut state, 0);
+        let multi = state
+            .ui
+            .layout_state
+            .info_view
+            .as_ref()
+            .map(|v| v.title.clone());
+        assert_eq!(
+            multi,
+            Some(crate::fl!("info-title-multi", count = "2".to_string())),
+            "最初はダイジェスト"
+        );
+
+        // 送りでカーソルが c.txt へ着地する（マークは残る）。
+        mark(&observer, &[0, 1], 2);
+        PreviewController::follow_cursor(&mut state, 0);
+        assert_eq!(
+            state
+                .ui
+                .layout_state
+                .info_view
+                .as_ref()
+                .map(|v| v.title.as_str()),
+            Some("c.txt"),
+            "着地した行を出す"
+        );
+
+        // 後から届く通常の選択通知でもダイジェストへ戻らない。
+        PreviewController::update_for_selection(&mut state, 0);
+        assert_eq!(
+            state
+                .ui
+                .layout_state
+                .info_view
+                .as_ref()
+                .map(|v| v.title.as_str()),
+            Some("c.txt")
+        );
+
+        // カーソルが離れたらダイジェストへ戻る。
+        mark(&observer, &[0, 1], 0);
+        PreviewController::update_for_selection(&mut state, 0);
+        assert_eq!(
+            state
+                .ui
+                .layout_state
+                .info_view
+                .as_ref()
+                .map(|v| v.title.clone()),
+            multi
+        );
     }
 }

@@ -1296,25 +1296,8 @@ unsafe extern "system" fn preview_wnd_proc(
                 // 自前描画の窓はクリックしてもフォーカスを取らない。取らないと `/` も
                 // `Ctrl+ホイール` も届かないので、ここで明示的に受け取る。
                 let _ = SetFocus(Some(hwnd));
-                // タブ帯（#1507）。当たったタブが今と違えば、切替をメインウィンドウへ投函する
-                // （ホストは `WindowState` を持たない）。帯の上ではパンを始めない。
-                if let Some(state) = state_of(hwnd) {
-                    let mut rc = RECT::default();
-                    let _ = GetClientRect(hwnd, &mut rc);
-                    let (x, y) = client_point(lparam);
-                    if info_view::in_tab_strip(&rc, state.dpi, y) {
-                        if let Some(hit) = info_view::tab_at(&rc, state.dpi, x, y)
-                            && hit != state.tab
-                        {
-                            post_info_pane_select(hwnd, hit);
-                        }
-                        return LRESULT(0);
-                    }
-                    // 詳細タブのタグのチップ（#1507）。描画と同じ配置から当たりを引く。
-                    if let Some(chip) = info_view::chip_hit(hwnd, &rc, state, x, y) {
-                        post_info_pane_chip(hwnd, state, chip);
-                        return LRESULT(0);
-                    }
+                if click_tab_strip_or_chip(hwnd, lparam) {
+                    return LRESULT(0);
                 }
                 if let Some(state) = state_of(hwnd)
                     && let Some(geo) = image_geometry(hwnd, state)
@@ -1352,13 +1335,10 @@ unsafe extern "system" fn preview_wnd_proc(
                 LRESULT(0)
             }
             WM_LBUTTONDBLCLK => {
-                if let Some(state) = state_of(hwnd) {
-                    // タブ帯の上の素早い 2 回目は画像の倍率切替ではない（#1507）。
-                    let mut rc = RECT::default();
-                    let _ = GetClientRect(hwnd, &mut rc);
-                    if info_view::in_tab_strip(&rc, state.dpi, client_point(lparam).1) {
-                        return LRESULT(0);
-                    }
+                // タブ帯・チップの上の素早い 2 回目は、1 回目と同じ操作として扱う（#1507）。
+                // 画像の倍率切替にしないのと、チップの連打を取りこぼさないため。
+                if click_tab_strip_or_chip(hwnd, lparam) {
+                    return LRESULT(0);
                 }
                 if let Some(state) = state_of(hwnd)
                     && let Some(geo) = image_geometry(hwnd, state)
@@ -1825,7 +1805,37 @@ unsafe fn draw_centered(hdc: HDC, area: &RECT, text: &str, color: COLORREF, font
     }
 }
 
-/// 詳細情報（見出し＋ラベル/値の二列）を左上から描く（#796）。呼び出し側で UI フォントを選択済み。
+/// タブ帯・詳細タブのチップへのクリック（#1507）。`WM_LBUTTONDOWN` と `WM_LBUTTONDBLCLK` の共通の本体
+/// （ダブルクリックとして届く 2 回目も 1 回目と同じ操作にする）。処理したら `true`。
+///
+/// - タブ帯: 当たったタブが今と違えば、切替をメインウィンドウへ投函する（ホストは `WindowState` を
+///   持たない）。帯の上ではパンも倍率切替も始めない。
+/// - チップ: 描画と同じ配置から当たりを引く。
+unsafe fn click_tab_strip_or_chip(hwnd: HWND, lparam: LPARAM) -> bool {
+    // SAFETY: ウィンドウプロシージャ（UI スレッド）からだけ呼ぶ。`state_of` が返す状態はこの窓のもの。
+    unsafe {
+        let Some(state) = state_of(hwnd) else {
+            return false;
+        };
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let (x, y) = client_point(lparam);
+        if info_view::in_tab_strip(&rc, state.dpi, y) {
+            if let Some(hit) = info_view::tab_at(&rc, state.dpi, x, y)
+                && hit != state.tab
+            {
+                post_info_pane_select(hwnd, hit);
+            }
+            return true;
+        }
+        if let Some(chip) = info_view::chip_hit(hwnd, &rc, state, x, y) {
+            post_info_pane_chip(hwnd, state, chip);
+            return true;
+        }
+        false
+    }
+}
+
 /// [`draw_details`] が最後の行を描き終えた下端の y（行が領域に収まらず打ち切られたときはその手前）。
 /// 詳細タブがタグのセクションを置く位置の源で、**`draw_details` の行の送りと同じ算術**でなければ
 /// ならない（ずれるとタグが行に重なる）。
@@ -1841,6 +1851,7 @@ fn details_end_y(area: &RECT, dpi: u32, rows: usize) -> i32 {
     y
 }
 
+/// 詳細情報（見出し＋ラベル/値の二列）を左上から描く（#796）。呼び出し側で UI フォントを選択済み。
 unsafe fn draw_details(
     hdc: HDC,
     area: &RECT,

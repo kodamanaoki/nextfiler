@@ -608,6 +608,12 @@ pub trait ListViewOperation {
     fn selection_summary(&self) -> crate::presentation::utils::SelectionSummary {
         crate::presentation::utils::SelectionSummary::default()
     }
+    /// マーク（チェック）集合の世代。チェックが書き換わるたびに変わる（実ビューは
+    /// `SelectionManager::check_epoch`）。O(1) で、一覧を走査しない。詳細タブ（#1507）が
+    /// 「マークの集合が変わったか」を全行走査なしで知るために使う。既定 0。
+    fn mark_epoch(&self) -> u64 {
+        0
+    }
     /// ファイルタイプサマリー（#1467）の集計を、**表示中の一覧**と**チェック集合**の 2 本
     /// まとめて返す。チェックに数えられるものが無ければ 2 本目は `None`。既定は空。
     ///

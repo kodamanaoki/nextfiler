@@ -996,12 +996,7 @@ impl TagController {
         }
         super::TreeController::refresh_tag_section(state);
         // 詳細タブ（#1507）のチップも追従させる。付け外しは全部ここを通る。
-        if super::PreviewController::is_active(state)
-            && state.ui.layout_state.side_pane_tab == crate::domain::config::SidePaneTab::Details
-        {
-            let active = state.ui.pane_manager.active_pane_index();
-            super::PreviewController::show_info(state, active);
-        }
+        super::PreviewController::refresh_info(state);
     }
 }
 

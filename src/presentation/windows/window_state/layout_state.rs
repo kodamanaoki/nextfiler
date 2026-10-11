@@ -71,6 +71,11 @@ pub struct LayoutState {
     /// 「何を渡したか」の観測点を兼ねる（タグの付け外しが詳細へ届いたかをテストで読む）。
     /// 詳細タブを離れたら `None`。
     pub info_view: Option<crate::presentation::components::preview_host::InfoView>,
+    /// 詳細タブが直近に組んだものの同一性（#1507）。`show_info` は同じ同一性なら何もしない——
+    /// 2 件以上マーク中にカーソルを動かすたびに、全マーク行の走査とタグ照合を回さないため。
+    /// 組み直したい経路（タグの付け外し・メタデータの到着・ロケールとテーマの変更・タブの切替・
+    /// ペインを閉じる）は `None` に落としてから呼ぶ。
+    pub info_shown: Option<InfoShown>,
     /// プレビュー送り（#1408）・スライドショー（#2015）が着地した行の実体パス（#2430）。
     ///
     /// 2 件以上マークしているとプレビューはダイジェストを出すが、送りはマークを残したまま
@@ -219,6 +224,38 @@ pub struct InfoKey {
     pub modified: Option<std::time::SystemTime>,
 }
 
+/// 詳細タブが「いま何を出しているか」の同一性（#1507）。比較キーを作る段階で行を走査しない
+/// （マークの集合は世代 `check_epoch` で見る）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InfoShown {
+    /// 映しているペイン。
+    pub pane: usize,
+    /// そのペインのアクティブタブの一覧。
+    pub view_id: crate::application::roles_updater::ViewId,
+    /// 現在フォルダーの正規化 URL（接続情報を持たない FS の同名項目を取り違えない。`InfoKey` と同じ理由）。
+    pub folder_url: String,
+    pub shape: InfoShape,
+}
+
+/// [`InfoShown`] の「出しているもの」の形。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InfoShape {
+    /// 対象なし／`..`: 現在のフォルダー。
+    Folder,
+    /// カーソル行 1 件。マークの世代も含める（マーク 1 件がカーソル行と別かでタグの対象が変わる）。
+    Item {
+        path: std::path::PathBuf,
+        size: u64,
+        modified: Option<std::time::SystemTime>,
+        /// 属性・作成日時も詳細に出す値。属性の変更（`A`）は更新日時を動かさないので鍵に要る。
+        attributes: u32,
+        created: Option<std::time::SystemTime>,
+        mark_epoch: u64,
+    },
+    /// マーク 2 件以上。集合の世代で見る（カーソルの移動では変わらない）。
+    Multi { mark_epoch: u64 },
+}
+
 /// 再デコード用に保持するテキストプレビューの素材（#1361）。
 #[derive(Clone)]
 pub struct PreviewTextSource {
@@ -265,6 +302,7 @@ impl Default for LayoutState {
             info_pending: None,
             info_metadata: None,
             info_view: None,
+            info_shown: None,
             preview_advanced_to: None,
             preview_request: None,
             preview_deferred: None,

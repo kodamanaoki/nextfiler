@@ -981,6 +981,14 @@ impl ListViewOperation for MockListView {
             crate::presentation::utils::summarize_selection(checked.into_iter().filter_map(at))
         }
     }
+    /// マーク集合の世代。実ビューの `check_epoch` の代わりに、チェック集合の内容そのものから
+    /// 導く（テストが `checked_indices` を直接書き換えても追随する）。
+    fn mark_epoch(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.checked_indices.lock().unwrap().hash(&mut hasher);
+        hasher.finish()
+    }
     /// ファイルタイプサマリー（#1467）。全件は**可視分**（`model_items`）、選択は
     /// **チェック集合**（`checked_indices`）から数える。
     ///
