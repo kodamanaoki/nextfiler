@@ -179,6 +179,11 @@ impl RenameRule for RegexReplace {
         _index: usize,
         meta: &MetadataLookup<'_>,
     ) -> Result<String, TokenUnavailable> {
+        // 一致しない項目は置換文字列を使わないので、トークンも引かない。引くと、値の無い項目が
+        // 「変更なし」ではなく「値なし（スキップ）」と表示される。
+        if !self.re.is_match(input) {
+            return Ok(input.to_string());
+        }
         Ok(match &self.replacement {
             Replacement::Literal(t) => {
                 let s = t.expand(meta, ValueEscape::None)?;
@@ -2762,6 +2767,31 @@ mod tests {
         assert!(!plan.has_pending());
         assert!(plan.has_applicable());
         assert_eq!(plan.skipped_count(), 1);
+    }
+
+    /// 検索に一致しない項目は置換文字列を使わないので、値が無くても読み込み待ちでも
+    /// 「変更なし」のまま（「値なし（スキップ）」や「読み込み中」と表示しない）。
+    #[test]
+    fn unmatched_item_is_unchanged_regardless_of_metadata() {
+        for mode in [SearchMode::Fixed, SearchMode::Wildcard, SearchMode::Regex] {
+            let rule = build_replace_rule(&spec(mode, "IMG*", "{title}", true)).unwrap();
+            let plan = plan_with_metas(
+                &items(&[("C:\\d\\memo.txt", "memo.txt")]),
+                rule.as_ref(),
+                &[None],
+            );
+            assert_eq!(plan.entries[0].status, EntryStatus::Unchanged, "{mode:?}");
+            let plan = build_plan(
+                &items(&[("C:\\d\\memo.txt", "memo.txt")]),
+                rule.as_ref(),
+                ExtensionScope::Stem,
+                NameEquivalence::IgnoreCase,
+                |_| false,
+                &|_| MetadataLookup::Pending,
+            );
+            assert_eq!(plan.entries[0].status, EntryStatus::Unchanged, "{mode:?}");
+            assert!(!plan.has_pending(), "{mode:?}");
+        }
     }
 
     #[test]
