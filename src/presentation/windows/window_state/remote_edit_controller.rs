@@ -105,11 +105,32 @@ pub struct ActiveRemoteEdit {
     waiter: Option<ProcessExitWaiter>,
 }
 
+impl ActiveRemoteEdit {
+    /// 一時コピーを読み直して、判定へ最新の内容を渡す（読めなければ観測済みのまま）。
+    fn observe_current_content(&mut self) {
+        if let Some(hash) = hash_file(&self.local) {
+            self.session.observe(hash);
+        }
+    }
+
+    /// 書き戻しの転送元（一時コピーの写し）。一時コピーそのものを送ると、転送中の保存
+    /// （切り詰めてから書くエディター）で途中の内容を読みうる。監視は非再帰なので、
+    /// サブフォルダーの中の写しは保存として通知されない。
+    fn upload_snapshot_path(&self) -> PathBuf {
+        let name = self.local.file_name().unwrap_or_default();
+        self.session_dir.join("upload").join(name)
+    }
+}
+
 impl Drop for ActiveRemoteEdit {
     fn drop(&mut self) {
         // 終了待ちの `Drop` は停止イベントで待ちを抜けさせて join する（`on_exit` は呼ばない）。
         self.waiter.take();
         self.watcher.take();
+        // 通知で観測した内容だけで決めない。保存の通知はまとめ待ち（`SAVE_DEBOUNCE`）の分だけ
+        // 遅れ、監視が止まっていれば届かない——保存の直後に窓を閉じると、未反映の編集を
+        // 「一致」と見て消してしまう。
+        self.observe_current_content();
         match self.session.end_outcome() {
             EndOutcome::DeleteTemp => {
                 if let Err(e) = diff_temp::remove_session(&self.session_dir)
@@ -222,32 +243,14 @@ impl RemoteEditController {
             }
         };
 
-        let launched = match &request.command {
-            Some(command) => {
-                crate::infrastructure::external_app_launch::open_in_external_app_tracked(
-                    command, &local,
-                )
-                .map(Some)
-            }
-            None => {
-                crate::infrastructure::local_filesystem::shell_action::shell_edit_tracked(&local)
-            }
-        };
-        let process = match launched {
-            Ok(process) => process,
-            Err(error) => {
-                let _ = diff_temp::remove_session(&session_dir);
-                FileExecuteController::notify_error(window, &error);
-                return;
-            }
-        };
-
         let edits = &mut state.ui.remote_edits;
         let id = edits.next_id;
         edits.next_id += 1;
         // `HWND` は `Send` でないので、監視・待機スレッドへは整数で渡す。
         let hwnd_raw = window.0 as isize;
 
+        // 監視は**エディターを起動する前に**張る。張れないまま起動すると、利用者は編集して
+        // 保存できるのに書き戻されない（しかも締めるまで気付けない）。
         let watcher = {
             let local = local.clone();
             DirectoryWatcher::new(
@@ -266,9 +269,43 @@ impl RemoteEditController {
                 SAVE_DEBOUNCE,
                 false,
             )
-            .map_err(|e| log::warn!("リモート編集の監視を始められない: {session_dir:?}: {e}"))
-            .ok()
         };
+        let watcher = match watcher {
+            Ok(watcher) => watcher,
+            Err(e) => {
+                log::warn!("リモート編集の監視を始められない: {session_dir:?}: {e}");
+                let _ = diff_temp::remove_session(&session_dir);
+                FileExecuteController::notify_error(
+                    window,
+                    &AppError::Io(std::io::Error::other(e.to_string())),
+                );
+                return;
+            }
+        };
+
+        let launched = match &request.command {
+            Some(command) => {
+                crate::infrastructure::external_app_launch::open_in_external_app_tracked(
+                    command, &local,
+                )
+                .map(Some)
+            }
+            None => crate::infrastructure::local_filesystem::shell_action::shell_edit_tracked(
+                &local,
+                Some(window.0 as isize),
+            ),
+        };
+        let process = match launched {
+            Ok(process) => process,
+            Err(error) => {
+                // 監視を先に止める（ハンドルが残っているとフォルダーを消せない）。
+                drop(watcher);
+                let _ = diff_temp::remove_session(&session_dir);
+                FileExecuteController::notify_error(window, &error);
+                return;
+            }
+        };
+
         let waiter = process.and_then(|process| {
             let local = local.clone();
             ProcessExitWaiter::new(
@@ -299,7 +336,7 @@ impl RemoteEditController {
                 local,
                 session_dir,
                 started: Instant::now(),
-                watcher,
+                watcher: Some(watcher),
                 waiter,
             },
         );
@@ -392,7 +429,7 @@ impl RemoteEditController {
             "尋ねた内容と判定が待つ内容が一致する"
         );
         match edit.session.on_answer(upload) {
-            AnswerDecision::Upload(hash) => Self::upload(state, window, id, hash),
+            AnswerDecision::Upload(_) => Self::upload(state, window, id),
             AnswerDecision::Ask(hash) => Self::post_ask(window, id, hash),
             AnswerDecision::End => Self::end(state, id),
             AnswerDecision::Idle => {}
@@ -417,15 +454,46 @@ impl RemoteEditController {
     }
 
     /// 上書きの転送を投入する。投入できなければ失敗として判定へ返す。
-    fn upload(state: &mut WindowState, window: HWND, id: RemoteEditId, _hash: ContentHash) {
-        let Some(edit) = state.ui.remote_edits.active.get(&id) else {
+    ///
+    /// 送るのは一時コピーそのものでなく、**この時点の写し**（[`ActiveRemoteEdit::upload_snapshot_path`]）。
+    /// 転送は他のジョブの後ろで待つことがあり、その間や転送中にも保存は起きる——一時コピーを
+    /// 直に読むと、切り詰めてから書くエディターの保存の途中を送り、しかもその内容を
+    /// 「書き戻し済み」と記録しうる。写した内容のハッシュを判定へ渡し、成功したらそれを
+    /// 書き戻し済みとする。写しは UI スレッドで作る——エディターで扱う規模のファイルを想定
+    /// しており、写しをジョブへ回すと「写した内容」を判定へ返す経路がもう 1 本要る。
+    fn upload(state: &mut WindowState, window: HWND, id: RemoteEditId) {
+        let Some(edit) = state.ui.remote_edits.active.get_mut(&id) else {
             return;
         };
-        let local = edit.local.clone();
+        let snapshot = edit.upload_snapshot_path();
+        let copied = snapshot
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::copy(&edit.local, &snapshot).map(|_| ()))
+            .map_err(AppError::from)
+            .and_then(|()| {
+                hash_file(&snapshot).ok_or_else(|| {
+                    AppError::Io(std::io::Error::other(
+                        "cannot re-read the write-back snapshot",
+                    ))
+                })
+            });
+        let actual = match copied {
+            Ok(actual) => actual,
+            Err(error) => {
+                log::warn!("書き戻しの写しを作れない: {snapshot:?}: {error}");
+                FileExecuteController::notify_error(window, &error);
+                Self::on_upload_complete(state, window, id, &Err(error));
+                return;
+            }
+        };
+        edit.session.on_upload_content(actual);
         let name = edit.name.clone();
         let dest_dir = edit.dest_dir.clone();
         let fs = edit.fs.clone();
-        match FileOperationController::submit_write_back(state, local, name, dest_dir, fs, window) {
+        match FileOperationController::submit_write_back(
+            state, snapshot, name, dest_dir, fs, window,
+        ) {
             Some(job) => {
                 state.ui.remote_edits.pending_upload.insert(job, id);
             }
@@ -435,9 +503,11 @@ impl RemoteEditController {
 
     /// セッションを締める。一時コピーの後始末は `Drop` が受け持つ。残す場合だけ知らせる。
     fn end(state: &mut WindowState, id: RemoteEditId) {
-        let Some(edit) = state.ui.remote_edits.active.remove(&id) else {
+        let Some(mut edit) = state.ui.remote_edits.active.remove(&id) else {
             return;
         };
+        // 知らせるかの判断も `Drop` と同じく実ファイルの内容で（通知の届いていない保存を拾う）。
+        edit.observe_current_content();
         if edit.session.end_outcome() == EndOutcome::KeepTemp {
             let path = edit.local.display().to_string();
             Self::show_toast(
@@ -479,4 +549,86 @@ fn hash_file(path: &Path) -> Option<ContentHash> {
         hasher.update(&buffer[..n]);
     }
     Some(hasher.finalize().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::mocks::MockFileSystem;
+
+    /// 一時フォルダーに `content` を置いたセッションを組む（監視・終了待ちなし）。
+    fn session_with(dir: &Path, content: &[u8]) -> ActiveRemoteEdit {
+        let session_dir = dir.join("session");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let local = session_dir.join("a.txt");
+        std::fs::write(&local, content).unwrap();
+        ActiveRemoteEdit {
+            session: RemoteEditSession::new(hash_file(&local).unwrap()),
+            fs: Arc::new(MockFileSystem::new(vec![])),
+            dest_dir: VirtualPath::from_string("sftp://host/dir"),
+            name: "a.txt".to_string(),
+            local,
+            session_dir,
+            started: Instant::now(),
+            watcher: None,
+            waiter: None,
+        }
+    }
+
+    /// `hash_file` は内容の SHA-256（空・複数チャンクも含め、`sha2` で直に取った値と一致）。
+    /// 読めないファイルは `None`。
+    #[test]
+    fn hash_file_matches_sha256_and_tolerates_missing_files() {
+        use sha2::{Digest as _, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        for content in [Vec::new(), vec![7u8; 200 * 1024 + 3]] {
+            let path = dir.path().join("f.bin");
+            std::fs::write(&path, &content).unwrap();
+            let expected: ContentHash = Sha256::digest(&content).into();
+            assert_eq!(hash_file(&path), Some(expected));
+        }
+        assert_eq!(hash_file(&dir.path().join("missing")), None);
+    }
+
+    /// リモートと一致したまま締めたら一時フォルダーを消す（残すと temp に積み上がる）。
+    #[test]
+    fn dropping_a_synced_session_deletes_the_temp_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let edit = session_with(dir.path(), b"same");
+        let session_dir = edit.session_dir.clone();
+        drop(edit);
+        assert!(!session_dir.exists(), "一致しているなら消すべき");
+    }
+
+    /// 保存の通知が届く前（まとめ待ちの間・監視が止まった後）に締めても、未反映の編集は
+    /// 消さない。通知で観測した内容だけで決めると、ここで利用者の編集を消す。
+    #[test]
+    fn dropping_keeps_an_edit_whose_save_was_never_notified() {
+        let dir = tempfile::tempdir().unwrap();
+        let edit = session_with(dir.path(), b"before");
+        std::fs::write(&edit.local, b"after").unwrap();
+        let local = edit.local.clone();
+        drop(edit);
+        assert_eq!(
+            std::fs::read(&local).unwrap(),
+            b"after",
+            "未反映の編集は残すべき"
+        );
+    }
+
+    /// 書き戻しの写しは監視対象（セッションのフォルダー直下）の外に置く。直下に置くと、
+    /// 写しを作るたびに保存として通知される。
+    #[test]
+    fn upload_snapshot_lives_outside_the_watched_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let edit = session_with(dir.path(), b"x");
+        let snapshot = edit.upload_snapshot_path();
+        assert_ne!(snapshot.parent(), Some(edit.session_dir.as_path()));
+        assert!(
+            snapshot.starts_with(&edit.session_dir),
+            "後始末で一緒に消える場所"
+        );
+        assert_eq!(snapshot.file_name(), edit.local.file_name());
+    }
 }

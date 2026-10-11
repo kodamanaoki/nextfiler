@@ -1059,7 +1059,10 @@ pub(crate) fn edit(path: &Path, window: Option<isize>) -> Result<(), AppError> {
 ///
 /// `SEE_MASK_FLAG_NO_UI` でシェルのエラーダイアログを出させない（失敗はこちらがトーストで返す）。
 /// パスは [`shell_execute_code`] と同じく `OsStr` から直接 UTF-16 にする。
-pub fn shell_edit_tracked(path: &Path) -> Result<Option<Owned<HANDLE>>, AppError> {
+pub fn shell_edit_tracked(
+    path: &Path,
+    window: Option<isize>,
+) -> Result<Option<Owned<HANDLE>>, AppError> {
     /// `ShellExecuteExW` 失敗時の `GetLastError` で、動詞に応えるアプリが無いことを表す。
     const ERROR_NO_ASSOCIATION: u32 = 1155;
     /// `hInstApp` が運ぶ旧式のエラーコードで、同じ意味（[`edit_error`]）。
@@ -1069,6 +1072,8 @@ pub fn shell_edit_tracked(path: &Path) -> Result<Option<Owned<HANDLE>>, AppError
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
+        // 親窓は [`edit`] と同じく渡す（関連付けの選択や昇格の UI の持ち主になる）。
+        hwnd: window.map_or(HWND::default(), |w| HWND(w as *mut _)),
         lpVerb: w!("edit"),
         lpFile: PCWSTR(path_wide.as_ptr()),
         nShow: SW_SHOW.0,

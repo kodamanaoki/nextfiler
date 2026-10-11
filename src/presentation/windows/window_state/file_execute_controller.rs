@@ -221,7 +221,8 @@ enum EditBlocked {
     Unresolvable,
     /// リモートの項目を含む複数選択（#1458）。リモート編集は 1 件ずつ監視・確認する。
     RemoteMultiple,
-    /// リモートだが書き戻せない置き場所（書庫など、#1458）。編集しても保存の行き先が無い。
+    /// リモートだが書き戻せない（書庫などの置き場所・Google ネイティブ形式などバイト列の実体を
+    /// 持たない項目、#1458）。編集しても保存の行き先が無い。
     NotWritable,
 }
 
@@ -494,8 +495,13 @@ impl FileExecuteController {
                 return EditAction::Warn(EditBlocked::NotWritable);
             }
             let item = &files[0];
-            let Some(dest_dir) = VirtualPath::from_string(&item.path.to_string_lossy()).parent()
-            else {
+            // バイト列の実体を持たない項目（Google ネイティブ形式・Box のブックマーク）は、
+            // 取得しても書き出した別形式（docx 等）か URL で、書き戻すと元の項目の位置へ
+            // それを上書きすることになる。
+            if item.subkind.is_some() {
+                return EditAction::Warn(EditBlocked::NotWritable);
+            }
+            let Some(dest_dir) = Self::remote_edit_dest_dir(state, pane_index, item) else {
                 return EditAction::Warn(EditBlocked::Unresolvable);
             };
             return EditAction::Remote(super::remote_edit_controller::RemoteEditRequest {
@@ -558,6 +564,43 @@ impl FileExecuteController {
             method,
             confirm_from,
         })
+    }
+
+    /// リモート編集の書き戻し先（項目の親フォルダー, #1458）。決められなければ `None`。
+    ///
+    /// **項目のパスから逆算しない。** ID で項目を指す FS（Google Drive / Box）では、一覧の
+    /// 項目のパスは `gdrive://{fileId}` という親を含まない形で、`parent()` は「クラウド
+    /// ドライブ」セクション（`cloud://`）を返す——書き戻しが必ず失敗する。普通のフォルダー
+    /// 一覧なら、項目の親は**表示中のフォルダーそのもの**なので、そちらを使う。
+    ///
+    /// 表示中のフォルダーが親でない一覧（横断集約・検索・再帰列挙の行）だけは項目のパスから
+    /// 引く。そこで ID の FS の項目（区間が 1 つしか無いもの）に当たったら、親を知る手段が
+    /// 無いので断る。
+    fn remote_edit_dest_dir(
+        state: &WindowState,
+        pane_index: usize,
+        item: &crate::domain::FileItem,
+    ) -> Option<VirtualPath> {
+        let current = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)?
+            .get_current_path();
+        let listed_in_current = !crate::application::navigator::is_cross_fs_listing(current)
+            && !current.is_search()
+            && item.relative_dir.is_none();
+        if listed_in_current {
+            return Some(current.clone());
+        }
+        match VirtualPath::from_string(&item.path.to_string_lossy()) {
+            VirtualPath::GoogleDrive { segments } | VirtualPath::Box { segments }
+                if segments.len() <= 1 =>
+            {
+                None
+            }
+            path => path.parent(),
+        }
     }
 
     /// 取得して編集する対象か（#1458）。ローカル実体でも OS シェルの名前空間でもない FS。
@@ -3244,6 +3287,11 @@ mod tests {
 
     /// ペインを `fs` の置かれた非ローカルのフォルダー（`sftp://host/dir`）へ移す（#1458）。
     fn remote_state(fs: Arc<dyn crate::domain::FileSystem>) -> WindowState {
+        remote_state_at(fs, VirtualPath::from_string("sftp://host/dir"))
+    }
+
+    /// ペインを `fs` の置かれた非ローカルのフォルダー `path` へ移す（#1458）。
+    fn remote_state_at(fs: Arc<dyn crate::domain::FileSystem>, path: VirtualPath) -> WindowState {
         use crate::application::navigator::{NavCommit, NavKind};
 
         let mut state = local_state();
@@ -3251,12 +3299,53 @@ mod tests {
             .active_tab_mut()
             .navigator
             .begin_navigation(NavCommit {
-                path: VirtualPath::from_string("sftp://host/dir"),
+                path,
                 fs,
                 kind: NavKind::Push,
                 target_name: None,
             });
         state
+    }
+
+    /// ID で項目を指す FS（Google Drive）の項目は、パスに親を含まない（`gdrive://{fileId}`）。
+    /// 書き戻し先を項目のパスから逆算すると「クラウドドライブ」セクション（`cloud://`）になり、
+    /// 書き戻しが必ず失敗する——表示中のフォルダーを書き戻し先にしなければ落ちる。
+    #[test]
+    fn remote_edit_writes_back_into_the_shown_folder_for_an_id_based_fs() {
+        use crate::presentation::windows::window_state::pane_test_support::gd_path;
+
+        let folder = gd_path(&[("root", "My Drive"), ("FOLDER", "Work")]);
+        let mut state = remote_state_at(Arc::new(MockFileSystem::new(vec![])), folder.clone());
+        focus_item(
+            &mut state,
+            crate::domain::FileItem::new(
+                "a.txt".to_string(),
+                PathBuf::from("gdrive://FILEID"),
+                crate::domain::FileType::File,
+                1,
+                None,
+                0,
+            ),
+        );
+
+        match FileExecuteController::edit_action(&mut state, 0) {
+            EditAction::Remote(request) => assert_eq!(request.dest_dir, folder),
+            EditAction::Warn(reason) => panic!("リモート編集にすべき: {reason:?}"),
+            _ => panic!("リモート編集にすべき"),
+        }
+    }
+
+    /// バイト列の実体を持たない項目（Google ネイティブ形式）は取得を始めずに断る。始めると、
+    /// 書き出した docx を元の文書の位置へ上書きで書き戻すことになる。
+    #[test]
+    fn edit_action_refuses_a_google_native_document() {
+        let mut state = remote_state(Arc::new(MockFileSystem::new(vec![])));
+        let mut item = remote_item("memo");
+        item.subkind = Some(crate::domain::file_system::ItemSubkind::GoogleNative(
+            crate::domain::google_export::GoogleNativeKind::Document,
+        ));
+        focus_item(&mut state, item);
+        assert_eq!(refusal(&mut state), Some(EditBlocked::NotWritable));
     }
 
     fn remote_item(name: &str) -> crate::domain::FileItem {

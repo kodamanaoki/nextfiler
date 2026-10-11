@@ -11,10 +11,14 @@
 //! - **無変更の保存は尋ねない。** エディターは内容が同じでも保存（更新時刻の変更）を
 //!   する。リモートと一致している内容（`synced`）への保存で毎回尋ねると、ただ保存した
 //!   だけで確認が出てしまう。基準は取得時の内容、アップロード成功後はその内容。
-//! - **同じ内容では二度尋ねない。** 断った内容、アップロードに失敗した内容は
-//!   `declined` に覚え、同じ内容の再保存では尋ねない。内容が変われば尋ねる。
-//!   失敗を自動で再試行しないのは、失敗の原因（権限・切断）が残ったまま確認が
-//!   無限に出続けるのを避けるため。
+//! - **断った内容では二度尋ねない。** 断った内容は `declined` に覚え、同じ内容の再保存では
+//!   尋ねない。内容が変われば尋ねる。
+//! - **書き戻しに失敗した内容は、自動では尋ね直さず、利用者が保存し直したら尋ね直す。**
+//!   失敗した内容は `failed` に覚え、完了直後の追い直しや終了時の確認では尋ねない（失敗の
+//!   原因——権限・切断——が残ったまま確認が出続けるのを避ける）。ただし利用者が明示的に
+//!   保存したら、内容が同じでも尋ねる。断った内容と扱いを分けるのは、失敗は利用者の意思
+//!   ではないから——同じ内容で二度と尋ねないと、一時的な切断のあと書き戻す手段が
+//!   「内容を変える」しか無くなる。
 //! - **確認中・アップロード中の保存は後回し。** 保存は `latest` に記録するだけで
 //!   `Ignore` を返し、確認の回答／アップロード完了の時点で `latest` を見て追い直す。
 //!   二重にダイアログを出さず、しかも最後の保存を取りこぼさない。
@@ -30,6 +34,13 @@
 //!   条件にする。引き渡しなら終了とせず監視を続ける。
 //! - **一時コピーにしか無い編集は消さない。** 終了時に未反映の内容が残っているなら
 //!   一時ファイルを残す（`KeepTemp`）。消してよいのはリモートと一致しているときだけ。
+//!   判断に使う「最後の内容」は、締める直前に呼び出し側が実ファイルを読み直して
+//!   [`RemoteEditSession::observe`] で渡す——保存の通知はまとめ待ちの分だけ遅れるので、
+//!   通知で観測した内容だけで決めると、保存の直後に窓を閉じたときに編集を消す。
+//! - **書き戻すのは、書き戻す時点の内容。** 確認に答えるまでの間にも保存は起きうる。
+//!   呼び出し側は転送元の写しを作った時点の内容を [`RemoteEditSession::on_upload_content`]
+//!   で知らせ、成功したらその内容を `synced` にする（確認した内容と違えば、その差は
+//!   完了後の追い直しが拾う）。
 
 use std::time::Duration;
 
@@ -37,6 +48,13 @@ use std::time::Duration;
 pub type ContentHash = [u8; 32];
 
 /// 起動からこの時間内に、内容を変えずに終わったプロセスは「引き渡し」とみなす。
+///
+/// **実測で詰めた値ではなく目安**（#1458 の時点）。引き渡しは起動したプロセスが既存の窓を
+/// 見つけてパスを渡すだけなので通常は 1 秒に満たないが、冷えた起動（初回のディスク読み・
+/// 更新確認）で延びる分の余裕を取った。誤判定の向きは非対称で、**短すぎる側が危ない**——
+/// 引き渡しを「終了」と取り違えるとセッションを締めて一時コピーを消し、エディターに開いた
+/// ままのファイルへの以後の保存は書き戻されない。長すぎる側は、無変更ですぐ閉じた普通の
+/// エディターのセッションが窓を閉じるまで残る（監視が 1 本残るだけ）。だから長めに取る。
 pub const HANDOFF_WINDOW: Duration = Duration::from_secs(5);
 
 /// 保存通知に対する判定。
@@ -98,8 +116,10 @@ pub struct RemoteEditSession {
     synced: ContentHash,
     /// 最後に観測した内容。
     latest: ContentHash,
-    /// 断った／アップロードに失敗した内容。
+    /// 断った内容（同じ内容では二度と尋ねない）。
     declined: Option<ContentHash>,
+    /// 書き戻しに失敗した内容（自動では尋ね直さない。利用者が保存し直せば尋ねる）。
+    failed: Option<ContentHash>,
     /// 確認ダイアログを出している内容。
     asking: Option<ContentHash>,
     /// アップロード中の内容。
@@ -114,6 +134,7 @@ impl RemoteEditSession {
             synced: baseline,
             latest: baseline,
             declined: None,
+            failed: None,
             asking: None,
             uploading: None,
             ending: false,
@@ -126,7 +147,7 @@ impl RemoteEditSession {
             return None;
         }
         let h = self.latest;
-        if h == self.synced || Some(h) == self.declined {
+        if h == self.synced || Some(h) == self.declined || Some(h) == self.failed {
             return None;
         }
         self.asking = Some(h);
@@ -140,6 +161,8 @@ impl RemoteEditSession {
     /// 保存を観測した（`hash` は保存後の内容）。
     pub fn on_saved(&mut self, hash: ContentHash) -> SaveDecision {
         self.latest = hash;
+        // 明示的な保存は、失敗した内容の書き戻しをやり直す意思表示として扱う。
+        self.failed = None;
         match self.start_ask_if_needed() {
             Some(h) => SaveDecision::Ask(h),
             None => SaveDecision::Ignore,
@@ -171,7 +194,7 @@ impl RemoteEditSession {
             if ok {
                 self.synced = h;
             } else {
-                self.declined = Some(h);
+                self.failed = Some(h);
             }
         }
         if let Some(h) = self.start_ask_if_needed() {
@@ -207,6 +230,21 @@ impl RemoteEditSession {
         } else {
             EndOutcome::KeepTemp
         }
+    }
+
+    /// 書き戻しの転送元として実際に写した内容を知らせる（[`AnswerDecision::Upload`] の後、
+    /// 転送を投入する前）。確認した内容から変わっていれば、成功時に `synced` になるのは
+    /// こちら。
+    pub fn on_upload_content(&mut self, actual: ContentHash) {
+        if self.uploading.is_some() {
+            self.uploading = Some(actual);
+        }
+    }
+
+    /// 尋ねずに最新の内容だけを記録する。締める直前に実ファイルを読み直した結果を渡し、
+    /// [`end_outcome`](Self::end_outcome) が最後の保存を見落とさないようにする。
+    pub fn observe(&mut self, hash: ContentHash) {
+        self.latest = hash;
     }
 
     /// プロセス終了により終了処理に入っているか。
@@ -273,16 +311,46 @@ mod tests {
         assert_eq!(s.on_upload_done(true), UploadFollowUp::Ask(C));
     }
 
-    /// 失敗した内容を同じ内容の再保存で自動的に尋ね直したら落ちる（別内容は尋ねる）。
+    /// 書き戻しに失敗した内容は、完了直後にも終了時にも自動では尋ね直さない（尋ねたら
+    /// 落ちる）が、利用者が同じ内容で保存し直したら尋ねる（尋ねなければ落ちる——一時的な
+    /// 切断のあと、書き戻す手段が「内容を変える」しか無くなる）。
     #[test]
-    fn failed_upload_is_not_retried_for_same_content() {
+    fn failed_upload_is_reasked_only_on_an_explicit_save() {
         let mut s = RemoteEditSession::new(A);
         assert_eq!(s.on_saved(B), SaveDecision::Ask(B));
         assert_eq!(s.on_answer(true), AnswerDecision::Upload(B));
         assert_eq!(s.on_upload_done(false), UploadFollowUp::Idle);
-        assert_eq!(s.on_saved(B), SaveDecision::Ignore);
         assert_eq!(s.end_outcome(), EndOutcome::KeepTemp);
-        assert_eq!(s.on_saved(C), SaveDecision::Ask(C));
+        assert_eq!(s.on_saved(B), SaveDecision::Ask(B));
+        assert_eq!(s.on_answer(true), AnswerDecision::Upload(B));
+        assert_eq!(s.on_upload_done(false), UploadFollowUp::Idle);
+        assert_eq!(
+            s.on_process_exit(LONG, B),
+            ExitDecision::End,
+            "終了時に失敗した内容を自動で尋ね直さない"
+        );
+        assert_eq!(s.end_outcome(), EndOutcome::KeepTemp);
+    }
+
+    /// 書き戻した内容が確認した内容と違えば、成功時に `synced` になるのは実際に送った内容
+    /// （確認した内容を記録すると、リモートと食い違ったまま「一致」と判定する）。
+    #[test]
+    fn synced_follows_the_uploaded_content_not_the_asked_one() {
+        let mut s = RemoteEditSession::new(A);
+        assert_eq!(s.on_saved(B), SaveDecision::Ask(B));
+        assert_eq!(s.on_answer(true), AnswerDecision::Upload(B));
+        s.on_upload_content(C);
+        s.observe(C);
+        assert_eq!(s.on_upload_done(true), UploadFollowUp::Idle);
+        assert_eq!(s.end_outcome(), EndOutcome::DeleteTemp);
+    }
+
+    /// 通知の届いていない保存も、締める直前の読み直し（`observe`）で拾って一時コピーを残す。
+    #[test]
+    fn observed_unsynced_content_keeps_temp() {
+        let mut s = RemoteEditSession::new(A);
+        s.observe(B);
+        assert_eq!(s.end_outcome(), EndOutcome::KeepTemp);
     }
 
     /// 短時間・無変更の終了（引き渡し）で End／ending になったら落ちる。以後の保存も拾える。
