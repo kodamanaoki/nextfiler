@@ -3615,6 +3615,7 @@ mod tests {
     #[test]
     fn info_rows_skip_missing_fields() {
         use crate::domain::item_metadata::ItemMetadata;
+        use crate::infrastructure::i18n;
         let item = mk_item("a.jpg");
         let build = |m: Option<&ItemMetadata>| {
             PreviewController::build_info(
@@ -3634,13 +3635,12 @@ mod tests {
                 .map(|(l, _)| l)
                 .collect()
         };
-        let tr = crate::infrastructure::i18n::tr;
 
         let title_only = ItemMetadata {
             title: Some("T".to_string()),
             ..Default::default()
         };
-        assert_eq!(labels(&title_only), vec![tr("label-col-title")]);
+        assert_eq!(labels(&title_only), vec![i18n::tr("label-col-title")]);
 
         let photo = ItemMetadata {
             date_taken: Some(std::time::SystemTime::UNIX_EPOCH),
@@ -3648,10 +3648,11 @@ mod tests {
             height: Some(480),
             ..Default::default()
         };
-        assert_eq!(
-            labels(&photo),
-            vec![tr("label-col-date-taken"), tr("label-col-dimensions")]
-        );
+        let photo_labels = vec![
+            i18n::tr("label-col-date-taken"),
+            i18n::tr("label-col-dimensions"),
+        ];
+        assert_eq!(labels(&photo), photo_labels);
         assert!(labels(&ItemMetadata::default()).is_empty());
     }
 
