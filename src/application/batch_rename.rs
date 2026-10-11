@@ -236,6 +236,19 @@ fn wildcard_text_to_expand(replacement: &str, groups: usize, used: &mut usize) -
     out
 }
 
+/// 置換文字列をモードに応じたテンプレートとして解析する（#2573）。正規表現モードでは `${name}`
+/// をキャプチャ参照として残し、`$1` 等の参照を区切りの明確な形へ正規化する
+/// （[`RenameTemplate::parse_regex_replacement`]）。
+///
+/// [`build_replace_rule`] と、書式エラーを種類で拾いたい呼び出し側（ダイアログ）が同じ規則で
+/// 解析するための共有点。
+pub fn parse_replacement(mode: SearchMode, replace: &str) -> Result<RenameTemplate, TemplateError> {
+    match mode {
+        SearchMode::Regex => RenameTemplate::parse_regex_replacement(replace),
+        SearchMode::Fixed | SearchMode::Wildcard => RenameTemplate::parse(replace),
+    }
+}
+
 /// [`ReplaceSpec`] から検索置換ルールを構築する（#936）。
 ///
 /// 検索文字列が空のときは全モードで無変換（従来の固定文字列置換の挙動を踏襲し、入力途中の
@@ -247,7 +260,7 @@ pub fn build_replace_rule(spec: &ReplaceSpec) -> Result<Box<dyn RenameRule>, Pat
     if spec.search.is_empty() {
         return Ok(Box::new(IdentityRule));
     }
-    let template = RenameTemplate::parse(&spec.replace).map_err(PatternError::from)?;
+    let template = parse_replacement(spec.mode, &spec.replace).map_err(PatternError::from)?;
     // トークンを含まない置換文字列は、解析前の文字列と同じ意味なので従来の最適化を使う。
     if spec.mode == SearchMode::Fixed && !spec.case_insensitive && !template.uses_metadata() {
         return Ok(Box::new(FixedStringReplace::new(
@@ -2847,6 +2860,59 @@ mod tests {
         // ユーザーが書いた `$1` は従来どおりキャプチャ参照。
         let s = spec(SearchMode::Regex, r"(\d+)", "[$1]{title}", false);
         assert_eq!(apply_titled(&s, "p1", "a$1"), "p[1]a$1");
+    }
+
+    /// キャプチャ参照の直後にトークンを書いても参照が値と連結されて別名にならない
+    /// （`$1` + `Sunset` → `$1Sunset` という名前のグループ → 空、を防ぐ）。
+    #[test]
+    fn regex_capture_ref_followed_by_token_keeps_the_ref() {
+        let s = spec(SearchMode::Regex, r"^(\d+)_.*", "$1{title}", false);
+        assert_eq!(apply_titled(&s, "001_x", "Sunset"), "001Sunset");
+        // 名前付き参照も同じ。
+        let s = spec(SearchMode::Regex, r"^(?P<n>\d+)_.*", "$n-{title}", false);
+        assert_eq!(apply_titled(&s, "001_x", "S"), "001-S");
+        // 単独の `$` の直後に値が来ても参照にならない。
+        let s = spec(SearchMode::Regex, r"x", "a$ {title}", false);
+        assert_eq!(apply_titled(&s, "x", "T"), "a$ T");
+        let s = spec(SearchMode::Regex, r"x", "a$${title}x$", false);
+        assert_eq!(apply_titled(&s, "x", "T"), "a$Tx$");
+        let s = spec(SearchMode::Regex, r"x", "a$-{title}", false);
+        assert_eq!(apply_titled(&s, "x", "T"), "a$-T");
+    }
+
+    /// 正規表現モードの `${title}` は名前付きキャプチャ参照であって、トークンではない
+    /// （既存のプリセットの意味を変えない）。`$${title}` は退避された `$` ＋トークン。
+    #[test]
+    fn regex_dollar_brace_is_capture_not_token() {
+        let s = spec(SearchMode::Regex, r"^(?P<title>.+)_x$", "${title}!", false);
+        let rule = build_replace_rule(&s).unwrap();
+        assert!(!rule.uses_metadata(), "`${{title}}` は参照");
+        assert_eq!(rule.apply("abc_x", 0), "abc!");
+        let s = spec(SearchMode::Regex, r"x", "$${title}", false);
+        assert!(build_replace_rule(&s).unwrap().uses_metadata());
+        assert_eq!(apply_titled(&s, "x", "T"), "$T");
+        // 固定・ワイルドカードでは `$` は常にリテラルなので、`${title}` は `$` ＋トークン。
+        let s = spec(SearchMode::Fixed, "x", "${title}", true);
+        assert_eq!(apply_titled(&s, "x", "T"), "$T");
+    }
+
+    /// トークンを含まない正規表現の置換文字列は、正規化しても結果が従来と同じ。
+    #[test]
+    fn regex_replacement_without_tokens_is_unchanged_by_normalization() {
+        for (search, replace, input, want) in [
+            (r"(\d+)_(\w+)", "${2}_${1}", "12_ab", "ab_12"),
+            (r"(\d+)", "<$1>", "a7", "a<7>"),
+            (r"(\d+)", "$$1", "a7", "a$1"),
+            (r"(\d+)", "a$", "7", "a$"),
+            (r"(\d+)", "$1_", "7", ""), // `$1_` は従来どおり「`1_` という名前」で空
+        ] {
+            let s = spec(SearchMode::Regex, search, replace, false);
+            assert_eq!(
+                build_replace_rule(&s).unwrap().apply(input, 0),
+                want,
+                "{replace}"
+            );
+        }
     }
 
     #[test]

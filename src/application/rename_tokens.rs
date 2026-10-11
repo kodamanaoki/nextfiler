@@ -160,6 +160,59 @@ pub fn sanitize_value(raw: &str) -> Option<String> {
     }
 }
 
+/// 正規表現の置換文字列のリテラル部分を、後ろに何が連結されても意味が変わらない形へ書き換える。
+///
+/// - `$name` / `$1` → `${name}` / `${1}`（名前の終わりを明示する）
+/// - `$$` と `${...}` はそのまま
+/// - 名前の続かない単独の `$` → `$$`（regex クレートでは元々リテラルの `$`。後ろにトークンの値が
+///   来ると `$値` という参照になってしまうので、退避形で固定する）
+///
+/// どれも regex クレートの展開規則の下で意味を変えない書き換えで、トークンを含まない置換文字列の
+/// 結果は従来と同じ。
+fn normalize_regex_refs(text: &str) -> String {
+    let is_name = |c: char| c == '_' || c.is_ascii_alphanumeric();
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '$' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        match chars.get(i + 1) {
+            Some('$') => {
+                out.push_str("$$");
+                i += 2;
+            }
+            Some('{') => {
+                // `${...}` は閉じ括弧まで写す（閉じなければ regex 側でもリテラル扱いの残り）。
+                let end = chars[i..]
+                    .iter()
+                    .position(|&c| c == '}')
+                    .map_or(chars.len(), |p| i + p + 1);
+                out.extend(&chars[i..end]);
+                i = end;
+            }
+            Some(&c) if is_name(c) => {
+                let end = chars[i + 1..]
+                    .iter()
+                    .position(|&c| !is_name(c))
+                    .map_or(chars.len(), |p| i + 1 + p);
+                out.push_str("${");
+                out.extend(&chars[i + 1..end]);
+                out.push('}');
+                i = end;
+            }
+            _ => {
+                out.push_str("$$");
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// テンプレートの 1 片。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Segment {
@@ -187,13 +240,32 @@ impl RenameTemplate {
 
     /// 文字列を解析する。未知の `{foo}` と閉じ括弧の無い `{` はそのまま文字として残す。
     pub fn parse(src: &str) -> Result<Self, TemplateError> {
+        Self::parse_inner(src, false)
+    }
+
+    /// 正規表現の置換文字列として解析する。[`Self::parse`] との違いは 2 つ:
+    ///
+    /// - 直前が `$` の `{...}`（`${1}` / `${name}`）はキャプチャ参照なのでトークンとして読まない。
+    ///   読むと、`(?P<title>…)` を `${title}` で参照していた既存の置換がメタデータへ化ける。
+    /// - リテラル部分の参照を区切りの明確な形へ正規化する（[`normalize_regex_refs`]）。
+    ///   regex クレートは `$name` の名前を英数字と `_` の最長一致で読むため、`$1{title}` の
+    ///   `$1` がトークンの値（`Sunset`）と連結されて `$1Sunset` という別の名前になり、空へ展開される。
+    pub fn parse_regex_replacement(src: &str) -> Result<Self, TemplateError> {
+        Ok(Self::parse_inner(src, true)?.map_text(normalize_regex_refs))
+    }
+
+    fn parse_inner(src: &str, dollar_brace_is_capture: bool) -> Result<Self, TemplateError> {
         let mut segments = Vec::new();
         let mut text = String::new();
         let mut rest = src;
         while let Some(open) = rest.find('{') {
             text.push_str(&rest[..open]);
             let after = &rest[open + 1..];
-            if let Some(close) = after.find('}')
+            // `$$` は `$` の退避なので、`{` の直前の `$` の連なりが奇数個のときだけ参照の `${`。
+            let is_capture = dollar_brace_is_capture
+                && text.chars().rev().take_while(|&c| c == '$').count() % 2 == 1;
+            if !is_capture
+                && let Some(close) = after.find('}')
                 && let Some(tok) = Token::parse(&after[..close])?
             {
                 if !text.is_empty() {

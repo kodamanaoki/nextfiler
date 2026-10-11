@@ -54,7 +54,7 @@ use windows::core::w;
 use crate::application::batch_rename::{
     CaseMode, ConflictKind, ConvertCase, EntryStatus, ExtensionScope, NumberTarget, PadNumbers,
     RenamePlan, RenameRule, ReplaceSpec, SearchMode, SequenceNumber, auto_pad_width, build_plan,
-    build_replace_rule,
+    build_replace_rule, parse_replacement,
 };
 use crate::application::rename_tokens::{MetadataLookup, RenameTemplate, TemplateError};
 use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue};
@@ -586,7 +586,7 @@ impl RuleInputs {
                 // 混ざらないよう先に解析して拾う。検索文字列が空のときルールは何もしないので
                 // （`build_replace_rule` も解析しない）、そのあいだは書式を見ない。
                 if !self.search.is_empty() {
-                    RenameTemplate::parse(&self.replace)?;
+                    parse_replacement(self.mode, &self.replace)?;
                 }
                 build_replace_rule(&ReplaceSpec {
                     mode: self.mode,
