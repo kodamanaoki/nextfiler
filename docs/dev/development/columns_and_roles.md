@@ -101,8 +101,11 @@ config 文字列（`as_str()`）として使える。旧 `Column` enum は撤廃
    `compare_items` も足す。**`SortRole` は `_ =>` を持たない enum なので、これらの `match` は
    コンパイルエラーで漏れが出る**。ロールをグループ化メニューへ載せる分だけは `match` で
    守れないため、`command_registry` の `every_sort_role_has_a_group_menu_command` が受け持つ。
-   副キーとして足すコマンド（`sort-then-by-*`、#1462）も同じで、
-   `every_sort_role_has_a_then_by_command` が受け持つ。
+   主キー・副キーとして選ぶコマンド（`sort-by-*` #1480 / `sort-then-by-*` #1462）も同じで、
+   `sort_role_radios_match_the_exhaustive_mapping` と `every_sort_role_has_a_then_by_command`
+   が受け持つ（テスト内の網羅 `match` の `sort_command_for` / `then_command_for` がコンパイル
+   エラーで漏れを出す）。並べ替えポップアップ（`sort_menu.rs` の `LAYOUT` / `THEN_LAYOUT`）への
+   掲載は手で足す。
 
 renderer・layouter・config 永続化・ソートインジケータは**変更不要**（レジストリ経由で自動追従）。
 
