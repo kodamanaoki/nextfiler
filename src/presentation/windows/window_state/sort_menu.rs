@@ -2,9 +2,12 @@
 //!
 //! 表示メニューの「並べ替え」（`IDM_VIEW_SORT_MENU`）とコマンドパレットの `sort-menu` から開く。
 //! 基準 5 つ（名前・サイズ・更新日時・作成日時・種類）と昇降 2 つを、今の並びにチェックを付けて
-//! 並べる。候補 7 件をメニューバーへ平置きすると表示メニューが伸びるので、文字コード指定（#1361）と
-//! 同じく選ぶと開くポップアップへ載せてある。末尾には多段ソート（#1462）のサブメニュー
-//! 「次の基準で並べ替え」（副キーの 5 基準＋区切り＋解除）が付く。副キーに含まれる基準にチェックが付く。
+//! 並べる。候補をメニューバーへ平置きすると表示メニューが伸びるので、文字コード指定（#1361）と
+//! 同じく選ぶと開くポップアップへ載せてある。メタデータ（#1385）の 6 基準（撮影日時・画像サイズ・
+//! タイトル・アーティスト・アルバム・ページ数）はサブメニュー「メタデータ」に入れる（#2571）。平置きすると
+//! 番号付きラベル（`numbered_label`）の `&1`〜`&9` が足りなくなるため。末尾には多段ソート（#1462）の
+//! サブメニュー「次の基準で並べ替え」（副キーの 5 基準＋メタデータのサブメニュー＋区切り＋解除）が付く。
+//! 副キーに含まれる基準にチェックが付く。
 //!
 //! # 選んだ項目は既存のディスパッチへ合流する
 //!
@@ -42,7 +45,7 @@ enum Entry {
     },
     /// 区切り線。
     Separator,
-    /// サブメニュー（#1462 の「次の基準で並べ替え」）。中の行の番号は 1 から振り直す。
+    /// サブメニュー（#2571 の「メタデータ」、#1462 の「次の基準で並べ替え」）。中の行の番号は 1 から振り直す。
     Submenu {
         /// 見出しの i18n キー。
         label_key: &'static str,
@@ -50,43 +53,80 @@ enum Entry {
     },
 }
 
-/// 並びの順（基準 → 区切り → 昇降）。区切りは `None`。
-const LAYOUT: [Option<usize>; 8] = [
-    Some(menu::IDM_VIEW_SORT_NAME),
-    Some(menu::IDM_VIEW_SORT_SIZE),
-    Some(menu::IDM_VIEW_SORT_MODIFIED),
-    Some(menu::IDM_VIEW_SORT_CREATED),
-    Some(menu::IDM_VIEW_SORT_TYPE),
-    None,
-    Some(menu::IDM_VIEW_SORT_ASCENDING),
-    Some(menu::IDM_VIEW_SORT_DESCENDING),
+/// 並びの表の 1 要素。
+enum Slot {
+    /// コマンド id（`IDM_VIEW_SORT_*`）の項目。
+    Item(usize),
+    /// 区切り線。
+    Separator,
+    /// サブメニュー（見出しの i18n キー, 中の並び）。
+    Submenu(&'static str, &'static [Slot]),
+}
+
+/// メタデータの基準（`MetadataField::ALL` の順＝列の順）。
+const METADATA_LAYOUT: [Slot; 6] = [
+    Slot::Item(menu::IDM_VIEW_SORT_DATE_TAKEN),
+    Slot::Item(menu::IDM_VIEW_SORT_DIMENSIONS),
+    Slot::Item(menu::IDM_VIEW_SORT_TITLE),
+    Slot::Item(menu::IDM_VIEW_SORT_ARTIST),
+    Slot::Item(menu::IDM_VIEW_SORT_ALBUM),
+    Slot::Item(menu::IDM_VIEW_SORT_PAGES),
 ];
 
-/// 副キーのサブメニューの並び（5 基準 → 区切り → 解除）。区切りは `None`。
-const THEN_LAYOUT: [Option<usize>; 7] = [
-    Some(menu::IDM_VIEW_SORT_THEN_NAME),
-    Some(menu::IDM_VIEW_SORT_THEN_SIZE),
-    Some(menu::IDM_VIEW_SORT_THEN_MODIFIED),
-    Some(menu::IDM_VIEW_SORT_THEN_CREATED),
-    Some(menu::IDM_VIEW_SORT_THEN_TYPE),
-    None,
-    Some(menu::IDM_VIEW_SORT_CLEAR_SECONDARY),
+/// メタデータの副キー（`MetadataField::ALL` の順）。
+const THEN_METADATA_LAYOUT: [Slot; 6] = [
+    Slot::Item(menu::IDM_VIEW_SORT_THEN_DATE_TAKEN),
+    Slot::Item(menu::IDM_VIEW_SORT_THEN_DIMENSIONS),
+    Slot::Item(menu::IDM_VIEW_SORT_THEN_TITLE),
+    Slot::Item(menu::IDM_VIEW_SORT_THEN_ARTIST),
+    Slot::Item(menu::IDM_VIEW_SORT_THEN_ALBUM),
+    Slot::Item(menu::IDM_VIEW_SORT_THEN_PAGES),
+];
+
+/// 並びの順（5 基準 → メタデータのサブメニュー → 区切り → 昇降）。
+const LAYOUT: [Slot; 9] = [
+    Slot::Item(menu::IDM_VIEW_SORT_NAME),
+    Slot::Item(menu::IDM_VIEW_SORT_SIZE),
+    Slot::Item(menu::IDM_VIEW_SORT_MODIFIED),
+    Slot::Item(menu::IDM_VIEW_SORT_CREATED),
+    Slot::Item(menu::IDM_VIEW_SORT_TYPE),
+    Slot::Submenu("sort-menu-metadata", &METADATA_LAYOUT),
+    Slot::Separator,
+    Slot::Item(menu::IDM_VIEW_SORT_ASCENDING),
+    Slot::Item(menu::IDM_VIEW_SORT_DESCENDING),
+];
+
+/// 副キーのサブメニューの並び（5 基準 → メタデータのサブメニュー → 区切り → 解除）。
+const THEN_LAYOUT: [Slot; 8] = [
+    Slot::Item(menu::IDM_VIEW_SORT_THEN_NAME),
+    Slot::Item(menu::IDM_VIEW_SORT_THEN_SIZE),
+    Slot::Item(menu::IDM_VIEW_SORT_THEN_MODIFIED),
+    Slot::Item(menu::IDM_VIEW_SORT_THEN_CREATED),
+    Slot::Item(menu::IDM_VIEW_SORT_THEN_TYPE),
+    Slot::Submenu("sort-menu-metadata", &THEN_METADATA_LAYOUT),
+    Slot::Separator,
+    Slot::Item(menu::IDM_VIEW_SORT_CLEAR_SECONDARY),
 ];
 
 /// `layout` を、`ctx` に対するコマンドレジストリの `checked` 述語でチェックを決めた行へ展開する。
-fn layout_entries(layout: &[Option<usize>], ctx: &CommandContext) -> Vec<Entry> {
+/// サブメニューは再帰で展開する。
+fn layout_entries(layout: &[Slot], ctx: &CommandContext) -> Vec<Entry> {
     layout
         .iter()
-        .filter_map(|slot| {
-            let Some(id) = *slot else {
-                return Some(Entry::Separator);
-            };
-            let command = command_registry::by_id(id)?;
-            Some(Entry::Item {
-                id,
-                label_key: command.name_key,
-                checked: command.checked.is_some_and(|f| f(ctx)),
-            })
+        .filter_map(|slot| match slot {
+            Slot::Separator => Some(Entry::Separator),
+            Slot::Item(id) => {
+                let command = command_registry::by_id(*id)?;
+                Some(Entry::Item {
+                    id: *id,
+                    label_key: command.name_key,
+                    checked: command.checked.is_some_and(|f| f(ctx)),
+                })
+            }
+            Slot::Submenu(label_key, inner) => Some(Entry::Submenu {
+                label_key,
+                entries: layout_entries(inner, ctx),
+            }),
         })
         .collect()
 }
@@ -176,15 +216,24 @@ mod tests {
     use super::*;
     use crate::application::item_model::SortRole;
 
-    const ALL_ROLES: [SortRole; 5] = [
+    use crate::domain::item_metadata::MetadataField;
+
+    const ALL_ROLES: [SortRole; 11] = [
         SortRole::Name,
         SortRole::Size,
         SortRole::ModifiedTime,
         SortRole::CreatedTime,
         SortRole::Type,
+        SortRole::Metadata(MetadataField::DateTaken),
+        SortRole::Metadata(MetadataField::Dimensions),
+        SortRole::Metadata(MetadataField::Title),
+        SortRole::Metadata(MetadataField::Artist),
+        SortRole::Metadata(MetadataField::Album),
+        SortRole::Metadata(MetadataField::PageCount),
     ];
 
-    fn items(entries: &[Entry]) -> Vec<(usize, bool)> {
+    /// 直下の項目だけ（サブメニューの中は見ない）。
+    fn top_items(entries: &[Entry]) -> Vec<(usize, bool)> {
         entries
             .iter()
             .filter_map(|e| match e {
@@ -192,6 +241,29 @@ mod tests {
                 Entry::Separator | Entry::Submenu { .. } => None,
             })
             .collect()
+    }
+
+    /// サブメニューの中も再帰で集めた全項目。
+    fn items(entries: &[Entry]) -> Vec<(usize, bool)> {
+        entries
+            .iter()
+            .flat_map(|e| match e {
+                Entry::Item { id, checked, .. } => vec![(*id, *checked)],
+                Entry::Separator => Vec::new(),
+                Entry::Submenu { entries, .. } => items(entries),
+            })
+            .collect()
+    }
+
+    /// `entries` 直下のサブメニュー（見出しキーで引く）。
+    fn submenu_of(entries: &[Entry], key: &str) -> Vec<Entry> {
+        entries
+            .iter()
+            .find_map(|e| match e {
+                Entry::Submenu { label_key, entries } if *label_key == key => Some(entries.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("サブメニュー {key} がある"))
     }
 
     /// (サイズ, 降順) なら「サイズ」と「降順」だけにチェックが付く。
@@ -225,6 +297,10 @@ mod tests {
                     ..Default::default()
                 };
                 for (id, checked) in items(&entries(sort)) {
+                    if id == menu::IDM_VIEW_SORT_CLEAR_SECONDARY {
+                        // 解除は動詞でありチェック状態を持たない。
+                        continue;
+                    }
                     let predicate = command_registry::by_id(id)
                         .and_then(|c| c.checked)
                         .expect("並べ替えの項目は checked 述語を持つ");
@@ -238,13 +314,22 @@ mod tests {
         }
     }
 
-    /// 7 つのラジオ項目がちょうど 1 回ずつ並び、基準と昇降の間に区切りが 1 本入る。
+    /// トップ側の 13 のラジオ項目（メタデータのサブメニュー内を含む。副キーのサブメニューは除く）が
+    /// ちょうど 1 回ずつ並び、メタデータと昇降の間、昇降とサブメニューの間に区切りが入る。
     #[test]
     fn entries_list_every_sort_radio_once() {
         let listed = entries(None);
-        let mut ids: Vec<usize> = items(&listed).into_iter().map(|(id, _)| id).collect();
+        let mut top = top_items(&listed);
+        top.extend(items(&submenu_of(&listed, "sort-menu-metadata")));
+        let mut ids: Vec<usize> = top.into_iter().map(|(id, _)| id).collect();
         ids.sort_unstable();
         let mut expected = vec![
+            menu::IDM_VIEW_SORT_DATE_TAKEN,
+            menu::IDM_VIEW_SORT_DIMENSIONS,
+            menu::IDM_VIEW_SORT_TITLE,
+            menu::IDM_VIEW_SORT_ARTIST,
+            menu::IDM_VIEW_SORT_ALBUM,
+            menu::IDM_VIEW_SORT_PAGES,
             menu::IDM_VIEW_SORT_NAME,
             menu::IDM_VIEW_SORT_SIZE,
             menu::IDM_VIEW_SORT_MODIFIED,
@@ -258,32 +343,79 @@ mod tests {
         assert_eq!(
             listed.iter().filter(|e| **e == Entry::Separator).count(),
             2,
-            "基準と昇降の間、昇降とサブメニューの間"
+            "メタデータと昇降の間、昇降とサブメニューの間"
         );
     }
 
-    /// サブメニューの行（取り出せなければ失敗）。
-    fn then_rows(sort: Option<SortSpec>) -> Vec<Entry> {
-        entries(sort)
+    /// メタデータのサブメニューは 6 フィールドが列の順（`MetadataField::ALL`）で並ぶ。
+    #[test]
+    fn metadata_submenu_lists_six_fields_in_column_order() {
+        let ids: Vec<usize> = top_items(&submenu_of(&entries(None), "sort-menu-metadata"))
             .into_iter()
-            .find_map(|e| match e {
-                Entry::Submenu { entries, .. } => Some(entries),
-                _ => None,
+            .map(|(id, _)| id)
+            .collect();
+        let expected: Vec<usize> = MetadataField::ALL
+            .iter()
+            .map(|f| match f {
+                MetadataField::DateTaken => menu::IDM_VIEW_SORT_DATE_TAKEN,
+                MetadataField::Dimensions => menu::IDM_VIEW_SORT_DIMENSIONS,
+                MetadataField::Title => menu::IDM_VIEW_SORT_TITLE,
+                MetadataField::Artist => menu::IDM_VIEW_SORT_ARTIST,
+                MetadataField::Album => menu::IDM_VIEW_SORT_ALBUM,
+                MetadataField::PageCount => menu::IDM_VIEW_SORT_PAGES,
             })
-            .expect("「次の基準で並べ替え」のサブメニューがある")
+            .collect();
+        assert_eq!(ids, expected);
     }
 
-    /// サブメニューは 5 基準 → 区切り → 解除の順で、先頭のポップアップ側にも 1 つだけ載る。
+    /// トップの番号付き行（項目とサブメニュー）は 9 以下。10 行目以降は `numbered_label` が
+    /// 番号を付けないので、キーボードで選べなくなる。
+    #[test]
+    fn top_level_numbered_rows_fit_in_nine() {
+        let numbered = entries(None)
+            .iter()
+            .filter(|e| !matches!(e, Entry::Separator))
+            .count();
+        assert!(numbered <= 9, "番号付き行が {numbered} 行ある");
+    }
+
+    /// 「次の基準で並べ替え」サブメニューの行（取り出せなければ失敗）。
+    fn then_rows(sort: Option<SortSpec>) -> Vec<Entry> {
+        submenu_of(&entries(sort), "sort-menu-then")
+    }
+
+    /// サブメニューは 5 基準 → メタデータのサブメニュー（6 件）→ 区切り → 解除の順で、
+    /// トップ側には「メタデータ」と「次の基準」の 2 つだけ載る。
     #[test]
     fn then_submenu_lists_five_roles_separator_and_clear() {
         let rows = then_rows(None);
         let ids: Vec<Option<usize>> = rows
             .iter()
+            .filter(|e| !matches!(e, Entry::Submenu { .. }))
             .map(|e| match e {
                 Entry::Item { id, .. } => Some(*id),
                 _ => None,
             })
             .collect();
+        let then_meta: Vec<usize> = items(&submenu_of(&rows, "sort-menu-metadata"))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            then_meta,
+            vec![
+                menu::IDM_VIEW_SORT_THEN_DATE_TAKEN,
+                menu::IDM_VIEW_SORT_THEN_DIMENSIONS,
+                menu::IDM_VIEW_SORT_THEN_TITLE,
+                menu::IDM_VIEW_SORT_THEN_ARTIST,
+                menu::IDM_VIEW_SORT_THEN_ALBUM,
+                menu::IDM_VIEW_SORT_THEN_PAGES,
+            ]
+        );
+        assert!(
+            matches!(rows[5], Entry::Submenu { .. }),
+            "5 基準の次がメタデータのサブメニュー"
+        );
         assert_eq!(
             ids,
             vec![
@@ -300,7 +432,7 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, Entry::Submenu { .. }))
             .count();
-        assert_eq!(submenus, 1);
+        assert_eq!(submenus, 2, "メタデータと次の基準");
     }
 
     /// 副キーに含まれる基準だけがチェックされ、主キーの基準・既存 7 項目のチェックは変わらない。
@@ -322,7 +454,7 @@ mod tests {
             ],
             "主キー（種類）は副キーのチェックに出ない"
         );
-        let top: Vec<usize> = items(&entries(Some(spec)))
+        let top: Vec<usize> = top_items(&entries(Some(spec)))
             .into_iter()
             .filter(|(_, c)| *c)
             .map(|(id, _)| id)
@@ -332,5 +464,23 @@ mod tests {
             vec![menu::IDM_VIEW_SORT_TYPE, menu::IDM_VIEW_SORT_DESCENDING],
             "既存 7 項目のチェックは主キーだけで決まる"
         );
+    }
+
+    /// 副キーがメタデータのとき、チェックはメタデータのサブメニューの中に出る。
+    #[test]
+    fn then_submenu_checks_metadata_secondary_inside_its_submenu() {
+        let spec = SortSpec::single(SortRole::Name, false)
+            .toggled_secondary(SortRole::Metadata(MetadataField::Artist));
+        let rows = then_rows(Some(spec));
+        assert!(
+            top_items(&rows).iter().all(|(_, c)| !*c),
+            "直下の基本 5 基準にはチェックが付かない"
+        );
+        let checked: Vec<usize> = items(&submenu_of(&rows, "sort-menu-metadata"))
+            .into_iter()
+            .filter(|(_, c)| *c)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(checked, vec![menu::IDM_VIEW_SORT_THEN_ARTIST]);
     }
 }

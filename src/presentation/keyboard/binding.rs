@@ -2599,6 +2599,12 @@ mod tests {
             ("sort-by-modified", menu::IDM_VIEW_SORT_MODIFIED),
             ("sort-by-created", menu::IDM_VIEW_SORT_CREATED),
             ("sort-by-type", menu::IDM_VIEW_SORT_TYPE),
+            ("sort-by-date-taken", menu::IDM_VIEW_SORT_DATE_TAKEN),
+            ("sort-by-dimensions", menu::IDM_VIEW_SORT_DIMENSIONS),
+            ("sort-by-title", menu::IDM_VIEW_SORT_TITLE),
+            ("sort-by-artist", menu::IDM_VIEW_SORT_ARTIST),
+            ("sort-by-album", menu::IDM_VIEW_SORT_ALBUM),
+            ("sort-by-pages", menu::IDM_VIEW_SORT_PAGES),
             ("sort-ascending", menu::IDM_VIEW_SORT_ASCENDING),
             ("sort-descending", menu::IDM_VIEW_SORT_DESCENDING),
             ("sort-next-role", menu::IDM_VIEW_SORT_NEXT_ROLE),
@@ -2609,6 +2615,18 @@ mod tests {
             ("sort-then-by-modified", menu::IDM_VIEW_SORT_THEN_MODIFIED),
             ("sort-then-by-created", menu::IDM_VIEW_SORT_THEN_CREATED),
             ("sort-then-by-type", menu::IDM_VIEW_SORT_THEN_TYPE),
+            (
+                "sort-then-by-date-taken",
+                menu::IDM_VIEW_SORT_THEN_DATE_TAKEN,
+            ),
+            (
+                "sort-then-by-dimensions",
+                menu::IDM_VIEW_SORT_THEN_DIMENSIONS,
+            ),
+            ("sort-then-by-title", menu::IDM_VIEW_SORT_THEN_TITLE),
+            ("sort-then-by-artist", menu::IDM_VIEW_SORT_THEN_ARTIST),
+            ("sort-then-by-album", menu::IDM_VIEW_SORT_THEN_ALBUM),
+            ("sort-then-by-pages", menu::IDM_VIEW_SORT_THEN_PAGES),
             ("sort-clear-secondary", menu::IDM_VIEW_SORT_CLEAR_SECONDARY),
         ] {
             assert_eq!(

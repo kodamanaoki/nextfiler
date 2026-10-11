@@ -177,6 +177,13 @@ define_menu_ids! {
     IDM_VIEW_SORT_MODIFIED;
     IDM_VIEW_SORT_CREATED;
     IDM_VIEW_SORT_TYPE;
+    /// メタデータ（#1385）の 6 フィールドを基準にする並べ替え（#2571）。
+    IDM_VIEW_SORT_DATE_TAKEN;
+    IDM_VIEW_SORT_DIMENSIONS;
+    IDM_VIEW_SORT_TITLE;
+    IDM_VIEW_SORT_ARTIST;
+    IDM_VIEW_SORT_ALBUM;
+    IDM_VIEW_SORT_PAGES;
     IDM_VIEW_SORT_ASCENDING;
     IDM_VIEW_SORT_DESCENDING;
     IDM_VIEW_SORT_NEXT_ROLE;
@@ -191,6 +198,12 @@ define_menu_ids! {
     IDM_VIEW_SORT_THEN_MODIFIED;
     IDM_VIEW_SORT_THEN_CREATED;
     IDM_VIEW_SORT_THEN_TYPE;
+    IDM_VIEW_SORT_THEN_DATE_TAKEN;
+    IDM_VIEW_SORT_THEN_DIMENSIONS;
+    IDM_VIEW_SORT_THEN_TITLE;
+    IDM_VIEW_SORT_THEN_ARTIST;
+    IDM_VIEW_SORT_THEN_ALBUM;
+    IDM_VIEW_SORT_THEN_PAGES;
     /// 副キーを全て外す（#1462）。
     IDM_VIEW_SORT_CLEAR_SECONDARY;
     /// 詳細表示のグループ表示（#880）の基準。6 つで排他のラジオ扱いにし、フォルダー単位で
@@ -1664,6 +1677,19 @@ mod tests {
             IDM_VIEW_SORT_THEN_MODIFIED,
             IDM_VIEW_SORT_THEN_CREATED,
             IDM_VIEW_SORT_THEN_TYPE,
+            // メタデータ（#2571）の 6 + 6 つも同じサブメニューに載る。
+            IDM_VIEW_SORT_DATE_TAKEN,
+            IDM_VIEW_SORT_DIMENSIONS,
+            IDM_VIEW_SORT_TITLE,
+            IDM_VIEW_SORT_ARTIST,
+            IDM_VIEW_SORT_ALBUM,
+            IDM_VIEW_SORT_PAGES,
+            IDM_VIEW_SORT_THEN_DATE_TAKEN,
+            IDM_VIEW_SORT_THEN_DIMENSIONS,
+            IDM_VIEW_SORT_THEN_TITLE,
+            IDM_VIEW_SORT_THEN_ARTIST,
+            IDM_VIEW_SORT_THEN_ALBUM,
+            IDM_VIEW_SORT_THEN_PAGES,
         ];
         for c in COMMANDS
             .iter()

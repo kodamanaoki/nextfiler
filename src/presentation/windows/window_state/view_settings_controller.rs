@@ -23,8 +23,9 @@ fn cycled_sort_role(role: SortRole, forward: bool) -> SortRole {
         ModifiedTime => (Size, CreatedTime),
         CreatedTime => (ModifiedTime, Type),
         Type => (CreatedTime, Name),
-        // メタデータ（#1385）は巡回に載せない。入ってこないし、メタデータから巡回すると
-        // 基本ロールの両端へ戻る。
+        // メタデータ（#1385）は巡回に載せない（#2571 で判断）。メタデータの基準へ入るたびに
+        // 全件走査（項目ごとに Property Store を開く）が走るので、巡回で通り過ぎるだけで 6 回
+        // 走査させることになる。メタデータから巡回すると基本ロールの端へ戻る。
         Metadata(_) => (Type, Name),
     };
     if forward { next } else { prev }

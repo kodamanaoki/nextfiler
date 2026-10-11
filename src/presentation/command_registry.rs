@@ -709,6 +709,54 @@ fn is_sort_created(ctx: &CommandContext) -> bool {
 fn is_sort_type(ctx: &CommandContext) -> bool {
     is_sort_role(ctx, crate::application::item_model::SortRole::Type)
 }
+fn is_sort_date_taken(ctx: &CommandContext) -> bool {
+    is_sort_role(
+        ctx,
+        crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::DateTaken,
+        ),
+    )
+}
+fn is_sort_dimensions(ctx: &CommandContext) -> bool {
+    is_sort_role(
+        ctx,
+        crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::Dimensions,
+        ),
+    )
+}
+fn is_sort_title(ctx: &CommandContext) -> bool {
+    is_sort_role(
+        ctx,
+        crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::Title,
+        ),
+    )
+}
+fn is_sort_artist(ctx: &CommandContext) -> bool {
+    is_sort_role(
+        ctx,
+        crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::Artist,
+        ),
+    )
+}
+fn is_sort_album(ctx: &CommandContext) -> bool {
+    is_sort_role(
+        ctx,
+        crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::Album,
+        ),
+    )
+}
+fn is_sort_pages(ctx: &CommandContext) -> bool {
+    is_sort_role(
+        ctx,
+        crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::PageCount,
+        ),
+    )
+}
 fn is_sort_ascending(ctx: &CommandContext) -> bool {
     ctx.sort.map(|s| !s.primary().1) == Some(true)
 }
@@ -735,6 +783,54 @@ fn is_sort_then_created(ctx: &CommandContext) -> bool {
 }
 fn is_sort_then_type(ctx: &CommandContext) -> bool {
     is_sort_then(ctx, crate::application::item_model::SortRole::Type)
+}
+fn is_sort_then_date_taken(ctx: &CommandContext) -> bool {
+    is_sort_then(
+        ctx,
+        crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::DateTaken,
+        ),
+    )
+}
+fn is_sort_then_dimensions(ctx: &CommandContext) -> bool {
+    is_sort_then(
+        ctx,
+        crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::Dimensions,
+        ),
+    )
+}
+fn is_sort_then_title(ctx: &CommandContext) -> bool {
+    is_sort_then(
+        ctx,
+        crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::Title,
+        ),
+    )
+}
+fn is_sort_then_artist(ctx: &CommandContext) -> bool {
+    is_sort_then(
+        ctx,
+        crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::Artist,
+        ),
+    )
+}
+fn is_sort_then_album(ctx: &CommandContext) -> bool {
+    is_sort_then(
+        ctx,
+        crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::Album,
+        ),
+    )
+}
+fn is_sort_then_pages(ctx: &CommandContext) -> bool {
+    is_sort_then(
+        ctx,
+        crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::PageCount,
+        ),
+    )
 }
 
 /// グループ表示の基準が `role`（`None` はグループ化しない）か（#880 / #1500）。6 項目は排他。
@@ -3441,6 +3537,84 @@ pub const COMMANDS: &[Command] = &[
         checked: Some(is_sort_type),
     },
     Command {
+        id: menu::IDM_VIEW_SORT_DATE_TAKEN,
+        name: "sort-by-date-taken",
+        name_key: "cmd-view-sort-date-taken",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_date_taken),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_DIMENSIONS,
+        name: "sort-by-dimensions",
+        name_key: "cmd-view-sort-dimensions",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_dimensions),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_TITLE,
+        name: "sort-by-title",
+        name_key: "cmd-view-sort-title",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_title),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_ARTIST,
+        name: "sort-by-artist",
+        name_key: "cmd-view-sort-artist",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_artist),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_ALBUM,
+        name: "sort-by-album",
+        name_key: "cmd-view-sort-album",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_album),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_PAGES,
+        name: "sort-by-pages",
+        name_key: "cmd-view-sort-pages",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_pages),
+    },
+    Command {
         id: menu::IDM_VIEW_SORT_ASCENDING,
         name: "sort-ascending",
         name_key: "cmd-view-sort-ascending",
@@ -3569,6 +3743,84 @@ pub const COMMANDS: &[Command] = &[
         category: Category::View,
         enabled: always,
         checked: Some(is_sort_then_type),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_THEN_DATE_TAKEN,
+        name: "sort-then-by-date-taken",
+        name_key: "cmd-view-sort-then-date-taken",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_then_date_taken),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_THEN_DIMENSIONS,
+        name: "sort-then-by-dimensions",
+        name_key: "cmd-view-sort-then-dimensions",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_then_dimensions),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_THEN_TITLE,
+        name: "sort-then-by-title",
+        name_key: "cmd-view-sort-then-title",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_then_title),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_THEN_ARTIST,
+        name: "sort-then-by-artist",
+        name_key: "cmd-view-sort-then-artist",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_then_artist),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_THEN_ALBUM,
+        name: "sort-then-by-album",
+        name_key: "cmd-view-sort-then-album",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_then_album),
+    },
+    Command {
+        id: menu::IDM_VIEW_SORT_THEN_PAGES,
+        name: "sort-then-by-pages",
+        name_key: "cmd-view-sort-then-pages",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_sort_then_pages),
     },
     Command {
         id: menu::IDM_VIEW_SORT_CLEAR_SECONDARY,
@@ -6089,14 +6341,39 @@ mod tests {
     /// コンパイルエラーになる（then-by コマンドの掲載漏れを防ぐ）。
     fn then_command_for(role: crate::application::item_model::SortRole) -> usize {
         use crate::application::item_model::SortRole;
+        use crate::domain::item_metadata::MetadataField;
         match role {
             SortRole::Name => menu::IDM_VIEW_SORT_THEN_NAME,
             SortRole::Size => menu::IDM_VIEW_SORT_THEN_SIZE,
             SortRole::ModifiedTime => menu::IDM_VIEW_SORT_THEN_MODIFIED,
             SortRole::CreatedTime => menu::IDM_VIEW_SORT_THEN_CREATED,
             SortRole::Type => menu::IDM_VIEW_SORT_THEN_TYPE,
-            // メタデータ（#1385）の then-by コマンドは今回スコープ外（M3 以降）。
-            SortRole::Metadata(_) => unreachable!("メタデータの then-by コマンドは未掲載"),
+            SortRole::Metadata(MetadataField::DateTaken) => menu::IDM_VIEW_SORT_THEN_DATE_TAKEN,
+            SortRole::Metadata(MetadataField::Dimensions) => menu::IDM_VIEW_SORT_THEN_DIMENSIONS,
+            SortRole::Metadata(MetadataField::Title) => menu::IDM_VIEW_SORT_THEN_TITLE,
+            SortRole::Metadata(MetadataField::Artist) => menu::IDM_VIEW_SORT_THEN_ARTIST,
+            SortRole::Metadata(MetadataField::Album) => menu::IDM_VIEW_SORT_THEN_ALBUM,
+            SortRole::Metadata(MetadataField::PageCount) => menu::IDM_VIEW_SORT_THEN_PAGES,
+        }
+    }
+
+    /// 主キーのコマンド（#1480 / #2571）の対応表。網羅 `match` なので、新しいロールを足すと
+    /// ここがコンパイルエラーになる。
+    fn sort_command_for(role: crate::application::item_model::SortRole) -> usize {
+        use crate::application::item_model::SortRole;
+        use crate::domain::item_metadata::MetadataField;
+        match role {
+            SortRole::Name => menu::IDM_VIEW_SORT_NAME,
+            SortRole::Size => menu::IDM_VIEW_SORT_SIZE,
+            SortRole::ModifiedTime => menu::IDM_VIEW_SORT_MODIFIED,
+            SortRole::CreatedTime => menu::IDM_VIEW_SORT_CREATED,
+            SortRole::Type => menu::IDM_VIEW_SORT_TYPE,
+            SortRole::Metadata(MetadataField::DateTaken) => menu::IDM_VIEW_SORT_DATE_TAKEN,
+            SortRole::Metadata(MetadataField::Dimensions) => menu::IDM_VIEW_SORT_DIMENSIONS,
+            SortRole::Metadata(MetadataField::Title) => menu::IDM_VIEW_SORT_TITLE,
+            SortRole::Metadata(MetadataField::Artist) => menu::IDM_VIEW_SORT_ARTIST,
+            SortRole::Metadata(MetadataField::Album) => menu::IDM_VIEW_SORT_ALBUM,
+            SortRole::Metadata(MetadataField::PageCount) => menu::IDM_VIEW_SORT_PAGES,
         }
     }
 
@@ -6105,14 +6382,18 @@ mod tests {
     #[test]
     fn every_sort_role_has_a_then_by_command() {
         use crate::application::item_model::{SortRole, SortSpec};
-        let all = [
+        use crate::domain::item_metadata::MetadataField;
+        let all: Vec<SortRole> = [
             SortRole::Name,
             SortRole::Size,
             SortRole::ModifiedTime,
             SortRole::CreatedTime,
             SortRole::Type,
-        ];
-        for role in all {
+        ]
+        .into_iter()
+        .chain(MetadataField::ALL.map(SortRole::Metadata))
+        .collect();
+        for &role in &all {
             let id = then_command_for(role);
             let command = by_id(id).unwrap_or_else(|| panic!("{role:?} の then-by が無い"));
             let checked = command.checked.expect("then-by は checked を持つ");
@@ -6190,7 +6471,61 @@ mod tests {
             menu::IDM_VIEW_SORT_TYPE,
             crate::application::item_model::SortRole::Type,
         ),
+        (
+            menu::IDM_VIEW_SORT_DATE_TAKEN,
+            crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::DateTaken,
+            ),
+        ),
+        (
+            menu::IDM_VIEW_SORT_DIMENSIONS,
+            crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::Dimensions,
+            ),
+        ),
+        (
+            menu::IDM_VIEW_SORT_TITLE,
+            crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::Title,
+            ),
+        ),
+        (
+            menu::IDM_VIEW_SORT_ARTIST,
+            crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::Artist,
+            ),
+        ),
+        (
+            menu::IDM_VIEW_SORT_ALBUM,
+            crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::Album,
+            ),
+        ),
+        (
+            menu::IDM_VIEW_SORT_PAGES,
+            crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::PageCount,
+            ),
+        ),
     ];
+
+    /// 表の各行の id が、網羅 `match` の `sort_command_for` と一致し、11 基準が重複なく載ること。
+    #[test]
+    fn sort_role_radios_match_the_exhaustive_mapping() {
+        use crate::application::item_model::SortRole;
+        use crate::domain::item_metadata::MetadataField;
+        for (id, role) in SORT_ROLE_RADIOS {
+            assert_eq!(*id, sort_command_for(*role), "{role:?}");
+        }
+        assert_eq!(SORT_ROLE_RADIOS.len(), 5 + MetadataField::ALL.len());
+        for field in MetadataField::ALL {
+            let role = SortRole::Metadata(field);
+            assert!(
+                SORT_ROLE_RADIOS.iter().any(|(_, r)| *r == role),
+                "{role:?} がラジオ表に無い"
+            );
+        }
+    }
 
     fn sort_checked(id: usize, ctx: &CommandContext) -> bool {
         let c = by_id(id).expect("並べ替え項目はレジストリに登録済み");
@@ -6317,6 +6652,13 @@ mod tests {
                 menu::IDM_VIEW_SORT_THEN_MODIFIED,
                 menu::IDM_VIEW_SORT_THEN_CREATED,
                 menu::IDM_VIEW_SORT_THEN_TYPE,
+                // メタデータ（#2571）の副キー 6 つ。主キー 6 つは SORT_ROLE_RADIOS 経由。
+                menu::IDM_VIEW_SORT_THEN_DATE_TAKEN,
+                menu::IDM_VIEW_SORT_THEN_DIMENSIONS,
+                menu::IDM_VIEW_SORT_THEN_TITLE,
+                menu::IDM_VIEW_SORT_THEN_ARTIST,
+                menu::IDM_VIEW_SORT_THEN_ALBUM,
+                menu::IDM_VIEW_SORT_THEN_PAGES,
             ])
             .collect();
         expected.sort_unstable();
