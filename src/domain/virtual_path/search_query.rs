@@ -11,12 +11,17 @@
 //! 検索結果ロケーションの表示名にも Omnibar 表記を使うため、ユーザーが打った文法が
 //! そのままタブ名に現れる。
 //!
+//! 上の 7 つに加え、メタデータ条件（`width:` `height:` `pages:` `taken:` `title:` `artist:`
+//! `album:`、#2572）を [`SearchQuery::metadata`] が持つ。文法と照合は `metadata_condition` に
+//! 閉じており、値の読み取り（I/O）は [`SearchMatcher::metadata`] を受け取る側が担う。
+//!
 //! 内容一致（content）と空フォルダー（empty, #941）は、この型だけでは判定できない。
 //! 前者はファイルの中身、後者は配下の再帰的な構成を読む必要があり、いずれも I/O を伴う。
 //! そのためここでは条件の有無を [`SearchMatcher::content_needle`] /
 //! [`SearchMatcher::empty_folders_only`] で公開するだけにとどめ、実際の読み取り・判定は
 //! infrastructure 層（`SearchFileSystem`）が行う。
 
+use super::metadata_condition::{MetadataConditions, MetadataMatcher};
 use crate::domain::exclude_patterns::{ExcludePatternError, ExcludePatterns};
 use crate::domain::file_system::FileItem;
 use crate::domain::file_type_group::FileTypeGroup;
@@ -375,6 +380,10 @@ pub struct SearchQuery {
     /// 切り替えであり、名前・種類などの絞り込み条件のように打ち込んで指定するものではない
     /// ため（タブ名にも現れない）。
     pub flatten: bool,
+    /// メタデータ条件（`width:` `height:` `pages:` `taken:` `title:` `artist:` `album:`、#2572）。
+    /// 値の読み取りに I/O が要るため、[`SearchMatcher::matches`] では判定しない
+    /// （[`SearchMatcher::metadata`] を渡すところまでが役目）。
+    pub metadata: MetadataConditions,
 }
 
 impl SearchQuery {
@@ -404,6 +413,7 @@ impl SearchQuery {
             && !self.empty_folders
             && self.tags.is_empty()
             && !self.flatten
+            && self.metadata.is_empty()
     }
 
     /// flatten だけが真で、他の条件が一切無いか（`roots` / `exclude` は走査**範囲**の指定
@@ -464,6 +474,7 @@ impl SearchQuery {
             modified_since: self.modified_since.and_then(local_start_of_day),
             modified_before: self.modified_before.and_then(local_start_of_day),
             content_lower: self.content.to_lowercase(),
+            metadata: (!self.metadata.is_empty()).then(|| self.metadata.matcher()),
         }
     }
 
@@ -542,7 +553,12 @@ impl SearchQuery {
                         }
                         continue;
                     }
-                    _ => {}
+                    other => {
+                        // メタデータ条件（#2572）。
+                        if query.metadata.apply_token(other, value) {
+                            continue;
+                        }
+                    }
                 }
             }
             words.push(token);
@@ -591,7 +607,8 @@ impl SearchQuery {
                     }
                     KEY_IN => parse_root_group(value).is_empty(),
                     KEY_EXCLUDE => !matches!(ExcludePatterns::parse(value), Ok(Some(_))),
-                    _ => false,
+                    // メタデータ条件（#2572）。
+                    other => MetadataConditions::unreadable(other, value).unwrap_or(false),
                 }
             })
             .map(str::to_string)
@@ -626,6 +643,7 @@ impl SearchQuery {
                     .join(&TAG_OR_SEPARATOR.to_string())
             ));
         }
+        self.metadata.write_tokens(&mut parts);
         if !self.content.is_empty() {
             parts.push(format!("{KEY_CONTENT}:{}", self.content));
         }
@@ -832,6 +850,8 @@ pub struct SearchMatcher<'a> {
     modified_before: Option<SystemTime>,
     /// 小文字化済みの内容検索語（空なら内容条件なし）。
     content_lower: String,
+    /// メタデータ条件の照合器（#2572）。条件が無ければ `None`。
+    metadata: Option<MetadataMatcher>,
 }
 
 impl SearchMatcher<'_> {
@@ -897,6 +917,15 @@ impl SearchMatcher<'_> {
         }
     }
 
+    /// メタデータ条件（#2572）の照合器。条件が無ければ `None`。
+    ///
+    /// [`matches`](Self::matches) では判定しない。値の読み取り（EXIF・タグ等のプロパティ取得）が
+    /// I/O を伴うため、[`content_needle`](Self::content_needle) と同じく、条件を渡すところまでが
+    /// 役目。読んだ値に対する判定は [`MetadataMatcher::matches`] を呼び出し側が当てる。
+    pub fn metadata(&self) -> Option<&MetadataMatcher> {
+        self.metadata.as_ref()
+    }
+
     /// 「実質空のフォルダーのみ」条件が指定されているか（#941）。
     ///
     /// 真なら呼び出し側（infrastructure）は配下を後順に走査して実質空のフォルダーを求め、
@@ -933,7 +962,7 @@ pub fn format_date(date: NaiveDate) -> String {
 
 /// 日付をローカルタイムのその日 00:00 の絶対時刻へ解決する。
 /// DST の切り替えで 00:00 が存在しない日付では、その日の最も早い時刻を採用する。
-fn local_start_of_day(date: NaiveDate) -> Option<SystemTime> {
+pub(super) fn local_start_of_day(date: NaiveDate) -> Option<SystemTime> {
     let naive = date.and_hms_opt(0, 0, 0)?;
     let local = Local.from_local_datetime(&naive).earliest()?;
     Some(SystemTime::from(local))
@@ -1919,5 +1948,76 @@ mod tests {
         ] {
             assert_eq!(parse_date(s), None, "should reject {s:?}");
         }
+    }
+
+    // ===== メタデータ条件（#2572） =====
+
+    const METADATA_TEXT: &str = "width:>1920 height:<=1080 pages:5..10 taken:2023..2024-06 title:alpha artist:歌手 album:best";
+
+    #[test]
+    fn metadata_tokens_roundtrip_omnibar_and_url() {
+        let q = SearchQuery::parse_omnibar_text(METADATA_TEXT);
+        assert_eq!(
+            q.metadata.present_keys(),
+            vec![
+                "width", "height", "pages", "taken", "title", "artist", "album"
+            ]
+        );
+        assert_eq!(q.to_omnibar_text(), METADATA_TEXT);
+        assert_eq!(SearchQuery::parse_omnibar_text(&q.to_omnibar_text()), q);
+
+        // `search://` URL の往復（キー名は Omnibar と同一）。
+        let path = crate::domain::virtual_path::VirtualPath::Search {
+            base: Box::new(crate::domain::virtual_path::VirtualPath::Physical(
+                PathBuf::from(r"C:\work"),
+            )),
+            query: Box::new(q.clone()),
+        };
+        let url = path.to_canonical_url();
+        assert!(
+            url.contains("&width=%3E1920&height=%3C%3D1080&pages=5..10"),
+            "{url}"
+        );
+        assert_eq!(
+            crate::domain::virtual_path::VirtualPath::from_string(&url),
+            path
+        );
+    }
+
+    #[test]
+    fn metadata_only_query_is_not_empty() {
+        for text in ["width:>1", "taken:2024", "title:a"] {
+            assert!(!SearchQuery::parse_omnibar_text(text).is_empty(), "{text}");
+        }
+        assert!(SearchQuery::parse_omnibar_text("width:big").is_empty());
+        assert!(
+            SearchQuery::parse_omnibar_text("width:>1")
+                .matcher()
+                .metadata()
+                .is_some()
+        );
+        assert!(SearchQuery::new("a").matcher().metadata().is_none());
+    }
+
+    #[test]
+    fn unreadable_metadata_values_are_reported() {
+        assert_eq!(
+            SearchQuery::unreadable_condition_tokens(
+                "width:big taken:2024-13 artist: width:>1 pages:5..1 title:x"
+            ),
+            vec!["width:big", "taken:2024-13", "artist:", "pages:5..1"]
+        );
+    }
+
+    #[test]
+    fn metadata_tokens_do_not_leak_into_term() {
+        let q = SearchQuery::parse_omnibar_text("report width:>1");
+        assert_eq!(q.term, "report");
+        // 重複は後勝ち。
+        let q = SearchQuery::parse_omnibar_text("width:>1 width:<5");
+        assert_eq!(
+            q.metadata.width,
+            crate::domain::virtual_path::CountFilter::parse("<5")
+        );
     }
 }

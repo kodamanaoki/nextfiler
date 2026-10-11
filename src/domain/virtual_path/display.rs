@@ -307,6 +307,8 @@ impl VirtualPathDisplay for VirtualPath {
                 if let Some(size) = &query.size {
                     url.push_str(&format!("&size={}", urlencoding::encode(&size.as_value())));
                 }
+                // メタデータ条件（#2572）。
+                query.metadata.write_query(&mut url);
                 // 属性（#1356）はタグと同じく群ごとに同じキーを繰り返す。
                 for group in &query.attributes {
                     let value = group

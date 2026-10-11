@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 mod display;
 mod location_key;
+mod metadata_condition;
 mod ops;
 mod parser;
 mod search_query;
@@ -12,6 +13,9 @@ mod wsl;
 
 pub use display::{VirtualPathDisplay, encode_segment};
 pub use location_key::{location_match_key, same_location};
+pub use metadata_condition::{
+    CountFilter, MetadataConditions, MetadataMatcher, TakenFilter, TakenPeriod,
+};
 pub use ops::VirtualPathOps;
 // `FileTypeGroup` の定義は domain 直下（#865 で描画側と共用するため引き上げた）。検索の
 // `type=` フィルターと同じ名前空間から引けるよう、ここから再エクスポートし続ける。
