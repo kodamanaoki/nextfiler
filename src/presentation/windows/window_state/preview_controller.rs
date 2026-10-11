@@ -753,20 +753,44 @@ impl PreviewController {
                 .and_then(|index| lv.item_at(index as usize))
                 .filter(|it| it.file_type != FileType::ParentDir);
         }
-        let on_advanced_row = state
-            .ui
-            .layout_state
-            .preview_advanced_to
-            .as_ref()
-            .is_some_and(|(advanced_view, path)| {
-                *advanced_view == view_id && focused.as_ref().is_some_and(|it| &it.path == path)
-            });
+        let on_advanced_row = Self::is_advanced_row(state, view_id, focused.as_ref());
         if on_advanced_row {
             summary = SelectionSummary::default();
         } else {
             state.ui.layout_state.preview_advanced_to = None;
         }
         (summary, focused)
+    }
+
+    /// カーソル行が送りの着地行（`preview_advanced_to`, #2430）か。`view_id` は見ているビュー。
+    fn is_advanced_row(
+        state: &WindowState,
+        view_id: crate::application::roles_updater::ViewId,
+        focused: Option<&FileItem>,
+    ) -> bool {
+        state
+            .ui
+            .layout_state
+            .preview_advanced_to
+            .as_ref()
+            .is_some_and(|(advanced_view, path)| {
+                *advanced_view == view_id && focused.is_some_and(|it| &it.path == path)
+            })
+    }
+
+    /// ペインのカーソルが送りの着地行に居るか（読むだけ。印は落とさない）。このあいだ詳細タブは
+    /// マークが 2 件以上あっても着地行を出すので、タグの対象（`TagController::details_targets`）も
+    /// これで揃える（PR#2610 レビュー P2）。
+    pub(crate) fn on_advanced_row(state: &WindowState, pane_index: usize) -> bool {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return false;
+        };
+        let tab = pane.active_tab();
+        let focused = tab.list_view.as_ref().and_then(|lv| {
+            lv.get_focused_item_index()
+                .and_then(|index| lv.item_at(index as usize))
+        });
+        Self::is_advanced_row(state, tab.view_id, focused.as_ref())
     }
 
     /// 詳細タブを組み直させる（#1507）。同一性を落としてから出し直す。タグの付け外し・テーマ・
@@ -3875,6 +3899,49 @@ mod tests {
             vec![red],
             "マークしていない行には触れない"
         );
+    }
+
+    /// マーク 2 件以上のまま送りで別の行へ着地したら、詳細は着地行を出すので、マークの共通タグは
+    /// 出さず、「×」もマークの行から外さない（PR#2610 レビュー P2）。
+    #[test]
+    fn advance_landing_does_not_show_or_touch_the_marks_tags() {
+        let (mut state, observer, store) = state_with_tags(vec![
+            sized("a.txt", 1),
+            sized("b.txt", 1),
+            sized("c.txt", 1),
+        ]);
+        let red = store.create("red", TagColor::Red).id;
+        for name in ["a.txt", "b.txt"] {
+            store.assign(&key_of(&state, name), &red);
+        }
+        mark(&observer, &[0, 1], 2);
+        PreviewController::follow_cursor(&mut state, 0);
+        let view = state
+            .ui
+            .layout_state
+            .info_view
+            .as_ref()
+            .expect("詳細を出す");
+        assert_eq!(view.title, "c.txt");
+        assert!(
+            view.tags.is_none(),
+            "着地行を出しているあいだマークのタグを出してはいけない"
+        );
+        assert!(TagController::details_targets(&state, 0).is_empty());
+
+        TagController::handle_unassign_tag(&mut state, &red);
+        for name in ["a.txt", "b.txt"] {
+            assert_eq!(
+                store.assigned_ids(&key_of(&state, name)),
+                vec![red.clone()],
+                "{name} のタグを外してはいけない"
+            );
+        }
+
+        // 着地行から離れてダイジェストへ戻れば共通タグを出す。
+        mark(&observer, &[0, 1], 0);
+        PreviewController::update_for_selection(&mut state, 0);
+        assert_eq!(shown_tags(&state), vec![("red".to_string(), true)]);
     }
 
     /// マーク 1 件＋カーソルが別の行のときは、詳細が出す行と「＋」の対象（マークの行）が食い違うので

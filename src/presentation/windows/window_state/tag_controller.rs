@@ -112,7 +112,8 @@ impl TagController {
     /// そのマーク全部、それ以外はカーソル行（`..` 除外）。何も無い（現在のフォルダーを出している）・
     /// タグ機能が使えない・ごみ箱の中なら空。
     ///
-    /// **マークが 1 件でカーソルが別の行にあるときは空**にする。詳細はカーソル行を出すが、
+    /// **マークが 1 件でカーソルが別の行にあるとき、およびマーク 2 件以上のままプレビュー送りの
+    /// 着地行にカーソルが居るときは空**にする。詳細はカーソル行を出すが、
     /// 「＋」のポップアップが対象にする [`selected_targets`](Self::selected_targets) はマークの行で、
     /// 出している行と操作される行が食い違うため。
     pub fn details_targets(state: &WindowState, pane_index: usize) -> Vec<TagTarget> {
@@ -126,8 +127,15 @@ impl TagController {
         if current.is_recycle_bin() {
             return Vec::new();
         }
+        // 送りの着地行（#2430）にカーソルが居るあいだ、詳細はマークが残っていても着地行を出す。
+        // そこでマークの共通タグを出すと、表示している行と「×」「＋」が操作する行（マーク）が
+        // 食い違う（PR#2610 レビュー P2）——マーク 1 件＋カーソル別行と同じく出さない。
+        let on_advanced_row = super::PreviewController::on_advanced_row(state, pane_index);
         let marked = pane.get_marked_file_items();
         if marked.len() >= 2 {
+            if on_advanced_row {
+                return Vec::new();
+            }
             return Self::targets_from_items(current, marked);
         }
         let Some(lv) = pane.active_tab().list_view.as_ref() else {
