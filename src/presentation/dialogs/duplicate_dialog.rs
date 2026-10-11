@@ -164,12 +164,28 @@ pub fn duplicate_rows(scan: &DuplicateScan) -> Vec<DuplicateRow> {
 /// （`sync_preview_dialog` の `unreadable` / `skipped_links` と同じ考え方）。
 pub fn summary_text(scan: &DuplicateScan) -> String {
     let files: usize = scan.groups.iter().map(|g| g.files.len()).sum();
-    let mut text = crate::fl!(
-        "duplicate-summary",
-        groups = scan.groups.len(),
-        files = files,
-        size = format_size(scan.total_reclaimable_bytes())
-    );
+    // 基準を含む走査では「各組 1 個だけ残す」ではなく「基準を残す」が実際にできる操作
+    // （基準の行は選択も削除もできない）。空く量も基準をすべて残した値で数える。
+    let size = format_size(scan.total_reclaimable_bytes());
+    let mut text = if scan
+        .groups
+        .iter()
+        .any(|g| g.files.iter().any(|c| c.is_reference))
+    {
+        crate::fl!(
+            "duplicate-summary-reference",
+            groups = scan.groups.len(),
+            files = files,
+            size = size
+        )
+    } else {
+        crate::fl!(
+            "duplicate-summary",
+            groups = scan.groups.len(),
+            files = files,
+            size = size
+        )
+    };
     if scan.unreadable_files > 0 {
         text.push_str(&crate::fl!(
             "duplicate-summary-unreadable-files",
@@ -910,6 +926,36 @@ mod tests {
         assert!(
             text.contains(&format_size(300)),
             "空く量が出ていない: {text}"
+        );
+    }
+
+    /// 基準を含む走査のサマリは「基準を残す」文言で、空く量は基準をすべて残した値
+    /// （PR#2566 レビュー P3）。基準 2 件＋複製 1 件（各 1000 バイト）なら 1000 バイト。
+    #[test]
+    fn summary_in_reference_mode_keeps_every_reference() {
+        crate::tests::i18n::init_i18n();
+        let file = |name: &str, is_reference: bool| DuplicateCandidate {
+            is_reference,
+            size: 1000,
+            ..candidate("", name)
+        };
+        let scan = DuplicateScan {
+            groups: vec![DuplicateGroup {
+                files: vec![file("r1", true), file("r2", true), file("copy", false)],
+                size: 1000,
+                hex: "x".into(),
+            }],
+            ..Default::default()
+        };
+        let text = summary_text(&scan);
+        assert_eq!(
+            text,
+            crate::fl!(
+                "duplicate-summary-reference",
+                groups = 1,
+                files = 3,
+                size = format_size(1000)
+            )
         );
     }
 

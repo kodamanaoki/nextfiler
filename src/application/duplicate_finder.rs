@@ -94,9 +94,19 @@ pub struct DuplicateGroup {
 }
 
 impl DuplicateGroup {
-    /// この群で 1 件だけ残して他を消したときに空くバイト数。
+    /// この群で消せるものを消したときに空くバイト数。
+    ///
+    /// 基準を含む群は**基準をすべて残す**（基準の行は選択も削除もできない, #1466）ので、空くのは
+    /// 非基準の件数ぶん。基準を含まない群は 1 件だけ残す。`len() - 1` で一律に数えると、独立した
+    /// 基準が 2 件ある群で回収できない基準ぶんまで「空く」と表示する。
     pub fn reclaimable_bytes(&self) -> u64 {
-        self.size * (self.files.len().saturating_sub(1)) as u64
+        let references = self.files.iter().filter(|c| c.is_reference).count();
+        let removable = if references > 0 {
+            self.files.len() - references
+        } else {
+            self.files.len().saturating_sub(1)
+        };
+        self.size * removable as u64
     }
 }
 
@@ -350,6 +360,22 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(scan.total_reclaimable_bytes(), 200);
+    }
+
+    /// 基準を含む群は基準をすべて残すので、空くのは非基準の件数ぶん（PR#2566 レビュー P3）。
+    /// 独立した基準 2 件＋複製 1 件なら、回収できるのは複製 1 件だけ。
+    #[test]
+    fn reclaimable_bytes_keeps_every_reference() {
+        let reference = |name: &str| DuplicateCandidate {
+            is_reference: true,
+            ..candidate(name, 100)
+        };
+        let group = DuplicateGroup {
+            files: vec![reference("r1"), reference("r2"), candidate("copy", 100)],
+            size: 100,
+            hex: "x".into(),
+        };
+        assert_eq!(group.reclaimable_bytes(), 100);
     }
 
     /// 「重複はありません」と言い切れるのは、読めなかったものが 1 つも無いときだけ。

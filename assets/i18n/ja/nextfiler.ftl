@@ -2180,6 +2180,7 @@ duplicate-col-name = 名前
 duplicate-col-location = 場所
 duplicate-col-size = サイズ
 duplicate-summary = {$groups} 組 / {$files} 個が重複しています（各組 1 個だけ残すと {$size} 空きます）
+duplicate-summary-reference = {$groups} 組 / {$files} 個が一致しています（基準を残して複製を消すと {$size} 空きます）
 # 読めなかったもの・対象外にしたものは必ず添える。伏せると「配下の重複は全部出ている」と
 # 受け取られる（sync-preview-unreadable / sync-preview-skipped-links と同じ考え方）。
 duplicate-summary-unreadable-files = {" "}／ {$count} 個のファイルは読み取れませんでした

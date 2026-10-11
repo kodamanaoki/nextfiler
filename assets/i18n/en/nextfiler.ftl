@@ -2191,6 +2191,7 @@ duplicate-col-name = Name
 duplicate-col-location = Location
 duplicate-col-size = Size
 duplicate-summary = {$groups} set(s) / {$files} duplicate file(s) (keeping one per set frees {$size})
+duplicate-summary-reference = {$groups} set(s) / {$files} matching file(s) (deleting the copies and keeping the reference files frees {$size})
 # Never hide files that could not be read or were excluded; otherwise the list reads as
 # "every duplicate below this folder is here" (same reasoning as sync-preview-unreadable).
 duplicate-summary-unreadable-files = {" "}/ {$count} file(s) could not be read
