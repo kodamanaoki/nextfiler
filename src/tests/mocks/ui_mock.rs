@@ -110,7 +110,7 @@ pub struct MockListView {
     /// （`unscanned_metadata_ids` / `apply_item_metadata`）と `set_sort` はこの実モデルへ当て、
     /// 「ソート指定にメタデータを含むときだけ並べ直す」実ビューと同じ振る舞いを保つ。
     /// 表示用の控え（`model_items` 等）は `set_model` 時点のまま動かさない。
-    pub real_model: Arc<Mutex<Option<Box<dyn ItemModel>>>>,
+    pub real_model: std::rc::Rc<RefCell<Option<Box<dyn ItemModel>>>>,
     /// `set_inactive_dim` で配られた減光量（#1429）。既定 0＝減光なし。
     ///
     /// `Box<dyn ListViewOperation>` へ入れた後は中を覗けないため、差し込む前にこのハンドルを
@@ -165,7 +165,7 @@ impl MockListView {
             cached_cells: Arc::new(Mutex::new(HashMap::new())),
             measured_sizes: Arc::new(Mutex::new(Vec::new())),
             measured_sizes_reorder: Arc::new(Mutex::new(false)),
-            real_model: Arc::new(Mutex::new(None)),
+            real_model: std::rc::Rc::new(RefCell::new(None)),
             inactive_dim: Arc::new(Mutex::new(0)),
             filtered: Arc::new(Mutex::new(false)),
             search_highlight: Arc::new(Mutex::new(None)),
@@ -195,7 +195,7 @@ impl MockListView {
     /// 実モデルの現在の表示順の名前（#1385）。`set_sort` / `apply_item_metadata` による並べ替えを
     /// 観測する。`model_items` は `set_model` 時点の順のままなので、並びはこちらで見る。
     pub fn real_model_names(&self) -> Vec<String> {
-        let guard = self.real_model.lock().unwrap();
+        let guard = self.real_model.borrow_mut();
         let Some(model) = guard.as_deref() else {
             return Vec::new();
         };
@@ -297,7 +297,7 @@ impl ListViewOperation for MockListView {
         drop(items);
         drop(model_items);
         drop(unfiltered);
-        *self.real_model.lock().unwrap() = Some(model);
+        *self.real_model.borrow_mut() = Some(model);
     }
     fn append_streaming_batch(&self, items: Vec<FileItem>) {
         // 実ビュー（#533）と同じく**到着順のまま末尾へ追記**し、件数だけ増やす（選択・可視範囲の
@@ -342,7 +342,7 @@ impl ListViewOperation for MockListView {
     fn for_each_unfiltered_item_with_id(&self, f: &mut dyn FnMut(usize, &FileItem)) {
         // フィルターで隠れた行も渡す。実モデルがあればその安定 ID（source index）で、無ければ
         // `set_model` 時の全項目を表示 index + `stable_id_base` で渡す。
-        if let Some(model) = self.real_model.lock().unwrap().as_deref() {
+        if let Some(model) = self.real_model.borrow_mut().as_deref() {
             model.for_each_unfiltered_with_id(f);
             return;
         }
@@ -354,7 +354,7 @@ impl ListViewOperation for MockListView {
     fn for_each_item(&self, f: &mut dyn FnMut(usize, usize, &FileItem)) {
         // 即時フィルター中は実モデルの可視行だけを渡す（実ビューと同じ。#1385）。
         if *self.filtered.lock().unwrap()
-            && let Some(model) = self.real_model.lock().unwrap().as_deref()
+            && let Some(model) = self.real_model.borrow_mut().as_deref()
         {
             for i in 0..model.count() {
                 if let (Some(id), Some(item)) = (model.stable_id(i), model.item_at(i)) {
@@ -378,8 +378,7 @@ impl ListViewOperation for MockListView {
             .push(format!("set_filter({query:?})"));
         if let Some(flat) = self
             .real_model
-            .lock()
-            .unwrap()
+            .borrow_mut()
             .as_deref_mut()
             .and_then(|m| m.as_flat_mut())
         {
@@ -487,8 +486,7 @@ impl ListViewOperation for MockListView {
     /// 走査していない行の安定 ID（#1385）。実モデルへ問い合わせる。
     fn unscanned_metadata_ids(&self) -> Vec<usize> {
         self.real_model
-            .lock()
-            .unwrap()
+            .borrow_mut()
             .as_deref()
             .and_then(|m| m.as_flat())
             .map(|flat| flat.unscanned_metadata_ids())
@@ -507,8 +505,7 @@ impl ListViewOperation for MockListView {
             .unwrap()
             .push(format!("apply_item_metadata({})", entries.len()));
         self.real_model
-            .lock()
-            .unwrap()
+            .borrow_mut()
             .as_deref_mut()
             .and_then(|m| m.as_flat_mut())
             .is_some_and(|flat| flat.set_item_metadata(entries.iter().cloned()))
@@ -619,7 +616,7 @@ impl ListViewOperation for MockListView {
         };
         self.calls.lock().unwrap().push(text);
         *self.sort.lock().unwrap() = spec;
-        if let Some(model) = self.real_model.lock().unwrap().as_deref_mut() {
+        if let Some(model) = self.real_model.borrow_mut().as_deref_mut() {
             model.set_sort(spec);
         }
     }

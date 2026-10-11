@@ -231,7 +231,7 @@ mod tests {
     };
     use crate::tests::mocks::MockListView;
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
 
     const TITLE: SortRole = SortRole::Metadata(MetadataField::Title);
@@ -263,7 +263,7 @@ mod tests {
     struct Fixture {
         state: WindowState,
         probe: Arc<ScanProbe>,
-        model: Arc<Mutex<Option<Box<dyn ItemModel>>>>,
+        model: std::rc::Rc<std::cell::RefCell<Option<Box<dyn ItemModel>>>>,
         cells: crate::presentation::windows::window_state::pane_test_support::CellTextsHandle,
     }
 
@@ -297,7 +297,7 @@ mod tests {
 
         /// 実モデルの表示順の名前。
         fn names(&self) -> Vec<String> {
-            let guard = self.model.lock().unwrap();
+            let guard = self.model.borrow();
             let model = guard.as_deref().expect("model");
             (0..model.count())
                 .filter_map(|i| model.item_at(i).map(|it| it.name.clone()))
@@ -306,8 +306,7 @@ mod tests {
 
         fn unscanned(&self) -> Vec<usize> {
             self.model
-                .lock()
-                .unwrap()
+                .borrow()
                 .as_deref()
                 .and_then(|m| m.as_flat())
                 .map(|f| f.unscanned_metadata_ids())

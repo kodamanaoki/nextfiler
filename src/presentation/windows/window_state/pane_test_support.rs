@@ -776,15 +776,14 @@ impl ScanProbe {
         }
     }
 
-    /// 走査が `count` 件目の項目の解決に入るまで待つ（最大 10 秒）。ゲートで止めた走査を取り消す
+    /// 走査が `count` 件目の項目の解決に入るまで待つ（上限は共通の `tests::wait::until`）。ゲートで止めた走査を取り消す
     /// テストは、ジョブが**実際に走り出してから**取り消す——キューにいる間に取り消すと、最初の項目すら
     /// 読まれず「取り消し後は読まない」を区別できない。
     pub(crate) fn wait_until_asked(&self, count: usize) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while self.asked.lock().unwrap().len() < count {
-            assert!(std::time::Instant::now() < deadline, "走査が走り出さない");
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        crate::tests::wait::until(
+            || self.asked.lock().unwrap().len() >= count,
+            "走査の走り出し",
+        );
     }
 
     /// これまでに解決を頼まれた名前（頼まれた順）。
@@ -838,16 +837,9 @@ pub(crate) fn attach_scan_probe(state: &mut WindowState, probe: &Arc<ScanProbe>)
     state.services.metadata_scan_notifier = probe.clone();
 }
 
-/// 走らせた背景ジョブがすべて終わるまで待つ（最大 10 秒）。ジョブは registry から外れた後に完了を
+/// 走らせた背景ジョブがすべて終わるまで待つ（上限は共通の `tests::wait::until`）。ジョブは registry から外れた後に完了を
 /// 告げるので、空になった時点で通知は出揃っている。固定 sleep ではなく状態で待つ。
 pub(crate) fn wait_until_jobs_idle(state: &WindowState) {
     let jm = state.services.job_manager.as_ref().expect("JobManager");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !jm.list_jobs().is_empty() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "背景ジョブが終わらない"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    crate::tests::wait::until(|| jm.list_jobs().is_empty(), "背景ジョブの完了");
 }
