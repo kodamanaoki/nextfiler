@@ -246,14 +246,14 @@ label = "作業"
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
 | `view_mode` | `Option<String>` | 表示モード（`"details"` / `"grid"`） |
-| `sort_role` | `Option<String>` | ソート基準（`"name"` / `"size"` / `"modified"` / `"created"` / `"type"`） |
+| `sort_role` | `Option<String>` | ソート基準（`"name"` / `"size"` / `"modified"` / `"created"` / `"type"`、メタデータ列 #1385 の `"date_taken"` / `"dimensions"` / `"title"` / `"artist"` / `"album"` / `"pages"`） |
 | `sort_descending` | `Option<bool>` | ソートが降順か |
 | `sort_then` | `Option<Vec<String>>` | 副ソートキー（#1462）。要素は `"<role>:asc"` / `"<role>:desc"` で、主キーの次から優先順 |
 | `show_hidden` | `Option<bool>` | 隠しファイルを表示するか |
-| `visible_columns` | `Option<Vec<String>>` | 表示する列（列名の並び。`"name"` / `"size"` / `"type"` / `"modified"` / `"created"` / `"status"` / `"tags"`） |
+| `visible_columns` | `Option<Vec<String>>` | 表示する列（列名の並び。`"name"` / `"size"` / `"type"` / `"modified"` / `"created"` / `"status"` / `"zone"` / `"tags"` / `"date_taken"` / `"dimensions"` / `"title"` / `"artist"` / `"album"` / `"pages"`） |
 | `column_widths` | `Option<BTreeMap<String, i32>>` | 列名 → 幅（96 DPI 論理ピクセル） |
 | `icon_size` | `Option<String>` | グリッドのアイコンサイズ段（`"medium"` / `"large"` / `"extra-large"`） |
-| `group_role` | `Option<String>` | グループ表示の基準（`sort_role` と同じ文字列 / `"none"`） |
+| `group_role` | `Option<String>` | グループ表示の基準（`sort_role` と同じ文字列 / `"none"`）。メタデータの基準は読み込み時に「グループ化なし」として扱う（#1385） |
 
 各フィールドは `Option` で、未指定は上位のフォールバックへ委ねる。解決順は
 **フォルダー個別（`folder_views[canonical_url]`）→ グローバル既定（`view_defaults`）→
