@@ -18,7 +18,7 @@ pub use grouping::{GroupKey, GroupSpan};
 use crate::application::item_condition::ItemCondition;
 use crate::application::name_sort;
 use crate::domain::file_system::{FileItem, FileType};
-use crate::domain::item_metadata::{ItemMetadata, MetadataField, cmp_field};
+use crate::domain::item_metadata::{ItemMetadata, MetadataField, MetadataSortValues, cmp_field};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::sync::Arc;
@@ -689,7 +689,7 @@ pub(crate) enum MetadataKey {
     /// 未走査。
     Unscanned,
     /// 走査済み。値が無ければ `None`。
-    Scanned(Option<Arc<ItemMetadata>>),
+    Scanned(Option<MetadataSortValues>),
 }
 
 impl MetadataKey {
@@ -699,7 +699,7 @@ impl MetadataKey {
     }
 
     /// 値（未走査・値なしは `None`）。
-    pub(crate) fn value(&self) -> Option<&ItemMetadata> {
+    pub(crate) fn value(&self) -> Option<&MetadataSortValues> {
         match self {
             MetadataKey::Scanned(Some(m)) => Some(m),
             _ => None,
@@ -1217,7 +1217,8 @@ impl FileItemModel {
 
     /// 自然順（#1357）の有効/無効を切り替える。変化があったら `true`。
     ///
-    /// 名前の照合キーを作り直してから現在のソートで `order` を並べ替える。キー生成は全件
+    /// 名前由来のキーだけを作り直し、走査・計算で後から載せた値（メタデータ・計算済みフォルダー
+    /// サイズ）は引き継ぐ。そのうえで現在のソートで `order` を並べ替える。キー生成は全件
     /// （`to_lowercase` + 照合キー）なので、設定ダイアログでの変更のように**実際に切り替わった
     /// ときだけ**呼ぶこと。同値なら何もしない。
     ///
@@ -1231,7 +1232,11 @@ impl FileItemModel {
         let items = &self.items;
         let keys = Arc::make_mut(&mut self.keys);
         for (arena_id, key) in keys.iter_mut().enumerate() {
-            *key = SortKey::from_item(&items[arena_id], natural);
+            let mut fresh = SortKey::from_item(&items[arena_id], natural);
+            // 走査・計算で後から載せた値は名前に依らないので引き継ぐ。
+            fresh.metadata = std::mem::replace(&mut key.metadata, MetadataKey::Unscanned);
+            fresh.measured_size = key.measured_size;
+            *key = fresh;
         }
         self.rebuild_order();
         true
@@ -1295,7 +1300,7 @@ impl FileItemModel {
             let Some(key) = keys.get_mut(arena_id) else {
                 continue;
             };
-            key.metadata = MetadataKey::Scanned(value);
+            key.metadata = MetadataKey::Scanned(value.map(MetadataSortValues::from));
             wrote = true;
         }
         if !wrote || !self.sort.has_metadata_role() {
@@ -2335,6 +2340,45 @@ mod tests {
 
         assert!(model.set_natural_sort(false), "戻す側も切り替わる");
         assert_eq!(names(&model)[3..], ["img1.png", "img10.png", "img2.png"]);
+    }
+
+    /// 自然順の切り替えは走査済みメタデータを捨てない。落ちる条件: キーの作り直しで `metadata` が
+    /// `Unscanned` へ戻る（並びが名前順へ崩れ、`unscanned_metadata_ids` が空でなくなる）。
+    #[test]
+    fn natural_sort_toggle_keeps_scanned_metadata_order() {
+        let _guard = name_sort::NaturalSortGuard::set(false);
+        let mut model = FileItemModel::new(vec![
+            item("a.txt", FileType::File, 1, 0),
+            item("b.txt", FileType::File, 1, 0),
+        ]);
+        let (a, b) = (sid(&model, "a.txt"), sid(&model, "b.txt"));
+        model.set_sort(SortSpec::single(TITLE, false));
+        model.set_item_metadata([(a, meta_title("Z")), (b, meta_title("A"))]);
+        assert_eq!(names(&model), vec!["b.txt", "a.txt"]);
+
+        assert!(model.set_natural_sort(true));
+        assert_eq!(names(&model), vec!["b.txt", "a.txt"]);
+        assert!(model.unscanned_metadata_ids().is_empty());
+        model.set_natural_sort(false);
+        assert_eq!(names(&model), vec!["b.txt", "a.txt"]);
+        assert!(model.unscanned_metadata_ids().is_empty());
+    }
+
+    /// 自然順の切り替えは計算済みフォルダーサイズ（#1426）を捨てない。
+    #[test]
+    fn natural_sort_toggle_keeps_measured_sizes() {
+        let _guard = name_sort::NaturalSortGuard::set(false);
+        let mut model = FileItemModel::new(vec![
+            item("a.txt", FileType::File, 1, 0),
+            item("b.txt", FileType::File, 2, 0),
+        ]);
+        let a = sid(&model, "a.txt");
+        model.set_sort(SortSpec::single(SortRole::Size, false));
+        model.set_measured_sizes([(a, 900)]);
+        assert_eq!(names(&model), vec!["b.txt", "a.txt"]);
+
+        model.set_natural_sort(true);
+        assert_eq!(names(&model), vec!["b.txt", "a.txt"]);
     }
 
     /// 自然順を切り替えても即時フィルター（#642）の可視ビューが新しい表示順で作り直される。

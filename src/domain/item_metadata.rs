@@ -5,6 +5,7 @@
 //! 触れない。
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// 1 項目から読めたメタデータ。値が無いフィールドは `None` / 空。
@@ -56,12 +57,31 @@ impl MetadataField {
     ];
 }
 
-/// アーティストを 1 本の比較用文字列へ連ねる。
-fn artist_key(m: &ItemMetadata) -> Option<String> {
-    if m.artists.is_empty() {
-        None
-    } else {
-        Some(m.artists.join("; ").to_lowercase())
+/// 比較用に前処理した値（#1385）。文字列フィールドは小文字化（アーティストは `"; "` で連ねてから
+/// 小文字化）した文字列を**値を載せる時点で 1 回だけ**作って持つ。比較のたびに確保しないため
+/// （並べ替えは UI スレッドで走り、比較回数は項目数の数倍になる）。
+#[derive(Clone, Debug)]
+pub struct MetadataSortValues {
+    /// 元の値（数値・日時フィールドの比較と、表示側の参照に使う）。
+    pub meta: Arc<ItemMetadata>,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+}
+
+impl From<Arc<ItemMetadata>> for MetadataSortValues {
+    fn from(meta: Arc<ItemMetadata>) -> Self {
+        let artist = if meta.artists.is_empty() {
+            None
+        } else {
+            Some(meta.artists.join("; ").to_lowercase())
+        };
+        Self {
+            title: meta.title.as_ref().map(|t| t.to_lowercase()),
+            album: meta.album.as_ref().map(|t| t.to_lowercase()),
+            artist,
+            meta,
+        }
     }
 }
 
@@ -70,23 +90,27 @@ fn pixels(m: &ItemMetadata) -> Option<(u64, u32)> {
     Some((u64::from(m.width?) * u64::from(m.height?), m.width?))
 }
 
-fn cmp_text(a: &Option<String>, b: &Option<String>) -> Option<Ordering> {
-    Some(a.as_ref()?.to_lowercase().cmp(&b.as_ref()?.to_lowercase()))
+fn cmp_opt(a: &Option<String>, b: &Option<String>) -> Option<Ordering> {
+    Some(a.as_ref()?.cmp(b.as_ref()?))
 }
 
 /// 2 項目の `field` を比べる。**両方に値があるときだけ** `Some`。片側でも値が無ければ `None`
 /// （値なしを先頭・末尾のどちらへ置くかは呼び出し側が決める）。
 ///
 /// 画像サイズは画素数、同数なら幅の順。文字列は小文字化して比べる。アーティストは複数値を
-/// `"; "` で連ねた文字列の小文字化で比べる。
-pub fn cmp_field(field: MetadataField, a: &ItemMetadata, b: &ItemMetadata) -> Option<Ordering> {
+/// `"; "` で連ねた文字列の小文字化で比べる。小文字化は [`MetadataSortValues`] の構築時に済んでいる。
+pub fn cmp_field(
+    field: MetadataField,
+    a: &MetadataSortValues,
+    b: &MetadataSortValues,
+) -> Option<Ordering> {
     match field {
-        MetadataField::DateTaken => Some(a.date_taken?.cmp(&b.date_taken?)),
-        MetadataField::Dimensions => Some(pixels(a)?.cmp(&pixels(b)?)),
-        MetadataField::Title => cmp_text(&a.title, &b.title),
-        MetadataField::Artist => Some(artist_key(a)?.cmp(&artist_key(b)?)),
-        MetadataField::Album => cmp_text(&a.album, &b.album),
-        MetadataField::PageCount => Some(a.page_count?.cmp(&b.page_count?)),
+        MetadataField::DateTaken => Some(a.meta.date_taken?.cmp(&b.meta.date_taken?)),
+        MetadataField::Dimensions => Some(pixels(&a.meta)?.cmp(&pixels(&b.meta)?)),
+        MetadataField::Title => cmp_opt(&a.title, &b.title),
+        MetadataField::Artist => cmp_opt(&a.artist, &b.artist),
+        MetadataField::Album => cmp_opt(&a.album, &b.album),
+        MetadataField::PageCount => Some(a.meta.page_count?.cmp(&b.meta.page_count?)),
     }
 }
 
@@ -94,6 +118,14 @@ pub fn cmp_field(field: MetadataField, a: &ItemMetadata, b: &ItemMetadata) -> Op
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn cmp(field: MetadataField, a: &ItemMetadata, b: &ItemMetadata) -> Option<Ordering> {
+        cmp_field(
+            field,
+            &MetadataSortValues::from(Arc::new(a.clone())),
+            &MetadataSortValues::from(Arc::new(b.clone())),
+        )
+    }
 
     fn dims(w: u32, h: u32) -> ItemMetadata {
         ItemMetadata {
@@ -119,16 +151,16 @@ mod tests {
     fn dimensions_compare_by_pixel_count_then_width() {
         // 幅だけで比べると 100x1 > 20x20 になるが、画素数では 100 < 400。
         assert_eq!(
-            cmp_field(MetadataField::Dimensions, &dims(100, 1), &dims(20, 20)),
+            cmp(MetadataField::Dimensions, &dims(100, 1), &dims(20, 20)),
             Some(Ordering::Less)
         );
         // 同じ画素数（12）は幅の順。
         assert_eq!(
-            cmp_field(MetadataField::Dimensions, &dims(3, 4), &dims(4, 3)),
+            cmp(MetadataField::Dimensions, &dims(3, 4), &dims(4, 3)),
             Some(Ordering::Less)
         );
         assert_eq!(
-            cmp_field(MetadataField::Dimensions, &dims(3, 4), &dims(3, 4)),
+            cmp(MetadataField::Dimensions, &dims(3, 4), &dims(3, 4)),
             Some(Ordering::Equal)
         );
     }
@@ -146,9 +178,9 @@ mod tests {
                 album: Some("al".into()),
                 page_count: Some(1),
             };
-            assert_eq!(cmp_field(field, &full, &empty), None, "{field:?}");
-            assert_eq!(cmp_field(field, &empty, &full), None, "{field:?}");
-            assert_eq!(cmp_field(field, &empty, &empty), None, "{field:?}");
+            assert_eq!(cmp(field, &full, &empty), None, "{field:?}");
+            assert_eq!(cmp(field, &empty, &full), None, "{field:?}");
+            assert_eq!(cmp(field, &empty, &empty), None, "{field:?}");
         }
         // 幅だけ・高さだけでは画像サイズとして比べられない。
         let width_only = ItemMetadata {
@@ -156,7 +188,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            cmp_field(MetadataField::Dimensions, &width_only, &dims(1, 1)),
+            cmp(MetadataField::Dimensions, &width_only, &dims(1, 1)),
             None
         );
     }
@@ -175,18 +207,9 @@ mod tests {
             artists: vec!["bob".into(), "dave".into()],
             ..Default::default()
         };
-        assert_eq!(
-            cmp_field(MetadataField::Title, &a, &b),
-            Some(Ordering::Equal)
-        );
-        assert_eq!(
-            cmp_field(MetadataField::Album, &a, &b),
-            Some(Ordering::Greater)
-        );
-        assert_eq!(
-            cmp_field(MetadataField::Artist, &a, &b),
-            Some(Ordering::Less)
-        );
+        assert_eq!(cmp(MetadataField::Title, &a, &b), Some(Ordering::Equal));
+        assert_eq!(cmp(MetadataField::Album, &a, &b), Some(Ordering::Greater));
+        assert_eq!(cmp(MetadataField::Artist, &a, &b), Some(Ordering::Less));
     }
 
     #[test]
@@ -202,12 +225,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            cmp_field(MetadataField::DateTaken, &early, &late),
+            cmp(MetadataField::DateTaken, &early, &late),
             Some(Ordering::Less)
         );
         // 文字列比較なら "9" > "10" になるが、数値で比べる。
         assert_eq!(
-            cmp_field(MetadataField::PageCount, &early, &late),
+            cmp(MetadataField::PageCount, &early, &late),
             Some(Ordering::Less)
         );
     }

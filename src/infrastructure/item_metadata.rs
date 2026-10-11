@@ -169,7 +169,9 @@ fn date(value: &PROPVARIANT) -> Option<SystemTime> {
 /// I/O を伴うので、UI スレッドから直接呼ばずロール解決ジョブ（Concurrent レーン）から呼ぶこと。
 pub fn read_item_metadata(path: &Path) -> Option<ItemMetadata> {
     // 属性を先に読んでフラグを決める（モジュール doc の「Cloud Files のプレースホルダーを開かない」）。
-    // 異常名（末尾ピリオド / スペース, #1706）は `existing_item_wide` で名前そのものを指す形にする。
+    // シェルで指せない異常名（末尾ピリオド / スペース, #1706）は呼び出し側（`resolves_as_virtual`）で
+    // 仮想として除外済みの前提。ここで名前そのものを指すのは属性の照会（`existing_item_wide`）だけで、
+    // プロパティストアには素のパスを渡す。
     let wide = win32_path::existing_item_wide(path);
     // SAFETY: `wide` は null 終端 UTF-16 として呼び出し中は生存する。
     let attributes = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
@@ -584,7 +586,9 @@ mod tests {
             &role_item(jpg.clone(), FileType::File, false),
             RoleKind::Metadata,
         );
-        assert!(ok.is_some(), "実ファイルは読める");
+        if handler_registered(".jpg") {
+            assert!(ok.is_some(), "実ファイルは読める");
+        }
         // 仮想・親・ディレクトリは触らない。
         assert!(
             resolve(

@@ -11,6 +11,9 @@
 //! 監視差分のバッチ後。ストリーミングの途中バッチからは呼ばない（#533: 列挙の途中のモデルへ
 //! 値を当てない）。
 //!
+//! メタデータで並べていないとき（メタデータ以外のソートへ戻したとき）は、同じ入口が飛行中の走査を
+//! 取り消す——どの入口から来ても「メタデータで並べていないなら走査は要らない」で一貫する。
+//!
 //! 一覧のモデルが別物に置き換わる経路（`ListViewOperation::set_model`）では必ず
 //! [`MetadataSortController::cancel_slot`] で飛行中の走査を捨てる——結果の安定 ID は走査を
 //! 投入したモデルのもので、新しいモデルでは別の項目を指す。
@@ -93,14 +96,17 @@ impl MetadataSortController {
         else {
             return;
         };
-        if tab.metadata_scan.is_some() || tab.streaming_listing.is_some() {
-            return;
-        }
         let Some(lv) = tab.list_view.as_ref() else {
             return;
         };
         // 要求済みのソートを見る（背景ソートの飛行中は、モデルの指定がまだ古い）。
+        // メタデータで並べていないなら走査は要らない。飛行中のものは（メタデータ列を押してすぐ
+        // 別の列へ戻した場合など）読み続けても完了時に無関係の背景ソートを捨てさせるだけなので止める。
         if !lv.current_sort().has_metadata_role() {
+            Self::cancel_for_tab(state, pane_index, tab_index);
+            return;
+        }
+        if tab.metadata_scan.is_some() || tab.streaming_listing.is_some() {
             return;
         }
         let unscanned: HashSet<usize> = lv.unscanned_metadata_ids().into_iter().collect();
@@ -596,5 +602,32 @@ mod tests {
             "閉じたタブの走査は通知しない"
         );
         assert_eq!(f.probe.asked(), vec!["a.txt"], "閉じた後の項目は読まない");
+    }
+
+    /// メタデータ以外のソートへ戻すと、飛行中の走査が取り消される（通知は出ない）。
+    ///
+    /// 落ちる条件: 非メタデータのソートで `ensure_sort_metadata` が何もせず戻る——走査が最後まで
+    /// 読み続け、`metadata_scan` が残り、完了通知が届いて無関係の背景ソートを捨てさせる。
+    #[test]
+    fn switching_away_from_metadata_sort_cancels_the_scan() {
+        let mut f = Fixture::new(
+            vec![file("a.txt", 10), file("b.txt", 20), file("c.txt", 30)],
+            &[("a.txt", "Z")],
+            true,
+        );
+        f.request(SortSpec::single(TITLE, false));
+        assert!(f.tab().metadata_scan.is_some(), "前提: 走査が飛行中");
+        f.probe.wait_until_asked(1);
+
+        f.request(SortSpec::single(SortRole::Name, false));
+        assert_eq!(f.tab().metadata_scan, None, "名前へ戻すと走査を捨てる");
+
+        f.probe.open_gate();
+        wait_until_jobs_idle(&f.state);
+        assert!(
+            f.probe.take_done().is_empty(),
+            "取り消された走査は通知しない"
+        );
+        assert_eq!(f.probe.asked(), vec!["a.txt"], "取り消し後の項目は読まない");
     }
 }
