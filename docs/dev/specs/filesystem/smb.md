@@ -455,9 +455,33 @@ TCP 445 へ予算内（既定 2500ms、[設定](../operations/configuration.md) 
 コンピューターブラウザーに依存し、Windows 11 では `net view` が 9.9 秒待って 6118
 （`ERROR_NO_BROWSER_SERVERS_FOUND`）になる（実測）ので使わない。
 
-ネットワーク探索が無効（Public プロファイル等）だと一覧は 0 件になる。そのときはプレースホルダー
-`NoNetworkHosts`（`placeholder-no-network-hosts`）で、探索が無効の可能性とアドレスバーへ `\\サーバー名` を
-入れて直接開く道を示す（空フォルダーと区別するため）。
+ネットワーク探索が無効（Public プロファイル等）だと、シェルの列挙は 0 件になる。
+
+#### 既知のサーバーを補う（#2561）
+
+シェルの列挙結果の末尾へ、利用者が既に使っているサーバーを `\\HOST` の行として補う
+（`known_network_hosts.rs`。`ShellFileSystem::with_network_hosts` で起動時に注入し、ネットワーク
+フォルダーちょうどの列挙でだけ呼ぶ）。本番の `ShellFileSystem` は 1 インスタンスで、一覧・ツリー展開・
+ツリーの同期取り直し・パンくずのフライアウトが同じ列挙を通るので、補完はどの経路にも同じに出る。
+
+- 出所: 保存済み SMB 接続（`connections\smb.json` の `host`）と、WNet の接続中
+  （`WNetOpenEnumW(RESOURCE_CONNECTED)`＝割り当て済みドライブ・ドライブ文字なしの `net use`）・
+  記憶済み（`RESOURCE_REMEMBERED`＝再接続待ちの永続割り当て）の資源の `lpRemoteName` のサーバー部。
+  後者 2 つはローカルの接続表を読むだけでネットワークへ出ない（9.1 で避けた `RESOURCE_GLOBALNET` の
+  ワークグループ巡回とは別物）。所要は初回 11ms・以後 1ms 程度（実測、保存 4 件・接続 3 件）。
+- WNet の資源は SMB（LanMan）プロバイダーのもの（`lpProvider` が `WNetGetProviderNameW(WNNC_NET_LANMAN)`
+  と一致）だけを採る。WebDAV（`\\host@SSL\…`）やリモートデスクトップ（`\\tsclient\…`）の資源も
+  サーバー名の形をしているが、`\\HOST` を開く `ServerShareFileSystem` は SMB の共有を列挙するので並べない。
+  プロバイダー名は表示名なので定数で持たず実行時に引き、引けなければ WNet 由来は採らない。
+- 補った行は並べるだけで触らない（到達不能なサーバーでも列挙は止まらない）。アイコンは `\\HOST` が
+  相対パス扱いのため仮想扱い（`resolves_as_virtual`）で、シェル API へ渡らない。
+- 重複はホスト名の大小無視で除き、**シェルが返した綴りを優先**する（シェルは大文字の NetBIOS 名で
+  返すことが多い）。IP / FQDN と NetBIOS 名は同一か判定できないので別の行になる。
+- シェルの列挙そのものが失敗したときは補わず、従来どおりエラーにする。
+
+シェルも既知のサーバーも 0 件のときは、プレースホルダー `NoNetworkHosts`
+（`placeholder-no-network-hosts`）で、探索が無効の可能性とアドレスバーへ `\\サーバー名` を入れて直接開く
+道を示す（空フォルダーと区別するため）。
 
 ### 9.2 サーバーの共有一覧（`ServerShareFileSystem`）
 

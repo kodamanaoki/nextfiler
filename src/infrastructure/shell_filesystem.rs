@@ -6,10 +6,11 @@ use crate::domain::{
         DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, RestoreOutcome,
         SearchableFileSystem, ShellActionFileSystem,
     },
-    virtual_path::{SearchQuery, is_recycle_bin_root_parsing_name},
+    virtual_path::{NETWORK_SHELL_PARSING_NAME, SearchQuery, is_recycle_bin_root_parsing_name},
 };
 use crate::infrastructure::filetime_utils::filetime_to_system_time;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 use windows::Win32::Storage::EnhancedStorage::{
@@ -512,7 +513,12 @@ unsafe fn read_item_properties(item: &IShellItem) -> ShellItemProperties {
     }
 }
 
-pub struct ShellFileSystem;
+/// 「ネットワーク」フォルダーへ補う既知サーバー名の供給元（#2561）。
+type NetworkHostsSupplier = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
+pub struct ShellFileSystem {
+    network_hosts: Option<NetworkHostsSupplier>,
+}
 
 impl Default for ShellFileSystem {
     fn default() -> Self {
@@ -522,8 +528,37 @@ impl Default for ShellFileSystem {
 
 impl ShellFileSystem {
     pub fn new() -> Self {
-        Self
+        Self {
+            network_hosts: None,
+        }
     }
+
+    /// シェルの「ネットワーク」フォルダーの列挙結果へ、`supplier` が返す既知サーバーを
+    /// `\\HOST` 行として補う（#2561）。他の場所の列挙では呼ばれない。
+    pub fn with_network_hosts(supplier: NetworkHostsSupplier) -> Self {
+        Self {
+            network_hosts: Some(supplier),
+        }
+    }
+
+    /// `path` の列挙結果 `items` へ、ネットワークフォルダーなら既知サーバーを補う（#2561）。
+    /// COM を使わない縫い目で、`list_directory` はシェル列挙の直後にここを通す。
+    fn supplement_listing(&self, path: &Path, items: Vec<FileItem>) -> Vec<FileItem> {
+        match self.network_hosts.as_ref() {
+            Some(supplier) if is_network_node(path) => {
+                crate::infrastructure::known_network_hosts::merge_network_hosts(items, &supplier())
+            }
+            _ => items,
+        }
+    }
+}
+
+/// `path` がシェルの「ネットワーク」フォルダー自身か。
+fn is_network_node(path: &Path) -> bool {
+    path.to_str().is_some_and(|s| {
+        s.trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(NETWORK_SHELL_PARSING_NAME)
+    })
 }
 
 /// Shell API が CoTaskMemAlloc で確保した PWSTR を UTF-16 コードユニット列として読み取り、
@@ -703,7 +738,7 @@ impl FileSystem for ShellFileSystem {
                 }
             }
 
-            sink.push_batch(items);
+            sink.push_batch(self.supplement_listing(path, items));
             Ok(())
         }
     }
@@ -1003,6 +1038,30 @@ mod live_shell_tests {
     /// そちらは 9 件を普通に列挙できる。実在しない解析名がテスト fixture に混ざっていると、
     /// この取り違えが再発する（→ `filesystem_router.rs` の fixture コメント）。
     const NONEXISTENT_CLSID: &str = "::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}";
+
+    #[test]
+    fn shell_fs_does_not_supplement_other_locations() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _com = ComScope::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let fs = ShellFileSystem::with_network_hosts(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            vec!["nas".to_string()]
+        }));
+        let items = collect_directory(&fs, Path::new(THIS_PC)).expect("PC は列挙できる");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "ネットワーク以外で supplier が呼ばれた"
+        );
+        assert!(
+            items
+                .iter()
+                .all(|i| !i.path.to_string_lossy().starts_with(r"\\")),
+            "補完行が混ざった"
+        );
+    }
 
     #[test]
     fn this_pc_enumerates_at_least_one_drive() {
@@ -1708,6 +1767,73 @@ mod live_shell_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_network_node_matches_only_the_network_parsing_name() {
+        assert!(is_network_node(Path::new(NETWORK_SHELL_PARSING_NAME)));
+        assert!(is_network_node(Path::new(&format!(
+            r"{NETWORK_SHELL_PARSING_NAME}\"
+        ))));
+        assert!(!is_network_node(Path::new(
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
+        )));
+        assert!(!is_network_node(Path::new(r"\\NAS")));
+    }
+
+    fn fs_supplying(hosts: &'static [&'static str]) -> ShellFileSystem {
+        ShellFileSystem::with_network_hosts(Arc::new(move || {
+            hosts.iter().map(|h| h.to_string()).collect()
+        }))
+    }
+
+    fn shell_row(name: &str, path: &str) -> FileItem {
+        FileItem::new(
+            name.into(),
+            PathBuf::from(path),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// 補う側の配線（#2561）。ここが外れても `merge_network_hosts` 単体のテストは緑のまま。
+    #[test]
+    fn network_listing_is_supplemented_with_known_hosts() {
+        let fs = fs_supplying(&["nas"]);
+        for node in [
+            NETWORK_SHELL_PARSING_NAME.to_string(),
+            format!(r"{NETWORK_SHELL_PARSING_NAME}\"),
+        ] {
+            let items = fs.supplement_listing(Path::new(&node), vec![shell_row("PC1", r"\\PC1")]);
+            let paths: Vec<_> = items.iter().map(|i| i.path.clone()).collect();
+            assert_eq!(
+                paths,
+                vec![PathBuf::from(r"\\PC1"), PathBuf::from(r"\\nas")],
+                "{node}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_listings_and_unsupplied_fs_are_left_as_is() {
+        let rows = || vec![shell_row("C:", r"C:\")];
+        let supplied = fs_supplying(&["nas"]);
+        let this_pc = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+        assert_eq!(
+            supplied
+                .supplement_listing(Path::new(this_pc), rows())
+                .len(),
+            1
+        );
+        let plain = ShellFileSystem::new();
+        assert_eq!(
+            plain
+                .supplement_listing(Path::new(NETWORK_SHELL_PARSING_NAME), rows())
+                .len(),
+            1
+        );
+    }
 
     /// `sfgao_to_file_attributes` の結果を `FileItem` に載せて隠し判定を通す。
     /// 変換を挟まず SFGAO を生で載せていた頃の挙動と比較できるようにしてある。
