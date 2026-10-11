@@ -23,6 +23,9 @@ fn cycled_sort_role(role: SortRole, forward: bool) -> SortRole {
         ModifiedTime => (Size, CreatedTime),
         CreatedTime => (ModifiedTime, Type),
         Type => (CreatedTime, Name),
+        // メタデータ（#1385）は巡回に載せない。入ってこないし、メタデータから巡回すると
+        // 基本ロールの両端へ戻る。
+        Metadata(_) => (Type, Name),
     };
     if forward { next } else { prev }
 }
@@ -461,6 +464,8 @@ impl ViewSettingsController {
     /// 詳細（List）表示・グリッド表示（#1291）のどちらでも見出しが出る。検索結果（`search://`）は
     /// `persist_*` が保存しないため一時的な切替に留まる。
     pub fn set_group_role(state: &mut WindowState, role: Option<SortRole>) {
+        // メタデータはグループ化の基準にならない（#1385）。「グループ化なし」として扱う。
+        let role = role.filter(|r| r.is_groupable());
         let pane_index = state.ui.pane_manager.active_pane_index();
         {
             let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
@@ -755,6 +760,17 @@ mod tests {
         }
         for r in all {
             assert_eq!(cycled_sort_role(cycled_sort_role(r, true), false), r);
+        }
+    }
+
+    /// メタデータ（#1385）は巡回に載らず、メタデータから巡回すると基本ロールの端へ戻る。
+    #[test]
+    fn sort_role_cycle_leaves_metadata_for_the_base_roles() {
+        use crate::domain::item_metadata::MetadataField;
+        for field in MetadataField::ALL {
+            let role = SortRole::Metadata(field);
+            assert_eq!(cycled_sort_role(role, true), SortRole::Name);
+            assert_eq!(cycled_sort_role(role, false), SortRole::Type);
         }
     }
 

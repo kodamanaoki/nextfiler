@@ -427,7 +427,8 @@ impl DirectoryListingController {
         }
         let config = repo.load();
         let role_str = config.resolved_group_role(&path.to_canonical_url())?;
-        SortRole::from_config_str(&role_str)
+        // メタデータのロールはグループ化できない（#1385）。config に書かれていても無視する。
+        SortRole::from_config_str(&role_str).filter(|r| r.is_groupable())
     }
 
     /// このフォルダー `path` の保存済みソートを解決する（#478）。フォルダー個別 → グローバル既定の
@@ -482,7 +483,8 @@ impl DirectoryListingController {
         }
         let repo = state.services.config_repository.as_ref()?;
         let role_str = repo.load().resolved_group_role(&path.to_canonical_url())?;
-        SortRole::from_config_str(&role_str)
+        // メタデータのロールはグループ化できない（#1385）。config に書かれていても無視する。
+        SortRole::from_config_str(&role_str).filter(|r| r.is_groupable())
     }
 
     /// このフォルダー `path` の保存済みアイコンサイズ段を解決する（#883）。フォルダー個別 →
@@ -5868,6 +5870,36 @@ mod tests {
             selected(&state),
             Some(0),
             "サイズ昇順の表示で `b.txt` の行（先頭）が選ばれること"
+        );
+    }
+
+    /// config の `group_role` にメタデータのロール（`artist` 等）が書かれていても、グループ化しない
+    /// （#1385）。落ちる条件: 解決関数が `from_config_str` の結果をそのまま返す。
+    #[test]
+    fn a_metadata_group_role_in_config_resolves_to_no_grouping() {
+        let mk = |role: &str| {
+            FixedConfigStore(crate::domain::config::AppConfig {
+                view_defaults: Some(crate::domain::config::ViewProperties {
+                    group_role: Some(role.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let path = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
+        assert_eq!(
+            DirectoryListingController::resolve_group_from_repo(&mk("artist"), &path),
+            None
+        );
+        assert_eq!(
+            DirectoryListingController::resolve_group_from_repo(&mk("type"), &path),
+            Some(SortRole::Type)
+        );
+        let mut state = create_test_state();
+        state.services.config_repository = Some(Arc::new(mk("artist")));
+        assert_eq!(
+            DirectoryListingController::resolve_saved_group_role(&state, &path),
+            None
         );
     }
 
