@@ -23,14 +23,15 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{COLOR_GRAYTEXT, GetSysColor, HFONT};
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW,
-    ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_FMT, LVCF_TEXT,
-    LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW,
+    EM_REPLACESEL, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_FMT,
+    LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW,
     LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW, LVS_EX_DOUBLEBUFFER,
     LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, NM_CUSTOMDRAW, NMHDR, NMLVCUSTOMDRAW,
     WC_LISTVIEWW,
@@ -39,11 +40,14 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::GetParent;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
-    CB_RESETCONTENT, CB_SETCURSEL, CBN_EDITCHANGE, CBN_SELCHANGE, CBN_SELENDOK, CBS_DROPDOWN,
-    EN_CHANGE, ES_AUTOHSCROLL, ES_NUMBER, GetDlgItem, GetWindowTextLengthW, GetWindowTextW,
-    SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    AppendMenuW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
+    CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBN_EDITCHANGE, CBN_SELCHANGE,
+    CBN_SELENDOK, CBS_DROPDOWN, CreatePopupMenu, DestroyMenu, EN_CHANGE, EN_SETFOCUS,
+    ES_AUTOHSCROLL, ES_NUMBER, GetDlgItem, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    IsWindow, MF_STRING, PostMessageW, SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_APP, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -52,9 +56,12 @@ use crate::application::batch_rename::{
     RenamePlan, RenameRule, ReplaceSpec, SearchMode, SequenceNumber, auto_pad_width, build_plan,
     build_replace_rule,
 };
-use crate::application::rename_tokens::{MetadataLookup, RenameTemplate};
+use crate::application::rename_tokens::{MetadataLookup, RenameTemplate, TemplateError};
+use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue};
 use crate::domain::FileSystem;
 use crate::domain::config::BatchRenamePresetConfig;
+use crate::domain::file_system::FileType;
+use crate::domain::item_metadata::ItemMetadata;
 // 名前付き登録一覧の作法（空名は登録しない・同名は上書き・並び順は保存順）は
 // `domain::named_presets` が持つ（#1487 でパターンマークのプリセットが 2 つ目の利用者に
 // なった時点で抽出した）。ここでは呼び名だけを合わせる。
@@ -69,6 +76,7 @@ use crate::presentation::dialogs::dialog_helper::{
     DialogHelper, WindowCreateParams, scale_to_dpi as s,
 };
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
+use crate::presentation::windows::window_state::roles_controller::resolves_as_virtual;
 
 /// `BS_AUTORADIOBUTTON`。`windows` クレートの `WindowsAndMessaging` に定数が無いため、
 /// `panel_theme` と同じく Win32 の値を直接置く。
@@ -98,6 +106,10 @@ const ID_MODE_FIXED: i32 = 115;
 const ID_MODE_WILDCARD: i32 = 116;
 const ID_MODE_REGEX: i32 = 117;
 const ID_CASE_CHECK: i32 = 118;
+/// 置換文字列へメタデータトークンを差し込むボタン（#2573）。連番用の [`ID_SEQ_META_BUTTON`] とは
+/// 別のコントロール——操作ごとの表示 ID 群が互いに素である不変条件（表示/非表示が打ち消し合わない）
+/// を保つため、同じ位置に 2 つ重ねて出し分ける。
+const ID_REPLACE_META_BUTTON: i32 = 119;
 
 // 連番操作のパラメーター（#937）
 const ID_SEQ_PREFIX_LABEL: i32 = 120;
@@ -110,6 +122,8 @@ const ID_SEQ_STEP_LABEL: i32 = 126;
 const ID_SEQ_STEP_EDIT: i32 = 127;
 const ID_SEQ_WIDTH_LABEL: i32 = 128;
 const ID_SEQ_WIDTH_EDIT: i32 = 129;
+/// 前置き・後置きへメタデータトークンを差し込むボタン（#2573）。
+const ID_SEQ_META_BUTTON: i32 = 130;
 
 // 桁揃え操作のパラメーター（#937）
 const ID_PAD_WIDTH_LABEL: i32 = 140;
@@ -146,6 +160,7 @@ const REPLACE_IDS: &[i32] = &[
     ID_MODE_WILDCARD,
     ID_MODE_REGEX,
     ID_CASE_CHECK,
+    ID_REPLACE_META_BUTTON,
 ];
 
 /// 連番操作のときだけ表示するコントロール。
@@ -160,6 +175,7 @@ const SEQ_IDS: &[i32] = &[
     ID_SEQ_STEP_EDIT,
     ID_SEQ_WIDTH_LABEL,
     ID_SEQ_WIDTH_EDIT,
+    ID_SEQ_META_BUTTON,
 ];
 
 /// 桁揃え操作のときだけ表示するコントロール。
@@ -182,6 +198,9 @@ const CASE_IDS: &[i32] = &[
     ID_CASE_MODE_LOWER,
     ID_CASE_MODE_TITLE,
 ];
+
+/// メタデータトークンの挿入ボタン（#2573）。押すとトークン一覧のポップアップを出す。
+const META_BUTTON_IDS: &[i32] = &[ID_REPLACE_META_BUTTON, ID_SEQ_META_BUTTON];
 
 /// テキスト入力欄。`EN_CHANGE` を拾ってプレビューを更新する対象。
 const EDIT_IDS: &[i32] = &[
@@ -268,6 +287,7 @@ const ALL_CONTROL_IDS: &[i32] = &[
     ID_MODE_WILDCARD,
     ID_MODE_REGEX,
     ID_CASE_CHECK,
+    ID_REPLACE_META_BUTTON,
     ID_SEQ_PREFIX_LABEL,
     ID_SEQ_PREFIX_EDIT,
     ID_SEQ_SUFFIX_LABEL,
@@ -278,6 +298,7 @@ const ALL_CONTROL_IDS: &[i32] = &[
     ID_SEQ_STEP_EDIT,
     ID_SEQ_WIDTH_LABEL,
     ID_SEQ_WIDTH_EDIT,
+    ID_SEQ_META_BUTTON,
     ID_PAD_WIDTH_LABEL,
     ID_PAD_AUTO_CHECK,
     ID_PAD_WIDTH_EDIT,
@@ -368,8 +389,21 @@ const CASE_MODE_RADIOS: [(i32, i32); 3] = [(0, 156), (160, 156), (320, 164)];
 const CHECK_COLUMNS: [(i32, i32); 2] = [(0, 224), (230, 214)];
 /// 連番 1 行目: 前置き欄 / 後置きラベル / 後置き欄。
 const SEQ_ROW1_SLOTS: [(i32, i32); 3] = [(0, 160), (176, 64), (248, 196)];
-/// 連番 2 行目: 開始欄 / 増分ラベル / 増分欄 / 桁数ラベル / 桁数欄。
-const SEQ_ROW2_SLOTS: [(i32, i32); 5] = [(0, 68), (84, 56), (148, 68), (232, 56), (296, 68)];
+/// メタデータ挿入ボタン（#2573）の 2 行目右端のスロット。置換の置換文字列欄と連番の 2 行目
+/// （桁数欄の右）が共有する。幅は英語の `Metadata(&M)...`（約 100px）が収まる値で、
+/// 連番 2 行目の桁数欄（〜364）の右に 4px 空けた位置から右端まで。
+const META_BUTTON_SLOT: (i32, i32) = (368, 116);
+/// 置換 2 行目: 置換文字列欄 / メタデータ挿入ボタン。欄はボタンの手前まで（4px 空ける）。
+const REPLACE_ROW2_SLOTS: [(i32, i32); 2] = [(0, META_BUTTON_SLOT.0 - 4), META_BUTTON_SLOT];
+/// 連番 2 行目: 開始欄 / 増分ラベル / 増分欄 / 桁数ラベル / 桁数欄 / メタデータ挿入ボタン。
+const SEQ_ROW2_SLOTS: [(i32, i32); 6] = [
+    (0, 68),
+    (84, 56),
+    (148, 68),
+    (232, 56),
+    (296, 68),
+    META_BUTTON_SLOT,
+];
 /// 桁揃え 1 行目: 自動チェック / 固定桁数欄。
 const PAD_ROW1_SLOTS: [(i32, i32); 2] = [(0, 220), (228, 68)];
 /// 桁揃え 2 行目: 対象ラジオ 4 個 / 「n 番目」の値の欄。
@@ -453,6 +487,40 @@ fn op_control_ids(op: Operation) -> &'static [i32] {
     }
 }
 
+/// ルールを構築できなかった理由（入力途中の不正。サマリ欄に出して実行を抑止する）。
+///
+/// 検索パターン（正規表現の構文エラー）と、置換文字列・前置き・後置きの `{taken:<書式>}` の
+/// 書式エラー（#2573）は、見せる文言が違うので種類で持つ。文言は表示時に i18n で引く。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RuleError {
+    /// 検索パターンが不正（`regex` の説明の 1 行）。
+    Pattern(String),
+    /// `{taken:<書式>}` の書式が不正（不正な書式そのもの）。
+    InvalidDateFormat(String),
+}
+
+impl From<TemplateError> for RuleError {
+    fn from(err: TemplateError) -> Self {
+        match err {
+            TemplateError::InvalidDateFormat(format) => RuleError::InvalidDateFormat(format),
+        }
+    }
+}
+
+impl RuleError {
+    /// サマリ欄に出す 1 行。
+    fn summary(&self) -> String {
+        match self {
+            RuleError::Pattern(detail) => {
+                crate::fl!("batch-rename-invalid-pattern", detail = detail.as_str())
+            }
+            RuleError::InvalidDateFormat(format) => {
+                crate::fl!("batch-rename-invalid-date-format", format = format.as_str())
+            }
+        }
+    }
+}
+
 /// ルール構築に必要な入力値だけを集めたもの。
 ///
 /// HWND やフォントを持たないため単体でテストでき、コントロールの読み取り
@@ -511,19 +579,26 @@ impl RuleInputs {
         &self,
         items: &[(PathBuf, String)],
         scope: ExtensionScope,
-    ) -> Result<Box<dyn RenameRule>, String> {
+    ) -> Result<Box<dyn RenameRule>, RuleError> {
         match self.op {
-            Operation::Replace => build_replace_rule(&ReplaceSpec {
-                mode: self.mode,
-                search: self.search.clone(),
-                replace: self.replace.clone(),
-                case_insensitive: self.ignore_case,
-            })
-            .map_err(|e| e.message),
+            Operation::Replace => {
+                // 置換文字列の書式エラーは、`build_replace_rule` の Err（正規表現の構文エラー）と
+                // 混ざらないよう先に解析して拾う。検索文字列が空のときルールは何もしないので
+                // （`build_replace_rule` も解析しない）、そのあいだは書式を見ない。
+                if !self.search.is_empty() {
+                    RenameTemplate::parse(&self.replace)?;
+                }
+                build_replace_rule(&ReplaceSpec {
+                    mode: self.mode,
+                    search: self.search.clone(),
+                    replace: self.replace.clone(),
+                    case_insensitive: self.ignore_case,
+                })
+                .map_err(|e| RuleError::Pattern(e.message))
+            }
             Operation::Sequence => Ok(Box::new(SequenceNumber {
-                // テンプレート解析エラーの文言は暫定（i18n は #2573 の M2 で行う）。
-                prefix: RenameTemplate::parse(&self.seq_prefix).map_err(|e| e.to_string())?,
-                suffix: RenameTemplate::parse(&self.seq_suffix).map_err(|e| e.to_string())?,
+                prefix: RenameTemplate::parse(&self.seq_prefix)?,
+                suffix: RenameTemplate::parse(&self.seq_suffix)?,
                 start: self.seq_start,
                 step: self.seq_step,
                 width: self.seq_width,
@@ -1082,7 +1157,7 @@ fn plan_can_execute(plan: &RenamePlan) -> bool {
 /// 実行ボタンの有効条件。[`plan_can_execute`] に加え、検索パターン自体が不正な間は
 /// 実行させない（#936）。パターンが不正なときはプランを空にしているので実質は重複した
 /// 判定だが、「不正なパターンでは実行しない」条件を状態から直接読めるようにしておく。
-fn can_execute_state(pattern_error: Option<&String>, plan: &RenamePlan) -> bool {
+fn can_execute_state(pattern_error: Option<&RuleError>, plan: &RenamePlan) -> bool {
     pattern_error.is_none() && plan_can_execute(plan)
 }
 
@@ -1110,10 +1185,281 @@ fn status_text(status: &EntryStatus) -> String {
             crate::fl!("batch-rename-status-exists")
         }
         EntryStatus::Conflict(ConflictKind::Invalid) => crate::fl!("batch-rename-status-invalid"),
-        // 暫定: 専用の文言は #2573 の M2 で i18n キーを足して置き換える。
-        EntryStatus::Pending | EntryStatus::MissingValue => {
-            crate::fl!("batch-rename-status-unchanged")
+        EntryStatus::Pending => crate::fl!("batch-rename-status-pending"),
+        EntryStatus::MissingValue => crate::fl!("batch-rename-status-missing"),
+    }
+}
+
+/// 件数サマリ。読み込み中（実行不可）は件数を出さず読み込み中と伝える。スキップ（値なし）が
+/// 1 件でもあれば内訳に足し、無ければ従来の文言のまま。
+fn plan_summary(plan: &RenamePlan) -> String {
+    if plan.has_pending() {
+        return crate::fl!("batch-rename-summary-loading");
+    }
+    let changed = plan.applicable().count();
+    let conflicts = plan
+        .entries
+        .iter()
+        .filter(|e| matches!(e.status, EntryStatus::Conflict(_)))
+        .count();
+    let skipped = plan.skipped_count();
+    if skipped > 0 {
+        crate::fl!(
+            "batch-rename-summary-with-skipped",
+            changed = changed,
+            skipped = skipped,
+            conflicts = conflicts
+        )
+    } else {
+        crate::fl!(
+            "batch-rename-summary",
+            changed = changed,
+            conflicts = conflicts
+        )
+    }
+}
+
+// ---- メタデータの背景読み取り（#2573）----
+//
+// `JobManager` は state が所有していてモーダル中は借りられないので、ダイアログが自前のワーカー
+// スレッドで読む。読み始めるのはメタデータトークンを使うルールになった最初の 1 回だけで（使わない
+// 限り I/O しない）、一度読んだ結果はトークンを消しても保つ。
+
+/// 読み終えたことをダイアログへ知らせるメッセージ。`WM_APP` 帯は窓ごとの名前空間で、この
+/// ダイアログのクラスは他に使っていない。ペイロードは載せず（LPARAM のポインタはメッセージが
+/// 捨てられるとリークする）、結果は [`ScanSlot`] に置いて、受けた側が取り出す。
+const WM_APP_METADATA_SCANNED: u32 = WM_APP + 1;
+
+/// 読み取り結果。`(読んだ項目の元パス, メタデータ)` を項目順に持つ。
+type ScanResults = Vec<(PathBuf, Option<Arc<ItemMetadata>>)>;
+
+/// ワーカーからダイアログへの受け渡し口。
+type ScanSlot = Arc<Mutex<Option<ScanResults>>>;
+
+/// メタデータ読み取りの進み具合。
+enum ScanState {
+    /// まだ読み始めていない（トークンを使うルールになっていない）。
+    NotStarted,
+    /// ワーカーが読んでいる。
+    Running,
+    /// 読み終えた。`items` と同じ並びで、値の無い項目・読めなかった項目は `None`。
+    Done(Vec<Option<Arc<ItemMetadata>>>),
+}
+
+/// 読み取りを始めるか。ルールがトークンを使い、まだ始めていないときだけ。一度始めたら
+/// （トークンを消しても）再び始めない。
+fn should_start_scan(rule_uses_metadata: bool, state: &ScanState) -> bool {
+    rule_uses_metadata && matches!(state, ScanState::NotStarted)
+}
+
+/// 項目 `index` の引き当て結果。読み終えるまでは `Pending`（実行を止める）。
+fn scan_lookup(state: &ScanState, index: usize) -> MetadataLookup<'_> {
+    match state {
+        ScanState::Done(values) => {
+            MetadataLookup::Ready(values.get(index).and_then(|v| v.as_deref()))
         }
+        ScanState::NotStarted | ScanState::Running => MetadataLookup::Pending,
+    }
+}
+
+/// 全項目のメタデータを 1 件ずつ読む。項目ごとに `cancel` を見て、立っていれば何も返さず止まる。
+///
+/// ディレクトリかどうかはダイアログに渡る `items` に無いので `FileType::File` として問い合わせる。
+/// ディレクトリのメタデータは項目が無く、どのトークンも「値なし」になるだけで害はない。
+fn scan_items(
+    items: &[(PathBuf, String)],
+    resolver: &dyn RoleResolver,
+    cancel: &AtomicBool,
+) -> Option<ScanResults> {
+    let mut results = Vec::with_capacity(items.len());
+    for (index, (path, name)) in items.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let item = RoleItem {
+            index,
+            path: path.clone(),
+            file_type: FileType::File,
+            name: name.clone(),
+            is_virtual: resolves_as_virtual(path),
+            thumb_size: 0,
+        };
+        let metadata = match resolver.resolve(&item, RoleKind::Metadata) {
+            Ok(RoleValue::Metadata(m)) => m,
+            _ => None,
+        };
+        results.push((path.clone(), metadata));
+    }
+    Some(results)
+}
+
+/// 読み取り結果を `items` の並びへ合わせる。**元パスが一致する項目だけ**値を採る——食い違う
+/// 結果（項目の集合が変わった後の古い結果など）を別の項目の値として使わないため。一致しない
+/// 項目は値なし扱いで、再走査はしない。
+fn align_scan_results(
+    items: &[(PathBuf, String)],
+    results: ScanResults,
+) -> Vec<Option<Arc<ItemMetadata>>> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, (path, _))| match results.get(i) {
+            Some((source, metadata)) if source == path => metadata.clone(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 受け渡し口から結果を取り出す（無ければ `None`）。ワーカーがパニックして錠が毒されていても
+/// 中身は壊れていない（取り出すだけ）ので進める。
+fn take_scan_result(slot: &ScanSlot) -> Option<ScanResults> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+/// ダイアログが閉じる（状態が落ちる）ときに、走っているワーカーへ取り消しを伝える。
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// メタデータ読み取りのワーカーを起こす。完了したら結果を `slot` に置いてダイアログへ
+/// [`WM_APP_METADATA_SCANNED`] を投函する。取り消されていれば何も置かず何も送らない。
+///
+/// ウィンドウハンドルは `isize` で運ぶ。ここで別スレッドから行う操作は `PostMessageW` だけで、
+/// これはスレッド安全（ウィンドウが既に無ければ失敗するだけ）。
+fn spawn_scan(
+    items: Vec<(PathBuf, String)>,
+    resolver: Arc<dyn RoleResolver>,
+    cancel: Arc<AtomicBool>,
+    slot: ScanSlot,
+    window: isize,
+) {
+    std::thread::spawn(move || {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let Some(results) = scan_items(&items, resolver.as_ref(), &cancel) else {
+            return;
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(results);
+        // SAFETY: 投函のみ。`window` は呼び出し元のダイアログのハンドルで、閉じた後なら失敗する。
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(window as *mut _)),
+                WM_APP_METADATA_SCANNED,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+    });
+}
+
+// ---- メタデータトークンの挿入メニュー（#2573）----
+
+/// 挿入メニューの項目 ID の起点（ダイアログ内ローカル。コントロール ID とは別の空間）。
+/// `TrackPopupMenu` は選ばれなかったとき 0 を返すので 1 以上にする。
+const ID_TOKEN_MENU_FIRST: i32 = 1000;
+
+/// 挿入メニューの項目: `(表示名, 挿入するトークン文字列)`。表示は「タイトル  {title}」のように
+/// 実トークンを併記する（タブで右に揃う）。
+fn token_menu() -> [(String, &'static str); 8] {
+    [
+        (crate::fl!("batch-rename-token-taken"), "{taken}"),
+        (
+            crate::fl!("batch-rename-token-taken-ymdhm"),
+            "{taken:%Y-%m-%d_%H%M}",
+        ),
+        (crate::fl!("batch-rename-token-width"), "{width}"),
+        (crate::fl!("batch-rename-token-height"), "{height}"),
+        (crate::fl!("batch-rename-token-title"), "{title}"),
+        (crate::fl!("batch-rename-token-artist"), "{artist}"),
+        (crate::fl!("batch-rename-token-album"), "{album}"),
+        (crate::fl!("batch-rename-token-pages"), "{pages}"),
+    ]
+}
+
+/// トークンを差し込める欄（操作ごと）。置換は置換文字列、連番は前置き・後置き。
+fn token_edit_ids(op: Operation) -> &'static [i32] {
+    match op {
+        Operation::Replace => &[ID_REPLACE_EDIT],
+        Operation::Sequence => &[ID_SEQ_PREFIX_EDIT, ID_SEQ_SUFFIX_EDIT],
+        Operation::Pad | Operation::Case => &[],
+    }
+}
+
+/// `id` が、いずれかの操作でトークンを差し込める欄か。
+fn token_edit_ids_contain(id: i32) -> bool {
+    ALL_OPERATIONS
+        .iter()
+        .any(|&op| token_edit_ids(op).contains(&id))
+}
+
+/// トークンの挿入先。最後にフォーカスがあった欄が今の操作で差し込める欄ならそれ、無ければ
+/// 操作の先頭の欄（置換は置換文字列、連番は前置き）。差し込める欄が無い操作は `None`。
+fn insert_target(op: Operation, last_focused: Option<i32>) -> Option<i32> {
+    let ids = token_edit_ids(op);
+    last_focused
+        .filter(|id| ids.contains(id))
+        .or_else(|| ids.first().copied())
+}
+
+/// 挿入ボタンの直下にトークン一覧を出し、選ばれたトークン文字列を返す。
+fn pick_token(window: HWND, button_id: i32) -> Option<&'static str> {
+    let menu_items = token_menu();
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for (i, (label, token)) in menu_items.iter().enumerate() {
+            let text = format!("{label}\t{token}");
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                (ID_TOKEN_MENU_FIRST as usize) + i,
+                windows::core::PCWSTR(wide.as_ptr()),
+            );
+        }
+        let mut rect = RECT::default();
+        if let Ok(button) = GetDlgItem(Some(window), button_id) {
+            let _ = GetWindowRect(button, &mut rect);
+        }
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+            rect.left,
+            rect.bottom,
+            None,
+            window,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        let index = usize::try_from(chosen.0 - ID_TOKEN_MENU_FIRST).ok()?;
+        menu_items.get(index).map(|(_, token)| *token)
+    }
+}
+
+/// 欄のカーソル位置（選択があれば置き換え）へ `text` を挿入し、その欄へフォーカスを戻す。
+/// `EM_REPLACESEL`（WPARAM = TRUE）なので Ctrl+Z で戻せる。
+fn insert_into_edit(window: HWND, edit_id: i32, text: &str) {
+    unsafe {
+        let Ok(edit) = GetDlgItem(Some(window), edit_id) else {
+            return;
+        };
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        SendMessageW(
+            edit,
+            EM_REPLACESEL,
+            Some(WPARAM(1)),
+            Some(LPARAM(wide.as_ptr() as isize)),
+        );
+        let _ = SetFocus(Some(edit));
     }
 }
 
@@ -1142,7 +1488,19 @@ struct DialogState {
     shown_op: Option<Operation>,
     /// パターンが不正でルールを構築できなかったときの表示用メッセージ（#936）。
     /// `Some` の間はプランを空にし、サマリ欄へ理由を出して実行を抑止する。
-    pattern_error: Option<String>,
+    pattern_error: Option<RuleError>,
+    /// 現在のルールがメタデータトークンを使うか（直近の [`recompute`](Self::recompute) の結果）。
+    rule_uses_metadata: bool,
+    /// メタデータ読み取りの進み具合（#2573）。
+    scan: ScanState,
+    /// ワーカーから結果を受け取る口。
+    scan_slot: ScanSlot,
+    /// ダイアログが落ちるときにワーカーへ取り消しを伝える。
+    scan_cancel: CancelOnDrop,
+    /// ワーカーが使うリゾルバー。`None` ならメタデータを読めない（全項目が値なし扱い）。
+    metadata_resolver: Option<Arc<dyn RoleResolver>>,
+    /// 最後にフォーカスがあったトークン挿入先の欄（置換文字列・前置き・後置き）。
+    last_token_edit: Option<i32>,
     /// 直近に算出したプラン。プレビュー表示と OK 時の戻り値を兼ねる。
     plan: RenamePlan,
     /// OK で確定したプラン。キャンセル時は `None` のまま。
@@ -1242,6 +1600,17 @@ impl DialogState {
             Ok(())
         };
 
+        let meta_button = |slot: (i32, i32), y: i32, ctrl_id: i32| -> anyhow::Result<()> {
+            ControlBuilder::new(window, dpi)
+                .class(w!("BUTTON"))
+                .text(&crate::fl!("batch-rename-insert-metadata"))
+                .style(WS_CHILD | WS_VISIBLE)
+                .rect(FIELD_X + slot.0, y, slot.1, ROW_H)
+                .id(ctrl_id)
+                .build()?;
+            Ok(())
+        };
+
         // ---- 名前付きプリセット（常時表示。#1452） ----
         label(
             &crate::fl!("batch-rename-preset-label"),
@@ -1331,11 +1700,12 @@ impl DialogState {
         )?;
         edit(
             &self.inputs.replace,
-            (0, FIELD_W),
+            REPLACE_ROW2_SLOTS[0],
             ROW2_Y,
             ID_REPLACE_EDIT,
             edit_style,
         )?;
+        meta_button(REPLACE_ROW2_SLOTS[1], ROW2_Y, ID_REPLACE_META_BUTTON)?;
         label(
             &crate::fl!("batch-rename-mode-label"),
             MARGIN_H,
@@ -1425,6 +1795,7 @@ impl DialogState {
             ID_SEQ_WIDTH_EDIT,
             number_style,
         )?;
+        meta_button(SEQ_ROW2_SLOTS[5], ROW2_Y, ID_SEQ_META_BUTTON)?;
 
         // ---- 桁揃えのパラメーター ----
         label(
@@ -1817,29 +2188,94 @@ impl DialogState {
     /// パターンが不正（正規表現モードで構文エラー）なら、プランを空にして
     /// [`pattern_error`](Self::pattern_error) を立てる。入力途中は不正な状態を通るのが普通なので
     /// ダイアログは出さず、サマリ欄の表示と実行ボタンの無効化だけで知らせる（#936）。
+    ///
+    /// メタデータトークンの値は [`scan`](Self::scan) から引く。読み終えるまでは `Pending` で、
+    /// プランは実行不可になる（#2573）。
     fn recompute(&mut self) {
         let rule = match self.inputs.build_rule(&self.items, self.scope) {
             Ok(rule) => {
                 self.pattern_error = None;
                 rule
             }
-            Err(message) => {
-                self.pattern_error = Some(message);
+            Err(error) => {
+                self.pattern_error = Some(error);
+                self.rule_uses_metadata = false;
                 self.plan = RenamePlan::default();
                 return;
             }
         };
+        self.rule_uses_metadata = rule.uses_metadata();
         let case = self.case;
         let fs = self.fs.as_ref();
-        // メタデータの引き当ては #2573 の M2 で配線する。それまでは値なし扱い。
+        let scan = &self.scan;
         self.plan = build_plan(
             &self.items,
             rule.as_ref(),
             self.scope,
             case,
             |p| self.existing.exists(fs, case, p),
-            &|_| MetadataLookup::Ready(None),
+            &|i| scan_lookup(scan, i),
         );
+    }
+
+    /// 現在のルールがメタデータトークンを使い、まだ読み始めていなければワーカーを起こす。
+    ///
+    /// トークンを使わない間は何も読まない。起こした時点のプランは既に `Pending` で組まれて
+    /// いる（[`scan_lookup`] は読み終えるまで `Pending`）ので、組み直しは要らない。リゾルバーが
+    /// 無い（読めない）ときだけ、全項目を値なしとして確定させて組み直す。
+    fn start_scan_if_needed(&mut self, window: HWND) {
+        if !should_start_scan(self.rule_uses_metadata, &self.scan) {
+            return;
+        }
+        let Some(resolver) = self.metadata_resolver.clone() else {
+            self.scan = ScanState::Done(vec![None; self.items.len()]);
+            self.recompute();
+            return;
+        };
+        self.scan = ScanState::Running;
+        spawn_scan(
+            self.items.clone(),
+            resolver,
+            Arc::clone(&self.scan_cancel.0),
+            Arc::clone(&self.scan_slot),
+            window.0 as isize,
+        );
+    }
+
+    /// ワーカーの結果が届いていれば取り込み、プレビューを取り直す。
+    ///
+    /// 完了の知らせ（[`WM_APP_METADATA_SCANNED`]）は、状態を借りているフレームの中で別のモーダルな
+    /// ループ（メニュー・確認ダイアログ）が回っている間に届くと捨てられる。結果そのものは受け渡し口に
+    /// 残っているので、そうしたループから戻った直後にも呼んで取りこぼさない。何度呼んでも、
+    /// 受け渡し口が空なら何もしない。
+    fn apply_scan_result(&mut self, window: HWND) {
+        if !matches!(self.scan, ScanState::Running) {
+            return;
+        }
+        let Some(results) = take_scan_result(&self.scan_slot) else {
+            return;
+        };
+        self.scan = ScanState::Done(align_scan_results(&self.items, results));
+        self.refresh_preview(window);
+    }
+
+    /// 挿入ボタンを押したときの処理。トークン一覧から選ばせ、挿入先の欄へ差し込む。
+    ///
+    /// 差し込みで `EN_CHANGE` が同期で届くが、ここは状態を借りているフレームの中なので無視される。
+    /// プレビューは自分で取り直す。
+    fn on_insert_metadata(&mut self, window: HWND, button_id: i32) {
+        self.read_inputs(window);
+        let Some(target) = insert_target(self.inputs.op, self.last_token_edit) else {
+            return;
+        };
+        let token = pick_token(window, button_id);
+        // メニューの間に届いて捨てられた完了の知らせを拾う。
+        self.apply_scan_result(window);
+        let Some(token) = token else {
+            return;
+        };
+        insert_into_edit(window, target, token);
+        self.refresh_preview(window);
     }
 
     fn refresh_list(&self, window: HWND) {
@@ -1887,21 +2323,8 @@ impl DialogState {
     /// ときだけ。衝突を抱えたまま実行して一部だけ改名される状態を作らせない（#935 受け入れ条件）。
     fn refresh_summary(&self, window: HWND) {
         let summary = match &self.pattern_error {
-            Some(detail) => crate::fl!("batch-rename-invalid-pattern", detail = detail.as_str()),
-            None => {
-                let changed = self.plan.applicable().count();
-                let conflicts = self
-                    .plan
-                    .entries
-                    .iter()
-                    .filter(|e| matches!(e.status, EntryStatus::Conflict(_)))
-                    .count();
-                crate::fl!(
-                    "batch-rename-summary",
-                    changed = changed,
-                    conflicts = conflicts
-                )
-            }
+            Some(error) => error.summary(),
+            None => plan_summary(&self.plan),
         };
         set_control_text(window, ID_SUMMARY, &summary);
         unsafe {
@@ -1921,6 +2344,7 @@ impl DialogState {
         self.read_inputs(window);
         self.apply_op_visibility(window);
         self.recompute();
+        self.start_scan_if_needed(window);
         self.refresh_list(window);
         self.refresh_summary(window);
     }
@@ -1932,11 +2356,19 @@ impl DialogState {
             CDDS_PREPAINT => LRESULT(CDRF_NOTIFYITEMDRAW as isize),
             CDDS_ITEMPREPAINT => {
                 let row = cd.nmcd.dwItemSpec;
-                if let Some(entry) = self.plan.entries.get(row)
-                    && matches!(entry.status, EntryStatus::Conflict(_))
-                {
-                    cd.clrText = CONFLICT_COLOR;
-                    return LRESULT(CDRF_NEWFONT as isize);
+                if let Some(entry) = self.plan.entries.get(row) {
+                    match entry.status {
+                        EntryStatus::Conflict(_) => {
+                            cd.clrText = CONFLICT_COLOR;
+                            return LRESULT(CDRF_NEWFONT as isize);
+                        }
+                        // 値なしでスキップする行は、衝突（赤）と混ざらないよう灰色にする。
+                        EntryStatus::MissingValue => {
+                            cd.clrText = COLORREF(unsafe { GetSysColor(COLOR_GRAYTEXT) });
+                            return LRESULT(CDRF_NEWFONT as isize);
+                        }
+                        _ => {}
+                    }
                 }
                 LRESULT(CDRF_DODEFAULT as isize)
             }
@@ -1963,6 +2395,43 @@ impl DialogHandler for DialogState {
     }
 
     fn on_command(&mut self, window: HWND, id_val: i32, code: u32) -> LRESULT {
+        let result = self.handle_command(window, id_val, code);
+        // 確認ダイアログ（プリセットの上書き・削除）の間に届いて捨てられた完了の知らせを拾う。
+        // 閉じる操作の後（窓が無い）は何もしない。
+        if unsafe { IsWindow(Some(window)) }.as_bool() {
+            self.apply_scan_result(window);
+        }
+        result
+    }
+
+    fn on_message(
+        &mut self,
+        window: HWND,
+        message: u32,
+        _wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        if message == WM_APP_METADATA_SCANNED {
+            self.apply_scan_result(window);
+            return Some(LRESULT(0));
+        }
+        if message == WM_NOTIFY {
+            let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
+            if hdr.idFrom == ID_LISTVIEW as usize && hdr.code == NM_CUSTOMDRAW {
+                return Some(self.on_custom_draw(lparam));
+            }
+            return None;
+        }
+        None
+    }
+
+    fn button_area_top(&self) -> Option<i32> {
+        Some(s(BUTTON_Y - 12, self.dpi))
+    }
+}
+
+impl DialogState {
+    fn handle_command(&mut self, window: HWND, id_val: i32, code: u32) -> LRESULT {
         match id_val {
             // オートラジオ/チェックは通知前に状態が反転済み。実際の状態を読んでから
             // 組み立てるので、通知が重複しても結果は変わらない。
@@ -1974,6 +2443,15 @@ impl DialogHandler for DialogState {
             v if EDIT_IDS.contains(&v) => {
                 if code == EN_CHANGE {
                     self.refresh_preview(window);
+                } else if code == EN_SETFOCUS && token_edit_ids_contain(v) {
+                    // 挿入ボタンがトークンを差し込む欄（最後にフォーカスがあった欄）を覚える。
+                    self.last_token_edit = Some(v);
+                }
+            }
+            // メタデータトークンの挿入ボタン（#2573）。
+            v if META_BUTTON_IDS.contains(&v) => {
+                if code == BN_CLICKED {
+                    self.on_insert_metadata(window, v);
                 }
             }
             // プリセットのコンボ（#1452）。**通知コードで分ける**——分けないと候補の選択と
@@ -2038,27 +2516,6 @@ impl DialogHandler for DialogState {
         }
         LRESULT(0)
     }
-
-    fn on_message(
-        &mut self,
-        _window: HWND,
-        message: u32,
-        _wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> Option<LRESULT> {
-        if message == WM_NOTIFY {
-            let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
-            if hdr.idFrom == ID_LISTVIEW as usize && hdr.code == NM_CUSTOMDRAW {
-                return Some(self.on_custom_draw(lparam));
-            }
-            return None;
-        }
-        None
-    }
-
-    fn button_area_top(&self) -> Option<i32> {
-        Some(s(BUTTON_Y - 12, self.dpi))
-    }
 }
 
 /// 一括リネームダイアログの結末。
@@ -2083,12 +2540,16 @@ impl BatchRenameDialog {
     /// `items` は `(パス, 表示名)` の列で、`FileOperationController::get_selected_items` の
     /// 戻り値をそのまま渡せる。一覧の表示順で並んでいるため、連番はこの順で採番される。
     /// `fs` は既存ファイル衝突の判定に使う。`presets` は設定から読んだ名前付きプリセット（#1452）。
+    /// `metadata_resolver` は置換文字列・連番の前置き/後置きのメタデータトークン（#2573）を
+    /// 展開するための読み取り口。トークンを使うルールになった時点でダイアログ自前のワーカーが
+    /// 読み、ダイアログを閉じると取り消す。`None` ならトークンは全項目で値なしになる。
     pub fn show(
         parent: HWND,
         items: Vec<(PathBuf, String)>,
         fs: Arc<dyn FileSystem>,
         presets: Vec<BatchRenamePresetConfig>,
         h_font: HFONT,
+        metadata_resolver: Option<Arc<dyn RoleResolver>>,
     ) -> BatchRenameDialogOutcome {
         if items.is_empty() {
             return BatchRenameDialogOutcome::default();
@@ -2110,6 +2571,12 @@ impl BatchRenameDialog {
             scope: ExtensionScope::Stem,
             shown_op: None,
             pattern_error: None,
+            rule_uses_metadata: false,
+            scan: ScanState::NotStarted,
+            scan_slot: ScanSlot::default(),
+            scan_cancel: CancelOnDrop(Arc::new(AtomicBool::new(false))),
+            metadata_resolver,
+            last_token_edit: None,
             plan: RenamePlan::default(),
             result: None,
             presets: sanitize_presets(presets),
@@ -2326,10 +2793,15 @@ mod tests {
             EntryStatus::Conflict(ConflictKind::DuplicateInBatch),
             EntryStatus::Conflict(ConflictKind::ExistsOnDisk),
             EntryStatus::Conflict(ConflictKind::Invalid),
+            EntryStatus::Pending,
+            EntryStatus::MissingValue,
         ];
-        for v in variants {
-            assert!(!status_text(&v).is_empty(), "{v:?} の表示文字列が空");
+        for v in &variants {
+            assert!(!status_text(v).is_empty(), "{v:?} の表示文字列が空");
         }
+        // 読み込み中・値なしは他の状態と取り違えない（以前は両方が「変更なし」の文言を流用していた）。
+        let texts: HashSet<String> = variants.iter().map(status_text).collect();
+        assert_eq!(texts.len(), variants.len(), "状態の文言が重複している");
     }
 
     /// 実行可否: 変更対象があり衝突が無いときだけ true。
@@ -2355,6 +2827,40 @@ mod tests {
         assert!(!plan_can_execute(&make(vec![])));
     }
 
+    /// 読み込み中（`Pending`）を含むプランは、他に変更対象があっても実行させない（#2573）。
+    ///
+    /// 落ちる条件: `plan_can_execute` が `has_pending` を見ない（読み終える前の名前で実行できる）。
+    #[test]
+    fn can_execute_is_blocked_while_pending() {
+        let plan = RenamePlan {
+            entries: vec![entry(EntryStatus::Ok), entry(EntryStatus::Pending)],
+        };
+        assert!(!plan_can_execute(&plan));
+        assert!(!can_execute_state(None, &plan));
+        // 読み終えて値なし（スキップ）になった項目は止めない。
+        let skipped = RenamePlan {
+            entries: vec![entry(EntryStatus::Ok), entry(EntryStatus::MissingValue)],
+        };
+        assert!(can_execute_state(None, &skipped));
+    }
+
+    /// サマリ: 読み込み中は専用文言、スキップがあれば内訳に足し、無ければ従来の文言。
+    #[test]
+    fn plan_summary_distinguishes_loading_and_skipped() {
+        let plain = plan_summary(&RenamePlan {
+            entries: vec![entry(EntryStatus::Ok)],
+        });
+        let skipped = plan_summary(&RenamePlan {
+            entries: vec![entry(EntryStatus::Ok), entry(EntryStatus::MissingValue)],
+        });
+        let loading = plan_summary(&RenamePlan {
+            entries: vec![entry(EntryStatus::Ok), entry(EntryStatus::Pending)],
+        });
+        assert_ne!(plain, skipped);
+        assert_ne!(plain, loading);
+        assert_ne!(skipped, loading);
+    }
+
     /// パターンが不正な間は、たとえプラン側が実行可能に見えても実行させない（#936）。
     #[test]
     fn can_execute_is_blocked_while_pattern_is_invalid() {
@@ -2363,7 +2869,10 @@ mod tests {
         };
         assert!(can_execute_state(None, &plan));
 
-        let err = "unclosed group".to_string();
+        let err = RuleError::Pattern("unclosed group".to_string());
+        assert!(!can_execute_state(Some(&err), &plan));
+        // 書式エラーでも同じく実行させない（#2573）。
+        let err = RuleError::InvalidDateFormat("%Q".to_string());
         assert!(!can_execute_state(Some(&err), &plan));
     }
 
@@ -2438,12 +2947,13 @@ mod tests {
     /// 通過した状態で英語の `Regular expression(&E)` が切れていた（#936）。
     #[test]
     fn added_rows_fit_within_dialog_width() {
-        let rows: [&[(i32, i32)]; 9] = [
+        let rows: [&[(i32, i32)]; 10] = [
             &PRESET_SLOTS,
             &OP_RADIOS,
             &MODE_RADIOS,
             &CASE_MODE_RADIOS,
             &CHECK_COLUMNS,
+            &REPLACE_ROW2_SLOTS,
             &SEQ_ROW1_SLOTS,
             &SEQ_ROW2_SLOTS,
             &PAD_ROW1_SLOTS,
@@ -2602,6 +3112,290 @@ mod tests {
         }
     }
 
+    // ---- メタデータトークン（#2573） ----
+
+    /// 挿入メニューが差し込む文字列は、全部がトークンとして解釈される（綴りの食い違いで
+    /// 「挿入したのに展開されない」を作らない）。
+    ///
+    /// 落ちる条件: メニューのトークン綴りが `RenameTemplate` の解釈と食い違う／書式が不正。
+    #[test]
+    fn token_menu_items_parse_as_tokens() {
+        let menu = token_menu();
+        assert_eq!(menu.len(), 8);
+        for (label, token) in &menu {
+            assert!(!label.is_empty(), "{token} の表示名が空");
+            let template = RenameTemplate::parse(token)
+                .unwrap_or_else(|e| panic!("{token} が解析できない: {e}"));
+            assert!(
+                template.uses_metadata(),
+                "{token} がトークンとして解釈されない"
+            );
+        }
+        let distinct: HashSet<&str> = menu.iter().map(|(_, t)| *t).collect();
+        assert_eq!(distinct.len(), menu.len(), "トークンが重複している");
+        // 撮影日時の年月日_時分は、書式つきの形で差し込む。
+        assert!(menu.iter().any(|(_, t)| *t == "{taken:%Y-%m-%d_%H%M}"));
+    }
+
+    /// 挿入ボタンは置換・連番だけに属し、群は互いに素で、ボタン群の写像と一致する。
+    #[test]
+    fn meta_buttons_belong_to_replace_and_sequence_only() {
+        assert!(REPLACE_IDS.contains(&ID_REPLACE_META_BUTTON));
+        assert!(SEQ_IDS.contains(&ID_SEQ_META_BUTTON));
+        for op in [Operation::Pad, Operation::Case] {
+            assert!(
+                !op_control_ids(op)
+                    .iter()
+                    .any(|id| META_BUTTON_IDS.contains(id)),
+                "{op:?} に挿入ボタンが載っている"
+            );
+        }
+        let in_groups: HashSet<i32> = ALL_OPERATIONS
+            .into_iter()
+            .flat_map(|op| op_control_ids(op).iter().copied())
+            .filter(|id| META_BUTTON_IDS.contains(id))
+            .collect();
+        assert_eq!(in_groups, META_BUTTON_IDS.iter().copied().collect());
+    }
+
+    /// 挿入先: 最後にフォーカスがあった欄を優先し、今の操作で差し込めない欄は使わない。
+    #[test]
+    fn insert_target_follows_last_focused_edit() {
+        assert_eq!(
+            insert_target(Operation::Replace, None),
+            Some(ID_REPLACE_EDIT)
+        );
+        assert_eq!(
+            insert_target(Operation::Sequence, None),
+            Some(ID_SEQ_PREFIX_EDIT)
+        );
+        assert_eq!(
+            insert_target(Operation::Sequence, Some(ID_SEQ_SUFFIX_EDIT)),
+            Some(ID_SEQ_SUFFIX_EDIT)
+        );
+        // 連番の後置きに居たあと置換へ切り替えたら、置換文字列欄へ（後置き欄は隠れている）。
+        assert_eq!(
+            insert_target(Operation::Replace, Some(ID_SEQ_SUFFIX_EDIT)),
+            Some(ID_REPLACE_EDIT)
+        );
+        assert_eq!(insert_target(Operation::Case, Some(ID_REPLACE_EDIT)), None);
+        // 挿入先になる欄は、`EN_SETFOCUS` を拾う入力欄の中にある。
+        for id in [ID_REPLACE_EDIT, ID_SEQ_PREFIX_EDIT, ID_SEQ_SUFFIX_EDIT] {
+            assert!(EDIT_IDS.contains(&id) && token_edit_ids_contain(id));
+        }
+        assert!(!token_edit_ids_contain(ID_SEARCH_EDIT));
+    }
+
+    /// 書式エラーは正規表現エラーと区別され、置換文字列・前置き・後置きのどれからも拾える。
+    #[test]
+    fn invalid_date_format_is_reported_as_such() {
+        let bad = "{taken:%Q}";
+        let replace = RuleInputs {
+            op: Operation::Replace,
+            search: "a".to_string(),
+            replace: bad.to_string(),
+            ..RuleInputs::default()
+        };
+        let prefix = RuleInputs {
+            op: Operation::Sequence,
+            seq_prefix: bad.to_string(),
+            ..RuleInputs::default()
+        };
+        let suffix = RuleInputs {
+            op: Operation::Sequence,
+            seq_suffix: bad.to_string(),
+            ..RuleInputs::default()
+        };
+        for inputs in [replace, prefix, suffix] {
+            match inputs.build_rule(&items(&["a.txt"]), ExtensionScope::Stem) {
+                Err(RuleError::InvalidDateFormat(fmt)) => assert_eq!(fmt, "%Q"),
+                Err(other) => panic!("書式エラーが {other:?} になった"),
+                Ok(_) => panic!("不正な書式がエラーにならなかった"),
+            }
+        }
+        // 文言は種類ごとに別（カタログ未読込のテストではキー名が返るので、キーの違いを見る）。
+        let a = RuleError::InvalidDateFormat("%Q".to_string()).summary();
+        let b = RuleError::Pattern("%Q".to_string()).summary();
+        assert_ne!(a, b);
+    }
+
+    /// 読み取りの開始は、トークンを使うルールになった最初の 1 回だけ。
+    ///
+    /// 落ちる条件: トークン無しで始める（I/O が走る）／始めた後にもう一度始める（二重読み）。
+    #[test]
+    fn scan_starts_only_when_tokens_used() {
+        assert!(!should_start_scan(false, &ScanState::NotStarted));
+        assert!(should_start_scan(true, &ScanState::NotStarted));
+        assert!(!should_start_scan(true, &ScanState::Running));
+        assert!(!should_start_scan(true, &ScanState::Done(vec![])));
+        // 始めた後にトークンを消しても、再び始めない。
+        assert!(!should_start_scan(false, &ScanState::Running));
+    }
+
+    /// 読み終えるまでは `Pending`、終えたら項目ごとの値（無ければ `Ready(None)`）。
+    #[test]
+    fn scan_lookup_is_pending_until_done() {
+        let meta = Arc::new(ItemMetadata {
+            title: Some("t".to_string()),
+            ..ItemMetadata::default()
+        });
+        assert!(matches!(
+            scan_lookup(&ScanState::NotStarted, 0),
+            MetadataLookup::Pending
+        ));
+        assert!(matches!(
+            scan_lookup(&ScanState::Running, 0),
+            MetadataLookup::Pending
+        ));
+        let done = ScanState::Done(vec![Some(meta), None]);
+        assert!(matches!(
+            scan_lookup(&done, 0),
+            MetadataLookup::Ready(Some(m)) if m.title.as_deref() == Some("t")
+        ));
+        assert!(matches!(scan_lookup(&done, 1), MetadataLookup::Ready(None)));
+        // 範囲外は値なし（Pending にすると永久に実行できなくなる）。
+        assert!(matches!(scan_lookup(&done, 9), MetadataLookup::Ready(None)));
+    }
+
+    /// 問い合わせの回数と、渡された項目を数えるリゾルバー。
+    struct CountingResolver {
+        calls: std::sync::Mutex<Vec<(usize, PathBuf, RoleKind)>>,
+    }
+
+    impl CountingResolver {
+        fn new() -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl RoleResolver for CountingResolver {
+        fn resolve(
+            &self,
+            item: &RoleItem,
+            kind: RoleKind,
+        ) -> Result<RoleValue, crate::domain::error::AppError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((item.index, item.path.clone(), kind));
+            Ok(RoleValue::Metadata(Some(Arc::new(ItemMetadata {
+                title: Some(item.name.clone()),
+                ..ItemMetadata::default()
+            }))))
+        }
+    }
+
+    /// 各項目を 1 回ずつ `Metadata` として問い合わせ、取り消し済みなら 1 回も問い合わせない。
+    ///
+    /// 落ちる条件: 項目を飛ばす／二重に読む／`Metadata` 以外の種別で問う／取り消しを見ない。
+    #[test]
+    fn scan_items_reads_each_item_once_and_honors_cancel() {
+        let items = items(&["a.jpg", "b.jpg", "c.jpg"]);
+        let resolver = CountingResolver::new();
+        let cancel = AtomicBool::new(false);
+
+        let results = scan_items(&items, &resolver, &cancel).expect("取り消されていない");
+
+        let calls = resolver.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3);
+        for (i, (index, path, kind)) in calls.iter().enumerate() {
+            assert_eq!(*index, i);
+            assert_eq!(path, &items[i].0);
+            assert_eq!(*kind, RoleKind::Metadata);
+        }
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[1].0, items[1].0);
+        assert_eq!(
+            results[1].1.as_ref().and_then(|m| m.title.as_deref()),
+            Some("b.jpg")
+        );
+
+        // 取り消し済み: 何も読まず、結果も返さない。
+        let cancelled = CountingResolver::new();
+        assert!(scan_items(&items, &cancelled, &AtomicBool::new(true)).is_none());
+        assert!(cancelled.calls.lock().unwrap().is_empty());
+    }
+
+    /// 途中で取り消されたら、その項目以降を読まず結果も返さない。
+    #[test]
+    fn scan_items_stops_when_cancelled_midway() {
+        struct CancelAfterFirst {
+            cancel: Arc<AtomicBool>,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl RoleResolver for CancelAfterFirst {
+            fn resolve(
+                &self,
+                _item: &RoleItem,
+                _kind: RoleKind,
+            ) -> Result<RoleValue, crate::domain::error::AppError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.cancel.store(true, Ordering::Relaxed);
+                Ok(RoleValue::Metadata(None))
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let resolver = CancelAfterFirst {
+            cancel: Arc::clone(&cancel),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let result = scan_items(&items(&["a", "b", "c"]), &resolver, &cancel);
+        assert!(result.is_none());
+        assert_eq!(resolver.calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// 元パスが項目と一致しない結果は適用しない（別の項目の値として使わない）。
+    ///
+    /// 落ちる条件: 添字だけで結果を当てて、パスの食い違いを無視する。
+    #[test]
+    fn scan_result_ignored_on_path_mismatch() {
+        let items = items(&["a.jpg", "b.jpg", "c.jpg"]);
+        let meta = |t: &str| {
+            Some(Arc::new(ItemMetadata {
+                title: Some(t.to_string()),
+                ..ItemMetadata::default()
+            }))
+        };
+        let results: ScanResults = vec![
+            (items[0].0.clone(), meta("a")),
+            // 2 件目は別のパスの結果（項目が入れ替わった後の古い結果）。
+            (PathBuf::from("C:\\d\\other.jpg"), meta("other")),
+            (items[2].0.clone(), meta("c")),
+        ];
+        let aligned = align_scan_results(&items, results);
+        assert_eq!(aligned.len(), 3);
+        assert_eq!(aligned[0].as_ref().unwrap().title.as_deref(), Some("a"));
+        assert!(aligned[1].is_none(), "パス不一致の結果が適用された");
+        assert_eq!(aligned[2].as_ref().unwrap().title.as_deref(), Some("c"));
+
+        // 結果が項目より短いときも、足りない分は値なし。
+        let short = align_scan_results(&items, vec![(items[0].0.clone(), meta("a"))]);
+        assert_eq!(short.len(), 3);
+        assert!(short[1].is_none() && short[2].is_none());
+    }
+
+    /// 受け渡し口は取り出すと空になる（同じ結果を二重に適用しない）。
+    #[test]
+    fn scan_slot_is_emptied_by_take() {
+        let slot = ScanSlot::default();
+        assert!(take_scan_result(&slot).is_none());
+        *slot.lock().unwrap() = Some(vec![(PathBuf::from("C:\\d\\a"), None)]);
+        assert!(take_scan_result(&slot).is_some());
+        assert!(take_scan_result(&slot).is_none());
+    }
+
+    /// 状態が落ちる（ダイアログが閉じる）と取り消しが立つ。
+    #[test]
+    fn dropping_dialog_state_cancels_the_scan() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let guard = CancelOnDrop(Arc::clone(&flag));
+        assert!(!flag.load(Ordering::Relaxed));
+        drop(guard);
+        assert!(flag.load(Ordering::Relaxed));
+    }
+
     // ---- 数値入力のフォールバック（#937） ----
 
     #[test]
@@ -2654,7 +3448,10 @@ mod tests {
         // `Box<dyn RenameRule>` は `Debug` ではないので `expect_err` は使えない。
         match inputs.build_rule(&items(&["a.txt"]), ExtensionScope::Stem) {
             Ok(_) => panic!("不正な正規表現がエラーにならなかった"),
-            Err(message) => assert!(!message.is_empty(), "エラーメッセージが空"),
+            Err(RuleError::Pattern(message)) => {
+                assert!(!message.is_empty(), "エラーメッセージが空")
+            }
+            Err(other) => panic!("正規表現エラーが {other:?} になった"),
         }
     }
 

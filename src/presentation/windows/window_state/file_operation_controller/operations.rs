@@ -3685,15 +3685,23 @@ impl FileOperationController {
         // --- 1. 開く前 ---
         // 名前付きプリセット（#1452）。設定は毎回読み直す——`WindowState` に写しを持つと、
         // 設定を変えた直後の 1 回が古い値のままになる（圧縮形式 #866 と同じ規約）。
-        let Some((ctx, presets)) = (unsafe { popup_host::state_of(window) }).map(|state| {
-            let presets = state
-                .services
-                .config_repository
-                .as_ref()
-                .map(|repo| repo.load().batch_rename_presets.unwrap_or_default())
-                .unwrap_or_default();
-            (OperationContext::from_state(state), presets)
-        }) else {
+        // メタデータトークン（#2573）の読み取り口。モーダル中は state を借りられないので、
+        // ダイアログ自前のワーカーへ共有ハンドルを渡す。
+        let Some((ctx, presets, metadata_resolver)) = (unsafe { popup_host::state_of(window) })
+            .map(|state| {
+                let presets = state
+                    .services
+                    .config_repository
+                    .as_ref()
+                    .map(|repo| repo.load().batch_rename_presets.unwrap_or_default())
+                    .unwrap_or_default();
+                (
+                    OperationContext::from_state(state),
+                    presets,
+                    state.services.metadata_resolver.clone(),
+                )
+            })
+        else {
             return;
         };
 
@@ -3704,6 +3712,7 @@ impl FileOperationController {
             active_fs.clone(),
             presets,
             ctx.font,
+            Some(metadata_resolver),
         );
 
         // --- 3. 閉じた後 ---
