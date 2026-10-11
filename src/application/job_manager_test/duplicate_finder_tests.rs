@@ -1083,3 +1083,194 @@ fn reference_mode_skips_size_groups_without_reference() {
         );
     }
 }
+
+// ---- 起点の一部失敗・全失敗（#1466） ----
+
+/// 片方の起点が列挙できなくても、読めた側の組は出る。失敗は `unreadable_dirs` に数える
+/// （結果は不完全なので「重複はありません」とは言えない）。ジョブは Err にならない。
+#[test]
+fn partial_root_failure_keeps_results_and_counts_unreadable() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\a"),
+        vec![
+            FileItem::new(
+                "one.txt".into(),
+                PathBuf::from(r"C:\a\one.txt"),
+                FileType::File,
+                7,
+                None,
+                0,
+            ),
+            FileItem::new(
+                "two.txt".into(),
+                PathBuf::from(r"C:\a\two.txt"),
+                FileType::File,
+                7,
+                None,
+                0,
+            ),
+        ],
+    );
+    fs.set_read_data(PathBuf::from(r"C:\a\one.txt"), b"payload".to_vec());
+    fs.set_read_data(PathBuf::from(r"C:\a\two.txt"), b"payload".to_vec());
+    // `C:\b` は listing を設定しない＝起点の列挙が失敗する。
+
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let job = job_with(
+        vec![root_of(r"C:\a", "A", &fs), root_of(r"C:\b", "B", &fs)],
+        vec![],
+        None,
+        &collected,
+    );
+    let scan = scan_of(&job, &collected);
+    assert_eq!(group_names(&scan), vec![vec!["one.txt", "two.txt"]]);
+    assert_eq!(scan.unreadable_dirs, 1);
+    assert!(!scan.is_conclusively_empty());
+}
+
+/// 全起点が列挙できなければジョブの失敗。結果は書かない（既定のまま）。
+#[test]
+fn all_roots_failing_is_an_error() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let job = job_with(
+        vec![root_of(r"C:\a", "A", &fs), root_of(r"C:\b", "B", &fs)],
+        vec![],
+        None,
+        &collected,
+    );
+    let (result, _) = run(&job, &AtomicBool::new(false));
+    assert!(result.is_err(), "全起点が読めなければ失敗: {result:?}");
+    assert_eq!(*collected.lock().unwrap(), DuplicateScan::default());
+}
+
+// ---- 実体の ID による別名の畳み込み（#1466） ----
+
+fn identity(file_id: u128) -> crate::domain::file_system::FileIdentity {
+    crate::domain::file_system::FileIdentity {
+        volume_serial: 7,
+        file_id,
+    }
+}
+
+/// パスが違っても実体の ID が同じ 2 件（junction 経由・ドライブ割り当てと UNC・ハードリンク）は
+/// 組にならない。別の実体 `c.bin` とは組になる。
+/// 落ちる条件: `push_confirmed` の畳み込みを外す（a と b が組になり、削除で唯一の実体が消える）。
+#[test]
+fn identity_aliases_are_folded_and_not_reported() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![
+            place(&fs, "a.bin", b"same"),
+            place(&fs, "b.bin", b"same"),
+            place(&fs, "c.bin", b"same"),
+        ],
+    );
+    fs.set_file_identity(path("a.bin"), identity(1));
+    fs.set_file_identity(path("b.bin"), identity(1));
+    fs.set_file_identity(path("c.bin"), identity(2));
+
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let job = job_with(vec![root_of(ROOT, "work", &fs)], vec![], None, &collected);
+    let scan = scan_of(&job, &collected);
+    assert_eq!(group_names(&scan), vec![vec!["a.bin", "c.bin"]]);
+
+    // 別の実体が無ければ組そのものができない。
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![place(&fs, "a.bin", b"same"), place(&fs, "b.bin", b"same")],
+    );
+    fs.set_file_identity(path("a.bin"), identity(1));
+    fs.set_file_identity(path("b.bin"), identity(1));
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let job = job_with(vec![root_of(ROOT, "work", &fs)], vec![], None, &collected);
+    let scan = scan_of(&job, &collected);
+    assert!(
+        scan.groups.is_empty(),
+        "同じ実体を重複として報告してはならない: {:?}",
+        group_names(&scan)
+    );
+}
+
+/// 基準と探索先の別パスが同じ実体なら組にしない（パスが違うのでパスの除外では漏れる）。
+/// 別の実体の候補とは組になり、基準が残る。
+/// 落ちる条件: 畳み込みを外す／畳むときに基準でなく候補を残す。
+#[test]
+fn reference_alias_of_itself_is_not_reported() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![
+            place(&fs, "alias.txt", b"content"),
+            place(&fs, "real_copy.txt", b"content"),
+        ],
+    );
+    let reference = reference_on(&fs, r"D:\ref\orig.txt", b"content");
+    fs.set_file_identity(PathBuf::from(r"D:\ref\orig.txt"), identity(9));
+    fs.set_file_identity(path("alias.txt"), identity(9));
+    fs.set_file_identity(path("real_copy.txt"), identity(10));
+
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let job = job_with(
+        vec![root_of(ROOT, "work", &fs)],
+        vec![reference],
+        None,
+        &collected,
+    );
+    let scan = scan_of(&job, &collected);
+    assert_eq!(group_names(&scan), vec![vec!["orig.txt", "real_copy.txt"]]);
+    assert!(scan.groups[0].files[0].is_reference);
+
+    // 相手が別名しか無ければ群ごと捨てる。
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![place(&fs, "alias.txt", b"content")],
+    );
+    let reference = reference_on(&fs, r"D:\ref\orig.txt", b"content");
+    fs.set_file_identity(PathBuf::from(r"D:\ref\orig.txt"), identity(9));
+    fs.set_file_identity(path("alias.txt"), identity(9));
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let job = job_with(
+        vec![root_of(ROOT, "work", &fs)],
+        vec![reference],
+        None,
+        &collected,
+    );
+    let scan = scan_of(&job, &collected);
+    assert!(
+        scan.groups.is_empty(),
+        "基準の別名は組にしない: {:?}",
+        group_names(&scan)
+    );
+}
+
+/// ID が違えば従来どおり組になる。ID を取れない（`None`）もの同士も畳まず組になる。
+/// 落ちる条件: `None` どうしを同一視して畳む／ID が違うのに畳む。
+#[test]
+fn distinct_identities_still_pair() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![place(&fs, "a.bin", b"same"), place(&fs, "b.bin", b"same")],
+    );
+    fs.set_file_identity(path("a.bin"), identity(1));
+    fs.set_file_identity(path("b.bin"), identity(2));
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let job = job_with(vec![root_of(ROOT, "work", &fs)], vec![], None, &collected);
+    let scan = scan_of(&job, &collected);
+    assert_eq!(group_names(&scan), vec![vec!["a.bin", "b.bin"]]);
+
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![place(&fs, "a.bin", b"same"), place(&fs, "b.bin", b"same")],
+    );
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let job = job_with(vec![root_of(ROOT, "work", &fs)], vec![], None, &collected);
+    let scan = scan_of(&job, &collected);
+    assert_eq!(group_names(&scan), vec![vec!["a.bin", "b.bin"]]);
+}

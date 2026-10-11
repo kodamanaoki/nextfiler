@@ -2212,6 +2212,7 @@ duplicate-options-mode-reference = Find copies of the &selected files
 duplicate-options-filter-label = &Filter:
 duplicate-options-filter-hint = e.g. *.jpg;*.png size:>1MB after:2024-01-01 - leave empty to include every file
 duplicate-options-error-dropped-tokens = These conditions cannot be used to narrow a duplicate search: {$tokens}. (Conditions that need to read file contents or walk subfolders, conditions that refer to tags, and conditions that set the search scope (in: / exclude:) are not available.)
+duplicate-options-error-unreadable-tokens = A condition has a value that cannot be read: {$tokens}. Fix it to narrow the duplicate search (e.g. size:<10MB / after:2026-01-01 / type:image)
 
 # Update check (#803)
 toast-update-available = Update available: {$version} (click to open)

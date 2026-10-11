@@ -25,6 +25,7 @@ use windows::core::{PCWSTR, w};
 use crate::application::duplicate_finder::DuplicateMode;
 use crate::application::item_condition::ItemCondition;
 use crate::domain::name_matcher::{NameMatcher, NamePatternError};
+use crate::domain::virtual_path::SearchQuery;
 use crate::presentation::constants::id as const_id;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
@@ -58,6 +59,10 @@ pub enum FilterError {
     DroppedTokens(Vec<&'static str>),
     /// 名前パターンが読めない（不正な正規表現など）。中身は利用者に見せる文言。
     InvalidName(String),
+    /// 値を読めない条件（`size:big` / `after:tomorrow` / `type:` 等）が含まれる。読めない値は
+    /// 条件として残らず `dropped` にも載らないので、先に見ないと絞り込みが黙って外れて
+    /// 走査が意図より広がる。
+    UnreadableTokens(Vec<String>),
 }
 
 /// 絞り込み文字列を検証する。空・空白のみは「絞らない」として Ok。
@@ -67,6 +72,10 @@ pub enum FilterError {
 pub fn validate_filter(text: &str) -> Result<(), FilterError> {
     if text.trim().is_empty() {
         return Ok(());
+    }
+    let unreadable = SearchQuery::unreadable_condition_tokens(text);
+    if !unreadable.is_empty() {
+        return Err(FilterError::UnreadableTokens(unreadable));
     }
     let parsed = ItemCondition::parse(text);
     if !parsed.dropped.is_empty() {
@@ -99,6 +108,10 @@ pub fn filter_error_text(e: &FilterError) -> String {
                 .join(" ")
         ),
         FilterError::InvalidName(reason) => reason.clone(),
+        FilterError::UnreadableTokens(tokens) => crate::fl!(
+            "duplicate-options-error-unreadable-tokens",
+            tokens = tokens.join(" / ")
+        ),
     }
 }
 
@@ -542,6 +555,22 @@ mod tests {
             Err(FilterError::DroppedTokens(t)) if t == vec!["in"]
         ));
         assert!(!filter_error_text(&validate_filter("content:foo").unwrap_err()).is_empty());
+    }
+
+    /// 値を読めない条件は、条件として残らず `dropped` にも載らないので、専用に弾く。
+    /// 落ちる条件: `unreadable_condition_tokens` の検査を外す（`size:big` が Ok で素通りし、
+    /// 絞り込みが黙って外れて走査が広がる）。
+    #[test]
+    fn validate_filter_rejects_unreadable_values() {
+        assert!(matches!(
+            validate_filter("size:big"),
+            Err(FilterError::UnreadableTokens(t)) if t == vec!["size:big"]
+        ));
+        assert!(matches!(
+            validate_filter("*.log after:tomorrow"),
+            Err(FilterError::UnreadableTokens(t)) if t == vec!["after:tomorrow"]
+        ));
+        assert!(!filter_error_text(&validate_filter("size:big").unwrap_err()).is_empty());
     }
 
     #[test]

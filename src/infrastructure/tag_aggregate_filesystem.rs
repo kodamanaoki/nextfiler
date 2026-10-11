@@ -490,6 +490,12 @@ impl FileSystem for TagAggregateFileSystem {
         let (fs, target) = self.delegate(path)?;
         fs.open_read_with_password(&target, source)
     }
+
+    /// 委譲先へそのまま転送する。項目は委譲先の実体を指すので、識別子も委譲先で引く。
+    fn file_identity(&self, path: &Path) -> Option<crate::domain::file_system::FileIdentity> {
+        let (fs, target) = self.delegate(path).ok()?;
+        fs.file_identity(&target)
+    }
 }
 
 #[cfg(test)]

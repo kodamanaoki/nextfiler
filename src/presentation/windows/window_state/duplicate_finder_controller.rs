@@ -123,18 +123,22 @@ impl DuplicateFinderController {
                         .collect::<Vec<_>>()
                         .join("; ")
                 );
+                let labels = Self::root_labels(&ctx.roots);
                 let roots = ctx
                     .roots
                     .iter()
-                    .map(|r| Self::scan_root(r, ctx.own_fs.clone()))
+                    .zip(labels)
+                    .map(|(r, label)| Self::scan_root(r, label, ctx.own_fs.clone()))
                     .collect();
                 Self::submit(state, roots, Vec::new(), filter, heading, ctx.own_fs);
             }
             DuplicateMode::Reference => {
                 let Some((search_root, other_fs)) = ctx.other else {
+                    LayoutController::restore_focus(state);
                     return;
                 };
                 if ctx.references.is_empty() {
+                    LayoutController::restore_focus(state);
                     return;
                 }
                 let heading = crate::fl!(
@@ -150,16 +154,17 @@ impl DuplicateFinderController {
                         fs: ctx.own_fs.clone(),
                     })
                     .collect();
-                let roots = vec![Self::scan_root(&search_root, other_fs.clone())];
+                let label = Self::root_labels(std::slice::from_ref(&search_root)).remove(0);
+                let roots = vec![Self::scan_root(&search_root, label, other_fs.clone())];
                 Self::submit(state, roots, references, filter, heading, other_fs);
             }
         }
     }
 
-    fn scan_root(root: &VirtualPath, fs: Arc<dyn FileSystem>) -> DuplicateScanRoot {
+    fn scan_root(root: &VirtualPath, label: String, fs: Arc<dyn FileSystem>) -> DuplicateScanRoot {
         DuplicateScanRoot {
             path: root.to_fs_path(),
-            label: root.file_name().unwrap_or_else(|| root.address_bar_path()),
+            label,
             fs,
         }
     }
@@ -211,15 +216,26 @@ impl DuplicateFinderController {
         let location = current.address_bar_path();
         let own_is_listing = is_non_folder_listing(&current);
 
-        let mut roots = Vec::new();
+        // リンク（シンボリックリンク・ジャンクション・その他の opaque な reparse point）か。
+        // 走査ジョブの `walk` が配下で辿らないのと同じ規則。
+        let is_link = |item: &crate::domain::FileItem| {
+            item.file_type == FileType::Symlink || item.is_opaque_reparse_point()
+        };
+        // (起点, リンクか)。リンクの扱いは選び終えてから決める。
+        let mut root_candidates: Vec<(VirtualPath, bool)> = Vec::new();
         let mut references = Vec::new();
         for item in pane.get_selected_file_items() {
             if item.file_type == FileType::ParentDir {
                 continue;
             }
             if item.is_dir() {
-                roots
-                    .push(current.child_for_listing_item(&item.path.to_string_lossy(), &item.name));
+                root_candidates.push((
+                    current.child_for_listing_item(&item.path.to_string_lossy(), &item.name),
+                    is_link(&item),
+                ));
+            } else if is_link(&item) {
+                // リンクを基準にしない。リンクと実体を組にして実体を消すと、リンクが宙吊りになる。
+                continue;
             } else {
                 references.push(DuplicateCandidate {
                     path: item.path,
@@ -231,9 +247,10 @@ impl DuplicateFinderController {
                 });
             }
         }
-        if roots.is_empty() {
-            roots.push(current);
-        }
+        // 起点が 2 つ以上のとき、リンクのフォルダー（`A` と、`A` を指す junction `J` を両方選ぶ
+        // 等）は起点にしない。両方を辿ると `A\x` と `J\x` が同じ実体の「重複」として組になる。
+        // 1 つだけ選んだ場合は自己組が起きないので従来どおり辿る。
+        let roots = Self::choose_roots(root_candidates, current);
 
         // 逆ペインの引き方はフォルダー比較と同じ。2 ペインでない・どちらかが実体のフォルダーで
         // ない一覧（合成ビュー等）のときは基準モードを選べなくする。
@@ -259,6 +276,46 @@ impl DuplicateFinderController {
             font: state.ui.theme_state.ui_font.unwrap_or_default(),
             dialog_service: state.services.dialog_service.clone(),
         }
+    }
+
+    /// 起点の候補（`(起点, リンクか)`）から実際の起点を決める。候補が 2 つ以上ならリンクを外し、
+    /// 何も残らなければ現在フォルダー 1 つ。
+    fn choose_roots(
+        candidates: Vec<(VirtualPath, bool)>,
+        current: VirtualPath,
+    ) -> Vec<VirtualPath> {
+        let multiple = candidates.len() > 1;
+        let roots: Vec<VirtualPath> = candidates
+            .into_iter()
+            .filter(|(_, link)| !(multiple && *link))
+            .map(|(root, _)| root)
+            .collect();
+        if roots.is_empty() {
+            vec![current]
+        } else {
+            roots
+        }
+    }
+
+    /// 起点の表示名（結果の「場所」の先頭に付く）。通常はフォルダー名だが、別の場所の同名
+    /// フォルダーを選べる（検索結果の一覧など）ので、**衝突した名前はアドレスバーのパスにする**。
+    /// 同名のままだと結果の場所列で起点が見分けられない。
+    fn root_labels(roots: &[VirtualPath]) -> Vec<String> {
+        let names: Vec<String> = roots
+            .iter()
+            .map(|r| r.file_name().unwrap_or_else(|| r.address_bar_path()))
+            .collect();
+        roots
+            .iter()
+            .zip(&names)
+            .map(|(root, name)| {
+                if names.iter().filter(|n| *n == name).count() > 1 {
+                    root.address_bar_path()
+                } else {
+                    name.clone()
+                }
+            })
+            .collect()
     }
 
     /// 走査ジョブの完了で結果を出し、選ばれたファイルを削除へ渡す。
@@ -332,5 +389,39 @@ impl DuplicateFinderController {
         FileOperationController::handle_delete_paths_with_fs(
             state, targets, pending.fs, window, false,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn physical(path: &str) -> VirtualPath {
+        VirtualPath::Physical(std::path::PathBuf::from(path))
+    }
+
+    /// 別の場所の同名フォルダーを選んだとき、衝突した起点はアドレスバーのパスで区別する。
+    /// 衝突しなかった起点はフォルダー名のまま。
+    /// 落ちる条件: 衝突を見ずに常にフォルダー名を使う（場所列で 2 つの起点が同じ文字列になる）。
+    #[test]
+    fn root_labels_are_unique_when_names_collide() {
+        let roots = vec![
+            physical(r"C:\a\data"),
+            physical(r"C:\b\data"),
+            physical(r"C:\c\other"),
+        ];
+        let labels = DuplicateFinderController::root_labels(&roots);
+        assert_eq!(
+            labels,
+            vec![
+                r"C:\a\data".to_string(),
+                r"C:\b\data".to_string(),
+                "other".to_string()
+            ]
+        );
+        let mut unique = labels.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), labels.len());
     }
 }

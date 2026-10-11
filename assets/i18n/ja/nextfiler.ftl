@@ -2201,6 +2201,7 @@ duplicate-options-mode-reference = 選んだファイルの複製を探す(&S)
 duplicate-options-filter-label = 絞り込み(&F):
 duplicate-options-filter-hint = 例: *.jpg;*.png size:>1MB after:2024-01-01 — 空欄ならすべてのファイル
 duplicate-options-error-dropped-tokens = 重複検索の絞り込みには使えない条件があります: {$tokens}。（ファイルの中身を読む条件・サブフォルダーを辿る条件、タグを参照する条件、検索範囲を指定する条件（in: / exclude:）は使えません。）
+duplicate-options-error-unreadable-tokens = 値を読めない条件があります: {$tokens}。書き方を直してください（例: size:<10MB / after:2026-01-01 / type:image）
 
 # 更新チェック（#803）
 toast-update-available = 新しいバージョン {$version} があります（クリックで開く）

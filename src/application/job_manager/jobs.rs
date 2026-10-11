@@ -5130,17 +5130,65 @@ impl DuplicateScanJob {
             }
         }
         for (key, files) in group_by_hash(hashed) {
-            if !keep_group(env.reference_mode, &files) {
-                continue;
-            }
-            scan.groups.push(DuplicateGroup {
-                files,
-                size,
-                hex: key.hex,
-            });
+            Self::push_confirmed(scan, env, files, size, key.hex);
         }
         Ok(())
     }
+
+    /// 内容一致が確定した群を結果へ積む。積む前に**実体の ID で別名を畳む**。
+    ///
+    /// パスでの重複排除（[`dedup_by_path`]）だけでは、別のパスで同じ実体に届くもの——junction・
+    /// ディレクトリ symlink 経由（`C:\link` → `C:\data`）、ドライブ割り当てと UNC
+    /// （`Z:\` と `\\nas\share`）、ハードリンク——を見分けられない。それらを「重複」の組にすると、
+    /// 「1 個目以外／基準以外を選択」→削除で唯一の実体が消える。そこで最終段で
+    /// [`FileSystem::file_identity`] が同じものを 1 件に畳む（先勝ち。基準と同じ実体なら基準を残す）。
+    /// ID を取れないもの（`None`。クラウド等）は畳まず、パスの比較だけに頼る。確定群だけに引くので
+    /// ハンドルを開く回数は少ない。畳んだ後に [`keep_group`] を再判定し、満たさなければ捨てる
+    /// （偽陽性を出すより見逃す側へ倒す）。
+    fn push_confirmed(
+        scan: &mut DuplicateScan,
+        env: &StageEnv,
+        files: Vec<DuplicateCandidate>,
+        size: u64,
+        hex: String,
+    ) {
+        if !keep_group(env.reference_mode, &files) {
+            return;
+        }
+        let files = fold_identity_aliases(env.fss, files);
+        if !keep_group(env.reference_mode, &files) {
+            return;
+        }
+        scan.groups.push(DuplicateGroup { files, size, hex });
+    }
+}
+
+/// 同じ実体（[`FileSystem::file_identity`] が等しい）のメンバーを 1 件に畳む。入力順を保つ。
+/// 先勝ちだが、後から同じ実体の**基準**が来たら基準を残す。`None` は畳まない。
+fn fold_identity_aliases(
+    fss: &[Arc<dyn FileSystem>],
+    files: Vec<DuplicateCandidate>,
+) -> Vec<DuplicateCandidate> {
+    use crate::domain::file_system::FileIdentity;
+    let mut seen: std::collections::HashMap<FileIdentity, usize> = std::collections::HashMap::new();
+    let mut out: Vec<DuplicateCandidate> = Vec::with_capacity(files.len());
+    for c in files {
+        match fss[c.source].file_identity(&c.path) {
+            Some(id) => match seen.get(&id) {
+                Some(&at) => {
+                    if c.is_reference && !out[at].is_reference {
+                        out[at] = c;
+                    }
+                }
+                None => {
+                    seen.insert(id, out.len());
+                    out.push(c);
+                }
+            },
+            None => out.push(c),
+        }
+    }
+    out
 }
 
 impl FileJob for DuplicateScanJob {
@@ -5257,18 +5305,18 @@ impl FileJob for DuplicateScanJob {
                             self.hash_whole(files, size, ctx, &p, &mut scan, &env)?;
                         } else {
                             // 打ち切らずに読み切った＝この値は既に全体ハッシュ。内容一致が確定する。
-                            scan.groups.push(DuplicateGroup {
-                                files,
-                                size,
-                                hex: key.hex,
-                            });
+                            Self::push_confirmed(&mut scan, &env, files, size, key.hex);
                         }
                     }
                 }
                 // 先頭比較ができない群。読めた全員を全体ハッシュで比べる（#1094）。
                 // 先頭ぶんは第 2 段が全員分を記帳済みなので、第 3 段の扱いは通常経路と同じ。
                 HeadPass::NeedsWholeGroup(readable) => {
-                    self.hash_whole(readable, size, ctx, &p, &mut scan, &env)?
+                    // 読めた候補だけ残った群でも、基準モードで基準が欠けた／相手が無い群は
+                    // 全体を読むまでもない（L1）。
+                    if keep_group(reference_mode, &readable) {
+                        self.hash_whole(readable, size, ctx, &p, &mut scan, &env)?
+                    }
                 }
             }
             // 群の切れ目で帳尻を合わせる。第 2 段で単独になって脱落したファイルと、読めずに

@@ -2662,6 +2662,105 @@ fn find_duplicates_ignores_the_parent_dir_entry() {
     );
 }
 
+/// フォルダーを複数選んだとき、リンク（junction・ディレクトリ symlink）のフォルダーは起点にしない。
+/// `A` と `A` を指す junction `J` を両方起点にすると、`A\x` と `J\x` が同じ実体の「重複」として
+/// 組になり、削除で唯一の実体が消える。1 つだけ選んだ場合は従来どおり辿る。
+///
+/// 落ちる条件: `choose_roots` のリンク除外を外す（見出しと確認ダイアログの起点表示にリンクが残る）。
+#[test]
+fn find_duplicates_skips_link_folders_among_multiple_roots() {
+    crate::tests::i18n::init_i18n();
+    let link_dir = |name: &str| {
+        FileItem::new(
+            name.to_string(),
+            std::path::PathBuf::from(format!(r"C:\test_dir\{name}")),
+            FileType::Directory,
+            0,
+            None,
+            0x400 | 0x10,
+        )
+    };
+
+    // 2 つ選択（通常 + junction）: junction は外れる。
+    let mut setup = TestSetup::new();
+    attach_checked_items(
+        &mut setup,
+        vec![verify_dir("real"), link_dir("junc")],
+        &[0, 1],
+    );
+    let dialogs = setup.attach_dialog_service();
+    dialogs.push_duplicate_options_result(Some(all_options("")));
+    setup.attach_job_manager();
+    invoke_find_duplicates(&mut setup);
+    assert_eq!(
+        pending_heading(&setup),
+        crate::fl!("duplicate-root", path = r"C:\test_dir\real"),
+        "複数選択ではリンクのフォルダーを起点にしてはならない"
+    );
+    assert_eq!(
+        dialogs.duplicate_options_requests.lock().unwrap()[0].root_labels,
+        vec![r"C:\test_dir\real".to_string()],
+        "ダイアログの起点表示も外した後の一覧"
+    );
+
+    // 全部リンクの複数選択: 何も残らなければ現在フォルダー 1 つ。
+    let mut setup = TestSetup::new();
+    attach_checked_items(&mut setup, vec![link_dir("j1"), link_dir("j2")], &[0, 1]);
+    let dialogs = setup.attach_dialog_service();
+    dialogs.push_duplicate_options_result(Some(all_options("")));
+    setup.attach_job_manager();
+    let current = setup.state.ui.pane_manager.panes[0]
+        .get_current_path()
+        .clone();
+    invoke_find_duplicates(&mut setup);
+    assert_eq!(
+        pending_heading(&setup),
+        crate::fl!("duplicate-root", path = current.address_bar_path())
+    );
+
+    // 1 つだけ選んだ junction は辿ってよい（自己組は起きない）。
+    let mut setup = TestSetup::new();
+    attach_checked_items(&mut setup, vec![link_dir("junc")], &[0]);
+    let dialogs = setup.attach_dialog_service();
+    dialogs.push_duplicate_options_result(Some(all_options("")));
+    setup.attach_job_manager();
+    invoke_find_duplicates(&mut setup);
+    assert_eq!(
+        pending_heading(&setup),
+        crate::fl!("duplicate-root", path = r"C:\test_dir\junc")
+    );
+}
+
+/// 基準にリンクのファイルを使わない。リンクと実体を組にして実体を消すと、リンクが宙吊りになる。
+///
+/// 落ちる条件: 基準候補の `is_link` 除外を外す（`reference_names` にリンクが残る）。
+#[test]
+fn find_duplicates_skips_link_files_as_references() {
+    crate::tests::i18n::init_i18n();
+    let (mut setup, _other_fs, dialogs) = setup_reference_panes();
+    setup.attach_job_manager();
+    let file = |name: &str, file_type: FileType, attributes: u32| {
+        let path = std::path::PathBuf::from(format!(r"C:\test_dir\{name}"));
+        setup.fs.set_read_data(path.clone(), b"abc".to_vec());
+        FileItem::new(name.to_string(), path, file_type, 3, None, attributes)
+    };
+    let items = vec![
+        file("a.bin", FileType::File, 0),
+        file("sym.bin", FileType::Symlink, 0),
+        file("ref_point.bin", FileType::File, 0x400),
+    ];
+    attach_checked_items(&mut setup, items, &[0, 1, 2]);
+    dialogs.push_duplicate_options_result(Some(DuplicateOptions {
+        mode: DuplicateMode::Reference,
+        filter_text: String::new(),
+    }));
+
+    invoke_find_duplicates(&mut setup);
+
+    let requests = dialogs.duplicate_options_requests.lock().unwrap();
+    assert_eq!(requests[0].reference_names, vec!["a.bin".to_string()]);
+}
+
 /// キャンセルなら何も投入しない。
 #[test]
 fn find_duplicates_cancel_options_submits_nothing() {
