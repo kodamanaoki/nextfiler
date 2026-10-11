@@ -168,7 +168,9 @@ const FILTER_LABEL_Y: i32 = RADIO_REF_Y + RADIO_HEIGHT + 14;
 const EDIT_Y: i32 = FILTER_LABEL_Y + LINE_HEIGHT + 2;
 const EDIT_HEIGHT: i32 = 24;
 const HINT_Y: i32 = EDIT_Y + EDIT_HEIGHT + 4;
-const BUTTON_AREA_TOP: i32 = HINT_Y + LINE_HEIGHT + 16;
+/// 書式の例は折り返すので 2 行ぶん取る。
+const HINT_HEIGHT: i32 = LINE_HEIGHT * 2;
+const BUTTON_AREA_TOP: i32 = HINT_Y + HINT_HEIGHT + 12;
 const BUTTON_AREA_TOP_MARGIN: i32 = 12;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_AREA_TOP_MARGIN;
 const BUTTON_WIDTH: i32 = 96;
@@ -191,7 +193,7 @@ const PLACEMENTS: [(i32, i32, i32); 7] = [
     (ID_MODE_REFERENCE, RADIO_REF_Y, RADIO_HEIGHT),
     (ID_FILTER_LABEL, FILTER_LABEL_Y, LINE_HEIGHT),
     (ID_FILTER_EDIT, EDIT_Y, EDIT_HEIGHT),
-    (ID_FILTER_HINT, HINT_Y, LINE_HEIGHT),
+    (ID_FILTER_HINT, HINT_Y, HINT_HEIGHT),
 ];
 const FONT_IDS: [i32; 7] = [
     ID_LINE1,
@@ -310,10 +312,12 @@ impl DialogState {
             .rect(MARGIN_LEFT, EDIT_Y, CONTENT_WIDTH, EDIT_HEIGHT)
             .id(ID_FILTER_EDIT)
             .build()?;
+        // 書式の例は省略させずに折り返す（既定の SS_LEFT）。`SS_PATHELLIPSIS` だと途中が
+        // `…` に置き換わって例そのものが読めなくなる（144 DPI の日本語で `after:` が欠けた）。
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("duplicate-options-filter-hint"))
-            .style(line_style)
-            .rect(MARGIN_LEFT, HINT_Y, CONTENT_WIDTH, LINE_HEIGHT)
+            .style(WS_CHILD | WS_VISIBLE)
+            .rect(MARGIN_LEFT, HINT_Y, CONTENT_WIDTH, HINT_HEIGHT)
             .id(ID_FILTER_HINT)
             .build()?;
 
