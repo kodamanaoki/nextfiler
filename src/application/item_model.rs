@@ -578,6 +578,17 @@ pub trait ItemModel {
         false
     }
 
+    /// 即時フィルターがメタデータ条件を持ち、まだ走査していない項目があるか（#2572）。真の間は
+    /// フィルターの結果が確定していない（未走査は隠れている）。
+    fn filter_awaits_metadata(&self) -> bool {
+        false
+    }
+
+    /// メタデータの全件走査が要るか（ソート・グループ・即時フィルターのどれかが読む, #2572）。
+    fn needs_metadata_scan(&self) -> bool {
+        false
+    }
+
     /// このモデルが「場所」列（#653）を持つか。検索起点 `base` を持つ検索結果モデルのみ `true`。
     /// ビュー（`ItemListView::set_model`）はこれを見て Location 列の有無を自動で切り替える。
     /// 既定は `false`（通常のディレクトリ一覧・ツリー）。
@@ -1077,13 +1088,16 @@ impl FileItemModel {
     /// は照合語に依らず常に表示する（上位フォルダーへの移動導線を残すため）。
     ///
     /// 検索と同じトークン文法（`*.jpg size:>1MB type:file after:… before:… attr:hidden`）を
-    /// [`ItemCondition::parse`] で解釈する。名前部は `*` / `?` を含めばワイルドカードマスクの
+    /// [`ItemCondition::parse_for_listing`] で解釈する。名前部は `*` / `?` を含めばワイルドカードマスクの
     /// **全体一致**（#859, `*.txt` / `*.jpg;*.png`）、含まなければ従来どおりの部分一致——照合
     /// 規則はパターン一括マーク（#860）と共通の `NameMatcher` が持つ。`content:` / `empty:` /
     /// `tag:` は評価に I/O や走査が要るため、`in:` / `exclude:`（#1400）は検索の走査の範囲を
     /// 決めるトークンで一覧の 1 段には意味が無いため、黙って落とす（除外は効かない）。落とした結果
     /// 条件が 1 つも残らなければ未フィルター扱いにする（`content:x` だけの入力で全件が消える
-    /// のを避けるため）。
+    /// のを避けるため）。メタデータ条件（`width:` / `title:` …、#2572）は落とさず、全件走査
+    /// （`MetadataScanJob`）で載った値で評価する。**未走査と値なしは不一致（隠す）**——満たすと
+    /// 確認できないものは除外し、走査が済むと [`set_item_metadata`](Self::set_item_metadata) が
+    /// 可視を組み直す。
     pub fn set_filter(&mut self, query: Option<&str>) {
         self.set_filter_impl(query, false);
     }
@@ -1102,7 +1116,7 @@ impl FileItemModel {
             if trimmed.is_empty() {
                 return None;
             }
-            let condition = ItemCondition::parse(trimmed).condition;
+            let condition = ItemCondition::parse_for_listing(trimmed).condition;
             (!condition.is_empty()).then_some((trimmed.to_string(), condition, keep_dirs))
         });
         self.rebuild_view();
@@ -1120,6 +1134,27 @@ impl FileItemModel {
     /// 「該当 0 件」のプレースホルダーを出す。
     pub fn is_filtered(&self) -> bool {
         self.filter.is_some()
+    }
+
+    /// 即時フィルターが有効で、その条件がメタデータを読むか（#2572）。
+    pub fn filter_reads_metadata(&self) -> bool {
+        self.filter
+            .as_ref()
+            .is_some_and(|(_, cond, _)| cond.reads_metadata())
+    }
+
+    /// メタデータの全件走査が要るか（#2572）。ソート指定にメタデータのロールがある、グループ化の
+    /// 基準がメタデータ、または即時フィルターがメタデータを読むとき。
+    pub fn needs_metadata_scan(&self) -> bool {
+        self.sort.has_metadata_role()
+            || matches!(self.group, Some(SortRole::Metadata(_)))
+            || self.filter_reads_metadata()
+    }
+
+    /// メタデータを読むフィルターが、未走査の項目を待っているか（#2572）。真の間は未走査の行が
+    /// 隠れているので、ビューは「該当 0 件」と断定せず走査中と分かる表示にできる。
+    pub fn filter_awaits_metadata(&self) -> bool {
+        self.filter_reads_metadata() && self.keys.iter().any(|k| k.metadata.is_unscanned())
     }
 
     /// グループ化の基準を設定する（#880）。`None` で解除。基準が変わると折りたたみ状態は
@@ -1173,7 +1208,11 @@ impl FileItemModel {
                 .filter(|&aid| {
                     keys[aid].is_parent
                         || (*keep_dirs && keys[aid].is_dir)
-                        || m.matches(&self.items[aid], &keys[aid].name_lower)
+                        || m.matches_with_metadata(
+                            &self.items[aid],
+                            &keys[aid].name_lower,
+                            keys[aid].metadata.value(),
+                        )
                 })
                 .collect()
         })
@@ -1293,7 +1332,8 @@ impl FileItemModel {
     ///
     /// 現在のソート指定が**主キーか副キーに** `Metadata` を含むときは**このメソッド自身が
     /// 並べ替える**（理由は `set_measured_sizes` と同じ。`order` の整列済み不変条件を保つ）。
-    /// 含まなくても、グループ化の基準がメタデータ（#2570）なら可視ビューを組み直す。どちらでも
+    /// 含まなくても、グループ化の基準がメタデータ（#2570）か、即時フィルターがメタデータを読む
+    /// （#2572。載った値で可視の集合が変わる）なら可視ビューを組み直す。どれでも
     /// なければ並びは変わらないのでキーを書くだけ。
     ///
     /// 「行が動いた」（[`ViewChange::Rows`]）と「見出しだけ変わった」（[`ViewChange::Layout`]）を
@@ -1322,7 +1362,7 @@ impl FileItemModel {
         }
         let sorts_by_metadata = self.sort.has_metadata_role();
         let groups_by_metadata = matches!(self.group, Some(SortRole::Metadata(_)));
-        if !sorts_by_metadata && !groups_by_metadata {
+        if !sorts_by_metadata && !groups_by_metadata && !self.filter_reads_metadata() {
             return ViewChange::Unchanged;
         }
         let before_order = self.order.clone();
@@ -1586,7 +1626,7 @@ impl FileItemModel {
                 && let Some((m, keep_dirs)) = &filter_matcher
                 && (key.is_parent
                     || (*keep_dirs && key.is_dir)
-                    || m.matches(&item, &key.name_lower))
+                    || m.matches_with_metadata(&item, &key.name_lower, key.metadata.value()))
             {
                 view.push(arena_id);
             }
@@ -1862,6 +1902,14 @@ impl ItemModel for FileItemModel {
 
     fn is_filtered(&self) -> bool {
         FileItemModel::is_filtered(self)
+    }
+
+    fn filter_awaits_metadata(&self) -> bool {
+        FileItemModel::filter_awaits_metadata(self)
+    }
+
+    fn needs_metadata_scan(&self) -> bool {
+        FileItemModel::needs_metadata_scan(self)
     }
 
     fn group_role(&self) -> Option<SortRole> {
@@ -3662,6 +3710,72 @@ mod tests {
         assert_eq!(names(&model), vec!["c.jpg", "b.jpg", "a.mp3", "d.txt"]);
         model.set_sort(SortSpec::single(date, true));
         assert_eq!(names(&model), vec!["b.jpg", "c.jpg", "d.txt", "a.mp3"]);
+    }
+
+    fn meta_width(w: u32) -> Option<Arc<ItemMetadata>> {
+        Some(Arc::new(ItemMetadata {
+            width: Some(w),
+            ..Default::default()
+        }))
+    }
+
+    /// メタデータ条件のフィルターは未走査を隠し、走査結果が載ると該当だけが現れる（#2572）。
+    /// 落ちる条件: 未走査を通す／`set_item_metadata` がフィルターのために view を組み直さない。
+    #[test]
+    fn metadata_filter_hides_unscanned_then_reveals_on_scan() {
+        let mut model = FileItemModel::new(vec![
+            item("..", FileType::ParentDir, 0, 0),
+            item("a.txt", FileType::File, 1, 0),
+            item("b.txt", FileType::File, 1, 0),
+        ]);
+        let (a, b) = (sid(&model, "a.txt"), sid(&model, "b.txt"));
+        assert!(!model.needs_metadata_scan());
+        model.set_filter(Some("width:>100"));
+        assert_eq!(names(&model), vec![".."]);
+        assert!(model.filter_awaits_metadata());
+        assert!(model.needs_metadata_scan());
+        assert_eq!(
+            model.set_item_metadata([(a, meta_width(200)), (b, meta_width(50))]),
+            ViewChange::Rows
+        );
+        assert_eq!(names(&model), vec!["..", "a.txt"]);
+        assert!(!model.filter_awaits_metadata());
+    }
+
+    /// 値の有無はフィールド単位: タイトルだけの項目は `width:` に不一致、`title:` に一致（#2572）。
+    #[test]
+    fn metadata_filter_presence_is_per_field() {
+        let mut model = FileItemModel::new(vec![item("a.mp3", FileType::File, 1, 0)]);
+        let a = sid(&model, "a.mp3");
+        model.set_item_metadata([(a, meta_title("Song"))]);
+        model.set_filter(Some("width:>0"));
+        assert!(names(&model).is_empty());
+        model.set_filter(Some("title:song"));
+        assert_eq!(names(&model), vec!["a.mp3"]);
+    }
+
+    /// 保持フィルターはフォルダーを免除し、未走査ファイルは隠す（#2229 / #2572）。
+    #[test]
+    fn held_metadata_filter_keeps_dirs() {
+        let mut model = FileItemModel::new(vec![
+            item("dir", FileType::Directory, 0, 0),
+            item("a.txt", FileType::File, 1, 0),
+        ]);
+        model.set_filter_keeping_dirs("width:>100");
+        assert_eq!(names(&model), vec!["dir"]);
+    }
+
+    /// 走査の要否はフィルターに追従する（#2572）。
+    #[test]
+    fn needs_metadata_scan_follows_filter() {
+        let mut model = FileItemModel::new(vec![item("a.jpg", FileType::File, 1, 0)]);
+        assert!(!model.needs_metadata_scan());
+        model.set_filter(Some("width:>1"));
+        assert!(model.needs_metadata_scan());
+        model.set_filter(None);
+        assert!(!model.needs_metadata_scan());
+        model.set_filter(Some("*.jpg"));
+        assert!(!model.needs_metadata_scan());
     }
 
     /// 並べ替えるのは現在の指定にメタデータを含むときだけ。戻りは旧 `order` との差。

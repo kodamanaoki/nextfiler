@@ -31,10 +31,14 @@
 //! | `tag:` | 付与表を参照する（ルールの評価がルールの評価を呼ぶ循環になりうる） |
 //! | `in:` | 走査の起点は検索にしか意味が無い（#1400。転送の展開は名前しか見ない） |
 //! | `exclude:` | 配下を除く判定は検索の走査が担う（#1400。転送の展開は名前しか見ない） |
+//! | `width:` `height:` `pages:` `taken:` `title:` `artist:` `album:` | 値の読み取りに 1 件ごとの I/O が要る（#2572）。一覧の即時フィルターだけは [`ItemCondition::parse_for_listing`] で残し、全件走査（`MetadataScanJob`）の結果で評価する |
 
 use crate::domain::file_system::FileItem;
+use crate::domain::item_metadata::MetadataSortValues;
 use crate::domain::name_matcher::NameMatcher;
-use crate::domain::virtual_path::{SearchMatcher, SearchQuery};
+use crate::domain::virtual_path::{
+    MetadataConditions, MetadataMatcher, SearchMatcher, SearchQuery,
+};
 
 /// 名前条件とメタデータ条件を分けて持つ。
 pub struct ItemCondition {
@@ -43,6 +47,10 @@ pub struct ItemCondition {
     /// 名前条件を抜いた残り（`type:` / `after:` / `before:` / `size:` / `attr:` …）。
     /// 条件が残っていなければ `None` で、その場合は照合器を組まない。
     rest: Option<SearchQuery>,
+    /// メタデータ条件（`width:` / `title:` …、#2572）。値の読み取りに I/O が要るので、
+    /// 評価は値を渡せる [`ItemConditionMatcher::matches_with_metadata`] だけが行う。
+    /// [`ItemCondition::parse`] は常に `None` にする。
+    metadata: Option<MetadataConditions>,
 }
 
 /// [`ItemCondition::parse`] の結果。落としたトークンを添えて返す。
@@ -51,16 +59,26 @@ pub struct ParsedCondition {
     pub condition: ItemCondition,
     /// 落とした後の `SearchQuery`。保存する側（タグ自動付与ルール）が条件文字列へ戻すために持つ。
     pub query: SearchQuery,
-    /// 落としたトークンのキー（`content` / `empty` / `tag` / `in` / `exclude`）。落とさなかった
-    /// ときは空。
+    /// 落としたトークンのキー（`content` / `empty` / `tag` / `in` / `exclude` と、メタデータ条件の
+    /// キー）。落とさなかったときは空。
     pub dropped: Vec<&'static str>,
 }
 
 impl ItemCondition {
     /// 検索トークン文法（`*.jpg size:>1MB type:file after:… before:… attr:hidden`）でテキストを
     /// 解釈し、評価に I/O や走査が要るトークン（`content:` / `empty:` / `tag:`）を落として報告
-    /// する。
+    /// する。メタデータ条件（`width:` …、#2572）も値の読み取りに I/O が要るので落とす。
     pub fn parse(text: &str) -> ParsedCondition {
+        Self::parse_inner(text, false)
+    }
+
+    /// [`parse`](Self::parse) と同じだが、メタデータ条件（#2572）を落とさず残す。一覧の即時
+    /// フィルターが、全件走査（`MetadataScanJob`）で載った値を評価するために使う。
+    pub fn parse_for_listing(text: &str) -> ParsedCondition {
+        Self::parse_inner(text, true)
+    }
+
+    fn parse_inner(text: &str, keep_metadata: bool) -> ParsedCondition {
         let mut query = SearchQuery::parse_omnibar_text(text);
         let mut dropped = Vec::new();
         if !query.content.is_empty() {
@@ -83,6 +101,10 @@ impl ItemCondition {
             query.exclude = String::new();
             dropped.push("exclude");
         }
+        if !keep_metadata && !query.metadata.is_empty() {
+            dropped.extend(query.metadata.present_keys());
+            query.metadata = MetadataConditions::default();
+        }
         let condition = Self::from_query(&query);
         ParsedCondition {
             condition,
@@ -95,15 +117,22 @@ impl ItemCondition {
     pub fn from_query(query: &SearchQuery) -> Self {
         let mut rest = query.clone();
         rest.term = String::new();
+        rest.metadata = MetadataConditions::default();
         Self {
             name: NameMatcher::parse(&query.term),
             rest: (!rest.is_empty()).then_some(rest),
+            metadata: (!query.metadata.is_empty()).then(|| query.metadata.clone()),
         }
     }
 
     /// 名前条件もメタデータ条件も無いか。
     pub fn is_empty(&self) -> bool {
-        self.name.is_none() && self.rest.is_none()
+        self.name.is_none() && self.rest.is_none() && self.metadata.is_none()
+    }
+
+    /// メタデータ条件（#2572）を持つか。真なら照合には走査済みの値が要る。
+    pub fn reads_metadata(&self) -> bool {
+        self.metadata.is_some()
     }
 
     /// 名前条件。`None` なら名前で絞らない。
@@ -117,6 +146,9 @@ impl ItemCondition {
     /// 実体が無い対象（ツリーのノード・タブが指す「場所」）を合成 `FileItem` で照合すると
     /// 常に不一致になり、掲載が黙って消える。呼び出し側はこれが偽なら照合自体をやめる。
     pub fn reads_only_name_and_kind(&self) -> bool {
+        if self.metadata.is_some() {
+            return false;
+        }
         let Some(rest) = &self.rest else {
             return true;
         };
@@ -131,6 +163,7 @@ impl ItemCondition {
         ItemConditionMatcher {
             name: self.name.as_ref(),
             rest: self.rest.as_ref().map(SearchQuery::matcher),
+            metadata: self.metadata.as_ref().map(MetadataConditions::matcher),
         }
     }
 }
@@ -139,12 +172,41 @@ impl ItemCondition {
 pub struct ItemConditionMatcher<'a> {
     name: Option<&'a NameMatcher>,
     rest: Option<SearchMatcher<'a>>,
+    metadata: Option<MetadataMatcher>,
 }
 
 impl ItemConditionMatcher<'_> {
     /// 項目が名前・メタデータの両条件を満たすか（AND）。`name_lower` は小文字化済みの表示名
     /// （呼び出し側が 1 回だけ畳んで渡す）。
+    ///
+    /// メタデータ条件（#2572）があるときは**常に偽**。値を渡されない経路は満たすと確認できない
+    /// ので除外する。値を持っている呼び出し側は
+    /// [`matches_with_metadata`](Self::matches_with_metadata) を使う。
     pub fn matches(&self, item: &FileItem, name_lower: &str) -> bool {
+        if self.metadata.is_some() {
+            return false;
+        }
+        self.matches_name_and_rest(item, name_lower)
+    }
+
+    /// [`matches`](Self::matches) に加えてメタデータ条件（#2572）を `metadata` で評価する。
+    /// 条件があるのに `metadata` が `None`（未走査・値なし）なら不一致。条件が無ければ
+    /// `metadata` は見ない。
+    pub fn matches_with_metadata(
+        &self,
+        item: &FileItem,
+        name_lower: &str,
+        metadata: Option<&MetadataSortValues>,
+    ) -> bool {
+        if let Some(matcher) = &self.metadata
+            && !metadata.is_some_and(|values| matcher.matches(values))
+        {
+            return false;
+        }
+        self.matches_name_and_rest(item, name_lower)
+    }
+
+    fn matches_name_and_rest(&self, item: &FileItem, name_lower: &str) -> bool {
         if let Some(name) = self.name
             && !name.matches(&item.name, name_lower)
         {
@@ -187,6 +249,57 @@ mod tests {
         assert_eq!(parsed.dropped, vec!["content", "empty", "tag"]);
         assert!(parsed.query.file_type.is_some());
         assert!(!parsed.condition.is_empty());
+    }
+
+    fn values(width: u32) -> MetadataSortValues {
+        MetadataSortValues::from(std::sync::Arc::new(
+            crate::domain::item_metadata::ItemMetadata {
+                width: Some(width),
+                ..Default::default()
+            },
+        ))
+    }
+
+    #[test]
+    fn parse_drops_metadata_tokens_and_reports_them() {
+        let parsed = ItemCondition::parse("*.jpg width:>1 artist:x");
+        assert_eq!(parsed.dropped, vec!["width", "artist"]);
+        assert!(!parsed.condition.reads_metadata());
+        assert!(!parsed.condition.is_empty());
+        assert!(parsed.condition.name().is_some());
+        assert!(parsed.query.metadata.is_empty());
+    }
+
+    #[test]
+    fn parse_for_listing_keeps_metadata() {
+        let parsed = ItemCondition::parse_for_listing("*.jpg width:>1 artist:x");
+        assert!(parsed.dropped.is_empty());
+        assert!(parsed.condition.reads_metadata());
+        assert!(!parsed.condition.reads_only_name_and_kind());
+        assert!(
+            !ItemCondition::parse_for_listing("width:>1")
+                .condition
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn plain_matches_rejects_when_metadata_condition_present() {
+        let parsed = ItemCondition::parse_for_listing("width:>1");
+        let it = item("a.jpg", FileType::File, 0);
+        let m = parsed.condition.matcher();
+        assert!(!m.matches(&it, "a.jpg"));
+        assert!(m.matches_with_metadata(&it, "a.jpg", Some(&values(2))));
+        assert!(!m.matches_with_metadata(&it, "a.jpg", Some(&values(1))));
+        assert!(!m.matches_with_metadata(&it, "a.jpg", None));
+        // 条件が無ければ値は見ない。
+        let plain = ItemCondition::parse_for_listing("a.jpg");
+        assert!(
+            plain
+                .condition
+                .matcher()
+                .matches_with_metadata(&it, "a.jpg", None)
+        );
     }
 
     #[test]
