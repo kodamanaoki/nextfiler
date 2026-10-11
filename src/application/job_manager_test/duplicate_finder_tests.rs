@@ -8,7 +8,7 @@
 //! **FS の呼び出し記録**（`OpenRead` / `OpenReadBounded`）で、読んでいないことまで確かめる。
 
 use super::super::*;
-use crate::application::duplicate_finder::{DuplicateScan, PARTIAL_HASH_BYTES};
+use crate::application::duplicate_finder::{DuplicateCandidate, DuplicateScan, PARTIAL_HASH_BYTES};
 use crate::domain::file_system::{ByteProgressScope, FileItem, FileType, ProgressInfo};
 use crate::tests::mocks::{CallLog, MockFileSystem};
 use std::path::PathBuf;
@@ -53,8 +53,13 @@ fn locations(scan: &DuplicateScan) -> Vec<(String, String)> {
 
 fn scan_job(fs: &Arc<MockFileSystem>, collected: &Arc<Mutex<DuplicateScan>>) -> DuplicateScanJob {
     DuplicateScanJob {
-        root: PathBuf::from(ROOT),
-        fs: fs.clone(),
+        roots: vec![DuplicateScanRoot {
+            path: PathBuf::from(ROOT),
+            label: "work".into(),
+            fs: fs.clone(),
+        }],
+        references: vec![],
+        filter: None,
         collected: collected.clone(),
     }
 }
@@ -791,4 +796,290 @@ fn completion_route_uses_the_progress_dialog_without_relisting() {
         file_op::completion_route(file_op::FIND_DUPLICATES),
         file_op::CompletionRoute::GenericNoRefresh
     );
+}
+
+// ---- 全重複の複数起点・基準ファイル・絞り込み（#1466） ----
+
+fn root_of(path: &str, label: &str, fs: &Arc<MockFileSystem>) -> DuplicateScanRoot {
+    DuplicateScanRoot {
+        path: PathBuf::from(path),
+        label: label.into(),
+        fs: fs.clone(),
+    }
+}
+
+fn job_with(
+    roots: Vec<DuplicateScanRoot>,
+    references: Vec<DuplicateReference>,
+    filter: Option<crate::application::item_condition::ItemCondition>,
+    collected: &Arc<Mutex<DuplicateScan>>,
+) -> DuplicateScanJob {
+    DuplicateScanJob {
+        roots,
+        references,
+        filter,
+        collected: collected.clone(),
+    }
+}
+
+/// 基準 1 件（`fs` 上のフルパス `full` に中身 `data`）。
+fn reference_on(fs: &Arc<MockFileSystem>, full: &str, data: &[u8]) -> DuplicateReference {
+    let p = PathBuf::from(full);
+    fs.set_read_data(p.clone(), data.to_vec());
+    DuplicateReference {
+        candidate: DuplicateCandidate {
+            name: p.file_name().unwrap().to_string_lossy().into_owned(),
+            path: p,
+            size: data.len() as u64,
+            location: "ref".into(),
+            source: 0,
+            is_reference: false,
+        },
+        fs: fs.clone(),
+    }
+}
+
+fn scan_of(job: &DuplicateScanJob, collected: &Arc<Mutex<DuplicateScan>>) -> DuplicateScan {
+    let (result, _) = run(job, &AtomicBool::new(false));
+    assert!(result.is_ok(), "{result:?}");
+    collected.lock().unwrap().clone()
+}
+
+/// 2 起点にまたがる組が出て、場所は `ラベル/相対パス`（起点直下は `ラベル`）になる。
+#[test]
+fn multiple_roots_find_cross_root_duplicates() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let one = PathBuf::from(r"C:\a\sub\one.txt");
+    fs.set_read_data(one.clone(), b"payload".to_vec());
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\a"),
+        vec![FileItem::new(
+            "sub".into(),
+            PathBuf::from(r"C:\a\sub"),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\a\sub"),
+        vec![FileItem::new(
+            "one.txt".into(),
+            one,
+            FileType::File,
+            7,
+            None,
+            0,
+        )],
+    );
+    let two = PathBuf::from(r"C:\b\two.txt");
+    fs.set_read_data(two.clone(), b"payload".to_vec());
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\b"),
+        vec![FileItem::new(
+            "two.txt".into(),
+            two,
+            FileType::File,
+            7,
+            None,
+            0,
+        )],
+    );
+
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let job = job_with(
+        vec![root_of(r"C:\a", "A", &fs), root_of(r"C:\b", "B", &fs)],
+        vec![],
+        None,
+        &collected,
+    );
+    let scan = scan_of(&job, &collected);
+    assert_eq!(
+        locations(&scan),
+        vec![
+            ("one.txt".to_string(), "A/sub".to_string()),
+            ("two.txt".to_string(), "B".to_string()),
+        ]
+    );
+}
+
+/// 起点 X と X/sub を両方渡しても、X/sub のファイルが自分自身と組にならない。
+#[test]
+fn nested_roots_do_not_pair_a_file_with_itself() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let inner = place(&fs, r"sub\only.txt", b"unique content");
+    fs.set_directory_listing(PathBuf::from(ROOT), vec![dir_item("sub", 0)]);
+    fs.set_directory_listing(path("sub"), vec![inner]);
+
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let job = job_with(
+        vec![
+            root_of(ROOT, "work", &fs),
+            root_of(&format!(r"{ROOT}\sub"), "sub", &fs),
+        ],
+        vec![],
+        None,
+        &collected,
+    );
+    let scan = scan_of(&job, &collected);
+    assert!(
+        scan.groups.is_empty(),
+        "同じファイルが 2 回見つかって自分と組になってはならない: {:?}",
+        group_names(&scan)
+    );
+}
+
+/// 絞り込みはファイルにだけかかり、フォルダーは絞らずに降りる。
+#[test]
+fn filter_excludes_non_matching_files_but_descends_folders() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![
+            place(&fs, "a.bin", b"same"),
+            place(&fs, "b.bin", b"same"),
+            dir_item("deep", 0),
+        ],
+    );
+    fs.set_directory_listing(
+        path("deep"),
+        vec![
+            place(&fs, r"deep\c.txt", b"text!"),
+            place(&fs, r"deep\d.txt", b"text!"),
+        ],
+    );
+
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let filter = crate::application::item_condition::ItemCondition::parse("*.txt").condition;
+    let job = job_with(
+        vec![root_of(ROOT, "work", &fs)],
+        vec![],
+        Some(filter),
+        &collected,
+    );
+    let scan = scan_of(&job, &collected);
+    assert_eq!(group_names(&scan), vec![vec!["c.txt", "d.txt"]]);
+    assert!(
+        !opened_head(&fs, "a.bin") && !opened_whole(&fs, "a.bin"),
+        "絞り込みで外れたファイルは読まない: {:?}",
+        fs.get_calls()
+    );
+}
+
+/// 基準モードは基準を含む群だけを報告する（基準と無関係な重複は出さない）。
+#[test]
+fn reference_mode_reports_only_groups_with_reference() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let reference_fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![
+            place(&fs, "copy.txt", b"wanted"),
+            place(&fs, "x.txt", b"other!"),
+            place(&fs, "y.txt", b"other!"),
+        ],
+    );
+    let reference = reference_on(&reference_fs, r"R:\ref\orig.txt", b"wanted");
+
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let job = job_with(
+        vec![root_of(ROOT, "work", &fs)],
+        vec![reference],
+        None,
+        &collected,
+    );
+    let scan = scan_of(&job, &collected);
+    assert_eq!(group_names(&scan), vec![vec!["orig.txt", "copy.txt"]]);
+    assert!(scan.groups[0].files[0].is_reference);
+    assert!(!scan.groups[0].files[1].is_reference);
+}
+
+/// 基準が探索先の配下にあっても、基準が自分自身と組にならない。
+#[test]
+fn reference_mode_never_pairs_reference_with_itself() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let item = place(&fs, "ref.txt", b"content");
+    fs.set_directory_listing(PathBuf::from(ROOT), vec![item]);
+    let reference = reference_on(&fs, &format!(r"{ROOT}\ref.txt"), b"content");
+
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let job = job_with(
+        vec![root_of(ROOT, "work", &fs)],
+        vec![reference],
+        None,
+        &collected,
+    );
+    let scan = scan_of(&job, &collected);
+    assert!(
+        scan.groups.is_empty(),
+        "基準と同じパスの候補は組にしない: {:?}",
+        group_names(&scan)
+    );
+}
+
+/// 別 FS 上の基準は、その FS 経由で読まれて組が出る（探索先の FS では開けない）。
+#[test]
+fn reference_on_other_fs_is_read_through_its_own_fs() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let reference_fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(PathBuf::from(ROOT), vec![place(&fs, "copy.txt", b"wanted")]);
+    let reference = reference_on(&reference_fs, r"R:\ref\orig.txt", b"wanted");
+
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let job = job_with(
+        vec![root_of(ROOT, "work", &fs)],
+        vec![reference],
+        None,
+        &collected,
+    );
+    let scan = scan_of(&job, &collected);
+    assert_eq!(group_names(&scan), vec![vec!["orig.txt", "copy.txt"]]);
+    assert_eq!(scan.unreadable_files, 0);
+    let ref_path = PathBuf::from(r"R:\ref\orig.txt");
+    let touches_ref = |c: &CallLog| match c {
+        CallLog::OpenReadBounded(p, _) | CallLog::OpenRead(p) => *p == ref_path,
+        _ => false,
+    };
+    assert!(
+        reference_fs.get_calls().iter().any(touches_ref),
+        "基準は自分の FS で読むべき: {:?}",
+        reference_fs.get_calls()
+    );
+    assert!(
+        !fs.get_calls().iter().any(touches_ref),
+        "探索先の FS で基準を開いてはならない"
+    );
+}
+
+/// 基準と無関係な同サイズの重複は 1 バイトも読まれない。
+#[test]
+fn reference_mode_skips_size_groups_without_reference() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![
+            place(&fs, "x.txt", b"other!"),
+            place(&fs, "y.txt", b"other!"),
+            place(&fs, "copy.txt", b"wanted!!"),
+        ],
+    );
+    let reference = reference_on(&fs, r"R:\ref\orig.txt", b"wanted!!");
+
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let job = job_with(
+        vec![root_of(ROOT, "work", &fs)],
+        vec![reference],
+        None,
+        &collected,
+    );
+    let scan = scan_of(&job, &collected);
+    assert_eq!(group_names(&scan), vec![vec!["orig.txt", "copy.txt"]]);
+    for rel in ["x.txt", "y.txt"] {
+        assert!(
+            !opened_head(&fs, rel) && !opened_whole(&fs, rel),
+            "基準と無関係なサイズ群を読んではならない({rel}): {:?}",
+            fs.get_calls()
+        );
+    }
 }

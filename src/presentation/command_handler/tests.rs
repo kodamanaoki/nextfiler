@@ -2518,6 +2518,8 @@ fn duplicate_scan_with_one_group() -> DuplicateScan {
         name: name.to_string(),
         size: 3,
         location: String::new(),
+        source: 0,
+        is_reference: false,
     };
     DuplicateScan {
         groups: vec![DuplicateGroup {

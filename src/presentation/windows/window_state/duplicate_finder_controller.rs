@@ -13,6 +13,7 @@
 
 use super::{FileOperationController, OpLabel, WindowState, popup_host};
 use crate::application::duplicate_finder::DuplicateScan;
+use crate::application::job_manager::DuplicateScanRoot;
 use crate::domain::FileSystem;
 use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
@@ -49,6 +50,7 @@ impl DuplicateFinderController {
         };
         let collected = pending.collected.clone();
         let root_path = root.to_fs_path();
+        let root_label = root.file_name().unwrap_or_else(|| root.address_bar_path());
 
         state.ui.current_op_label = Some(OpLabel::new(crate::fl!(
             "progress-operation-find-duplicates"
@@ -58,7 +60,13 @@ impl DuplicateFinderController {
         // 削除ジョブ側が登録する）。
         let mut submitted = None;
         FileOperationController::with_job_manager_history(state, None, |jm| {
-            let id = jm.request_duplicate_scan(root_path, fs, collected);
+            // 暫定: 従来の単一起点（M3 で複数起点・基準・絞り込みに書き換える）。
+            let roots = vec![DuplicateScanRoot {
+                path: root_path,
+                label: root_label,
+                fs,
+            }];
+            let id = jm.request_duplicate_scan(roots, Vec::new(), None, collected);
             submitted = Some(id);
             Some(id)
         });

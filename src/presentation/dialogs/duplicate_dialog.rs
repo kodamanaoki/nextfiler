@@ -647,6 +647,8 @@ mod tests {
             name: name.to_string(),
             size: 100,
             location: dir.to_string(),
+            source: 0,
+            is_reference: false,
         }
     }
 
@@ -707,6 +709,8 @@ mod tests {
                     name: "photo.jpg".into(),
                     size: 100,
                     location: "写真/2026".into(),
+                    source: 0,
+                    is_reference: false,
                 }],
                 size: 100,
                 hex: "aa".into(),
