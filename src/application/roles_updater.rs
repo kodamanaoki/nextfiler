@@ -66,6 +66,11 @@ pub enum RoleKind {
     /// `Zone.Identifier` の URL セキュリティゾーン（#1373）。「ゾーン」列が可視のビューだけ
     /// 投入される。1 アイテムごとにストリームを開く I/O を伴う。
     ZoneId,
+    /// 項目のメタデータ（EXIF 撮影日時・画像サイズ・ID3/Vorbis のタイトルほか・文書のページ数,
+    /// #1385）。メタデータ列のどれかが可視のビューだけ投入される。6 列が同じ種別を要求し、1 回の
+    /// プロパティストア読みで 6 列分の値が揃う。1 アイテムごとにプロパティハンドラーが本文を
+    /// 開く I/O を伴う。
+    Metadata,
 }
 
 /// ゲートに依らず存在しうる全ロール種別。差分削除時のキー掃除など、投入ゲートとは無関係に
@@ -75,6 +80,7 @@ const ALL_ROLE_KINDS: &[RoleKind] = &[
     RoleKind::Thumbnail,
     RoleKind::SyncStatus,
     RoleKind::ZoneId,
+    RoleKind::Metadata,
 ];
 
 /// ロール解決の入力。1 アイテムに必要な最小情報をビュー側から `set_items` 時に登録する。
@@ -139,6 +145,9 @@ pub enum RoleValue {
     /// `Zone.Identifier` のゾーン（#1373）。`None` は「ストリームを持たない項目」（無い・
     /// 非 NTFS・仮想パス・`..`）で、表示は空セルになる。
     ZoneId(Option<crate::domain::zone_identifier::ZoneId>),
+    /// 項目のメタデータ（#1385）。`None` は「メタデータを持たない項目」（ディレクトリ・仮想パス・
+    /// `..`・ハンドラーが何も返さない形式）で、6 列とも空セルになる。
+    Metadata(Option<std::sync::Arc<crate::domain::item_metadata::ItemMetadata>>),
 }
 
 /// ロール解決のバックエンド。

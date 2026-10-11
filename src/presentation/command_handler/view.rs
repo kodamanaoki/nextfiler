@@ -506,6 +506,43 @@ dispatch_commands! {
         // ファイルタグ（#1317）。値は装飾器が同期で埋めるので、解決の投入ゲートは要らない。
         ViewSettingsController::toggle_column(state, crate::presentation::itemviews::columns::TAGS);
     }
+    menu::IDM_VIEW_COL_DATE_TAKEN => {
+        // 項目メタデータ（#1385）。ON にすると可視範囲へ解決が投入され始める（6 列で共通）。
+        ViewSettingsController::toggle_column(
+            state,
+            crate::presentation::itemviews::columns::DATE_TAKEN,
+        );
+    }
+    menu::IDM_VIEW_COL_DIMENSIONS => {
+        ViewSettingsController::toggle_column(
+            state,
+            crate::presentation::itemviews::columns::DIMENSIONS,
+        );
+    }
+    menu::IDM_VIEW_COL_TITLE => {
+        ViewSettingsController::toggle_column(
+            state,
+            crate::presentation::itemviews::columns::TITLE,
+        );
+    }
+    menu::IDM_VIEW_COL_ARTIST => {
+        ViewSettingsController::toggle_column(
+            state,
+            crate::presentation::itemviews::columns::ARTIST,
+        );
+    }
+    menu::IDM_VIEW_COL_ALBUM => {
+        ViewSettingsController::toggle_column(
+            state,
+            crate::presentation::itemviews::columns::ALBUM,
+        );
+    }
+    menu::IDM_VIEW_COL_PAGES => {
+        ViewSettingsController::toggle_column(
+            state,
+            crate::presentation::itemviews::columns::PAGES,
+        );
+    }
 
     menu::IDM_VIEW_TREE => {
         state.ui.layout_state.show_tree_view = !state.ui.layout_state.show_tree_view;

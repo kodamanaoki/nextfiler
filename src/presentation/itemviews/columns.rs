@@ -13,6 +13,7 @@
 
 use crate::application::item_model::{ItemRoles, SortRole};
 use crate::application::roles_updater::RoleKind;
+use crate::domain::item_metadata::MetadataField;
 
 /// 列の安定 ID（#887）。内部は `&'static str` で、`Copy`/`Hash`/`Eq` を満たすため列幅マップの
 /// キーにも使える。[`as_str`](Self::as_str) が config 永続化用の安定文字列（= 内部の str）を返す。
@@ -85,11 +86,25 @@ pub const ZONE: ColumnId = ColumnId("zone");
 /// タグ列（`ItemRoles.tags_text`, #1317）。値は同期的に引けるが、供給元は FS の外
 /// （タグストア）なので `RowDecorator` が `ItemRoles` へ埋める。既定非表示。
 pub const TAGS: ColumnId = ColumnId("tags");
+/// 撮影日時列（`System.Photo.DateTaken`, #1385）。値は非同期のロール解決（`RoleKind::Metadata`）。
+/// 以下の画像サイズ・タイトル・アーティスト・アルバム・ページ数の各列も同じで、既定非表示。
+pub const DATE_TAKEN: ColumnId = ColumnId("date_taken");
+/// 画像サイズ列（`System.Image.HorizontalSize` / `VerticalSize`, #1385）。
+pub const DIMENSIONS: ColumnId = ColumnId("dimensions");
+/// タイトル列（`System.Title`, #1385）。
+pub const TITLE: ColumnId = ColumnId("title");
+/// アーティスト列（`System.Music.Artist`, #1385）。
+pub const ARTIST: ColumnId = ColumnId("artist");
+/// アルバム列（`System.Music.AlbumTitle`, #1385）。
+pub const ALBUM: ColumnId = ColumnId("album");
+/// ページ数列（`System.Document.PageCount`, #1385）。
+pub const PAGES: ColumnId = ColumnId("pages");
 /// 場所列（`ItemRoles.location_text`）。検索結果（`search://`）表示時のみ現れる自動軸（#653）。
 pub const LOCATION: ColumnId = ColumnId("location");
 
 /// 組み込み列の定義テーブル（#887）。並び順は「基本列の正準順
-/// （Name→Size→Type→Modified→Created→Status→Zone→Tags）」で、末尾に自動軸の場所列を置く。
+/// （Name→Size→Type→Modified→Created→Status→Zone→Tags→メタデータ 6 列）」で、末尾に自動軸の
+/// 場所列を置く。
 /// 列を足すときはここへ [`ColumnDef`] を 1 行追加する。
 static BUILTIN_COLUMNS: &[ColumnDef] = &[
     ColumnDef {
@@ -115,7 +130,7 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         toggleable: true,
         default_visible: true,
         resolved_role: None,
-        hide_priority: Some(6),
+        hide_priority: Some(12),
     },
     ColumnDef {
         id: TYPE,
@@ -127,7 +142,7 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         toggleable: true,
         default_visible: true,
         resolved_role: None,
-        hide_priority: Some(5),
+        hide_priority: Some(11),
     },
     ColumnDef {
         id: MODIFIED,
@@ -139,7 +154,7 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         toggleable: true,
         default_visible: true,
         resolved_role: None,
-        hide_priority: Some(7),
+        hide_priority: Some(13),
     },
     ColumnDef {
         id: CREATED,
@@ -155,7 +170,7 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         default_visible: false,
         // 値は列挙結果（`FileItem.created`）から同期的に引ける。非同期解決の経路は通らない。
         resolved_role: None,
-        hide_priority: Some(4),
+        hide_priority: Some(10),
     },
     ColumnDef {
         id: STATUS,
@@ -173,7 +188,7 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         // 1 アイテムごとにシェルのプロパティストアを開くため、既定では出さない（#1105）。
         default_visible: false,
         resolved_role: Some(RoleKind::SyncStatus),
-        hide_priority: Some(2),
+        hide_priority: Some(8),
     },
     ColumnDef {
         id: ZONE,
@@ -191,7 +206,7 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         // 1 アイテムごとに Zone.Identifier ストリームを開くため、既定では出さない（#1373）。
         default_visible: false,
         resolved_role: Some(RoleKind::ZoneId),
-        hide_priority: Some(1),
+        hide_priority: Some(7),
     },
     ColumnDef {
         id: TAGS,
@@ -208,7 +223,97 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         default_visible: false,
         // 値は同期的に引ける（タグストアはメモリ上）。非同期解決の経路は通らない。
         resolved_role: None,
+        hide_priority: Some(9),
+    },
+    ColumnDef {
+        id: DATE_TAKEN,
+        label_key: "label-col-date-taken",
+        default_width: 152,
+        right_aligned: false,
+        // ソート対象外。メタデータの比較キーはまだモデルに無く、表示だけを出している。
+        sort_role: None,
+        // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
+        value: |_| "",
+        toggleable: true,
+        // 1 アイテムごとにプロパティハンドラーがファイル本文を読むため、既定では出さない（#1385）。
+        default_visible: false,
+        resolved_role: Some(RoleKind::Metadata),
+        hide_priority: Some(6),
+    },
+    ColumnDef {
+        id: DIMENSIONS,
+        label_key: "label-col-dimensions",
+        default_width: 110,
+        right_aligned: false,
+        // ソート対象外。メタデータの比較キーはまだモデルに無く、表示だけを出している。
+        sort_role: None,
+        // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
+        value: |_| "",
+        toggleable: true,
+        // 1 アイテムごとにプロパティハンドラーがファイル本文を読むため、既定では出さない（#1385）。
+        default_visible: false,
+        resolved_role: Some(RoleKind::Metadata),
+        hide_priority: Some(5),
+    },
+    ColumnDef {
+        id: TITLE,
+        label_key: "label-col-title",
+        default_width: 200,
+        right_aligned: false,
+        // ソート対象外。メタデータの比較キーはまだモデルに無く、表示だけを出している。
+        sort_role: None,
+        // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
+        value: |_| "",
+        toggleable: true,
+        // 1 アイテムごとにプロパティハンドラーがファイル本文を読むため、既定では出さない（#1385）。
+        default_visible: false,
+        resolved_role: Some(RoleKind::Metadata),
+        hide_priority: Some(4),
+    },
+    ColumnDef {
+        id: ARTIST,
+        label_key: "label-col-artist",
+        default_width: 160,
+        right_aligned: false,
+        // ソート対象外。メタデータの比較キーはまだモデルに無く、表示だけを出している。
+        sort_role: None,
+        // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
+        value: |_| "",
+        toggleable: true,
+        // 1 アイテムごとにプロパティハンドラーがファイル本文を読むため、既定では出さない（#1385）。
+        default_visible: false,
+        resolved_role: Some(RoleKind::Metadata),
         hide_priority: Some(3),
+    },
+    ColumnDef {
+        id: ALBUM,
+        label_key: "label-col-album",
+        default_width: 160,
+        right_aligned: false,
+        // ソート対象外。メタデータの比較キーはまだモデルに無く、表示だけを出している。
+        sort_role: None,
+        // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
+        value: |_| "",
+        toggleable: true,
+        // 1 アイテムごとにプロパティハンドラーがファイル本文を読むため、既定では出さない（#1385）。
+        default_visible: false,
+        resolved_role: Some(RoleKind::Metadata),
+        hide_priority: Some(2),
+    },
+    ColumnDef {
+        id: PAGES,
+        label_key: "label-col-pages",
+        default_width: 80,
+        right_aligned: true,
+        // ソート対象外。メタデータの比較キーはまだモデルに無く、表示だけを出している。
+        sort_role: None,
+        // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
+        value: |_| "",
+        toggleable: true,
+        // 1 アイテムごとにプロパティハンドラーがファイル本文を読むため、既定では出さない（#1385）。
+        default_visible: false,
+        resolved_role: Some(RoleKind::Metadata),
+        hide_priority: Some(1),
     },
     ColumnDef {
         id: LOCATION,
@@ -221,13 +326,14 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         // 検索結果でのみ自動で現れる別軸。可視カラム集合（#836）の対象外。
         default_visible: false,
         resolved_role: None,
-        hide_priority: Some(8),
+        hide_priority: Some(14),
     },
 ];
 
 /// 幅が足りないときに列を隠す順序（#1422）。値が小さいほど先に隠す。`None` は隠さない列
 /// （名前列）と未知 ID。残す優先度は 名前 ＞ 場所 ＞ 更新日時 ＞ サイズ ＞ 種類 ＞ 作成日時 ＞
-/// タグ ＞ 状態 ＞ ゾーン。
+/// タグ ＞ 状態 ＞ ゾーン ＞ 撮影日時 ＞ 画像サイズ ＞ タイトル ＞ アーティスト ＞ アルバム ＞
+/// ページ数（#1385。メタデータ列は既定非表示で、出した利用者が狭いペインで先に手放してよい列）。
 pub fn hide_priority(id: ColumnId) -> Option<u8> {
     column_def(id).and_then(|d| d.hide_priority)
 }
@@ -258,6 +364,12 @@ pub fn toggle_command_id(id: ColumnId) -> Option<usize> {
         STATUS => Some(menu::IDM_VIEW_COL_STATUS),
         ZONE => Some(menu::IDM_VIEW_COL_ZONE),
         TAGS => Some(menu::IDM_VIEW_COL_TAGS),
+        DATE_TAKEN => Some(menu::IDM_VIEW_COL_DATE_TAKEN),
+        DIMENSIONS => Some(menu::IDM_VIEW_COL_DIMENSIONS),
+        TITLE => Some(menu::IDM_VIEW_COL_TITLE),
+        ARTIST => Some(menu::IDM_VIEW_COL_ARTIST),
+        ALBUM => Some(menu::IDM_VIEW_COL_ALBUM),
+        PAGES => Some(menu::IDM_VIEW_COL_PAGES),
         _ => None,
     }
 }
@@ -315,6 +427,25 @@ pub fn default_columns() -> impl Iterator<Item = ColumnId> {
 /// 解決済みサイドテーブルから引き、可視のあいだだけ `kind` を投入する。
 pub fn resolved_role(id: ColumnId) -> Option<RoleKind> {
     column_def(id).and_then(|d| d.resolved_role)
+}
+
+/// メタデータ列（#1385）と、それが表す [`MetadataField`] の対応。`RoleKind::Metadata` の解決結果を
+/// 6 列へ配る側（`handle_role_resolved`）と [`metadata_field`] の単一ソース。
+pub const METADATA_COLUMNS: [(ColumnId, MetadataField); 6] = [
+    (DATE_TAKEN, MetadataField::DateTaken),
+    (DIMENSIONS, MetadataField::Dimensions),
+    (TITLE, MetadataField::Title),
+    (ARTIST, MetadataField::Artist),
+    (ALBUM, MetadataField::Album),
+    (PAGES, MetadataField::PageCount),
+];
+
+/// メタデータ列なら、それが表すフィールド。それ以外は `None`。
+pub fn metadata_field(id: ColumnId) -> Option<MetadataField> {
+    METADATA_COLUMNS
+        .iter()
+        .find(|(c, _)| *c == id)
+        .map(|(_, f)| *f)
 }
 
 /// ソートロールに対応する列 ID（ソートインジケータ位置の決定に使う, #540）。無ければ `None`。
@@ -380,8 +511,13 @@ mod tests {
     }
 
     #[test]
-    fn hide_priority_orders_zone_first_and_location_last() {
+    fn hide_priority_orders_metadata_first_zone_next_and_location_last() {
         let p = |id| hide_priority(id).unwrap();
+        // メタデータ列（#1385）が最初に隠れる。中ではページ数 ＜ アルバム ＜ アーティスト ＜
+        // タイトル ＜ 画像サイズ ＜ 撮影日時。
+        assert!(p(PAGES) < p(ALBUM) && p(ALBUM) < p(ARTIST) && p(ARTIST) < p(TITLE));
+        assert!(p(TITLE) < p(DIMENSIONS) && p(DIMENSIONS) < p(DATE_TAKEN));
+        assert!(p(DATE_TAKEN) < p(ZONE));
         assert!(p(ZONE) < p(STATUS) && p(STATUS) < p(TAGS) && p(TAGS) < p(CREATED));
         assert!(p(CREATED) < p(TYPE) && p(TYPE) < p(SIZE) && p(SIZE) < p(MODIFIED));
         assert!(p(MODIFIED) < p(LOCATION));
@@ -391,7 +527,8 @@ mod tests {
     fn config_str_roundtrips_all_builtins() {
         // 全組み込み列が as_str → column_by_config_str で往復すること（config 永続化の安定性）。
         for id in [
-            NAME, SIZE, TYPE, MODIFIED, CREATED, STATUS, ZONE, TAGS, LOCATION,
+            NAME, SIZE, TYPE, MODIFIED, CREATED, STATUS, ZONE, TAGS, DATE_TAKEN, DIMENSIONS, TITLE,
+            ARTIST, ALBUM, PAGES, LOCATION,
         ] {
             assert_eq!(column_by_config_str(id.as_str()), Some(id));
         }
@@ -401,6 +538,13 @@ mod tests {
         assert_eq!(CREATED.as_str(), "created");
         assert_eq!(STATUS.as_str(), "status");
         assert_eq!(ZONE.as_str(), "zone");
+        // メタデータ列（#1385）の config 文字列も固定。
+        assert_eq!(DATE_TAKEN.as_str(), "date_taken");
+        assert_eq!(DIMENSIONS.as_str(), "dimensions");
+        assert_eq!(TITLE.as_str(), "title");
+        assert_eq!(ARTIST.as_str(), "artist");
+        assert_eq!(ALBUM.as_str(), "album");
+        assert_eq!(PAGES.as_str(), "pages");
         assert_eq!(LOCATION.as_str(), "location");
         // 未知・空・大文字は None。
         assert_eq!(column_by_config_str("bogus"), None);
@@ -411,7 +555,8 @@ mod tests {
     #[test]
     fn column_index_is_unique_and_bounded_by_the_registry() {
         let ids = [
-            NAME, SIZE, TYPE, MODIFIED, CREATED, STATUS, ZONE, TAGS, LOCATION,
+            NAME, SIZE, TYPE, MODIFIED, CREATED, STATUS, ZONE, TAGS, DATE_TAKEN, DIMENSIONS, TITLE,
+            ARTIST, ALBUM, PAGES, LOCATION,
         ];
         let mut seen = Vec::new();
         for id in ids {
@@ -449,12 +594,15 @@ mod tests {
 
     #[test]
     fn toggleable_columns_are_canonical_base_set() {
-        // トグル可能列は Name→Size→Type→Modified→Created→Status→Zone→Tags の正準順、場所列は
-        // 含まない（#836 / #653 / #1317 / #1500 / #1373）。
+        // トグル可能列は Name→Size→Type→Modified→Created→Status→Zone→Tags→メタデータ 6 列の
+        // 正準順、場所列は含まない（#836 / #653 / #1317 / #1500 / #1373 / #1385）。
         let cols: Vec<ColumnId> = toggleable_columns().collect();
         assert_eq!(
             cols,
-            vec![NAME, SIZE, TYPE, MODIFIED, CREATED, STATUS, ZONE, TAGS]
+            vec![
+                NAME, SIZE, TYPE, MODIFIED, CREATED, STATUS, ZONE, TAGS, DATE_TAKEN, DIMENSIONS,
+                TITLE, ARTIST, ALBUM, PAGES
+            ]
         );
         assert!(!cols.contains(&LOCATION));
     }
@@ -468,7 +616,9 @@ mod tests {
         let defaults: Vec<ColumnId> = default_columns().collect();
         assert_eq!(defaults, vec![NAME, SIZE, TYPE, MODIFIED]);
         let toggleable: Vec<ColumnId> = toggleable_columns().collect();
-        for hidden in [CREATED, STATUS, ZONE, TAGS] {
+        for hidden in [
+            CREATED, STATUS, ZONE, TAGS, DATE_TAKEN, DIMENSIONS, TITLE, ARTIST, ALBUM, PAGES,
+        ] {
             assert!(toggleable.contains(&hidden), "{hidden:?}");
             assert!(!defaults.contains(&hidden), "{hidden:?}");
         }
@@ -476,11 +626,15 @@ mod tests {
         assert!(defaults.iter().all(|c| toggleable.contains(c)));
     }
 
-    /// 非同期解決の対象列は「状態」列と「ゾーン」列だけ。他の列は `ItemRoles` から同期で値が引ける。
+    /// 非同期解決の対象列は「状態」「ゾーン」とメタデータ 6 列だけ。他の列は `ItemRoles` から
+    /// 同期で値が引ける。
     #[test]
-    fn only_the_status_and_zone_columns_are_resolved_asynchronously() {
+    fn only_the_status_zone_and_metadata_columns_are_resolved_asynchronously() {
         assert_eq!(resolved_role(STATUS), Some(RoleKind::SyncStatus));
         assert_eq!(resolved_role(ZONE), Some(RoleKind::ZoneId));
+        for (id, _) in METADATA_COLUMNS {
+            assert_eq!(resolved_role(id), Some(RoleKind::Metadata), "{id:?}");
+        }
         // タグ（#1317）は供給元が FS の外だが、値はメモリ上のストアから同期で引ける
         // （`RowDecorator` が `ItemRoles` へ埋める）ので非同期解決の経路は通らない。
         for id in [NAME, SIZE, TYPE, MODIFIED, CREATED, TAGS, LOCATION] {
@@ -506,6 +660,44 @@ mod tests {
         };
         assert_eq!(cell_text(STATUS, &roles), "");
         assert_eq!(cell_text(ZONE, &roles), "");
+        for (id, _) in METADATA_COLUMNS {
+            assert_eq!(cell_text(id, &roles), "", "{id:?}");
+        }
+    }
+
+    /// メタデータ列の表（#1385）: 6 列がそれぞれ別のフィールドに対応し、フィールド全種を覆う。
+    /// ページ数だけが右寄せ。
+    #[test]
+    fn metadata_columns_map_one_to_one_onto_fields() {
+        let mut fields: Vec<MetadataField> = METADATA_COLUMNS.iter().map(|(_, f)| *f).collect();
+        fields.sort_by_key(|f| MetadataField::ALL.iter().position(|a| a == f));
+        assert_eq!(fields, MetadataField::ALL.to_vec());
+        for (id, field) in METADATA_COLUMNS {
+            assert_eq!(metadata_field(id), Some(field));
+            let def = column_def(id).expect("registered");
+            assert_eq!(def.right_aligned, id == PAGES, "{id:?}");
+            assert_eq!(def.sort_role, None, "{id:?}");
+        }
+        assert_eq!(metadata_field(NAME), None);
+        assert_eq!(metadata_field(ZONE), None);
+    }
+
+    /// 6 列のラベルキーが en/ja 双方の ftl に定義されていること（#1385）。ラベルは動的キー解決
+    /// （`tr`）で、テストの i18n ローダーは未初期化＝ID をそのまま返すため、解決結果では欠落を
+    /// 検出できない。ftl 本文を直接見る。
+    #[test]
+    fn metadata_column_labels_exist_in_both_catalogs() {
+        const EN: &str = include_str!("../../../assets/i18n/en/nextfiler.ftl");
+        const JA: &str = include_str!("../../../assets/i18n/ja/nextfiler.ftl");
+        for (id, _) in METADATA_COLUMNS {
+            let key = column_def(id).unwrap().label_key;
+            for (name, catalog) in [("en", EN), ("ja", JA)] {
+                assert!(
+                    catalog.lines().any(|l| l.starts_with(&format!("{key} ="))),
+                    "{name} に {key} が無い"
+                );
+            }
+        }
     }
 
     #[test]
@@ -516,6 +708,9 @@ mod tests {
         assert_eq!(sort_role(STATUS), None);
         assert_eq!(sort_role(ZONE), None);
         assert_eq!(sort_role(TAGS), None);
+        for (id, _) in METADATA_COLUMNS {
+            assert_eq!(sort_role(id), None, "{id:?}");
+        }
         assert_eq!(sort_role(NAME), Some(SortRole::Name));
         assert_eq!(sort_role(SIZE), Some(SortRole::Size));
         assert_eq!(sort_role(TYPE), Some(SortRole::Type));

@@ -243,6 +243,9 @@ pub struct WindowServices {
     /// `Zone.Identifier` のゾーンの解決バックエンド。`RoleKind::ZoneId` の投入時に submitter
     /// （`RolesController::submit_role_jobs`）が kind で選び分ける（#1373）。
     pub zone_id_resolver: Arc<dyn RoleResolver>,
+    /// 項目メタデータ（EXIF・ID3・文書情報, #1385）の解決バックエンド。`RoleKind::Metadata` の
+    /// 投入時に submitter（`RolesController::submit_role_jobs`）が kind で選び分ける。
+    pub metadata_resolver: Arc<dyn RoleResolver>,
     /// アイテム状態オーバーレイの提供元一式（#479）。`OverlayController` がナビゲーション完了
     /// ごとに背景スレッドから `scan` を呼ぶ。登録が空なら走査自体を起こさない。
     pub overlay_providers: Arc<crate::application::overlay_provider::OverlayProviderRegistry>,

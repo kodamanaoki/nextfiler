@@ -165,6 +165,8 @@ impl RoleResolver for ThumbnailResolver {
             RoleKind::SyncStatus => Ok(RoleValue::SyncStatus(None)),
             // Zone.Identifier のゾーン（#1373）は `ZoneIdResolver` の担当。ここへ来たら「状態なし」。
             RoleKind::ZoneId => Ok(RoleValue::ZoneId(None)),
+            // メタデータ（#1385）は `MetadataResolver` の担当。ここへ来たら「値なし」。
+            RoleKind::Metadata => Ok(RoleValue::Metadata(None)),
         }
     }
 }

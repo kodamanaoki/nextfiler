@@ -187,6 +187,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
             sync_status_resolver: Arc::new(crate::infrastructure::sync_status::SyncStatusResolver),
             zone_id_resolver: Arc::new(crate::infrastructure::zone_identifier::ZoneIdResolver),
+            metadata_resolver: Arc::new(crate::infrastructure::item_metadata::MetadataResolver),
             // テストのペインでは状態オーバーレイのプロバイダーを登録しない。登録すると
             // 一覧を組むテストがそのたびに外部プロセスを起こす。
             overlay_providers: Arc::new(
@@ -429,6 +430,7 @@ impl crate::application::roles_updater::RoleResolver for StubRoleResolver {
         Ok(match kind {
             RoleKind::SyncStatus => RoleValue::SyncStatus(None),
             RoleKind::ZoneId => RoleValue::ZoneId(None),
+            RoleKind::Metadata => RoleValue::Metadata(None),
             _ => RoleValue::Icon(crate::application::item_model::IconRef::plain(0)),
         })
     }
@@ -448,6 +450,7 @@ pub(crate) fn enable_role_resolve_jobs(state: &mut WindowState) {
     state.services.role_resolver = Arc::new(StubRoleResolver);
     state.services.sync_status_resolver = Arc::new(StubRoleResolver);
     state.services.zone_id_resolver = Arc::new(StubRoleResolver);
+    state.services.metadata_resolver = Arc::new(StubRoleResolver);
 }
 
 /// 先頭 `rows` 行だけが見える一覧へ `items` を載せ、ロール解決を「その時点の可視範囲で

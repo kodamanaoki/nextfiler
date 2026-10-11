@@ -47,6 +47,7 @@ pub mod http_client;
 pub mod i18n;
 pub mod internet_shortcut;
 pub mod iso_provider;
+pub mod item_metadata;
 pub mod jump_list;
 pub mod keyboard_layout;
 pub mod known_folder_names;
