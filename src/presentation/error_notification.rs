@@ -421,6 +421,9 @@ mod tests {
             _fs: std::sync::Arc<dyn crate::domain::FileSystem>,
             _presets: Vec<crate::domain::config::BatchRenamePresetConfig>,
             _h_font: windows::Win32::Graphics::Gdi::HFONT,
+            _metadata_resolver: Option<
+                std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
+            >,
         ) -> crate::presentation::dialogs::batch_rename_dialog::BatchRenameDialogOutcome {
             Default::default()
         }

@@ -985,6 +985,9 @@ impl DialogService for MockDialogService {
         _fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         presets: Vec<crate::domain::config::BatchRenamePresetConfig>,
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        _metadata_resolver: Option<
+            std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
+        >,
     ) -> crate::presentation::dialogs::batch_rename_dialog::BatchRenameDialogOutcome {
         *self.batch_rename_items.lock().unwrap() = items;
         *self.batch_rename_presets_in.lock().unwrap() = presets;
