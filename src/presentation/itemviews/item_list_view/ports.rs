@@ -138,6 +138,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn selection_summary(&self) -> crate::presentation::utils::SelectionSummary {
         self.selection_summary()
     }
+    fn mark_epoch(&self) -> u64 {
+        unsafe { state_mut(self.handle) }.map_or(0, |state| state.selection.check_epoch())
+    }
     fn file_type_summaries(
         &self,
     ) -> (

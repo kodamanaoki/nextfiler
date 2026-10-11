@@ -128,6 +128,7 @@ impl WindowState {
             folder_size: folder_size_notifier,
             // 互換コンストラクタはテスト専用で、完了通知を窓へ運ぶ必要が無い。
             metadata_scan: Arc::new(crate::application::job_manager::NoopMetadataScanNotifier),
+            info_metadata: Arc::new(crate::application::job_manager::NoopInfoMetadataNotifier),
         };
         Self::with_shared(config, shared, notifiers, WindowOpen::Startup)
     }
@@ -292,6 +293,7 @@ impl WindowState {
                 .window
                 .preview_width
                 .unwrap_or(layout_defaults.preview_width_px),
+            side_pane_tab: config.window.side_pane_tab,
             // 自動読み込みの除外（#1471）。設定変更時は `PreviewController::apply_config` が組み直す。
             preview_exclusion: crate::application::preview_exclusion::PreviewExclusion::from_config(
                 config,
@@ -441,6 +443,7 @@ impl WindowState {
             duplicate_name_resolved_notifier: notifiers.duplicate_name_resolved,
             folder_size_notifier: notifiers.folder_size,
             metadata_scan_notifier: notifiers.metadata_scan,
+            info_metadata_notifier: notifiers.info_metadata,
             role_resolver: Arc::new(
                 crate::infrastructure::system_icon::DefaultRoleResolver::new(icon_tuning.clone()),
             ),

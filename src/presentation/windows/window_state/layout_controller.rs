@@ -126,6 +126,10 @@ impl LayoutController {
         super::TreeController::refresh_tag_section(state);
         Self::refresh_section_listing_icons(state);
 
+        // 詳細タブ（#1507）のタグのチップは色を焼き込んで渡している（`build_info_tags`）ので、
+        // 色表を組み直したあとで組み直さないと古い色のまま残る。
+        super::PreviewController::refresh_info(state);
+
         // アプリ内アニメーションの手動設定（#1421）を `motion` の写しへ流し込む。ここへ相乗り
         // するのは、起動時・設定 OK・システム設定変更・DPI 変更がすべてこの関数を通るため
         // （フェードの購読者は値を直接見るので配線は要らない）。**変わったときだけ**タイマーの
@@ -595,6 +599,7 @@ impl LayoutController {
             // プレビューペイン（#796）の表示状態/幅（論理px）を永続化する。
             config.window.preview_visible = state.ui.layout_state.preview_visible;
             config.window.preview_width = Some(state.ui.layout_state.preview_width_px);
+            config.window.side_pane_tab = state.ui.layout_state.side_pane_tab;
             // 折りたたみ中のセクションだけを保存し、一覧に無いセクションは次回起動で既定＝展開に
             // なる（全展開なら `Some([])`）。展開中ノードは逆に「展開側」を持つ（#1456）。
             // ツリーのセクション見出しの折りたたみ状態（#659）と、展開中のフォルダーノード
@@ -1184,6 +1189,7 @@ mod tests {
         state.ui.layout_state.tree_splitter_pos = 0.42;
         state.ui.layout_state.pane_splitter_pos = 0.37;
         state.ui.layout_state.preview_width_px = 456;
+        state.ui.layout_state.side_pane_tab = crate::domain::config::SidePaneTab::Details;
 
         LayoutController::save_config(&state, None);
 
@@ -1195,6 +1201,11 @@ mod tests {
         );
         assert_eq!(saved.window.splitter_pos, Some(0.37));
         assert_eq!(saved.window.preview_width, Some(456));
+        assert_eq!(
+            saved.window.side_pane_tab,
+            crate::domain::config::SidePaneTab::Details,
+            "サイドペインのタブが保存されていない"
+        );
     }
 
     /// 展開中のフォルダーノードが `save_config` で config へ載る（#1456）。

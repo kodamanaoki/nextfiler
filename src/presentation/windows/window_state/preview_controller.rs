@@ -23,15 +23,19 @@ use crate::application::preview::{
     TEXT_PREVIEW_FULL_LIMIT_BYTES, TEXT_PREVIEW_LIMIT_BYTES, TextEncoding,
 };
 use crate::domain::FileType;
+use crate::domain::config::SidePaneTab;
 use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::components::preview_host::{
-    ImageOp, PreviewColors, PreviewContent, PreviewDetails, PreviewHost,
+    ImageOp, InfoTag, InfoTagSection, InfoView, PreviewColors, PreviewContent, PreviewDetails,
+    PreviewHost,
 };
 use crate::presentation::utils::{SelectionSummary, format_size};
 use crate::presentation::windows::window_state::WindowState;
-use crate::presentation::windows::window_state::layout_state::{PreviewShown, PreviewTextSource};
+use crate::presentation::windows::window_state::layout_state::{
+    InfoKey, InfoShape, InfoShown, PreviewShown, PreviewTextSource,
+};
 use crate::presentation::windows::window_state::popup_host::{self, PopupRequest};
 use windows::Win32::Foundation::HWND;
 
@@ -76,30 +80,88 @@ impl Drop for WaitCursor {
     }
 }
 
+/// サイドペインを開閉するコマンド（#1507）。`F3` は [`Preview`](Self::Preview)、
+/// 詳細ペインのコマンドは [`Details`](Self::Details)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidePaneCmd {
+    Preview,
+    Details,
+}
+
+/// サイドペインの開閉を決める純関数（#1507）。`(開いているか, 映すタブ)` から次の
+/// `(開いているか, 映すタブ)` を返す。
+///
+/// 規則は 1 本：**コマンドのタブをいま映して開いているなら閉じる**（タブは保つ——開き直したとき
+/// 同じタブで出る）。それ以外（閉じている・別のタブを映している）はコマンドのタブで開く。
+pub fn side_pane_command(visible: bool, tab: SidePaneTab, cmd: SidePaneCmd) -> (bool, SidePaneTab) {
+    let cmd_tab = match cmd {
+        SidePaneCmd::Preview => SidePaneTab::Preview,
+        SidePaneCmd::Details => SidePaneTab::Details,
+    };
+    if visible && tab == cmd_tab {
+        (false, tab)
+    } else {
+        (true, cmd_tab)
+    }
+}
+
+/// 詳細タブの対象（[`PreviewController::build_info`] の入力）。
+enum InfoTarget<'a> {
+    /// カーソル行の 1 件。`location` は所在の表示文字列。
+    Item {
+        item: &'a FileItem,
+        location: String,
+    },
+    /// マーク 2 件以上（ステータスバーと同じ要約）。
+    Multi(SelectionSummary),
+    /// 何も選んでいない／`..`。現在のフォルダー。
+    Folder { name: String, location: String },
+}
+
 pub struct PreviewController;
 
 impl PreviewController {
     /// プレビューペインの表示/非表示をトグルする（`IDM_VIEW_PREVIEW`）。
     ///
     /// ON にすると（未生成なら）ホストを生成し、レイアウトし直して現在の選択で初回生成を投入する。
-    /// OFF にすると in-flight ジョブをキャンセルし、レイアウトでホストを隠す。
+    /// OFF にすると in-flight ジョブをキャンセルし、レイアウトでホストを隠す。詳細タブを映して
+    /// いるときは閉じずにプレビュータブへ切り替える（[`side_pane_command`]）。
     pub fn toggle(state: &mut WindowState, window: HWND) {
-        let now_on = !state.ui.layout_state.preview_visible;
+        Self::apply_side_pane_cmd(state, window, SidePaneCmd::Preview);
+    }
+
+    /// 詳細ペインの表示/非表示をトグルする（`IDM_VIEW_INFO_PANE`, #1507）。
+    pub fn toggle_info_pane(state: &mut WindowState, window: HWND) {
+        Self::apply_side_pane_cmd(state, window, SidePaneCmd::Details);
+    }
+
+    /// `F3` と詳細ペインのコマンドの共通の本体。開閉と映すタブは [`side_pane_command`] が決める。
+    fn apply_side_pane_cmd(state: &mut WindowState, window: HWND, cmd: SidePaneCmd) {
+        let (now_on, tab) = side_pane_command(
+            state.ui.layout_state.preview_visible,
+            state.ui.layout_state.side_pane_tab,
+            cmd,
+        );
         state.ui.layout_state.preview_visible = now_on;
 
         if now_on {
             Self::ensure_host(state, window);
+            Self::apply_tab(state, tab);
         } else {
             // スライドショー（#2015）は**閉じたその場で**止める。次の tick に任せると、間隔が
             // 長いときに閉じて開き直しただけで元のタイマーが生きたまま勝手に再開する（右クリックの
             // チェックも走行中のまま）。閉じたのは利用者自身なので無言。
             super::SlideshowController::stop(state, super::StopReason::Silent);
             Self::cancel_in_flight(state);
+            // 詳細タブのメタデータ読み取りも同様（#1507）。
+            Self::cancel_info(state);
             // 生成中に閉じるとジョブは捨てられ、ホストには「読み込み中」が残ったままになる。
             // 閉じているあいだ「何を出しているか」は主張できないので同一性も落とす（#1569）。
             // 残すと、開き直したときに同じ対象として弾かれて投入し直されず、選択が動くまで
             // 「読み込み中」のまま固まる。
             state.ui.layout_state.preview_shown = None;
+            // 詳細タブの同一性も落とす（開き直したとき、同じ対象として弾かれないように）。
+            state.ui.layout_state.info_shown = None;
             // 派生キャッシュを手放す（検索の照合表 #2002 と、回転した画像の DIB #1488）。
             // **閉じるのは `set_content` を通らない**ので、ここで落とさないと `Esc` を押さずに
             // `F3` で閉じた場合に残り続ける（8MiB の本文なら表が 64MB、回転した画像は元画像と
@@ -112,6 +174,68 @@ impl PreviewController {
         if now_on {
             Self::update_for_selection(state, state.ui.pane_manager.active_pane_index());
         }
+    }
+
+    /// タブ帯のクリック（`AppMessage::InfoPaneAction`, #1507）。開いているときだけ、違うタブへ
+    /// 切り替えて現在の選択で出し直す。
+    pub fn select_tab(state: &mut WindowState, window: HWND, tab: SidePaneTab) {
+        if !Self::is_active(state) || state.ui.layout_state.side_pane_tab == tab {
+            return;
+        }
+        Self::ensure_host(state, window);
+        Self::apply_tab(state, tab);
+        Self::update_for_selection(state, state.ui.pane_manager.active_pane_index());
+    }
+
+    /// 映すタブを切り替える（状態とホストの両方）。出し直し（`update_for_selection`）は呼び出し側。
+    ///
+    /// - **詳細へ**: プレビューのジョブを取り消し（世代も進めて遅延結果を捨てる）、スライドショーを
+    ///   止め、ホストが抱えていた内容（IPreviewHandler の holder・本文の EDIT・検索バー・画像）を
+    ///   手放す——詳細に重ねて残らないように。`set_content` が旧ハンドラーを `Unload` し、検索を
+    ///   閉じ、EDIT を隠す。
+    /// - **プレビューへ**: 同一性を落として、同じファイルでも出し直させる（詳細の間はジョブを
+    ///   投入していないので、残していると「同じ対象」として弾かれて空のまま固まる）。
+    pub(crate) fn apply_tab(state: &mut WindowState, tab: SidePaneTab) {
+        state.ui.layout_state.side_pane_tab = tab;
+        state.ui.layout_state.preview_shown = None;
+        // 詳細の組み直しを強制する（開き直し・タブの切替でホストの中身が消えているため）。
+        state.ui.layout_state.info_shown = None;
+        match tab {
+            SidePaneTab::Details => {
+                super::SlideshowController::stop(state, super::StopReason::Silent);
+                Self::invalidate(state);
+                // 除外で預けた要求は、詳細の間に読み込ませない。
+                state.ui.layout_state.preview_deferred = None;
+                if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
+                    host.set_details(None);
+                    host.set_content(PreviewContent::Message(String::new()));
+                    host.release_derived_caches();
+                    host.set_tab(SidePaneTab::Details);
+                }
+            }
+            SidePaneTab::Preview => {
+                // 詳細を離れるので、メタデータの読み取りを取り消し、世代を進めて遅延結果を捨てる（#1507）。
+                Self::cancel_info(state);
+                state.ui.layout_state.info_metadata = None;
+                if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
+                    host.set_info(None);
+                    host.set_tab(SidePaneTab::Preview);
+                }
+                state.ui.layout_state.info_view = None;
+            }
+        }
+    }
+
+    /// ロケール切替（#1667）で、タブ見出しと詳細の行を載せ直す。どちらも文字列を**置いてくる**
+    /// 方式なので、放っておくと旧言語が残る。
+    pub fn reapply_locale(state: &mut WindowState) {
+        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
+            host.set_tab_labels(
+                crate::fl!("info-tab-details"),
+                crate::fl!("info-tab-preview"),
+            );
+        }
+        Self::refresh_info(state);
     }
 
     /// プレビュー送り（#1408）・スライドショー（#2015）の着地点で呼ぶ。カーソル行を出し、
@@ -185,40 +309,17 @@ impl PreviewController {
         if pane_index >= state.ui.pane_manager.panes.len() {
             return;
         }
+        // 詳細タブ（#1507）ではプレビューを作らない。**ジョブを投入する経路はこの先にしか無い**
+        // ので、ここ 1 か所で分岐すれば全ての呼び出し元（選択移動・フォルダー移動・再列挙・
+        // パスワード入力後）が詳細へ流れる。詳細は一覧が持つ値だけで組む（I/O 無し）。同じものを
+        // 出しているなら `show_info` が（`InfoShown` の比較で）何もしない。
+        if state.ui.layout_state.side_pane_tab == SidePaneTab::Details {
+            Self::show_info(state, pane_index);
+            return;
+        }
 
-        // 操作対象の要約とフォーカスのスナップショットを収集する。借用はこのブロックで閉じ、
-        // 以後の分岐が state を可変借用できるようにする。ParentDir（`..`）は常に除外する。
-        let mut summary = SelectionSummary::default();
-        let mut focused: Option<FileItem> = None;
-        {
-            let tab = state.ui.pane_manager.panes[pane_index].active_tab();
-            if let Some(lv) = tab.list_view.as_ref() {
-                // ステータスバーと同じ要約（マーク、無ければカーソル行。#2430）。
-                summary = lv.selection_summary();
-                focused = lv
-                    .get_focused_item_index()
-                    .and_then(|index| lv.item_at(index as usize))
-                    .filter(|it| it.file_type != FileType::ParentDir);
-            }
-        }
-        // 送りの着地行にカーソルが居るあいだは、マークが残っていてもダイジェストにしない
-        // （[`follow_cursor`](Self::follow_cursor)）。カーソルが離れたら印を落とす。
-        // 印はウィンドウ共通なので、送り元のビューも照合する。パスだけだと、同じフォルダーを
-        // 開いた逆ペイン・別タブへフォーカスを移したとき、送っていない側でダイジェストが消える。
-        let view_id = state.ui.pane_manager.panes[pane_index].active_tab().view_id;
-        let on_advanced_row = state
-            .ui
-            .layout_state
-            .preview_advanced_to
-            .as_ref()
-            .is_some_and(|(advanced_view, path)| {
-                *advanced_view == view_id && focused.as_ref().is_some_and(|it| &it.path == path)
-            });
-        if on_advanced_row {
-            summary = SelectionSummary::default();
-        } else {
-            state.ui.layout_state.preview_advanced_to = None;
-        }
+        // 操作対象の要約とフォーカスを確定する（詳細タブと共通。送りの着地行の扱いもここ）。
+        let (summary, focused) = Self::selection_target(state, pane_index);
 
         // いま出すべきものを 1 値に確定し、直前に出したものと同じなら何もしない（#1569）。
         let shown = Self::desired_content(state, pane_index, summary, focused.as_ref());
@@ -627,6 +728,424 @@ impl PreviewController {
             title: safe_title(item.name.clone()),
             rows,
         }
+    }
+
+    /// 操作対象の要約とカーソル行（`..` 除く）。プレビューと詳細タブが**同じ判定**で対象を決める
+    /// ための共用口（#1507）。
+    ///
+    /// 送りの着地行（`preview_advanced_to`, #2430）にカーソルが居るあいだは、マークが 2 件以上
+    /// 残っていても要約を空にして、カーソル行を出させる。カーソルが離れたら印を落とす。
+    /// 印はウィンドウ共通なので、送り元のビューも照合する。パスだけだと、同じフォルダーを開いた
+    /// 逆ペイン・別タブへフォーカスを移したとき、送っていない側でダイジェストが消える。
+    fn selection_target(
+        state: &mut WindowState,
+        pane_index: usize,
+    ) -> (SelectionSummary, Option<FileItem>) {
+        let tab = state.ui.pane_manager.panes[pane_index].active_tab();
+        let view_id = tab.view_id;
+        let mut summary = SelectionSummary::default();
+        let mut focused: Option<FileItem> = None;
+        if let Some(lv) = tab.list_view.as_ref() {
+            // ステータスバーと同じ要約（マーク、無ければカーソル行。#2430）。
+            summary = lv.selection_summary();
+            focused = lv
+                .get_focused_item_index()
+                .and_then(|index| lv.item_at(index as usize))
+                .filter(|it| it.file_type != FileType::ParentDir);
+        }
+        let on_advanced_row = Self::is_advanced_row(state, view_id, focused.as_ref());
+        if on_advanced_row {
+            summary = SelectionSummary::default();
+        } else {
+            state.ui.layout_state.preview_advanced_to = None;
+        }
+        (summary, focused)
+    }
+
+    /// カーソル行が送りの着地行（`preview_advanced_to`, #2430）か。`view_id` は見ているビュー。
+    fn is_advanced_row(
+        state: &WindowState,
+        view_id: crate::application::roles_updater::ViewId,
+        focused: Option<&FileItem>,
+    ) -> bool {
+        state
+            .ui
+            .layout_state
+            .preview_advanced_to
+            .as_ref()
+            .is_some_and(|(advanced_view, path)| {
+                *advanced_view == view_id && focused.is_some_and(|it| &it.path == path)
+            })
+    }
+
+    /// ペインのカーソルが送りの着地行に居るか（読むだけ。印は落とさない）。このあいだ詳細タブは
+    /// マークが 2 件以上あっても着地行を出すので、タグの対象（`TagController::details_targets`）も
+    /// これで揃える（PR#2610 レビュー P2）。
+    pub(crate) fn on_advanced_row(state: &WindowState, pane_index: usize) -> bool {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return false;
+        };
+        let tab = pane.active_tab();
+        let focused = tab.list_view.as_ref().and_then(|lv| {
+            lv.get_focused_item_index()
+                .and_then(|index| lv.item_at(index as usize))
+        });
+        Self::is_advanced_row(state, tab.view_id, focused.as_ref())
+    }
+
+    /// 詳細タブを組み直させる（#1507）。同一性を落としてから出し直す。タグの付け外し・テーマ・
+    /// ロケール・メタデータの到着のように、**選択が同じでも内容が変わる**経路の共用口。
+    /// 詳細タブを映していなければ何もしない（同一性だけは落とす）。
+    pub fn refresh_info(state: &mut WindowState) {
+        state.ui.layout_state.info_shown = None;
+        if Self::is_active(state) && state.ui.layout_state.side_pane_tab == SidePaneTab::Details {
+            Self::show_info(state, state.ui.pane_manager.active_pane_index());
+        }
+    }
+
+    /// 詳細タブの「場所」の基点。検索結果（`search://`）は検索の起点、それ以外は現在のパス。
+    fn location_base(current: &VirtualPath) -> &VirtualPath {
+        match current {
+            VirtualPath::Search { base, .. } => base,
+            other => other,
+        }
+    }
+
+    /// 検索結果・再帰列挙の項目の「場所」: 基点の表示に、列挙側が決めた相対ディレクトリをつなぐ。
+    /// 区切りは基点が URL 形（`://` を含む）なら `/`、それ以外は `\`。末尾に区切りがあれば重ねない。
+    ///
+    /// 絶対所在（`root` を持つ。タグ横断ビューなど起点を持たない一覧, #1772）は、それ自体が場所の
+    /// 全体なので基点とはつながない。
+    fn joined_location(
+        base_text: &str,
+        relative_dir: Option<&crate::domain::file_system::RelativeLocation>,
+    ) -> String {
+        match relative_dir {
+            None => base_text.to_string(),
+            Some(r) if r.root().is_some() => r.display().to_string(),
+            Some(r) => Self::join_location_text(base_text, r.display()),
+        }
+    }
+
+    /// [`joined_location`](Self::joined_location) の文字列結合の部分（純粋）。
+    fn join_location_text(base_text: &str, relative: &str) -> String {
+        if relative.is_empty() {
+            return base_text.to_string();
+        }
+        let sep = if base_text.contains("://") { '/' } else { '\\' };
+        if base_text.ends_with(['/', '\\']) {
+            format!("{base_text}{relative}")
+        } else {
+            format!("{base_text}{sep}{relative}")
+        }
+    }
+
+    /// 詳細タブ（#1507）の内容を組んでホストへ渡す。一覧が持つ値だけを使い、I/O はしない
+    /// （`Path::exists()` 等は NAS で数十秒止まる）。
+    pub(super) fn show_info(state: &mut WindowState, pane_index: usize) {
+        // 出すものの同一性が前回と同じなら何もしない。比較キーは行を走査せずに作る（マークは世代で
+        // 見る）ので、2 件以上マーク中にカーソルを動かしても全マーク行の走査とタグ照合は走らない。
+        let (summary, focused) = Self::selection_target(state, pane_index);
+        let pane = &state.ui.pane_manager.panes[pane_index];
+        let mark_epoch = pane
+            .active_tab()
+            .list_view
+            .as_ref()
+            .map_or(0, |lv| lv.mark_epoch());
+        let shape = if summary.count >= 2 {
+            InfoShape::Multi { mark_epoch }
+        } else if let Some(item) = focused.as_ref() {
+            InfoShape::Item {
+                path: item.path.clone(),
+                size: item.size,
+                modified: item.last_modified,
+                attributes: item.attributes,
+                created: item.created,
+                mark_epoch,
+            }
+        } else {
+            InfoShape::Folder
+        };
+        let shown = InfoShown {
+            pane: pane_index,
+            view_id: pane.active_tab().view_id,
+            folder_url: pane.get_current_path().to_canonical_url(),
+            shape,
+        };
+        if state.ui.layout_state.info_shown.as_ref() == Some(&shown) {
+            return;
+        }
+
+        // メタデータを読む対象（カーソル行 1 件のローカル実ファイルだけ）。
+        let info_target = if summary.count >= 2 {
+            None
+        } else {
+            focused
+                .as_ref()
+                .and_then(|item| Self::info_metadata_target(pane, item))
+        };
+        Self::sync_info_metadata(state, info_target);
+
+        let pane = &state.ui.pane_manager.panes[pane_index];
+        let metadata = state.ui.layout_state.info_metadata.as_ref().map(|(_, m)| m);
+        // 検索結果（`search://…`）は URL でなく起点の表示を基点にする。
+        let base = Self::location_base(pane.get_current_path());
+        let base_text = Self::current_location_text(base);
+        let mut view = if summary.count >= 2 {
+            Self::build_info(InfoTarget::Multi(summary), None)
+        } else if let Some(item) = focused.as_ref() {
+            // 所在は列挙側が決めた相対ディレクトリ（検索結果・再帰列挙）を基点につなぐ。無ければ基点。
+            // `item.path.parent()` は使わない——GD/Box のフラット ID ではパスが場所を表さない。
+            let location = Self::joined_location(&base_text, item.relative_dir.as_ref());
+            Self::build_info(InfoTarget::Item { item, location }, metadata)
+        } else {
+            let name = base
+                .file_name()
+                .unwrap_or_else(|| base.to_string_lossy().to_string());
+            Self::build_info(
+                InfoTarget::Folder {
+                    name,
+                    location: base_text,
+                },
+                None,
+            )
+        };
+        view.tags = Self::build_info_tags(state, pane_index);
+        state.ui.layout_state.info_view = Some(view.clone());
+        state.ui.layout_state.info_shown = Some(shown);
+        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
+            host.set_info(Some(view));
+        }
+    }
+
+    /// 詳細タブのタグのセクション（#1507）。対象は [`TagController::details_targets`]（詳細が出している
+    /// 対象と同じ）で、空（タグ機能が使えない・フォルダー表示）ならセクションごと出さない。
+    fn build_info_tags(state: &WindowState, pane_index: usize) -> Option<InfoTagSection> {
+        use super::TagController;
+        let targets = TagController::details_targets(state, pane_index);
+        if targets.is_empty() {
+            return None;
+        }
+        let tags = TagController::details_tags(state, &targets)
+            .into_iter()
+            .map(|(tag, removable)| InfoTag {
+                id: tag.id.as_str().to_string(),
+                name: crate::domain::suspicious_name::display_safe(&tag.name).into_owned(),
+                color: state.ui.tags.color_for(tag.color),
+                removable,
+            })
+            .collect();
+        Some(InfoTagSection {
+            heading: crate::fl!("info-row-tags"),
+            none_label: crate::fl!("info-tags-none"),
+            add_label: crate::fl!("info-tag-add"),
+            tags,
+        })
+    }
+
+    /// 詳細タブがメタデータを読む対象か。実ファイルだけで、ディレクトリ・仮想パス（クラウド・
+    /// アーカイブ等）は対象外——列の解決（`MetadataResolver`）が除外するものと揃える。
+    /// 同一性の鍵（[`InfoKey`]）と、ジョブへ渡す `RoleItem` を返す。
+    fn info_metadata_target(
+        pane: &crate::presentation::components::pane::Pane,
+        item: &FileItem,
+    ) -> Option<(InfoKey, crate::application::roles_updater::RoleItem)> {
+        if item.file_type.is_dir() {
+            return None;
+        }
+        let current = pane.get_current_path();
+        let role = super::roles_controller::build_role_item(0, item, current, 0)?;
+        if role.is_virtual {
+            return None;
+        }
+        let key = InfoKey {
+            folder_url: current.to_canonical_url(),
+            path: item.path.clone(),
+            size: item.size,
+            modified: item.last_modified,
+        };
+        Some((key, role))
+    }
+
+    /// 詳細タブのメタデータの状態を対象に合わせる。**投入はここだけ**（`show_info` から来る）。
+    ///
+    /// 読み終えた対象・結果待ちの対象と同じなら何もしない（再描画のたびに投入し直さない）。
+    /// 違う対象なら旧ジョブを取り消して世代を進め、新しく投入する。対象外なら読んだ値も捨てる。
+    fn sync_info_metadata(
+        state: &mut WindowState,
+        target: Option<(InfoKey, crate::application::roles_updater::RoleItem)>,
+    ) {
+        let Some((key, role)) = target else {
+            Self::cancel_info(state);
+            state.ui.layout_state.info_metadata = None;
+            return;
+        };
+        let layout = &state.ui.layout_state;
+        let loaded = layout
+            .info_metadata
+            .as_ref()
+            .is_some_and(|(k, _)| *k == key);
+        if loaded || layout.info_pending.as_ref() == Some(&key) {
+            return;
+        }
+        Self::cancel_info(state);
+        let layout = &mut state.ui.layout_state;
+        layout.info_metadata = None;
+        layout.info_generation.0 = layout.info_generation.0.wrapping_add(1);
+        layout.info_pending = Some(key);
+        let generation = layout.info_generation;
+        if let Some(jm) = state.services.job_manager.as_ref() {
+            let job_id = jm.request_info_metadata(
+                generation,
+                role,
+                state.services.metadata_resolver.clone(),
+                state.services.info_metadata_notifier.clone(),
+            );
+            state.ui.layout_state.info_in_flight = Some(job_id);
+        }
+    }
+
+    /// 詳細タブのメタデータ読み取りを取り消す。ジョブを止め、世代を進めて遅延結果を捨てる。
+    /// 何も投入していなければ何もしない。
+    fn cancel_info(state: &mut WindowState) {
+        let layout = &mut state.ui.layout_state;
+        let in_flight = layout.info_in_flight.take();
+        if in_flight.is_none() && layout.info_pending.is_none() {
+            return;
+        }
+        layout.info_pending = None;
+        layout.info_generation.0 = layout.info_generation.0.wrapping_add(1);
+        if let Some(old) = in_flight
+            && let Some(jm) = state.services.job_manager.as_ref()
+        {
+            jm.request_cancel(old);
+        }
+    }
+
+    /// `AppMessage::InfoMetadataReady` 受信（#1507）。世代が一致する結果だけ採用し、詳細タブを
+    /// 映していれば描き直す。描き直し（`show_info`）は鍵が一致するので再投入しない。
+    pub fn handle_info_metadata_ready(
+        state: &mut WindowState,
+        payload: crate::application::job_manager::InfoMetadataPayload,
+    ) {
+        if payload.target != state.ui.layout_state.info_generation {
+            return;
+        }
+        let layout = &mut state.ui.layout_state;
+        if layout.info_in_flight == Some(payload.job_id) {
+            layout.info_in_flight = None;
+        }
+        let Some(key) = layout.info_pending.take() else {
+            return;
+        };
+        // 値が無かった（`None`）場合も「読み終えた」として空の値を持つ。持たないと描き直しのたびに
+        // 鍵が不一致になり、再投入が続く。
+        layout.info_metadata = Some((key, payload.metadata.unwrap_or_default()));
+        Self::refresh_info(state);
+    }
+
+    /// 現在のフォルダーの表示用の場所。アドレスバーと同じ組み立て（#2415）だが、Shell の表示名
+    /// 問い合わせ（I/O）は渡さない。
+    fn current_location_text(current: &VirtualPath) -> String {
+        crate::presentation::breadcrumb::address_bar_view(
+            current,
+            None,
+            |_| None,
+            crate::infrastructure::known_folder_names::localized_name,
+        )
+        .text
+    }
+
+    /// 詳細タブの見出しと行を i18n 済みで組み立てる（純粋。I/O 無し）。
+    fn build_info(
+        target: InfoTarget,
+        metadata: Option<&crate::domain::item_metadata::ItemMetadata>,
+    ) -> InfoView {
+        match target {
+            InfoTarget::Item { item, location } => {
+                let mut rows = vec![
+                    (crate::fl!("preview-details-type"), Self::type_text(item)),
+                    (
+                        crate::fl!("info-row-location"),
+                        crate::domain::suspicious_name::display_safe(&location).into_owned(),
+                    ),
+                ];
+                // フォルダーはサイズを持たない（一覧の `size` は 0）ので省く。
+                if !item.file_type.is_dir() {
+                    rows.push((crate::fl!("preview-details-size"), format_size(item.size)));
+                }
+                // 作成日時を持たない FS／項目は行ごと省く（「不明」を並べない）。
+                if let Some(created) = item.created {
+                    let dt: chrono::DateTime<chrono::Local> = created.into();
+                    rows.push((
+                        crate::fl!("info-row-created"),
+                        dt.format("%Y/%m/%d %H:%M").to_string(),
+                    ));
+                }
+                rows.push((
+                    crate::fl!("preview-details-modified"),
+                    Self::modified_text(item),
+                ));
+                rows.push((
+                    crate::fl!("preview-details-attributes"),
+                    Self::attributes_text(item.attributes),
+                ));
+                if let Some(metadata) = metadata {
+                    rows.extend(Self::metadata_rows(metadata));
+                }
+                InfoView {
+                    title: safe_title(item.name.clone()),
+                    rows,
+                    tags: None,
+                }
+            }
+            InfoTarget::Multi(summary) => InfoView {
+                title: crate::fl!("info-title-multi", count = summary.count.to_string()),
+                rows: vec![
+                    (crate::fl!("info-row-count"), summary.count.to_string()),
+                    (crate::fl!("info-row-total-size"), format_size(summary.size)),
+                ],
+                tags: None,
+            },
+            InfoTarget::Folder { name, location } => InfoView {
+                title: safe_title(name),
+                rows: vec![(
+                    crate::fl!("info-row-location"),
+                    crate::domain::suspicious_name::display_safe(&location).into_owned(),
+                )],
+                tags: None,
+            },
+        }
+    }
+
+    /// メタデータの行（撮影日時・画像サイズ・タイトル等）。**値のあるフィールドだけ**を行にする
+    /// （値の有無はフィールド単位。項目単位で判定すると値の無い行が並ぶ, #1385）。書式は列表示と
+    /// 同じ `metadata_cell_text`、ラベルも列見出しと同じ。
+    fn metadata_rows(
+        metadata: &crate::domain::item_metadata::ItemMetadata,
+    ) -> Vec<(String, String)> {
+        use crate::domain::item_metadata::{MetadataField, MetadataSortValues};
+        let values = MetadataSortValues::from(std::sync::Arc::new(metadata.clone()));
+        MetadataField::ALL
+            .into_iter()
+            .filter(|field| values.has(*field))
+            .map(|field| {
+                let label_key = match field {
+                    MetadataField::DateTaken => "label-col-date-taken",
+                    MetadataField::Dimensions => "label-col-dimensions",
+                    MetadataField::Title => "label-col-title",
+                    MetadataField::Artist => "label-col-artist",
+                    MetadataField::Album => "label-col-album",
+                    MetadataField::PageCount => "label-col-pages",
+                };
+                let text = super::roles_controller::metadata_cell_text(field, Some(metadata));
+                (
+                    crate::infrastructure::i18n::tr(label_key),
+                    // タイトル等はファイル内の文字列で、制御文字・双方向制御を含みうる。
+                    crate::domain::suspicious_name::display_safe(&text).into_owned(),
+                )
+            })
+            .collect()
     }
 
     /// 種類ラベル（`file_item_roles` と同じ規則）。ディレクトリ/拡張子あり/拡張子なしを出し分ける。
@@ -1412,7 +1931,13 @@ impl PreviewController {
                 state.ui.theme_state.theme.colors(),
                 state.ui.theme_state.theme.is_dark(),
             );
-            if let Ok(host) = PreviewHost::create(window, colors) {
+            if let Ok(mut host) = PreviewHost::create(window, colors) {
+                // 見出しの文言と映すタブ（起動時の復元で詳細タブが保存されていた場合を含む）。
+                host.set_tab_labels(
+                    crate::fl!("info-tab-details"),
+                    crate::fl!("info-tab-preview"),
+                );
+                host.set_tab(state.ui.layout_state.side_pane_tab);
                 state.ui.ui_components.preview_host = Some(host);
             }
         }
@@ -2892,6 +3417,783 @@ mod tests {
             shown(&state),
             &first,
             "移動先のフォルダー情報へ変わること（現在パスが対象の同一性に入っている）"
+        );
+    }
+
+    // ─── 詳細タブ（#1507）────────────────────────────────────────────────
+
+    /// 開閉とタブの全遷移（2 状態 × 2 タブ × 2 コマンド）。規則は「コマンドのタブを映して開いて
+    /// いるなら閉じる（タブは保つ）、それ以外はコマンドのタブで開く」の 1 本。
+    #[test]
+    fn side_pane_command_table() {
+        use SidePaneCmd::{Details as CmdD, Preview as CmdP};
+        use SidePaneTab::{Details as D, Preview as P};
+        let table = [
+            // (開いている, タブ, コマンド) -> (開く, タブ)
+            ((false, P, CmdP), (true, P)),
+            ((false, P, CmdD), (true, D)),
+            ((false, D, CmdP), (true, P)),
+            ((false, D, CmdD), (true, D)),
+            ((true, P, CmdP), (false, P)),
+            ((true, P, CmdD), (true, D)),
+            ((true, D, CmdP), (true, P)),
+            ((true, D, CmdD), (false, D)),
+        ];
+        for ((visible, tab, cmd), expected) in table {
+            assert_eq!(
+                side_pane_command(visible, tab, cmd),
+                expected,
+                "visible={visible} tab={tab:?} cmd={cmd:?}"
+            );
+        }
+    }
+
+    /// 詳細タブを映している間は、選択が動いてもプレビューのジョブを投入しない（世代も進めない）。
+    #[test]
+    fn details_tab_does_not_submit_preview_job() {
+        let mut state = state_with_preview_open();
+        navigate(
+            &mut state,
+            vec![mk_item("a.txt"), mk_item("b.txt")],
+            "a.txt",
+        );
+        assert!(state.ui.layout_state.preview_request.is_some());
+
+        PreviewController::apply_tab(&mut state, SidePaneTab::Details);
+        let generation = state.ui.layout_state.preview_generation;
+        assert!(
+            state.ui.layout_state.preview_request.is_none(),
+            "詳細へ切り替えたら進行中の要求は捨てる"
+        );
+
+        // 選択の移動・一覧の差し替え・再選択のどれでも投入しない。
+        navigate(
+            &mut state,
+            vec![mk_item("b.txt"), mk_item("c.txt")],
+            "b.txt",
+        );
+        selection_changed(&mut state);
+        assert!(
+            state.ui.layout_state.preview_request.is_none(),
+            "詳細タブでプレビューのジョブを投入してはいけない"
+        );
+        assert_eq!(state.ui.layout_state.preview_generation, generation);
+        assert!(state.ui.layout_state.preview_shown.is_none());
+    }
+
+    /// 詳細からプレビューへ戻したら、同じファイルでも出し直す（詳細の間は何も投入していないので、
+    /// 同一性を残すと「同じ対象」として弾かれて空のまま固まる）。
+    #[test]
+    fn select_preview_tab_resubmits() {
+        let mut state = state_with_preview_open();
+        let null_window = HWND(std::ptr::null_mut());
+        navigate(&mut state, vec![mk_item("a.txt")], "a.txt");
+
+        PreviewController::select_tab(&mut state, null_window, SidePaneTab::Details);
+        assert_eq!(state.ui.layout_state.side_pane_tab, SidePaneTab::Details);
+        assert!(state.ui.layout_state.preview_request.is_none());
+        let generation = state.ui.layout_state.preview_generation;
+
+        PreviewController::select_tab(&mut state, null_window, SidePaneTab::Preview);
+
+        assert_eq!(state.ui.layout_state.side_pane_tab, SidePaneTab::Preview);
+        let request = state.ui.layout_state.preview_request.as_ref();
+        assert!(
+            request.is_some_and(|r| r.display_name == "a.txt"),
+            "同じファイルでもプレビューへ戻したら投入し直すこと: {request:?}"
+        );
+        assert_ne!(state.ui.layout_state.preview_generation, generation);
+    }
+
+    /// 作成日時を持たない項目（S3・SFTP・書庫など）では、行ごと省く。
+    #[test]
+    fn info_rows_omit_missing_created() {
+        let created_label = crate::fl!("info-row-created");
+        let labels = |item: &FileItem| -> Vec<String> {
+            PreviewController::build_info(
+                InfoTarget::Item {
+                    item,
+                    location: "C:/work".to_string(),
+                },
+                None,
+            )
+            .rows
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect()
+        };
+
+        let mut item = mk_item("a.txt");
+        item.created = None;
+        assert!(
+            !labels(&item).contains(&created_label),
+            "created が None なのに作成日時の行が出ている"
+        );
+
+        item.created =
+            Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86_400));
+        assert!(
+            labels(&item).contains(&created_label),
+            "created があるのに作成日時の行が出ていない"
+        );
+    }
+
+    /// 場所の行は、列挙側が決めた所在（`relative_dir`）が無ければ現在のフォルダーの表示名になる。
+    /// 単一・複数・未選択の三形態が、それぞれ想定した行を持つ。
+    #[test]
+    fn info_view_shapes_follow_the_target() {
+        let item = mk_item("a.txt");
+        let single = PreviewController::build_info(
+            InfoTarget::Item {
+                item: &item,
+                location: "C:/work".to_string(),
+            },
+            None,
+        );
+        assert_eq!(single.title, "a.txt");
+        assert!(
+            single
+                .rows
+                .iter()
+                .any(|(l, v)| *l == crate::fl!("info-row-location") && v == "C:/work")
+        );
+
+        let multi = PreviewController::build_info(
+            InfoTarget::Multi(SelectionSummary {
+                count: 3,
+                size: 2048,
+                has_file: true,
+            }),
+            None,
+        );
+        assert_eq!(multi.rows.len(), 2);
+        assert_eq!(multi.rows[0].1, "3");
+
+        let folder = PreviewController::build_info(
+            InfoTarget::Folder {
+                name: "work".to_string(),
+                location: "C:/work".to_string(),
+            },
+            None,
+        );
+        assert_eq!(folder.title, "work");
+        assert_eq!(folder.rows.len(), 1);
+    }
+
+    // ─── 詳細タブのメタデータ（#1507 M2）─────────────────────────────────
+
+    /// 詳細タブを開いた状態（モック一覧＋実 `JobManager`）。投入は `info_pending` と `info_in_flight`、
+    /// 世代（`info_generation`）で観測する。
+    fn state_with_details_open() -> WindowState {
+        let mut state = state_with_preview_open();
+        crate::presentation::windows::window_state::pane_test_support::enable_role_resolve_jobs(
+            &mut state,
+        );
+        PreviewController::apply_tab(&mut state, SidePaneTab::Details);
+        state
+    }
+
+    fn mk_dir(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            std::path::PathBuf::from(format!("C:\\{name}")),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// 詳細タブで実ファイルを選ぶとメタデータ読み取りを投入する。ディレクトリと仮想パスは投入しない。
+    #[test]
+    fn details_tab_submits_info_metadata_for_local_file() {
+        let mut state = state_with_details_open();
+        navigate(&mut state, vec![mk_item("a.jpg")], "a.jpg");
+        assert!(
+            state.ui.layout_state.info_pending.is_some(),
+            "実ファイルのカーソル行ではメタデータ読み取りを投入すること"
+        );
+        assert!(state.ui.layout_state.info_in_flight.is_some());
+
+        let mut state = state_with_details_open();
+        navigate(&mut state, vec![mk_dir("dir")], "dir");
+        assert!(
+            state.ui.layout_state.info_pending.is_none(),
+            "ディレクトリは投入しない"
+        );
+
+        let mut state = state_with_details_open();
+        let mut remote = mk_item("a.jpg");
+        remote.path = std::path::PathBuf::from("https://example.com/a.jpg");
+        navigate(&mut state, vec![remote], "a.jpg");
+        assert!(
+            state.ui.layout_state.info_pending.is_none(),
+            "仮想パスは投入しない"
+        );
+    }
+
+    /// 同じ項目で `show_info` を繰り返しても、世代は進まず再投入もしない（読み込み中・読み終えた後の
+    /// どちらでも）。
+    #[test]
+    fn same_item_does_not_resubmit_info_metadata() {
+        let mut state = state_with_details_open();
+        navigate(&mut state, vec![mk_item("a.jpg")], "a.jpg");
+        let generation = state.ui.layout_state.info_generation;
+        let job = state.ui.layout_state.info_in_flight;
+
+        PreviewController::show_info(&mut state, 0);
+        assert_eq!(state.ui.layout_state.info_generation, generation);
+        assert_eq!(state.ui.layout_state.info_in_flight, job);
+
+        // 読み終えた後に描き直しても同じ。
+        let payload = crate::application::job_manager::InfoMetadataPayload {
+            job_id: job.expect("job"),
+            target: generation,
+            metadata: None,
+        };
+        PreviewController::handle_info_metadata_ready(&mut state, payload);
+        assert!(state.ui.layout_state.info_metadata.is_some());
+        PreviewController::show_info(&mut state, 0);
+        assert_eq!(state.ui.layout_state.info_generation, generation);
+        assert!(state.ui.layout_state.info_pending.is_none());
+        assert!(state.ui.layout_state.info_in_flight.is_none());
+    }
+
+    /// 世代が一致しない結果（項目が移った後に届いたもの）は採用しない。
+    #[test]
+    fn stale_info_metadata_is_discarded() {
+        let mut state = state_with_details_open();
+        navigate(
+            &mut state,
+            vec![mk_item("a.jpg"), mk_item("b.jpg")],
+            "a.jpg",
+        );
+        let stale = state.ui.layout_state.info_generation;
+        let job = state.ui.layout_state.info_in_flight.expect("job");
+        navigate(
+            &mut state,
+            vec![mk_item("a.jpg"), mk_item("b.jpg")],
+            "b.jpg",
+        );
+        assert_ne!(state.ui.layout_state.info_generation, stale);
+
+        PreviewController::handle_info_metadata_ready(
+            &mut state,
+            crate::application::job_manager::InfoMetadataPayload {
+                job_id: job,
+                target: stale,
+                metadata: Some(crate::domain::item_metadata::ItemMetadata {
+                    title: Some("old".to_string()),
+                    ..Default::default()
+                }),
+            },
+        );
+
+        assert!(
+            state.ui.layout_state.info_metadata.is_none(),
+            "古い世代の結果を採用してはいけない"
+        );
+        assert!(state.ui.layout_state.info_pending.is_some());
+    }
+
+    /// プレビュータブへ切り替えると、読み取りを取り消して世代を進め、読んだ値も捨てる。
+    #[test]
+    fn leaving_details_cancels_info_metadata() {
+        let mut state = state_with_details_open();
+        navigate(&mut state, vec![mk_item("a.jpg")], "a.jpg");
+        let generation = state.ui.layout_state.info_generation;
+
+        PreviewController::apply_tab(&mut state, SidePaneTab::Preview);
+
+        assert!(state.ui.layout_state.info_in_flight.is_none());
+        assert!(state.ui.layout_state.info_pending.is_none());
+        assert_ne!(state.ui.layout_state.info_generation, generation);
+    }
+
+    /// 行は値のあるフィールドだけ。タイトルだけなら 1 行、撮影日時と画像サイズなら 2 行。
+    #[test]
+    fn info_rows_skip_missing_fields() {
+        use crate::domain::item_metadata::ItemMetadata;
+        use crate::infrastructure::i18n;
+        let item = mk_item("a.jpg");
+        let build = |m: Option<&ItemMetadata>| {
+            PreviewController::build_info(
+                InfoTarget::Item {
+                    item: &item,
+                    location: "C:/".to_string(),
+                },
+                m,
+            )
+            .rows
+        };
+        let base = build(None).len();
+        let labels = |m: &ItemMetadata| -> Vec<String> {
+            build(Some(m))
+                .into_iter()
+                .skip(base)
+                .map(|(l, _)| l)
+                .collect()
+        };
+
+        let title_only = ItemMetadata {
+            title: Some("T".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(labels(&title_only), vec![i18n::tr("label-col-title")]);
+
+        let photo = ItemMetadata {
+            date_taken: Some(std::time::SystemTime::UNIX_EPOCH),
+            width: Some(640),
+            height: Some(480),
+            ..Default::default()
+        };
+        let photo_labels = vec![
+            i18n::tr("label-col-date-taken"),
+            i18n::tr("label-col-dimensions"),
+        ];
+        assert_eq!(labels(&photo), photo_labels);
+        assert!(labels(&ItemMetadata::default()).is_empty());
+    }
+
+    // ─── 詳細タブのタグ（#1507 M3）───────────────────────────────────────
+
+    use crate::application::tag_manager::TagManager;
+    use crate::domain::tag::{TagColor, TagStore};
+    use crate::presentation::itemviews::tag_badges::TagState;
+    use crate::presentation::windows::window_state::TagController;
+
+    /// 詳細タブを開き、タグ機能を配線した状態。`items` の先頭がカーソル行。
+    fn state_with_tags(items: Vec<FileItem>) -> (WindowState, MarkObserver, Arc<TagManager>) {
+        use crate::domain::config::AppConfig;
+        use crate::presentation::theme::color_tokens::{AccentColors, ColorTokens};
+        let (mut state, observer) = state_with_marks(items);
+        let store = Arc::new(TagManager::new());
+        state.ui.tags = TagState::new(store.clone());
+        state.ui.tags.refresh_colors(
+            &ColorTokens::new(false, AccentColors::DEFAULT),
+            &AppConfig::default(),
+        );
+        PreviewController::apply_tab(&mut state, SidePaneTab::Details);
+        PreviewController::show_info(&mut state, 0);
+        (state, observer, store)
+    }
+
+    use std::sync::Arc;
+
+    fn key_of(state: &WindowState, name: &str) -> String {
+        let current = state.ui.pane_manager.panes[0].get_current_path();
+        crate::application::navigator::item_identity_key(current, &sized(name, 0))
+            .expect("導出できる")
+    }
+
+    /// ホストへ渡した詳細のタグ（名前, 「×」を出すか）。セクションが無ければ失敗。
+    fn shown_tags(state: &WindowState) -> Vec<(String, bool)> {
+        state
+            .ui
+            .layout_state
+            .info_view
+            .as_ref()
+            .and_then(|view| view.tags.as_ref())
+            .expect("タグのセクションが出ているはず")
+            .tags
+            .iter()
+            .map(|t| (t.name.clone(), t.removable))
+            .collect()
+    }
+
+    /// 2 件マークして片方にしか無いタグがチップに出たら落ちる（共通タグだけを出す）。
+    #[test]
+    fn multi_selection_shows_common_tags_only() {
+        let (mut state, observer, store) = state_with_tags(vec![
+            sized("a.txt", 1),
+            sized("b.txt", 1),
+            sized("c.txt", 1),
+        ]);
+        let red = store.create("red", TagColor::Red).id;
+        let blue = store.create("blue", TagColor::Blue).id;
+        store.assign(&key_of(&state, "a.txt"), &red);
+        store.assign(&key_of(&state, "a.txt"), &blue);
+        store.assign(&key_of(&state, "b.txt"), &red);
+
+        mark(&observer, &[0, 1], 0);
+        PreviewController::show_info(&mut state, 0);
+
+        assert_eq!(
+            shown_tags(&state),
+            vec![("red".to_string(), true)],
+            "全対象に付いている red だけ。a にしか無い blue は出さない"
+        );
+    }
+
+    /// ルールだけが配るタグの「×」は出さない（押しても見た目が変わらず手動付与だけが消える,
+    /// #1455）。手動付与のタグには出す。
+    #[test]
+    fn rule_only_tag_has_no_remove_button() {
+        use crate::application::tag_rule::TagRule;
+        let (mut state, _observer, store) = state_with_tags(vec![sized("a.txt", 1)]);
+        let manual = store.create("manual", TagColor::Red).id;
+        let by_rule = store.create("by-rule", TagColor::Blue).id;
+        store.assign(&key_of(&state, "a.txt"), &manual);
+        store.set_rules(vec![TagRule::new(by_rule, "*.txt", "", true)]);
+
+        // ストアを直接書き換えたので、選択が同じでも組み直させる（本番の付け外しは
+        // `refresh_tag_views` が同じことをする）。
+        PreviewController::refresh_info(&mut state);
+
+        let tags = shown_tags(&state);
+        assert!(
+            tags.contains(&("manual".to_string(), true)),
+            "手動付与には × を出す: {tags:?}"
+        );
+        assert!(
+            tags.contains(&("by-rule".to_string(), false)),
+            "ルール由来のみのタグに × を出してはいけない: {tags:?}"
+        );
+    }
+
+    /// 詳細タブを映している間に付け外しすると、ホストへ渡した内容のタグが更新される
+    /// （`persist_and_refresh` の出口で詳細を描き直す）。
+    #[test]
+    fn tag_change_refreshes_info_pane() {
+        let (mut state, _observer, store) = state_with_tags(vec![sized("a.txt", 1)]);
+        store.create("red", TagColor::Red);
+        assert!(shown_tags(&state).is_empty(), "最初は付いていない");
+
+        TagController::handle_toggle_tag(&mut state, 0);
+        assert_eq!(
+            shown_tags(&state),
+            vec![("red".to_string(), true)],
+            "付与が詳細へ届く"
+        );
+
+        let red = TagController::tags(&state).remove(0).id;
+        TagController::handle_unassign_tag(&mut state, &red);
+        assert!(shown_tags(&state).is_empty(), "解除も詳細へ届く");
+    }
+
+    /// 複数対象で「×」を押すと、全対象から手動付与が外れる。
+    #[test]
+    fn remove_tag_unassigns_from_all_targets() {
+        let (mut state, observer, store) = state_with_tags(vec![
+            sized("a.txt", 1),
+            sized("b.txt", 1),
+            sized("c.txt", 1),
+        ]);
+        let red = store.create("red", TagColor::Red).id;
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            store.assign(&key_of(&state, name), &red);
+        }
+        mark(&observer, &[0, 1], 0);
+        PreviewController::show_info(&mut state, 0);
+
+        TagController::handle_unassign_tag(&mut state, &red);
+
+        for name in ["a.txt", "b.txt"] {
+            assert!(
+                store.assigned_ids(&key_of(&state, name)).is_empty(),
+                "{name} から外れていない"
+            );
+        }
+        assert_eq!(
+            store.assigned_ids(&key_of(&state, "c.txt")),
+            vec![red],
+            "マークしていない行には触れない"
+        );
+    }
+
+    /// マーク 2 件以上のまま送りで別の行へ着地したら、詳細は着地行を出すので、マークの共通タグは
+    /// 出さず、「×」もマークの行から外さない（PR#2610 レビュー P2）。
+    #[test]
+    fn advance_landing_does_not_show_or_touch_the_marks_tags() {
+        let (mut state, observer, store) = state_with_tags(vec![
+            sized("a.txt", 1),
+            sized("b.txt", 1),
+            sized("c.txt", 1),
+        ]);
+        let red = store.create("red", TagColor::Red).id;
+        for name in ["a.txt", "b.txt"] {
+            store.assign(&key_of(&state, name), &red);
+        }
+        mark(&observer, &[0, 1], 2);
+        PreviewController::follow_cursor(&mut state, 0);
+        let view = state
+            .ui
+            .layout_state
+            .info_view
+            .as_ref()
+            .expect("詳細を出す");
+        assert_eq!(view.title, "c.txt");
+        assert!(
+            view.tags.is_none(),
+            "着地行を出しているあいだマークのタグを出してはいけない"
+        );
+        assert!(TagController::details_targets(&state, 0).is_empty());
+
+        TagController::handle_unassign_tag(&mut state, &red);
+        for name in ["a.txt", "b.txt"] {
+            assert_eq!(
+                store.assigned_ids(&key_of(&state, name)),
+                vec![red.clone()],
+                "{name} のタグを外してはいけない"
+            );
+        }
+
+        // 着地行から離れてダイジェストへ戻れば共通タグを出す。
+        mark(&observer, &[0, 1], 0);
+        PreviewController::update_for_selection(&mut state, 0);
+        assert_eq!(shown_tags(&state), vec![("red".to_string(), true)]);
+    }
+
+    /// マーク 1 件＋カーソルが別の行のときは、詳細が出す行と「＋」の対象（マークの行）が食い違うので
+    /// タグのセクションごと出さない。
+    #[test]
+    fn single_mark_away_from_the_cursor_hides_the_tag_section() {
+        let (mut state, observer, _store) =
+            state_with_tags(vec![sized("a.txt", 1), sized("b.txt", 1)]);
+        mark(&observer, &[1], 0);
+        PreviewController::show_info(&mut state, 0);
+        assert!(
+            state
+                .ui
+                .layout_state
+                .info_view
+                .as_ref()
+                .is_some_and(|v| v.tags.is_none())
+        );
+    }
+
+    /// `OpenTag` 相当（`TagController::open_tag`）で `tag://{id}` へ移動する。ロック中のタブは
+    /// 新規タブへ迂回するので、そのタブの現在地で観測する。
+    #[test]
+    fn open_tag_navigates_to_tag_query() {
+        let (mut state, _observer, store) = state_with_tags(vec![sized("a.txt", 1)]);
+        let red = store.create("red", TagColor::Red).id;
+        // `tag://` を解決する提供元は、起動時に配線される付与表を要る。
+        state.services.cloud_fs.set_tag_manager(store.clone());
+        state.ui.pane_manager.panes[0].active_tab_mut().attrs.locked = true;
+
+        TagController::open_tag(&mut state, HWND(std::ptr::null_mut()), &red);
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].get_current_path(),
+            &VirtualPath::TagQuery {
+                id: red.as_str().to_string()
+            },
+            "アクティブペインの現在地が tag://{{id}} になる"
+        );
+    }
+
+    // ─── 詳細タブの場所・重複排除・送りの着地（#1507 レビュー修正）────────────
+
+    /// 検索結果の「場所」は URL（`search://…`）でなく起点の表示になり、`sub` 配下はその下へつながる。
+    /// 起点が URL 形なら `/` で、そうでなければ `\` でつなぐ。`search://` が出たら落ちる。
+    #[test]
+    fn search_result_location_joins_base_and_relative_dir() {
+        use crate::domain::file_system::RelativeLocation;
+        use crate::domain::virtual_path::SearchQuery;
+        let base = VirtualPath::from_physical(std::path::PathBuf::from("C:\\work"));
+        let search = VirtualPath::Search {
+            base: Box::new(base.clone()),
+            query: Box::new(SearchQuery::default()),
+        };
+        let base_text =
+            PreviewController::current_location_text(PreviewController::location_base(&search));
+        assert!(!base_text.contains("search://"), "起点の表示: {base_text}");
+        assert_eq!(
+            base_text,
+            PreviewController::current_location_text(&base),
+            "検索結果の基点は起点そのもの"
+        );
+
+        // 起点直下（相対所在なし）→ 起点の表示。
+        assert_eq!(
+            PreviewController::joined_location(&base_text, None),
+            base_text
+        );
+        // `sub` 配下 → 起点の下。
+        let sub = RelativeLocation::new(vec![std::sync::Arc::from("sub")], '\\');
+        assert_eq!(
+            PreviewController::joined_location(&base_text, sub.as_ref()),
+            format!("{base_text}\\sub")
+        );
+        // 末尾に区切りがあれば重ねない。
+        assert_eq!(
+            PreviewController::join_location_text("C:\\work\\", "sub"),
+            "C:\\work\\sub"
+        );
+        // URL 形の起点は `/` でつなぐ。
+        assert_eq!(
+            PreviewController::join_location_text("sftp://host/dir", "sub"),
+            "sftp://host/dir/sub"
+        );
+        // 絶対所在（起点を持たない一覧）は基点とつながない。
+        let absolute = RelativeLocation::absolute("D:\\", vec![std::sync::Arc::from("x")], '\\');
+        assert_eq!(
+            PreviewController::joined_location("tag://t1", absolute.as_ref()),
+            "D:\\x"
+        );
+        // 検索でない現在パスはそのもの。
+        assert_eq!(
+            PreviewController::current_location_text(PreviewController::location_base(&base)),
+            PreviewController::current_location_text(&base)
+        );
+    }
+
+    /// 検索結果の一覧で組んだ詳細の「場所」行に `search://` が出ない（実際の組み立てまで通す）。
+    #[test]
+    fn search_result_details_show_the_base_not_the_search_url() {
+        use crate::domain::file_system::RelativeLocation;
+        use crate::domain::virtual_path::SearchQuery;
+        let (mut state, observer, _store) = state_with_tags(vec![sized("a.txt", 1)]);
+        let base = VirtualPath::from_physical(std::path::PathBuf::from("C:\\work"));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Search {
+                base: Box::new(base.clone()),
+                query: Box::new(SearchQuery::default()),
+            });
+        observer.model_items.lock().unwrap()[0].relative_dir =
+            RelativeLocation::new(vec![std::sync::Arc::from("sub")], '\\');
+
+        PreviewController::refresh_info(&mut state);
+
+        let rows = state
+            .ui
+            .layout_state
+            .info_view
+            .as_ref()
+            .expect("詳細")
+            .rows
+            .clone();
+        let location = rows
+            .iter()
+            .find(|(label, _)| *label == crate::fl!("info-row-location"))
+            .map(|(_, v)| v.clone())
+            .expect("場所の行");
+        assert!(!location.contains("search://"), "{location}");
+        assert_eq!(
+            location,
+            format!("{}\\sub", PreviewController::current_location_text(&base))
+        );
+    }
+
+    /// 同じ対象のまま `show_info` を呼んでも組み直さない。マーク 2 件のままカーソルだけ動かしても
+    /// 同じ（全マーク行の走査とタグ照合を回さない）。`info_view` を空にしてから呼んで、作り直されない
+    /// ことで観測する。強制する経路（`refresh_info`）は組み直す。
+    #[test]
+    fn info_pane_skips_rebuild_when_nothing_changed() {
+        let (mut state, observer, _store) = state_with_tags(vec![
+            sized("a.txt", 1),
+            sized("b.txt", 1),
+            sized("c.txt", 1),
+        ]);
+        mark(&observer, &[0, 1], 0);
+        PreviewController::show_info(&mut state, 0);
+        assert!(state.ui.layout_state.info_view.is_some());
+        let shown = state.ui.layout_state.info_shown.clone();
+        assert!(shown.is_some());
+
+        // 同じマーク集合でカーソルだけ動かす。
+        state.ui.layout_state.info_view = None;
+        observer.calls.lock().unwrap().clear();
+        mark(&observer, &[0, 1], 2);
+        PreviewController::show_info(&mut state, 0);
+        assert!(
+            state.ui.layout_state.info_view.is_none(),
+            "マーク集合が同じなら組み直さない"
+        );
+        assert_eq!(state.ui.layout_state.info_shown, shown);
+
+        // マーク集合が変われば組み直す。
+        mark(&observer, &[0, 1, 2], 2);
+        PreviewController::show_info(&mut state, 0);
+        assert!(state.ui.layout_state.info_view.is_some());
+
+        // 強制する経路は同一性を落として組み直す。
+        state.ui.layout_state.info_view = None;
+        PreviewController::refresh_info(&mut state);
+        assert!(state.ui.layout_state.info_view.is_some());
+    }
+
+    /// 重複排除があっても、タグの付け外し（マーク 2 件のまま集合も同じ）は詳細へ届く。
+    #[test]
+    fn tag_change_still_refreshes_info_pane() {
+        let (mut state, observer, store) =
+            state_with_tags(vec![sized("a.txt", 1), sized("b.txt", 1)]);
+        store.create("red", TagColor::Red);
+        mark(&observer, &[0, 1], 0);
+        PreviewController::show_info(&mut state, 0);
+        assert!(shown_tags(&state).is_empty());
+
+        TagController::handle_toggle_tag(&mut state, 0);
+        assert_eq!(
+            shown_tags(&state),
+            vec![("red".to_string(), true)],
+            "マーク集合が同じでも付与は詳細へ届く"
+        );
+    }
+
+    /// 詳細タブもプレビュー送りの着地（#2430）に従う: 2 件以上マーク中でも、着地した行の上に
+    /// カーソルが居るあいだはその行を出し、離れたらダイジェストへ戻る。
+    #[test]
+    fn details_tab_follows_advance_landing() {
+        let (mut state, observer, _store) = state_with_tags(vec![
+            sized("a.txt", 1),
+            sized("b.txt", 1),
+            sized("c.txt", 1),
+        ]);
+        mark(&observer, &[0, 1], 0);
+        PreviewController::show_info(&mut state, 0);
+        let multi = state
+            .ui
+            .layout_state
+            .info_view
+            .as_ref()
+            .map(|v| v.title.clone());
+        assert_eq!(
+            multi,
+            Some(crate::fl!("info-title-multi", count = "2".to_string())),
+            "最初はダイジェスト"
+        );
+
+        // 送りでカーソルが c.txt へ着地する（マークは残る）。
+        mark(&observer, &[0, 1], 2);
+        PreviewController::follow_cursor(&mut state, 0);
+        assert_eq!(
+            state
+                .ui
+                .layout_state
+                .info_view
+                .as_ref()
+                .map(|v| v.title.as_str()),
+            Some("c.txt"),
+            "着地した行を出す"
+        );
+
+        // 後から届く通常の選択通知でもダイジェストへ戻らない。
+        PreviewController::update_for_selection(&mut state, 0);
+        assert_eq!(
+            state
+                .ui
+                .layout_state
+                .info_view
+                .as_ref()
+                .map(|v| v.title.as_str()),
+            Some("c.txt")
+        );
+
+        // カーソルが離れたらダイジェストへ戻る。
+        mark(&observer, &[0, 1], 0);
+        PreviewController::update_for_selection(&mut state, 0);
+        assert_eq!(
+            state
+                .ui
+                .layout_state
+                .info_view
+                .as_ref()
+                .map(|v| v.title.clone()),
+            multi
         );
     }
 }

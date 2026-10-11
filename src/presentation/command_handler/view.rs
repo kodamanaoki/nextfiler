@@ -400,6 +400,13 @@ dispatch_commands! {
         crate::presentation::windows::window_state::PreviewController::toggle(state, window);
     }
 
+    menu::IDM_VIEW_INFO_PANE => {
+        // 詳細ペインの表示をトグルする（#1507）。プレビューと同じ右ドックを詳細タブで開閉する。
+        crate::presentation::windows::window_state::PreviewController::toggle_info_pane(
+            state, window,
+        );
+    }
+
     menu::IDM_PREVIEW_ENCODING => {
         // プレビュー中のテキストを別の文字コードで読み直す（#1361）。押した時点の内容で候補の
         // ポップアップを組み、選ばれた文字コードで保持済みのバイト列を復号し直す。

@@ -234,7 +234,7 @@ pub unsafe fn handle(
     // #685: 集約後の単一ディスパッチ。全メッセージは WM_APP_DISPATCH で搬送され、ここで所有権を
     // 回収して単一 match で分岐する。match の網羅性チェックが処理漏れをコンパイルエラー化する。
     use crate::presentation::windows::main_window::app_message::{
-        AppMessage, WM_APP_DISPATCH, from_lparam,
+        AppMessage, InfoPaneAction, WM_APP_DISPATCH, from_lparam,
     };
     if msg == WM_APP_DISPATCH {
         // 回収先行: null 判定より前に無条件で Box を回収し、box leak を構造的に防ぐ。
@@ -301,6 +301,14 @@ pub unsafe fn handle(
             AppMessage::PreviewReady(payload) => {
                 if !state_ptr.is_null() {
                     PreviewController::handle_preview_ready(unsafe { &mut *state_ptr }, payload);
+                }
+            }
+            AppMessage::InfoMetadataReady(payload) => {
+                if !state_ptr.is_null() {
+                    PreviewController::handle_info_metadata_ready(
+                        unsafe { &mut *state_ptr },
+                        payload,
+                    );
                 }
             }
             AppMessage::ShortcutResolved(payload) => {
@@ -1026,6 +1034,28 @@ pub unsafe fn handle(
                     crate::presentation::windows::window_state::PreviewController::on_handler_settled(
                         state,
                     );
+                }
+            }
+            AppMessage::InfoPaneAction(action) => {
+                use crate::presentation::windows::window_state::TagController;
+                if let InfoPaneAction::AddTag { screen_x, screen_y } = action {
+                    // ポップアップはモーダルループを回す。**`&mut WindowState` を作る前に**開く
+                    // （借用は `with_state` が区間ごとに取り直す, #1725）。
+                    unsafe { TagController::open_quick_popup_at(hwnd, Some((screen_x, screen_y))) };
+                } else if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    match action {
+                        InfoPaneAction::SelectTab(tab) => {
+                            crate::presentation::windows::window_state::PreviewController::select_tab(
+                                state, hwnd, tab,
+                            );
+                        }
+                        InfoPaneAction::OpenTag(id) => TagController::open_tag(state, hwnd, &id),
+                        InfoPaneAction::RemoveTag(id) => {
+                            TagController::handle_unassign_tag(state, &id);
+                        }
+                        InfoPaneAction::AddTag { .. } => {}
+                    }
                 }
             }
             AppMessage::SettingsChanged => on_settings_changed(hwnd, state_ptr),

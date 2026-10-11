@@ -29,19 +29,23 @@
 //! ので、検索は本文とこの窓の中だけで完結する。
 
 use crate::application::preview::PreviewBitmap;
+use crate::domain::config::SidePaneTab;
 use crate::presentation::theme::ColorTokens;
+use crate::presentation::theme::typography::TextStyle;
 use std::sync::Once;
 
 pub mod block_selection;
 pub mod find_bar;
 pub mod handler_session;
 pub mod image_view;
+pub mod info_view;
 pub mod orientation;
 pub mod search;
 pub mod text_body;
 
 use find_bar::{FindBar, FindStatus};
 use image_view::ImageView;
+pub use info_view::{InfoTag, InfoTagSection, InfoView};
 use orientation::Orientation;
 use text_body::TextBody;
 
@@ -50,12 +54,12 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection,
-    CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DIBSECTION,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER,
-    DeleteDC, DeleteObject, EndPaint, FF_DONTCARE, FF_MODERN, FIXED_PITCH, FW_NORMAL, FillRect,
-    FrameRect, GetObjectW, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, IntersectClipRect,
-    InvalidateRect, OUT_TT_PRECIS, PAINTSTRUCT, RGBQUAD, RestoreDC, SaveDC, SelectObject,
-    SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor, TRANSPARENT,
+    CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DIBSECTION, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DeleteDC,
+    DeleteObject, EndPaint, FF_MODERN, FIXED_PITCH, FW_NORMAL, FillRect, FrameRect, GetObjectW,
+    HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, IntersectClipRect, InvalidateRect,
+    OUT_TT_PRECIS, PAINTSTRUCT, RGBQUAD, RestoreDC, SaveDC, SelectObject, SetBkColor, SetBkMode,
+    SetStretchBltMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::MK_CONTROL;
@@ -342,13 +346,17 @@ struct HostFonts {
     mono: Option<HFONT>,
     /// 詳細情報の見出し/ラベル/値に使う UI フォント（#796）。生成失敗時は `None`。
     ui: Option<HFONT>,
+    /// 選択中のタブ見出しに使う SemiBold の UI フォント（#1507）。生成失敗時は `None`
+    /// （そのときも下線が選択を示す）。
+    ui_bold: Option<HFONT>,
 }
 
 impl HostFonts {
     fn for_dpi(dpi: u32) -> Self {
         Self {
             mono: create_mono_font(dpi),
-            ui: create_ui_font(dpi),
+            ui: create_ui_font(dpi, TextStyle::Body),
+            ui_bold: create_ui_font(dpi, TextStyle::BodyStrong),
         }
     }
 
@@ -360,7 +368,10 @@ impl HostFonts {
 
 impl Drop for HostFonts {
     fn drop(&mut self) {
-        for font in [self.mono.take(), self.ui.take()].into_iter().flatten() {
+        for font in [self.mono.take(), self.ui.take(), self.ui_bold.take()]
+            .into_iter()
+            .flatten()
+        {
             unsafe {
                 let _ = DeleteObject(HGDIOBJ(font.0));
             }
@@ -439,6 +450,14 @@ struct HostState {
     /// [`Self::orientation`] へ並べ替えた DIB。**向きが恒等のあいだは `None`** で、そのときは
     /// 元の [`PreviewContent::Image`] をそのまま描く（1 枚ぶんのメモリを持たない）。
     rotated: Option<OwnedDib>,
+    /// 映しているタブ（#1507）。`Details` の間は内容（画像・本文・ハンドラー）を描かず、
+    /// [`Self::info`] を描く。正本は `LayoutState::side_pane_tab` で、ここは
+    /// [`PreviewHost::set_tab`] で受け取った写し。
+    tab: SidePaneTab,
+    /// 詳細タブに描く内容（#1507）。i18n 済みの文字列だけを持つ。
+    info: Option<InfoView>,
+    /// タブ見出しの文言（詳細, プレビュー）。ホストは i18n 非依存なので呼び出し側が渡す。
+    tab_labels: (String, String),
 }
 
 /// 自前で作った DIB の所有ハンドル（#1488）。
@@ -543,6 +562,9 @@ impl PreviewHost {
             pan_anchor: None,
             orientation: Orientation::IDENTITY,
             rotated: None,
+            tab: SidePaneTab::Preview,
+            info: None,
+            tab_labels: (String::new(), String::new()),
         });
         let hwnd = unsafe {
             CreateWindowExW(
@@ -1035,6 +1057,47 @@ impl PreviewHost {
         }
     }
 
+    /// 映すタブを切り替える（#1507）。`Details` の間は内容を描かず、本文の EDIT も隠す。
+    ///
+    /// 内容の手放し（ハンドラーの holder・検索バーを詳細に重ねない）は呼び出し側が
+    /// [`set_content`](Self::set_content) で済ませてから呼ぶ。
+    pub fn set_tab(&mut self, tab: SidePaneTab) {
+        if self.state.is_null() {
+            return;
+        }
+        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+        unsafe {
+            let state = &mut *self.state;
+            state.tab = tab;
+            sync_children(self.hwnd, state);
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
+
+    /// 詳細タブに描く内容を差し替える（#1507）。`None` で見出しも行も描かない。
+    pub fn set_info(&mut self, info: Option<InfoView>) {
+        if self.state.is_null() {
+            return;
+        }
+        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+        unsafe {
+            (*self.state).info = info;
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
+
+    /// タブ見出しの文言を差し替える（#1507）。生成時とロケール切替の両方で呼ぶ。
+    pub fn set_tab_labels(&mut self, details: String, preview: String) {
+        if self.state.is_null() {
+            return;
+        }
+        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+        unsafe {
+            (*self.state).tab_labels = (details, preview);
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
+
     /// 下部の詳細情報を差し替えて再描画を要求する（#796）。`None` で詳細ストリップを消す。
     /// 内容プレビュー（`set_content`）とは独立に更新でき、選択直後に同期で呼べる。
     pub fn set_details(&mut self, details: Option<PreviewDetails>) {
@@ -1116,28 +1179,14 @@ fn create_mono_font(dpi: u32) -> Option<HFONT> {
 }
 
 /// 詳細情報（見出し/ラベル/値）用の UI フォントを DPI スケールで生成する。失敗時は `None`。
-fn create_ui_font(dpi: u32) -> Option<HFONT> {
-    // 96 DPI 基準で 13px 相当。プロポーショナルの Segoe UI。
-    let height = -(13 * dpi as i32 / 96);
-    let face = w!("Segoe UI");
-    let font = unsafe {
-        CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_TT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            face,
-        )
-    };
+/// `style` は `Body` か、タブの選択表示に使う `BodyStrong`（#1507）。
+fn create_ui_font(dpi: u32, style: TextStyle) -> Option<HFONT> {
+    // 一覧と同じタイプランプ（Body 14px・Segoe UI Variable、無ければ Segoe UI）で作る（#1507）。
+    // 以前の独自の Segoe UI 13px では、日本語が GDI のフォントリンクで別フェイスへ落ちるとき
+    // **13px だけ字面が膨らみ**（漢字 15px に対し数字 9px。14px なら 14 対 10 で、フォールバック先の
+    // Yu Gothic UI 単体の 13 対 10 とほぼ同じ比率）、詳細のラベル（日本語）と値（数字）の大きさが
+    // 揃って見えなかった。
+    let font = crate::presentation::theme::typography::create_font(style, dpi, None, None);
     if font.0.is_null() { None } else { Some(font) }
 }
 
@@ -1198,7 +1247,10 @@ unsafe extern "system" fn preview_wnd_proc(
                 {
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
-                    hosted.session.set_bounds(rc);
+                    // タブ帯（#1507）の下だけをハンドラーへ渡す。
+                    hosted
+                        .session
+                        .set_bounds(info_view::body_client(&rc, (*state_ptr).dpi));
                 }
                 // 本文の EDIT と検索バーも新しいクライアント矩形へ追随させる（#1362）。
                 if let Some(state) = state_of(hwnd) {
@@ -1230,6 +1282,9 @@ unsafe extern "system" fn preview_wnd_proc(
                 // 自前描画の窓はクリックしてもフォーカスを取らない。取らないと `/` も
                 // `Ctrl+ホイール` も届かないので、ここで明示的に受け取る。
                 let _ = SetFocus(Some(hwnd));
+                if click_tab_strip_or_chip(hwnd, lparam) {
+                    return LRESULT(0);
+                }
                 if let Some(state) = state_of(hwnd)
                     && let Some(geo) = image_geometry(hwnd, state)
                     && state.image.can_pan(geo.view, geo.image)
@@ -1266,6 +1321,11 @@ unsafe extern "system" fn preview_wnd_proc(
                 LRESULT(0)
             }
             WM_LBUTTONDBLCLK => {
+                // タブ帯・チップの上の素早い 2 回目は、1 回目と同じ操作として扱う（#1507）。
+                // 画像の倍率切替にしないのと、チップの連打を取りこぼさないため。
+                if click_tab_strip_or_chip(hwnd, lparam) {
+                    return LRESULT(0);
+                }
                 if let Some(state) = state_of(hwnd)
                     && let Some(geo) = image_geometry(hwnd, state)
                 {
@@ -1450,13 +1510,15 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
         FillRect(hdc, &border_rc, border);
         let _ = DeleteObject(HGDIOBJ(border.0));
 
+        // タブ帯（#1507）。内容より先に描く（ハンドラー表示中の早期 return より前）。
+        info_view::draw_tab_strip(hdc, &rc, state);
+        if state.tab == SidePaneTab::Details {
+            info_view::draw_info(hdc, &rc, state);
+            return;
+        }
+
         let pad = padding(state.dpi);
-        let layout = compute_layout(
-            &rc,
-            state.dpi,
-            state.details.as_ref().map(|d| d.rows.len()),
-            state.find.as_ref().is_some_and(|f| f.is_open()),
-        );
+        let layout = layout_for(&rc, state);
         let content_rc = layout.content;
         let content_full = layout.content_full;
         let details_h = layout
@@ -1579,7 +1641,8 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
             draw_details(
                 hdc,
                 &strip_rc,
-                details,
+                &details.title,
+                &details.rows,
                 state.fonts.ui,
                 &PaintCtx {
                     colors: &state.colors,
@@ -1728,11 +1791,58 @@ unsafe fn draw_centered(hdc: HDC, area: &RECT, text: &str, color: COLORREF, font
     }
 }
 
+/// タブ帯・詳細タブのチップへのクリック（#1507）。`WM_LBUTTONDOWN` と `WM_LBUTTONDBLCLK` の共通の本体
+/// （ダブルクリックとして届く 2 回目も 1 回目と同じ操作にする）。処理したら `true`。
+///
+/// - タブ帯: 当たったタブが今と違えば、切替をメインウィンドウへ投函する（ホストは `WindowState` を
+///   持たない）。帯の上ではパンも倍率切替も始めない。
+/// - チップ: 描画と同じ配置から当たりを引く。
+unsafe fn click_tab_strip_or_chip(hwnd: HWND, lparam: LPARAM) -> bool {
+    // SAFETY: ウィンドウプロシージャ（UI スレッド）からだけ呼ぶ。`state_of` が返す状態はこの窓のもの。
+    unsafe {
+        let Some(state) = state_of(hwnd) else {
+            return false;
+        };
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let (x, y) = client_point(lparam);
+        if info_view::in_tab_strip(&rc, state.dpi, y) {
+            if let Some(hit) = info_view::tab_at(&rc, state.dpi, x, y)
+                && hit != state.tab
+            {
+                post_info_pane_select(hwnd, hit);
+            }
+            return true;
+        }
+        if let Some(chip) = info_view::chip_hit(hwnd, &rc, state, x, y) {
+            post_info_pane_chip(hwnd, state, chip);
+            return true;
+        }
+        false
+    }
+}
+
+/// [`draw_details`] が最後の行を描き終えた下端の y（行が領域に収まらず打ち切られたときはその手前）。
+/// 詳細タブがタグのセクションを置く位置の源で、**`draw_details` の行の送りと同じ算術**でなければ
+/// ならない（ずれるとタグが行に重なる）。
+fn details_end_y(area: &RECT, dpi: u32, rows: usize) -> i32 {
+    let lh = line_height(dpi);
+    let mut y = area.top + lh + lh / 3;
+    for _ in 0..rows {
+        if y + lh > area.bottom {
+            break;
+        }
+        y += lh;
+    }
+    y
+}
+
 /// 詳細情報（見出し＋ラベル/値の二列）を左上から描く（#796）。呼び出し側で UI フォントを選択済み。
 unsafe fn draw_details(
     hdc: HDC,
     area: &RECT,
-    details: &PreviewDetails,
+    title: &str,
+    rows: &[(String, String)],
     font: Option<HFONT>,
     ctx: &PaintCtx,
 ) {
@@ -1750,13 +1860,13 @@ unsafe fn draw_details(
             right: area.right,
             bottom: y + title_h,
         };
-        draw_line_ellipsis(hdc, &title_rc, &details.title, colors.text);
+        draw_line_ellipsis(hdc, &title_rc, title, colors.text);
         y += title_h;
 
         // ラベル列の幅（右に値ぶんを残す）。
         let avail = (area.right - area.left).max(1);
         let label_w = (avail / 3).clamp(0, avail - 1);
-        for (label, value) in &details.rows {
+        for (label, value) in rows {
             if y + lh > area.bottom {
                 break;
             }
@@ -1981,8 +2091,14 @@ unsafe fn layout_of(hwnd: HWND, state: &HostState) -> HostLayout {
     unsafe {
         let _ = GetClientRect(hwnd, &mut rc);
     }
+    layout_for(&rc, state)
+}
+
+/// クライアント矩形から、タブ帯（#1507）を除いた本体を [`compute_layout`] で割り付ける。
+/// 描画（`paint_host`）と子の配置（`layout_of`）が同じ割り付けを引くための 1 点。
+fn layout_for(client: &RECT, state: &HostState) -> HostLayout {
     compute_layout(
-        &rc,
+        &info_view::body_client(client, state.dpi),
         state.dpi,
         state.details.as_ref().map(|d| d.rows.len()),
         state.find.as_ref().is_some_and(|f| f.is_open()),
@@ -2278,7 +2394,7 @@ unsafe fn sync_children(hwnd: HWND, state: &HostState) {
     // 本文の EDIT はテキストを映しているときだけ見せる。画像・メタ・IPreviewHandler の上に
     // 残ると、内容を覆う空の入力欄になる。
     if let Some(body) = state.text_body.as_ref() {
-        body.set_visible(state.shows_text());
+        body.set_visible(state.shows_text() && state.tab == SidePaneTab::Preview);
     }
     unsafe { layout_children(hwnd, state) };
 }
@@ -2634,6 +2750,8 @@ fn spawn_session(
     unsafe {
         let _ = GetClientRect(host, &mut rect);
     }
+    // タブ帯（#1507）の下だけをハンドラーへ渡す。
+    let rect = info_view::body_client(&rect, state.dpi);
     match HandlerSession::start(id, loader(rect), tempdir, post_done_to(host, id)) {
         Ok(session) => {
             state.active_handler = Some(HostedHandler {
@@ -2673,6 +2791,7 @@ fn on_handler_done(
     log::debug!("preview: handler done id={id} ok={ok} action={action:?}");
     match action {
         DoneAction::Show => {
+            let dpi = state.dpi;
             if let Some(h) = state.active_handler.as_mut() {
                 h.shown = true;
                 let mut rc = RECT::default();
@@ -2681,7 +2800,7 @@ fn on_handler_done(
                     let _ = GetClientRect(host, &mut rc);
                 }
                 // 生成中にペインの大きさが変わっていても合うよう、見せる前に矩形を送り直す。
-                h.session.set_bounds(rc);
+                h.session.set_bounds(info_view::body_client(&rc, dpi));
                 h.session.show();
                 // 読み込み中にペインへフォーカスが来ていたら、見せたところでハンドラーへ渡す
                 // （`WM_SETFOCUS` は見せる前には渡さないので、ここで追いつかせる）。
@@ -2767,6 +2886,63 @@ fn stop_watch_if_idle(host: HWND, state: &mut HostState) {
         unsafe {
             let _ = KillTimer(Some(host), handler_session::HANDLER_WATCH_TIMER);
         }
+    }
+}
+
+/// タブ帯のクリックで、切り替え先のタブをメイン窓へ知らせる（#1507）。
+///
+/// `WM_COMMAND` は使わない（コマンド id を起こすとコマンドパレットにも並ぶ）。切り替えの実処理
+/// （ジョブの取り消し・内容の手放し・永続化する状態の更新）は `WindowState` を持つ側が行う。
+fn post_info_pane_select(host: HWND, tab: SidePaneTab) {
+    use crate::presentation::windows::main_window::app_message::InfoPaneAction;
+    post_info_pane_action(host, InfoPaneAction::SelectTab(tab));
+}
+
+/// 詳細タブのタグのチップのクリックを、メイン窓へ知らせる（#1507）。
+///
+/// 「＋」はポップアップを開く操作だが、**ここでは開かず投函だけ**する（`&mut WindowState` を握る
+/// 経路でモーダルループへ入らない, #1725）。アンカーは「＋」の左下をスクリーン座標へ直したもの。
+fn post_info_pane_chip(host: HWND, state: &HostState, chip: info_view::ChipRect) {
+    use crate::presentation::windows::main_window::app_message::InfoPaneAction;
+    use info_view::ChipKind;
+    let tag_id = |index: usize| {
+        state
+            .info
+            .as_ref()
+            .and_then(|info| info.tags.as_ref())
+            .and_then(|section| section.tags.get(index))
+            .map(|tag| crate::domain::tag::TagId::new(tag.id.clone()))
+    };
+    let action = match chip.kind {
+        ChipKind::Open(i) => tag_id(i).map(InfoPaneAction::OpenTag),
+        ChipKind::Remove(i) => tag_id(i).map(InfoPaneAction::RemoveTag),
+        ChipKind::Add => {
+            let mut anchor = POINT {
+                x: chip.rect.left,
+                y: chip.rect.bottom,
+            };
+            // SAFETY: 有効なウィンドウハンドルと書き込み先の POINT。
+            let _ = unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(host, &mut anchor) };
+            Some(InfoPaneAction::AddTag {
+                screen_x: anchor.x,
+                screen_y: anchor.y,
+            })
+        }
+    };
+    if let Some(action) = action {
+        post_info_pane_action(host, action);
+    }
+}
+
+fn post_info_pane_action(
+    host: HWND,
+    action: crate::presentation::windows::main_window::app_message::InfoPaneAction,
+) {
+    use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
+    // SAFETY: 祖先を引くだけ。
+    let top = unsafe { GetAncestor(host, GA_ROOT) };
+    if !top.0.is_null() && top != host {
+        post_app_message(top, AppMessage::InfoPaneAction(action));
     }
 }
 
@@ -2869,12 +3045,16 @@ mod tests {
         let mut fonts = HostFonts::for_dpi(96);
         let (mono, ui) = (fonts.mono.expect("mono"), fonts.ui.expect("ui"));
         assert_eq!(font_height(mono), Some(-13));
-        assert_eq!(font_height(ui), Some(-13));
+        // UI は一覧と同じタイプランプの Body（14px, #1507）。13px はフォントリンク先の日本語だけが
+        // 膨らみ、ラベルと値の大きさが揃わなかった。
+        assert_eq!(font_height(ui), Some(-14));
 
         fonts.update_dpi(144);
-        let scaled = -(13 * 144 / 96);
-        assert_eq!(font_height(fonts.mono.expect("mono")), Some(scaled));
-        assert_eq!(font_height(fonts.ui.expect("ui")), Some(scaled));
+        assert_eq!(
+            font_height(fonts.mono.expect("mono")),
+            Some(-(13 * 144 / 96))
+        );
+        assert_eq!(font_height(fonts.ui.expect("ui")), Some(-(14 * 144 / 96)));
     }
 
     #[test]

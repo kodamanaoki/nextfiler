@@ -11,7 +11,7 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 | ペイン | 1 ペイン | `1` / `2`（左右 2 分割） / 表示メニュー「シングルペイン表示」「デュアルペイン表示」 / パレット `single-pane` `dual-pane` | `window.is_dual_pane`（既定 `false`）・設定ダイアログ「表示」 |
 | タブ | 各ペインに 1 枚 | `Ctrl+Insert` / `Ctrl+F4` / `Ctrl+PageUp` / `Ctrl+PageDown` | `window.left_tabs` / `window.right_tabs`（ローカルパスのみ） |
 | ツリービュー | **表示** | `3` / 表示メニュー「フォルダーツリー」 | `window.show_tree_view`（既定 `true`）・`window.tree_splitter_pos`・設定ダイアログ「表示」 |
-| プレビューペイン | 非表示 | `F3` / 表示メニュー「プレビュー」 | `window.preview_visible`（既定 `false`）・`window.preview_width` |
+| プレビューペイン（［詳細｜プレビュー］タブ） | 非表示 | `F3`（プレビュータブ）/ 表示メニュー「プレビュー」「詳細ペイン」/ パレット `toggle-info-pane`（詳細タブ） | `window.preview_visible`（既定 `false`）・`window.preview_width`・`window.side_pane_tab`（既定 `"preview"`） |
 | ツールバー（コマンドバー） | **表示** | 表示メニュー「ツールバー」 / パレット `toggle-toolbar` | `window.show_toolbar`（既定 `true`）・設定ダイアログ「表示」 |
 | ステータスバー | **表示** | 表示メニュー「ステータスバー」 / パレット `toggle-status-bar` | `window.show_status_bar`（既定 `true`）・設定ダイアログ「表示」 |
 
@@ -132,7 +132,7 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 
 | 種類 | 項目 | 状態の持ち主 |
 | --- | --- | --- |
-| 独立したトグル | `IDM_VIEW_TREE` / `IDM_VIEW_TOOLBAR` / `IDM_VIEW_STATUS_BAR` / `IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` / `IDM_VIEW_FLATTEN_SUBFOLDERS` / `IDM_VIEW_PREVIEW` / `IDM_VIEW_AUTO_UPDATE` / `IDM_VIEW_SUSPEND_GLOBAL_HIDE` | ウィンドウ全体（ツリー / バー 2 種 / プレビュー / 自動更新 / 常時非表示パターン）・アクティブペイン（表示モード / 平坦化表示＝カレントパスの形）・カレントフォルダー（隠しファイル） |
+| 独立したトグル | `IDM_VIEW_TREE` / `IDM_VIEW_TOOLBAR` / `IDM_VIEW_STATUS_BAR` / `IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` / `IDM_VIEW_FLATTEN_SUBFOLDERS` / `IDM_VIEW_PREVIEW` / `IDM_VIEW_INFO_PANE` / `IDM_VIEW_AUTO_UPDATE` / `IDM_VIEW_SUSPEND_GLOBAL_HIDE` | ウィンドウ全体（ツリー / バー 2 種 / プレビュー / 自動更新 / 常時非表示パターン）・アクティブペイン（表示モード / 平坦化表示＝カレントパスの形）・カレントフォルダー（隠しファイル） |
 | ペイン分割のラジオ（#1496） | `IDM_VIEW_SINGLE_PANE` / `IDM_VIEW_DUAL_PANE` | ウィンドウ全体（`PaneManager` のペイン枚数） |
 | アイコンサイズ段のラジオ（#883） | `IDM_VIEW_ICON_SIZE_MEDIUM` / `_LARGE` / `_EXTRA_LARGE` | アクティブペインのビュー |
 | グループ表示のラジオ（#880 / #1500） | `IDM_VIEW_GROUP_NONE` / `_NAME` / `_TYPE` / `_MODIFIED` / `_CREATED` / `_SIZE` | アクティブペインのビュー |
@@ -230,6 +230,12 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 - プレビューペインは `PreviewHost` を埋め込んだ子ウィンドウで、`F3` で開閉します。プレビューの
   表示先はこのペインだけです（かつては Quick Look ポップアップ（#40）が別トップレベルウィンドウで
   同じホストを敷いていましたが、#1531 でこちらへ一本化しました）。
+- ペインの上端に［詳細｜プレビュー］のタブ帯があります（#1507）。別の窓ではなく `PreviewHost` の
+  表示モードなので、幅・分割線・テーマ・DPI・`Tab` 巡回・隠すときのフォーカス返却は両タブで共通です。
+  開閉の規則は 1 本で、**コマンドのタブを映して開いているなら閉じ、それ以外はそのタブで開きます**
+  （`F3` はプレビュータブ、`toggle-info-pane` は詳細タブ。純関数 `side_pane_command`）。タブ帯の
+  クリックは開閉せずタブだけを切り替えます。詳細タブのあいだはプレビューの生成ジョブを投入しません
+  （切り替えた時点で進行中のものも捨てる）。
 - 内容はアクティブペインの選択に追随します。入口は**カーソルの移動**（`ILVN_COMMAND_TARGET_CHANGED`）と
   **一覧の差し替え**（フォルダー移動の確定点）の 2 系統です。後者が要るのは、前者の通知が表示 index の
   差分でしか飛ばず、`IDM_NAV_UP` のように移動前後で index が一致すると飛ばないためです（#1569）。

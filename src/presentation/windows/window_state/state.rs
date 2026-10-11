@@ -112,7 +112,7 @@ impl FocusedPane {
     }
 }
 
-/// 窓 1 枚ぶんの背景ジョブ通知先（#798）。10 本の trait object はいずれも**その窓の HWND**
+/// 窓 1 枚ぶんの背景ジョブ通知先（#798）。11 本の trait object はいずれも**その窓の HWND**
 /// を握る 1 つの `FileOperationWindowsNotifier` を別の顔で持つ。窓ごとに別実体なので、
 /// 窓 A のジョブの完了通知が窓 B へ届くことは構造的に無い。
 pub struct WindowNotifiers {
@@ -127,10 +127,11 @@ pub struct WindowNotifiers {
         Arc<dyn crate::application::job_manager::DuplicateNameResolvedNotifier>,
     pub folder_size: Arc<dyn crate::application::job_manager::FolderSizeNotifier>,
     pub metadata_scan: Arc<dyn crate::application::job_manager::MetadataScanNotifier>,
+    pub info_metadata: Arc<dyn crate::application::job_manager::InfoMetadataNotifier>,
 }
 
 impl WindowNotifiers {
-    /// 全 trait を実装する 1 つの通知先から 10 本の顔を作る（製品の
+    /// 全 trait を実装する 1 つの通知先から 11 本の顔を作る（製品の
     /// `FileOperationWindowsNotifier` はこの形）。
     pub fn from_one<T>(notifier: Arc<T>) -> Self
     where
@@ -144,6 +145,7 @@ impl WindowNotifiers {
             + crate::application::job_manager::DuplicateNameResolvedNotifier
             + crate::application::job_manager::FolderSizeNotifier
             + crate::application::job_manager::MetadataScanNotifier
+            + crate::application::job_manager::InfoMetadataNotifier
             + 'static,
     {
         Self {
@@ -156,7 +158,8 @@ impl WindowNotifiers {
             shortcut_resolved: notifier.clone(),
             duplicate_name_resolved: notifier.clone(),
             folder_size: notifier.clone(),
-            metadata_scan: notifier,
+            metadata_scan: notifier.clone(),
+            info_metadata: notifier,
         }
     }
 }
@@ -237,6 +240,9 @@ pub struct WindowServices {
     /// 他のジョブと違い `JobManager` の構築には渡さず、投入のたびに
     /// `JobManager::request_metadata_scan` へ渡す。
     pub metadata_scan_notifier: Arc<dyn crate::application::job_manager::MetadataScanNotifier>,
+    /// 詳細タブのメタデータ読み取り（`InfoMetadataJob`, #1507）の完了通知先。`WM_APP` で UI スレッドへ
+    /// 運ぶ。`metadata_scan_notifier` と同じく投入のたびに `request_info_metadata` へ渡す。
+    pub info_metadata_notifier: Arc<dyn crate::application::job_manager::InfoMetadataNotifier>,
     /// 可視範囲ロール解決のバックエンド（既定は `SHGetFileInfoW` ベース）。
     /// `RolesUpdater` から `JobManager::request_role_resolve` 経由で呼ばれる。
     pub role_resolver: Arc<dyn RoleResolver>,

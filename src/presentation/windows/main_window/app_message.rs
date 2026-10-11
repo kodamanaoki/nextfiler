@@ -11,9 +11,9 @@
 //! 揃うため、送信失敗時の自己回収が monomorphic な 1 本で済み、キャスト型消去の危険が消える。
 
 use crate::application::job_manager::{
-    DuplicateNameResolvedPayload, FolderSizeUpdate, JobId, ListDirCompletion, ListDirPartial,
-    MetadataScanCompletion, PreviewReadyPayload, RoleResolvedPayload, ShortcutResolvedPayload,
-    SortDoneCompletion, TreeExpansionCompletion,
+    DuplicateNameResolvedPayload, FolderSizeUpdate, InfoMetadataPayload, JobId, ListDirCompletion,
+    ListDirPartial, MetadataScanCompletion, PreviewReadyPayload, RoleResolvedPayload,
+    ShortcutResolvedPayload, SortDoneCompletion, TreeExpansionCompletion,
 };
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
@@ -49,6 +49,8 @@ pub enum AppMessage {
     MetadataScanned(MetadataScanCompletion),
     /// 選択ファイルのプレビュー生成完了（#795）。`target` の世代が現在の選択と一致するときだけ採用する。
     PreviewReady(PreviewReadyPayload),
+    /// 詳細タブの選択項目メタデータの読み取り完了（#1507）。`target` の世代が現在と一致するときだけ採用する。
+    InfoMetadataReady(InfoMetadataPayload),
     /// リンクファイル（`.lnk` / `.url`）の参照先解決完了（#1054 / #1055 / #1062）。フォルダーと
     /// クラウドの場所はペイン内で遷移し、リンク切れは通知する。ファイル参照先の扱いは種別で
     /// 分かれ、`.lnk` は引数・作業ディレクトリを保つためリンク自体をシェルへ渡す（リモート FS
@@ -528,6 +530,9 @@ pub enum AppMessage {
     /// `handle_preview_ready` の時点ではまだ何も映っていない。実際の内容が映ったこの時点から
     /// スライドショーの間隔を数え直す。投函するのはプレビューホスト（`WindowState` を持たない）。
     PreviewHandlerSettled,
+    /// 詳細ペイン（サイドペインのタブ帯・詳細タブ）での操作（#1507）。投函するのはプレビュー
+    /// ホスト（`WindowState` を持たない）で、実処理はメインウィンドウが `PreviewController` で行う。
+    InfoPaneAction(InfoPaneAction),
     SettingsChanged,
     /// マウスジェスチャ・ダブルクリックから、`[keybindings]` 系で名指しされたユーザー定義コマンド
     /// を実行する（#1344 / #1409）。
@@ -637,6 +642,19 @@ pub struct UserNotification {
     /// `AppError` を持たない通知はトーストで済ませてよいかの判断材料が無いので、出し方を
     /// 変えずに投函だけを挟む。
     pub severity: Option<crate::domain::error::ErrorSeverity>,
+}
+
+/// [`AppMessage::InfoPaneAction`] が運ぶ操作（#1507）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InfoPaneAction {
+    /// タブ帯のタブがクリックされた。
+    SelectTab(crate::domain::config::SidePaneTab),
+    /// 詳細タブのタグのチップ本体がクリックされた（そのタグの集約 `tag://{id}` へ移動）。
+    OpenTag(crate::domain::tag::TagId),
+    /// チップの「×」がクリックされた（詳細タブの対象から手動付与を外す）。
+    RemoveTag(crate::domain::tag::TagId),
+    /// 「＋」がクリックされた。ポップアップの左上に使うスクリーン座標（「＋」の左下）。
+    AddTag { screen_x: i32, screen_y: i32 },
 }
 
 /// [`AppMessage::TabMenuCommand`] が運ぶ操作（#1734）。基準タブは同メッセージが別に運ぶ。

@@ -78,17 +78,156 @@ impl TagController {
     pub fn selected_targets(state: &WindowState) -> Vec<TagTarget> {
         let idx = state.ui.pane_manager.active_pane_index();
         let pane = &state.ui.pane_manager.panes[idx];
-        let current = pane.get_current_path().clone();
+        Self::targets_from_items(pane.get_current_path(), pane.get_selected_file_items())
+    }
+
+    /// 項目列（`current` を表示中のもの）から付け外しの対象を作る（重複なし・並びは保つ）。
+    /// [`selected_targets`](Self::selected_targets) と詳細タブ（[`details_targets`](Self::details_targets)）が
+    /// 同じ導出を通るための 1 か所。
+    fn targets_from_items(current: &VirtualPath, items: Vec<FileItem>) -> Vec<TagTarget> {
         let mut targets: Vec<TagTarget> = Vec::new();
-        for item in pane.get_selected_file_items() {
-            if let Some(key) = item_identity_key(&current, &item)
+        for item in items {
+            if let Some(key) = item_identity_key(current, &item)
                 && !targets.iter().any(|t| t.key == key)
             {
-                let scope = scope_witness(&current, &item);
+                let scope = scope_witness(current, &item);
                 targets.push(TagTarget { key, scope, item });
             }
         }
         targets
+    }
+
+    /// 項目 1 件の付け外しの対象（キー・証人の導出は [`selected_targets`](Self::selected_targets) と同じ）。
+    /// `..` と、覚えられない場所の項目は `None`。
+    pub fn target_for_item(current: &VirtualPath, item: &FileItem) -> Option<TagTarget> {
+        if item.file_type == crate::domain::FileType::ParentDir {
+            return None;
+        }
+        Self::targets_from_items(current, vec![item.clone()])
+            .into_iter()
+            .next()
+    }
+
+    /// 詳細タブ（#1507）がタグを出す・操作する対象。詳細タブが出している対象と同じ——マーク 2 件以上は
+    /// そのマーク全部、それ以外はカーソル行（`..` 除外）。何も無い（現在のフォルダーを出している）・
+    /// タグ機能が使えない・ごみ箱の中なら空。
+    ///
+    /// **マークが 1 件でカーソルが別の行にあるとき、およびマーク 2 件以上のままプレビュー送りの
+    /// 着地行にカーソルが居るときは空**にする。詳細はカーソル行を出すが、
+    /// 「＋」のポップアップが対象にする [`selected_targets`](Self::selected_targets) はマークの行で、
+    /// 出している行と操作される行が食い違うため。
+    pub fn details_targets(state: &WindowState, pane_index: usize) -> Vec<TagTarget> {
+        if !state.ui.tags.is_active() {
+            return Vec::new();
+        }
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return Vec::new();
+        };
+        let current = pane.get_current_path();
+        if current.is_recycle_bin() {
+            return Vec::new();
+        }
+        // 送りの着地行（#2430）にカーソルが居るあいだ、詳細はマークが残っていても着地行を出す。
+        // そこでマークの共通タグを出すと、表示している行と「×」「＋」が操作する行（マーク）が
+        // 食い違う（PR#2610 レビュー P2）——マーク 1 件＋カーソル別行と同じく出さない。
+        let on_advanced_row = super::PreviewController::on_advanced_row(state, pane_index);
+        let marked = pane.get_marked_file_items();
+        if marked.len() >= 2 {
+            if on_advanced_row {
+                return Vec::new();
+            }
+            return Self::targets_from_items(current, marked);
+        }
+        let Some(lv) = pane.active_tab().list_view.as_ref() else {
+            return Vec::new();
+        };
+        let Some(target) = lv
+            .get_focused_item_index()
+            .and_then(|index| lv.item_at(index as usize))
+            .and_then(|item| Self::target_for_item(current, &item))
+        else {
+            return Vec::new();
+        };
+        match marked.first() {
+            Some(mark)
+                if item_identity_key(current, mark).as_deref() != Some(target.key.as_str()) =>
+            {
+                Vec::new()
+            }
+            _ => vec![target],
+        }
+    }
+
+    /// 詳細タブに並べるタグと、各タグの「×」を出すか（#1507）。
+    ///
+    /// 単一は付いているタグ全部（手動＋ルール）、複数は**全対象に付いているタグだけ**（共通タグ）。
+    /// 「×」は [`menu_state`](Self::menu_state) と同じ判定——チェック済みかつ押せるときだけ。
+    /// ルール由来のみのタグに出すと、押しても見た目が変わらず手動付与だけが消える（#1455）。
+    pub fn details_tags(state: &WindowState, targets: &[TagTarget]) -> Vec<(Tag, bool)> {
+        let Some(store) = state.ui.tags.store() else {
+            return Vec::new();
+        };
+        let Some((first, rest)) = targets.split_first() else {
+            return Vec::new();
+        };
+        let mut common = store.tags_for_item(&first.key, first.scope.as_deref(), &first.item);
+        for target in rest {
+            if common.is_empty() {
+                break;
+            }
+            let ids: Vec<TagId> = store
+                .tags_for_item(&target.key, target.scope.as_deref(), &target.item)
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+            common.retain(|t| ids.contains(&t.id));
+        }
+        common
+            .into_iter()
+            .map(|tag| {
+                let menu = menu_state_for(store.as_ref(), targets, &tag.id);
+                let removable = menu.checked && menu.enabled;
+                (tag, removable)
+            })
+            .collect()
+    }
+
+    /// 詳細タブのチップの「×」。詳細タブの対象（[`details_targets`](Self::details_targets)）の
+    /// **全部**から、そのタグの手動付与を外す。履歴には積まない（トグルと同じ。付け直せる）。
+    ///
+    /// 押せるのは「外すと見た目が変わる」タグだけ（[`details_tags`](Self::details_tags)）だが、
+    /// 押した後に状態が動いている（別の経路で付け外しされた）かもしれないので、付いていない対象は
+    /// `unassign` が `false` を返して何も起きない。
+    pub fn handle_unassign_tag(state: &mut WindowState, tag: &TagId) {
+        let Some(store) = state.ui.tags.store().cloned() else {
+            return;
+        };
+        let idx = state.ui.pane_manager.active_pane_index();
+        let mut changed = false;
+        for TagTarget { key, .. } in Self::details_targets(state, idx) {
+            changed |= store.unassign(&key, tag);
+        }
+        if changed {
+            Self::persist_and_refresh(state);
+        }
+    }
+
+    /// 詳細タブのチップ本体: そのタグの集約（`tag://{id}`）へアクティブペインを移動する。
+    /// ツリーの「タグ」節・パンくずと同じ [`NavigationController::navigate_to_path`]（ロック中の
+    /// タブは新規タブへ迂回する）。
+    ///
+    /// [`NavigationController::navigate_to_path`]: super::NavigationController::navigate_to_path
+    pub fn open_tag(state: &mut WindowState, window: HWND, tag: &TagId) {
+        let idx = state.ui.pane_manager.active_pane_index();
+        super::NavigationController::navigate_to_path(
+            state,
+            window,
+            idx,
+            VirtualPath::TagQuery {
+                id: tag.as_str().to_string(),
+            },
+            None,
+        );
     }
 
     /// メニューに並べるタグ 1 件の見え方（#1455）。
@@ -305,6 +444,19 @@ impl TagController {
     ///
     /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
     pub unsafe fn open_quick_popup(window: HWND) {
+        unsafe { Self::open_quick_popup_at(window, None) }
+    }
+
+    /// [`open_quick_popup`](Self::open_quick_popup) の本体。`anchor` はポップアップの左上の
+    /// スクリーン座標で、`None` ならアクティブな一覧の近く（`popup_host::active_list_anchor`）。
+    /// 詳細タブの「＋」（#1507）は自分の左下を渡す。対象は常に
+    /// [`selected_targets`](Self::selected_targets)（右クリックの「タグ」と同じ）。
+    ///
+    /// # Safety
+    ///
+    /// [`open_quick_popup`](Self::open_quick_popup) と同じ。**`&mut WindowState` を握ったまま
+    /// 呼ばない**（#1725）——呼び出し側は投函されたメッセージの処理から呼ぶ。
+    pub unsafe fn open_quick_popup_at(window: HWND, anchor: Option<(i32, i32)>) {
         unsafe {
             popup_host::with_state(
                 window,
@@ -316,7 +468,8 @@ impl TagController {
                             return None;
                         }
                     };
-                    let anchor = popup_host::active_list_anchor(state, window);
+                    let anchor =
+                        anchor.unwrap_or_else(|| popup_host::active_list_anchor(state, window));
                     let builder = Self::build_quick_menu(state, &targets)?;
                     Some(PopupRequest::new(builder, window, anchor))
                 },
@@ -850,6 +1003,8 @@ impl TagController {
             let _ = super::NavigationController::refresh_pane(state, i, None);
         }
         super::TreeController::refresh_tag_section(state);
+        // 詳細タブ（#1507）のチップも追従させる。付け外しは全部ここを通る。
+        super::PreviewController::refresh_info(state);
     }
 }
 

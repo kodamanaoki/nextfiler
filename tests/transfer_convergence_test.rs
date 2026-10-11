@@ -69,7 +69,7 @@ const TRANSFER_REQUESTS: [&str; 4] = [
 /// どちらかへ分類しないと通らない**——4 つの綴りを決め打ちしただけでは、新しい転送系ジョブが
 /// 生えたときに投入地点の検査が黙って素通りする（それでは「4 本目が生えたら赤になる」という
 /// この検査の触れ込みが嘘になる）。
-const NON_TRANSFER_REQUESTS: [&str; 43] = [
+const NON_TRANSFER_REQUESTS: [&str; 44] = [
     // 読み取り・解決だけで、何も作らない。
     "request_cancel",
     "request_list_directory",
@@ -81,6 +81,8 @@ const NON_TRANSFER_REQUESTS: [&str; 43] = [
     "request_sort",
     "request_apply_view_props",
     "request_preview",
+    // 詳細タブ（#1507）のメタデータ読み取り。プロパティを読むだけで何も運ばない。
+    "request_info_metadata",
     "request_file_hashes",
     "request_folder_size",
     "request_duplicate_scan",

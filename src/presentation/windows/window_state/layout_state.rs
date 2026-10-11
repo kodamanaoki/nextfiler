@@ -33,6 +33,9 @@ pub struct LayoutState {
     pub preview_visible: bool,
     /// プレビューペインの幅（96 DPI 論理ピクセル）。レイアウト時に DPI スケールして使う。
     pub preview_width_px: i32,
+    /// サイドペインが映しているタブ（#1507）。表示/非表示（`preview_visible`）とは独立で、
+    /// 閉じても保つ。永続化は `WindowConfig::side_pane_tab`。
+    pub side_pane_tab: crate::domain::config::SidePaneTab,
     /// プレビューペイン左端 splitter をドラッグ中か（#796）。ツリー/ペイン splitter と同型。
     pub is_dragging_preview_splitter: bool,
     /// プレビュー要求の世代（#795）。選択変更のたびに増やし、遅延到着した結果を破棄する。
@@ -54,6 +57,25 @@ pub struct LayoutState {
     /// 直前にプレビューへ出した対象（#1569）。`PreviewController::update_for_selection` が
     /// 「同じものを出し直さない」判定に使う。
     pub preview_shown: Option<PreviewShown>,
+    /// 詳細タブ（#1507）のメタデータ読み取りの世代。投入・取り消しのたびに進め、遅延到着した結果を
+    /// 破棄する。プレビューの世代（`preview_generation`）とは独立（詳細タブはプレビューを作らない）。
+    pub info_generation: PreviewTarget,
+    /// 現在投入中のメタデータ読み取りジョブ（#1507）。取り消すために保持する。
+    pub info_in_flight: Option<JobId>,
+    /// 投入済み（結果待ち）の対象。完了結果にキーを結び付けるのと、同じ対象を再投入しないために使う。
+    pub info_pending: Option<InfoKey>,
+    /// 読み取り済みのメタデータ。`ItemMetadata` が空でも「読み終えた」を表す（空を持たないと
+    /// 値の無い項目は描き直しのたびに再投入される）。
+    pub info_metadata: Option<(InfoKey, crate::domain::item_metadata::ItemMetadata)>,
+    /// 詳細タブとして直近にホストへ渡した内容（#1507）。ホストの窓は描画の外から読めないので、
+    /// 「何を渡したか」の観測点を兼ねる（タグの付け外しが詳細へ届いたかをテストで読む）。
+    /// 詳細タブを離れたら `None`。
+    pub info_view: Option<crate::presentation::components::preview_host::InfoView>,
+    /// 詳細タブが直近に組んだものの同一性（#1507）。`show_info` は同じ同一性なら何もしない——
+    /// 2 件以上マーク中にカーソルを動かすたびに、全マーク行の走査とタグ照合を回さないため。
+    /// 組み直したい経路（タグの付け外し・メタデータの到着・ロケールとテーマの変更・タブの切替・
+    /// ペインを閉じる）は `None` に落としてから呼ぶ。
+    pub info_shown: Option<InfoShown>,
     /// プレビュー送り（#1408）・スライドショー（#2015）が着地した行の実体パス（#2430）。
     ///
     /// 2 件以上マークしているとプレビューはダイジェストを出すが、送りはマークを残したまま
@@ -189,6 +211,51 @@ pub enum PreviewShown {
     CurrentFolder { url: String, item_count: usize },
 }
 
+/// 詳細タブ（#1507）のメタデータが「どの一覧の・どの項目のものか」の同一性。
+///
+/// 一覧の同一性（現在フォルダーの正規化 URL）を含める——項目の `path` だけでは、接続情報を持たない FS
+/// （SFTP/FTP のリモート絶対パス）で別ホストの同名項目と衝突する。更新日時とサイズに加えて `path`
+/// も含めるのは、リネームが更新日時を保つため（#1385）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InfoKey {
+    pub folder_url: String,
+    pub path: std::path::PathBuf,
+    pub size: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// 詳細タブが「いま何を出しているか」の同一性（#1507）。比較キーを作る段階で行を走査しない
+/// （マークの集合は世代 `check_epoch` で見る）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InfoShown {
+    /// 映しているペイン。
+    pub pane: usize,
+    /// そのペインのアクティブタブの一覧。
+    pub view_id: crate::application::roles_updater::ViewId,
+    /// 現在フォルダーの正規化 URL（接続情報を持たない FS の同名項目を取り違えない。`InfoKey` と同じ理由）。
+    pub folder_url: String,
+    pub shape: InfoShape,
+}
+
+/// [`InfoShown`] の「出しているもの」の形。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InfoShape {
+    /// 対象なし／`..`: 現在のフォルダー。
+    Folder,
+    /// カーソル行 1 件。マークの世代も含める（マーク 1 件がカーソル行と別かでタグの対象が変わる）。
+    Item {
+        path: std::path::PathBuf,
+        size: u64,
+        modified: Option<std::time::SystemTime>,
+        /// 属性・作成日時も詳細に出す値。属性の変更（`A`）は更新日時を動かさないので鍵に要る。
+        attributes: u32,
+        created: Option<std::time::SystemTime>,
+        mark_epoch: u64,
+    },
+    /// マーク 2 件以上。集合の世代で見る（カーソルの移動では変わらない）。
+    Multi { mark_epoch: u64 },
+}
+
 /// 再デコード用に保持するテキストプレビューの素材（#1361）。
 #[derive(Clone)]
 pub struct PreviewTextSource {
@@ -223,12 +290,19 @@ impl Default for LayoutState {
             preview_visible: false,
             // 96 DPI 論理ピクセルでの既定幅（Explorer のプレビュー相当）。
             preview_width_px: 320,
+            side_pane_tab: crate::domain::config::SidePaneTab::Preview,
             is_dragging_preview_splitter: false,
             preview_generation: PreviewTarget(0),
             preview_in_flight: None,
             preview_text_source: None,
             preview_encoding_override: None,
             preview_shown: None,
+            info_generation: PreviewTarget(0),
+            info_in_flight: None,
+            info_pending: None,
+            info_metadata: None,
+            info_view: None,
+            info_shown: None,
             preview_advanced_to: None,
             preview_request: None,
             preview_deferred: None,

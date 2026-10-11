@@ -5,6 +5,7 @@ use super::{
     disk_space, file_operation_controller::FileOperationController, state::FocusedPane,
     tree_controller::TreeController, view_settings_controller::ViewSettingsController,
 };
+use crate::domain::config::SidePaneTab;
 use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::BreadcrumbBarOperation;
@@ -754,6 +755,7 @@ impl StatusUiController {
             show_hidden: false,
             flattened: false,
             preview_visible: false,
+            info_pane_visible: false,
             auto_update_paused: false,
             global_hide_suspended: false,
             filter_held: false,
@@ -802,7 +804,12 @@ impl StatusUiController {
                 .panes
                 .get(state.ui.pane_manager.active_pane_index())
                 .is_some_and(|p| p.get_current_path().is_flattened_search()),
-            preview_visible: state.ui.layout_state.preview_visible,
+            // サイドペインは一つの器を二つのコマンドが開閉する（#1507）。チェックは「開いていて、
+            // かつそのタブを映している」側だけに付ける。
+            preview_visible: state.ui.layout_state.preview_visible
+                && state.ui.layout_state.side_pane_tab == SidePaneTab::Preview,
+            info_pane_visible: state.ui.layout_state.preview_visible
+                && state.ui.layout_state.side_pane_tab == SidePaneTab::Details,
             // 自動更新の一時停止（#1375）。ウィンドウ全体の状態で、読み取りに FS も config も
             // 触らない（ホットパスの `command_context` へ入れても安全ではあるが、他のトグルと
             // 同じくメニューを開くときだけ埋める）。
@@ -909,6 +916,27 @@ mod tests {
         let contexts = toolbar.contexts.clone();
         state.ui.ui_components.toolbar = Some(Box::new(toolbar));
         contexts
+    }
+
+    /// サイドペインのチェックは「開いていて、そのタブを映している」側だけに付く（#1507）。
+    /// 閉じていれば両方外れ、詳細タブなら詳細だけ、プレビュータブならプレビューだけが付く。
+    #[test]
+    fn the_side_pane_check_follows_the_tab_it_shows() {
+        let mut state = create_test_state();
+        let ctx = |s: &WindowState| {
+            let c = StatusUiController::menu_command_context(s);
+            (c.preview_visible, c.info_pane_visible)
+        };
+
+        state.ui.layout_state.preview_visible = false;
+        state.ui.layout_state.side_pane_tab = SidePaneTab::Details;
+        assert_eq!(ctx(&state), (false, false), "閉じていればどちらも外れる");
+
+        state.ui.layout_state.preview_visible = true;
+        assert_eq!(ctx(&state), (false, true));
+
+        state.ui.layout_state.side_pane_tab = SidePaneTab::Preview;
+        assert_eq!(ctx(&state), (true, false));
     }
 
     /// **チェック表示にしか使わない**トグル状態（#1266）を運ぶのはメニュー用の文脈だけで、
