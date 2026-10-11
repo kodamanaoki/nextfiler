@@ -126,6 +126,8 @@ impl WindowState {
             shortcut_resolved: shortcut_resolved_notifier,
             duplicate_name_resolved: duplicate_name_resolved_notifier,
             folder_size: folder_size_notifier,
+            // 互換コンストラクタはテスト専用で、完了通知を窓へ運ぶ必要が無い。
+            metadata_scan: Arc::new(crate::application::job_manager::NoopMetadataScanNotifier),
         };
         Self::with_shared(config, shared, notifiers, WindowOpen::Startup)
     }
@@ -437,6 +439,7 @@ impl WindowState {
             shortcut_resolved_notifier: notifiers.shortcut_resolved,
             duplicate_name_resolved_notifier: notifiers.duplicate_name_resolved,
             folder_size_notifier: notifiers.folder_size,
+            metadata_scan_notifier: notifiers.metadata_scan,
             role_resolver: Arc::new(
                 crate::infrastructure::system_icon::DefaultRoleResolver::new(icon_tuning.clone()),
             ),
@@ -445,6 +448,7 @@ impl WindowState {
             ),
             sync_status_resolver: Arc::new(crate::infrastructure::sync_status::SyncStatusResolver),
             zone_id_resolver: Arc::new(crate::infrastructure::zone_identifier::ZoneIdResolver),
+            metadata_resolver: Arc::new(crate::infrastructure::item_metadata::MetadataResolver),
             overlay_providers: Arc::new(build_overlay_providers()),
             preview_resolver: Arc::new(
                 crate::infrastructure::preview_resolver::NativePreviewResolver::new(),

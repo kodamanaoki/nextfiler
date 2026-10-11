@@ -30,6 +30,7 @@ pub mod archive_format;
 pub mod archive_identity;
 pub mod archive_provider;
 pub mod internet_shortcut;
+pub mod item_metadata;
 pub mod jump_list;
 pub mod link;
 pub mod live_search;

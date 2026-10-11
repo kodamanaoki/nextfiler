@@ -393,6 +393,17 @@ impl ItemListView {
         model.for_each_unfiltered(f);
     }
 
+    /// フィルターを無視した全項目を安定 ID（source index）つきで回す（#1385）。
+    pub fn for_each_unfiltered_item_with_id(&self, f: &mut dyn FnMut(usize, &FileItem)) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let Some(model) = state.model.as_deref() else {
+            return;
+        };
+        model.for_each_unfiltered_with_id(f);
+    }
+
     pub fn for_each_item(&self, f: &mut dyn FnMut(usize, usize, &FileItem)) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -550,6 +561,41 @@ impl ItemListView {
                 return false;
             };
             reordered = flat.set_measured_sizes(sizes.iter().copied());
+            reordered
+        });
+        reordered
+    }
+
+    /// まだメタデータを走査していない行の安定 ID（#1385）。フラットモデル以外では空。
+    pub fn unscanned_metadata_ids(&self) -> Vec<usize> {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return Vec::new();
+        };
+        state
+            .model
+            .as_deref()
+            .and_then(|m| m.as_flat())
+            .map(|flat| flat.unscanned_metadata_ids())
+            .unwrap_or_default()
+    }
+
+    /// 全件走査（#1385）で読んだメタデータを比較キーへ載せる。`entries` は `(安定 ID, 値)`。
+    /// **表示順が変わったら `true`**（＝現在のソートにメタデータを含んでいた）。行が動いたときの
+    /// 選択・フォーカス・スクロールの追従は [`apply_measured_sizes`](Self::apply_measured_sizes) と
+    /// 同じで、動かなければ後始末を一切しない。フラットモデル以外（ツリー）では何もしない。
+    pub fn apply_item_metadata(
+        &self,
+        entries: &[(
+            usize,
+            Option<std::sync::Arc<crate::domain::item_metadata::ItemMetadata>>,
+        )],
+    ) -> bool {
+        let mut reordered = false;
+        self.reorder_with_selection(|model| {
+            let Some(flat) = model.as_flat_mut() else {
+                return false;
+            };
+            reordered = flat.set_item_metadata(entries.iter().cloned());
             reordered
         });
         reordered

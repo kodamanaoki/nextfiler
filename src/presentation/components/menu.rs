@@ -239,6 +239,14 @@ define_menu_ids! {
     IDM_VIEW_COL_ZONE;
     /// ファイルタグの「タグ」列（#1317）。既定非表示で、ここから出し入れする。
     IDM_VIEW_COL_TAGS;
+    /// 項目メタデータの列（#1385）。いずれも既定非表示で、ここから出し入れする。値は 6 列とも
+    /// `RoleKind::Metadata` の 1 回の読み取りで揃う。
+    IDM_VIEW_COL_DATE_TAKEN;
+    IDM_VIEW_COL_DIMENSIONS;
+    IDM_VIEW_COL_TITLE;
+    IDM_VIEW_COL_ARTIST;
+    IDM_VIEW_COL_ALBUM;
+    IDM_VIEW_COL_PAGES;
     /// 右クリックした 1 列の幅を内容へ合わせる（オートフィット、#1499）。
     ///
     /// **どの列かはコマンド id では運ばない。** 対象列はメニューを開いた時点の座標から決まる

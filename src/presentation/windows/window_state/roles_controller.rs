@@ -34,6 +34,21 @@ pub(crate) fn resolves_as_virtual(path: &Path) -> bool {
         || crate::infrastructure::win32_path::has_shell_unaddressable_component(path)
 }
 
+/// 1 項目のメタデータ（#1385）を、6 列すべてのセルテキスト側テーブルへ配る。値の無い列は空文字で、
+/// エントリを作らない扱いの空セルになる。
+///
+/// 可視範囲の解決結果（[`RolesController::handle_role_resolved`]）と全件走査の結果
+/// （`MetadataSortController::handle_scanned`）が**同じ関数を通る**ための共有点。
+pub(crate) fn apply_metadata_cells(
+    lv: &dyn crate::presentation::components::specs::ListViewOperation,
+    stable_id: usize,
+    metadata: Option<&crate::domain::item_metadata::ItemMetadata>,
+) {
+    for (column, field) in crate::presentation::itemviews::columns::METADATA_COLUMNS {
+        lv.apply_resolved_cell_text(stable_id, column, metadata_cell_text(field, metadata));
+    }
+}
+
 /// ビューの 1 行から、解決層へ登録する [`RoleItem`](crate::application::roles_updater::RoleItem)
 /// を作る。セクション見出しの一覧（クラウド `cloud://` #656 / タグ `tag://` #1318）の行は
 /// SVG アイコン適用済みなので `None`（解決対象外。フォルダーアイコンで上書きされるのを防ぐ）。
@@ -47,7 +62,7 @@ pub(crate) fn resolves_as_virtual(path: &Path) -> bool {
 ///
 /// `thumb_size` はこのビューのサムネイル要求サイズ（実 px, #883）。同じ一覧の中でサイズが混ざると
 /// 行ごとに解像度が変わるため、`is_virtual` と同じくここを唯一の決定点にする。
-fn build_role_item(
+pub(crate) fn build_role_item(
     stable_id: usize,
     item: &crate::domain::FileItem,
     current: &crate::domain::virtual_path::VirtualPath,
@@ -97,6 +112,7 @@ struct RoleResolvers {
     thumbnail: std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
     sync_status: std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
     zone_id: std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
+    metadata: std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
 }
 
 impl RoleResolvers {
@@ -106,6 +122,7 @@ impl RoleResolvers {
             thumbnail: state.services.thumbnail_resolver.clone(),
             sync_status: state.services.sync_status_resolver.clone(),
             zone_id: state.services.zone_id_resolver.clone(),
+            metadata: state.services.metadata_resolver.clone(),
         }
     }
 
@@ -119,6 +136,7 @@ impl RoleResolvers {
             RoleKind::Thumbnail => self.thumbnail.clone(),
             RoleKind::SyncStatus => self.sync_status.clone(),
             RoleKind::ZoneId => self.zone_id.clone(),
+            RoleKind::Metadata => self.metadata.clone(),
         }
     }
 }
@@ -137,10 +155,18 @@ pub(crate) fn column_roles_wanted(
     if mode != ViewMode::List {
         return Vec::new();
     }
-    visible_columns
+    // 6 つのメタデータ列（#1385）は同じ `RoleKind::Metadata` を要求する。重複したまま渡すと
+    // 同じ種別が何度も並ぶので、最初の出現の順を保ったまま除く。
+    let mut wanted = Vec::new();
+    for kind in visible_columns
         .iter()
         .filter_map(|c| crate::presentation::itemviews::columns::resolved_role(*c))
-        .collect()
+    {
+        if !wanted.contains(&kind) {
+            wanted.push(kind);
+        }
+    }
+    wanted
 }
 
 /// 解決済みの同期状態を「状態」列のセルテキストへ整形する（#1105）。
@@ -163,6 +189,38 @@ pub(crate) fn sync_status_cell_text(
 pub(crate) fn zone_cell_text(zone: Option<crate::domain::zone_identifier::ZoneId>) -> String {
     zone.map(|z| crate::infrastructure::i18n::tr(z.label_key()))
         .unwrap_or_default()
+}
+
+/// 解決済みのメタデータを、メタデータ列 `field` のセルテキストへ整形する（#1385）。
+///
+/// 値の無いフィールド（`None` やフィールドが空）は空文字＝空セル。日時は更新日時列と同じ書式
+/// （`%Y/%m/%d %H:%M`）のローカル時刻。画像サイズは幅と高さが**両方**あるときだけ
+/// `{w} × {h}`（U+00D7）、アーティストは複数値を `"; "` で連ねる。
+pub(crate) fn metadata_cell_text(
+    field: crate::domain::item_metadata::MetadataField,
+    m: Option<&crate::domain::item_metadata::ItemMetadata>,
+) -> String {
+    use crate::domain::item_metadata::MetadataField;
+    let Some(m) = m else {
+        return String::new();
+    };
+    match field {
+        MetadataField::DateTaken => m
+            .date_taken
+            .map(|t| {
+                let dt: chrono::DateTime<chrono::Local> = t.into();
+                dt.format("%Y/%m/%d %H:%M").to_string()
+            })
+            .unwrap_or_default(),
+        MetadataField::Dimensions => match (m.width, m.height) {
+            (Some(w), Some(h)) => format!("{w} \u{00D7} {h}"),
+            _ => String::new(),
+        },
+        MetadataField::Title => m.title.clone().unwrap_or_default(),
+        MetadataField::Artist => m.artists.join("; "),
+        MetadataField::Album => m.album.clone().unwrap_or_default(),
+        MetadataField::PageCount => m.page_count.map(|n| n.to_string()).unwrap_or_default(),
+    }
 }
 
 pub struct RolesController;
@@ -649,6 +707,15 @@ impl RolesController {
                     );
                     Vec::new()
                 }
+                // 項目メタデータ（#1385）。1 回の読み取り結果を 6 列すべてのセルテキスト側テーブルへ
+                // 配る。値の無い列は空文字で、エントリを作らない扱いの空セルになる。
+                (
+                    crate::application::roles_updater::RoleKind::Metadata,
+                    crate::application::roles_updater::RoleValue::Metadata(metadata),
+                ) => {
+                    apply_metadata_cells(lv.as_ref(), index, metadata.as_deref());
+                    Vec::new()
+                }
                 // kind と value の不整合（フォールバック等）は破棄。
                 _ => Vec::new(),
             }
@@ -670,6 +737,9 @@ impl RolesController {
         state: &mut WindowState,
         view_id: crate::application::roles_updater::ViewId,
     ) {
+        // メタデータ全件走査（#1385）も同じタブの後始末。タブが既に取り除かれた経路では呼び出し側が
+        // 取り除く前に `cancel_for_view` を呼ぶ。
+        super::MetadataSortController::cancel_for_view(state, view_id);
         let Some(jm) = state.services.job_manager.as_ref() else {
             state.ui.roles_updater.clear(view_id, |_| {});
             return;
@@ -944,6 +1014,161 @@ mod tests {
                 index: 2,
                 kind: RoleKind::SyncStatus,
                 value: RoleValue::SyncStatus(None),
+            },
+        );
+        assert!(cells.lock().unwrap().is_empty());
+    }
+
+    /// メタデータ列を複数出していても、要求されるロール種別は 1 つだけ（#1385）。6 列が同じ
+    /// `RoleKind::Metadata` を要求するため、重複を除かないと同じ種別が列の数だけ並ぶ。他の
+    /// 非同期解決列との並びは可視順（最初の出現）を保つ。
+    #[test]
+    fn column_roles_wanted_dedups_metadata_kind() {
+        use crate::application::roles_updater::RoleKind;
+        let cols = [
+            columns::NAME,
+            columns::TITLE,
+            columns::ARTIST,
+            columns::STATUS,
+            columns::PAGES,
+        ];
+        assert_eq!(
+            column_roles_wanted(ViewMode::List, &cols),
+            vec![RoleKind::Metadata, RoleKind::SyncStatus]
+        );
+        assert_eq!(
+            column_roles_wanted(ViewMode::Grid, &cols),
+            Vec::new(),
+            "グリッドには列が無い"
+        );
+    }
+
+    /// 各フィールドの整形（#1385）。日時は更新日時列と同じ `%Y/%m/%d %H:%M` のローカル時刻、
+    /// 画像サイズは両方そろったときだけ `16 × 8`、アーティストは `; ` 連結、値なしは空文字。
+    #[test]
+    fn metadata_cell_text_formats_each_field() {
+        use crate::domain::item_metadata::{ItemMetadata, MetadataField};
+        use chrono::TimeZone;
+        let taken: std::time::SystemTime = chrono::Local
+            .with_ymd_and_hms(2021, 5, 6, 7, 8, 9)
+            .single()
+            .expect("unambiguous local time")
+            .into();
+        let m = ItemMetadata {
+            date_taken: Some(taken),
+            width: Some(16),
+            height: Some(8),
+            title: Some("曲タイトル".into()),
+            artists: vec!["歌手A".into(), "歌手B".into()],
+            album: Some("アルバムX".into()),
+            page_count: Some(7),
+        };
+        let text = |f| metadata_cell_text(f, Some(&m));
+        assert_eq!(text(MetadataField::DateTaken), "2021/05/06 07:08");
+        assert_eq!(text(MetadataField::Dimensions), "16 \u{00D7} 8");
+        assert_eq!(text(MetadataField::Title), "曲タイトル");
+        assert_eq!(text(MetadataField::Artist), "歌手A; 歌手B");
+        assert_eq!(text(MetadataField::Album), "アルバムX");
+        assert_eq!(text(MetadataField::PageCount), "7");
+
+        // 幅だけでは画像サイズを出さない。値なし・メタデータなしはすべて空文字。
+        let width_only = ItemMetadata {
+            width: Some(16),
+            ..Default::default()
+        };
+        assert_eq!(
+            metadata_cell_text(MetadataField::Dimensions, Some(&width_only)),
+            ""
+        );
+        for f in MetadataField::ALL {
+            assert_eq!(
+                metadata_cell_text(f, Some(&ItemMetadata::default())),
+                "",
+                "{f:?}"
+            );
+            assert_eq!(metadata_cell_text(f, None), "", "{f:?}");
+        }
+    }
+
+    /// `AppMessage::RoleResolved` のメタデータが、**安定 ID と 6 つのメタデータ列**をキーにビューへ
+    /// 届く（#1385）。値を持つフィールドの列だけにエントリができ、他の行・列へは載らない。
+    #[test]
+    fn resolved_metadata_reaches_all_six_columns_keyed_by_stable_id() {
+        use crate::application::job_manager::RoleResolvedPayload;
+        use crate::application::roles_updater::{RoleKind, RoleValue};
+        use crate::domain::item_metadata::ItemMetadata;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, in_flight_job, mk_item, seed_list_with_viewport_observing_cells,
+        };
+        use crate::presentation::windows::window_state::view_settings_controller::ViewSettingsController;
+
+        let mut state = create_test_state();
+        let items: Vec<crate::domain::FileItem> =
+            (0..10).map(|i| mk_item(&format!("f{i}.txt"))).collect();
+        let cells = seed_list_with_viewport_observing_cells(&mut state, items, 5);
+        ViewSettingsController::toggle_column(&mut state, columns::TITLE);
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let job_id = in_flight_job(&state, 3, RoleKind::Metadata);
+
+        let m = ItemMetadata {
+            date_taken: Some(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86_400 * 365),
+            ),
+            width: Some(16),
+            height: Some(8),
+            title: Some("題".into()),
+            artists: vec!["甲".into(), "乙".into()],
+            album: Some("盤".into()),
+            page_count: Some(7),
+        };
+        RolesController::handle_role_resolved(
+            &mut state,
+            RoleResolvedPayload {
+                job_id,
+                view_id,
+                index: 3,
+                kind: RoleKind::Metadata,
+                value: RoleValue::Metadata(Some(std::sync::Arc::new(m.clone()))),
+            },
+        );
+
+        let cells = cells.lock().unwrap();
+        for (column, field) in columns::METADATA_COLUMNS {
+            assert_eq!(
+                cells.get(&(3, column)).map(String::as_str),
+                Some(metadata_cell_text(field, Some(&m)).as_str()),
+                "{column:?}"
+            );
+        }
+        assert_eq!(cells.len(), 6, "他の行・他の列へは載らないこと");
+    }
+
+    /// 値を持たない項目（`None`）は 6 列とも空セル＝エントリを作らない（#1385）。
+    #[test]
+    fn resolved_metadata_of_none_leaves_every_cell_empty() {
+        use crate::application::job_manager::RoleResolvedPayload;
+        use crate::application::roles_updater::{RoleKind, RoleValue};
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, in_flight_job, mk_item, seed_list_with_viewport_observing_cells,
+        };
+        use crate::presentation::windows::window_state::view_settings_controller::ViewSettingsController;
+
+        let mut state = create_test_state();
+        let items: Vec<crate::domain::FileItem> =
+            (0..10).map(|i| mk_item(&format!("f{i}.txt"))).collect();
+        let cells = seed_list_with_viewport_observing_cells(&mut state, items, 5);
+        ViewSettingsController::toggle_column(&mut state, columns::TITLE);
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let job_id = in_flight_job(&state, 2, RoleKind::Metadata);
+
+        RolesController::handle_role_resolved(
+            &mut state,
+            RoleResolvedPayload {
+                job_id,
+                view_id,
+                index: 2,
+                kind: RoleKind::Metadata,
+                value: RoleValue::Metadata(None),
             },
         );
         assert!(cells.lock().unwrap().is_empty());

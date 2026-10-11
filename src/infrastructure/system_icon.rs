@@ -222,6 +222,8 @@ impl RoleResolver for DefaultRoleResolver {
             // Zone.Identifier のゾーン（#1373）は `ZoneIdResolver` の担当。選択配線上ここへは
             // 来ないが、万一届いたら「状態なし」で返す。
             RoleKind::ZoneId => Ok(RoleValue::ZoneId(None)),
+            // メタデータ（#1385）は `MetadataResolver` の担当。ここへ来たら「値なし」。
+            RoleKind::Metadata => Ok(RoleValue::Metadata(None)),
         }
     }
 }

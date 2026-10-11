@@ -477,6 +477,23 @@ pub trait ListViewOperation {
     fn apply_measured_sizes(&self, _sizes: &[(usize, u64)]) -> bool {
         false
     }
+    /// まだメタデータを走査していない（比較キーが未走査の）行の安定 ID（#1385）。ディレクトリと
+    /// `..` は作成時点で走査済み扱いなので含まない。フラットモデル以外・未対応ビューは空（既定）。
+    fn unscanned_metadata_ids(&self) -> Vec<usize> {
+        Vec::new()
+    }
+    /// 全件走査（#1385）で読んだメタデータを比較キーへ載せる。`entries` は `(安定 ID, 値)` で、
+    /// 値 `None` は「持たない」（走査済みの空）。現在のソートにメタデータを含むなら並べ替えが起きて
+    /// `true` を返す（選択・スクロールは保持する）。既定 `false`（＝並べ替えなし）。
+    fn apply_item_metadata(
+        &self,
+        _entries: &[(
+            usize,
+            Option<std::sync::Arc<crate::domain::item_metadata::ItemMetadata>>,
+        )],
+    ) -> bool {
+        false
+    }
     /// 背景 stat（#2327）で陳腐化が分かった行について、サイズ列の**キャッシュ由来（stale）の
     /// 上書きだけ**を外し、比較キー（`apply_measured_sizes` が載せた計算値）も一緒に外す。
     /// その場で測った上書き（stale でない）や、上書きの無い行には触らない。`source_ids` は
@@ -514,6 +531,9 @@ pub trait ListViewOperation {
     /// 「表示中の行」ではなく「フォルダーに実在する項目」でなければならないため、`for_each_item`
     /// とは別の入口にしてある。既定 no-op。
     fn for_each_unfiltered_item(&self, _f: &mut dyn FnMut(&FileItem)) {}
+    /// フィルターを無視した全項目を安定 ID つきで回す（#1385）。メタデータの全件走査は、即時
+    /// フィルターで隠れた行にも値を載せる。既定 no-op。
+    fn for_each_unfiltered_item_with_id(&self, _f: &mut dyn FnMut(usize, &FileItem)) {}
     /// 即時フィルター（#642）の照合語を適用する。非該当行を隠し選択は安定 ID で追従する。
     /// `query` が空 / `None` で解除。フラットモデル以外では no-op。既定 no-op。
     fn set_filter(&self, _query: Option<&str>) {}

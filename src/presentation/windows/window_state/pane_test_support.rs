@@ -177,6 +177,9 @@ pub(crate) fn create_test_state_observing_dialogs(
                 crate::application::job_manager::NoopDuplicateNameResolvedNotifier,
             ),
             folder_size_notifier: Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
+            metadata_scan_notifier: Arc::new(
+                crate::application::job_manager::NoopMetadataScanNotifier,
+            ),
             shortcut_resolver: Arc::new(crate::infrastructure::shortcut::NativeShortcutResolver),
             preview_resolver: Arc::new(
                 crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
@@ -187,6 +190,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
             sync_status_resolver: Arc::new(crate::infrastructure::sync_status::SyncStatusResolver),
             zone_id_resolver: Arc::new(crate::infrastructure::zone_identifier::ZoneIdResolver),
+            metadata_resolver: Arc::new(crate::infrastructure::item_metadata::MetadataResolver),
             // テストのペインでは状態オーバーレイのプロバイダーを登録しない。登録すると
             // 一覧を組むテストがそのたびに外部プロセスを起こす。
             overlay_providers: Arc::new(
@@ -429,6 +433,7 @@ impl crate::application::roles_updater::RoleResolver for StubRoleResolver {
         Ok(match kind {
             RoleKind::SyncStatus => RoleValue::SyncStatus(None),
             RoleKind::ZoneId => RoleValue::ZoneId(None),
+            RoleKind::Metadata => RoleValue::Metadata(None),
             _ => RoleValue::Icon(crate::application::item_model::IconRef::plain(0)),
         })
     }
@@ -448,6 +453,7 @@ pub(crate) fn enable_role_resolve_jobs(state: &mut WindowState) {
     state.services.role_resolver = Arc::new(StubRoleResolver);
     state.services.sync_status_resolver = Arc::new(StubRoleResolver);
     state.services.zone_id_resolver = Arc::new(StubRoleResolver);
+    state.services.metadata_resolver = Arc::new(StubRoleResolver);
 }
 
 /// 先頭 `rows` 行だけが見える一覧へ `items` を載せ、ロール解決を「その時点の可視範囲で
@@ -732,4 +738,108 @@ pub(crate) fn show_gdrive_folder(
     let nav = &mut state.ui.pane_manager.panes[0].active_tab_mut().navigator;
     nav.set_current_path_for_test(gd_path(segments));
     nav.set_current_fs_for_test(fs);
+}
+
+// ─── メタデータ全件走査（#1385）の検証用 ────────────────────────────────────
+
+/// メタデータ走査の解決器と完了通知先を兼ねる観測用の差し替え。
+///
+/// 実 `JobManager` に載せて走らせる（Win32 のプロパティストアは呼ばない）。解決した名前を順に記録し、
+/// 値は名前から決める（`titles` に無い名前は値なし）。`gated` なら `open_gate` まで最初の項目で
+/// 待つ——走査が**飛行中**の状態を作り、その間に一覧の差し替え・タブ閉鎖を起こすため。
+/// 通知は届いた完了をそのまま溜める（本番は `AppMessage::MetadataScanned` で運ぶ）。
+pub(crate) struct ScanProbe {
+    asked: std::sync::Mutex<Vec<String>>,
+    titles: std::collections::HashMap<String, String>,
+    gate: Option<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    done: std::sync::Mutex<Vec<crate::application::job_manager::MetadataScanCompletion>>,
+}
+
+impl ScanProbe {
+    pub(crate) fn new(titles: &[(&str, &str)], gated: bool) -> Arc<Self> {
+        Arc::new(Self {
+            asked: Default::default(),
+            titles: titles
+                .iter()
+                .map(|(n, t)| (n.to_string(), t.to_string()))
+                .collect(),
+            gate: gated.then(|| (std::sync::Mutex::new(false), std::sync::Condvar::new())),
+            done: Default::default(),
+        })
+    }
+
+    /// 待たせていた走査を進める。
+    pub(crate) fn open_gate(&self) {
+        if let Some((open, cv)) = &self.gate {
+            *open.lock().unwrap() = true;
+            cv.notify_all();
+        }
+    }
+
+    /// 走査が `count` 件目の項目の解決に入るまで待つ（上限は共通の `tests::wait::until`）。ゲートで止めた走査を取り消す
+    /// テストは、ジョブが**実際に走り出してから**取り消す——キューにいる間に取り消すと、最初の項目すら
+    /// 読まれず「取り消し後は読まない」を区別できない。
+    pub(crate) fn wait_until_asked(&self, count: usize) {
+        crate::tests::wait::until(
+            || self.asked.lock().unwrap().len() >= count,
+            "走査の走り出し",
+        );
+    }
+
+    /// これまでに解決を頼まれた名前（頼まれた順）。
+    pub(crate) fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    /// 溜まった完了通知を取り出す。
+    pub(crate) fn take_done(&self) -> Vec<crate::application::job_manager::MetadataScanCompletion> {
+        std::mem::take(&mut *self.done.lock().unwrap())
+    }
+}
+
+impl crate::application::roles_updater::RoleResolver for ScanProbe {
+    fn resolve(
+        &self,
+        item: &crate::application::roles_updater::RoleItem,
+        kind: crate::application::roles_updater::RoleKind,
+    ) -> Result<crate::application::roles_updater::RoleValue, crate::domain::error::AppError> {
+        use crate::application::roles_updater::{RoleKind, RoleValue};
+        assert_eq!(kind, RoleKind::Metadata, "走査は Metadata だけを頼む");
+        self.asked.lock().unwrap().push(item.name.clone());
+        if let Some((open, cv)) = &self.gate {
+            let guard = open.lock().unwrap();
+            let _ = cv
+                .wait_timeout_while(guard, std::time::Duration::from_secs(10), |o| !*o)
+                .unwrap();
+        }
+        Ok(RoleValue::Metadata(self.titles.get(&item.name).map(|t| {
+            Arc::new(crate::domain::item_metadata::ItemMetadata {
+                title: Some(t.clone()),
+                ..Default::default()
+            })
+        })))
+    }
+}
+
+impl crate::application::job_manager::MetadataScanNotifier for ScanProbe {
+    fn notify_metadata_scanned(
+        &self,
+        completion: crate::application::job_manager::MetadataScanCompletion,
+    ) {
+        self.done.lock().unwrap().push(completion);
+    }
+}
+
+/// 実 `JobManager` と [`ScanProbe`] を据え、走査の投入と完了を観測できる状態にする。
+pub(crate) fn attach_scan_probe(state: &mut WindowState, probe: &Arc<ScanProbe>) {
+    enable_role_resolve_jobs(state);
+    state.services.metadata_resolver = probe.clone();
+    state.services.metadata_scan_notifier = probe.clone();
+}
+
+/// 走らせた背景ジョブがすべて終わるまで待つ（上限は共通の `tests::wait::until`）。ジョブは registry から外れた後に完了を
+/// 告げるので、空になった時点で通知は出揃っている。固定 sleep ではなく状態で待つ。
+pub(crate) fn wait_until_jobs_idle(state: &WindowState) {
+    let jm = state.services.job_manager.as_ref().expect("JobManager");
+    crate::tests::wait::until(|| jm.list_jobs().is_empty(), "背景ジョブの完了");
 }

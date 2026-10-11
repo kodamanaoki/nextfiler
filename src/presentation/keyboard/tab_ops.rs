@@ -816,6 +816,13 @@ unsafe fn close_tabs_inner(
         .filter_map(|&i| pane.tabs.get(i).map(|t| t.view_id))
         .collect();
 
+    // メタデータ全件走査（#1385）は、タブを取り除くと JobId を持つ者がいなくなるので先に止める。
+    for &view_id in &removed_view_ids {
+        crate::presentation::windows::window_state::MetadataSortController::cancel_for_view(
+            state, view_id,
+        );
+    }
+
     // **降順で消す。** 昇順だと 1 枚消すたびに後続の index がずれる。ListView の破棄は
     // `Tab` の drop に任せる（`ItemListView` の `Drop` が `DestroyWindow` する）——帯の
     // クリック経路（`PaneLifecycleController::close_tab`）と同じ形。記録（#1343）は

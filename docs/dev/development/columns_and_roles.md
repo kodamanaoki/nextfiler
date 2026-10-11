@@ -6,7 +6,7 @@
 
 対象となる下流機能: タグ（#641 / #1317）／拡張子別色分け（#865）／状態オーバーレイ（#479）／
 フォルダー比較マーク（#861）／可視カラム（#836）／クラウド同期状態の「状態」列（#1105）／
-`Zone.Identifier` の「ゾーン」列（#1373）。
+`Zone.Identifier` の「ゾーン」列（#1373）／メタデータ列（#1385）。
 
 ## 全体像
 
@@ -93,8 +93,9 @@ config 文字列（`as_str()`）として使える。旧 `Column` enum は撤廃
    `file_item_roles`（`item_model.rs`）でそれを埋める。**列挙で得られない（＝ FS 外の）値なら
    この手順ではなく次節の非同期解決経路を使う**。後述の「FileItem メタデータの拡張方針」も参照。
 3. i18n: `assets/i18n/{en,ja}/nextfiler.ftl` に `label_key` のメッセージを足す。
-4. トグル可能にするなら、ヘッダーメニュー（`main_window_actions.rs`）とコマンド分岐
-   （`command_handler/view.rs`）へ項目を足す（メニュー ID は `menu.rs`）。
+4. トグル可能にするなら、メニュー ID（`menu.rs`）・`columns::toggle_command_id` の 1 アーム・
+   コマンド分岐（`command_handler/view.rs`。`dispatch_commands!` がリテラル id を要求する）を足す。
+   ヘッダーメニュー自体は `toggleable_columns()` を走査して組むので（#1317）手で並べる必要はない。
 5. 新しい `SortRole` を伴うなら、`as_config_str` / `from_config_str` と `SortKey`（比較用の
    事前計算値）、`grouping.rs` の `group_key_of` / `group_label`、`tree_item_model` の
    `compare_items` も足す。**`SortRole` は `_ =>` を持たない enum なので、これらの `match` は
@@ -144,6 +145,13 @@ renderer・layouter・config 永続化・ソートインジケータは**変更�
 書いただけで、5 か所の呼び出し側（`seed_roles_updater_for_pane` ／ストリーミング初回バッチ／
 `toggle_column` ／ `toggle_content_view_mode` ／ `set_display_ladder`）は無改修のまま追随した。
 
+3 例目はメタデータ列（#1385。`RoleKind::Metadata`・`infrastructure::item_metadata::MetadataResolver`）。
+**6 列が 1 つのロール種別を共有する**最初の例で、プロパティストアを開くコスト（値の数ではなく開く回数で
+決まる）を 1 項目 1 回に抑えるため、1 回の解決で読んだ `ItemMetadata` を
+`roles_controller::apply_metadata_cells` が 6 列すべてのセルへ配る。複数の列が同じ種別を要求するので、
+`column_roles_wanted` は重複を除く（除かないと可視列の数だけ同じ種別が並ぶ）。
+並べ替えもできる非同期解決列はこれが最初で、次節の「表示と並べ替えは別の入れ物へ配る」の 2 例目になる。
+
 renderer は `effective_cell_text()` が引き分ける汎用実装のため**変更不要**。
 無効化（`set_model` でのクリア、差分適用時の該当アイテム破棄）も `cell_overrides` 側で共通に効く。
 
@@ -183,10 +191,12 @@ renderer は `effective_cell_text()` が引き分ける汎用実装のため**�
 （`update_item` / `rename_item` は `SortKey::from_item` で作り直し、そこでは必ず `None`）ので、
 「列は空なのに並びだけが古い合計を主張する」状態にはなりません。
 
-> 未対応（将来）: 列選択メニュー（ヘッダー右クリック）はまだレジストリ非駆動で、ラベル・メニュー ID・
-> コマンド分岐を列ごとに手で並べている（上記手順 4）。#836・#1105 でも手編集のままなので、
-> `columns::toggleable_columns()` を走査してメニューを組み立てる形へ寄せると、トグル可能な列の追加も
-> テーブル 1 行で完結する。
+**2 例目はメタデータ列（#1385）。** 違いは値の集め方で、フォルダーサイズは利用者が押した対象だけを
+測るのに対し、メタデータは**ソート指定にメタデータのロールが入ったときに未走査の全ファイルを読む**
+（可視範囲の解決だけでは画面外の行に値が無く、並べられない）。比較キー `SortKey.metadata` は
+「未走査」と「走査済みで値なし」を区別し（`MetadataKey`）、差分で作り直すと未走査へ戻る。走査結果は
+`set_item_metadata` で比較キーへ、`apply_metadata_cells` でセル表示へ、同じ 1 回の結果から配る。
+入口・取り消し・値の無い項目を末尾に置く規則は [一覧ビュー仕様](../specs/ui/listview.md#メタデータ列の並べ替え1385)。
 
 ## 行の描画属性（色・オーバーレイの拡張軸）
 

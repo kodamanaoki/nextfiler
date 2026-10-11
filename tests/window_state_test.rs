@@ -789,6 +789,7 @@ fn window_notifiers() -> nextfiler::presentation::windows::window_state::WindowN
         shortcut_resolved: Arc::new(NoopShortcutResolvedNotifier),
         duplicate_name_resolved: Arc::new(NoopDuplicateNameResolvedNotifier),
         folder_size: Arc::new(NoopFolderSizeNotifier),
+        metadata_scan: Arc::new(NoopMetadataScanNotifier),
     }
 }
 

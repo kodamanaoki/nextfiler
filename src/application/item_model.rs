@@ -18,6 +18,7 @@ pub use grouping::{GroupKey, GroupSpan};
 use crate::application::item_condition::ItemCondition;
 use crate::application::name_sort;
 use crate::domain::file_system::{FileItem, FileType};
+use crate::domain::item_metadata::{ItemMetadata, MetadataField, MetadataSortValues, cmp_field};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::sync::Arc;
@@ -38,6 +39,9 @@ pub enum SortRole {
     CreatedTime,
     /// 種別（拡張子）。
     Type,
+    /// メタデータ列（#1385）。値の無い項目は昇順・降順どちらでも末尾へ置く。グループ化の基準には
+    /// ならない（[`is_groupable`](SortRole::is_groupable)）。
+    Metadata(MetadataField),
 }
 
 impl SortRole {
@@ -50,6 +54,12 @@ impl SortRole {
             SortRole::ModifiedTime => "modified",
             SortRole::CreatedTime => "created",
             SortRole::Type => "type",
+            SortRole::Metadata(MetadataField::DateTaken) => "date_taken",
+            SortRole::Metadata(MetadataField::Dimensions) => "dimensions",
+            SortRole::Metadata(MetadataField::Title) => "title",
+            SortRole::Metadata(MetadataField::Artist) => "artist",
+            SortRole::Metadata(MetadataField::Album) => "album",
+            SortRole::Metadata(MetadataField::PageCount) => "pages",
         }
     }
 
@@ -62,6 +72,26 @@ impl SortRole {
             "modified" => Some(SortRole::ModifiedTime),
             "created" => Some(SortRole::CreatedTime),
             "type" => Some(SortRole::Type),
+            "date_taken" => Some(SortRole::Metadata(MetadataField::DateTaken)),
+            "dimensions" => Some(SortRole::Metadata(MetadataField::Dimensions)),
+            "title" => Some(SortRole::Metadata(MetadataField::Title)),
+            "artist" => Some(SortRole::Metadata(MetadataField::Artist)),
+            "album" => Some(SortRole::Metadata(MetadataField::Album)),
+            "pages" => Some(SortRole::Metadata(MetadataField::PageCount)),
+            _ => None,
+        }
+    }
+
+    /// グループ化の基準にできるか。メタデータは `group_key_of` が `FileItem` しか受け取らず
+    /// 値を持たないので対象外（#1385）。
+    pub fn is_groupable(self) -> bool {
+        !matches!(self, SortRole::Metadata(_))
+    }
+
+    /// メタデータロールならそのフィールド。
+    pub fn metadata_field(self) -> Option<MetadataField> {
+        match self {
+            SortRole::Metadata(field) => Some(field),
             _ => None,
         }
     }
@@ -127,6 +157,13 @@ impl SortSpec {
     /// 主キーまたは副キーに `role` を含むか。
     pub fn contains(&self, role: SortRole) -> bool {
         self.keys().iter().any(|&(r, _)| r == role)
+    }
+
+    /// 主キーまたは副キーがメタデータロールか（#1385）。
+    pub fn has_metadata_role(&self) -> bool {
+        self.keys()
+            .iter()
+            .any(|&(r, _)| r.metadata_field().is_some())
     }
 
     /// 主キーの基準だけを `role` へ替える。副キーは消す（基準を替える操作の規則）。
@@ -418,6 +455,17 @@ pub trait ItemModel {
         }
     }
 
+    /// [`for_each_unfiltered`](Self::for_each_unfiltered) に安定 ID（source index）を添えた版（#1385）。
+    /// 全件走査はフィルターで隠れた行にも値を載せる必要がある（並びはフィルターと無関係な
+    /// モデル全体の順序）。既定はフィルター非対応につき可視分を安定 ID つきで辿る。
+    fn for_each_unfiltered_with_id(&self, f: &mut dyn FnMut(usize, &FileItem)) {
+        for index in 0..self.count() {
+            if let (Some(id), Some(item)) = (self.stable_id(index), self.item_at(index)) {
+                f(id, item);
+            }
+        }
+    }
+
     /// 現在のソートロール（多段ソートでは主キーの基準）。
     fn sort_role(&self) -> SortRole;
 
@@ -630,6 +678,33 @@ pub(crate) struct SortKey {
     /// キーはアイテムにつき 1 回だけ作られロール切替では作り直さないので、`mtime` と両方持つ
     /// 必要がある（10 万件で +1.6MB 程度）。供給しない FS では全件 `None`。
     ctime: Option<SystemTime>,
+    /// メタデータ列（#1385）の値。`Metadata` ロールが使う。
+    metadata: MetadataKey,
+}
+
+/// メタデータの走査状態つきの値（#1385）。「まだ読んでいない」と「読んだが値が無い」を区別する
+/// （走査対象の選別に要る）。比較上はどちらも「値なし」。
+#[derive(Clone, Debug)]
+pub(crate) enum MetadataKey {
+    /// 未走査。
+    Unscanned,
+    /// 走査済み。値が無ければ `None`。
+    Scanned(Option<MetadataSortValues>),
+}
+
+impl MetadataKey {
+    /// 未走査か。
+    pub(crate) fn is_unscanned(&self) -> bool {
+        matches!(self, MetadataKey::Unscanned)
+    }
+
+    /// 値（未走査・値なしは `None`）。
+    pub(crate) fn value(&self) -> Option<&MetadataSortValues> {
+        match self {
+            MetadataKey::Scanned(Some(m)) => Some(m),
+            _ => None,
+        }
+    }
 }
 
 impl SortKey {
@@ -648,6 +723,13 @@ impl SortKey {
             measured_size: None,
             mtime: item.last_modified,
             ctime: item.created,
+            // ファイル以外は走査しても値が無いので、最初から走査済み（走査対象から外す）。
+            // 差分で作り直した行は `Unscanned` に戻り、古い値で並ばない。
+            metadata: if item.file_type == FileType::File {
+                MetadataKey::Unscanned
+            } else {
+                MetadataKey::Scanned(None)
+            },
         }
     }
 
@@ -729,6 +811,25 @@ fn key_cmp(a: &SortKey, b: &SortKey, spec: &SortSpec) -> std::cmp::Ordering {
             SortRole::ModifiedTime => a.mtime.cmp(&b.mtime),
             SortRole::CreatedTime => a.ctime.cmp(&b.ctime),
             SortRole::Type => a.ext_lower.cmp(&b.ext_lower),
+            SortRole::Metadata(field) => {
+                // 値なしは向きに依らず末尾。向きの反転は両方に値がある場合の結果だけに掛け、
+                // 「有無」の順は反転しない。両方空なら次のキーへ。有無は**このフィールド**で
+                // 見る（項目が他のメタデータを持つかではない。タイトルだけの MP3 は撮影日時では空）。
+                let present_a = a.metadata.value().filter(|v| v.has(field));
+                let present_b = b.metadata.value().filter(|v| v.has(field));
+                match (present_a, present_b) {
+                    (Some(x), Some(y)) => {
+                        let ord = cmp_field(field, x, y).unwrap_or(std::cmp::Ordering::Equal);
+                        if ord.is_ne() {
+                            return if descending { ord.reverse() } else { ord };
+                        }
+                        continue;
+                    }
+                    (Some(_), None) => return std::cmp::Ordering::Less,
+                    (None, Some(_)) => return std::cmp::Ordering::Greater,
+                    (None, None) => continue,
+                }
+            }
         };
         if ord.is_ne() {
             return if descending { ord.reverse() } else { ord };
@@ -1018,6 +1119,8 @@ impl FileItemModel {
     /// グループ化の基準を設定する（#880）。`None` で解除。基準が変わると折りたたみ状態は
     /// 引き継げない（キーの意味が変わる）ので破棄する。
     pub fn set_group_role(&mut self, role: Option<SortRole>) {
+        // グループ化できないロール（メタデータ, #1385）は「なし」として扱う。
+        let role = role.filter(|r| r.is_groupable());
         if self.group == role {
             return;
         }
@@ -1117,7 +1220,8 @@ impl FileItemModel {
 
     /// 自然順（#1357）の有効/無効を切り替える。変化があったら `true`。
     ///
-    /// 名前の照合キーを作り直してから現在のソートで `order` を並べ替える。キー生成は全件
+    /// 名前由来のキーだけを作り直し、走査・計算で後から載せた値（メタデータ・計算済みフォルダー
+    /// サイズ）は引き継ぐ。そのうえで現在のソートで `order` を並べ替える。キー生成は全件
     /// （`to_lowercase` + 照合キー）なので、設定ダイアログでの変更のように**実際に切り替わった
     /// ときだけ**呼ぶこと。同値なら何もしない。
     ///
@@ -1131,7 +1235,11 @@ impl FileItemModel {
         let items = &self.items;
         let keys = Arc::make_mut(&mut self.keys);
         for (arena_id, key) in keys.iter_mut().enumerate() {
-            *key = SortKey::from_item(&items[arena_id], natural);
+            let mut fresh = SortKey::from_item(&items[arena_id], natural);
+            // 走査・計算で後から載せた値は名前に依らないので引き継ぐ。
+            fresh.metadata = std::mem::replace(&mut key.metadata, MetadataKey::Unscanned);
+            fresh.measured_size = key.measured_size;
+            *key = fresh;
         }
         self.rebuild_order();
         true
@@ -1170,6 +1278,51 @@ impl FileItemModel {
         let before = self.order.clone();
         self.rebuild_order();
         self.order != before
+    }
+
+    /// 走査したメタデータ（#1385）を比較キーへ載せる。`entries` は `(安定 ID ＝ source index,
+    /// 値)` で、値が `None` なら「走査したが値なし」。範囲外の ID は無視する。**表示順が実際に
+    /// 変わったら `true`** を返す（[`set_measured_sizes`](Self::set_measured_sizes) と同じ作法:
+    /// 並べ替えた事実ではなく結果の差を答える。動いていないのに `true` を返すと、ビューが編集中の
+    /// インラインリネーム（#899）を畳んでしまう）。
+    ///
+    /// 現在のソート指定が**主キーか副キーに** `Metadata` を含むときだけ**このメソッド自身が
+    /// 並べ替える**（理由は `set_measured_sizes` と同じ。`order` の整列済み不変条件を保つ）。
+    /// 含まなければ並びは変わらないのでキーを書くだけ。
+    ///
+    /// 背景ソートが飛行中だと `keys` は `Arc` 共有なので `make_mut` が写しを取る＝ジョブは**計算前の
+    /// キー**で並べ続ける。呼び出し側はタブの `sort_generation` を進めて、その結果を世代不一致として
+    /// 捨てさせること。
+    pub fn set_item_metadata(
+        &mut self,
+        entries: impl IntoIterator<Item = (usize, Option<Arc<ItemMetadata>>)>,
+    ) -> bool {
+        let keys = Arc::make_mut(&mut self.keys);
+        let mut wrote = false;
+        for (arena_id, value) in entries {
+            let Some(key) = keys.get_mut(arena_id) else {
+                continue;
+            };
+            key.metadata = MetadataKey::Scanned(value.map(MetadataSortValues::from));
+            wrote = true;
+        }
+        if !wrote || !self.sort.has_metadata_role() {
+            return false;
+        }
+        let before = self.order.clone();
+        self.rebuild_order();
+        self.order != before
+    }
+
+    /// まだ走査していない（`Unscanned`）項目の安定 ID（source index）一覧（#1385）。
+    /// ディレクトリと `..` は作成時点で走査済み扱いなので含まない。
+    pub fn unscanned_metadata_ids(&self) -> Vec<usize> {
+        self.keys
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| k.metadata.is_unscanned())
+            .map(|(i, _)| i)
+            .collect()
     }
 
     /// 背景 stat（#2327）で陳腐化が分かった行の計算値を外す。[`set_measured_sizes`](Self::set_measured_sizes)
@@ -1656,6 +1809,12 @@ impl ItemModel for FileItemModel {
         }
     }
 
+    fn for_each_unfiltered_with_id(&self, f: &mut dyn FnMut(usize, &FileItem)) {
+        for &src_idx in &self.order {
+            f(src_idx, &self.items[src_idx]);
+        }
+    }
+
     fn stable_id(&self, index: usize) -> Option<usize> {
         // フラットモデルの安定 ID は source index（アリーナ ID）。差分で表示 index がずれても不変。
         self.source_index(index)
@@ -1812,6 +1971,12 @@ mod tests {
         SortRole::ModifiedTime,
         SortRole::CreatedTime,
         SortRole::Type,
+        SortRole::Metadata(MetadataField::DateTaken),
+        SortRole::Metadata(MetadataField::Dimensions),
+        SortRole::Metadata(MetadataField::Title),
+        SortRole::Metadata(MetadataField::Artist),
+        SortRole::Metadata(MetadataField::Album),
+        SortRole::Metadata(MetadataField::PageCount),
     ];
 
     /// [`ALL_SORT_ROLES`] が全バリアントを網羅していること（#1500）。
@@ -1827,10 +1992,11 @@ mod tests {
                 | SortRole::Size
                 | SortRole::ModifiedTime
                 | SortRole::CreatedTime
-                | SortRole::Type => counted += 1,
+                | SortRole::Type
+                | SortRole::Metadata(_) => counted += 1,
             }
         }
-        assert_eq!(counted, 5, "ロールを足したら ALL_SORT_ROLES にも足すこと");
+        assert_eq!(counted, 11, "ロールを足したら ALL_SORT_ROLES にも足すこと");
     }
 
     #[test]
@@ -2177,6 +2343,45 @@ mod tests {
 
         assert!(model.set_natural_sort(false), "戻す側も切り替わる");
         assert_eq!(names(&model)[3..], ["img1.png", "img10.png", "img2.png"]);
+    }
+
+    /// 自然順の切り替えは走査済みメタデータを捨てない。落ちる条件: キーの作り直しで `metadata` が
+    /// `Unscanned` へ戻る（並びが名前順へ崩れ、`unscanned_metadata_ids` が空でなくなる）。
+    #[test]
+    fn natural_sort_toggle_keeps_scanned_metadata_order() {
+        let _guard = name_sort::NaturalSortGuard::set(false);
+        let mut model = FileItemModel::new(vec![
+            item("a.txt", FileType::File, 1, 0),
+            item("b.txt", FileType::File, 1, 0),
+        ]);
+        let (a, b) = (sid(&model, "a.txt"), sid(&model, "b.txt"));
+        model.set_sort(SortSpec::single(TITLE, false));
+        model.set_item_metadata([(a, meta_title("Z")), (b, meta_title("A"))]);
+        assert_eq!(names(&model), vec!["b.txt", "a.txt"]);
+
+        assert!(model.set_natural_sort(true));
+        assert_eq!(names(&model), vec!["b.txt", "a.txt"]);
+        assert!(model.unscanned_metadata_ids().is_empty());
+        model.set_natural_sort(false);
+        assert_eq!(names(&model), vec!["b.txt", "a.txt"]);
+        assert!(model.unscanned_metadata_ids().is_empty());
+    }
+
+    /// 自然順の切り替えは計算済みフォルダーサイズ（#1426）を捨てない。
+    #[test]
+    fn natural_sort_toggle_keeps_measured_sizes() {
+        let _guard = name_sort::NaturalSortGuard::set(false);
+        let mut model = FileItemModel::new(vec![
+            item("a.txt", FileType::File, 1, 0),
+            item("b.txt", FileType::File, 2, 0),
+        ]);
+        let a = sid(&model, "a.txt");
+        model.set_sort(SortSpec::single(SortRole::Size, false));
+        model.set_measured_sizes([(a, 900)]);
+        assert_eq!(names(&model), vec!["b.txt", "a.txt"]);
+
+        model.set_natural_sort(true);
+        assert_eq!(names(&model), vec!["b.txt", "a.txt"]);
     }
 
     /// 自然順を切り替えても即時フィルター（#642）の可視ビューが新しい表示順で作り直される。
@@ -2710,6 +2915,8 @@ mod tests {
                     .extension()
                     .map(|e| e.to_ascii_lowercase())
                     .cmp(&b.path.extension().map(|e| e.to_ascii_lowercase())),
+                // 新規に作ったキーは全件 `Unscanned`＝値なしで同値。名前タイブレークだけが効く。
+                SortRole::Metadata(_) => Ordering::Equal,
             }
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         }
@@ -2990,6 +3197,8 @@ mod tests {
                     .extension()
                     .map(|e| e.to_ascii_lowercase())
                     .cmp(&b.path.extension().map(|e| e.to_ascii_lowercase())),
+                // 全件 `Unscanned`＝値なしで同値（上の参照実装と同じ）。
+                SortRole::Metadata(_) => Ordering::Equal,
             }
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
             if descending { ord.reverse() } else { ord }
@@ -3330,6 +3539,220 @@ mod tests {
             names(&model),
             vec!["..", "bdir", "cdir", "adir", "new.txt", "file.txt"]
         );
+    }
+
+    // ─── メタデータの並べ替え（#1385 M2） ───────────────────────────────────
+
+    fn meta_title(t: &str) -> Option<Arc<ItemMetadata>> {
+        Some(Arc::new(ItemMetadata {
+            title: Some(t.to_string()),
+            ..Default::default()
+        }))
+    }
+
+    const TITLE: SortRole = SortRole::Metadata(MetadataField::Title);
+
+    /// 値あり 2（p: "Beta", q: "Alpha"）・走査済み値なし 1（r）・未走査 1（s）・フォルダー 1。
+    fn metadata_model() -> FileItemModel {
+        let mut model = FileItemModel::new(vec![
+            item("dir", FileType::Directory, 0, 0),
+            item("p.txt", FileType::File, 1, 0),
+            item("q.txt", FileType::File, 1, 0),
+            item("r.txt", FileType::File, 1, 0),
+            item("s.txt", FileType::File, 1, 0),
+        ]);
+        let (p, q, r) = (
+            sid(&model, "p.txt"),
+            sid(&model, "q.txt"),
+            sid(&model, "r.txt"),
+        );
+        model.set_item_metadata([(p, meta_title("Beta")), (q, meta_title("Alpha")), (r, None)]);
+        model
+    }
+
+    /// 値の無い項目は昇順でも降順でも末尾。向きの反転は値どうしの比較にだけ掛かり、フォルダーは
+    /// 先頭のまま。落ちる条件: 向きを「有無」にまで掛ける（降順で空が先頭へ来る）／空を先頭へ置く。
+    #[test]
+    fn metadata_sort_puts_missing_values_last_in_both_directions() {
+        let mut model = metadata_model();
+        model.set_sort(SortSpec::single(TITLE, false));
+        assert_eq!(
+            names(&model),
+            vec!["dir", "q.txt", "p.txt", "r.txt", "s.txt"]
+        );
+        model.set_sort(SortSpec::single(TITLE, true));
+        assert_eq!(
+            names(&model),
+            vec!["dir", "p.txt", "q.txt", "s.txt", "r.txt"],
+            "降順: 値あり同士は反転、空どうしは名前タイブレーク（降順）で末尾"
+        );
+    }
+
+    /// 値の有無は**並べているフィールド**で決まる。タイトルだけを持つ音楽ファイルは、撮影日時で
+    /// 並べると値なしとして末尾へ行く（実機で観測した欠陥: 項目が何かしらのメタデータを持てば
+    /// 「値あり」と見なし、写真の間に名前順で混ざっていた）。昇順・降順とも同じ。
+    #[test]
+    fn metadata_presence_is_judged_per_field() {
+        use std::time::{Duration, SystemTime};
+        let taken = |secs: u64| {
+            Some(Arc::new(ItemMetadata {
+                date_taken: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
+                ..Default::default()
+            }))
+        };
+        let mut model = FileItemModel::new(vec![
+            item("a.mp3", FileType::File, 1, 0),
+            item("b.jpg", FileType::File, 1, 0),
+            item("c.jpg", FileType::File, 1, 0),
+            item("d.txt", FileType::File, 1, 0),
+        ]);
+        let (a, b, c, d) = (
+            sid(&model, "a.mp3"),
+            sid(&model, "b.jpg"),
+            sid(&model, "c.jpg"),
+            sid(&model, "d.txt"),
+        );
+        model.set_item_metadata([
+            (a, meta_title("Song")),
+            (b, taken(200)),
+            (c, taken(100)),
+            (d, None),
+        ]);
+        let date = SortRole::Metadata(MetadataField::DateTaken);
+        model.set_sort(SortSpec::single(date, false));
+        assert_eq!(names(&model), vec!["c.jpg", "b.jpg", "a.mp3", "d.txt"]);
+        model.set_sort(SortSpec::single(date, true));
+        assert_eq!(names(&model), vec!["b.jpg", "c.jpg", "d.txt", "a.mp3"]);
+    }
+
+    /// 並べ替えるのは現在の指定にメタデータを含むときだけ。戻りは旧 `order` との差。
+    #[test]
+    fn set_item_metadata_reorders_only_when_sorted_by_metadata() {
+        let mut model = FileItemModel::new(vec![
+            item("a.txt", FileType::File, 1, 0),
+            item("b.txt", FileType::File, 1, 0),
+        ]);
+        let (a, b) = (sid(&model, "a.txt"), sid(&model, "b.txt"));
+        // 名前ソート中は並びが変わらない。
+        assert!(!model.set_item_metadata([(a, meta_title("Z")), (b, meta_title("A"))]));
+        assert_eq!(names(&model), vec!["a.txt", "b.txt"]);
+        // Metadata ソートへ切り替えると値の順に並ぶ。
+        model.set_sort(SortSpec::single(TITLE, false));
+        assert_eq!(names(&model), vec!["b.txt", "a.txt"]);
+        // 値を入れ替えると並びが変わる。
+        assert!(model.set_item_metadata([(a, meta_title("A")), (b, meta_title("Z"))]));
+        assert_eq!(names(&model), vec!["a.txt", "b.txt"]);
+        // 同じ値の再設定は並びが変わらない。
+        assert!(!model.set_item_metadata([(a, meta_title("A")), (b, meta_title("Z"))]));
+        // 存在しない ID と空入力は無視する。
+        assert!(!model.set_item_metadata([(999, meta_title("x"))]));
+        assert!(!model.set_item_metadata(Vec::new()));
+    }
+
+    /// 副キーがメタデータでも自分で並べ直す（主キーだけを見ると不変条件が破れる）。
+    #[test]
+    fn set_item_metadata_as_secondary_key() {
+        let mut model = FileItemModel::new(vec![
+            item("a.txt", FileType::File, 5, 0),
+            item("b.txt", FileType::File, 5, 0),
+        ]);
+        let (a, b) = (sid(&model, "a.txt"), sid(&model, "b.txt"));
+        model.set_sort(SortSpec::single(SortRole::Size, false).toggled_secondary(TITLE));
+        assert!(model.set_item_metadata([(a, meta_title("Z")), (b, meta_title("A"))]));
+        assert_eq!(names(&model), vec!["b.txt", "a.txt"]);
+    }
+
+    #[test]
+    fn unscanned_ids_exclude_directories_and_parent() {
+        let mut model = FileItemModel::new(vec![
+            item("..", FileType::ParentDir, 0, 0),
+            item("dir", FileType::Directory, 0, 0),
+            item("a.txt", FileType::File, 1, 0),
+            item("b.txt", FileType::File, 1, 0),
+        ]);
+        let (a, b) = (sid(&model, "a.txt"), sid(&model, "b.txt"));
+        let mut ids = model.unscanned_metadata_ids();
+        ids.sort();
+        assert_eq!(ids, vec![a.min(b), a.max(b)]);
+        // 走査済み（値なしを含む）は一覧から外れる。
+        model.set_item_metadata([(a, None)]);
+        assert_eq!(model.unscanned_metadata_ids(), vec![b]);
+    }
+
+    /// 差分で作り直した行は `Unscanned` へ戻り、古い値で並ばない。
+    #[test]
+    fn updating_an_item_resets_its_metadata_to_unscanned() {
+        let mut model = FileItemModel::new(vec![
+            item("a.txt", FileType::File, 1, 0),
+            item("b.txt", FileType::File, 1, 0),
+        ]);
+        let (a, b) = (sid(&model, "a.txt"), sid(&model, "b.txt"));
+        model.set_sort(SortSpec::single(TITLE, false));
+        model.set_item_metadata([(a, meta_title("Z")), (b, meta_title("A"))]);
+        assert_eq!(names(&model), vec!["b.txt", "a.txt"]);
+
+        model.update_item("b.txt", item("b.txt", FileType::File, 2, 0));
+
+        assert_eq!(model.unscanned_metadata_ids(), vec![sid(&model, "b.txt")]);
+        assert_eq!(
+            names(&model),
+            vec!["a.txt", "b.txt"],
+            "b は値なし扱いで末尾へ"
+        );
+    }
+
+    /// 背景ソートはメタデータを載せた `keys` を運ぶ（別テーブルに置くとワーカーだけ古い順を返す）。
+    #[test]
+    fn the_background_sort_pipeline_carries_item_metadata() {
+        for descending in [false, true] {
+            let spec = SortSpec::single(TITLE, descending);
+            let mut sync_model = metadata_model();
+            sync_model.set_sort(spec);
+
+            let mut bg_model = metadata_model();
+            let order = bg_model.sort_snapshot().sorted_order(spec);
+            bg_model.apply_sorted_order(spec, order);
+
+            assert_eq!(
+                names(&bg_model),
+                names(&sync_model),
+                "descending={descending}"
+            );
+            assert_eq!(
+                names(&bg_model)[1],
+                if descending { "p.txt" } else { "q.txt" }
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_roles_roundtrip_config_strings() {
+        for (field, s) in [
+            (MetadataField::DateTaken, "date_taken"),
+            (MetadataField::Dimensions, "dimensions"),
+            (MetadataField::Title, "title"),
+            (MetadataField::Artist, "artist"),
+            (MetadataField::Album, "album"),
+            (MetadataField::PageCount, "pages"),
+        ] {
+            let role = SortRole::Metadata(field);
+            assert_eq!(role.as_config_str(), s);
+            assert_eq!(SortRole::from_config_str(s), Some(role));
+            assert_eq!(role.metadata_field(), Some(field));
+        }
+        assert_eq!(SortRole::Name.metadata_field(), None);
+    }
+
+    #[test]
+    fn metadata_roles_are_not_groupable() {
+        assert!(SortRole::Name.is_groupable() && SortRole::Size.is_groupable());
+        for field in MetadataField::ALL {
+            assert!(!SortRole::Metadata(field).is_groupable());
+        }
+        // モデルへ渡されても「グループ化なし」のまま。
+        let mut model = metadata_model();
+        model.set_group_role(Some(TITLE));
+        assert_eq!(model.group_role(), None);
     }
 
     #[test]

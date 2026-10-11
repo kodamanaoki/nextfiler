@@ -12,8 +12,9 @@ use crate::presentation::windows::window_state::{
     tree_controller::TreeController,
 };
 use crate::presentation::windows::window_state::{
-    DirWatcherController, DirectoryListingController, FileExecuteController, NavigationController,
-    PaneLifecycleController, RolesController, StatusUiController,
+    DirWatcherController, DirectoryListingController, FileExecuteController,
+    MetadataSortController, NavigationController, PaneLifecycleController, RolesController,
+    StatusUiController,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
@@ -290,6 +291,11 @@ pub unsafe fn handle(
             AppMessage::SortDone(completion) => {
                 if !state_ptr.is_null() {
                     RolesController::handle_sort_done(unsafe { &mut *state_ptr }, completion);
+                }
+            }
+            AppMessage::MetadataScanned(completion) => {
+                if !state_ptr.is_null() {
+                    MetadataSortController::handle_scanned(unsafe { &mut *state_ptr }, completion);
                 }
             }
             AppMessage::PreviewReady(payload) => {

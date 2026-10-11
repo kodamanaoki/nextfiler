@@ -106,6 +106,11 @@ pub struct MockListView {
     /// 実ビューはモデルの現在のソートがサイズ列のときだけ `true` を返す。モックはモデルを
     /// 保持しないので、そのロールにいる状況は [`Self::set_measured_sizes_reorder`] で作る。
     pub measured_sizes_reorder: Arc<Mutex<bool>>,
+    /// `set_model` で渡された実モデルそのもの（#1385）。メタデータ走査の比較キー
+    /// （`unscanned_metadata_ids` / `apply_item_metadata`）と `set_sort` はこの実モデルへ当て、
+    /// 「ソート指定にメタデータを含むときだけ並べ直す」実ビューと同じ振る舞いを保つ。
+    /// 表示用の控え（`model_items` 等）は `set_model` 時点のまま動かさない。
+    pub real_model: std::rc::Rc<RefCell<Option<Box<dyn ItemModel>>>>,
     /// `set_inactive_dim` で配られた減光量（#1429）。既定 0＝減光なし。
     ///
     /// `Box<dyn ListViewOperation>` へ入れた後は中を覗けないため、差し込む前にこのハンドルを
@@ -160,6 +165,7 @@ impl MockListView {
             cached_cells: Arc::new(Mutex::new(HashMap::new())),
             measured_sizes: Arc::new(Mutex::new(Vec::new())),
             measured_sizes_reorder: Arc::new(Mutex::new(false)),
+            real_model: std::rc::Rc::new(RefCell::new(None)),
             inactive_dim: Arc::new(Mutex::new(0)),
             filtered: Arc::new(Mutex::new(false)),
             search_highlight: Arc::new(Mutex::new(None)),
@@ -184,6 +190,18 @@ impl MockListView {
     /// 再 seed）を検証するテストはこれを立てる。
     pub fn set_measured_sizes_reorder(&self, reorder: bool) {
         *self.measured_sizes_reorder.lock().unwrap() = reorder;
+    }
+
+    /// 実モデルの現在の表示順の名前（#1385）。`set_sort` / `apply_item_metadata` による並べ替えを
+    /// 観測する。`model_items` は `set_model` 時点の順のままなので、並びはこちらで見る。
+    pub fn real_model_names(&self) -> Vec<String> {
+        let guard = self.real_model.borrow_mut();
+        let Some(model) = guard.as_deref() else {
+            return Vec::new();
+        };
+        (0..model.count())
+            .filter_map(|i| model.item_at(i).map(|item| item.name.clone()))
+            .collect()
     }
 
     /// 可視範囲を表示 index の半開区間 `[start, end)` に固定する（#1116）。以後
@@ -237,9 +255,11 @@ impl ListViewOperation for MockListView {
     fn set_model(&self, model: Box<dyn ItemModel>) {
         // 一覧反映: 旧状態をクリアし、モデルから件数・表示名・FileItem を取り込む。
         self.calls.lock().unwrap().push("set_model".to_string());
-        // 実ビューと同じく、新しい一覧ではソートの要求を捨てる（モデルは既定の名前・昇順）。
+        // 実ビューと同じく、新しい一覧ではソートの要求を捨て、並びは渡されたモデルの指定に従う
+        // （保存済みソートを適用したモデルなら、その指定。#1385: 保存済みのメタデータソートで
+        // 全件走査が起きるかを `current_sort` 越しに見るため）。
         *self.requested_sort.lock().unwrap() = None;
-        *self.sort.lock().unwrap() = Default::default();
+        *self.sort.lock().unwrap() = model.sort_spec();
         let mut items = self.items.lock().unwrap();
         let mut model_items = self.model_items.lock().unwrap();
         items.clear();
@@ -274,6 +294,10 @@ impl ListViewOperation for MockListView {
         }
         // 実ビューの `filter_active()` はモデルの `is_filtered()` を読むだけなので、ここで写す。
         *self.filtered.lock().unwrap() = model.is_filtered();
+        drop(items);
+        drop(model_items);
+        drop(unfiltered);
+        *self.real_model.borrow_mut() = Some(model);
     }
     fn append_streaming_batch(&self, items: Vec<FileItem>) {
         // 実ビュー（#533）と同じく**到着順のまま末尾へ追記**し、件数だけ増やす（選択・可視範囲の
@@ -315,7 +339,30 @@ impl ListViewOperation for MockListView {
         let base = *self.stable_id_base.lock().unwrap();
         (index < self.model_items.lock().unwrap().len()).then(|| index + base)
     }
+    fn for_each_unfiltered_item_with_id(&self, f: &mut dyn FnMut(usize, &FileItem)) {
+        // フィルターで隠れた行も渡す。実モデルがあればその安定 ID（source index）で、無ければ
+        // `set_model` 時の全項目を表示 index + `stable_id_base` で渡す。
+        if let Some(model) = self.real_model.borrow_mut().as_deref() {
+            model.for_each_unfiltered_with_id(f);
+            return;
+        }
+        let base = *self.stable_id_base.lock().unwrap();
+        for (i, item) in self.unfiltered_items.lock().unwrap().iter().enumerate() {
+            f(i + base, item);
+        }
+    }
     fn for_each_item(&self, f: &mut dyn FnMut(usize, usize, &FileItem)) {
+        // 即時フィルター中は実モデルの可視行だけを渡す（実ビューと同じ。#1385）。
+        if *self.filtered.lock().unwrap()
+            && let Some(model) = self.real_model.borrow_mut().as_deref()
+        {
+            for i in 0..model.count() {
+                if let (Some(id), Some(item)) = (model.stable_id(i), model.item_at(i)) {
+                    f(i, id, item);
+                }
+            }
+            return;
+        }
         // 安定 ID（実モデルの source index 相当）は表示 index + `stable_id_base` で渡す。
         let base = *self.stable_id_base.lock().unwrap();
         for (i, item) in self.model_items.lock().unwrap().iter().enumerate() {
@@ -329,6 +376,14 @@ impl ListViewOperation for MockListView {
             .lock()
             .unwrap()
             .push(format!("set_filter({query:?})"));
+        if let Some(flat) = self
+            .real_model
+            .borrow_mut()
+            .as_deref_mut()
+            .and_then(|m| m.as_flat_mut())
+        {
+            flat.set_filter(query);
+        }
         *self.filtered.lock().unwrap() = query.map(str::trim).is_some_and(|q| !q.is_empty());
     }
     fn filter_active(&self) -> bool {
@@ -427,6 +482,33 @@ impl ListViewOperation for MockListView {
             .push(format!("apply_measured_sizes({sizes:?})"));
         self.measured_sizes.lock().unwrap().extend_from_slice(sizes);
         *self.measured_sizes_reorder.lock().unwrap()
+    }
+    /// 走査していない行の安定 ID（#1385）。実モデルへ問い合わせる。
+    fn unscanned_metadata_ids(&self) -> Vec<usize> {
+        self.real_model
+            .borrow_mut()
+            .as_deref()
+            .and_then(|m| m.as_flat())
+            .map(|flat| flat.unscanned_metadata_ids())
+            .unwrap_or_default()
+    }
+    /// 走査したメタデータの比較キーへの反映（#1385）。実モデルへ当て、並びが変わったかを返す。
+    fn apply_item_metadata(
+        &self,
+        entries: &[(
+            usize,
+            Option<Arc<crate::domain::item_metadata::ItemMetadata>>,
+        )],
+    ) -> bool {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("apply_item_metadata({})", entries.len()));
+        self.real_model
+            .borrow_mut()
+            .as_deref_mut()
+            .and_then(|m| m.as_flat_mut())
+            .is_some_and(|flat| flat.set_item_metadata(entries.iter().cloned()))
     }
     /// キャッシュ由来（stale）のサイズ列上書きの取り消し（#2327）。SIZE 列の `cached_cells` に
     /// あった `source_ids` だけを除き、比較キーの控え（`measured_sizes`）からも同じ行を除く
@@ -534,6 +616,9 @@ impl ListViewOperation for MockListView {
         };
         self.calls.lock().unwrap().push(text);
         *self.sort.lock().unwrap() = spec;
+        if let Some(model) = self.real_model.borrow_mut().as_deref_mut() {
+            model.set_sort(spec);
+        }
     }
     fn current_sort(&self) -> crate::application::item_model::SortSpec {
         self.requested_sort

@@ -1467,6 +1467,12 @@ label-col-created = Created
 label-col-status = Status
 label-col-zone = Zone
 label-col-tags = Tags
+label-col-date-taken = Date taken
+label-col-dimensions = Dimensions
+label-col-title = Title
+label-col-artist = Artist
+label-col-album = Album
+label-col-pages = Pages
 label-col-location = Location
 
 # Cloud sync status values (System.StorageProviderState)

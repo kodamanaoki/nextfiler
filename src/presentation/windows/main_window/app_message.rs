@@ -12,8 +12,8 @@
 
 use crate::application::job_manager::{
     DuplicateNameResolvedPayload, FolderSizeUpdate, JobId, ListDirCompletion, ListDirPartial,
-    PreviewReadyPayload, RoleResolvedPayload, ShortcutResolvedPayload, SortDoneCompletion,
-    TreeExpansionCompletion,
+    MetadataScanCompletion, PreviewReadyPayload, RoleResolvedPayload, ShortcutResolvedPayload,
+    SortDoneCompletion, TreeExpansionCompletion,
 };
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
@@ -44,6 +44,9 @@ pub enum AppMessage {
     ListDirPartial(ListDirPartial),
     RoleResolved(RoleResolvedPayload),
     SortDone(SortDoneCompletion),
+    /// メタデータ全件走査（#1385）の完了。完了時に 1 回だけ届く。`Tab.metadata_scan` の JobId と
+    /// 一致しないもの（移動・タブ閉鎖・モデル差し替え後）は捨てる。
+    MetadataScanned(MetadataScanCompletion),
     /// 選択ファイルのプレビュー生成完了（#795）。`target` の世代が現在の選択と一致するときだけ採用する。
     PreviewReady(PreviewReadyPayload),
     /// リンクファイル（`.lnk` / `.url`）の参照先解決完了（#1054 / #1055 / #1062）。フォルダーと

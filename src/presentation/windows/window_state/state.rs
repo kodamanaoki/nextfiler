@@ -112,7 +112,7 @@ impl FocusedPane {
     }
 }
 
-/// 窓 1 枚ぶんの背景ジョブ通知先（#798）。9 本の trait object はいずれも**その窓の HWND**
+/// 窓 1 枚ぶんの背景ジョブ通知先（#798）。10 本の trait object はいずれも**その窓の HWND**
 /// を握る 1 つの `FileOperationWindowsNotifier` を別の顔で持つ。窓ごとに別実体なので、
 /// 窓 A のジョブの完了通知が窓 B へ届くことは構造的に無い。
 pub struct WindowNotifiers {
@@ -126,10 +126,11 @@ pub struct WindowNotifiers {
     pub duplicate_name_resolved:
         Arc<dyn crate::application::job_manager::DuplicateNameResolvedNotifier>,
     pub folder_size: Arc<dyn crate::application::job_manager::FolderSizeNotifier>,
+    pub metadata_scan: Arc<dyn crate::application::job_manager::MetadataScanNotifier>,
 }
 
 impl WindowNotifiers {
-    /// 全 trait を実装する 1 つの通知先から 9 本の顔を作る（製品の
+    /// 全 trait を実装する 1 つの通知先から 10 本の顔を作る（製品の
     /// `FileOperationWindowsNotifier` はこの形）。
     pub fn from_one<T>(notifier: Arc<T>) -> Self
     where
@@ -142,6 +143,7 @@ impl WindowNotifiers {
             + crate::application::job_manager::ShortcutResolvedNotifier
             + crate::application::job_manager::DuplicateNameResolvedNotifier
             + crate::application::job_manager::FolderSizeNotifier
+            + crate::application::job_manager::MetadataScanNotifier
             + 'static,
     {
         Self {
@@ -153,7 +155,8 @@ impl WindowNotifiers {
             preview_ready: notifier.clone(),
             shortcut_resolved: notifier.clone(),
             duplicate_name_resolved: notifier.clone(),
-            folder_size: notifier,
+            folder_size: notifier.clone(),
+            metadata_scan: notifier,
         }
     }
 }
@@ -230,6 +233,10 @@ pub struct WindowServices {
         Arc<dyn crate::application::job_manager::DuplicateNameResolvedNotifier>,
     /// `FolderSizeJob` の途中経過・結果の通知先（#39）。`WM_APP` で UI スレッドへ運ぶ。
     pub folder_size_notifier: Arc<dyn crate::application::job_manager::FolderSizeNotifier>,
+    /// メタデータ全件走査（`MetadataScanJob`, #1385）の完了通知先。`WM_APP` で UI スレッドへ運ぶ。
+    /// 他のジョブと違い `JobManager` の構築には渡さず、投入のたびに
+    /// `JobManager::request_metadata_scan` へ渡す。
+    pub metadata_scan_notifier: Arc<dyn crate::application::job_manager::MetadataScanNotifier>,
     /// 可視範囲ロール解決のバックエンド（既定は `SHGetFileInfoW` ベース）。
     /// `RolesUpdater` から `JobManager::request_role_resolve` 経由で呼ばれる。
     pub role_resolver: Arc<dyn RoleResolver>,
@@ -243,6 +250,9 @@ pub struct WindowServices {
     /// `Zone.Identifier` のゾーンの解決バックエンド。`RoleKind::ZoneId` の投入時に submitter
     /// （`RolesController::submit_role_jobs`）が kind で選び分ける（#1373）。
     pub zone_id_resolver: Arc<dyn RoleResolver>,
+    /// 項目メタデータ（EXIF・ID3・文書情報, #1385）の解決バックエンド。`RoleKind::Metadata` の
+    /// 投入時に submitter（`RolesController::submit_role_jobs`）が kind で選び分ける。
+    pub metadata_resolver: Arc<dyn RoleResolver>,
     /// アイテム状態オーバーレイの提供元一式（#479）。`OverlayController` がナビゲーション完了
     /// ごとに背景スレッドから `scan` を呼ぶ。登録が空なら走査自体を起こさない。
     pub overlay_providers: Arc<crate::application::overlay_provider::OverlayProviderRegistry>,

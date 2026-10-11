@@ -1,10 +1,10 @@
 use crate::application::job_manager::{
     DuplicateNameResolvedNotifier, DuplicateNameResolvedPayload, FileOperationNotifier,
     FolderSizeNotifier, FolderSizeUpdate, JobId, ListDirCompletion, ListDirPartial,
-    ListDirectoryNotifier, PreviewReadyNotifier, PreviewReadyPayload, RoleResolvedNotifier,
-    RoleResolvedPayload, ShortcutResolvedNotifier, ShortcutResolvedPayload, SortDoneCompletion,
-    SortDoneNotifier, TransferReport, TransferUndoInfo, TreeExpansionCompletion,
-    TreeExpansionNotifier,
+    ListDirectoryNotifier, MetadataScanCompletion, MetadataScanNotifier, PreviewReadyNotifier,
+    PreviewReadyPayload, RoleResolvedNotifier, RoleResolvedPayload, ShortcutResolvedNotifier,
+    ShortcutResolvedPayload, SortDoneCompletion, SortDoneNotifier, TransferReport,
+    TransferUndoInfo, TreeExpansionCompletion, TreeExpansionNotifier,
 };
 use crate::domain::error::AppError;
 use crate::domain::file_system::ProgressInfo;
@@ -166,6 +166,19 @@ impl SortDoneNotifier for FileOperationWindowsNotifier {
             return;
         }
         post_app_message(HWND(hwnd_val as *mut _), AppMessage::SortDone(completion));
+    }
+}
+
+impl MetadataScanNotifier for FileOperationWindowsNotifier {
+    fn notify_metadata_scanned(&self, completion: MetadataScanCompletion) {
+        let hwnd_val = self.hwnd.load(Ordering::Relaxed);
+        if hwnd_val == 0 {
+            return;
+        }
+        post_app_message(
+            HWND(hwnd_val as *mut _),
+            AppMessage::MetadataScanned(completion),
+        );
     }
 }
 

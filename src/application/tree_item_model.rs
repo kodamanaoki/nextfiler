@@ -584,7 +584,8 @@ fn compare_items(a: &FileItem, b: &FileItem, sort: SortRole, natural: bool) -> O
         }
     };
     let by_role = match sort {
-        SortRole::Name => name_cmp(),
+        // ツリーはフォルダーのみでメタデータを持たない（#1385）ので名前で比べる。
+        SortRole::Name | SortRole::Metadata(_) => name_cmp(),
         SortRole::Size => a.size.cmp(&b.size),
         SortRole::ModifiedTime => a.last_modified.cmp(&b.last_modified),
         SortRole::CreatedTime => a.created.cmp(&b.created),

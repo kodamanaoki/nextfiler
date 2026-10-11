@@ -1457,6 +1457,12 @@ label-col-created = 作成日時
 label-col-status = 状態
 label-col-zone = ゾーン
 label-col-tags = タグ
+label-col-date-taken = 撮影日時
+label-col-dimensions = 画像サイズ
+label-col-title = タイトル
+label-col-artist = アーティスト
+label-col-album = アルバム
+label-col-pages = ページ数
 label-col-location = 場所
 
 # クラウド同期状態の値（System.StorageProviderState）

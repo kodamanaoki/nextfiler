@@ -124,6 +124,9 @@ pub(crate) fn group_key_of(
         SortRole::ModifiedTime => GroupKey::plain(date_order(item.last_modified, now)),
         SortRole::CreatedTime => GroupKey::plain(date_order(item.created, now)),
         SortRole::Size => GroupKey::plain(size_order(item)),
+        // メタデータはグループ化の対象外（`SortRole::is_groupable`）。到達しない腕で、
+        // 万一来ても名前のバケットへ落とす。
+        SortRole::Metadata(_) => name_key(&item.name),
     })
 }
 
@@ -209,7 +212,8 @@ fn size_order(item: &FileItem) -> u32 {
 /// グループの表示ラベル（ロケール依存）。`key` はロケール非依存なので、ここでだけ翻訳する。
 fn group_label(key: &GroupKey, role: SortRole) -> String {
     match role {
-        SortRole::Name => match key.order {
+        // `group_key_of` が名前のバケットで返すので、ラベルも名前と同じ（到達しない）。
+        SortRole::Name | SortRole::Metadata(_) => match key.order {
             NAME_ORDER_DIGIT => crate::fl!("group-name-digits"),
             NAME_ORDER_SYMBOL => crate::fl!("group-name-symbols"),
             // 英字・かな漢字は頭文字そのもの（ASCII は大文字で見せる）。空なら「その他」。

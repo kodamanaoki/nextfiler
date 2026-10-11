@@ -4753,6 +4753,17 @@ mod tests {
         column: columns::ColumnId,
         ctrl: bool,
     ) -> Option<SortSpec> {
+        header_click_result_with_columns(current, column, ctrl, None)
+    }
+
+    /// [`header_click_result`] の可視列指定版。既定で出ない列（メタデータ列, #1385）のヘッダーを
+    /// 押すときは、先に可視集合へ入れておく。
+    fn header_click_result_with_columns(
+        current: SortSpec,
+        column: columns::ColumnId,
+        ctrl: bool,
+        visible: Option<Vec<columns::ColumnId>>,
+    ) -> Option<SortSpec> {
         use crate::application::item_model::FileItemModel;
         use crate::domain::{FileItem, FileType};
         use std::path::PathBuf;
@@ -4792,6 +4803,9 @@ mod tests {
             None,
             0,
         )])));
+        if visible.is_some() {
+            view.set_visible_columns(visible);
+        }
         view.note_requested_sort(current);
         let x = unsafe { state_mut(view.handle) }
             .map(|s| {
@@ -4850,6 +4864,36 @@ mod tests {
         let pending = header_click_result(current, columns::TYPE, true).expect("要求");
         assert_eq!(pending, current.with_primary_descending(true));
         assert_eq!(pending.secondary(), &[(SortRole::Size, false)]);
+    }
+
+    /// メタデータ列（#1385）のヘッダーを押すと、その列のメタデータロールの昇順が要求され（通常
+    /// クリック）、Ctrl+クリックでは副キーとして加わる。`request_sort` へ届くのは `sort_role` が
+    /// `Some` の列だけなので、列の定義が `None` に戻ると押しても何も起きなくなる。
+    #[test]
+    fn metadata_column_header_click_requests_the_metadata_sort() {
+        use crate::domain::item_metadata::MetadataField;
+        let title = SortRole::Metadata(MetadataField::Title);
+        let visible = || Some(vec![columns::NAME, columns::TITLE]);
+
+        let plain = header_click_result_with_columns(
+            SortSpec::single(SortRole::Name, false),
+            columns::TITLE,
+            false,
+            visible(),
+        );
+        assert_eq!(plain, Some(SortSpec::single(title, false)));
+
+        let ctrl = header_click_result_with_columns(
+            SortSpec::single(SortRole::Name, false),
+            columns::TITLE,
+            true,
+            visible(),
+        );
+        assert_eq!(
+            ctrl.map(|p| (p.primary(), p.secondary().to_vec())),
+            Some(((SortRole::Name, false), vec![(title, false)])),
+            "Ctrl+クリックは副キーとして加わる"
+        );
     }
 
     /// 主キー列の通常クリックは主の昇降だけを反転し、副キーを保つ。

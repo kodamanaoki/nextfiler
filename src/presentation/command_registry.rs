@@ -6053,6 +6053,8 @@ mod tests {
             SortRole::ModifiedTime => menu::IDM_VIEW_GROUP_MODIFIED,
             SortRole::CreatedTime => menu::IDM_VIEW_GROUP_CREATED,
             SortRole::Size => menu::IDM_VIEW_GROUP_SIZE,
+            // メタデータ（#1385）はグループ化の対象外（`is_groupable` が偽）。メニューに載らない。
+            SortRole::Metadata(_) => unreachable!("メタデータはグループ化メニューの対象外"),
         }
     }
 
@@ -6093,6 +6095,8 @@ mod tests {
             SortRole::ModifiedTime => menu::IDM_VIEW_SORT_THEN_MODIFIED,
             SortRole::CreatedTime => menu::IDM_VIEW_SORT_THEN_CREATED,
             SortRole::Type => menu::IDM_VIEW_SORT_THEN_TYPE,
+            // メタデータ（#1385）の then-by コマンドは今回スコープ外（M3 以降）。
+            SortRole::Metadata(_) => unreachable!("メタデータの then-by コマンドは未掲載"),
         }
     }
 

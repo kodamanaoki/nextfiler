@@ -23,6 +23,9 @@ fn cycled_sort_role(role: SortRole, forward: bool) -> SortRole {
         ModifiedTime => (Size, CreatedTime),
         CreatedTime => (ModifiedTime, Type),
         Type => (CreatedTime, Name),
+        // メタデータ（#1385）は巡回に載せない。入ってこないし、メタデータから巡回すると
+        // 基本ロールの両端へ戻る。
+        Metadata(_) => (Type, Name),
     };
     if forward { next } else { prev }
 }
@@ -406,6 +409,22 @@ impl ViewSettingsController {
     /// 自分で記録済みだが、コマンド経路はここで記録しないと次のヘッダークリックが古い値で
     /// 昇降を決める。フラットモデル以外（ツリー）では `set_sort` が何もしない。
     pub fn request_sort(state: &mut WindowState, pane_index: usize, spec: SortSpec) {
+        Self::dispatch_sort(state, pane_index, spec);
+        // メタデータで並べるなら、未走査のファイルを背景で全件読む（#1385）。同期ソートでも背景ソートでも、
+        // 要求済みのソートを見て判断する（飛行中の走査があれば重複して投入しない）。
+        let tab_index = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|p| p.active_tab_index());
+        if let Some(tab_index) = tab_index {
+            super::MetadataSortController::ensure_sort_metadata(state, pane_index, tab_index);
+        }
+    }
+
+    /// [`request_sort`](Self::request_sort) の本体（同期ソート／背景ソートの振り分け）。
+    fn dispatch_sort(state: &mut WindowState, pane_index: usize, spec: SortSpec) {
         let count = {
             let Some(lv) = state
                 .ui
@@ -461,6 +480,8 @@ impl ViewSettingsController {
     /// 詳細（List）表示・グリッド表示（#1291）のどちらでも見出しが出る。検索結果（`search://`）は
     /// `persist_*` が保存しないため一時的な切替に留まる。
     pub fn set_group_role(state: &mut WindowState, role: Option<SortRole>) {
+        // メタデータはグループ化の基準にならない（#1385）。「グループ化なし」として扱う。
+        let role = role.filter(|r| r.is_groupable());
         let pane_index = state.ui.pane_manager.active_pane_index();
         {
             let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
@@ -755,6 +776,17 @@ mod tests {
         }
         for r in all {
             assert_eq!(cycled_sort_role(cycled_sort_role(r, true), false), r);
+        }
+    }
+
+    /// メタデータ（#1385）は巡回に載らず、メタデータから巡回すると基本ロールの端へ戻る。
+    #[test]
+    fn sort_role_cycle_leaves_metadata_for_the_base_roles() {
+        use crate::domain::item_metadata::MetadataField;
+        for field in MetadataField::ALL {
+            let role = SortRole::Metadata(field);
+            assert_eq!(cycled_sort_role(role, true), SortRole::Name);
+            assert_eq!(cycled_sort_role(role, false), SortRole::Type);
         }
     }
 
