@@ -876,6 +876,24 @@ impl WritableFileSystem for SeafileFileSystem {
         )
     }
 
+    /// 恒久削除は持たない（`supports_permanent_delete` は偽。削除はライブラリのごみ箱へ入り、
+    /// 単一項目を恒久削除する API が無い）。`delete_items_partial` と対で override しておく
+    /// （#1764 の対の規約）——既定の非 partial 版への委譲に任せず、何も消していないことを
+    /// 実績つきで明示する。
+    fn delete_items_permanently_partial(
+        &self,
+        _paths: &[PathBuf],
+        _names: Option<&[String]>,
+        _owner: Option<isize>,
+        _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        _cancellation_token: Option<&AtomicBool>,
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        (
+            DeleteOutcome::none(),
+            Err(crate::domain::file_system::unsupported_permanent_delete_err()),
+        )
+    }
+
     fn copy_items(
         &self,
         srcs: &[PathBuf],

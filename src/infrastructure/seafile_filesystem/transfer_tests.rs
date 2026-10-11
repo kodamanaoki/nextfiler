@@ -271,7 +271,7 @@ fn test_writer_drop_without_flush_does_not_commit() {
     let mut writer = start_writer(&client, None);
     writer.write_all(b"partial-data").unwrap();
     seen_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("データがサーバーへ届くはず");
     drop(writer);
 
