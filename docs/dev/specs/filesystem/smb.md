@@ -469,6 +469,10 @@ TCP 445 へ予算内（既定 2500ms、[設定](../operations/configuration.md) 
   記憶済み（`RESOURCE_REMEMBERED`＝再接続待ちの永続割り当て）の資源の `lpRemoteName` のサーバー部。
   後者 2 つはローカルの接続表を読むだけでネットワークへ出ない（9.1 で避けた `RESOURCE_GLOBALNET` の
   ワークグループ巡回とは別物）。所要は初回 11ms・以後 1ms 程度（実測、保存 4 件・接続 3 件）。
+- WNet の資源は SMB（LanMan）プロバイダーのもの（`lpProvider` が `WNetGetProviderNameW(WNNC_NET_LANMAN)`
+  と一致）だけを採る。WebDAV（`\\host@SSL\…`）やリモートデスクトップ（`\\tsclient\…`）の資源も
+  サーバー名の形をしているが、`\\HOST` を開く `ServerShareFileSystem` は SMB の共有を列挙するので並べない。
+  プロバイダー名は表示名なので定数で持たず実行時に引き、引けなければ WNet 由来は採らない。
 - 補った行は並べるだけで触らない（到達不能なサーバーでも列挙は止まらない）。アイコンは `\\HOST` が
   相対パス扱いのため仮想扱い（`resolves_as_virtual`）で、シェル API へ渡らない。
 - 重複はホスト名の大小無視で除き、**シェルが返した綴りを優先**する（シェルは大文字の NetBIOS 名で

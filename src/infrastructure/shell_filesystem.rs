@@ -540,6 +540,17 @@ impl ShellFileSystem {
             network_hosts: Some(supplier),
         }
     }
+
+    /// `path` の列挙結果 `items` へ、ネットワークフォルダーなら既知サーバーを補う（#2561）。
+    /// COM を使わない縫い目で、`list_directory` はシェル列挙の直後にここを通す。
+    fn supplement_listing(&self, path: &Path, items: Vec<FileItem>) -> Vec<FileItem> {
+        match self.network_hosts.as_ref() {
+            Some(supplier) if is_network_node(path) => {
+                crate::infrastructure::known_network_hosts::merge_network_hosts(items, &supplier())
+            }
+            _ => items,
+        }
+    }
 }
 
 /// `path` がシェルの「ネットワーク」フォルダー自身か。
@@ -727,17 +738,7 @@ impl FileSystem for ShellFileSystem {
                 }
             }
 
-            if let Some(supplier) = self
-                .network_hosts
-                .as_ref()
-                .filter(|_| is_network_node(path))
-            {
-                items = crate::infrastructure::known_network_hosts::merge_network_hosts(
-                    items,
-                    &supplier(),
-                );
-            }
-            sink.push_batch(items);
+            sink.push_batch(self.supplement_listing(path, items));
             Ok(())
         }
     }
@@ -1037,13 +1038,6 @@ mod live_shell_tests {
     /// そちらは 9 件を普通に列挙できる。実在しない解析名がテスト fixture に混ざっていると、
     /// この取り違えが再発する（→ `filesystem_router.rs` の fixture コメント）。
     const NONEXISTENT_CLSID: &str = "::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}";
-
-    #[test]
-    fn is_network_node_matches_only_the_network_parsing_name() {
-        assert!(is_network_node(Path::new(NETWORK_SHELL_PARSING_NAME)));
-        assert!(!is_network_node(Path::new(THIS_PC)));
-        assert!(!is_network_node(Path::new(r"\\NAS")));
-    }
 
     #[test]
     fn shell_fs_does_not_supplement_other_locations() {
@@ -1773,6 +1767,73 @@ mod live_shell_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_network_node_matches_only_the_network_parsing_name() {
+        assert!(is_network_node(Path::new(NETWORK_SHELL_PARSING_NAME)));
+        assert!(is_network_node(Path::new(&format!(
+            r"{NETWORK_SHELL_PARSING_NAME}\"
+        ))));
+        assert!(!is_network_node(Path::new(
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
+        )));
+        assert!(!is_network_node(Path::new(r"\\NAS")));
+    }
+
+    fn fs_supplying(hosts: &'static [&'static str]) -> ShellFileSystem {
+        ShellFileSystem::with_network_hosts(Arc::new(move || {
+            hosts.iter().map(|h| h.to_string()).collect()
+        }))
+    }
+
+    fn shell_row(name: &str, path: &str) -> FileItem {
+        FileItem::new(
+            name.into(),
+            PathBuf::from(path),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// 補う側の配線（#2561）。ここが外れても `merge_network_hosts` 単体のテストは緑のまま。
+    #[test]
+    fn network_listing_is_supplemented_with_known_hosts() {
+        let fs = fs_supplying(&["nas"]);
+        for node in [
+            NETWORK_SHELL_PARSING_NAME.to_string(),
+            format!(r"{NETWORK_SHELL_PARSING_NAME}\"),
+        ] {
+            let items = fs.supplement_listing(Path::new(&node), vec![shell_row("PC1", r"\\PC1")]);
+            let paths: Vec<_> = items.iter().map(|i| i.path.clone()).collect();
+            assert_eq!(
+                paths,
+                vec![PathBuf::from(r"\\PC1"), PathBuf::from(r"\\nas")],
+                "{node}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_listings_and_unsupplied_fs_are_left_as_is() {
+        let rows = || vec![shell_row("C:", r"C:\")];
+        let supplied = fs_supplying(&["nas"]);
+        let this_pc = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+        assert_eq!(
+            supplied
+                .supplement_listing(Path::new(this_pc), rows())
+                .len(),
+            1
+        );
+        let plain = ShellFileSystem::new();
+        assert_eq!(
+            plain
+                .supplement_listing(Path::new(NETWORK_SHELL_PARSING_NAME), rows())
+                .len(),
+            1
+        );
+    }
 
     /// `sfgao_to_file_attributes` の結果を `FileItem` に載せて隠し判定を通す。
     /// 変換を挟まず SFGAO を生で載せていた頃の挙動と比較できるようにしてある。

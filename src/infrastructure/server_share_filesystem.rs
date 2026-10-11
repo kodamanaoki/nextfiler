@@ -25,7 +25,9 @@ use crate::domain::virtual_path::unc_server_root;
 use crate::infrastructure::smb_filesystem::connection::map_wnet_error;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, HANDLE, NO_ERROR};
+use windows::Win32::Foundation::{
+    ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, HANDLE, NO_ERROR, WIN32_ERROR,
+};
 use windows::Win32::NetworkManagement::WNet::{
     NETRESOURCEW, RESOURCE_GLOBALNET, RESOURCETYPE_DISK, RESOURCEUSAGE_CONTAINER, WNetCloseEnum,
     WNetEnumResourceW, WNetOpenEnumW,
@@ -53,6 +55,77 @@ impl Drop for EnumHandle {
     fn drop(&mut self) {
         unsafe {
             let _ = WNetCloseEnum(self.0);
+        }
+    }
+}
+
+/// WNet の列挙で得た資源 1 件（`lpRemoteName` を持つものだけ）。
+pub(crate) struct WNetEntry {
+    /// `lpRemoteName`（`\\HOST\share` 等）。
+    pub(crate) remote: String,
+    /// `lpProvider`（ネットワークプロバイダー名）。null なら `None`。
+    pub(crate) provider: Option<String>,
+}
+
+/// [`read_all_entries`] が最後まで読めなかった理由。
+pub(crate) enum EnumStop {
+    Cancelled,
+    Failed(WIN32_ERROR),
+}
+
+/// 開いた列挙を最後まで読み、`lpRemoteName` を持つ資源を集める。共有一覧（本 FS）と
+/// 既知サーバーの列挙（#2561 `known_network_hosts`）の共用で、バッファの扱いはここだけに置く。
+pub(crate) fn read_all_entries(
+    handle: &EnumHandle,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<WNetEntry>, EnumStop> {
+    let mut out = Vec::new();
+    // NETRESOURCEW が 8 バイト境界を要求するので u64 のバッファで確保する。
+    let mut buffer: Vec<u64> = vec![0; ENUM_BUFFER_BYTES / 8];
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(EnumStop::Cancelled);
+        }
+        let mut count: u32 = u32::MAX;
+        let mut size: u32 = (buffer.len() * 8) as u32;
+        // SAFETY: `buffer` は `size` バイト以上の有効な書き込み先で、`handle` は開いた列挙。
+        let result = unsafe {
+            WNetEnumResourceW(
+                handle.0,
+                &mut count,
+                buffer.as_mut_ptr() as *mut core::ffi::c_void,
+                &mut size,
+            )
+        };
+        if result == ERROR_NO_MORE_ITEMS {
+            return Ok(out);
+        }
+        if result == ERROR_MORE_DATA {
+            // `size` に必要量が返る。広げてやり直す（取りこぼさない）。
+            buffer = vec![0; (size as usize).div_ceil(8).max(buffer.len() * 2)];
+            continue;
+        }
+        if result != NO_ERROR {
+            return Err(EnumStop::Failed(result));
+        }
+        // SAFETY: 成功時、`buffer` の先頭に `count` 個の NETRESOURCEW が並ぶ。文字列の指す先も
+        //         `buffer` 内にあり、次の呼び出しで書き換える前にここで読み終える。
+        let entries = unsafe {
+            std::slice::from_raw_parts(buffer.as_ptr() as *const NETRESOURCEW, count as usize)
+        };
+        for entry in entries {
+            if entry.lpRemoteName.is_null() {
+                continue;
+            }
+            // SAFETY: 上と同じ（null 終端 UTF-16、`buffer` が生きている間有効）。
+            let remote = unsafe { entry.lpRemoteName.to_string() }.unwrap_or_default();
+            let provider = if entry.lpProvider.is_null() {
+                None
+            } else {
+                // SAFETY: 同上。
+                unsafe { entry.lpProvider.to_string() }.ok()
+            };
+            out.push(WNetEntry { remote, provider });
         }
     }
 }
@@ -97,55 +170,24 @@ fn enumerate_shares(host: &str, cancel: Option<&AtomicBool>) -> Result<Vec<FileI
     }
     let handle = EnumHandle(handle);
 
-    let mut items: Vec<FileItem> = Vec::new();
-    // NETRESOURCEW が 8 バイト境界を要求するので u64 のバッファで確保する。
-    let mut buffer: Vec<u64> = vec![0; ENUM_BUFFER_BYTES / 8];
-    loop {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err(AppError::OperationCancelled);
-        }
-        let mut count: u32 = u32::MAX;
-        let mut size: u32 = (buffer.len() * 8) as u32;
-        let result = unsafe {
-            WNetEnumResourceW(
-                handle.0,
-                &mut count,
-                buffer.as_mut_ptr() as *mut core::ffi::c_void,
-                &mut size,
-            )
-        };
-        if result == ERROR_NO_MORE_ITEMS {
-            break;
-        }
-        if result == ERROR_MORE_DATA {
-            // `size` に必要量が返る。広げてやり直す（取りこぼさない）。
-            buffer = vec![0; (size as usize).div_ceil(8).max(buffer.len() * 2)];
-            continue;
-        }
-        if result != NO_ERROR {
-            return Err(map_wnet_error(result, &server));
-        }
-        let entries = unsafe {
-            std::slice::from_raw_parts(buffer.as_ptr() as *const NETRESOURCEW, count as usize)
-        };
-        for entry in entries {
-            if entry.lpRemoteName.is_null() {
-                continue;
-            }
-            let remote = unsafe { entry.lpRemoteName.to_string() }.unwrap_or_default();
-            let Some(share) = share_name_of(&remote) else {
-                continue;
-            };
-            items.push(FileItem::new(
+    let entries = read_all_entries(&handle, cancel).map_err(|stop| match stop {
+        EnumStop::Cancelled => AppError::OperationCancelled,
+        EnumStop::Failed(code) => map_wnet_error(code, &server),
+    })?;
+    let mut items: Vec<FileItem> = entries
+        .iter()
+        .filter_map(|entry| share_name_of(&entry.remote))
+        .map(|share| {
+            FileItem::new(
                 share.clone(),
                 PathBuf::from(format!(r"\\{host}\{share}")),
                 FileType::Directory,
                 0,
                 None,
                 0,
-            ));
-        }
-    }
+            )
+        })
+        .collect();
     items.sort_by_key(|i| i.name.to_lowercase());
     Ok(items)
 }
