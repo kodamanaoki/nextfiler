@@ -52,7 +52,7 @@ Infrastructure
 
 ## 3. 新しいプロトコル FS への組み込み手順
 
-1. `Credential` の適切な variant を選ぶ（新方式が必要なら variant を追加。例: S3 のアクセスキー）。
+1. `Credential` の適切な variant を選ぶ（新方式が必要なら variant を追加。例: S3 のアクセスキー、Seafile の API トークン）。
 2. 接続入力を集めて `ConnectionProfile { scheme: "<scheme>", host, port, path, .. }` を組み立てる。
 3. `JsonConnectionProfileStore::for_scheme("<scheme>")` でプロファイルを永続化する。
 4. `DpapiCredentialStore::with_key(&profile.credential_key())` で `Credential` を保存・復元する。

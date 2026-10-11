@@ -402,7 +402,8 @@ args = "$D $O"
 | `ftp-connect` | `ftps` | FTP 接続 | ○ |
 | `webdav-connect` | `davs` `nextcloud` `owncloud` `nas` | WebDAV 接続 | ○ |
 | `s3-connect` | `aws` `amazon` `minio` `wasabi` `r2` `bucket` | S3 接続 | ○ |
-| `connection-manage` | `connections` `disconnect` | 接続の管理（SFTP / FTP / WebDAV / S3） | ○ |
+| `seafile-connect` | `seafile` `seahub` | Seafile 接続 | ○ |
+| `connection-manage` | `connections` `disconnect` | 接続の管理（SFTP / FTP / WebDAV / S3 / Seafile） | ○ |
 | `m365-login` | `microsoft-login` `office-login` | Microsoft 365 にログイン | ○ |
 | `m365-logout` | `microsoft-logout` `office-logout` | Microsoft 365 からログアウト | ○ |
 | `onedrive-login` | — | OneDrive にログイン | ○ |
@@ -593,7 +594,8 @@ OneDrive 個人用 / Google Drive / Dropbox / Box）は、認証済みならメ�
 | [FTP サーバーへ接続](#ftp--ftps-接続) | メニューのみ | `ftp://` / `ftps://` の接続先を登録して開く |
 | [WebDAV サーバーへ接続](#webdav-接続) | メニューのみ | `webdav://` / `davs://` の接続先を登録して開く |
 | [S3 / S3 互換ストレージへ接続](#s3--s3-互換ストレージ接続) | メニューのみ | `s3://` / `s3http://` の接続先を登録して開く |
-| [接続の管理](#接続の管理) | メニューのみ | SFTP / FTP / WebDAV / S3 の保存済み接続を一覧・新規・編集・切断・削除する |
+| [Seafile サーバーへ接続](#seafile-接続) | メニューのみ | `seafile://` / `seafilehttp://` の接続先を登録して開く |
+| [接続の管理](#接続の管理) | メニューのみ | SFTP / FTP / WebDAV / S3 / Seafile の保存済み接続を一覧・新規・編集・切断・削除する |
 | [Microsoft 365 ログイン](#microsoft-365-ログイン) | メニューのみ | SharePoint / OneDrive Business に接続する |
 | [Microsoft 365 ログアウト](#microsoft-365-ログアウト) | メニューのみ | Microsoft 365 の接続を切断する |
 | [OneDrive 個人用ログイン](#onedrive-個人用ログイン) | メニューのみ | OneDrive 個人用に接続する |
@@ -4954,9 +4956,31 @@ Google Drive / Box は項目 ID）。表示やクリップボードへ出す正�
     アカウントで使い分けられる。
   - アドレスバーからのフォールバック起動にも対応する。
 
+#### Seafile 接続
+
+- **動作**: Seafile サーバーへ Web API で接続し、`seafile://`（HTTPS）/ `seafilehttp://`（平文 HTTP）として
+  ブラウズできるようにする（#2537）。同期クライアント（SeaDrive / Seafile Client）は要らない。
+- **トリガー**: ネットワークメニューの「Seafile に接続…」、コマンドパレット（`seafile-connect`）、
+  接続の管理の「新規」、アドレスバーへの `seafile://` 入力（未接続ならダイアログへフォールバック）。
+- **詳細**:
+  - サーバー / ポート / ユーザー名（メールアドレス）/ パスワード / 2 段階認証コード（任意）/ HTTPS /
+    資格情報を保存するかを入力する。
+  - パスワードで API トークンを取得し、**保存するのはトークンだけ**（DPAPI 暗号化）。パスワードは保存しない。
+    2 段階認証が有効なアカウントではパスワードだけでは再接続できないためで、トークンは利用者ごとに 1 本
+    （ログインのたびに同じ値）なのでそれだけで再接続できる。
+  - 2 段階認証が有効でコードが空なら、サーバーが要求してきた時点でダイアログを入力値を保ったまま
+    開き直し、コード欄を指して知らせる。
+  - 接続の identity は **(スキーム, ホスト, ポート, ユーザー名)**。
+  - **証明書の TOFU 確認は行わない**（S3 と同じく通常の検証に委ねる。自己署名の開発サーバーは平文の
+    `seafilehttp://` を使う）。
+  - 接続に成功するとライブラリ一覧（ルート）へ移動する。ライブラリは**名前でなく ID で識別する**ため、
+    アドレスバーには `seafile://user@host/<ライブラリ ID>/…` の形で出る（同名のライブラリが並びうるため）。
+  - 接続を削除しても**サーバー側のトークンは失効させない**（同じアカウントの他のクライアントまで
+    ログアウトさせてしまうため）。
+
 #### 接続の管理
 
-- **動作**: SFTP / FTP / WebDAV / S3 の**保存済み接続**を一覧し、新規・編集・切断・削除を行う。
+- **動作**: SFTP / FTP / WebDAV / S3 / Seafile の**保存済み接続**を一覧し、新規・編集・切断・削除を行う。
 - **トリガー**: ネットワークメニューの「接続の管理…」、コマンドパレット（`connection-manage`）。
 - **対象外**: SMB は[接続済み SMB 共有の管理](#smb-接続)、クラウドは[クラウド接続の管理](#クラウド接続の管理)が
   担当する（SMB は OS の接続を張り、クラウドは登録フォルダーを編集するため、データモデルが異なる）。

@@ -206,6 +206,7 @@ fn authenticate(
         Some(Credential::PrivateKey { .. })
         | Some(Credential::SshAgent { .. })
         | Some(Credential::AccessKey { .. })
+        | Some(Credential::ApiToken { .. })
         | Some(Credential::Oauth(_)) => {
             return Err(AppError::AuthenticationError(
                 "FTP requires a username/password or anonymous login"

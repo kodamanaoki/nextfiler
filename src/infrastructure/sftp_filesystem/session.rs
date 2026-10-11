@@ -235,7 +235,10 @@ async fn authenticate(
             let mut agent = connect_agent(connect_timeout).await?;
             return authenticate_with_agent(handle, user, &mut agent, connect_timeout).await;
         }
-        Some(Credential::AccessKey { .. }) | Some(Credential::Oauth(_)) | None => {
+        Some(Credential::AccessKey { .. })
+        | Some(Credential::ApiToken { .. })
+        | Some(Credential::Oauth(_))
+        | None => {
             return Err(AppError::AuthenticationError(
                 "SFTP requires a password, private key, or SSH agent credential"
                     .to_string()

@@ -279,6 +279,33 @@ impl KeyboardHandler {
                 return Some(LRESULT(0));
             }
 
+            // seafile:// / seafilehttp:// で未接続なら接続ダイアログへ誘導する（s3:// と同じ位置づけ）。
+            if (path_str.starts_with("seafile://") || path_str.starts_with("seafilehttp://"))
+                && let crate::domain::virtual_path::VirtualPath::Seafile {
+                    host,
+                    port,
+                    user,
+                    secure,
+                    ..
+                } = crate::domain::virtual_path::VirtualPath::from_string(&path_str)
+                && state
+                    .services
+                    .seafile_connections
+                    .resolve(&host, port, &user, secure)
+                    .is_err()
+            {
+                Self::post_modal(
+                    window,
+                    ModalDialogKind::SeafileConnect {
+                        host: Some(host),
+                        port: Some(port),
+                        user: (!user.is_empty()).then_some(user),
+                        secure: Some(secure),
+                    },
+                );
+                return Some(LRESULT(0));
+            }
+
             let active_idx = state.ui.pane_manager.active_pane_index();
             // 未変更の Enter は、COMBOBOX へ書いた表示名ではなく控えた場所で解決する（#2420）。
             // GD/Box の表示パス変換（下）は手で打った表示パスのために残る。
@@ -934,6 +961,33 @@ impl KeyboardHandler {
                         port: Some(port),
                         path: Some(path),
                         access_key_id: (!user.is_empty()).then_some(user),
+                        secure: Some(secure),
+                    },
+                );
+                return;
+            }
+
+            // seafile:// / seafilehttp:// で未接続なら接続ダイアログへ誘導する（同上）。
+            if (target_path.starts_with("seafile://") || target_path.starts_with("seafilehttp://"))
+                && let crate::domain::virtual_path::VirtualPath::Seafile {
+                    host,
+                    port,
+                    user,
+                    secure,
+                    ..
+                } = crate::domain::virtual_path::VirtualPath::from_string(&target_path)
+                && state
+                    .services
+                    .seafile_connections
+                    .resolve(&host, port, &user, secure)
+                    .is_err()
+            {
+                Self::post_modal(
+                    window,
+                    ModalDialogKind::SeafileConnect {
+                        host: Some(host),
+                        port: Some(port),
+                        user: (!user.is_empty()).then_some(user),
                         secure: Some(secure),
                     },
                 );

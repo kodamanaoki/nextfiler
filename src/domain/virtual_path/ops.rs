@@ -386,6 +386,32 @@ impl VirtualPathOps for VirtualPath {
                     })
                 }
             }
+            Self::Seafile {
+                host,
+                port,
+                user,
+                path,
+                secure,
+            } => {
+                // `/repo_id/パス` の親。ルート `/`（ライブラリ一覧）に親は無い。
+                // ライブラリ直下（`/repo_id`）の親はルート＝ライブラリ一覧になる。
+                if path == "/" || path.is_empty() {
+                    None
+                } else {
+                    let trimmed = path.trim_end_matches('/');
+                    let parent_path = match trimmed.rfind('/') {
+                        Some(0) | None => "/".to_string(),
+                        Some(pos) => trimmed[..pos].to_string(),
+                    };
+                    Some(Self::Seafile {
+                        host: host.clone(),
+                        port: *port,
+                        user: user.clone(),
+                        path: parent_path,
+                        secure: *secure,
+                    })
+                }
+            }
             // 検索結果の親は検索を開始したフォルダー（base）
             Self::Search { base, .. } => Some((**base).clone()),
             // タグ集約の親は「タグ」セクション見出し（#1318）。ツリーの階層
@@ -442,7 +468,10 @@ impl VirtualPathOps for VirtualPath {
             | Self::Sftp { .. }
             | Self::Ftp { .. }
             | Self::WebDav { .. }
-            | Self::S3 { .. } => self.parent().is_none(),
+            | Self::S3 { .. }
+            // Seafile も S3 と同型: ルートは `/`（ライブラリ一覧）だけで、ライブラリ（`/repo_id`）は
+            // 一覧の中の 1 項目（ライブラリ自体の作成・削除・改名は FS 側が明示エラーで止める）。
+            | Self::Seafile { .. } => self.parent().is_none(),
             // アーカイブのルートは「圧縮ファイルそのもの」＝親フォルダーの中の 1 項目なので
             // 転送できる。シェル名前空間・検索結果も入れ物ではない。
             //
@@ -581,6 +610,23 @@ impl VirtualPathOps for VirtualPath {
                     secure: *secure,
                 }
             }
+            Self::Seafile {
+                host,
+                port,
+                user,
+                path,
+                secure,
+            } => {
+                // ルート直下なら子はライブラリ（repo_id）、それ以外はライブラリ内パスの 1 セグメント。
+                let base = path.trim_end_matches('/');
+                Self::Seafile {
+                    host: host.clone(),
+                    port: *port,
+                    user: user.clone(),
+                    path: format!("{}/{}", base, child),
+                    secure: *secure,
+                }
+            }
             // **名前を基点の直下に置く**（`parent()` が基点を返すのと対）。検索ビューを
             // 「基点に居る」とみなす入口（#2249 時点では、移動先ダイアログへの相対名の直打ちと
             // 新規フォルダーの予定パス `plan_move_into_new_dir`）が頼る契約。
@@ -671,7 +717,9 @@ impl VirtualPathOps for VirtualPath {
             | Self::Ftp { host, path, .. }
             | Self::WebDav { host, path, .. }
             // S3 も同型。ルート `/`（バケット一覧）の表示名はエンドポイントのホスト名。
-            | Self::S3 { host, path, .. } => {
+            // Seafile も同型（ライブラリ直下の名前は repo_id。表示名は FS の get_display_name が担う）。
+            | Self::S3 { host, path, .. }
+            | Self::Seafile { host, path, .. } => {
                 let trimmed = path.trim_end_matches('/');
                 if trimmed.is_empty() {
                     // サーバールート `/` の表示名はホスト名（タブ名等に使う）。
@@ -837,6 +885,24 @@ impl VirtualPathOps for VirtualPath {
                 // 正規化しない、という S3 の要件とは層が違う）。
                 let normalized = normalize_url_path(path);
                 Self::S3 {
+                    host: host.clone(),
+                    port: *port,
+                    user: user.clone(),
+                    path: format!("/{}", normalized),
+                    secure: *secure,
+                }
+            }
+            Self::Seafile {
+                host,
+                port,
+                user,
+                path,
+                secure,
+            } => {
+                // ナビゲーション（`..` で親フォルダーへ）のための正規化。他の接続型 FS と同じ
+                // POSIX 解決でよい。
+                let normalized = normalize_url_path(path);
+                Self::Seafile {
                     host: host.clone(),
                     port: *port,
                     user: user.clone(),

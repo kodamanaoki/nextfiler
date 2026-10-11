@@ -7,6 +7,7 @@ use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider}
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::s3_filesystem::S3Connections;
+use crate::infrastructure::seafile_filesystem::SeafileConnections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
 use crate::presentation::components::specs::ListViewOperation;
@@ -399,6 +400,7 @@ impl Tab {
         ftp_connections: Arc<FtpConnections>,
         webdav_connections: Arc<WebDavConnections>,
         s3_connections: Arc<S3Connections>,
+        seafile_connections: Arc<SeafileConnections>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -411,6 +413,7 @@ impl Tab {
             ftp_connections,
             webdav_connections,
             s3_connections,
+            seafile_connections,
             factory,
             providers,
             start_path,

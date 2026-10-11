@@ -18,6 +18,8 @@ pub enum CredentialKind {
     SshAgent,
     /// アクセスキー ID + シークレットアクセスキー（S3 / S3 互換、#407）。
     AccessKey,
+    /// ログイン名 + API トークン（Seafile、#2537）。
+    ApiToken,
     /// OAuth 2.0 トークン（クラウドストレージ）。
     Oauth,
 }
@@ -69,6 +71,13 @@ pub enum Credential {
         secret_access_key: String,
         region: String,
     },
+    /// ログイン名 + API トークン（Seafile、#2537）。
+    ///
+    /// **パスワードは保存しない。** 2FA が有効な利用者ではパスワードを保存しても再利用できず
+    /// （毎回ワンタイムコードが要る）、トークンは利用者ごとに 1 本でログインのたびに同じ値が
+    /// 返るので、トークンだけを持てば再接続できる。`username` は非秘匿のログイン名
+    /// （メールアドレス）で、`token` が秘匿部。
+    ApiToken { username: String, token: String },
     /// OAuth 2.0 トークン。既存の [`AuthToken`] をそのまま保持する。
     Oauth(AuthToken),
 }
@@ -81,6 +90,7 @@ impl Credential {
             Credential::PrivateKey { .. } => CredentialKind::PrivateKey,
             Credential::SshAgent { .. } => CredentialKind::SshAgent,
             Credential::AccessKey { .. } => CredentialKind::AccessKey,
+            Credential::ApiToken { .. } => CredentialKind::ApiToken,
             Credential::Oauth(_) => CredentialKind::Oauth,
         }
     }
@@ -94,7 +104,8 @@ impl Credential {
         match self {
             Credential::UsernamePassword { username, .. }
             | Credential::PrivateKey { username, .. }
-            | Credential::SshAgent { username } => Some(username.as_str()),
+            | Credential::SshAgent { username }
+            | Credential::ApiToken { username, .. } => Some(username.as_str()),
             Credential::AccessKey { access_key_id, .. } => Some(access_key_id.as_str()),
             Credential::Oauth(_) => None,
         }
@@ -278,6 +289,23 @@ mod tests {
         let value: serde_json::Value = serde_json::to_value(&cred).unwrap();
         assert_eq!(value["type"], "AccessKey");
         assert_eq!(value["data"]["region"], "auto");
+    }
+
+    #[test]
+    fn test_api_token_roundtrip() {
+        let cred = Credential::ApiToken {
+            username: "tester@example.com".to_string(),
+            token: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        };
+        assert_eq!(cred.kind(), CredentialKind::ApiToken);
+        assert_eq!(cred.username(), Some("tester@example.com"));
+        let json = serde_json::to_string(&cred).unwrap();
+        let restored: Credential = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, cred);
+        let value: serde_json::Value = serde_json::to_value(&cred).unwrap();
+        assert_eq!(value["type"], "ApiToken");
+        // パスワードは保存しない（2FA ではパスワードを再利用できない）。
+        assert!(value["data"].get("password").is_none());
     }
 
     #[test]

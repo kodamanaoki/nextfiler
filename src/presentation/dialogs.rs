@@ -31,6 +31,7 @@ pub mod path_completion_popup;
 pub mod property_dialog;
 pub mod registered_folder_dialog;
 pub mod s3_connect_dialog;
+pub mod seafile_connect_dialog;
 pub mod service;
 pub mod settings_dialog;
 pub mod settings_transfer;

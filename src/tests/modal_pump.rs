@@ -235,6 +235,7 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         K::FtpConnect { .. } => Some("FtpConnect"),
         K::WebDavConnect { .. } => Some("WebDavConnect"),
         K::S3Connect { .. } => Some("S3Connect"),
+        K::SeafileConnect { .. } => Some("SeafileConnect"),
         K::ConnectionsManage => Some("ConnectionsManage"),
         K::CloudManage => Some("CloudManage"),
         K::SharepointSite => Some("SharepointSite"),

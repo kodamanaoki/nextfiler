@@ -2148,6 +2148,18 @@ pub(crate) unsafe fn open_modal_dialog(
                 access_key_id.as_deref(),
                 secure,
             ),
+            Kind::SeafileConnect {
+                host,
+                port,
+                user,
+                secure,
+            } => NetworkHandler::open_seafile_connect(
+                hwnd,
+                host.as_deref(),
+                port,
+                user.as_deref(),
+                secure,
+            ),
             Kind::ConnectionsManage => NetworkHandler::open_connections_manage(hwnd),
             Kind::CloudManage => NetworkHandler::open_cloud_manage(hwnd),
             Kind::SharepointSite => TreeController::open_sharepoint_site(hwnd),

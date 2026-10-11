@@ -331,6 +331,8 @@ define_menu_ids! {
     IDM_NET_WEBDAV_CONNECT;
     /// S3 / S3 互換ストレージ接続（#407）。
     IDM_NET_S3_CONNECT;
+    /// Seafile 接続（#2537）。
+    IDM_NET_SEAFILE_CONNECT;
     /// SFTP / FTP / WebDAV / S3 の接続管理（一覧・新規・編集・切断・削除、#1329）。
     IDM_NET_CONNECTIONS;
     IDM_NET_GD_LOGIN;
@@ -1327,6 +1329,7 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_NET_FTP_CONNECT),
             MenuNode::Item(IDM_NET_WEBDAV_CONNECT),
             MenuNode::Item(IDM_NET_S3_CONNECT),
+            MenuNode::Item(IDM_NET_SEAFILE_CONNECT),
             MenuNode::Item(IDM_NET_CONNECTIONS),
             MenuNode::Separator,
             MenuNode::Item(IDM_NET_M365_LOGIN),

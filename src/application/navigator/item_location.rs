@@ -77,6 +77,10 @@ pub fn child_location_of(current: &VirtualPath, name: &str, path: &Path) -> Opti
     Some(match current {
         VirtualPath::GoogleDrive { .. } => flat_id_child(current, name, path, "gdrive://"),
         VirtualPath::Box { .. } => flat_id_child(current, name, path, "box://"),
+        // Seafile のルート直下は表示名（ライブラリ名）と境界パスの区間（repo_id）が別物
+        // （#2537）。名前で join すると同一性キーが表示名で組まれ、同名ライブラリが同じキーに
+        // 畳まれる。行の境界パスから組む。
+        VirtualPath::Seafile { .. } => current.sibling_from_fs_path(path),
         // 配下を持たない場所（不透明な共有リンク、#1808）は名前で子を組めない。共有リンク
         // 経由の一覧の行は Graph の `webUrl` を持つ＝**行の値がそれ自体で完全なロケーション**
         // なのでそちらを使う（`VirtualPath::child_for_listing_item` と同じ吸収の仕方）。
@@ -1233,6 +1237,30 @@ mod tests {
             loc.to_canonical_url(),
             VirtualPath::from_string("sftp://alice@host:22/home/alice/a.txt").to_canonical_url()
         );
+    }
+
+    /// Seafile のルート直下の行は表示名（ライブラリ名）が境界パスの区間（repo_id）と違う
+    /// （#2537）。同一性キーは行の境界パスから組み、同名ライブラリを同じキーに畳まない。
+    #[test]
+    fn child_location_of_seafile_library_uses_the_row_path_not_the_name() {
+        let root = VirtualPath::from_string("seafilehttp://tester@example.com@127.0.0.1:8000/");
+        let a = child_location_of(
+            &root,
+            "probe-lib",
+            Path::new("/92d6b725-ac7d-4183-ab14-715cd3f882cd"),
+        )
+        .expect("Seafile の行は所在を持つ");
+        let b = child_location_of(
+            &root,
+            "probe-lib",
+            Path::new("/f49b15df-fa2a-48fb-8a88-c16fc2134248"),
+        )
+        .expect("Seafile の行は所在を持つ");
+        assert_eq!(
+            a.to_canonical_url(),
+            "seafilehttp://tester@example.com@127.0.0.1:8000/92d6b725-ac7d-4183-ab14-715cd3f882cd"
+        );
+        assert_ne!(a.to_canonical_url(), b.to_canonical_url());
     }
 
     #[test]

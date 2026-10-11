@@ -1,4 +1,4 @@
-//! 接続型 FS（SFTP / FTP / WebDAV / S3）の接続確立フロー。
+//! 接続型 FS（SFTP / FTP / WebDAV / S3 / Seafile）の接続確立フロー。
 //!
 //! 「接続ダイアログを出す → TOFU を確認する → 資格情報を事前検証する → 永続化して FS を
 //! 生成する」までを担い、**ナビゲーションはしない**。接続先は [`ConnectOutcome`] として返し、
@@ -17,16 +17,21 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
 
 use crate::domain::connection_profile::ConnectionProfile;
+use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::cert_tofu::CertStatus;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::s3_filesystem::S3Connections;
+use crate::infrastructure::seafile_filesystem::{LoginOutcome, SeafileConnections};
 use crate::infrastructure::sftp_filesystem::{HostKeyStatus, SftpConnections};
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::ftp_connect_dialog::FtpConnectDialog;
 use crate::presentation::dialogs::s3_connect_dialog::S3ConnectDialog;
+use crate::presentation::dialogs::seafile_connect_dialog::{
+    SeafileConnectDialog, SeafileConnectResult,
+};
 use crate::presentation::dialogs::sftp_connect_dialog::SftpConnectDialog;
 use crate::presentation::dialogs::webdav_connect_dialog::WebDavConnectDialog;
 
@@ -43,6 +48,8 @@ pub enum ConnectionKind {
     WebDav,
     /// `s3://` と `s3http://` の両方。
     S3,
+    /// `seafile://` と `seafilehttp://` の両方。
+    Seafile,
 }
 
 impl ConnectionKind {
@@ -54,6 +61,7 @@ impl ConnectionKind {
             "ftp" | "ftps" => Some(Self::Ftp),
             "webdav" | "davs" => Some(Self::WebDav),
             "s3" | "s3http" => Some(Self::S3),
+            "seafile" | "seafilehttp" => Some(Self::Seafile),
             _ => None,
         }
     }
@@ -110,6 +118,15 @@ pub fn endpoint_profile_of(vpath: &VirtualPath) -> Option<ConnectionProfile> {
         } => Some(crate::infrastructure::s3_filesystem::endpoint_profile(
             host, *port, user, *secure,
         )),
+        VirtualPath::Seafile {
+            host,
+            port,
+            user,
+            secure,
+            ..
+        } => Some(crate::infrastructure::seafile_filesystem::endpoint_profile(
+            host, *port, user, *secure,
+        )),
         _ => None,
     }
 }
@@ -122,6 +139,7 @@ pub struct ConnectionHolders {
     pub ftp: Arc<FtpConnections>,
     pub webdav: Arc<WebDavConnections>,
     pub s3: Arc<S3Connections>,
+    pub seafile: Arc<SeafileConnections>,
 }
 
 /// 保存済みプロファイルから接続ダイアログの初期値を取り出す。
@@ -153,7 +171,10 @@ impl<'a> Prefill<'a> {
             host: Some(profile.host.as_str()),
             port: profile.port,
             user: profile.username.as_deref(),
-            secure: Some(matches!(scheme.as_str(), "ftps" | "davs" | "s3")),
+            secure: Some(matches!(
+                scheme.as_str(),
+                "ftps" | "davs" | "s3" | "seafile"
+            )),
         }
     }
 }
@@ -211,6 +232,15 @@ impl ConnectFlow {
                 prefill.host,
                 prefill.port,
                 None,
+                prefill.user,
+                prefill.secure,
+            ),
+            ConnectionKind::Seafile => Self::connect_seafile(
+                parent,
+                h_font,
+                &holders.seafile,
+                prefill.host,
+                prefill.port,
                 prefill.user,
                 prefill.secure,
             ),
@@ -638,6 +668,141 @@ impl ConnectFlow {
             },
         })
     }
+
+    /// Seafile: 接続ダイアログ → パスワードを API トークンへ引き換え → 永続化＋FS 生成。
+    ///
+    /// S3 との違い:
+    ///
+    /// - **保存するのはトークンだけ。** パスワードは `login` に渡すだけで、`register` にも
+    ///   どこにも渡さない（2 段階認証ではパスワードを再利用できず、トークンで足りるため）。
+    /// - **ログインの拒否・2 段階認証コードの要求ではダイアログを開き直す。** 入力値（ホスト・
+    ///   ポート・ユーザー・HTTPS）は保つ。コード要求のときは**パスワードも戻して**コード欄から
+    ///   続けられるようにする。拒否のときはパスワードを空に戻す。キャンセルで抜ける。
+    ///   それ以外の失敗（接続不能など）はメッセージを出して `None`（S3 と同じ）。
+    /// - ログインが成功した時点でトークンの有効性は確かめられているので、`probe_auth` は呼ばない。
+    pub fn connect_seafile(
+        parent: HWND,
+        h_font: HFONT,
+        connections: &SeafileConnections,
+        initial_host: Option<&str>,
+        initial_port: Option<u16>,
+        initial_user: Option<&str>,
+        initial_secure: Option<bool>,
+    ) -> Option<ConnectOutcome> {
+        let show_error = |e: &AppError| {
+            DialogHelper::show_error_message(
+                parent,
+                &crate::fl!("seafile-connect-error-title"),
+                &crate::fl!(
+                    "seafile-connect-error-failed",
+                    message = crate::presentation::error_notification::ErrorPresenter::localize(e)
+                ),
+            );
+        };
+
+        // 開き直しのたびに更新する入力値。
+        let mut inputs = SeafileReopenInputs {
+            host: initial_host.map(str::to_string),
+            port: initial_port,
+            user: initial_user.map(str::to_string),
+            secure: initial_secure,
+            password: None,
+            save: true,
+        };
+
+        let (result, token) = loop {
+            let result = SeafileConnectDialog::show(
+                parent,
+                h_font,
+                inputs.host.as_deref(),
+                inputs.port,
+                inputs.user.as_deref(),
+                inputs.secure,
+                inputs.password.as_deref(),
+                inputs.save,
+            )?;
+            inputs.carry_over(&result);
+
+            match connections.login(
+                &result.host,
+                result.port,
+                result.secure,
+                &result.user,
+                &result.password,
+                result.otp.as_deref(),
+            ) {
+                Ok(LoginOutcome::Token(token)) => break (result, token),
+                Ok(LoginOutcome::OtpRequired) => {
+                    DialogHelper::show_error_message(
+                        parent,
+                        &crate::fl!("seafile-connect-error-title"),
+                        &crate::fl!("seafile-connect-error-otp-required"),
+                    );
+                    inputs.password = Some(result.password);
+                }
+                Err(e @ AppError::AuthenticationError(_)) => show_error(&e),
+                Err(e) => {
+                    show_error(&e);
+                    return None;
+                }
+            }
+        };
+
+        // 識別子は `endpoint_profile` が単一ソース。パスワードはここから先へ持ち込まない。
+        let profile = crate::infrastructure::seafile_filesystem::endpoint_profile(
+            &result.host,
+            result.port,
+            &result.user,
+            result.secure,
+        );
+        if let Err(e) = connections.register(
+            &profile,
+            Credential::ApiToken {
+                username: result.user.clone(),
+                token,
+            },
+            result.save_credentials,
+        ) {
+            show_error(&e);
+            return None;
+        }
+
+        Some(ConnectOutcome {
+            profile,
+            vpath: VirtualPath::Seafile {
+                host: result.host,
+                port: result.port,
+                user: result.user,
+                path: "/".to_string(),
+                secure: result.secure,
+            },
+        })
+    }
+}
+
+/// Seafile 接続ダイアログを開き直すときに引き継ぐ入力値。
+struct SeafileReopenInputs {
+    host: Option<String>,
+    port: Option<u16>,
+    user: Option<String>,
+    secure: Option<bool>,
+    /// 2 段階認証コードの要求後だけ `Some`（呼び出し側が代入する）。
+    password: Option<String>,
+    /// 「資格情報を保存する」。前回の選択を保つ（既定の「オン」へ戻すと、外した利用者の意思が
+    /// 開き直しのたびに無視される）。
+    save: bool,
+}
+
+impl SeafileReopenInputs {
+    /// ダイアログの結果を次の表示へ引き継ぐ。パスワードは既定で空へ戻す。
+    fn carry_over(&mut self, result: &SeafileConnectResult) {
+        self.host = Some(result.host.clone());
+        self.port = Some(result.port);
+        self.user = Some(result.user.clone());
+        self.secure = Some(result.secure);
+        self.save = result.save_credentials;
+        self.password = None;
+    }
 }
 
 /// S3 接続ダイアログの開始パス（`/バケット/キー`）から、資格情報の検証に使うバケット名を
@@ -657,6 +822,35 @@ fn probe_bucket_from_path(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 開き直しで「資格情報を保存する」を外した選択が保たれ、パスワードは空へ戻る。
+    #[test]
+    fn test_seafile_reopen_keeps_save_choice_and_clears_password() {
+        let mut inputs = SeafileReopenInputs {
+            host: None,
+            port: None,
+            user: None,
+            secure: None,
+            password: Some("old".to_string()),
+            save: true,
+        };
+        let result = SeafileConnectResult {
+            host: "h.example.com".to_string(),
+            port: 8000,
+            user: "a@example.com".to_string(),
+            password: "pw".to_string(),
+            otp: None,
+            secure: false,
+            save_credentials: false,
+        };
+        inputs.carry_over(&result);
+        assert!(!inputs.save, "外した保存チェックが既定のオンへ戻らない");
+        assert_eq!(inputs.password, None);
+        assert_eq!(inputs.host.as_deref(), Some("h.example.com"));
+        assert_eq!(inputs.port, Some(8000));
+        assert_eq!(inputs.user.as_deref(), Some("a@example.com"));
+        assert_eq!(inputs.secure, Some(false));
+    }
 
     fn profile(scheme: &str, host: &str, port: u16, user: Option<&str>) -> ConnectionProfile {
         ConnectionProfile {
@@ -695,6 +889,14 @@ mod tests {
             Some(ConnectionKind::WebDav)
         );
         assert_eq!(ConnectionKind::from_scheme("s3"), Some(ConnectionKind::S3));
+        assert_eq!(
+            ConnectionKind::from_scheme("seafile"),
+            Some(ConnectionKind::Seafile)
+        );
+        assert_eq!(
+            ConnectionKind::from_scheme("seafilehttp"),
+            Some(ConnectionKind::Seafile)
+        );
         assert_eq!(
             ConnectionKind::from_scheme("s3http"),
             Some(ConnectionKind::S3)
@@ -746,6 +948,41 @@ mod tests {
             ))
         );
 
+        // Seafile は identity にログイン名を含む。別アカウント・別スキームは別エンドポイント。
+        // ここが `_ => None` に落ちると、切断後のタブ無効化が黙って効かなくなる。
+        let seafile = endpoint_profile_of(&VirtualPath::Seafile {
+            host: "h".into(),
+            port: 443,
+            user: "a@example.com".into(),
+            path: "/repo".into(),
+            secure: true,
+        })
+        .unwrap();
+        assert!(seafile.same_endpoint(
+            &crate::infrastructure::seafile_filesystem::endpoint_profile(
+                "h",
+                443,
+                "a@example.com",
+                true
+            )
+        ));
+        assert!(!seafile.same_endpoint(
+            &crate::infrastructure::seafile_filesystem::endpoint_profile(
+                "h",
+                443,
+                "b@example.com",
+                true
+            )
+        ));
+        assert!(!seafile.same_endpoint(
+            &crate::infrastructure::seafile_filesystem::endpoint_profile(
+                "h",
+                80,
+                "a@example.com",
+                false
+            )
+        ));
+
         // ftp / ftps は別エンドポイント。
         let ftps = endpoint_profile_of(&VirtualPath::Ftp {
             host: "h".into(),
@@ -796,6 +1033,15 @@ mod tests {
         );
         assert_eq!(
             Prefill::from_profile(&profile("s3http", "h", 80, None)).secure,
+            Some(false)
+        );
+        // Seafile も短いほうが HTTPS。
+        assert_eq!(
+            Prefill::from_profile(&profile("seafile", "h", 443, None)).secure,
+            Some(true)
+        );
+        assert_eq!(
+            Prefill::from_profile(&profile("seafilehttp", "h", 80, None)).secure,
             Some(false)
         );
     }

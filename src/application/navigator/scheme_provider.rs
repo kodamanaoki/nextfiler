@@ -39,6 +39,7 @@ use crate::infrastructure::google_drive_filesystem::google_drive_filesystem;
 use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
 use crate::infrastructure::onedrive_root_filesystem::{ONEDRIVE_ROOT_PATH, OneDriveRootFileSystem};
 use crate::infrastructure::s3_filesystem::S3Connections;
+use crate::infrastructure::seafile_filesystem::SeafileConnections;
 use crate::infrastructure::search_filesystem::build_search_backends;
 use crate::infrastructure::server_share_filesystem::ServerShareFileSystem;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
@@ -917,6 +918,40 @@ impl SchemeProvider for S3SchemeProvider {
     }
 }
 
+/// Seafile（`seafile://` / `seafilehttp://`）を接続ホルダー（[`SeafileConnections`]）経由で解決する。
+///
+/// エンドポイント (secure, host, port, ユーザー) の [`FileSystem`] をホルダーから引く。S3 と同じく
+/// ユーザーも identity に含める。未接続なら [`AppError::CredentialsNotConfigured`] を返し、
+/// UI 層が接続ダイアログへ誘導する。
+struct SeafileSchemeProvider {
+    connections: Arc<SeafileConnections>,
+}
+
+impl SchemeProvider for SeafileSchemeProvider {
+    fn supports(&self, path: &VirtualPath) -> bool {
+        path.is_seafile()
+    }
+
+    fn resolve(
+        &self,
+        path: &VirtualPath,
+        _ctx: &ResolveContext,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        match path {
+            VirtualPath::Seafile {
+                host,
+                port,
+                user,
+                secure,
+                ..
+            } => self.connections.resolve(host, *port, user, *secure),
+            other => Err(AppError::InvalidPath(
+                format!("not a seafile path: {}", other.to_string_lossy()).into(),
+            )),
+        }
+    }
+}
+
 /// スキーム解決プロバイダーの登録済みベクタを構築する。
 ///
 /// 評価は **先頭一致**。疑似ルート（`Physical` の特殊文字列）を先に、任意の `Physical` を
@@ -945,6 +980,7 @@ pub(super) fn build_scheme_providers(
     ftp_connections: Arc<FtpConnections>,
     webdav_connections: Arc<WebDavConnections>,
     s3_connections: Arc<S3Connections>,
+    seafile_connections: Arc<SeafileConnections>,
     archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
     archive_providers: Vec<Arc<dyn ArchiveProvider>>,
 ) -> (
@@ -990,6 +1026,9 @@ pub(super) fn build_scheme_providers(
         }),
         Arc::new(S3SchemeProvider {
             connections: s3_connections,
+        }),
+        Arc::new(SeafileSchemeProvider {
+            connections: seafile_connections,
         }),
         // ── クラウド（遅延生成、汎用実装の 6 インスタンス）──
         Arc::new(CloudSchemeProvider {

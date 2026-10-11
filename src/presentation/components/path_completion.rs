@@ -36,7 +36,7 @@ pub fn split_input(text: &str) -> Option<(&str, &str)> {
 /// 親の綴りを、子を列挙してよい場所へ解決する。補完しない親なら `None`。
 ///
 /// 補完するのは**名前を継ぎ足せば辿れる場所**だけ——絶対の物理パス（ドライブか共有名つきの
-/// UNC）と、パス型の接続先（SFTP / FTP / WebDAV / S3）。ID ベースのクラウド
+/// UNC）と、パス型の接続先（SFTP / FTP / WebDAV / S3 / Seafile のライブラリ内）。ID ベースのクラウド
 /// （Google Drive / Box）や URL 型のクラウド・シェル・検索結果は、名前を継いでもどこも指さない
 /// ので対象外にする。
 ///
@@ -61,6 +61,12 @@ pub fn parent_location(parent_text: &str) -> Option<VirtualPath> {
             {
                 Some(location)
             }
+            // Seafile はライブラリの**中**だけ。ルート（ライブラリ一覧）の子は表示名がライブラリ名で
+            // 境界パスの区間が repo_id（#2537）なので、名前を継ぐと repo_id でない区間を組んで 404 に
+            // なる。ライブラリ内は名前と区間が一致する。
+            VirtualPath::Seafile {
+                ref host, ref path, ..
+            } if !host.is_empty() && !path.trim_matches('/').is_empty() => Some(location),
             _ => None,
         };
     }
@@ -217,6 +223,26 @@ mod tests {
         }
         // 物理パスは生のまま継ぐ。
         assert_eq!(candidate_text("C:\\", "a%20b"), "C:\\a%20b");
+    }
+
+    /// Seafile のルート（ライブラリ一覧）は補完しない。子の表示名（ライブラリ名）を継ぐと
+    /// repo_id でない区間になり 404 になる（#2537、PR レビュー P2）。ライブラリ内は補完する。
+    #[test]
+    fn seafile_completes_inside_a_library_but_not_at_the_library_list() {
+        assert!(parent_location("seafile://u@example.com@host:443/").is_none());
+        assert!(parent_location("seafilehttp://u@example.com@127.0.0.1:8000/").is_none());
+        assert!(matches!(
+            parent_location(
+                "seafile://u@example.com@host:443/92d6b725-ac7d-4183-ab14-715cd3f882cd/"
+            ),
+            Some(VirtualPath::Seafile { .. })
+        ));
+        assert!(matches!(
+            parent_location(
+                "seafile://u@example.com@host:443/92d6b725-ac7d-4183-ab14-715cd3f882cd/docs/"
+            ),
+            Some(VirtualPath::Seafile { .. })
+        ));
     }
 
     /// ID ベースのクラウドは名前を継いでもどこも指さない（#1366 と同じ理由）。

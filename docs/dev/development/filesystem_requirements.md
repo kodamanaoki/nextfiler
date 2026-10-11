@@ -30,6 +30,8 @@ NextFiler に**新しい種類のファイルシステム**（クラウド・接
 │   │           構造が異なり ①② に乗らない → FileSystem を直接実装（§4 の写像を参照）。
 │   │        ※ S3（SigV4 署名 + XML）も同様。認証がリクエストごとの署名で、①の
 │   │           「1 操作 1 トークン」に乗らない → FileSystem を直接実装（§4）。
+│   │        ※ Seafile（Web API + 固定トークン）も同様。OAuth ではなく、衝突時に
+│   │           サーバーが黙って改名するため事前確認を FS が持つ → 直接実装（§4）。
 │   └─ No ── ステートフルな接続型プロトコル（セッション確立・接続維持・再接続が要る）か？
 │            └─ Yes → ③ ConnectionFileSystem<P> + trait ConnectionProvider
 │                      （例: SFTP / FTP・FTPS）
@@ -105,6 +107,7 @@ API 呼び出しを新たに増やしてまで載せてはならない**——�
 | Box | ✅ | `created_at`（`content_created_at` ではない。あちらは任意申告） |
 | WebDAV | ✅ | `DAV:creationdate`（RFC 4918 の**任意**プロパティ。未対応サーバーは 404 propstat で返すので `None`。**値に Unix エポックを詰めてくるサーバーがある**——Nextcloud 33 はコレクションがそれで、番兵として捨てないと全フォルダーが「1970/01/01」と表示される） |
 | S3 | ❌ | オブジェクトに作成日時の概念が無い（`LastModified` のみ） |
+| Seafile | ❌ | Web API の一覧・詳細が返すのは `mtime` だけ |
 | SFTP / FTP | ❌ | POSIX に作成日時が無い |
 | 書庫 | ❌ | 大半の形式が格納していない（`ArchiveEntry` にも無い） |
 | Dropbox | ❌ | メタデータに相当する項目が無い（`client_modified` は**クライアント側の更新日時**であって作成日時ではない） |
@@ -590,6 +593,39 @@ AWS SDK（`aws-sdk-s3`）は採らず、既存の reqwest + rustls + quick-xml �
 IAM ロール / STS AssumeRole / インスタンスプロファイル・ストレージクラス操作・バケットポリシー /
 ACL・バージョニング・署名付き URL・自己署名証明書の HTTPS エンドポイントは初回スコープ外
 （必要時に別 Issue）。
+
+### Seafile（#2537）の写像
+
+実装済み（`infrastructure/seafile_filesystem/`）。WebDAV・S3 と同じく**3 基盤のいずれにも乗せず
+`FileSystem` / `WritableFileSystem` を直接実装**した。① の `CloudProvider` は OAuth 前提で、Seafile の
+認証は**利用者ごとに 1 本の固定 API トークン**（`Authorization: Token …`）。③ は tokio 非依存が原則で
+HTTP は乗らない。新規クレートは無い（reqwest の `json` / `multipart` / `stream` と serde_json）。
+
+挙動はすべて Seafile CE 13.0.28 を Docker で立てて実測した（下表の「実測」）。
+
+| 要素 | 実装 |
+|------|----------|
+| スキーム | **`seafile://` が HTTPS**、`seafilehttp://` が平文 HTTP（S3 と同じ割り当て） |
+| 接続単位 | `SeafileClient`（オリジン + API トークン）。エンドポイント同一性は **(scheme, host, port, ユーザー名)**。S3 と同じく `ConnectionProfile.path` にもユーザー名を入れる（`credential_key` が path からしか作られないため） |
+| 認証 | `POST /api2/auth-token/` にパスワードを渡してトークンを得る。**保存するのは `Credential::ApiToken` だけ**でパスワードは保存しない（2 段階認証では再利用できない。トークンはログインのたびに同じ値＝実測）。2 段階認証で OTP が無いと **400 + レスポンスヘッダー `X-Seafile-OTP: required`**（実測）→ ダイアログを開き直してコードを求める。接続の削除でトークンは失効させない（他クライアントもログアウトする） |
+| TLS | 通常の証明書検証（TOFU は持たない。自己署名の開発サーバーは平文 `seafilehttp://`） |
+| 階層の見せ方 | ルート `/` はライブラリ一覧（`GET /api2/repos/`、id で重複排除）。境界パスは **`/<repo_id>/<ライブラリ内パス>`**——**同名のライブラリが並ぶ**（自分で同名を作れる・共有された物が同名で出る、実測）ので名前では識別できない。表示名（行名・タブ名）はライブラリ名、アドレスバーには ID が出る |
+| 暗号化ライブラリ | 未解錠のまま列挙すると **200 で空配列**（実測）→ 空のフォルダーに化けるので、ライブラリ情報の `encrypted` で先に拒否する。一覧では `FILE_ATTRIBUTE_ENCRYPTED` を付けて区別する。解錠は対象外 |
+| 読み取り専用 | 共有の permission `r` は `FILE_ATTRIBUTE_READONLY`。書き込みは 403 |
+| `get_item` | 最大 2 往復（`file/detail` → 404 なら `dir/detail`）。`dir/detail` はルート `/` に 400 を返す（実測）のでライブラリ自身はライブラリ情報から作る |
+| `open_read` | `GET /api2/repos/{id}/file/?p=` でダウンロードリンクを得て `spawn_streaming_download`。**リンクは 1 回で失効**（実測）。リンクには Authorization を付けない |
+| `open_write` | アップロードリンク（親フォルダー単位）→ multipart POST（`replace=1`）。長さ不明でも chunked で通る（実測）。**`Drop` では確定しない**——途中で切った POST は既存の中身を壊さない（実測） |
+| 作成・改名 | **衝突しても失敗せず `x (1)` に改名して成功する**（mkdir・作成・改名・コピー・移動すべて、実測）。そこで宛先の存在を先に確かめ（「確認できなかった」を「無い」に潰さない）、送信後に応答の `obj_name` が要求と違えば競争として `AlreadyExists` を返す |
+| `copy_one` / native | `supports_native_transfer = true`。`sync-batch-copy/move-item` は**使わない**（出所が無くても成功を返す・着地名を返さない、実測）。トップレベル 1 件ずつ `POST /api2/repos/{id}/fileops/{copy,move}/`（着地名を返す。ライブラリ跨ぎ可）。**`file_names` は `:` で分割される**（実測）ので `:` を含む名前は送らない。自分自身・配下への転送は手前で弾く（サーバーは `sync-batch-move` で配下へ移動すると 500、`fileops/{copy,move}` では 520。実測） |
+| 衝突解決 | FS の責務（#1153）。KeepBoth と `dest_names` は「着地 → 目的名へ改名」。ファイルの上書きは「別名で着地 → 古い宛先を削除 → 改名」の順（どこで失敗しても中身を失わない）。フォルダーの上書きは `OverwriteUnsupported`（S3 と同じ判断）。実宛先は返さない（Undo 対象外。他のクラウド FS と同じ） |
+| 削除 | `DELETE /api/v2.1/repos/{id}/{file,dir}/`。ライブラリのごみ箱に入る（単一項目の恒久削除 API は無い）ので `supports_permanent_delete` は偽。`remove_empty_dir` は持たない（再帰削除しか無い） |
+| `name_equivalence` | `Exact`（`a.txt` と `A.txt` が共存する、実測） |
+| 外部オープン | `as_web_openable()` の `browser_url`（ファイル `/lib/{id}/file{path}`、フォルダー `/library/{id}/{名前}{path}`。未ログインならログイン画面を経由） |
+| ライブラリの作成・削除・改名 | **対象外**。ルート直下への操作は理由の分かるエラーで止める |
+
+日時の変更（アップロードの `last_modify` はあるが `open_write` が元の日時を受け取らない）・暗号化
+ライブラリの解錠・サブパス配下に置いた Seafile（`SITE_ROOT`）・サーバー検索・名前に `\` を含む項目は
+初回スコープ外。
 
 ---
 

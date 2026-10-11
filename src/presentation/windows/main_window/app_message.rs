@@ -853,6 +853,13 @@ pub enum ModalDialogKind {
         access_key_id: Option<String>,
         secure: Option<bool>,
     },
+    /// Seafile 接続（#2537）。
+    SeafileConnect {
+        host: Option<String>,
+        port: Option<u16>,
+        user: Option<String>,
+        secure: Option<bool>,
+    },
     /// 未認証のクラウドサービスへのログイン確認（#1957）。
     ///
     /// `MessageBoxW` 1 枚だが、承諾されたら**印を立ててから**認証を起こすところまでが 1 組

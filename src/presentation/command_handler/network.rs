@@ -70,6 +70,15 @@ dispatch_commands! {
         });
     }
 
+    menu::IDM_NET_SEAFILE_CONNECT => {
+        Self::post_modal(window, ModalDialogKind::SeafileConnect {
+            host: None,
+            port: None,
+            user: None,
+            secure: None,
+        });
+    }
+
     menu::IDM_NET_M365_LOGIN => { Self::handle_m365_login(window, state); }
     menu::IDM_NET_M365_LOGOUT => { Self::handle_m365_logout(window, state); }
     menu::IDM_NET_ODP_LOGIN => { Self::handle_odp_login(window, state); }
@@ -461,6 +470,35 @@ impl NetworkHandler {
         unsafe { Self::navigate_after_connect(window, outcome) };
     }
 
+    /// Seafile 接続フロー（[`ConnectFlow::connect_seafile`]）を実行し、成功したら接続先へ
+    /// 移動する（#2537）。
+    ///
+    /// `initial_*` はアドレスバーで `seafile://` / `seafilehttp://` を開こうとして未接続だった
+    /// 場合のフォールバック起動でダイアログの初期値に使う（メニュー起動時は `None`）。
+    pub(crate) unsafe fn open_seafile_connect(
+        window: HWND,
+        initial_host: Option<&str>,
+        initial_port: Option<u16>,
+        initial_user: Option<&str>,
+        initial_secure: Option<bool>,
+    ) {
+        let Some((h_font, connections)) =
+            (unsafe { Self::font_and(window, |s| s.services.seafile_connections.clone()) })
+        else {
+            return;
+        };
+        let outcome = ConnectFlow::connect_seafile(
+            window,
+            h_font,
+            &connections,
+            initial_host,
+            initial_port,
+            initial_user,
+            initial_secure,
+        );
+        unsafe { Self::navigate_after_connect(window, outcome) };
+    }
+
     /// 接続管理ダイアログ（#1329）を開き、手放した接続を開いているタブを退避させたうえで、
     /// 新規接続した場合はその接続先へ移動する。
     pub(crate) unsafe fn open_connections_manage(window: HWND) {
@@ -471,6 +509,7 @@ impl NetworkHandler {
                 ftp: s.services.ftp_connections.clone(),
                 webdav: s.services.webdav_connections.clone(),
                 s3: s.services.s3_connections.clone(),
+                seafile: s.services.seafile_connections.clone(),
             })
         }) else {
             return;

@@ -4251,6 +4251,19 @@ pub const COMMANDS: &[Command] = &[
         checked: None,
     },
     Command {
+        id: menu::IDM_NET_SEAFILE_CONNECT,
+        name: "seafile-connect",
+        name_key: "cmd-seafile-connect",
+        menu_key: Some("menu-seafile-connect"),
+        glyph: None,
+        aliases: &["seafile", "seahub"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Misc,
+        enabled: always,
+        checked: None,
+    },
+    Command {
         // #1329: SFTP / FTP / WebDAV / S3 の接続管理。`connections` を代表語に取るのは、
         // これまでこの語で出るのが SMB とクラウドの管理だけで、接続型 FS の保存済み接続に
         // 辿り着く手段が無かったため。
