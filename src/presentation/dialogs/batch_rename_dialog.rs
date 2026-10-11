@@ -1264,8 +1264,7 @@ fn scan_lookup(state: &ScanState, index: usize) -> MetadataLookup<'_> {
 
 /// 全項目のメタデータを 1 件ずつ読む。項目ごとに `cancel` を見て、立っていれば何も返さず止まる。
 ///
-/// ディレクトリかどうかはダイアログに渡る `items` に無いので `FileType::File` として問い合わせる。
-/// ディレクトリのメタデータは項目が無く、どのトークンも「値なし」になるだけで害はない。
+/// フォルダーは種別を `Directory` として渡し、リゾルバーに読ませない（値なし）。
 fn scan_items(
     items: &[(PathBuf, String)],
     resolver: &dyn RoleResolver,
@@ -1276,12 +1275,20 @@ fn scan_items(
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
+        let is_virtual = resolves_as_virtual(path);
+        // フォルダーはリゾルバーが読まずに「値なし」を返す（`file_type` で判定する）。種別は
+        // `items` に無いので、実パスだけここ（ワーカー）で問い合わせる。仮想パスには触らない。
+        let file_type = if !is_virtual && std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+            FileType::Directory
+        } else {
+            FileType::File
+        };
         let item = RoleItem {
             index,
             path: path.clone(),
-            file_type: FileType::File,
+            file_type,
             name: name.clone(),
-            is_virtual: resolves_as_virtual(path),
+            is_virtual,
             thumb_size: 0,
         };
         let metadata = match resolver.resolve(&item, RoleKind::Metadata) {
@@ -1341,7 +1348,16 @@ fn spawn_scan(
 ) {
     std::thread::spawn(move || {
         let _com = crate::infrastructure::com_scope::ComScope::new();
-        let Some(results) = scan_items(&items, resolver.as_ref(), &cancel) else {
+        // プロパティハンドラー起因の panic で受け渡し口が埋まらないと、ダイアログは「読み込み中」の
+        // まま実行できなくなる。panic したら全項目を値なしとして届ける（その項目群はスキップになる）。
+        let scanned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scan_items(&items, resolver.as_ref(), &cancel)
+        }))
+        .unwrap_or_else(|_| {
+            log::warn!("一括リネーム: メタデータの読み取り中に panic。全項目を値なしとして扱う");
+            Some(items.iter().map(|(path, _)| (path.clone(), None)).collect())
+        });
+        let Some(results) = scanned else {
             return;
         };
         if cancel.load(Ordering::Relaxed) {
@@ -3316,6 +3332,41 @@ mod tests {
         let cancelled = CountingResolver::new();
         assert!(scan_items(&items, &cancelled, &AtomicBool::new(true)).is_none());
         assert!(cancelled.calls.lock().unwrap().is_empty());
+    }
+
+    /// 実在のフォルダーは `Directory` として問い合わせる（リゾルバーがプロパティストアを開かず
+    /// 値なしにする）。ファイルと、実体の無いパスは `File`。
+    ///
+    /// 落ちる条件: 種別を固定で `File` にする（フォルダーにもプロパティストアが走る）。
+    #[test]
+    fn scan_items_passes_directory_type_for_real_folders() {
+        struct TypeRecorder(std::sync::Mutex<Vec<FileType>>);
+        impl RoleResolver for TypeRecorder {
+            fn resolve(
+                &self,
+                item: &RoleItem,
+                _kind: RoleKind,
+            ) -> Result<RoleValue, crate::domain::error::AppError> {
+                self.0.lock().unwrap().push(item.file_type);
+                Ok(RoleValue::Metadata(None))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file = dir.path().join("a.jpg");
+        std::fs::write(&file, b"x").unwrap();
+        let items = vec![
+            (sub, "sub".to_string()),
+            (file, "a.jpg".to_string()),
+            (dir.path().join("missing"), "missing".to_string()),
+        ];
+        let recorder = TypeRecorder(std::sync::Mutex::new(Vec::new()));
+        scan_items(&items, &recorder, &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            vec![FileType::Directory, FileType::File, FileType::File]
+        );
     }
 
     /// 途中で取り消されたら、その項目以降を読まず結果も返さない。
