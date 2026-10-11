@@ -17,12 +17,14 @@ use std::thread;
 use crate::infrastructure::com_scope::ComScope;
 
 mod diff_fetch;
+mod edit_write_back;
 mod flatten_descend;
 mod jobs;
 pub(crate) use jobs::create_dirs_entry_key;
 mod scheduler;
 mod transfer_timestamps;
 pub use diff_fetch::{DiffFetchJob, DiffFetchTarget, FetchPurpose};
+pub use edit_write_back::EditWriteBackJob;
 pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, ContentCompareJob,
     CopyDirTreeJob, CopyDirTreeOutcome, CopyJob, CreateDirJob, CreateDirsJob, CreateDirsOutcome,
@@ -232,6 +234,10 @@ pub mod file_op {
         /// 一時ディレクトリへ書くだけで**表示中の実体は何も変えない**ので `GenericNoRefresh`
         /// （書き戻しは編集中の保存を検知したときに別途行う）。
         FETCH_FOR_EDIT => GenericNoRefresh;
+        /// リモート編集の書き戻し（#1458。Concurrent レーン）。一時コピーの写しを、編集した
+        /// 項目そのもの（取得に使ったパス・ID）へ上書きする。表示中の実体のサイズと更新日時が
+        /// 変わるので `Generic`（再列挙する）。
+        EDIT_WRITE_BACK => Generic;
     }
 }
 
@@ -2092,6 +2098,26 @@ impl JobManager {
         self.submit(Box::new(DiffFetchJob {
             targets: vec![target],
             purpose: FetchPurpose::Edit,
+        }))
+    }
+
+    /// リモート編集の書き戻しを Concurrent レーンに投入する（#1458）。
+    ///
+    /// `op_type = EDIT_WRITE_BACK`。`source`（一時コピーの写し）を、`dest_fs` の `dest_path`
+    /// ——取得に使った項目のパスそのもの——へ上書きする。転送（コピー）を通さない理由は
+    /// [`EditWriteBackJob`] のモジュール doc。
+    pub fn request_edit_write_back(
+        &self,
+        source: std::path::PathBuf,
+        dest_fs: Arc<dyn crate::domain::FileSystem>,
+        dest_path: std::path::PathBuf,
+        name: String,
+    ) -> JobId {
+        self.submit(Box::new(EditWriteBackJob {
+            source,
+            dest_fs,
+            dest_path,
+            name,
         }))
     }
 

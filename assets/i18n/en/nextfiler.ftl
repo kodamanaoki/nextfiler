@@ -904,6 +904,7 @@ op-move-title = Move to...
 op-compare-content-title = Comparing contents
 op-fetch-for-diff-title = Fetching files for the diff tool
 op-fetch-for-edit-title = Fetching a file for editing
+op-edit-write-back-title = Uploading an edited file
 
 dialog-property-title = Change Attributes: {$filename}
 dialog-property-readonly = Read-only
@@ -1427,6 +1428,7 @@ confirm-edit-many-title = Edit multiple files
 confirm-edit-many-message = Open { $count } files in the editor?
 confirm-remote-edit-upload-title = Upload changes
 confirm-remote-edit-upload-message = Upload the changes to "{ $name }" to { $location }, overwriting it?
+confirm-remote-edit-upload-message-here = Upload the changes to "{ $name }" to its original location, overwriting it?
 confirm-user-command-many-title = Run the command repeatedly
 confirm-user-command-many-message = Start { $count } processes?
 

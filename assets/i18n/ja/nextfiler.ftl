@@ -902,6 +902,7 @@ op-move-title = 移動先...
 op-compare-content-title = 内容の比較
 op-fetch-for-diff-title = 差分ツールへ渡すファイルの取得
 op-fetch-for-edit-title = 編集のためのファイルの取得
+op-edit-write-back-title = 編集したファイルの書き戻し
 
 dialog-property-title = 属性の変更: {$filename}
 dialog-property-readonly = 読み取り専用
@@ -1419,6 +1420,7 @@ confirm-edit-many-title = 複数のファイルを編集
 confirm-edit-many-message = { $count } 件のファイルをエディターで開きます。よろしいですか？
 confirm-remote-edit-upload-title = 変更を書き戻す
 confirm-remote-edit-upload-message = 「{ $name }」の変更を { $location } へ書き戻します（上書き）。よろしいですか？
+confirm-remote-edit-upload-message-here = 「{ $name }」の変更を元の場所へ書き戻します（上書き）。よろしいですか？
 confirm-user-command-many-title = 外部コマンドの繰り返し実行
 confirm-user-command-many-message = { $count } 個のプロセスを起動します。よろしいですか？
 

@@ -241,6 +241,18 @@ impl RemoteEditSession {
         }
     }
 
+    /// 書き戻しを始める前に取りやめた（転送元の写しを作る間に保存が重なり、写しが安定した
+    /// 内容だと確かめられなかった）。失敗とは扱わず、その保存が終わって届く通知で尋ね直す
+    /// （ここで尋ね直すと、保存途中の内容で尋ねることになる）。
+    pub fn on_upload_aborted(&mut self) -> UploadFollowUp {
+        self.uploading = None;
+        if self.ending && !self.busy() {
+            UploadFollowUp::End
+        } else {
+            UploadFollowUp::Idle
+        }
+    }
+
     /// 尋ねずに最新の内容だけを記録する。締める直前に実ファイルを読み直した結果を渡し、
     /// [`end_outcome`](Self::end_outcome) が最後の保存を見落とさないようにする。
     pub fn observe(&mut self, hash: ContentHash) {
@@ -343,6 +355,20 @@ mod tests {
         s.observe(C);
         assert_eq!(s.on_upload_done(true), UploadFollowUp::Idle);
         assert_eq!(s.end_outcome(), EndOutcome::DeleteTemp);
+    }
+
+    /// 写しの作成中に保存が重なって取りやめたら、失敗扱いにせず（同じ内容でも次の保存で
+    /// 尋ねる）、その場では尋ね直さない（保存途中の内容で尋ねたら落ちる）。
+    #[test]
+    fn aborted_upload_waits_for_the_next_save() {
+        let mut s = RemoteEditSession::new(A);
+        assert_eq!(s.on_saved(B), SaveDecision::Ask(B));
+        assert_eq!(s.on_answer(true), AnswerDecision::Upload(B));
+        assert_eq!(s.on_upload_aborted(), UploadFollowUp::Idle);
+        assert_eq!(s.on_saved(C), SaveDecision::Ask(C));
+        assert_eq!(s.on_answer(true), AnswerDecision::Upload(C));
+        assert_eq!(s.on_upload_aborted(), UploadFollowUp::Idle);
+        assert_eq!(s.on_saved(C), SaveDecision::Ask(C), "失敗扱いにしない");
     }
 
     /// 通知の届いていない保存も、締める直前の読み直し（`observe`）で拾って一時コピーを残す。

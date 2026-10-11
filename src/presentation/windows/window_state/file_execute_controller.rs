@@ -501,15 +501,13 @@ impl FileExecuteController {
             if item.subkind.is_some() {
                 return EditAction::Warn(EditBlocked::NotWritable);
             }
-            let Some(dest_dir) = Self::remote_edit_dest_dir(state, pane_index, item) else {
-                return EditAction::Warn(EditBlocked::Unresolvable);
-            };
+            let location = Self::remote_edit_location(state, pane_index, item);
             return EditAction::Remote(super::remote_edit_controller::RemoteEditRequest {
                 fs,
                 path,
                 name: item.name.clone(),
                 size: item.size,
-                dest_dir,
+                location,
                 command,
             });
         }
@@ -566,17 +564,22 @@ impl FileExecuteController {
         })
     }
 
-    /// リモート編集の書き戻し先（項目の親フォルダー, #1458）。決められなければ `None`。
+    /// リモート編集の確認に出す置き場所（項目の親フォルダー, #1458）。分からなければ `None`。
     ///
-    /// **項目のパスから逆算しない。** ID で項目を指す FS（Google Drive / Box）では、一覧の
-    /// 項目のパスは `gdrive://{fileId}` という親を含まない形で、`parent()` は「クラウド
-    /// ドライブ」セクション（`cloud://`）を返す——書き戻しが必ず失敗する。普通のフォルダー
-    /// 一覧なら、項目の親は**表示中のフォルダーそのもの**なので、そちらを使う。
+    /// **表示にだけ使う。** 書き戻し先は取得に使った項目のパスそのもの（ID 方式の FS ならその
+    /// 実体）なので、ここが決まらなくても編集は始められる——断ると、クラウドの検索結果から
+    /// 編集できなくなる（PR#2568 レビュー P2）。
     ///
-    /// 表示中のフォルダーが親でない一覧（横断集約・検索・再帰列挙の行）だけは項目のパスから
-    /// 引く。そこで ID の FS の項目（区間が 1 つしか無いもの）に当たったら、親を知る手段が
-    /// 無いので断る。
-    fn remote_edit_dest_dir(
+    /// - 普通のフォルダー一覧: 項目の親は**表示中のフォルダーそのもの**。項目のパスから逆算
+    ///   しない——ID 方式の FS（Google Drive / Box）の項目は `gdrive://{fileId}` という親を
+    ///   含まない形で、`parent()` は「クラウドドライブ」セクション（`cloud://`）になる。
+    /// - 検索結果: 行が運ぶ所在を引く既存の親解決（[`search_hit_parent`]。基点直下なら基点、
+    ///   配下なら `relative_dir` の所在）。
+    /// - それ以外（横断集約・再帰列挙の行）: 項目のパスから引き、ID 方式で区間が 1 つしか
+    ///   無いものは分からない。
+    ///
+    /// [`search_hit_parent`]: crate::application::navigator::search_hit_parent
+    fn remote_edit_location(
         state: &WindowState,
         pane_index: usize,
         item: &crate::domain::FileItem,
@@ -587,10 +590,12 @@ impl FileExecuteController {
             .panes
             .get(pane_index)?
             .get_current_path();
-        let listed_in_current = !crate::application::navigator::is_cross_fs_listing(current)
-            && !current.is_search()
-            && item.relative_dir.is_none();
-        if listed_in_current {
+        if current.is_search() {
+            return crate::application::navigator::search_hit_parent(current, item);
+        }
+        if !crate::application::navigator::is_cross_fs_listing(current)
+            && item.relative_dir.is_none()
+        {
             return Some(current.clone());
         }
         match VirtualPath::from_string(&item.path.to_string_lossy()) {
@@ -3308,10 +3313,11 @@ mod tests {
     }
 
     /// ID で項目を指す FS（Google Drive）の項目は、パスに親を含まない（`gdrive://{fileId}`）。
-    /// 書き戻し先を項目のパスから逆算すると「クラウドドライブ」セクション（`cloud://`）になり、
-    /// 書き戻しが必ず失敗する——表示中のフォルダーを書き戻し先にしなければ落ちる。
+    /// 書き戻し先は**その ID そのもの**（名前で引き直すと同名の別ファイルへ書く）で、確認に
+    /// 出す場所は表示中のフォルダー——項目のパスから逆算すると「クラウドドライブ」
+    /// セクション（`cloud://`）になる。
     #[test]
-    fn remote_edit_writes_back_into_the_shown_folder_for_an_id_based_fs() {
+    fn remote_edit_writes_to_the_item_itself_for_an_id_based_fs() {
         use crate::presentation::windows::window_state::pane_test_support::gd_path;
 
         let folder = gd_path(&[("root", "My Drive"), ("FOLDER", "Work")]);
@@ -3329,7 +3335,55 @@ mod tests {
         );
 
         match FileExecuteController::edit_action(&mut state, 0) {
-            EditAction::Remote(request) => assert_eq!(request.dest_dir, folder),
+            EditAction::Remote(request) => {
+                assert_eq!(request.path, PathBuf::from("gdrive://FILEID"));
+                assert_eq!(request.location, Some(folder));
+            }
+            EditAction::Warn(reason) => panic!("リモート編集にすべき: {reason:?}"),
+            _ => panic!("リモート編集にすべき"),
+        }
+    }
+
+    /// クラウド（Google Drive）の検索結果の行は単一区間のパス（`gdrive://{id}`）で、項目の
+    /// パスからは親が出ない。断ったら落ちる（書き戻し先は項目そのもので、場所は表示にしか
+    /// 使わない）。場所は行が運ぶ所在から引く——基点直下なら検索の基点（PR#2568 レビュー P2）。
+    #[test]
+    fn remote_edit_accepts_a_cloud_search_hit_and_shows_its_parent() {
+        use crate::application::navigator::{NavCommit, NavKind};
+        use crate::domain::virtual_path::SearchQuery;
+        use crate::presentation::windows::window_state::pane_test_support::gd_path;
+
+        let base = gd_path(&[("root", "My Drive"), ("FOLDER", "Work")]);
+        let mut state = local_state();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .begin_navigation(NavCommit {
+                path: VirtualPath::Search {
+                    base: Box::new(base.clone()),
+                    query: Box::new(SearchQuery::new("a")),
+                },
+                fs: Arc::new(MockFileSystem::new(vec![])),
+                kind: NavKind::Push,
+                target_name: None,
+            });
+        focus_item(
+            &mut state,
+            crate::domain::FileItem::new(
+                "a.txt".to_string(),
+                PathBuf::from("gdrive://FILEID"),
+                crate::domain::FileType::File,
+                1,
+                None,
+                0,
+            ),
+        );
+
+        match FileExecuteController::edit_action(&mut state, 0) {
+            EditAction::Remote(request) => {
+                assert_eq!(request.path, PathBuf::from("gdrive://FILEID"));
+                assert_eq!(request.location, Some(base));
+            }
             EditAction::Warn(reason) => panic!("リモート編集にすべき: {reason:?}"),
             _ => panic!("リモート編集にすべき"),
         }
@@ -3374,8 +3428,8 @@ mod tests {
                 assert_eq!(request.name, "a.txt");
                 assert_eq!(request.size, 42);
                 assert_eq!(
-                    request.dest_dir,
-                    VirtualPath::from_string("sftp://host/dir")
+                    request.location,
+                    Some(VirtualPath::from_string("sftp://host/dir"))
                 );
                 assert_eq!(request.command.as_deref(), Some("code.exe"));
             }

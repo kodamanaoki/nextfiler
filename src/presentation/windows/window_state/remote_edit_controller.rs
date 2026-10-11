@@ -70,14 +70,18 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 pub(crate) struct RemoteEditRequest {
     /// 対象の置き場所の FS（`open_target` で行ごとに解決済み）。
     pub fs: Arc<dyn FileSystem>,
-    /// `fs` が受け取る形のパス（取得に使う）。
+    /// `fs` が受け取る形のパス。取得にも書き戻しにも**これをそのまま使う**——ID 方式の FS
+    /// （`gdrive://{id}`）ではその実体を指し、名前で引き直さないので同名の別ファイルへ
+    /// 書かない（PR#2568 レビュー P1）。
     pub path: PathBuf,
-    /// 表示名（一時ファイル名の元・書き戻すときの名前）。
+    /// 表示名（一時ファイル名の元・確認の文言）。
     pub name: String,
     /// 一覧が持つサイズ（取得の進捗の総量）。
     pub size: u64,
-    /// 書き戻し先のフォルダー（項目の親）。
-    pub dest_dir: VirtualPath,
+    /// 確認の文言に出す置き場所（項目の親フォルダー）。**表示にだけ使う**——書き戻し先は
+    /// [`path`](Self::path)。分からない行（親を運ばない検索結果）では `None` で、場所を伏せた
+    /// 文言にする。
+    pub location: Option<VirtualPath>,
     /// `[editor] command`。`None` は `edit` 動詞。
     pub command: Option<String>,
 }
@@ -94,7 +98,9 @@ pub struct PendingEditFetch {
 pub struct ActiveRemoteEdit {
     session: RemoteEditSession,
     fs: Arc<dyn FileSystem>,
-    dest_dir: VirtualPath,
+    /// 書き戻し先（取得に使った項目のパス）。
+    path: PathBuf,
+    location: Option<VirtualPath>,
     name: String,
     local: PathBuf,
     session_dir: PathBuf,
@@ -331,7 +337,8 @@ impl RemoteEditController {
             ActiveRemoteEdit {
                 session: RemoteEditSession::new(baseline),
                 fs: request.fs,
-                dest_dir: request.dest_dir,
+                path: request.path,
+                location: request.location,
                 name: request.name.clone(),
                 local,
                 session_dir,
@@ -403,7 +410,7 @@ impl RemoteEditController {
                 Some((
                     state.services.dialog_service.clone(),
                     edit.name.clone(),
-                    edit.dest_dir.address_bar_path(),
+                    edit.location.as_ref().map(VirtualPath::address_bar_path),
                 ))
             })
         else {
@@ -411,11 +418,19 @@ impl RemoteEditController {
         };
         // --- 2. モーダル中: 借用ゼロ ---
         let title = crate::fl!("confirm-remote-edit-upload-title");
-        let message = crate::fl!(
-            "confirm-remote-edit-upload-message",
-            name = name.as_str(),
-            location = location.as_str()
-        );
+        let message = match &location {
+            Some(location) => crate::fl!(
+                "confirm-remote-edit-upload-message",
+                name = name.as_str(),
+                location = location.as_str()
+            ),
+            // 親を運ばない行（クラウドの検索結果の一部）。書き戻し先は項目そのものなので
+            // 場所が分からなくても書けるが、知らない場所を名乗らない。
+            None => crate::fl!(
+                "confirm-remote-edit-upload-message-here",
+                name = name.as_str()
+            ),
+        };
         // 利用者はエディターの前にいるので、他のアプリの上に見える形で出す（後ろに隠れると
         // 「保存しても何も出ない」に見える）。
         let upload =
@@ -456,14 +471,24 @@ impl RemoteEditController {
         }
     }
 
-    /// 上書きの転送を投入する。投入できなければ失敗として判定へ返す。
+    /// 書き戻しのジョブを投入する。投入できなければ失敗として判定へ返す。
     ///
     /// 送るのは一時コピーそのものでなく、**この時点の写し**（[`ActiveRemoteEdit::upload_snapshot_path`]）。
-    /// 転送は他のジョブの後ろで待つことがあり、その間や転送中にも保存は起きる——一時コピーを
+    /// ジョブは他のジョブの後ろで待つことがあり、その間や転送中にも保存は起きる——一時コピーを
     /// 直に読むと、切り詰めてから書くエディターの保存の途中を送り、しかもその内容を
-    /// 「書き戻し済み」と記録しうる。写した内容のハッシュを判定へ渡し、成功したらそれを
-    /// 書き戻し済みとする。写しは UI スレッドで作る——エディターで扱う規模のファイルを想定
-    /// しており、写しをジョブへ回すと「写した内容」を判定へ返す経路がもう 1 本要る。
+    /// 「書き戻し済み」と記録しうる。写しは UI スレッドで作る——エディターで扱う規模のファイルを
+    /// 想定しており、写しをジョブへ回すと「写した内容」を判定へ返す経路がもう 1 本要る。
+    ///
+    /// **写しそのものも保存と重なりうる**（確認の表示中も保存はできる。PR#2568 レビュー P2）。
+    /// 写した後に一時コピーを読み直し、写しと同じ内容であることを確かめてから送る。食い違えば
+    /// 保存の途中だったので**送らずに取りやめ**、その保存が終わって届く通知で尋ね直す
+    /// （[`RemoteEditSession::on_upload_aborted`]）。
+    ///
+    /// 書き込み先は取得に使った**項目のパスそのもの**（[`ActiveRemoteEdit::path`]）。転送
+    /// （コピー）へ回すと宛先を名前で引き直し、Google Drive の同名ファイルで別の実体を壊す
+    /// （PR#2568 レビュー P1、理由の全文は `EditWriteBackJob`）。
+    ///
+    /// [`ActiveRemoteEdit::path`]: ActiveRemoteEdit
     fn upload(state: &mut WindowState, window: HWND, id: RemoteEditId) {
         let Some(edit) = state.ui.remote_edits.active.get_mut(&id) else {
             return;
@@ -490,13 +515,30 @@ impl RemoteEditController {
                 return;
             }
         };
+        if hash_file(&edit.local) != Some(actual) {
+            log::info!("書き戻しの写しを作る間に保存が重なった。次の保存の通知で尋ね直す");
+            match edit.session.on_upload_aborted() {
+                UploadFollowUp::End => Self::end(state, id),
+                UploadFollowUp::Ask(hash) => Self::post_ask(window, id, hash),
+                UploadFollowUp::Idle => {}
+            }
+            return;
+        }
         edit.session.on_upload_content(actual);
         let name = edit.name.clone();
-        let dest_dir = edit.dest_dir.clone();
+        let path = edit.path.clone();
         let fs = edit.fs.clone();
-        match FileOperationController::submit_write_back(
-            state, snapshot, name, dest_dir, fs, window,
-        ) {
+
+        state.ui.current_op_label = Some(OpLabel::new(crate::fl!("progress-operation-write-back")));
+        // 採番された JobId に控えを紐付けるため、投入したものをクロージャの外へ持ち出す
+        // （取得と同じ）。Undo 文脈は登録しない（元の内容が手元に無く、取り消しは成立しない）。
+        let mut submitted = None;
+        FileOperationController::with_job_manager_history(state, None, |jm| {
+            let job = jm.request_edit_write_back(snapshot, fs, path, name);
+            submitted = Some(job);
+            Some(job)
+        });
+        match submitted {
             Some(job) => {
                 state.ui.remote_edits.pending_upload.insert(job, id);
             }
@@ -568,7 +610,8 @@ mod tests {
         ActiveRemoteEdit {
             session: RemoteEditSession::new(hash_file(&local).unwrap()),
             fs: Arc::new(MockFileSystem::new(vec![])),
-            dest_dir: VirtualPath::from_string("sftp://host/dir"),
+            path: PathBuf::from("sftp://host/dir/a.txt"),
+            location: Some(VirtualPath::from_string("sftp://host/dir")),
             name: "a.txt".to_string(),
             local,
             session_dir,
