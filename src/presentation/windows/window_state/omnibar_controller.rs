@@ -42,8 +42,8 @@ use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::specs::BreadcrumbBarOperation;
 use crate::presentation::components::toast_notification::ToastOptions;
 use crate::presentation::windows::window_state::{
-    DirectoryListingController, NavigationController, RolesController, StatusUiController,
-    TreeController,
+    DirectoryListingController, MetadataSortController, NavigationController, RolesController,
+    StatusUiController, TreeController,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
@@ -617,6 +617,8 @@ impl OmnibarController {
         if let Some(lv) = Self::list_view_at(state, origin.pane_index, origin.tab_index) {
             lv.set_filter(arg);
         }
+        // フィルターがメタデータ条件を含むなら全件走査を起こし、含まなくなったら取り消す（#2572）。
+        MetadataSortController::ensure_metadata_scan(state, origin.pane_index, origin.tab_index);
         // 可視集合が変わったので、絞り込み後の表示リストでロール解決（アイコン）を張り直す。
         // 旧 viewport 前提のままだと、絞り込みで新たに可視化された項目のアイコンが解決されない（#642）。
         if origin.displayed {
@@ -779,6 +781,8 @@ impl OmnibarController {
         if let Some(lv) = Self::list_view_at(state, pane_index, tab_index) {
             lv.set_filter(None);
         }
+        // フィルターが外れたのでメタデータ走査が不要なら取り消す（#2572）。
+        MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
         RolesController::seed_roles_updater_for_pane(state, pane_index);
         StatusUiController::update_status_bar(state);
         true
@@ -823,6 +827,12 @@ impl OmnibarController {
     /// が全部落とす）なら、一覧側は絞らずに全件表示している——それでもマスクとして返すと、
     /// 一覧に何の効果も無い保持語のせいで操作対象だけが空になる。一覧の
     /// [`set_filter_impl`](crate::application::item_model::ItemModel) と同じ判定。
+    ///
+    /// 保持語がメタデータ条件（`width:` / `title:` など。`ItemCondition::reads_metadata`）を含むときも
+    /// `None`。一覧はメタデータで絞っていても、操作の展開（`flatten_descend::expand_masked`）は
+    /// メタデータ条件を評価せず落とすため、そのまま返すと `*.jpg width:>1920` が全 jpg を運ぶ
+    /// 「絞ったつもりで余分に運ぶ」になる。状態バーの「操作にも適用」の印も本関数を読むので、
+    /// 操作に効いていないと正直に出る。操作側でのメタデータ評価は後続 Issue。
     pub fn held_scope_mask(state: &WindowState) -> Option<String> {
         let held = Self::active_held_filter(state)?;
         let scoped = state
@@ -836,6 +846,12 @@ impl OmnibarController {
         if crate::application::item_condition::ItemCondition::parse(held)
             .condition
             .is_empty()
+        {
+            return None;
+        }
+        if crate::application::item_condition::ItemCondition::parse_for_listing(held)
+            .condition
+            .reads_metadata()
         {
             return None;
         }
@@ -871,6 +887,8 @@ impl OmnibarController {
                     None => lv.set_filter(None),
                 }
             }
+            // 解除（または保持語へ戻す）でメタデータ走査の要否が変わる（#2572）。
+            MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
             // 全件表示へ戻ったので、旧フィルター表示リストで seed されたロール解決を全件で張り直す（#642）。
             if displayed {
                 RolesController::seed_roles_updater_for_pane(state, pane_index);
@@ -1949,6 +1967,8 @@ impl OmnibarController {
             // マスクを効かせるには、保持中でもフォルダーが辿れ・選べる必要がある。
             lv.set_held_filter(&held);
         }
+        // 保持語がメタデータ条件なら走査を起こす（#2572）。
+        MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
         RolesController::seed_roles_updater_for_pane(state, pane_index);
         StatusUiController::update_status_bar(state);
     }
@@ -3922,6 +3942,33 @@ mod tests {
         })));
 
         assert_eq!(OmnibarController::held_scope_mask(&state), None);
+    }
+
+    /// 保持語がメタデータ条件を含むと、設定がオンでも `held_scope_mask` は `None`。操作の展開は
+    /// メタデータを評価しないので、返すと `*.jpg width:>1920` が全 jpg を運んでしまう（#2572）。
+    ///
+    /// 落ちる条件: メタデータ条件の判定が無く `Some` を返す／メタデータ無しの保持語まで `None` にする。
+    #[test]
+    fn held_scope_mask_is_none_for_metadata_held_filter() {
+        let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])));
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(AppConfig {
+            filter: Some(crate::domain::config::FilterConfig {
+                clear_on_go_up: None,
+                hide_patterns: None,
+                held_scopes_operations: Some(true),
+            }),
+            ..Default::default()
+        })));
+
+        state.ui.pane_manager.panes[0].active_tab_mut().held_filter =
+            Some("*.jpg width:>1920".to_string());
+        assert_eq!(OmnibarController::held_scope_mask(&state), None);
+
+        state.ui.pane_manager.panes[0].active_tab_mut().held_filter = Some("*.jpg".to_string());
+        assert_eq!(
+            OmnibarController::held_scope_mask(&state),
+            Some("*.jpg".to_string())
+        );
     }
 
     // ===== ツリー絞り込み（#1447 / OmnibarMode::TreeFilter）=====

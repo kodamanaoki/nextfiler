@@ -541,6 +541,10 @@ pub trait ListViewOperation {
     /// （保持フィルター #1347 用、#2229）。フォルダー選択を辿り・選ぶ導線として残すため。
     /// 一時的な入力中の即時フィルターは `set_filter` を使い続けフォルダーも絞る。既定 no-op。
     fn set_held_filter(&self, _query: &str) {}
+    /// 即時フィルターがメタデータ条件を含むか（#2572）。真なら全件走査の結果で評価する。既定は false。
+    fn filter_reads_metadata(&self) -> bool {
+        false
+    }
     /// パターン一括マーク（#860 / #1487）。`spec` に該当する表示中の行のチェックを、`spec` の
     /// 動作（付与 / 解除 / 反転）どおりに動かす。既定 no-op。
     ///

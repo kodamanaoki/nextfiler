@@ -5000,6 +5000,103 @@ mod tests {
         assert!(!after_rows, "行が動いたら改名を畳む");
     }
 
+    /// メタデータ条件の即時フィルターで、走査完了により現れた行のマークが失われない（#2572）。
+    /// `apply_view_change` が「変更前に不可視だった backup 側のチェック」を再マップへ足さないと、
+    /// 現れた a・c が未チェックのままになり、フィルター解除の合流からも落ちて全件チェックに戻らない。
+    #[test]
+    fn metadata_filter_reveal_keeps_marks() {
+        use crate::application::item_model::FileItemModel;
+        use crate::domain::item_metadata::ItemMetadata;
+        use crate::domain::{FileItem, FileType};
+        use std::path::PathBuf;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let file = |name: &str| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(format!(r"C:\{name}")),
+                FileType::File,
+                1,
+                None,
+                0,
+            )
+        };
+        let model = FileItemModel::new(vec![file("a.jpg"), file("b.jpg"), file("c.jpg")]);
+        let a = model.source_id_of("a.jpg").expect("a");
+        let b = model.source_id_of("b.jpg").expect("b");
+        let c = model.source_id_of("c.jpg").expect("c");
+        view.set_model(Box::new(model));
+        let width = |w: u32| {
+            Some(std::sync::Arc::new(ItemMetadata {
+                width: Some(w),
+                ..Default::default()
+            }))
+        };
+        // フィルターの無い状態で全件をチェックしておく。
+        {
+            let state = unsafe { state_mut(view.handle) }.expect("ビューの状態が無い");
+            for i in 0..3 {
+                state.selection.set_checked(i, true);
+            }
+        }
+        let checked_ids = |view: &ItemListView| -> Vec<usize> {
+            let state = unsafe { state_mut(view.handle) }.expect("ビューの状態が無い");
+            let m = state.model.as_deref().expect("モデル");
+            let mut ids: Vec<usize> = state
+                .selection
+                .checked_indices()
+                .into_iter()
+                .filter_map(|i| m.stable_id(i))
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        // 全件未走査 → 条件に合う行が無く、全件が隠れる。
+        view.set_filter(Some("width:>100"));
+        let hidden_all = checked_ids(&view);
+        // 走査完了: a(200)・c(300) が現れる。現れた行はチェック済みでなければならない。
+        view.apply_item_metadata(&[(a, width(200)), (b, width(50)), (c, width(300))]);
+        let revealed = checked_ids(&view);
+        // 解除すると、隠れていた b も含めて全件がチェック済みに戻る。
+        view.set_filter(None);
+        let restored = checked_ids(&view);
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+
+        let mut ac = vec![a, c];
+        ac.sort_unstable();
+        let mut abc = vec![a, b, c];
+        abc.sort_unstable();
+        assert!(hidden_all.is_empty(), "前提: 全件が隠れている");
+        assert_eq!(revealed, ac, "現れた行のチェックが失われた");
+        assert_eq!(restored, abc, "解除後に全件のチェックへ戻らない");
+    }
+
     /// 背景 stat（#2327）で陳腐化が分かった行だけ、キャッシュ由来（stale）の上書きと比較キーを
     /// 外す。その場で測った（fresh）行には触らない。
     #[test]

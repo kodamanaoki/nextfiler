@@ -1,20 +1,23 @@
 //! メタデータ列（#1385）で並べ替えるための全件走査。
 //!
 //! 可視範囲だけの解決（`RoleKind::Metadata` を `RolesController` が投入する経路）では、画面外の行に
-//! 値が無く並べられない（グループ化も同じ。#2570）。ソート指定またはグループ化の基準にメタデータロールが含まれるときは、表示中フォルダーの
+//! 値が無く並べられない（グループ化も、メタデータ条件の即時フィルターも同じ。#2570 / #2572）。ソート指定・グループ化の基準・即時フィルターのいずれかがメタデータを読むときは、表示中フォルダーの
 //! 未走査ファイルを `MetadataScanJob`（Concurrent レーン）で背景に全件読み、**完了時に 1 回だけ**
 //! [`AppMessage::MetadataScanned`] で受け取って比較キーとセル表示の両方へ配る。途中で小分けに
 //! 配らないのは、走査中に一覧が並び替わり続けるのを避けるため。
 //!
-//! 走査を起こすのは [`MetadataSortController::ensure_metadata_scan`] ただ 1 つで、入口は 4 つ:
+//! 走査を起こすのは [`MetadataSortController::ensure_metadata_scan`] ただ 1 つで、入口は
 //! ソートの要求（`ViewSettingsController::request_sort`）、グループ化の設定
 //! （`ViewSettingsController::set_group_role`）、列挙完了（保存済みのソートかグループ基準が
-//! メタデータ）、監視差分のバッチ後。ストリーミングの途中バッチからは呼ばない（#533: 列挙の途中のモデルへ
+//! メタデータ）、監視差分のバッチ後、そして即時フィルター（#2572）の変更——
+//! `OmnibarController` の `on_query_changed`・保持の解除・`deactivate_inner`・`apply_held_filter`
+//! の 4 つ。フィルターはメタデータ条件の間、走査が済むまで未走査の項目を隠し（プレースホルダーは
+//! 「メタデータを読み込み中」）、完了時の `set_item_metadata` で一致項目が現れる。ストリーミングの途中バッチからは呼ばない（#533: 列挙の途中のモデルへ
 //! 値を当てない）。
 //!
-//! ソートもグループ化もメタデータでないとき（メタデータ以外へ戻したとき）は、同じ入口が飛行中の
-//! 走査を取り消す——どの入口から来ても「並べるにもグループ化するにもメタデータが要らないなら
-//! 走査は要らない」で一貫する。
+//! ソートもグループ化もフィルターもメタデータでないとき（メタデータ以外へ戻したとき）は、同じ入口が
+//! 飛行中の走査を取り消す——どの入口から来ても「並べるにも、グループ化するにも、絞るにもメタデータが
+//! 要らないなら走査は要らない」で一貫する。
 //!
 //! 一覧のモデルが別物に置き換わる経路（`ListViewOperation::set_model`）では必ず
 //! [`MetadataSortController::cancel_slot`] で飛行中の走査を捨てる——結果の安定 ID は走査を
@@ -22,8 +25,8 @@
 //!
 //! [`AppMessage::MetadataScanned`]: crate::presentation::windows::main_window::app_message::AppMessage::MetadataScanned
 
-use super::WindowState;
 use super::roles_controller::{apply_metadata_cells, build_role_item};
+use super::{StatusUiController, WindowState};
 use crate::application::item_model::SortRole;
 use crate::application::job_manager::{
     JobId, JobManager, MetadataScanCompletion, MetadataScanTarget,
@@ -80,9 +83,9 @@ impl MetadataSortController {
     /// `(pane_index, tab_index)` のタブの一覧が**メタデータで並べられるべき**なのに値が揃っていない
     /// とき、未走査のファイルを全件走査へ投入する。
     ///
-    /// 投入するのは、ソート指定（主キーか副キー）かグループ化の基準がメタデータロールで、未走査の
-    /// 行があり、かつそのタブに飛行中の走査が無いときだけ。どちらもメタデータでなければ飛行中の
-    /// 走査を取り消す。ストリーミング列挙の最中は投入しない。
+    /// 投入するのは、ソート指定（主キーか副キー）・グループ化の基準・即時フィルターのいずれかが
+    /// メタデータを読み、未走査の行があり、かつそのタブに飛行中の走査が無いときだけ。どれもメタデータを
+    /// 要らなければ飛行中の走査を取り消す。ストリーミング列挙の最中は投入しない。
     pub(crate) fn ensure_metadata_scan(
         state: &mut WindowState,
         pane_index: usize,
@@ -103,11 +106,16 @@ impl MetadataSortController {
         let Some(lv) = tab.list_view.as_ref() else {
             return;
         };
-        // 要求済みのソートを見る（背景ソートの飛行中は、モデルの指定がまだ古い）。
-        // メタデータで並べても、グループ化してもいないなら走査は要らない。飛行中のものは（メタデータ列を
+        // ソートは要求済みのものを見る（背景ソートの飛行中は、モデルの指定がまだ古い）。グループ化と
+        // 即時フィルター（#2572）はモデルの値が正しい。モデルのソートを含めて判定すると、飛行中に
+        // メタデータ以外へ戻したとき古いソートを根拠に走査が止まらない。
+        // どれもメタデータでないなら走査は要らない。飛行中のものは（メタデータ列を
         // 押してすぐ別の列へ戻した場合など）読み続けても完了時に無関係の背景ソートを捨てさせるだけなので止める。
         let grouped_by_metadata = matches!(lv.group_role(), Some(SortRole::Metadata(_)));
-        if !lv.current_sort().has_metadata_role() && !grouped_by_metadata {
+        if !lv.current_sort().has_metadata_role()
+            && !grouped_by_metadata
+            && !lv.filter_reads_metadata()
+        {
             Self::cancel_for_tab(state, pane_index, tab_index);
             return;
         }
@@ -227,6 +235,9 @@ impl MetadataSortController {
             if reordered && is_active {
                 // 表示順が変わったので解決層の並びも取り直す（`apply_sort_sync` と同じ後始末）。
                 RolesController::seed_roles_updater_for_pane(state, pane_index);
+                // 即時フィルターのメタデータ条件では、走査完了で可視件数が変わる（#2572）。
+                // 状態バーの件数も取り直す。
+                StatusUiController::update_status_bar(state);
             }
         }
 
@@ -244,6 +255,7 @@ mod tests {
     use crate::domain::item_metadata::{ItemMetadata, MetadataField};
     use crate::presentation::itemviews::columns;
     use crate::presentation::windows::window_state::DirectoryListingController;
+    use crate::presentation::windows::window_state::OmnibarController;
     use crate::presentation::windows::window_state::ViewSettingsController;
     use crate::presentation::windows::window_state::pane_test_support::{
         ScanProbe, attach_scan_probe, create_test_state, wait_until_jobs_idle,
@@ -252,6 +264,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
+    use windows::Win32::Foundation::HWND;
 
     const TITLE: SortRole = SortRole::Metadata(MetadataField::Title);
     const ARTIST: SortRole = SortRole::Metadata(MetadataField::Artist);
@@ -401,6 +414,100 @@ mod tests {
             "メタデータでグループ化すると走査が出る"
         );
         wait_until_jobs_idle(&f.state);
+    }
+
+    /// 保持フィルターを `held` にして入口（`apply_held_filter`）を通す。
+    fn hold(f: &mut Fixture, held: &str) {
+        f.state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .held_filter = Some(held.to_string());
+        OmnibarController::apply_held_filter(&mut f.state, 0);
+    }
+
+    /// 名前ソートのままメタデータ条件のフィルターを掛けると、走査が 1 本投入される。
+    ///
+    /// 落ちる条件: フィルターの入口が `ensure_metadata_scan` を呼ばない／起動条件がフィルターを
+    /// 見ない（未走査の項目が隠れたまま固まる）。
+    #[test]
+    fn metadata_filter_submits_scan() {
+        let mut f = Fixture::new(vec![file("a.txt", 10), file("b.txt", 20)], &[], false);
+        f.request(SortSpec::single(SortRole::Name, true));
+        assert_eq!(
+            f.tab().metadata_scan,
+            None,
+            "前提: 名前ソートでは走査しない"
+        );
+
+        hold(&mut f, "title:a");
+
+        assert!(
+            f.tab().metadata_scan.is_some(),
+            "メタデータ条件のフィルターで走査が出る"
+        );
+        wait_until_jobs_idle(&f.state);
+    }
+
+    /// 保持を解除すると（ソート・グループも非メタデータなら）飛行中の走査を取り消す。
+    ///
+    /// 落ちる条件: 解除の入口が `ensure_metadata_scan` を呼ばない／取り消し条件がフィルターを
+    /// 読み違える（不要な走査が最後まで読み、完了通知が出る）。
+    #[test]
+    fn clearing_metadata_filter_cancels_scan() {
+        let mut f = Fixture::new(
+            vec![file("a.txt", 10), file("b.txt", 20), file("c.txt", 30)],
+            &[],
+            true,
+        );
+        hold(&mut f, "title:a");
+        assert!(f.tab().metadata_scan.is_some(), "前提: 走査が飛行中");
+        f.probe.wait_until_asked(1);
+
+        assert!(OmnibarController::release_held_filter(
+            &mut f.state,
+            HWND::default()
+        ));
+
+        assert_eq!(f.tab().metadata_scan, None, "解除で走査を取り消す");
+        f.probe.open_gate();
+        wait_until_jobs_idle(&f.state);
+        assert!(
+            f.probe.take_done().is_empty(),
+            "取り消された走査は通知しない"
+        );
+    }
+
+    /// `title:` フィルター中に走査が完了すると、一致する項目だけが可視になる（走査前は全件隠れる）。
+    ///
+    /// 落ちる条件: 完了時にフィルターを評価し直さない（未走査のまま全件隠れ続ける）／値の有無を
+    /// 見ずに全件通す。
+    #[test]
+    fn scan_completion_reveals_metadata_filter_matches() {
+        let mut f = Fixture::new(
+            vec![file("a.txt", 10), file("b.txt", 20), file("c.txt", 30)],
+            &[("a.txt", "Alpha"), ("b.txt", "Beta"), ("c.txt", "Alps")],
+            false,
+        );
+        hold(&mut f, "title:alp");
+        assert!(f.names().is_empty(), "走査前は未走査の項目が全部隠れる");
+
+        wait_until_jobs_idle(&f.state);
+        let completion = f.probe.take_done().pop().expect("完了通知");
+        let _ =
+            crate::presentation::windows::window_state::status_ui_controller::take_last_part0_write(
+            );
+        MetadataSortController::handle_scanned(&mut f.state, completion);
+
+        assert_eq!(
+            f.names(),
+            vec!["a.txt", "c.txt"],
+            "一致する項目だけが現れる"
+        );
+        // 可視件数が変わったので状態バーの Part 0 を書き直している（修正を外すと None）。
+        assert!(
+            crate::presentation::windows::window_state::status_ui_controller::take_last_part0_write()
+                .is_some(),
+            "走査完了で可視件数が変わったら状態バーを更新する"
+        );
     }
 
     /// グループ化がメタデータの間は、ソートをメタデータ以外へ戻しても走査を取り消さない。

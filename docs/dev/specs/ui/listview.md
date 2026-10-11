@@ -704,7 +704,7 @@ List / Grid の**行が無い余白**で左ボタンを押してドラッグす�
 
 `filter_active()` と `total_item_count()`（`..` を除くフィルター無視の全件数）はステータスバーの「N / M」表示に使います。`filter_active()` は「上へ」を 2 段階にするか（#1442、設定 `[filter] clear_on_go_up`）の判定でも読みます——**行が隠れているか**で決めるので、`/` を押しただけで照合語が空の状態は対象外です。フィルター 0 件のプレースホルダーは、コントローラーからの通知ではなくモデルの `is_filtered()` からビュー側で導出します。
 
-`set_filter` は検索と同じトークン文法（`*.jpg size:>1MB type:file after:… before:… attr:hidden`）を `application::item_condition::ItemCondition` で解釈します（#1356）。名前部（トークンに残った語）は `NameMatcher` が担い（`m/…/` の正規表現・`*` / `?` のマスク・部分一致の 3 段判別、#1444）、`type:` / `after:` / `before:` / `size:` / `attr:` は `SearchMatcher` を通して評価します。`content:` / `empty:` / `tag:` は一覧の再描画では読めない（中身の読み取り・再帰走査・付与表参照が要る）ため落とし、落とした結果条件が 1 つも残らなければ未フィルター扱いにします。照合器は再構築（`set_filter` / `append_items` のバッチ）ごとに**1 回だけ**組み、項目ごとには組み直しません。
+`set_filter` は検索と同じトークン文法（`*.jpg size:>1MB type:file after:… before:… attr:hidden`）を `application::item_condition::ItemCondition` で解釈します（#1356）。名前部（トークンに残った語）は `NameMatcher` が担い（`m/…/` の正規表現・`*` / `?` のマスク・部分一致の 3 段判別、#1444）、`type:` / `after:` / `before:` / `size:` / `attr:` は `SearchMatcher` を通して評価します。`content:` / `empty:` / `tag:` は一覧の再描画では読めない（中身の読み取り・再帰走査・付与表参照が要る）ため落とし、落とした結果条件が 1 つも残らなければ未フィルター扱いにします。メタデータ条件（`width:` / `taken:` / `artist:` など、#2572）は落とさず（`ItemCondition::parse_for_listing`）、比較キーに載った走査済みの値（`SortKey.metadata`）で評価します。値は可視範囲の解決では画面外が埋まらないので、フィルターがメタデータを読む間は `MetadataSortController::ensure_metadata_scan` が全件走査を起こし（ソート・グループ化と同じ走査。入口は `OmnibarController` のフィルター変更 4 か所）、未走査と値なしの項目は隠します。走査完了の `set_item_metadata` が可視ビューを組み直して一致項目を出し、待ちの間の 0 件はプレースホルダー「メタデータを読み込み中…」（`FilterAwaitingMetadata`）で「該当なし」と区別します。照合器は再構築（`set_filter` / `append_items` のバッチ）ごとに**1 回だけ**組み、項目ごとには組み直しません。
 
 ### ダブルクリックの行き先（#1506）
 

@@ -399,6 +399,14 @@ impl ListViewOperation for MockListView {
             .lock()
             .unwrap()
             .push(format!("set_held_filter({query:?})"));
+        if let Some(flat) = self
+            .real_model
+            .borrow_mut()
+            .as_deref_mut()
+            .and_then(|m| m.as_flat_mut())
+        {
+            flat.set_filter_keeping_dirs(query);
+        }
         *self.filtered.lock().unwrap() = !query.trim().is_empty();
     }
     /// パターン一括マーク（#860）。どの一覧に届いたかだけを記録する（行のマークは模さない）。
@@ -607,6 +615,12 @@ impl ListViewOperation for MockListView {
     }
     fn group_role(&self) -> Option<crate::application::item_model::SortRole> {
         *self.group_role.lock().unwrap()
+    }
+    fn filter_reads_metadata(&self) -> bool {
+        self.real_model
+            .borrow()
+            .as_deref()
+            .is_some_and(|m| m.filter_reads_metadata())
     }
     fn set_sort(&self, spec: crate::application::item_model::SortSpec) {
         // 単一キーは従来どおり `set_sort(Role, desc)`、副キーがあれば全キーを並べる。

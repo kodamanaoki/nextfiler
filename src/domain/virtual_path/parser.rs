@@ -169,7 +169,8 @@ impl VirtualPath {
             // 形式: search://{base}?q={term}[&type={種類}][&modified_since={YYYY-MM-DD}]
             //       [&modified_before={YYYY-MM-DD}][&size={サイズ}][&attr={属性,...}]
             //       [&content={内容語}][&empty=folders][&in={起点}...][&exclude={除外パターン}]
-            //       [&flatten=1]
+            //       [&flatten=1][&width=..][&height=..][&pages=..][&taken=..]
+            //       [&title=..][&artist=..][&album=..]（メタデータ条件、#2572）
             //       または search://?base={エンコード済み base}&q={term}[&...]（#1026）
             // base は任意の正規 URL / ネイティブパス（再帰的に from_string で復元）。
             // 最初の `?` をクエリ境界とする。ほとんどの base はセグメントがパーセント
@@ -248,7 +249,10 @@ impl VirtualPath {
                     // 未指定と同じ（偽）。
                     "flatten" => query.flatten = decode_segment(value) == "1",
                     "base" if base_str.is_empty() => encoded_base = Some(decode_segment(value)),
-                    _ => {}
+                    // メタデータ条件（#2572）。キー名は Omnibar のトークンと同一。
+                    other => {
+                        query.metadata.apply_token(other, &decode_segment(value));
+                    }
                 }
             }
             let base = encoded_base.as_deref().unwrap_or(base_str);

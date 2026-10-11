@@ -102,6 +102,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn group_role(&self) -> Option<crate::application::item_model::SortRole> {
         self.group_role()
     }
+    fn filter_reads_metadata(&self) -> bool {
+        self.filter_reads_metadata()
+    }
     fn set_group_role(&self, role: Option<crate::application::item_model::SortRole>) {
         self.set_group_role(role)
     }
