@@ -230,14 +230,14 @@ fn metadata_for(item: &RoleItem) -> Option<ItemMetadata> {
     read_item_metadata(&item.path)
 }
 
+/// 実ファイルでメタデータを読むテストの fixture（検索 FS のテストと共有, #2572）。
 #[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-    use std::io::Write;
+pub(crate) mod fixtures {
+    use windows::core::{HSTRING, PCWSTR};
 
-    /// EXIF（`DateTimeOriginal` = 2021:05:06 07:08:09、ローカル時刻の文字列）を持つ 16x8 の
-    /// 最小 JPEG。
-    fn jpeg_bytes() -> Vec<u8> {
+    /// EXIF（`DateTimeOriginal` = `date_time_original`、`YYYY:MM:DD HH:MM:SS` のローカル時刻の文字列）を
+    /// 持つ `width` x `height` の最小 JPEG。
+    pub(crate) fn jpeg_bytes_with(width: u16, height: u16, date_time_original: &str) -> Vec<u8> {
         fn seg(marker: u8, payload: &[u8]) -> Vec<u8> {
             let mut v = vec![0xff, marker];
             v.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
@@ -270,7 +270,8 @@ mod tests {
             body.extend_from_slice(&extra);
             body
         }
-        let dt = b"2021:05:06 07:08:09\0".to_vec();
+        let mut dt = date_time_original.as_bytes().to_vec();
+        dt.push(0);
         let exif_off: u32 = 8 + 2 + 12 + 4;
         let ifd0 = ifd(&[(0x8769, 4, 1, exif_off.to_le_bytes().to_vec())], 8);
         let exif = ifd(&[(0x9003, 2, dt.len() as u32, dt)], exif_off);
@@ -281,7 +282,7 @@ mod tests {
         let mut app1 = b"Exif\0\0".to_vec();
         app1.extend_from_slice(&tiff);
 
-        let (w, h) = (16u16, 8u16);
+        let (w, h) = (width, height);
         let mut sof = vec![8];
         sof.extend_from_slice(&h.to_be_bytes());
         sof.extend_from_slice(&w.to_be_bytes());
@@ -307,8 +308,13 @@ mod tests {
         out
     }
 
+    /// EXIF 2021:05:06 07:08:09 を持つ 16x8 の最小 JPEG。
+    pub(crate) fn jpeg_bytes() -> Vec<u8> {
+        jpeg_bytes_with(16, 8, "2021:05:06 07:08:09")
+    }
+
     /// ID3v2.3（TIT2 / TPE1 `歌手A/歌手B` / TALB、UTF-16）の後ろに MPEG フレームを並べた MP3。
-    fn mp3_bytes() -> Vec<u8> {
+    pub(crate) fn mp3_bytes() -> Vec<u8> {
         fn frame(id: &str, text: &str) -> Vec<u8> {
             let mut payload = vec![0x01, 0xff, 0xfe];
             for u in text.encode_utf16() {
@@ -339,6 +345,39 @@ mod tests {
         }
         out
     }
+
+    /// 拡張子 `ext` にプロパティハンドラーが登録されているか（`HKLM\...\PropertyHandlers\<ext>`）。
+    pub(crate) fn handler_registered(ext: &str) -> bool {
+        use windows::Win32::System::Registry::{
+            HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
+        };
+        let sub = HSTRING::from(format!(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\PropertySystem\PropertyHandlers\{ext}"
+        ));
+        let mut key = HKEY::default();
+        // SAFETY: `sub` は null 終端 UTF-16 として生存し、`key` は書き込み先として有効。開けたら閉じる。
+        unsafe {
+            let ok = RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(sub.as_ptr()),
+                None,
+                KEY_READ,
+                &mut key,
+            )
+            .is_ok();
+            if ok {
+                let _ = RegCloseKey(key);
+            }
+            ok
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::fixtures::{handler_registered, jpeg_bytes, mp3_bytes};
+    use super::*;
+    use std::io::Write;
 
     /// Vorbis コメント（TITLE / ARTIST / ALBUM）を持つ FLAC。
     fn flac_bytes() -> Vec<u8> {
@@ -512,32 +551,6 @@ mod tests {
             None,
             "存在しない項目は None"
         );
-    }
-
-    /// 拡張子 `ext` にプロパティハンドラーが登録されているか（`HKLM\...\PropertyHandlers\<ext>`）。
-    fn handler_registered(ext: &str) -> bool {
-        use windows::Win32::System::Registry::{
-            HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
-        };
-        let sub = HSTRING::from(format!(
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\PropertySystem\PropertyHandlers\{ext}"
-        ));
-        let mut key = HKEY::default();
-        // SAFETY: `sub` は null 終端 UTF-16 として生存し、`key` は書き込み先として有効。開けたら閉じる。
-        unsafe {
-            let ok = RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                PCWSTR(sub.as_ptr()),
-                None,
-                KEY_READ,
-                &mut key,
-            )
-            .is_ok();
-            if ok {
-                let _ = RegCloseKey(key);
-            }
-            ok
-        }
     }
 
     #[test]

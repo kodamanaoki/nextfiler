@@ -2,7 +2,9 @@
 //!
 //! `search://{base}?q={term}...` へのナビゲートで `FileSystemRouter` から解決され、
 //! base フォルダー配下を再帰走査して `SearchQuery` の全条件（名前の部分一致・種類・
-//! 更新日時）を満たす項目を列挙する。結果の `FileItem.path` は実体の絶対パスを保持する。
+//! 更新日時）を満たす項目を列挙する。メタデータ条件（`width:` 等, #2572）は
+//! [`ItemFilter::matches`] が 1 件ずつ実ファイルを読んで評価する（索引・サーバーへは送らない）。
+//! 結果の `FileItem.path` は実体の絶対パスを保持する。
 //!
 //! **空フォルダー条件（`empty=folders`, #941）** だけは列挙の形が変わる。「実質空」は配下を
 //! 見終えるまで決まらないため走査は後順になり、結果は**最外殻の空フォルダーだけ**になる
@@ -39,10 +41,12 @@ use crate::domain::file_system::{
     RelativeLocation, ShellActionFileSystem, VecSink, WritableFileSystem,
 };
 use crate::domain::fs_resolver::LocationFileSystemResolver;
+use crate::domain::item_metadata::MetadataSortValues;
 use crate::domain::search_backend::{SearchBackendProvider, SearchIndex, SearchIndexToggle};
 use crate::domain::tag::{TagStore, TagStoreSource};
 use crate::domain::virtual_path::{
-    RootError, SearchMatcher, SearchQuery, VirtualPath, is_recycle_bin_root_parsing_name,
+    MetadataMatcher, RootError, SearchMatcher, SearchQuery, VirtualPath,
+    is_recycle_bin_root_parsing_name,
 };
 use crate::domain::visibility_filter::VisibilityFilter;
 use crate::domain::watcher::FsEvent;
@@ -268,6 +272,9 @@ impl TagCondition {
 /// メタデータ条件（[`SearchMatcher::matches`]）とタグ条件は別の層が持つが、呼ぶ場所を
 /// 分けると片方だけ通る経路ができる。`SearchFileSystem` の中では `matcher.matches` を
 /// 直接呼ばず、必ずこれを通す。
+///
+/// メタデータ条件（#2572）もここで 1 件ずつ実ファイルを読んで評価する。Everything や
+/// サーバー検索へは送らず後段で絞る（`tag:` と同じ）。
 struct ItemFilter<'a, 'm> {
     matcher: &'a SearchMatcher<'m>,
     tags: Option<TagCondition>,
@@ -334,6 +341,32 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
         !self.unverifiable
             && self.matcher.matches(item)
             && self.tags.as_ref().is_none_or(|t| t.matches(item))
+            && self
+                .matcher
+                .metadata()
+                .is_none_or(|m| self.metadata_matches(item, m))
+    }
+
+    /// メタデータ条件（`width:` / `taken:` / `artist:` 等, #2572）を `item` の実ファイルを
+    /// 読んで評価する。安い条件（名前・タグ）を通った項目にだけ呼ばれる——1 件ごとに
+    /// プロパティストアを開くので、先に絞る。
+    ///
+    /// - フォルダーと `..` は値を持たないので不一致。
+    /// - `item.path` が絶対パスでない（クラウドのフラット ID・URL 形の FS 境界パス）項目は
+    ///   I/O をせず不一致にする。`attr:` と同じく「その起点ではメタデータ条件は 0 件」。
+    ///   相対パスをそのまま Win32 に渡すとカレントディレクトリ基準で別物を読んでしまう。
+    ///
+    /// **ここで [`ComScope`] を張る理由**: 追従（[`SearchFileSystem::rematch`]）は
+    /// `nf-search-rematch`（素の `std::thread`、COM 未初期化）で走る。未初期化だとプロパティ
+    /// ストアが開けず、監視差分のたびに一致すべき行が結果から消える。`ComScope` は既に初期化
+    /// 済みのスレッド（ジョブのワーカー）では `S_FALSE` で釣り合うので無害。
+    fn metadata_matches(&self, item: &FileItem, m: &MetadataMatcher) -> bool {
+        if item.is_dir() || item.file_type == FileType::ParentDir || !item.path.is_absolute() {
+            return false;
+        }
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        crate::infrastructure::item_metadata::read_item_metadata(&item.path)
+            .is_some_and(|meta| m.matches(&MetadataSortValues::from(Arc::new(meta))))
     }
 
     fn empty_folders_only(&self) -> bool {
@@ -2514,6 +2547,126 @@ mod tests {
         );
         // 隠しファイルは読み取り専用ではないので、AND で 0 件になる。
         assert!(found_names(&make_filtered_fs(base, "size:>1KB attr:readonly")).is_empty());
+    }
+
+    /// メタデータ条件の結果を、ハンドラーの有無で分岐して表明する。ハンドラーが無い環境では
+    /// 値が読めず 0 件になることを表明する（どちらの環境でも素通りしない）。
+    fn assert_metadata_hits(base: &Path, text: &str, expected: &[&str]) {
+        let got = found_names(&make_filtered_fs(base, text));
+        if crate::infrastructure::item_metadata::fixtures::handler_registered(".jpg") {
+            assert_eq!(got, expected, "{text}");
+        } else {
+            assert!(
+                got.is_empty(),
+                "ハンドラー無しでは 0 件のはず: {text} -> {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn walk_filters_by_image_width() {
+        use crate::infrastructure::item_metadata::fixtures::jpeg_bytes_with;
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(
+            base.join("big.jpg"),
+            jpeg_bytes_with(2400, 1200, "2024:05:06 07:08:09"),
+        )
+        .unwrap();
+        fs::write(
+            base.join("small.jpg"),
+            jpeg_bytes_with(800, 600, "2024:05:06 07:08:09"),
+        )
+        .unwrap();
+        fs::write(base.join("note.txt"), b"text").unwrap();
+        fs::create_dir(base.join("sub")).unwrap();
+        fs::write(
+            base.join("sub").join("deep.jpg"),
+            jpeg_bytes_with(2000, 1000, "2024:05:06 07:08:09"),
+        )
+        .unwrap();
+
+        assert_metadata_hits(base, "width:>1900", &["big.jpg", "deep.jpg"]);
+        assert_metadata_hits(base, "height:600", &["small.jpg"]);
+        assert_metadata_hits(base, "*.jpg width:<1000", &["small.jpg"]);
+    }
+
+    #[test]
+    fn taken_filters_by_exif_year() {
+        use crate::infrastructure::item_metadata::fixtures::jpeg_bytes_with;
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(
+            base.join("new.jpg"),
+            jpeg_bytes_with(16, 8, "2024:05:06 12:00:00"),
+        )
+        .unwrap();
+        fs::write(
+            base.join("old.jpg"),
+            jpeg_bytes_with(16, 8, "2023:01:02 12:00:00"),
+        )
+        .unwrap();
+
+        assert_metadata_hits(base, "taken:2024", &["new.jpg"]);
+    }
+
+    /// 追従の再照合は COM 未初期化の素のスレッドで走る。`metadata_matches` が自前で
+    /// `ComScope` を張らないと、プロパティストアが開けず一致すべき行が `Remove` になる。
+    #[test]
+    fn rematch_reads_metadata_on_a_thread_without_com() {
+        use crate::infrastructure::item_metadata::fixtures::{handler_registered, jpeg_bytes_with};
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
+        fs::write(
+            base.join("big.jpg"),
+            jpeg_bytes_with(2400, 1200, "2024:05:06 07:08:09"),
+        )
+        .unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let search_fs = make_filtered_fs(&base, "width:>1900");
+            let live = search_fs.as_live_search().expect("追従対象");
+            live.rematch(&base, &[FsEvent::Added("big.jpg".to_string())], None, None)
+                .unwrap()
+        });
+        let changes = handle.join().unwrap();
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        if handler_registered(".jpg") {
+            assert!(
+                matches!(changes[0], LiveSearchChange::Upsert(_)),
+                "{changes:?}"
+            );
+        } else {
+            assert!(
+                matches!(changes[0], LiveSearchChange::Remove { .. }),
+                "{changes:?}"
+            );
+        }
+    }
+
+    /// 絶対パスでない項目（クラウドのフラット ID・URL 形）は I/O をせず不一致。
+    #[test]
+    fn non_absolute_paths_skip_metadata_io() {
+        let query = SearchQuery::parse_omnibar_text("width:>1");
+        let matcher = query.matcher();
+        let filter = ItemFilter::new(
+            &matcher,
+            None,
+            &VirtualPath::Physical(PathBuf::from(std::env::temp_dir())),
+            None,
+            None,
+        );
+        let item = FileItem::new(
+            "a.jpg".to_string(),
+            PathBuf::from("gdrive://x/a.jpg"),
+            FileType::File,
+            10,
+            None,
+            0,
+        );
+        assert!(!filter.matches(&item));
     }
 
     /// ファイルの更新日時を指定日（ローカル 12:00）に設定する。
