@@ -243,7 +243,8 @@ fn every_job_submission_path_sets_an_operation_label() {
         (FILE_VERIFY, "start"),
         (FOLDER_SYNC, "start"),
         (FOLDER_SYNC, "open_preview"),
-        (DUPLICATE_FINDER, "start"),
+        // #1466 で投入はオプションダイアログを閉じた後の `submit` へ移った（`start` は投函だけ）。
+        (DUPLICATE_FINDER, "submit"),
         // 条件付き削除（#2240）の確認前走査。削除そのものは確認後に `submit_confirmed_delete`。
         (FILTERED_DELETE, "handle_delete_filtered"),
         // 一覧エクスポート（#1366）。オプションと保存先を選んだ配送先がここへ合流して投入する。
