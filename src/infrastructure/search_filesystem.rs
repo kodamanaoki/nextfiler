@@ -2654,7 +2654,7 @@ mod tests {
         let filter = ItemFilter::new(
             &matcher,
             None,
-            &VirtualPath::Physical(PathBuf::from(std::env::temp_dir())),
+            &VirtualPath::Physical(std::env::temp_dir()),
             None,
             None,
         );
