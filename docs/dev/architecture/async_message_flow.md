@@ -81,6 +81,8 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 | `RoleResolved` | `RoleResolvedPayload` | Post | 可視範囲ロール（アイコン等）解決ジョブ完了 |
 | `SortDone` | `SortDoneCompletion` | Post | 非同期ソート完了（#540） |
 | `PreviewReady` | `PreviewReadyPayload` | Post | 選択ファイルのプレビュー生成完了（#795。`target` の世代が現在の選択と一致するときだけ採用） |
+| `InfoMetadataReady` | `InfoMetadataPayload` | Post | 詳細タブ（#1507）のメタデータ読み取り完了（`InfoMetadataJob`・完了経路は Dedicated）。`target` が `info_generation` と一致するときだけ採用 |
+| `InfoPaneAction` | `InfoPaneAction` | Post | 詳細タブのクリック（タブ切替・タグチップの移動／外す／追加）。`PreviewHost` からトップレベルへ投函し、`WM_COMMAND` は経由しない。追加のポップアップは `&mut WindowState` を作る前に開く（#1725） |
 | `ShortcutResolved` | `ShortcutResolvedPayload` | Post | リンクファイル（`.lnk` / `.url`）の参照先解決完了（#1054 / #1055 / #1062） |
 | `TreeExpandComplete` | `TreeExpansionCompletion` | Post | 子フォルダー 1 階層の非同期読み込み完了。宛先はペイロードの `ExpansionTarget` が持ち、受信側が `TreeNode`（ツリー展開）・`BreadcrumbFlyout`（パンくずのシェブロンフライアウト、#825）・`PreviewSibling`（プレビューの隣フォルダー探し、#1408）・`PathCompletion`（アドレスバーのパス編集中のサブフォルダー補完、#1377）・`DialogPathCompletion`（移動先・宛先ダイアログの入力欄のサブフォルダー補完、#2317）へ振り分ける |
 | `VirtualMoveDelete` | `VirtualMoveDeletePayload` | Post | 仮想データオブジェクトの move 後削除（外部D&D） |

@@ -103,6 +103,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `left_locked_tabs` / `right_locked_tabs` | `Option<Vec<usize>>` | `None` | ロック中のタブ（#1395）。`left_tabs` / `right_tabs` の並びに対する index で、ロックが 1 つも無ければ書かない。範囲外の index は読み飛ばす。`left_tabs` の要素を表形式にしないのは、旧ビルドがそれを読めずに config 全体を既定へ落とすため（未知のフィールドなら読み飛ばされる） |
 | `preview_visible` | `bool` | `false` | プレビュー / 詳細情報ペインの表示状態（F3 でトグル） |
 | `preview_width` | `Option<i32>` | `None` | プレビューペインの幅（96 DPI 論理ピクセル）。`None` は `LayoutState` の既定幅 |
+| `side_pane_tab` | `"preview"` / `"details"` | `"preview"` | プレビューペインが映すタブ（#1507）。キーの無い旧 config は `"preview"` |
 | `collapsed_tree_sections` | `Option<Vec<String>>` | `None` | ツリーで**折りたたみ中**のセクション見出しの疑似ルートパス（`"drives://"` / `"pinned://"` / `"cloud://"` / `"sync://"` / `"wsl://"`）。ここに無いセクションは展開扱い |
 | `expanded_tree_nodes` | `Option<Vec<String>>` | `None` | ツリーで**展開中**のフォルダーノードのパス（#1456）。再起動後に開き直す。載るのは**ローカルの絶対パスだけ**で、並びは浅い順、上限 200 件。セクション見出しは `collapsed_tree_sections` が持つのでここには入らない |
 | `new_tab_location` | `Option<String>` | `None` | 新規タブの初期表示（`"current"` = 現在のフォルダー / `"home"` = ホーム画面 `home://`）。未設定・未知の値はいずれも `"current"` 扱い |
@@ -2765,6 +2766,7 @@ splitter_pos = 0.5
 tree_splitter_pos = 0.25
 preview_visible = true
 preview_width = 320
+side_pane_tab = "details"
 collapsed_tree_sections = ["drives://"]
 new_tab_location = "home"
 new_tab_find_existing = "pane"

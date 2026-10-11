@@ -22,7 +22,7 @@ UI コンポーネントの一覧です。多くは `src/presentation/components
 | HomeView（#681） | `components/home_view.rs` | [home_view.md](home_view.md) | 自前 `NextFilerHomeView`（`WS_CHILD` / `WS_VSCROLL`） | なし（ペインが直接保持） |
 | StatusBar | `components/status_bar.rs` | [status_bar.md](status_bar.md) | システム `STATUSCLASSNAMEW`（`CCS_NORESIZE`） | `StatusBarOperation` |
 | CloudStatusIcons | `components/cloud_status_icons.rs` | [status_bar.md](status_bar.md) | 独自クラス無し（ステータスバーのオーナードロー区画へ直接描画）＋ `TOOLTIPS_CLASS` | なし |
-| PreviewHost（#795） | `components/preview_host.rs` | — | 自前 `NextFilerPreviewHost`（`WS_CHILD`） | なし |
+| PreviewHost（#795。［詳細｜プレビュー］タブ #1507 は `preview_host/info_view.rs`） | `components/preview_host.rs` | — | 自前 `NextFilerPreviewHost`（`WS_CHILD`） | なし |
 | ToastNotification | `components/toast_notification.rs` | [toast_notification.md](toast_notification.md) | 自前 `NextFilerToast`（`WS_POPUP` ×N） | なし |
 | InfoTip（#896） | `components/info_tip.rs` | — | 自前 `NextFilerInfoTip`（`WS_POPUP`） | なし |
 | PopupMenu（#853） | `components/popup_menu.rs`＋`components/menu_builder.rs` | [popup_menu.md](popup_menu.md) | 自前 `NextFilerPopupMenu`（`WS_POPUP` ×N） | なし（`MenuBuilder` が直接開く） |
