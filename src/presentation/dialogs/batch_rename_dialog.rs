@@ -52,6 +52,7 @@ use crate::application::batch_rename::{
     RenamePlan, RenameRule, ReplaceSpec, SearchMode, SequenceNumber, auto_pad_width, build_plan,
     build_replace_rule,
 };
+use crate::application::rename_tokens::{MetadataLookup, RenameTemplate};
 use crate::domain::FileSystem;
 use crate::domain::config::BatchRenamePresetConfig;
 // 名前付き登録一覧の作法（空名は登録しない・同名は上書き・並び順は保存順）は
@@ -520,8 +521,9 @@ impl RuleInputs {
             })
             .map_err(|e| e.message),
             Operation::Sequence => Ok(Box::new(SequenceNumber {
-                prefix: self.seq_prefix.clone(),
-                suffix: self.seq_suffix.clone(),
+                // テンプレート解析エラーの文言は暫定（i18n は #2573 の M2 で行う）。
+                prefix: RenameTemplate::parse(&self.seq_prefix).map_err(|e| e.to_string())?,
+                suffix: RenameTemplate::parse(&self.seq_suffix).map_err(|e| e.to_string())?,
                 start: self.seq_start,
                 step: self.seq_step,
                 width: self.seq_width,
@@ -1074,7 +1076,7 @@ fn collect_existing(
 /// 衝突を抱えたまま実行して一部だけ改名される状態を作らせないための、実行ボタンの有効条件
 /// （#935 受け入れ条件）。
 fn plan_can_execute(plan: &RenamePlan) -> bool {
-    plan.has_applicable() && !plan.has_conflicts()
+    plan.has_applicable() && !plan.has_conflicts() && !plan.has_pending()
 }
 
 /// 実行ボタンの有効条件。[`plan_can_execute`] に加え、検索パターン自体が不正な間は
@@ -1108,6 +1110,10 @@ fn status_text(status: &EntryStatus) -> String {
             crate::fl!("batch-rename-status-exists")
         }
         EntryStatus::Conflict(ConflictKind::Invalid) => crate::fl!("batch-rename-status-invalid"),
+        // 暫定: 専用の文言は #2573 の M2 で i18n キーを足して置き換える。
+        EntryStatus::Pending | EntryStatus::MissingValue => {
+            crate::fl!("batch-rename-status-unchanged")
+        }
     }
 }
 
@@ -1825,9 +1831,15 @@ impl DialogState {
         };
         let case = self.case;
         let fs = self.fs.as_ref();
-        self.plan = build_plan(&self.items, rule.as_ref(), self.scope, case, |p| {
-            self.existing.exists(fs, case, p)
-        });
+        // メタデータの引き当ては #2573 の M2 で配線する。それまでは値なし扱い。
+        self.plan = build_plan(
+            &self.items,
+            rule.as_ref(),
+            self.scope,
+            case,
+            |p| self.existing.exists(fs, case, p),
+            &|_| MetadataLookup::Ready(None),
+        );
     }
 
     fn refresh_list(&self, window: HWND) {

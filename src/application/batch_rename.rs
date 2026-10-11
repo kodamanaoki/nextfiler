@@ -14,6 +14,9 @@
 //! - [`apply_plan`] は衝突の無い項目のみ順次 rename し、成功済みを逆操作リストへ蓄積する。
 //!   部分失敗時は自動ロールバックせず成功分を残し、まとめて手動 Undo できる状態にする（#544 踏襲）。
 
+use crate::application::rename_tokens::{
+    MetadataLookup, RenameTemplate, TemplateError, TokenUnavailable, ValueEscape,
+};
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
 use crate::domain::file_name::split_stem_ext;
@@ -31,7 +34,25 @@ use std::sync::atomic::AtomicBool;
 /// 全体）の文字列を受け取り、変換後の同じ範囲の文字列を返す。拡張子の再結合は呼び出し側
 /// （[`build_plan`]）が行うため、実装は与えられた文字列だけを見ればよい。
 pub trait RenameRule: Send + Sync {
+    /// メタデータ無しで新名を算出する。トークン（#2573）を含むルールでは、値を引けないときに
+    /// `input` をそのまま返す（トークンを含まないルールの挙動は変わらない）。
     fn apply(&self, input: &str, index: usize) -> String;
+
+    /// メタデータトークンを展開しつつ新名を算出する（#2573）。値を引けなければ理由を返し、
+    /// [`build_plan`] が項目を `Pending` / `MissingValue` にする。既定実装は [`Self::apply`]。
+    fn apply_with(
+        &self,
+        input: &str,
+        index: usize,
+        _meta: &MetadataLookup<'_>,
+    ) -> Result<String, TokenUnavailable> {
+        Ok(self.apply(input, index))
+    }
+
+    /// メタデータの読み込みが要るルールか（トークンを 1 つでも含むか）。
+    fn uses_metadata(&self) -> bool {
+        false
+    }
 }
 
 /// MVP 実装: 固定文字列の全置換（大文字小文字を区別）。`search` が空なら無変換。
@@ -96,6 +117,15 @@ pub struct PatternError {
     pub message: String,
 }
 
+impl From<TemplateError> for PatternError {
+    /// 置換文字列のテンプレート解析エラー（#2573）。文言の i18n 化は presentation 側の仕事。
+    fn from(err: TemplateError) -> Self {
+        PatternError {
+            message: err.to_string(),
+        }
+    }
+}
+
 /// `regex::Error` の説明から、ユーザーに見せる 1 行を取り出す。
 ///
 /// `regex` の構文エラーは
@@ -120,12 +150,15 @@ fn concise_regex_error(err: &regex::Error) -> String {
 }
 
 /// 置換文字列の解釈方法。
+///
+/// どちらもメタデータトークン（#2573）を含みうるテンプレートで、トークンの値は項目ごとに
+/// 展開する。`Expand` に入る値は `$` を `$$` へ退避するので、値がキャプチャ参照にならない。
 enum Replacement {
     /// そのまま挿入する（`$` もリテラル）。固定文字列モード用。
-    Literal(String),
-    /// `$1` / `${name}` を展開する。正規表現モードと、`*` / `?` を `${n}` へ変換済みの
-    /// ワイルドカードモードで使う。
-    Expand(String),
+    Literal(RenameTemplate),
+    /// `$1` / `${name}` を展開する。正規表現モードと、リテラル部分の `*` / `?` を `${n}` へ
+    /// 変換済みのワイルドカードモードで使う。
+    Expand(RenameTemplate),
 }
 
 /// 正規表現による全置換ルール。ワイルドカードモードも変換後はこの実装に載る。
@@ -135,10 +168,32 @@ struct RegexReplace {
 }
 
 impl RenameRule for RegexReplace {
-    fn apply(&self, input: &str, _index: usize) -> String {
+    fn apply(&self, input: &str, index: usize) -> String {
+        self.apply_with(input, index, &MetadataLookup::Ready(None))
+            .unwrap_or_else(|_| input.to_string())
+    }
+
+    fn apply_with(
+        &self,
+        input: &str,
+        _index: usize,
+        meta: &MetadataLookup<'_>,
+    ) -> Result<String, TokenUnavailable> {
+        Ok(match &self.replacement {
+            Replacement::Literal(t) => {
+                let s = t.expand(meta, ValueEscape::None)?;
+                self.re.replace_all(input, regex::NoExpand(&s)).into_owned()
+            }
+            Replacement::Expand(t) => {
+                let s = t.expand(meta, ValueEscape::Dollar)?;
+                self.re.replace_all(input, s.as_str()).into_owned()
+            }
+        })
+    }
+
+    fn uses_metadata(&self) -> bool {
         match &self.replacement {
-            Replacement::Literal(s) => self.re.replace_all(input, regex::NoExpand(s)).into_owned(),
-            Replacement::Expand(s) => self.re.replace_all(input, s.as_str()).into_owned(),
+            Replacement::Literal(t) | Replacement::Expand(t) => t.uses_metadata(),
         }
     }
 }
@@ -152,20 +207,22 @@ impl RenameRule for IdentityRule {
     }
 }
 
-/// ワイルドカードの置換文字列を、[`wildcard_to_regex`] が作ったキャプチャを参照する
+/// ワイルドカードの置換文字列（のリテラル部分）を、[`wildcard_to_regex`] が作ったキャプチャを参照する
 /// 展開用文字列へ変換する。
 ///
 /// - `$` は `$$` へ退避する（利用者の `$` はリテラル。キャプチャ参照は `*` / `?` で書く）。
 /// - `*` / `?` は出現順に `${1}`, `${2}`, … へ割り当てる。検索側のワイルドカード数
 ///   （`groups`）を超えた分は参照先が無いのでその文字自身をリテラルとして残す。
-fn wildcard_replacement_to_expand(replacement: &str, groups: usize) -> String {
+///
+/// `used` は割り当て済みのワイルドカード数で、メタデータトークン（#2573）で区切られた複数の
+/// リテラル部分の間でカウンタを共有するために外から渡す。
+fn wildcard_text_to_expand(replacement: &str, groups: usize, used: &mut usize) -> String {
     let mut out = String::new();
-    let mut used = 0usize;
     for c in replacement.chars() {
         match c {
             '$' => out.push_str("$$"),
-            '*' | '?' if used < groups => {
-                used += 1;
+            '*' | '?' if *used < groups => {
+                *used += 1;
                 out.push_str(&format!("${{{used}}}"));
             }
             other => out.push(other),
@@ -185,7 +242,9 @@ pub fn build_replace_rule(spec: &ReplaceSpec) -> Result<Box<dyn RenameRule>, Pat
     if spec.search.is_empty() {
         return Ok(Box::new(IdentityRule));
     }
-    if spec.mode == SearchMode::Fixed && !spec.case_insensitive {
+    let template = RenameTemplate::parse(&spec.replace).map_err(PatternError::from)?;
+    // トークンを含まない置換文字列は、解析前の文字列と同じ意味なので従来の最適化を使う。
+    if spec.mode == SearchMode::Fixed && !spec.case_insensitive && !template.uses_metadata() {
         return Ok(Box::new(FixedStringReplace::new(
             spec.search.as_str(),
             spec.replace.as_str(),
@@ -193,21 +252,17 @@ pub fn build_replace_rule(spec: &ReplaceSpec) -> Result<Box<dyn RenameRule>, Pat
     }
 
     let (pattern, replacement) = match spec.mode {
-        SearchMode::Fixed => (
-            regex::escape(&spec.search),
-            Replacement::Literal(spec.replace.clone()),
-        ),
+        SearchMode::Fixed => (regex::escape(&spec.search), Replacement::Literal(template)),
         SearchMode::Wildcard => {
             let (pattern, groups) = wildcard_to_regex(&spec.search);
-            (
-                pattern,
-                Replacement::Expand(wildcard_replacement_to_expand(&spec.replace, groups)),
-            )
+            // リテラル部分だけを `*` / `?` → `${n}` へ変換する（カウンタは全部分で共有）。
+            // トークンの値は展開時に `$` だけ退避され、`*` / `?` は変換されない。
+            let mut used = 0usize;
+            let converted =
+                template.map_text(|text| wildcard_text_to_expand(text, groups, &mut used));
+            (pattern, Replacement::Expand(converted))
         }
-        SearchMode::Regex => (
-            spec.search.clone(),
-            Replacement::Expand(spec.replace.clone()),
-        ),
+        SearchMode::Regex => (spec.search.clone(), Replacement::Expand(template)),
     };
 
     let re = regex::RegexBuilder::new(&pattern)
@@ -230,22 +285,41 @@ pub fn build_replace_rule(spec: &ReplaceSpec) -> Result<Box<dyn RenameRule>, Pat
 ///
 /// `width` はゼロ埋めの最小桁数で、`0` ならゼロ埋めしない。値が `width` より多い桁になる場合は
 /// 切り詰めず、そのままの桁数で出力する。[`MAX_ZERO_PAD_WIDTH`] で頭打ちにする。
+///
+/// `prefix` / `suffix` はメタデータトークン（#2573）を含みうるテンプレートで、値は
+/// そのまま（退避なし）挿入する。
 pub struct SequenceNumber {
-    pub prefix: String,
-    pub suffix: String,
+    pub prefix: RenameTemplate,
+    pub suffix: RenameTemplate,
     pub start: u64,
     pub step: u64,
     pub width: usize,
 }
 
 impl RenameRule for SequenceNumber {
-    fn apply(&self, _input: &str, index: usize) -> String {
+    fn apply(&self, input: &str, index: usize) -> String {
+        self.apply_with(input, index, &MetadataLookup::Ready(None))
+            .unwrap_or_else(|_| input.to_string())
+    }
+
+    fn apply_with(
+        &self,
+        _input: &str,
+        index: usize,
+        meta: &MetadataLookup<'_>,
+    ) -> Result<String, TokenUnavailable> {
+        let prefix = self.prefix.expand(meta, ValueEscape::None)?;
+        let suffix = self.suffix.expand(meta, ValueEscape::None)?;
         // 巨大な start/step で panic させない（UI 側でも桁数を制限するが、ここでも飽和させる）。
         let n = self
             .start
             .saturating_add(self.step.saturating_mul(index as u64));
         let width = self.width.min(MAX_ZERO_PAD_WIDTH);
-        format!("{}{:0width$}{}", self.prefix, n, self.suffix, width = width)
+        Ok(format!("{prefix}{n:0width$}{suffix}"))
+    }
+
+    fn uses_metadata(&self) -> bool {
+        self.prefix.uses_metadata() || self.suffix.uses_metadata()
     }
 }
 
@@ -532,6 +606,12 @@ pub enum EntryStatus {
     Unchanged,
     /// 衝突あり。実行しない。
     Conflict(ConflictKind),
+    /// メタデータの読み込みが未完了でトークンを展開できない（#2573）。実行しない。
+    /// 呼び出し側は [`RenamePlan::has_pending`] で実行そのものを止める。
+    Pending,
+    /// トークンの参照先に値が無いのでこの項目だけスキップする（#2573）。実行しない。
+    /// 衝突ではないので [`RenamePlan::has_conflicts`] には数えず、実行は止めない。
+    MissingValue,
 }
 
 /// プラン 1 項目。`old_path`/`old_name` は入力、`new_name`/`new_path` は算出結果。
@@ -574,20 +654,36 @@ impl RenamePlan {
     pub fn has_applicable(&self) -> bool {
         self.entries.iter().any(|e| e.is_applicable())
     }
+
+    /// メタデータの読み込み待ちの項目が 1 件でもあるか（#2573）。あるうちは実行しない。
+    pub fn has_pending(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.status == EntryStatus::Pending)
+    }
+
+    /// 値が無くスキップされる項目の数（#2573）。
+    pub fn skipped_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.status == EntryStatus::MissingValue)
+            .count()
+    }
 }
 
-/// ルールとスコープから 1 項目の新名を算出する。
+/// ルールとスコープから 1 項目の新名を算出する。トークンを展開できなければ理由を返す。
 fn compute_new_name(
     rule: &dyn RenameRule,
     old_name: &str,
     scope: ExtensionScope,
     index: usize,
-) -> String {
+    meta: &MetadataLookup<'_>,
+) -> Result<String, TokenUnavailable> {
     match scope {
-        ExtensionScope::FullName => rule.apply(old_name, index),
+        ExtensionScope::FullName => rule.apply_with(old_name, index, meta),
         ExtensionScope::Stem => {
             let (stem, ext) = split_stem_ext(old_name);
-            format!("{}{}", rule.apply(stem, index), ext)
+            Ok(format!("{}{}", rule.apply_with(stem, index, meta)?, ext))
         }
     }
 }
@@ -632,29 +728,51 @@ fn is_invalid_name(name: &str) -> bool {
 /// - **[`ConflictKind::ExistsOnDisk`]**: 生成名が自分以外の既存 FS 上パスと衝突する。バッチ内で
 ///   移動して空くはずの位置も衝突扱いとする（A↔B のスワップ等を安全側で弾く）。真の入れ替えは
 ///   一時名を要し本 P0 の非スコープ。
-pub fn build_plan<E>(
+///
+/// `lookup` は項目の添字（`items` の添字）からメタデータの引き当て結果を返す（#2573）。
+/// トークンを使うルール（[`RenameRule::uses_metadata`]）だけが参照する。トークンを展開できない
+/// 項目は新名＝旧名のまま [`EntryStatus::Pending`]（読み込み未完了。`Pending` が優先）または
+/// [`EntryStatus::MissingValue`]（値なし。その項目だけスキップ）になり、元の位置に留まるものとして
+/// バッチ内重複の判定に数える。
+pub fn build_plan<'m, E>(
     items: &[(PathBuf, String)],
     rule: &dyn RenameRule,
     scope: ExtensionScope,
     case: NameEquivalence,
     exists: E,
+    lookup: &dyn Fn(usize) -> MetadataLookup<'m>,
 ) -> RenamePlan
 where
     E: Fn(&Path) -> bool,
 {
-    // 1st pass: 新名・新パス・暫定 status（Invalid / Unchanged / Ok）を算出する。
+    // 1st pass: 新名・新パス・暫定 status（Invalid / Unchanged / Ok / Pending / MissingValue）
+    // を算出する。
     let mut entries: Vec<RenamePlanEntry> = items
         .iter()
         .enumerate()
         .map(|(i, (old_path, old_name))| {
-            let new_name = compute_new_name(rule, old_name, scope, i);
-            let new_path = compute_new_path(old_path, &new_name);
-            let status = if is_invalid_name(&new_name) {
-                EntryStatus::Conflict(ConflictKind::Invalid)
-            } else if &new_name == old_name {
-                EntryStatus::Unchanged
+            let meta = if rule.uses_metadata() {
+                lookup(i)
             } else {
-                EntryStatus::Ok
+                MetadataLookup::Ready(None)
+            };
+            let (new_name, status) = match compute_new_name(rule, old_name, scope, i, &meta) {
+                Ok(new_name) => {
+                    let status = if is_invalid_name(&new_name) {
+                        EntryStatus::Conflict(ConflictKind::Invalid)
+                    } else if &new_name == old_name {
+                        EntryStatus::Unchanged
+                    } else {
+                        EntryStatus::Ok
+                    };
+                    (new_name, status)
+                }
+                Err(TokenUnavailable::Pending) => (old_name.clone(), EntryStatus::Pending),
+                Err(TokenUnavailable::Missing) => (old_name.clone(), EntryStatus::MissingValue),
+            };
+            let new_path = match status {
+                EntryStatus::Pending | EntryStatus::MissingValue => old_path.clone(),
+                _ => compute_new_path(old_path, &new_name),
             };
             RenamePlanEntry {
                 old_path: old_path.clone(),
@@ -666,12 +784,18 @@ where
         })
         .collect();
 
-    // 2nd pass: バッチ内重複。Ok/Unchanged の新パスを数え、2 件以上共有する Ok を
-    // DuplicateInBatch とする（Unchanged はその場に留まる既存位置なので、そこへ改名する
-    // Ok は衝突とみなす）。
+    // 2nd pass: バッチ内重複。Ok/Unchanged/Pending/MissingValue の新パスを数え、2 件以上共有する
+    // Ok を DuplicateInBatch とする（Unchanged とスキップ項目はその場に留まる既存位置なので、
+    // そこへ改名する Ok は衝突とみなす）。
     let mut counts: HashMap<String, usize> = HashMap::new();
     for e in &entries {
-        if matches!(e.status, EntryStatus::Ok | EntryStatus::Unchanged) {
+        if matches!(
+            e.status,
+            EntryStatus::Ok
+                | EntryStatus::Unchanged
+                | EntryStatus::Pending
+                | EntryStatus::MissingValue
+        ) {
             *counts.entry(case.key(&e.new_path)).or_insert(0) += 1;
         }
     }
@@ -955,7 +1079,14 @@ mod tests {
     where
         E: Fn(&Path) -> bool,
     {
-        build_plan(items, rule, scope, NameEquivalence::IgnoreCase, exists)
+        build_plan(
+            items,
+            rule,
+            scope,
+            NameEquivalence::IgnoreCase,
+            exists,
+            &|_| MetadataLookup::Ready(None),
+        )
     }
 
     // ---- RenameRule / FixedStringReplace ----
@@ -1271,8 +1402,8 @@ mod tests {
 
     fn seq(prefix: &str, suffix: &str, start: u64, step: u64, width: usize) -> SequenceNumber {
         SequenceNumber {
-            prefix: prefix.to_string(),
-            suffix: suffix.to_string(),
+            prefix: RenameTemplate::literal(prefix),
+            suffix: RenameTemplate::literal(suffix),
             start,
             step,
             width,
@@ -1744,6 +1875,7 @@ mod tests {
             ExtensionScope::FullName,
             NameEquivalence::Exact,
             |p| p == existing,
+            &|_| MetadataLookup::Ready(None),
         );
         assert_eq!(plan.entries[0].new_name, "A.TXT");
         assert_eq!(
@@ -1777,6 +1909,7 @@ mod tests {
             ExtensionScope::FullName,
             case,
             |p| existing.contains(&case.key(p)),
+            &|_| MetadataLookup::Ready(None),
         );
         assert_eq!(plan.entries[0].new_name, "README.TXT");
         assert_eq!(
@@ -1801,6 +1934,7 @@ mod tests {
             ExtensionScope::Stem,
             case,
             |p| existing.contains(&case.key(p)),
+            &|_| MetadataLookup::Ready(None),
         );
         assert_eq!(plan.entries[0].new_name, "b.txt");
         assert_eq!(
@@ -1822,6 +1956,7 @@ mod tests {
             NameEquivalence::Exact,
             // 旧パス自身は存在するが、新名（大小違い）は存在しない。
             |p| p == Path::new("C:\\d\\a.txt"),
+            &|_| MetadataLookup::Ready(None),
         );
         assert_eq!(plan.entries[0].status, EntryStatus::Ok);
     }
@@ -2025,6 +2160,7 @@ mod tests {
             ExtensionScope::Stem,
             NameEquivalence::Exact,
             |_| false,
+            &|_| MetadataLookup::Ready(None),
         );
         assert_eq!(plan.entries[0].new_name, "A.txt");
         assert_eq!(plan.entries[0].status, EntryStatus::Ok);
@@ -2571,5 +2707,197 @@ mod tests {
         let undo = BatchRenameUndo::default();
         assert!(!undo.to_undo_plan().has_applicable());
         assert!(!undo.to_redo_plan().has_applicable());
+    }
+
+    // ---- メタデータトークン（#2573） ----
+
+    use crate::domain::item_metadata::ItemMetadata;
+
+    fn titled(title: &str) -> ItemMetadata {
+        ItemMetadata {
+            title: Some(title.to_string()),
+            ..ItemMetadata::default()
+        }
+    }
+
+    /// `build_replace_rule` を通した 1 件の変換を、タイトルだけ持つメタデータで行う。
+    fn apply_titled(spec: &ReplaceSpec, input: &str, title: &str) -> String {
+        let m = titled(title);
+        build_replace_rule(spec)
+            .expect("valid pattern")
+            .apply_with(input, 0, &MetadataLookup::Ready(Some(&m)))
+            .expect("value available")
+    }
+
+    fn plan_with_metas(
+        items: &[(PathBuf, String)],
+        rule: &dyn RenameRule,
+        metas: &[Option<ItemMetadata>],
+    ) -> RenamePlan {
+        build_plan(
+            items,
+            rule,
+            ExtensionScope::Stem,
+            NameEquivalence::IgnoreCase,
+            |_| false,
+            &|i| MetadataLookup::Ready(metas[i].as_ref()),
+        )
+    }
+
+    #[test]
+    fn missing_value_is_skipped_not_blocking() {
+        let rule = build_replace_rule(&spec(SearchMode::Fixed, "_", "{title}", false)).unwrap();
+        let plan = plan_with_metas(
+            &items(&[("C:\\d\\p_1.txt", "p_1.txt"), ("C:\\d\\p_2.txt", "p_2.txt")]),
+            rule.as_ref(),
+            &[Some(titled("T")), None],
+        );
+        assert_eq!(plan.entries[0].new_name, "pT1.txt");
+        assert_eq!(plan.entries[0].status, EntryStatus::Ok);
+        assert_eq!(plan.entries[1].status, EntryStatus::MissingValue);
+        assert_eq!(plan.entries[1].new_name, "p_2.txt");
+        assert_eq!(plan.entries[1].new_path, PathBuf::from("C:\\d\\p_2.txt"));
+        assert!(!plan.entries[1].is_applicable());
+        assert!(!plan.has_conflicts(), "スキップは衝突に数えない");
+        assert!(!plan.has_pending());
+        assert!(plan.has_applicable());
+        assert_eq!(plan.skipped_count(), 1);
+    }
+
+    #[test]
+    fn pending_blocks_execution() {
+        let rule = build_replace_rule(&spec(SearchMode::Fixed, "_", "{title}", false)).unwrap();
+        let m = titled("T");
+        let plan = build_plan(
+            &items(&[("C:\\d\\p_1.txt", "p_1.txt"), ("C:\\d\\p_2.txt", "p_2.txt")]),
+            rule.as_ref(),
+            ExtensionScope::Stem,
+            NameEquivalence::IgnoreCase,
+            |_| false,
+            &|i| {
+                if i == 0 {
+                    MetadataLookup::Ready(Some(&m))
+                } else {
+                    MetadataLookup::Pending
+                }
+            },
+        );
+        assert!(plan.has_pending());
+        assert_eq!(plan.entries[1].status, EntryStatus::Pending);
+        assert!(!plan.entries[1].is_applicable());
+        assert_eq!(plan.entries[1].new_name, "p_2.txt");
+        assert!(!plan.has_conflicts());
+        assert_eq!(plan.skipped_count(), 0);
+    }
+
+    #[test]
+    fn skipped_item_still_occupies_its_name() {
+        let rule = build_replace_rule(&spec(SearchMode::Regex, "^(keep|other)$", "{title}", false))
+            .unwrap();
+        let plan = plan_with_metas(
+            &items(&[
+                ("C:\\d\\keep.txt", "keep.txt"),
+                ("C:\\d\\other.txt", "other.txt"),
+            ]),
+            rule.as_ref(),
+            &[None, Some(titled("keep"))],
+        );
+        assert_eq!(plan.entries[0].status, EntryStatus::MissingValue);
+        assert_eq!(plan.entries[1].new_name, "keep.txt");
+        assert_eq!(
+            plan.entries[1].status,
+            EntryStatus::Conflict(ConflictKind::DuplicateInBatch)
+        );
+    }
+
+    #[test]
+    fn regex_mode_escapes_dollar_in_values() {
+        let s = spec(SearchMode::Regex, r"(\d+)", "{title}", false);
+        assert_eq!(apply_titled(&s, "p1", "a$1"), "pa$1");
+        // ユーザーが書いた `$1` は従来どおりキャプチャ参照。
+        let s = spec(SearchMode::Regex, r"(\d+)", "[$1]{title}", false);
+        assert_eq!(apply_titled(&s, "p1", "a$1"), "p[1]a$1");
+    }
+
+    #[test]
+    fn wildcard_value_with_star_is_literal() {
+        let s = spec(SearchMode::Wildcard, "*_x", "[*]{title}", false);
+        // 値の `$` は退避され、`*` / `?` は正規化で `_` になる。リテラル部の `*` は参照になる。
+        assert_eq!(apply_titled(&s, "foo_x", "c$1d*e"), "[foo]c$1d_e");
+        // リテラル部の `$` はそのまま。
+        let s = spec(SearchMode::Wildcard, "*_x", "$*{title}", false);
+        assert_eq!(apply_titled(&s, "foo_x", "t"), "$foot");
+        // カウンタはトークンをまたいで共有される。
+        let s = spec(SearchMode::Wildcard, "*_*", "*{title}*", false);
+        assert_eq!(apply_titled(&s, "a_b", "T"), "aTb");
+    }
+
+    #[test]
+    fn fixed_mode_inserts_value_verbatim() {
+        for ci in [false, true] {
+            let s = spec(SearchMode::Fixed, "x", "{title}", ci);
+            assert_eq!(apply_titled(&s, "xx", "a$1"), "a$1a$1");
+        }
+    }
+
+    #[test]
+    fn sequence_prefix_expands_tokens() {
+        let rule = SequenceNumber {
+            prefix: RenameTemplate::parse("{title}_").unwrap(),
+            suffix: RenameTemplate::parse("-{pages}").unwrap(),
+            start: 1,
+            step: 1,
+            width: 2,
+        };
+        assert!(rule.uses_metadata());
+        let m = ItemMetadata {
+            page_count: Some(7),
+            ..titled("T")
+        };
+        let l = MetadataLookup::Ready(Some(&m));
+        assert_eq!(rule.apply_with("ignored", 2, &l).unwrap(), "T_03-7");
+        assert_eq!(
+            rule.apply_with("ignored", 0, &MetadataLookup::Ready(Some(&titled("T")))),
+            Err(TokenUnavailable::Missing)
+        );
+        assert_eq!(
+            rule.apply_with("ignored", 0, &MetadataLookup::Pending),
+            Err(TokenUnavailable::Pending)
+        );
+    }
+
+    #[test]
+    fn rules_without_tokens_do_not_use_metadata() {
+        for replace in ["b", "{foo}", "{", "$1"] {
+            let rule = build_replace_rule(&spec(SearchMode::Regex, "a", replace, false)).unwrap();
+            assert!(!rule.uses_metadata(), "{replace}");
+        }
+        for mode in [SearchMode::Fixed, SearchMode::Wildcard, SearchMode::Regex] {
+            assert!(
+                !build_replace_rule(&spec(mode, "a", "b", false))
+                    .unwrap()
+                    .uses_metadata()
+            );
+            assert!(
+                build_replace_rule(&spec(mode, "a", "{width}", true))
+                    .unwrap()
+                    .uses_metadata()
+            );
+        }
+        assert!(!seq("p", "s", 1, 1, 2).uses_metadata());
+        assert!(
+            !ConvertCase {
+                mode: CaseMode::Upper
+            }
+            .uses_metadata()
+        );
+        // 空の検索文字列は置換文字列のトークンがあっても無変換のまま（メタデータも要らない）。
+        assert!(
+            !build_replace_rule(&spec(SearchMode::Fixed, "", "{title}", false))
+                .unwrap()
+                .uses_metadata()
+        );
+        // 不正な書式は PatternError。
+        assert!(build_replace_rule(&spec(SearchMode::Fixed, "a", "{taken:%Q}", false)).is_err());
     }
 }

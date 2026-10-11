@@ -437,6 +437,7 @@ fn test_request_rename_passes_the_intent_to_the_fs() {
         ExtensionScope::Stem,
         NameEquivalence::IgnoreCase,
         |_| false,
+        &|_| crate::application::rename_tokens::MetadataLookup::Ready(None),
     );
     service.request_batch_rename(plan, RenameIntent::RestoreName, fs.clone(), None);
     notifier.wait_for_completion(file_op::BATCH_RENAME);
@@ -468,6 +469,7 @@ fn test_request_batch_rename() {
         ExtensionScope::Stem,
         NameEquivalence::IgnoreCase,
         |_| false,
+        &|_| crate::application::rename_tokens::MetadataLookup::Ready(None),
     );
     service.request_batch_rename(
         plan,
@@ -529,6 +531,7 @@ fn test_request_batch_rename_no_applicable_returns_none() {
         ExtensionScope::Stem,
         NameEquivalence::IgnoreCase,
         |_| false,
+        &|_| crate::application::rename_tokens::MetadataLookup::Ready(None),
     );
     let job_id = service.request_batch_rename(
         plan,
