@@ -123,6 +123,32 @@ impl MetadataSortValues {
     }
 }
 
+impl MetadataSortValues {
+    /// 小文字化済みの比較用文字列（タイトル・アーティスト・アルバム）。他のフィールドは `None`。
+    /// グループ化（#2570）のキーに使う。
+    pub fn lowered_text(&self, field: MetadataField) -> Option<&str> {
+        match field {
+            MetadataField::Title => self.title.as_deref(),
+            MetadataField::Artist => self.artist.as_deref(),
+            MetadataField::Album => self.album.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// 見出し用の元表記（小文字化していない）。アーティストは複数値を `"; "` で連ねる。
+    /// 値が無ければ `None`。グループ化（#2570）の見出しに使う。
+    pub fn display_text(&self, field: MetadataField) -> Option<String> {
+        match field {
+            MetadataField::Title => self.meta.title.clone(),
+            MetadataField::Artist => {
+                (!self.meta.artists.is_empty()).then(|| self.meta.artists.join("; "))
+            }
+            MetadataField::Album => self.meta.album.clone(),
+            _ => None,
+        }
+    }
+}
+
 fn cmp_field_values(
     field: MetadataField,
     a: &MetadataSortValues,

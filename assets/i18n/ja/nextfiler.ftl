@@ -904,6 +904,15 @@ group-size-small = 小 (1 MB 未満)
 group-size-medium = 中 (128 MB 未満)
 group-size-large = 大 (1 GB 未満)
 group-size-huge = 巨大 (1 GB 以上)
+group-metadata-none = 値なし
+group-dimensions-small = 小 (VGA 以下)
+group-dimensions-medium = 中 (フル HD 以下)
+group-dimensions-large = 大 (4K 以下)
+group-dimensions-huge = 特大 (4K 超)
+group-pages-one = 1 ページ
+group-pages-few = 2〜10 ページ
+group-pages-many = 11〜100 ページ
+group-pages-lots = 101 ページ以上
 
 op-duplicate-title = 複製
 # 操作の名詞（エラーの題名・ジョブ履歴の種別。#2020）。進行形は progress-operation-* が持つ。

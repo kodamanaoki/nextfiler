@@ -906,6 +906,15 @@ group-size-small = Small (under 1 MB)
 group-size-medium = Medium (under 128 MB)
 group-size-large = Large (under 1 GB)
 group-size-huge = Huge (1 GB and over)
+group-metadata-none = No value
+group-dimensions-small = Small (up to VGA)
+group-dimensions-medium = Medium (up to Full HD)
+group-dimensions-large = Large (up to 4K)
+group-dimensions-huge = Huge (over 4K)
+group-pages-one = 1 page
+group-pages-few = 2–10 pages
+group-pages-many = 11–100 pages
+group-pages-lots = 101+ pages
 
 op-duplicate-title = Duplicate
 # Operation nouns (error titles and the job history's kind column, #2020). The progressive forms live in progress-operation-*.

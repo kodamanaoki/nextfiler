@@ -730,10 +730,6 @@ mod tests {
             let role = SortRole::Metadata(field);
             assert_eq!(sort_role(id), Some(role), "{id:?}");
             assert_eq!(column_for_sort_role(role), Some(id), "{id:?}");
-            assert!(
-                !role.is_groupable(),
-                "メタデータはグループ化の基準にしない: {id:?}"
-            );
             roles.push(role);
         }
         for (i, a) in roles.iter().enumerate() {

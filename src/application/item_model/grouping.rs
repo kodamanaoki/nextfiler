@@ -15,11 +15,15 @@
 //!   `..`」で判定しているため、ここを崩すと `..` をチェックできてしまう。
 //! - **バケット順は昇順で定義し、降順ソート時はグループの並びごと反転する。** そうしないと
 //!   「グループの見出しは A→Z なのに中身は Z→A」という非単調な並びになる。
+//! - **メタデータ（#2570）の値なしグループは昇順・降順どちらでも末尾**に置く。ソートが値なしを
+//!   両方向で末尾へ置く（#1385）のと揃えるため、降順でグループの並びを反転したあとで
+//!   [`METADATA_ORDER_NONE`] のグループだけ末尾へ戻す。値の有無は**フィールド単位**で決める。
 //! - **[`GroupKey`] はロケール非依存**（並び順の番号と小文字テキスト）で、表示ラベルだけが
 //!   ロケール依存。折りたたみ状態はキーで同定するため、言語を切り替えても畳んだままになる。
 
 use super::SortRole;
 use crate::domain::file_system::{FileItem, FileType};
+use crate::domain::item_metadata::{MetadataField, MetadataSortValues};
 use chrono::{DateTime, Datelike, Duration, Local};
 use std::collections::HashSet;
 use std::time::SystemTime;
@@ -106,12 +110,42 @@ const SIZE_SMALL_MAX: u64 = 1024 * 1024; // 1 MiB
 const SIZE_MEDIUM_MAX: u64 = 128 * 1024 * 1024; // 128 MiB
 const SIZE_LARGE_MAX: u64 = 1024 * 1024 * 1024; // 1 GiB
 
+/// メタデータグループのバケット順。値を持つグループは 0 始まり（アーティスト・アルバムは
+/// 全て [`METADATA_ORDER_VALUE`] で `text` が細分）、値なしは常に末尾の [`METADATA_ORDER_NONE`]。
+const METADATA_ORDER_VALUE: u32 = 0;
+const METADATA_ORDER_NONE: u32 = u32::MAX;
+
+/// 画像サイズ帯のバケット順（昇順＝小さい順）。
+const DIMENSIONS_ORDER_SMALL: u32 = 0;
+const DIMENSIONS_ORDER_MEDIUM: u32 = 1;
+const DIMENSIONS_ORDER_LARGE: u32 = 2;
+const DIMENSIONS_ORDER_HUGE: u32 = 3;
+
+/// 画像サイズ帯の境界（画素数 = 幅 × 高さ）。上限は**含む**（1920×1080 ちょうどは「中」）。
+const DIMENSIONS_SMALL_MAX: u64 = 640 * 480; // VGA
+const DIMENSIONS_MEDIUM_MAX: u64 = 1920 * 1080; // フル HD
+const DIMENSIONS_LARGE_MAX: u64 = 3840 * 2160; // 4K
+
+/// ページ数帯のバケット順（昇順＝少ない順）。
+const PAGES_ORDER_ONE: u32 = 0;
+const PAGES_ORDER_FEW: u32 = 1;
+const PAGES_ORDER_MANY: u32 = 2;
+const PAGES_ORDER_LOTS: u32 = 3;
+
+/// ページ数帯の境界。上限は含む（10 ページちょうどは「2〜10」）。
+const PAGES_FEW_MAX: u32 = 10;
+const PAGES_MANY_MAX: u32 = 100;
+
 /// `item` が属するグループの安定キーを返す。`..`（`ParentDir`）はどのグループにも属さないため
 /// `None`。`now` は日時バケットの基準時刻で、呼び出し側が 1 回だけ捕まえて全件へ渡す
 /// （1 件ずつ現在時刻を取ると、境界（真夜中）をまたいだ瞬間に同じ再構築の中で
 /// 「今日」と「昨日」へ分かれる）。
+///
+/// `metadata` はメタデータロール（#2570）のときだけ見る。`None`（未走査・走査済みで値なし・
+/// フォルダー）と、そのフィールドに値が無い場合は、専用の値なしグループ（[`METADATA_ORDER_NONE`]）。
 pub(crate) fn group_key_of(
     item: &FileItem,
+    metadata: Option<&MetadataSortValues>,
     role: SortRole,
     now: DateTime<Local>,
 ) -> Option<GroupKey> {
@@ -124,10 +158,43 @@ pub(crate) fn group_key_of(
         SortRole::ModifiedTime => GroupKey::plain(date_order(item.last_modified, now)),
         SortRole::CreatedTime => GroupKey::plain(date_order(item.created, now)),
         SortRole::Size => GroupKey::plain(size_order(item)),
-        // メタデータはグループ化の対象外（`SortRole::is_groupable`）。到達しない腕で、
-        // 万一来ても名前のバケットへ落とす。
-        SortRole::Metadata(_) => name_key(&item.name),
+        SortRole::Metadata(field) => metadata_key(field, metadata, now),
     })
+}
+
+/// メタデータ（#2570）によるバケット。値の有無は**フィールド単位**で見る。
+fn metadata_key(
+    field: MetadataField,
+    metadata: Option<&MetadataSortValues>,
+    now: DateTime<Local>,
+) -> GroupKey {
+    let Some(values) = metadata.filter(|m| m.has(field)) else {
+        return GroupKey::plain(METADATA_ORDER_NONE);
+    };
+    match field {
+        MetadataField::DateTaken => GroupKey::plain(date_order(values.meta.date_taken, now)),
+        MetadataField::Title => name_key(values.lowered_text(field).unwrap_or_default()),
+        MetadataField::Artist | MetadataField::Album => GroupKey::new(
+            METADATA_ORDER_VALUE,
+            values.lowered_text(field).unwrap_or_default(),
+        ),
+        MetadataField::Dimensions => {
+            let px = u64::from(values.meta.width.unwrap_or(0))
+                * u64::from(values.meta.height.unwrap_or(0));
+            GroupKey::plain(match px {
+                n if n <= DIMENSIONS_SMALL_MAX => DIMENSIONS_ORDER_SMALL,
+                n if n <= DIMENSIONS_MEDIUM_MAX => DIMENSIONS_ORDER_MEDIUM,
+                n if n <= DIMENSIONS_LARGE_MAX => DIMENSIONS_ORDER_LARGE,
+                _ => DIMENSIONS_ORDER_HUGE,
+            })
+        }
+        MetadataField::PageCount => GroupKey::plain(match values.meta.page_count.unwrap_or(0) {
+            0 | 1 => PAGES_ORDER_ONE,
+            n if n <= PAGES_FEW_MAX => PAGES_ORDER_FEW,
+            n if n <= PAGES_MANY_MAX => PAGES_ORDER_MANY,
+            _ => PAGES_ORDER_LOTS,
+        }),
+    }
 }
 
 /// 表示名の頭文字によるバケット。比較は小文字化した文字で行い、`name_lower` の並びと揃える。
@@ -210,16 +277,13 @@ fn size_order(item: &FileItem) -> u32 {
 }
 
 /// グループの表示ラベル（ロケール依存）。`key` はロケール非依存なので、ここでだけ翻訳する。
-fn group_label(key: &GroupKey, role: SortRole) -> String {
+///
+/// `first` はグループ先頭メンバーのメタデータ（#2570）。アーティスト・アルバムの見出しは
+/// 小文字化したキーでなく元表記で出すために使う。
+fn group_label(key: &GroupKey, role: SortRole, first: Option<&MetadataSortValues>) -> String {
     match role {
-        // `group_key_of` が名前のバケットで返すので、ラベルも名前と同じ（到達しない）。
-        SortRole::Name | SortRole::Metadata(_) => match key.order {
-            NAME_ORDER_DIGIT => crate::fl!("group-name-digits"),
-            NAME_ORDER_SYMBOL => crate::fl!("group-name-symbols"),
-            // 英字・かな漢字は頭文字そのもの（ASCII は大文字で見せる）。空なら「その他」。
-            _ if key.text.is_empty() => crate::fl!("group-name-other"),
-            _ => key.text.to_uppercase(),
-        },
+        SortRole::Name => name_label(key),
+        SortRole::Metadata(field) => metadata_label(key, field, first),
         SortRole::Type => {
             if key.order == TYPE_ORDER_DIR {
                 crate::fl!("file-type-dir")
@@ -231,16 +295,7 @@ fn group_label(key: &GroupKey, role: SortRole) -> String {
         }
         // 日時ロール（更新日時 #880 / 作成日時 #1500）はバケットの意味が同じなので、
         // 見出しラベルも同じものを共有する。
-        SortRole::ModifiedTime | SortRole::CreatedTime => match key.order {
-            DATE_ORDER_TODAY => crate::fl!("group-date-today"),
-            DATE_ORDER_YESTERDAY => crate::fl!("group-date-yesterday"),
-            DATE_ORDER_THIS_WEEK => crate::fl!("group-date-this-week"),
-            DATE_ORDER_LAST_WEEK => crate::fl!("group-date-last-week"),
-            DATE_ORDER_THIS_MONTH => crate::fl!("group-date-this-month"),
-            DATE_ORDER_THIS_YEAR => crate::fl!("group-date-this-year"),
-            DATE_ORDER_OLDER => crate::fl!("group-date-older"),
-            _ => crate::fl!("group-date-unknown"),
-        },
+        SortRole::ModifiedTime | SortRole::CreatedTime => date_label(key),
         SortRole::Size => match key.order {
             SIZE_ORDER_FOLDER => crate::fl!("file-type-dir"),
             SIZE_ORDER_EMPTY => crate::fl!("group-size-empty"),
@@ -248,6 +303,62 @@ fn group_label(key: &GroupKey, role: SortRole) -> String {
             SIZE_ORDER_MEDIUM => crate::fl!("group-size-medium"),
             SIZE_ORDER_LARGE => crate::fl!("group-size-large"),
             _ => crate::fl!("group-size-huge"),
+        },
+    }
+}
+
+/// 名前ロールのラベル。タイトルグループ（#2570）も同じ規則。
+fn name_label(key: &GroupKey) -> String {
+    match key.order {
+        NAME_ORDER_DIGIT => crate::fl!("group-name-digits"),
+        NAME_ORDER_SYMBOL => crate::fl!("group-name-symbols"),
+        // 英字・かな漢字は頭文字そのもの（ASCII は大文字で見せる）。空なら「その他」。
+        _ if key.text.is_empty() => crate::fl!("group-name-other"),
+        _ => key.text.to_uppercase(),
+    }
+}
+
+/// 日時ロールのラベル。撮影日時（#2570）も同じバケットなので共有する。
+fn date_label(key: &GroupKey) -> String {
+    match key.order {
+        DATE_ORDER_TODAY => crate::fl!("group-date-today"),
+        DATE_ORDER_YESTERDAY => crate::fl!("group-date-yesterday"),
+        DATE_ORDER_THIS_WEEK => crate::fl!("group-date-this-week"),
+        DATE_ORDER_LAST_WEEK => crate::fl!("group-date-last-week"),
+        DATE_ORDER_THIS_MONTH => crate::fl!("group-date-this-month"),
+        DATE_ORDER_THIS_YEAR => crate::fl!("group-date-this-year"),
+        DATE_ORDER_OLDER => crate::fl!("group-date-older"),
+        _ => crate::fl!("group-date-unknown"),
+    }
+}
+
+/// メタデータロール（#2570）のラベル。
+fn metadata_label(
+    key: &GroupKey,
+    field: MetadataField,
+    first: Option<&MetadataSortValues>,
+) -> String {
+    if key.order == METADATA_ORDER_NONE {
+        return crate::fl!("group-metadata-none");
+    }
+    match field {
+        MetadataField::DateTaken => date_label(key),
+        MetadataField::Title => name_label(key),
+        // 同じキー（小文字化）に属する先頭メンバーの元表記で見せる。取れなければキーのテキスト。
+        MetadataField::Artist | MetadataField::Album => first
+            .and_then(|m| m.display_text(field))
+            .unwrap_or_else(|| key.text.clone()),
+        MetadataField::Dimensions => match key.order {
+            DIMENSIONS_ORDER_SMALL => crate::fl!("group-dimensions-small"),
+            DIMENSIONS_ORDER_MEDIUM => crate::fl!("group-dimensions-medium"),
+            DIMENSIONS_ORDER_LARGE => crate::fl!("group-dimensions-large"),
+            _ => crate::fl!("group-dimensions-huge"),
+        },
+        MetadataField::PageCount => match key.order {
+            PAGES_ORDER_ONE => crate::fl!("group-pages-one"),
+            PAGES_ORDER_FEW => crate::fl!("group-pages-few"),
+            PAGES_ORDER_MANY => crate::fl!("group-pages-many"),
+            _ => crate::fl!("group-pages-lots"),
         },
     }
 }
@@ -272,8 +383,12 @@ pub(crate) struct Grouped {
 /// `descending` が真のときはグループの並びを反転する（グループ内の並びは `base` のまま＝
 /// 既にソート済みの降順が保たれる）。`collapsed` に含まれるキーのグループは `view` から
 /// 除外されるが、[`GroupSpan`] としては残るのでヘッダーは描かれ続ける。
-pub(crate) fn group_items(
+///
+/// `metadata_of` は source index からその項目の走査済みメタデータを返す（#2570。メタデータ
+/// ロール以外では見ない）。
+pub(crate) fn group_items<'a>(
     items: &[FileItem],
+    metadata_of: impl Fn(usize) -> Option<&'a MetadataSortValues>,
     base: &[usize],
     role: SortRole,
     descending: bool,
@@ -285,7 +400,7 @@ pub(crate) fn group_items(
     let mut leading = Vec::new();
     let mut keyed: Vec<(GroupKey, usize)> = Vec::with_capacity(base.len());
     for &src in base {
-        match group_key_of(&items[src], role, now) {
+        match group_key_of(&items[src], metadata_of(src), role, now) {
             Some(key) => keyed.push((key, src)),
             None => leading.push(src),
         }
@@ -305,7 +420,7 @@ pub(crate) fn group_items(
                 members[idx].push(src);
             }
             _ => {
-                let label = group_label(&key, role);
+                let label = group_label(&key, role, metadata_of(src));
                 let collapsed = collapsed.contains(&key);
                 groups.push(GroupSpan {
                     key,
@@ -321,6 +436,14 @@ pub(crate) fn group_items(
     if descending {
         groups.reverse();
         members.reverse();
+        // メタデータの値なしグループは降順でも末尾（ソートが値なしを両方向で末尾へ置くのと揃える）。
+        if groups
+            .first()
+            .is_some_and(|g| g.key.order == METADATA_ORDER_NONE)
+        {
+            groups.rotate_left(1);
+            members.rotate_left(1);
+        }
     }
 
     let leading_len = leading.len();
@@ -395,7 +518,15 @@ mod tests {
     /// `items` 全件を `base = 0..n` の順で分配する。
     fn group_all(items: &[FileItem], role: SortRole, descending: bool) -> Grouped {
         let base: Vec<usize> = (0..items.len()).collect();
-        group_items(items, &base, role, descending, &HashSet::new(), now())
+        group_items(
+            items,
+            |_| None,
+            &base,
+            role,
+            descending,
+            &HashSet::new(),
+            now(),
+        )
     }
 
     fn labels(g: &Grouped) -> Vec<&str> {
@@ -406,7 +537,7 @@ mod tests {
     fn parent_dir_never_joins_a_group() {
         // `..` をグループへ入れると、可視 index 0 から外れて `is_protected`（index 0 かつ
         // 名前が `..`）が効かなくなり、`..` をチェックできてしまう。
-        assert_eq!(group_key_of(&parent(), SortRole::Name, now()), None);
+        assert_eq!(group_key_of(&parent(), None, SortRole::Name, now()), None);
         let items = vec![parent(), file("b.txt", 1, None), file("a.txt", 1, None)];
         let g = group_all(&items, SortRole::Name, false);
         assert_eq!(g.leading, 1, "`..` は非グループの先頭行");
@@ -553,11 +684,11 @@ mod tests {
         // 更新日時は「今日」、作成日時は「昨日」。
         let item = file("a.txt", 1, at(2026, 8, 5)).with_created(at(2026, 8, 4));
         assert_eq!(
-            group_key_of(&item, SortRole::CreatedTime, now()),
+            group_key_of(&item, None, SortRole::CreatedTime, now()),
             Some(GroupKey::plain(DATE_ORDER_YESTERDAY))
         );
         assert_eq!(
-            group_key_of(&item, SortRole::ModifiedTime, now()),
+            group_key_of(&item, None, SortRole::ModifiedTime, now()),
             Some(GroupKey::plain(DATE_ORDER_TODAY))
         );
 
@@ -601,7 +732,15 @@ mod tests {
         let base: Vec<usize> = (0..items.len()).collect();
         let mut collapsed = HashSet::new();
         collapsed.insert(name_key("banana.txt"));
-        let g = group_items(&items, &base, SortRole::Name, false, &collapsed, now());
+        let g = group_items(
+            &items,
+            |_| None,
+            &base,
+            SortRole::Name,
+            false,
+            &collapsed,
+            now(),
+        );
         assert_eq!(
             g.view,
             vec![0, 2],
@@ -617,9 +756,232 @@ mod tests {
     fn group_keys_are_locale_independent() {
         // ラベルはロケール依存だがキーは不変。言語を切り替えても畳んだグループが
         // 畳まれたままになる（キー一致で同定するため）。
-        let a = group_key_of(&file("apple.txt", 1, None), SortRole::Name, now()).unwrap();
-        let b = group_key_of(&file("Apricot.txt", 1, None), SortRole::Name, now()).unwrap();
+        let a = group_key_of(&file("apple.txt", 1, None), None, SortRole::Name, now()).unwrap();
+        let b = group_key_of(&file("Apricot.txt", 1, None), None, SortRole::Name, now()).unwrap();
         assert_eq!(a, b);
         assert_eq!(a.text, "a", "キーは小文字テキスト");
+    }
+
+    // ============================================================
+    // メタデータ列でのグループ化（#2570）
+    // ============================================================
+
+    use crate::domain::item_metadata::ItemMetadata;
+    use std::sync::Arc;
+
+    fn sv(meta: ItemMetadata) -> MetadataSortValues {
+        MetadataSortValues::from(Arc::new(meta))
+    }
+
+    fn titled(t: &str) -> ItemMetadata {
+        ItemMetadata {
+            title: Some(t.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn artist(a: &str) -> ItemMetadata {
+        ItemMetadata {
+            artists: vec![a.to_string()],
+            ..Default::default()
+        }
+    }
+
+    fn sized(w: u32, h: u32) -> ItemMetadata {
+        ItemMetadata {
+            width: Some(w),
+            height: Some(h),
+            ..Default::default()
+        }
+    }
+
+    fn paged(n: u32) -> ItemMetadata {
+        ItemMetadata {
+            page_count: Some(n),
+            ..Default::default()
+        }
+    }
+
+    /// `metas[i]` を `items[i]` のメタデータとして、`base = 0..n` の順で分配する。
+    fn group_meta(
+        items: &[FileItem],
+        metas: &[Option<MetadataSortValues>],
+        field: MetadataField,
+        descending: bool,
+    ) -> Grouped {
+        let base: Vec<usize> = (0..items.len()).collect();
+        group_items(
+            items,
+            |i| metas[i].as_ref(),
+            &base,
+            SortRole::Metadata(field),
+            descending,
+            &HashSet::new(),
+            now(),
+        )
+    }
+
+    fn files(n: usize) -> Vec<FileItem> {
+        (0..n).map(|i| file(&format!("f{i}"), 1, None)).collect()
+    }
+
+    fn orders(g: &Grouped) -> Vec<u32> {
+        g.groups.iter().map(|s| s.key.order).collect()
+    }
+
+    /// 降順でグループの並びを反転しても、値なしグループは末尾に残る。
+    #[test]
+    fn metadata_none_group_stays_last_in_both_directions() {
+        let items = files(3);
+        let metas = [Some(sv(paged(1))), None, Some(sv(paged(500)))];
+        let asc = group_meta(&items, &metas, MetadataField::PageCount, false);
+        assert_eq!(
+            orders(&asc),
+            vec![PAGES_ORDER_ONE, PAGES_ORDER_LOTS, METADATA_ORDER_NONE]
+        );
+        let desc = group_meta(&items, &metas, MetadataField::PageCount, true);
+        assert_eq!(
+            orders(&desc),
+            vec![PAGES_ORDER_LOTS, PAGES_ORDER_ONE, METADATA_ORDER_NONE],
+            "降順でも値なしは末尾"
+        );
+        assert_eq!(desc.view, vec![2, 0, 1], "view も同じ並び");
+        assert_eq!(labels(&desc)[2], crate::fl!("group-metadata-none"));
+    }
+
+    /// 値の有無はフィールド単位。タイトルだけの項目は撮影日時では値なし。
+    #[test]
+    fn date_taken_grouping_is_per_field() {
+        let items = files(2);
+        let metas = [
+            Some(sv(ItemMetadata {
+                date_taken: at(2026, 8, 5),
+                ..Default::default()
+            })),
+            Some(sv(titled("only a title"))),
+        ];
+        let g = group_meta(&items, &metas, MetadataField::DateTaken, false);
+        assert_eq!(orders(&g), vec![DATE_ORDER_TODAY, METADATA_ORDER_NONE]);
+        assert_eq!(labels(&g)[0], crate::fl!("group-date-today"));
+        assert_eq!(labels(&g)[1], crate::fl!("group-metadata-none"));
+    }
+
+    /// 大文字小文字違いは同じグループ。見出しは元表記（先頭メンバー）。
+    #[test]
+    fn artist_groups_merge_case_and_keep_original_label() {
+        let items = files(3);
+        let metas = [
+            Some(sv(artist("Bob"))),
+            Some(sv(artist("bob"))),
+            Some(sv(artist("Alice"))),
+        ];
+        let g = group_meta(&items, &metas, MetadataField::Artist, false);
+        assert_eq!(g.groups.len(), 2);
+        assert_eq!(
+            g.groups[0].key,
+            GroupKey::new(METADATA_ORDER_VALUE, "alice")
+        );
+        assert_eq!(g.groups[1].total, 2, "Bob と bob は同じグループ");
+        assert_eq!(labels(&g), vec!["Alice", "Bob"]);
+    }
+
+    #[test]
+    fn title_groups_by_initial() {
+        let items = files(4);
+        let metas = [
+            Some(sv(titled("Apple"))),
+            Some(sv(titled("avocado"))),
+            Some(sv(titled("2024 report"))),
+            Some(sv(titled("あさ"))),
+        ];
+        let g = group_meta(&items, &metas, MetadataField::Title, false);
+        assert_eq!(
+            g.groups.iter().map(|s| s.key.clone()).collect::<Vec<_>>(),
+            vec![
+                GroupKey::plain(NAME_ORDER_DIGIT),
+                GroupKey::new(NAME_ORDER_ASCII_ALPHA, "a"),
+                GroupKey::new(NAME_ORDER_OTHER, "あ"),
+            ]
+        );
+        assert_eq!(g.groups[1].total, 2);
+        assert_eq!(labels(&g)[1], "A");
+    }
+
+    /// 帯の上限は含む。
+    #[test]
+    fn dimensions_bands_include_upper_bound() {
+        let cases = [
+            (640, 480, DIMENSIONS_ORDER_SMALL),
+            (641, 480, DIMENSIONS_ORDER_MEDIUM),
+            (1920, 1080, DIMENSIONS_ORDER_MEDIUM),
+            (1921, 1080, DIMENSIONS_ORDER_LARGE),
+            (3840, 2160, DIMENSIONS_ORDER_LARGE),
+            (3841, 2160, DIMENSIONS_ORDER_HUGE),
+        ];
+        for (w, h, expected) in cases {
+            let m = sv(sized(w, h));
+            assert_eq!(
+                metadata_key(MetadataField::Dimensions, Some(&m), now()),
+                GroupKey::plain(expected),
+                "{w}x{h}"
+            );
+        }
+        // 幅だけ・高さだけは値なし。
+        let half = sv(ItemMetadata {
+            width: Some(10),
+            ..Default::default()
+        });
+        assert_eq!(
+            metadata_key(MetadataField::Dimensions, Some(&half), now()),
+            GroupKey::plain(METADATA_ORDER_NONE)
+        );
+        let items = files(1);
+        let g = group_meta(
+            &items,
+            &[Some(sv(sized(1920, 1080)))],
+            MetadataField::Dimensions,
+            false,
+        );
+        assert_eq!(labels(&g), vec![crate::fl!("group-dimensions-medium")]);
+    }
+
+    #[test]
+    fn page_count_bands() {
+        let cases = [
+            (1, PAGES_ORDER_ONE),
+            (2, PAGES_ORDER_FEW),
+            (10, PAGES_ORDER_FEW),
+            (11, PAGES_ORDER_MANY),
+            (100, PAGES_ORDER_MANY),
+            (101, PAGES_ORDER_LOTS),
+        ];
+        for (n, expected) in cases {
+            let m = sv(paged(n));
+            assert_eq!(
+                metadata_key(MetadataField::PageCount, Some(&m), now()),
+                GroupKey::plain(expected),
+                "{n} pages"
+            );
+        }
+        let items = files(1);
+        let g = group_meta(
+            &items,
+            &[Some(sv(paged(11)))],
+            MetadataField::PageCount,
+            false,
+        );
+        assert_eq!(labels(&g), vec![crate::fl!("group-pages-many")]);
+    }
+
+    /// メタデータ無し（未走査・値なし・フォルダー）は値なしグループへ入る。
+    #[test]
+    fn unscanned_items_fall_into_none_group() {
+        let items = vec![file("a", 1, None), dir("d")];
+        for field in MetadataField::ALL {
+            let g = group_meta(&items, &[None, None], field, false);
+            assert_eq!(orders(&g), vec![METADATA_ORDER_NONE], "{field:?}");
+            assert_eq!(g.groups[0].total, 2);
+            assert_eq!(labels(&g), vec![crate::fl!("group-metadata-none")]);
+        }
     }
 }

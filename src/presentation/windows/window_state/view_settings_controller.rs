@@ -483,8 +483,6 @@ impl ViewSettingsController {
     /// 詳細（List）表示・グリッド表示（#1291）のどちらでも見出しが出る。検索結果（`search://`）は
     /// `persist_*` が保存しないため一時的な切替に留まる。
     pub fn set_group_role(state: &mut WindowState, role: Option<SortRole>) {
-        // メタデータはグループ化の基準にならない（#1385）。「グループ化なし」として扱う。
-        let role = role.filter(|r| r.is_groupable());
         let pane_index = state.ui.pane_manager.active_pane_index();
         {
             let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
