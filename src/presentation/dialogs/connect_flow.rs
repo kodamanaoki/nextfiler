@@ -29,7 +29,9 @@ use crate::infrastructure::webdav_filesystem::WebDavConnections;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::ftp_connect_dialog::FtpConnectDialog;
 use crate::presentation::dialogs::s3_connect_dialog::S3ConnectDialog;
-use crate::presentation::dialogs::seafile_connect_dialog::SeafileConnectDialog;
+use crate::presentation::dialogs::seafile_connect_dialog::{
+    SeafileConnectDialog, SeafileConnectResult,
+};
 use crate::presentation::dialogs::sftp_connect_dialog::SftpConnectDialog;
 use crate::presentation::dialogs::webdav_connect_dialog::WebDavConnectDialog;
 
@@ -699,27 +701,27 @@ impl ConnectFlow {
         };
 
         // 開き直しのたびに更新する入力値。
-        let mut host = initial_host.map(str::to_string);
-        let mut port = initial_port;
-        let mut user = initial_user.map(str::to_string);
-        let mut secure = initial_secure;
-        let mut password: Option<String> = None;
+        let mut inputs = SeafileReopenInputs {
+            host: initial_host.map(str::to_string),
+            port: initial_port,
+            user: initial_user.map(str::to_string),
+            secure: initial_secure,
+            password: None,
+            save: true,
+        };
 
         let (result, token) = loop {
             let result = SeafileConnectDialog::show(
                 parent,
                 h_font,
-                host.as_deref(),
-                port,
-                user.as_deref(),
-                secure,
-                password.as_deref(),
+                inputs.host.as_deref(),
+                inputs.port,
+                inputs.user.as_deref(),
+                inputs.secure,
+                inputs.password.as_deref(),
+                inputs.save,
             )?;
-            host = Some(result.host.clone());
-            port = Some(result.port);
-            user = Some(result.user.clone());
-            secure = Some(result.secure);
-            password = None;
+            inputs.carry_over(&result);
 
             match connections.login(
                 &result.host,
@@ -736,7 +738,7 @@ impl ConnectFlow {
                         &crate::fl!("seafile-connect-error-title"),
                         &crate::fl!("seafile-connect-error-otp-required"),
                     );
-                    password = Some(result.password);
+                    inputs.password = Some(result.password);
                 }
                 Err(e @ AppError::AuthenticationError(_)) => show_error(&e),
                 Err(e) => {
@@ -778,6 +780,31 @@ impl ConnectFlow {
     }
 }
 
+/// Seafile 接続ダイアログを開き直すときに引き継ぐ入力値。
+struct SeafileReopenInputs {
+    host: Option<String>,
+    port: Option<u16>,
+    user: Option<String>,
+    secure: Option<bool>,
+    /// 2 段階認証コードの要求後だけ `Some`（呼び出し側が代入する）。
+    password: Option<String>,
+    /// 「資格情報を保存する」。前回の選択を保つ（既定の「オン」へ戻すと、外した利用者の意思が
+    /// 開き直しのたびに無視される）。
+    save: bool,
+}
+
+impl SeafileReopenInputs {
+    /// ダイアログの結果を次の表示へ引き継ぐ。パスワードは既定で空へ戻す。
+    fn carry_over(&mut self, result: &SeafileConnectResult) {
+        self.host = Some(result.host.clone());
+        self.port = Some(result.port);
+        self.user = Some(result.user.clone());
+        self.secure = Some(result.secure);
+        self.save = result.save_credentials;
+        self.password = None;
+    }
+}
+
 /// S3 接続ダイアログの開始パス（`/バケット/キー`）から、資格情報の検証に使うバケット名を
 /// 取り出す（#407）。ルート（`/`）を指定した場合は `None`。
 ///
@@ -795,6 +822,35 @@ fn probe_bucket_from_path(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 開き直しで「資格情報を保存する」を外した選択が保たれ、パスワードは空へ戻る。
+    #[test]
+    fn test_seafile_reopen_keeps_save_choice_and_clears_password() {
+        let mut inputs = SeafileReopenInputs {
+            host: None,
+            port: None,
+            user: None,
+            secure: None,
+            password: Some("old".to_string()),
+            save: true,
+        };
+        let result = SeafileConnectResult {
+            host: "h.example.com".to_string(),
+            port: 8000,
+            user: "a@example.com".to_string(),
+            password: "pw".to_string(),
+            otp: None,
+            secure: false,
+            save_credentials: false,
+        };
+        inputs.carry_over(&result);
+        assert!(!inputs.save, "外した保存チェックが既定のオンへ戻らない");
+        assert_eq!(inputs.password, None);
+        assert_eq!(inputs.host.as_deref(), Some("h.example.com"));
+        assert_eq!(inputs.port, Some(8000));
+        assert_eq!(inputs.user.as_deref(), Some("a@example.com"));
+        assert_eq!(inputs.secure, Some(false));
+    }
 
     fn profile(scheme: &str, host: &str, port: u16, user: Option<&str>) -> ConnectionProfile {
         ConnectionProfile {

@@ -616,7 +616,7 @@ HTTP は乗らない。新規クレートは無い（reqwest の `json` / `multi
 | `open_read` | `GET /api2/repos/{id}/file/?p=` でダウンロードリンクを得て `spawn_streaming_download`。**リンクは 1 回で失効**（実測）。リンクには Authorization を付けない |
 | `open_write` | アップロードリンク（親フォルダー単位）→ multipart POST（`replace=1`）。長さ不明でも chunked で通る（実測）。**`Drop` では確定しない**——途中で切った POST は既存の中身を壊さない（実測） |
 | 作成・改名 | **衝突しても失敗せず `x (1)` に改名して成功する**（mkdir・作成・改名・コピー・移動すべて、実測）。そこで宛先の存在を先に確かめ（「確認できなかった」を「無い」に潰さない）、送信後に応答の `obj_name` が要求と違えば競争として `AlreadyExists` を返す |
-| `copy_one` / native | `supports_native_transfer = true`。`sync-batch-copy/move-item` は**使わない**（出所が無くても成功を返す・着地名を返さない、実測）。トップレベル 1 件ずつ `POST /api2/repos/{id}/fileops/{copy,move}/`（着地名を返す。ライブラリ跨ぎ可）。**`file_names` は `:` で分割される**（実測）ので `:` を含む名前は送らない。自分自身・配下への転送は手前で弾く（サーバーは 520） |
+| `copy_one` / native | `supports_native_transfer = true`。`sync-batch-copy/move-item` は**使わない**（出所が無くても成功を返す・着地名を返さない、実測）。トップレベル 1 件ずつ `POST /api2/repos/{id}/fileops/{copy,move}/`（着地名を返す。ライブラリ跨ぎ可）。**`file_names` は `:` で分割される**（実測）ので `:` を含む名前は送らない。自分自身・配下への転送は手前で弾く（サーバーは `sync-batch-move` で配下へ移動すると 500、`fileops/{copy,move}` では 520。実測） |
 | 衝突解決 | FS の責務（#1153）。KeepBoth と `dest_names` は「着地 → 目的名へ改名」。ファイルの上書きは「別名で着地 → 古い宛先を削除 → 改名」の順（どこで失敗しても中身を失わない）。フォルダーの上書きは `OverwriteUnsupported`（S3 と同じ判断）。実宛先は返さない（Undo 対象外。他のクラウド FS と同じ） |
 | 削除 | `DELETE /api/v2.1/repos/{id}/{file,dir}/`。ライブラリのごみ箱に入る（単一項目の恒久削除 API は無い）ので `supports_permanent_delete` は偽。`remove_empty_dir` は持たない（再帰削除しか無い） |
 | `name_equivalence` | `Exact`（`a.txt` と `A.txt` が共存する、実測） |

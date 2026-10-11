@@ -49,9 +49,15 @@ pub fn default_port(secure: bool) -> u16 {
 
 /// (secure, host, port, ユーザー) から Seafile のエンドポイントプロファイルを組み立てる。
 ///
-/// ユーザーを **`username` と `path` の両方**に入れる。`username` は表示・再接続用、`path` は
-/// [`ConnectionProfile::credential_key`] が `scheme/host/port/path` からしかキーを作らないため
-/// ——ここに入れないと、同じサーバーの別アカウントが**同じ DPAPI ファイルを奪い合う**。
+/// ユーザーを **`username` と `path` の両方**に入れる。`username` は生のユーザー名で、表示・
+/// resolve の照合に使う。`path` は [`ConnectionProfile::credential_key`] が
+/// `scheme/host/port/path` からしかキーを作らないため——ここに入れないと、同じサーバーの別
+/// アカウントが**同じ DPAPI ファイルを奪い合う**。
+///
+/// `path` には生のユーザー名でなく、**可逆で英数字だけの符号化**（`u` + UTF-8 の小文字 hex）を
+/// 入れる。`credential_key` は英数字と `-` 以外を `_` に潰すので、生のまま入れると
+/// `john.doe@corp` と `john_doe@corp`（`john+doe@corp` も）が同じキーになり、片方の登録が
+/// もう片方のトークンを上書きし、resolve で別人の FS が返る。
 ///
 /// Seafile の接続 identity を決める**単一ソース**。接続管理 UI は編集で接続先が置き換わったかを
 /// [`ConnectionProfile::same_endpoint`] で判定するため、ここから作ったプロファイルを使う。
@@ -60,7 +66,7 @@ pub fn endpoint_profile(host: &str, port: u16, user: &str, secure: bool) -> Conn
         scheme: scheme_str(secure).to_string(),
         host: host.to_string(),
         port: Some(port),
-        path: (!user.is_empty()).then(|| user.to_string()),
+        path: (!user.is_empty()).then(|| format!("u{}", hex::encode(user.as_bytes()))),
         username: (!user.is_empty()).then(|| user.to_string()),
         domain: None,
         display_name: None,

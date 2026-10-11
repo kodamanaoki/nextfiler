@@ -322,8 +322,8 @@ impl SeafileFileSystem {
         let target_inner = join_inner(dst_dir, name);
 
         // **自分自身・自分の配下への転送を弾く。衝突確認より前で。** 自分自身への移動を
-        // 上書きと読むと出所を消し、配下へのコピーは自分の中へ増殖し配下への移動は 500 になる
-        // （実測）。S3 と同じ判定。
+        // 上書きと読むと出所を消し、配下へのコピーは自分の中へ増殖し、配下への移動は
+        // sync-batch-move なら 500、fileops なら 520 になる（実測）。S3 と同じ判定。
         if source.repo_id == dst_repo {
             if target_inner == source.inner {
                 return Err(AppError::InvalidPath(
@@ -376,15 +376,33 @@ impl SeafileFileSystem {
 
         // **同じ親フォルダー内の移動は fileops/move を使えない**: 実測で 400
         // `The destination directory is the same as the source.`（`dest_names` による別名への
-        // 移動＝実質は改名）。改名として扱う。上書きは古い宛先を消してから改名する（出所は
-        // 改名が終わるまで無傷。消した古い宛先はサーバーのごみ箱に残る）。
+        // 移動＝実質は改名）。改名として扱う。上書きも他経路と同じ「着地 → 古い宛先を削除 →
+        // 目的名へ改名」の順（宛先が在れば改名はサーバーが `target (1)` 等へ自動改名して
+        // 成功する＝実測。改名が失敗しても古い宛先は無傷。消した古い宛先はサーバーの
+        // ごみ箱に残る）。
         if verb == Verb::Move && source.repo_id == dst_repo && source.parent == dst_dir {
-            if overwriting {
-                block_on_async(self.client.delete_file(dst_repo, &target_inner)).and_then(|r| r)?;
-            }
             let actual = self.rename_kind(dst_repo, &source.inner, source.kind(), &target)?;
-            if actual != target {
-                return Err(server_renamed_error(&target, &actual));
+            if !overwriting {
+                if actual != target {
+                    return Err(server_renamed_error(&target, &actual));
+                }
+                return Ok(true);
+            }
+            if actual == target {
+                // 改名の間に既存が消えていた（競争）。消す物は無い。
+                return Ok(true);
+            }
+            block_on_async(self.client.delete_file(dst_repo, &target_inner))
+                .and_then(|r| r)
+                .map_err(|e| {
+                    landed_remains(&actual, "deleting the existing file to overwrite it", &e)
+                })?;
+            let landed_inner = join_inner(dst_dir, &actual);
+            let renamed = self
+                .rename_kind(dst_repo, &landed_inner, source.kind(), &target)
+                .map_err(|e| landed_remains(&actual, "renaming it to the target name", &e))?;
+            if renamed != target {
+                return Err(server_renamed_error(&target, &renamed));
             }
             return Ok(true);
         }
@@ -456,8 +474,7 @@ impl SeafileFileSystem {
                 let source = self.source_of(&repo_id, &path)?;
                 // 宛先で名乗る名前（#1479）。衝突検出・「両方残す」・自己転送のガードがすべて
                 // これで決まる。
-                let name =
-                    crate::domain::file_system::dest_name_at(dest_names, i, &source.name.clone());
+                let name = crate::domain::file_system::dest_name_at(dest_names, i, &source.name);
 
                 let outcome = self.transfer_one(
                     conflict,

@@ -156,6 +156,8 @@ struct DialogState {
     /// 再表示（2 段階認証コードの要求後）のときだけ `Some`。
     initial_password: Option<String>,
     initial_secure: bool,
+    /// 「資格情報を保存する」の初期状態。開き直しでは前回の選択を保つ。
+    initial_save: bool,
 }
 
 impl DialogState {
@@ -431,7 +433,7 @@ impl DialogHandler for DialogState {
             Self::set_edit_text(window, ID_USER_EDIT, &self.initial_user);
         }
         Self::set_checked(window, ID_SECURE, self.initial_secure);
-        Self::set_checked(window, ID_SAVE_CREDS, true);
+        Self::set_checked(window, ID_SAVE_CREDS, self.initial_save);
         Self::update_plain_warning(window, self.initial_secure);
         // 2 段階認証コードの要求で開き直したときは、入力済みのパスワードを戻してコード欄から
         // 続けられるようにする。
@@ -577,7 +579,9 @@ impl SeafileConnectDialog {
     /// `initial_*` を指定するとフィールドの初期値になる（アドレスバー
     /// `seafile://user@host:port` からフォールバックで開く場合など）。`initial_password` を
     /// 渡すと入力済みのパスワードを戻してコード欄にフォーカスを置く（2 段階認証コードの要求後の
-    /// 再表示用）。
+    /// 再表示用）。`initial_save` は「資格情報を保存する」の初期状態（初回は `true`、開き直しでは
+    /// 前回の選択を渡す）。
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         parent: HWND,
         h_font: HFONT,
@@ -586,6 +590,7 @@ impl SeafileConnectDialog {
         initial_user: Option<&str>,
         initial_secure: Option<bool>,
         initial_password: Option<&str>,
+        initial_save: bool,
     ) -> Option<SeafileConnectResult> {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
@@ -602,6 +607,7 @@ impl SeafileConnectDialog {
             initial_user: initial_user.unwrap_or("").to_string(),
             initial_password: initial_password.map(str::to_string),
             initial_secure: secure,
+            initial_save,
         }));
 
         let state_ptr = Rc::into_raw(state.clone());

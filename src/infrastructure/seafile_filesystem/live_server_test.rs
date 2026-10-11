@@ -757,6 +757,30 @@ fn live_move_across_libraries() {
     assert_eq!(read_file(&fs, &work1.join("tree/nested/deep.txt")), b"deep");
 }
 
+/// 同じ親フォルダー内の上書き移動（`dest_names` による別名への移動）。出所は宛先の中身に
+/// 置き換わり、余計な `(1)` 名の物は残らない。
+#[test]
+#[ignore]
+fn live_same_parent_overwrite_move() {
+    let config = live_or_skip!();
+    let fs = config.filesystem();
+    let work = WorkDir::create(&fs, &config.repo, "mv-same-parent");
+    write_file(&fs, &work.join("a.txt"), b"new", true);
+    write_file(&fs, &work.join("b.txt"), b"old", true);
+
+    mv(
+        &fs,
+        &[work.join("a.txt")],
+        Some(&[Some("b.txt".to_string())]),
+        &work.path,
+        OverwriteChoice::Overwrite,
+    )
+    .expect("同じ親での上書き移動");
+
+    assert_eq!(names(&fs, &work.path), vec!["b.txt"]);
+    assert_eq!(read_file(&fs, &work.join("b.txt")), b"new");
+}
+
 /// 自分自身・自分の配下へのコピー／移動は API を呼ぶ前に弾かれ、何も増えない。
 #[test]
 #[ignore]

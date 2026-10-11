@@ -1083,6 +1083,100 @@ fn test_move_within_same_parent_with_dest_name_renames_instead_of_fileops() {
     rename.assert();
 }
 
+/// 同じ親フォルダー内の上書き移動（`b.txt` を `a.txt` で上書き）を実行する。
+fn same_parent_overwrite_move(fs: &SeafileFileSystem) -> Result<(), AppError> {
+    let ui = FixedChoice(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let (_, result) = fs.as_writable().unwrap().move_items_partial(
+        &[PathBuf::from(format!("/{R1}/a.txt"))],
+        None,
+        Some(&[Some("b.txt".to_string())]),
+        Path::new(&format!("/{R1}")),
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
+    result
+}
+
+/// 同じ親での上書き移動は「出所の改名（自動改名で着地）→ 古い宛先の削除 → 着地物の改名」の順。
+#[test]
+fn test_same_parent_overwrite_move_renames_before_deleting() {
+    let mut f = Fixture::new();
+    f.repo(R1, "Docs", false, "rw");
+    f.has_file(R1, "/a.txt");
+    f.has_file(R1, "/b.txt");
+    let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let file_url = format!("/api/v2.1/repos/{R1}/file/");
+    let l = log.clone();
+    let first = f
+        .server
+        .mock("POST", file_url.as_str())
+        .match_query(Matcher::UrlEncoded("p".into(), "/a.txt".into()))
+        .with_status(200)
+        .with_body_from_request(move |_| {
+            l.lock().unwrap().push("rename-source");
+            br#"{"obj_name":"b (1).txt"}"#.to_vec()
+        })
+        .expect(1)
+        .create();
+    let l = log.clone();
+    let delete = f
+        .server
+        .mock("DELETE", file_url.as_str())
+        .match_query(Matcher::UrlEncoded("p".into(), "/b.txt".into()))
+        .with_status(200)
+        .with_body_from_request(move |_| {
+            l.lock().unwrap().push("delete");
+            br#"{"success":true}"#.to_vec()
+        })
+        .expect(1)
+        .create();
+    let l = log.clone();
+    let second = f
+        .server
+        .mock("POST", file_url.as_str())
+        .match_query(Matcher::UrlEncoded("p".into(), "/b (1).txt".into()))
+        .with_status(200)
+        .with_body_from_request(move |_| {
+            l.lock().unwrap().push("rename-landed");
+            br#"{"obj_name":"b.txt"}"#.to_vec()
+        })
+        .expect(1)
+        .create();
+    let fs = f.fs();
+    same_parent_overwrite_move(&fs).unwrap();
+    first.assert();
+    delete.assert();
+    second.assert();
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec!["rename-source", "delete", "rename-landed"]
+    );
+}
+
+/// 最初の改名が失敗したら、古い宛先は消さない（改名の前に消すと宛先だけが失われる）。
+#[test]
+fn test_same_parent_overwrite_move_rename_failure_never_deletes() {
+    let mut f = Fixture::new();
+    f.repo(R1, "Docs", false, "rw");
+    f.has_file(R1, "/a.txt");
+    f.has_file(R1, "/b.txt");
+    let _rename = f
+        .server
+        .mock("POST", format!("/api/v2.1/repos/{R1}/file/").as_str())
+        .match_query(Matcher::UrlEncoded("p".into(), "/a.txt".into()))
+        .with_status(500)
+        .with_body(r#"{"error_msg":"Internal Server Error"}"#)
+        .create();
+    let delete = f.delete("file", R1, "/b.txt", 200, 0);
+    let fs = f.fs();
+    assert!(same_parent_overwrite_move(&fs).is_err());
+    delete.assert();
+}
+
 #[test]
 fn test_duplicate_item_places_under_the_requested_name() {
     let mut f = Fixture::new();

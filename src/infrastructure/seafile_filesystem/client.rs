@@ -24,7 +24,8 @@
 //! # 使わない API
 //!
 //! `sync-batch-copy-item` / `sync-batch-move-item` は使わない（実測: 出所が無くても
-//! `success:true` を返す、着地名を返さない、自分の配下へのコピーが成功し配下への移動は 500）。
+//! `success:true` を返す、着地名を返さない、自分の配下へのコピーが成功し配下への移動は 500。
+//! `fileops` で配下へ転送すると 520）。
 //! コピー／移動は着地名を返す `POST /api2/repos/{id}/fileops/{copy|move}/` を使う。
 
 use crate::domain::error::AppError;

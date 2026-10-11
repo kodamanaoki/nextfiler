@@ -39,13 +39,26 @@ fn test_credential_key_distinguishes_user_and_scheme() {
     let plain = endpoint_profile("h.example.com", 443, "a@example.com", false);
     assert_eq!(a.scheme, "seafile");
     assert_eq!(a.username.as_deref(), Some("a@example.com"));
-    assert_eq!(a.path.as_deref(), Some("a@example.com"));
     assert_ne!(a.credential_key(), b.credential_key(), "user 違いは別キー");
     assert_ne!(
         a.credential_key(),
         plain.credential_key(),
         "scheme 違いは別キー"
     );
+}
+
+/// 句読点だけが違うユーザー名が同じ `credential_key`（＝同じ DPAPI ファイル）に潰れないこと。
+/// `credential_key` は英数字と `-` 以外を `_` にするので、`path` へ生のユーザー名を入れると衝突する。
+#[test]
+fn test_credential_key_does_not_collide_on_punctuation() {
+    let key = |user: &str| endpoint_profile("h.example.com", 443, user, true).credential_key();
+    let dot = key("john.doe@corp.example");
+    let underscore = key("john_doe@corp.example");
+    let plus = key("john+doe@corp.example");
+    assert_ne!(dot, underscore);
+    assert_ne!(dot, plus);
+    assert_ne!(underscore, plus);
+    assert_eq!(dot, key("john.doe@corp.example"), "同一ユーザーは同じキー");
 }
 
 #[test]
