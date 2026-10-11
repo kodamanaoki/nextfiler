@@ -79,6 +79,8 @@ struct Session<'a> {
 
 /// ポップアップを出して、選ばれたコマンド id を返す。
 ///
+/// `exclude` は覆ってはいけない画面矩形（[`layout::place_root`] 参照、#2558）。
+///
 /// # Safety
 ///
 /// UI スレッドから、有効な `owner` を渡して呼ぶこと。
@@ -87,6 +89,7 @@ pub(crate) unsafe fn run(
     style: MenuPopupStyle,
     owner: HWND,
     anchor: (i32, i32),
+    exclude: Option<RECT>,
     lazy: Option<&dyn LazySubmenuSource>,
 ) -> Option<usize> {
     if items.is_empty() {
@@ -96,9 +99,10 @@ pub(crate) unsafe fn run(
         x: anchor.0,
         y: anchor.1,
     });
+    let max_height = layout::root_max_height(work, exclude);
     let (hwnd, width, height) =
-        unsafe { window::create(owner, render_items(items), style, work.bottom - work.top) }?;
-    let (x, y) = layout::place_root(anchor, (width, height), work);
+        unsafe { window::create(owner, render_items(items), style, max_height) }?;
+    let (x, y) = layout::place_root(anchor, (width, height), work, exclude);
     unsafe { window::show_at(hwnd, x, y, width, height) };
 
     let mut session = Session {

@@ -285,6 +285,19 @@ unsafe fn open_dropdown(state: &DriveBarState, window: HWND) {
             y: rc.bottom,
         };
         let _ = ClientToScreen(window, &mut pt);
+        // 島そのものを除外矩形にする（#2558）。下に収まらず上へ反転したとき、anchor（島の
+        // 下端）基準だとポップアップが島に重なり、開いた押下の離しが最下段の項目を実行する。
+        let mut top_left = POINT {
+            x: rc.left,
+            y: rc.top,
+        };
+        let _ = ClientToScreen(window, &mut top_left);
+        builder = builder.with_exclude(RECT {
+            left: top_left.x,
+            top: top_left.y,
+            right: top_left.x + (rc.right - rc.left),
+            bottom: pt.y,
+        });
 
         // ポップアップはモーダルループなので、開くのは `popup_host` へ通す（#1725）。ここは
         // `WindowState` を一切持たない経路（バー自身の状態しか触らない）。
@@ -385,5 +398,32 @@ mod tests {
         );
         // 範囲外
         assert!(context_actions(&drives(), Some(2), only_e, only_e_subst, none).is_empty());
+    }
+
+    /// ドロップダウンは島を除外矩形にして開く（#2558）。
+    ///
+    /// 下に収まらず上へ反転したとき、除外矩形が無いとポップアップの下端が島の下端に揃って
+    /// 島を覆い、開いた押下の離しが最下段のドライブを実行する（実機の main で、押して離す
+    /// だけで `C:\` から最下段の `P:\` へ移動したのを測った）。配置の計算そのものは
+    /// `popup_menu::layout` のテストが縛るので、ここでは**この入口が除外矩形を渡すこと**を
+    /// 書き方の側で見る（ポップアップは HWND 無しでは開けない。コメントは落とす）。
+    #[test]
+    fn the_dropdown_excludes_its_island() {
+        let src = crate::source_of!("event_handler.rs");
+        let body = src
+            .split("unsafe fn open_dropdown(")
+            .nth(1)
+            .expect("`open_dropdown` が見つからない。走査が壊れている");
+        let end = body
+            .find("\n}\n")
+            .expect("`open_dropdown` の終わりが見つからない。走査が壊れている");
+        let code: String = body[..end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect();
+        assert!(
+            code.contains(".with_exclude("),
+            "`open_dropdown` が島を除外矩形として渡していない（#2558）:\n{code}"
+        );
     }
 }
