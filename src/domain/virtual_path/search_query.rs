@@ -1984,6 +1984,31 @@ mod tests {
         );
     }
 
+    /// URL 側の前後空白つきテキスト値（`title=%20foo%20`）は `foo` と同じ条件になる。空白のみは
+    /// 条件なし（読めない値）。
+    #[test]
+    fn metadata_text_value_is_trimmed_from_url() {
+        use crate::domain::virtual_path::VirtualPath;
+        let q = SearchQuery::parse_omnibar_text("title:foo");
+        let path = VirtualPath::Search {
+            base: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\work"))),
+            query: Box::new(q.clone()),
+        };
+        let url = path.to_canonical_url();
+        assert!(url.contains("&title=foo"), "{url}");
+        let padded = url.replace("&title=foo", "&title=%20foo%20");
+        let VirtualPath::Search { query, .. } = VirtualPath::from_string(&padded) else {
+            panic!("search:// として読めない: {padded}");
+        };
+        assert_eq!(query.metadata.title.as_deref(), Some("foo"));
+        assert_eq!(query.to_omnibar_text(), "title:foo");
+        assert_eq!(MetadataConditions::unreadable("title", "  "), Some(true));
+        assert_eq!(
+            MetadataConditions::unreadable("title", " foo "),
+            Some(false)
+        );
+    }
+
     #[test]
     fn metadata_only_query_is_not_empty() {
         for text in ["width:>1", "taken:2024", "title:a"] {

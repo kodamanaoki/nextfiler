@@ -14325,6 +14325,16 @@ mod tests {
     /// 落ちる条件: 照合から落ちるトークンが他の条件と混ざったとき（`*.log content:ERROR`）に
     /// 通してしまう（`content:` を黙って捨てて `*.log` 全部を運ぶ）、または断る理由を取り違える。
     #[test]
+    fn filtered_transfer_refuses_metadata_tokens() {
+        // メタデータ条件（#2572）は転送・削除の照合（`ItemCondition`）では評価できない。黙って
+        // 落とすと `*.jpg` 全件を運ぶので、落ちるトークンとして名指しして断る。
+        assert_eq!(
+            filtered_transfer_refusal("*.jpg width:>1920"),
+            Some(FilteredTransferRefusal::UnsupportedToken(vec!["width"]))
+        );
+    }
+
+    #[test]
     fn filtered_transfer_refusal_names_the_reason() {
         assert_eq!(filtered_transfer_refusal("*.jpg"), None);
         assert_eq!(filtered_transfer_refusal("size:>=1MB"), None);

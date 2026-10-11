@@ -117,7 +117,9 @@ pub(super) fn resolve_for_model(
 ) -> Option<PlaceholderVisual> {
     let content = model.map_or(0, content_row_count);
     let filtered = model.is_some_and(|m| m.is_filtered());
-    let awaiting = model.is_some_and(|m| m.filter_awaits_metadata());
+    // 全キー走査（`filter_awaits_metadata`）は中身が 0 件でフィルター中のときだけ要る。
+    // 描画のたびに全件を舐めない（#2572）。
+    let awaiting = content == 0 && filtered && model.is_some_and(|m| m.filter_awaits_metadata());
     resolve(content, filtered, awaiting, requested)
 }
 

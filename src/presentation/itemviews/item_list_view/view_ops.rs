@@ -905,6 +905,13 @@ where
 /// [`ViewChange::Layout`]（行の並びは同じで見出しだけが変わった, #2570）は、可視 index と行の
 /// 対応が保たれるので**編集中のインラインリネームを畳まない**。見出しの増減で行の縦位置は
 /// ずれうるので、レイアウトを同期した後に EDIT を新しい行位置へ追従させる（PR#2576 レビュー）。
+///
+/// 即時フィルター中（`filter_sel_backup` あり）は、**変更前に不可視だった**バックアップ側の選択・
+/// チェックも再マップの候補へ足す（#2572）。メタデータ条件は走査完了で初めて行が現れるため、
+/// 現れた行のマークを足さないと、未チェックで現れたあとフィルター解除の合流（前 backup の不可視分
+/// ＋現在の可視選択）からも落ちて失われる。変更前に可視だった分は足さない（フィルター中に
+/// 利用者が外した選択を復活させない）。まだ不可視のものは `to_idx` で自然に落ちる。
+/// `filter_sel_backup` 自体は書き換えない。
 pub(super) fn apply_view_change<F>(handle: HWND, mutate: F)
 where
     F: FnOnce(&mut dyn ItemModel) -> ViewChange,
@@ -912,7 +919,7 @@ where
     // 変更前の選択状態を安定 ID で退避してから適用する（並べ替えで全 index がずれるため、
     // 退避は必ず `mutate` の前）。`mutate` が `Unchanged`（フラットモデル以外／並びが変わらな
     // かった）なら**ここで終わり**——後始末は 1 つも行わない。
-    let Some((change, sel_sids, chk_sids, cur_sid, anc_sid)) = ({
+    let Some((change, mut sel_sids, mut chk_sids, cur_sid, anc_sid, hidden_sel, hidden_chk)) = ({
         let Some(state) = (unsafe { state_mut(handle) }) else {
             return;
         };
@@ -932,11 +939,23 @@ where
             .selection
             .anchor()
             .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
+        let hidden_of = |sids: Option<&Vec<usize>>| -> Vec<usize> {
+            sids.map_or_else(Vec::new, |v| {
+                v.iter()
+                    .copied()
+                    .filter(|&s| model_ref.is_none_or(|m| m.visible_index_of(s).is_none()))
+                    .collect()
+            })
+        };
+        let hidden_sel = hidden_of(state.filter_sel_backup.as_ref().map(|b| &b.selected));
+        let hidden_chk = hidden_of(state.filter_sel_backup.as_ref().map(|b| &b.checked));
         let change = match state.model.as_deref_mut() {
             Some(model) => mutate(model),
             None => ViewChange::Unchanged,
         };
-        (change != ViewChange::Unchanged).then_some((change, sel_sids, chk_sids, cur_sid, anc_sid))
+        (change != ViewChange::Unchanged).then_some((
+            change, sel_sids, chk_sids, cur_sid, anc_sid, hidden_sel, hidden_chk,
+        ))
     }) else {
         return;
     };
@@ -957,6 +976,13 @@ where
     };
     // 退避した安定 ID を新しい表示 index へ再マップする。グループを畳んで可視 index から
     // 消えた項目は `visible_index_of` が `None` を返し、選択から自然に脱落する（#880）。
+    for (dst, extra) in [(&mut sel_sids, hidden_sel), (&mut chk_sids, hidden_chk)] {
+        for s in extra {
+            if !dst.contains(&s) {
+                dst.push(s);
+            }
+        }
+    }
     let count = state.model.as_deref().map_or(0, |m| m.count());
     let m2 = state.model.as_deref();
     let to_idx = |sids: &[usize]| -> Vec<usize> {

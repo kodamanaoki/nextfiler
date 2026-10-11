@@ -25,8 +25,8 @@
 //!
 //! [`AppMessage::MetadataScanned`]: crate::presentation::windows::main_window::app_message::AppMessage::MetadataScanned
 
-use super::WindowState;
 use super::roles_controller::{apply_metadata_cells, build_role_item};
+use super::{StatusUiController, WindowState};
 use crate::application::item_model::SortRole;
 use crate::application::job_manager::{
     JobId, JobManager, MetadataScanCompletion, MetadataScanTarget,
@@ -235,6 +235,9 @@ impl MetadataSortController {
             if reordered && is_active {
                 // 表示順が変わったので解決層の並びも取り直す（`apply_sort_sync` と同じ後始末）。
                 RolesController::seed_roles_updater_for_pane(state, pane_index);
+                // 即時フィルターのメタデータ条件では、走査完了で可視件数が変わる（#2572）。
+                // 状態バーの件数も取り直す。
+                StatusUiController::update_status_bar(state);
             }
         }
 
@@ -489,12 +492,21 @@ mod tests {
 
         wait_until_jobs_idle(&f.state);
         let completion = f.probe.take_done().pop().expect("完了通知");
+        let _ =
+            crate::presentation::windows::window_state::status_ui_controller::take_last_part0_write(
+            );
         MetadataSortController::handle_scanned(&mut f.state, completion);
 
         assert_eq!(
             f.names(),
             vec!["a.txt", "c.txt"],
             "一致する項目だけが現れる"
+        );
+        // 可視件数が変わったので状態バーの Part 0 を書き直している（修正を外すと None）。
+        assert!(
+            crate::presentation::windows::window_state::status_ui_controller::take_last_part0_write()
+                .is_some(),
+            "走査完了で可視件数が変わったら状態バーを更新する"
         );
     }
 

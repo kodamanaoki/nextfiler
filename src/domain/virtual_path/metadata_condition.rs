@@ -25,7 +25,8 @@
 //! - 裸 `taken:2024-05` ＝ その期間内
 //! - `>` ＝ 次の期間の開始以降、`>=` ＝ 期間の開始以降
 //! - `<` ＝ 期間の開始より前、`<=` ＝ 次の期間の開始より前
-//! - `a..b` ＝ [a の開始, b の次の期間の開始)。a の開始 > b の開始なら読めない値
+//! - `a..b` ＝ [a の開始, b の次の期間の開始)。a の開始が b の次の期間の開始以降なら（区間が空になるなら）読めない値。
+//!   `2024-06..2024` は [2024-06-01, 2025-01-01) として読める
 //!
 //! 粒度は往復のために保持する（`2024-05` は `2024-05` のまま書き戻す）。月は 01-12、日は実在日のみ。
 //! 年は 1900-9999（`SystemTime` に載せられる範囲に収める）。
@@ -246,7 +247,7 @@ impl TakenFilter {
         if let Some((a, b)) = v.split_once("..") {
             let a = TakenPeriod::parse(a)?;
             let b = TakenPeriod::parse(b)?;
-            return (a.start_date()? <= b.start_date()?).then_some(Self::Between(a, b));
+            return (a.start_date()? < b.next_start_date()?).then_some(Self::Between(a, b));
         }
         TakenPeriod::parse(v).map(Self::Exact)
     }
@@ -308,9 +309,11 @@ pub struct MetadataConditions {
     pub album: Option<String>,
 }
 
-/// テキスト条件の値。空は条件なし。
+/// テキスト条件の値。前後の空白は落とし、空（空白のみを含む）は条件なし。URL 側は空白を含みうる
+/// （`title=%20foo`）が、Omnibar は空白でトークンが割れるので `foo` と同じ条件にそろえる。
 fn text_value(value: &str) -> Option<String> {
-    (!value.is_empty()).then(|| value.to_string())
+    let v = value.trim();
+    (!v.is_empty()).then(|| v.to_string())
 }
 
 impl MetadataConditions {
@@ -357,7 +360,7 @@ impl MetadataConditions {
         Some(match key_lower {
             KEY_WIDTH | KEY_HEIGHT | KEY_PAGES => CountFilter::parse(value).is_none(),
             KEY_TAKEN => TakenFilter::parse(value).is_none(),
-            KEY_TITLE | KEY_ARTIST | KEY_ALBUM => value.is_empty(),
+            KEY_TITLE | KEY_ARTIST | KEY_ALBUM => value.trim().is_empty(),
             _ => return None,
         })
     }
@@ -572,6 +575,12 @@ mod tests {
         assert!(m.matches(&taken_at(local(2024, 6, 30, 23, 59))));
         assert!(!m.matches(&taken_at(local(2024, 7, 1, 0, 0))));
         assert!(!m.matches(&taken_at(local(2022, 12, 31, 23, 59))));
+
+        let m = taken_matcher("2024-06..2024");
+        assert!(m.matches(&taken_at(local(2024, 12, 31, 23, 59))));
+        assert!(m.matches(&taken_at(local(2024, 6, 1, 0, 0))));
+        assert!(!m.matches(&taken_at(local(2024, 5, 31, 23, 59))));
+        assert!(!m.matches(&taken_at(local(2025, 1, 1, 0, 0))));
 
         let m = taken_matcher("2024-02-29");
         assert!(m.matches(&taken_at(local(2024, 2, 29, 12, 0))));
