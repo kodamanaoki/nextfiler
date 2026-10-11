@@ -2517,6 +2517,7 @@ fn duplicate_scan_with_one_group() -> DuplicateScan {
         path: std::path::PathBuf::from(format!(r"C:\test_dir\{name}")),
         name: name.to_string(),
         size: 3,
+        modified: None,
         location: String::new(),
         source: 0,
         is_reference: false,

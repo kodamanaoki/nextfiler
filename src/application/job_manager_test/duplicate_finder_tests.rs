@@ -8,7 +8,9 @@
 //! **FS の呼び出し記録**（`OpenRead` / `OpenReadBounded`）で、読んでいないことまで確かめる。
 
 use super::super::*;
-use crate::application::duplicate_finder::{DuplicateCandidate, DuplicateScan, PARTIAL_HASH_BYTES};
+use crate::application::duplicate_finder::{
+    DuplicateCandidate, DuplicateHashCache, DuplicateScan, PARTIAL_HASH_BYTES,
+};
 use crate::domain::file_system::{ByteProgressScope, FileItem, FileType, ProgressInfo};
 use crate::tests::mocks::{CallLog, MockFileSystem};
 use std::path::PathBuf;
@@ -60,6 +62,7 @@ fn scan_job(fs: &Arc<MockFileSystem>, collected: &Arc<Mutex<DuplicateScan>>) -> 
         }],
         references: vec![],
         filter: None,
+        hash_cache: Arc::new(DuplicateHashCache::new()),
         collected: collected.clone(),
     }
 }
@@ -818,6 +821,7 @@ fn job_with(
         roots,
         references,
         filter,
+        hash_cache: Arc::new(DuplicateHashCache::new()),
         collected: collected.clone(),
     }
 }
@@ -831,6 +835,7 @@ fn reference_on(fs: &Arc<MockFileSystem>, full: &str, data: &[u8]) -> DuplicateR
             name: p.file_name().unwrap().to_string_lossy().into_owned(),
             path: p,
             size: data.len() as u64,
+            modified: None,
             location: "ref".into(),
             source: 0,
             is_reference: false,
@@ -1273,4 +1278,266 @@ fn distinct_identities_still_pair() {
     let job = job_with(vec![root_of(ROOT, "work", &fs)], vec![], None, &collected);
     let scan = scan_of(&job, &collected);
     assert_eq!(group_names(&scan), vec![vec!["a.bin", "b.bin"]]);
+}
+
+// ---- ハッシュのセッション内キャッシュ（#2565） ----
+
+/// 更新日時つきの `FileItem`（キャッシュの対象になる）。`secs` は UNIX epoch からの秒。
+fn dated_item(rel: &str, size: u64, secs: u64) -> FileItem {
+    let p = path(rel);
+    let name = p.file_name().unwrap().to_string_lossy().into_owned();
+    let modified = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    FileItem::new(name, p, FileType::File, size, Some(modified), 0)
+}
+
+/// `cache` を共有するジョブで 1 回走査し、結果と**その走査で増えた** FS 呼び出しを返す。
+fn scan_with_cache(
+    fs: &Arc<MockFileSystem>,
+    cache: &Arc<DuplicateHashCache>,
+) -> (DuplicateScan, Vec<CallLog>) {
+    let before = fs.get_calls().len();
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let mut job = scan_job(fs, &collected);
+    job.hash_cache = cache.clone();
+    let (result, _) = run(&job, &AtomicBool::new(false));
+    assert!(result.is_ok(), "{result:?}");
+    let scan = collected.lock().unwrap().clone();
+    (scan, fs.get_calls().split_off(before))
+}
+
+/// その走査で `rel` を（先頭でも全体でも）開いたか。
+fn opened_in(calls: &[CallLog], rel: &str) -> bool {
+    calls.iter().any(|c| match c {
+        CallLog::OpenRead(p) | CallLog::OpenReadBounded(p, _) => *p == path(rel),
+        _ => false,
+    })
+}
+
+/// 先頭 64KiB を超える（＝第 3 段まで行く）同サイズ 3 件。a と b は同内容、c は末尾だけ違う。
+fn cached_fixture(fs: &MockFileSystem) {
+    let size = PARTIAL_HASH_BYTES as usize + 1000;
+    let mut a = vec![7u8; size];
+    fs.set_read_data(path("a.bin"), a.clone());
+    fs.set_read_data(path("b.bin"), a.clone());
+    *a.last_mut().unwrap() = 8;
+    fs.set_read_data(path("c.bin"), a);
+}
+
+fn cached_listing(fs: &MockFileSystem, secs: [u64; 3]) {
+    let size = PARTIAL_HASH_BYTES + 1000;
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![
+            dated_item("a.bin", size, secs[0]),
+            dated_item("b.bin", size, secs[1]),
+            dated_item("c.bin", size, secs[2]),
+        ],
+    );
+}
+
+/// 同じキャッシュを共有する 2 回目の走査は、サイズ・日時が変わっていなければ 1 バイトも
+/// 読まず（先頭も全体も）、結果は 1 回目と同じ。キャッシュが効いていることと、効いても
+/// 答えが変わらないことの両方を守る。
+#[test]
+fn second_scan_reuses_hashes_without_reading() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    cached_fixture(&fs);
+    cached_listing(&fs, [10, 20, 30]);
+    let cache = Arc::new(DuplicateHashCache::new());
+
+    let (first, first_calls) = scan_with_cache(&fs, &cache);
+    assert_eq!(group_names(&first), vec![vec!["a.bin", "b.bin"]]);
+    assert!(
+        opened_in(&first_calls, "a.bin") && opened_in(&first_calls, "c.bin"),
+        "1 回目は読む: {first_calls:?}"
+    );
+
+    let (second, second_calls) = scan_with_cache(&fs, &cache);
+    assert_eq!(group_names(&second), group_names(&first));
+    for name in ["a.bin", "b.bin", "c.bin"] {
+        assert!(
+            !opened_in(&second_calls, name),
+            "2 回目は {name} を読み直さない: {second_calls:?}"
+        );
+    }
+}
+
+/// 一覧の更新日時が変わったファイルだけが読み直される。他は読まれない（古い値の流用も、
+/// 全部の読み直しも落ちる）。
+#[test]
+fn changed_modified_rehashes() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    cached_fixture(&fs);
+    cached_listing(&fs, [10, 20, 30]);
+    let cache = Arc::new(DuplicateHashCache::new());
+    scan_with_cache(&fs, &cache);
+
+    cached_listing(&fs, [11, 20, 30]);
+    let (second, calls) = scan_with_cache(&fs, &cache);
+    assert_eq!(group_names(&second), vec![vec!["a.bin", "b.bin"]]);
+    assert!(opened_in(&calls, "a.bin"), "a は読み直す");
+    assert!(!opened_in(&calls, "b.bin"), "b は読まない: {calls:?}");
+    assert!(!opened_in(&calls, "c.bin"), "c は読まない: {calls:?}");
+}
+
+/// 更新日時を持たない一覧（`None`）は、キャッシュを共有していても毎回読む。日時なしで
+/// 当てると、中身の変更を検知する手段が無くなる。
+#[test]
+fn unknown_modified_never_uses_cache() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    cached_fixture(&fs);
+    let size = PARTIAL_HASH_BYTES + 1000;
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![
+            file_item("a.bin", size, 0),
+            file_item("b.bin", size, 0),
+            file_item("c.bin", size, 0),
+        ],
+    );
+    let cache = Arc::new(DuplicateHashCache::new());
+    scan_with_cache(&fs, &cache);
+
+    let (second, calls) = scan_with_cache(&fs, &cache);
+    assert_eq!(group_names(&second), vec![vec!["a.bin", "b.bin"]]);
+    for name in ["a.bin", "b.bin", "c.bin"] {
+        assert!(
+            opened_in(&calls, name),
+            "日時なしは {name} を読み直す: {calls:?}"
+        );
+    }
+}
+
+/// 読めなかったファイルの失敗はキャッシュしない。2 回目に読めるようになったら読みにいき、
+/// 重複として報告できる（失敗を値として覚えると、直っても永久に見逃す）。
+#[test]
+fn failed_hash_is_not_cached() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_read_data(path("a.txt"), b"payload".to_vec());
+    fs.set_read_data(path("b.txt"), b"payload".to_vec());
+    // `ghost.txt` は listing にだけ載せ、read_data は入れない（＝開けない）。
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![
+            dated_item("a.txt", 7, 10),
+            dated_item("b.txt", 7, 20),
+            dated_item("ghost.txt", 7, 30),
+        ],
+    );
+    let cache = Arc::new(DuplicateHashCache::new());
+    let (first, _) = scan_with_cache(&fs, &cache);
+    assert_eq!(first.unreadable_files, 1);
+
+    fs.set_read_data(path("ghost.txt"), b"payload".to_vec());
+    let (second, calls) = scan_with_cache(&fs, &cache);
+    assert!(
+        opened_in(&calls, "ghost.txt"),
+        "失敗は覚えず読みにいく: {calls:?}"
+    );
+    assert_eq!(second.unreadable_files, 0);
+    assert_eq!(
+        group_names(&second),
+        vec![vec!["a.txt", "b.txt", "ghost.txt"]]
+    );
+}
+
+/// 基準ファイルはキャッシュ越しでも毎回読み直す（PR 前セルフレビュー high）。
+///
+/// 基準のサイズと日時はペインの一覧を写したもので、ジョブ内では列挙し直さない。一覧が古いまま
+/// 基準の中身が変わると、古い値で当たって**旧い中身と同じファイルを「基準の重複」として**
+/// 削除候補に出す。ここでは一覧の値を据え置いたまま中身だけ差し替え、組にならないことを見る。
+#[test]
+fn reference_is_reread_even_when_its_listed_metadata_is_unchanged() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let reference_fs = Arc::new(MockFileSystem::new(vec![]));
+    let reference_path = PathBuf::from(r"R:\ref\orig.txt");
+    fs.set_read_data(path("copy.txt"), b"wanted".to_vec());
+    fs.set_directory_listing(PathBuf::from(ROOT), vec![dated_item("copy.txt", 6, 10)]);
+    let mut reference = reference_on(&reference_fs, r"R:\ref\orig.txt", b"wanted");
+    reference.candidate.modified =
+        Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10));
+    let stale_listing = reference.candidate.clone();
+    let cache = Arc::new(DuplicateHashCache::new());
+
+    let scan_once = |reference: DuplicateReference| {
+        let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+        let mut job = job_with(
+            vec![root_of(ROOT, "work", &fs)],
+            vec![reference],
+            None,
+            &collected,
+        );
+        job.hash_cache = cache.clone();
+        scan_of(&job, &collected)
+    };
+
+    let first = scan_once(reference);
+    assert_eq!(group_names(&first), vec![vec!["orig.txt", "copy.txt"]]);
+
+    // 基準の中身だけが変わる（同じサイズ）。ペインの一覧は古いまま。
+    reference_fs.set_read_data(reference_path.clone(), b"WANTED".to_vec());
+    let before = reference_fs.get_calls().len();
+    let second = scan_once(DuplicateReference {
+        candidate: stale_listing,
+        fs: reference_fs.clone(),
+    });
+    let calls = reference_fs.get_calls().split_off(before);
+    assert!(
+        calls
+            .iter()
+            .any(|c| matches!(c, CallLog::OpenReadBounded(p, _) if *p == reference_path)),
+        "基準は読み直す: {calls:?}"
+    );
+    assert!(
+        second.groups.is_empty(),
+        "旧い中身のファイルを基準の重複にしてはならない: {:?}",
+        group_names(&second)
+    );
+}
+
+/// 先頭だけ読めない対象（#1094）を含む群でも、2 回目は全体を読み直さず、結果も進捗の到達も
+/// 1 回目と同じ。この群では「先頭が当たる候補」と「先頭は外れて全体で当たる候補」が混ざるので、
+/// 記帳が候補ごとに揃っていることまで見る。
+#[test]
+fn whole_group_fallback_reuses_whole_hashes() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let size = PARTIAL_HASH_BYTES + 200;
+    let data = vec![b'r'; size as usize];
+    for name in ["a.bin", "b.bin", "c.bin"] {
+        fs.set_read_data(path(name), data.clone());
+    }
+    fs.set_bounded_read_too_large(path("a.bin"));
+    fs.set_directory_listing(
+        PathBuf::from(ROOT),
+        vec![
+            dated_item("a.bin", size, 10),
+            dated_item("b.bin", size, 20),
+            dated_item("c.bin", size, 30),
+        ],
+    );
+    let cache = Arc::new(DuplicateHashCache::new());
+    let (first, _) = scan_with_cache(&fs, &cache);
+    assert_eq!(group_names(&first), vec![vec!["a.bin", "b.bin", "c.bin"]]);
+
+    let before = fs.get_calls().len();
+    let collected = Arc::new(Mutex::new(DuplicateScan::default()));
+    let mut job = scan_job(&fs, &collected);
+    job.hash_cache = cache.clone();
+    let (result, seen) = run(&job, &AtomicBool::new(false));
+    assert!(result.is_ok(), "{result:?}");
+    let calls = fs.get_calls().split_off(before);
+    assert!(
+        !calls.iter().any(|c| matches!(c, CallLog::OpenRead(_))),
+        "2 回目は全体を読み直さない: {calls:?}"
+    );
+    let second = collected.lock().unwrap().clone();
+    assert_eq!(group_names(&second), group_names(&first));
+    assert_eq!(second.unreadable_files, 0);
+
+    let last = seen
+        .iter()
+        .rfind(|i| i.byte_scope == ByteProgressScope::Job)
+        .expect("バイト進捗があるはず");
+    assert_eq!(last.processed_bytes, size * 3);
+    assert_eq!(last.processed_items, 3);
 }

@@ -241,6 +241,7 @@ impl DuplicateFinderController {
                     path: item.path,
                     name: item.name,
                     size: item.size,
+                    modified: item.last_modified,
                     location: location.clone(),
                     source: 0,
                     is_reference: true,
