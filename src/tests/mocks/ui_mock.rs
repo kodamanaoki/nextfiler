@@ -495,7 +495,8 @@ impl ListViewOperation for MockListView {
             .map(|flat| flat.unscanned_metadata_ids())
             .unwrap_or_default()
     }
-    /// 走査したメタデータの比較キーへの反映（#1385）。実モデルへ当て、並びが変わったかを返す。
+    /// 走査したメタデータの比較キーへの反映（#1385）。実モデルへ当て、行の並びが変わったかを返す
+    /// （実ビューと同じく、見出しだけの変化は `false`）。
     fn apply_item_metadata(
         &self,
         entries: &[(
@@ -511,7 +512,10 @@ impl ListViewOperation for MockListView {
             .borrow_mut()
             .as_deref_mut()
             .and_then(|m| m.as_flat_mut())
-            .is_some_and(|flat| flat.set_item_metadata(entries.iter().cloned()))
+            .is_some_and(|flat| {
+                flat.set_item_metadata(entries.iter().cloned())
+                    == crate::application::item_model::ViewChange::Rows
+            })
     }
     /// キャッシュ由来（stale）のサイズ列上書きの取り消し（#2327）。SIZE 列の `cached_cells` に
     /// あった `source_ids` だけを除き、比較キーの控え（`measured_sizes`）からも同じ行を除く

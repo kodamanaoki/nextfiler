@@ -5,6 +5,7 @@
 //! 状態アクセサ・自由関数・定数へは `use super::*` 経由で本体（[`super`]）に依存する。
 
 use super::*;
+use crate::application::item_model::ViewChange;
 
 impl ItemListView {
     /// 列定義（モードと現在の DPI に応じた列・幅・ラベル）を作り直して反映する。
@@ -580,9 +581,11 @@ impl ItemListView {
     }
 
     /// 全件走査（#1385）で読んだメタデータを比較キーへ載せる。`entries` は `(安定 ID, 値)`。
-    /// **表示順が変わったら `true`**（＝現在のソートにメタデータを含んでいた）。行が動いたときの
+    /// **行の並びが変わったら `true`**（＝ソートかグループ化にメタデータを含んでいた）。行が動いたときの
     /// 選択・フォーカス・スクロールの追従は [`apply_measured_sizes`](Self::apply_measured_sizes) と
-    /// 同じで、動かなければ後始末を一切しない。フラットモデル以外（ツリー）では何もしない。
+    /// 同じで、何も変わらなければ後始末を一切しない。見出しだけが変わったとき（#2570）はレイアウトを
+    /// 同期するが、編集中のインラインリネームは畳まず `false` を返す（[`apply_view_change`]）。
+    /// フラットモデル以外（ツリー）では何もしない。
     pub fn apply_item_metadata(
         &self,
         entries: &[(
@@ -590,15 +593,15 @@ impl ItemListView {
             Option<std::sync::Arc<crate::domain::item_metadata::ItemMetadata>>,
         )],
     ) -> bool {
-        let mut reordered = false;
-        self.reorder_with_selection(|model| {
+        let mut change = ViewChange::Unchanged;
+        apply_view_change(self.handle, |model| {
             let Some(flat) = model.as_flat_mut() else {
-                return false;
+                return ViewChange::Unchanged;
             };
-            reordered = flat.set_item_metadata(entries.iter().cloned());
-            reordered
+            change = flat.set_item_metadata(entries.iter().cloned());
+            change
         });
-        reordered
+        change == ViewChange::Rows
     }
 
     /// 自然順ソート（#1357）の切り替えを適用して表示順を再構築する。設定ダイアログでの変更を
@@ -877,10 +880,28 @@ pub(super) fn reorder_with_selection<F>(handle: HWND, mutate: F)
 where
     F: FnOnce(&mut dyn ItemModel) -> bool,
 {
+    apply_view_change(handle, |model| {
+        if mutate(model) {
+            ViewChange::Rows
+        } else {
+            ViewChange::Unchanged
+        }
+    });
+}
+
+/// [`reorder_with_selection`] の一般形。`mutate` が表示の変わり方（[`ViewChange`]）を返す。
+///
+/// [`ViewChange::Layout`]（行の並びは同じで見出しだけが変わった, #2570）は、可視 index と行の
+/// 対応が保たれるので**編集中のインラインリネームを畳まない**。見出しの増減で行の縦位置は
+/// ずれうるので、レイアウトを同期した後に EDIT を新しい行位置へ追従させる（PR#2576 レビュー）。
+pub(super) fn apply_view_change<F>(handle: HWND, mutate: F)
+where
+    F: FnOnce(&mut dyn ItemModel) -> ViewChange,
+{
     // 変更前の選択状態を安定 ID で退避してから適用する（並べ替えで全 index がずれるため、
-    // 退避は必ず `mutate` の前）。`mutate` が false（フラットモデル以外／並びが変わらなかった）
-    // なら**ここで終わり**——後始末は 1 つも行わない。
-    let Some((sel_sids, chk_sids, cur_sid, anc_sid)) = ({
+    // 退避は必ず `mutate` の前）。`mutate` が `Unchanged`（フラットモデル以外／並びが変わらな
+    // かった）なら**ここで終わり**——後始末は 1 つも行わない。
+    let Some((change, sel_sids, chk_sids, cur_sid, anc_sid)) = ({
         let Some(state) = (unsafe { state_mut(handle) }) else {
             return;
         };
@@ -900,11 +921,11 @@ where
             .selection
             .anchor()
             .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
-        let changed = match state.model.as_deref_mut() {
+        let change = match state.model.as_deref_mut() {
             Some(model) => mutate(model),
-            None => false,
+            None => ViewChange::Unchanged,
         };
-        changed.then_some((sel_sids, chk_sids, cur_sid, anc_sid))
+        (change != ViewChange::Unchanged).then_some((change, sel_sids, chk_sids, cur_sid, anc_sid))
     }) else {
         return;
     };
@@ -913,10 +934,12 @@ where
     //
     // **畳むのは行が実際に動いたときだけ**（#1426）。`mutate` の前に無条件で畳むと、並びを 1 つも
     // 変えなかった呼び出し——計算済みフォルダーサイズの反映で位置が変わらなかった、自然順の
-    // 設定が同値だった——でも入力中の改名が黙って捨てられる。`state` の借用を手放してから
-    // 呼ぶこと（`inline_edit::finish` が自分で取り直す）。取り消しは表示 index を見ないので、
-    // 並べ替えた後に呼んでも結果は変わらない。
-    inline_edit::cancel(handle);
+    // 設定が同値だった、見出しだけが変わった（#2570）——でも入力中の改名が黙って捨てられる。
+    // `state` の借用を手放してから呼ぶこと（`inline_edit::finish` が自分で取り直す）。取り消しは
+    // 表示 index を見ないので、並べ替えた後に呼んでも結果は変わらない。
+    if change == ViewChange::Rows {
+        inline_edit::cancel(handle);
+    }
 
     let Some(state) = (unsafe { state_mut(handle) }) else {
         return;
@@ -944,6 +967,10 @@ where
     update_scrollbar(handle, state);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(handle), None, false);
+    }
+    if change == ViewChange::Layout {
+        // 見出しの増減で編集中の行の縦位置が動きうる。`state` の借用はここで終わっている。
+        inline_edit::reposition(handle);
     }
 }
 
