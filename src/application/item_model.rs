@@ -1340,6 +1340,10 @@ impl FileItemModel {
         &mut self,
         entries: impl IntoIterator<Item = (usize, Option<Arc<ItemMetadata>>)>,
     ) -> ViewChange {
+        // 待ち状態（#2572）は値を書く前に控える。全件が不一致のまま走査が終わると可視集合は
+        // 空のままで行も見出しも動かないが、プレースホルダーは「読み込み中」から「該当なし」へ
+        // 変わるので、その差もレイアウトの変化として返す（PR#2608 レビュー）。
+        let awaited_before = self.filter_awaits_metadata();
         let keys = Arc::make_mut(&mut self.keys);
         let mut wrote = false;
         for (arena_id, value) in entries {
@@ -1370,8 +1374,9 @@ impl FileItemModel {
             self.view != before_view || (self.view.is_none() && self.order != before_order);
         if rows_moved {
             ViewChange::Rows
-        } else if self.groups != before_groups {
+        } else if self.groups != before_groups || awaited_before != self.filter_awaits_metadata() {
             // 並びが同じでも、見出しのラベル・件数・境界が変わればレイアウトの組み直しが要る。
+            // フィルターの待ちが解けた（プレースホルダーの文言が変わる）ときも再描画が要る。
             ViewChange::Layout
         } else {
             ViewChange::Unchanged
@@ -3732,6 +3737,31 @@ mod tests {
         );
         assert_eq!(names(&model), vec!["..", "a.txt"]);
         assert!(!model.filter_awaits_metadata());
+    }
+
+    /// 全件が不一致のまま走査が終わっても、待ちが解けたことを `Layout` で返す（PR#2608 レビュー）。
+    /// 落ちる条件: 可視集合が空のまま変わらないので `Unchanged` を返し、ビューが再描画されず
+    /// 「メタデータを読み込み中…」が残る。
+    #[test]
+    fn metadata_filter_reports_wait_end_when_nothing_matches() {
+        let mut model = FileItemModel::new(vec![
+            item("a.txt", FileType::File, 1, 0),
+            item("b.txt", FileType::File, 1, 0),
+        ]);
+        let (a, b) = (sid(&model, "a.txt"), sid(&model, "b.txt"));
+        model.set_filter(Some("width:>1920"));
+        assert!(model.filter_awaits_metadata());
+        assert_eq!(
+            model.set_item_metadata([(a, meta_width(10)), (b, None)]),
+            ViewChange::Layout
+        );
+        assert!(names(&model).is_empty());
+        assert!(!model.filter_awaits_metadata());
+        // 待ちが解けた後に同じ結果を載せ直しても、何も変わらない。
+        assert_eq!(
+            model.set_item_metadata([(a, meta_width(10))]),
+            ViewChange::Unchanged
+        );
     }
 
     /// 値の有無はフィールド単位: タイトルだけの項目は `width:` に不一致、`title:` に一致（#2572）。
