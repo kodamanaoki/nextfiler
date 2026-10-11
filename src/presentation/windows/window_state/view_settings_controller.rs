@@ -422,7 +422,7 @@ impl ViewSettingsController {
             .get(pane_index)
             .map(|p| p.active_tab_index());
         if let Some(tab_index) = tab_index {
-            super::MetadataSortController::ensure_sort_metadata(state, pane_index, tab_index);
+            super::MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
         }
     }
 
@@ -481,7 +481,8 @@ impl ViewSettingsController {
     /// ビューへ即適用し、同じ値をこのフォルダーの `ViewProperties.group_role`（#478 経路）へ
     /// 保存する。再列挙は不要（グループ化は列挙結果の並べ替えであって、項目集合は変わらない）。
     /// 詳細（List）表示・グリッド表示（#1291）のどちらでも見出しが出る。検索結果（`search://`）は
-    /// `persist_*` が保存しないため一時的な切替に留まる。
+    /// `persist_*` が保存しないため一時的な切替に留まる。メタデータ列での基準（#2570）は未走査の
+    /// ファイルを全件走査して組み直す（`MetadataSortController::ensure_metadata_scan`）。
     pub fn set_group_role(state: &mut WindowState, role: Option<SortRole>) {
         let pane_index = state.ui.pane_manager.active_pane_index();
         {
@@ -497,6 +498,10 @@ impl ViewSettingsController {
         // `entry.items` が変更前の並びのまま残り、可視 index と解決対象がずれる（#880）。
         RolesController::resync_role_items_for_pane(state, pane_index);
         DirectoryListingController::persist_group_role_for_pane(state, pane_index, role);
+        // メタデータでグループ化するなら未走査のファイルを背景で全件読む。メタデータでなくなり、ソートも
+        // メタデータでなければ飛行中の走査を取り消す（#2570）。
+        let tab_index = state.ui.pane_manager.panes[pane_index].active_tab_index();
+        super::MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
     }
 
     /// アクティブペインの「隠しファイル表示」をトグルする（#835）。現在の解決値（フォルダー個別 →

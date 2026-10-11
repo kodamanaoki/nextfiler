@@ -253,7 +253,7 @@ label = "作業"
 | `visible_columns` | `Option<Vec<String>>` | 表示する列（列名の並び。`"name"` / `"size"` / `"type"` / `"modified"` / `"created"` / `"status"` / `"zone"` / `"tags"` / `"date_taken"` / `"dimensions"` / `"title"` / `"artist"` / `"album"` / `"pages"`） |
 | `column_widths` | `Option<BTreeMap<String, i32>>` | 列名 → 幅（96 DPI 論理ピクセル） |
 | `icon_size` | `Option<String>` | グリッドのアイコンサイズ段（`"medium"` / `"large"` / `"extra-large"`） |
-| `group_role` | `Option<String>` | グループ表示の基準（`sort_role` と同じ文字列 / `"none"`）。メタデータの基準は読み込み時に「グループ化なし」として扱う（#1385） |
+| `group_role` | `Option<String>` | グループ表示の基準（`sort_role` と同じ文字列 / `"none"`）。メタデータの基準（`"date_taken"` など）も使える（#2570） |
 
 各フィールドは `Option` で、未指定は上位のフォールバックへ委ねる。解決順は
 **フォルダー個別（`folder_views[canonical_url]`）→ グローバル既定（`view_defaults`）→

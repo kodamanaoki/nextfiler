@@ -956,7 +956,7 @@ selected = { $n ->
         // 省略記号は表記の外側。`...` と `…` の両方がカタログにある。
         assert_eq!(of("ファイルの分割(&S)..."), Some('S'));
         assert_eq!(of("書庫の文字コードを指定(&Z)…"), Some('Z'));
-        // 数字も割り当ててある（`menu-view-group-*` / `menu-s3-connect`）。
+        // 数字も割り当ててある（`menu-s3-connect` ほか）。
         assert_eq!(of("Group by Name(&1)"), Some('1'));
         // インライン形式は「表記が無い」と読む。これが #1666 で画面から消えていた形。
         assert_eq!(of("&Network"), None);

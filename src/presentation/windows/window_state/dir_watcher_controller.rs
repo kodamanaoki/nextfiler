@@ -1174,7 +1174,7 @@ impl DirWatcherController {
             .get(pane_index)
             .map(|p| p.active_tab_index())
         {
-            MetadataSortController::ensure_sort_metadata(state, pane_index, tab_index);
+            MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
         }
 
         if pane_index == state.ui.pane_manager.active_pane_index() {
@@ -1539,7 +1539,7 @@ impl DirWatcherController {
             .get(pane_index)
             .map(|p| p.active_tab_index())
         {
-            MetadataSortController::ensure_sort_metadata(state, pane_index, tab_index);
+            MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
         }
 
         if pane_index == state.ui.pane_manager.active_pane_index() {

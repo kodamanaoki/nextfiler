@@ -260,6 +260,9 @@ impl ListViewOperation for MockListView {
         // 全件走査が起きるかを `current_sort` 越しに見るため）。
         *self.requested_sort.lock().unwrap() = None;
         *self.sort.lock().unwrap() = model.sort_spec();
+        // グループ基準もモデルの指定に従う（実ビューの `group_role()` はモデルを読む。#2570: 保存済みの
+        // メタデータのグループ化で全件走査が起きるかを `group_role` 越しに見るため）。
+        *self.group_role.lock().unwrap() = model.group_role();
         let mut items = self.items.lock().unwrap();
         let mut model_items = self.model_items.lock().unwrap();
         items.clear();
@@ -642,6 +645,11 @@ impl ListViewOperation for MockListView {
             .unwrap()
             .push(format!("set_group_role({:?})", role));
         *self.group_role.lock().unwrap() = role;
+        // 実ビューと同じくモデルへも当てる（`set_sort` と同じ扱い。#2570: 走査完了での組み直しを
+        // 実モデルのグループ境界で見るため）。
+        if let Some(model) = self.real_model.borrow_mut().as_deref_mut() {
+            model.set_group_role(role);
+        }
     }
     fn set_visible_columns(&self, columns: Option<Vec<ColumnId>>) {
         self.calls

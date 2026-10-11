@@ -1138,7 +1138,7 @@ impl DirectoryListingController {
             .get(pane_index)
             .map(|p| p.active_tab_index())
         {
-            MetadataSortController::ensure_sort_metadata(state, pane_index, tab_index);
+            MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
         }
 
         // アイテム状態オーバーレイ（#479）を背景で集め直す。列挙が確定したここで起こすので、
@@ -2164,7 +2164,7 @@ impl DirectoryListingController {
                 cached_size_hits,
             );
             // 隠れたタブでも、保存済みのソート指定がメタデータなら未走査分を読んでおく（#1385）。
-            MetadataSortController::ensure_sort_metadata(state, pane_idx, tab_idx);
+            MetadataSortController::ensure_metadata_scan(state, pane_idx, tab_idx);
             return;
         }
 
@@ -5902,10 +5902,74 @@ mod tests {
         );
     }
 
+    /// 保存済みのグループ基準がメタデータのフォルダーは、ソートが名前でも**列挙完了**で全件走査が出る（#2570）。
+    ///
+    /// 落ちる条件: 列挙完了の経路がグループ基準を見ない（ソートだけで判定すると、保存済みの
+    /// グループ化で開いても全件が「値なし」のまま固まる）。
+    #[test]
+    fn listing_with_saved_metadata_group_submits_scan() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            ScanProbe, attach_scan_probe, wait_until_jobs_idle,
+        };
+
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        let probe = ScanProbe::new(&[], false);
+        attach_scan_probe(&mut state, &probe);
+        let config = crate::domain::config::AppConfig {
+            view_defaults: Some(crate::domain::config::ViewProperties {
+                group_role: Some("artist".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
+        let fs = state.services.file_system.clone();
+        let window = HWND(std::ptr::null_mut());
+        let job = JobId::from_raw(22);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: VirtualPath::from_physical(PathBuf::from("C:\\")),
+                result: Ok(PreparedListing {
+                    path: VirtualPath::from_physical(PathBuf::from("C:\\")),
+                    fs,
+                    items: vec![parent_dir_item(), mk_item("b.txt"), mk_item("c.txt")],
+                    kind: NavKind::Replace,
+                    target_name: None,
+                    sorted_natural: Some(true),
+                }),
+            },
+        );
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        assert!(
+            tab.list_view
+                .as_ref()
+                .is_some_and(|lv| !lv.current_sort().has_metadata_role()),
+            "前提: ソートはメタデータではない"
+        );
+        assert!(
+            tab.metadata_scan.is_some(),
+            "列挙完了でグループ化用の走査が出る"
+        );
+        wait_until_jobs_idle(&state);
+        let mut asked = probe.asked();
+        asked.sort();
+        assert_eq!(asked, vec!["b.txt", "c.txt"], "`..` は読まない");
+    }
+
     /// 保存済みのソート指定がメタデータのフォルダーは、**列挙完了**で未走査分の全件走査が投入される。
     /// ストリーミングの途中バッチ（到着順の部分列挙）では投入しない（#1385 / #533）。
     ///
-    /// 落ちる条件: 列挙完了の経路が `ensure_sort_metadata` を呼ばない（保存済みソートで開いても
+    /// 落ちる条件: 列挙完了の経路が `ensure_metadata_scan` を呼ばない（保存済みソートで開いても
     /// 値が揃わず並ばない）／途中バッチでも呼ぶ（列挙の途中のモデルへ走査し、次のバッチで捨てる）。
     #[test]
     fn saved_metadata_sort_scans_on_listing_completion() {
