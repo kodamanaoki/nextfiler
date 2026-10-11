@@ -133,6 +133,12 @@ impl TagState {
         self.store.is_some() && self.palette.read().map(|g| g.enabled).unwrap_or(false)
     }
 
+    /// タグ色の実効描画色（バッジと同じ表）。色を出さないとき（ハイコントラスト・設定で無効）は
+    /// `None`。詳細タブのチップの丸が引く（#1507）。
+    pub fn color_for(&self, color: TagColor) -> Option<COLORREF> {
+        self.palette.read().ok()?.colors.get(&color).copied()
+    }
+
     /// 付与を読み書きするストア。タグ機能が配線されていなければ `None`。
     pub fn store(&self) -> Option<&Arc<TagManager>> {
         self.store.as_ref()

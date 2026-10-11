@@ -1037,7 +1037,12 @@ pub unsafe fn handle(
                 }
             }
             AppMessage::InfoPaneAction(action) => {
-                if !state_ptr.is_null() {
+                use crate::presentation::windows::window_state::TagController;
+                if let InfoPaneAction::AddTag { screen_x, screen_y } = action {
+                    // ポップアップはモーダルループを回す。**`&mut WindowState` を作る前に**開く
+                    // （借用は `with_state` が区間ごとに取り直す, #1725）。
+                    unsafe { TagController::open_quick_popup_at(hwnd, Some((screen_x, screen_y))) };
+                } else if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };
                     match action {
                         InfoPaneAction::SelectTab(tab) => {
@@ -1045,6 +1050,11 @@ pub unsafe fn handle(
                                 state, hwnd, tab,
                             );
                         }
+                        InfoPaneAction::OpenTag(id) => TagController::open_tag(state, hwnd, &id),
+                        InfoPaneAction::RemoveTag(id) => {
+                            TagController::handle_unassign_tag(state, &id);
+                        }
+                        InfoPaneAction::AddTag { .. } => {}
                     }
                 }
             }

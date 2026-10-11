@@ -44,7 +44,7 @@ pub mod text_body;
 
 use find_bar::{FindBar, FindStatus};
 use image_view::ImageView;
-pub use info_view::InfoView;
+pub use info_view::{InfoTag, InfoTagSection, InfoView};
 use orientation::Orientation;
 use text_body::TextBody;
 
@@ -1310,6 +1310,11 @@ unsafe extern "system" fn preview_wnd_proc(
                         }
                         return LRESULT(0);
                     }
+                    // 詳細タブのタグのチップ（#1507）。描画と同じ配置から当たりを引く。
+                    if let Some(chip) = info_view::chip_hit(hwnd, &rc, state, x, y) {
+                        post_info_pane_chip(hwnd, state, chip);
+                        return LRESULT(0);
+                    }
                 }
                 if let Some(state) = state_of(hwnd)
                     && let Some(geo) = image_geometry(hwnd, state)
@@ -1821,6 +1826,21 @@ unsafe fn draw_centered(hdc: HDC, area: &RECT, text: &str, color: COLORREF, font
 }
 
 /// 詳細情報（見出し＋ラベル/値の二列）を左上から描く（#796）。呼び出し側で UI フォントを選択済み。
+/// [`draw_details`] が最後の行を描き終えた下端の y（行が領域に収まらず打ち切られたときはその手前）。
+/// 詳細タブがタグのセクションを置く位置の源で、**`draw_details` の行の送りと同じ算術**でなければ
+/// ならない（ずれるとタグが行に重なる）。
+fn details_end_y(area: &RECT, dpi: u32, rows: usize) -> i32 {
+    let lh = line_height(dpi);
+    let mut y = area.top + lh + lh / 3;
+    for _ in 0..rows {
+        if y + lh > area.bottom {
+            break;
+        }
+        y += lh;
+    }
+    y
+}
+
 unsafe fn draw_details(
     hdc: HDC,
     area: &RECT,
@@ -2877,16 +2897,55 @@ fn stop_watch_if_idle(host: HWND, state: &mut HostState) {
 /// `WM_COMMAND` は使わない（コマンド id を起こすとコマンドパレットにも並ぶ）。切り替えの実処理
 /// （ジョブの取り消し・内容の手放し・永続化する状態の更新）は `WindowState` を持つ側が行う。
 fn post_info_pane_select(host: HWND, tab: SidePaneTab) {
-    use crate::presentation::windows::main_window::app_message::{
-        AppMessage, InfoPaneAction, post_app_message,
+    use crate::presentation::windows::main_window::app_message::InfoPaneAction;
+    post_info_pane_action(host, InfoPaneAction::SelectTab(tab));
+}
+
+/// 詳細タブのタグのチップのクリックを、メイン窓へ知らせる（#1507）。
+///
+/// 「＋」はポップアップを開く操作だが、**ここでは開かず投函だけ**する（`&mut WindowState` を握る
+/// 経路でモーダルループへ入らない, #1725）。アンカーは「＋」の左下をスクリーン座標へ直したもの。
+fn post_info_pane_chip(host: HWND, state: &HostState, chip: info_view::ChipRect) {
+    use crate::presentation::windows::main_window::app_message::InfoPaneAction;
+    use info_view::ChipKind;
+    let tag_id = |index: usize| {
+        state
+            .info
+            .as_ref()
+            .and_then(|info| info.tags.as_ref())
+            .and_then(|section| section.tags.get(index))
+            .map(|tag| crate::domain::tag::TagId::new(tag.id.clone()))
     };
+    let action = match chip.kind {
+        ChipKind::Open(i) => tag_id(i).map(InfoPaneAction::OpenTag),
+        ChipKind::Remove(i) => tag_id(i).map(InfoPaneAction::RemoveTag),
+        ChipKind::Add => {
+            let mut anchor = POINT {
+                x: chip.rect.left,
+                y: chip.rect.bottom,
+            };
+            // SAFETY: 有効なウィンドウハンドルと書き込み先の POINT。
+            let _ = unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(host, &mut anchor) };
+            Some(InfoPaneAction::AddTag {
+                screen_x: anchor.x,
+                screen_y: anchor.y,
+            })
+        }
+    };
+    if let Some(action) = action {
+        post_info_pane_action(host, action);
+    }
+}
+
+fn post_info_pane_action(
+    host: HWND,
+    action: crate::presentation::windows::main_window::app_message::InfoPaneAction,
+) {
+    use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
     // SAFETY: 祖先を引くだけ。
     let top = unsafe { GetAncestor(host, GA_ROOT) };
     if !top.0.is_null() && top != host {
-        post_app_message(
-            top,
-            AppMessage::InfoPaneAction(InfoPaneAction::SelectTab(tab)),
-        );
+        post_app_message(top, AppMessage::InfoPaneAction(action));
     }
 }
 

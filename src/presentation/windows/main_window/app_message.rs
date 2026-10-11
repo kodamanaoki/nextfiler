@@ -645,10 +645,16 @@ pub struct UserNotification {
 }
 
 /// [`AppMessage::InfoPaneAction`] が運ぶ操作（#1507）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InfoPaneAction {
     /// タブ帯のタブがクリックされた。
     SelectTab(crate::domain::config::SidePaneTab),
+    /// 詳細タブのタグのチップ本体がクリックされた（そのタグの集約 `tag://{id}` へ移動）。
+    OpenTag(crate::domain::tag::TagId),
+    /// チップの「×」がクリックされた（詳細タブの対象から手動付与を外す）。
+    RemoveTag(crate::domain::tag::TagId),
+    /// 「＋」がクリックされた。ポップアップの左上に使うスクリーン座標（「＋」の左下）。
+    AddTag { screen_x: i32, screen_y: i32 },
 }
 
 /// [`AppMessage::TabMenuCommand`] が運ぶ操作（#1734）。基準タブは同メッセージが別に運ぶ。

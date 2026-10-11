@@ -67,6 +67,10 @@ pub struct LayoutState {
     /// 読み取り済みのメタデータ。`ItemMetadata` が空でも「読み終えた」を表す（空を持たないと
     /// 値の無い項目は描き直しのたびに再投入される）。
     pub info_metadata: Option<(InfoKey, crate::domain::item_metadata::ItemMetadata)>,
+    /// 詳細タブとして直近にホストへ渡した内容（#1507）。ホストの窓は描画の外から読めないので、
+    /// 「何を渡したか」の観測点を兼ねる（タグの付け外しが詳細へ届いたかをテストで読む）。
+    /// 詳細タブを離れたら `None`。
+    pub info_view: Option<crate::presentation::components::preview_host::InfoView>,
     /// プレビュー送り（#1408）・スライドショー（#2015）が着地した行の実体パス（#2430）。
     ///
     /// 2 件以上マークしているとプレビューはダイジェストを出すが、送りはマークを残したまま
@@ -260,6 +264,7 @@ impl Default for LayoutState {
             info_in_flight: None,
             info_pending: None,
             info_metadata: None,
+            info_view: None,
             preview_advanced_to: None,
             preview_request: None,
             preview_deferred: None,

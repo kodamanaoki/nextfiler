@@ -28,7 +28,8 @@ use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::components::preview_host::{
-    ImageOp, InfoView, PreviewColors, PreviewContent, PreviewDetails, PreviewHost,
+    ImageOp, InfoTag, InfoTagSection, InfoView, PreviewColors, PreviewContent, PreviewDetails,
+    PreviewHost,
 };
 use crate::presentation::utils::{SelectionSummary, format_size};
 use crate::presentation::windows::window_state::WindowState;
@@ -216,6 +217,7 @@ impl PreviewController {
                     host.set_info(None);
                     host.set_tab(SidePaneTab::Preview);
                 }
+                state.ui.layout_state.info_view = None;
             }
         }
     }
@@ -759,7 +761,7 @@ impl PreviewController {
 
     /// 詳細タブ（#1507）の内容を組んでホストへ渡す。一覧が持つ値だけを使い、I/O はしない
     /// （`Path::exists()` 等は NAS で数十秒止まる）。
-    fn show_info(state: &mut WindowState, pane_index: usize) {
+    pub(super) fn show_info(state: &mut WindowState, pane_index: usize) {
         let pane = &state.ui.pane_manager.panes[pane_index];
         let mut summary = SelectionSummary::default();
         let mut focused: Option<FileItem> = None;
@@ -784,7 +786,7 @@ impl PreviewController {
         let pane = &state.ui.pane_manager.panes[pane_index];
         let metadata = state.ui.layout_state.info_metadata.as_ref().map(|(_, m)| m);
         let current_location = || Self::current_location_text(pane.get_current_path());
-        let view = if summary.count >= 2 {
+        let mut view = if summary.count >= 2 {
             Self::build_info(InfoTarget::Multi(summary), None)
         } else if let Some(item) = focused.as_ref() {
             // 所在は列挙側が決めた表示（検索結果・再帰列挙）を優先する。無ければ現在のフォルダー。
@@ -808,9 +810,36 @@ impl PreviewController {
                 None,
             )
         };
+        view.tags = Self::build_info_tags(state, pane_index);
+        state.ui.layout_state.info_view = Some(view.clone());
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_info(Some(view));
         }
+    }
+
+    /// 詳細タブのタグのセクション（#1507）。対象は [`TagController::details_targets`]（詳細が出している
+    /// 対象と同じ）で、空（タグ機能が使えない・フォルダー表示）ならセクションごと出さない。
+    fn build_info_tags(state: &WindowState, pane_index: usize) -> Option<InfoTagSection> {
+        use super::TagController;
+        let targets = TagController::details_targets(state, pane_index);
+        if targets.is_empty() {
+            return None;
+        }
+        let tags = TagController::details_tags(state, &targets)
+            .into_iter()
+            .map(|(tag, removable)| InfoTag {
+                id: tag.id.as_str().to_string(),
+                name: crate::domain::suspicious_name::display_safe(&tag.name).into_owned(),
+                color: state.ui.tags.color_for(tag.color),
+                removable,
+            })
+            .collect();
+        Some(InfoTagSection {
+            heading: crate::fl!("info-row-tags"),
+            none_label: crate::fl!("info-tags-none"),
+            add_label: crate::fl!("info-tag-add"),
+            tags,
+        })
     }
 
     /// 詳細タブがメタデータを読む対象か。実ファイルだけで、ディレクトリ・仮想パス（クラウド・
@@ -968,6 +997,7 @@ impl PreviewController {
                 InfoView {
                     title: safe_title(item.name.clone()),
                     rows,
+                    tags: None,
                 }
             }
             InfoTarget::Multi(summary) => InfoView {
@@ -976,6 +1006,7 @@ impl PreviewController {
                     (crate::fl!("info-row-count"), summary.count.to_string()),
                     (crate::fl!("info-row-total-size"), format_size(summary.size)),
                 ],
+                tags: None,
             },
             InfoTarget::Folder { name, location } => InfoView {
                 title: safe_title(name),
@@ -983,6 +1014,7 @@ impl PreviewController {
                     crate::fl!("info-row-location"),
                     crate::domain::suspicious_name::display_safe(&location).into_owned(),
                 )],
+                tags: None,
             },
         }
     }
@@ -3621,5 +3653,189 @@ mod tests {
             vec![tr("label-col-date-taken"), tr("label-col-dimensions")]
         );
         assert!(labels(&ItemMetadata::default()).is_empty());
+    }
+
+    // ─── 詳細タブのタグ（#1507 M3）───────────────────────────────────────
+
+    use crate::application::tag_manager::TagManager;
+    use crate::domain::tag::{TagColor, TagId, TagStore};
+    use crate::presentation::itemviews::tag_badges::TagState;
+    use crate::presentation::windows::window_state::TagController;
+
+    /// 詳細タブを開き、タグ機能を配線した状態。`items` の先頭がカーソル行。
+    fn state_with_tags(items: Vec<FileItem>) -> (WindowState, MarkObserver, Arc<TagManager>) {
+        use crate::domain::config::AppConfig;
+        use crate::presentation::theme::color_tokens::{AccentColors, ColorTokens};
+        let (mut state, observer) = state_with_marks(items);
+        let store = Arc::new(TagManager::new());
+        state.ui.tags = TagState::new(store.clone());
+        state.ui.tags.refresh_colors(
+            &ColorTokens::new(false, AccentColors::DEFAULT),
+            &AppConfig::default(),
+        );
+        PreviewController::apply_tab(&mut state, SidePaneTab::Details);
+        PreviewController::show_info(&mut state, 0);
+        (state, observer, store)
+    }
+
+    use std::sync::Arc;
+
+    fn key_of(state: &WindowState, name: &str) -> String {
+        let current = state.ui.pane_manager.panes[0].get_current_path();
+        crate::application::navigator::item_identity_key(current, &sized(name, 0))
+            .expect("導出できる")
+    }
+
+    /// ホストへ渡した詳細のタグ（名前, 「×」を出すか）。セクションが無ければ失敗。
+    fn shown_tags(state: &WindowState) -> Vec<(String, bool)> {
+        state
+            .ui
+            .layout_state
+            .info_view
+            .as_ref()
+            .and_then(|view| view.tags.as_ref())
+            .expect("タグのセクションが出ているはず")
+            .tags
+            .iter()
+            .map(|t| (t.name.clone(), t.removable))
+            .collect()
+    }
+
+    /// 2 件マークして片方にしか無いタグがチップに出たら落ちる（共通タグだけを出す）。
+    #[test]
+    fn multi_selection_shows_common_tags_only() {
+        let (mut state, observer, store) = state_with_tags(vec![
+            sized("a.txt", 1),
+            sized("b.txt", 1),
+            sized("c.txt", 1),
+        ]);
+        let red = store.create("red", TagColor::Red).id;
+        let blue = store.create("blue", TagColor::Blue).id;
+        store.assign(&key_of(&state, "a.txt"), &red);
+        store.assign(&key_of(&state, "a.txt"), &blue);
+        store.assign(&key_of(&state, "b.txt"), &red);
+
+        mark(&observer, &[0, 1], 0);
+        PreviewController::show_info(&mut state, 0);
+
+        assert_eq!(
+            shown_tags(&state),
+            vec![("red".to_string(), true)],
+            "全対象に付いている red だけ。a にしか無い blue は出さない"
+        );
+    }
+
+    /// ルールだけが配るタグの「×」は出さない（押しても見た目が変わらず手動付与だけが消える,
+    /// #1455）。手動付与のタグには出す。
+    #[test]
+    fn rule_only_tag_has_no_remove_button() {
+        use crate::application::tag_rule::TagRule;
+        let (mut state, _observer, store) = state_with_tags(vec![sized("a.txt", 1)]);
+        let manual = store.create("manual", TagColor::Red).id;
+        let by_rule = store.create("by-rule", TagColor::Blue).id;
+        store.assign(&key_of(&state, "a.txt"), &manual);
+        store.set_rules(vec![TagRule::new(by_rule, "*.txt", "", true)]);
+
+        PreviewController::show_info(&mut state, 0);
+
+        let tags = shown_tags(&state);
+        assert!(
+            tags.contains(&("manual".to_string(), true)),
+            "手動付与には × を出す: {tags:?}"
+        );
+        assert!(
+            tags.contains(&("by-rule".to_string(), false)),
+            "ルール由来のみのタグに × を出してはいけない: {tags:?}"
+        );
+    }
+
+    /// 詳細タブを映している間に付け外しすると、ホストへ渡した内容のタグが更新される
+    /// （`persist_and_refresh` の出口で詳細を描き直す）。
+    #[test]
+    fn tag_change_refreshes_info_pane() {
+        let (mut state, _observer, store) = state_with_tags(vec![sized("a.txt", 1)]);
+        store.create("red", TagColor::Red);
+        assert!(shown_tags(&state).is_empty(), "最初は付いていない");
+
+        TagController::handle_toggle_tag(&mut state, 0);
+        assert_eq!(
+            shown_tags(&state),
+            vec![("red".to_string(), true)],
+            "付与が詳細へ届く"
+        );
+
+        let red = TagController::tags(&state).remove(0).id;
+        TagController::handle_unassign_tag(&mut state, &red);
+        assert!(shown_tags(&state).is_empty(), "解除も詳細へ届く");
+    }
+
+    /// 複数対象で「×」を押すと、全対象から手動付与が外れる。
+    #[test]
+    fn remove_tag_unassigns_from_all_targets() {
+        let (mut state, observer, store) = state_with_tags(vec![
+            sized("a.txt", 1),
+            sized("b.txt", 1),
+            sized("c.txt", 1),
+        ]);
+        let red = store.create("red", TagColor::Red).id;
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            store.assign(&key_of(&state, name), &red);
+        }
+        mark(&observer, &[0, 1], 0);
+        PreviewController::show_info(&mut state, 0);
+
+        TagController::handle_unassign_tag(&mut state, &red);
+
+        for name in ["a.txt", "b.txt"] {
+            assert!(
+                store.assigned_ids(&key_of(&state, name)).is_empty(),
+                "{name} から外れていない"
+            );
+        }
+        assert_eq!(
+            store.assigned_ids(&key_of(&state, "c.txt")),
+            vec![red],
+            "マークしていない行には触れない"
+        );
+    }
+
+    /// マーク 1 件＋カーソルが別の行のときは、詳細が出す行と「＋」の対象（マークの行）が食い違うので
+    /// タグのセクションごと出さない。
+    #[test]
+    fn single_mark_away_from_the_cursor_hides_the_tag_section() {
+        let (mut state, observer, _store) =
+            state_with_tags(vec![sized("a.txt", 1), sized("b.txt", 1)]);
+        mark(&observer, &[1], 0);
+        PreviewController::show_info(&mut state, 0);
+        assert!(
+            state
+                .ui
+                .layout_state
+                .info_view
+                .as_ref()
+                .is_some_and(|v| v.tags.is_none())
+        );
+    }
+
+    /// `OpenTag` 相当（`TagController::open_tag`）で `tag://{id}` へ移動する。ロック中のタブは
+    /// 新規タブへ迂回するので、そのタブの現在地で観測する。
+    #[test]
+    fn open_tag_navigates_to_tag_query() {
+        let (mut state, _observer, store) = state_with_tags(vec![sized("a.txt", 1)]);
+        let red = store.create("red", TagColor::Red).id;
+        // `tag://` を解決する提供元は、起動時に配線される付与表を要る。
+        state.services.cloud_fs.set_tag_manager(store.clone());
+        state.ui.pane_manager.panes[0].active_tab_mut().attrs.locked = true;
+
+        TagController::open_tag(&mut state, HWND(std::ptr::null_mut()), &red);
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].get_current_path(),
+            &VirtualPath::TagQuery {
+                id: red.as_str().to_string()
+            },
+            "アクティブペインの現在地が tag://{{id}} になる"
+        );
+        let _: TagId = red;
     }
 }
