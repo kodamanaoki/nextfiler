@@ -1,6 +1,8 @@
 use crate::presentation::dialogs::duplicate_dialog::DeleteTarget;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MESSAGEBOX_STYLE, MessageBoxW,
+};
 use windows::core::PCWSTR;
 
 /// 進捗ダイアログ。**UI スレッド専用で、`Send` / `Sync` を要求しない**（#2036）。
@@ -39,6 +41,25 @@ pub trait DialogService: Send + Sync {
 
     /// 確認ダイアログ (Yes/No) を表示し、Yesなら true を返す
     fn show_confirm_dialog(&self, parent: Option<HWND>, title: &str, message: &str) -> bool;
+
+    /// **他のアプリが前面にいる最中に**出す確認ダイアログ (Yes/No)。Yes なら true（#1458）。
+    ///
+    /// 外部エディターで保存した直後に出すリモート編集の書き戻しの確認がこれに当たる。利用者が
+    /// 触っているのはエディターで、NextFiler は背面にいる——普通に出すと Windows の前面化の
+    /// 制限で前に出られず、**エディターの後ろに隠れて「何も出ない」に見える**（実機で確認:
+    /// メモ帳で保存しても確認がメモ帳の下に開いていた）。最前面（`MB_TOPMOST`）で出して
+    /// 他のアプリの上に見えるようにし、前面化も求める（`MB_SETFOREGROUND`。許されなければ
+    /// タスクバーの点滅になる）。
+    ///
+    /// 既定は [`show_confirm_dialog`](Self::show_confirm_dialog) と同じ（モックが答えを返す）。
+    fn show_confirm_dialog_over_other_apps(
+        &self,
+        parent: Option<HWND>,
+        title: &str,
+        message: &str,
+    ) -> bool {
+        self.show_confirm_dialog(parent, title, message)
+    }
 
     /// 入力ダイアログを表示する
     #[allow(clippy::too_many_arguments)]
@@ -430,6 +451,29 @@ pub trait DialogService: Send + Sync {
 
 pub struct WindowsDialogService;
 
+/// `MessageBoxW` の Yes/No を出し、Yes なら true。
+fn confirm_yes_no(
+    parent: Option<HWND>,
+    title: &str,
+    message: &str,
+    style: MESSAGEBOX_STYLE,
+) -> bool {
+    use crate::utils::windows::to_pcwstr;
+
+    let title_w = to_pcwstr(title);
+    let message_w = to_pcwstr(message);
+
+    // SAFETY: 2 つのワイド文字列は NUL 終端で、呼び出しの間は生存している。
+    unsafe {
+        MessageBoxW(
+            parent,
+            PCWSTR(message_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            style,
+        ) == IDYES
+    }
+}
+
 impl DialogService for WindowsDialogService {
     fn show_error_message(&self, parent: Option<HWND>, title: &str, message: &str) {
         crate::presentation::dialogs::dialog_helper::DialogHelper::show_error_message(
@@ -440,20 +484,21 @@ impl DialogService for WindowsDialogService {
     }
 
     fn show_confirm_dialog(&self, parent: Option<HWND>, title: &str, message: &str) -> bool {
-        use crate::utils::windows::to_pcwstr;
+        confirm_yes_no(parent, title, message, MB_YESNO | MB_ICONQUESTION)
+    }
 
-        let title_w = to_pcwstr(title);
-        let message_w = to_pcwstr(message);
-
-        unsafe {
-            let result = MessageBoxW(
-                parent,
-                PCWSTR(message_w.as_ptr()),
-                PCWSTR(title_w.as_ptr()),
-                MB_YESNO | MB_ICONQUESTION,
-            );
-            result == IDYES
-        }
+    fn show_confirm_dialog_over_other_apps(
+        &self,
+        parent: Option<HWND>,
+        title: &str,
+        message: &str,
+    ) -> bool {
+        confirm_yes_no(
+            parent,
+            title,
+            message,
+            MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
+        )
     }
 
     fn show_input_dialog(

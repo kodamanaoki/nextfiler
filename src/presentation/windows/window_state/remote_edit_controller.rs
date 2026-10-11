@@ -416,7 +416,10 @@ impl RemoteEditController {
             name = name.as_str(),
             location = location.as_str()
         );
-        let upload = dialog_service.show_confirm_dialog(Some(window), &title, &message);
+        // 利用者はエディターの前にいるので、他のアプリの上に見える形で出す（後ろに隠れると
+        // 「保存しても何も出ない」に見える）。
+        let upload =
+            dialog_service.show_confirm_dialog_over_other_apps(Some(window), &title, &message);
         // --- 3. 閉じた後 ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
