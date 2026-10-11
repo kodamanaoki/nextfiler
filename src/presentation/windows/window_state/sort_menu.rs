@@ -413,7 +413,7 @@ mod tests {
             ]
         );
         assert!(
-            matches!(rows[5], Entry::Submenu { .. }),
+            matches!(rows.get(5), Some(Entry::Submenu { .. })),
             "5 基準の次がメタデータのサブメニュー"
         );
         assert_eq!(
