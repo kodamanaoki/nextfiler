@@ -2199,6 +2199,16 @@ duplicate-selection = {$count} selected ({$size})
 duplicate-select-extras = Select All But &First in Each Set
 duplicate-clear-selection = Clear Selectio&n
 duplicate-delete = &Delete
+# Options dialog shown before the search starts (#1466).
+duplicate-options-title = Find Duplicate Files
+duplicate-options-roots = Search in: {$places}
+duplicate-options-reference = Reference: {$names} ({$count})
+duplicate-options-search-in = Search in: {$path}
+duplicate-options-mode-all = Find &all duplicates
+duplicate-options-mode-reference = Find copies of the &selected files
+duplicate-options-filter-label = &Filter:
+duplicate-options-filter-hint = e.g. *.jpg;*.png size:>1MB after:2024-01-01 - leave empty to include every file
+duplicate-options-error-dropped-tokens = These conditions cannot be used to narrow a duplicate search: {$tokens}. (Conditions that need to read file contents or walk subfolders, conditions that refer to tags, and conditions that set the search scope (in: / exclude:) are not available.)
 
 # Update check (#803)
 toast-update-available = Update available: {$version} (click to open)

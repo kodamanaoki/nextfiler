@@ -270,6 +270,19 @@ pub struct MockDialogService {
     /// モーダル中に非同期のペイン遷移が完了する状況を再現する。`with_modal_pump` が載せた
     /// `WindowState` を受け取る（製品側はモーダル中に `WindowState` を借りていない, #1942）。
     pub compare_during_modal: CompareDuringModal,
+    /// 重複検索オプションダイアログ（#1466）の戻り値。`None` を積むとキャンセル相当。
+    /// 積まれていなければキャンセル（他ダイアログの既定と同じ）。
+    pub duplicate_options_results: Arc<
+        Mutex<
+            VecDeque<
+                Option<crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptions>,
+            >,
+        >,
+    >,
+    /// 重複検索オプションダイアログへ渡された要求（呼び出しごとに 1 要素）。
+    pub duplicate_options_requests: Arc<
+        Mutex<Vec<crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptionsRequest>>,
+    >,
     /// 同期プレビュー（#940）の戻り値。`None` を積むとキャンセル相当。
     pub sync_preview_results:
         Arc<Mutex<VecDeque<Option<crate::application::folder_sync::SyncPlan>>>>,
@@ -391,6 +404,8 @@ impl MockDialogService {
             compare_results: Arc::new(Mutex::new(VecDeque::new())),
             compare_other_path: Arc::new(Mutex::new(None)),
             compare_during_modal: Arc::new(Mutex::new(None)),
+            duplicate_options_results: Arc::new(Mutex::new(VecDeque::new())),
+            duplicate_options_requests: Arc::new(Mutex::new(Vec::new())),
             sync_preview_results: Arc::new(Mutex::new(VecDeque::new())),
             sync_preview_scan: Arc::new(Mutex::new(None)),
             sync_preview_paths: Arc::new(Mutex::new(None)),
@@ -557,6 +572,16 @@ impl MockDialogService {
         result: Option<crate::application::folder_sync::SyncPlan>,
     ) {
         self.sync_preview_results.lock().unwrap().push_back(result);
+    }
+
+    pub fn push_duplicate_options_result(
+        &self,
+        result: Option<crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptions>,
+    ) {
+        self.duplicate_options_results
+            .lock()
+            .unwrap()
+            .push_back(result);
     }
 
     pub fn push_duplicate_result(&self, result: Option<Vec<DeleteTarget>>) {
@@ -990,6 +1015,23 @@ impl DialogService for MockDialogService {
             during(unsafe { &mut *ptr });
         }
         self.compare_results.lock().unwrap().pop_front().flatten()
+    }
+
+    fn show_duplicate_options_dialog(
+        &self,
+        _parent: HWND,
+        request: crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptionsRequest,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptions> {
+        self.duplicate_options_requests
+            .lock()
+            .unwrap()
+            .push(request);
+        self.duplicate_options_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten()
     }
 
     fn show_sync_preview_dialog(

@@ -2188,6 +2188,16 @@ duplicate-selection = {$count} 個を選択中（{$size}）
 duplicate-select-extras = 各組の 1 個目以外を選択(&K)
 duplicate-clear-selection = 選択を解除(&N)
 duplicate-delete = 削除(&D)
+# 走査前のオプションダイアログ（#1466）。
+duplicate-options-title = 重複ファイルを検索
+duplicate-options-roots = 検索する場所: {$places}
+duplicate-options-reference = 基準: {$names}（{$count} 個）
+duplicate-options-search-in = 探す場所: {$path}
+duplicate-options-mode-all = すべての重複を探す(&A)
+duplicate-options-mode-reference = 選んだファイルの複製を探す(&S)
+duplicate-options-filter-label = 絞り込み(&F):
+duplicate-options-filter-hint = 例: *.jpg;*.png size:>1MB after:2024-01-01 — 空欄ならすべてのファイル
+duplicate-options-error-dropped-tokens = 重複検索の絞り込みには使えない条件があります: {$tokens}。（ファイルの中身を読む条件・サブフォルダーを辿る条件、タグを参照する条件、検索範囲を指定する条件（in: / exclude:）は使えません。）
 
 # 更新チェック（#803）
 toast-update-available = 新しいバージョン {$version} があります（クリックで開く）

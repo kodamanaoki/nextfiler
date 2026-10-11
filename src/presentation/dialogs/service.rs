@@ -332,6 +332,17 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::application::folder_compare::CompareCriteria>;
 
+    /// 重複ファイル検索の走査前オプション（探し方と絞り込み）を尋ねる（#1466）。
+    ///
+    /// OK なら選ばれた [`DuplicateOptions`](crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptions)、
+    /// キャンセルなら `None`。
+    fn show_duplicate_options_dialog(
+        &self,
+        parent: HWND,
+        request: crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptionsRequest,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptions>;
+
     /// フォルダー同期の実行前プレビューを表示する（#940）。
     ///
     /// `scan` は走査済みの差分（モード非依存）。`initial` は最初に選ばれるモード。実行が
@@ -763,6 +774,19 @@ impl DialogService for WindowsDialogService {
         dialog
             .show(other_path, initial, h_font)
             .inspect_err(|e| log::error!("フォルダー比較ダイアログの表示に失敗: {e}"))
+            .ok()
+            .flatten()
+    }
+
+    fn show_duplicate_options_dialog(
+        &self,
+        parent: HWND,
+        request: crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptionsRequest,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptions> {
+        crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptionsDialog::new(parent)
+            .show(request, h_font)
+            .inspect_err(|e| log::error!("重複検索オプションダイアログの表示に失敗: {e}"))
             .ok()
             .flatten()
     }

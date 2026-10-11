@@ -31,6 +31,16 @@ use crate::application::file_hash::HashAlgorithm;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// 重複検索の探し方（#1466）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DuplicateMode {
+    /// 起点の配下にあるすべての重複を探す。
+    #[default]
+    All,
+    /// 選んだ基準ファイルと内容が同じファイルだけを探す。
+    Reference,
+}
+
 /// 段階比較に使うアルゴリズム。
 ///
 /// SHA-256 単独で、ユーザーには選ばせない（#643 の照合と同じ判断——選ばせても答えは変わらず、
