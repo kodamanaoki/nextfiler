@@ -655,6 +655,10 @@ pub struct MetadataScanResult {
     /// 走査を投入した時点の更新日時。適用時にモデル上の値と比べ、走査中に更新された項目へ
     /// 古い値を載せないために使う。
     pub modified: Option<std::time::SystemTime>,
+    /// 走査を投入した時点の項目のパス。適用時にモデル上のパスと比べ、走査中にリネームされた
+    /// 項目へ旧パスの結果を載せないために使う（リネームは安定 ID も更新日時も保つので、
+    /// 更新日時だけでは見分けられない）。
+    pub source_path: std::path::PathBuf,
     /// 読み取った値。`None` は「メタデータを持たない／読めなかった」（走査済みとして扱う）。
     pub metadata: Option<Arc<crate::domain::item_metadata::ItemMetadata>>,
 }

@@ -53,6 +53,7 @@ impl RoleResolver for ScriptedResolver {
 fn target(stable_id: usize, name: &str) -> MetadataScanTarget {
     MetadataScanTarget {
         stable_id,
+        source_path: PathBuf::from(format!(r"C:\{name}")),
         item: RoleItem {
             index: stable_id,
             path: PathBuf::from(format!(r"C:\{name}")),

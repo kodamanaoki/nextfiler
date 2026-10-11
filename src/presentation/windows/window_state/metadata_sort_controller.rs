@@ -126,6 +126,7 @@ impl MetadataSortController {
                     stable_id,
                     item: role,
                     modified: item.last_modified,
+                    source_path: item.path.clone(),
                 });
             }
         });
@@ -183,14 +184,21 @@ impl MetadataSortController {
             let Some(lv) = tab.list_view.as_ref() else {
                 return;
             };
-            // 今のモデル上の更新日時。走査を投入した時点と違う項目は、走査中に更新されている。
-            let mut now: HashMap<usize, Option<std::time::SystemTime>> = HashMap::new();
+            // 今のモデル上の更新日時とパス。走査を投入した時点と違う項目は、走査中に更新か
+            // リネームされている（リネームは安定 ID も更新日時も保つので、パスでしか分からない。
+            // 旧パスの読み取りは失敗して `None` になり、それを新しい名前の「値なし」として載せると
+            // 比較キーが `Scanned(None)` で固まり、読み直されない）。
+            let mut now: HashMap<usize, (Option<std::time::SystemTime>, std::path::PathBuf)> =
+                HashMap::new();
             lv.for_each_unfiltered_item_with_id(&mut |stable_id, item| {
-                now.insert(stable_id, item.last_modified);
+                now.insert(stable_id, (item.last_modified, item.path.clone()));
             });
             let accepted: Vec<_> = results
                 .into_iter()
-                .filter(|r| now.get(&r.stable_id) == Some(&r.modified))
+                .filter(|r| {
+                    now.get(&r.stable_id)
+                        .is_some_and(|(m, p)| *m == r.modified && *p == r.source_path)
+                })
                 .map(|r| (r.stable_id, r.metadata))
                 .collect();
             if accepted.is_empty() {
@@ -458,6 +466,7 @@ mod tests {
                 results: vec![MetadataScanResult {
                     stable_id: 0,
                     modified: Some(UNIX_EPOCH + Duration::from_secs(10)),
+                    source_path: std::path::PathBuf::from(r"C:\late.txt"),
                     metadata: Some(Arc::new(ItemMetadata {
                         title: Some("late".into()),
                         ..Default::default()
@@ -500,6 +509,52 @@ mod tests {
             "更新された a.txt だけが未走査のまま"
         );
         assert!(f.cell(0, columns::TITLE).is_none(), "古い値を載せない");
+        assert_eq!(f.cell(1, columns::TITLE).as_deref(), Some("A"));
+        let second = f.tab().metadata_scan.expect("読み直しの走査が投入される");
+        assert!(second != first, "新しい走査");
+        wait_until_jobs_idle(&f.state);
+        assert_eq!(
+            f.probe.asked(),
+            vec!["a.txt", "b.txt", "a.txt"],
+            "2 回目は a.txt だけを読む"
+        );
+    }
+
+    /// 走査中にリネームされた項目には、旧パスで読んだ結果を載せない（PR#2569 の P2）。リネームは
+    /// 安定 ID も更新日時も保つので、パスで見分ける。捨てた項目は未走査のまま、新しいパスで読み直す。
+    ///
+    /// 落ちる条件: 照合を更新日時だけで行う——旧パスの結果（読み取り失敗の `None`）が新しい名前の
+    /// 「値なし」として載り、`Scanned(None)` で固まって読み直されない。
+    #[test]
+    fn scan_result_for_item_renamed_during_scan_is_dropped() {
+        let mut f = Fixture::new(
+            vec![file("a.txt", 10), file("b.txt", 20)],
+            &[("a.txt", "Z"), ("b.txt", "A")],
+            false,
+        );
+        f.request(SortSpec::single(TITLE, false));
+        let first = f.tab().metadata_scan.expect("走査が出る");
+        wait_until_jobs_idle(&f.state);
+        let mut completion = f.probe.take_done().pop().expect("完了通知");
+        // a.txt は走査の後でリネームされた、という状況: 結果が持つ投入時のパスが今と違う
+        // （更新日時は同じ）。
+        for r in &mut completion.results {
+            if r.stable_id == 0 {
+                r.source_path = std::path::PathBuf::from(r"C:\old-name.txt");
+            }
+        }
+
+        MetadataSortController::handle_scanned(&mut f.state, completion);
+
+        assert_eq!(
+            f.unscanned(),
+            vec![0],
+            "リネームされた a.txt だけが未走査のまま"
+        );
+        assert!(
+            f.cell(0, columns::TITLE).is_none(),
+            "旧パスの結果を載せない"
+        );
         assert_eq!(f.cell(1, columns::TITLE).as_deref(), Some("A"));
         let second = f.tab().metadata_scan.expect("読み直しの走査が投入される");
         assert!(second != first, "新しい走査");

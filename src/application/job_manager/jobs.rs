@@ -3395,6 +3395,8 @@ pub struct MetadataScanTarget {
     pub item: RoleItem,
     /// 投入時点のモデル上の更新日時。結果に写して返し、適用時の陳腐化判定に使う。
     pub modified: Option<std::time::SystemTime>,
+    /// 投入時点の項目のパス（`FileItem.path`）。結果に写して返し、適用時のリネーム判定に使う。
+    pub source_path: std::path::PathBuf,
 }
 
 /// メタデータ全件走査ジョブ。Concurrent レーンで `thread::spawn` 実行される。
@@ -3436,6 +3438,7 @@ impl FileJob for MetadataScanJob {
             results.push(super::MetadataScanResult {
                 stable_id: target.stable_id,
                 modified: target.modified,
+                source_path: target.source_path.clone(),
                 metadata,
             });
         }
