@@ -2271,6 +2271,7 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::DuplicateResult { pending } => {
                 DuplicateFinderController::open_result(hwnd, *pending)
             }
+            Kind::DuplicateOptions => DuplicateFinderController::open_options(hwnd),
             Kind::ExportList { request } => {
                 crate::presentation::windows::window_state::ListExportController::open(
                     hwnd, *request,

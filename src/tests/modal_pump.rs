@@ -183,6 +183,7 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         | K::DeleteConfirm { .. }
         | K::DuplicateName { .. }
         | K::DuplicateResult { .. }
+        | K::DuplicateOptions
         // オプションダイアログも保存先の選択も `DialogService` 越し（#1366）。
         | K::ExportList { .. }
         | K::TransferDestination { .. }

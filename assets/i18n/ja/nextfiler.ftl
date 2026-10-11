@@ -2173,6 +2173,8 @@ toast-filtered-delete-none = 保存したフィルターに一致するファイ
 }
 duplicate-title = 重複ファイル
 duplicate-root = 対象: {$path}
+duplicate-root-reference = 基準 {$count} 個の複製を探した場所: {$path}
+duplicate-reference-marker = （基準）{" "}
 duplicate-col-group = 組
 duplicate-col-name = 名前
 duplicate-col-location = 場所
@@ -2186,6 +2188,7 @@ duplicate-summary-skipped-links = {" "}（リンク {$count} 件は対象外）
 duplicate-selection-none = 削除するファイルを選んでください
 duplicate-selection = {$count} 個を選択中（{$size}）
 duplicate-select-extras = 各組の 1 個目以外を選択(&K)
+duplicate-select-non-reference = 基準以外を選択(&K)
 duplicate-clear-selection = 選択を解除(&N)
 duplicate-delete = 削除(&D)
 # 走査前のオプションダイアログ（#1466）。

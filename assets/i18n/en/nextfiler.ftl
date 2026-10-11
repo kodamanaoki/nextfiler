@@ -2184,6 +2184,8 @@ toast-filtered-delete-none = No files matched the saved filter{ $skipped ->
 }
 duplicate-title = Duplicate Files
 duplicate-root = Searched: {$path}
+duplicate-root-reference = Copies of {$count} reference file(s) searched in: {$path}
+duplicate-reference-marker = (reference){" "}
 duplicate-col-group = Set
 duplicate-col-name = Name
 duplicate-col-location = Location
@@ -2197,6 +2199,7 @@ duplicate-summary-skipped-links = {" "}({$count} link(s) excluded)
 duplicate-selection-none = Select the files to delete
 duplicate-selection = {$count} selected ({$size})
 duplicate-select-extras = Select All But &First in Each Set
+duplicate-select-non-reference = Select All But &Reference Files
 duplicate-clear-selection = Clear Selectio&n
 duplicate-delete = &Delete
 # Options dialog shown before the search starts (#1466).

@@ -63,6 +63,10 @@ pub struct UIComponents {
     ///
     /// [`CompareCriteria::default`]: crate::application::folder_compare::CompareCriteria::default
     pub compare_criteria: Option<crate::application::folder_compare::CompareCriteria>,
+    /// 直前に重複検索のオプションで確定した探し方と絞り込み文字列（#1466）。次回ダイアログの
+    /// 初期値に使う。`compare_criteria` と同じ扱いで、セッション内のみ・config へは永続化しない。
+    /// `None`（まだ一度も使っていない）なら全重複・絞り込みなしで開く。
+    pub duplicate_options: Option<(crate::application::duplicate_finder::DuplicateMode, String)>,
     /// 直前にプレビューで選んだ同期モード（#940）。次回プレビューを開いたときの初期選択に使う。
     ///
     /// `compare_criteria` と同じ扱いで、フォルダーを移動しても捨てず、config へは永続化しない。

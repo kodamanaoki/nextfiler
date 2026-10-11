@@ -12,12 +12,15 @@
 //! [`on_scan_complete`]: DuplicateFinderController::on_scan_complete
 
 use super::{FileOperationController, OpLabel, WindowState, popup_host};
-use crate::application::duplicate_finder::DuplicateScan;
-use crate::application::job_manager::DuplicateScanRoot;
+use crate::application::duplicate_finder::{DuplicateCandidate, DuplicateMode, DuplicateScan};
+use crate::application::item_condition::ItemCondition;
+use crate::application::job_manager::{DuplicateReference, DuplicateScanRoot};
 use crate::domain::FileSystem;
 use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
+use crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptionsRequest;
+use crate::presentation::utils::is_non_folder_listing;
 use crate::presentation::windows::main_window::app_message::{
     AppMessage, ModalDialogKind, post_app_message,
 };
@@ -27,30 +30,155 @@ use windows::Win32::Foundation::HWND;
 
 /// 走査ジョブの完了で引く情報。
 ///
-/// 起点と FS を抱えるのは、削除を**走査したときの FS**へ出すため。完了時にアクティブペインから
+/// FS を抱えるのは、削除を**走査したときの FS**へ出すため。完了時にアクティブペインから
 /// 引き直すと、走査中にペインが別の場所（別 FS）へ移っていた場合に、そちらへ削除を出してしまう。
 pub struct PendingDuplicateScan {
     pub collected: Arc<Mutex<DuplicateScan>>,
-    /// 走査した起点（ダイアログの見出しに出す）。
-    pub root: VirtualPath,
+    /// 結果ダイアログの見出し（何をどこで探したか）。投入時に組んだ文字列を運ぶ。
+    pub heading: String,
+    /// 削除先の FS ＝探索先（roots）の FS。基準モードでは基準側（自ペイン）ではなく逆ペインの FS。
     pub fs: Arc<dyn FileSystem>,
+}
+
+/// ダイアログを開く前（区間 1）に値で揃えた材料。モーダル中にペインが遷移しても
+/// 再解決しない（走査先は利用者がダイアログで見た場所）。
+struct OptionsContext {
+    /// 全重複モードの起点（自ペインの選択フォルダー。無ければ現在フォルダー）。
+    roots: Vec<VirtualPath>,
+    own_fs: Arc<dyn FileSystem>,
+    /// 基準候補（選択ファイル）。
+    references: Vec<DuplicateCandidate>,
+    /// 基準モードの探す場所（逆ペインの現在フォルダーとその FS）。使えなければ `None`。
+    other: Option<(VirtualPath, Arc<dyn FileSystem>)>,
+    initial: (DuplicateMode, String),
+    font: windows::Win32::Graphics::Gdi::HFONT,
+    dialog_service: Arc<dyn crate::presentation::dialogs::service::DialogService>,
 }
 
 pub struct DuplicateFinderController;
 
 impl DuplicateFinderController {
-    /// `IDM_TOOLS_FIND_DUPLICATES` の本体。起点を決めて走査ジョブを投入する。
-    pub fn start(state: &mut WindowState, pane_index: usize) {
-        let (fs, root) = Self::resolve_root(state, pane_index);
+    /// `IDM_TOOLS_FIND_DUPLICATES` の本体。オプションダイアログを投函するだけ。
+    ///
+    /// ここで開くと `run_modal_loop` の中へ `&mut WindowState` を持ち込むことになる（#1942）。
+    /// 起点も基準も逆ペインも `WindowState` から取り直せるので、材料は載せない。
+    pub fn start(window: HWND) {
+        post_app_message(
+            window,
+            AppMessage::ShowModalDialog(ModalDialogKind::DuplicateOptions),
+        );
+    }
 
+    /// 走査前オプションの本体（[`ModalDialogKind::DuplicateOptions`] の配送先, #1466）。
+    ///
+    /// 借用は 3 区間（`open_result` と同じ形）: 開く前に材料を値で取り、モーダル中は借用ゼロ、
+    /// 閉じた後に取り直してジョブを投入する。
+    ///
+    /// [`ModalDialogKind::DuplicateOptions`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::DuplicateOptions
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn open_options(window: HWND) {
+        // --- 1. 開く前 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let ctx = Self::options_context(state);
+        let request = DuplicateOptionsRequest {
+            root_labels: ctx.roots.iter().map(|r| r.address_bar_path()).collect(),
+            reference_names: ctx.references.iter().map(|c| c.name.clone()).collect(),
+            reference_search_root: ctx.other.as_ref().map(|(p, _)| p.address_bar_path()),
+            initial_mode: ctx.initial.0,
+            initial_filter: ctx.initial.1.clone(),
+        };
+
+        // --- 2. モーダル中: `WindowState` の借用はゼロ ---
+        let options = ctx
+            .dialog_service
+            .show_duplicate_options_dialog(window, request, ctx.font);
+
+        // --- 3. 閉じた後 ---
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let Some(options) = options else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+        state.ui.ui_components.duplicate_options =
+            Some((options.mode, options.filter_text.clone()));
+        // 検証はダイアログが済ませている。
+        let filter = (!options.filter_text.trim().is_empty())
+            .then(|| ItemCondition::parse(&options.filter_text).condition);
+
+        match options.mode {
+            DuplicateMode::All => {
+                let heading = crate::fl!(
+                    "duplicate-root",
+                    path = ctx
+                        .roots
+                        .iter()
+                        .map(|r| r.address_bar_path())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                );
+                let roots = ctx
+                    .roots
+                    .iter()
+                    .map(|r| Self::scan_root(r, ctx.own_fs.clone()))
+                    .collect();
+                Self::submit(state, roots, Vec::new(), filter, heading, ctx.own_fs);
+            }
+            DuplicateMode::Reference => {
+                let Some((search_root, other_fs)) = ctx.other else {
+                    return;
+                };
+                if ctx.references.is_empty() {
+                    return;
+                }
+                let heading = crate::fl!(
+                    "duplicate-root-reference",
+                    count = ctx.references.len(),
+                    path = search_root.address_bar_path()
+                );
+                let references = ctx
+                    .references
+                    .into_iter()
+                    .map(|candidate| DuplicateReference {
+                        candidate,
+                        fs: ctx.own_fs.clone(),
+                    })
+                    .collect();
+                let roots = vec![Self::scan_root(&search_root, other_fs.clone())];
+                Self::submit(state, roots, references, filter, heading, other_fs);
+            }
+        }
+    }
+
+    fn scan_root(root: &VirtualPath, fs: Arc<dyn FileSystem>) -> DuplicateScanRoot {
+        DuplicateScanRoot {
+            path: root.to_fs_path(),
+            label: root.file_name().unwrap_or_else(|| root.address_bar_path()),
+            fs,
+        }
+    }
+
+    /// 走査ジョブを投入し、完了で引く `pending` を控える。`fs` は削除先（探索先）の FS。
+    fn submit(
+        state: &mut WindowState,
+        roots: Vec<DuplicateScanRoot>,
+        references: Vec<DuplicateReference>,
+        filter: Option<ItemCondition>,
+        heading: String,
+        fs: Arc<dyn FileSystem>,
+    ) {
         let pending = PendingDuplicateScan {
             collected: Arc::new(Mutex::new(DuplicateScan::default())),
-            root: root.clone(),
-            fs: fs.clone(),
+            heading,
+            fs,
         };
         let collected = pending.collected.clone();
-        let root_path = root.to_fs_path();
-        let root_label = root.file_name().unwrap_or_else(|| root.address_bar_path());
 
         state.ui.current_op_label = Some(OpLabel::new(crate::fl!(
             "progress-operation-find-duplicates"
@@ -60,18 +188,76 @@ impl DuplicateFinderController {
         // 削除ジョブ側が登録する）。
         let mut submitted = None;
         FileOperationController::with_job_manager_history(state, None, |jm| {
-            // 暫定: 従来の単一起点（M3 で複数起点・基準・絞り込みに書き換える）。
-            let roots = vec![DuplicateScanRoot {
-                path: root_path,
-                label: root_label,
-                fs,
-            }];
-            let id = jm.request_duplicate_scan(roots, Vec::new(), None, collected);
+            let id = jm.request_duplicate_scan(roots, references, filter, collected);
             submitted = Some(id);
             Some(id)
         });
         if let Some(id) = submitted {
             state.ui.pending_duplicate_scan.insert(id, pending);
+        }
+    }
+
+    /// ダイアログを開く前（区間 1）に、起点・基準・逆ペインを値で揃える。
+    ///
+    /// 起点は**選択されたフォルダーすべて**、無ければ現在フォルダー。`..` は落とす。`..` の
+    /// `FileItem` は path が親フォルダー自身なので、拾うと**カレントの外**を走査する
+    /// （#1113 / #643 と同じ入口ガード）。基準は選択されたファイル。
+    fn options_context(state: &WindowState) -> OptionsContext {
+        let pane_count = state.ui.pane_manager.panes.len();
+        let active = state.ui.pane_manager.active_pane_index();
+        let pane = &state.ui.pane_manager.panes[active];
+        let current = pane.get_current_path().clone();
+        let own_fs = pane.get_current_fs();
+        let location = current.address_bar_path();
+        let own_is_listing = is_non_folder_listing(&current);
+
+        let mut roots = Vec::new();
+        let mut references = Vec::new();
+        for item in pane.get_selected_file_items() {
+            if item.file_type == FileType::ParentDir {
+                continue;
+            }
+            if item.is_dir() {
+                roots
+                    .push(current.child_for_listing_item(&item.path.to_string_lossy(), &item.name));
+            } else {
+                references.push(DuplicateCandidate {
+                    path: item.path,
+                    name: item.name,
+                    size: item.size,
+                    location: location.clone(),
+                    source: 0,
+                    is_reference: true,
+                });
+            }
+        }
+        if roots.is_empty() {
+            roots.push(current);
+        }
+
+        // 逆ペインの引き方はフォルダー比較と同じ。2 ペインでない・どちらかが実体のフォルダーで
+        // ない一覧（合成ビュー等）のときは基準モードを選べなくする。
+        let other = if pane_count >= 2 && !own_is_listing {
+            let other_pane = &state.ui.pane_manager.panes[if active == 0 { 1 } else { 0 }];
+            let path = other_pane.get_current_path();
+            (!is_non_folder_listing(path)).then(|| (path.clone(), other_pane.get_current_fs()))
+        } else {
+            None
+        };
+
+        OptionsContext {
+            roots,
+            own_fs,
+            references,
+            other,
+            initial: state
+                .ui
+                .ui_components
+                .duplicate_options
+                .clone()
+                .unwrap_or_default(),
+            font: state.ui.theme_state.ui_font.unwrap_or_default(),
+            dialog_service: state.services.dialog_service.clone(),
         }
     }
 
@@ -127,7 +313,7 @@ impl DuplicateFinderController {
 
         let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
         let dialog_service = state.services.dialog_service.clone();
-        let root_label = crate::fl!("duplicate-root", path = pending.root.address_bar_path());
+        let root_label = pending.heading.clone();
 
         // --- 2. モーダル中: `WindowState` の借用はゼロ ---
         let targets = dialog_service.show_duplicate_dialog(window, scan, &root_label, h_font);
@@ -146,29 +332,5 @@ impl DuplicateFinderController {
         FileOperationController::handle_delete_paths_with_fs(
             state, targets, pending.fs, window, false,
         );
-    }
-
-    /// 走査の起点と、その FS を決める。
-    ///
-    /// **選択されたフォルダーがちょうど 1 つならそれ、それ以外は現在フォルダー。** 0 個
-    /// （＝フォルダーを選んでいない）はもちろん、2 個以上のときも現在フォルダーへ倒す——
-    /// 複数の起点を同時に走査すると、入れ子になった選択で同じファイルが 2 回候補に入り、
-    /// 「自分自身と重複している」組ができてしまう。
-    ///
-    /// `..` は落とす。`..` の `FileItem` は path が親フォルダー自身なので、フォーカス
-    /// フォールバックで拾うと**カレントの外**を走査する（#1113 / #643 と同じ入口ガード）。
-    fn resolve_root(state: &WindowState, pane_index: usize) -> (Arc<dyn FileSystem>, VirtualPath) {
-        let pane = &state.ui.pane_manager.panes[pane_index];
-        let mut dirs = pane
-            .get_selected_file_items()
-            .into_iter()
-            .filter(|item| item.file_type != FileType::ParentDir && item.is_dir());
-        let root = match (dirs.next(), dirs.next()) {
-            (Some(only), None) => pane
-                .get_current_path()
-                .child_for_listing_item(&only.path.to_string_lossy(), &only.name),
-            _ => pane.get_current_path().clone(),
-        };
-        (pane.get_current_fs(), root)
     }
 }

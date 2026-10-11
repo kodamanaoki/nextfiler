@@ -2531,98 +2531,111 @@ fn duplicate_scan_with_one_group() -> DuplicateScan {
     }
 }
 
-/// 選択が無ければ現在フォルダー配下を探す。**選択が要らない**のがファイル検証（#643）との違い。
-#[test]
-fn find_duplicates_scans_the_current_folder_when_nothing_is_selected() {
-    let mut setup = TestSetup::new();
-    setup.attach_job_manager();
-    let window = HWND(std::ptr::null_mut());
-    let current = setup.state.ui.pane_manager.panes[0]
-        .get_current_path()
-        .clone();
+use crate::application::duplicate_finder::DuplicateMode;
+use crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptions;
 
-    let res = FileOpsHandler::handle(
-        window,
-        &mut setup.state,
-        menu::IDM_TOOLS_FIND_DUPLICATES as u32,
-    );
+fn all_options(filter: &str) -> DuplicateOptions {
+    DuplicateOptions {
+        mode: DuplicateMode::All,
+        filter_text: filter.to_string(),
+    }
+}
+
+/// 「重複ファイルの検索」を実行し、オプションダイアログの投函を配送する（製品と同じ経路）。
+fn invoke_find_duplicates(setup: &mut TestSetup) {
+    let res = with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_TOOLS_FIND_DUPLICATES as u32)
+    });
     assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+}
 
-    let pending = setup
+fn pending_heading(setup: &TestSetup) -> String {
+    setup
         .state
         .ui
         .pending_duplicate_scan
         .values()
         .next()
-        .expect("走査ジョブの待ち情報が登録されるべき");
-    assert_eq!(pending.root, current);
+        .expect("走査ジョブの待ち情報が登録されるべき")
+        .heading
+        .clone()
+}
+
+/// 選択が無ければ現在フォルダー配下を探す。**選択が要らない**のがファイル検証（#643）との違い。
+#[test]
+fn find_duplicates_scans_the_current_folder_when_nothing_is_selected() {
+    crate::tests::i18n::init_i18n();
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    dialogs.push_duplicate_options_result(Some(all_options("")));
+    setup.attach_job_manager();
+    let current = setup.state.ui.pane_manager.panes[0]
+        .get_current_path()
+        .clone();
+
+    invoke_find_duplicates(&mut setup);
+
+    assert_eq!(
+        pending_heading(&setup),
+        crate::fl!("duplicate-root", path = current.address_bar_path())
+    );
 }
 
 /// フォルダーをちょうど 1 つ選んでいれば、そこを起点にする。
 #[test]
 fn find_duplicates_uses_a_single_selected_folder_as_the_root() {
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     attach_checked_items(&mut setup, vec![verify_dir("sub")], &[0]);
+    let dialogs = setup.attach_dialog_service();
+    dialogs.push_duplicate_options_result(Some(all_options("")));
     setup.attach_job_manager();
-    let window = HWND(std::ptr::null_mut());
 
-    FileOpsHandler::handle(
-        window,
-        &mut setup.state,
-        menu::IDM_TOOLS_FIND_DUPLICATES as u32,
-    );
+    invoke_find_duplicates(&mut setup);
 
-    let pending = setup
-        .state
-        .ui
-        .pending_duplicate_scan
-        .values()
-        .next()
-        .expect("走査ジョブの待ち情報が登録されるべき");
     assert_eq!(
-        pending.root.to_fs_path(),
-        std::path::PathBuf::from(r"C:\test_dir\sub")
+        pending_heading(&setup),
+        crate::fl!("duplicate-root", path = r"C:\test_dir\sub"),
+    );
+    let requests = dialogs.duplicate_options_requests.lock().unwrap();
+    assert_eq!(
+        requests[0].root_labels,
+        vec![r"C:\test_dir\sub".to_string()]
     );
 }
 
-/// **フォルダーを 2 つ以上選んでいるときは現在フォルダーへ倒す。**
-///
-/// 複数の起点を同時に走査すると、入れ子になった選択で同じファイルが 2 回候補に入り、
-/// 「自分自身と重複している」組ができる。
+/// **フォルダーを 2 つ以上選んでいるときは、選んだフォルダーすべてが起点になる。**
+/// （現在フォルダーへは倒さない。入れ子の選択でも同じファイルを 2 回数えない処理は走査側が持つ。）
 #[test]
-fn find_duplicates_falls_back_to_the_current_folder_for_multiple_selected_folders() {
+fn find_duplicates_uses_every_selected_folder_as_a_root() {
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     attach_checked_items(
         &mut setup,
         vec![verify_dir("sub"), verify_dir("sub2")],
         &[0, 1],
     );
+    let dialogs = setup.attach_dialog_service();
+    dialogs.push_duplicate_options_result(Some(all_options("")));
     setup.attach_job_manager();
-    let window = HWND(std::ptr::null_mut());
-    let current = setup.state.ui.pane_manager.panes[0]
-        .get_current_path()
-        .clone();
 
-    FileOpsHandler::handle(
-        window,
-        &mut setup.state,
-        menu::IDM_TOOLS_FIND_DUPLICATES as u32,
+    invoke_find_duplicates(&mut setup);
+
+    assert_eq!(
+        pending_heading(&setup),
+        crate::fl!(
+            "duplicate-root",
+            path = r"C:\test_dir\sub; C:\test_dir\sub2"
+        ),
+        "選んだフォルダーすべてが起点になるべき"
     );
-
-    let pending = setup
-        .state
-        .ui
-        .pending_duplicate_scan
-        .values()
-        .next()
-        .expect("走査ジョブの待ち情報が登録されるべき");
-    assert_eq!(pending.root, current);
 }
 
 /// `..` を起点にしない（#1113 / #643 と同じ入口ガード）。`..` の `FileItem` は path が
 /// 親フォルダー自身なので、通すと**カレントの外**を走査する。
 #[test]
 fn find_duplicates_ignores_the_parent_dir_entry() {
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     let parent = FileItem::new(
         "..".to_string(),
@@ -2633,18 +2646,98 @@ fn find_duplicates_ignores_the_parent_dir_entry() {
         0,
     );
     attach_checked_items(&mut setup, vec![parent], &[0]);
+    let dialogs = setup.attach_dialog_service();
+    dialogs.push_duplicate_options_result(Some(all_options("")));
     setup.attach_job_manager();
-    let window = HWND(std::ptr::null_mut());
     let current = setup.state.ui.pane_manager.panes[0]
         .get_current_path()
         .clone();
 
-    FileOpsHandler::handle(
-        window,
-        &mut setup.state,
-        menu::IDM_TOOLS_FIND_DUPLICATES as u32,
-    );
+    invoke_find_duplicates(&mut setup);
 
+    assert_eq!(
+        pending_heading(&setup),
+        crate::fl!("duplicate-root", path = current.address_bar_path()),
+        "`..` を起点にしてはならない"
+    );
+}
+
+/// キャンセルなら何も投入しない。
+#[test]
+fn find_duplicates_cancel_options_submits_nothing() {
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    dialogs.push_duplicate_options_result(None);
+    setup.attach_job_manager();
+
+    invoke_find_duplicates(&mut setup);
+
+    assert_eq!(dialogs.duplicate_options_requests.lock().unwrap().len(), 1);
+    assert!(
+        setup.state.ui.pending_duplicate_scan.is_empty(),
+        "キャンセルで走査を投入してはならない"
+    );
+    assert!(setup.state.ui.ui_components.duplicate_options.is_none());
+}
+
+/// 2 ペイン（逆ペインは別 FS の `C:\other_dir`）で、自ペインのファイル `a.bin` を選んだ状態。
+/// 逆ペインに同内容の `dup.bin` と別内容の `other.bin` を置く。
+fn setup_reference_panes() -> (TestSetup, Arc<MockFileSystem>, Arc<MockDialogService>) {
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\other_dir");
+    let a = std::path::PathBuf::from(r"C:\test_dir\a.bin");
+    setup.fs.set_read_data(a.clone(), b"abc".to_vec());
+    attach_checked_items(
+        &mut setup,
+        vec![FileItem::new(
+            "a.bin".to_string(),
+            a,
+            FileType::File,
+            3,
+            None,
+            0,
+        )],
+        &[0],
+    );
+    let other_fs = Arc::new(MockFileSystem::new(vec!["C:\\other_dir"]));
+    let listing: Vec<FileItem> = [("dup.bin", &b"abc"[..]), ("other.bin", &b"xyz"[..])]
+        .iter()
+        .map(|(name, data)| {
+            let path = std::path::PathBuf::from(format!(r"C:\other_dir\{name}"));
+            other_fs.set_read_data(path.clone(), data.to_vec());
+            FileItem::new(name.to_string(), path, FileType::File, 3, None, 0)
+        })
+        .collect();
+    other_fs.set_directory_listing(std::path::PathBuf::from(r"C:\other_dir"), listing);
+    setup.state.ui.pane_manager.panes[1]
+        .active_tab_mut()
+        .navigator
+        .set_current_fs_for_test(other_fs.clone());
+    let dialogs = setup.attach_dialog_service();
+    (setup, other_fs, dialogs)
+}
+
+/// 基準モード: 自ペインで選んだファイルの複製を**逆ペイン**から探す。削除先の FS も逆ペインのもの。
+#[test]
+fn find_duplicates_reference_mode_searches_the_other_pane() {
+    crate::tests::i18n::init_i18n();
+    let (mut setup, other_fs, dialogs) = setup_reference_panes();
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    dialogs.push_duplicate_options_result(Some(DuplicateOptions {
+        mode: DuplicateMode::Reference,
+        filter_text: String::new(),
+    }));
+
+    invoke_find_duplicates(&mut setup);
+
+    {
+        let requests = dialogs.duplicate_options_requests.lock().unwrap();
+        assert_eq!(requests[0].reference_names, vec!["a.bin".to_string()]);
+        assert_eq!(
+            requests[0].reference_search_root.as_deref(),
+            Some(r"C:\other_dir")
+        );
+    }
     let pending = setup
         .state
         .ui
@@ -2652,7 +2745,109 @@ fn find_duplicates_ignores_the_parent_dir_entry() {
         .values()
         .next()
         .expect("走査ジョブの待ち情報が登録されるべき");
-    assert_eq!(pending.root, current, "`..` を起点にしてはならない");
+    let other_dyn: Arc<dyn crate::domain::FileSystem> = other_fs;
+    assert!(
+        Arc::ptr_eq(&pending.fs, &other_dyn),
+        "削除先は探索先（逆ペイン）の FS であるべき"
+    );
+    assert_eq!(
+        pending.heading,
+        crate::fl!(
+            "duplicate-root-reference",
+            count = 1,
+            path = r"C:\other_dir"
+        )
+    );
+    let collected = pending.collected.clone();
+    notifier.wait_for_completion(crate::application::job_manager::file_op::FIND_DUPLICATES);
+
+    let scan = collected.lock().unwrap().clone();
+    assert_eq!(
+        scan.groups.len(),
+        1,
+        "基準を含む組が 1 つ出るべき: {scan:?}"
+    );
+    let files = &scan.groups[0].files;
+    assert_eq!(
+        files
+            .iter()
+            .map(|f| (f.name.as_str(), f.is_reference))
+            .collect::<Vec<_>>(),
+        vec![("a.bin", true), ("dup.bin", false)]
+    );
+}
+
+/// 確定した探し方と絞り込みは、次の要求の初期値になる。
+#[test]
+fn find_duplicates_remembers_filter_and_mode() {
+    crate::tests::i18n::init_i18n();
+    let (mut setup, _other_fs, dialogs) = setup_reference_panes();
+    setup.attach_job_manager();
+    dialogs.push_duplicate_options_result(Some(DuplicateOptions {
+        mode: DuplicateMode::Reference,
+        filter_text: "*.bin".to_string(),
+    }));
+    dialogs.push_duplicate_options_result(None);
+
+    invoke_find_duplicates(&mut setup);
+    invoke_find_duplicates(&mut setup);
+
+    let requests = dialogs.duplicate_options_requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].initial_mode, DuplicateMode::All);
+    assert_eq!(requests[0].initial_filter, "");
+    assert_eq!(requests[1].initial_mode, DuplicateMode::Reference);
+    assert_eq!(requests[1].initial_filter, "*.bin");
+}
+
+/// 絞り込み文字列は走査に効く（`*.txt` なら内容が一致していても `.bin` の組は出ない）。
+#[test]
+fn find_duplicates_filter_is_applied() {
+    let mut setup = TestSetup::new();
+    let dir = setup.state.ui.pane_manager.panes[0]
+        .get_current_path()
+        .to_fs_path();
+    let items: Vec<FileItem> = [
+        ("a.txt", &b"abc"[..]),
+        ("b.txt", &b"abc"[..]),
+        ("c.bin", &b"xyz"[..]),
+        ("d.bin", &b"xyz"[..]),
+    ]
+    .iter()
+    .map(|(name, data)| {
+        let path = dir.join(name);
+        setup.fs.set_read_data(path.clone(), data.to_vec());
+        FileItem::new(name.to_string(), path, FileType::File, 3, None, 0)
+    })
+    .collect();
+    setup.fs.set_directory_listing(dir.clone(), items);
+    let dialogs = setup.attach_dialog_service();
+    dialogs.push_duplicate_options_result(Some(all_options("*.txt")));
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+
+    invoke_find_duplicates(&mut setup);
+    let collected = setup
+        .state
+        .ui
+        .pending_duplicate_scan
+        .values()
+        .next()
+        .expect("走査ジョブの待ち情報が登録されるべき")
+        .collected
+        .clone();
+    notifier.wait_for_completion(crate::application::job_manager::file_op::FIND_DUPLICATES);
+
+    let scan = collected.lock().unwrap().clone();
+    let names: Vec<&str> = scan
+        .groups
+        .iter()
+        .flat_map(|g| g.files.iter().map(|f| f.name.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        vec!["a.txt", "b.txt"],
+        "絞り込みが効くべき: {scan:?}"
+    );
 }
 
 // ─── ファイルタイプサマリー（#1467） ───────────────────────────────────────────
@@ -3149,14 +3344,11 @@ fn find_duplicates_runs_the_scan_and_collects_groups() {
         })
         .collect();
     setup.fs.set_directory_listing(dir.clone(), items);
+    let dialogs = setup.attach_dialog_service();
+    dialogs.push_duplicate_options_result(Some(all_options("")));
     let (notifier, _rx) = setup.attach_job_manager_capturing();
-    let window = HWND(std::ptr::null_mut());
 
-    FileOpsHandler::handle(
-        window,
-        &mut setup.state,
-        menu::IDM_TOOLS_FIND_DUPLICATES as u32,
-    );
+    invoke_find_duplicates(&mut setup);
     let collected = setup
         .state
         .ui
@@ -3187,7 +3379,7 @@ fn duplicate_scan_shows_the_collected_groups() {
     let dialogs = setup.attach_dialog_service();
     let pending = PendingDuplicateScan {
         collected: Arc::new(Mutex::new(duplicate_scan_with_one_group())),
-        root: VirtualPath::from_physical(std::path::PathBuf::from(r"C:\test_dir")),
+        heading: String::new(),
         fs: setup.fs.clone(),
     };
 
@@ -3206,7 +3398,7 @@ fn duplicate_scan_reports_a_clean_empty_result_without_a_dialog() {
     let dialogs = setup.attach_dialog_service();
     let pending = PendingDuplicateScan {
         collected: Arc::new(Mutex::new(DuplicateScan::default())),
-        root: VirtualPath::from_physical(std::path::PathBuf::from(r"C:\test_dir")),
+        heading: String::new(),
         fs: setup.fs.clone(),
     };
 
@@ -3233,7 +3425,7 @@ fn duplicate_scan_still_opens_the_dialog_when_something_could_not_be_read() {
     };
     let pending = PendingDuplicateScan {
         collected: Arc::new(Mutex::new(scan.clone())),
-        root: VirtualPath::from_physical(std::path::PathBuf::from(r"C:\test_dir")),
+        heading: String::new(),
         fs: setup.fs.clone(),
     };
 
@@ -3273,7 +3465,7 @@ fn duplicate_scan_deletes_through_the_scanned_file_system() {
 
     let pending = PendingDuplicateScan {
         collected: Arc::new(Mutex::new(duplicate_scan_with_one_group())),
-        root: VirtualPath::from_physical(std::path::PathBuf::from(r"C:\test_dir")),
+        heading: String::new(),
         fs: scanned_fs.clone(),
     };
     with_modal_pump(&mut setup.state, |_, w| {
@@ -3315,7 +3507,7 @@ fn duplicate_scan_deletes_nothing_when_the_dialog_is_closed() {
 
     let pending = PendingDuplicateScan {
         collected: Arc::new(Mutex::new(duplicate_scan_with_one_group())),
-        root: VirtualPath::from_physical(std::path::PathBuf::from(r"C:\test_dir")),
+        heading: String::new(),
         fs: setup.fs.clone(),
     };
     with_modal_pump(&mut setup.state, |_, w| {
