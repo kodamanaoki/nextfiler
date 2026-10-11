@@ -17,6 +17,15 @@
 //! サイズ群に落ちて相手と出会えず、重複を**見逃す**。見逃しと誤検出は等価ではない——この機能の
 //! 出口は削除なので、安全側は見逃しの方である。
 //!
+//! ## ハッシュのキャッシュが置く前提（#2565）
+//!
+//! 同じウィンドウで走査を繰り返すと、[`DuplicateHashCache`] が前回のハッシュを再利用する。
+//! 使うのは **FS インスタンス・パス・一覧のサイズ・一覧の更新日時がすべて一致し、更新日時が
+//! 分かる**ときだけで、日時を持たない FS では使わない。これはフォルダー同期（#940）の比較と
+//! 同じ前提で、**サイズと更新日時を保ったまま中身だけが変わったファイルは、前回の内容で
+//! 判定される**——上の「報告した組の内容は同じ」は、この前提の下でだけ成り立つ。出口が削除で
+//! あることを踏まえて、前提は仕様（`commands.md`「重複ファイルの検索」）にも明記してある。
+//!
 //! ## 0 バイトファイル
 //!
 //! 内容が同じなので重複として報告する。読む量はゼロなので計算コストも増えない。プレース
@@ -28,8 +37,11 @@
 //! [`FileItem::size`]: crate::domain::file_system::FileItem::size
 
 use crate::application::file_hash::HashAlgorithm;
+use crate::domain::file_system::FileSystem;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::SystemTime;
 
 /// 重複検索の探し方（#1466）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -67,6 +79,9 @@ pub struct DuplicateCandidate {
     pub name: String,
     /// 一覧が持っているサイズ。第 1 段のグループ化と進捗の総量に使う。
     pub size: u64,
+    /// 一覧が持っている更新日時。持たない FS は `None`。ハッシュのキャッシュ
+    /// （[`DuplicateHashCache`]）の照合にだけ使い、`None` ならキャッシュを使わない。
+    pub modified: Option<SystemTime>,
     /// 走査起点から見た所在フォルダーの相対パス。起点直下なら空文字（検索結果の「場所」列
     /// #653 と同じ規約）。
     ///
@@ -212,6 +227,147 @@ pub struct HashKey {
     pub truncated: bool,
 }
 
+/// [`DuplicateHashCache`] が持つ件数の上限。
+///
+/// 1 件はパス・16 進値 2 本・日時程度（数百バイト）なので、上限でも数十 MB に収まる。超えたら
+/// まず FS が消えたエントリを捨て、それでも収まらなければ全部捨てる（作り直すのは読み直しの
+/// コストだけで、正しさには影響しない）。
+const HASH_CACHE_CAPACITY: usize = 100_000;
+
+/// 重複検索のハッシュをセッション内で再利用するキャッシュ（#2565）。
+///
+/// `JobManager` が 1 本持ち、同じウィンドウで繰り返す走査が共有する。
+///
+/// ## いつ使うか
+///
+/// **FS インスタンス・パス・一覧のサイズ・一覧の更新日時がすべて一致するとき**だけ使う。
+/// 更新日時が `None`（持たない FS）なら引きも書きもしない。サイズと日時を保ったまま中身だけ
+/// 変わったファイルは前回の内容で判定される——フォルダー同期（#940）の比較と同じ前提で、
+/// 仕様に明記してある。
+///
+/// ## FS をキーに含める理由
+///
+/// パスだけでは同一性にならない。書庫内のパスは書庫からの相対で、別の書庫が同じ `a/b.txt` を
+/// 持ちうる。キーは FS の `Arc` の番地で、エントリは同じ割り当ての [`Weak`] を持つ——`Weak` が
+/// 生きている間は割り当てが解放されないので、**番地が別の FS に再利用されることはない**。FS が
+/// 消えた（強参照が 0）エントリは使わない。委譲ラッパー（検索結果）を剥がさないのは、外れても
+/// 読み直すだけで済むから。
+///
+/// ## 先頭と全体を混ぜない
+///
+/// 先頭ハッシュは [`HashKey`]（`truncated` 込み）のまま持ち、全体ハッシュは別の欄に持つ。
+/// 打ち切った先頭ハッシュを全体として返すと、先頭一致を内容一致として報告することになる。
+/// 先頭を読み切った（`truncated == false`）値は既に全体ハッシュなので、全体の欄にも入れる。
+#[derive(Default)]
+pub struct DuplicateHashCache {
+    entries: Mutex<HashMap<(usize, PathBuf), HashCacheEntry>>,
+}
+
+struct HashCacheEntry {
+    fs: Weak<dyn FileSystem>,
+    size: u64,
+    modified: SystemTime,
+    head: Option<HashKey>,
+    whole: Option<String>,
+}
+
+impl HashCacheEntry {
+    fn is_live(&self) -> bool {
+        self.fs.strong_count() > 0
+    }
+
+    fn matches(&self, size: u64, modified: SystemTime) -> bool {
+        self.is_live() && self.size == size && self.modified == modified
+    }
+}
+
+impl DuplicateHashCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// FS インスタンスの番地。`Arc::as_ptr` の data 部分だけを取る（vtable は比べない）。
+    fn fs_addr(fs: &Arc<dyn FileSystem>) -> usize {
+        Arc::as_ptr(fs) as *const () as usize
+    }
+
+    /// `c` に使えるエントリを `read` で読む。日時不明・不一致・FS 消滅なら `None`。
+    fn lookup<T>(
+        &self,
+        fs: &Arc<dyn FileSystem>,
+        c: &DuplicateCandidate,
+        read: impl FnOnce(&HashCacheEntry) -> Option<T>,
+    ) -> Option<T> {
+        let modified = c.modified?;
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .get(&(Self::fs_addr(fs), c.path.clone()))
+            .filter(|e| e.matches(c.size, modified))
+            .and_then(read)
+    }
+
+    /// `c` のエントリを（無い・古いなら作り直して）`write` で書く。日時不明なら何もしない。
+    fn store(
+        &self,
+        fs: &Arc<dyn FileSystem>,
+        c: &DuplicateCandidate,
+        write: impl FnOnce(&mut HashCacheEntry),
+    ) {
+        let Some(modified) = c.modified else {
+            return;
+        };
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (Self::fs_addr(fs), c.path.clone());
+        if !entries.contains_key(&key) && entries.len() >= HASH_CACHE_CAPACITY {
+            entries.retain(|_, e| e.is_live());
+            if entries.len() >= HASH_CACHE_CAPACITY {
+                entries.clear();
+            }
+        }
+        match entries.get_mut(&key) {
+            // 同じ版のファイルなら欄を足す（先頭を持つエントリへ全体を足す等）。
+            Some(entry) if entry.matches(c.size, modified) => write(entry),
+            // 無い、または古い版のもの。古い欄を残すと新しい版と混ざるので作り直す。
+            _ => {
+                let mut entry = HashCacheEntry {
+                    fs: Arc::downgrade(fs),
+                    size: c.size,
+                    modified,
+                    head: None,
+                    whole: None,
+                };
+                write(&mut entry);
+                entries.insert(key, entry);
+            }
+        }
+    }
+
+    /// 先頭ハッシュ（`truncated` 込み）を引く。
+    pub fn lookup_head(&self, fs: &Arc<dyn FileSystem>, c: &DuplicateCandidate) -> Option<HashKey> {
+        self.lookup(fs, c, |e| e.head.clone())
+    }
+
+    /// 全体ハッシュ（小文字 16 進）を引く。打ち切った先頭ハッシュは返さない。
+    pub fn lookup_whole(&self, fs: &Arc<dyn FileSystem>, c: &DuplicateCandidate) -> Option<String> {
+        self.lookup(fs, c, |e| e.whole.clone())
+    }
+
+    /// 先頭ハッシュを書く。読み切った値（`truncated == false`）は全体の欄にも入れる。
+    pub fn store_head(&self, fs: &Arc<dyn FileSystem>, c: &DuplicateCandidate, key: &HashKey) {
+        self.store(fs, c, |e| {
+            if !key.truncated {
+                e.whole = Some(key.hex.clone());
+            }
+            e.head = Some(key.clone());
+        });
+    }
+
+    /// 全体ハッシュを書く。
+    pub fn store_whole(&self, fs: &Arc<dyn FileSystem>, c: &DuplicateCandidate, hex: &str) {
+        self.store(fs, c, |e| e.whole = Some(hex.to_string()));
+    }
+}
+
 /// キー関数でグループ化し、2 件以上の群だけを入力順で返す。
 fn group_preserving_order<T, K, F>(items: Vec<T>, key_of: F) -> Vec<(K, Vec<T>)>
 where
@@ -245,6 +401,7 @@ mod tests {
             path: PathBuf::from(format!(r"C:\work\{name}")),
             name: name.to_string(),
             size,
+            modified: None,
             location: String::new(),
             source: 0,
             is_reference: false,
@@ -435,5 +592,121 @@ mod tests {
         let out = dedup_by_path(vec![first.clone(), candidate("b", 1), second]);
         assert_eq!(names(&out), ["a", "b"]);
         assert_eq!(out[0], first, "先勝ちで入力順を保つ");
+    }
+
+    // ---- ハッシュのキャッシュ（#2565） ----
+
+    fn mock_fs() -> Arc<dyn FileSystem> {
+        Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]))
+    }
+
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+    }
+
+    /// 日時の分かる候補（キャッシュの対象）。
+    fn dated(name: &str, size: u64, secs: u64) -> DuplicateCandidate {
+        DuplicateCandidate {
+            modified: Some(at(secs)),
+            ..candidate(name, size)
+        }
+    }
+
+    fn head(hex: &str, truncated: bool) -> HashKey {
+        HashKey {
+            hex: hex.into(),
+            truncated,
+        }
+    }
+
+    /// 日時を持たない FS の候補は書きも引きもしない（同じ値を書いても当たらない）。
+    #[test]
+    fn cache_misses_when_modified_is_unknown() {
+        let cache = DuplicateHashCache::new();
+        let fs = mock_fs();
+        let c = candidate("a", 10);
+        cache.store_head(&fs, &c, &head("h", false));
+        cache.store_whole(&fs, &c, "w");
+        assert_eq!(cache.lookup_head(&fs, &c), None);
+        assert_eq!(cache.lookup_whole(&fs, &c), None);
+        assert!(
+            cache.entries.lock().unwrap().is_empty(),
+            "書き込み自体が起きない"
+        );
+    }
+
+    /// サイズか日時のどちらかが変われば使わない。書き直すと古い欄は消える。
+    #[test]
+    fn cache_misses_when_size_or_modified_changed() {
+        let cache = DuplicateHashCache::new();
+        let fs = mock_fs();
+        let c = dated("a", 10, 100);
+        cache.store_whole(&fs, &c, "w");
+        assert_eq!(cache.lookup_whole(&fs, &c).as_deref(), Some("w"));
+        assert_eq!(
+            cache.lookup_whole(&fs, &dated("a", 11, 100)),
+            None,
+            "サイズ違い"
+        );
+        assert_eq!(
+            cache.lookup_whole(&fs, &dated("a", 10, 101)),
+            None,
+            "日時違い"
+        );
+
+        // 新しい版の先頭を書くと、古い版の全体は残らない（版を混ぜない）。
+        let newer = dated("a", 10, 200);
+        cache.store_head(&fs, &newer, &head("h2", true));
+        assert_eq!(cache.lookup_whole(&fs, &newer), None);
+        assert_eq!(cache.lookup_whole(&fs, &c), None, "古い版はもう引けない");
+    }
+
+    /// 打ち切った先頭ハッシュは全体として返さない。読み切った先頭は全体としても返す。
+    #[test]
+    fn cache_keeps_head_and_whole_apart() {
+        let cache = DuplicateHashCache::new();
+        let fs = mock_fs();
+        let big = dated("big", 1 << 20, 1);
+        cache.store_head(&fs, &big, &head("h", true));
+        assert_eq!(cache.lookup_head(&fs, &big), Some(head("h", true)));
+        assert_eq!(
+            cache.lookup_whole(&fs, &big),
+            None,
+            "先頭一致を内容一致にしない"
+        );
+
+        // 同じ版に全体を足しても先頭は残る。
+        cache.store_whole(&fs, &big, "w");
+        assert_eq!(cache.lookup_head(&fs, &big), Some(head("h", true)));
+        assert_eq!(cache.lookup_whole(&fs, &big).as_deref(), Some("w"));
+
+        let small = dated("small", 10, 1);
+        cache.store_head(&fs, &small, &head("s", false));
+        assert_eq!(cache.lookup_whole(&fs, &small).as_deref(), Some("s"));
+    }
+
+    /// 同じパスでも別の FS インスタンスなら当たらない。FS が消えたら当たらない。
+    #[test]
+    fn cache_is_per_filesystem_instance() {
+        let cache = DuplicateHashCache::new();
+        let fs = mock_fs();
+        let other = mock_fs();
+        let c = dated("a", 10, 1);
+        cache.store_whole(&fs, &c, "w");
+        assert_eq!(
+            cache.lookup_whole(&other, &c),
+            None,
+            "別の書庫の同じ相対パス等"
+        );
+
+        // FS が消えたら、そのエントリは使えない（`Weak` が割り当てを握るので番地は再利用されない）。
+        let gone = mock_fs();
+        let key = (DuplicateHashCache::fs_addr(&gone), c.path.clone());
+        cache.store_whole(&gone, &c, "x");
+        let live =
+            |cache: &DuplicateHashCache| cache.entries.lock().unwrap()[&key].matches(10, at(1));
+        assert!(live(&cache));
+        drop(gone);
+        assert!(!live(&cache), "消えた FS のエントリは使えない");
     }
 }

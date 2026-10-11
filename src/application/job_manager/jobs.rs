@@ -4784,8 +4784,8 @@ fn group_by_dest(copies: &[SyncCopy]) -> Vec<(VirtualPath, bool, Vec<&SyncCopy>)
 // ============================================================================
 
 use crate::application::duplicate_finder::{
-    DUPLICATE_HASH, DuplicateCandidate, DuplicateGroup, DuplicateScan, HashKey, PARTIAL_HASH_BYTES,
-    dedup_by_path, group_by_hash, group_by_size, keep_group,
+    DUPLICATE_HASH, DuplicateCandidate, DuplicateGroup, DuplicateHashCache, DuplicateScan, HashKey,
+    PARTIAL_HASH_BYTES, dedup_by_path, group_by_hash, group_by_size, keep_group,
 };
 use crate::application::file_hash::HashOutcome;
 use crate::application::item_condition::{ItemCondition, ItemConditionMatcher};
@@ -4844,6 +4844,9 @@ pub struct DuplicateScanJob {
     /// 走査で見つかった**ファイルにだけ**適用する絞り込み。フォルダーは絞らず降りる。
     /// 基準にはかけない。
     pub filter: Option<ItemCondition>,
+    /// `JobManager` が持つセッション内のハッシュキャッシュ（#2565）。同じウィンドウで繰り返す
+    /// 走査が共有し、サイズ・更新日時が変わっていないファイルは読み直さない。
+    pub hash_cache: Arc<DuplicateHashCache>,
     /// 収集先。UI スレッドが完了時に読み出す。
     pub collected: Arc<Mutex<DuplicateScan>>,
 }
@@ -5029,6 +5032,7 @@ impl DuplicateScanJob {
                 path: item.path,
                 name: item.name,
                 size: item.size,
+                modified: item.last_modified,
                 location: prefix.to_string(),
                 source: env.source,
                 is_reference: false,
@@ -5124,17 +5128,24 @@ impl DuplicateScanJob {
             // チャンクが返るまで名前が前のファイルのままになる）。
             p.report(0, &c.name);
             let head = c.size.min(PARTIAL_HASH_BYTES);
-            let outcome = Self::hash_file(
-                &env.fss[c.source],
-                &c.path,
-                Some(PARTIAL_HASH_BYTES),
-                ctx,
-                &|n| p.report(n.min(head), &c.name),
-            );
+            let fs = &env.fss[c.source];
+            // 前回の走査で同じ版を計算済みなら読まない（#2565）。記帳は外れたときと同じ量。
+            if let Some(key) = self.hash_cache.lookup_head(fs, c) {
+                p.credit(head);
+                hashed.push((c.clone(), key));
+                readable.push(c.clone());
+                p.note_item();
+                continue;
+            }
+            let outcome = Self::hash_file(fs, &c.path, Some(PARTIAL_HASH_BYTES), ctx, &|n| {
+                p.report(n.min(head), &c.name)
+            });
             match outcome {
                 Ok(o) => {
                     p.credit(head);
-                    hashed.push((c.clone(), Self::key_of(&o)));
+                    let key = Self::key_of(&o);
+                    self.hash_cache.store_head(fs, c, &key);
+                    hashed.push((c.clone(), key));
                     readable.push(c.clone());
                 }
                 Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
@@ -5189,13 +5200,30 @@ impl DuplicateScanJob {
                 return Err(AppError::OperationCancelled);
             }
             p.report(0, &c.name);
+            let fs = &env.fss[c.source];
+            // 前回の走査で同じ版を計算済みなら読まない（#2565）。記帳は外れたときと同じ量。
+            if let Some(hex) = self.hash_cache.lookup_whole(fs, &c) {
+                p.credit(c.size.saturating_sub(head));
+                hashed.push((
+                    c,
+                    HashKey {
+                        hex,
+                        truncated: false,
+                    },
+                ));
+                continue;
+            }
             // 先頭ぶんは第 2 段で記帳済み。読み直しはするが二重には積まない。
-            let outcome = Self::hash_file(&env.fss[c.source], &c.path, None, ctx, &|n| {
+            let outcome = Self::hash_file(fs, &c.path, None, ctx, &|n| {
                 p.report(n.saturating_sub(head), &c.name)
             });
             p.credit(c.size.saturating_sub(head));
             match outcome {
-                Ok(o) => hashed.push((c, Self::key_of(&o))),
+                Ok(o) => {
+                    let key = Self::key_of(&o);
+                    self.hash_cache.store_whole(fs, &c, &key.hex);
+                    hashed.push((c, key));
+                }
                 Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
                 Err(e) => {
                     log::warn!("重複検索の全体ハッシュに失敗: {}: {e}", c.path.display());

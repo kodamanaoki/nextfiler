@@ -1004,6 +1004,8 @@ pub struct JobManager {
     // 暗号化書庫の鍵の預かり所（#2187）。閲覧側 provider へ配ったのと同じ `Arc`。
     // Concurrent レーンの spawn スレッドと `Dispatcher` へ渡すために保持する。
     archive_password: Arc<crate::application::archive_password::ArchivePassword>,
+    // 重複検索のハッシュをこの JobManager の生涯（＝ウィンドウのセッション）で再利用する（#2565）。
+    duplicate_hash_cache: Arc<crate::application::duplicate_finder::DuplicateHashCache>,
 }
 
 /// コピー / 移動の投入時に渡す「転送の振る舞い」。どれも**設定から解いた値**で、
@@ -1109,6 +1111,9 @@ impl JobManager {
             duplicate_name_notifier,
             folder_size_notifier,
             archive_password,
+            duplicate_hash_cache: Arc::new(
+                crate::application::duplicate_finder::DuplicateHashCache::new(),
+            ),
         }
     }
 
@@ -1994,6 +1999,7 @@ impl JobManager {
             roots,
             references,
             filter,
+            hash_cache: self.duplicate_hash_cache.clone(),
             collected,
         }))
     }
