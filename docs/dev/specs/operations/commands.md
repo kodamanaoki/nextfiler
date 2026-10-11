@@ -340,6 +340,12 @@ args = "$D $O"
 | `sort-by-modified` | `sort-by-date` | 更新日時で並べ替え | ○ |
 | `sort-by-created` | — | 作成日時で並べ替え | ○ |
 | `sort-by-type` | `sort-by-extension` | 種類で並べ替え | ○ |
+| `sort-by-date-taken` | — | 撮影日時で並べ替え | ○ |
+| `sort-by-dimensions` | — | 画像サイズで並べ替え | ○ |
+| `sort-by-title` | — | タイトルで並べ替え | ○ |
+| `sort-by-artist` | — | アーティストで並べ替え | ○ |
+| `sort-by-album` | — | アルバムで並べ替え | ○ |
+| `sort-by-pages` | — | ページ数で並べ替え | ○ |
 | `sort-ascending` | `ascending` | 昇順に並べ替え | ○ |
 | `sort-descending` | `descending` | 降順に並べ替え | ○ |
 | `sort-next-role` | `next-sort` | 次の並べ替え基準へ | ○ |
@@ -350,6 +356,12 @@ args = "$D $O"
 | `sort-then-by-modified` | — | 次に更新日時で並べ替え | ○ |
 | `sort-then-by-created` | — | 次に作成日時で並べ替え | ○ |
 | `sort-then-by-type` | — | 次に種類で並べ替え | ○ |
+| `sort-then-by-date-taken` | — | 次に撮影日時で並べ替え | ○ |
+| `sort-then-by-dimensions` | — | 次に画像サイズで並べ替え | ○ |
+| `sort-then-by-title` | — | 次にタイトルで並べ替え | ○ |
+| `sort-then-by-artist` | — | 次にアーティストで並べ替え | ○ |
+| `sort-then-by-album` | — | 次にアルバムで並べ替え | ○ |
+| `sort-then-by-pages` | — | 次にページ数で並べ替え | ○ |
 | `sort-clear-secondary` | — | 副ソートキーを解除 | ○ |
 | `group-none` | `ungroup` `no-group` | グループ化しない | ○ |
 | `group-by-name` | — | 名前でグループ化 | ○ |
@@ -4101,9 +4113,11 @@ Google Drive / Box は項目 ID）。表示やクリップボードへ出す正�
 
 - **動作**: アクティブペインの一覧の並べ替えを、列ヘッダーをクリックせずに変える（#1480）。
   基準を選ぶ `sort-by-name` / `sort-by-size` / `sort-by-modified` / `sort-by-created` /
-  `sort-by-type`、昇降を選ぶ `sort-ascending` / `sort-descending`、基準を巡回する
-  `sort-next-role` / `sort-prev-role`（名前→サイズ→更新日時→作成日時→種類の順で、端では
-  反対側へ回る）と、7 つのラジオを番号付きで並べるポップアップ `sort-menu` の 10 コマンド。
+  `sort-by-type`、メタデータ列（#1385）の基準を選ぶ `sort-by-date-taken` / `sort-by-dimensions` /
+  `sort-by-title` / `sort-by-artist` / `sort-by-album` / `sort-by-pages`（#2571）、昇降を選ぶ
+  `sort-ascending` / `sort-descending`、基準を巡回する `sort-next-role` / `sort-prev-role`
+  （名前→サイズ→更新日時→作成日時→種類の順で、端では反対側へ回る）と、基準と昇降のラジオを
+  番号付きで並べるポップアップ `sort-menu` の 16 コマンド。
 - **トリガー**: 「表示」メニューの「並べ替え」（`sort-menu` のポップアップ）、またはコマンド
   パレット。**既定のキー割当は持たない**（#1379 原則 1。`[keybindings]` に名前で割り当てられる）。
 - **詳細**:
@@ -4118,13 +4132,23 @@ Google Drive / Box は項目 ID）。表示やクリップボードへ出す正�
     並びへ戻る。
   - 基準のコマンドと巡回は**主キー**を替えるので副キー（#1462）を消す。昇降のコマンドは主キーの
     向きだけを替え、副キーを保つ。
+  - メタデータの 6 基準は、ポップアップでは 5 基準の直後のサブメニュー「メタデータ」に入る
+    （平置きすると番号付きラベルの `1`〜`9` が足りない）。列を表示していなくても選べ、選ぶと
+    フォルダー内のファイルのメタデータを背景で全件読んでから並ぶ（値の無い項目は末尾）。
+  - **巡回（`sort-next-role` / `sort-prev-role`）にはメタデータを載せない**（#2571）。巡回は値が
+    手元にある基本の基準を素早く行き来するためのもので、メタデータの基準へ入ると全件走査（NAS や
+    クラウドでは重い）が始まる。通り過ぎるだけなら走査は巡回を抜けた時点で取り消されて無駄になり、
+    値が揃うまでの並びも値なし扱いのまま 6 段続くため。
+    主キーがメタデータのときに巡回すると、次へは名前、前へは種類へ移る。
 
 #### 多段の並べ替え
 
 - **動作**: 主キーで同じ値になった項目を、さらに別の基準で並べる（#1462。例: 種類 → 更新日時）。
   副キーは 2 つまで（主キーと合わせて 3 段）。`sort-then-by-name` / `sort-then-by-size` /
-  `sort-then-by-modified` / `sort-then-by-created` / `sort-then-by-type` の 5 コマンドと、副キーを
-  全部外す `sort-clear-secondary`。
+  `sort-then-by-modified` / `sort-then-by-created` / `sort-then-by-type` と、メタデータ列の
+  `sort-then-by-date-taken` / `sort-then-by-dimensions` / `sort-then-by-title` /
+  `sort-then-by-artist` / `sort-then-by-album` / `sort-then-by-pages`（#2571）の 11 コマンドと、
+  副キーを全部外す `sort-clear-secondary`。
 - **トリガー**: 列ヘッダーの `Ctrl`+クリック、「表示」メニューの「並べ替え」ポップアップの
   「次の基準で並べ替え」サブメニュー、またはコマンドパレット。**既定のキー割当は持たない**。
 - **詳細**:
@@ -4135,7 +4159,8 @@ Google Drive / Box は項目 ID）。表示やクリップボードへ出す正�
   - 副キーで同値になった項目は、最後に名前で並ぶ（向きは主キーに従う）。
   - 適用・背景ソート・保存は並べ替えの変更と同じ入口。副キーは `ViewProperties.sort_then` として
     フォルダーへ保存される。
-  - ポップアップのサブメニューのチェックは「副キーに含まれる基準」を表す。
+  - ポップアップのサブメニューのチェックは「副キーに含まれる基準」を表す。メタデータの基準は、
+    その中の「メタデータ」サブメニューに入る。
 
 #### 隠しファイル表示切り替え
 

@@ -257,8 +257,10 @@ NextFiler はキーボードだけで操作できるように作られていま�
 | 並べ替えの基準を選ぶ（番号キーで選ぶポップアップ） | `sort-menu` |
 | 次の / 前の並べ替え基準へ（名前→サイズ→更新日時→作成日時→種類の順に巡回） | `sort-next-role` / `sort-prev-role` |
 | 名前 / サイズ / 更新日時 / 作成日時 / 種類で並べ替え | `sort-by-name` / `sort-by-size` / `sort-by-modified` / `sort-by-created` / `sort-by-type` |
+| 撮影日時 / 画像サイズ / タイトル / アーティスト / アルバム / ページ数で並べ替え | `sort-by-date-taken` / `sort-by-dimensions` / `sort-by-title` / `sort-by-artist` / `sort-by-album` / `sort-by-pages` |
 | 昇順 / 降順に並べ替え | `sort-ascending` / `sort-descending` |
 | 次に名前 / サイズ / 更新日時 / 作成日時 / 種類で並べ替え（第 2・第 3 の基準を足す・切り替える・外す） | `sort-then-by-name` / `sort-then-by-size` / `sort-then-by-modified` / `sort-then-by-created` / `sort-then-by-type` |
+| 次に撮影日時 / 画像サイズ / タイトル / アーティスト / アルバム / ページ数で並べ替え | `sort-then-by-date-taken` / `sort-then-by-dimensions` / `sort-then-by-title` / `sort-then-by-artist` / `sort-then-by-album` / `sort-then-by-pages` |
 | 第 2・第 3 の並べ替え基準を外す | `sort-clear-secondary` |
 
 > **選んだフォルダーを反対側で開けます。** 一覧やフォルダーツリーでフォルダーを右クリック →
@@ -272,6 +274,8 @@ NextFiler はキーボードだけで操作できるように作られていま�
 > **並べ替えはキーボードだけでも変えられます。** 表示メニューの「並べ替え」で開くポップアップに、
 > 今の基準と昇順 / 降順のチェックが付いて並びます。番号キーで選べます。基準を変えても昇順 / 降順は
 > そのままで、昇順 / 降順を変えても基準はそのままです。列見出しの無いグリッド表示でも使えます。
+> 撮影日時・タイトルなどのメタデータでの並べ替えは、ポップアップの「メタデータ」の中にあります
+> （列を表示していなくても選べます）。次の / 前の基準へ切り替えるコマンドはメタデータを通りません。
 > 例えば `[keybindings]` に `"Ctrl+Shift+Down" = "sort-next-role"` と書くと、キー 1 つで次の基準へ
 > 切り替えられます。このとき一覧の `Ctrl+Shift+↓`（`Shift+↓` と同じ範囲選択）は使えなくなるので、
 > 範囲選択は `Shift+↓` で行ってください。

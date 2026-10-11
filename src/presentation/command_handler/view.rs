@@ -158,6 +158,42 @@ dispatch_commands! {
         ViewSettingsController::set_sort_role(state, SortRole::Type);
     }
 
+    menu::IDM_VIEW_SORT_DATE_TAKEN => {
+        use crate::application::item_model::SortRole;
+        use crate::domain::item_metadata::MetadataField;
+        ViewSettingsController::set_sort_role(state, SortRole::Metadata(MetadataField::DateTaken));
+    }
+
+    menu::IDM_VIEW_SORT_DIMENSIONS => {
+        use crate::application::item_model::SortRole;
+        use crate::domain::item_metadata::MetadataField;
+        ViewSettingsController::set_sort_role(state, SortRole::Metadata(MetadataField::Dimensions));
+    }
+
+    menu::IDM_VIEW_SORT_TITLE => {
+        use crate::application::item_model::SortRole;
+        use crate::domain::item_metadata::MetadataField;
+        ViewSettingsController::set_sort_role(state, SortRole::Metadata(MetadataField::Title));
+    }
+
+    menu::IDM_VIEW_SORT_ARTIST => {
+        use crate::application::item_model::SortRole;
+        use crate::domain::item_metadata::MetadataField;
+        ViewSettingsController::set_sort_role(state, SortRole::Metadata(MetadataField::Artist));
+    }
+
+    menu::IDM_VIEW_SORT_ALBUM => {
+        use crate::application::item_model::SortRole;
+        use crate::domain::item_metadata::MetadataField;
+        ViewSettingsController::set_sort_role(state, SortRole::Metadata(MetadataField::Album));
+    }
+
+    menu::IDM_VIEW_SORT_PAGES => {
+        use crate::application::item_model::SortRole;
+        use crate::domain::item_metadata::MetadataField;
+        ViewSettingsController::set_sort_role(state, SortRole::Metadata(MetadataField::PageCount));
+    }
+
     menu::IDM_VIEW_SORT_ASCENDING => {
         ViewSettingsController::set_sort_descending(state, false);
     }
@@ -199,6 +235,60 @@ dispatch_commands! {
         ViewSettingsController::toggle_secondary_sort(
             state,
             crate::application::item_model::SortRole::Type,
+        );
+    }
+
+    menu::IDM_VIEW_SORT_THEN_DATE_TAKEN => {
+        ViewSettingsController::toggle_secondary_sort(
+            state,
+            crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::DateTaken,
+            ),
+        );
+    }
+
+    menu::IDM_VIEW_SORT_THEN_DIMENSIONS => {
+        ViewSettingsController::toggle_secondary_sort(
+            state,
+            crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::Dimensions,
+            ),
+        );
+    }
+
+    menu::IDM_VIEW_SORT_THEN_TITLE => {
+        ViewSettingsController::toggle_secondary_sort(
+            state,
+            crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::Title,
+            ),
+        );
+    }
+
+    menu::IDM_VIEW_SORT_THEN_ARTIST => {
+        ViewSettingsController::toggle_secondary_sort(
+            state,
+            crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::Artist,
+            ),
+        );
+    }
+
+    menu::IDM_VIEW_SORT_THEN_ALBUM => {
+        ViewSettingsController::toggle_secondary_sort(
+            state,
+            crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::Album,
+            ),
+        );
+    }
+
+    menu::IDM_VIEW_SORT_THEN_PAGES => {
+        ViewSettingsController::toggle_secondary_sort(
+            state,
+            crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::PageCount,
+            ),
         );
     }
 
