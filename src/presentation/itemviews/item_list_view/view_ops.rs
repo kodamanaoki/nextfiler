@@ -393,6 +393,17 @@ impl ItemListView {
         model.for_each_unfiltered(f);
     }
 
+    /// フィルターを無視した全項目を安定 ID（source index）つきで回す（#1385）。
+    pub fn for_each_unfiltered_item_with_id(&self, f: &mut dyn FnMut(usize, &FileItem)) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let Some(model) = state.model.as_deref() else {
+            return;
+        };
+        model.for_each_unfiltered_with_id(f);
+    }
+
     pub fn for_each_item(&self, f: &mut dyn FnMut(usize, usize, &FileItem)) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;

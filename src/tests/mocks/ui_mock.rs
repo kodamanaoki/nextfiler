@@ -339,7 +339,30 @@ impl ListViewOperation for MockListView {
         let base = *self.stable_id_base.lock().unwrap();
         (index < self.model_items.lock().unwrap().len()).then(|| index + base)
     }
+    fn for_each_unfiltered_item_with_id(&self, f: &mut dyn FnMut(usize, &FileItem)) {
+        // フィルターで隠れた行も渡す。実モデルがあればその安定 ID（source index）で、無ければ
+        // `set_model` 時の全項目を表示 index + `stable_id_base` で渡す。
+        if let Some(model) = self.real_model.lock().unwrap().as_deref() {
+            model.for_each_unfiltered_with_id(f);
+            return;
+        }
+        let base = *self.stable_id_base.lock().unwrap();
+        for (i, item) in self.unfiltered_items.lock().unwrap().iter().enumerate() {
+            f(i + base, item);
+        }
+    }
     fn for_each_item(&self, f: &mut dyn FnMut(usize, usize, &FileItem)) {
+        // 即時フィルター中は実モデルの可視行だけを渡す（実ビューと同じ。#1385）。
+        if *self.filtered.lock().unwrap()
+            && let Some(model) = self.real_model.lock().unwrap().as_deref()
+        {
+            for i in 0..model.count() {
+                if let (Some(id), Some(item)) = (model.stable_id(i), model.item_at(i)) {
+                    f(i, id, item);
+                }
+            }
+            return;
+        }
         // 安定 ID（実モデルの source index 相当）は表示 index + `stable_id_base` で渡す。
         let base = *self.stable_id_base.lock().unwrap();
         for (i, item) in self.model_items.lock().unwrap().iter().enumerate() {
@@ -353,6 +376,15 @@ impl ListViewOperation for MockListView {
             .lock()
             .unwrap()
             .push(format!("set_filter({query:?})"));
+        if let Some(flat) = self
+            .real_model
+            .lock()
+            .unwrap()
+            .as_deref_mut()
+            .and_then(|m| m.as_flat_mut())
+        {
+            flat.set_filter(query);
+        }
         *self.filtered.lock().unwrap() = query.map(str::trim).is_some_and(|q| !q.is_empty());
     }
     fn filter_active(&self) -> bool {

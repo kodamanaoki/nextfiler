@@ -124,7 +124,8 @@ pub struct ViewProperties {
     /// 表示モード（"details" / "grid" 等）。将来 #535 が使用。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_mode: Option<String>,
-    /// ソート基準（"name" / "size" / "modified" / "type"）。
+    /// ソート基準（"name" / "size" / "modified" / "created" / "type" / メタデータ列 #1385 の
+    /// "date_taken" / "dimensions" / "title" / "artist" / "album" / "pages"）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort_role: Option<String>,
     /// ソートが降順か。
@@ -147,7 +148,8 @@ pub struct ViewProperties {
     /// グリッド表示のアイコンサイズ段（"medium" / "large" / "extra-large"）。#883 が使用。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_size: Option<String>,
-    /// グループ表示の基準（"name" / "size" / "modified" / "type"）。#880 が使用。
+    /// グループ表示の基準（"name" / "size" / "modified" / "created" / "type"）。#880 が使用。
+    /// メタデータの基準（#1385）はグループ化できず、解決時に「グループ化なし」へ倒す。
     ///
     /// `sort_role` と同じ文字列空間（`SortRole::as_config_str`）を使う。キーが無い＝グループ化
     /// しない、が既定。折りたたみ状態は保存しない（一覧を開き直せば全展開）。

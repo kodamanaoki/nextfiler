@@ -455,6 +455,17 @@ pub trait ItemModel {
         }
     }
 
+    /// [`for_each_unfiltered`](Self::for_each_unfiltered) に安定 ID（source index）を添えた版（#1385）。
+    /// 全件走査はフィルターで隠れた行にも値を載せる必要がある（並びはフィルターと無関係な
+    /// モデル全体の順序）。既定はフィルター非対応につき可視分を安定 ID つきで辿る。
+    fn for_each_unfiltered_with_id(&self, f: &mut dyn FnMut(usize, &FileItem)) {
+        for index in 0..self.count() {
+            if let (Some(id), Some(item)) = (self.stable_id(index), self.item_at(index)) {
+                f(id, item);
+            }
+        }
+    }
+
     /// 現在のソートロール（多段ソートでは主キーの基準）。
     fn sort_role(&self) -> SortRole;
 
@@ -1787,6 +1798,12 @@ impl ItemModel for FileItemModel {
         // `view`（フィルター後）ではなく `order`（生存中の全項目）を辿る（#861）。
         for &src_idx in &self.order {
             f(&self.items[src_idx]);
+        }
+    }
+
+    fn for_each_unfiltered_with_id(&self, f: &mut dyn FnMut(usize, &FileItem)) {
+        for &src_idx in &self.order {
+            f(src_idx, &self.items[src_idx]);
         }
     }
 

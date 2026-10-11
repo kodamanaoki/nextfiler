@@ -109,7 +109,8 @@ impl MetadataSortController {
         }
         let current = tab.navigator.get_current_path().clone();
         let mut targets: Vec<MetadataScanTarget> = Vec::new();
-        lv.for_each_item(&mut |_index, stable_id, item| {
+        // フィルターに依らず全項目を見る（並びはフィルターと無関係なモデル全体の順序）。
+        lv.for_each_unfiltered_item_with_id(&mut |stable_id, item| {
             if !unscanned.contains(&stable_id) {
                 return;
             }
@@ -139,7 +140,7 @@ impl MetadataSortController {
     ///
     /// 捨てるもの: `Tab.metadata_scan` が `job_id` と一致しない結果（移動・タブを閉じた後・
     /// キャンセル済み）、走査中に更新された項目（今のモデルの `last_modified` が投入時と違う）、
-    /// 今のモデルに無い／見えていない ID。更新された項目は未走査のまま残り、最後の
+    /// 今のモデルに無い ID（即時フィルターで隠れた行は、フィルターに依らず走査対象で結果も載る）。更新された項目は未走査のまま残り、最後の
     /// [`ensure_sort_metadata`](Self::ensure_sort_metadata) が読み直す。
     pub(crate) fn handle_scanned(state: &mut WindowState, completion: MetadataScanCompletion) {
         let MetadataScanCompletion {
@@ -178,7 +179,7 @@ impl MetadataSortController {
             };
             // 今のモデル上の更新日時。走査を投入した時点と違う項目は、走査中に更新されている。
             let mut now: HashMap<usize, Option<std::time::SystemTime>> = HashMap::new();
-            lv.for_each_item(&mut |_index, stable_id, item| {
+            lv.for_each_unfiltered_item_with_id(&mut |stable_id, item| {
                 now.insert(stable_id, item.last_modified);
             });
             let accepted: Vec<_> = results
@@ -503,6 +504,48 @@ mod tests {
             vec!["a.txt", "b.txt", "a.txt"],
             "2 回目は a.txt だけを読む"
         );
+    }
+
+    /// 即時フィルターで隠れていたファイルも走査され、値が載り、フィルター解除後に値順の位置にいる。
+    ///
+    /// 落ちる条件: 走査対象や結果の照合を可視行（`for_each_item`）で組む——隠れた行は「値なし」の
+    /// まま末尾に残り、解除しても値順にならない。
+    #[test]
+    fn hidden_by_filter_files_are_scanned_too() {
+        let mut f = Fixture::new(
+            vec![file("a.txt", 10), file("b.jpg", 20), file("c.txt", 30)],
+            &[("a.txt", "Z"), ("b.jpg", "A"), ("c.txt", "M")],
+            false,
+        );
+        // *.jpg だけを見せる（a.txt と c.txt が隠れる）。
+        f.state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .unwrap()
+            .set_filter(Some("*.jpg"));
+        f.request(SortSpec::single(TITLE, false));
+        wait_until_jobs_idle(&f.state);
+        let completion = f.probe.take_done().pop().expect("完了通知");
+        let mut asked = f.probe.asked();
+        asked.sort();
+        assert_eq!(asked, vec!["a.txt", "b.jpg", "c.txt"], "隠れた行も読む");
+
+        MetadataSortController::handle_scanned(&mut f.state, completion);
+
+        assert!(f.unscanned().is_empty(), "隠れた行にも値が載る");
+        f.state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .unwrap()
+            .set_filter(None);
+        assert_eq!(
+            f.names(),
+            vec!["b.jpg", "c.txt", "a.txt"],
+            "解除後はタイトルの昇順"
+        );
+        assert_eq!(f.tab().metadata_scan, None, "読み直しも起きない");
     }
 
     /// タブを閉じると、そのタブの走査が取り消される（通知は出ない）。

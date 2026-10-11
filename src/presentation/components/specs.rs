@@ -531,6 +531,9 @@ pub trait ListViewOperation {
     /// 「表示中の行」ではなく「フォルダーに実在する項目」でなければならないため、`for_each_item`
     /// とは別の入口にしてある。既定 no-op。
     fn for_each_unfiltered_item(&self, _f: &mut dyn FnMut(&FileItem)) {}
+    /// フィルターを無視した全項目を安定 ID つきで回す（#1385）。メタデータの全件走査は、即時
+    /// フィルターで隠れた行にも値を載せる。既定 no-op。
+    fn for_each_unfiltered_item_with_id(&self, _f: &mut dyn FnMut(usize, &FileItem)) {}
     /// 即時フィルター（#642）の照合語を適用する。非該当行を隠し選択は安定 ID で追従する。
     /// `query` が空 / `None` で解除。フラットモデル以外では no-op。既定 no-op。
     fn set_filter(&self, _query: Option<&str>) {}
