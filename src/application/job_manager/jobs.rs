@@ -3382,6 +3382,77 @@ impl FileJob for RoleResolveJob {
     }
 }
 
+// ─── MetadataScanJob (Concurrent レーン) ─────────────────────────────────
+// ソート指定にメタデータロールが含まれるとき、表示中フォルダーの未走査ファイルを全件読む（#1385）。
+// 可視範囲だけの解決（`RoleResolveJob`）では画面外の値が無く並べられないため。結果は項目ごとに
+// 配らず、**完了時に 1 回だけ**専用の `MetadataScanNotifier` 経由で UI へ送る。
+
+/// メタデータ走査の 1 対象。
+#[derive(Clone, Debug)]
+pub struct MetadataScanTarget {
+    /// 一覧モデルの安定 ID（source index）。
+    pub stable_id: usize,
+    pub item: RoleItem,
+    /// 投入時点のモデル上の更新日時。結果に写して返し、適用時の陳腐化判定に使う。
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// メタデータ全件走査ジョブ。Concurrent レーンで `thread::spawn` 実行される。
+///
+/// 各対象を `resolver` で `RoleKind::Metadata` として解決し、**項目ごとにキャンセルを確認**する。
+/// 解決に失敗した項目も「値なし」として結果に含める（含めないと未走査のまま残り、完了のたびに
+/// 再走査が投入され続ける）。キャンセルされたら何も通知しない。
+pub struct MetadataScanJob {
+    pub view_id: ViewId,
+    pub targets: Vec<MetadataScanTarget>,
+    pub resolver: Arc<dyn RoleResolver>,
+    pub notifier: Arc<dyn super::MetadataScanNotifier>,
+}
+
+impl FileJob for MetadataScanJob {
+    fn op_type(&self) -> usize {
+        file_op::METADATA_SCAN
+    }
+
+    /// 進捗ダイアログを伴わない読み取り系ジョブなので Concurrent レーンで実行する。
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let cancelled = || {
+            ctx.cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let mut results = Vec::with_capacity(self.targets.len());
+        for target in &self.targets {
+            if cancelled() {
+                return Ok(());
+            }
+            let metadata = match self.resolver.resolve(&target.item, RoleKind::Metadata) {
+                Ok(crate::application::roles_updater::RoleValue::Metadata(value)) => value,
+                _ => None,
+            };
+            results.push(super::MetadataScanResult {
+                stable_id: target.stable_id,
+                modified: target.modified,
+                metadata,
+            });
+        }
+        // 最後の項目の解決中に取り消された結果も捨てる。
+        if cancelled() {
+            return Ok(());
+        }
+        self.notifier
+            .notify_metadata_scanned(super::MetadataScanCompletion {
+                job_id: ctx.job_id,
+                view_id: self.view_id,
+                results,
+            });
+        Ok(())
+    }
+}
+
 // ─── SortJob (Concurrent レーン) ──────────────────────────────────────────
 // 列ヘッダー再ソートの並べ替えを JobManager の Concurrent レーンで実行する（#540 Phase 2b 経路B）。
 // 重い `order.sort_by(key_cmp)` を UI スレッドから外す。結果（新しい表示順）は execute の戻り値では

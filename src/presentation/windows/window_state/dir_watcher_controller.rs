@@ -1,5 +1,8 @@
 use super::WindowState;
-use super::{NavigationController, RolesController, StatusUiController, TreeController};
+use super::{
+    MetadataSortController, NavigationController, RolesController, StatusUiController,
+    TreeController,
+};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::ListDiff;
 use windows::Win32::Foundation::HWND;
@@ -1162,6 +1165,18 @@ impl DirWatcherController {
             .unwrap_or_default();
         RolesController::submit_role_jobs(state, view_id, None, viewport);
 
+        // 差分で増えた・更新されたファイルは未走査として入る。メタデータで並べているなら、バッチの
+        // 後に 1 回だけ走査を起こす（1 件ごとには起こさない, #1385）。
+        if let Some(tab_index) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|p| p.active_tab_index())
+        {
+            MetadataSortController::ensure_sort_metadata(state, pane_index, tab_index);
+        }
+
         if pane_index == state.ui.pane_manager.active_pane_index() {
             StatusUiController::update_ui_state(state);
             StatusUiController::update_status_bar(state);
@@ -1514,6 +1529,18 @@ impl DirWatcherController {
             .map(|lv| lv.viewport_range())
             .unwrap_or_default();
         RolesController::submit_role_jobs(state, view_id, None, viewport);
+
+        // 差分で増えた・更新されたファイルは未走査として入る。メタデータで並べているなら、バッチの
+        // 後に 1 回だけ走査を起こす（1 件ごとには起こさない, #1385）。
+        if let Some(tab_index) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|p| p.active_tab_index())
+        {
+            MetadataSortController::ensure_sort_metadata(state, pane_index, tab_index);
+        }
 
         if pane_index == state.ui.pane_manager.active_pane_index() {
             StatusUiController::update_ui_state(state);
@@ -2514,6 +2541,73 @@ mod tests {
             list_diff_for_event(FsEvent::Added("gone.txt".into()), dir, &stats, &v),
             EventDiff::Fallback
         ));
+    }
+
+    /// メタデータで並べている一覧へ監視差分で増えたファイルは、**バッチの後に 1 本だけ**走査へ
+    /// 投入される（#1385）。
+    ///
+    /// 落ちる条件: 差分の後で走査を起こさない（増えたファイルが未走査のまま末尾に並ぶ）／1 件ごとに
+    /// 起こす（最初の 1 件だけで走査が出て、残りは飛行中の判定に弾かれて次の機会まで読まれない——
+    /// 走査が 1 本・対象 2 件になっていることを完了通知の件数で見る）。
+    #[test]
+    fn watcher_diff_triggers_rescan_of_new_files() {
+        use crate::application::item_model::{SortRole, SortSpec};
+        use crate::domain::item_metadata::MetadataField;
+        use crate::presentation::windows::window_state::ViewSettingsController;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            ScanProbe, attach_scan_probe, mk_item, wait_until_jobs_idle,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let (mut state, _fs) = watchable_state();
+        let probe = ScanProbe::new(&[("a.txt", "A"), ("b.txt", "B")], false);
+        attach_scan_probe(&mut state, &probe);
+        let host = attach_real_list_view(&mut state, vec![mk_item("a.txt"), mk_item("b.txt")]);
+        let title = SortRole::Metadata(MetadataField::Title);
+
+        // メタデータで並べる。最初の走査で既存の 2 件を走査済みにする。
+        ViewSettingsController::request_sort(&mut state, 0, SortSpec::single(title, false));
+        wait_until_jobs_idle(&state);
+        let first = probe.take_done().pop().expect("最初の走査の完了");
+        crate::presentation::windows::window_state::MetadataSortController::handle_scanned(
+            &mut state, first,
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab().metadata_scan,
+            None,
+            "前提: 既存の 2 件は走査済み"
+        );
+
+        // 監視差分で 2 件増える。
+        let stats = stats_for("C:\\", &["c.txt", "d.txt"]);
+        DirWatcherController::apply_list_events(
+            &mut state,
+            0,
+            std::path::Path::new("C:\\"),
+            vec![
+                FsEvent::Added("c.txt".into()),
+                FsEvent::Added("d.txt".into()),
+            ],
+            &stats,
+        );
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .metadata_scan
+                .is_some(),
+            "差分のバッチの後で走査が投入される"
+        );
+        wait_until_jobs_idle(&state);
+        let done = probe.take_done();
+        assert_eq!(done.len(), 1, "走査は 1 本だけ");
+        let mut names: Vec<String> = probe.asked().into_iter().skip(2).collect();
+        names.sort();
+        assert_eq!(names, vec!["c.txt", "d.txt"], "増えた 2 件をまとめて読む");
+        assert_eq!(done[0].results.len(), 2);
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
     }
 
     // ---- 監視イベントの per-item stat を UI スレッドから外す (#1206) ----------

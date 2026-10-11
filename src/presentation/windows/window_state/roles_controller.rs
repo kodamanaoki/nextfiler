@@ -34,6 +34,21 @@ pub(crate) fn resolves_as_virtual(path: &Path) -> bool {
         || crate::infrastructure::win32_path::has_shell_unaddressable_component(path)
 }
 
+/// 1 項目のメタデータ（#1385）を、6 列すべてのセルテキスト側テーブルへ配る。値の無い列は空文字で、
+/// エントリを作らない扱いの空セルになる。
+///
+/// 可視範囲の解決結果（[`RolesController::handle_role_resolved`]）と全件走査の結果
+/// （`MetadataSortController::handle_scanned`）が**同じ関数を通る**ための共有点。
+pub(crate) fn apply_metadata_cells(
+    lv: &dyn crate::presentation::components::specs::ListViewOperation,
+    stable_id: usize,
+    metadata: Option<&crate::domain::item_metadata::ItemMetadata>,
+) {
+    for (column, field) in crate::presentation::itemviews::columns::METADATA_COLUMNS {
+        lv.apply_resolved_cell_text(stable_id, column, metadata_cell_text(field, metadata));
+    }
+}
+
 /// ビューの 1 行から、解決層へ登録する [`RoleItem`](crate::application::roles_updater::RoleItem)
 /// を作る。セクション見出しの一覧（クラウド `cloud://` #656 / タグ `tag://` #1318）の行は
 /// SVG アイコン適用済みなので `None`（解決対象外。フォルダーアイコンで上書きされるのを防ぐ）。
@@ -47,7 +62,7 @@ pub(crate) fn resolves_as_virtual(path: &Path) -> bool {
 ///
 /// `thumb_size` はこのビューのサムネイル要求サイズ（実 px, #883）。同じ一覧の中でサイズが混ざると
 /// 行ごとに解像度が変わるため、`is_virtual` と同じくここを唯一の決定点にする。
-fn build_role_item(
+pub(crate) fn build_role_item(
     stable_id: usize,
     item: &crate::domain::FileItem,
     current: &crate::domain::virtual_path::VirtualPath,
@@ -698,14 +713,7 @@ impl RolesController {
                     crate::application::roles_updater::RoleKind::Metadata,
                     crate::application::roles_updater::RoleValue::Metadata(metadata),
                 ) => {
-                    for (column, field) in crate::presentation::itemviews::columns::METADATA_COLUMNS
-                    {
-                        lv.apply_resolved_cell_text(
-                            index,
-                            column,
-                            metadata_cell_text(field, metadata.as_deref()),
-                        );
-                    }
+                    apply_metadata_cells(lv.as_ref(), index, metadata.as_deref());
                     Vec::new()
                 }
                 // kind と value の不整合（フォールバック等）は破棄。
@@ -729,6 +737,9 @@ impl RolesController {
         state: &mut WindowState,
         view_id: crate::application::roles_updater::ViewId,
     ) {
+        // メタデータ全件走査（#1385）も同じタブの後始末。タブが既に取り除かれた経路では呼び出し側が
+        // 取り除く前に `cancel_for_view` を呼ぶ。
+        super::MetadataSortController::cancel_for_view(state, view_id);
         let Some(jm) = state.services.job_manager.as_ref() else {
             state.ui.roles_updater.clear(view_id, |_| {});
             return;

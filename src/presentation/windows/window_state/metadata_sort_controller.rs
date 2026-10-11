@@ -1,0 +1,558 @@
+//! メタデータ列（#1385）で並べ替えるための全件走査。
+//!
+//! 可視範囲だけの解決（`RoleKind::Metadata` を `RolesController` が投入する経路）では、画面外の行に
+//! 値が無く並べられない。ソート指定にメタデータロールが含まれるときは、表示中フォルダーの
+//! 未走査ファイルを `MetadataScanJob`（Concurrent レーン）で背景に全件読み、**完了時に 1 回だけ**
+//! [`AppMessage::MetadataScanned`] で受け取って比較キーとセル表示の両方へ配る。途中で小分けに
+//! 配らないのは、走査中に一覧が並び替わり続けるのを避けるため。
+//!
+//! 走査を起こすのは [`MetadataSortController::ensure_sort_metadata`] ただ 1 つで、入口は 3 つ:
+//! ソートの要求（`ViewSettingsController::request_sort`）、列挙完了（保存済みソートがメタデータ）、
+//! 監視差分のバッチ後。ストリーミングの途中バッチからは呼ばない（#533: 列挙の途中のモデルへ
+//! 値を当てない）。
+//!
+//! 一覧のモデルが別物に置き換わる経路（`ListViewOperation::set_model`）では必ず
+//! [`MetadataSortController::cancel_slot`] で飛行中の走査を捨てる——結果の安定 ID は走査を
+//! 投入したモデルのもので、新しいモデルでは別の項目を指す。
+//!
+//! [`AppMessage::MetadataScanned`]: crate::presentation::windows::main_window::app_message::AppMessage::MetadataScanned
+
+use super::WindowState;
+use super::roles_controller::{apply_metadata_cells, build_role_item};
+use crate::application::job_manager::{
+    JobId, JobManager, MetadataScanCompletion, MetadataScanTarget,
+};
+use crate::application::roles_updater::ViewId;
+use crate::presentation::windows::window_state::RolesController;
+use std::collections::{HashMap, HashSet};
+
+pub struct MetadataSortController;
+
+impl MetadataSortController {
+    /// `slot`（`Tab.metadata_scan`）の飛行中の走査をキャンセルして空にする。
+    ///
+    /// ペインを可変借用したまま呼べるよう、`Tab` ではなくそのフィールドと `JobManager` を受ける
+    /// （`state.services` と `state.ui` は別フィールドなので同時に借りられる）。
+    pub(crate) fn cancel_slot(slot: &mut Option<JobId>, job_manager: Option<&JobManager>) {
+        if let Some(job_id) = slot.take()
+            && let Some(jm) = job_manager
+        {
+            jm.request_cancel(job_id);
+        }
+    }
+
+    /// `(pane_index, tab_index)` のタブの飛行中の走査をキャンセルする。
+    pub(crate) fn cancel_for_tab(state: &mut WindowState, pane_index: usize, tab_index: usize) {
+        let jm = state.services.job_manager.as_ref();
+        if let Some(tab) = state
+            .ui
+            .pane_manager
+            .panes
+            .get_mut(pane_index)
+            .and_then(|p| p.tabs.get_mut(tab_index))
+        {
+            Self::cancel_slot(&mut tab.metadata_scan, jm);
+        }
+    }
+
+    /// `view_id` を持つタブの飛行中の走査をキャンセルする。タブ／ペインを閉じる経路用。
+    /// タブが既に取り除かれていれば何もしない（結果は `handle_scanned` が view_id 不明で捨てる）。
+    pub(crate) fn cancel_for_view(state: &mut WindowState, view_id: ViewId) {
+        let jm = state.services.job_manager.as_ref();
+        if let Some(tab) = state
+            .ui
+            .pane_manager
+            .panes
+            .iter_mut()
+            .flat_map(|p| p.tabs.iter_mut())
+            .find(|t| t.view_id == view_id)
+        {
+            Self::cancel_slot(&mut tab.metadata_scan, jm);
+        }
+    }
+
+    /// `(pane_index, tab_index)` のタブの一覧が**メタデータで並べられるべき**なのに値が揃っていない
+    /// とき、未走査のファイルを全件走査へ投入する。
+    ///
+    /// 投入するのは、ソート指定（主キーか副キー）がメタデータロールで、未走査の行があり、かつ
+    /// そのタブに飛行中の走査が無いときだけ。ストリーミング列挙の最中は投入しない。
+    pub(crate) fn ensure_sort_metadata(
+        state: &mut WindowState,
+        pane_index: usize,
+        tab_index: usize,
+    ) {
+        let Some(jm) = state.services.job_manager.as_ref() else {
+            return;
+        };
+        let Some(tab) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|p| p.tabs.get(tab_index))
+        else {
+            return;
+        };
+        if tab.metadata_scan.is_some() || tab.streaming_listing.is_some() {
+            return;
+        }
+        let Some(lv) = tab.list_view.as_ref() else {
+            return;
+        };
+        // 要求済みのソートを見る（背景ソートの飛行中は、モデルの指定がまだ古い）。
+        if !lv.current_sort().has_metadata_role() {
+            return;
+        }
+        let unscanned: HashSet<usize> = lv.unscanned_metadata_ids().into_iter().collect();
+        if unscanned.is_empty() {
+            return;
+        }
+        let current = tab.navigator.get_current_path().clone();
+        let mut targets: Vec<MetadataScanTarget> = Vec::new();
+        lv.for_each_item(&mut |_index, stable_id, item| {
+            if !unscanned.contains(&stable_id) {
+                return;
+            }
+            // サムネイルの要求サイズはメタデータの解決に関係しない（0 以下＝既定）。
+            if let Some(role) = build_role_item(stable_id, item, &current, 0) {
+                targets.push(MetadataScanTarget {
+                    stable_id,
+                    item: role,
+                    modified: item.last_modified,
+                });
+            }
+        });
+        if targets.is_empty() {
+            return;
+        }
+        let view_id = tab.view_id;
+        let job_id = jm.request_metadata_scan(
+            view_id,
+            targets,
+            state.services.metadata_resolver.clone(),
+            state.services.metadata_scan_notifier.clone(),
+        );
+        state.ui.pane_manager.panes[pane_index].tabs[tab_index].metadata_scan = Some(job_id);
+    }
+
+    /// 走査の完了（`AppMessage::MetadataScanned`）を受けて、結果を比較キーとセル表示へ配る。
+    ///
+    /// 捨てるもの: `Tab.metadata_scan` が `job_id` と一致しない結果（移動・タブを閉じた後・
+    /// キャンセル済み）、走査中に更新された項目（今のモデルの `last_modified` が投入時と違う）、
+    /// 今のモデルに無い／見えていない ID。更新された項目は未走査のまま残り、最後の
+    /// [`ensure_sort_metadata`](Self::ensure_sort_metadata) が読み直す。
+    pub(crate) fn handle_scanned(state: &mut WindowState, completion: MetadataScanCompletion) {
+        let MetadataScanCompletion {
+            job_id,
+            view_id,
+            results,
+        } = completion;
+
+        let Some((pane_index, tab_index)) = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .enumerate()
+            .find_map(|(pi, pane)| {
+                pane.tabs
+                    .iter()
+                    .position(|t| t.view_id == view_id)
+                    .map(|ti| (pi, ti))
+            })
+        else {
+            return;
+        };
+        {
+            let tab = &mut state.ui.pane_manager.panes[pane_index].tabs[tab_index];
+            if tab.metadata_scan != Some(job_id) {
+                return;
+            }
+            tab.metadata_scan = None;
+        }
+
+        let reordered = {
+            let tab = &state.ui.pane_manager.panes[pane_index].tabs[tab_index];
+            let Some(lv) = tab.list_view.as_ref() else {
+                return;
+            };
+            // 今のモデル上の更新日時。走査を投入した時点と違う項目は、走査中に更新されている。
+            let mut now: HashMap<usize, Option<std::time::SystemTime>> = HashMap::new();
+            lv.for_each_item(&mut |_index, stable_id, item| {
+                now.insert(stable_id, item.last_modified);
+            });
+            let accepted: Vec<_> = results
+                .into_iter()
+                .filter(|r| now.get(&r.stable_id) == Some(&r.modified))
+                .map(|r| (r.stable_id, r.metadata))
+                .collect();
+            if accepted.is_empty() {
+                None
+            } else {
+                // 表示（6 列のセル）。可視範囲の解決と同じ関数を通す。
+                for (stable_id, metadata) in &accepted {
+                    apply_metadata_cells(lv.as_ref(), *stable_id, metadata.as_deref());
+                }
+                // 比較キー。並びが変わったら true。
+                Some(lv.apply_item_metadata(&accepted))
+            }
+        };
+
+        if let Some(reordered) = reordered {
+            // 世代は並び替えが起きたかに関わらず進める。5 万件超で背景ソート（#540 経路B）が飛行中だと、
+            // そのジョブは値を載せる前のキーのスナップショットで並べており、据え置くと計算を反映しない
+            // order がモデルへ被さる（`FolderSizeController::apply_to_size_column` と同じ扱い）。
+            state.ui.pane_manager.panes[pane_index].tabs[tab_index].bump_sort_generation();
+            let is_active = state.ui.pane_manager.panes[pane_index].active_tab_index() == tab_index;
+            if reordered && is_active {
+                // 表示順が変わったので解決層の並びも取り直す（`apply_sort_sync` と同じ後始末）。
+                RolesController::seed_roles_updater_for_pane(state, pane_index);
+            }
+        }
+
+        // 走査中に増えた未走査分（監視差分・更新された項目）を拾う。
+        Self::ensure_sort_metadata(state, pane_index, tab_index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::item_model::{ItemModel, SortRole, SortSpec};
+    use crate::application::job_manager::MetadataScanResult;
+    use crate::domain::file_system::{FileItem, FileType};
+    use crate::domain::item_metadata::{ItemMetadata, MetadataField};
+    use crate::presentation::itemviews::columns;
+    use crate::presentation::windows::window_state::DirectoryListingController;
+    use crate::presentation::windows::window_state::ViewSettingsController;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        ScanProbe, attach_scan_probe, create_test_state, wait_until_jobs_idle,
+    };
+    use crate::tests::mocks::MockListView;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    const TITLE: SortRole = SortRole::Metadata(MetadataField::Title);
+    const ARTIST: SortRole = SortRole::Metadata(MetadataField::Artist);
+
+    fn file(name: &str, secs: u64) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!(r"C:\{name}")),
+            FileType::File,
+            0,
+            Some(UNIX_EPOCH + Duration::from_secs(secs)),
+            0,
+        )
+    }
+
+    fn dir(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!(r"C:\{name}")),
+            FileType::Directory,
+            0,
+            Some(UNIX_EPOCH + Duration::from_secs(1)),
+            0,
+        )
+    }
+
+    /// モックの実モデルと 6 列のセルを、`Box` へ入れた後も覗くための観測ハンドル。
+    struct Fixture {
+        state: WindowState,
+        probe: Arc<ScanProbe>,
+        model: Arc<Mutex<Option<Box<dyn ItemModel>>>>,
+        cells: crate::presentation::windows::window_state::pane_test_support::CellTextsHandle,
+    }
+
+    impl Fixture {
+        /// `items` を列挙完了の経路（`apply_items_to_pane`）で載せた、実 `JobManager` つきの状態。
+        fn new(items: Vec<FileItem>, titles: &[(&str, &str)], gated: bool) -> Self {
+            let mut state = create_test_state();
+            let mock = MockListView::new();
+            let model = mock.real_model.clone();
+            let cells = mock.cell_texts.clone();
+            state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+            let probe = ScanProbe::new(titles, gated);
+            attach_scan_probe(&mut state, &probe);
+            DirectoryListingController::apply_items_to_pane(&mut state, 0, items, None, true)
+                .expect("apply_items_to_pane should succeed");
+            Self {
+                state,
+                probe,
+                model,
+                cells,
+            }
+        }
+
+        fn tab(&self) -> &crate::presentation::windows::window_state::tab::Tab {
+            self.state.ui.pane_manager.panes[0].active_tab()
+        }
+
+        fn request(&mut self, spec: SortSpec) {
+            ViewSettingsController::request_sort(&mut self.state, 0, spec);
+        }
+
+        /// 実モデルの表示順の名前。
+        fn names(&self) -> Vec<String> {
+            let guard = self.model.lock().unwrap();
+            let model = guard.as_deref().expect("model");
+            (0..model.count())
+                .filter_map(|i| model.item_at(i).map(|it| it.name.clone()))
+                .collect()
+        }
+
+        fn unscanned(&self) -> Vec<usize> {
+            self.model
+                .lock()
+                .unwrap()
+                .as_deref()
+                .and_then(|m| m.as_flat())
+                .map(|f| f.unscanned_metadata_ids())
+                .unwrap_or_default()
+        }
+
+        fn cell(&self, id: usize, column: columns::ColumnId) -> Option<String> {
+            self.cells.lock().unwrap().get(&(id, column)).cloned()
+        }
+    }
+
+    /// メタデータでソートすると走査が 1 本投入され、連続で要求しても 2 本目は出ない。名前ソートでは
+    /// 出ない。ディレクトリは対象に入らない（作成時から走査済み）。
+    ///
+    /// 落ちる条件: 入口（`request_sort`）が呼ばない／飛行中の判定が無い（2 回目の要求で JobId が
+    /// 替わり、ファイルが 2 度解決される）／ソート指定を見ない（名前ソートでも投入される）。
+    #[test]
+    fn request_sort_by_metadata_submits_one_scan() {
+        let mut f = Fixture::new(
+            vec![
+                file("a.txt", 10),
+                file("b.txt", 20),
+                dir("sub"),
+                file("c.txt", 30),
+            ],
+            &[],
+            false,
+        );
+
+        f.request(SortSpec::single(SortRole::Name, true));
+        assert_eq!(f.tab().metadata_scan, None, "名前ソートでは走査しない");
+
+        f.request(SortSpec::single(TITLE, false));
+        let first = f.tab().metadata_scan.expect("メタデータソートで走査が出る");
+        f.request(SortSpec::single(ARTIST, false));
+        assert_eq!(
+            f.tab().metadata_scan,
+            Some(first),
+            "飛行中に再び要求しても 2 本目は出ない"
+        );
+
+        wait_until_jobs_idle(&f.state);
+        let mut asked = f.probe.asked();
+        asked.sort();
+        assert_eq!(
+            asked,
+            vec!["a.txt", "b.txt", "c.txt"],
+            "未走査のファイルだけを 1 度ずつ読む（ディレクトリは読まない）"
+        );
+        let done = f.probe.take_done();
+        assert_eq!(done.len(), 1, "完了通知は 1 回だけ");
+        assert_eq!(done[0].job_id, first);
+    }
+
+    /// 走査結果で並びが値順になり、6 列のセルが埋まり、世代が進む。
+    ///
+    /// 落ちる条件: 比較キーへ載せない（並びが変わらない）／セルへ配らない／世代を進めない（飛行中の
+    /// 背景ソートの結果が値の載る前の order のまま被さる）。
+    #[test]
+    fn scan_results_reorder_and_fill_cells() {
+        let mut f = Fixture::new(
+            vec![file("a.txt", 10), file("b.txt", 20), file("c.txt", 30)],
+            &[("a.txt", "Z"), ("b.txt", "A"), ("c.txt", "M")],
+            false,
+        );
+        f.request(SortSpec::single(TITLE, false));
+        assert_eq!(
+            f.names(),
+            vec!["a.txt", "b.txt", "c.txt"],
+            "値が無い間は全員が同順位で名前順"
+        );
+        wait_until_jobs_idle(&f.state);
+        let generation = f.tab().sort_generation;
+        let completion = f.probe.take_done().pop().expect("完了通知");
+
+        MetadataSortController::handle_scanned(&mut f.state, completion);
+
+        assert_eq!(f.names(), vec!["b.txt", "c.txt", "a.txt"], "タイトルの昇順");
+        assert!(f.unscanned().is_empty(), "全員が走査済みになる");
+        assert_eq!(f.tab().metadata_scan, None);
+        assert!(f.tab().sort_generation != generation, "世代が進む");
+        let title_of = |name: &str| {
+            let id = ["a.txt", "b.txt", "c.txt"]
+                .iter()
+                .position(|n| *n == name)
+                .unwrap();
+            f.cell(id, columns::TITLE)
+        };
+        assert_eq!(title_of("a.txt").as_deref(), Some("Z"));
+        assert_eq!(title_of("b.txt").as_deref(), Some("A"));
+        assert_eq!(title_of("c.txt").as_deref(), Some("M"));
+        // 値の無い列は空文字（エントリは作らない扱い）。
+        assert!(f.cell(0, columns::ARTIST).is_none_or(|t| t.is_empty()));
+    }
+
+    /// 走査中にモデルが差し替わったら、走査は取り消され、遅れて届いた結果も新しいモデルに載らない。
+    ///
+    /// 落ちる条件: `set_model` の経路で走査を捨てない（`metadata_scan` が残る／ジョブが走り続ける）、
+    /// または結果の JobId を照合しない（安定 ID が新モデルでは別の項目を指す）。
+    #[test]
+    fn scan_result_for_replaced_model_is_dropped() {
+        let mut f = Fixture::new(
+            vec![file("a.txt", 10), file("b.txt", 20), file("c.txt", 30)],
+            &[("a.txt", "Z"), ("b.txt", "A"), ("c.txt", "M")],
+            true,
+        );
+        f.request(SortSpec::single(TITLE, false));
+        let old = f.tab().metadata_scan.expect("走査が飛行中");
+        f.probe.wait_until_asked(1);
+
+        // 再列挙（F5・ファイル操作の完了・監視の溢れ）相当: 同じ名前の別のモデルに差し替わる。
+        DirectoryListingController::apply_items_to_pane(
+            &mut f.state,
+            0,
+            vec![file("a.txt", 10), file("b.txt", 20), file("c.txt", 30)],
+            None,
+            true,
+        )
+        .expect("apply_items_to_pane should succeed");
+        assert_eq!(
+            f.tab().metadata_scan,
+            None,
+            "差し替えで飛行中の走査を捨てる"
+        );
+
+        // 取り消された走査は、待たされていた最初の項目の後で止まり、通知を出さない。
+        f.probe.open_gate();
+        wait_until_jobs_idle(&f.state);
+        assert!(
+            f.probe.take_done().is_empty(),
+            "取り消された走査は通知しない"
+        );
+        assert_eq!(f.probe.asked(), vec!["a.txt"], "取り消し後の項目は読まない");
+
+        // 取り消しをすり抜けた通知が遅れて届いても、新しいモデルへは載せない。
+        let generation = f.tab().sort_generation;
+        let view_id = f.tab().view_id;
+        MetadataSortController::handle_scanned(
+            &mut f.state,
+            MetadataScanCompletion {
+                job_id: old,
+                view_id,
+                results: vec![MetadataScanResult {
+                    stable_id: 0,
+                    modified: Some(UNIX_EPOCH + Duration::from_secs(10)),
+                    metadata: Some(Arc::new(ItemMetadata {
+                        title: Some("late".into()),
+                        ..Default::default()
+                    })),
+                }],
+            },
+        );
+        assert_eq!(f.unscanned().len(), 3, "新しいモデルは未走査のまま");
+        assert!(f.cell(0, columns::TITLE).is_none());
+        assert_eq!(f.tab().sort_generation, generation, "何も適用していない");
+    }
+
+    /// 走査中に更新された項目（今のモデルの更新日時が投入時と違う）には古い値を載せず、未走査の
+    /// まま残して再走査が投入される。
+    ///
+    /// 落ちる条件: 更新日時を照合しない（古い値が載り、再走査も起きない）／再走査を起こさない。
+    #[test]
+    fn scan_result_for_item_modified_during_scan_is_dropped() {
+        let mut f = Fixture::new(
+            vec![file("a.txt", 10), file("b.txt", 20)],
+            &[("a.txt", "Z"), ("b.txt", "A")],
+            false,
+        );
+        f.request(SortSpec::single(TITLE, false));
+        let first = f.tab().metadata_scan.expect("走査が出る");
+        wait_until_jobs_idle(&f.state);
+        let mut completion = f.probe.take_done().pop().expect("完了通知");
+        // a.txt は走査の後で更新された、という状況: 結果が持つ投入時の更新日時が今と違う。
+        for r in &mut completion.results {
+            if r.stable_id == 0 {
+                r.modified = Some(UNIX_EPOCH + Duration::from_secs(999));
+            }
+        }
+
+        MetadataSortController::handle_scanned(&mut f.state, completion);
+
+        assert_eq!(
+            f.unscanned(),
+            vec![0],
+            "更新された a.txt だけが未走査のまま"
+        );
+        assert!(f.cell(0, columns::TITLE).is_none(), "古い値を載せない");
+        assert_eq!(f.cell(1, columns::TITLE).as_deref(), Some("A"));
+        let second = f.tab().metadata_scan.expect("読み直しの走査が投入される");
+        assert!(second != first, "新しい走査");
+        wait_until_jobs_idle(&f.state);
+        assert_eq!(
+            f.probe.asked(),
+            vec!["a.txt", "b.txt", "a.txt"],
+            "2 回目は a.txt だけを読む"
+        );
+    }
+
+    /// タブを閉じると、そのタブの走査が取り消される（通知は出ない）。
+    ///
+    /// 落ちる条件: 閉じる経路が走査を止めない——JobId を持つタブが消えた後は誰も取り消せず、走査が
+    /// 最後まで走って（読み捨てるだけの）I/O を続ける。
+    #[test]
+    fn closing_tab_cancels_metadata_scan() {
+        use windows::Win32::Foundation::{HWND, LPARAM};
+
+        let mut f = Fixture::new(
+            vec![file("a.txt", 10), file("b.txt", 20), file("c.txt", 30)],
+            &[("a.txt", "Z")],
+            true,
+        );
+        // 走査するタブは 2 枚目（アクティブ）。1 枚目は残る。
+        f.state.ui.pane_manager.panes[0].add_tab(
+            crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from(r"D:\one")),
+        );
+        f.state.ui.pane_manager.panes[0].switch_tab(1);
+        let mock = MockListView::new();
+        let model = mock.real_model.clone();
+        f.state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+        DirectoryListingController::apply_items_to_pane(
+            &mut f.state,
+            0,
+            vec![file("a.txt", 10), file("b.txt", 20), file("c.txt", 30)],
+            None,
+            true,
+        )
+        .expect("apply_items_to_pane should succeed");
+        f.model = model;
+        f.request(SortSpec::single(TITLE, false));
+        assert!(f.tab().metadata_scan.is_some(), "前提: 走査が飛行中");
+        f.probe.wait_until_asked(1);
+
+        crate::presentation::windows::window_state::PaneLifecycleController::close_tab(
+            &mut f.state,
+            HWND(std::ptr::null_mut()),
+            0,
+            LPARAM(1),
+        );
+        assert_eq!(f.state.ui.pane_manager.panes[0].tabs.len(), 1);
+
+        f.probe.open_gate();
+        wait_until_jobs_idle(&f.state);
+        assert!(
+            f.probe.take_done().is_empty(),
+            "閉じたタブの走査は通知しない"
+        );
+        assert_eq!(f.probe.asked(), vec!["a.txt"], "閉じた後の項目は読まない");
+    }
+}

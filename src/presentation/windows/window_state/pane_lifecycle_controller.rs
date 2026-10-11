@@ -1,6 +1,9 @@
 use super::WindowState;
 use super::layout_controller::LayoutController;
-use super::{DirWatcherController, HomeController, NavigationController, RolesController};
+use super::{
+    DirWatcherController, HomeController, MetadataSortController, NavigationController,
+    RolesController,
+};
 use crate::presentation::panels::PanelHost;
 use windows::Win32::Foundation::{HWND, LPARAM};
 
@@ -219,6 +222,10 @@ impl PaneLifecycleController {
         };
 
         if pane_has_multiple_tabs {
+            // タブを取り除くと走査の JobId を持つ者がいなくなるので、取り除く前に走査を止める（#1385）。
+            if let Some(view_id) = removed_view_id {
+                MetadataSortController::cancel_for_view(state, view_id);
+            }
             // #1405: 閉じる前に、そのタブが表示していたフォルダーの最後のカーソル位置を記憶する。
             NavigationController::remember_tab_cursor(state, pane_index, tab_idx);
             // RAIIによりTabがドロップされる際にListViewも自動破棄される。記録（#1343）は

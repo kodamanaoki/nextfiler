@@ -300,6 +300,18 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn apply_measured_sizes(&self, sizes: &[(usize, u64)]) -> bool {
         self.apply_measured_sizes(sizes)
     }
+    fn unscanned_metadata_ids(&self) -> Vec<usize> {
+        self.unscanned_metadata_ids()
+    }
+    fn apply_item_metadata(
+        &self,
+        entries: &[(
+            usize,
+            Option<std::sync::Arc<crate::domain::item_metadata::ItemMetadata>>,
+        )],
+    ) -> bool {
+        self.apply_item_metadata(entries)
+    }
     fn discard_cached_sizes(&self, source_ids: &[usize]) -> bool {
         self.discard_cached_sizes(source_ids)
     }

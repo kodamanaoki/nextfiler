@@ -230,8 +230,9 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         label_key: "label-col-date-taken",
         default_width: 152,
         right_aligned: false,
-        // ソート対象外。メタデータの比較キーはまだモデルに無く、表示だけを出している。
-        sort_role: None,
+        // メタデータの値で並べられる（#1385）。値の無い項目は昇順・降順どちらでも末尾で、
+        // 並べるときは表示中フォルダーの未走査ファイルを全件読む（`MetadataSortController`）。
+        sort_role: Some(SortRole::Metadata(MetadataField::DateTaken)),
         // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
         value: |_| "",
         toggleable: true,
@@ -245,8 +246,9 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         label_key: "label-col-dimensions",
         default_width: 110,
         right_aligned: false,
-        // ソート対象外。メタデータの比較キーはまだモデルに無く、表示だけを出している。
-        sort_role: None,
+        // メタデータの値で並べられる（#1385）。値の無い項目は昇順・降順どちらでも末尾で、
+        // 並べるときは表示中フォルダーの未走査ファイルを全件読む（`MetadataSortController`）。
+        sort_role: Some(SortRole::Metadata(MetadataField::Dimensions)),
         // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
         value: |_| "",
         toggleable: true,
@@ -260,8 +262,9 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         label_key: "label-col-title",
         default_width: 200,
         right_aligned: false,
-        // ソート対象外。メタデータの比較キーはまだモデルに無く、表示だけを出している。
-        sort_role: None,
+        // メタデータの値で並べられる（#1385）。値の無い項目は昇順・降順どちらでも末尾で、
+        // 並べるときは表示中フォルダーの未走査ファイルを全件読む（`MetadataSortController`）。
+        sort_role: Some(SortRole::Metadata(MetadataField::Title)),
         // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
         value: |_| "",
         toggleable: true,
@@ -275,8 +278,9 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         label_key: "label-col-artist",
         default_width: 160,
         right_aligned: false,
-        // ソート対象外。メタデータの比較キーはまだモデルに無く、表示だけを出している。
-        sort_role: None,
+        // メタデータの値で並べられる（#1385）。値の無い項目は昇順・降順どちらでも末尾で、
+        // 並べるときは表示中フォルダーの未走査ファイルを全件読む（`MetadataSortController`）。
+        sort_role: Some(SortRole::Metadata(MetadataField::Artist)),
         // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
         value: |_| "",
         toggleable: true,
@@ -290,8 +294,9 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         label_key: "label-col-album",
         default_width: 160,
         right_aligned: false,
-        // ソート対象外。メタデータの比較キーはまだモデルに無く、表示だけを出している。
-        sort_role: None,
+        // メタデータの値で並べられる（#1385）。値の無い項目は昇順・降順どちらでも末尾で、
+        // 並べるときは表示中フォルダーの未走査ファイルを全件読む（`MetadataSortController`）。
+        sort_role: Some(SortRole::Metadata(MetadataField::Album)),
         // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
         value: |_| "",
         toggleable: true,
@@ -305,8 +310,9 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         label_key: "label-col-pages",
         default_width: 80,
         right_aligned: true,
-        // ソート対象外。メタデータの比較キーはまだモデルに無く、表示だけを出している。
-        sort_role: None,
+        // メタデータの値で並べられる（#1385）。値の無い項目は昇順・降順どちらでも末尾で、
+        // 並べるときは表示中フォルダーの未走査ファイルを全件読む（`MetadataSortController`）。
+        sort_role: Some(SortRole::Metadata(MetadataField::PageCount)),
         // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
         value: |_| "",
         toggleable: true,
@@ -676,7 +682,7 @@ mod tests {
             assert_eq!(metadata_field(id), Some(field));
             let def = column_def(id).expect("registered");
             assert_eq!(def.right_aligned, id == PAGES, "{id:?}");
-            assert_eq!(def.sort_role, None, "{id:?}");
+            assert_eq!(def.sort_role, Some(SortRole::Metadata(field)), "{id:?}");
         }
         assert_eq!(metadata_field(NAME), None);
         assert_eq!(metadata_field(ZONE), None);
@@ -703,19 +709,38 @@ mod tests {
     #[test]
     fn sort_role_maps_columns_and_location_is_unsortable() {
         // 場所列（#653）・状態列（#1105）・ゾーン列（#1373）・タグ列（#1317）はソートロールを
-        // 持たない。他 5 列は対応ロールを返す。
+        // 持たない。他 5 列は対応ロールを返す。メタデータ 6 列は `metadata_columns_are_sortable`。
         assert_eq!(sort_role(LOCATION), None);
         assert_eq!(sort_role(STATUS), None);
         assert_eq!(sort_role(ZONE), None);
         assert_eq!(sort_role(TAGS), None);
-        for (id, _) in METADATA_COLUMNS {
-            assert_eq!(sort_role(id), None, "{id:?}");
-        }
         assert_eq!(sort_role(NAME), Some(SortRole::Name));
         assert_eq!(sort_role(SIZE), Some(SortRole::Size));
         assert_eq!(sort_role(TYPE), Some(SortRole::Type));
         assert_eq!(sort_role(MODIFIED), Some(SortRole::ModifiedTime));
         assert_eq!(sort_role(CREATED), Some(SortRole::CreatedTime));
+    }
+
+    /// メタデータ 6 列（#1385）は列ごとに別の `SortRole::Metadata(field)` を持ち、ロールから
+    /// 列へ引き戻せる（ソートインジケータの位置・ヘッダークリックの往復）。
+    #[test]
+    fn metadata_columns_are_sortable() {
+        let mut roles = Vec::new();
+        for (id, field) in METADATA_COLUMNS {
+            let role = SortRole::Metadata(field);
+            assert_eq!(sort_role(id), Some(role), "{id:?}");
+            assert_eq!(column_for_sort_role(role), Some(id), "{id:?}");
+            assert!(
+                !role.is_groupable(),
+                "メタデータはグループ化の基準にしない: {id:?}"
+            );
+            roles.push(role);
+        }
+        for (i, a) in roles.iter().enumerate() {
+            for b in &roles[i + 1..] {
+                assert_ne!(a, b, "列ごとに別のロール");
+            }
+        }
     }
 
     #[test]

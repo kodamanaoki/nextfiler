@@ -30,10 +30,11 @@ pub use jobs::{
     DirTreeRoot, DuplicateJob, DuplicateNameResolveJob, DuplicateNameResolveRequest,
     DuplicateReference, DuplicateScanJob, DuplicateScanRoot, ExportListJob, ExportOutcome,
     ExportTarget, ExtractJob, FileHashJob, FileJob, FilteredDeleteScan, FilteredDeleteScanJob,
-    FolderSizeJob, JobContext, JobLane, JoinFilesJob, ListDirectoryJob, MoveJob, PreviewJob,
-    RenameJob, RestoreAllItemsJob, RestoreItemsJob, RoleResolveJob, ShortcutResolveJob,
-    ShortcutResolveRequest, SortJob, SplitFileJob, SyncApplyJob, SyncScanJob, TreeExpansionJob,
-    TreeExpansionProducer, UnblockJob, UndoLinksJob, UpdateTimestampsJob,
+    FolderSizeJob, JobContext, JobLane, JoinFilesJob, ListDirectoryJob, MetadataScanJob,
+    MetadataScanTarget, MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob, RestoreItemsJob,
+    RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob, SplitFileJob,
+    SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UnblockJob, UndoLinksJob,
+    UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -154,6 +155,10 @@ pub mod file_op {
         TREE_EXPAND => Dedicated;
         /// 可視範囲ロール解決ジョブ（Concurrent レーン）。結果は `AppMessage::RoleResolved`。
         ROLE_RESOLVE => Dedicated;
+        /// 表示中フォルダーの未走査ファイルを全件読むメタデータ走査ジョブ（#1385。Concurrent
+        /// レーン）。結果は完了時に 1 回だけ `AppMessage::MetadataScanned` が運ぶ。`ROLE_RESOLVE` と
+        /// 同じく汎用経路に載せると、完了のたびに全ペイン再列挙が走り走査が再投入される。
+        METADATA_SCAN => Dedicated;
         /// ごみ箱からの復元ジョブ（Undo の delete 逆操作。#541）
         RESTORE_ITEMS => Generic;
         /// ショートカット（.lnk）作成ジョブ（右ドラッグ／Ctrl+Shift D&D。#590）
@@ -634,6 +639,38 @@ pub struct SortDoneCompletion {
 pub struct NoopSortDoneNotifier;
 impl SortDoneNotifier for NoopSortDoneNotifier {
     fn notify_sort_done(&self, _completion: SortDoneCompletion) {}
+}
+
+/// メタデータ走査ジョブ（`MetadataScanJob`、#1385）の完了をワーカースレッドから UI スレッドへ
+/// 通知する。**完了時に 1 回だけ**呼ぶ（途中で小分けに配ると、走査中に一覧が並び替わり続ける）。
+/// キャンセルされた走査は呼ばない。
+pub trait MetadataScanNotifier: Send + Sync {
+    fn notify_metadata_scanned(&self, completion: MetadataScanCompletion);
+}
+
+/// 1 項目ぶんの走査結果。
+pub struct MetadataScanResult {
+    /// 一覧モデルの安定 ID（source index）。
+    pub stable_id: usize,
+    /// 走査を投入した時点の更新日時。適用時にモデル上の値と比べ、走査中に更新された項目へ
+    /// 古い値を載せないために使う。
+    pub modified: Option<std::time::SystemTime>,
+    /// 読み取った値。`None` は「メタデータを持たない／読めなかった」（走査済みとして扱う）。
+    pub metadata: Option<Arc<crate::domain::item_metadata::ItemMetadata>>,
+}
+
+/// `AppMessage::MetadataScanned` のペイロード（#1385）。受信側は `view_id` でタブを特定し、
+/// `Tab.metadata_scan == Some(job_id)` のときだけ適用する。
+pub struct MetadataScanCompletion {
+    pub job_id: JobId,
+    pub view_id: crate::application::roles_updater::ViewId,
+    pub results: Vec<MetadataScanResult>,
+}
+
+/// テスト/ヘッドレス向けの no-op `MetadataScanNotifier`。
+pub struct NoopMetadataScanNotifier;
+impl MetadataScanNotifier for NoopMetadataScanNotifier {
+    fn notify_metadata_scanned(&self, _completion: MetadataScanCompletion) {}
 }
 
 /// プレビュー生成ジョブ（`PreviewJob`、#795）の完了をワーカースレッドから UI スレッドへ通知する。
@@ -1758,6 +1795,26 @@ impl JobManager {
             kind,
             resolver,
             role_notifier: self.role_notifier.clone(),
+        }))
+    }
+
+    /// メタデータ全件走査を Concurrent レーンに投入する（#1385）。
+    ///
+    /// `resolver` は `RoleKind::Metadata` の解決バックエンド（可視範囲の解決と同じもの）。結果は
+    /// 完了時に 1 回だけ `notifier.notify_metadata_scanned` → `AppMessage::MetadataScanned` で
+    /// 届く。通知先は他のジョブと違い呼び出しごとに渡す（`new_with_ui_delegate` の引数を増やさない）。
+    pub fn request_metadata_scan(
+        &self,
+        view_id: crate::application::roles_updater::ViewId,
+        targets: Vec<MetadataScanTarget>,
+        resolver: Arc<dyn crate::application::roles_updater::RoleResolver>,
+        notifier: Arc<dyn MetadataScanNotifier>,
+    ) -> JobId {
+        self.submit(Box::new(MetadataScanJob {
+            view_id,
+            targets,
+            resolver,
+            notifier,
         }))
     }
 

@@ -409,6 +409,22 @@ impl ViewSettingsController {
     /// 自分で記録済みだが、コマンド経路はここで記録しないと次のヘッダークリックが古い値で
     /// 昇降を決める。フラットモデル以外（ツリー）では `set_sort` が何もしない。
     pub fn request_sort(state: &mut WindowState, pane_index: usize, spec: SortSpec) {
+        Self::dispatch_sort(state, pane_index, spec);
+        // メタデータで並べるなら、未走査のファイルを背景で全件読む（#1385）。同期ソートでも背景ソートでも、
+        // 要求済みのソートを見て判断する（飛行中の走査があれば重複して投入しない）。
+        let tab_index = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|p| p.active_tab_index());
+        if let Some(tab_index) = tab_index {
+            super::MetadataSortController::ensure_sort_metadata(state, pane_index, tab_index);
+        }
+    }
+
+    /// [`request_sort`](Self::request_sort) の本体（同期ソート／背景ソートの振り分け）。
+    fn dispatch_sort(state: &mut WindowState, pane_index: usize, spec: SortSpec) {
         let count = {
             let Some(lv) = state
                 .ui

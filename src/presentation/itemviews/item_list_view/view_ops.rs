@@ -555,6 +555,41 @@ impl ItemListView {
         reordered
     }
 
+    /// まだメタデータを走査していない行の安定 ID（#1385）。フラットモデル以外では空。
+    pub fn unscanned_metadata_ids(&self) -> Vec<usize> {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return Vec::new();
+        };
+        state
+            .model
+            .as_deref()
+            .and_then(|m| m.as_flat())
+            .map(|flat| flat.unscanned_metadata_ids())
+            .unwrap_or_default()
+    }
+
+    /// 全件走査（#1385）で読んだメタデータを比較キーへ載せる。`entries` は `(安定 ID, 値)`。
+    /// **表示順が変わったら `true`**（＝現在のソートにメタデータを含んでいた）。行が動いたときの
+    /// 選択・フォーカス・スクロールの追従は [`apply_measured_sizes`](Self::apply_measured_sizes) と
+    /// 同じで、動かなければ後始末を一切しない。フラットモデル以外（ツリー）では何もしない。
+    pub fn apply_item_metadata(
+        &self,
+        entries: &[(
+            usize,
+            Option<std::sync::Arc<crate::domain::item_metadata::ItemMetadata>>,
+        )],
+    ) -> bool {
+        let mut reordered = false;
+        self.reorder_with_selection(|model| {
+            let Some(flat) = model.as_flat_mut() else {
+                return false;
+            };
+            reordered = flat.set_item_metadata(entries.iter().cloned());
+            reordered
+        });
+        reordered
+    }
+
     /// 自然順ソート（#1357）の切り替えを適用して表示順を再構築する。設定ダイアログでの変更を
     /// 開いている一覧・ツリーへ即時反映する経路で使う。
     ///

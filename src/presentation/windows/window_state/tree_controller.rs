@@ -3531,6 +3531,9 @@ mod tests {
                 folder_size_notifier: Arc::new(
                     crate::application::job_manager::NoopFolderSizeNotifier,
                 ),
+                metadata_scan_notifier: Arc::new(
+                    crate::application::job_manager::NoopMetadataScanNotifier,
+                ),
                 preview_resolver: Arc::new(
                     crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
                 ),

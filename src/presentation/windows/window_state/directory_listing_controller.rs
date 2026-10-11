@@ -3,7 +3,10 @@ use super::file_operation_controller::FileOperationController;
 use super::popup_host;
 use super::preview_advance_controller::{AdvanceLanding, AdvanceOrigin};
 use super::tab::SelectionRestore;
-use super::{DirWatcherController, NavigationController, RolesController, StatusUiController};
+use super::{
+    DirWatcherController, MetadataSortController, NavigationController, RolesController,
+    StatusUiController,
+};
 use super::{SlideshowController, StopReason};
 use crate::application::item_model::{FileItemModel, ItemModel, SortRole, SortSpec};
 use crate::application::visibility_filter::{VisibilityFilter, VisibilitySource};
@@ -969,6 +972,12 @@ impl DirectoryListingController {
             // 世代を進めて完了通知を破棄させ、in_flight_sort もクリアする（ジョブは結果破棄で十分）。
             tab.bump_sort_generation();
             tab.in_flight_sort = None;
+            // メタデータ全件走査（#1385）も同じ理由で捨てる。結果の安定 ID は旧モデルのもので、
+            // 新モデルでは別の項目を指す。
+            MetadataSortController::cancel_slot(
+                &mut tab.metadata_scan,
+                state.services.job_manager.as_ref(),
+            );
             // #1049: 選択復帰ヒントは 1 回だけ使う。ここへ来るまでにストリーミング初回バッチの
             // `set_model` が選択を先頭行へ潰しているため、**一覧から読み直してはいけない**
             // （潰れた 0 を「復帰先」と誤認して `..` にカーソルが戻る）。陳腐化したヒントは
@@ -1121,6 +1130,18 @@ impl DirectoryListingController {
         // ListView が非表示でも、ViewportRange::default()（空）で set_items のみ行い、
         // 後でアクティブ化したタイミングで実際の可視範囲が `update_viewport` 経由で投入される。
         RolesController::seed_roles_updater_for_pane(state, pane_index);
+
+        // 保存済みのソート指定がメタデータなら、列挙が確定したここで未走査分の全件走査を起こす
+        // （#1385）。ストリーミングの途中バッチでは起こさない（#533）。
+        if let Some(tab_index) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|p| p.active_tab_index())
+        {
+            MetadataSortController::ensure_sort_metadata(state, pane_index, tab_index);
+        }
 
         // アイテム状態オーバーレイ（#479）を背景で集め直す。列挙が確定したここで起こすので、
         // ナビゲーション・F5・ファイル操作後の再列挙のいずれでも新しい状態になる
@@ -2089,6 +2110,8 @@ impl DirectoryListingController {
             let folder_size_cache = state.services.folder_size_cache.clone();
             // #2327: 隠れたタブでも背景の陳腐化確認を起こす（アクティブ側と同じ）。
             let mut cached_size_hits = Vec::new();
+            // 隠れたタブのモデルも差し替わるので、飛行中のメタデータ走査（#1385）を捨てる。
+            MetadataSortController::cancel_for_tab(state, pane_idx, tab_idx);
             let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
             if let Some(lv) = &tab.list_view {
                 // 検索結果（`search://`）なら「場所」列（#653）を有効化する。commit_navigation 済みで
@@ -2142,6 +2165,8 @@ impl DirectoryListingController {
                 tab_idx,
                 cached_size_hits,
             );
+            // 隠れたタブでも、保存済みのソート指定がメタデータなら未走査分を読んでおく（#1385）。
+            MetadataSortController::ensure_sort_metadata(state, pane_idx, tab_idx);
             return;
         }
 
@@ -2425,6 +2450,12 @@ impl DirectoryListingController {
             // 期間に限定」）。ここではまだ列挙途中なので「空です」とは言い切らず沈黙し、
             // 0 件の確定は完了時（`apply_items_to_pane`）に任せる。
             lv.set_placeholder(ViewPlaceholder::None);
+            // 初回バッチのモデルへ差し替わるので、旧モデル向けのメタデータ走査（#1385）を捨てる。
+            // 後続バッチでは走査を起こさない（#533: 列挙の途中のモデルへ値を当てない）。
+            MetadataSortController::cancel_slot(
+                &mut tab.metadata_scan,
+                state.services.job_manager.as_ref(),
+            );
             lv.set_model(model);
             // #535: 確定先フォルダーの保存済み表示モードを初回バッチで適用する（詳細⇄グリッド）。
             // これで列挙完了を待たず正しい幾何で描画が始まる。gate は下でこのモードに合わせる。
@@ -5871,6 +5902,92 @@ mod tests {
             Some(0),
             "サイズ昇順の表示で `b.txt` の行（先頭）が選ばれること"
         );
+    }
+
+    /// 保存済みのソート指定がメタデータのフォルダーは、**列挙完了**で未走査分の全件走査が投入される。
+    /// ストリーミングの途中バッチ（到着順の部分列挙）では投入しない（#1385 / #533）。
+    ///
+    /// 落ちる条件: 列挙完了の経路が `ensure_sort_metadata` を呼ばない（保存済みソートで開いても
+    /// 値が揃わず並ばない）／途中バッチでも呼ぶ（列挙の途中のモデルへ走査し、次のバッチで捨てる）。
+    #[test]
+    fn saved_metadata_sort_scans_on_listing_completion() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            ScanProbe, attach_scan_probe, wait_until_jobs_idle,
+        };
+
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        let probe = ScanProbe::new(&[], false);
+        attach_scan_probe(&mut state, &probe);
+        let config = crate::domain::config::AppConfig {
+            view_defaults: Some(crate::domain::config::ViewProperties {
+                sort_role: Some("title".to_string()),
+                sort_descending: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
+        let fs = state.services.file_system.clone();
+        let window = HWND(std::ptr::null_mut());
+        let job = JobId::from_raw(21);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        // 初回バッチ: 保存済みソート（メタデータ）のモデルができるが、走査は起こさない。
+        DirectoryListingController::handle_list_dir_partial(
+            &mut state,
+            ListDirPartial {
+                job_id: job,
+                pane_index: 0,
+                items: vec![mk_item("c.txt"), mk_item("b.txt")],
+                nav: None,
+            },
+        );
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .list_view
+                .as_ref()
+                .is_some_and(|lv| lv.current_sort().has_metadata_role()),
+            "前提: 途中バッチのモデルは保存済みのメタデータソート"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab().metadata_scan,
+            None,
+            "ストリーミングの途中では走査しない"
+        );
+
+        // 列挙完了。
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: VirtualPath::from_physical(PathBuf::from("C:\\")),
+                result: Ok(PreparedListing {
+                    path: VirtualPath::from_physical(PathBuf::from("C:\\")),
+                    fs,
+                    items: vec![parent_dir_item(), mk_item("b.txt"), mk_item("c.txt")],
+                    kind: NavKind::Replace,
+                    target_name: None,
+                    sorted_natural: Some(true),
+                }),
+            },
+        );
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .metadata_scan
+                .is_some(),
+            "列挙完了で未走査分の全件走査が投入される"
+        );
+        wait_until_jobs_idle(&state);
+        let mut asked = probe.asked();
+        asked.sort();
+        assert_eq!(asked, vec!["b.txt", "c.txt"], "`..` は読まない");
     }
 
     /// config の `group_role` にメタデータのロール（`artist` 等）が書かれていても、グループ化しない

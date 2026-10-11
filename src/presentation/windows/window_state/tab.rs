@@ -38,6 +38,11 @@ pub struct Tab {
     /// 実行中の背景ソートジョブ（#540 Phase 2b 経路B）。列ヘッダー再クリックで旧ジョブを
     /// `request_cancel` し、完了通知時に JobId 一致で stale 結果を破棄するための識別子。
     pub in_flight_sort: Option<JobId>,
+    /// 実行中のメタデータ全件走査ジョブ（#1385）。ソート指定にメタデータロールが含まれるとき、表示中の
+    /// フォルダーの未走査ファイルを背景で読む。飛行中は新しい走査を投入せず（重複防止）、完了通知は
+    /// JobId 一致のときだけ採用する。一覧のモデルが別物に置き換わる経路とタブを閉じる経路で
+    /// キャンセルして `None` に戻す（stable ID が新モデルでは別の項目を指すため）。
+    pub metadata_scan: Option<JobId>,
     /// 一覧（モデル）の世代。背景ソート投入時に捕捉し、完了時に一致するかで陳腐化を判定する。
     /// ソート中にファイル監視差分や新規列挙でモデルが変化したらインクリメントし、陳腐化した
     /// 背景ソート結果を破棄して同期再ソートへフォールバックさせる（#540 Phase 2b 経路B）。
@@ -426,6 +431,7 @@ impl Tab {
             streaming_listing: None,
             view_id: next_lv_view_id(),
             in_flight_sort: None,
+            metadata_scan: None,
             sort_generation: 0,
             show_hidden_override: None,
             select_after_op: None,
