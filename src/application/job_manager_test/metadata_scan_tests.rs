@@ -190,3 +190,96 @@ fn a_scan_cancelled_during_the_last_item_or_before_start_notifies_nothing() {
     assert!(notifier.seen.lock().unwrap().is_empty());
     assert!(resolver.asked.lock().unwrap().is_empty());
 }
+
+// ─── InfoMetadataJob（詳細タブ, #1507）────────────────────────────────────
+
+#[derive(Default)]
+struct InfoRecorder {
+    seen: Mutex<Vec<InfoMetadataPayload>>,
+}
+
+impl InfoMetadataNotifier for InfoRecorder {
+    fn notify_info_metadata(&self, payload: InfoMetadataPayload) {
+        self.seen.lock().unwrap().push(payload);
+    }
+}
+
+fn info_job(
+    token: &Arc<AtomicBool>,
+    cancel_after: Option<&'static str>,
+    name: &str,
+) -> (InfoMetadataJob, Arc<InfoRecorder>) {
+    let notifier = Arc::new(InfoRecorder::default());
+    let job = InfoMetadataJob {
+        target: crate::application::preview::PreviewTarget(7),
+        item: target(0, name).item,
+        resolver: Arc::new(ScriptedResolver {
+            cancel_after,
+            token: token.clone(),
+            asked: Mutex::new(Vec::new()),
+        }),
+        notifier: notifier.clone(),
+    };
+    (job, notifier)
+}
+
+/// 詳細タブのジョブは `INFO_METADATA`（Concurrent・専用経路）で、結果を世代つきで 1 回通知する。
+/// 失敗しても「値なし」で通知する。
+#[test]
+fn info_metadata_job_notifies_with_generation() {
+    let token = Arc::new(AtomicBool::new(false));
+    let (job, notifier) = info_job(&token, None, "a");
+    assert_eq!(job.op_type(), file_op::INFO_METADATA);
+    assert_eq!(job.lane(), JobLane::Concurrent);
+    assert!(run(&job, &token).is_ok());
+    {
+        let seen = notifier.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].job_id, JobId::from_raw(41));
+        assert_eq!(
+            seen[0].target,
+            crate::application::preview::PreviewTarget(7)
+        );
+        assert_eq!(
+            seen[0].metadata.as_ref().and_then(|m| m.title.as_deref()),
+            Some("a")
+        );
+    }
+
+    let (job, notifier) = info_job(&token, None, "boom");
+    assert!(run(&job, &token).is_ok());
+    let seen = notifier.seen.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        1,
+        "失敗しても通知する（詳細が読み込み前のまま残らない）"
+    );
+    assert!(seen[0].metadata.is_none());
+}
+
+/// 詳細タブのジョブの完了は専用経路。汎用経路に載せると完了で一覧の再取得 → 選択リセット → 再投入の
+/// ループになる（#795 と同じ）。
+#[test]
+fn info_metadata_completion_route_is_dedicated() {
+    assert_eq!(
+        file_op::completion_route(file_op::INFO_METADATA),
+        file_op::CompletionRoute::Dedicated
+    );
+}
+
+/// 実行前・解決中に取り消されたら通知しない。
+#[test]
+fn a_cancelled_info_metadata_job_notifies_nothing() {
+    let token = Arc::new(AtomicBool::new(true));
+    let (job, notifier) = info_job(&token, None, "a");
+    assert!(run(&job, &token).is_ok());
+    assert!(notifier.seen.lock().unwrap().is_empty());
+
+    let token = Arc::new(AtomicBool::new(false));
+    let (job, notifier) = info_job(&token, Some("a"), "a");
+    assert!(run(&job, &token).is_ok());
+    assert!(
+        notifier.seen.lock().unwrap().is_empty(),
+        "解決中に取り消された結果は捨てる"
+    );
+}

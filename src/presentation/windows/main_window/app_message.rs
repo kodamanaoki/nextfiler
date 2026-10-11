@@ -11,9 +11,9 @@
 //! 揃うため、送信失敗時の自己回収が monomorphic な 1 本で済み、キャスト型消去の危険が消える。
 
 use crate::application::job_manager::{
-    DuplicateNameResolvedPayload, FolderSizeUpdate, JobId, ListDirCompletion, ListDirPartial,
-    MetadataScanCompletion, PreviewReadyPayload, RoleResolvedPayload, ShortcutResolvedPayload,
-    SortDoneCompletion, TreeExpansionCompletion,
+    DuplicateNameResolvedPayload, FolderSizeUpdate, InfoMetadataPayload, JobId, ListDirCompletion,
+    ListDirPartial, MetadataScanCompletion, PreviewReadyPayload, RoleResolvedPayload,
+    ShortcutResolvedPayload, SortDoneCompletion, TreeExpansionCompletion,
 };
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
@@ -49,6 +49,8 @@ pub enum AppMessage {
     MetadataScanned(MetadataScanCompletion),
     /// 選択ファイルのプレビュー生成完了（#795）。`target` の世代が現在の選択と一致するときだけ採用する。
     PreviewReady(PreviewReadyPayload),
+    /// 詳細タブの選択項目メタデータの読み取り完了（#1507）。`target` の世代が現在と一致するときだけ採用する。
+    InfoMetadataReady(InfoMetadataPayload),
     /// リンクファイル（`.lnk` / `.url`）の参照先解決完了（#1054 / #1055 / #1062）。フォルダーと
     /// クラウドの場所はペイン内で遷移し、リンク切れは通知する。ファイル参照先の扱いは種別で
     /// 分かれ、`.lnk` は引数・作業ディレクトリを保つためリンク自体をシェルへ渡す（リモート FS

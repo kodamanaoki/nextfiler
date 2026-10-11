@@ -128,6 +128,7 @@ impl WindowState {
             folder_size: folder_size_notifier,
             // 互換コンストラクタはテスト専用で、完了通知を窓へ運ぶ必要が無い。
             metadata_scan: Arc::new(crate::application::job_manager::NoopMetadataScanNotifier),
+            info_metadata: Arc::new(crate::application::job_manager::NoopInfoMetadataNotifier),
         };
         Self::with_shared(config, shared, notifiers, WindowOpen::Startup)
     }
@@ -442,6 +443,7 @@ impl WindowState {
             duplicate_name_resolved_notifier: notifiers.duplicate_name_resolved,
             folder_size_notifier: notifiers.folder_size,
             metadata_scan_notifier: notifiers.metadata_scan,
+            info_metadata_notifier: notifiers.info_metadata,
             role_resolver: Arc::new(
                 crate::infrastructure::system_icon::DefaultRoleResolver::new(icon_tuning.clone()),
             ),

@@ -1312,6 +1312,9 @@ mod tests {
             metadata_scan_notifier: Arc::new(
                 crate::application::job_manager::NoopMetadataScanNotifier,
             ),
+            info_metadata_notifier: Arc::new(
+                crate::application::job_manager::NoopInfoMetadataNotifier,
+            ),
             preview_resolver: Arc::new(
                 crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
             ),

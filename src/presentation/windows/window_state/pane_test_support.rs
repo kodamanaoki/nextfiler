@@ -181,6 +181,9 @@ pub(crate) fn create_test_state_observing_dialogs(
             metadata_scan_notifier: Arc::new(
                 crate::application::job_manager::NoopMetadataScanNotifier,
             ),
+            info_metadata_notifier: Arc::new(
+                crate::application::job_manager::NoopInfoMetadataNotifier,
+            ),
             shortcut_resolver: Arc::new(crate::infrastructure::shortcut::NativeShortcutResolver),
             preview_resolver: Arc::new(
                 crate::infrastructure::preview_resolver::NativePreviewResolver::new(),

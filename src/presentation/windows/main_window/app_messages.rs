@@ -303,6 +303,14 @@ pub unsafe fn handle(
                     PreviewController::handle_preview_ready(unsafe { &mut *state_ptr }, payload);
                 }
             }
+            AppMessage::InfoMetadataReady(payload) => {
+                if !state_ptr.is_null() {
+                    PreviewController::handle_info_metadata_ready(
+                        unsafe { &mut *state_ptr },
+                        payload,
+                    );
+                }
+            }
             AppMessage::ShortcutResolved(payload) => {
                 if !state_ptr.is_null() {
                     FileExecuteController::handle_shortcut_resolved(

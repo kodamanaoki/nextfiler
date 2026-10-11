@@ -3597,6 +3597,61 @@ impl FileJob for PreviewJob {
     }
 }
 
+// ─── InfoMetadataJob (Concurrent レーン) ──────────────────────────────────
+// 詳細タブ（#1507）が映すカーソル行 1 件のメタデータ（撮影日時・画像サイズ等）を非同期に読む。
+// 値の読み取りは列表示と同じ `RoleResolver`（`RoleKind::Metadata`）に任せる。
+
+/// 詳細タブのメタデータ読み取りジョブ。Concurrent レーンで `thread::spawn` 実行される（各スレッドは
+/// `ComScope` で STA COM 初期化済みのため、プロパティシステムを利用できる）。
+///
+/// `PreviewJob` と同様に解決の前後でキャンセルを確認し、選択が移動した後の結果を捨てる。
+/// 解決に失敗した場合も「値なし」で通知する（通知しないと詳細が読み込み前のまま残り、再投入の
+/// 判断材料も無くなる）。
+pub struct InfoMetadataJob {
+    pub target: PreviewTarget,
+    pub item: RoleItem,
+    pub resolver: Arc<dyn RoleResolver>,
+    pub notifier: Arc<dyn super::InfoMetadataNotifier>,
+}
+
+impl FileJob for InfoMetadataJob {
+    fn op_type(&self) -> usize {
+        file_op::INFO_METADATA
+    }
+
+    /// 進捗ダイアログを伴わない読み取り系ジョブなので Concurrent レーンで実行する。
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let cancelled = || {
+            ctx.cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        if cancelled() {
+            return Ok(());
+        }
+        let metadata = match self.resolver.resolve(&self.item, RoleKind::Metadata) {
+            Ok(crate::application::roles_updater::RoleValue::Metadata(value)) => {
+                value.map(|m| (*m).clone())
+            }
+            _ => None,
+        };
+        // 読み取り後の二度目のキャンセル確認。
+        if cancelled() {
+            return Ok(());
+        }
+        self.notifier
+            .notify_info_metadata(super::InfoMetadataPayload {
+                job_id: ctx.job_id,
+                target: self.target,
+                metadata,
+            });
+        Ok(())
+    }
+}
+
 // ─── ShortcutResolveJob (Concurrent レーン) ───────────────────────────────
 // リンクファイル（`.lnk` / `.url`）の参照先を非同期に解決する（#1054 / #1055 / #1062）。結果は
 // 専用の `ShortcutResolvedNotifier` 経由でカスタムウィンドウメッセージとして UI へ送る。

@@ -57,6 +57,16 @@ pub struct LayoutState {
     /// 直前にプレビューへ出した対象（#1569）。`PreviewController::update_for_selection` が
     /// 「同じものを出し直さない」判定に使う。
     pub preview_shown: Option<PreviewShown>,
+    /// 詳細タブ（#1507）のメタデータ読み取りの世代。投入・取り消しのたびに進め、遅延到着した結果を
+    /// 破棄する。プレビューの世代（`preview_generation`）とは独立（詳細タブはプレビューを作らない）。
+    pub info_generation: PreviewTarget,
+    /// 現在投入中のメタデータ読み取りジョブ（#1507）。取り消すために保持する。
+    pub info_in_flight: Option<JobId>,
+    /// 投入済み（結果待ち）の対象。完了結果にキーを結び付けるのと、同じ対象を再投入しないために使う。
+    pub info_pending: Option<InfoKey>,
+    /// 読み取り済みのメタデータ。`ItemMetadata` が空でも「読み終えた」を表す（空を持たないと
+    /// 値の無い項目は描き直しのたびに再投入される）。
+    pub info_metadata: Option<(InfoKey, crate::domain::item_metadata::ItemMetadata)>,
     /// プレビュー送り（#1408）・スライドショー（#2015）が着地した行の実体パス（#2430）。
     ///
     /// 2 件以上マークしているとプレビューはダイジェストを出すが、送りはマークを残したまま
@@ -192,6 +202,19 @@ pub enum PreviewShown {
     CurrentFolder { url: String, item_count: usize },
 }
 
+/// 詳細タブ（#1507）のメタデータが「どの一覧の・どの項目のものか」の同一性。
+///
+/// 一覧の同一性（現在フォルダーの正規化 URL）を含める——項目の `path` だけでは、接続情報を持たない FS
+/// （SFTP/FTP のリモート絶対パス）で別ホストの同名項目と衝突する。更新日時とサイズに加えて `path`
+/// も含めるのは、リネームが更新日時を保つため（#1385）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InfoKey {
+    pub folder_url: String,
+    pub path: std::path::PathBuf,
+    pub size: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
 /// 再デコード用に保持するテキストプレビューの素材（#1361）。
 #[derive(Clone)]
 pub struct PreviewTextSource {
@@ -233,6 +256,10 @@ impl Default for LayoutState {
             preview_text_source: None,
             preview_encoding_override: None,
             preview_shown: None,
+            info_generation: PreviewTarget(0),
+            info_in_flight: None,
+            info_pending: None,
+            info_metadata: None,
             preview_advanced_to: None,
             preview_request: None,
             preview_deferred: None,

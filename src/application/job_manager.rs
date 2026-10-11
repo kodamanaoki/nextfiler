@@ -32,11 +32,11 @@ pub use jobs::{
     DirTreeRoot, DuplicateJob, DuplicateNameResolveJob, DuplicateNameResolveRequest,
     DuplicateReference, DuplicateScanJob, DuplicateScanRoot, ExportListJob, ExportOutcome,
     ExportTarget, ExtractJob, FileHashJob, FileJob, FilteredDeleteScan, FilteredDeleteScanJob,
-    FolderSizeJob, JobContext, JobLane, JoinFilesJob, ListDirectoryJob, MetadataScanJob,
-    MetadataScanTarget, MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob, RestoreItemsJob,
-    RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob, SplitFileJob,
-    SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UnblockJob, UndoLinksJob,
-    UpdateTimestampsJob,
+    FolderSizeJob, InfoMetadataJob, JobContext, JobLane, JoinFilesJob, ListDirectoryJob,
+    MetadataScanJob, MetadataScanTarget, MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob,
+    RestoreItemsJob, RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob,
+    SplitFileJob, SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UnblockJob,
+    UndoLinksJob, UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -175,6 +175,10 @@ pub mod file_op {
         /// 選択ファイルのプレビュー生成ジョブ（#795。Concurrent レーン）。結果は
         /// `AppMessage::PreviewReady`。
         PREVIEW => Dedicated;
+        /// 詳細タブ（#1507）の選択項目メタデータ読み取りジョブ（Concurrent レーン）。結果は
+        /// `AppMessage::InfoMetadataReady`。`PREVIEW` と同じく汎用経路に載せると、完了のたびに
+        /// 一覧の再取得 → 選択リセット → 再投入のループになる。
+        INFO_METADATA => Dedicated;
         /// 一括リネームジョブ（#934, 親 #43）。プランの実行対象を 1 ジョブで順次 rename する。
         BATCH_RENAME => Generic;
         /// フォルダー同期の走査ジョブ（#940。Concurrent レーン）。差分を集めるだけで何も変えない。
@@ -710,6 +714,27 @@ pub struct PreviewReadyPayload {
 pub struct NoopPreviewReadyNotifier;
 impl PreviewReadyNotifier for NoopPreviewReadyNotifier {
     fn notify_preview_ready(&self, _payload: PreviewReadyPayload) {}
+}
+
+/// 詳細タブのメタデータ読み取りジョブ（`InfoMetadataJob`、#1507）の完了を UI スレッドへ通知する。
+/// キャンセルされたジョブは呼ばない。`MetadataScanNotifier` と同じく、`JobManager` の構築には渡さず
+/// 投入のたびに渡す。
+pub trait InfoMetadataNotifier: Send + Sync {
+    fn notify_info_metadata(&self, payload: InfoMetadataPayload);
+}
+
+/// 詳細タブのメタデータ読み取り結果（#1507）。受信側は `target` が現在の世代と一致するときだけ採用する。
+pub struct InfoMetadataPayload {
+    pub job_id: JobId,
+    pub target: crate::application::preview::PreviewTarget,
+    /// 読み取った値。`None` は「メタデータを持たない／読めなかった」（読み終えた結果として扱う）。
+    pub metadata: Option<crate::domain::item_metadata::ItemMetadata>,
+}
+
+/// テスト/ヘッドレス向けの no-op `InfoMetadataNotifier`。
+pub struct NoopInfoMetadataNotifier;
+impl InfoMetadataNotifier for NoopInfoMetadataNotifier {
+    fn notify_info_metadata(&self, _payload: InfoMetadataPayload) {}
 }
 
 /// ショートカット解決ジョブ（`ShortcutResolveJob`、#1054）の完了をワーカースレッドから
@@ -2143,6 +2168,26 @@ impl JobManager {
             request,
             resolver,
             preview_notifier: self.preview_notifier.clone(),
+        }))
+    }
+
+    /// 詳細タブの選択項目のメタデータ読み取りを Concurrent レーンに投入する（#1507）。
+    ///
+    /// `resolver` は `RoleKind::Metadata` の解決バックエンド（一覧の列と同じもの。仮想パスと
+    /// ディレクトリは値なしで返す）。結果は `notifier.notify_info_metadata` →
+    /// `AppMessage::InfoMetadataReady` で届く。`target` は結果の陳腐化判定に使う。
+    pub fn request_info_metadata(
+        &self,
+        target: crate::application::preview::PreviewTarget,
+        item: crate::application::roles_updater::RoleItem,
+        resolver: Arc<dyn crate::application::roles_updater::RoleResolver>,
+        notifier: Arc<dyn InfoMetadataNotifier>,
+    ) -> JobId {
+        self.submit(Box::new(InfoMetadataJob {
+            target,
+            item,
+            resolver,
+            notifier,
         }))
     }
 

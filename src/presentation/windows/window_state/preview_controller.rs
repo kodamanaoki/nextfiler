@@ -32,7 +32,9 @@ use crate::presentation::components::preview_host::{
 };
 use crate::presentation::utils::{SelectionSummary, format_size};
 use crate::presentation::windows::window_state::WindowState;
-use crate::presentation::windows::window_state::layout_state::{PreviewShown, PreviewTextSource};
+use crate::presentation::windows::window_state::layout_state::{
+    InfoKey, PreviewShown, PreviewTextSource,
+};
 use crate::presentation::windows::window_state::popup_host::{self, PopupRequest};
 use windows::Win32::Foundation::HWND;
 
@@ -150,6 +152,8 @@ impl PreviewController {
             // チェックも走行中のまま）。閉じたのは利用者自身なので無言。
             super::SlideshowController::stop(state, super::StopReason::Silent);
             Self::cancel_in_flight(state);
+            // 詳細タブのメタデータ読み取りも同様（#1507）。
+            Self::cancel_info(state);
             // 生成中に閉じるとジョブは捨てられ、ホストには「読み込み中」が残ったままになる。
             // 閉じているあいだ「何を出しているか」は主張できないので同一性も落とす（#1569）。
             // 残すと、開き直したときに同じ対象として弾かれて投入し直されず、選択が動くまで
@@ -205,6 +209,9 @@ impl PreviewController {
                 }
             }
             SidePaneTab::Preview => {
+                // 詳細を離れるので、メタデータの読み取りを取り消し、世代を進めて遅延結果を捨てる（#1507）。
+                Self::cancel_info(state);
+                state.ui.layout_state.info_metadata = None;
                 if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
                     host.set_info(None);
                     host.set_tab(SidePaneTab::Preview);
@@ -764,9 +771,21 @@ impl PreviewController {
                 .and_then(|index| lv.item_at(index as usize))
                 .filter(|it| it.file_type != FileType::ParentDir);
         }
+        // メタデータを読む対象（カーソル行 1 件のローカル実ファイルだけ）。
+        let info_target = if summary.count >= 2 {
+            None
+        } else {
+            focused
+                .as_ref()
+                .and_then(|item| Self::info_metadata_target(pane, item))
+        };
+        Self::sync_info_metadata(state, info_target);
+
+        let pane = &state.ui.pane_manager.panes[pane_index];
+        let metadata = state.ui.layout_state.info_metadata.as_ref().map(|(_, m)| m);
         let current_location = || Self::current_location_text(pane.get_current_path());
         let view = if summary.count >= 2 {
-            Self::build_info(InfoTarget::Multi(summary))
+            Self::build_info(InfoTarget::Multi(summary), None)
         } else if let Some(item) = focused.as_ref() {
             // 所在は列挙側が決めた表示（検索結果・再帰列挙）を優先する。無ければ現在のフォルダー。
             // `item.path.parent()` は使わない——GD/Box のフラット ID ではパスが場所を表さない。
@@ -775,19 +794,125 @@ impl PreviewController {
                 .as_ref()
                 .map(|r| r.display().to_string())
                 .unwrap_or_else(current_location);
-            Self::build_info(InfoTarget::Item { item, location })
+            Self::build_info(InfoTarget::Item { item, location }, metadata)
         } else {
             let current = pane.get_current_path();
             let name = current
                 .file_name()
                 .unwrap_or_else(|| current.to_string_lossy().to_string());
-            Self::build_info(InfoTarget::Folder {
-                name,
-                location: current_location(),
-            })
+            Self::build_info(
+                InfoTarget::Folder {
+                    name,
+                    location: current_location(),
+                },
+                None,
+            )
         };
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_info(Some(view));
+        }
+    }
+
+    /// 詳細タブがメタデータを読む対象か。実ファイルだけで、ディレクトリ・仮想パス（クラウド・
+    /// アーカイブ等）は対象外——列の解決（`MetadataResolver`）が除外するものと揃える。
+    /// 同一性の鍵（[`InfoKey`]）と、ジョブへ渡す `RoleItem` を返す。
+    fn info_metadata_target(
+        pane: &crate::presentation::components::pane::Pane,
+        item: &FileItem,
+    ) -> Option<(InfoKey, crate::application::roles_updater::RoleItem)> {
+        if item.file_type.is_dir() {
+            return None;
+        }
+        let current = pane.get_current_path();
+        let role = super::roles_controller::build_role_item(0, item, current, 0)?;
+        if role.is_virtual {
+            return None;
+        }
+        let key = InfoKey {
+            folder_url: current.to_canonical_url(),
+            path: item.path.clone(),
+            size: item.size,
+            modified: item.last_modified,
+        };
+        Some((key, role))
+    }
+
+    /// 詳細タブのメタデータの状態を対象に合わせる。**投入はここだけ**（`show_info` から来る）。
+    ///
+    /// 読み終えた対象・結果待ちの対象と同じなら何もしない（再描画のたびに投入し直さない）。
+    /// 違う対象なら旧ジョブを取り消して世代を進め、新しく投入する。対象外なら読んだ値も捨てる。
+    fn sync_info_metadata(
+        state: &mut WindowState,
+        target: Option<(InfoKey, crate::application::roles_updater::RoleItem)>,
+    ) {
+        let Some((key, role)) = target else {
+            Self::cancel_info(state);
+            state.ui.layout_state.info_metadata = None;
+            return;
+        };
+        let layout = &state.ui.layout_state;
+        let loaded = layout
+            .info_metadata
+            .as_ref()
+            .is_some_and(|(k, _)| *k == key);
+        if loaded || layout.info_pending.as_ref() == Some(&key) {
+            return;
+        }
+        Self::cancel_info(state);
+        let layout = &mut state.ui.layout_state;
+        layout.info_metadata = None;
+        layout.info_generation.0 = layout.info_generation.0.wrapping_add(1);
+        layout.info_pending = Some(key);
+        let generation = layout.info_generation;
+        if let Some(jm) = state.services.job_manager.as_ref() {
+            let job_id = jm.request_info_metadata(
+                generation,
+                role,
+                state.services.metadata_resolver.clone(),
+                state.services.info_metadata_notifier.clone(),
+            );
+            state.ui.layout_state.info_in_flight = Some(job_id);
+        }
+    }
+
+    /// 詳細タブのメタデータ読み取りを取り消す。ジョブを止め、世代を進めて遅延結果を捨てる。
+    /// 何も投入していなければ何もしない。
+    fn cancel_info(state: &mut WindowState) {
+        let layout = &mut state.ui.layout_state;
+        let in_flight = layout.info_in_flight.take();
+        if in_flight.is_none() && layout.info_pending.is_none() {
+            return;
+        }
+        layout.info_pending = None;
+        layout.info_generation.0 = layout.info_generation.0.wrapping_add(1);
+        if let Some(old) = in_flight
+            && let Some(jm) = state.services.job_manager.as_ref()
+        {
+            jm.request_cancel(old);
+        }
+    }
+
+    /// `AppMessage::InfoMetadataReady` 受信（#1507）。世代が一致する結果だけ採用し、詳細タブを
+    /// 映していれば描き直す。描き直し（`show_info`）は鍵が一致するので再投入しない。
+    pub fn handle_info_metadata_ready(
+        state: &mut WindowState,
+        payload: crate::application::job_manager::InfoMetadataPayload,
+    ) {
+        if payload.target != state.ui.layout_state.info_generation {
+            return;
+        }
+        let layout = &mut state.ui.layout_state;
+        if layout.info_in_flight == Some(payload.job_id) {
+            layout.info_in_flight = None;
+        }
+        let Some(key) = layout.info_pending.take() else {
+            return;
+        };
+        // 値が無かった（`None`）場合も「読み終えた」として空の値を持つ。持たないと描き直しのたびに
+        // 鍵が不一致になり、再投入が続く。
+        layout.info_metadata = Some((key, payload.metadata.unwrap_or_default()));
+        if Self::is_active(state) && state.ui.layout_state.side_pane_tab == SidePaneTab::Details {
+            Self::show_info(state, state.ui.pane_manager.active_pane_index());
         }
     }
 
@@ -804,7 +929,10 @@ impl PreviewController {
     }
 
     /// 詳細タブの見出しと行を i18n 済みで組み立てる（純粋。I/O 無し）。
-    fn build_info(target: InfoTarget) -> InfoView {
+    fn build_info(
+        target: InfoTarget,
+        metadata: Option<&crate::domain::item_metadata::ItemMetadata>,
+    ) -> InfoView {
         match target {
             InfoTarget::Item { item, location } => {
                 let mut rows = vec![
@@ -834,6 +962,9 @@ impl PreviewController {
                     crate::fl!("preview-details-attributes"),
                     Self::attributes_text(item.attributes),
                 ));
+                if let Some(metadata) = metadata {
+                    rows.extend(Self::metadata_rows(metadata));
+                }
                 InfoView {
                     title: safe_title(item.name.clone()),
                     rows,
@@ -854,6 +985,36 @@ impl PreviewController {
                 )],
             },
         }
+    }
+
+    /// メタデータの行（撮影日時・画像サイズ・タイトル等）。**値のあるフィールドだけ**を行にする
+    /// （値の有無はフィールド単位。項目単位で判定すると値の無い行が並ぶ, #1385）。書式は列表示と
+    /// 同じ `metadata_cell_text`、ラベルも列見出しと同じ。
+    fn metadata_rows(
+        metadata: &crate::domain::item_metadata::ItemMetadata,
+    ) -> Vec<(String, String)> {
+        use crate::domain::item_metadata::{MetadataField, MetadataSortValues};
+        let values = MetadataSortValues::from(std::sync::Arc::new(metadata.clone()));
+        MetadataField::ALL
+            .into_iter()
+            .filter(|field| values.has(*field))
+            .map(|field| {
+                let label_key = match field {
+                    MetadataField::DateTaken => "label-col-date-taken",
+                    MetadataField::Dimensions => "label-col-dimensions",
+                    MetadataField::Title => "label-col-title",
+                    MetadataField::Artist => "label-col-artist",
+                    MetadataField::Album => "label-col-album",
+                    MetadataField::PageCount => "label-col-pages",
+                };
+                let text = super::roles_controller::metadata_cell_text(field, Some(metadata));
+                (
+                    crate::infrastructure::i18n::tr(label_key),
+                    // タイトル等はファイル内の文字列で、制御文字・双方向制御を含みうる。
+                    crate::domain::suspicious_name::display_safe(&text).into_owned(),
+                )
+            })
+            .collect()
     }
 
     /// 種類ラベル（`file_item_roles` と同じ規則）。ディレクトリ/拡張子あり/拡張子なしを出し分ける。
@@ -3218,10 +3379,13 @@ mod tests {
     fn info_rows_omit_missing_created() {
         let created_label = crate::fl!("info-row-created");
         let labels = |item: &FileItem| -> Vec<String> {
-            PreviewController::build_info(InfoTarget::Item {
-                item,
-                location: "C:/work".to_string(),
-            })
+            PreviewController::build_info(
+                InfoTarget::Item {
+                    item,
+                    location: "C:/work".to_string(),
+                },
+                None,
+            )
             .rows
             .into_iter()
             .map(|(label, _)| label)
@@ -3248,10 +3412,13 @@ mod tests {
     #[test]
     fn info_view_shapes_follow_the_target() {
         let item = mk_item("a.txt");
-        let single = PreviewController::build_info(InfoTarget::Item {
-            item: &item,
-            location: "C:/work".to_string(),
-        });
+        let single = PreviewController::build_info(
+            InfoTarget::Item {
+                item: &item,
+                location: "C:/work".to_string(),
+            },
+            None,
+        );
         assert_eq!(single.title, "a.txt");
         assert!(
             single
@@ -3260,19 +3427,199 @@ mod tests {
                 .any(|(l, v)| *l == crate::fl!("info-row-location") && v == "C:/work")
         );
 
-        let multi = PreviewController::build_info(InfoTarget::Multi(SelectionSummary {
-            count: 3,
-            size: 2048,
-            has_file: true,
-        }));
+        let multi = PreviewController::build_info(
+            InfoTarget::Multi(SelectionSummary {
+                count: 3,
+                size: 2048,
+                has_file: true,
+            }),
+            None,
+        );
         assert_eq!(multi.rows.len(), 2);
         assert_eq!(multi.rows[0].1, "3");
 
-        let folder = PreviewController::build_info(InfoTarget::Folder {
-            name: "work".to_string(),
-            location: "C:/work".to_string(),
-        });
+        let folder = PreviewController::build_info(
+            InfoTarget::Folder {
+                name: "work".to_string(),
+                location: "C:/work".to_string(),
+            },
+            None,
+        );
         assert_eq!(folder.title, "work");
         assert_eq!(folder.rows.len(), 1);
+    }
+
+    // ─── 詳細タブのメタデータ（#1507 M2）─────────────────────────────────
+
+    /// 詳細タブを開いた状態（モック一覧＋実 `JobManager`）。投入は `info_pending` と `info_in_flight`、
+    /// 世代（`info_generation`）で観測する。
+    fn state_with_details_open() -> WindowState {
+        let mut state = state_with_preview_open();
+        crate::presentation::windows::window_state::pane_test_support::enable_role_resolve_jobs(
+            &mut state,
+        );
+        PreviewController::apply_tab(&mut state, SidePaneTab::Details);
+        state
+    }
+
+    fn mk_dir(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            std::path::PathBuf::from(format!("C:\\{name}")),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// 詳細タブで実ファイルを選ぶとメタデータ読み取りを投入する。ディレクトリと仮想パスは投入しない。
+    #[test]
+    fn details_tab_submits_info_metadata_for_local_file() {
+        let mut state = state_with_details_open();
+        navigate(&mut state, vec![mk_item("a.jpg")], "a.jpg");
+        assert!(
+            state.ui.layout_state.info_pending.is_some(),
+            "実ファイルのカーソル行ではメタデータ読み取りを投入すること"
+        );
+        assert!(state.ui.layout_state.info_in_flight.is_some());
+
+        let mut state = state_with_details_open();
+        navigate(&mut state, vec![mk_dir("dir")], "dir");
+        assert!(
+            state.ui.layout_state.info_pending.is_none(),
+            "ディレクトリは投入しない"
+        );
+
+        let mut state = state_with_details_open();
+        let mut remote = mk_item("a.jpg");
+        remote.path = std::path::PathBuf::from("https://example.com/a.jpg");
+        navigate(&mut state, vec![remote], "a.jpg");
+        assert!(
+            state.ui.layout_state.info_pending.is_none(),
+            "仮想パスは投入しない"
+        );
+    }
+
+    /// 同じ項目で `show_info` を繰り返しても、世代は進まず再投入もしない（読み込み中・読み終えた後の
+    /// どちらでも）。
+    #[test]
+    fn same_item_does_not_resubmit_info_metadata() {
+        let mut state = state_with_details_open();
+        navigate(&mut state, vec![mk_item("a.jpg")], "a.jpg");
+        let generation = state.ui.layout_state.info_generation;
+        let job = state.ui.layout_state.info_in_flight;
+
+        PreviewController::show_info(&mut state, 0);
+        assert_eq!(state.ui.layout_state.info_generation, generation);
+        assert_eq!(state.ui.layout_state.info_in_flight, job);
+
+        // 読み終えた後に描き直しても同じ。
+        let payload = crate::application::job_manager::InfoMetadataPayload {
+            job_id: job.expect("job"),
+            target: generation,
+            metadata: None,
+        };
+        PreviewController::handle_info_metadata_ready(&mut state, payload);
+        assert!(state.ui.layout_state.info_metadata.is_some());
+        PreviewController::show_info(&mut state, 0);
+        assert_eq!(state.ui.layout_state.info_generation, generation);
+        assert!(state.ui.layout_state.info_pending.is_none());
+        assert!(state.ui.layout_state.info_in_flight.is_none());
+    }
+
+    /// 世代が一致しない結果（項目が移った後に届いたもの）は採用しない。
+    #[test]
+    fn stale_info_metadata_is_discarded() {
+        let mut state = state_with_details_open();
+        navigate(
+            &mut state,
+            vec![mk_item("a.jpg"), mk_item("b.jpg")],
+            "a.jpg",
+        );
+        let stale = state.ui.layout_state.info_generation;
+        let job = state.ui.layout_state.info_in_flight.expect("job");
+        navigate(
+            &mut state,
+            vec![mk_item("a.jpg"), mk_item("b.jpg")],
+            "b.jpg",
+        );
+        assert_ne!(state.ui.layout_state.info_generation, stale);
+
+        PreviewController::handle_info_metadata_ready(
+            &mut state,
+            crate::application::job_manager::InfoMetadataPayload {
+                job_id: job,
+                target: stale,
+                metadata: Some(crate::domain::item_metadata::ItemMetadata {
+                    title: Some("old".to_string()),
+                    ..Default::default()
+                }),
+            },
+        );
+
+        assert!(
+            state.ui.layout_state.info_metadata.is_none(),
+            "古い世代の結果を採用してはいけない"
+        );
+        assert!(state.ui.layout_state.info_pending.is_some());
+    }
+
+    /// プレビュータブへ切り替えると、読み取りを取り消して世代を進め、読んだ値も捨てる。
+    #[test]
+    fn leaving_details_cancels_info_metadata() {
+        let mut state = state_with_details_open();
+        navigate(&mut state, vec![mk_item("a.jpg")], "a.jpg");
+        let generation = state.ui.layout_state.info_generation;
+
+        PreviewController::apply_tab(&mut state, SidePaneTab::Preview);
+
+        assert!(state.ui.layout_state.info_in_flight.is_none());
+        assert!(state.ui.layout_state.info_pending.is_none());
+        assert_ne!(state.ui.layout_state.info_generation, generation);
+    }
+
+    /// 行は値のあるフィールドだけ。タイトルだけなら 1 行、撮影日時と画像サイズなら 2 行。
+    #[test]
+    fn info_rows_skip_missing_fields() {
+        use crate::domain::item_metadata::ItemMetadata;
+        let item = mk_item("a.jpg");
+        let build = |m: Option<&ItemMetadata>| {
+            PreviewController::build_info(
+                InfoTarget::Item {
+                    item: &item,
+                    location: "C:/".to_string(),
+                },
+                m,
+            )
+            .rows
+        };
+        let base = build(None).len();
+        let labels = |m: &ItemMetadata| -> Vec<String> {
+            build(Some(m))
+                .into_iter()
+                .skip(base)
+                .map(|(l, _)| l)
+                .collect()
+        };
+        let tr = crate::infrastructure::i18n::tr;
+
+        let title_only = ItemMetadata {
+            title: Some("T".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(labels(&title_only), vec![tr("label-col-title")]);
+
+        let photo = ItemMetadata {
+            date_taken: Some(std::time::SystemTime::UNIX_EPOCH),
+            width: Some(640),
+            height: Some(480),
+            ..Default::default()
+        };
+        assert_eq!(
+            labels(&photo),
+            vec![tr("label-col-date-taken"), tr("label-col-dimensions")]
+        );
+        assert!(labels(&ItemMetadata::default()).is_empty());
     }
 }
