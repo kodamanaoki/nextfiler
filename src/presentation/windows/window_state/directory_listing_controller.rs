@@ -430,8 +430,7 @@ impl DirectoryListingController {
         }
         let config = repo.load();
         let role_str = config.resolved_group_role(&path.to_canonical_url())?;
-        // メタデータのロールはグループ化できない（#1385）。config に書かれていても無視する。
-        SortRole::from_config_str(&role_str).filter(|r| r.is_groupable())
+        SortRole::from_config_str(&role_str)
     }
 
     /// このフォルダー `path` の保存済みソートを解決する（#478）。フォルダー個別 → グローバル既定の
@@ -486,8 +485,7 @@ impl DirectoryListingController {
         }
         let repo = state.services.config_repository.as_ref()?;
         let role_str = repo.load().resolved_group_role(&path.to_canonical_url())?;
-        // メタデータのロールはグループ化できない（#1385）。config に書かれていても無視する。
-        SortRole::from_config_str(&role_str).filter(|r| r.is_groupable())
+        SortRole::from_config_str(&role_str)
     }
 
     /// このフォルダー `path` の保存済みアイコンサイズ段を解決する（#883）。フォルダー個別 →
@@ -1140,7 +1138,7 @@ impl DirectoryListingController {
             .get(pane_index)
             .map(|p| p.active_tab_index())
         {
-            MetadataSortController::ensure_sort_metadata(state, pane_index, tab_index);
+            MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
         }
 
         // アイテム状態オーバーレイ（#479）を背景で集め直す。列挙が確定したここで起こすので、
@@ -2166,7 +2164,7 @@ impl DirectoryListingController {
                 cached_size_hits,
             );
             // 隠れたタブでも、保存済みのソート指定がメタデータなら未走査分を読んでおく（#1385）。
-            MetadataSortController::ensure_sort_metadata(state, pane_idx, tab_idx);
+            MetadataSortController::ensure_metadata_scan(state, pane_idx, tab_idx);
             return;
         }
 
@@ -5904,10 +5902,74 @@ mod tests {
         );
     }
 
+    /// 保存済みのグループ基準がメタデータのフォルダーは、ソートが名前でも**列挙完了**で全件走査が出る（#2570）。
+    ///
+    /// 落ちる条件: 列挙完了の経路がグループ基準を見ない（ソートだけで判定すると、保存済みの
+    /// グループ化で開いても全件が「値なし」のまま固まる）。
+    #[test]
+    fn listing_with_saved_metadata_group_submits_scan() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            ScanProbe, attach_scan_probe, wait_until_jobs_idle,
+        };
+
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        let probe = ScanProbe::new(&[], false);
+        attach_scan_probe(&mut state, &probe);
+        let config = crate::domain::config::AppConfig {
+            view_defaults: Some(crate::domain::config::ViewProperties {
+                group_role: Some("artist".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
+        let fs = state.services.file_system.clone();
+        let window = HWND(std::ptr::null_mut());
+        let job = JobId::from_raw(22);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: VirtualPath::from_physical(PathBuf::from("C:\\")),
+                result: Ok(PreparedListing {
+                    path: VirtualPath::from_physical(PathBuf::from("C:\\")),
+                    fs,
+                    items: vec![parent_dir_item(), mk_item("b.txt"), mk_item("c.txt")],
+                    kind: NavKind::Replace,
+                    target_name: None,
+                    sorted_natural: Some(true),
+                }),
+            },
+        );
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        assert!(
+            tab.list_view
+                .as_ref()
+                .is_some_and(|lv| !lv.current_sort().has_metadata_role()),
+            "前提: ソートはメタデータではない"
+        );
+        assert!(
+            tab.metadata_scan.is_some(),
+            "列挙完了でグループ化用の走査が出る"
+        );
+        wait_until_jobs_idle(&state);
+        let mut asked = probe.asked();
+        asked.sort();
+        assert_eq!(asked, vec!["b.txt", "c.txt"], "`..` は読まない");
+    }
+
     /// 保存済みのソート指定がメタデータのフォルダーは、**列挙完了**で未走査分の全件走査が投入される。
     /// ストリーミングの途中バッチ（到着順の部分列挙）では投入しない（#1385 / #533）。
     ///
-    /// 落ちる条件: 列挙完了の経路が `ensure_sort_metadata` を呼ばない（保存済みソートで開いても
+    /// 落ちる条件: 列挙完了の経路が `ensure_metadata_scan` を呼ばない（保存済みソートで開いても
     /// 値が揃わず並ばない）／途中バッチでも呼ぶ（列挙の途中のモデルへ走査し、次のバッチで捨てる）。
     #[test]
     fn saved_metadata_sort_scans_on_listing_completion() {
@@ -5990,10 +6052,10 @@ mod tests {
         assert_eq!(asked, vec!["b.txt", "c.txt"], "`..` は読まない");
     }
 
-    /// config の `group_role` にメタデータのロール（`artist` 等）が書かれていても、グループ化しない
-    /// （#1385）。落ちる条件: 解決関数が `from_config_str` の結果をそのまま返す。
+    /// config の `group_role` にメタデータのロール（`artist` 等）が書かれていれば、そのロールで
+    /// グループ化する（#2570）。落ちる条件: 解決関数がメタデータのロールを `None` へ落とす。
     #[test]
-    fn a_metadata_group_role_in_config_resolves_to_no_grouping() {
+    fn a_metadata_group_role_in_config_resolves_to_that_role() {
         let mk = |role: &str| {
             FixedConfigStore(crate::domain::config::AppConfig {
                 view_defaults: Some(crate::domain::config::ViewProperties {
@@ -6006,7 +6068,9 @@ mod tests {
         let path = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
         assert_eq!(
             DirectoryListingController::resolve_group_from_repo(&mk("artist"), &path),
-            None
+            Some(SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::Artist
+            ))
         );
         assert_eq!(
             DirectoryListingController::resolve_group_from_repo(&mk("type"), &path),
@@ -6016,7 +6080,9 @@ mod tests {
         state.services.config_repository = Some(Arc::new(mk("artist")));
         assert_eq!(
             DirectoryListingController::resolve_saved_group_role(&state, &path),
-            None
+            Some(SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::Artist
+            ))
         );
     }
 

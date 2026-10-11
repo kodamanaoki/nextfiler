@@ -817,6 +817,9 @@ pub unsafe fn handle(
                     PopupMenuKind::Sort => {
                         crate::presentation::windows::window_state::sort_menu::open(hwnd)
                     }
+                    PopupMenuKind::Group => {
+                        crate::presentation::windows::window_state::group_menu::open(hwnd)
+                    }
                     PopupMenuKind::SavedFilter(purpose) => {
                         crate::presentation::windows::window_state::saved_filter_menu::open(hwnd, purpose)
                     }

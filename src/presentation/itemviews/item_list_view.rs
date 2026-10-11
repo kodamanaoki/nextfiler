@@ -4919,6 +4919,87 @@ mod tests {
         assert_eq!(pending, Some(SortSpec::single(SortRole::Size, false)));
     }
 
+    /// メタデータのグループ化（#2570）で、走査結果が見出しだけを変えたとき（行の並びは同じ）は
+    /// 編集中のインラインリネームを畳まない。行が動いたときは従来どおり畳む。
+    ///
+    /// 落ちる条件: 見出しだけの変化を「行が動いた」として扱う——走査待ちの間に始めた改名の入力が
+    /// 黙って捨てられる（PR#2576 レビュー P2）。
+    #[test]
+    fn metadata_regroup_without_row_moves_keeps_the_inline_rename() {
+        use crate::application::item_model::FileItemModel;
+        use crate::domain::item_metadata::{ItemMetadata, MetadataField};
+        use crate::domain::{FileItem, FileType};
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+        let theme = Theme::new(&None);
+        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let file = |name: &str| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(format!(r"C:\{name}")),
+                FileType::File,
+                1,
+                None,
+                0,
+            )
+        };
+        let model = FileItemModel::new(vec![file("a.txt"), file("b.txt")]);
+        let a = model.source_id_of("a.txt").expect("a.txt");
+        let b = model.source_id_of("b.txt").expect("b.txt");
+        view.set_model(Box::new(model));
+        view.set_group_role(Some(SortRole::Metadata(MetadataField::Artist)));
+        let artist = |name: &str| {
+            Some(Arc::new(ItemMetadata {
+                artists: vec![name.to_string()],
+                ..Default::default()
+            }))
+        };
+        let editing = |view: &ItemListView| {
+            unsafe { state_mut(view.handle) }.is_some_and(|s| inline_edit::is_editing(s))
+        };
+
+        let began = view.begin_inline_rename(0, None);
+        let before = editing(&view);
+        // 全件が「値なし」→「Bob」。並び（a, b）は同じで見出しだけが変わる。
+        let layout_only = view.apply_item_metadata(&[(a, artist("Bob")), (b, artist("Bob"))]);
+        let after_layout = editing(&view);
+        // b を「Alice」にすると b が前のグループへ移り、行が動く。
+        let rows_moved = view.apply_item_metadata(&[(b, artist("Alice"))]);
+        let after_rows = editing(&view);
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+
+        assert!(began && before, "前提: 改名の編集が始まっている");
+        assert!(!layout_only, "見出しだけの変化は「行が動いた」ではない");
+        assert!(after_layout, "見出しだけの変化では改名を畳まない");
+        assert!(rows_moved, "行が動いたら true");
+        assert!(!after_rows, "行が動いたら改名を畳む");
+    }
+
     /// 背景 stat（#2327）で陳腐化が分かった行だけ、キャッシュ由来（stale）の上書きと比較キーを
     /// 外す。その場で測った（fresh）行には触らない。
     #[test]

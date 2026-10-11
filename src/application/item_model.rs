@@ -39,8 +39,8 @@ pub enum SortRole {
     CreatedTime,
     /// 種別（拡張子）。
     Type,
-    /// メタデータ列（#1385）。値の無い項目は昇順・降順どちらでも末尾へ置く。グループ化の基準には
-    /// ならない（[`is_groupable`](SortRole::is_groupable)）。
+    /// メタデータ列（#1385）。値の無い項目は昇順・降順どちらでも末尾へ置く。グループ化の基準にも
+    /// なり（#2570）、値なしのグループは同じく両方向で末尾に置く。
     Metadata(MetadataField),
 }
 
@@ -82,12 +82,6 @@ impl SortRole {
         }
     }
 
-    /// グループ化の基準にできるか。メタデータは `group_key_of` が `FileItem` しか受け取らず
-    /// 値を持たないので対象外（#1385）。
-    pub fn is_groupable(self) -> bool {
-        !matches!(self, SortRole::Metadata(_))
-    }
-
     /// メタデータロールならそのフィールド。
     pub fn metadata_field(self) -> Option<MetadataField> {
         match self {
@@ -95,6 +89,18 @@ impl SortRole {
             _ => None,
         }
     }
+}
+
+/// 後から載せた値（走査したメタデータ, #1385 / #2570）で表示がどう変わったか。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ViewChange {
+    /// 何も変わらない。
+    Unchanged,
+    /// 行の並びは同じで、グループの見出し（ラベル・件数・境界）だけが変わった。可視 index と
+    /// 行の対応は保たれる。
+    Layout,
+    /// 可視の行の並びが変わった。
+    Rows,
 }
 
 /// ソートキー（主 + 副）の最大数（#1462）。
@@ -1119,8 +1125,6 @@ impl FileItemModel {
     /// グループ化の基準を設定する（#880）。`None` で解除。基準が変わると折りたたみ状態は
     /// 引き継げない（キーの意味が変わる）ので破棄する。
     pub fn set_group_role(&mut self, role: Option<SortRole>) {
-        // グループ化できないロール（メタデータ, #1385）は「なし」として扱う。
-        let role = role.filter(|r| r.is_groupable());
         if self.group == role {
             return;
         }
@@ -1196,8 +1200,10 @@ impl FileItemModel {
         };
 
         let base: &[usize] = filtered.as_deref().unwrap_or(&self.order);
+        let keys = &self.keys;
         let grouped = grouping::group_items(
             &self.items,
+            |i| keys[i].metadata.value(),
             base,
             role,
             self.sort.primary().1,
@@ -1281,14 +1287,19 @@ impl FileItemModel {
     }
 
     /// 走査したメタデータ（#1385）を比較キーへ載せる。`entries` は `(安定 ID ＝ source index,
-    /// 値)` で、値が `None` なら「走査したが値なし」。範囲外の ID は無視する。**表示順が実際に
-    /// 変わったら `true`** を返す（[`set_measured_sizes`](Self::set_measured_sizes) と同じ作法:
-    /// 並べ替えた事実ではなく結果の差を答える。動いていないのに `true` を返すと、ビューが編集中の
-    /// インラインリネーム（#899）を畳んでしまう）。
+    /// 値)` で、値が `None` なら「走査したが値なし」。範囲外の ID は無視する。戻り値は**結果の差**
+    /// （[`set_measured_sizes`](Self::set_measured_sizes) と同じ作法: 並べ替えた事実ではなく結果を
+    /// 答える）。
     ///
-    /// 現在のソート指定が**主キーか副キーに** `Metadata` を含むときだけ**このメソッド自身が
+    /// 現在のソート指定が**主キーか副キーに** `Metadata` を含むときは**このメソッド自身が
     /// 並べ替える**（理由は `set_measured_sizes` と同じ。`order` の整列済み不変条件を保つ）。
-    /// 含まなければ並びは変わらないのでキーを書くだけ。
+    /// 含まなくても、グループ化の基準がメタデータ（#2570）なら可視ビューを組み直す。どちらでも
+    /// なければ並びは変わらないのでキーを書くだけ。
+    ///
+    /// 「行が動いた」（[`ViewChange::Rows`]）と「見出しだけ変わった」（[`ViewChange::Layout`]）を
+    /// 分けて返す。後者は可視 index と行の対応が保たれるので、ビューは編集中のインラインリネーム
+    /// （#899）を畳まずにレイアウトだけ同期する（PR#2576 レビュー）。見出しの差を返さないと、
+    /// レイアウト同期が走らず見出しが古いまま残る。
     ///
     /// 背景ソートが飛行中だと `keys` は `Arc` 共有なので `make_mut` が写しを取る＝ジョブは**計算前の
     /// キー**で並べ続ける。呼び出し側はタブの `sort_generation` を進めて、その結果を世代不一致として
@@ -1296,7 +1307,7 @@ impl FileItemModel {
     pub fn set_item_metadata(
         &mut self,
         entries: impl IntoIterator<Item = (usize, Option<Arc<ItemMetadata>>)>,
-    ) -> bool {
+    ) -> ViewChange {
         let keys = Arc::make_mut(&mut self.keys);
         let mut wrote = false;
         for (arena_id, value) in entries {
@@ -1306,12 +1317,33 @@ impl FileItemModel {
             key.metadata = MetadataKey::Scanned(value.map(MetadataSortValues::from));
             wrote = true;
         }
-        if !wrote || !self.sort.has_metadata_role() {
-            return false;
+        if !wrote {
+            return ViewChange::Unchanged;
         }
-        let before = self.order.clone();
-        self.rebuild_order();
-        self.order != before
+        let sorts_by_metadata = self.sort.has_metadata_role();
+        let groups_by_metadata = matches!(self.group, Some(SortRole::Metadata(_)));
+        if !sorts_by_metadata && !groups_by_metadata {
+            return ViewChange::Unchanged;
+        }
+        let before_order = self.order.clone();
+        let before_view = self.view.clone();
+        let before_groups = self.groups.clone();
+        if sorts_by_metadata {
+            self.rebuild_order();
+        } else {
+            self.rebuild_view();
+        }
+        // 可視の並び（`view` があればそれ、無ければ `order`）が変われば行が動いた。
+        let rows_moved =
+            self.view != before_view || (self.view.is_none() && self.order != before_order);
+        if rows_moved {
+            ViewChange::Rows
+        } else if self.groups != before_groups {
+            // 並びが同じでも、見出しのラベル・件数・境界が変わればレイアウトの組み直しが要る。
+            ViewChange::Layout
+        } else {
+            ViewChange::Unchanged
+        }
     }
 
     /// まだ走査していない（`Unscanned`）項目の安定 ID（source index）一覧（#1385）。
@@ -3550,6 +3582,13 @@ mod tests {
         }))
     }
 
+    fn meta_artist(t: &str) -> Option<Arc<ItemMetadata>> {
+        Some(Arc::new(ItemMetadata {
+            artists: vec![t.to_string()],
+            ..Default::default()
+        }))
+    }
+
     const TITLE: SortRole = SortRole::Metadata(MetadataField::Title);
 
     /// 値あり 2（p: "Beta", q: "Alpha"）・走査済み値なし 1（r）・未走査 1（s）・フォルダー 1。
@@ -3634,19 +3673,31 @@ mod tests {
         ]);
         let (a, b) = (sid(&model, "a.txt"), sid(&model, "b.txt"));
         // 名前ソート中は並びが変わらない。
-        assert!(!model.set_item_metadata([(a, meta_title("Z")), (b, meta_title("A"))]));
+        assert_eq!(
+            model.set_item_metadata([(a, meta_title("Z")), (b, meta_title("A"))]),
+            ViewChange::Unchanged
+        );
         assert_eq!(names(&model), vec!["a.txt", "b.txt"]);
         // Metadata ソートへ切り替えると値の順に並ぶ。
         model.set_sort(SortSpec::single(TITLE, false));
         assert_eq!(names(&model), vec!["b.txt", "a.txt"]);
         // 値を入れ替えると並びが変わる。
-        assert!(model.set_item_metadata([(a, meta_title("A")), (b, meta_title("Z"))]));
+        assert_eq!(
+            model.set_item_metadata([(a, meta_title("A")), (b, meta_title("Z"))]),
+            ViewChange::Rows
+        );
         assert_eq!(names(&model), vec!["a.txt", "b.txt"]);
         // 同じ値の再設定は並びが変わらない。
-        assert!(!model.set_item_metadata([(a, meta_title("A")), (b, meta_title("Z"))]));
+        assert_eq!(
+            model.set_item_metadata([(a, meta_title("A")), (b, meta_title("Z"))]),
+            ViewChange::Unchanged
+        );
         // 存在しない ID と空入力は無視する。
-        assert!(!model.set_item_metadata([(999, meta_title("x"))]));
-        assert!(!model.set_item_metadata(Vec::new()));
+        assert_eq!(
+            model.set_item_metadata([(999, meta_title("x"))]),
+            ViewChange::Unchanged
+        );
+        assert_eq!(model.set_item_metadata(Vec::new()), ViewChange::Unchanged);
     }
 
     /// 副キーがメタデータでも自分で並べ直す（主キーだけを見ると不変条件が破れる）。
@@ -3658,7 +3709,10 @@ mod tests {
         ]);
         let (a, b) = (sid(&model, "a.txt"), sid(&model, "b.txt"));
         model.set_sort(SortSpec::single(SortRole::Size, false).toggled_secondary(TITLE));
-        assert!(model.set_item_metadata([(a, meta_title("Z")), (b, meta_title("A"))]));
+        assert_eq!(
+            model.set_item_metadata([(a, meta_title("Z")), (b, meta_title("A"))]),
+            ViewChange::Rows
+        );
         assert_eq!(names(&model), vec!["b.txt", "a.txt"]);
     }
 
@@ -3744,15 +3798,78 @@ mod tests {
     }
 
     #[test]
-    fn metadata_roles_are_not_groupable() {
-        assert!(SortRole::Name.is_groupable() && SortRole::Size.is_groupable());
+    fn metadata_roles_are_groupable() {
         for field in MetadataField::ALL {
-            assert!(!SortRole::Metadata(field).is_groupable());
+            let mut model = metadata_model();
+            model.set_group_role(Some(SortRole::Metadata(field)));
+            assert_eq!(model.group_role(), Some(SortRole::Metadata(field)));
         }
-        // モデルへ渡されても「グループ化なし」のまま。
-        let mut model = metadata_model();
-        model.set_group_role(Some(TITLE));
-        assert_eq!(model.group_role(), None);
+    }
+
+    /// ソートが名前でも、グループ基準がメタデータなら走査結果でグループを組み直す。
+    #[test]
+    fn scanned_metadata_regroups_when_only_grouping_uses_metadata() {
+        let mut model = FileItemModel::new(vec![
+            item("a.txt", FileType::File, 1, 0),
+            item("b.txt", FileType::File, 1, 0),
+            item("c.txt", FileType::File, 1, 0),
+        ]);
+        let (a, b, c) = (
+            sid(&model, "a.txt"),
+            sid(&model, "b.txt"),
+            sid(&model, "c.txt"),
+        );
+        model.set_group_role(Some(SortRole::Metadata(MetadataField::Artist)));
+        assert_eq!(model.group_spans().len(), 1, "未走査は値なしの 1 グループ");
+        assert_eq!(model.group_spans()[0].total, 3);
+
+        // 並び（a, b, c）は同じで、見出しが「値なし(3)」→「Bob(2) / 値なし(1)」に変わる。
+        assert_eq!(
+            model.set_item_metadata([(a, meta_artist("Bob")), (b, meta_artist("bob")), (c, None),]),
+            ViewChange::Layout
+        );
+        let spans = model.group_spans();
+        assert_eq!(
+            spans.iter().map(|s| s.total).collect::<Vec<_>>(),
+            vec![2, 1],
+            "Bob と bob は同じグループ、値なしは末尾"
+        );
+        assert_eq!(names(&model), vec!["a.txt", "b.txt", "c.txt"]);
+    }
+
+    /// 並び（`view`）が同じで見出しだけが変わったら `Layout`、行が動いたら `Rows` と分けて答える。
+    ///
+    /// 落ちる条件: 見出しだけの変化を `Unchanged` にする（レイアウト同期が走らず見出しが古いまま）／
+    /// `Rows` にする（ビューが編集中のインラインリネームを畳む。PR#2576 レビュー P2）。
+    #[test]
+    fn set_item_metadata_reports_change_when_only_group_spans_change() {
+        let mut model = FileItemModel::new(vec![
+            item("a.txt", FileType::File, 1, 0),
+            item("b.txt", FileType::File, 1, 0),
+        ]);
+        let (a, b) = (sid(&model, "a.txt"), sid(&model, "b.txt"));
+        model.set_group_role(Some(SortRole::Metadata(MetadataField::Artist)));
+        let view_before = names(&model);
+        let spans_before = model.group_spans().to_vec();
+
+        // 全件が値なし → 同一アーティストの 1 グループ。並びは同じ。
+        assert_eq!(
+            model.set_item_metadata([(a, meta_artist("Bob")), (b, meta_artist("Bob"))]),
+            ViewChange::Layout
+        );
+        assert_eq!(names(&model), view_before);
+        assert_ne!(model.group_spans(), spans_before.as_slice());
+        // 同じ値の再設定は何も変えない。
+        assert_eq!(
+            model.set_item_metadata([(a, meta_artist("Bob")), (b, meta_artist("Bob"))]),
+            ViewChange::Unchanged
+        );
+        // b だけ別のアーティスト（A が先）にすると、b が前のグループへ移って行が動く。
+        assert_eq!(
+            model.set_item_metadata([(b, meta_artist("Alice"))]),
+            ViewChange::Rows
+        );
+        assert_eq!(names(&model), vec!["b.txt", "a.txt"]);
     }
 
     #[test]

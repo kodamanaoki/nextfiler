@@ -360,9 +360,9 @@ pub struct CommandContext {
     /// （2 つの bool にすると、同時にチェックが付く状態を型で許してしまう）。
     /// ウィンドウ全体の状態で、読み取りに FS も config も触らない。
     pub dual_pane: bool,
-    /// アクティブコンテンツペインのグループ表示の基準（#880）。表示メニューの
-    /// 「グループ化しない / 名前 / 種類 / 更新日時 / サイズ」はこの 1 つの値からラジオ的に
-    /// **どれか 1 つだけ**チェックする（`icon_size` と同じ理由で、5 つの bool にはしない）。
+    /// アクティブコンテンツペインのグループ表示の基準（#880）。グループ化のポップアップ（#2570）の
+    /// 「グループ化しない」と 11 の基準はこの 1 つの値からラジオ的に**どれか 1 つだけ**チェックする
+    /// （`icon_size` と同じ理由で、基準ごとの bool にはしない）。
     /// `None` はグループ化しない＝`Default`。
     pub group_role: Option<crate::application::item_model::SortRole>,
     /// アクティブコンテンツペインの現在のソート（利用者から見た基準と降順か、#1480）。
@@ -833,7 +833,7 @@ fn is_sort_then_pages(ctx: &CommandContext) -> bool {
     )
 }
 
-/// グループ表示の基準が `role`（`None` はグループ化しない）か（#880 / #1500）。6 項目は排他。
+/// グループ表示の基準が `role`（`None` はグループ化しない）か（#880 / #1500 / #2570）。12 項目は排他。
 fn is_group_role(
     ctx: &CommandContext,
     role: Option<crate::application::item_model::SortRole>,
@@ -863,6 +863,54 @@ fn is_group_created(ctx: &CommandContext) -> bool {
 }
 fn is_group_size(ctx: &CommandContext) -> bool {
     is_group_role(ctx, Some(crate::application::item_model::SortRole::Size))
+}
+fn is_group_date_taken(ctx: &CommandContext) -> bool {
+    is_group_role(
+        ctx,
+        Some(crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::DateTaken,
+        )),
+    )
+}
+fn is_group_dimensions(ctx: &CommandContext) -> bool {
+    is_group_role(
+        ctx,
+        Some(crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::Dimensions,
+        )),
+    )
+}
+fn is_group_title(ctx: &CommandContext) -> bool {
+    is_group_role(
+        ctx,
+        Some(crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::Title,
+        )),
+    )
+}
+fn is_group_artist(ctx: &CommandContext) -> bool {
+    is_group_role(
+        ctx,
+        Some(crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::Artist,
+        )),
+    )
+}
+fn is_group_album(ctx: &CommandContext) -> bool {
+    is_group_role(
+        ctx,
+        Some(crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::Album,
+        )),
+    )
+}
+fn is_group_pages(ctx: &CommandContext) -> bool {
+    is_group_role(
+        ctx,
+        Some(crate::application::item_model::SortRole::Metadata(
+            crate::domain::item_metadata::MetadataField::PageCount,
+        )),
+    )
 }
 
 /// 全コマンドの単一ソース（3 画面の和集合）。
@@ -3680,6 +3728,19 @@ pub const COMMANDS: &[Command] = &[
         checked: None,
     },
     Command {
+        id: menu::IDM_VIEW_GROUP_MENU,
+        name: "group-menu",
+        name_key: "cmd-view-group-menu",
+        menu_key: Some("menu-view-group-menu"),
+        glyph: None,
+        aliases: &["group"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
+    Command {
         id: menu::IDM_VIEW_SORT_THEN_NAME,
         name: "sort-then-by-name",
         name_key: "cmd-view-sort-then-name",
@@ -3839,7 +3900,7 @@ pub const COMMANDS: &[Command] = &[
         id: menu::IDM_VIEW_GROUP_NONE,
         name: "group-none",
         name_key: "cmd-view-group-none",
-        menu_key: Some("menu-view-group-none"),
+        menu_key: None,
         glyph: None,
         aliases: &["ungroup", "no-group"],
         in_palette: true,
@@ -3854,7 +3915,7 @@ pub const COMMANDS: &[Command] = &[
         id: menu::IDM_VIEW_GROUP_NAME,
         name: "group-by-name",
         name_key: "cmd-view-group-name",
-        menu_key: Some("menu-view-group-name"),
+        menu_key: None,
         glyph: None,
         aliases: &[],
         in_palette: true,
@@ -3867,7 +3928,7 @@ pub const COMMANDS: &[Command] = &[
         id: menu::IDM_VIEW_GROUP_TYPE,
         name: "group-by-type",
         name_key: "cmd-view-group-type",
-        menu_key: Some("menu-view-group-type"),
+        menu_key: None,
         glyph: None,
         aliases: &["group-by-extension"],
         in_palette: true,
@@ -3880,7 +3941,7 @@ pub const COMMANDS: &[Command] = &[
         id: menu::IDM_VIEW_GROUP_MODIFIED,
         name: "group-by-modified",
         name_key: "cmd-view-group-modified",
-        menu_key: Some("menu-view-group-modified"),
+        menu_key: None,
         glyph: None,
         aliases: &["group-by-date"],
         in_palette: true,
@@ -3893,7 +3954,7 @@ pub const COMMANDS: &[Command] = &[
         id: menu::IDM_VIEW_GROUP_CREATED,
         name: "group-by-created",
         name_key: "cmd-view-group-created",
-        menu_key: Some("menu-view-group-created"),
+        menu_key: None,
         glyph: None,
         aliases: &[],
         in_palette: true,
@@ -3906,7 +3967,7 @@ pub const COMMANDS: &[Command] = &[
         id: menu::IDM_VIEW_GROUP_SIZE,
         name: "group-by-size",
         name_key: "cmd-view-group-size",
-        menu_key: Some("menu-view-group-size"),
+        menu_key: None,
         glyph: None,
         aliases: &[],
         in_palette: true,
@@ -3914,6 +3975,84 @@ pub const COMMANDS: &[Command] = &[
         category: Category::View,
         enabled: always,
         checked: Some(is_group_size),
+    },
+    Command {
+        id: menu::IDM_VIEW_GROUP_DATE_TAKEN,
+        name: "group-by-date-taken",
+        name_key: "cmd-view-group-date-taken",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_group_date_taken),
+    },
+    Command {
+        id: menu::IDM_VIEW_GROUP_DIMENSIONS,
+        name: "group-by-dimensions",
+        name_key: "cmd-view-group-dimensions",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_group_dimensions),
+    },
+    Command {
+        id: menu::IDM_VIEW_GROUP_TITLE,
+        name: "group-by-title",
+        name_key: "cmd-view-group-title",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_group_title),
+    },
+    Command {
+        id: menu::IDM_VIEW_GROUP_ARTIST,
+        name: "group-by-artist",
+        name_key: "cmd-view-group-artist",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_group_artist),
+    },
+    Command {
+        id: menu::IDM_VIEW_GROUP_ALBUM,
+        name: "group-by-album",
+        name_key: "cmd-view-group-album",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_group_album),
+    },
+    Command {
+        id: menu::IDM_VIEW_GROUP_PAGES,
+        name: "group-by-pages",
+        name_key: "cmd-view-group-pages",
+        menu_key: None,
+        glyph: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_group_pages),
     },
     Command {
         id: menu::IDM_VIEW_SHOW_HIDDEN,
@@ -6268,7 +6407,7 @@ mod tests {
     }
 
     /// グループ表示の基準（#880 / #1500）のチェック対象。アイコンサイズ段と同じくラジオで、
-    /// どの文脈でも 6 つのうち必ず 1 つだけがチェックされる（「グループ化しない」も 1 つの状態）。
+    /// どの文脈でも 12 個のうち必ず 1 つだけがチェックされる（「グループ化しない」も 1 つの状態）。
     const CHECK_GROUP_RADIOS: &[(usize, Option<crate::application::item_model::SortRole>)] = &[
         (menu::IDM_VIEW_GROUP_NONE, None),
         (
@@ -6291,28 +6430,48 @@ mod tests {
             menu::IDM_VIEW_GROUP_SIZE,
             Some(crate::application::item_model::SortRole::Size),
         ),
+        (
+            menu::IDM_VIEW_GROUP_DATE_TAKEN,
+            Some(crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::DateTaken,
+            )),
+        ),
+        (
+            menu::IDM_VIEW_GROUP_DIMENSIONS,
+            Some(crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::Dimensions,
+            )),
+        ),
+        (
+            menu::IDM_VIEW_GROUP_TITLE,
+            Some(crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::Title,
+            )),
+        ),
+        (
+            menu::IDM_VIEW_GROUP_ARTIST,
+            Some(crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::Artist,
+            )),
+        ),
+        (
+            menu::IDM_VIEW_GROUP_ALBUM,
+            Some(crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::Album,
+            )),
+        ),
+        (
+            menu::IDM_VIEW_GROUP_PAGES,
+            Some(crate::application::item_model::SortRole::Metadata(
+                crate::domain::item_metadata::MetadataField::PageCount,
+            )),
+        ),
     ];
 
-    /// ロール → グループ化メニュー id。**`match` が網羅なので、`SortRole` にバリアントを足すと
-    /// ここがコンパイルエラーになる**（#1500）。[`CHECK_GROUP_RADIOS`] は手書きの表なので、
-    /// これが無いと新しいロールを足したときに黙って掲載漏れする——ロールとしては動くのに
-    /// メニューから一生選べない、という #887 の `toggle_command_id` と同じ穴が空く。
-    fn group_command_for(role: crate::application::item_model::SortRole) -> usize {
-        use crate::application::item_model::SortRole;
-        match role {
-            SortRole::Name => menu::IDM_VIEW_GROUP_NAME,
-            SortRole::Type => menu::IDM_VIEW_GROUP_TYPE,
-            SortRole::ModifiedTime => menu::IDM_VIEW_GROUP_MODIFIED,
-            SortRole::CreatedTime => menu::IDM_VIEW_GROUP_CREATED,
-            SortRole::Size => menu::IDM_VIEW_GROUP_SIZE,
-            // メタデータ（#1385）はグループ化の対象外（`is_groupable` が偽）。メニューに載らない。
-            SortRole::Metadata(_) => unreachable!("メタデータはグループ化メニューの対象外"),
-        }
-    }
-
-    /// 全 [`SortRole`](crate::application::item_model::SortRole) がグループ化メニューに載っていること
-    /// （#1500）。網羅 `match` の [`group_command_for`] を唯一の対応表とし、手書きの
-    /// [`CHECK_GROUP_RADIOS`] と食い違ったらここで落とす。
+    /// 全 [`SortRole`](crate::application::item_model::SortRole)（メタデータ 6 件を含む）が、
+    /// ラジオ表 [`CHECK_GROUP_RADIOS`] にあり、そのコマンドがレジストリに登録されていること
+    /// （#1500 / #2570）。ポップアップ（`group_menu`）への掲載は、網羅 `match` を持つ
+    /// `group_menu::tests::every_sort_role_has_an_entry_in_the_group_popup` が見張る。
     #[test]
     fn every_sort_role_has_a_group_menu_command() {
         use crate::application::item_model::SortRole;
@@ -6322,17 +6481,23 @@ mod tests {
             SortRole::ModifiedTime,
             SortRole::CreatedTime,
             SortRole::Size,
-        ] {
-            let expected = group_command_for(role);
+        ]
+        .into_iter()
+        .chain(
+            crate::domain::item_metadata::MetadataField::ALL
+                .into_iter()
+                .map(SortRole::Metadata),
+        ) {
             let listed = CHECK_GROUP_RADIOS
                 .iter()
                 .find(|(_, r)| *r == Some(role))
-                .unwrap_or_else(|| panic!("{role:?} がグループ化メニューのラジオ表に無い"))
+                .unwrap_or_else(|| panic!("{role:?} がグループ化のラジオ表に無い"))
                 .0;
-            assert_eq!(listed, expected, "{role:?} のメニュー id");
+            let command = by_id(listed)
+                .unwrap_or_else(|| panic!("{role:?} のグループ化コマンドがレジストリに無い"));
             assert!(
-                by_id(expected).is_some(),
-                "{role:?} のグループ化コマンドがレジストリに無い"
+                command.menu_key.is_none(),
+                "{role:?}: 基準はメニューバーでなくポップアップに載せる"
             );
         }
     }
@@ -6421,7 +6586,7 @@ mod tests {
 
     /// グループ表示の基準（#880）は、どの基準でも**ちょうど 1 つだけ**チェックされること。
     ///
-    /// 「グループ化しない」を含めて 6 項目が排他。ここが 2 つ点くと現在の基準が読めなくなり、
+    /// 「グループ化しない」を含めて 12 項目が排他。ここが 2 つ点くと現在の基準が読めなくなり、
     /// どれも点かないと「今グループ化されているのか」がメニューから判らない。
     #[test]
     fn group_role_radios_check_exactly_the_current_role() {

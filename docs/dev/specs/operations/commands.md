@@ -363,12 +363,19 @@ args = "$D $O"
 | `sort-then-by-album` | — | 次にアルバムで並べ替え | ○ |
 | `sort-then-by-pages` | — | 次にページ数で並べ替え | ○ |
 | `sort-clear-secondary` | — | 副ソートキーを解除 | ○ |
+| `group-menu` | `group` | グループ化の基準を選ぶポップアップを開く | ○ |
 | `group-none` | `ungroup` `no-group` | グループ化しない | ○ |
 | `group-by-name` | — | 名前でグループ化 | ○ |
 | `group-by-type` | `group-by-extension` | 種類でグループ化 | ○ |
 | `group-by-modified` | `group-by-date` | 更新日時でグループ化 | ○ |
 | `group-by-created` | — | 作成日時でグループ化 | ○ |
 | `group-by-size` | — | サイズでグループ化 | ○ |
+| `group-by-date-taken` | — | 撮影日時でグループ化 | ○ |
+| `group-by-dimensions` | — | 画像サイズでグループ化 | ○ |
+| `group-by-title` | — | タイトルでグループ化 | ○ |
+| `group-by-artist` | — | アーティストでグループ化 | ○ |
+| `group-by-album` | — | アルバムでグループ化 | ○ |
+| `group-by-pages` | — | ページ数でグループ化 | ○ |
 | `toggle-hidden` | `hidden` `dotfiles` `show-hidden` | 隠しファイルの表示切替 | ○ |
 | `toggle-subfolders` | `flatten` `subfolders` `unfold` `deep` | サブフォルダーを含めて表示 | ○ |
 | `toggle-global-hide` | `show-everything` `suspend-global-hide` | 常時非表示パターンの一時解除 | ○ |

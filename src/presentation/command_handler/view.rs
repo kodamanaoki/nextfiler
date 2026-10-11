@@ -336,6 +336,42 @@ dispatch_commands! {
         ViewSettingsController::set_group_role(state, Some(SortRole::Size));
     }
 
+    menu::IDM_VIEW_GROUP_DATE_TAKEN => {
+        use crate::application::item_model::SortRole;
+        use crate::domain::item_metadata::MetadataField;
+        ViewSettingsController::set_group_role(state, Some(SortRole::Metadata(MetadataField::DateTaken)));
+    }
+
+    menu::IDM_VIEW_GROUP_DIMENSIONS => {
+        use crate::application::item_model::SortRole;
+        use crate::domain::item_metadata::MetadataField;
+        ViewSettingsController::set_group_role(state, Some(SortRole::Metadata(MetadataField::Dimensions)));
+    }
+
+    menu::IDM_VIEW_GROUP_TITLE => {
+        use crate::application::item_model::SortRole;
+        use crate::domain::item_metadata::MetadataField;
+        ViewSettingsController::set_group_role(state, Some(SortRole::Metadata(MetadataField::Title)));
+    }
+
+    menu::IDM_VIEW_GROUP_ARTIST => {
+        use crate::application::item_model::SortRole;
+        use crate::domain::item_metadata::MetadataField;
+        ViewSettingsController::set_group_role(state, Some(SortRole::Metadata(MetadataField::Artist)));
+    }
+
+    menu::IDM_VIEW_GROUP_ALBUM => {
+        use crate::application::item_model::SortRole;
+        use crate::domain::item_metadata::MetadataField;
+        ViewSettingsController::set_group_role(state, Some(SortRole::Metadata(MetadataField::Album)));
+    }
+
+    menu::IDM_VIEW_GROUP_PAGES => {
+        use crate::application::item_model::SortRole;
+        use crate::domain::item_metadata::MetadataField;
+        ViewSettingsController::set_group_role(state, Some(SortRole::Metadata(MetadataField::PageCount)));
+    }
+
     menu::IDM_VIEW_SHOW_HIDDEN => {
         // 隠しファイル表示をトグルし、フォルダー単位で永続化して現在フォルダーを再列挙する（#835）。
         ViewSettingsController::toggle_show_hidden(state);
@@ -376,6 +412,12 @@ dispatch_commands! {
                 crate::presentation::windows::main_window::app_message::PopupMenuKind::PreviewEncoding,
             ),
         );
+    }
+
+    menu::IDM_VIEW_GROUP_MENU => {
+        // グループ表示の基準のポップアップ（#2570）。選んだ項目は `WM_COMMAND` で上の
+        // `IDM_VIEW_GROUP_*` の腕へ合流する。開くのは投函してから（`IDM_VIEW_SORT_MENU` と同じ理由）。
+        post_app_message(window, AppMessage::ShowPopupMenu(PopupMenuKind::Group));
     }
 
     menu::IDM_FILTER_PRESET => {

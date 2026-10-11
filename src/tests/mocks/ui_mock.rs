@@ -260,6 +260,9 @@ impl ListViewOperation for MockListView {
         // 全件走査が起きるかを `current_sort` 越しに見るため）。
         *self.requested_sort.lock().unwrap() = None;
         *self.sort.lock().unwrap() = model.sort_spec();
+        // グループ基準もモデルの指定に従う（実ビューの `group_role()` はモデルを読む。#2570: 保存済みの
+        // メタデータのグループ化で全件走査が起きるかを `group_role` 越しに見るため）。
+        *self.group_role.lock().unwrap() = model.group_role();
         let mut items = self.items.lock().unwrap();
         let mut model_items = self.model_items.lock().unwrap();
         items.clear();
@@ -492,7 +495,8 @@ impl ListViewOperation for MockListView {
             .map(|flat| flat.unscanned_metadata_ids())
             .unwrap_or_default()
     }
-    /// 走査したメタデータの比較キーへの反映（#1385）。実モデルへ当て、並びが変わったかを返す。
+    /// 走査したメタデータの比較キーへの反映（#1385）。実モデルへ当て、行の並びが変わったかを返す
+    /// （実ビューと同じく、見出しだけの変化は `false`）。
     fn apply_item_metadata(
         &self,
         entries: &[(
@@ -508,7 +512,10 @@ impl ListViewOperation for MockListView {
             .borrow_mut()
             .as_deref_mut()
             .and_then(|m| m.as_flat_mut())
-            .is_some_and(|flat| flat.set_item_metadata(entries.iter().cloned()))
+            .is_some_and(|flat| {
+                flat.set_item_metadata(entries.iter().cloned())
+                    == crate::application::item_model::ViewChange::Rows
+            })
     }
     /// キャッシュ由来（stale）のサイズ列上書きの取り消し（#2327）。SIZE 列の `cached_cells` に
     /// あった `source_ids` だけを除き、比較キーの控え（`measured_sizes`）からも同じ行を除く
@@ -642,6 +649,11 @@ impl ListViewOperation for MockListView {
             .unwrap()
             .push(format!("set_group_role({:?})", role));
         *self.group_role.lock().unwrap() = role;
+        // 実ビューと同じくモデルへも当てる（`set_sort` と同じ扱い。#2570: 走査完了での組み直しを
+        // 実モデルのグループ境界で見るため）。
+        if let Some(model) = self.real_model.borrow_mut().as_deref_mut() {
+            model.set_group_role(role);
+        }
     }
     fn set_visible_columns(&self, columns: Option<Vec<ColumnId>>) {
         self.calls

@@ -696,6 +696,8 @@ pub enum PopupMenuKind {
     FilterPreset,
     /// 並べ替えの基準と昇降（#1480）。
     Sort,
+    /// グループ表示の基準（#2570）。
+    Group,
     /// 保存したフィルター（#1451）だけを出すポップアップ。呼び出し元ごとの用途を運ぶ。
     SavedFilter(crate::presentation::windows::window_state::saved_filter_menu::SavedFilterPurpose),
     /// 保存したタブセット（#1396）だけを出すポップアップ。呼び出し元ごとの用途を運ぶ。

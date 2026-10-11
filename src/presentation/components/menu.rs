@@ -190,6 +190,8 @@ define_menu_ids! {
     IDM_VIEW_SORT_PREV_ROLE;
     /// 並べ替えの基準と昇降を選ぶポップアップを開く（#1480）。
     IDM_VIEW_SORT_MENU;
+    /// グループ表示の基準を選ぶポップアップを開く（#2570）。12 項目の基準はここへ載せる。
+    IDM_VIEW_GROUP_MENU;
     /// 並べ替えの副キー（多段ソート、#1462）。「次に◯◯で並べ替え」は Ctrl+クリックと同じ操作
     /// （副キーへ追加 / 昇降の巡回 / 解除）。並べ替えポップアップのサブメニューに載る。既定キーは
     /// 割り当てない。
@@ -206,7 +208,8 @@ define_menu_ids! {
     IDM_VIEW_SORT_THEN_PAGES;
     /// 副キーを全て外す（#1462）。
     IDM_VIEW_SORT_CLEAR_SECONDARY;
-    /// 詳細表示のグループ表示（#880）の基準。6 つで排他のラジオ扱いにし、フォルダー単位で
+    /// 詳細表示のグループ表示（#880）の基準。12 個（メタデータ 6 件は #2570）で排他のラジオ扱い。
+    /// メニューバーには置かず `IDM_VIEW_GROUP_MENU` のポップアップに載せ、フォルダー単位で
     /// `ViewProperties.group_role`（#478 経路）へ永続化する。グループ内の並びは現在のソートの
     /// まま（グループ化はソート済みの表示順を安定に再分配する後段の射影）。
     IDM_VIEW_GROUP_NONE;
@@ -216,6 +219,12 @@ define_menu_ids! {
     /// 作成日時でグループ化する（#1500）。見出しのバケットは更新日時と同じ（今日/昨日/今週…）。
     IDM_VIEW_GROUP_CREATED;
     IDM_VIEW_GROUP_SIZE;
+    IDM_VIEW_GROUP_DATE_TAKEN;
+    IDM_VIEW_GROUP_DIMENSIONS;
+    IDM_VIEW_GROUP_TITLE;
+    IDM_VIEW_GROUP_ARTIST;
+    IDM_VIEW_GROUP_ALBUM;
+    IDM_VIEW_GROUP_PAGES;
     /// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）の表示/非表示をトグルする（#835）。フォルダー単位で
     /// `ViewProperties.show_hidden`（#478 経路）へ永続化する。
     IDM_VIEW_SHOW_HIDDEN;
@@ -701,7 +710,7 @@ define_menu_ids! {
     /// カーソル以降をマーク（#1346）。表示中の行のうちカーソル行から末尾まで（`..` を除く）
     /// を加算でマークする。既存のマークは保持する。フィルターで隠れた行はマークしない。
     /// 実行後は範囲マークの起点をカーソル行へ移す。既定キーは持たない。編集メニューは英字 26 字を使い切っているため数字を割る
-    /// （表示メニューの `menu-view-group-name` と同じ扱い）。
+    /// （`menu-s3-connect` と同じ扱い）。
     IDM_MARK_TO_END;
     /// カーソル以前をマーク（#1346）。[`IDM_MARK_TO_END`] と逆方向で、表示中の行のうち先頭
     /// からカーソル行までを加算でマークし、範囲マークの起点をカーソル行へ移す。既定キーは持たない。
@@ -1438,14 +1447,9 @@ const MENUBAR: &[MenuSection] = &[
             // 並べ替えの基準と昇降（#1480）。候補 7 件を平置きするとメニューが伸びるので、
             // 文字コード指定（#1361）と同じく選ぶと開くポップアップへ載せる。
             MenuNode::Item(IDM_VIEW_SORT_MENU),
-            // グループ表示の基準（#880 / #1500）。`MenuNode` はサブメニューを持たないため、
-            // 「なし」を先頭にした 6 項目のラジオとして平置きする。
-            MenuNode::Item(IDM_VIEW_GROUP_NONE),
-            MenuNode::Item(IDM_VIEW_GROUP_NAME),
-            MenuNode::Item(IDM_VIEW_GROUP_TYPE),
-            MenuNode::Item(IDM_VIEW_GROUP_MODIFIED),
-            MenuNode::Item(IDM_VIEW_GROUP_CREATED),
-            MenuNode::Item(IDM_VIEW_GROUP_SIZE),
+            // グループ表示の基準（#880 / #1500 / #2570）。12 項目を平置きするとメニューが伸び、
+            // 表示メニューのアクセスキーも尽きるので、並べ替えと同じく選ぶと開くポップアップへ載せる。
+            MenuNode::Item(IDM_VIEW_GROUP_MENU),
             MenuNode::Separator,
             MenuNode::Item(IDM_VIEW_SHOW_HIDDEN),
             // サブフォルダー平坦化（#1424）。隠しファイル表示と同じ「どの行を見せるか」の帯に置く。
@@ -1664,6 +1668,19 @@ mod tests {
         // （表示メニューの `IDM_VIEW_SORT_MENU` が開くポップアップ（`sort_menu`）にチェック付きで
         // 載る）ため、この検査の対象から外す。
         let sort_ids = [
+            // グループ化の 12 基準（#2570）も `IDM_VIEW_GROUP_MENU` のポップアップ（`group_menu`）に載る。
+            IDM_VIEW_GROUP_NONE,
+            IDM_VIEW_GROUP_NAME,
+            IDM_VIEW_GROUP_TYPE,
+            IDM_VIEW_GROUP_MODIFIED,
+            IDM_VIEW_GROUP_CREATED,
+            IDM_VIEW_GROUP_SIZE,
+            IDM_VIEW_GROUP_DATE_TAKEN,
+            IDM_VIEW_GROUP_DIMENSIONS,
+            IDM_VIEW_GROUP_TITLE,
+            IDM_VIEW_GROUP_ARTIST,
+            IDM_VIEW_GROUP_ALBUM,
+            IDM_VIEW_GROUP_PAGES,
             IDM_VIEW_SORT_NAME,
             IDM_VIEW_SORT_SIZE,
             IDM_VIEW_SORT_MODIFIED,
