@@ -53,6 +53,7 @@ pub(crate) mod pane_test_support;
 pub mod popup_host;
 pub mod preview_advance_controller;
 pub mod preview_controller;
+pub mod remote_edit_controller;
 pub mod roles_controller;
 pub mod saved_filter_menu;
 pub mod search_controller;
@@ -124,6 +125,7 @@ pub use preview_advance_controller::{
     AdvanceDirection, AdvanceLanding, AdvanceOrigin, PreviewAdvanceController,
 };
 pub use preview_controller::PreviewController;
+pub use remote_edit_controller::{RemoteEditController, RemoteEditState};
 pub use roles_controller::RolesController;
 pub use search_controller::SearchController;
 pub use slideshow_controller::{SlideshowController, SlideshowRun, SlideshowRunId, StopReason};

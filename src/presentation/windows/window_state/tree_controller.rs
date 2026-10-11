@@ -3457,6 +3457,7 @@ mod tests {
                 pending_copy_dir_tree: Default::default(),
                 pending_compare_mark: Default::default(),
                 pending_diff_fetch: Default::default(),
+                remote_edits: Default::default(),
                 pending_filtered_delete: Default::default(),
                 pending_paste_move: Default::default(),
                 pending_paste_temp: Default::default(),

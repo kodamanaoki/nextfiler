@@ -296,6 +296,11 @@ impl FileOperationController {
         // 起動（または一時ディレクトリの後始末）は進捗ダイアログを閉じた後（この関数の末尾）。
         let diff_fetched = state.ui.pending_diff_fetch.remove(&job_id);
 
+        // リモート編集（#1458）の取得と書き戻しの完了。取り出しはどの結末でも行い、エントリを
+        // 残さない。エディターの起動と判定への受け渡しは進捗ダイアログを閉じた後（この関数の末尾）。
+        let edit_fetched = state.ui.remote_edits.take_fetch(job_id);
+        let edit_uploaded = state.ui.remote_edits.take_upload(job_id);
+
         // 新規フォルダー作成に続く move（#1412）。**実際に作られた場所**が要るので、
         // 完了通知が運ぶ生成物のパスをここで取り出す（`transfer_undo` は下の
         // `UndoController::handle_completion` へ渡すときに消費されるため、その前に読む）。
@@ -462,6 +467,15 @@ impl FileOperationController {
         // ディレクトリを消す（判断は `on_fetch_complete`）。
         if let Some(pending) = diff_fetched {
             super::DiffController::on_fetch_complete(window, pending, &result);
+        }
+
+        // リモート編集（#1458）: 取得が済めばエディターを起動し、書き戻しが済めば判定へ返す
+        // （次に尋ねる内容・セッションを締めるかは判定が決める）。
+        if let Some(pending) = edit_fetched {
+            super::RemoteEditController::on_fetch_complete(state, window, pending, &result);
+        }
+        if let Some(id) = edit_uploaded {
+            super::RemoteEditController::on_upload_complete(state, window, id, &result);
         }
 
         // 同期の走査が終わっていればプレビューを出し、承認されたら実行を投入する（#940）。
@@ -1379,6 +1393,7 @@ mod tests {
             pending_copy_dir_tree: Default::default(),
             pending_compare_mark: Default::default(),
             pending_diff_fetch: Default::default(),
+            remote_edits: Default::default(),
             pending_filtered_delete: Default::default(),
             pending_paste_move: Default::default(),
             pending_paste_temp: Default::default(),

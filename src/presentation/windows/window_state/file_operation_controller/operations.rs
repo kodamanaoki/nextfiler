@@ -946,6 +946,52 @@ impl FileOperationController {
         )
     }
 
+    /// リモート編集（#1458）の書き戻し。一時コピー 1 件を、元の場所へ**元の名前で上書き**する
+    /// 転送として投入する。
+    ///
+    /// **操作前の確認（#1484）を通らず、承認済みの投入（`submit_confirmed_transfer`）へ直に
+    /// 渡す。** 書き戻しは直前に専用の確認（「変更を書き戻しますか？」）へ答えてもらっている
+    /// ので、`before_copy` を on にした利用者へ同じ転送をもう一度尋ねることになる。加えて、
+    /// 確認を投函すると `JobId` が返らず（`None` は「確認へ回した」を含む）、編集セッションが
+    /// 書き戻しの完了を受け取れずに止まる。引き上げ（#1439）とマスク（#2229）は 1 ファイルの
+    /// 転送には現れない。経路の一覧は [`Self::submit_transfer_with_policy`] の本体先頭にある。
+    ///
+    /// 衝突は**尋ねずに上書き**する（`unattended = Overwrite`）。上書きこそが書き戻しの目的で、
+    /// 利用者は確認に答え済み。それ以外の方針（ACL・日時の許容差）は設定どおり。
+    ///
+    /// 一時ファイル名は表示名を安全な綴りにしたもの（`diff_temp::sanitize_file_name`）で、
+    /// 元の名前と違いうるので宛先名を明示する。表示名が宛先名として使えない（生成できない
+    /// 綴り）ときは投入せず `None`。
+    pub(in crate::presentation::windows::window_state) fn submit_write_back(
+        state: &mut WindowState,
+        local: PathBuf,
+        name: String,
+        dest: VirtualPath,
+        dest_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        window: HWND,
+    ) -> Option<crate::application::job_manager::JobId> {
+        let local_fs = state.services.file_system.clone();
+        let source = TransferSource::all_from(vec![local], vec![name.clone()], &local_fs)
+            .into_iter()
+            .next()?
+            .with_new_name(&name)?;
+        let mut policy = super::transfer_policy(state);
+        policy.unattended = Some(crate::domain::job_ui::UnattendedPolicy::Overwrite);
+        state.ui.current_op_label = Some(OpLabel::new(crate::fl!("progress-operation-write-back")));
+        Self::submit_confirmed_transfer(
+            state,
+            false,
+            vec![source],
+            dest,
+            dest_fs,
+            window,
+            None,
+            TagSourceKeys::default(),
+            policy,
+            PasteFollowUp::default(),
+        )
+    }
+
     /// [`submit_transfer`] の本体。**方針を引数で受ける**のが違い（#1904）。
     ///
     /// 一覧からの再試行は無人モードを外して投入する——方針どおりスキップされた項目を同じ
@@ -1017,6 +1063,11 @@ impl FileOperationController {
         //    で、`(sources, dest)` ではなく「項目ごとの新しい名前」を運ぶので寄せられない。
         //    **操作前の確認だけは投入元へ足した**（#1924）——承認は `Self::confirm_duplicate`
         //    の 1 か所で、1 件は名前入力が兼ね、複数件は `before_copy` を引く。
+        //
+        // 4. **リモート編集の書き戻し**（`Self::submit_write_back`, #1458）。投入地点は
+        //    合流点と同じ `submit_confirmed_transfer` だが、**操作前の確認を通らない**。
+        //    専用の確認（書き戻すか）が兼ね、確認を投函すると編集セッションが `JobId` を
+        //    受け取れない。理由の全文は `submit_write_back` の doc。
         //
         // 2 と 3 の投入がどちらも `open_*` / `submit_*` に居るのは、ダイアログを投函して開く
         // ようにしたため（#1942）。判断（承認・門番）は投函の前に残してある。
