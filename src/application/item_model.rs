@@ -813,8 +813,11 @@ fn key_cmp(a: &SortKey, b: &SortKey, spec: &SortSpec) -> std::cmp::Ordering {
             SortRole::Type => a.ext_lower.cmp(&b.ext_lower),
             SortRole::Metadata(field) => {
                 // 値なしは向きに依らず末尾。向きの反転は両方に値がある場合の結果だけに掛け、
-                // 「有無」の順は反転しない。両方空なら次のキーへ。
-                match (a.metadata.value(), b.metadata.value()) {
+                // 「有無」の順は反転しない。両方空なら次のキーへ。有無は**このフィールド**で
+                // 見る（項目が他のメタデータを持つかではない。タイトルだけの MP3 は撮影日時では空）。
+                let present_a = a.metadata.value().filter(|v| v.has(field));
+                let present_b = b.metadata.value().filter(|v| v.has(field));
+                match (present_a, present_b) {
                     (Some(x), Some(y)) => {
                         let ord = cmp_field(field, x, y).unwrap_or(std::cmp::Ordering::Equal);
                         if ord.is_ne() {
@@ -3583,6 +3586,43 @@ mod tests {
             vec!["dir", "p.txt", "q.txt", "s.txt", "r.txt"],
             "降順: 値あり同士は反転、空どうしは名前タイブレーク（降順）で末尾"
         );
+    }
+
+    /// 値の有無は**並べているフィールド**で決まる。タイトルだけを持つ音楽ファイルは、撮影日時で
+    /// 並べると値なしとして末尾へ行く（実機で観測した欠陥: 項目が何かしらのメタデータを持てば
+    /// 「値あり」と見なし、写真の間に名前順で混ざっていた）。昇順・降順とも同じ。
+    #[test]
+    fn metadata_presence_is_judged_per_field() {
+        use std::time::{Duration, SystemTime};
+        let taken = |secs: u64| {
+            Some(Arc::new(ItemMetadata {
+                date_taken: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
+                ..Default::default()
+            }))
+        };
+        let mut model = FileItemModel::new(vec![
+            item("a.mp3", FileType::File, 1, 0),
+            item("b.jpg", FileType::File, 1, 0),
+            item("c.jpg", FileType::File, 1, 0),
+            item("d.txt", FileType::File, 1, 0),
+        ]);
+        let (a, b, c, d) = (
+            sid(&model, "a.mp3"),
+            sid(&model, "b.jpg"),
+            sid(&model, "c.jpg"),
+            sid(&model, "d.txt"),
+        );
+        model.set_item_metadata([
+            (a, meta_title("Song")),
+            (b, taken(200)),
+            (c, taken(100)),
+            (d, None),
+        ]);
+        let date = SortRole::Metadata(MetadataField::DateTaken);
+        model.set_sort(SortSpec::single(date, false));
+        assert_eq!(names(&model), vec!["c.jpg", "b.jpg", "a.mp3", "d.txt"]);
+        model.set_sort(SortSpec::single(date, true));
+        assert_eq!(names(&model), vec!["b.jpg", "c.jpg", "d.txt", "a.mp3"]);
     }
 
     /// 並べ替えるのは現在の指定にメタデータを含むときだけ。戻りは旧 `order` との差。

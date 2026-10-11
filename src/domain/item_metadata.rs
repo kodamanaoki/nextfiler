@@ -104,6 +104,30 @@ pub fn cmp_field(
     a: &MetadataSortValues,
     b: &MetadataSortValues,
 ) -> Option<Ordering> {
+    cmp_field_values(field, a, b)
+}
+
+impl MetadataSortValues {
+    /// `field` に値があるか。**値の有無はフィールド単位**で決まる——タイトルだけを持つ MP3 は
+    /// 撮影日時では「値なし」。項目が何かしらのメタデータを持つかで判定すると、撮影日時で
+    /// 並べたときに MP3 や DOCX が写真の間へ混ざる（実機で観測した欠陥）。
+    pub fn has(&self, field: MetadataField) -> bool {
+        match field {
+            MetadataField::DateTaken => self.meta.date_taken.is_some(),
+            MetadataField::Dimensions => pixels(&self.meta).is_some(),
+            MetadataField::Title => self.title.is_some(),
+            MetadataField::Artist => self.artist.is_some(),
+            MetadataField::Album => self.album.is_some(),
+            MetadataField::PageCount => self.meta.page_count.is_some(),
+        }
+    }
+}
+
+fn cmp_field_values(
+    field: MetadataField,
+    a: &MetadataSortValues,
+    b: &MetadataSortValues,
+) -> Option<Ordering> {
     match field {
         MetadataField::DateTaken => Some(a.meta.date_taken?.cmp(&b.meta.date_taken?)),
         MetadataField::Dimensions => Some(pixels(&a.meta)?.cmp(&pixels(&b.meta)?)),
