@@ -37,10 +37,13 @@
 //!   判断に使う「最後の内容」は、締める直前に呼び出し側が実ファイルを読み直して
 //!   [`RemoteEditSession::observe`] で渡す——保存の通知はまとめ待ちの分だけ遅れるので、
 //!   通知で観測した内容だけで決めると、保存の直後に窓を閉じたときに編集を消す。
-//! - **書き戻すのは、書き戻す時点の内容。** 確認に答えるまでの間にも保存は起きうる。
-//!   呼び出し側は転送元の写しを作った時点の内容を [`RemoteEditSession::on_upload_content`]
-//!   で知らせ、成功したらその内容を `synced` にする（確認した内容と違えば、その差は
-//!   完了後の追い直しが拾う）。
+//! - **書き戻すのは、確認した内容そのものだけ。** 確認に答えるまでの間にも保存は起きうる
+//!   ので、呼び出し側は転送元の写しを作り、その内容が確認した内容（`Upload` が運ぶハッシュ）と
+//!   一致するときだけ送る。一致しなければ送らずに [`RemoteEditSession::on_upload_aborted`] を
+//!   呼ぶ——写しを 2 回読んで一致しても、それが保存途中の内容（切り詰めた直後の空など）で
+//!   ないとは言えないので、**確認した内容との照合**でしか「完成した保存」を保証できない
+//!   （PR#2568 レビュー P2）。取りやめた後は、監視が既に新しい保存を観測していればその内容で
+//!   尋ね直し、まだなら保存の通知を待つ。
 
 use std::time::Duration;
 
@@ -232,20 +235,22 @@ impl RemoteEditSession {
         }
     }
 
-    /// 書き戻しの転送元として実際に写した内容を知らせる（[`AnswerDecision::Upload`] の後、
-    /// 転送を投入する前）。確認した内容から変わっていれば、成功時に `synced` になるのは
-    /// こちら。
-    pub fn on_upload_content(&mut self, actual: ContentHash) {
-        if self.uploading.is_some() {
-            self.uploading = Some(actual);
-        }
-    }
-
-    /// 書き戻しを始める前に取りやめた（転送元の写しを作る間に保存が重なり、写しが安定した
-    /// 内容だと確かめられなかった）。失敗とは扱わず、その保存が終わって届く通知で尋ね直す
-    /// （ここで尋ね直すと、保存途中の内容で尋ねることになる）。
+    /// 書き戻しを始める前に取りやめた（転送元の写しが、確認した内容と一致しなかった——確認の
+    /// 後に保存が始まっていた）。失敗とは扱わない（同じ内容でも次の保存で尋ねる）。
+    ///
+    /// 監視が確認の後に**別の内容の保存を観測していれば**（`latest` が確認した内容と違う）、
+    /// それはまとめ待ちを経た完成した保存なので、その内容で尋ね直す。観測していなければ、
+    /// 写しが読んだのは保存の途中なので尋ねず、その保存が終わって届く通知を待つ——ここで
+    /// ファイルを読んで尋ねると、保存途中の内容で尋ねることになる。
     pub fn on_upload_aborted(&mut self) -> UploadFollowUp {
-        self.uploading = None;
+        let Some(asked) = self.uploading.take() else {
+            return UploadFollowUp::Idle;
+        };
+        if self.latest != asked
+            && let Some(h) = self.start_ask_if_needed()
+        {
+            return UploadFollowUp::Ask(h);
+        }
         if self.ending && !self.busy() {
             UploadFollowUp::End
         } else {
@@ -344,21 +349,20 @@ mod tests {
         assert_eq!(s.end_outcome(), EndOutcome::KeepTemp);
     }
 
-    /// 書き戻した内容が確認した内容と違えば、成功時に `synced` になるのは実際に送った内容
-    /// （確認した内容を記録すると、リモートと食い違ったまま「一致」と判定する）。
+    /// 確認の後に別の内容の保存が**完成して観測されていれば**、取りやめた時点でその内容で
+    /// 尋ね直す（待つと、その保存の通知は確認中に処理済みなので二度と来ず、書き戻されない）。
     #[test]
-    fn synced_follows_the_uploaded_content_not_the_asked_one() {
+    fn aborted_upload_reasks_a_newer_observed_save() {
         let mut s = RemoteEditSession::new(A);
         assert_eq!(s.on_saved(B), SaveDecision::Ask(B));
+        assert_eq!(s.on_saved(C), SaveDecision::Ignore, "確認中は後回し");
         assert_eq!(s.on_answer(true), AnswerDecision::Upload(B));
-        s.on_upload_content(C);
-        s.observe(C);
-        assert_eq!(s.on_upload_done(true), UploadFollowUp::Idle);
-        assert_eq!(s.end_outcome(), EndOutcome::DeleteTemp);
+        assert_eq!(s.on_upload_aborted(), UploadFollowUp::Ask(C));
     }
 
-    /// 写しの作成中に保存が重なって取りやめたら、失敗扱いにせず（同じ内容でも次の保存で
-    /// 尋ねる）、その場では尋ね直さない（保存途中の内容で尋ねたら落ちる）。
+    /// 写しが確認した内容と一致せず、監視も新しい保存を観測していなければ（＝保存の途中を
+    /// 読んだ）、失敗扱いにせず（同じ内容でも次の保存で尋ねる）、その場では尋ね直さない
+    /// （保存途中の内容で尋ねたら落ちる）。
     #[test]
     fn aborted_upload_waits_for_the_next_save() {
         let mut s = RemoteEditSession::new(A);

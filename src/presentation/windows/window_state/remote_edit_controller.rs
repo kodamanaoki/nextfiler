@@ -119,6 +119,26 @@ impl ActiveRemoteEdit {
         }
     }
 
+    /// 書き戻しの転送元となる写しを作り、その内容が**確認した内容（`asked`）と一致するときだけ**
+    /// 写しのパスを返す。一致しなければ `Ok(None)`（送らない）。
+    ///
+    /// 写しを 2 回読んで一致しても、保存の途中（切り詰めた直後の空など）で止まっていれば両方が
+    /// 同じ途中の内容を読む——完成した保存だと保証できるのは、監視がまとめ待ちを経て観測し、
+    /// 利用者が確認した内容との照合だけ（PR#2568 レビュー P2）。
+    fn take_snapshot(&self, asked: ContentHash) -> Result<Option<PathBuf>, AppError> {
+        let snapshot = self.upload_snapshot_path();
+        if let Some(parent) = snapshot.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&self.local, &snapshot)?;
+        let actual = hash_file(&snapshot).ok_or_else(|| {
+            AppError::Io(std::io::Error::other(
+                "cannot re-read the write-back snapshot",
+            ))
+        })?;
+        Ok((actual == asked).then_some(snapshot))
+    }
+
     /// 書き戻しの転送元（一時コピーの写し）。一時コピーそのものを送ると、転送中の保存
     /// （切り詰めてから書くエディター）で途中の内容を読みうる。監視は非再帰なので、
     /// サブフォルダーの中の写しは保存として通知されない。
@@ -447,7 +467,7 @@ impl RemoteEditController {
             "尋ねた内容と判定が待つ内容が一致する"
         );
         match edit.session.on_answer(upload) {
-            AnswerDecision::Upload(_) => Self::upload(state, window, id),
+            AnswerDecision::Upload(asked) => Self::upload(state, window, id, asked),
             AnswerDecision::Ask(hash) => Self::post_ask(window, id, hash),
             AnswerDecision::End => Self::end(state, id),
             AnswerDecision::Idle => {}
@@ -480,51 +500,39 @@ impl RemoteEditController {
     /// 想定しており、写しをジョブへ回すと「写した内容」を判定へ返す経路がもう 1 本要る。
     ///
     /// **写しそのものも保存と重なりうる**（確認の表示中も保存はできる。PR#2568 レビュー P2）。
-    /// 写した後に一時コピーを読み直し、写しと同じ内容であることを確かめてから送る。食い違えば
-    /// 保存の途中だったので**送らずに取りやめ**、その保存が終わって届く通知で尋ね直す
-    /// （[`RemoteEditSession::on_upload_aborted`]）。
+    /// 写しの内容が**確認した内容（`asked`）と一致するときだけ**送る。食い違えば送らずに
+    /// 取りやめ、新しい保存が既に観測されていればその内容で、まだなら保存の通知を待って
+    /// 尋ね直す（[`RemoteEditSession::on_upload_aborted`]）。
     ///
     /// 書き込み先は取得に使った**項目のパスそのもの**（[`ActiveRemoteEdit::path`]）。転送
     /// （コピー）へ回すと宛先を名前で引き直し、Google Drive の同名ファイルで別の実体を壊す
     /// （PR#2568 レビュー P1、理由の全文は `EditWriteBackJob`）。
     ///
     /// [`ActiveRemoteEdit::path`]: ActiveRemoteEdit
-    fn upload(state: &mut WindowState, window: HWND, id: RemoteEditId) {
+    fn upload(state: &mut WindowState, window: HWND, id: RemoteEditId, asked: ContentHash) {
         let Some(edit) = state.ui.remote_edits.active.get_mut(&id) else {
             return;
         };
-        let snapshot = edit.upload_snapshot_path();
-        let copied = snapshot
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::copy(&edit.local, &snapshot).map(|_| ()))
-            .map_err(AppError::from)
-            .and_then(|()| {
-                hash_file(&snapshot).ok_or_else(|| {
-                    AppError::Io(std::io::Error::other(
-                        "cannot re-read the write-back snapshot",
-                    ))
-                })
-            });
-        let actual = match copied {
-            Ok(actual) => actual,
+        let snapshot = match edit.take_snapshot(asked) {
+            Ok(Some(snapshot)) => snapshot,
             Err(error) => {
-                log::warn!("書き戻しの写しを作れない: {snapshot:?}: {error}");
+                log::warn!("書き戻しの写しを作れない: {:?}: {error}", edit.local);
                 FileExecuteController::notify_error(window, &error);
                 Self::on_upload_complete(state, window, id, &Err(error));
                 return;
             }
-        };
-        if hash_file(&edit.local) != Some(actual) {
-            log::info!("書き戻しの写しを作る間に保存が重なった。次の保存の通知で尋ね直す");
-            match edit.session.on_upload_aborted() {
-                UploadFollowUp::End => Self::end(state, id),
-                UploadFollowUp::Ask(hash) => Self::post_ask(window, id, hash),
-                UploadFollowUp::Idle => {}
+            Ok(None) => {
+                log::info!(
+                    "書き戻しの写しが確認した内容と違う（確認後に保存が始まった）。送らずに尋ね直す"
+                );
+                match edit.session.on_upload_aborted() {
+                    UploadFollowUp::End => Self::end(state, id),
+                    UploadFollowUp::Ask(hash) => Self::post_ask(window, id, hash),
+                    UploadFollowUp::Idle => {}
+                }
+                return;
             }
-            return;
-        }
-        edit.session.on_upload_content(actual);
+        };
         let name = edit.name.clone();
         let path = edit.path.clone();
         let fs = edit.fs.clone();
@@ -660,6 +668,32 @@ mod tests {
             std::fs::read(&local).unwrap(),
             b"after",
             "未反映の編集は残すべき"
+        );
+    }
+
+    /// 写しは**確認した内容と一致するときだけ**送る。保存が切り詰めた直後で止まっていると、
+    /// 写しも読み直しも同じ空の内容を読む——2 回読んで一致したことを根拠に送ると、ここで
+    /// リモートを空にする（PR#2568 レビュー P2）。確認した内容のままなら写しを返し、中身も
+    /// その内容であること。
+    #[test]
+    fn snapshot_is_sent_only_when_it_matches_the_confirmed_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let edit = session_with(dir.path(), b"before");
+        std::fs::write(&edit.local, b"confirmed").unwrap();
+        let confirmed = hash_file(&edit.local).unwrap();
+
+        let snapshot = edit
+            .take_snapshot(confirmed)
+            .unwrap()
+            .expect("一致すれば送る");
+        assert_eq!(std::fs::read(&snapshot).unwrap(), b"confirmed");
+
+        // 再保存が切り詰めた直後（空）で止まっている。
+        std::fs::write(&edit.local, b"").unwrap();
+        assert_eq!(
+            edit.take_snapshot(confirmed).unwrap(),
+            None,
+            "確認した内容でない写しは送らない"
         );
     }
 
