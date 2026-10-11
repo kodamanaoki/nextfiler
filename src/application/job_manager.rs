@@ -28,12 +28,12 @@ pub use jobs::{
     CopyDirTreeJob, CopyDirTreeOutcome, CopyJob, CreateDirJob, CreateDirsJob, CreateDirsOutcome,
     CreateFileJob, CreateFromTemplateJob, CreateLinksJob, CreateShortcutsJob, DeleteJob,
     DirTreeRoot, DuplicateJob, DuplicateNameResolveJob, DuplicateNameResolveRequest,
-    DuplicateScanJob, ExportListJob, ExportOutcome, ExportTarget, ExtractJob, FileHashJob, FileJob,
-    FilteredDeleteScan, FilteredDeleteScanJob, FolderSizeJob, JobContext, JobLane, JoinFilesJob,
-    ListDirectoryJob, MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob, RestoreItemsJob,
-    RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob, SplitFileJob,
-    SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UnblockJob, UndoLinksJob,
-    UpdateTimestampsJob,
+    DuplicateReference, DuplicateScanJob, DuplicateScanRoot, ExportListJob, ExportOutcome,
+    ExportTarget, ExtractJob, FileHashJob, FileJob, FilteredDeleteScan, FilteredDeleteScanJob,
+    FolderSizeJob, JobContext, JobLane, JoinFilesJob, ListDirectoryJob, MoveJob, PreviewJob,
+    RenameJob, RestoreAllItemsJob, RestoreItemsJob, RoleResolveJob, ShortcutResolveJob,
+    ShortcutResolveRequest, SortJob, SplitFileJob, SyncApplyJob, SyncScanJob, TreeExpansionJob,
+    TreeExpansionProducer, UnblockJob, UndoLinksJob, UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -1924,13 +1924,15 @@ impl JobManager {
     /// ダイアログを出す。
     pub fn request_duplicate_scan(
         &self,
-        root: PathBuf,
-        fs: Arc<dyn FileSystem>,
+        roots: Vec<DuplicateScanRoot>,
+        references: Vec<DuplicateReference>,
+        filter: Option<crate::application::item_condition::ItemCondition>,
         collected: Arc<std::sync::Mutex<crate::application::duplicate_finder::DuplicateScan>>,
     ) -> JobId {
         self.submit(Box::new(DuplicateScanJob {
-            root,
-            fs,
+            roots,
+            references,
+            filter,
             collected,
         }))
     }

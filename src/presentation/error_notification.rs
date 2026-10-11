@@ -435,6 +435,16 @@ mod tests {
             None
         }
 
+        fn show_duplicate_options_dialog(
+            &self,
+            _parent: HWND,
+            _request: crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptionsRequest,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        ) -> Option<crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptions>
+        {
+            None
+        }
+
         fn show_sync_preview_dialog(
             &self,
             _parent: HWND,

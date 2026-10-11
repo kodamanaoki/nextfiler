@@ -280,7 +280,7 @@ dispatch_commands! {
     // 重複ファイルの検索（#879）。走査ジョブを投げ、完了通知で結果ダイアログ → 削除へ繋ぐ。
     menu::IDM_TOOLS_FIND_DUPLICATES => {
         use crate::presentation::windows::window_state::DuplicateFinderController;
-        DuplicateFinderController::start(state, active_idx);
+        DuplicateFinderController::start(window);
     }
 
     // パス / 名前のテキストコピー（#863）。上の 2 件が実体を載せるのに対し文字列だけを載せる。

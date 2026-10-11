@@ -1,8 +1,8 @@
 use crate::domain::archive_format::{ArchiveFormat, CompressOptions, CompressionLevel};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, CompressibleFileSystem, DeleteOutcome, FileItem, FileSystem, FileType,
-    ListingSink, NameEquivalence, ProgressInfo, RestoreOutcome, ShellActionFileSystem,
+    ByteProgressScope, CompressibleFileSystem, DeleteOutcome, FileIdentity, FileItem, FileSystem,
+    FileType, ListingSink, NameEquivalence, ProgressInfo, RestoreOutcome, ShellActionFileSystem,
     TimestampSupport, TransferDest, TrashedItem, WebOpenableFileSystem, WritableFileSystem,
 };
 use crate::domain::watcher::{DirectoryWatch, FsEvent, WatchableFileSystem};
@@ -116,6 +116,9 @@ pub struct MockFileSystem {
     /// 割る。名前とパスが 1 対 1 でない FS（フラット id 系）が出所になる経路は、ここを仕込んで
     /// 初めて再現できる。
     pub item_names: Arc<Mutex<HashMap<PathBuf, String>>>,
+    /// `file_identity()` が返す実体の識別子（#1466）。仕込んでいないパスは `None`（クラウド等、
+    /// 識別子を取れない FS 相当）。別パスに同じ値を仕込むと「別名」を模せる。
+    pub file_identities: Arc<Mutex<HashMap<PathBuf, FileIdentity>>>,
     /// When true, `as_shell_actionable()` returns `Some(self)`（ローカル FS 相当の
     /// ごみ箱能力を持つとみなす）。Undo 基盤（#560）の可逆判定テスト用。
     pub shell_actionable: bool,
@@ -426,6 +429,7 @@ impl MockFileSystem {
             directory_listings: Arc::new(Mutex::new(HashMap::new())),
             dir_paths: Arc::new(Mutex::new(Vec::new())),
             item_names: Arc::new(Mutex::new(HashMap::new())),
+            file_identities: Arc::new(Mutex::new(HashMap::new())),
             shell_actionable: false,
             shell_delete_cancelled: false,
             shell_delete_missing: 0,
@@ -802,6 +806,10 @@ impl MockFileSystem {
     /// `get_item()` が `path` に対して返す名前を `name` にする（#1855）。
     ///
     /// 詳細は [`item_names`](Self::item_names)。
+    pub fn set_file_identity(&self, path: PathBuf, identity: FileIdentity) {
+        self.file_identities.lock().unwrap().insert(path, identity);
+    }
+
     pub fn set_item_name(&self, path: PathBuf, name: &str) {
         self.item_names
             .lock()
@@ -857,6 +865,10 @@ impl FileSystem for MockFileSystem {
 
         sink.push_batch(items);
         Ok(())
+    }
+
+    fn file_identity(&self, path: &Path) -> Option<FileIdentity> {
+        self.file_identities.lock().unwrap().get(path).copied()
     }
 
     fn name_equivalence(&self) -> NameEquivalence {

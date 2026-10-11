@@ -198,6 +198,10 @@ impl FileSystem for LocalFileSystem {
         Ok(Box::new(file))
     }
 
+    fn file_identity(&self, path: &Path) -> Option<crate::domain::file_system::FileIdentity> {
+        query::file_identity(path)
+    }
+
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
         Some(self)
     }

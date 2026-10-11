@@ -927,6 +927,16 @@ pub fn is_same_shell_backend(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
     }
 }
 
+/// ファイル実体の識別子（[`FileSystem::file_identity`]）。同じ値なら同じ実体——パスが違っても
+/// （junction・ドライブ割り当てと UNC・ハードリンク）同じ。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileIdentity {
+    /// ボリュームのシリアル番号。FileId はボリュームの中でしか一意でない。
+    pub volume_serial: u64,
+    /// ボリューム内の FileId（128 ビット）。
+    pub file_id: u128,
+}
+
 /// Abstract interactions with the file system
 pub trait FileSystem: Send + Sync {
     /// List items in the directory.
@@ -1090,6 +1100,17 @@ pub trait FileSystem: Send + Sync {
         _source: PasswordSource<'_>,
     ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         self.open_read(path)
+    }
+
+    /// `path` の実体の識別子（ボリュームのシリアル番号と FileId）。取れない FS・取れないとき
+    /// （一覧に載るだけの疑似パス・クラウド・失敗・FileId が全ゼロ）は `None`。
+    ///
+    /// パスが違っても同じ実体に届く別名（junction・ディレクトリ symlink 経由、ドライブ割り当てと
+    /// UNC、ハードリンク）を見分けるためのもの。**`None` は「別物」の意味ではない**——呼び出し側は
+    /// `None` どうしを同一視も区別もせず、パスの比較だけに頼る。ハンドルを開くので UI スレッドから
+    /// 呼ばないこと（到達不能な NAS で長くブロックしうる）。
+    fn file_identity(&self, _path: &Path) -> Option<FileIdentity> {
+        None
     }
 
     // ========== Capabilities (Accessors) ==========

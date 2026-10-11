@@ -774,12 +774,96 @@ pub fn file_allocation(
     }
 }
 
+/// `path` の実体の識別子（ボリュームのシリアル番号と 128 ビットの FileId）。取れない・FileId が
+/// 全ゼロ（`FileIdInfo` を返さない FS の一部）なら `None`。
+///
+/// 属性だけの（`FILE_READ_ATTRIBUTES`）オープンで `FileIdInfo` を引く。**`FILE_FLAG_OPEN_REPARSE_POINT`
+/// は付けない**——junction・ディレクトリ symlink・ファイル symlink を辿った先の**実体**の ID が
+/// 欲しい（リンク自身の ID では別名どうしが一致しない）。ハードリンクは同じ値になる。
+///
+/// **UI スレッドから呼ばない。** ハンドルを開くので到達不能な NAS で数十秒ブロックしうる（#1198）。
+pub fn file_identity(path: &Path) -> Option<crate::domain::file_system::FileIdentity> {
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
+        GetFileInformationByHandleEx, OPEN_EXISTING,
+    };
+    use windows::core::Owned;
+
+    let path_wide = win32_path::existing_item_wide(path);
+    unsafe {
+        let handle = CreateFileW(
+            PCWSTR(path_wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        .ok()?;
+        let handle = Owned::new(handle);
+        let mut id = FILE_ID_INFO::default();
+        GetFileInformationByHandleEx(
+            *handle,
+            FileIdInfo,
+            &mut id as *mut FILE_ID_INFO as *mut core::ffi::c_void,
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+        .ok()?;
+        let file_id = u128::from_le_bytes(id.FileId.Identifier);
+        (file_id != 0).then_some(crate::domain::file_system::FileIdentity {
+            volume_serial: id.VolumeSerialNumber,
+            file_id,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::file_system::VecSink;
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows::core::HRESULT;
+
+    /// ハードリンクは同じ実体なので同じ識別子、別のファイルは別の識別子になる。
+    /// 落ちる条件: ハンドルの ID を取らずパスやサイズで代用する／ボリュームか FileId の片方しか見ない。
+    #[test]
+    fn file_identity_matches_for_hard_links_and_differs_otherwise() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let a = temp.path().join("a.bin");
+        let b = temp.path().join("b.bin");
+        let other = temp.path().join("other.bin");
+        std::fs::write(&a, b"same").expect("a");
+        std::fs::write(&other, b"same").expect("other");
+        std::fs::hard_link(&a, &b).expect("hard link");
+        let ia = file_identity(&a).expect("a の識別子");
+        let ib = file_identity(&b).expect("b の識別子");
+        let io = file_identity(&other).expect("other の識別子");
+        assert_eq!(ia, ib);
+        assert_ne!(ia, io, "内容が同じでも別のファイルは別の識別子");
+        assert!(file_identity(&temp.path().join("missing.bin")).is_none());
+    }
+
+    /// ディレクトリ symlink 経由でも実体の識別子は同じ。シンボリックリンクを作れない環境
+    /// （開発者モードも昇格も無い）ではスキップする。
+    /// 落ちる条件: `FILE_FLAG_OPEN_REPARSE_POINT` を付けてリンク自身を開く。
+    #[test]
+    fn file_identity_is_equal_through_a_directory_link() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let real = temp.path().join("real");
+        std::fs::create_dir(&real).expect("real");
+        std::fs::write(real.join("x.bin"), b"x").expect("x");
+        let link = temp.path().join("link");
+        if std::os::windows::fs::symlink_dir(&real, &link).is_err() {
+            eprintln!("symlink を作れない環境のためスキップ");
+            return;
+        }
+        let direct = file_identity(&real.join("x.bin")).expect("直接");
+        let via = file_identity(&link.join("x.bin")).expect("リンク経由");
+        assert_eq!(direct, via);
+        assert_eq!(file_identity(&real), file_identity(&link));
+    }
 
     /// 占有サイズはクラスタ単位に切り上がる。1 バイトのファイルは 1 クラスタ以内、200000 バイトは
     /// 論理サイズ以上でクラスタ（4096 の倍数。NTFS 既定。ここは dev/CI の C: 前提）。

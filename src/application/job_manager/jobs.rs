@@ -4711,9 +4711,10 @@ fn group_by_dest(copies: &[SyncCopy]) -> Vec<(VirtualPath, bool, Vec<&SyncCopy>)
 
 use crate::application::duplicate_finder::{
     DUPLICATE_HASH, DuplicateCandidate, DuplicateGroup, DuplicateScan, HashKey, PARTIAL_HASH_BYTES,
-    group_by_hash, group_by_size,
+    dedup_by_path, group_by_hash, group_by_size, keep_group,
 };
 use crate::application::file_hash::HashOutcome;
+use crate::application::item_condition::{ItemCondition, ItemConditionMatcher};
 use crate::domain::file_system::FileType;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
@@ -4761,13 +4762,59 @@ fn join_scan_prefix(prefix: &str, name: &str) -> String {
 /// **1 件の失敗でバッチを捨てない**（`FileHashJob` と同じ）。読めなかったファイルは候補から
 /// 外して件数を数え、残りの判定は続ける。中断するのはキャンセルのときだけ。
 pub struct DuplicateScanJob {
-    /// 走査の起点。
-    pub root: PathBuf,
+    /// 走査の起点（#1466 で複数化）。入れ子の起点で同じファイルが 2 回見つかっても、候補を
+    /// パスで重複排除するので自分自身と組にならない。
+    pub roots: Vec<DuplicateScanRoot>,
+    /// 基準ファイル。空でなければ基準モード（基準を含む群だけを報告する）。
+    pub references: Vec<DuplicateReference>,
+    /// 走査で見つかった**ファイルにだけ**適用する絞り込み。フォルダーは絞らず降りる。
+    /// 基準にはかけない。
+    pub filter: Option<ItemCondition>,
+    /// 収集先。UI スレッドが完了時に読み出す。
+    pub collected: Arc<Mutex<DuplicateScan>>,
+}
+
+/// 重複検索の走査起点 1 件。
+pub struct DuplicateScanRoot {
+    pub path: PathBuf,
+    /// 結果の「場所」に出す起点の表示名。起点が 2 個以上のときだけ `ラベル/相対パス` の先頭に付く。
+    pub label: String,
     /// 走査対象の FS。`list_directory` と `open_read` があればよいので、ローカル・アーカイブ内・
     /// クラウド・接続型のいずれでも通る。
     pub fs: Arc<dyn FileSystem>,
-    /// 収集先。UI スレッドが完了時に読み出す。
-    pub collected: Arc<Mutex<DuplicateScan>>,
+}
+
+/// 重複検索の基準ファイル 1 件。探索先とは別の FS にありうるので、読む FS を自分で持つ。
+pub struct DuplicateReference {
+    pub candidate: DuplicateCandidate,
+    pub fs: Arc<dyn FileSystem>,
+}
+
+/// FS 表（`DuplicateCandidate::source` の添字先）に `fs` を入れ、その添字を返す。同一インスタンス
+/// （`Arc::ptr_eq`）なら既存の添字を再利用する。
+fn fs_table_index(table: &mut Vec<Arc<dyn FileSystem>>, fs: &Arc<dyn FileSystem>) -> usize {
+    if let Some(at) = table.iter().position(|t| Arc::ptr_eq(t, fs)) {
+        return at;
+    }
+    table.push(fs.clone());
+    table.len() - 1
+}
+
+/// 走査 1 起点ぶんの文脈（[`DuplicateScanJob::walk`] 用）。
+struct WalkEnv<'a, 'b> {
+    fs: &'a Arc<dyn FileSystem>,
+    /// FS 表での `fs` の添字。
+    source: usize,
+    filter: Option<&'a ItemConditionMatcher<'a>>,
+    ctx: &'a JobContext<'b>,
+}
+
+/// 段をまたいで共有する文脈。
+struct StageEnv<'a> {
+    /// FS 表。候補は `source` でここを引いて開く。
+    fss: &'a [Arc<dyn FileSystem>],
+    /// 基準モードか（[`keep_group`] の判定に渡す）。
+    reference_mode: bool,
 }
 
 /// 進捗の記帳（[`DuplicateScanJob`] 専用）。
@@ -4844,19 +4891,19 @@ impl DuplicateScanJob {
     /// `prefix` は起点から `dir` までの相対パス（起点自身なら空）。**下りながら組み立てる**のは、
     /// パスの形から所在を導けない FS があるため（[`DuplicateCandidate::location`]）。
     fn walk(
-        &self,
+        env: &WalkEnv,
         dir: &Path,
         prefix: &str,
-        ctx: &JobContext,
         out: &mut Vec<DuplicateCandidate>,
         scan: &mut DuplicateScan,
         is_root: bool,
     ) -> Result<(), AppError> {
+        let ctx = env.ctx;
         if ctx.cancellation_token.load(Ordering::Relaxed) {
             return Err(AppError::OperationCancelled);
         }
         let mut sink = VecSink::default();
-        match self
+        match env
             .fs
             .list_directory(dir, &mut sink, Some(ctx.cancellation_token))
         {
@@ -4897,11 +4944,20 @@ impl DuplicateScanJob {
                 subdirs.push((item.path, child));
                 continue;
             }
+            // 絞り込みはファイルにだけかける（フォルダーは上で降りる側に回している）。
+            // リンクの除外より後に置くので、リンクの件数は絞り込みに関わらず数える。
+            if let Some(filter) = env.filter
+                && !filter.matches(&item, &item.name.to_lowercase())
+            {
+                continue;
+            }
             out.push(DuplicateCandidate {
                 path: item.path,
                 name: item.name,
                 size: item.size,
                 location: prefix.to_string(),
+                source: env.source,
+                is_reference: false,
             });
         }
         // 総数は走査が終わるまで分からない。バイトの分母もまだ無いので
@@ -4917,7 +4973,7 @@ impl DuplicateScanJob {
         });
 
         for (sub, sub_prefix) in subdirs {
-            self.walk(&sub, &sub_prefix, ctx, out, scan, false)?;
+            Self::walk(env, &sub, &sub_prefix, out, scan, false)?;
         }
         Ok(())
     }
@@ -4935,17 +4991,15 @@ impl DuplicateScanJob {
     ///
     /// トークンも入口へ渡す——書庫の読み口が止められる（#2108）。
     fn hash_file(
-        &self,
+        fs: &Arc<dyn FileSystem>,
         path: &Path,
         limit: Option<u64>,
         ctx: &JobContext,
         progress: &dyn Fn(u64),
     ) -> Result<HashOutcome, AppError> {
         let mut reader = match limit {
-            Some(l) => self
-                .fs
-                .open_read_bounded(path, l, Some(ctx.cancellation_token))?,
-            None => self.fs.open_read(path)?,
+            Some(l) => fs.open_read_bounded(path, l, Some(ctx.cancellation_token))?,
+            None => fs.open_read(path)?,
         };
         hash_stream(
             reader.as_mut(),
@@ -4980,6 +5034,7 @@ impl DuplicateScanJob {
         ctx: &JobContext,
         p: &DuplicateProgress,
         scan: &mut DuplicateScan,
+        env: &StageEnv,
     ) -> Result<HeadPass, AppError> {
         let mut hashed = Vec::with_capacity(files.len());
         // 読めた候補（「先頭だけ読めない」ものを含む）。第 3 段へ渡すのはこれで、読み取りに
@@ -4995,9 +5050,13 @@ impl DuplicateScanJob {
             // チャンクが返るまで名前が前のファイルのままになる）。
             p.report(0, &c.name);
             let head = c.size.min(PARTIAL_HASH_BYTES);
-            let outcome = self.hash_file(&c.path, Some(PARTIAL_HASH_BYTES), ctx, &|n| {
-                p.report(n.min(head), &c.name)
-            });
+            let outcome = Self::hash_file(
+                &env.fss[c.source],
+                &c.path,
+                Some(PARTIAL_HASH_BYTES),
+                ctx,
+                &|n| p.report(n.min(head), &c.name),
+            );
             match outcome {
                 Ok(o) => {
                     p.credit(head);
@@ -5047,7 +5106,7 @@ impl DuplicateScanJob {
         ctx: &JobContext,
         p: &DuplicateProgress,
         scan: &mut DuplicateScan,
-        groups: &mut Vec<DuplicateGroup>,
+        env: &StageEnv,
     ) -> Result<(), AppError> {
         let head = size.min(PARTIAL_HASH_BYTES);
         let mut hashed = Vec::with_capacity(files.len());
@@ -5057,7 +5116,7 @@ impl DuplicateScanJob {
             }
             p.report(0, &c.name);
             // 先頭ぶんは第 2 段で記帳済み。読み直しはするが二重には積まない。
-            let outcome = self.hash_file(&c.path, None, ctx, &|n| {
+            let outcome = Self::hash_file(&env.fss[c.source], &c.path, None, ctx, &|n| {
                 p.report(n.saturating_sub(head), &c.name)
             });
             p.credit(c.size.saturating_sub(head));
@@ -5071,14 +5130,65 @@ impl DuplicateScanJob {
             }
         }
         for (key, files) in group_by_hash(hashed) {
-            groups.push(DuplicateGroup {
-                files,
-                size,
-                hex: key.hex,
-            });
+            Self::push_confirmed(scan, env, files, size, key.hex);
         }
         Ok(())
     }
+
+    /// 内容一致が確定した群を結果へ積む。積む前に**実体の ID で別名を畳む**。
+    ///
+    /// パスでの重複排除（[`dedup_by_path`]）だけでは、別のパスで同じ実体に届くもの——junction・
+    /// ディレクトリ symlink 経由（`C:\link` → `C:\data`）、ドライブ割り当てと UNC
+    /// （`Z:\` と `\\nas\share`）、ハードリンク——を見分けられない。それらを「重複」の組にすると、
+    /// 「1 個目以外／基準以外を選択」→削除で唯一の実体が消える。そこで最終段で
+    /// [`FileSystem::file_identity`] が同じものを 1 件に畳む（先勝ち。基準と同じ実体なら基準を残す）。
+    /// ID を取れないもの（`None`。クラウド等）は畳まず、パスの比較だけに頼る。確定群だけに引くので
+    /// ハンドルを開く回数は少ない。畳んだ後に [`keep_group`] を再判定し、満たさなければ捨てる
+    /// （偽陽性を出すより見逃す側へ倒す）。
+    fn push_confirmed(
+        scan: &mut DuplicateScan,
+        env: &StageEnv,
+        files: Vec<DuplicateCandidate>,
+        size: u64,
+        hex: String,
+    ) {
+        if !keep_group(env.reference_mode, &files) {
+            return;
+        }
+        let files = fold_identity_aliases(env.fss, files);
+        if !keep_group(env.reference_mode, &files) {
+            return;
+        }
+        scan.groups.push(DuplicateGroup { files, size, hex });
+    }
+}
+
+/// 同じ実体（[`FileSystem::file_identity`] が等しい）のメンバーを 1 件に畳む。入力順を保つ。
+/// 先勝ちだが、後から同じ実体の**基準**が来たら基準を残す。`None` は畳まない。
+fn fold_identity_aliases(
+    fss: &[Arc<dyn FileSystem>],
+    files: Vec<DuplicateCandidate>,
+) -> Vec<DuplicateCandidate> {
+    use crate::domain::file_system::FileIdentity;
+    let mut seen: std::collections::HashMap<FileIdentity, usize> = std::collections::HashMap::new();
+    let mut out: Vec<DuplicateCandidate> = Vec::with_capacity(files.len());
+    for c in files {
+        match fss[c.source].file_identity(&c.path) {
+            Some(id) => match seen.get(&id) {
+                Some(&at) => {
+                    if c.is_reference && !out[at].is_reference {
+                        out[at] = c;
+                    }
+                }
+                None => {
+                    seen.insert(id, out.len());
+                    out.push(c);
+                }
+            },
+            None => out.push(c),
+        }
+    }
+    out
 }
 
 impl FileJob for DuplicateScanJob {
@@ -5095,12 +5205,75 @@ impl FileJob for DuplicateScanJob {
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         let mut scan = DuplicateScan::default();
         let mut candidates = Vec::new();
+
+        // FS 表。roots の FS → references の FS の順に、同一インスタンスは添字を再利用して並べる。
+        let mut fss: Vec<Arc<dyn FileSystem>> = Vec::new();
+        let matcher = self.filter.as_ref().map(ItemCondition::matcher);
+        let multi_root = self.roots.len() > 1;
+        let mut root_failure: Option<AppError> = None;
+        let mut failed_roots = 0usize;
         // 中断されたら結果は書かない。途中までの一覧を「重複の一覧」として見せると、
         // まだ調べていない場所にある相手を見落としたまま削除させることになる。
-        self.walk(&self.root, "", ctx, &mut candidates, &mut scan, true)?;
+        for root in &self.roots {
+            let source = fs_table_index(&mut fss, &root.fs);
+            let env = WalkEnv {
+                fs: &root.fs,
+                source,
+                filter: matcher.as_ref(),
+                ctx,
+            };
+            // 起点が 2 個以上なら場所は `ラベル/相対パス`（起点直下は `ラベル`）。
+            let prefix = if multi_root { root.label.as_str() } else { "" };
+            match Self::walk(&env, &root.path, prefix, &mut candidates, &mut scan, true) {
+                Ok(()) => {}
+                Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
+                Err(e) => {
+                    // 起点自身が読めない。全起点が読めないときだけジョブの失敗にし、一部なら
+                    // 読めなかった場所として数えて続ける。
+                    log::warn!("重複検索の起点を列挙できない: {:?}: {e}", root.path);
+                    failed_roots += 1;
+                    root_failure = Some(e);
+                }
+            }
+        }
+        if failed_roots > 0 {
+            if failed_roots == self.roots.len() {
+                return Err(root_failure.unwrap_or(AppError::OperationCancelled));
+            }
+            scan.unreadable_dirs += failed_roots;
+        }
+
+        let reference_mode = !self.references.is_empty();
+        // 入れ子の起点で同じファイルが 2 回見つかっても、自分自身と組にならないようにする。
+        let mut candidates = dedup_by_path(candidates);
+        let mut references: Vec<DuplicateCandidate> = Vec::with_capacity(self.references.len());
+        for r in &self.references {
+            let source = fs_table_index(&mut fss, &r.fs);
+            references.push(DuplicateCandidate {
+                source,
+                is_reference: true,
+                ..r.candidate.clone()
+            });
+        }
+        // どれかの基準とパスが同値の候補は FS を問わず除外する（見逃し側へ倒す）。基準が
+        // 自分自身と組になるのを防ぐ。
+        if reference_mode {
+            candidates.retain(|c| !references.iter().any(|r| r.path == c.path));
+        }
+        // 基準を先頭に置く（群内の並びは発見順の規約。基準は呼び出し側が与えた順）。
+        let mut all = references;
+        all.append(&mut candidates);
+        let candidates = all;
+        let env = StageEnv {
+            fss: &fss,
+            reference_mode,
+        };
 
         // 第 1 段。ここで落ちたファイルは 1 バイトも読まれない。
-        let size_groups = group_by_size(candidates);
+        // 基準モードでは基準と無関係なサイズ群をここで落とす（1 バイトも読まない）。総量は
+        // 残したサイズ群の合計。
+        let mut size_groups = group_by_size(candidates);
+        size_groups.retain(|(_, files)| keep_group(reference_mode, files));
         let p = DuplicateProgress {
             ctx,
             total_items: size_groups.iter().map(|(_, v)| v.len()).sum(),
@@ -5113,7 +5286,6 @@ impl FileJob for DuplicateScanJob {
             settled: AtomicUsize::new(0),
         };
 
-        let mut groups: Vec<DuplicateGroup> = Vec::new();
         let mut closed_bytes = 0u64;
         let mut closed_items = 0usize;
         for (size, files) in size_groups {
@@ -5122,26 +5294,29 @@ impl FileJob for DuplicateScanJob {
             // 群の切れ目の報告に載せる名前。`files` はこの後ムーブするのでここで取っておく。
             let last_name = files.last().map(|c| c.name.clone()).unwrap_or_default();
 
-            match self.hash_heads(&files, ctx, &p, &mut scan)? {
+            match self.hash_heads(&files, ctx, &p, &mut scan, &env)? {
                 HeadPass::Hashed(hashed) => {
                     for (key, files) in group_by_hash(hashed) {
+                        if !keep_group(reference_mode, &files) {
+                            continue;
+                        }
                         if key.truncated {
                             // 先頭が同じだけ。全体を読んで確かめる。
-                            self.hash_whole(files, size, ctx, &p, &mut scan, &mut groups)?;
+                            self.hash_whole(files, size, ctx, &p, &mut scan, &env)?;
                         } else {
                             // 打ち切らずに読み切った＝この値は既に全体ハッシュ。内容一致が確定する。
-                            groups.push(DuplicateGroup {
-                                files,
-                                size,
-                                hex: key.hex,
-                            });
+                            Self::push_confirmed(&mut scan, &env, files, size, key.hex);
                         }
                     }
                 }
                 // 先頭比較ができない群。読めた全員を全体ハッシュで比べる（#1094）。
                 // 先頭ぶんは第 2 段が全員分を記帳済みなので、第 3 段の扱いは通常経路と同じ。
                 HeadPass::NeedsWholeGroup(readable) => {
-                    self.hash_whole(readable, size, ctx, &p, &mut scan, &mut groups)?
+                    // 読めた候補だけ残った群でも、基準モードで基準が欠けた／相手が無い群は
+                    // 全体を読むまでもない（L1）。
+                    if keep_group(reference_mode, &readable) {
+                        self.hash_whole(readable, size, ctx, &p, &mut scan, &env)?
+                    }
                 }
             }
             // 群の切れ目で帳尻を合わせる。第 2 段で単独になって脱落したファイルと、読めずに
@@ -5149,7 +5324,6 @@ impl FileJob for DuplicateScanJob {
             p.sync_to(closed_bytes, closed_items, &last_name);
         }
 
-        scan.groups = groups;
         *self.collected.lock().unwrap_or_else(|e| e.into_inner()) = scan;
         Ok(())
     }

@@ -24,8 +24,8 @@ use windows::Win32::UI::Controls::{
     LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_RIGHT, LVCOLUMNW,
     LVIF_STATE, LVIF_TEXT, LVIS_SELECTED, LVITEMW, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
     LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMW, LVN_ITEMCHANGED,
-    LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, NMHDR,
-    WC_LISTVIEWW,
+    LVN_ITEMCHANGING, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT,
+    LVS_SHOWSELALWAYS, NMHDR, NMLISTVIEW, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
@@ -111,15 +111,26 @@ pub struct DuplicateRow {
     pub location: String,
     pub size: u64,
     pub path: PathBuf,
+    /// 基準ファイルの行か（#1466）。基準は削除対象にならない（選択できず、削除対象にも入らない）。
+    pub is_reference: bool,
 }
 
 impl DuplicateRow {
-    /// 一覧へ流す 4 列。
+    /// 一覧へ流す 4 列。基準行は場所列の先頭に目印を付ける。
     pub fn columns(&self) -> [String; 4] {
+        let location = if self.is_reference {
+            format!(
+                "{}{}",
+                crate::fl!("duplicate-reference-marker"),
+                self.location
+            )
+        } else {
+            self.location.clone()
+        };
         [
             self.group.to_string(),
             self.name.clone(),
-            self.location.clone(),
+            location,
             format_size(self.size),
         ]
     }
@@ -140,6 +151,7 @@ pub fn duplicate_rows(scan: &DuplicateScan) -> Vec<DuplicateRow> {
                 location: file.location.clone(),
                 size: group.size,
                 path: file.path.clone(),
+                is_reference: file.is_reference,
             });
         }
     }
@@ -152,12 +164,28 @@ pub fn duplicate_rows(scan: &DuplicateScan) -> Vec<DuplicateRow> {
 /// （`sync_preview_dialog` の `unreadable` / `skipped_links` と同じ考え方）。
 pub fn summary_text(scan: &DuplicateScan) -> String {
     let files: usize = scan.groups.iter().map(|g| g.files.len()).sum();
-    let mut text = crate::fl!(
-        "duplicate-summary",
-        groups = scan.groups.len(),
-        files = files,
-        size = format_size(scan.total_reclaimable_bytes())
-    );
+    // 基準を含む走査では「各組 1 個だけ残す」ではなく「基準を残す」が実際にできる操作
+    // （基準の行は選択も削除もできない）。空く量も基準をすべて残した値で数える。
+    let size = format_size(scan.total_reclaimable_bytes());
+    let mut text = if scan
+        .groups
+        .iter()
+        .any(|g| g.files.iter().any(|c| c.is_reference))
+    {
+        crate::fl!(
+            "duplicate-summary-reference",
+            groups = scan.groups.len(),
+            files = files,
+            size = size
+        )
+    } else {
+        crate::fl!(
+            "duplicate-summary",
+            groups = scan.groups.len(),
+            files = files,
+            size = size
+        )
+    };
     if scan.unreadable_files > 0 {
         text.push_str(&crate::fl!(
             "duplicate-summary-unreadable-files",
@@ -182,6 +210,8 @@ pub fn summary_text(scan: &DuplicateScan) -> String {
 /// 選択状況の 1 行。**空くバイト数まで出す**のが要点で、これが無いと「何件消すか」しか
 /// 分からず、この機能を使う動機（容量を空ける）に対して答えていない。
 pub fn selection_text(selected: &[&DuplicateRow]) -> String {
+    // 基準行は選べない（`blocks_selection`）が、数え間違いを表示に出さないよう数えない。
+    let selected: Vec<&&DuplicateRow> = selected.iter().filter(|r| !r.is_reference).collect();
     if selected.is_empty() {
         return crate::fl!("duplicate-selection-none");
     }
@@ -202,6 +232,53 @@ pub fn extra_row_indices(rows: &[DuplicateRow]) -> Vec<usize> {
         .filter(|(_, r)| r.index_in_group > 0)
         .map(|(i, _)| i)
         .collect()
+}
+
+/// 基準を含む走査か（基準モードの結果か）。
+pub fn has_reference(rows: &[DuplicateRow]) -> bool {
+    rows.iter().any(|r| r.is_reference)
+}
+
+/// 「まとめて選択」ボタンで選ぶ行の位置。
+///
+/// 基準を含む走査では**基準以外をすべて**（基準は何件あっても残る）。全重複の走査では
+/// 従来どおり各組の 1 個目以外（[`extra_row_indices`]）。
+pub fn extras_to_select(rows: &[DuplicateRow]) -> Vec<usize> {
+    if has_reference(rows) {
+        rows.iter()
+            .enumerate()
+            .filter(|(_, r)| !r.is_reference)
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        extra_row_indices(rows)
+    }
+}
+
+/// 選択された行から削除対象を作る。**基準行は入れない**（選択を拒否する門番
+/// [`blocks_selection`] と二重の防御）。
+pub fn delete_targets(selected: &[&DuplicateRow]) -> Vec<DeleteTarget> {
+    selected
+        .iter()
+        .filter(|r| !r.is_reference)
+        .map(|r| (r.path.clone(), r.name.clone()))
+        .collect()
+}
+
+/// `LVN_ITEMCHANGING` で変更を拒否すべきか。基準行に `LVIS_SELECTED` が**新たに付く**変更だけを
+/// 拒否する（解除や他の状態変更は通す）。`item` が範囲外（全項目を指す -1 を含む）は通す。
+pub fn blocks_selection(
+    rows: &[DuplicateRow],
+    item: i32,
+    old_selected: bool,
+    new_selected: bool,
+) -> bool {
+    new_selected
+        && !old_selected
+        && usize::try_from(item)
+            .ok()
+            .and_then(|i| rows.get(i))
+            .is_some_and(|r| r.is_reference)
 }
 
 struct DialogState {
@@ -296,7 +373,14 @@ impl DialogState {
         // 選択を操作する 2 つは左に置く。右端の「削除」の隣に並べると、押し間違いが
         // そのままファイルを消す操作になる。
         for (index, (ctrl_id, text)) in [
-            (ID_SELECT_EXTRAS, crate::fl!("duplicate-select-extras")),
+            (
+                ID_SELECT_EXTRAS,
+                if has_reference(&self.rows) {
+                    crate::fl!("duplicate-select-non-reference")
+                } else {
+                    crate::fl!("duplicate-select-extras")
+                },
+            ),
             (ID_CLEAR_SELECTION, crate::fl!("duplicate-clear-selection")),
         ]
         .iter()
@@ -492,7 +576,9 @@ impl DialogState {
             if index < 0 {
                 break;
             }
-            if let Some(row) = self.rows.get(index as usize) {
+            if let Some(row) = self.rows.get(index as usize)
+                && !row.is_reference
+            {
                 out.push(row);
             }
         }
@@ -529,7 +615,7 @@ impl DialogHandler for DialogState {
     fn on_command(&mut self, window: HWND, ctrl_id: i32, _code: u32) -> LRESULT {
         match ctrl_id {
             ID_SELECT_EXTRAS => {
-                self.set_selection(window, &extra_row_indices(&self.rows));
+                self.set_selection(window, &extras_to_select(&self.rows));
                 self.refresh_selection(window);
             }
             ID_CLEAR_SELECTION => {
@@ -537,11 +623,7 @@ impl DialogHandler for DialogState {
                 self.refresh_selection(window);
             }
             ID_DELETE => {
-                let targets: Vec<DeleteTarget> = self
-                    .selected_rows(window)
-                    .into_iter()
-                    .map(|r| (r.path.clone(), r.name.clone()))
-                    .collect();
+                let targets = delete_targets(&self.selected_rows(window));
                 if targets.is_empty() {
                     return LRESULT(0);
                 }
@@ -572,6 +654,22 @@ impl DialogHandler for DialogState {
             let header = unsafe { &*(lparam.0 as *const NMHDR) };
             if header.idFrom == ID_LISTVIEW as usize && header.code == LVN_ITEMCHANGED {
                 self.refresh_selection(window);
+            }
+            // 基準行を選択状態にする変更を拒否する（TRUE を返すと変更が取り消される）。
+            // 窓プロシージャの戻り値がそのまま ListView へ返る。なお `on_command` の中から
+            // `LVM_SETITEMSTATE` で選ぶ経路は状態を借用中でここへ届かないが、そちらは
+            // `extras_to_select` が基準を含めないので問題ない。
+            if header.idFrom == ID_LISTVIEW as usize && header.code == LVN_ITEMCHANGING {
+                let nm = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                let selected = |flags: u32| flags & LVIS_SELECTED.0 != 0;
+                if blocks_selection(
+                    &self.rows,
+                    nm.iItem,
+                    selected(nm.uOldState),
+                    selected(nm.uNewState),
+                ) {
+                    return Some(LRESULT(1));
+                }
             }
         }
         None
@@ -647,7 +745,78 @@ mod tests {
             name: name.to_string(),
             size: 100,
             location: dir.to_string(),
+            source: 0,
+            is_reference: false,
         }
+    }
+
+    fn reference(dir: &str, name: &str) -> DuplicateCandidate {
+        DuplicateCandidate {
+            is_reference: true,
+            ..candidate(dir, name)
+        }
+    }
+
+    /// 基準 2 件 + 非基準 2 件の 1 群（基準は先頭に並ぶ）。
+    fn reference_scan() -> DuplicateScan {
+        DuplicateScan {
+            groups: vec![DuplicateGroup {
+                files: vec![
+                    reference("a", "x.bin"),
+                    reference("a", "y.bin"),
+                    candidate("o", "x.bin"),
+                    candidate("p", "x.bin"),
+                ],
+                size: 100,
+                hex: "cc".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// 基準行は削除対象に入らない（選択を拒否する門番をすり抜けても削除へ渡らない）。
+    #[test]
+    fn reference_rows_are_not_delete_targets() {
+        crate::tests::i18n::init_i18n();
+        let rows = duplicate_rows(&reference_scan());
+        let all: Vec<&DuplicateRow> = rows.iter().collect();
+        let targets = delete_targets(&all);
+        assert_eq!(
+            targets.iter().map(|t| t.0.clone()).collect::<Vec<_>>(),
+            vec![
+                PathBuf::from(r"C:\work\o\x.bin"),
+                PathBuf::from(r"C:\work\p\x.bin")
+            ]
+        );
+        // 選択件数にも数えない。
+        assert!(selection_text(&all).contains('2'));
+        assert_eq!(selection_text(&all[..2]), selection_text(&[]));
+        // 基準行は選択状態にされない。解除や非基準行は通す。
+        assert!(blocks_selection(&rows, 0, false, true));
+        assert!(!blocks_selection(&rows, 0, true, false));
+        assert!(!blocks_selection(&rows, 2, false, true));
+        assert!(!blocks_selection(&rows, -1, false, true));
+    }
+
+    /// 基準を含む走査では「基準以外」をすべて選ぶ（2 件目の基準を選ばない）。全重複は従来どおり。
+    #[test]
+    fn select_extras_skips_references() {
+        let rows = duplicate_rows(&reference_scan());
+        assert!(has_reference(&rows));
+        assert_eq!(extras_to_select(&rows), vec![2, 3]);
+        let plain = duplicate_rows(&scan());
+        assert!(!has_reference(&plain));
+        assert_eq!(extras_to_select(&plain), vec![1, 3, 4]);
+    }
+
+    /// 基準行は場所列の先頭に目印が付き、非基準行には付かない。
+    #[test]
+    fn reference_marker_prefixes_the_location() {
+        crate::tests::i18n::init_i18n();
+        let rows = duplicate_rows(&reference_scan());
+        let marker = crate::fl!("duplicate-reference-marker");
+        assert!(rows[0].columns()[2].starts_with(&marker));
+        assert_eq!(rows[2].columns()[2], "o");
     }
 
     fn scan() -> DuplicateScan {
@@ -707,6 +876,8 @@ mod tests {
                     name: "photo.jpg".into(),
                     size: 100,
                     location: "写真/2026".into(),
+                    source: 0,
+                    is_reference: false,
                 }],
                 size: 100,
                 hex: "aa".into(),
@@ -755,6 +926,36 @@ mod tests {
         assert!(
             text.contains(&format_size(300)),
             "空く量が出ていない: {text}"
+        );
+    }
+
+    /// 基準を含む走査のサマリは「基準を残す」文言で、空く量は基準をすべて残した値
+    /// （PR#2566 レビュー P3）。基準 2 件＋複製 1 件（各 1000 バイト）なら 1000 バイト。
+    #[test]
+    fn summary_in_reference_mode_keeps_every_reference() {
+        crate::tests::i18n::init_i18n();
+        let file = |name: &str, is_reference: bool| DuplicateCandidate {
+            is_reference,
+            size: 1000,
+            ..candidate("", name)
+        };
+        let scan = DuplicateScan {
+            groups: vec![DuplicateGroup {
+                files: vec![file("r1", true), file("r2", true), file("copy", false)],
+                size: 1000,
+                hex: "x".into(),
+            }],
+            ..Default::default()
+        };
+        let text = summary_text(&scan);
+        assert_eq!(
+            text,
+            crate::fl!(
+                "duplicate-summary-reference",
+                groups = 1,
+                files = 3,
+                size = format_size(1000)
+            )
         );
     }
 

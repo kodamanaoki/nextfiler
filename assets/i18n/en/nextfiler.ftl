@@ -2184,11 +2184,14 @@ toast-filtered-delete-none = No files matched the saved filter{ $skipped ->
 }
 duplicate-title = Duplicate Files
 duplicate-root = Searched: {$path}
+duplicate-root-reference = Copies of {$count} reference file(s) searched in: {$path}
+duplicate-reference-marker = (reference){" "}
 duplicate-col-group = Set
 duplicate-col-name = Name
 duplicate-col-location = Location
 duplicate-col-size = Size
 duplicate-summary = {$groups} set(s) / {$files} duplicate file(s) (keeping one per set frees {$size})
+duplicate-summary-reference = {$groups} set(s) / {$files} matching file(s) (deleting the copies and keeping the reference files frees {$size})
 # Never hide files that could not be read or were excluded; otherwise the list reads as
 # "every duplicate below this folder is here" (same reasoning as sync-preview-unreadable).
 duplicate-summary-unreadable-files = {" "}/ {$count} file(s) could not be read
@@ -2197,8 +2200,20 @@ duplicate-summary-skipped-links = {" "}({$count} link(s) excluded)
 duplicate-selection-none = Select the files to delete
 duplicate-selection = {$count} selected ({$size})
 duplicate-select-extras = Select All But &First in Each Set
+duplicate-select-non-reference = Select All But &Reference Files
 duplicate-clear-selection = Clear Selectio&n
 duplicate-delete = &Delete
+# Options dialog shown before the search starts (#1466).
+duplicate-options-title = Find Duplicate Files
+duplicate-options-roots = Search in: {$places}
+duplicate-options-reference = Reference: {$names} ({$count})
+duplicate-options-search-in = Search in: {$path}
+duplicate-options-mode-all = Find &all duplicates
+duplicate-options-mode-reference = Find copies of the &selected files
+duplicate-options-filter-label = &Filter:
+duplicate-options-filter-hint = e.g. *.jpg;*.png size:>1MB after:2024-01-01 - leave empty to include every file
+duplicate-options-error-dropped-tokens = These conditions cannot be used to narrow a duplicate search: {$tokens}. (Conditions that need to read file contents or walk subfolders, conditions that refer to tags, and conditions that set the search scope (in: / exclude:) are not available.)
+duplicate-options-error-unreadable-tokens = A condition has a value that cannot be read: {$tokens}. Fix it to narrow the duplicate search (e.g. size:<10MB / after:2026-01-01 / type:image)
 
 # Update check (#803)
 toast-update-available = Update available: {$version} (click to open)

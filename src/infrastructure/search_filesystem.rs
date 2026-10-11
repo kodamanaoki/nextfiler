@@ -1310,6 +1310,12 @@ impl FileSystem for SearchFileSystem {
         self.base_fs.open_read_with_password(path, source)
     }
 
+    /// 委譲先へそのまま転送する。検索結果の行は基底 FS の実体を指すので、実体の識別子も基底で引く
+    /// （既定の `None` のままだと、検索結果を起点にした重複検索で別名の畳み込みが効かない）。
+    fn file_identity(&self, path: &Path) -> Option<crate::domain::file_system::FileIdentity> {
+        self.base_fs.file_identity(path)
+    }
+
     /// 同一性判定でも基底 FS で答える（#1763）。
     ///
     /// 下の `as_*` を委譲している以上、読み書きも OS シェル操作も実際に行うのは基底 FS で、

@@ -1101,6 +1101,10 @@ pub enum ModalDialogKind {
             crate::presentation::windows::window_state::duplicate_finder_controller::PendingDuplicateScan,
         >,
     },
+    /// 重複ファイル検索の走査前オプション（#1466）。
+    ///
+    /// 起点・基準・逆ペインは配送先が `WindowState` から取り直す（フォルダー比較と同じ形）。
+    DuplicateOptions,
     /// 一覧の CSV/TSV エクスポート（#1366）。オプションダイアログ → 保存先の選択 → 投入。
     ///
     /// **対象は投函する側で確定させて値で運ぶ**（`FileTypeSummary` と同じ作法）。配送までに

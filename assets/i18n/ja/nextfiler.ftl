@@ -2173,11 +2173,14 @@ toast-filtered-delete-none = 保存したフィルターに一致するファイ
 }
 duplicate-title = 重複ファイル
 duplicate-root = 対象: {$path}
+duplicate-root-reference = 基準 {$count} 個の複製を探した場所: {$path}
+duplicate-reference-marker = （基準）{" "}
 duplicate-col-group = 組
 duplicate-col-name = 名前
 duplicate-col-location = 場所
 duplicate-col-size = サイズ
 duplicate-summary = {$groups} 組 / {$files} 個が重複しています（各組 1 個だけ残すと {$size} 空きます）
+duplicate-summary-reference = {$groups} 組 / {$files} 個が一致しています（基準を残して複製を消すと {$size} 空きます）
 # 読めなかったもの・対象外にしたものは必ず添える。伏せると「配下の重複は全部出ている」と
 # 受け取られる（sync-preview-unreadable / sync-preview-skipped-links と同じ考え方）。
 duplicate-summary-unreadable-files = {" "}／ {$count} 個のファイルは読み取れませんでした
@@ -2186,8 +2189,20 @@ duplicate-summary-skipped-links = {" "}（リンク {$count} 件は対象外）
 duplicate-selection-none = 削除するファイルを選んでください
 duplicate-selection = {$count} 個を選択中（{$size}）
 duplicate-select-extras = 各組の 1 個目以外を選択(&K)
+duplicate-select-non-reference = 基準以外を選択(&K)
 duplicate-clear-selection = 選択を解除(&N)
 duplicate-delete = 削除(&D)
+# 走査前のオプションダイアログ（#1466）。
+duplicate-options-title = 重複ファイルを検索
+duplicate-options-roots = 検索する場所: {$places}
+duplicate-options-reference = 基準: {$names}（{$count} 個）
+duplicate-options-search-in = 探す場所: {$path}
+duplicate-options-mode-all = すべての重複を探す(&A)
+duplicate-options-mode-reference = 選んだファイルの複製を探す(&S)
+duplicate-options-filter-label = 絞り込み(&F):
+duplicate-options-filter-hint = 例: *.jpg;*.png size:>1MB after:2024-01-01 — 空欄ならすべてのファイル
+duplicate-options-error-dropped-tokens = 重複検索の絞り込みには使えない条件があります: {$tokens}。（ファイルの中身を読む条件・サブフォルダーを辿る条件、タグを参照する条件、検索範囲を指定する条件（in: / exclude:）は使えません。）
+duplicate-options-error-unreadable-tokens = 値を読めない条件があります: {$tokens}。書き方を直してください（例: size:<10MB / after:2026-01-01 / type:image）
 
 # 更新チェック（#803）
 toast-update-available = 新しいバージョン {$version} があります（クリックで開く）

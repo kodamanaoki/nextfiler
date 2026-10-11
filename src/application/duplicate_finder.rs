@@ -31,6 +31,16 @@ use crate::application::file_hash::HashAlgorithm;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// 重複検索の探し方（#1466）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DuplicateMode {
+    /// 起点の配下にあるすべての重複を探す。
+    #[default]
+    All,
+    /// 選んだ基準ファイルと内容が同じファイルだけを探す。
+    Reference,
+}
+
 /// 段階比較に使うアルゴリズム。
 ///
 /// SHA-256 単独で、ユーザーには選ばせない（#643 の照合と同じ判断——選ばせても答えは変わらず、
@@ -65,6 +75,11 @@ pub struct DuplicateCandidate {
     /// 「同名のファイルを見分ける」という列の役目が消える（#1164 と同じ、パスの形に寄りかかる
     /// 判断の罠）。走査は下りながらフォルダー**名**を知っているので、そこで組み立てる。
     pub location: String,
+    /// ジョブ内の FS 表（走査先・基準が使う FS を重複なく並べたもの）の添字。0 起点。
+    /// `hash_file` はこの FS で開く（基準は探索先と別の FS にありうる, #1466）。
+    pub source: usize,
+    /// 基準ファイルか。基準モードで「基準を含む群だけ残す」判定に使う。
+    pub is_reference: bool,
 }
 
 /// 内容が一致したファイルの組。
@@ -79,9 +94,19 @@ pub struct DuplicateGroup {
 }
 
 impl DuplicateGroup {
-    /// この群で 1 件だけ残して他を消したときに空くバイト数。
+    /// この群で消せるものを消したときに空くバイト数。
+    ///
+    /// 基準を含む群は**基準をすべて残す**（基準の行は選択も削除もできない, #1466）ので、空くのは
+    /// 非基準の件数ぶん。基準を含まない群は 1 件だけ残す。`len() - 1` で一律に数えると、独立した
+    /// 基準が 2 件ある群で回収できない基準ぶんまで「空く」と表示する。
     pub fn reclaimable_bytes(&self) -> u64 {
-        self.size * (self.files.len().saturating_sub(1)) as u64
+        let references = self.files.iter().filter(|c| c.is_reference).count();
+        let removable = if references > 0 {
+            self.files.len() - references
+        } else {
+            self.files.len().saturating_sub(1)
+        };
+        self.size * removable as u64
     }
 }
 
@@ -153,6 +178,31 @@ pub fn group_by_hash(
         .collect()
 }
 
+/// 群を残すか。全重複モードは 2 件以上、基準モードは基準を 1 件以上かつ非基準を 1 件以上含む群。
+///
+/// 基準モードで基準だけの群を残すと基準どうしの重複を、非基準だけの群を残すと基準と無関係な
+/// 重複を報告してしまう。後者は読む必要すらない（段の早い時点で落とせる）。
+pub fn keep_group(reference_mode: bool, files: &[DuplicateCandidate]) -> bool {
+    if reference_mode {
+        let references = files.iter().filter(|c| c.is_reference).count();
+        references >= 1 && files.len() > references
+    } else {
+        files.len() > 1
+    }
+}
+
+/// パスが同値の候補を先勝ちで 1 件にする（入力順を保つ）。
+///
+/// 入れ子の起点（親と子を両方選んだ場合）では同じファイルが 2 回見つかり、そのままだと
+/// 自分自身と組になってしまう。
+pub fn dedup_by_path(candidates: Vec<DuplicateCandidate>) -> Vec<DuplicateCandidate> {
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|c| seen.insert(c.path.clone()))
+        .collect()
+}
+
 /// ハッシュ 1 件分の識別子。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct HashKey {
@@ -196,6 +246,8 @@ mod tests {
             name: name.to_string(),
             size,
             location: String::new(),
+            source: 0,
+            is_reference: false,
         }
     }
 
@@ -310,6 +362,22 @@ mod tests {
         assert_eq!(scan.total_reclaimable_bytes(), 200);
     }
 
+    /// 基準を含む群は基準をすべて残すので、空くのは非基準の件数ぶん（PR#2566 レビュー P3）。
+    /// 独立した基準 2 件＋複製 1 件なら、回収できるのは複製 1 件だけ。
+    #[test]
+    fn reclaimable_bytes_keeps_every_reference() {
+        let reference = |name: &str| DuplicateCandidate {
+            is_reference: true,
+            ..candidate(name, 100)
+        };
+        let group = DuplicateGroup {
+            files: vec![reference("r1"), reference("r2"), candidate("copy", 100)],
+            size: 100,
+            hex: "x".into(),
+        };
+        assert_eq!(group.reclaimable_bytes(), 100);
+    }
+
     /// 「重複はありません」と言い切れるのは、読めなかったものが 1 つも無いときだけ。
     ///
     /// 読めなかった対象は**重複でないことを確かめられていない**ので、言い切りは誤情報になる
@@ -331,5 +399,41 @@ mod tests {
             }
             .is_conclusively_empty()
         );
+    }
+
+    /// 基準モードでは基準と非基準の両方を含む群だけを残す（全重複モードは 2 件以上）。
+    #[test]
+    fn keep_group_in_reference_mode_needs_reference_and_copy() {
+        let reference = |name: &str| DuplicateCandidate {
+            is_reference: true,
+            ..candidate(name, 1)
+        };
+        let plain = |name: &str| candidate(name, 1);
+
+        assert!(keep_group(false, &[plain("a"), plain("b")]));
+        assert!(!keep_group(false, &[plain("a")]));
+        assert!(keep_group(true, &[reference("r"), plain("a")]));
+        assert!(
+            !keep_group(true, &[reference("r1"), reference("r2")]),
+            "基準だけの群は残さない"
+        );
+        assert!(
+            !keep_group(true, &[plain("a"), plain("b")]),
+            "基準を含まない群は残さない"
+        );
+        assert!(!keep_group(true, &[reference("r")]));
+    }
+
+    /// 入れ子の起点で同じパスが 2 回現れても 1 件に畳み、最初のものを残す。
+    #[test]
+    fn dedup_by_path_removes_nested_root_overlap() {
+        let mut first = candidate("a", 1);
+        first.location = "X/sub".into();
+        let mut second = candidate("a", 1);
+        second.location = "X/sub".into();
+        second.source = 1;
+        let out = dedup_by_path(vec![first.clone(), candidate("b", 1), second]);
+        assert_eq!(names(&out), ["a", "b"]);
+        assert_eq!(out[0], first, "先勝ちで入力順を保つ");
     }
 }
