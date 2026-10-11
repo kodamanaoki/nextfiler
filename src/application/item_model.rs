@@ -584,8 +584,8 @@ pub trait ItemModel {
         false
     }
 
-    /// メタデータの全件走査が要るか（ソート・グループ・即時フィルターのどれかが読む, #2572）。
-    fn needs_metadata_scan(&self) -> bool {
+    /// 即時フィルターがメタデータを読むか（#2572）。真なら全件走査の結果を待って評価する。
+    fn filter_reads_metadata(&self) -> bool {
         false
     }
 
@@ -1141,14 +1141,6 @@ impl FileItemModel {
         self.filter
             .as_ref()
             .is_some_and(|(_, cond, _)| cond.reads_metadata())
-    }
-
-    /// メタデータの全件走査が要るか（#2572）。ソート指定にメタデータのロールがある、グループ化の
-    /// 基準がメタデータ、または即時フィルターがメタデータを読むとき。
-    pub fn needs_metadata_scan(&self) -> bool {
-        self.sort.has_metadata_role()
-            || matches!(self.group, Some(SortRole::Metadata(_)))
-            || self.filter_reads_metadata()
     }
 
     /// メタデータを読むフィルターが、未走査の項目を待っているか（#2572）。真の間は未走査の行が
@@ -1908,8 +1900,8 @@ impl ItemModel for FileItemModel {
         FileItemModel::filter_awaits_metadata(self)
     }
 
-    fn needs_metadata_scan(&self) -> bool {
-        FileItemModel::needs_metadata_scan(self)
+    fn filter_reads_metadata(&self) -> bool {
+        FileItemModel::filter_reads_metadata(self)
     }
 
     fn group_role(&self) -> Option<SortRole> {
@@ -3729,11 +3721,11 @@ mod tests {
             item("b.txt", FileType::File, 1, 0),
         ]);
         let (a, b) = (sid(&model, "a.txt"), sid(&model, "b.txt"));
-        assert!(!model.needs_metadata_scan());
+        assert!(!model.filter_reads_metadata());
         model.set_filter(Some("width:>100"));
         assert_eq!(names(&model), vec![".."]);
         assert!(model.filter_awaits_metadata());
-        assert!(model.needs_metadata_scan());
+        assert!(model.filter_reads_metadata());
         assert_eq!(
             model.set_item_metadata([(a, meta_width(200)), (b, meta_width(50))]),
             ViewChange::Rows
@@ -3767,15 +3759,15 @@ mod tests {
 
     /// 走査の要否はフィルターに追従する（#2572）。
     #[test]
-    fn needs_metadata_scan_follows_filter() {
+    fn filter_reads_metadata_follows_filter() {
         let mut model = FileItemModel::new(vec![item("a.jpg", FileType::File, 1, 0)]);
-        assert!(!model.needs_metadata_scan());
+        assert!(!model.filter_reads_metadata());
         model.set_filter(Some("width:>1"));
-        assert!(model.needs_metadata_scan());
+        assert!(model.filter_reads_metadata());
         model.set_filter(None);
-        assert!(!model.needs_metadata_scan());
+        assert!(!model.filter_reads_metadata());
         model.set_filter(Some("*.jpg"));
-        assert!(!model.needs_metadata_scan());
+        assert!(!model.filter_reads_metadata());
     }
 
     /// 並べ替えるのは現在の指定にメタデータを含むときだけ。戻りは旧 `order` との差。

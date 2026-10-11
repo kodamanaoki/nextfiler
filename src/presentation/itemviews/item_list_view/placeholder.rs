@@ -58,6 +58,8 @@ pub(super) enum PlaceholderVisual {
     NoNetworkHosts,
     /// 即時フィルター（#642）が有効で該当 0 件。ビュー側で導出する唯一の種別。
     NoFilterMatch,
+    /// 即時フィルターがメタデータを読むのに走査が済んでいない（#2572）。「該当なし」と言い切らない。
+    FilterAwaitingMetadata,
     Error,
 }
 
@@ -71,11 +73,14 @@ pub(super) enum PlaceholderVisual {
 /// 1. 1 件でも中身があれば描かない（何が起きていても一覧が見えている方が優先）。
 /// 2. `Loading` は他に勝つ。列挙中に「該当なし」「空です」と言い切ってはいけない。
 /// 3. `Error` はフィルターより優先。失敗した事実の方が利用者にとって重要。
+///    `awaiting_metadata`（フィルターがメタデータを読むのに走査が未完、#2572）は `Error` の次で
+///    `NoFilterMatch` より優先。未走査の項目は隠れているだけなので「該当なし」と言い切らない。
 /// 4. `filtered` は `EmptyFolder` / `NoSearchResults` より優先。フィルターで隠しているだけの
 ///    フォルダーを「空です」と説明すると誤解を招く。
 pub(super) fn resolve(
     content_count: usize,
     filtered: bool,
+    awaiting_metadata: bool,
     requested: &ViewPlaceholder,
 ) -> Option<PlaceholderVisual> {
     if content_count > 0 {
@@ -85,6 +90,9 @@ pub(super) fn resolve(
         ViewPlaceholder::Loading => return Some(PlaceholderVisual::Loading),
         ViewPlaceholder::Error { .. } => return Some(PlaceholderVisual::Error),
         _ => {}
+    }
+    if filtered && awaiting_metadata {
+        return Some(PlaceholderVisual::FilterAwaitingMetadata);
     }
     if filtered {
         return Some(PlaceholderVisual::NoFilterMatch);
@@ -109,7 +117,8 @@ pub(super) fn resolve_for_model(
 ) -> Option<PlaceholderVisual> {
     let content = model.map_or(0, content_row_count);
     let filtered = model.is_some_and(|m| m.is_filtered());
-    resolve(content, filtered, requested)
+    let awaiting = model.is_some_and(|m| m.filter_awaits_metadata());
+    resolve(content, filtered, awaiting, requested)
 }
 
 /// `..`（ParentDir）を除いた可視行数。
@@ -138,7 +147,7 @@ fn glyph_for(visual: PlaceholderVisual) -> u16 {
     use glyph_icon::glyph;
     match visual {
         // 循環矢印。アニメーションはしない（静止画で十分な短時間の表示）。
-        PlaceholderVisual::Loading => glyph::SYNC,
+        PlaceholderVisual::Loading | PlaceholderVisual::FilterAwaitingMetadata => glyph::SYNC,
         PlaceholderVisual::EmptyFolder => glyph::FOLDER,
         // 検索・絞り込みのどちらも「探したが無い」なので同じ虫めがね。
         PlaceholderVisual::NoSearchResults
@@ -155,6 +164,9 @@ fn text_for(visual: PlaceholderVisual, requested: &ViewPlaceholder) -> String {
         PlaceholderVisual::EmptyFolder => crate::fl!("placeholder-empty-folder"),
         PlaceholderVisual::NoSearchResults => crate::fl!("placeholder-no-search-results"),
         PlaceholderVisual::NoFilterMatch => crate::fl!("placeholder-no-filter-match"),
+        PlaceholderVisual::FilterAwaitingMetadata => {
+            crate::fl!("placeholder-filter-awaiting-metadata")
+        }
         PlaceholderVisual::NoNetworkHosts => crate::fl!("placeholder-no-network-hosts"),
         PlaceholderVisual::Error => {
             // 要因は**ここで**解決する（#1652）。設定で言語を切り替えると再描画が走るので、
@@ -299,6 +311,28 @@ mod tests {
         }
     }
 
+    /// メタデータ条件のフィルターで走査が未完のとき、0 件を「該当なし」と言い切らない（#2572）。
+    #[test]
+    fn metadata_wait_is_not_reported_as_no_match() {
+        assert_eq!(
+            resolve(0, true, true, &ViewPlaceholder::None),
+            Some(PlaceholderVisual::FilterAwaitingMetadata)
+        );
+        assert_eq!(
+            resolve(0, true, true, &ViewPlaceholder::Loading),
+            Some(PlaceholderVisual::Loading)
+        );
+        assert_eq!(
+            resolve(0, true, true, &error_placeholder()),
+            Some(PlaceholderVisual::Error)
+        );
+        assert_eq!(
+            resolve(0, true, false, &ViewPlaceholder::None),
+            Some(PlaceholderVisual::NoFilterMatch)
+        );
+        assert_eq!(resolve(1, true, true, &ViewPlaceholder::None), None);
+    }
+
     /// 中身が 1 件でもあれば、どの状態でもプレースホルダーは出さない。
     #[test]
     fn resolve_stays_silent_while_items_are_visible() {
@@ -309,9 +343,9 @@ mod tests {
             ViewPlaceholder::NoSearchResults,
             error_placeholder(),
         ] {
-            assert_eq!(resolve(1, false, &requested), None, "{requested:?}");
+            assert_eq!(resolve(1, false, false, &requested), None, "{requested:?}");
             assert_eq!(
-                resolve(1, true, &requested),
+                resolve(1, true, false, &requested),
                 None,
                 "{requested:?}（フィルター中）"
             );
@@ -322,19 +356,19 @@ mod tests {
     /// 「空です」と言い切らないための既定。
     #[test]
     fn resolve_stays_silent_when_nothing_requested() {
-        assert_eq!(resolve(0, false, &ViewPlaceholder::None), None);
+        assert_eq!(resolve(0, false, false, &ViewPlaceholder::None), None);
     }
 
     /// `Loading` は他のどの状態にも勝つ。列挙中に「該当なし」「空です」を出さない。
     #[test]
     fn resolve_prefers_loading_over_filter_and_empty() {
         assert_eq!(
-            resolve(0, false, &ViewPlaceholder::Loading),
+            resolve(0, false, false, &ViewPlaceholder::Loading),
             Some(PlaceholderVisual::Loading)
         );
         // フィルター中でも Loading が勝つ。
         assert_eq!(
-            resolve(0, true, &ViewPlaceholder::Loading),
+            resolve(0, true, false, &ViewPlaceholder::Loading),
             Some(PlaceholderVisual::Loading)
         );
     }
@@ -343,8 +377,14 @@ mod tests {
     #[test]
     fn resolve_prefers_error_over_filter() {
         let err = error_placeholder();
-        assert_eq!(resolve(0, false, &err), Some(PlaceholderVisual::Error));
-        assert_eq!(resolve(0, true, &err), Some(PlaceholderVisual::Error));
+        assert_eq!(
+            resolve(0, false, false, &err),
+            Some(PlaceholderVisual::Error)
+        );
+        assert_eq!(
+            resolve(0, true, false, &err),
+            Some(PlaceholderVisual::Error)
+        );
     }
 
     /// フィルターが有効なら「空フォルダー」ではなく「該当なし」を出す。隠しているだけの
@@ -352,20 +392,20 @@ mod tests {
     #[test]
     fn resolve_prefers_filter_over_settled_empty() {
         assert_eq!(
-            resolve(0, true, &ViewPlaceholder::EmptyFolder),
+            resolve(0, true, false, &ViewPlaceholder::EmptyFolder),
             Some(PlaceholderVisual::NoFilterMatch)
         );
         assert_eq!(
-            resolve(0, true, &ViewPlaceholder::NoSearchResults),
+            resolve(0, true, false, &ViewPlaceholder::NoSearchResults),
             Some(PlaceholderVisual::NoFilterMatch)
         );
         // フィルター非適用なら要求どおり。
         assert_eq!(
-            resolve(0, false, &ViewPlaceholder::EmptyFolder),
+            resolve(0, false, false, &ViewPlaceholder::EmptyFolder),
             Some(PlaceholderVisual::EmptyFolder)
         );
         assert_eq!(
-            resolve(0, false, &ViewPlaceholder::NoSearchResults),
+            resolve(0, false, false, &ViewPlaceholder::NoSearchResults),
             Some(PlaceholderVisual::NoSearchResults)
         );
     }
@@ -375,7 +415,7 @@ mod tests {
     #[test]
     fn resolve_derives_filter_no_match_without_controller() {
         assert_eq!(
-            resolve(0, true, &ViewPlaceholder::None),
+            resolve(0, true, false, &ViewPlaceholder::None),
             Some(PlaceholderVisual::NoFilterMatch)
         );
     }
@@ -517,6 +557,7 @@ mod tests {
             resolve(
                 content_row_count(&model),
                 model.is_filtered(),
+                false,
                 &ViewPlaceholder::None
             ),
             Some(PlaceholderVisual::NoFilterMatch)

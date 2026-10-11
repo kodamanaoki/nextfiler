@@ -653,6 +653,7 @@ cmd-view-reset-props = このフォルダーの表示設定を既定に戻す
 placeholder-loading = 読み込み中…
 placeholder-empty-folder = このフォルダーは空です
 placeholder-no-filter-match = フィルターに一致する項目はありません
+placeholder-filter-awaiting-metadata = メタデータを読み込み中…
 placeholder-no-search-results = 検索条件に一致する項目はありません
 placeholder-no-network-hosts = ネットワーク上のコンピューターが見つかりません。ネットワーク探索が無効になっている可能性があります。アドレスバーに \\サーバー名 と入力すると直接開けます
 placeholder-listing-error = 一覧を取得できませんでした: { $reason }

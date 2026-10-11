@@ -533,6 +533,17 @@ impl ItemListView {
         state.model.as_deref().and_then(|m| m.group_role())
     }
 
+    /// 即時フィルターがメタデータ条件を含むか（#2572）。モデル無しは偽。
+    pub fn filter_reads_metadata(&self) -> bool {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return false;
+        };
+        state
+            .model
+            .as_deref()
+            .is_some_and(|m| m.filter_reads_metadata())
+    }
+
     /// ソート指定（主キー + 副キー）を **同期で** 適用して表示順を再構築する（#540 Phase 2a）。
     /// 小さい一覧や背景ソートの同期フォールバックで使う。フラットモデル以外では何もしない。
     pub fn set_sort(&self, spec: SortSpec) {
