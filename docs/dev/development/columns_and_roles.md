@@ -99,8 +99,10 @@ config 文字列（`as_str()`）として使える。旧 `Column` enum は撤廃
 5. 新しい `SortRole` を伴うなら、`as_config_str` / `from_config_str` と `SortKey`（比較用の
    事前計算値）、`grouping.rs` の `group_key_of` / `group_label`、`tree_item_model` の
    `compare_items` も足す。**`SortRole` は `_ =>` を持たない enum なので、これらの `match` は
-   コンパイルエラーで漏れが出る**。ロールをグループ化メニューへ載せる分だけは `match` で
-   守れないため、`command_registry` の `every_sort_role_has_a_group_menu_command` が受け持つ。
+   コンパイルエラーで漏れが出る**。ロールをグループ化のポップアップ（#2570）へ載せる分だけは
+   `match` で守れないため、`command_registry` の `every_sort_role_has_a_group_menu_command` と
+   `group_menu` の `every_sort_role_has_an_entry_in_the_group_popup`（テスト内の網羅 `match` の
+   `group_command_for` がコンパイルエラーで漏れを出す）が受け持つ。
    主キー・副キーとして選ぶコマンド（`sort-by-*` #1480 / `sort-then-by-*` #1462）も同じで、
    `sort_role_radios_match_the_exhaustive_mapping` と `every_sort_role_has_a_then_by_command`
    が受け持つ（テスト内の網羅 `match` の `sort_command_for` / `then_command_for` がコンパイル

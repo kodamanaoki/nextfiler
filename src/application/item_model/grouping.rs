@@ -112,7 +112,9 @@ const SIZE_LARGE_MAX: u64 = 1024 * 1024 * 1024; // 1 GiB
 
 /// メタデータグループのバケット順。値を持つグループは 0 始まり（アーティスト・アルバムは
 /// 全て [`METADATA_ORDER_VALUE`] で `text` が細分）、値なしは常に末尾の [`METADATA_ORDER_NONE`]。
+/// フォルダーは [`METADATA_ORDER_FOLDER`] で、昇順・降順どちらでも先頭（[`group_items`] が固定する）。
 const METADATA_ORDER_VALUE: u32 = 0;
+const METADATA_ORDER_FOLDER: u32 = u32::MAX - 1;
 const METADATA_ORDER_NONE: u32 = u32::MAX;
 
 /// 画像サイズ帯のバケット順（昇順＝小さい順）。
@@ -141,8 +143,9 @@ const PAGES_MANY_MAX: u32 = 100;
 /// （1 件ずつ現在時刻を取ると、境界（真夜中）をまたいだ瞬間に同じ再構築の中で
 /// 「今日」と「昨日」へ分かれる）。
 ///
-/// `metadata` はメタデータロール（#2570）のときだけ見る。`None`（未走査・走査済みで値なし・
-/// フォルダー）と、そのフィールドに値が無い場合は、専用の値なしグループ（[`METADATA_ORDER_NONE`]）。
+/// `metadata` はメタデータロール（#2570）のときだけ見る。フォルダーは専用グループ
+/// （[`METADATA_ORDER_FOLDER`]）。ファイルで `None`（未走査・走査済みで値なし）か、そのフィールドに
+/// 値が無い場合は、専用の値なしグループ（[`METADATA_ORDER_NONE`]）。
 pub(crate) fn group_key_of(
     item: &FileItem,
     metadata: Option<&MetadataSortValues>,
@@ -158,6 +161,9 @@ pub(crate) fn group_key_of(
         SortRole::ModifiedTime => GroupKey::plain(date_order(item.last_modified, now)),
         SortRole::CreatedTime => GroupKey::plain(date_order(item.created, now)),
         SortRole::Size => GroupKey::plain(size_order(item)),
+        // フォルダーは値を持たないが「値なし」へ混ぜず、専用グループで先頭に置く（ソートの
+        // ディレクトリ優先・サイズのフォルダー枠と揃える）。
+        SortRole::Metadata(_) if item.file_type.is_dir() => GroupKey::plain(METADATA_ORDER_FOLDER),
         SortRole::Metadata(field) => metadata_key(field, metadata, now),
     })
 }
@@ -168,7 +174,11 @@ fn metadata_key(
     metadata: Option<&MetadataSortValues>,
     now: DateTime<Local>,
 ) -> GroupKey {
-    let Some(values) = metadata.filter(|m| m.has(field)) else {
+    // 0 ページ（壊れた・空の文書）は値なし扱い。「1 ページ」の帯へ入れると見出しが偽りになる。
+    let Some(values) = metadata
+        .filter(|m| m.has(field))
+        .filter(|m| field != MetadataField::PageCount || m.meta.page_count != Some(0))
+    else {
         return GroupKey::plain(METADATA_ORDER_NONE);
     };
     match field {
@@ -189,7 +199,7 @@ fn metadata_key(
             })
         }
         MetadataField::PageCount => GroupKey::plain(match values.meta.page_count.unwrap_or(0) {
-            0 | 1 => PAGES_ORDER_ONE,
+            1 => PAGES_ORDER_ONE,
             n if n <= PAGES_FEW_MAX => PAGES_ORDER_FEW,
             n if n <= PAGES_MANY_MAX => PAGES_ORDER_MANY,
             _ => PAGES_ORDER_LOTS,
@@ -341,6 +351,9 @@ fn metadata_label(
     if key.order == METADATA_ORDER_NONE {
         return crate::fl!("group-metadata-none");
     }
+    if key.order == METADATA_ORDER_FOLDER {
+        return crate::fl!("file-type-dir");
+    }
     match field {
         MetadataField::DateTaken => date_label(key),
         MetadataField::Title => name_label(key),
@@ -418,6 +431,16 @@ pub(crate) fn group_items<'a>(
                 let idx = groups.len() - 1;
                 groups[idx].total += 1;
                 members[idx].push(src);
+                // 値そのものの見出し（アーティスト・アルバム）は、大文字小文字だけ違う表記が
+                // 混ざると先頭メンバー次第で昇降を切り替えるたびに揺れる。並び順に依らない
+                // 「元表記の最小値」に決める。
+                if let SortRole::Metadata(field @ (MetadataField::Artist | MetadataField::Album)) =
+                    role
+                    && let Some(text) = metadata_of(src).and_then(|m| m.display_text(field))
+                    && text < groups[idx].label
+                {
+                    groups[idx].label = text;
+                }
             }
             _ => {
                 let label = group_label(&key, role, metadata_of(src));
@@ -436,13 +459,28 @@ pub(crate) fn group_items<'a>(
     if descending {
         groups.reverse();
         members.reverse();
-        // メタデータの値なしグループは降順でも末尾（ソートが値なしを両方向で末尾へ置くのと揃える）。
-        if groups
-            .first()
-            .is_some_and(|g| g.key.order == METADATA_ORDER_NONE)
+    }
+    // メタデータのグループは、フォルダーを昇降どちらでも先頭、値なしを末尾に固定する
+    // （ソートのディレクトリ優先と「値なしは両方向で末尾」に揃える）。昇順ではキー順のままで
+    // 値グループの後ろに FOLDER → NONE と並んでいるので、向きによらず置き直す。
+    if matches!(role, SortRole::Metadata(_)) {
+        if let Some(i) = groups
+            .iter()
+            .position(|g| g.key.order == METADATA_ORDER_FOLDER)
         {
-            groups.rotate_left(1);
-            members.rotate_left(1);
+            let g = groups.remove(i);
+            let m = members.remove(i);
+            groups.insert(0, g);
+            members.insert(0, m);
+        }
+        if let Some(i) = groups
+            .iter()
+            .position(|g| g.key.order == METADATA_ORDER_NONE)
+        {
+            let g = groups.remove(i);
+            let m = members.remove(i);
+            groups.push(g);
+            members.push(m);
         }
     }
 
@@ -973,15 +1011,67 @@ mod tests {
         assert_eq!(labels(&g), vec![crate::fl!("group-pages-many")]);
     }
 
-    /// メタデータ無し（未走査・値なし・フォルダー）は値なしグループへ入る。
+    /// メタデータ無し（未走査・走査済みで値なし）のファイルは値なしグループへ入る。
     #[test]
     fn unscanned_items_fall_into_none_group() {
-        let items = vec![file("a", 1, None), dir("d")];
+        let items = vec![file("a", 1, None), file("b", 1, None)];
         for field in MetadataField::ALL {
             let g = group_meta(&items, &[None, None], field, false);
             assert_eq!(orders(&g), vec![METADATA_ORDER_NONE], "{field:?}");
             assert_eq!(g.groups[0].total, 2);
             assert_eq!(labels(&g), vec![crate::fl!("group-metadata-none")]);
+        }
+    }
+
+    /// フォルダーは「値なし」へ混ぜず、専用グループで昇降どちらでも先頭（ソートのディレクトリ
+    /// 優先と揃える。セルフレビュー指摘）。
+    ///
+    /// 落ちる条件: フォルダーが値なしグループに入って末尾へ沈む／降順の反転でフォルダーが
+    /// 値グループの後ろへ回る。
+    #[test]
+    fn folders_get_their_own_group_first_in_both_directions() {
+        let items = vec![dir("d"), file("a", 1, None), file("b", 1, None)];
+        let metas = [None, Some(sv(paged(3))), None];
+        for descending in [false, true] {
+            let g = group_meta(&items, &metas, MetadataField::PageCount, descending);
+            assert_eq!(
+                orders(&g),
+                vec![METADATA_ORDER_FOLDER, PAGES_ORDER_FEW, METADATA_ORDER_NONE],
+                "descending={descending}"
+            );
+            assert_eq!(g.view, vec![0, 1, 2], "descending={descending}");
+            assert_eq!(labels(&g)[0], crate::fl!("file-type-dir"));
+        }
+    }
+
+    /// 0 ページは「1 ページ」の帯に入れず値なし（見出しが偽りになるため）。
+    #[test]
+    fn zero_pages_fall_into_none_group() {
+        let m = sv(paged(0));
+        assert_eq!(
+            metadata_key(MetadataField::PageCount, Some(&m), now()),
+            GroupKey::plain(METADATA_ORDER_NONE)
+        );
+    }
+
+    /// 大文字小文字だけ違う表記が混ざっても、見出しは並び（昇降）に依らず同じ。
+    ///
+    /// 落ちる条件: 見出しを先頭メンバーの表記で決める——並び（`base`）が逆になると "bob" に揺れる。
+    #[test]
+    fn value_group_label_does_not_depend_on_member_order() {
+        let items = files(2);
+        let metas = [Some(sv(artist("bob"))), Some(sv(artist("Bob")))];
+        for base in [vec![0, 1], vec![1, 0]] {
+            let g = group_items(
+                &items,
+                |i| metas[i].as_ref(),
+                &base,
+                SortRole::Metadata(MetadataField::Artist),
+                false,
+                &HashSet::new(),
+                now(),
+            );
+            assert_eq!(labels(&g), vec!["Bob"], "base={base:?}");
         }
     }
 }

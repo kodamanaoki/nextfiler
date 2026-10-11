@@ -136,10 +136,10 @@ impl MetadataSortValues {
     }
 
     /// 見出し用の元表記（小文字化していない）。アーティストは複数値を `"; "` で連ねる。
-    /// 値が無ければ `None`。グループ化（#2570）の見出しに使う。
+    /// 値そのものを見出しにするアーティスト・アルバムだけが対象で、他は `None`（タイトルは
+    /// 頭文字で見出しを作る）。グループ化（#2570）の見出しに使う。
     pub fn display_text(&self, field: MetadataField) -> Option<String> {
         match field {
-            MetadataField::Title => self.meta.title.clone(),
             MetadataField::Artist => {
                 (!self.meta.artists.is_empty()).then(|| self.meta.artists.join("; "))
             }
