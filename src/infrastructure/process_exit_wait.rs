@@ -110,7 +110,6 @@ mod tests {
     use std::ffi::OsStr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
-    use std::time::Duration;
     use windows::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
     use windows::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_CREATION_FLAGS, TerminateProcess,
@@ -136,7 +135,7 @@ mod tests {
             }),
         )
         .expect("waiter を作れる");
-        rx.recv_timeout(Duration::from_secs(10))
+        rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
             .expect("プロセス終了が締切内に通知される");
     }
 
@@ -176,7 +175,7 @@ mod tests {
             drop(waiter);
             let _ = done_tx.send(());
         });
-        let joined = done_rx.recv_timeout(Duration::from_secs(10));
+        let joined = done_rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT);
 
         // 後始末（assert より先に。失敗しても長命プロセスを残さない）。
         // SAFETY: `duplicate` は有効なプロセスハンドル。
