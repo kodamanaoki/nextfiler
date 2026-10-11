@@ -5591,6 +5591,35 @@ fn sample_seafile(path: &str, secure: bool) -> VirtualPath {
 
 // ─── Seafile（#2537）─────────────────────────────────────────────────
 
+/// ルート（ライブラリ一覧）の行を開くと、**表示名でなく行の境界パス（repo_id）**へ入る。
+/// 名前で join すると `/probe-lib` を repo_id として API を叩き 404 になった（実機検証で検出）。
+/// 同名ライブラリが別の場所へ入ることも、ライブラリ内の行が従来どおり入ることも見る。
+#[test]
+fn test_seafile_child_for_listing_item_follows_the_row_path() {
+    let root = sample_seafile("/", false);
+    let a = root.child_for_listing_item("/92d6b725-ac7d-4183-ab14-715cd3f882cd", "probe-lib");
+    let b = root.child_for_listing_item("/f49b15df-fa2a-48fb-8a88-c16fc2134248", "probe-lib");
+    assert_eq!(
+        a,
+        sample_seafile("/92d6b725-ac7d-4183-ab14-715cd3f882cd", false)
+    );
+    assert_eq!(
+        b,
+        sample_seafile("/f49b15df-fa2a-48fb-8a88-c16fc2134248", false)
+    );
+    assert_ne!(a, b, "同名ライブラリは別の場所");
+
+    let lib = sample_seafile("/92d6b725-ac7d-4183-ab14-715cd3f882cd/docs", false);
+    let child = lib.child_for_listing_item(
+        "/92d6b725-ac7d-4183-ab14-715cd3f882cd/docs/日本 語",
+        "日本 語",
+    );
+    assert_eq!(
+        child,
+        sample_seafile("/92d6b725-ac7d-4183-ab14-715cd3f882cd/docs/日本 語", false)
+    );
+}
+
 #[test]
 fn test_seafile_parse_default_port_when_omitted() {
     // :port 省略時は seafile=443（HTTPS）/ seafilehttp=80（平文 HTTP）。

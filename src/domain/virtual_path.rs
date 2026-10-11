@@ -1110,6 +1110,13 @@ impl VirtualPath {
         if self.is_synthetic_view() {
             return Self::from_string(raw_child_path);
         }
+        // Seafile のルート（ライブラリ一覧）の行は、表示名がライブラリ名で境界パスの区間が
+        // repo_id（同名ライブラリが並ぶため ID で識別する、#2537）。名前で join すると表示名を
+        // repo_id として組んでしまうので、**行の境界パス**から組む。ライブラリ内の行は名前と
+        // 区間が一致するので、どの階層でも同じ規則でよい。
+        if let Self::Seafile { .. } = self {
+            return self.sibling_from_fs_path(Path::new(raw_child_path));
+        }
         // `\\HOST`（シェルの「ネットワーク」一覧の行、#1489）は std では相対扱いだが、それ自体が
         // 完全なロケーション。名前で join するとネットワークノードの下のシェルパスに化ける。
         if raw_child_path.starts_with("::{")
