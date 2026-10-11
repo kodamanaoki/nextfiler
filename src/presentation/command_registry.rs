@@ -334,7 +334,13 @@ pub struct CommandContext {
     /// `enabled` から参照しない。
     pub flattened: bool,
     /// プレビューペインを表示している（`IDM_VIEW_PREVIEW`、#795）。ウィンドウ全体の状態。
+    ///
+    /// **プレビュータブを映しているときだけ**真（#1507）。詳細タブを映している間は
+    /// [`info_pane_visible`](Self::info_pane_visible) が真になり、二つが同時に真になることはない。
     pub preview_visible: bool,
+    /// 詳細ペインを表示している（`IDM_VIEW_INFO_PANE`、#1507）。ペインが開いていて、かつ
+    /// 詳細タブを映しているときだけ真。
+    pub info_pane_visible: bool,
     /// アクティブコンテンツペインのグリッドアイコンサイズ段（#883）。表示メニューの
     /// 「中/大/特大アイコン」はこの 1 つの値からラジオ的に**どれか 1 つだけ**チェックする
     /// （3 つを別々の bool にすると、同時に 2 つチェックが付く状態を型で許してしまう）。
@@ -667,6 +673,10 @@ fn is_held_filter_scoped(ctx: &CommandContext) -> bool {
 /// プレビューペイン表示中（`IDM_VIEW_PREVIEW`、#795）。
 fn is_preview_visible(ctx: &CommandContext) -> bool {
     ctx.preview_visible
+}
+/// 詳細ペイン表示中（`IDM_VIEW_INFO_PANE`、#1507）。
+fn is_info_pane_visible(ctx: &CommandContext) -> bool {
+    ctx.info_pane_visible
 }
 /// アイコンサイズが中（`IDM_VIEW_ICON_SIZE_MEDIUM`、#883）。
 fn is_icon_size_medium(ctx: &CommandContext) -> bool {
@@ -4165,6 +4175,21 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: Some(is_preview_visible),
     },
+    // 詳細ペイン（#1507）。プレビューペインと同じ右ドックを詳細タブで開閉する。既定キーは
+    // 配らない（空きがあっても配らない方針 #1381）。
+    Command {
+        id: menu::IDM_VIEW_INFO_PANE,
+        name: "toggle-info-pane",
+        name_key: "cmd-view-info-pane",
+        menu_key: Some("menu-view-info-pane"),
+        glyph: None,
+        aliases: &["info-pane", "details-pane"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_info_pane_visible),
+    },
     // プレビューの文字コード指定（#1361）。ここで開くのはポップアップだけなので常に有効にし、
     // 「テキストを表示していない」はコントローラー側がトーストで返す（#867 と同じ扱い。
     // 有効条件へ「いまテキストを表示中か」を入れると `CommandContext` がプレビューの内部状態を
@@ -5243,6 +5268,7 @@ mod tests {
             show_hidden: true,
             flattened: true,
             preview_visible: true,
+            info_pane_visible: true,
             auto_update_paused: true,
             global_hide_suspended: true,
             filter_held: true,
@@ -6264,6 +6290,7 @@ mod tests {
         (menu::IDM_VIEW_SHOW_HIDDEN, |c| c.show_hidden = true),
         (menu::IDM_VIEW_FLATTEN_SUBFOLDERS, |c| c.flattened = true),
         (menu::IDM_VIEW_PREVIEW, |c| c.preview_visible = true),
+        (menu::IDM_VIEW_INFO_PANE, |c| c.info_pane_visible = true),
         (menu::IDM_VIEW_AUTO_UPDATE, |c| c.auto_update_paused = true),
         (menu::IDM_VIEW_SUSPEND_GLOBAL_HIDE, |c| {
             c.global_hide_suspended = true

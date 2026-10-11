@@ -384,6 +384,7 @@ args = "$D $O"
 | `toggle-held-filter` | `hold-filter` `pin-filter` `sticky-filter` | 即時フィルターの保持を切り替え | ○ |
 | `toggle-held-filter-scope` | — | 保持フィルターを操作にも適用するかを切り替え | ○ |
 | `toggle-preview` | `preview` `peek` | プレビューの表示切替 | ○ |
+| `toggle-info-pane` | `info-pane` `details-pane` | 詳細ペインの表示切替 | ○ |
 | `preview-encoding` | `charset` `codepage` | プレビューの文字コードを指定 | ○ |
 | `preview-load-full` | `load-full-text` `preview-full` | プレビュー本文をすべて読み込む | ○ |
 | `preview-load-excluded` | `preview-load` `load-preview` | 除外したファイルをプレビューに読み込む | ○ |

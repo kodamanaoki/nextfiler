@@ -97,6 +97,16 @@ impl SlideshowController {
             return;
         }
 
+        // 詳細タブを映している間はプレビューが作られない（#1507）。送る先が見えないまま走らせない
+        // ために、プレビューへ切り替えて出し直してから始める。
+        if state.ui.layout_state.side_pane_tab == crate::domain::config::SidePaneTab::Details {
+            PreviewController::apply_tab(state, crate::domain::config::SidePaneTab::Preview);
+            PreviewController::update_for_selection(
+                state,
+                state.ui.pane_manager.active_pane_index(),
+            );
+        }
+
         let interval_secs = state
             .services
             .config_repository

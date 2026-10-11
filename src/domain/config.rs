@@ -3352,6 +3352,19 @@ pub struct BoxConfig {
     pub enabled: Option<bool>,
 }
 
+/// 右ドックのサイドペイン（#796 プレビュー / #1507 詳細）が映しているタブ。
+///
+/// 表示/非表示（[`WindowConfig::preview_visible`]）とは独立に持ち、閉じても保たれる。
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SidePaneTab {
+    /// 内容プレビュー（既定・従来の挙動）。
+    #[default]
+    Preview,
+    /// 詳細（メタデータ）。
+    Details,
+}
+
 /// ウィンドウの位置・サイズ・ペイン構成（`[window]` セクション）。
 ///
 /// `#[serde(default)]` を**コンテナ属性として**付けているのは、欠けたフィールドを
@@ -3411,6 +3424,9 @@ pub struct WindowConfig {
     /// `preview_width_px` 既定）を使う。ユーザーが splitter で変えた値をここへ保存する。
     #[serde(default)]
     pub preview_width: Option<i32>,
+    /// サイドペインが映しているタブ（#1507）。旧 config（フィールド無し）は
+    /// コンテナ属性の `#[serde(default)]` が [`SidePaneTab::Preview`] を埋める。
+    pub side_pane_tab: SidePaneTab,
     /// ツリーのセクション見出しのうち、**折りたたまれている**ものの疑似ルートパス
     /// （`"drives://"` / `"pinned://"` / `"cloud://"` 等）の一覧（#659）。
     ///
@@ -3606,6 +3622,7 @@ impl Default for WindowConfig {
             right_locked_tabs: None,
             preview_visible: false,
             preview_width: None,
+            side_pane_tab: SidePaneTab::Preview,
             collapsed_tree_sections: None,
             expanded_tree_nodes: None,
             new_tab_location: None,
@@ -3674,6 +3691,35 @@ mod tests {
         // 既定は未設定＝前回のセッションを復元する (#1472)
         assert_eq!(config.startup_location, None);
         assert_eq!(config.startup_folder, None);
+    }
+
+    /// サイドペインのタブ（#1507）。既定はプレビュー（従来の挙動）、`"details"` を読め、
+    /// キーの無い旧 config も読め、書き出して読み戻しても保たれる。
+    #[test]
+    fn window_config_side_pane_tab_roundtrip() {
+        assert_eq!(WindowConfig::default().side_pane_tab, SidePaneTab::Preview);
+
+        let details: AppConfig = toml::from_str(
+            "[window]
+side_pane_tab = \"details\"
+",
+        )
+        .expect("side_pane_tab = \"details\" must parse");
+        assert_eq!(details.window.side_pane_tab, SidePaneTab::Details);
+
+        // キー欠落の旧 config は他のフィールドの既定を壊さずプレビューになる。
+        let legacy: AppConfig = toml::from_str(
+            "[window]
+preview_visible = true
+",
+        )
+        .expect("legacy config");
+        assert_eq!(legacy.window.side_pane_tab, SidePaneTab::Preview);
+        assert_eq!(legacy.window.width, 1024);
+
+        let mut config = AppConfig::default();
+        config.window.side_pane_tab = SidePaneTab::Details;
+        assert_eq!(roundtrip(config).window.side_pane_tab, SidePaneTab::Details);
     }
 
     /// 新規タブの初期表示（#1261）。既定はカレントパスで、`"home"` のときだけホームになる。

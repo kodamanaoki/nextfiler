@@ -234,7 +234,7 @@ pub unsafe fn handle(
     // #685: 集約後の単一ディスパッチ。全メッセージは WM_APP_DISPATCH で搬送され、ここで所有権を
     // 回収して単一 match で分岐する。match の網羅性チェックが処理漏れをコンパイルエラー化する。
     use crate::presentation::windows::main_window::app_message::{
-        AppMessage, WM_APP_DISPATCH, from_lparam,
+        AppMessage, InfoPaneAction, WM_APP_DISPATCH, from_lparam,
     };
     if msg == WM_APP_DISPATCH {
         // 回収先行: null 判定より前に無条件で Box を回収し、box leak を構造的に防ぐ。
@@ -1026,6 +1026,18 @@ pub unsafe fn handle(
                     crate::presentation::windows::window_state::PreviewController::on_handler_settled(
                         state,
                     );
+                }
+            }
+            AppMessage::InfoPaneAction(action) => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    match action {
+                        InfoPaneAction::SelectTab(tab) => {
+                            crate::presentation::windows::window_state::PreviewController::select_tab(
+                                state, hwnd, tab,
+                            );
+                        }
+                    }
                 }
             }
             AppMessage::SettingsChanged => on_settings_changed(hwnd, state_ptr),

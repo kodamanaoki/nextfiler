@@ -528,6 +528,9 @@ pub enum AppMessage {
     /// `handle_preview_ready` の時点ではまだ何も映っていない。実際の内容が映ったこの時点から
     /// スライドショーの間隔を数え直す。投函するのはプレビューホスト（`WindowState` を持たない）。
     PreviewHandlerSettled,
+    /// 詳細ペイン（サイドペインのタブ帯・詳細タブ）での操作（#1507）。投函するのはプレビュー
+    /// ホスト（`WindowState` を持たない）で、実処理はメインウィンドウが `PreviewController` で行う。
+    InfoPaneAction(InfoPaneAction),
     SettingsChanged,
     /// マウスジェスチャ・ダブルクリックから、`[keybindings]` 系で名指しされたユーザー定義コマンド
     /// を実行する（#1344 / #1409）。
@@ -637,6 +640,13 @@ pub struct UserNotification {
     /// `AppError` を持たない通知はトーストで済ませてよいかの判断材料が無いので、出し方を
     /// 変えずに投函だけを挟む。
     pub severity: Option<crate::domain::error::ErrorSeverity>,
+}
+
+/// [`AppMessage::InfoPaneAction`] が運ぶ操作（#1507）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfoPaneAction {
+    /// タブ帯のタブがクリックされた。
+    SelectTab(crate::domain::config::SidePaneTab),
 }
 
 /// [`AppMessage::TabMenuCommand`] が運ぶ操作（#1734）。基準タブは同メッセージが別に運ぶ。
