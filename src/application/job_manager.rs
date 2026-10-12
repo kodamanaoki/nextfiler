@@ -1630,8 +1630,7 @@ impl JobManager {
             preserve_dir_timestamps,
             unattended,
             timestamp_tolerance,
-            // 移動には検証を効かせない（#1387）。
-            verify: _,
+            verify,
         } = behavior;
         Some(self.submit(Box::new(MoveJob {
             items,
@@ -1642,6 +1641,7 @@ impl JobManager {
             preserve_dir_timestamps,
             unattended,
             timestamp_tolerance,
+            verify,
         })))
     }
 

@@ -374,9 +374,11 @@ pub struct MockDialogService {
     /// 確かめるため。名前行の初期値（#1473）は、素の `C` / `M` に名前欄が漏れていないことと、
     /// 出所名が初期値に座っていることを見るため。
     pub transfer_dest_calls: Arc<Mutex<Vec<TransferDestDialogCall>>>,
-    /// 宛先入力ダイアログに渡された「コピー後に検証」の初期値の記録（#1387）。`Some` ならコピー
-    /// （行が出る）、`None` なら移動（行が出ない）。
-    pub transfer_dest_verify_calls: Arc<Mutex<Vec<Option<bool>>>>,
+    /// 宛先入力ダイアログに渡された検証行の記録（#1387 / #2621）。`Some(Copy|Move)` なら向きごと
+    /// の行が出る、`None` なら行が出ない。
+    pub transfer_dest_verify_calls: Arc<
+        Mutex<Vec<Option<crate::presentation::dialogs::file_operation_dialog::TransferVerifyRow>>>,
+    >,
     /// 宛先入力ダイアログが確定時に返す「コピー後に検証」のチェック状態（#1387）。既定は `None`。
     pub transfer_dest_verify_answer: Arc<Mutex<Option<bool>>>,
     /// リンク作成の宛先入力ダイアログ（`show_create_link_dialog`）の戻り値（#1342）。`None` を
@@ -798,7 +800,9 @@ impl DialogService for MockDialogService {
         initial_value: &str,
         initial_policy: Option<UnattendedPolicy>,
         rename_from: Option<&str>,
-        initial_verify: Option<bool>,
+        initial_verify: Option<
+            crate::presentation::dialogs::file_operation_dialog::TransferVerifyRow,
+        >,
         _history: Vec<String>,
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
         _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,

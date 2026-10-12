@@ -304,7 +304,9 @@ mod tests {
             _initial_value: &str,
             _initial_policy: Option<crate::domain::job_ui::UnattendedPolicy>,
             _rename_from: Option<&str>,
-            _initial_verify: Option<bool>,
+            _initial_verify: Option<
+                crate::presentation::dialogs::file_operation_dialog::TransferVerifyRow,
+            >,
             _history: Vec<String>,
             _h_font: windows::Win32::Graphics::Gdi::HFONT,
             _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,

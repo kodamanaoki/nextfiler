@@ -1504,6 +1504,7 @@ remember_cursor_positions = true
 | `flatten_separator` | `Option<String>` | [階層を畳んでコピー / 移動](commands.md#階層を畳んでコピー--階層を畳んで移動)で所在を名前へ連結するときの区切り文字。`None`/未設定は `"_"`。**ファイル名に使える 1 文字**でなければならず、空・2 文字以上・`\ / : * ? " < > \|`・制御文字はすべて既定へ落ちる |
 | `parallel_transfers` | `Option<bool>` | 無関係な宛先どうしの操作（コピー / 移動 / 複製 / 圧縮 / 展開）を同時に実行するか。`None`/未設定と `false` は無効（既定・現行挙動＝1 件ずつ） |
 | `verify_after_copy` | `Option<bool>` | コピーの後で出所と宛先を読み直して SHA-256 で照合するか（の既定）。`None`/未設定と `false` は無効（既定・現行挙動＝照合しない） |
+| `verify_after_move` | `Option<bool>` | FS をまたぐ移動・別ボリュームの移動で、出所を消す前に出所と宛先を読み直して SHA-256 で照合するか（の既定、#2621）。`None`/未設定と `false` は無効（既定・現行挙動＝照合しない） |
 
 ```toml
 [file_operations]
@@ -1515,6 +1516,7 @@ timestamp_tolerance_secs = 2
 flatten_separator = "_"
 parallel_transfers = false
 verify_after_copy = false
+verify_after_move = false
 ```
 
 - **どちらも既定は現行挙動。** #1476 の実測が示したとおり事故は両方向にあり——コピーは継承の
@@ -1733,8 +1735,9 @@ verify_after_copy = false
   チェックの初期値になります。チェックはその転送 1 回だけに効き、設定へ書き戻しません。
   ダイアログを経ない転送（ドラッグ＆ドロップ・貼り付け・登録フォルダーへの転送）は設定の値のまま
   です。
-- **効くのはコピーと、その[やり直し](commands.md#やり直し)だけです。** 移動・複製・フォルダー
-  同期・展開・取り消しの戻し転送は検証しません（宛先入力ダイアログも移動ではこの行を出しません）。
+- **このキーが効くのはコピーと、その[やり直し](commands.md#やり直し)だけです。** 複製・フォルダー
+  同期・展開・取り消しの戻し転送は検証しません。移動は別のキー `verify_after_move` で決まります
+  （下の「`verify_after_move`」）。
 - **比べるのは転送が実際に書いたファイルだけです。** シェル転送（ローカル同士）はシェルが
   報告した `PostCopyItem` の `(出所, 実宛先)`、FS をまたぐ転送は書き込みを終えた点で控えた
   `(出所, 着地)` を使います。スキップ・失敗した項目、フォルダー、変換して書き出した項目
@@ -1780,6 +1783,19 @@ verify_after_copy = false
 `src/infrastructure/local_filesystem/transfer.rs`（シェル転送の対）・
 `src/infrastructure/local_filesystem/unbuffered_read.rs`（キャッシュを迂回する読み）・
 `src/presentation/dialogs/settings_dialog/category/panel_verify.rs`。
+
+#### `verify_after_move`（#2621）
+
+[`verify_after_copy`](#verify_after_copy1387) の移動版です。FS をまたぐ移動・別ボリュームの移動は
+「コピーしてから出所を消す」ので、出所を消す**前**に出所と宛先を照合し、**一致した項目だけ**
+出所を消します。
+
+- **既定はオフです。** 読み直しのぶん時間がかかります。
+- この値は**既定**で、宛先入力ダイアログ（[移動](commands.md#移動)）の「出所を消す前に検証する」
+  チェックの初期値になります。チェックはその転送 1 回だけに効き、設定へ書き戻しません。
+- 同じボリューム内の移動は中身を書き直さない（名前の付け替え）ので照合しません。
+- 取り消しの戻し転送は検証しません（`MoveJob.verify` は常に偽）。
+- 設定ダイアログ「検証」ページ（`panel_verify.rs`）のもう 1 つのチェックが書き込み口です。
 
 ---
 
@@ -3199,7 +3215,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | アクセス権 (11) | `panel_file_operations.rs` | 説明ラベル + コピー / 複製先のアクセス権のコンボボックス（運び先フォルダーから継承する / コピー元のアクセス権を保持する）+ 移動先のアクセス権のコンボボックス（移動元のアクセス権を保持する / 移動先フォルダーから継承し直す） | `file_operations.copy_acl` / `file_operations.move_acl` |
 | タイムスタンプ (12) | `panel_timestamps.rs` | 「コピー・移動でフォルダーの更新日時を保持する」チェックボックス + 説明ラベル + 更新日時の許容誤差エディット（`ES_NUMBER`）+ 説明ラベル | `file_operations.preserve_dir_timestamps` / `file_operations.timestamp_tolerance_secs` |
 | 並列実行 (13) | `panel_parallel.rs` | 「関係のないドライブどうしの操作を同時に実行する」チェックボックス + 説明ラベル | `file_operations.parallel_transfers` |
-| 検証 (14) | `panel_verify.rs` | 「コピー後に検証する（既定）」チェックボックス + 説明ラベル | `file_operations.verify_after_copy` |
+| 検証 (14) | `panel_verify.rs` | 「コピー後に検証する（既定）」「移動で出所を消す前に検証する（既定）」チェックボックス + 説明ラベル | `file_operations.verify_after_copy` / `file_operations.verify_after_move` |
 | 確認と自動化 (15) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 操作前の確認 (16) | `panel_confirm_before.rs` | 説明ラベル + 操作種別ごとのチェックボックス 4 種（コピー / 移動 / 削除 / 恒久削除）+ 宛先の確認チェックボックス + 説明ラベル + マークが無いときのコンボボックス（カーソル位置を対象 / マークする / 何もしない）+ 説明ラベル | `confirmations.before_*` / `confirmations.ask_transfer_destination` / `confirmations.unmarked_action` |
 | 無人モード (17) | `panel_unattended.rs` | 説明ラベル + 無人モードのコンボボックス（確認する / 上書き / スキップ / 両方残す / 新しい方を残す）+ 説明ラベル | `file_operations.unattended` |

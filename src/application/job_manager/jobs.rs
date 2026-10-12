@@ -2658,6 +2658,9 @@ pub struct MoveJob {
     pub unattended: Option<crate::domain::job_ui::UnattendedPolicy>,
     /// 更新日時の許容差（#1485）。規約は [`CopyJob`] と同じ。
     pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
+    /// 出所を消す前に出所と宛先を照合し、一致した項目だけ出所を消すか（#2621）。**Undo の戻し
+    /// 転送は常に `false`**。
+    pub verify: bool,
 }
 
 impl FileJob for MoveJob {
@@ -6673,6 +6676,7 @@ mod unattended_descend_undo_tests {
         let (src, dest) = layout(&tmp);
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
         let info = run(&MoveJob {
+            verify: false,
             acl: Default::default(),
             preserve_dir_timestamps: false,
             unattended: Some(UnattendedPolicy::KeepBoth),
@@ -6750,6 +6754,7 @@ mod streaming_landing_undo_tests {
             transfer_report: std::cell::RefCell::new(None),
         };
         MoveJob {
+            verify: false,
             acl: Default::default(),
             preserve_dir_timestamps: false,
             unattended: None,

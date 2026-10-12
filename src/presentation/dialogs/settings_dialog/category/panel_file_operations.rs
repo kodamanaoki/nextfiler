@@ -314,6 +314,7 @@ mod tests {
             preserve_dir_timestamps: None,
             parallel_transfers: None,
             verify_after_copy: None,
+            verify_after_move: None,
             unattended: None,
             timestamp_tolerance_secs: None,
         };

@@ -57,11 +57,15 @@ pub(super) struct TransferPolicy {
     /// 決めるので戻し転送では黙らせるが、こちらは「何を新しいと表示するか」で、書き換える
     /// ものを増やさない。
     pub(super) timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
-    /// コピー後に出所と宛先を読み直して照合するか（#1387）。コピーにだけ効く。
+    /// コピー後に出所と宛先を読み直して照合するか（#1387）。コピーにだけ効く（移動は
+    /// [`verify_move`](Self::verify_move)）。
     ///
     /// 宛先入力ダイアログでは初期値になり、確定時の選択で 1 件だけ上書きされる。設定には
     /// 書き戻さない。
     pub(super) verify: bool,
+    /// 移動で出所を消す前に出所と宛先を照合するか（#2621）。移動にだけ効く。規約は
+    /// [`verify`](Self::verify) と同じ。
+    pub(super) verify_move: bool,
 }
 
 impl TransferPolicy {
@@ -78,23 +82,30 @@ impl TransferPolicy {
             unattended: config.unattended_policy(),
             timestamp_tolerance: config.timestamp_tolerance(),
             verify: config.verify_after_copy(),
+            verify_move: config.verify_after_move(),
         }
     }
 
     /// ジョブ投入用の [`TransferBehavior`] を組む。`acl` だけは転送の向き（コピー / 移動）と
-    /// Undo の戻し転送で変わるので、呼び出し側が渡す。
+    /// Undo の戻し転送で変わるので、呼び出し側が渡す。`is_move` は検証の旗をどちらの設定から
+    /// 取るか（移動なら `verify_move`、コピーなら `verify`）を決める。
     ///
     /// [`TransferBehavior`]: crate::application::job_manager::TransferBehavior
     pub(super) fn behavior(
         &self,
         acl: crate::domain::acl::AclAction,
+        is_move: bool,
     ) -> crate::application::job_manager::TransferBehavior {
         crate::application::job_manager::TransferBehavior {
             acl,
             preserve_dir_timestamps: self.preserve_dir_timestamps,
             unattended: self.unattended,
             timestamp_tolerance: self.timestamp_tolerance,
-            verify: self.verify,
+            verify: if is_move {
+                self.verify_move
+            } else {
+                self.verify
+            },
         }
     }
 }
@@ -5355,6 +5366,7 @@ mod tests {
                 preserve_dir_timestamps: Some(true),
                 parallel_transfers: None,
                 verify_after_copy: None,
+                verify_after_move: None,
                 unattended: Some(UnattendedPolicy::Skip.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
             }),
@@ -5696,12 +5708,14 @@ mod tests {
                 preserve_dir_timestamps: Some(true),
                 parallel_transfers: None,
                 verify_after_copy: None,
+                verify_after_move: None,
                 unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
             }),
             ..Default::default()
         };
-        let behavior = TransferPolicy::from_config(&config).behavior(AclAction::PreserveFromSource);
+        let behavior =
+            TransferPolicy::from_config(&config).behavior(AclAction::PreserveFromSource, false);
 
         assert_eq!(behavior.acl, AclAction::PreserveFromSource);
         assert!(behavior.preserve_dir_timestamps);
@@ -5728,6 +5742,7 @@ mod tests {
                 preserve_dir_timestamps: None,
                 parallel_transfers: None,
                 verify_after_copy: None,
+                verify_after_move: None,
                 unattended: None,
                 timestamp_tolerance_secs: Some(0),
             }),
@@ -5737,7 +5752,7 @@ mod tests {
         assert_eq!(policy.timestamp_tolerance, TimestampTolerance::STRICT);
         assert_eq!(
             policy
-                .behavior(AclAction::SystemDefault)
+                .behavior(AclAction::SystemDefault, false)
                 .timestamp_tolerance,
             TimestampTolerance::STRICT
         );
@@ -5768,11 +5783,57 @@ mod tests {
             };
             let policy = TransferPolicy::from_config(&config);
             assert_eq!(policy.verify, value);
-            assert_eq!(policy.behavior(AclAction::SystemDefault).verify, value);
+            assert_eq!(
+                policy.behavior(AclAction::SystemDefault, false).verify,
+                value
+            );
         }
 
         // セクションごと無い旧 config は検証しない。
         assert!(!TransferPolicy::from_config(&AppConfig::default()).verify);
+    }
+
+    /// 移動前の検証（#2621）も設定 1 世代から解かれ、移動の [`TransferBehavior`] まで届く。
+    /// コピー側の設定とは混ざらない——片方だけを立てて、もう片方の向きでは運ばれないことを見る。
+    ///
+    /// [`TransferBehavior`]: crate::application::job_manager::TransferBehavior
+    #[test]
+    fn the_behaviour_carries_verify_after_move() {
+        use crate::domain::acl::AclAction;
+        use crate::domain::config::{AppConfig, FileOperationsConfig};
+
+        for value in [true, false] {
+            let config = AppConfig {
+                file_operations: Some(FileOperationsConfig {
+                    verify_after_move: Some(value),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let policy = TransferPolicy::from_config(&config);
+            assert_eq!(policy.verify_move, value);
+            assert_eq!(
+                policy.behavior(AclAction::SystemDefault, true).verify,
+                value
+            );
+            // コピーの向きでは、移動側の設定は運ばれない。
+            assert!(!policy.behavior(AclAction::SystemDefault, false).verify);
+        }
+
+        // 逆に、コピー側だけ立てても移動の向きには運ばれない。
+        let config = AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                verify_after_copy: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let policy = TransferPolicy::from_config(&config);
+        assert!(policy.behavior(AclAction::SystemDefault, false).verify);
+        assert!(!policy.behavior(AclAction::SystemDefault, true).verify);
+
+        // セクションごと無い旧 config は検証しない。
+        assert!(!TransferPolicy::from_config(&AppConfig::default()).verify_move);
     }
 
     #[test]

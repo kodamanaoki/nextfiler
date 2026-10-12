@@ -295,6 +295,7 @@ fn a_partially_failed_native_transfer_still_records_what_moved() {
         let (res, undo) = if is_move {
             run_job_capture(
                 MoveJob {
+                    verify: false,
                     acl: Default::default(),
                     preserve_dir_timestamps: false,
                     unattended: None,
@@ -492,6 +493,7 @@ fn move_deletes_only_copied_items_on_partial_failure() {
         (bad_item.clone(), String::new(), src_fs.clone()),
     ]);
     let job = MoveJob {
+        verify: false,
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -554,6 +556,7 @@ fn move_does_not_delete_directory_when_child_is_skipped() {
 
     let items = srcs(vec![(dir.clone(), String::new(), src_fs.clone())]);
     let job = MoveJob {
+        verify: false,
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -624,6 +627,7 @@ fn move_does_not_delete_directory_when_a_link_is_skipped() {
 
     let items = srcs(vec![(dir.clone(), String::new(), src_fs.clone())]);
     let job = MoveJob {
+        verify: false,
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -717,6 +721,7 @@ fn cross_fs_move_emits_clean_transfer_undo() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
 
     let job = MoveJob {
+        verify: false,
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -779,6 +784,7 @@ fn undo_of_cross_fs_move_restores_and_removes_destination() {
 
     // 逆 move: items は移動先(cloud)、戻し先 dest は元の親(local)。
     let job = MoveJob {
+        verify: false,
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -815,6 +821,7 @@ fn undo_of_cross_fs_move_failure_preserves_destination() {
     let cloud_fs: Arc<dyn FileSystem> = Arc::new(cloud_inner);
 
     let job = MoveJob {
+        verify: false,
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -852,6 +859,7 @@ fn undo_of_cross_fs_move_partial_restore_is_safe() {
     let cloud_fs: Arc<dyn FileSystem> = Arc::new(cloud_inner);
 
     let job = MoveJob {
+        verify: false,
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -941,6 +949,7 @@ fn move_partial_failure_carries_completed_items() {
     let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
 
     let job = MoveJob {
+        verify: false,
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -984,6 +993,7 @@ fn move_partial_failure_source_delete_fails_marks_retained() {
     let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
 
     let job = MoveJob {
+        verify: false,
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -1026,6 +1036,7 @@ fn move_marks_only_the_sources_the_partial_delete_left_behind() {
     let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
 
     let job = MoveJob {
+        verify: false,
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,

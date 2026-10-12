@@ -4289,7 +4289,7 @@ impl UndoController {
                 dest_fs.clone(),
                 hwnd,
                 // Redo は前向きの転送のやり直しなので、前向きと同じ振る舞いで流す（#1448）。
-                policy.behavior(copy_acl),
+                policy.behavior(copy_acl, false),
             ),
             // Move の Redo: src 群を dest_dir へ同じ配置で再移動。
             OperationRecord::Move {
@@ -4305,7 +4305,7 @@ impl UndoController {
                 dest_fs.clone(),
                 hwnd,
                 // Copy の Redo と同じ理由で前向きの振る舞いを使う（#1448）。
-                policy.behavior(move_acl),
+                policy.behavior(move_acl, true),
             ),
             // Shortcut の Redo: items（リンク先, .lnk）から再生成（#590）。
             OperationRecord::Shortcut { items, .. } => jm.request_create_shortcuts(items.clone()),

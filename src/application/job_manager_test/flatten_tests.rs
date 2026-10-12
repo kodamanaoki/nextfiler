@@ -377,6 +377,7 @@ fn move_carries_the_folded_name_too() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     let job = MoveJob {
+        verify: false,
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,

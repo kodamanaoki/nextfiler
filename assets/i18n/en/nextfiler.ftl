@@ -1070,6 +1070,7 @@ op-transfer-conflict-skip = Skip
 op-transfer-conflict-keep-both = Keep both
 op-transfer-conflict-newer = Keep the newer one
 op-transfer-verify = &Verify after copying
+op-transfer-verify-move = Verify before deleting the source(&V)
 # "Name" row in the destination dialog opened by Copy As / Move As (#1473).
 op-transfer-as-name-label = Name
 
@@ -1964,7 +1965,8 @@ settings-timestamps-tolerance-description = Treats two modified dates as the sam
 settings-parallel-check = Run operations on unrelated drives at the same time
 settings-parallel-description = When enabled, copies, moves, duplicates, compressions, and extractions whose source and destination are on completely different drives (or different network shares or cloud accounts) run at the same time. Operations that touch the same drive still run one after another, as before. This can be faster between SSDs or over a network, but on a hard disk drive it can be slower because the read/write head has to seek more, so it is off by default. The drive type is never detected automatically.
 settings-verify-check = Verify copies after they finish (default)
-settings-verify-description = After a copy finishes, the source and the copy are read back and compared with SHA-256. Any item that does not match appears in the list shown when the operation completes. You can switch this on or off for a single copy in the destination dialog. It takes roughly as long again as reading the files back, so it is off by default. Moves are not verified.
+settings-verify-move-check = Verify moves before deleting the source (default)
+settings-verify-description = After a copy finishes, the source and the copy are read back and compared with SHA-256. Any item that does not match appears in the list shown when the operation completes. You can switch this on or off for a single copy in the destination dialog. It takes roughly as long again as reading the files back, so it is off by default. Whether a move is verified is decided by the second check: for a move across drives or clouds, the item is copied, compared, and the source is deleted only for items that match. A move within the same drive does not rewrite the contents, so it is not verified.
 dialog-settings-category-confirm-automation = Confirmations
 dialog-settings-category-confirm-before = Before acting
 dialog-settings-category-confirm-unattended = Unattended

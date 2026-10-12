@@ -234,6 +234,7 @@ fn run(
     let dest = PathBuf::from("C:\\dest");
     let result = if is_move {
         MoveJob {
+            verify: false,
             items,
             dest,
             dest_fs: fs.clone(),

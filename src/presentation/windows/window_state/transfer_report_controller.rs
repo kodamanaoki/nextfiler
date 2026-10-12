@@ -387,7 +387,12 @@ impl TransferReportController {
             );
         policy.unattended = None;
         // 元の転送の検証を引き継ぐ（[`PendingTransferReport::verify`]）。設定でオンなら元から真。
-        policy.verify = pending.verify || policy.verify;
+        // 移動の再試行は移動側の旗へ効かせる（#2621）。
+        if pending.is_move {
+            policy.verify_move = pending.verify || policy.verify_move;
+        } else {
+            policy.verify = pending.verify || policy.verify;
+        }
         // `undo_src_dir` は渡さない。一覧の行は配下の葉でもありうるので、move の戻し先は
         // **元の転送のそれとは限らない**——引き継ぐと、取り消しが選んでいない場所へ物を戻す。
         // 渡さなければその move は非可逆（`Opaque`）として記録される（#1644 で複数の親を含む

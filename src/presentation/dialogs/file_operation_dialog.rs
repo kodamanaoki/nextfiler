@@ -144,6 +144,16 @@ pub struct CompressChoice {
     pub separate: bool,
 }
 
+/// 宛先入力ダイアログに出す検証チェックの種類と初期値（#2621）。コピーは「コピー後に検証」、
+/// 移動は「出所を消す前に検証」で文言が違うため、向きと値を一緒に運ぶ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferVerifyRow {
+    /// コピー。値は設定 `verify_after_copy` から解いた初期値。
+    Copy(bool),
+    /// 移動。値は設定 `verify_after_move` から解いた初期値。
+    Move(bool),
+}
+
 /// コピー / 移動の宛先入力ダイアログで確定した内容（#2017 の衝突方針 + #1473 の名前）。
 ///
 /// 組で返していたのを名前付きにしたのは [`CompressChoice`] と同じ理由（3 つめが何かを
@@ -291,10 +301,16 @@ enum ExtraRowKind {
     RelativeLink(bool),
     /// コピー後に出所と宛先を読み直して照合するか（#1387）。チェックボックス。
     ///
-    /// この行を持たせるのはコピーの宛先入力（`show_transfer_dest` に検証の初期値が渡ったとき）
-    /// だけで、移動には出さない。初期値は設定 `[file_operations] verify_after_copy`。
-    /// Shift+Enter の意味づけは持たない。
+    /// この行を持たせるのはコピーの宛先入力（`show_transfer_dest` に [`TransferVerifyRow::Copy`]
+    /// が渡ったとき）だけ。移動は [`VerifyBeforeSourceDelete`](Self::VerifyBeforeSourceDelete)。
+    /// 初期値は設定 `[file_operations] verify_after_copy`。Shift+Enter の意味づけは持たない。
     VerifyAfterCopy(bool),
+    /// 移動で出所を消す前に出所と宛先を照合するか（#2621）。チェックボックス。
+    ///
+    /// 移動の宛先入力（[`TransferVerifyRow::Move`]）にだけ出る。文言がコピーと違う（「消す前に」）
+    /// ので別の変種にしてある。初期値は設定 `[file_operations] verify_after_move`。
+    /// Shift+Enter の意味づけは持たない。
+    VerifyBeforeSourceDelete(bool),
 }
 
 /// 「種類」コンボの候補（#1342）。`LinkMode` からフラグを外したもの——相対パスは別のチェック
@@ -334,6 +350,7 @@ impl ExtraRowKind {
             Self::LinkMode(_) => "op-link-mode-label",
             Self::RelativeLink(_) => "op-link-relative",
             Self::VerifyAfterCopy(_) => "op-transfer-verify",
+            Self::VerifyBeforeSourceDelete(_) => "op-transfer-verify-move",
         }
     }
 
@@ -351,7 +368,8 @@ impl ExtraRowKind {
             | Self::EnterCreatedDir(_)
             | Self::SeparateArchives(_)
             | Self::RelativeLink(_)
-            | Self::VerifyAfterCopy(_) => ExtraShape::Checkbox,
+            | Self::VerifyAfterCopy(_)
+            | Self::VerifyBeforeSourceDelete(_) => ExtraShape::Checkbox,
         }
     }
 
@@ -382,7 +400,8 @@ impl ExtraRowKind {
             | Self::EnterCreatedDir(_)
             | Self::SeparateArchives(_)
             | Self::RelativeLink(_)
-            | Self::VerifyAfterCopy(_) => Vec::new(),
+            | Self::VerifyAfterCopy(_)
+            | Self::VerifyBeforeSourceDelete(_) => Vec::new(),
             // 並び順は `LinkModeChoice::ALL` そのまま。インデックスで引き戻すので順序が命。
             Self::LinkMode(_) => LinkModeChoice::ALL
                 .iter()
@@ -408,7 +427,8 @@ impl ExtraRowKind {
             | Self::EnterCreatedDir(_)
             | Self::SeparateArchives(_)
             | Self::RelativeLink(_)
-            | Self::VerifyAfterCopy(_) => None,
+            | Self::VerifyAfterCopy(_)
+            | Self::VerifyBeforeSourceDelete(_) => None,
         }
     }
 
@@ -424,7 +444,8 @@ impl ExtraRowKind {
             | Self::ConflictPolicy(_)
             | Self::LinkMode(_)
             | Self::RelativeLink(_)
-            | Self::VerifyAfterCopy(_) => None,
+            | Self::VerifyAfterCopy(_)
+            | Self::VerifyBeforeSourceDelete(_) => None,
             Self::Size { text, .. } => Some(text),
             Self::Password(text) | Self::DestName(text) => Some(text),
         }
@@ -438,7 +459,8 @@ impl ExtraRowKind {
             | Self::EnterCreatedDir(checked)
             | Self::SeparateArchives(checked)
             | Self::RelativeLink(checked)
-            | Self::VerifyAfterCopy(checked) => Some(*checked),
+            | Self::VerifyAfterCopy(checked)
+            | Self::VerifyBeforeSourceDelete(checked) => Some(*checked),
             Self::Format(_)
             | Self::Level { .. }
             | Self::Size { .. }
@@ -490,7 +512,10 @@ impl ExtraRowKind {
             | Self::EnterCreatedDir(checked)
             | Self::SeparateArchives(checked)
             | Self::RelativeLink(checked)
-            | Self::VerifyAfterCopy(checked) => *checked = DialogState::is_checked(control),
+            | Self::VerifyAfterCopy(checked)
+            | Self::VerifyBeforeSourceDelete(checked) => {
+                *checked = DialogState::is_checked(control)
+            }
         }
     }
 }
@@ -618,7 +643,8 @@ fn compress_choice(name: String, extra: Vec<ExtraRowKind>) -> CompressChoice {
             | ExtraRowKind::DestName(_)
             | ExtraRowKind::LinkMode(_)
             | ExtraRowKind::RelativeLink(_)
-            | ExtraRowKind::VerifyAfterCopy(_) => {}
+            | ExtraRowKind::VerifyAfterCopy(_)
+            | ExtraRowKind::VerifyBeforeSourceDelete(_) => {}
         }
     }
     // 行が消える経路は無いが、既定（ZIP / 標準）へ倒して型で穴を塞いでおく。
@@ -647,8 +673,10 @@ fn enter_created_dir_value(kinds: &[ExtraRowKind]) -> bool {
 
 /// コピー / 移動の宛先入力ダイアログが載せる任意行（#2017 / #1473）。
 ///
-/// 並びは「名前（別名でコピー / 移動のときだけ）→ 衝突時 → コピー後に検証（コピーのときだけ）」。
-/// `initial_verify` が `Some` ならコピーで、その値が検証チェックの初期値。`None`（移動）では行を出さない。
+/// 並びは「名前（別名でコピー / 移動のときだけ）→ 衝突時 → 検証（`initial_verify` が `Some` のとき）」。
+/// `initial_verify` はコピーなら [`TransferVerifyRow::Copy`]（コピー後に検証）、移動なら
+/// [`TransferVerifyRow::Move`]（出所を消す前に検証、#2621）で、その値が検証チェックの初期値。
+/// `None` では行を出さない。
 ///
 /// 名前の行は `rename_from` が
 /// あるときだけ出す——素の `C` / `M` に名前欄が出ると、打ち間違いで意図しない改名が起きる
@@ -657,24 +685,28 @@ fn enter_created_dir_value(kinds: &[ExtraRowKind]) -> bool {
 fn transfer_dest_rows(
     initial: Option<UnattendedPolicy>,
     rename_from: Option<&str>,
-    initial_verify: Option<bool>,
+    initial_verify: Option<TransferVerifyRow>,
 ) -> Vec<ExtraRowKind> {
     let mut rows = Vec::with_capacity(3);
     if let Some(name) = rename_from {
         rows.push(ExtraRowKind::DestName(name.to_string()));
     }
     rows.push(ExtraRowKind::ConflictPolicy(initial));
-    if let Some(verify) = initial_verify {
-        rows.push(ExtraRowKind::VerifyAfterCopy(verify));
+    match initial_verify {
+        Some(TransferVerifyRow::Copy(verify)) => rows.push(ExtraRowKind::VerifyAfterCopy(verify)),
+        Some(TransferVerifyRow::Move(verify)) => {
+            rows.push(ExtraRowKind::VerifyBeforeSourceDelete(verify));
+        }
+        None => {}
     }
     rows
 }
 
-/// 任意行の確定値から「コピー後に検証する」の答えを取り出す（[`transfer_dest_rows`] の対、#1387）。
-/// 行が無ければ（移動）`None`。
+/// 任意行の確定値から検証の答えを取り出す（[`transfer_dest_rows`] の対、#1387 / #2621）。
+/// コピー・移動どちらの行でも値を返し、行が無ければ `None`。
 fn verify_value(kinds: &[ExtraRowKind]) -> Option<bool> {
     kinds.iter().find_map(|kind| match kind {
-        ExtraRowKind::VerifyAfterCopy(v) => Some(*v),
+        ExtraRowKind::VerifyAfterCopy(v) | ExtraRowKind::VerifyBeforeSourceDelete(v) => Some(*v),
         _ => None,
     })
 }
@@ -2102,9 +2134,11 @@ impl FileOperationDialog {
     /// で、宛先は反対ペインのままが多い）。戻り値の `new_name` は確定時の名前欄の文字列で、
     /// 行が無ければ `None`。空や出所と同じ名前をどう扱うかは呼び出し側の規則。
     ///
-    /// `initial_verify` が `Some` ならコピーの宛先入力で、「コピー後に検証する」チェック（#1387）が
-    /// 衝突時コンボの下に並び、初期値はその値（設定 `verify_after_copy`）。`None`（移動）では行を
-    /// 出さない。戻り値の `verify` は確定時のチェック状態で、行が無ければ `None`。
+    /// `initial_verify` が `Some` なら、検証チェックが衝突時コンボの下に並び、初期値はその値。
+    /// コピー（[`TransferVerifyRow::Copy`]、設定 `verify_after_copy`）は「コピー後に検証する」
+    /// （#1387）、移動（[`TransferVerifyRow::Move`]、設定 `verify_after_move`）は「出所を消す前に
+    /// 検証する」（#2621）。`None` では行を出さない。戻り値の `verify` は確定時のチェック状態で、
+    /// 行が無ければ `None`。
     #[allow(clippy::too_many_arguments)]
     pub fn show_transfer_dest(
         &self,
@@ -2112,7 +2146,7 @@ impl FileOperationDialog {
         initial_path: &str,
         initial_policy: Option<UnattendedPolicy>,
         rename_from: Option<&str>,
-        initial_verify: Option<bool>,
+        initial_verify: Option<TransferVerifyRow>,
         history: Vec<String>,
         h_font: HFONT,
     ) -> anyhow::Result<Option<TransferDestChoice>> {
@@ -2856,15 +2890,15 @@ mod tests {
         assert_eq!(name.text_key(), "op-transfer-as-name-label");
     }
 
-    /// 「コピー後に検証する」の行はコピーのときだけ衝突時コンボの後ろに並び、初期値は渡した値
-    /// （#1387）。移動（`None`）には出さない。
+    /// 検証の行はコピー（`op-transfer-verify`）にも移動（`op-transfer-verify-move`）にも、
+    /// 衝突時コンボの後ろに初期値どおりに並ぶ（#1387 / #2621）。`None` には出さない。
     ///
-    /// 落ちる条件: 移動で行が出る、コピーで行が出ない、初期値が渡した値と食い違う、
-    /// 名前の行があっても並びが「名前 → 衝突時 → 検証」でなくなる。
+    /// 落ちる条件: 移動で行が出ない、コピーと移動で文言キーが混ざる、`None` で行が出る、
+    /// 初期値が渡した値と食い違う、名前の行があっても並びが「名前 → 衝突時 → 検証」でなくなる。
     #[test]
-    fn transfer_dest_rows_has_verify_only_for_copy() {
+    fn transfer_dest_rows_has_verify_for_copy_and_move() {
         for initial in [true, false] {
-            let copy = transfer_dest_rows(None, None, Some(initial));
+            let copy = transfer_dest_rows(None, None, Some(TransferVerifyRow::Copy(initial)));
             assert_eq!(copy.len(), 2);
             assert!(matches!(copy[0], ExtraRowKind::ConflictPolicy(None)));
             assert!(matches!(copy[1], ExtraRowKind::VerifyAfterCopy(v) if v == initial));
@@ -2872,16 +2906,33 @@ mod tests {
             assert!(matches!(copy[1].shape(), ExtraShape::Checkbox));
             assert_eq!(copy[1].text_key(), "op-transfer-verify");
 
-            let renaming = transfer_dest_rows(None, Some("a.txt"), Some(initial));
+            let renaming =
+                transfer_dest_rows(None, Some("a.txt"), Some(TransferVerifyRow::Copy(initial)));
             assert_eq!(renaming.len(), 3);
             assert!(matches!(renaming[2], ExtraRowKind::VerifyAfterCopy(v) if v == initial));
+
+            let moving = transfer_dest_rows(None, None, Some(TransferVerifyRow::Move(initial)));
+            assert_eq!(moving.len(), 2);
+            assert!(matches!(moving[0], ExtraRowKind::ConflictPolicy(None)));
+            assert!(matches!(moving[1], ExtraRowKind::VerifyBeforeSourceDelete(v) if v == initial));
+            assert_eq!(moving[1].initial_check(), Some(initial));
+            assert!(matches!(moving[1].shape(), ExtraShape::Checkbox));
+            assert_eq!(moving[1].text_key(), "op-transfer-verify-move");
+
+            let renaming_move =
+                transfer_dest_rows(None, Some("a.txt"), Some(TransferVerifyRow::Move(initial)));
+            assert_eq!(renaming_move.len(), 3);
+            assert!(
+                matches!(renaming_move[2], ExtraRowKind::VerifyBeforeSourceDelete(v) if v == initial)
+            );
         }
-        let moving = transfer_dest_rows(None, None, None);
+        let none = transfer_dest_rows(None, None, None);
         assert!(
-            !moving
-                .iter()
-                .any(|kind| matches!(kind, ExtraRowKind::VerifyAfterCopy(_))),
-            "移動に検証の行が出ている"
+            !none.iter().any(|kind| matches!(
+                kind,
+                ExtraRowKind::VerifyAfterCopy(_) | ExtraRowKind::VerifyBeforeSourceDelete(_)
+            )),
+            "検証の行が出ている"
         );
     }
 
@@ -2893,7 +2944,19 @@ mod tests {
     fn verify_value_round_trips_the_row() {
         for v in [true, false] {
             assert_eq!(
-                verify_value(&transfer_dest_rows(None, None, Some(v))),
+                verify_value(&transfer_dest_rows(
+                    None,
+                    None,
+                    Some(TransferVerifyRow::Copy(v))
+                )),
+                Some(v)
+            );
+            assert_eq!(
+                verify_value(&transfer_dest_rows(
+                    None,
+                    None,
+                    Some(TransferVerifyRow::Move(v))
+                )),
                 Some(v)
             );
         }
