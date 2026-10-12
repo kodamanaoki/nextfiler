@@ -287,9 +287,13 @@ fn sources_kept_by_conversion(outcomes: &[ItemOutcome]) -> Vec<PathBuf> {
 /// 子が 1 件不一致なら、一致した兄弟ごとフォルダーを残す。行とトップレベルを結ぶのは
 /// [`UnfinishedItem::top_src`]（パスの包含では結べない FS がある。同欄の doc）。
 ///
+/// 照合の行に限らず、運ばれなかった行（[`UnfinishedItem`] 一般）で絞るのにも使う
+/// （ボリュームをまたぐ検証つき移動。`MoveJob::move_by_verified_native_copy`）。
+///
 /// `verified` が偽（照合を最後まで終えなかった＝キャンセル）なら全部残す。照合していない
 /// 項目の出所を消すと、壊れた宛先しか残らないことがある。
 ///
+/// [`UnfinishedItem`]: crate::domain::file_system::UnfinishedItem
 /// [`UnfinishedItem::top_src`]: crate::domain::file_system::UnfinishedItem::top_src
 fn sources_cleared_by_verify(
     copied: Vec<PathBuf>,
@@ -299,8 +303,14 @@ fn sources_cleared_by_verify(
     if !verified {
         return (Vec::new(), copied);
     }
-    let flagged: std::collections::HashSet<&PathBuf> = issues.iter().map(|i| &i.top_src).collect();
-    copied.into_iter().partition(|p| !flagged.contains(p))
+    // 両側を同じ正規化へ通して比べる（シェル転送の行は正規化済みの綴りで返ることがある。
+    // `add_native` と同じ理由）。
+    let normalize = crate::domain::virtual_path::normalize_path_buf;
+    let flagged: std::collections::HashSet<PathBuf> =
+        issues.iter().map(|i| normalize(&i.top_src)).collect();
+    copied
+        .into_iter()
+        .partition(|p| !flagged.contains(&normalize(p)))
 }
 
 /// [`sources_cleared_by_verify`] をテストから呼ぶ口（モジュール外からは見えないため）。
@@ -2696,6 +2706,223 @@ pub struct MoveJob {
     pub verify: bool,
 }
 
+impl MoveJob {
+    /// 検証つきの移動で、出所 FS のネイティブ移動が中身を書き直す（＝コピーと削除になる）か
+    /// （#2621）。真なら [`move_by_verified_native_copy`](Self::move_by_verified_native_copy) へ回す。
+    fn rewrites_on_native_move(
+        &self,
+        src_fs: &Arc<dyn FileSystem>,
+        paths: &[PathBuf],
+        dest: &std::path::Path,
+    ) -> bool {
+        self.verify
+            && src_fs
+                .as_writable()
+                .is_some_and(|w| w.native_move_rewrites_data(paths, dest))
+    }
+
+    /// ボリュームをまたぐネイティブ移動を「シェルでコピー → 照合 → 一致した出所だけ削除」で
+    /// 行う（#2621）。
+    ///
+    /// コピーはシェルに任せる（OS の上書き確認・結合はコピーと同じ）。消してよいのは**宛先に
+    /// 着いた**トップレベルのうち、運ばれなかった行（スキップ・失敗・不明）にも照合の問題の
+    /// 行にも属さないものだけ。フォルダーの子が 1 件スキップされたなら、そのフォルダーの出所は
+    /// 残す（シェルの［スキップ］は成功で返るので、結末は項目別の行で見る）。
+    #[allow(clippy::too_many_arguments)]
+    fn move_by_verified_native_copy(
+        &self,
+        ctx: &JobContext,
+        src_fs: &Arc<dyn FileSystem>,
+        paths: Vec<PathBuf>,
+        names: Vec<String>,
+        dest_names: Vec<Option<String>>,
+        dest: PathBuf,
+        conflict: &mut ConflictResolver,
+        undo: &mut TransferUndoAccumulator,
+        unfinished: &mut Vec<crate::domain::file_system::UnfinishedItem>,
+    ) -> Result<(), AppError> {
+        let Some(w) = src_fs.as_writable() else {
+            return Err(unsupported_write_err());
+        };
+        // フォルダーの更新日時は転送前に採る（#1486。コピーと同じ）。
+        let dir_times = capture_native_dir_times(
+            self.preserve_dir_timestamps,
+            src_fs.as_ref(),
+            self.dest_fs.as_ref(),
+            &paths,
+            ctx.cancellation_token,
+        );
+        let (outcome, copy_res) = w.copy_items_partial(
+            &paths,
+            Some(&names),
+            Some(&dest_names),
+            &dest,
+            self.hwnd,
+            conflict,
+            Some(ctx.progress),
+            Some(ctx.cancellation_token),
+            true,
+        );
+        let NativeCopyOutcome {
+            dests,
+            unfinished: not_transferred,
+            verify_pairs,
+            ..
+        } = outcome;
+
+        // 宛先に着いたトップレベル（綴りの差は `add_native` と同じ正規化で畳む）のうち、
+        // 運ばれなかった行を持たないもの。持つものは「宛先はできたが出所も残る」。
+        let normalize = crate::domain::virtual_path::normalize_path_buf;
+        let landed: std::collections::HashSet<PathBuf> =
+            dests.iter().map(|d| normalize(&d.src)).collect();
+        let (copied, incomplete) = sources_cleared_by_verify(
+            paths
+                .iter()
+                .filter(|p| landed.contains(&normalize(p)))
+                .cloned()
+                .collect(),
+            &not_transferred,
+            true,
+        );
+        undo.mark_sources_retained(src_fs, &incomplete);
+        unfinished.extend(not_transferred);
+
+        // 権限と日時は運び終えた実績に対して（コピーと同じ）。移動の設定値で調整し、
+        // 調整前を履歴へ控える（ネイティブ移動の腕と同じ）。
+        let (snapshots, acl_res) = adjust_transfer_acl(self.dest_fs.as_ref(), &dests, &self.acl);
+        undo.add_acl_snapshots(snapshots);
+        restore_native_dir_times(self.dest_fs.as_ref(), &paths, &dir_times, &dests);
+        undo.add_native(src_fs, &paths, dests);
+
+        // 対を控えられなかったなら照合できない——全部を「未検証」で残す（安全側）。
+        let target = match verify_pairs {
+            Some(pairs) => crate::application::copy_verify::VerifyTargets::Pairs {
+                src_fs: src_fs.clone(),
+                pairs,
+            },
+            None => crate::application::copy_verify::VerifyTargets::NotVerifiable {
+                names: copied
+                    .iter()
+                    .map(|c| {
+                        paths
+                            .iter()
+                            .position(|p| p == c)
+                            .map(|i| names[i].clone())
+                            .unwrap_or_else(|| c.to_string_lossy().into_owned())
+                    })
+                    .collect(),
+                srcs: copied.clone(),
+            },
+        };
+        let (copied, verify_res) = self.verify_before_delete(
+            ctx,
+            src_fs,
+            target,
+            copied,
+            matches!(copy_res, Err(AppError::OperationCancelled)),
+            // 出所はローカル（書庫ではない）ので鍵は尋ねない。
+            None,
+            undo,
+            unfinished,
+        );
+        let name_by_path: std::collections::HashMap<PathBuf, String> =
+            paths.into_iter().zip(names).collect();
+        let del_res = self.delete_moved_sources(ctx, src_fs, copied, &name_by_path, undo);
+        copy_res.and(acl_res).and(verify_res).and(del_res)
+    }
+
+    /// 出所を消す**前に**照合し、消してよい出所だけを返す（#2621）。戻り値の `Result` は
+    /// 照合のキャンセルだけが `Err`。
+    ///
+    /// 一致しなかった・比べられなかった項目のトップレベルは出所を残す——宛先が壊れたまま出所を
+    /// 消すと元に戻せない。残した項目は削除の失敗と同じ「出所も残る中間状態」として印を付け、
+    /// 照合の行は一覧へ載せる。`transfer_cancelled` なら照合もしない（利用者は止めたかった）
+    /// ——照合していないので 1 件も消さない。
+    #[allow(clippy::too_many_arguments)]
+    fn verify_before_delete(
+        &self,
+        ctx: &JobContext,
+        src_fs: &Arc<dyn FileSystem>,
+        target: crate::application::copy_verify::VerifyTargets,
+        copied: Vec<PathBuf>,
+        transfer_cancelled: bool,
+        password: crate::domain::file_system::PasswordSource<'_>,
+        undo: &mut TransferUndoAccumulator,
+        unfinished: &mut Vec<crate::domain::file_system::UnfinishedItem>,
+    ) -> (Vec<PathBuf>, Result<(), AppError>) {
+        let (issues, res) = if transfer_cancelled {
+            (Vec::new(), Err(AppError::OperationCancelled))
+        } else {
+            crate::application::copy_verify::verify_targets(
+                vec![target],
+                self.dest_fs.as_ref(),
+                password,
+                Some(ctx.cancellation_token),
+                ctx.progress,
+            )
+        };
+        let (clear, keep) = sources_cleared_by_verify(copied, &issues, res.is_ok());
+        undo.mark_sources_retained(src_fs, &keep);
+        unfinished.extend(issues);
+        (clear, res)
+    }
+
+    /// 運び終えた（照合を通った）出所を消す。消えなかった項目は出所が残ったとして印を付ける。
+    fn delete_moved_sources(
+        &self,
+        ctx: &JobContext,
+        src_fs: &Arc<dyn FileSystem>,
+        copied: Vec<PathBuf>,
+        name_by_path: &std::collections::HashMap<PathBuf, String>,
+        undo: &mut TransferUndoAccumulator,
+    ) -> Result<(), AppError> {
+        if copied.is_empty() {
+            return Ok(());
+        }
+        // 削除する項目に対応する表示名を引く（出所が GD のとき file_id でなく実名を出す）。
+        let copied_names: Vec<String> = copied
+            .iter()
+            .map(|p| {
+                name_by_path
+                    .get(p)
+                    .cloned()
+                    .unwrap_or_else(|| p.to_string_lossy().to_string())
+            })
+            .collect();
+        let (del_outcome, del_res) = src_fs
+            .as_writable()
+            .map(|w| {
+                // FS 跨ぎ move の出所削除。ごみ箱内パス（`trashed`）は Undo に使わない
+                // （宛先側で逆操作するため）ので使わない。消えた項目（`deleted`）は
+                // 下で出所が残ったものを割り出すのに使う。
+                w.delete_items_partial(
+                    &copied,
+                    Some(&copied_names),
+                    self.hwnd,
+                    Some(ctx.progress),
+                    Some(ctx.cancellation_token),
+                )
+            })
+            .unwrap_or_else(|| (DeleteOutcome::none(), Err(unsupported_write_err())));
+
+        // 出所削除に失敗したら「コピー済みだが出所も残る」中間状態。完了済み項目を
+        // 可逆 Move として記録しないよう印を付ける（#544 Phase 2）。
+        if del_res.is_err() {
+            // 一括削除が途中で落ちても、消えた項目は実績に載る（#1764）。消えなかった
+            // 項目だけを出所が残ったとして記録する——全件を残存にすると、消えた項目の
+            // 配下のタグが残骸になる（#2531 PR レビュー P2）。
+            let deleted: std::collections::HashSet<&PathBuf> = del_outcome.deleted.iter().collect();
+            let left: Vec<PathBuf> = copied
+                .iter()
+                .filter(|p| !deleted.contains(p))
+                .cloned()
+                .collect();
+            undo.mark_sources_retained(src_fs, &left);
+        }
+        del_res
+    }
+}
+
 impl FileJob for MoveJob {
     fn op_type(&self) -> usize {
         file_op::MOVE_ITEMS
@@ -2774,7 +3001,22 @@ impl FileJob for MoveJob {
                     &mut dir_cache,
                 )?;
                 let (paths, names, dest_names) = group.split();
-                if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
+                let native = use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref());
+                if native && self.rewrites_on_native_move(&src_fs, &paths, &dest) {
+                    // ボリュームをまたぐネイティブ移動はシェルがコピーと削除を一続きで行い、
+                    // 間に照合を挟めない。検証つきなら自分でコピー → 照合 → 削除に割る（#2621）。
+                    self.move_by_verified_native_copy(
+                        ctx,
+                        &src_fs,
+                        paths,
+                        names,
+                        dest_names,
+                        dest,
+                        &mut conflict,
+                        &mut undo,
+                        &mut unfinished,
+                    )?;
+                } else if native {
                     // **移動では転送前に採るしかない**（#1486）。運び終えた時点で出所は消えており、
                     // シェル任せの転送は途中経過を覗けない。
                     let dir_times = capture_native_dir_times(
@@ -2878,77 +3120,25 @@ impl FileJob for MoveJob {
                     // グループの出所を消す時機が無くなる（今までの移動は運べたぶんを消していた）。
                     let mut verify_res = Ok(());
                     if self.verify {
-                        // 転送がキャンセルされたなら照合もしない（利用者は止めたかった）——
-                        // 照合していないので 1 件も消さない。
-                        let (issues, res) = if matches!(copy_res, Err(AppError::OperationCancelled))
-                        {
-                            (Vec::new(), Err(AppError::OperationCancelled))
-                        } else {
-                            crate::application::copy_verify::verify_targets(
-                                vec![crate::application::copy_verify::VerifyTargets::Pairs {
-                                    src_fs: src_fs.clone(),
-                                    pairs: verify_cell.into_inner(),
-                                }],
-                                self.dest_fs.as_ref(),
-                                password,
-                                Some(ctx.cancellation_token),
-                                ctx.progress,
-                            )
-                        };
-                        let (clear, keep) = sources_cleared_by_verify(copied, &issues, res.is_ok());
+                        let (clear, res) = self.verify_before_delete(
+                            ctx,
+                            &src_fs,
+                            crate::application::copy_verify::VerifyTargets::Pairs {
+                                src_fs: src_fs.clone(),
+                                pairs: verify_cell.into_inner(),
+                            },
+                            copied,
+                            matches!(copy_res, Err(AppError::OperationCancelled)),
+                            password,
+                            &mut undo,
+                            &mut unfinished,
+                        );
                         copied = clear;
-                        undo.mark_sources_retained(&src_fs, &keep);
-                        unfinished.extend(issues);
                         verify_res = res;
                     }
 
-                    let (del_outcome, del_res) = if copied.is_empty() {
-                        (DeleteOutcome::none(), Ok(()))
-                    } else {
-                        // 削除する項目に対応する表示名を引く（出所が GD のとき file_id でなく実名を出す）。
-                        let copied_names: Vec<String> = copied
-                            .iter()
-                            .map(|p| {
-                                name_by_path
-                                    .get(p)
-                                    .cloned()
-                                    .unwrap_or_else(|| p.to_string_lossy().to_string())
-                            })
-                            .collect();
-                        src_fs
-                            .as_writable()
-                            .map(|w| {
-                                // FS 跨ぎ move の出所削除。ごみ箱内パス（`trashed`）は Undo に使わない
-                                // （宛先側で逆操作するため）ので使わない。消えた項目（`deleted`）は
-                                // 下で出所が残ったものを割り出すのに使う。
-                                w.delete_items_partial(
-                                    &copied,
-                                    Some(&copied_names),
-                                    self.hwnd,
-                                    Some(ctx.progress),
-                                    Some(ctx.cancellation_token),
-                                )
-                            })
-                            .unwrap_or_else(|| {
-                                (DeleteOutcome::none(), Err(unsupported_write_err()))
-                            })
-                    };
-
-                    // 出所削除に失敗したら「コピー済みだが出所も残る」中間状態。完了済み項目を
-                    // 可逆 Move として記録しないよう印を付ける（#544 Phase 2）。
-                    if del_res.is_err() {
-                        // 一括削除が途中で落ちても、消えた項目は実績に載る（#1764）。消えなかった
-                        // 項目だけを出所が残ったとして記録する——全件を残存にすると、消えた項目の
-                        // 配下のタグが残骸になる（#2531 PR レビュー P2）。
-                        let deleted: std::collections::HashSet<&PathBuf> =
-                            del_outcome.deleted.iter().collect();
-                        let left: Vec<PathBuf> = copied
-                            .iter()
-                            .filter(|p| !deleted.contains(p))
-                            .cloned()
-                            .collect();
-                        undo.mark_sources_retained(&src_fs, &left);
-                    }
+                    let del_res =
+                        self.delete_moved_sources(ctx, &src_fs, copied, &name_by_path, &mut undo);
 
                     // コピーのエラーを優先して伝播し、次に照合（キャンセルだけが `Err`）、
                     // 最後に削除のエラーを伝播する。

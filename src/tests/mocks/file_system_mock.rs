@@ -201,6 +201,13 @@ pub struct MockFileSystem {
     /// 記録しておかないと「同期が承認済みとして転送しているか」をテストで固定できず、
     /// 実機でしか気付けない（承認したはずの上書きで OS ダイアログが出て同期が止まる）。
     pub copy_preapproved: Arc<Mutex<Vec<bool>>>,
+    /// `native_move_rewrites_data` の答え（#2621）。既定 `false`（同一ボリュームの付け替え相当）。
+    /// 真にするとボリュームをまたぐローカル移動の振る舞い（検証つきならコピー → 照合 → 削除）を測れる。
+    pub native_move_rewrites: Arc<Mutex<bool>>,
+    /// `copy_items_partial(.., collect_verify_pairs = true)` で、着いたトップレベルの対を
+    /// `verify_pairs` へ返すか（#2621）。既定 `false`（控えない FS＝`None`）。ローカル FS の
+    /// シェル転送の捕捉を模す。
+    pub reports_verify_pairs: Arc<Mutex<bool>>,
     /// `copy_items` / `move_items` が受け取ったリゾルバの**無人モードの方針**
     /// （`ConflictResolver::unattended()`）の列（#2017）。呼び出し 1 回につき 1 つ積む。
     ///
@@ -452,6 +459,8 @@ impl MockFileSystem {
             watch_log: Arc::new(Mutex::new(Vec::new())),
             watch_subtree_log: Arc::new(Mutex::new(Vec::new())),
             copy_preapproved: Arc::new(Mutex::new(Vec::new())),
+            native_move_rewrites: Arc::new(Mutex::new(false)),
+            reports_verify_pairs: Arc::new(Mutex::new(false)),
             transfer_unattended: Arc::new(Mutex::new(Vec::new())),
             transfer_dest_names: Arc::new(Mutex::new(Vec::new())),
             capture_transfer_dests: false,
@@ -1339,6 +1348,53 @@ impl ShellActionFileSystem for MockFileSystem {
 impl WritableFileSystem for MockFileSystem {
     fn requires_create_before_write(&self) -> bool {
         self.requires_create
+    }
+
+    fn native_move_rewrites_data(&self, _srcs: &[PathBuf], _dest: &Path) -> bool {
+        *self.native_move_rewrites.lock().unwrap()
+    }
+
+    fn copy_items_partial(
+        &self,
+        srcs: &[PathBuf],
+        names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
+        dest: &Path,
+        owner: Option<isize>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+        collect_verify_pairs: bool,
+    ) -> (
+        crate::domain::file_system::NativeCopyOutcome,
+        Result<(), AppError>,
+    ) {
+        // 既定実装と同じ変換（`split_transfer_result`）。違うのは対を返せることだけ。
+        let (dests, result) = crate::domain::file_system::split_transfer_result(self.copy_items(
+            srcs,
+            names,
+            dest_names,
+            dest,
+            owner,
+            conflict,
+            progress_callback,
+            cancellation_token,
+        ));
+        let pairs =
+            (collect_verify_pairs && *self.reports_verify_pairs.lock().unwrap()).then(|| {
+                dests
+                    .iter()
+                    .map(|d| {
+                        crate::domain::file_system::VerifyPair::from_paths(
+                            d.src.clone(),
+                            d.dest.clone(),
+                        )
+                    })
+                    .collect()
+            });
+        let mut outcome = crate::domain::file_system::NativeCopyOutcome::from_dests(dests);
+        outcome.verify_pairs = pairs;
+        (outcome, result)
     }
 
     fn timestamp_change_support(&self) -> TimestampSupport {

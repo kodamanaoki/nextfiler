@@ -306,3 +306,132 @@ fn sources_cleared_by_verify_keeps_everything_when_unverified() {
     assert!(clear.is_empty());
     assert_eq!(keep, copied);
 }
+
+/// ネイティブ転送の腕（出所と宛先が同じインスタンス）。`C:\src\{a,b}.txt` を `C:\dest` へ。
+/// `rewrites` はボリュームをまたぐか、`corrupt` は読み直すと違う中身を返す着地。
+fn native_fs(rewrites: bool, reports_pairs: bool, corrupt: &[&str]) -> Arc<MockFileSystem> {
+    // 着地を返す（ローカル FS のシェル転送の捕捉相当）。返さないと「着いた」項目が 0 件になる。
+    let fs = Arc::new(
+        MockFileSystem::new(vec!["C:\\src\\a.txt", "C:\\src\\b.txt", "C:\\dest"])
+            .capture_transfer_dests(),
+    );
+    *fs.native_move_rewrites.lock().unwrap() = rewrites;
+    *fs.reports_verify_pairs.lock().unwrap() = reports_pairs;
+    for p in ["C:\\src\\a.txt", "C:\\src\\b.txt"] {
+        fs.set_read_data(PathBuf::from(p), b"data".to_vec());
+    }
+    for p in ["C:\\dest\\a.txt", "C:\\dest\\b.txt"] {
+        let data: &[u8] = if corrupt.contains(&p) {
+            b"datx"
+        } else {
+            b"data"
+        };
+        fs.set_read_data(PathBuf::from(p), data.to_vec());
+    }
+    fs
+}
+
+fn native_move_job(fs: &Arc<MockFileSystem>, verify: bool) -> MoveJob {
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    let items = [("C:\\src\\a.txt", "a.txt"), ("C:\\src\\b.txt", "b.txt")]
+        .into_iter()
+        .map(|(path, name)| TransferSource {
+            dest_name: None,
+            descend: None,
+            subtree: None,
+            path: PathBuf::from(path),
+            name: name.to_string(),
+            fs: fs_dyn.clone(),
+            rel_dir: Vec::new(),
+        })
+        .collect();
+    MoveJob {
+        items,
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs: fs_dyn,
+        hwnd: None,
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        verify,
+    }
+}
+
+/// `(コピーを頼んだか, 移動を頼んだか)`。
+fn native_calls(fs: &MockFileSystem) -> (bool, bool) {
+    let calls = fs.get_calls();
+    (
+        calls.iter().any(|c| matches!(c, CallLog::CopyItems(..))),
+        calls.iter().any(|c| matches!(c, CallLog::MoveItems(..))),
+    )
+}
+
+/// ボリュームをまたぐネイティブ移動を検証つきで行うと、シェルの移動へ渡さずに
+/// 「コピー → 照合 → 一致した出所だけ削除」に割る。
+///
+/// 割らない変異（`move_items` へ渡す）では照合の前に出所が消え、不一致の `b.txt` も消える。
+#[test]
+fn rewriting_native_move_routes_through_copy_verify_delete() {
+    let fs = native_fs(true, true, &["C:\\dest\\b.txt"]);
+    let ran = run(&native_move_job(&fs, true), false);
+
+    assert!(ran.ok);
+    assert_eq!(native_calls(&fs), (true, false), "コピーに割っていない");
+    assert_eq!(deleted(&fs), vec![PathBuf::from("C:\\src\\a.txt")]);
+    let rows: Vec<(PathBuf, UnfinishedKind)> = ran
+        .unfinished
+        .iter()
+        .map(|u| (u.src.clone(), u.kind.clone()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![(
+            PathBuf::from("C:\\src\\b.txt"),
+            UnfinishedKind::VerifyMismatch
+        )]
+    );
+    assert!(ran.move_source_retained);
+}
+
+/// 同じボリュームの中の移動は中身を書き直さないので、検証つきでもシェルの移動のまま
+/// （照合しない）。
+#[test]
+fn native_move_within_a_volume_is_not_verified() {
+    let fs = native_fs(false, true, &["C:\\dest\\b.txt"]);
+    let ran = run(&native_move_job(&fs, true), false);
+
+    assert!(ran.ok);
+    assert_eq!(native_calls(&fs), (false, true));
+    assert!(!read_back(&fs), "付け替えなのに照合した");
+}
+
+/// 検証 OFF なら、ボリュームをまたいでも今までどおりシェルの移動へ渡す。
+#[test]
+fn rewriting_native_move_without_verify_is_unchanged() {
+    let fs = native_fs(true, true, &[]);
+    let ran = run(&native_move_job(&fs, false), false);
+
+    assert!(ran.ok);
+    assert_eq!(native_calls(&fs), (false, true));
+    assert!(deleted(&fs).is_empty(), "シェルの移動に任せず自分で消した");
+}
+
+/// 対を控えられなかったら照合できない——全部を「未検証」として出所を残す（安全側）。
+///
+/// `None` を「問題なし」と読む変異で、照合していない出所が消える。
+#[test]
+fn rewriting_native_move_without_pairs_keeps_every_source() {
+    let fs = native_fs(true, false, &[]);
+    let ran = run(&native_move_job(&fs, true), false);
+
+    assert!(ran.ok);
+    assert!(deleted(&fs).is_empty(), "{:?}", deleted(&fs));
+    assert_eq!(ran.unfinished.len(), 2, "{:?}", ran.unfinished);
+    assert!(
+        ran.unfinished
+            .iter()
+            .all(|u| u.kind == UnfinishedKind::NotVerified)
+    );
+    assert!(ran.move_source_retained);
+}

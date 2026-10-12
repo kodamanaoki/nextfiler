@@ -2676,6 +2676,23 @@ pub trait WritableFileSystem: Send + Sync {
         true
     }
 
+    /// Whether a native [`move_items`](Self::move_items) of `srcs` into `dest`
+    /// rewrites the data (copy then delete) instead of relinking it in place
+    /// (#2621).
+    ///
+    /// A move that rewrites the data can leave a damaged destination behind,
+    /// so a verified move routes it through "copy → verify → delete only the
+    /// matched sources" instead of handing the whole move to the native call
+    /// (which deletes the sources before anything can be compared).
+    ///
+    /// Default `false`: server-side moves within one account relink the item.
+    /// The local filesystem answers `true` when any source sits on a different
+    /// volume than `dest`. When in doubt, answer `true` — the cost is a slower
+    /// move, not a lost source.
+    fn native_move_rewrites_data(&self, _srcs: &[PathBuf], _dest: &Path) -> bool {
+        false
+    }
+
     /// If an item named `name` already exists directly under `dir`, return its
     /// real path / id (the handle to overwrite); otherwise `None`.
     ///
