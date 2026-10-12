@@ -746,4 +746,56 @@ mod tests {
         drop(host);
         let _ = unsafe { DestroyWindow(parent) };
     }
+
+    /// ペインの名前は映しているタブに従う（#2618）。生成直後は［プレビュー］、`set_tab` で切り替え、
+    /// ロケール切替の載せ直し（`apply_accessible_name`, #1667）も**今のタブの名前**で載せる——
+    /// 固定のキーで載せ直すと、［詳細］表示中に言語を変えただけで「プレビュー」へ戻る。
+    #[test]
+    fn pane_name_follows_tab_and_survives_locale_reapply() {
+        use crate::presentation::accessibility::{accessible_name, set_accessible_name};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        use windows::core::w;
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("親ウィンドウ");
+        let mut host = PreviewHost::create(parent, TEST_COLORS).expect("プレビューホスト");
+        let hwnd = host.hwnd;
+        let preview = crate::fl!("acc-name-preview-pane");
+        let details = crate::fl!("acc-name-info-pane");
+        assert_ne!(preview, details);
+
+        assert_eq!(accessible_name(hwnd), preview);
+        host.set_tab(SidePaneTab::Details);
+        assert_eq!(accessible_name(hwnd), details);
+
+        // 旧ロケールの名前が残っている状態を作り、載せ直しで今のタブの名前へ戻ることを見る。
+        set_accessible_name(hwnd, "stale");
+        host.apply_accessible_name();
+        assert_eq!(accessible_name(hwnd), details);
+
+        host.set_tab(SidePaneTab::Preview);
+        assert_eq!(accessible_name(hwnd), preview);
+        set_accessible_name(hwnd, "stale");
+        host.apply_accessible_name();
+        assert_eq!(accessible_name(hwnd), preview);
+
+        drop(host);
+        let _ = unsafe { DestroyWindow(parent) };
+    }
 }

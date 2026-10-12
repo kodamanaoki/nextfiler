@@ -2332,6 +2332,8 @@ acc-name-info-tag-remove = {$name} を外す
 acc-name-breadcrumb = パス
 acc-name-address-bar = アドレス
 acc-name-preview-pane = プレビュー
+# サイドペインの名前は映しているタブで切り替わる（#2618）。［詳細］の間はこちら。
+acc-name-info-pane = 詳細ペイン
 # UI Automation プロバイダーが公開する列ヘッダー帯の名前（#1223）。個々の見出しは列ラベル
 # （label-col-*）を流用するので、ここで名前を付けるのはそれらを束ねる帯のほう。
 acc-name-column-header = 列ヘッダー
