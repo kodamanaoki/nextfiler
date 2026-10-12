@@ -159,7 +159,7 @@ pub struct BreadcrumbColors {
     pub hover_stroke: COLORREF,
     /// ハイコントラスト配色か。真のとき角丸を落とし、hover / pressed を塗りではなく枠で描く。
     pub high_contrast: bool,
-    /// 入力欄の島（#2609）の不透明な地。DriveBar の島と同じコンテンツレイヤー色。
+    /// 入力欄の島（#2609）の不透明な地。編集時の COMBOBOX・DriveBar の島と同じ `input_field_fill`。
     pub field_bg: COLORREF,
     /// 帯全体に hover したときの島の地。ハイコントラストでは面を変えず [`field_bg`](Self::field_bg) と同値。
     pub field_hover_bg: COLORREF,
@@ -175,9 +175,9 @@ impl Default for BreadcrumbColors {
 
 /// DriveBar（#832）描画用カラーセット。
 ///
-/// Mica 帯上の「不透明の島」として描くため、帯（`solid_background_base`）より一段前に
-/// 出るコンテンツレイヤー色（`layer_fill_default`）でフィールドを塗り、`control_stroke` の
-/// 1px 枠で縁取る。文字はコンボの選択値なので主要テキスト、シェブロンは一段弱い補助色。
+/// Mica 帯上の「不透明の島」として描くため、帯（`solid_background_base`）と区別できる
+/// 入力欄の面（`input_field_fill`。アドレスバーの島・編集時の COMBOBOX と共通, #2609）で
+/// フィールドを塗り、`control_stroke` の 1px 枠で縁取る。文字はコンボの選択値なので主要テキスト、シェブロンは一段弱い補助色。
 #[derive(Debug, Clone, Copy)]
 pub struct DriveBarColors {
     /// 帯の地（島の外周）。非 Mica 時のみ使う。Mica 時は塗らずグラスを残すため島の外は透過。
@@ -211,7 +211,8 @@ impl DriveBarColors {
     pub fn from_tokens(tokens: &ColorTokens) -> Self {
         Self {
             band_bg: tokens.solid_background_base,
-            field_bg: tokens.layer_fill_default,
+            // アドレスバーの島・編集時の COMBOBOX と同じ面（#2609）。
+            field_bg: tokens.input_field_fill,
             // 島の上での hover はコマンドバーの hover と同じ subtle 表現に揃える。
             field_hover_bg: tokens.subtle_fill_secondary,
             field_border: tokens.control_stroke_default,
@@ -253,13 +254,13 @@ impl BreadcrumbColors {
             chevron_color: tokens.text_secondary,
             hover_stroke: tokens.hover_stroke,
             high_contrast: tokens.high_contrast,
-            field_bg: tokens.layer_fill_default,
+            field_bg: tokens.input_field_fill,
             // HC は面を塗り替えず枠で示す（面の中間色が作れない）。
             field_hover_bg: if tokens.high_contrast {
-                tokens.layer_fill_default
+                tokens.input_field_fill
             } else {
                 crate::presentation::motion::lerp_color(
-                    tokens.layer_fill_default,
+                    tokens.input_field_fill,
                     tokens.subtle_fill_secondary,
                     0.5,
                 )
@@ -851,6 +852,25 @@ mod tests {
                 "{color:?} がハイコントラストで色を返している"
             );
         }
+    }
+
+    /// ヘッダーの入力欄 3 か所（パンくずの島・編集時の EDIT・DriveBar）が同じ面を共有する
+    /// こと（#2609）。1 か所だけ別のトークンへ戻すと、パンくず ⇄ 編集の切り替えや隣の島との
+    /// 並びで面の色が食い違う。
+    #[test]
+    fn header_input_fields_share_one_fill() {
+        for is_dark in [false, true] {
+            let tokens = ColorTokens::new(is_dark, AccentColors::DEFAULT);
+            let crumb = BreadcrumbColors::from_tokens(&tokens);
+            let drive = DriveBarColors::from_tokens(&tokens);
+            assert_eq!(crumb.field_bg, tokens.input_field_fill, "is_dark={is_dark}");
+            assert_eq!(drive.field_bg, tokens.input_field_fill, "is_dark={is_dark}");
+        }
+        // 実測した COMBOBOX の面（ライト #FFFFFF / ダーク #383838）。
+        let light = ColorTokens::new(false, AccentColors::DEFAULT);
+        let dark = ColorTokens::new(true, AccentColors::DEFAULT);
+        assert_eq!(light.input_field_fill, COLORREF(0x00FF_FFFF));
+        assert_eq!(dark.input_field_fill, COLORREF(0x0038_3838));
     }
 
     /// パンくずの入力欄の島（#2609）は帯・hover の面と区別でき、枠は面と区別できること。

@@ -296,6 +296,18 @@ impl LayoutController {
             bc.set_dpi(state.ui.theme_state.theme.dpi);
             bc.set_mica_active(mica_active);
         }
+        // 上の `apply_font`（`WM_SETFONT`）で COMBOBOX の可視部の高さが変わるので、パンくずの
+        // 島をそれに合わせ直す（#2609）。レイアウトを引き直さない呼び出し元もあるため、ここで行う。
+        {
+            let mut rect = RECT::default();
+            unsafe {
+                let _ = GetClientRect(window, &mut rect);
+            }
+            crate::presentation::windows::main_window_layout::MainWindowLayout::sync_breadcrumb_height(
+                state,
+                rect.right - rect.left,
+            );
+        }
 
         // Command Bar (includes DriveBar)
         // 帯は自前描画（#677）なので、ダークモードは `SetWindowTheme` ではなくカラートークン
