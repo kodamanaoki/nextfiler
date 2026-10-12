@@ -64,8 +64,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::MK_CONTROL;
+use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, ReleaseCapture, SetCapture, SetFocus};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CHILDID_SELF, EVENT_OBJECT_NAMECHANGE, OBJID_CLIENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE, GA_ROOT,
     GA_ROOTOWNER, GWLP_USERDATA, GetAncestor, GetClientRect, GetParent, GetWindowLongPtrW,
@@ -602,7 +606,7 @@ impl PreviewHost {
                 Some(Box::into_raw(state) as *mut _),
             )?
         };
-        Self::apply_accessible_name_to(hwnd);
+        Self::apply_accessible_name_to(hwnd, SidePaneTab::Preview);
         // WM_NCCREATE で USERDATA にセットされた生ポインタを取り戻して保持する。
         let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HostState };
         // 本文の EDIT と検索の帯を作る（#1362）。どちらも非表示で始まり、内容が Text になった
@@ -638,22 +642,48 @@ impl PreviewHost {
         self.hwnd
     }
 
-    /// 支援技術向けの名前（#802）を載せる。このクラスはウィンドウテキストを描画しない。
+    /// 支援技術向けの名前（#802）を、映しているタブに合わせて載せる（#2618）。このクラスは
+    /// ウィンドウテキストを描画しない。
     ///
-    /// **生成時とロケール切替（#1667）の両方がここを通る。**
-    fn apply_accessible_name_to(hwnd: HWND) {
-        crate::presentation::accessibility::set_accessible_name(
-            hwnd,
-            &crate::fl!("acc-name-preview-pane"),
-        );
+    /// **生成時・タブ切替・ロケール切替（#1667）の 3 本がここを通る。** 名前が実際に変わった
+    /// ときだけ `EVENT_OBJECT_NAMECHANGE` を送り、既に読み上げたペインの名前を読み直させる。
+    ///
+    /// ホストの状態を借用していない場所から呼ぶ（WinEvent フックはインプロセスで同期的に走り得て、
+    /// その中で［詳細］の provider が状態を読み返す。`accessibility::bar::emit` と同じ理由）。
+    fn apply_accessible_name_to(hwnd: HWND, tab: SidePaneTab) {
+        let name = pane_accessible_name(tab);
+        if crate::presentation::accessibility::accessible_name(hwnd) == name {
+            return;
+        }
+        crate::presentation::accessibility::set_accessible_name(hwnd, &name);
+        unsafe {
+            NotifyWinEvent(
+                EVENT_OBJECT_NAMECHANGE,
+                hwnd,
+                OBJID_CLIENT.0,
+                CHILDID_SELF as i32,
+            );
+        }
+        #[cfg(test)]
+        NAME_CHANGES_SENT.with(|n| n.set(n.get() + 1));
     }
 
-    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。
+    /// 映しているタブ。状態が無ければ生成時の既定（`Preview`）。
+    fn current_tab(&self) -> SidePaneTab {
+        if self.state.is_null() {
+            return SidePaneTab::Preview;
+        }
+        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。読むだけで借用を残さない。
+        unsafe { (*self.state).tab }
+    }
+
+    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。名前は映しているタブの
+    /// もの（#2618）——固定のキーで載せ直すと、［詳細］表示中の言語切替で「プレビュー」へ戻る。
     ///
     /// 検索バーのプレースホルダーもロケールで変わるので同じ 1 点で載せ直す。呼び出し口を
     /// 分けると、locale_controller 側に足し忘れたときプレースホルダーだけ旧ロケールで残る。
     pub fn apply_accessible_name(&self) {
-        Self::apply_accessible_name_to(self.hwnd);
+        Self::apply_accessible_name_to(self.hwnd, self.current_tab());
         if self.state.is_null() {
             return;
         }
@@ -1096,6 +1126,8 @@ impl PreviewHost {
             sync_children(self.hwnd, state);
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
+        // ペインの名前もタブに合わせる（#2618）。状態の借用を手放してから（通知の中で読み返される）。
+        Self::apply_accessible_name_to(self.hwnd, tab);
     }
 
     /// 詳細タブに描く内容を差し替える（#1507）。`None` で見出しも行も描かない。
@@ -3042,6 +3074,23 @@ fn stop_watch_if_idle(host: HWND, state: &mut HostState) {
             let _ = KillTimer(Some(host), handler_session::HANDLER_WATCH_TIMER);
         }
     }
+}
+
+/// 映しているタブに対応するペインの名前（#2618）。メニューの呼び名（「詳細ペイン」「プレビュー」）
+/// に揃える。［プレビュー］の間はタブ帯が MSAA に出ない（`accessible` のモジュール冒頭）ので、
+/// どちらを映しているかを支援技術へ伝えるのはこの名前だけになる。
+fn pane_accessible_name(tab: SidePaneTab) -> String {
+    match tab {
+        SidePaneTab::Details => crate::fl!("acc-name-info-pane"),
+        SidePaneTab::Preview => crate::fl!("acc-name-preview-pane"),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// このスレッドで送った `EVENT_OBJECT_NAMECHANGE` の数（#2618）。WinEvent はテストから
+    /// 受け取れないので、送出の直後で数えて「変わったときだけ送る」を表明する。
+    pub(super) static NAME_CHANGES_SENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// タブ帯のクリックで、切り替え先のタブをメイン窓へ知らせる（#1507）。

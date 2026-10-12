@@ -2344,6 +2344,8 @@ acc-name-info-tag-remove = Remove tag {$name}
 acc-name-breadcrumb = Path
 acc-name-address-bar = Address
 acc-name-preview-pane = Preview
+# The side pane is named after the tab it shows (#2618); this is the name while Details is shown.
+acc-name-info-pane = Details Pane
 # Name of the column header band exposed by the UI Automation provider (#1223). The individual
 # headings reuse the column labels (label-col-*); this names the band that groups them.
 acc-name-column-header = Column headers

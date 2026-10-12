@@ -195,6 +195,7 @@ public static class MsaaDump
     static readonly Dictionary<uint, string> EventNames = new Dictionary<uint, string> {
         { 0x8004, "REORDER" }, { 0x8005, "FOCUS" }, { 0x8006, "SELECTION" },
         { 0x8008, "SELECTIONADD" }, { 0x8009, "SELECTIONWITHIN" }, { 0x800A, "STATECHANGE" },
+        { 0x800C, "NAMECHANGE" },
     };
 
     /// 対象プロセスから飛ぶ WinEvent を `seconds` 秒ぶん集める。
@@ -208,7 +209,8 @@ public static class MsaaDump
             if (idObject != unchecked((int)OBJID_CLIENT)) return;
             string name = EventNames.ContainsKey(ev) ? EventNames[ev] : string.Format("0x{0:X}", ev);
             string label = "";
-            if (idChild > 0)
+            // NAMECHANGE はコンテナ自身（child 0）にも出るので、そのときは新しい名前を読む（#2618）。
+            if (idChild > 0 || ev == 0x800C)
             {
                 IAccessibleLite acc;
                 if (AccessibleObjectFromWindow(hwnd, OBJID_CLIENT, ref iid, out acc) == 0 && acc != null)
