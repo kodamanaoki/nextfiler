@@ -428,6 +428,12 @@ impl WritableFileSystem for LocalFileSystem {
         true
     }
 
+    /// ボリュームをまたぐ移動はシェルがコピーと削除で行う（#2621）。判定は
+    /// [`move_rewrites_data`]（項目ごとに解く。理由は同関数）。
+    fn native_move_rewrites_data(&self, srcs: &[PathBuf], dest: &Path) -> bool {
+        move_rewrites_data(srcs, dest, &acl::volume_identity_of)
+    }
+
     /// ごみ箱送りは `IFileOperation`＝シェル経由なので、シェルで指せない名前の項目は送れない
     /// （#1706）。判定は名前の形だけで決まり、ディスクには触らない。
     fn can_move_to_trash(&self, path: &Path) -> bool {
@@ -831,6 +837,25 @@ fn copy_items_with_logging(
         ),
     }
     (outcome, result)
+}
+
+/// `srcs` を `dest` へ移すとシェルが中身を書き直す（コピー＋削除になる）か（#2621）。
+///
+/// **項目ごとに解く。** 同じ親の兄弟でも、マウントしたフォルダー / ジャンクションは別の
+/// ボリュームに解決される（`transfer_keys` の doc と同じ理由）。1 件でも宛先と違えば真。
+/// 解決できなければ真に倒す——誤りが「遅い移動」で済む側。
+///
+/// `identity` は [`acl::volume_identity_of`]。テストが差し替えられるよう引数で受ける。
+fn move_rewrites_data(
+    srcs: &[PathBuf],
+    dest: &Path,
+    identity: &dyn Fn(&Path) -> Option<Vec<u16>>,
+) -> bool {
+    let Some(dest_volume) = identity(dest) else {
+        return true;
+    };
+    srcs.iter()
+        .any(|src| identity(src).is_none_or(|v| v != dest_volume))
 }
 
 fn move_items_with_logging(

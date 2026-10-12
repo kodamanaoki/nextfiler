@@ -640,6 +640,7 @@ fn run_unattended_transfer_timed(
     let dest = PathBuf::from("C:\\dest");
     let job: Box<dyn FileJob> = if is_move {
         Box::new(MoveJob {
+            verify: false,
             items,
             dest,
             dest_fs,
@@ -806,6 +807,7 @@ fn a_jobs_timestamp_tolerance_reaches_the_dialog() {
         let dest = PathBuf::from(r"C:\dest");
         let job: Box<dyn FileJob> = if is_move {
             Box::new(MoveJob {
+                verify: false,
                 items,
                 dest,
                 dest_fs,

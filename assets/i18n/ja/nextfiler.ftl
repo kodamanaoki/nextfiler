@@ -1068,6 +1068,7 @@ op-transfer-conflict-skip = スキップ
 op-transfer-conflict-keep-both = 両方残す
 op-transfer-conflict-newer = 新しい方を残す
 op-transfer-verify = コピー後に検証する(&V)
+op-transfer-verify-move = 出所を消す前に検証する(&V)
 # 別名でコピー / 移動（#1473）で宛先入力ダイアログに並ぶ「名前」の行。
 op-transfer-as-name-label = 名前
 
@@ -1953,7 +1954,8 @@ settings-timestamps-tolerance-description = 更新日時の差がこの秒数以
 settings-parallel-check = 関係のないドライブどうしの操作を同時に実行する
 settings-parallel-description = オンにすると、コピー・移動・複製・圧縮・展開のうち、出所も宛先も互いに別のドライブ（またはネットワーク共有・クラウドのアカウント）にあるものを同時に実行します。同じドライブに触れる操作は今までどおり順番に実行されます。SSD どうしやネットワーク越しでは速くなることがありますが、HDD では読み書きヘッドの移動が増えてかえって遅くなるため、既定ではオフです。ドライブの種類は自動では判別しません。
 settings-verify-check = コピー後に検証する（既定）
-settings-verify-description = コピーが終わった後で、出所と宛先を読み直して SHA-256 で照合します。一致しなかった項目は、完了時に表示される一覧に出ます。宛先入力ダイアログで、1 回ごとにオン・オフを切り替えられます。時間はおおむね読み直しの分だけ増えるため、既定ではオフです。移動は検証しません。
+settings-verify-move-check = 移動で出所を消す前に検証する（既定）
+settings-verify-description = コピーが終わった後で、出所と宛先を読み直して SHA-256 で照合します。一致しなかった項目は、完了時に表示される一覧に出ます。宛先入力ダイアログで、1 回ごとにオン・オフを切り替えられます。時間はおおむね読み直しの分だけ増えるため、既定ではオフです。移動を検証するかは 2 つ目のチェックで決まり、ドライブやクラウドをまたぐ移動では、コピー → 照合のあと、一致した項目だけ出所を削除します。同じドライブ内の移動は中身を書き直さないので、照合しません。
 dialog-settings-category-confirm-automation = 確認と自動化
 dialog-settings-category-confirm-before = 操作前の確認
 dialog-settings-category-confirm-unattended = 無人モード
@@ -2399,6 +2401,7 @@ seafile-error-encrypted-library = 暗号化ライブラリ「{ $name }」は開�
 # 移動では「運ばれなかった＝出所に残っている」という含みが増えるため。
 transfer-report-title-copy = コピーされなかった項目
 transfer-report-title-copy-verify = コピー・検証で問題のあった項目
+transfer-report-title-move-verify = 移動・検証で問題のあった項目
 transfer-report-title-move = 移動されなかった項目
 transfer-report-col-name = 名前
 # 出所には親フォルダーを出す。一覧にはトップレベル以外（配下の葉）も並ぶため、
@@ -2412,8 +2415,12 @@ transfer-report-reason-unknown = 不明
 transfer-report-reason-verify-mismatch = 検証で不一致
 transfer-report-reason-verify-unreadable = 検証できず
 transfer-report-reason-not-verified = 未検証（サーバー内コピー）
+transfer-report-reason-verify-mismatch-move = 検証で不一致（出所を残しました）
+transfer-report-reason-verify-unreadable-move = 検証できず（出所を残しました）
+transfer-report-reason-not-verified-move = 未検証（出所を残しました）
 transfer-report-summary = { $count } 件が運ばれませんでした。再試行する項目にチェックを付けてください。
 transfer-report-summary-verify = { $count } 件に問題がありました。再試行する項目にチェックを付けてください。
+transfer-report-summary-verify-move = { $count } 件に問題がありました。これらの出所は消さずに残してあります（フォルダー内の 1 件でも問題があれば、そのフォルダー全体を残します）。再試行する項目にチェックを付けてください。
 transfer-report-retry = 再試行(&R)
 # シェルへ渡す前に外した／渡せなかった項目の理由。
 transfer-report-detail-not-queued = 転送を開始できませんでした
@@ -2512,4 +2519,5 @@ job-list-outcome-failed = 失敗
 job-list-outcome-cancelled = 中止
 job-list-detail-unfinished = 運ばれなかった項目（{ $count } 件）:
 job-list-detail-unfinished-verify = コピー・検証で問題のあった項目（{ $count } 件）:
+job-list-detail-unfinished-verify-move = 移動・検証で問題のあった項目（{ $count } 件）:
 job-list-detail-more = … ほか { $count } 件

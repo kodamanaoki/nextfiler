@@ -610,6 +610,7 @@ fn a_move_with_a_converted_item_marks_only_that_source_retained() {
         })
         .collect();
     let job = MoveJob {
+        verify: false,
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,

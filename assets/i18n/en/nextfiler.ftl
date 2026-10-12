@@ -1070,6 +1070,7 @@ op-transfer-conflict-skip = Skip
 op-transfer-conflict-keep-both = Keep both
 op-transfer-conflict-newer = Keep the newer one
 op-transfer-verify = &Verify after copying
+op-transfer-verify-move = &Verify before deleting the source
 # "Name" row in the destination dialog opened by Copy As / Move As (#1473).
 op-transfer-as-name-label = Name
 
@@ -1964,7 +1965,8 @@ settings-timestamps-tolerance-description = Treats two modified dates as the sam
 settings-parallel-check = Run operations on unrelated drives at the same time
 settings-parallel-description = When enabled, copies, moves, duplicates, compressions, and extractions whose source and destination are on completely different drives (or different network shares or cloud accounts) run at the same time. Operations that touch the same drive still run one after another, as before. This can be faster between SSDs or over a network, but on a hard disk drive it can be slower because the read/write head has to seek more, so it is off by default. The drive type is never detected automatically.
 settings-verify-check = Verify copies after they finish (default)
-settings-verify-description = After a copy finishes, the source and the copy are read back and compared with SHA-256. Any item that does not match appears in the list shown when the operation completes. You can switch this on or off for a single copy in the destination dialog. It takes roughly as long again as reading the files back, so it is off by default. Moves are not verified.
+settings-verify-move-check = Verify moves before deleting the source (default)
+settings-verify-description = After a copy finishes, the source and the copy are read back and compared with SHA-256. Any item that does not match appears in the list shown when the operation completes. You can switch this on or off for a single copy in the destination dialog. It takes roughly as long again as reading the files back, so it is off by default. Whether a move is verified is decided by the second check: for a move across drives or clouds, the item is copied, compared, and the source is deleted only for items that match. A move within the same drive does not rewrite the contents, so it is not verified.
 dialog-settings-category-confirm-automation = Confirmations
 dialog-settings-category-confirm-before = Before acting
 dialog-settings-category-confirm-unattended = Unattended
@@ -2411,6 +2413,7 @@ seafile-error-encrypted-library = The encrypted library "{ $name }" cannot be op
 # because for a move "not delivered" also implies the item is still at the source.
 transfer-report-title-copy = Items Not Copied
 transfer-report-title-copy-verify = Items with copy or verification problems
+transfer-report-title-move-verify = Items with move or verification problems
 transfer-report-title-move = Items Not Moved
 transfer-report-col-name = Name
 # The location column shows the parent folder. The list can include descendants, not just
@@ -2424,8 +2427,12 @@ transfer-report-reason-unknown = Unknown
 transfer-report-reason-verify-mismatch = Verification mismatch
 transfer-report-reason-verify-unreadable = Could not verify
 transfer-report-reason-not-verified = Not verified (server-side copy)
+transfer-report-reason-verify-mismatch-move = Verification mismatch (source kept)
+transfer-report-reason-verify-unreadable-move = Could not verify (source kept)
+transfer-report-reason-not-verified-move = Not verified (source kept)
 transfer-report-summary = { $count } item(s) were not transferred. Check the ones you want to retry.
 transfer-report-summary-verify = { $count } item(s) had problems. Check the ones you want to retry.
+transfer-report-summary-verify-move = { $count } item(s) had problems. Their sources were kept (a problem in one file inside a folder keeps the whole folder). Check the ones you want to retry.
 transfer-report-retry = &Retry
 # Reason for items dropped before, or rejected when, handing them to the shell.
 transfer-report-detail-not-queued = Could not start the transfer
@@ -2525,4 +2532,5 @@ job-list-outcome-failed = Failed
 job-list-outcome-cancelled = Cancelled
 job-list-detail-unfinished = Items not transferred ({ $count }):
 job-list-detail-unfinished-verify = Items with copy or verification problems ({ $count }):
+job-list-detail-unfinished-verify-move = Items with move or verification problems ({ $count }):
 job-list-detail-more = … and { $count } more

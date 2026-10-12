@@ -1,5 +1,5 @@
-//! 「一般 > ファイル操作 > 検証」パネル（#1387）。コピーの後で出所と宛先を読み直して照合するかの
-//! **既定**を選ぶ。
+//! 「一般 > ファイル操作 > 検証」パネル（#1387 / #2621）。コピーの後、および移動で出所を消す前に、
+//! 出所と宛先を読み直して照合するかの**既定**を選ぶ。
 //!
 //! [`panel_parallel`](super::panel_parallel) などと**同じ `[file_operations]` セクション**を
 //! 触るページなので、書き戻しは clone-modify-write（[`SettingsPanel::write_to_config`] の規約）で、
@@ -25,6 +25,7 @@ use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 // コントロール id はパネルごとに 100 番台の帯を分ける（3200 番台までは使用済み）。
 pub const ID_VERIFY_CHECK: i32 = 3300;
 pub const ID_VERIFY_DESC: i32 = 3301;
+pub const ID_VERIFY_MOVE_CHECK: i32 = 3302;
 
 // `windows` crate はボタンのスタイル・メッセージ定数を出していないので、他のパネルと同じく
 // ここで定義する（値は winuser.h）。
@@ -37,14 +38,16 @@ const BST_UNCHECKED: usize = 0;
 // 96dpi 換算。説明は en で 8 行前後を見込む（`panel_timestamps.rs` の較正メモ「en 1 行あたり
 // およそ 63 文字」を参照）。
 const CHECK: (i32, i32, i32, i32) = (16, 12, 460, 20);
-const DESC: (i32, i32, i32, i32) = (34, 34, 442, 200);
+const MOVE_CHECK: (i32, i32, i32, i32) = (16, 36, 460, 20);
+const DESC: (i32, i32, i32, i32) = (34, 62, 442, 220);
 
-const ALL_IDS: [i32; 2] = [ID_VERIFY_CHECK, ID_VERIFY_DESC];
+const ALL_IDS: [i32; 3] = [ID_VERIFY_CHECK, ID_VERIFY_DESC, ID_VERIFY_MOVE_CHECK];
 
 /// 検証カテゴリのパネル。
 pub struct VerifyPanel {
     container: HWND,
     check: HWND,
+    move_check: HWND,
 }
 
 /// チェックボックスが入っているか。
@@ -65,6 +68,14 @@ fn initial_check(value: Option<bool>) -> bool {
 fn apply_check(config: &mut Config, checked: bool) {
     let mut file_operations = config.file_operations.clone().unwrap_or_default();
     file_operations.verify_after_copy = Some(checked);
+    config.file_operations = Some(file_operations);
+}
+
+/// チェック状態を `[file_operations] verify_after_move` へ書く（#2621、`apply_check` と同じ
+/// clone-modify-write）。
+fn apply_move_check(config: &mut Config, checked: bool) {
+    let mut file_operations = config.file_operations.clone().unwrap_or_default();
+    file_operations.verify_after_move = Some(checked);
     config.file_operations = Some(file_operations);
 }
 
@@ -94,6 +105,28 @@ pub fn create(
         SendMessageW(check, BM_SETCHECK, Some(WPARAM(state)), Some(LPARAM(0)));
     }
 
+    let move_check = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-verify-move-check"))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX))
+        .rect(MOVE_CHECK.0, MOVE_CHECK.1, MOVE_CHECK.2, MOVE_CHECK.3)
+        .id(ID_VERIFY_MOVE_CHECK)
+        .build()?;
+    // SAFETY: `move_check` は直前に作った有効なチェックボックス。
+    unsafe {
+        let state = if initial_check(file_operations.verify_after_move) {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        };
+        SendMessageW(
+            move_check,
+            BM_SETCHECK,
+            Some(WPARAM(state)),
+            Some(LPARAM(0)),
+        );
+    }
+
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-verify-description"))
         .rect(DESC.0, DESC.1, DESC.2, DESC.3)
@@ -105,6 +138,7 @@ pub fn create(
     Ok(Box::new(VerifyPanel {
         container: parent,
         check,
+        move_check,
     }))
 }
 
@@ -117,6 +151,7 @@ impl SettingsPanel for VerifyPanel {
         // clone-modify-write（`SettingsPanel::write_to_config` の規約）。他のキー（アクセス権・
         // タイムスタンプ・並列実行）は自分のパネルが持つので、ここでは触らない。
         apply_check(config, is_checked(self.check));
+        apply_move_check(config, is_checked(self.move_check));
     }
 
     fn reposition(&self, dpi: u32) {
@@ -140,6 +175,7 @@ impl SettingsPanel for VerifyPanel {
             }
         }
         place(self.check, CHECK);
+        place(self.move_check, MOVE_CHECK);
     }
 
     fn apply_font(&self, font: HFONT) {
@@ -183,5 +219,35 @@ mod tests {
         let saved = config.file_operations.unwrap();
         assert_eq!(saved.verify_after_copy, Some(false));
         assert_eq!(saved.parallel_transfers, Some(true));
+    }
+
+    /// 移動の書き戻し（#2621）も自分のキーだけを変える。コピー側の値・隣のページの欄は消えず、
+    /// コピー側の書き戻しも移動側を巻き込まない。
+    #[test]
+    fn apply_move_check_writes_only_its_own_key() {
+        use crate::domain::config::FileOperationsConfig;
+        let mut config = Config {
+            file_operations: Some(FileOperationsConfig {
+                parallel_transfers: Some(true),
+                verify_after_copy: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        apply_move_check(&mut config, true);
+        let saved = config.file_operations.clone().unwrap();
+        assert_eq!(saved.verify_after_move, Some(true));
+        assert_eq!(saved.verify_after_copy, Some(true));
+        assert_eq!(saved.parallel_transfers, Some(true));
+
+        apply_move_check(&mut config, false);
+        let saved = config.file_operations.clone().unwrap();
+        assert_eq!(saved.verify_after_move, Some(false));
+        assert_eq!(saved.verify_after_copy, Some(true));
+
+        apply_check(&mut config, false);
+        let saved = config.file_operations.unwrap();
+        assert_eq!(saved.verify_after_copy, Some(false));
+        assert_eq!(saved.verify_after_move, Some(false));
     }
 }

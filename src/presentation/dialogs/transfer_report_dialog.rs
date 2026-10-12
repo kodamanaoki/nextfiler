@@ -44,11 +44,48 @@ use crate::presentation::dialogs::dialog_helper::{
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::error_notification::ErrorPresenter;
 use crate::presentation::windows::window_state::transfer_report_controller::{
-    ReportLabels, ReportRow, has_verify_rows, report_rows,
+    ReportLabels, ReportRow, has_verify_rows, report_rows, verify_reason_labels,
 };
 
 /// `SS_PATHELLIPSIS`。長い文言を途中で省略して末尾を残す STATIC スタイル。
 const SS_PATHELLIPSIS: u32 = 0x0000_8000;
+
+/// 一覧の見出し・要約の種類（#1387 / #2621）。検証の行があれば「運ばれなかった」が合わない
+/// ので検証用にし、移動では出所を残したことを伝える版を選ぶ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportKind {
+    Copy,
+    CopyVerify,
+    Move,
+    MoveVerify,
+}
+
+fn report_kind(is_move: bool, has_verify: bool) -> ReportKind {
+    match (is_move, has_verify) {
+        (false, false) => ReportKind::Copy,
+        (false, true) => ReportKind::CopyVerify,
+        (true, false) => ReportKind::Move,
+        (true, true) => ReportKind::MoveVerify,
+    }
+}
+
+/// `fl!` はキーがリテラルでないと引けないので、種類ごとに腕を分けて解決する。
+fn report_title(kind: ReportKind) -> String {
+    match kind {
+        ReportKind::Copy => crate::fl!("transfer-report-title-copy"),
+        ReportKind::CopyVerify => crate::fl!("transfer-report-title-copy-verify"),
+        ReportKind::Move => crate::fl!("transfer-report-title-move"),
+        ReportKind::MoveVerify => crate::fl!("transfer-report-title-move-verify"),
+    }
+}
+
+fn report_summary(kind: ReportKind, count: usize) -> String {
+    match kind {
+        ReportKind::Copy | ReportKind::Move => crate::fl!("transfer-report-summary", count = count),
+        ReportKind::CopyVerify => crate::fl!("transfer-report-summary-verify", count = count),
+        ReportKind::MoveVerify => crate::fl!("transfer-report-summary-verify-move", count = count),
+    }
+}
 
 const ID_LISTVIEW: i32 = 100;
 const ID_SUMMARY: i32 = 101;
@@ -93,6 +130,7 @@ struct DialogState {
     dpi: u32,
     /// 一覧に検証の行（#1387）があるか。要約の文言を切り替える。
     has_verify: bool,
+    is_move: bool,
 }
 
 impl DialogState {
@@ -266,11 +304,7 @@ impl DialogHandler for DialogState {
             return LRESULT(-1);
         }
         self.fill_list(window);
-        let summary = if self.has_verify {
-            crate::fl!("transfer-report-summary-verify", count = self.rows.len())
-        } else {
-            crate::fl!("transfer-report-summary", count = self.rows.len())
-        };
+        let summary = report_summary(report_kind(self.is_move, self.has_verify), self.rows.len());
         let mut wide: Vec<u16> = summary.encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: `wide` は null 終端。呼び出しの間だけ渡す。
         unsafe {
@@ -316,15 +350,16 @@ pub fn show(
 
     // 理由の詳細は**表示のたびに**現在のロケールで解決する（#1652）。`AppError` の
     // `Display` は英語固定の開発者向け文字列なので、そこを通すと ja でも英語が出る。
+    let (mismatch, unreadable, not_verified) = verify_reason_labels(is_move);
     let rows = report_rows(
         unfinished,
         &ReportLabels {
             skipped: &crate::fl!("transfer-report-reason-skipped"),
             failed: &crate::fl!("transfer-report-reason-failed"),
             unknown: &crate::fl!("transfer-report-reason-unknown"),
-            mismatch: &crate::fl!("transfer-report-reason-verify-mismatch"),
-            unreadable: &crate::fl!("transfer-report-reason-verify-unreadable"),
-            not_verified: &crate::fl!("transfer-report-reason-not-verified"),
+            mismatch: &mismatch,
+            unreadable: &unreadable,
+            not_verified: &not_verified,
         },
         &|detail| match detail {
             FailureDetail::Raw(text) => text.clone(),
@@ -339,17 +374,12 @@ pub fn show(
         h_font,
         dpi,
         has_verify,
+        is_move,
     }));
     let state_ptr = Rc::into_raw(state.clone());
 
     // 検証の行（運べたが一致しない等）には「コピーされなかった」が合わない（#1387）。
-    let title = if has_verify {
-        crate::fl!("transfer-report-title-copy-verify")
-    } else if is_move {
-        crate::fl!("transfer-report-title-move")
-    } else {
-        crate::fl!("transfer-report-title-copy")
-    };
+    let title = report_title(report_kind(is_move, has_verify));
     let handle = DialogHelper::register_and_create_window(WindowCreateParams {
         parent,
         class_name: w!("NextFilerTransferReportDialog"),
@@ -385,6 +415,67 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 見出しと要約の選択の全組み合わせ（#2621）。実文言で比べ、キーのまま返る・
+    /// 組み合わせ間で文言が重なる（選び間違い）のを拾う。
+    ///
+    /// 落ちる条件: 移動の検証の行でコピー用の見出し・要約を選ぶ、検証の行が無いのに検証用を選ぶ、
+    /// 移動版の訳が引けない。
+    #[test]
+    fn title_and_summary_cover_every_combination() {
+        crate::tests::i18n::init_i18n();
+        assert_eq!(report_kind(false, false), ReportKind::Copy);
+        assert_eq!(report_kind(false, true), ReportKind::CopyVerify);
+        assert_eq!(report_kind(true, false), ReportKind::Move);
+        assert_eq!(report_kind(true, true), ReportKind::MoveVerify);
+
+        let kinds = [
+            ReportKind::Copy,
+            ReportKind::CopyVerify,
+            ReportKind::Move,
+            ReportKind::MoveVerify,
+        ];
+        let titles: Vec<String> = kinds.iter().map(|k| report_title(*k)).collect();
+        for (i, t) in titles.iter().enumerate() {
+            assert!(!t.starts_with("transfer-report-"), "キーのまま: {t}");
+            assert!(!titles[..i].contains(t), "見出しが他の種類と同じ: {t}");
+        }
+        let summaries: Vec<String> = kinds.iter().map(|k| report_summary(*k, 3)).collect();
+        for s in &summaries {
+            assert!(!s.starts_with("transfer-report-"), "キーのまま: {s}");
+        }
+        // 検証の行が無いときの要約はコピーと移動で共通、検証ありの 2 つは互いに別。
+        assert_eq!(summaries[0], summaries[2]);
+        assert_ne!(summaries[1], summaries[0]);
+        assert_ne!(summaries[3], summaries[0]);
+        assert_ne!(summaries[3], summaries[1]);
+    }
+
+    /// 移動の理由は移動版のキーで解決され、コピー版と文言が違う（#2621）。
+    ///
+    /// 落ちる条件: 移動でコピー用の理由が出る、移動版のキーが ftl に無い（キーのまま返る）。
+    #[test]
+    fn move_reasons_resolve_to_the_move_wording() {
+        crate::tests::i18n::init_i18n();
+        let copy = verify_reason_labels(false);
+        let mv = verify_reason_labels(true);
+        for (m, c, key) in [
+            (
+                &mv.0,
+                &copy.0,
+                "transfer-report-reason-verify-mismatch-move",
+            ),
+            (
+                &mv.1,
+                &copy.1,
+                "transfer-report-reason-verify-unreadable-move",
+            ),
+            (&mv.2, &copy.2, "transfer-report-reason-not-verified-move"),
+        ] {
+            assert_ne!(m, key, "移動版の訳が引けていない");
+            assert_ne!(m, c, "移動がコピーと同じ文言");
+        }
+    }
 
     /// **ボタンの帯がクライアント領域からはみ出さず、隣と重ならないこと。**
     ///

@@ -93,6 +93,26 @@ pub struct ReportLabels<'a> {
     pub not_verified: &'a str,
 }
 
+/// 検証の 3 種の理由の見出し（#1387 / #2621）。`(不一致, 検証できず, 未検証)` の順。
+///
+/// 移動では出所が残っている（消す前に止めた）ことまで添えた移動版の文言を使う。
+/// `fl!` はキーがリテラルでなければ引けないので、選択はここに 1 か所だけ持つ。
+pub fn verify_reason_labels(is_move: bool) -> (String, String, String) {
+    if is_move {
+        (
+            crate::fl!("transfer-report-reason-verify-mismatch-move"),
+            crate::fl!("transfer-report-reason-verify-unreadable-move"),
+            crate::fl!("transfer-report-reason-not-verified-move"),
+        )
+    } else {
+        (
+            crate::fl!("transfer-report-reason-verify-mismatch"),
+            crate::fl!("transfer-report-reason-verify-unreadable"),
+            crate::fl!("transfer-report-reason-not-verified"),
+        )
+    }
+}
+
 /// [`UnfinishedItem`] の列を一覧の行へ落とす（#1904）。
 ///
 /// 並びは受け取った順のまま——転送の順に見えていないと、どこで何が起きたのかを追えない。
@@ -387,7 +407,12 @@ impl TransferReportController {
             );
         policy.unattended = None;
         // 元の転送の検証を引き継ぐ（[`PendingTransferReport::verify`]）。設定でオンなら元から真。
-        policy.verify = pending.verify || policy.verify;
+        // 移動の再試行は移動側の旗へ効かせる（#2621）。
+        if pending.is_move {
+            policy.verify_move = pending.verify || policy.verify_move;
+        } else {
+            policy.verify = pending.verify || policy.verify;
+        }
         // `undo_src_dir` は渡さない。一覧の行は配下の葉でもありうるので、move の戻し先は
         // **元の転送のそれとは限らない**——引き継ぐと、取り消しが選んでいない場所へ物を戻す。
         // 渡さなければその move は非可逆（`Opaque`）として記録される（#1644 で複数の親を含む

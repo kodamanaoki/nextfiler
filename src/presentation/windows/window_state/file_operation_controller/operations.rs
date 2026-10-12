@@ -18,7 +18,7 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::{
     DragStartPlan, DropDestination, DropEffectKind, DropMenuItems, PendingDrop,
 };
-use crate::presentation::dialogs::file_operation_dialog::CompressChoice;
+use crate::presentation::dialogs::file_operation_dialog::{CompressChoice, TransferVerifyRow};
 use crate::presentation::itemviews::clipboard::path_text::{
     PathFormat, PathFormatter, PathTextKind, SelectedEntry,
 };
@@ -1129,14 +1129,20 @@ impl FileOperationController {
         let target_dir = dest.fs_boundary_path();
         // 完了時の一覧（#1904）で使う素性を控える。**完了通知は「どこへ向かう転送だったか」を
         // 運ばない**ので、再投入に要る材料はここでしか採れない。
+        // この転送が実際に使う照合の旗（移動は `verify_move`、コピーは `verify`）。ジョブへ渡す
+        // `behavior` と同じ値を、一覧の再試行と Undo の記録（Redo）へ控える（#2621）。
+        let verify = if is_move {
+            policy.verify_move
+        } else {
+            policy.verify
+        };
         let report_pending =
             crate::presentation::windows::window_state::transfer_report_controller::PendingTransferReport {
                 is_move,
                 sources: sources.clone(),
                 dest: dest.clone(),
                 dest_fs: dest_fs.clone(),
-                // 移動は検証しない（`request_move_items` が捨てる）ので、控えも偽にそろえる。
-                verify: !is_move && policy.verify,
+                verify,
             };
         // 出所 FS も宛先での配置も、**ジョブへ渡すのと同じ項目列**から導く（#1644 / #1645）。
         let pending =
@@ -1146,7 +1152,8 @@ impl FileOperationController {
                 dest_fs.clone(),
                 target_dir.clone(),
                 undo_src_dir,
-            );
+            )
+            .with_verify(verify);
         // タグ追従（#1319）も同じ項目列から。出所のキーは境界形へ落とす前に確定した表
         // （`tag_keys`）から（完了通知が返すのは FS 境界パスで、そこから正規 URL は
         // 復元できない, #2069）。
@@ -1164,7 +1171,7 @@ impl FileOperationController {
                         target_dir,
                         dest_fs,
                         Some(window.into()),
-                        policy.behavior(policy.move_acl.clone()),
+                        policy.behavior(policy.move_acl.clone(), true),
                     )
                 } else {
                     jm.request_copy_items(
@@ -1172,7 +1179,7 @@ impl FileOperationController {
                         target_dir,
                         dest_fs,
                         Some(window.into()),
-                        policy.behavior(policy.copy_acl.clone()),
+                        policy.behavior(policy.copy_acl.clone(), false),
                     )
                 }
             },
@@ -4952,8 +4959,12 @@ impl FileOperationController {
                 &current_path,
                 policy.unattended,
                 rename_from.as_deref(),
-                // 検証の行はコピーにだけ出す。初期値は設定から解いた方針（#1387）。
-                (!is_move).then_some(policy.verify),
+                // 検証の行はコピーにも移動にも出す。初期値は設定から解いた方針（#1387 / #2621）。
+                Some(if is_move {
+                    TransferVerifyRow::Move(policy.verify_move)
+                } else {
+                    TransferVerifyRow::Copy(policy.verify)
+                }),
                 ctx.history,
                 ctx.font,
                 ctx.history_manager,
@@ -4980,9 +4991,13 @@ impl FileOperationController {
         };
         // ダイアログで選ばれた方針をこの転送にだけ効かせる（#2017）。
         policy.unattended = chosen_policy;
-        // 「コピー後に検証」も同様にこの転送だけ（行が無い移動では `None` で、方針のまま）。
+        // 検証も同様にこの転送だけ（行が無いときは `None` で、方針のまま）。
         if let Some(verify) = chosen_verify {
-            policy.verify = verify;
+            if is_move {
+                policy.verify_move = verify;
+            } else {
+                policy.verify = verify;
+            }
         }
         // 名前欄の答えを項目列へ写す（#1473）。名前にできない綴りなら投入しない。
         let typed_name = new_name.clone().unwrap_or_default();

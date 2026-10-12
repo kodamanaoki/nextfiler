@@ -6163,25 +6163,51 @@ fn the_destination_prompt_starts_from_the_unattended_setting() {
     );
 }
 
-/// 宛先入力の「コピー後に検証」行は、コピーでだけ出て（初期値は設定 `verify_after_copy`）、
-/// 移動には出さない（#1387）。
+/// 宛先入力の検証行は、コピーでは「コピー後」（初期値は設定 `verify_after_copy`）、移動では
+/// 「出所を消す前」（初期値は設定 `verify_after_move`）として出る（#1387 / #2621）。
 ///
-/// 落ちる条件: 設定の値が初期値へ届かない、または移動の宛先入力にも行が出る。
+/// 落ちる条件: 設定の値が初期値へ届かない、向きと行の種類が食い違う、コピーと移動の設定が
+/// 混ざる（ここでは両方を立てず、向きごとに片方だけ立てて判別する）。
 #[test]
-fn the_destination_prompt_offers_verify_only_for_copy() {
+fn the_destination_prompt_offers_verify_row_per_direction() {
     use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::dialogs::file_operation_dialog::TransferVerifyRow;
     use crate::presentation::windows::window_state::FileOperationController;
 
-    for (is_move, expected) in [(false, Some(true)), (true, None)] {
+    for (is_move, key, expected) in [
+        (
+            false,
+            "verify_after_copy",
+            Some(TransferVerifyRow::Copy(true)),
+        ),
+        (
+            true,
+            "verify_after_move",
+            Some(TransferVerifyRow::Move(true)),
+        ),
+        // 反対側のキーだけ立てても、その向きの初期値は偽のまま。
+        (
+            false,
+            "verify_after_move",
+            Some(TransferVerifyRow::Copy(false)),
+        ),
+        (
+            true,
+            "verify_after_copy",
+            Some(TransferVerifyRow::Move(false)),
+        ),
+    ] {
         let mut setup = TestSetup::new();
         let dialogs = setup_for_transfer(&mut setup);
         std::fs::write(
             setup._config_file.path(),
-            "[confirmations]
+            format!(
+                "[confirmations]
 ask_transfer_destination = true
 [file_operations]
-verify_after_copy = true
-",
+{key} = true
+"
+            ),
         )
         .expect("設定ファイルを書けるべき");
         dialogs.push_transfer_dest_result(None);
@@ -6193,21 +6219,33 @@ verify_after_copy = true
         assert_eq!(
             *dialogs.transfer_dest_verify_calls.lock().unwrap(),
             vec![expected],
-            "is_move={is_move}"
+            "is_move={is_move} key={key}"
         );
     }
 }
 
-/// 宛先入力の「コピー後に検証」の**答え**が、その 1 回の転送の方針になる（#1387）。設定と逆の
-/// 答えを両向きで返し、投入した転送の控え（一覧の再試行が引き継ぐ値＝投入時の方針）を見る。
+/// 宛先入力の検証の**答え**が、その 1 回の転送の方針になる（#1387 / #2621）。設定と逆の
+/// 答えをコピー・移動の両向きで返し、投入した転送の控え（一覧の再試行が引き継ぐ値＝投入時の
+/// 方針）を見る。
 ///
-/// 落ちる条件: 答えを方針へ写さない（設定の値のまま投入する）。
+/// 落ちる条件: 答えを方針へ写さない（設定の値のまま投入する）、移動の答えがコピー側の旗へ
+/// 入る（またはその逆）。
 #[test]
-fn the_verify_answer_overrides_the_setting_for_that_copy() {
+fn the_verify_answer_overrides_the_setting_for_that_transfer() {
     use crate::domain::file_system::TransferPlacement;
     use crate::presentation::windows::window_state::FileOperationController;
 
-    for (setting, answer) in [(false, true), (true, false)] {
+    for (is_move, setting, answer) in [
+        (false, false, true),
+        (false, true, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let key = if is_move {
+            "verify_after_move"
+        } else {
+            "verify_after_copy"
+        };
         let mut setup = TestSetup::new();
         let dialogs = setup_for_transfer(&mut setup);
         std::fs::write(
@@ -6216,7 +6254,7 @@ fn the_verify_answer_overrides_the_setting_for_that_copy() {
                 "[confirmations]
 ask_transfer_destination = true
 [file_operations]
-verify_after_copy = {setting}
+{key} = {setting}
 "
             ),
         )
@@ -6225,7 +6263,7 @@ verify_after_copy = {setting}
         dialogs.push_transfer_dest_result(Some(("C:\\other_dir".to_string(), None)));
 
         with_modal_pump(&mut setup.state, |s, w| {
-            FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+            FileOperationController::handle_transfer_paths(s, w, is_move, TransferPlacement::Flat)
         });
 
         let recorded: Vec<bool> = setup
@@ -6235,7 +6273,11 @@ verify_after_copy = {setting}
             .values()
             .map(|p| p.verify)
             .collect();
-        assert_eq!(recorded, vec![answer], "setting={setting} answer={answer}");
+        assert_eq!(
+            recorded,
+            vec![answer],
+            "is_move={is_move} setting={setting} answer={answer}"
+        );
     }
 }
 

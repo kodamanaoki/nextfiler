@@ -138,6 +138,7 @@ fn overwriting_does_not_suppress_the_report() {
 fn a_move_reports_its_skipped_items_too() {
     let (src_fs, dest_fs, dup, fresh) = conflicting_pair();
     let job = MoveJob {
+        verify: false,
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,

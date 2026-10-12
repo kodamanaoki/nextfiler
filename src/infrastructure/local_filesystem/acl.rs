@@ -403,6 +403,26 @@ pub(crate) fn volume_guid_of(path: &Path) -> Option<Vec<u16>> {
     guid_of_root(&volume_root_of(path)?)
 }
 
+/// `path` が載っているボリュームの同一性の鍵（#2621）。ローカルボリュームは GUID 名、GUID を
+/// 持たないボリューム（ネットワーク共有・マップしたドライブ）は根の綴りを小文字へ畳んだもの。
+/// 根も引けなければ `None`。
+///
+/// 根の綴りで比べるのは GUID が無いときだけ——同じ共有をドライブ文字と UNC で指すと別物に
+/// 見えるが、その誤りは「同じ場所なのに別ボリューム扱い」の側（遅くなるだけ）に倒れる。
+pub(crate) fn volume_identity_of(path: &Path) -> Option<Vec<u16>> {
+    let root = volume_root_of(path)?;
+    if let Some(guid) = guid_of_root(&root) {
+        return Some(guid);
+    }
+    let end = root.iter().position(|&c| c == 0).unwrap_or(root.len());
+    Some(
+        String::from_utf16_lossy(&root[..end])
+            .to_lowercase()
+            .encode_utf16()
+            .collect(),
+    )
+}
+
 /// `path` が載っているボリュームの根（NUL 終端）。
 fn volume_root_of(path: &Path) -> Option<Vec<u16>> {
     let wide = win32_path::file_api_wide(path);

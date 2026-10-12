@@ -3742,3 +3742,63 @@ fn display_name_of_ordinary_folder_and_drive_root_unchanged() {
         Some("C:")
     );
 }
+
+/// ボリュームの判定（#2621）。出所が 1 件でも宛先と違うボリュームなら「書き直す」。
+///
+/// 先頭の 1 件だけ見る変異（兄弟がジャンクションで別ボリュームに解決されるのを見落とす）と、
+/// 解決できないときに偽へ倒す変異（照合を飛ばして出所を消しうる）で落ちる。
+#[test]
+fn move_rewrites_data_checks_every_source_and_fails_safe() {
+    let identity = |p: &Path| -> Option<Vec<u16>> {
+        let s = p.to_string_lossy();
+        if s.starts_with("C:") {
+            Some(vec![1])
+        } else if s.starts_with("D:") {
+            Some(vec![2])
+        } else {
+            None
+        }
+    };
+    let c = |s: &str| PathBuf::from(s);
+    assert!(!move_rewrites_data(
+        &[c("C:\\a"), c("C:\\b")],
+        Path::new("C:\\dest"),
+        &identity
+    ));
+    assert!(move_rewrites_data(
+        &[c("C:\\a"), c("D:\\b")],
+        Path::new("C:\\dest"),
+        &identity
+    ));
+    assert!(move_rewrites_data(
+        &[c("C:\\a")],
+        Path::new("D:\\dest"),
+        &identity
+    ));
+    assert!(move_rewrites_data(
+        &[c("X:\\a")],
+        Path::new("C:\\dest"),
+        &identity
+    ));
+    assert!(move_rewrites_data(
+        &[c("C:\\a")],
+        Path::new("X:\\dest"),
+        &identity
+    ));
+}
+
+/// 同じボリュームの中の移動は書き直さない（実ボリュームで解く）。
+#[test]
+fn native_move_within_one_volume_does_not_rewrite_data() {
+    let temp = TempDir::new().unwrap();
+    let src = temp.path().join("a.txt");
+    File::create(&src).unwrap();
+    let dest = temp.path().join("dest");
+    std::fs::create_dir(&dest).unwrap();
+    let fs = LocalFileSystem::new();
+    assert!(!WritableFileSystem::native_move_rewrites_data(
+        &fs,
+        &[src],
+        &dest
+    ));
+}

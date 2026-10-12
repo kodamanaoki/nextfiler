@@ -148,6 +148,7 @@ fn copy_job(items: Vec<TransferSource>, dest_fs: &Arc<dyn FileSystem>) -> CopyJo
 
 fn move_job(items: Vec<TransferSource>, dest_fs: &Arc<dyn FileSystem>) -> MoveJob {
     MoveJob {
+        verify: false,
         items,
         dest: PathBuf::from("D:\\out"),
         dest_fs: dest_fs.clone(),
