@@ -8,7 +8,7 @@
 
 | object id | 実装 | 対象 |
 | --- | --- | --- |
-| `OBJID_CLIENT` | MSAA（`IAccessible`） | 一覧・ツリーの行、バー 4 本の項目 |
+| `OBJID_CLIENT` | MSAA（`IAccessible`） | 一覧・ツリーの行、バー 4 本の項目、詳細ペインのタブとタグ（#2612） |
 | `UiaRootObjectId` | UI Automation ネイティブプロバイダー | 一覧・ツリー（行・列セル・列ヘッダー） |
 
 両者は**併存**する。バー 4 本は MSAA だけを持ち、UIA クライアントからは OS の MSAA-UIA ブリッジ
@@ -174,6 +174,7 @@ child id で公開する。技術は 4 つとも同じなので、COM の作法�
 | タブバー | `PAGETABLIST` | `PAGETAB` | 切り替える |
 | パンくず | `TOOLBAR` | セグメントは `PUSHBUTTON`、シェブロンは `BUTTONMENU`（`HASPOPUP`, #825） | 移動する / 展開する |
 | ドライブバー | `COMBOBOX`（`HASPOPUP`） | `LISTITEM` | 移動する |
+| 詳細ペイン（#2612） | `PANE` | タブは `PAGETAB`、タグのチップ・「×」・「＋」は `PUSHBUTTON` | 切り替える / 開く / 押す |
 
 実行は既存の経路（`WM_COMMAND(IDM_*)` / `AppMessage::TabSelected` /
 `AppMessage::BreadcrumbSegmentClicked` / `AppMessage::BreadcrumbFlyoutRequested` /
@@ -206,6 +207,21 @@ child id にするとウィンドウ幅を変えただけで支援技術のキ�
 `2i` / `2i+1` の順で公開する。写像の定義元は `breadcrumb_bar/accessible.rs` の `item_kind_of` 1 つで、
 数え上げ（`snapshot`）と実行（`do_default_action`）の両方がここを通る。片方だけ直すと「移動する」の
 つもりでフライアウトが開く。
+
+**詳細ペイン（#2612）はプレビューホストと同じ HWND** に自前描画しているので、自前の provider を
+返すのは**［詳細］タブの間だけ**にしている。［プレビュー］タブのホストは本文の EDIT・検索バー・
+ハンドラーの holder を子ウィンドウに持ち、`OBJID_CLIENT` を自前で返すとそれらが MSAA の木から
+消える。子を自前で継ぎ足すと、ワーカースレッド所有の holder への問い合わせが UI スレッドで走り、
+ハンドラーが固まったときに UI まで止まる（#1363 の隔離が崩れる）。そのため［プレビュー］の間は
+`DefWindowProcW` に任せ、タブの切替時に `EVENT_OBJECT_REORDER` だけを送って木を引き直させる
+（［プレビュー］の間はタブ帯の 2 タブは公開されない。詳細へは `toggle-info-pane` で戻れる）。
+
+- child id は**宣言順**（タブ 2 枚 → タグごとにチップ、外せるタグはその直後に「×」 → 「＋」）。
+  チップの配置はペインの幅で折り返しが動くので、配置順にするとコマンドバーと同じずれが起きる。
+- 収まらず配置から落ちたチップと「×」は `OFFSCREEN` のみ。開く・外すはタグ ID で投函するので、
+  画面に出ていなくても実行できる（パンくずの祖先と同じ分類）。
+- `FOCUSABLE` はキーの停止点（チップ本体と「＋」, #2611）だけに立てる。「×」は `Delete` で外す
+  ので停止点ではない。チップの選択を矢印キーで動かすと `EVENT_OBJECT_FOCUS` が出る。
 
 ### 変化の通知
 
