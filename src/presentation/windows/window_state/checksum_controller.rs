@@ -228,7 +228,13 @@ impl ChecksumController {
                 .with_target(summarize_targets(&names, None)),
         );
         let job_id = FileOperationController::with_job_manager_history(state, None, |jm| {
-            jm.request_verify_checksums(sources, fs, current.fs_boundary_path(), outcome_for_job)
+            jm.request_verify_checksums(
+                sources,
+                fs,
+                current.fs_boundary_path(),
+                crate::infrastructure::preview_resolver::ansi_default(),
+                outcome_for_job,
+            )
         });
         if let Some(id) = job_id {
             state

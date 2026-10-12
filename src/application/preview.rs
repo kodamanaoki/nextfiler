@@ -253,20 +253,6 @@ impl TextEncoding {
         }
     }
 
-    /// BOM 無し・UTF-8 としても妥当でないテキストを読むときの既定（#1361）。
-    ///
-    /// システムの ANSI コードページ（`GetACP`）から導く——日本語 Windows なら 932 → Shift_JIS。
-    /// コードページはプロセスの実行中に変わらないので 1 度だけ引いて憶える（テキストプレビューの
-    /// たびに走る経路のため）。テキストプレビューとチェックサムファイル（#1391）が共有する。
-    pub fn system_ansi() -> Self {
-        static CACHED: std::sync::OnceLock<TextEncoding> = std::sync::OnceLock::new();
-        *CACHED.get_or_init(|| {
-            // SAFETY: 引数を取らず、プロセスの ANSI コードページ番号を返すだけの呼び出し。
-            let codepage = unsafe { windows::Win32::Globalization::GetACP() };
-            Self::from_ansi_codepage(codepage)
-        })
-    }
-
     /// 対応する復号器。
     fn codec(self) -> &'static encoding_rs::Encoding {
         match self {

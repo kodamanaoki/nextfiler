@@ -126,6 +126,8 @@ fn verify_job(
         sources,
         fs,
         base_dir: PathBuf::from(DIR),
+        // テストは OS の言語版に依らない固定値で読む。
+        ansi: crate::application::preview::TextEncoding::Windows1252,
         outcome: outcome.clone(),
     };
     (job, outcome)
@@ -496,6 +498,75 @@ fn verify_sfv_by_extension() {
         outcome.lock().unwrap().rows[0].algorithm,
         HashAlgorithm::Crc32
     );
+}
+
+/// 拡張子が `.sfv` でなくても、GNU / BSD として読めず SFV としてなら読めれば SFV とみなす
+/// （作成ダイアログの名前欄は自由入力で、SFV を `checksums.txt` の名前で書き出せる）。
+#[test]
+fn verify_sfv_content_without_the_sfv_extension() {
+    let sums = "; comment\na.txt 352441C2\n";
+    let fs = mock_with_files(&[("a.txt", b"abc"), ("checksums.txt", sums.as_bytes())]);
+    let (job, outcome) = verify_job(fs, vec![target("checksums.txt", sums.len() as u64)]);
+    run(&job).unwrap();
+    assert_eq!(verdicts(&outcome), vec![ChecksumVerdict::Match]);
+}
+
+/// 同じ名前キーの項目が複数あるとき（大文字小文字だけ違う 2 件）は、書かれた名前と完全に
+/// 一致する方を読む。先頭を取る作りに戻ると、別の実体を照合して不一致と言う。
+#[test]
+fn verify_prefers_the_exact_name_among_same_key_candidates() {
+    let sums = sums_line(HashAlgorithm::Sha256, b"abc", "a.txt");
+    // 一覧の先頭に `A.txt`（中身が違う）を置く。
+    let fs = mock_with_files(&[
+        ("A.txt", b"other"),
+        ("a.txt", b"abc"),
+        ("sums.sha256", sums.as_bytes()),
+    ]);
+    let (job, outcome) = verify_job(fs.clone(), vec![target("sums.sha256", sums.len() as u64)]);
+    run(&job).unwrap();
+    assert_eq!(verdicts(&outcome), vec![ChecksumVerdict::Match]);
+    assert_eq!(open_reads(&fs, &path("a.txt")), 1);
+    assert_eq!(open_reads(&fs, &path("A.txt")), 0, "名前の違う方は読まない");
+}
+
+/// ハッシュの途中で止めたら `OperationCancelled` で抜け、結果を書かない（UI は `is_ok()` で
+/// 結果ダイアログを出すかを決めるが、受け皿が空である契約も守る）。
+#[test]
+fn verify_cancelled_while_hashing_writes_no_outcome() {
+    let sums = format!(
+        "{}{}",
+        sums_line(HashAlgorithm::Sha256, b"abc", "a.txt"),
+        sums_line(HashAlgorithm::Sha256, b"hello", "b.txt")
+    );
+    let fs = mock_with_files(&[
+        ("a.txt", b"abc"),
+        ("b.txt", b"hello"),
+        ("sums.sha256", sums.as_bytes()),
+    ]);
+    let (job, outcome) = verify_job(fs.clone(), vec![target("sums.sha256", sums.len() as u64)]);
+    let cancel = AtomicBool::new(false);
+    // 1 本目のハッシュに入った報告で止める。
+    let on_progress = |info: &ProgressInfo| {
+        if info.current_item_name == "a.txt" {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+    let err = run_with(&job, &cancel, &on_progress).expect_err("キャンセルされる");
+    assert!(matches!(err, AppError::OperationCancelled));
+    assert_eq!(*outcome.lock().unwrap(), ChecksumVerifyOutcome::default());
+    assert_eq!(open_reads(&fs, &path("b.txt")), 0, "止めた後は次を読まない");
+}
+
+/// 解決の前に止められていれば、チェックサムファイルすら開かない。
+#[test]
+fn verify_cancelled_before_resolution_reads_nothing() {
+    let sums = sums_line(HashAlgorithm::Sha256, b"abc", "a.txt");
+    let fs = mock_with_files(&[("a.txt", b"abc"), ("sums.sha256", sums.as_bytes())]);
+    let (job, outcome) = verify_job(fs.clone(), vec![target("sums.sha256", sums.len() as u64)]);
+    let err = run_with(&job, &AtomicBool::new(true), &|_| {}).expect_err("キャンセルされる");
+    assert!(matches!(err, AppError::OperationCancelled));
+    assert_eq!(*outcome.lock().unwrap(), ChecksumVerifyOutcome::default());
+    assert_eq!(open_reads(&fs, &path("sums.sha256")), 0);
 }
 
 /// 上限を超えるチェックサムファイルは読まずに TooLarge（他の source は続ける）。

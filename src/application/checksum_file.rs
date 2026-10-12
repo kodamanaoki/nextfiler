@@ -200,9 +200,14 @@ fn parse_gnu_line(line: &str) -> Option<ParsedLine> {
 }
 
 /// SFV の 1 行 `<name> <CRC32>`。名前に空白を含んでよいので末尾の語だけを CRC とみなす。
+///
+/// **区切りは ASCII の空白とタブだけ。** `char::is_whitespace` で探すと全角空白・NBSP も
+/// 区切りに当たり、その位置は多バイト文字の先頭なので `idx + 1` が文字の途中を指して
+/// スライスが panic する（受け取ったファイルをそのまま読む経路なので、到達は容易）。
+/// それらで区切られた行は読めない行として数える。
 fn parse_sfv_line(line: &str) -> Option<ParsedLine> {
     let t = line.trim_end();
-    let idx = t.rfind(char::is_whitespace)?;
+    let idx = t.rfind([' ', '\t'])?;
     let crc = &t[idx + 1..];
     let name = t[..idx].trim_end();
     if name.is_empty() || crc.len() != 8 || !is_hex(crc) {
@@ -314,11 +319,15 @@ pub fn per_file_output_name(format: ChecksumFormat, file_name: &str) -> String {
 pub const MAX_CHECKSUM_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// チェックサムファイルの生バイトを文字列へ復号する。
-/// UTF-8 / UTF-16 の BOM → UTF-8 としての妥当性 → ANSI の順（テキストプレビューと同じ判定）。
-pub fn decode_checksum_bytes(bytes: &[u8]) -> String {
-    let options = crate::application::preview::DecodeOptions::auto(
-        crate::application::preview::TextEncoding::system_ansi(),
-    );
+/// UTF-8 / UTF-16 の BOM → UTF-8 としての妥当性 → `ansi` の順（テキストプレビューと同じ判定）。
+///
+/// `ansi` は呼び出し側が渡す（本番はシステムの ANSI コードページ）。ここで `GetACP` を引くと
+/// application 層が Win32 に触れ、テストの結果が OS の言語版で変わる。
+pub fn decode_checksum_bytes(
+    bytes: &[u8],
+    ansi: crate::application::preview::TextEncoding,
+) -> String {
+    let options = crate::application::preview::DecodeOptions::auto(ansi);
     crate::application::preview::decode_text_from(std::sync::Arc::from(bytes), false, options).text
 }
 
@@ -468,6 +477,17 @@ mod tests {
         let p = parse(&text);
         assert!(p.entries.is_empty(), "{:?}", p.entries);
         assert_eq!(p.unreadable_lines, 6);
+    }
+
+    /// 全角空白・NBSP で区切られた SFV 行は panic せず、読めない行として数える。
+    #[test]
+    fn sfv_with_multibyte_whitespace_is_unreadable_not_a_panic() {
+        let p = parse_checksum_text("a.bin\u{3000}DEADBEEF\nb.bin\u{00a0}DEADBEEF\n", true);
+        assert!(p.entries.is_empty(), "{:?}", p.entries);
+        assert_eq!(p.unreadable_lines, 2);
+        // 名前の中の全角空白は構わない（区切りは最後の ASCII 空白）。
+        let p = parse_checksum_text("a\u{3000}b.bin DEADBEEF\n", true);
+        assert_eq!(p.entries[0].raw_path, "a\u{3000}b.bin");
     }
 
     #[test]

@@ -212,6 +212,9 @@ pub struct VerifyChecksumJob {
     pub fs: Arc<dyn FileSystem>,
     /// ペインの現在地（FS 境界パス）。チェックサム中の相対パスの基準。
     pub base_dir: PathBuf,
+    /// BOM も UTF-8 の妥当性も無い本文を読むときの文字コード。投入する側（UI）がシステムの
+    /// ANSI コードページから決めて渡す（application 層は `GetACP` を引かない）。
+    pub ansi: crate::application::preview::TextEncoding,
     pub outcome: Arc<Mutex<ChecksumVerifyOutcome>>,
 }
 
@@ -346,11 +349,21 @@ impl VerifyChecksumJob {
                 }
             };
 
-        let text = decode_checksum_bytes(&bytes);
+        let text = decode_checksum_bytes(&bytes, self.ansi);
         let sfv = Path::new(&source.name)
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("sfv"));
-        let parsed = parse_checksum_text(&text, sfv);
+        let mut parsed = parse_checksum_text(&text, sfv);
+        // 拡張子が `.sfv` でなくても、GNU / BSD として 1 行も読めず SFV としてなら読めるなら
+        // SFV とみなす。作成ダイアログの名前欄は自由入力で、SFV を `checksums.txt` の名前で
+        // 書き出せる——自分で作ったファイルが読めないことになる（逆向きは試さない: `.sfv` の
+        // 中身が GNU 形式なら、拡張子の付け間違いではなく別物）。
+        if !sfv && parsed.entries.is_empty() {
+            let as_sfv = parse_checksum_text(&text, true);
+            if !as_sfv.entries.is_empty() {
+                parsed = as_sfv;
+            }
+        }
         report.entries = parsed.entries.len();
         report.unreadable_lines = parsed.unreadable_lines;
         if parsed.entries.is_empty() {

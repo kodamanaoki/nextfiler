@@ -2019,6 +2019,7 @@ impl JobManager {
         sources: Vec<crate::application::file_hash::HashTarget>,
         fs: Arc<dyn FileSystem>,
         base_dir: PathBuf,
+        ansi: crate::application::preview::TextEncoding,
         outcome: Arc<std::sync::Mutex<crate::application::checksum_file::ChecksumVerifyOutcome>>,
     ) -> Option<JobId> {
         if sources.is_empty() {
@@ -2028,6 +2029,7 @@ impl JobManager {
             sources,
             fs,
             base_dir,
+            ansi,
             outcome,
         })))
     }

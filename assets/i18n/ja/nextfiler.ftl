@@ -2282,7 +2282,7 @@ checksum-verify-source-read-failed = チェックサムファイルを読み取�
 checksum-verify-source-too-large = チェックサムファイルとしては大きすぎます
 checksum-verify-source-no-entries = 読み取れる行がありません（SHA-256 / SHA-1 / MD5 / SFV に対応）
 checksum-verify-summary = 一致 {$matched}・不一致 {$mismatch}・見つかりません {$missing}・読み取れません {$unreadable}
-checksum-verify-summary-unresolvable = {" "}・場所を解決できません {$count}
+checksum-verify-summary-unresolvable = ・場所を解決できません {$count}
 checksum-verify-summary-unreadable-lines = {" "}／ 読み取れない行 {$count}
 checksum-verify-copy = 結果をコピー(&C)
 
