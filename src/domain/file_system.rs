@@ -191,6 +191,11 @@ pub enum ByteProgressScope {
     /// [`Item`](Self::Item) と区別する。走査が終われば [`Job`](Self::Job) へ、
     /// 諦めれば [`Item`](Self::Item) の 0 へ落ちる。
     Calculating,
+    /// 運ぶ対象を集めている最中（降下・マスクの展開、`flatten_descend`）。バイト値は 0 で、
+    /// `total_items` はそれまでに見つかった件数。展開がメタデータを 1 件ずつ読む（#2577）などで
+    /// 長引いたときだけ送られ、UI はこれで進捗ダイアログを出す——処理件数が 0 のままでは
+    /// ダイアログが出ず、キャンセルの手段も見えないため。
+    Collecting,
 }
 
 #[derive(Debug, Clone)]

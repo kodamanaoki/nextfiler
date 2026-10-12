@@ -1352,6 +1352,7 @@ duration-minutes-seconds = 約 {$minutes} 分 {$seconds} 秒
 duration-seconds = 約 {$seconds} 秒
 # 総バイト数の走査中に速度の代わりに出す（#1234）。
 progress-calculating-size = サイズを計算中...
+progress-collecting-items = 対象を集めています…（{ $found } 件）
 progress-operation-copy = コピー中...
 progress-operation-move = 移動中...
 # 保持フィルターのマスク付き転送（#2229）。進捗ダイアログの動詞（`$operation`）にマスクを添える。
@@ -2236,6 +2237,8 @@ progress-operation-find-duplicates = 重複ファイルを探しています...
 duplicate-scan-progress = {$count} 個のファイルを調べています...
 toast-duplicates-none = 重複するファイルは見つかりませんでした
 # 条件付き削除（#2240）。一致するものが無かったときは確認の代わりにこれを出す。
+toast-copy-nothing-matched = 条件に一致するファイルが無かったため、何もコピーしませんでした
+toast-move-nothing-matched = 条件に一致するファイルが無かったため、何も移動しませんでした
 toast-filtered-delete-none = 保存したフィルターに一致するファイルはありませんでした{ $skipped ->
     [0] {""}
    *[other] { " " }（読み取れなかったフォルダーとリンク { $skipped } か所は調べていません）

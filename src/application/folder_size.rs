@@ -977,6 +977,60 @@ mod tests {
         assert_eq!(totals.dirs, 1);
     }
 
+    /// 読むたびに呼び出しを数え、最初の 1 回で中断を立てるリゾルバ。
+    struct CancelOnRead<'a> {
+        cancel: &'a AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RoleResolver for CancelOnRead<'_> {
+        fn resolve(
+            &self,
+            _item: &crate::application::roles_updater::RoleItem,
+            _kind: crate::application::roles_updater::RoleKind,
+        ) -> Result<crate::application::roles_updater::RoleValue, AppError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.cancel.store(true, Ordering::Relaxed);
+            Ok(crate::application::roles_updater::RoleValue::Metadata(None))
+        }
+    }
+
+    /// メタデータ条件のマスク（#2577）では、同じフォルダーの中でもファイルごとに中断を見る。
+    ///
+    /// 落ちる条件: 中断の確認がフォルダー境界だけで、1 件目の読み取り中に中断されても同じ
+    /// フォルダーの残りを読み続ける。
+    #[test]
+    fn masked_measure_stops_reading_metadata_at_cancellation() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![
+                file("a.jpg", r"C:\root", 1),
+                file("b.jpg", r"C:\root", 1),
+                file("c.jpg", r"C:\root", 1),
+            ],
+        );
+        let cancel = AtomicBool::new(false);
+        let resolver = CancelOnRead {
+            cancel: &cancel,
+            calls: Default::default(),
+        };
+        let mask = SubtreeMask::parse("*.jpg width:>1000");
+
+        let res = measure_tree(
+            &fs,
+            &vpath(r"C:\root"),
+            Some(&cancel),
+            &|_| {},
+            Some(&mask),
+            &resolver,
+            None,
+        );
+
+        assert!(matches!(res, Err(AppError::OperationCancelled)));
+        assert_eq!(resolver.calls.load(Ordering::Relaxed), 1);
+    }
+
     /// トップレベルの対象がファイルなら、マスクに関わらず必ず数える（利用者が明示的に
     /// 選んだ 1 件を、保持フィルターの照合語だけで黙って除くのは筋が通らない）。
     #[test]

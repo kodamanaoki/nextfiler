@@ -2394,6 +2394,12 @@ impl FileJob for CopyJob {
             ensure_dirs,
         } = expansion;
 
+        // 包含マスク付きの転送が 1 件も運ばずに終わるか（#2577）。取りこぼしが無いのに空なら、
+        // 承認した転送が何もしなかったことを UI がトーストで知らせる（`TransferReport::nothing_matched`）。
+        let nothing_matched = self.items.iter().any(|s| s.include_mask().is_some())
+            && items.is_empty()
+            && unfinished.is_empty();
+
         // ジョブ全体で 1 つの ConflictResolver を共有し、「すべて上書き/スキップ」を全グループへ及ぼす。
         // 無人モード（#1448）ならリゾルバが方針で即答し、delegate へは一度も尋ねない。
         //
@@ -2539,6 +2545,7 @@ impl FileJob for CopyJob {
         *ctx.transfer_report.borrow_mut() = Some(super::TransferReport {
             unfinished,
             sources: items,
+            nothing_matched,
         });
         result
     }
@@ -2601,6 +2608,12 @@ impl FileJob for MoveJob {
             opened,
             ensure_dirs,
         } = expansion;
+
+        // 包含マスク付きの転送が 1 件も運ばずに終わるか（#2577）。取りこぼしが無いのに空なら、
+        // 承認した転送が何もしなかったことを UI がトーストで知らせる（`TransferReport::nothing_matched`）。
+        let nothing_matched = self.items.iter().any(|s| s.include_mask().is_some())
+            && items.is_empty()
+            && unfinished.is_empty();
 
         // ジョブ全体で 1 つの ConflictResolver を共有する（Copy と同様。件数は展開後）。
         let mut conflict = ConflictResolver::for_policy(
@@ -2800,6 +2813,7 @@ impl FileJob for MoveJob {
         *ctx.transfer_report.borrow_mut() = Some(super::TransferReport {
             unfinished,
             sources: items,
+            nothing_matched,
         });
         result
     }

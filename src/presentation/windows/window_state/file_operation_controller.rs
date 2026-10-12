@@ -391,7 +391,10 @@ impl FileOperationController {
         //
         // 抑止するのは**一覧を実際に出すときだけ**。報告する先が無ければ従来どおりモーダルを
         // 出す（黙って飲み込まない）。
-        let report_will_explain = transfer_pending.is_some() && transfer_report.is_some();
+        let report_will_explain = transfer_pending.is_some()
+            && transfer_report
+                .as_ref()
+                .is_some_and(|r| !r.unfinished.is_empty());
         // 一括フォルダー作成（#1365）は項目ごとの失敗を完了トーストが理由つきで伝える
         // （`toast-create-dirs-partial`）ので、同じ失敗をエラーのモーダルで重ねない。
         // 項目の失敗が無いのに `Err` のとき（書き込み非対応の FS など）は従来どおりモーダル。
@@ -508,10 +511,26 @@ impl FileOperationController {
         // **キャンセルだけは例外**。利用者が自分で止めた直後にモーダルを出すのは、止めた操作を
         // もう一度確認させることになる。止めた時点までにスキップした項目は報せる相手が
         // 求めていない情報で、ログには残る。
+        //
+        // 取りこぼしが無く、包含マスクの展開が 0 件だっただけ（`nothing_matched`, #2577）なら、一覧
+        // ではなくトーストで知らせる。確認で承認した転送が何もせずに終わるのを黙って見せない
+        // ——メタデータ条件は入口で読めず、確認には名前などで残った件数が出ている。
         if let (Some(pending), Some(report)) = (transfer_pending, transfer_report)
             && !matches!(result, Err(AppError::OperationCancelled))
         {
-            super::TransferReportController::on_transfer_complete(window, pending, report);
+            if report.unfinished.is_empty() && report.nothing_matched {
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    use crate::presentation::components::toast_notification::ToastOptions;
+                    let message = if pending.is_move {
+                        crate::fl!("toast-move-nothing-matched")
+                    } else {
+                        crate::fl!("toast-copy-nothing-matched")
+                    };
+                    toast.show(ToastOptions::info(message));
+                }
+            } else {
+                super::TransferReportController::on_transfer_complete(window, pending, report);
+            }
         }
 
         // 重複ファイル検索（#879）の走査が終わっていれば結果を出す。`is_ok()` の意味は
@@ -698,7 +717,8 @@ impl FileOperationController {
             id: job_id,
             operation,
             target,
-            outcome: outcome_of(result, report.is_some()),
+            // 0 件の報告（`nothing_matched`, #2577）は取りこぼしではないので「一部未転送」にしない。
+            outcome: outcome_of(result, report.is_some_and(|r| !r.unfinished.is_empty())),
             detail,
             at: chrono::Local::now(),
         }
@@ -903,7 +923,13 @@ impl FileOperationController {
         // 実際の処理が始まったとき（processed > 0 またはファイルサイズが判明）に初めてダイアログを表示する。
         // これにより、上書き確認ダイアログが先に出ている間は進捗ダイアログを非表示にできる。
         // total_bytes > 0 はファイル転送開始時点で true になるため、バッファ経由 FS でも即座に表示できる。
-        if (info.processed_items > 0 || info.total_bytes > 0) && !entry.shown {
+        //
+        // 対象の収集が長引いたとき（`ByteProgressScope::Collecting`, #2577）も出す。展開は転送の
+        // 前に済むので上書き確認とは重ならず、出さないと処理件数 0 のまま何も見えず、キャンセルの
+        // 手段も無いまま待たせる（メタデータを 1 件ずつ読む展開で数分かかりうる）。
+        let collecting =
+            info.byte_scope == crate::domain::file_system::ByteProgressScope::Collecting;
+        if (info.processed_items > 0 || info.total_bytes > 0 || collecting) && !entry.shown {
             entry.dialog.reveal();
             entry.shown = true;
         }
@@ -930,6 +956,9 @@ impl FileOperationController {
     ) -> String {
         if info.byte_scope == crate::domain::file_system::ByteProgressScope::Calculating {
             return crate::fl!("progress-calculating-size");
+        }
+        if info.byte_scope == crate::domain::file_system::ByteProgressScope::Collecting {
+            return crate::fl!("progress-collecting-items", found = info.total_items);
         }
         estimator
             .observe(now, info)
@@ -1091,6 +1120,81 @@ mod tests {
                 byte_scope: crate::domain::file_system::ByteProgressScope::Item,
             },
         }
+    }
+
+    /// 包含マスクの展開が 0 件だっただけの報告（`nothing_matched`, #2577）は、履歴で「一部未転送」に
+    /// しない。取りこぼしがあれば従来どおり「一部未転送」。
+    ///
+    /// 落ちる条件: 報告の有無だけで結末を決め、何も取りこぼしていない 0 件の転送を「一部未転送」と記録する。
+    #[test]
+    fn a_nothing_matched_report_is_not_recorded_as_incomplete() {
+        use crate::presentation::components::job_history::JobOutcome;
+        let report = |unfinished| crate::application::job_manager::TransferReport {
+            unfinished,
+            sources: vec![],
+            nothing_matched: true,
+        };
+        let record = |r: &crate::application::job_manager::TransferReport| {
+            FileOperationController::completed_job_record(
+                crate::application::job_manager::JobId::from_raw(1),
+                file_op::COPY_ITEMS,
+                None,
+                Ok(()),
+                Some(r),
+            )
+            .outcome
+        };
+
+        assert_eq!(record(&report(vec![])), JobOutcome::Succeeded);
+        assert_eq!(
+            record(&report(vec![
+                crate::domain::file_system::UnfinishedItem::from_path(
+                    std::path::PathBuf::from("C:\\a.txt"),
+                    crate::domain::file_system::UnfinishedKind::Skipped,
+                )
+            ])),
+            JobOutcome::Incomplete
+        );
+    }
+
+    /// 対象の収集が長引いたとき（`ByteProgressScope::Collecting`, #2577）は、処理件数が 0 でも
+    /// 進捗ダイアログを出し、速度の行に「対象を集めています」を出す。収集でない 0 件の進捗では
+    /// 従来どおり出さない（上書き確認より先に割り込まない）。
+    ///
+    /// 落ちる条件: 収集中でも隠したまま（何も見えずキャンセルできない）、または 0 件の進捗一般で出す。
+    #[test]
+    fn collecting_progress_reveals_the_dialog() {
+        let (mut state, _dialog, _fs) = setup_test_state();
+        let job = crate::application::job_manager::JobId::from_raw(1);
+        let window = HWND(std::ptr::null_mut());
+
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            progress_payload(job, 3, 0),
+        );
+        assert!(
+            !state.ui.progress_dialogs[&job].shown,
+            "0 件の進捗では出さない"
+        );
+
+        let mut collecting = progress_payload(job, 3, 0);
+        collecting.info.byte_scope = crate::domain::file_system::ByteProgressScope::Collecting;
+        FileOperationController::handle_file_op_progress(&mut state, window, collecting);
+        assert!(state.ui.progress_dialogs[&job].shown, "収集中は出す");
+
+        let mut estimator = crate::application::transfer_rate::TransferRateEstimator::default();
+        let mut info = progress_info(
+            3,
+            0,
+            0,
+            crate::domain::file_system::ByteProgressScope::Collecting,
+        );
+        info.processed_items = 0;
+        assert_eq!(
+            FileOperationController::rate_line(&mut estimator, std::time::Instant::now(), &info),
+            crate::fl!("progress-collecting-items", found = 3)
+        );
     }
 
     #[test]

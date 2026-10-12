@@ -261,8 +261,18 @@ pub(super) fn expand_descended(
     let mut opened: Vec<OpenedSource> = Vec::new();
     let mut ensure_dirs: Vec<Vec<String>> = Vec::new();
     let mut found = 0usize;
+    // 直接選んだファイルに付いたマスク（#2577）の解釈。投入側は全項目に同じマスクを配るので、
+    // 文字列が変わったときだけ組み直す（ファイルごとに解析・正規表現の組み立てを繰り返さない）。
+    let mut top_mask: Option<(String, SubtreeMask)> = None;
+    // 展開が長引いたときだけ「収集中」を知らせる（#2577）。
+    let mut ticker = CollectTicker::new();
 
     for item in items {
+        // 直接選んだファイルもメタデータを 1 件ずつ読みうる（#2577）ので、項目ごとに中断を見る。
+        if cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        ticker.tick(expanded.len(), &item.name, progress);
         let descend = match item.descend {
             None => {
                 // `descend` の指示は無いが配下の絞り込みだけ付いている——通常のコピー / 移動で
@@ -310,8 +320,13 @@ pub(super) fn expand_descended(
                     // UI スレッドで読めないため投入側がジョブへ委ねたときだけ。不一致なら黙って
                     // 運ばない（`placements` / `expanded` / `unfinished` のどれにも載せない）。
                     if let SubtreeFilter::Include(mask) = filter {
-                        let parsed = SubtreeMask::parse(mask);
-                        if parsed.reads_metadata() && !parsed.matcher(metadata).matches(&entry) {
+                        if top_mask.as_ref().is_none_or(|(text, _)| text != mask) {
+                            top_mask = Some((mask.clone(), SubtreeMask::parse(mask)));
+                        }
+                        if let Some((_, parsed)) = &top_mask
+                            && parsed.reads_metadata()
+                            && !parsed.matcher(metadata).matches(&entry)
+                        {
                             continue;
                         }
                     }
@@ -340,6 +355,7 @@ pub(super) fn expand_descended(
                         &mut expanded,
                         &mut found,
                         metadata,
+                        &mut ticker,
                     )?,
                     // 除外は「運び出して空にした」フォルダーを作らない——降りたフォルダーには
                     // 必ず除外物が残るので、移動の後始末（`opened`）は積まない。
@@ -519,6 +535,7 @@ pub(super) fn expand_descended(
                     queue.push_back((child.path, deeper, child.name));
                     continue;
                 }
+                ticker.tick(expanded.len(), &child.name, progress);
                 if let Some(matcher) = &mask_matcher
                     && !mask_matches_all
                     && !matcher.matches(&child)
@@ -780,6 +797,7 @@ fn expand_masked(
     expanded: &mut Vec<TransferSource>,
     found: &mut usize,
     metadata: &dyn RoleResolver,
+    ticker: &mut CollectTicker,
 ) -> Result<(), AppError> {
     // 評価に I/O が要るトークン（`content:` / `empty:` / `tag:`）は `ItemCondition::parse` が
     // 落とす（一覧の表示と同じ読み方）。メタデータ条件（#2577）だけはここで 1 件ずつ読んで評価する。
@@ -855,6 +873,7 @@ fn expand_masked(
                 queue.push_back((child.path, deeper, child.name));
                 continue;
             }
+            ticker.tick(expanded.len(), &child.name, progress);
             if !match_all && !matcher.matches(&child) {
                 // 一致しないファイルは黙って飛ばす（unfinished に載せない）。
                 continue;
@@ -1238,7 +1257,62 @@ fn list_children(
     Ok(sink.items)
 }
 
-/// 列挙中の進捗通知。`processed_items` は 0 のままなので、ダイアログは作られても現れない。
+/// 展開がこの時間を超えて続いたら「収集中」を知らせ始める（#2577）。一瞬で終わる展開で
+/// 進捗ダイアログを出さない（上書き確認が先に出る転送で、その手前にダイアログが割り込まない）。
+const SLOW_COLLECT: std::time::Duration = std::time::Duration::from_millis(500);
+/// 「収集中」を送る最短の間隔。メッセージキューを埋めない。
+const COLLECT_TICK: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// 長引いた展開でだけ [`ByteProgressScope::Collecting`] の進捗を送る（#2577）。
+///
+/// 展開中の進捗（[`collecting`]）は処理件数が 0 のままなので、UI は進捗ダイアログを出さない
+/// ——メタデータを 1 件ずつ読む展開（`width:>4000` で数千枚を調べる等）では、何も見えず
+/// キャンセルの手段も無いまま長く待たせる。調べた項目ごとに [`Self::tick`] を呼べば、
+/// 開始から [`SLOW_COLLECT`] を過ぎたあと [`COLLECT_TICK`] おきに知らせる（一致件数ではなく
+/// 時間で間引くので、一致が 0 件の展開でも届く）。
+pub(super) struct CollectTicker {
+    started: std::time::Instant,
+    last: Option<std::time::Instant>,
+}
+
+impl CollectTicker {
+    pub(super) fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            last: None,
+        }
+    }
+
+    /// 項目を 1 つ調べるたびに呼ぶ。`found` はそれまでに運ぶと決まった件数、`current` は
+    /// 調べている項目の名前。
+    pub(super) fn tick(
+        &mut self,
+        found: usize,
+        current: &str,
+        progress: &(dyn Fn(ProgressInfo) + Send + Sync),
+    ) {
+        let now = std::time::Instant::now();
+        if now.duration_since(self.started) < SLOW_COLLECT
+            || self
+                .last
+                .is_some_and(|last| now.duration_since(last) < COLLECT_TICK)
+        {
+            return;
+        }
+        self.last = Some(now);
+        progress(ProgressInfo {
+            total_items: found,
+            processed_items: 0,
+            total_bytes: 0,
+            processed_bytes: 0,
+            current_item_name: current.to_string(),
+            byte_scope: ByteProgressScope::Collecting,
+        });
+    }
+}
+
+/// 列挙中の進捗通知。`processed_items` は 0 のままなので、ダイアログは作られても現れない
+/// （長引いたときは [`CollectTicker`] が別に知らせる）。
 fn collecting(found: usize, current: &str) -> ProgressInfo {
     ProgressInfo {
         total_items: found,
