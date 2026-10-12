@@ -32,6 +32,13 @@
 //! を呼ぶ。消費するのは `Shift` 併用のその 6 キーだけで、`Alt+←` / `Alt+→`（履歴移動）は
 //! `Shift` の有無で区別される——プレビューのレーンでは従来どおり素通し（EDIT は何もしない）。
 //!
+//! # 詳細タブのタグのチップ（#2611）
+//!
+//! 詳細タブには EDIT が無く、フォーカスはホスト自身が持つ。そこでは `←` `→` `Home` `End` で
+//! チップを選び、`Enter` で押し、`Delete` で「×」を押す。消費するのは [`PreviewBodyState::chips`]
+//! が真（詳細タブでキーで選べるチップがある）の間だけ、`Delete` は選択中が「×」付きのときだけで、
+//! テキスト・画像の表示中は従来どおり素通し（#1379）。`Ctrl` 併用は別の chord なので奪わない。
+//!
 //! # 検索の入力欄はグローバル段より手前で打ち切る
 //!
 //! 入力欄は**テキストを打つ場所**なので、`KeyEventFilter` はここを
@@ -42,15 +49,17 @@
 use super::KeyboardStateProvider;
 use crate::presentation::components::menu;
 use crate::presentation::components::preview_host::block_selection::BlockStep;
+use crate::presentation::components::preview_host::info_view::ChipStep;
 use crate::presentation::components::preview_host::{
-    ImageOp, NFPV_BLOCK_STEP, NFPV_CLEAR_BLOCK, NFPV_CLOSE_FIND, NFPV_FIND_NEXT, NFPV_FIND_PREV,
-    NFPV_IMAGE_OP, NFPV_OPEN_FIND, NFPV_SELECT_ALL,
+    ImageOp, NFPV_BLOCK_STEP, NFPV_CHIP_ACTIVATE, NFPV_CHIP_REMOVE, NFPV_CHIP_STEP,
+    NFPV_CLEAR_BLOCK, NFPV_CLOSE_FIND, NFPV_FIND_NEXT, NFPV_FIND_PREV, NFPV_IMAGE_OP,
+    NFPV_OPEN_FIND, NFPV_SELECT_ALL,
 };
 use crate::presentation::keyboard::constants::{KEY_A, KEY_C, KEY_SLASH};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_OEM_4, VK_OEM_6, VK_RETURN, VK_RIGHT, VK_TAB,
-    VK_UP,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_OEM_4, VK_OEM_6, VK_RETURN,
+    VK_RIGHT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
 
@@ -68,6 +77,11 @@ pub struct PreviewBodyState {
     pub find_open: bool,
     /// 矩形選択があるか（＝`Ctrl+C`・`Esc` をこのレーンで消費するか、#2003）。
     pub block_selected: bool,
+    /// 詳細タブでタグのチップが 1 つ以上キーで選べるか（＝`←` `→` `Home` `End` `Enter` を
+    /// 消費するか、#2611）。
+    pub chips: bool,
+    /// 選んでいるチップが「×」付きか（＝`Delete` を消費するか、#2611）。
+    pub chip_removable: bool,
 }
 
 /// プレビューペインにフォーカスがあるときのキー処理。
@@ -94,6 +108,24 @@ impl PreviewKeyHandler {
         state: PreviewBodyState,
         provider: &dyn KeyboardStateProvider,
     ) -> bool {
+        // 詳細タブのタグのチップ（#2611）。詳細タブには EDIT が無くフォーカスはホスト自身なので、
+        // `←` `→` `Home` `End` `Enter` `Delete` はここへ届く。**チップが無い（テキスト・画像表示や
+        // タグ欄なし）ときは消費しない**（#1379）。`Delete` は選んでいるチップが「×」付きのときだけ。
+        if !ctrl_pressed && state.chips {
+            let msg = match vkey {
+                v if v == VK_LEFT.0 => Some((NFPV_CHIP_STEP, ChipStep::Prev.to_wparam())),
+                v if v == VK_RIGHT.0 => Some((NFPV_CHIP_STEP, ChipStep::Next.to_wparam())),
+                v if v == VK_HOME.0 => Some((NFPV_CHIP_STEP, ChipStep::First.to_wparam())),
+                v if v == VK_END.0 => Some((NFPV_CHIP_STEP, ChipStep::Last.to_wparam())),
+                v if v == VK_RETURN.0 => Some((NFPV_CHIP_ACTIVATE, 0)),
+                v if v == VK_DELETE.0 && state.chip_removable => Some((NFPV_CHIP_REMOVE, 0)),
+                _ => None,
+            };
+            if let Some((msg, wparam)) = msg {
+                provider.send_message(host_hwnd, msg, WPARAM(wparam), LPARAM(0));
+                return true;
+            }
+        }
         // `/` で検索バーを開く。`Ctrl+/` は別物なので通す。
         //
         // **探す本文が無いときは消費しない。** 画像や PDF を映している間に握り潰すと、
@@ -293,6 +325,8 @@ mod tests {
                 shows_image: false,
                 find_open,
                 block_selected: false,
+                chips: false,
+                chip_removable: false,
             },
         )
     }
@@ -307,6 +341,8 @@ mod tests {
                 shows_image: true,
                 find_open: false,
                 block_selected: false,
+                chips: false,
+                chip_removable: false,
             },
         )
     }
@@ -321,6 +357,8 @@ mod tests {
                 shows_image: false,
                 find_open,
                 block_selected: true,
+                chips: false,
+                chip_removable: false,
             },
         )
     }
@@ -339,6 +377,8 @@ mod tests {
             shows_image: false,
             find_open: false,
             block_selected: false,
+            chips: false,
+            chip_removable: false,
         }
     }
 
@@ -500,6 +540,8 @@ mod tests {
             shows_image: true,
             find_open: false,
             block_selected: false,
+            chips: false,
+            chip_removable: false,
         };
         for vkey in [
             VK_UP.0, VK_DOWN.0, VK_LEFT.0, VK_RIGHT.0, VK_HOME.0, VK_END.0,
@@ -574,6 +616,73 @@ mod tests {
     fn plain_c_and_ctrl_c_without_a_block_reach_the_edit() {
         assert_eq!(block(KEY_C, false, false), (false, vec![]));
         assert_eq!(image(KEY_C, true), (false, vec![]));
+    }
+
+    /// 詳細タブでチップが選べる状態（#2611）。
+    fn chips_state(chip_removable: bool) -> PreviewBodyState {
+        PreviewBodyState {
+            shows_text: false,
+            shows_image: false,
+            find_open: false,
+            block_selected: false,
+            chips: true,
+            chip_removable,
+        }
+    }
+
+    /// チップがあるあいだ `←` `→` `Home` `End` `Enter` を消費し、**`wparam` まで**正しく送る
+    /// （4 つは同じメッセージ ID で値だけが違う）。チップが無い表示（テキスト・画像）では
+    /// 消費せず、`Ctrl` 併用も奪わない。
+    #[test]
+    fn chip_keys_are_consumed_only_while_chips_are_shown() {
+        for (vkey, step) in [
+            (VK_LEFT.0, ChipStep::Prev),
+            (VK_RIGHT.0, ChipStep::Next),
+            (VK_HOME.0, ChipStep::First),
+            (VK_END.0, ChipStep::Last),
+        ] {
+            assert_eq!(
+                body_in(vkey, false, chips_state(false)),
+                (true, vec![Sent::Other(NFPV_CHIP_STEP, step.to_wparam())]),
+                "vkey={vkey:#x}"
+            );
+            assert_eq!(
+                body_in(vkey, true, chips_state(true)),
+                (false, vec![]),
+                "Ctrl 併用 vkey={vkey:#x}"
+            );
+            assert_eq!(body(vkey, false, false), (false, vec![]), "テキスト表示");
+            assert_eq!(image(vkey, false), (false, vec![]), "画像表示");
+        }
+        assert_eq!(
+            body_in(VK_RETURN.0, false, chips_state(false)),
+            (true, vec![Sent::Other(NFPV_CHIP_ACTIVATE, 0)])
+        );
+        assert_eq!(
+            body_in(VK_RETURN.0, true, chips_state(true)),
+            (false, vec![])
+        );
+        assert_eq!(body(VK_RETURN.0, false, false), (false, vec![]));
+        assert_eq!(image(VK_RETURN.0, false), (false, vec![]));
+    }
+
+    /// `Delete` は選んでいるチップが「×」付きのときだけ消費する。「×」の無いチップで握り潰すと
+    /// 何も起きないのにキーだけ消える（#1379）。
+    #[test]
+    fn delete_removes_only_a_removable_chip() {
+        assert_eq!(
+            body_in(VK_DELETE.0, false, chips_state(true)),
+            (true, vec![Sent::Other(NFPV_CHIP_REMOVE, 0)])
+        );
+        assert_eq!(
+            body_in(VK_DELETE.0, false, chips_state(false)),
+            (false, vec![])
+        );
+        assert_eq!(
+            body_in(VK_DELETE.0, true, chips_state(true)),
+            (false, vec![])
+        );
+        assert_eq!(body(VK_DELETE.0, false, false), (false, vec![]));
     }
 
     #[test]
