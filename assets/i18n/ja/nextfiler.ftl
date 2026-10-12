@@ -2237,8 +2237,7 @@ progress-operation-find-duplicates = 重複ファイルを探しています...
 duplicate-scan-progress = {$count} 個のファイルを調べています...
 toast-duplicates-none = 重複するファイルは見つかりませんでした
 # 条件付き削除（#2240）。一致するものが無かったときは確認の代わりにこれを出す。
-toast-copy-nothing-matched = 条件に一致するファイルが無かったため、何もコピーしませんでした
-toast-move-nothing-matched = 条件に一致するファイルが無かったため、何も移動しませんでした
+toast-transfer-nothing-matched = 条件に一致するファイルはありませんでした
 toast-filtered-delete-none = 保存したフィルターに一致するファイルはありませんでした{ $skipped ->
     [0] {""}
    *[other] { " " }（読み取れなかったフォルダーとリンク { $skipped } か所は調べていません）

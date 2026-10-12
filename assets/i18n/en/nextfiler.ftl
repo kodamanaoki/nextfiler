@@ -2249,8 +2249,7 @@ progress-operation-find-duplicates = Looking for duplicate files...
 duplicate-scan-progress = Examined {$count} file(s)...
 toast-duplicates-none = No duplicate files were found
 # Filtered delete (#2240). Shown instead of a confirmation when nothing matched.
-toast-copy-nothing-matched = No files matched the condition, so nothing was copied
-toast-move-nothing-matched = No files matched the condition, so nothing was moved
+toast-transfer-nothing-matched = No files matched the condition
 toast-filtered-delete-none = No files matched the saved filter{ $skipped ->
     [0] {""}
    *[other] { " " }({ $skipped } unreadable folder(s) or link(s) were not checked)

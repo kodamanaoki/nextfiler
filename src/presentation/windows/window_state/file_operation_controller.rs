@@ -521,12 +521,10 @@ impl FileOperationController {
             if report.unfinished.is_empty() && report.nothing_matched {
                 if let Some(toast) = &mut state.ui.toast_manager {
                     use crate::presentation::components::toast_notification::ToastOptions;
-                    let message = if pending.is_move {
-                        crate::fl!("toast-move-nothing-matched")
-                    } else {
-                        crate::fl!("toast-copy-nothing-matched")
-                    };
-                    toast.show(ToastOptions::info(message));
+                    // トーストは 1 行で幅が限られる（480px で末尾が省略される）ので、動詞を載せず短く言う。
+                    toast.show(ToastOptions::info(crate::fl!(
+                        "toast-transfer-nothing-matched"
+                    )));
                 }
             } else {
                 super::TransferReportController::on_transfer_complete(window, pending, report);
