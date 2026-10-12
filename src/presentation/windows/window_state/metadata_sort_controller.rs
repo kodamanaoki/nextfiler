@@ -201,6 +201,26 @@ impl MetadataSortController {
         }
     }
 
+    /// 全タブの飛行中の走査を取り消し、[`ensure_metadata_scan`](Self::ensure_metadata_scan) で
+    /// 投入し直す。窓ハンドルの確定直後（`notifier.set_hwnd` の後）に 1 度だけ呼ぶ。
+    ///
+    /// 完了通知は窓ハンドルが確定する前だと黙って捨てられる（`notify_metadata_scanned` は
+    /// HWND=0 で何もしない）。起動時は保存済みのメタデータ並べ替え（#1385）の初期列挙と、
+    /// メタデータ条件のタグルール（#2578）のテーマ適用がどちらも確定前に走査を出すので、
+    /// 小さいフォルダーだと確定前に完了して通知が失われ、`Tab.metadata_scan` が埋まったまま
+    /// 以降の投入も止まる（#2578 の実機検証で、起動時に復元したタブのバッジが出ない回として
+    /// 観測）。確定後に出し直せば必ず届く。
+    pub(crate) fn resubmit_all_scans(state: &mut WindowState) {
+        for pane_index in 0..state.ui.pane_manager.panes.len() {
+            for tab_index in 0..state.ui.pane_manager.panes[pane_index].tabs.len() {
+                let jm = state.services.job_manager.as_ref();
+                let tab = &mut state.ui.pane_manager.panes[pane_index].tabs[tab_index];
+                Self::cancel_slot(&mut tab.metadata_scan, jm);
+                Self::ensure_metadata_scan(state, pane_index, tab_index);
+            }
+        }
+    }
+
     /// 待ちのパターンマーク（#2578）が置かれた場所と今の場所が違えば捨てる。
     ///
     /// 待ちはモデルの差し替え（同じフォルダーの再列挙）では捨てないので、移動した後に残った待ちを
@@ -1491,6 +1511,26 @@ mod tests {
             f.tab().metadata_scan.is_some(),
             "色表を組んだ直後に走査を起こし直す"
         );
+        f.probe.open_gate();
+        wait_until_jobs_idle(&f.state);
+    }
+
+    /// 窓ハンドル確定後の出し直しは、確定前に出た飛行中の走査を取り消して新しい走査を出す
+    /// （確定前の走査の完了通知は捨てられうるので、それを待ち続けない）。
+    ///
+    /// 落ちる条件: 飛行中の走査があると `ensure` が何もせず戻るので、取り消さずに `ensure` だけを
+    /// 呼ぶと古い（通知の届かない）走査が残る。
+    #[test]
+    fn resubmit_all_scans_replaces_scans_started_before_the_window_was_ready() {
+        let mut f = Fixture::new(vec![file("a.txt", 10), file("b.txt", 20)], &[], true);
+        set_metadata_rule(&mut f, "");
+        MetadataSortController::ensure_metadata_scan(&mut f.state, 0, 0);
+        let before = f.tab().metadata_scan.expect("前提: 走査が飛行中");
+
+        MetadataSortController::resubmit_all_scans(&mut f.state);
+
+        let after = f.tab().metadata_scan.expect("出し直した走査が飛行中");
+        assert_ne!(after, before, "確定前の走査を新しい走査で置き換える");
         f.probe.open_gate();
         wait_until_jobs_idle(&f.state);
     }

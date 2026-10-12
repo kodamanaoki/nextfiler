@@ -322,6 +322,13 @@ impl MainWindow {
                 crate::presentation::windows::window_state::OverlayController::refresh_all_panes(
                     state,
                 );
+                // メタデータ全件走査（#1385 / #2578）も同じ理由で出し直す。保存済みのメタデータ
+                // 並べ替えの初期列挙と、メタデータ条件のタグルールのテーマ適用（上の
+                // `apply_theme_all`）は HWND 確定前に走査を出しており、小さいフォルダーだと確定前に
+                // 完了して通知が捨てられ、`Tab.metadata_scan` が埋まったまま以降の投入も止まる。
+                crate::presentation::windows::window_state::MetadataSortController::resubmit_all_scans(
+                    state,
+                );
                 // 初期表示フォルダーの監視を装着する (#536)。WM_CREATE での初期列挙は
                 // `handle_list_dir_complete` を通らないため、HWND 確定後にここで全ペインへ張る。
                 DirWatcherController::reattach_all_watchers(state, handle);
