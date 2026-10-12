@@ -634,6 +634,7 @@ cmd-toggle-held-filter = フィルターの保持を切り替え
 cmd-toggle-held-filter-scope = 保持フィルターを操作にも適用するかを切り替え
 cmd-view-preview = プレビューの表示切替
 cmd-view-info-pane = 詳細ペインの表示切替
+cmd-view-switch-side-pane-tab = サイドペインのタブ切替（詳細／プレビュー）
 cmd-preview-encoding = プレビューの文字コードを指定
 cmd-preview-load-full = プレビュー本文をすべて読み込む
 cmd-preview-load-excluded = 除外したファイルをプレビューに読み込む

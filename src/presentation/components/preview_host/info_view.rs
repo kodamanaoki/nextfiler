@@ -10,8 +10,8 @@ use crate::domain::config::SidePaneTab;
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    DeleteObject, Ellipse, FillRect, GetDC, GetStockObject, HDC, HGDIOBJ, NULL_PEN, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DeleteObject, Ellipse, FillRect, GetDC, GetStockObject, HBRUSH, HDC, HGDIOBJ, NULL_PEN,
+    ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 
 /// 詳細タブに描く内容。i18n 済みの文字列だけを持ち、ホストは受け取ったまま描く
@@ -216,6 +216,66 @@ pub(super) fn chip_at(layout: &[ChipRect], x: i32, y: i32) -> Option<ChipRect> {
         .copied()
 }
 
+/// キーボードで選べるチップ（#2611）。配置のうち `Open` と `Add` だけを並び順で残す——
+/// 「×」は本体と同じチップの右半分なので別の停止点にしない（`Delete` で外す）。
+/// 収まらず配置から落ちたチップは、マウスと同じくキーでも選べない。
+pub(super) fn chip_stops(layout: &[ChipRect]) -> Vec<ChipRect> {
+    layout
+        .iter()
+        .filter(|c| !matches!(c.kind, ChipKind::Remove(_)))
+        .copied()
+        .collect()
+}
+
+/// チップの選択を 1 歩動かす操作（#2611）。`NFPV_CHIP_STEP` の `wparam` に載せる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChipStep {
+    /// 1 つ前へ（`←`）。
+    Prev,
+    /// 1 つ次へ（`→`）。
+    Next,
+    /// 先頭へ（`Home`）。
+    First,
+    /// 末尾（「＋」）へ（`End`）。
+    Last,
+}
+
+impl ChipStep {
+    /// `wparam` へ載せる順（[`Self::from_wparam`] と対）。**並べ替えると私有メッセージの
+    /// 意味が変わる**ので、足すときは末尾へ足す（`ImageOp` と同じ流儀）。
+    const ALL: [ChipStep; 4] = [
+        ChipStep::Prev,
+        ChipStep::Next,
+        ChipStep::First,
+        ChipStep::Last,
+    ];
+
+    /// 私有メッセージの `wparam` へ載せる値。
+    pub fn to_wparam(self) -> usize {
+        Self::ALL.iter().position(|&s| s == self).unwrap_or(0)
+    }
+
+    /// `wparam` から戻す。範囲外は `None`（知らない値では何もしない）。
+    pub fn from_wparam(wparam: usize) -> Option<Self> {
+        Self::ALL.get(wparam).copied()
+    }
+}
+
+/// 選択中のチップ `cur`（`len` 個の停止点のうち）を `step` だけ動かした先。**端で止まる**
+/// （折り返さない）。`len == 0` なら 0。`cur` が範囲外でも先に範囲内へ丸める。
+pub(super) fn step_chip_focus(cur: usize, len: usize, step: ChipStep) -> usize {
+    let Some(last) = len.checked_sub(1) else {
+        return 0;
+    };
+    let cur = cur.min(last);
+    match step {
+        ChipStep::Prev => cur.saturating_sub(1),
+        ChipStep::Next => (cur + 1).min(last),
+        ChipStep::First => 0,
+        ChipStep::Last => last,
+    }
+}
+
 /// 詳細の描画領域（本体の内側）。描画と当たり判定が同じ矩形を引く。
 fn info_area(client: &RECT, state: &HostState) -> RECT {
     let body = body_client(client, state.dpi);
@@ -281,16 +341,15 @@ unsafe fn tag_section_layout(
     }
 }
 
-/// クライアント座標 `(x, y)` が当たるチップ（詳細タブでタグのセクションがあるときだけ）。
+/// 詳細タブのタグのチップの配置（詳細タブでタグのセクションがあるときだけ `Some`）。
 ///
 /// 描画と同じ [`tag_section_layout`] を引く。測るのに DC が要るので `hwnd` から一時的に取る。
-pub(super) unsafe fn chip_hit(
+/// 当たり判定（[`chip_at`]）とキーボード操作（[`chip_stops`]）の共通の源。
+pub(super) unsafe fn chip_layout(
     hwnd: HWND,
     client: &RECT,
     state: &HostState,
-    x: i32,
-    y: i32,
-) -> Option<ChipRect> {
+) -> Option<Vec<ChipRect>> {
     if state.tab != SidePaneTab::Details {
         return None;
     }
@@ -307,7 +366,7 @@ pub(super) unsafe fn chip_hit(
             SelectObject(hdc, old);
         }
         ReleaseDC(Some(hwnd), hdc);
-        chip_at(&layout.chips, x, y)
+        Some(layout.chips)
     }
 }
 
@@ -431,7 +490,9 @@ pub(super) unsafe fn draw_tab_strip(hdc: HDC, client: &RECT, state: &HostState) 
 }
 
 /// 詳細タブの本体（見出し＋ラベル/値の二列＋タグのセクション）を描く。内容（画像・本文）は描かない。
-pub(super) unsafe fn draw_info(hdc: HDC, client: &RECT, state: &HostState) {
+///
+/// `focused`: ホスト自身にフォーカスがあるか。真のとき、キーで選んでいるチップに太い枠を描く（#2611）。
+pub(super) unsafe fn draw_info(hdc: HDC, client: &RECT, state: &HostState, focused: bool) {
     let Some(info) = state.info.as_ref() else {
         return;
     };
@@ -451,7 +512,7 @@ pub(super) unsafe fn draw_info(hdc: HDC, client: &RECT, state: &HostState) {
         );
         if let Some(section) = info.tags.as_ref() {
             let old = state.fonts.ui.map(|f| SelectObject(hdc, HGDIOBJ(f.0)));
-            draw_tag_section(hdc, &area, state, info, section);
+            draw_tag_section(hdc, &area, state, info, section, focused);
             if let Some(old) = old {
                 SelectObject(hdc, old);
             }
@@ -460,12 +521,17 @@ pub(super) unsafe fn draw_info(hdc: HDC, client: &RECT, state: &HostState) {
 }
 
 /// タグのセクション（見出し・チップ）を描く。配置は [`tag_section_layout`]（当たり判定と共通）。
+///
+/// `focused` が真なら、キーで選んでいるチップ（[`chip_stops`] の `chip_focus` 番目）の外周を
+/// `colors.text` の 2px で囲む。通常の枠は 1px の `colors.border` なので、色の差が潰れる
+/// ハイコントラストでも太さで区別できる。
 unsafe fn draw_tag_section(
     hdc: HDC,
     area: &RECT,
     state: &HostState,
     info: &InfoView,
     section: &InfoTagSection,
+    focused: bool,
 ) {
     unsafe {
         let layout = tag_section_layout(hdc, area, state, info, section);
@@ -501,43 +567,44 @@ unsafe fn draw_tag_section(
             text_at(&section.none_label, &rc, colors.muted, left_align);
         }
         let border = CreateSolidBrush(colors.border);
-        // 1px の枠（上下左右の 4 辺）。
-        let frame = |rc: &RECT| {
+        // `t` px の枠（上下左右の 4 辺、`rc` の内側へ）。
+        let frame_with = |rc: &RECT, brush: HBRUSH, t: i32| {
             for edge in [
                 RECT {
-                    bottom: rc.top + 1,
+                    bottom: rc.top + t,
                     ..*rc
                 },
                 RECT {
-                    top: rc.bottom - 1,
+                    top: rc.bottom - t,
                     ..*rc
                 },
                 RECT {
-                    right: rc.left + 1,
+                    right: rc.left + t,
                     ..*rc
                 },
                 RECT {
-                    left: rc.right - 1,
+                    left: rc.right - t,
                     ..*rc
                 },
             ] {
-                FillRect(hdc, &edge, border);
+                FillRect(hdc, &edge, brush);
             }
+        };
+        let frame = |rc: &RECT| frame_with(rc, border, 1);
+        // 枠は「×」を含むチップ全体を囲む（本体の右隣に「×」が続く）。
+        let whole = |chip: &ChipRect| match chip.kind {
+            ChipKind::Open(i) if section.tags[i].removable => RECT {
+                right: chip.rect.right + m.remove_w,
+                ..chip.rect
+            },
+            _ => chip.rect,
         };
         for chip in &layout.chips {
             let rc = chip.rect;
             match chip.kind {
                 ChipKind::Open(i) => {
                     let tag = &section.tags[i];
-                    // 枠は「×」を含むチップ全体を囲む（本体の右隣に「×」が続く）。
-                    frame(&RECT {
-                        right: if tag.removable {
-                            rc.right + m.remove_w
-                        } else {
-                            rc.right
-                        },
-                        ..rc
-                    });
+                    frame(&whole(chip));
                     let mut text_left = rc.left + m.pad;
                     if let Some(color) = tag.color {
                         let dot_top = rc.top + (rc.bottom - rc.top - m.dot) / 2;
@@ -574,6 +641,14 @@ unsafe fn draw_tag_section(
                     frame(&rc);
                     text_at(&section.add_label, &rc, colors.text, DT_CENTER);
                 }
+            }
+        }
+        if focused {
+            let stops = chip_stops(&layout.chips);
+            if let Some(stop) = stops.get(state.chip_focus.min(stops.len().saturating_sub(1))) {
+                let ring = CreateSolidBrush(colors.text);
+                frame_with(&whole(stop), ring, 2);
+                let _ = DeleteObject(HGDIOBJ(ring.0));
             }
         }
         let _ = DeleteObject(HGDIOBJ(border.0));
@@ -760,6 +835,258 @@ mod tests {
         assert_eq!(layout.len(), 1);
         assert_eq!(layout[0].kind, ChipKind::Add);
         assert!(layout[0].rect.left >= a.left + 50, "文言の右に置く");
+    }
+
+    /// 「×」の半分は停止点に混ざらず、「＋」は常に末尾に残る。混ざると `←` `→` が同じチップの
+    /// 本体と「×」を別々に止まり、「×」の上で `Enter` が効かなくなる。
+    #[test]
+    fn chip_stops_skip_remove_halves_and_keep_add_last() {
+        let a = area(400, 400);
+        let layout = tag_chip_layout(&a, 96, a.top, 0, &[(60, true), (60, false), (60, true)], 10);
+        assert!(
+            layout.iter().any(|c| matches!(c.kind, ChipKind::Remove(_))),
+            "前提: 配置には × がある"
+        );
+        let kinds: Vec<ChipKind> = chip_stops(&layout).iter().map(|c| c.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ChipKind::Open(0),
+                ChipKind::Open(1),
+                ChipKind::Open(2),
+                ChipKind::Add
+            ]
+        );
+        // タグが無くても「＋」だけは選べる。
+        let empty = tag_chip_layout(&a, 96, a.top, 50, &[], 10);
+        assert_eq!(
+            chip_stops(&empty)
+                .iter()
+                .map(|c| c.kind)
+                .collect::<Vec<_>>(),
+            vec![ChipKind::Add]
+        );
+    }
+
+    /// 端で折り返さない・範囲外を返さない・空では 0。`wparam` の往復も確かめる。
+    #[test]
+    fn step_chip_focus_stops_at_both_ends() {
+        use ChipStep::{First, Last, Next, Prev};
+        assert_eq!(step_chip_focus(0, 3, Prev), 0, "先頭の前は先頭");
+        assert_eq!(step_chip_focus(2, 3, Next), 2, "末尾の次は末尾");
+        assert_eq!(step_chip_focus(1, 3, Prev), 0);
+        assert_eq!(step_chip_focus(1, 3, Next), 2);
+        assert_eq!(step_chip_focus(2, 3, First), 0);
+        assert_eq!(step_chip_focus(0, 3, Last), 2);
+        assert_eq!(step_chip_focus(9, 3, Prev), 1, "範囲外は丸めてから動かす");
+        assert_eq!(step_chip_focus(9, 3, Next), 2);
+        for step in [Prev, Next, First, Last] {
+            assert_eq!(step_chip_focus(5, 0, step), 0, "空なら 0: {step:?}");
+            assert_eq!(ChipStep::from_wparam(step.to_wparam()), Some(step));
+        }
+        assert_eq!(ChipStep::from_wparam(ChipStep::ALL.len()), None);
+        assert_eq!(ChipStep::from_wparam(usize::MAX), None);
+    }
+
+    const TEST_COLORS: crate::presentation::components::preview_host::PreviewColors =
+        crate::presentation::components::preview_host::PreviewColors {
+            bg: COLORREF(0x00FF_FFFF),
+            text: COLORREF(0x0000_00FF),
+            muted: COLORREF(0x0080_8080),
+            border: COLORREF(0x0000_FF00),
+            warning: COLORREF(0x0000_80FF),
+            dark: false,
+        };
+
+    /// 詳細タブでタグ（1 件目は「×」付き、2 件目は無し）と「＋」を出したホストと、その親窓。
+    /// パレットは OS のハイコントラストを拾わないよう直接与える。
+    fn details_host_with_two_tags() -> (
+        HWND,
+        crate::presentation::components::preview_host::PreviewHost,
+    ) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        use windows::core::w;
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("message-only な親ウィンドウ");
+        let mut host =
+            crate::presentation::components::preview_host::PreviewHost::create(parent, TEST_COLORS)
+                .expect("プレビューホスト");
+        let tag = |id: &str, name: &str, removable: bool| InfoTag {
+            id: id.into(),
+            name: name.into(),
+            color: None,
+            removable,
+        };
+        host.set_info(Some(InfoView {
+            title: "t".into(),
+            rows: vec![],
+            tags: Some(InfoTagSection {
+                heading: "Tags".into(),
+                none_label: "none".into(),
+                add_label: "+".into(),
+                tags: vec![tag("a", "alpha", true), tag("b", "beta", false)],
+            }),
+        }));
+        host.set_tab(SidePaneTab::Details);
+        (parent, host)
+    }
+
+    /// 選択中の停止点の解決。「×」の矩形は removable なタグの `Open(i)` のときだけ付く。
+    #[test]
+    fn selected_chip_resolves_the_remove_half_only_for_removable_tags() {
+        use crate::presentation::components::preview_host::{chip_key_state, selected_chip};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let (parent, mut host) = details_host_with_two_tags();
+        let hwnd = host.hwnd;
+        // クライアント矩形から配置を測るので、実寸を与える。
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::MoveWindow(hwnd, 0, 0, 300, 600, false)
+                .expect("サイズ変更");
+        }
+        let state = unsafe { &mut *host.state };
+        for (focus, kind, remove, keys) in [
+            (
+                0,
+                ChipKind::Open(0),
+                Some(ChipKind::Remove(0)),
+                (true, true),
+            ),
+            (1, ChipKind::Open(1), None, (true, false)),
+            (2, ChipKind::Add, None, (true, false)),
+        ] {
+            state.chip_focus = focus;
+            let (stop, rm) = unsafe { selected_chip(hwnd, state) }.expect("停止点");
+            assert_eq!(stop.kind, kind, "focus={focus}");
+            assert_eq!(rm.map(|r| r.kind), remove, "focus={focus}");
+            assert_eq!(
+                unsafe { chip_key_state(hwnd, state) },
+                keys,
+                "focus={focus}"
+            );
+        }
+        host.set_tab(SidePaneTab::Preview);
+        let state = unsafe { &*host.state };
+        assert_eq!(unsafe { chip_key_state(hwnd, state) }, (false, false));
+        drop(host);
+        let _ = unsafe { DestroyWindow(parent) };
+    }
+
+    /// フォーカス枠の画素。フォーカスあり: 選択チップの外周 2px が `text` 色で、**他のチップには
+    /// 描かない**。なし: 外周 1px が `border` 色で、2px 目は `text` 色でない（太さで区別できる）。
+    #[test]
+    fn the_selected_chip_gets_a_two_pixel_text_colored_ring_only_while_focused() {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let colors = TEST_COLORS;
+        let (parent, host) = details_host_with_two_tags();
+        let client = client(300, 600);
+        let state = unsafe { &mut *host.state };
+        let layout = unsafe { chip_layout(host.hwnd, &client, state) }.expect("チップの配置");
+        let stops = chip_stops(&layout);
+        assert_eq!(
+            stops.iter().map(|c| c.kind).collect::<Vec<_>>(),
+            [ChipKind::Open(0), ChipKind::Open(1), ChipKind::Add]
+        );
+
+        // 各停止点の（左辺 1px 目・2px 目、上辺 1px 目・2px 目）。
+        let mut pixels = |focus: usize, focused: bool| -> Vec<[COLORREF; 4]> {
+            state.chip_focus = focus;
+            unsafe {
+                let screen = GetDC(None);
+                let dc = CreateCompatibleDC(Some(screen));
+                let bmp = CreateCompatibleBitmap(screen, 300, 600);
+                let old = SelectObject(dc, HGDIOBJ(bmp.0));
+                let bg = CreateSolidBrush(colors.bg);
+                FillRect(dc, &client, bg);
+                let _ = DeleteObject(HGDIOBJ(bg.0));
+                draw_info(dc, &client, state, focused);
+                let got = stops
+                    .iter()
+                    .map(|s| {
+                        let (mid_x, mid_y) = center(&s.rect);
+                        [
+                            GetPixel(dc, s.rect.left, mid_y),
+                            GetPixel(dc, s.rect.left + 1, mid_y),
+                            GetPixel(dc, mid_x, s.rect.top),
+                            GetPixel(dc, mid_x, s.rect.top + 1),
+                        ]
+                    })
+                    .collect();
+                SelectObject(dc, old);
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = DeleteDC(dc);
+                ReleaseDC(None, screen);
+                got
+            }
+        };
+        for focus in [0, 1, 2] {
+            let got = pixels(focus, true);
+            for (i, px) in got.iter().enumerate() {
+                if i == focus {
+                    assert_eq!(
+                        *px, [colors.text; 4],
+                        "focus={focus}: 選択チップは外周 2px が text 色"
+                    );
+                } else {
+                    assert_eq!(
+                        px[0], colors.border,
+                        "focus={focus}: チップ {i} の左辺 1px 目"
+                    );
+                    assert_eq!(
+                        px[2], colors.border,
+                        "focus={focus}: チップ {i} の上辺 1px 目"
+                    );
+                    assert_ne!(
+                        px[1], colors.text,
+                        "focus={focus}: チップ {i} の左辺 2px 目"
+                    );
+                    assert_ne!(
+                        px[3], colors.text,
+                        "focus={focus}: チップ {i} の上辺 2px 目"
+                    );
+                }
+            }
+        }
+        for (i, px) in pixels(1, false).iter().enumerate() {
+            assert_eq!(
+                px[0], colors.border,
+                "フォーカスなし: チップ {i} の左辺 1px 目"
+            );
+            assert_eq!(
+                px[2], colors.border,
+                "フォーカスなし: チップ {i} の上辺 1px 目"
+            );
+            assert_ne!(
+                px[1], colors.text,
+                "フォーカスなし: チップ {i} の左辺 2px 目"
+            );
+            assert_ne!(
+                px[3], colors.text,
+                "フォーカスなし: チップ {i} の上辺 2px 目"
+            );
+        }
+        drop(host);
+        let _ = unsafe { DestroyWindow(parent) };
     }
 
     #[test]

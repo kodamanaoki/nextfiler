@@ -742,6 +742,9 @@ impl StatusUiController {
             // ホットパスへ入れて安全なのは `LayoutState` の bool を 1 つ読むだけだからで、
             // config も FS も触らない。
             tree_visible: state.ui.layout_state.show_tree_view,
+            // サイドペインが開いている（#2611）。`tree_visible` と同じく `enabled` の述語
+            // （`switch-side-pane-tab`）が見るので、ここで埋めないとパレットに一度も出ない。
+            side_pane_open: state.ui.layout_state.preview_visible,
             // ここから下は純粋にチェック表示だけのトグル（#1266）。`enabled` の述語が見ないので
             // 既定のまま残す（上のコメントの理由）。アイコンサイズ段（#883）とグループ表示の
             // 基準（#880）も同じ扱い。
@@ -1073,6 +1076,30 @@ mod tests {
                 command.name,
                 hits.len()
             );
+        }
+    }
+
+    /// `switch-side-pane-tab`（#2611）は、サイドペインを開いているときホットパスの文脈で
+    /// コマンドパレットの候補に出る（閉じていれば出ない）。`side_pane_open` を `command_context`
+    /// で埋め忘れると、既定キーの無いこのコマンドは `[keybindings]` 以外から届かなくなる。
+    #[test]
+    fn switch_side_pane_tab_reaches_the_palette_only_while_the_pane_is_open() {
+        use crate::presentation::command_registry::{self, PaletteTarget};
+        use crate::presentation::components::menu::IDM_VIEW_SWITCH_SIDE_PANE_TAB;
+
+        let listed = |state: &WindowState| {
+            let ctx = StatusUiController::command_context(state);
+            command_registry::palette_candidates("switch-side-pane-tab", &ctx, &[])
+                .iter()
+                .any(|e| e.target == PaletteTarget::Builtin(IDM_VIEW_SWITCH_SIDE_PANE_TAB))
+        };
+        let mut state = create_test_state();
+        state.ui.layout_state.preview_visible = false;
+        assert!(!listed(&state), "閉じているときは候補に出ない");
+        for tab in [SidePaneTab::Preview, SidePaneTab::Details] {
+            state.ui.layout_state.preview_visible = true;
+            state.ui.layout_state.side_pane_tab = tab;
+            assert!(listed(&state), "開いているとき（{tab:?}）は候補に出る");
         }
     }
 

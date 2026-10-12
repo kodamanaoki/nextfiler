@@ -407,6 +407,11 @@ dispatch_commands! {
         );
     }
 
+    menu::IDM_VIEW_SWITCH_SIDE_PANE_TAB => {
+        // 開いているサイドペインのタブだけを入れ替える（#2611）。タブ帯のクリックと同じ本体。
+        crate::presentation::windows::window_state::PreviewController::switch_tab(state, window);
+    }
+
     menu::IDM_PREVIEW_ENCODING => {
         // プレビュー中のテキストを別の文字コードで読み直す（#1361）。押した時点の内容で候補の
         // ポップアップを組み、選ばれた文字コードで保持済みのバイト列を復号し直す。

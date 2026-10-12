@@ -341,6 +341,10 @@ pub struct CommandContext {
     /// 詳細ペインを表示している（`IDM_VIEW_INFO_PANE`、#1507）。ペインが開いていて、かつ
     /// 詳細タブを映しているときだけ真。
     pub info_pane_visible: bool,
+    /// サイドペインが開いている（タブはどちらでもよい、#2611）。チェック表示用の上の 2 つと
+    /// 違い**`enabled` の述語**（`switch-side-pane-tab`）が見るので、`tree_visible` と同じく
+    /// ホットパスの `command_context` でも埋める（`LayoutState` の bool を読むだけ）。
+    pub side_pane_open: bool,
     /// アクティブコンテンツペインのグリッドアイコンサイズ段（#883）。表示メニューの
     /// 「中/大/特大アイコン」はこの 1 つの値からラジオ的に**どれか 1 つだけ**チェックする
     /// （3 つを別々の bool にすると、同時に 2 つチェックが付く状態を型で許してしまう）。
@@ -677,6 +681,10 @@ fn is_preview_visible(ctx: &CommandContext) -> bool {
 /// 詳細ペイン表示中（`IDM_VIEW_INFO_PANE`、#1507）。
 fn is_info_pane_visible(ctx: &CommandContext) -> bool {
     ctx.info_pane_visible
+}
+/// サイドペインが開いている（タブはどちらでもよい。`IDM_VIEW_SWITCH_SIDE_PANE_TAB`、#2611）。
+fn is_side_pane_open(ctx: &CommandContext) -> bool {
+    ctx.side_pane_open
 }
 /// アイコンサイズが中（`IDM_VIEW_ICON_SIZE_MEDIUM`、#883）。
 fn is_icon_size_medium(ctx: &CommandContext) -> bool {
@@ -4190,6 +4198,22 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: Some(is_info_pane_visible),
     },
+    // サイドペインのタブを［詳細｜プレビュー］で入れ替える（#2611）。F3 と `toggle-info-pane` は
+    // 映しているタブで押すと閉じるので、閉じずにタブだけを切り替える入口。既定キーは配らない
+    // （#1379 原則 1）。閉じているときは開くものが決まらないので無効。
+    Command {
+        id: menu::IDM_VIEW_SWITCH_SIDE_PANE_TAB,
+        name: "switch-side-pane-tab",
+        name_key: "cmd-view-switch-side-pane-tab",
+        menu_key: None,
+        glyph: None,
+        aliases: &["switch-pane-tab"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: is_side_pane_open,
+        checked: None,
+    },
     // プレビューの文字コード指定（#1361）。ここで開くのはポップアップだけなので常に有効にし、
     // 「テキストを表示していない」はコントローラー側がトーストで返す（#867 と同じ扱い。
     // 有効条件へ「いまテキストを表示中か」を入れると `CommandContext` がプレビューの内部状態を
@@ -5269,6 +5293,7 @@ mod tests {
             flattened: true,
             preview_visible: true,
             info_pane_visible: true,
+            side_pane_open: true,
             auto_update_paused: true,
             global_hide_suspended: true,
             filter_held: true,

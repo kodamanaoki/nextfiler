@@ -187,6 +187,16 @@ impl PreviewController {
         Self::update_for_selection(state, state.ui.pane_manager.active_pane_index());
     }
 
+    /// 開いているサイドペインのタブを入れ替える（`IDM_VIEW_SWITCH_SIDE_PANE_TAB`, #2611）。
+    /// 開閉はしない——閉じていれば [`select_tab`](Self::select_tab) が何もしない。
+    pub fn switch_tab(state: &mut WindowState, window: HWND) {
+        let other = match state.ui.layout_state.side_pane_tab {
+            SidePaneTab::Details => SidePaneTab::Preview,
+            SidePaneTab::Preview => SidePaneTab::Details,
+        };
+        Self::select_tab(state, window, other);
+    }
+
     /// 映すタブを切り替える（状態とホストの両方）。出し直し（`update_for_selection`）は呼び出し側。
     ///
     /// - **詳細へ**: プレビューのジョブを取り消し（世代も進めて遅延結果を捨てる）、スライドショーを
@@ -3503,6 +3513,36 @@ mod tests {
             "同じファイルでもプレビューへ戻したら投入し直すこと: {request:?}"
         );
         assert_ne!(state.ui.layout_state.preview_generation, generation);
+    }
+
+    /// `switch-side-pane-tab`（#2611）は開いているときだけタブを入れ替え、**開閉はしない**。
+    /// 閉じているときに開いてしまう、または開いているときに閉じてしまう変更はここで落ちる。
+    #[test]
+    fn switch_tab_flips_only_while_open() {
+        let mut state = state_with_preview_open();
+        let null_window = HWND(std::ptr::null_mut());
+        navigate(&mut state, vec![mk_item("a.txt")], "a.txt");
+        assert_eq!(state.ui.layout_state.side_pane_tab, SidePaneTab::Preview);
+
+        PreviewController::switch_tab(&mut state, null_window);
+        assert_eq!(state.ui.layout_state.side_pane_tab, SidePaneTab::Details);
+        assert!(state.ui.layout_state.preview_visible, "切り替えで閉じない");
+
+        PreviewController::switch_tab(&mut state, null_window);
+        assert_eq!(state.ui.layout_state.side_pane_tab, SidePaneTab::Preview);
+        assert!(state.ui.layout_state.preview_visible, "切り替えで閉じない");
+
+        state.ui.layout_state.preview_visible = false;
+        PreviewController::switch_tab(&mut state, null_window);
+        assert_eq!(
+            state.ui.layout_state.side_pane_tab,
+            SidePaneTab::Preview,
+            "閉じているときはタブも変えない"
+        );
+        assert!(
+            !state.ui.layout_state.preview_visible,
+            "閉じているときに開かない"
+        );
     }
 
     /// 作成日時を持たない項目（S3・SFTP・書庫など）では、行ごと省く。

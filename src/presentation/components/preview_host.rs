@@ -70,9 +70,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOTOWNER, GWLP_USERDATA, GetAncestor, GetClientRect, GetParent, GetWindowLongPtrW,
     IDC_ARROW, KillTimer, LoadCursorW, MSG, MoveWindow, PostMessageW, RegisterClassW, SW_HIDE,
     SW_SHOW, SendMessageW, SetTimer, SetWindowLongPtrW, ShowWindow, WHEEL_DELTA, WM_CAPTURECHANGED,
-    WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_SETFOCUS,
-    WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WindowFromPoint,
+    WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_PAINT, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -107,6 +108,14 @@ pub const NFPV_CLEAR_BLOCK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_US
 /// [`block_selection::BlockStep`] を載せる。矩形が無ければキャレットを anchor にして始める。
 /// テキストを映していないときは何もしない。
 pub const NFPV_BLOCK_STEP: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x128;
+/// 詳細タブのタグのチップの選択を 1 歩動かす（#2611、`←` `→` `Home` `End`）。`wparam` に
+/// [`info_view::ChipStep`] を載せる。
+pub const NFPV_CHIP_STEP: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x12A;
+/// 選んでいるチップを押す（#2611、`Enter`）。タグを開く／「＋」のポップアップ。マウスと同じ
+/// `post_info_pane_chip` へ合流する。
+pub const NFPV_CHIP_ACTIVATE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x12B;
+/// 選んでいるチップの「×」を押す（#2611、`Delete`）。「×」の無いチップでは何もしない。
+pub const NFPV_CHIP_REMOVE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x12C;
 
 /// 画像プレビューへ掛ける操作（#1488）。
 ///
@@ -456,6 +465,10 @@ struct HostState {
     tab: SidePaneTab,
     /// 詳細タブに描く内容（#1507）。i18n 済みの文字列だけを持つ。
     info: Option<InfoView>,
+    /// キーで選んでいるチップの位置（#2611。[`info_view::chip_stops`] の添字）。使うたびに
+    /// 停止点の数へ丸める。タブを切り替えると 0 へ戻り、`set_info` では保つ（タグを外した後は
+    /// 同じ位置＝次のチップへ枠が残る）。
+    chip_focus: usize,
     /// タブ見出しの文言（詳細, プレビュー）。ホストは i18n 非依存なので呼び出し側が渡す。
     tab_labels: (String, String),
 }
@@ -564,6 +577,7 @@ impl PreviewHost {
             rotated: None,
             tab: SidePaneTab::Preview,
             info: None,
+            chip_focus: 0,
             tab_labels: (String::new(), String::new()),
         });
         let hwnd = unsafe {
@@ -717,10 +731,13 @@ impl PreviewHost {
                 shows_image: false,
                 find_open: false,
                 block_selected: false,
+                chips: false,
+                chip_removable: false,
             };
         }
         // SAFETY: focus_kind と同じ（UI スレッド上で WM_PAINT と直列）。
         let state = unsafe { &*self.state };
+        let (chips, chip_removable) = unsafe { chip_key_state(self.hwnd, state) };
         PreviewBodyState {
             shows_text: state.shows_text(),
             shows_image: state.shows_image(),
@@ -729,6 +746,8 @@ impl PreviewHost {
                 .text_body
                 .as_ref()
                 .is_some_and(|b| b.has_block_selection()),
+            chips,
+            chip_removable,
         }
     }
 
@@ -1069,6 +1088,7 @@ impl PreviewHost {
         unsafe {
             let state = &mut *self.state;
             state.tab = tab;
+            state.chip_focus = 0;
             sync_children(self.hwnd, state);
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
@@ -1265,6 +1285,10 @@ unsafe extern "system" fn preview_wnd_proc(
             // 受け取り、`/` や画像操作のキー/ホイールがここへ届く。
             WM_SETFOCUS => {
                 if let Some(state) = state_of(hwnd) {
+                    if state.tab == SidePaneTab::Details {
+                        // チップのフォーカス枠を出す（#2611）。
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
                     if state.shows_text()
                         && let Some(body) = state.text_body.as_ref()
                     {
@@ -1277,6 +1301,15 @@ unsafe extern "system" fn preview_wnd_proc(
                     }
                 }
                 LRESULT(0)
+            }
+            WM_KILLFOCUS => {
+                if let Some(state) = state_of_ref(hwnd)
+                    && state.tab == SidePaneTab::Details
+                {
+                    // チップのフォーカス枠を消す（#2611）。
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_LBUTTONDOWN => {
                 // 自前描画の窓はクリックしてもフォーカスを取らない。取らないと `/` も
@@ -1402,6 +1435,36 @@ unsafe extern "system" fn preview_wnd_proc(
                 }
                 LRESULT(0)
             }
+            NFPV_CHIP_STEP => {
+                if let Some(step) = info_view::ChipStep::from_wparam(wparam.0)
+                    && let Some(state) = state_of(hwnd)
+                    && let Some(stops) = chip_stops_of(hwnd, state)
+                {
+                    let cur = state.chip_focus.min(stops.len().saturating_sub(1));
+                    let next = info_view::step_chip_focus(cur, stops.len(), step);
+                    if next != state.chip_focus {
+                        state.chip_focus = next;
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
+                }
+                LRESULT(0)
+            }
+            NFPV_CHIP_ACTIVATE => {
+                if let Some(state) = state_of_ref(hwnd)
+                    && let Some((stop, _)) = selected_chip(hwnd, state)
+                {
+                    post_info_pane_chip(hwnd, state, stop);
+                }
+                LRESULT(0)
+            }
+            NFPV_CHIP_REMOVE => {
+                if let Some(state) = state_of_ref(hwnd)
+                    && let Some((_, Some(remove))) = selected_chip(hwnd, state)
+                {
+                    post_info_pane_chip(hwnd, state, remove);
+                }
+                LRESULT(0)
+            }
             NFPV_OPEN_FIND => {
                 open_find(hwnd);
                 LRESULT(0)
@@ -1513,7 +1576,7 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
         // タブ帯（#1507）。内容より先に描く（ハンドラー表示中の早期 return より前）。
         info_view::draw_tab_strip(hdc, &rc, state);
         if state.tab == SidePaneTab::Details {
-            info_view::draw_info(hdc, &rc, state);
+            info_view::draw_info(hdc, &rc, state, GetFocus() == hwnd);
             return;
         }
 
@@ -1814,11 +1877,66 @@ unsafe fn click_tab_strip_or_chip(hwnd: HWND, lparam: LPARAM) -> bool {
             }
             return true;
         }
-        if let Some(chip) = info_view::chip_hit(hwnd, &rc, state, x, y) {
+        // 配置は 1 回だけ測り、当たり判定とキーの選択位置の両方に使う。
+        if let Some(layout) = info_view::chip_layout(hwnd, &rc, state)
+            && let Some(chip) = info_view::chip_at(&layout, x, y)
+        {
+            // 押したチップへキーの選択も寄せる（Remove(i) は Open(i) の停止点）。
+            let own = match chip.kind {
+                info_view::ChipKind::Remove(i) => info_view::ChipKind::Open(i),
+                kind => kind,
+            };
+            if let Some(pos) = info_view::chip_stops(&layout)
+                .iter()
+                .position(|c| c.kind == own)
+            {
+                state.chip_focus = pos;
+            }
             post_info_pane_chip(hwnd, state, chip);
             return true;
         }
         false
+    }
+}
+
+/// 詳細タブのタグのチップのうち、キーで選べる停止点（#2611）。詳細タブでタグ欄が無ければ `None`。
+///
+/// 描画・当たり判定と同じ配置（[`info_view::chip_layout`]）から作る。
+unsafe fn chip_stops_of(hwnd: HWND, state: &HostState) -> Option<Vec<info_view::ChipRect>> {
+    let mut rc = RECT::default();
+    // SAFETY: 有効なウィンドウハンドルと書き込み先の RECT。
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let layout = unsafe { info_view::chip_layout(hwnd, &rc, state) }?;
+    Some(info_view::chip_stops(&layout))
+}
+
+/// 選んでいる停止点と、その「×」の矩形（`Open(i)` で配置に `Remove(i)` があるときだけ `Some`）。
+/// 停止点が 1 つも無ければ `None`。
+unsafe fn selected_chip(
+    hwnd: HWND,
+    state: &HostState,
+) -> Option<(info_view::ChipRect, Option<info_view::ChipRect>)> {
+    let mut rc = RECT::default();
+    // SAFETY: 有効なウィンドウハンドルと書き込み先の RECT。
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let layout = unsafe { info_view::chip_layout(hwnd, &rc, state) }?;
+    let stops = info_view::chip_stops(&layout);
+    let stop = *stops.get(state.chip_focus.min(stops.len().saturating_sub(1)))?;
+    let remove = match stop.kind {
+        info_view::ChipKind::Open(i) => layout
+            .iter()
+            .find(|c| c.kind == info_view::ChipKind::Remove(i))
+            .copied(),
+        _ => None,
+    };
+    Some((stop, remove))
+}
+
+/// キー処理に渡す（チップがあるか, 選択中が「×」付きか）（#2611）。
+unsafe fn chip_key_state(hwnd: HWND, state: &HostState) -> (bool, bool) {
+    match unsafe { selected_chip(hwnd, state) } {
+        Some((_, remove)) => (true, remove.is_some()),
+        None => (false, false),
     }
 }
 
