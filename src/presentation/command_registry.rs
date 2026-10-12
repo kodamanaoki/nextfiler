@@ -678,6 +678,10 @@ fn is_preview_visible(ctx: &CommandContext) -> bool {
 fn is_info_pane_visible(ctx: &CommandContext) -> bool {
     ctx.info_pane_visible
 }
+/// サイドペインが開いている（タブはどちらでもよい。`IDM_VIEW_SWITCH_SIDE_PANE_TAB`、#2611）。
+fn is_side_pane_open(ctx: &CommandContext) -> bool {
+    ctx.preview_visible || ctx.info_pane_visible
+}
 /// アイコンサイズが中（`IDM_VIEW_ICON_SIZE_MEDIUM`、#883）。
 fn is_icon_size_medium(ctx: &CommandContext) -> bool {
     ctx.icon_size == crate::presentation::itemviews::item_list_view::IconSize::Medium
@@ -4189,6 +4193,22 @@ pub const COMMANDS: &[Command] = &[
         category: Category::View,
         enabled: always,
         checked: Some(is_info_pane_visible),
+    },
+    // サイドペインのタブを［詳細｜プレビュー］で入れ替える（#2611）。F3 と `toggle-info-pane` は
+    // 映しているタブで押すと閉じるので、閉じずにタブだけを切り替える入口。既定キーは配らない
+    // （#1379 原則 1）。閉じているときは開くものが決まらないので無効。
+    Command {
+        id: menu::IDM_VIEW_SWITCH_SIDE_PANE_TAB,
+        name: "switch-side-pane-tab",
+        name_key: "cmd-view-switch-side-pane-tab",
+        menu_key: None,
+        glyph: None,
+        aliases: &["switch-pane-tab"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: is_side_pane_open,
+        checked: None,
     },
     // プレビューの文字コード指定（#1361）。ここで開くのはポップアップだけなので常に有効にし、
     // 「テキストを表示していない」はコントローラー側がトーストで返す（#867 と同じ扱い。

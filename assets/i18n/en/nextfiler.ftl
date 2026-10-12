@@ -635,6 +635,7 @@ cmd-toggle-held-filter = Toggle held filter
 cmd-toggle-held-filter-scope = Toggle applying the held filter to operations
 cmd-view-preview = Toggle Preview Pane
 cmd-view-info-pane = Toggle Details Pane
+cmd-view-switch-side-pane-tab = Switch Side Pane Tab (Details / Preview)
 cmd-preview-encoding = Pick Preview Text Encoding
 cmd-preview-load-full = Load the Whole Preview Text
 cmd-preview-load-excluded = Load the Excluded File into the Preview
