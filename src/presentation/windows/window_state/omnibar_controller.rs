@@ -822,17 +822,16 @@ impl OmnibarController {
     /// [`TransferSource::with_subtree`](crate::application::job_manager::TransferSource::with_subtree)
     /// 等へそのまま渡す。
     ///
-    /// 保持語が `content:` / `tag:` など I/O が要るトークンだけで名前に効く条件が 1 つも
-    /// 残らない（[`ItemCondition::parse`](crate::application::item_condition::ItemCondition::parse)
+    /// 保持語が `content:` / `tag:` など I/O が要るトークンだけで条件が 1 つも残らない
+    /// （[`ItemCondition::parse_for_listing`](crate::application::item_condition::ItemCondition::parse_for_listing)
     /// が全部落とす）なら、一覧側は絞らずに全件表示している——それでもマスクとして返すと、
     /// 一覧に何の効果も無い保持語のせいで操作対象だけが空になる。一覧の
-    /// [`set_filter_impl`](crate::application::item_model::ItemModel) と同じ判定。
+    /// [`set_filter_impl`](crate::application::item_model::ItemModel) と同じ解釈で判定する。
     ///
-    /// 保持語がメタデータ条件（`width:` / `title:` など。`ItemCondition::reads_metadata`）を含むときも
-    /// `None`。一覧はメタデータで絞っていても、操作の展開（`flatten_descend::expand_masked`）は
-    /// メタデータ条件を評価せず落とすため、そのまま返すと `*.jpg width:>1920` が全 jpg を運ぶ
-    /// 「絞ったつもりで余分に運ぶ」になる。状態バーの「操作にも適用」の印も本関数を読むので、
-    /// 操作に効いていないと正直に出る。操作側でのメタデータ評価は後続 Issue。
+    /// メタデータ条件（`width:` / `title:` など, #2572）を含む保持語もマスクとして返す。操作側の
+    /// 展開（`SubtreeMask`）がジョブのスレッドで 1 件ずつ読んで評価する（#2577）。判定に
+    /// `ItemCondition::parse`（メタデータを落とす）を使うと、`width:>1920` だけの保持語が「条件なし」に
+    /// 見えて、一覧は絞っているのに操作は全件を運ぶ。
     pub fn held_scope_mask(state: &WindowState) -> Option<String> {
         let held = Self::active_held_filter(state)?;
         let scoped = state
@@ -843,15 +842,9 @@ impl OmnibarController {
         if !scoped {
             return None;
         }
-        if crate::application::item_condition::ItemCondition::parse(held)
-            .condition
-            .is_empty()
-        {
-            return None;
-        }
         if crate::application::item_condition::ItemCondition::parse_for_listing(held)
             .condition
-            .reads_metadata()
+            .is_empty()
         {
             return None;
         }
@@ -3944,12 +3937,13 @@ mod tests {
         assert_eq!(OmnibarController::held_scope_mask(&state), None);
     }
 
-    /// 保持語がメタデータ条件を含むと、設定がオンでも `held_scope_mask` は `None`。操作の展開は
-    /// メタデータを評価しないので、返すと `*.jpg width:>1920` が全 jpg を運んでしまう（#2572）。
+    /// 保持語がメタデータ条件を含んでも、設定がオンなら `held_scope_mask` はそれを返す（#2577。
+    /// 操作の展開がメタデータを評価する）。メタデータ条件だけの保持語も「条件なし」にしない。
     ///
-    /// 落ちる条件: メタデータ条件の判定が無く `Some` を返す／メタデータ無しの保持語まで `None` にする。
+    /// 落ちる条件: メタデータ条件を含む保持語を `None` にする／空判定がメタデータを落とす
+    /// `ItemCondition::parse` のままで `width:>1920` を `None` にする。
     #[test]
-    fn held_scope_mask_is_none_for_metadata_held_filter() {
+    fn held_scope_mask_carries_metadata_held_filter() {
         let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])));
         state.services.config_repository = Some(Arc::new(FixedConfigStore(AppConfig {
             filter: Some(crate::domain::config::FilterConfig {
@@ -3962,7 +3956,17 @@ mod tests {
 
         state.ui.pane_manager.panes[0].active_tab_mut().held_filter =
             Some("*.jpg width:>1920".to_string());
-        assert_eq!(OmnibarController::held_scope_mask(&state), None);
+        assert_eq!(
+            OmnibarController::held_scope_mask(&state),
+            Some("*.jpg width:>1920".to_string())
+        );
+
+        state.ui.pane_manager.panes[0].active_tab_mut().held_filter =
+            Some("width:>1920".to_string());
+        assert_eq!(
+            OmnibarController::held_scope_mask(&state),
+            Some("width:>1920".to_string())
+        );
 
         state.ui.pane_manager.panes[0].active_tab_mut().held_filter = Some("*.jpg".to_string());
         assert_eq!(
