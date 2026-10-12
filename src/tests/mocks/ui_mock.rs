@@ -364,11 +364,16 @@ impl ListViewOperation for MockListView {
         self.model_items.lock().unwrap().get(index).cloned()
     }
     fn metadata_at(&self, index: usize) -> Option<crate::application::item_model::MetadataKey> {
-        self.real_model
-            .borrow()
-            .as_deref()
-            .and_then(|m| m.metadata_at(index))
-            .cloned()
+        // 値は実モデル（表示順）から、項目は `model_items`（`set_model` 時点の順）から引くので、
+        // 実モデルを並べ替えたテストでは同じ index が別の行を指しうる。行が食い違うときは値を
+        // 返さない（項目と別の行の値を組ませない——取り違えは「未走査」として表に出る）。
+        let path = self.model_items.lock().unwrap().get(index)?.path.clone();
+        let model = self.real_model.borrow();
+        let model = model.as_deref()?;
+        if model.item_at(index).map(|item| &item.path) != Some(&path) {
+            return None;
+        }
+        model.metadata_at(index).cloned()
     }
     fn stable_id(&self, index: usize) -> Option<usize> {
         // 安定 ID は表示 index + `stable_id_base`（既定 0 ＝恒等）。既定の `None` を返したままだと、
