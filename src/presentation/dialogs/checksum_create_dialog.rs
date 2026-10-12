@@ -83,8 +83,10 @@ const ROW_STEP: i32 = 28;
 const LABEL_W: i32 = 96;
 const TARGET_Y: i32 = 14;
 const FORMAT_Y: i32 = TARGET_Y + ROW_STEP + 4;
-/// 形式のラジオの幅。`SFV (CRC32)` が最長。
-const FORMAT_RADIO_W: i32 = 84;
+/// 形式のラジオの幅（[`ChecksumFormat::ALL`] の順）。**均等割りにしない**——84 の均等割りでは
+/// 150% の実機で `SFV (CRC32)` が右端で切れた（文字 107px ＋丸と隙間で約 139px 要るのに 126px）。
+/// 合計は [`CONTENT_W`] から見出しの [`LABEL_W`] を引いた 332 ちょうど。
+const FORMAT_RADIO_WIDTHS: [i32; 4] = [84, 72, 64, 112];
 const MODE_Y: i32 = FORMAT_Y + ROW_STEP + 4;
 const MODE_ROW2_Y: i32 = MODE_Y + ROW_STEP - 4;
 const NAME_Y: i32 = MODE_ROW2_Y + ROW_STEP + 8;
@@ -252,23 +254,21 @@ impl DialogState {
             LABEL_W,
         )?;
         let radio = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32);
+        let mut radio_x = MARGIN_X + LABEL_W;
         for (index, format) in ChecksumFormat::ALL.iter().enumerate() {
+            let width = FORMAT_RADIO_WIDTHS[index];
             let builder = ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(format_label(*format))
                 .style(radio)
-                .rect(
-                    MARGIN_X + LABEL_W + index as i32 * FORMAT_RADIO_W,
-                    FORMAT_Y,
-                    FORMAT_RADIO_W,
-                    ROW_H,
-                )
+                .rect(radio_x, FORMAT_Y, width, ROW_H)
                 .id(format_id(index));
             if index == 0 {
                 builder.build()?
             } else {
                 builder.group_member(GroupMember::Radio).build()?
             };
+            radio_x += width;
         }
 
         label(
@@ -522,6 +522,13 @@ mod tests {
     }
 
     /// まとめるのに名前が空なら確定しない。ファイルごとなら名前欄は見ない。
+    /// 形式のラジオは見出しの右から内容幅ちょうどに収まる（はみ出すと右端の SFV が切れる）。
+    #[test]
+    fn format_radios_fill_the_content_width_exactly() {
+        assert_eq!(FORMAT_RADIO_WIDTHS.len(), ChecksumFormat::ALL.len());
+        assert_eq!(FORMAT_RADIO_WIDTHS.iter().sum::<i32>(), CONTENT_W - LABEL_W);
+    }
+
     #[test]
     fn build_choice_needs_a_name_only_when_combined() {
         assert_eq!(build_choice(ChecksumFormat::Sha256, false, "  "), None);

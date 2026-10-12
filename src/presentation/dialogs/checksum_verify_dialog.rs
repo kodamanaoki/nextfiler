@@ -32,7 +32,7 @@ use crate::application::checksum_file::{
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{
-    DialogHelper, WindowCreateParams, scale_to_dpi as s,
+    BUTTON_GAP, DialogHelper, MARGIN_RIGHT, WindowCreateParams, scale_to_dpi as s,
 };
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::itemviews::clipboard::set_clipboard_text;
@@ -276,7 +276,12 @@ impl DialogState {
             .id(ID_SUMMARY)
             .build()?;
 
-        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
+        // 「結果をコピー(C)」は標準幅（`BUTTON_WIDTH` = 96）に収まらないので [`BUTTON_W`] で並べる。
+        // `calc_right_aligned_buttons` は標準幅を前提に位置を返すため使えない——渡すと幅の差の分だけ
+        // 右へはみ出し、［閉じる］が窓の右端に接した（150% の実機で確認）。
+        let button_w = s(BUTTON_W, dpi);
+        let close_x = s(DIALOG_CLIENT_WIDTH, dpi) - s(MARGIN_RIGHT, dpi) - button_w;
+        let btn_xs = [close_x - s(BUTTON_GAP, dpi) - button_w, close_x];
         let btn_y = s(BUTTON_Y, dpi);
         for (index, (ctrl_id, text)) in [
             (ID_COPY, crate::fl!("checksum-verify-copy")),
