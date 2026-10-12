@@ -2685,7 +2685,9 @@ pub trait WritableFileSystem: Send + Sync {
     /// matched sources" instead of handing the whole move to the native call
     /// (which deletes the sources before anything can be compared).
     ///
-    /// Default `false`: server-side moves within one account relink the item.
+    /// Default `false`: moves that complete inside one account's server are
+    /// not verified (most relink the item; S3's is a server-side copy +
+    /// delete, which never passes the bytes through this process either).
     /// The local filesystem answers `true` when any source sits on a different
     /// volume than `dest`. When in doubt, answer `true` — the cost is a slower
     /// move, not a lost source.

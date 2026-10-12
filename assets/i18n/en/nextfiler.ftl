@@ -1070,7 +1070,7 @@ op-transfer-conflict-skip = Skip
 op-transfer-conflict-keep-both = Keep both
 op-transfer-conflict-newer = Keep the newer one
 op-transfer-verify = &Verify after copying
-op-transfer-verify-move = Verify before deleting the source(&V)
+op-transfer-verify-move = &Verify before deleting the source
 # "Name" row in the destination dialog opened by Copy As / Move As (#1473).
 op-transfer-as-name-label = Name
 

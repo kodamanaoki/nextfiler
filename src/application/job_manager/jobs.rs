@@ -2770,22 +2770,55 @@ impl MoveJob {
             ..
         } = outcome;
 
-        // 宛先に着いたトップレベル（綴りの差は `add_native` と同じ正規化で畳む）のうち、
-        // 運ばれなかった行を持たないもの。持つものは「宛先はできたが出所も残る」。
+        // 以降の出所は**正規化した綴り**で扱う。記録（`add_native`）は `d.src`＝シェル転送が
+        // 正規化した綴りで積まれ、タグ追従の残存判定（`is_source_retained`）は完全一致で
+        // 比べるので、印を投入時の綴りで付けると残した出所が「移動済み」と読まれる。
         let normalize = crate::domain::virtual_path::normalize_path_buf;
+        let name_by_path: std::collections::HashMap<PathBuf, String> = paths
+            .iter()
+            .map(|p| normalize(p))
+            .zip(names.iter().cloned())
+            .collect();
         let landed: std::collections::HashSet<PathBuf> =
             dests.iter().map(|d| normalize(&d.src)).collect();
-        let (copied, incomplete) = sources_cleared_by_verify(
-            paths
-                .iter()
-                .filter(|p| landed.contains(&normalize(p)))
-                .cloned()
-                .collect(),
-            &not_transferred,
-            true,
-        );
+        let (on_dest, not_landed): (Vec<PathBuf>, Vec<PathBuf>) = paths
+            .iter()
+            .map(|p| normalize(p))
+            .partition(|p| landed.contains(p));
+        // 宛先に着いたトップレベルのうち、運ばれなかった行を持たないもの。持つものは
+        // 「宛先はできたが出所も残る」。
+        let (copied, incomplete) = sources_cleared_by_verify(on_dest, &not_transferred, true);
         undo.mark_sources_retained(src_fs, &incomplete);
+        // 着地にも運ばれなかった行にも現れないトップレベル。無人モード（スキップ・両方残す）が
+        // 宛先の同名フォルダーへ**降りて**子を個別に運んだもので、頂点そのものの着地は無い
+        // （`expand_colliding_folders`）。シェルの移動なら降りた殻も片付くが、ここはコピーなので
+        // 子を運んでも出所は丸ごと残る。**黙って残さない**——残したことを印し、一覧に出す。
+        let reported: std::collections::HashSet<PathBuf> = not_transferred
+            .iter()
+            .map(|u| normalize(&u.top_src))
+            .collect();
+        let descended: Vec<PathBuf> = not_landed
+            .into_iter()
+            .filter(|p| !reported.contains(p))
+            .collect();
+        undo.mark_sources_retained(src_fs, &descended);
         unfinished.extend(not_transferred);
+        // 転送自体が失敗・中断したなら、着かなかったことはそのエラーが語る（行を足さない）。
+        if copy_res.is_ok() {
+            unfinished.extend(descended.into_iter().map(|p| {
+                crate::domain::file_system::UnfinishedItem {
+                    name: name_by_path
+                        .get(&p)
+                        .cloned()
+                        .unwrap_or_else(|| p.to_string_lossy().into_owned()),
+                    top_src: p.clone(),
+                    src: p,
+                    rel_dir: Vec::new(),
+                    kind: crate::domain::file_system::UnfinishedKind::NotVerified,
+                    landed_name: None,
+                }
+            }));
+        }
 
         // 権限と日時は運び終えた実績に対して（コピーと同じ）。移動の設定値で調整し、
         // 調整前を履歴へ控える（ネイティブ移動の腕と同じ）。
@@ -2804,10 +2837,9 @@ impl MoveJob {
                 names: copied
                     .iter()
                     .map(|c| {
-                        paths
-                            .iter()
-                            .position(|p| p == c)
-                            .map(|i| names[i].clone())
+                        name_by_path
+                            .get(c)
+                            .cloned()
                             .unwrap_or_else(|| c.to_string_lossy().into_owned())
                     })
                     .collect(),
@@ -2825,8 +2857,6 @@ impl MoveJob {
             undo,
             unfinished,
         );
-        let name_by_path: std::collections::HashMap<PathBuf, String> =
-            paths.into_iter().zip(names).collect();
         let del_res = self.delete_moved_sources(ctx, src_fs, copied, &name_by_path, undo);
         copy_res.and(acl_res).and(verify_res).and(del_res)
     }

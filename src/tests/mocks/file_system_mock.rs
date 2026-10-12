@@ -208,6 +208,12 @@ pub struct MockFileSystem {
     /// `verify_pairs` へ返すか（#2621）。既定 `false`（控えない FS＝`None`）。ローカル FS の
     /// シェル転送の捕捉を模す。
     pub reports_verify_pairs: Arc<Mutex<bool>>,
+    /// `copy_items_partial` が返す運ばれなかった行（#2621）。シェル転送の項目別の結末
+    /// （フォルダーの子のスキップ等）を模す。既定は空。
+    pub copy_unfinished: Arc<Mutex<Vec<crate::domain::file_system::UnfinishedItem>>>,
+    /// `copy_items_partial` が返す着地を差し替える（#2621）。`Some` ならこれを返す——無人
+    /// モードが衝突したフォルダーへ降りて、頂点でなく子の着地だけを返す形を模す。
+    pub copy_dests_override: Arc<Mutex<Option<Vec<TransferDest>>>>,
     /// `copy_items` / `move_items` が受け取ったリゾルバの**無人モードの方針**
     /// （`ConflictResolver::unattended()`）の列（#2017）。呼び出し 1 回につき 1 つ積む。
     ///
@@ -461,6 +467,8 @@ impl MockFileSystem {
             copy_preapproved: Arc::new(Mutex::new(Vec::new())),
             native_move_rewrites: Arc::new(Mutex::new(false)),
             reports_verify_pairs: Arc::new(Mutex::new(false)),
+            copy_unfinished: Arc::new(Mutex::new(Vec::new())),
+            copy_dests_override: Arc::new(Mutex::new(None)),
             transfer_unattended: Arc::new(Mutex::new(Vec::new())),
             transfer_dest_names: Arc::new(Mutex::new(Vec::new())),
             capture_transfer_dests: false,
@@ -1370,16 +1378,20 @@ impl WritableFileSystem for MockFileSystem {
         Result<(), AppError>,
     ) {
         // 既定実装と同じ変換（`split_transfer_result`）。違うのは対を返せることだけ。
-        let (dests, result) = crate::domain::file_system::split_transfer_result(self.copy_items(
-            srcs,
-            names,
-            dest_names,
-            dest,
-            owner,
-            conflict,
-            progress_callback,
-            cancellation_token,
-        ));
+        let (mut dests, result) =
+            crate::domain::file_system::split_transfer_result(self.copy_items(
+                srcs,
+                names,
+                dest_names,
+                dest,
+                owner,
+                conflict,
+                progress_callback,
+                cancellation_token,
+            ));
+        if let Some(over) = self.copy_dests_override.lock().unwrap().clone() {
+            dests = over;
+        }
         let pairs =
             (collect_verify_pairs && *self.reports_verify_pairs.lock().unwrap()).then(|| {
                 dests
@@ -1394,6 +1406,7 @@ impl WritableFileSystem for MockFileSystem {
             });
         let mut outcome = crate::domain::file_system::NativeCopyOutcome::from_dests(dests);
         outcome.verify_pairs = pairs;
+        outcome.unfinished = self.copy_unfinished.lock().unwrap().clone();
         (outcome, result)
     }
 

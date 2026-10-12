@@ -435,3 +435,123 @@ fn rewriting_native_move_without_pairs_keeps_every_source() {
     );
     assert!(ran.move_source_retained);
 }
+
+/// シェルのコピーが項目別に「運ばれなかった」と返した頂点（フォルダーの子のスキップ等）は、
+/// 照合が通っても出所を消さない。
+///
+/// 運ばれなかった行で絞らない変異で、子をスキップしたフォルダーの出所が消える（スキップした
+/// 子は宛先に無いので、出所と一緒に失われる）。
+#[test]
+fn rewriting_native_move_keeps_a_top_with_an_untransferred_child() {
+    let fs = native_fs(true, true, &[]);
+    fs.copy_unfinished.lock().unwrap().push(UnfinishedItem {
+        src: PathBuf::from("C:\\src\\b.txt\\child"),
+        name: "child".into(),
+        top_src: PathBuf::from("C:\\src\\b.txt"),
+        rel_dir: vec!["b.txt".into()],
+        kind: UnfinishedKind::Skipped,
+        landed_name: None,
+    });
+    let ran = run(&native_move_job(&fs, true), false);
+
+    assert!(ran.ok);
+    assert_eq!(deleted(&fs), vec![PathBuf::from("C:\\src\\a.txt")]);
+    assert!(ran.move_source_retained);
+}
+
+/// 着地にも運ばれなかった行にも現れない頂点（無人モードが宛先の同名フォルダーへ降りた）は、
+/// 出所を残したことを印し、一覧に出す（PR#2621 セルフレビュー）。
+///
+/// 着いた頂点だけを見る変異では、出所が丸ごと残ったのにジョブは「成功・一覧なし」で終わる。
+#[test]
+fn rewriting_native_move_reports_a_descended_top() {
+    let fs = native_fs(true, true, &[]);
+    *fs.copy_dests_override.lock().unwrap() = Some(vec![
+        crate::domain::file_system::TransferDest {
+            src: PathBuf::from("C:\\src\\a.txt"),
+            dest: PathBuf::from("C:\\dest\\a.txt"),
+            overwrote: false,
+        },
+        crate::domain::file_system::TransferDest {
+            src: PathBuf::from("C:\\src\\b.txt\\child"),
+            dest: PathBuf::from("C:\\dest\\b.txt\\child"),
+            overwrote: false,
+        },
+    ]);
+    let ran = run(&native_move_job(&fs, true), false);
+
+    assert!(ran.ok);
+    assert_eq!(deleted(&fs), vec![PathBuf::from("C:\\src\\a.txt")]);
+    assert!(
+        ran.unfinished.iter().any(
+            |u| u.src.as_path() == std::path::Path::new("C:\\src\\b.txt")
+                && u.kind == UnfinishedKind::NotVerified
+        ),
+        "{:?}",
+        ran.unfinished
+    );
+    assert!(ran.move_source_retained);
+}
+
+/// シェルのコピーが失敗したら 1 件も消さず、ジョブは失敗で返る。
+#[test]
+fn rewriting_native_move_copy_failure_deletes_nothing() {
+    let fs = native_fs(true, true, &[]);
+    fs.set_error(PathBuf::from("C:\\src\\b.txt"), "boom".into());
+    let ran = run(&native_move_job(&fs, true), false);
+
+    assert!(!ran.ok);
+    assert!(deleted(&fs).is_empty(), "{:?}", deleted(&fs));
+}
+
+/// ストリーミングの移動は**グループごとに**照合してから消す。後ろのグループの転送が失敗しても、
+/// 先のグループの照合済みの出所は消えている。
+///
+/// 照合と削除をループの外（全グループの後）へ出す変異では、グループ 2 の失敗の `?` で
+/// グループ 1 の出所を消す時機が無くなる。
+#[test]
+fn streaming_move_verifies_and_deletes_per_group() {
+    let src1 = Arc::new(MockFileSystem::new(vec!["C:\\s1\\a.txt"]));
+    src1.set_read_data(PathBuf::from("C:\\s1\\a.txt"), b"data".to_vec());
+    let src2 = Arc::new(MockFileSystem::new(vec!["C:\\s2\\b.txt"]));
+    src2.get_item_errors
+        .lock()
+        .unwrap()
+        .insert(PathBuf::from("C:\\s2\\b.txt"), "boom".into());
+    let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest"]));
+    dest.set_read_data(PathBuf::from("C:\\dest\\a.txt"), b"data".to_vec());
+
+    let source = |path: &str, name: &str, fs: &Arc<MockFileSystem>| {
+        let fs: Arc<dyn FileSystem> = fs.clone();
+        TransferSource {
+            dest_name: None,
+            descend: None,
+            subtree: None,
+            path: PathBuf::from(path),
+            name: name.to_string(),
+            fs,
+            rel_dir: Vec::new(),
+        }
+    };
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+    let job = MoveJob {
+        items: vec![
+            source("C:\\s1\\a.txt", "a.txt", &src1),
+            source("C:\\s2\\b.txt", "b.txt", &src2),
+        ],
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs,
+        hwnd: None,
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        verify: true,
+    };
+    let ran = run(&job, false);
+
+    assert!(!ran.ok, "グループ 2 の失敗が伝わっていない");
+    assert!(read_back(&dest), "グループ 1 を照合していない");
+    assert_eq!(deleted(&src1), vec![PathBuf::from("C:\\s1\\a.txt")]);
+    assert!(deleted(&src2).is_empty(), "{:?}", deleted(&src2));
+}
