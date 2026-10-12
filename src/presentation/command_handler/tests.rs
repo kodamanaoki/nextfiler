@@ -6163,6 +6163,41 @@ fn the_destination_prompt_starts_from_the_unattended_setting() {
     );
 }
 
+/// 宛先入力の「コピー後に検証」行は、コピーでだけ出て（初期値は設定 `verify_after_copy`）、
+/// 移動には出さない（#1387）。
+///
+/// 落ちる条件: 設定の値が初期値へ届かない、または移動の宛先入力にも行が出る。
+#[test]
+fn the_destination_prompt_offers_verify_only_for_copy() {
+    use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    for (is_move, expected) in [(false, Some(true)), (true, None)] {
+        let mut setup = TestSetup::new();
+        let dialogs = setup_for_transfer(&mut setup);
+        std::fs::write(
+            setup._config_file.path(),
+            "[confirmations]
+ask_transfer_destination = true
+[file_operations]
+verify_after_copy = true
+",
+        )
+        .expect("設定ファイルを書けるべき");
+        dialogs.push_transfer_dest_result(None);
+
+        with_modal_pump(&mut setup.state, |s, w| {
+            FileOperationController::handle_transfer_paths(s, w, is_move, TransferPlacement::Flat)
+        });
+
+        assert_eq!(
+            *dialogs.transfer_dest_verify_calls.lock().unwrap(),
+            vec![expected],
+            "is_move={is_move}"
+        );
+    }
+}
+
 /// ダイアログを出さない既定の 2 ペイン `C` は、**従来どおり設定の無人モードで**投入する
 /// （#2017 で即投入の経路を壊していない）。
 #[test]

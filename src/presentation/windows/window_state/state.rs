@@ -309,6 +309,9 @@ pub struct ProgressDialogEntry {
     pub rate: TransferRateEstimator,
     /// カスケード表示の段（`DialogService::create_progress_dialog` の `slot`）。
     pub slot: usize,
+    /// コピー後の検証段階（#1387）に入ったか。操作ラベルの「（検証中）」の根拠で、ラベルを組み直す
+    /// たび（順番待ちの件数が変わるたび）に参照する。
+    pub verifying: bool,
 }
 
 pub struct UIState {

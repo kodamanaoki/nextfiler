@@ -65,6 +65,30 @@ fn failed(path: &str, detail: &str) -> UnfinishedItem {
     )
 }
 
+/// 検証の 3 種別はどれも「検証の行」で、見出しを切り替える根拠になる。取りこぼし系
+/// （`Skipped` / `Failed` / `Unknown`）だけなら従来の見出しのまま。
+///
+/// 落ちる条件: 3 種別のどれかを数え落とす、または取りこぼし系を検証の行と数える。
+#[test]
+fn has_verify_rows_is_true_for_each_verify_kind_only() {
+    let item = |kind| UnfinishedItem::from_path(PathBuf::from("C:\\a.txt"), kind);
+    for kind in [
+        UnfinishedKind::VerifyMismatch,
+        UnfinishedKind::VerifyUnreadable {
+            detail: FailureDetail::Raw("x".to_string()),
+        },
+        UnfinishedKind::NotVerified,
+    ] {
+        assert!(has_verify_rows(&[skipped("C:\\b.txt"), item(kind)]));
+    }
+    assert!(!has_verify_rows(&[
+        skipped("C:\\a.txt"),
+        failed("C:\\b.txt", "d"),
+        item(UnfinishedKind::Unknown),
+    ]));
+    assert!(!has_verify_rows(&[]));
+}
+
 // ─── 行の組み立て ────────────────────────────────────────────────────────
 
 /// 名前と**出所の親フォルダー**が別々の列に出る。名前だけだと、同名の葉が複数並んだときに

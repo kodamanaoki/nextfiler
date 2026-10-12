@@ -1060,6 +1060,7 @@ op-transfer-conflict-overwrite = Overwrite
 op-transfer-conflict-skip = Skip
 op-transfer-conflict-keep-both = Keep both
 op-transfer-conflict-newer = Keep the newer one
+op-transfer-verify = &Verify after copying
 # "Name" row in the destination dialog opened by Copy As / Move As (#1473).
 op-transfer-as-name-label = Name
 
@@ -1469,6 +1470,7 @@ batch-rename-token-pages = Pages
 batch-rename-execute = &Rename
 batch-rename-cancel = Cancel
 progress-remaining-jobs = {" "}({$count} queued)
+progress-operation-verifying = { $operation } (verifying)
 # Apply view settings recursively to a subtree (#485, Dolphin ApplyViewPropsJob equivalent)
 progress-operation-apply-viewprops = Applying view settings...
 apply-viewprops-progress = Processing {$count} folders...
@@ -2394,6 +2396,7 @@ seafile-error-encrypted-library = The encrypted library "{ $name }" cannot be op
 # List of items a transfer did not deliver (#1904). Copy and move get separate titles
 # because for a move "not delivered" also implies the item is still at the source.
 transfer-report-title-copy = Items Not Copied
+transfer-report-title-copy-verify = Items with copy or verification problems
 transfer-report-title-move = Items Not Moved
 transfer-report-col-name = Name
 # The location column shows the parent folder. The list can include descendants, not just
@@ -2408,6 +2411,7 @@ transfer-report-reason-verify-mismatch = Verification mismatch
 transfer-report-reason-verify-unreadable = Could not verify
 transfer-report-reason-not-verified = Not verified (server-side copy)
 transfer-report-summary = { $count } item(s) were not transferred. Check the ones you want to retry.
+transfer-report-summary-verify = { $count } items had problems. Check the items to retry.
 transfer-report-retry = &Retry
 # Reason for items dropped before, or rejected when, handing them to the shell.
 transfer-report-detail-not-queued = Could not start the transfer
@@ -2506,4 +2510,5 @@ job-list-outcome-incomplete = Incomplete
 job-list-outcome-failed = Failed
 job-list-outcome-cancelled = Cancelled
 job-list-detail-unfinished = Items not transferred ({ $count }):
+job-list-detail-unfinished-verify = Items with copy or verification problems ({ $count }):
 job-list-detail-more = … and { $count } more

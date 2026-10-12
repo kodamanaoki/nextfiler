@@ -1058,6 +1058,7 @@ op-transfer-conflict-overwrite = 上書き
 op-transfer-conflict-skip = スキップ
 op-transfer-conflict-keep-both = 両方残す
 op-transfer-conflict-newer = 新しい方を残す
+op-transfer-verify = コピー後に検証する(&V)
 # 別名でコピー / 移動（#1473）で宛先入力ダイアログに並ぶ「名前」の行。
 op-transfer-as-name-label = 名前
 
@@ -1460,6 +1461,7 @@ batch-rename-token-pages = ページ数
 batch-rename-execute = 実行(&R)
 batch-rename-cancel = キャンセル
 progress-remaining-jobs = {" "}（残り {$count} 件）
+progress-operation-verifying = { $operation }（検証中）
 # サブツリーへのビュー設定一括適用（#485・Dolphin ApplyViewPropsJob 相当）
 progress-operation-apply-viewprops = ビュー設定を適用中...
 apply-viewprops-progress = {$count} 個のフォルダーを処理中...
@@ -2382,6 +2384,7 @@ seafile-error-encrypted-library = 暗号化ライブラリ「{ $name }」は開�
 # 転送で運ばれなかった項目の一覧（#1904）。コピーと移動で見出しを分けるのは、
 # 移動では「運ばれなかった＝出所に残っている」という含みが増えるため。
 transfer-report-title-copy = コピーされなかった項目
+transfer-report-title-copy-verify = コピー・検証で問題のあった項目
 transfer-report-title-move = 移動されなかった項目
 transfer-report-col-name = 名前
 # 出所には親フォルダーを出す。一覧にはトップレベル以外（配下の葉）も並ぶため、
@@ -2396,6 +2399,7 @@ transfer-report-reason-verify-mismatch = 検証で不一致
 transfer-report-reason-verify-unreadable = 検証できず
 transfer-report-reason-not-verified = 未検証（サーバー内コピー）
 transfer-report-summary = { $count } 件が運ばれませんでした。再試行する項目にチェックを付けてください。
+transfer-report-summary-verify = { $count } 件に問題がありました。再試行する項目にチェックを付けてください。
 transfer-report-retry = 再試行(&R)
 # シェルへ渡す前に外した／渡せなかった項目の理由。
 transfer-report-detail-not-queued = 転送を開始できませんでした
@@ -2493,4 +2497,5 @@ job-list-outcome-incomplete = 一部未転送
 job-list-outcome-failed = 失敗
 job-list-outcome-cancelled = 中止
 job-list-detail-unfinished = 運ばれなかった項目（{ $count } 件）:
+job-list-detail-unfinished-verify = コピー・検証で問題のあった項目（{ $count } 件）:
 job-list-detail-more = … ほか { $count } 件

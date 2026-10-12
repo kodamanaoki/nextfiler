@@ -197,6 +197,7 @@ pub trait DialogService: Send + Sync {
         initial_value: &str,
         initial_policy: Option<crate::domain::job_ui::UnattendedPolicy>,
         rename_from: Option<&str>,
+        initial_verify: Option<bool>,
         history: Vec<String>,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
         history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
@@ -634,6 +635,7 @@ impl DialogService for WindowsDialogService {
         initial_value: &str,
         initial_policy: Option<crate::domain::job_ui::UnattendedPolicy>,
         rename_from: Option<&str>,
+        initial_verify: Option<bool>,
         history: Vec<String>,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
         history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
@@ -654,6 +656,7 @@ impl DialogService for WindowsDialogService {
             initial_value,
             initial_policy,
             rename_from,
+            initial_verify,
             history,
             h_font,
         )

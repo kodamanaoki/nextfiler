@@ -63,6 +63,19 @@ pub struct ReportRow {
     pub src: PathBuf,
 }
 
+/// 一覧にコピー後の検証（#1387）の行が 1 件でもあるか。あれば見出しと要約を「コピーされなかった」
+/// から「コピー・検証で問題のあった項目」へ切り替える（運べたが一致しない行に前者は合わない）。
+pub fn has_verify_rows(unfinished: &[UnfinishedItem]) -> bool {
+    unfinished.iter().any(|item| {
+        matches!(
+            item.kind,
+            UnfinishedKind::VerifyMismatch
+                | UnfinishedKind::VerifyUnreadable { .. }
+                | UnfinishedKind::NotVerified
+        )
+    })
+}
+
 /// 一覧の理由の見出し（#1904）。文言の解決は呼び出し側が済ませて渡す。
 pub struct ReportLabels<'a> {
     pub skipped: &'a str,
