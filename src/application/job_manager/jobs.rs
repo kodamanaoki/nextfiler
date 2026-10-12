@@ -2383,6 +2383,7 @@ impl FileJob for CopyJob {
             ctx.progress,
             ctx.cancellation_token,
             &mut unfinished,
+            &crate::infrastructure::item_metadata::MetadataResolver,
         )?;
         // copy では出所が残るのが正しいので、開いた出所フォルダー（#2029）は使わず捨てる
         // ——後始末（`remove_emptied_sources`）を呼ぶのは `MoveJob` だけ。
@@ -2392,6 +2393,12 @@ impl FileJob for CopyJob {
             opened: _,
             ensure_dirs,
         } = expansion;
+
+        // 包含マスク付きの転送が 1 件も運ばずに終わるか（#2577）。取りこぼしが無いのに空なら、
+        // 承認した転送が何もしなかったことを UI がトーストで知らせる（`TransferReport::nothing_matched`）。
+        let nothing_matched = self.items.iter().any(|s| s.include_mask().is_some())
+            && items.is_empty()
+            && unfinished.is_empty();
 
         // ジョブ全体で 1 つの ConflictResolver を共有し、「すべて上書き/スキップ」を全グループへ及ぼす。
         // 無人モード（#1448）ならリゾルバが方針で即答し、delegate へは一度も尋ねない。
@@ -2538,6 +2545,7 @@ impl FileJob for CopyJob {
         *ctx.transfer_report.borrow_mut() = Some(super::TransferReport {
             unfinished,
             sources: items,
+            nothing_matched,
         });
         result
     }
@@ -2590,6 +2598,7 @@ impl FileJob for MoveJob {
             ctx.progress,
             ctx.cancellation_token,
             &mut unfinished,
+            &crate::infrastructure::item_metadata::MetadataResolver,
         )?;
         // `opened`（#2029）は運び終えたあとの後始末（`remove_emptied_sources`）へ渡すため
         // 取っておく——**move だけ**の後始末で、copy は呼ばない。
@@ -2599,6 +2608,12 @@ impl FileJob for MoveJob {
             opened,
             ensure_dirs,
         } = expansion;
+
+        // 包含マスク付きの転送が 1 件も運ばずに終わるか（#2577）。取りこぼしが無いのに空なら、
+        // 承認した転送が何もしなかったことを UI がトーストで知らせる（`TransferReport::nothing_matched`）。
+        let nothing_matched = self.items.iter().any(|s| s.include_mask().is_some())
+            && items.is_empty()
+            && unfinished.is_empty();
 
         // ジョブ全体で 1 つの ConflictResolver を共有する（Copy と同様。件数は展開後）。
         let mut conflict = ConflictResolver::for_policy(
@@ -2798,6 +2813,7 @@ impl FileJob for MoveJob {
         *ctx.transfer_report.borrow_mut() = Some(super::TransferReport {
             unfinished,
             sources: items,
+            nothing_matched,
         });
         result
     }
@@ -4675,6 +4691,7 @@ pub struct FolderSizeJob {
     pub notifier: Arc<dyn super::FolderSizeNotifier>,
     /// 保持フィルター（#1347・#2229）の照合語。フォルダー対象の配下だけを絞る
     /// （トップレベルの対象がファイルなら関わらず数える。`measure_target` の規約）。
+    /// メタデータ条件（`width:` 等, #2577）も含めて評価する。
     pub mask: Option<String>,
     /// ディスク使用量の計算（#1481）。`true` なら論理サイズに加えて占有サイズも求める
     /// （ファイル 1 件ごとにハンドルを開くので重い）。`false` は従来どおり probe を一切呼ばない。
@@ -4719,12 +4736,12 @@ impl FileJob for FolderSizeJob {
         // （途中経過を確定側へ書き戻すと、失敗した対象の分が最終結果に混ざる）。
         let mut done = FolderSizeTotals::default();
         let last_sent = std::cell::Cell::new(std::time::Instant::now());
-        // 1 回だけ組んで全対象で使い回す（`ItemCondition::matcher` と同じ理由）。
+        // 1 回だけ組んで全対象で使い回す（`ItemCondition::matcher` と同じ理由）。メタデータ条件
+        // （#2577）は走査中にこのジョブのスレッドで 1 件ずつ読んで評価する。
         let mask = self
             .mask
             .as_deref()
-            .map(crate::application::item_condition::ItemCondition::parse)
-            .map(|p| p.condition);
+            .map(crate::application::subtree_mask::SubtreeMask::parse);
 
         // 占有の計測器は全対象で 1 つ（ハードリンクの重複を対象をまたいで除くため）。
         let probe = crate::infrastructure::local_filesystem::query::file_allocation;
@@ -4773,6 +4790,7 @@ impl FileJob for FolderSizeJob {
                 Some(ctx.cancellation_token),
                 &report,
                 mask.as_ref(),
+                &crate::infrastructure::item_metadata::MetadataResolver,
                 tally.as_mut(),
             ) {
                 // キャンセルはこの 1 件の失敗ではなくジョブ全体の中断。エントリに畳むと
@@ -5527,6 +5545,7 @@ impl FileJob for FilteredDeleteScanJob {
             ctx.progress,
             ctx.cancellation_token,
             &mut unfinished,
+            &crate::infrastructure::item_metadata::MetadataResolver,
         )?;
         // キャンセルやエラーでは `?` で早期に抜けるので、ここに来るのは成功時だけ——
         // 中断された走査を「対象件数」として確認ダイアログへ出すと、実際より少ない数を

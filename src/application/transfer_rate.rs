@@ -160,7 +160,9 @@ fn remaining_bytes(info: &ProgressInfo) -> Option<u64> {
     let known = match info.byte_scope {
         ByteProgressScope::Job => true,
         ByteProgressScope::Item => info.total_items <= 1,
-        ByteProgressScope::Ratio | ByteProgressScope::Calculating => false,
+        ByteProgressScope::Ratio
+        | ByteProgressScope::Calculating
+        | ByteProgressScope::Collecting => false,
     };
     known.then(|| info.total_bytes.saturating_sub(info.processed_bytes))
 }

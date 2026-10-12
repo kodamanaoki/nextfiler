@@ -275,12 +275,17 @@ pub struct TransferReport {
     /// フォルダー・降りなかった reparse point）は展開後の列に居らず、投入時の列にしか
     /// 居ないため、どちらか片方では足りない。
     pub sources: Vec<crate::domain::file_system::TransferSource>,
+    /// 包含マスク（保持フィルター #2229・条件付きコピー / 移動 #1451）付きの転送で、展開の結果
+    /// 運ぶファイルが 1 件も無かったか（#2577）。取りこぼし（`unfinished`）が無いのに 0 件なら、
+    /// 確認で承認した転送が何もせずに終わったことを UI がトーストで知らせる——メタデータ条件は
+    /// 入口で読めず、確認には名前などで残った件数が出るので、黙って終わると壊れて見える。
+    pub nothing_matched: bool,
 }
 
 impl TransferReport {
-    /// 報せることが 1 件でもあるか。UI はこれが偽なら一覧を出さない。
+    /// 報せることが 1 件でもあるか。UI はこれが偽なら一覧もトーストも出さない。
     pub fn has_anything(&self) -> bool {
-        !self.unfinished.is_empty()
+        !self.unfinished.is_empty() || self.nothing_matched
     }
 }
 

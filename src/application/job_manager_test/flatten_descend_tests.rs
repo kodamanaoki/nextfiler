@@ -1809,6 +1809,7 @@ fn collect_masked(
         &|_| {},
         &cancel,
         &mut unfinished,
+        &crate::infrastructure::item_metadata::MetadataResolver,
     );
     (res, unfinished)
 }
@@ -2349,4 +2350,423 @@ fn the_masked_expansion_carries_a_dedup_child() {
         )],
         "未完了に載るのは読めない tag の子だけ"
     );
+}
+
+// ---- マスクのメタデータ条件（#2577） ----
+
+/// パス → 幅の表を引くリゾルバ（表に無いパスは値なし）。
+struct WidthResolver(Vec<(PathBuf, u32)>);
+
+impl crate::application::roles_updater::RoleResolver for WidthResolver {
+    fn resolve(
+        &self,
+        item: &crate::application::roles_updater::RoleItem,
+        _kind: crate::application::roles_updater::RoleKind,
+    ) -> Result<crate::application::roles_updater::RoleValue, AppError> {
+        let meta = self.0.iter().find(|(p, _)| *p == item.path).map(|(_, w)| {
+            Arc::new(crate::domain::item_metadata::ItemMetadata {
+                width: Some(*w),
+                ..Default::default()
+            })
+        });
+        Ok(crate::application::roles_updater::RoleValue::Metadata(meta))
+    }
+}
+
+fn widths(table: &[(&str, u32)]) -> WidthResolver {
+    WidthResolver(table.iter().map(|(p, w)| (PathBuf::from(p), *w)).collect())
+}
+
+/// `expand_descended` を偽のリゾルバで直接呼ぶ（進捗は捨て、キャンセル無し）。展開後の項目の出所パス
+/// （ソート済み）と `unfinished` を返す。
+fn expand_with(
+    items: Vec<TransferSource>,
+    resolver: &dyn crate::application::roles_updater::RoleResolver,
+) -> (Vec<PathBuf>, Vec<UnfinishedItem>) {
+    let cancel = AtomicBool::new(false);
+    let mut unfinished = Vec::new();
+    let expansion = super::super::flatten_descend::expand_descended(
+        &items,
+        &|_| {},
+        &cancel,
+        &mut unfinished,
+        resolver,
+    )
+    .expect("展開は成功するべき");
+    let mut paths: Vec<PathBuf> = expansion.items.iter().map(|i| i.path.clone()).collect();
+    paths.sort();
+    (paths, unfinished)
+}
+
+/// メタデータ条件のマスク付きフォルダーは、値を読んで一致したファイルだけに展開される。
+///
+/// 落ちる条件: メタデータ条件を落とす（全 jpg を運ぶ）、または値なしを一致扱いにする。
+#[test]
+fn masked_expansion_evaluates_metadata() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(
+        &fs,
+        "C:\\proj\\pics",
+        &[
+            ("big.jpg", false),
+            ("small.jpg", false),
+            ("none.jpg", false),
+            ("note.txt", false),
+        ],
+    );
+    let resolver = widths(&[
+        ("C:\\proj\\pics\\big.jpg", 4000),
+        ("C:\\proj\\pics\\small.jpg", 800),
+        ("C:\\proj\\pics\\note.txt", 4000),
+    ]);
+
+    let (paths, unfinished) = expand_with(
+        vec![masked_dir("C:\\proj\\pics", "*.jpg width:>1000", &fs_dyn)],
+        &resolver,
+    );
+
+    assert_eq!(paths, vec![PathBuf::from("C:\\proj\\pics\\big.jpg")]);
+    assert!(
+        unfinished.is_empty(),
+        "不一致は黙って飛ばす: {unfinished:?}"
+    );
+}
+
+/// 集中複写 / 集中移動（`Descend::Flatten`）＋マスクの経路でも同じ判定をする。
+///
+/// 落ちる条件: Flatten 腕のマスクだけメタデータ条件を落とす。
+#[test]
+fn masked_flatten_evaluates_metadata() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(
+        &fs,
+        "C:\\proj\\pics",
+        &[("big.jpg", false), ("small.jpg", false), ("sub", true)],
+    );
+    put_dir(&fs, "C:\\proj\\pics\\sub", &[("deep.jpg", false)]);
+    let resolver = widths(&[
+        ("C:\\proj\\pics\\big.jpg", 4000),
+        ("C:\\proj\\pics\\small.jpg", 800),
+        ("C:\\proj\\pics\\sub\\deep.jpg", 2000),
+    ]);
+
+    let (paths, unfinished) = expand_with(
+        vec![masked_flatten_dir(
+            "C:\\proj\\pics",
+            "*.jpg width:>1000",
+            &fs_dyn,
+        )],
+        &resolver,
+    );
+
+    assert_eq!(
+        paths,
+        vec![
+            PathBuf::from("C:\\proj\\pics\\big.jpg"),
+            PathBuf::from("C:\\proj\\pics\\sub\\deep.jpg"),
+        ]
+    );
+    assert!(unfinished.is_empty(), "{unfinished:?}");
+}
+
+/// マスク付きの**ファイル**項目（条件付き操作がジョブへ委ねた形）は、メタデータ条件を
+/// 評価する。不一致なら展開結果から消え、`unfinished` にも載らない。一致なら残る。
+///
+/// 落ちる条件: ファイル項目を無条件に通す（不一致が残る）、または一致を落とす。
+#[test]
+fn a_top_level_file_with_a_metadata_mask_is_evaluated() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    fs.set_read_data(PathBuf::from("C:\\proj\\big.jpg"), b"x".to_vec());
+    fs.set_read_data(PathBuf::from("C:\\proj\\small.jpg"), b"x".to_vec());
+    let resolver = widths(&[("C:\\proj\\big.jpg", 4000), ("C:\\proj\\small.jpg", 800)]);
+    let masked_file = |path: &str| {
+        TransferSource::all_from(vec![PathBuf::from(path)], vec![leaf(path)], &fs_dyn)
+            .remove(0)
+            .with_subtree(Some(SubtreeFilter::Include(
+                "*.jpg width:>1000".to_string(),
+            )))
+    };
+
+    let (paths, unfinished) = expand_with(
+        vec![
+            masked_file("C:\\proj\\big.jpg"),
+            masked_file("C:\\proj\\small.jpg"),
+        ],
+        &resolver,
+    );
+
+    assert_eq!(paths, vec![PathBuf::from("C:\\proj\\big.jpg")]);
+    assert!(unfinished.is_empty(), "黙って運ばない: {unfinished:?}");
+}
+
+/// 読むたびに呼び出しを数え、最初の 1 回で中断を立てるリゾルバ。
+struct CancellingResolver<'a> {
+    cancel: &'a AtomicBool,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::application::roles_updater::RoleResolver for CancellingResolver<'_> {
+    fn resolve(
+        &self,
+        _item: &crate::application::roles_updater::RoleItem,
+        _kind: crate::application::roles_updater::RoleKind,
+    ) -> Result<crate::application::roles_updater::RoleValue, AppError> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(crate::application::roles_updater::RoleValue::Metadata(None))
+    }
+}
+
+/// 直接選んだファイルのメタデータ読み取り（#2577）の合間にも中断を見る。1 件目の読み取り中に
+/// 中断されたら、2 件目を読まずに `OperationCancelled` で抜ける。
+///
+/// 落ちる条件: 項目ループで中断を見ない（選んだ全ファイルを読み終えるまで止まらない）。
+#[test]
+fn reading_top_level_files_stops_at_cancellation() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    fs.set_read_data(PathBuf::from("C:\\proj\\a.jpg"), b"x".to_vec());
+    fs.set_read_data(PathBuf::from("C:\\proj\\b.jpg"), b"x".to_vec());
+    let masked_file = |path: &str| {
+        TransferSource::all_from(vec![PathBuf::from(path)], vec![leaf(path)], &fs_dyn)
+            .remove(0)
+            .with_subtree(Some(SubtreeFilter::Include(
+                "*.jpg width:>1000".to_string(),
+            )))
+    };
+    let cancel = AtomicBool::new(false);
+    let resolver = CancellingResolver {
+        cancel: &cancel,
+        calls: Default::default(),
+    };
+    let mut unfinished = Vec::new();
+
+    let res = super::super::flatten_descend::expand_descended(
+        &[
+            masked_file("C:\\proj\\a.jpg"),
+            masked_file("C:\\proj\\b.jpg"),
+        ],
+        &|_| {},
+        &cancel,
+        &mut unfinished,
+        &resolver,
+    );
+
+    assert!(matches!(res, Err(AppError::OperationCancelled)));
+    assert_eq!(
+        resolver.calls.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "中断後に 2 件目を読まない"
+    );
+}
+
+/// ジョブを実行し、ジョブが書いた報告をそのまま返す（`run_job_watching` は `unfinished` しか返さない）。
+fn run_job_full(
+    job: &dyn FileJob,
+) -> (
+    Result<(), AppError>,
+    Option<crate::application::job_manager::TransferReport>,
+) {
+    let cancel = AtomicBool::new(false);
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &|_| {},
+        cancellation_token: &cancel,
+        ui: &ui as &dyn JobUiDelegate,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    let res = job.execute(&ctx);
+    let report = ctx.transfer_report.borrow_mut().take();
+    (res, report)
+}
+
+/// 包含マスク付きの転送が 1 件も運ばずに終わったら、報告に `nothing_matched` が立つ（#2577）。
+/// 一致があれば立たない。copy と move の両方で見る。
+///
+/// 落ちる条件: 0 件を報告しない（承認した転送が黙って何もせず終わる）、または一致があるのに立てる。
+#[test]
+fn a_masked_transfer_that_matches_nothing_reports_it() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(&fs, "C:\\proj\\a", &[("w.txt", false)]);
+    put_dir(&fs, "C:\\proj\\b", &[("x.jpg", false)]);
+
+    for is_move in [false, true] {
+        let job = |items: Vec<TransferSource>| -> Box<dyn FileJob> {
+            if is_move {
+                Box::new(move_job(items, &fs_dyn))
+            } else {
+                Box::new(copy_job(items, &fs_dyn))
+            }
+        };
+        let (res, report) =
+            run_job_full(job(vec![masked_dir("C:\\proj\\a", "*.jpg", &fs_dyn)]).as_ref());
+        res.expect("一致ゼロでもジョブは成功するべき");
+        let report = report.expect("報告は常に書かれる");
+        assert!(report.nothing_matched, "is_move={is_move}");
+        assert!(report.has_anything(), "UI まで届く");
+
+        let (_, report) =
+            run_job_full(job(vec![masked_dir("C:\\proj\\b", "*.jpg", &fs_dyn)]).as_ref());
+        assert!(!report.unwrap().nothing_matched, "is_move={is_move}");
+    }
+}
+
+/// 展開が長引いたときだけ「収集中」（`ByteProgressScope::Collecting`）の進捗が届く（#2577）。
+/// 一瞬で終わる展開では送らない（上書き確認より前に進捗ダイアログを割り込ませない）。
+///
+/// 落ちる条件: 長引いても送らない（処理件数 0 のままダイアログが出ず、キャンセルできない）、
+/// または速い展開でも送る。
+#[test]
+fn a_slow_expansion_reports_collecting_progress() {
+    struct SlowResolver;
+    impl crate::application::roles_updater::RoleResolver for SlowResolver {
+        fn resolve(
+            &self,
+            _item: &crate::application::roles_updater::RoleItem,
+            _kind: crate::application::roles_updater::RoleKind,
+        ) -> Result<crate::application::roles_updater::RoleValue, AppError> {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Ok(crate::application::roles_updater::RoleValue::Metadata(None))
+        }
+    }
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    put_dir(
+        &fs,
+        "C:\\proj\\pics",
+        &[("a.jpg", false), ("b.jpg", false), ("c.jpg", false)],
+    );
+    let collect = |resolver: &dyn crate::application::roles_updater::RoleResolver| {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let cancel = AtomicBool::new(false);
+        let mut unfinished = Vec::new();
+        super::super::flatten_descend::expand_descended(
+            &[masked_dir("C:\\proj\\pics", "*.jpg width:>1000", &fs_dyn)],
+            &|info: ProgressInfo| seen.lock().unwrap().push(info),
+            &cancel,
+            &mut unfinished,
+            resolver,
+        )
+        .expect("展開は成功するべき");
+        seen.into_inner()
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.byte_scope == crate::domain::file_system::ByteProgressScope::Collecting)
+            .count()
+    };
+
+    // 3 件 × 300ms：2 件目を調べる時点で 0.5 秒を過ぎている。一致は 0 件のまま（値なし）なので、
+    // 一致件数ではなく時間で知らせていることも同時に見ている。速い展開で送らないことは
+    // 壁時計に頼らない `the_collect_ticker_waits_and_throttles` が見る。
+    assert!(
+        collect(&SlowResolver) >= 1,
+        "長引いた展開は収集中を知らせる"
+    );
+}
+
+/// 「収集中」の間引き（#2577）。開始から 0.5 秒未満は送らず、送った後は 250ms 空くまで送らない。
+/// 知らせ始めた後は既存の収集中の通知も Collecting で載せる（速度の行がちらつかない）。
+///
+/// 落ちる条件: 速い展開でも送る（上書き確認より先にダイアログが割り込む）、間引かずに毎件送る、
+/// または知らせ始めた後も既存の通知を Item のまま送る。
+#[test]
+fn the_collect_ticker_waits_and_throttles() {
+    use crate::domain::file_system::ByteProgressScope;
+    let seen = std::sync::Mutex::new(Vec::new());
+    let progress = |info: ProgressInfo| seen.lock().unwrap().push(info.byte_scope);
+
+    let mut fresh = super::super::flatten_descend::CollectTicker::new();
+    fresh.tick(0, "a.jpg", &progress);
+    assert!(seen.lock().unwrap().is_empty(), "始まったばかりは送らない");
+    assert_eq!(fresh.scope(), ByteProgressScope::Item);
+
+    let mut slow = super::super::flatten_descend::CollectTicker::started_at(
+        std::time::Instant::now() - std::time::Duration::from_secs(1),
+    );
+    slow.tick(0, "a.jpg", &progress);
+    slow.tick(0, "b.jpg", &progress);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![ByteProgressScope::Collecting],
+        "長引いたら送り、直後の 2 件目は間引く"
+    );
+    assert_eq!(slow.scope(), ByteProgressScope::Collecting);
+}
+
+/// メタデータを読まないマスク（`*.png`）が付いたファイルは、名前が合わなくても素通し
+/// （直接選んだファイルは常に対象、という従来の規約）。
+///
+/// 落ちる条件: メタデータ条件が無いマスクまでファイル項目に効かせる。
+#[test]
+fn a_top_level_file_without_metadata_mask_passes_through() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    fs.set_read_data(PathBuf::from("C:\\proj\\a.jpg"), b"x".to_vec());
+    let item = TransferSource::all_from(
+        vec![PathBuf::from("C:\\proj\\a.jpg")],
+        vec!["a.jpg".to_string()],
+        &fs_dyn,
+    )
+    .remove(0)
+    .with_subtree(Some(SubtreeFilter::Include("*.png".to_string())));
+
+    let (paths, unfinished) = expand_with(vec![item], &widths(&[]));
+
+    assert_eq!(paths, vec![PathBuf::from("C:\\proj\\a.jpg")]);
+    assert!(unfinished.is_empty());
+}
+
+/// 実ファイルの JPEG を条件付き削除の走査ジョブで読み、幅 > 1000 だけを返す。
+///
+/// 落ちる条件: 本番リゾルバがつながっていない（メタデータ条件が常に不一致になり 0 件）。
+/// プロパティハンドラーが無い環境では 0 件が正しい（検索 FS のテストと同じ扱い）。
+#[cfg(windows)]
+#[test]
+fn filtered_delete_scan_reads_real_jpeg_metadata() {
+    use crate::infrastructure::item_metadata::fixtures::{handler_registered, jpeg_bytes_with};
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("big.jpg"),
+        jpeg_bytes_with(4000, 100, "2024:05:06 10:00:00"),
+    )
+    .unwrap();
+    std::fs::write(
+        temp.path().join("small.jpg"),
+        jpeg_bytes_with(800, 100, "2024:05:06 10:00:00"),
+    )
+    .unwrap();
+    let fs_dyn: Arc<dyn FileSystem> =
+        Arc::new(crate::infrastructure::local_filesystem::LocalFileSystem::new());
+
+    // ジョブ（`FilteredDeleteScanJob`）を実際に走らせる——`jobs.rs` が本番のリゾルバを
+    // 渡していることまでをここで見る（展開関数を直接呼ぶと配線の抜けを捕まえられない）。
+    let collected = Arc::new(std::sync::Mutex::new(FilteredDeleteScan::default()));
+    run_job(FilteredDeleteScanJob {
+        items: vec![masked_dir(
+            &temp.path().to_string_lossy(),
+            "*.jpg width:>1000",
+            &fs_dyn,
+        )],
+        collected: collected.clone(),
+    })
+    .unwrap();
+    let scan = collected.lock().unwrap().clone();
+    let names: Vec<String> = scan.files.into_iter().map(|f| f.name).collect();
+
+    assert_eq!(scan.unfinished_count, 0);
+    if handler_registered(".jpg") {
+        assert_eq!(names, vec!["big.jpg".to_string()]);
+    } else {
+        assert!(names.is_empty(), "ハンドラー無しでは 0 件のはず: {names:?}");
+    }
 }

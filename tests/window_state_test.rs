@@ -263,6 +263,7 @@ fn a_transfer_with_unfinished_items_is_recorded_as_incomplete() {
                 nextfiler::domain::file_system::UnfinishedKind::Skipped,
             )],
             sources: vec![],
+            nothing_matched: false,
         }),
     };
     FileOperationController::handle_file_op_complete(
@@ -300,6 +301,7 @@ fn a_cancelled_transfer_with_a_report_is_still_recorded_as_cancelled() {
                 nextfiler::domain::file_system::UnfinishedKind::Skipped,
             )],
             sources: vec![],
+            nothing_matched: false,
         }),
     };
     FileOperationController::handle_file_op_complete(

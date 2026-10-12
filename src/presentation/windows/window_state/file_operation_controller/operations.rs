@@ -158,7 +158,9 @@ fn filtered_transfer_refusal(query: &str) -> Option<FilteredTransferRefusal> {
     if !unreadable.is_empty() {
         return Some(FilteredTransferRefusal::UnreadableToken(unreadable));
     }
-    let parsed = crate::application::item_condition::ItemCondition::parse(query);
+    // メタデータ条件（#2572）は落とさない——ジョブの展開（`SubtreeMask`）が 1 件ずつ読んで
+    // 評価する（#2577）。
+    let parsed = crate::application::item_condition::ItemCondition::parse_for_listing(query);
     if !parsed.dropped.is_empty() {
         return Some(FilteredTransferRefusal::UnsupportedToken(parsed.dropped));
     }
@@ -4057,6 +4059,15 @@ impl FileOperationController {
         // 配下を絞る条件（#2229 / #1451 / #1406）は最後に付ける。フォルダーの項目にだけ載せる
         // （トップレベルで直接選んだファイルは `TransferSource::subtree` の doc のとおり
         // 絞らない——条件付き転送・除外してコピー / 移動では上で既に落としてある）。
+        //
+        // 例外（#2577）: 条件付きの転送・削除の条件がメタデータ条件（`width:` 等）を含むときは、
+        // 直接選んだファイルにも載せる。上の `pane_selection_entries_matching` は UI スレッドで
+        // 値を読めないので安い条件でしか落とせず、残りの評価はジョブの展開
+        // （`flatten_descend::expand_descended`）がファイルに付いたマスクで行う。
+        let mask_files_too = matches!(scope, SourceScope::Explicit(query)
+            if crate::application::item_condition::ItemCondition::parse_for_listing(query)
+                .condition
+                .reads_metadata());
         let subtree: Option<SubtreeFilter> = match scope {
             SourceScope::Unscoped => None,
             SourceScope::Held if list_scope => {
@@ -4074,7 +4085,7 @@ impl FileOperationController {
                 .into_iter()
                 .zip(&items)
                 .map(|(source, (_, _, _, is_dir))| {
-                    if *is_dir {
+                    if *is_dir || mask_files_too {
                         source.with_subtree(Some(subtree.clone()))
                     } else {
                         source
@@ -4093,7 +4104,12 @@ impl FileOperationController {
     /// 条件が 1 つも残らない（`content:` だけ等）ときは入口
     /// （[`Self::handle_transfer_filtered`]）が先に断るので、ここへは来ない。
     ///
+    /// メタデータ条件（`width:` 等, #2572）は [`ItemCondition::parse`] が落とすので、ここでは
+    /// 名前・サイズ・日付などの安い条件だけで落とす（UI スレッドで値を読まない）。残ったファイルは
+    /// `selection_sources_inner` がマスクを付けてジョブの展開に評価させる（#2577）。
+    ///
     /// [`ItemCondition`]: crate::application::item_condition::ItemCondition
+    /// [`ItemCondition::parse`]: crate::application::item_condition::ItemCondition::parse
     pub(super) fn pane_selection_entries_matching(
         state: &WindowState,
         query: &str,
@@ -14334,13 +14350,11 @@ mod tests {
     /// 落ちる条件: 照合から落ちるトークンが他の条件と混ざったとき（`*.log content:ERROR`）に
     /// 通してしまう（`content:` を黙って捨てて `*.log` 全部を運ぶ）、または断る理由を取り違える。
     #[test]
-    fn filtered_transfer_refuses_metadata_tokens() {
-        // メタデータ条件（#2572）は転送・削除の照合（`ItemCondition`）では評価できない。黙って
-        // 落とすと `*.jpg` 全件を運ぶので、落ちるトークンとして名指しして断る。
-        assert_eq!(
-            filtered_transfer_refusal("*.jpg width:>1920"),
-            Some(FilteredTransferRefusal::UnsupportedToken(vec!["width"]))
-        );
+    fn filtered_transfer_accepts_metadata_tokens() {
+        // メタデータ条件（#2572）はジョブの展開が 1 件ずつ読んで評価する（#2577）ので断らない。
+        // メタデータ条件だけの条件も「条件なし」にしない。
+        assert_eq!(filtered_transfer_refusal("*.jpg width:>1920"), None);
+        assert_eq!(filtered_transfer_refusal("taken:2024"), None);
     }
 
     #[test]
@@ -14597,6 +14611,41 @@ mod tests {
             got,
             vec![("src", Some("*.jpg")), ("a.jpg", None)],
             "フォルダーには条件のマスク、ファイルは一致するものだけ"
+        );
+    }
+
+    /// 条件がメタデータ条件を含むと（#2577）、直接選んだファイルは安い条件（名前）だけで落とし、
+    /// 残ったファイルにもマスクを付けてジョブへ評価を委ねる。
+    ///
+    /// 落ちる条件: 名前で落ちるファイル（`b.txt`）が残る、メタデータ条件のせいで UI 側で全ファイルを
+    /// 落とす（`matches` はメタデータ条件があると常に偽）、または残ったファイルにマスクが付かない。
+    #[test]
+    fn filtered_sources_hand_metadata_conditions_on_files_to_the_job() {
+        let items = [
+            (r"C:\proj\src", true),
+            (r"C:\proj\a.jpg", false),
+            (r"C:\proj\b.txt", false),
+        ];
+        let mut state = scoped_selection_state(&items, None, false);
+
+        let (sources, _) =
+            FileOperationController::selection_transfer_sources_filtered_with_tag_keys(
+                &mut state,
+                TransferPlacement::Flat,
+                "*.jpg width:>1000",
+            )
+            .expect("通常の一覧は転送元にできる");
+
+        let got: Vec<(&str, Option<&str>)> = sources
+            .iter()
+            .map(|s| (s.name.as_str(), s.include_mask()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("src", Some("*.jpg width:>1000")),
+                ("a.jpg", Some("*.jpg width:>1000"))
+            ],
         );
     }
 

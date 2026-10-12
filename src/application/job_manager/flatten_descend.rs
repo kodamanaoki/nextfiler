@@ -83,6 +83,12 @@
 //! - **コピーの Undo は宛先に作ったフォルダーを残す（既知の限界）。** Undo が扱うのは展開後の
 //!   ファイル（生成物をごみ箱へ送る）だけで、`ensure_dest_subdir` が宛先に作ったサブフォルダーは
 //!   記録に載らない——階層再現（#1645）と同じ。
+//! - **メタデータ条件（`width:` / `taken:` / `artist:` 等, #2577）はジョブが 1 件ずつ読んで評価する。**
+//!   [`ItemCondition::parse`](crate::application::item_condition::ItemCondition::parse) はこれらを
+//!   落とす（読み取りに I/O が要る）ので、照合は [`SubtreeMask`] に委ねる——安い条件（名前・サイズ・
+//!   日付）を先に当て、通ったファイルだけ `RoleKind::Metadata` で値を読む。フォルダー・相対パス・
+//!   異常名は読まず不一致（ローカル実体の無い起点ではメタデータ条件は 0 件）。直接選んだファイルに
+//!   マスクが付いた場合も、メタデータ条件があるときだけ評価する（[`expand_descended`]）。
 //! - [`Descend::Lift`] はマスクを無視する。引き上げは「器の直下の子を 1 段上へ」運ぶ操作で、
 //!   配下を列挙する操作ではない。
 //!
@@ -97,7 +103,8 @@
 //! [`Descend::Lift`] とは併用しない（除外付きの転送は通常の配置でしか投入されない）ので、
 //! 両者の腕では除外を見ない。
 
-use crate::application::item_condition::ItemCondition;
+use crate::application::roles_updater::RoleResolver;
+use crate::application::subtree_mask::SubtreeMask;
 use crate::domain::error::AppError;
 use crate::domain::exclude_patterns::ExcludePatterns;
 use crate::domain::file_system::{
@@ -224,11 +231,16 @@ const PROGRESS_EVERY: usize = 64;
 /// ——`img/a/broken` を再試行して `broken_x.png` になると、別フォルダーの同名ファイルとの
 /// 衝突をこの機能が防げない。読み替えは `transfer_report_controller::retry_sources` が
 /// `owner.descend` を見て行う。
+///
+/// マスクのメタデータ条件（#2577）の値は `metadata` で読む。本番のジョブ（`jobs.rs`）は
+/// `infrastructure::item_metadata::MetadataResolver` を渡し、テストは偽のリゾルバを渡す
+/// （この層を Infrastructure へ依存させない。`docs/dev/architecture.md` の原則 2）。
 pub(super) fn expand_descended(
     items: &[TransferSource],
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
     cancellation_token: &AtomicBool,
     unfinished: &mut Vec<UnfinishedItem>,
+    metadata: &dyn RoleResolver,
 ) -> Result<DescendExpansion, AppError> {
     // 降下の指示もマスクも 1 つも無ければ、従来の転送と 1 バイトも違わない道を通す
     // （`get_item` の往復も 1 回払わない）。
@@ -249,8 +261,18 @@ pub(super) fn expand_descended(
     let mut opened: Vec<OpenedSource> = Vec::new();
     let mut ensure_dirs: Vec<Vec<String>> = Vec::new();
     let mut found = 0usize;
+    // 直接選んだファイルに付いたマスク（#2577）の解釈。投入側は全項目に同じマスクを配るので、
+    // 文字列が変わったときだけ組み直す（ファイルごとに解析・正規表現の組み立てを繰り返さない）。
+    let mut top_mask: Option<(String, SubtreeMask)> = None;
+    // 展開が長引いたときだけ「収集中」を知らせる（#2577）。
+    let mut ticker = CollectTicker::new();
 
     for item in items {
+        // 直接選んだファイルもメタデータを 1 件ずつ読みうる（#2577）ので、項目ごとに中断を見る。
+        if cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        ticker.tick(expanded.len(), &item.name, progress);
         let descend = match item.descend {
             None => {
                 // `descend` の指示は無いが配下の絞り込みだけ付いている——通常のコピー / 移動で
@@ -288,9 +310,26 @@ pub(super) fn expand_descended(
                     }
                 };
                 if !entry.is_dir() {
-                    // ファイルそのものに付いた絞り込みは効かせない（利用者が明示的に選んだ）。
+                    // ファイルそのものに付いた絞り込みは、原則効かせない（利用者が明示的に選んだ）。
                     // 除外パターンに当たる直接選択のファイルは投入側（`selection_sources_inner`）
-                    // が落としている。
+                    // が落としている。保持スコープ（#2229）もファイルにマスクを付けないので
+                    // 「直接選んだファイルは常に対象」の規約は変わらない。
+                    //
+                    // 例外（#2577）: 包含マスクがメタデータ条件を読むときだけ評価する。直接選んだ
+                    // ファイルにマスクが付くのは、条件付き操作（#1451 / #2240）がメタデータ条件を
+                    // UI スレッドで読めないため投入側がジョブへ委ねたときだけ。不一致なら黙って
+                    // 運ばない（`placements` / `expanded` / `unfinished` のどれにも載せない）。
+                    if let SubtreeFilter::Include(mask) = filter {
+                        if top_mask.as_ref().is_none_or(|(text, _)| text != mask) {
+                            top_mask = Some((mask.clone(), SubtreeMask::parse(mask)));
+                        }
+                        if let Some((_, parsed)) = &top_mask
+                            && parsed.reads_metadata()
+                            && !parsed.matcher(metadata).matches(&entry)
+                        {
+                            continue;
+                        }
+                    }
                     placements.insert(
                         item.path.clone(),
                         DescendedPlacement {
@@ -315,6 +354,8 @@ pub(super) fn expand_descended(
                         &mut opened,
                         &mut expanded,
                         &mut found,
+                        metadata,
+                        &mut ticker,
                     )?,
                     // 除外は「運び出して空にした」フォルダーを作らない——降りたフォルダーには
                     // 必ず除外物が残るので、移動の後始末（`opened`）は積まない。
@@ -409,11 +450,12 @@ pub(super) fn expand_descended(
 
         // 保持フィルター（#2229）。マスクが付いていれば、集中複写でもファイルは一致した
         // ものだけへ絞る。1 回だけ組んで while ループ全体で使い回す。
-        let mask_condition = item.include_mask().map(ItemCondition::parse);
-        let mask_matcher = mask_condition.as_ref().map(|p| p.condition.matcher());
+        // メタデータ条件（#2577）はここで 1 件ずつ読んで評価する。
+        let mask_condition = item.include_mask().map(SubtreeMask::parse);
+        let mask_matcher = mask_condition.as_ref().map(|m| m.matcher(metadata));
         let mask_matches_all = mask_condition
             .as_ref()
-            .map(|p| p.condition.is_empty())
+            .map(SubtreeMask::is_empty)
             .unwrap_or(true);
         // opened の絞り込み（マスクがある場合だけ。無ければ従来どおり無条件で積む）。
         let mut masked_opened_candidates: Vec<(Vec<String>, PathBuf, usize)> = Vec::new();
@@ -493,14 +535,13 @@ pub(super) fn expand_descended(
                     queue.push_back((child.path, deeper, child.name));
                     continue;
                 }
+                ticker.tick(expanded.len(), &child.name, progress);
                 if let Some(matcher) = &mask_matcher
                     && !mask_matches_all
+                    && !matcher.matches(&child)
                 {
-                    let name_lower = child.name.to_lowercase();
-                    if !matcher.matches(&child, &name_lower) {
-                        // 一致しないファイルは黙って飛ばす（unfinished に載せない）。
-                        continue;
-                    }
+                    // 一致しないファイルは黙って飛ばす（unfinished に載せない）。
+                    continue;
                 }
                 let dest_name = descended_flatten_name(&base, &sub_dirs, &child.name, separator);
                 // 出所での居場所。`top_name` を先頭に置いて `sub_dirs` を続けた列——`base`
@@ -533,7 +574,7 @@ pub(super) fn expand_descended(
                 });
                 found += 1;
                 if found.is_multiple_of(PROGRESS_EVERY) {
-                    progress(collecting(found, &top_name));
+                    progress(collecting(found, &top_name, ticker.scope()));
                 }
                 if item.include_mask().is_some() {
                     for i in 0..=sub_dirs.len() {
@@ -555,7 +596,7 @@ pub(super) fn expand_descended(
     }
 
     // 分母を確定させた 1 通（進捗ダイアログはここで作られ、転送が始まるまで現れない）。
-    progress(collecting(expanded.len(), ""));
+    progress(collecting(expanded.len(), "", ticker.scope()));
     Ok(DescendExpansion {
         items: expanded,
         placements,
@@ -585,6 +626,7 @@ pub(super) fn collect_masked_files(
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
     cancellation_token: &AtomicBool,
     unfinished: &mut Vec<UnfinishedItem>,
+    metadata: &dyn RoleResolver,
 ) -> Result<Vec<TransferSource>, AppError> {
     let mut descendable: Vec<TransferSource> = Vec::with_capacity(items.len());
     for item in items {
@@ -608,7 +650,13 @@ pub(super) fn collect_masked_files(
         }
         descendable.push(item.clone());
     }
-    let expansion = expand_descended(&descendable, progress, cancellation_token, unfinished)?;
+    let expansion = expand_descended(
+        &descendable,
+        progress,
+        cancellation_token,
+        unfinished,
+        metadata,
+    )?;
     Ok(expansion.items)
 }
 
@@ -713,7 +761,7 @@ fn expand_lifted(
         });
         *found += 1;
         if found.is_multiple_of(PROGRESS_EVERY) {
-            progress(collecting(*found, &entry.name));
+            progress(collecting(*found, &entry.name, ByteProgressScope::Item));
         }
     }
 
@@ -748,12 +796,15 @@ fn expand_masked(
     opened: &mut Vec<OpenedSource>,
     expanded: &mut Vec<TransferSource>,
     found: &mut usize,
+    metadata: &dyn RoleResolver,
+    ticker: &mut CollectTicker,
 ) -> Result<(), AppError> {
     // 評価に I/O が要るトークン（`content:` / `empty:` / `tag:`）は `ItemCondition::parse` が
-    // 落とす（一覧の表示と同じ読み方）。条件が 1 つも残らなければ絞らない（全ファイル一致）。
-    let parsed = ItemCondition::parse(mask);
-    let matcher = parsed.condition.matcher();
-    let match_all = parsed.condition.is_empty();
+    // 落とす（一覧の表示と同じ読み方）。メタデータ条件（#2577）だけはここで 1 件ずつ読んで評価する。
+    // 条件が 1 つも残らなければ絞らない（全ファイル一致）。
+    let parsed = SubtreeMask::parse(mask);
+    let matcher = parsed.matcher(metadata);
+    let match_all = parsed.is_empty();
 
     // 起点が reparse point なら、配下のファイルは降りて運ぶが（`copy_one_item` の `top_src`
     // と同じ規約）、後始末（#2029）の対象にはしない。
@@ -822,12 +873,10 @@ fn expand_masked(
                 queue.push_back((child.path, deeper, child.name));
                 continue;
             }
-            if !match_all {
-                let name_lower = child.name.to_lowercase();
-                if !matcher.matches(&child, &name_lower) {
-                    // 一致しないファイルは黙って飛ばす（unfinished に載せない）。
-                    continue;
-                }
+            ticker.tick(expanded.len(), &child.name, progress);
+            if !match_all && !matcher.matches(&child) {
+                // 一致しないファイルは黙って飛ばす（unfinished に載せない）。
+                continue;
             }
 
             let mut rel_dir = item.rel_dir.clone();
@@ -865,7 +914,7 @@ fn expand_masked(
             });
             *found += 1;
             if found.is_multiple_of(PROGRESS_EVERY) {
-                progress(collecting(*found, &top_name));
+                progress(collecting(*found, &top_name, ticker.scope()));
             }
             for i in 0..=sub_dirs.len() {
                 carried.insert(sub_dirs[..i].to_vec());
@@ -1005,7 +1054,7 @@ fn expand_excluded(
             }
             scanned += 1;
             if scanned.is_multiple_of(PROGRESS_EVERY) {
-                progress(collecting(scanned, &top_name));
+                progress(collecting(scanned, &top_name, ByteProgressScope::Item));
             }
             if patterns.excludes(&child.name, child.is_dir()) {
                 // 除外に当たる子は黙って飛ばす（利用者が頼んだ結果で、運べなかった項目ではない）。
@@ -1208,14 +1257,88 @@ fn list_children(
     Ok(sink.items)
 }
 
-/// 列挙中の進捗通知。`processed_items` は 0 のままなので、ダイアログは作られても現れない。
-fn collecting(found: usize, current: &str) -> ProgressInfo {
+/// 展開がこの時間を超えて続いたら「収集中」を知らせ始める（#2577）。一瞬で終わる展開で
+/// 進捗ダイアログを出さない（上書き確認が先に出る転送で、その手前にダイアログが割り込まない）。
+const SLOW_COLLECT: std::time::Duration = std::time::Duration::from_millis(500);
+/// 「収集中」を送る最短の間隔。メッセージキューを埋めない。
+const COLLECT_TICK: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// 長引いた展開でだけ [`ByteProgressScope::Collecting`] の進捗を送る（#2577）。
+///
+/// 展開中の進捗（[`collecting`]）は処理件数が 0 のままなので、UI は進捗ダイアログを出さない
+/// ——メタデータを 1 件ずつ読む展開（`width:>4000` で数千枚を調べる等）では、何も見えず
+/// キャンセルの手段も無いまま長く待たせる。調べた項目ごとに [`Self::tick`] を呼べば、
+/// 開始から [`SLOW_COLLECT`] を過ぎたあと [`COLLECT_TICK`] おきに知らせる（一致件数ではなく
+/// 時間で間引くので、一致が 0 件の展開でも届く）。
+pub(super) struct CollectTicker {
+    started: std::time::Instant,
+    last: Option<std::time::Instant>,
+}
+
+impl CollectTicker {
+    pub(super) fn new() -> Self {
+        Self::started_at(std::time::Instant::now())
+    }
+
+    /// 開始時刻を指定して作る（テストが壁時計に頼らず「長引いた」状態を作るため）。
+    pub(super) fn started_at(started: std::time::Instant) -> Self {
+        Self {
+            started,
+            last: None,
+        }
+    }
+
+    /// 既存の収集中の通知（[`collecting`]）に載せる種別。知らせ始めた後は
+    /// [`ByteProgressScope::Collecting`]、それまでは [`ByteProgressScope::Item`]（ダイアログを出さない）。
+    pub(super) fn scope(&self) -> ByteProgressScope {
+        if self.last.is_some() {
+            ByteProgressScope::Collecting
+        } else {
+            ByteProgressScope::Item
+        }
+    }
+
+    /// 項目を 1 つ調べるたびに呼ぶ。`found` はそれまでに運ぶと決まった件数、`current` は
+    /// 調べている項目の名前。
+    pub(super) fn tick(
+        &mut self,
+        found: usize,
+        current: &str,
+        progress: &(dyn Fn(ProgressInfo) + Send + Sync),
+    ) {
+        let now = std::time::Instant::now();
+        if now.duration_since(self.started) < SLOW_COLLECT
+            || self
+                .last
+                .is_some_and(|last| now.duration_since(last) < COLLECT_TICK)
+        {
+            return;
+        }
+        self.last = Some(now);
+        progress(ProgressInfo {
+            total_items: found,
+            processed_items: 0,
+            total_bytes: 0,
+            processed_bytes: 0,
+            current_item_name: current.to_string(),
+            byte_scope: ByteProgressScope::Collecting,
+        });
+    }
+}
+
+/// 列挙中の進捗通知。`processed_items` は 0 のままなので、ダイアログは作られても現れない
+/// （長引いたときは [`CollectTicker`] が別に知らせる）。
+///
+/// `scope` は通常 [`ByteProgressScope::Item`]。[`CollectTicker`] が知らせ始めた後は
+/// [`CollectTicker::scope`] で [`ByteProgressScope::Collecting`] を渡す——Item のままだと、表示中の
+/// ダイアログで速度の行が「対象を集めています」と空欄の間でちらつく。
+fn collecting(found: usize, current: &str, scope: ByteProgressScope) -> ProgressInfo {
     ProgressInfo {
         total_items: found,
         processed_items: 0,
         total_bytes: 0,
         processed_bytes: 0,
         current_item_name: current.to_string(),
-        byte_scope: ByteProgressScope::Item,
+        byte_scope: scope,
     }
 }
