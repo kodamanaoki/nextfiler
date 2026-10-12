@@ -316,6 +316,9 @@ pub fn show(
             skipped: &crate::fl!("transfer-report-reason-skipped"),
             failed: &crate::fl!("transfer-report-reason-failed"),
             unknown: &crate::fl!("transfer-report-reason-unknown"),
+            mismatch: &crate::fl!("transfer-report-reason-verify-mismatch"),
+            unreadable: &crate::fl!("transfer-report-reason-verify-unreadable"),
+            not_verified: &crate::fl!("transfer-report-reason-not-verified"),
         },
         &|detail| match detail {
             FailureDetail::Raw(text) => text.clone(),

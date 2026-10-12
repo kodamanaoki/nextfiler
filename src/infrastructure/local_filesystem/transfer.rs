@@ -961,6 +961,29 @@ fn transfer_items(
         remove_emptied_sources(opened_sources);
     }
 
+    // コピー後の検証の材料（#1387）。Post イベントで捕捉した、実際に書かれた全対（配下・
+    // フォルダー込み。ファイルへの絞り込みは検証側）。一覧へ載りうるので、再試行の材料は
+    // 未完了の行と同じ [`attribute_to_top_level`] で決める——`from_paths` で組むと配下の
+    // ファイルの再試行が宛先の直下へ置き直す。
+    let verify_pairs: Vec<crate::domain::file_system::VerifyPair> = captured
+        .iter()
+        .map(|(src, placed)| {
+            let item = attribute_to_top_level(
+                &top_levels,
+                &placements,
+                src.clone(),
+                UnfinishedKind::Unknown,
+            );
+            crate::domain::file_system::VerifyPair {
+                src: item.src,
+                dest: placed.clone(),
+                name: item.name,
+                top_src: item.top_src,
+                rel_dir: item.rel_dir,
+            }
+        })
+        .collect();
+
     let (dests, result) = match failure {
         Some(e) => (
             build_outcomes(intended, &captured, Uncaptured::Drop),
@@ -986,8 +1009,7 @@ fn transfer_items(
             // 転送**前**に採った相対セグメント列から行う（#1854 の規約）。
             reproduced_dir_times: Vec::new(),
             unfinished,
-            // 検証の材料（#1387）。Post イベントで捕捉した、実際に書かれた全対（配下・フォルダー込み）。
-            verify_pairs: Some(captured.clone()),
+            verify_pairs: Some(verify_pairs),
         },
         result,
     )

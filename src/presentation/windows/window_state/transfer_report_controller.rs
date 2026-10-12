@@ -68,6 +68,12 @@ pub struct ReportLabels<'a> {
     pub skipped: &'a str,
     pub failed: &'a str,
     pub unknown: &'a str,
+    /// コピー後の検証（#1387）で中身が一致しなかった。
+    pub mismatch: &'a str,
+    /// コピー後の検証で読めず、比べられなかった。
+    pub unreadable: &'a str,
+    /// 着地を名指せない転送（サーバー内コピー）で、検証していない。
+    pub not_verified: &'a str,
 }
 
 /// [`UnfinishedItem`] の列を一覧の行へ落とす（#1904）。
@@ -89,6 +95,11 @@ pub fn report_rows(
                 UnfinishedKind::Skipped => (labels.skipped.to_string(), String::new()),
                 UnfinishedKind::Failed { detail } => (labels.failed.to_string(), detail_of(detail)),
                 UnfinishedKind::Unknown => (labels.unknown.to_string(), String::new()),
+                UnfinishedKind::VerifyMismatch => (labels.mismatch.to_string(), String::new()),
+                UnfinishedKind::VerifyUnreadable { detail } => {
+                    (labels.unreadable.to_string(), detail_of(detail))
+                }
+                UnfinishedKind::NotVerified => (labels.not_verified.to_string(), String::new()),
             };
             ReportRow {
                 // **名前はパスから導かない**（`UnfinishedItem::name` の規約）。フラット id 系

@@ -468,6 +468,12 @@ impl FileSystem for TagAggregateFileSystem {
         fs.open_read(&target)
     }
 
+    /// 委譲先へそのまま転送する（#1387。`open_read_bounded` と同じ理由）。
+    fn open_read_for_verify(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        let (fs, target) = self.delegate(path)?;
+        fs.open_read_for_verify(&target)
+    }
+
     /// 委譲先へそのまま転送する（#1091 と同じ理由）。既定実装（`open_read()` + `take()`）に
     /// すると、項目がアーカイブ内のファイルだったときに全量展開へ戻る。
     fn open_read_bounded(

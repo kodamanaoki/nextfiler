@@ -1215,13 +1215,22 @@ fn copy_items_partial_reports_every_written_file_in_verify_pairs() {
         assert!(
             pairs
                 .iter()
-                .any(|(s, d)| lower(s) == lower(src) && lower(d) == lower(&dest)),
+                .any(|p| lower(&p.src) == lower(src) && lower(&p.dest) == lower(&dest)),
             "({}, {}) が verify_pairs に無い: {pairs:?}",
             src.display(),
             dest.display()
         );
         assert!(dest.exists(), "前提: 実際に書かれている");
     }
+    // 配下の対は、一覧の再試行が元の階層へ戻せる材料を持つ（未完了の行と同じ帰属）。
+    // `from_paths` で組むと `top_src` が自分・`rel_dir` が空になり、再試行が宛先の直下へ置き直す。
+    let inner = pairs
+        .iter()
+        .find(|p| lower(&p.src) == lower(&a))
+        .expect("配下の a.txt");
+    assert_eq!(lower(&inner.top_src), lower(&folder));
+    assert_eq!(inner.rel_dir, vec!["box".to_string()]);
+    assert_eq!(inner.name, "a.txt");
 }
 
 /// 「両方残す」で**シェルが器ごと別名で作った**フォルダーを運び、配下の 1 件を失敗させる

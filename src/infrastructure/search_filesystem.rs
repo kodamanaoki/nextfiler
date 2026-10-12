@@ -1371,6 +1371,12 @@ impl FileSystem for SearchFileSystem {
         self.base_fs.open_read(path)
     }
 
+    /// 委譲先へそのまま転送する（#1387）。既定実装（`open_read()`）にすると、委譲先が
+    /// ローカルのときにキャッシュを迂回する読みが使われない。
+    fn open_read_for_verify(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.base_fs.open_read_for_verify(path)
+    }
+
     /// 委譲先へそのまま転送する（#1091）。既定実装（`open_read()` + `take()`）にしてしまうと、
     /// `base_fs` がアーカイブのときに委譲先の bounded 実装が使われず、全量展開に戻る。
     fn open_read_bounded(

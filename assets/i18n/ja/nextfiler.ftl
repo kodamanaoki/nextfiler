@@ -2392,6 +2392,9 @@ transfer-report-reason-skipped = スキップ
 transfer-report-reason-failed = 失敗
 # 「運ばれたかどうかが分からない」。スキップと畳まないのは、こちらが断定できないため。
 transfer-report-reason-unknown = 不明
+transfer-report-reason-verify-mismatch = 検証で不一致
+transfer-report-reason-verify-unreadable = 検証できず
+transfer-report-reason-not-verified = 未検証（サーバー内コピー）
 transfer-report-summary = { $count } 件が運ばれませんでした。再試行する項目にチェックを付けてください。
 transfer-report-retry = 再試行(&R)
 # シェルへ渡す前に外した／渡せなかった項目の理由。

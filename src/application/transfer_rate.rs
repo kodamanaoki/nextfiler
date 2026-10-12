@@ -158,7 +158,8 @@ impl TransferRateEstimator {
 /// ジョブが単一項目（`total_items <= 1`）のときだけ「ジョブの残り」と等しくなる。
 fn remaining_bytes(info: &ProgressInfo) -> Option<u64> {
     let known = match info.byte_scope {
-        ByteProgressScope::Job => true,
+        // 検証段階（#1387）のバイト値も段階全体の総量なので、`Job` と同じく残りを出せる。
+        ByteProgressScope::Job | ByteProgressScope::Verify => true,
         ByteProgressScope::Item => info.total_items <= 1,
         ByteProgressScope::Ratio
         | ByteProgressScope::Calculating

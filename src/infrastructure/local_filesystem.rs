@@ -33,6 +33,7 @@ pub mod shell_action;
 mod shell_action_delete_probe;
 pub mod total_bytes;
 pub mod transfer;
+mod unbuffered_read;
 // `IFileOperation` が項目ごとの成否をどこまで名乗るかを実際に測るライブ検証
 // （`#[ignore]`、CI 非対象。#1904）。
 #[cfg(test)]
@@ -196,6 +197,12 @@ impl FileSystem for LocalFileSystem {
     fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         let file = std::fs::File::open(crud::resolved_item_path(path)).map_err(AppError::Io)?;
         Ok(Box::new(file))
+    }
+
+    /// キャッシュを迂回して読む（#1387。[`unbuffered_read`] を参照）。パスの解決は
+    /// [`open_read`](Self::open_read) と同じ入口を通す——異常名で隣を読まないため。
+    fn open_read_for_verify(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        unbuffered_read::open(&crud::resolved_item_path(path)).map_err(AppError::Io)
     }
 
     fn file_identity(&self, path: &Path) -> Option<crate::domain::file_system::FileIdentity> {

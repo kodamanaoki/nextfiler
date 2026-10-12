@@ -2404,6 +2404,9 @@ transfer-report-reason-skipped = Skipped
 transfer-report-reason-failed = Failed
 # "We cannot tell whether it was delivered." Kept separate from Skipped, which is definite.
 transfer-report-reason-unknown = Unknown
+transfer-report-reason-verify-mismatch = Verification mismatch
+transfer-report-reason-verify-unreadable = Could not verify
+transfer-report-reason-not-verified = Not verified (server-side copy)
 transfer-report-summary = { $count } item(s) were not transferred. Check the ones you want to retry.
 transfer-report-retry = &Retry
 # Reason for items dropped before, or rejected when, handing them to the shell.

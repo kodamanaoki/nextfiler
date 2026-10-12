@@ -28,6 +28,9 @@ fn labels() -> ReportLabels<'static> {
         skipped: "スキップ",
         failed: "失敗",
         unknown: "不明",
+        mismatch: "不一致",
+        unreadable: "検証できず",
+        not_verified: "未検証",
     }
 }
 

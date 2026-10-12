@@ -2488,25 +2488,26 @@ impl FileJob for CopyJob {
                         verify_pairs,
                     } = outcome;
                     unfinished.extend(not_transferred);
+                    // コピー後の検証の対象（#1387）。着地を名指せない転送（サーバー内コピー）は
+                    // 「未検証」として報せる——ただし転送そのものが失敗したときは除く。名指せない
+                    // ことと「1 件も書けなかった」（転送を始める前の失敗も `None` を返す）を
+                    // 区別できず、失敗はそれ自体が報告される。
                     if self.verify {
-                        verify_targets.push(match verify_pairs {
-                            Some(pairs) => crate::application::copy_verify::VerifyTargets::Pairs {
-                                src_fs: src_fs.clone(),
-                                pairs: pairs
-                                    .into_iter()
-                                    .map(|(s, d)| {
-                                        crate::application::copy_verify::VerifyPair::from_paths(
-                                            s, d,
-                                        )
-                                    })
-                                    .collect(),
-                            },
-                            None => crate::application::copy_verify::VerifyTargets::NotVerifiable {
-                                src_fs: src_fs.clone(),
-                                srcs: paths.clone(),
-                                names: names.clone(),
-                            },
-                        });
+                        match verify_pairs {
+                            Some(pairs) => verify_targets.push(
+                                crate::application::copy_verify::VerifyTargets::Pairs {
+                                    src_fs: src_fs.clone(),
+                                    pairs,
+                                },
+                            ),
+                            None if res.is_ok() => verify_targets.push(
+                                crate::application::copy_verify::VerifyTargets::NotVerifiable {
+                                    srcs: paths.clone(),
+                                    names: names.clone(),
+                                },
+                            ),
+                            None => {}
+                        }
                     }
                     // アクセス権の調整（#1583）は**転送し終えた実績に対して**行う。転送が
                     // 途中で失敗していても、運べたぶんの宛先はもう存在するので同じ扱い。
@@ -2573,8 +2574,30 @@ impl FileJob for CopyJob {
         })();
 
         undo.finish(&conflict, ctx);
-        // M3 で読み直し・ハッシュ比較に使う（#1387）。今は集めるだけ。
-        let _ = verify_targets;
+        // コピー後の検証（#1387）。**転送の後**、運べたぶんに対して行う。転送が途中で失敗して
+        // いても、書けたファイルは比べる（失敗はそれ自体が一覧と結果で報される）。キャンセル
+        // されたなら検証もしない——利用者は止めたかった。
+        //
+        // 検証のキャンセルはジョブのキャンセルとして返す。Undo の記録は上の `finish` で既に
+        // 済んでいるので、運んだものは取り消せるまま残る。
+        let result = if self.verify && !matches!(result, Err(AppError::OperationCancelled)) {
+            let password_source = ctx.archive_password.map(|store| {
+                crate::application::archive_password::JobArchivePassword::new(store, ctx.ui)
+            });
+            let (issues, verify_res) = crate::application::copy_verify::verify_targets(
+                verify_targets,
+                self.dest_fs.as_ref(),
+                password_source
+                    .as_ref()
+                    .map(|s| s as &dyn crate::domain::file_system::ArchivePasswordSource),
+                Some(ctx.cancellation_token),
+                ctx.progress,
+            );
+            unfinished.extend(issues);
+            result.and(verify_res)
+        } else {
+            result
+        };
         // 一覧は Undo の記録とは**別の枠**へ書く（#1904）。`undo.finish` は上書きが 1 件でも
         // あれば記録を落とすが、一覧はそういう転送でこそ出す必要がある。
         //

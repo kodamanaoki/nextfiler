@@ -196,6 +196,12 @@ pub enum ByteProgressScope {
     /// 長引いたときだけ送られ、UI はこれで進捗ダイアログを出す——処理件数が 0 のままでは
     /// ダイアログが出ず、キャンセルの手段も見えないため。
     Collecting,
+    /// コピー後の検証段階（#1387）。バイト値は**検証段階の**ジョブ全体の総量／処理済み量
+    /// （出所と宛先の両方を読むので、対象ファイルの合計の 2 倍）で、[`Job`](Self::Job) と同じく
+    /// 残り時間を出せる。`Job` と分けるのは、UI が段階の切り替わり（操作名に「検証中」を添え、
+    /// 速度の推定をやり直す）を知るため——コピー段階の値と同じ顔で届くと、総量が急に
+    /// 変わった進捗として読まれる。
+    Verify,
 }
 
 #[derive(Debug, Clone)]
@@ -1085,6 +1091,19 @@ pub trait FileSystem: Send + Sync {
         Ok(Box::new(std::io::Read::take(self.open_read(path)?, limit)))
     }
 
+    /// コピー後の検証（#1387）で、**書いたばかりの宛先**を読み直す読み取りストリーム。
+    ///
+    /// 書いた直後に普通に開くと、読みは書き込みで載ったキャッシュから返り、記憶装置へ届いた
+    /// バイト列ではなく**書いたつもりのバイト列**を照合することになる。キャッシュを迂回できる
+    /// FS（ローカル）はこれを上書きする。既定実装は [`open_read`](Self::open_read)——クラウド・
+    /// 接続型はサーバーから読み直すので、それで記憶装置側の値になる。
+    ///
+    /// 他 FS へ `open_read` を委譲する FS は、委譲先の上書きを殺さないよう同じく転送すること
+    /// （`open_read_bounded` と同じ注意）。
+    fn open_read_for_verify(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.open_read(path)
+    }
+
     /// [`open_read`](Self::open_read) の、暗号化書庫の鍵を調達しながら開ける版（#2187）。
     ///
     /// `source` は [`PasswordSource`]。`None` を渡した経路は尋ねない——既定実装は `source` を
@@ -1365,6 +1384,56 @@ impl UnfinishedItem {
     }
 }
 
+/// コピー後の検証（#1387）で読み直す 1 ファイルの対。転送が**実際に書いた**ものだけを表す。
+///
+/// 一覧（[`UnfinishedItem`]）へ載せうるので、再試行の材料（`top_src` / `rel_dir`）も同じ意味で
+/// 持つ。**パスから導かない**——フラット id 系では親子が包含関係に無く、ローカルでも配下の
+/// ファイルを `from_paths` で組むと再試行が宛先の直下へ置き直してしまう。関係を知っている
+/// 転送側（シェルの捕捉なら `attribute_to_top_level`、ストリーミングなら降りている側）が組む。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyPair {
+    /// 出所の境界パス（出所 FS 上）。
+    pub src: PathBuf,
+    /// 実際の着地（宛先 FS 上。ID ベース FS では実 ID）。
+    pub dest: PathBuf,
+    /// 一覧に出す表示名（[`UnfinishedItem::name`] と同じ規約）。
+    pub name: String,
+    /// [`UnfinishedItem::top_src`] と同じ意味。
+    pub top_src: PathBuf,
+    /// [`UnfinishedItem::rel_dir`] と同じ意味。
+    pub rel_dir: Vec<String>,
+}
+
+impl VerifyPair {
+    /// トップレベル項目そのものの対から組む（名前は出所の末尾・`top_src` は出所・`rel_dir` は空）。
+    /// 配下の項目には使わない（型の doc を参照）。
+    pub fn from_paths(src: PathBuf, dest: PathBuf) -> Self {
+        let name = src
+            .file_name()
+            .unwrap_or(src.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        Self {
+            top_src: src.clone(),
+            src,
+            dest,
+            name,
+            rel_dir: Vec::new(),
+        }
+    }
+
+    /// 一覧の行へ落とす。
+    pub fn into_unfinished(self, kind: UnfinishedKind) -> UnfinishedItem {
+        UnfinishedItem {
+            src: self.src,
+            name: self.name,
+            top_src: self.top_src,
+            rel_dir: self.rel_dir,
+            kind,
+        }
+    }
+}
+
 /// [`UnfinishedItem`] の理由の種別（#1904）。
 ///
 /// **「意図して運ばなかった」と「運ぶつもりで運べなかった」を畳まない。** 前者は利用者が
@@ -1382,6 +1451,16 @@ pub enum UnfinishedKind {
     /// 「無事だった」側へ畳まないのは、在ること≠届くことだから（#1659 と同じ規約）。
     /// 空の一覧を出して「全部運べました」と読ませるより、取れないことが分かる形で残す。
     Unknown,
+    /// 運べたが、コピー後の検証（#1387）で出所と宛先の中身が**一致しなかった**。
+    ///
+    /// 改ざん・破損を疑わせる強い主張なので、両側を最後まで読めて比べた結果にだけ使う
+    /// （読めなかったものは [`VerifyUnreadable`](Self::VerifyUnreadable)。#879 の教訓）。
+    VerifyMismatch,
+    /// 運べたが、コピー後の検証で出所か宛先を**読めず**、比べられなかった。
+    VerifyUnreadable { detail: FailureDetail },
+    /// 運べたが、ファイル単位の着地を名指せない転送（サーバー内コピー）だったので検証して
+    /// いない。黙って飛ばすと「検証を選んだのに検証されていない」が見えなくなる。
+    NotVerified,
 }
 
 /// 失敗の原因（#1904）。**訳せるものと訳せないものを分ける。**
@@ -1506,7 +1585,7 @@ pub struct NativeCopyOutcome {
     /// 配下を含み、**フォルダーも含む**（ファイルだけへの絞り込みはジョブ層の仕事）。
     /// `None` は、この FS がファイル単位の着地を名指せないこと（サーバー内コピーなど）を表す。
     /// `Some(空)` は「1 件も書かなかった」を表し、`None` とは別の意味を持つ。
-    pub verify_pairs: Option<Vec<(PathBuf, PathBuf)>>,
+    pub verify_pairs: Option<Vec<VerifyPair>>,
 }
 
 impl NativeCopyOutcome {

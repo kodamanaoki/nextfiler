@@ -216,3 +216,72 @@ fn an_empty_report_is_not_delivered_to_the_notifier() {
         "運ばれなかった項目が無い転送は通知に一覧を載せないこと"
     );
 }
+
+/// コピー後の検証（#1387）を通すジョブ。出所 `C:\src\a.txt`（"abcd"）を `C:\dest` へ運ぶ。
+/// `on_disk` は宛先を読み直したときに返る中身（モックの書き込みは読み口へ反映されないので、
+/// 「記憶装置に届いたバイト列」をここで決める）。
+fn verify_job(verify: bool, on_disk: &[u8]) -> (CopyJob, Arc<MockFileSystem>) {
+    let src_inner = MockFileSystem::new(vec![]);
+    src_inner.set_read_data(PathBuf::from("C:\\src\\a.txt"), b"abcd".to_vec());
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
+    let dest = Arc::new(MockFileSystem::new(vec![]));
+    dest.set_read_data(PathBuf::from("C:\\dest\\a.txt"), on_disk.to_vec());
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+    let job = CopyJob {
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items: srcs(vec![(
+            PathBuf::from("C:\\src\\a.txt"),
+            "a.txt".into(),
+            src_fs,
+        )]),
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs,
+        hwnd: None,
+        verify,
+    };
+    (job, dest)
+}
+
+/// 検証つきのコピーで宛先の中身が違えば、その項目が「不一致」で一覧に載る（#1387）。
+/// ジョブ自体は成功——運べてはいる。結末は一覧が語る。
+#[test]
+fn copy_job_with_verify_reports_a_mismatch() {
+    let (job, _) = verify_job(true, b"abce");
+    let (ok, items) = run(Box::new(job), OverwriteChoice::Skip);
+    assert!(ok);
+    assert_eq!(
+        items,
+        vec![(
+            PathBuf::from("C:\\src\\a.txt"),
+            UnfinishedKind::VerifyMismatch
+        )]
+    );
+}
+
+/// 一致すれば一覧は空。
+#[test]
+fn copy_job_with_verify_and_matching_bytes_reports_nothing() {
+    let (job, _) = verify_job(true, b"abcd");
+    let (ok, items) = run(Box::new(job), OverwriteChoice::Skip);
+    assert!(ok);
+    assert!(items.is_empty(), "{items:?}");
+}
+
+/// 既定（検証しない）では宛先を読み直さない。中身が違っても一覧に出ない。
+#[test]
+fn copy_job_without_verify_reads_nothing_back() {
+    let (job, dest) = verify_job(false, b"abce");
+    let (ok, items) = run(Box::new(job), OverwriteChoice::Skip);
+    assert!(ok);
+    assert!(items.is_empty(), "{items:?}");
+    assert!(
+        !dest
+            .get_calls()
+            .iter()
+            .any(|c| matches!(c, crate::tests::mocks::CallLog::OpenRead(_))),
+        "検証しないのに宛先を読んだ"
+    );
+}
