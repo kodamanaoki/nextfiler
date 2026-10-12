@@ -2668,6 +2668,9 @@ enum PlannedWriteTarget {
 /// 既存物へ着地した（既存フォルダーへの結合・既存ファイルの［上書き］, #2532）なら `Landed`。
 /// `processed_items` はファイル単位で加算する。
 ///
+/// 配下のファイルの読み書きやフォルダーの列挙に失敗したら `Err` を返す（fail-fast）。列挙の失敗を
+/// 黙って飛ばすと、運んでいない子を残したまま `Copied` になり Move が出所を消す（#2625）。
+///
 /// **ユーザーが明示的に選んだ起点（`top_src`）だけは、それ自体が reparse point でも 1 回降りる。**
 /// フォルダーサイズ（`application::folder_size`）と同じ規約で、「このジャンクションをコピーしたい」
 /// に対して空のフォルダーを作るのは答えになっていない。ローカル同士のコピーが `IFileOperation` に
@@ -2773,10 +2776,14 @@ fn copy_one_item(
                 dir_times.push((created_dir.clone(), modified));
             }
 
-            // list inner (skip parent-dir ".." entries to avoid infinite recursion)
-            if let Ok(children) =
-                crate::domain::file_system::collect_directory(ctx.src_fs.as_ref(), &src_path)
+            // 中身を列挙する。**失敗は伝播する**（#2625）——列挙できないフォルダーには運べない
+            // 子が居るかもしれず、黙って飛ばすとこの項目が `Copied` になって Move が出所ごと消す。
+            // 子のファイルの読み書きの失敗（下の `?`）と同じ fail-fast に揃え、トップレベルを
+            // `Failed` として一覧へ載せる（`cross_fs_copy_items`）。
+            // （".." 項目は無限再帰を避けるため飛ばす）
             {
+                let children =
+                    crate::domain::file_system::collect_directory(ctx.src_fs.as_ref(), &src_path)?;
                 for child in children {
                     if child.file_type == crate::domain::file_system::FileType::ParentDir {
                         continue;
