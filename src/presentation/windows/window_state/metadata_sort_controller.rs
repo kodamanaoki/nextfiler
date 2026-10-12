@@ -1109,7 +1109,7 @@ mod tests {
                 results: vec![MetadataScanResult {
                     stable_id: 0,
                     modified: Some(UNIX_EPOCH + Duration::from_secs(10)),
-                    source_path: PathBuf::from(r"C:.txt"),
+                    source_path: PathBuf::from(r"C:\a.txt"),
                     metadata: Some(Arc::new(ItemMetadata {
                         title: Some("Alpha".into()),
                         ..Default::default()
