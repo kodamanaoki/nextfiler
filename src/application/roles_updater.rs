@@ -107,6 +107,20 @@ pub struct RoleItem {
     /// 既定サイズ（[`DEFAULT_THUMBNAIL_SIZE`](crate::infrastructure::thumbnail::DEFAULT_THUMBNAIL_SIZE)）
     /// を使う。
     pub thumb_size: i32,
+    /// 書庫内（`VirtualPath::Archive`）のファイル行でだけ載る、中身を読むための FS。実パスの項目・
+    /// ディレクトリ・書庫外の仮想項目は `None`。ビュー単位の情報を 1 件ごとの入力に載せる理由は
+    /// `thumb_size` と同じ（#1445）。
+    pub entry_fs: Option<RoleEntryFs>,
+}
+
+/// [`RoleItem::entry_fs`] の中身。書庫内エントリを読むための FS ハンドル。
+#[derive(Clone)]
+pub struct RoleEntryFs(pub std::sync::Arc<dyn crate::domain::file_system::FileSystem>);
+
+impl std::fmt::Debug for RoleEntryFs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RoleEntryFs(..)")
+    }
 }
 
 /// 1 アイテム × 1 ロールの解決結果。
@@ -515,6 +529,7 @@ mod tests {
             name: format!("{}.txt", index),
             is_virtual: false,
             thumb_size: 0,
+            entry_fs: None,
         }
     }
 

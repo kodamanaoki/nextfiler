@@ -216,7 +216,7 @@ impl MetadataSortController {
                 return;
             }
             // サムネイルの要求サイズはメタデータの解決に関係しない（0 以下＝既定）。
-            if let Some(role) = build_role_item(stable_id, item, &current, 0) {
+            if let Some(role) = build_role_item(stable_id, item, &current, 0, None) {
                 targets.push(MetadataScanTarget {
                     stable_id,
                     item: role,

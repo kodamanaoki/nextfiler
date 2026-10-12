@@ -99,6 +99,7 @@ impl SubtreeMaskMatcher<'_> {
             name: item.name.clone(),
             is_virtual: false,
             thumb_size: 0,
+            entry_fs: None,
         };
         match self.resolver.resolve(&role_item, RoleKind::Metadata) {
             Ok(RoleValue::Metadata(Some(meta))) => Some(MetadataSortValues::from(meta)),
