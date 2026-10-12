@@ -73,8 +73,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOW, SendMessageW, SetTimer, SetWindowLongPtrW, ShowWindow, WHEEL_DELTA, WM_CAPTURECHANGED,
     WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_GETOBJECT,
     WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_PAINT, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WindowFromPoint,
+    WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -1242,7 +1242,9 @@ fn ensure_class_registered() {
 /// 変化させた側に通知を覚えさせず、毎メッセージ後に現在値を導出して前回と比べる。
 ///
 /// `WM_NCCREATE`（状態がまだ無い）・`WM_DESTROY`（状態が消える）・`WM_GETOBJECT`（問い合わせへの
-/// 応答中に通知すると再入する）の後は通知しない。
+/// 応答中に通知すると再入する）の後は通知しない。マウスの移動に伴うヒットテスト系
+/// （`WM_NCHITTEST` / `WM_SETCURSOR` / `WM_MOUSEMOVE`）も、公開する内容を変えないので導出を省く
+/// （［詳細］の導出はチップの配置を測るので `GetDC` を伴う）。
 unsafe extern "system" fn preview_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1250,7 +1252,10 @@ unsafe extern "system" fn preview_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let result = unsafe { preview_dispatch(hwnd, msg, wparam, lparam) };
-    if !matches!(msg, WM_NCCREATE | WM_DESTROY | WM_GETOBJECT) {
+    if !matches!(
+        msg,
+        WM_NCCREATE | WM_DESTROY | WM_GETOBJECT | WM_NCHITTEST | WM_SETCURSOR | WM_MOUSEMOVE
+    ) {
         accessible::notify_changes(hwnd);
     }
     result
@@ -1341,8 +1346,13 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_LBUTTONDOWN => {
                 // 自前描画の窓はクリックしてもフォーカスを取らない。取らないと `/` も
                 // `Ctrl+ホイール` も届かないので、ここで明示的に受け取る。
+                //
+                // チップの当たりを先に処理してから受け取る（#2612）。`SetFocus` の中の
+                // `WM_SETFOCUS` の後にも支援技術への通知が走るので、先に受け取ると直前に選んで
+                // いたチップへ FOCUS を送り、押したチップへもう一度送ることになる。
+                let on_strip_or_chip = click_tab_strip_or_chip(hwnd, lparam);
                 let _ = SetFocus(Some(hwnd));
-                if click_tab_strip_or_chip(hwnd, lparam) {
+                if on_strip_or_chip {
                     return LRESULT(0);
                 }
                 if let Some(state) = state_of(hwnd)

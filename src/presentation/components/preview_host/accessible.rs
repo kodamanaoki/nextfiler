@@ -81,8 +81,8 @@ fn focused_item(kinds: &[ItemKind], stops: &[ChipRect], chip_focus: usize) -> Op
     let target = match stop.kind {
         ChipKind::Open(i) => ItemKind::Chip(i),
         ChipKind::Add => ItemKind::Add,
-        // 「×」はキーの停止点ではない。
-        ChipKind::Remove(i) => ItemKind::Remove(i),
+        // 「×」はキーの停止点ではない（`chip_stops` が除く）。
+        ChipKind::Remove(_) => return None,
     };
     kinds.iter().position(|k| *k == target)
 }
@@ -192,8 +192,10 @@ fn build_item(kind: ItemKind, name: String, placed: Option<RECT>, ctx: ItemConte
         },
         // 「×」はキーの停止点ではない（Delete で外す）ので focusable を立てない。
         ItemKind::Remove(_) => ItemStateInput::default(),
+        // 配置から落ちたチップは停止点に入らない（`chip_stops`）＝キーでも選べないので、
+        // FOCUSABLE を名乗らない。名乗ると支援技術はそこへフォーカスを移せると解釈する。
         ItemKind::Chip(_) | ItemKind::Add => ItemStateInput {
-            focusable: true,
+            focusable: placed.is_some(),
             focused: ctx.focused,
             ..Default::default()
         },
@@ -370,7 +372,9 @@ mod tests {
     use crate::domain::config::SidePaneTab;
     use crate::presentation::components::preview_host::{InfoTag, InfoView, PreviewHost};
     use windows::Win32::Foundation::COLORREF;
-    use windows::Win32::UI::Controls::{STATE_SYSTEM_OFFSCREEN, STATE_SYSTEM_UNAVAILABLE};
+    use windows::Win32::UI::Controls::{
+        STATE_SYSTEM_FOCUSABLE, STATE_SYSTEM_OFFSCREEN, STATE_SYSTEM_UNAVAILABLE,
+    };
     use windows::Win32::UI::WindowsAndMessaging::STATE_SYSTEM_SELECTED;
 
     fn tag(id: &str, name: &str, removable: bool) -> InfoTag {
@@ -451,6 +455,8 @@ mod tests {
         assert_eq!(item.state & STATE_SYSTEM_UNAVAILABLE.0, 0);
         assert!(item.action.is_some());
         assert!(item.rect.is_none());
+        // 停止点に入らない（キーで選べない）ので FOCUSABLE は名乗らない。
+        assert_eq!(item.state & STATE_SYSTEM_FOCUSABLE.0, 0);
         let remove = build_item(ItemKind::Remove(0), "x".into(), None, ctx());
         assert_ne!(remove.state & STATE_SYSTEM_OFFSCREEN.0, 0);
         assert!(remove.action.is_some());
@@ -462,6 +468,7 @@ mod tests {
             ctx(),
         );
         assert_eq!(placed.state & STATE_SYSTEM_OFFSCREEN.0, 0);
+        assert_ne!(placed.state & STATE_SYSTEM_FOCUSABLE.0, 0);
     }
 
     #[test]
@@ -592,6 +599,75 @@ mod tests {
 
         host.set_tab(SidePaneTab::Preview);
         assert!(snapshot(hwnd).is_none());
+        drop(host);
+        let _ = unsafe { DestroyWindow(parent) };
+    }
+
+    /// 通知の版数の性質（#2612）。child id は宣言順なので、**幅や高さが変わってチップが配置から
+    /// 落ちても `structure` は変わらず `states` だけが変わる**（REORDER を出さず STATECHANGE で
+    /// 済ませる）。構造の材料に配置を混ぜると、ペインを動かすたびに支援技術のキャッシュが捨てられる。
+    /// あわせて、キーでのチップ選択の移動（`chip_focus`）が `focused` に現れること。
+    #[test]
+    fn layout_changes_touch_states_not_structure_and_chip_focus_moves_focused() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, MoveWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        use windows::core::w;
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("親ウィンドウ");
+        let mut host = PreviewHost::create(parent, TEST_COLORS).expect("プレビューホスト");
+        host.set_tab_labels("Details".into(), "Preview".into());
+        let tags = (0..30)
+            .map(|i| tag(&format!("t{i}"), &format!("tag-{i}"), i % 2 == 0))
+            .collect();
+        host.set_info(Some(InfoView {
+            title: "t".into(),
+            rows: vec![],
+            tags: Some(section(tags)),
+        }));
+        host.set_tab(SidePaneTab::Details);
+        let hwnd = host.hwnd;
+        let sig = || {
+            let state = unsafe { live_state(hwnd) }.expect("生きたホスト");
+            details_signature(hwnd, state)
+        };
+
+        unsafe { MoveWindow(hwnd, 0, 0, 400, 2000, false) }.expect("サイズ変更");
+        let tall = sig();
+        unsafe { MoveWindow(hwnd, 0, 0, 400, 160, false) }.expect("サイズ変更");
+        let short = sig();
+        assert_eq!(
+            tall.structure, short.structure,
+            "配置で構造の版数を動かさない"
+        );
+        assert_eq!(tall.item_count, short.item_count);
+        assert_ne!(
+            tall.states, short.states,
+            "落ちたチップは状態の版数に現れる"
+        );
+
+        unsafe { MoveWindow(hwnd, 0, 0, 400, 2000, false) }.expect("サイズ変更");
+        let first = sig().focused;
+        unsafe { (*host.state).chip_focus = 1 };
+        let second = sig().focused;
+        assert!(first.is_some() && second.is_some());
+        assert_ne!(first, second, "チップの選択の移動が focused に現れる");
+
         drop(host);
         let _ = unsafe { DestroyWindow(parent) };
     }

@@ -11,7 +11,7 @@
 | `OBJID_CLIENT` | MSAA（`IAccessible`） | 一覧・ツリーの行、バー 4 本の項目、詳細ペインのタブとタグ（#2612） |
 | `UiaRootObjectId` | UI Automation ネイティブプロバイダー | 一覧・ツリー（行・列セル・列ヘッダー） |
 
-両者は**併存**する。バー 4 本は MSAA だけを持ち、UIA クライアントからは OS の MSAA-UIA ブリッジ
+両者は**併存**する。バー 4 本と詳細ペインは MSAA だけを持ち、UIA クライアントからは OS の MSAA-UIA ブリッジ
 越しに見える。
 
 ## なぜ独自の対応が要るのか
@@ -27,6 +27,7 @@ NextFiler の主要なコントロールは Win32 の標準コントロールで
 | タブバー | 同上 | `NextFilerTabBar` |
 | パンくず | 同上 | `NextFilerBreadcrumbBar` |
 | ドライブバー | 同上（ドロップダウンは `TrackPopupMenu`） | `NextFilerDriveBar` |
+| 詳細ペイン（プレビューホストの［詳細］タブ） | 同上（タブ帯・タグのチップを自前描画） | `NextFilerPreviewHost` |
 | アドレスバー | 標準 `COMBOBOX` | — |
 | ステータスバー | 標準 `msctls_statusbar32` | — |
 | ダイアログ | 標準 `BUTTON` / `EDIT` / `STATIC` / `SysListView32` | — |
@@ -40,7 +41,7 @@ NextFiler の主要なコントロールは Win32 の標準コントロールで
 
 MSAA の `IAccessible` は、子を **整数 ID（child id）** だけで表せる。オブジェクトを 1 つも増やさずに
 行を公開できるので、数万件を全件 materialize せずに描く仮想ビューと噛み合う。#802 で先にこちらを
-実装したのはそのためで、バー 4 本（#1222）は今もこれだけを持つ。
+実装したのはそのためで、バー 4 本（#1222）と詳細ペイン（#2612）は今もこれだけを持つ。
 
 ただし MSAA-UIA ブリッジが運べるのは名前・ロール・状態までで、**選択集合・展開折りたたみ・列と
 いった「パターン」で表される情報は落ちる**。ナレーター / NVDA は UIA クライアントなので、一覧・
@@ -320,7 +321,7 @@ pwsh -NoProfile -File tools/dump_accessibility_tree.ps1 -Detail
 pwsh -NoProfile -File tools/dump_accessibility_tree.ps1 -WatchEvents 10
 ```
 
-前者は各コントロールの名前・ロール・状態・子要素を、後者は WinEvent の送出を出す。バー 4 本は
+前者は各コントロールの名前・ロール・状態・子要素を、後者は WinEvent の送出を出す。バー 4 本と詳細ペインは
 MSAA だけを持つので、そちらの確認はこれで行う。
 
 ### UIA（`tools/dump_uia_tree.ps1`）
@@ -340,7 +341,7 @@ pwsh -NoProfile -File tools/dump_uia_tree.ps1 -Measure
 `UIAutomationClient`（`AutomationElement`）が**本物の `msctls_statusbar32` や `ComboBox` ですら
 `Pane`・子なしに潰した**のは、この環境で MSAA-UIA ブリッジが効かなかったため。ネイティブ
 プロバイダーはブリッジを通らないので、この制約は掛からない（2026-08-02 実測）。逆に言うと、
-**MSAA だけの要素（バー 4 本）は今も UIA クライアントからは正しく見えない**。
+**MSAA だけの要素（バー 4 本・詳細ペイン）は今も UIA クライアントからは正しく見えない**。
 
 ## 現状の範囲と未対応
 
