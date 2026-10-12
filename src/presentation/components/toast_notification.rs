@@ -1145,6 +1145,7 @@ mod tests {
             ("toast-mark-copy-marked", true),
             ("toast-mark-pattern-unreadable-token", true),
             ("toast-mark-pattern-unsupported-token", true),
+            ("toast-mark-pattern-awaiting-metadata", false),
             ("toast-name-pattern-unterminated-regex", false),
             ("toast-name-pattern-empty-regex", false),
             ("toast-name-pattern-invalid-regex", true),

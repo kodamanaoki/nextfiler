@@ -545,6 +545,11 @@ pub trait ListViewOperation {
     fn filter_reads_metadata(&self) -> bool {
         false
     }
+    /// 表示中の（`..` 以外の）行に、メタデータが未走査のファイルがあるか（#2578）。パターン一括
+    /// マークがメタデータ条件を評価する前に、走査を待つ必要があるかの判定に使う。既定は false。
+    fn mark_awaits_metadata(&self) -> bool {
+        false
+    }
     /// パターン一括マーク（#860 / #1487）。`spec` に該当する表示中の行のチェックを、`spec` の
     /// 動作（付与 / 解除 / 反転）どおりに動かす。既定 no-op。
     ///

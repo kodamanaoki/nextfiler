@@ -445,6 +445,12 @@ pub trait ItemModel {
         None
     }
 
+    /// 表示 `index` の行の、メタデータの走査状態つきの値（#2578）。パターン一括マークが
+    /// メタデータ条件を評価するために引く。持たないモデル（ツリー等）は `None`。
+    fn metadata_at(&self, _index: usize) -> Option<&MetadataKey> {
+        None
+    }
+
     /// 即時フィルター（#642）を無視して全アイテムを走査する（#861 フォルダー比較）。
     ///
     /// 「今表示されている行」ではなく「そのフォルダーに実在する項目」を必要とする消費側の
@@ -702,7 +708,7 @@ pub(crate) struct SortKey {
 /// メタデータの走査状態つきの値（#1385）。「まだ読んでいない」と「読んだが値が無い」を区別する
 /// （走査対象の選別に要る）。比較上はどちらも「値なし」。
 #[derive(Clone, Debug)]
-pub(crate) enum MetadataKey {
+pub enum MetadataKey {
     /// 未走査。
     Unscanned,
     /// 走査済み。値が無ければ `None`。
@@ -722,6 +728,19 @@ impl MetadataKey {
             _ => None,
         }
     }
+}
+
+/// 表示中の（`..` 以外の）行に、メタデータが未走査の項目があるか（#2578）。パターン一括マークが
+/// メタデータ条件を評価する前に走査を待つべきかの判定。`metadata_at` を持たないモデルは偽。
+pub fn has_unscanned_visible_row(model: &dyn ItemModel) -> bool {
+    (0..model.count()).any(|index| {
+        model
+            .metadata_at(index)
+            .is_some_and(MetadataKey::is_unscanned)
+            && model
+                .item_at(index)
+                .is_some_and(|item| item.file_type != FileType::ParentDir)
+    })
 }
 
 impl SortKey {
@@ -1869,6 +1888,11 @@ impl ItemModel for FileItemModel {
     fn item_at(&self, index: usize) -> Option<&FileItem> {
         let src_idx = self.source_index(index)?;
         self.items.get(src_idx)
+    }
+
+    fn metadata_at(&self, index: usize) -> Option<&MetadataKey> {
+        let src_idx = self.source_index(index)?;
+        self.keys.get(src_idx).map(|k| &k.metadata)
     }
 
     fn for_each_unfiltered(&self, f: &mut dyn FnMut(&FileItem)) {

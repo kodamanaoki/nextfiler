@@ -28,7 +28,13 @@
 //! （`ItemCondition` / `SearchQuery`）に揃えてあり、ここで 2 度目の解析はしない
 //! （条件を書く言語を増やさない、#1474）。
 //!
-//! 評価に I/O や走査が要るトークン（`content:` / `empty:` / `tag:` / `in:` / `exclude:`）は
+//! メタデータ条件（`width:` `height:` `pages:` `taken:` `title:` `artist:` `album:`、#2572 /
+//! #2578）は残す。値は一覧の全件走査（`MetadataScanJob`）が比較キーへ載せたものを、
+//! [`MarkPatternMatcher::matches`] の `metadata` 引数で受けて評価する（未走査・値なしは不一致）。
+//! 走査が済んでいない行があるときに走査を待つのは呼び出し側の仕事で、[`MarkPatternSpec::reads_metadata`]
+//! が真のときに判断する。
+//!
+//! 評価に I/O や走査が要るその他のトークン（`content:` / `empty:` / `tag:` / `in:` / `exclude:`）は
 //! [`MarkPatternError::UnsupportedToken`] で断る。既知キーなのに値が読めないトークン
 //! （`size:big` 等）は [`MarkPatternError::UnreadableToken`] で断る——どちらも**黙って
 //! 条件なしへ倒すと、絞ったつもりのまま全件へマークが走る**ため、モードを畳まずトーストで
@@ -69,6 +75,7 @@
 //! ので、黙って畳むと打ち間違いに気付けない。
 
 use crate::application::item_condition::{ItemCondition, ItemConditionMatcher};
+use crate::application::item_model::MetadataKey;
 use crate::domain::file_system::FileItem;
 use crate::domain::name_matcher::{NameMatcher, NamePatternError};
 use crate::domain::virtual_path::SearchQuery;
@@ -138,7 +145,7 @@ pub enum MarkPatternError {
     /// 既知キーなのに値が読めない条件トークン（`size:big` 等、入力の綴りのまま）。
     UnreadableToken(Vec<String>),
     /// 評価に I/O や走査が要るため照合から落ちるトークン（`content` / `empty` / `tag` /
-    /// `in` / `exclude`）。
+    /// `in` / `exclude`）。メタデータ条件はここへ入らない（走査を待って評価する、#2578）。
     UnsupportedToken(Vec<&'static str>),
 }
 
@@ -161,7 +168,7 @@ impl MarkPatternSpec {
         if !unreadable.is_empty() {
             return Err(MarkPatternError::UnreadableToken(unreadable));
         }
-        let parsed = ItemCondition::parse(pattern);
+        let parsed = ItemCondition::parse_for_listing(pattern);
         if !parsed.dropped.is_empty() {
             return Err(MarkPatternError::UnsupportedToken(parsed.dropped));
         }
@@ -196,6 +203,11 @@ impl MarkPatternSpec {
         })
     }
 
+    /// メタデータ条件（#2572）を持つか。真なら照合には走査済みの値が要る。
+    pub fn reads_metadata(&self) -> bool {
+        self.condition.reads_metadata()
+    }
+
     /// 該当行のマークをどう動かすか。
     pub fn action(&self) -> MarkAction {
         self.action
@@ -222,12 +234,19 @@ impl MarkPatternMatcher<'_> {
     ///
     /// 小文字化は内側で行う。正規表現（`m/…/`）は元の綴りの名前を見るため、呼び出し側で
     /// 先に小文字化してはいけない。
-    pub fn matches(&self, item: &FileItem) -> bool {
+    ///
+    /// `metadata` はその行の走査状態つきの値。メタデータ条件があるとき、`None`・未走査・値なしは
+    /// 不一致（条件が無ければ見ない）。
+    pub fn matches(&self, item: &FileItem, metadata: Option<&MetadataKey>) -> bool {
         if !self.scope.accepts(item.is_dir()) {
             return false;
         }
         let name_lower = item.name.to_lowercase();
-        self.condition.matches(item, &name_lower)
+        self.condition.matches_with_metadata(
+            item,
+            &name_lower,
+            metadata.and_then(MetadataKey::value),
+        )
     }
 }
 
@@ -287,6 +306,7 @@ fn switch_action(token: &str) -> Option<MarkAction> {
 mod tests {
     use super::*;
     use crate::domain::file_system::FileType;
+    use crate::domain::item_metadata::MetadataSortValues;
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
 
@@ -327,7 +347,7 @@ mod tests {
 
     /// 表示名 `name`・種別 `is_dir` の項目に対して照合する（既存テストとの互換用ヘルパー）。
     fn matches(spec: &MarkPatternSpec, name: &str, is_dir: bool) -> bool {
-        spec.matcher().matches(&file(name, is_dir))
+        spec.matcher().matches(&file(name, is_dir), None)
     }
 
     #[test]
@@ -490,8 +510,11 @@ mod tests {
     #[test]
     fn size_and_date_tokens_limit_the_target() {
         let s = spec("size:>1KB");
-        assert!(!s.matcher().matches(&sized(file("a.txt", false), 100)));
-        assert!(s.matcher().matches(&sized(file("a.txt", false), 5000)));
+        assert!(!s.matcher().matches(&sized(file("a.txt", false), 100), None));
+        assert!(
+            s.matcher()
+                .matches(&sized(file("a.txt", false), 5000), None)
+        );
 
         // タイムゾーン解決の境界そのものは見ず、十分に離れた過去/未来で判定する
         // （`before:` / `after:` はローカルタイムのその日 00:00 へ解決される）。
@@ -501,30 +524,68 @@ mod tests {
         let s = spec("before:2026-01-01");
         assert!(
             s.matcher()
-                .matches(&modified(file("old.txt", false), far_past))
+                .matches(&modified(file("old.txt", false), far_past), None)
         );
         assert!(
             !s.matcher()
-                .matches(&modified(file("new.txt", false), far_future))
+                .matches(&modified(file("new.txt", false), far_future), None)
         );
 
         let s = spec("after:2026-01-01");
         assert!(
             s.matcher()
-                .matches(&modified(file("new.txt", false), far_future))
+                .matches(&modified(file("new.txt", false), far_future), None)
         );
         assert!(
             !s.matcher()
-                .matches(&modified(file("old.txt", false), far_past))
+                .matches(&modified(file("old.txt", false), far_past), None)
         );
+    }
+
+    fn with_width(width: u32) -> MetadataKey {
+        MetadataKey::Scanned(Some(MetadataSortValues::from(std::sync::Arc::new(
+            crate::domain::item_metadata::ItemMetadata {
+                width: Some(width),
+                ..Default::default()
+            },
+        ))))
+    }
+
+    /// 落ちる条件: メタデータ条件を `UnsupportedToken` で断る（`parse` を使い続ける）／他の
+    /// 落とすトークン（`content:`）まで通してしまう。
+    #[test]
+    fn metadata_condition_is_kept() {
+        let s = spec("width:>1");
+        assert!(s.reads_metadata());
+        assert!(!spec("*.jpg").reads_metadata());
+        assert!(spec("*.jpg title:abc").reads_metadata());
+        assert_eq!(
+            err("content:x width:>1"),
+            MarkPatternError::UnsupportedToken(vec!["content"])
+        );
+    }
+
+    /// 落ちる条件: 未走査・値なし・`None` の行が一致する／値で判定しない。
+    #[test]
+    fn metadata_unscanned_row_does_not_match() {
+        let s = spec("width:>1000");
+        let m = s.matcher();
+        let item = file("a.jpg", false);
+        assert!(!m.matches(&item, None));
+        assert!(!m.matches(&item, Some(&MetadataKey::Unscanned)));
+        assert!(!m.matches(&item, Some(&MetadataKey::Scanned(None))));
+        assert!(!m.matches(&item, Some(&with_width(10))));
+        assert!(m.matches(&item, Some(&with_width(2000))));
+        // 条件が無ければ値は見ない。
+        assert!(spec("*.jpg").matcher().matches(&item, None));
     }
 
     #[test]
     fn a_condition_without_a_name_is_accepted() {
         // 名前部が無くても条件だけで成立する。
         let s = spec("size:>0");
-        assert!(s.matcher().matches(&sized(file("a.txt", false), 10)));
-        assert!(!s.matcher().matches(&sized(file("a.txt", false), 0)));
+        assert!(s.matcher().matches(&sized(file("a.txt", false), 10), None));
+        assert!(!s.matcher().matches(&sized(file("a.txt", false), 0), None));
     }
 
     #[test]
@@ -553,16 +614,16 @@ mod tests {
         // フォルダーは種別で不一致（条件を満たしていても）。
         assert!(
             !s.matcher()
-                .matches(&modified(file("src", true), far_future))
+                .matches(&modified(file("src", true), far_future), None)
         );
         // ファイルは条件が効く。
         assert!(
             s.matcher()
-                .matches(&modified(file("a.txt", false), far_future))
+                .matches(&modified(file("a.txt", false), far_future), None)
         );
         assert!(
             !s.matcher()
-                .matches(&modified(file("a.txt", false), far_past))
+                .matches(&modified(file("a.txt", false), far_past), None)
         );
     }
 

@@ -544,6 +544,17 @@ impl ItemListView {
             .is_some_and(|m| m.filter_reads_metadata())
     }
 
+    /// 表示中の（`..` 以外の）行に、メタデータが未走査の項目があるか（#2578）。モデル無しは偽。
+    pub fn mark_awaits_metadata(&self) -> bool {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return false;
+        };
+        state
+            .model
+            .as_deref()
+            .is_some_and(crate::application::item_model::has_unscanned_visible_row)
+    }
+
     /// ソート指定（主キー + 副キー）を **同期で** 適用して表示順を再構築する（#540 Phase 2a）。
     /// 小さい一覧や背景ソートの同期フォールバックで使う。フラットモデル以外では何もしない。
     pub fn set_sort(&self, spec: SortSpec) {

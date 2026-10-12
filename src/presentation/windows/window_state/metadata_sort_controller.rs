@@ -6,16 +6,20 @@
 //! [`AppMessage::MetadataScanned`] で受け取って比較キーとセル表示の両方へ配る。途中で小分けに
 //! 配らないのは、走査中に一覧が並び替わり続けるのを避けるため。
 //!
+//! パターンマーク（#2578）がメタデータ条件を読むときも同じ走査を使う。表示中の行に未走査の
+//! ファイルがあれば `Tab.pending_metadata_mark` に待ちを置いて走査を起こし、**最初の完了で 1 回だけ**
+//! [`MetadataSortController::apply_pending_mark`] が当てる（その時点の未走査は不一致）。
+//!
 //! 走査を起こすのは [`MetadataSortController::ensure_metadata_scan`] ただ 1 つで、入口は
 //! ソートの要求（`ViewSettingsController::request_sort`）、グループ化の設定
 //! （`ViewSettingsController::set_group_role`）、列挙完了（保存済みのソートかグループ基準が
 //! メタデータ）、監視差分のバッチ後、そして即時フィルター（#2572）の変更——
 //! `OmnibarController` の `on_query_changed`・保持の解除・`deactivate_inner`・`apply_held_filter`
-//! の 4 つ。フィルターはメタデータ条件の間、走査が済むまで未走査の項目を隠し（プレースホルダーは
+//! の 4 つ、およびパターンマークの待ち（`OmnibarController` の `mark_or_defer`、#2578）。フィルターはメタデータ条件の間、走査が済むまで未走査の項目を隠し（プレースホルダーは
 //! 「メタデータを読み込み中」）、完了時の `set_item_metadata` で一致項目が現れる。ストリーミングの途中バッチからは呼ばない（#533: 列挙の途中のモデルへ
 //! 値を当てない）。
 //!
-//! ソートもグループ化もフィルターもメタデータでないとき（メタデータ以外へ戻したとき）は、同じ入口が
+//! ソートもグループ化もフィルターもマークの待ちもメタデータでないとき（メタデータ以外へ戻したとき）は、同じ入口が
 //! 飛行中の走査を取り消す——どの入口から来ても「並べるにも、グループ化するにも、絞るにもメタデータが
 //! 要らないなら走査は要らない」で一貫する。
 //!
@@ -31,6 +35,7 @@ use crate::application::item_model::SortRole;
 use crate::application::job_manager::{
     JobId, JobManager, MetadataScanCompletion, MetadataScanTarget,
 };
+use crate::application::mark_pattern::MarkPatternSpec;
 use crate::application::roles_updater::ViewId;
 use crate::presentation::windows::window_state::RolesController;
 use std::collections::{HashMap, HashSet};
@@ -61,6 +66,7 @@ impl MetadataSortController {
             .and_then(|p| p.tabs.get_mut(tab_index))
         {
             Self::cancel_slot(&mut tab.metadata_scan, jm);
+            tab.pending_metadata_mark = None;
         }
     }
 
@@ -77,14 +83,15 @@ impl MetadataSortController {
             .find(|t| t.view_id == view_id)
         {
             Self::cancel_slot(&mut tab.metadata_scan, jm);
+            tab.pending_metadata_mark = None;
         }
     }
 
     /// `(pane_index, tab_index)` のタブの一覧が**メタデータで並べられるべき**なのに値が揃っていない
     /// とき、未走査のファイルを全件走査へ投入する。
     ///
-    /// 投入するのは、ソート指定（主キーか副キー）・グループ化の基準・即時フィルターのいずれかが
-    /// メタデータを読み、未走査の行があり、かつそのタブに飛行中の走査が無いときだけ。どれもメタデータを
+    /// 投入するのは、ソート指定（主キーか副キー）・グループ化の基準・即時フィルター・待ちの
+    /// パターンマーク（#2578）のいずれかがメタデータを読み、未走査の行があり、かつそのタブに飛行中の走査が無いときだけ。どれもメタデータを
     /// 要らなければ飛行中の走査を取り消す。ストリーミング列挙の最中は投入しない。
     pub(crate) fn ensure_metadata_scan(
         state: &mut WindowState,
@@ -112,9 +119,11 @@ impl MetadataSortController {
         // どれもメタデータでないなら走査は要らない。飛行中のものは（メタデータ列を
         // 押してすぐ別の列へ戻した場合など）読み続けても完了時に無関係の背景ソートを捨てさせるだけなので止める。
         let grouped_by_metadata = matches!(lv.group_role(), Some(SortRole::Metadata(_)));
+        // パターンマークの待ち（#2578）も需要。数えないと、待っている走査を「需要なし」で取り消す。
         if !lv.current_sort().has_metadata_role()
             && !grouped_by_metadata
             && !lv.filter_reads_metadata()
+            && tab.pending_metadata_mark.is_none()
         {
             Self::cancel_for_tab(state, pane_index, tab_index);
             return;
@@ -154,6 +163,41 @@ impl MetadataSortController {
             state.services.metadata_scan_notifier.clone(),
         );
         state.ui.pane_manager.panes[pane_index].tabs[tab_index].metadata_scan = Some(job_id);
+    }
+
+    /// 待ちのパターンマーク（`Tab.pending_metadata_mark`、#2578）を取り出して当てる。
+    ///
+    /// 生入力を解析し直し（読めなければ黙って捨てる——置いた時点で解析済みなので通常は起きない）、
+    /// `toggle` なら集合トグル、そうでなければ `spec` の動作で当てる。その時点で未走査の行は不一致。
+    pub(crate) fn apply_pending_mark(state: &mut WindowState, pane_index: usize, tab_index: usize) {
+        let Some(pending) = state
+            .ui
+            .pane_manager
+            .panes
+            .get_mut(pane_index)
+            .and_then(|p| p.tabs.get_mut(tab_index))
+            .and_then(|t| t.pending_metadata_mark.take())
+        else {
+            return;
+        };
+        let Ok(spec) = MarkPatternSpec::parse(&pending.pattern) else {
+            return;
+        };
+        if let Some(lv) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|p| p.tabs.get(tab_index))
+            .and_then(|t| t.list_view.as_deref())
+        {
+            if pending.toggle {
+                lv.toggle_mark_by_pattern(&spec);
+            } else {
+                lv.mark_by_pattern(&spec);
+            }
+        }
+        StatusUiController::update_status_bar(state);
     }
 
     /// 走査の完了（`AppMessage::MetadataScanned`）を受けて、結果を比較キーとセル表示へ配る。
@@ -241,6 +285,10 @@ impl MetadataSortController {
             }
         }
 
+        // 待っていたパターンマーク（#2578）を、値を載せた直後に 1 回だけ当てる。再走査の前に
+        // 取り出す——ここで残すと、更新された項目の読み直しが終わるまで待たされ続ける。
+        Self::apply_pending_mark(state, pane_index, tab_index);
+
         // 走査中に増えた未走査分（監視差分・更新された項目）を拾う。
         Self::ensure_metadata_scan(state, pane_index, tab_index);
     }
@@ -297,6 +345,8 @@ mod tests {
         probe: Arc<ScanProbe>,
         model: std::rc::Rc<std::cell::RefCell<Option<Box<dyn ItemModel>>>>,
         cells: crate::presentation::windows::window_state::pane_test_support::CellTextsHandle,
+        /// モックのチェック行（表示 index）。
+        checked: Arc<std::sync::Mutex<Vec<i32>>>,
     }
 
     impl Fixture {
@@ -306,6 +356,7 @@ mod tests {
             let mock = MockListView::new();
             let model = mock.real_model.clone();
             let cells = mock.cell_texts.clone();
+            let checked = mock.checked_indices.clone();
             state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
             let probe = ScanProbe::new(titles, gated);
             attach_scan_probe(&mut state, &probe);
@@ -316,7 +367,22 @@ mod tests {
                 probe,
                 model,
                 cells,
+                checked,
             }
+        }
+
+        /// チェックされている行の名前（表示順）。
+        fn checked_names(&self) -> Vec<String> {
+            let names = self.names();
+            let mut idx: Vec<usize> = self
+                .checked
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&i| i as usize)
+                .collect();
+            idx.sort_unstable();
+            idx.into_iter().map(|i| names[i].clone()).collect()
         }
 
         fn tab(&self) -> &crate::presentation::windows::window_state::tab::Tab {
@@ -915,5 +981,138 @@ mod tests {
             "取り消された走査は通知しない"
         );
         assert_eq!(f.probe.asked(), vec!["a.txt"], "取り消し後の項目は読まない");
+    }
+
+    /// 名前が `alp` を含むタイトルの 3 件（a.txt / c.txt が一致、b.txt は不一致）。
+    fn marking_fixture(gated: bool) -> Fixture {
+        Fixture::new(
+            vec![file("a.txt", 10), file("b.txt", 20), file("c.txt", 30)],
+            &[("a.txt", "Alpha"), ("b.txt", "Beta"), ("c.txt", "Alps")],
+            gated,
+        )
+    }
+
+    /// 未走査の一覧でメタデータ条件のマークを要求すると、すぐには付かず走査が起き、最初の完了で
+    /// 一致行だけにマークが付いて待ちが消える。
+    ///
+    /// 落ちる条件: 待ちを置かずその場で当てる（未走査で全行不一致のまま終わる）／走査を起こさない
+    /// （需要判定に待ちを数えない）／完了で当てない／一致しない行まで付ける。
+    #[test]
+    fn pending_mark_starts_scan_and_applies_on_completion() {
+        let mut f = marking_fixture(false);
+
+        OmnibarController::apply_mark_pattern(&mut f.state, "title:alp");
+
+        assert!(f.tab().metadata_scan.is_some(), "待ちのために走査が出る");
+        assert_eq!(
+            f.tab().pending_metadata_mark,
+            Some(
+                crate::presentation::windows::window_state::PendingMetadataMark {
+                    pattern: "title:alp".to_string(),
+                    toggle: false,
+                }
+            )
+        );
+        assert!(f.checked_names().is_empty(), "走査が済むまで付けない");
+
+        wait_until_jobs_idle(&f.state);
+        let completion = f.probe.take_done().pop().expect("完了通知");
+        MetadataSortController::handle_scanned(&mut f.state, completion);
+
+        assert_eq!(f.checked_names(), vec!["a.txt", "c.txt"]);
+        assert_eq!(f.tab().pending_metadata_mark, None, "1 回当てたら消える");
+    }
+
+    /// 全行が走査済みなら待たずにその場で付き、待ちも走査も残らない。
+    ///
+    /// 落ちる条件: 走査済みでも待ちを置く（完了通知が来ないので永遠に付かない）。
+    #[test]
+    fn pending_mark_applies_immediately_when_already_scanned() {
+        let mut f = marking_fixture(false);
+        f.request(SortSpec::single(TITLE, false));
+        wait_until_jobs_idle(&f.state);
+        let completion = f.probe.take_done().pop().expect("完了通知");
+        MetadataSortController::handle_scanned(&mut f.state, completion);
+        assert!(f.unscanned().is_empty(), "前提: 全員が走査済み");
+
+        OmnibarController::apply_mark_pattern(&mut f.state, "title:alp");
+
+        assert_eq!(f.checked_names(), vec!["a.txt", "c.txt"], "即座に付く");
+        assert_eq!(f.tab().pending_metadata_mark, None);
+        assert_eq!(f.tab().metadata_scan, None);
+    }
+
+    /// 待っている間にモデルが差し替わる（移動・再列挙）と待ちも捨てられ、遅れて届いた古い完了は
+    /// 新しいモデルに何もマークしない。
+    ///
+    /// 落ちる条件: モデル差し替えの経路が待ちを捨てない（別モデルの同じ位置の行へマークが付く）。
+    #[test]
+    fn pending_mark_dropped_on_navigation() {
+        let mut f = marking_fixture(true);
+        OmnibarController::apply_mark_pattern(&mut f.state, "title:alp");
+        let old = f.tab().metadata_scan.expect("走査が飛行中");
+        assert!(f.tab().pending_metadata_mark.is_some());
+        f.probe.wait_until_asked(1);
+
+        DirectoryListingController::apply_items_to_pane(
+            &mut f.state,
+            0,
+            vec![file("a.txt", 10), file("b.txt", 20), file("c.txt", 30)],
+            None,
+            true,
+        )
+        .expect("apply_items_to_pane should succeed");
+        assert_eq!(
+            f.tab().pending_metadata_mark,
+            None,
+            "差し替えで待ちを捨てる"
+        );
+
+        f.probe.open_gate();
+        wait_until_jobs_idle(&f.state);
+        let view_id = f.tab().view_id;
+        MetadataSortController::handle_scanned(
+            &mut f.state,
+            MetadataScanCompletion {
+                job_id: old,
+                view_id,
+                results: vec![MetadataScanResult {
+                    stable_id: 0,
+                    modified: Some(UNIX_EPOCH + Duration::from_secs(10)),
+                    source_path: PathBuf::from(r"C:.txt"),
+                    metadata: Some(Arc::new(ItemMetadata {
+                        title: Some("Alpha".into()),
+                        ..Default::default()
+                    })),
+                }],
+            },
+        );
+        assert!(f.checked_names().is_empty(), "古い完了で何もマークされない");
+    }
+
+    /// トグルの待ちは、完了時に集合トグルとして当たる（一致行が全部マーク済みなら解除）。
+    ///
+    /// 落ちる条件: 待ちが `toggle` を落として付与で当てる（一致行が付いたまま残る）。
+    #[test]
+    fn pending_toggle_respects_toggle_semantics() {
+        let mut f = marking_fixture(false);
+        *f.checked.lock().unwrap() = vec![0, 2];
+        f.state.ui.ui_components.omnibar_mark_pattern = Some("title:alp".to_string());
+
+        OmnibarController::toggle_mark_with_last_pattern(&mut f.state);
+
+        assert_eq!(
+            f.tab().pending_metadata_mark.as_ref().map(|p| p.toggle),
+            Some(true)
+        );
+        wait_until_jobs_idle(&f.state);
+        let completion = f.probe.take_done().pop().expect("完了通知");
+        MetadataSortController::handle_scanned(&mut f.state, completion);
+
+        assert!(
+            f.checked_names().is_empty(),
+            "一致行が全部マーク済みなので解除になる"
+        );
+        assert_eq!(f.tab().pending_metadata_mark, None);
     }
 }

@@ -14,6 +14,20 @@ use crate::presentation::components::specs::ListViewOperation;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// メタデータ条件のパターンマーク（#2578）が、全件走査の完了を待っている状態。
+///
+/// 値は一覧モデルの比較キーにだけあり、未走査の行があるうちは評価できない。走査が**最初に完了
+/// した時点で 1 回だけ**当てる（その時点で未走査の行は不一致）。生入力を持ち、適用時に
+/// `MarkPatternSpec::parse` し直す（照合器が借用を持つので解析結果は持ち越せない）。
+/// 一覧のモデルが別物に置き換わる経路・タブを閉じる経路で、走査と一緒に捨てる。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMetadataMark {
+    /// スイッチ込みの生入力。
+    pub pattern: String,
+    /// 集合トグル（`mark-pattern-toggle`）か。偽なら `mark_by_pattern`。
+    pub toggle: bool,
+}
+
 pub struct Tab {
     pub navigator: Navigator,
     pub list_view: Option<Box<dyn ListViewOperation>>,
@@ -43,6 +57,9 @@ pub struct Tab {
     /// JobId 一致のときだけ採用する。一覧のモデルが別物に置き換わる経路とタブを閉じる経路で
     /// キャンセルして `None` に戻す（stable ID が新モデルでは別の項目を指すため）。
     pub metadata_scan: Option<JobId>,
+    /// 走査の完了を待っているメタデータ条件のパターンマーク（#2578）。`metadata_scan` と同じ寿命で、
+    /// モデルが差し替わる経路とタブを閉じる経路で捨てる。
+    pub pending_metadata_mark: Option<PendingMetadataMark>,
     /// 一覧（モデル）の世代。背景ソート投入時に捕捉し、完了時に一致するかで陳腐化を判定する。
     /// ソート中にファイル監視差分や新規列挙でモデルが変化したらインクリメントし、陳腐化した
     /// 背景ソート結果を破棄して同期再ソートへフォールバックさせる（#540 Phase 2b 経路B）。
@@ -432,6 +449,7 @@ impl Tab {
             view_id: next_lv_view_id(),
             in_flight_sort: None,
             metadata_scan: None,
+            pending_metadata_mark: None,
             sort_generation: 0,
             show_hidden_override: None,
             select_after_op: None,

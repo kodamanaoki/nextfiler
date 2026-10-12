@@ -133,7 +133,9 @@ pub use slideshow_controller::{SlideshowController, SlideshowRun, SlideshowRunId
 pub use startup_tabs::WindowOpen;
 pub use state::{FocusedPane, UIState, WindowNotifiers, WindowServices, WindowState};
 pub use status_ui_controller::StatusUiController;
-pub use tab::{PendingInlineEdit, PendingSelection, SeedOrigin, SelectionRestore, TabSeed};
+pub use tab::{
+    PendingInlineEdit, PendingMetadataMark, PendingSelection, SeedOrigin, SelectionRestore, TabSeed,
+};
 pub use tab_set_controller::TabSetController;
 pub use tag_controller::TagController;
 pub use transfer_report_controller::{PendingTransferReport, TransferReportController};
