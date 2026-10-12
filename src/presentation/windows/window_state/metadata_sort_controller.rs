@@ -7,8 +7,9 @@
 //! 配らないのは、走査中に一覧が並び替わり続けるのを避けるため。
 //!
 //! パターンマーク（#2578）がメタデータ条件を読むときも同じ走査を使う。表示中の行に未走査の
-//! ファイルがあれば `Tab.pending_metadata_mark` に待ちを置いて走査を起こし、**最初の完了で 1 回だけ**
-//! [`MetadataSortController::apply_pending_mark`] が当てる（その時点の未走査は不一致）。
+//! ファイルがあれば `Tab.pending_metadata_mark` に待ちを置いて走査を起こし、**待ちを置いた後に出た
+//! 全件走査の完了で 1 回だけ** [`MetadataSortController::apply_pending_mark`] が当てる（その時点の
+//! 未走査は不一致）。待ちは同じフォルダーの再列挙では捨てず、場所が変わったときに捨てる。
 //!
 //! タグ自動付与ルール（#2578）がメタデータ条件を持つ間も走査の需要になる。バッジ・「タグ」列は
 //! 一覧モデルの**走査済みの値**で評価するため（未走査は不一致）。ただし需要がタグのルールだけの
@@ -72,8 +73,10 @@ impl MetadataSortController {
             .get_mut(pane_index)
             .and_then(|p| p.tabs.get_mut(tab_index))
         {
+            // 待ちのパターンマーク（#2578）は捨てない。同じフォルダーの再列挙（隠れたタブの
+            // 差し替えもここを通る）を越えて、完了時の走査で当てる。場所が変われば
+            // `ensure_metadata_scan` / `apply_pending_mark` の場所の照合が捨てる。
             Self::cancel_slot(&mut tab.metadata_scan, jm);
-            tab.pending_metadata_mark = None;
         }
     }
 
@@ -106,6 +109,8 @@ impl MetadataSortController {
         pane_index: usize,
         tab_index: usize,
     ) {
+        // 別の場所で置かれた待ちのマーク（#2578）は、需要に数える前に捨てる。
+        Self::drop_stale_pending_mark(state, pane_index, tab_index);
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
@@ -183,7 +188,34 @@ impl MetadataSortController {
             state.services.metadata_resolver.clone(),
             state.services.metadata_scan_notifier.clone(),
         );
-        state.ui.pane_manager.panes[pane_index].tabs[tab_index].metadata_scan = Some(job_id);
+        let tab = &mut state.ui.pane_manager.panes[pane_index].tabs[tab_index];
+        tab.metadata_scan = Some(job_id);
+        // 待ちのマーク（#2578）があれば `list_need` が真なので、これは全件走査。待ちはこの完了で
+        // 当てる。置く前から飛んでいた走査（タグルールの場所で絞った走査かもしれない）の完了では
+        // 当てないよう、待つ JobId を最初の 1 本だけ記録する。
+        if let Some(pending) = tab.pending_metadata_mark.as_mut()
+            && pending.awaiting.is_none()
+        {
+            pending.awaiting = Some(job_id);
+        }
+    }
+
+    /// 待ちのパターンマーク（#2578）が置かれた場所と今の場所が違えば捨てる。
+    ///
+    /// 待ちはモデルの差し替え（同じフォルダーの再列挙）では捨てないので、移動した後に残った待ちを
+    /// 別のフォルダーへ当てないための関門。
+    fn drop_stale_pending_mark(state: &mut WindowState, pane_index: usize, tab_index: usize) {
+        if let Some(tab) = state
+            .ui
+            .pane_manager
+            .panes
+            .get_mut(pane_index)
+            .and_then(|p| p.tabs.get_mut(tab_index))
+            && let Some(pending) = &tab.pending_metadata_mark
+            && pending.location != tab.navigator.get_current_path().to_canonical_url()
+        {
+            tab.pending_metadata_mark = None;
+        }
     }
 
     /// 待ちのパターンマーク（`Tab.pending_metadata_mark`、#2578）を取り出して当てる。
@@ -191,6 +223,7 @@ impl MetadataSortController {
     /// 生入力を解析し直し（読めなければ黙って捨てる——置いた時点で解析済みなので通常は起きない）、
     /// `toggle` なら集合トグル、そうでなければ `spec` の動作で当てる。その時点で未走査の行は不一致。
     pub(crate) fn apply_pending_mark(state: &mut WindowState, pane_index: usize, tab_index: usize) {
+        Self::drop_stale_pending_mark(state, pane_index, tab_index);
         let Some(pending) = state
             .ui
             .pane_manager
@@ -311,12 +344,31 @@ impl MetadataSortController {
             }
         }
 
-        // 待っていたパターンマーク（#2578）を、値を載せた直後に 1 回だけ当てる。再走査の前に
-        // 取り出す——ここで残すと、更新された項目の読み直しが終わるまで待たされ続ける。
-        Self::apply_pending_mark(state, pane_index, tab_index);
+        // 待っていたパターンマーク（#2578）は、待っていた全件走査の完了なら値を載せた直後に 1 回
+        // だけ当てる。再走査の前に取り出す——ここで残すと、更新された項目の読み直しが終わるまで
+        // 待たされ続ける。待ちを置く前から飛んでいた走査の完了では当てない（タグルールの場所で
+        // 絞った走査だと、場所外の行が未走査のまま不一致で確定する）。
+        let awaited = state.ui.pane_manager.panes[pane_index].tabs[tab_index]
+            .pending_metadata_mark
+            .as_ref()
+            .is_some_and(|p| p.awaiting == Some(job_id));
+        if awaited {
+            Self::apply_pending_mark(state, pane_index, tab_index);
+        }
 
-        // 走査中に増えた未走査分（監視差分・更新された項目）を拾う。
+        // 走査中に増えた未走査分（監視差分・更新された項目）を拾う。待ちが残っていれば、ここで
+        // 出る全件走査がその待ち先になる。
         Self::ensure_metadata_scan(state, pane_index, tab_index);
+
+        // 待ちが残っているのに、もう走査が出ない（未走査が無い・読める対象が 0 件）なら、今ある
+        // 値で当てる（走査が出ないまま待ち続けない）。
+        let tab = &state.ui.pane_manager.panes[pane_index].tabs[tab_index];
+        if tab.pending_metadata_mark.is_some()
+            && tab.metadata_scan.is_none()
+            && tab.streaming_listing.is_none()
+        {
+            Self::apply_pending_mark(state, pane_index, tab_index);
+        }
     }
 }
 
@@ -1033,16 +1085,15 @@ mod tests {
 
         OmnibarController::apply_mark_pattern(&mut f.state, "title:alp");
 
-        assert!(f.tab().metadata_scan.is_some(), "待ちのために走査が出る");
-        assert_eq!(
-            f.tab().pending_metadata_mark,
-            Some(
-                crate::presentation::windows::window_state::PendingMetadataMark {
-                    pattern: "title:alp".to_string(),
-                    toggle: false,
-                }
-            )
-        );
+        let scan = f.tab().metadata_scan.expect("待ちのために走査が出る");
+        let pending = f
+            .tab()
+            .pending_metadata_mark
+            .clone()
+            .expect("待ちが置かれる");
+        assert_eq!(pending.pattern, "title:alp");
+        assert!(!pending.toggle);
+        assert_eq!(pending.awaiting, Some(scan), "出した全件走査を待ち先にする");
         assert!(f.checked_names().is_empty(), "走査が済むまで付けない");
 
         wait_until_jobs_idle(&f.state);
@@ -1072,12 +1123,14 @@ mod tests {
         assert_eq!(f.tab().metadata_scan, None);
     }
 
-    /// 待っている間にモデルが差し替わる（移動・再列挙）と待ちも捨てられ、遅れて届いた古い完了は
-    /// 新しいモデルに何もマークしない。
+    /// 同じフォルダーの再列挙（列挙完了・F5）でモデルが差し替わっても待ちは残り、旧モデル向けの
+    /// 走査の完了では何もマークせず、差し替え後の走査の完了で当たる（ストリーミング列挙の途中で
+    /// 確定したマークが、列挙完了の差し替えで黙って消えない）。
     ///
-    /// 落ちる条件: モデル差し替えの経路が待ちを捨てない（別モデルの同じ位置の行へマークが付く）。
+    /// 落ちる条件: モデル差し替えの経路が待ちを捨てる（トーストで「マークします」と言ったまま
+    /// 付かない）／旧モデルの走査の完了で当てる（別モデルの同じ位置の行へマークが付く）。
     #[test]
-    fn pending_mark_dropped_on_navigation() {
+    fn pending_mark_survives_relisting_same_folder() {
         let mut f = marking_fixture(true);
         OmnibarController::apply_mark_pattern(&mut f.state, "title:alp");
         let old = f.tab().metadata_scan.expect("走査が飛行中");
@@ -1092,10 +1145,9 @@ mod tests {
             true,
         )
         .expect("apply_items_to_pane should succeed");
-        assert_eq!(
-            f.tab().pending_metadata_mark,
-            None,
-            "差し替えで待ちを捨てる"
+        assert!(
+            f.tab().pending_metadata_mark.is_some(),
+            "同じフォルダーの差し替えでは待ちを捨てない"
         );
 
         f.probe.open_gate();
@@ -1118,6 +1170,94 @@ mod tests {
             },
         );
         assert!(f.checked_names().is_empty(), "古い完了で何もマークされない");
+
+        // 差し替え後のモデルへ出た走査の完了で当たる。
+        let current = f.tab().metadata_scan.expect("差し替え後の走査が出ている");
+        assert_ne!(current, old);
+        let completion = f
+            .probe
+            .take_done()
+            .into_iter()
+            .find(|c| c.job_id == current)
+            .expect("差し替え後の走査の完了通知");
+        MetadataSortController::handle_scanned(&mut f.state, completion);
+        assert_eq!(f.checked_names(), vec!["a.txt", "c.txt"]);
+        assert_eq!(f.tab().pending_metadata_mark, None);
+    }
+
+    /// 待ちを置いた場所と今の場所が違えば（移動した後）、待ちは当てずに捨てる。
+    ///
+    /// 落ちる条件: 適用の経路に場所の照合が無い（移動先のフォルダーの同じ名前・位置の行へ
+    /// マークが付く）。
+    #[test]
+    fn pending_mark_dropped_when_location_changes() {
+        let mut f = marking_fixture(true);
+        OmnibarController::apply_mark_pattern(&mut f.state, "title:alp");
+        f.state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .pending_metadata_mark
+            .as_mut()
+            .expect("待ちが置かれる")
+            .location = "file:///D:/elsewhere".to_string();
+
+        MetadataSortController::apply_pending_mark(&mut f.state, 0, 0);
+
+        assert!(f.checked_names().is_empty(), "別の場所の待ちは当てない");
+        assert_eq!(f.tab().pending_metadata_mark, None, "捨てる");
+        f.probe.open_gate();
+        wait_until_jobs_idle(&f.state);
+    }
+
+    /// 待ちを置く前から飛んでいた走査（タグルールの場所で絞った走査でありうる）の完了では当てず、
+    /// 残った未走査を全件走査し直して、その完了で当てる。
+    ///
+    /// 落ちる条件: どの完了でも待ちを当てる（場所外の行が未走査のまま不一致で確定し、待ちが
+    /// 消費されて全件走査も起きない）。
+    #[test]
+    fn pending_mark_waits_past_a_scan_started_before_it() {
+        let mut f = marking_fixture(true);
+        f.request(SortSpec::single(TITLE, false));
+        let first = f.tab().metadata_scan.expect("並べ替えの走査が飛行中");
+
+        OmnibarController::apply_mark_pattern(&mut f.state, "title:alp");
+        assert_eq!(
+            f.tab().pending_metadata_mark.as_ref().map(|p| p.awaiting),
+            Some(None),
+            "置く前から飛んでいた走査は待ち先にしない"
+        );
+
+        // 先の走査が場所で絞られていて、この一覧の行を 1 件も読まずに完了した、という完了を渡す。
+        let view_id = f.tab().view_id;
+        MetadataSortController::handle_scanned(
+            &mut f.state,
+            MetadataScanCompletion {
+                job_id: first,
+                view_id,
+                results: Vec::new(),
+            },
+        );
+        assert!(f.checked_names().is_empty(), "待ち先でない完了では当てない");
+        let second = f.tab().metadata_scan.expect("残りを全件走査し直す");
+        assert_eq!(
+            f.tab()
+                .pending_metadata_mark
+                .as_ref()
+                .and_then(|p| p.awaiting),
+            Some(second),
+            "出し直した全件走査を待ち先にする"
+        );
+
+        f.probe.open_gate();
+        wait_until_jobs_idle(&f.state);
+        let completion = f
+            .probe
+            .take_done()
+            .into_iter()
+            .find(|c| c.job_id == second)
+            .expect("出し直した走査の完了通知");
+        MetadataSortController::handle_scanned(&mut f.state, completion);
+        assert_eq!(f.checked_names(), vec!["a.txt", "c.txt"]);
+        assert_eq!(f.tab().pending_metadata_mark, None);
     }
 
     /// トグルの待ちは、完了時に集合トグルとして当たる（一致行が全部マーク済みなら解除）。
@@ -1280,6 +1420,35 @@ mod tests {
             f.tab().metadata_scan,
             None,
             "メタデータのルールが無くなれば走査は取り消される"
+        );
+        f.probe.open_gate();
+        wait_until_jobs_idle(&f.state);
+    }
+
+    /// ルールの編集は裏のタブにも走査をかける（タブの切り替えは再列挙も走査も起こさないので、
+    /// 表示中のタブだけだと切り替えた先のバッジがいつまでも出ない）。
+    ///
+    /// 落ちる条件: `ensure_rule_metadata_scans` が各ペインの表示中タブしか回さない。
+    #[test]
+    fn rule_change_scans_background_tabs() {
+        use crate::presentation::windows::window_state::TagController;
+        let mut f = Fixture::new(vec![file("a.txt", 10), file("b.txt", 20)], &[], true);
+        set_metadata_rule(&mut f, r"D:\elsewhere");
+        // 一覧を持つタブ 0 を裏へ回す。
+        let pane = &mut f.state.ui.pane_manager.panes[0];
+        let front = pane.add_tab(crate::domain::virtual_path::VirtualPath::from_string(
+            r"D:\elsewhere",
+        ));
+        pane.set_active_tab_index(front);
+        assert_ne!(f.state.ui.pane_manager.panes[0].active_tab_index(), 0);
+
+        replace_rules(&f, "width:>1", "");
+        TagController::persist_and_refresh(&mut f.state);
+        assert!(
+            f.state.ui.pane_manager.panes[0].tabs[0]
+                .metadata_scan
+                .is_some(),
+            "裏のタブにも走査が出る"
         );
         f.probe.open_gate();
         wait_until_jobs_idle(&f.state);

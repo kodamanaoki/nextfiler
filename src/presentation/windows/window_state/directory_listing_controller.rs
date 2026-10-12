@@ -976,8 +976,8 @@ impl DirectoryListingController {
                 &mut tab.metadata_scan,
                 state.services.job_manager.as_ref(),
             );
-            // 走査を待つパターンマーク（#2578）も旧モデルのもの。別モデルへ当ててはならない。
-            tab.pending_metadata_mark = None;
+            // 走査を待つパターンマーク（#2578）は捨てない。同じフォルダーの再列挙なら列挙完了の
+            // 走査で当たり、別の場所なら `ensure_metadata_scan` と適用が場所の照合で捨てる。
             // #1049: 選択復帰ヒントは 1 回だけ使う。ここへ来るまでにストリーミング初回バッチの
             // `set_model` が選択を先頭行へ潰しているため、**一覧から読み直してはいけない**
             // （潰れた 0 を「復帰先」と誤認して `..` にカーソルが戻る）。陳腐化したヒントは
@@ -2456,8 +2456,8 @@ impl DirectoryListingController {
                 &mut tab.metadata_scan,
                 state.services.job_manager.as_ref(),
             );
-            // 走査を待つパターンマーク（#2578）も旧モデルのもの。別モデルへ当ててはならない。
-            tab.pending_metadata_mark = None;
+            // 走査を待つパターンマーク（#2578）は捨てない。同じフォルダーの再列挙なら列挙完了の
+            // 走査で当たり、別の場所なら `ensure_metadata_scan` と適用が場所の照合で捨てる。
             lv.set_model(model);
             // #535: 確定先フォルダーの保存済み表示モードを初回バッチで適用する（詳細⇄グリッド）。
             // これで列挙完了を待たず正しい幾何で描画が始まる。gate は下でこのモードに合わせる。

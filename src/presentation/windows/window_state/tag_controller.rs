@@ -1010,14 +1010,18 @@ impl TagController {
         Self::refresh_tag_views(state);
     }
 
-    /// 全ペインの表示中タブにメタデータの全件走査をかける（#2578）。ルールの編集（ルール
+    /// 全ペインの**全タブ**にメタデータの全件走査をかける（#2578）。ルールの編集（ルール
     /// ダイアログの確定も `persist_and_refresh` を通る）でメタデータ条件のルールが現れた／
     /// 消えたとき、走査の需要が変わるので入口（`ensure_metadata_scan`）へ知らせる。需要が
     /// 無ければ入口が飛行中の走査を取り消す。
+    ///
+    /// 裏のタブも回す。タブの切り替えは再列挙も走査も起こさないので、表示中のタブだけだと、
+    /// 切り替えた先のバッジは次の列挙か監視差分まで出ない。
     fn ensure_rule_metadata_scans(state: &mut WindowState) {
         for pane_index in 0..state.ui.pane_manager.panes.len() {
-            let tab_index = state.ui.pane_manager.panes[pane_index].active_tab_index();
-            super::MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
+            for tab_index in 0..state.ui.pane_manager.panes[pane_index].tabs.len() {
+                super::MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
+            }
         }
     }
 

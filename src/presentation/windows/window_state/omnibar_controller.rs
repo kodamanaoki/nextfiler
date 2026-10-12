@@ -1767,12 +1767,17 @@ impl OmnibarController {
             }
             return;
         }
-        // 既に待ちがあれば上書きする（最後の要求だけを 1 回当てる）。
-        state.ui.pane_manager.panes[pane_index].tabs[tab_index].pending_metadata_mark =
-            Some(PendingMetadataMark {
-                pattern: pattern.to_string(),
-                toggle,
-            });
+        // 既に待ちがあれば上書きする（メタデータ条件の要求どうしでは最後の 1 回だけを当てる）。
+        let tab = &mut state.ui.pane_manager.panes[pane_index].tabs[tab_index];
+        let location = tab.navigator.get_current_path().to_canonical_url();
+        tab.pending_metadata_mark = Some(PendingMetadataMark {
+            pattern: pattern.to_string(),
+            toggle,
+            location,
+            // 待つ全件走査は `ensure_metadata_scan` が出したときに記録する。既に飛んでいる走査は
+            // 待ち先にしない（場所で絞った走査かもしれない）。
+            awaiting: None,
+        });
         MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
         let scan_started = {
             let tab = &state.ui.pane_manager.panes[pane_index].tabs[tab_index];
