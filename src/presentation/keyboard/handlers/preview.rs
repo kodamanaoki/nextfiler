@@ -37,7 +37,7 @@
 //! 詳細タブには EDIT が無く、フォーカスはホスト自身が持つ。そこでは `←` `→` `Home` `End` で
 //! チップを選び、`Enter` で押し、`Delete` で「×」を押す。消費するのは [`PreviewBodyState::chips`]
 //! が真（詳細タブでキーで選べるチップがある）の間だけ、`Delete` は選択中が「×」付きのときだけで、
-//! テキスト・画像の表示中は従来どおり素通し（#1379）。`Ctrl` 併用は別の chord なので奪わない。
+//! テキスト・画像の表示中は従来どおり素通し（#1379）。`Ctrl` / `Shift` 併用は別の chord なので奪わない（修飾併用は奪わない）。
 //!
 //! # 検索の入力欄はグローバル段より手前で打ち切る
 //!
@@ -111,7 +111,7 @@ impl PreviewKeyHandler {
         // 詳細タブのタグのチップ（#2611）。詳細タブには EDIT が無くフォーカスはホスト自身なので、
         // `←` `→` `Home` `End` `Enter` `Delete` はここへ届く。**チップが無い（テキスト・画像表示や
         // タグ欄なし）ときは消費しない**（#1379）。`Delete` は選んでいるチップが「×」付きのときだけ。
-        if !ctrl_pressed && state.chips {
+        if !ctrl_pressed && !super::shift_pressed(provider) && state.chips {
             let msg = match vkey {
                 v if v == VK_LEFT.0 => Some((NFPV_CHIP_STEP, ChipStep::Prev.to_wparam())),
                 v if v == VK_RIGHT.0 => Some((NFPV_CHIP_STEP, ChipStep::Next.to_wparam())),
@@ -683,6 +683,23 @@ mod tests {
             (false, vec![])
         );
         assert_eq!(body(VK_DELETE.0, false, false), (false, vec![]));
+    }
+
+    /// `Shift` 併用の `Shift+←` `Shift+Enter` `Shift+Delete` はチップ操作として奪わない。
+    #[test]
+    fn shift_chords_are_not_taken_by_the_chips() {
+        for vkey in [VK_LEFT.0, VK_RETURN.0, VK_DELETE.0] {
+            let p = RecordingProvider::new();
+            p.press_shift();
+            let consumed = PreviewKeyHandler::new(main()).handle_body(
+                vkey,
+                false,
+                host(),
+                chips_state(true),
+                &p,
+            );
+            assert_eq!((consumed, p.take_sent()), (false, vec![]), "vkey={vkey:#x}");
+        }
     }
 
     #[test]

@@ -344,7 +344,7 @@ unsafe fn tag_section_layout(
 /// 詳細タブのタグのチップの配置（詳細タブでタグのセクションがあるときだけ `Some`）。
 ///
 /// 描画と同じ [`tag_section_layout`] を引く。測るのに DC が要るので `hwnd` から一時的に取る。
-/// 当たり判定（[`chip_hit`]）とキーボード操作（[`chip_stops`]）の共通の源。
+/// 当たり判定（[`chip_at`]）とキーボード操作（[`chip_stops`]）の共通の源。
 pub(super) unsafe fn chip_layout(
     hwnd: HWND,
     client: &RECT,
@@ -368,18 +368,6 @@ pub(super) unsafe fn chip_layout(
         ReleaseDC(Some(hwnd), hdc);
         Some(layout.chips)
     }
-}
-
-/// クライアント座標 `(x, y)` が当たるチップ（詳細タブでタグのセクションがあるときだけ）。
-pub(super) unsafe fn chip_hit(
-    hwnd: HWND,
-    client: &RECT,
-    state: &HostState,
-    x: i32,
-    y: i32,
-) -> Option<ChipRect> {
-    let layout = unsafe { chip_layout(hwnd, client, state) }?;
-    chip_at(&layout, x, y)
 }
 
 /// タブ帯の高さ（上下パディング＋1 行）。
@@ -900,21 +888,8 @@ mod tests {
         assert_eq!(ChipStep::from_wparam(usize::MAX), None);
     }
 
-    /// フォーカス枠の画素。パレットは OS のハイコントラストを拾わないよう直接与える。
-    /// フォーカスあり: 選択チップの外周 2px が `text` 色。なし: 外周 1px が `border` 色で、
-    /// 2px 目は `text` 色でない（太さで区別できる）。
-    #[test]
-    fn the_selected_chip_gets_a_two_pixel_text_colored_ring_only_while_focused() {
-        use crate::presentation::components::preview_host::{PreviewColors, PreviewHost};
-        use windows::Win32::Graphics::Gdi::{
-            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
-        };
-        use windows::core::w;
-
-        let colors = PreviewColors {
+    const TEST_COLORS: crate::presentation::components::preview_host::PreviewColors =
+        crate::presentation::components::preview_host::PreviewColors {
             bg: COLORREF(0x00FF_FFFF),
             text: COLORREF(0x0000_00FF),
             muted: COLORREF(0x0080_8080),
@@ -922,6 +897,17 @@ mod tests {
             warning: COLORREF(0x0000_80FF),
             dark: false,
         };
+
+    /// 詳細タブでタグ（1 件目は「×」付き、2 件目は無し）と「＋」を出したホストと、その親窓。
+    /// パレットは OS のハイコントラストを拾わないよう直接与える。
+    fn details_host_with_two_tags() -> (
+        HWND,
+        crate::presentation::components::preview_host::PreviewHost,
+    ) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        use windows::core::w;
         let parent = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -939,7 +925,15 @@ mod tests {
             )
         }
         .expect("message-only な親ウィンドウ");
-        let mut host = PreviewHost::create(parent, colors).expect("プレビューホスト");
+        let mut host =
+            crate::presentation::components::preview_host::PreviewHost::create(parent, TEST_COLORS)
+                .expect("プレビューホスト");
+        let tag = |id: &str, name: &str, removable: bool| InfoTag {
+            id: id.into(),
+            name: name.into(),
+            color: None,
+            removable,
+        };
         host.set_info(Some(InfoView {
             title: "t".into(),
             rows: vec![],
@@ -947,55 +941,152 @@ mod tests {
                 heading: "Tags".into(),
                 none_label: "none".into(),
                 add_label: "+".into(),
-                tags: vec![InfoTag {
-                    id: "a".into(),
-                    name: "alpha".into(),
-                    color: None,
-                    removable: true,
-                }],
+                tags: vec![tag("a", "alpha", true), tag("b", "beta", false)],
             }),
         }));
         host.set_tab(SidePaneTab::Details);
+        (parent, host)
+    }
+
+    /// 選択中の停止点の解決。「×」の矩形は removable なタグの `Open(i)` のときだけ付く。
+    #[test]
+    fn selected_chip_resolves_the_remove_half_only_for_removable_tags() {
+        use crate::presentation::components::preview_host::{chip_key_state, selected_chip};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let (parent, mut host) = details_host_with_two_tags();
+        let hwnd = host.hwnd;
+        // クライアント矩形から配置を測るので、実寸を与える。
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::MoveWindow(hwnd, 0, 0, 300, 600, false)
+                .expect("サイズ変更");
+        }
+        let state = unsafe { &mut *host.state };
+        for (focus, kind, remove, keys) in [
+            (
+                0,
+                ChipKind::Open(0),
+                Some(ChipKind::Remove(0)),
+                (true, true),
+            ),
+            (1, ChipKind::Open(1), None, (true, false)),
+            (2, ChipKind::Add, None, (true, false)),
+        ] {
+            state.chip_focus = focus;
+            let (stop, rm) = unsafe { selected_chip(hwnd, state) }.expect("停止点");
+            assert_eq!(stop.kind, kind, "focus={focus}");
+            assert_eq!(rm.map(|r| r.kind), remove, "focus={focus}");
+            assert_eq!(
+                unsafe { chip_key_state(hwnd, state) },
+                keys,
+                "focus={focus}"
+            );
+        }
+        host.set_tab(SidePaneTab::Preview);
+        let state = unsafe { &*host.state };
+        assert_eq!(unsafe { chip_key_state(hwnd, state) }, (false, false));
+        drop(host);
+        let _ = unsafe { DestroyWindow(parent) };
+    }
+
+    /// フォーカス枠の画素。フォーカスあり: 選択チップの外周 2px が `text` 色で、**他のチップには
+    /// 描かない**。なし: 外周 1px が `border` 色で、2px 目は `text` 色でない（太さで区別できる）。
+    #[test]
+    fn the_selected_chip_gets_a_two_pixel_text_colored_ring_only_while_focused() {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let colors = TEST_COLORS;
+        let (parent, host) = details_host_with_two_tags();
         let client = client(300, 600);
         let state = unsafe { &mut *host.state };
-        state.chip_focus = 0;
         let layout = unsafe { chip_layout(host.hwnd, &client, state) }.expect("チップの配置");
-        let stop = chip_stops(&layout)[0];
-        assert_eq!(stop.kind, ChipKind::Open(0));
-        let (mid_x, mid_y) = center(&stop.rect);
-
-        let pixels = |focused: bool| unsafe {
-            let screen = GetDC(None);
-            let dc = CreateCompatibleDC(Some(screen));
-            let bmp = CreateCompatibleBitmap(screen, 300, 600);
-            let old = SelectObject(dc, HGDIOBJ(bmp.0));
-            let bg = CreateSolidBrush(colors.bg);
-            FillRect(dc, &client, bg);
-            let _ = DeleteObject(HGDIOBJ(bg.0));
-            draw_info(dc, &client, state, focused);
-            // 左辺の外側 1px・2px 目、上辺の外側 1px・2px 目。
-            let got = [
-                GetPixel(dc, stop.rect.left, mid_y),
-                GetPixel(dc, stop.rect.left + 1, mid_y),
-                GetPixel(dc, mid_x, stop.rect.top),
-                GetPixel(dc, mid_x, stop.rect.top + 1),
-            ];
-            SelectObject(dc, old);
-            let _ = DeleteObject(HGDIOBJ(bmp.0));
-            let _ = DeleteDC(dc);
-            ReleaseDC(None, screen);
-            got
-        };
+        let stops = chip_stops(&layout);
         assert_eq!(
-            pixels(true),
-            [colors.text; 4],
-            "フォーカスあり: 外周 2px が text 色"
+            stops.iter().map(|c| c.kind).collect::<Vec<_>>(),
+            [ChipKind::Open(0), ChipKind::Open(1), ChipKind::Add]
         );
-        let plain = pixels(false);
-        assert_eq!(plain[0], colors.border, "左辺の 1px 目は border 色");
-        assert_eq!(plain[2], colors.border, "上辺の 1px 目は border 色");
-        assert_ne!(plain[1], colors.text, "左辺の 2px 目は text 色でない");
-        assert_ne!(plain[3], colors.text, "上辺の 2px 目は text 色でない");
+
+        // 各停止点の（左辺 1px 目・2px 目、上辺 1px 目・2px 目）。
+        let mut pixels = |focus: usize, focused: bool| -> Vec<[COLORREF; 4]> {
+            state.chip_focus = focus;
+            unsafe {
+                let screen = GetDC(None);
+                let dc = CreateCompatibleDC(Some(screen));
+                let bmp = CreateCompatibleBitmap(screen, 300, 600);
+                let old = SelectObject(dc, HGDIOBJ(bmp.0));
+                let bg = CreateSolidBrush(colors.bg);
+                FillRect(dc, &client, bg);
+                let _ = DeleteObject(HGDIOBJ(bg.0));
+                draw_info(dc, &client, state, focused);
+                let got = stops
+                    .iter()
+                    .map(|s| {
+                        let (mid_x, mid_y) = center(&s.rect);
+                        [
+                            GetPixel(dc, s.rect.left, mid_y),
+                            GetPixel(dc, s.rect.left + 1, mid_y),
+                            GetPixel(dc, mid_x, s.rect.top),
+                            GetPixel(dc, mid_x, s.rect.top + 1),
+                        ]
+                    })
+                    .collect();
+                SelectObject(dc, old);
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = DeleteDC(dc);
+                ReleaseDC(None, screen);
+                got
+            }
+        };
+        for focus in [0, 1, 2] {
+            let got = pixels(focus, true);
+            for (i, px) in got.iter().enumerate() {
+                if i == focus {
+                    assert_eq!(
+                        *px, [colors.text; 4],
+                        "focus={focus}: 選択チップは外周 2px が text 色"
+                    );
+                } else {
+                    assert_eq!(
+                        px[0], colors.border,
+                        "focus={focus}: チップ {i} の左辺 1px 目"
+                    );
+                    assert_eq!(
+                        px[2], colors.border,
+                        "focus={focus}: チップ {i} の上辺 1px 目"
+                    );
+                    assert_ne!(
+                        px[1], colors.text,
+                        "focus={focus}: チップ {i} の左辺 2px 目"
+                    );
+                    assert_ne!(
+                        px[3], colors.text,
+                        "focus={focus}: チップ {i} の上辺 2px 目"
+                    );
+                }
+            }
+        }
+        for (i, px) in pixels(1, false).iter().enumerate() {
+            assert_eq!(
+                px[0], colors.border,
+                "フォーカスなし: チップ {i} の左辺 1px 目"
+            );
+            assert_eq!(
+                px[2], colors.border,
+                "フォーカスなし: チップ {i} の上辺 1px 目"
+            );
+            assert_ne!(
+                px[1], colors.text,
+                "フォーカスなし: チップ {i} の左辺 2px 目"
+            );
+            assert_ne!(
+                px[3], colors.text,
+                "フォーカスなし: チップ {i} の上辺 2px 目"
+            );
+        }
+        drop(host);
+        let _ = unsafe { DestroyWindow(parent) };
     }
 
     #[test]

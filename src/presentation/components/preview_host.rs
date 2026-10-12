@@ -1877,19 +1877,20 @@ unsafe fn click_tab_strip_or_chip(hwnd: HWND, lparam: LPARAM) -> bool {
             }
             return true;
         }
-        if let Some(chip) = info_view::chip_hit(hwnd, &rc, state, x, y) {
+        // 配置は 1 回だけ測り、当たり判定とキーの選択位置の両方に使う。
+        if let Some(layout) = info_view::chip_layout(hwnd, &rc, state)
+            && let Some(chip) = info_view::chip_at(&layout, x, y)
+        {
             // 押したチップへキーの選択も寄せる（Remove(i) は Open(i) の停止点）。
-            if let Some(layout) = info_view::chip_layout(hwnd, &rc, state) {
-                let own = match chip.kind {
-                    info_view::ChipKind::Remove(i) => info_view::ChipKind::Open(i),
-                    kind => kind,
-                };
-                if let Some(pos) = info_view::chip_stops(&layout)
-                    .iter()
-                    .position(|c| c.kind == own)
-                {
-                    state.chip_focus = pos;
-                }
+            let own = match chip.kind {
+                info_view::ChipKind::Remove(i) => info_view::ChipKind::Open(i),
+                kind => kind,
+            };
+            if let Some(pos) = info_view::chip_stops(&layout)
+                .iter()
+                .position(|c| c.kind == own)
+            {
+                state.chip_focus = pos;
             }
             post_info_pane_chip(hwnd, state, chip);
             return true;

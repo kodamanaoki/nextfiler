@@ -341,6 +341,10 @@ pub struct CommandContext {
     /// 詳細ペインを表示している（`IDM_VIEW_INFO_PANE`、#1507）。ペインが開いていて、かつ
     /// 詳細タブを映しているときだけ真。
     pub info_pane_visible: bool,
+    /// サイドペインが開いている（タブはどちらでもよい、#2611）。チェック表示用の上の 2 つと
+    /// 違い**`enabled` の述語**（`switch-side-pane-tab`）が見るので、`tree_visible` と同じく
+    /// ホットパスの `command_context` でも埋める（`LayoutState` の bool を読むだけ）。
+    pub side_pane_open: bool,
     /// アクティブコンテンツペインのグリッドアイコンサイズ段（#883）。表示メニューの
     /// 「中/大/特大アイコン」はこの 1 つの値からラジオ的に**どれか 1 つだけ**チェックする
     /// （3 つを別々の bool にすると、同時に 2 つチェックが付く状態を型で許してしまう）。
@@ -680,7 +684,7 @@ fn is_info_pane_visible(ctx: &CommandContext) -> bool {
 }
 /// サイドペインが開いている（タブはどちらでもよい。`IDM_VIEW_SWITCH_SIDE_PANE_TAB`、#2611）。
 fn is_side_pane_open(ctx: &CommandContext) -> bool {
-    ctx.preview_visible || ctx.info_pane_visible
+    ctx.side_pane_open
 }
 /// アイコンサイズが中（`IDM_VIEW_ICON_SIZE_MEDIUM`、#883）。
 fn is_icon_size_medium(ctx: &CommandContext) -> bool {
@@ -5289,6 +5293,7 @@ mod tests {
             flattened: true,
             preview_visible: true,
             info_pane_visible: true,
+            side_pane_open: true,
             auto_update_paused: true,
             global_hide_suspended: true,
             filter_held: true,
