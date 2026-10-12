@@ -8,10 +8,10 @@
 
 | object id | 実装 | 対象 |
 | --- | --- | --- |
-| `OBJID_CLIENT` | MSAA（`IAccessible`） | 一覧・ツリーの行、バー 4 本の項目 |
+| `OBJID_CLIENT` | MSAA（`IAccessible`） | 一覧・ツリーの行、バー 4 本の項目、詳細ペインのタブとタグ（#2612） |
 | `UiaRootObjectId` | UI Automation ネイティブプロバイダー | 一覧・ツリー（行・列セル・列ヘッダー） |
 
-両者は**併存**する。バー 4 本は MSAA だけを持ち、UIA クライアントからは OS の MSAA-UIA ブリッジ
+両者は**併存**する。バー 4 本と詳細ペインは MSAA だけを持ち、UIA クライアントからは OS の MSAA-UIA ブリッジ
 越しに見える。
 
 ## なぜ独自の対応が要るのか
@@ -27,6 +27,7 @@ NextFiler の主要なコントロールは Win32 の標準コントロールで
 | タブバー | 同上 | `NextFilerTabBar` |
 | パンくず | 同上 | `NextFilerBreadcrumbBar` |
 | ドライブバー | 同上（ドロップダウンは `TrackPopupMenu`） | `NextFilerDriveBar` |
+| 詳細ペイン（プレビューホストの［詳細］タブ） | 同上（タブ帯・タグのチップを自前描画） | `NextFilerPreviewHost` |
 | アドレスバー | 標準 `COMBOBOX` | — |
 | ステータスバー | 標準 `msctls_statusbar32` | — |
 | ダイアログ | 標準 `BUTTON` / `EDIT` / `STATIC` / `SysListView32` | — |
@@ -40,7 +41,7 @@ NextFiler の主要なコントロールは Win32 の標準コントロールで
 
 MSAA の `IAccessible` は、子を **整数 ID（child id）** だけで表せる。オブジェクトを 1 つも増やさずに
 行を公開できるので、数万件を全件 materialize せずに描く仮想ビューと噛み合う。#802 で先にこちらを
-実装したのはそのためで、バー 4 本（#1222）は今もこれだけを持つ。
+実装したのはそのためで、バー 4 本（#1222）と詳細ペイン（#2612）は今もこれだけを持つ。
 
 ただし MSAA-UIA ブリッジが運べるのは名前・ロール・状態までで、**選択集合・展開折りたたみ・列と
 いった「パターン」で表される情報は落ちる**。ナレーター / NVDA は UIA クライアントなので、一覧・
@@ -174,6 +175,7 @@ child id で公開する。技術は 4 つとも同じなので、COM の作法�
 | タブバー | `PAGETABLIST` | `PAGETAB` | 切り替える |
 | パンくず | `TOOLBAR` | セグメントは `PUSHBUTTON`、シェブロンは `BUTTONMENU`（`HASPOPUP`, #825） | 移動する / 展開する |
 | ドライブバー | `COMBOBOX`（`HASPOPUP`） | `LISTITEM` | 移動する |
+| 詳細ペイン（#2612） | `PANE` | タブは `PAGETAB`、タグのチップ・「×」・「＋」は `PUSHBUTTON` | 切り替える / 開く / 押す |
 
 実行は既存の経路（`WM_COMMAND(IDM_*)` / `AppMessage::TabSelected` /
 `AppMessage::BreadcrumbSegmentClicked` / `AppMessage::BreadcrumbFlyoutRequested` /
@@ -206,6 +208,24 @@ child id にするとウィンドウ幅を変えただけで支援技術のキ�
 `2i` / `2i+1` の順で公開する。写像の定義元は `breadcrumb_bar/accessible.rs` の `item_kind_of` 1 つで、
 数え上げ（`snapshot`）と実行（`do_default_action`）の両方がここを通る。片方だけ直すと「移動する」の
 つもりでフライアウトが開く。
+
+**詳細ペイン（#2612）はプレビューホストと同じ HWND** に自前描画しているので、自前の provider を
+返すのは**［詳細］タブの間だけ**にしている。［プレビュー］タブのホストは本文の EDIT・検索バー・
+ハンドラーの holder を子ウィンドウに持ち、`OBJID_CLIENT` を自前で返すとそれらが MSAA の木から
+消える。子を自前で継ぎ足すと、ワーカースレッド所有の holder への問い合わせが UI スレッドで走り、
+ハンドラーが固まったときに UI まで止まる（#1363 の隔離が崩れる）。そのため［プレビュー］の間は
+`DefWindowProcW` に任せ、タブの切替時に `EVENT_OBJECT_REORDER` だけを送って木を引き直させる
+（［プレビュー］の間はタブ帯の 2 タブは公開されない。詳細へは `toggle-info-pane` で戻れる）。
+
+- child id は**宣言順**（タブ 2 枚 → タグごとにチップ、外せるタグはその直後に「×」 → 「＋」）。
+  チップの配置はペインの幅で折り返しが動くので、配置順にするとコマンドバーと同じずれが起きる。
+- 収まらず配置から落ちたチップと「×」は `OFFSCREEN` のみ。開く・外すはタグ ID で投函するので、
+  画面に出ていなくても実行できる（パンくずの祖先と同じ分類）。
+- `FOCUSABLE` はキーの停止点（チップ本体と「＋」, #2611）だけに立てる。「×」は `Delete` で外す
+  ので停止点ではない。チップの選択を矢印キーで動かすと `EVENT_OBJECT_FOCUS` が出る。
+- 支援技術の `accSelect(SELFLAG_TAKEFOCUS)` は、指定のチップ／「＋」へ選択位置を移してからホストへ
+  フォーカスを渡す（`BarAccess::focus_item`）。停止点でない項目（タブ・「×」・落ちたチップ）は
+  `E_INVALIDARG`。項目単位の選択位置を持たない他のバーは `None` で、従来どおりバーへフォーカスを移すだけ。
 
 ### 変化の通知
 
@@ -304,7 +324,7 @@ pwsh -NoProfile -File tools/dump_accessibility_tree.ps1 -Detail
 pwsh -NoProfile -File tools/dump_accessibility_tree.ps1 -WatchEvents 10
 ```
 
-前者は各コントロールの名前・ロール・状態・子要素を、後者は WinEvent の送出を出す。バー 4 本は
+前者は各コントロールの名前・ロール・状態・子要素を、後者は WinEvent の送出を出す。バー 4 本と詳細ペインは
 MSAA だけを持つので、そちらの確認はこれで行う。
 
 ### UIA（`tools/dump_uia_tree.ps1`）
@@ -324,7 +344,7 @@ pwsh -NoProfile -File tools/dump_uia_tree.ps1 -Measure
 `UIAutomationClient`（`AutomationElement`）が**本物の `msctls_statusbar32` や `ComboBox` ですら
 `Pane`・子なしに潰した**のは、この環境で MSAA-UIA ブリッジが効かなかったため。ネイティブ
 プロバイダーはブリッジを通らないので、この制約は掛からない（2026-08-02 実測）。逆に言うと、
-**MSAA だけの要素（バー 4 本）は今も UIA クライアントからは正しく見えない**。
+**MSAA だけの要素（バー 4 本・詳細ペイン）は今も UIA クライアントからは正しく見えない**。
 
 ## 現状の範囲と未対応
 

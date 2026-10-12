@@ -2324,6 +2324,9 @@ acc-name-tab-bar = Tabs
 # not fit the bar even at their minimum width.
 acc-name-tab-scroll-left = Scroll tabs left
 acc-name-tab-scroll-right = Scroll tabs right
+# Names of the details pane's tag chip buttons (#2612). The chip itself is named after the tag.
+acc-name-info-tag-add = Add tag
+acc-name-info-tag-remove = Remove tag {$name}
 acc-name-breadcrumb = Path
 acc-name-address-bar = Address
 acc-name-preview-pane = Preview

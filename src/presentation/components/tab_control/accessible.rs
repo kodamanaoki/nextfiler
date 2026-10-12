@@ -32,6 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetClientRect, GetW
 const ACCESS: BarAccess = BarAccess {
     snapshot,
     invoke: do_default_action,
+    focus_item: None,
 };
 
 /// 生きているタブバーの状態。既に無ければ `None`。

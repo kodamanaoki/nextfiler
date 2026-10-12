@@ -2312,6 +2312,9 @@ acc-name-tab-bar = タブ
 # 存在する。
 acc-name-tab-scroll-left = タブを左へスクロール
 acc-name-tab-scroll-right = タブを右へスクロール
+# 詳細ペインのタグ欄のボタンの名前（#2612）。チップ本体はタグ名がそのまま名前になる。
+acc-name-info-tag-add = タグを追加
+acc-name-info-tag-remove = {$name} を外す
 acc-name-breadcrumb = パス
 acc-name-address-bar = アドレス
 acc-name-preview-pane = プレビュー
