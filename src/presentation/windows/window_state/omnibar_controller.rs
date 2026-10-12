@@ -1781,20 +1781,16 @@ impl OmnibarController {
             // 待ち先にしない（場所で絞った走査かもしれない）。
             awaiting: None,
         });
+        // 走査が出なければ（読めるファイルが 0 件など）`ensure` が今ある値で当てて待ちを消費する。
+        // 待ちが残った＝本当に待つときだけ知らせる。
         MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
-        let scan_started = {
-            let tab = &state.ui.pane_manager.panes[pane_index].tabs[tab_index];
-            tab.metadata_scan.is_some() || tab.streaming_listing.is_some()
-        };
-        if scan_started {
-            if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::info(crate::fl!(
-                    "toast-mark-pattern-awaiting-metadata"
-                )));
-            }
-        } else {
-            // 走査対象が無く待ちが解けない（読めるファイルが 0 件など）。今ある値で当てる。
-            MetadataSortController::apply_pending_mark(state, pane_index, tab_index);
+        let waiting = state.ui.pane_manager.panes[pane_index].tabs[tab_index]
+            .pending_metadata_mark
+            .is_some();
+        if waiting && let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::info(crate::fl!(
+                "toast-mark-pattern-awaiting-metadata"
+            )));
         }
     }
 

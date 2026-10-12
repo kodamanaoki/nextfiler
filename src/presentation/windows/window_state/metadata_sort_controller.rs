@@ -105,11 +105,37 @@ impl MetadataSortController {
     /// パターンマーク（#2578）・メタデータ条件のタグルール（#2578。この場合は場所に入る
     /// ファイルだけ）のいずれかがメタデータを読み、未走査の行があり、かつそのタブに飛行中の走査が無いときだけ。どれもメタデータを
     /// 要らなければ飛行中の走査を取り消す。ストリーミング列挙の最中は投入しない。
+    ///
+    /// **待ちのパターンマーク（#2578）の受け皿もここ 1 か所に置く。** 待ちが残っているのに、走査も
+    /// ストリーミング列挙も無い（未走査が 0 件・読める対象が 0 件で走査が出なかった）なら、今ある
+    /// 値で当てて消費する。走査が出ないまま待ちを残すと、後でファイルが増えたときに古い操作が
+    /// 新しいファイルへ当たる（同じフォルダーの再列挙で空になった場合など。PR#2616 レビュー）。
+    /// 入口（列挙完了・監視差分・走査完了・マークの確定）はすべてここを通るので、経路ごとに受け皿を
+    /// 置かない。
     pub(crate) fn ensure_metadata_scan(
         state: &mut WindowState,
         pane_index: usize,
         tab_index: usize,
     ) {
+        Self::submit_scan_if_needed(state, pane_index, tab_index);
+        let idle_with_pending = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|p| p.tabs.get(tab_index))
+            .is_some_and(|tab| {
+                tab.pending_metadata_mark.is_some()
+                    && tab.metadata_scan.is_none()
+                    && tab.streaming_listing.is_none()
+            });
+        if idle_with_pending {
+            Self::apply_pending_mark(state, pane_index, tab_index);
+        }
+    }
+
+    /// [`ensure_metadata_scan`](Self::ensure_metadata_scan) の本体（走査の投入と取り消し）。
+    fn submit_scan_if_needed(state: &mut WindowState, pane_index: usize, tab_index: usize) {
         // 別の場所で置かれた待ちのマーク（#2578）は、需要に数える前に捨てる。
         Self::drop_stale_pending_mark(state, pane_index, tab_index);
         let Some(jm) = state.services.job_manager.as_ref() else {
@@ -404,18 +430,8 @@ impl MetadataSortController {
         }
 
         // 走査中に増えた未走査分（監視差分・更新された項目）を拾う。待ちが残っていれば、ここで
-        // 出る全件走査がその待ち先になる。
+        // 出る全件走査がその待ち先になり、もう走査が出なければ `ensure` が今ある値で当てる。
         Self::ensure_metadata_scan(state, pane_index, tab_index);
-
-        // 待ちが残っているのに、もう走査が出ない（未走査が無い・読める対象が 0 件）なら、今ある
-        // 値で当てる（走査が出ないまま待ち続けない）。
-        let tab = &state.ui.pane_manager.panes[pane_index].tabs[tab_index];
-        if tab.pending_metadata_mark.is_some()
-            && tab.metadata_scan.is_none()
-            && tab.streaming_listing.is_none()
-        {
-            Self::apply_pending_mark(state, pane_index, tab_index);
-        }
     }
 }
 
@@ -1295,6 +1311,46 @@ mod tests {
 
         f.probe.open_gate();
         wait_until_jobs_idle(&f.state);
+    }
+
+    /// 待ちのまま同じフォルダーが空に再列挙される（全ファイル削除後の F5 など）と、走査が出ない
+    /// ので待ちはその場で消費され、後から条件に合うファイルが増えても古い操作が当たらない
+    /// （PR#2616 レビュー P2）。
+    ///
+    /// 落ちる条件: 再列挙の完了で走査が出ないとき待ちを残す（未走査 0 件の `ensure` が何もせず戻る）。
+    #[test]
+    fn pending_mark_is_consumed_when_relisting_leaves_nothing_to_scan() {
+        let mut f = marking_fixture(true);
+        OmnibarController::apply_mark_pattern(&mut f.state, "title:alp");
+        assert!(f.tab().pending_metadata_mark.is_some());
+        f.probe.wait_until_asked(1);
+
+        DirectoryListingController::apply_items_to_pane(&mut f.state, 0, Vec::new(), None, true)
+            .expect("apply_items_to_pane should succeed");
+        assert_eq!(
+            f.tab().pending_metadata_mark,
+            None,
+            "走査が出ないので待ちを消費する"
+        );
+
+        // 後から条件に合うファイルが現れ、別の理由（並べ替え）で走査されても、古い待ちは当たらない。
+        DirectoryListingController::apply_items_to_pane(
+            &mut f.state,
+            0,
+            vec![file("a.txt", 10)],
+            None,
+            true,
+        )
+        .expect("apply_items_to_pane should succeed");
+        f.probe.open_gate();
+        wait_until_jobs_idle(&f.state);
+        for completion in f.probe.take_done() {
+            MetadataSortController::handle_scanned(&mut f.state, completion);
+        }
+        assert!(
+            f.checked_names().is_empty(),
+            "古い待ちで新しいファイルがマークされない"
+        );
     }
 
     /// 待ちを置いた場所と今の場所が違えば（移動した後）、待ちは当てずに捨てる。
