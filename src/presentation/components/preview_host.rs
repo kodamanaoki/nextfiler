@@ -64,8 +64,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::MK_CONTROL;
+use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, ReleaseCapture, SetCapture, SetFocus};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CHILDID_SELF, EVENT_OBJECT_NAMECHANGE, OBJID_CLIENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE, GA_ROOT,
     GA_ROOTOWNER, GWLP_USERDATA, GetAncestor, GetClientRect, GetParent, GetWindowLongPtrW,
@@ -76,8 +80,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSW,
     WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WindowFromPoint,
 };
-use windows::Win32::UI::Accessibility::NotifyWinEvent;
-use windows::Win32::UI::WindowsAndMessaging::{CHILDID_SELF, EVENT_OBJECT_NAMECHANGE, OBJID_CLIENT};
 use windows::core::{PCWSTR, w};
 
 /// 本文内検索の帯を開く（`/`）。`KeyEventFilter` の `PreviewKeyHandler` が送る。
