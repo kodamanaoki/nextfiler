@@ -88,7 +88,7 @@
 //!   落とす（読み取りに I/O が要る）ので、照合は [`SubtreeMask`] に委ねる——安い条件（名前・サイズ・
 //!   日付）を先に当て、通ったファイルだけ `RoleKind::Metadata` で値を読む。フォルダー・相対パス・
 //!   異常名は読まず不一致（ローカル実体の無い起点ではメタデータ条件は 0 件）。直接選んだファイルに
-//!   マスクが付いた場合も、メタデータ条件があるときだけ評価する（[`expand_descended_with`]）。
+//!   マスクが付いた場合も、メタデータ条件があるときだけ評価する（[`expand_descended`]）。
 //! - [`Descend::Lift`] はマスクを無視する。引き上げは「器の直下の子を 1 段上へ」運ぶ操作で、
 //!   配下を列挙する操作ではない。
 //!
@@ -232,10 +232,10 @@ const PROGRESS_EVERY: usize = 64;
 /// 衝突をこの機能が防げない。読み替えは `transfer_report_controller::retry_sources` が
 /// `owner.descend` を見て行う。
 ///
-/// マスクのメタデータ条件（#2577）の値は `metadata` で読む。本番は [`expand_descended`]
-/// （[`MetadataResolver`](crate::infrastructure::item_metadata::MetadataResolver) を渡す包み）、
-/// テストは偽のリゾルバを渡せる本関数を直接呼ぶ。
-pub(super) fn expand_descended_with(
+/// マスクのメタデータ条件（#2577）の値は `metadata` で読む。本番のジョブ（`jobs.rs`）は
+/// `infrastructure::item_metadata::MetadataResolver` を渡し、テストは偽のリゾルバを渡す
+/// （この層を Infrastructure へ依存させない。`docs/dev/architecture.md` の原則 2）。
+pub(super) fn expand_descended(
     items: &[TransferSource],
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
     cancellation_token: &AtomicBool,
@@ -588,22 +588,6 @@ pub(super) fn expand_descended_with(
     })
 }
 
-/// [`expand_descended_with`] へ本番のメタデータ解決（`RoleKind::Metadata`）を渡す包み。
-pub(super) fn expand_descended(
-    items: &[TransferSource],
-    progress: &(dyn Fn(ProgressInfo) + Send + Sync),
-    cancellation_token: &AtomicBool,
-    unfinished: &mut Vec<UnfinishedItem>,
-) -> Result<DescendExpansion, AppError> {
-    expand_descended_with(
-        items,
-        progress,
-        cancellation_token,
-        unfinished,
-        &crate::infrastructure::item_metadata::MetadataResolver,
-    )
-}
-
 /// 条件付き削除（#2240）の走査用。[`expand_descended`] を呼び、展開後の項目列だけを返す薄い
 /// 包み——削除は転送と違って配置（`placements`）も開いたフォルダーの後始末（`opened`）も要らない
 /// （Undo は #541 の通常の削除履歴が担い、この走査は結果を数えるためだけの読み取り）。
@@ -621,22 +605,6 @@ pub(super) fn expand_descended(
 /// ——通常の削除はリンク自体だけを消し、リンク先には触れない。ここではマスク付きの起点を
 /// 引き直し、reparse point なら展開せず `unfinished` へ [`UnfinishedKind::Skipped`] で載せる。
 pub(super) fn collect_masked_files(
-    items: &[TransferSource],
-    progress: &(dyn Fn(ProgressInfo) + Send + Sync),
-    cancellation_token: &AtomicBool,
-    unfinished: &mut Vec<UnfinishedItem>,
-) -> Result<Vec<TransferSource>, AppError> {
-    collect_masked_files_with(
-        items,
-        progress,
-        cancellation_token,
-        unfinished,
-        &crate::infrastructure::item_metadata::MetadataResolver,
-    )
-}
-
-/// [`collect_masked_files`] のリゾルバ注入版（#2577。メタデータ条件の値を `metadata` で読む）。
-pub(super) fn collect_masked_files_with(
     items: &[TransferSource],
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
     cancellation_token: &AtomicBool,
@@ -665,7 +633,7 @@ pub(super) fn collect_masked_files_with(
         }
         descendable.push(item.clone());
     }
-    let expansion = expand_descended_with(
+    let expansion = expand_descended(
         &descendable,
         progress,
         cancellation_token,

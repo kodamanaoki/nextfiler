@@ -1809,6 +1809,7 @@ fn collect_masked(
         &|_| {},
         &cancel,
         &mut unfinished,
+        &crate::infrastructure::item_metadata::MetadataResolver,
     );
     (res, unfinished)
 }
@@ -2376,7 +2377,7 @@ fn widths(table: &[(&str, u32)]) -> WidthResolver {
     WidthResolver(table.iter().map(|(p, w)| (PathBuf::from(p), *w)).collect())
 }
 
-/// `expand_descended_with` を直接呼ぶ（進捗は捨て、キャンセル無し）。展開後の項目の出所パス
+/// `expand_descended` を偽のリゾルバで直接呼ぶ（進捗は捨て、キャンセル無し）。展開後の項目の出所パス
 /// （ソート済み）と `unfinished` を返す。
 fn expand_with(
     items: Vec<TransferSource>,
@@ -2384,7 +2385,7 @@ fn expand_with(
 ) -> (Vec<PathBuf>, Vec<UnfinishedItem>) {
     let cancel = AtomicBool::new(false);
     let mut unfinished = Vec::new();
-    let expansion = super::super::flatten_descend::expand_descended_with(
+    let expansion = super::super::flatten_descend::expand_descended(
         &items,
         &|_| {},
         &cancel,
@@ -2524,7 +2525,7 @@ fn a_top_level_file_without_metadata_mask_passes_through() {
     assert!(unfinished.is_empty());
 }
 
-/// 実ファイルの JPEG を本番の解決（`collect_masked_files` の包み）で読み、幅 > 1000 だけを返す。
+/// 実ファイルの JPEG を条件付き削除の走査ジョブで読み、幅 > 1000 だけを返す。
 ///
 /// 落ちる条件: 本番リゾルバがつながっていない（メタデータ条件が常に不一致になり 0 件）。
 /// プロパティハンドラーが無い環境では 0 件が正しい（検索 FS のテストと同じ扱い）。
@@ -2547,14 +2548,22 @@ fn filtered_delete_scan_reads_real_jpeg_metadata() {
     let fs_dyn: Arc<dyn FileSystem> =
         Arc::new(crate::infrastructure::local_filesystem::LocalFileSystem::new());
 
-    let (res, unfinished) = collect_masked(vec![masked_dir(
-        &temp.path().to_string_lossy(),
-        "*.jpg width:>1000",
-        &fs_dyn,
-    )]);
-    let names: Vec<String> = res.unwrap().into_iter().map(|f| f.name).collect();
+    // ジョブ（`FilteredDeleteScanJob`）を実際に走らせる——`jobs.rs` が本番のリゾルバを
+    // 渡していることまでをここで見る（展開関数を直接呼ぶと配線の抜けを捕まえられない）。
+    let collected = Arc::new(std::sync::Mutex::new(FilteredDeleteScan::default()));
+    run_job(FilteredDeleteScanJob {
+        items: vec![masked_dir(
+            &temp.path().to_string_lossy(),
+            "*.jpg width:>1000",
+            &fs_dyn,
+        )],
+        collected: collected.clone(),
+    })
+    .unwrap();
+    let scan = collected.lock().unwrap().clone();
+    let names: Vec<String> = scan.files.into_iter().map(|f| f.name).collect();
 
-    assert!(unfinished.is_empty(), "{unfinished:?}");
+    assert_eq!(scan.unfinished_count, 0);
     if handler_registered(".jpg") {
         assert_eq!(names, vec!["big.jpg".to_string()]);
     } else {

@@ -2383,6 +2383,7 @@ impl FileJob for CopyJob {
             ctx.progress,
             ctx.cancellation_token,
             &mut unfinished,
+            &crate::infrastructure::item_metadata::MetadataResolver,
         )?;
         // copy では出所が残るのが正しいので、開いた出所フォルダー（#2029）は使わず捨てる
         // ——後始末（`remove_emptied_sources`）を呼ぶのは `MoveJob` だけ。
@@ -2590,6 +2591,7 @@ impl FileJob for MoveJob {
             ctx.progress,
             ctx.cancellation_token,
             &mut unfinished,
+            &crate::infrastructure::item_metadata::MetadataResolver,
         )?;
         // `opened`（#2029）は運び終えたあとの後始末（`remove_emptied_sources`）へ渡すため
         // 取っておく——**move だけ**の後始末で、copy は呼ばない。
@@ -5529,6 +5531,7 @@ impl FileJob for FilteredDeleteScanJob {
             ctx.progress,
             ctx.cancellation_token,
             &mut unfinished,
+            &crate::infrastructure::item_metadata::MetadataResolver,
         )?;
         // キャンセルやエラーでは `?` で早期に抜けるので、ここに来るのは成功時だけ——
         // 中断された走査を「対象件数」として確認ダイアログへ出すと、実際より少ない数を
