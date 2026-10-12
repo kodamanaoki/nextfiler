@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, STATE_SYSTEM_CHECKED
 const ACCESS: BarAccess = BarAccess {
     snapshot,
     invoke: do_default_action,
+    focus_item: None,
 };
 
 /// 生きているポップアップの状態。既に無ければ `None`。

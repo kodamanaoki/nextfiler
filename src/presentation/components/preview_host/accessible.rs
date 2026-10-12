@@ -28,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetClientRect, GetW
 const ACCESS: BarAccess = BarAccess {
     snapshot,
     invoke: do_default_action,
+    focus_item: Some(focus_item),
 };
 
 /// child id が指す項目の種類。
@@ -85,6 +86,17 @@ fn focused_item(kinds: &[ItemKind], stops: &[ChipRect], chip_focus: usize) -> Op
         ChipKind::Remove(_) => return None,
     };
     kinds.iter().position(|k| *k == target)
+}
+
+/// 項目 `index` に対応するキーの停止点の位置（[`focused_item`] の逆）。停止点でない項目
+/// （タブ・「×」・配置から落ちたチップ）は `None`。
+fn focus_stop_of(kinds: &[ItemKind], stops: &[ChipRect], index: usize) -> Option<usize> {
+    let want = match kinds.get(index)? {
+        ItemKind::Chip(i) => ChipKind::Open(*i),
+        ItemKind::Add => ChipKind::Add,
+        ItemKind::Tab(_) | ItemKind::Remove(_) => return None,
+    };
+    stops.iter().position(|c| c.kind == want)
 }
 
 /// 生きているホストの状態。既に無ければ `None`。
@@ -282,6 +294,33 @@ fn do_default_action(hwnd: HWND, index: usize) -> bool {
             true
         }
     }
+}
+
+/// 支援技術の `accSelect(TAKEFOCUS)`：キーの選択位置（`chip_focus`）を項目 `index` へ移す。
+/// 停止点でない項目なら `false`。枠の再描画（`WM_PAINT`）の後の通知が FOCUS を送る。
+fn focus_item(hwnd: HWND, index: usize) -> bool {
+    let Some(state) = (unsafe { live_state(hwnd) }) else {
+        return false;
+    };
+    if state.tab != SidePaneTab::Details {
+        return false;
+    }
+    let kinds = item_kinds(state.info.as_ref().and_then(|info| info.tags.as_ref()));
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut client);
+    }
+    let Some(layout) = (unsafe { info_view::chip_layout(hwnd, &client, state) }) else {
+        return false;
+    };
+    let Some(pos) = focus_stop_of(&kinds, &info_view::chip_stops(&layout), index) else {
+        return false;
+    };
+    state.chip_focus = pos;
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, true);
+    }
+    true
 }
 
 /// `WM_GETOBJECT`（`OBJID_CLIENT`）への応答。
@@ -488,6 +527,42 @@ mod tests {
             kinds.iter().position(|k| *k == ItemKind::Chip(1))
         );
         assert_eq!(focused_item(&kinds, &[], 0), None);
+    }
+
+    /// `accSelect(TAKEFOCUS)` の行き先（PR#2617 のレビュー P2）。項目から停止点の位置へ写し、
+    /// [`focused_item`] と往復すること。停止点でない項目は拒む。
+    #[test]
+    fn take_focus_maps_items_to_key_stops() {
+        let s = section(vec![
+            tag("a", "alpha", true),
+            tag("b", "beta", false),
+            tag("c", "gamma", false),
+        ]);
+        let kinds = item_kinds(Some(&s));
+        // タグ c（添字 2）は配置から落ちた想定。
+        let stops = [
+            stop(ChipKind::Open(0)),
+            stop(ChipKind::Open(1)),
+            stop(ChipKind::Add),
+        ];
+        let at = |k: ItemKind| kinds.iter().position(|x| *x == k).unwrap();
+        assert_eq!(
+            focus_stop_of(&kinds, &stops, at(ItemKind::Chip(1))),
+            Some(1)
+        );
+        assert_eq!(focus_stop_of(&kinds, &stops, at(ItemKind::Add)), Some(2));
+        for k in [
+            ItemKind::Tab(SidePaneTab::Details),
+            ItemKind::Remove(0),
+            ItemKind::Chip(2),
+        ] {
+            assert_eq!(focus_stop_of(&kinds, &stops, at(k)), None, "{k:?}");
+        }
+        assert_eq!(focus_stop_of(&kinds, &stops, 99), None);
+        for k in [ItemKind::Chip(0), ItemKind::Chip(1), ItemKind::Add] {
+            let pos = focus_stop_of(&kinds, &stops, at(k)).unwrap();
+            assert_eq!(focused_item(&kinds, &stops, pos), Some(at(k)), "{k:?}");
+        }
     }
 
     #[test]

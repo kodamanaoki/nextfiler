@@ -122,6 +122,14 @@ pub(crate) struct BarAccess {
     pub snapshot: fn(HWND) -> Option<BarSnapshot>,
     /// 表示順 `index` の項目の既定アクションを実行する。成功したら `true`。
     pub invoke: fn(HWND, usize) -> bool,
+    /// 表示順 `index` の項目へ、バーの中のキーボードフォーカス（選択位置）を移す。移せない項目
+    /// なら `false`（`accSelect(TAKEFOCUS)` は `E_INVALIDARG` で応じる）。
+    ///
+    /// 項目単位のフォーカスを持たないバー（タブ・ドライブ・コマンドバー等）は `None` で、
+    /// `TAKEFOCUS` はバーへフォーカスを移すところまで。項目単位の選択位置を持つバー
+    /// （詳細ペインのタグチップ, #2612）は、これが無いと支援技術が別の項目へ `TAKEFOCUS` を
+    /// 送って成功が返っても `accFocus` は元の項目のままになり、Enter／Delete も元の項目に効く。
+    pub focus_item: Option<fn(HWND, usize) -> bool>,
 }
 
 // ============================================================
@@ -328,8 +336,8 @@ pub(crate) enum SelectRequest {
 /// 選択の積み上げも持たない。`ADDSELECTION` / `REMOVESELECTION` / `EXTENDSELECTION` を
 /// 「近いもの」へ丸めると利用者の意図と違う操作になるため、素直に拒否する。
 ///
-/// 項目単位のキーボードフォーカスを外から動かす手段は持たないので、`TAKEFOCUS` は
-/// **バーへフォーカスを移す**ところまで。
+/// `TAKEFOCUS` は**バーへフォーカスを移す**。項目単位の選択位置を持つバーは、その前に
+/// [`BarAccess::focus_item`] で選択位置を指定の項目へ移す。
 pub(crate) fn resolve_select(flags: u32) -> Option<SelectRequest> {
     if flags & (SELFLAG_ADDSELECTION | SELFLAG_REMOVESELECTION | SELFLAG_EXTENDSELECTION) != 0 {
         return None;
@@ -625,6 +633,13 @@ impl IAccessible_Impl for BarAccessible_Impl {
             .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
         match request {
             SelectRequest::Focus => {
+                // 選択位置を先に移してからフォーカスを渡す。逆にすると `WM_SETFOCUS` の後の
+                // 通知が元の項目を指してから、指定の項目へもう一度送ることになる。
+                if let Some(focus_item) = self.access.focus_item
+                    && !focus_item(self.hwnd, index)
+                {
+                    return Err(windows::core::Error::from(E_INVALIDARG));
+                }
                 unsafe {
                     let _ = SetFocus(Some(self.hwnd));
                 }
