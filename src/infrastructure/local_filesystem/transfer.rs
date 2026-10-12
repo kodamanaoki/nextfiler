@@ -429,6 +429,7 @@ pub fn copy_items(
         progress_callback,
         cancellation_token,
         handling,
+        false,
     );
     result.map(|()| outcome.dests)
 }
@@ -462,6 +463,7 @@ pub fn move_items(
 /// 取りこぼしがあっても他の項目は実際に転送されているので、実績を捨てると履歴に何も載らず、
 /// 直後の Undo が一つ前の無関係な操作を取り消す。詳細は
 /// [`WritableFileSystem::copy_items_partial`](crate::domain::file_system::WritableFileSystem::copy_items_partial)。
+#[allow(clippy::too_many_arguments)]
 pub fn copy_items_partial(
     srcs: &[PathBuf],
     dest_names: Option<&[Option<String>]>,
@@ -470,6 +472,7 @@ pub fn copy_items_partial(
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     handling: ConflictHandling,
+    collect_verify_pairs: bool,
 ) -> (NativeCopyOutcome, Result<(), AppError>) {
     transfer_items(
         srcs,
@@ -480,6 +483,7 @@ pub fn copy_items_partial(
         cancellation_token,
         TransferMode::Copy,
         handling,
+        collect_verify_pairs,
     )
 }
 
@@ -502,6 +506,7 @@ pub fn move_items_partial(
         cancellation_token,
         TransferMode::Move,
         handling,
+        false,
     )
 }
 
@@ -558,6 +563,7 @@ fn transfer_items(
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     mode: TransferMode,
     handling: ConflictHandling,
+    collect_verify_pairs: bool,
 ) -> (NativeCopyOutcome, Result<(), AppError>) {
     let srcs: Vec<PathBuf> = srcs
         .iter()
@@ -965,25 +971,31 @@ fn transfer_items(
     // フォルダー込み。ファイルへの絞り込みは検証側）。一覧へ載りうるので、再試行の材料は
     // 未完了の行と同じ [`attribute_to_top_level`] で決める——`from_paths` で組むと配下の
     // ファイルの再試行が宛先の直下へ置き直す。
-    let verify_pairs: Vec<crate::domain::file_system::VerifyPair> = captured
-        .iter()
-        .map(|(src, placed)| {
-            let item = attribute_to_top_level(
-                &top_levels,
-                &placements,
-                src.clone(),
-                UnfinishedKind::Unknown,
-            );
-            crate::domain::file_system::VerifyPair {
-                src: item.src,
-                dest: placed.clone(),
-                name: item.name,
-                top_src: item.top_src,
-                rel_dir: item.rel_dir,
-            }
-        })
-        .collect();
+    // 要求されたときだけ組む——捕捉した全件の帰属計算（`owner_of` の線形走査・NAS での
+    // `match_key`）を、検証しない転送（設定オフのコピー・すべての移動）に払わせない。
+    let verify_pairs: Option<Vec<crate::domain::file_system::VerifyPair>> = collect_verify_pairs
+        .then(|| {
+            captured
+                .iter()
+                .map(|(src, placed)| {
+                    let item = attribute_to_top_level(
+                        &top_levels,
+                        &placements,
+                        src.clone(),
+                        UnfinishedKind::Unknown,
+                    );
+                    crate::domain::file_system::VerifyPair {
+                        src: item.src,
+                        dest: placed.clone(),
+                        name: item.name,
+                        top_src: item.top_src,
+                        rel_dir: item.rel_dir,
+                    }
+                })
+                .collect()
+        });
 
+    let mut assumed: Vec<PathBuf> = Vec::new();
     let (dests, result) = match failure {
         Some(e) => (
             build_outcomes(intended, &captured, Uncaptured::Drop),
@@ -992,16 +1004,24 @@ fn transfer_items(
         None => {
             // 成功時の推定から**届かなかったと名乗った項目**を外す（#2502）。キーは畳んだときのもの。
             let not_arrived = not_arrived_keys(&folded, &folded_keys);
-            (
-                build_outcomes(
-                    intended,
-                    &captured,
-                    Uncaptured::AssumeTransferred(&not_arrived),
-                ),
-                Ok(()),
-            )
+            let (dests, assumed_srcs) = build_outcomes_keyed(
+                intended,
+                &captured,
+                Uncaptured::AssumeTransferred(&not_arrived),
+                match_key,
+            );
+            assumed = assumed_srcs;
+            (dests, Ok(()))
         }
     };
+    // 捕捉漏れで「運べた」と推定した項目は、書いた対が無いので検証できない。黙って抜けず
+    // 「未検証」の行にする（#1387）。**`failure` を決めた後に足す**——失敗の判定は `Failed` だけを
+    // 見るが、念のため混ぜない順にしている。
+    if collect_verify_pairs {
+        unfinished.extend(assumed.into_iter().map(|src| {
+            attribute_to_top_level(&top_levels, &placements, src, UnfinishedKind::NotVerified)
+        }));
+    }
     (
         NativeCopyOutcome {
             dests,
@@ -1009,7 +1029,7 @@ fn transfer_items(
             // 転送**前**に採った相対セグメント列から行う（#1854 の規約）。
             reproduced_dir_times: Vec::new(),
             unfinished,
-            verify_pairs: Some(verify_pairs),
+            verify_pairs,
         },
         result,
     )
@@ -1548,7 +1568,7 @@ fn build_outcomes(
     captured: &[(PathBuf, PathBuf)],
     uncaptured: Uncaptured<'_>,
 ) -> Vec<TransferDest> {
-    build_outcomes_keyed(intended, captured, uncaptured, match_key)
+    build_outcomes_keyed(intended, captured, uncaptured, match_key).0
 }
 
 /// [`build_outcomes`] の本体。`key` を引数に取るのは、索引化が効いていることを
@@ -1558,9 +1578,12 @@ fn build_outcomes_keyed(
     captured: &[(PathBuf, PathBuf)],
     uncaptured: Uncaptured<'_>,
     key: impl Fn(&Path) -> Vec<u16>,
-) -> Vec<TransferDest> {
+) -> (Vec<TransferDest>, Vec<PathBuf>) {
     let index = index_by_key(captured.iter().map(|(s, d)| (s.as_path(), d)), &key);
-    intended
+    // 捕捉漏れを「運べた」と推定した項目の出所。推定の規則はこの 1 か所だけ——呼び出し側が
+    // 同じ判定を写さず、ここから受け取る（#1387。検証できない項目を「未検証」で報せる材料）。
+    let mut assumed: Vec<PathBuf> = Vec::new();
+    let dests = intended
         .into_iter()
         .filter_map(|item| match index.get(&item.src_key) {
             Some(actual_dest) => {
@@ -1575,6 +1598,7 @@ fn build_outcomes_keyed(
                 Uncaptured::AssumeTransferred(not_arrived)
                     if !not_arrived.contains(&item.src_key) =>
                 {
+                    assumed.push(item.src.clone());
                     Some(TransferDest {
                         src: item.src,
                         dest: item.intended_dest,
@@ -1584,7 +1608,8 @@ fn build_outcomes_keyed(
                 Uncaptured::AssumeTransferred(_) | Uncaptured::Drop => None,
             },
         })
-        .collect()
+        .collect();
+    (dests, assumed)
 }
 
 /// 畳んだ顛末のうち、**最後のイベントが「運べた」でない**項目のキー（#2502）。
@@ -2955,6 +2980,41 @@ mod tests {
         );
     }
 
+    /// 捕捉漏れで「運べた」と推定した項目だけが返る（#1387。検証できない項目を「未検証」で報せる材料）。
+    /// 捕捉できた項目は対象外（検証できる）、シェルが届かなかったと名乗った項目も対象外
+    /// （運べたと推定していない）、どちらでもない項目だけが対象。
+    #[test]
+    fn build_outcomes_reports_only_the_items_it_assumed() {
+        let items = vec![
+            intended("C:\\s\\captured.txt", "C:\\d\\captured.txt", false),
+            intended("C:\\s\\skipped.txt", "C:\\d\\skipped.txt", false),
+            intended("C:\\s\\silent.txt", "C:\\d\\silent.txt", false),
+        ];
+        let captured = vec![(
+            PathBuf::from("C:\\s\\captured.txt"),
+            PathBuf::from("C:\\d\\captured.txt"),
+        )];
+        let not_arrived: HashSet<Vec<u16>> =
+            HashSet::from([match_key(Path::new("C:\\s\\skipped.txt"))]);
+        let (dests, assumed) = build_outcomes_keyed(
+            items,
+            &captured,
+            Uncaptured::AssumeTransferred(&not_arrived),
+            match_key,
+        );
+        assert_eq!(dests.len(), 2, "捕捉できた分と推定した分");
+        assert_eq!(assumed, vec![PathBuf::from("C:\\s\\silent.txt")]);
+    }
+
+    /// 失敗時（`Uncaptured::Drop`）は推定しないので、推定した項目の列も空。
+    #[test]
+    fn build_outcomes_assumes_nothing_on_failure() {
+        let items = vec![intended("C:\\s\\silent.txt", "C:\\d\\silent.txt", false)];
+        let (dests, assumed) = build_outcomes_keyed(items, &[], Uncaptured::Drop, match_key);
+        assert!(dests.is_empty());
+        assert!(assumed.is_empty());
+    }
+
     /// 失敗時の捕捉漏れは**実績から落とす**（#1720）。
     ///
     /// 成功時の「安全側で転送された扱い」は全項目を queue できたと分かっているからこそ成り立つ。
@@ -3047,7 +3107,7 @@ mod tests {
             calls.set(calls.get() + 1);
             match_key(p)
         };
-        let out = build_outcomes_keyed(
+        let (out, _) = build_outcomes_keyed(
             items,
             &captured,
             Uncaptured::AssumeTransferred(&HashSet::new()),
@@ -3101,7 +3161,7 @@ mod tests {
             calls.set(calls.get() + 1);
             match_key(p)
         };
-        let out = build_outcomes_keyed(items, &captured, Uncaptured::Drop, counting_key);
+        let (out, _) = build_outcomes_keyed(items, &captured, Uncaptured::Drop, counting_key);
 
         assert_eq!(
             calls.get(),

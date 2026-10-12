@@ -210,6 +210,7 @@ impl WritableFileSystem for PartialFailureFs {
         _conflict: &mut ConflictResolver,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&AtomicBool>,
+        _collect_verify_pairs: bool,
     ) -> (NativeCopyOutcome, Result<(), AppError>) {
         (
             NativeCopyOutcome::from_dests(vec![self.transferred.clone()]),

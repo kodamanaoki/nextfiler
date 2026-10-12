@@ -42,6 +42,10 @@ pub struct PendingTransferReport {
     /// 宛先。再投入は同じ場所へ向かう。
     pub dest: VirtualPath,
     pub dest_fs: Arc<dyn FileSystem>,
+    /// 元の転送がコピー後の検証（#1387）を伴ったか。再試行へ引き継ぐ——宛先入力ダイアログで
+    /// その 1 回だけ付けた検証は設定から解き直しても出てこないので、「検証で不一致」を直す
+    /// つもりの再試行が検証されないまま成功で終わる。
+    pub verify: bool,
 }
 
 /// 一覧に出す 1 行（#1904）。
@@ -370,6 +374,8 @@ impl TransferReportController {
                 state,
             );
         policy.unattended = None;
+        // 元の転送の検証を引き継ぐ（[`PendingTransferReport::verify`]）。設定でオンなら元から真。
+        policy.verify = pending.verify || policy.verify;
         // `undo_src_dir` は渡さない。一覧の行は配下の葉でもありうるので、move の戻し先は
         // **元の転送のそれとは限らない**——引き継ぐと、取り消しが選んでいない場所へ物を戻す。
         // 渡さなければその move は非可逆（`Opaque`）として記録される（#1644 で複数の親を含む

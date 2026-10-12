@@ -722,6 +722,7 @@ fn unattended_copy_onto_a_locked_dest_names_the_holder() {
         None,
         None,
         transfer::ConflictHandling::unattended(UnattendedPolicy::Overwrite),
+        false,
     );
 
     assert_eq!(
@@ -1146,6 +1147,7 @@ fn renamed_folder_skip_rows_are_placed_under_the_dest_name() {
         None,
         None,
         transfer::ConflictHandling::unattended(UnattendedPolicy::Skip),
+        false,
     );
     result.expect("スキップした項目は取りこぼしとして報告しない");
 
@@ -1200,6 +1202,7 @@ fn copy_items_partial_reports_every_written_file_in_verify_pairs() {
         None,
         None,
         transfer::ConflictHandling::unattended(crate::domain::job_ui::UnattendedPolicy::Skip),
+        true,
     );
     result.expect("コピーは成功するはず");
 
@@ -1231,6 +1234,38 @@ fn copy_items_partial_reports_every_written_file_in_verify_pairs() {
     assert_eq!(lower(&inner.top_src), lower(&folder));
     assert_eq!(inner.rel_dir, vec!["box".to_string()]);
     assert_eq!(inner.name, "a.txt");
+}
+
+/// 検証を要求しないコピーは、着地の対を組まない（`None`）。旗を無視して常に組む変異で落ちる
+/// ——検証しない転送に、捕捉した全件の帰属計算（NAS では `match_key` の往復）を払わせてしまう。
+#[test]
+fn copy_items_partial_without_verify_builds_no_pairs() {
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let src_dir = temp_dir.path().join("source");
+    let dest_dir = temp_dir.path().join("dest");
+    std::fs::create_dir_all(&src_dir).expect("source");
+    std::fs::create_dir_all(&dest_dir).expect("dest");
+    let solo = src_dir.join("solo.txt");
+    std::fs::write(&solo, b"DATA").expect("write source file");
+
+    let (outcome, result) = transfer::copy_items_partial(
+        std::slice::from_ref(&solo),
+        None,
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(crate::domain::job_ui::UnattendedPolicy::Skip),
+        false,
+    );
+    result.expect("コピーは成功するはず");
+
+    assert!(
+        dest_dir.join("solo.txt").exists(),
+        "前提: 実際に書かれている"
+    );
+    assert!(outcome.verify_pairs.is_none());
 }
 
 /// 「両方残す」で**シェルが器ごと別名で作った**フォルダーを運び、配下の 1 件を失敗させる
@@ -1275,6 +1310,7 @@ fn keep_both_renamed_box_with_a_failed_descendant(
         None,
         None,
         transfer::ConflictHandling::unattended(UnattendedPolicy::KeepBoth),
+        false,
     );
     assert!(result.is_err(), "前提: ロックした 1 件が失敗として返る");
 

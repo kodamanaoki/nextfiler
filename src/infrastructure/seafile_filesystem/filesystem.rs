@@ -967,6 +967,7 @@ impl WritableFileSystem for SeafileFileSystem {
         conflict: &mut ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
+        _collect_verify_pairs: bool,
     ) -> (NativeCopyOutcome, Result<(), AppError>) {
         let result = self.transfer_items(
             srcs,

@@ -491,6 +491,7 @@ impl WritableFileSystem for LocalFileSystem {
             progress_callback,
             cancellation_token,
             transfer::ConflictHandling::of(conflict),
+            false,
         );
         result.map(|()| outcome.dests)
     }
@@ -512,6 +513,7 @@ impl WritableFileSystem for LocalFileSystem {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+        collect_verify_pairs: bool,
     ) -> (NativeCopyOutcome, Result<(), AppError>) {
         copy_items_with_logging(
             srcs,
@@ -521,6 +523,7 @@ impl WritableFileSystem for LocalFileSystem {
             progress_callback,
             cancellation_token,
             transfer::ConflictHandling::of(conflict),
+            collect_verify_pairs,
         )
     }
 
@@ -792,6 +795,7 @@ fn delete_items_permanently_with_logging(
     (outcome, result)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_items_with_logging(
     srcs: &[PathBuf],
     dest_names: Option<&[Option<String>]>,
@@ -800,6 +804,7 @@ fn copy_items_with_logging(
     progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     handling: transfer::ConflictHandling,
+    collect_verify_pairs: bool,
 ) -> (NativeCopyOutcome, Result<(), AppError>) {
     log::info!(
         "LocalFileSystem::copy_items: srcs={:?}, dest={:?}",
@@ -814,6 +819,7 @@ fn copy_items_with_logging(
         progress_callback,
         cancellation_token,
         handling,
+        collect_verify_pairs,
     );
     match &result {
         Ok(()) => log::info!("LocalFileSystem::copy_items: Success"),

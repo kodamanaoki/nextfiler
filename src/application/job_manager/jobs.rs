@@ -2351,7 +2351,7 @@ pub struct CopyJob {
     /// 更新日時を「同時刻」とみなす許容差（#1485）。上書き確認ダイアログの「新しい」印に効く。
     /// 無人モードの「新しい方を残す」は**これを見ない**（`domain::job_ui::keep_newer` 参照）。
     pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
-    /// コピー後に出所と宛先を読み直して照合するか（#1387）。M3 で `execute` が使う。
+    /// コピー後に出所と宛先を読み直して照合するか（#1387）。
     pub verify: bool,
 }
 
@@ -2476,6 +2476,7 @@ impl FileJob for CopyJob {
                                 &mut conflict,
                                 Some(ctx.progress),
                                 Some(ctx.cancellation_token),
+                                self.verify,
                             )
                         })
                         .unwrap_or_else(|| {

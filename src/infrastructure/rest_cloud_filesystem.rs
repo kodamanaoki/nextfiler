@@ -1797,6 +1797,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
+        _collect_verify_pairs: bool,
     ) -> (NativeCopyOutcome, Result<(), AppError>) {
         match block_on_async(self.copy_all(
             srcs,

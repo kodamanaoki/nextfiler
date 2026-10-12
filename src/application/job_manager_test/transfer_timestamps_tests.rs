@@ -1115,6 +1115,7 @@ mod reproduced_dirs {
             _conflict: &mut ConflictResolver,
             _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             _cancel: Option<&std::sync::atomic::AtomicBool>,
+            _collect_verify_pairs: bool,
         ) -> (NativeCopyOutcome, Result<(), AppError>) {
             (
                 NativeCopyOutcome {

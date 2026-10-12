@@ -1583,7 +1583,8 @@ pub struct NativeCopyOutcome {
     /// シェルが実際に書いた `(出所, 実宛先)` の対（#1387。コピー後の検証の材料）。
     ///
     /// 配下を含み、**フォルダーも含む**（ファイルだけへの絞り込みはジョブ層の仕事）。
-    /// `None` は、この FS がファイル単位の着地を名指せないこと（サーバー内コピーなど）を表す。
+    /// `None` は、この FS がファイル単位の着地を名指せないこと（サーバー内コピーなど）と、
+    /// 呼び出し側が要求しなかったこと（`copy_items_partial` の `collect_verify_pairs` が偽）を表す。
     /// `Some(空)` は「1 件も書かなかった」を表し、`None` とは別の意味を持つ。
     pub verify_pairs: Option<Vec<VerifyPair>>,
 }
@@ -2932,6 +2933,10 @@ pub trait WritableFileSystem: Send + Sync {
     /// 戻り値が [`NativeCopyOutcome`] なのは、Undo 用の実宛先とは**別に**、この転送が再現した
     /// フォルダーの更新日時をジョブ層へ渡すため（#1854）。`copy_items` のほうは変えていない
     /// ——階層を再現する FS はここを override するので、両方に同じ欄を足す必要が無い。
+    ///
+    /// `collect_verify_pairs` が `true` のときだけ、ファイル単位の着地
+    /// （[`NativeCopyOutcome::verify_pairs`]）を組む（#1387）。組むには捕捉した全件の帰属計算が
+    /// 要るので、検証しない転送には払わせない。
     #[allow(clippy::too_many_arguments)]
     fn copy_items_partial(
         &self,
@@ -2943,6 +2948,7 @@ pub trait WritableFileSystem: Send + Sync {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+        _collect_verify_pairs: bool,
     ) -> (NativeCopyOutcome, Result<(), AppError>) {
         let (dests, result) = split_transfer_result(self.copy_items(
             srcs,

@@ -2411,7 +2411,7 @@ transfer-report-reason-verify-mismatch = Verification mismatch
 transfer-report-reason-verify-unreadable = Could not verify
 transfer-report-reason-not-verified = Not verified (server-side copy)
 transfer-report-summary = { $count } item(s) were not transferred. Check the ones you want to retry.
-transfer-report-summary-verify = { $count } items had problems. Check the items to retry.
+transfer-report-summary-verify = { $count } item(s) had problems. Check the ones you want to retry.
 transfer-report-retry = &Retry
 # Reason for items dropped before, or rejected when, handing them to the shell.
 transfer-report-detail-not-queued = Could not start the transfer

@@ -1135,6 +1135,8 @@ impl FileOperationController {
                 sources: sources.clone(),
                 dest: dest.clone(),
                 dest_fs: dest_fs.clone(),
+                // 移動は検証しない（`request_move_items` が捨てる）ので、控えも偽にそろえる。
+                verify: !is_move && policy.verify,
             };
         // 出所 FS も宛先での配置も、**ジョブへ渡すのと同じ項目列**から導く（#1644 / #1645）。
         let pending =

@@ -6198,6 +6198,47 @@ verify_after_copy = true
     }
 }
 
+/// 宛先入力の「コピー後に検証」の**答え**が、その 1 回の転送の方針になる（#1387）。設定と逆の
+/// 答えを両向きで返し、投入した転送の控え（一覧の再試行が引き継ぐ値＝投入時の方針）を見る。
+///
+/// 落ちる条件: 答えを方針へ写さない（設定の値のまま投入する）。
+#[test]
+fn the_verify_answer_overrides_the_setting_for_that_copy() {
+    use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    for (setting, answer) in [(false, true), (true, false)] {
+        let mut setup = TestSetup::new();
+        let dialogs = setup_for_transfer(&mut setup);
+        std::fs::write(
+            setup._config_file.path(),
+            format!(
+                "[confirmations]
+ask_transfer_destination = true
+[file_operations]
+verify_after_copy = {setting}
+"
+            ),
+        )
+        .expect("設定ファイルを書けるべき");
+        *dialogs.transfer_dest_verify_answer.lock().unwrap() = Some(answer);
+        dialogs.push_transfer_dest_result(Some(("C:\\other_dir".to_string(), None)));
+
+        with_modal_pump(&mut setup.state, |s, w| {
+            FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+        });
+
+        let recorded: Vec<bool> = setup
+            .state
+            .ui
+            .pending_transfer_report
+            .values()
+            .map(|p| p.verify)
+            .collect();
+        assert_eq!(recorded, vec![answer], "setting={setting} answer={answer}");
+    }
+}
+
 /// ダイアログを出さない既定の 2 ペイン `C` は、**従来どおり設定の無人モードで**投入する
 /// （#2017 で即投入の経路を壊していない）。
 #[test]
