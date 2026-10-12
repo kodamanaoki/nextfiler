@@ -2270,6 +2270,8 @@ toast-checksum-no-files = 対象のファイルがありません（フォルダ
 toast-checksum-create-unsupported = チェックサムはローカルのフォルダーにのみ作成できます
 toast-checksum-verify-unsupported = この場所ではチェックサムファイルで検証できません
 toast-checksum-created = {$count} 個のチェックサムファイルを作成しました
+# SFV は「;」で始まる行をコメントとして読み飛ばす（#1391）。トーストは約 27 文字で切れるので短く。
+toast-checksum-sfv-unrepresentable = 「;」で始まる名前は SFV で書けません
 checksum-verify-title = チェックサムファイルで検証
 checksum-verify-col-status = 結果
 checksum-verify-col-file = ファイル

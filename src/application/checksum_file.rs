@@ -331,6 +331,21 @@ pub fn swap_extension(name: &str, from: ChecksumFormat, to: ChecksumFormat) -> S
     }
 }
 
+/// `format` で書くと検証で読めなくなる名前を返す（無ければ `None`）。
+///
+/// SFV は行頭に名前が来て、`;` で始まる行をコメントとして読み飛ばす。`;readme.txt` の行を書くと
+/// 検証で結果にも「読み取れない行」にも出ずに**黙って抜け落ちる**。GNU / BSD 形式は行頭が
+/// 16 進なので起きない。作成の入口（理由を添えて断る）とジョブ（最後の砦）が共有する。
+pub fn unrepresentable_name<'a>(
+    format: ChecksumFormat,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    if format != ChecksumFormat::Sfv {
+        return None;
+    }
+    names.into_iter().find(|n| n.trim_start().starts_with(';'))
+}
+
 /// ファイルごとに 1 つ書き出すときの名前 `<file_name>.<ext>`。
 pub fn per_file_output_name(format: ChecksumFormat, file_name: &str) -> String {
     format!("{file_name}.{}", format.extension())
@@ -643,6 +658,24 @@ mod tests {
             default_output_name(f, &["a", "b"], Some("")),
             "checksums.sha256"
         );
+    }
+
+    /// SFV でだけ、`;` で始まる名前（前の空白も含む）を書けない名前として返す。
+    #[test]
+    fn only_sfv_rejects_names_starting_with_a_semicolon() {
+        let names = ["a.txt", " ;b.txt", ";c.txt"];
+        assert_eq!(
+            unrepresentable_name(ChecksumFormat::Sfv, names),
+            Some(" ;b.txt")
+        );
+        for format in [
+            ChecksumFormat::Sha256,
+            ChecksumFormat::Sha1,
+            ChecksumFormat::Md5,
+        ] {
+            assert_eq!(unrepresentable_name(format, names), None, "{format:?}");
+        }
+        assert_eq!(unrepresentable_name(ChecksumFormat::Sfv, ["a;b.txt"]), None);
     }
 
     #[test]

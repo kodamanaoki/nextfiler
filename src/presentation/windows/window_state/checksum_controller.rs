@@ -142,6 +142,18 @@ impl ChecksumController {
             return;
         };
         if let Some(choice) = choice {
+            // 選んだ形式で書けない名前（SFV の `;` 始まり）は、ジョブを投げる前に理由を添えて断る。
+            // ジョブの `InvalidFileName` は「無効なファイル名です」としか言えず、同じ名前が
+            // SHA-256 なら書けることが伝わらない（実機で確認）。
+            if crate::application::checksum_file::unrepresentable_name(
+                choice.format,
+                modal.items.iter().map(|i| i.name.as_str()),
+            )
+            .is_some()
+            {
+                Self::toast_warn(state, crate::fl!("toast-checksum-sfv-unrepresentable"));
+                return;
+            }
             Self::submit_create(state, modal, choice);
         }
         LayoutController::restore_focus(state);

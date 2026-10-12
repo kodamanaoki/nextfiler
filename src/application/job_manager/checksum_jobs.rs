@@ -98,15 +98,12 @@ impl CreateChecksumJob {
     /// 利用者は全部確かめたと思う（ジョブの doc が避けると書いた「一部しか見ていない成果物」）。
     /// GNU / BSD 形式は行頭が 16 進なので起きない。
     fn ensure_sfv_names_representable(&self) -> Result<(), AppError> {
-        if self.format != ChecksumFormat::Sfv {
-            return Ok(());
-        }
-        match self
-            .items
-            .iter()
-            .find(|i| i.name.trim_start().starts_with(';'))
-        {
-            Some(item) => Err(AppError::InvalidFileName(item.name.clone())),
+        // 入口（`ChecksumController::open_create`）が理由を添えて先に断るので、ここは最後の砦。
+        match crate::application::checksum_file::unrepresentable_name(
+            self.format,
+            self.items.iter().map(|i| i.name.as_str()),
+        ) {
+            Some(name) => Err(AppError::InvalidFileName(name.to_string())),
             None => Ok(()),
         }
     }

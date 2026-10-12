@@ -2282,6 +2282,7 @@ toast-checksum-no-files = No files selected (folders are not included)
 toast-checksum-create-unsupported = Checksums can only be created in local folders
 toast-checksum-verify-unsupported = Cannot verify with a checksum file in this location
 toast-checksum-created = Created {$count} checksum file(s)
+toast-checksum-sfv-unrepresentable = SFV cannot store names starting with ";"
 checksum-verify-title = Verify with Checksum File
 checksum-verify-col-status = Result
 checksum-verify-col-file = File

@@ -2576,6 +2576,38 @@ fn create_checksum_writes_the_file_chosen_in_the_dialog() {
     );
 }
 
+/// 作成: SFV で `;` から始まる名前を書こうとしたら、ジョブを投げずに断る（検証でコメントとして
+/// 読み飛ばされ、黙って抜け落ちるため）。ジョブの `InvalidFileName` では理由が伝わらないので入口で。
+#[test]
+fn create_checksum_refuses_sfv_for_names_starting_with_a_semicolon() {
+    use crate::application::checksum_file::{ChecksumCreateMode, ChecksumFormat};
+    use crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateChoice;
+
+    let mut setup = TestSetup::new();
+    enter_test_dir(&mut setup);
+    attach_checked_items(&mut setup, vec![verify_file(";semi.txt", 4)], &[0]);
+    let dialogs = setup.attach_dialog_service();
+    dialogs
+        .checksum_create_results
+        .lock()
+        .unwrap()
+        .push_back(Some(ChecksumCreateChoice {
+            format: ChecksumFormat::Sfv,
+            mode: ChecksumCreateMode::PerFile,
+        }));
+    setup.attach_job_manager();
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_TOOLS_CREATE_CHECKSUM as u32)
+    });
+
+    assert_eq!(dialogs.checksum_create_calls.lock().unwrap().len(), 1);
+    assert!(
+        setup.state.ui.pending_create_checksum.is_empty(),
+        "書けない名前でジョブを投げてはならない"
+    );
+}
+
 /// 作成: ダイアログをキャンセルしたらジョブを起こさない。
 #[test]
 fn create_checksum_cancelled_dialog_submits_nothing() {
