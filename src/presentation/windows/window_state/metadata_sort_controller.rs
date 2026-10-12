@@ -15,8 +15,9 @@
 //! 一覧モデルの**走査済みの値**で評価するため（未走査は不一致）。ただし需要がタグのルールだけの
 //! ときは、そのルールの場所（`under`）に入るファイルだけを対象にする
 //! （`TagState::metadata_rules_apply_to`、判定は `tags_for` と同じ `scope_witness`）——場所外の
-//! フォルダーを開いただけでは読まない。ルールの編集（`TagController::persist_and_refresh`）も入口に
-//! 加わる。完了時は並びが変わらなくても再描画する（バッジは行の描画で値を引くため）。
+//! フォルダーを開いただけでは読まない。ルールの編集（`TagController::persist_and_refresh`）と、タグ機能の
+//! 有効の印が決まるテーマ・設定の適用（`LayoutController::ensure_tag_rule_scans`。起動時に復元した
+//! タブの列挙はこれより先に完了する）も入口に加わる。完了時は並びが変わらなくても再描画する（バッジは行の描画で値を引くため）。
 //!
 //! 走査を起こすのは [`MetadataSortController::ensure_metadata_scan`] ただ 1 つで、入口は
 //! ソートの要求（`ViewSettingsController::request_sort`）、グループ化の設定
@@ -1449,6 +1450,46 @@ mod tests {
                 .metadata_scan
                 .is_some(),
             "裏のタブにも走査が出る"
+        );
+        f.probe.open_gate();
+        wait_until_jobs_idle(&f.state);
+    }
+
+    /// 起動時、タグ機能の有効の印が立つ前（色表を組む前）に列挙が完了した一覧も、テーマの
+    /// 適用で色表を組んだ直後の `ensure_tag_rule_scans` で走査される。
+    ///
+    /// 落ちる条件: テーマ適用の経路がメタデータ条件のルールの走査を起こし直さない（起動時に
+    /// 復元したタブでバッジが次の移動まで出ない。#2578 の実機検証で見つかった）。
+    #[test]
+    fn theme_apply_starts_rule_scan_for_listings_completed_before_tags_were_enabled() {
+        use crate::application::tag_manager::TagManager;
+        use crate::application::tag_rule::TagRule;
+        use crate::domain::config::AppConfig;
+        use crate::domain::tag::TagColor;
+        use crate::presentation::itemviews::tag_badges::TagState;
+        use crate::presentation::theme::color_tokens::{AccentColors, ColorTokens};
+        use crate::presentation::windows::window_state::LayoutController;
+        let mut f = Fixture::new(vec![file("a.txt", 10), file("b.txt", 20)], &[], true);
+        let store = Arc::new(TagManager::new());
+        let tag = store.create("大きい", TagColor::Red).id;
+        store.set_rules(vec![TagRule::new(tag, "width:>1", "", true)]);
+        // 色表をまだ組んでいない＝起動直後の状態。
+        f.state.ui.tags = TagState::new(store);
+        MetadataSortController::ensure_metadata_scan(&mut f.state, 0, 0);
+        assert_eq!(
+            f.tab().metadata_scan,
+            None,
+            "前提: 有効の印が立つ前の列挙完了では走査しない"
+        );
+
+        f.state.ui.tags.refresh_colors(
+            &ColorTokens::new(false, AccentColors::DEFAULT),
+            &AppConfig::default(),
+        );
+        LayoutController::ensure_tag_rule_scans(&mut f.state);
+        assert!(
+            f.tab().metadata_scan.is_some(),
+            "色表を組んだ直後に走査を起こし直す"
         );
         f.probe.open_gate();
         wait_until_jobs_idle(&f.state);

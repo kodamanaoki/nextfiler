@@ -467,7 +467,9 @@ Label Assignments に相当する（調査 #1338）。「タグ」サブメニ�
 メタデータ条件のルールがある間、`MetadataSortController::ensure_metadata_scan` の需要に数え、
 需要がルールだけのときは**ルールの場所に入るファイルだけ**を読む（`TagState::metadata_rules_apply_to`、
 判定は評価と同じ `scope_witness`）。走査の完了では並びが変わらなくても一覧を再描画する。ルールの
-編集（`persist_and_refresh`）も走査の入口になる。
+編集（`persist_and_refresh`、全タブ）と、タグ機能の有効・無効が決まるテーマ・設定の適用
+（`LayoutController::ensure_tag_rule_scans`。起動時に復元したタブの列挙はこれより先に完了するため）も
+走査の入口になる。
 
 `TagRuleSet::tags_for` は値を遅延の提供口で受け、**場所・名前・その他の条件を通ったルールでだけ**、
 1 回の呼び出しにつき高々 1 度引く。提供口は経路ごとに違う: 一覧のバッジ・「タグ」列・タグメニュー・

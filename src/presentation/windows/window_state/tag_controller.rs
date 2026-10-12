@@ -1017,7 +1017,7 @@ impl TagController {
     ///
     /// 裏のタブも回す。タブの切り替えは再列挙も走査も起こさないので、表示中のタブだけだと、
     /// 切り替えた先のバッジは次の列挙か監視差分まで出ない。
-    fn ensure_rule_metadata_scans(state: &mut WindowState) {
+    pub(crate) fn ensure_rule_metadata_scans(state: &mut WindowState) {
         for pane_index in 0..state.ui.pane_manager.panes.len() {
             for tab_index in 0..state.ui.pane_manager.panes[pane_index].tabs.len() {
                 super::MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
