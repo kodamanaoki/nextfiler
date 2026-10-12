@@ -280,6 +280,39 @@ fn sources_kept_by_conversion(outcomes: &[ItemOutcome]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// 移動の検証（#2621）で、消してよい出所を**照合の結果で**絞る。戻り値は `(消す, 残す)`。
+///
+/// 照合は 1 ファイル単位だが、出所の削除はトップレベル単位（`delete_items_partial` へ渡すのは
+/// 投入した項目）なので、**問題の行が 1 件でも属するトップレベルは丸ごと残す**——フォルダーの
+/// 子が 1 件不一致なら、一致した兄弟ごとフォルダーを残す。行とトップレベルを結ぶのは
+/// [`UnfinishedItem::top_src`]（パスの包含では結べない FS がある。同欄の doc）。
+///
+/// `verified` が偽（照合を最後まで終えなかった＝キャンセル）なら全部残す。照合していない
+/// 項目の出所を消すと、壊れた宛先しか残らないことがある。
+///
+/// [`UnfinishedItem::top_src`]: crate::domain::file_system::UnfinishedItem::top_src
+fn sources_cleared_by_verify(
+    copied: Vec<PathBuf>,
+    issues: &[crate::domain::file_system::UnfinishedItem],
+    verified: bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    if !verified {
+        return (Vec::new(), copied);
+    }
+    let flagged: std::collections::HashSet<&PathBuf> = issues.iter().map(|i| &i.top_src).collect();
+    copied.into_iter().partition(|p| !flagged.contains(p))
+}
+
+/// [`sources_cleared_by_verify`] をテストから呼ぶ口（モジュール外からは見えないため）。
+#[cfg(test)]
+pub(super) fn sources_cleared_by_verify_for_test(
+    copied: Vec<PathBuf>,
+    issues: &[crate::domain::file_system::UnfinishedItem],
+    verified: bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    sources_cleared_by_verify(copied, issues, verified)
+}
+
 /// [`sources_kept_by_conversion`] をテストから呼ぶ口（モジュール外からは見えないため）。
 #[cfg(test)]
 pub(super) fn sources_kept_by_conversion_for_test(outcomes: &[ItemOutcome]) -> Vec<PathBuf> {
@@ -2805,6 +2838,11 @@ impl FileJob for MoveJob {
                     let password_source = ctx.archive_password.map(|store| {
                         crate::application::archive_password::JobArchivePassword::new(store, ctx.ui)
                     });
+                    let password = password_source
+                        .as_ref()
+                        .map(|s| s as &dyn crate::domain::file_system::ArchivePasswordSource);
+                    // 検証（#2621）の対象。書き終えたファイルの対を集める（規約は CopyJob と同じ）。
+                    let verify_cell = std::cell::RefCell::new(Vec::new());
                     let (outcomes, not_transferred, copy_res) = cross_fs_copy_items(
                         paths,
                         Some(&names),
@@ -2816,11 +2854,8 @@ impl FileJob for MoveJob {
                         Some(ctx.cancellation_token),
                         &mut conflict,
                         self.preserve_dir_timestamps,
-                        password_source
-                            .as_ref()
-                            .map(|s| s as &dyn crate::domain::file_system::ArchivePasswordSource),
-                        // 移動は検証しない（#1387）。
-                        None,
+                        password,
+                        self.verify.then_some(&verify_cell),
                     );
 
                     undo.add_streaming(&src_fs, &outcomes);
@@ -2832,7 +2867,40 @@ impl FileJob for MoveJob {
                     // ジョブ全体の印はそこから導かれる。
                     undo.mark_sources_retained(&src_fs, &sources_kept_by_conversion(&outcomes));
 
-                    let copied: Vec<PathBuf> = sources_safe_to_delete(outcomes);
+                    let mut copied: Vec<PathBuf> = sources_safe_to_delete(outcomes);
+
+                    // 出所を消す**前に**照合する（#2621）。一致しなかった・比べられなかった項目の
+                    // トップレベルは出所を残す——宛先が壊れたまま出所を消すと元に戻せない。
+                    // 残した項目は削除の失敗と同じ「出所も残る中間状態」として印を付ける。
+                    //
+                    // **グループごとに照合してから消す**。全グループを運び終えてからまとめて
+                    // 照合する形にすると、途中のグループで転送が失敗したときに、それまでの
+                    // グループの出所を消す時機が無くなる（今までの移動は運べたぶんを消していた）。
+                    let mut verify_res = Ok(());
+                    if self.verify {
+                        // 転送がキャンセルされたなら照合もしない（利用者は止めたかった）——
+                        // 照合していないので 1 件も消さない。
+                        let (issues, res) = if matches!(copy_res, Err(AppError::OperationCancelled))
+                        {
+                            (Vec::new(), Err(AppError::OperationCancelled))
+                        } else {
+                            crate::application::copy_verify::verify_targets(
+                                vec![crate::application::copy_verify::VerifyTargets::Pairs {
+                                    src_fs: src_fs.clone(),
+                                    pairs: verify_cell.into_inner(),
+                                }],
+                                self.dest_fs.as_ref(),
+                                password,
+                                Some(ctx.cancellation_token),
+                                ctx.progress,
+                            )
+                        };
+                        let (clear, keep) = sources_cleared_by_verify(copied, &issues, res.is_ok());
+                        copied = clear;
+                        undo.mark_sources_retained(&src_fs, &keep);
+                        unfinished.extend(issues);
+                        verify_res = res;
+                    }
 
                     let (del_outcome, del_res) = if copied.is_empty() {
                         (DeleteOutcome::none(), Ok(()))
@@ -2882,8 +2950,9 @@ impl FileJob for MoveJob {
                         undo.mark_sources_retained(&src_fs, &left);
                     }
 
-                    // コピーのエラーを優先して伝播し、コピーが成功なら削除のエラーを伝播する。
-                    copy_res.and(del_res)?;
+                    // コピーのエラーを優先して伝播し、次に照合（キャンセルだけが `Err`）、
+                    // 最後に削除のエラーを伝播する。
+                    copy_res.and(verify_res).and(del_res)?;
                 }
             }
             Ok(())
