@@ -200,6 +200,7 @@ fn every_job_submission_path_sets_an_operation_label() {
         "src/presentation/windows/window_state/folder_compare_controller.rs";
     const DIFF: &str = "src/presentation/windows/window_state/diff_controller.rs";
     const REMOTE_EDIT: &str = "src/presentation/windows/window_state/remote_edit_controller.rs";
+    const CHECKSUM: &str = "src/presentation/windows/window_state/checksum_controller.rs";
 
     let found = collect_operation_label_assignments();
     let locations: BTreeSet<(String, String)> = found.into_iter().collect();
@@ -258,6 +259,10 @@ fn every_job_submission_path_sets_an_operation_label() {
         // 書き戻しは確認に［はい］と答えたとき（編集した項目そのものへ書くジョブを直に投入する）。
         (REMOTE_EDIT, "start"),
         (REMOTE_EDIT, "upload"),
+        // チェックサムファイル（#1391）。作成はオプションダイアログを閉じた配送先が `submit_create`
+        // へ合流して投入し、検証は入口が直接投入する。
+        (CHECKSUM, "submit_create"),
+        (CHECKSUM, "start_verify"),
     ]
     .into_iter()
     .map(|(file, function)| (file.to_string(), function.to_string()))
