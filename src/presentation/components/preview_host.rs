@@ -34,6 +34,7 @@ use crate::presentation::theme::ColorTokens;
 use crate::presentation::theme::typography::TextStyle;
 use std::sync::Once;
 
+mod accessible;
 pub mod block_selection;
 pub mod find_bar;
 pub mod handler_session;
@@ -70,9 +71,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOTOWNER, GWLP_USERDATA, GetAncestor, GetClientRect, GetParent, GetWindowLongPtrW,
     IDC_ARROW, KillTimer, LoadCursorW, MSG, MoveWindow, PostMessageW, RegisterClassW, SW_HIDE,
     SW_SHOW, SendMessageW, SetTimer, SetWindowLongPtrW, ShowWindow, WHEEL_DELTA, WM_CAPTURECHANGED,
-    WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_PAINT, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_GETOBJECT,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_PAINT, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
     WS_CLIPSIBLINGS, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
@@ -471,6 +472,8 @@ struct HostState {
     chip_focus: usize,
     /// タブ見出しの文言（詳細, プレビュー）。ホストは i18n 非依存なので呼び出し側が渡す。
     tab_labels: (String, String),
+    /// 支援技術へ前回通知した時点の署名（#2612）。変化があったときだけ WinEvent を送る。
+    last_a11y: crate::presentation::accessibility::bar::BarSignature,
 }
 
 /// 自前で作った DIB の所有ハンドル（#1488）。
@@ -579,6 +582,7 @@ impl PreviewHost {
             info: None,
             chip_focus: 0,
             tab_labels: (String::new(), String::new()),
+            last_a11y: crate::presentation::accessibility::bar::BarSignature::default(),
         });
         let hwnd = unsafe {
             CreateWindowExW(
@@ -1233,13 +1237,36 @@ fn ensure_class_registered() {
     });
 }
 
+/// ウィンドウプロシージャ本体。メッセージ処理そのものは [`preview_dispatch`] が行い、ここでは
+/// 処理後に支援技術への WinEvent を出す（#2612）。タブの切替は別経路（メイン窓）から起きるので、
+/// 変化させた側に通知を覚えさせず、毎メッセージ後に現在値を導出して前回と比べる。
+///
+/// `WM_NCCREATE`（状態がまだ無い）・`WM_DESTROY`（状態が消える）・`WM_GETOBJECT`（問い合わせへの
+/// 応答中に通知すると再入する）の後は通知しない。
 unsafe extern "system" fn preview_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let result = unsafe { preview_dispatch(hwnd, msg, wparam, lparam) };
+    if !matches!(msg, WM_NCCREATE | WM_DESTROY | WM_GETOBJECT) {
+        accessible::notify_changes(hwnd);
+    }
+    result
+}
+
+unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
+        // 支援技術からの問い合わせ（#2612）。自前の provider を返すのは［詳細］タブの間だけ。
+        // ［プレビュー］の間は子ウィンドウ（本文 EDIT・検索バー・ハンドラー）を MSAA の木に
+        // 残すため、従来どおり既定の処理へ流す。
+        if msg == WM_GETOBJECT
+            && crate::presentation::accessibility::bar::is_client_object(lparam)
+            && state_of_ref(hwnd).is_some_and(|s| s.tab == SidePaneTab::Details)
+        {
+            return accessible::on_get_object(hwnd, wparam);
+        }
         match msg {
             WM_NCCREATE => {
                 let create = &*(lparam.0 as *const CREATESTRUCTW);
