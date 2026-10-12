@@ -1359,6 +1359,7 @@ duration-minutes-seconds = about {$minutes} min {$seconds} sec
 duration-seconds = about {$seconds} sec
 # Shown instead of the speed while the byte total is still being scanned (#1234).
 progress-calculating-size = Calculating size...
+# Shown instead of the speed while a filtered transfer is still collecting its items (#2577).
 progress-collecting-items = Collecting items... ({ $found } found)
 progress-operation-copy = Copying...
 progress-operation-move = Moving...
@@ -2248,8 +2249,9 @@ file-verify-copy-all = Copy &All
 progress-operation-find-duplicates = Looking for duplicate files...
 duplicate-scan-progress = Examined {$count} file(s)...
 toast-duplicates-none = No duplicate files were found
-# Filtered delete (#2240). Shown instead of a confirmation when nothing matched.
+# Filtered copy / move and held-filter transfers that ended with nothing to carry (#2577).
 toast-transfer-nothing-matched = No files matched the condition
+# Filtered delete (#2240). Shown instead of a confirmation when nothing matched.
 toast-filtered-delete-none = No files matched the saved filter{ $skipped ->
     [0] {""}
    *[other] { " " }({ $skipped } unreadable folder(s) or link(s) were not checked)

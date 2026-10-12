@@ -2664,12 +2664,42 @@ fn a_slow_expansion_reports_collecting_progress() {
             .count()
     };
 
-    // 3 件 × 300ms：2 件目を調べる時点で 0.5 秒を過ぎている。
+    // 3 件 × 300ms：2 件目を調べる時点で 0.5 秒を過ぎている。一致は 0 件のまま（値なし）なので、
+    // 一致件数ではなく時間で知らせていることも同時に見ている。速い展開で送らないことは
+    // 壁時計に頼らない `the_collect_ticker_waits_and_throttles` が見る。
     assert!(
         collect(&SlowResolver) >= 1,
         "長引いた展開は収集中を知らせる"
     );
-    assert_eq!(collect(&widths(&[])), 0, "速い展開は知らせない");
+}
+
+/// 「収集中」の間引き（#2577）。開始から 0.5 秒未満は送らず、送った後は 250ms 空くまで送らない。
+/// 知らせ始めた後は既存の収集中の通知も Collecting で載せる（速度の行がちらつかない）。
+///
+/// 落ちる条件: 速い展開でも送る（上書き確認より先にダイアログが割り込む）、間引かずに毎件送る、
+/// または知らせ始めた後も既存の通知を Item のまま送る。
+#[test]
+fn the_collect_ticker_waits_and_throttles() {
+    use crate::domain::file_system::ByteProgressScope;
+    let seen = std::sync::Mutex::new(Vec::new());
+    let progress = |info: ProgressInfo| seen.lock().unwrap().push(info.byte_scope);
+
+    let mut fresh = super::super::flatten_descend::CollectTicker::new();
+    fresh.tick(0, "a.jpg", &progress);
+    assert!(seen.lock().unwrap().is_empty(), "始まったばかりは送らない");
+    assert_eq!(fresh.scope(), ByteProgressScope::Item);
+
+    let mut slow = super::super::flatten_descend::CollectTicker::started_at(
+        std::time::Instant::now() - std::time::Duration::from_secs(1),
+    );
+    slow.tick(0, "a.jpg", &progress);
+    slow.tick(0, "b.jpg", &progress);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![ByteProgressScope::Collecting],
+        "長引いたら送り、直後の 2 件目は間引く"
+    );
+    assert_eq!(slow.scope(), ByteProgressScope::Collecting);
 }
 
 /// メタデータを読まないマスク（`*.png`）が付いたファイルは、名前が合わなくても素通し

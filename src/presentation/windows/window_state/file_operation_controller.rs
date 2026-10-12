@@ -885,13 +885,25 @@ impl FileOperationController {
         // 走り得るため、この前提は既に成立していなかった（#2021）。いまはジョブごとに 1 枚持つので
         // ルーティングは `job_id` そのもので行う。
 
-        // total_items == 0 は IFileOperation の初期化通知（スキャン前）なので無視する
-        if !state.ui.progress_dialogs.contains_key(&job_id) && info.total_items > 0 {
+        // total_items == 0 は IFileOperation の初期化通知（スキャン前）なので無視する。
+        //
+        // ただし対象の収集が長引いたとき（`ByteProgressScope::Collecting`, #2577）は 0 件でも作る
+        // ——一致がまだ 0 件のまま長く続く収集こそ、何も見えず中断もできない状況になる。この時点の
+        // `total_items` は「それまでに見つかった件数」で最終の件数ではないので、単一ファイル用の窓
+        // （1 件のとき）に固定しないよう複数用を選ばせる。
+        let collecting =
+            info.byte_scope == crate::domain::file_system::ByteProgressScope::Collecting;
+        if !state.ui.progress_dialogs.contains_key(&job_id) && (info.total_items > 0 || collecting)
+        {
             let op = Self::build_operation_label(state, job_id);
             let slot = Self::next_free_slot(state.ui.progress_dialogs.values().map(|e| e.slot));
             let mut dialog = state.services.dialog_service.create_progress_dialog(
                 window,
-                info.total_items,
+                if collecting {
+                    info.total_items.max(2)
+                } else {
+                    info.total_items
+                },
                 job_id,
                 slot,
             );
@@ -922,11 +934,11 @@ impl FileOperationController {
         // これにより、上書き確認ダイアログが先に出ている間は進捗ダイアログを非表示にできる。
         // total_bytes > 0 はファイル転送開始時点で true になるため、バッファ経由 FS でも即座に表示できる。
         //
-        // 対象の収集が長引いたとき（`ByteProgressScope::Collecting`, #2577）も出す。展開は転送の
-        // 前に済むので上書き確認とは重ならず、出さないと処理件数 0 のまま何も見えず、キャンセルの
-        // 手段も無いまま待たせる（メタデータを 1 件ずつ読む展開で数分かかりうる）。
-        let collecting =
-            info.byte_scope == crate::domain::file_system::ByteProgressScope::Collecting;
+        // 対象の収集が長引いたとき（`ByteProgressScope::Collecting`, #2577）も出す。出さないと
+        // 処理件数 0 のまま何も見えず、キャンセルの手段も無いまま待たせる（メタデータを 1 件ずつ
+        // 読む展開で数分かかりうる）。**トレードオフ**: 一度出したダイアログは、展開の後に来る
+        // 上書き確認の間も表示されたままになる（転送の途中で衝突したときと同じ見え方）。収集が
+        // 0.5 秒を超えたときだけ送られるので、一瞬で終わる展開では従来どおり確認より先に出ない。
         if (info.processed_items > 0 || info.total_bytes > 0 || collecting) && !entry.shown {
             entry.dialog.reveal();
             entry.shown = true;
@@ -1160,6 +1172,37 @@ mod tests {
     /// 従来どおり出さない（上書き確認より先に割り込まない）。
     ///
     /// 落ちる条件: 収集中でも隠したまま（何も見えずキャンセルできない）、または 0 件の進捗一般で出す。
+    /// 一致がまだ 0 件・1 件の「収集中」（#2577）でも、ダイアログが無ければ作って出す。作るのは
+    /// 複数ファイル用の窓（収集中の件数は最終の件数ではないので、1 件で単一用に固定しない）。
+    ///
+    /// 落ちる条件: `total_items == 0` の収集中を初期化通知として捨てる（一致 0 件のまま長く続く
+    /// 収集で何も見えず中断できない）、または 1 件の収集中で単一ファイル用の窓を選ぶ。
+    #[test]
+    fn collecting_progress_creates_a_multi_file_dialog_even_with_few_matches() {
+        let window = HWND(std::ptr::null_mut());
+        for found in [0usize, 1] {
+            let (mut state, dialog, _fs) = setup_test_state();
+            let job = crate::application::job_manager::JobId::from_raw(1);
+            let mut collecting = progress_payload(job, found, 0);
+            collecting.info.byte_scope = crate::domain::file_system::ByteProgressScope::Collecting;
+
+            FileOperationController::handle_file_op_progress(&mut state, window, collecting);
+
+            let entry = state
+                .ui
+                .progress_dialogs
+                .get(&job)
+                .unwrap_or_else(|| panic!("found={found}: ダイアログが作られるべき"));
+            assert!(entry.shown, "found={found}");
+            let totals = dialog.progress_created_totals.lock().unwrap().clone();
+            assert_eq!(totals.len(), 1);
+            assert!(
+                totals[0] >= 2,
+                "found={found}: 複数ファイル用を選ぶ（{totals:?}）"
+            );
+        }
+    }
+
     #[test]
     fn collecting_progress_reveals_the_dialog() {
         let (mut state, _dialog, _fs) = setup_test_state();

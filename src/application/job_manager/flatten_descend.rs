@@ -574,7 +574,7 @@ pub(super) fn expand_descended(
                 });
                 found += 1;
                 if found.is_multiple_of(PROGRESS_EVERY) {
-                    progress(collecting(found, &top_name));
+                    progress(collecting(found, &top_name, ticker.scope()));
                 }
                 if item.include_mask().is_some() {
                     for i in 0..=sub_dirs.len() {
@@ -596,7 +596,7 @@ pub(super) fn expand_descended(
     }
 
     // 分母を確定させた 1 通（進捗ダイアログはここで作られ、転送が始まるまで現れない）。
-    progress(collecting(expanded.len(), ""));
+    progress(collecting(expanded.len(), "", ticker.scope()));
     Ok(DescendExpansion {
         items: expanded,
         placements,
@@ -761,7 +761,7 @@ fn expand_lifted(
         });
         *found += 1;
         if found.is_multiple_of(PROGRESS_EVERY) {
-            progress(collecting(*found, &entry.name));
+            progress(collecting(*found, &entry.name, ByteProgressScope::Item));
         }
     }
 
@@ -914,7 +914,7 @@ fn expand_masked(
             });
             *found += 1;
             if found.is_multiple_of(PROGRESS_EVERY) {
-                progress(collecting(*found, &top_name));
+                progress(collecting(*found, &top_name, ticker.scope()));
             }
             for i in 0..=sub_dirs.len() {
                 carried.insert(sub_dirs[..i].to_vec());
@@ -1054,7 +1054,7 @@ fn expand_excluded(
             }
             scanned += 1;
             if scanned.is_multiple_of(PROGRESS_EVERY) {
-                progress(collecting(scanned, &top_name));
+                progress(collecting(scanned, &top_name, ByteProgressScope::Item));
             }
             if patterns.excludes(&child.name, child.is_dir()) {
                 // 除外に当たる子は黙って飛ばす（利用者が頼んだ結果で、運べなかった項目ではない）。
@@ -1277,9 +1277,24 @@ pub(super) struct CollectTicker {
 
 impl CollectTicker {
     pub(super) fn new() -> Self {
+        Self::started_at(std::time::Instant::now())
+    }
+
+    /// 開始時刻を指定して作る（テストが壁時計に頼らず「長引いた」状態を作るため）。
+    pub(super) fn started_at(started: std::time::Instant) -> Self {
         Self {
-            started: std::time::Instant::now(),
+            started,
             last: None,
+        }
+    }
+
+    /// 既存の収集中の通知（[`collecting`]）に載せる種別。知らせ始めた後は
+    /// [`ByteProgressScope::Collecting`]、それまでは [`ByteProgressScope::Item`]（ダイアログを出さない）。
+    pub(super) fn scope(&self) -> ByteProgressScope {
+        if self.last.is_some() {
+            ByteProgressScope::Collecting
+        } else {
+            ByteProgressScope::Item
         }
     }
 
@@ -1313,13 +1328,17 @@ impl CollectTicker {
 
 /// 列挙中の進捗通知。`processed_items` は 0 のままなので、ダイアログは作られても現れない
 /// （長引いたときは [`CollectTicker`] が別に知らせる）。
-fn collecting(found: usize, current: &str) -> ProgressInfo {
+///
+/// `scope` は通常 [`ByteProgressScope::Item`]。[`CollectTicker`] が知らせ始めた後は
+/// [`CollectTicker::scope`] で [`ByteProgressScope::Collecting`] を渡す——Item のままだと、表示中の
+/// ダイアログで速度の行が「対象を集めています」と空欄の間でちらつく。
+fn collecting(found: usize, current: &str, scope: ByteProgressScope) -> ProgressInfo {
     ProgressInfo {
         total_items: found,
         processed_items: 0,
         total_bytes: 0,
         processed_bytes: 0,
         current_item_name: current.to_string(),
-        byte_scope: ByteProgressScope::Item,
+        byte_scope: scope,
     }
 }

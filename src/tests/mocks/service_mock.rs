@@ -303,6 +303,8 @@ pub struct MockDialogService {
     /// 入力ダイアログ（`show_input_dialog`）の戻り値。`None` を積むとキャンセル相当。
     /// 進捗ダイアログの速度・残り時間の行に渡された文字列（#904）。
     pub progress_rate_texts: Arc<Mutex<Vec<String>>>,
+    /// 進捗ダイアログを作ったときに渡された件数（単一ファイル用か複数用かの選択に効く, #2577）。
+    pub progress_created_totals: Arc<Mutex<Vec<usize>>>,
     /// 進捗ダイアログへ届いた出来事（生成・進捗・ラベル・close）の記録（#2021）。
     /// ジョブごとに独立した窓であることをテストから確かめるために使う。
     pub progress_events: Arc<Mutex<Vec<ProgressEvent>>>,
@@ -416,6 +418,7 @@ impl MockDialogService {
             input_results: Arc::new(Mutex::new(VecDeque::new())),
             input_calls: Arc::new(Mutex::new(Vec::new())),
             progress_rate_texts: Arc::new(Mutex::new(Vec::new())),
+            progress_created_totals: Arc::new(Mutex::new(Vec::new())),
             progress_events: Arc::new(Mutex::new(Vec::new())),
             compress_results: Arc::new(Mutex::new(VecDeque::new())),
             compress_calls: Arc::new(Mutex::new(Vec::new())),
@@ -945,10 +948,14 @@ impl DialogService for MockDialogService {
     fn create_progress_dialog(
         &self,
         _parent: HWND,
-        _total_items: usize,
+        total_items: usize,
         job_id: JobId,
         slot: usize,
     ) -> Box<dyn ProgressDialog> {
+        self.progress_created_totals
+            .lock()
+            .unwrap()
+            .push(total_items);
         self.progress_events
             .lock()
             .unwrap()
