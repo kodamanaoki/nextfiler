@@ -1514,7 +1514,8 @@ impl MainWindowActions {
                 // 話で、こちらは利用者が「この名前・この条件のときだけ出す」と明示的に書いた
                 // ものである。余白（対象なし）では `patterns` / `when` を書いた登録は出ない。
                 let user_command_config = UserCommandController::config(state);
-                let get_selected = || state.ui.pane_manager.panes[idx].get_selected_file_items();
+                let get_selected =
+                    || state.ui.pane_manager.panes[idx].get_selected_file_items_with_metadata();
                 let menu_target = if has_selection {
                     MenuTarget::selection(target_name.clone(), &get_selected)
                 } else {

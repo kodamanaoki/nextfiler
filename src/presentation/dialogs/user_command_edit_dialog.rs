@@ -538,7 +538,8 @@ fn check_when(when: Option<&str>) -> WhenCheck {
     if !unreadable.is_empty() {
         return WhenCheck::Unreadable(unreadable.join(" "));
     }
-    let parsed = crate::application::item_condition::ItemCondition::parse(when);
+    // メタデータ条件（`width:` 等）は一覧が走査済みの値で評価するので落とさない（#2578）。
+    let parsed = crate::application::item_condition::ItemCondition::parse_for_listing(when);
     if !parsed.dropped.is_empty() {
         return WhenCheck::Dropped(
             parsed
@@ -858,6 +859,18 @@ mod tests {
         assert_eq!(
             check_when(Some("type:image content:x tag:a")),
             WhenCheck::Dropped("content: tag:".to_string())
+        );
+    }
+
+    /// メタデータ条件（`width:` 等）は走査済みの値で評価するので、保存時に「無視される」確認を
+    /// 出さない（#2578）。落ちる条件: `check_when` が `ItemCondition::parse` のまま `width:` を
+    /// `Dropped` へ載せる。
+    #[test]
+    fn check_when_accepts_metadata() {
+        assert_eq!(check_when(Some("width:>1000 type:image")), WhenCheck::Ok);
+        assert_eq!(
+            check_when(Some("artist:foo content:x")),
+            WhenCheck::Dropped("content:".to_string())
         );
     }
 
