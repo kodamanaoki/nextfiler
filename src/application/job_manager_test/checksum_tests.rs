@@ -369,6 +369,30 @@ fn create_requires_writable_fs() {
     assert!(matches!(run(&job), Err(AppError::Unsupported)));
 }
 
+/// 排他的な新規作成を保証できない FS（SFTP / FTP / WebDAV / S3 / クラウド相当）では始めない。
+/// そこでの `create_file` は既存を上書きするので、計算中に現れた同名を壊し、後始末で消しうる。
+#[test]
+fn create_refuses_a_fs_without_exclusive_create() {
+    let fs = mock_with_files(&[("a.txt", b"abc")]);
+    fs.set_exclusive_create_support(false);
+    let (job, outcome) = create_job(
+        fs.clone(),
+        vec![target("a.txt", 3)],
+        ChecksumFormat::Sha256,
+        ChecksumCreateMode::PerFile,
+    );
+    assert!(matches!(run(&job), Err(AppError::Unsupported)));
+    let calls = fs.get_calls();
+    assert!(
+        !calls.iter().any(|c| matches!(
+            c,
+            CallLog::OpenRead(_) | CallLog::CreateFile(..) | CallLog::OpenWrite(..)
+        )),
+        "読みも作りもしない: {calls:?}"
+    );
+    assert!(outcome.lock().unwrap().is_none());
+}
+
 /// 出力名は出力先直下の 1 セグメントでなければならない。
 #[test]
 fn create_rejects_path_like_combined_name() {

@@ -434,6 +434,11 @@ impl WritableFileSystem for LocalFileSystem {
         move_rewrites_data(srcs, dest, &acl::volume_identity_of)
     }
 
+    /// `crud::create_file` は `create_new` で開くので、既存があれば `AlreadyExists` で止まる（#1391）。
+    fn supports_exclusive_create(&self) -> bool {
+        true
+    }
+
     /// ごみ箱送りは `IFileOperation`＝シェル経由なので、シェルで指せない名前の項目は送れない
     /// （#1706）。判定は名前の形だけで決まり、ディスクには触らない。
     fn can_move_to_trash(&self, path: &Path) -> bool {

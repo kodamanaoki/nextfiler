@@ -2806,6 +2806,21 @@ pub trait WritableFileSystem: Send + Sync {
         )
     }
 
+    /// [`create_file`](Self::create_file) が**排他的な新規作成**か——同じ名前が既にあれば
+    /// 触らずに `AlreadyExists` を返すと保証できるか（#1391）。
+    ///
+    /// **既定は `false`（保証できない）**。`create_file` の契約は「作る」だけで、既存の実体の
+    /// 扱いは FS ごとに違う。SFTP は `CREATE | TRUNCATE` で開き、FTP は空の STOR、WebDAV / S3 は
+    /// 空の PUT で、どれも**既存のファイルを空にして成功を返す**。`true` を宣言してよいのは、
+    /// 既存を拒否することを実装で確かめた FS だけ（`LocalFileSystem` は `create_new`）。
+    ///
+    /// 「作ったものだけを自分の物として後始末する」処理（チェックサムファイルの作成）はこれが
+    /// 真の FS でしか成り立たない。偽の FS で同じことをすると、確認と作成の間に現れた他者の
+    /// ファイルを切り詰め、失敗時には消す。
+    fn supports_exclusive_create(&self) -> bool {
+        false
+    }
+
     /// この FS が「ごみ箱を経由しない恒久削除」を保証できるか（#862）。
     ///
     /// **既定は `false`（保証できない）**。`true` を宣言してよいのは、

@@ -2642,6 +2642,17 @@ fn create_checksum_refuses_a_non_writable_location() {
     assert!(ChecksumController::create_modal(&setup.state, 0).is_err());
 }
 
+/// 作成: 排他的な新規作成を保証できない FS（SFTP / クラウド相当）ではダイアログを出す前に断る。
+#[test]
+fn create_checksum_refuses_a_fs_without_exclusive_create() {
+    use crate::presentation::windows::window_state::ChecksumController;
+
+    let mut setup = TestSetup::new();
+    attach_checked_items(&mut setup, vec![verify_file("a.bin", 3)], &[0]);
+    setup.fs.set_exclusive_create_support(false);
+    assert!(ChecksumController::create_modal(&setup.state, 0).is_err());
+}
+
 /// 検証: id がコントローラーへ届き、ジョブが現在地を基準に解決して、完了待ちに載る。
 #[test]
 fn verify_checksum_submits_a_job_resolving_against_the_current_folder() {

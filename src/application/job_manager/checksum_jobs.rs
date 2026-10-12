@@ -135,6 +135,12 @@ impl FileJob for CreateChecksumJob {
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         let w_fs = writable(self.fs.as_ref())?;
+        // 排他的に作れない FS では始めない（UI も入口で断るが、ジョブ単体でも守る）。下の
+        // 「`create_file` で確保したものだけを自分の物とする」はこれが前提で、偽の FS の
+        // `create_file` は確認後に現れた他者のファイルを空にして成功を返す。
+        if !w_fs.supports_exclusive_create() {
+            return Err(AppError::Unsupported);
+        }
         let names = self.output_names()?;
         self.ensure_names_free(&names)?;
 

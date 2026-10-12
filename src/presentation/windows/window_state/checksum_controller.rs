@@ -63,7 +63,8 @@ pub struct ChecksumController;
 impl ChecksumController {
     /// `IDM_TOOLS_CREATE_CHECKSUM` の本体。
     ///
-    /// **書けない場所ならダイアログを出す前に断る**（`can_write_to_current` と同じ条件）。
+    /// **書けない場所ならダイアログを出す前に断る**（`can_write_to_current` の条件に加えて、
+    /// 排他的な新規作成を保証できる FS——ローカル——に限る）。
     /// メニューの淡色は `needs_target` 止まりで、`[keybindings]` のキーはそこを通らない
     /// （分割・結合と同じ関係）。書庫内でダイアログまで進めてからジョブが `Unsupported` で
     /// 落ちると、何を直せばよいのかが伝わらない。
@@ -90,7 +91,13 @@ impl ChecksumController {
         let current = state.ui.pane_manager.panes[pane_index]
             .get_current_path()
             .clone();
-        if fs.as_writable().is_none() || current.is_synthetic_view() {
+        // 作れるのは排他的な新規作成を保証できる FS（ローカル）だけ。SFTP / クラウド等の
+        // `create_file` は既存を上書きするので、計算中に現れた同名のファイルを壊しうる
+        // （`WritableFileSystem::supports_exclusive_create`）。
+        let exclusive = fs
+            .as_writable()
+            .is_some_and(|w| w.supports_exclusive_create());
+        if !exclusive || current.is_synthetic_view() {
             return Err(crate::fl!("toast-checksum-create-unsupported"));
         }
         let dialog = ChecksumCreateRequest {
