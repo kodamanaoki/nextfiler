@@ -664,6 +664,8 @@ impl PreviewHost {
                 CHILDID_SELF as i32,
             );
         }
+        #[cfg(test)]
+        NAME_CHANGES_SENT.with(|n| n.set(n.get() + 1));
     }
 
     /// 映しているタブ。状態が無ければ生成時の既定（`Preview`）。
@@ -3074,10 +3076,6 @@ fn stop_watch_if_idle(host: HWND, state: &mut HostState) {
     }
 }
 
-/// タブ帯のクリックで、切り替え先のタブをメイン窓へ知らせる（#1507）。
-///
-/// `WM_COMMAND` は使わない（コマンド id を起こすとコマンドパレットにも並ぶ）。切り替えの実処理
-/// （ジョブの取り消し・内容の手放し・永続化する状態の更新）は `WindowState` を持つ側が行う。
 /// 映しているタブに対応するペインの名前（#2618）。メニューの呼び名（「詳細ペイン」「プレビュー」）
 /// に揃える。［プレビュー］の間はタブ帯が MSAA に出ない（`accessible` のモジュール冒頭）ので、
 /// どちらを映しているかを支援技術へ伝えるのはこの名前だけになる。
@@ -3088,6 +3086,17 @@ fn pane_accessible_name(tab: SidePaneTab) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// このスレッドで送った `EVENT_OBJECT_NAMECHANGE` の数（#2618）。WinEvent はテストから
+    /// 受け取れないので、送出の直後で数えて「変わったときだけ送る」を表明する。
+    pub(super) static NAME_CHANGES_SENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// タブ帯のクリックで、切り替え先のタブをメイン窓へ知らせる（#1507）。
+///
+/// `WM_COMMAND` は使わない（コマンド id を起こすとコマンドパレットにも並ぶ）。切り替えの実処理
+/// （ジョブの取り消し・内容の手放し・永続化する状態の更新）は `WindowState` を持つ側が行う。
 fn post_info_pane_select(host: HWND, tab: SidePaneTab) {
     use crate::presentation::windows::main_window::app_message::InfoPaneAction;
     post_info_pane_action(host, InfoPaneAction::SelectTab(tab));

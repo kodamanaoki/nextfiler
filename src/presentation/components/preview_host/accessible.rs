@@ -750,6 +750,7 @@ mod tests {
     /// ペインの名前は映しているタブに従う（#2618）。生成直後は［プレビュー］、`set_tab` で切り替え、
     /// ロケール切替の載せ直し（`apply_accessible_name`, #1667）も**今のタブの名前**で載せる——
     /// 固定のキーで載せ直すと、［詳細］表示中に言語を変えただけで「プレビュー」へ戻る。
+    /// `EVENT_OBJECT_NAMECHANGE` は名前が実際に変わったときだけ送る（同じタブでは読み上げ直させない）。
     #[test]
     fn pane_name_follows_tab_and_survives_locale_reapply() {
         use crate::presentation::accessibility::{accessible_name, set_accessible_name};
@@ -780,9 +781,21 @@ mod tests {
         let details = crate::fl!("acc-name-info-pane");
         assert_ne!(preview, details);
 
+        let sent = || super::super::NAME_CHANGES_SENT.with(|n| n.get());
         assert_eq!(accessible_name(hwnd), preview);
+        // 同じタブへの `set_tab`（起動時の復元・開き直し）では名前が変わらないので送らない。
+        let before = sent();
+        host.set_tab(SidePaneTab::Preview);
+        assert_eq!(sent(), before);
         host.set_tab(SidePaneTab::Details);
         assert_eq!(accessible_name(hwnd), details);
+        assert_eq!(
+            sent(),
+            before + 1,
+            "名前が変わったら NAMECHANGE を 1 回送る"
+        );
+        host.set_tab(SidePaneTab::Details);
+        assert_eq!(sent(), before + 1);
 
         // 旧ロケールの名前が残っている状態を作り、載せ直しで今のタブの名前へ戻ることを見る。
         set_accessible_name(hwnd, "stale");
