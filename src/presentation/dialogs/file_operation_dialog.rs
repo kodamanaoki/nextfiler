@@ -2105,6 +2105,7 @@ impl FileOperationDialog {
     /// `initial_verify` が `Some` ならコピーの宛先入力で、「コピー後に検証する」チェック（#1387）が
     /// 衝突時コンボの下に並び、初期値はその値（設定 `verify_after_copy`）。`None`（移動）では行を
     /// 出さない。戻り値の `verify` は確定時のチェック状態で、行が無ければ `None`。
+    #[allow(clippy::too_many_arguments)]
     pub fn show_transfer_dest(
         &self,
         title: &str,

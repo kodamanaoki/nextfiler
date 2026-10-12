@@ -22,11 +22,9 @@
 //! 読み直したほうが「読めない」を「不一致」と取り違えずに済む（読めないなら通常の open も
 //! 失敗し、そのエラーが返る）。
 
-use std::alloc::{Layout, alloc, dealloc};
 use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
-use std::ptr::NonNull;
 
 /// 整列の単位。論理セクターサイズ（512 / 4096）の倍数。
 const ALIGN: usize = 4096;
@@ -36,41 +34,31 @@ const CHUNK: usize = 1024 * 1024;
 const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
 const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
 
-/// [`ALIGN`] に整列した固定長バッファ。
+/// [`ALIGN`] に整列した [`CHUNK`] 長の領域。
+///
+/// `unsafe` の確保（`std::alloc`）を使わず、`ALIGN` ぶん余分に確保した `Vec` の中から整列した
+/// 位置を選ぶ。`Vec` は動かさない（長さを変えない）ので、選んだ位置は寿命のあいだ整列したまま。
 struct AlignedBuf {
-    ptr: NonNull<u8>,
-    layout: Layout,
+    storage: Vec<u8>,
+    offset: usize,
 }
 
 impl AlignedBuf {
-    fn new(len: usize) -> Self {
-        let layout = Layout::from_size_align(len, ALIGN).expect("valid layout");
-        // SAFETY: `layout` の大きさは 0 でない（呼び出しは `CHUNK` 固定）。
-        let raw = unsafe { alloc(layout) };
-        let ptr = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
-        Self { ptr, layout }
+    fn new() -> Self {
+        let storage = vec![0u8; CHUNK + ALIGN];
+        let offset = storage.as_ptr().align_offset(ALIGN);
+        assert!(offset < ALIGN, "u8 の整列オフセットは常に求まる");
+        Self { storage, offset }
     }
 
     fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `ptr` は `layout.size()` バイトの確保済み領域を指し、`&mut self` が排他を保証する。
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
+        &mut self.storage[self.offset..self.offset + CHUNK]
     }
 
     fn as_slice(&self) -> &[u8] {
-        // SAFETY: 同上（共有参照）。
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.layout.size()) }
+        &self.storage[self.offset..self.offset + CHUNK]
     }
 }
-
-impl Drop for AlignedBuf {
-    fn drop(&mut self) {
-        // SAFETY: `new` で同じ `layout` から確保した領域。
-        unsafe { dealloc(self.ptr.as_ptr(), self.layout) }
-    }
-}
-
-// SAFETY: `AlignedBuf` は確保した領域を排他的に所有するだけで、スレッドに紐づく状態を持たない。
-unsafe impl Send for AlignedBuf {}
 
 /// キャッシュを迂回して読む読み手。整列バッファへ [`CHUNK`] ずつ読み、呼び出し側へ写す。
 struct UnbufferedReader {
@@ -109,18 +97,8 @@ impl Read for UnbufferedReader {
 ///
 /// `path` は呼び出し側で解決済み（`crud::resolved_item_path` を通したもの）を渡す。
 pub(super) fn open(path: &Path) -> std::io::Result<Box<dyn Read + Send>> {
-    match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN)
-        .open(path)
-    {
-        Ok(file) => Ok(Box::new(UnbufferedReader {
-            file,
-            buf: AlignedBuf::new(CHUNK),
-            pos: 0,
-            len: 0,
-            eof: false,
-        })),
+    match open_unbuffered(path) {
+        Ok(reader) => Ok(Box::new(reader)),
         Err(e) => {
             log::debug!(
                 "unbuffered open failed for {}: {e}; falling back to cached read",
@@ -129,6 +107,22 @@ pub(super) fn open(path: &Path) -> std::io::Result<Box<dyn Read + Send>> {
             Ok(Box::new(std::fs::File::open(path)?))
         }
     }
+}
+
+/// キャッシュを迂回して開く（落とし先なし）。テストはこちらを直接呼ぶ——[`open`] 越しだと、
+/// 迂回の読みが整列違反で失敗しても通常の読みへ落ちて緑になる。
+fn open_unbuffered(path: &Path) -> std::io::Result<UnbufferedReader> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN)
+        .open(path)?;
+    Ok(UnbufferedReader {
+        file,
+        buf: AlignedBuf::new(),
+        pos: 0,
+        len: 0,
+        eof: false,
+    })
 }
 
 #[cfg(test)]
@@ -151,7 +145,8 @@ mod tests {
 
             // 呼び出し側の読みの単位は整列していない（7 バイト・64 KiB 超の端数）。
             for caller_buf in [7usize, 65_536 + 13] {
-                let mut reader = open(&path).unwrap();
+                // 迂回の読み手そのものを測る（`open` は失敗を通常の読みで覆い隠す）。
+                let mut reader = open_unbuffered(&path).unwrap();
                 let mut got = Vec::with_capacity(len);
                 let mut chunk = vec![0u8; caller_buf];
                 loop {
@@ -168,6 +163,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 読み取り先は本当に整列している（`FILE_FLAG_NO_BUFFERING` の前提）。
+    #[test]
+    fn buffer_is_aligned() {
+        let mut buf = AlignedBuf::new();
+        assert_eq!(buf.as_mut_slice().as_ptr() as usize % ALIGN, 0);
+        assert_eq!(buf.as_slice().len(), CHUNK);
     }
 
     /// 無いファイルは通常の open へ落ちた上でエラーになる（黙って空を返さない）。

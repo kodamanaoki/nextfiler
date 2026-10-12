@@ -157,7 +157,7 @@ fn streaming_copy_does_not_collect_skipped_items() {
     assert!(
         pairs
             .iter()
-            .all(|p| p.src != PathBuf::from("C:\\src\\solo.txt")),
+            .all(|p| p.src.as_path() != std::path::Path::new("C:\\src\\solo.txt")),
         "スキップした solo.txt が積まれている: {pairs:?}"
     );
     // 衝突しなかった配下の 2 件は運ばれて積まれる（空にする変異との区別）。

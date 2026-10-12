@@ -945,16 +945,15 @@ impl FileOperationController {
         // コピーが済んで検証段階（#1387）に入った最初の進捗で、操作名へ「（検証中）」を添え、
         // 速度推定をやり直す。コピー段階の総量・速度の観測を持ち越すと、総量が急に変わった
         // 進捗として読まれて最初の推定が狂う。
-        if info.byte_scope == crate::domain::file_system::ByteProgressScope::Verify {
-            if let Some(entry) = state.ui.progress_dialogs.get_mut(&job_id) {
-                if !entry.verifying {
-                    entry.verifying = true;
-                    entry.rate = Default::default();
-                    let label = Self::build_operation_label(state, job_id);
-                    if let Some(entry) = state.ui.progress_dialogs.get(&job_id) {
-                        entry.dialog.set_operation_label(&label);
-                    }
-                }
+        if info.byte_scope == crate::domain::file_system::ByteProgressScope::Verify
+            && let Some(entry) = state.ui.progress_dialogs.get_mut(&job_id)
+            && !entry.verifying
+        {
+            entry.verifying = true;
+            entry.rate = Default::default();
+            let label = Self::build_operation_label(state, job_id);
+            if let Some(entry) = state.ui.progress_dialogs.get(&job_id) {
+                entry.dialog.set_operation_label(&label);
             }
         }
 
