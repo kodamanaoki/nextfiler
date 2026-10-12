@@ -163,3 +163,25 @@ fn streaming_copy_does_not_collect_skipped_items() {
     // 衝突しなかった配下の 2 件は運ばれて積まれる（空にする変異との区別）。
     assert_eq!(pairs.len(), 2, "{pairs:?}");
 }
+
+/// 「両方残す」で別名に着地したら、積まれた対は**その別名**を `dest_name` に持つ（#1387）。
+///
+/// 再試行が元の名前（`solo.txt`）で入ると、残した既存のほうを上書きする。`dest_name` を
+/// 常に `name` にする変異で落ちる。名前の規則は `unique_name::resolve_duplicate_name`。
+#[test]
+fn keep_both_records_the_landed_name() {
+    let src = source_with_a_folder_and_a_file();
+    let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest", "C:\\dest\\solo.txt"]));
+
+    let pairs = collect_pairs(
+        vec![PathBuf::from("C:\\src\\solo.txt")],
+        src,
+        dest,
+        OverwriteChoice::KeepBoth,
+    );
+
+    assert_eq!(pairs.len(), 1, "{pairs:?}");
+    assert_eq!(pairs[0].name, "solo.txt");
+    assert_eq!(pairs[0].dest_name, "solo~1.txt");
+    assert_eq!(pairs[0].dest, PathBuf::from("C:\\dest\\solo~1.txt"));
+}

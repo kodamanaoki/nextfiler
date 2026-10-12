@@ -1124,6 +1124,7 @@ mod reproduced_dirs {
                     reproduced_dir_times: self.reproduced.clone(),
                     unfinished: Vec::new(),
                     verify_pairs: None,
+                    server_copied: Vec::new(),
                 },
                 Ok(()),
             )

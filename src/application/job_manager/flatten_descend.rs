@@ -305,6 +305,7 @@ pub(super) fn expand_descended(
                             kind: UnfinishedKind::Failed {
                                 detail: FailureDetail::of(&e),
                             },
+                            landed_name: None,
                         });
                         continue;
                     }
@@ -400,6 +401,7 @@ pub(super) fn expand_descended(
                     kind: UnfinishedKind::Failed {
                         detail: FailureDetail::of(&e),
                     },
+                    landed_name: None,
                 });
                 continue;
             }
@@ -487,6 +489,7 @@ pub(super) fn expand_descended(
                         kind: UnfinishedKind::Failed {
                             detail: FailureDetail::of(&e),
                         },
+                        landed_name: None,
                     });
                     continue;
                 }
@@ -526,6 +529,7 @@ pub(super) fn expand_descended(
                         top_src: item.path.clone(),
                         rel_dir: folded_prefix(&base, &sub_dirs),
                         kind: UnfinishedKind::Skipped,
+                        landed_name: None,
                     });
                     continue;
                 }
@@ -645,6 +649,7 @@ pub(super) fn collect_masked_files(
                 top_src: item.path.clone(),
                 rel_dir: Vec::new(),
                 kind: UnfinishedKind::Skipped,
+                landed_name: None,
             });
             continue;
         }
@@ -685,6 +690,7 @@ fn expand_lifted(
             top_src: item.path.clone(),
             rel_dir: Vec::new(),
             kind: UnfinishedKind::Skipped,
+            landed_name: None,
         });
         return Ok(());
     }
@@ -705,6 +711,7 @@ fn expand_lifted(
                 kind: UnfinishedKind::Failed {
                     detail: FailureDetail::of(&e),
                 },
+                landed_name: None,
             });
             return Ok(());
         }
@@ -737,6 +744,7 @@ fn expand_lifted(
                 top_src: item.path.clone(),
                 rel_dir: Vec::new(),
                 kind: UnfinishedKind::Skipped,
+                landed_name: None,
             });
             continue;
         }
@@ -838,6 +846,7 @@ fn expand_masked(
                     kind: UnfinishedKind::Failed {
                         detail: FailureDetail::of(&e),
                     },
+                    landed_name: None,
                 });
                 continue;
             }
@@ -864,6 +873,7 @@ fn expand_masked(
                     top_src: item.path.clone(),
                     rel_dir: folded_prefix(&base, &sub_dirs),
                     kind: UnfinishedKind::Skipped,
+                    landed_name: None,
                 });
                 continue;
             }
@@ -1039,6 +1049,7 @@ fn expand_excluded(
                     kind: UnfinishedKind::Failed {
                         detail: FailureDetail::of(&e),
                     },
+                    landed_name: None,
                 });
                 nodes[index].failed = true;
                 nodes[index].tainted = true;
@@ -1157,6 +1168,7 @@ fn expand_excluded(
                 top_src: item.path.clone(),
                 rel_dir: folded_prefix(&base, &node.sub_dirs),
                 kind: UnfinishedKind::Skipped,
+                landed_name: None,
             });
         }
         for (child_index, _) in node.dirs.iter().rev() {

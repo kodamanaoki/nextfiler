@@ -110,6 +110,7 @@ pub fn verify_targets(
                             name,
                             rel_dir: Vec::new(),
                             kind: UnfinishedKind::NotVerified,
+                            landed_name: None,
                         }),
                 );
             }
@@ -367,6 +368,19 @@ mod tests {
         let (rows, _) = run(fs_with(SRC, b"abcd"), &dest, vec![pair()]);
         assert!(rows.is_empty(), "{rows:?}");
         assert_eq!(*dest.verify_opens.lock().unwrap(), 1);
+    }
+
+    /// 宛先の名前が出所と違う対だけ、行へ着地名が載る（再試行がその名前へ向く。#1387）。
+    #[test]
+    fn into_unfinished_carries_the_landed_name_only_when_it_differs() {
+        let same = pair().into_unfinished(UnfinishedKind::VerifyMismatch);
+        assert_eq!(same.landed_name, None);
+
+        let mut renamed = pair();
+        renamed.dest_name = "a~1.txt".to_string();
+        let row = renamed.into_unfinished(UnfinishedKind::VerifyMismatch);
+        assert_eq!(row.landed_name.as_deref(), Some("a~1.txt"));
+        assert_eq!(row.name, "a.txt");
     }
 
     /// 着地を名指せない転送は、黙って成功にせず「未検証」の行にする。

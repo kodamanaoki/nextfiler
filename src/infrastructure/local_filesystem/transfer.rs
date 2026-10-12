@@ -984,10 +984,16 @@ fn transfer_items(
                         src.clone(),
                         UnfinishedKind::Unknown,
                     );
+                    let dest_name = placed
+                        .file_name()
+                        .unwrap_or(placed.as_os_str())
+                        .to_string_lossy()
+                        .into_owned();
                     crate::domain::file_system::VerifyPair {
                         src: item.src,
                         dest: placed.clone(),
                         name: item.name,
+                        dest_name,
                         top_src: item.top_src,
                         rel_dir: item.rel_dir,
                     }
@@ -1030,6 +1036,7 @@ fn transfer_items(
             reproduced_dir_times: Vec::new(),
             unfinished,
             verify_pairs,
+            server_copied: Vec::new(),
         },
         result,
     )
@@ -1128,6 +1135,7 @@ fn attribute_to_top_level(
         rel_dir,
         src,
         kind,
+        landed_name: None,
     }
 }
 

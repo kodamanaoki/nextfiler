@@ -2604,6 +2604,7 @@ impl CrossFsCtx<'_> {
                 top_src: top_src.to_path_buf(),
                 rel_dir: rel_dir.to_vec(),
                 kind: crate::domain::file_system::UnfinishedKind::Skipped,
+                landed_name: None,
             });
     }
 }
@@ -2876,6 +2877,10 @@ fn copy_one_item(
 
             // コピー先に同名ファイルが存在する場合はユーザーに確認し、書き込み先を決める。
             // **ここで決めるのは「どこへ書くか」だけで、実体はまだ作らない**（#1878）。
+            //
+            // 宛先で実際に名乗る名前（検証の行の再試行先。#1387）。通常と上書きは `dest_name`、
+            // 「両方残す」は別名。`planned_target` と並べて 1 か所で決める。
+            let mut landed_name = dest_name.to_string();
             let planned_target = if let Some(existing_handle) = existing {
                 // 比較材料は**尋ねるときだけ**集める。「すべて〜」が確定した後も集めると、
                 // 宛先の `get_item`（クラウドでは 1 往復）を項目数ぶん無駄に払う。
@@ -2908,6 +2913,7 @@ fn copy_one_item(
                                 )
                             },
                         );
+                        landed_name = unique.clone();
                         if ctx.w_dest_fs.requires_create_before_write() {
                             PlannedWriteTarget::ToCreate(unique)
                         } else {
@@ -3070,6 +3076,7 @@ fn copy_one_item(
                         src: src_path.clone(),
                         dest: write_target.clone(),
                         name: item.name.clone(),
+                        dest_name: landed_name.clone(),
                         top_src: top_src.to_path_buf(),
                         rel_dir: rel_dir.clone(),
                     });
@@ -3248,6 +3255,7 @@ pub(crate) fn cross_fs_copy_items(
                         kind: crate::domain::file_system::UnfinishedKind::Failed {
                             detail: crate::domain::file_system::FailureDetail::of(&e),
                         },
+                        landed_name: None,
                     });
                 outcomes.push(ItemOutcome {
                     src: top_src,

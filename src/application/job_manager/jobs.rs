@@ -2487,12 +2487,13 @@ impl FileJob for CopyJob {
                         reproduced_dir_times,
                         unfinished: not_transferred,
                         verify_pairs,
+                        server_copied,
                     } = outcome;
                     unfinished.extend(not_transferred);
                     // コピー後の検証の対象（#1387）。着地を名指せない転送（サーバー内コピー）は
-                    // 「未検証」として報せる——ただし転送そのものが失敗したときは除く。名指せない
-                    // ことと「1 件も書けなかった」（転送を始める前の失敗も `None` を返す）を
-                    // 区別できず、失敗はそれ自体が報告される。
+                    // 「未検証」として報せる——ただし**実際に送った項目だけ**。衝突でスキップした
+                    // 項目まで積むと、運んでいないものが問題の行になる。転送が途中で失敗しても
+                    // 送れた分は報せる（`res` の成否は問わない）。
                     if self.verify {
                         match verify_pairs {
                             Some(pairs) => verify_targets.push(
@@ -2501,12 +2502,21 @@ impl FileJob for CopyJob {
                                     pairs,
                                 },
                             ),
-                            None if res.is_ok() => verify_targets.push(
-                                crate::application::copy_verify::VerifyTargets::NotVerifiable {
-                                    srcs: paths.clone(),
-                                    names: names.clone(),
-                                },
-                            ),
+                            None if !server_copied.is_empty() => {
+                                // 表示名は `paths` と同じ並びの `names` から位置で引く。
+                                let names: Vec<String> = server_copied
+                                    .iter()
+                                    .filter_map(|c| {
+                                        paths.iter().position(|p| p == c).map(|i| names[i].clone())
+                                    })
+                                    .collect();
+                                verify_targets.push(
+                                    crate::application::copy_verify::VerifyTargets::NotVerifiable {
+                                        srcs: server_copied,
+                                        names,
+                                    },
+                                );
+                            }
                             None => {}
                         }
                     }

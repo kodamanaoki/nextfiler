@@ -196,50 +196,62 @@ pub fn retry_sources(
     selected
         .iter()
         .filter_map(|item| {
-            // 突き合わせは**投入時トップレベルのパスの一致**だけ。実パス系でもフラット id 系
-            // でも同じ 1 本で成立する。
-            let owner = submitted.iter().find(|s| s.path == item.top_src)?;
-            match owner.descend {
-                Some(Descend::Flatten { separator }) => {
-                    return Some(descended_retry(item, owner, separator));
-                }
-                Some(Descend::Lift) if item.src == item.top_src => {
-                    return Some(TransferSource {
-                        path: item.src.clone(),
-                        name: item.name.clone(),
-                        fs: owner.fs.clone(),
-                        rel_dir: Vec::new(),
-                        dest_name: None,
-                        descend: Some(Descend::Lift),
-                        // 引き上げは配下の絞り込みを無視する（#2229）。
-                        subtree: None,
-                    });
-                }
-                _ => {}
+            let mut source = retry_source(submitted, item)?;
+            // 検証で問題になった行（#1387）は、宛先で実際に名乗っている名前へ書き直す。
+            // 元の名前で再投入すると「両方残す」で残した既存のほうを上書きしうる。
+            // どの分岐で組んだ項目にも効くよう、分岐ごとでなくここ 1 か所で行う。
+            if let Some(landed) = &item.landed_name {
+                source.dest_name = Some(landed.clone());
             }
-            let mut rel_dir = owner.rel_dir.clone();
-            rel_dir.extend(item.rel_dir.iter().cloned());
-            // 集中複写 / 集中移動（#1479）で畳んだ名前を引き継ぐのは**トップレベル項目
-            // 自身の再試行だけ**。配下の項目は自分の名前のままで、畳んだ器の名前は既に
-            // `item.rel_dir` の先頭に入っている（`copy_one_item` もローカルのネイティブ転送の
-            // `attribute_to_top_level` も、積むのは器が宛先で名乗っている名前。#2246）
-            // ——ここでも名前を畳むと二重に付く。
-            let dest_name = (item.src == item.top_src)
-                .then(|| owner.dest_name.clone())
-                .flatten();
-            Some(TransferSource {
+            Some(source)
+        })
+        .collect()
+}
+
+/// 行 1 件を再投入用の項目へ組む（`retry_sources` の分岐本体）。
+fn retry_source(submitted: &[TransferSource], item: &UnfinishedItem) -> Option<TransferSource> {
+    // 突き合わせは**投入時トップレベルのパスの一致**だけ。実パス系でもフラット id 系
+    // でも同じ 1 本で成立する。
+    let owner = submitted.iter().find(|s| s.path == item.top_src)?;
+    match owner.descend {
+        Some(Descend::Flatten { separator }) => {
+            return Some(descended_retry(item, owner, separator));
+        }
+        Some(Descend::Lift) if item.src == item.top_src => {
+            return Some(TransferSource {
                 path: item.src.clone(),
                 name: item.name.clone(),
                 fs: owner.fs.clone(),
-                rel_dir,
-                dest_name,
-                descend: None,
-                // 配下の絞り込み（#2229 / #1406）。行の器を再投入する経路なので、器に付いていた
-                // 条件をそのまま引き継ぐ——落とすと再試行だけが絞り込みの無い展開になる。
-                subtree: owner.subtree.clone(),
-            })
-        })
-        .collect()
+                rel_dir: Vec::new(),
+                dest_name: None,
+                descend: Some(Descend::Lift),
+                // 引き上げは配下の絞り込みを無視する（#2229）。
+                subtree: None,
+            });
+        }
+        _ => {}
+    }
+    let mut rel_dir = owner.rel_dir.clone();
+    rel_dir.extend(item.rel_dir.iter().cloned());
+    // 集中複写 / 集中移動（#1479）で畳んだ名前を引き継ぐのは**トップレベル項目
+    // 自身の再試行だけ**。配下の項目は自分の名前のままで、畳んだ器の名前は既に
+    // `item.rel_dir` の先頭に入っている（`copy_one_item` もローカルのネイティブ転送の
+    // `attribute_to_top_level` も、積むのは器が宛先で名乗っている名前。#2246）
+    // ——ここでも名前を畳むと二重に付く。
+    let dest_name = (item.src == item.top_src)
+        .then(|| owner.dest_name.clone())
+        .flatten();
+    Some(TransferSource {
+        path: item.src.clone(),
+        name: item.name.clone(),
+        fs: owner.fs.clone(),
+        rel_dir,
+        dest_name,
+        descend: None,
+        // 配下の絞り込み（#2229 / #1406）。行の器を再投入する経路なので、器に付いていた
+        // 条件をそのまま引き継ぐ——落とすと再試行だけが絞り込みの無い展開になる。
+        subtree: owner.subtree.clone(),
+    })
 }
 
 /// 降下集約（#1984）の起点から出た行を再投入用の項目へ組み直す。

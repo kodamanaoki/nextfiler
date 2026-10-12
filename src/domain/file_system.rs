@@ -1362,6 +1362,10 @@ pub struct UnfinishedItem {
     ///   名前に反して集中複写専用ではなく、保持フィルター（#2229）と除外（#1406）の展開も
     ///   同じ関数で積む——そちらは `descend` を持たないので、サブフォルダーとして読まれる。
     pub rel_dir: Vec<String>,
+    /// 運べたが検証で問題になった項目（#1387）が宛先で実際に名乗っている名前。出所の名前と
+    /// 違うときだけ `Some`。再試行はこの名前の宛先へ書き直す——元の名前で再投入すると、
+    /// 「両方残す」で残した既存のほうを上書きしうる。
+    pub landed_name: Option<String>,
     pub kind: UnfinishedKind,
 }
 
@@ -1379,6 +1383,7 @@ impl UnfinishedItem {
             src,
             name,
             rel_dir: Vec::new(),
+            landed_name: None,
             kind,
         }
     }
@@ -1398,6 +1403,9 @@ pub struct VerifyPair {
     pub dest: PathBuf,
     /// 一覧に出す表示名（[`UnfinishedItem::name`] と同じ規約）。
     pub name: String,
+    /// 宛先で実際に名乗っている名前。フラット id の FS では `dest` のパス末尾が id なので、
+    /// パスから導かない。
+    pub dest_name: String,
     /// [`UnfinishedItem::top_src`] と同じ意味。
     pub top_src: PathBuf,
     /// [`UnfinishedItem::rel_dir`] と同じ意味。
@@ -1413,22 +1421,30 @@ impl VerifyPair {
             .unwrap_or(src.as_os_str())
             .to_string_lossy()
             .into_owned();
+        let dest_name = dest
+            .file_name()
+            .unwrap_or(dest.as_os_str())
+            .to_string_lossy()
+            .into_owned();
         Self {
             top_src: src.clone(),
             src,
             dest,
             name,
+            dest_name,
             rel_dir: Vec::new(),
         }
     }
 
     /// 一覧の行へ落とす。
     pub fn into_unfinished(self, kind: UnfinishedKind) -> UnfinishedItem {
+        let landed_name = (self.dest_name != self.name).then_some(self.dest_name);
         UnfinishedItem {
             src: self.src,
             name: self.name,
             top_src: self.top_src,
             rel_dir: self.rel_dir,
+            landed_name,
             kind,
         }
     }
@@ -1587,6 +1603,12 @@ pub struct NativeCopyOutcome {
     /// 呼び出し側が要求しなかったこと（`copy_items_partial` の `collect_verify_pairs` が偽）を表す。
     /// `Some(空)` は「1 件も書かなかった」を表し、`None` とは別の意味を持つ。
     pub verify_pairs: Option<Vec<VerifyPair>>,
+    /// 着地をファイル単位で名指せない転送（サーバー内コピー）が、**実際に送った**トップレベル
+    /// 項目の出所（投入した `srcs` の要素そのもの。#1387）。
+    ///
+    /// コピー後の検証が「未検証」として報せる材料。衝突でスキップした項目は入らない。
+    /// `Default` は空。
+    pub server_copied: Vec<PathBuf>,
 }
 
 impl NativeCopyOutcome {
@@ -1597,6 +1619,7 @@ impl NativeCopyOutcome {
             reproduced_dir_times: Vec::new(),
             unfinished: Vec::new(),
             verify_pairs: None,
+            server_copied: Vec::new(),
         }
     }
 }
