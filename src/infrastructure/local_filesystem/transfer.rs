@@ -986,6 +986,8 @@ fn transfer_items(
             // 転送**前**に採った相対セグメント列から行う（#1854 の規約）。
             reproduced_dir_times: Vec::new(),
             unfinished,
+            // 検証の材料（#1387）。Post イベントで捕捉した、実際に書かれた全対（配下・フォルダー込み）。
+            verify_pairs: Some(captured.clone()),
         },
         result,
     )

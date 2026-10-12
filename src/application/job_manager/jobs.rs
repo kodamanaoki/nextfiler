@@ -2424,6 +2424,9 @@ impl FileJob for CopyJob {
         // 階層再現（#1645）で作った中間フォルダーの作成先キャッシュ。ジョブ全体で共有し、
         // 共通プレフィックスを 1 回だけ作る。
         let mut dir_cache = std::collections::HashMap::new();
+        // コピー後の検証（#1387）の対象。グループごとに、実際に書かれたファイルの対を集める。
+        // クロージャの外で持つので、転送が途中で失敗しても運べたぶんは残る。
+        let mut verify_targets: Vec<crate::application::copy_verify::VerifyTargets> = Vec::new();
 
         // 途中失敗しても完了済みの宛先を Undo 基盤へ運べるよう、結果に関わらず最後に
         // `undo.finish()` を通す（#544）。`?` で早期 return すると finish を飛ばして部分成果を
@@ -2482,8 +2485,29 @@ impl FileJob for CopyJob {
                         dests,
                         reproduced_dir_times,
                         unfinished: not_transferred,
+                        verify_pairs,
                     } = outcome;
                     unfinished.extend(not_transferred);
+                    if self.verify {
+                        verify_targets.push(match verify_pairs {
+                            Some(pairs) => crate::application::copy_verify::VerifyTargets::Pairs {
+                                src_fs: src_fs.clone(),
+                                pairs: pairs
+                                    .into_iter()
+                                    .map(|(s, d)| {
+                                        crate::application::copy_verify::VerifyPair::from_paths(
+                                            s, d,
+                                        )
+                                    })
+                                    .collect(),
+                            },
+                            None => crate::application::copy_verify::VerifyTargets::NotVerifiable {
+                                src_fs: src_fs.clone(),
+                                srcs: paths.clone(),
+                                names: names.clone(),
+                            },
+                        });
+                    }
                     // アクセス権の調整（#1583）は**転送し終えた実績に対して**行う。転送が
                     // 途中で失敗していても、運べたぶんの宛先はもう存在するので同じ扱い。
                     let (_snapshots, acl_res) =
@@ -2514,6 +2538,7 @@ impl FileJob for CopyJob {
                         crate::application::archive_password::JobArchivePassword::new(store, ctx.ui)
                     });
                     let src_fs_for_undo = src_fs.clone();
+                    let verify_cell = std::cell::RefCell::new(Vec::new());
                     let (outcomes, not_transferred, res) = cross_fs_copy_items(
                         paths,
                         Some(&names),
@@ -2528,9 +2553,19 @@ impl FileJob for CopyJob {
                         password_source
                             .as_ref()
                             .map(|s| s as &dyn crate::domain::file_system::ArchivePasswordSource),
+                        self.verify.then_some(&verify_cell),
                     );
                     undo.add_streaming(&src_fs_for_undo, &outcomes);
                     unfinished.extend(not_transferred);
+                    // 失敗したグループでも、そこまでに書いた対は `res?` より前に積む。
+                    if self.verify {
+                        verify_targets.push(
+                            crate::application::copy_verify::VerifyTargets::Pairs {
+                                src_fs: src_fs_for_undo,
+                                pairs: verify_cell.into_inner(),
+                            },
+                        );
+                    }
                     res?;
                 }
             }
@@ -2538,6 +2573,8 @@ impl FileJob for CopyJob {
         })();
 
         undo.finish(&conflict, ctx);
+        // M3 で読み直し・ハッシュ比較に使う（#1387）。今は集めるだけ。
+        let _ = verify_targets;
         // 一覧は Undo の記録とは**別の枠**へ書く（#1904）。`undo.finish` は上書きが 1 件でも
         // あれば記録を落とすが、一覧はそういう転送でこそ出す必要がある。
         //
@@ -2729,6 +2766,8 @@ impl FileJob for MoveJob {
                         password_source
                             .as_ref()
                             .map(|s| s as &dyn crate::domain::file_system::ArchivePasswordSource),
+                        // 移動は検証しない（#1387）。
+                        None,
                     );
 
                     undo.add_streaming(&src_fs, &outcomes);
@@ -4434,6 +4473,8 @@ impl SyncApplyJob {
                     // `file_operations.preserve_dir_timestamps`（#1486）の対象外。
                     false,
                     // フォルダー同期は #2187 の対象外（尋ねない・現状維持）。
+                    None,
+                    // フォルダー同期は検証しない（#1387）。
                     None,
                 );
                 res?;

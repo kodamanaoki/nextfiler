@@ -31,6 +31,7 @@ fn run_cross_fs_copy(
         &mut conflict,
         false,
         None,
+        None,
     );
     result
 }
@@ -286,6 +287,7 @@ fn test_cross_fs_copy_conflict_passes_both_sides_to_the_dialog() {
         &mut conflict,
         false,
         None,
+        None,
     );
     assert!(result.is_ok());
 
@@ -383,6 +385,7 @@ fn test_cross_fs_copy_folded_conflict_passes_the_real_dest_name() {
         None,
         &mut conflict,
         false,
+        None,
         None,
     );
     assert!(result.is_ok());

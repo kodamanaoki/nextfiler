@@ -233,6 +233,7 @@ fn run_gd_copy_choosing(
         &mut conflict,
         false,
         None,
+        None,
     );
     result
 }
@@ -257,6 +258,7 @@ fn run_gd_copy_with(
         None,
         &mut conflict,
         preserve_dir_timestamps,
+        None,
         None,
     );
     result
@@ -817,6 +819,7 @@ fn copy_descendants_tree(
         None,
         &mut conflict,
         false,
+        None,
         None,
     );
     assert!(result.is_ok(), "copy failed: {:?}", result);

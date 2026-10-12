@@ -1171,6 +1171,59 @@ fn renamed_folder_skip_rows_are_placed_under_the_dest_name() {
     );
 }
 
+/// **シェルが実際に書いた `(出所, 実宛先)` が、配下を含めて `verify_pairs` に載る**（#1387）。
+///
+/// ファイル 1 件と、配下に 2 件を持つフォルダーをコピーし、3 ファイルの対が実宛先つきで
+/// 揃うことを見る。捕捉を `None`/空にする変異、配下を落とす変異（トップレベルだけ積む）で落ちる。
+/// フォルダー自身の対も入りうる（絞り込みは検証側）ので、数でなく「含む」で見る。
+#[test]
+fn copy_items_partial_reports_every_written_file_in_verify_pairs() {
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let src_dir = temp_dir.path().join("source");
+    let dest_dir = temp_dir.path().join("dest");
+    let folder = src_dir.join("box");
+    std::fs::create_dir_all(&folder).expect("source box");
+    std::fs::create_dir_all(&dest_dir).expect("dest");
+    let solo = src_dir.join("solo.txt");
+    let a = folder.join("a.txt");
+    let b = folder.join("b.txt");
+    for p in [&solo, &a, &b] {
+        std::fs::write(p, b"DATA").expect("write source file");
+    }
+
+    let (outcome, result) = transfer::copy_items_partial(
+        &[solo.clone(), folder.clone()],
+        None,
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(crate::domain::job_ui::UnattendedPolicy::Skip),
+    );
+    result.expect("コピーは成功するはず");
+
+    let pairs = outcome
+        .verify_pairs
+        .expect("ローカル転送は着地を名指せるので Some");
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    for (src, dest) in [
+        (&solo, dest_dir.join("solo.txt")),
+        (&a, dest_dir.join("box").join("a.txt")),
+        (&b, dest_dir.join("box").join("b.txt")),
+    ] {
+        assert!(
+            pairs
+                .iter()
+                .any(|(s, d)| lower(s) == lower(src) && lower(d) == lower(&dest)),
+            "({}, {}) が verify_pairs に無い: {pairs:?}",
+            src.display(),
+            dest.display()
+        );
+        assert!(dest.exists(), "前提: 実際に書かれている");
+    }
+}
+
 /// 「両方残す」で**シェルが器ごと別名で作った**フォルダーを運び、配下の 1 件を失敗させる
 /// （#2257）。`prepare` が衝突の形（宛先側の既存物・出所の作り）を決める。
 ///

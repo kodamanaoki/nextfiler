@@ -2570,6 +2570,9 @@ struct CrossFsCtx<'a> {
     /// だけ `true`。パス型どうしでは子のキーが親のキーの配下になり、タグは接頭辞で拾えるので
     /// 要らない。数万件の転送で、使わない対をためないために `CrossFsCtx` 構築時に 1 回だけ求める。
     record_descendants: bool,
+    /// 書き込み完了したファイルの対を控える先（#1387。コピー後の検証の材料）。`None` は検証しない。
+    /// 変換して書き出した項目（Google ドキュメント → .docx 等）は、バイト列で比べられないので積まない。
+    verify_pairs: Option<&'a std::cell::RefCell<Vec<crate::application::copy_verify::VerifyPair>>>,
 }
 
 impl CrossFsCtx<'_> {
@@ -3056,6 +3059,22 @@ fn copy_one_item(
                 byte_scope: crate::domain::file_system::ByteProgressScope::Item,
             });
 
+            // コピー後の検証の対象に積む（#1387）。ここは書き込みを終えたファイルだけが通る点
+            // ——スキップ（上の `continue` / `return`）と失敗（`?`）はここへ来ない。変換して
+            // 書き出した項目は、出所のバイト列と比べられないので積まない。
+            if let Some(cell) = ctx.verify_pairs
+                && export.is_none()
+            {
+                cell.borrow_mut()
+                    .push(crate::application::copy_verify::VerifyPair {
+                        src: src_path.clone(),
+                        dest: write_target.clone(),
+                        name: item.name.clone(),
+                        top_src: top_src.to_path_buf(),
+                        rel_dir: rel_dir.clone(),
+                    });
+            }
+
             if is_root {
                 root_dest = Some(write_target.clone());
             } else if ctx.record_descendants {
@@ -3114,6 +3133,9 @@ fn copy_one_item(
 ///
 /// `password_source` は暗号化書庫の鍵の調達先（#2187）。出所が書庫（`ArchiveFileSystem`）で
 /// 暗号化エントリに当たったときだけ引かれる——`None` を渡した経路（フォルダー同期）は尋ねない。
+///
+/// `verify_pairs` は書き込みを終えたファイルの `(出所, 着地)` の控え先（#1387）。`Some` のときだけ
+/// 積む。スキップ・失敗・変換書き出しの項目は積まない。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cross_fs_copy_items(
     srcs: Vec<PathBuf>,
@@ -3132,6 +3154,7 @@ pub(crate) fn cross_fs_copy_items(
     conflict: &mut ConflictResolver,
     preserve_dir_timestamps: bool,
     password_source: crate::domain::file_system::PasswordSource<'_>,
+    verify_pairs: Option<&std::cell::RefCell<Vec<crate::application::copy_verify::VerifyPair>>>,
 ) -> (
     Vec<ItemOutcome>,
     Vec<crate::domain::file_system::UnfinishedItem>,
@@ -3164,6 +3187,7 @@ pub(crate) fn cross_fs_copy_items(
             || src_fs
                 .as_writable()
                 .is_some_and(|w| w.requires_create_before_write()),
+        verify_pairs,
     };
 
     let mut processed_items = 0;

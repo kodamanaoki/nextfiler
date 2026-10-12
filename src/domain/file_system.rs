@@ -1501,6 +1501,12 @@ pub struct NativeCopyOutcome {
     /// こちらは配下の葉も含む「運ばれなかったもの」の列。捕捉に対応しない FS は空を返し、
     /// 呼び出し側は「取れなかった」として扱う（空＝全部運べた、ではない）。
     pub unfinished: Vec<UnfinishedItem>,
+    /// シェルが実際に書いた `(出所, 実宛先)` の対（#1387。コピー後の検証の材料）。
+    ///
+    /// 配下を含み、**フォルダーも含む**（ファイルだけへの絞り込みはジョブ層の仕事）。
+    /// `None` は、この FS がファイル単位の着地を名指せないこと（サーバー内コピーなど）を表す。
+    /// `Some(空)` は「1 件も書かなかった」を表し、`None` とは別の意味を持つ。
+    pub verify_pairs: Option<Vec<(PathBuf, PathBuf)>>,
 }
 
 impl NativeCopyOutcome {
@@ -1510,6 +1516,7 @@ impl NativeCopyOutcome {
             dests,
             reproduced_dir_times: Vec::new(),
             unfinished: Vec::new(),
+            verify_pairs: None,
         }
     }
 }

@@ -55,6 +55,7 @@ fn run_sp_copy(
         &mut conflict,
         false,
         None,
+        None,
     );
     result
 }
@@ -211,6 +212,7 @@ fn test_cross_fs_copy_cancellation() {
         &mut conflict,
         false,
         None,
+        None,
     );
 
     assert!(
@@ -265,6 +267,7 @@ fn test_cross_fs_copy_progress_callbacks() {
         None,
         &mut conflict,
         false,
+        None,
         None,
     );
 

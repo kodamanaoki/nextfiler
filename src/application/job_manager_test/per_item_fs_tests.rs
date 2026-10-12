@@ -676,6 +676,7 @@ fn cross_fs_records_per_item_outcomes() {
         &mut conflict,
         false,
         None,
+        None,
     );
 
     assert!(result.is_ok(), "copy failed: {:?}", result);
