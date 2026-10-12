@@ -2,8 +2,8 @@ use super::state::{BreadcrumbState, HitZone};
 use crate::presentation::windows::main_window::app_message::{
     AppMessage, post_app_message, send_app_message,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, PtInRect};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
@@ -18,17 +18,24 @@ pub(crate) fn lparam_to_point(lparam: LPARAM) -> POINT {
 
 /// `pt` が乗っている領域を判定する。
 fn hit_test(state: &BreadcrumbState, pt: POINT) -> HitZone {
+    // 矩形は島の枠の内側（縦に inset だけ狭い, #2609）。縦は矩形でなく帯全体で判定し、
+    // 枠の位置のクリックが Blank に落ちないようにする。帯の外（`SetCapture` 中に外で離した
+    // 位置）は従来どおり Blank——押下と食い違って誤クリック扱いになる。
+    if pt.y < 0 || pt.y >= state.client_height {
+        return HitZone::Blank;
+    }
+    let in_columns = |r: &RECT| pt.x >= r.left && pt.x < r.right;
     if let Some(mark) = state.overflow_rect
-        && unsafe { PtInRect(&mark, pt).as_bool() }
+        && in_columns(&mark)
     {
         return HitZone::Overflow;
     }
     for layout in &state.layouts {
-        if unsafe { PtInRect(&layout.segment_rect, pt).as_bool() } {
+        if in_columns(&layout.segment_rect) {
             return HitZone::Segment(layout.index);
         }
         if let Some(chevron) = layout.chevron_rect
-            && unsafe { PtInRect(&chevron, pt).as_bool() }
+            && in_columns(&chevron)
         {
             return HitZone::Chevron(layout.index);
         }
@@ -66,6 +73,10 @@ pub(crate) unsafe fn handle_mouse_move(
         state
             .hover
             .set_target(window, new_hovered, state.colors.high_contrast);
+        // 帯の上にいるあいだは島の面も hover 色へ寄せる（#2609）。
+        state
+            .field_hover
+            .set_target(window, Some(()), state.colors.high_contrast);
 
         // WM_MOUSELEAVE を受け取るためにトラッキング登録
         if !state.tracking_mouse {
@@ -88,6 +99,9 @@ pub(crate) unsafe fn handle_mouse_leave(state: &mut BreadcrumbState, window: HWN
     state
         .hover
         .set_target(window, None, state.colors.high_contrast);
+    state
+        .field_hover
+        .set_target(window, None, state.colors.high_contrast);
     state.tracking_mouse = false;
     LRESULT(0)
 }
@@ -95,6 +109,12 @@ pub(crate) unsafe fn handle_mouse_leave(state: &mut BreadcrumbState, window: HWN
 /// hover のフェード（#682）のコマ送り（`WM_TIMER`）。
 pub(crate) fn on_hover_fade_tick(state: &mut BreadcrumbState, window: HWND) -> LRESULT {
     state.hover.tick(window);
+    LRESULT(0)
+}
+
+/// 島の hover フェード（#2609）のコマ送り（`WM_TIMER`）。
+pub(crate) fn on_field_hover_fade_tick(state: &mut BreadcrumbState, window: HWND) -> LRESULT {
+    state.field_hover.tick(window);
     LRESULT(0)
 }
 

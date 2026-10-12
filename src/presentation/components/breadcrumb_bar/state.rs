@@ -48,6 +48,9 @@ pub(crate) struct BreadcrumbState {
     /// hover 中の位置（バックプレートを描く対象）と、そこへ出入りするフェード（#682）。
     /// 空白上では `None`。
     pub hover: WindowHoverFade<HitZone>,
+    /// 帯全体への hover（#2609）。入力欄の島の面を変えるフェード。位置に依らず、カーソルが
+    /// 帯の上にあるあいだ `Some(())`。セグメントの [`Self::hover`] とはタイマーを分ける。
+    pub field_hover: WindowHoverFade<()>,
     /// 子一覧の取得を待っているシェブロン（#825）。値はセグメントの絶対インデックス。
     /// 押下状態のまま描いて「読み込み中」を示す（UI スレッドは止めない）。
     pub pending_chevron: Option<usize>,
@@ -64,6 +67,9 @@ pub(crate) struct BreadcrumbState {
     pub tracking_mouse: bool,
     /// 直近のクライアント幅。レイアウト計算に使う。
     pub client_width: i32,
+    /// 直近のレイアウト計算で使った帯の高さ（#2609）。セグメントの矩形は島の枠の内側へ縦に
+    /// 縮めてあるため、クリック判定の縦はこちら（帯全体）で見る。
+    pub client_height: i32,
     /// ヘッダー帯へ Mica を延長できているか（#822）。true のとき背景を塗らずグラスを残し、
     /// テキストをアルファ付き（`DrawThemeTextEx`）で描く。false（非対応 OS）では従来どおり
     /// 不透明背景＋通常テキスト。
@@ -80,6 +86,7 @@ impl BreadcrumbState {
             layouts: Vec::new(),
             overflow_rect: None,
             hover: WindowHoverFade::new(super::HOVER_FADE_TIMER_ID),
+            field_hover: WindowHoverFade::new(super::FIELD_HOVER_FADE_TIMER_ID),
             pending_chevron: None,
             pressed: None,
             right_pressed: None,
@@ -88,6 +95,7 @@ impl BreadcrumbState {
             colors: BreadcrumbColors::default(),
             tracking_mouse: false,
             client_width: 0,
+            client_height: 0,
             mica_active: false,
             last_a11y: BarSignature::default(),
         }

@@ -159,6 +159,12 @@ pub struct BreadcrumbColors {
     pub hover_stroke: COLORREF,
     /// ハイコントラスト配色か。真のとき角丸を落とし、hover / pressed を塗りではなく枠で描く。
     pub high_contrast: bool,
+    /// 入力欄の島（#2609）の不透明な地。編集時の COMBOBOX・DriveBar の島と同じ `input_field_fill`。
+    pub field_bg: COLORREF,
+    /// 帯全体に hover したときの島の地。ハイコントラストでは面を変えず [`field_bg`](Self::field_bg) と同値。
+    pub field_hover_bg: COLORREF,
+    /// 入力欄の島の 1px 枠。
+    pub field_border: COLORREF,
 }
 
 impl Default for BreadcrumbColors {
@@ -169,9 +175,9 @@ impl Default for BreadcrumbColors {
 
 /// DriveBar（#832）描画用カラーセット。
 ///
-/// Mica 帯上の「不透明の島」として描くため、帯（`solid_background_base`）より一段前に
-/// 出るコンテンツレイヤー色（`layer_fill_default`）でフィールドを塗り、`control_stroke` の
-/// 1px 枠で縁取る。文字はコンボの選択値なので主要テキスト、シェブロンは一段弱い補助色。
+/// Mica 帯上の「不透明の島」として描くため、帯（`solid_background_base`）と区別できる
+/// 入力欄の面（`input_field_fill`。アドレスバーの島・編集時の COMBOBOX と共通, #2609）で
+/// フィールドを塗り、`control_stroke` の 1px 枠で縁取る。文字はコンボの選択値なので主要テキスト、シェブロンは一段弱い補助色。
 #[derive(Debug, Clone, Copy)]
 pub struct DriveBarColors {
     /// 帯の地（島の外周）。非 Mica 時のみ使う。Mica 時は塗らずグラスを残すため島の外は透過。
@@ -205,9 +211,11 @@ impl DriveBarColors {
     pub fn from_tokens(tokens: &ColorTokens) -> Self {
         Self {
             band_bg: tokens.solid_background_base,
-            field_bg: tokens.layer_fill_default,
-            // 島の上での hover はコマンドバーの hover と同じ subtle 表現に揃える。
-            field_hover_bg: tokens.subtle_fill_secondary,
+            // アドレスバーの島・編集時の COMBOBOX と同じ面（#2609）。
+            field_bg: tokens.input_field_fill,
+            // 島の上での hover はコマンドバーの hover と同じ subtle 表現を、島の面の上へ
+            // 合成した値（地へ合成済みの値だとダークで島より暗くなる, #2609）。
+            field_hover_bg: tokens.input_field_hover_fill,
             field_border: tokens.control_stroke_default,
             text_color: tokens.text_primary,
             chevron_color: tokens.text_secondary,
@@ -242,11 +250,24 @@ impl BreadcrumbColors {
             // 帯はアドレスバー（COMBOBOX）と入れ替わるため、同じ面色に乗る
             bg: tokens.solid_background_base,
             text_color: tokens.text_primary,
-            hover_bg: tokens.subtle_fill_secondary,
-            pressed_bg: tokens.subtle_fill_tertiary,
+            // セグメントのバックプレートは島の上に載る（#2609）ので、島の面へ合成した値を使う。
+            hover_bg: tokens.input_field_hover_fill,
+            pressed_bg: tokens.input_field_pressed_fill,
             chevron_color: tokens.text_secondary,
             hover_stroke: tokens.hover_stroke,
             high_contrast: tokens.high_contrast,
+            field_bg: tokens.input_field_fill,
+            // HC は面を塗り替えず枠で示す（面の中間色が作れない）。
+            field_hover_bg: if tokens.high_contrast {
+                tokens.input_field_fill
+            } else {
+                crate::presentation::motion::lerp_color(
+                    tokens.input_field_fill,
+                    tokens.input_field_hover_fill,
+                    0.5,
+                )
+            },
+            field_border: tokens.control_stroke_default,
         }
     }
 }
@@ -833,6 +854,96 @@ mod tests {
                 "{color:?} がハイコントラストで色を返している"
             );
         }
+    }
+
+    /// 入力欄の上の hover／押下は、島の面から「明暗の手前側」へ寄る（#2609）。ライトは面より
+    /// 暗く、ダークは面より明るい。地へ合成済みの `subtle_fill_*` を島へ載せると、ダークで島より
+    /// 暗い穴になって向きが反転する（セルフレビューの指摘）。DriveBar もこの値を共有する。
+    #[test]
+    fn hover_on_input_fields_moves_away_from_the_field_in_the_right_direction() {
+        fn luma(c: COLORREF) -> u32 {
+            let v = c.0;
+            (v & 0xFF) + ((v >> 8) & 0xFF) + ((v >> 16) & 0xFF)
+        }
+        for is_dark in [false, true] {
+            let tokens = ColorTokens::new(is_dark, AccentColors::DEFAULT);
+            let crumb = BreadcrumbColors::from_tokens(&tokens);
+            let drive = DriveBarColors::from_tokens(&tokens);
+            let field = luma(tokens.input_field_fill);
+            for (name, c) in [
+                ("crumb.hover_bg", crumb.hover_bg),
+                ("crumb.pressed_bg", crumb.pressed_bg),
+                ("crumb.field_hover_bg", crumb.field_hover_bg),
+                ("drive.field_hover_bg", drive.field_hover_bg),
+            ] {
+                let v = luma(c);
+                if is_dark {
+                    assert!(v > field, "ダークの {name} が島より暗い: {:#08x}", c.0);
+                } else {
+                    assert!(v < field, "ライトの {name} が島より明るい: {:#08x}", c.0);
+                }
+            }
+        }
+    }
+
+    /// ヘッダーの入力欄 3 か所（パンくずの島・編集時の EDIT・DriveBar）が同じ面を共有する
+    /// こと（#2609）。1 か所だけ別のトークンへ戻すと、パンくず ⇄ 編集の切り替えや隣の島との
+    /// 並びで面の色が食い違う。
+    #[test]
+    fn header_input_fields_share_one_fill() {
+        for is_dark in [false, true] {
+            let tokens = ColorTokens::new(is_dark, AccentColors::DEFAULT);
+            let crumb = BreadcrumbColors::from_tokens(&tokens);
+            let drive = DriveBarColors::from_tokens(&tokens);
+            assert_eq!(crumb.field_bg, tokens.input_field_fill, "is_dark={is_dark}");
+            assert_eq!(drive.field_bg, tokens.input_field_fill, "is_dark={is_dark}");
+        }
+        // 実測した COMBOBOX の面（ライト #FFFFFF / ダーク #383838）。
+        let light = ColorTokens::new(false, AccentColors::DEFAULT);
+        let dark = ColorTokens::new(true, AccentColors::DEFAULT);
+        assert_eq!(light.input_field_fill, COLORREF(0x00FF_FFFF));
+        assert_eq!(dark.input_field_fill, COLORREF(0x0038_3838));
+    }
+
+    /// パンくずの入力欄の島（#2609）は帯・hover の面と区別でき、枠は面と区別できること。
+    #[test]
+    fn breadcrumb_colors_field_differs_from_band() {
+        for is_dark in [false, true] {
+            let c =
+                BreadcrumbColors::from_tokens(&ColorTokens::new(is_dark, AccentColors::DEFAULT));
+            assert_ne!(c.field_bg, c.bg, "is_dark={is_dark}: 島が帯に同化している");
+            assert_ne!(
+                c.field_border, c.field_bg,
+                "is_dark={is_dark}: 枠が面に沈む"
+            );
+            assert_ne!(
+                c.field_hover_bg, c.field_bg,
+                "is_dark={is_dark}: hover で面が変わらない"
+            );
+            assert_ne!(
+                c.field_hover_bg, c.hover_bg,
+                "is_dark={is_dark}: hover が帯の hover と同値"
+            );
+        }
+    }
+
+    /// ハイコントラストの島はシステム色そのもの（枠 = WindowText、面 = Window）。
+    /// `Theme::new` は実機の HC を読むので、トークンを直接組む。
+    #[test]
+    fn breadcrumb_colors_high_contrast_field_uses_system_colors() {
+        let sys = SystemColors {
+            window: COLORREF(0x00_10_20_30),
+            window_text: COLORREF(0x00_FF_FF_FF),
+            highlight: COLORREF(0x00_FF_EB_1A),
+            highlight_text: COLORREF(0x00_00_00_00),
+            gray_text: COLORREF(0x00_3F_F2_3F),
+            hotlight: COLORREF(0x00_00_FF_FF),
+        };
+        let c = BreadcrumbColors::from_tokens(&ColorTokens::high_contrast(sys));
+        assert!(c.high_contrast);
+        assert_eq!(c.field_border, sys.window_text);
+        assert_eq!(c.field_bg, sys.window);
+        assert_eq!(c.field_hover_bg, c.field_bg, "HC は面を塗り替えない");
     }
 
     /// タブの色帯（#1437）はライト/ダークで実効色が異なる。

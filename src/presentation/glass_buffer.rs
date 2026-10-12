@@ -108,6 +108,23 @@ impl GlassBuffer {
         self.mem_dc
     }
 
+    /// テスト用: バッファの (x, y) の BGRA を読む。
+    ///
+    /// # Safety
+    /// `(x, y)` がバッファ内であること。
+    #[cfg(test)]
+    pub(crate) unsafe fn pixel_for_test(&self, x: i32, y: i32) -> (u8, u8, u8, u8) {
+        let off = ((y * self.width + x) * 4) as usize;
+        unsafe {
+            (
+                *self.bits.add(off),
+                *self.bits.add(off + 1),
+                *self.bits.add(off + 2),
+                *self.bits.add(off + 3),
+            )
+        }
+    }
+
     /// `rect`（角丸半径 `radius`）の内側の全ピクセルのアルファを 255 にして不透明化する。
     ///
     /// GDI（`FillRect` / `DrawTextW`）の `HDC` 経由描画は 32bpp DIB のアルファを書かず 0 のまま
@@ -286,15 +303,7 @@ mod tests {
 
     /// バッファの (x, y) の BGRA を読む。
     unsafe fn pixel(buf: &GlassBuffer, x: i32, y: i32) -> (u8, u8, u8, u8) {
-        let off = ((y * buf.width + x) * 4) as usize;
-        unsafe {
-            (
-                *buf.bits.add(off),
-                *buf.bits.add(off + 1),
-                *buf.bits.add(off + 2),
-                *buf.bits.add(off + 3),
-            )
-        }
+        unsafe { buf.pixel_for_test(x, y) }
     }
 
     const RED: COLORREF = COLORREF(0x00_00_00_FF);

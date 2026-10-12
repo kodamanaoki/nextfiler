@@ -305,6 +305,13 @@ const LIST_HOVER_FILL_DARK: u32 = 0x4D4D4D;
 /// キーボードフォーカス行の 1px 実線枠。
 const FOCUS_STROKE_LIGHT: u32 = 0x000000;
 const FOCUS_STROKE_DARK: u32 = 0xC3C3C3;
+/// ヘッダーの入力欄（アドレスバー・DriveBar, #2609）の面。編集モードで表に出るシステム
+/// COMBOBOX のテーマが描く面に合わせる（144dpi の画面 BitBlt で実測）: ライトは既定テーマの
+/// `#FFFFFF`、ダークは `DarkMode_CFD` テーマの `#383838`。自前描画の島をこれとそろえないと、
+/// パンくず ⇄ 編集の切り替えで面の色が跳ぶ（COMBOBOX の EDIT 外周 2px はテーマが塗り、
+/// `WM_CTLCOLOR*` では変えられない）。
+const INPUT_FIELD_FILL_LIGHT: u32 = 0xFFFFFF;
+const INPUT_FIELD_FILL_DARK: u32 = 0x383838;
 
 /// インクリメンタルサーチの一致範囲を塗る不透明マーカー色（#1469）。文字色は変えず、この上に
 /// 通常どおり文字を描く。ライトは淡黄、ダークは白文字でも読める暗い琥珀。
@@ -358,6 +365,19 @@ pub struct ColorTokens {
     pub control_stroke_on_layer: COLORREF,
     /// 区切り線（ヘッダー下辺・列境界・タブ下辺）。
     pub divider_stroke_default: COLORREF,
+    /// ヘッダーの入力欄（アドレスバーのパンくず・編集時の EDIT・DriveBar, #2609）の面。
+    /// 編集モードのシステム COMBOBOX の面と同じ値で、3 か所がこの 1 本を共有する。
+    pub input_field_fill: COLORREF,
+    /// 入力欄の上の hover（パンくずのセグメント・DriveBar の島）。[`subtle_fill_secondary`]
+    /// と同じ半透明値を、地（base）でなく [`input_field_fill`] の上へ合成したもの。地へ合成済みの
+    /// 値をそのまま島へ載せると、ダークでは島（#383838）より暗い穴になり hover の向きが反転する。
+    ///
+    /// [`subtle_fill_secondary`]: Self::subtle_fill_secondary
+    /// [`input_field_fill`]: Self::input_field_fill
+    pub input_field_hover_fill: COLORREF,
+    /// 入力欄の上の押下（パンくずのセグメント）。`SubtleFillColorTertiary` を
+    /// [`input_field_fill`](Self::input_field_fill) の上へ合成したもの。
+    pub input_field_pressed_fill: COLORREF,
     /// 破棄・失敗の強調色（`SystemFillColorCritical`）。
     pub system_fill_critical: COLORREF,
     /// 成功の強調色（`SystemFillColorSuccess`）。
@@ -475,6 +495,11 @@ impl ColorTokens {
             LIST_SELECTION_INACTIVE_LIGHT
         };
         let tree_selection_rgb = composite_rgb(subtle_secondary, layer_rgb);
+        let input_field_rgb = if is_dark {
+            INPUT_FIELD_FILL_DARK
+        } else {
+            INPUT_FIELD_FILL_LIGHT
+        };
         let tree_selection_inactive_rgb = composite_rgb(
             if is_dark {
                 SUBTLE_TERTIARY_DARK
@@ -617,6 +642,16 @@ impl ColorTokens {
             // 交互行色（#1430）。ツリー選択と同じく一覧の面の上に載るので、下地はレイヤー色。
             list_alternating_fill: composite(subtle_secondary, layer_rgb),
             focus_stroke,
+            input_field_fill: to_colorref(input_field_rgb),
+            input_field_hover_fill: composite(subtle_secondary, input_field_rgb),
+            input_field_pressed_fill: composite(
+                if is_dark {
+                    SUBTLE_TERTIARY_DARK
+                } else {
+                    SUBTLE_TERTIARY_LIGHT
+                },
+                input_field_rgb,
+            ),
             // hover は淡色バックプレートで示すので枠線は使わない。ハイコントラストで初めて
             // 意味を持つトークンなので、ここではフォーカス枠と同値の無害な値を入れておく。
             hover_stroke: focus_stroke,
@@ -694,6 +729,11 @@ impl ColorTokens {
             // `None` を返す）。ここは hover の面と同じく地と同色＝塗っても何も出ない値を置く。
             list_alternating_fill: sys.window,
             focus_stroke: sys.window_text,
+            // 編集時の COMBOBOX はハイコントラストでシステム色の `COLOR_WINDOW` で描かれる。
+            input_field_fill: sys.window,
+            // hover／押下は面でなく枠で示す（#905）ので、面は地のまま。
+            input_field_hover_fill: sys.window,
+            input_field_pressed_fill: sys.window,
             hover_stroke: sys.hotlight,
             tree_selection_fill: sys.highlight,
             tree_selection_hover_fill: sys.highlight,
@@ -1059,7 +1099,7 @@ mod tests {
             sys.gray_text,
             sys.hotlight,
         ];
-        let tokens: [(&str, COLORREF); 26] = [
+        let tokens: [(&str, COLORREF); 29] = [
             ("solid_background_base", t.solid_background_base),
             ("layer_fill_default", t.layer_fill_default),
             ("text_primary", t.text_primary),
@@ -1089,6 +1129,9 @@ mod tests {
             ("focus_stroke", t.focus_stroke),
             ("hover_stroke", t.hover_stroke),
             ("tree_selection_fill", t.tree_selection_fill),
+            ("input_field_fill", t.input_field_fill),
+            ("input_field_hover_fill", t.input_field_hover_fill),
+            ("input_field_pressed_fill", t.input_field_pressed_fill),
         ];
         for (name, value) in tokens {
             assert!(

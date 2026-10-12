@@ -168,6 +168,10 @@ pub mod layout {
     pub const BREADCRUMB_CHEVRON_SIZE: i32 = 16;
     /// hover バックプレートの角丸半径。リスト/ツリーの選択（#675）と同じ 2px。
     pub const BREADCRUMB_CORNER_RADIUS: i32 = 2;
+    /// 入力欄の島（#2609）の角丸半径。DriveBar の島（`DRIVE_BAR_CORNER_RADIUS`）と同値。
+    pub const BREADCRUMB_FIELD_RADIUS: i32 = 4;
+    /// 島の枠 1px + 余白 1px。セグメントを縦方向へ内側へ寄せる論理 px。
+    pub const BREADCRUMB_FIELD_INSET: i32 = 2;
 
     // Tree View
     pub const MAX_PATH_BUFFER_SIZE: usize = windows::Win32::Foundation::MAX_PATH as usize;

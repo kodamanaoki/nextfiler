@@ -127,6 +127,41 @@ impl MainWindowLayout {
         unsafe { Self::layout_content(&mut hdwp, state, width, height, header_height, sb_height) };
 
         let _ = unsafe { EndDeferWindowPos(hdwp) };
+
+        // COMBOBOX の高さは配置の確定（`EndDeferWindowPos`）で決まるので、パンくずはその後で
+        // 合わせる（#2609）。
+        Self::sync_breadcrumb_height(state, width);
+    }
+
+    /// パンくずバーを、編集モードで入れ替わる COMBOBOX の可視部と同じ高さで置き直す（#2609）。
+    ///
+    /// **COMBOBOX の可視部は `CB_SETITEMHEIGHT` の指定値どおりにならない。** 配置中は
+    /// 指定値＋枠（144dpi で 39＋6＝45）を返すが、`EndDeferWindowPos` の確定とフォントの
+    /// 差し替え（`WM_SETFONT`）で文字の高さ由来の値（32＋6＝38）へ戻る（実測）。そのため
+    /// 確定後に実寸を読む。呼び出し元はレイアウトの末尾と、アドレスバーのフォントを差し替える
+    /// テーマ適用（`apply_theme_all`）の 2 つ。同じ矩形でも配置とレイアウト計算を引き直す
+    /// （どちらも呼び出しの頻度が低く、比較で省く手間に見合わない）。
+    pub(crate) fn sync_breadcrumb_height(state: &mut WindowState, width: i32) {
+        let theme = &state.ui.theme_state.theme;
+        let ab_height = theme.scale(layout::ADDRESS_BAR_HEIGHT - layout::ADDRESS_BAR_INNER_TRIM);
+        let side_margin = theme.scale(layout::SIDE_MARGIN);
+        let ab_y = theme.scale(layout::TOP_MARGIN);
+        let dpi = theme.dpi;
+        let visible = state
+            .ui
+            .ui_components
+            .address_bar
+            .as_ref()
+            .and_then(|ab| ab.visible_height());
+        if let Some(bc) = &mut state.ui.ui_components.breadcrumb_bar {
+            bc.set_dpi(dpi);
+            bc.resize(
+                side_margin,
+                ab_y,
+                width - side_margin * 2,
+                breadcrumb_height(ab_height, visible),
+            );
+        }
     }
 
     unsafe fn layout_header(hdwp: &mut HDWP, state: &mut WindowState, width: i32) -> i32 {
@@ -170,16 +205,9 @@ impl MainWindowLayout {
             };
         }
 
-        // 1b. Breadcrumb Bar（#676）
-        // アドレスバーと同じ矩形に重ねる。COMBOBOX は指定高さがドロップダウン全体の高さに
-        // なるため実際の可視部は set_item_height で決まるが、パンくずは自前ウィンドウなので
-        // ここで指定する高さがそのまま帯の高さになる（＝ab_height を渡す）。
+        // 1b. Breadcrumb Bar（#676）はアドレスバーと同じ矩形に重ねる。高さを COMBOBOX の
+        // 実寸に合わせるため、配置の確定後に [`Self::sync_breadcrumb_height`] で置く（#2609）。
         // どちらを表示するかは OmnibarMode が決めるため、ここでは可視状態に触れない。
-        let dpi = theme.dpi;
-        if let Some(bc) = &mut state.ui.ui_components.breadcrumb_bar {
-            bc.set_dpi(dpi);
-            bc.resize(side_margin, ab_y, width - side_margin * 2, ab_height);
-        }
 
         // 2. Toolbar（#1505 で表示/非表示）
         //
@@ -557,9 +585,28 @@ impl MainWindowLayout {
     }
 }
 
+/// パンくずバーの高さ（#2609）。COMBOBOX の可視部の実高さがあればそれに合わせ、行の高さ
+/// （`ab_height`）を超える値は行からはみ出さないよう切り詰める。取れなければ行の高さ。
+fn breadcrumb_height(ab_height: i32, combo_visible: Option<i32>) -> i32 {
+    combo_visible
+        .filter(|&h| h > 0)
+        .map_or(ab_height, |h| h.min(ab_height))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn breadcrumb_height_follows_the_combobox_visible_height() {
+        // 144dpi の実測（39 指定で可視部 38）。島の下端を COMBOBOX とそろえる。
+        assert_eq!(breadcrumb_height(39, Some(38)), 38);
+        // 取れないときは行の高さ。
+        assert_eq!(breadcrumb_height(39, None), 39);
+        assert_eq!(breadcrumb_height(39, Some(0)), 39);
+        // 行より高い COMBOBOX（大きいフォント）でも帯の下の行へはみ出さない。
+        assert_eq!(breadcrumb_height(39, Some(45)), 39);
+    }
 
     /// ツールバーを隠す対象に DriveBar が入っていること（#1505）。
     ///

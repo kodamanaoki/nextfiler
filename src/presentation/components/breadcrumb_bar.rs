@@ -11,7 +11,8 @@
 use crate::presentation::breadcrumb::BreadcrumbSegment;
 use crate::presentation::components::specs::BreadcrumbBarOperation;
 use crate::presentation::constants::layout::{
-    BREADCRUMB_CHEVRON_SIZE, BREADCRUMB_SEGMENT_PADDING, BREADCRUMB_SIDE_PADDING,
+    BREADCRUMB_CHEVRON_SIZE, BREADCRUMB_FIELD_INSET, BREADCRUMB_FIELD_RADIUS,
+    BREADCRUMB_SEGMENT_PADDING, BREADCRUMB_SIDE_PADDING,
 };
 use crate::presentation::theme::Theme;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
@@ -40,8 +41,11 @@ use state::{BreadcrumbState, SegmentLayout};
 /// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
 const CLASS_NAME: windows::core::PCWSTR = w!("NextFilerBreadcrumbBar");
 
-/// hover のフェード（#682）を進める `SetTimer` の ID。この帯が張る唯一のタイマー。
+/// hover のフェード（#682）（セグメント単位）を進める `SetTimer` の ID。
 const HOVER_FADE_TIMER_ID: usize = 1;
+
+/// 帯全体の hover（島の面, #2609）のフェードを進める `SetTimer` の ID。
+const FIELD_HOVER_FADE_TIMER_ID: usize = 2;
 
 /// DPI 換算した帯の左右余白。
 fn side_padding(dpi: u32) -> i32 {
@@ -61,6 +65,24 @@ fn chevron_glyph_size(dpi: u32) -> i32 {
 /// 省略記号（…）に確保する幅。
 fn overflow_mark_width(dpi: u32) -> i32 {
     BREADCRUMB_CHEVRON_SIZE * dpi as i32 / 96
+}
+
+/// 入力欄の島（#2609）の矩形と角丸半径（px）。
+///
+/// 島はクライアント全面（編集モードの COMBOBOX と同じ矩形）。ハイコントラスト（#905）では
+/// 角丸を落とす。
+fn field_layout(client: RECT, dpi: u32, high_contrast: bool) -> (RECT, i32) {
+    let radius = if high_contrast {
+        0
+    } else {
+        BREADCRUMB_FIELD_RADIUS * dpi as i32 / 96
+    };
+    (client, radius)
+}
+
+/// 島の枠 1px + 余白 1px ぶんの縦の内側寄せ（px）。最低 2px。
+fn field_inset(dpi: u32) -> i32 {
+    (BREADCRUMB_FIELD_INSET * dpi as i32 / 96).max(2)
 }
 
 pub struct BreadcrumbBar {
@@ -184,6 +206,9 @@ impl BreadcrumbBar {
                 WM_TIMER if wparam.0 == HOVER_FADE_TIMER_ID => {
                     event_handler::on_hover_fade_tick(&mut *state_ptr, window)
                 }
+                WM_TIMER if wparam.0 == FIELD_HOVER_FADE_TIMER_ID => {
+                    event_handler::on_field_hover_fade_tick(&mut *state_ptr, window)
+                }
                 WM_LBUTTONDOWN => {
                     event_handler::handle_lbutton_down(&mut *state_ptr, window, lparam)
                 }
@@ -237,6 +262,11 @@ impl BreadcrumbBar {
         let pad = BREADCRUMB_SEGMENT_PADDING * dpi as i32 / 96;
         let chevron_w = chevron_cell_width(dpi);
         let height = self.client_height();
+        self.state.client_height = height;
+        // 島の枠より内側へ収める縦範囲。クリック判定の縦は矩形でなく帯全体（`client_height`）で
+        // 見る（event_handler）ので、枠の位置のクリックも従来どおり効く。
+        let inset = field_inset(dpi);
+        let (top, bottom) = (inset, height - inset);
 
         // セグメント幅（バックプレート込み）を先に測る
         let seg_widths: Vec<i32> = self
@@ -272,9 +302,9 @@ impl BreadcrumbBar {
         if overflowed {
             self.state.overflow_rect = Some(RECT {
                 left: side,
-                top: 0,
+                top,
                 right: side + overflow_mark_width(dpi),
-                bottom: height,
+                bottom,
             });
             cursor_x += overflow_mark_width(dpi);
         }
@@ -289,15 +319,15 @@ impl BreadcrumbBar {
             // DT_END_ELLIPSIS が働かず、ただ切れた表示になる。
             let segment_rect = RECT {
                 left: cursor_x,
-                top: 0,
+                top,
                 right: (cursor_x + seg_w).min(right_limit),
-                bottom: height,
+                bottom,
             };
             let text_rect = RECT {
                 left: segment_rect.left + pad,
-                top: 0,
+                top,
                 right: segment_rect.right - pad,
-                bottom: height,
+                bottom,
             };
             cursor_x = segment_rect.right;
 
@@ -307,9 +337,9 @@ impl BreadcrumbBar {
             let chevron_rect = {
                 let r = RECT {
                     left: cursor_x,
-                    top: 0,
+                    top,
                     right: (cursor_x + chevron_w).min(right_limit),
-                    bottom: height,
+                    bottom,
                 };
                 cursor_x = r.right;
                 (r.right > r.left).then_some(r)
@@ -451,6 +481,7 @@ impl Drop for BreadcrumbBar {
     fn drop(&mut self) {
         // 進行中の hover フェード（#682）のタイマーを落とす。
         self.state.hover.stop(self.handle);
+        self.state.field_hover.stop(self.handle);
         unsafe {
             // 破棄後に wnd_proc が dangling な state を触らないよう、先に切り離す
             SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);
@@ -506,6 +537,109 @@ mod tests {
         );
         // ラベル矩形も内側。ここが実測幅のままだと DT_END_ELLIPSIS が効かず切れるだけになる
         assert!(layout.text_rect.right <= right_limit(&bar));
+    }
+
+    #[test]
+    fn field_layout_scales_radius_and_drops_it_in_high_contrast() {
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 300,
+            bottom: 30,
+        };
+        for (dpi, radius) in [(96, 4), (144, 6), (192, 8)] {
+            let (rect, r) = field_layout(client, dpi, false);
+            assert_eq!(r, radius, "dpi={dpi}");
+            assert_eq!(
+                (rect.left, rect.top, rect.right, rect.bottom),
+                (0, 0, 300, 30),
+                "島はクライアント全面"
+            );
+            // HC は角丸なし（形で区別する, #905）。
+            assert_eq!(field_layout(client, dpi, true).1, 0, "dpi={dpi} HC");
+        }
+    }
+
+    #[test]
+    fn segment_rects_stay_inside_the_field_border() {
+        // 枠 1px + 余白 1px より内側に収まること。外へ出ると島の枠を塗りつぶす。
+        // 狭い幅は省略（overflow）が出る。
+        for dpi in [96u32, 144, 192] {
+            for width in [1000, 240] {
+                let mut bar = make_bar(width);
+                bar.state.dpi = dpi;
+                bar.state.segments = vec![
+                    seg("ドライブ"),
+                    seg("C:\\"),
+                    seg("とても長いフォルダー名です"),
+                    seg("さらに長い現在のフォルダー名"),
+                ];
+                bar.recompute_layout();
+                if width == 240 {
+                    assert!(
+                        bar.state.overflow_rect.is_some(),
+                        "省略ケースになっていない"
+                    );
+                }
+                let height = bar.client_height();
+                let inset = field_inset(dpi);
+                assert!(inset >= 2);
+                let mut rects: Vec<RECT> = bar.state.overflow_rect.into_iter().collect();
+                for l in &bar.state.layouts {
+                    rects.push(l.segment_rect);
+                    rects.push(l.text_rect);
+                    rects.extend(l.chevron_rect);
+                }
+                assert!(!rects.is_empty());
+                for r in rects {
+                    assert!(
+                        r.top >= inset,
+                        "dpi={dpi} w={width} top={} < {inset}",
+                        r.top
+                    );
+                    assert!(
+                        r.bottom <= height - inset,
+                        "dpi={dpi} w={width} bottom={} > {}",
+                        r.bottom,
+                        height - inset
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hit_test_ignores_the_vertical_inset() {
+        // 矩形が縦に内側へ寄っても、枠の位置（縦の端）のクリックは Blank にならない。
+        // Blank になると編集モードへ入る。
+        let mut bar = make_bar(1000);
+        bar.state.segments = vec![seg("ドライブ"), seg("C:\\")];
+        bar.recompute_layout();
+        let r = bar.state.layouts[0].segment_rect;
+        for y in [0, r.top - 1, r.bottom, bar.client_height() - 1] {
+            let pt = POINT {
+                x: (r.left + r.right) / 2,
+                y,
+            };
+            assert_eq!(
+                event_handler::hit_zone_for_test(&bar.state, pt),
+                state::HitZone::Segment(0),
+                "y={y}"
+            );
+        }
+        // 帯の外（キャプチャ中に外で離した位置）は Blank のまま。セグメントと同じ列でも
+        // 押下と食い違う＝誤クリック扱いになることが、離上で移動しないことの前提。
+        for y in [-1, -40, bar.client_height(), bar.client_height() + 200] {
+            let pt = POINT {
+                x: (r.left + r.right) / 2,
+                y,
+            };
+            assert_eq!(
+                event_handler::hit_zone_for_test(&bar.state, pt),
+                state::HitZone::Blank,
+                "y={y}"
+            );
+        }
     }
 
     #[test]

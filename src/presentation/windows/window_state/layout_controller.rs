@@ -273,13 +273,15 @@ impl LayoutController {
         // Address Bar
         let is_dark = state.ui.theme_state.theme.get_current_mode()
             == crate::presentation::theme::ThemeMode::Dark;
-        let ab_text = state.ui.theme_state.theme.colors().text_primary;
-        let ab_bg = state.ui.theme_state.theme.colors().layer_fill_default;
+        // 編集時の地はパンくずの島（#2609）と同じ導出から取る。2 か所で別々に選ぶと、片方だけ
+        // 直したときに編集モードへの切り替えで面の色が跳ぶ。HC はシステム既定の描画に任せる。
+        let crumb = state.ui.theme_state.theme.breadcrumb_colors();
+        let ab_field = (!crumb.high_contrast).then_some((crumb.text_color, crumb.field_bg));
         if let Some(ab) = &state.ui.ui_components.address_bar {
             ab.apply_font(ui_font);
-            // COMBOBOX をダークテーマへ追随させる（#833）。非クライアントは DarkMode_CFD、
+            // COMBOBOX をテーマへ追随させる（#833）。非クライアントは DarkMode_CFD、
             // EDIT／ドロップダウンのクライアント背景・文字色はサブクラスの WM_CTLCOLOR* で与える。
-            ab.apply_dark_mode(is_dark, ab_text, ab_bg);
+            ab.apply_field_theme(is_dark, ab_field);
         }
 
         // ヘッダー帯の Mica 実効可否（#822 / #833）。OS 受理可否は上で確定済みだが、Omnibar
@@ -293,6 +295,18 @@ impl LayoutController {
             bc.apply_theme(&state.ui.theme_state.theme, ui_font);
             bc.set_dpi(state.ui.theme_state.theme.dpi);
             bc.set_mica_active(mica_active);
+        }
+        // 上の `apply_font`（`WM_SETFONT`）で COMBOBOX の可視部の高さが変わるので、パンくずの
+        // 島をそれに合わせ直す（#2609）。レイアウトを引き直さない呼び出し元もあるため、ここで行う。
+        {
+            let mut rect = RECT::default();
+            unsafe {
+                let _ = GetClientRect(window, &mut rect);
+            }
+            crate::presentation::windows::main_window_layout::MainWindowLayout::sync_breadcrumb_height(
+                state,
+                rect.right - rect.left,
+            );
         }
 
         // Command Bar (includes DriveBar)

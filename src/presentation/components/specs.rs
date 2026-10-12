@@ -1005,9 +1005,20 @@ pub trait AddressBarOperation {
     fn edit_changed_by_user(&self) -> bool {
         true
     }
-    /// システム COMBOBOX をダークモードへ追随させる（#833）。テーマ適用時に呼ばれる。
+    /// システム COMBOBOX をテーマへ追随させる（#833）。テーマ適用時に呼ばれる。
+    ///
+    /// `is_dark` は非クライアント（枠・ドロップダウンボタン）のダーク化、`field` は EDIT／リストの
+    /// （文字色, 地の色）。`field` はライトでも渡し、編集時の地をパンくずの島（#2609）と同じ色に
+    /// そろえる。`None`（ハイコントラスト）はシステム既定の描画に任せる。
     /// デフォルトは何もしない（テストモック等の後方互換）。
-    fn apply_dark_mode(&self, _is_dark: bool, _text: COLORREF, _bg: COLORREF) {}
+    fn apply_field_theme(&self, _is_dark: bool, _field: Option<(COLORREF, COLORREF)>) {}
+
+    /// 選択フィールド（可視部）の実高さ（px, #2609）。`CB_SETITEMHEIGHT` 後の COMBOBOX は
+    /// 指定値どおりの高さにならないため、重ねるパンくずの高さをこれに合わせて編集モードへの
+    /// 切り替えで跳ばないようにする。取れないときは `None`（デフォルト）。
+    fn visible_height(&self) -> Option<i32> {
+        None
+    }
     /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。既定 no-op。
     ///
     /// **ここだけは `SetWindowTextW` ではなく動的アノテーション**（`IAccPropServices`）で
