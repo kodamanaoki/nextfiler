@@ -16,56 +16,14 @@
 //! （サムネイル [`crate::infrastructure::thumbnail`] と同方針）。
 
 use crate::application::preview::{
-    self, MAX_HANDLER_SPILL_BYTES, MAX_IMAGE_BYTES, MetaReason, PreviewBitmap, PreviewCategory,
-    PreviewHandler, PreviewMeta, PreviewRequest, PreviewResolver, PreviewResult, PreviewText,
+    self, MAX_HANDLER_SPILL_BYTES, MAX_IMAGE_BYTES, MetaReason, PreviewCategory, PreviewHandler,
+    PreviewMeta, PreviewRequest, PreviewResolver, PreviewResult, PreviewText,
 };
 use crate::domain::error::AppError;
 use crate::infrastructure::registry::RegKey;
 use crate::infrastructure::temp_spill::spill_to_temp;
+use crate::infrastructure::wic_image::{ImageDecodeError, decode_image_to_dib};
 use std::io::Read;
-
-/// WIC でデコードした 32bpp DIB（`HBITMAP`）を所有し、Drop で `DeleteObject` する。
-///
-/// [`crate::infrastructure::thumbnail::GdiThumbBitmap`] と同型。ワーカースレッド → UI スレッドへ
-/// move で渡すため `Send`。所有権は一意（Clone 不可）で、落ちる全経路（キャンセル後破棄・差し替え）
-/// で解放されるためリークしない。
-#[derive(Debug)]
-struct WicPreviewBitmap {
-    hbitmap: windows::Win32::Graphics::Gdi::HBITMAP,
-    width: i32,
-    height: i32,
-}
-
-// SAFETY: `HBITMAP` は GDI のプロセスグローバルなハンドルで生成スレッドに束縛されない。所有権は
-// 本ラッパで一意化されており（Clone 不可・move のみ）、別スレッドでの `DeleteObject` も安全。
-//
-// 要求元: `PreviewBitmap: Send`（`src/application/preview.rs`）。`HBITMAP` は `*mut c_void` を
-// 包むので自動では `Send` にならない。許可リストは `tests/unsafe_send_sync_test.rs`。
-unsafe impl Send for WicPreviewBitmap {}
-
-impl PreviewBitmap for WicPreviewBitmap {
-    fn hbitmap(&self) -> isize {
-        self.hbitmap.0 as isize
-    }
-    fn width(&self) -> i32 {
-        self.width
-    }
-    fn height(&self) -> i32 {
-        self.height
-    }
-}
-
-impl Drop for WicPreviewBitmap {
-    fn drop(&mut self) {
-        if !self.hbitmap.0.is_null() {
-            unsafe {
-                let _ = windows::Win32::Graphics::Gdi::DeleteObject(
-                    windows::Win32::Graphics::Gdi::HGDIOBJ(self.hbitmap.0),
-                );
-            }
-        }
-    }
-}
 
 /// ネイティブプレビュー解決バックエンド。画像（WIC）とテキストをデコードする。
 pub struct NativePreviewResolver;
@@ -87,7 +45,7 @@ impl NativePreviewResolver {
         if more {
             return Ok(meta(request, MetaReason::TooLarge));
         }
-        match decode_image_to_dib(&bytes) {
+        match decode_image_to_dib(&bytes, None) {
             Ok(bitmap) => Ok(PreviewResult::Image(Box::new(bitmap))),
             // デコード後のピクセル数が上限超過（小さな圧縮入力でも巨大展開になり得る）。
             Err(ImageDecodeError::TooLarge) => Ok(meta(request, MetaReason::TooLarge)),
@@ -303,135 +261,6 @@ fn parse_clsid_string(s: &str) -> Option<u128> {
         return None;
     }
     u128::from_str_radix(&hex, 16).ok()
-}
-
-/// バイト列を WIC でデコードし、32bpp PBGRA のトップダウン DIB（`HBITMAP`）を生成する。
-///
-/// デコード後のピクセル総数の上限（幅 × 高さ）。入力バイト数（[`MAX_IMAGE_BYTES`]）だけでは
-/// 圧縮画像の**展開後**サイズを縛れないため、この上限で `CreateDIBSection` の確保量（× 4 バイト）を
-/// 抑える。40M ピクセル ≒ 160MB の DIB。超過はデコードせず [`ImageDecodeError::TooLarge`] とする。
-const MAX_IMAGE_PIXELS: u64 = 40_000_000;
-
-/// 画像デコードの失敗理由。`TooLarge`（展開後サイズ上限超過）と一般失敗を区別し、前者は
-/// メタ表示の `TooLarge`、後者は `DecodeFailed` へマップする。
-enum ImageDecodeError {
-    TooLarge,
-    Failed,
-}
-
-/// PBGRA（乗算済みアルファ）で持つことで、描画側は `AlphaBlend`（`AC_SRC_ALPHA`）でホスト背景へ
-/// 合成できる（透過 PNG 等が正しく重なる）。COM は呼び出しスレッドで STA 初期化済みが前提。
-fn decode_image_to_dib(bytes: &[u8]) -> Result<WicPreviewBitmap, ImageDecodeError> {
-    use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, HBITMAP, RGBQUAD,
-    };
-    use windows::Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
-    };
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-    use windows::Win32::UI::Shell::SHCreateMemStream;
-
-    // SAFETY: すべて COM 呼び出し。COM はワーカースレッドで STA 初期化済み。生成した各 COM
-    // オブジェクトは RAII（Drop で Release）され、`HBITMAP` は所有ラッパ `WicPreviewBitmap` へ
-    // 即格納して RAII 管理する。ピクセルコピー先は `CreateDIBSection` が確保した DIB メモリで、
-    // 幅 × 高さ × 4 バイトちょうどのスライスに対してのみ書き込む。
-    unsafe {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                .map_err(|_| ImageDecodeError::Failed)?;
-        let stream = SHCreateMemStream(Some(bytes)).ok_or(ImageDecodeError::Failed)?;
-        let decoder = factory
-            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
-            .map_err(|_| ImageDecodeError::Failed)?;
-        let frame = decoder.GetFrame(0).map_err(|_| ImageDecodeError::Failed)?;
-
-        // 32bpp PBGRA へフォーマット変換する（元がパレット/グレースケール/CMYK 等でも一律 BGRA に）。
-        let converter = factory
-            .CreateFormatConverter()
-            .map_err(|_| ImageDecodeError::Failed)?;
-        converter
-            .Initialize(
-                &frame,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeCustom,
-            )
-            .map_err(|_| ImageDecodeError::Failed)?;
-
-        let (mut w, mut h) = (0u32, 0u32);
-        converter
-            .GetSize(&mut w, &mut h)
-            .map_err(|_| ImageDecodeError::Failed)?;
-        if w == 0 || h == 0 {
-            return Err(ImageDecodeError::Failed);
-        }
-        // 展開後ピクセル数の実上限。小さな圧縮入力でも巨大な w × h を宣言でき、直後の
-        // `CreateDIBSection` が数 GB を確保してメモリ枯渇し得るため、ここで確定的に弾く。
-        if (w as u64) * (h as u64) > MAX_IMAGE_PIXELS {
-            return Err(ImageDecodeError::TooLarge);
-        }
-        // 過大な確保を防ぐガード（w*h*4 が usize/ i32 を溢れさせないこと）。上の上限を通っていれば
-        // 通常は溢れないが、防御的に確認する。
-        let (w_i32, h_i32) = (
-            i32::try_from(w).map_err(|_| ImageDecodeError::Failed)?,
-            i32::try_from(h).map_err(|_| ImageDecodeError::Failed)?,
-        );
-        let stride = (w as usize)
-            .checked_mul(4)
-            .ok_or(ImageDecodeError::Failed)?;
-        let buf_size = stride
-            .checked_mul(h as usize)
-            .ok_or(ImageDecodeError::Failed)?;
-
-        // トップダウン（biHeight を負に）32bpp DIB を作る。CreateDIBSection が確保したメモリへ
-        // WIC が直接ピクセルを書き込む。
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w_i32,
-                biHeight: -h_i32, // 負 = トップダウン
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
-            },
-            bmiColors: [RGBQUAD::default(); 1],
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let hbitmap: HBITMAP = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-            .map_err(|_| ImageDecodeError::Failed)?;
-        if bits.is_null() {
-            let _ = windows::Win32::Graphics::Gdi::DeleteObject(
-                windows::Win32::Graphics::Gdi::HGDIOBJ(hbitmap.0),
-            );
-            return Err(ImageDecodeError::Failed);
-        }
-
-        // DIB メモリへ直接コピー。失敗時は作成済み HBITMAP を破棄してから返す。
-        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, buf_size);
-        if converter
-            .CopyPixels(std::ptr::null(), stride as u32, dst)
-            .is_err()
-        {
-            let _ = windows::Win32::Graphics::Gdi::DeleteObject(
-                windows::Win32::Graphics::Gdi::HGDIOBJ(hbitmap.0),
-            );
-            return Err(ImageDecodeError::Failed);
-        }
-
-        Ok(WicPreviewBitmap {
-            hbitmap,
-            width: w_i32,
-            height: h_i32,
-        })
-    }
 }
 
 #[cfg(test)]

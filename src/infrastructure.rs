@@ -111,6 +111,7 @@ pub(crate) mod upload_config;
 pub mod user_command_launch;
 pub mod user_sid;
 pub mod webdav_filesystem;
+pub mod wic_image;
 pub mod win32_path;
 pub mod wsl_root_filesystem;
 pub mod xz_provider;

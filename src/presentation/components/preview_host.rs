@@ -2487,7 +2487,7 @@ unsafe fn rebuild_rotated(state: &mut HostState) -> bool {
 /// 気づかず、単体テストは 1 件も落ちなかった（並べ替えの純関数側は正しかったため）。
 ///
 /// 読む相手は 2 つしかなく、どちらも `biHeight` を負で作っている
-/// （`preview_resolver::decode_image_to_dib` と [`create_pbgra_dib`]）。ボトムアップの DIB を
+/// （`wic_image::decode_image_to_dib` と [`create_pbgra_dib`]）。ボトムアップの DIB を
 /// 渡されれば上下が逆に出るが、**判別できない以上「判別している」と書くほうが害が大きい。**
 ///
 /// 行の詰め物（`bmWidthBytes`）のほうは宣言から読む。32bpp では入らないが、決め打ちにすると
