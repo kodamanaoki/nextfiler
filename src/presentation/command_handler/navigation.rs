@@ -96,6 +96,11 @@ dispatch_commands! {
         NavigationController::sync_pane_path(state, window, false);
     }
 
+    // ===== 継続的パス同期（#1432）=====
+    menu::IDM_VIEW_NAV_SYNC => {
+        NavigationController::toggle_nav_sync(state, window);
+    }
+
     // ===== 2 ペインの表示内容の交換（#1393）=====
     menu::IDM_PANE_SWAP => {
         NavigationController::swap_pane_paths(state, window);

@@ -364,7 +364,7 @@ fn placeholder_for_content(has_content: bool, path: &VirtualPath) -> ViewPlaceho
 ///
 /// 件数は `..` を除いて数える（ステータスバーと同じ O(1) の数え方）。フィルター中に 0 件なら
 /// ビュー側が `EmptyFolder` よりフィルター由来のメッセージを優先するため、ここでは考慮不要。
-fn placeholder_for_displayed(
+pub(super) fn placeholder_for_displayed(
     tab: &crate::presentation::windows::window_state::tab::Tab,
 ) -> ViewPlaceholder {
     let Some(lv) = &tab.list_view else {
@@ -1970,6 +1970,44 @@ impl DirectoryListingController {
                 } else {
                     e
                 };
+                // 継続的パス同期（#1432）の追従が「反対側に対応するフォルダーが無い」で失敗した
+                // なら、エラーとしては知らせない（元の側の移動のたびに出る）。表示は元の場所へ
+                // 戻し、同期は保ったまま、追従しなかったことだけをトーストで伝える。権限・通信断
+                // など「無い」以外の失敗は、利用者が直す必要があるので従来どおり知らせる。
+                //
+                // ペイン間コマンド（同期・交換・もう一方で開く）の遷移が失敗したなら、辿り着かな
+                // かった場所を基準にしないよう、両ペインの実際の場所で基準点を取り直す（知らせ方は
+                // 通常の失敗のまま）。
+                use crate::presentation::windows::window_state::tab::NavSyncJobOrigin;
+                let mark = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
+                    .nav_sync_job
+                    .take_if(|mark| mark.job == job_id)
+                    .map(|mark| mark.origin);
+                if mark == Some(NavSyncJobOrigin::PaneCommand) {
+                    use crate::presentation::windows::window_state::NavigationController;
+                    NavigationController::rebase_nav_sync_to_current(state);
+                }
+                if mark == Some(NavSyncJobOrigin::Follow)
+                    && crate::presentation::utils::presence_from_app_error(&e).is_missing()
+                {
+                    Self::report_listing_failure_with(
+                        state,
+                        window,
+                        pane_idx,
+                        tab_idx,
+                        &requested_path,
+                        e,
+                        FailureNotice::PlaceholderOnly,
+                    );
+                    if let Some(toast) = &mut state.ui.toast_manager {
+                        toast.show(
+                            crate::presentation::components::toast_notification::ToastOptions::warning(
+                                crate::fl!("toast-nav-sync-missing"),
+                            ),
+                        );
+                    }
+                    return;
+                }
                 Self::report_listing_failure(state, window, pane_idx, tab_idx, &requested_path, e);
                 return;
             }
@@ -2020,6 +2058,15 @@ impl DirectoryListingController {
         // return する。印（`deferred_settle`）は上で落ちているので、そこで登録しないと二度と
         // 登録されない。
         Self::register_visited_location(state, pane_idx, tab_idx, kind);
+
+        // 継続的パス同期（#1432）。場所が確定したここが全ナビゲーションの完了の合流点なので、
+        // 反対ペインの追従はここから起こす（起点にするかの判定は呼び先）。早期確定
+        // （`early_committed`）の時点では起こさない——その後に列挙が失敗すると、元の側は
+        // 進んだまま反対側だけが動いた食い違いが残る。
+        {
+            use crate::presentation::windows::window_state::NavigationController;
+            NavigationController::follow_nav_sync(state, window, pane_idx, tab_idx, job_id, kind);
+        }
 
         // ドライブ記憶（#1350）。成功したのでこのジョブの退避印はもう使わない
         // （記憶先へたどり着けたので `root` へ戻す必要が無い）。

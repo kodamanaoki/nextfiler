@@ -61,6 +61,8 @@ enum StatusSegment {
     },
     /// 自動更新を一時停止中（#1375）。停止中だけ出す。
     AutoUpdatePaused,
+    /// 継続的パス同期（#1432）がオン。オンのときだけ出す。
+    NavSync,
     /// 即時フィルターの照合語を保持中（#1347）。保持中だけ、件数の直後に出す。
     HeldFilter {
         query: String,
@@ -129,6 +131,14 @@ fn build_status_segments(
         segments.push(StatusSegment::AutoUpdatePaused);
     }
     segments
+}
+
+/// 継続的パス同期（#1432）がオンのときだけ、末尾に [`StatusSegment::NavSync`] を足す。
+/// 自動更新の一時停止と同じくウィンドウ全体の状態なので、場所にまつわる区画の列を割らない。
+fn push_nav_sync_segment(segments: &mut Vec<StatusSegment>, nav_sync_on: bool) {
+    if nav_sync_on {
+        segments.push(StatusSegment::NavSync);
+    }
 }
 
 /// [`StatusSegment::FolderSize`] の材料（サイズ・計算中か・但し書きか・マスク・占有）。
@@ -239,6 +249,7 @@ fn render_segment(segment: &StatusSegment) -> String {
         // 文言はドライブバー（#881）と共有する単一ソースから作る。
         StatusSegment::Disk { free, total } => format_disk_free_total(free, total),
         StatusSegment::AutoUpdatePaused => crate::fl!("status-auto-update-paused"),
+        StatusSegment::NavSync => crate::fl!("status-nav-sync"),
         StatusSegment::HeldFilter { ref query, scoped } => {
             if scoped {
                 crate::fl!("status-held-filter-scoped", query = query.clone())
@@ -583,7 +594,7 @@ impl StatusUiController {
         let held = OmnibarController::active_held_filter(state)
             .map(|query| (query, OmnibarController::held_scope_mask(state).is_some()));
 
-        let segments = build_status_segments(
+        let mut segments = build_status_segments(
             visible,
             filtered,
             total,
@@ -593,6 +604,7 @@ impl StatusUiController {
             auto_update_paused,
             held,
         );
+        push_nav_sync_segment(&mut segments, state.ui.nav_sync.is_some());
         Some(compose_status_text(&segments))
     }
 
@@ -760,6 +772,7 @@ impl StatusUiController {
             preview_visible: false,
             info_pane_visible: false,
             auto_update_paused: false,
+            nav_sync_on: false,
             global_hide_suspended: false,
             filter_held: false,
             held_filter_scoped: false,
@@ -817,6 +830,8 @@ impl StatusUiController {
             // 触らない（ホットパスの `command_context` へ入れても安全ではあるが、他のトグルと
             // 同じくメニューを開くときだけ埋める）。
             auto_update_paused: state.ui.watch.is_paused(),
+            // 継続的パス同期（#1432）。ウィンドウ全体の状態で、読み取りに FS も config も触らない。
+            nav_sync_on: state.ui.nav_sync.is_some(),
             // 常時非表示パターンの一時解除（#1457）。自動更新の一時停止と同じくウィンドウ全体の
             // 状態で、読み取りに FS も config も触らない。
             global_hide_suspended: state.ui.global_hide.is_suspended(),
@@ -2256,6 +2271,18 @@ mod tests {
         assert!(matches!(segs[1], StatusSegment::Selection { .. }));
         assert!(matches!(segs[2], StatusSegment::FolderSize { .. }));
         assert!(matches!(segs[3], StatusSegment::Disk { .. }));
+    }
+
+    /// 継続的パス同期（#1432）の区画は、オンのときだけ出る。
+    #[test]
+    fn nav_sync_segment_only_when_on() {
+        let mut on = vec![StatusSegment::AutoUpdatePaused];
+        push_nav_sync_segment(&mut on, true);
+        assert_eq!(on.last(), Some(&StatusSegment::NavSync));
+
+        let mut off = vec![StatusSegment::AutoUpdatePaused];
+        push_nav_sync_segment(&mut off, false);
+        assert!(!off.contains(&StatusSegment::NavSync));
     }
 
     /// ディスク容量は取得できたときだけ末尾に付き、None なら出ない（非対応FSで非表示）。

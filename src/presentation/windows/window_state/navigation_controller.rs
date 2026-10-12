@@ -274,15 +274,302 @@ impl NavigationController {
             .get_current_path()
             .clone();
         if state.ui.pane_manager.panes[dest_index].get_current_path() == &source_path {
+            // 継続的パス同期（#1432）のオン中なら、既に同じ場所でも基準を取り直す——相対の対応
+            // から絶対同期へ戻したいときの操作になる。動かす場合の取り直しは完了時
+            // （`NavSyncJobOrigin::PaneCommand`）。
+            NavigationController::rebase_nav_sync_to_current(state);
             return;
         }
 
+        NavigationController::navigate_pane_marked(state, window, dest_index, source_path);
+    }
+
+    /// 継続的パス同期（#1432）をトグルする。
+    ///
+    /// オンにすると、その時点の両ペインの場所を基準点（[`NavSyncBase`]）として控える。
+    /// 追従そのもの（列挙完了時の反対側ペインへの遷移）はここでは行わない。
+    /// 単一ペイン表示では相手が居ないため、オンにはせず警告トーストを出す。**オフにするのは
+    /// ペインの枚数に関わらず通す**——単一ペインへ畳む経路のどれかが切り忘れたとき、利用者が
+    /// 自分で切れなくなるのを防ぐ。
+    ///
+    /// `window` は他のコマンドの腕と形をそろえるために受けている（今は使わない）。
+    ///
+    /// [`NavSyncBase`]: crate::application::nav_sync::NavSyncBase
+    pub fn toggle_nav_sync(state: &mut WindowState, _window: HWND) {
+        use crate::application::nav_sync::NavSyncBase;
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        if state.ui.nav_sync.is_none() && state.ui.pane_manager.panes.len() < 2 {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-nav-sync-needs-dual"
+                )));
+            }
+            return;
+        }
+        let turned_on = if state.ui.nav_sync.is_some() {
+            state.ui.nav_sync = None;
+            false
+        } else {
+            let panes = &state.ui.pane_manager.panes;
+            state.ui.nav_sync = Some(NavSyncBase::new(
+                panes[0].get_current_path().clone(),
+                panes[1].get_current_path().clone(),
+            ));
+            true
+        };
+        if let Some(toast) = &mut state.ui.toast_manager {
+            let message = if turned_on {
+                crate::fl!("toast-nav-sync-on")
+            } else {
+                crate::fl!("toast-nav-sync-off")
+            };
+            toast.show(ToastOptions::info(message));
+        }
+        super::StatusUiController::update_status_info(state);
+    }
+
+    /// 継続的パス同期（#1432）を切る。トーストは出さない。単一ペインへ切り替えるなど、
+    /// 相手のペインが無くなる経路から呼ぶ。ステータスバーの更新は呼び出し側に任せる。
+    pub fn disable_nav_sync(state: &mut WindowState) {
+        state.ui.nav_sync = None;
+    }
+
+    /// 継続的パス同期（#1432）の追従。`pane_idx` / `tab_idx` のタブで列挙が成功して場所が
+    /// 確定したときに、[`DirectoryListingController::handle_list_dir_complete`] から呼ぶ。
+    ///
+    /// ここは全ナビゲーション（Push / Back / Forward / Jump / Settle / Replace）の完了の合流点
+    /// なので、起点にするかは [`decide_follow`] で絞る——アクティブタブの、利用者が起こした移動
+    /// だけ。このモードが投入した列挙の完了（`Tab::nav_sync_job`）は起点にしない——追従させた
+    /// 側の完了を起点にすると、素早く移動を重ねたときに遅れて届いた完了が元のペインを引き戻す。
+    /// ペイン間コマンドの完了では、代わりに両ペインの実際の場所を新しい基準点にする。
+    ///
+    /// システム由来の退避（消えたフォルダーの祖先・FS 無効化でホームへ等）も Push として届き、
+    /// 追従の起点になる。退避した側の場所に反対側を合わせ続けるのがこのモードの約束だから。
+    ///
+    /// 反対側で利用者が起こした移動が列挙中なら、追従がそれを取り消して上書きする（同じタブへの
+    /// 新しい遷移は前の列挙を止める）。
+    ///
+    /// 反対側がロック中なら動かさない。`navigate_to_path` の迂回（新規タブ）に任せると、移動の
+    /// たびに反対ペインのタブが増える。存在確認はここでしない（`Path::exists` は SMB で UI を
+    /// 止める）——無ければ列挙が失敗し、`handle_list_dir_complete` の `Err` 腕が知らせる。
+    ///
+    /// [`decide_follow`]: crate::application::nav_sync::decide_follow
+    pub fn follow_nav_sync(
+        state: &mut WindowState,
+        window: HWND,
+        pane_idx: usize,
+        tab_idx: usize,
+        job_id: crate::application::job_manager::JobId,
+        kind: crate::application::navigator::NavKind,
+    ) {
+        use crate::application::nav_sync::{FollowTarget, decide_follow, follow_target};
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        // 印はモードの有無に関わらずここで消費する（オフの間に届いた完了で残さない）。
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_idx) else {
+            return;
+        };
+        let is_active_tab = tab_idx == pane.active_tab_index();
+        let Some(tab) = pane.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        let mark = tab.nav_sync_job.take_if(|mark| mark.job == job_id);
+        let is_follow_job = mark.is_some();
+        if mark.is_some_and(|mark| mark.origin == super::tab::NavSyncJobOrigin::PaneCommand) {
+            NavigationController::rebase_nav_sync_to_current(state);
+        }
+        if state.ui.nav_sync.is_none()
+            || state.ui.pane_manager.panes.len() < 2
+            || !decide_follow(is_active_tab, kind, is_follow_job)
+        {
+            return;
+        }
+        let dest_idx = if pane_idx == 0 { 1 } else { 0 };
+        let target = {
+            let panes = &state.ui.pane_manager.panes;
+            let Some(base) = &state.ui.nav_sync else {
+                return;
+            };
+            follow_target(
+                base,
+                pane_idx,
+                panes[pane_idx].get_current_path(),
+                panes[dest_idx].get_current_path(),
+            )
+        };
+        let warn = |state: &mut WindowState, message: String| {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(message));
+            }
+        };
+        // 「追従しなかった」の知らせは、追従できるまで 1 回だけ（立っていたら黙る）。
+        let first_block = |state: &mut WindowState| {
+            state
+                .ui
+                .nav_sync
+                .as_mut()
+                .is_some_and(|base| !std::mem::replace(&mut base.blocked_notified, true))
+        };
+        match target {
+            FollowTarget::AlreadyThere => {
+                // 現在地が行き先と同じでも、前の追従がまだ別の場所へ向かっていることがある
+                // （入ってすぐ戻った）。残すと後から確定して対応がずれ、その完了は印のせいで
+                // 追従し直しもしない。
+                NavigationController::cancel_pending_follow(state, dest_idx);
+                if let Some(base) = &mut state.ui.nav_sync {
+                    base.blocked_notified = false;
+                }
+            }
+            FollowTarget::Unreachable => {
+                // 反対側は「元の場所に残る」——向かっている途中の追従もそこで止める。
+                NavigationController::cancel_pending_follow(state, dest_idx);
+                if first_block(state) {
+                    warn(state, crate::fl!("toast-nav-sync-unreachable"));
+                }
+            }
+            FollowTarget::Navigate(path) => {
+                if NavigationController::active_tab_locked(state, dest_idx) {
+                    NavigationController::cancel_pending_follow(state, dest_idx);
+                    if first_block(state) {
+                        warn(state, crate::fl!("toast-nav-sync-locked"));
+                    }
+                    return;
+                }
+                if let Some(base) = &mut state.ui.nav_sync {
+                    base.blocked_notified = false;
+                }
+                let before = NavigationController::active_listing_job(state, dest_idx);
+                NavigationController::navigate_to_path_as_fallback(
+                    state,
+                    window,
+                    dest_idx,
+                    path,
+                    Some(String::new()),
+                );
+                NavigationController::mark_nav_sync_job(
+                    state,
+                    dest_idx,
+                    before,
+                    super::tab::NavSyncJobOrigin::Follow,
+                );
+            }
+        }
+    }
+
+    /// 継続的パス同期（#1432）の基準点を、両ペインの**今の場所**で取り直す。オフなら何もしない。
+    ///
+    /// 同期・交換・「もう一方のペインで開く」は利用者が両ペインの対応を明示的に作り直す操作
+    /// なので、その結果を以後の基準にする（例えば `O` の後は両ペインが同じ場所＝絶対同期）。
+    /// 命じた場所でなく実際の場所で取るのは、遷移が失敗して辿り着かなかった場所を基準にしない
+    /// ため——呼ぶのは遷移の完了時（成否を問わない）か、動かさずに済んだときだけ。
+    pub(super) fn rebase_nav_sync_to_current(state: &mut WindowState) {
+        let panes = &state.ui.pane_manager.panes;
+        if panes.len() < 2 {
+            return;
+        }
+        let (left, right) = (
+            panes[0].get_current_path().clone(),
+            panes[1].get_current_path().clone(),
+        );
+        if let Some(base) = &mut state.ui.nav_sync {
+            *base = crate::application::nav_sync::NavSyncBase::new(left, right);
+        }
+    }
+
+    /// `pane_index` のアクティブタブで、継続的パス同期（#1432）の追従がまだ確定していなければ
+    /// 取り消す。新しい遷移を投げない分岐（反対側が既に行き先にいる・行き先を決められない・
+    /// ロック中）から呼ぶ——遷移を投げる分岐では、投入そのものが前の列挙を止める。
+    ///
+    /// 取り消すのは**追従の印が付いた、まだ表示へ確定していない**列挙だけ。利用者が反対側で
+    /// 起こした移動は止めない。初回バッチで確定済み（`streaming_listing`）なら現在地はもう
+    /// 行き先側にあり、ここへは来ない（来ても途中まで描いた一覧を壊さないよう触らない）。
+    /// 後始末は `request_navigation` が旧ジョブを止めるときと同じで、表示は確定済みの場所の
+    /// ものへ戻す（「読み込み中」のまま残さない）。
+    fn cancel_pending_follow(state: &mut WindowState, pane_index: usize) {
+        use super::tab::NavSyncJobOrigin;
+
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+        let tab = pane.active_tab_mut();
+        let Some(job) = tab.in_flight_listing else {
+            return;
+        };
+        let pending_follow = tab
+            .nav_sync_job
+            .is_some_and(|mark| mark.job == job && mark.origin == NavSyncJobOrigin::Follow);
+        if !pending_follow || tab.streaming_listing == Some(job) {
+            return;
+        }
+        tab.in_flight_listing = None;
+        tab.nav_sync_job = None;
+        if let Some(lv) = &tab.list_view {
+            lv.set_placeholder(super::directory_listing_controller::placeholder_for_displayed(tab));
+        }
+        pane.sync_tab_loading();
+        if let Some(jm) = state.services.job_manager.as_ref() {
+            jm.request_cancel(job);
+        }
+    }
+
+    /// `pane_index` のアクティブタブで走っている列挙ジョブ。
+    fn active_listing_job(
+        state: &WindowState,
+        pane_index: usize,
+    ) -> Option<crate::application::job_manager::JobId> {
+        state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|pane| pane.active_tab().in_flight_listing)
+    }
+
+    /// 直前に投入した列挙ジョブを、継続的パス同期（#1432）の起点にしない印として控える。
+    /// 投入されなかった（FS の解決に失敗した等で `before` から変わらない）なら付けない——
+    /// 付けると、たまたま走っていた別の列挙（利用者の移動）を伏せてしまう。オフなら付けない。
+    fn mark_nav_sync_job(
+        state: &mut WindowState,
+        pane_index: usize,
+        before: Option<crate::application::job_manager::JobId>,
+        origin: super::tab::NavSyncJobOrigin,
+    ) {
+        if state.ui.nav_sync.is_none() {
+            return;
+        }
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+        let tab = pane.active_tab_mut();
+        if let Some(job) = tab.in_flight_listing
+            && tab.in_flight_listing != before
+        {
+            tab.nav_sync_job = Some(super::tab::NavSyncJob { job, origin });
+        }
+    }
+
+    /// ペイン間コマンド（同期・交換・もう一方で開く）の遷移。継続的パス同期（#1432）の
+    /// オン中なら、その完了を追従の起点にせず、完了時に基準点を取り直す印を付ける。
+    fn navigate_pane_marked(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        path: VirtualPath,
+    ) {
+        let before = NavigationController::active_listing_job(state, pane_index);
         NavigationController::navigate_to_path(
             state,
             window,
-            dest_index,
-            source_path,
+            pane_index,
+            path,
             Some(String::new()),
+        );
+        NavigationController::mark_nav_sync_job(
+            state,
+            pane_index,
+            before,
+            super::tab::NavSyncJobOrigin::PaneCommand,
         );
     }
 
@@ -327,15 +614,12 @@ impl NavigationController {
             0
         };
         if state.ui.pane_manager.panes[other_index].get_current_path() == &path {
+            // 継続的パス同期（#1432）のオン中なら、送った結果の対応（手元の現在地 ⇔ 送った場所）
+            // を新しい基準にする。動かす場合は完了時に取り直す（`NavSyncJobOrigin::PaneCommand`）。
+            NavigationController::rebase_nav_sync_to_current(state);
             return;
         }
-        NavigationController::navigate_to_path(
-            state,
-            window,
-            other_index,
-            path,
-            Some(String::new()),
-        );
+        NavigationController::navigate_pane_marked(state, window, other_index, path);
     }
 
     /// 2 ペインの表示内容を交換する（#1393、Total Commander の `cm_Exchange` 相当）。
@@ -380,20 +664,9 @@ impl NavigationController {
             return;
         }
 
-        NavigationController::navigate_to_path(
-            state,
-            window,
-            active_index,
-            other_path,
-            Some(String::new()),
-        );
-        NavigationController::navigate_to_path(
-            state,
-            window,
-            other_index,
-            active_path,
-            Some(String::new()),
-        );
+        // 継続的パス同期（#1432）の基準は、それぞれの完了時に両ペインの実際の場所で取り直す。
+        NavigationController::navigate_pane_marked(state, window, active_index, other_path);
+        NavigationController::navigate_pane_marked(state, window, other_index, active_path);
     }
 
     /// 前後の有効ドライブのルートへ移動する（#1491、あふw の `Ctrl+←` / `Ctrl+→` 相当）。
@@ -2975,6 +3248,456 @@ mod tests {
             NavKind::Replace,
             "既存タブの切替・F5 を Settle にするとアドレス履歴に載って履歴が置き換わる"
         );
+    }
+
+    /// 継続的パス同期（#1432）の追従。完了の合流点（`handle_list_dir_complete`）が呼ぶ
+    /// `follow_nav_sync` と、ペイン間コマンドによる基準点の取り直し。
+    mod nav_sync_follow {
+        use super::*;
+        use crate::application::nav_sync::NavSyncBase;
+        use crate::application::navigator::PreparedListing;
+        use crate::presentation::windows::window_state::DirectoryListingController;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, push_second_pane,
+        };
+        use crate::presentation::windows::window_state::tab::{NavSyncJob, NavSyncJobOrigin};
+
+        fn p(s: &str) -> VirtualPath {
+            VirtualPath::from_physical(PathBuf::from(s))
+        }
+
+        fn hwnd() -> HWND {
+            HWND(std::ptr::null_mut())
+        }
+
+        /// 左 `left` / 右 `right` の 2 ペインで、その 2 か所を基準に同期をオンにした状態。
+        /// 列挙ジョブの受信口は**下ごしらえの後に**据える（下ごしらえの列挙を混ぜない）。
+        fn synced_state(
+            left: &str,
+            right: &str,
+        ) -> (WindowState, std::sync::mpsc::Receiver<VirtualPath>) {
+            let fs = Arc::new(MockFileSystem::new(vec![
+                "C:\\", "C:\\a", "C:\\a\\x", "C:\\b", "C:\\b\\x",
+            ]));
+            let mut state = create_test_state_with_fs(fs);
+            push_second_pane(&mut state);
+            NavigationController::set_path(&mut state, 0, p(left)).expect("左を寄せられるべき");
+            NavigationController::set_path(&mut state, 1, p(right)).expect("右を寄せられるべき");
+            state.ui.nav_sync = Some(NavSyncBase::new(p(left), p(right)));
+            let rx = attach_listing_job_manager(&mut state);
+            (state, rx)
+        }
+
+        fn job(raw: u64) -> JobId {
+            JobId::from_raw(raw)
+        }
+
+        fn mark_of(state: &WindowState, pane: usize) -> Option<NavSyncJob> {
+            state.ui.pane_manager.panes[pane].active_tab().nav_sync_job
+        }
+
+        /// `pane` のアクティブタブの列挙ジョブに `origin` の印が付いていること。
+        fn assert_marked(state: &WindowState, pane: usize, origin: NavSyncJobOrigin) -> JobId {
+            let tab = state.ui.pane_manager.panes[pane].active_tab();
+            let job = tab.in_flight_listing.expect("列挙ジョブが載るべき");
+            assert_eq!(
+                tab.nav_sync_job,
+                Some(NavSyncJob { job, origin }),
+                "投入したジョブに起点にしない印が付くべき"
+            );
+            job
+        }
+
+        fn base_pair(state: &WindowState) -> (VirtualPath, VirtualPath) {
+            let base = state.ui.nav_sync.as_ref().expect("同期はオンのまま");
+            (base.left.clone(), base.right.clone())
+        }
+
+        /// 左が基準から入った分だけ、右も自分の基準から同じ名前で入る（相対再生）。追従させた
+        /// ジョブには印が付く——付かないと、その完了が左を追って往復する。
+        #[test]
+        fn the_other_pane_follows_the_relative_move_and_the_job_is_marked() {
+            let (mut state, rx) = synced_state("C:\\a", "C:\\b");
+            NavigationController::set_path(&mut state, 0, p("C:\\a\\x")).unwrap();
+
+            NavigationController::follow_nav_sync(
+                &mut state,
+                hwnd(),
+                0,
+                0,
+                job(9001),
+                NavKind::Push,
+            );
+
+            let requested = rx
+                .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+                .expect("右ペインへの列挙要求が投入されるべき");
+            assert_eq!(requested, p("C:\\b\\x"), "基準からの相対移動を写すべき");
+            assert_marked(&state, 1, NavSyncJobOrigin::Follow);
+            assert!(
+                state.ui.pane_manager.panes[0]
+                    .active_tab()
+                    .in_flight_listing
+                    .is_none(),
+                "動いた側は追従で動かないべき"
+            );
+        }
+
+        /// 列挙完了の合流点（`handle_list_dir_complete` の成功側）から追従が起きる。上の
+        /// テストは `follow_nav_sync` を直接呼ぶので、合流点からの配線はここで見る。
+        #[test]
+        fn a_successful_listing_completion_makes_the_other_pane_follow() {
+            let (mut state, rx) = synced_state("C:\\a", "C:\\b");
+            let fs = state.services.file_system.clone();
+            let mine = job(42);
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .in_flight_listing = Some(mine);
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                hwnd(),
+                ListDirCompletion {
+                    job_id: mine,
+                    pane_index: 0,
+                    path: p("C:\\a\\x"),
+                    result: Ok(PreparedListing {
+                        path: p("C:\\a\\x"),
+                        fs,
+                        items: vec![],
+                        kind: NavKind::Push,
+                        target_name: None,
+                        sorted_natural: Some(true),
+                    }),
+                },
+            );
+
+            let requested = rx
+                .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+                .expect("右ペインへの列挙要求が投入されるべき");
+            assert_eq!(requested, p("C:\\b\\x"));
+            assert_marked(&state, 1, NavSyncJobOrigin::Follow);
+        }
+
+        /// 入ってすぐ戻ると、反対側の追従がまだ確定していない（現在地は元のまま）ので行き先と
+        /// 同じに見える。そのとき向かっている途中の追従を取り消す——残すと後から確定して
+        /// 対応がずれ、その完了は印のせいで追従し直しもしない（PR#2619 レビュー P2）。
+        #[test]
+        fn returning_before_the_follow_lands_cancels_the_pending_follow() {
+            let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
+            NavigationController::set_path(&mut state, 0, p("C:\\a\\x")).unwrap();
+            NavigationController::follow_nav_sync(&mut state, hwnd(), 0, 0, job(1), NavKind::Push);
+            assert_marked(&state, 1, NavSyncJobOrigin::Follow);
+
+            NavigationController::set_path(&mut state, 0, p("C:\\a")).unwrap();
+            NavigationController::follow_nav_sync(&mut state, hwnd(), 0, 0, job(2), NavKind::Back);
+
+            let tab = state.ui.pane_manager.panes[1].active_tab();
+            assert_eq!(
+                tab.in_flight_listing, None,
+                "向かっている途中の追従を取り消すべき"
+            );
+            assert_eq!(tab.nav_sync_job, None);
+            assert_eq!(
+                state.ui.pane_manager.panes[1].get_current_path(),
+                &p("C:\\b")
+            );
+        }
+
+        /// 取り消すのは追従の印が付いた列挙だけ。反対側で利用者が起こした移動は止めない。
+        #[test]
+        fn an_already_there_follow_leaves_the_users_own_listing_alone() {
+            let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
+            state.ui.pane_manager.panes[1]
+                .active_tab_mut()
+                .in_flight_listing = Some(job(55));
+
+            NavigationController::follow_nav_sync(&mut state, hwnd(), 0, 0, job(2), NavKind::Push);
+
+            assert_eq!(
+                state.ui.pane_manager.panes[1]
+                    .active_tab()
+                    .in_flight_listing,
+                Some(job(55)),
+                "印の無い列挙を取り消してはならない"
+            );
+        }
+
+        /// 追従させた側の完了は起点にしない（印は消費される）。起点にすると、素早く移動を
+        /// 重ねたときに遅れて届いた完了が元のペインを引き戻す。
+        #[test]
+        fn the_completion_of_a_follow_job_does_not_bounce_back() {
+            let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
+            NavigationController::set_path(&mut state, 1, p("C:\\b\\x")).unwrap();
+            state.ui.pane_manager.panes[1].active_tab_mut().nav_sync_job = Some(NavSyncJob {
+                job: job(7),
+                origin: NavSyncJobOrigin::Follow,
+            });
+
+            NavigationController::follow_nav_sync(&mut state, hwnd(), 1, 0, job(7), NavKind::Push);
+
+            assert!(
+                state.ui.pane_manager.panes[0]
+                    .active_tab()
+                    .in_flight_listing
+                    .is_none(),
+                "追従ジョブの完了で左を動かしてはならない"
+            );
+            assert_eq!(mark_of(&state, 1), None, "印は完了で消費されるべき");
+        }
+
+        /// 追従が「反対側に対応するフォルダーが無い」で失敗しても同期は保ち、印は消費される
+        /// （`handle_list_dir_complete` の失敗側。知らせはエラーでなくトースト）。
+        #[test]
+        fn a_follow_that_finds_no_folder_keeps_sync_on() {
+            let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
+            let follow = job(11);
+            {
+                let tab = state.ui.pane_manager.panes[1].active_tab_mut();
+                tab.in_flight_listing = Some(follow);
+                tab.nav_sync_job = Some(NavSyncJob {
+                    job: follow,
+                    origin: NavSyncJobOrigin::Follow,
+                });
+            }
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                hwnd(),
+                ListDirCompletion {
+                    job_id: follow,
+                    pane_index: 1,
+                    path: p("C:\\b\\missing"),
+                    result: Err(AppError::PathNotFound("C:\\b\\missing".to_string())),
+                },
+            );
+
+            assert_eq!(mark_of(&state, 1), None, "印は失敗でも消費されるべき");
+            assert_eq!(
+                base_pair(&state),
+                (p("C:\\a"), p("C:\\b")),
+                "追従できなくても同期と基準点は保つべき"
+            );
+            assert_eq!(
+                state.ui.pane_manager.panes[1].get_current_path(),
+                &p("C:\\b"),
+                "反対側は元の場所に残るべき"
+            );
+        }
+
+        /// タブ切替・再列挙（Replace）と新規タブの初回列挙（Settle）は起点にしない。
+        #[test]
+        fn replace_and_settle_do_not_follow() {
+            for kind in [NavKind::Replace, NavKind::Settle] {
+                let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
+                NavigationController::set_path(&mut state, 0, p("C:\\a\\x")).unwrap();
+
+                NavigationController::follow_nav_sync(&mut state, hwnd(), 0, 0, job(1), kind);
+
+                assert!(
+                    state.ui.pane_manager.panes[1]
+                        .active_tab()
+                        .in_flight_listing
+                        .is_none(),
+                    "{kind:?} で右を動かしてはならない"
+                );
+            }
+        }
+
+        /// オフなら追従しない。
+        #[test]
+        fn nothing_follows_while_off() {
+            let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
+            state.ui.nav_sync = None;
+            NavigationController::set_path(&mut state, 0, p("C:\\a\\x")).unwrap();
+
+            NavigationController::follow_nav_sync(&mut state, hwnd(), 0, 0, job(1), NavKind::Push);
+
+            assert!(
+                state.ui.pane_manager.panes[1]
+                    .active_tab()
+                    .in_flight_listing
+                    .is_none()
+            );
+        }
+
+        /// 反対側がロック中（#1395）なら動かさず、迂回の新規タブも開かない——開くと移動の
+        /// たびに反対ペインのタブが増える。知らせは 1 回だけ。
+        #[test]
+        fn a_locked_other_tab_is_left_alone_without_opening_a_tab() {
+            let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
+            state.ui.pane_manager.panes[1].active_tab_mut().attrs.locked = true;
+            NavigationController::set_path(&mut state, 0, p("C:\\a\\x")).unwrap();
+
+            NavigationController::follow_nav_sync(&mut state, hwnd(), 0, 0, job(1), NavKind::Push);
+
+            let pane = &state.ui.pane_manager.panes[1];
+            assert_eq!(pane.tabs.len(), 1, "迂回のタブを開いてはならない");
+            assert!(pane.active_tab().in_flight_listing.is_none());
+            assert_eq!(pane.get_current_path(), &p("C:\\b"));
+            assert!(
+                state.ui.nav_sync.as_ref().unwrap().blocked_notified,
+                "知らせた印が立つべき（次の移動で重ねて知らせない）"
+            );
+        }
+
+        /// 対応する場所を決められないときは動かさず、知らせるのは追従できる場所へ戻るまで
+        /// 1 回だけ（ここでは右の基準 `C:\` から上がれない）。
+        #[test]
+        fn an_unreachable_target_is_reported_once_until_it_recovers() {
+            let (mut state, _rx) = synced_state("C:\\a", "C:\\");
+            NavigationController::set_path(&mut state, 0, p("C:\\")).unwrap();
+
+            NavigationController::follow_nav_sync(&mut state, hwnd(), 0, 0, job(1), NavKind::Push);
+
+            assert!(
+                state.ui.pane_manager.panes[1]
+                    .active_tab()
+                    .in_flight_listing
+                    .is_none()
+            );
+            let base = state
+                .ui
+                .nav_sync
+                .as_ref()
+                .expect("追従できなくても同期は保つべき");
+            assert!(
+                base.blocked_notified,
+                "知らせた印が立つべき（次の移動で重ねて知らせない）"
+            );
+
+            // 対応のある場所へ戻れば印は落ちる（次に崩れたときまた知らせる）。
+            NavigationController::set_path(&mut state, 0, p("C:\\a\\x")).unwrap();
+            NavigationController::follow_nav_sync(&mut state, hwnd(), 0, 0, job(2), NavKind::Push);
+            assert!(!state.ui.nav_sync.as_ref().unwrap().blocked_notified);
+        }
+
+        /// `O`（逆ペインをこのペインに合わせる）は、命じた時点では基準を変えず、印を付ける。
+        /// 完了したら両ペインの実際の場所（ここでは同じ場所＝絶対同期）が新しい基準になる。
+        #[test]
+        fn sync_pane_path_rebases_to_the_same_location_on_completion() {
+            let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
+
+            NavigationController::sync_pane_path(&mut state, hwnd(), true);
+
+            assert_eq!(
+                base_pair(&state),
+                (p("C:\\a"), p("C:\\b")),
+                "命じた時点では取り直さない（失敗すれば辿り着かない）"
+            );
+            let sent = assert_marked(&state, 1, NavSyncJobOrigin::PaneCommand);
+
+            // 完了した（右が C:\a へ着いた）。
+            NavigationController::set_path(&mut state, 1, p("C:\\a")).unwrap();
+            state.ui.pane_manager.panes[1]
+                .active_tab_mut()
+                .in_flight_listing = None;
+            NavigationController::follow_nav_sync(&mut state, hwnd(), 1, 0, sent, NavKind::Push);
+
+            assert!(state.ui.nav_sync.as_ref().unwrap().is_absolute());
+            assert_eq!(base_pair(&state), (p("C:\\a"), p("C:\\a")));
+            assert_eq!(mark_of(&state, 1), None);
+            assert!(
+                state.ui.pane_manager.panes[0]
+                    .active_tab()
+                    .in_flight_listing
+                    .is_none(),
+                "ペイン間コマンドの完了を追従の起点にしてはならない"
+            );
+        }
+
+        /// 既に同じ場所なら動かないので、その場で基準を取り直す（相対から絶対へ戻す操作）。
+        #[test]
+        fn sync_pane_path_at_the_same_location_rebases_immediately() {
+            let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
+            NavigationController::set_path(&mut state, 1, p("C:\\a")).unwrap();
+
+            NavigationController::sync_pane_path(&mut state, hwnd(), true);
+
+            assert_eq!(base_pair(&state), (p("C:\\a"), p("C:\\a")));
+        }
+
+        /// ペイン間コマンドの遷移が失敗したら、辿り着かなかった場所を基準にせず、両ペインの
+        /// 実際の場所で取り直す。
+        #[test]
+        fn a_failed_pane_command_rebases_to_where_the_panes_actually_are() {
+            let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
+
+            NavigationController::open_path_in_other_pane(&mut state, hwnd(), p("C:\\nowhere"));
+            let sent = assert_marked(&state, 1, NavSyncJobOrigin::PaneCommand);
+            // 下ごしらえの後で基準を動かしておき、取り直しが起きたことを区別できるようにする。
+            state.ui.nav_sync = Some(NavSyncBase::new(p("C:\\b"), p("C:\\b\\x")));
+
+            DirectoryListingController::handle_list_dir_complete(
+                &mut state,
+                hwnd(),
+                ListDirCompletion {
+                    job_id: sent,
+                    pane_index: 1,
+                    path: p("C:\\nowhere"),
+                    result: Err(AppError::PathNotFound("C:\\nowhere".to_string())),
+                },
+            );
+
+            assert_eq!(
+                base_pair(&state),
+                (p("C:\\a"), p("C:\\b")),
+                "失敗したら両ペインの実際の場所を基準にすべき"
+            );
+            assert_eq!(mark_of(&state, 1), None);
+        }
+
+        /// 交換は両方の遷移に印を付け、それぞれの完了で実際の場所を基準にする。
+        #[test]
+        fn swap_marks_both_jobs_and_rebases_to_the_swapped_pair() {
+            let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
+
+            NavigationController::swap_pane_paths(&mut state, hwnd());
+
+            let left_job = assert_marked(&state, 0, NavSyncJobOrigin::PaneCommand);
+            let right_job = assert_marked(&state, 1, NavSyncJobOrigin::PaneCommand);
+            NavigationController::set_path(&mut state, 0, p("C:\\b")).unwrap();
+            NavigationController::set_path(&mut state, 1, p("C:\\a")).unwrap();
+            NavigationController::follow_nav_sync(
+                &mut state,
+                hwnd(),
+                0,
+                0,
+                left_job,
+                NavKind::Push,
+            );
+            NavigationController::follow_nav_sync(
+                &mut state,
+                hwnd(),
+                1,
+                0,
+                right_job,
+                NavKind::Push,
+            );
+
+            assert_eq!(base_pair(&state), (p("C:\\b"), p("C:\\a")));
+        }
+
+        /// トグル: 2 ペインならその時点の両ペインを基準に控える。単一ペインではオンにしないが、
+        /// オフにはできる（畳む経路が切り忘れても利用者が自分で切れる）。
+        #[test]
+        fn toggling_captures_the_base_and_can_always_turn_off() {
+            let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
+            state.ui.nav_sync = None;
+
+            NavigationController::toggle_nav_sync(&mut state, hwnd());
+            assert_eq!(base_pair(&state), (p("C:\\a"), p("C:\\b")));
+
+            state.ui.pane_manager.panes.truncate(1);
+            NavigationController::toggle_nav_sync(&mut state, hwnd());
+            assert!(
+                state.ui.nav_sync.is_none(),
+                "単一ペインでもオフにはできるべき"
+            );
+
+            NavigationController::toggle_nav_sync(&mut state, hwnd());
+            assert!(state.ui.nav_sync.is_none(), "単一ペインではオンにしない");
+        }
     }
 
     /// 「もう一方のペインで開く」（#1714。#1496 と共有する合流点）。

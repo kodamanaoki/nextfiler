@@ -195,6 +195,12 @@ toast-archive-password-unsupported = This format does not take a password
 toast-archive-password-not-keyable = Archive name too unusual for a password
 toast-archive-password-stored = Password for "{ $name }" stored for this session
 toast-pane-sync-needs-dual = Pane sync requires the dual-pane view
+toast-nav-sync-on = Navigation sync on
+toast-nav-sync-off = Navigation sync off
+toast-nav-sync-needs-dual = Navigation sync requires dual-pane view
+toast-nav-sync-unreachable = Other pane did not follow: no matching location
+toast-nav-sync-missing = Other pane did not follow: folder not found
+toast-nav-sync-locked = Other pane did not follow: its tab is locked
 toast-pane-swap-needs-dual = Swapping panes requires the dual-pane view
 toast-pane-focus-needs-dual = Switching panes requires the dual-pane view
 toast-compare-needs-dual = Folder comparison requires the dual-pane view
@@ -280,6 +286,7 @@ menu-view = View(&V)
 menu-view-refresh = Refresh(&R)
 # Checked only while paused. Not saved, so auto update is back on at the next start (#1375).
 menu-view-auto-update = Pause Auto Update(&A)
+menu-view-nav-sync = Navigation Sync(&2)
 # Pane split (#1496). An exclusive pair of radio items; only the current one is checked.
 # The wording matches the settings dialog (`settings-display-dual-pane`) and the palette
 # (`cmd-view-*-pane`): the same command under different names is not recognisable as the one
@@ -382,6 +389,7 @@ status-preparing = Preparing...
 status-items = {$count} items
 # Shown only while auto update is paused (#1375): the one persistent hint that the list is frozen.
 status-auto-update-paused = Auto update paused
+status-nav-sync = Synced
 status-items-filtered = {$visible} / {$total} items
 # Shown only while the instant filter is held (#1347): the query stays applied across folders.
 status-held-filter = Held: {$query}
@@ -574,6 +582,7 @@ cmd-transfer-cascade-copy = Copy to Folder in Registered Folder Tree
 cmd-transfer-cascade-move = Move to Folder in Registered Folder Tree
 cmd-view-refresh = Refresh
 cmd-view-auto-update = Pause auto update
+cmd-view-nav-sync = Navigation sync (panes follow each other)
 cmd-view-tree = Toggle Tree View
 cmd-tree-reveal-current = Expand Tree to Current Folder
 cmd-tree-collapse-all = Collapse All Tree Nodes
