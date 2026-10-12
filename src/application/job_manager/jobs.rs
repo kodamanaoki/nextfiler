@@ -4675,6 +4675,7 @@ pub struct FolderSizeJob {
     pub notifier: Arc<dyn super::FolderSizeNotifier>,
     /// 保持フィルター（#1347・#2229）の照合語。フォルダー対象の配下だけを絞る
     /// （トップレベルの対象がファイルなら関わらず数える。`measure_target` の規約）。
+    /// メタデータ条件（`width:` 等, #2577）も含めて評価する。
     pub mask: Option<String>,
     /// ディスク使用量の計算（#1481）。`true` なら論理サイズに加えて占有サイズも求める
     /// （ファイル 1 件ごとにハンドルを開くので重い）。`false` は従来どおり probe を一切呼ばない。
@@ -4719,12 +4720,12 @@ impl FileJob for FolderSizeJob {
         // （途中経過を確定側へ書き戻すと、失敗した対象の分が最終結果に混ざる）。
         let mut done = FolderSizeTotals::default();
         let last_sent = std::cell::Cell::new(std::time::Instant::now());
-        // 1 回だけ組んで全対象で使い回す（`ItemCondition::matcher` と同じ理由）。
+        // 1 回だけ組んで全対象で使い回す（`ItemCondition::matcher` と同じ理由）。メタデータ条件
+        // （#2577）は走査中にこのジョブのスレッドで 1 件ずつ読んで評価する。
         let mask = self
             .mask
             .as_deref()
-            .map(crate::application::item_condition::ItemCondition::parse)
-            .map(|p| p.condition);
+            .map(crate::application::subtree_mask::SubtreeMask::parse);
 
         // 占有の計測器は全対象で 1 つ（ハードリンクの重複を対象をまたいで除くため）。
         let probe = crate::infrastructure::local_filesystem::query::file_allocation;
@@ -4773,6 +4774,7 @@ impl FileJob for FolderSizeJob {
                 Some(ctx.cancellation_token),
                 &report,
                 mask.as_ref(),
+                &crate::infrastructure::item_metadata::MetadataResolver,
                 tally.as_mut(),
             ) {
                 // キャンセルはこの 1 件の失敗ではなくジョブ全体の中断。エントリに畳むと

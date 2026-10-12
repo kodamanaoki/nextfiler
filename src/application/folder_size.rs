@@ -32,7 +32,8 @@
 //! 「このジャンクションの中身は何バイトか」と尋ねられて 0 と答えるのは答えになっていない。
 //! 起点の中で出会う reparse point は上の規則どおり飛ばすので、循環には入らない。
 
-use crate::application::item_condition::ItemCondition;
+use crate::application::roles_updater::RoleResolver;
+use crate::application::subtree_mask::SubtreeMask;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, FileType, VecSink};
 use crate::domain::virtual_path::VirtualPath;
@@ -182,7 +183,8 @@ const ALLOC_PROGRESS_EVERY_FILES: usize = 256;
 ///   **ファイルだけ**一致したものに絞って `files` / `bytes` へ足す。フォルダーは絞らず必ず
 ///   辿る（`dirs` の数え方は変えない）——「配下の一致しないファイルまで含めた総量」ではなく
 ///   「マスクに合う分だけ」を答えるための絞り込みであって、木の形そのものを刈るわけではない。
-///   `mask` が `None`、または `ItemCondition::is_empty()` なら絞らない。
+///   `mask` が `None`、または `SubtreeMask::is_empty()` なら絞らない。メタデータ条件（`width:` 等,
+///   #2577）は `metadata` で 1 件ずつ読んで評価し、読むマスクではファイルごとにもキャンセルを見る。
 ///
 /// - `alloc` が `Some` ならディスク占有も求める（#1481）。数えるファイルごとに probe し、
 ///   **ファイル 1 件ごとにキャンセルを見る**（tally 無しはフォルダー境界のみ）。進捗も
@@ -200,12 +202,16 @@ pub fn measure_tree(
     root: &VirtualPath,
     cancel: Option<&AtomicBool>,
     progress: &dyn Fn(FolderSizeTotals),
-    mask: Option<&ItemCondition>,
+    mask: Option<&SubtreeMask>,
+    metadata: &dyn RoleResolver,
     mut alloc: Option<&mut AllocationTally<'_>>,
 ) -> Result<FolderSizeTotals, AppError> {
     // 1 回だけ組んで走査全体で使い回す（項目ごとに組むと小文字化やタイムゾーン解決が
     // 項目数ぶん繰り返される。`ItemCondition::matcher` のドキュメントと同じ理由）。
-    let matcher = mask.filter(|c| !c.is_empty()).map(ItemCondition::matcher);
+    let matcher = mask.filter(|m| !m.is_empty()).map(|m| m.matcher(metadata));
+    // メタデータ条件（#2577）の読み取りは 1 件ずつハンドラーを起動する I/O なので、
+    // フォルダー境界の確認だけでは止まるのが遅い。ファイルごとにも確認する。
+    let reads_metadata = mask.is_some_and(SubtreeMask::reads_metadata);
 
     let mut totals = FolderSizeTotals::default();
     let mut pending = vec![root.clone()];
@@ -248,8 +254,10 @@ pub fn measure_tree(
                 pending.push(dir.child_for_listing_item(&item.path.to_string_lossy(), &item.name));
             } else {
                 if let Some(matcher) = &matcher {
-                    let name_lower = item.name.to_lowercase();
-                    if !matcher.matches(&item, &name_lower) {
+                    if reads_metadata && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(AppError::OperationCancelled);
+                    }
+                    if !matcher.matches(&item) {
                         // 一致しないファイルは黙って飛ばす（読めなかったわけではないので
                         // `unreadable` には数えない）。
                         continue;
@@ -295,7 +303,8 @@ pub fn measure_target(
     target: &FolderSizeTarget,
     cancel: Option<&AtomicBool>,
     progress: &dyn Fn(FolderSizeTotals),
-    mask: Option<&ItemCondition>,
+    mask: Option<&SubtreeMask>,
+    metadata: &dyn RoleResolver,
     alloc: Option<&mut AllocationTally<'_>>,
 ) -> Result<FolderSizeTotals, AppError> {
     let physical = matches!(target.path, VirtualPath::Physical(_));
@@ -313,7 +322,7 @@ pub fn measure_target(
         }
         totals
     } else {
-        measure_tree(fs, &target.path, cancel, progress, mask, alloc)?
+        measure_tree(fs, &target.path, cancel, progress, mask, metadata, alloc)?
     };
     if substitute {
         totals.alloc_unknown += totals.files;
@@ -332,6 +341,38 @@ mod tests {
 
     /// reparse point の属性ビット（`FILE_ATTRIBUTE_REPARSE_POINT`）。
     const REPARSE: u32 = 0x0000_0400;
+
+    /// メタデータを持たないリゾルバ（メタデータ条件を使わないテスト用）。
+    struct NoMetadata;
+
+    impl RoleResolver for NoMetadata {
+        fn resolve(
+            &self,
+            _item: &crate::application::roles_updater::RoleItem,
+            _kind: crate::application::roles_updater::RoleKind,
+        ) -> Result<crate::application::roles_updater::RoleValue, AppError> {
+            Ok(crate::application::roles_updater::RoleValue::Metadata(None))
+        }
+    }
+
+    /// パス → 幅の表を引くリゾルバ（表に無いパスは値なし）。
+    struct WidthTable(Vec<(PathBuf, u32)>);
+
+    impl RoleResolver for WidthTable {
+        fn resolve(
+            &self,
+            item: &crate::application::roles_updater::RoleItem,
+            _kind: crate::application::roles_updater::RoleKind,
+        ) -> Result<crate::application::roles_updater::RoleValue, AppError> {
+            let meta = self.0.iter().find(|(p, _)| *p == item.path).map(|(_, w)| {
+                std::sync::Arc::new(crate::domain::item_metadata::ItemMetadata {
+                    width: Some(*w),
+                    ..Default::default()
+                })
+            });
+            Ok(crate::application::roles_updater::RoleValue::Metadata(meta))
+        }
+    }
 
     fn vpath(path: &str) -> VirtualPath {
         VirtualPath::from_physical(PathBuf::from(path))
@@ -368,7 +409,7 @@ mod tests {
     }
 
     fn measure(fs: &MockFileSystem, root: &str) -> Result<FolderSizeTotals, AppError> {
-        measure_tree(fs, &vpath(root), None, &|_| {}, None, None)
+        measure_tree(fs, &vpath(root), None, &|_| {}, None, &NoMetadata, None)
     }
 
     /// 配下を再帰的に足し合わせること。深さ 2 まで降り、途中のフォルダー自身は 0 のまま
@@ -701,7 +742,7 @@ mod tests {
             cache_key: None,
             modified: None,
         };
-        let totals = measure_target(&fs, &target, None, &|_| {}, None, None).unwrap();
+        let totals = measure_target(&fs, &target, None, &|_| {}, None, &NoMetadata, None).unwrap();
         assert_eq!(totals.bytes, 42);
     }
 
@@ -718,7 +759,7 @@ mod tests {
             modified: None,
         };
 
-        let totals = measure_target(&fs, &target, None, &|_| {}, None, None).unwrap();
+        let totals = measure_target(&fs, &target, None, &|_| {}, None, &NoMetadata, None).unwrap();
         assert_eq!(totals.bytes, 123);
         assert_eq!(totals.files, 1);
         assert!(
@@ -738,8 +779,16 @@ mod tests {
         );
         let cancel = AtomicBool::new(true);
 
-        let err =
-            measure_tree(&fs, &vpath(r"C:\root"), Some(&cancel), &|_| {}, None, None).unwrap_err();
+        let err = measure_tree(
+            &fs,
+            &vpath(r"C:\root"),
+            Some(&cancel),
+            &|_| {},
+            None,
+            &NoMetadata,
+            None,
+        )
+        .unwrap_err();
         assert!(matches!(err, AppError::OperationCancelled));
         assert!(fs.get_calls().is_empty(), "キャンセル時は列挙しない");
     }
@@ -767,6 +816,7 @@ mod tests {
                 cancel.store(true, Ordering::Relaxed);
             },
             None,
+            &NoMetadata,
             None,
         )
         .unwrap_err();
@@ -801,6 +851,7 @@ mod tests {
             None,
             &|t| seen.lock().unwrap().push(t.bytes),
             None,
+            &NoMetadata,
             None,
         )
         .unwrap();
@@ -855,13 +906,14 @@ mod tests {
             vec![file("z.jpg", r"C:\root\sub", 5)],
         );
 
-        let parsed = ItemCondition::parse("*.jpg");
+        let parsed = SubtreeMask::parse("*.jpg");
         let totals = measure_tree(
             &fs,
             &vpath(r"C:\root"),
             None,
             &|_| {},
-            Some(&parsed.condition),
+            Some(&parsed),
+            &NoMetadata,
             None,
         )
         .unwrap();
@@ -871,8 +923,58 @@ mod tests {
         assert_eq!(totals.dirs, 1, "マスクがあってもフォルダーは必ず辿る");
 
         // 対照: マスクを外すと `y.txt` の分も足されて 35 になる。
-        let unmasked = measure_tree(&fs, &vpath(r"C:\root"), None, &|_| {}, None, None).unwrap();
+        let unmasked = measure_tree(
+            &fs,
+            &vpath(r"C:\root"),
+            None,
+            &|_| {},
+            None,
+            &NoMetadata,
+            None,
+        )
+        .unwrap();
         assert_eq!(unmasked.bytes, 35);
+    }
+
+    /// メタデータ条件のマスク（#2577）は、ファイルごとに値を読んで一致したものだけを数える。
+    /// 落ちる条件: メタデータ条件を落とす（全 jpg を数える）、または値なしを一致扱いにする。
+    #[test]
+    fn masked_measure_reads_metadata() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root"),
+            vec![
+                file("big.jpg", r"C:\root", 10),
+                file("small.jpg", r"C:\root", 20),
+                file("none.jpg", r"C:\root", 40),
+                dir("sub", r"C:\root"),
+            ],
+        );
+        fs.set_directory_listing(
+            PathBuf::from(r"C:\root\sub"),
+            vec![file("big2.jpg", r"C:\root\sub", 5)],
+        );
+        let resolver = WidthTable(vec![
+            (PathBuf::from(r"C:\root\big.jpg"), 4000),
+            (PathBuf::from(r"C:\root\small.jpg"), 800),
+            (PathBuf::from(r"C:\root\sub\big2.jpg"), 2000),
+        ]);
+        let mask = SubtreeMask::parse("*.jpg width:>1000");
+
+        let totals = measure_tree(
+            &fs,
+            &vpath(r"C:\root"),
+            None,
+            &|_| {},
+            Some(&mask),
+            &resolver,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(totals.bytes, 15, "幅 > 1000 の 2 件だけを足すべき");
+        assert_eq!(totals.files, 2);
+        assert_eq!(totals.dirs, 1);
     }
 
     /// トップレベルの対象がファイルなら、マスクに関わらず必ず数える（利用者が明示的に
@@ -888,10 +990,18 @@ mod tests {
             cache_key: None,
             modified: None,
         };
-        let parsed = ItemCondition::parse("*.jpg");
+        let parsed = SubtreeMask::parse("*.jpg");
 
-        let totals =
-            measure_target(&fs, &target, None, &|_| {}, Some(&parsed.condition), None).unwrap();
+        let totals = measure_target(
+            &fs,
+            &target,
+            None,
+            &|_| {},
+            Some(&parsed),
+            &NoMetadata,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(
             totals.bytes, 123,
@@ -986,6 +1096,7 @@ mod tests {
             None,
             &|_| {},
             None,
+            &NoMetadata,
             Some(&mut tally),
         )
         .unwrap();
@@ -1015,6 +1126,7 @@ mod tests {
             None,
             &|_| {},
             None,
+            &NoMetadata,
             Some(&mut tally),
         )
         .unwrap();
@@ -1038,7 +1150,10 @@ mod tests {
 
         let mut sum = FolderSizeTotals::default();
         for t in [dir_target(r"C:\one"), dir_target(r"C:\two")] {
-            sum.add(measure_target(&fs, &t, None, &|_| {}, None, Some(&mut tally)).unwrap());
+            sum.add(
+                measure_target(&fs, &t, None, &|_| {}, None, &NoMetadata, Some(&mut tally))
+                    .unwrap(),
+            );
         }
 
         assert_eq!(sum.allocated, 4096);
@@ -1064,6 +1179,7 @@ mod tests {
             None,
             &|_| {},
             None,
+            &NoMetadata,
             Some(&mut tally),
         )
         .unwrap();
@@ -1083,7 +1199,16 @@ mod tests {
         );
         let mock = MockProbe::new(&[(r"C:\root\a.txt", 4096, None)]);
 
-        let totals = measure_tree(&fs, &vpath(r"C:\root"), None, &|_| {}, None, None).unwrap();
+        let totals = measure_tree(
+            &fs,
+            &vpath(r"C:\root"),
+            None,
+            &|_| {},
+            None,
+            &NoMetadata,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(mock.call_count(), 0);
         assert_eq!(totals.allocated, 0);
@@ -1104,6 +1229,7 @@ mod tests {
             None,
             &|_| {},
             None,
+            &NoMetadata,
             Some(&mut tally),
         )
         .unwrap();
@@ -1127,14 +1253,15 @@ mod tests {
         ]);
         let probe = |p: &std::path::Path| mock.probe(p);
         let mut tally = AllocationTally::new(&probe);
-        let parsed = ItemCondition::parse("*.jpg");
+        let parsed = SubtreeMask::parse("*.jpg");
 
         let totals = measure_tree(
             &fs,
             &vpath(r"C:\root"),
             None,
             &|_| {},
-            Some(&parsed.condition),
+            Some(&parsed),
+            &NoMetadata,
             Some(&mut tally),
         )
         .unwrap();
@@ -1173,6 +1300,7 @@ mod tests {
             Some(&cancel),
             &|_| {},
             None,
+            &NoMetadata,
             Some(&mut tally),
         )
         .unwrap_err();
@@ -1206,7 +1334,16 @@ mod tests {
             ..dir_target(r"C:\root")
         };
 
-        let totals = measure_target(&fs, &target, None, &|_| {}, None, Some(&mut tally)).unwrap();
+        let totals = measure_target(
+            &fs,
+            &target,
+            None,
+            &|_| {},
+            None,
+            &NoMetadata,
+            Some(&mut tally),
+        )
+        .unwrap();
 
         assert_eq!(mock.call_count(), 0);
         assert_eq!(totals.files, 2);
@@ -1227,7 +1364,16 @@ mod tests {
             ..file_target(r"C:\root\a.txt", 10)
         };
 
-        let totals = measure_target(&fs, &target, None, &|_| {}, None, Some(&mut tally)).unwrap();
+        let totals = measure_target(
+            &fs,
+            &target,
+            None,
+            &|_| {},
+            None,
+            &NoMetadata,
+            Some(&mut tally),
+        )
+        .unwrap();
 
         assert_eq!(mock.call_count(), 0);
         assert_eq!(totals.alloc_unknown, 1);
@@ -1258,6 +1404,7 @@ mod tests {
             None,
             &|_| count.set(count.get() + 1),
             None,
+            &NoMetadata,
             Some(&mut tally),
         )
         .unwrap();
@@ -1270,6 +1417,7 @@ mod tests {
             None,
             &|_| count.set(count.get() + 1),
             None,
+            &NoMetadata,
             None,
         )
         .unwrap();

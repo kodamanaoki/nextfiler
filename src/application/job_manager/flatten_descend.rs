@@ -83,6 +83,12 @@
 //! - **コピーの Undo は宛先に作ったフォルダーを残す（既知の限界）。** Undo が扱うのは展開後の
 //!   ファイル（生成物をごみ箱へ送る）だけで、`ensure_dest_subdir` が宛先に作ったサブフォルダーは
 //!   記録に載らない——階層再現（#1645）と同じ。
+//! - **メタデータ条件（`width:` / `taken:` / `artist:` 等, #2577）はジョブが 1 件ずつ読んで評価する。**
+//!   [`ItemCondition::parse`](crate::application::item_condition::ItemCondition::parse) はこれらを
+//!   落とす（読み取りに I/O が要る）ので、照合は [`SubtreeMask`] に委ねる——安い条件（名前・サイズ・
+//!   日付）を先に当て、通ったファイルだけ `RoleKind::Metadata` で値を読む。フォルダー・相対パス・
+//!   異常名は読まず不一致（ローカル実体の無い起点ではメタデータ条件は 0 件）。直接選んだファイルに
+//!   マスクが付いた場合も、メタデータ条件があるときだけ評価する（[`expand_descended_with`]）。
 //! - [`Descend::Lift`] はマスクを無視する。引き上げは「器の直下の子を 1 段上へ」運ぶ操作で、
 //!   配下を列挙する操作ではない。
 //!
@@ -97,7 +103,8 @@
 //! [`Descend::Lift`] とは併用しない（除外付きの転送は通常の配置でしか投入されない）ので、
 //! 両者の腕では除外を見ない。
 
-use crate::application::item_condition::ItemCondition;
+use crate::application::roles_updater::RoleResolver;
+use crate::application::subtree_mask::SubtreeMask;
 use crate::domain::error::AppError;
 use crate::domain::exclude_patterns::ExcludePatterns;
 use crate::domain::file_system::{
@@ -224,11 +231,16 @@ const PROGRESS_EVERY: usize = 64;
 /// ——`img/a/broken` を再試行して `broken_x.png` になると、別フォルダーの同名ファイルとの
 /// 衝突をこの機能が防げない。読み替えは `transfer_report_controller::retry_sources` が
 /// `owner.descend` を見て行う。
-pub(super) fn expand_descended(
+///
+/// マスクのメタデータ条件（#2577）の値は `metadata` で読む。本番は [`expand_descended`]
+/// （[`MetadataResolver`](crate::infrastructure::item_metadata::MetadataResolver) を渡す包み）、
+/// テストは偽のリゾルバを渡せる本関数を直接呼ぶ。
+pub(super) fn expand_descended_with(
     items: &[TransferSource],
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
     cancellation_token: &AtomicBool,
     unfinished: &mut Vec<UnfinishedItem>,
+    metadata: &dyn RoleResolver,
 ) -> Result<DescendExpansion, AppError> {
     // 降下の指示もマスクも 1 つも無ければ、従来の転送と 1 バイトも違わない道を通す
     // （`get_item` の往復も 1 回払わない）。
@@ -288,9 +300,21 @@ pub(super) fn expand_descended(
                     }
                 };
                 if !entry.is_dir() {
-                    // ファイルそのものに付いた絞り込みは効かせない（利用者が明示的に選んだ）。
+                    // ファイルそのものに付いた絞り込みは、原則効かせない（利用者が明示的に選んだ）。
                     // 除外パターンに当たる直接選択のファイルは投入側（`selection_sources_inner`）
-                    // が落としている。
+                    // が落としている。保持スコープ（#2229）もファイルにマスクを付けないので
+                    // 「直接選んだファイルは常に対象」の規約は変わらない。
+                    //
+                    // 例外（#2577）: 包含マスクがメタデータ条件を読むときだけ評価する。直接選んだ
+                    // ファイルにマスクが付くのは、条件付き操作（#1451 / #2240）がメタデータ条件を
+                    // UI スレッドで読めないため投入側がジョブへ委ねたときだけ。不一致なら黙って
+                    // 運ばない（`placements` / `expanded` / `unfinished` のどれにも載せない）。
+                    if let SubtreeFilter::Include(mask) = filter {
+                        let parsed = SubtreeMask::parse(mask);
+                        if parsed.reads_metadata() && !parsed.matcher(metadata).matches(&entry) {
+                            continue;
+                        }
+                    }
                     placements.insert(
                         item.path.clone(),
                         DescendedPlacement {
@@ -315,6 +339,7 @@ pub(super) fn expand_descended(
                         &mut opened,
                         &mut expanded,
                         &mut found,
+                        metadata,
                     )?,
                     // 除外は「運び出して空にした」フォルダーを作らない——降りたフォルダーには
                     // 必ず除外物が残るので、移動の後始末（`opened`）は積まない。
@@ -409,11 +434,12 @@ pub(super) fn expand_descended(
 
         // 保持フィルター（#2229）。マスクが付いていれば、集中複写でもファイルは一致した
         // ものだけへ絞る。1 回だけ組んで while ループ全体で使い回す。
-        let mask_condition = item.include_mask().map(ItemCondition::parse);
-        let mask_matcher = mask_condition.as_ref().map(|p| p.condition.matcher());
+        // メタデータ条件（#2577）はここで 1 件ずつ読んで評価する。
+        let mask_condition = item.include_mask().map(SubtreeMask::parse);
+        let mask_matcher = mask_condition.as_ref().map(|m| m.matcher(metadata));
         let mask_matches_all = mask_condition
             .as_ref()
-            .map(|p| p.condition.is_empty())
+            .map(SubtreeMask::is_empty)
             .unwrap_or(true);
         // opened の絞り込み（マスクがある場合だけ。無ければ従来どおり無条件で積む）。
         let mut masked_opened_candidates: Vec<(Vec<String>, PathBuf, usize)> = Vec::new();
@@ -495,12 +521,10 @@ pub(super) fn expand_descended(
                 }
                 if let Some(matcher) = &mask_matcher
                     && !mask_matches_all
+                    && !matcher.matches(&child)
                 {
-                    let name_lower = child.name.to_lowercase();
-                    if !matcher.matches(&child, &name_lower) {
-                        // 一致しないファイルは黙って飛ばす（unfinished に載せない）。
-                        continue;
-                    }
+                    // 一致しないファイルは黙って飛ばす（unfinished に載せない）。
+                    continue;
                 }
                 let dest_name = descended_flatten_name(&base, &sub_dirs, &child.name, separator);
                 // 出所での居場所。`top_name` を先頭に置いて `sub_dirs` を続けた列——`base`
@@ -564,6 +588,22 @@ pub(super) fn expand_descended(
     })
 }
 
+/// [`expand_descended_with`] へ本番のメタデータ解決（`RoleKind::Metadata`）を渡す包み。
+pub(super) fn expand_descended(
+    items: &[TransferSource],
+    progress: &(dyn Fn(ProgressInfo) + Send + Sync),
+    cancellation_token: &AtomicBool,
+    unfinished: &mut Vec<UnfinishedItem>,
+) -> Result<DescendExpansion, AppError> {
+    expand_descended_with(
+        items,
+        progress,
+        cancellation_token,
+        unfinished,
+        &crate::infrastructure::item_metadata::MetadataResolver,
+    )
+}
+
 /// 条件付き削除（#2240）の走査用。[`expand_descended`] を呼び、展開後の項目列だけを返す薄い
 /// 包み——削除は転送と違って配置（`placements`）も開いたフォルダーの後始末（`opened`）も要らない
 /// （Undo は #541 の通常の削除履歴が担い、この走査は結果を数えるためだけの読み取り）。
@@ -585,6 +625,23 @@ pub(super) fn collect_masked_files(
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
     cancellation_token: &AtomicBool,
     unfinished: &mut Vec<UnfinishedItem>,
+) -> Result<Vec<TransferSource>, AppError> {
+    collect_masked_files_with(
+        items,
+        progress,
+        cancellation_token,
+        unfinished,
+        &crate::infrastructure::item_metadata::MetadataResolver,
+    )
+}
+
+/// [`collect_masked_files`] のリゾルバ注入版（#2577。メタデータ条件の値を `metadata` で読む）。
+pub(super) fn collect_masked_files_with(
+    items: &[TransferSource],
+    progress: &(dyn Fn(ProgressInfo) + Send + Sync),
+    cancellation_token: &AtomicBool,
+    unfinished: &mut Vec<UnfinishedItem>,
+    metadata: &dyn RoleResolver,
 ) -> Result<Vec<TransferSource>, AppError> {
     let mut descendable: Vec<TransferSource> = Vec::with_capacity(items.len());
     for item in items {
@@ -608,7 +665,13 @@ pub(super) fn collect_masked_files(
         }
         descendable.push(item.clone());
     }
-    let expansion = expand_descended(&descendable, progress, cancellation_token, unfinished)?;
+    let expansion = expand_descended_with(
+        &descendable,
+        progress,
+        cancellation_token,
+        unfinished,
+        metadata,
+    )?;
     Ok(expansion.items)
 }
 
@@ -748,12 +811,14 @@ fn expand_masked(
     opened: &mut Vec<OpenedSource>,
     expanded: &mut Vec<TransferSource>,
     found: &mut usize,
+    metadata: &dyn RoleResolver,
 ) -> Result<(), AppError> {
     // 評価に I/O が要るトークン（`content:` / `empty:` / `tag:`）は `ItemCondition::parse` が
-    // 落とす（一覧の表示と同じ読み方）。条件が 1 つも残らなければ絞らない（全ファイル一致）。
-    let parsed = ItemCondition::parse(mask);
-    let matcher = parsed.condition.matcher();
-    let match_all = parsed.condition.is_empty();
+    // 落とす（一覧の表示と同じ読み方）。メタデータ条件（#2577）だけはここで 1 件ずつ読んで評価する。
+    // 条件が 1 つも残らなければ絞らない（全ファイル一致）。
+    let parsed = SubtreeMask::parse(mask);
+    let matcher = parsed.matcher(metadata);
+    let match_all = parsed.is_empty();
 
     // 起点が reparse point なら、配下のファイルは降りて運ぶが（`copy_one_item` の `top_src`
     // と同じ規約）、後始末（#2029）の対象にはしない。
@@ -822,12 +887,9 @@ fn expand_masked(
                 queue.push_back((child.path, deeper, child.name));
                 continue;
             }
-            if !match_all {
-                let name_lower = child.name.to_lowercase();
-                if !matcher.matches(&child, &name_lower) {
-                    // 一致しないファイルは黙って飛ばす（unfinished に載せない）。
-                    continue;
-                }
+            if !match_all && !matcher.matches(&child) {
+                // 一致しないファイルは黙って飛ばす（unfinished に載せない）。
+                continue;
             }
 
             let mut rel_dir = item.rel_dir.clone();
