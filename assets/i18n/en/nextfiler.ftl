@@ -2413,6 +2413,7 @@ seafile-error-encrypted-library = The encrypted library "{ $name }" cannot be op
 # because for a move "not delivered" also implies the item is still at the source.
 transfer-report-title-copy = Items Not Copied
 transfer-report-title-copy-verify = Items with copy or verification problems
+transfer-report-title-move-verify = Items with move or verification problems
 transfer-report-title-move = Items Not Moved
 transfer-report-col-name = Name
 # The location column shows the parent folder. The list can include descendants, not just
@@ -2426,8 +2427,12 @@ transfer-report-reason-unknown = Unknown
 transfer-report-reason-verify-mismatch = Verification mismatch
 transfer-report-reason-verify-unreadable = Could not verify
 transfer-report-reason-not-verified = Not verified (server-side copy)
+transfer-report-reason-verify-mismatch-move = Verification mismatch (source kept)
+transfer-report-reason-verify-unreadable-move = Could not verify (source kept)
+transfer-report-reason-not-verified-move = Not verified (source kept)
 transfer-report-summary = { $count } item(s) were not transferred. Check the ones you want to retry.
 transfer-report-summary-verify = { $count } item(s) had problems. Check the ones you want to retry.
+transfer-report-summary-verify-move = { $count } item(s) had problems. Their sources were kept (a problem in one file inside a folder keeps the whole folder). Check the ones you want to retry.
 transfer-report-retry = &Retry
 # Reason for items dropped before, or rejected when, handing them to the shell.
 transfer-report-detail-not-queued = Could not start the transfer
@@ -2527,4 +2532,5 @@ job-list-outcome-failed = Failed
 job-list-outcome-cancelled = Cancelled
 job-list-detail-unfinished = Items not transferred ({ $count }):
 job-list-detail-unfinished-verify = Items with copy or verification problems ({ $count }):
+job-list-detail-unfinished-verify-move = Items with move or verification problems ({ $count }):
 job-list-detail-more = … and { $count } more

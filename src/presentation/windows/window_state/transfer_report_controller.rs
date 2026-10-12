@@ -93,6 +93,26 @@ pub struct ReportLabels<'a> {
     pub not_verified: &'a str,
 }
 
+/// 検証の 3 種の理由の見出し（#1387 / #2621）。`(不一致, 検証できず, 未検証)` の順。
+///
+/// 移動では出所が残っている（消す前に止めた）ことまで添えた移動版の文言を使う。
+/// `fl!` はキーがリテラルでなければ引けないので、選択はここに 1 か所だけ持つ。
+pub fn verify_reason_labels(is_move: bool) -> (String, String, String) {
+    if is_move {
+        (
+            crate::fl!("transfer-report-reason-verify-mismatch-move"),
+            crate::fl!("transfer-report-reason-verify-unreadable-move"),
+            crate::fl!("transfer-report-reason-not-verified-move"),
+        )
+    } else {
+        (
+            crate::fl!("transfer-report-reason-verify-mismatch"),
+            crate::fl!("transfer-report-reason-verify-unreadable"),
+            crate::fl!("transfer-report-reason-not-verified"),
+        )
+    }
+}
+
 /// [`UnfinishedItem`] の列を一覧の行へ落とす（#1904）。
 ///
 /// 並びは受け取った順のまま——転送の順に見えていないと、どこで何が起きたのかを追えない。

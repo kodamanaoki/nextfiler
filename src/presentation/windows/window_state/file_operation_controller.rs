@@ -701,6 +701,9 @@ impl FileOperationController {
             _ => None,
         };
 
+        let is_move = op_type == file_op::MOVE_ITEMS;
+        let (mismatch, unreadable, not_verified) =
+            super::transfer_report_controller::verify_reason_labels(is_move);
         let rows = report
             .map(|report| {
                 report_rows(
@@ -709,9 +712,9 @@ impl FileOperationController {
                         skipped: &crate::fl!("transfer-report-reason-skipped"),
                         failed: &crate::fl!("transfer-report-reason-failed"),
                         unknown: &crate::fl!("transfer-report-reason-unknown"),
-                        mismatch: &crate::fl!("transfer-report-reason-verify-mismatch"),
-                        unreadable: &crate::fl!("transfer-report-reason-verify-unreadable"),
-                        not_verified: &crate::fl!("transfer-report-reason-not-verified"),
+                        mismatch: &mismatch,
+                        unreadable: &unreadable,
+                        not_verified: &not_verified,
                     },
                     &|detail| match detail {
                         crate::domain::file_system::FailureDetail::Raw(text) => text.clone(),
@@ -730,7 +733,11 @@ impl FileOperationController {
             &rows,
             &if report.is_some_and(|r| has_verify_rows(&r.unfinished)) {
                 // 運べたが一致しない行に「運ばれなかった」は合わない（#1387）。
-                crate::fl!("job-list-detail-unfinished-verify", count = rows.len())
+                if is_move {
+                    crate::fl!("job-list-detail-unfinished-verify-move", count = rows.len())
+                } else {
+                    crate::fl!("job-list-detail-unfinished-verify", count = rows.len())
+                }
             } else {
                 crate::fl!("job-list-detail-unfinished", count = rows.len())
             },
@@ -961,6 +968,21 @@ impl FileOperationController {
             && !entry.verifying
         {
             entry.verifying = true;
+            entry.rate = Default::default();
+            let label = Self::build_operation_label(state, job_id);
+            if let Some(entry) = state.ui.progress_dialogs.get(&job_id) {
+                entry.dialog.set_operation_label(&label);
+            }
+        }
+
+        // 検証から別の段階へ戻った（#2621）。移動はグループごとに「コピー → 照合 → 削除」を
+        // 繰り返すので、進捗は Job → Verify → Job … と行き来する。「（検証中）」を残したままだと
+        // 次のグループのコピーや削除まで検証中と読める。上と対称に、印を戻して推定をやり直す。
+        if info.byte_scope != crate::domain::file_system::ByteProgressScope::Verify
+            && let Some(entry) = state.ui.progress_dialogs.get_mut(&job_id)
+            && entry.verifying
+        {
+            entry.verifying = false;
             entry.rate = Default::default();
             let label = Self::build_operation_label(state, job_id);
             if let Some(entry) = state.ui.progress_dialogs.get(&job_id) {
@@ -1362,6 +1384,95 @@ mod tests {
         let after_second = format!("{:?}", state.ui.progress_dialogs[&job].rate);
         assert_ne!(
             after_second, after_first,
+            "2 回目の観測が積まれていない（毎回やり直している）"
+        );
+    }
+
+    /// ジョブ一覧の詳細は、移動なら移動版の見出しと理由で組まれる（#2621）。
+    ///
+    /// 落ちる条件: 移動の検証の行にコピー用の見出し・理由が出る、移動版の訳が引けない。
+    #[test]
+    fn move_job_detail_uses_the_move_wording_for_verify_rows() {
+        crate::tests::i18n::init_i18n();
+        let report = crate::application::job_manager::TransferReport {
+            unfinished: vec![crate::domain::file_system::UnfinishedItem::from_path(
+                std::path::PathBuf::from("C:\\a.txt"),
+                crate::domain::file_system::UnfinishedKind::VerifyMismatch,
+            )],
+            sources: vec![],
+            nothing_matched: false,
+        };
+        let detail = |op| {
+            FileOperationController::completed_job_record(
+                crate::application::job_manager::JobId::from_raw(1),
+                op,
+                None,
+                Ok(()),
+                Some(&report),
+            )
+            .detail
+        };
+        let moved = detail(file_op::MOVE_ITEMS);
+        let copied = detail(file_op::COPY_ITEMS);
+        assert!(!moved.is_empty());
+        assert_ne!(moved, copied, "移動がコピーと同じ見出し・理由");
+        assert!(!moved.contains("job-list-detail"), "{moved}");
+        assert!(!moved.contains("transfer-report-reason"), "{moved}");
+    }
+
+    /// 検証から別の段階へ戻ったら印を戻し、推定器をやり直す（#2621）。
+    ///
+    /// 落ちる条件: 戻さない（「（検証中）」が次のコピーまで残る）、戻すときに推定器をやり直さない。
+    #[test]
+    fn verifying_flag_clears_when_copy_progress_resumes() {
+        use crate::domain::file_system::ByteProgressScope;
+        let (mut state, _dialog, _fs) = setup_test_state();
+        let job = crate::application::job_manager::JobId::from_raw(1);
+        let window = HWND(std::ptr::null_mut());
+
+        let payload = |scope: ByteProgressScope, total: u64, processed: u64| {
+            let mut p = progress_payload(job, 1, 0);
+            p.info.byte_scope = scope;
+            p.info.total_bytes = total;
+            p.info.processed_bytes = processed;
+            p
+        };
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            payload(ByteProgressScope::Job, 100 << 20, 0),
+        );
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            payload(ByteProgressScope::Verify, 200 << 20, 0),
+        );
+        assert!(state.ui.progress_dialogs[&job].verifying);
+        let verify_rate = format!("{:?}", state.ui.progress_dialogs[&job].rate);
+
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            payload(ByteProgressScope::Job, 100 << 20, 1 << 20),
+        );
+        let entry = &state.ui.progress_dialogs[&job];
+        assert!(!entry.verifying, "コピー段階へ戻っても検証中のまま");
+        assert_ne!(
+            format!("{:?}", entry.rate),
+            verify_rate,
+            "推定器がやり直されていない"
+        );
+
+        // 戻ったあとの 2 回目の Job 進捗ではやり直さない（毎回捨てない）。
+        let after_first = format!("{:?}", entry.rate);
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            payload(ByteProgressScope::Job, 100 << 20, 2 << 20),
+        );
+        assert_ne!(
+            format!("{:?}", state.ui.progress_dialogs[&job].rate),
+            after_first,
             "2 回目の観測が積まれていない（毎回やり直している）"
         );
     }
