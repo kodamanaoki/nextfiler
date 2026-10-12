@@ -425,6 +425,19 @@ pub trait RowDecorator: Send + Sync {
     /// 何もしなければ既定の描画（単色・オーバーレイ無し・非薄表示）になる。可視行ごと・再描画ごとに
     /// 呼ばれるため軽量に保つこと（詳細はトレイトのドキュメント参照）。
     fn decorate(&self, item: &FileItem, roles: &mut ItemRoles);
+
+    /// [`decorate`](Self::decorate) に、一覧モデルが全件走査で載せた**メタデータの走査済みの値**
+    /// （#2578。未走査・値なしは `None`）を添えて呼ぶ。メタデータ条件のタグ自動付与ルールの
+    /// ように値で装飾を変える実装だけが上書きする。既定は値を捨てて `decorate` へ委譲する。
+    /// モデルの描画経路（`roles_for`）はこちらを呼ぶ。同期 I/O をしないこと（`decorate` と同じ）。
+    fn decorate_with_metadata(
+        &self,
+        item: &FileItem,
+        _metadata: Option<&MetadataSortValues>,
+        roles: &mut ItemRoles,
+    ) {
+        self.decorate(item, roles);
+    }
 }
 
 /// ビューに供給するデータソースの抽象。
@@ -1763,8 +1776,9 @@ impl FileItemModel {
             self.expanded.contains(&src_idx),
             self.show_location,
         );
+        let metadata = self.keys.get(src_idx).and_then(|k| k.metadata.value());
         for decorator in &self.decorators {
-            decorator.decorate(item, &mut roles);
+            decorator.decorate_with_metadata(item, metadata, &mut roles);
         }
         roles
     }

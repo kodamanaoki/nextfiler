@@ -356,6 +356,17 @@ impl ItemListView {
             .cloned()
     }
 
+    /// 表示順 `index` の行のメタデータ走査状態つきの値を複製して返す（#2578）。範囲外・モデル
+    /// 未設定・値を持たないモデル（ツリー）は `None`。
+    pub fn metadata_at(&self, index: usize) -> Option<crate::application::item_model::MetadataKey> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state
+            .model
+            .as_deref()
+            .and_then(|m| m.metadata_at(index))
+            .cloned()
+    }
+
     /// `prefix` 自身、またはその配下（区切り境界つき）にあたる行の path 一覧（#2250）。
     ///
     /// フラットモデル以外（ツリー）では空。検索結果一覧の `LiveSearchChange::Remove { subtree:

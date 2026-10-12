@@ -336,6 +336,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn item_at(&self, index: usize) -> Option<FileItem> {
         self.item_at(index)
     }
+    fn metadata_at(&self, index: usize) -> Option<crate::application::item_model::MetadataKey> {
+        self.metadata_at(index)
+    }
     fn for_each_item(&self, f: &mut dyn FnMut(usize, usize, &FileItem)) {
         self.for_each_item(f);
     }

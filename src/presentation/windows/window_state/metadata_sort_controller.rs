@@ -10,16 +10,23 @@
 //! ファイルがあれば `Tab.pending_metadata_mark` に待ちを置いて走査を起こし、**最初の完了で 1 回だけ**
 //! [`MetadataSortController::apply_pending_mark`] が当てる（その時点の未走査は不一致）。
 //!
+//! タグ自動付与ルール（#2578）がメタデータ条件を持つ間も走査の需要になる。バッジ・「タグ」列は
+//! 一覧モデルの**走査済みの値**で評価するため（未走査は不一致）。ただし需要がタグのルールだけの
+//! ときは、そのルールの場所（`under`）に入るファイルだけを対象にする
+//! （`TagState::metadata_rules_apply_to`、判定は `tags_for` と同じ `scope_witness`）——場所外の
+//! フォルダーを開いただけでは読まない。ルールの編集（`TagController::persist_and_refresh`）も入口に
+//! 加わる。完了時は並びが変わらなくても再描画する（バッジは行の描画で値を引くため）。
+//!
 //! 走査を起こすのは [`MetadataSortController::ensure_metadata_scan`] ただ 1 つで、入口は
 //! ソートの要求（`ViewSettingsController::request_sort`）、グループ化の設定
 //! （`ViewSettingsController::set_group_role`）、列挙完了（保存済みのソートかグループ基準が
 //! メタデータ）、監視差分のバッチ後、そして即時フィルター（#2572）の変更——
 //! `OmnibarController` の `on_query_changed`・保持の解除・`deactivate_inner`・`apply_held_filter`
-//! の 4 つ、およびパターンマークの待ち（`OmnibarController` の `mark_or_defer`、#2578）。フィルターはメタデータ条件の間、走査が済むまで未走査の項目を隠し（プレースホルダーは
+//! の 4 つ、パターンマークの待ち（`OmnibarController` の `mark_or_defer`、#2578）、およびタグルールの編集（`TagController::persist_and_refresh`、#2578）。フィルターはメタデータ条件の間、走査が済むまで未走査の項目を隠し（プレースホルダーは
 //! 「メタデータを読み込み中」）、完了時の `set_item_metadata` で一致項目が現れる。ストリーミングの途中バッチからは呼ばない（#533: 列挙の途中のモデルへ
 //! 値を当てない）。
 //!
-//! ソートもグループ化もフィルターもマークの待ちもメタデータでないとき（メタデータ以外へ戻したとき）は、同じ入口が
+//! ソートもグループ化もフィルターもマークの待ちもタグのルールもメタデータでないとき（メタデータ以外へ戻したとき）は、同じ入口が
 //! 飛行中の走査を取り消す——どの入口から来ても「並べるにも、グループ化するにも、絞るにもメタデータが
 //! 要らないなら走査は要らない」で一貫する。
 //!
@@ -91,7 +98,8 @@ impl MetadataSortController {
     /// とき、未走査のファイルを全件走査へ投入する。
     ///
     /// 投入するのは、ソート指定（主キーか副キー）・グループ化の基準・即時フィルター・待ちの
-    /// パターンマーク（#2578）のいずれかがメタデータを読み、未走査の行があり、かつそのタブに飛行中の走査が無いときだけ。どれもメタデータを
+    /// パターンマーク（#2578）・メタデータ条件のタグルール（#2578。この場合は場所に入る
+    /// ファイルだけ）のいずれかがメタデータを読み、未走査の行があり、かつそのタブに飛行中の走査が無いときだけ。どれもメタデータを
     /// 要らなければ飛行中の走査を取り消す。ストリーミング列挙の最中は投入しない。
     pub(crate) fn ensure_metadata_scan(
         state: &mut WindowState,
@@ -120,11 +128,14 @@ impl MetadataSortController {
         // 押してすぐ別の列へ戻した場合など）読み続けても完了時に無関係の背景ソートを捨てさせるだけなので止める。
         let grouped_by_metadata = matches!(lv.group_role(), Some(SortRole::Metadata(_)));
         // パターンマークの待ち（#2578）も需要。数えないと、待っている走査を「需要なし」で取り消す。
-        if !lv.current_sort().has_metadata_role()
-            && !grouped_by_metadata
-            && !lv.filter_reads_metadata()
-            && tab.pending_metadata_mark.is_none()
-        {
+        let list_need = lv.current_sort().has_metadata_role()
+            || grouped_by_metadata
+            || lv.filter_reads_metadata()
+            || tab.pending_metadata_mark.is_some();
+        // タグ自動付与ルールがメタデータ条件を持つ間（#2578）もタグの需要。ただしこちらだけが
+        // 需要のときは、ルールの場所に入るファイルだけを対象にする（下の絞り込み）。
+        let tag_need = state.ui.tags.has_metadata_rules();
+        if !list_need && !tag_need {
             Self::cancel_for_tab(state, pane_index, tab_index);
             return;
         }
@@ -138,8 +149,18 @@ impl MetadataSortController {
         let current = tab.navigator.get_current_path().clone();
         let mut targets: Vec<MetadataScanTarget> = Vec::new();
         // フィルターに依らず全項目を見る（並びはフィルターと無関係なモデル全体の順序）。
+        let tags = &state.ui.tags;
         lv.for_each_unfiltered_item_with_id(&mut |stable_id, item| {
             if !unscanned.contains(&stable_id) {
+                return;
+            }
+            // 需要がタグのルールだけなら、ルールの場所の外のファイルは読まない（場所外の
+            // フォルダーを開いただけで全件を走査しない）。判定は `tags_for` と同じ証人で行う。
+            if !list_need
+                && !tags.metadata_rules_apply_to(
+                    crate::application::navigator::scope_witness(&current, item).as_deref(),
+                )
+            {
                 return;
             }
             // サムネイルの要求サイズはメタデータの解決に関係しない（0 以下＝既定）。
@@ -266,7 +287,12 @@ impl MetadataSortController {
                     apply_metadata_cells(lv.as_ref(), *stable_id, metadata.as_deref());
                 }
                 // 比較キー。並びが変わったら true。
-                Some(lv.apply_item_metadata(&accepted))
+                let reordered = Some(lv.apply_item_metadata(&accepted));
+                // 値を受け取った行があれば、並びが変わらなくても再描画する。メタデータ条件の
+                // タグ自動付与ルール（#2578）のバッジは行の描画で値を引くので、並びが動かないと
+                // 走査前のまま古い表示が残る。
+                lv.invalidate();
+                reordered
             }
         };
 
@@ -347,6 +373,8 @@ mod tests {
         cells: crate::presentation::windows::window_state::pane_test_support::CellTextsHandle,
         /// モックのチェック行（表示 index）。
         checked: Arc<std::sync::Mutex<Vec<i32>>>,
+        /// モックの呼び出し記録（`invalidate` など）。
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl Fixture {
@@ -357,6 +385,7 @@ mod tests {
             let model = mock.real_model.clone();
             let cells = mock.cell_texts.clone();
             let checked = mock.checked_indices.clone();
+            let calls = mock.calls.clone();
             state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
             let probe = ScanProbe::new(titles, gated);
             attach_scan_probe(&mut state, &probe);
@@ -368,6 +397,7 @@ mod tests {
                 model,
                 cells,
                 checked,
+                calls,
             }
         }
 
@@ -1114,5 +1144,166 @@ mod tests {
             "一致行が全部マーク済みなので解除になる"
         );
         assert_eq!(f.tab().pending_metadata_mark, None);
+    }
+
+    // ─── タグ自動付与ルールのメタデータ条件（#2578 M2）────────────────────
+
+    /// タグ機能を配線し、メタデータ条件のルール 1 本（場所 `under`、空なら限定なし）を載せる。
+    fn set_metadata_rule(f: &mut Fixture, under: &str) {
+        use crate::application::tag_manager::TagManager;
+        use crate::application::tag_rule::TagRule;
+        use crate::domain::config::AppConfig;
+        use crate::domain::tag::TagColor;
+        use crate::presentation::itemviews::tag_badges::TagState;
+        use crate::presentation::theme::color_tokens::{AccentColors, ColorTokens};
+        let store = Arc::new(TagManager::new());
+        let tag = store.create("大きい", TagColor::Red).id;
+        store.set_rules(vec![TagRule::new(tag, "width:>1", under, true)]);
+        f.state.ui.tags = TagState::new(store);
+        f.state.ui.tags.refresh_colors(
+            &ColorTokens::new(false, AccentColors::DEFAULT),
+            &AppConfig::default(),
+        );
+    }
+
+    /// ルールを今のストアへ差し替える（`under` 空は限定なし）。
+    fn replace_rules(f: &Fixture, condition: &str, under: &str) {
+        use crate::application::tag_rule::TagRule;
+        use crate::domain::tag::TagStore;
+        let store = f.state.ui.tags.store().expect("store").clone();
+        let tag = store.tags()[0].id.clone();
+        store.set_rules(vec![TagRule::new(tag, condition, under, true)]);
+    }
+
+    /// メタデータ条件のタグルールだけが需要のとき、走査はルールの場所に入るときだけ起こる。
+    /// 場所が別フォルダーのルールだけなら走査は出ず、場所が表示中フォルダー（配下を含む）か
+    /// 場所なしなら出る。
+    ///
+    /// 落ちる条件: タグを需要に数えない（場所なしでも走査が出ない）／場所で絞らない（別
+    /// フォルダーのルールだけでも走査が出る）。
+    #[test]
+    fn tag_metadata_rule_triggers_scan_only_in_scope() {
+        let mut f = Fixture::new(vec![file("a.txt", 10), file("b.txt", 20)], &[], false);
+        assert_eq!(f.tab().metadata_scan, None, "前提: 需要なし");
+        let here = f.state.ui.pane_manager.panes[0]
+            .get_current_path()
+            .to_canonical_url();
+
+        // 場所が別フォルダー: 走査しない。
+        set_metadata_rule(&mut f, r"D:\elsewhere");
+        MetadataSortController::ensure_metadata_scan(&mut f.state, 0, 0);
+        assert_eq!(
+            f.tab().metadata_scan,
+            None,
+            "場所外のルールだけでは走査しない"
+        );
+
+        // 場所が表示中のフォルダー: その配下のファイルを読む。
+        replace_rules(&f, "width:>1", &here);
+        MetadataSortController::ensure_metadata_scan(&mut f.state, 0, 0);
+        assert!(
+            f.tab().metadata_scan.is_some(),
+            "場所に入るファイルがあれば走査する"
+        );
+        wait_until_jobs_idle(&f.state);
+        let mut asked = f.probe.asked();
+        asked.sort();
+        assert_eq!(asked, vec!["a.txt", "b.txt"]);
+        let completion = f.probe.take_done().pop().expect("完了通知");
+        MetadataSortController::handle_scanned(&mut f.state, completion);
+        assert_eq!(f.tab().metadata_scan, None);
+        assert!(f.unscanned().is_empty());
+    }
+
+    /// 場所なしのメタデータ条件のルールも走査の需要になる。
+    ///
+    /// 落ちる条件: 場所なしのルールを `metadata_rules_apply_to(None)` が拒む。
+    #[test]
+    fn tag_metadata_rule_without_scope_triggers_scan() {
+        let mut f = Fixture::new(vec![file("a.txt", 10)], &[], false);
+        set_metadata_rule(&mut f, "");
+        MetadataSortController::ensure_metadata_scan(&mut f.state, 0, 0);
+        assert!(f.tab().metadata_scan.is_some());
+        wait_until_jobs_idle(&f.state);
+    }
+
+    /// タグ機能の無効（オプトアウト）では、メタデータ条件のルールがあっても走査しない。
+    ///
+    /// 落ちる条件: 需要をストアのルールだけで数え、`[tags] enabled = false` を見ない。
+    #[test]
+    fn tag_metadata_rule_does_not_scan_when_tags_are_off() {
+        use crate::domain::config::{AppConfig, TagConfig};
+        use crate::presentation::theme::color_tokens::{AccentColors, ColorTokens};
+        let mut f = Fixture::new(vec![file("a.txt", 10)], &[], false);
+        set_metadata_rule(&mut f, "");
+        let config = AppConfig {
+            tags: Some(TagConfig {
+                enabled: Some(false),
+            }),
+            ..Default::default()
+        };
+        f.state
+            .ui
+            .tags
+            .refresh_colors(&ColorTokens::new(false, AccentColors::DEFAULT), &config);
+
+        MetadataSortController::ensure_metadata_scan(&mut f.state, 0, 0);
+
+        assert_eq!(f.tab().metadata_scan, None);
+    }
+
+    /// ルールの編集（`persist_and_refresh`）で、表示中タブの走査が出る／ルールを消すと取り消される。
+    ///
+    /// 落ちる条件: `persist_and_refresh` が入口を呼ばない（ルールを足しても開いている一覧は
+    /// 次に再列挙するまで走査されずバッジが出ない）／需要が消えても走査を取り消さない。
+    #[test]
+    fn rule_change_triggers_scan() {
+        use crate::presentation::windows::window_state::TagController;
+        let mut f = Fixture::new(vec![file("a.txt", 10), file("b.txt", 20)], &[], true);
+        set_metadata_rule(&mut f, r"D:\elsewhere");
+        replace_rules(&f, "width:>1", "");
+        assert_eq!(
+            f.tab().metadata_scan,
+            None,
+            "前提: 編集しただけでは走査しない"
+        );
+
+        TagController::persist_and_refresh(&mut f.state);
+        assert!(
+            f.tab().metadata_scan.is_some(),
+            "メタデータのルールを足すと表示中タブの走査が出る"
+        );
+
+        replace_rules(&f, "*.txt", "");
+        TagController::persist_and_refresh(&mut f.state);
+        assert_eq!(
+            f.tab().metadata_scan,
+            None,
+            "メタデータのルールが無くなれば走査は取り消される"
+        );
+        f.probe.open_gate();
+        wait_until_jobs_idle(&f.state);
+    }
+
+    /// 走査の完了は、並びが変わらなくても再描画する（バッジは行の描画で値を引くため）。
+    ///
+    /// 落ちる条件: `reordered == false` のとき再描画しない（名前順のままタグだけが走査で
+    /// 決まる一覧で、走査前のバッジが残る）。
+    #[test]
+    fn scan_completion_invalidates_even_when_order_is_unchanged() {
+        let mut f = Fixture::new(vec![file("a.txt", 10), file("b.txt", 20)], &[], false);
+        set_metadata_rule(&mut f, "");
+        MetadataSortController::ensure_metadata_scan(&mut f.state, 0, 0);
+        wait_until_jobs_idle(&f.state);
+        let completion = f.probe.take_done().pop().expect("完了通知");
+        f.calls.lock().unwrap().clear();
+
+        MetadataSortController::handle_scanned(&mut f.state, completion);
+
+        assert_eq!(f.names(), vec!["a.txt", "b.txt"], "並びは動かない");
+        assert!(
+            f.calls.lock().unwrap().iter().any(|c| c == "invalidate"),
+            "並びが動かなくても再描画する"
+        );
     }
 }

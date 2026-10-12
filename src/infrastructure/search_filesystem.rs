@@ -214,6 +214,30 @@ impl ListingSink for PrefixSink<'_> {
     }
 }
 
+/// `item` の実ファイルからメタデータの値を読む。検索のメタデータ条件（#2572）と、`tag:` が
+/// 引くメタデータ条件つきの自動付与ルール（#2578）が共用する——読み方が食い違うと「バッジは
+/// 出ているのに `tag:` で絞ると消える」になる。
+///
+/// 読まずに `None` を返す場合（フォルダーと `..` は値を持たない・絶対パスでない項目は
+/// I/O をしない・シェルで指せない異常名・取り消し後）の理由は [`ItemFilter::metadata_matches`]
+/// の doc を参照。呼ばれたときだけ読む（先に安い条件で絞るのは呼び出し側）。
+fn read_metadata_values(
+    item: &FileItem,
+    cancel: Option<&AtomicBool>,
+) -> Option<MetadataSortValues> {
+    if item.is_dir()
+        || item.file_type == FileType::ParentDir
+        || !item.path.is_absolute()
+        || crate::infrastructure::win32_path::has_shell_unaddressable_component(&item.path)
+        || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    {
+        return None;
+    }
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    crate::infrastructure::item_metadata::read_item_metadata(&item.path)
+        .map(|meta| MetadataSortValues::from(Arc::new(meta)))
+}
+
 /// タグ条件（`tag:`, #1319）の照合。
 ///
 /// `SearchMatcher` に持たせられないのは、項目 → 同一性キーの導出が application 層
@@ -245,7 +269,9 @@ impl TagCondition {
         }
     }
 
-    fn matches(&self, item: &FileItem) -> bool {
+    /// `cancel` は取り消し印（[`ItemFilter::with_cancel`]）。メタデータ条件のルール（#2578）が
+    /// 値を要したときの実ファイル読み取りが見る。
+    fn matches(&self, item: &FileItem, cancel: Option<&AtomicBool>) -> bool {
         let Some(key) = crate::application::navigator::item_identity_key(&self.listing, item)
         else {
             // 同一性キーを作れない場所では「そのタグが付いている」と確かめられない。
@@ -258,9 +284,14 @@ impl TagCondition {
         let scope = crate::application::navigator::scope_witness(&self.listing, item);
         // 一覧のバッジと**同じ口**（ルール由来を含む, #1455）。別の口を通すと「バッジが
         // 出ているのに `tag:` で絞ると消える」という食い違いが起きる。
+        //
+        // メタデータ条件を持つルール（#2578）の値は、一覧のように走査済みキーを持たないので
+        // その場でファイルから読む。提供口は安い条件を通った後にだけ、1 項目で高々 1 度呼ばれる。
         let names: Vec<String> = self
             .store
-            .tags_for_item(&key, scope.as_deref(), item)
+            .tags_for_item(&key, scope.as_deref(), item, &|| {
+                read_metadata_values(item, cancel)
+            })
             .into_iter()
             .map(|t| t.name.to_lowercase())
             .collect();
@@ -354,7 +385,10 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
     fn matches(&self, item: &FileItem) -> bool {
         !self.unverifiable
             && self.matcher.matches(item)
-            && self.tags.as_ref().is_none_or(|t| t.matches(item))
+            && self
+                .tags
+                .as_ref()
+                .is_none_or(|t| t.matches(item, self.cancel))
             && self
                 .matcher
                 .metadata()
@@ -380,17 +414,7 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
     /// 呼び出し側で除外済みの前提で、`a.jpg.` を渡すと Win32 の正規化で別物の `a.jpg` を読む。
     /// 取り消しが立っていれば（[`Self::with_cancel`]）これも読まずに不一致。
     fn metadata_matches(&self, item: &FileItem, m: &MetadataMatcher) -> bool {
-        if item.is_dir()
-            || item.file_type == FileType::ParentDir
-            || !item.path.is_absolute()
-            || crate::infrastructure::win32_path::has_shell_unaddressable_component(&item.path)
-            || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-        {
-            return false;
-        }
-        let _com = crate::infrastructure::com_scope::ComScope::new();
-        crate::infrastructure::item_metadata::read_item_metadata(&item.path)
-            .is_some_and(|meta| m.matches(&MetadataSortValues::from(Arc::new(meta))))
+        read_metadata_values(item, self.cancel).is_some_and(|values| m.matches(&values))
     }
 
     fn empty_folders_only(&self) -> bool {
@@ -2636,6 +2660,44 @@ mod tests {
         .unwrap();
 
         assert_metadata_hits(base, "taken:2024", &["new.jpg"]);
+    }
+
+    /// メタデータ条件のタグルール（#2578）で付いたタグも `tag:` で絞り込める。値は一覧のように
+    /// 走査済みキーを持たないので、その場でファイルから読む（一覧のバッジと同じ値）。
+    ///
+    /// 落ちる条件: `tags_for_item` へ値の提供口を渡さない（`None` 固定でルールが一致せず 0 件）。
+    /// ハンドラーの無い環境では値が読めず 0 件になる（`assert_metadata_hits` と同じ分岐）。
+    #[test]
+    fn a_tag_condition_matches_a_metadata_rule_granted_tag() {
+        use crate::application::tag_manager::TagManager;
+        use crate::application::tag_rule::TagRule;
+        use crate::domain::tag::TagColor;
+        use crate::infrastructure::item_metadata::fixtures::jpeg_bytes_with;
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(
+            base.join("big.jpg"),
+            jpeg_bytes_with(2400, 1200, "2024:05:06 07:08:09"),
+        )
+        .unwrap();
+        fs::write(
+            base.join("small.jpg"),
+            jpeg_bytes_with(800, 600, "2024:05:06 07:08:09"),
+        )
+        .unwrap();
+        fs::write(base.join("note.txt"), b"text").unwrap();
+        let store = TagManager::new();
+        let red = store.create("大きい", TagColor::Red).id;
+        store.set_rules(vec![TagRule::new(red, "*.jpg width:>1900", "", true)]);
+
+        let fs = make_tag_filtered_fs(base, "tag:大きい", Some(Arc::new(store)));
+        let got = found_names(&fs);
+        if crate::infrastructure::item_metadata::fixtures::handler_registered(".jpg") {
+            assert_eq!(got, vec!["big.jpg"]);
+        } else {
+            assert!(got.is_empty(), "ハンドラー無しでは 0 件のはず: {got:?}");
+        }
     }
 
     /// 追従の再照合は COM 未初期化の素のスレッドで走る。`metadata_matches` が自前で

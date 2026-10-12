@@ -32,6 +32,7 @@
 
 use super::WindowState;
 use super::popup_host::{self, PopupRequest};
+use crate::application::item_model::MetadataKey;
 use crate::application::navigator::{item_identity_key, scope_witness};
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::FileItem;
@@ -78,20 +79,31 @@ impl TagController {
     pub fn selected_targets(state: &WindowState) -> Vec<TagTarget> {
         let idx = state.ui.pane_manager.active_pane_index();
         let pane = &state.ui.pane_manager.panes[idx];
-        Self::targets_from_items(pane.get_current_path(), pane.get_selected_file_items())
+        Self::targets_from_items(
+            pane.get_current_path(),
+            pane.get_selected_file_items_with_metadata(),
+        )
     }
 
     /// 項目列（`current` を表示中のもの）から付け外しの対象を作る（重複なし・並びは保つ）。
     /// [`selected_targets`](Self::selected_targets) と詳細タブ（[`details_targets`](Self::details_targets)）が
     /// 同じ導出を通るための 1 か所。
-    fn targets_from_items(current: &VirtualPath, items: Vec<FileItem>) -> Vec<TagTarget> {
+    fn targets_from_items(
+        current: &VirtualPath,
+        items: Vec<(FileItem, MetadataKey)>,
+    ) -> Vec<TagTarget> {
         let mut targets: Vec<TagTarget> = Vec::new();
-        for item in items {
+        for (item, metadata) in items {
             if let Some(key) = item_identity_key(current, &item)
                 && !targets.iter().any(|t| t.key == key)
             {
                 let scope = scope_witness(current, &item);
-                targets.push(TagTarget { key, scope, item });
+                targets.push(TagTarget {
+                    key,
+                    scope,
+                    item,
+                    metadata,
+                });
             }
         }
         targets
@@ -99,11 +111,17 @@ impl TagController {
 
     /// 項目 1 件の付け外しの対象（キー・証人の導出は [`selected_targets`](Self::selected_targets) と同じ）。
     /// `..` と、覚えられない場所の項目は `None`。
-    pub fn target_for_item(current: &VirtualPath, item: &FileItem) -> Option<TagTarget> {
+    ///
+    /// `metadata` は一覧モデルの走査済みの値（#2578。取れなければ `Unscanned`）。
+    pub fn target_for_item(
+        current: &VirtualPath,
+        item: &FileItem,
+        metadata: MetadataKey,
+    ) -> Option<TagTarget> {
         if item.file_type == crate::domain::FileType::ParentDir {
             return None;
         }
-        Self::targets_from_items(current, vec![item.clone()])
+        Self::targets_from_items(current, vec![(item.clone(), metadata)])
             .into_iter()
             .next()
     }
@@ -131,7 +149,7 @@ impl TagController {
         // そこでマークの共通タグを出すと、表示している行と「×」「＋」が操作する行（マーク）が
         // 食い違う（PR#2610 レビュー P2）——マーク 1 件＋カーソル別行と同じく出さない。
         let on_advanced_row = super::PreviewController::on_advanced_row(state, pane_index);
-        let marked = pane.get_marked_file_items();
+        let marked = pane.get_marked_file_items_with_metadata();
         if marked.len() >= 2 {
             if on_advanced_row {
                 return Vec::new();
@@ -143,14 +161,20 @@ impl TagController {
         };
         let Some(target) = lv
             .get_focused_item_index()
-            .and_then(|index| lv.item_at(index as usize))
-            .and_then(|item| Self::target_for_item(current, &item))
+            .and_then(|index| {
+                let index = index as usize;
+                lv.item_at(index).map(|item| {
+                    let metadata = lv.metadata_at(index).unwrap_or(MetadataKey::Unscanned);
+                    (item, metadata)
+                })
+            })
+            .and_then(|(item, metadata)| Self::target_for_item(current, &item, metadata))
         else {
             return Vec::new();
         };
         match marked.first() {
             Some(mark)
-                if item_identity_key(current, mark).as_deref() != Some(target.key.as_str()) =>
+                if item_identity_key(current, &mark.0).as_deref() != Some(target.key.as_str()) =>
             {
                 Vec::new()
             }
@@ -170,13 +194,18 @@ impl TagController {
         let Some((first, rest)) = targets.split_first() else {
             return Vec::new();
         };
-        let mut common = store.tags_for_item(&first.key, first.scope.as_deref(), &first.item);
+        let mut common =
+            store.tags_for_item(&first.key, first.scope.as_deref(), &first.item, &|| {
+                first.metadata.value().cloned()
+            });
         for target in rest {
             if common.is_empty() {
                 break;
             }
             let ids: Vec<TagId> = store
-                .tags_for_item(&target.key, target.scope.as_deref(), &target.item)
+                .tags_for_item(&target.key, target.scope.as_deref(), &target.item, &|| {
+                    target.metadata.value().cloned()
+                })
                 .into_iter()
                 .map(|t| t.id)
                 .collect();
@@ -277,7 +306,9 @@ impl TagController {
         // いるのに、押すと「付ける側」へ倒れて何も変わらない（#1455）。
         let remove = targets.iter().all(|t| {
             store
-                .tags_for_item(&t.key, t.scope.as_deref(), &t.item)
+                .tags_for_item(&t.key, t.scope.as_deref(), &t.item, &|| {
+                    t.metadata.value().cloned()
+                })
                 .iter()
                 .any(|x| x.id == tag.id)
         });
@@ -975,7 +1006,19 @@ impl TagController {
             }
         }
         super::FileOperationController::invalidate_all_list_views(state);
+        Self::ensure_rule_metadata_scans(state);
         Self::refresh_tag_views(state);
+    }
+
+    /// 全ペインの表示中タブにメタデータの全件走査をかける（#2578）。ルールの編集（ルール
+    /// ダイアログの確定も `persist_and_refresh` を通る）でメタデータ条件のルールが現れた／
+    /// 消えたとき、走査の需要が変わるので入口（`ensure_metadata_scan`）へ知らせる。需要が
+    /// 無ければ入口が飛行中の走査を取り消す。
+    fn ensure_rule_metadata_scans(state: &mut WindowState) {
+        for pane_index in 0..state.ui.pane_manager.panes.len() {
+            let tab_index = state.ui.pane_manager.panes[pane_index].active_tab_index();
+            super::MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
+        }
     }
 
     /// タグを**行の集合として**見せている場所を追従させる（#1318 / #1455）。
@@ -1036,7 +1079,9 @@ fn menu_state_for(store: &TagManager, targets: &[TagTarget], tag: &TagId) -> Tag
             continue;
         }
         let by_rule = store
-            .rule_ids_for_item(target.scope.as_deref(), &target.item)
+            .rule_ids_for_item(target.scope.as_deref(), &target.item, &|| {
+                target.metadata.value().cloned()
+            })
             .contains(tag);
         if !manual && !by_rule {
             return TagMenuState {
@@ -1067,6 +1112,10 @@ pub struct TagTarget {
     pub scope: Option<String>,
     /// 行そのもの。
     pub item: FileItem,
+    /// 一覧モデルが全件走査で載せたメタデータ（#2578）。メタデータ条件のルールはこの走査済みの
+    /// 値で評価する（未走査・値なしは不一致）。バッジ・「タグ」列と食い違わないよう、メニュー・
+    /// 詳細タブも同じ値を渡す。
+    pub metadata: MetadataKey,
 }
 
 /// メニューに並べるタグ 1 件の見え方（[`TagController::menu_state`]）。
@@ -1194,6 +1243,7 @@ mod tests {
             scope: Some(key.clone()),
             key,
             item: FileItem::new(name.to_string(), path, FileType::File, 0, None, 0),
+            metadata: crate::application::item_model::MetadataKey::Unscanned,
         }
     }
 

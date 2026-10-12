@@ -363,6 +363,13 @@ impl ListViewOperation for MockListView {
     fn item_at(&self, index: usize) -> Option<FileItem> {
         self.model_items.lock().unwrap().get(index).cloned()
     }
+    fn metadata_at(&self, index: usize) -> Option<crate::application::item_model::MetadataKey> {
+        self.real_model
+            .borrow()
+            .as_deref()
+            .and_then(|m| m.metadata_at(index))
+            .cloned()
+    }
     fn stable_id(&self, index: usize) -> Option<usize> {
         // 安定 ID は表示 index + `stable_id_base`（既定 0 ＝恒等）。既定の `None` を返したままだと、
         // 呼び出し側の `unwrap_or(i)` フォールバックに隠れて安定 ID の取り違えが観測できない。

@@ -521,6 +521,12 @@ pub trait ListViewOperation {
     fn item_at(&self, _index: usize) -> Option<FileItem> {
         None
     }
+    /// 表示順 `index` の行の、メタデータの走査状態つきの値の複製（#2578）。タグ自動付与ルール・
+    /// ユーザーコマンドの `when` が、選択項目の走査済みの値を引く入口。範囲外・モデル未設定・
+    /// 値を持たないモデルは `None`。既定 `None`。
+    fn metadata_at(&self, _index: usize) -> Option<crate::application::item_model::MetadataKey> {
+        None
+    }
     /// 全アイテムを表示順に走査し、各 `(表示 index, 安定 ID, &FileItem)` を `f` へ渡す
     /// （#625 単一ソース化）。全件 `item_at` の複製を避けつつ反復消費（roles 登録・名前解決・
     /// 件数集計）を行うための入口。`f` 内で再度ビューのメソッド（`state_mut`）を呼ぶと二重可変

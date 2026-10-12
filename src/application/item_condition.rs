@@ -31,7 +31,7 @@
 //! | `tag:` | 付与表を参照する（ルールの評価がルールの評価を呼ぶ循環になりうる） |
 //! | `in:` | 走査の起点は検索にしか意味が無い（#1400。転送の展開は名前しか見ない） |
 //! | `exclude:` | 配下を除く判定は検索の走査が担う（#1400。転送の展開は名前しか見ない） |
-//! | `width:` `height:` `pages:` `taken:` `title:` `artist:` `album:` | 値の読み取りに 1 件ごとの I/O が要る（#2572）。一覧の即時フィルターだけは [`ItemCondition::parse_for_listing`] で残し、全件走査（`MetadataScanJob`）の結果で評価する |
+//! | `width:` `height:` `pages:` `taken:` `title:` `artist:` `album:` | 値の読み取りに 1 件ごとの I/O が要る（#2572）。一覧の即時フィルター・パターン一括マーク・タグ自動付与ルール（#2578）は [`ItemCondition::parse_for_listing`] で残し、全件走査（`MetadataScanJob`）の結果で評価する |
 
 use crate::domain::file_system::FileItem;
 use crate::domain::item_metadata::MetadataSortValues;
@@ -203,6 +203,13 @@ impl ItemConditionMatcher<'_> {
         {
             return false;
         }
+        self.matches_name_and_rest(item, name_lower)
+    }
+
+    /// メタデータ条件（#2572）を**見ずに**、名前とそれ以外の条件だけで判定する。呼び出し側が
+    /// 安い条件を先に当て、通った項目にだけ値を引く（`matches_with_metadata` に渡す値を
+    /// 読みに行く）ための口。メタデータ条件の有無にかかわらず結果は同じ。
+    pub fn matches_ignoring_metadata(&self, item: &FileItem, name_lower: &str) -> bool {
         self.matches_name_and_rest(item, name_lower)
     }
 

@@ -26,6 +26,7 @@
 
 use crate::application::tag_rule::{TagRule, TagRuleSet};
 use crate::domain::file_system::FileItem;
+use crate::domain::item_metadata::MetadataSortValues;
 use crate::domain::tag::{Tag, TagColor, TagId, TagStore};
 use crate::domain::virtual_path::VirtualPath;
 use std::collections::HashMap;
@@ -190,8 +191,25 @@ impl TagManager {
     ///
     /// 受け取るのは同一性キーではなく場所の限定を判定する**祖先の証人**（`scope_witness`）。
     /// 理由は [`TagRuleSet::tags_for`](crate::application::tag_rule::TagRuleSet::tags_for) の doc。
-    pub fn rule_ids_for_item(&self, scope: Option<&str>, item: &FileItem) -> Vec<TagId> {
-        self.rule_set().tags_for(scope, item)
+    pub fn rule_ids_for_item(
+        &self,
+        scope: Option<&str>,
+        item: &FileItem,
+        metadata: &dyn Fn() -> Option<MetadataSortValues>,
+    ) -> Vec<TagId> {
+        self.rule_set().tags_for(scope, item, metadata)
+    }
+
+    /// メタデータ条件（#2578）を読む自動付与ルールを持っているか。真なら一覧は全件走査の
+    /// 需要を持つ（[`TagRuleSet::reads_metadata`]）。
+    pub fn has_metadata_rules(&self) -> bool {
+        self.rule_set().reads_metadata()
+    }
+
+    /// メタデータを読むルールのうち、`scope`（`scope_witness`）の項目へ効きうるものがあるか。
+    /// 走査を効く場所のファイルだけに絞るための問い（[`TagRuleSet::metadata_rules_apply_to`]）。
+    pub fn metadata_rules_apply_to(&self, scope: Option<&str>) -> bool {
+        self.rule_set().metadata_rules_apply_to(scope)
     }
 
     /// 評価すべき自動付与ルールを持っているか。
@@ -443,12 +461,18 @@ impl TagStore for TagManager {
     ///
     /// ルールの評価は**ロックを離してから**行う。行の装飾は可視行ごと・再描画ごとに走るので、
     /// ここで握ったままだと、スクロール中は付け外しも保存も待たされる。
-    fn tags_for_item(&self, key: &str, scope: Option<&str>, item: &FileItem) -> Vec<Tag> {
+    fn tags_for_item(
+        &self,
+        key: &str,
+        scope: Option<&str>,
+        item: &FileItem,
+        metadata: &dyn Fn() -> Option<MetadataSortValues>,
+    ) -> Vec<Tag> {
         let rules = self.rule_set();
         if rules.is_empty() {
             return self.tags_for(key); // ルールが無いなら付与表だけ（既定実装と同じ道）。
         }
-        let from_rules = rules.tags_for(scope, item);
+        let from_rules = rules.tags_for(scope, item, metadata);
         let guard = self.lock();
         let assigned = guard.assignments.get(key);
         // 並びは**定義順**。手動とルールで別の並びにすると、同じタグの組でも「どちらで
@@ -783,7 +807,7 @@ mod tests {
         mgr.set_rules(vec![rule(&red, "*.txt")]);
 
         assert_eq!(
-            names(&mgr.tags_for_item(KEY, Some(KEY), &item())),
+            names(&mgr.tags_for_item(KEY, Some(KEY), &item(), &|| None)),
             vec!["作業中"]
         );
         assert!(mgr.tags_for(KEY).is_empty(), "付与表は空のまま");
@@ -800,7 +824,7 @@ mod tests {
         mgr.set_rules(vec![rule(&red, "*.txt")]);
 
         assert_eq!(
-            names(&mgr.tags_for_item(KEY, Some(KEY), &item())),
+            names(&mgr.tags_for_item(KEY, Some(KEY), &item(), &|| None)),
             vec!["作業中", "あとで読む"]
         );
     }
@@ -813,7 +837,7 @@ mod tests {
         mgr.set_rules(vec![rule(&red, "*.txt")]);
 
         assert_eq!(
-            names(&mgr.tags_for_item(KEY, Some(KEY), &item())),
+            names(&mgr.tags_for_item(KEY, Some(KEY), &item(), &|| None)),
             vec!["作業中"]
         );
     }
@@ -837,7 +861,8 @@ mod tests {
         assert_eq!(mgr.rules().len(), 1);
         assert_eq!(mgr.rules()[0].tag, blue);
         assert!(
-            mgr.tags_for_item(KEY, Some(KEY), &item()).is_empty(),
+            mgr.tags_for_item(KEY, Some(KEY), &item(), &|| None)
+                .is_empty(),
             "消したタグはもう配られない"
         );
     }
@@ -874,7 +899,7 @@ mod tests {
 
         assert!(mgr.has_rules());
         assert_eq!(
-            names(&mgr.tags_for_item(KEY, Some(KEY), &item())),
+            names(&mgr.tags_for_item(KEY, Some(KEY), &item(), &|| None)),
             vec!["作業中"]
         );
     }
