@@ -46,6 +46,8 @@ pub enum HashAlgorithm {
     Sha256,
     Sha1,
     Md5,
+    /// SFV（#1391）専用。`ALL` と [`HashAlgorithm::from_hex_len`] には含めない。
+    Crc32,
 }
 
 impl HashAlgorithm {
@@ -59,6 +61,7 @@ impl HashAlgorithm {
             Self::Sha256 => "SHA-256",
             Self::Sha1 => "SHA-1",
             Self::Md5 => "MD5",
+            Self::Crc32 => "CRC32",
         }
     }
 
@@ -68,6 +71,7 @@ impl HashAlgorithm {
             Self::Sha256 => 64,
             Self::Sha1 => 40,
             Self::Md5 => 32,
+            Self::Crc32 => 8,
         }
     }
 
@@ -76,6 +80,10 @@ impl HashAlgorithm {
     /// 期待ハッシュの貼り付け欄で「どのアルゴリズムの値を貼られたか」を決めるのに使う。
     /// 3 種の桁数（64 / 40 / 32）は互いに異なるので一意に定まり、ユーザーにアルゴリズムを
     /// 選ばせる必要がない。
+    ///
+    /// **[`Self::Crc32`]（8 桁）は意図的に除外している。** `ALL` から探すので入らないが、
+    /// 入れると貼り付け値の判定が 8 桁の 16 進を期待値と誤認し、名前中の 8 桁 16 進
+    /// （`deadbeef` など）まで拾ってしまう。CRC32 は SFV として行ごとに読む経路だけが扱う。
     pub fn from_hex_len(len: usize) -> Option<Self> {
         Self::ALL.into_iter().find(|a| a.hex_len() == len)
     }
@@ -116,6 +124,7 @@ struct MultiHasher {
     sha256: Option<Sha256>,
     sha1: Option<Sha1>,
     md5: Option<Md5Context>,
+    crc32: Option<crc32fast::Hasher>,
 }
 
 impl MultiHasher {
@@ -126,6 +135,7 @@ impl MultiHasher {
                 HashAlgorithm::Sha256 => h.sha256 = Some(Sha256::new()),
                 HashAlgorithm::Sha1 => h.sha1 = Some(Sha1::new()),
                 HashAlgorithm::Md5 => h.md5 = Some(Md5Context::new()),
+                HashAlgorithm::Crc32 => h.crc32 = Some(crc32fast::Hasher::new()),
             }
         }
         h
@@ -141,6 +151,9 @@ impl MultiHasher {
         if let Some(m) = self.md5.as_mut() {
             m.consume(bytes);
         }
+        if let Some(c) = self.crc32.as_mut() {
+            c.update(bytes);
+        }
     }
 
     /// 要求順のまま結果を取り出す。同じアルゴリズムを 2 回要求されても計算は 1 回で、
@@ -149,6 +162,7 @@ impl MultiHasher {
         let sha256 = self.sha256.map(|s| hex_lower(&s.finalize()));
         let sha1 = self.sha1.map(|s| hex_lower(&s.finalize()));
         let md5 = self.md5.map(|m| hex_lower(&m.finalize().0));
+        let crc32 = self.crc32.map(|c| format!("{:08x}", c.finalize()));
         algorithms
             .iter()
             .filter_map(|a| {
@@ -156,6 +170,7 @@ impl MultiHasher {
                     HashAlgorithm::Sha256 => sha256.clone(),
                     HashAlgorithm::Sha1 => sha1.clone(),
                     HashAlgorithm::Md5 => md5.clone(),
+                    HashAlgorithm::Crc32 => crc32.clone(),
                 }?;
                 Some(HashOutput { algorithm: *a, hex })
             })
@@ -356,6 +371,22 @@ mod tests {
     const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     const ABC_SHA1: &str = "a9993e364706816aba3e25717850c26c9cd0d89d";
     const ABC_MD5: &str = "900150983cd24fb0d6963f7d28e17f72";
+
+    /// CRC32 の標準検査値（`"123456789"` → 0xCBF43926）。
+    #[test]
+    fn crc32_matches_known_vector() {
+        let mut r: &[u8] = b"123456789";
+        let o = hash_stream(&mut r, &[HashAlgorithm::Crc32], None, None, &|_| {}).unwrap();
+        assert_eq!(o.get(HashAlgorithm::Crc32), Some("cbf43926"));
+    }
+
+    /// CRC32 を `ALL` や桁数判定へ入れると、貼り付け値の判定が 8 桁 16 進を期待値と誤認する。
+    #[test]
+    fn crc32_is_not_in_all_or_from_hex_len() {
+        assert!(!HashAlgorithm::ALL.contains(&HashAlgorithm::Crc32));
+        assert_eq!(HashAlgorithm::from_hex_len(8), None);
+        assert_eq!(parse_expected_hash("deadbeef"), None);
+    }
 
     fn hash_all(data: &[u8]) -> HashOutcome {
         let mut r = data;
