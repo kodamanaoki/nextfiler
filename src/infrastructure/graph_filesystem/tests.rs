@@ -73,7 +73,8 @@ impl GraphProvider for TestProvider {
         _src_ctx: &Self::Ctx,
         _dest_ctx: &Self::Ctx,
     ) -> Result<serde_json::Value, AppError> {
-        unreachable!("TestProvider は copy/move を検証しない")
+        // コピーの要求ボディに載せるだけ（#1387 のテストが使う）。移動は検証しない。
+        Ok(serde_json::json!({ "parentReference": { "path": "dst" } }))
     }
 
     async fn list_sharing_url(
@@ -1053,5 +1054,64 @@ fn the_gate_sits_on_the_only_entry_that_yields_a_ctx() {
     assert!(
         matches!(ungated, Ok(Ok(_))),
         "フックそのものは関門を持たない（＝関門は resolve_context 側にある）: {ungated:?}"
+    );
+}
+
+// ─── コピー後の検証の材料（#1387）────────────────────────────────────────
+
+/// コピー後の検証（#1387）の「未検証」の材料は、**実際に送った項目だけ**。衝突でスキップした
+/// 項目まで入れると、運んでいないものが問題の行になる。
+///
+/// 全件を入れる変異で落ちる（`a.txt` がスキップされても `server_copied` に載る）。
+#[test]
+fn copied_items_exclude_skipped_conflicts() {
+    use crate::domain::file_system::WritableFileSystem;
+    use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+
+    let mut server = Server::new();
+    // a.txt は宛先に居る＝スキップ。b.txt は居ない＝送る。
+    let item_json = r#"{"id": "1", "name": "a.txt", "size": 7,
+                 "lastModifiedDateTime": "2026-01-02T03:04:05Z"}"#;
+    let _a_dest = server
+        .mock("GET", "/drives/testdrive/root:/dst/a.txt")
+        .with_status(200)
+        .with_body(item_json)
+        .create();
+    let _a_src = server
+        .mock("GET", "/drives/testdrive/root:/src/a.txt")
+        .with_status(200)
+        .with_body(item_json)
+        .create();
+    let _b_dest = server
+        .mock("GET", "/drives/testdrive/root:/dst/b.txt")
+        .with_status(404)
+        .create();
+    let copy = server
+        .mock("POST", "/drives/testdrive/root:/src/b.txt:/copy")
+        .with_status(200)
+        .with_body("{}")
+        .expect(1)
+        .create();
+
+    let fs = test_fs(&server.url());
+    let ui = crate::tests::mocks::FixedChoiceDelegate(OverwriteChoice::Skip);
+    let mut conflict = ConflictResolver::new(&ui, true);
+    let (outcome, res) = fs.copy_items_partial(
+        &[PathBuf::from("src/a.txt"), PathBuf::from("src/b.txt")],
+        None,
+        None,
+        Path::new("dst"),
+        None,
+        &mut conflict,
+        None,
+        None,
+        true,
+    );
+
+    assert!(res.is_ok(), "{res:?}");
+    copy.assert();
+    assert_eq!(
+        outcome.server_copied,
+        Some(vec![PathBuf::from("src/b.txt")])
     );
 }

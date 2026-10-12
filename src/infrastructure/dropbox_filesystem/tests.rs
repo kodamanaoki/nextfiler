@@ -1201,7 +1201,7 @@ fn copied_items_exclude_skipped_conflicts() {
 
     assert!(res.is_ok(), "{res:?}");
     copy.assert();
-    assert_eq!(outcome.server_copied, vec![home_url("Src/b.txt")]);
+    assert_eq!(outcome.server_copied, Some(vec![home_url("Src/b.txt")]));
 }
 
 /// 「キャンセル」は操作全体を `OperationCancelled` で止める。

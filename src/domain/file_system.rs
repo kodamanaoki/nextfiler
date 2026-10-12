@@ -1606,9 +1606,14 @@ pub struct NativeCopyOutcome {
     /// 着地をファイル単位で名指せない転送（サーバー内コピー）が、**実際に送った**トップレベル
     /// 項目の出所（投入した `srcs` の要素そのもの。#1387）。
     ///
-    /// コピー後の検証が「未検証」として報せる材料。衝突でスキップした項目は入らない。
-    /// `Default` は空。
-    pub server_copied: Vec<PathBuf>,
+    /// コピー後の検証が「未検証」として報せる材料。
+    ///
+    /// - `Some(list)`: FS が実際に送った項目を控えた（衝突でスキップした項目は入らない）。
+    /// - `None`: この FS は控えていない。呼び出し側は安全側に倒し、転送が成功したなら
+    ///   投入した項目の全件を「未検証」として扱う（控えない FS を黙って成功させない）。
+    ///
+    /// `Default` は `None`。
+    pub server_copied: Option<Vec<PathBuf>>,
 }
 
 impl NativeCopyOutcome {
@@ -1619,7 +1624,7 @@ impl NativeCopyOutcome {
             reproduced_dir_times: Vec::new(),
             unfinished: Vec::new(),
             verify_pairs: None,
-            server_copied: Vec::new(),
+            server_copied: None,
         }
     }
 }

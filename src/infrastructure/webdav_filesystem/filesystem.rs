@@ -37,8 +37,8 @@ use crate::application::unique_name::resolve_duplicate_name;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
-    ProgressInfo, TransferDest, TrashedItem, WebOpenableFileSystem, WritableFileSystem,
-    exists_from_lookup,
+    NativeCopyOutcome, ProgressInfo, TransferDest, TrashedItem, WebOpenableFileSystem,
+    WritableFileSystem, exists_from_lookup, split_transfer_result,
 };
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
@@ -156,6 +156,47 @@ impl WebDavFileSystem {
                 Ok(false)
             }
         }
+    }
+
+    /// `copy_items` の本体。実際に送った（スキップでない）項目の出所を `sent` へ控える（#1387）。
+    /// 途中で `Err` になっても、それまでの控えは残る。
+    #[allow(clippy::too_many_arguments)]
+    fn copy_items_recording(
+        &self,
+        srcs: &[PathBuf],
+        dest_names: Option<&[Option<String>]>,
+        dest: &Path,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+        sent: &mut Vec<PathBuf>,
+    ) -> Result<Vec<TransferDest>, AppError> {
+        let dest_dir = to_server_path(dest);
+        let total = srcs.len();
+        for (i, src) in srcs.iter().enumerate() {
+            if is_cancelled(cancellation_token) {
+                return Err(AppError::OperationCancelled);
+            }
+            let src_path = to_server_path(src);
+            // 宛先で名乗る名前（#1479）。`transfer_resolving_conflict` は `name` から
+            // `Destination` を組み、衝突の有無もその綴りで見るので、ここだけで足りる。
+            let name =
+                crate::domain::file_system::dest_name_at(dest_names, i, &base_name(&src_path));
+            let copied = self.transfer_resolving_conflict(
+                conflict,
+                &src_path,
+                &dest_dir,
+                &name,
+                |target, overwrite| block_on_async(self.client.copy(&src_path, target, overwrite))?,
+            )?;
+            if !copied {
+                continue; // Skip
+            }
+            sent.push(src.clone());
+            emit_progress(progress_callback, src, i, total);
+        }
+        // 実宛先（競合時の自動リネーム）を捕捉しない → 空 Vec（非可逆、Undo 対象外）。
+        Ok(Vec::new())
     }
 
     /// 競合ダイアログへ渡す比較材料を集める（#801）。取れなかった側は空のまま渡し、
@@ -626,31 +667,47 @@ impl WritableFileSystem for WebDavFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        let dest_dir = to_server_path(dest);
-        let total = srcs.len();
-        for (i, src) in srcs.iter().enumerate() {
-            if is_cancelled(cancellation_token) {
-                return Err(AppError::OperationCancelled);
-            }
-            let src_path = to_server_path(src);
-            // 宛先で名乗る名前（#1479）。`transfer_resolving_conflict` は `name` から
-            // `Destination` を組み、衝突の有無もその綴りで見るので、ここだけで足りる。
-            let name =
-                crate::domain::file_system::dest_name_at(dest_names, i, &base_name(&src_path));
-            let copied = self.transfer_resolving_conflict(
-                conflict,
-                &src_path,
-                &dest_dir,
-                &name,
-                |target, overwrite| block_on_async(self.client.copy(&src_path, target, overwrite))?,
-            )?;
-            if !copied {
-                continue; // Skip
-            }
-            emit_progress(progress_callback, src, i, total);
-        }
-        // 実宛先（競合時の自動リネーム）を捕捉しない → 空 Vec（非可逆、Undo 対象外）。
-        Ok(Vec::new())
+        self.copy_items_recording(
+            srcs,
+            dest_names,
+            dest,
+            conflict,
+            progress_callback,
+            cancellation_token,
+            &mut Vec::new(),
+        )
+    }
+
+    fn copy_items_partial(
+        &self,
+        srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
+        dest: &Path,
+        _owner: Option<isize>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+        _collect_verify_pairs: bool,
+    ) -> (NativeCopyOutcome, Result<(), AppError>) {
+        // 既定実装と同じ組み立てに、実際に送った項目の控えを足す（#1387）。
+        let mut sent = Vec::new();
+        let (dests, result) = split_transfer_result(self.copy_items_recording(
+            srcs,
+            dest_names,
+            dest,
+            conflict,
+            progress_callback,
+            cancellation_token,
+            &mut sent,
+        ));
+        (
+            NativeCopyOutcome {
+                server_copied: Some(sent),
+                ..NativeCopyOutcome::from_dests(dests)
+            },
+            result,
+        )
     }
 
     fn move_items(
@@ -1434,6 +1491,60 @@ mod tests {
 
         copied.assert_async().await;
         moved.assert_async().await;
+    }
+
+    /// コピー後の検証（#1387）の「未検証」の材料は、**実際に送った項目だけ**。衝突で
+    /// スキップした項目まで入れると、運んでいないものが問題の行になる。
+    ///
+    /// 全件を入れる変異で落ちる（`a.txt` がスキップされても `server_copied` に載る）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copied_items_exclude_skipped_conflicts() {
+        let mut server = mockito::Server::new_async().await;
+        // a.txt は宛先に居る＝412 でスキップ。b.txt は居ない＝送る。
+        let _refused = server
+            .mock("COPY", "/dav/a.txt")
+            .match_header("Overwrite", "F")
+            .with_status(412)
+            .create_async()
+            .await;
+        let _propfind = server
+            .mock("PROPFIND", mockito::Matcher::Any)
+            .with_status(404)
+            .create_async()
+            .await;
+        let copied = server
+            .mock("COPY", "/dav/b.txt")
+            .match_header("Overwrite", "F")
+            .with_status(201)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let fs = mock_fs(&server);
+        let (outcome, res) = tokio::task::spawn_blocking(move || {
+            let ui = StubUi(crate::domain::job_ui::OverwriteChoice::Skip);
+            let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+            fs.copy_items_partial(
+                &[PathBuf::from("/dav/a.txt"), PathBuf::from("/dav/b.txt")],
+                None,
+                None,
+                Path::new("/dav/docs"),
+                None,
+                &mut conflict,
+                None,
+                None,
+                true,
+            )
+        })
+        .await
+        .expect("blocking task should not panic");
+
+        assert!(res.is_ok(), "{res:?}");
+        copied.assert_async().await;
+        assert_eq!(
+            outcome.server_copied,
+            Some(vec![PathBuf::from("/dav/b.txt")])
+        );
     }
 
     /// 宛先が既存（412）なら UI に尋ね、`Overwrite` を選べば上書きで再送すること。

@@ -1835,7 +1835,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                     // サーバー内コピーはファイル単位の着地を名指せない（#1387）。
                     verify_pairs: None,
                     // 実際に送った項目だけ（スキップした項目は入らない）。
-                    server_copied,
+                    server_copied: Some(server_copied),
                 },
                 result,
             ),

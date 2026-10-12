@@ -988,7 +988,7 @@ impl WritableFileSystem for SeafileFileSystem {
         // サーバー内コピーなので着地は名指せない。実際に送った項目だけを報せる（#1387）。
         (
             NativeCopyOutcome {
-                server_copied,
+                server_copied: Some(server_copied),
                 ..NativeCopyOutcome::default()
             },
             result,

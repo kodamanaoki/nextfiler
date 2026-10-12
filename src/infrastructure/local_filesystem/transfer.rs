@@ -1036,7 +1036,7 @@ fn transfer_items(
             reproduced_dir_times: Vec::new(),
             unfinished,
             verify_pairs,
-            server_copied: Vec::new(),
+            server_copied: None,
         },
         result,
     )

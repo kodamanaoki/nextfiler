@@ -1137,3 +1137,59 @@ fn test_timestamps_cannot_be_set() {
             .is_err()
     );
 }
+
+/// コピー後の検証（#1387）の「未検証」の材料は、**実際に送った項目だけ**。衝突でスキップした
+/// 項目まで入れると、運んでいないものが問題の行になる。
+///
+/// 全件を入れる変異で落ちる（`a.txt` がスキップされても `server_copied` に載る）。
+#[test]
+fn copied_items_exclude_skipped_conflicts() {
+    let mut server = mockito::Server::new();
+    // a.txt は宛先に居る＝スキップ。b.txt は居ない＝送る。
+    let _a_src = server
+        .mock("HEAD", "/b/a.txt")
+        .with_status(200)
+        .with_header("Content-Length", "1")
+        .create();
+    let _a_dest = server
+        .mock("HEAD", "/b/dst/a.txt")
+        .with_status(200)
+        .with_header("Content-Length", "9")
+        .create();
+    let _b_src = server
+        .mock("HEAD", "/b/b.txt")
+        .with_status(200)
+        .with_header("Content-Length", "1")
+        .create();
+    let _b_dest = server
+        .mock("HEAD", "/b/dst/b.txt")
+        .with_status(404)
+        .create();
+    let _empty = mock_empty_listing(&mut server, "b");
+    let copy = server
+        .mock("PUT", "/b/dst/b.txt")
+        .match_header("x-amz-copy-source", "/b/b.txt")
+        .with_status(200)
+        .with_body("<CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>")
+        .expect(1)
+        .create();
+
+    let fs = fs_for(&server);
+    let ui = FixedChoice(OverwriteChoice::Skip);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let (outcome, res) = fs.as_writable().unwrap().copy_items_partial(
+        &[PathBuf::from("/b/a.txt"), PathBuf::from("/b/b.txt")],
+        None,
+        None,
+        Path::new("/b/dst"),
+        None,
+        &mut conflict,
+        None,
+        None,
+        true,
+    );
+
+    assert!(res.is_ok(), "{res:?}");
+    copy.assert();
+    assert_eq!(outcome.server_copied, Some(vec![PathBuf::from("/b/b.txt")]));
+}

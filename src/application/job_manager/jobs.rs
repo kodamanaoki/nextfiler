@@ -2491,9 +2491,13 @@ impl FileJob for CopyJob {
                     } = outcome;
                     unfinished.extend(not_transferred);
                     // コピー後の検証の対象（#1387）。着地を名指せない転送（サーバー内コピー）は
-                    // 「未検証」として報せる——ただし**実際に送った項目だけ**。衝突でスキップした
-                    // 項目まで積むと、運んでいないものが問題の行になる。転送が途中で失敗しても
-                    // 送れた分は報せる（`res` の成否は問わない）。
+                    // 「未検証」として報せる。
+                    // - `Some(list)`: FS が控えた**実際に送った項目だけ**。衝突でスキップした
+                    //   項目まで積むと、運んでいないものが問題の行になる。転送が途中で失敗しても
+                    //   送れた分は報せる（`res` の成否は問わない）。
+                    // - `None`: 控えない FS。安全側に倒し、転送が成功したなら `paths` 全件を
+                    //   「未検証」にする（スキップも含むが、黙って成功させるよりよい）。`Err` なら
+                    //   積まない——転送前の失敗も `None` を返すので送った分と区別できない。
                     if self.verify {
                         match verify_pairs {
                             Some(pairs) => verify_targets.push(
@@ -2502,22 +2506,34 @@ impl FileJob for CopyJob {
                                     pairs,
                                 },
                             ),
-                            None if !server_copied.is_empty() => {
-                                // 表示名は `paths` と同じ並びの `names` から位置で引く。
-                                let names: Vec<String> = server_copied
-                                    .iter()
-                                    .filter_map(|c| {
-                                        paths.iter().position(|p| p == c).map(|i| names[i].clone())
-                                    })
-                                    .collect();
-                                verify_targets.push(
-                                    crate::application::copy_verify::VerifyTargets::NotVerifiable {
-                                        srcs: server_copied,
-                                        names,
-                                    },
-                                );
+                            None => {
+                                let (srcs, names): (Vec<PathBuf>, Vec<String>) = match server_copied
+                                {
+                                    Some(list) => {
+                                        // 表示名は `paths` と同じ並びの `names` から位置で引く。
+                                        let names = list
+                                            .iter()
+                                            .filter_map(|c| {
+                                                paths
+                                                    .iter()
+                                                    .position(|p| p == c)
+                                                    .map(|i| names[i].clone())
+                                            })
+                                            .collect();
+                                        (list, names)
+                                    }
+                                    None if res.is_ok() => (paths.clone(), names.clone()),
+                                    None => (Vec::new(), Vec::new()),
+                                };
+                                if !srcs.is_empty() {
+                                    verify_targets.push(
+                                        crate::application::copy_verify::VerifyTargets::NotVerifiable {
+                                            srcs,
+                                            names,
+                                        },
+                                    );
+                                }
                             }
-                            None => {}
                         }
                     }
                     // アクセス権の調整（#1583）は**転送し終えた実績に対して**行う。転送が
