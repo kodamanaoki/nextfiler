@@ -107,6 +107,10 @@ pub struct ChecksumEntry {
     pub algorithm: HashAlgorithm,
     /// 小文字の 16 進。
     pub expected_hex: String,
+    /// `raw_path` の `\` が名前の一部か（区切りではないか）。GNU 形式でエスケープされた行
+    /// （行頭 `\`）だけが真——そこでは `\` は `\\` からしか生まれず、区切りは `/`。エスケープの
+    /// 無い行の `\` は GNU の規則では現れないので、Windows 形式の区切りとして読む。
+    pub backslash_in_name: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -152,7 +156,8 @@ fn bsd_tag_algorithm(tag: &str) -> Option<HashAlgorithm> {
     }
 }
 
-type ParsedLine = (String, HashAlgorithm, String);
+/// 解析できた 1 行の中身: (名前, アルゴリズム, 16 進, `\` が名前の一部か)。
+type ParsedLine = (String, HashAlgorithm, String, bool);
 
 /// BSD タグ形式 `TAG (name) = hex`。タグが無ければ `None`（GNU 形式を試す）、
 /// タグはあるが壊れていれば `Some(None)`。
@@ -172,6 +177,7 @@ fn parse_bsd_line(line: &str) -> Option<Option<ParsedLine>> {
         name.to_string(),
         algorithm,
         hex.to_ascii_lowercase(),
+        false,
     )))
 }
 
@@ -196,7 +202,7 @@ fn parse_gnu_line(line: &str) -> Option<ParsedLine> {
     } else {
         name.to_string()
     };
-    Some((name, algorithm, hex.to_ascii_lowercase()))
+    Some((name, algorithm, hex.to_ascii_lowercase(), escaped))
 }
 
 /// SFV の 1 行 `<name> <CRC32>`。名前に空白を含んでよいので末尾の語だけを CRC とみなす。
@@ -217,6 +223,7 @@ fn parse_sfv_line(line: &str) -> Option<ParsedLine> {
         name.to_string(),
         HashAlgorithm::Crc32,
         crc.to_ascii_lowercase(),
+        false,
     ))
 }
 
@@ -239,12 +246,15 @@ pub fn parse_checksum_text(text: &str, sfv: bool) -> ParsedChecksums {
             }
         };
         match result {
-            Some((raw_path, algorithm, expected_hex)) => parsed.entries.push(ChecksumEntry {
-                line_no: i + 1,
-                raw_path,
-                algorithm,
-                expected_hex,
-            }),
+            Some((raw_path, algorithm, expected_hex, backslash_in_name)) => {
+                parsed.entries.push(ChecksumEntry {
+                    line_no: i + 1,
+                    raw_path,
+                    algorithm,
+                    expected_hex,
+                    backslash_in_name,
+                })
+            }
             None => parsed.unreadable_lines += 1,
         }
     }
@@ -259,13 +269,26 @@ pub enum EntryPath {
     Unresolvable,
 }
 
-/// 書かれたパスを `/` と `\` の両方で分割する。空セグメントと `.` は捨てる。
-pub fn split_relative_entry(raw: &str) -> EntryPath {
-    if raw.starts_with(['/', '\\']) || raw.contains("://") || raw.chars().nth(1) == Some(':') {
+/// 書かれたパスを区切りで分割する。空セグメントと `.` は捨てる。
+///
+/// 区切りは `/` と `\`。ただし `backslash_in_name` が真（GNU のエスケープで戻した名前）なら
+/// `\` は名前の一部で、区切りは `/` だけ（[`ChecksumEntry::backslash_in_name`]）。
+pub fn split_relative_entry(raw: &str, backslash_in_name: bool) -> EntryPath {
+    let starts_absolute = if backslash_in_name {
+        raw.starts_with('/')
+    } else {
+        raw.starts_with(['/', '\\'])
+    };
+    if starts_absolute || raw.contains("://") || raw.chars().nth(1) == Some(':') {
         return EntryPath::Unresolvable;
     }
+    let separators: &[char] = if backslash_in_name {
+        &['/']
+    } else {
+        &['/', '\\']
+    };
     let mut segments = Vec::new();
-    for seg in raw.split(['/', '\\']) {
+    for seg in raw.split(separators) {
         match seg {
             "" | "." => {}
             ".." => return EntryPath::Unresolvable,
@@ -380,6 +403,9 @@ pub enum ChecksumVerdict {
     Unreadable(String),
     /// 基準フォルダーの外を指しうるパス（絶対パス・`..` 等）。読まない。
     Unresolvable,
+    /// 同じ名前の項目が複数あって、どれを照合するか決められない（Google Drive は完全に同じ名前の
+    /// 項目を並べられる）。任意に 1 つを選ぶと、無関係な実体で一致・不一致を言うことになる。
+    Ambiguous,
 }
 
 /// 検証結果の 1 行。
@@ -512,19 +538,46 @@ mod tests {
             "",
             "./",
         ] {
-            assert_eq!(split_relative_entry(raw), EntryPath::Unresolvable, "{raw}");
+            assert_eq!(
+                split_relative_entry(raw, false),
+                EntryPath::Unresolvable,
+                "{raw}"
+            );
         }
     }
 
     #[test]
     fn relative_entries_split_on_both_separators() {
         assert_eq!(
-            split_relative_entry("./sub\\c.txt"),
+            split_relative_entry("./sub\\c.txt", false),
             EntryPath::Relative(vec!["sub".into(), "c.txt".into()])
         );
         assert_eq!(
-            split_relative_entry("a//b/c"),
+            split_relative_entry("a//b/c", false),
             EntryPath::Relative(vec!["a".into(), "b".into(), "c".into()])
+        );
+    }
+
+    /// GNU のエスケープで戻した名前の `\` は名前の一部で、区切りは `/` だけ。エスケープの無い行の
+    /// `\` は Windows 形式の区切り。区別しないと、自分で書いた `a\b.txt` の行が `a` と `b.txt` に
+    /// 割れて「見つかりません」（または別の実体を照合）になる。
+    #[test]
+    fn escaped_gnu_names_keep_backslashes_as_name_characters() {
+        let p = parse(&format!("\\{H256} *sub/a\\\\b.txt\n{H256} *sub\\c.txt\n"));
+        assert!(p.entries[0].backslash_in_name);
+        assert!(!p.entries[1].backslash_in_name);
+        assert_eq!(
+            split_relative_entry(&p.entries[0].raw_path, p.entries[0].backslash_in_name),
+            EntryPath::Relative(vec!["sub".into(), "a\\b.txt".into()])
+        );
+        assert_eq!(
+            split_relative_entry(&p.entries[1].raw_path, p.entries[1].backslash_in_name),
+            EntryPath::Relative(vec!["sub".into(), "c.txt".into()])
+        );
+        // 名前の一部としての `\` で始まっても絶対パスではない。
+        assert_eq!(
+            split_relative_entry("\\x", true),
+            EntryPath::Relative(vec!["\\x".into()])
         );
     }
 

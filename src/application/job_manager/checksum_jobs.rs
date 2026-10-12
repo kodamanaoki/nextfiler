@@ -20,9 +20,7 @@ use crate::application::checksum_file::{
     per_file_output_name, split_relative_entry,
 };
 use crate::application::file_hash::{HashAlgorithm, HashOutcome, HashTarget, hash_stream};
-use crate::application::file_split::{
-    DirEntry, cleanup, index_directory, prepare_target, writable,
-};
+use crate::application::file_split::{DirEntry, cleanup, index_directory, writable};
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
@@ -175,9 +173,15 @@ impl FileJob for CreateChecksumJob {
                 if ctx.cancellation_token.load(Ordering::Relaxed) {
                     return Err(AppError::OperationCancelled);
                 }
-                let target = prepare_target(w_fs, &self.dest_dir, name)?;
-                // 開く前に積む: id 系 FS では `create_file` が実体を作っているので、
-                // `open_write` が失敗してもこの実体は後始末の対象になる。
+                // **書く前に `create_file` で実体を確保する**（FS を問わず）。空きの確認
+                // （`ensure_names_free`）は全件のハッシュ計算より前なので、大きいファイルを読んで
+                // いる間に別プロセスや同期クライアントが同名を作りうる。パスを組んで `open_write`
+                // するだけだと、ローカルの `File::create` がそれを黙って切り詰め、失敗時には
+                // `cleanup` が他人のファイルを恒久削除する。ローカルの `create_file` は
+                // `create_new` なので、そこで `AlreadyExists` になって何も触らずに止まる。
+                // id 系 FS（Google Drive）はもともと書く前に作る必要がある（`prepare_target` と同じ）。
+                let target = w_fs.create_file(&self.dest_dir, name, None)?;
+                // 積むのは**このジョブが作った実体だけ**。`open_write` が失敗してもこれは自分の物。
                 written.push(target.clone());
                 let mut writer = w_fs.open_write(&target, Some(body.len() as u64), None, None)?;
                 writer.write_all(body.as_bytes()).map_err(AppError::Io)?;
@@ -227,6 +231,7 @@ enum Resolution {
         name: String,
     },
     Missing,
+    Ambiguous,
     Unreadable(String),
 }
 
@@ -242,6 +247,25 @@ struct PendingRow {
     raw_path: String,
     algorithm: HashAlgorithm,
     slot: Slot,
+}
+
+/// 名前キーが一致した候補から、照合する 1 件を選ぶ。決められなければ `None`。
+///
+/// - 書かれた名前と**完全に同じ**候補がちょうど 1 件 → それ（大文字小文字違いの兄弟がいても）。
+/// - 完全一致が無く、候補がちょうど 1 件 → それ（大文字小文字だけ違う書き方）。
+/// - それ以外（完全一致が 2 件以上——Google Drive の同名——、または完全一致が無く候補が複数）
+///   → 決められない。先頭を取ると無関係な実体で一致・不一致を言う（`file_split::join_files` が
+///   同名の連番を曖昧として止めるのと同じ判断）。
+fn pick_candidate<'a>(candidates: &'a [DirEntry], segment: &str) -> Option<&'a DirEntry> {
+    let mut exact = candidates.iter().filter(|c| c.name == segment);
+    match (exact.next(), exact.next()) {
+        (Some(only), None) => Some(only),
+        (Some(_), Some(_)) => None,
+        (None, _) => match candidates {
+            [only] => Some(only),
+            _ => None,
+        },
+    }
 }
 
 /// ディレクトリのパスごとの一覧（1 回だけ取る）。失敗は文言で持つ。
@@ -294,13 +318,8 @@ impl VerifyChecksumJob {
             let Some(candidates) = index.get(&equivalence.name_key(segment)) else {
                 return Resolution::Missing;
             };
-            // 同名キーが複数（大文字小文字違い・Google Drive の同名）なら完全一致を優先する。
-            let Some(entry) = candidates
-                .iter()
-                .find(|c| c.name == *segment)
-                .or_else(|| candidates.first())
-            else {
-                return Resolution::Missing;
+            let Some(entry) = pick_candidate(candidates, segment) else {
+                return Resolution::Ambiguous;
             };
             let last = i + 1 == segments.len();
             match (last, entry.is_file) {
@@ -375,7 +394,7 @@ impl VerifyChecksumJob {
             if ctx.cancellation_token.load(Ordering::Relaxed) {
                 return Err(AppError::OperationCancelled);
             }
-            let slot = match split_relative_entry(&entry.raw_path) {
+            let slot = match split_relative_entry(&entry.raw_path, entry.backslash_in_name) {
                 EntryPath::Unresolvable => Slot::Done(ChecksumVerdict::Unresolvable),
                 EntryPath::Relative(segments) => match self.resolve(cache, &segments) {
                     Resolution::Found { path, size, name } => {
@@ -386,6 +405,7 @@ impl VerifyChecksumJob {
                         }
                     }
                     Resolution::Missing => Slot::Done(ChecksumVerdict::Missing),
+                    Resolution::Ambiguous => Slot::Done(ChecksumVerdict::Ambiguous),
                     Resolution::Unreadable(message) => {
                         Slot::Done(ChecksumVerdict::Unreadable(message))
                     }

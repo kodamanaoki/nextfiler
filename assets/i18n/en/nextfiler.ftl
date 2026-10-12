@@ -2290,6 +2290,7 @@ checksum-verify-status-missing = Missing
 checksum-verify-status-unreadable = Unreadable: {$message}
 checksum-verify-status-unreadable-plain = Unreadable
 checksum-verify-status-unresolvable = Cannot resolve location
+checksum-verify-status-ambiguous = Several items share this name
 checksum-verify-source-read-failed = Cannot read the checksum file: {$message}
 checksum-verify-source-too-large = Too large to be a checksum file
 checksum-verify-source-no-entries = No readable lines (SHA-256 / SHA-1 / MD5 / SFV are supported)

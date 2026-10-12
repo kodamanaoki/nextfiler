@@ -2278,6 +2278,7 @@ checksum-verify-status-missing = 見つかりません
 checksum-verify-status-unreadable = 読み取れません: {$message}
 checksum-verify-status-unreadable-plain = 読み取れません
 checksum-verify-status-unresolvable = 場所を解決できません
+checksum-verify-status-ambiguous = 同じ名前の項目が複数あり、決められません
 checksum-verify-source-read-failed = チェックサムファイルを読み取れません: {$message}
 checksum-verify-source-too-large = チェックサムファイルとしては大きすぎます
 checksum-verify-source-no-entries = 読み取れる行がありません（SHA-256 / SHA-1 / MD5 / SFV に対応）

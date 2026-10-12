@@ -318,6 +318,43 @@ fn create_cancel_removes_partial_outputs() {
     assert!(outcome.lock().unwrap().is_none());
 }
 
+/// 空きを確かめた後（ハッシュ計算の間）に同名が現れても、そのファイルを切り詰めたり消したり
+/// しない。出力は `create_file` で実体を確保してから書くので、確保に失敗した時点で止まる。
+#[test]
+fn create_does_not_touch_an_output_that_appeared_after_the_check() {
+    let fs = mock_with_files(&[("a.txt", b"abc"), ("b.bin", b"hello")]);
+    // 1 本目は作れるが、2 本目は確認の後に誰かが作った（ローカルなら create_new が拒否する）。
+    fs.set_error(path("b.bin.md5"), "already exists".to_string());
+    let (job, outcome) = create_job(
+        fs.clone(),
+        vec![target("a.txt", 3), target("b.bin", 5)],
+        ChecksumFormat::Md5,
+        ChecksumCreateMode::PerFile,
+    );
+    run(&job).expect_err("2 本目を確保できずに失敗する");
+    let calls = fs.get_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, CallLog::OpenWrite(p, _) if *p == path("b.bin.md5"))),
+        "確保できなかった出力へ書いてはならない: {calls:?}"
+    );
+    let deleted: Vec<PathBuf> = calls
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::DeleteItemsPermanently(paths) => Some(paths.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        deleted,
+        vec![path("a.txt.md5")],
+        "後始末は自分が作った 1 本目だけ（現れた 2 本目は消さない）"
+    );
+    assert!(outcome.lock().unwrap().is_none());
+}
+
 #[test]
 fn create_requires_writable_fs() {
     let inner = MockFileSystem::new(vec![DIR]);
@@ -567,6 +604,83 @@ fn verify_cancelled_before_resolution_reads_nothing() {
     assert!(matches!(err, AppError::OperationCancelled));
     assert_eq!(*outcome.lock().unwrap(), ChecksumVerifyOutcome::default());
     assert_eq!(open_reads(&fs, &path("sums.sha256")), 0);
+}
+
+/// 完全に同じ名前の項目が 2 件ある（Google Drive は並べられる）と、どちらを照合するか決められない。
+/// 先頭を取ると無関係な実体で一致・不一致を言うので、照合せずに `Ambiguous` にする。
+#[test]
+fn verify_does_not_pick_one_of_several_exactly_named_items() {
+    let sums = sums_line(HashAlgorithm::Sha256, b"abc", "a.txt");
+    let fs = MockFileSystem::new(vec![DIR]);
+    // 同じ名前・別 ID の 2 件（パスは id の代わり）。
+    let first = PathBuf::from(format!("{DIR}/id-1"));
+    let second = PathBuf::from(format!("{DIR}/id-2"));
+    fs.set_read_data(first.clone(), b"abc".to_vec());
+    fs.set_read_data(second.clone(), b"other".to_vec());
+    fs.set_read_data(path("sums.sha256"), sums.as_bytes().to_vec());
+    let named = |p: &PathBuf, size| {
+        FileItem::new(
+            "a.txt".to_string(),
+            p.clone(),
+            FileType::File,
+            size,
+            None,
+            0,
+        )
+    };
+    fs.set_directory_listing(
+        PathBuf::from(DIR),
+        vec![
+            named(&first, 3),
+            named(&second, 5),
+            file_item(DIR, "sums.sha256", sums.len() as u64),
+        ],
+    );
+    let fs = Arc::new(fs);
+    let (job, outcome) = verify_job(fs.clone(), vec![target("sums.sha256", sums.len() as u64)]);
+    run(&job).unwrap();
+    assert_eq!(verdicts(&outcome), vec![ChecksumVerdict::Ambiguous]);
+    assert_eq!(open_reads(&fs, &first), 0, "どちらも読まない");
+    assert_eq!(open_reads(&fs, &second), 0, "どちらも読まない");
+}
+
+/// 名前に `\` を含むファイル（Google Drive / SFTP では付けられる）を SHA-256 でまとめて作り、
+/// そのまま検証すると一致する。作成側は GNU のエスケープを付け、検証側はそれを区切りと読まない。
+#[test]
+fn verify_round_trips_a_name_containing_a_backslash() {
+    let name = "a\\b.txt";
+    let fs = MockFileSystem::new(vec![DIR]);
+    let item_path = PathBuf::from(format!("{DIR}/id-backslash"));
+    fs.set_read_data(item_path.clone(), b"abc".to_vec());
+    let document = format_document(
+        ChecksumFormat::Sha256,
+        &[(name.to_string(), hex(HashAlgorithm::Sha256, b"abc"))],
+    );
+    assert!(
+        document.starts_with('\\'),
+        "GNU のエスケープ付きで書かれる: {document}"
+    );
+    fs.set_read_data(path("sums.sha256"), document.as_bytes().to_vec());
+    fs.set_directory_listing(
+        PathBuf::from(DIR),
+        vec![
+            FileItem::new(
+                name.to_string(),
+                item_path.clone(),
+                FileType::File,
+                3,
+                None,
+                0,
+            ),
+            file_item(DIR, "sums.sha256", document.len() as u64),
+        ],
+    );
+    let (job, outcome) = verify_job(
+        Arc::new(fs),
+        vec![target("sums.sha256", document.len() as u64)],
+    );
+    run(&job).unwrap();
+    assert_eq!(verdicts(&outcome), vec![ChecksumVerdict::Match]);
 }
 
 /// 上限を超えるチェックサムファイルは読まずに TooLarge（他の source は続ける）。

@@ -43,7 +43,7 @@ fn severity(verdict: &ChecksumVerdict) -> u8 {
         ChecksumVerdict::Mismatch => 0,
         ChecksumVerdict::Missing => 1,
         ChecksumVerdict::Unreadable(_) => 2,
-        ChecksumVerdict::Unresolvable => 3,
+        ChecksumVerdict::Unresolvable | ChecksumVerdict::Ambiguous => 3,
         ChecksumVerdict::Match => 4,
     }
 }
@@ -63,6 +63,7 @@ fn verdict_text(verdict: &ChecksumVerdict) -> String {
             )
         }
         ChecksumVerdict::Unresolvable => crate::fl!("checksum-verify-status-unresolvable"),
+        ChecksumVerdict::Ambiguous => crate::fl!("checksum-verify-status-ambiguous"),
     }
 }
 
@@ -127,7 +128,8 @@ pub fn verify_counts(outcome: &ChecksumVerifyOutcome) -> VerifyCounts {
             ChecksumVerdict::Mismatch => counts.mismatched += 1,
             ChecksumVerdict::Missing => counts.missing += 1,
             ChecksumVerdict::Unreadable(_) => counts.unreadable += 1,
-            ChecksumVerdict::Unresolvable => counts.unresolvable += 1,
+            // 同名で決められない行も「場所を解決できません」の件数に入れる（行の文言は別）。
+            ChecksumVerdict::Unresolvable | ChecksumVerdict::Ambiguous => counts.unresolvable += 1,
         }
     }
     counts.unreadable_lines = outcome.sources.iter().map(|s| s.unreadable_lines).sum();
