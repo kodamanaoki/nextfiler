@@ -198,6 +198,10 @@ pub enum OperationRecord {
         /// ジョブへ渡し、着地した項目へ書き戻す。[`Copy`](Self::Copy) が同じものを持たないのは、
         /// あちらの Undo が宛先ごとごみ箱へ送るから（調整も一緒に消える）。
         acl_snapshots: Vec<crate::domain::acl::AclSnapshot>,
+        /// 元の移動が出所を消す前に照合したか（#2621）。**Redo はこれに従う**——設定から
+        /// 解き直すと、宛先入力ダイアログでその 1 回だけ付けた検証が外れ、同じ移動のやり直しが
+        /// 照合なしで出所を消す（PR#2623 レビュー P2）。Undo の戻し転送は常に照合しない。
+        verify: bool,
     },
     /// 複製（#1087 / #1427）。**1 回の複製操作 = 1 レコード**で、複数選択なら実際に作れた
     /// 全件を持つ。Undo = 生成物群をごみ箱送り。Redo = `items` を同じ名前で作り直す。
@@ -459,6 +463,10 @@ pub struct PendingTransfer {
     /// 非可逆」を**降下した転送にだけ**課すため。全 move に課すと、パスの包含関係を持たない
     /// フラット id のクラウド（`gdrive://{id}`）では**普通の** move まで非可逆へ落ちる。
     pub descended: bool,
+    /// この転送が実際に使った照合の有無（#2621）。移動の記録へ写し、Redo がそれに従う
+    /// （[`OperationRecord::Move`] の `verify`）。設定ではなく**この 1 回の実効値**——宛先入力
+    /// ダイアログでその回だけ付けた検証を、やり直しで落とさないため。
+    pub verify: bool,
 }
 
 impl PendingTransfer {
@@ -485,7 +493,14 @@ impl PendingTransfer {
             descended: sources
                 .iter()
                 .any(|s| s.descend.is_some() || s.subtree.is_some()),
+            verify: false,
         }
+    }
+
+    /// この転送が実際に使う照合の有無を載せる（#2621。[`verify`](Self::verify)）。
+    pub fn with_verify(mut self, verify: bool) -> Self {
+        self.verify = verify;
+        self
     }
 }
 
@@ -1487,6 +1502,7 @@ fn rebuild_move_landings(
         mut placements,
         mut undo_placements,
         mut acl_snapshots,
+        verify,
     } = record
     else {
         return record;
@@ -1566,6 +1582,22 @@ fn rebuild_move_landings(
         placements,
         undo_placements,
         acl_snapshots,
+        verify,
+    }
+}
+
+/// Move の Redo に渡す振る舞い（#2621）。前向きの振る舞い（設定から解いたアクセス権・無人
+/// モード等, #1448 / #1583）に、**照合だけは元の移動の実効値**（記録の `verify`）を重ねる。
+///
+/// 設定から解き直すと、宛先入力ダイアログでその 1 回だけ付けた検証が外れ、同じ移動の
+/// やり直しが照合なしで出所を消す（PR#2623 レビュー P2）。
+fn redo_move_behavior(
+    policy: &super::file_operation_controller::TransferPolicy,
+    record_verify: bool,
+) -> crate::application::job_manager::TransferBehavior {
+    crate::application::job_manager::TransferBehavior {
+        verify: record_verify,
+        ..policy.behavior(policy.move_acl.clone(), true)
     }
 }
 
@@ -2165,6 +2197,7 @@ fn split_move(
         placements,
         undo_placements,
         acl_snapshots,
+        verify,
     } = &entry.record
     else {
         return HistoryOutcome::Unchanged;
@@ -2331,6 +2364,8 @@ fn split_move(
             undo_placements: side.undo_placements,
             acl_snapshots: side.acl_snapshots,
             items: side.items,
+            // 分けた両側とも、元の移動の照合の有無を引き継ぐ（#2621）。
+            verify: *verify,
         },
         tag_changes: side.tag_changes,
         tag_spans: Some(side.tag_spans),
@@ -3322,6 +3357,7 @@ fn build_transfer_record(
             placements,
             undo_placements,
             acl_snapshots,
+            verify: pt.verify,
         }
     } else {
         // copy の Undo は生成した dest をごみ箱送りするため、同一 FS かつごみ箱能力
@@ -3395,6 +3431,7 @@ fn build_partial_transfer_record(
             placements,
             undo_placements,
             acl_snapshots,
+            verify: pt.verify,
         })
     } else {
         // copy の Undo は生成 dest をごみ箱送りするため同一 FS かつごみ箱能力が必須。
@@ -4214,7 +4251,8 @@ impl UndoController {
         // Redo は**前向きの転送**なので、アクセス権の調整も設定に従う（#1583）。記録に従う
         // のは Undo の戻し転送だけ。フォルダーの更新日時（#1486）も同じ設定から解く。
         let policy = super::file_operation_controller::transfer_policy(state);
-        let (copy_acl, move_acl) = (policy.copy_acl.clone(), policy.move_acl.clone());
+        // 移動の振る舞いは `redo_move_behavior` が同じ `policy` から組む。
+        let copy_acl = policy.copy_acl.clone();
         let job_id = Self::with_jm(state, |jm| match &entry.record {
             OperationRecord::Rename {
                 fs,
@@ -4298,14 +4336,16 @@ impl UndoController {
                 dest_dir,
                 items,
                 placements,
+                verify,
                 ..
             } => jm.request_move_items(
                 placed_sources(srcs_of(items), src_fs, placements),
                 dest_dir.clone(),
                 dest_fs.clone(),
                 hwnd,
-                // Copy の Redo と同じ理由で前向きの振る舞いを使う（#1448）。
-                policy.behavior(move_acl, true),
+                // Copy の Redo と同じ理由で前向きの振る舞いを使う（#1448）。照合だけは
+                // 設定でなく元の移動の実効値に従う（#2621）。
+                redo_move_behavior(&policy, *verify),
             ),
             // Shortcut の Redo: items（リンク先, .lnk）から再生成（#590）。
             OperationRecord::Shortcut { items, .. } => jm.request_create_shortcuts(items.clone()),
@@ -6497,6 +6537,61 @@ mod tests {
             src_dir: Some(PathBuf::from("C:\\src")),
             placements: ItemPlacements::default(),
             descended: false,
+            verify: false,
+        }
+    }
+
+    /// 移動の記録は、その転送が実際に使った照合の有無を持つ（#2621）。成功の記録・部分失敗の
+    /// 記録のどちらでも。
+    ///
+    /// 落ちる条件: 記録へ写さない（Redo が設定から解き直し、ダイアログでその回だけ付けた検証が外れる）。
+    #[test]
+    fn a_move_record_carries_the_verify_flag() {
+        let fs = local_fs();
+        for verify in [true, false] {
+            match build_transfer_record(
+                pending_copy(&fs, true).with_verify(verify),
+                Some(clean_info()),
+            ) {
+                OperationRecord::Move { verify: got, .. } => assert_eq!(got, verify),
+                _ => panic!("Move になっていない"),
+            }
+            match build_partial_transfer_record(
+                pending_copy(&fs, true).with_verify(verify),
+                Some(clean_info()),
+            ) {
+                Some(OperationRecord::Move { verify: got, .. }) => assert_eq!(got, verify),
+                _ => panic!("Move になっていない"),
+            }
+        }
+    }
+
+    /// Move の Redo は、照合だけ**記録の値**に従い、それ以外は設定から解いた前向きの振る舞い。
+    ///
+    /// 落ちる条件: 照合を設定から解き直す（記録 true・設定 false で外れる／記録 false・設定 true で
+    /// 付く）、または照合以外まで記録で上書きする。
+    #[test]
+    fn redo_of_a_move_follows_the_recorded_verify_flag() {
+        use crate::domain::config::{AppConfig, FileOperationsConfig};
+        for setting in [true, false] {
+            let policy =
+                super::super::file_operation_controller::TransferPolicy::from_config(&AppConfig {
+                    file_operations: Some(FileOperationsConfig {
+                        verify_after_move: Some(setting),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+            for recorded in [true, false] {
+                let behavior = redo_move_behavior(&policy, recorded);
+                assert_eq!(behavior.verify, recorded, "setting={setting}");
+                let forward = policy.behavior(policy.move_acl.clone(), true);
+                assert_eq!(behavior.unattended, forward.unattended);
+                assert_eq!(
+                    behavior.preserve_dir_timestamps,
+                    forward.preserve_dir_timestamps
+                );
+            }
         }
     }
 
@@ -7575,6 +7670,7 @@ mod tests {
             src_dir: Some(PathBuf::from("C:\\src")),
             placements: ItemPlacements::default(),
             descended: false,
+            verify: false,
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
@@ -7592,6 +7688,7 @@ mod tests {
             src_dir: Some(PathBuf::from("C:\\src")),
             placements: ItemPlacements::default(),
             descended: false,
+            verify: false,
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
@@ -7613,6 +7710,7 @@ mod tests {
             src_dir: Some(PathBuf::from("C:\\src")),
             placements: ItemPlacements::default(),
             descended: false,
+            verify: false,
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         match &rec {
@@ -7639,6 +7737,7 @@ mod tests {
             src_dir: Some(PathBuf::from("C:\\src")),
             placements: ItemPlacements::default(),
             descended: false,
+            verify: false,
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         assert!(matches!(rec, OperationRecord::Move { .. }));
@@ -7680,6 +7779,7 @@ mod tests {
             src_dir: Some(PathBuf::from("parent_folder_id")),
             placements: ItemPlacements::default(),
             descended: false,
+            verify: false,
         };
         let rec = build_transfer_record(pt, Some(info));
         match &rec {
@@ -7811,6 +7911,7 @@ mod tests {
             src_dir: Some(PathBuf::from("C:\\src")),
             placements: ItemPlacements::default(),
             descended: false,
+            verify: false,
         };
         assert!(build_partial_transfer_record(pt, Some(clean_info())).is_none());
     }
@@ -7830,6 +7931,7 @@ mod tests {
                 src_dir: Some(PathBuf::from("C:\\src")),
                 placements: ItemPlacements::default(),
                 descended: false,
+                verify: false,
             };
             let info = TransferUndoInfo {
                 items: vec![(
@@ -7860,6 +7962,7 @@ mod tests {
             src_dir: Some(PathBuf::from("C:\\src")),
             placements: ItemPlacements::default(),
             descended: false,
+            verify: false,
         };
         let rec = build_partial_transfer_record(pt, Some(clean_info()));
         match rec {
@@ -7925,6 +8028,7 @@ mod tests {
                 src_dir: Some(PathBuf::from("C:\\src")),
                 placements: ItemPlacements::default(),
                 descended: false,
+                verify: false,
             }),
         );
 
@@ -9942,6 +10046,7 @@ mod tests {
             placements: ItemPlacements::default(),
             undo_placements: ItemPlacements::default(),
             acl_snapshots: Vec::new(),
+            verify: false,
         };
         assert!(targets_present(&rec, HistoryDirection::Undo));
     }
@@ -9991,6 +10096,7 @@ mod tests {
                     snapshot("C:\\src\\a2.txt"),
                     snapshot("C:\\src\\other.txt"),
                 ],
+                verify: false,
             },
             tag_changes,
             tag_spans,
@@ -10441,6 +10547,7 @@ mod tests {
             },
             undo_placements: ItemPlacements::default(),
             acl_snapshots: Vec::new(),
+            verify: false,
         });
         let mut info = renamed_info(0, false);
         info.items = vec![
@@ -10513,6 +10620,7 @@ mod tests {
             placements: ItemPlacements::default(),
             undo_placements: ItemPlacements::default(),
             acl_snapshots: Vec::new(),
+            verify: false,
         });
         let mut info = renamed_info(0, false);
         info.items = vec![(p("C:\\src\\a.txt"), p("gdrive://new_id"))];
@@ -10539,6 +10647,7 @@ mod tests {
             placements: ItemPlacements::default(),
             undo_placements: ItemPlacements::default(),
             acl_snapshots: Vec::new(),
+            verify: false,
         });
         let mut info = renamed_info(0, false);
         info.items = vec![(p("C:\\dst\\a.txt"), p("gdrive://new_id"))];
@@ -11291,6 +11400,7 @@ mod tests {
                 placements: ItemPlacements::default(),
                 undo_placements: ItemPlacements::default(),
                 acl_snapshots: Vec::new(),
+                verify: false,
             },
             tag_changes: vec![TagKeyChange::Moved {
                 from: gd_key("old_a"),
@@ -11344,6 +11454,7 @@ mod tests {
                 placements: ItemPlacements::default(),
                 undo_placements: ItemPlacements::default(),
                 acl_snapshots: Vec::new(),
+                verify: false,
             },
             tag_changes: vec![TagKeyChange::Moved {
                 from: gd_key("old_b"),
@@ -11438,6 +11549,7 @@ mod tests {
                 placements: ItemPlacements::default(),
                 undo_placements: ItemPlacements::default(),
                 acl_snapshots: Vec::new(),
+                verify: false,
             },
             tag_changes: vec![moved_keys("c:\\work\\a.txt", "C:\\dst\\a.txt")],
             tag_spans: Some(vec![1]),
@@ -11600,6 +11712,7 @@ mod tests {
             placements: ItemPlacements::default(),
             undo_placements: ItemPlacements::default(),
             acl_snapshots: Vec::new(),
+            verify: false,
         }
         .into()
     }
@@ -11683,6 +11796,7 @@ mod tests {
             placements: ItemPlacements::default(),
             undo_placements: ItemPlacements::default(),
             acl_snapshots: Vec::new(),
+            verify: false,
         }
         .into()
     }

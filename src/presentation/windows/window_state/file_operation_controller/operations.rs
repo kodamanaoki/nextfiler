@@ -1129,18 +1129,20 @@ impl FileOperationController {
         let target_dir = dest.fs_boundary_path();
         // 完了時の一覧（#1904）で使う素性を控える。**完了通知は「どこへ向かう転送だったか」を
         // 運ばない**ので、再投入に要る材料はここでしか採れない。
+        // この転送が実際に使う照合の旗（移動は `verify_move`、コピーは `verify`）。ジョブへ渡す
+        // `behavior` と同じ値を、一覧の再試行と Undo の記録（Redo）へ控える（#2621）。
+        let verify = if is_move {
+            policy.verify_move
+        } else {
+            policy.verify
+        };
         let report_pending =
             crate::presentation::windows::window_state::transfer_report_controller::PendingTransferReport {
                 is_move,
                 sources: sources.clone(),
                 dest: dest.clone(),
                 dest_fs: dest_fs.clone(),
-                // 向きに応じた旗を控える（移動は `verify_move`、コピーは `verify`）。
-                verify: if is_move {
-                    policy.verify_move
-                } else {
-                    policy.verify
-                },
+                verify,
             };
         // 出所 FS も宛先での配置も、**ジョブへ渡すのと同じ項目列**から導く（#1644 / #1645）。
         let pending =
@@ -1150,7 +1152,8 @@ impl FileOperationController {
                 dest_fs.clone(),
                 target_dir.clone(),
                 undo_src_dir,
-            );
+            )
+            .with_verify(verify);
         // タグ追従（#1319）も同じ項目列から。出所のキーは境界形へ落とす前に確定した表
         // （`tag_keys`）から（完了通知が返すのは FS 境界パスで、そこから正規 URL は
         // 復元できない, #2069）。
