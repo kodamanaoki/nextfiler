@@ -16,11 +16,18 @@ use crate::domain::virtual_path::same_location;
 pub struct NavSyncBase {
     pub left: VirtualPath,
     pub right: VirtualPath,
+    /// 「対応する場所を決められない」を既に知らせたか。対応の無い場所を歩き回る間に移動の
+    /// たびトーストが重ならないよう、追従できる場所へ戻るまでは 1 回だけにする。
+    pub unreachable_notified: bool,
 }
 
 impl NavSyncBase {
     pub fn new(left: VirtualPath, right: VirtualPath) -> Self {
-        Self { left, right }
+        Self {
+            left,
+            right,
+            unreachable_notified: false,
+        }
     }
 
     /// 基準点の 2 か所が同じ場所か（絶対モードか）。
