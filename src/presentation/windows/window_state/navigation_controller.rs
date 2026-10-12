@@ -413,17 +413,24 @@ impl NavigationController {
         };
         match target {
             FollowTarget::AlreadyThere => {
+                // 現在地が行き先と同じでも、前の追従がまだ別の場所へ向かっていることがある
+                // （入ってすぐ戻った）。残すと後から確定して対応がずれ、その完了は印のせいで
+                // 追従し直しもしない。
+                NavigationController::cancel_pending_follow(state, dest_idx);
                 if let Some(base) = &mut state.ui.nav_sync {
                     base.blocked_notified = false;
                 }
             }
             FollowTarget::Unreachable => {
+                // 反対側は「元の場所に残る」——向かっている途中の追従もそこで止める。
+                NavigationController::cancel_pending_follow(state, dest_idx);
                 if first_block(state) {
                     warn(state, crate::fl!("toast-nav-sync-unreachable"));
                 }
             }
             FollowTarget::Navigate(path) => {
                 if NavigationController::active_tab_locked(state, dest_idx) {
+                    NavigationController::cancel_pending_follow(state, dest_idx);
                     if first_block(state) {
                         warn(state, crate::fl!("toast-nav-sync-locked"));
                     }
@@ -467,6 +474,42 @@ impl NavigationController {
         );
         if let Some(base) = &mut state.ui.nav_sync {
             *base = crate::application::nav_sync::NavSyncBase::new(left, right);
+        }
+    }
+
+    /// `pane_index` のアクティブタブで、継続的パス同期（#1432）の追従がまだ確定していなければ
+    /// 取り消す。新しい遷移を投げない分岐（反対側が既に行き先にいる・行き先を決められない・
+    /// ロック中）から呼ぶ——遷移を投げる分岐では、投入そのものが前の列挙を止める。
+    ///
+    /// 取り消すのは**追従の印が付いた、まだ表示へ確定していない**列挙だけ。利用者が反対側で
+    /// 起こした移動は止めない。初回バッチで確定済み（`streaming_listing`）なら現在地はもう
+    /// 行き先側にあり、ここへは来ない（来ても途中まで描いた一覧を壊さないよう触らない）。
+    /// 後始末は `request_navigation` が旧ジョブを止めるときと同じで、表示は確定済みの場所の
+    /// ものへ戻す（「読み込み中」のまま残さない）。
+    fn cancel_pending_follow(state: &mut WindowState, pane_index: usize) {
+        use super::tab::NavSyncJobOrigin;
+
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+        let tab = pane.active_tab_mut();
+        let Some(job) = tab.in_flight_listing else {
+            return;
+        };
+        let pending_follow = tab
+            .nav_sync_job
+            .is_some_and(|mark| mark.job == job && mark.origin == NavSyncJobOrigin::Follow);
+        if !pending_follow || tab.streaming_listing == Some(job) {
+            return;
+        }
+        tab.in_flight_listing = None;
+        tab.nav_sync_job = None;
+        if let Some(lv) = &tab.list_view {
+            lv.set_placeholder(super::directory_listing_controller::placeholder_for_displayed(tab));
+        }
+        pane.sync_tab_loading();
+        if let Some(jm) = state.services.job_manager.as_ref() {
+            jm.request_cancel(job);
         }
     }
 
@@ -3334,6 +3377,50 @@ mod tests {
                 .expect("右ペインへの列挙要求が投入されるべき");
             assert_eq!(requested, p("C:\\b\\x"));
             assert_marked(&state, 1, NavSyncJobOrigin::Follow);
+        }
+
+        /// 入ってすぐ戻ると、反対側の追従がまだ確定していない（現在地は元のまま）ので行き先と
+        /// 同じに見える。そのとき向かっている途中の追従を取り消す——残すと後から確定して
+        /// 対応がずれ、その完了は印のせいで追従し直しもしない（PR#2619 レビュー P2）。
+        #[test]
+        fn returning_before_the_follow_lands_cancels_the_pending_follow() {
+            let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
+            NavigationController::set_path(&mut state, 0, p("C:\\a\\x")).unwrap();
+            NavigationController::follow_nav_sync(&mut state, hwnd(), 0, 0, job(1), NavKind::Push);
+            assert_marked(&state, 1, NavSyncJobOrigin::Follow);
+
+            NavigationController::set_path(&mut state, 0, p("C:\\a")).unwrap();
+            NavigationController::follow_nav_sync(&mut state, hwnd(), 0, 0, job(2), NavKind::Back);
+
+            let tab = state.ui.pane_manager.panes[1].active_tab();
+            assert_eq!(
+                tab.in_flight_listing, None,
+                "向かっている途中の追従を取り消すべき"
+            );
+            assert_eq!(tab.nav_sync_job, None);
+            assert_eq!(
+                state.ui.pane_manager.panes[1].get_current_path(),
+                &p("C:\\b")
+            );
+        }
+
+        /// 取り消すのは追従の印が付いた列挙だけ。反対側で利用者が起こした移動は止めない。
+        #[test]
+        fn an_already_there_follow_leaves_the_users_own_listing_alone() {
+            let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
+            state.ui.pane_manager.panes[1]
+                .active_tab_mut()
+                .in_flight_listing = Some(job(55));
+
+            NavigationController::follow_nav_sync(&mut state, hwnd(), 0, 0, job(2), NavKind::Push);
+
+            assert_eq!(
+                state.ui.pane_manager.panes[1]
+                    .active_tab()
+                    .in_flight_listing,
+                Some(job(55)),
+                "印の無い列挙を取り消してはならない"
+            );
         }
 
         /// 追従させた側の完了は起点にしない（印は消費される）。起点にすると、素早く移動を

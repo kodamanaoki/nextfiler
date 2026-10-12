@@ -364,7 +364,7 @@ fn placeholder_for_content(has_content: bool, path: &VirtualPath) -> ViewPlaceho
 ///
 /// 件数は `..` を除いて数える（ステータスバーと同じ O(1) の数え方）。フィルター中に 0 件なら
 /// ビュー側が `EmptyFolder` よりフィルター由来のメッセージを優先するため、ここでは考慮不要。
-fn placeholder_for_displayed(
+pub(super) fn placeholder_for_displayed(
     tab: &crate::presentation::windows::window_state::tab::Tab,
 ) -> ViewPlaceholder {
     let Some(lv) = &tab.list_view else {
