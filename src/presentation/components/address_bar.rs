@@ -8,8 +8,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-/// アドレスバー COMBOBOX のダーク配色（#833）。サブクラスの `WM_CTLCOLOR*` が参照する。
-/// `brush` が `Some` のときだけダーク描画し、`None`（ライト）は既定描画へフォールバックする。
+/// アドレスバー COMBOBOX の EDIT／リストの配色（#833 / #2609）。サブクラスの `WM_CTLCOLOR*` が参照する。
+/// `brush` が `Some` のときだけ自前の色で描き、`None`（ハイコントラスト）は既定描画へフォールバックする。
 struct ComboTheme {
     brush: Option<windows::Win32::Graphics::Gdi::HBRUSH>,
     text: COLORREF,
@@ -154,9 +154,10 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
     /// （案A）しても、COMBOBOX 自体はダークテーマ未適用だと白背景黒文字のままになる。
     /// `DarkMode_CFD` テーマと `AllowDarkModeForWindow` を COMBOBOX 本体・EDIT 子・ドロップダウン
     /// リストへ適用して非クライアント（ドロップダウンボタン／枠／スクロールバー）を暗くし、
-    /// EDIT／リストのクライアント背景色・文字色はサブクラスの `WM_CTLCOLOR*` が返す暗色ブラシで与える。
-    /// ライト時はブラシ `None`＝既定描画へフォールバックする（白背景黒文字＝Explorer 同等）。
-    fn apply_dark_mode(&self, is_dark: bool, text: COLORREF, bg: COLORREF) {
+    /// EDIT／リストのクライアント背景色・文字色はサブクラスの `WM_CTLCOLOR*` が返すブラシで与える。
+    /// ブラシはライトでも作り、編集時の地をパンくずの島（#2609）と同じ面の色にそろえる。
+    /// `field` が `None`（ハイコントラスト）のときだけ既定描画へフォールバックする（システム色）。
+    fn apply_field_theme(&self, is_dark: bool, field: Option<(COLORREF, COLORREF)>) {
         use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, InvalidateRect};
         use windows::Win32::UI::Controls::{COMBOBOXINFO, GetComboBoxInfo, SetWindowTheme};
         unsafe {
@@ -189,13 +190,15 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
                 let _ = SetWindowTheme(h, sub, PCWSTR::null());
             }
 
-            // サブクラスが参照する暗色ブラシ・色を更新する。旧ブラシは破棄し、ダーク時のみ作り直す。
+            // サブクラスが参照するブラシ・色を更新する。旧ブラシは破棄し、`field` があるとき
+            // （ライト／ダーク）だけ作り直す。ライトでも塗るのは、編集時の地をパンくずの島
+            // （#2609）と同じ色にして切り替えで面の色が跳ばないようにするため。
             if !self.theme.is_null() {
                 let t = &mut *self.theme;
                 if let Some(old) = t.brush.take() {
                     let _ = DeleteObject(old.into());
                 }
-                if is_dark {
+                if let Some((text, bg)) = field {
                     t.brush = Some(CreateSolidBrush(bg));
                     t.text = text;
                     t.bg = bg;
@@ -204,6 +207,15 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
             // 新しい配色で EDIT／本体を塗り直す。
             let _ = InvalidateRect(Some(self.handle), None, true);
         }
+    }
+
+    fn visible_height(&self) -> Option<i32> {
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.handle, &mut rect).ok()?;
+        }
+        let height = rect.bottom - rect.top;
+        (height > 0).then_some(height)
     }
 
     fn get_handle(&self) -> HWND {

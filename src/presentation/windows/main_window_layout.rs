@@ -151,9 +151,11 @@ impl MainWindowLayout {
         let total_header_height = state.header_band_height();
 
         // 1. Address Bar
+        let mut crumb_height = ab_height;
         if let Some(ab) = &state.ui.ui_components.address_bar {
             let dropdown_height = theme.scale(200);
             ab.set_item_height(-1, ab_height);
+            crumb_height = breadcrumb_height(ab_height, ab.visible_height());
 
             *hdwp = unsafe {
                 DeferWindowPos(
@@ -173,12 +175,14 @@ impl MainWindowLayout {
         // 1b. Breadcrumb Bar（#676）
         // アドレスバーと同じ矩形に重ねる。COMBOBOX は指定高さがドロップダウン全体の高さに
         // なるため実際の可視部は set_item_height で決まるが、パンくずは自前ウィンドウなので
-        // ここで指定する高さがそのまま帯の高さになる（＝ab_height を渡す）。
+        // ここで指定する高さがそのまま帯の高さになる。可視部は指定値どおりにならない
+        // （144dpi で 39 指定に対し 38、実測）ので、COMBOBOX の実高さに合わせて入力欄の島
+        // （#2609）が編集モードへの切り替えで跳ばないようにする。
         // どちらを表示するかは OmnibarMode が決めるため、ここでは可視状態に触れない。
         let dpi = theme.dpi;
         if let Some(bc) = &mut state.ui.ui_components.breadcrumb_bar {
             bc.set_dpi(dpi);
-            bc.resize(side_margin, ab_y, width - side_margin * 2, ab_height);
+            bc.resize(side_margin, ab_y, width - side_margin * 2, crumb_height);
         }
 
         // 2. Toolbar（#1505 で表示/非表示）
@@ -557,9 +561,28 @@ impl MainWindowLayout {
     }
 }
 
+/// パンくずバーの高さ（#2609）。COMBOBOX の可視部の実高さがあればそれに合わせ、行の高さ
+/// （`ab_height`）を超える値は行からはみ出さないよう切り詰める。取れなければ行の高さ。
+fn breadcrumb_height(ab_height: i32, combo_visible: Option<i32>) -> i32 {
+    combo_visible
+        .filter(|&h| h > 0)
+        .map_or(ab_height, |h| h.min(ab_height))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn breadcrumb_height_follows_the_combobox_visible_height() {
+        // 144dpi の実測（39 指定で可視部 38）。島の下端を COMBOBOX とそろえる。
+        assert_eq!(breadcrumb_height(39, Some(38)), 38);
+        // 取れないときは行の高さ。
+        assert_eq!(breadcrumb_height(39, None), 39);
+        assert_eq!(breadcrumb_height(39, Some(0)), 39);
+        // 行より高い COMBOBOX（大きいフォント）でも帯の下の行へはみ出さない。
+        assert_eq!(breadcrumb_height(39, Some(45)), 39);
+    }
 
     /// ツールバーを隠す対象に DriveBar が入っていること（#1505）。
     ///
