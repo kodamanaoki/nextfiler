@@ -6087,6 +6087,12 @@ mod tests {
         // 復元でここへ来るのは「すべて元に戻す」だけ（削除の Undo は pending 文脈が消費する）。
         // 積まないと直後の `Z` が一つ前の無関係な操作を取り消す（#1784）。
         assert!(UndoController::is_recordable_mutation(op::RESTORE_ITEMS));
+        // チェックサムファイルの作成（#1391）は生成物を消す逆操作を持たないので記録だけ。
+        // 積まないと直後の `Z` が一つ前の無関係な操作を取り消す。検証は何も変えない。
+        assert!(UndoController::is_recordable_mutation(op::CREATE_CHECKSUM));
+        assert!(!UndoController::is_recordable_mutation(
+            op::VERIFY_CHECKSUMS
+        ));
         // 可逆系（pending 経由で記録）は Opaque 記録対象に含めない。
         assert!(!UndoController::is_recordable_mutation(op::RENAME));
     }

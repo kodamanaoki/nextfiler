@@ -203,6 +203,9 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         | K::ArchivePasswordEntry { .. }
         | K::SyncPreview { .. }
         | K::FileVerify { .. }
+        // チェックサムの作成ダイアログ・検証結果も `DialogService` 越し（#1391）。
+        | K::ChecksumCreate { .. }
+        | K::ChecksumVerify { .. }
         | K::FolderCompare
         // タブセットの保存（入力+上書き確認）・削除確認（#1396）も `DialogService` 越し。
         | K::TabSetSave

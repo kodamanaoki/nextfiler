@@ -2507,6 +2507,243 @@ fn file_verify_does_not_open_an_empty_result_dialog() {
     );
 }
 
+// ---- チェックサムファイル（#1391） ----
+
+/// ペインの現在地を項目のフォルダー（`C:\test_dir`）へ置く。TestSetup の既定の現在地は
+/// `C:\` で、モック FS はそこを列挙できない（書き出し先・検証の基準は現在地なので要る）。
+fn enter_test_dir(setup: &mut TestSetup) {
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .navigator
+        .set_current_path_for_test(VirtualPath::from_physical(std::path::PathBuf::from(
+            r"C:\test_dir",
+        )));
+}
+
+/// 作成: id がコントローラーへ届き、オプションダイアログの確定値でジョブが走り、選んだ
+/// ファイルだけ（フォルダーは落とす）のチェックサムファイルが現在地へ書かれる。
+#[test]
+fn create_checksum_writes_the_file_chosen_in_the_dialog() {
+    use crate::application::checksum_file::{ChecksumCreateMode, ChecksumFormat};
+    use crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateChoice;
+
+    let mut setup = TestSetup::new();
+    enter_test_dir(&mut setup);
+    setup.fs.set_read_data(
+        std::path::PathBuf::from(r"C:\test_dir\a.bin"),
+        b"abc".to_vec(),
+    );
+    attach_checked_items(
+        &mut setup,
+        vec![verify_file("a.bin", 3), verify_dir("sub")],
+        &[0, 1],
+    );
+    let dialogs = setup.attach_dialog_service();
+    dialogs
+        .checksum_create_results
+        .lock()
+        .unwrap()
+        .push_back(Some(ChecksumCreateChoice {
+            format: ChecksumFormat::Sha256,
+            mode: ChecksumCreateMode::Combined {
+                name: "out.sha256".to_string(),
+            },
+        }));
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_TOOLS_CREATE_CHECKSUM as u32)
+    });
+
+    let calls = dialogs.checksum_create_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "オプションダイアログが 1 回開くべき");
+    assert_eq!(calls[0].file_count, 1, "フォルダーは対象から落とすべき");
+    assert_eq!(calls[0].single_name.as_deref(), Some("a.bin"));
+    assert_eq!(
+        setup.state.ui.pending_create_checksum.len(),
+        1,
+        "完了待ちに載るべき"
+    );
+
+    notifier.wait_for_completion(crate::application::job_manager::file_op::CREATE_CHECKSUM);
+    let written = setup
+        .fs
+        .get_write_data(&std::path::PathBuf::from(r"C:\test_dir\out.sha256"))
+        .expect("チェックサムファイルが現在地へ書かれるべき");
+    assert_eq!(
+        String::from_utf8(written).unwrap(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *a.bin\n"
+    );
+}
+
+/// 作成: ダイアログをキャンセルしたらジョブを起こさない。
+#[test]
+fn create_checksum_cancelled_dialog_submits_nothing() {
+    let mut setup = TestSetup::new();
+    attach_checked_items(&mut setup, vec![verify_file("a.bin", 3)], &[0]);
+    let dialogs = setup.attach_dialog_service();
+    dialogs
+        .checksum_create_results
+        .lock()
+        .unwrap()
+        .push_back(None);
+    setup.attach_job_manager();
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_TOOLS_CREATE_CHECKSUM as u32)
+    });
+
+    assert_eq!(dialogs.checksum_create_calls.lock().unwrap().len(), 1);
+    assert!(setup.state.ui.pending_create_checksum.is_empty());
+}
+
+/// 作成: フォルダーと `..` しか選んでいなければダイアログを出さない。
+#[test]
+fn create_checksum_skips_folders_and_parent() {
+    let mut setup = TestSetup::new();
+    let parent = FileItem::new(
+        "..".to_string(),
+        std::path::PathBuf::from("C:\\"),
+        FileType::ParentDir,
+        0,
+        None,
+        0,
+    );
+    attach_checked_items(&mut setup, vec![parent, verify_dir("sub")], &[0, 1]);
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_job_manager();
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_TOOLS_CREATE_CHECKSUM as u32)
+    });
+
+    assert!(dialogs.checksum_create_calls.lock().unwrap().is_empty());
+    assert!(setup.state.ui.pending_create_checksum.is_empty());
+}
+
+/// 作成: 書けない場所ではダイアログを出す前に断る。`[keybindings]` のキーは淡色の判定を
+/// 通らないので、入口で塞ぐ必要がある。検索結果（合成ビュー）を例にとる。
+#[test]
+fn create_checksum_refuses_a_non_writable_location() {
+    use crate::presentation::windows::window_state::ChecksumController;
+
+    let mut setup = TestSetup::new();
+    attach_checked_items(&mut setup, vec![verify_file("a.bin", 3)], &[0]);
+    assert!(
+        ChecksumController::create_modal(&setup.state, 0).is_ok(),
+        "対照: 実フォルダーでは受け付ける"
+    );
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .navigator
+        .set_current_path_for_test(crate::domain::virtual_path::VirtualPath::from_string(
+            "search://C:/test_dir?q=a",
+        ));
+    assert!(ChecksumController::create_modal(&setup.state, 0).is_err());
+}
+
+/// 検証: id がコントローラーへ届き、ジョブが現在地を基準に解決して、完了待ちに載る。
+#[test]
+fn verify_checksum_submits_a_job_resolving_against_the_current_folder() {
+    use crate::application::checksum_file::ChecksumVerdict;
+
+    let mut setup = TestSetup::new();
+    enter_test_dir(&mut setup);
+    setup.fs.set_read_data(
+        std::path::PathBuf::from(r"C:\test_dir\sums.sha256"),
+        b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *missing.bin\n".to_vec(),
+    );
+    attach_checked_items(&mut setup, vec![verify_file("sums.sha256", 80)], &[0]);
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    let window = HWND(std::ptr::null_mut());
+
+    let res = FileOpsHandler::handle(
+        window,
+        &mut setup.state,
+        menu::IDM_TOOLS_VERIFY_CHECKSUM as u32,
+    );
+    assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+    let outcome = setup
+        .state
+        .ui
+        .pending_verify_checksum
+        .values()
+        .next()
+        .expect("検証ジョブの待ち情報が登録されるべき")
+        .outcome
+        .clone();
+    notifier.wait_for_completion(crate::application::job_manager::file_op::VERIFY_CHECKSUMS);
+
+    let outcome = outcome.lock().unwrap().clone();
+    assert_eq!(outcome.rows.len(), 1);
+    assert_eq!(outcome.rows[0].raw_path, "missing.bin");
+    assert_eq!(outcome.rows[0].verdict, ChecksumVerdict::Missing);
+}
+
+/// 検証: 検索結果では基準のフォルダーが定まらないので断る（ジョブを起こさない）。
+#[test]
+fn verify_checksum_refuses_a_synthetic_view() {
+    let mut setup = TestSetup::new();
+    attach_checked_items(&mut setup, vec![verify_file("sums.sha256", 80)], &[0]);
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .navigator
+        .set_current_path_for_test(crate::domain::virtual_path::VirtualPath::from_string(
+            "search://C:/test_dir?q=a",
+        ));
+    setup.attach_job_manager();
+    let window = HWND(std::ptr::null_mut());
+
+    FileOpsHandler::handle(
+        window,
+        &mut setup.state,
+        menu::IDM_TOOLS_VERIFY_CHECKSUM as u32,
+    );
+    assert!(setup.state.ui.pending_verify_checksum.is_empty());
+}
+
+/// 検証: 完了したら結果ダイアログへ、集めたものがそのまま渡る。空なら出さない。
+#[test]
+fn verify_checksum_shows_results_after_completion() {
+    use crate::application::checksum_file::{
+        ChecksumVerdict, ChecksumVerifyOutcome, ChecksumVerifyRow,
+    };
+    use crate::application::file_hash::HashAlgorithm;
+    use crate::presentation::windows::window_state::{ChecksumController, PendingVerifyChecksum};
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    let filled = ChecksumVerifyOutcome {
+        rows: vec![ChecksumVerifyRow {
+            source_name: "sums.sha256".to_string(),
+            line_no: 1,
+            raw_path: "a.bin".to_string(),
+            algorithm: HashAlgorithm::Sha256,
+            verdict: ChecksumVerdict::Match,
+        }],
+        sources: vec![],
+    };
+    let pending = PendingVerifyChecksum {
+        outcome: Arc::new(Mutex::new(filled.clone())),
+    };
+    with_modal_pump(&mut setup.state, |_, w| {
+        ChecksumController::on_verify_complete(w, pending)
+    });
+    assert_eq!(*dialogs.checksum_verify_calls.lock().unwrap(), vec![filled]);
+
+    let empty = PendingVerifyChecksum {
+        outcome: Arc::new(Mutex::new(ChecksumVerifyOutcome::default())),
+    };
+    with_modal_pump(&mut setup.state, |_, w| {
+        ChecksumController::on_verify_complete(w, empty)
+    });
+    assert_eq!(
+        dialogs.checksum_verify_calls.lock().unwrap().len(),
+        1,
+        "結果が無いのにダイアログを開いてはならない"
+    );
+}
+
 // ---- 重複ファイル検索（#879） ----
 
 use crate::application::duplicate_finder::{DuplicateCandidate, DuplicateGroup, DuplicateScan};

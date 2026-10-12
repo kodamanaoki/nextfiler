@@ -3448,6 +3448,8 @@ mod tests {
                 pending_unblock: Default::default(),
                 pending_folder_sync: Default::default(),
                 pending_file_verify: Default::default(),
+                pending_create_checksum: Default::default(),
+                pending_verify_checksum: Default::default(),
                 pending_transfer_report: Default::default(),
                 archive_prompt: Default::default(),
                 folder_size: None,

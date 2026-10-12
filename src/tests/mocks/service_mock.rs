@@ -324,6 +324,22 @@ pub struct MockDialogService {
     /// オプションダイアログへ渡された対象の素性の記録（開いたかどうかと、件数・再帰の可否）。
     pub export_list_calls:
         Arc<Mutex<Vec<crate::presentation::dialogs::export_list_dialog::ExportDialogRequest>>>,
+    /// チェックサムファイルの作成ダイアログ（#1391）の戻り値。`None` を積むとキャンセル相当。
+    /// 積んでいなければ `None`。
+    pub checksum_create_results: Arc<
+        Mutex<
+            VecDeque<
+                Option<crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateChoice>,
+            >,
+        >,
+    >,
+    /// 作成ダイアログへ渡された対象の素性の記録。
+    pub checksum_create_calls: Arc<
+        Mutex<Vec<crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateRequest>>,
+    >,
+    /// チェックサムで検証（#1391）の結果ダイアログへ渡された結果の記録。
+    pub checksum_verify_calls:
+        Arc<Mutex<Vec<crate::application::checksum_file::ChecksumVerifyOutcome>>>,
     /// 保存先の選択（#1366）の戻り値。`None` を積むとキャンセル相当。
     pub export_path_results: Arc<Mutex<VecDeque<Option<std::path::PathBuf>>>>,
     /// 保存先の選択に渡された形式の記録。
@@ -431,6 +447,9 @@ impl MockDialogService {
             compress_calls: Arc::new(Mutex::new(Vec::new())),
             export_list_results: Arc::new(Mutex::new(VecDeque::new())),
             export_list_calls: Arc::new(Mutex::new(Vec::new())),
+            checksum_create_results: Arc::new(Mutex::new(VecDeque::new())),
+            checksum_create_calls: Arc::new(Mutex::new(Vec::new())),
+            checksum_verify_calls: Arc::new(Mutex::new(Vec::new())),
             export_path_results: Arc::new(Mutex::new(VecDeque::new())),
             export_path_calls: Arc::new(Mutex::new(Vec::new())),
             archive_password_results: Arc::new(Mutex::new(VecDeque::new())),
@@ -926,6 +945,32 @@ impl DialogService for MockDialogService {
             .unwrap()
             .pop_front()
             .flatten()
+    }
+
+    fn show_checksum_create_dialog(
+        &self,
+        _parent: HWND,
+        request: &crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateRequest,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateChoice> {
+        self.checksum_create_calls
+            .lock()
+            .unwrap()
+            .push(request.clone());
+        self.checksum_create_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten()
+    }
+
+    fn show_checksum_verify_dialog(
+        &self,
+        _parent: HWND,
+        outcome: crate::application::checksum_file::ChecksumVerifyOutcome,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) {
+        self.checksum_verify_calls.lock().unwrap().push(outcome);
     }
 
     fn choose_export_list_path(

@@ -407,6 +407,14 @@ pub struct UIState {
     /// （`op_type = HASH_FILES`）でこのエントリを引き、結果ダイアログを出す。
     pub pending_file_verify:
         HashMap<JobId, crate::presentation::windows::window_state::PendingVerify>,
+    /// 実行中のチェックサムファイル作成ジョブ（#1391）ごとの結果の受け皿。完了通知
+    /// （`op_type = CREATE_CHECKSUM`）でこのエントリを引き、作った件数をトーストに出す。
+    pub pending_create_checksum:
+        HashMap<JobId, crate::presentation::windows::window_state::PendingCreateChecksum>,
+    /// 実行中のチェックサムファイルで検証するジョブ（#1391）ごとの結果の受け皿。完了通知
+    /// （`op_type = VERIFY_CHECKSUMS`）でこのエントリを引き、結果ダイアログを出す。
+    pub pending_verify_checksum:
+        HashMap<JobId, crate::presentation::windows::window_state::PendingVerifyChecksum>,
     /// 実行中のコピー / 移動ジョブ（#1904）ごとの、投入した項目列と宛先。完了通知が
     /// 運ばれなかった項目を載せてきたら、このエントリを引いて一覧ダイアログを出し、
     /// 選ばれたぶんを再投入する。**完了通知は「どこへ向かう転送だったか」を運ばない**ので、
