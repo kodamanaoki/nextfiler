@@ -3802,3 +3802,26 @@ fn native_move_within_one_volume_does_not_rewrite_data() {
         &dest
     ));
 }
+
+/// `supports_exclusive_create` の宣言（#1391）を実 FS で裏付ける。チェックサムファイルの作成は
+/// 「`create_file` が既存を拒否する」ことに頼って他者のファイルを守るので、宣言が真なのに
+/// `create_file` が既存を切り詰めるよう変わったら、ここで落ちる。
+#[test]
+fn exclusive_create_declaration_matches_create_file() {
+    let fs = LocalFileSystem::new();
+    let writable = fs.as_writable().expect("LocalFileSystem は書ける");
+    assert!(writable.supports_exclusive_create());
+
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("out.sha256"), b"someone else's").unwrap();
+    let r = writable.create_file(tmp.path(), "out.sha256", None);
+    assert!(
+        matches!(&r, Err(AppError::AlreadyExists(n)) if n == "out.sha256"),
+        "{r:?}"
+    );
+    assert_eq!(
+        std::fs::read(tmp.path().join("out.sha256")).unwrap(),
+        b"someone else's",
+        "既存の中身を変えない"
+    );
+}

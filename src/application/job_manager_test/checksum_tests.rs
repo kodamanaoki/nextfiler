@@ -322,16 +322,28 @@ fn create_cancel_removes_partial_outputs() {
 /// しない。出力は `create_file` で実体を確保してから書くので、確保に失敗した時点で止まる。
 #[test]
 fn create_does_not_touch_an_output_that_appeared_after_the_check() {
-    let fs = mock_with_files(&[("a.txt", b"abc"), ("b.bin", b"hello")]);
-    // 1 本目は作れるが、2 本目は確認の後に誰かが作った（ローカルなら create_new が拒否する）。
-    fs.set_error(path("b.bin.md5"), "already exists".to_string());
+    // 1 本目は作れるが、2 本目は確認（一覧）の後に誰かが作った。一覧には載らず、実体だけある
+    // ——モックの `create_file` は排他的な作成の宣言どおり `AlreadyExists` を返す。
+    let mut inner = MockFileSystem::new(vec![DIR]);
+    inner.existing_paths.push(path("b.bin.md5"));
+    let mut items = Vec::new();
+    for (name, data) in [("a.txt", &b"abc"[..]), ("b.bin", &b"hello"[..])] {
+        inner.set_read_data(path(name), data.to_vec());
+        items.push(file_item(DIR, name, data.len() as u64));
+    }
+    inner.set_directory_listing(PathBuf::from(DIR), items);
+    let fs = Arc::new(inner);
     let (job, outcome) = create_job(
         fs.clone(),
         vec![target("a.txt", 3), target("b.bin", 5)],
         ChecksumFormat::Md5,
         ChecksumCreateMode::PerFile,
     );
-    run(&job).expect_err("2 本目を確保できずに失敗する");
+    let err = run(&job).expect_err("2 本目を確保できずに失敗する");
+    assert!(
+        matches!(err, AppError::AlreadyExists(ref n) if n == "b.bin.md5"),
+        "{err:?}"
+    );
     let calls = fs.get_calls();
     assert!(
         !calls
@@ -367,6 +379,41 @@ fn create_requires_writable_fs() {
         ChecksumCreateMode::PerFile,
     );
     assert!(matches!(run(&job), Err(AppError::Unsupported)));
+}
+
+/// SFV で `;` から始まる名前は、検証でコメントとして読み飛ばされて黙って抜け落ちるので、
+/// 書く前に断る（読みも書きもしない）。GNU 形式なら同じ名前でも書ける。
+#[test]
+fn create_refuses_sfv_names_that_would_read_as_comments() {
+    let fs = mock_with_files(&[(";readme.txt", b"abc")]);
+    let (job, outcome) = create_job(
+        fs.clone(),
+        vec![target(";readme.txt", 3)],
+        ChecksumFormat::Sfv,
+        ChecksumCreateMode::PerFile,
+    );
+    let err = run(&job).expect_err("SFV では書けない");
+    assert!(
+        matches!(err, AppError::InvalidFileName(ref n) if n == ";readme.txt"),
+        "{err:?}"
+    );
+    assert!(
+        !fs.get_calls().iter().any(|c| matches!(
+            c,
+            CallLog::OpenRead(_) | CallLog::CreateFile(..) | CallLog::OpenWrite(..)
+        )),
+        "読みも作りもしない"
+    );
+    assert!(outcome.lock().unwrap().is_none());
+
+    // 対照: SHA-256（GNU 形式）なら同じ名前で書け、検証で一致する。
+    let (job, _) = create_job(
+        fs.clone(),
+        vec![target(";readme.txt", 3)],
+        ChecksumFormat::Sha256,
+        ChecksumCreateMode::PerFile,
+    );
+    run(&job).unwrap();
 }
 
 /// 排他的な新規作成を保証できない FS（SFTP / FTP / WebDAV / S3 / クラウド相当）では始めない。

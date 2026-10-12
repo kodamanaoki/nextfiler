@@ -8,8 +8,13 @@
 //!
 //! Google Drive のように「パス ≠ 名前」の FS では、`{dir}/{name}` は有効なパスにならない。
 //! 検証はチェックサムに書かれた名前を、基準フォルダーから**1 セグメントずつ一覧の名前キー
-//! 照合**で降りて実体のパスへ解決する（`join_child` で合成しない）。作成の側も、出力名の
-//! 空きは書く前に列挙で確かめる（合成パスの `exists` では id 系 FS で常に「無い」と答える）。
+//! 照合**で降りて実体のパスへ解決する（`join_child` で合成しない）。
+//!
+//! # 作成は排他的な新規作成を保証できる FS だけ
+//!
+//! 作成は `WritableFileSystem::supports_exclusive_create` が真の FS（現状ローカル）に限る。
+//! 出力は書く直前に `create_file` で確保し、確保できたものだけを自分の物として後始末する——
+//! これは既存を拒否する `create_file` でしか成り立たない。
 
 use super::file_op;
 use super::jobs::{FileJob, JobContext, JobLane};
@@ -28,7 +33,7 @@ use crate::domain::fs_boundary_path::is_plain_child_name;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// チェックサムファイルを作るジョブ。
@@ -86,11 +91,34 @@ impl CreateChecksumJob {
         Ok(())
     }
 
+    /// SFV で行頭に来る名前が `;` で始まる入力があれば、書く前に断る。
+    ///
+    /// SFV は `;` で始まる行をコメントとして読み飛ばすので、`;readme.txt` の行を書くと、検証で
+    /// その行は結果にも「読み取れない行」にも出ずに**黙って抜け落ちる**——作成も検証も成功し、
+    /// 利用者は全部確かめたと思う（ジョブの doc が避けると書いた「一部しか見ていない成果物」）。
+    /// GNU / BSD 形式は行頭が 16 進なので起きない。
+    fn ensure_sfv_names_representable(&self) -> Result<(), AppError> {
+        if self.format != ChecksumFormat::Sfv {
+            return Ok(());
+        }
+        match self
+            .items
+            .iter()
+            .find(|i| i.name.trim_start().starts_with(';'))
+        {
+            Some(item) => Err(AppError::InvalidFileName(item.name.clone())),
+            None => Ok(()),
+        }
+    }
+
     /// 全入力を読んで `(表示名, 16 進)` を入力順に返す。1 件でも失敗したらそのエラー。
+    ///
+    /// `processed` は計算し終えた件数（進捗の分子。`FileHashJob` と同じ形）。
     fn hash_all(
         &self,
         ctx: &JobContext,
         report: &dyn Fn(u64, &str),
+        processed: &AtomicUsize,
     ) -> Result<Vec<(String, String)>, AppError> {
         let algorithm = self.format.algorithm();
         let mut done_bytes = 0u64;
@@ -123,6 +151,7 @@ impl CreateChecksumJob {
                 .to_string();
             done_bytes += outcome.bytes_hashed;
             entries.push((item.name.clone(), hex));
+            processed.fetch_add(1, Ordering::Relaxed);
         }
         Ok(entries)
     }
@@ -142,15 +171,17 @@ impl FileJob for CreateChecksumJob {
             return Err(AppError::Unsupported);
         }
         let names = self.output_names()?;
+        self.ensure_sfv_names_representable()?;
         self.ensure_names_free(&names)?;
 
         let total_bytes: u64 = self.items.iter().map(|i| i.size).sum();
         let total_items = self.items.len();
         let outer = ctx.progress;
+        let processed = AtomicUsize::new(0);
         let report = |bytes: u64, name: &str| {
             outer(ProgressInfo {
                 total_items,
-                processed_items: 0,
+                processed_items: processed.load(Ordering::Relaxed),
                 total_bytes,
                 // 一覧のサイズは古いことがある。分子が総量を超えるとバーが壊れる。
                 processed_bytes: bytes.min(total_bytes),
@@ -159,7 +190,7 @@ impl FileJob for CreateChecksumJob {
             })
         };
 
-        let entries = self.hash_all(ctx, &report)?;
+        let entries = self.hash_all(ctx, &report, &processed)?;
 
         // 本文を出力名ごとに組む。Combined は選択順の全行、PerFile は各 1 行。
         let documents: Vec<(String, String)> = match &self.mode {
@@ -183,9 +214,9 @@ impl FileJob for CreateChecksumJob {
                 // （`ensure_names_free`）は全件のハッシュ計算より前なので、大きいファイルを読んで
                 // いる間に別プロセスや同期クライアントが同名を作りうる。パスを組んで `open_write`
                 // するだけだと、ローカルの `File::create` がそれを黙って切り詰め、失敗時には
-                // `cleanup` が他人のファイルを恒久削除する。ローカルの `create_file` は
-                // `create_new` なので、そこで `AlreadyExists` になって何も触らずに止まる。
-                // id 系 FS（Google Drive）はもともと書く前に作る必要がある（`prepare_target` と同じ）。
+                // `cleanup` が他人のファイルを恒久削除する。ここへ来る FS は排他的な新規作成を
+                // 宣言しているので（冒頭の `supports_exclusive_create`）、同名があれば
+                // `AlreadyExists` になって何も触らずに止まる。
                 let target = w_fs.create_file(&self.dest_dir, name, None)?;
                 // 積むのは**このジョブが作った実体だけ**。`open_write` が失敗してもこれは自分の物。
                 written.push(target.clone());

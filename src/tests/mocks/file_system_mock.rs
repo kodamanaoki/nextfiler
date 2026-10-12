@@ -1533,6 +1533,11 @@ impl WritableFileSystem for MockFileSystem {
             .push(CallLog::CreateFile(path.to_path_buf(), name.to_string()));
 
         let target_path = path.join(name);
+        // 排他的な新規作成を宣言しているなら、宣言どおり既存を拒否する（#1391）。宣言だけで
+        // 実装が既存を素通りすると、「既存なら止まる」ことに頼るジョブのテストが何も守らない。
+        if *self.exclusive_create_supported.lock().unwrap() && self.presence_of(&target_path) {
+            return Err(AppError::AlreadyExists(name.to_string()));
+        }
         if let Some(err) = self.errors.lock().unwrap().get(&target_path) {
             return Err(AppError::Unknown(err.clone().into()));
         }

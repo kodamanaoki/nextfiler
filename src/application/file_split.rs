@@ -129,7 +129,7 @@ pub(crate) fn index_directory(
 /// [`create_file`](WritableFileSystem::create_file) の戻り値を使う。階層パスの FS は
 /// [`join_child`] で組んだパスをそのまま渡す（`dest_dir.join(name)` は Windows で `\` を挿し、
 /// URL / サーバー絶対パス / id チェーンに対して規約を破る。#1086 と同型）。
-pub(crate) fn prepare_target(
+fn prepare_target(
     w_fs: &dyn WritableFileSystem,
     dest_dir: &Path,
     name: &str,
