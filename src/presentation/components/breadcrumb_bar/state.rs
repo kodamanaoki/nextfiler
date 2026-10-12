@@ -48,6 +48,9 @@ pub(crate) struct BreadcrumbState {
     /// hover 中の位置（バックプレートを描く対象）と、そこへ出入りするフェード（#682）。
     /// 空白上では `None`。
     pub hover: WindowHoverFade<HitZone>,
+    /// 帯全体への hover（#2609）。入力欄の島の面を変えるフェード。位置に依らず、カーソルが
+    /// 帯の上にあるあいだ `Some(())`。セグメントの [`Self::hover`] とはタイマーを分ける。
+    pub field_hover: WindowHoverFade<()>,
     /// 子一覧の取得を待っているシェブロン（#825）。値はセグメントの絶対インデックス。
     /// 押下状態のまま描いて「読み込み中」を示す（UI スレッドは止めない）。
     pub pending_chevron: Option<usize>,
@@ -80,6 +83,7 @@ impl BreadcrumbState {
             layouts: Vec::new(),
             overflow_rect: None,
             hover: WindowHoverFade::new(super::HOVER_FADE_TIMER_ID),
+            field_hover: WindowHoverFade::new(super::FIELD_HOVER_FADE_TIMER_ID),
             pending_chevron: None,
             pressed: None,
             right_pressed: None,

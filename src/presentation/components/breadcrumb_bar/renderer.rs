@@ -6,7 +6,7 @@ use crate::presentation::glass_buffer::{GlassBuffer, TextTheme};
 use crate::presentation::glyph_icon;
 use crate::presentation::motion;
 use crate::presentation::theme::BreadcrumbColors;
-use windows::Win32::Foundation::{HWND, LRESULT, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, LRESULT, RECT};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush,
     DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
@@ -84,7 +84,14 @@ unsafe fn paint_into(hdc: HDC, client_rect: &RECT, state: &BreadcrumbState, glas
         // hover / pressed バックプレートと同じ GDI+ の描画面。島もこれで描く。
         let canvas = AaCanvas::new(hdc);
         let (field, radius) = field_layout(*client_rect, state.dpi, state.colors.high_contrast);
-        draw_field(hdc, canvas.as_ref(), field, radius, &state.colors);
+        draw_field(
+            hdc,
+            canvas.as_ref(),
+            field,
+            radius,
+            &state.colors,
+            state.field_hover.alpha(()),
+        );
 
         let _ = SetBkMode(hdc, TRANSPARENT);
 
@@ -112,29 +119,49 @@ unsafe fn paint_into(hdc: HDC, client_rect: &RECT, state: &BreadcrumbState, glas
     }
 }
 
+/// 島の (面, 枠) の色。非 HC は面を `field_bg` から `field_hover_bg` へ `hover_alpha` で補間し、
+/// HC（#905）は面を変えず、hover 中だけ枠を `hover_stroke` にする（DriveBar と同じ規則）。
+fn field_paint_colors(colors: &BreadcrumbColors, hover_alpha: f32) -> (COLORREF, COLORREF) {
+    if colors.high_contrast {
+        let border = if hover_alpha > 0.0 {
+            colors.hover_stroke
+        } else {
+            colors.field_border
+        };
+        (colors.field_bg, border)
+    } else {
+        (
+            motion::lerp_color(colors.field_bg, colors.field_hover_bg, hover_alpha),
+            colors.field_border,
+        )
+    }
+}
+
 /// 入力欄の島（#2609）を描く。面は `field_bg`、縁は `field_border` の 1px 枠。
 ///
 /// グラス上でもアルファ 255 で載るよう GDI+ の角丸塗りを使う（無いときは GDI 矩形で、
-/// 不透明化は呼び出し側の `opacify_round_rect` が担う）。hover での面・枠の切り替えは
-/// 帯全体の hover 追跡を入れる M2 の担当で、ここでは常に静止状態の色。
+/// 不透明化は呼び出し側の `opacify_round_rect` が担う）。帯全体への hover は
+/// `hover_alpha`（0..=1）で面（HC では枠）の色へ反映する。
 unsafe fn draw_field(
     hdc: HDC,
     canvas: Option<&AaCanvas>,
     field: RECT,
     radius: i32,
     colors: &BreadcrumbColors,
+    hover_alpha: f32,
 ) {
     unsafe {
+        let (fill, border_color) = field_paint_colors(colors, hover_alpha);
         match canvas {
             Some(c) => {
-                c.fill_round_rect(field, radius, colors.field_bg);
-                c.frame_round_rect(field, radius, colors.field_border, 1.0);
+                c.fill_round_rect(field, radius, fill);
+                c.frame_round_rect(field, radius, border_color, 1.0);
             }
             None => {
-                let brush = CreateSolidBrush(colors.field_bg);
+                let brush = CreateSolidBrush(fill);
                 let _ = FillRect(hdc, &field, brush);
                 let _ = DeleteObject(brush.into());
-                let border = CreateSolidBrush(colors.field_border);
+                let border = CreateSolidBrush(border_color);
                 let _ = windows::Win32::Graphics::Gdi::FrameRect(hdc, &field, border);
                 let _ = DeleteObject(border.into());
             }
@@ -321,6 +348,35 @@ mod tests {
     use crate::presentation::gdiplus;
     use crate::presentation::theme::{AccentColors, ColorTokens};
 
+    #[test]
+    fn field_hover_blends_the_field_toward_the_hover_color() {
+        let c = BreadcrumbColors::from_tokens(&ColorTokens::new(false, AccentColors::DEFAULT));
+        assert_eq!(field_paint_colors(&c, 0.0), (c.field_bg, c.field_border));
+        assert_eq!(
+            field_paint_colors(&c, 1.0),
+            (c.field_hover_bg, c.field_border)
+        );
+        let mid = field_paint_colors(&c, 0.5).0;
+        assert_ne!(mid, c.field_bg);
+        assert_ne!(mid, c.field_hover_bg);
+    }
+
+    #[test]
+    fn field_hover_in_high_contrast_changes_only_the_border() {
+        let sys = crate::presentation::theme::SystemColors {
+            window: COLORREF(0x00_10_20_30),
+            window_text: COLORREF(0x00_FF_FF_FF),
+            highlight: COLORREF(0x00_FF_EB_1A),
+            highlight_text: COLORREF(0),
+            gray_text: COLORREF(0x00_3F_F2_3F),
+            hotlight: COLORREF(0x00_00_FF_FF),
+        };
+        let c = BreadcrumbColors::from_tokens(&ColorTokens::high_contrast(sys));
+        assert_eq!(field_paint_colors(&c, 0.0), (c.field_bg, c.field_border));
+        assert_eq!(field_paint_colors(&c, 0.3), (c.field_bg, c.hover_stroke));
+        assert_ne!(c.hover_stroke, c.field_border, "前提: 枠色が切り替わる");
+    }
+
     /// Mica の島（#2609）: 描いて不透明化すると、島の中央はアルファ 255・角丸の隅は 0（Mica を
     /// 透かす）になる。GDI+ 経路と GDI フォールバック経路の両方で同じ結果になること
     /// （後者は描画がアルファを書かないので `opacify_round_rect` が無いと中央も 0 に落ちる）。
@@ -346,7 +402,7 @@ mod tests {
                 if use_gdiplus {
                     assert!(canvas.is_some(), "GDI+ が使えない");
                 }
-                draw_field(buf.hdc(), canvas.as_ref(), field, radius, &colors);
+                draw_field(buf.hdc(), canvas.as_ref(), field, radius, &colors, 0.0);
                 buf.opacify_round_rect(field, radius);
             }
             let center = unsafe { buf.pixel_for_test(32, 12) };

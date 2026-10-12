@@ -41,8 +41,11 @@ use state::{BreadcrumbState, SegmentLayout};
 /// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
 const CLASS_NAME: windows::core::PCWSTR = w!("NextFilerBreadcrumbBar");
 
-/// hover のフェード（#682）を進める `SetTimer` の ID。この帯が張る唯一のタイマー。
+/// hover のフェード（#682）（セグメント単位）を進める `SetTimer` の ID。
 const HOVER_FADE_TIMER_ID: usize = 1;
+
+/// 帯全体の hover（島の面, #2609）のフェードを進める `SetTimer` の ID。
+const FIELD_HOVER_FADE_TIMER_ID: usize = 2;
 
 /// DPI 換算した帯の左右余白。
 fn side_padding(dpi: u32) -> i32 {
@@ -202,6 +205,9 @@ impl BreadcrumbBar {
                 WM_MOUSELEAVE => event_handler::handle_mouse_leave(&mut *state_ptr, window),
                 WM_TIMER if wparam.0 == HOVER_FADE_TIMER_ID => {
                     event_handler::on_hover_fade_tick(&mut *state_ptr, window)
+                }
+                WM_TIMER if wparam.0 == FIELD_HOVER_FADE_TIMER_ID => {
+                    event_handler::on_field_hover_fade_tick(&mut *state_ptr, window)
                 }
                 WM_LBUTTONDOWN => {
                     event_handler::handle_lbutton_down(&mut *state_ptr, window, lparam)
@@ -474,6 +480,7 @@ impl Drop for BreadcrumbBar {
     fn drop(&mut self) {
         // 進行中の hover フェード（#682）のタイマーを落とす。
         self.state.hover.stop(self.handle);
+        self.state.field_hover.stop(self.handle);
         unsafe {
             // 破棄後に wnd_proc が dangling な state を触らないよう、先に切り離す
             SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);

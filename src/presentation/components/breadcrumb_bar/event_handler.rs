@@ -69,6 +69,10 @@ pub(crate) unsafe fn handle_mouse_move(
         state
             .hover
             .set_target(window, new_hovered, state.colors.high_contrast);
+        // 帯の上にいるあいだは島の面も hover 色へ寄せる（#2609）。
+        state
+            .field_hover
+            .set_target(window, Some(()), state.colors.high_contrast);
 
         // WM_MOUSELEAVE を受け取るためにトラッキング登録
         if !state.tracking_mouse {
@@ -91,6 +95,9 @@ pub(crate) unsafe fn handle_mouse_leave(state: &mut BreadcrumbState, window: HWN
     state
         .hover
         .set_target(window, None, state.colors.high_contrast);
+    state
+        .field_hover
+        .set_target(window, None, state.colors.high_contrast);
     state.tracking_mouse = false;
     LRESULT(0)
 }
@@ -98,6 +105,12 @@ pub(crate) unsafe fn handle_mouse_leave(state: &mut BreadcrumbState, window: HWN
 /// hover のフェード（#682）のコマ送り（`WM_TIMER`）。
 pub(crate) fn on_hover_fade_tick(state: &mut BreadcrumbState, window: HWND) -> LRESULT {
     state.hover.tick(window);
+    LRESULT(0)
+}
+
+/// 島の hover フェード（#2609）のコマ送り（`WM_TIMER`）。
+pub(crate) fn on_field_hover_fade_tick(state: &mut BreadcrumbState, window: HWND) -> LRESULT {
+    state.field_hover.tick(window);
     LRESULT(0)
 }
 
