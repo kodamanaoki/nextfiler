@@ -262,8 +262,9 @@ impl BreadcrumbBar {
         let pad = BREADCRUMB_SEGMENT_PADDING * dpi as i32 / 96;
         let chevron_w = chevron_cell_width(dpi);
         let height = self.client_height();
-        // 島の枠より内側へ収める縦範囲。クリック判定は縦を見ない（event_handler）ので
-        // 帯全体で従来どおり効く。
+        self.state.client_height = height;
+        // 島の枠より内側へ収める縦範囲。クリック判定の縦は矩形でなく帯全体（`client_height`）で
+        // 見る（event_handler）ので、枠の位置のクリックも従来どおり効く。
         let inset = field_inset(dpi);
         let (top, bottom) = (inset, height - inset);
 
@@ -623,6 +624,19 @@ mod tests {
             assert_eq!(
                 event_handler::hit_zone_for_test(&bar.state, pt),
                 state::HitZone::Segment(0),
+                "y={y}"
+            );
+        }
+        // 帯の外（キャプチャ中に外で離した位置）は Blank のまま。セグメントと同じ列でも
+        // 押下と食い違う＝誤クリック扱いになることが、離上で移動しないことの前提。
+        for y in [-1, -40, bar.client_height(), bar.client_height() + 200] {
+            let pt = POINT {
+                x: (r.left + r.right) / 2,
+                y,
+            };
+            assert_eq!(
+                event_handler::hit_zone_for_test(&bar.state, pt),
+                state::HitZone::Blank,
                 "y={y}"
             );
         }

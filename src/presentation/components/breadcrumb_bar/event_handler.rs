@@ -18,8 +18,12 @@ pub(crate) fn lparam_to_point(lparam: LPARAM) -> POINT {
 
 /// `pt` が乗っている領域を判定する。
 fn hit_test(state: &BreadcrumbState, pt: POINT) -> HitZone {
-    // 矩形は島の枠の内側（縦に inset だけ狭い, #2609）。判定は横だけで行い、縦の端
-    // （枠の位置）のクリックが Blank に落ちて挙動が変わらないようにする。
+    // 矩形は島の枠の内側（縦に inset だけ狭い, #2609）。縦は矩形でなく帯全体で判定し、
+    // 枠の位置のクリックが Blank に落ちないようにする。帯の外（`SetCapture` 中に外で離した
+    // 位置）は従来どおり Blank——押下と食い違って誤クリック扱いになる。
+    if pt.y < 0 || pt.y >= state.client_height {
+        return HitZone::Blank;
+    }
     let in_columns = |r: &RECT| pt.x >= r.left && pt.x < r.right;
     if let Some(mark) = state.overflow_rect
         && in_columns(&mark)

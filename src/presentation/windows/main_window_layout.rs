@@ -139,7 +139,8 @@ impl MainWindowLayout {
     /// 指定値＋枠（144dpi で 39＋6＝45）を返すが、`EndDeferWindowPos` の確定とフォントの
     /// 差し替え（`WM_SETFONT`）で文字の高さ由来の値（32＋6＝38）へ戻る（実測）。そのため
     /// 確定後に実寸を読む。呼び出し元はレイアウトの末尾と、アドレスバーのフォントを差し替える
-    /// テーマ適用（`apply_theme_all`）の 2 つ。高さが変わらなければ何もしない。
+    /// テーマ適用（`apply_theme_all`）の 2 つ。同じ矩形でも配置とレイアウト計算を引き直す
+    /// （どちらも呼び出しの頻度が低く、比較で省く手間に見合わない）。
     pub(crate) fn sync_breadcrumb_height(state: &mut WindowState, width: i32) {
         let theme = &state.ui.theme_state.theme;
         let ab_height = theme.scale(layout::ADDRESS_BAR_HEIGHT - layout::ADDRESS_BAR_INNER_TRIM);

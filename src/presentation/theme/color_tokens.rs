@@ -368,6 +368,16 @@ pub struct ColorTokens {
     /// ヘッダーの入力欄（アドレスバーのパンくず・編集時の EDIT・DriveBar, #2609）の面。
     /// 編集モードのシステム COMBOBOX の面と同じ値で、3 か所がこの 1 本を共有する。
     pub input_field_fill: COLORREF,
+    /// 入力欄の上の hover（パンくずのセグメント・DriveBar の島）。[`subtle_fill_secondary`]
+    /// と同じ半透明値を、地（base）でなく [`input_field_fill`] の上へ合成したもの。地へ合成済みの
+    /// 値をそのまま島へ載せると、ダークでは島（#383838）より暗い穴になり hover の向きが反転する。
+    ///
+    /// [`subtle_fill_secondary`]: Self::subtle_fill_secondary
+    /// [`input_field_fill`]: Self::input_field_fill
+    pub input_field_hover_fill: COLORREF,
+    /// 入力欄の上の押下（パンくずのセグメント）。`SubtleFillColorTertiary` を
+    /// [`input_field_fill`](Self::input_field_fill) の上へ合成したもの。
+    pub input_field_pressed_fill: COLORREF,
     /// 破棄・失敗の強調色（`SystemFillColorCritical`）。
     pub system_fill_critical: COLORREF,
     /// 成功の強調色（`SystemFillColorSuccess`）。
@@ -485,6 +495,11 @@ impl ColorTokens {
             LIST_SELECTION_INACTIVE_LIGHT
         };
         let tree_selection_rgb = composite_rgb(subtle_secondary, layer_rgb);
+        let input_field_rgb = if is_dark {
+            INPUT_FIELD_FILL_DARK
+        } else {
+            INPUT_FIELD_FILL_LIGHT
+        };
         let tree_selection_inactive_rgb = composite_rgb(
             if is_dark {
                 SUBTLE_TERTIARY_DARK
@@ -627,11 +642,16 @@ impl ColorTokens {
             // 交互行色（#1430）。ツリー選択と同じく一覧の面の上に載るので、下地はレイヤー色。
             list_alternating_fill: composite(subtle_secondary, layer_rgb),
             focus_stroke,
-            input_field_fill: to_colorref(if is_dark {
-                INPUT_FIELD_FILL_DARK
-            } else {
-                INPUT_FIELD_FILL_LIGHT
-            }),
+            input_field_fill: to_colorref(input_field_rgb),
+            input_field_hover_fill: composite(subtle_secondary, input_field_rgb),
+            input_field_pressed_fill: composite(
+                if is_dark {
+                    SUBTLE_TERTIARY_DARK
+                } else {
+                    SUBTLE_TERTIARY_LIGHT
+                },
+                input_field_rgb,
+            ),
             // hover は淡色バックプレートで示すので枠線は使わない。ハイコントラストで初めて
             // 意味を持つトークンなので、ここではフォーカス枠と同値の無害な値を入れておく。
             hover_stroke: focus_stroke,
@@ -711,6 +731,9 @@ impl ColorTokens {
             focus_stroke: sys.window_text,
             // 編集時の COMBOBOX はハイコントラストでシステム色の `COLOR_WINDOW` で描かれる。
             input_field_fill: sys.window,
+            // hover／押下は面でなく枠で示す（#905）ので、面は地のまま。
+            input_field_hover_fill: sys.window,
+            input_field_pressed_fill: sys.window,
             hover_stroke: sys.hotlight,
             tree_selection_fill: sys.highlight,
             tree_selection_hover_fill: sys.highlight,
@@ -1076,7 +1099,7 @@ mod tests {
             sys.gray_text,
             sys.hotlight,
         ];
-        let tokens: [(&str, COLORREF); 27] = [
+        let tokens: [(&str, COLORREF); 29] = [
             ("solid_background_base", t.solid_background_base),
             ("layer_fill_default", t.layer_fill_default),
             ("text_primary", t.text_primary),
@@ -1107,6 +1130,8 @@ mod tests {
             ("hover_stroke", t.hover_stroke),
             ("tree_selection_fill", t.tree_selection_fill),
             ("input_field_fill", t.input_field_fill),
+            ("input_field_hover_fill", t.input_field_hover_fill),
+            ("input_field_pressed_fill", t.input_field_pressed_fill),
         ];
         for (name, value) in tokens {
             assert!(

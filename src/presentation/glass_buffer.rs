@@ -303,15 +303,7 @@ mod tests {
 
     /// バッファの (x, y) の BGRA を読む。
     unsafe fn pixel(buf: &GlassBuffer, x: i32, y: i32) -> (u8, u8, u8, u8) {
-        let off = ((y * buf.width + x) * 4) as usize;
-        unsafe {
-            (
-                *buf.bits.add(off),
-                *buf.bits.add(off + 1),
-                *buf.bits.add(off + 2),
-                *buf.bits.add(off + 3),
-            )
-        }
+        unsafe { buf.pixel_for_test(x, y) }
     }
 
     const RED: COLORREF = COLORREF(0x00_00_00_FF);

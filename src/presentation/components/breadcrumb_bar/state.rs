@@ -67,6 +67,9 @@ pub(crate) struct BreadcrumbState {
     pub tracking_mouse: bool,
     /// 直近のクライアント幅。レイアウト計算に使う。
     pub client_width: i32,
+    /// 直近のレイアウト計算で使った帯の高さ（#2609）。セグメントの矩形は島の枠の内側へ縦に
+    /// 縮めてあるため、クリック判定の縦はこちら（帯全体）で見る。
+    pub client_height: i32,
     /// ヘッダー帯へ Mica を延長できているか（#822）。true のとき背景を塗らずグラスを残し、
     /// テキストをアルファ付き（`DrawThemeTextEx`）で描く。false（非対応 OS）では従来どおり
     /// 不透明背景＋通常テキスト。
@@ -92,6 +95,7 @@ impl BreadcrumbState {
             colors: BreadcrumbColors::default(),
             tracking_mouse: false,
             client_width: 0,
+            client_height: 0,
             mica_active: false,
             last_a11y: BarSignature::default(),
         }

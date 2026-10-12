@@ -213,8 +213,9 @@ impl DriveBarColors {
             band_bg: tokens.solid_background_base,
             // アドレスバーの島・編集時の COMBOBOX と同じ面（#2609）。
             field_bg: tokens.input_field_fill,
-            // 島の上での hover はコマンドバーの hover と同じ subtle 表現に揃える。
-            field_hover_bg: tokens.subtle_fill_secondary,
+            // 島の上での hover はコマンドバーの hover と同じ subtle 表現を、島の面の上へ
+            // 合成した値（地へ合成済みの値だとダークで島より暗くなる, #2609）。
+            field_hover_bg: tokens.input_field_hover_fill,
             field_border: tokens.control_stroke_default,
             text_color: tokens.text_primary,
             chevron_color: tokens.text_secondary,
@@ -249,8 +250,9 @@ impl BreadcrumbColors {
             // 帯はアドレスバー（COMBOBOX）と入れ替わるため、同じ面色に乗る
             bg: tokens.solid_background_base,
             text_color: tokens.text_primary,
-            hover_bg: tokens.subtle_fill_secondary,
-            pressed_bg: tokens.subtle_fill_tertiary,
+            // セグメントのバックプレートは島の上に載る（#2609）ので、島の面へ合成した値を使う。
+            hover_bg: tokens.input_field_hover_fill,
+            pressed_bg: tokens.input_field_pressed_fill,
             chevron_color: tokens.text_secondary,
             hover_stroke: tokens.hover_stroke,
             high_contrast: tokens.high_contrast,
@@ -261,7 +263,7 @@ impl BreadcrumbColors {
             } else {
                 crate::presentation::motion::lerp_color(
                     tokens.input_field_fill,
-                    tokens.subtle_fill_secondary,
+                    tokens.input_field_hover_fill,
                     0.5,
                 )
             },
@@ -851,6 +853,36 @@ mod tests {
                 None,
                 "{color:?} がハイコントラストで色を返している"
             );
+        }
+    }
+
+    /// 入力欄の上の hover／押下は、島の面から「明暗の手前側」へ寄る（#2609）。ライトは面より
+    /// 暗く、ダークは面より明るい。地へ合成済みの `subtle_fill_*` を島へ載せると、ダークで島より
+    /// 暗い穴になって向きが反転する（セルフレビューの指摘）。DriveBar もこの値を共有する。
+    #[test]
+    fn hover_on_input_fields_moves_away_from_the_field_in_the_right_direction() {
+        fn luma(c: COLORREF) -> u32 {
+            let v = c.0;
+            (v & 0xFF) + ((v >> 8) & 0xFF) + ((v >> 16) & 0xFF)
+        }
+        for is_dark in [false, true] {
+            let tokens = ColorTokens::new(is_dark, AccentColors::DEFAULT);
+            let crumb = BreadcrumbColors::from_tokens(&tokens);
+            let drive = DriveBarColors::from_tokens(&tokens);
+            let field = luma(tokens.input_field_fill);
+            for (name, c) in [
+                ("crumb.hover_bg", crumb.hover_bg),
+                ("crumb.pressed_bg", crumb.pressed_bg),
+                ("crumb.field_hover_bg", crumb.field_hover_bg),
+                ("drive.field_hover_bg", drive.field_hover_bg),
+            ] {
+                let v = luma(c);
+                if is_dark {
+                    assert!(v > field, "ダークの {name} が島より暗い: {:#08x}", c.0);
+                } else {
+                    assert!(v < field, "ライトの {name} が島より明るい: {:#08x}", c.0);
+                }
+            }
         }
     }
 
