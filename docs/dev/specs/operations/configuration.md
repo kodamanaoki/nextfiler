@@ -1144,7 +1144,7 @@ held_scopes_operations = true
   コピー/移動とフォルダーサイズの配下計算にも効かせるオプトインです（#2229）。オンにすると、
   保持フィルターが張られたままの転送で、フォルダーの配下から照合語に一致しないファイルを
   黙って除外します——気付かないうちに一部だけ運ばれるとデータ欠落と誤認されうるため、
-  既定では効きません。詳細は [features.md の「検索・絞り込み」](../features.md#3-検索絞り込み)
+  既定では効きません。保持語のメタデータ条件（`width:` 等）もジョブが 1 件ずつ読んで評価します（#2577）。詳細は [features.md の「検索・絞り込み」](../features.md#3-検索絞り込み)
   を参照。トグルは `toggle-held-filter-scope`（[commands.md](commands.md)）。
 
 実装: `src/presentation/windows/window_state/navigation_controller.rs`（`navigate_go_up` の
