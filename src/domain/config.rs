@@ -894,6 +894,15 @@ impl AppConfig {
             .unwrap_or(false)
     }
 
+    /// コピー後に出所と宛先を読み直して照合するか（#1387）。
+    /// `None`/未設定は無効（既定・現行挙動＝照合しない）。
+    pub fn verify_after_copy(&self) -> bool {
+        self.file_operations
+            .as_ref()
+            .and_then(|c| c.verify_after_copy)
+            .unwrap_or(false)
+    }
+
     /// 無関係な宛先どうしのコピー / 移動 / 複製 / 圧縮 / 展開を並列に走らせるか（#1475）。
     /// `None`/未設定は無効（既定・現行挙動＝1 件ずつ直列）。
     pub fn parallel_transfers(&self) -> bool {
@@ -3163,6 +3172,13 @@ pub struct FileOperationsConfig {
     /// それを機械で判別できないから。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_transfers: Option<bool>,
+    /// コピー後に出所と宛先を読み直して SHA-256 で照合するか（#1387）。コピーにだけ効き、
+    /// 移動には効かない。`None`/未設定は無効（既定・現行挙動＝照合しない）。
+    ///
+    /// **既定を現行挙動にしてある**のは、照合が読み直しの分だけ転送時間を増やすから。宛先入力
+    /// ダイアログでは、この値が確認ダイアログの初期値になり、その 1 回だけ上書きできる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_after_copy: Option<bool>,
 }
 
 /// ディレクトリ監視（自動更新）のチューニング（#1375）。`[watch]` セクション。
@@ -7708,6 +7724,7 @@ D = \"\"
                 move_acl: None,
                 preserve_dir_timestamps: None,
                 parallel_transfers: None,
+                verify_after_copy: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
@@ -7723,6 +7740,7 @@ D = \"\"
                 move_acl: Some(MoveAclChoice::Reinherit.as_config_str().to_string()),
                 preserve_dir_timestamps: None,
                 parallel_transfers: None,
+                verify_after_copy: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
@@ -7747,6 +7765,7 @@ D = \"\"
                 move_acl: Some("reinherit".to_string()),
                 preserve_dir_timestamps: None,
                 parallel_transfers: None,
+                verify_after_copy: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
@@ -7772,6 +7791,7 @@ D = \"\"
                 move_acl: None,
                 preserve_dir_timestamps: None,
                 parallel_transfers: None,
+                verify_after_copy: None,
                 unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
             }),
@@ -7807,6 +7827,7 @@ D = \"\"
                     move_acl: None,
                     preserve_dir_timestamps: None,
                     parallel_transfers: None,
+                    verify_after_copy: None,
                     unattended: None,
                     timestamp_tolerance_secs: Some(secs),
                 }),
@@ -7828,6 +7849,7 @@ D = \"\"
                 move_acl: None,
                 preserve_dir_timestamps: None,
                 parallel_transfers: None,
+                verify_after_copy: None,
                 unattended: None,
                 timestamp_tolerance_secs: Some(u32::MAX),
             }),
@@ -7851,6 +7873,7 @@ D = \"\"
                 move_acl: None,
                 preserve_dir_timestamps: None,
                 parallel_transfers: Some(false),
+                verify_after_copy: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
@@ -7865,12 +7888,45 @@ D = \"\"
                 move_acl: None,
                 preserve_dir_timestamps: None,
                 parallel_transfers: Some(true),
+                verify_after_copy: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
             ..Default::default()
         };
         assert!(enabled.parallel_transfers());
+    }
+
+    /// コピー後の検証（#1387）は未設定が false（既定・現行挙動）で、TOML の
+    /// `verify_after_copy = true` を読める。
+    #[test]
+    fn verify_after_copy_defaults_to_false_and_reads_toml() {
+        assert!(!AppConfig::default().verify_after_copy());
+
+        let enabled: AppConfig = toml::from_str(
+            "[file_operations]
+verify_after_copy = true
+",
+        )
+        .unwrap();
+        assert!(enabled.verify_after_copy());
+
+        let disabled: AppConfig = toml::from_str(
+            "[file_operations]
+verify_after_copy = false
+",
+        )
+        .unwrap();
+        assert!(!disabled.verify_after_copy());
+
+        // 他のキーだけのセクションでも既定は false。
+        let other: AppConfig = toml::from_str(
+            "[file_operations]
+parallel_transfers = true
+",
+        )
+        .unwrap();
+        assert!(!other.verify_after_copy());
     }
 
     /// 操作確認ポリシー（#1484）は TOML を往復し、`AppConfig` の窓口が方針まで解く。
@@ -7937,6 +7993,7 @@ D = \"\"
                     move_acl: None,
                     preserve_dir_timestamps: None,
                     parallel_transfers: None,
+                    verify_after_copy: None,
                     unattended: value.clone(),
                     timestamp_tolerance_secs: None,
                 }),
@@ -7957,6 +8014,7 @@ D = \"\"
                     move_acl: None,
                     preserve_dir_timestamps: None,
                     parallel_transfers: None,
+                    verify_after_copy: None,
                     unattended: None,
                     timestamp_tolerance_secs: None,
                 }),
@@ -8000,6 +8058,7 @@ D = \"\"
                     move_acl: None,
                     preserve_dir_timestamps: None,
                     parallel_transfers: None,
+                    verify_after_copy: None,
                     unattended: None,
                     timestamp_tolerance_secs: None,
                 }),

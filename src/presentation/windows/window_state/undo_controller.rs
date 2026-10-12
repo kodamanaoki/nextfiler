@@ -4135,6 +4135,8 @@ impl UndoController {
                         // 決めないので、戻し転送で黙らせる理由が無い——出す確認ダイアログの
                         // 「新しい」印が、前向きの転送と同じ規則で付くほうが読み違えない。
                         timestamp_tolerance: config_timestamp_tolerance,
+                        // 移動の戻し転送に検証は無い（#1387。検証はコピーだけ）。
+                        verify: false,
                     },
                 )
             }

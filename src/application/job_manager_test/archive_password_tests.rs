@@ -132,6 +132,7 @@ fn run_copy(
         preserve_dir_timestamps: false,
         unattended: None,
         timestamp_tolerance: Default::default(),
+        verify: false,
     };
     let progress = |_: ProgressInfo| {};
     let cancel = AtomicBool::new(false);

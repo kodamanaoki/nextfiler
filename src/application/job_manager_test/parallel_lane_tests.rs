@@ -314,6 +314,7 @@ fn copy_job_of(fs: &Arc<dyn crate::domain::FileSystem>, items: &[&str], dest: &s
         preserve_dir_timestamps: false,
         unattended: None,
         timestamp_tolerance: Default::default(),
+        verify: false,
     }
 }
 
@@ -503,6 +504,7 @@ fn an_unresolved_location_makes_the_whole_transfer_conflict_with_everything() {
         preserve_dir_timestamps: false,
         unattended: None,
         timestamp_tolerance: Default::default(),
+        verify: false,
     };
 
     let keys = job.resource_keys();

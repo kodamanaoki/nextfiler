@@ -57,6 +57,11 @@ pub(super) struct TransferPolicy {
     /// 決めるので戻し転送では黙らせるが、こちらは「何を新しいと表示するか」で、書き換える
     /// ものを増やさない。
     pub(super) timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
+    /// コピー後に出所と宛先を読み直して照合するか（#1387）。コピーにだけ効く。
+    ///
+    /// 宛先入力ダイアログでは初期値になり、確定時の選択で 1 件だけ上書きされる。設定には
+    /// 書き戻さない。
+    pub(super) verify: bool,
 }
 
 impl TransferPolicy {
@@ -72,6 +77,7 @@ impl TransferPolicy {
             preserve_dir_timestamps: config.preserve_dir_timestamps(),
             unattended: config.unattended_policy(),
             timestamp_tolerance: config.timestamp_tolerance(),
+            verify: config.verify_after_copy(),
         }
     }
 
@@ -88,6 +94,7 @@ impl TransferPolicy {
             preserve_dir_timestamps: self.preserve_dir_timestamps,
             unattended: self.unattended,
             timestamp_tolerance: self.timestamp_tolerance,
+            verify: self.verify,
         }
     }
 }
@@ -5236,6 +5243,7 @@ mod tests {
                 move_acl: Some("reinherit".to_string()),
                 preserve_dir_timestamps: Some(true),
                 parallel_transfers: None,
+                verify_after_copy: None,
                 unattended: Some(UnattendedPolicy::Skip.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
             }),
@@ -5576,6 +5584,7 @@ mod tests {
                 move_acl: None,
                 preserve_dir_timestamps: Some(true),
                 parallel_transfers: None,
+                verify_after_copy: None,
                 unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
             }),
@@ -5607,6 +5616,7 @@ mod tests {
                 move_acl: None,
                 preserve_dir_timestamps: None,
                 parallel_transfers: None,
+                verify_after_copy: None,
                 unattended: None,
                 timestamp_tolerance_secs: Some(0),
             }),
@@ -5626,6 +5636,32 @@ mod tests {
             TransferPolicy::from_config(&AppConfig::default()).timestamp_tolerance,
             TimestampTolerance::default()
         );
+    }
+
+    /// コピー後の検証（#1387）も設定 1 世代から解かれ、[`TransferBehavior`] まで届く。
+    /// true / false の両方を見る——片方の値へ固定した実装は、もう片方で落ちる。
+    ///
+    /// [`TransferBehavior`]: crate::application::job_manager::TransferBehavior
+    #[test]
+    fn the_behaviour_carries_verify_after_copy() {
+        use crate::domain::acl::AclAction;
+        use crate::domain::config::{AppConfig, FileOperationsConfig};
+
+        for value in [true, false] {
+            let config = AppConfig {
+                file_operations: Some(FileOperationsConfig {
+                    verify_after_copy: Some(value),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let policy = TransferPolicy::from_config(&config);
+            assert_eq!(policy.verify, value);
+            assert_eq!(policy.behavior(AclAction::SystemDefault).verify, value);
+        }
+
+        // セクションごと無い旧 config は検証しない。
+        assert!(!TransferPolicy::from_config(&AppConfig::default()).verify);
     }
 
     #[test]

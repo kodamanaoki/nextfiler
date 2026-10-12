@@ -1071,6 +1071,9 @@ pub struct TransferBehavior {
     /// 付ける判定に使う。**Undo の戻し転送でも設定どおり**——ここは表示の規則で、何が
     /// 上書きされるかを変えないため、向きで分ける理由が無い。
     pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
+    /// コピー後に出所と宛先を読み直して照合するか（#1387）。コピーにだけ効き、移動では
+    /// 無視する。
+    pub verify: bool,
 }
 
 impl JobManager {
@@ -1592,6 +1595,7 @@ impl JobManager {
             preserve_dir_timestamps,
             unattended,
             timestamp_tolerance,
+            verify,
         } = behavior;
         Some(self.submit(Box::new(CopyJob {
             items,
@@ -1602,6 +1606,7 @@ impl JobManager {
             preserve_dir_timestamps,
             unattended,
             timestamp_tolerance,
+            verify,
         })))
     }
 
@@ -1625,6 +1630,8 @@ impl JobManager {
             preserve_dir_timestamps,
             unattended,
             timestamp_tolerance,
+            // 移動には検証を効かせない（#1387）。
+            verify: _,
         } = behavior;
         Some(self.submit(Box::new(MoveJob {
             items,

@@ -656,6 +656,7 @@ fn run_unattended_transfer_timed(
             preserve_dir_timestamps: false,
             unattended: policy,
             timestamp_tolerance: Default::default(),
+            verify: false,
         })
     };
 
@@ -821,6 +822,7 @@ fn a_jobs_timestamp_tolerance_reaches_the_dialog() {
                 preserve_dir_timestamps: false,
                 unattended: None,
                 timestamp_tolerance: tolerance,
+                verify: false,
             })
         };
 

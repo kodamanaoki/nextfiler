@@ -176,6 +176,7 @@ fn run_copy(
         dest: dest_dir,
         dest_fs,
         hwnd: None,
+        verify: false,
     };
     job.execute(&ctx)
 }

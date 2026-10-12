@@ -88,6 +88,7 @@ fn copy_job(
         dest: PathBuf::from("C:\\dest"),
         dest_fs,
         hwnd: None,
+        verify: false,
     }
 }
 

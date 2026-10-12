@@ -316,6 +316,7 @@ fn a_partially_failed_native_transfer_still_records_what_moved() {
                     dest: dest_dir.clone(),
                     dest_fs: fs.clone(),
                     hwnd: None,
+                    verify: false,
                 },
                 &ui,
             )
@@ -379,6 +380,7 @@ fn copy_job_groups_by_src_fs_and_dispatches() {
         dest: PathBuf::from("C:\\dest"),
         dest_fs: fs_a.clone(),
         hwnd: None,
+        verify: false,
     };
 
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
@@ -443,6 +445,7 @@ fn overwrite_all_is_shared_across_streaming_groups() {
         dest: PathBuf::from("C:\\dest"),
         dest_fs: dest_fs.clone(),
         hwnd: None,
+        verify: false,
     };
 
     let ui = CountingDelegate::new(OverwriteChoice::OverwriteAll);
@@ -906,6 +909,7 @@ fn copy_partial_failure_carries_completed_items() {
         dest: PathBuf::from("C:\\dest"),
         dest_fs,
         hwnd: None,
+        verify: false,
     };
 
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
@@ -1467,6 +1471,7 @@ fn transfer_outcome_carries_the_source_fs_of_each_item() {
         dest: PathBuf::from("C:\\dest"),
         dest_fs: fs_a.clone(),
         hwnd: None,
+        verify: false,
     };
 
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);

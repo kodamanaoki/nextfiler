@@ -142,6 +142,7 @@ fn copy_job(items: Vec<TransferSource>, dest_fs: &Arc<dyn FileSystem>) -> CopyJo
         preserve_dir_timestamps: false,
         unattended: None,
         timestamp_tolerance: Default::default(),
+        verify: false,
     }
 }
 
