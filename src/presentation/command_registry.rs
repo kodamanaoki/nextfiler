@@ -355,6 +355,9 @@ pub struct CommandContext {
     /// 自動更新（ディレクトリ監視）を一時停止中（`IDM_VIEW_AUTO_UPDATE`、#1375）。
     /// ウィンドウ全体の状態で、セッション限り（config へ保存しない）。
     pub auto_update_paused: bool,
+    /// 継続的パス同期（ナビゲーション同期）がオン（`IDM_VIEW_NAV_SYNC`、#1432）。ウィンドウ全体の
+    /// 状態で、セッション限り（config へ保存しない）。
+    pub nav_sync_on: bool,
     /// 常時非表示パターンを一時解除中（`IDM_VIEW_SUSPEND_GLOBAL_HIDE`、#1457）。ウィンドウ全体の
     /// 状態で、セッション限り（config へ保存しない）。
     pub global_hide_suspended: bool,
@@ -661,6 +664,10 @@ fn is_flattened(ctx: &CommandContext) -> bool {
 /// 自動更新を一時停止中（`IDM_VIEW_AUTO_UPDATE`、#1375）。
 fn is_auto_update_paused(ctx: &CommandContext) -> bool {
     ctx.auto_update_paused
+}
+/// 継続的パス同期がオン（`IDM_VIEW_NAV_SYNC`、#1432）。
+fn is_nav_sync_on(ctx: &CommandContext) -> bool {
+    ctx.nav_sync_on
 }
 /// 常時非表示パターンを一時解除中（`IDM_VIEW_SUSPEND_GLOBAL_HIDE`、#1457）。
 fn is_global_hide_suspended(ctx: &CommandContext) -> bool {
@@ -3367,6 +3374,24 @@ pub const COMMANDS: &[Command] = &[
         // 不変条件を壊す）。
         checked: Some(is_auto_update_paused),
     },
+    // 継続的パス同期（#1432）。既定キーは割り当てない——空きがあっても配らない方針（#1381）で、
+    // 必要な利用者は `[keybindings]` で任意の chord を割り当てられる。
+    Command {
+        id: menu::IDM_VIEW_NAV_SYNC,
+        name: "toggle-nav-sync",
+        name_key: "cmd-view-nav-sync",
+        menu_key: Some("menu-view-nav-sync"),
+        glyph: None,
+        aliases: &["nav-sync", "sync-lock", "navigation-lock"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        // 単一ペインでは実行側が警告トーストで止める。`enabled` を `is_dual_pane` にしない——
+        // ホットパスの `command_context` は `dual_pane` を埋めない（`false`）ので、パレットから
+        // 候補ごと消える（`tree_visible` のコメントと同じ罠）。
+        enabled: always,
+        checked: Some(is_nav_sync_on),
+    },
     Command {
         id: menu::IDM_VIEW_TREE,
         name: "toggle-tree",
@@ -5295,6 +5320,7 @@ mod tests {
             info_pane_visible: true,
             side_pane_open: true,
             auto_update_paused: true,
+            nav_sync_on: true,
             global_hide_suspended: true,
             filter_held: true,
             held_filter_scoped: true,
@@ -6317,6 +6343,7 @@ mod tests {
         (menu::IDM_VIEW_PREVIEW, |c| c.preview_visible = true),
         (menu::IDM_VIEW_INFO_PANE, |c| c.info_pane_visible = true),
         (menu::IDM_VIEW_AUTO_UPDATE, |c| c.auto_update_paused = true),
+        (menu::IDM_VIEW_NAV_SYNC, |c| c.nav_sync_on = true),
         (menu::IDM_VIEW_SUSPEND_GLOBAL_HIDE, |c| {
             c.global_hide_suspended = true
         }),

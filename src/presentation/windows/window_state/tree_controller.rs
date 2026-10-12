@@ -3470,6 +3470,7 @@ mod tests {
                 dir_watchers: Vec::new(),
                 search_watchers: Vec::new(),
                 watch: Default::default(),
+                nav_sync: None,
                 global_hide: Default::default(),
                 applied_view: Default::default(),
                 icons: Default::default(),

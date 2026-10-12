@@ -52,6 +52,9 @@ pub struct Tab {
     /// このタブで実行中の listing ジョブ。新ナビ投入時に旧ジョブを `request_cancel` し、
     /// 完了通知時に JobId 一致で stale 結果を破棄するための識別子。
     pub in_flight_listing: Option<JobId>,
+    /// 継続同期（#1432）が追従のために投入した列挙ジョブ。完了してもこれを追従の起点にしない
+    /// （起点にすると、追従された側がさらに反対側を追って往復する）。
+    pub nav_sync_follow_job: Option<JobId>,
     /// 逐次表示中（partial バッチを描画中）の listing ジョブ (#533)。partial 受信時、
     /// この値と異なる job_id の初回バッチでモデルを差し替え、以降は逐次 insert する。
     /// 完了/新ナビ投入時にクリアする。
@@ -455,6 +458,7 @@ impl Tab {
             list_view: None,
             pending_advance_landing: None,
             in_flight_listing: None,
+            nav_sync_follow_job: None,
             streaming_listing: None,
             view_id: next_lv_view_id(),
             in_flight_sort: None,

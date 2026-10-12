@@ -323,6 +323,7 @@ args = "$D $O"
 | :--- | :--- | :--- | :---: |
 | `refresh` | `reload` | 更新 | ○ |
 | `toggle-auto-update` | `auto-update` `pause-watch` | 自動更新の一時停止 | ○ |
+| `toggle-nav-sync` | `nav-sync` `sync-lock` `navigation-lock` | ナビゲーション同期（両ペインの移動を追従） | ○ |
 | `search` | `find` `grep` | 検索 | ○ |
 | `toggle-tree` | `tree` `tree-view` `tree-pane` | ツリー表示の切替 | ○ |
 | `tree-reveal-current` | `reveal-current` `tree-sync` | ツリーを現在のフォルダーまで展開 | ○ |

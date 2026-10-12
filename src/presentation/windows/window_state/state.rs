@@ -512,6 +512,11 @@ pub struct UIState {
     /// [`DirWatcherController::reattach_watcher`]: super::DirWatcherController::reattach_watcher
     pub watch: super::watch_state::WatchState,
 
+    /// 継続的パス同期（#1432）の基準点。`Some` の間は同期モードがオン。オン時の両ペインの場所を
+    /// 持ち、追従の行き先計算（`application::nav_sync`）の材料になる。セッション限り（config へ
+    /// 保存しない）で、単一ペインへ切り替えると落とす。
+    pub nav_sync: Option<crate::application::nav_sync::NavSyncBase>,
+
     /// 全フォルダー共通の常時非表示パターン（#1457）。設定から組んだ照合器と、セッション限りの
     /// 一時解除フラグを持つ。列挙の解決点（[`DirectoryListingController::resolve_visibility`]）が
     /// ここだけを見る。詳細は [`global_hide_state`](super::global_hide_state)。

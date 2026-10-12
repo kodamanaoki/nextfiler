@@ -286,6 +286,53 @@ impl NavigationController {
         );
     }
 
+    /// 継続的パス同期（#1432）をトグルする。
+    ///
+    /// オンにすると、その時点の両ペインの場所を基準点（[`NavSyncBase`]）として控える。
+    /// 追従そのもの（列挙完了時の反対側ペインへの遷移）はここでは行わない。
+    /// 単一ペイン表示では相手が居ないため、警告トーストを出して何もしない。
+    ///
+    /// [`NavSyncBase`]: crate::application::nav_sync::NavSyncBase
+    pub fn toggle_nav_sync(state: &mut WindowState, _window: HWND) {
+        use crate::application::nav_sync::NavSyncBase;
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        if state.ui.pane_manager.panes.len() < 2 {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-nav-sync-needs-dual"
+                )));
+            }
+            return;
+        }
+        let turned_on = if state.ui.nav_sync.is_some() {
+            state.ui.nav_sync = None;
+            false
+        } else {
+            let panes = &state.ui.pane_manager.panes;
+            state.ui.nav_sync = Some(NavSyncBase::new(
+                panes[0].get_current_path().clone(),
+                panes[1].get_current_path().clone(),
+            ));
+            true
+        };
+        if let Some(toast) = &mut state.ui.toast_manager {
+            let message = if turned_on {
+                crate::fl!("toast-nav-sync-on")
+            } else {
+                crate::fl!("toast-nav-sync-off")
+            };
+            toast.show(ToastOptions::info(message));
+        }
+        super::StatusUiController::update_status_info(state);
+    }
+
+    /// 継続的パス同期（#1432）を切る。トーストは出さない。単一ペインへ切り替えるなど、
+    /// 相手のペインが無くなる経路から呼ぶ。ステータスバーの更新は呼び出し側に任せる。
+    pub fn disable_nav_sync(state: &mut WindowState) {
+        state.ui.nav_sync = None;
+    }
+
     /// 指定したフォルダーを**もう一方のペイン**で開く（#1714 / #1496）。
     ///
     /// アクティブペインのパスを写す [`sync_pane_path`](Self::sync_pane_path) と違い、**対象を

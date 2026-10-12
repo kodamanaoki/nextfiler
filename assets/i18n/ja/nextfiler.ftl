@@ -196,6 +196,12 @@ toast-archive-password-unsupported = この形式はパスワードに対応し�
 toast-archive-password-not-keyable = 名前が特殊な書庫には鍵を預けられません
 toast-archive-password-stored = 「{ $name }」のパスワードを預かりました（このセッションの間）
 toast-pane-sync-needs-dual = ペインの同期には 2 ペイン表示が必要です
+toast-nav-sync-on = ナビゲーション同期をオンにしました。片方のペインの移動にもう一方が追従します
+toast-nav-sync-off = ナビゲーション同期をオフにしました
+toast-nav-sync-needs-dual = ナビゲーション同期には 2 ペイン表示が必要です
+toast-nav-sync-unreachable = 反対側のペインに対応する場所を決められないため、追従しませんでした
+toast-nav-sync-missing = 反対側のペインに対応するフォルダーが無いため、追従しませんでした（同期は継続中）
+toast-nav-sync-locked = 反対側のタブがロックされているため、追従しませんでした
 toast-pane-swap-needs-dual = ペインの交換には 2 ペイン表示が必要です
 toast-pane-focus-needs-dual = ペインの切替には 2 ペイン表示が必要です
 toast-compare-needs-dual = フォルダー比較には 2 ペイン表示が必要です
@@ -281,6 +287,7 @@ menu-view = 表示(&V)
 menu-view-refresh = 最新の情報に更新(&R)
 # 止めている間だけチェックが付く。保存しないので、次の起動では自動更新が効いた状態に戻る（#1375）。
 menu-view-auto-update = 自動更新を一時停止(&A)
+menu-view-nav-sync = ナビゲーション同期(&2)
 # ペイン分割（#1496）。2 つで 1 組の排他ラジオで、今の枚数の側にだけチェックが付く。
 # 綴りは設定ダイアログ（`settings-display-dual-pane`）とパレット（`cmd-view-*-pane`）に揃える
 # ——同じコマンドが画面ごとに違う名前で出ると、探している項目だと分からない。
@@ -383,6 +390,7 @@ status-preparing = 準備中...
 status-items = {$count} 項目
 # 自動更新の一時停止中だけ出す（#1375）。一覧が古いまま止まっていることの唯一の常設表示。
 status-auto-update-paused = 自動更新 停止中
+status-nav-sync = 同期中
 status-items-filtered = {$visible} / {$total} 項目
 # 即時フィルターを保持中だけ出す（#1347）。フォルダーを移っても同じ照合語が効いていることを示す。
 status-held-filter = 保持: {$query}
@@ -573,6 +581,7 @@ cmd-transfer-cascade-copy = 登録フォルダーの階層から選んでコピ�
 cmd-transfer-cascade-move = 登録フォルダーの階層から選んで移動
 cmd-view-refresh = 更新
 cmd-view-auto-update = 自動更新の一時停止
+cmd-view-nav-sync = ナビゲーション同期（両ペインの移動を追従）
 cmd-view-tree = ツリー表示の切替
 cmd-tree-reveal-current = ツリーを現在のフォルダーまで展開
 cmd-tree-collapse-all = ツリーをすべて折りたたむ

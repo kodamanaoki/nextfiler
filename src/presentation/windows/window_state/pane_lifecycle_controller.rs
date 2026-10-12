@@ -106,6 +106,11 @@ impl PaneLifecycleController {
             }
             state.ui.pane_manager.panes.truncate(1);
             state.ui.pane_manager.set_active_pane_index(0);
+            // 相手のペインが無くなるので継続的パス同期（#1432）も切る。
+            if state.ui.nav_sync.is_some() {
+                NavigationController::disable_nav_sync(state);
+                super::StatusUiController::update_status_info(state);
+            }
             // 消えたペインのホーム読み込み状態も捨てる（#681）。ペイン番号は残っても
             // 対応するペインはもう無い。
             state.ui.home_load.remove(&1);
