@@ -105,6 +105,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn filter_reads_metadata(&self) -> bool {
         self.filter_reads_metadata()
     }
+    fn mark_awaits_metadata(&self) -> bool {
+        self.mark_awaits_metadata()
+    }
     fn set_group_role(&self, role: Option<crate::application::item_model::SortRole>) {
         self.set_group_role(role)
     }
@@ -332,6 +335,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     }
     fn item_at(&self, index: usize) -> Option<FileItem> {
         self.item_at(index)
+    }
+    fn metadata_at(&self, index: usize) -> Option<crate::application::item_model::MetadataKey> {
+        self.metadata_at(index)
     }
     fn for_each_item(&self, f: &mut dyn FnMut(usize, usize, &FileItem)) {
         self.for_each_item(f);

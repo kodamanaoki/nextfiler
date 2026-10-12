@@ -19,6 +19,7 @@
 //! 名前は表示のためだけの属性で、同名のタグが 2 つあってもモデルとしては壊れない。
 
 use crate::domain::file_system::FileItem;
+use crate::domain::item_metadata::MetadataSortValues;
 use std::fmt;
 
 /// タグの安定 ID。改名しても変わらないので、付与表はこれで参照する。
@@ -158,10 +159,19 @@ pub trait TagStore: Send + Sync {
     ///   ルールが全件外れる。判定材料が無い場所では `None`——場所つきのルールだけが effect を
     ///   失い、場所を持たないルールは通常どおり効く。
     /// - `item` は種別・更新日時の条件に要る。
+    /// - `metadata` はメタデータ条件（`width:` `artist:` …、#2578）を持つルールのための値の
+    ///   提供口。呼ぶのは実装が安い条件を通した後だけで、1 回の呼び出しで高々 1 度。`None` を
+    ///   返す（未走査・値なし）とメタデータ条件のルールは一致しない。
     ///
     /// **既定実装は [`tags_for`](Self::tags_for) へ委譲する**ので、ルールを持たない実装
     /// （テストのスタブ）は何も書かなくてよい。
-    fn tags_for_item(&self, key: &str, _scope: Option<&str>, _item: &FileItem) -> Vec<Tag> {
+    fn tags_for_item(
+        &self,
+        key: &str,
+        _scope: Option<&str>,
+        _item: &FileItem,
+        _metadata: &dyn Fn() -> Option<MetadataSortValues>,
+    ) -> Vec<Tag> {
         self.tags_for(key)
     }
 

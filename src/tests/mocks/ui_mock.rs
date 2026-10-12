@@ -192,6 +192,33 @@ impl MockListView {
         *self.measured_sizes_reorder.lock().unwrap() = reorder;
     }
 
+    /// 実モデルがあれば、`checked_indices` を写した `SelectionManager` に `f` を当てて書き戻す。
+    fn with_real_selection(
+        &self,
+        f: impl FnOnce(
+            &mut crate::presentation::itemviews::selection_manager::SelectionManager,
+            &dyn ItemModel,
+        ),
+    ) {
+        let guard = self.real_model.borrow();
+        let Some(model) = guard.as_deref() else {
+            return;
+        };
+        let mut sel = crate::presentation::itemviews::selection_manager::SelectionManager::new();
+        sel.set_count(model.count());
+        for &i in self.checked_indices.lock().unwrap().iter() {
+            if let Ok(i) = usize::try_from(i) {
+                sel.set_checked(i, true);
+            }
+        }
+        f(&mut sel, model);
+        *self.checked_indices.lock().unwrap() = sel
+            .checked_indices()
+            .into_iter()
+            .map(|i| i as i32)
+            .collect();
+    }
+
     /// 実モデルの現在の表示順の名前（#1385）。`set_sort` / `apply_item_metadata` による並べ替えを
     /// 観測する。`model_items` は `set_model` 時点の順のままなので、並びはこちらで見る。
     pub fn real_model_names(&self) -> Vec<String> {
@@ -336,6 +363,18 @@ impl ListViewOperation for MockListView {
     fn item_at(&self, index: usize) -> Option<FileItem> {
         self.model_items.lock().unwrap().get(index).cloned()
     }
+    fn metadata_at(&self, index: usize) -> Option<crate::application::item_model::MetadataKey> {
+        // 値は実モデル（表示順）から、項目は `model_items`（`set_model` 時点の順）から引くので、
+        // 実モデルを並べ替えたテストでは同じ index が別の行を指しうる。行が食い違うときは値を
+        // 返さない（項目と別の行の値を組ませない——取り違えは「未走査」として表に出る）。
+        let path = self.model_items.lock().unwrap().get(index)?.path.clone();
+        let model = self.real_model.borrow();
+        let model = model.as_deref()?;
+        if model.item_at(index).map(|item| &item.path) != Some(&path) {
+            return None;
+        }
+        model.metadata_at(index).cloned()
+    }
     fn stable_id(&self, index: usize) -> Option<usize> {
         // 安定 ID は表示 index + `stable_id_base`（既定 0 ＝恒等）。既定の `None` を返したままだと、
         // 呼び出し側の `unwrap_or(i)` フォールバックに隠れて安定 ID の取り違えが観測できない。
@@ -409,12 +448,29 @@ impl ListViewOperation for MockListView {
         }
         *self.filtered.lock().unwrap() = !query.trim().is_empty();
     }
-    /// パターン一括マーク（#860）。どの一覧に届いたかだけを記録する（行のマークは模さない）。
-    fn mark_by_pattern(&self, _spec: &crate::application::mark_pattern::MarkPatternSpec) {
+    /// パターン一括マーク（#860）。どの一覧に届いたかを記録し、実モデル（`real_model`）があれば
+    /// 本番（[`ItemListController::on_mark_by_pattern`]）へ委譲してチェックも動かす（#2578:
+    /// メタデータ条件の待ちが解けたとき、どの行にマークが付いたかを見る）。
+    ///
+    /// [`ItemListController::on_mark_by_pattern`]:
+    ///     crate::presentation::itemviews::controller::ItemListController::on_mark_by_pattern
+    fn mark_by_pattern(&self, spec: &crate::application::mark_pattern::MarkPatternSpec) {
+        use crate::presentation::itemviews::controller::ItemListController;
         self.calls
             .lock()
             .unwrap()
             .push("mark_by_pattern".to_string());
+        self.with_real_selection(|sel, model| {
+            ItemListController::on_mark_by_pattern(sel, model, spec)
+        });
+    }
+    /// パターン一括マークのトグル（#860）。[`mark_by_pattern`](Self::mark_by_pattern) と同じく、
+    /// 実モデルがあれば本番へ委譲する（呼び出しの記録は残さない）。
+    fn toggle_mark_by_pattern(&self, spec: &crate::application::mark_pattern::MarkPatternSpec) {
+        use crate::presentation::itemviews::controller::ItemListController;
+        self.with_real_selection(|sel, model| {
+            ItemListController::on_toggle_mark_by_pattern(sel, model, spec)
+        });
     }
     fn for_each_unfiltered_item(&self, f: &mut dyn FnMut(&FileItem)) {
         // 可視分（`model_items`）ではなく `set_model` 時に控えた全項目を返す。フィルター済みの
@@ -621,6 +677,12 @@ impl ListViewOperation for MockListView {
             .borrow()
             .as_deref()
             .is_some_and(|m| m.filter_reads_metadata())
+    }
+    fn mark_awaits_metadata(&self) -> bool {
+        self.real_model
+            .borrow()
+            .as_deref()
+            .is_some_and(crate::application::item_model::has_unscanned_visible_row)
     }
     fn set_sort(&self, spec: crate::application::item_model::SortSpec) {
         // 単一キーは従来どおり `set_sort(Role, desc)`、副キーがあれば全キーを並べる。

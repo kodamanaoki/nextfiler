@@ -14,6 +14,29 @@ use crate::presentation::components::specs::ListViewOperation;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// メタデータ条件のパターンマーク（#2578）が、全件走査の完了を待っている状態。
+///
+/// 値は一覧モデルの比較キーにだけあり、未走査の行があるうちは評価できない。待ちを置いてから
+/// 出た**全件走査**（[`awaiting`](Self::awaiting)）が完了した時点で 1 回だけ当てる（その時点で
+/// 未走査の行は不一致）。置く前から飛んでいた走査（タグルールの場所で絞った走査かもしれない）の
+/// 完了では当てず、残りを全件走査し直してから当てる。生入力を持ち、適用時に
+/// `MarkPatternSpec::parse` し直す（照合器が借用を持つので解析結果は持ち越せない）。
+///
+/// 捨てるのは**場所が変わったとき**とタブを閉じたとき。同じフォルダーの再列挙（列挙の完了・F5）で
+/// モデルが差し替わっても捨てない——ストリーミング列挙の途中で確定した待ちは、列挙完了の差し替えを
+/// 越えて完了時の走査で当たる。場所の照合は `ensure_metadata_scan` と適用の両方で行う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMetadataMark {
+    /// スイッチ込みの生入力。
+    pub pattern: String,
+    /// 集合トグル（`mark-pattern-toggle`）か。偽なら `mark_by_pattern`。
+    pub toggle: bool,
+    /// 待ちを置いたときの場所（正規 URL）。今の場所と違えば待ちを捨てる。
+    pub location: String,
+    /// 待っている全件走査。待ちを置いた後に `ensure_metadata_scan` が出したものだけが入る。
+    pub awaiting: Option<JobId>,
+}
+
 pub struct Tab {
     pub navigator: Navigator,
     pub list_view: Option<Box<dyn ListViewOperation>>,
@@ -43,6 +66,10 @@ pub struct Tab {
     /// JobId 一致のときだけ採用する。一覧のモデルが別物に置き換わる経路とタブを閉じる経路で
     /// キャンセルして `None` に戻す（stable ID が新モデルでは別の項目を指すため）。
     pub metadata_scan: Option<JobId>,
+    /// 走査の完了を待っているメタデータ条件のパターンマーク（#2578）。**`metadata_scan` とは寿命が
+    /// 違う**: 同じフォルダーの再列挙（モデルの差し替え）では捨てず、場所が変わったとき・タブを
+    /// 閉じたとき・後から別のパターンマークを確定したときに捨てる（詳細は [`PendingMetadataMark`]）。
+    pub pending_metadata_mark: Option<PendingMetadataMark>,
     /// 一覧（モデル）の世代。背景ソート投入時に捕捉し、完了時に一致するかで陳腐化を判定する。
     /// ソート中にファイル監視差分や新規列挙でモデルが変化したらインクリメントし、陳腐化した
     /// 背景ソート結果を破棄して同期再ソートへフォールバックさせる（#540 Phase 2b 経路B）。
@@ -432,6 +459,7 @@ impl Tab {
             view_id: next_lv_view_id(),
             in_flight_sort: None,
             metadata_scan: None,
+            pending_metadata_mark: None,
             sort_generation: 0,
             show_hidden_override: None,
             select_after_op: None,

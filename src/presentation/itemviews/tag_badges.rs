@@ -58,6 +58,7 @@ use crate::application::navigator::{item_identity_key, scope_witness};
 use crate::application::tag_manager::TagManager;
 use crate::domain::config::AppConfig;
 use crate::domain::file_system::{FileItem, FileType};
+use crate::domain::item_metadata::MetadataSortValues;
 use crate::domain::tag::{TagColor, TagId, TagStore};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::theme::color_tokens::ColorTokens;
@@ -133,6 +134,22 @@ impl TagState {
         self.store.is_some() && self.palette.read().map(|g| g.enabled).unwrap_or(false)
     }
 
+    /// メタデータ条件のルール（#2578）のうち、`item`（`scope` は `scope_witness`）へ効きうるものが
+    /// あるか。タグ機能が無効（`[tags] enabled`）・ストア無しなら偽——装飾器が何も載せないので、
+    /// 走査の需要にしない。一覧の全件走査を「値でタグが変わりうるファイルだけ」に絞るのに使う。
+    pub fn metadata_rules_apply_to(&self, scope: Option<&str>, item: &FileItem) -> bool {
+        self.is_active()
+            && self
+                .store
+                .as_ref()
+                .is_some_and(|s| s.metadata_rules_apply_to(scope, item))
+    }
+
+    /// メタデータ条件のルール（#2578）が 1 本でも有効か。タグ機能が無効・ストア無しなら偽。
+    pub fn has_metadata_rules(&self) -> bool {
+        self.is_active() && self.store.as_ref().is_some_and(|s| s.has_metadata_rules())
+    }
+
     /// タグ色の実効描画色（バッジと同じ表）。色を出さないとき（ハイコントラスト・設定で無効）は
     /// `None`。詳細タブのチップの丸が引く（#1507）。
     pub fn color_for(&self, color: TagColor) -> Option<COLORREF> {
@@ -199,6 +216,17 @@ pub struct TagDecorator {
 
 impl RowDecorator for TagDecorator {
     fn decorate(&self, item: &FileItem, roles: &mut ItemRoles) {
+        self.decorate_with_metadata(item, None, roles);
+    }
+
+    /// メタデータ条件のルール（#2578）は、一覧モデルが走査で載せた値で評価する。`None`
+    /// （未走査・値なし）ではそのルールは一致しない。
+    fn decorate_with_metadata(
+        &self,
+        item: &FileItem,
+        metadata: Option<&MetadataSortValues>,
+        roles: &mut ItemRoles,
+    ) {
         // `..` は隣のフォルダーの入口であって、このフォルダーの項目ではない（#865 / #479 と
         // 同じ判断）。親のパスが入っているので、付けると親のタグが子の行に出る。
         if item.file_type == FileType::ParentDir {
@@ -227,7 +255,7 @@ impl RowDecorator for TagDecorator {
         let scope = scope_witness(&self.dir, item);
         // ルール由来（#1455）も含めて引く。手動付与とルールで別の口を通すと、片方だけ
         // バッジに出て片方が「タグ」列にしか出ない、といった食い違いが生まれる。
-        let tags = store.tags_for_item(&key, scope.as_deref(), item);
+        let tags = store.tags_for_item(&key, scope.as_deref(), item, &|| metadata.cloned());
         if tags.is_empty() {
             return;
         }
@@ -639,6 +667,65 @@ mod tests {
     }
 
     // ---- 自動付与ルール（#1455）----
+
+    /// メタデータ条件のルールのタグは、走査済みの値を渡した行にだけ出る（#2578）。値を渡さない
+    /// `decorate`（未走査）で出る、または値を渡しても出ないと落ちる。
+    #[test]
+    fn rule_badge_appears_with_scanned_metadata() {
+        let store = Arc::new(TagManager::new());
+        let red = store.create("大きい", TagColor::Red).id;
+        store.set_rules(vec![crate::application::tag_rule::TagRule::new(
+            red,
+            "*.jpg width:>1000",
+            "",
+            true,
+        )]);
+        let state = TagState::new(store);
+        state.refresh_colors(&tokens(false), &AppConfig::default());
+        assert!(state.has_metadata_rules());
+
+        let values =
+            MetadataSortValues::from(Arc::new(crate::domain::item_metadata::ItemMetadata {
+                width: Some(2000),
+                ..Default::default()
+            }));
+        let it = item("a.jpg");
+        let mut with = ItemRoles::default();
+        state
+            .decorator(dir())
+            .decorate_with_metadata(&it, Some(&values), &mut with);
+        assert_eq!(with.tags_text, "大きい");
+        assert_eq!(with.overlays.len(), 1);
+
+        let mut without = ItemRoles::default();
+        state
+            .decorator(dir())
+            .decorate_with_metadata(&it, None, &mut without);
+        assert!(without.tags_text.is_empty(), "未走査は不一致");
+        assert!(decorate(&state, &it).tags_text.is_empty());
+    }
+
+    /// タグ機能の無効（オプトアウト）では、メタデータ条件のルールがあっても走査の需要にしない。
+    #[test]
+    fn metadata_rules_are_not_demanded_when_tags_are_off() {
+        let store = Arc::new(TagManager::new());
+        let red = store.create("大きい", TagColor::Red).id;
+        store.set_rules(vec![crate::application::tag_rule::TagRule::new(
+            red, "width:>1", "", true,
+        )]);
+        let state = TagState::new(store);
+        state.refresh_colors(&tokens(false), &AppConfig::default());
+        assert!(state.metadata_rules_apply_to(None, &item("a.jpg")));
+
+        let mut config = AppConfig::default();
+        config.tags = Some(crate::domain::config::TagConfig {
+            enabled: Some(false),
+        });
+        state.refresh_colors(&tokens(false), &config);
+        assert!(!state.has_metadata_rules());
+        assert!(!state.metadata_rules_apply_to(None, &item("a.jpg")));
+        assert!(!TagState::default().has_metadata_rules());
+    }
 
     /// ルールで付いたタグも、手で付けたものと同じくバッジと「タグ」列に出る。装飾器が
     /// 手動付与だけを引いていると、ここが空になる。

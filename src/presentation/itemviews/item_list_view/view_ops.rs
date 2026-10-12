@@ -356,6 +356,17 @@ impl ItemListView {
             .cloned()
     }
 
+    /// 表示順 `index` の行のメタデータ走査状態つきの値を複製して返す（#2578）。範囲外・モデル
+    /// 未設定・値を持たないモデル（ツリー）は `None`。
+    pub fn metadata_at(&self, index: usize) -> Option<crate::application::item_model::MetadataKey> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state
+            .model
+            .as_deref()
+            .and_then(|m| m.metadata_at(index))
+            .cloned()
+    }
+
     /// `prefix` 自身、またはその配下（区切り境界つき）にあたる行の path 一覧（#2250）。
     ///
     /// フラットモデル以外（ツリー）では空。検索結果一覧の `LiveSearchChange::Remove { subtree:
@@ -542,6 +553,17 @@ impl ItemListView {
             .model
             .as_deref()
             .is_some_and(|m| m.filter_reads_metadata())
+    }
+
+    /// 表示中の（`..` 以外の）行に、メタデータが未走査の項目があるか（#2578）。モデル無しは偽。
+    pub fn mark_awaits_metadata(&self) -> bool {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return false;
+        };
+        state
+            .model
+            .as_deref()
+            .is_some_and(crate::application::item_model::has_unscanned_visible_row)
     }
 
     /// ソート指定（主キー + 副キー）を **同期で** 適用して表示順を再構築する（#540 Phase 2a）。

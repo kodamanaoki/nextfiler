@@ -425,6 +425,19 @@ pub trait RowDecorator: Send + Sync {
     /// 何もしなければ既定の描画（単色・オーバーレイ無し・非薄表示）になる。可視行ごと・再描画ごとに
     /// 呼ばれるため軽量に保つこと（詳細はトレイトのドキュメント参照）。
     fn decorate(&self, item: &FileItem, roles: &mut ItemRoles);
+
+    /// [`decorate`](Self::decorate) に、一覧モデルが全件走査で載せた**メタデータの走査済みの値**
+    /// （#2578。未走査・値なしは `None`）を添えて呼ぶ。メタデータ条件のタグ自動付与ルールの
+    /// ように値で装飾を変える実装だけが上書きする。既定は値を捨てて `decorate` へ委譲する。
+    /// モデルの描画経路（`roles_for`）はこちらを呼ぶ。同期 I/O をしないこと（`decorate` と同じ）。
+    fn decorate_with_metadata(
+        &self,
+        item: &FileItem,
+        _metadata: Option<&MetadataSortValues>,
+        roles: &mut ItemRoles,
+    ) {
+        self.decorate(item, roles);
+    }
 }
 
 /// ビューに供給するデータソースの抽象。
@@ -442,6 +455,12 @@ pub trait ItemModel {
     /// ディレクトリ一覧の単一ソース化 (#625) で、消費側が表示 index から
     /// ドメインオブジェクトを引くための入口。フラットモデルが実装し、ツリー等の既定は `None`。
     fn item_at(&self, _index: usize) -> Option<&FileItem> {
+        None
+    }
+
+    /// 表示 `index` の行の、メタデータの走査状態つきの値（#2578）。パターン一括マークが
+    /// メタデータ条件を評価するために引く。持たないモデル（ツリー等）は `None`。
+    fn metadata_at(&self, _index: usize) -> Option<&MetadataKey> {
         None
     }
 
@@ -702,7 +721,7 @@ pub(crate) struct SortKey {
 /// メタデータの走査状態つきの値（#1385）。「まだ読んでいない」と「読んだが値が無い」を区別する
 /// （走査対象の選別に要る）。比較上はどちらも「値なし」。
 #[derive(Clone, Debug)]
-pub(crate) enum MetadataKey {
+pub enum MetadataKey {
     /// 未走査。
     Unscanned,
     /// 走査済み。値が無ければ `None`。
@@ -722,6 +741,19 @@ impl MetadataKey {
             _ => None,
         }
     }
+}
+
+/// 表示中の（`..` 以外の）行に、メタデータが未走査の項目があるか（#2578）。パターン一括マークが
+/// メタデータ条件を評価する前に走査を待つべきかの判定。`metadata_at` を持たないモデルは偽。
+pub fn has_unscanned_visible_row(model: &dyn ItemModel) -> bool {
+    (0..model.count()).any(|index| {
+        model
+            .metadata_at(index)
+            .is_some_and(MetadataKey::is_unscanned)
+            && model
+                .item_at(index)
+                .is_some_and(|item| item.file_type != FileType::ParentDir)
+    })
 }
 
 impl SortKey {
@@ -1744,8 +1776,9 @@ impl FileItemModel {
             self.expanded.contains(&src_idx),
             self.show_location,
         );
+        let metadata = self.keys.get(src_idx).and_then(|k| k.metadata.value());
         for decorator in &self.decorators {
-            decorator.decorate(item, &mut roles);
+            decorator.decorate_with_metadata(item, metadata, &mut roles);
         }
         roles
     }
@@ -1869,6 +1902,11 @@ impl ItemModel for FileItemModel {
     fn item_at(&self, index: usize) -> Option<&FileItem> {
         let src_idx = self.source_index(index)?;
         self.items.get(src_idx)
+    }
+
+    fn metadata_at(&self, index: usize) -> Option<&MetadataKey> {
+        let src_idx = self.source_index(index)?;
+        self.keys.get(src_idx).map(|k| &k.metadata)
     }
 
     fn for_each_unfiltered(&self, f: &mut dyn FnMut(&FileItem)) {

@@ -317,6 +317,45 @@ impl Pane {
         items
     }
 
+    /// [`get_selected_file_items`](Self::get_selected_file_items) と**同じ選び方・同じ順**で、各項目に
+    /// 一覧モデルの走査済みメタデータ（#2578）を添えて返す。値は一覧モデルの `metadata_at`
+    /// から複製する。取れない（モデル無し・値を持たないモデル）ときは `Unscanned`。
+    /// タグ自動付与ルールとユーザーコマンドの `when` が、選択項目のメタデータ条件を評価するのに使う。
+    pub fn get_selected_file_items_with_metadata(
+        &self,
+    ) -> Vec<(
+        crate::domain::FileItem,
+        crate::application::item_model::MetadataKey,
+    )> {
+        use crate::application::item_model::MetadataKey;
+        let mut rows = self.marked_rows_with_metadata_including_parent_dir();
+        if rows.is_empty()
+            && let Some(lv) = &self.active_tab().list_view
+            && let Some(index) = lv.get_focused_item_index()
+            && let Some(item) = lv.item_at(index as usize)
+        {
+            let metadata = lv
+                .metadata_at(index as usize)
+                .unwrap_or(MetadataKey::Unscanned);
+            rows.push((item, metadata));
+        }
+        rows.retain(|(item, _)| item.file_type != crate::domain::FileType::ParentDir);
+        rows
+    }
+
+    /// [`get_marked_file_items`](Self::get_marked_file_items) に走査済みメタデータ（#2578）を添えた
+    /// 版。詳細タブのタグが、マーク全部の値を引くのに使う。
+    pub fn get_marked_file_items_with_metadata(
+        &self,
+    ) -> Vec<(
+        crate::domain::FileItem,
+        crate::application::item_model::MetadataKey,
+    )> {
+        let mut rows = self.marked_rows_with_metadata_including_parent_dir();
+        rows.retain(|(item, _)| item.file_type != crate::domain::FileType::ParentDir);
+        rows
+    }
+
     /// マーク（チェック）済みの [`FileItem`] だけを一覧の順に返す。**カーソル行へのフォールバックを
     /// しない**版の [`get_selected_file_items`](Self::get_selected_file_items)（`..` は同じく除く）。
     ///
@@ -328,6 +367,30 @@ impl Pane {
         let mut items = self.marked_rows_including_parent_dir();
         items.retain(|item| item.file_type != crate::domain::FileType::ParentDir);
         items
+    }
+
+    /// [`marked_rows_including_parent_dir`](Self::marked_rows_including_parent_dir) と同じ走査で、
+    /// 各行に一覧モデルの走査済みメタデータ（取れなければ `Unscanned`）を添える（#2578）。
+    fn marked_rows_with_metadata_including_parent_dir(
+        &self,
+    ) -> Vec<(
+        crate::domain::FileItem,
+        crate::application::item_model::MetadataKey,
+    )> {
+        use crate::application::item_model::MetadataKey;
+        let mut rows = Vec::new();
+        if let Some(lv) = &self.active_tab().list_view {
+            let count = lv.get_item_count();
+            for i in 0..count {
+                if lv.is_selected(i)
+                    && let Some(item) = lv.item_at(i as usize)
+                {
+                    let metadata = lv.metadata_at(i as usize).unwrap_or(MetadataKey::Unscanned);
+                    rows.push((item, metadata));
+                }
+            }
+        }
+        rows
     }
 
     /// マーク済みの行を一覧の順に返す（`..` を落とさない）。上の 2 つの共通の走査。

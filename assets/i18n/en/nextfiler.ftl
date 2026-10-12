@@ -438,6 +438,7 @@ toast-mark-copy-marked = Marked { $count } item(s)
 # which would mark everything.
 toast-mark-pattern-unreadable-token = Cannot read the value of: { $tokens }
 toast-mark-pattern-unsupported-token = Cannot be used to mark: { $tokens }
+toast-mark-pattern-awaiting-metadata = Reading metadata before marking…
 # Name pattern (m/…/) syntax errors (#1444). One reading, so marking (G) and searching (S) say
 # the same thing about the same typo.
 toast-name-pattern-unterminated-regex = Close the regular expression with m/…/

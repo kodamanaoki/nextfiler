@@ -42,6 +42,14 @@
 //! | `content:` | 行を描くたびにファイルの中身を読むことになる |
 //! | `empty:` | 配下の再帰走査が要る（1 行の描画で済む量ではない） |
 //! | `tag:` | ルールがタグを参照すると、ルールの評価がルールの評価を呼んで循環する |
+//! | `in:` `exclude:` | 走査の起点・除外は検索にしか意味が無い |
+//!
+//! **メタデータ条件（`width:` `taken:` `artist:` …、#2578）は落とさない。** 値の読み取りには
+//! 1 件ごとの I/O が要るが、描画の側では読まない: 一覧モデルが全件走査（`MetadataScanJob`）で
+//! 載せた**走査済みの値**を呼び出し側が渡し（[`tags_for`](TagRuleSet::tags_for) の `metadata`）、
+//! 未走査は不一致として扱う。走査はルールが持つ場所（`under`）に入るファイルだけを対象にする
+//! （[`metadata_rules_apply_to`](TagRuleSet::metadata_rules_apply_to)）。検索の `tag:` は
+//! バッジと食い違わないよう、歩いた項目をその場で読んで同じ口へ渡す。
 //!
 //! # 名前パターン
 //!
@@ -52,6 +60,7 @@
 use crate::application::item_condition::ItemCondition;
 use crate::application::navigator::is_key_at_or_under;
 use crate::domain::file_system::FileItem;
+use crate::domain::item_metadata::MetadataSortValues;
 use crate::domain::tag::TagId;
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 
@@ -133,11 +142,12 @@ pub use crate::application::item_condition::ParsedCondition;
 ///
 /// 黙って落とさずキーを返すのは、編集した利用者に「書いたのに効かない条件」を伝えるため。
 /// 保存されるのは落とした後の形なので、`tags.toml` には評価できる条件しか残らない。
+/// メタデータ条件（#2578）は走査済みの値で評価できるので落とさない。
 ///
-/// 分割・落とし方の実体は [`ItemCondition::parse`] が持つ。ここはルールの入口としての名前を
-/// 残す薄い委譲。
+/// 分割・落とし方の実体は [`ItemCondition::parse_for_listing`] が持つ。ここはルールの入口
+/// としての名前を残す薄い委譲。
 pub fn parse_condition(text: &str) -> ParsedCondition {
-    ItemCondition::parse(text)
+    ItemCondition::parse_for_listing(text)
 }
 
 /// 前処理済みのルール 1 件。
@@ -194,12 +204,23 @@ impl TagRuleSet {
     /// **安い判定から順に当てる**（場所 → 名前・その他の条件）。場所で落ちる行は
     /// [`ItemCondition::matcher`] を組まずに済む（照合器はクエリを借りるのでここへ持てず、
     /// 項目ごとに組む）。名前とその他の条件は 1 つの照合器の中で名前 → 残りの順に当たる。
-    pub fn tags_for(&self, scope: Option<&str>, item: &FileItem) -> Vec<TagId> {
+    ///
+    /// `metadata` はメタデータ条件（#2578）を持つルールのための**値の提供口**。呼ばれるのは
+    /// 場所・名前・その他の条件を通った後だけで、1 回の呼び出しで高々 1 度（結果を使い回す）。
+    /// `None` を返す（未走査・値なし）と、メタデータ条件を持つルールは一致しない。
+    pub fn tags_for(
+        &self,
+        scope: Option<&str>,
+        item: &FileItem,
+        metadata: &dyn Fn() -> Option<MetadataSortValues>,
+    ) -> Vec<TagId> {
         let mut out: Vec<TagId> = Vec::new();
         // 名前の小文字化は 1 回だけ（[`NameMatcher::matches`] は小文字化済みを前提に取る）。
         // ルールごとに畳むと、ルールの本数ぶん割り当てが走る。名前条件を持つルールが 1 つも
         // 無ければ、そもそも畳む必要が無い。
         let mut name_lower: Option<String> = None;
+        // メタデータの値は最初に必要になったときに 1 度だけ引く（外側の `Option` が「引いたか」）。
+        let mut fetched: Option<Option<MetadataSortValues>> = None;
         for rule in &self.rules {
             if out.contains(&rule.tag) {
                 continue; // 同じタグを配る 2 本目は評価するまでもない。
@@ -216,12 +237,55 @@ impl TagRuleSet {
             } else {
                 "" // 名前条件が無いルールは名前を見ないので、畳まずに済ませる。
             };
-            if !rule.condition.matcher().matches(item, lower) {
+            let matcher = rule.condition.matcher();
+            if !matcher.matches_ignoring_metadata(item, lower) {
                 continue;
+            }
+            if rule.condition.reads_metadata() {
+                let values = fetched.get_or_insert_with(metadata);
+                if !matcher.matches_with_metadata(item, lower, values.as_ref()) {
+                    continue;
+                }
             }
             out.push(rule.tag.clone());
         }
         out
+    }
+
+    /// メタデータ条件（#2578）を読むルールが 1 本でもあるか。真なら一覧は全件走査を要する。
+    pub fn reads_metadata(&self) -> bool {
+        self.rules.iter().any(|r| r.condition.reads_metadata())
+    }
+
+    /// メタデータ条件を読むルールのうち、`item`（`scope` は [`tags_for`](Self::tags_for) と同じ
+    /// 祖先の証人）へ効きうるものがあるか。場所（`tags_for` と同じ [`is_key_at_or_under`]。証人が
+    /// 無ければ場所つきは効かない）と、メタデータ以外の安い条件（名前・種類・日付など。
+    /// [`ItemConditionMatcher::matches_ignoring_metadata`]）を通るルールだけを数える。
+    ///
+    /// 走査を「値を読めばタグが変わりうるファイルだけ」に絞るための問い。`tags_for` が値を引くのと
+    /// 同じ条件で絞るので、`*.jpg width:>1000` のルールで `.txt` を読むことはない。
+    ///
+    /// [`ItemConditionMatcher::matches_ignoring_metadata`]: crate::application::item_condition::ItemConditionMatcher::matches_ignoring_metadata
+    pub fn metadata_rules_apply_to(&self, scope: Option<&str>, item: &FileItem) -> bool {
+        let mut name_lower: Option<String> = None;
+        self.rules.iter().any(|r| {
+            if !r.condition.reads_metadata() {
+                return false;
+            }
+            if let Some(under) = &r.under
+                && !scope.is_some_and(|s| is_key_at_or_under(s, under))
+            {
+                return false;
+            }
+            let lower = if r.condition.name().is_some() {
+                name_lower
+                    .get_or_insert_with(|| item.name.to_lowercase())
+                    .as_str()
+            } else {
+                ""
+            };
+            r.condition.matcher().matches_ignoring_metadata(item, lower)
+        })
     }
 }
 
@@ -256,7 +320,7 @@ mod tests {
     }
 
     fn applied(rules: &[TagRule], name: &str) -> Vec<TagId> {
-        TagRuleSet::compile(rules).tags_for(Some(&key(name)), &item(name))
+        TagRuleSet::compile(rules).tags_for(Some(&key(name)), &item(name), &|| None)
     }
 
     // ---- 名前パターン ----
@@ -333,9 +397,15 @@ mod tests {
         let mut fresh = item("a.txt");
         fresh.last_modified = Some(SystemTime::now());
         let set = TagRuleSet::compile(&rules);
-        assert_eq!(set.tags_for(Some(&key("a.txt")), &fresh), vec![tag("t1")]);
+        assert_eq!(
+            set.tags_for(Some(&key("a.txt")), &fresh, &|| None),
+            vec![tag("t1")]
+        );
         // 更新日時が取れない項目は「条件を満たすと確認できない」ので落とす（検索と同じ倒し方）。
-        assert!(set.tags_for(Some(&key("a.txt")), &item("a.txt")).is_empty());
+        assert!(
+            set.tags_for(Some(&key("a.txt")), &item("a.txt"), &|| None)
+                .is_empty()
+        );
     }
 
     /// 名前と条件は AND。片方だけ通った項目に付けてはいけない。
@@ -357,14 +427,17 @@ mod tests {
         big_hidden.size = 5000;
         big_hidden.attributes = 0x2; // FILE_ATTRIBUTE_HIDDEN
         assert_eq!(
-            set.tags_for(Some(&key("a.txt")), &big_hidden),
+            set.tags_for(Some(&key("a.txt")), &big_hidden, &|| None),
             vec![tag("t1")]
         );
 
         let mut small_hidden = item("a.txt");
         small_hidden.size = 100;
         small_hidden.attributes = 0x2;
-        assert!(set.tags_for(Some(&key("a.txt")), &small_hidden).is_empty());
+        assert!(
+            set.tags_for(Some(&key("a.txt")), &small_hidden, &|| None)
+                .is_empty()
+        );
     }
 
     // ---- 落とすトークン ----
@@ -398,6 +471,123 @@ mod tests {
         assert_eq!(rule.query, again.query);
     }
 
+    // ---- メタデータ条件（#2578） ----
+
+    fn width(w: u32) -> MetadataSortValues {
+        MetadataSortValues::from(std::sync::Arc::new(
+            crate::domain::item_metadata::ItemMetadata {
+                width: Some(w),
+                ..Default::default()
+            },
+        ))
+    }
+
+    /// メタデータ条件のルールは、渡された値で判定する。値を無視する（常に配る・常に配らない）と落ちる。
+    #[test]
+    fn metadata_rule_matches_with_value() {
+        let set = TagRuleSet::compile(&[rule("*.jpg width:>1000", "")]);
+        let it = item("a.jpg");
+        let k = key("a.jpg");
+        assert_eq!(
+            set.tags_for(Some(&k), &it, &|| Some(width(2000))),
+            vec![tag("t1")]
+        );
+        assert!(set.tags_for(Some(&k), &it, &|| Some(width(10))).is_empty());
+    }
+
+    /// 未走査・値なし（提供口が `None`）は不一致。配ってしまうと走査前に全部のバッジが付く。
+    #[test]
+    fn metadata_rule_without_value_does_not_match() {
+        let set = TagRuleSet::compile(&[rule("*.jpg width:>1000", "")]);
+        assert!(
+            set.tags_for(Some(&key("a.jpg")), &item("a.jpg"), &|| None)
+                .is_empty()
+        );
+    }
+
+    /// 提供口は安い条件を通った行でだけ、1 回の呼び出しで高々 1 度呼ぶ。名前で落ちる行で呼ぶ・
+    /// 一致ルールの数だけ呼ぶと落ちる（行の描画のたびにファイルを読むことになる）。
+    #[test]
+    fn metadata_provider_called_once_and_only_after_cheap_checks() {
+        let calls = std::cell::Cell::new(0);
+        let provider = || {
+            calls.set(calls.get() + 1);
+            Some(width(2000))
+        };
+        let rules = [
+            TagRule::new(tag("t1"), "*.jpg width:>1000", "", true),
+            TagRule::new(tag("t2"), "*.jpg width:>1500", "", true),
+        ];
+        let set = TagRuleSet::compile(&rules);
+
+        // 名前で落ちる行では呼ばない。
+        assert!(
+            set.tags_for(Some(&key("a.png")), &item("a.png"), &provider)
+                .is_empty()
+        );
+        assert_eq!(calls.get(), 0);
+
+        // 2 本とも一致しても 1 度だけ。
+        assert_eq!(
+            set.tags_for(Some(&key("a.jpg")), &item("a.jpg"), &provider),
+            vec![tag("t1"), tag("t2")]
+        );
+        assert_eq!(calls.get(), 1);
+
+        // 場所で落ちるルールだけなら呼ばない。
+        calls.set(0);
+        let scoped =
+            TagRuleSet::compile(&[TagRule::new(tag("t1"), "width:>1", r"D:\elsewhere", true)]);
+        assert!(
+            scoped
+                .tags_for(Some(&key("a.jpg")), &item("a.jpg"), &provider)
+                .is_empty()
+        );
+        assert_eq!(calls.get(), 0);
+    }
+
+    /// メタデータ条件は落とさず、保存形（`condition_text`）で往復する。落とすと `width:` が
+    /// 黙って消え、ルールが全 jpg に効く。
+    #[test]
+    fn parse_condition_keeps_metadata() {
+        let parsed = parse_condition("*.jpg width:>1000");
+        assert!(parsed.dropped.is_empty());
+        assert!(!parsed.query.metadata.is_empty());
+
+        let rule = TagRule::new(tag("t1"), "*.jpg width:>1000", "", true);
+        assert!(rule.condition_text().contains("width:"));
+        let again = TagRule::new(tag("t1"), &rule.condition_text(), "", true);
+        assert_eq!(rule.query, again.query);
+    }
+
+    /// 走査の需要は「メタデータを読むルールがあり、その場所に効く」ときだけ。
+    #[test]
+    fn metadata_rules_apply_only_within_their_scope() {
+        let jpg = item("a.jpg");
+        let none = TagRuleSet::compile(&[rule("*.jpg", "")]);
+        assert!(!none.reads_metadata());
+        assert!(!none.metadata_rules_apply_to(Some(&key("a.jpg")), &jpg));
+
+        let scoped = TagRuleSet::compile(&[rule("width:>1", r"C:\work")]);
+        assert!(scoped.reads_metadata());
+        assert!(scoped.metadata_rules_apply_to(Some(&key("a.jpg")), &jpg));
+        let other = VirtualPath::from_string(r"D:\elsewhere\a.jpg").to_canonical_url();
+        assert!(!scoped.metadata_rules_apply_to(Some(&other), &jpg));
+        assert!(!scoped.metadata_rules_apply_to(None, &jpg));
+
+        let global = TagRuleSet::compile(&[rule("width:>1", "")]);
+        assert!(global.metadata_rules_apply_to(None, &jpg));
+    }
+
+    /// 走査の需要は、ルールのメタデータ以外の条件（名前など）を通るファイルにだけ立つ。
+    /// 落ちる条件: 場所だけで判定する（`*.jpg width:>1000` のルールで `.txt` まで読む）。
+    #[test]
+    fn metadata_rules_apply_only_to_items_passing_cheap_conditions() {
+        let set = TagRuleSet::compile(&[rule("*.jpg width:>1000", "")]);
+        assert!(set.metadata_rules_apply_to(Some(&key("a.jpg")), &item("a.jpg")));
+        assert!(!set.metadata_rules_apply_to(Some(&key("a.txt")), &item("a.txt")));
+    }
+
     // ---- 場所の限定 ----
 
     /// 生のパスで書かれた場所も付与表と同じ正規 URL へ揃える。揃えないと一生一致しない。
@@ -419,14 +609,17 @@ mod tests {
         for path in [r"C:\a.txt", r"C:\work\a.txt", r"C:\work\docs\a.txt"] {
             let key = VirtualPath::from_string(path).to_canonical_url();
             assert_eq!(
-                set.tags_for(Some(&key), &item("a.txt")),
+                set.tags_for(Some(&key), &item("a.txt"), &|| None),
                 vec![tag("t1")],
                 "{path} が対象から外れている"
             );
         }
         // 別のドライブは対象外（区切りを足す判定がそのまま効く）。
         let other = VirtualPath::from_string(r"D:\a.txt").to_canonical_url();
-        assert!(set.tags_for(Some(&other), &item("a.txt")).is_empty());
+        assert!(
+            set.tags_for(Some(&other), &item("a.txt"), &|| None)
+                .is_empty()
+        );
     }
 
     /// 末尾に区切りを付けて書いても同じ場所として扱う（貼り付けで普通に起きる形）。
@@ -453,8 +646,14 @@ mod tests {
         let set = TagRuleSet::compile(&[rule("*.txt", r"C:\work")]);
         let inside = VirtualPath::from_string(r"C:\work\a.txt").to_canonical_url();
         let sibling = VirtualPath::from_string(r"C:\work2\a.txt").to_canonical_url();
-        assert_eq!(set.tags_for(Some(&inside), &item("a.txt")), vec![tag("t1")]);
-        assert!(set.tags_for(Some(&sibling), &item("a.txt")).is_empty());
+        assert_eq!(
+            set.tags_for(Some(&inside), &item("a.txt"), &|| None),
+            vec![tag("t1")]
+        );
+        assert!(
+            set.tags_for(Some(&sibling), &item("a.txt"), &|| None)
+                .is_empty()
+        );
     }
 
     /// **フラット ID のクラウドでも場所の限定が効く。** 判定材料に付与表の同一性キー
@@ -467,18 +666,24 @@ mod tests {
 
         // 所在は祖先と表示名を連ねた形なので、接頭辞 + 区切りの判定に乗る。
         let inside = format!("{}/abc123:a.txt", folder.to_canonical_url());
-        assert_eq!(set.tags_for(Some(&inside), &item("a.txt")), vec![tag("t1")]);
+        assert_eq!(
+            set.tags_for(Some(&inside), &item("a.txt"), &|| None),
+            vec![tag("t1")]
+        );
 
         // 同じ項目の**同一性キー**は不透明 ID 単体。これを渡すと一致しない——ここが
         // 取り違えると場所限定ルールが全件外れる分岐である。
         assert!(
-            set.tags_for(Some("gdrive://abc123"), &item("a.txt"))
+            set.tags_for(Some("gdrive://abc123"), &item("a.txt"), &|| None)
                 .is_empty()
         );
 
         // 別フォルダーの配下は対象外（区切りを足す判定がそのまま効く）。
         let outside = "gdrive://root:Google%20Drive/other:別/def456:a.txt";
-        assert!(set.tags_for(Some(outside), &item("a.txt")).is_empty());
+        assert!(
+            set.tags_for(Some(outside), &item("a.txt"), &|| None)
+                .is_empty()
+        );
     }
 
     /// 証人が無い場所（横断集約のフラット ID 行など）では、**場所つきのルールだけ**が
@@ -489,7 +694,10 @@ mod tests {
         let scoped = TagRule::new(tag("t1"), "*.txt", r"C:\work", true);
         let unscoped = TagRule::new(tag("t2"), "*.txt", "", true);
         let set = TagRuleSet::compile(&[scoped, unscoped]);
-        assert_eq!(set.tags_for(None, &item("a.txt")), vec![tag("t2")]);
+        assert_eq!(
+            set.tags_for(None, &item("a.txt"), &|| None),
+            vec![tag("t2")]
+        );
     }
 
     /// 場所だけのルールは意味がある（「この配下は全部このタグ」）ので落とさない。
@@ -499,7 +707,10 @@ mod tests {
         assert!(!rule.is_unbounded());
         let set = TagRuleSet::compile(&[rule]);
         let inside = VirtualPath::from_string(r"C:\work\a.txt").to_canonical_url();
-        assert_eq!(set.tags_for(Some(&inside), &item("a.txt")), vec![tag("t1")]);
+        assert_eq!(
+            set.tags_for(Some(&inside), &item("a.txt"), &|| None),
+            vec![tag("t1")]
+        );
     }
 
     // ---- 評価しないルール ----
@@ -561,6 +772,6 @@ mod tests {
         let set = TagRuleSet::compile(&rules);
         let mut old = item("a.txt");
         old.last_modified = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000));
-        assert!(set.tags_for(Some(&key("a.txt")), &old).is_empty());
+        assert!(set.tags_for(Some(&key("a.txt")), &old, &|| None).is_empty());
     }
 }

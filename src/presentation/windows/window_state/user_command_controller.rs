@@ -43,6 +43,7 @@
 use super::popup_host::{self, PopupRequest};
 use super::{NavigationController, WindowState};
 use crate::application::item_condition::ItemCondition;
+use crate::application::item_model::MetadataKey;
 use crate::domain::config::UserCommandConfig;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::user_command::CommandMacro;
@@ -79,11 +80,12 @@ pub struct MenuTarget<'a> {
 enum ConditionTarget<'a> {
     /// 対象が決まらない場所（一覧の余白）。`when` を書いた登録は出さない。
     None,
-    /// 一覧の項目（[`Pane::get_selected_file_items`] 相当）。**呼ぶたびに取り直すと重い**ので、
-    /// 実際に `when` を持つ候補があるときだけ 1 回呼ぶ遅延クロージャで持つ。
+    /// 一覧の項目（[`Pane::get_selected_file_items_with_metadata`] 相当）。**呼ぶたびに取り直すと
+    /// 重い**ので、実際に `when` を持つ候補があるときだけ 1 回呼ぶ遅延クロージャで持つ。各項目には
+    /// 一覧モデルが持つ走査済みのメタデータ（#2578）が添う。
     ///
-    /// [`Pane::get_selected_file_items`]: crate::presentation::components::pane::Pane::get_selected_file_items
-    Selection(&'a dyn Fn() -> Vec<FileItem>),
+    /// [`Pane::get_selected_file_items_with_metadata`]: crate::presentation::components::pane::Pane::get_selected_file_items_with_metadata
+    Selection(&'a dyn Fn() -> Vec<(FileItem, MetadataKey)>),
     /// ツリーのノード・タブが指す「場所」。名前と種類（フォルダー）以外の実体を持たない。
     Place { name: Option<String> },
 }
@@ -101,8 +103,12 @@ impl<'a> MenuTarget<'a> {
     /// 名指しした起動は絞り込まないので、ここを通らない。
     ///
     /// `name` は `patterns` が照合する表示名（押した行のカーソル項目）。`selected` は
-    /// `when` を持つ候補があるときだけ呼ばれる、選択集合を取るクロージャ。
-    pub fn selection(name: Option<String>, selected: &'a dyn Fn() -> Vec<FileItem>) -> Self {
+    /// `when` を持つ候補があるときだけ呼ばれる、選択集合（と各項目の走査済みメタデータ, #2578）を
+    /// 取るクロージャ。
+    pub fn selection(
+        name: Option<String>,
+        selected: &'a dyn Fn() -> Vec<(FileItem, MetadataKey)>,
+    ) -> Self {
         Self {
             name,
             condition: ConditionTarget::Selection(selected),
@@ -169,7 +175,7 @@ impl MenuEntries {
     ) -> Self {
         // `when`（#1736）を持つ候補があるときだけ選択集合を取る。項目ごとの小文字名は
         // 1 回だけ作って登録間で共有する（`ItemCondition::matcher` は登録ごとに 1 回組む）。
-        let selection: OnceCell<Vec<(FileItem, String)>> = OnceCell::new();
+        let selection: OnceCell<Vec<(FileItem, String, MetadataKey)>> = OnceCell::new();
         let matching: Vec<UserCommandConfig> = config
             .user_commands()
             .into_iter()
@@ -380,8 +386,10 @@ impl UserCommandController {
                     let config = Self::config(state);
                     let target_name = Self::active_pane_target_name(state);
                     let active_index = state.ui.pane_manager.active_pane_index();
-                    let get_selected =
-                        || state.ui.pane_manager.panes[active_index].get_selected_file_items();
+                    let get_selected = || {
+                        state.ui.pane_manager.panes[active_index]
+                            .get_selected_file_items_with_metadata()
+                    };
                     let target = MenuTarget::selection(target_name, &get_selected);
                     let entries = match Self::launcher_action(&config, &target) {
                         LauncherAction::Show(entries) => entries,
@@ -492,12 +500,15 @@ impl UserCommandController {
     fn matches_condition(
         entry: &UserCommandConfig,
         target: &MenuTarget,
-        selection: &OnceCell<Vec<(FileItem, String)>>,
+        selection: &OnceCell<Vec<(FileItem, String, MetadataKey)>>,
     ) -> bool {
         let Some(when) = entry.when() else {
             return true;
         };
-        let parsed = ItemCondition::parse(when);
+        // メタデータ条件（#2578）は落とさず、一覧が走査済みの値で評価する。ここから走査は
+        // 起こさない（メニューを開くたびに全件を読むことはしない）ので、未走査の項目は満たすと
+        // 確かめられず不一致——その登録は掲載しない。
+        let parsed = ItemCondition::parse_for_listing(when);
         if parsed.condition.is_empty() {
             return true;
         }
@@ -508,18 +519,18 @@ impl UserCommandController {
                 let items = selection.get_or_init(|| {
                     get_selected()
                         .into_iter()
-                        .map(|item| {
+                        .map(|(item, metadata)| {
                             let lower = item.name.to_lowercase();
-                            (item, lower)
+                            (item, lower, metadata)
                         })
                         .collect()
                 });
                 if items.is_empty() {
                     return false;
                 }
-                items
-                    .iter()
-                    .all(|(item, lower)| matcher.matches(item, lower))
+                items.iter().all(|(item, lower, metadata)| {
+                    matcher.matches_with_metadata(item, lower, metadata.value())
+                })
             }
             ConditionTarget::Place { name } => {
                 // size/日付/attr は実体を要求するので、実体を持たない「場所」を合成
@@ -1330,7 +1341,7 @@ mod tests {
     /// 選択集合を取らない、`patterns`（#1358）だけの絞り込みを見るテスト向けの
     /// [`MenuTarget`]。`when` を持つ登録が無いことを前提に、取得クロージャは呼ばれない。
     fn named(name: Option<&str>) -> MenuTarget<'static> {
-        fn no_selection() -> Vec<FileItem> {
+        fn no_selection() -> Vec<(FileItem, MetadataKey)> {
             panic!("`when` を持たない候補しかないので選択集合は取られないはず");
         }
         MenuTarget::selection(name.map(str::to_string), &no_selection)
@@ -3283,7 +3294,8 @@ mod tests {
         set_user_commands(&mut state, vec![conditioned("画像だけ", "type:image")]);
 
         check_items(&mut state, &["a.png", "b.txt"]);
-        let get_selected = || state.ui.pane_manager.panes[0].get_selected_file_items();
+        let get_selected =
+            || state.ui.pane_manager.panes[0].get_selected_file_items_with_metadata();
         let target = MenuTarget::selection(None, &get_selected);
         assert!(
             shown(UserCommandController::launcher_action(
@@ -3295,7 +3307,8 @@ mod tests {
         );
 
         check_items(&mut state, &["a.png", "c.png"]);
-        let get_selected = || state.ui.pane_manager.panes[0].get_selected_file_items();
+        let get_selected =
+            || state.ui.pane_manager.panes[0].get_selected_file_items_with_metadata();
         let target = MenuTarget::selection(None, &get_selected);
         assert!(
             shown(UserCommandController::launcher_action(
@@ -3332,7 +3345,8 @@ mod tests {
             *mock.checked_indices.lock().unwrap() = vec![0];
             mock
         }));
-        let get_selected = || state.ui.pane_manager.panes[0].get_selected_file_items();
+        let get_selected =
+            || state.ui.pane_manager.panes[0].get_selected_file_items_with_metadata();
         let target = MenuTarget::selection(Some("a.png".to_string()), &get_selected);
         assert!(
             shown(UserCommandController::launcher_action(
@@ -3354,7 +3368,8 @@ mod tests {
             *mock.checked_indices.lock().unwrap() = vec![0];
             mock
         }));
-        let get_selected = || state.ui.pane_manager.panes[0].get_selected_file_items();
+        let get_selected =
+            || state.ui.pane_manager.panes[0].get_selected_file_items_with_metadata();
         let target = MenuTarget::selection(Some("a.txt".to_string()), &get_selected);
         assert!(
             shown(UserCommandController::launcher_action(
@@ -3376,7 +3391,8 @@ mod tests {
             *mock.checked_indices.lock().unwrap() = vec![0];
             mock
         }));
-        let get_selected = || state.ui.pane_manager.panes[0].get_selected_file_items();
+        let get_selected =
+            || state.ui.pane_manager.panes[0].get_selected_file_items_with_metadata();
         let target = MenuTarget::selection(Some("a.png".to_string()), &get_selected);
         assert!(
             shown(UserCommandController::launcher_action(
@@ -3470,6 +3486,83 @@ mod tests {
         assert!(
             shows("type:folder", None),
             "名前条件が無ければ名前が取れなくても出る"
+        );
+    }
+
+    /// 幅 `w` を走査済みとして持つメタデータキー（#2578 のテスト用）。
+    fn scanned_width(w: u32) -> MetadataKey {
+        MetadataKey::Scanned(Some(
+            crate::domain::item_metadata::MetadataSortValues::from(std::sync::Arc::new(
+                crate::domain::item_metadata::ItemMetadata {
+                    width: Some(w),
+                    ..Default::default()
+                },
+            )),
+        ))
+    }
+
+    fn png(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!(r"C:\{name}")),
+            FileType::File,
+            1,
+            None,
+            0,
+        )
+    }
+
+    /// `when` のメタデータ条件は、選択項目の**走査済みの値**で評価する（#2578）。全件が満たせば
+    /// 出て、1 件でも満たさなければ出ない。
+    ///
+    /// 落ちる条件: `matches_condition` が `ItemCondition::parse` のままメタデータ条件を落とす
+    /// （条件が空になり常に出る）／値を渡さず `matches` で評価する（常に出ない）。
+    #[test]
+    fn when_metadata_evaluates_scanned_selection() {
+        let config = with(vec![conditioned("大きい画像", "width:>1000")]);
+        let both_wide = || {
+            vec![
+                (png("a.png"), scanned_width(2000)),
+                (png("b.png"), scanned_width(1500)),
+            ]
+        };
+        let target = MenuTarget::selection(None, &both_wide);
+        assert!(
+            shown(UserCommandController::launcher_action(&config, &target)).is_some(),
+            "全件が条件を満たすので出るはず"
+        );
+
+        let one_narrow = || {
+            vec![
+                (png("a.png"), scanned_width(2000)),
+                (png("b.png"), scanned_width(10)),
+            ]
+        };
+        let target = MenuTarget::selection(None, &one_narrow);
+        assert!(
+            shown(UserCommandController::launcher_action(&config, &target)).is_none(),
+            "1 件でも満たさなければ出ないはず"
+        );
+    }
+
+    /// 未走査・値なしの項目ではメタデータ条件を確かめられないので、その登録は出さない（#2578。
+    /// メニューを開くたびに走査は起こさない）。
+    ///
+    /// 落ちる条件: 未走査を一致扱いにする（確かめていないのに掲載する）。
+    #[test]
+    fn when_metadata_hides_when_unscanned() {
+        let config = with(vec![conditioned("大きい画像", "width:>1000")]);
+        let unscanned = || vec![(png("a.png"), MetadataKey::Unscanned)];
+        let target = MenuTarget::selection(None, &unscanned);
+        assert!(
+            shown(UserCommandController::launcher_action(&config, &target)).is_none(),
+            "未走査なら出ないはず"
+        );
+        let no_value = || vec![(png("a.png"), MetadataKey::Scanned(None))];
+        let target = MenuTarget::selection(None, &no_value);
+        assert!(
+            shown(UserCommandController::launcher_action(&config, &target)).is_none(),
+            "値なしでも出ないはず"
         );
     }
 

@@ -437,6 +437,7 @@ toast-mark-copy-marked = 転写先で { $count } 件をマークしました
 # パターンマークの条件トークン（#1459）。黙って条件なしへ倒すと全件へマークが走るため断る。
 toast-mark-pattern-unreadable-token = 値を読めない条件があります: { $tokens }
 toast-mark-pattern-unsupported-token = マークの条件には使えません: { $tokens }
+toast-mark-pattern-awaiting-metadata = メタデータ取得後にマークします…
 # 名前のパターン（m/…/）の書式エラー（#1444）。読み方が 1 つなので、マークの確定（G）と
 # 検索の確定（S）が同じ打ち間違いに同じことを言う。
 toast-name-pattern-unterminated-regex = 正規表現を m/…/ で閉じてください

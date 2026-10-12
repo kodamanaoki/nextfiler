@@ -42,8 +42,8 @@ use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::specs::BreadcrumbBarOperation;
 use crate::presentation::components::toast_notification::ToastOptions;
 use crate::presentation::windows::window_state::{
-    DirectoryListingController, MetadataSortController, NavigationController, RolesController,
-    StatusUiController, TreeController,
+    DirectoryListingController, MetadataSortController, NavigationController, PendingMetadataMark,
+    RolesController, StatusUiController, TreeController,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
@@ -1718,8 +1718,8 @@ impl OmnibarController {
         pattern: String,
         target: Option<(usize, usize)>,
     ) {
-        if let Some(lv) = target.and_then(|(p, t)| Self::list_view_at(state, p, t)) {
-            lv.mark_by_pattern(spec);
+        if let Some(target) = target {
+            Self::mark_or_defer(state, spec, &pattern, target, false);
         }
         state.ui.ui_components.omnibar_mark_pattern = Some(pattern);
         StatusUiController::update_status_bar(state);
@@ -1739,10 +1739,59 @@ impl OmnibarController {
         let Ok(spec) = MarkPatternSpec::parse(&pattern) else {
             return;
         };
-        if let Some(lv) = Self::active_list_view(state) {
-            lv.toggle_mark_by_pattern(&spec);
+        if let Some(target) = Self::active_tab_location(state) {
+            Self::mark_or_defer(state, &spec, &pattern, target, true);
         }
         StatusUiController::update_status_bar(state);
+    }
+
+    /// `(pane, tab)` の一覧へマークを当てる。メタデータ条件（#2578）で、表示中の行に未走査の
+    /// ファイルがあるときは当てず、タブに待ちを置いて全件走査を起こす（完了で
+    /// [`MetadataSortController::apply_pending_mark`] が 1 回だけ当てる）。`toggle` は集合トグル
+    /// （`mark-pattern-toggle`）かどうか。
+    fn mark_or_defer(
+        state: &mut WindowState,
+        spec: &MarkPatternSpec,
+        pattern: &str,
+        (pane_index, tab_index): (usize, usize),
+        toggle: bool,
+    ) {
+        let Some(lv) = Self::list_view_at(state, pane_index, tab_index) else {
+            return;
+        };
+        if !(spec.reads_metadata() && lv.mark_awaits_metadata()) {
+            if toggle {
+                lv.toggle_mark_by_pattern(spec);
+            } else {
+                lv.mark_by_pattern(spec);
+            }
+            // 後から確定したパターンマークが優先する。前のメタデータ条件の待ちを残すと、走査の
+            // 完了で利用者の最後の操作（`-U *` での全解除など）が黙って覆される。
+            state.ui.pane_manager.panes[pane_index].tabs[tab_index].pending_metadata_mark = None;
+            return;
+        }
+        // 既に待ちがあれば上書きする（メタデータ条件の要求どうしでは最後の 1 回だけを当てる）。
+        let tab = &mut state.ui.pane_manager.panes[pane_index].tabs[tab_index];
+        let location = tab.navigator.get_current_path().to_canonical_url();
+        tab.pending_metadata_mark = Some(PendingMetadataMark {
+            pattern: pattern.to_string(),
+            toggle,
+            location,
+            // 待つ全件走査は `ensure_metadata_scan` が出したときに記録する。既に飛んでいる走査は
+            // 待ち先にしない（場所で絞った走査かもしれない）。
+            awaiting: None,
+        });
+        // 走査が出なければ（読めるファイルが 0 件など）`ensure` が今ある値で当てて待ちを消費する。
+        // 待ちが残った＝本当に待つときだけ知らせる。
+        MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
+        let waiting = state.ui.pane_manager.panes[pane_index].tabs[tab_index]
+            .pending_metadata_mark
+            .is_some();
+        if waiting && let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::info(crate::fl!(
+                "toast-mark-pattern-awaiting-metadata"
+            )));
+        }
     }
 
     /// 設定からパターンマークのプリセット（#1487）を読み、一覧に出せる形へ整える。

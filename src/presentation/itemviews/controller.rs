@@ -883,7 +883,7 @@ fn matched_indices(
         .filter(|&index| {
             model
                 .item_at(index)
-                .is_some_and(|item| matcher.matches(item))
+                .is_some_and(|item| matcher.matches(item, model.metadata_at(index)))
         })
         .collect()
 }
@@ -951,6 +951,8 @@ mod tests {
     /// なく `FileItem` そのものを持つ（[`item_at`](ItemModel::item_at) を実装する）。
     struct NamedModel {
         rows: Vec<crate::domain::file_system::FileItem>,
+        /// 行ごとのメタデータ（#2578）。既定は全行未走査。`..` は先頭の `Scanned(None)`。
+        metas: Vec<crate::application::item_model::MetadataKey>,
     }
 
     impl NamedModel {
@@ -963,14 +965,47 @@ mod tests {
         fn with_kinds(rows: &[(&str, bool)]) -> Self {
             let mut all = vec![Self::item("..", true, 0)];
             all.extend(rows.iter().map(|(n, d)| Self::item(n, *d, 0)));
-            Self { rows: all }
+            Self::from_rows(all)
+        }
+
+        fn from_rows(rows: Vec<crate::domain::file_system::FileItem>) -> Self {
+            use crate::application::item_model::MetadataKey;
+            let metas = rows
+                .iter()
+                .map(|r| {
+                    if r.is_dir() {
+                        MetadataKey::Scanned(None)
+                    } else {
+                        MetadataKey::Unscanned
+                    }
+                })
+                .collect();
+            Self { rows, metas }
+        }
+
+        /// 走査済みの幅（`None` は未走査）まで指定して作る（#2578 の `width:` 条件）。全行ファイル扱い。
+        fn with_widths(rows: &[(&str, Option<u32>)]) -> Self {
+            use crate::application::item_model::MetadataKey;
+            use crate::domain::item_metadata::{ItemMetadata, MetadataSortValues};
+            let mut model = Self::new(&rows.iter().map(|(n, _)| *n).collect::<Vec<_>>());
+            for (i, (_, width)) in rows.iter().enumerate() {
+                if let Some(width) = width {
+                    model.metas[i + 1] = MetadataKey::Scanned(Some(MetadataSortValues::from(
+                        std::sync::Arc::new(ItemMetadata {
+                            width: Some(*width),
+                            ..Default::default()
+                        }),
+                    )));
+                }
+            }
+            model
         }
 
         /// サイズまで指定して作る（#1459 の `size:` 条件）。全行ファイル扱い。
         fn with_sizes(rows: &[(&str, u64)]) -> Self {
             let mut all = vec![Self::item("..", true, 0)];
             all.extend(rows.iter().map(|(n, size)| Self::item(n, false, *size)));
-            Self { rows: all }
+            Self::from_rows(all)
         }
 
         fn item(name: &str, is_dir: bool, size: u64) -> crate::domain::file_system::FileItem {
@@ -1003,6 +1038,12 @@ mod tests {
         }
         fn item_at(&self, index: usize) -> Option<&crate::domain::file_system::FileItem> {
             self.rows.get(index)
+        }
+        fn metadata_at(
+            &self,
+            index: usize,
+        ) -> Option<&crate::application::item_model::MetadataKey> {
+            self.metas.get(index)
         }
         fn sort_role(&self) -> SortRole {
             SortRole::Name
@@ -2036,6 +2077,22 @@ mod tests {
     }
 
     // ─── 条件トークン（#1459） ────────────────────────────────────────────
+
+    /// メタデータ条件のマークは、モデルが返す走査済みの値で評価する（未走査の行は不一致）。
+    ///
+    /// 落ちる条件: `matched_indices` が `metadata_at` を照合器へ渡さない（全行不一致）／未走査を
+    /// 通す／`..` や条件を満たさない行まで付く。
+    #[test]
+    fn mark_by_metadata_uses_scanned_values() {
+        let m = NamedModel::with_widths(&[
+            ("big.jpg", Some(2000)),
+            ("small.jpg", Some(10)),
+            ("unscanned.jpg", None),
+        ]);
+        let (mut sel, m) = with_model(m);
+        ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("width:>1000"));
+        assert_eq!(sel.checked_indices(), vec![1]);
+    }
 
     #[test]
     fn mark_by_pattern_with_size_condition() {

@@ -46,6 +46,19 @@ impl LayoutController {
         }
     }
 
+    /// メタデータ条件のタグ自動付与ルール（#2578）の走査を、タグの色表を組み直した直後に
+    /// 起こし直す（[`apply_theme_all`](Self::apply_theme_all) から呼ぶ）。
+    ///
+    /// タグ機能が有効かの印（色表の `enabled`）は既定が偽で、**起動時は `apply_theme_all` が
+    /// 初めて真にする**。起動時に復元したタブの列挙はそれより先に完了しており、そこでの
+    /// `ensure_metadata_scan` はタグの需要を見ないまま終わっている（設定でタグを有効に戻した
+    /// ときも同じ）。ルールが無ければ回さない。
+    pub(crate) fn ensure_tag_rule_scans(state: &mut WindowState) {
+        if state.ui.tags.has_metadata_rules() {
+            super::TagController::ensure_rule_metadata_scans(state);
+        }
+    }
+
     /// 全コントロールに現在のテーマとフォントを適用する
     pub fn apply_theme_all(state: &mut WindowState, window: HWND) {
         // システムのダーク/ライトとアクセントカラーを読み直してカラートークンを再構築する。
@@ -91,8 +104,8 @@ impl LayoutController {
                 .overlay_badges
                 .refresh_colors(state.ui.theme_state.theme.colors(), &config);
             super::OverlayController::refresh_all_panes(state);
-            // ファイルタグ（#1317）の色表も同じ 1 か所で。こちらは走査を伴わない（付与は
-            // メモリ上のストアがそのまま持っている）ので、色を組み直すだけで次の再描画に乗る。
+            // ファイルタグ（#1317）の色表も同じ 1 か所で。付与はメモリ上のストアがそのまま持って
+            // いるので、色を組み直すだけで次の再描画に乗る（メタデータ条件のルールの走査は下で）。
             state
                 .ui
                 .tags
@@ -125,6 +138,8 @@ impl LayoutController {
         // 付かないだけで、当て直す先は同じ絵になる。
         super::TreeController::refresh_tag_section(state);
         Self::refresh_section_listing_icons(state);
+
+        Self::ensure_tag_rule_scans(state);
 
         // 詳細タブ（#1507）のタグのチップは色を焼き込んで渡している（`build_info_tags`）ので、
         // 色表を組み直したあとで組み直さないと古い色のまま残る。
