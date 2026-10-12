@@ -246,6 +246,8 @@ args = "$D $O"
 | `sync-folders` | `mirror` | フォルダーの同期 | ○ |
 | `find-empty-folders` | `empty` `cleanup` | 空フォルダーを検索 | ○ |
 | `verify-file` | `hash` `checksum` `sha256` `md5` `digest` `signature` | ファイルの検証（ハッシュ計算・照合・デジタル署名） | ○ |
+| `create-checksum` | `sfv` `crc-create` | チェックサムファイルの作成（.sha256 / .sha1 / .md5 / .sfv） | ○ |
+| `verify-checksum` | `sfv-check` `crc-check` | チェックサムファイルで一括検証 | ○ |
 | `compare-files` | `external-diff` | 差分ツールで比較（外部ツールへ 2 件を渡す、#1382） | ○ |
 | `folder-size` | `du` `calc-size` | フォルダーサイズを計算（配下を合計） | ○ |
 | `folder-size-on-disk` | `disk-usage` | ディスク使用量を計算（占有サイズ・ハードリンクは 1 回、#1481） | ○ |

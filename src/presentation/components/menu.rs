@@ -837,6 +837,14 @@ define_menu_ids! {
     /// 既定キーは持たない（メニューとコマンドパレットから起動）。
     IDM_TOOLS_FILE_VERIFY;
 
+    /// チェックサムファイルの作成（#1391）。選択ファイルの SHA-256 / SHA-1 / MD5 / CRC32 を
+    /// 計算して `.sha256` / `.sha1` / `.md5` / `.sfv` を書き出す。既定キーは持たない。
+    IDM_TOOLS_CREATE_CHECKSUM;
+
+    /// チェックサムファイルで一括検証（#1391）。選択した `.sha256` 等の各行を、
+    /// そのファイルのあるフォルダー基準で照合する。既定キーは持たない。
+    IDM_TOOLS_VERIFY_CHECKSUM;
+
     /// 差分ツールで比較（#1382）。2 件のファイル（またはフォルダー）を外部の差分ツール
     /// （WinMerge など。`[diff] command`、未設定なら WinMerge を自動検出）へ渡す。対象は
     /// アクティブペインのマーク 2 件、なければ両ペインのカーソル項目（または各ペインのマーク 1 件）。
@@ -1513,6 +1521,9 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_TOOLS_EXPORT_LIST),
             MenuNode::Item(IDM_TOOLS_FIND_DUPLICATES),
             MenuNode::Item(IDM_TOOLS_FILE_VERIFY),
+            // チェックサムファイル（#1391）。ファイルの検証と同じ「配布物の検証」の帯。
+            MenuNode::Item(IDM_TOOLS_CREATE_CHECKSUM),
+            MenuNode::Item(IDM_TOOLS_VERIFY_CHECKSUM),
             MenuNode::Item(IDM_TOOLS_EXTERNAL_DIFF),
             MenuNode::Item(IDM_TOOLS_OPEN_TERMINAL),
             // 管理者版とエクスプローラー（#1360）。通常版の直後に置いて「同じ場所を別の

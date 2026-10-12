@@ -1980,6 +1980,35 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_target,
         checked: None,
     },
+    // チェックサムファイルの作成・一括検証（#1391）。既定キーは持たない（#1379 方針）。
+    // alias の `checksum` は verify-file が持つので取らない（名前の部分一致でパレットには出る）。
+    // FS の別では絞らず、書けない場所・検索結果は実行時にトーストで断る。
+    Command {
+        id: menu::IDM_TOOLS_CREATE_CHECKSUM,
+        name: "create-checksum",
+        name_key: "cmd-create-checksum",
+        menu_key: Some("menu-create-checksum"),
+        glyph: None,
+        aliases: &["sfv", "crc-create"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_TOOLS_VERIFY_CHECKSUM,
+        name: "verify-checksum",
+        name_key: "cmd-verify-checksum",
+        menu_key: Some("menu-verify-checksum"),
+        glyph: None,
+        aliases: &["sfv-check", "crc-check"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
     // 差分ツールで比較（#1382）。対象は両ペインのカーソル／マークから決まるので、淡色の条件は
     // `needs_target` 止まり（config を読まない＝#1266 のホットパス対策。対象不足・未設定は
     // 実行時にトーストで伝える）。alias に `diff`（compare-mark）・`merge`（join）は使えず、
