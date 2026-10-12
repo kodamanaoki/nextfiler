@@ -257,17 +257,34 @@ impl TagRuleSet {
         self.rules.iter().any(|r| r.condition.reads_metadata())
     }
 
-    /// メタデータ条件を読むルールのうち、`scope`（[`tags_for`](Self::tags_for) と同じ祖先の
-    /// 証人）の項目へ効きうるものがあるか。場所を持たないルールは常に効きうる。場所つきは
-    /// `tags_for` と同じ [`is_key_at_or_under`] で判定し、証人が無ければ効かない。
-    /// 走査を「効く場所のファイルだけ」に絞るための問い。
-    pub fn metadata_rules_apply_to(&self, scope: Option<&str>) -> bool {
+    /// メタデータ条件を読むルールのうち、`item`（`scope` は [`tags_for`](Self::tags_for) と同じ
+    /// 祖先の証人）へ効きうるものがあるか。場所（`tags_for` と同じ [`is_key_at_or_under`]。証人が
+    /// 無ければ場所つきは効かない）と、メタデータ以外の安い条件（名前・種類・日付など。
+    /// [`ItemConditionMatcher::matches_ignoring_metadata`]）を通るルールだけを数える。
+    ///
+    /// 走査を「値を読めばタグが変わりうるファイルだけ」に絞るための問い。`tags_for` が値を引くのと
+    /// 同じ条件で絞るので、`*.jpg width:>1000` のルールで `.txt` を読むことはない。
+    ///
+    /// [`ItemConditionMatcher::matches_ignoring_metadata`]: crate::application::item_condition::ItemConditionMatcher::matches_ignoring_metadata
+    pub fn metadata_rules_apply_to(&self, scope: Option<&str>, item: &FileItem) -> bool {
+        let mut name_lower: Option<String> = None;
         self.rules.iter().any(|r| {
-            r.condition.reads_metadata()
-                && match &r.under {
-                    None => true,
-                    Some(under) => scope.is_some_and(|s| is_key_at_or_under(s, under)),
-                }
+            if !r.condition.reads_metadata() {
+                return false;
+            }
+            if let Some(under) = &r.under
+                && !scope.is_some_and(|s| is_key_at_or_under(s, under))
+            {
+                return false;
+            }
+            let lower = if r.condition.name().is_some() {
+                name_lower
+                    .get_or_insert_with(|| item.name.to_lowercase())
+                    .as_str()
+            } else {
+                ""
+            };
+            r.condition.matcher().matches_ignoring_metadata(item, lower)
         })
     }
 }
@@ -546,19 +563,29 @@ mod tests {
     /// 走査の需要は「メタデータを読むルールがあり、その場所に効く」ときだけ。
     #[test]
     fn metadata_rules_apply_only_within_their_scope() {
+        let jpg = item("a.jpg");
         let none = TagRuleSet::compile(&[rule("*.jpg", "")]);
         assert!(!none.reads_metadata());
-        assert!(!none.metadata_rules_apply_to(Some(&key("a.jpg"))));
+        assert!(!none.metadata_rules_apply_to(Some(&key("a.jpg")), &jpg));
 
         let scoped = TagRuleSet::compile(&[rule("width:>1", r"C:\work")]);
         assert!(scoped.reads_metadata());
-        assert!(scoped.metadata_rules_apply_to(Some(&key("a.jpg"))));
+        assert!(scoped.metadata_rules_apply_to(Some(&key("a.jpg")), &jpg));
         let other = VirtualPath::from_string(r"D:\elsewhere\a.jpg").to_canonical_url();
-        assert!(!scoped.metadata_rules_apply_to(Some(&other)));
-        assert!(!scoped.metadata_rules_apply_to(None));
+        assert!(!scoped.metadata_rules_apply_to(Some(&other), &jpg));
+        assert!(!scoped.metadata_rules_apply_to(None, &jpg));
 
         let global = TagRuleSet::compile(&[rule("width:>1", "")]);
-        assert!(global.metadata_rules_apply_to(None));
+        assert!(global.metadata_rules_apply_to(None, &jpg));
+    }
+
+    /// 走査の需要は、ルールのメタデータ以外の条件（名前など）を通るファイルにだけ立つ。
+    /// 落ちる条件: 場所だけで判定する（`*.jpg width:>1000` のルールで `.txt` まで読む）。
+    #[test]
+    fn metadata_rules_apply_only_to_items_passing_cheap_conditions() {
+        let set = TagRuleSet::compile(&[rule("*.jpg width:>1000", "")]);
+        assert!(set.metadata_rules_apply_to(Some(&key("a.jpg")), &item("a.jpg")));
+        assert!(!set.metadata_rules_apply_to(Some(&key("a.txt")), &item("a.txt")));
     }
 
     // ---- 場所の限定 ----

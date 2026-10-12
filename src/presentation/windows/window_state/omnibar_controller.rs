@@ -1765,6 +1765,9 @@ impl OmnibarController {
             } else {
                 lv.mark_by_pattern(spec);
             }
+            // 後から確定したパターンマークが優先する。前のメタデータ条件の待ちを残すと、走査の
+            // 完了で利用者の最後の操作（`-U *` での全解除など）が黙って覆される。
+            state.ui.pane_manager.panes[pane_index].tabs[tab_index].pending_metadata_mark = None;
             return;
         }
         // 既に待ちがあれば上書きする（メタデータ条件の要求どうしでは最後の 1 回だけを当てる）。

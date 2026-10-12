@@ -465,8 +465,10 @@ Label Assignments に相当する（調査 #1338）。「タグ」サブメニ�
 読まず、一覧モデルが全件走査（`MetadataScanJob`）で載せた**走査済みの値**（`SortKey.metadata`）を
 `RowDecorator::decorate_with_metadata` で受け取って評価する（未走査・値なしは不一致）。走査は
 メタデータ条件のルールがある間、`MetadataSortController::ensure_metadata_scan` の需要に数え、
-需要がルールだけのときは**ルールの場所に入るファイルだけ**を読む（`TagState::metadata_rules_apply_to`、
-判定は評価と同じ `scope_witness`）。走査の完了では並びが変わらなくても一覧を再描画する。ルールの
+需要がルールだけのときは**値を読めばタグが変わりうるファイルだけ**を読む——ルールの場所に入り、
+メタデータ以外の安い条件（名前・種類・日付など）も通るもの（`TagState::metadata_rules_apply_to`、
+判定は評価と同じ `scope_witness` と `matches_ignoring_metadata`）。そういうファイルが一覧に無ければ
+需要なしと同じに扱い、飛行中の走査も取り消す。走査の完了では並びが変わらなくても一覧を再描画する。ルールの
 編集（`persist_and_refresh`、全タブ）と、タグ機能の有効・無効が決まるテーマ・設定の適用
 （`LayoutController::ensure_tag_rule_scans`。起動時に復元したタブの列挙はこれより先に完了するため）も
 走査の入口になる。

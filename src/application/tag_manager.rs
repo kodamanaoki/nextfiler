@@ -206,10 +206,11 @@ impl TagManager {
         self.rule_set().reads_metadata()
     }
 
-    /// メタデータを読むルールのうち、`scope`（`scope_witness`）の項目へ効きうるものがあるか。
-    /// 走査を効く場所のファイルだけに絞るための問い（[`TagRuleSet::metadata_rules_apply_to`]）。
-    pub fn metadata_rules_apply_to(&self, scope: Option<&str>) -> bool {
-        self.rule_set().metadata_rules_apply_to(scope)
+    /// メタデータを読むルールのうち、`item`（`scope` は `scope_witness`）へ効きうるものがあるか。
+    /// 走査を値でタグが変わりうるファイルだけに絞るための問い
+    /// （[`TagRuleSet::metadata_rules_apply_to`]）。
+    pub fn metadata_rules_apply_to(&self, scope: Option<&str>, item: &FileItem) -> bool {
+        self.rule_set().metadata_rules_apply_to(scope, item)
     }
 
     /// 評価すべき自動付与ルールを持っているか。

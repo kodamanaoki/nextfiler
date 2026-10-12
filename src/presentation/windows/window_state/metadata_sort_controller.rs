@@ -145,6 +145,26 @@ impl MetadataSortController {
             Self::cancel_for_tab(state, pane_index, tab_index);
             return;
         }
+        let current = tab.navigator.get_current_path().clone();
+        // 需要がタグのルールだけなら、そのルールが効きうる未走査のファイルがこの一覧に無いときは
+        // 需要なしと同じ（並べ替えをメタデータから戻したときなど、飛行中の全件走査を取り消す）。
+        if !list_need {
+            let unscanned: HashSet<usize> = lv.unscanned_metadata_ids().into_iter().collect();
+            let tags = &state.ui.tags;
+            let mut applies = false;
+            lv.for_each_unfiltered_item_with_id(&mut |stable_id, item| {
+                applies = applies
+                    || (unscanned.contains(&stable_id)
+                        && tags.metadata_rules_apply_to(
+                            crate::application::navigator::scope_witness(&current, item).as_deref(),
+                            item,
+                        ));
+            });
+            if !applies {
+                Self::cancel_for_tab(state, pane_index, tab_index);
+                return;
+            }
+        }
         if tab.metadata_scan.is_some() || tab.streaming_listing.is_some() {
             return;
         }
@@ -152,7 +172,6 @@ impl MetadataSortController {
         if unscanned.is_empty() {
             return;
         }
-        let current = tab.navigator.get_current_path().clone();
         let mut targets: Vec<MetadataScanTarget> = Vec::new();
         // フィルターに依らず全項目を見る（並びはフィルターと無関係なモデル全体の順序）。
         let tags = &state.ui.tags;
@@ -160,11 +179,12 @@ impl MetadataSortController {
             if !unscanned.contains(&stable_id) {
                 return;
             }
-            // 需要がタグのルールだけなら、ルールの場所の外のファイルは読まない（場所外の
-            // フォルダーを開いただけで全件を走査しない）。判定は `tags_for` と同じ証人で行う。
+            // 需要がタグのルールだけなら、値を読んでもタグが変わらないファイル（場所の外・名前などの
+            // 安い条件で落ちる）は読まない。判定は `tags_for` と同じ証人・同じ条件で行う。
             if !list_need
                 && !tags.metadata_rules_apply_to(
                     crate::application::navigator::scope_witness(&current, item).as_deref(),
+                    item,
                 )
             {
                 return;
@@ -192,11 +212,10 @@ impl MetadataSortController {
         let tab = &mut state.ui.pane_manager.panes[pane_index].tabs[tab_index];
         tab.metadata_scan = Some(job_id);
         // 待ちのマーク（#2578）があれば `list_need` が真なので、これは全件走査。待ちはこの完了で
-        // 当てる。置く前から飛んでいた走査（タグルールの場所で絞った走査かもしれない）の完了では
-        // 当てないよう、待つ JobId を最初の 1 本だけ記録する。
-        if let Some(pending) = tab.pending_metadata_mark.as_mut()
-            && pending.awaiting.is_none()
-        {
+        // 当てる。ここへ来るのは飛行中の走査が無いときだけなので、前の待ち先は完了したか（完了なら
+        // 待ちは当たって消えている）取り消された（再列挙・出し直し）かのどちらか——いずれにせよ
+        // 待ち先を今出した走査へ付け替える。古い待ち先のまま残すと、以後のどの完了でも当たらない。
+        if let Some(pending) = tab.pending_metadata_mark.as_mut() {
             pending.awaiting = Some(job_id);
         }
     }
@@ -350,6 +369,13 @@ impl MetadataSortController {
             }
         };
 
+        if reordered.is_some()
+            && state.ui.pane_manager.panes[pane_index].active_tab_index() == tab_index
+        {
+            // 詳細タブ（#1507）のタグのチップも、走査済みの値で効き始めたルール由来のタグを
+            // 出すよう組み直す（一覧のバッジは再描画で出るが、チップは組んだ時点の内容のまま）。
+            super::PreviewController::refresh_info(state);
+        }
         if let Some(reordered) = reordered {
             // 世代は並び替えが起きたかに関わらず進める。5 万件超で背景ソート（#540 経路B）が飛行中だと、
             // そのジョブは値を載せる前のキーのスナップショットで並べており、据え置くと計算を反映しない
@@ -1170,6 +1196,17 @@ mod tests {
             f.tab().pending_metadata_mark.is_some(),
             "同じフォルダーの差し替えでは待ちを捨てない"
         );
+        // 待ち先は差し替え後に出た走査へ付け替わる（取り消した旧走査のままだと、以後のどの完了でも
+        // 当たらず、更新され続けるファイルがあると待ちが解けない）。
+        assert_eq!(
+            f.tab()
+                .pending_metadata_mark
+                .as_ref()
+                .and_then(|p| p.awaiting),
+            f.tab().metadata_scan,
+            "待ち先は差し替え後の走査"
+        );
+        assert_ne!(f.tab().metadata_scan, Some(old));
 
         f.probe.open_gate();
         wait_until_jobs_idle(&f.state);
@@ -1204,6 +1241,60 @@ mod tests {
         MetadataSortController::handle_scanned(&mut f.state, completion);
         assert_eq!(f.checked_names(), vec!["a.txt", "c.txt"]);
         assert_eq!(f.tab().pending_metadata_mark, None);
+    }
+
+    /// 待ちがある間に、その場で当たるパターンマーク（メタデータ条件でないもの）を確定すると、
+    /// 待ちは捨てる（後から確定した操作が優先する）。
+    ///
+    /// 落ちる条件: 即時に当てる経路が待ちを残す（`-U *` で全解除した後、走査の完了で前の
+    /// 条件のマークが黙って付く）。
+    #[test]
+    fn immediate_mark_discards_pending_mark() {
+        let mut f = marking_fixture(true);
+        OmnibarController::apply_mark_pattern(&mut f.state, "title:alp");
+        let scan = f.tab().metadata_scan.expect("走査が飛行中");
+        assert!(f.tab().pending_metadata_mark.is_some());
+
+        OmnibarController::apply_mark_pattern(&mut f.state, "-U *");
+        assert_eq!(
+            f.tab().pending_metadata_mark,
+            None,
+            "即時のマークで待ちを捨てる"
+        );
+
+        f.probe.open_gate();
+        wait_until_jobs_idle(&f.state);
+        if let Some(completion) = f.probe.take_done().into_iter().find(|c| c.job_id == scan) {
+            MetadataSortController::handle_scanned(&mut f.state, completion);
+        }
+        assert!(
+            f.checked_names().is_empty(),
+            "走査の完了で前の条件が当たらない"
+        );
+    }
+
+    /// 需要がタグのルールだけで、そのルールがこの一覧のどのファイルにも効かない（場所の外）なら、
+    /// メタデータの並べ替えから戻したときに飛行中の全件走査を取り消す。
+    ///
+    /// 落ちる条件: タグの需要を「ルールがある」だけで立てる（効かないフォルダーでも走査が最後まで
+    /// 読み続け、完了で無関係の背景ソートを捨てさせる）。
+    #[test]
+    fn tag_need_without_applicable_rules_still_cancels_scan() {
+        let mut f = Fixture::new(
+            vec![file("a.txt", 10), file("b.txt", 20), file("c.txt", 30)],
+            &[("a.txt", "Z")],
+            true,
+        );
+        set_metadata_rule(&mut f, r"D:\elsewhere");
+        f.request(SortSpec::single(TITLE, false));
+        assert!(f.tab().metadata_scan.is_some(), "前提: 走査が飛行中");
+        f.probe.wait_until_asked(1);
+
+        f.request(SortSpec::single(SortRole::Name, false));
+        assert_eq!(f.tab().metadata_scan, None, "名前へ戻すと走査を捨てる");
+
+        f.probe.open_gate();
+        wait_until_jobs_idle(&f.state);
     }
 
     /// 待ちを置いた場所と今の場所が違えば（移動した後）、待ちは当てずに捨てる。

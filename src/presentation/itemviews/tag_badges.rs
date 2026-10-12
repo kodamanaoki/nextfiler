@@ -134,15 +134,15 @@ impl TagState {
         self.store.is_some() && self.palette.read().map(|g| g.enabled).unwrap_or(false)
     }
 
-    /// メタデータ条件のルール（#2578）のうち、`scope`（`scope_witness`）の項目へ効きうるものが
+    /// メタデータ条件のルール（#2578）のうち、`item`（`scope` は `scope_witness`）へ効きうるものが
     /// あるか。タグ機能が無効（`[tags] enabled`）・ストア無しなら偽——装飾器が何も載せないので、
-    /// 走査の需要にしない。一覧の全件走査を「効く場所のファイルだけ」に絞るのに使う。
-    pub fn metadata_rules_apply_to(&self, scope: Option<&str>) -> bool {
+    /// 走査の需要にしない。一覧の全件走査を「値でタグが変わりうるファイルだけ」に絞るのに使う。
+    pub fn metadata_rules_apply_to(&self, scope: Option<&str>, item: &FileItem) -> bool {
         self.is_active()
             && self
                 .store
                 .as_ref()
-                .is_some_and(|s| s.metadata_rules_apply_to(scope))
+                .is_some_and(|s| s.metadata_rules_apply_to(scope, item))
     }
 
     /// メタデータ条件のルール（#2578）が 1 本でも有効か。タグ機能が無効・ストア無しなら偽。
@@ -715,7 +715,7 @@ mod tests {
         )]);
         let state = TagState::new(store);
         state.refresh_colors(&tokens(false), &AppConfig::default());
-        assert!(state.metadata_rules_apply_to(None));
+        assert!(state.metadata_rules_apply_to(None, &item("a.jpg")));
 
         let mut config = AppConfig::default();
         config.tags = Some(crate::domain::config::TagConfig {
@@ -723,7 +723,7 @@ mod tests {
         });
         state.refresh_colors(&tokens(false), &config);
         assert!(!state.has_metadata_rules());
-        assert!(!state.metadata_rules_apply_to(None));
+        assert!(!state.metadata_rules_apply_to(None, &item("a.jpg")));
         assert!(!TagState::default().has_metadata_rules());
     }
 
