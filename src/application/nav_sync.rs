@@ -16,9 +16,10 @@ use crate::domain::virtual_path::same_location;
 pub struct NavSyncBase {
     pub left: VirtualPath,
     pub right: VirtualPath,
-    /// 「対応する場所を決められない」を既に知らせたか。対応の無い場所を歩き回る間に移動の
-    /// たびトーストが重ならないよう、追従できる場所へ戻るまでは 1 回だけにする。
-    pub unreachable_notified: bool,
+    /// 「追従しなかった」（対応する場所を決められない・反対側がロック中）を既に知らせたか。
+    /// その状態のまま歩き回る間に移動のたびトーストが重ならないよう、追従できるまでは 1 回だけ
+    /// にする。
+    pub blocked_notified: bool,
 }
 
 impl NavSyncBase {
@@ -26,7 +27,7 @@ impl NavSyncBase {
         Self {
             left,
             right,
-            unreachable_notified: false,
+            blocked_notified: false,
         }
     }
 
@@ -52,9 +53,15 @@ fn same_path(a: &VirtualPath, b: &VirtualPath) -> bool {
     same_location(&a.to_canonical_url(), &b.to_canonical_url())
 }
 
-/// 相対計算の対象にできない場所か。ID ベース（親子が名前で組めない）・Shell・合成ビュー。
+/// 相対計算の対象にできない場所か。ID ベース（親子が名前で組めない）・Shell・合成ビュー・書庫。
+///
+/// 書庫は外側のパスに名前を `join` しても書庫にならない（`D:\b` に `data.zip` と `images` を
+/// 足すと `Physical("D:\b\data.zip\images")` で、書庫のファイルをフォルダーとして列挙して
+/// 失敗する）。書庫へ入る・書庫の中を歩くことは絶対同期（基準点が同じ場所）でだけ写す。
 fn not_relative_capable(path: &VirtualPath) -> bool {
-    path.is_id_based() || matches!(path, VirtualPath::Shell(_)) || path.is_synthetic_view()
+    path.is_id_based()
+        || matches!(path, VirtualPath::Shell(_) | VirtualPath::Archive { .. })
+        || path.is_synthetic_view()
 }
 
 /// `path` 自身から祖先を上る順に並べる。ドライブ等のルート（`is_root_location`）で止め、
@@ -257,6 +264,17 @@ mod tests {
         let b = NavSyncBase::new(gd.clone(), p("D:\\b"));
         assert_eq!(
             follow_target(&b, 0, &p("C:\\a"), &p("D:\\b")),
+            FollowTarget::Unreachable
+        );
+        // 書庫へ入る移動は相対では写さない。名前を足すと `D:\b\data.zip\images` という
+        // 物理パスになり、書庫のファイルをフォルダーとして列挙して失敗する。
+        let b = base("C:\\a", "D:\\b");
+        let archive = VirtualPath::Archive {
+            archive_path: Box::new(p("C:\\a\\data.zip")),
+            internal_path: PathBuf::from("images"),
+        };
+        assert_eq!(
+            follow_target(&b, 0, &archive, &p("D:\\b")),
             FollowTarget::Unreachable
         );
     }

@@ -302,6 +302,12 @@ impl PaneLifecycleController {
                     NavigationController::remember_tab_cursor(state, removed_index, tab_index);
                 }
                 state.ui.pane_manager.remove_pane(removed_index);
+                // 相手のペインが無くなるので継続的パス同期（#1432）も切る（`set_dual_mode(false)`
+                // と同じ）。残すと、左を閉じて右が 0 番へ繰り上がったとき基準点の左右が入れ替わる。
+                if state.ui.nav_sync.is_some() {
+                    NavigationController::disable_nav_sync(state);
+                    super::StatusUiController::update_status_info(state);
+                }
 
                 // If we removed the first pane (left), the second pane (right) becomes pane 0.
                 // We must update its control IDs to match the primary pane IDs.
@@ -799,6 +805,42 @@ mod tests {
                 .remembered_cursor(&key)
                 .expect("畳まれる前にカーソル位置が記憶されるべき");
             assert_eq!(pos.name, "b.txt");
+        }
+
+        /// 2 ペインで最後の 1 枚を閉じてペインごと畳むと、継続的パス同期（#1432）も切れる。
+        /// 残すと単一ペインで「同期中」のまま、左を閉じた場合は右が 0 番へ繰り上がって基準点の
+        /// 左右が入れ替わる。
+        #[test]
+        fn closing_the_last_tab_of_a_pane_turns_nav_sync_off() {
+            for closed in [0, 1] {
+                // 両ペインともタブ 1 枚（閉じればペインごと畳まれる）。
+                let mut state = create_test_state();
+                push_second_pane(&mut state);
+                let root = crate::domain::virtual_path::VirtualPath::from_physical(
+                    std::path::PathBuf::from("C:\\"),
+                );
+                state.ui.nav_sync = Some(crate::application::nav_sync::NavSyncBase::new(
+                    root.clone(),
+                    root,
+                ));
+
+                PaneLifecycleController::close_tab(
+                    &mut state,
+                    HWND(std::ptr::null_mut()),
+                    closed,
+                    LPARAM(0),
+                );
+
+                assert_eq!(
+                    state.ui.pane_manager.panes.len(),
+                    1,
+                    "前提: ペインごと畳まれる"
+                );
+                assert!(
+                    state.ui.nav_sync.is_none(),
+                    "{closed} 番のペインを畳んだら同期を切るべき"
+                );
+            }
         }
 
         /// デュアルペイン解除（`set_dual_mode(false)`）で右ペインを畳む前に、右ペインの

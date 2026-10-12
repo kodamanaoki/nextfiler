@@ -52,9 +52,9 @@ pub struct Tab {
     /// このタブで実行中の listing ジョブ。新ナビ投入時に旧ジョブを `request_cancel` し、
     /// 完了通知時に JobId 一致で stale 結果を破棄するための識別子。
     pub in_flight_listing: Option<JobId>,
-    /// 継続同期（#1432）が追従のために投入した列挙ジョブ。完了してもこれを追従の起点にしない
-    /// （起点にすると、追従された側がさらに反対側を追って往復する）。
-    pub nav_sync_follow_job: Option<JobId>,
+    /// 継続的パス同期（#1432）がこのタブへ投入した列挙ジョブの印。完了してもこれを追従の起点に
+    /// しない（起点にすると、追従された側がさらに反対側を追って往復する）。
+    pub nav_sync_job: Option<NavSyncJob>,
     /// 逐次表示中（partial バッチを描画中）の listing ジョブ (#533)。partial 受信時、
     /// この値と異なる job_id の初回バッチでモデルを差し替え、以降は逐次 insert する。
     /// 完了/新ナビ投入時にクリアする。
@@ -188,6 +188,25 @@ pub struct Tab {
     /// [`FolderSizeController::begin_stale_check`](crate::presentation::windows::window_state::FolderSizeController::begin_stale_check)
     /// が差し替える。
     pub folder_size_check_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// [`Tab::nav_sync_job`] の内容（#1432）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NavSyncJob {
+    /// 印を載せた列挙ジョブ。完了通知の `job_id` と一致したときだけ効く。
+    pub job: JobId,
+    pub origin: NavSyncJobOrigin,
+}
+
+/// [`NavSyncJob`] を載せた操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavSyncJobOrigin {
+    /// 反対ペインの移動への追従。
+    Follow,
+    /// ペイン間コマンド（同期・交換・もう一方で開く）。完了したら（成否を問わず）両ペインの
+    /// 実際の場所を新しい基準点にする——命じた時点で取り直すと、失敗して辿り着かなかった
+    /// 場所を基準にしてしまう。
+    PaneCommand,
 }
 
 /// [`Tab::pending_drive_fallback`] の内容（#1350）。
@@ -458,7 +477,7 @@ impl Tab {
             list_view: None,
             pending_advance_landing: None,
             in_flight_listing: None,
-            nav_sync_follow_job: None,
+            nav_sync_job: None,
             streaming_listing: None,
             view_id: next_lv_view_id(),
             in_flight_sort: None,

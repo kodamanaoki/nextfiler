@@ -1974,13 +1974,20 @@ impl DirectoryListingController {
                 // なら、エラーとしては知らせない（元の側の移動のたびに出る）。表示は元の場所へ
                 // 戻し、同期は保ったまま、追従しなかったことだけをトーストで伝える。権限・通信断
                 // など「無い」以外の失敗は、利用者が直す必要があるので従来どおり知らせる。
-                let follow_job = {
-                    let tab = &mut state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
-                    tab.nav_sync_follow_job
-                        .take_if(|job| *job == job_id)
-                        .is_some()
-                };
-                if follow_job
+                //
+                // ペイン間コマンド（同期・交換・もう一方で開く）の遷移が失敗したなら、辿り着かな
+                // かった場所を基準にしないよう、両ペインの実際の場所で基準点を取り直す（知らせ方は
+                // 通常の失敗のまま）。
+                use crate::presentation::windows::window_state::tab::NavSyncJobOrigin;
+                let mark = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
+                    .nav_sync_job
+                    .take_if(|mark| mark.job == job_id)
+                    .map(|mark| mark.origin);
+                if mark == Some(NavSyncJobOrigin::PaneCommand) {
+                    use crate::presentation::windows::window_state::NavigationController;
+                    NavigationController::rebase_nav_sync_to_current(state);
+                }
+                if mark == Some(NavSyncJobOrigin::Follow)
                     && crate::presentation::utils::presence_from_app_error(&e).is_missing()
                 {
                     Self::report_listing_failure_with(
