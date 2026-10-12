@@ -2,8 +2,8 @@ use super::state::{BreadcrumbState, HitZone};
 use crate::presentation::windows::main_window::app_message::{
     AppMessage, post_app_message, send_app_message,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, PtInRect};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
@@ -18,17 +18,20 @@ pub(crate) fn lparam_to_point(lparam: LPARAM) -> POINT {
 
 /// `pt` が乗っている領域を判定する。
 fn hit_test(state: &BreadcrumbState, pt: POINT) -> HitZone {
+    // 矩形は島の枠の内側（縦に inset だけ狭い, #2609）。判定は横だけで行い、縦の端
+    // （枠の位置）のクリックが Blank に落ちて挙動が変わらないようにする。
+    let in_columns = |r: &RECT| pt.x >= r.left && pt.x < r.right;
     if let Some(mark) = state.overflow_rect
-        && unsafe { PtInRect(&mark, pt).as_bool() }
+        && in_columns(&mark)
     {
         return HitZone::Overflow;
     }
     for layout in &state.layouts {
-        if unsafe { PtInRect(&layout.segment_rect, pt).as_bool() } {
+        if in_columns(&layout.segment_rect) {
             return HitZone::Segment(layout.index);
         }
         if let Some(chevron) = layout.chevron_rect
-            && unsafe { PtInRect(&chevron, pt).as_bool() }
+            && in_columns(&chevron)
         {
             return HitZone::Chevron(layout.index);
         }
