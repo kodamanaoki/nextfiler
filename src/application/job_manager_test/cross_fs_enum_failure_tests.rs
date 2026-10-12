@@ -20,8 +20,8 @@ fn item(path: &str, name: &str, file_type: crate::domain::FileType) -> FileItem 
 
 /// 出所: `C:\src\dir\{a.txt, sub\}` と単独の `C:\src\solo.txt`。
 ///
-/// `fail` に挙げたフォルダーだけ列挙が失敗する（`set_error` は `list_directory` だけを落とし、
-/// `get_item` は通す）。失敗させないフォルダーは中身を仕込む。
+/// `fail` に挙げたフォルダーだけ列挙が失敗する（`set_error` は `list_directory` を落とし、
+/// `get_item` は通す。削除・改名などパス単位の他の操作も落ちる）。失敗させないフォルダーは中身を仕込む。
 fn source(fail: &[&str]) -> Arc<MockFileSystem> {
     let src = Arc::new(MockFileSystem::new(vec![
         "C:\\src\\dir",
@@ -107,7 +107,7 @@ fn copy(
     )
 }
 
-/// 一覧の `(top_src, 種別が Failed か)`。
+/// 一覧のうち `Failed` 行の `top_src`。
 fn failed_rows(unfinished: &[UnfinishedItem]) -> Vec<PathBuf> {
     unfinished
         .iter()
