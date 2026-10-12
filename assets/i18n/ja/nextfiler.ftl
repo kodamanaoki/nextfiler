@@ -2192,6 +2192,8 @@ progress-operation-fetch-for-edit = 編集のためにファイルを取得し�
 progress-operation-write-back = 編集したファイルを書き戻しています...
 toast-file-verify-no-files = 検証できるファイルが選択されていません（フォルダーは対象外です）
 file-verify-title = ファイルの検証
+op-create-checksum-title = チェックサムファイルの作成
+op-verify-checksum-title = チェックサムファイルで検証
 file-verify-col-file = ファイル
 # 一覧にはハッシュ値とデジタル署名が同居するため、列は「項目 / 値」という中立な見出しにする。
 file-verify-col-item = 項目

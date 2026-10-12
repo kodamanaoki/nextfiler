@@ -308,6 +308,88 @@ pub fn per_file_output_name(format: ChecksumFormat, file_name: &str) -> String {
     format!("{file_name}.{}", format.extension())
 }
 
+/// チェックサムファイルとして読む上限（これを超えるものは `TooLarge`）。
+/// 本物のチェックサムファイルは 1 行が百バイト程度なので、16 MiB は十分に余裕のある上限で、
+/// 取り違えて巨大ファイルを選んだときにメモリへ全部読み込むのを止める。
+pub const MAX_CHECKSUM_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// チェックサムファイルの生バイトを文字列へ復号する。
+/// UTF-8 / UTF-16 の BOM → UTF-8 としての妥当性 → ANSI の順（テキストプレビューと同じ判定）。
+pub fn decode_checksum_bytes(bytes: &[u8]) -> String {
+    let options = crate::application::preview::DecodeOptions::auto(
+        crate::application::preview::TextEncoding::system_ansi(),
+    );
+    crate::application::preview::decode_text_from(std::sync::Arc::from(bytes), false, options).text
+}
+
+/// 作成ジョブの出力のまとめ方。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChecksumCreateMode {
+    /// 全ファイルを 1 本のチェックサムファイル `name` へ書く。
+    Combined { name: String },
+    /// ファイルごとに `<file_name>.<ext>` を 1 本ずつ書く。
+    PerFile,
+}
+
+/// 作成ジョブの結果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChecksumCreateOutcome {
+    /// 作った出力ファイル（FS 境界パス）。
+    pub written: Vec<std::path::PathBuf>,
+}
+
+/// チェックサムファイル自体の問題（行ごとの結果とは別に報告する）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChecksumSourceProblem {
+    /// 開けない・読めない。文言を持つ。
+    ReadFailed(String),
+    /// [`MAX_CHECKSUM_FILE_BYTES`] を超える。
+    TooLarge,
+    /// 読める行が 1 行も無い（形式違い・空・壊れている）。「不一致」ではない。
+    NoEntries,
+}
+
+/// 検証した 1 つのチェックサムファイルの要約。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChecksumSourceReport {
+    pub source_name: String,
+    /// 読めた行数。
+    pub entries: usize,
+    /// 読めなかった行数（不一致とは別物）。
+    pub unreadable_lines: usize,
+    pub problem: Option<ChecksumSourceProblem>,
+}
+
+/// 1 行の判定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChecksumVerdict {
+    Match,
+    Mismatch,
+    /// 書かれたファイルが基準フォルダーの下に無い（またはフォルダーだった）。
+    Missing,
+    /// ファイルはあるが読めなかった（または一覧が取れなかった）。理由の文言を持つ。
+    Unreadable(String),
+    /// 基準フォルダーの外を指しうるパス（絶対パス・`..` 等）。読まない。
+    Unresolvable,
+}
+
+/// 検証結果の 1 行。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChecksumVerifyRow {
+    pub source_name: String,
+    pub line_no: usize,
+    pub raw_path: String,
+    pub algorithm: HashAlgorithm,
+    pub verdict: ChecksumVerdict,
+}
+
+/// 検証ジョブの結果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChecksumVerifyOutcome {
+    pub rows: Vec<ChecksumVerifyRow>,
+    pub sources: Vec<ChecksumSourceReport>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -16,6 +16,7 @@ use std::thread;
 
 use crate::infrastructure::com_scope::ComScope;
 
+mod checksum_jobs;
 mod diff_fetch;
 mod edit_write_back;
 mod flatten_descend;
@@ -23,6 +24,7 @@ mod jobs;
 pub(crate) use jobs::create_dirs_entry_key;
 mod scheduler;
 mod transfer_timestamps;
+pub use checksum_jobs::{CreateChecksumJob, VerifyChecksumJob};
 pub use diff_fetch::{DiffFetchJob, DiffFetchTarget, FetchPurpose};
 pub use edit_write_back::EditWriteBackJob;
 pub use jobs::{
@@ -199,6 +201,12 @@ pub mod file_op {
         /// ただし**読み取るだけで何も変えない**ので再列挙はしない（`GenericNoRefresh`）——
         /// 走らせると両ペインの選択状態が揺れ、クラウド FS では不要な一覧 API を叩く。
         HASH_FILES => GenericNoRefresh;
+        /// 選択ファイルのチェックサムファイル（`.sha256` 等）を作るジョブ（#1391）。新しいファイルを
+        /// 作るので再列挙する（`Generic`）。分割と同じく生成物を消す逆操作は持たず、履歴に記録だけ。
+        CREATE_CHECKSUM => Generic;
+        /// チェックサムファイルを読んで同じフォルダー以下のファイルを一括検証するジョブ（#1391。
+        /// Concurrent レーン）。読むだけで何も変えないので `HASH_FILES` と同じ `GenericNoRefresh`。
+        VERIFY_CHECKSUMS => GenericNoRefresh;
         /// 選択項目の合計サイズを求める走査ジョブ（#39。Concurrent レーン）。途中経過と結果は
         /// `AppMessage::FolderSizeUpdate` が運ぶ。汎用経路に載せないのは、オンデマンドで気軽に
         /// 押す操作のたびに進捗ダイアログを開かないため（`GenericNoRefresh` でも開いてしまう）。
@@ -1972,6 +1980,55 @@ impl JobManager {
             source_fs,
             target_fs,
             hwnd: hwnd.map(|h| h.0),
+        })))
+    }
+
+    /// 選択ファイルのチェックサムファイルを `dest_dir` へ作るジョブを投入する（#1391）。
+    ///
+    /// 対象が空ならジョブを起こさず `None`。結果（作ったファイル）は成功時に `outcome` へ入る。
+    pub fn request_create_checksum(
+        &self,
+        items: Vec<crate::application::file_hash::HashTarget>,
+        fs: Arc<dyn FileSystem>,
+        dest_dir: PathBuf,
+        format: crate::application::checksum_file::ChecksumFormat,
+        mode: crate::application::checksum_file::ChecksumCreateMode,
+        outcome: Arc<
+            std::sync::Mutex<Option<crate::application::checksum_file::ChecksumCreateOutcome>>,
+        >,
+    ) -> Option<JobId> {
+        if items.is_empty() {
+            return None;
+        }
+        Some(self.submit(Box::new(CreateChecksumJob {
+            items,
+            fs,
+            dest_dir,
+            format,
+            mode,
+            outcome,
+        })))
+    }
+
+    /// 選んだチェックサムファイルによる一括検証を Concurrent レーンに投入する（#1391）。
+    ///
+    /// `base_dir` は全 `sources` の置かれたフォルダーで、チェックサム中の相対パスの基準。
+    /// 対象が空ならジョブを起こさず `None`。
+    pub fn request_verify_checksums(
+        &self,
+        sources: Vec<crate::application::file_hash::HashTarget>,
+        fs: Arc<dyn FileSystem>,
+        base_dir: PathBuf,
+        outcome: Arc<std::sync::Mutex<crate::application::checksum_file::ChecksumVerifyOutcome>>,
+    ) -> Option<JobId> {
+        if sources.is_empty() {
+            return None;
+        }
+        Some(self.submit(Box::new(VerifyChecksumJob {
+            sources,
+            fs,
+            base_dir,
+            outcome,
         })))
     }
 

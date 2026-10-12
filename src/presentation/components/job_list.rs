@@ -246,6 +246,8 @@ mod tests {
             op::EXTRACT_ITEMS,
             op::BATCH_RENAME,
             op::HASH_FILES,
+            op::CREATE_CHECKSUM,
+            op::VERIFY_CHECKSUMS,
             op::FIND_DUPLICATES,
             op::SYNC_SCAN,
             op::APPLY_VIEW_PROPS,

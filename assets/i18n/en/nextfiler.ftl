@@ -2203,6 +2203,8 @@ progress-operation-fetch-for-edit = Fetching a file for editing...
 progress-operation-write-back = Uploading the edited file...
 toast-file-verify-no-files = No files selected to verify (folders are not supported)
 file-verify-title = Verify Files
+op-create-checksum-title = Create checksum file
+op-verify-checksum-title = Verify with checksum file
 file-verify-col-file = File
 # The list mixes hash values and digital signatures, so the columns get neutral headings.
 file-verify-col-item = Item
