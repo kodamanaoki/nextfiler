@@ -451,6 +451,7 @@ impl SeafileFileSystem {
         verb: Verb,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
+        sent: &mut Vec<PathBuf>,
     ) -> Result<(), AppError> {
         (|| -> Result<(), AppError> {
             let (dst_repo, dst_dir) = match parse_location(dest) {
@@ -486,6 +487,8 @@ impl SeafileFileSystem {
                     cancellation_token,
                 );
                 if outcome? {
+                    // 実際に送った項目だけ控える（スキップは入らない。#1387）。
+                    sent.push(src.clone());
                     emit_progress(progress_callback, &name, i, total);
                 }
             }
@@ -930,6 +933,7 @@ impl WritableFileSystem for SeafileFileSystem {
             Verb::Copy,
             progress_callback,
             cancellation_token,
+            &mut Vec::new(),
         );
         result.map(|()| Vec::new())
     }
@@ -953,6 +957,7 @@ impl WritableFileSystem for SeafileFileSystem {
             Verb::Move,
             progress_callback,
             cancellation_token,
+            &mut Vec::new(),
         );
         result.map(|()| Vec::new())
     }
@@ -967,7 +972,9 @@ impl WritableFileSystem for SeafileFileSystem {
         conflict: &mut ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
+        _collect_verify_pairs: bool,
     ) -> (NativeCopyOutcome, Result<(), AppError>) {
+        let mut server_copied = Vec::new();
         let result = self.transfer_items(
             srcs,
             dest_names,
@@ -976,8 +983,16 @@ impl WritableFileSystem for SeafileFileSystem {
             Verb::Copy,
             progress_callback,
             cancellation_token,
+            &mut server_copied,
         );
-        (NativeCopyOutcome::default(), result)
+        // サーバー内コピーなので着地は名指せない。実際に送った項目だけを報せる（#1387）。
+        (
+            NativeCopyOutcome {
+                server_copied: Some(server_copied),
+                ..NativeCopyOutcome::default()
+            },
+            result,
+        )
     }
 
     fn move_items_partial(
@@ -999,6 +1014,7 @@ impl WritableFileSystem for SeafileFileSystem {
             Verb::Move,
             progress_callback,
             cancellation_token,
+            &mut Vec::new(),
         );
         (NativeCopyOutcome::default(), result)
     }

@@ -313,6 +313,7 @@ mod tests {
             move_acl: Some(MoveAclChoice::Reinherit.as_config_str().to_string()),
             preserve_dir_timestamps: None,
             parallel_transfers: None,
+            verify_after_copy: None,
             unattended: None,
             timestamp_tolerance_secs: None,
         };

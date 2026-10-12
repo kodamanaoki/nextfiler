@@ -345,6 +345,7 @@ fn copy_places_every_item_flat_under_the_destination() {
         dest: PathBuf::from("D:\\out"),
         dest_fs: fs_dyn.clone(),
         hwnd: None,
+        verify: false,
     };
     run_job(job).expect("コピーは成功するべき");
 
@@ -413,6 +414,7 @@ fn items_without_a_location_keep_their_slot_in_the_name_list() {
         dest: PathBuf::from("D:\\out"),
         dest_fs: fs_dyn.clone(),
         hwnd: None,
+        verify: false,
     };
     run_job(job).expect("コピーは成功するべき");
 
@@ -479,6 +481,7 @@ fn a_cross_fs_copy_renames_only_the_top_level_item() {
         dest: PathBuf::from("D:\\out"),
         dest_fs: dest_fs.clone(),
         hwnd: None,
+        verify: false,
     };
     run_job(job).expect("コピーは成功するべき");
 
@@ -559,6 +562,7 @@ fn a_skipped_child_records_the_folded_container_as_its_place() {
         dest: PathBuf::from("D:\\out"),
         dest_fs,
         hwnd: None,
+        verify: false,
     };
     let (result, _, report) = run_job_with(job, OverwriteChoice::Skip);
     result.expect("スキップは失敗ではない");
@@ -594,6 +598,7 @@ fn the_undo_material_points_at_the_folded_destination() {
         dest: PathBuf::from("D:\\out"),
         dest_fs: fs_dyn.clone(),
         hwnd: None,
+        verify: false,
     };
     let (result, undo) = run_job_capture(job);
     result.expect("コピーは成功するべき");

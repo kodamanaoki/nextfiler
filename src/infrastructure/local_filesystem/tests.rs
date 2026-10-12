@@ -722,6 +722,7 @@ fn unattended_copy_onto_a_locked_dest_names_the_holder() {
         None,
         None,
         transfer::ConflictHandling::unattended(UnattendedPolicy::Overwrite),
+        false,
     );
 
     assert_eq!(
@@ -1146,6 +1147,7 @@ fn renamed_folder_skip_rows_are_placed_under_the_dest_name() {
         None,
         None,
         transfer::ConflictHandling::unattended(UnattendedPolicy::Skip),
+        false,
     );
     result.expect("スキップした項目は取りこぼしとして報告しない");
 
@@ -1169,6 +1171,101 @@ fn renamed_folder_skip_rows_are_placed_under_the_dest_name() {
         vec!["renamed".to_string()],
         "置き場所の先頭は器が宛先で名乗る名前"
     );
+}
+
+/// **シェルが実際に書いた `(出所, 実宛先)` が、配下を含めて `verify_pairs` に載る**（#1387）。
+///
+/// ファイル 1 件と、配下に 2 件を持つフォルダーをコピーし、3 ファイルの対が実宛先つきで
+/// 揃うことを見る。捕捉を `None`/空にする変異、配下を落とす変異（トップレベルだけ積む）で落ちる。
+/// フォルダー自身の対も入りうる（絞り込みは検証側）ので、数でなく「含む」で見る。
+#[test]
+fn copy_items_partial_reports_every_written_file_in_verify_pairs() {
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let src_dir = temp_dir.path().join("source");
+    let dest_dir = temp_dir.path().join("dest");
+    let folder = src_dir.join("box");
+    std::fs::create_dir_all(&folder).expect("source box");
+    std::fs::create_dir_all(&dest_dir).expect("dest");
+    let solo = src_dir.join("solo.txt");
+    let a = folder.join("a.txt");
+    let b = folder.join("b.txt");
+    for p in [&solo, &a, &b] {
+        std::fs::write(p, b"DATA").expect("write source file");
+    }
+
+    let (outcome, result) = transfer::copy_items_partial(
+        &[solo.clone(), folder.clone()],
+        None,
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(crate::domain::job_ui::UnattendedPolicy::Skip),
+        true,
+    );
+    result.expect("コピーは成功するはず");
+
+    let pairs = outcome
+        .verify_pairs
+        .expect("ローカル転送は着地を名指せるので Some");
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    for (src, dest) in [
+        (&solo, dest_dir.join("solo.txt")),
+        (&a, dest_dir.join("box").join("a.txt")),
+        (&b, dest_dir.join("box").join("b.txt")),
+    ] {
+        assert!(
+            pairs
+                .iter()
+                .any(|p| lower(&p.src) == lower(src) && lower(&p.dest) == lower(&dest)),
+            "({}, {}) が verify_pairs に無い: {pairs:?}",
+            src.display(),
+            dest.display()
+        );
+        assert!(dest.exists(), "前提: 実際に書かれている");
+    }
+    // 配下の対は、一覧の再試行が元の階層へ戻せる材料を持つ（未完了の行と同じ帰属）。
+    // `from_paths` で組むと `top_src` が自分・`rel_dir` が空になり、再試行が宛先の直下へ置き直す。
+    let inner = pairs
+        .iter()
+        .find(|p| lower(&p.src) == lower(&a))
+        .expect("配下の a.txt");
+    assert_eq!(lower(&inner.top_src), lower(&folder));
+    assert_eq!(inner.rel_dir, vec!["box".to_string()]);
+    assert_eq!(inner.name, "a.txt");
+}
+
+/// 検証を要求しないコピーは、着地の対を組まない（`None`）。旗を無視して常に組む変異で落ちる
+/// ——検証しない転送に、捕捉した全件の帰属計算（NAS では `match_key` の往復）を払わせてしまう。
+#[test]
+fn copy_items_partial_without_verify_builds_no_pairs() {
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let src_dir = temp_dir.path().join("source");
+    let dest_dir = temp_dir.path().join("dest");
+    std::fs::create_dir_all(&src_dir).expect("source");
+    std::fs::create_dir_all(&dest_dir).expect("dest");
+    let solo = src_dir.join("solo.txt");
+    std::fs::write(&solo, b"DATA").expect("write source file");
+
+    let (outcome, result) = transfer::copy_items_partial(
+        std::slice::from_ref(&solo),
+        None,
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(crate::domain::job_ui::UnattendedPolicy::Skip),
+        false,
+    );
+    result.expect("コピーは成功するはず");
+
+    assert!(
+        dest_dir.join("solo.txt").exists(),
+        "前提: 実際に書かれている"
+    );
+    assert!(outcome.verify_pairs.is_none());
 }
 
 /// 「両方残す」で**シェルが器ごと別名で作った**フォルダーを運び、配下の 1 件を失敗させる
@@ -1213,6 +1310,7 @@ fn keep_both_renamed_box_with_a_failed_descendant(
         None,
         None,
         transfer::ConflictHandling::unattended(UnattendedPolicy::KeepBoth),
+        false,
     );
     assert!(result.is_err(), "前提: ロックした 1 件が失敗として返る");
 

@@ -62,6 +62,7 @@ pub mod panel_theme;
 pub mod panel_timestamps;
 pub mod panel_unattended;
 pub mod panel_user_commands;
+pub mod panel_verify;
 pub mod panel_viewer;
 pub mod panel_watch;
 
@@ -241,6 +242,16 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("file-operations"),
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_parallel::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // 検証（#1387）。コピー後に読み直して照合するかの既定。**同じ `[file_operations]` を
+    // 触る 4 枚目**で clone-modify-write。
+    CategorySpec {
+        id: "file-operations-verify",
+        i18n_key: "dialog-settings-category-file-operations-verify",
+        parent: Some("file-operations"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_verify::create(hwnd, font, dpi, deps.config)
         }),
     },
     // 確認と自動化（#1448 / #1484）。確認をどこで出す / 出さないか。「ファイル操作」の隣に

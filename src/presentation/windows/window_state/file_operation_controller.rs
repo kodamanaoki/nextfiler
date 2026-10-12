@@ -57,6 +57,11 @@ pub(super) struct TransferPolicy {
     /// 決めるので戻し転送では黙らせるが、こちらは「何を新しいと表示するか」で、書き換える
     /// ものを増やさない。
     pub(super) timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
+    /// コピー後に出所と宛先を読み直して照合するか（#1387）。コピーにだけ効く。
+    ///
+    /// 宛先入力ダイアログでは初期値になり、確定時の選択で 1 件だけ上書きされる。設定には
+    /// 書き戻さない。
+    pub(super) verify: bool,
 }
 
 impl TransferPolicy {
@@ -72,6 +77,7 @@ impl TransferPolicy {
             preserve_dir_timestamps: config.preserve_dir_timestamps(),
             unattended: config.unattended_policy(),
             timestamp_tolerance: config.timestamp_tolerance(),
+            verify: config.verify_after_copy(),
         }
     }
 
@@ -88,6 +94,7 @@ impl TransferPolicy {
             preserve_dir_timestamps: self.preserve_dir_timestamps,
             unattended: self.unattended,
             timestamp_tolerance: self.timestamp_tolerance,
+            verify: self.verify,
         }
     }
 }
@@ -670,7 +677,7 @@ impl FileOperationController {
     ) -> crate::presentation::components::job_history::CompletedJob {
         use crate::presentation::components::job_history::{detail_text, outcome_of};
         use crate::presentation::windows::window_state::transfer_report_controller::{
-            ReportLabels, report_rows,
+            ReportLabels, has_verify_rows, report_rows,
         };
 
         let operation = FileOperationLogic::get_operation_name(op_type);
@@ -691,6 +698,9 @@ impl FileOperationController {
                         skipped: &crate::fl!("transfer-report-reason-skipped"),
                         failed: &crate::fl!("transfer-report-reason-failed"),
                         unknown: &crate::fl!("transfer-report-reason-unknown"),
+                        mismatch: &crate::fl!("transfer-report-reason-verify-mismatch"),
+                        unreadable: &crate::fl!("transfer-report-reason-verify-unreadable"),
+                        not_verified: &crate::fl!("transfer-report-reason-not-verified"),
                     },
                     &|detail| match detail {
                         crate::domain::file_system::FailureDetail::Raw(text) => text.clone(),
@@ -707,7 +717,12 @@ impl FileOperationController {
         let detail = detail_text(
             error.as_deref(),
             &rows,
-            &crate::fl!("job-list-detail-unfinished", count = rows.len()),
+            &if report.is_some_and(|r| has_verify_rows(&r.unfinished)) {
+                // 運べたが一致しない行に「運ばれなかった」は合わない（#1387）。
+                crate::fl!("job-list-detail-unfinished-verify", count = rows.len())
+            } else {
+                crate::fl!("job-list-detail-unfinished", count = rows.len())
+            },
             &|n| crate::fl!("job-list-detail-more", count = n),
         );
 
@@ -916,6 +931,7 @@ impl FileOperationController {
                     shown: false,
                     rate: Default::default(),
                     slot,
+                    verifying: false,
                 },
             );
             // 窓が開いた＝このジョブは走り出した＝もう順番待ちではない。他の窓の
@@ -924,6 +940,21 @@ impl FileOperationController {
             // 隣の窓に「（残り 1 件）」が残った）。直列でも害は無い——走り出せるのは前の
             // ジョブが完了した後で、そのときは完了側が既に引き直している。
             Self::refresh_progress_dialog_labels(state);
+        }
+
+        // コピーが済んで検証段階（#1387）に入った最初の進捗で、操作名へ「（検証中）」を添え、
+        // 速度推定をやり直す。コピー段階の総量・速度の観測を持ち越すと、総量が急に変わった
+        // 進捗として読まれて最初の推定が狂う。
+        if info.byte_scope == crate::domain::file_system::ByteProgressScope::Verify
+            && let Some(entry) = state.ui.progress_dialogs.get_mut(&job_id)
+            && !entry.verifying
+        {
+            entry.verifying = true;
+            entry.rate = Default::default();
+            let label = Self::build_operation_label(state, job_id);
+            if let Some(entry) = state.ui.progress_dialogs.get(&job_id) {
+                entry.dialog.set_operation_label(&label);
+            }
         }
 
         let Some(entry) = state.ui.progress_dialogs.get_mut(&job_id) else {
@@ -1002,14 +1033,31 @@ impl FileOperationController {
             .as_ref()
             .map(|jm| Self::remaining_for(&jm.list_jobs(), job_id))
             .unwrap_or(0);
+        let verifying = state
+            .ui
+            .progress_dialogs
+            .get(&job_id)
+            .is_some_and(|entry| entry.verifying);
+        Self::compose_operation_label(&base, remaining, verifying)
+    }
+
+    /// 操作ラベルを組む唯一の場所。投入時の操作名へ、検証段階なら「（検証中）」（#1387）を、
+    /// 順番待ちがあれば「（残り N 件）」を添える。順番待ちの件数が変わるたびに引き直されるので、
+    /// 検証中の印もここで付けないと次の引き直しで消える。
+    pub(super) fn compose_operation_label(base: &str, remaining: usize, verifying: bool) -> String {
+        let operation = if verifying {
+            crate::fl!("progress-operation-verifying", operation = base)
+        } else {
+            base.to_string()
+        };
         if remaining > 0 {
             format!(
                 "{}{}",
-                base,
+                operation,
                 crate::fl!("progress-remaining-jobs", count = remaining)
             )
         } else {
-            base
+            operation
         }
     }
 
@@ -1235,6 +1283,75 @@ mod tests {
         assert_eq!(
             FileOperationController::rate_line(&mut estimator, std::time::Instant::now(), &info),
             crate::fl!("progress-collecting-items", found = 3)
+        );
+    }
+
+    /// 検証段階の操作ラベルは「（検証中）」を添え、そうでなければ添えない。順番待ちの件数と併記しても
+    /// 検証中の印は残る。
+    ///
+    /// 落ちる条件: 検証中でも印が付かない、検証中でないのに付く、件数付きのラベルで印が落ちる。
+    #[test]
+    fn operation_label_marks_the_verify_phase() {
+        crate::tests::i18n::init_i18n();
+        let verifying = crate::fl!("progress-operation-verifying", operation = "BASE");
+        assert!(verifying.contains("BASE"));
+        assert_ne!(
+            verifying, "BASE",
+            "ID 同士の比較になっている（i18n 未初期化）"
+        );
+
+        assert_eq!(
+            FileOperationController::compose_operation_label("BASE", 0, false),
+            "BASE"
+        );
+        assert_eq!(
+            FileOperationController::compose_operation_label("BASE", 0, true),
+            verifying
+        );
+        let queued = FileOperationController::compose_operation_label("BASE", 2, true);
+        assert!(queued.starts_with(&verifying), "{queued}");
+        assert!(queued.len() > verifying.len(), "{queued}");
+        let plain_queued = FileOperationController::compose_operation_label("BASE", 2, false);
+        assert!(!plain_queued.starts_with(&verifying), "{plain_queued}");
+    }
+
+    /// 検証段階の最初の進捗で entry が `verifying` になり、速度推定がコピー段階の観測を捨てる。
+    /// 2 回目以降の検証進捗では推定を捨てない。
+    ///
+    /// 落ちる条件: 印が立たない、推定器をやり直さない、検証進捗のたびにやり直す。
+    #[test]
+    fn first_verify_progress_marks_the_entry_and_resets_the_rate() {
+        use crate::domain::file_system::ByteProgressScope;
+        let (mut state, _dialog, _fs) = setup_test_state();
+        let job = crate::application::job_manager::JobId::from_raw(1);
+        let window = HWND(std::ptr::null_mut());
+
+        let mut copying = progress_payload(job, 1, 0);
+        copying.info.byte_scope = ByteProgressScope::Job;
+        copying.info.total_bytes = 100 << 20;
+        FileOperationController::handle_file_op_progress(&mut state, window, copying);
+        assert!(!state.ui.progress_dialogs[&job].verifying);
+        let copy_rate = format!("{:?}", state.ui.progress_dialogs[&job].rate);
+
+        let verify = |processed: u64| {
+            let mut p = progress_payload(job, 1, 0);
+            p.info.byte_scope = ByteProgressScope::Verify;
+            p.info.total_bytes = 200 << 20;
+            p.info.processed_bytes = processed;
+            p
+        };
+        FileOperationController::handle_file_op_progress(&mut state, window, verify(0));
+        let entry = &state.ui.progress_dialogs[&job];
+        assert!(entry.verifying);
+        // 検証の最初の観測 1 点だけを持つ状態＝コピー段階の観測とは別物。
+        let after_first = format!("{:?}", entry.rate);
+        assert_ne!(after_first, copy_rate, "推定器がやり直されていない");
+
+        FileOperationController::handle_file_op_progress(&mut state, window, verify(1 << 20));
+        let after_second = format!("{:?}", state.ui.progress_dialogs[&job].rate);
+        assert_ne!(
+            after_second, after_first,
+            "2 回目の観測が積まれていない（毎回やり直している）"
         );
     }
 
@@ -5237,6 +5354,7 @@ mod tests {
                 move_acl: Some("reinherit".to_string()),
                 preserve_dir_timestamps: Some(true),
                 parallel_transfers: None,
+                verify_after_copy: None,
                 unattended: Some(UnattendedPolicy::Skip.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
             }),
@@ -5577,6 +5695,7 @@ mod tests {
                 move_acl: None,
                 preserve_dir_timestamps: Some(true),
                 parallel_transfers: None,
+                verify_after_copy: None,
                 unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
             }),
@@ -5608,6 +5727,7 @@ mod tests {
                 move_acl: None,
                 preserve_dir_timestamps: None,
                 parallel_transfers: None,
+                verify_after_copy: None,
                 unattended: None,
                 timestamp_tolerance_secs: Some(0),
             }),
@@ -5627,6 +5747,32 @@ mod tests {
             TransferPolicy::from_config(&AppConfig::default()).timestamp_tolerance,
             TimestampTolerance::default()
         );
+    }
+
+    /// コピー後の検証（#1387）も設定 1 世代から解かれ、[`TransferBehavior`] まで届く。
+    /// true / false の両方を見る——片方の値へ固定した実装は、もう片方で落ちる。
+    ///
+    /// [`TransferBehavior`]: crate::application::job_manager::TransferBehavior
+    #[test]
+    fn the_behaviour_carries_verify_after_copy() {
+        use crate::domain::acl::AclAction;
+        use crate::domain::config::{AppConfig, FileOperationsConfig};
+
+        for value in [true, false] {
+            let config = AppConfig {
+                file_operations: Some(FileOperationsConfig {
+                    verify_after_copy: Some(value),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let policy = TransferPolicy::from_config(&config);
+            assert_eq!(policy.verify, value);
+            assert_eq!(policy.behavior(AclAction::SystemDefault).verify, value);
+        }
+
+        // セクションごと無い旧 config は検証しない。
+        assert!(!TransferPolicy::from_config(&AppConfig::default()).verify);
     }
 
     #[test]

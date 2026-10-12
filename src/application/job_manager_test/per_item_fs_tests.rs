@@ -210,6 +210,7 @@ impl WritableFileSystem for PartialFailureFs {
         _conflict: &mut ConflictResolver,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&AtomicBool>,
+        _collect_verify_pairs: bool,
     ) -> (NativeCopyOutcome, Result<(), AppError>) {
         (
             NativeCopyOutcome::from_dests(vec![self.transferred.clone()]),
@@ -316,6 +317,7 @@ fn a_partially_failed_native_transfer_still_records_what_moved() {
                     dest: dest_dir.clone(),
                     dest_fs: fs.clone(),
                     hwnd: None,
+                    verify: false,
                 },
                 &ui,
             )
@@ -379,6 +381,7 @@ fn copy_job_groups_by_src_fs_and_dispatches() {
         dest: PathBuf::from("C:\\dest"),
         dest_fs: fs_a.clone(),
         hwnd: None,
+        verify: false,
     };
 
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
@@ -443,6 +446,7 @@ fn overwrite_all_is_shared_across_streaming_groups() {
         dest: PathBuf::from("C:\\dest"),
         dest_fs: dest_fs.clone(),
         hwnd: None,
+        verify: false,
     };
 
     let ui = CountingDelegate::new(OverwriteChoice::OverwriteAll);
@@ -672,6 +676,7 @@ fn cross_fs_records_per_item_outcomes() {
         None,
         &mut conflict,
         false,
+        None,
         None,
     );
 
@@ -906,6 +911,7 @@ fn copy_partial_failure_carries_completed_items() {
         dest: PathBuf::from("C:\\dest"),
         dest_fs,
         hwnd: None,
+        verify: false,
     };
 
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
@@ -1467,6 +1473,7 @@ fn transfer_outcome_carries_the_source_fs_of_each_item() {
         dest: PathBuf::from("C:\\dest"),
         dest_fs: fs_a.clone(),
         hwnd: None,
+        verify: false,
     };
 
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
@@ -1560,5 +1567,231 @@ fn delete_outcome_carries_the_source_fs_of_each_deleted_path() {
     assert!(
         !is_same_filesystem(second.as_ref(), fs_a.as_ref()),
         "2 件目を fs_a と取り違えていないこと"
+    );
+}
+
+/// サーバー内コピーを模す FS（#1387）。`copy_items_partial` は成功で返り、実際に送った項目の
+/// 控え（`server_copied`）だけを `sent` のとおりに申告する。
+struct ServerCopyFs {
+    inner: MockFileSystem,
+    sent: Option<Vec<PathBuf>>,
+}
+
+impl FileSystem for ServerCopyFs {
+    fn list_directory(
+        &self,
+        path: &std::path::Path,
+        sink: &mut dyn crate::domain::file_system::ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.inner.list_directory(path, sink, cancel)
+    }
+    fn exists(&self, path: &std::path::Path) -> bool {
+        self.inner.exists(path)
+    }
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        self.inner.list_drives()
+    }
+    fn get_item(&self, path: &std::path::Path) -> Result<FileItem, AppError> {
+        self.inner.get_item(path)
+    }
+    fn open_read(&self, path: &std::path::Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.inner.open_read(path)
+    }
+    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+        Some(self)
+    }
+}
+
+impl WritableFileSystem for ServerCopyFs {
+    fn create_dir_impl(
+        &self,
+        parent_path: &std::path::Path,
+        name: &str,
+        owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        self.inner.create_dir(parent_path, name, owner)
+    }
+    fn create_file(
+        &self,
+        parent_path: &std::path::Path,
+        base_name: &str,
+        owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        self.inner.create_file(parent_path, base_name, owner)
+    }
+    fn rename(
+        &self,
+        target: &std::path::Path,
+        new_name: &str,
+        owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        self.inner.rename(target, new_name, owner)
+    }
+    fn delete_items(
+        &self,
+        paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<TrashedItem>, AppError> {
+        self.inner
+            .delete_items(paths, names, owner, progress, cancel)
+    }
+    fn copy_items(
+        &self,
+        _srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        _dest_names: Option<&[Option<String>]>,
+        _dest: &std::path::Path,
+        _owner: Option<isize>,
+        _conflict: &mut ConflictResolver,
+        _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<TransferDest>, AppError> {
+        panic!("ジョブ層は copy_items_partial を呼ぶこと（#1720）");
+    }
+    fn move_items(
+        &self,
+        _srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        _dest_names: Option<&[Option<String>]>,
+        _dest: &std::path::Path,
+        _owner: Option<isize>,
+        _conflict: &mut ConflictResolver,
+        _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<TransferDest>, AppError> {
+        panic!("このテストは移動しない");
+    }
+    fn duplicate_item(
+        &self,
+        src: &std::path::Path,
+        dest_dir: &std::path::Path,
+        new_name: &str,
+        owner: Option<isize>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> (Option<PathBuf>, Result<(), AppError>) {
+        self.inner
+            .duplicate_item(src, dest_dir, new_name, owner, cancellation_token)
+    }
+    fn update_timestamps(
+        &self,
+        path: &std::path::Path,
+        created: Option<std::time::SystemTime>,
+        modified: Option<std::time::SystemTime>,
+        accessed: Option<std::time::SystemTime>,
+        owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        self.inner
+            .update_timestamps(path, created, modified, accessed, owner)
+    }
+    fn set_attributes(&self, path: &std::path::Path, attributes: u32) -> Result<(), AppError> {
+        self.inner.set_attributes(path, attributes)
+    }
+    fn open_write(
+        &self,
+        path: &std::path::Path,
+        size_hint: Option<u64>,
+        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancellation_token: Option<Arc<AtomicBool>>,
+    ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+        self.inner
+            .open_write(path, size_hint, progress_callback, cancellation_token)
+    }
+    fn copy_items_partial(
+        &self,
+        _srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        _dest_names: Option<&[Option<String>]>,
+        _dest: &std::path::Path,
+        _owner: Option<isize>,
+        _conflict: &mut ConflictResolver,
+        _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        _cancel: Option<&AtomicBool>,
+        _collect_verify_pairs: bool,
+    ) -> (NativeCopyOutcome, Result<(), AppError>) {
+        (
+            NativeCopyOutcome {
+                server_copied: self.sent.clone(),
+                ..NativeCopyOutcome::default()
+            },
+            Ok(()),
+        )
+    }
+}
+
+/// 検証 ON のコピーをサーバー内コピー FS で 1 本流し、一覧の `NotVerified` の出所を返す。
+fn not_verified_srcs(sent: Option<Vec<PathBuf>>, srcs_in: &[&str]) -> Vec<PathBuf> {
+    let fs: Arc<dyn FileSystem> = Arc::new(ServerCopyFs {
+        inner: MockFileSystem::new(vec![]),
+        sent,
+    });
+    let items = srcs(
+        srcs_in
+            .iter()
+            .map(|p| (PathBuf::from(p), p.to_string(), fs.clone()))
+            .collect(),
+    );
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let progress = |_: ProgressInfo| {};
+    let cancel = AtomicBool::new(false);
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &ui,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    let res = CopyJob {
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items,
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs: fs.clone(),
+        hwnd: None,
+        verify: true,
+    }
+    .execute(&ctx);
+    assert!(res.is_ok(), "{res:?}");
+    let report = ctx.transfer_report.borrow_mut().take();
+    report
+        .map(|r| {
+            r.unfinished
+                .into_iter()
+                .filter(|u| u.kind == crate::domain::file_system::UnfinishedKind::NotVerified)
+                .map(|u| u.src)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 送った項目を控えない FS（`server_copied: None`）のサーバー内コピーは、検証 ON なら
+/// **全件を「未検証」と報せる**（#1387）。黙って成功させると、照合も「未検証」の行も無いまま
+/// 検証したように見える。`Some(空)`（控えたうえで全件スキップ）は何も報せない。
+///
+/// `None` を「何も報せない」に倒す変異で落ち、`Some(空)` を全件扱いにする変異でも落ちる。
+#[test]
+fn server_copy_without_records_reports_every_item_as_not_verified() {
+    let a = "C:\\src\\a.txt";
+    let b = "C:\\src\\b.txt";
+    assert_eq!(
+        not_verified_srcs(None, &[a, b]),
+        vec![PathBuf::from(a), PathBuf::from(b)],
+        "控えの無い FS は全件を未検証にする"
+    );
+    assert!(
+        not_verified_srcs(Some(vec![]), &[a, b]).is_empty(),
+        "控えたうえで 0 件なら何も報せない"
+    );
+    assert_eq!(
+        not_verified_srcs(Some(vec![PathBuf::from(b)]), &[a, b]),
+        vec![PathBuf::from(b)],
+        "控えがあれば送った項目だけ"
     );
 }

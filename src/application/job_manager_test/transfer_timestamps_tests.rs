@@ -278,6 +278,7 @@ fn stream_copy(
         &mut conflict,
         false,
         None,
+        None,
     );
     result.expect("ストリーミングコピーが失敗した");
 }
@@ -475,6 +476,7 @@ mod file_gates {
             None,
             &mut conflict,
             false,
+            None,
             None,
         );
         result.expect("copy failed");
@@ -741,6 +743,7 @@ mod writer_lifetime {
             None,
             &mut conflict,
             false,
+            None,
             None,
         );
         result.expect("copy failed");
@@ -1112,6 +1115,7 @@ mod reproduced_dirs {
             _conflict: &mut ConflictResolver,
             _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             _cancel: Option<&std::sync::atomic::AtomicBool>,
+            _collect_verify_pairs: bool,
         ) -> (NativeCopyOutcome, Result<(), AppError>) {
             (
                 NativeCopyOutcome {
@@ -1119,6 +1123,8 @@ mod reproduced_dirs {
                     dests: Vec::new(),
                     reproduced_dir_times: self.reproduced.clone(),
                     unfinished: Vec::new(),
+                    verify_pairs: None,
+                    server_copied: None,
                 },
                 Ok(()),
             )

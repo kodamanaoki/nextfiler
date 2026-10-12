@@ -196,6 +196,12 @@ pub enum ByteProgressScope {
     /// 長引いたときだけ送られ、UI はこれで進捗ダイアログを出す——処理件数が 0 のままでは
     /// ダイアログが出ず、キャンセルの手段も見えないため。
     Collecting,
+    /// コピー後の検証段階（#1387）。バイト値は**検証段階の**ジョブ全体の総量／処理済み量
+    /// （出所と宛先の両方を読むので、対象ファイルの合計の 2 倍）で、[`Job`](Self::Job) と同じく
+    /// 残り時間を出せる。`Job` と分けるのは、UI が段階の切り替わり（操作名に「検証中」を添え、
+    /// 速度の推定をやり直す）を知るため——コピー段階の値と同じ顔で届くと、総量が急に
+    /// 変わった進捗として読まれる。
+    Verify,
 }
 
 #[derive(Debug, Clone)]
@@ -1085,6 +1091,19 @@ pub trait FileSystem: Send + Sync {
         Ok(Box::new(std::io::Read::take(self.open_read(path)?, limit)))
     }
 
+    /// コピー後の検証（#1387）で、**書いたばかりの宛先**を読み直す読み取りストリーム。
+    ///
+    /// 書いた直後に普通に開くと、読みは書き込みで載ったキャッシュから返り、記憶装置へ届いた
+    /// バイト列ではなく**書いたつもりのバイト列**を照合することになる。キャッシュを迂回できる
+    /// FS（ローカル）はこれを上書きする。既定実装は [`open_read`](Self::open_read)——クラウド・
+    /// 接続型はサーバーから読み直すので、それで記憶装置側の値になる。
+    ///
+    /// 他 FS へ `open_read` を委譲する FS は、委譲先の上書きを殺さないよう同じく転送すること
+    /// （`open_read_bounded` と同じ注意）。
+    fn open_read_for_verify(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.open_read(path)
+    }
+
     /// [`open_read`](Self::open_read) の、暗号化書庫の鍵を調達しながら開ける版（#2187）。
     ///
     /// `source` は [`PasswordSource`]。`None` を渡した経路は尋ねない——既定実装は `source` を
@@ -1343,6 +1362,10 @@ pub struct UnfinishedItem {
     ///   名前に反して集中複写専用ではなく、保持フィルター（#2229）と除外（#1406）の展開も
     ///   同じ関数で積む——そちらは `descend` を持たないので、サブフォルダーとして読まれる。
     pub rel_dir: Vec<String>,
+    /// 運べたが検証で問題になった項目（#1387）が宛先で実際に名乗っている名前。出所の名前と
+    /// 違うときだけ `Some`。再試行はこの名前の宛先へ書き直す——元の名前で再投入すると、
+    /// 「両方残す」で残した既存のほうを上書きしうる。
+    pub landed_name: Option<String>,
     pub kind: UnfinishedKind,
 }
 
@@ -1360,6 +1383,68 @@ impl UnfinishedItem {
             src,
             name,
             rel_dir: Vec::new(),
+            landed_name: None,
+            kind,
+        }
+    }
+}
+
+/// コピー後の検証（#1387）で読み直す 1 ファイルの対。転送が**実際に書いた**ものだけを表す。
+///
+/// 一覧（[`UnfinishedItem`]）へ載せうるので、再試行の材料（`top_src` / `rel_dir`）も同じ意味で
+/// 持つ。**パスから導かない**——フラット id 系では親子が包含関係に無く、ローカルでも配下の
+/// ファイルを `from_paths` で組むと再試行が宛先の直下へ置き直してしまう。関係を知っている
+/// 転送側（シェルの捕捉なら `attribute_to_top_level`、ストリーミングなら降りている側）が組む。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyPair {
+    /// 出所の境界パス（出所 FS 上）。
+    pub src: PathBuf,
+    /// 実際の着地（宛先 FS 上。ID ベース FS では実 ID）。
+    pub dest: PathBuf,
+    /// 一覧に出す表示名（[`UnfinishedItem::name`] と同じ規約）。
+    pub name: String,
+    /// 宛先で実際に名乗っている名前。フラット id の FS では `dest` のパス末尾が id なので、
+    /// パスから導かない。
+    pub dest_name: String,
+    /// [`UnfinishedItem::top_src`] と同じ意味。
+    pub top_src: PathBuf,
+    /// [`UnfinishedItem::rel_dir`] と同じ意味。
+    pub rel_dir: Vec<String>,
+}
+
+impl VerifyPair {
+    /// トップレベル項目そのものの対から組む（名前は出所の末尾・`top_src` は出所・`rel_dir` は空）。
+    /// 配下の項目には使わない（型の doc を参照）。
+    pub fn from_paths(src: PathBuf, dest: PathBuf) -> Self {
+        let name = src
+            .file_name()
+            .unwrap_or(src.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let dest_name = dest
+            .file_name()
+            .unwrap_or(dest.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        Self {
+            top_src: src.clone(),
+            src,
+            dest,
+            name,
+            dest_name,
+            rel_dir: Vec::new(),
+        }
+    }
+
+    /// 一覧の行へ落とす。
+    pub fn into_unfinished(self, kind: UnfinishedKind) -> UnfinishedItem {
+        let landed_name = (self.dest_name != self.name).then_some(self.dest_name);
+        UnfinishedItem {
+            src: self.src,
+            name: self.name,
+            top_src: self.top_src,
+            rel_dir: self.rel_dir,
+            landed_name,
             kind,
         }
     }
@@ -1382,6 +1467,16 @@ pub enum UnfinishedKind {
     /// 「無事だった」側へ畳まないのは、在ること≠届くことだから（#1659 と同じ規約）。
     /// 空の一覧を出して「全部運べました」と読ませるより、取れないことが分かる形で残す。
     Unknown,
+    /// 運べたが、コピー後の検証（#1387）で出所と宛先の中身が**一致しなかった**。
+    ///
+    /// 改ざん・破損を疑わせる強い主張なので、両側を最後まで読めて比べた結果にだけ使う
+    /// （読めなかったものは [`VerifyUnreadable`](Self::VerifyUnreadable)。#879 の教訓）。
+    VerifyMismatch,
+    /// 運べたが、コピー後の検証で出所か宛先を**読めず**、比べられなかった。
+    VerifyUnreadable { detail: FailureDetail },
+    /// 運べたが、ファイル単位の着地を名指せない転送（サーバー内コピー）だったので検証して
+    /// いない。黙って飛ばすと「検証を選んだのに検証されていない」が見えなくなる。
+    NotVerified,
 }
 
 /// 失敗の原因（#1904）。**訳せるものと訳せないものを分ける。**
@@ -1501,6 +1596,24 @@ pub struct NativeCopyOutcome {
     /// こちらは配下の葉も含む「運ばれなかったもの」の列。捕捉に対応しない FS は空を返し、
     /// 呼び出し側は「取れなかった」として扱う（空＝全部運べた、ではない）。
     pub unfinished: Vec<UnfinishedItem>,
+    /// シェルが実際に書いた `(出所, 実宛先)` の対（#1387。コピー後の検証の材料）。
+    ///
+    /// 配下を含み、**フォルダーも含む**（ファイルだけへの絞り込みはジョブ層の仕事）。
+    /// `None` は、この FS がファイル単位の着地を名指せないこと（サーバー内コピーなど）と、
+    /// 呼び出し側が要求しなかったこと（`copy_items_partial` の `collect_verify_pairs` が偽）を表す。
+    /// `Some(空)` は「1 件も書かなかった」を表し、`None` とは別の意味を持つ。
+    pub verify_pairs: Option<Vec<VerifyPair>>,
+    /// 着地をファイル単位で名指せない転送（サーバー内コピー）が、**実際に送った**トップレベル
+    /// 項目の出所（投入した `srcs` の要素そのもの。#1387）。
+    ///
+    /// コピー後の検証が「未検証」として報せる材料。
+    ///
+    /// - `Some(list)`: FS が実際に送った項目を控えた（衝突でスキップした項目は入らない）。
+    /// - `None`: この FS は控えていない。呼び出し側は安全側に倒し、転送が成功したなら
+    ///   投入した項目の全件を「未検証」として扱う（控えない FS を黙って成功させない）。
+    ///
+    /// `Default` は `None`。
+    pub server_copied: Option<Vec<PathBuf>>,
 }
 
 impl NativeCopyOutcome {
@@ -1510,6 +1623,8 @@ impl NativeCopyOutcome {
             dests,
             reproduced_dir_times: Vec::new(),
             unfinished: Vec::new(),
+            verify_pairs: None,
+            server_copied: None,
         }
     }
 }
@@ -2846,6 +2961,10 @@ pub trait WritableFileSystem: Send + Sync {
     /// 戻り値が [`NativeCopyOutcome`] なのは、Undo 用の実宛先とは**別に**、この転送が再現した
     /// フォルダーの更新日時をジョブ層へ渡すため（#1854）。`copy_items` のほうは変えていない
     /// ——階層を再現する FS はここを override するので、両方に同じ欄を足す必要が無い。
+    ///
+    /// `collect_verify_pairs` が `true` のときだけ、ファイル単位の着地
+    /// （[`NativeCopyOutcome::verify_pairs`]）を組む（#1387）。組むには捕捉した全件の帰属計算が
+    /// 要るので、検証しない転送には払わせない。
     #[allow(clippy::too_many_arguments)]
     fn copy_items_partial(
         &self,
@@ -2857,6 +2976,7 @@ pub trait WritableFileSystem: Send + Sync {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+        _collect_verify_pairs: bool,
     ) -> (NativeCopyOutcome, Result<(), AppError>) {
         let (dests, result) = split_transfer_result(self.copy_items(
             srcs,

@@ -31,8 +31,8 @@ use crate::application::unique_name::resolve_duplicate_name;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
-    ProgressInfo, TimestampSupport, TransferDest, TrashedItem, WritableFileSystem,
-    exists_from_lookup,
+    NativeCopyOutcome, ProgressInfo, TimestampSupport, TransferDest, TrashedItem,
+    WritableFileSystem, exists_from_lookup, split_transfer_result,
 };
 use crate::domain::job_ui::{ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide};
 use crate::infrastructure::async_utils::block_on_async;
@@ -387,6 +387,7 @@ impl S3FileSystem {
         delete_source: bool,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
+        sent: &mut Vec<PathBuf>,
     ) -> Result<Vec<TransferDest>, AppError> {
         let dest_location = parse_location(dest);
         let Some(dest_bucket) = dest_location.bucket() else {
@@ -424,6 +425,8 @@ impl S3FileSystem {
                 cancellation_token,
             )?;
             if transferred {
+                // 実際に送った項目の出所（スキップは入らない。#1387）。
+                sent.push(src.clone());
                 emit_progress(progress_callback, &name, i, total);
             }
         }
@@ -856,6 +859,40 @@ impl WritableFileSystem for S3FileSystem {
             false,
             progress_callback,
             cancellation_token,
+            &mut Vec::new(),
+        )
+    }
+
+    fn copy_items_partial(
+        &self,
+        srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
+        dest: &Path,
+        _owner: Option<isize>,
+        conflict: &mut ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+        _collect_verify_pairs: bool,
+    ) -> (NativeCopyOutcome, Result<(), AppError>) {
+        // 既定実装と同じ組み立てに、実際に送った項目の控えを足す（#1387）。
+        let mut sent = Vec::new();
+        let (dests, result) = split_transfer_result(self.transfer_items(
+            srcs,
+            dest_names,
+            dest,
+            conflict,
+            false,
+            progress_callback,
+            cancellation_token,
+            &mut sent,
+        ));
+        (
+            NativeCopyOutcome {
+                server_copied: Some(sent),
+                ..NativeCopyOutcome::from_dests(dests)
+            },
+            result,
         )
     }
 
@@ -878,6 +915,7 @@ impl WritableFileSystem for S3FileSystem {
             true,
             progress_callback,
             cancellation_token,
+            &mut Vec::new(),
         )
     }
 

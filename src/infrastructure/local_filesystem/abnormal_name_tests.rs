@@ -583,6 +583,7 @@ fn a_failed_transfer_still_reports_what_it_transferred() {
         None,
         None,
         transfer::ConflictHandling::PREAPPROVED,
+        false,
     );
     let dests = outcome.dests;
     // **渡せなかった項目は一覧にも載る**（#1904）。`ItemsNotTransferred` は名前を畳んだ

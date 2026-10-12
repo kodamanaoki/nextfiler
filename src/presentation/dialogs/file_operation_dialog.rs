@@ -157,6 +157,8 @@ pub struct TransferDestChoice {
     pub policy: Option<UnattendedPolicy>,
     /// 名前欄の文字列。行が無いダイアログ（素の `C` / `M`）では `None`。行があれば空でも `Some`。
     pub new_name: Option<String>,
+    /// 「コピー後に検証する」チェックの状態（#1387）。行が無い（移動の）ダイアログでは `None`。
+    pub verify: Option<bool>,
 }
 
 /// リンク作成の宛先入力で確定した内容（#1342）。どれも「画面に出ていた値」。
@@ -287,6 +289,12 @@ enum ExtraRowKind {
     /// ハードリンク / ジャンクションでは読まれない（画面に出ていた値をそのまま返し、畳むのは
     /// [`link_mode_value`]）。
     RelativeLink(bool),
+    /// コピー後に出所と宛先を読み直して照合するか（#1387）。チェックボックス。
+    ///
+    /// この行を持たせるのはコピーの宛先入力（`show_transfer_dest` に検証の初期値が渡ったとき）
+    /// だけで、移動には出さない。初期値は設定 `[file_operations] verify_after_copy`。
+    /// Shift+Enter の意味づけは持たない。
+    VerifyAfterCopy(bool),
 }
 
 /// 「種類」コンボの候補（#1342）。`LinkMode` からフラグを外したもの——相対パスは別のチェック
@@ -325,6 +333,7 @@ impl ExtraRowKind {
             Self::DestName(_) => "op-transfer-as-name-label",
             Self::LinkMode(_) => "op-link-mode-label",
             Self::RelativeLink(_) => "op-link-relative",
+            Self::VerifyAfterCopy(_) => "op-transfer-verify",
         }
     }
 
@@ -341,7 +350,8 @@ impl ExtraRowKind {
             | Self::SkipSingleRoot(_)
             | Self::EnterCreatedDir(_)
             | Self::SeparateArchives(_)
-            | Self::RelativeLink(_) => ExtraShape::Checkbox,
+            | Self::RelativeLink(_)
+            | Self::VerifyAfterCopy(_) => ExtraShape::Checkbox,
         }
     }
 
@@ -371,7 +381,8 @@ impl ExtraRowKind {
             | Self::SkipSingleRoot(_)
             | Self::EnterCreatedDir(_)
             | Self::SeparateArchives(_)
-            | Self::RelativeLink(_) => Vec::new(),
+            | Self::RelativeLink(_)
+            | Self::VerifyAfterCopy(_) => Vec::new(),
             // 並び順は `LinkModeChoice::ALL` そのまま。インデックスで引き戻すので順序が命。
             Self::LinkMode(_) => LinkModeChoice::ALL
                 .iter()
@@ -396,7 +407,8 @@ impl ExtraRowKind {
             | Self::SkipSingleRoot(_)
             | Self::EnterCreatedDir(_)
             | Self::SeparateArchives(_)
-            | Self::RelativeLink(_) => None,
+            | Self::RelativeLink(_)
+            | Self::VerifyAfterCopy(_) => None,
         }
     }
 
@@ -411,7 +423,8 @@ impl ExtraRowKind {
             | Self::SeparateArchives(_)
             | Self::ConflictPolicy(_)
             | Self::LinkMode(_)
-            | Self::RelativeLink(_) => None,
+            | Self::RelativeLink(_)
+            | Self::VerifyAfterCopy(_) => None,
             Self::Size { text, .. } => Some(text),
             Self::Password(text) | Self::DestName(text) => Some(text),
         }
@@ -424,7 +437,8 @@ impl ExtraRowKind {
             | Self::SkipSingleRoot(checked)
             | Self::EnterCreatedDir(checked)
             | Self::SeparateArchives(checked)
-            | Self::RelativeLink(checked) => Some(*checked),
+            | Self::RelativeLink(checked)
+            | Self::VerifyAfterCopy(checked) => Some(*checked),
             Self::Format(_)
             | Self::Level { .. }
             | Self::Size { .. }
@@ -475,7 +489,8 @@ impl ExtraRowKind {
             | Self::SkipSingleRoot(checked)
             | Self::EnterCreatedDir(checked)
             | Self::SeparateArchives(checked)
-            | Self::RelativeLink(checked) => *checked = DialogState::is_checked(control),
+            | Self::RelativeLink(checked)
+            | Self::VerifyAfterCopy(checked) => *checked = DialogState::is_checked(control),
         }
     }
 }
@@ -602,7 +617,8 @@ fn compress_choice(name: String, extra: Vec<ExtraRowKind>) -> CompressChoice {
             | ExtraRowKind::ConflictPolicy(_)
             | ExtraRowKind::DestName(_)
             | ExtraRowKind::LinkMode(_)
-            | ExtraRowKind::RelativeLink(_) => {}
+            | ExtraRowKind::RelativeLink(_)
+            | ExtraRowKind::VerifyAfterCopy(_) => {}
         }
     }
     // 行が消える経路は無いが、既定（ZIP / 標準）へ倒して型で穴を塞いでおく。
@@ -631,20 +647,36 @@ fn enter_created_dir_value(kinds: &[ExtraRowKind]) -> bool {
 
 /// コピー / 移動の宛先入力ダイアログが載せる任意行（#2017 / #1473）。
 ///
-/// 並びは「名前（別名でコピー / 移動のときだけ）→ 衝突時」。名前の行は `rename_from` が
+/// 並びは「名前（別名でコピー / 移動のときだけ）→ 衝突時 → コピー後に検証（コピーのときだけ）」。
+/// `initial_verify` が `Some` ならコピーで、その値が検証チェックの初期値。`None`（移動）では行を出さない。
+///
+/// 名前の行は `rename_from` が
 /// あるときだけ出す——素の `C` / `M` に名前欄が出ると、打ち間違いで意図しない改名が起きる
 /// 余地ができる。組み立てと読み取り（[`conflict_policy_value`] / [`dest_name_value`]）を
 /// 隣に置く（[`compress_rows`] と同じ理由）。
 fn transfer_dest_rows(
     initial: Option<UnattendedPolicy>,
     rename_from: Option<&str>,
+    initial_verify: Option<bool>,
 ) -> Vec<ExtraRowKind> {
-    let mut rows = Vec::with_capacity(2);
+    let mut rows = Vec::with_capacity(3);
     if let Some(name) = rename_from {
         rows.push(ExtraRowKind::DestName(name.to_string()));
     }
     rows.push(ExtraRowKind::ConflictPolicy(initial));
+    if let Some(verify) = initial_verify {
+        rows.push(ExtraRowKind::VerifyAfterCopy(verify));
+    }
     rows
+}
+
+/// 任意行の確定値から「コピー後に検証する」の答えを取り出す（[`transfer_dest_rows`] の対、#1387）。
+/// 行が無ければ（移動）`None`。
+fn verify_value(kinds: &[ExtraRowKind]) -> Option<bool> {
+    kinds.iter().find_map(|kind| match kind {
+        ExtraRowKind::VerifyAfterCopy(v) => Some(*v),
+        _ => None,
+    })
 }
 
 /// 任意行の確定値から「宛先で名乗る名前」を取り出す（[`transfer_dest_rows`] の対、#1473）。
@@ -2069,12 +2101,18 @@ impl FileOperationDialog {
     /// 並び、初期値はその出所名、**初期フォーカスもその行**（利用者が変えたいのは名前のほう
     /// で、宛先は反対ペインのままが多い）。戻り値の `new_name` は確定時の名前欄の文字列で、
     /// 行が無ければ `None`。空や出所と同じ名前をどう扱うかは呼び出し側の規則。
+    ///
+    /// `initial_verify` が `Some` ならコピーの宛先入力で、「コピー後に検証する」チェック（#1387）が
+    /// 衝突時コンボの下に並び、初期値はその値（設定 `verify_after_copy`）。`None`（移動）では行を
+    /// 出さない。戻り値の `verify` は確定時のチェック状態で、行が無ければ `None`。
+    #[allow(clippy::too_many_arguments)]
     pub fn show_transfer_dest(
         &self,
         title: &str,
         initial_path: &str,
         initial_policy: Option<UnattendedPolicy>,
         rename_from: Option<&str>,
+        initial_verify: Option<bool>,
         history: Vec<String>,
         h_font: HFONT,
     ) -> anyhow::Result<Option<TransferDestChoice>> {
@@ -2084,13 +2122,14 @@ impl FileOperationDialog {
                 initial_path,
                 history,
                 h_font,
-                transfer_dest_rows(initial_policy, rename_from),
+                transfer_dest_rows(initial_policy, rename_from, initial_verify),
                 false,
             )?
             .map(|(dest, extra)| TransferDestChoice {
                 dest,
                 policy: conflict_policy_value(&extra),
                 new_name: dest_name_value(&extra),
+                verify: verify_value(&extra),
             }))
     }
 
@@ -2606,7 +2645,7 @@ mod tests {
     /// 作ると、設定ダイアログの「無人モード」コンボと選択肢の対応がずれる。
     #[test]
     fn the_transfer_dest_dialog_stacks_the_conflict_row() {
-        let rows = transfer_dest_rows(Some(UnattendedPolicy::KeepNewer), None);
+        let rows = transfer_dest_rows(Some(UnattendedPolicy::KeepNewer), None, None);
         assert_eq!(rows.len(), 1);
         assert!(matches!(
             rows[0],
@@ -2624,7 +2663,7 @@ mod tests {
                 .position(|c| *c == Some(UnattendedPolicy::KeepNewer))
         );
         assert_eq!(
-            transfer_dest_rows(None, None)[0].initial_index(),
+            transfer_dest_rows(None, None, None)[0].initial_index(),
             Some(0),
             "「確認する」は CHOICES の先頭"
         );
@@ -2663,7 +2702,7 @@ mod tests {
     #[test]
     fn the_conflict_row_does_not_claim_shift_enter() {
         assert_eq!(
-            move_selection_row(transfer_dest_rows(None, None).iter()),
+            move_selection_row(transfer_dest_rows(None, None, None).iter()),
             None
         );
     }
@@ -2786,7 +2825,7 @@ mod tests {
     /// 前提にした実機の観測と、初期フォーカスの行がずれる）。
     #[test]
     fn transfer_dest_rows_add_the_name_row_only_when_renaming() {
-        let plain = transfer_dest_rows(Some(UnattendedPolicy::Skip), None);
+        let plain = transfer_dest_rows(Some(UnattendedPolicy::Skip), None, None);
         assert_eq!(plain.len(), 1);
         assert!(matches!(
             plain[0],
@@ -2798,7 +2837,7 @@ mod tests {
             "名前の行が無ければ入力欄へ"
         );
 
-        let renaming = transfer_dest_rows(None, Some("a.txt"));
+        let renaming = transfer_dest_rows(None, Some("a.txt"), None);
         assert_eq!(renaming.len(), 2);
         assert!(matches!(&renaming[0], ExtraRowKind::DestName(name) if name == "a.txt"));
         assert!(matches!(renaming[1], ExtraRowKind::ConflictPolicy(None)));
@@ -2817,16 +2856,61 @@ mod tests {
         assert_eq!(name.text_key(), "op-transfer-as-name-label");
     }
 
+    /// 「コピー後に検証する」の行はコピーのときだけ衝突時コンボの後ろに並び、初期値は渡した値
+    /// （#1387）。移動（`None`）には出さない。
+    ///
+    /// 落ちる条件: 移動で行が出る、コピーで行が出ない、初期値が渡した値と食い違う、
+    /// 名前の行があっても並びが「名前 → 衝突時 → 検証」でなくなる。
+    #[test]
+    fn transfer_dest_rows_has_verify_only_for_copy() {
+        for initial in [true, false] {
+            let copy = transfer_dest_rows(None, None, Some(initial));
+            assert_eq!(copy.len(), 2);
+            assert!(matches!(copy[0], ExtraRowKind::ConflictPolicy(None)));
+            assert!(matches!(copy[1], ExtraRowKind::VerifyAfterCopy(v) if v == initial));
+            assert_eq!(copy[1].initial_check(), Some(initial));
+            assert!(matches!(copy[1].shape(), ExtraShape::Checkbox));
+            assert_eq!(copy[1].text_key(), "op-transfer-verify");
+
+            let renaming = transfer_dest_rows(None, Some("a.txt"), Some(initial));
+            assert_eq!(renaming.len(), 3);
+            assert!(matches!(renaming[2], ExtraRowKind::VerifyAfterCopy(v) if v == initial));
+        }
+        let moving = transfer_dest_rows(None, None, None);
+        assert!(
+            !moving
+                .iter()
+                .any(|kind| matches!(kind, ExtraRowKind::VerifyAfterCopy(_))),
+            "移動に検証の行が出ている"
+        );
+    }
+
+    /// 検証の確定値は、行があればそのチェック状態、無ければ `None`（#1387）。
+    ///
+    /// 落ちる条件: 行が無いのに `Some` を返す、または偽を `None` へ畳む（呼び出し側が
+    /// 「移動で行が無い」と「外された」を区別できなくなる）。
+    #[test]
+    fn verify_value_round_trips_the_row() {
+        for v in [true, false] {
+            assert_eq!(
+                verify_value(&transfer_dest_rows(None, None, Some(v))),
+                Some(v)
+            );
+        }
+        assert_eq!(verify_value(&transfer_dest_rows(None, None, None)), None);
+        assert_eq!(verify_value(&[]), None);
+    }
+
     /// 名前欄の確定値は、行が無ければ `None`、行があれば空でも `Some`（#1473）。
     ///
     /// 落ちる条件: 行が無いのに `Some` を返す、または空文字列を `None` へ畳む（呼び出し側が
     /// 「行が無かった」と「空にされた」を区別できなくなる）。
     #[test]
     fn dest_name_value_is_none_without_the_row() {
-        assert_eq!(dest_name_value(&transfer_dest_rows(None, None)), None);
+        assert_eq!(dest_name_value(&transfer_dest_rows(None, None, None)), None);
         assert_eq!(dest_name_value(&[]), None);
         assert_eq!(
-            dest_name_value(&transfer_dest_rows(None, Some("a.txt"))),
+            dest_name_value(&transfer_dest_rows(None, Some("a.txt"), None)),
             Some("a.txt".to_string())
         );
         assert_eq!(
@@ -2836,7 +2920,8 @@ mod tests {
         assert_eq!(
             conflict_policy_value(&transfer_dest_rows(
                 Some(UnattendedPolicy::KeepBoth),
-                Some("a")
+                Some("a"),
+                None
             )),
             Some(UnattendedPolicy::KeepBoth),
             "名前の行が前に並んでも衝突時の値は引ける"

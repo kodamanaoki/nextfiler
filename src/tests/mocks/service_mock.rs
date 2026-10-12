@@ -374,6 +374,11 @@ pub struct MockDialogService {
     /// 確かめるため。名前行の初期値（#1473）は、素の `C` / `M` に名前欄が漏れていないことと、
     /// 出所名が初期値に座っていることを見るため。
     pub transfer_dest_calls: Arc<Mutex<Vec<TransferDestDialogCall>>>,
+    /// 宛先入力ダイアログに渡された「コピー後に検証」の初期値の記録（#1387）。`Some` ならコピー
+    /// （行が出る）、`None` なら移動（行が出ない）。
+    pub transfer_dest_verify_calls: Arc<Mutex<Vec<Option<bool>>>>,
+    /// 宛先入力ダイアログが確定時に返す「コピー後に検証」のチェック状態（#1387）。既定は `None`。
+    pub transfer_dest_verify_answer: Arc<Mutex<Option<bool>>>,
     /// リンク作成の宛先入力ダイアログ（`show_create_link_dialog`）の戻り値（#1342）。`None` を
     /// 積むとキャンセル相当。
     pub create_link_results: Arc<Mutex<VecDeque<Option<CreateLinkDialogResult>>>>,
@@ -437,6 +442,8 @@ impl MockDialogService {
             extract_calls: Arc::new(Mutex::new(Vec::new())),
             transfer_dest_results: Arc::new(Mutex::new(VecDeque::new())),
             transfer_dest_calls: Arc::new(Mutex::new(Vec::new())),
+            transfer_dest_verify_calls: Arc::new(Mutex::new(Vec::new())),
+            transfer_dest_verify_answer: Arc::new(Mutex::new(None)),
             create_link_results: Arc::new(Mutex::new(VecDeque::new())),
             create_link_calls: Arc::new(Mutex::new(Vec::new())),
         }
@@ -791,6 +798,7 @@ impl DialogService for MockDialogService {
         initial_value: &str,
         initial_policy: Option<UnattendedPolicy>,
         rename_from: Option<&str>,
+        initial_verify: Option<bool>,
         _history: Vec<String>,
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
         _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
@@ -806,6 +814,11 @@ impl DialogService for MockDialogService {
             initial_policy,
             rename_from.map(str::to_string),
         ));
+        self.transfer_dest_verify_calls
+            .lock()
+            .unwrap()
+            .push(initial_verify);
+        let verify = *self.transfer_dest_verify_answer.lock().unwrap();
         Ok(self
             .transfer_dest_results
             .lock()
@@ -817,6 +830,7 @@ impl DialogService for MockDialogService {
                     dest,
                     policy,
                     new_name,
+                    verify,
                 }
             }))
     }

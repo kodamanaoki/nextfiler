@@ -134,7 +134,12 @@ impl TransferRateEstimator {
     /// 残る取りこぼしは「名前も総量も同じ項目が連続し、かつ間の通知が全て落ちた」場合だけ
     /// （別フォルダーの同名同サイズのファイル）。この並びは続きと区別できない。
     fn delta_for(&self, info: &ProgressInfo, processed: u64) -> u64 {
-        if info.byte_scope == ByteProgressScope::Job {
+        // 検証段階（#1387）も段階全体の累積なので `Job` と同じ素直な差分。項目の切り替わり判定へ
+        // 落とすと、ファイルが替わるたびに段階の残り全部が「転送済み」として足される。
+        if matches!(
+            info.byte_scope,
+            ByteProgressScope::Job | ByteProgressScope::Verify
+        ) {
             return processed.saturating_sub(self.last.processed);
         }
         let switched = info.current_item_name != self.last.name
@@ -158,7 +163,8 @@ impl TransferRateEstimator {
 /// ジョブが単一項目（`total_items <= 1`）のときだけ「ジョブの残り」と等しくなる。
 fn remaining_bytes(info: &ProgressInfo) -> Option<u64> {
     let known = match info.byte_scope {
-        ByteProgressScope::Job => true,
+        // 検証段階（#1387）のバイト値も段階全体の総量なので、`Job` と同じく残りを出せる。
+        ByteProgressScope::Job | ByteProgressScope::Verify => true,
         ByteProgressScope::Item => info.total_items <= 1,
         ByteProgressScope::Ratio
         | ByteProgressScope::Calculating
@@ -374,6 +380,30 @@ mod tests {
         assert!(
             (rate.bytes_per_sec - 4.0 * mb as f64).abs() < mb as f64 * 0.05,
             "同一ファイルの完了通知を切り替わりと誤認している: {} バイト/秒",
+            rate.bytes_per_sec
+        );
+    }
+
+    /// 検証段階（#1387）も段階全体の累積値なので、名前が変わっても素直な差分で数える。
+    /// 項目の切り替わりと読むと、ファイルが替わるたびに段階の残り全部が足されて速度が跳ねる。
+    #[test]
+    fn verify_scope_ignores_the_item_name_changing() {
+        let base = Instant::now();
+        let mut est = TransferRateEstimator::new();
+        let mb = 1u64 << 20;
+        let total = 200 * mb;
+        let verify = |name: &str, processed: u64| ProgressInfo {
+            current_item_name: name.to_string(),
+            ..info(2, total, processed, ByteProgressScope::Verify)
+        };
+        est.observe(base, &verify("a.bin", 0));
+        est.observe(at(base, 500), &verify("a.bin", mb));
+        let rate = est
+            .observe(at(base, 1000), &verify("b.bin", 2 * mb))
+            .expect("速度が出る");
+        assert!(
+            (rate.bytes_per_sec - 2.0 * mb as f64).abs() < mb as f64 * 0.05,
+            "検証の進捗でファイル名の変化を項目の切り替わりと読んでいる: {} バイト/秒",
             rate.bytes_per_sec
         );
     }

@@ -2226,6 +2226,7 @@ fn copy_items_partial_reports_the_reproduced_folders_with_their_source_times() {
         &mut conflict,
         None,
         None,
+        false,
     );
     result.expect("フォルダーのコピーが成功すること");
 
@@ -2289,6 +2290,7 @@ fn copy_items_partial_keeps_the_folders_it_reproduced_before_failing() {
         &mut conflict,
         None,
         None,
+        false,
     );
 
     assert!(result.is_err(), "配下のコピーが落ちたら失敗を返すこと");

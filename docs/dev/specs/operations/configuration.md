@@ -1503,6 +1503,7 @@ remember_cursor_positions = true
 | `timestamp_tolerance_secs` | `Option<u32>` | 更新日時の比較で「同時刻」とみなす許容差（秒）。`None`/未設定は **2 秒**、`0` は厳密比較。読み出し時に 0〜86400（1 日）へクランプする |
 | `flatten_separator` | `Option<String>` | [階層を畳んでコピー / 移動](commands.md#階層を畳んでコピー--階層を畳んで移動)で所在を名前へ連結するときの区切り文字。`None`/未設定は `"_"`。**ファイル名に使える 1 文字**でなければならず、空・2 文字以上・`\ / : * ? " < > \|`・制御文字はすべて既定へ落ちる |
 | `parallel_transfers` | `Option<bool>` | 無関係な宛先どうしの操作（コピー / 移動 / 複製 / 圧縮 / 展開）を同時に実行するか。`None`/未設定と `false` は無効（既定・現行挙動＝1 件ずつ） |
+| `verify_after_copy` | `Option<bool>` | コピーの後で出所と宛先を読み直して SHA-256 で照合するか（の既定）。`None`/未設定と `false` は無効（既定・現行挙動＝照合しない） |
 
 ```toml
 [file_operations]
@@ -1513,6 +1514,7 @@ unattended = "newer"
 timestamp_tolerance_secs = 2
 flatten_separator = "_"
 parallel_transfers = false
+verify_after_copy = false
 ```
 
 - **どちらも既定は現行挙動。** #1476 の実測が示したとおり事故は両方向にあり——コピーは継承の
@@ -1719,6 +1721,65 @@ parallel_transfers = false
 `src/presentation/windows/main_window_initializer.rs`（起動時の反映）・
 `src/presentation/windows/main_window/app_messages.rs`（`on_settings_changed` での反映）・
 `src/presentation/dialogs/settings_dialog/category/panel_parallel.rs`。
+
+#### `verify_after_copy`（#1387）
+
+コピーが終わった後に**検証段階**を足し、運んだファイルの出所と宛先を読み直して照合します。
+重要なデータや大容量メディアへの転送で、宛先に届いたバイト列が出所と同じかを確かめるためのもの
+です（Total Commander の Verify に相当）。
+
+- **既定はオフです。** 読み直しのぶん時間がかかります（おおむね対象を 2 回読む時間）。
+- この値は**既定**で、宛先入力ダイアログ（[コピー](commands.md#コピー)）の「コピー後に検証する」
+  チェックの初期値になります。チェックはその転送 1 回だけに効き、設定へ書き戻しません。
+  ダイアログを経ない転送（ドラッグ＆ドロップ・貼り付け・登録フォルダーへの転送）は設定の値のまま
+  です。
+- **効くのはコピーと、その[やり直し](commands.md#やり直し)だけです。** 移動・複製・フォルダー
+  同期・展開・取り消しの戻し転送は検証しません（宛先入力ダイアログも移動ではこの行を出しません）。
+- **比べるのは転送が実際に書いたファイルだけです。** シェル転送（ローカル同士）はシェルが
+  報告した `PostCopyItem` の `(出所, 実宛先)`、FS をまたぐ転送は書き込みを終えた点で控えた
+  `(出所, 着地)` を使います。スキップ・失敗した項目、フォルダー、変換して書き出した項目
+  （Google ドキュメント → Office 形式など。バイト列で比べられない）は比べません。
+- **比べ方**: 宛先の大きさが出所と違えば読まずに不一致とします。同じなら両側を最後まで読んで
+  SHA-256 を比べます。出所は暗号化書庫の鍵を尋ねられる入口（`open_read_with_password`）で、
+  宛先は `FileSystem::open_read_for_verify` で開きます。
+  - **ローカルの宛先はキャッシュを迂回して読みます**（`FILE_FLAG_NO_BUFFERING`）。書いた直後に
+    普通に開くと書き込みで載ったキャッシュから返り、記憶装置へ届いたバイト列を照合できない
+    ためです。迂回を受け付けない場所では通常の読みへ落ちます。クラウド・接続型はサーバーから
+    読み直すので既定（`open_read`）のままです。他 FS へ委譲する FS（検索結果・タグ集約）は
+    委譲先へ転送します。
+- **結果は転送の一覧に載ります**（理由の列）。一致したファイルは載りません。
+  - 「検証で不一致」: 両側を読み切って比べ、一致しなかった。**改ざん・破損を疑わせる強い主張
+    なので、両側を読めたときにだけ使います**（#879 の教訓）。
+  - 「検証できず」: 出所か宛先を読めず、比べられなかった（理由の詳細つき）。
+  - 「未検証（サーバー内コピー）」: 同じクラウドの中で完結するコピーは、ファイル単位の着地を
+    名指せないので検証していない。黙って成功にすると、検証を選んだのに検証されていないことが
+    見えなくなるためです。転送そのものが失敗したグループには付けません（失敗はそれ自体が
+    報告されます）。
+  - 運べてはいるので、ジョブは成功で終わり、ジョブ履歴の結末は既存の「一部未転送」になります
+    （詳細の見出しは「コピー・検証で問題のあった項目」へ切り替えます）。一覧から
+    再試行すると、その項目をもう一度コピーします（上書き確認が出ます）。
+- **進捗**: 検証段階は `ByteProgressScope::Verify` で、総量は対象ファイルの合計の 2 倍（両側を
+  読む）です。進捗ダイアログは操作名に「（検証中）」を添え、速度・残り時間の推定をやり直します。
+  バーは段階ごとに 0 から測り直します（TC の「コピー 0〜50%・検証 50〜100%」とは違います。
+  シェル転送の進捗は OS の作業単位で数えており、半分へ縮めると経路ごとにずれるためです）。
+- **再試行は元の転送の検証を引き継ぎます**（宛先入力ダイアログでその 1 回だけ付けた検証も）。
+  「検証で不一致」を直すつもりの再コピーが、検証されないまま成功で終わらないようにするため
+  です。
+- **キャンセル**: コピー中に止めたなら検証しません。検証中に止めると結果はキャンセルになり
+  ますが、運んだものは[取り消し](commands.md#取り消し)できるまま残ります。キャンセルした
+  ジョブは他の転送と同じく一覧のダイアログを出さないので、それまでに見つかった不一致は
+  **ジョブ履歴の詳細にだけ**残ります。
+- **出所がコピーの後で変わったとき**（追記中のログなど）も「検証で不一致」になります。
+  出所の変化と宛先の破損は区別しません。
+- **ネットワーク上の宛先**（SMB など）でキャッシュを迂回できるのはこのパソコン側のキャッシュ
+  だけで、サーバー側のキャッシュは迂回しません。
+
+実装: `src/application/copy_verify.rs`（照合と一覧の行）・
+`src/application/job_manager/jobs.rs`（`CopyJob::execute` の検証段階と対の収集）・
+`src/application/job_manager.rs`（`copy_one_item` の書き込み完了点）・
+`src/infrastructure/local_filesystem/transfer.rs`（シェル転送の対）・
+`src/infrastructure/local_filesystem/unbuffered_read.rs`（キャッシュを迂回する読み）・
+`src/presentation/dialogs/settings_dialog/category/panel_verify.rs`。
 
 ---
 
@@ -3021,7 +3082,7 @@ modified = 1789999999      # 計算時点のフォルダー自身の更新日時
 
 ### 3.1 全体構成
 
-左ペインのツリーは 36 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
+左ペインのツリーは 37 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
 **1 箇所**にあり、ツリー構造・パネル生成・パネル index はすべてここから導出される（#791）。
 ツリーノードの選択（`TVN_SELCHANGEDW`）で対応するパネルへ切り替わる。
 
@@ -3039,29 +3100,30 @@ modified = 1789999999      # 計算時点のフォルダー自身の更新日時
   ├── ファイル操作 (idx=10)
   │   ├── アクセス権 (idx=11)
   │   ├── タイムスタンプ (idx=12)
-  │   └── 並列実行 (idx=13)
-  ├── 確認と自動化 (idx=14)
-  │   ├── 操作前の確認 (idx=15)
-  │   └── 無人モード (idx=16)
-  ├── エディター (idx=17)
-  ├── 開くアプリ (idx=18)
-  ├── ビューアー (idx=19)
-  ├── 差分ツール (idx=20)
-  ├── ユーザーコマンド (idx=21)
-  ├── キーバインド (idx=22)
-  ├── 自動更新 (idx=23)
-  ├── アイコン (idx=24)
-  ├── インクリメンタルサーチ (idx=25)
-  └── 検索 (idx=26)
-外観 (idx=27)
-  ├── テーマ (idx=28)
-  └── フォント (idx=29)
-登録フォルダー (idx=30)
-クラウド (idx=31)
-  ├── 全般 (idx=32)
-  ├── Google Drive (idx=33)
-  └── Box (idx=34)
-書き出しと読み込み (idx=35)
+  │   ├── 並列実行 (idx=13)
+  │   └── 検証 (idx=14)
+  ├── 確認と自動化 (idx=15)
+  │   ├── 操作前の確認 (idx=16)
+  │   └── 無人モード (idx=17)
+  ├── エディター (idx=18)
+  ├── 開くアプリ (idx=19)
+  ├── ビューアー (idx=20)
+  ├── 差分ツール (idx=21)
+  ├── ユーザーコマンド (idx=22)
+  ├── キーバインド (idx=23)
+  ├── 自動更新 (idx=24)
+  ├── アイコン (idx=25)
+  ├── インクリメンタルサーチ (idx=26)
+  └── 検索 (idx=27)
+外観 (idx=28)
+  ├── テーマ (idx=29)
+  └── フォント (idx=30)
+登録フォルダー (idx=31)
+クラウド (idx=32)
+  ├── 全般 (idx=33)
+  ├── Google Drive (idx=34)
+  └── Box (idx=35)
+書き出しと読み込み (idx=36)
 ```
 
 > インデックスはツリーノードの `lParam`（＝パネル ID）で、`CATEGORIES` の並び順に一致する。
@@ -3137,28 +3199,29 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | アクセス権 (11) | `panel_file_operations.rs` | 説明ラベル + コピー / 複製先のアクセス権のコンボボックス（運び先フォルダーから継承する / コピー元のアクセス権を保持する）+ 移動先のアクセス権のコンボボックス（移動元のアクセス権を保持する / 移動先フォルダーから継承し直す） | `file_operations.copy_acl` / `file_operations.move_acl` |
 | タイムスタンプ (12) | `panel_timestamps.rs` | 「コピー・移動でフォルダーの更新日時を保持する」チェックボックス + 説明ラベル + 更新日時の許容誤差エディット（`ES_NUMBER`）+ 説明ラベル | `file_operations.preserve_dir_timestamps` / `file_operations.timestamp_tolerance_secs` |
 | 並列実行 (13) | `panel_parallel.rs` | 「関係のないドライブどうしの操作を同時に実行する」チェックボックス + 説明ラベル | `file_operations.parallel_transfers` |
-| 確認と自動化 (14) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 操作前の確認 (15) | `panel_confirm_before.rs` | 説明ラベル + 操作種別ごとのチェックボックス 4 種（コピー / 移動 / 削除 / 恒久削除）+ 宛先の確認チェックボックス + 説明ラベル + マークが無いときのコンボボックス（カーソル位置を対象 / マークする / 何もしない）+ 説明ラベル | `confirmations.before_*` / `confirmations.ask_transfer_destination` / `confirmations.unmarked_action` |
-| 無人モード (16) | `panel_unattended.rs` | 説明ラベル + 無人モードのコンボボックス（確認する / 上書き / スキップ / 両方残す / 新しい方を残す）+ 説明ラベル | `file_operations.unattended` |
-| エディター (17) | `panel_editor.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + 複数選択時の動作のコンボボックス（カーソル行 1 件 / 1 回で開く / 1 件ずつ開く） + 確認件数エディット（`ES_NUMBER`） | `editor.command` / `editor.multiple` / `editor.confirm_threshold` |
-| 開くアプリ (18) | `panel_open.rs` | 説明ラベル + 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`） | `open_rules` |
-| ビューアー (19) | `panel_viewer.rs` | 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`）+ フォールバックのコマンドエディット + 「参照…」ボタン | `viewer.rules` / `viewer.command` |
-| 差分ツール (20) | `panel_diff.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + ヒントラベル + WinMerge の検出結果ラベル（ダイアログ生成時に 1 回検出） | `diff.command`（空欄は `[diff]` ごと書かない） |
-| ユーザーコマンド (21) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン + 確認回数エディット（`ES_NUMBER`） | `user_commands` / `user_command.confirm_threshold` |
-| キーバインド (22) | `panel_keybindings.rs` | 絞り込みエディット + ListView（コマンド / キー / 既定）+ 選んだコマンドのキーのリストボックス + 「追加...」「削除」「既定に戻す」ボタン + 「すべて既定に戻す」ボタン + 説明ラベル（「追加...」は `keybinding_edit_dialog.rs`。編集は純粋モデル `KeymapDraft`、[keyboard.md § GUI エディター](keyboard.md#gui-エディター1409)） | `keybindings`（無変更なら書かない） |
-| 自動更新 (23) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ チェックボックス（フォルダーがなくなったらタブを閉じる, `BS_MULTILINE`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
-| アイコン (24) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
-| インクリメンタルサーチ (25) | `panel_migemo.rs` | 一致方式チェックボックス（ファイル名の途中にも一致させる）+ 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `incremental_search.match_mode` / `migemo.enabled` / `migemo.dict_path` |
-| 検索 (26) | `panel_search.rs` | チェックボックス（Everything を使う）+ 常駐状態ラベル + 説明ラベル | `search.everything` |
-| 外観 (27) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| テーマ (28) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
-| フォント (29) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
-| 登録フォルダー (30) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
-| クラウド (31) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 全般 (32) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
-| Google Drive (33) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
-| Box (34) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
-| 書き出しと読み込み (35) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
+| 検証 (14) | `panel_verify.rs` | 「コピー後に検証する（既定）」チェックボックス + 説明ラベル | `file_operations.verify_after_copy` |
+| 確認と自動化 (15) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 操作前の確認 (16) | `panel_confirm_before.rs` | 説明ラベル + 操作種別ごとのチェックボックス 4 種（コピー / 移動 / 削除 / 恒久削除）+ 宛先の確認チェックボックス + 説明ラベル + マークが無いときのコンボボックス（カーソル位置を対象 / マークする / 何もしない）+ 説明ラベル | `confirmations.before_*` / `confirmations.ask_transfer_destination` / `confirmations.unmarked_action` |
+| 無人モード (17) | `panel_unattended.rs` | 説明ラベル + 無人モードのコンボボックス（確認する / 上書き / スキップ / 両方残す / 新しい方を残す）+ 説明ラベル | `file_operations.unattended` |
+| エディター (18) | `panel_editor.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + 複数選択時の動作のコンボボックス（カーソル行 1 件 / 1 回で開く / 1 件ずつ開く） + 確認件数エディット（`ES_NUMBER`） | `editor.command` / `editor.multiple` / `editor.confirm_threshold` |
+| 開くアプリ (19) | `panel_open.rs` | 説明ラベル + 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`） | `open_rules` |
+| ビューアー (20) | `panel_viewer.rs` | 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`）+ フォールバックのコマンドエディット + 「参照…」ボタン | `viewer.rules` / `viewer.command` |
+| 差分ツール (21) | `panel_diff.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + ヒントラベル + WinMerge の検出結果ラベル（ダイアログ生成時に 1 回検出） | `diff.command`（空欄は `[diff]` ごと書かない） |
+| ユーザーコマンド (22) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン + 確認回数エディット（`ES_NUMBER`） | `user_commands` / `user_command.confirm_threshold` |
+| キーバインド (23) | `panel_keybindings.rs` | 絞り込みエディット + ListView（コマンド / キー / 既定）+ 選んだコマンドのキーのリストボックス + 「追加...」「削除」「既定に戻す」ボタン + 「すべて既定に戻す」ボタン + 説明ラベル（「追加...」は `keybinding_edit_dialog.rs`。編集は純粋モデル `KeymapDraft`、[keyboard.md § GUI エディター](keyboard.md#gui-エディター1409)） | `keybindings`（無変更なら書かない） |
+| 自動更新 (24) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ チェックボックス（フォルダーがなくなったらタブを閉じる, `BS_MULTILINE`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.on_folder_gone` / `watch.excludes` |
+| アイコン (25) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
+| インクリメンタルサーチ (26) | `panel_migemo.rs` | 一致方式チェックボックス（ファイル名の途中にも一致させる）+ 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `incremental_search.match_mode` / `migemo.enabled` / `migemo.dict_path` |
+| 検索 (27) | `panel_search.rs` | チェックボックス（Everything を使う）+ 常駐状態ラベル + 説明ラベル | `search.everything` |
+| 外観 (28) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| テーマ (29) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
+| フォント (30) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
+| 登録フォルダー (31) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
+| クラウド (32) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 全般 (33) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
+| Google Drive (34) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
+| Box (35) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
+| 書き出しと読み込み (36) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
 
 > カテゴリ名はツリーに出る表示名（ja カタログの値）をそのまま書く。
 >

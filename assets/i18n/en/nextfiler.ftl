@@ -1069,6 +1069,7 @@ op-transfer-conflict-overwrite = Overwrite
 op-transfer-conflict-skip = Skip
 op-transfer-conflict-keep-both = Keep both
 op-transfer-conflict-newer = Keep the newer one
+op-transfer-verify = &Verify after copying
 # "Name" row in the destination dialog opened by Copy As / Move As (#1473).
 op-transfer-as-name-label = Name
 
@@ -1478,6 +1479,7 @@ batch-rename-token-pages = Pages
 batch-rename-execute = &Rename
 batch-rename-cancel = Cancel
 progress-remaining-jobs = {" "}({$count} queued)
+progress-operation-verifying = { $operation } (verifying)
 # Apply view settings recursively to a subtree (#485, Dolphin ApplyViewPropsJob equivalent)
 progress-operation-apply-viewprops = Applying view settings...
 apply-viewprops-progress = Processing {$count} folders...
@@ -1947,6 +1949,7 @@ dialog-settings-category-file-operations = File operations
 dialog-settings-category-file-operations-acl = Permissions
 dialog-settings-category-file-operations-timestamps = Timestamps
 dialog-settings-category-file-operations-parallel = Parallel execution
+dialog-settings-category-file-operations-verify = Verification
 settings-file-operations-description = Choose how copying and moving treat access control (NTFS permissions). Both defaults match Windows. Changing a setting rewrites the permissions of the transferred items once the transfer is done. This applies between local folders on the same drive only — cloud and network locations ignore it.
 settings-file-operations-copy-acl-label = Permissions on copies and duplicates
 settings-file-operations-copy-acl-inherit = Inherit from the destination folder (same as Windows)
@@ -1960,6 +1963,8 @@ settings-timestamps-tolerance-label = Modified date tolerance (seconds)
 settings-timestamps-tolerance-description = Treats two modified dates as the same when they differ by no more than this many seconds. Leave it blank for 2 seconds; enter 0 to compare exactly. USB sticks (FAT / exFAT) and archives store dates in 2-second steps, and a cloud round trip rounds off the sub-second part, so identical files keep showing up as "newer" without this. It applies to Mark by Folder Comparison, Synchronize Folders, and the "newer" marker in the overwrite prompt — not to the unattended "keep the newer copy" policy.
 settings-parallel-check = Run operations on unrelated drives at the same time
 settings-parallel-description = When enabled, copies, moves, duplicates, compressions, and extractions whose source and destination are on completely different drives (or different network shares or cloud accounts) run at the same time. Operations that touch the same drive still run one after another, as before. This can be faster between SSDs or over a network, but on a hard disk drive it can be slower because the read/write head has to seek more, so it is off by default. The drive type is never detected automatically.
+settings-verify-check = Verify copies after they finish (default)
+settings-verify-description = After a copy finishes, the source and the copy are read back and compared with SHA-256. Any item that does not match appears in the list shown when the operation completes. You can switch this on or off for a single copy in the destination dialog. It takes roughly as long again as reading the files back, so it is off by default. Moves are not verified.
 dialog-settings-category-confirm-automation = Confirmations
 dialog-settings-category-confirm-before = Before acting
 dialog-settings-category-confirm-unattended = Unattended
@@ -2403,6 +2408,7 @@ seafile-error-encrypted-library = The encrypted library "{ $name }" cannot be op
 # List of items a transfer did not deliver (#1904). Copy and move get separate titles
 # because for a move "not delivered" also implies the item is still at the source.
 transfer-report-title-copy = Items Not Copied
+transfer-report-title-copy-verify = Items with copy or verification problems
 transfer-report-title-move = Items Not Moved
 transfer-report-col-name = Name
 # The location column shows the parent folder. The list can include descendants, not just
@@ -2413,7 +2419,11 @@ transfer-report-reason-skipped = Skipped
 transfer-report-reason-failed = Failed
 # "We cannot tell whether it was delivered." Kept separate from Skipped, which is definite.
 transfer-report-reason-unknown = Unknown
+transfer-report-reason-verify-mismatch = Verification mismatch
+transfer-report-reason-verify-unreadable = Could not verify
+transfer-report-reason-not-verified = Not verified (server-side copy)
 transfer-report-summary = { $count } item(s) were not transferred. Check the ones you want to retry.
+transfer-report-summary-verify = { $count } item(s) had problems. Check the ones you want to retry.
 transfer-report-retry = &Retry
 # Reason for items dropped before, or rejected when, handing them to the shell.
 transfer-report-detail-not-queued = Could not start the transfer
@@ -2512,4 +2522,5 @@ job-list-outcome-incomplete = Incomplete
 job-list-outcome-failed = Failed
 job-list-outcome-cancelled = Cancelled
 job-list-detail-unfinished = Items not transferred ({ $count }):
+job-list-detail-unfinished-verify = Items with copy or verification problems ({ $count }):
 job-list-detail-more = … and { $count } more

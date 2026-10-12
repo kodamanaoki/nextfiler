@@ -44,7 +44,7 @@ use crate::presentation::dialogs::dialog_helper::{
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::error_notification::ErrorPresenter;
 use crate::presentation::windows::window_state::transfer_report_controller::{
-    ReportLabels, ReportRow, report_rows,
+    ReportLabels, ReportRow, has_verify_rows, report_rows,
 };
 
 /// `SS_PATHELLIPSIS`。長い文言を途中で省略して末尾を残す STATIC スタイル。
@@ -91,6 +91,8 @@ struct DialogState {
     selected: Rc<RefCell<Vec<PathBuf>>>,
     h_font: HFONT,
     dpi: u32,
+    /// 一覧に検証の行（#1387）があるか。要約の文言を切り替える。
+    has_verify: bool,
 }
 
 impl DialogState {
@@ -264,7 +266,11 @@ impl DialogHandler for DialogState {
             return LRESULT(-1);
         }
         self.fill_list(window);
-        let summary = crate::fl!("transfer-report-summary", count = self.rows.len());
+        let summary = if self.has_verify {
+            crate::fl!("transfer-report-summary-verify", count = self.rows.len())
+        } else {
+            crate::fl!("transfer-report-summary", count = self.rows.len())
+        };
         let mut wide: Vec<u16> = summary.encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: `wide` は null 終端。呼び出しの間だけ渡す。
         unsafe {
@@ -316,22 +322,30 @@ pub fn show(
             skipped: &crate::fl!("transfer-report-reason-skipped"),
             failed: &crate::fl!("transfer-report-reason-failed"),
             unknown: &crate::fl!("transfer-report-reason-unknown"),
+            mismatch: &crate::fl!("transfer-report-reason-verify-mismatch"),
+            unreadable: &crate::fl!("transfer-report-reason-verify-unreadable"),
+            not_verified: &crate::fl!("transfer-report-reason-not-verified"),
         },
         &|detail| match detail {
             FailureDetail::Raw(text) => text.clone(),
             FailureDetail::Localized { key, args } => ErrorPresenter::localize_parts(key, args),
         },
     );
+    let has_verify = has_verify_rows(unfinished);
     let selected: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
     let state = Rc::new(RefCell::new(DialogState {
         rows,
         selected: selected.clone(),
         h_font,
         dpi,
+        has_verify,
     }));
     let state_ptr = Rc::into_raw(state.clone());
 
-    let title = if is_move {
+    // 検証の行（運べたが一致しない等）には「コピーされなかった」が合わない（#1387）。
+    let title = if has_verify {
+        crate::fl!("transfer-report-title-copy-verify")
+    } else if is_move {
         crate::fl!("transfer-report-title-move")
     } else {
         crate::fl!("transfer-report-title-copy")

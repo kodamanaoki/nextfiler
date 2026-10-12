@@ -1071,6 +1071,9 @@ pub struct TransferBehavior {
     /// 付ける判定に使う。**Undo の戻し転送でも設定どおり**——ここは表示の規則で、何が
     /// 上書きされるかを変えないため、向きで分ける理由が無い。
     pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
+    /// コピー後に出所と宛先を読み直して照合するか（#1387）。コピーにだけ効き、移動では
+    /// 無視する。
+    pub verify: bool,
 }
 
 impl JobManager {
@@ -1592,6 +1595,7 @@ impl JobManager {
             preserve_dir_timestamps,
             unattended,
             timestamp_tolerance,
+            verify,
         } = behavior;
         Some(self.submit(Box::new(CopyJob {
             items,
@@ -1602,6 +1606,7 @@ impl JobManager {
             preserve_dir_timestamps,
             unattended,
             timestamp_tolerance,
+            verify,
         })))
     }
 
@@ -1625,6 +1630,8 @@ impl JobManager {
             preserve_dir_timestamps,
             unattended,
             timestamp_tolerance,
+            // 移動には検証を効かせない（#1387）。
+            verify: _,
         } = behavior;
         Some(self.submit(Box::new(MoveJob {
             items,
@@ -2563,6 +2570,9 @@ struct CrossFsCtx<'a> {
     /// だけ `true`。パス型どうしでは子のキーが親のキーの配下になり、タグは接頭辞で拾えるので
     /// 要らない。数万件の転送で、使わない対をためないために `CrossFsCtx` 構築時に 1 回だけ求める。
     record_descendants: bool,
+    /// 書き込み完了したファイルの対を控える先（#1387。コピー後の検証の材料）。`None` は検証しない。
+    /// 変換して書き出した項目（Google ドキュメント → .docx 等）は、バイト列で比べられないので積まない。
+    verify_pairs: Option<&'a std::cell::RefCell<Vec<crate::application::copy_verify::VerifyPair>>>,
 }
 
 impl CrossFsCtx<'_> {
@@ -2594,6 +2604,7 @@ impl CrossFsCtx<'_> {
                 top_src: top_src.to_path_buf(),
                 rel_dir: rel_dir.to_vec(),
                 kind: crate::domain::file_system::UnfinishedKind::Skipped,
+                landed_name: None,
             });
     }
 }
@@ -2866,6 +2877,10 @@ fn copy_one_item(
 
             // コピー先に同名ファイルが存在する場合はユーザーに確認し、書き込み先を決める。
             // **ここで決めるのは「どこへ書くか」だけで、実体はまだ作らない**（#1878）。
+            //
+            // 宛先で実際に名乗る名前（検証の行の再試行先。#1387）。通常と上書きは `dest_name`、
+            // 「両方残す」は別名。`planned_target` と並べて 1 か所で決める。
+            let mut landed_name = dest_name.to_string();
             let planned_target = if let Some(existing_handle) = existing {
                 // 比較材料は**尋ねるときだけ**集める。「すべて〜」が確定した後も集めると、
                 // 宛先の `get_item`（クラウドでは 1 往復）を項目数ぶん無駄に払う。
@@ -2898,6 +2913,7 @@ fn copy_one_item(
                                 )
                             },
                         );
+                        landed_name = unique.clone();
                         if ctx.w_dest_fs.requires_create_before_write() {
                             PlannedWriteTarget::ToCreate(unique)
                         } else {
@@ -3049,6 +3065,23 @@ fn copy_one_item(
                 byte_scope: crate::domain::file_system::ByteProgressScope::Item,
             });
 
+            // コピー後の検証の対象に積む（#1387）。ここは書き込みを終えたファイルだけが通る点
+            // ——スキップ（上の `continue` / `return`）と失敗（`?`）はここへ来ない。変換して
+            // 書き出した項目は、出所のバイト列と比べられないので積まない。
+            if let Some(cell) = ctx.verify_pairs
+                && export.is_none()
+            {
+                cell.borrow_mut()
+                    .push(crate::application::copy_verify::VerifyPair {
+                        src: src_path.clone(),
+                        dest: write_target.clone(),
+                        name: item.name.clone(),
+                        dest_name: landed_name.clone(),
+                        top_src: top_src.to_path_buf(),
+                        rel_dir: rel_dir.clone(),
+                    });
+            }
+
             if is_root {
                 root_dest = Some(write_target.clone());
             } else if ctx.record_descendants {
@@ -3107,6 +3140,9 @@ fn copy_one_item(
 ///
 /// `password_source` は暗号化書庫の鍵の調達先（#2187）。出所が書庫（`ArchiveFileSystem`）で
 /// 暗号化エントリに当たったときだけ引かれる——`None` を渡した経路（フォルダー同期）は尋ねない。
+///
+/// `verify_pairs` は書き込みを終えたファイルの `(出所, 着地)` の控え先（#1387）。`Some` のときだけ
+/// 積む。スキップ・失敗・変換書き出しの項目は積まない。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cross_fs_copy_items(
     srcs: Vec<PathBuf>,
@@ -3125,6 +3161,7 @@ pub(crate) fn cross_fs_copy_items(
     conflict: &mut ConflictResolver,
     preserve_dir_timestamps: bool,
     password_source: crate::domain::file_system::PasswordSource<'_>,
+    verify_pairs: Option<&std::cell::RefCell<Vec<crate::application::copy_verify::VerifyPair>>>,
 ) -> (
     Vec<ItemOutcome>,
     Vec<crate::domain::file_system::UnfinishedItem>,
@@ -3157,6 +3194,7 @@ pub(crate) fn cross_fs_copy_items(
             || src_fs
                 .as_writable()
                 .is_some_and(|w| w.requires_create_before_write()),
+        verify_pairs,
     };
 
     let mut processed_items = 0;
@@ -3217,6 +3255,7 @@ pub(crate) fn cross_fs_copy_items(
                         kind: crate::domain::file_system::UnfinishedKind::Failed {
                             detail: crate::domain::file_system::FailureDetail::of(&e),
                         },
+                        landed_name: None,
                     });
                 outcomes.push(ItemOutcome {
                     src: top_src,

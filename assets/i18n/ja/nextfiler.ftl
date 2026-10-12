@@ -1067,6 +1067,7 @@ op-transfer-conflict-overwrite = 上書き
 op-transfer-conflict-skip = スキップ
 op-transfer-conflict-keep-both = 両方残す
 op-transfer-conflict-newer = 新しい方を残す
+op-transfer-verify = コピー後に検証する(&V)
 # 別名でコピー / 移動（#1473）で宛先入力ダイアログに並ぶ「名前」の行。
 op-transfer-as-name-label = 名前
 
@@ -1469,6 +1470,7 @@ batch-rename-token-pages = ページ数
 batch-rename-execute = 実行(&R)
 batch-rename-cancel = キャンセル
 progress-remaining-jobs = {" "}（残り {$count} 件）
+progress-operation-verifying = { $operation }（検証中）
 # サブツリーへのビュー設定一括適用（#485・Dolphin ApplyViewPropsJob 相当）
 progress-operation-apply-viewprops = ビュー設定を適用中...
 apply-viewprops-progress = {$count} 個のフォルダーを処理中...
@@ -1936,6 +1938,7 @@ dialog-settings-category-file-operations = ファイル操作
 dialog-settings-category-file-operations-acl = アクセス権
 dialog-settings-category-file-operations-timestamps = タイムスタンプ
 dialog-settings-category-file-operations-parallel = 並列実行
+dialog-settings-category-file-operations-verify = 検証
 settings-file-operations-description = コピーと移動でアクセス権（NTFS のアクセス許可）をどう扱うかを選びます。既定はどちらも Windows と同じ扱いです。設定を変えると、転送し終えたあとで運んだ項目のアクセス許可を書き換えます。効くのは同じドライブのローカルフォルダーどうしだけで、クラウドやネットワーク上の場所では無視されます。
 settings-file-operations-copy-acl-label = コピー先・複製先のアクセス権
 settings-file-operations-copy-acl-inherit = 運び先フォルダーから継承する（Windows と同じ）
@@ -1949,6 +1952,8 @@ settings-timestamps-tolerance-label = 更新日時の許容誤差（秒）
 settings-timestamps-tolerance-description = 更新日時の差がこの秒数以内なら「同じ日時」として扱います。空欄なら 2 秒、0 で厳密に比べます。USB メモリ（FAT / exFAT）や書庫の中は日時を 2 秒きざみでしか持てず、クラウドとの往復でも秒未満が丸められるため、中身が同じファイルでも毎回「新しい」と出てしまうのを防ぎます。効くのは「フォルダー比較でマーク」「フォルダーの同期」「上書き確認ダイアログの新しい方の印」で、無人モードの「新しい方を残す」には効きません。
 settings-parallel-check = 関係のないドライブどうしの操作を同時に実行する
 settings-parallel-description = オンにすると、コピー・移動・複製・圧縮・展開のうち、出所も宛先も互いに別のドライブ（またはネットワーク共有・クラウドのアカウント）にあるものを同時に実行します。同じドライブに触れる操作は今までどおり順番に実行されます。SSD どうしやネットワーク越しでは速くなることがありますが、HDD では読み書きヘッドの移動が増えてかえって遅くなるため、既定ではオフです。ドライブの種類は自動では判別しません。
+settings-verify-check = コピー後に検証する（既定）
+settings-verify-description = コピーが終わった後で、出所と宛先を読み直して SHA-256 で照合します。一致しなかった項目は、完了時に表示される一覧に出ます。宛先入力ダイアログで、1 回ごとにオン・オフを切り替えられます。時間はおおむね読み直しの分だけ増えるため、既定ではオフです。移動は検証しません。
 dialog-settings-category-confirm-automation = 確認と自動化
 dialog-settings-category-confirm-before = 操作前の確認
 dialog-settings-category-confirm-unattended = 無人モード
@@ -2391,6 +2396,7 @@ seafile-error-encrypted-library = 暗号化ライブラリ「{ $name }」は開�
 # 転送で運ばれなかった項目の一覧（#1904）。コピーと移動で見出しを分けるのは、
 # 移動では「運ばれなかった＝出所に残っている」という含みが増えるため。
 transfer-report-title-copy = コピーされなかった項目
+transfer-report-title-copy-verify = コピー・検証で問題のあった項目
 transfer-report-title-move = 移動されなかった項目
 transfer-report-col-name = 名前
 # 出所には親フォルダーを出す。一覧にはトップレベル以外（配下の葉）も並ぶため、
@@ -2401,7 +2407,11 @@ transfer-report-reason-skipped = スキップ
 transfer-report-reason-failed = 失敗
 # 「運ばれたかどうかが分からない」。スキップと畳まないのは、こちらが断定できないため。
 transfer-report-reason-unknown = 不明
+transfer-report-reason-verify-mismatch = 検証で不一致
+transfer-report-reason-verify-unreadable = 検証できず
+transfer-report-reason-not-verified = 未検証（サーバー内コピー）
 transfer-report-summary = { $count } 件が運ばれませんでした。再試行する項目にチェックを付けてください。
+transfer-report-summary-verify = { $count } 件に問題がありました。再試行する項目にチェックを付けてください。
 transfer-report-retry = 再試行(&R)
 # シェルへ渡す前に外した／渡せなかった項目の理由。
 transfer-report-detail-not-queued = 転送を開始できませんでした
@@ -2499,4 +2509,5 @@ job-list-outcome-incomplete = 一部未転送
 job-list-outcome-failed = 失敗
 job-list-outcome-cancelled = 中止
 job-list-detail-unfinished = 運ばれなかった項目（{ $count } 件）:
+job-list-detail-unfinished-verify = コピー・検証で問題のあった項目（{ $count } 件）:
 job-list-detail-more = … ほか { $count } 件

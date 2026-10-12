@@ -1135,6 +1135,8 @@ impl FileOperationController {
                 sources: sources.clone(),
                 dest: dest.clone(),
                 dest_fs: dest_fs.clone(),
+                // 移動は検証しない（`request_move_items` が捨てる）ので、控えも偽にそろえる。
+                verify: !is_move && policy.verify,
             };
         // 出所 FS も宛先での配置も、**ジョブへ渡すのと同じ項目列**から導く（#1644 / #1645）。
         let pending =
@@ -4950,6 +4952,8 @@ impl FileOperationController {
                 &current_path,
                 policy.unattended,
                 rename_from.as_deref(),
+                // 検証の行はコピーにだけ出す。初期値は設定から解いた方針（#1387）。
+                (!is_move).then_some(policy.verify),
                 ctx.history,
                 ctx.font,
                 ctx.history_manager,
@@ -4968,6 +4972,7 @@ impl FileOperationController {
             dest: dest_path_str,
             policy: chosen_policy,
             new_name,
+            verify: chosen_verify,
         }) = answer
         else {
             LayoutController::restore_focus(state);
@@ -4975,6 +4980,10 @@ impl FileOperationController {
         };
         // ダイアログで選ばれた方針をこの転送にだけ効かせる（#2017）。
         policy.unattended = chosen_policy;
+        // 「コピー後に検証」も同様にこの転送だけ（行が無い移動では `None` で、方針のまま）。
+        if let Some(verify) = chosen_verify {
+            policy.verify = verify;
+        }
         // 名前欄の答えを項目列へ写す（#1473）。名前にできない綴りなら投入しない。
         let typed_name = new_name.clone().unwrap_or_default();
         let Some(sources) = Self::renamed_sources(sources, rename_from.as_deref(), new_name) else {

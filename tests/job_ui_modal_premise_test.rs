@@ -67,9 +67,11 @@ const JOB_TRAIT: &str = "FileJob";
 /// 製品コードにある `ctx.ui` の参照の**件数**（陽性対照, #1411）。型の集合とは別に固定する。
 ///
 /// 1 型 1 件ではない——`CopyJob` / `MoveJob` は `ConflictResolver`（上書き確認）と
-/// `JobArchivePassword`（書庫から外へ運ぶときの鍵の調達先、#2187）の 2 件ずつ持つ。
-/// `ExtractJob` / `SyncApplyJob` / `CreateLinksJob` / `DiffFetchJob` は 1 件ずつ。
-const KNOWN_USE_COUNT: usize = 8;
+/// `JobArchivePassword`（書庫から外へ運ぶときの鍵の調達先、#2187）の 2 件ずつ持ち、
+/// `CopyJob` はさらにコピー後の検証（#1387）で出所の書庫を読み直すための `JobArchivePassword`
+/// をもう 1 件持つ（計 3 件）。`ExtractJob` / `SyncApplyJob` / `CreateLinksJob` / `DiffFetchJob`
+/// は 1 件ずつ。
+const KNOWN_USE_COUNT: usize = 9;
 
 /// `ctx.ui` の参照 1 件。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

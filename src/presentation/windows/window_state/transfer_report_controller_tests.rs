@@ -28,6 +28,9 @@ fn labels() -> ReportLabels<'static> {
         skipped: "スキップ",
         failed: "失敗",
         unknown: "不明",
+        mismatch: "不一致",
+        unreadable: "検証できず",
+        not_verified: "未検証",
     }
 }
 
@@ -62,6 +65,30 @@ fn failed(path: &str, detail: &str) -> UnfinishedItem {
     )
 }
 
+/// 検証の 3 種別はどれも「検証の行」で、見出しを切り替える根拠になる。取りこぼし系
+/// （`Skipped` / `Failed` / `Unknown`）だけなら従来の見出しのまま。
+///
+/// 落ちる条件: 3 種別のどれかを数え落とす、または取りこぼし系を検証の行と数える。
+#[test]
+fn has_verify_rows_is_true_for_each_verify_kind_only() {
+    let item = |kind| UnfinishedItem::from_path(PathBuf::from("C:\\a.txt"), kind);
+    for kind in [
+        UnfinishedKind::VerifyMismatch,
+        UnfinishedKind::VerifyUnreadable {
+            detail: FailureDetail::Raw("x".to_string()),
+        },
+        UnfinishedKind::NotVerified,
+    ] {
+        assert!(has_verify_rows(&[skipped("C:\\b.txt"), item(kind)]));
+    }
+    assert!(!has_verify_rows(&[
+        skipped("C:\\a.txt"),
+        failed("C:\\b.txt", "d"),
+        item(UnfinishedKind::Unknown),
+    ]));
+    assert!(!has_verify_rows(&[]));
+}
+
 // ─── 行の組み立て ────────────────────────────────────────────────────────
 
 /// 名前と**出所の親フォルダー**が別々の列に出る。名前だけだと、同名の葉が複数並んだときに
@@ -92,6 +119,7 @@ fn the_name_comes_from_the_item_not_from_the_path() {
         top_src: PathBuf::from("gdrive://1A2b3C4d5E"),
         rel_dir: Vec::new(),
         kind: UnfinishedKind::Skipped,
+        landed_name: None,
     };
     let rows = rows_of(&[item]);
     assert_eq!(
@@ -110,6 +138,7 @@ fn a_flat_id_source_has_no_meaningful_location() {
         top_src: PathBuf::from("gdrive://1A2b3C4d5E"),
         rel_dir: Vec::new(),
         kind: UnfinishedKind::Skipped,
+        landed_name: None,
     };
     let rows = rows_of(&[item]);
     assert_eq!(
@@ -226,6 +255,7 @@ fn descendant(top_src: &str, rel: &[&str], src: &str) -> UnfinishedItem {
         rel_dir: rel.iter().map(|s| (*s).to_string()).collect(),
         src,
         kind: UnfinishedKind::Skipped,
+        landed_name: None,
     }
 }
 
@@ -244,6 +274,31 @@ fn a_top_level_item_retries_with_no_relative_dir() {
     );
 }
 
+/// 検証で問題になった行（#1387）の再試行は、宛先で実際に名乗っている名前へ向ける。
+///
+/// 「両方残す」で `a~1.txt` に着地したファイルを元の名前 `a.txt` で再投入すると、残した既存の
+/// `a.txt` を上書きする。`landed_name` を無視する変異で落ちる。`None` の行は従来どおり
+/// 名前を指定しない（`a_top_level_item_retries_with_no_relative_dir` ほかが守る）。
+#[test]
+fn retry_targets_the_landed_name_of_a_verify_row() {
+    let submitted = vec![top(r"C:\src\a.txt")];
+    let mut landed = UnfinishedItem::from_path(
+        PathBuf::from(r"C:\src\a.txt"),
+        UnfinishedKind::VerifyMismatch,
+    );
+    landed.landed_name = Some("a~1.txt".to_string());
+    let plain = UnfinishedItem::from_path(
+        PathBuf::from(r"C:\src\a.txt"),
+        UnfinishedKind::VerifyMismatch,
+    );
+
+    let out = retry(&submitted, &[landed, plain]);
+
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].dest_name.as_deref(), Some("a~1.txt"));
+    assert_eq!(out[1].dest_name, None);
+}
+
 /// **再試行の名前も一覧の行から取る。** パスから導くと、フラット id 系で宛先に
 /// `1A2b3C…` という名前のファイルができる。
 #[test]
@@ -256,6 +311,7 @@ fn the_retry_name_comes_from_the_item_not_from_the_path() {
         top_src: PathBuf::from("gdrive://PARENT"),
         rel_dir: Vec::new(),
         kind: UnfinishedKind::Skipped,
+        landed_name: None,
     };
     let out = retry(&[submitted_top], &[item]);
     assert_eq!(out.len(), 1);
@@ -289,6 +345,7 @@ fn a_flat_id_descendant_still_finds_its_owner() {
         top_src: PathBuf::from("gdrive://PARENT"),
         rel_dir: vec!["box".to_string()],
         kind: UnfinishedKind::Skipped,
+        landed_name: None,
     };
     let out = retry(&[submitted_top], &[item]);
     assert_eq!(
@@ -366,6 +423,7 @@ fn retrying_a_masked_top_folder_does_not_double_its_name() {
         top_src: PathBuf::from(r"C:\src\A"),
         rel_dir: Vec::new(),
         kind: UnfinishedKind::Skipped,
+        landed_name: None,
     };
     let out = retry(&[src], &[item]);
     assert_eq!(out.len(), 1);

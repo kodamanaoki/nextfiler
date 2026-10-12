@@ -33,6 +33,7 @@ pub mod shell_action;
 mod shell_action_delete_probe;
 pub mod total_bytes;
 pub mod transfer;
+mod unbuffered_read;
 // `IFileOperation` が項目ごとの成否をどこまで名乗るかを実際に測るライブ検証
 // （`#[ignore]`、CI 非対象。#1904）。
 #[cfg(test)]
@@ -196,6 +197,12 @@ impl FileSystem for LocalFileSystem {
     fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         let file = std::fs::File::open(crud::resolved_item_path(path)).map_err(AppError::Io)?;
         Ok(Box::new(file))
+    }
+
+    /// キャッシュを迂回して読む（#1387。[`unbuffered_read`] を参照）。パスの解決は
+    /// [`open_read`](Self::open_read) と同じ入口を通す——異常名で隣を読まないため。
+    fn open_read_for_verify(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        unbuffered_read::open(&crud::resolved_item_path(path)).map_err(AppError::Io)
     }
 
     fn file_identity(&self, path: &Path) -> Option<crate::domain::file_system::FileIdentity> {
@@ -484,6 +491,7 @@ impl WritableFileSystem for LocalFileSystem {
             progress_callback,
             cancellation_token,
             transfer::ConflictHandling::of(conflict),
+            false,
         );
         result.map(|()| outcome.dests)
     }
@@ -505,6 +513,7 @@ impl WritableFileSystem for LocalFileSystem {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+        collect_verify_pairs: bool,
     ) -> (NativeCopyOutcome, Result<(), AppError>) {
         copy_items_with_logging(
             srcs,
@@ -514,6 +523,7 @@ impl WritableFileSystem for LocalFileSystem {
             progress_callback,
             cancellation_token,
             transfer::ConflictHandling::of(conflict),
+            collect_verify_pairs,
         )
     }
 
@@ -785,6 +795,7 @@ fn delete_items_permanently_with_logging(
     (outcome, result)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_items_with_logging(
     srcs: &[PathBuf],
     dest_names: Option<&[Option<String>]>,
@@ -793,6 +804,7 @@ fn copy_items_with_logging(
     progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     handling: transfer::ConflictHandling,
+    collect_verify_pairs: bool,
 ) -> (NativeCopyOutcome, Result<(), AppError>) {
     log::info!(
         "LocalFileSystem::copy_items: srcs={:?}, dest={:?}",
@@ -807,6 +819,7 @@ fn copy_items_with_logging(
         progress_callback,
         cancellation_token,
         handling,
+        collect_verify_pairs,
     );
     match &result {
         Ok(()) => log::info!("LocalFileSystem::copy_items: Success"),

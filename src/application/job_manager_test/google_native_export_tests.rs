@@ -215,6 +215,7 @@ fn run_copy_watching_progress(
         &mut conflict,
         false,
         None,
+        None,
     );
     CopyRun {
         outcomes,
@@ -386,6 +387,7 @@ fn a_flat_id_destination_also_resolves_the_exported_name() {
         None,
         &mut conflict,
         false,
+        None,
         None,
     );
 
@@ -722,6 +724,7 @@ fn a_skipped_descendant_outranks_a_conversion() {
         &mut conflict,
         false,
         None,
+        None,
     );
 
     assert!(result.is_ok(), "{result:?}");
@@ -759,6 +762,7 @@ fn an_item_carried_as_is_stays_a_full_copy() {
         None,
         &mut conflict,
         false,
+        None,
         None,
     );
 
@@ -913,6 +917,7 @@ fn the_conflict_is_detected_against_the_configured_name_on_a_flat_id_destination
         &mut conflict,
         false,
         None,
+        None,
     );
 
     assert!(result.is_ok(), "{result:?}");
@@ -949,4 +954,48 @@ fn keep_both_numbers_the_configured_name_before_its_extension() {
         Some(EXPORTED.to_vec()),
         "採番は選んだ形式の拡張子の手前に入ること"
     );
+}
+
+/// **変換して書き出した項目は、コピー後の検証の対象に積まれない**（#1387）。
+///
+/// 書き出した `.docx` は出所のバイト列と比べられない。積むと、検証が必ず「不一致」を
+/// 報せる。変換の項目も積む変異で落ちる。そのまま運んだ項目は積まれる（空にする変異との区別）。
+#[test]
+fn streaming_copy_does_not_collect_converted_items() {
+    let inner = Arc::new(MockFileSystem::new(vec!["gdrive://DOC", "gdrive://BIN"]));
+    inner.set_item_name(PathBuf::from("gdrive://DOC"), "メモ");
+    inner.set_item_name(PathBuf::from("gdrive://BIN"), "写真.jpg");
+    inner.set_read_data(PathBuf::from("gdrive://BIN"), b"jpeg".to_vec());
+    let src = Arc::new(DriveMockFs::new(inner).with_native(
+        "gdrive://DOC",
+        GoogleNativeKind::Document,
+        EXPORTED,
+    ));
+    let src_fs: Arc<dyn FileSystem> = src.clone();
+    let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest"]));
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, true);
+    let cell = std::cell::RefCell::new(Vec::new());
+    let (_outcomes, _unfinished, result) = cross_fs_copy_items(
+        vec![PathBuf::from("gdrive://DOC"), PathBuf::from("gdrive://BIN")],
+        None,
+        None,
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &no_op_progress,
+        None,
+        &mut conflict,
+        false,
+        None,
+        Some(&cell),
+    );
+    assert!(result.is_ok(), "{result:?}");
+
+    let pairs = cell.into_inner();
+    assert_eq!(pairs.len(), 1, "運んだ BIN だけが積まれる: {pairs:?}");
+    assert_eq!(pairs[0].src, PathBuf::from("gdrive://BIN"));
+    assert_eq!(pairs[0].dest, PathBuf::from("C:\\dest\\写真.jpg"));
 }

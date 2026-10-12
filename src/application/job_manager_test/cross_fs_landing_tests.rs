@@ -80,6 +80,7 @@ fn copy_outcomes(
         &mut conflict,
         false,
         None,
+        None,
     );
     assert!(result.is_ok(), "コピーが失敗した: {result:?}");
     outcomes

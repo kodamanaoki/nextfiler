@@ -2351,6 +2351,8 @@ pub struct CopyJob {
     /// 更新日時を「同時刻」とみなす許容差（#1485）。上書き確認ダイアログの「新しい」印に効く。
     /// 無人モードの「新しい方を残す」は**これを見ない**（`domain::job_ui::keep_newer` 参照）。
     pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
+    /// コピー後に出所と宛先を読み直して照合するか（#1387）。
+    pub verify: bool,
 }
 
 impl FileJob for CopyJob {
@@ -2422,6 +2424,9 @@ impl FileJob for CopyJob {
         // 階層再現（#1645）で作った中間フォルダーの作成先キャッシュ。ジョブ全体で共有し、
         // 共通プレフィックスを 1 回だけ作る。
         let mut dir_cache = std::collections::HashMap::new();
+        // コピー後の検証（#1387）の対象。グループごとに、実際に書かれたファイルの対を集める。
+        // クロージャの外で持つので、転送が途中で失敗しても運べたぶんは残る。
+        let mut verify_targets: Vec<crate::application::copy_verify::VerifyTargets> = Vec::new();
 
         // 途中失敗しても完了済みの宛先を Undo 基盤へ運べるよう、結果に関わらず最後に
         // `undo.finish()` を通す（#544）。`?` で早期 return すると finish を飛ばして部分成果を
@@ -2471,6 +2476,7 @@ impl FileJob for CopyJob {
                                 &mut conflict,
                                 Some(ctx.progress),
                                 Some(ctx.cancellation_token),
+                                self.verify,
                             )
                         })
                         .unwrap_or_else(|| {
@@ -2480,8 +2486,56 @@ impl FileJob for CopyJob {
                         dests,
                         reproduced_dir_times,
                         unfinished: not_transferred,
+                        verify_pairs,
+                        server_copied,
                     } = outcome;
                     unfinished.extend(not_transferred);
+                    // コピー後の検証の対象（#1387）。着地を名指せない転送（サーバー内コピー）は
+                    // 「未検証」として報せる。
+                    // - `Some(list)`: FS が控えた**実際に送った項目だけ**。衝突でスキップした
+                    //   項目まで積むと、運んでいないものが問題の行になる。転送が途中で失敗しても
+                    //   送れた分は報せる（`res` の成否は問わない）。
+                    // - `None`: 控えない FS。安全側に倒し、転送が成功したなら `paths` 全件を
+                    //   「未検証」にする（スキップも含むが、黙って成功させるよりよい）。`Err` なら
+                    //   積まない——転送前の失敗も `None` を返すので送った分と区別できない。
+                    if self.verify {
+                        match verify_pairs {
+                            Some(pairs) => verify_targets.push(
+                                crate::application::copy_verify::VerifyTargets::Pairs {
+                                    src_fs: src_fs.clone(),
+                                    pairs,
+                                },
+                            ),
+                            None => {
+                                let (srcs, names): (Vec<PathBuf>, Vec<String>) = match server_copied
+                                {
+                                    Some(list) => {
+                                        // 表示名は `paths` と同じ並びの `names` から位置で引く。
+                                        let names = list
+                                            .iter()
+                                            .filter_map(|c| {
+                                                paths
+                                                    .iter()
+                                                    .position(|p| p == c)
+                                                    .map(|i| names[i].clone())
+                                            })
+                                            .collect();
+                                        (list, names)
+                                    }
+                                    None if res.is_ok() => (paths.clone(), names.clone()),
+                                    None => (Vec::new(), Vec::new()),
+                                };
+                                if !srcs.is_empty() {
+                                    verify_targets.push(
+                                        crate::application::copy_verify::VerifyTargets::NotVerifiable {
+                                            srcs,
+                                            names,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
                     // アクセス権の調整（#1583）は**転送し終えた実績に対して**行う。転送が
                     // 途中で失敗していても、運べたぶんの宛先はもう存在するので同じ扱い。
                     let (_snapshots, acl_res) =
@@ -2512,6 +2566,7 @@ impl FileJob for CopyJob {
                         crate::application::archive_password::JobArchivePassword::new(store, ctx.ui)
                     });
                     let src_fs_for_undo = src_fs.clone();
+                    let verify_cell = std::cell::RefCell::new(Vec::new());
                     let (outcomes, not_transferred, res) = cross_fs_copy_items(
                         paths,
                         Some(&names),
@@ -2526,9 +2581,19 @@ impl FileJob for CopyJob {
                         password_source
                             .as_ref()
                             .map(|s| s as &dyn crate::domain::file_system::ArchivePasswordSource),
+                        self.verify.then_some(&verify_cell),
                     );
                     undo.add_streaming(&src_fs_for_undo, &outcomes);
                     unfinished.extend(not_transferred);
+                    // 失敗したグループでも、そこまでに書いた対は `res?` より前に積む。
+                    if self.verify {
+                        verify_targets.push(
+                            crate::application::copy_verify::VerifyTargets::Pairs {
+                                src_fs: src_fs_for_undo,
+                                pairs: verify_cell.into_inner(),
+                            },
+                        );
+                    }
                     res?;
                 }
             }
@@ -2536,6 +2601,30 @@ impl FileJob for CopyJob {
         })();
 
         undo.finish(&conflict, ctx);
+        // コピー後の検証（#1387）。**転送の後**、運べたぶんに対して行う。転送が途中で失敗して
+        // いても、書けたファイルは比べる（失敗はそれ自体が一覧と結果で報される）。キャンセル
+        // されたなら検証もしない——利用者は止めたかった。
+        //
+        // 検証のキャンセルはジョブのキャンセルとして返す。Undo の記録は上の `finish` で既に
+        // 済んでいるので、運んだものは取り消せるまま残る。
+        let result = if self.verify && !matches!(result, Err(AppError::OperationCancelled)) {
+            let password_source = ctx.archive_password.map(|store| {
+                crate::application::archive_password::JobArchivePassword::new(store, ctx.ui)
+            });
+            let (issues, verify_res) = crate::application::copy_verify::verify_targets(
+                verify_targets,
+                self.dest_fs.as_ref(),
+                password_source
+                    .as_ref()
+                    .map(|s| s as &dyn crate::domain::file_system::ArchivePasswordSource),
+                Some(ctx.cancellation_token),
+                ctx.progress,
+            );
+            unfinished.extend(issues);
+            result.and(verify_res)
+        } else {
+            result
+        };
         // 一覧は Undo の記録とは**別の枠**へ書く（#1904）。`undo.finish` は上書きが 1 件でも
         // あれば記録を落とすが、一覧はそういう転送でこそ出す必要がある。
         //
@@ -2727,6 +2816,8 @@ impl FileJob for MoveJob {
                         password_source
                             .as_ref()
                             .map(|s| s as &dyn crate::domain::file_system::ArchivePasswordSource),
+                        // 移動は検証しない（#1387）。
+                        None,
                     );
 
                     undo.add_streaming(&src_fs, &outcomes);
@@ -4432,6 +4523,8 @@ impl SyncApplyJob {
                     // `file_operations.preserve_dir_timestamps`（#1486）の対象外。
                     false,
                     // フォルダー同期は #2187 の対象外（尋ねない・現状維持）。
+                    None,
+                    // フォルダー同期は検証しない（#1387）。
                     None,
                 );
                 res?;
@@ -6555,6 +6648,7 @@ mod unattended_descend_undo_tests {
             dest: dest.clone(),
             dest_fs: fs.clone(),
             hwnd: None,
+            verify: false,
         });
         assert!(
             dest.join("d").join("x.txt").exists(),

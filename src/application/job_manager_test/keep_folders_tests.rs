@@ -283,6 +283,7 @@ fn copy_places_items_under_their_own_location() {
         dest: PathBuf::from("D:\\out"),
         dest_fs: fs_dyn.clone(),
         hwnd: None,
+        verify: false,
     };
     run_job(job).expect("コピーは成功するべき");
 
@@ -321,6 +322,7 @@ fn copy_places_items_without_a_location_directly_under_the_destination() {
         dest: PathBuf::from("D:\\out"),
         dest_fs: fs_dyn.clone(),
         hwnd: None,
+        verify: false,
     };
     run_job(job).expect("コピーは成功するべき");
 
@@ -409,6 +411,7 @@ fn a_rel_dir_split_stays_reversible_within_one_filesystem() {
         dest: PathBuf::from("D:\\out"),
         dest_fs: fs_dyn.clone(),
         hwnd: None,
+        verify: false,
     };
     let (res, undo) = run_job_capture(job);
     res.expect("コピーは成功するべき");
@@ -458,6 +461,7 @@ fn a_transfer_across_two_filesystems_stays_irreversible() {
         dest: PathBuf::from("D:\\out"),
         dest_fs: one_dyn.clone(),
         hwnd: None,
+        verify: false,
     };
     let (res, undo) = run_job_capture(job);
     res.expect("コピーは成功するべき");
@@ -481,6 +485,7 @@ fn transfer_without_rel_dirs_is_unchanged() {
         dest: PathBuf::from("D:\\out"),
         dest_fs: fs_dyn.clone(),
         hwnd: None,
+        verify: false,
     };
     run_job(job).expect("コピーは成功するべき");
 

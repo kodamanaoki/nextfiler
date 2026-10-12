@@ -1162,6 +1162,48 @@ fn copy_items_skip_leaves_destination_untouched() {
     assert!(!conflict.overwrote());
 }
 
+/// コピー後の検証（#1387）の「未検証」の材料は、**実際に送った項目だけ**。衝突でスキップした
+/// 項目まで入れると、運んでいないものが問題の行になる。
+///
+/// 全件を入れる変異で落ちる（`a.txt` がスキップされても `server_copied` に載る）。
+#[test]
+fn copied_items_exclude_skipped_conflicts() {
+    let mut server = Server::new();
+    // a.txt は宛先に居る＝スキップ。b.txt は居ない＝送る。
+    let _a_dest = conflict_probe(&mut server, "/Dest/a.txt", 2);
+    let _a_src = conflict_probe(&mut server, "/Src/a.txt", 9);
+    let _b_dest = no_conflict_probe(&mut server, "/Dest/b.txt");
+    let copy = server
+        .mock("POST", "/files/copy_v2")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "from_path": "/Src/b.txt",
+            "to_path": "/Dest/b.txt",
+        })))
+        .with_status(200)
+        .with_body(r#"{"metadata":{".tag":"file","name":"b.txt","path_display":"/Dest/b.txt"}}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui = crate::tests::mocks::FixedChoiceDelegate(OverwriteChoice::Skip);
+    let mut conflict = ConflictResolver::new(&ui, true);
+    let (outcome, res) = fs.copy_items_partial(
+        &[home_url("Src/a.txt"), home_url("Src/b.txt")],
+        None,
+        None,
+        &home_url("Dest"),
+        None,
+        &mut conflict,
+        None,
+        None,
+        true,
+    );
+
+    assert!(res.is_ok(), "{res:?}");
+    copy.assert();
+    assert_eq!(outcome.server_copied, Some(vec![home_url("Src/b.txt")]));
+}
+
 /// 「キャンセル」は操作全体を `OperationCancelled` で止める。
 #[test]
 fn copy_items_cancel_aborts_operation() {

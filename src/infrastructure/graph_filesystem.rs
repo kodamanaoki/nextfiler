@@ -14,8 +14,9 @@ use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::RelativeLocation;
 use crate::domain::file_system::{
-    ByteProgressScope, FileItem, FileSystem, FileType, ListingSink, ProgressInfo,
-    SearchableFileSystem, TransferDest, TrashedItem, WebOpenableFileSystem, WritableFileSystem,
+    ByteProgressScope, FileItem, FileSystem, FileType, ListingSink, NativeCopyOutcome,
+    ProgressInfo, SearchableFileSystem, TransferDest, TrashedItem, WebOpenableFileSystem,
+    WritableFileSystem, split_transfer_result,
 };
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::SearchQuery;
@@ -1158,6 +1159,99 @@ impl<P: GraphProvider> GraphFileSystem<P> {
 
         Ok(())
     }
+
+    /// `copy_items` の本体。実際に送った（スキップでない）項目の出所を `sent` へ控える（#1387）。
+    /// 途中で `Err` になっても、それまでの控えは残る。
+    #[allow(clippy::too_many_arguments)]
+    fn copy_items_recording(
+        &self,
+        srcs: &[PathBuf],
+        dest_names: Option<&[Option<String>]>,
+        dest: &Path,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+        sent: &mut Vec<PathBuf>,
+    ) -> Result<Vec<TransferDest>, AppError> {
+        use crate::domain::job_ui::ConflictResolution;
+
+        let total = srcs.len();
+
+        // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。
+        block_on_async(async {
+            for (i, src) in srcs.iter().enumerate() {
+                check_cancellation(cancellation_token)?;
+
+                let src_name = src
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                // 宛先で名乗る名前（#1479）。**衝突を見に行くのはこちらの名前**——出所の名前で
+                // 探すと、集中複写で置く名前とは別の項目の有無を尋ねることになる。
+                let item_name = crate::domain::file_system::dest_name_at(dest_names, i, &src_name);
+
+                let target_path = join_child(dest, &item_name);
+
+                // block_on_async のネストを避けるため get_item_async を直接 await する。
+                // 存在確認に `exists_async` ではなく `get_item_async` を使うのは、同じ 1 往復で
+                // **宛先が フォルダーか** まで分かるから（下の上書き可否判定に要る）。取得失敗は
+                // 従来の `exists_async(..).unwrap_or(false)` と同じく「無い」として扱う。
+                let existing = self.get_item_async(&target_path).await.ok();
+
+                // 上書きは「同名が実在し、ユーザーが上書きを選んだ」ときだけ。この判定を
+                // そのまま Graph の conflictBehavior へ渡す（#1102）。
+                let mut overwrite = false;
+                // 「両方残す」で付ける別名（#801）。競合していないときは `None` のまま。
+                let mut new_name: Option<String> = None;
+                if let Some(existing) = &existing {
+                    let info = self
+                        .conflict_info_for(conflict, src, &item_name, existing)
+                        .await;
+                    match conflict.resolve(&info) {
+                        ConflictResolution::Overwrite => overwrite = true,
+                        ConflictResolution::KeepBoth => {
+                            new_name = Some(self.keep_both_name_async(dest, &item_name).await?);
+                        }
+                        ConflictResolution::Skip => continue,
+                        ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
+                    }
+                    // Graph が上書きコピーを実行できない組み合わせは、投げる前に落とす（#1102）。
+                    // どちらも「頼んでも必ず失敗する」ので、無駄な往復と生の API エラー
+                    // （`overwrite is not supported for folders.` / `nameAlreadyExists`）を
+                    // ユーザーに見せる代わりに、理由の分かるエラーにする。
+                    //
+                    // - `replace` はファイル専用。**フォルダーの衝突は `fail` 扱い**になる。
+                    // - `conflictBehavior` 自体が OneDrive Consumer では非対応。
+                    if overwrite
+                        && (existing.is_dir() || !self.provider.supports_conflict_behavior())
+                    {
+                        return Err(AppError::OverwriteUnsupported(item_name));
+                    }
+                }
+
+                // 「両方残す」の別名が無くても、宛先名が出所と違えば付け直す（#1479）。
+                let new_name = new_name.or_else(|| {
+                    crate::domain::file_system::dest_rename_at(dest_names, i, &src_name)
+                });
+
+                self.copy_item_async(
+                    src,
+                    dest,
+                    new_name.as_deref(),
+                    progress_callback,
+                    cancellation_token,
+                    total,
+                    i,
+                    overwrite,
+                )
+                .await?;
+                sent.push(src.clone());
+            }
+            Ok(())
+        })?
+        .map(|()| Vec::new())
+    }
 }
 
 // ─── FileSystem 実装 ─────────────────────────────────────────────────────
@@ -1540,83 +1634,47 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        use crate::domain::job_ui::ConflictResolution;
+        self.copy_items_recording(
+            srcs,
+            dest_names,
+            dest,
+            conflict,
+            progress_callback,
+            cancellation_token,
+            &mut Vec::new(),
+        )
+    }
 
-        let total = srcs.len();
-
-        // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。
-        block_on_async(async {
-            for (i, src) in srcs.iter().enumerate() {
-                check_cancellation(cancellation_token)?;
-
-                let src_name = src
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                // 宛先で名乗る名前（#1479）。**衝突を見に行くのはこちらの名前**——出所の名前で
-                // 探すと、集中複写で置く名前とは別の項目の有無を尋ねることになる。
-                let item_name = crate::domain::file_system::dest_name_at(dest_names, i, &src_name);
-
-                let target_path = join_child(dest, &item_name);
-
-                // block_on_async のネストを避けるため get_item_async を直接 await する。
-                // 存在確認に `exists_async` ではなく `get_item_async` を使うのは、同じ 1 往復で
-                // **宛先が フォルダーか** まで分かるから（下の上書き可否判定に要る）。取得失敗は
-                // 従来の `exists_async(..).unwrap_or(false)` と同じく「無い」として扱う。
-                let existing = self.get_item_async(&target_path).await.ok();
-
-                // 上書きは「同名が実在し、ユーザーが上書きを選んだ」ときだけ。この判定を
-                // そのまま Graph の conflictBehavior へ渡す（#1102）。
-                let mut overwrite = false;
-                // 「両方残す」で付ける別名（#801）。競合していないときは `None` のまま。
-                let mut new_name: Option<String> = None;
-                if let Some(existing) = &existing {
-                    let info = self
-                        .conflict_info_for(conflict, src, &item_name, existing)
-                        .await;
-                    match conflict.resolve(&info) {
-                        ConflictResolution::Overwrite => overwrite = true,
-                        ConflictResolution::KeepBoth => {
-                            new_name = Some(self.keep_both_name_async(dest, &item_name).await?);
-                        }
-                        ConflictResolution::Skip => continue,
-                        ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
-                    }
-                    // Graph が上書きコピーを実行できない組み合わせは、投げる前に落とす（#1102）。
-                    // どちらも「頼んでも必ず失敗する」ので、無駄な往復と生の API エラー
-                    // （`overwrite is not supported for folders.` / `nameAlreadyExists`）を
-                    // ユーザーに見せる代わりに、理由の分かるエラーにする。
-                    //
-                    // - `replace` はファイル専用。**フォルダーの衝突は `fail` 扱い**になる。
-                    // - `conflictBehavior` 自体が OneDrive Consumer では非対応。
-                    if overwrite
-                        && (existing.is_dir() || !self.provider.supports_conflict_behavior())
-                    {
-                        return Err(AppError::OverwriteUnsupported(item_name));
-                    }
-                }
-
-                // 「両方残す」の別名が無くても、宛先名が出所と違えば付け直す（#1479）。
-                let new_name = new_name.or_else(|| {
-                    crate::domain::file_system::dest_rename_at(dest_names, i, &src_name)
-                });
-
-                self.copy_item_async(
-                    src,
-                    dest,
-                    new_name.as_deref(),
-                    progress_callback,
-                    cancellation_token,
-                    total,
-                    i,
-                    overwrite,
-                )
-                .await?;
-            }
-            Ok(())
-        })?
-        .map(|()| Vec::new())
+    fn copy_items_partial(
+        &self,
+        srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        dest_names: Option<&[Option<String>]>,
+        dest: &Path,
+        _owner: Option<isize>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+        _collect_verify_pairs: bool,
+    ) -> (NativeCopyOutcome, Result<(), AppError>) {
+        // 既定実装と同じ組み立てに、実際に送った項目の控えを足す（#1387）。
+        let mut sent = Vec::new();
+        let (dests, result) = split_transfer_result(self.copy_items_recording(
+            srcs,
+            dest_names,
+            dest,
+            conflict,
+            progress_callback,
+            cancellation_token,
+            &mut sent,
+        ));
+        (
+            NativeCopyOutcome {
+                server_copied: Some(sent),
+                ..NativeCopyOutcome::from_dests(dests)
+            },
+            result,
+        )
     }
 
     fn move_items(

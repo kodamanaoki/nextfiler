@@ -42,6 +42,10 @@ pub struct PendingTransferReport {
     /// 宛先。再投入は同じ場所へ向かう。
     pub dest: VirtualPath,
     pub dest_fs: Arc<dyn FileSystem>,
+    /// 元の転送がコピー後の検証（#1387）を伴ったか。再試行へ引き継ぐ——宛先入力ダイアログで
+    /// その 1 回だけ付けた検証は設定から解き直しても出てこないので、「検証で不一致」を直す
+    /// つもりの再試行が検証されないまま成功で終わる。
+    pub verify: bool,
 }
 
 /// 一覧に出す 1 行（#1904）。
@@ -63,11 +67,30 @@ pub struct ReportRow {
     pub src: PathBuf,
 }
 
+/// 一覧にコピー後の検証（#1387）の行が 1 件でもあるか。あれば見出しと要約を「コピーされなかった」
+/// から「コピー・検証で問題のあった項目」へ切り替える（運べたが一致しない行に前者は合わない）。
+pub fn has_verify_rows(unfinished: &[UnfinishedItem]) -> bool {
+    unfinished.iter().any(|item| {
+        matches!(
+            item.kind,
+            UnfinishedKind::VerifyMismatch
+                | UnfinishedKind::VerifyUnreadable { .. }
+                | UnfinishedKind::NotVerified
+        )
+    })
+}
+
 /// 一覧の理由の見出し（#1904）。文言の解決は呼び出し側が済ませて渡す。
 pub struct ReportLabels<'a> {
     pub skipped: &'a str,
     pub failed: &'a str,
     pub unknown: &'a str,
+    /// コピー後の検証（#1387）で中身が一致しなかった。
+    pub mismatch: &'a str,
+    /// コピー後の検証で読めず、比べられなかった。
+    pub unreadable: &'a str,
+    /// 着地を名指せない転送（サーバー内コピー）で、検証していない。
+    pub not_verified: &'a str,
 }
 
 /// [`UnfinishedItem`] の列を一覧の行へ落とす（#1904）。
@@ -89,6 +112,11 @@ pub fn report_rows(
                 UnfinishedKind::Skipped => (labels.skipped.to_string(), String::new()),
                 UnfinishedKind::Failed { detail } => (labels.failed.to_string(), detail_of(detail)),
                 UnfinishedKind::Unknown => (labels.unknown.to_string(), String::new()),
+                UnfinishedKind::VerifyMismatch => (labels.mismatch.to_string(), String::new()),
+                UnfinishedKind::VerifyUnreadable { detail } => {
+                    (labels.unreadable.to_string(), detail_of(detail))
+                }
+                UnfinishedKind::NotVerified => (labels.not_verified.to_string(), String::new()),
             };
             ReportRow {
                 // **名前はパスから導かない**（`UnfinishedItem::name` の規約）。フラット id 系
@@ -168,50 +196,62 @@ pub fn retry_sources(
     selected
         .iter()
         .filter_map(|item| {
-            // 突き合わせは**投入時トップレベルのパスの一致**だけ。実パス系でもフラット id 系
-            // でも同じ 1 本で成立する。
-            let owner = submitted.iter().find(|s| s.path == item.top_src)?;
-            match owner.descend {
-                Some(Descend::Flatten { separator }) => {
-                    return Some(descended_retry(item, owner, separator));
-                }
-                Some(Descend::Lift) if item.src == item.top_src => {
-                    return Some(TransferSource {
-                        path: item.src.clone(),
-                        name: item.name.clone(),
-                        fs: owner.fs.clone(),
-                        rel_dir: Vec::new(),
-                        dest_name: None,
-                        descend: Some(Descend::Lift),
-                        // 引き上げは配下の絞り込みを無視する（#2229）。
-                        subtree: None,
-                    });
-                }
-                _ => {}
+            let mut source = retry_source(submitted, item)?;
+            // 検証で問題になった行（#1387）は、宛先で実際に名乗っている名前へ書き直す。
+            // 元の名前で再投入すると「両方残す」で残した既存のほうを上書きしうる。
+            // どの分岐で組んだ項目にも効くよう、分岐ごとでなくここ 1 か所で行う。
+            if let Some(landed) = &item.landed_name {
+                source.dest_name = Some(landed.clone());
             }
-            let mut rel_dir = owner.rel_dir.clone();
-            rel_dir.extend(item.rel_dir.iter().cloned());
-            // 集中複写 / 集中移動（#1479）で畳んだ名前を引き継ぐのは**トップレベル項目
-            // 自身の再試行だけ**。配下の項目は自分の名前のままで、畳んだ器の名前は既に
-            // `item.rel_dir` の先頭に入っている（`copy_one_item` もローカルのネイティブ転送の
-            // `attribute_to_top_level` も、積むのは器が宛先で名乗っている名前。#2246）
-            // ——ここでも名前を畳むと二重に付く。
-            let dest_name = (item.src == item.top_src)
-                .then(|| owner.dest_name.clone())
-                .flatten();
-            Some(TransferSource {
+            Some(source)
+        })
+        .collect()
+}
+
+/// 行 1 件を再投入用の項目へ組む（`retry_sources` の分岐本体）。
+fn retry_source(submitted: &[TransferSource], item: &UnfinishedItem) -> Option<TransferSource> {
+    // 突き合わせは**投入時トップレベルのパスの一致**だけ。実パス系でもフラット id 系
+    // でも同じ 1 本で成立する。
+    let owner = submitted.iter().find(|s| s.path == item.top_src)?;
+    match owner.descend {
+        Some(Descend::Flatten { separator }) => {
+            return Some(descended_retry(item, owner, separator));
+        }
+        Some(Descend::Lift) if item.src == item.top_src => {
+            return Some(TransferSource {
                 path: item.src.clone(),
                 name: item.name.clone(),
                 fs: owner.fs.clone(),
-                rel_dir,
-                dest_name,
-                descend: None,
-                // 配下の絞り込み（#2229 / #1406）。行の器を再投入する経路なので、器に付いていた
-                // 条件をそのまま引き継ぐ——落とすと再試行だけが絞り込みの無い展開になる。
-                subtree: owner.subtree.clone(),
-            })
-        })
-        .collect()
+                rel_dir: Vec::new(),
+                dest_name: None,
+                descend: Some(Descend::Lift),
+                // 引き上げは配下の絞り込みを無視する（#2229）。
+                subtree: None,
+            });
+        }
+        _ => {}
+    }
+    let mut rel_dir = owner.rel_dir.clone();
+    rel_dir.extend(item.rel_dir.iter().cloned());
+    // 集中複写 / 集中移動（#1479）で畳んだ名前を引き継ぐのは**トップレベル項目
+    // 自身の再試行だけ**。配下の項目は自分の名前のままで、畳んだ器の名前は既に
+    // `item.rel_dir` の先頭に入っている（`copy_one_item` もローカルのネイティブ転送の
+    // `attribute_to_top_level` も、積むのは器が宛先で名乗っている名前。#2246）
+    // ——ここでも名前を畳むと二重に付く。
+    let dest_name = (item.src == item.top_src)
+        .then(|| owner.dest_name.clone())
+        .flatten();
+    Some(TransferSource {
+        path: item.src.clone(),
+        name: item.name.clone(),
+        fs: owner.fs.clone(),
+        rel_dir,
+        dest_name,
+        descend: None,
+        // 配下の絞り込み（#2229 / #1406）。行の器を再投入する経路なので、器に付いていた
+        // 条件をそのまま引き継ぐ——落とすと再試行だけが絞り込みの無い展開になる。
+        subtree: owner.subtree.clone(),
+    })
 }
 
 /// 降下集約（#1984）の起点から出た行を再投入用の項目へ組み直す。
@@ -346,6 +386,8 @@ impl TransferReportController {
                 state,
             );
         policy.unattended = None;
+        // 元の転送の検証を引き継ぐ（[`PendingTransferReport::verify`]）。設定でオンなら元から真。
+        policy.verify = pending.verify || policy.verify;
         // `undo_src_dir` は渡さない。一覧の行は配下の葉でもありうるので、move の戻し先は
         // **元の転送のそれとは限らない**——引き継ぐと、取り消しが選んでいない場所へ物を戻す。
         // 渡さなければその move は非可逆（`Opaque`）として記録される（#1644 で複数の親を含む

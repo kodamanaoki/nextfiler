@@ -693,11 +693,11 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         conflict: &mut crate::domain::job_ui::ConflictResolver<'_>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> (Vec<(PathBuf, SystemTime)>, Result<(), AppError>) {
+    ) -> CopyAllOutcome {
         let token = match self.get_token() {
             Ok(token) => token,
             // トークンが取れなかった＝1 件も運んでいない。
-            Err(e) => return (Vec::new(), Err(e)),
+            Err(e) => return (Vec::new(), Vec::new(), Err(e)),
         };
         let http = self.http(&token);
         let total = srcs.len();
@@ -714,6 +714,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             reproduced: Vec::new(),
             dir_times: Vec::new(),
             visited: Vec::new(),
+            server_copied: Vec::new(),
         };
         let result = async {
             for (i, src) in srcs.iter().enumerate() {
@@ -736,6 +737,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                         });
                         self.copy_item(&mut ctx, src, dest, new_name.as_deref(), &name)
                             .await?;
+                        ctx.server_copied.push(src.clone());
                     }
                     TransferPlan::Replace { temp, existing } => {
                         // 上書きは一時名で運び、後始末の改名で目的の名前へ据える。**運ぶ前に採った
@@ -746,13 +748,14 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                             .await?;
                         self.commit_replace(&http, dest, &temp, &existing, &dest_name, modified)
                             .await?;
+                        ctx.server_copied.push(src.clone());
                     }
                 }
             }
             Ok(())
         }
         .await;
-        (ctx.dir_times, result)
+        (ctx.dir_times, ctx.server_copied, result)
     }
 
     /// 転送 1 件ぶんのコピー。フォルダーを受け付けない provider ではここで階層を再現する（#1844）。
@@ -1411,7 +1414,18 @@ struct CopyCtx<'a> {
     /// 途中で `?` を返す腕は降ろさない。そこから先はこの操作自体が終わる（`copy_all` の
     /// ループも `?` で抜ける）ので、控えが残っていても誰も見ない。
     visited: Vec<PathBuf>,
+    /// 実際に送れたトップレベル項目の出所（衝突でスキップした項目は入らない。#1387）。
+    /// 途中で `Err` になっても、それまでの分は残して返す。
+    server_copied: Vec<PathBuf>,
 }
+
+/// [`RestCloudFileSystem::copy_all`] の戻り値。再現した器の `(実 id, 出所の日時)`・実際に送った
+/// トップレベル項目の出所・結果。
+type CopyAllOutcome = (
+    Vec<(PathBuf, SystemTime)>,
+    Vec<PathBuf>,
+    Result<(), AppError>,
+);
 
 impl CopyProgress<'_> {
     /// 1 項目ぶん進めて報告する。
@@ -1779,7 +1793,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
             progress_callback,
             cancellation_token,
         ))?
-        .1
+        .2
         .map(|()| Vec::new())
     }
 
@@ -1797,6 +1811,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
+        _collect_verify_pairs: bool,
     ) -> (NativeCopyOutcome, Result<(), AppError>) {
         match block_on_async(self.copy_all(
             srcs,
@@ -1809,7 +1824,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         )) {
             // ランタイムを起こせなかった＝1 件も運んでいない。
             Err(e) => (NativeCopyOutcome::default(), Err(e)),
-            Ok((reproduced_dir_times, result)) => (
+            Ok((reproduced_dir_times, server_copied, result)) => (
                 NativeCopyOutcome {
                     dests: Vec::new(),
                     reproduced_dir_times,
@@ -1817,6 +1832,10 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                     // 「全部運べた」ではなく「取れなかった」——`copy_all` の `Err` が
                     // 何が起きたかを語る唯一の口で、そこを一覧が肩代わりすることはない。
                     unfinished: Vec::new(),
+                    // サーバー内コピーはファイル単位の着地を名指せない（#1387）。
+                    verify_pairs: None,
+                    // 実際に送った項目だけ（スキップした項目は入らない）。
+                    server_copied: Some(server_copied),
                 },
                 result,
             ),
@@ -1887,6 +1906,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                 // 複製は `preserve_dir_timestamps`（#1486）の対象外——採っても渡す先が無い。
                 dir_times: Vec::new(),
                 visited: Vec::new(),
+                server_copied: Vec::new(),
             };
             let res = self
                 .copy_item(&mut ctx, src, parent, Some(new_name), new_name)
