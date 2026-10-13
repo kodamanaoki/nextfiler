@@ -513,7 +513,8 @@ impl S3Client {
     /// 空の `PutObject` を**既存なら作らない**条件付きで送る（`If-None-Match: *`、#2627）。
     ///
     /// 同名のキーがあれば 412（`PreconditionFailed`）で中身は変わらない。同時の条件付き書き込みと
-    /// 衝突したときの 409（`ConditionalRequestConflict`）も「先に作られた」ので `AlreadyExists`。
+    /// 衝突したときの 409 は、本文の `Code` が `ConditionalRequestConflict` のときだけ「先に作られた」
+    /// ので `AlreadyExists`（他の 409 は通常のエラー写像へ）。
     /// `If-None-Match` は署名対象に含めない（`build()` の後に足す。SigV4 は `x-amz-*` 以外の
     /// 未署名ヘッダーを許す）。転送の `put_object` は上書きが目的なので別メソッドにしてある。
     pub async fn put_object_if_absent(&self, bucket: &str, key: &str) -> Result<(), AppError> {
@@ -531,13 +532,19 @@ impl S3Client {
         let status = response.status();
         if status.is_success() {
             Ok(())
-        } else if status == reqwest::StatusCode::PRECONDITION_FAILED
-            || status == reqwest::StatusCode::CONFLICT
-        {
+        } else if status == reqwest::StatusCode::PRECONDITION_FAILED {
             Err(AppError::AlreadyExists(format!("{bucket}/{key}")))
         } else {
             let text = response.text().await.unwrap_or_default();
-            Err(map_error_response(status, &text, &context))
+            // 409 は `ConditionalRequestConflict` のときだけ「先に作られた」。他の 409
+            // （`OperationAborted` 等）を既存扱いにすると本当の失敗を隠す。
+            let is_conflict = status == reqwest::StatusCode::CONFLICT
+                && xml::parse_error(&text).is_some_and(|e| e.code == "ConditionalRequestConflict");
+            if is_conflict {
+                Err(AppError::AlreadyExists(format!("{bucket}/{key}")))
+            } else {
+                Err(map_error_response(status, &text, &context))
+            }
         }
     }
 

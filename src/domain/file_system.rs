@@ -2862,11 +2862,15 @@ pub trait WritableFileSystem: Send + Sync {
     /// **既存を空にする・既存のハンドルを返す**実装は不可。
     ///
     /// **既定は `false`（保証できない）**。`create_file` の契約は「作る」だけで、既存の実体の
-    /// 扱いは FS ごとに違う。たとえば SFTP は `CREATE | TRUNCATE` で開き、FTP は空の STOR、
-    /// WebDAV / S3 は空の PUT で、どれも**既存のファイルを空にして成功を返す**。各 FS は条件付き
+    /// 扱いは FS ごとに違う。条件を付けない作成（SFTP の `CREATE | TRUNCATE`、FTP の空の STOR、
+    /// WebDAV / S3 の空の PUT）は**既存のファイルを空にして成功を返す**。各 FS は条件付き
     /// 作成（SFTP の `O_EXCL`・WebDAV / S3 の `If-None-Match: *`・Graph の `conflictBehavior=fail`・
     /// Dropbox の `strict_conflict`）で既存を拒否することを実装と実測で確かめた場合だけ `true` を
     /// 宣言する（#2627）。FTP は標準の排他的作成が無いので `false` のまま。
+    ///
+    /// WebDAV / S3 / SFTP の保証は、**サーバーが条件付き要求（`If-None-Match` / `O_EXCL`）を
+    /// 正しく扱う**ことが前提。条件を無視するサーバーでは既存を上書きしうる（確認したのは
+    /// wsgidav / Nextcloud / MinIO / OpenSSH。#2627）。
     ///
     /// 「作ったものだけを自分の物として後始末する」処理（チェックサムファイルの作成）はこれが
     /// 真の FS でしか成り立たない。偽の FS で同じことをすると、確認と作成の間に現れた他者の

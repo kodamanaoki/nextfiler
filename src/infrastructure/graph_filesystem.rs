@@ -74,6 +74,10 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
     /// Graph のドキュメントに「The `conflictBehavior` parameter isn't supported for
     /// OneDrive Consumer.」と明記されており、個人用 OneDrive では上書きを頼まれても
     /// `replace` を渡す意味がない。既定 `true`（SharePoint / OneDrive for Business）。
+    ///
+    /// これは copy / move の `conflictBehavior`（`replace`）の話。content PUT（`create_file`）の
+    /// `conflictBehavior=fail` は個人用でも 409 `nameAlreadyExists` になる（#2627 で実測
+    /// 2026-10-13）ので、`create_file` はこの宣言を見ずに常に付ける。
     fn supports_conflict_behavior(&self) -> bool {
         true
     }
@@ -856,11 +860,6 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         graph_api_utils::check_graph_response(response, "Failed to create file", P::make_error)
             .await?;
 
-        let full_item_path = if item_path.is_empty() {
-            name.to_string()
-        } else {
-            format!("{}/{}", item_path, name)
-        };
         Ok(P::build_result_path(&ctx, &full_item_path))
     }
 

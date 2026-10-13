@@ -910,3 +910,24 @@ async fn put_object_if_absent_maps_409_to_already_exists() {
         .unwrap_err();
     assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
 }
+
+/// #2627: `ConditionalRequestConflict` 以外の 409 は「既存」ではなく通常のエラー。
+/// 409 を一律 `AlreadyExists` にすると、本当の失敗が「同名がある」に化ける。
+#[tokio::test]
+async fn put_object_if_absent_does_not_map_other_409_to_already_exists() {
+    let mut server = mockito::Server::new_async().await;
+    let _m = server
+        .mock("PUT", "/my-bucket/a.txt")
+        .match_header("if-none-match", "*")
+        .with_status(409)
+        .with_body("<Error><Code>OperationAborted</Code><Message>x</Message></Error>")
+        .create_async()
+        .await;
+
+    let client = mock_client(&server);
+    let err = client
+        .put_object_if_absent("my-bucket", "a.txt")
+        .await
+        .unwrap_err();
+    assert!(!matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
+}
