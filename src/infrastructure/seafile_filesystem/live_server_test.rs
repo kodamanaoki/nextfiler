@@ -619,6 +619,37 @@ fn live_create_and_rename_reject_existing_names() {
     );
 }
 
+/// **排他的作成（#2627）**: 既存 "original" への `create_file` は `AlreadyExists` で、中身が変わらず、
+/// サーバーが自動改名した `(1)` も残らない。新規名は成功する。
+#[test]
+#[ignore]
+fn live_exclusive_create_keeps_existing_content() {
+    let config = live_or_skip!();
+    let fs = config.filesystem();
+    let work = WorkDir::create(&fs, &config.repo, "excl");
+    let w = writable(&fs);
+    assert!(w.supports_exclusive_create());
+
+    let path = work.join("e.txt");
+    write_file(&fs, &path, b"original", true);
+    let err = w
+        .create_file(&work.path, "e.txt", None)
+        .expect_err("既存名");
+    assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
+    assert_eq!(read_file(&fs, &path), b"original", "既存の中身は不変");
+    assert_eq!(
+        names(&fs, &work.path),
+        vec!["e.txt"],
+        "自動改名された `(1)` が残っていない"
+    );
+
+    let created = w
+        .create_file(&work.path, "fresh.txt", None)
+        .expect("新規名は成功");
+    assert!(fs.exists(&created));
+    assert_eq!(names(&fs, &work.path), vec!["e.txt", "fresh.txt"]);
+}
+
 // ─── コピー・移動 ────────────────────────────────────────────────────
 
 /// 衝突の解決: 衝突なし／Skip／KeepBoth／上書き（ファイル）／上書き（フォルダー）。

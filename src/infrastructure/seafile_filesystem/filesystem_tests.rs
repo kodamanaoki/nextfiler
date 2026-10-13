@@ -502,6 +502,81 @@ fn test_create_dir_and_file_return_the_created_path() {
     assert_eq!(file.to_string_lossy(), format!("/{R1}/d/f.txt"));
 }
 
+/// 競争で同名ができサーバーが `f (1).txt` に自動改名したら、その実体を削除して `AlreadyExists` にする
+/// （#2627）。削除要求が飛ばなければ（`expect(1)`）`(1)` がサーバーに残る。
+#[test]
+fn test_create_file_deletes_the_server_renamed_entity() {
+    let mut f = Fixture::new();
+    f.repo(R1, "Docs", false, "rw");
+    f.absent(R1, "/f.txt");
+    let _create = f
+        .server
+        .mock("POST", format!("/api/v2.1/repos/{R1}/file/").as_str())
+        .match_query(Matcher::UrlEncoded("p".into(), "/f.txt".into()))
+        .with_status(200)
+        .with_body(r#"{"obj_name":"f (1).txt","size":0}"#)
+        .expect(1)
+        .create();
+    let delete = f.delete("file", R1, "/f (1).txt", 200, 1);
+    let fs = f.fs();
+    let err = fs
+        .as_writable()
+        .unwrap()
+        .create_file(Path::new(&format!("/{R1}")), "f.txt", None)
+        .unwrap_err();
+    delete.assert();
+    match err {
+        AppError::AlreadyExists(message) => {
+            assert!(message.contains("f.txt"), "{message}");
+            assert!(
+                !message.contains("(1)"),
+                "取り消せたので改名後の名前は載せない: {message}"
+            );
+        }
+        other => panic!("AlreadyExists のはず: {other:?}"),
+    }
+}
+
+/// 改名された実体を消せなかったときは、残った名前を伝える（従来のエラー）。
+#[test]
+fn test_create_file_reports_remaining_name_when_cleanup_fails() {
+    let mut f = Fixture::new();
+    f.repo(R1, "Docs", false, "rw");
+    f.absent(R1, "/f.txt");
+    let _create = f
+        .server
+        .mock("POST", format!("/api/v2.1/repos/{R1}/file/").as_str())
+        .match_query(Matcher::UrlEncoded("p".into(), "/f.txt".into()))
+        .with_status(200)
+        .with_body(r#"{"obj_name":"f (1).txt","size":0}"#)
+        .expect(1)
+        .create();
+    let delete = f.delete("file", R1, "/f (1).txt", 500, 1);
+    let fs = f.fs();
+    let err = fs
+        .as_writable()
+        .unwrap()
+        .create_file(Path::new(&format!("/{R1}")), "f.txt", None)
+        .unwrap_err();
+    delete.assert();
+    match err {
+        AppError::AlreadyExists(message) => {
+            assert!(
+                message.contains("f (1).txt"),
+                "残った名前を載せる: {message}"
+            )
+        }
+        other => panic!("AlreadyExists のはず: {other:?}"),
+    }
+}
+
+#[test]
+fn test_declares_exclusive_create() {
+    let f = Fixture::new();
+    let fs = f.fs();
+    assert!(fs.as_writable().unwrap().supports_exclusive_create());
+}
+
 /// 既存名への改名は、送る前に弾く（送るとサーバーが `u (2).bin` に自動改名して成功する）。
 #[test]
 fn test_rename_rejects_existing_name_instead_of_auto_suffix() {

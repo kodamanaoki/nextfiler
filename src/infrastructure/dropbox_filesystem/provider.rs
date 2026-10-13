@@ -54,6 +54,19 @@ fn is_path_not_found_summary(body: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 409 の `error_summary` が `path/conflict`（同名が既にある）か（#2627）。
+/// `is_path_not_found_summary` と同じ流儀で、`.tag` を連ねた先頭で判定する。
+fn is_path_conflict_summary(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("error_summary")
+                .and_then(|s| s.as_str())
+                .map(|s| s.starts_with("path/conflict"))
+        })
+        .unwrap_or(false)
+}
+
 /// 親の境界 URL と子の名前から、作成先の API パス（`/Work/a.txt`）を組む（#1855）。
 ///
 /// Dropbox は**階層パスベース**なので、`create_dir` / `create_file` はどちらも親を API パスへ
@@ -424,6 +437,18 @@ impl CloudProvider for DropboxProvider {
         Ok(join_child(parent_path, name))
     }
 
+    /// `create_file` は `strict_conflict: true` 付きで、同名があれば 409 `path/conflict` を返し
+    /// 既存を変えない（実アカウントの生 API プローブ、2026-10-13）。#2627。
+    fn supports_exclusive_create(&self) -> bool {
+        true
+    }
+
+    /// 既存の実体を変えず、同名があれば `AlreadyExists` にする（#2627）。
+    ///
+    /// `strict_conflict: true` が要る。実測（2026-10-13）では、既存が**空ファイル（同一内容）**だと
+    /// `mode: add` / `autorename: false` だけでは 409 にならず 200 で**既存のメタデータ（同じ id）**を
+    /// 返す＝他者の空ファイルを自分が作った物として返してしまう。`strict_conflict` を足すと 409
+    /// `path/conflict/file/`。中身のある既存には strict の有無によらず 409 `path/conflict/file/`。
     async fn create_file<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -437,6 +462,7 @@ impl CloudProvider for DropboxProvider {
             "mode": "add",
             "autorename": false,
             "mute": true,
+            "strict_conflict": true,
         });
         // 長さ 0 のボディには `Content-Length` を明示する（#1080）。reqwest 0.13 / hyper 1.9 は
         // 長さ 0 のボディに `Content-Length` も `Transfer-Encoding: chunked` も付けず、
@@ -455,6 +481,15 @@ impl CloudProvider for DropboxProvider {
             .send()
             .await
             .map_err(|e| AppError::DropboxError(e.to_string()))?;
+        if resp.status().as_u16() == 409 {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(if is_path_conflict_summary(&body) {
+                AppError::AlreadyExists(api_path)
+            } else {
+                AppError::DropboxError(format!("upload (create_file): HTTP {} — {}", status, body))
+            });
+        }
         let resp = check_dropbox_response(resp, "upload (create_file)").await?;
         let entry: DropboxEntry = resp
             .json()
