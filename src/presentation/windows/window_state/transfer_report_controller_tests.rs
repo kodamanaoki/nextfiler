@@ -28,6 +28,7 @@ fn labels() -> ReportLabels<'static> {
         skipped: "スキップ",
         failed: "失敗",
         unknown: "不明",
+        not_attempted: "未試行",
         mismatch: "不一致",
         unreadable: "検証できず",
         not_verified: "未検証",
@@ -221,6 +222,18 @@ fn unknown_is_not_folded_into_skipped() {
         UnfinishedKind::Unknown,
     )]);
     assert_eq!(rows[0].reason, "不明");
+}
+
+/// 「未試行」（#2632）は独立した見出しを持つ。「失敗」へ畳むとこの項目自体に問題があるように
+/// 見え、「不明」へ畳むと運ばれていないことが確かなのに断定できないように見える。
+#[test]
+fn not_attempted_has_its_own_label() {
+    let rows = rows_of(&[UnfinishedItem::from_path(
+        PathBuf::from(r"C:\src\dir\a.txt"),
+        UnfinishedKind::NotAttempted,
+    )]);
+    assert_eq!(rows[0].reason, "未試行");
+    assert_eq!(rows[0].detail, "");
 }
 
 /// 並びは受け取った順のまま。並べ替えると、転送のどこで何が起きたのかを追えなくなる。

@@ -730,6 +730,7 @@ impl FileOperationController {
                         skipped: &crate::fl!("transfer-report-reason-skipped"),
                         failed: &crate::fl!("transfer-report-reason-failed"),
                         unknown: &crate::fl!("transfer-report-reason-unknown"),
+                        not_attempted: &crate::fl!("transfer-report-reason-not-attempted"),
                         mismatch: &mismatch,
                         unreadable: &unreadable,
                         not_verified: &not_verified,

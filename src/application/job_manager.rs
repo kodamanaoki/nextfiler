@@ -2550,7 +2550,7 @@ pub struct ItemOutcome {
 /// - `src`: 出所の境界パス（`src_fs` が列挙で返したもの）
 /// - `dest`: 実際の着地。`create_dir` / `create_file` の戻り値で、ID ベース FS では実 ID、
 ///   パス型では合成パス
-/// - `rel_dir`: `copy_queue` の `rel_dir`。ジョブの宛先ディレクトリの下に切ったセグメント列で、
+/// - `rel_dir`: 走査のキュー（`CopyStop::queue`）の `rel_dir`。ジョブの宛先ディレクトリの下に切ったセグメント列で、
 ///   先頭はトップレベル項目が宛先で名乗る名前
 ///
 /// 読み手はタグ追従。フラット ID（Google Drive / Box）では子の境界パスが親の配下にならない
@@ -2725,10 +2725,52 @@ enum PlannedWriteTarget {
 /// `src` は出所側の実パス / 実 id、`name` は**列挙が返した表示名**（フラット id 系では
 /// `src` の `file_name()` が id になるので導かない）、`rel_dir` は宛先の下の置き場所
 /// （器が宛先で名乗る名前の列）。
+///
+/// 同じ形で**未試行の項目**（失敗で止まったときキューに残っていた配下）も運ぶ。
 struct FailedLeaf {
     src: PathBuf,
     name: String,
     rel_dir: Vec<String>,
+}
+
+/// [`copy_one_item`] の走査のうち、`Err` で抜けた後も呼び出し側が読むもの（#2632）。
+///
+/// 失敗した葉を名指しすると、再試行はその葉だけを運ぶ。ところがキューは LIFO なので、
+/// 失敗した時点で**兄弟や祖先の兄弟がまだ積まれたまま**残っている（`dir\{a.txt, sub\}` で
+/// `sub` が先に取り出されて失敗すれば、`a.txt` は一度も試されない）。トップレベルを名指し
+/// していた頃は再試行が木ごと運び直して拾えていたが、葉の名指しではそれが一覧からも
+/// 再試行からも黙って消える。**キューを呼び出し側が持つ**ことで、抜けた後に残りを
+/// 「未試行」の行として積めるようにする。
+#[derive(Default)]
+struct CopyStop {
+    /// 失敗した葉。失敗がトップレベル項目自身なら `None`。
+    failed: Option<FailedLeaf>,
+    /// 走査のキュー `(出所, 宛先の親, rel_dir, 列挙が返した表示名)`。3 つめは**宛先の下に
+    /// 切るサブフォルダーのセグメント列**（#1904）で、トップレベル項目自身は空（宛先直下）、
+    /// 子は「親のぶん ＋ 親の名前」。一覧に載せた項目を再試行するときの着地点がこれで決まる
+    /// ——**フラット id 系ではパスから導けない**（`gdrive://PARENT` の子は `gdrive://CHILD` で
+    /// 包含関係が無い）ので、降りながら控えるしかない。4 つめはルートが `None`、子は
+    /// `child.name`——行の名前欄に使い、`src` の `file_name()` からは導かない（フラット id 系
+    /// では id になる）。完走すれば空、`Err` で抜けたら残りが未試行。
+    queue: Vec<(PathBuf, PathBuf, Vec<String>, Option<String>)>,
+}
+
+impl CopyStop {
+    /// `Err` で抜けた後に残っている配下を、**次に試すはずだった順**で取り出す（LIFO なので
+    /// 末尾から）。ルートは最初に取り出されるので残らない。
+    fn take_untried(&mut self) -> Vec<FailedLeaf> {
+        std::mem::take(&mut self.queue)
+            .into_iter()
+            .rev()
+            .filter_map(|(src, _, rel_dir, name)| {
+                Some(FailedLeaf {
+                    src,
+                    name: name?,
+                    rel_dir,
+                })
+            })
+            .collect()
+    }
 }
 
 /// トップレベル項目 1 件（ディレクトリなら配下も含めて）をストリーミングコピーする。
@@ -2742,8 +2784,11 @@ struct FailedLeaf {
 ///
 /// 配下のファイルの読み書きやフォルダーの列挙に失敗したら `Err` を返す（fail-fast）。列挙の失敗を
 /// 黙って飛ばすと、運んでいない子を残したまま `Copied` になり Move が出所を消す（#2625）。
-/// そのとき**失敗した葉**（配下の項目）を `failed_at` に残す（#2632）。失敗がトップレベル項目
-/// 自身なら `None`。呼び出し側は `Err` が来たときだけ読む（キャンセルでは読まない）。
+/// そのとき**失敗した葉**（配下の項目）を `stop.failed` に、まだ試していない配下を `stop.queue`
+/// に残す（#2632）。失敗がトップレベル項目自身なら `stop.failed` は `None`。呼び出し側は `Err` が
+/// 来たときだけ読む（キャンセルでは読まない）。葉の名指しは「ループの中の `Err` はすべて
+/// **その反復で取り出した項目**の失敗」という前提に立つ——ディレクトリの反復の中で子に対する
+/// 往復を足すと、失敗した子ではなく親フォルダーを名指しすることになる。
 ///
 /// **ユーザーが明示的に選んだ起点（`top_src`）だけは、それ自体が reparse point でも 1 回降りる。**
 /// フォルダーサイズ（`application::folder_size`）と同じ規約で、「このジャンクションをコピーしたい」
@@ -2757,7 +2802,7 @@ fn copy_one_item(
     dest_dir: &std::path::Path,
     processed_items: &mut usize,
     conflict: &mut ConflictResolver,
-    failed_at: &mut Option<FailedLeaf>,
+    stop: &mut CopyStop,
 ) -> Result<(ItemOutcomeKind, Vec<DescendantLanding>), AppError> {
     // 配下の着地（#2531）。ルート自身は含めない（`ItemOutcomeKind` の `dest` が運ぶ）。
     let mut descendants: Vec<DescendantLanding> = Vec::new();
@@ -2776,18 +2821,16 @@ fn copy_one_item(
     // ファイルの［上書き］。配下の結合は見ない——トップレベルが新しく作ったフォルダーなら配下も
     // 新しく、トップレベルが結合したならその項目ごと取り消しの対象から外れる。
     let mut landed = false;
-    // 3 つめは**宛先の下に切るサブフォルダーのセグメント列**（#1904）。トップレベル項目
-    // 自身は空（宛先直下）で、子は「親のぶん ＋ 親の名前」。一覧に載せた項目を再試行する
-    // ときの着地点がこれで決まる——**フラット id 系ではパスから導けない**（`gdrive://PARENT`
-    // の子は `gdrive://CHILD` で包含関係が無い）ので、降りながら控えるしかない。
-    // 4 つめは**列挙が返した表示名**（#2632）。ルートは `None`、子は `child.name`。失敗行の名前欄に
-    // 使う——`src` の `file_name()` からは導かない（フラット id 系では id になる）。
-    let mut copy_queue: Vec<(PathBuf, PathBuf, Vec<String>, Option<String>)> = vec![(
+    // 走査のキュー（要素の意味は `CopyStop::queue`）。呼び出し側が持つので、`Err` で抜けた後の
+    // 残りが未試行として読める（#2632）。
+    stop.failed = None;
+    stop.queue.clear();
+    stop.queue.push((
         top_src.to_path_buf(),
         dest_dir.to_path_buf(),
         Vec::new(),
         None,
-    )];
+    ));
     // キューの最初の 1 件がトップレベル項目自身。以降は配下。
     let mut is_root = true;
     // 作ったフォルダーの `(実宛先, 出所の更新日時)`（#1486）。**親が必ず子より先**に並ぶ
@@ -2795,9 +2838,9 @@ fn copy_one_item(
     // フォルダーの更新日時は子を書き込んだ時点で進むので、作った直後に設定しても消える。
     let mut dir_times: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
 
-    while let Some((src_path, current_dest_dir, rel_dir, listed_name)) = copy_queue.pop() {
+    while let Some((src_path, current_dest_dir, rel_dir, listed_name)) = stop.queue.pop() {
         // 以降の `?` で抜けたときに、どの項目で止まったかを呼び出し側へ残す（#2632）。
-        *failed_at = listed_name.map(|name| FailedLeaf {
+        stop.failed = listed_name.map(|name| FailedLeaf {
             src: src_path.clone(),
             name,
             rel_dir: rel_dir.clone(),
@@ -2866,7 +2909,8 @@ fn copy_one_item(
             // 中身を列挙する。**失敗は伝播する**（#2625）——列挙できないフォルダーには運べない
             // 子が居るかもしれず、黙って飛ばすとこの項目が `Copied` になって Move が出所ごと消す。
             // 子のファイルの読み書きの失敗（下の `?`）と同じ fail-fast に揃え、トップレベルを
-            // `Failed` として一覧へ載せる（`cross_fs_copy_items`）。
+            // `Failed` にして、このフォルダーを失敗の葉として一覧へ載せる（`cross_fs_copy_items`。
+            // #2632）。
             // （".." 項目は無限再帰を避けるため飛ばす）
             let children =
                 crate::domain::file_system::collect_directory(ctx.src_fs.as_ref(), &src_path)?;
@@ -2911,7 +2955,8 @@ fn copy_one_item(
                 // 存在しないフォルダーを指す。
                 let mut child_rel = rel_dir.clone();
                 child_rel.push(placed_name.to_string());
-                copy_queue.push((child.path, created_dir.clone(), child_rel, Some(child.name)));
+                stop.queue
+                    .push((child.path, created_dir.clone(), child_rel, Some(child.name)));
             }
         } else {
             // **この項目は変換して書き出すのか**（#1874）。Google Drive のネイティブ形式は
@@ -3187,7 +3232,7 @@ fn copy_one_item(
 
         is_root = false;
     }
-    *failed_at = None;
+    stop.failed = None;
 
     // 配下を全部書き終えた**後**にフォルダーの更新日時を戻す（#1486）。トップレベル項目 1 件の
     // ツリーはここで完結しているので、この位置なら以降の書き込みに日時を上書きされない
@@ -3291,8 +3336,8 @@ pub(crate) fn cross_fs_copy_items(
     };
 
     let mut processed_items = 0;
-    // `copy_one_item` が `Err` で返ったときの、失敗した配下の葉（#2632）。
-    let mut failed_at: Option<FailedLeaf> = None;
+    // `copy_one_item` が `Err` で返ったときの、失敗した配下の葉と未試行の配下（#2632）。
+    let mut stop = CopyStop::default();
     for (index, top_src) in srcs.into_iter().enumerate() {
         let top_dest_name = dest_names
             .and_then(|names| names.get(index))
@@ -3304,7 +3349,7 @@ pub(crate) fn cross_fs_copy_items(
             &dest_dir,
             &mut processed_items,
             conflict,
-            &mut failed_at,
+            &mut stop,
         ) {
             Ok((kind, descendants)) => outcomes.push(ItemOutcome {
                 src: top_src,
@@ -3333,7 +3378,7 @@ pub(crate) fn cross_fs_copy_items(
                 }
                 // 失敗がトップレベルの配下なら、その葉（フォルダー / ファイル）を名指しする（#2632）。
                 // トップレベル自身の失敗は従来どおりトップレベルの行。
-                let (src, name, rel_dir) = match failed_at.take() {
+                let (src, name, rel_dir) = match stop.failed.take() {
                     Some(leaf) => (leaf.src, leaf.name, leaf.rel_dir),
                     None => (
                         top_src.clone(),
@@ -3363,6 +3408,21 @@ pub(crate) fn cross_fs_copy_items(
                         },
                         landed_name: None,
                     });
+                // 同じトップレベルの中で**まだ試していなかった配下**も載せる（#2632）。葉を
+                // 名指しした行の再試行はその葉しか運ばないので、ここで落とすと未試行の兄弟が
+                // 一覧からも再試行からも消える。失敗の行と並べて全部選べば、木が揃う。
+                ctx.unfinished
+                    .borrow_mut()
+                    .extend(stop.take_untried().into_iter().map(|leaf| {
+                        crate::domain::file_system::UnfinishedItem {
+                            top_src: top_src.clone(),
+                            src: leaf.src,
+                            name: leaf.name,
+                            rel_dir: leaf.rel_dir,
+                            kind: crate::domain::file_system::UnfinishedKind::NotAttempted,
+                            landed_name: None,
+                        }
+                    }));
                 outcomes.push(ItemOutcome {
                     src: top_src,
                     kind: ItemOutcomeKind::Failed,

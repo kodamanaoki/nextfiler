@@ -2,10 +2,12 @@
 //!
 //! 失敗行は**止まった葉**（フォルダー / ファイル）を名指しする（#2632）。トップレベルだけを指すと、
 //! 巨大なフォルダーのどこで失敗したのかが一覧から分からない。`top_src` はトップレベルのまま。
+//! 同じトップレベルの中で**まだ試していなかった配下**は「未試行」の行で並ぶ——葉の行の再試行は
+//! その葉しか運ばないので、落とすと兄弟が一覧からも再試行からも消える。
 //!
 //! 列挙の失敗を黙って捨てると、運んでいない子を残したままトップレベルが `Copied` になり、
 //! Move がそれを「消してよい」と読んで出所ごと削除する。子のファイルの読み書きの失敗と同じ
-//! fail-fast に揃え、トップレベルを `Failed` として一覧へ載せる。
+//! fail-fast に揃え、トップレベルの顛末を `Failed` にする。
 
 use super::super::{
     FileJob, ItemOutcome, ItemOutcomeKind, JobContext, MoveJob, TransferSource, cross_fs_copy_items,
@@ -173,6 +175,77 @@ fn copy_reports_a_subfolder_that_cannot_be_listed() {
     assert_eq!(row.src, PathBuf::from("C:\\src\\dir\\sub"));
     assert_eq!(row.name, "sub");
     assert_eq!(row.rel_dir, vec!["dir".to_string()]);
+}
+
+/// 一覧のうち「未試行」の行を `(src, rel_dir, top_src)` で。
+fn not_attempted_rows(unfinished: &[UnfinishedItem]) -> Vec<(PathBuf, Vec<String>, PathBuf)> {
+    unfinished
+        .iter()
+        .filter(|u| u.kind == UnfinishedKind::NotAttempted)
+        .map(|u| (u.src.clone(), u.rel_dir.clone(), u.top_src.clone()))
+        .collect()
+}
+
+/// 失敗で止まったとき、同じトップレベルの中で**まだ試していなかった兄弟**は「未試行」で載る。
+///
+/// キューは LIFO なので `dir` の子は `sub` が先に取り出され、その列挙で止まる——`a.txt` は
+/// 一度も試されない。失敗行（`sub`）の再試行は `sub` しか運ばないので、未試行の行を積まない
+/// 実装では `a.txt` が一覧からも再試行からも消える（セルフレビュー high）。
+#[test]
+fn untried_siblings_are_listed_as_not_attempted() {
+    let src = source(&["C:\\src\\dir\\sub"]);
+    let dest = dest();
+    let (_outcomes, unfinished, _res) = copy(&src, &dest, &["C:\\src\\dir"]);
+
+    assert_eq!(
+        not_attempted_rows(&unfinished),
+        vec![(
+            PathBuf::from("C:\\src\\dir\\a.txt"),
+            vec!["dir".to_string()],
+            PathBuf::from("C:\\src\\dir"),
+        )]
+    );
+    let row = unfinished
+        .iter()
+        .find(|u| u.kind == UnfinishedKind::NotAttempted)
+        .unwrap();
+    assert_eq!(row.name, "a.txt");
+    // 宛先には書かれていない（運ばれていないことが確かな行）。
+    assert!(
+        !dest
+            .get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::OpenWrite(p, _) if p.ends_with("a.txt"))),
+        "未試行のはずの a.txt が書かれている"
+    );
+}
+
+/// 深い葉で止まったときも、祖先側に積まれたままの兄弟が未試行で載る。
+#[test]
+fn untried_items_above_a_deep_failure_are_listed() {
+    let src = source(&[]);
+    src.set_open_read_unsupported(PathBuf::from("C:\\src\\dir\\sub\\b.txt"));
+    let dest = dest();
+    let (_outcomes, unfinished, _res) = copy(&src, &dest, &["C:\\src\\dir"]);
+
+    assert_eq!(
+        not_attempted_rows(&unfinished),
+        vec![(
+            PathBuf::from("C:\\src\\dir\\a.txt"),
+            vec!["dir".to_string()],
+            PathBuf::from("C:\\src\\dir"),
+        )]
+    );
+}
+
+/// トップレベル自身の失敗では未試行の行は出ない（降りる前に止まっている）。キャンセルでも出ない。
+#[test]
+fn a_root_failure_has_no_untried_rows() {
+    let src = source(&["C:\\src\\dir"]);
+    let dest = dest();
+    let (_outcomes, unfinished, _res) = copy(&src, &dest, &["C:\\src\\dir"]);
+
+    assert!(not_attempted_rows(&unfinished).is_empty(), "{unfinished:?}");
 }
 
 /// トップレベルのフォルダー自身を列挙できない場合も同じく `Failed`。

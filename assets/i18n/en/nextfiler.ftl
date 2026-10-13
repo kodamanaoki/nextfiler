@@ -2464,6 +2464,8 @@ transfer-report-reason-skipped = Skipped
 transfer-report-reason-failed = Failed
 # "We cannot tell whether it was delivered." Kept separate from Skipped, which is definite.
 transfer-report-reason-unknown = Unknown
+# Stopped by another item's failure in the same folder before this one was tried (#2632).
+transfer-report-reason-not-attempted = Not attempted
 transfer-report-reason-verify-mismatch = Verification mismatch
 transfer-report-reason-verify-unreadable = Could not verify
 transfer-report-reason-not-verified = Not verified (server-side copy)

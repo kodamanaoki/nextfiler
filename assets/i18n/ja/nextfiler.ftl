@@ -2453,6 +2453,9 @@ transfer-report-reason-skipped = スキップ
 transfer-report-reason-failed = 失敗
 # 「運ばれたかどうかが分からない」。スキップと畳まないのは、こちらが断定できないため。
 transfer-report-reason-unknown = 不明
+# 同じフォルダーの中の別の項目が失敗して転送が止まり、一度も試していない（#2632）。
+# 「失敗」と畳まないのは、この項目自体には問題が無いため。
+transfer-report-reason-not-attempted = 未試行
 transfer-report-reason-verify-mismatch = 検証で不一致
 transfer-report-reason-verify-unreadable = 検証できず
 transfer-report-reason-not-verified = 未検証（サーバー内コピー）
