@@ -170,6 +170,10 @@ async fn test_create_file_async() {
 
     let _mock_create = server
         .mock("PUT", "/drives/drive1/root:/folder/newfile.txt:/content")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "@microsoft.graph.conflictBehavior".into(),
+            "fail".into(),
+        ))
         .with_status(201)
         .create_async()
         .await;

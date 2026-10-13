@@ -12,7 +12,9 @@
 //!
 //! # 作成は排他的な新規作成を保証できる FS だけ
 //!
-//! 作成は `WritableFileSystem::supports_exclusive_create` が真の FS（現状ローカル）に限る。
+//! 作成は `WritableFileSystem::supports_exclusive_create` が真の FS（既存を変えずに作れる
+//! FS——ローカル・SFTP・WebDAV・S3・OneDrive / SharePoint・Box・Dropbox・Google Drive・Seafile。
+//! FTP は不可）に限る。
 //! 出力は書く直前に `create_file` で確保し、確保できたものだけを自分の物として後始末する——
 //! これは既存を拒否する `create_file` でしか成り立たない。
 
@@ -162,8 +164,8 @@ impl FileJob for CreateChecksumJob {
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         let w_fs = writable(self.fs.as_ref())?;
         // 排他的に作れない FS では始めない（UI も入口で断るが、ジョブ単体でも守る）。下の
-        // 「`create_file` で確保したものだけを自分の物とする」はこれが前提で、偽の FS の
-        // `create_file` は確認後に現れた他者のファイルを空にして成功を返す。
+        // 「`create_file` で確保したものだけを自分の物とする」はこれが前提で、宣言の無い FS の
+        // `create_file` は確認後に現れた他者のファイルを空にして成功を返しうる。
         if !w_fs.supports_exclusive_create() {
             return Err(AppError::Unsupported);
         }
@@ -213,7 +215,8 @@ impl FileJob for CreateChecksumJob {
                 // するだけだと、ローカルの `File::create` がそれを黙って切り詰め、失敗時には
                 // `cleanup` が他人のファイルを恒久削除する。ここへ来る FS は排他的な新規作成を
                 // 宣言しているので（冒頭の `supports_exclusive_create`）、同名があれば
-                // `AlreadyExists` になって何も触らずに止まる。
+                // `AlreadyExists` になって何も触らずに止まる（Google Drive は同名の別 id を作る
+                // ので既存には触れず、後始末も返した id だけを消す）。
                 let target = w_fs.create_file(&self.dest_dir, name, None)?;
                 // 積むのは**このジョブが作った実体だけ**。`open_write` が失敗してもこれは自分の物。
                 written.push(target.clone());

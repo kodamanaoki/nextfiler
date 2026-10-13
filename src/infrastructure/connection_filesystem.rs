@@ -172,6 +172,10 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         self.pool.provider().requires_create_before_write()
     }
 
+    fn supports_exclusive_create(&self) -> bool {
+        self.pool.provider().supports_exclusive_create()
+    }
+
     fn supports_native_transfer(&self) -> bool {
         self.pool.provider().supports_native_transfer()
     }
@@ -627,6 +631,27 @@ mod tests {
         let created = fs.create_file(Path::new("/newdir"), "f.txt", None).unwrap();
         assert_eq!(created, PathBuf::from("/newdir/f.txt"));
         assert!(fs.exists(Path::new("/newdir/f.txt")));
+    }
+
+    /// 宣言は provider へ委譲される。既定の mock は false、`with_exclusive_create` の mock は true。
+    /// 委譲の override を消す（trait 既定の false に戻る）か、固定値を返すと落ちる。
+    /// 宣言した provider は `create_file` も既存を拒否し、中身を変えない。
+    #[test]
+    fn exclusive_create_is_delegated_to_the_provider() {
+        let fs = fs_with(MockRemote::with_dirs(&["/"]));
+        assert!(!fs.supports_exclusive_create());
+
+        let remote = MockRemote::with_dirs(&["/"]);
+        remote.put_file("/a.txt", b"keep");
+        let fs = ConnectionFileSystem::new(ConnectionPool::new(
+            MockConnectionProvider::new(remote.clone()).with_exclusive_create(),
+            profile(),
+            None,
+        ));
+        assert!(fs.supports_exclusive_create());
+        let err = fs.create_file(Path::new("/"), "a.txt", None).unwrap_err();
+        assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
+        assert_eq!(remote.read_file("/a.txt").unwrap(), b"keep");
     }
 
     #[test]

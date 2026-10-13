@@ -2935,3 +2935,55 @@ async fn a_missing_id_reports_path_not_found_after_every_kind() {
         m.assert_async().await;
     }
 }
+
+// ─── create_file: 排他的作成（#2627）────────────────────────────────────────
+
+/// 409 `item_name_in_use`（同名が既にある）は `AlreadyExists`。
+#[tokio::test]
+async fn create_file_maps_item_name_in_use_to_already_exists() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("POST", "/files/content")
+        .with_status(409)
+        .with_body(r#"{"type":"error","status":409,"code":"item_name_in_use","message":"Item with the same name already exists"}"#)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let err = BoxProvider::create()
+        .create_file(&http!(client, url), Path::new("0"), "a.txt")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AppError::AlreadyExists(ref n) if n == "a.txt"),
+        "{err:?}"
+    );
+}
+
+/// 別の 409 コードは `AlreadyExists` にしない（本文に文字列が含まれるだけでは写さない）。
+#[tokio::test]
+async fn create_file_does_not_map_other_409_to_already_exists() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("POST", "/files/content")
+        .with_status(409)
+        .with_body(
+            r#"{"type":"error","status":409,"code":"conflict","message":"x item_name_in_use x"}"#,
+        )
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let err = BoxProvider::create()
+        .create_file(&http!(client, url), Path::new("0"), "a.txt")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::BoxError(_)), "{err:?}");
+}
+
+#[test]
+fn box_declares_exclusive_create() {
+    assert!(BoxProvider::create().supports_exclusive_create());
+}

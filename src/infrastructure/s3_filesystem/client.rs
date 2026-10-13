@@ -510,6 +510,44 @@ impl S3Client {
         }
     }
 
+    /// 空の `PutObject` を**既存なら作らない**条件付きで送る（`If-None-Match: *`、#2627）。
+    ///
+    /// 同名のキーがあれば 412（`PreconditionFailed`）で中身は変わらない。同時の条件付き書き込みと
+    /// 衝突したときの 409 は、本文の `Code` が `ConditionalRequestConflict` のときだけ「先に作られた」
+    /// ので `AlreadyExists`（他の 409 は通常のエラー写像へ）。
+    /// `If-None-Match` は署名対象に含めない（`build()` の後に足す。SigV4 は `x-amz-*` 以外の
+    /// 未署名ヘッダーを許す）。転送の `put_object` は上書きが目的なので別メソッドにしてある。
+    pub async fn put_object_if_absent(&self, bucket: &str, key: &str) -> Result<(), AppError> {
+        let context = format!("PUT /{bucket}/{key}");
+        let body: Vec<u8> = Vec::new();
+        let request = S3Request::empty(Method::PUT, Some(bucket), key).payload(&body);
+        let response = self
+            .build(&request)?
+            .header(reqwest::header::CONTENT_LENGTH, 0)
+            .header(reqwest::header::IF_NONE_MATCH, "*")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| map_reqwest_error(e, &context))?;
+        let status = response.status();
+        if status.is_success() {
+            Ok(())
+        } else if status == reqwest::StatusCode::PRECONDITION_FAILED {
+            Err(AppError::AlreadyExists(format!("{bucket}/{key}")))
+        } else {
+            let text = response.text().await.unwrap_or_default();
+            // 409 は `ConditionalRequestConflict` のときだけ「先に作られた」。他の 409
+            // （`OperationAborted` 等）を既存扱いにすると本当の失敗を隠す。
+            let is_conflict = status == reqwest::StatusCode::CONFLICT
+                && xml::parse_error(&text).is_some_and(|e| e.code == "ConditionalRequestConflict");
+            if is_conflict {
+                Err(AppError::AlreadyExists(format!("{bucket}/{key}")))
+            } else {
+                Err(map_error_response(status, &text, &context))
+            }
+        }
+    }
+
     /// `DeleteObject`。**存在しないキーでも成功する**（S3 の仕様）。
     pub async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), AppError> {
         self.send_for_status(

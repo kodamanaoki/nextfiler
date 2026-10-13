@@ -91,9 +91,9 @@ impl ChecksumController {
         let current = state.ui.pane_manager.panes[pane_index]
             .get_current_path()
             .clone();
-        // 作れるのは排他的な新規作成を保証できる FS（ローカル）だけ。SFTP / クラウド等の
-        // `create_file` は既存を上書きするので、計算中に現れた同名のファイルを壊しうる
-        // （`WritableFileSystem::supports_exclusive_create`）。
+        // 作れるのは `create_file` が既存を変えないと保証できる FS だけ
+        // （`WritableFileSystem::supports_exclusive_create`。FTP や書庫内などは不可）。
+        // 保証が無い FS の `create_file` は既存を空にしうるので、計算中に現れた同名のファイルを壊す。
         let exclusive = fs
             .as_writable()
             .is_some_and(|w| w.supports_exclusive_create());
@@ -103,7 +103,7 @@ impl ChecksumController {
         let dialog = ChecksumCreateRequest {
             file_count: items.len(),
             single_name: (items.len() == 1).then(|| items[0].name.clone()),
-            folder_name: local_folder_name(&current),
+            folder_name: folder_name_for_default(&current),
         };
         Ok(ModalDialogKind::ChecksumCreate {
             request: Box::new(ChecksumCreateModal {
@@ -320,14 +320,53 @@ impl ChecksumController {
 
 /// 複数件のときの既定のファイル名に使うフォルダー名。
 ///
-/// **実ローカルパスのときだけ**パスの末尾から取る。クラウドの FS 境界パスは id のことがあり
-/// （`gdrive://{id}`）、表示名を FS に問い合わせると UI スレッドがネットワークを待つ。取れない
-/// 場所では `checksums` に落ちる（[`default_output_name`]）。
+/// **場所のパス（`VirtualPath`）だけから**取る。表示名を FS に問い合わせると、クラウドでは
+/// UI スレッドがネットワークを待つ。名前を持たない場所——ドライブ直下・クラウドのルート・
+/// サーバールート・Seafile のライブラリ直下（区間が repo_id）・名前を持たない id 区間——では
+/// `None` で、`checksums` に落ちる（[`default_output_name`]）。#2627 で作成がローカル以外にも
+/// 広がったので、リモートのフォルダーも名前で既定名を作る。
 ///
 /// [`default_output_name`]: crate::application::checksum_file::default_output_name
-fn local_folder_name(current: &VirtualPath) -> Option<String> {
-    let path = current.as_physical_path().filter(|p| p.is_absolute())?;
-    path.file_name().map(|n| n.to_string_lossy().into_owned())
+fn folder_name_for_default(current: &VirtualPath) -> Option<String> {
+    let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_string());
+    match current {
+        VirtualPath::Physical(p) if p.is_absolute() => {
+            p.file_name().map(|n| n.to_string_lossy().into_owned())
+        }
+        // id 区間は名前を伴うときだけ（伴わなければ `file_name` が id か固定のサービス名を返す）。
+        VirtualPath::GoogleDrive { segments } | VirtualPath::Box { segments } => {
+            if current.is_root_location() {
+                return None;
+            }
+            segments.last().and_then(|(_, name)| non_empty(name))
+        }
+        VirtualPath::Sftp { path, .. }
+        | VirtualPath::Ftp { path, .. }
+        | VirtualPath::WebDav { path, .. }
+        | VirtualPath::S3 { path, .. } => path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .and_then(non_empty),
+        // 先頭の区間は repo_id（ライブラリ名ではない）なので、その下の階層だけ。
+        VirtualPath::Seafile { path, .. } => {
+            let trimmed = path.trim_matches('/');
+            match trimmed.split_once('/') {
+                Some((_repo, inner)) => inner.rsplit('/').next().and_then(non_empty),
+                None => None,
+            }
+        }
+        VirtualPath::OneDrive { .. }
+        | VirtualPath::SharePoint { .. }
+        | VirtualPath::Dropbox { .. } => {
+            if current.is_root_location() {
+                None
+            } else {
+                current.file_name().and_then(|n| non_empty(&n))
+            }
+        }
+        _ => None,
+    }
 }
 
 /// 現在地が、チェックサムに書かれた相対パスの基準にできる実フォルダーか。
@@ -345,20 +384,62 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn local_folder_name_only_for_real_local_paths() {
+    fn folder_name_for_local_paths() {
         assert_eq!(
-            local_folder_name(&VirtualPath::from_physical(PathBuf::from(r"C:\work\dist"))),
+            folder_name_for_default(&VirtualPath::from_physical(PathBuf::from(r"C:\work\dist"))),
             Some("dist".to_string())
         );
         // ドライブルートは名前を持たない → 既定名へ落ちる。
         assert_eq!(
-            local_folder_name(&VirtualPath::from_physical(PathBuf::from(r"C:\"))),
+            folder_name_for_default(&VirtualPath::from_physical(PathBuf::from(r"C:\"))),
+            None
+        );
+    }
+
+    /// #2627: リモートのフォルダーも名前で既定名を作る。名前を持たない場所（ルート・id だけの
+    /// 区間・Seafile のライブラリ直下）は `None` で、id やサービス名を名前にしない。
+    #[test]
+    fn folder_name_for_remote_paths_uses_the_folder_name_only_when_it_has_one() {
+        let name = |s: &str| folder_name_for_default(&VirtualPath::from_string(s));
+        assert_eq!(
+            name("sftp://tester@127.0.0.1:2222/upload/dist"),
+            Some("dist".into())
+        );
+        assert_eq!(name("sftp://tester@127.0.0.1:2222/"), None);
+        assert_eq!(
+            name("davs://alice@cloud.example.com:443/dav/dist"),
+            Some("dist".into())
+        );
+        assert_eq!(
+            name("s3http://key@127.0.0.1:9000/bucket/dist"),
+            Some("dist".into())
+        );
+        assert_eq!(
+            name("seafilehttp://h:8000/d0664aa4-3f97-4a7b-8164-edb48e5adc62/dist"),
+            Some("dist".into())
+        );
+        assert_eq!(
+            name("seafilehttp://h:8000/d0664aa4-3f97-4a7b-8164-edb48e5adc62"),
             None
         );
         assert_eq!(
-            local_folder_name(&VirtualPath::from_string("gdrive://abc123")),
-            None
+            name("https://www.dropbox.com/home/Work"),
+            Some("Work".into())
         );
+        assert_eq!(name("https://www.dropbox.com/home"), None);
+        assert_eq!(
+            name("https://onedrive.live.com/Documents/folder"),
+            Some("folder".into())
+        );
+        // ドライブルート（`parent()` が無い）は名前にしない。
+        assert_eq!(name("https://onedrive.live.com/Documents"), None);
+        assert_eq!(
+            name("gdrive://root:Google%20Drive/abc123:dist"),
+            Some("dist".into())
+        );
+        assert_eq!(name("gdrive://abc123"), None);
+        assert_eq!(name("gdrive://root"), None);
+        assert_eq!(name("box://0"), None);
     }
 
     /// 実フォルダー（ローカル・書庫内・接続型）は基準にでき、検索結果・横断集約・セクション

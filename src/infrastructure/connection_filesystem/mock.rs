@@ -135,11 +135,22 @@ pub struct MockSession {
 /// インメモリ接続 provider。
 pub struct MockConnectionProvider {
     remote: MockRemote,
+    /// 排他的作成を宣言するか（既定 false）。true のとき `create_file` も既存を拒否する。
+    exclusive_create: bool,
 }
 
 impl MockConnectionProvider {
     pub fn new(remote: MockRemote) -> Self {
-        Self { remote }
+        Self {
+            remote,
+            exclusive_create: false,
+        }
+    }
+
+    /// 排他的作成を宣言し、`create_file` も既存を拒否する provider にする（宣言と実装を一致させる）。
+    pub fn with_exclusive_create(mut self) -> Self {
+        self.exclusive_create = true;
+        self
     }
 
     /// セッションが生きていることを確認する（死んでいれば切断エラー）。
@@ -258,12 +269,16 @@ impl ConnectionProvider for MockConnectionProvider {
     ) -> Result<PathBuf, AppError> {
         Self::check_alive(session)?;
         let k = join_key(&key(parent), base);
-        self.remote
-            .tree
-            .lock()
-            .unwrap()
-            .insert(k.clone(), Entry::File(Vec::new()));
+        let mut tree = self.remote.tree.lock().unwrap();
+        if self.exclusive_create && tree.contains_key(&k) {
+            return Err(AppError::AlreadyExists(k));
+        }
+        tree.insert(k.clone(), Entry::File(Vec::new()));
         Ok(PathBuf::from(k))
+    }
+
+    fn supports_exclusive_create(&self) -> bool {
+        self.exclusive_create
     }
 
     fn rename(

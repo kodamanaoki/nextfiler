@@ -266,3 +266,49 @@ fn live_write_against_real_openssh() {
         .unwrap();
     assert!(!fs.exists(Path::new(&dir)));
 }
+
+/// #2627: 本物の OpenSSH で `create_file` が既存を変えない（O_EXCL）こと。
+/// SFTPv3 の OpenSSH は既存衝突を汎用の `SSH_FX_FAILURE` で返すと見込み、実装は stat で
+/// 実在を引いて `AlreadyExists` に読み替える——その読み替えがここで裏付けられる。
+#[test]
+#[ignore = "requires local SFTP dev server at 127.0.0.1:2222 (see module docs)"]
+fn live_exclusive_create_keeps_existing_content() {
+    use crate::domain::error::AppError;
+    use std::io::Write;
+
+    let fs = connect();
+    let name = format!("nf2627-{}.txt", std::process::id());
+    let fresh = format!("nf2627-fresh-{}.txt", std::process::id());
+    let existing = PathBuf::from(format!("/upload/{name}"));
+    let fresh_path = PathBuf::from(format!("/upload/{fresh}"));
+    let _ = fs.delete_items(
+        &[existing.clone(), fresh_path.clone()],
+        None,
+        None,
+        None,
+        None,
+    );
+
+    {
+        let mut writer = fs.open_write(&existing, Some(8), None, None).unwrap();
+        writer.write_all(b"original").unwrap();
+        writer.flush().unwrap();
+    }
+
+    let result = fs.create_file(Path::new("/upload"), &name, None);
+    let content = {
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut fs.open_read(&existing).unwrap(), &mut buf).unwrap();
+        buf
+    };
+    let created = fs.create_file(Path::new("/upload"), &fresh, None);
+
+    let _ = fs.delete_items(&[existing, fresh_path], None, None, None, None);
+
+    assert!(
+        matches!(result, Err(AppError::AlreadyExists(_))),
+        "got {result:?}"
+    );
+    assert_eq!(content, b"original", "existing content must be untouched");
+    assert!(created.is_ok(), "a new name must be created: {created:?}");
+}

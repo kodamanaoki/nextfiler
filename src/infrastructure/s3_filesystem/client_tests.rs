@@ -262,6 +262,7 @@ async fn test_retired_client_sends_nothing_for_any_operation() {
             .map(|_| ()),
         client.head_object("b", "k").await.map(|_| ()),
         client.put_object("b", "k", b"x".to_vec()).await,
+        client.put_object_if_absent("b", "k").await,
         client.delete_object("b", "k").await,
         client.copy_object("b", "k", "b", "k2").await,
         client.create_multipart_upload("b", "k").await.map(|_| ()),
@@ -844,4 +845,89 @@ async fn test_error_body_drives_the_error_kind() {
         matches!(err, AppError::AuthenticationError(_)),
         "署名不一致は認証エラーとして出す: {err:?}"
     );
+}
+
+/// #2627: 条件付き PUT は `If-None-Match: *` と空ボディの実ハッシュ・`Content-Length: 0` を送る。
+/// ヘッダーが無いと既存キーを空で上書きする。
+#[tokio::test]
+async fn put_object_if_absent_sends_if_none_match_star() {
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("PUT", "/my-bucket/new.txt")
+        .match_header("if-none-match", "*")
+        .match_header("content-length", "0")
+        .match_header("x-amz-content-sha256", EMPTY_PAYLOAD_SHA256)
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let client = mock_client(&server);
+    client
+        .put_object_if_absent("my-bucket", "new.txt")
+        .await
+        .unwrap();
+    mock.assert_async().await;
+}
+
+/// #2627: 412（`PreconditionFailed`＝同名キーが既にある）は `AlreadyExists`。
+#[tokio::test]
+async fn put_object_if_absent_maps_412_to_already_exists() {
+    let mut server = mockito::Server::new_async().await;
+    let _m = server
+        .mock("PUT", "/my-bucket/a.txt")
+        .match_header("if-none-match", "*")
+        .with_status(412)
+        .with_body("<Error><Code>PreconditionFailed</Code><Message>x</Message></Error>")
+        .create_async()
+        .await;
+
+    let client = mock_client(&server);
+    let err = client
+        .put_object_if_absent("my-bucket", "a.txt")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
+}
+
+/// #2627: 409（`ConditionalRequestConflict`＝同時の条件付き書き込みに先を越された）も
+/// `AlreadyExists`。
+#[tokio::test]
+async fn put_object_if_absent_maps_409_to_already_exists() {
+    let mut server = mockito::Server::new_async().await;
+    let _m = server
+        .mock("PUT", "/my-bucket/a.txt")
+        .match_header("if-none-match", "*")
+        .with_status(409)
+        .with_body("<Error><Code>ConditionalRequestConflict</Code><Message>x</Message></Error>")
+        .create_async()
+        .await;
+
+    let client = mock_client(&server);
+    let err = client
+        .put_object_if_absent("my-bucket", "a.txt")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
+}
+
+/// #2627: `ConditionalRequestConflict` 以外の 409 は「既存」ではなく通常のエラー。
+/// 409 を一律 `AlreadyExists` にすると、本当の失敗が「同名がある」に化ける。
+#[tokio::test]
+async fn put_object_if_absent_does_not_map_other_409_to_already_exists() {
+    let mut server = mockito::Server::new_async().await;
+    let _m = server
+        .mock("PUT", "/my-bucket/a.txt")
+        .match_header("if-none-match", "*")
+        .with_status(409)
+        .with_body("<Error><Code>OperationAborted</Code><Message>x</Message></Error>")
+        .create_async()
+        .await;
+
+    let client = mock_client(&server);
+    let err = client
+        .put_object_if_absent("my-bucket", "a.txt")
+        .await
+        .unwrap_err();
+    assert!(!matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
 }

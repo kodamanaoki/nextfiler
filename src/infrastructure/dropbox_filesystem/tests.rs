@@ -2234,3 +2234,66 @@ async fn timestamp_declaration_matches_implementation() {
     >("Dropbox", &home_url("a.txt"))
     .await;
 }
+
+// ─── create_file: 排他的作成（#2627）────────────────────────────────────────
+
+/// `strict_conflict: true` が載ること。無いと、同一内容（空）の既存に 200 で既存のメタデータが
+/// 返り、他者の空ファイルを自分が作った物として扱ってしまう（実測 2026-10-13）。
+#[test]
+fn create_file_sends_strict_conflict() {
+    let mut server = Server::new();
+    let m = server
+        .mock("POST", "/files/upload")
+        .match_header(
+            "Dropbox-API-Arg",
+            Matcher::Regex(r#""strict_conflict":true"#.to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"name":"a.txt","path_display":"/Work/a.txt","size":0}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    fs.create_file(&home_url("Work"), "a.txt", None)
+        .expect("create_file should succeed");
+    m.assert();
+}
+
+#[test]
+fn create_file_maps_path_conflict_to_already_exists() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("POST", "/files/upload")
+        .with_status(409)
+        .with_body(r#"{"error_summary":"path/conflict/file/..","error":{".tag":"path"}}"#)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let err = fs
+        .create_file(&home_url("Work"), "a.txt", None)
+        .unwrap_err();
+    assert!(matches!(err, AppError::AlreadyExists(_)), "{err:?}");
+}
+
+/// `path/not_found` など別の 409 は `AlreadyExists` にしない。
+#[test]
+fn create_file_does_not_map_other_409_to_already_exists() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("POST", "/files/upload")
+        .with_status(409)
+        .with_body(r#"{"error_summary":"path/not_found/..","error":{".tag":"path"}}"#)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let err = fs
+        .create_file(&home_url("Work"), "a.txt", None)
+        .unwrap_err();
+    assert!(matches!(err, AppError::DropboxError(_)), "{err:?}");
+}
+
+#[test]
+fn declares_exclusive_create() {
+    let server = Server::new();
+    assert!(create_test_fs(&server.url()).supports_exclusive_create());
+}

@@ -303,14 +303,30 @@ pub(crate) async fn is_web_link(
     resp.status().is_success()
 }
 
+/// 409 の本文が `code == "item_name_in_use"`（同じ親に同名の項目がある）か（#2627）。
+/// 文字列の部分一致ではなく JSON の `code` フィールドで判定する。
+fn is_item_name_in_use_body(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["code"].as_str().map(|c| c == "item_name_in_use"))
+        .unwrap_or(false)
+}
+
 /// マルチパート simple upload を実行し、作成・更新されたファイルのレスポンスを返す。
 /// `attributes` を渡すと multipart の `attributes` パートとして先に送る（新規作成用）。
+///
+/// 新規作成（`attributes` あり）で同名が既にあると Box は 409 `item_name_in_use` を返し、既存の
+/// 中身は変わらない（実測 2026-10-13）。これは `AppError::AlreadyExists(name)` にする（#2627）。
 async fn multipart_upload(
     http: &CloudHttp<'_>,
     url: &str,
     attributes: Option<serde_json::Value>,
     bytes: Vec<u8>,
 ) -> Result<BoxUploadResult, AppError> {
+    let created_name = attributes
+        .as_ref()
+        .and_then(|a| a["name"].as_str())
+        .map(str::to_string);
     let mut form = reqwest::multipart::Form::new();
     if let Some(attrs) = attributes {
         form = form.text("attributes", attrs.to_string());
@@ -327,7 +343,18 @@ async fn multipart_upload(
         .send()
         .await
         .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
-    let resp = check_box_response(resp, "upload").await?;
+    let resp = if resp.status() == reqwest::StatusCode::CONFLICT {
+        let body = resp
+            .text()
+            .await
+            .unwrap_or_else(|e| format!("(failed to read body: {})", e));
+        return Err(match created_name {
+            Some(name) if is_item_name_in_use_body(&body) => AppError::AlreadyExists(name),
+            _ => AppError::BoxError(format!("upload: HTTP 409 Conflict - {}", body)),
+        });
+    } else {
+        check_box_response(resp, "upload").await?
+    };
     resp.json()
         .await
         .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))
@@ -937,6 +964,12 @@ impl CloudProvider for BoxProvider {
         // フラット id パスでは `src.parent()` が複製先を導けないため、呼び出し元が渡す
         // 複製先フォルダー（`dest_dir`）をそのまま親 id として使う。
         dest_dir
+    }
+
+    /// `create_file` は同名があると 409 `item_name_in_use` を返し、既存の中身を変えない
+    /// （実アカウントの生 API プローブ、2026-10-13）。#2627。
+    fn supports_exclusive_create(&self) -> bool {
+        true
     }
 
     fn requires_create_before_write(&self) -> bool {

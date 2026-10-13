@@ -74,6 +74,10 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
     /// Graph のドキュメントに「The `conflictBehavior` parameter isn't supported for
     /// OneDrive Consumer.」と明記されており、個人用 OneDrive では上書きを頼まれても
     /// `replace` を渡す意味がない。既定 `true`（SharePoint / OneDrive for Business）。
+    ///
+    /// これは copy / move の `conflictBehavior`（`replace`）の話。content PUT（`create_file`）の
+    /// `conflictBehavior=fail` は個人用でも 409 `nameAlreadyExists` になる（#2627 で実測
+    /// 2026-10-13）ので、`create_file` はこの宣言を見ずに常に付ける。
     fn supports_conflict_behavior(&self) -> bool {
         true
     }
@@ -814,13 +818,17 @@ impl<P: GraphProvider> GraphFileSystem<P> {
 
         let encoded_name = urlencoding::encode(name).into_owned();
         let url = if item_path.is_empty() {
-            format!("{}/root:/{}:/content", content_root, encoded_name)
+            format!(
+                "{}/root:/{}:/content{}",
+                content_root, encoded_name, CREATE_FILE_QUERY
+            )
         } else {
             format!(
-                "{}/root:/{}/{}:/content",
+                "{}/root:/{}/{}:/content{}",
                 content_root,
                 graph_api_utils::encode_item_path_for_api(&item_path),
-                encoded_name
+                encoded_name,
+                CREATE_FILE_QUERY
             )
         };
 
@@ -836,14 +844,22 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .send()
             .await
             .map_err(|e| P::make_error(e.to_string()))?;
-        graph_api_utils::check_graph_response(response, "Failed to create file", P::make_error)
-            .await?;
-
         let full_item_path = if item_path.is_empty() {
             name.to_string()
         } else {
             format!("{}/{}", item_path, name)
         };
+        // 同名が既にあれば 409 `nameAlreadyExists`（中身は変わらない）。他の失敗と区別して返す。
+        if response.status() == reqwest::StatusCode::CONFLICT {
+            let body = response.text().await.unwrap_or_default();
+            if is_name_already_exists_body(&body) {
+                return Err(AppError::AlreadyExists(full_item_path));
+            }
+            return Err(P::make_error(format!("Failed to create file: {}", body)));
+        }
+        graph_api_utils::check_graph_response(response, "Failed to create file", P::make_error)
+            .await?;
+
         Ok(P::build_result_path(&ctx, &full_item_path))
     }
 
@@ -1452,6 +1468,22 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
 
 // ─── WritableFileSystem 実装 ─────────────────────────────────────────────
 
+/// `create_file` の空 PUT に付ける、既存を上書きしない指定（#2627）。
+/// `@` は生のままでも `%40` でも同じに解釈される（実測 2026-10-13）。
+const CREATE_FILE_QUERY: &str = "?@microsoft.graph.conflictBehavior=fail";
+
+/// 409 の本文が `error.code == "nameAlreadyExists"` か（文字列の部分一致ではなく JSON で判定）。
+fn is_name_already_exists_body(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v["error"]["code"]
+                .as_str()
+                .map(|c| c == "nameAlreadyExists")
+        })
+        .unwrap_or(false)
+}
+
 impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
     /// 親と名前は**分かれたまま届く**ので、割り戻しは要らない（#1855）。以前はここが
     /// [`join_child`] で組んだ 1 本を受けて [`split_child`] で割り戻していた——連結と分解を対で
@@ -1474,6 +1506,13 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
     ) -> Result<PathBuf, AppError> {
         block_on_async(self.create_dir_async(parent_path, name))?
             .map(|()| crate::domain::fs_boundary_path::join_child(parent_path, name))
+    }
+
+    /// `create_file` は `?@microsoft.graph.conflictBehavior=fail` 付きの空 PUT で、同名があれば
+    /// 409 `nameAlreadyExists` を返し既存の中身を変えない（#2627）。OneDrive 個人・ビジネスとも
+    /// 実アカウントの生 API プローブで確認（2026-10-13）。SharePoint もビジネスと同じ Graph。
+    fn supports_exclusive_create(&self) -> bool {
+        true
     }
 
     fn create_file(

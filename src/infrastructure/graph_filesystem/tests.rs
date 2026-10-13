@@ -1115,3 +1115,74 @@ fn copied_items_exclude_skipped_conflicts() {
         Some(vec![PathBuf::from("src/b.txt")])
     );
 }
+
+// ─── create_file: 排他的作成（#2627）────────────────────────────────────────
+
+const CREATE_PATH: &str = "/drives/testdrive/root:/folder/a.txt:/content";
+
+/// 空 PUT に `@microsoft.graph.conflictBehavior=fail` が載ること。無いと同名の既存を空で
+/// 上書きしてしまうため、クエリが無ければモックに一致せず（501）落ちる。
+#[test]
+fn create_file_sends_conflict_behavior_fail() {
+    let mut server = Server::new();
+    let put = server
+        .mock("PUT", CREATE_PATH)
+        .match_query(Matcher::UrlEncoded(
+            "@microsoft.graph.conflictBehavior".into(),
+            "fail".into(),
+        ))
+        .with_status(201)
+        .with_body("{}")
+        .expect(1)
+        .create();
+
+    let fs = test_fs(&server.url());
+    let created = fs
+        .create_file(Path::new("folder"), "a.txt", None)
+        .expect("新規名は作れる");
+    put.assert();
+    assert_eq!(created, PathBuf::from("folder/a.txt"));
+}
+
+/// 409 + `nameAlreadyExists` は `AlreadyExists`。
+#[test]
+fn create_file_maps_name_already_exists_to_already_exists() {
+    let mut server = Server::new();
+    let _put = server
+        .mock("PUT", CREATE_PATH)
+        .match_query(Matcher::Any)
+        .with_status(409)
+        .with_body(r#"{"error":{"code":"nameAlreadyExists","message":"exists"}}"#)
+        .create();
+
+    let fs = test_fs(&server.url());
+    let err = fs
+        .create_file(Path::new("folder"), "a.txt", None)
+        .unwrap_err();
+    assert!(matches!(err, AppError::AlreadyExists(_)), "{err:?}");
+}
+
+/// 409 でも別のコードは `AlreadyExists` にしない（例: `resourceLocked`）。
+#[test]
+fn create_file_does_not_map_other_409_to_already_exists() {
+    let mut server = Server::new();
+    let _put = server
+        .mock("PUT", CREATE_PATH)
+        .match_query(Matcher::Any)
+        .with_status(409)
+        .with_body(r#"{"error":{"code":"resourceLocked","message":"locked"}}"#)
+        .create();
+
+    let fs = test_fs(&server.url());
+    let err = fs
+        .create_file(Path::new("folder"), "a.txt", None)
+        .unwrap_err();
+    assert!(!matches!(err, AppError::AlreadyExists(_)), "{err:?}");
+    assert!(err.to_string().contains("resourceLocked"), "{err}");
+}
+
+#[test]
+fn declares_exclusive_create() {
+    let server = Server::new();
+    assert!(test_fs(&server.url()).supports_exclusive_create());
+}

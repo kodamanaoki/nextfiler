@@ -500,6 +500,10 @@ async fn test_create_file_sends_content_length_zero() {
 
     let _mock = server
         .mock("PUT", "/me/drive/root:/Documents/New%20File:/content")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "@microsoft.graph.conflictBehavior".into(),
+            "fail".into(),
+        ))
         .match_header("authorization", "Bearer dummy_token")
         .match_header("content-length", "0")
         .with_status(201)
@@ -524,6 +528,33 @@ async fn test_create_file_sends_content_length_zero() {
         "作成した項目のパスを返すこと"
     );
     _mock.assert_async().await;
+}
+
+/// #2627: content PUT の `conflictBehavior=fail` は個人用でも 409 `nameAlreadyExists` になる
+/// （実測 2026-10-13）。`supports_conflict_behavior` が false の Personal でも `create_file` が
+/// fail を付け、409 を `AlreadyExists` にすること（宣言を見て付けなくなる退行で落ちる）。
+#[tokio::test]
+async fn create_file_on_personal_maps_name_already_exists() {
+    let mut server = Server::new_async().await;
+
+    let mock = server
+        .mock("PUT", "/me/drive/root:/Documents/New%20File:/content")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "@microsoft.graph.conflictBehavior".into(),
+            "fail".into(),
+        ))
+        .match_header("content-length", "0")
+        .with_status(409)
+        .with_body(r#"{"error":{"code":"nameAlreadyExists","message":"The specified item name already exists."}}"#)
+        .create_async()
+        .await;
+
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let parent = PathBuf::from("https://onedrive.live.com/Documents");
+    let err = fs.create_file_async(&parent, "New File").await.unwrap_err();
+
+    assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
+    mock.assert_async().await;
 }
 
 // ─── クエリ付きロケーションの直下（#1804）─────────────────────────────────

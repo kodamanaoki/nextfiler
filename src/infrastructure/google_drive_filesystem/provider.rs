@@ -904,6 +904,13 @@ impl CloudProvider for GoogleDriveProvider {
         dest_dir
     }
 
+    /// Google Drive は id ベースで同名を許すため、`create_file`（`POST /files`）は同名があっても
+    /// **別の新しい id の実体を作って**そのハンドルを返し、既存は変えない（実測 2026-10-13: 同名で
+    /// 2 回 POST → どちらも 200 で別 id）。契約の (b)（既存と別の新しい実体）の側。#2627。
+    fn supports_exclusive_create(&self) -> bool {
+        true
+    }
+
     fn requires_create_before_write(&self) -> bool {
         // Google Drive はファイル本体への書き込み前に、`create_file` で実 id を取得する必要がある。
         true

@@ -4057,3 +4057,10 @@ async fn list_page_marks_only_exportable_native_items_with_a_subkind() {
         ]
     );
 }
+
+/// 同名でも別の新しい id の実体を作り、既存は変えない（実測 2026-10-13）ので、契約の (b) の側として
+/// 排他的作成を宣言する（#2627）。
+#[test]
+fn google_drive_declares_exclusive_create() {
+    assert!(GoogleDriveProvider::create().supports_exclusive_create());
+}

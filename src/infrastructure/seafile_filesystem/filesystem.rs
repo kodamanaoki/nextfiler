@@ -800,6 +800,13 @@ impl WritableFileSystem for SeafileFileSystem {
         true
     }
 
+    /// 事前確認（`ensure_free`）で既存を避け、競争で同名が現れてサーバーが自動改名した場合も、
+    /// 今作ったばかりの空ファイルを削除して `AlreadyExists` を返す＝既存を変えず、改名された
+    /// 実体も残さない（#2627）。
+    fn supports_exclusive_create(&self) -> bool {
+        true
+    }
+
     fn create_file(
         &self,
         parent_path: &Path,
@@ -818,7 +825,15 @@ impl WritableFileSystem for SeafileFileSystem {
         self.ensure_free(&repo_id, &inner)?;
         let actual = block_on_async(self.client.create_file(&repo_id, &inner))??;
         if actual != base_name {
-            return Err(server_renamed_error(base_name, &actual));
+            // サーバーが `x (1).ext` として作ってしまった空ファイルを取り消す。取り消せなければ、
+            // 残った名前を伝える従来のエラーにする。
+            let renamed_inner = join_inner(&parent_inner, &actual);
+            return Err(
+                match block_on_async(self.client.delete_file(&repo_id, &renamed_inner)) {
+                    Ok(Ok(())) => AppError::AlreadyExists(to_fs_path(&repo_id, &inner)),
+                    _ => server_renamed_error(base_name, &actual),
+                },
+            );
         }
         Ok(PathBuf::from(to_fs_path(&repo_id, &inner)))
     }

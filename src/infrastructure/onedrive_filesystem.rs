@@ -541,6 +541,10 @@ impl GraphProvider for OneDriveProvider {
 
     /// 個人用 OneDrive（Consumer）は `@microsoft.graph.conflictBehavior` 非対応（#1102）。
     /// Business は SharePoint と同じ Graph の挙動なので受け付ける。
+    ///
+    /// これは copy / move の `conflictBehavior`（`replace`）の話。content PUT（`create_file`）の
+    /// `conflictBehavior=fail` は個人用でも 409 `nameAlreadyExists` になる（#2627 で実測
+    /// 2026-10-13）ので、`create_file` はこの宣言を見ずに常に付ける。
     fn supports_conflict_behavior(&self) -> bool {
         self.drive_type == OneDriveType::Business
     }

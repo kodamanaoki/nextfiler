@@ -350,6 +350,13 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         false
     }
 
+    /// `create_file` が既存の実体を変えないと保証できるか（既定 `false`）。
+    /// 意味は `WritableFileSystem::supports_exclusive_create` と同じで、
+    /// `ConnectionFileSystem` がそのまま委譲する。
+    fn supports_exclusive_create(&self) -> bool {
+        false
+    }
+
     /// 同一インスタンス内でサーバーサイド copy/move（[`copy_one`](Self::copy_one) /
     /// [`move_one`](Self::move_one)）を行えるか。
     ///

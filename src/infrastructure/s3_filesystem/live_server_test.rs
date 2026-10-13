@@ -587,3 +587,32 @@ fn live_register_connection_for_gui() {
         config.bucket
     );
 }
+
+/// #2627: 実サーバーで `create_file` が既存キーの中身を変えない（`If-None-Match: *` → 412）こと。
+#[test]
+#[ignore]
+fn live_exclusive_create_keeps_existing_content() {
+    let config = live_or_skip!();
+    let fs = config.filesystem();
+    let work = config.work_dir();
+    let writable = fs.as_writable().expect("S3 is writable");
+    mkdir(writable, &work).expect("create_dir");
+
+    let existing = work.join("exists.txt");
+    write_file(&fs, &existing, b"original");
+
+    let result = writable.create_file(&work, "exists.txt", None);
+    let content = read_file(&fs, &existing);
+    let created = writable.create_file(&work, "fresh.txt", None);
+
+    let fresh_exists = fs.exists(&work.join("fresh.txt"));
+    cleanup(&fs, &work);
+
+    assert!(
+        matches!(result, Err(AppError::AlreadyExists(_))),
+        "got {result:?}"
+    );
+    assert_eq!(content, b"original", "existing content must be untouched");
+    assert!(created.is_ok(), "a new name must be created: {created:?}");
+    assert!(fresh_exists);
+}
