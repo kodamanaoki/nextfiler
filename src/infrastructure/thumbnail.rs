@@ -65,10 +65,211 @@ impl Drop for GdiThumbBitmap {
     }
 }
 
-/// 書庫の読み出しをプロセス全体で 1 本に直列化するゲート。可視範囲の全件が 1 ジョブ 1 スレッドで
-/// 同時に来るため、ソリッド 7z の重複展開や RAR のロック待ちを CPU コア数ぶん並べないための直列化。
-/// デコード（WIC）はゲートの外で行う。
-static ARCHIVE_READ_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// 書庫内エントリの読み出しの、プロセスで唯一の窓口（#1445 / #2636）。
+static ARCHIVE_READS: ArchiveReadCoordinator = ArchiveReadCoordinator::new();
+
+/// 待っている間に取り消されていないかを見直す間隔。
+const ARCHIVE_READ_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// 書庫内エントリの読み出しを**プロセス全体で 1 本に直列化しつつ、待っている要求を相乗りさせる**
+/// 窓口（#2636）。
+///
+/// 可視範囲の全件は 1 ジョブ 1 スレッドでほぼ同時に来る。1 件ずつ読むとソリッド 7z は毎回
+/// ブロックの先頭から復号し直し、N 件で O(N²) になる（#1445 の実測で可視 34 件に 93 秒）。
+/// そこで、読み手（リーダー）は**その時点で待っている同じ FS の要求をまとめて**
+/// [`FileSystem::read_many_bounded`] で 1 パスで読む。結果は 1 件届くたびに渡し、待ち手は
+/// それぞれのスレッドで（窓口の外で）デコードする。
+///
+/// 待ち手は [`ARCHIVE_READ_POLL`] ごとに自分の取り消しを見て、取り消されていれば読まずに抜ける。
+/// リーダーが取り消されたときは、他の要求の**失敗**は渡さない（取り消しで止まった読みの失敗で
+/// 待ち手をアイコンへ落とさない）。待ち手は次のリーダーで読み直す。
+struct ArchiveReadCoordinator {
+    state: std::sync::Mutex<CoordinatorState>,
+    changed: std::sync::Condvar,
+}
+
+struct CoordinatorState {
+    /// リーダーが読んでいる最中か。
+    reading: bool,
+    next_ticket: u64,
+    /// 結果を待っている要求（読み中の分も含む）。
+    pending: Vec<PendingRead>,
+    /// 届いた結果（チケット → 結果）。受け取るか、要求が離れたときに消す。
+    done: std::collections::BTreeMap<u64, Result<Vec<u8>, AppError>>,
+}
+
+struct PendingRead {
+    ticket: u64,
+    fs: std::sync::Arc<dyn FileSystem>,
+    path: std::path::PathBuf,
+}
+
+/// 要求の登録を、どの経路で抜けても外す。
+struct Registration<'a> {
+    coordinator: &'a ArchiveReadCoordinator,
+    ticket: u64,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        let mut state = self.coordinator.lock();
+        state.pending.retain(|p| p.ticket != self.ticket);
+        state.done.remove(&self.ticket);
+    }
+}
+
+/// リーダーの読みが終わったら（panic でも）「読み中」を下ろし、待ち手を起こす。下ろし忘れると
+/// 以後の書庫サムネイルが誰も読まないまま待ち続ける。
+struct ReadingGuard<'a>(&'a ArchiveReadCoordinator);
+
+impl Drop for ReadingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().reading = false;
+        self.0.changed.notify_all();
+    }
+}
+
+fn cancelled_read() -> AppError {
+    AppError::Io(std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "archive thumbnail job was cancelled",
+    ))
+}
+
+impl ArchiveReadCoordinator {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(CoordinatorState {
+                reading: false,
+                next_ticket: 0,
+                pending: Vec::new(),
+                done: std::collections::BTreeMap::new(),
+            }),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CoordinatorState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `path` の先頭 `limit` バイトを読む。取り消されたら `Interrupted`。
+    fn read(
+        &self,
+        fs: &std::sync::Arc<dyn FileSystem>,
+        path: &std::path::Path,
+        limit: u64,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<u8>, AppError> {
+        let ticket = {
+            let mut state = self.lock();
+            let ticket = state.next_ticket;
+            state.next_ticket += 1;
+            state.pending.push(PendingRead {
+                ticket,
+                fs: fs.clone(),
+                path: path.to_path_buf(),
+            });
+            ticket
+        };
+        let _registration = Registration {
+            coordinator: self,
+            ticket,
+        };
+        self.wait_for(ticket, fs, limit, cancel)
+    }
+
+    fn wait_for(
+        &self,
+        ticket: u64,
+        fs: &std::sync::Arc<dyn FileSystem>,
+        limit: u64,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<u8>, AppError> {
+        use std::sync::atomic::Ordering;
+        let mut state = self.lock();
+        loop {
+            // 抜けるときは同じロックの中で登録も外す。外すのを `Registration` の Drop（ロックを
+            // 放した後）に任せると、その隙に次のリーダーが「まだ届いていない要求」として読み直す。
+            if let Some(result) = state.done.remove(&ticket) {
+                state.pending.retain(|p| p.ticket != ticket);
+                return result;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                state.pending.retain(|p| p.ticket != ticket);
+                return Err(cancelled_read());
+            }
+            if !state.reading {
+                state.reading = true;
+                let batch: Vec<(u64, std::path::PathBuf)> = state
+                    .pending
+                    .iter()
+                    .filter(|p| {
+                        std::sync::Arc::ptr_eq(&p.fs, fs) && !state.done.contains_key(&p.ticket)
+                    })
+                    .map(|p| (p.ticket, p.path.clone()))
+                    .collect();
+                drop(state);
+                {
+                    let _reading = ReadingGuard(self);
+                    self.read_batch(fs.as_ref(), &batch, limit, cancel);
+                }
+                state = self.lock();
+                continue;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, ARCHIVE_READ_POLL)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// `batch` を 1 パスで読み、届いた順に `done` へ入れて待ち手を起こす。`cancel` はリーダーの
+    /// 取り消し。
+    fn read_batch(
+        &self,
+        fs: &dyn FileSystem,
+        batch: &[(u64, std::path::PathBuf)],
+        limit: u64,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) {
+        use std::sync::atomic::Ordering;
+        let paths: Vec<&std::path::Path> = batch.iter().map(|(_, p)| p.as_path()).collect();
+        let delivered = vec![std::cell::Cell::new(false); batch.len()];
+        let mut deliver = |i: usize, result: Result<Vec<u8>, AppError>| {
+            let Some(&(ticket, _)) = batch.get(i) else {
+                return;
+            };
+            delivered[i].set(true);
+            // リーダーが取り消されたなら、失敗は取り消しで止まった読みのものかもしれない。
+            // 待ち手には渡さず、次のリーダーで読み直させる。
+            if result.is_err() && cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut state = self.lock();
+            if state.pending.iter().any(|p| p.ticket == ticket) {
+                state.done.insert(ticket, result);
+                self.changed.notify_all();
+            }
+        };
+        fs.read_many_bounded(&paths, limit, Some(cancel), &mut deliver);
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        // 契約（各添字に 1 回）を破った FS でも、待ち手が読み直しを繰り返さないよう失敗で埋める。
+        for i in 0..batch.len() {
+            if !delivered[i].get() {
+                deliver(
+                    i,
+                    Err(AppError::Io(std::io::Error::other(
+                        "archive entry was not delivered",
+                    ))),
+                );
+            }
+        }
+    }
+}
 
 /// サムネイル解決バックエンド（`IShellItemImageFactory`）。`RoleKind::Thumbnail` の投入時に
 /// submitter（`RolesController::submit_role_jobs`）が kind で選び分けて使う（#534）。生成に
@@ -131,31 +332,17 @@ impl ThumbnailResolver {
     /// アイコンへフォールバックする）。
     ///
     /// OS の thumbcache は書庫内を扱わないのでディスクキャッシュは無い（ビュー側 LRU のみ）。
-    /// 鍵を尋ねない入口（`open_read_bounded`）なので、暗号化で鍵が無ければ `Err`＝アイコン。
-    /// 読み出しコストは形式次第: ソリッド 7z は先行エントリを全展開し、RAR はプロセス全体の
-    /// unrar ロックで直列化される。
+    /// 鍵を尋ねない入口（`read_many_bounded`）なので、暗号化で鍵が無ければ `Err`＝アイコン。
+    /// 読み出しは [`ArchiveReadCoordinator`] を通し、同時に待っている要求とまとめて 1 パスで読む
+    /// （#2636）。RAR はプロセス全体の unrar ロックで直列化される。
     fn generate_from_entry(
         &self,
-        fs: &dyn FileSystem,
+        fs: &std::sync::Arc<dyn FileSystem>,
         path: &std::path::Path,
         size: i32,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Box<dyn ThumbBitmap>, AppError> {
-        use std::io::Read;
-        let bytes = {
-            let _gate = ARCHIVE_READ_GATE.lock().unwrap_or_else(|e| e.into_inner());
-            // ゲートを待っている間に取り消されたジョブは読まない。
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(AppError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "archive thumbnail job was cancelled",
-                )));
-            }
-            let mut reader = fs.open_read_bounded(path, MAX_IMAGE_BYTES + 1, Some(cancel))?;
-            let mut bytes = Vec::new();
-            reader.read_to_end(&mut bytes).map_err(AppError::Io)?;
-            bytes
-        };
+        let bytes = ARCHIVE_READS.read(fs, path, MAX_IMAGE_BYTES + 1, cancel)?;
         if bytes.len() as u64 > MAX_IMAGE_BYTES {
             return Err(AppError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -233,7 +420,7 @@ impl RoleResolver for ThumbnailResolver {
                     if let Some(RoleEntryFs(fs)) = item.entry_fs.as_ref()
                         && is_image_name(&item.name, &item.path)
                         && let Ok(thumb) = self.generate_from_entry(
-                            fs.as_ref(),
+                            fs,
                             &item.path,
                             self.requested_size(item),
                             cancel,
@@ -584,5 +771,251 @@ mod tests {
             .unwrap();
         assert!(matches!(value, RoleValue::Icon(_)), "{value:?}");
         assert_eq!(fs.calls.load(Ordering::Relaxed), 0);
+    }
+
+    /// 一括読み（`read_many_bounded`）の回数と中身を記録し、**最初の 1 回だけ**関門で止める FS。
+    /// 各件はパス文字列のバイト列を返す。リーダーの取り消しが立っていれば全件を取り消しで返す
+    /// （既定実装と同じ振る舞い）。
+    struct BatchFs {
+        batches: std::sync::Mutex<Vec<Vec<String>>>,
+        gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        started: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    }
+
+    impl FileSystem for BatchFs {
+        fn list_directory(
+            &self,
+            _path: &std::path::Path,
+            _sink: &mut dyn crate::domain::file_system::ListingSink,
+            _cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn exists(&self, _path: &std::path::Path) -> bool {
+            true
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(Vec::new())
+        }
+        fn get_item(&self, path: &std::path::Path) -> Result<crate::domain::FileItem, AppError> {
+            Err(AppError::PathNotFound(path.display().to_string()))
+        }
+        fn read_many_bounded(
+            &self,
+            paths: &[&std::path::Path],
+            _limit: u64,
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+            on_entry: &mut dyn FnMut(usize, Result<Vec<u8>, AppError>),
+        ) {
+            self.batches
+                .lock()
+                .unwrap()
+                .push(paths.iter().map(|p| p.display().to_string()).collect());
+            let _ = self.started.lock().unwrap().send(());
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.recv();
+            }
+            let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+            for (i, p) in paths.iter().enumerate() {
+                if cancelled {
+                    on_entry(i, Err(AppError::OperationCancelled));
+                } else {
+                    on_entry(i, Ok(p.display().to_string().into_bytes()));
+                }
+            }
+        }
+    }
+
+    /// `BatchFs` と、その関門を開ける送り口・一括読みの開始を受ける受け口。
+    fn batch_fs() -> (
+        Arc<BatchFs>,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        let (open, gate) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let fs = Arc::new(BatchFs {
+            batches: std::sync::Mutex::new(Vec::new()),
+            gate: std::sync::Mutex::new(Some(gate)),
+            started: std::sync::Mutex::new(started_tx),
+        });
+        (fs, open, started_rx)
+    }
+
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// 窓口に `n` 件の要求が登録されるまで待つ（固定 sleep でなく状態で待つ）。
+    fn wait_pending(coordinator: &ArchiveReadCoordinator, n: usize) {
+        let deadline = std::time::Instant::now() + WAIT;
+        while coordinator.lock().pending.len() < n {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "要求が {n} 件そろわない"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// リーダーが読んでいる間に来た要求は、次の 1 回の一括読みにまとめられる（#2636）。
+    /// 1 件ずつ読む実装（旧ゲート）だと一括読みが 6 回になって落ちる。
+    #[test]
+    fn coordinator_batches_waiting_requests_into_one_read() {
+        let coordinator = ArchiveReadCoordinator::new();
+        let (fs, open, started) = batch_fs();
+        let dyn_fs: Arc<dyn FileSystem> = fs.clone();
+        std::thread::scope(|s| {
+            let leader = s.spawn(|| {
+                coordinator.read(
+                    &dyn_fs,
+                    std::path::Path::new("a"),
+                    16,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+            });
+            started
+                .recv_timeout(WAIT)
+                .expect("最初の一括読みが始まらない");
+            let waiters: Vec<_> = ["b", "c", "d", "e", "f"]
+                .into_iter()
+                .map(|name| {
+                    let (coordinator, dyn_fs) = (&coordinator, &dyn_fs);
+                    s.spawn(move || {
+                        (
+                            name,
+                            coordinator.read(
+                                dyn_fs,
+                                std::path::Path::new(name),
+                                16,
+                                &std::sync::atomic::AtomicBool::new(false),
+                            ),
+                        )
+                    })
+                })
+                .collect();
+            wait_pending(&coordinator, 6);
+            open.send(()).unwrap();
+            assert_eq!(leader.join().unwrap().unwrap(), b"a");
+            for waiter in waiters {
+                let (name, result) = waiter.join().unwrap();
+                assert_eq!(result.unwrap(), name.as_bytes());
+            }
+        });
+        let batches = fs.batches.lock().unwrap().clone();
+        assert_eq!(batches.len(), 2, "{batches:?}");
+        let mut second = batches[1].clone();
+        second.sort();
+        assert_eq!(second, ["b", "c", "d", "e", "f"]);
+        assert!(coordinator.lock().pending.is_empty());
+        assert!(coordinator.lock().done.is_empty());
+    }
+
+    /// 待っている間に取り消された要求は、リーダーの読みが終わるのを待たずに抜け、次の一括読みの
+    /// 対象にも入らない。取り消しを見ずに条件変数で待ち続けると、関門を開けるまで抜けずに落ちる。
+    #[test]
+    fn coordinator_cancelled_waiter_leaves_without_read() {
+        let coordinator = ArchiveReadCoordinator::new();
+        let (fs, open, started) = batch_fs();
+        let dyn_fs: Arc<dyn FileSystem> = fs.clone();
+        let waiter_cancel = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let leader = s.spawn(|| {
+                coordinator.read(
+                    &dyn_fs,
+                    std::path::Path::new("a"),
+                    16,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+            });
+            started
+                .recv_timeout(WAIT)
+                .expect("最初の一括読みが始まらない");
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            s.spawn(|| {
+                let done_tx = done_tx;
+                let result =
+                    coordinator.read(&dyn_fs, std::path::Path::new("b"), 16, &waiter_cancel);
+                done_tx.send(result).unwrap();
+            });
+            wait_pending(&coordinator, 2);
+            waiter_cancel.store(true, Ordering::Relaxed);
+            let result = done_rx
+                .recv_timeout(WAIT)
+                .expect("取り消した待ち手が抜けない");
+            assert!(
+                matches!(&result, Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted),
+                "{result:?}"
+            );
+            open.send(()).unwrap();
+            assert_eq!(leader.join().unwrap().unwrap(), b"a");
+        });
+        assert_eq!(*fs.batches.lock().unwrap(), vec![vec!["a".to_string()]]);
+        assert!(coordinator.lock().pending.is_empty());
+    }
+
+    /// リーダーが取り消されても、待ち手は失敗（＝アイコン）にならず、次のリーダーで読み直して
+    /// 正しいバイト列を得る。取り消しで止まった読みの失敗を待ち手へ渡すと落ちる。
+    #[test]
+    fn coordinator_leader_cancel_does_not_fail_others() {
+        let coordinator = ArchiveReadCoordinator::new();
+        let (fs, open, started) = batch_fs();
+        let dyn_fs: Arc<dyn FileSystem> = fs.clone();
+        let leader_cancel = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let leader = s
+                .spawn(|| coordinator.read(&dyn_fs, std::path::Path::new("a"), 16, &leader_cancel));
+            started
+                .recv_timeout(WAIT)
+                .expect("最初の一括読みが始まらない");
+            let waiter = s.spawn(|| {
+                coordinator.read(
+                    &dyn_fs,
+                    std::path::Path::new("b"),
+                    16,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+            });
+            wait_pending(&coordinator, 2);
+            leader_cancel.store(true, Ordering::Relaxed);
+            open.send(()).unwrap();
+            assert!(leader.join().unwrap().is_err());
+            assert_eq!(waiter.join().unwrap().unwrap(), b"b");
+        });
+        let batches = fs.batches.lock().unwrap().clone();
+        assert_eq!(batches, vec![vec!["a".to_string()], vec!["b".to_string()]]);
+    }
+
+    /// 別の FS（別の書庫）の要求は同じ一括読みに混ざらない。混ざると、書庫 A の FS で書庫 B の
+    /// パスを読むことになる。
+    #[test]
+    fn coordinator_does_not_mix_filesystems() {
+        let coordinator = ArchiveReadCoordinator::new();
+        let (fs1, open1, started1) = batch_fs();
+        let (fs2, open2, _started2) = batch_fs();
+        open2.send(()).unwrap();
+        let dyn_fs1: Arc<dyn FileSystem> = fs1.clone();
+        let dyn_fs2: Arc<dyn FileSystem> = fs2.clone();
+        let no_cancel = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let leader =
+                s.spawn(|| coordinator.read(&dyn_fs1, std::path::Path::new("a"), 16, &no_cancel));
+            started1
+                .recv_timeout(WAIT)
+                .expect("最初の一括読みが始まらない");
+            let same =
+                s.spawn(|| coordinator.read(&dyn_fs1, std::path::Path::new("b"), 16, &no_cancel));
+            let other =
+                s.spawn(|| coordinator.read(&dyn_fs2, std::path::Path::new("x"), 16, &no_cancel));
+            wait_pending(&coordinator, 3);
+            open1.send(()).unwrap();
+            assert_eq!(leader.join().unwrap().unwrap(), b"a");
+            assert_eq!(same.join().unwrap().unwrap(), b"b");
+            assert_eq!(other.join().unwrap().unwrap(), b"x");
+        });
+        assert_eq!(
+            *fs1.batches.lock().unwrap(),
+            vec![vec!["a".to_string()], vec!["b".to_string()]]
+        );
+        assert_eq!(*fs2.batches.lock().unwrap(), vec![vec!["x".to_string()]]);
     }
 }
