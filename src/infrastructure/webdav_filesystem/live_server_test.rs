@@ -879,3 +879,43 @@ fn live_platform_trust_gates_the_office_direct_link() {
         }
     }
 }
+
+/// #2627: 実サーバーで `create_file` が既存の中身を変えない（`If-None-Match: *` → 412）こと。
+#[test]
+#[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
+fn live_exclusive_create_keeps_existing_content() {
+    let Some((_d, fs, base)) = connect() else {
+        eprintln!("NEXTFILER_WEBDAV_HOST not set; skipping live WebDAV test");
+        return;
+    };
+    let writable = fs.as_writable().expect("webdav is writable");
+    let work = format!(
+        "{}/nextfiler-2627-{}",
+        base.trim_end_matches('/'),
+        std::process::id()
+    );
+    let work_path = PathBuf::from(&work);
+    // panic 経路でもサーバー上に残さない（作業コレクションごと消える）。
+    let _guard = WorkDirGuard::create(&fs, work_path.clone());
+
+    let existing = work_path.join("exists.txt");
+    {
+        let mut writer = writable
+            .open_write(&existing, Some(8), None, None)
+            .expect("open_write");
+        writer.write_all(b"original").expect("write");
+        writer.flush().expect("flush");
+    }
+
+    let result = writable.create_file(&work_path, "exists.txt", None);
+    assert!(
+        matches!(result, Err(AppError::AlreadyExists(_))),
+        "got {result:?}"
+    );
+    assert_eq!(read_all(&*fs, &existing), b"original");
+
+    let created = writable
+        .create_file(&work_path, "fresh.txt", None)
+        .expect("a new name must be created");
+    assert!(fs.exists(&created));
+}

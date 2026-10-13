@@ -592,6 +592,20 @@ mod tests {
         );
     }
 
+    /// FTP の空 STOR は既存を切り詰めるので、排他的作成を宣言してはならない（#2627）。
+    /// `true` にするとチェックサム作成が FTP でも有効になり、同名の既存ファイルを空にしうる。
+    #[test]
+    fn ftp_does_not_declare_exclusive_create() {
+        let provider = FtpProvider::new(
+            Arc::new(TrustedCertsStore::with_path(std::path::PathBuf::from(
+                "unused.json",
+            ))),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        assert!(!provider.supports_exclusive_create());
+    }
+
     /// `MFMT` の日時は **UTC**（RFC 3659 の時刻表現は GMT 固定）。ローカル時刻で送ると
     /// サーバーがそのままずれた値を書き込む——サーバー側の応答は 213 で成功するので、
     /// **ずれは実行時には見えない**。ここで固定する（#1828）。

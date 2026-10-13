@@ -1193,3 +1193,11 @@ fn copied_items_exclude_skipped_conflicts() {
     copy.assert();
     assert_eq!(outcome.server_copied, Some(vec![PathBuf::from("/b/b.txt")]));
 }
+
+/// #2627: `create_file` は条件付き PUT（`If-None-Match: *`）なので排他的作成を宣言する。
+#[tokio::test]
+async fn s3_declares_exclusive_create() {
+    let server = mockito::Server::new_async().await;
+    let fs = fs_for(&server);
+    assert!(fs.supports_exclusive_create());
+}

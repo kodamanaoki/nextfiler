@@ -535,7 +535,8 @@ impl WebDavClient {
         expect_success(&response, &context)
     }
 
-    /// `PUT` で空ファイルを作る（touch 相当）。
+    /// `PUT` で空ファイルを作る。**既存なら作らない**（`If-None-Match: *`、RFC 7232 §3.2）。
+    /// 同名があればサーバーが 412 を返し、中身は変わらない——それを `AlreadyExists` にする（#2627）。
     pub async fn put_empty(&self, path: &str) -> Result<(), AppError> {
         let context = format!("PUT {path}");
         // 対象はファイルのため末尾 `/` 再試行は行わない（`/` 終端 URL への PUT は別物）。
@@ -545,9 +546,13 @@ impl WebDavClient {
                 Ok(self
                     .request(Method::PUT, u)?
                     .header(reqwest::header::CONTENT_LENGTH, "0")
+                    .header(reqwest::header::IF_NONE_MATCH, "*")
                     .body(Vec::<u8>::new()))
             })
             .await?;
+        if response.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+            return Err(AppError::AlreadyExists(path.to_string()));
+        }
         expect_success(&response, &context)
     }
 
@@ -1849,5 +1854,40 @@ mod tests {
         stale.assert_async().await;
         refreshed.assert_async().await;
         uploaded.assert_async().await;
+    }
+
+    /// #2627: 空 PUT は `If-None-Match: *` を付ける。付けないと既存を空にしてしまう。
+    /// ヘッダーが無いリクエストはモックに一致せず（501）、テストが落ちる。
+    #[tokio::test]
+    async fn put_empty_sends_if_none_match_star() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("PUT", "/dav/new.txt")
+            .match_header("if-none-match", "*")
+            .with_status(201)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        client.put_empty("/dav/new.txt").await.unwrap();
+        mock.assert_async().await;
+    }
+
+    /// #2627: 412（同名が既にある）は `AlreadyExists`。汎用エラーに落とすと、作成ジョブが
+    /// 「既存を変えずに断られた」を区別できない。
+    #[tokio::test]
+    async fn put_empty_maps_412_to_already_exists() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("PUT", "/dav/a.txt")
+            .match_header("if-none-match", "*")
+            .with_status(412)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        let err = client.put_empty("/dav/a.txt").await.unwrap_err();
+        assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
     }
 }

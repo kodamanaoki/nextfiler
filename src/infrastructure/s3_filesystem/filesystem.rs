@@ -660,6 +660,11 @@ impl WritableFileSystem for S3FileSystem {
         true
     }
 
+    /// `create_file` は `If-None-Match: *` 付きの PUT なので既存を変えない（#2627）。
+    fn supports_exclusive_create(&self) -> bool {
+        true
+    }
+
     fn create_file(
         &self,
         parent_path: &Path,
@@ -671,7 +676,7 @@ impl WritableFileSystem for S3FileSystem {
             return Err(reject_bucket_level("create a file here"));
         };
         let key = join_key(location.key(), base_name);
-        block_on_async(self.client.put_object(bucket, &key, Vec::new()))??;
+        block_on_async(self.client.put_object_if_absent(bucket, &key))??;
         Ok(PathBuf::from(to_fs_path(bucket, &key)))
     }
 

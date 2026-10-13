@@ -37,6 +37,8 @@ use russh::client;
 use russh_sftp::client::SftpSession as RusshSftpSession;
 use russh_sftp::protocol::FileAttributes;
 use russh_sftp::protocol::FileType as SftpFileType;
+use russh_sftp::protocol::OpenFlags;
+use russh_sftp::protocol::StatusCode;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -235,6 +237,12 @@ impl ConnectionProvider for SftpProvider {
 
     // ─── 書き込み（Phase 3）─────────────────────────────────────────────────
 
+    /// `create_file` は O_EXCL（CREATE | EXCLUDE）で開くので既存を変えない（#2627）。
+    /// 実サーバーでの確認は `live_exclusive_create_keeps_existing_content`（live test）。
+    fn supports_exclusive_create(&self) -> bool {
+        true
+    }
+
     fn create_dir(&self, session: &Self::Session, path: &Path) -> Result<PathBuf, AppError> {
         let remote = to_remote_path(path);
         self.block_on(session.sftp.create_dir(remote))
@@ -249,11 +257,34 @@ impl ConnectionProvider for SftpProvider {
         base_name: &str,
     ) -> Result<PathBuf, AppError> {
         let full = join_remote(&to_remote_path(parent), base_name);
-        // `create` は CREATE | TRUNCATE | WRITE で開く（ローカル FS の `File::create` と同じく
-        // 既存なら切り詰める）。開いたハンドルはそのまま drop し、空ファイルを残して閉じる。
-        let _file = self
-            .block_on(session.sftp.create(full.clone()))
-            .map_err(map_sftp_error)?;
+        // CREATE | EXCLUDE | WRITE（O_EXCL）で開く（#2627）。既存なら切り詰めず失敗させる——
+        // `create`（CREATE | TRUNCATE）だと既存の中身を空にしてしまう。開いたハンドルは
+        // そのまま drop し、空ファイルを残して閉じる。
+        let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+        match self.block_on(session.sftp.open_with_flags(full.clone(), flags)) {
+            Ok(_file) => {}
+            Err(error) => {
+                // SFTPv3 の OpenSSH は O_EXCL の既存衝突を汎用の `SSH_FX_FAILURE` で返す
+                // （v5 以降は `FILE_ALREADY_EXISTS`）。NoSuchFile / PermissionDenied 以外なら
+                // 同じセッションで実在を引き、あれば `AlreadyExists` に読み替える。
+                let ambiguous = matches!(
+                    &error,
+                    russh_sftp::client::error::Error::Status(status)
+                        if !matches!(
+                            status.status_code,
+                            StatusCode::NoSuchFile | StatusCode::PermissionDenied
+                        )
+                );
+                if ambiguous
+                    && self
+                        .block_on(session.sftp.symlink_metadata(full.clone()))
+                        .is_ok()
+                {
+                    return Err(AppError::AlreadyExists(full));
+                }
+                return Err(map_sftp_error(error));
+            }
+        }
         Ok(PathBuf::from(full))
     }
 
@@ -512,6 +543,24 @@ mod tests {
     #[should_panic(expected = "正規 URL が渡された")]
     fn test_to_remote_path_rejects_canonical_url() {
         let _ = to_remote_path(Path::new("sftp://tester@127.0.0.1:2222/upload"));
+    }
+
+    /// #2627: `create_file` は O_EXCL（CREATE | EXCLUDE）で開くので排他的作成を宣言する。
+    /// 宣言と実装（`open_with_flags` のフラグ）は対。実サーバーでの裏付けは live test。
+    #[test]
+    fn sftp_declares_exclusive_create() {
+        let runtime = Arc::new(SftpRuntime::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
+        ));
+        let known_hosts = Arc::new(KnownHostsStore::with_path(std::path::PathBuf::from(
+            "unused.json",
+        )));
+        let provider = SftpProvider::new(runtime, known_hosts);
+        assert!(provider.supports_exclusive_create());
     }
 
     #[test]

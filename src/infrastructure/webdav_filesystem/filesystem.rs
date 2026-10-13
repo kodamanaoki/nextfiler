@@ -557,6 +557,11 @@ impl WritableFileSystem for WebDavFileSystem {
         true
     }
 
+    /// `create_file` は `If-None-Match: *` 付きの PUT なので既存を変えない（#2627）。
+    fn supports_exclusive_create(&self) -> bool {
+        true
+    }
+
     fn create_file(
         &self,
         parent_path: &Path,
@@ -826,6 +831,17 @@ mod tests {
         assert_eq!(to_server_path(Path::new("dav/docs")), "/dav/docs");
         assert_eq!(to_server_path(Path::new("")), "/");
         assert_eq!(to_server_path(Path::new("/")), "/");
+    }
+
+    /// #2627: `create_file` は `If-None-Match: *` 付きの PUT なので、排他的作成を宣言する。
+    #[tokio::test]
+    async fn test_declares_exclusive_create() {
+        let server = mockito::Server::new_async().await;
+        let fs = WebDavFileSystem::new(
+            crate::infrastructure::webdav_filesystem::test_support::mock_client(&server),
+            server.host_with_port(),
+        );
+        assert!(fs.supports_exclusive_create());
     }
 
     /// #970: WebDAV のリソースパスは大小を区別する。一括リネームの衝突検出はこの宣言を見て

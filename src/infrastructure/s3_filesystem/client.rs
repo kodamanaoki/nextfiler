@@ -510,6 +510,37 @@ impl S3Client {
         }
     }
 
+    /// 空の `PutObject` を**既存なら作らない**条件付きで送る（`If-None-Match: *`、#2627）。
+    ///
+    /// 同名のキーがあれば 412（`PreconditionFailed`）で中身は変わらない。同時の条件付き書き込みと
+    /// 衝突したときの 409（`ConditionalRequestConflict`）も「先に作られた」ので `AlreadyExists`。
+    /// `If-None-Match` は署名対象に含めない（`build()` の後に足す。SigV4 は `x-amz-*` 以外の
+    /// 未署名ヘッダーを許す）。転送の `put_object` は上書きが目的なので別メソッドにしてある。
+    pub async fn put_object_if_absent(&self, bucket: &str, key: &str) -> Result<(), AppError> {
+        let context = format!("PUT /{bucket}/{key}");
+        let body: Vec<u8> = Vec::new();
+        let request = S3Request::empty(Method::PUT, Some(bucket), key).payload(&body);
+        let response = self
+            .build(&request)?
+            .header(reqwest::header::CONTENT_LENGTH, 0)
+            .header(reqwest::header::IF_NONE_MATCH, "*")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| map_reqwest_error(e, &context))?;
+        let status = response.status();
+        if status.is_success() {
+            Ok(())
+        } else if status == reqwest::StatusCode::PRECONDITION_FAILED
+            || status == reqwest::StatusCode::CONFLICT
+        {
+            Err(AppError::AlreadyExists(format!("{bucket}/{key}")))
+        } else {
+            let text = response.text().await.unwrap_or_default();
+            Err(map_error_response(status, &text, &context))
+        }
+    }
+
     /// `DeleteObject`。**存在しないキーでも成功する**（S3 の仕様）。
     pub async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), AppError> {
         self.send_for_status(
