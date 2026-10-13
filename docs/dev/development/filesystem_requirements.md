@@ -153,6 +153,12 @@ FS は 0 を入れる。**FS 固有のフラグを生で載せてはならない
   実際に読めるバイト数の上限を保証しない（zip はヘッダーの申告を見ずに読み切り、`.gz` の ISIZE は
   2^32 の剰余、単体圧縮の `.bz2` / `.xz` / `.zst` / `.lz4` は列挙サイズが `0`）。先頭 N バイトだけ要る
   呼び出し側（プレビュー・リンクファイル解決・内容検索）は必ずこの入口を使う。
+- `read_many_bounded(paths, limit, cancel, on_entry)` — 複数のパスを先頭 `limit` バイトずつまとめて読み、
+  1 件ずつ `on_entry(添字, 結果)` へ届ける（#2636。各添字にちょうど 1 回、順は任意）。既定は各件
+  `open_read_bounded()` を読み切る繰り返し。`ArchiveFileSystem` は `ArchiveProvider::read_entries_bounded()`
+  へ委譲し、ソリッド 7z を 1 パスで復号する（1 件ずつだと N 件で O(N²)）。使うのは書庫内画像の
+  サムネイル（`thumbnail.rs` の `ArchiveReadCoordinator`）。**他 FS へ委譲する FS は転送しなくても
+  正しい**——既定実装は自分の `open_read_bounded()` を呼ぶので、そちらの転送がそのまま効く。
 - `preserves_listing_order()` — 合成リスティングで表示順を固定したいとき `true`。
 - `name_equivalence()` — 名前をどこまで同一視する FS か（#970 / #1162）。パスの大小を区別するなら
   `NameEquivalence::Exact`。既定は `IgnoreCase`（Windows ローカル FS の挙動）。一括リネームの衝突検出が
