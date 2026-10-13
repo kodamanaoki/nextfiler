@@ -404,6 +404,12 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         false
     }
 
+    /// `create_file` が既存の実体を変えないと保証できるか（既定 `false`）。
+    /// 意味は `WritableFileSystem::supports_exclusive_create` と同じ。
+    fn supports_exclusive_create(&self) -> bool {
+        false
+    }
+
     /// 属性設定（既定 `Ok(())`＝無視）。対応しない provider は `Err` を返す。
     fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
         Ok(())
@@ -1665,6 +1671,10 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
 
     fn requires_create_before_write(&self) -> bool {
         self.provider.requires_create_before_write()
+    }
+
+    fn supports_exclusive_create(&self) -> bool {
+        self.provider.supports_exclusive_create()
     }
 
     fn resolve_existing(&self, dir: &Path, name: &str) -> Result<Option<PathBuf>, AppError> {

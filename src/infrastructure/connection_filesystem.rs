@@ -172,6 +172,10 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         self.pool.provider().requires_create_before_write()
     }
 
+    fn supports_exclusive_create(&self) -> bool {
+        self.pool.provider().supports_exclusive_create()
+    }
+
     fn supports_native_transfer(&self) -> bool {
         self.pool.provider().supports_native_transfer()
     }
@@ -627,6 +631,14 @@ mod tests {
         let created = fs.create_file(Path::new("/newdir"), "f.txt", None).unwrap();
         assert_eq!(created, PathBuf::from("/newdir/f.txt"));
         assert!(fs.exists(Path::new("/newdir/f.txt")));
+    }
+
+    /// 宣言は provider へ委譲される。mock provider は既定のままなので false のまま。
+    /// 委譲が既定 false 以外（例: 固定 true）を返すと落ちる。
+    #[test]
+    fn exclusive_create_is_delegated_to_the_provider() {
+        let fs = fs_with(MockRemote::with_dirs(&["/"]));
+        assert!(!fs.supports_exclusive_create());
     }
 
     #[test]

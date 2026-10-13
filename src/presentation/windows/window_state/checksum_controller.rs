@@ -91,9 +91,9 @@ impl ChecksumController {
         let current = state.ui.pane_manager.panes[pane_index]
             .get_current_path()
             .clone();
-        // 作れるのは排他的な新規作成を保証できる FS（ローカル）だけ。SFTP / クラウド等の
-        // `create_file` は既存を上書きするので、計算中に現れた同名のファイルを壊しうる
-        // （`WritableFileSystem::supports_exclusive_create`）。
+        // 作れるのは `create_file` が既存を変えないと保証できる FS だけ
+        // （`WritableFileSystem::supports_exclusive_create`。FTP や書庫内などは不可）。
+        // 保証が無い FS の `create_file` は既存を空にしうるので、計算中に現れた同名のファイルを壊す。
         let exclusive = fs
             .as_writable()
             .is_some_and(|w| w.supports_exclusive_create());
