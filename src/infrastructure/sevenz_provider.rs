@@ -309,12 +309,15 @@ impl ArchiveProvider for SevenZArchiveProvider {
         })
     }
 
-    /// エントリを 1 件ずつ復号ストリームとして受け取り、対象の先頭 `limit` バイトを取ったら
-    /// そこで打ち切る（#1091）。
+    /// 要るエントリを含むブロックだけを復号し、対象の先頭 `limit` バイトを取る（#1091 / #2636）。
     ///
     /// `read_file()` は使えない。ヘッダー申告の `size` で `Vec::with_capacity` してから読むため
     /// 嘘のサイズで巨大な確保を起こせるうえ、ソリッドアーカイブでは**先行エントリを 1 件ずつ
     /// 丸ごとメモリへ**展開してから捨てる実装になっている。
+    ///
+    /// 実体は [`read_wanted_entries`]（1 件の要求）。`for_each_entries` は全ブロックを先頭から
+    /// 復号するが、ここは**要るエントリのブロックだけ**を復号するので、要らない先行ブロックは
+    /// 読まない（#2636）。
     fn read_entry_bounded(
         &self,
         archive_path: &Path,
@@ -322,44 +325,209 @@ impl ArchiveProvider for SevenZArchiveProvider {
         limit: u64,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, AppError> {
-        let (mut reader, failure) = self.open_reader(archive_path, cancel)?;
+        let mut result: Option<Result<Vec<u8>, AppError>> = None;
+        read_wanted_entries(
+            archive_path,
+            self.key(archive_path),
+            &[entry_path],
+            limit,
+            cancel,
+            &mut |_, r| result = Some(r),
+        );
+        result.unwrap_or_else(|| {
+            Err(AppError::ArchiveError(
+                "internal error: entry was not delivered".to_string().into(),
+            ))
+        })
+    }
 
+    /// 要るエントリを含むブロックだけを、ブロック番号昇順に **1 パス**で復号する（#2636）。
+    ///
+    /// ソリッド 7z は 1 件ずつ `read_entry_bounded` で呼ぶと、そのたびに書庫を開き直して
+    /// ブロックの先頭から復号するので N 件で O(N²) になる。ここは書庫を 1 回だけ開き、各ブロックを
+    /// 高々 1 回だけ復号する。
+    fn read_entries_bounded(
+        &self,
+        archive_path: &Path,
+        entry_paths: &[&Path],
+        limit: u64,
+        cancel: Option<&AtomicBool>,
+        on_entry: &mut dyn FnMut(usize, Result<Vec<u8>, AppError>),
+    ) {
+        read_wanted_entries(
+            archive_path,
+            self.key(archive_path),
+            entry_paths,
+            limit,
+            cancel,
+            on_entry,
+        );
+    }
+}
+
+/// 届け済みの失敗を、別の添字へ届けるために作り直す（`AppError` は `Clone` できない）。
+///
+/// 鍵のエラー種別と取り消しは型を保つ。それ以外は `Io` なら種別と文言を、残りは文言を引き継ぐ。
+fn duplicate_error(error: &AppError) -> AppError {
+    match error {
+        AppError::Io(e) => AppError::Io(std::io::Error::new(e.kind(), e.to_string())),
+        AppError::ArchiveError(detail) => AppError::ArchiveError(detail.clone()),
+        AppError::ArchivePasswordRequired(name) => AppError::ArchivePasswordRequired(name.clone()),
+        AppError::ArchivePasswordIncorrect(name) => {
+            AppError::ArchivePasswordIncorrect(name.clone())
+        }
+        AppError::OperationCancelled => AppError::OperationCancelled,
+        other => AppError::ArchiveError(other.to_string().into()),
+    }
+}
+
+/// `entry_paths` の各エントリの先頭 `limit` バイトを、書庫を 1 回だけ開いて届ける（#2636）。
+///
+/// 各添字へちょうど 1 回 `on_entry` を呼ぶ。要るエントリを含むブロックだけをブロック番号昇順に
+/// 復号し（要らないブロックは復号しない）、ブロック内では最後の要るエントリを処理した時点で
+/// 打ち切る。クレートの `BlockDecoder::for_each_entries` は読み残しを捨てないので、後続に
+/// 要るエントリが残るときは、上限超過分と要らないエントリを `sink` へ読み捨てて位置を合わせる。
+/// 空ファイル（ストリームなし）は復号せず空で届ける。
+///
+/// 開く・ブロック復号・読みの失敗は、まだ届けていない全添字へ同じ分類で届ける。`cancel` が
+/// 立てば同様に `OperationCancelled`。
+fn read_wanted_entries(
+    archive_path: &Path,
+    key: Password,
+    entry_paths: &[&Path],
+    limit: u64,
+    cancel: Option<&AtomicBool>,
+    on_entry: &mut dyn FnMut(usize, Result<Vec<u8>, AppError>),
+) {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering;
+
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let fail_undelivered = |on_entry: &mut dyn FnMut(usize, Result<Vec<u8>, AppError>),
+                            delivered: &[bool],
+                            error: AppError| {
+        for (i, done) in delivered.iter().enumerate() {
+            if !done {
+                on_entry(i, Err(duplicate_error(&error)));
+            }
+        }
+    };
+    let mut delivered = vec![false; entry_paths.len()];
+    if entry_paths.is_empty() {
+        return;
+    }
+
+    let mut source = match ArchiveSource::open(archive_path, cancel) {
+        Ok(source) => source,
+        Err(e) => {
+            fail_undelivered(on_entry, &delivered, AppError::Io(e));
+            return;
+        }
+    };
+    let failure = source.failure();
+    let archive = match sevenz_rust2::Archive::read(&mut source, &key) {
+        Ok(archive) => archive,
+        Err(e) => {
+            let error = sevenz_failure_or_io(&failure, e, |e| password_error(e, archive_path));
+            fail_undelivered(on_entry, &delivered, error);
+            return;
+        }
+    };
+
+    // 正規化名 -> file_index（先勝ち。`find_original_name` と同じ規則）。
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    for (file_index, file) in archive.files.iter().enumerate() {
+        by_name
+            .entry(normalize_path(file.name()))
+            .or_insert(file_index);
+    }
+
+    // block -> (file_index -> 要求添字)。
+    let mut blocks: BTreeMap<usize, HashMap<usize, Vec<usize>>> = BTreeMap::new();
+    for (i, entry_path) in entry_paths.iter().enumerate() {
         let path_str = normalize_path(&entry_path.to_string_lossy());
-        let original_name = find_original_name(&reader, &path_str)?;
-        // ソリッド（1 ブロックに複数エントリ）では、ブロックの復号ストリームが全エントリで
-        // 共有されるため、対象へ着くまで先行エントリを読み飛ばさないと位置がずれる。
-        // 読み飛ばしは `sink` へ捨てるのでメモリには載らない。非ソリッドは 1 ブロック
-        // 1 エントリが保証される（クレートが `num_unpack_sub_streams > 1` で判定）ので不要。
-        let is_solid = reader.archive().is_solid;
+        let Some(&file_index) = by_name.get(&path_str) else {
+            on_entry(
+                i,
+                Err(AppError::ArchiveError(
+                    format!("Entry not found: {path_str}").into(),
+                )),
+            );
+            delivered[i] = true;
+            continue;
+        };
+        match archive.stream_map.file_block_index[file_index] {
+            None => {
+                on_entry(i, Ok(Vec::new()));
+                delivered[i] = true;
+            }
+            Some(block) => blocks
+                .entry(block)
+                .or_default()
+                .entry(file_index)
+                .or_default()
+                .push(i),
+        }
+    }
 
-        let mut found: Option<Vec<u8>> = None;
-        reader
-            .for_each_entries(
-                &mut |entry: &sevenz_rust2::ArchiveEntry, entry_reader: &mut dyn Read| {
-                    if found.is_some() {
-                        // 見つけた後も残りブロックについて呼ばれる（クレート側が打ち切りの
-                        // 戻り値をブロック境界で捨てるため）。何も読まずに抜ける。
-                        return Ok(false);
-                    }
-                    if entry.name == original_name {
+    let thread_count = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+
+    for (block_index, wanted) in blocks {
+        if is_cancelled() {
+            fail_undelivered(on_entry, &delivered, AppError::OperationCancelled);
+            return;
+        }
+        let mut remaining = wanted.len();
+
+        let result =
+            sevenz_rust2::BlockDecoder::new(thread_count, block_index, &archive, &key, &mut source)
+                .for_each_entries(
+                    &mut |entry: &sevenz_rust2::ArchiveEntry, entry_reader: &mut dyn Read| {
+                        if is_cancelled() {
+                            return Err(std::io::Error::other("cancelled").into());
+                        }
+                        // 渡されたエントリを `archive.files` 内の同一性で引く（クレートの
+                        // `read_file` と同じ規則）。列挙の何番目かで数えると、クレートの
+                        // 列挙範囲の決め方に依存してしまう。
+                        let Some(indices) = wanted
+                            .iter()
+                            .find(|(f, _)| std::ptr::eq(&archive.files[**f], entry))
+                            .map(|(_, indices)| indices)
+                        else {
+                            // 要らないエントリ。後続の位置を合わせるため読み捨てる。
+                            std::io::copy(entry_reader, &mut std::io::sink())?;
+                            return Ok(true);
+                        };
                         let mut buffer = Vec::new();
-                        entry_reader.take(limit).read_to_end(&mut buffer)?;
-                        found = Some(buffer);
-                        return Ok(false);
-                    }
-                    if is_solid {
+                        (&mut *entry_reader).take(limit).read_to_end(&mut buffer)?;
+                        let (last, rest) = indices.split_last().expect("indices is never empty");
+                        for &i in rest {
+                            on_entry(i, Ok(buffer.clone()));
+                            delivered[i] = true;
+                        }
+                        on_entry(*last, Ok(buffer));
+                        delivered[*last] = true;
+                        remaining -= 1;
+                        if remaining == 0 {
+                            return Ok(false);
+                        }
+                        // 上限超過分を読み捨てて、次のエントリの先頭へ位置を合わせる。
                         std::io::copy(entry_reader, &mut std::io::sink())?;
-                    }
-                    Ok(true)
-                },
-            )
-            .map_err(|e| {
+                        Ok(true)
+                    },
+                );
+
+        if let Err(e) = result {
+            let error = if is_cancelled() {
+                AppError::OperationCancelled
+            } else {
                 sevenz_failure_or_io(&failure, e, |e| {
                     AppError::ArchiveError(e.to_string().into())
                 })
-            })?;
-
-        found.ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}").into()))
+            };
+            fail_undelivered(on_entry, &delivered, error);
+            return;
+        }
     }
 }
 
@@ -939,5 +1107,180 @@ mod tests {
             "再開後もヘッダーが正しく読めているべき"
         );
         assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
+    }
+
+    /// `push_archive_entries` で 1 ブロックに複数エントリを詰めたソリッド書庫を書く。
+    fn push_solid_block(writer: &mut ArchiveWriter<File>, entries: &[(&str, Vec<u8>)]) {
+        use sevenz_rust2::SourceReader;
+
+        writer
+            .push_archive_entries(
+                entries.iter().map(|(n, _)| SzEntry::new_file(n)).collect(),
+                entries
+                    .iter()
+                    .map(|(_, d)| SourceReader::new(Cursor::new(d.clone())))
+                    .collect(),
+            )
+            .expect("push solid entries");
+    }
+
+    /// `read_entries_bounded` の結果を添字順の `Vec` に集める。各添字にちょうど 1 回届くことも
+    /// ここで表明する。
+    fn collect_entries(
+        provider: &SevenZArchiveProvider,
+        archive_path: &Path,
+        names: &[&str],
+        limit: u64,
+    ) -> Vec<Result<Vec<u8>, AppError>> {
+        let paths: Vec<&Path> = names.iter().map(|n| Path::new(*n)).collect();
+        let mut slots: Vec<Option<Result<Vec<u8>, AppError>>> =
+            (0..names.len()).map(|_| None).collect();
+        provider.read_entries_bounded(archive_path, &paths, limit, None, &mut |i, r| {
+            assert!(slots[i].is_none(), "添字 {i} へ 2 回届いた");
+            slots[i] = Some(r);
+        });
+        slots
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| s.unwrap_or_else(|| panic!("添字 {i} へ届かなかった")))
+            .collect()
+    }
+
+    /// ソリッド書庫から順不同に要求した各エントリが、正しいバイト列で 1 回ずつ届く（#2636）。
+    #[test]
+    fn read_entries_bounded_solid_returns_each_wanted_entry() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("solid.7z");
+        let entries: Vec<(&str, Vec<u8>)> = ["e0", "e1", "e2", "e3", "e4"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (*n, vec![b'a' + i as u8; 1000 + i]))
+            .collect();
+        let mut writer = ArchiveWriter::create(&archive_path).expect("create writer");
+        push_solid_block(&mut writer, &entries);
+        writer.finish().expect("finish");
+        assert!(
+            ArchiveReader::open(&archive_path, Password::empty())
+                .unwrap()
+                .archive()
+                .is_solid
+        );
+
+        let provider = SevenZArchiveProvider::default();
+        let got = collect_entries(&provider, &archive_path, &["e3", "e0", "e4", "e1"], 1 << 20);
+        assert_eq!(got[0].as_ref().unwrap(), &entries[3].1);
+        assert_eq!(got[1].as_ref().unwrap(), &entries[0].1);
+        assert_eq!(got[2].as_ref().unwrap(), &entries[4].1);
+        assert_eq!(got[3].as_ref().unwrap(), &entries[1].1);
+    }
+
+    /// `limit` を超える要求対象の直後にある要求対象が、位置のずれなく返る（#2636）。
+    ///
+    /// `BlockDecoder::for_each_entries` は読み残しを捨てないので、上限超過分を読み捨てないと
+    /// 次のエントリの先頭がずれ、エラーにならず違うバイトが返る（または CRC で落ちる）。
+    #[test]
+    fn read_entries_bounded_drains_over_limit_entry_before_next_wanted() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("drain.7z");
+        let big: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        let next: Vec<u8> = vec![b'z'; 3000];
+        let entries = vec![("big.bin", big.clone()), ("next.bin", next.clone())];
+        let mut writer = ArchiveWriter::create(&archive_path).expect("create writer");
+        push_solid_block(&mut writer, &entries);
+        writer.finish().expect("finish");
+
+        let provider = SevenZArchiveProvider::default();
+        let got = collect_entries(&provider, &archive_path, &["big.bin", "next.bin"], 100);
+        assert_eq!(got[0].as_ref().unwrap(), &big[..100]);
+        assert_eq!(got[1].as_ref().unwrap(), &next[..100]);
+
+        let got = collect_entries(&provider, &archive_path, &["next.bin", "big.bin"], 5000);
+        assert_eq!(got[0].as_ref().unwrap(), &next);
+        assert_eq!(got[1].as_ref().unwrap(), &big[..5000]);
+    }
+
+    /// 要るエントリを含まないブロックは復号しない（#2636）。
+    ///
+    /// 1 つ目のブロックの圧縮データを壊しても、2 つ目のブロックのエントリは読める。1 つ目を
+    /// 復号していれば復号/CRC エラーで落ちる。壊れていること自体は、1 つ目のエントリの要求が
+    /// Err になることで確かめる。
+    #[test]
+    fn read_entries_bounded_skips_blocks_without_wanted_entries() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("two_blocks.7z");
+        let first_block: Vec<(&str, Vec<u8>)> = vec![
+            ("a0", vec![b'a'; 4000]),
+            ("a1", (0..4000u32).map(|i| (i % 7) as u8).collect()),
+        ];
+        let second_block: Vec<(&str, Vec<u8>)> = vec![
+            ("b0", vec![b'b'; 4000]),
+            ("b1", (0..4000u32).map(|i| (i % 11) as u8).collect()),
+        ];
+        let mut writer = ArchiveWriter::create(&archive_path).expect("create writer");
+        push_solid_block(&mut writer, &first_block);
+        push_solid_block(&mut writer, &second_block);
+        writer.finish().expect("finish");
+
+        let archive = sevenz_rust2::Archive::read(
+            &mut File::open(&archive_path).unwrap(),
+            &Password::empty(),
+        )
+        .expect("read archive");
+        assert_eq!(archive.blocks.len(), 2, "テストの前提: ブロックが 2 つ");
+        let start = 32 + archive.pack_pos() as usize;
+        let len = archive.pack_sizes()[0] as usize;
+
+        let mut bytes = std::fs::read(&archive_path).unwrap();
+        for b in &mut bytes[start..start + len] {
+            *b ^= 0xFF;
+        }
+        std::fs::write(&archive_path, bytes).unwrap();
+
+        let provider = SevenZArchiveProvider::default();
+
+        // 壊れていることの確認: 1 つ目のブロックのエントリは読めない。
+        let broken = collect_entries(&provider, &archive_path, &["a1"], 1 << 20);
+        assert!(broken[0].is_err(), "1 つ目のブロックは壊れているはず");
+        assert!(
+            provider
+                .read_entry_bounded(&archive_path, Path::new("a1"), 1 << 20, None)
+                .is_err()
+        );
+
+        // 2 つ目のブロックだけを要求すれば、1 つ目を復号せずに読める。
+        let got = collect_entries(&provider, &archive_path, &["b1", "b0"], 1 << 20);
+        assert_eq!(got[0].as_ref().unwrap(), &second_block[1].1);
+        assert_eq!(got[1].as_ref().unwrap(), &second_block[0].1);
+        assert_eq!(
+            provider
+                .read_entry_bounded(&archive_path, Path::new("b1"), 1 << 20, None)
+                .expect("read b1"),
+            second_block[1].1
+        );
+    }
+
+    /// 長さ 0 のエントリと、見つからないパスが混ざっても、他の件は正しく届く（#2636）。
+    #[test]
+    fn read_entries_bounded_empty_entry_returns_empty() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("empty.7z");
+        let mut writer = ArchiveWriter::create(&archive_path).expect("create writer");
+        push_solid_block(
+            &mut writer,
+            &[("full.txt", b"payload".to_vec()), ("empty.txt", Vec::new())],
+        );
+        writer.finish().expect("finish");
+
+        let provider = SevenZArchiveProvider::default();
+        let got = collect_entries(
+            &provider,
+            &archive_path,
+            &["empty.txt", "missing.txt", "full.txt", "full.txt"],
+            64,
+        );
+        assert_eq!(got[0].as_ref().unwrap(), &Vec::<u8>::new());
+        assert!(matches!(got[1], Err(AppError::ArchiveError(_))));
+        assert_eq!(got[2].as_ref().unwrap(), b"payload");
+        assert_eq!(got[3].as_ref().unwrap(), b"payload");
     }
 }

@@ -1091,6 +1091,43 @@ pub trait FileSystem: Send + Sync {
         Ok(Box::new(std::io::Read::take(self.open_read(path)?, limit)))
     }
 
+    /// `paths` の各エントリを**先頭 `limit` バイトまで**まとめて読み、`on_entry` へ届ける（#2636）。
+    ///
+    /// `index` は `paths` の添字で、**各添字にちょうど 1 回**届ける（順は任意）。`limit` と
+    /// `cancel` の意味は [`open_read_bounded`](Self::open_read_bounded) と同じ。
+    ///
+    /// 既定実装は各件 `self.open_read_bounded(path, limit, cancel)` を読み切る（読みの失敗は
+    /// [`AppError::Io`]）。各件の前に `cancel` が立っていれば、残りすべてへ
+    /// [`AppError::OperationCancelled`] を届けて終える。
+    ///
+    /// ソリッド書庫は 1 件ずつ開くと N 件で O(N²) になるので、書庫 FS は上書きして 1 パスで
+    /// 復号する。他 FS へ委譲する FS（検索結果・タグ一覧）は、既定実装が**自分の**
+    /// `open_read_bounded` を呼ぶので転送しなくても正しい。
+    fn read_many_bounded(
+        &self,
+        paths: &[&Path],
+        limit: u64,
+        cancel: Option<&AtomicBool>,
+        on_entry: &mut dyn FnMut(usize, Result<Vec<u8>, AppError>),
+    ) {
+        for (index, path) in paths.iter().enumerate() {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                for rest in index..paths.len() {
+                    on_entry(rest, Err(AppError::OperationCancelled));
+                }
+                return;
+            }
+            let result = self
+                .open_read_bounded(path, limit, cancel)
+                .and_then(|mut reader| {
+                    let mut buffer = Vec::new();
+                    std::io::Read::read_to_end(&mut reader, &mut buffer).map_err(AppError::Io)?;
+                    Ok(buffer)
+                });
+            on_entry(index, result);
+        }
+    }
+
     /// コピー後の検証（#1387）で、**書いたばかりの宛先**を読み直す読み取りストリーム。
     ///
     /// 書いた直後に普通に開くと、読みは書き込みで載ったキャッシュから返り、記憶装置へ届いた

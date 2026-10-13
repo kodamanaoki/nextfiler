@@ -224,6 +224,39 @@ pub trait ArchiveProvider: Send + Sync {
             .into(),
         ))
     }
+
+    /// `entry_paths` の各エントリを**先頭 `limit` バイトまで**まとめて読み、`on_entry` へ届ける
+    /// （#2636）。
+    ///
+    /// `index` は `entry_paths` の添字。**各添字にちょうど 1 回**届けるのが契約で、届ける順は
+    /// 任意（ソリッド形式は書庫内の順に 1 パスで復号するので、要求順とは限らない）。`limit` の
+    /// 意味と失敗の分類は [`read_entry_bounded`](Self::read_entry_bounded) と同じ。
+    ///
+    /// 既定実装は `read_entry_bounded` を 1 件ずつ呼ぶ。各件の前に `cancel` が立っていれば、残り
+    /// すべてへ [`AppError::OperationCancelled`] を届けて終える。**ソリッド形式の provider は
+    /// 上書きして書庫を 1 パスで復号すること**——既定のままだと 1 件ごとに先頭から復号し直し、
+    /// N 件で O(N²) になる。
+    fn read_entries_bounded(
+        &self,
+        archive_path: &Path,
+        entry_paths: &[&Path],
+        limit: u64,
+        cancel: Option<&AtomicBool>,
+        on_entry: &mut dyn FnMut(usize, Result<Vec<u8>, AppError>),
+    ) {
+        for (index, entry_path) in entry_paths.iter().enumerate() {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                for rest in index..entry_paths.len() {
+                    on_entry(rest, Err(AppError::OperationCancelled));
+                }
+                return;
+            }
+            on_entry(
+                index,
+                self.read_entry_bounded(archive_path, entry_path, limit, cancel),
+            );
+        }
+    }
 }
 
 /// `reader` の先頭 `limit` バイトまでを読む。[`ArchiveProvider::read_entry_bounded`] を
