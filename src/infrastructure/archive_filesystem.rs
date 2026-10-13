@@ -779,6 +779,23 @@ mod tests {
         assert_eq!(got, vec![(0, vec![0]), (1, vec![1]), (2, vec![2])]);
     }
 
+    /// 一括読みを上書きしていない provider（トレイトの既定実装）でも、取り消し済みなら各添字へ
+    /// ちょうど 1 回 `OperationCancelled` が届き、読みに行かない（#2636）。
+    #[test]
+    fn read_many_bounded_default_provider_honours_cancel() {
+        let fs = ArchiveFileSystem::new(PathBuf::from("a.zip"), Arc::new(MockArchiveProvider));
+        let cancel = AtomicBool::new(true);
+        let mut got: Vec<(usize, bool)> = Vec::new();
+        fs.read_many_bounded(
+            &[Path::new("x"), Path::new("y"), Path::new("z")],
+            16,
+            Some(&cancel),
+            &mut |i, r| got.push((i, matches!(r, Err(AppError::OperationCancelled)))),
+        );
+        got.sort();
+        assert_eq!(got, vec![(0, true), (1, true), (2, true)]);
+    }
+
     /// bounded 未対応の provider でも、`read_entry()` の全量展開へは落ちない（#1091）。
     ///
     /// `MockArchiveProvider` は `read_entry_bounded()` を上書きしていない（＝トレイトの既定

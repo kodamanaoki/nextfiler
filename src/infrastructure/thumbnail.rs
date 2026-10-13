@@ -102,6 +102,8 @@ struct PendingRead {
     ticket: u64,
     fs: std::sync::Arc<dyn FileSystem>,
     path: std::path::PathBuf,
+    /// 上限。一括読みは 1 つの上限で読むので、上限の違う要求は同じ一括読みに混ぜない。
+    limit: u64,
 }
 
 /// 要求の登録を、どの経路で抜けても外す。
@@ -169,6 +171,7 @@ impl ArchiveReadCoordinator {
                 ticket,
                 fs: fs.clone(),
                 path: path.to_path_buf(),
+                limit,
             });
             ticket
         };
@@ -205,7 +208,9 @@ impl ArchiveReadCoordinator {
                     .pending
                     .iter()
                     .filter(|p| {
-                        std::sync::Arc::ptr_eq(&p.fs, fs) && !state.done.contains_key(&p.ticket)
+                        std::sync::Arc::ptr_eq(&p.fs, fs)
+                            && p.limit == limit
+                            && !state.done.contains_key(&p.ticket)
                     })
                     .map(|p| (p.ticket, p.path.clone()))
                     .collect();
@@ -769,6 +774,24 @@ mod tests {
             .resolve_cancellable(&item, RoleKind::Thumbnail, &cancel)
             .unwrap();
         assert!(matches!(value, RoleValue::Icon(_)), "{value:?}");
+        assert_eq!(fs.calls.load(Ordering::Relaxed), 0);
+    }
+
+    /// `FileSystem::read_many_bounded` の既定実装は、取り消し済みなら読みに行かず、各添字へ
+    /// ちょうど 1 回 `OperationCancelled` を届ける（#2636）。
+    #[test]
+    fn default_read_many_bounded_honours_cancel() {
+        let fs = counting_fs(|| Ok(Box::new(std::io::Cursor::new(b"x".to_vec()))));
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let mut got: Vec<(usize, bool)> = Vec::new();
+        fs.read_many_bounded(
+            &[std::path::Path::new("a"), std::path::Path::new("b")],
+            16,
+            Some(&cancel),
+            &mut |i, r| got.push((i, matches!(r, Err(AppError::OperationCancelled)))),
+        );
+        got.sort();
+        assert_eq!(got, vec![(0, true), (1, true)]);
         assert_eq!(fs.calls.load(Ordering::Relaxed), 0);
     }
 

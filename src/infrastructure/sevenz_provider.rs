@@ -389,8 +389,11 @@ fn duplicate_error(error: &AppError) -> AppError {
 /// 要るエントリが残るときは、上限超過分と要らないエントリを `sink` へ読み捨てて位置を合わせる。
 /// 空ファイル（ストリームなし）は復号せず空で届ける。
 ///
-/// 開く・ブロック復号・読みの失敗は、まだ届けていない全添字へ同じ分類で届ける。`cancel` が
-/// 立てば同様に `OperationCancelled`。
+/// 書庫全体の失敗（開けない・ヘッダーが読めない・読み口の失敗・取り消し）は、まだ届けていない
+/// 全添字へ同じ分類で届けて終える。**1 ブロックの復号失敗はそのブロックの要求にだけ届け**、
+/// 次のブロックへ進む——非ソリッドは 1 エントリ 1 ブロックなので、壊れた 1 枚で同じ一括読みの
+/// 他のエントリまでアイコンへ落とさない（ブロックの復号は毎回そのブロックの先頭へシークする）。
+/// どのブロックの列挙でも渡されなかったエントリは「見つからない」で埋める。
 fn read_wanted_entries(
     archive_path: &Path,
     key: Password,
@@ -403,24 +406,16 @@ fn read_wanted_entries(
     use std::sync::atomic::Ordering;
 
     let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
-    let fail_undelivered = |on_entry: &mut dyn FnMut(usize, Result<Vec<u8>, AppError>),
-                            delivered: &[bool],
-                            error: AppError| {
-        for (i, done) in delivered.iter().enumerate() {
-            if !done {
-                on_entry(i, Err(duplicate_error(&error)));
-            }
-        }
-    };
     let mut delivered = vec![false; entry_paths.len()];
     if entry_paths.is_empty() {
         return;
     }
+    let all: Vec<usize> = (0..entry_paths.len()).collect();
 
     let mut source = match ArchiveSource::open(archive_path, cancel) {
         Ok(source) => source,
         Err(e) => {
-            fail_undelivered(on_entry, &delivered, AppError::Io(e));
+            fail_undelivered(on_entry, &mut delivered, &all, AppError::Io(e));
             return;
         }
     };
@@ -429,7 +424,7 @@ fn read_wanted_entries(
         Ok(archive) => archive,
         Err(e) => {
             let error = sevenz_failure_or_io(&failure, e, |e| password_error(e, archive_path));
-            fail_undelivered(on_entry, &delivered, error);
+            fail_undelivered(on_entry, &mut delivered, &all, error);
             return;
         }
     };
@@ -474,9 +469,10 @@ fn read_wanted_entries(
 
     for (block_index, wanted) in blocks {
         if is_cancelled() {
-            fail_undelivered(on_entry, &delivered, AppError::OperationCancelled);
+            fail_undelivered(on_entry, &mut delivered, &all, AppError::OperationCancelled);
             return;
         }
+        let block_indices: Vec<usize> = wanted.values().flatten().copied().collect();
         let mut remaining = wanted.len();
 
         let result =
@@ -518,17 +514,53 @@ fn read_wanted_entries(
                 );
 
         if let Err(e) = result {
-            let error = if is_cancelled() {
-                AppError::OperationCancelled
-            } else {
-                sevenz_failure_or_io(&failure, e, |e| {
-                    AppError::ArchiveError(e.to_string().into())
-                })
-            };
-            fail_undelivered(on_entry, &delivered, error);
-            return;
+            if is_cancelled() {
+                fail_undelivered(on_entry, &mut delivered, &all, AppError::OperationCancelled);
+                return;
+            }
+            // 読み口が失敗を記録していれば出所は環境側（NAS の切断など）で、後続のブロックも
+            // 同じ読み口から読むので全件を止める。記録が無ければこのブロックの破損。
+            if let Some(recorded) = failure.take() {
+                fail_undelivered(on_entry, &mut delivered, &all, AppError::Io(recorded));
+                return;
+            }
+            let error = AppError::ArchiveError(e.to_string().into());
+            fail_undelivered(on_entry, &mut delivered, &block_indices, error);
         }
     }
+
+    // 契約（各添字に 1 回）を守るため、どのブロックの列挙でも渡されなかった要求を埋める。
+    let missing: Vec<usize> = (0..entry_paths.len()).filter(|&i| !delivered[i]).collect();
+    for i in missing {
+        let path_str = normalize_path(&entry_paths[i].to_string_lossy());
+        on_entry(
+            i,
+            Err(AppError::ArchiveError(
+                format!("Entry not found: {path_str}").into(),
+            )),
+        );
+        delivered[i] = true;
+    }
+}
+
+/// `targets` のうちまだ届けていない添字へ `error` を届ける。元の値は最後の 1 件へそのまま渡し
+/// （`raw_os_error` などを保つ。#2074 / #2082）、他の件へは作り直した値を渡す。
+fn fail_undelivered(
+    on_entry: &mut dyn FnMut(usize, Result<Vec<u8>, AppError>),
+    delivered: &mut [bool],
+    targets: &[usize],
+    error: AppError,
+) {
+    let pending: Vec<usize> = targets.iter().copied().filter(|&i| !delivered[i]).collect();
+    let Some((&last, rest)) = pending.split_last() else {
+        return;
+    };
+    for &i in rest {
+        on_entry(i, Err(duplicate_error(&error)));
+        delivered[i] = true;
+    }
+    on_entry(last, Err(error));
+    delivered[last] = true;
 }
 
 /// 正規化後の `path_str` に一致するエントリの**元の名前**を返す。
@@ -1256,6 +1288,67 @@ mod tests {
                 .read_entry_bounded(&archive_path, Path::new("b1"), 1 << 20, None)
                 .expect("read b1"),
             second_block[1].1
+        );
+
+        // 壊れたブロックの要求と同じ一括読みに混ざっても、別ブロックの要求は巻き添えにならない。
+        // ブロックの失敗で未着の全件を落とすと、b0 まで失敗して落ちる（非ソリッドなら壊れた
+        // 1 枚で可視範囲の残りが全部アイコンになる）。
+        let mixed = collect_entries(&provider, &archive_path, &["a1", "b0", "a0"], 1 << 20);
+        assert!(mixed[0].is_err(), "{:?}", mixed[0].as_ref().map(Vec::len));
+        assert_eq!(mixed[1].as_ref().unwrap(), &second_block[0].1);
+        assert!(mixed[2].is_err(), "{:?}", mixed[2].as_ref().map(Vec::len));
+    }
+
+    /// 取り消し済みなら、どの添字にもちょうど 1 回 `OperationCancelled` が届く（#2636）。
+    #[test]
+    fn read_entries_bounded_cancelled_delivers_cancelled_to_every_index() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("solid.7z");
+        let mut writer = ArchiveWriter::create(&archive_path).expect("create writer");
+        push_solid_block(
+            &mut writer,
+            &[("a", b"aaaa".to_vec()), ("b", b"bbbb".to_vec())],
+        );
+        writer.finish().expect("finish");
+
+        let cancel = AtomicBool::new(true);
+        let mut got: Vec<(usize, bool)> = Vec::new();
+        SevenZArchiveProvider::default().read_entries_bounded(
+            &archive_path,
+            &[Path::new("b"), Path::new("a"), Path::new("missing")],
+            64,
+            Some(&cancel),
+            &mut |i, r| got.push((i, matches!(r, Err(AppError::OperationCancelled)))),
+        );
+        got.sort();
+        // 見つからないパスは列挙の段階で届くので取り消しにはならない。他は取り消し。
+        assert_eq!(got, vec![(0, true), (1, true), (2, false)]);
+    }
+
+    /// 書庫を開けないときは、全添字へちょうど 1 回失敗が届き、元の `io::Error` は 1 件に残る。
+    #[test]
+    fn read_entries_bounded_open_failure_reaches_every_index_once() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let missing = temp_dir.path().join("no_such.7z");
+        let mut got: Vec<Option<std::io::ErrorKind>> = vec![None; 3];
+        let mut calls = 0;
+        SevenZArchiveProvider::default().read_entries_bounded(
+            &missing,
+            &[Path::new("a"), Path::new("b"), Path::new("c")],
+            64,
+            None,
+            &mut |i, r| {
+                calls += 1;
+                match r {
+                    Err(AppError::Io(e)) => got[i] = Some(e.kind()),
+                    other => panic!("添字 {i}: {:?}", other.map(|b| b.len())),
+                }
+            },
+        );
+        assert_eq!(calls, 3);
+        assert!(
+            got.iter().all(|k| *k == Some(std::io::ErrorKind::NotFound)),
+            "{got:?}"
         );
     }
 
