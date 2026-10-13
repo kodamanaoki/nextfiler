@@ -28,6 +28,7 @@ fn labels() -> ReportLabels<'static> {
         skipped: "スキップ",
         failed: "失敗",
         unknown: "不明",
+        not_attempted: "未試行",
         mismatch: "不一致",
         unreadable: "検証できず",
         not_verified: "未検証",
@@ -223,6 +224,18 @@ fn unknown_is_not_folded_into_skipped() {
     assert_eq!(rows[0].reason, "不明");
 }
 
+/// 「未試行」（#2632）は独立した見出しを持つ。「失敗」へ畳むとこの項目自体に問題があるように
+/// 見え、「不明」へ畳むと運ばれていないことが確かなのに断定できないように見える。
+#[test]
+fn not_attempted_has_its_own_label() {
+    let rows = rows_of(&[UnfinishedItem::from_path(
+        PathBuf::from(r"C:\src\dir\a.txt"),
+        UnfinishedKind::NotAttempted,
+    )]);
+    assert_eq!(rows[0].reason, "未試行");
+    assert_eq!(rows[0].detail, "");
+}
+
 /// 並びは受け取った順のまま。並べ替えると、転送のどこで何が起きたのかを追えなくなる。
 #[test]
 fn rows_keep_the_order_they_arrived_in() {
@@ -328,6 +341,30 @@ fn a_descendant_leaf_retries_into_its_own_subtree() {
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].name, "b.txt");
     assert_eq!(out[0].rel_dir, vec!["box".to_string(), "inner".to_string()]);
+}
+
+/// FS 跨ぎの転送で**配下のフォルダーが失敗した行**（#2632）も、葉として元の階層へ戻る。
+///
+/// 器 `box` を集中複写で `2024_box` として置いた転送で `box\inner` が列挙できなかったなら、
+/// 行は `rel_dir = ["2024_box"]`（器が宛先で名乗る名前）で来る。再試行はそのフォルダーを
+/// 配下ごと `dest\2024_box\inner` へ運ぶ——器の畳み名を `dest_name` にも付けると
+/// `dest\2024_box\2024_box` 相当の二重付けになり、`rel_dir` を捨てると宛先直下へ落ちる。
+#[test]
+fn a_failed_descendant_folder_retries_under_the_placed_container() {
+    let mut owner = top(r"C:\src\box");
+    owner.dest_name = Some("2024_box".to_string());
+    let mut item = descendant(r"C:\src\box", &["2024_box"], r"C:\src\box\inner");
+    item.kind = UnfinishedKind::Failed {
+        detail: FailureDetail::Raw("access denied".to_string()),
+    };
+
+    let out = retry(&[owner], &[item]);
+
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].path, PathBuf::from(r"C:\src\box\inner"));
+    assert_eq!(out[0].name, "inner");
+    assert_eq!(out[0].rel_dir, vec!["2024_box".to_string()]);
+    assert_eq!(out[0].dest_name, None);
 }
 
 /// **フラット id 系の配下も再試行できる**（PR#1915 レビューの P2 の回帰）。

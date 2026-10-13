@@ -85,6 +85,8 @@ pub struct ReportLabels<'a> {
     pub skipped: &'a str,
     pub failed: &'a str,
     pub unknown: &'a str,
+    /// 前の項目の失敗で転送が止まり、試していない（#2632）。
+    pub not_attempted: &'a str,
     /// コピー後の検証（#1387）で中身が一致しなかった。
     pub mismatch: &'a str,
     /// コピー後の検証で読めず、比べられなかった。
@@ -132,6 +134,7 @@ pub fn report_rows(
                 UnfinishedKind::Skipped => (labels.skipped.to_string(), String::new()),
                 UnfinishedKind::Failed { detail } => (labels.failed.to_string(), detail_of(detail)),
                 UnfinishedKind::Unknown => (labels.unknown.to_string(), String::new()),
+                UnfinishedKind::NotAttempted => (labels.not_attempted.to_string(), String::new()),
                 UnfinishedKind::VerifyMismatch => (labels.mismatch.to_string(), String::new()),
                 UnfinishedKind::VerifyUnreadable { detail } => {
                     (labels.unreadable.to_string(), detail_of(detail))
