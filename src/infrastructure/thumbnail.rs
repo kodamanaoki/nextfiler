@@ -258,15 +258,14 @@ impl ArchiveReadCoordinator {
             return;
         }
         // 契約（各添字に 1 回）を破った FS でも、待ち手が読み直しを繰り返さないよう失敗で埋める。
-        for i in 0..batch.len() {
-            if !delivered[i].get() {
-                deliver(
-                    i,
-                    Err(AppError::Io(std::io::Error::other(
-                        "archive entry was not delivered",
-                    ))),
-                );
-            }
+        let missing: Vec<usize> = (0..batch.len()).filter(|&i| !delivered[i].get()).collect();
+        for i in missing {
+            deliver(
+                i,
+                Err(AppError::Io(std::io::Error::other(
+                    "archive entry was not delivered",
+                ))),
+            );
         }
     }
 }
