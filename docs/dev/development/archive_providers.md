@@ -601,6 +601,13 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
 
 - **対応拡張子**: `.7z`
 - **依存クレート**: `sevenz-rust2`
+- **先頭だけの読み（`read_entry_bounded` / `read_entries_bounded`）は要るブロックだけを復号する**（#2636）。
+  `ArchiveReader::for_each_entries` は全ブロックを順に復号するので使わず、`Archive::read` を 1 回だけ行い、
+  `stream_map.file_block_index` で要るエントリのブロックを引いて `BlockDecoder` で 1 ブロックずつ復号する。
+  エントリは callback が渡す `&ArchiveEntry` を `archive.files` 内の同一性（`ptr::eq`）で引く。
+  **`BlockDecoder::for_each_entries` は読み残しを捨てない**ので、同じブロックの後ろにまだ要るエントリが
+  あれば、上限超過分と要らないエントリを `io::sink()` へ読み捨ててから進む（捨てないと後続が
+  エラーにならずにずれたバイト列で返る）。最後の要るエントリを読んだらそのブロックを打ち切る。
 
 ### TarArchiveProvider
 
@@ -960,8 +967,16 @@ impl ArchiveProvider for XarArchiveProvider {
 | 形式 | 実装 |
 | --- | --- |
 | エントリの `Read` が取れる（zip / gz 系 / tar / lzh / cab / 単体圧縮） | `read_prefix(reader, limit)` に渡す |
-| エントリを逐次コールバックで受け取る（7z の `for_each_entries`） | 対象の `Read` から `take(limit)` して打ち切る。ソリッドなら先行エントリは `io::sink()` へ捨てて位置を合わせる |
+| エントリを逐次コールバックで受け取る（7z の `BlockDecoder::for_each_entries`） | 対象の `Read` から `take(limit)` して打ち切る。ソリッドなら先行エントリは `io::sink()` へ捨てて位置を合わせる。要るブロックだけを復号する（[SevenZArchiveProvider](#sevenzarchiveprovider)） |
 | 一括でしか読めない（rar / iso） | 申告サイズで事前に判定する。**ただしその申告がライブラリ側で強制されることを確認すること**（libunrar は出力を申告値でクランプし、ISO の `read_file` は申告ぶんだけ読む）。先頭だけを返せないなら `AppError::ArchiveEntryTooLarge` を返す（#1094。汎用の `ArchiveError` に混ぜると呼び出し側が「上限超過」を破損等と区別できず、用途ごとの文言へ変換できない） |
+
+**複数エントリの一括読み `read_entries_bounded`（#2636）。** 既定実装は `read_entry_bounded` の繰り返しで、
+非ソリッド形式はこれで足りる。**ソリッド形式は上書きして書庫を 1 パスで読むこと**——1 件ずつ先頭から
+復号し直すと N 件で O(N²) になる（#1445 の実測で可視 34 件に 93 秒）。各添字にちょうど 1 回届けるのが
+契約。書庫全体の失敗（開けない・読み口の失敗・取り消し）は未着の全添字へ同じ分類で届けるが、
+1 ブロックの破損はそのブロックの要求にだけ届けて次のブロックへ進む（非ソリッドは 1 エントリ 1 ブロック
+なので、壊れた 1 件で他の件を落とさない）。現在の上書きは 7z だけ（ソリッド RAR は
+作成手段が無く未検証のため既定実装のまま）。
 
 **`list_directory` の実装パターン（他プロバイダーと共通）:**
 

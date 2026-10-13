@@ -287,6 +287,30 @@ impl FileSystem for ArchiveFileSystem {
         Ok(Box::new(std::io::Cursor::new(bytes)))
     }
 
+    /// [`ArchiveProvider::read_entries_bounded`] へ委譲し、ソリッド書庫を 1 パスで復号する
+    /// （#2636）。1 件ずつ `open_read_bounded` を呼ぶと、ソリッド 7z は N 件で O(N²) になる。
+    ///
+    /// 各件の失敗は `open_read_bounded` と同じ規則——キャンセル済みなら `OperationCancelled`
+    /// へ畳む。
+    fn read_many_bounded(
+        &self,
+        paths: &[&Path],
+        limit: u64,
+        cancel: Option<&AtomicBool>,
+        on_entry: &mut dyn FnMut(usize, Result<Vec<u8>, AppError>),
+    ) {
+        self.provider.read_entries_bounded(
+            &self.archive_path,
+            paths,
+            limit,
+            cancel,
+            &mut |index, result| match result {
+                Ok(bytes) => on_entry(index, Ok(bytes)),
+                Err(e) => on_entry(index, Err(check_cancellation(cancel).err().unwrap_or(e))),
+            },
+        );
+    }
+
     /// 暗号化書庫の鍵を尋ねながら開く（#2187）。**鍵を尋ねるのはこの入口だけ**——`open_read` /
     /// `open_read_bounded` は従来どおり黙って失敗する（プレビュー・内容検索・ネスト進入はそちら
     /// を使うので、利用者が始めていない走査からモーダルは飛び出さない）。
@@ -665,6 +689,111 @@ mod tests {
 
         assert_eq!(*provider.seen_limit.lock().unwrap(), Some(16));
         assert_eq!(buf.len(), 16);
+    }
+
+    /// `read_many_bounded()` は `read_entries_bounded()` を 1 回だけ呼び、1 件ずつの
+    /// `read_entry_bounded()` へ分解しない（#2636）。
+    ///
+    /// 分解するとソリッド書庫が N 件で O(N²) に戻る。バイト列だけを見るテストでは、分解しても
+    /// 同じ結果が返るので検出できない。
+    #[test]
+    fn read_many_bounded_delegates_to_provider() {
+        use std::sync::Mutex;
+
+        struct SpyProvider {
+            batch_calls: Mutex<Vec<(usize, u64)>>,
+        }
+
+        impl ArchiveProvider for SpyProvider {
+            fn supported_extensions(&self) -> &[&str] {
+                &["7z"]
+            }
+            fn list_entries(
+                &self,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
+                Ok(vec![])
+            }
+            fn list_directory(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
+                Ok(vec![])
+            }
+            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> Result<bool, AppError> {
+                Ok(true)
+            }
+            fn read_entry(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<u8>, AppError> {
+                panic!("read_entry() は呼んではならない");
+            }
+            fn read_entry_bounded(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: u64,
+                _: Option<&AtomicBool>,
+            ) -> Result<Vec<u8>, AppError> {
+                panic!("read_entry_bounded() へ分解してはならない");
+            }
+            fn read_entries_bounded(
+                &self,
+                _: &Path,
+                entry_paths: &[&Path],
+                limit: u64,
+                _: Option<&AtomicBool>,
+                on_entry: &mut dyn FnMut(usize, Result<Vec<u8>, AppError>),
+            ) {
+                self.batch_calls
+                    .lock()
+                    .unwrap()
+                    .push((entry_paths.len(), limit));
+                for index in (0..entry_paths.len()).rev() {
+                    on_entry(index, Ok(vec![index as u8]));
+                }
+            }
+        }
+
+        let provider = Arc::new(SpyProvider {
+            batch_calls: Mutex::new(Vec::new()),
+        });
+        let fs = ArchiveFileSystem::new(PathBuf::from("solid.7z"), provider.clone());
+
+        let mut got: Vec<(usize, Vec<u8>)> = Vec::new();
+        fs.read_many_bounded(
+            &[Path::new("a"), Path::new("b"), Path::new("c")],
+            16,
+            None,
+            &mut |index, result| got.push((index, result.expect("entry"))),
+        );
+
+        assert_eq!(*provider.batch_calls.lock().unwrap(), vec![(3, 16)]);
+        got.sort();
+        assert_eq!(got, vec![(0, vec![0]), (1, vec![1]), (2, vec![2])]);
+    }
+
+    /// 一括読みを上書きしていない provider（トレイトの既定実装）でも、取り消し済みなら各添字へ
+    /// ちょうど 1 回 `OperationCancelled` が届き、読みに行かない（#2636）。
+    #[test]
+    fn read_many_bounded_default_provider_honours_cancel() {
+        let fs = ArchiveFileSystem::new(PathBuf::from("a.zip"), Arc::new(MockArchiveProvider));
+        let cancel = AtomicBool::new(true);
+        let mut got: Vec<(usize, bool)> = Vec::new();
+        fs.read_many_bounded(
+            &[Path::new("x"), Path::new("y"), Path::new("z")],
+            16,
+            Some(&cancel),
+            &mut |i, r| got.push((i, matches!(r, Err(AppError::OperationCancelled)))),
+        );
+        got.sort();
+        assert_eq!(got, vec![(0, true), (1, true), (2, true)]);
     }
 
     /// bounded 未対応の provider でも、`read_entry()` の全量展開へは落ちない（#1091）。
