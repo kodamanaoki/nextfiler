@@ -67,10 +67,10 @@ struct Allowed {
 /// 「不要」と誤記した（`main.rs` の `thread::spawn` が要求している）。
 const ALLOWED: [Allowed; 3] = [
     Allowed {
-        file: "src/infrastructure/preview_resolver.rs",
-        ty: "WicPreviewBitmap",
+        file: "src/infrastructure/wic_image.rs",
+        ty: "WicDib",
         trait_name: "Send",
-        required_by: "`PreviewBitmap: Send`（src/application/preview.rs）",
+        required_by: "`PreviewBitmap: Send`（src/application/preview.rs）/ `ThumbBitmap: Send`（src/application/roles_updater.rs）",
     },
     Allowed {
         file: "src/infrastructure/single_instance/pipe.rs",

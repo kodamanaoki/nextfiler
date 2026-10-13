@@ -62,17 +62,31 @@ pub(crate) fn apply_metadata_cells(
 ///
 /// `thumb_size` はこのビューのサムネイル要求サイズ（実 px, #883）。同じ一覧の中でサイズが混ざると
 /// 行ごとに解像度が変わるため、`is_virtual` と同じくここを唯一の決定点にする。
+///
+/// `fs` は現在地の FS。`RoleItem::entry_fs` は「`current` が `VirtualPath::Archive`・`item` が
+/// ファイル・`fs` が `Some`」のときだけここで載せる（書庫内の画像を読んでサムネイルにするため,
+/// #1445）。それ以外は `None`——`entry_fs` を `Some` にするのはこの関数だけ。
 pub(crate) fn build_role_item(
     stable_id: usize,
     item: &crate::domain::FileItem,
     current: &crate::domain::virtual_path::VirtualPath,
     thumb_size: i32,
+    fs: Option<&std::sync::Arc<dyn crate::domain::file_system::FileSystem>>,
 ) -> Option<crate::application::roles_updater::RoleItem> {
     let path_str = item.path.to_string_lossy();
     if crate::presentation::utils::section_listing_svg_id(current, &path_str).is_some() {
         return None;
     }
     let is_virtual = resolves_as_virtual(&item.path);
+    let entry_fs = match fs {
+        Some(fs)
+            if matches!(current, VirtualPath::Archive { .. })
+                && item.file_type == crate::domain::file_system::FileType::File =>
+        {
+            Some(crate::application::roles_updater::RoleEntryFs(fs.clone()))
+        }
+        _ => None,
+    };
     Some(crate::application::roles_updater::RoleItem {
         index: stable_id,
         path: item.path.clone(),
@@ -80,6 +94,7 @@ pub(crate) fn build_role_item(
         name: item.name.clone(),
         is_virtual,
         thumb_size,
+        entry_fs,
     })
 }
 
@@ -370,11 +385,14 @@ impl RolesController {
         let tab = pane.active_tab();
         let view_id = tab.view_id;
         let current = tab.navigator.get_current_path().clone();
+        let fs = tab.navigator.get_current_fs();
         let mut role_items: Vec<crate::application::roles_updater::RoleItem> = Vec::new();
         let mut viewport = crate::application::roles_updater::ViewportRange::default();
         if let Some(lv) = tab.list_view.as_ref() {
             lv.for_each_item(&mut |_i, stable_id, item| {
-                if let Some(role) = build_role_item(stable_id, item, &current, thumb_size) {
+                if let Some(role) =
+                    build_role_item(stable_id, item, &current, thumb_size, Some(&fs))
+                {
                     role_items.push(role);
                 }
             });
@@ -405,6 +423,7 @@ impl RolesController {
         let tab = pane.active_tab();
         let view_id = tab.view_id;
         let current = tab.navigator.get_current_path().clone();
+        let fs = tab.navigator.get_current_fs();
         let Some(lv) = tab.list_view.as_ref() else {
             return;
         };
@@ -417,7 +436,7 @@ impl RolesController {
                 continue;
             };
             let stable_id = lv.stable_id(i).unwrap_or(i);
-            if let Some(role) = build_role_item(stable_id, &item, &current, thumb_size) {
+            if let Some(role) = build_role_item(stable_id, &item, &current, thumb_size, Some(&fs)) {
                 appended.push((i, role));
             }
         }
@@ -1290,5 +1309,52 @@ mod tests {
                 "{real_path}"
             );
         }
+    }
+
+    /// `entry_fs` が載るのは「書庫の現在地・ファイル行・FS あり」のときだけ（#1445）。
+    /// 実パス、ディレクトリ、FS なしのどれかで載ると、書庫外の項目を読みに行く／中身のない行を
+    /// 読むことになる。
+    #[test]
+    fn build_role_item_attaches_entry_fs_only_inside_archive() {
+        use crate::domain::FileItem;
+        use crate::domain::file_system::{FileSystem, FileType};
+        use crate::infrastructure::archive_filesystem::ArchiveFileSystem;
+        use crate::infrastructure::zip_provider::ZipArchiveProvider;
+        use std::sync::Arc;
+
+        let fs: Arc<dyn FileSystem> = Arc::new(ArchiveFileSystem::new(
+            PathBuf::from("no-such.zip"),
+            Arc::new(ZipArchiveProvider::default()),
+        ));
+        let archive = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\work\\a.zip"))),
+            internal_path: PathBuf::new(),
+        };
+        let physical = VirtualPath::Physical(PathBuf::from("C:\\work"));
+        let file = FileItem::new(
+            "a.jpg".to_string(),
+            PathBuf::from("pics/a.jpg"),
+            FileType::File,
+            1,
+            None,
+            0,
+        );
+        let dir = FileItem::new(
+            "pics".to_string(),
+            PathBuf::from("pics"),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        );
+        let entry_fs = |item: &FileItem, cur: &VirtualPath, fs: Option<&Arc<dyn FileSystem>>| {
+            build_role_item(0, item, cur, 96, fs)
+                .expect("role item")
+                .entry_fs
+        };
+        assert!(entry_fs(&file, &archive, Some(&fs)).is_some());
+        assert!(entry_fs(&dir, &archive, Some(&fs)).is_none());
+        assert!(entry_fs(&file, &physical, Some(&fs)).is_none());
+        assert!(entry_fs(&file, &archive, None).is_none());
     }
 }

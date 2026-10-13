@@ -61,6 +61,7 @@ fn target(stable_id: usize, name: &str) -> MetadataScanTarget {
             name: name.to_string(),
             is_virtual: false,
             thumb_size: 0,
+            entry_fs: None,
         },
         modified: None,
     }

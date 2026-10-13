@@ -1290,6 +1290,7 @@ fn scan_items(
             name: name.clone(),
             is_virtual,
             thumb_size: 0,
+            entry_fs: None,
         };
         let metadata = match resolver.resolve(&item, RoleKind::Metadata) {
             Ok(RoleValue::Metadata(m)) => m,

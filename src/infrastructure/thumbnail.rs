@@ -6,14 +6,22 @@
 //! 接続のみを担うため presentation ではなく infrastructure に置く（既定アイコンリゾルバ
 //! [`crate::infrastructure::system_icon::DefaultRoleResolver`] と同じ方針）。
 //!
+//! クラウド等の仮想パスはアイコンへ落とすが、書庫内の画像は `RoleItem::entry_fs` 越しに中身を
+//! 読んで WIC でデコードし、サムネイルを生成する（#1445）。
+//!
 //! COM は `JobManager` の Concurrent レーンが各ワーカースレッド起動時に STA
 //! (`COINIT_APARTMENTTHREADED`) で初期化済み（[`crate::infrastructure::com_scope::ComScope`]）
 //! のため、本モジュールでは追加の COM 初期化を行わない。
 
 use crate::application::icon_tuning::IconTuning;
-use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue, ThumbBitmap};
+use crate::application::preview::{MAX_IMAGE_BYTES, PreviewCategory, classify_ext};
+use crate::application::roles_updater::{
+    RoleEntryFs, RoleItem, RoleKind, RoleResolver, RoleValue, ThumbBitmap,
+};
 use crate::domain::error::AppError;
+use crate::domain::file_system::FileSystem;
 use crate::infrastructure::system_icon::resolve_icon;
+use crate::infrastructure::wic_image;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HGDIOBJ};
 use windows::Win32::UI::Shell::{
@@ -57,9 +65,15 @@ impl Drop for GdiThumbBitmap {
     }
 }
 
+/// 書庫の読み出しをプロセス全体で 1 本に直列化するゲート。可視範囲の全件が 1 ジョブ 1 スレッドで
+/// 同時に来るため、ソリッド 7z の重複展開や RAR のロック待ちを CPU コア数ぶん並べないための直列化。
+/// デコード（WIC）はゲートの外で行う。
+static ARCHIVE_READ_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// サムネイル解決バックエンド（`IShellItemImageFactory`）。`RoleKind::Thumbnail` の投入時に
 /// submitter（`RolesController::submit_role_jobs`）が kind で選び分けて使う（#534）。生成に
-/// 失敗した場合や仮想パス（クラウド/アーカイブ）の場合はアイコン索引へフォールバックする。
+/// 失敗した場合やクラウド等の仮想パスの場合はアイコン索引へフォールバックする。書庫内の画像は
+/// 中身を読んで生成する（#1445）。
 pub struct ThumbnailResolver {
     /// 既定の要求サイズ（正方・ピクセル）。1 件ごとの
     /// [`RoleItem::thumb_size`](crate::application::roles_updater::RoleItem::thumb_size) が
@@ -112,6 +126,52 @@ impl ThumbnailResolver {
         }
     }
 
+    /// 書庫内の画像エントリを読んでサムネイルを生成する（#1445）。`size` は要求サイズ（正方・実
+    /// ピクセル）で、長辺がそれを超えるときだけ縮小デコードする。失敗時は `Err`（呼び出し側が
+    /// アイコンへフォールバックする）。
+    ///
+    /// OS の thumbcache は書庫内を扱わないのでディスクキャッシュは無い（ビュー側 LRU のみ）。
+    /// 鍵を尋ねない入口（`open_read_bounded`）なので、暗号化で鍵が無ければ `Err`＝アイコン。
+    /// 読み出しコストは形式次第: ソリッド 7z は先行エントリを全展開し、RAR はプロセス全体の
+    /// unrar ロックで直列化される。
+    fn generate_from_entry(
+        &self,
+        fs: &dyn FileSystem,
+        path: &std::path::Path,
+        size: i32,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Box<dyn ThumbBitmap>, AppError> {
+        use std::io::Read;
+        let bytes = {
+            let _gate = ARCHIVE_READ_GATE.lock().unwrap_or_else(|e| e.into_inner());
+            // ゲートを待っている間に取り消されたジョブは読まない。
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(AppError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "archive thumbnail job was cancelled",
+                )));
+            }
+            let mut reader = fs.open_read_bounded(path, MAX_IMAGE_BYTES + 1, Some(cancel))?;
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).map_err(AppError::Io)?;
+            bytes
+        };
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            return Err(AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "archive image entry exceeds the size cap",
+            )));
+        }
+        let dib =
+            wic_image::decode_image_to_dib(&bytes, Some(size.max(1) as u32)).map_err(|_| {
+                AppError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "archive image entry could not be decoded",
+                ))
+            })?;
+        Ok(Box::new(dib))
+    }
+
     /// この 1 件の要求サイズ（正方・実ピクセル, #883）。
     ///
     /// ビューのアイコンサイズ段が [`RoleItem::thumb_size`] に載っていればそれを、載っていない
@@ -139,6 +199,15 @@ impl ThumbnailResolver {
     }
 }
 
+/// 名前（無ければパス）の拡張子が画像か。
+fn is_image_name(name: &str, path: &std::path::Path) -> bool {
+    let ext = std::path::Path::new(name)
+        .extension()
+        .or_else(|| path.extension())
+        .and_then(|e| e.to_str());
+    classify_ext(ext) == PreviewCategory::Image
+}
+
 impl Default for ThumbnailResolver {
     fn default() -> Self {
         Self::new()
@@ -147,10 +216,31 @@ impl Default for ThumbnailResolver {
 
 impl RoleResolver for ThumbnailResolver {
     fn resolve(&self, item: &RoleItem, kind: RoleKind) -> Result<RoleValue, AppError> {
+        self.resolve_cancellable(item, kind, &std::sync::atomic::AtomicBool::new(false))
+    }
+
+    fn resolve_cancellable(
+        &self,
+        item: &RoleItem,
+        kind: RoleKind,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<RoleValue, AppError> {
         match kind {
             RoleKind::Thumbnail => {
-                // 仮想パス（クラウド/アーカイブ）はまず対象外。実ファイルのみサムネイル生成する。
+                // クラウド等の仮想パスは対象外（アイコン）。ただし書庫内の画像（`entry_fs` あり）は
+                // 中身を読んで生成する（#1445）。画像でない項目は読まずにアイコンへ落とす。
                 if item.is_virtual {
+                    if let Some(RoleEntryFs(fs)) = item.entry_fs.as_ref()
+                        && is_image_name(&item.name, &item.path)
+                        && let Ok(thumb) = self.generate_from_entry(
+                            fs.as_ref(),
+                            &item.path,
+                            self.requested_size(item),
+                            cancel,
+                        )
+                    {
+                        return Ok(RoleValue::Thumbnail(thumb));
+                    }
                     return Ok(self.icon_fallback(item));
                 }
                 match self.generate(&item.path, self.requested_size(item)) {
@@ -190,6 +280,7 @@ mod tests {
             file_type: FileType::File,
             is_virtual: false,
             thumb_size,
+            entry_fs: None,
         }
     }
 
@@ -294,7 +385,7 @@ mod tests {
         }
     }
 
-    /// 仮想パス（クラウド/アーカイブ）はサムネイル生成対象外で、アイコンへフォールバックする。
+    /// クラウド等の仮想パス（`entry_fs` なし）はサムネイル生成対象外で、アイコンへフォールバックする。
     #[test]
     fn virtual_item_falls_back_to_icon() {
         let _com = crate::infrastructure::com_scope::ComScope::new();
@@ -306,11 +397,192 @@ mod tests {
             name: "photo.jpg".into(),
             is_virtual: true,
             thumb_size: 0,
+            entry_fs: None,
         };
         let value = resolver.resolve(&item, RoleKind::Thumbnail).unwrap();
         assert!(
             matches!(value, RoleValue::Icon(_)),
             "virtual items must fall back to an icon"
         );
+    }
+
+    // ---- 書庫内エントリ（#1445） ----
+
+    use crate::application::roles_updater::RoleEntryFs as EntryFs;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn archive_item(name: &str, fs: Arc<dyn FileSystem>) -> RoleItem {
+        RoleItem {
+            index: 0,
+            path: name.into(),
+            file_type: FileType::File,
+            name: name.rsplit('/').next().unwrap().to_string(),
+            is_virtual: true,
+            thumb_size: 96,
+            entry_fs: Some(EntryFs(fs)),
+        }
+    }
+
+    /// `open_read_bounded` の呼び出し回数を数え、`reader` の結果を返すテスト用 FS。
+    struct CountingFs {
+        calls: AtomicUsize,
+        /// `open_read_bounded` が `cancel` を `Some` で受け取ったか。
+        saw_cancel: std::sync::atomic::AtomicBool,
+        make: Box<dyn Fn() -> Result<Box<dyn std::io::Read + Send>, AppError> + Send + Sync>,
+    }
+
+    impl FileSystem for CountingFs {
+        fn list_directory(
+            &self,
+            _path: &std::path::Path,
+            _sink: &mut dyn crate::domain::file_system::ListingSink,
+            _cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn exists(&self, _path: &std::path::Path) -> bool {
+            true
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(Vec::new())
+        }
+        fn get_item(&self, path: &std::path::Path) -> Result<crate::domain::FileItem, AppError> {
+            Err(AppError::PathNotFound(path.display().to_string()))
+        }
+        fn open_read(
+            &self,
+            _path: &std::path::Path,
+        ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            (self.make)()
+        }
+        fn open_read_bounded(
+            &self,
+            _path: &std::path::Path,
+            limit: u64,
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.saw_cancel.store(cancel.is_some(), Ordering::Relaxed);
+            Ok(Box::new(std::io::Read::take((self.make)()?, limit)))
+        }
+    }
+
+    fn counting_fs(
+        make: impl Fn() -> Result<Box<dyn std::io::Read + Send>, AppError> + Send + Sync + 'static,
+    ) -> Arc<CountingFs> {
+        Arc::new(CountingFs {
+            calls: AtomicUsize::new(0),
+            saw_cancel: std::sync::atomic::AtomicBool::new(false),
+            make: Box::new(make),
+        })
+    }
+
+    /// 書庫内の画像エントリは中身を読んでサムネイルになる。`is_virtual` で即アイコンに
+    /// 打ち切る実装が残っていると落ちる。
+    #[test]
+    fn archive_image_entry_yields_thumbnail() {
+        use crate::infrastructure::archive_filesystem::ArchiveFileSystem;
+        use crate::infrastructure::zip_provider::ZipArchiveProvider;
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("pics.zip");
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::FileOptions::<()>::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("pics/photo.bmp", options).unwrap();
+        zip.write_all(&make_bmp(32)).unwrap();
+        zip.finish().unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(ArchiveFileSystem::new(
+            zip_path,
+            Arc::new(ZipArchiveProvider::default()),
+        ));
+
+        let value = ThumbnailResolver::new()
+            .resolve(&archive_item("pics/photo.bmp", fs), RoleKind::Thumbnail)
+            .unwrap();
+        match value {
+            RoleValue::Thumbnail(thumb) => assert_ne!(thumb.hbitmap(), 0),
+            other => panic!("expected a thumbnail for an archive image, got {other:?}"),
+        }
+    }
+
+    /// 画像でない書庫内エントリは読まずにアイコンへ落ちる（`open_read_bounded` 0 回）。
+    #[test]
+    fn archive_non_image_entry_is_not_read() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let fs = counting_fs(|| Ok(Box::new(std::io::Cursor::new(b"hello".to_vec()))));
+        let item = archive_item("readme.txt", fs.clone());
+        let value = ThumbnailResolver::new()
+            .resolve(&item, RoleKind::Thumbnail)
+            .unwrap();
+        assert!(matches!(value, RoleValue::Icon(_)), "{value:?}");
+        assert_eq!(fs.calls.load(Ordering::Relaxed), 0);
+    }
+
+    /// 上限（`MAX_IMAGE_BYTES`）を超える書庫内画像はデコードせずアイコンへ落ちる。
+    ///
+    /// 先頭は有効な BMP で、後ろをゼロで上限 + 1 まで埋める。WIC は BMP の後ろの余りを無視して
+    /// デコードできるので、上限の判定を外すとサムネイルが返って落ちる（ゼロだけの中身では
+    /// デコード失敗でもアイコンになり、上限を守っているかを区別できない）。
+    #[test]
+    fn archive_entry_over_cap_falls_back() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let fs = counting_fs(|| {
+            let bmp = make_bmp(8);
+            let pad = MAX_IMAGE_BYTES + 1 - bmp.len() as u64;
+            Ok(Box::new(std::io::Read::chain(
+                std::io::Cursor::new(bmp),
+                std::io::Read::take(std::io::repeat(0), pad),
+            )))
+        });
+        let item = archive_item("big.bmp", fs.clone());
+        let value = ThumbnailResolver::new()
+            .resolve(&item, RoleKind::Thumbnail)
+            .unwrap();
+        assert!(matches!(value, RoleValue::Icon(_)), "{value:?}");
+        assert_eq!(fs.calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// 鍵が無い暗号化エントリ（`ArchivePasswordRequired`）はエラーにせずアイコンへ落ちる。
+    #[test]
+    fn archive_password_required_falls_back() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let fs = counting_fs(|| Err(AppError::ArchivePasswordRequired("a.zip".into())));
+        let item = archive_item("secret.png", fs);
+        let value = ThumbnailResolver::new()
+            .resolve(&item, RoleKind::Thumbnail)
+            .expect("password-less encrypted entry must not error");
+        assert!(matches!(value, RoleValue::Icon(_)), "{value:?}");
+    }
+
+    /// ジョブの取り消しフラグが provider の読み出しへ `Some` で届く。`None` を渡していると落ちる。
+    #[test]
+    fn archive_read_receives_the_job_cancel_flag() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let fs = counting_fs(|| Ok(Box::new(std::io::Cursor::new(make_bmp(8)))));
+        let item = archive_item("a.bmp", fs.clone());
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        ThumbnailResolver::new()
+            .resolve_cancellable(&item, RoleKind::Thumbnail, &cancel)
+            .unwrap();
+        assert_eq!(fs.calls.load(Ordering::Relaxed), 1);
+        assert!(fs.saw_cancel.load(Ordering::Relaxed));
+    }
+
+    /// 取り消し済みのジョブは書庫を読まずアイコンへ落ちる。ゲート取得後の取り消し確認が無いと落ちる。
+    #[test]
+    fn cancelled_archive_job_does_not_read() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let fs = counting_fs(|| Ok(Box::new(std::io::Cursor::new(make_bmp(8)))));
+        let item = archive_item("a.bmp", fs.clone());
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let value = ThumbnailResolver::new()
+            .resolve_cancellable(&item, RoleKind::Thumbnail, &cancel)
+            .unwrap();
+        assert!(matches!(value, RoleValue::Icon(_)), "{value:?}");
+        assert_eq!(fs.calls.load(Ordering::Relaxed), 0);
     }
 }

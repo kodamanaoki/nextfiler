@@ -107,6 +107,20 @@ pub struct RoleItem {
     /// 既定サイズ（[`DEFAULT_THUMBNAIL_SIZE`](crate::infrastructure::thumbnail::DEFAULT_THUMBNAIL_SIZE)）
     /// を使う。
     pub thumb_size: i32,
+    /// 書庫内（`VirtualPath::Archive`）のファイル行でだけ載る、中身を読むための FS。実パスの項目・
+    /// ディレクトリ・書庫外の仮想項目は `None`。ビュー単位の情報を 1 件ごとの入力に載せる理由は
+    /// `thumb_size` と同じ（#1445）。
+    pub entry_fs: Option<RoleEntryFs>,
+}
+
+/// [`RoleItem::entry_fs`] の中身。書庫内エントリを読むための FS ハンドル。
+#[derive(Clone)]
+pub struct RoleEntryFs(pub std::sync::Arc<dyn crate::domain::file_system::FileSystem>);
+
+impl std::fmt::Debug for RoleEntryFs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RoleEntryFs(..)")
+    }
 }
 
 /// 1 アイテム × 1 ロールの解決結果。
@@ -158,6 +172,18 @@ pub enum RoleValue {
 /// infrastructure 層に置く（本 trait を実装する具体は OS 機能への接続のため）。
 pub trait RoleResolver: Send + Sync {
     fn resolve(&self, item: &RoleItem, kind: RoleKind) -> Result<RoleValue, AppError>;
+
+    /// 長い I/O を伴う解決がジョブの取り消しを途中で受けるための入口（#1445）。既定は取り消しを
+    /// 見ない [`resolve`](Self::resolve)。
+    fn resolve_cancellable(
+        &self,
+        item: &RoleItem,
+        kind: RoleKind,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<RoleValue, AppError> {
+        let _ = cancel;
+        self.resolve(item, kind)
+    }
 }
 
 // ─── ViewportRolesUpdater ────────────────────────────────────────────────
@@ -427,6 +453,12 @@ impl ViewportRolesUpdater {
             .is_some_and(|entry| entry.in_flight.contains_key(&(index, kind)))
     }
 
+    /// `view_id` の解決状態（項目）が残っているか。テストの観測用（#1445）。
+    #[cfg(test)]
+    pub fn has_view(&self, view_id: ViewId) -> bool {
+        self.views.contains_key(&view_id)
+    }
+
     /// 現在 in-flight のジョブ ID（テスト専用, #883）。本番では完了通知が
     /// [`RoleResolvedPayload`](crate::application::job_manager::RoleResolvedPayload) で運ぶ値に
     /// 相当する。テストが「今投入されているジョブの結果が返ってきた」状況を、ID を手で決め打ち
@@ -515,6 +547,7 @@ mod tests {
             name: format!("{}.txt", index),
             is_virtual: false,
             thumb_size: 0,
+            entry_fs: None,
         }
     }
 

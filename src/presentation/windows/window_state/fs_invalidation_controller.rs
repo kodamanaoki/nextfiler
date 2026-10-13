@@ -224,6 +224,7 @@ impl FsInvalidationController {
             "background tab {tab_index} of pane {pane_index} {reason}; relocating to {}",
             dest.to_string_lossy()
         );
+        let view_id = tab.view_id;
         tab.navigator.relocate_without_listing(dest);
         // **進行中の列挙を捨てる。** `handle_list_dir_complete` は全ペイン × 全タブを job_id で
         // 探して当てるので、退避前に始まった列挙が後から届くと、隠れたタブでも
@@ -247,6 +248,16 @@ impl FsInvalidationController {
             && let Some(jm) = state.services.job_manager.as_ref()
         {
             jm.request_cancel(job);
+        }
+
+        // ロール項目の `entry_fs`（#1445）も旧 FS を握るので解決層からも捨てる。切り替えたときの
+        // 列挙が seed し直す。
+        match state.services.job_manager.as_ref() {
+            Some(jm) => state
+                .ui
+                .roles_updater
+                .clear(view_id, |id| jm.request_cancel(id)),
+            None => state.ui.roles_updater.clear(view_id, |_| {}),
         }
     }
 
@@ -275,6 +286,47 @@ mod tests {
         let nav = &mut state.ui.pane_manager.panes[0].tabs[tab_index].navigator;
         nav.set_current_path_for_test(path);
         nav.set_current_fs_for_test(fs);
+    }
+
+    /// 背面タブの退避で、そのタブのロール項目が握る `entry_fs`（#1445）も解決層から捨てる。
+    /// `roles_updater.clear` を呼ばないと、書庫 FS の `Arc` が項目に残り続けて落ちる。
+    #[test]
+    fn background_relocation_drops_role_items_holding_the_filesystem() {
+        use crate::application::roles_updater::{RoleEntryFs, RoleItem};
+        let mut state = create_test_state();
+        let held: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let background = state.ui.pane_manager.panes[0].add_tab(sftp("nas.local", 22));
+        open_tab_on(&mut state, background, sftp("nas.local", 22), held.clone());
+        let view_id = state.ui.pane_manager.panes[0].tabs[background].view_id;
+        state.ui.roles_updater.set_items(
+            view_id,
+            vec![RoleItem {
+                index: 0,
+                path: "a.zip/p.png".into(),
+                file_type: crate::domain::file_system::FileType::File,
+                name: "p.png".into(),
+                is_virtual: true,
+                thumb_size: 96,
+                entry_fs: Some(RoleEntryFs(held.clone())),
+            }],
+            |_| {},
+        );
+        assert!(state.ui.roles_updater.has_view(view_id));
+        let before = Arc::strong_count(&held);
+
+        FsInvalidationController::relocate_background_tab(
+            &mut state,
+            0,
+            background,
+            FsInvalidationController::home(),
+            "test",
+        );
+
+        assert!(!state.ui.roles_updater.has_view(view_id));
+        assert!(
+            Arc::strong_count(&held) < before,
+            "項目が握っていた FS が解放されること"
+        );
     }
 
     fn current_fs_of(state: &WindowState, tab_index: usize) -> Arc<dyn FileSystem> {

@@ -964,7 +964,7 @@ impl PreviewController {
             return None;
         }
         let current = pane.get_current_path();
-        let role = super::roles_controller::build_role_item(0, item, current, 0)?;
+        let role = super::roles_controller::build_role_item(0, item, current, 0, None)?;
         if role.is_virtual {
             return None;
         }

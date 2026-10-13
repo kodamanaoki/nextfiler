@@ -3757,7 +3757,10 @@ impl FileJob for RoleResolveJob {
         {
             return Ok(());
         }
-        if let Ok(value) = self.resolver.resolve(&self.item, self.kind) {
+        if let Ok(value) =
+            self.resolver
+                .resolve_cancellable(&self.item, self.kind, ctx.cancellation_token)
+        {
             // 解決後の二度目のキャンセル確認。長時間処理（PIDL 解決等）の後に
             // スクロールで範囲外になった結果を捨てる。
             if ctx
@@ -7139,5 +7142,75 @@ mod streaming_landing_undo_tests {
         assert!(!info.overwrote);
         assert!(info.overwritten.is_empty());
         assert_eq!(info.items, vec![(src.join("a"), dest.join("a"))]);
+    }
+}
+
+#[cfg(test)]
+mod role_resolve_job_tests {
+    use super::*;
+    use crate::application::roles_updater::RoleValue;
+    use std::sync::atomic::AtomicUsize;
+
+    /// `resolve_cancellable` だけを実装し、受け取ったフラグのアドレスを記録するリゾルバ。
+    struct RecordingResolver {
+        seen: AtomicUsize,
+    }
+
+    impl RoleResolver for RecordingResolver {
+        fn resolve(&self, _item: &RoleItem, _kind: RoleKind) -> Result<RoleValue, AppError> {
+            panic!("RoleResolveJob は resolve_cancellable を呼ぶこと");
+        }
+        fn resolve_cancellable(
+            &self,
+            _item: &RoleItem,
+            _kind: RoleKind,
+            cancel: &AtomicBool,
+        ) -> Result<RoleValue, AppError> {
+            self.seen
+                .store(cancel as *const AtomicBool as usize, Ordering::Relaxed);
+            Ok(RoleValue::SyncStatus(None))
+        }
+    }
+
+    /// #1445: ジョブは自身のキャンセルフラグ（`ctx.cancellation_token`）をそのまま resolver へ渡す。
+    /// `resolve` を呼ぶ実装へ戻ると（または別フラグを渡すと）落ちる。
+    #[test]
+    fn execute_passes_the_job_cancellation_token_to_the_resolver() {
+        let resolver = Arc::new(RecordingResolver {
+            seen: AtomicUsize::new(0),
+        });
+        let token = AtomicBool::new(false);
+        let progress = |_: ProgressInfo| {};
+        let ui = crate::domain::job_ui::NoopJobUiDelegate;
+        let ctx = JobContext {
+            job_id: super::super::JobId::from_raw(0),
+            progress: &progress,
+            cancellation_token: &token,
+            ui: &ui,
+            archive_password: None,
+            transfer_undo: std::cell::RefCell::new(None),
+            transfer_report: std::cell::RefCell::new(None),
+        };
+        RoleResolveJob {
+            view_id: ViewId(1),
+            item: RoleItem {
+                index: 0,
+                path: PathBuf::from("a"),
+                file_type: crate::domain::file_system::FileType::File,
+                name: "a".into(),
+                is_virtual: false,
+                thumb_size: 0,
+                entry_fs: None,
+            },
+            kind: RoleKind::SyncStatus,
+            resolver: resolver.clone(),
+            role_notifier: Arc::new(super::super::NoopRoleResolvedNotifier),
+        }
+        .execute(&ctx)
+        .unwrap();
+        assert_eq!(
+            resolver.seen.load(Ordering::Relaxed),
+            &token as *const AtomicBool as usize
+        );
     }
 }

@@ -486,6 +486,7 @@ mod tests {
             file_type,
             is_virtual,
             thumb_size: 0,
+            entry_fs: None,
         }
     }
 
