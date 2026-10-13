@@ -65,6 +65,11 @@ impl Drop for GdiThumbBitmap {
     }
 }
 
+/// 書庫の読み出しをプロセス全体で 1 本に直列化するゲート。可視範囲の全件が 1 ジョブ 1 スレッドで
+/// 同時に来るため、ソリッド 7z の重複展開や RAR のロック待ちを CPU コア数ぶん並べないための直列化。
+/// デコード（WIC）はゲートの外で行う。
+static ARCHIVE_READ_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// サムネイル解決バックエンド（`IShellItemImageFactory`）。`RoleKind::Thumbnail` の投入時に
 /// submitter（`RolesController::submit_role_jobs`）が kind で選び分けて使う（#534）。生成に
 /// 失敗した場合やクラウド等の仮想パスの場合はアイコン索引へフォールバックする。書庫内の画像は
@@ -134,11 +139,23 @@ impl ThumbnailResolver {
         fs: &dyn FileSystem,
         path: &std::path::Path,
         size: i32,
+        cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Box<dyn ThumbBitmap>, AppError> {
         use std::io::Read;
-        let mut reader = fs.open_read_bounded(path, MAX_IMAGE_BYTES + 1, None)?;
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes).map_err(AppError::Io)?;
+        let bytes = {
+            let _gate = ARCHIVE_READ_GATE.lock().unwrap_or_else(|e| e.into_inner());
+            // ゲートを待っている間に取り消されたジョブは読まない。
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(AppError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "archive thumbnail job was cancelled",
+                )));
+            }
+            let mut reader = fs.open_read_bounded(path, MAX_IMAGE_BYTES + 1, Some(cancel))?;
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).map_err(AppError::Io)?;
+            bytes
+        };
         if bytes.len() as u64 > MAX_IMAGE_BYTES {
             return Err(AppError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -199,6 +216,15 @@ impl Default for ThumbnailResolver {
 
 impl RoleResolver for ThumbnailResolver {
     fn resolve(&self, item: &RoleItem, kind: RoleKind) -> Result<RoleValue, AppError> {
+        self.resolve_cancellable(item, kind, &std::sync::atomic::AtomicBool::new(false))
+    }
+
+    fn resolve_cancellable(
+        &self,
+        item: &RoleItem,
+        kind: RoleKind,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<RoleValue, AppError> {
         match kind {
             RoleKind::Thumbnail => {
                 // クラウド等の仮想パスは対象外（アイコン）。ただし書庫内の画像（`entry_fs` あり）は
@@ -210,6 +236,7 @@ impl RoleResolver for ThumbnailResolver {
                             fs.as_ref(),
                             &item.path,
                             self.requested_size(item),
+                            cancel,
                         )
                     {
                         return Ok(RoleValue::Thumbnail(thumb));
@@ -400,6 +427,8 @@ mod tests {
     /// `open_read_bounded` の呼び出し回数を数え、`reader` の結果を返すテスト用 FS。
     struct CountingFs {
         calls: AtomicUsize,
+        /// `open_read_bounded` が `cancel` を `Some` で受け取ったか。
+        saw_cancel: std::sync::atomic::AtomicBool,
         make: Box<dyn Fn() -> Result<Box<dyn std::io::Read + Send>, AppError> + Send + Sync>,
     }
 
@@ -432,9 +461,10 @@ mod tests {
             &self,
             _path: &std::path::Path,
             limit: u64,
-            _cancel: Option<&std::sync::atomic::AtomicBool>,
+            cancel: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
+            self.saw_cancel.store(cancel.is_some(), Ordering::Relaxed);
             Ok(Box::new(std::io::Read::take((self.make)()?, limit)))
         }
     }
@@ -444,6 +474,7 @@ mod tests {
     ) -> Arc<CountingFs> {
         Arc::new(CountingFs {
             calls: AtomicUsize::new(0),
+            saw_cancel: std::sync::atomic::AtomicBool::new(false),
             make: Box::new(make),
         })
     }
@@ -525,5 +556,33 @@ mod tests {
             .resolve(&item, RoleKind::Thumbnail)
             .expect("password-less encrypted entry must not error");
         assert!(matches!(value, RoleValue::Icon(_)), "{value:?}");
+    }
+
+    /// ジョブの取り消しフラグが provider の読み出しへ `Some` で届く。`None` を渡していると落ちる。
+    #[test]
+    fn archive_read_receives_the_job_cancel_flag() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let fs = counting_fs(|| Ok(Box::new(std::io::Cursor::new(make_bmp(8)))));
+        let item = archive_item("a.bmp", fs.clone());
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        ThumbnailResolver::new()
+            .resolve_cancellable(&item, RoleKind::Thumbnail, &cancel)
+            .unwrap();
+        assert_eq!(fs.calls.load(Ordering::Relaxed), 1);
+        assert!(fs.saw_cancel.load(Ordering::Relaxed));
+    }
+
+    /// 取り消し済みのジョブは書庫を読まずアイコンへ落ちる。ゲート取得後の取り消し確認が無いと落ちる。
+    #[test]
+    fn cancelled_archive_job_does_not_read() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let fs = counting_fs(|| Ok(Box::new(std::io::Cursor::new(make_bmp(8)))));
+        let item = archive_item("a.bmp", fs.clone());
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let value = ThumbnailResolver::new()
+            .resolve_cancellable(&item, RoleKind::Thumbnail, &cancel)
+            .unwrap();
+        assert!(matches!(value, RoleValue::Icon(_)), "{value:?}");
+        assert_eq!(fs.calls.load(Ordering::Relaxed), 0);
     }
 }

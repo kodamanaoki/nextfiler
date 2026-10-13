@@ -299,3 +299,18 @@ mod tests {
         assert_eq!(decode(200, 100, None), (200, 100));
     }
 }
+
+#[cfg(test)]
+mod fit_tests {
+    use super::fit_dimensions;
+
+    /// 縮小の境界値（COM 不要の純関数）。四捨五入・短辺の下限 1・拡大しないことを固定する。
+    #[test]
+    fn fit_dimensions_boundaries() {
+        assert_eq!(fit_dimensions(96, 96, 96), (96, 96));
+        assert_eq!(fit_dimensions(97, 10, 96), (96, 10));
+        assert_eq!(fit_dimensions(10000, 1, 96), (96, 1));
+        assert_eq!(fit_dimensions(1, 10000, 96), (1, 96));
+        assert_eq!(fit_dimensions(50, 40, 96), (50, 40));
+    }
+}

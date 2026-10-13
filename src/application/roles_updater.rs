@@ -172,6 +172,18 @@ pub enum RoleValue {
 /// infrastructure 層に置く（本 trait を実装する具体は OS 機能への接続のため）。
 pub trait RoleResolver: Send + Sync {
     fn resolve(&self, item: &RoleItem, kind: RoleKind) -> Result<RoleValue, AppError>;
+
+    /// 長い I/O を伴う解決がジョブの取り消しを途中で受けるための入口（#1445）。既定は取り消しを
+    /// 見ない [`resolve`](Self::resolve)。
+    fn resolve_cancellable(
+        &self,
+        item: &RoleItem,
+        kind: RoleKind,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<RoleValue, AppError> {
+        let _ = cancel;
+        self.resolve(item, kind)
+    }
 }
 
 // ─── ViewportRolesUpdater ────────────────────────────────────────────────
@@ -439,6 +451,12 @@ impl ViewportRolesUpdater {
         self.views
             .get(&view_id)
             .is_some_and(|entry| entry.in_flight.contains_key(&(index, kind)))
+    }
+
+    /// `view_id` の解決状態（項目）が残っているか。テストの観測用（#1445）。
+    #[cfg(test)]
+    pub fn has_view(&self, view_id: ViewId) -> bool {
+        self.views.contains_key(&view_id)
     }
 
     /// 現在 in-flight のジョブ ID（テスト専用, #883）。本番では完了通知が
