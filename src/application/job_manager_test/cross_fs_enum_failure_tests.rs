@@ -1,5 +1,8 @@
 //! FS をまたぐコピー・移動で、フォルダーの列挙に失敗したときの扱い（#2625）。
 //!
+//! 失敗行は**止まった葉**（フォルダー / ファイル）を名指しする（#2632）。トップレベルだけを指すと、
+//! 巨大なフォルダーのどこで失敗したのかが一覧から分からない。`top_src` はトップレベルのまま。
+//!
 //! 列挙の失敗を黙って捨てると、運んでいない子を残したままトップレベルが `Copied` になり、
 //! Move がそれを「消してよい」と読んで出所ごと削除する。子のファイルの読み書きの失敗と同じ
 //! fail-fast に揃え、トップレベルを `Failed` として一覧へ載せる。
@@ -87,6 +90,20 @@ fn copy(
     Vec<UnfinishedItem>,
     Result<(), crate::domain::error::AppError>,
 ) {
+    copy_with(src, dest, srcs, None)
+}
+
+/// [`copy`] のトップレベルの宛先名（#1479）を指定できる版。
+fn copy_with(
+    src: &Arc<MockFileSystem>,
+    dest: &Arc<MockFileSystem>,
+    srcs: &[&str],
+    dest_names: Option<&[Option<String>]>,
+) -> (
+    Vec<ItemOutcome>,
+    Vec<UnfinishedItem>,
+    Result<(), crate::domain::error::AppError>,
+) {
     let src_fs: Arc<dyn FileSystem> = src.clone();
     let dest_fs: Arc<dyn FileSystem> = dest.clone();
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
@@ -94,7 +111,7 @@ fn copy(
     cross_fs_copy_items(
         srcs.iter().map(PathBuf::from).collect(),
         None,
-        None,
+        dest_names,
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,
@@ -114,6 +131,16 @@ fn failed_rows(unfinished: &[UnfinishedItem]) -> Vec<PathBuf> {
         .filter(|u| matches!(u.kind, UnfinishedKind::Failed { .. }))
         .map(|u| u.top_src.clone())
         .collect()
+}
+
+/// `Failed` の行がちょうど 1 件であることを確かめて、それを返す。
+fn only_failed(unfinished: &[UnfinishedItem]) -> &UnfinishedItem {
+    let rows: Vec<&UnfinishedItem> = unfinished
+        .iter()
+        .filter(|u| matches!(u.kind, UnfinishedKind::Failed { .. }))
+        .collect();
+    assert_eq!(rows.len(), 1, "Failed 行が 1 件でない: {unfinished:?}");
+    rows[0]
 }
 
 /// 配下のフォルダーを列挙できなければ、その項目は `Failed` で一覧に載り、ジョブは失敗する。
@@ -141,6 +168,11 @@ fn copy_reports_a_subfolder_that_cannot_be_listed() {
         failed_rows(&unfinished),
         vec![PathBuf::from("C:\\src\\dir")]
     );
+    // 失敗行は列挙できなかった `sub` を名指しする（トップレベル `dir` ではなく）。
+    let row = only_failed(&unfinished);
+    assert_eq!(row.src, PathBuf::from("C:\\src\\dir\\sub"));
+    assert_eq!(row.name, "sub");
+    assert_eq!(row.rel_dir, vec!["dir".to_string()]);
 }
 
 /// トップレベルのフォルダー自身を列挙できない場合も同じく `Failed`。
@@ -165,6 +197,10 @@ fn root_folder_that_cannot_be_listed_fails() {
         failed_rows(&unfinished),
         vec![PathBuf::from("C:\\src\\dir")]
     );
+    // トップレベル自身の失敗は従来どおりトップレベルの行（置き場所は宛先直下）。
+    let row = only_failed(&unfinished);
+    assert_eq!(row.src, PathBuf::from("C:\\src\\dir"));
+    assert!(row.rel_dir.is_empty(), "{:?}", row.rel_dir);
 }
 
 /// `solo.txt` を先に、`dir` を後に運ぶ Move。
@@ -247,4 +283,188 @@ fn move_still_deletes_items_copied_before_the_failure() {
     let (_ok, deleted) = run_move(&src, &dest);
 
     assert_eq!(deleted, vec![PathBuf::from("C:\\src\\solo.txt")]);
+}
+
+/// 配下のファイルが読めなければ、失敗行はそのファイルを名指しする（置き場所は包む器の列）。
+///
+/// 葉を控えない実装（#2632 以前）は `dir` を名指しし、`name` が `dir`・`rel_dir` が空になる。
+#[test]
+fn failed_file_in_subfolder_is_reported_as_the_leaf() {
+    let src = source(&[]);
+    src.set_open_read_unsupported(PathBuf::from("C:\\src\\dir\\sub\\b.txt"));
+    let dest = dest();
+    let (_outcomes, unfinished, res) = copy(&src, &dest, &["C:\\src\\dir"]);
+
+    assert!(res.is_err());
+    let row = only_failed(&unfinished);
+    assert_eq!(row.src, PathBuf::from("C:\\src\\dir\\sub\\b.txt"));
+    assert_eq!(row.name, "b.txt");
+    assert_eq!(row.rel_dir, vec!["dir".to_string(), "sub".to_string()]);
+    assert_eq!(row.top_src, PathBuf::from("C:\\src\\dir"));
+}
+
+/// 行の名前は**列挙が返した表示名**で、`src` の末尾から導かない。
+///
+/// `get_item` が失敗した子でも名前が要る（そのとき手元にあるのは列挙の `FileItem::name` だけ）。
+/// パス末尾から導く実装は `b.txt` を出し、列挙名 `Listed B` と食い違う。
+#[test]
+fn failed_get_item_uses_the_listed_name() {
+    let src = source(&[]);
+    src.set_directory_listing(
+        PathBuf::from("C:\\src\\dir\\sub"),
+        vec![item(
+            "C:\\src\\dir\\sub\\b.txt",
+            "Listed B",
+            crate::domain::FileType::File,
+        )],
+    );
+    src.set_get_item_error(
+        PathBuf::from("C:\\src\\dir\\sub\\b.txt"),
+        "boom".to_string(),
+    );
+    let dest = dest();
+    let (_outcomes, unfinished, res) = copy(&src, &dest, &["C:\\src\\dir"]);
+
+    assert!(res.is_err());
+    let row = only_failed(&unfinished);
+    assert_eq!(row.src, PathBuf::from("C:\\src\\dir\\sub\\b.txt"));
+    assert_eq!(row.name, "Listed B");
+    assert_eq!(row.top_src, PathBuf::from("C:\\src\\dir"));
+}
+
+/// 器が宛先で別名を名乗る（集中複写の畳み, #1479）とき、`rel_dir` はその別名で積まれる。
+///
+/// 出所の名前（`dir`）で積むと、再試行の着地点が存在しないフォルダーを指す。
+#[test]
+fn failed_leaf_under_renamed_container_uses_placed_name() {
+    let src = source(&[]);
+    src.set_open_read_unsupported(PathBuf::from("C:\\src\\dir\\sub\\b.txt"));
+    let dest = dest();
+    let names = [Some("renamed".to_string())];
+    let (_outcomes, unfinished, res) = copy_with(&src, &dest, &["C:\\src\\dir"], Some(&names));
+
+    assert!(res.is_err());
+    let row = only_failed(&unfinished);
+    assert_eq!(row.name, "b.txt");
+    assert_eq!(row.rel_dir, vec!["renamed".to_string(), "sub".to_string()]);
+    assert_eq!(row.top_src, PathBuf::from("C:\\src\\dir"));
+}
+
+/// フラット id 系の出所でも、行の名前は列挙名で、`top_src` はトップレベルの id パス。
+///
+/// 名前を `file_name()` から導く実装は `CHILD`（id）を出す。
+#[test]
+fn flat_id_failed_leaf_carries_listed_name() {
+    let src = Arc::new(MockFileSystem::new(vec!["gdrive://ROOT", "gdrive://CHILD"]));
+    src.mark_as_dir(PathBuf::from("gdrive://ROOT"));
+    src.set_directory_listing(
+        PathBuf::from("gdrive://ROOT"),
+        vec![item(
+            "gdrive://CHILD",
+            "Report.txt",
+            crate::domain::FileType::File,
+        )],
+    );
+    src.set_open_read_unsupported(PathBuf::from("gdrive://CHILD"));
+    let dest = dest();
+    let src_fs: Arc<dyn FileSystem> = src.clone();
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let names = ["My Folder".to_string()];
+    let (_outcomes, unfinished, res) = cross_fs_copy_items(
+        vec![PathBuf::from("gdrive://ROOT")],
+        Some(&names),
+        None,
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &|_| {},
+        None,
+        &mut conflict,
+        false,
+        None,
+        None,
+    );
+
+    assert!(res.is_err());
+    let row = only_failed(&unfinished);
+    assert_eq!(row.src, PathBuf::from("gdrive://CHILD"));
+    assert_eq!(row.name, "Report.txt");
+    assert_eq!(row.top_src, PathBuf::from("gdrive://ROOT"));
+}
+
+/// ID ベース宛先で子フォルダーの作成に失敗したら、行はそのフォルダーを名指しする。
+///
+/// ID ベースは親 id が無いと先へ進めないので `create_dir` の失敗を伝播する。
+#[test]
+fn id_based_dest_create_dir_failure_names_the_subfolder() {
+    let src = source(&[]);
+    let dest =
+        Arc::new(MockFileSystem::new(vec!["C:\\dest"]).with_flat_id_children("C:\\dest", vec![]));
+    dest.set_error(PathBuf::from("C:\\dest\\dir\\sub"), "denied".to_string());
+    let (_outcomes, unfinished, res) = copy(&src, &dest, &["C:\\src\\dir"]);
+
+    assert!(res.is_err());
+    let row = only_failed(&unfinished);
+    assert_eq!(row.src, PathBuf::from("C:\\src\\dir\\sub"));
+    assert_eq!(row.name, "sub");
+    assert_eq!(row.rel_dir, vec!["dir".to_string()]);
+    assert_eq!(row.top_src, PathBuf::from("C:\\src\\dir"));
+}
+
+/// フォルダーの中でキャンセルされても、失敗行は積まれない（利用者が止めたものを失敗にしない）。
+///
+/// 葉を控える仕掛けがキャンセルにも行を積むと、自分で止めた操作が「失敗」として並ぶ。
+#[test]
+fn cancel_inside_folder_adds_no_row() {
+    let src = source(&[]);
+    let dest = dest();
+    let src_fs: Arc<dyn FileSystem> = src.clone();
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let cancel = AtomicBool::new(false);
+    // 最初のファイルの進捗通知で取り消す＝フォルダーの配下で止まる。
+    let progress = |_: crate::domain::file_system::ProgressInfo| {
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    };
+    let (_outcomes, unfinished, res) = cross_fs_copy_items(
+        vec![PathBuf::from("C:\\src\\dir")],
+        None,
+        None,
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &progress,
+        Some(&cancel),
+        &mut conflict,
+        false,
+        None,
+        None,
+    );
+
+    assert!(matches!(
+        res,
+        Err(crate::domain::error::AppError::OperationCancelled)
+    ));
+    assert!(
+        unfinished.is_empty(),
+        "キャンセルが行になった: {unfinished:?}"
+    );
+}
+
+/// 配下のファイルが読めなかったフォルダーの出所は、Move でも消さない。
+#[test]
+fn move_keeps_the_source_when_a_leaf_fails() {
+    let src = source(&[]);
+    src.set_open_read_unsupported(PathBuf::from("C:\\src\\dir\\sub\\b.txt"));
+    let dest = dest();
+    let (ok, deleted) = run_move(&src, &dest);
+
+    assert!(!ok);
+    assert!(
+        !deleted.contains(&PathBuf::from("C:\\src\\dir")),
+        "運んでいない子ごと出所フォルダーを消した: {deleted:?}"
+    );
 }

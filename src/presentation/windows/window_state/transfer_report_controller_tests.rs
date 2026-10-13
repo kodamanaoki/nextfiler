@@ -330,6 +330,30 @@ fn a_descendant_leaf_retries_into_its_own_subtree() {
     assert_eq!(out[0].rel_dir, vec!["box".to_string(), "inner".to_string()]);
 }
 
+/// FS 跨ぎの転送で**配下のフォルダーが失敗した行**（#2632）も、葉として元の階層へ戻る。
+///
+/// 器 `box` を集中複写で `2024_box` として置いた転送で `box\inner` が列挙できなかったなら、
+/// 行は `rel_dir = ["2024_box"]`（器が宛先で名乗る名前）で来る。再試行はそのフォルダーを
+/// 配下ごと `dest\2024_box\inner` へ運ぶ——器の畳み名を `dest_name` にも付けると
+/// `dest\2024_box\2024_box` 相当の二重付けになり、`rel_dir` を捨てると宛先直下へ落ちる。
+#[test]
+fn a_failed_descendant_folder_retries_under_the_placed_container() {
+    let mut owner = top(r"C:\src\box");
+    owner.dest_name = Some("2024_box".to_string());
+    let mut item = descendant(r"C:\src\box", &["2024_box"], r"C:\src\box\inner");
+    item.kind = UnfinishedKind::Failed {
+        detail: FailureDetail::Raw("access denied".to_string()),
+    };
+
+    let out = retry(&[owner], &[item]);
+
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].path, PathBuf::from(r"C:\src\box\inner"));
+    assert_eq!(out[0].name, "inner");
+    assert_eq!(out[0].rel_dir, vec!["2024_box".to_string()]);
+    assert_eq!(out[0].dest_name, None);
+}
+
 /// **フラット id 系の配下も再試行できる**（PR#1915 レビューの P2 の回帰）。
 ///
 /// `gdrive://PARENT` の子は `gdrive://CHILD` で、パスの包含関係が無い。owner をパスの
