@@ -16,6 +16,8 @@ mod content_compare_tests;
 mod copy_verify_pairs_tests;
 #[path = "job_manager_test/create_links_tests.rs"]
 mod create_links_tests;
+#[path = "job_manager_test/cross_fs_enum_failure_tests.rs"]
+mod cross_fs_enum_failure_tests;
 #[path = "job_manager_test/cross_fs_landing_tests.rs"]
 mod cross_fs_landing_tests;
 #[path = "job_manager_test/cross_fs_reparse_tests.rs"]

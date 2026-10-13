@@ -2727,6 +2727,9 @@ enum PlannedWriteTarget {
 /// 既存物へ着地した（既存フォルダーへの結合・既存ファイルの［上書き］, #2532）なら `Landed`。
 /// `processed_items` はファイル単位で加算する。
 ///
+/// 配下のファイルの読み書きやフォルダーの列挙に失敗したら `Err` を返す（fail-fast）。列挙の失敗を
+/// 黙って飛ばすと、運んでいない子を残したまま `Copied` になり Move が出所を消す（#2625）。
+///
 /// **ユーザーが明示的に選んだ起点（`top_src`）だけは、それ自体が reparse point でも 1 回降りる。**
 /// フォルダーサイズ（`application::folder_size`）と同じ規約で、「このジャンクションをコピーしたい」
 /// に対して空のフォルダーを作るのは答えになっていない。ローカル同士のコピーが `IFileOperation` に
@@ -2832,53 +2835,55 @@ fn copy_one_item(
                 dir_times.push((created_dir.clone(), modified));
             }
 
-            // list inner (skip parent-dir ".." entries to avoid infinite recursion)
-            if let Ok(children) =
-                crate::domain::file_system::collect_directory(ctx.src_fs.as_ref(), &src_path)
-            {
-                for child in children {
-                    if child.file_type == crate::domain::file_system::FileType::ParentDir {
-                        continue;
-                    }
-                    // reparse point（ジャンクション / シンボリックリンク）には降りない（#1516）。
-                    // ローカル FS はディレクトリのジャンクションを `FileType::Directory` + 属性
-                    // ビットで返すため `is_dir()` が true になり、自分の祖先を指すジャンクション
-                    // （例: `C:\Users\<user>\Application Data`）を辿るとこのキューが際限なく
-                    // 深くなる。辿り切れる場合でもリンク先の実体を二重に転送することになる。
-                    //
-                    // 唯一の歯止めは `MAX_PATH` という偶然である。実測（#1516。`TempDir` 直下を
-                    // 起点に自分自身を指すジャンクションを 1 つ置いた）では 42 階層降ったところで
-                    // 列挙が `ERROR_PATH_NOT_FOUND` を返し、宛先に空フォルダーを 43 個作った末に
-                    // fail-fast でジョブ全体が失敗した。キューが LIFO なのでリンクの側から降り、
-                    // **本来運ぶべきファイルは 1 つも書かれない**。宛先がクラウドならこの 43 回が
-                    // そのまま実 API 往復になり、残るのは失敗したジョブとゴミのフォルダーだけになる。
-                    //
-                    // 判定を `get_item` の手前——列挙が返した属性——で行うのは、再帰する他の
-                    // 5 箇所（フォルダーサイズ / 同期 / 重複検索 / 検索 / 表示プロパティの一括
-                    // 適用）と揃えるためで、クラウド FS ではリンク 1 件ぶんの往復も省ける。
-                    //
-                    // 飛ばした項目は「運べなかったもの」として扱う。リンクを運ばないまま Move が
-                    // 出所を消すと、リンク先の実体は無傷でもリンクそのものが黙って消えるため。
-                    //
-                    // 中身を透過的に読める tag（重複除去など）は実体なので飛ばさず運ぶ（#2402）。
-                    // ここで飛ばすのは読めない reparse point（リンク・AppExecLink 等）だけ。
-                    if child.is_opaque_reparse_point() {
-                        skipped_descendant = true;
-                        // 降りなかったリンクも一覧に載せる（#1904）。運ばれていないのは
-                        // 競合スキップと同じで、**利用者から見て宛先に無い**ことに変わりはない。
-                        // 降りなかったリンクの置き場所は「この器のぶん ＋ この器の名前」。
-                        let mut link_rel = rel_dir.clone();
-                        link_rel.push(placed_name.to_string());
-                        ctx.note_skipped(&child.path, &child.name, top_src, &link_rel);
-                        continue;
-                    }
-                    // 子の置き場所は「この器のぶん ＋ この器の名前」。**器が宛先で名乗って
-                    // いる名前**（#1479）——出所の名前を積むと、集中複写で畳んだ器の再試行先が
-                    // 存在しないフォルダーを指す。
-                    let mut child_rel = rel_dir.clone();
-                    child_rel.push(placed_name.to_string());
-                    copy_queue.push((child.path, created_dir.clone(), child_rel));
+            // 中身を列挙する。**失敗は伝播する**（#2625）——列挙できないフォルダーには運べない
+            // 子が居るかもしれず、黙って飛ばすとこの項目が `Copied` になって Move が出所ごと消す。
+            // 子のファイルの読み書きの失敗（下の `?`）と同じ fail-fast に揃え、トップレベルを
+            // `Failed` として一覧へ載せる（`cross_fs_copy_items`）。
+            // （".." 項目は無限再帰を避けるため飛ばす）
+            let children =
+                crate::domain::file_system::collect_directory(ctx.src_fs.as_ref(), &src_path)?;
+            for child in children {
+                if child.file_type == crate::domain::file_system::FileType::ParentDir {
+                    continue;
                 }
+                // reparse point（ジャンクション / シンボリックリンク）には降りない（#1516）。
+                // ローカル FS はディレクトリのジャンクションを `FileType::Directory` + 属性
+                // ビットで返すため `is_dir()` が true になり、自分の祖先を指すジャンクション
+                // （例: `C:\Users\<user>\Application Data`）を辿るとこのキューが際限なく
+                // 深くなる。辿り切れる場合でもリンク先の実体を二重に転送することになる。
+                //
+                // 唯一の歯止めは `MAX_PATH` という偶然である。実測（#1516。`TempDir` 直下を
+                // 起点に自分自身を指すジャンクションを 1 つ置いた）では 42 階層降ったところで
+                // 列挙が `ERROR_PATH_NOT_FOUND` を返し、宛先に空フォルダーを 43 個作った末に
+                // fail-fast でジョブ全体が失敗した。キューが LIFO なのでリンクの側から降り、
+                // **本来運ぶべきファイルは 1 つも書かれない**。宛先がクラウドならこの 43 回が
+                // そのまま実 API 往復になり、残るのは失敗したジョブとゴミのフォルダーだけになる。
+                //
+                // 判定を `get_item` の手前——列挙が返した属性——で行うのは、再帰する他の
+                // 5 箇所（フォルダーサイズ / 同期 / 重複検索 / 検索 / 表示プロパティの一括
+                // 適用）と揃えるためで、クラウド FS ではリンク 1 件ぶんの往復も省ける。
+                //
+                // 飛ばした項目は「運べなかったもの」として扱う。リンクを運ばないまま Move が
+                // 出所を消すと、リンク先の実体は無傷でもリンクそのものが黙って消えるため。
+                //
+                // 中身を透過的に読める tag（重複除去など）は実体なので飛ばさず運ぶ（#2402）。
+                // ここで飛ばすのは読めない reparse point（リンク・AppExecLink 等）だけ。
+                if child.is_opaque_reparse_point() {
+                    skipped_descendant = true;
+                    // 降りなかったリンクも一覧に載せる（#1904）。運ばれていないのは
+                    // 競合スキップと同じで、**利用者から見て宛先に無い**ことに変わりはない。
+                    // 降りなかったリンクの置き場所は「この器のぶん ＋ この器の名前」。
+                    let mut link_rel = rel_dir.clone();
+                    link_rel.push(placed_name.to_string());
+                    ctx.note_skipped(&child.path, &child.name, top_src, &link_rel);
+                    continue;
+                }
+                // 子の置き場所は「この器のぶん ＋ この器の名前」。**器が宛先で名乗って
+                // いる名前**（#1479）——出所の名前を積むと、集中複写で畳んだ器の再試行先が
+                // 存在しないフォルダーを指す。
+                let mut child_rel = rel_dir.clone();
+                child_rel.push(placed_name.to_string());
+                copy_queue.push((child.path, created_dir.clone(), child_rel));
             }
         } else {
             // **この項目は変換して書き出すのか**（#1874）。Google Drive のネイティブ形式は
