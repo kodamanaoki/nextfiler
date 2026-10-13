@@ -179,7 +179,10 @@ impl PreviewResolver for NativePreviewResolver {
 /// システムの ANSI コードページ（`GetACP`）から導く——日本語 Windows なら 932 → Shift_JIS で、
 /// 従来 `from_utf8_lossy` で必ず化けていたファイルがそのまま読める。コードページはプロセスの
 /// 実行中に変わらないので 1 度だけ引いて憶える（テキストプレビューのたびに走る経路のため）。
-fn ansi_default() -> preview::TextEncoding {
+///
+/// チェックサムファイルで検証（#1391）も同じ既定で読む。ジョブ（application）は Win32 に
+/// 触れないので、投入する UI 側がここで引いた値をジョブへ渡す。
+pub(crate) fn ansi_default() -> preview::TextEncoding {
     static CACHED: std::sync::OnceLock<preview::TextEncoding> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
         // SAFETY: 引数を取らず、プロセスの ANSI コードページ番号を返すだけの呼び出し。

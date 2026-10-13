@@ -244,6 +244,17 @@ dispatch_commands! {
         FileVerifyController::start(state, active_idx);
     }
 
+    // チェックサムファイルの作成・一括検証（#1391）。作成はオプションダイアログを投函し、
+    // 検証はジョブを投げて完了通知で結果ダイアログへ繋ぐ（ファイル検証と同型）。
+    menu::IDM_TOOLS_CREATE_CHECKSUM => {
+        use crate::presentation::windows::window_state::ChecksumController;
+        ChecksumController::start_create(state, window, active_idx);
+    }
+    menu::IDM_TOOLS_VERIFY_CHECKSUM => {
+        use crate::presentation::windows::window_state::ChecksumController;
+        ChecksumController::start_verify(state, active_idx);
+    }
+
     // 差分ツールで比較（#1382）。対象の選定と起動は `DiffController` が持つ。
     menu::IDM_TOOLS_EXTERNAL_DIFF => {
         use crate::presentation::windows::window_state::DiffController;

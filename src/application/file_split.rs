@@ -43,10 +43,12 @@ const CHUNK_SIZE: usize = 64 * 1024;
 type ProgressFn<'a> = Option<&'a (dyn Fn(ProgressInfo) + Send + Sync)>;
 
 /// 列挙した 1 項目のうち、分割・結合が使うぶんだけ。
-struct DirEntry {
-    path: PathBuf,
-    size: u64,
-    is_file: bool,
+pub(crate) struct DirEntry {
+    /// 列挙の表示名。同名キーが複数あるとき、完全一致を選ぶのに使う。
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) size: u64,
+    pub(crate) is_file: bool,
 }
 
 /// キャンセル済みなら `true`。トークンが無いときは常に `false`。
@@ -62,7 +64,7 @@ fn is_cancelled(token: Option<&AtomicBool>) -> bool {
 ///
 /// ここでの失敗は握り潰す。呼び出し側は既に別のエラー（またはキャンセル）を返す途中で、
 /// 後始末の失敗でそれを差し替えると原因が消える。
-fn cleanup(w_fs: &dyn WritableFileSystem, paths: &[PathBuf]) {
+pub(crate) fn cleanup(w_fs: &dyn WritableFileSystem, paths: &[PathBuf]) {
     if paths.is_empty() {
         return;
     }
@@ -72,7 +74,7 @@ fn cleanup(w_fs: &dyn WritableFileSystem, paths: &[PathBuf]) {
         w_fs.delete_items(paths, None, None, None, None).map(|_| ())
     };
     if let Err(e) = result {
-        log::warn!("分割・結合の後始末に失敗（{} 件）: {e}", paths.len());
+        log::warn!("作りかけの出力の後始末に失敗（{} 件）: {e}", paths.len());
     }
 }
 
@@ -95,7 +97,7 @@ fn cleanup(w_fs: &dyn WritableFileSystem, paths: &[PathBuf]) {
 /// できる（#868 レビュー P1）。曖昧なまま進めないよう、件数は呼び出し側で見る。
 ///
 /// [`NameEquivalence`]: crate::domain::file_system::NameEquivalence
-fn index_directory(
+pub(crate) fn index_directory(
     fs: &dyn FileSystem,
     dir: &Path,
 ) -> Result<HashMap<String, Vec<DirEntry>>, AppError> {
@@ -109,6 +111,7 @@ fn index_directory(
             .entry(equivalence.name_key(&item.name))
             .or_default()
             .push(DirEntry {
+                name: item.name,
                 path: item.path,
                 size: item.size,
                 // 「ファイルである」ではなく「ディレクトリでない」で判定する。書庫
@@ -139,7 +142,7 @@ fn prepare_target(
 }
 
 /// この FS の書き込み能力。持たない FS（アーカイブ内など）はここで弾く。
-fn writable(fs: &dyn FileSystem) -> Result<&dyn WritableFileSystem, AppError> {
+pub(crate) fn writable(fs: &dyn FileSystem) -> Result<&dyn WritableFileSystem, AppError> {
     fs.as_writable().ok_or(AppError::Unsupported)
 }
 

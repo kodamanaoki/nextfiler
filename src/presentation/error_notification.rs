@@ -220,6 +220,24 @@ mod tests {
         ) {
         }
 
+        fn show_checksum_create_dialog(
+            &self,
+            _parent: HWND,
+            _request: &crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateRequest,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        ) -> Option<crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateChoice>
+        {
+            None
+        }
+
+        fn show_checksum_verify_dialog(
+            &self,
+            _parent: HWND,
+            _outcome: crate::application::checksum_file::ChecksumVerifyOutcome,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        ) {
+        }
+
         fn show_duplicate_dialog(
             &self,
             _parent: HWND,

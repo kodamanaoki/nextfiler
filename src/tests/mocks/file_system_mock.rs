@@ -32,6 +32,9 @@ pub struct MockFileSystem {
     /// 恒久削除に対応すると宣言するか（#862）。既定は `true`（ローカル FS 相当）。
     /// クラウド相当（ごみ箱送り）の挙動を再現したいテストは `set_permanent_delete_support(false)`。
     pub permanent_delete_supported: Arc<Mutex<bool>>,
+    /// `create_file` が排他的な新規作成だと宣言するか（#1391）。既定は `true`（ローカル FS 相当）。
+    /// SFTP / クラウド相当（既存を上書きする作成）を再現したいテストは `set_exclusive_create_support(false)`。
+    pub exclusive_create_supported: Arc<Mutex<bool>>,
     /// ごみ箱へ送れないと宣言するパス（#1706）。既定は空＝全部送れる。
     ///
     /// **名前の形から自分で判定させない。** 判定そのものは実 FS
@@ -421,6 +424,7 @@ impl MockFileSystem {
             calls: Arc::new(Mutex::new(Vec::new())),
             should_fail: Arc::new(Mutex::new(false)),
             permanent_delete_supported: Arc::new(Mutex::new(true)),
+            exclusive_create_supported: Arc::new(Mutex::new(true)),
             untrashable_paths: Arc::new(Mutex::new(Vec::new())),
             unknown_presence: Arc::new(Mutex::new(Vec::new())),
             trash_capture: Arc::new(Mutex::new(false)),
@@ -705,6 +709,11 @@ impl MockFileSystem {
     /// 恒久削除の対応可否を切り替える（#862）。
     pub fn set_permanent_delete_support(&self, supported: bool) {
         *self.permanent_delete_supported.lock().unwrap() = supported;
+    }
+
+    /// 排他的な新規作成の対応可否を切り替える（#1391）。
+    pub fn set_exclusive_create_support(&self, supported: bool) {
+        *self.exclusive_create_supported.lock().unwrap() = supported;
     }
 
     /// この項目はごみ箱へ送れない、と宣言する（#1706）。
@@ -1524,6 +1533,11 @@ impl WritableFileSystem for MockFileSystem {
             .push(CallLog::CreateFile(path.to_path_buf(), name.to_string()));
 
         let target_path = path.join(name);
+        // 排他的な新規作成を宣言しているなら、宣言どおり既存を拒否する（#1391）。宣言だけで
+        // 実装が既存を素通りすると、「既存なら止まる」ことに頼るジョブのテストが何も守らない。
+        if *self.exclusive_create_supported.lock().unwrap() && self.presence_of(&target_path) {
+            return Err(AppError::AlreadyExists(name.to_string()));
+        }
         if let Some(err) = self.errors.lock().unwrap().get(&target_path) {
             return Err(AppError::Unknown(err.clone().into()));
         }
@@ -1670,6 +1684,10 @@ impl WritableFileSystem for MockFileSystem {
 
     fn supports_permanent_delete(&self) -> bool {
         *self.permanent_delete_supported.lock().unwrap()
+    }
+
+    fn supports_exclusive_create(&self) -> bool {
+        *self.exclusive_create_supported.lock().unwrap()
     }
 
     fn can_move_to_trash(&self, path: &Path) -> bool {

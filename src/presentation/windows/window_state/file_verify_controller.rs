@@ -170,7 +170,7 @@ impl FileVerifyController {
     ///
     /// 範囲外の `pane_index` は `None`（`NavigationController::get_focused_item` と同じ規則,
     /// #2181 / #2184）。添字で引くと panic するが、呼び出し元は「対象なし」として畳めばよい。
-    fn collect_targets(
+    pub(super) fn collect_targets(
         state: &WindowState,
         pane_index: usize,
     ) -> Option<(Arc<dyn FileSystem>, Vec<HashTarget>)> {

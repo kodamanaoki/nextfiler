@@ -5,6 +5,7 @@
 pub mod archive_encoding_controller;
 pub mod archive_password_controller;
 pub mod cascade_dest_menu;
+pub mod checksum_controller;
 pub mod closed_tabs;
 pub mod dialog_path_completion;
 pub mod diff_controller;
@@ -86,6 +87,7 @@ pub mod watch_state;
 
 pub use archive_encoding_controller::ArchiveEncodingController;
 pub use archive_password_controller::ArchivePasswordController;
+pub use checksum_controller::{ChecksumController, PendingCreateChecksum, PendingVerifyChecksum};
 pub use closed_tabs::{ClosedTab, ClosedTabHistory};
 pub use dialog_path_completion::DialogPathCompletionController;
 pub use diff_controller::{DiffController, PendingDiffFetch};

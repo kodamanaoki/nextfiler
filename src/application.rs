@@ -3,6 +3,7 @@ pub mod archive_password;
 pub mod auth_service;
 pub mod auth_services;
 pub mod batch_rename;
+pub mod checksum_file;
 pub mod connection_manager_service;
 pub mod copy_verify;
 pub mod duplicate_finder;

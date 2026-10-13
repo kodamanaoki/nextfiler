@@ -399,6 +399,23 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     );
 
+    /// チェックサムファイルの作成（#1391）の設定を尋ねる。`None` は中断（キャンセル・閉じる）。
+    fn show_checksum_create_dialog(
+        &self,
+        parent: HWND,
+        request: &crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateRequest,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateChoice>;
+
+    /// チェックサムファイルで検証（#1391）の結果を表示する。`outcome` は `VerifyChecksumJob` が
+    /// 確定済みの結果で、ダイアログは表示しかしない。閉じるだけなので戻り値は持たない。
+    fn show_checksum_verify_dialog(
+        &self,
+        parent: HWND,
+        outcome: crate::application::checksum_file::ChecksumVerifyOutcome,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    );
+
     /// 重複ファイル検索（#879）の結果を表示し、削除が選ばれたら対象の `(パス, 表示名)` を返す。
     ///
     /// `scan` は `DuplicateScanJob` が判定済みの結果で、ダイアログは表示と選択しかしない
@@ -884,6 +901,30 @@ impl DialogService for WindowsDialogService {
         .show(entries, signature_checked, h_font)
         {
             log::error!("ファイル検証ダイアログの表示に失敗: {e}");
+        }
+    }
+
+    fn show_checksum_create_dialog(
+        &self,
+        parent: HWND,
+        request: &crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateRequest,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateChoice> {
+        crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateDialog::new(parent)
+            .show(request, h_font)
+    }
+
+    fn show_checksum_verify_dialog(
+        &self,
+        parent: HWND,
+        outcome: crate::application::checksum_file::ChecksumVerifyOutcome,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) {
+        if let Err(e) =
+            crate::presentation::dialogs::checksum_verify_dialog::ChecksumVerifyDialog::new(parent)
+                .show(outcome, h_font)
+        {
+            log::error!("チェックサム検証ダイアログの表示に失敗: {e}");
         }
     }
 

@@ -2330,6 +2330,16 @@ pub(crate) unsafe fn open_modal_dialog(
             }
             Kind::SyncPreview { pending } => FolderSyncController::open_preview(hwnd, *pending),
             Kind::FileVerify { pending } => FileVerifyController::open_result(hwnd, *pending),
+            Kind::ChecksumCreate { request } => {
+                crate::presentation::windows::window_state::ChecksumController::open_create(
+                    hwnd, *request,
+                )
+            }
+            Kind::ChecksumVerify { pending } => {
+                crate::presentation::windows::window_state::ChecksumController::open_verify_result(
+                    hwnd, *pending,
+                )
+            }
             Kind::DuplicateResult { pending } => {
                 DuplicateFinderController::open_result(hwnd, *pending)
             }

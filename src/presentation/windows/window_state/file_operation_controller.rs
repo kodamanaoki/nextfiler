@@ -263,6 +263,11 @@ impl FileOperationController {
         // 進捗ダイアログを閉じたあと（この関数の末尾）に出す。取り出しはどの結末でも行う。
         let hashed = state.ui.pending_file_verify.remove(&job_id);
 
+        // チェックサムファイルの作成・検証（#1391）。トーストと結果ダイアログは進捗ダイアログを
+        // 閉じたあと（この関数の末尾）。取り出しはどの結末でも行い、エントリを残さない。
+        let checksum_created = state.ui.pending_create_checksum.remove(&job_id);
+        let checksum_verified = state.ui.pending_verify_checksum.remove(&job_id);
+
         // 転送で運ばれなかった項目の一覧（#1904）。**取り出しはどの結末でも行い、エントリを
         // 残さない**——失敗・キャンセルで終わった転送にも一覧は要る（むしろそこでこそ要る）。
         // 一覧を出すかどうかは完了通知が `transfer_report` を載せてきたかで決まる。
@@ -516,6 +521,19 @@ impl FileOperationController {
             && result.is_ok()
         {
             super::FileVerifyController::on_hash_complete(window, pending);
+        }
+
+        // チェックサムファイル（#1391）。作成は成功のときだけ件数を知らせる（判断は
+        // `on_create_complete`）。検証は `VerifyChecksumJob` が `Err` を返すのがキャンセルだけ
+        // （読めない行・ファイルは結果に畳まれている）なので、ファイル検証と同じく `is_ok()` で
+        // 「止められていない」ときだけ結果を出す。
+        if let Some(pending) = checksum_created {
+            super::ChecksumController::on_create_complete(state, pending, &result);
+        }
+        if let Some(pending) = checksum_verified
+            && result.is_ok()
+        {
+            super::ChecksumController::on_verify_complete(window, pending);
         }
 
         // 転送で運ばれなかった項目があれば一覧を出す（#1904）。進捗ダイアログを閉じた**後**
@@ -1771,6 +1789,8 @@ mod tests {
             pending_unblock: Default::default(),
             pending_folder_sync: Default::default(),
             pending_file_verify: Default::default(),
+            pending_create_checksum: Default::default(),
+            pending_verify_checksum: Default::default(),
             pending_transfer_report: Default::default(),
             archive_prompt: Default::default(),
             folder_size: None,

@@ -58,6 +58,7 @@ Application  JobManager (job_manager.rs)
 | `FileHashJob` | `HASH_FILES` | #643 / #1240 |
 | `FolderSizeJob` | `FOLDER_SIZE` | #39 |
 | `DuplicateScanJob` | `FIND_DUPLICATES` | #879 |
+| `VerifyChecksumJob` | `VERIFY_CHECKSUMS` | #1391 |
 
 **進捗ダイアログを出すかはレーンではなく `op_type` で決まる。** どちら扱いかは `op_type` 定数と同じ
 入力から `define_file_ops!` が宣言する `file_op::CompletionRoute` が正典で、

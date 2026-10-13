@@ -1135,6 +1135,20 @@ pub enum ModalDialogKind {
         pending:
             Box<crate::presentation::windows::window_state::file_verify_controller::PendingVerify>,
     },
+    /// チェックサムファイルの作成（#1391）。オプションダイアログ → 投入。
+    ///
+    /// **対象と書き出し先は投函する側で確定させて値で運ぶ**（`ExportList` と同じ作法）。
+    ChecksumCreate {
+        request: Box<
+            crate::presentation::windows::window_state::checksum_controller::ChecksumCreateModal,
+        >,
+    },
+    /// チェックサムファイルで検証した結果（#1391）。閉じるだけで結果は持ち帰らない。
+    ChecksumVerify {
+        pending: Box<
+            crate::presentation::windows::window_state::checksum_controller::PendingVerifyChecksum,
+        >,
+    },
     /// 重複ファイル検索の結果（#879, ダイアログの投函は #1942）。
     ///
     /// 選ばれた対象は配送先が既存の削除経路へ渡す（確認・ごみ箱・Undo をそこで作り直さない）。
