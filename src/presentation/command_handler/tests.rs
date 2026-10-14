@@ -5141,6 +5141,7 @@ fn turning_on_the_copy_confirmation_asks_and_a_refusal_submits_nothing() {
     use crate::domain::file_system::TransferPlacement;
     use crate::presentation::windows::window_state::FileOperationController;
 
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     let dialogs = setup_for_transfer(&mut setup);
     write_confirmations(&setup, "before_copy = true\n");
@@ -5255,6 +5256,7 @@ fn masked_transfer_always_confirms_and_names_the_mask() {
     use crate::domain::file_system::TransferPlacement;
     use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
 
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     // `config_repository` は `TestSetup::with_config` に渡した `AppConfig` とは別の
     // （テンプディレクトリ上の実ファイルを読む）ストアなので、読み出す側を差すには
@@ -5417,6 +5419,7 @@ fn filtered_transfer_of_a_folder_confirms_with_the_condition() {
     use crate::application::job_manager::file_op;
     use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
 
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     setup.make_dual_panes(r"C:\other_dir");
     let dialogs = setup.attach_dialog_service();
@@ -5518,6 +5521,7 @@ fn filtered_delete_refuses_root() {
     use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
     use crate::tests::mocks::MockTreeView;
 
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     let dialogs = setup.attach_dialog_service();
     let (_notifier, _rx) = setup.attach_job_manager_capturing();
@@ -5558,6 +5562,7 @@ fn filtered_delete_refuses_recycle_bin_listing() {
     use crate::domain::virtual_path::VirtualPath;
     use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
 
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     setup.make_dual_panes(r"C:\other_dir");
     let dialogs = setup.attach_dialog_service();
@@ -5788,6 +5793,7 @@ fn filtered_delete_confirms_even_when_confirmation_is_off() {
     use crate::presentation::windows::window_state::FileOperationController;
     use crate::presentation::windows::window_state::file_operation_controller::PendingFilteredDelete;
 
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     write_confirmations(&setup, "before_delete = false\n");
     let dialogs = setup.attach_dialog_service();
@@ -6020,6 +6026,7 @@ fn a_two_pane_copy_asks_for_the_destination_when_opted_in() {
     use crate::domain::file_system::TransferPlacement;
     use crate::presentation::windows::window_state::FileOperationController;
 
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
     write_confirmations(&setup, "ask_transfer_destination = true\n");
@@ -6074,6 +6081,7 @@ fn create_link_opens_the_dialog_with_the_other_pane_as_destination() {
     use crate::domain::link::{LinkKind, LinkMode};
     use crate::presentation::windows::window_state::FileOperationController;
 
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
     // 利用者は宛先を書き換えず、種類だけ「ハードリンク / ジャンクション」へ変えて Enter。
@@ -6633,6 +6641,7 @@ fn an_immediate_two_pane_copy_still_follows_the_unattended_setting() {
 fn copy_as_opens_the_prompt_in_dual_pane_without_the_setting() {
     use crate::presentation::windows::window_state::FileOperationController;
 
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     let dialogs = setup_for_transfer(&mut setup);
     write_confirmations_and_unattended(&setup, "ask_transfer_destination = false", "off");
@@ -6677,6 +6686,7 @@ fn a_plain_copy_prompt_carries_no_rename() {
     use crate::domain::file_system::TransferPlacement;
     use crate::presentation::windows::window_state::FileOperationController;
 
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     let dialogs = setup_for_transfer(&mut setup);
     write_confirmations_and_unattended(&setup, "ask_transfer_destination = true", "off");
@@ -6704,6 +6714,7 @@ fn a_plain_copy_prompt_carries_no_rename() {
 fn copy_as_with_two_items_is_refused_with_a_message() {
     use crate::presentation::windows::window_state::FileOperationController;
 
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     let dialogs = setup_for_transfer(&mut setup);
     let mk = |name: &str| {
@@ -6778,6 +6789,7 @@ fn move_as_carries_the_new_name_too() {
     use crate::application::job_manager::file_op;
     use crate::presentation::windows::window_state::FileOperationController;
 
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
     write_confirmations_and_unattended(&setup, "ask_transfer_destination = false", "off");
@@ -6850,6 +6862,7 @@ fn an_unchanged_or_empty_name_keeps_the_source_name() {
 fn an_ungeneratable_new_name_is_refused_before_submission() {
     use crate::presentation::windows::window_state::FileOperationController;
 
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     let dialogs = setup_for_transfer(&mut setup);
     write_confirmations_and_unattended(&setup, "ask_transfer_destination = false", "off");
@@ -6947,6 +6960,7 @@ fn lift_contents_confirms_regardless_of_settings_and_submits_a_move() {
     use crate::application::job_manager::file_op;
     use crate::presentation::windows::window_state::FileOperationController;
 
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     let dialogs = setup_for_lift(&mut setup);
     let (notifier, _rx) = setup.attach_job_manager_capturing();
@@ -7085,6 +7099,7 @@ fn lift_contents_in_a_shell_listing_moves_into_the_rows_parent() {
 fn lift_contents_in_a_shell_listing_refuses_rows_from_different_folders() {
     use crate::presentation::windows::window_state::FileOperationController;
 
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     let dialogs = setup_for_shell_lift(
         &mut setup,
@@ -7116,6 +7131,7 @@ fn lift_contents_in_a_shell_listing_refuses_rows_from_different_folders() {
 fn lift_contents_refuses_a_selection_that_is_not_all_folders() {
     use crate::presentation::windows::window_state::{FileOperationController, FocusedPane};
 
+    crate::tests::i18n::init_i18n();
     let mut setup = TestSetup::new();
     let dialogs = setup.attach_dialog_service();
     use crate::presentation::windows::window_state::NavigationController;
