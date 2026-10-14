@@ -417,7 +417,7 @@ fn create_refuses_sfv_names_that_would_read_as_comments() {
 }
 
 /// SFV で `\`・改行・末尾の空白を含む名前は、書いても自分で検証できない（`\` は区切り、改行は
-/// 行の切れ目、末尾の空白は解析で削れる）ので、書く前に断る。GNU 形式ならエスケープで書ける。
+/// 行の切れ目、末尾の空白は解析で削れる）ので、書く前に断る。これらの名前は GNU 形式なら書ける。
 /// これらの名前はローカルには（末尾の全角空白を除き）付かず、リモート FS への作成（#2627）で届く。
 #[test]
 fn create_refuses_sfv_names_with_backslash_newline_or_trailing_space() {
