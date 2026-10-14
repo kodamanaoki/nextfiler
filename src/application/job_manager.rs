@@ -2496,6 +2496,18 @@ struct Pending {
 /// 「panic 由来の失敗」を見分けるのにも使う（`CapturingFileOperationNotifier`）。
 pub(crate) const JOB_PANICKED_KEY: &str = "error-detail-job-panicked";
 
+/// この失敗が「ジョブ本体の panic を `run_job` が受け止めたもの」か（#2646）。
+///
+/// `CompletionRoute::Dedicated` のジョブは結果を専用メッセージで運ぶので、panic すると専用の
+/// 通知が出ない。UI 側が待ちを解くべきかの見分けに使う。
+pub(crate) fn is_job_panic(err: &AppError) -> bool {
+    matches!(
+        err,
+        AppError::InternalError(crate::domain::error::ErrorDetail::Localized { key, .. })
+            if *key == JOB_PANICKED_KEY
+    )
+}
+
 /// panic のペイロードから文言を取り出す（#2626）。`panic!("…")` は `&str` か `String` を
 /// 載せるが、`panic_any` は任意の型を載せうるので、読めないときは型が分からない旨だけ返す。
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
