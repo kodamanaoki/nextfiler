@@ -103,9 +103,14 @@ impl CapturingFileOperationNotifier {
     /// 同期の手段であって、完了通知の速さの検査ではない（#1689）。
     ///
     /// 待っている間にジョブの panic が完了として届いたら、待ちを抜けずにその場で落とす（#2626）。
+    ///
+    /// **`cond()` を先に評価してから panic の記録を見る。** `notify_complete` は `job_panics` を
+    /// `completions` より先に書くので、この順なら `cond()` が観測した完了の panic は必ず見える。
+    /// 逆順だと、記録を見た直後に両方が書かれて `cond()` だけが真になり、すり抜ける。
     fn wait_until(&self, cond: impl Fn() -> bool, waiting_for: &str) {
         crate::tests::wait::until(
             || {
+                let done = cond();
                 if !self.accept_job_panics {
                     let panics = self.job_panics.lock().unwrap();
                     assert!(
@@ -113,7 +118,7 @@ impl CapturingFileOperationNotifier {
                         "ジョブが panic した（run_job が Err の完了に変えた）: {panics:?}"
                     );
                 }
-                cond()
+                done
             },
             waiting_for,
         );
