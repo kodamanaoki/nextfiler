@@ -796,6 +796,41 @@ fn verify_round_trips_a_name_containing_a_backslash() {
     assert_eq!(verdicts(&outcome), vec![ChecksumVerdict::Match]);
 }
 
+/// `sha256sum --tag` が名前に `\` を含むファイルに書く行（`\SHA256 (a\\b.txt) = …`、
+/// coreutils 8.32 で実測した形）を読み、名前の `\` を区切りと読まずに照合して一致する。
+#[test]
+fn verify_reads_an_escaped_bsd_tagged_line() {
+    let name = "a\\b.txt";
+    let fs = MockFileSystem::new(vec![DIR]);
+    let item_path = PathBuf::from(format!("{DIR}/id-backslash"));
+    fs.set_read_data(item_path.clone(), b"abc".to_vec());
+    let document = format!(
+        "\\SHA256 (a\\\\b.txt) = {}\n",
+        hex(HashAlgorithm::Sha256, b"abc")
+    );
+    fs.set_read_data(path("sums.sha256"), document.as_bytes().to_vec());
+    fs.set_directory_listing(
+        PathBuf::from(DIR),
+        vec![
+            FileItem::new(
+                name.to_string(),
+                item_path.clone(),
+                FileType::File,
+                3,
+                None,
+                0,
+            ),
+            file_item(DIR, "sums.sha256", document.len() as u64),
+        ],
+    );
+    let (job, outcome) = verify_job(
+        Arc::new(fs),
+        vec![target("sums.sha256", document.len() as u64)],
+    );
+    run(&job).unwrap();
+    assert_eq!(verdicts(&outcome), vec![ChecksumVerdict::Match]);
+}
+
 /// 上限を超えるチェックサムファイルは読まずに TooLarge（他の source は続ける）。
 #[test]
 fn verify_too_large_checksum_file() {
