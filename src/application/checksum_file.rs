@@ -107,9 +107,10 @@ pub struct ChecksumEntry {
     pub algorithm: HashAlgorithm,
     /// 小文字の 16 進。
     pub expected_hex: String,
-    /// `raw_path` の `\` が名前の一部か（区切りではないか）。GNU 形式でエスケープされた行
-    /// （行頭 `\`）だけが真——そこでは `\` は `\\` からしか生まれず、区切りは `/`。エスケープの
-    /// 無い行の `\` は GNU の規則では現れないので、Windows 形式の区切りとして読む。
+    /// `raw_path` の `\` が名前の一部か（区切りではないか）。GNU 形式・BSD タグ形式で
+    /// エスケープされた行（行頭 `\`）だけが真——そこでは `\` は `\\` からしか生まれず、
+    /// 区切りは `/`。エスケープの無い行の `\` は GNU の規則では現れないので、Windows 形式の
+    /// 区切りとして読む。
     pub backslash_in_name: bool,
 }
 
@@ -159,9 +160,16 @@ fn bsd_tag_algorithm(tag: &str) -> Option<HashAlgorithm> {
 /// 解析できた 1 行の中身: (名前, アルゴリズム, 16 進, `\` が名前の一部か)。
 type ParsedLine = (String, HashAlgorithm, String, bool);
 
-/// BSD タグ形式 `TAG (name) = hex`。タグが無ければ `None`（GNU 形式を試す）、
+/// BSD タグ形式 `[\]TAG (name) = hex`。タグが無ければ `None`（GNU 形式を試す）、
 /// タグはあるが壊れていれば `Some(None)`。
+///
+/// `sha256sum --tag` も名前に `\` や改行を含むと行頭に `\` を付けて名前をエスケープする
+/// （`\SHA256 (a\\b) = …`、coreutils 8.32 で実測）。扱いは GNU 形式と同じ。
 fn parse_bsd_line(line: &str) -> Option<Option<ParsedLine>> {
+    let (escaped, line) = match line.strip_prefix('\\') {
+        Some(r) => (true, r),
+        None => (false, line),
+    };
     let open = line.find(" (")?;
     let algorithm = bsd_tag_algorithm(&line[..open])?;
     let body = &line[open + 2..];
@@ -173,12 +181,12 @@ fn parse_bsd_line(line: &str) -> Option<Option<ParsedLine>> {
     if name.is_empty() || !is_hex(hex) || hex.len() != algorithm.hex_len() {
         return Some(None);
     }
-    Some(Some((
-        name.to_string(),
-        algorithm,
-        hex.to_ascii_lowercase(),
-        false,
-    )))
+    let name = if escaped {
+        gnu_unescape(name)
+    } else {
+        name.to_string()
+    };
+    Some(Some((name, algorithm, hex.to_ascii_lowercase(), escaped)))
 }
 
 /// GNU 形式 `[\]<hex> [ *]<name>`。
@@ -271,7 +279,7 @@ pub enum EntryPath {
 
 /// 書かれたパスを区切りで分割する。空セグメントと `.` は捨てる。
 ///
-/// 区切りは `/` と `\`。ただし `backslash_in_name` が真（GNU のエスケープで戻した名前）なら
+/// 区切りは `/` と `\`。ただし `backslash_in_name` が真（行頭 `\` のエスケープで戻した名前）なら
 /// `\` は名前の一部で、区切りは `/` だけ（[`ChecksumEntry::backslash_in_name`]）。
 pub fn split_relative_entry(raw: &str, backslash_in_name: bool) -> EntryPath {
     let starts_absolute = if backslash_in_name {
@@ -509,6 +517,37 @@ mod tests {
         assert_eq!(p.entries[1].algorithm, HashAlgorithm::Sha1);
         assert_eq!(p.entries[1].expected_hex, H1);
         assert_eq!(p.unreadable_lines, 1, "タグと桁数の食い違いは unreadable");
+    }
+
+    /// `sha256sum --tag` のエスケープ付きの行（`\SHA256 (a\\b) = …`）。行頭の `\` を剥がさないと
+    /// タグとして読めず「読み取れない行」になり、旗を立て忘れると名前の `\` で割れる。
+    #[test]
+    fn parses_escaped_bsd_tagged_lines() {
+        let p = parse(&format!(
+            "\\SHA256 (sub/a\\\\b.txt) = {H256}\n\\MD5 (x\\ny) = {H5}\nSHA256 (sub\\c.txt) = {H256}\n"
+        ));
+        assert_eq!(p.unreadable_lines, 0);
+        // タグはあるが壊れたエスケープ付きの行は、GNU 形式へ回さず読めない行として数える。
+        let broken = parse(&format!("\\SHA256 (x) = zz\n\\SHA1 (y) = {H256}\n"));
+        assert!(broken.entries.is_empty(), "{:?}", broken.entries);
+        assert_eq!(broken.unreadable_lines, 2);
+        assert_eq!(p.entries.len(), 3);
+        assert_eq!(p.entries[0].raw_path, "sub/a\\b.txt");
+        assert_eq!(p.entries[0].algorithm, HashAlgorithm::Sha256);
+        assert!(p.entries[0].backslash_in_name);
+        assert_eq!(
+            split_relative_entry(&p.entries[0].raw_path, p.entries[0].backslash_in_name),
+            EntryPath::Relative(vec!["sub".into(), "a\\b.txt".into()])
+        );
+        assert_eq!(p.entries[1].raw_path, "x\ny");
+        assert_eq!(p.entries[1].algorithm, HashAlgorithm::Md5);
+        assert!(p.entries[1].backslash_in_name);
+        // エスケープの無い行の `\` は従来どおり区切り。
+        assert!(!p.entries[2].backslash_in_name);
+        assert_eq!(
+            split_relative_entry(&p.entries[2].raw_path, p.entries[2].backslash_in_name),
+            EntryPath::Relative(vec!["sub".into(), "c.txt".into()])
+        );
     }
 
     #[test]
