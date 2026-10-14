@@ -2386,7 +2386,7 @@ fn expand_with(
     resolver: &dyn crate::application::roles_updater::RoleResolver,
 ) -> (Vec<PathBuf>, Vec<UnfinishedItem>) {
     let cancel = AtomicBool::new(false);
-    let mut unfinished = Vec::new();
+    let mut unfinished = crate::application::job_manager::UnfinishedRows::new();
     let expansion = super::super::flatten_descend::expand_descended(
         &items,
         &|_| {},
@@ -2397,7 +2397,7 @@ fn expand_with(
     .expect("展開は成功するべき");
     let mut paths: Vec<PathBuf> = expansion.items.iter().map(|i| i.path.clone()).collect();
     paths.sort();
-    (paths, unfinished)
+    (paths, unfinished.into_parts().0)
 }
 
 /// メタデータ条件のマスク付きフォルダーは、値を読んで一致したファイルだけに展開される。
@@ -2546,7 +2546,7 @@ fn reading_top_level_files_stops_at_cancellation() {
         cancel: &cancel,
         calls: Default::default(),
     };
-    let mut unfinished = Vec::new();
+    let mut unfinished = crate::application::job_manager::UnfinishedRows::new();
 
     let res = super::super::flatten_descend::expand_descended(
         &[
@@ -2650,7 +2650,7 @@ fn a_slow_expansion_reports_collecting_progress() {
     let collect = |resolver: &dyn crate::application::roles_updater::RoleResolver| {
         let seen = std::sync::Mutex::new(Vec::new());
         let cancel = AtomicBool::new(false);
-        let mut unfinished = Vec::new();
+        let mut unfinished = crate::application::job_manager::UnfinishedRows::new();
         super::super::flatten_descend::expand_descended(
             &[masked_dir("C:\\proj\\pics", "*.jpg width:>1000", &fs_dyn)],
             &|info: ProgressInfo| seen.lock().unwrap().push(info),
@@ -2771,4 +2771,53 @@ fn filtered_delete_scan_reads_real_jpeg_metadata() {
     } else {
         assert!(names.is_empty(), "ハンドラー無しでは 0 件のはず: {names:?}");
     }
+}
+
+/// 降下の入口で取りこぼした行（起点が引けない・起点の列挙失敗）は、**その項目自身の FS** と対で
+/// 報告へ載る（#2648）。横断集約一覧では別 FS の同じ境界パスが 1 転送に混ざるので、
+/// FS が行ごとに付かないと再試行が別接続の FS で走る。
+///
+/// 同じパス `C:\proj\img` を 2 つの別 FS から出し、1 つ目は `get_item` の失敗（起点が引けない）、
+/// 2 つ目は列挙の失敗にする。
+///
+/// 落ちる条件: 降下の行に FS を付けない（長さが合わない）、先頭の項目の FS を全行に付ける、
+/// `continue` する経路（起点が引けない行）の行を次の項目の FS へ付ける。
+#[test]
+fn descent_rows_carry_the_fs_of_the_item_they_came_from() {
+    use crate::application::job_manager::UnfinishedRows;
+    let fs1 = Arc::new(MockFileSystem::new(vec![]));
+    let fs2 = Arc::new(MockFileSystem::new(vec![]));
+    let fs1_dyn: Arc<dyn FileSystem> = fs1.clone();
+    let fs2_dyn: Arc<dyn FileSystem> = fs2.clone();
+    put_dir(&fs1, "C:\\proj\\img", &[("y.png", false)]);
+    fs1.set_get_item_error(PathBuf::from("C:\\proj\\img"), "boom".to_string());
+    fs2.mark_as_dir(PathBuf::from("C:\\proj\\img"));
+    fs2.set_error(PathBuf::from("C:\\proj\\img"), "boom".to_string());
+
+    let items = vec![
+        marked_dir("C:\\proj\\img", "", &fs1_dyn),
+        marked_dir("C:\\proj\\img", "", &fs2_dyn),
+    ];
+    let cancel = AtomicBool::new(false);
+    let mut rows = UnfinishedRows::new();
+    super::super::flatten_descend::expand_descended(
+        &items,
+        &|_| {},
+        &cancel,
+        &mut rows,
+        &crate::infrastructure::item_metadata::MetadataResolver,
+    )
+    .expect("展開は成功するべき");
+    let (unfinished, fs) = rows.into_parts();
+
+    assert_eq!(unfinished.len(), 2, "{unfinished:?}");
+    assert_eq!(fs.len(), unfinished.len());
+    assert!(
+        crate::domain::file_system::is_same_filesystem(fs[0].0.as_ref(), fs1_dyn.as_ref()),
+        "1 件目（起点が引けない）は 1 つ目の FS"
+    );
+    assert!(
+        crate::domain::file_system::is_same_filesystem(fs[1].0.as_ref(), fs2_dyn.as_ref()),
+        "2 件目（起点の列挙失敗）は 2 つ目の FS"
+    );
 }

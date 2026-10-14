@@ -1806,3 +1806,70 @@ fn server_copy_without_records_reports_every_item_as_not_verified() {
         "控えがあれば送った項目だけ"
     );
 }
+
+/// 検証 ON のコピーで、「未検証」(`NotVerifiable`) の行と照合の行が**それぞれの出所 FS** と対で
+/// 報告へ載る（#2648）。同じ境界パス `/home/a.txt` を、サーバー内コピーの FS（宛先と同一＝ネイティブ
+/// 経路、控え無し＝`NotVerifiable`）と別インスタンスの FS（ストリーミング）から出す。
+///
+/// 落ちる条件: `NotVerifiable` が出所 FS を持たない／照合の行に別グループの FS を付ける。
+#[test]
+fn verify_rows_carry_the_fs_of_their_group() {
+    let p = PathBuf::from("/home/a.txt");
+    let fs_a: Arc<dyn FileSystem> = Arc::new(ServerCopyFs {
+        inner: MockFileSystem::new(vec![]),
+        sent: None,
+    });
+    let fs_b_inner = MockFileSystem::new(vec![]);
+    fs_b_inner.set_read_data(p.clone(), b"from fs_b".to_vec());
+    let fs_b: Arc<dyn FileSystem> = Arc::new(fs_b_inner);
+    let items = srcs(vec![
+        (p.clone(), "a.txt".into(), fs_a.clone()),
+        (p.clone(), "a.txt".into(), fs_b.clone()),
+    ]);
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let progress = |_: ProgressInfo| {};
+    let cancel = AtomicBool::new(false);
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &ui,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    let res = CopyJob {
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items,
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs: fs_a.clone(),
+        hwnd: None,
+        verify: true,
+    }
+    .execute(&ctx);
+    assert!(res.is_ok(), "{res:?}");
+    let report = ctx.transfer_report.borrow_mut().take().expect("報告");
+
+    assert_eq!(report.unfinished_src_fs.len(), report.unfinished.len());
+    let not_verified: Vec<usize> = report
+        .unfinished
+        .iter()
+        .enumerate()
+        .filter(|(_, u)| u.kind == crate::domain::file_system::UnfinishedKind::NotVerified)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(not_verified.len(), 1, "{:?}", report.unfinished);
+    for (i, row) in report.unfinished.iter().enumerate() {
+        let want = if i == not_verified[0] { &fs_a } else { &fs_b };
+        assert!(
+            crate::domain::file_system::is_same_filesystem(
+                report.unfinished_src_fs[i].0.as_ref(),
+                want.as_ref()
+            ),
+            "行 {row:?} に別グループの FS が付いている"
+        );
+    }
+}

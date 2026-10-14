@@ -522,21 +522,23 @@ impl TransferGroup {
 /// 項目はトップレベル）。`rel_dir` は空で足りる——再試行側（`retry_source`）が owner の
 /// `rel_dir` を足し、`src == top_src` の行には owner の `dest_name` を引き継ぐ。
 /// 名前は `TransferGroup` の表示名（フラット id 系ではパスから導けない）。
-fn untried_group_rows(groups: &[TransferGroup]) -> Vec<crate::domain::file_system::UnfinishedItem> {
-    groups
-        .iter()
-        .flat_map(|g| g.items.iter())
-        .map(
-            |(path, name, _)| crate::domain::file_system::UnfinishedItem {
-                top_src: path.clone(),
-                src: path.clone(),
-                name: name.clone(),
-                rel_dir: Vec::new(),
-                kind: crate::domain::file_system::UnfinishedKind::NotAttempted,
-                landed_name: None,
-            },
-        )
-        .collect()
+fn untried_group_rows(groups: &[TransferGroup], unfinished: &mut super::UnfinishedRows) {
+    for g in groups {
+        // 行の出所 FS はそのグループの FS（#2648）。
+        unfinished.extend(
+            &g.fs,
+            g.items.iter().map(
+                |(path, name, _)| crate::domain::file_system::UnfinishedItem {
+                    top_src: path.clone(),
+                    src: path.clone(),
+                    name: name.clone(),
+                    rel_dir: Vec::new(),
+                    kind: crate::domain::file_system::UnfinishedKind::NotAttempted,
+                    landed_name: None,
+                },
+            ),
+        );
+    }
 }
 
 /// ネイティブ転送（サーバーサイド / OS レベルの `copy_items` / `move_items`）を
@@ -2442,7 +2444,7 @@ impl FileJob for CopyJob {
         // 失敗した転送でこそ「どれが残ったか」が要る。**展開より前に用意する**のは、
         // 降下（#1984）が降りなかった reparse point と列挙に失敗したフォルダーをここへ
         // 載せるため——載せないと、配下を集めるはずの機能が黙って一部を取りこぼす。
-        let mut unfinished: Vec<crate::domain::file_system::UnfinishedItem> = Vec::new();
+        let mut unfinished = super::UnfinishedRows::new();
 
         // マークしたフォルダーの配下を 1 ファイル 1 項目へ展開する（#1984）。**グループ分けの
         // 前**に置くのが要点で、理由は `flatten_descend` モジュールのドキュメントにある。
@@ -2560,7 +2562,7 @@ impl FileJob for CopyJob {
                         verify_pairs,
                         server_copied,
                     } = outcome;
-                    unfinished.extend(not_transferred);
+                    unfinished.extend(&src_fs, not_transferred);
                     // コピー後の検証の対象（#1387）。着地を名指せない転送（サーバー内コピー）は
                     // 「未検証」として報せる。
                     // - `Some(list)`: FS が控えた**実際に送った項目だけ**。衝突でスキップした
@@ -2599,6 +2601,7 @@ impl FileJob for CopyJob {
                                 if !srcs.is_empty() {
                                     verify_targets.push(
                                         crate::application::copy_verify::VerifyTargets::NotVerifiable {
+                                            src_fs: src_fs.clone(),
                                             srcs,
                                             names,
                                         },
@@ -2655,7 +2658,7 @@ impl FileJob for CopyJob {
                         self.verify.then_some(&verify_cell),
                     );
                     undo.add_streaming(&src_fs_for_undo, &outcomes);
-                    unfinished.extend(not_transferred);
+                    unfinished.extend(&src_fs_for_undo, not_transferred);
                     // 失敗したグループでも、そこまでに書いた対は `res?` より前に積む。
                     if self.verify {
                         verify_targets.push(
@@ -2677,7 +2680,7 @@ impl FileJob for CopyJob {
         if let Err(e) = &result
             && !matches!(e, AppError::OperationCancelled)
         {
-            unfinished.extend(untried_group_rows(&groups[reached.get()..]));
+            untried_group_rows(&groups[reached.get()..], &mut unfinished);
         }
 
         undo.finish(&conflict, ctx);
@@ -2700,7 +2703,7 @@ impl FileJob for CopyJob {
                 Some(ctx.cancellation_token),
                 ctx.progress,
             );
-            unfinished.extend(issues);
+            unfinished.append(issues);
             result.and(verify_res)
         } else {
             result
@@ -2711,8 +2714,10 @@ impl FileJob for CopyJob {
         // `sources` は**展開後**の項目列（#1984）。降下集約は入口でフォルダーを配下の
         // ファイルへ展開するので、そこから先のトップレベルは投入時の列に居ない——一覧の
         // 再試行が owner を引き当てられるよう、ジョブが実際に扱った列を渡す。
+        let (unfinished, unfinished_src_fs) = unfinished.into_parts();
         *ctx.transfer_report.borrow_mut() = Some(super::TransferReport {
             unfinished,
+            unfinished_src_fs,
             sources: items,
             nothing_matched,
         });
@@ -2776,7 +2781,7 @@ impl MoveJob {
         dest: PathBuf,
         conflict: &mut ConflictResolver,
         undo: &mut TransferUndoAccumulator,
-        unfinished: &mut Vec<crate::domain::file_system::UnfinishedItem>,
+        unfinished: &mut super::UnfinishedRows,
     ) -> Result<(), AppError> {
         let Some(w) = src_fs.as_writable() else {
             return Err(unsupported_write_err());
@@ -2839,22 +2844,25 @@ impl MoveJob {
             .filter(|p| !reported.contains(p))
             .collect();
         undo.mark_sources_retained(src_fs, &descended);
-        unfinished.extend(not_transferred);
+        unfinished.extend(src_fs, not_transferred);
         // 転送自体が失敗・中断したなら、着かなかったことはそのエラーが語る（行を足さない）。
         if copy_res.is_ok() {
-            unfinished.extend(descended.into_iter().map(|p| {
-                crate::domain::file_system::UnfinishedItem {
-                    name: name_by_path
-                        .get(&p)
-                        .cloned()
-                        .unwrap_or_else(|| p.to_string_lossy().into_owned()),
-                    top_src: p.clone(),
-                    src: p,
-                    rel_dir: Vec::new(),
-                    kind: crate::domain::file_system::UnfinishedKind::NotVerified,
-                    landed_name: None,
-                }
-            }));
+            unfinished.extend(
+                src_fs,
+                descended
+                    .into_iter()
+                    .map(|p| crate::domain::file_system::UnfinishedItem {
+                        name: name_by_path
+                            .get(&p)
+                            .cloned()
+                            .unwrap_or_else(|| p.to_string_lossy().into_owned()),
+                        top_src: p.clone(),
+                        src: p,
+                        rel_dir: Vec::new(),
+                        kind: crate::domain::file_system::UnfinishedKind::NotVerified,
+                        landed_name: None,
+                    }),
+            );
         }
 
         // 権限と日時は運び終えた実績に対して（コピーと同じ）。移動の設定値で調整し、
@@ -2871,6 +2879,7 @@ impl MoveJob {
                 pairs,
             },
             None => crate::application::copy_verify::VerifyTargets::NotVerifiable {
+                src_fs: src_fs.clone(),
                 names: copied
                     .iter()
                     .map(|c| {
@@ -2915,10 +2924,13 @@ impl MoveJob {
         transfer_cancelled: bool,
         password: crate::domain::file_system::PasswordSource<'_>,
         undo: &mut TransferUndoAccumulator,
-        unfinished: &mut Vec<crate::domain::file_system::UnfinishedItem>,
+        unfinished: &mut super::UnfinishedRows,
     ) -> (Vec<PathBuf>, Result<(), AppError>) {
         let (issues, res) = if transfer_cancelled {
-            (Vec::new(), Err(AppError::OperationCancelled))
+            (
+                super::UnfinishedRows::new(),
+                Err(AppError::OperationCancelled),
+            )
         } else {
             crate::application::copy_verify::verify_targets(
                 vec![target],
@@ -2928,9 +2940,9 @@ impl MoveJob {
                 ctx.progress,
             )
         };
-        let (clear, keep) = sources_cleared_by_verify(copied, &issues, res.is_ok());
+        let (clear, keep) = sources_cleared_by_verify(copied, issues.items(), res.is_ok());
         undo.mark_sources_retained(src_fs, &keep);
-        unfinished.extend(issues);
+        unfinished.append(issues);
         (clear, res)
     }
 
@@ -3007,7 +3019,7 @@ impl FileJob for MoveJob {
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         // 運ばれなかった項目の一覧（#1904）。展開より前に用意する理由は Copy と同様。
-        let mut unfinished: Vec<crate::domain::file_system::UnfinishedItem> = Vec::new();
+        let mut unfinished = super::UnfinishedRows::new();
 
         // 配下の展開（#1984）も Copy と同様。**コピーだけ直して移動を忘れる**のが、対の動詞を
         // 持つ機能で最もありがちな落とし方（#1479 の `move_one` に `new_name` を足したのと
@@ -3126,7 +3138,7 @@ impl FileJob for MoveJob {
                         unfinished: not_transferred,
                         ..
                     } = outcome;
-                    unfinished.extend(not_transferred);
+                    unfinished.extend(&src_fs, not_transferred);
                     // アクセス権の調整（#1583）。移動は**同じオブジェクトの付け替え**なので、
                     // 調整前の状態を控えて履歴へ運ぶ——戻し転送では権限が戻らないため。
                     let (snapshots, acl_res) =
@@ -3172,7 +3184,7 @@ impl FileJob for MoveJob {
                     );
 
                     undo.add_streaming(&src_fs, &outcomes);
-                    unfinished.extend(not_transferred);
+                    unfinished.extend(&src_fs, not_transferred);
 
                     // 変換して書き出した項目は出所が残る（#1874）。「宛先はできたが出所も残る」
                     // 中間状態で、可逆 Move の記録を抑える——さもないと Undo が `.docx` を、まだ在る
@@ -3225,7 +3237,7 @@ impl FileJob for MoveJob {
         if let Err(e) = &result
             && !matches!(e, AppError::OperationCancelled)
         {
-            unfinished.extend(untried_group_rows(&groups[reached.get()..]));
+            untried_group_rows(&groups[reached.get()..], &mut unfinished);
         }
 
         // 開いた出所フォルダーの後始末（#2029）。**move だけ**——copy では出所が残るのが正しい。
@@ -3243,8 +3255,10 @@ impl FileJob for MoveJob {
         // `sources` は**展開後**の項目列（#1984）。降下集約は入口でフォルダーを配下の
         // ファイルへ展開するので、そこから先のトップレベルは投入時の列に居ない——一覧の
         // 再試行が owner を引き当てられるよう、ジョブが実際に扱った列を渡す。
+        let (unfinished, unfinished_src_fs) = unfinished.into_parts();
         *ctx.transfer_report.borrow_mut() = Some(super::TransferReport {
             unfinished,
+            unfinished_src_fs,
             sources: items,
             nothing_matched,
         });

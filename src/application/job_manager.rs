@@ -270,6 +270,13 @@ pub mod file_op {
 pub struct TransferReport {
     /// 届かなかった項目。トップレベルとは限らない（配下の葉も入る）。
     pub unfinished: Vec<crate::domain::file_system::UnfinishedItem>,
+    /// `unfinished` の各行の出所 FS（**同順・同数**。#2648）。
+    ///
+    /// 横断集約一覧（`tag://{id}` / `pinned://`）では別の SFTP 接続の同じサーバー内パス
+    /// （`/home/u/a.txt`）が 1 転送に混ざりうるので、行の `top_src` だけでは再試行の owner を
+    /// 引き当てられない。読み手は再試行の owner 引き当て（FS の同一性は `is_same_filesystem`）。
+    /// 積むのは [`UnfinishedRows`] に限る——行と FS を対でしか積めない。
+    pub unfinished_src_fs: Vec<SourceFs>,
     /// **ジョブが実際にトップレベルとして扱った項目列**（#1984）。
     ///
     /// 通常は投入されたものと同じだが、降下集約（`flatten_descend`）は入口でフォルダーを
@@ -294,6 +301,72 @@ impl TransferReport {
     /// 報せることが 1 件でもあるか。UI はこれが偽なら一覧もトーストも出さない。
     pub fn has_anything(&self) -> bool {
         !self.unfinished.is_empty() || self.nothing_matched
+    }
+}
+
+/// 運ばれなかった行を、その出所 FS と**対で**積む集約（#2648）。
+///
+/// 行の列と FS の列を別々に持つと、積み込み箇所のどれかが片方だけ足して同順・同数が崩れる。
+/// `push` / `extend` は必ず両方を足し、[`TransferReport`] へは [`into_parts`](Self::into_parts)
+/// でしか出せない。
+#[derive(Debug, Default)]
+pub struct UnfinishedRows {
+    items: Vec<crate::domain::file_system::UnfinishedItem>,
+    fs: Vec<SourceFs>,
+}
+
+impl UnfinishedRows {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 1 行を、その出所 `fs` と対で積む。
+    pub fn push(
+        &mut self,
+        fs: &Arc<dyn FileSystem>,
+        row: crate::domain::file_system::UnfinishedItem,
+    ) {
+        self.items.push(row);
+        self.fs.push(SourceFs(fs.clone()));
+    }
+
+    /// 同じ出所 `fs` の行をまとめて積む。
+    pub fn extend(
+        &mut self,
+        fs: &Arc<dyn FileSystem>,
+        rows: impl IntoIterator<Item = crate::domain::file_system::UnfinishedItem>,
+    ) {
+        for row in rows {
+            self.push(fs, row);
+        }
+    }
+
+    /// 別の集約を、行と FS の対を保ったまま末尾へ足す。
+    pub fn append(&mut self, other: UnfinishedRows) {
+        self.items.extend(other.items);
+        self.fs.extend(other.fs);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn items(&self) -> &[crate::domain::file_system::UnfinishedItem] {
+        &self.items
+    }
+
+    /// `(行, 行と同順・同数の出所 FS)` に分ける（[`TransferReport`] の組み立て用）。
+    pub fn into_parts(
+        self,
+    ) -> (
+        Vec<crate::domain::file_system::UnfinishedItem>,
+        Vec<SourceFs>,
+    ) {
+        (self.items, self.fs)
     }
 }
 
