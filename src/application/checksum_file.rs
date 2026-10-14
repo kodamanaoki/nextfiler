@@ -331,19 +331,46 @@ pub fn swap_extension(name: &str, from: ChecksumFormat, to: ChecksumFormat) -> S
     }
 }
 
-/// `format` で書くと検証で読めなくなる名前を返す（無ければ `None`）。
+/// SFV で書けない名前の理由。SFV にはエスケープの規則が無いので、[`parse_sfv_line`] と
+/// [`split_relative_entry`] が元の名前へ戻せない形はどれも書く前に断るしかない。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SfvUnrepresentable {
+    /// `;` で始まる（前の空白も含む）。行ごとコメントとして読み飛ばされ、検証で結果にも
+    /// 「読み取れない行」にも出ずに**黙って抜け落ちる**。
+    CommentMark,
+    /// `\` か改行を含む。`\` は区切りとして分割され（「見つかりません」、同名のフォルダーと
+    /// ファイルがあれば別の実体を照合する）、改行は行そのものを割る。ローカルの名前には
+    /// 付かないが、Google Drive / SFTP / WebDAV では付けられる。
+    BackslashOrNewline,
+    /// 末尾が空白（`char::is_whitespace`）。解析が名前の末尾を `trim_end` するので削れて
+    /// 「見つかりません」になる。全角空白はローカルの名前の末尾にも付けられる。
+    TrailingWhitespace,
+}
+
+/// `format` で書くと検証で元の名前へ戻らない名前を、理由と一緒に返す（無ければ `None`）。
 ///
-/// SFV は行頭に名前が来て、`;` で始まる行をコメントとして読み飛ばす。`;readme.txt` の行を書くと
-/// 検証で結果にも「読み取れない行」にも出ずに**黙って抜け落ちる**。GNU / BSD 形式は行頭が
-/// 16 進なので起きない。作成の入口（理由を添えて断る）とジョブ（最後の砦）が共有する。
+/// 判定するのは SFV に固有の形だけ——GNU / BSD 形式は行頭が 16 進で、`\` と改行は GNU の規則で
+/// エスケープできる。どの形式でも戻らない形（`/` を含む・2 文字目が `:`・GNU で末尾が `\r`）は
+/// ここでは見ない。作成の入口（理由を添えて断る）とジョブ（最後の砦）が共有する。
 pub fn unrepresentable_name<'a>(
     format: ChecksumFormat,
     names: impl IntoIterator<Item = &'a str>,
-) -> Option<&'a str> {
+) -> Option<(&'a str, SfvUnrepresentable)> {
     if format != ChecksumFormat::Sfv {
         return None;
     }
-    names.into_iter().find(|n| n.trim_start().starts_with(';'))
+    names.into_iter().find_map(|n| {
+        let reason = if n.trim_start().starts_with(';') {
+            SfvUnrepresentable::CommentMark
+        } else if n.contains(['\\', '\n']) {
+            SfvUnrepresentable::BackslashOrNewline
+        } else if n.ends_with(char::is_whitespace) {
+            SfvUnrepresentable::TrailingWhitespace
+        } else {
+            return None;
+        };
+        Some((n, reason))
+    })
 }
 
 /// ファイルごとに 1 つ書き出すときの名前 `<file_name>.<ext>`。
@@ -609,7 +636,7 @@ mod tests {
             };
             let entries: Vec<(String, String)> = names
                 .iter()
-                .filter(|n| !sfv || (!n.contains('\\') && !n.contains('\n')))
+                .filter(|n| unrepresentable_name(format, [**n]).is_none())
                 .map(|n| (n.to_string(), hex.to_string()))
                 .collect();
             let doc = format_document(format, &entries);
@@ -660,14 +687,25 @@ mod tests {
         );
     }
 
-    /// SFV でだけ、`;` で始まる名前（前の空白も含む）を書けない名前として返す。
+    /// SFV でだけ、`;` 始まり（前の空白も含む）・`\` か改行を含む・末尾が空白の名前を、理由と
+    /// 一緒に書けない名前として返す（最初に当たったもの）。
     #[test]
-    fn only_sfv_rejects_names_starting_with_a_semicolon() {
-        let names = ["a.txt", " ;b.txt", ";c.txt"];
+    fn only_sfv_rejects_unrepresentable_names_with_a_reason() {
+        use SfvUnrepresentable::*;
+        let sfv = |n: &'static str| unrepresentable_name(ChecksumFormat::Sfv, [n]);
         assert_eq!(
-            unrepresentable_name(ChecksumFormat::Sfv, names),
-            Some(" ;b.txt")
+            unrepresentable_name(ChecksumFormat::Sfv, ["a.txt", " ;b.txt", ";c.txt"]),
+            Some((" ;b.txt", CommentMark))
         );
+        assert_eq!(sfv("a\\b.txt"), Some(("a\\b.txt", BackslashOrNewline)));
+        assert_eq!(sfv("a\nb.txt"), Some(("a\nb.txt", BackslashOrNewline)));
+        assert_eq!(sfv("a.txt "), Some(("a.txt ", TrailingWhitespace)));
+        assert_eq!(
+            sfv("a.txt\u{3000}"),
+            Some(("a.txt\u{3000}", TrailingWhitespace))
+        );
+        assert_eq!(sfv("a;b.txt"), None);
+        let names = [";a", "a\\b", "a\nb", "a "];
         for format in [
             ChecksumFormat::Sha256,
             ChecksumFormat::Sha1,
@@ -675,7 +713,47 @@ mod tests {
         ] {
             assert_eq!(unrepresentable_name(format, names), None, "{format:?}");
         }
-        assert_eq!(unrepresentable_name(ChecksumFormat::Sfv, ["a;b.txt"]), None);
+    }
+
+    /// 列挙した形について、SFV で断る名前は、書いて読み戻すと元の名前の 1 セグメントにならない
+    /// ものと一致する（`/` を含む・2 文字目が `:` の名前は形式によらず戻らないので対象外）。
+    /// 解析器（`parse_sfv_line` の区切り・`trim_end`、`split_relative_entry` の区切り）と判定が
+    /// ずれると、黙って壊れたファイルを書くか、書ける名前を断るかのどちらかになる。
+    #[test]
+    fn sfv_unrepresentable_matches_what_parse_cannot_round_trip() {
+        let names = [
+            "plain.txt",
+            "a b",
+            "a\tb",
+            "a\rb",
+            " a",
+            "a;b",
+            "a\\b",
+            "a\nb",
+            "a ",
+            "a\t",
+            "a\u{3000}",
+            "a\u{a0}",
+            ";x",
+            " ;x",
+        ];
+        for name in names {
+            let doc = format_document(
+                ChecksumFormat::Sfv,
+                &[(name.to_string(), "deadbeef".to_string())],
+            );
+            let parsed = parse_checksum_text(&doc, true);
+            let round_trips = matches!(
+                parsed.entries.as_slice(),
+                [e] if split_relative_entry(&e.raw_path, e.backslash_in_name)
+                    == EntryPath::Relative(vec![name.to_string()])
+            );
+            assert_eq!(
+                unrepresentable_name(ChecksumFormat::Sfv, [name]).is_none(),
+                round_trips,
+                "{name:?}"
+            );
+        }
     }
 
     #[test]

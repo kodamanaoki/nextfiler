@@ -93,19 +93,20 @@ impl CreateChecksumJob {
         Ok(())
     }
 
-    /// SFV で行頭に来る名前が `;` で始まる入力があれば、書く前に断る。
+    /// SFV で表せない名前（[`SfvUnrepresentable`](crate::application::checksum_file::SfvUnrepresentable)）
+    /// の入力があれば、書く前に断る。
     ///
-    /// SFV は `;` で始まる行をコメントとして読み飛ばすので、`;readme.txt` の行を書くと、検証で
-    /// その行は結果にも「読み取れない行」にも出ずに**黙って抜け落ちる**——作成も検証も成功し、
+    /// `;` 始まりの行はコメントとして読み飛ばされて**黙って抜け落ちる**——作成も検証も成功し、
     /// 利用者は全部確かめたと思う（ジョブの doc が避けると書いた「一部しか見ていない成果物」）。
-    /// GNU / BSD 形式は行頭が 16 進なので起きない。
+    /// `\`・改行・末尾の空白は、自分で作ったファイルを自分で検証できなくする（「見つかりません」）。
+    /// GNU / BSD 形式は行頭が 16 進で、`\` と改行はエスケープできるので、これらでは起きない。
     fn ensure_sfv_names_representable(&self) -> Result<(), AppError> {
         // 入口（`ChecksumController::open_create`）が理由を添えて先に断るので、ここは最後の砦。
         match crate::application::checksum_file::unrepresentable_name(
             self.format,
             self.items.iter().map(|i| i.name.as_str()),
         ) {
-            Some(name) => Err(AppError::InvalidFileName(name.to_string())),
+            Some((name, _)) => Err(AppError::InvalidFileName(name.to_string())),
             None => Ok(()),
         }
     }

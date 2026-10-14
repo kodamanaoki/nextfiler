@@ -142,16 +142,14 @@ impl ChecksumController {
             return;
         };
         if let Some(choice) = choice {
-            // 選んだ形式で書けない名前（SFV の `;` 始まり）は、ジョブを投げる前に理由を添えて断る。
-            // ジョブの `InvalidFileName` は「無効なファイル名です」としか言えず、同じ名前が
-            // SHA-256 なら書けることが伝わらない（実機で確認）。
-            if crate::application::checksum_file::unrepresentable_name(
+            // 選んだ形式で書けない名前（SFV の `;` 始まり・`\` か改行・末尾の空白）は、ジョブを
+            // 投げる前に理由を添えて断る。ジョブの `InvalidFileName` は「無効なファイル名です」と
+            // しか言えず、同じ名前が SHA-256 なら書けることが伝わらない（実機で確認）。
+            if let Some((_, reason)) = crate::application::checksum_file::unrepresentable_name(
                 choice.format,
                 modal.items.iter().map(|i| i.name.as_str()),
-            )
-            .is_some()
-            {
-                Self::toast_warn(state, crate::fl!("toast-checksum-sfv-unrepresentable"));
+            ) {
+                Self::toast_warn(state, sfv_unrepresentable_toast(reason));
                 return;
             }
             Self::submit_create(state, modal, choice);
@@ -318,6 +316,21 @@ impl ChecksumController {
     }
 }
 
+/// SFV で書けない理由ごとのトースト。どの形が書けないかを名指しする（トーストは約 27 文字で
+/// 切れるので、ほかの形式の案内は仕様書に置く）。
+fn sfv_unrepresentable_toast(
+    reason: crate::application::checksum_file::SfvUnrepresentable,
+) -> String {
+    use crate::application::checksum_file::SfvUnrepresentable;
+    match reason {
+        SfvUnrepresentable::CommentMark => crate::fl!("toast-checksum-sfv-unrepresentable"),
+        SfvUnrepresentable::BackslashOrNewline => {
+            crate::fl!("toast-checksum-sfv-backslash-newline")
+        }
+        SfvUnrepresentable::TrailingWhitespace => crate::fl!("toast-checksum-sfv-trailing-space"),
+    }
+}
+
 /// 複数件のときの既定のファイル名に使うフォルダー名。
 ///
 /// **場所のパス（`VirtualPath`）だけから**取る。表示名を FS に問い合わせると、クラウドでは
@@ -382,6 +395,25 @@ fn supports_verify_base(current: &VirtualPath) -> bool {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    /// 理由ごとに、その形を名指しするトーストを選ぶ（腕の取り違えは入口のテストでは見えない——
+    /// テストのハーネスにはトーストが無い）。
+    #[test]
+    fn sfv_unrepresentable_toast_names_the_reason() {
+        use crate::application::checksum_file::SfvUnrepresentable::*;
+        assert_eq!(
+            sfv_unrepresentable_toast(CommentMark),
+            crate::fl!("toast-checksum-sfv-unrepresentable")
+        );
+        assert_eq!(
+            sfv_unrepresentable_toast(BackslashOrNewline),
+            crate::fl!("toast-checksum-sfv-backslash-newline")
+        );
+        assert_eq!(
+            sfv_unrepresentable_toast(TrailingWhitespace),
+            crate::fl!("toast-checksum-sfv-trailing-space")
+        );
+    }
 
     #[test]
     fn folder_name_for_local_paths() {
