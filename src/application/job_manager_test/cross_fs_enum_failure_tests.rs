@@ -758,23 +758,28 @@ fn run_report(
     (res, report)
 }
 
+/// 一覧の**全行**が 失敗行(sub)・同じトップレベルの未試行(a.txt)・後続グループ(x, y) の順で、
+/// 後続グループの行が owner へ引き当たること。全行を見るのは、1 つ目のグループの項目が未試行へ
+/// 重複して載る退行や並びの崩れも捕まえるため。
 fn assert_later_group_rows(report: &TransferReport) {
-    let rows: Vec<&UnfinishedItem> = report
-        .unfinished
-        .iter()
-        .filter(|u| u.kind == UnfinishedKind::NotAttempted && u.src.starts_with("C:\\other"))
-        .collect();
-    let srcs: Vec<PathBuf> = rows.iter().map(|u| u.src.clone()).collect();
     assert_eq!(
-        srcs,
+        rows_in_order(&report.unfinished),
         vec![
-            PathBuf::from("C:\\other\\x.txt"),
-            PathBuf::from("C:\\other\\y.txt")
+            (PathBuf::from("C:\\src\\dir\\sub"), true),
+            (PathBuf::from("C:\\src\\dir\\a.txt"), false),
+            (PathBuf::from("C:\\other\\x.txt"), false),
+            (PathBuf::from("C:\\other\\y.txt"), false),
         ],
         "{:?}",
         report.unfinished
     );
+    let rows: Vec<&UnfinishedItem> = report
+        .unfinished
+        .iter()
+        .filter(|u| u.src.starts_with("C:\\other"))
+        .collect();
     for row in rows {
+        assert_eq!(row.kind, UnfinishedKind::NotAttempted);
         assert!(row.rel_dir.is_empty());
         assert_eq!(row.top_src, row.src);
         assert!(
@@ -835,6 +840,42 @@ fn move_job_lists_later_groups_and_keeps_their_sources() {
         "未試行の出所を消した: {:?}",
         src2.get_calls()
     );
+}
+
+/// 宛先にグループの中間フォルダー（階層再現 #1645）を作れずに止まったら、**そのグループ自身の
+/// 項目も**未試行で載る（転送に着手していない）。先に運べたグループの項目は載らない。
+///
+/// 「着手した」を `ensure_dest_subdir` より前で数える実装では、止まったグループの `y.txt` が
+/// 一覧から消える（#2638 の症状そのもの）。
+#[test]
+fn group_whose_dest_folder_cannot_be_made_is_listed_as_not_attempted() {
+    let src = other_source();
+    let dest =
+        Arc::new(MockFileSystem::new(vec!["C:\\dest"]).with_flat_id_children("C:\\dest", vec![]));
+    dest.set_error(PathBuf::from("C:\\dest\\deep"), "denied".to_string());
+    let fs: Arc<dyn FileSystem> = src.clone();
+    let mut items = TransferSource::all_from(
+        vec![
+            PathBuf::from("C:\\other\\x.txt"),
+            PathBuf::from("C:\\other\\y.txt"),
+        ],
+        vec!["x.txt".to_string(), "y.txt".to_string()],
+        &fs,
+    );
+    // `y.txt` だけ宛先の `deep` の下へ置く＝別グループ。
+    items[1].rel_dir = vec!["deep".to_string()];
+    let (res, report) = run_report(copy_job(items, &dest), false);
+
+    assert!(res.is_err());
+    assert_eq!(
+        rows_in_order(&report.unfinished),
+        vec![(PathBuf::from("C:\\other\\y.txt"), false)],
+        "{:?}",
+        report.unfinished
+    );
+    let row = &report.unfinished[0];
+    assert_eq!(row.kind, UnfinishedKind::NotAttempted);
+    assert!(report.sources.iter().any(|s| s.path == row.top_src));
 }
 
 /// 1 つ目のグループでキャンセルされたら、2 つ目のグループの行は出ない。
