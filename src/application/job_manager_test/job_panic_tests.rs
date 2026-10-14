@@ -87,7 +87,7 @@ fn concurrent_job_panic_completes_with_internal_error() {
 
     let error = completion_of(&notifier, file_op::HASH_FILES).expect_err("panic は失敗で終わる");
     assert!(
-        error.contains("error-detail-job-panicked") && error.contains("boom in concurrent"),
+        error.starts_with("Internal error:") && error.contains("boom in concurrent"),
         "panic の内容を含む InternalError であること: {error}"
     );
     assert_eq!(
