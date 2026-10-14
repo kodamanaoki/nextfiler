@@ -540,6 +540,12 @@ let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // 未完了ジョブを
   processing カウント・`pending_*` を片付ける。Exclusive の実行スレッドはディスパッチャへの完了を
   Drop（`DoneOnDrop`）で送るので、`run_job` の外側（完了通知など）が panic してもレーンは塞がらない。
   前提はビルドが `panic = "unwind"`（Cargo.toml に `[profile]` の `panic` 指定が無い既定）であること。
+  **受け止められるのは `execute()` から Rust の呼び出しだけで戻ってくる panic に限る。** COM / Win32 の
+  コールバック（`IFileOperationProgressSink` の実装など、`extern "system"` の vtable の内側）で起きた
+  panic は境界を越えられずプロセスごと abort する。
+  テストでは `CapturingFileOperationNotifier` が panic 由来の完了を見つけると `wait_*` で落とす——
+  ジョブ内の `assert!` や mock のガード `panic!` が `is_err()` だけを見るテストで「期待どおりの失敗」に
+  化けないため。panic を期待するテストは `accept_job_panics()` で作る。
   なお結果を専用メッセージで運ぶ `CompletionRoute::Dedicated` のジョブは、panic すると専用メッセージが
   出ないため UI の待ち状態（読み込み中など）は残る。
 - `list_jobs()` は**未完了ジョブ（待機中・実行中の両方）**を `JobDescriptor`

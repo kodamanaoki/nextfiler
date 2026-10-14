@@ -19,7 +19,10 @@ struct PanickingJob {
 }
 
 enum Payload {
+    /// 書式引数つき。ペイロードは `String` になる。
     Text(&'static str),
+    /// 書式引数なしのリテラル。ペイロードは `&'static str` になる。
+    Literal,
     NonString,
 }
 
@@ -35,6 +38,7 @@ impl FileJob for PanickingJob {
     fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
         match self.payload {
             Payload::Text(text) => panic!("{text}"),
+            Payload::Literal => panic!("boom literal"),
             Payload::NonString => std::panic::panic_any(42_u32),
         }
     }
@@ -75,7 +79,7 @@ fn completion_of(notifier: &CapturingFileOperationNotifier, op_type: usize) -> R
 /// registry から消える。受け止めないとスレッドごと死んで完了通知が来ない。
 #[test]
 fn concurrent_job_panic_completes_with_internal_error() {
-    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let notifier = Arc::new(CapturingFileOperationNotifier::accept_job_panics());
     let manager = JobManager::new(notifier.clone());
 
     let id = manager.submit(Box::new(PanickingJob {
@@ -101,7 +105,7 @@ fn concurrent_job_panic_completes_with_internal_error() {
 /// ディスパッチャへの完了が飛ぶと、後続は始まらずに待ちがタイムアウトする。
 #[test]
 fn exclusive_job_panic_completes_and_does_not_stall_the_lane() {
-    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let notifier = Arc::new(CapturingFileOperationNotifier::accept_job_panics());
     let manager = JobManager::new(notifier.clone());
 
     manager.submit(Box::new(PanickingJob {
@@ -130,7 +134,7 @@ fn exclusive_job_panic_completes_and_does_not_stall_the_lane() {
 /// `panic_any` で文字列でないものを載せても、固定の文言で失敗として終わる。
 #[test]
 fn panic_with_non_string_payload_still_completes() {
-    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let notifier = Arc::new(CapturingFileOperationNotifier::accept_job_panics());
     let manager = JobManager::new(notifier.clone());
 
     manager.submit(Box::new(PanickingJob {
@@ -196,4 +200,41 @@ fn dispatcher_releases_lane_even_if_run_job_itself_panics() {
     inner.wait_for_completion(file_op::MOVE_ITEMS);
 
     assert_eq!(completion_of(&inner, file_op::MOVE_ITEMS), Ok(()));
+}
+
+/// 書式引数の無い `panic!("…")` はペイロードが `&'static str` になる。その文言も拾う。
+/// 拾えないと利用者のダイアログもログも `<non-string panic payload>` になる。
+#[test]
+fn literal_panic_message_is_carried() {
+    let notifier = Arc::new(CapturingFileOperationNotifier::accept_job_panics());
+    let manager = JobManager::new(notifier.clone());
+
+    manager.submit(Box::new(PanickingJob {
+        lane: JobLane::Exclusive,
+        op_type: file_op::COPY_ITEMS,
+        payload: Payload::Literal,
+    }));
+    notifier.wait_for_completion(file_op::COPY_ITEMS);
+
+    let error = completion_of(&notifier, file_op::COPY_ITEMS).expect_err("panic は失敗で終わる");
+    assert!(
+        error.contains("boom literal"),
+        "リテラルの panic の文言を含むこと: {error}"
+    );
+}
+
+/// 許可していないテストでジョブが panic したら、`is_err()` で緑にならず待ちで落ちる。
+/// ジョブ内の `assert!` や mock のガード `panic!` を「期待どおりの失敗」と取り違えないための関門。
+#[test]
+#[should_panic(expected = "ジョブが panic した")]
+fn unexpected_job_panic_fails_the_wait() {
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let manager = JobManager::new(notifier.clone());
+
+    manager.submit(Box::new(PanickingJob {
+        lane: JobLane::Exclusive,
+        op_type: file_op::COPY_ITEMS,
+        payload: Payload::Text("guard in a mock"),
+    }));
+    notifier.wait_for_completion(file_op::COPY_ITEMS);
 }

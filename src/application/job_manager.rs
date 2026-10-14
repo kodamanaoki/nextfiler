@@ -2348,6 +2348,9 @@ impl JobManager {
         // ディスパッチャへの完了が届かず以後のファイル操作が再起動まで始まらない。
         // `AssertUnwindSafe` は `ctx` の `RefCell` のため。panic 後に読むのはジョブが
         // 書き終えた実績だけで、書きかけの借用は unwind で解放済み。
+        // COM / Win32 のコールバック（progress sink など `extern "system"` の内側）で起きた
+        // panic はここまで戻らずプロセスごと abort する——受け止められるのは Rust の呼び出し
+        // だけで戻ってくる panic に限る。
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.execute(&ctx)))
             .unwrap_or_else(|payload| {
                 let message = panic_message(payload.as_ref());
@@ -2357,7 +2360,7 @@ impl JobManager {
                 );
                 Err(AppError::InternalError(
                     crate::domain::error::ErrorDetail::key_with(
-                        "error-detail-job-panicked",
+                        JOB_PANICKED_KEY,
                         vec![("message", message)],
                     ),
                 ))
@@ -2415,6 +2418,10 @@ struct Pending {
     job: Box<dyn FileJob>,
     keys: Vec<ResourceKey>,
 }
+
+/// ジョブ本体の panic を変えた `InternalError` の文言キー（#2626）。テストの通知器が
+/// 「panic 由来の失敗」を見分けるのにも使う（`CapturingFileOperationNotifier`）。
+pub(crate) const JOB_PANICKED_KEY: &str = "error-detail-job-panicked";
 
 /// panic のペイロードから文言を取り出す（#2626）。`panic!("…")` は `&str` か `String` を
 /// 載せるが、`panic_any` は任意の型を載せうるので、読めないときは型が分からない旨だけ返す。
