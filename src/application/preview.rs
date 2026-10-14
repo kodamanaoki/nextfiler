@@ -397,6 +397,23 @@ pub struct PreviewMeta {
     pub reason: MetaReason,
 }
 
+impl PreviewMeta {
+    /// 生成要求から、読めなかったときのフォールバック表示（メタ表示）を組む。
+    ///
+    /// `PreviewJob` の失敗時と、ジョブが panic して結果を返せなかったときの UI 側の代替（#2646）が
+    /// 同じ材料から同じ表示を作るための 1 本。
+    pub fn from_request(request: &PreviewRequest, reason: MetaReason) -> Self {
+        Self {
+            path: request.path.clone(),
+            display_name: request.display_name.clone(),
+            size: request.size,
+            file_type: request.file_type,
+            is_virtual: request.is_virtual,
+            reason,
+        }
+    }
+}
+
 /// プレビュー解決結果。`PreviewJob` が [`crate::application::job_manager::PreviewReadyPayload`]
 /// に載せて UI スレッドへ運ぶ。すべて `Send`（画像は所有ハンドル、他は値）。
 ///

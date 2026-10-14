@@ -959,6 +959,7 @@ op-compare-content-title = Comparing contents
 op-fetch-for-diff-title = Fetching files for the diff tool
 op-fetch-for-edit-title = Fetching a file for editing
 op-edit-write-back-title = Uploading an edited file
+op-resolve-shortcut-title = Open shortcut
 
 dialog-property-title = Change Attributes: {$filename}
 dialog-property-readonly = Read-only

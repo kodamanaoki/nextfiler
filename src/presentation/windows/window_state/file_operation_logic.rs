@@ -43,6 +43,11 @@ impl FileOperationLogic {
             op::CREATE_SHORTCUTS => crate::fl!("cmd-create-shortcut"),
             op::CREATE_LINKS => crate::fl!("cmd-create-link"),
             op::UNBLOCK_ITEMS => crate::fl!("op-unblock"),
+            // 専用経路のジョブが panic したときの失敗通知の題名（#2646）。通知を出す種別だけ。
+            op::FOLDER_SIZE => crate::fl!("cmd-folder-size"),
+            op::RESOLVE_DUPLICATE_NAME => crate::fl!("op-duplicate-title"),
+            op::METADATA_SCAN => crate::fl!("cmd-mark-pattern"),
+            op::RESOLVE_SHORTCUT => crate::fl!("op-resolve-shortcut-title"),
             _ => crate::fl!("op-unknown", op_type = (op_type as i32)),
         }
     }
@@ -97,6 +102,10 @@ mod tests {
             (op::CREATE_SHORTCUTS, "cmd-create-shortcut"),
             (op::CREATE_LINKS, "cmd-create-link"),
             (op::UNBLOCK_ITEMS, "op-unblock"),
+            (op::FOLDER_SIZE, "cmd-folder-size"),
+            (op::RESOLVE_DUPLICATE_NAME, "op-duplicate-title"),
+            (op::METADATA_SCAN, "cmd-mark-pattern"),
+            (op::RESOLVE_SHORTCUT, "op-resolve-shortcut-title"),
         ];
 
         for (op_type, expected_key) in test_cases {

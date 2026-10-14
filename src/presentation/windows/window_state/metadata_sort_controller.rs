@@ -490,6 +490,9 @@ mod tests {
         checked: Arc<std::sync::Mutex<Vec<i32>>>,
         /// モックの呼び出し記録（`invalidate` など）。
         calls: Arc<std::sync::Mutex<Vec<String>>>,
+        /// モックに最後に立てられたプレースホルダー。
+        placeholder:
+            Arc<std::sync::Mutex<crate::presentation::itemviews::item_list_view::ViewPlaceholder>>,
     }
 
     impl Fixture {
@@ -501,6 +504,7 @@ mod tests {
             let cells = mock.cell_texts.clone();
             let checked = mock.checked_indices.clone();
             let calls = mock.calls.clone();
+            let placeholder = mock.placeholder.clone();
             state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
             let probe = ScanProbe::new(titles, gated);
             attach_scan_probe(&mut state, &probe);
@@ -513,6 +517,7 @@ mod tests {
                 cells,
                 checked,
                 calls,
+                placeholder,
             }
         }
 
@@ -685,6 +690,64 @@ mod tests {
             f.probe.take_done().is_empty(),
             "取り消された走査は通知しない"
         );
+    }
+
+    /// メタデータ条件のフィルターで可視 0 件のまま走査ジョブが panic すると（#2646）、一覧の
+    /// 「メタデータを読み込み中」を失敗表示へ切り替える。走査は再投入しない。
+    ///
+    /// 落ちる条件: panic の完了で `metadata_scan` を外すだけにする——「読み込み中」はキーに
+    /// `Unscanned` が残るかで決まるので、完了しない待ち表示が残る（PR#2654 レビュー P2）。
+    #[test]
+    fn metadata_scan_panic_turns_filter_wait_into_error() {
+        use crate::presentation::itemviews::item_list_view::ViewPlaceholder;
+        use crate::presentation::windows::file_operation_notifier::CompletePayload;
+        use crate::presentation::windows::window_state::FileOperationController;
+        let mut f = Fixture::new(
+            vec![file("a.txt", 10), file("b.txt", 20), file("c.txt", 30)],
+            &[],
+            true,
+        );
+        hold(&mut f, "title:a");
+        let job = f.tab().metadata_scan.expect("前提: 走査が飛行中");
+        assert!(
+            f.model
+                .borrow()
+                .as_deref()
+                .is_some_and(|m| m.filter_awaits_metadata()),
+            "前提: フィルターが未走査の項目を待っている"
+        );
+
+        FileOperationController::handle_file_op_complete(
+            &mut f.state,
+            HWND::default(),
+            CompletePayload {
+                job_id: job,
+                op_type: crate::application::job_manager::file_op::METADATA_SCAN,
+                result: Err(crate::domain::error::AppError::InternalError(
+                    crate::domain::error::ErrorDetail::key_with(
+                        crate::application::job_manager::JOB_PANICKED_KEY,
+                        vec![("message", "boom".to_string())],
+                    ),
+                )),
+                transfer_undo: None,
+                transfer_report: None,
+            },
+        );
+
+        assert_eq!(f.tab().metadata_scan, None, "待ちを外し、再投入しない");
+        assert!(
+            matches!(
+                &*f.placeholder.lock().unwrap(),
+                ViewPlaceholder::Error { key, .. }
+                    if *key == crate::domain::error::AppError::InternalError(
+                        crate::domain::error::ErrorDetail::Raw(String::new())
+                    )
+                    .message_key()
+            ),
+            "読み込み中を失敗表示へ切り替える"
+        );
+        f.probe.open_gate();
+        wait_until_jobs_idle(&f.state);
     }
 
     /// `title:` フィルター中に走査が完了すると、一致する項目だけが可視になる（走査前は全件隠れる）。

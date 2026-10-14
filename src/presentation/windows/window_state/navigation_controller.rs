@@ -1797,8 +1797,11 @@ impl NavigationController {
         // 旧ジョブの逐次表示追跡を破棄する。新ジョブの partial は別 job_id で初回バッチ扱い
         // となり、モデルを差し替えてから逐次 append される (#533)。
         tab.streaming_listing = None;
+        // 要求パスを控える（ジョブが panic したときの失敗版に要る, #2646）。
+        let requested_path = req.path.clone();
         if let Some(job_id) = jm.request_list_directory(req, pane_index) {
             tab.in_flight_listing = Some(job_id);
+            tab.in_flight_listing_path = Some((job_id, requested_path));
             // 投入できたときだけ通知する。ジョブが作られなければ列挙は始まらず、
             // 「読み込み中」が消えないまま残ってしまう。
             if moves_elsewhere && let Some(lv) = &tab.list_view {

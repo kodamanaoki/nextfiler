@@ -224,7 +224,7 @@ pub struct CascadeInbox {
 }
 
 impl CascadeInbox {
-    fn new(main: HWND) -> Self {
+    pub(super) fn new(main: HWND) -> Self {
         Self {
             main,
             inner: RefCell::new(Inner::default()),

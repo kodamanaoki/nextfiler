@@ -4036,14 +4036,7 @@ impl FileJob for PreviewJob {
                 _ => crate::application::preview::MetaReason::DecodeFailed,
             };
             crate::application::preview::PreviewResult::Meta(
-                crate::application::preview::PreviewMeta {
-                    path: self.request.path.clone(),
-                    display_name: self.request.display_name.clone(),
-                    size: self.request.size,
-                    file_type: self.request.file_type,
-                    is_virtual: self.request.is_virtual,
-                    reason,
-                },
+                crate::application::preview::PreviewMeta::from_request(&self.request, reason),
             )
         });
         // 解決後の二度目のキャンセル確認。長い読み取り/デコードの後に選択が移動した結果を捨てる。

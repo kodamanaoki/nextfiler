@@ -1,5 +1,6 @@
 mod context;
 mod copy_dir_tree;
+mod dedicated_panic;
 pub(super) mod filtered_delete;
 mod folder_registration;
 mod operations;
@@ -221,7 +222,34 @@ impl FileOperationController {
         //
         // どの操作種別がどちら扱いかは `define_file_ops!`（application 層）が定数と同じ入力から
         // 宣言する。ここに列挙を持たないので、新しいジョブを足したときの載せ忘れは起きない。
+        //
+        // ただし**ジョブ本体が panic した**ときだけは、専用メッセージが出ないので待ちが誰にも
+        // 外されない（`in_flight_listing` などが残る, #2646）。そのときも汎用経路へは載せない。
+        // 種別ごとの解き方は `release_dedicated_wait` が持ち、Dedicated の全種別が腕を持つことは
+        // テストで表明する。作り直せる種別は専用メッセージの失敗版を投函し、作り直せない種別は
+        // そこで待ちを直接外す。panic 以外の `Err`（キャンセル等）と `Ok` は従来どおり何もしない。
         if file_op::completion_route(op_type) == CompletionRoute::Dedicated {
+            if let Err(err) = &result
+                && crate::application::job_manager::is_job_panic(err)
+            {
+                match Self::release_dedicated_wait(state, job_id, op_type, err) {
+                    Some(release) => {
+                        if let Some(message) = release.post {
+                            crate::presentation::windows::main_window::app_message::post_app_message(
+                                window, message,
+                            );
+                        }
+                        if release.notify {
+                            Self::handle_error(window, op_type, err);
+                        }
+                    }
+                    None => log::warn!(
+                        "job {} (op_type={op_type}) panicked but no panic release is defined; \
+                         its UI wait is not released",
+                        job_id.to_raw()
+                    ),
+                }
+            }
             return;
         }
 
@@ -1653,7 +1681,7 @@ mod tests {
         }
     }
 
-    fn setup_test_state() -> (WindowState, Arc<MockDialogService>, Arc<MockFileSystem>) {
+    pub(super) fn setup_test_state() -> (WindowState, Arc<MockDialogService>, Arc<MockFileSystem>) {
         let dialog_service = Arc::new(MockDialogService::new());
         let file_system = Arc::new(MockFileSystem::new(vec![]));
         let history_manager = Arc::new(HistoryManager::new());
