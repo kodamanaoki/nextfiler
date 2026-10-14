@@ -908,3 +908,127 @@ fn create_then_verify_round_trip() {
         );
     }
 }
+
+/// 途中・末尾がリンクの行は辿らずに「場所を解決できません」（#2634）。リンクは字面が素直でも
+/// 基準のフォルダーの外を指しうる。中身を透過的に読める reparse（重複除去）は実体として読む。
+///
+/// 落ちる条件: リンクの判定を外す（全部 Match）／属性だけで判定する（SFTP 型の `Symlink` +
+/// 属性 0 が Match）／透過 tag まで弾く（`dedup.txt` が Unresolvable）。
+#[test]
+fn verify_does_not_follow_links_inside_the_base() {
+    const REPARSE: u32 = 0x400;
+    let sums = [
+        sums_line(HashAlgorithm::Sha256, b"abc", "a.txt"),
+        sums_line(HashAlgorithm::Sha256, b"abc", "link/x.txt"),
+        sums_line(HashAlgorithm::Sha256, b"abc", "link.txt"),
+        sums_line(HashAlgorithm::Sha256, b"abc", "sftp_link.txt"),
+        sums_line(HashAlgorithm::Sha256, b"abc", "dedup.txt"),
+    ]
+    .concat();
+    let fs = mock_with_files(&[("a.txt", b"abc"), ("sums.sha256", sums.as_bytes())]);
+    let item = |name: &str, file_type: FileType, attributes: u32, tag: u32| {
+        FileItem::new(name.to_string(), path(name), file_type, 3, None, attributes)
+            .with_reparse_tag(tag)
+    };
+    fs.set_directory_listing(
+        PathBuf::from(DIR),
+        vec![
+            file_item(DIR, "a.txt", 3),
+            file_item(DIR, "sums.sha256", sums.len() as u64),
+            // ローカルのジャンクションは `Directory` + reparse 属性で列挙される。
+            item("link", FileType::Directory, REPARSE | 0x10, 0xA000_0003),
+            item("link.txt", FileType::Symlink, REPARSE | 0x20, 0xA000_000C),
+            // SFTP / FTP のリンクは `Symlink` + 属性 0。
+            item("sftp_link.txt", FileType::Symlink, 0, 0),
+            item("dedup.txt", FileType::File, REPARSE | 0x20, 0x8000_0013),
+        ],
+    );
+    // 辿れば一致してしまう中身を置いておく。
+    fs.set_directory_listing(
+        PathBuf::from("C:/work/link"),
+        vec![file_item("C:/work/link", "x.txt", 3)],
+    );
+    for p in [
+        "C:/work/link/x.txt",
+        "C:/work/link.txt",
+        "C:/work/sftp_link.txt",
+        "C:/work/dedup.txt",
+    ] {
+        fs.set_read_data(PathBuf::from(p), b"abc".to_vec());
+    }
+
+    let (job, outcome) = verify_job(fs.clone(), vec![target("sums.sha256", sums.len() as u64)]);
+    run(&job).unwrap();
+    assert_eq!(
+        verdicts(&outcome),
+        vec![
+            ChecksumVerdict::Match,
+            ChecksumVerdict::Unresolvable,
+            ChecksumVerdict::Unresolvable,
+            ChecksumVerdict::Unresolvable,
+            ChecksumVerdict::Match,
+        ]
+    );
+    let listed_link = fs.get_calls().iter().any(|c| {
+        matches!(c, CallLog::ListDirectory(p) if p.as_path() == std::path::Path::new("C:/work/link"))
+    });
+    assert!(!listed_link, "リンクのフォルダーへ降りない");
+    for p in [
+        "C:/work/link/x.txt",
+        "C:/work/link.txt",
+        "C:/work/sftp_link.txt",
+    ] {
+        assert_eq!(open_reads(&fs, &PathBuf::from(p)), 0, "{p} を読まない");
+    }
+}
+
+/// 本物のローカル FS で、ジャンクション（と、作れる環境ならファイルのシンボリックリンク）の
+/// 先にある基準の外のファイルを読まない（#2634）。モックの属性ではなく、列挙が実際にリンクを
+/// そう返すかまで含めて確かめる。
+///
+/// 落ちる条件: ローカルの一覧がリンクを返す形に対してガードが効かない（`j/a.txt` が Match）。
+#[test]
+fn verify_does_not_follow_a_real_junction_or_symlink() {
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+    use crate::tests::links::{make_junction, try_file_symlink};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let base = tmp.path().join("base");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&base).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("a.txt"), b"abc").unwrap();
+    std::fs::write(base.join("own.txt"), b"abc").unwrap();
+    make_junction(&base.join("j"), &outside);
+    let has_symlink = try_file_symlink(&base.join("s.txt"), &outside.join("a.txt"));
+
+    let mut lines = vec![
+        sums_line(HashAlgorithm::Sha256, b"abc", "own.txt"),
+        sums_line(HashAlgorithm::Sha256, b"abc", "j/a.txt"),
+    ];
+    if has_symlink {
+        lines.push(sums_line(HashAlgorithm::Sha256, b"abc", "s.txt"));
+    }
+    let sums = lines.concat();
+    std::fs::write(base.join("sums.sha256"), sums.as_bytes()).unwrap();
+
+    let outcome = Arc::new(Mutex::new(ChecksumVerifyOutcome::default()));
+    let job = VerifyChecksumJob {
+        sources: vec![HashTarget {
+            path: base.join("sums.sha256"),
+            name: "sums.sha256".to_string(),
+            size: sums.len() as u64,
+        }],
+        fs: Arc::new(LocalFileSystem::new()),
+        base_dir: base.clone(),
+        ansi: crate::application::preview::TextEncoding::Windows1252,
+        outcome: outcome.clone(),
+    };
+    run(&job).unwrap();
+
+    let mut expected = vec![ChecksumVerdict::Match, ChecksumVerdict::Unresolvable];
+    if has_symlink {
+        expected.push(ChecksumVerdict::Unresolvable);
+    }
+    assert_eq!(verdicts(&outcome), expected);
+}

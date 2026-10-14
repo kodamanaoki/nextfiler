@@ -2269,6 +2269,7 @@ checksum-create-mode-per-file = ファイルごとに作る(&E)
 checksum-create-name-label = ファイル名(&N):
 toast-checksum-no-files = 対象のファイルがありません（フォルダーは対象外です）
 toast-checksum-create-unsupported = このフォルダーにはチェックサムを作成できません
+toast-checksum-create-link = リンクは対象にできません: {$name}
 toast-checksum-verify-unsupported = この場所ではチェックサムファイルで検証できません
 toast-checksum-created = {$count} 個のチェックサムファイルを作成しました
 # SFV は「;」で始まる行をコメントとして読み飛ばす（#1391）。トーストは約 27 文字で切れるので短く。

@@ -10,6 +10,13 @@
 //! 検証はチェックサムに書かれた名前を、基準フォルダーから**1 セグメントずつ一覧の名前キー
 //! 照合**で降りて実体のパスへ解決する（`join_child` で合成しない）。
 //!
+//! # リンクを辿らない
+//!
+//! 絶対パスと `..` の行は字面で断る（`split_relative_entry`）が、字面が素直でも途中や末尾が
+//! リンク（ジャンクション・シンボリックリンク等）なら基準のフォルダーの外を指しうる。
+//! 解決の途中・末尾とも、リンクに当たったら辿らずに「場所を解決できません」とする（#2634）。
+//! 判定は `DirEntry::is_link`（重複除去など中身を透過的に読める reparse は実体として読む）。
+//!
 //! # 作成は排他的な新規作成を保証できる FS だけ
 //!
 //! 作成は `WritableFileSystem::supports_exclusive_create` が真の FS（既存を変えずに作れる
@@ -270,6 +277,8 @@ enum Resolution {
     },
     Missing,
     Ambiguous,
+    /// 途中か末尾がリンク。辿ると基準のフォルダーの外へ出うる。
+    Link,
     Unreadable(String),
 }
 
@@ -359,6 +368,9 @@ impl VerifyChecksumJob {
             let Some(entry) = pick_candidate(candidates, segment) else {
                 return Resolution::Ambiguous;
             };
+            if entry.is_link {
+                return Resolution::Link;
+            }
             let last = i + 1 == segments.len();
             match (last, entry.is_file) {
                 (true, true) => {
@@ -444,6 +456,7 @@ impl VerifyChecksumJob {
                     }
                     Resolution::Missing => Slot::Done(ChecksumVerdict::Missing),
                     Resolution::Ambiguous => Slot::Done(ChecksumVerdict::Ambiguous),
+                    Resolution::Link => Slot::Done(ChecksumVerdict::Unresolvable),
                     Resolution::Unreadable(message) => {
                         Slot::Done(ChecksumVerdict::Unreadable(message))
                     }
