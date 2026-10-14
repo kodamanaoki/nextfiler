@@ -54,6 +54,8 @@ pub(crate) struct DirEntry {
     ///
     /// 属性ビットとドメインの種別を両方見る。SFTP / FTP はリンクを `FileType::Symlink` +
     /// `attributes = 0` で返すので、属性だけでは素通りする（重複検索の走査と同じ規則）。
+    /// 名前代理（ジャンクション・シンボリックリンク）に限らず、中身を透過的に読めない reparse
+    /// （HSM・DFS・AppExecLink 等）も含む——他の走査が「辿らない」とする範囲と同じ。
     /// 中身を透過的に読める tag（重複除去など）は実体なのでリンクとしない（#2402）。
     pub(crate) is_link: bool,
 }

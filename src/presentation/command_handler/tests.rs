@@ -2717,6 +2717,48 @@ fn create_checksum_refuses_a_fs_without_exclusive_create() {
     assert!(ChecksumController::create_modal(&setup.state, 0).is_err());
 }
 
+/// 作成: ファイルのリンクを含む選択は名前つきで断る（#2634）。検証はリンクを辿らないので、
+/// リンク先をハッシュした行は自分で検証できない。重複除去（透過 reparse）は実体として受け付ける。
+///
+/// 落ちる条件: 作成側にリンクの判定が無い（どれも Ok）／属性だけで判定する（SFTP 型の
+/// `Symlink` + 属性 0 が Ok）／透過 tag まで断る（重複除去が Err）。
+#[test]
+fn create_checksum_refuses_file_links() {
+    use crate::presentation::windows::window_state::ChecksumController;
+
+    let link = |name: &str, file_type: FileType, attributes: u32, tag: u32| {
+        FileItem::new(
+            name.to_string(),
+            std::path::PathBuf::from(format!(r"C:\test_dir\{name}")),
+            file_type,
+            3,
+            None,
+            attributes,
+        )
+        .with_reparse_tag(tag)
+    };
+    let cases = [
+        (link("s.txt", FileType::Symlink, 0x420, 0xA000_000C), false),
+        (link("sftp.txt", FileType::Symlink, 0, 0), false),
+        (link("dedup.txt", FileType::File, 0x420, 0x8000_0013), true),
+    ];
+    for (item, accepted) in cases {
+        let name = item.name.clone();
+        let mut setup = TestSetup::new();
+        attach_checked_items(&mut setup, vec![verify_file("a.bin", 3), item], &[0, 1]);
+        let result = ChecksumController::create_modal(&setup.state, 0);
+        assert_eq!(result.is_ok(), accepted, "{name}");
+        // ほかの断り（書けない場所など）と取り違えず、リンクの名前を添えていること。
+        if let Err(message) = result {
+            assert_eq!(
+                message,
+                crate::fl!("toast-checksum-create-link", name = name.as_str()),
+                "{name}"
+            );
+        }
+    }
+}
+
 /// 検証: id がコントローラーへ届き、ジョブが現在地を基準に解決して、完了待ちに載る。
 #[test]
 fn verify_checksum_submits_a_job_resolving_against_the_current_folder() {

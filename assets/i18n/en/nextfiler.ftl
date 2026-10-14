@@ -2281,6 +2281,7 @@ checksum-create-mode-per-file = One file per file(&E)
 checksum-create-name-label = File name(&N):
 toast-checksum-no-files = No files selected (folders are not included)
 toast-checksum-create-unsupported = Checksums can't be created in this folder
+toast-checksum-create-link = Links can't be included: {$name}
 toast-checksum-verify-unsupported = Cannot verify with a checksum file in this location
 toast-checksum-created = Created {$count} checksum file(s)
 toast-checksum-sfv-unrepresentable = SFV cannot store names starting with ";"

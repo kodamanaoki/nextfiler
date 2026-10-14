@@ -88,6 +88,22 @@ impl ChecksumController {
         if items.is_empty() {
             return Err(crate::fl!("toast-checksum-no-files"));
         }
+        // ファイルのリンク（シンボリックリンク・SFTP / FTP のリンク・opaque な reparse）は断る。
+        // 検証はリンクを辿らない（#2634）ので、リンク先をハッシュした行を書くと、自分で作った
+        // チェックサムが自分で検証できず「場所を解決できません」になる。黙って落とすと
+        // 「全部確かめたつもりで一部しか見ていない」成果物になるので、全体を名前つきで断る。
+        // フォルダーのリンク（ジャンクション等）は `collect_targets` がフォルダーとして落とす。
+        if let Some(link) = state.ui.pane_manager.panes[pane_index]
+            .get_selected_file_items()
+            .into_iter()
+            .find(|item| {
+                !item.is_dir()
+                    && (item.file_type == crate::domain::file_system::FileType::Symlink
+                        || item.is_opaque_reparse_point())
+            })
+        {
+            return Err(crate::fl!("toast-checksum-create-link", name = link.name));
+        }
         let current = state.ui.pane_manager.panes[pane_index]
             .get_current_path()
             .clone();
