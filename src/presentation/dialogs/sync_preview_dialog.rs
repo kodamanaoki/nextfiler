@@ -545,6 +545,7 @@ mod tests {
 
     #[test]
     fn rows_distinguish_new_copies_from_overwrites() {
+        crate::tests::i18n::init_i18n();
         // 「上書き」と「新規」が同じ表示だと、消えるデータがあるかを読み取れない。
         let rows = preview_rows(&plan());
         assert_ne!(rows[1][0], rows[2][0]);
@@ -555,6 +556,7 @@ mod tests {
 
     #[test]
     fn size_column_shows_folders_as_such() {
+        crate::tests::i18n::init_i18n();
         // ディレクトリのサイズは常に 0。`0 B` と出すと空フォルダーに見える。
         let rows = preview_rows(&plan());
         assert_eq!(rows[1][2], format_size(2048));

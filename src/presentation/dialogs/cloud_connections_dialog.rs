@@ -653,6 +653,7 @@ mod tests {
 
     #[test]
     fn test_service_name_dropbox_and_box_not_other() {
+        crate::tests::i18n::init_i18n();
         let other = crate::fl!("cloud-connections-service-other");
         // 以前 "other" に落ちていた Dropbox/Box が固有名になること。
         assert_ne!(service_name("https://www.dropbox.com/home/Work"), other);

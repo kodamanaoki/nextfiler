@@ -574,6 +574,7 @@ mod tests {
     /// タブバーだけが手放した接続先を指したまま残る。
     #[test]
     fn a_relocated_background_tab_reports_its_new_name() {
+        crate::tests::i18n::init_i18n();
         let mut state = create_test_state();
         let background = state.ui.pane_manager.panes[0].add_tab(sftp("nas.local", 22));
         open_tab_on(

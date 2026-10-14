@@ -2726,6 +2726,7 @@ fn create_checksum_refuses_a_fs_without_exclusive_create() {
 fn create_checksum_refuses_file_links() {
     use crate::presentation::windows::window_state::ChecksumController;
 
+    crate::tests::i18n::init_i18n();
     let link = |name: &str, file_type: FileType, attributes: u32, tag: u32| {
         FileItem::new(
             name.to_string(),

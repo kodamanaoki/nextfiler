@@ -1197,6 +1197,7 @@ mod tests {
 
     #[test]
     fn the_primary_button_says_what_it_does() {
+        crate::tests::i18n::init_i18n();
         // 実機で確認した指摘: 3〜4 択のダイアログで既定ラベルの「OK」だと、押した結果が
         // 伝わらない。主ボタンは「上書き」であること。
         let primary = button_label(crate::presentation::constants::id::ID_OK);

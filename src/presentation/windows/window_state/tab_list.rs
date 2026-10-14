@@ -270,6 +270,7 @@ mod tests {
     /// 後ろに続く。1 ペインのときは接頭辞が付かない。
     #[test]
     fn the_other_pane_follows_with_its_visible_tab_first() {
+        crate::tests::i18n::init_i18n();
         let mut state = create_test_state();
 
         // 1 ペイン: 接頭辞は付かない。
@@ -319,6 +320,7 @@ mod tests {
     /// 閉じたタブの記録は末尾に、新しい順で並ぶ。ラベルは「閉じたタブ: 名前  —  パス」の形。
     #[test]
     fn closed_tabs_come_last_newest_first() {
+        crate::tests::i18n::init_i18n();
         let mut state = create_test_state();
         state.ui.pane_manager.panes[0].add_tab(vpath(r"D:\one"));
         state.ui.pane_manager.panes[0].add_tab(vpath(r"D:\two"));

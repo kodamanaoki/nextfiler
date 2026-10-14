@@ -9790,6 +9790,7 @@ mod tests {
     fn plan_shortcuts_numbers_around_existing_and_planned() {
         use crate::tests::mocks::MockFileSystem;
 
+        crate::tests::i18n::init_i18n();
         // 接尾辞は i18n（`shortcut-name-suffix`）由来なので、期待値も同じ値から組む。
         let suffix = crate::fl!("shortcut-name-suffix");
         let existing = format!("C:\\dir\\a.txt{suffix}.lnk");
@@ -10895,6 +10896,7 @@ mod tests {
     fn plan_shortcuts_skips_parent_entry_and_non_local_targets() {
         use crate::tests::mocks::MockFileSystem;
 
+        crate::tests::i18n::init_i18n();
         let fs = MockFileSystem::new(vec![]);
         let targets = vec![
             (PathBuf::from("C:\\"), "..".to_string()),
@@ -13301,6 +13303,7 @@ mod tests {
         use crate::tests::mocks::MockFileSystem;
         use std::sync::Arc;
 
+        crate::tests::i18n::init_i18n();
         let local = Arc::new(MockFileSystem::new(vec![]));
         let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
             local.clone(),
@@ -13471,6 +13474,7 @@ mod tests {
         use crate::tests::mocks::MockFileSystem;
         use std::sync::Arc;
 
+        crate::tests::i18n::init_i18n();
         let local = Arc::new(MockFileSystem::new(vec![]));
         let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
             local,
@@ -13515,6 +13519,7 @@ mod tests {
         use crate::tests::mocks::MockFileSystem;
         use std::sync::Arc;
 
+        crate::tests::i18n::init_i18n();
         let local = Arc::new(MockFileSystem::new(vec![]));
         let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
             local.clone(),
@@ -13561,6 +13566,7 @@ mod tests {
         use crate::tests::mocks::MockFileSystem;
         use std::sync::Arc;
 
+        crate::tests::i18n::init_i18n();
         let local = Arc::new(MockFileSystem::new(vec![]));
         let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
             local,
@@ -15752,6 +15758,7 @@ mod tests {
     fn deleting_from_the_synced_listing_is_refused_without_a_confirm() {
         use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
 
+        crate::tests::i18n::init_i18n();
         let refused = crate::fl!("error-synced-root-not-deletable");
         for permanent in [false, true] {
             let (mut state, _local, dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
@@ -15804,6 +15811,7 @@ mod tests {
     fn moving_from_the_synced_listing_is_refused() {
         use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
 
+        crate::tests::i18n::init_i18n();
         let refused = crate::fl!("error-synced-root-not-movable");
         for is_move in [true, false] {
             // 転送（コピー / 移動）。
@@ -15892,6 +15900,7 @@ mod tests {
     /// **落ちる条件**: `record_row_refusal` が `sync://` を見ない（改名が同期ルートそのものへ届く）。
     #[test]
     fn renaming_a_synced_row_is_refused() {
+        crate::tests::i18n::init_i18n();
         let (mut state, _local, _dialogs) = synced_listing_state(&[SYNC_ROOT_A]);
         assert_eq!(
             FileOperationController::rename_target(&mut state).err(),

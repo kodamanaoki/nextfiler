@@ -719,6 +719,7 @@ mod tests {
     /// 取り違えたらバケットが変わるようにしてある。
     #[test]
     fn created_grouping_uses_created_not_modified() {
+        crate::tests::i18n::init_i18n();
         // 更新日時は「今日」、作成日時は「昨日」。
         let item = file("a.txt", 1, at(2026, 8, 5)).with_created(at(2026, 8, 4));
         assert_eq!(
@@ -741,6 +742,7 @@ mod tests {
     /// 作成日時を供給しない FS では、全件が「不明」の 1 グループになること（#1500）。
     #[test]
     fn created_grouping_falls_into_unknown_when_unsupplied() {
+        crate::tests::i18n::init_i18n();
         let items = [file("a.txt", 1, at(2026, 8, 5)), file("b.txt", 1, None)];
         assert!(items.iter().all(|i| i.created.is_none()));
         let g = group_all(&items, SortRole::CreatedTime, false);
@@ -870,6 +872,7 @@ mod tests {
     /// 降順でグループの並びを反転しても、値なしグループは末尾に残る。
     #[test]
     fn metadata_none_group_stays_last_in_both_directions() {
+        crate::tests::i18n::init_i18n();
         let items = files(3);
         let metas = [Some(sv(paged(1))), None, Some(sv(paged(500)))];
         let asc = group_meta(&items, &metas, MetadataField::PageCount, false);
@@ -890,6 +893,7 @@ mod tests {
     /// 値の有無はフィールド単位。タイトルだけの項目は撮影日時では値なし。
     #[test]
     fn date_taken_grouping_is_per_field() {
+        crate::tests::i18n::init_i18n();
         let items = files(2);
         let metas = [
             Some(sv(ItemMetadata {
@@ -948,6 +952,7 @@ mod tests {
     /// 帯の上限は含む。
     #[test]
     fn dimensions_bands_include_upper_bound() {
+        crate::tests::i18n::init_i18n();
         let cases = [
             (640, 480, DIMENSIONS_ORDER_SMALL),
             (641, 480, DIMENSIONS_ORDER_MEDIUM),
@@ -985,6 +990,7 @@ mod tests {
 
     #[test]
     fn page_count_bands() {
+        crate::tests::i18n::init_i18n();
         let cases = [
             (1, PAGES_ORDER_ONE),
             (2, PAGES_ORDER_FEW),
@@ -1014,6 +1020,7 @@ mod tests {
     /// メタデータ無し（未走査・走査済みで値なし）のファイルは値なしグループへ入る。
     #[test]
     fn unscanned_items_fall_into_none_group() {
+        crate::tests::i18n::init_i18n();
         let items = vec![file("a", 1, None), file("b", 1, None)];
         for field in MetadataField::ALL {
             let g = group_meta(&items, &[None, None], field, false);
@@ -1030,6 +1037,7 @@ mod tests {
     /// 値グループの後ろへ回る。
     #[test]
     fn folders_get_their_own_group_first_in_both_directions() {
+        crate::tests::i18n::init_i18n();
         let items = vec![dir("d"), file("a", 1, None), file("b", 1, None)];
         let metas = [None, Some(sv(paged(3))), None];
         for descending in [false, true] {

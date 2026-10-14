@@ -607,6 +607,7 @@ mod tests {
             CreateWindowExW, DestroyWindow, HWND_MESSAGE, MoveWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
         };
         use windows::core::w;
+        crate::tests::i18n::init_i18n();
         let parent = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -758,6 +759,7 @@ mod tests {
             CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
         };
         use windows::core::w;
+        crate::tests::i18n::init_i18n();
         let parent = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),

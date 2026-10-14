@@ -1249,6 +1249,7 @@ mod tests {
     /// `on_close` の上書きを外すと 3 つとも落ちる。
     #[test]
     fn closing_from_the_title_bar_requests_cancel_and_keeps_the_window_open() {
+        crate::tests::i18n::init_i18n();
         let dialog = open_multi();
         let _ = take_posted_app_messages();
 
@@ -1287,6 +1288,7 @@ mod tests {
     /// 1 ファイル用も同じであること（`on_close` は 2 つの impl に別々にある）。
     #[test]
     fn a_single_file_dialog_treats_the_title_bar_close_as_cancel_too() {
+        crate::tests::i18n::init_i18n();
         let dialog = open_single();
         let _ = take_posted_app_messages();
 
