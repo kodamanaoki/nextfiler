@@ -2468,6 +2468,7 @@ mod tests {
     /// `flatten-result-name` に載せて返す（`op-unknown` を見るテストと同じ流儀、#1424）。
     #[test]
     fn flatten_only_display_name_uses_base_folder_name() {
+        crate::tests::i18n::init_i18n();
         let flatten_fs = SearchFileSystem::new(
             Arc::new(LocalFileSystem::new()),
             VirtualPath::Physical(PathBuf::from(r"C:\Users\foo")),

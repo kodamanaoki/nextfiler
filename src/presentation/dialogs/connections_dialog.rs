@@ -878,6 +878,7 @@ mod tests {
 
     #[test]
     fn test_row_columns_show_protocol_endpoint_and_status() {
+        crate::tests::i18n::init_i18n();
         let cols = columns_for("sftp", true);
         assert_eq!(cols[0], "SFTP");
         assert_eq!(cols[1], "alice@host.example:2222");
@@ -886,6 +887,7 @@ mod tests {
 
     #[test]
     fn test_row_columns_status_follows_mounted() {
+        crate::tests::i18n::init_i18n();
         // 状態列は「アプリが FS を保持しているか」。取り違えると切断済みを接続中と見せる。
         let connected = columns_for("sftp", true);
         let disconnected = columns_for("sftp", false);

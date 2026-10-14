@@ -1306,6 +1306,7 @@ mod tests {
 
     #[test]
     fn collecting_progress_reveals_the_dialog() {
+        crate::tests::i18n::init_i18n();
         let (mut state, _dialog, _fs) = setup_test_state();
         let job = crate::application::job_manager::JobId::from_raw(1);
         let window = HWND(std::ptr::null_mut());
@@ -6227,6 +6228,7 @@ mod tests {
     /// **落ちる条件**: 対象の要約を進捗ダイアログへ流してしまう実装。
     #[test]
     fn the_progress_dialog_label_shows_the_verb_without_the_target() {
+        crate::tests::i18n::init_i18n();
         let (mut state, _dialog, _fs) = setup_test_state();
         let job_id = crate::application::job_manager::JobId::from_raw(1);
         state.ui.pending_op_labels.insert(
@@ -6366,6 +6368,7 @@ mod tests {
     /// 処理中 3 件なら「（残り 2 件）」が付いて赤くなる。
     #[test]
     fn the_remaining_count_comes_from_the_job_manager_not_the_processing_count() {
+        crate::tests::i18n::init_i18n();
         let (mut state, _dialog, _fs) = setup_test_state();
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),

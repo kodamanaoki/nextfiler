@@ -417,6 +417,7 @@ mod tests {
     #[test]
     fn sfv_unrepresentable_toast_names_the_reason() {
         use crate::application::checksum_file::SfvUnrepresentable::*;
+        crate::tests::i18n::init_i18n();
         assert_eq!(
             sfv_unrepresentable_toast(CommentMark),
             crate::fl!("toast-checksum-sfv-unrepresentable")

@@ -99,6 +99,7 @@ mod tests {
 
     #[test]
     fn summarize_targets_folds_the_rest_into_a_count() {
+        crate::tests::i18n::init_i18n();
         let names = vec![
             "report.txt".to_string(),
             "photo.png".to_string(),
@@ -114,6 +115,7 @@ mod tests {
 
     #[test]
     fn summarize_targets_appends_the_destination() {
+        crate::tests::i18n::init_i18n();
         let names = vec!["report.txt".to_string()];
         let expected = crate::fl!(
             "op-target-to-dest",

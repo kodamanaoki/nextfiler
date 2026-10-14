@@ -2537,6 +2537,7 @@ mod tests {
     /// 変わらない操作へ誘導することになる。
     #[test]
     fn the_truncation_notice_tells_whether_there_is_more_to_load() {
+        crate::tests::i18n::init_i18n();
         let text = || preview::decode_text_prefix(b"abc", true, DecodeOptions::default());
         let more = PreviewController::text_body(text(), true);
         let stop = PreviewController::text_body(text(), false);
@@ -3548,6 +3549,7 @@ mod tests {
     /// 作成日時を持たない項目（S3・SFTP・書庫など）では、行ごと省く。
     #[test]
     fn info_rows_omit_missing_created() {
+        crate::tests::i18n::init_i18n();
         let created_label = crate::fl!("info-row-created");
         let labels = |item: &FileItem| -> Vec<String> {
             PreviewController::build_info(
@@ -3582,6 +3584,7 @@ mod tests {
     /// 単一・複数・未選択の三形態が、それぞれ想定した行を持つ。
     #[test]
     fn info_view_shapes_follow_the_target() {
+        crate::tests::i18n::init_i18n();
         let item = mk_item("a.txt");
         let single = PreviewController::build_info(
             InfoTarget::Item {
@@ -3755,6 +3758,7 @@ mod tests {
     fn info_rows_skip_missing_fields() {
         use crate::domain::item_metadata::ItemMetadata;
         use crate::infrastructure::i18n;
+        crate::tests::i18n::init_i18n();
         let item = mk_item("a.jpg");
         let build = |m: Option<&ItemMetadata>| {
             PreviewController::build_info(
@@ -4084,6 +4088,7 @@ mod tests {
     fn search_result_details_show_the_base_not_the_search_url() {
         use crate::domain::file_system::RelativeLocation;
         use crate::domain::virtual_path::SearchQuery;
+        crate::tests::i18n::init_i18n();
         let (mut state, observer, _store) = state_with_tags(vec![sized("a.txt", 1)]);
         let base = VirtualPath::from_physical(std::path::PathBuf::from("C:\\work"));
         state.ui.pane_manager.panes[0]
@@ -4178,6 +4183,7 @@ mod tests {
     /// カーソルが居るあいだはその行を出し、離れたらダイジェストへ戻る。
     #[test]
     fn details_tab_follows_advance_landing() {
+        crate::tests::i18n::init_i18n();
         let (mut state, observer, _store) = state_with_tags(vec![
             sized("a.txt", 1),
             sized("b.txt", 1),

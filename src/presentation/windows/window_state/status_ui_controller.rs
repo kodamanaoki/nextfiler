@@ -1825,6 +1825,7 @@ mod tests {
         use crate::domain::config::{AppConfig, FilterConfig};
         use crate::presentation::windows::window_state::pane_test_support::FixedConfigStore;
 
+        crate::tests::i18n::init_i18n();
         let scoped_on = || {
             Some(Arc::new(FixedConfigStore(AppConfig {
                 filter: Some(FilterConfig {
@@ -2113,6 +2114,7 @@ mod tests {
     /// サイズ」の顔で出てしまう。
     #[test]
     fn build_segments_uses_the_masked_wording_when_a_mask_was_applied() {
+        crate::tests::i18n::init_i18n();
         let masked = build_status_segments(
             5,
             false,
@@ -2177,6 +2179,7 @@ mod tests {
     /// 通常の計算（on_disk=false）は、占有の値が totals に入っていても文言が従来と一致する。
     #[test]
     fn plain_folder_size_ignores_allocation_fields() {
+        crate::tests::i18n::init_i18n();
         let mut state = create_test_state();
         with_on_disk_measurement(&mut state, false, 1_000, 2, 3);
         let seg = folder_size_segment(&state).unwrap();
@@ -2197,6 +2200,7 @@ mod tests {
     /// 占有モードは占有を添える。ハードリンク除外が 0 件なら件数なしの文言、あれば件数つき。
     #[test]
     fn on_disk_folder_size_shows_allocated_and_dedup_count() {
+        crate::tests::i18n::init_i18n();
         let mut state = create_test_state();
         with_on_disk_measurement(&mut state, true, 2_048, 0, 0);
         let (size, computing, partial, mask, allocated) = folder_size_segment(&state).unwrap();
@@ -2401,6 +2405,7 @@ mod tests {
     /// 合成側の優先順位へ置き換えた）。
     #[test]
     fn a_late_probe_does_not_overwrite_the_incremental_search_query() {
+        crate::tests::i18n::init_i18n();
         let mut state = create_test_state();
         navigate_to(
             &mut state,
@@ -2440,6 +2445,7 @@ mod tests {
     /// いなければ、一致項目へカーソルが動いた検索だけクエリ表示が件数表示に消える。
     #[test]
     fn part0_shows_the_search_query_while_searching() {
+        crate::tests::i18n::init_i18n();
         let mut state = create_test_state();
         start_searching(&mut state, "a");
         assert_eq!(
@@ -2453,6 +2459,7 @@ mod tests {
     /// 合成へ移した後も保つ）。
     #[test]
     fn part0_search_display_carries_mode_tags() {
+        crate::tests::i18n::init_i18n();
         let mut state = create_test_state();
         start_searching(&mut state, "kes");
         state.ui.search_state.toggle_match_mode();
@@ -2477,6 +2484,7 @@ mod tests {
     /// `update_status_bar` で Part 0 を書き直すので、ここで処理件数が勝つと打鍵中のクエリが消える。
     #[test]
     fn part0_search_display_wins_over_processing() {
+        crate::tests::i18n::init_i18n();
         let mut state = create_test_state();
         state.ui.processing_tasks_count = 2;
         start_searching(&mut state, "a");
@@ -2493,6 +2501,7 @@ mod tests {
     /// まま、Omnibar の起動（`/`・`:`）など自分で書き直さない終了経路でクエリ表示が残る。
     #[test]
     fn end_search_rewrites_part0_back_to_counts() {
+        crate::tests::i18n::init_i18n();
         let mut state = create_test_state();
         start_searching(&mut state, "a");
         let _ = super::take_last_part0_write();
@@ -2513,6 +2522,7 @@ mod tests {
     #[test]
     fn part0_shows_the_pending_prefix_over_processing() {
         use crate::presentation::keyboard::binding::{Chord, Scope};
+        crate::tests::i18n::init_i18n();
         let mut state = create_test_state();
         state.ui.processing_tasks_count = 2;
         let x = Chord {
@@ -2539,6 +2549,7 @@ mod tests {
     #[test]
     fn cancelling_the_prefix_rewrites_part0() {
         use crate::presentation::keyboard::binding::{Chord, Scope};
+        crate::tests::i18n::init_i18n();
         let state = create_test_state();
         let x = Chord {
             key: b'X' as u16,

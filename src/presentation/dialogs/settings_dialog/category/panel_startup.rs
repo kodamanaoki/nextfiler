@@ -962,6 +962,7 @@ mod tests {
     /// 未設定の config・未登録のレジストラで開くと、常駐運用の 3 欄はすべてオフ。
     #[test]
     fn an_unset_config_leaves_resident_controls_off() {
+        crate::tests::i18n::init_i18n();
         let host = PanelHost::visible();
         create_with(
             host.container(),
@@ -1095,6 +1096,7 @@ mod tests {
     /// 検証を通らない chord は書き出さず（`None`）、ステータスラベルが理由別の文言へ変わる。
     #[test]
     fn an_invalid_hotkey_is_dropped_and_reported() {
+        crate::tests::i18n::init_i18n();
         let host = PanelHost::visible();
         let panel = create_with(
             host.container(),
@@ -1215,6 +1217,7 @@ mod tests {
     /// `hotkey_status_text` は純粋関数として、語だけから文言を決める。
     #[test]
     fn hotkey_status_text_follows_validation() {
+        crate::tests::i18n::init_i18n();
         assert_eq!(
             hotkey_status_text(0),
             crate::fl!("settings-startup-hotkey-note")

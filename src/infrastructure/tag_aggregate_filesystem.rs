@@ -734,6 +734,7 @@ mod tests {
     /// `tag-temporary-label` が掛かる。場所・選択肢として出す面のラベルが揃うことを見る。
     #[test]
     fn temporary_tags_are_labelled_in_children_and_display_name() {
+        crate::tests::i18n::init_i18n();
         let store = Arc::new(TagManager::new());
         let temp = store
             .create_temporary(&["file:///C:/work/a.txt".to_string()])
@@ -1154,6 +1155,7 @@ mod tests {
     /// 自ロケーションだけが合成応答を返す（名前はタグ名、種別はディレクトリ）。
     #[test]
     fn answers_for_its_own_location() {
+        crate::tests::i18n::init_i18n();
         let (store, tag) = store_with(&[]);
         let own = format!("tag://{tag}");
         let fs = TagAggregateFileSystem::new(store, tag, Arc::new(StubResolver::default()));
@@ -1171,6 +1173,7 @@ mod tests {
     /// 開いたままタグを削除しても、名前は空にならず ID へ落ちる（#487: 空文字は描画側で困る）。
     #[test]
     fn falls_back_to_the_id_when_the_tag_is_deleted() {
+        crate::tests::i18n::init_i18n();
         let (store, tag) = store_with(&[]);
         let own = format!("tag://{tag}");
         store.delete(&tag);

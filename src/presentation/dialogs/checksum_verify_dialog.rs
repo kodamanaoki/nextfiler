@@ -547,6 +547,7 @@ mod tests {
 
     #[test]
     fn source_problems_come_first() {
+        crate::tests::i18n::init_i18n();
         let o = outcome(
             vec![row("bad", ChecksumVerdict::Mismatch)],
             vec![
@@ -593,6 +594,7 @@ mod tests {
 
     #[test]
     fn unreadable_message_is_shown_when_present() {
+        crate::tests::i18n::init_i18n();
         let o = outcome(
             vec![
                 row("p", ChecksumVerdict::Unreadable(String::new())),
@@ -613,6 +615,7 @@ mod tests {
 
     #[test]
     fn summary_counts_each_status() {
+        crate::tests::i18n::init_i18n();
         let o = outcome(
             vec![
                 row("1", ChecksumVerdict::Match),
@@ -665,6 +668,7 @@ mod tests {
 
     #[test]
     fn copy_text_has_header_rows_and_summary() {
+        crate::tests::i18n::init_i18n();
         let o = outcome(
             vec![
                 row("f", ChecksumVerdict::Mismatch),

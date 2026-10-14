@@ -2399,6 +2399,7 @@ mod tests {
     /// その逆で、パスワード行（#1650）は伏せ字の EDIT。
     #[test]
     fn each_row_kind_builds_its_own_control() {
+        crate::tests::i18n::init_i18n();
         let format = ExtraRowKind::Format(ArchiveFormat::SevenZ);
         assert!(matches!(
             format.shape(),

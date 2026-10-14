@@ -615,6 +615,7 @@ mod tests {
     /// 読み込み中でも「このフォルダーへ」は選べること（遅い FS で列挙を待たずに確定できる）。
     #[test]
     fn lazy_snapshot_shows_here_item_while_loading() {
+        crate::tests::i18n::init_i18n();
         let mut inner = Inner::default();
         let key = inner.add_node(VirtualPath::from_string(r"L:\nas"), HereId::Unassigned);
         inner.nodes[key].listing = Listing::Loading;
@@ -634,6 +635,7 @@ mod tests {
     /// 子が無いこと・読めなかったことは、それぞれ別の無効項目で見せること。
     #[test]
     fn level_items_lists_children_and_reports_empty_error_and_truncation() {
+        crate::tests::i18n::init_i18n();
         let mut inner = Inner::default();
         let key = inner.add_node(VirtualPath::from_string(r"C:\root"), HereId::Unassigned);
         let mut found = entries(&["a&b", "c"], r"C:\root");

@@ -190,6 +190,7 @@ mod tests {
     /// （`i18n::resolved_like` と同じ形。引数つきのキーは `tr` で引けないので手で 2 回引く）。
     #[test]
     fn status_text_names_the_version_when_running() {
+        crate::tests::i18n::init_i18n();
         let expect_running = || {
             crate::fl!(
                 "settings-search-everything-status-running",

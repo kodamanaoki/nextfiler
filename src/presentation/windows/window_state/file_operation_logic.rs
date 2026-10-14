@@ -113,6 +113,7 @@ mod tests {
     /// 期待値を産出の前後 2 回引き、どちらかと一致すればよいとする（#1663）。
     #[test]
     fn test_get_operation_name_unknown() {
+        crate::tests::i18n::init_i18n();
         let expected = || crate::fl!("op-unknown", op_type = 999i32);
         let (before, name, after) = (
             expected(),

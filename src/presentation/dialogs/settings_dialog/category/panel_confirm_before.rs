@@ -491,6 +491,7 @@ mod tests {
     /// まま設定を保存する（i18n キーの写し間違いはこの形で出る）。
     #[test]
     fn every_label_is_distinct() {
+        crate::tests::i18n::init_i18n();
         let mut checks: Vec<String> = ConfirmableOp::ALL.iter().map(|op| op_label(*op)).collect();
         checks.push(crate::fl!("settings-confirm-before-ask-destination"));
         let unique: std::collections::BTreeSet<&String> = checks.iter().collect();

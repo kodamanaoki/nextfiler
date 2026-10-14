@@ -342,6 +342,7 @@ mod tests {
     fn the_refusal_names_the_command_the_menu_came_from() {
         use crate::presentation::dialogs::layout_constants::ftl_message;
 
+        crate::tests::i18n::init_i18n();
         for locale in ["ja", "en"] {
             let open = ftl_message(locale, "toast-open-rule-command-too-long");
             let view = ftl_message(locale, "toast-viewer-command-too-long");
