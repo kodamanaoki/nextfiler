@@ -1311,6 +1311,7 @@ error-detail-nested-archive-extract-failed = 内側アーカイブの展開に�
 error-detail-no-folder-name = フォルダー名がありません
 error-detail-exe-path-unavailable = 実行ファイルのパスを取得できない: {$message}
 error-detail-jump-list-update-failed = ジャンプリストの更新に失敗: {$message}
+error-detail-job-panicked = ジョブが異常終了しました: {$message}
 error-detail-git-status-failed = git status を実行できない
 error-detail-shortcut-create-failed = ショートカット作成失敗: {$message}
 error-detail-smb-access-denied = アクセス権がありません: {$path}

@@ -22,6 +22,12 @@ pub struct CapturingFileOperationNotifier {
     /// **`transfer_undos` と別に持つ**——上書きした転送では Undo の記録が落ちるので、
     /// あちらだけを見ていると「一覧も出ていない」と区別が付かない。
     pub transfer_reports: Arc<Mutex<Vec<Option<crate::application::job_manager::TransferReport>>>>,
+    /// ジョブ本体の panic から変えられた完了（#2626）の文言。`run_job` が panic を `Err` の
+    /// 完了へ変えるので、ジョブ内の `assert!` や mock の「呼ばれてはいけない」`panic!` が
+    /// `is_err()` だけを見るテストで**期待どおりの失敗として緑になる**。それを防ぐため、
+    /// [`accept_job_panics`](Self::accept_job_panics) を立てていない限り `wait_*` が即座に落とす。
+    job_panics: Arc<Mutex<Vec<String>>>,
+    accept_job_panics: bool,
 }
 
 impl Default for CapturingFileOperationNotifier {
@@ -37,6 +43,16 @@ impl CapturingFileOperationNotifier {
             completions: Arc::new(Mutex::new(Vec::new())),
             transfer_undos: Arc::new(Mutex::new(Vec::new())),
             transfer_reports: Arc::new(Mutex::new(Vec::new())),
+            job_panics: Arc::new(Mutex::new(Vec::new())),
+            accept_job_panics: false,
+        }
+    }
+
+    /// ジョブの panic を期待するテスト用（#2626）。panic 由来の完了を待ちで落とさない。
+    pub fn accept_job_panics() -> Self {
+        Self {
+            accept_job_panics: true,
+            ..Self::new()
         }
     }
 
@@ -85,8 +101,27 @@ impl CapturingFileOperationNotifier {
     ///
     /// 上限は [`crate::tests::wait`] の共通値。**ここで短く取ってはいけない**——この待ちは
     /// 同期の手段であって、完了通知の速さの検査ではない（#1689）。
+    ///
+    /// 待っている間にジョブの panic が完了として届いたら、待ちを抜けずにその場で落とす（#2626）。
+    ///
+    /// **`cond()` を先に評価してから panic の記録を見る。** `notify_complete` は `job_panics` を
+    /// `completions` より先に書くので、この順なら `cond()` が観測した完了の panic は必ず見える。
+    /// 逆順だと、記録を見た直後に両方が書かれて `cond()` だけが真になり、すり抜ける。
     fn wait_until(&self, cond: impl Fn() -> bool, waiting_for: &str) {
-        crate::tests::wait::until(cond, waiting_for);
+        crate::tests::wait::until(
+            || {
+                let done = cond();
+                if !self.accept_job_panics {
+                    let panics = self.job_panics.lock().unwrap();
+                    assert!(
+                        panics.is_empty(),
+                        "ジョブが panic した（run_job が Err の完了に変えた）: {panics:?}"
+                    );
+                }
+                done
+            },
+            waiting_for,
+        );
     }
 }
 
@@ -103,6 +138,14 @@ impl FileOperationNotifier for CapturingFileOperationNotifier {
         transfer_undo: Option<crate::application::job_manager::TransferUndoInfo>,
         transfer_report: Option<crate::application::job_manager::TransferReport>,
     ) {
+        if let Err(AppError::InternalError(crate::domain::error::ErrorDetail::Localized {
+            key,
+            args,
+        })) = &result
+            && *key == crate::application::job_manager::JOB_PANICKED_KEY
+        {
+            self.job_panics.lock().unwrap().push(format!("{args:?}"));
+        }
         let res: Result<(), String> = result.map_err(|e| e.to_string());
         // `completions` への push は**最後**に行う。`wait_for_completion` はこれを完了の
         // 目印にしているので、先に他の記録を済ませておかないと、待ちを抜けた側が

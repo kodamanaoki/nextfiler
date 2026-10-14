@@ -1317,6 +1317,7 @@ error-detail-nested-archive-extract-failed = Failed to extract the nested archiv
 error-detail-no-folder-name = The folder name is missing
 error-detail-exe-path-unavailable = Cannot determine the executable path: {$message}
 error-detail-jump-list-update-failed = Failed to update the jump list: {$message}
+error-detail-job-panicked = The job terminated abnormally: {$message}
 error-detail-git-status-failed = Cannot run git status
 error-detail-shortcut-create-failed = Failed to create the shortcut: {$message}
 error-detail-smb-access-denied = Access denied: {$path}
