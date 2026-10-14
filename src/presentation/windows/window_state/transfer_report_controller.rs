@@ -6,9 +6,9 @@
 //!
 //! # 素性を投入時に控えるのはなぜか
 //!
-//! 完了通知が運ぶのは**出所のパスだけ**で、それがどの FS のどこへ向かう転送だったのかは
-//! 載っていない（載せるには `Arc<dyn FileSystem>` を通知の型へ足すことになり、通知が
-//! 「起きたこと」以外を運び始める）。再投入には出所 FS・宛先・宛先 FS が要るので、
+//! 完了通知の報告が運ぶのは**起きたこと**——運ばれなかった行と、その行の出所 FS（#2648。
+//! 出所 FS も「どこから運べなかったか」という起きたことの一部）だけで、どこへ向かう転送
+//! だったのかは載っていない。再投入には宛先・宛先 FS・動詞が要るので、
 //! `pending_folder_sync` / `pending_file_verify` と同じ形で UI 側に控える。
 //!
 //! # 再試行は確認モードで投入する
@@ -29,7 +29,7 @@ use crate::domain::file_system::{
     is_same_filesystem,
 };
 use crate::domain::virtual_path::VirtualPath;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
 
@@ -64,8 +64,8 @@ pub struct ReportRow {
     pub reason: String,
     /// 理由の詳細（失敗した項目だけ。無ければ空）。
     pub detail: String,
-    /// この行が指す出所のパス。再試行の材料。
-    pub src: PathBuf,
+    // 出所のパスは持たない（#2648）。同じパスで出所 FS の違う行が並びうるので、選ばれた行は
+    // ダイアログが返す index で報告の行へ戻す（`chosen_rows`）。
 }
 
 /// 一覧にコピー後の検証（#1387）の行が 1 件でもあるか。あれば見出しと要約を「コピーされなかった」
@@ -149,7 +149,6 @@ pub fn report_rows(
                 location: location_of(&item.src),
                 reason,
                 detail,
-                src: item.src.clone(),
             }
         })
         .collect()

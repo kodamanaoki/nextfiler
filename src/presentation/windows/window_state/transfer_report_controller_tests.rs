@@ -5,6 +5,7 @@
 use super::*;
 use crate::domain::file_system::SubtreeFilter;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
+use std::path::PathBuf;
 
 fn fs() -> Arc<dyn FileSystem> {
     Arc::new(LocalFileSystem::new())
@@ -250,8 +251,31 @@ fn rows_keep_the_order_they_arrived_in() {
 
 // ─── 再試行の材料 ────────────────────────────────────────────────────────
 
-/// 出所 FS を持たない行（FS 不明）として再試行を組む。owner が 1 つしかない場面の既存テスト用。
+/// 本番と同じく**出所 FS の分かる行**として再試行を組む。行の FS は、パスの一致する owner の
+/// FS（owner が見つからない行は無関係な FS）——引き当ての `Some` 側を全テストが通るように。
+/// FS 不明（`None`）の側は `retry_without_fs` と曖昧さのテストが受け持つ。
 fn retry(submitted: &[TransferSource], selected: &[UnfinishedItem]) -> Vec<TransferSource> {
+    let stranger = fs();
+    let rows: Vec<ChosenRow<'_>> = selected
+        .iter()
+        .map(|item| ChosenRow {
+            item,
+            src_fs: Some(
+                submitted
+                    .iter()
+                    .find(|s| s.path == item.top_src)
+                    .map_or(stranger.as_ref(), |s| s.fs.as_ref()),
+            ),
+        })
+        .collect();
+    retry_sources(submitted, &rows)
+}
+
+/// 出所 FS を持たない行（FS 不明。報告の列が食い違ったとき）として再試行を組む。
+fn retry_without_fs(
+    submitted: &[TransferSource],
+    selected: &[UnfinishedItem],
+) -> Vec<TransferSource> {
     let rows: Vec<ChosenRow<'_>> = selected
         .iter()
         .map(|item| ChosenRow { item, src_fs: None })
@@ -714,7 +738,7 @@ fn an_ambiguous_owner_without_a_known_fs_is_dropped() {
         top_on("/home/u/a.txt", &fs_a),
         top_on("/home/u/a.txt", &fs_b),
     ];
-    let out = retry(&submitted, &[skipped("/home/u/a.txt")]);
+    let out = retry_without_fs(&submitted, &[skipped("/home/u/a.txt")]);
     assert!(out.is_empty(), "推測で片方の接続を選ばないこと");
 }
 
@@ -729,7 +753,7 @@ fn an_owner_repeated_on_the_same_fs_is_not_ambiguous() {
         top_on("/home/u/a.txt", &fs_a),
         top_on("/home/u/a.txt", &fs_a),
     ];
-    let out = retry(&submitted, &[skipped("/home/u/a.txt")]);
+    let out = retry_without_fs(&submitted, &[skipped("/home/u/a.txt")]);
     assert_eq!(out.len(), 1);
 }
 

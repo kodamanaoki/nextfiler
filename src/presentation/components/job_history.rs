@@ -347,7 +347,6 @@ mod tests {
             location: String::new(),
             reason: reason.to_string(),
             detail: detail.to_string(),
-            src: std::path::PathBuf::from(name),
         }
     }
 
