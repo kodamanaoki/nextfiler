@@ -3338,7 +3338,8 @@ pub(crate) fn cross_fs_copy_items(
     let mut processed_items = 0;
     // `copy_one_item` が `Err` で返ったときの、失敗した配下の葉と未試行の配下（#2632）。
     let mut stop = CopyStop::default();
-    for (index, top_src) in srcs.into_iter().enumerate() {
+    let mut rest = srcs.into_iter().enumerate();
+    while let Some((index, top_src)) = rest.next() {
         let top_dest_name = dest_names
             .and_then(|names| names.get(index))
             .and_then(|name| name.as_deref());
@@ -3382,15 +3383,7 @@ pub(crate) fn cross_fs_copy_items(
                     Some(leaf) => (leaf.src, leaf.name, leaf.rel_dir),
                     None => (
                         top_src.clone(),
-                        src_names
-                            .and_then(|names| names.get(index).cloned())
-                            .unwrap_or_else(|| {
-                                top_src
-                                    .file_name()
-                                    .unwrap_or(top_src.as_os_str())
-                                    .to_string_lossy()
-                                    .into_owned()
-                            }),
+                        top_level_name(src_names, index, &top_src),
                         Vec::new(),
                     ),
                 };
@@ -3423,6 +3416,19 @@ pub(crate) fn cross_fs_copy_items(
                             landed_name: None,
                         }
                     }));
+                // **後続のトップレベル項目も載せる**（#2638）。fail-fast で止めたので一度も
+                // 試されていない——落とすと一覧にも再試行にも現れない。キャンセルは上で
+                // 返っているのでここには来ない（#2632 と同じ規約）。
+                ctx.unfinished.borrow_mut().extend(rest.map(|(i, path)| {
+                    crate::domain::file_system::UnfinishedItem {
+                        top_src: path.clone(),
+                        name: top_level_name(src_names, i, &path),
+                        src: path,
+                        rel_dir: Vec::new(),
+                        kind: crate::domain::file_system::UnfinishedKind::NotAttempted,
+                        landed_name: None,
+                    }
+                }));
                 outcomes.push(ItemOutcome {
                     src: top_src,
                     kind: ItemOutcomeKind::Failed,
@@ -3434,6 +3440,19 @@ pub(crate) fn cross_fs_copy_items(
     }
 
     (outcomes, ctx.unfinished.into_inner(), Ok(()))
+}
+
+/// トップレベル項目の一覧（#1904）用の表示名。`src_names` があればそれ、無ければパスの末尾。
+/// **パスから導くのは最後の手段**——フラット id 系では `file_name()` が id を返す。
+fn top_level_name(src_names: Option<&[String]>, index: usize, path: &std::path::Path) -> String {
+    src_names
+        .and_then(|names| names.get(index).cloned())
+        .unwrap_or_else(|| {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        })
 }
 
 #[cfg(test)]

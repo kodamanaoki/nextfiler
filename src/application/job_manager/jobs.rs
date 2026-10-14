@@ -502,17 +502,41 @@ impl TransferGroup {
     /// 3 本の平行な列へ割る。**FS の入口が受け取る形はこの 3 本**なので、割る場所を 1 つに
     /// 閉じてある——呼び出し側で別々に組むと、片方だけ絞ったときに黙って並びがずれる
     /// （`transfer_items` が `srcs` と `intended` を 1 つの列から導いているのと同じ理由）。
-    fn split(self) -> (Vec<PathBuf>, Vec<String>, Vec<Option<String>>) {
+    fn split(&self) -> (Vec<PathBuf>, Vec<String>, Vec<Option<String>>) {
         let mut paths = Vec::with_capacity(self.items.len());
         let mut names = Vec::with_capacity(self.items.len());
         let mut dest_names = Vec::with_capacity(self.items.len());
-        for (path, name, dest_name) in self.items {
-            paths.push(path);
-            names.push(name);
-            dest_names.push(dest_name);
+        for (path, name, dest_name) in &self.items {
+            paths.push(path.clone());
+            names.push(name.clone());
+            dest_names.push(dest_name.clone());
         }
         (paths, names, dest_names)
     }
+}
+
+/// まだ一度も試されていないグループの項目を、未試行（`NotAttempted`）の行にする（#2638）。
+///
+/// グループは出所 FS ごとに順に転送し、失敗で止まる。止まった後のグループは**試す機会が
+/// 無かった**——一覧（#1904）に載せないと再試行の入口が無い。`top_src` は項目自身（グループ内の
+/// 項目はトップレベル）。`rel_dir` は空で足りる——再試行側（`retry_source`）が owner の
+/// `rel_dir` を足し、`src == top_src` の行には owner の `dest_name` を引き継ぐ。
+/// 名前は `TransferGroup` の表示名（フラット id 系ではパスから導けない）。
+fn untried_group_rows(groups: &[TransferGroup]) -> Vec<crate::domain::file_system::UnfinishedItem> {
+    groups
+        .iter()
+        .flat_map(|g| g.items.iter())
+        .map(
+            |(path, name, _)| crate::domain::file_system::UnfinishedItem {
+                top_src: path.clone(),
+                src: path.clone(),
+                name: name.clone(),
+                rel_dir: Vec::new(),
+                kind: crate::domain::file_system::UnfinishedKind::NotAttempted,
+                landed_name: None,
+            },
+        )
+        .collect()
 }
 
 /// ネイティブ転送（サーバーサイド / OS レベルの `copy_items` / `move_items`）を
@@ -2474,13 +2498,16 @@ impl FileJob for CopyJob {
         // 途中失敗しても完了済みの宛先を Undo 基盤へ運べるよう、結果に関わらず最後に
         // `undo.finish()` を通す（#544）。`?` で早期 return すると finish を飛ばして部分成果を
         // 失うため、可変借用を閉じたクロージャでループを実行し、結果を捕捉してから finish する。
+        // 転送ループが**着手した**グループ数（`ensure_dest_subdir` を通った時点で数える）。失敗で
+        // 止まったとき、これ以降のグループは一度も試されていない（#2638）。
+        let reached = std::cell::Cell::new(0usize);
         let result = (|| -> Result<(), AppError> {
             // 除外の展開（#1406）で中身が全部除外されたフォルダーは運ぶ項目を持たないので、
             // グループより先に宛先へ器だけ作る（作成先はグループと同じキャッシュで共有する）。
             for rel_dir in &ensure_dirs {
                 ensure_dest_subdir(self.dest_fs.as_ref(), &self.dest, rel_dir, &mut dir_cache)?;
             }
-            for group in groups {
+            for (gi, group) in groups.iter().enumerate() {
                 let src_fs = group.fs.clone();
                 let rel_dir = group.rel_dir.clone();
                 // このグループの実宛先。相対階層が空なら `self.dest` そのもの（従来経路）。
@@ -2490,6 +2517,7 @@ impl FileJob for CopyJob {
                     &rel_dir,
                     &mut dir_cache,
                 )?;
+                reached.set(gi + 1);
                 let (paths, names, dest_names) = group.split();
                 if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
                     // フォルダーの更新日時は転送**前**に採る（#1486。理由は関数のドキュメント）。
@@ -2642,6 +2670,15 @@ impl FileJob for CopyJob {
             }
             Ok(())
         })();
+
+        // 後続のグループは一度も試されていない（#2638）。失敗で止まったなら未試行として一覧へ
+        // 載せる。**キャンセルは載せない**（#2632 と同じ規約——利用者が止めたもの）。判定は
+        // 検証より前の、転送ループの `result`。個々の `?` ではなく合流点で 1 回だけ。
+        if let Err(e) = &result
+            && !matches!(e, AppError::OperationCancelled)
+        {
+            unfinished.extend(untried_group_rows(&groups[reached.get()..]));
+        }
 
         undo.finish(&conflict, ctx);
         // コピー後の検証（#1387）。**転送の後**、運べたぶんに対して行う。転送が途中で失敗して
@@ -3015,13 +3052,16 @@ impl FileJob for MoveJob {
 
         // Copy と同様、途中失敗しても完了済みの宛先を Undo 基盤へ運べるよう、結果に関わらず
         // 最後に `undo.finish()` を通す（#544）。可変借用を閉じたクロージャでループを実行する。
+        // 転送ループが**着手した**グループ数（`ensure_dest_subdir` を通った時点で数える）。失敗で
+        // 止まったとき、これ以降のグループは一度も試されていない（#2638）。
+        let reached = std::cell::Cell::new(0usize);
         let result = (|| -> Result<(), AppError> {
             // 除外の展開（#1406）で中身が全部除外されたフォルダーは運ぶ項目を持たないので、
             // グループより先に宛先へ器だけ作る（作成先はグループと同じキャッシュで共有する）。
             for rel_dir in &ensure_dirs {
                 ensure_dest_subdir(self.dest_fs.as_ref(), &self.dest, rel_dir, &mut dir_cache)?;
             }
-            for group in groups {
+            for (gi, group) in groups.iter().enumerate() {
                 let src_fs = group.fs.clone();
                 let rel_dir = group.rel_dir.clone();
                 let dest = ensure_dest_subdir(
@@ -3030,6 +3070,7 @@ impl FileJob for MoveJob {
                     &rel_dir,
                     &mut dir_cache,
                 )?;
+                reached.set(gi + 1);
                 let (paths, names, dest_names) = group.split();
                 let native = use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref());
                 if native && self.rewrites_on_native_move(&src_fs, &paths, &dest) {
@@ -3177,6 +3218,15 @@ impl FileJob for MoveJob {
             }
             Ok(())
         })();
+
+        // 後続のグループは一度も試されていない（#2638）。失敗で止まったなら未試行として一覧へ
+        // 載せる。**キャンセルは載せない**（#2632 と同じ規約——利用者が止めたもの）。判定は
+        // 検証より前の、転送ループの `result`。個々の `?` ではなく合流点で 1 回だけ。
+        if let Err(e) = &result
+            && !matches!(e, AppError::OperationCancelled)
+        {
+            unfinished.extend(untried_group_rows(&groups[reached.get()..]));
+        }
 
         // 開いた出所フォルダーの後始末（#2029）。**move だけ**——copy では出所が残るのが正しい。
         // **失敗した転送でも通す**（運べた子のぶんだけ空になっていることがあり、そこを残すと

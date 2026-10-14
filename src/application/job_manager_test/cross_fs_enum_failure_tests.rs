@@ -10,9 +10,10 @@
 //! fail-fast に揃え、トップレベルの顛末を `Failed` にする。
 
 use super::super::{
-    FileJob, ItemOutcome, ItemOutcomeKind, JobContext, MoveJob, TransferSource, cross_fs_copy_items,
+    CopyJob, FileJob, ItemOutcome, ItemOutcomeKind, JobContext, MoveJob, TransferReport,
+    TransferSource, cross_fs_copy_items,
 };
-use crate::domain::file_system::{FileItem, FileSystem, UnfinishedItem, UnfinishedKind};
+use crate::domain::file_system::{Descend, FileItem, FileSystem, UnfinishedItem, UnfinishedKind};
 use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
 use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
 use std::path::PathBuf;
@@ -540,4 +541,365 @@ fn move_keeps_the_source_when_a_leaf_fails() {
         !deleted.contains(&PathBuf::from("C:\\src\\dir")),
         "運んでいない子ごと出所フォルダーを消した: {deleted:?}"
     );
+}
+
+// ---- #2638: 失敗より後ろの項目は「未試行」で並ぶ ----
+
+/// `(src, 失敗行か)` の並び。順序の表明用。
+fn rows_in_order(unfinished: &[UnfinishedItem]) -> Vec<(PathBuf, bool)> {
+    unfinished
+        .iter()
+        .map(|u| {
+            (
+                u.src.clone(),
+                matches!(u.kind, UnfinishedKind::Failed { .. }),
+            )
+        })
+        .collect()
+}
+
+/// 失敗したトップレベルより**後ろのトップレベル項目**も「未試行」で載る。
+///
+/// fail-fast で止まった後の項目は一度も試されていない。載せない実装では `solo.txt` が一覧からも
+/// 再試行からも消える。並びは 失敗行・同じトップレベルの未試行・後続のトップレベル。
+#[test]
+fn later_top_level_items_are_listed_as_not_attempted() {
+    let src = source(&["C:\\src\\dir\\sub"]);
+    let dest = dest();
+    let (_outcomes, unfinished, res) = copy(&src, &dest, &["C:\\src\\dir", "C:\\src\\solo.txt"]);
+
+    assert!(res.is_err());
+    assert_eq!(
+        rows_in_order(&unfinished),
+        vec![
+            (PathBuf::from("C:\\src\\dir\\sub"), true),
+            (PathBuf::from("C:\\src\\dir\\a.txt"), false),
+            (PathBuf::from("C:\\src\\solo.txt"), false),
+        ]
+    );
+    let solo = unfinished.last().unwrap();
+    assert_eq!(solo.kind, UnfinishedKind::NotAttempted);
+    assert_eq!(solo.name, "solo.txt");
+    assert_eq!(solo.top_src, PathBuf::from("C:\\src\\solo.txt"));
+    assert!(solo.rel_dir.is_empty());
+    assert!(
+        !dest
+            .get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::OpenWrite(p, _) if p.ends_with("solo.txt"))),
+        "未試行のはずの solo.txt が書かれている"
+    );
+}
+
+/// 後続のトップレベルの名前は `src_names` から引く（フラット id では `file_name()` が id を返す）。
+#[test]
+fn later_top_level_rows_use_src_names() {
+    let src = Arc::new(MockFileSystem::new(vec![
+        "gdrive://ROOT",
+        "gdrive://CHILD",
+        "gdrive://SOLO",
+    ]));
+    src.mark_as_dir(PathBuf::from("gdrive://ROOT"));
+    src.set_directory_listing(
+        PathBuf::from("gdrive://ROOT"),
+        vec![item(
+            "gdrive://CHILD",
+            "Report.txt",
+            crate::domain::FileType::File,
+        )],
+    );
+    src.set_open_read_unsupported(PathBuf::from("gdrive://CHILD"));
+    let dest = dest();
+    let src_fs: Arc<dyn FileSystem> = src.clone();
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, true);
+    let names = ["My Folder".to_string(), "Solo Doc".to_string()];
+    let (_outcomes, unfinished, res) = cross_fs_copy_items(
+        vec![
+            PathBuf::from("gdrive://ROOT"),
+            PathBuf::from("gdrive://SOLO"),
+        ],
+        Some(&names),
+        None,
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &|_| {},
+        None,
+        &mut conflict,
+        false,
+        None,
+        None,
+    );
+
+    assert!(res.is_err());
+    let row = unfinished
+        .iter()
+        .find(|u| u.kind == UnfinishedKind::NotAttempted)
+        .expect("後続の未試行行が無い");
+    assert_eq!(row.src, PathBuf::from("gdrive://SOLO"));
+    assert_eq!(row.top_src, PathBuf::from("gdrive://SOLO"));
+    assert_eq!(row.name, "Solo Doc");
+}
+
+/// キャンセルでは後続のトップレベルを載せない（#2632 と同じ規約）。
+#[test]
+fn cancel_adds_no_rows_for_later_items() {
+    let src = source(&[]);
+    let dest = dest();
+    let src_fs: Arc<dyn FileSystem> = src.clone();
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, true);
+    let cancel = AtomicBool::new(false);
+    let progress = |_: crate::domain::file_system::ProgressInfo| {
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    };
+    let (_outcomes, unfinished, res) = cross_fs_copy_items(
+        vec![
+            PathBuf::from("C:\\src\\dir"),
+            PathBuf::from("C:\\src\\solo.txt"),
+        ],
+        None,
+        None,
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &progress,
+        Some(&cancel),
+        &mut conflict,
+        false,
+        None,
+        None,
+    );
+
+    assert!(matches!(
+        res,
+        Err(crate::domain::error::AppError::OperationCancelled)
+    ));
+    assert!(unfinished.is_empty(), "{unfinished:?}");
+}
+
+/// 別の出所 FS（`C:\other`）。`x.txt` / `y.txt` を読める。
+fn other_source() -> Arc<MockFileSystem> {
+    let other = Arc::new(MockFileSystem::new(vec![
+        "C:\\other\\x.txt",
+        "C:\\other\\y.txt",
+    ]));
+    for p in ["C:\\other\\x.txt", "C:\\other\\y.txt"] {
+        other.set_read_data(PathBuf::from(p), b"data".to_vec());
+    }
+    other
+}
+
+/// `dir`（`src1`）→ `x.txt`, `y.txt`（`src2`）の順に別グループで並ぶ項目列。
+fn two_group_items(src1: &Arc<MockFileSystem>, src2: &Arc<MockFileSystem>) -> Vec<TransferSource> {
+    let fs1: Arc<dyn FileSystem> = src1.clone();
+    let fs2: Arc<dyn FileSystem> = src2.clone();
+    let mut items = TransferSource::all_from(
+        vec![PathBuf::from("C:\\src\\dir")],
+        vec!["dir".to_string()],
+        &fs1,
+    );
+    items.extend(TransferSource::all_from(
+        vec![
+            PathBuf::from("C:\\other\\x.txt"),
+            PathBuf::from("C:\\other\\y.txt"),
+        ],
+        vec!["x.txt".to_string(), "y.txt".to_string()],
+        &fs2,
+    ));
+    items
+}
+
+fn copy_job(items: Vec<TransferSource>, dest: &Arc<MockFileSystem>) -> CopyJob {
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+    CopyJob {
+        items,
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs,
+        hwnd: None,
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        verify: false,
+    }
+}
+
+/// ジョブを実行して `TransferReport` を取り出す。`cancel_on_progress` なら最初の進捗でキャンセルを立てる。
+fn run_report(
+    job: impl FileJob,
+    cancel_on_progress: bool,
+) -> (Result<(), crate::domain::error::AppError>, TransferReport) {
+    let cancel = AtomicBool::new(false);
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let progress = |_: crate::domain::file_system::ProgressInfo| {
+        if cancel_on_progress {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &ui,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    let res = job.execute(&ctx);
+    let report = ctx
+        .transfer_report
+        .borrow_mut()
+        .take()
+        .expect("TransferReport が書かれていない");
+    (res, report)
+}
+
+fn assert_later_group_rows(report: &TransferReport) {
+    let rows: Vec<&UnfinishedItem> = report
+        .unfinished
+        .iter()
+        .filter(|u| u.kind == UnfinishedKind::NotAttempted && u.src.starts_with("C:\\other"))
+        .collect();
+    let srcs: Vec<PathBuf> = rows.iter().map(|u| u.src.clone()).collect();
+    assert_eq!(
+        srcs,
+        vec![
+            PathBuf::from("C:\\other\\x.txt"),
+            PathBuf::from("C:\\other\\y.txt")
+        ],
+        "{:?}",
+        report.unfinished
+    );
+    for row in rows {
+        assert!(row.rel_dir.is_empty());
+        assert_eq!(row.top_src, row.src);
+        assert!(
+            report.sources.iter().any(|s| s.path == row.top_src),
+            "未試行行の top_src が sources に居ない: {row:?}"
+        );
+    }
+}
+
+/// Copy: 1 つ目のグループが失敗で止まったら、2 つ目のグループの項目が未試行で載る。
+///
+/// グループ間の継ぎ目で何も積まない実装では x, y が一覧にも再試行にも現れない。
+#[test]
+fn copy_job_lists_items_of_later_groups() {
+    let src1 = source(&["C:\\src\\dir\\sub"]);
+    let src2 = other_source();
+    let dest = dest();
+    let (res, report) = run_report(copy_job(two_group_items(&src1, &src2), &dest), false);
+
+    assert!(res.is_err());
+    assert_later_group_rows(&report);
+    assert!(
+        !dest
+            .get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::OpenWrite(p, _) if p.ends_with("x.txt"))),
+        "未試行のはずの x.txt が書かれている"
+    );
+}
+
+/// Move: 同じく後続グループが未試行で載り、その出所は消されない。
+#[test]
+fn move_job_lists_later_groups_and_keeps_their_sources() {
+    let src1 = source(&["C:\\src\\dir\\sub"]);
+    let src2 = other_source();
+    let dest = dest();
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+    let job = MoveJob {
+        items: two_group_items(&src1, &src2),
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs,
+        hwnd: None,
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        verify: false,
+    };
+    let (res, report) = run_report(job, false);
+
+    assert!(res.is_err());
+    assert_later_group_rows(&report);
+    assert!(
+        !src2
+            .get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::DeleteItems(_))),
+        "未試行の出所を消した: {:?}",
+        src2.get_calls()
+    );
+}
+
+/// 1 つ目のグループでキャンセルされたら、2 つ目のグループの行は出ない。
+#[test]
+fn cancelled_group_loop_adds_no_rows() {
+    let src1 = source(&[]);
+    let src2 = other_source();
+    let dest = dest();
+    let (res, report) = run_report(copy_job(two_group_items(&src1, &src2), &dest), true);
+
+    assert!(matches!(
+        res,
+        Err(crate::domain::error::AppError::OperationCancelled)
+    ));
+    assert!(report.unfinished.is_empty(), "{:?}", report.unfinished);
+}
+
+/// 降下集約で展開した項目列でも、失敗後の未試行行の `top_src` は `sources`（展開後）に居る。
+///
+/// 居ないと、一覧から再試行しても owner を引き当てられず何も起きない（#1984）。
+#[test]
+fn flattened_items_after_failure_resolve_to_their_owner() {
+    let src = Arc::new(MockFileSystem::new(vec![]));
+    src.mark_as_dir(PathBuf::from("C:\\proj\\img"));
+    let children = ["f1.png", "f2.png", "f3.png"]
+        .iter()
+        .map(|n| {
+            let path = PathBuf::from("C:\\proj\\img").join(n);
+            src.set_read_data(path.clone(), b"x".to_vec());
+            src.set_open_read_unsupported(path.clone());
+            FileItem::new(
+                (*n).to_string(),
+                path,
+                crate::domain::FileType::File,
+                1,
+                None,
+                0,
+            )
+        })
+        .collect();
+    src.set_directory_listing(PathBuf::from("C:\\proj\\img"), children);
+    let fs: Arc<dyn FileSystem> = src.clone();
+    let items = TransferSource::all_from(
+        vec![PathBuf::from("C:\\proj\\img")],
+        vec!["img".to_string()],
+        &fs,
+    )
+    .into_iter()
+    .map(|s| s.with_descend(Some(Descend::Flatten { separator: '_' })))
+    .collect();
+    let dest = dest();
+    let (res, report) = run_report(copy_job(items, &dest), false);
+
+    assert!(res.is_err());
+    let not_attempted: Vec<&UnfinishedItem> = report
+        .unfinished
+        .iter()
+        .filter(|u| u.kind == UnfinishedKind::NotAttempted)
+        .collect();
+    assert_eq!(not_attempted.len(), 2, "{:?}", report.unfinished);
+    for row in not_attempted {
+        assert!(
+            report.sources.iter().any(|s| s.path == row.top_src),
+            "top_src が展開後の sources に居ない: {row:?} / {:?}",
+            report.sources.iter().map(|s| &s.path).collect::<Vec<_>>()
+        );
+    }
 }
