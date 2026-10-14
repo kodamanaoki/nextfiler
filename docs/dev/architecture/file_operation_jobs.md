@@ -546,8 +546,20 @@ let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // 未完了ジョブを
   テストでは `CapturingFileOperationNotifier` が panic 由来の完了を見つけると `wait_*` で落とす——
   ジョブ内の `assert!` や mock のガード `panic!` が `is_err()` だけを見るテストで「期待どおりの失敗」に
   化けないため。panic を期待するテストは `accept_job_panics()` で作る。
-  なお結果を専用メッセージで運ぶ `CompletionRoute::Dedicated` のジョブは、panic すると専用メッセージが
-  出ないため UI の待ち状態（読み込み中など）は残る。
+  結果を専用メッセージで運ぶ `CompletionRoute::Dedicated` のジョブは、panic すると専用メッセージが
+  出ない。そこで `handle_file_op_complete` は Dedicated の早期 return の内側で、panic 由来の `Err`
+  （`is_job_panic`）のときだけ `release_dedicated_wait`（`file_operation_controller/dedicated_panic.rs`）へ
+  回して種別ごとに待ちを解く（#2646）。**汎用経路（再列挙・processing カウント）には載せない**（#477）。
+  - 作り直せる種別（LIST_DIR / TREE_EXPAND / PREVIEW / INFO_METADATA / FOLDER_SIZE）は専用メッセージの
+    失敗版を組んで投函し、通常の完了と同じ受け手・借用規約を通す。TREE_EXPAND は 6 つの待ちから
+    `job_id` の持ち主を探して宛先を決める。
+  - 材料が UI 側に残らない種別（SORT / RESOLVE_SHORTCUT / RESOLVE_DUPLICATE_NAME / METADATA_SCAN）は
+    待ちのフィールドを直接外す。METADATA_SCAN は再投入もパターンマークの適用もしない
+    （決まって panic する入力で panic → 再投入のループになるため）。
+  - ROLE_RESOLVE は何もしない。`resolve` の `Err` でも in_flight が残る既存の扱いと揃え、
+    可視範囲の同期のたびに再投入して panic を繰り返さないため（範囲外へのスクロールか再列挙で解ける）。
+  - 利用者の操作が無反応で終わる種別（フォルダーサイズ・ショートカットを開く・複製・待ちのあった
+    パターンマーク）はエラーを通知する。
 - `list_jobs()` は**未完了ジョブ（待機中・実行中の両方）**を `JobDescriptor`
   （`JobId` / `JobStatus` / `JobLane` / `op_type` / 投入時刻）として `JobId` 昇順で返す（#2018）。
   採番が単調なので昇順＝投入順で、**同じ時刻に投入された 2 件でも並びが決定的**になる。
