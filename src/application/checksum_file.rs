@@ -108,8 +108,9 @@ pub struct ChecksumEntry {
     /// 小文字の 16 進。
     pub expected_hex: String,
     /// `raw_path` の `\` が名前の一部か（区切りではないか）。GNU 形式・BSD タグ形式で
-    /// エスケープされた行（行頭 `\`）だけが真——そこでは `\` は `\\` からしか生まれず、区切りは `/`。エスケープの
-    /// 無い行の `\` は GNU の規則では現れないので、Windows 形式の区切りとして読む。
+    /// エスケープされた行（行頭 `\`）だけが真——そこでは `\` は `\\` からしか生まれず、
+    /// 区切りは `/`。エスケープの無い行の `\` は GNU の規則では現れないので、Windows 形式の
+    /// 区切りとして読む。
     pub backslash_in_name: bool,
 }
 
@@ -526,6 +527,10 @@ mod tests {
             "\\SHA256 (sub/a\\\\b.txt) = {H256}\n\\MD5 (x\\ny) = {H5}\nSHA256 (sub\\c.txt) = {H256}\n"
         ));
         assert_eq!(p.unreadable_lines, 0);
+        // タグはあるが壊れたエスケープ付きの行は、GNU 形式へ回さず読めない行として数える。
+        let broken = parse(&format!("\\SHA256 (x) = zz\n\\SHA1 (y) = {H256}\n"));
+        assert!(broken.entries.is_empty(), "{:?}", broken.entries);
+        assert_eq!(broken.unreadable_lines, 2);
         assert_eq!(p.entries.len(), 3);
         assert_eq!(p.entries[0].raw_path, "sub/a\\b.txt");
         assert_eq!(p.entries[0].algorithm, HashAlgorithm::Sha256);
