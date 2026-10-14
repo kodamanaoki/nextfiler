@@ -16,7 +16,7 @@ use super::super::{
 use crate::domain::file_system::{Descend, FileItem, FileSystem, UnfinishedItem, UnfinishedKind};
 use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
 use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -997,7 +997,7 @@ fn same_path_report_fs_check(
     // `C:\src\dir`（1 つ目と同じパス）は 2 つ目の FS。
     assert_eq!(report.unfinished.len(), 3, "{:?}", report.unfinished);
     assert_row_fs(report, |row| {
-        if row.kind == UnfinishedKind::NotAttempted && row.src == PathBuf::from("C:\\src\\dir") {
+        if row.kind == UnfinishedKind::NotAttempted && row.src == Path::new("C:\\src\\dir") {
             fs2.clone()
         } else {
             fs1.clone()
