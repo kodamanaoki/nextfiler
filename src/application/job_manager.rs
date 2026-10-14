@@ -2342,7 +2342,26 @@ impl JobManager {
             transfer_undo: std::cell::RefCell::new(None),
             transfer_report: std::cell::RefCell::new(None),
         };
-        let result = job.execute(&ctx);
+        // ジョブ本体の panic はここで受け止め、通常の失敗と同じ後始末へ流す（#2626）。
+        // 受け止めないとスレッドごと unwind して、registry 削除も完了通知も飛ぶ——UI では
+        // 進捗ダイアログ・processing カウント・`pending_*` が残り、Exclusive レーンでは
+        // ディスパッチャへの完了が届かず以後のファイル操作が再起動まで始まらない。
+        // `AssertUnwindSafe` は `ctx` の `RefCell` のため。panic 後に読むのはジョブが
+        // 書き終えた実績だけで、書きかけの借用は unwind で解放済み。
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.execute(&ctx)))
+            .unwrap_or_else(|payload| {
+                let message = panic_message(payload.as_ref());
+                log::error!(
+                    "job {} (op_type={op_type}) panicked: {message}",
+                    id.to_raw()
+                );
+                Err(AppError::InternalError(
+                    crate::domain::error::ErrorDetail::key_with(
+                        "error-detail-job-panicked",
+                        vec![("message", message)],
+                    ),
+                ))
+            });
 
         // copy/move ジョブが捕捉した「実際に作られた宛先」を取り出し、完了通知へ載せる（#560）。
         let transfer_undo = ctx.transfer_undo.borrow_mut().take();
@@ -2395,6 +2414,36 @@ struct Pending {
     id: JobId,
     job: Box<dyn FileJob>,
     keys: Vec<ResourceKey>,
+}
+
+/// panic のペイロードから文言を取り出す（#2626）。`panic!("…")` は `&str` か `String` を
+/// 載せるが、`panic_any` は任意の型を載せうるので、読めないときは型が分からない旨だけ返す。
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "<non-string panic payload>".to_string()
+    }
+}
+
+/// Exclusive の実行スレッドが終わるときに、ディスパッチャへ完了を報せる（#2626）。
+///
+/// `run_job` の後に `send` を書くだけだと、`run_job` 自身が panic したとき（ジョブ本体の
+/// panic は `run_job` が受け止めるが、完了通知など外側の panic は受け止めない）に送られず、
+/// ディスパッチャの `running` に残ったジョブが以後の Exclusive ジョブをすべて塞ぐ。
+/// Drop は unwind 中にも走るので、どう終わっても必ず送られる。
+struct DoneOnDrop {
+    done: Sender<JobId>,
+    id: JobId,
+}
+
+impl Drop for DoneOnDrop {
+    fn drop(&mut self) {
+        // ディスパッチャは実行中が空になるまで居るので、必ず受け取られる。
+        let _ = self.done.send(self.id);
+    }
 }
 
 /// Exclusive レーンのディスパッチャ（#1475）。
@@ -2515,7 +2564,10 @@ impl Dispatcher {
             let id = pending.id;
             let job = pending.job;
             thread::spawn(move || {
+                // `_done` は `_com` より後に宣言して先に落とす（完了を報せてから COM を畳む順は
+                // 従来どおり）。
                 let _com = ComScope::new();
+                let _done = DoneOnDrop { done, id };
                 JobManager::run_job(
                     id,
                     job,
@@ -2525,8 +2577,6 @@ impl Dispatcher {
                     &ui,
                     &archive_password,
                 );
-                // ディスパッチャは実行中が空になるまで居るので、必ず受け取られる。
-                let _ = done.send(id);
             });
         }
     }

@@ -46,6 +46,8 @@ mod google_drive_copy_tests;
 mod google_native_export_tests;
 #[path = "job_manager_test/id_based_cross_fs_tests.rs"]
 mod id_based_cross_fs_tests;
+#[path = "job_manager_test/job_panic_tests.rs"]
+mod job_panic_tests;
 #[path = "job_manager_test/keep_folders_tests.rs"]
 mod keep_folders_tests;
 #[path = "job_manager_test/metadata_scan_tests.rs"]

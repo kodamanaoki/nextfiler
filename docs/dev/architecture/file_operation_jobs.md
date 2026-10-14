@@ -534,6 +534,14 @@ let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // 未完了ジョブを
   終了状態は registry に残らないため、`job_status()` は完了後 `None` を返す（成否は通知側で伝える）。
   なお Undo/Redo は registry を参照せず、`FileOperationNotifier::notify_complete` の成否と
   `TransferUndoInfo` から独自の履歴スタックを更新する（#541）。
+- **ジョブ本体の panic は `run_job` が受け止める**（#2626）。`execute()` を `catch_unwind` で包み、
+  panic を `AppError::InternalError`（`error-detail-job-panicked`、panic の文言つき）へ変えて
+  通常の失敗と同じく registry 削除 → 完了通知へ流す。UI 側は `Err` の完了として進捗ダイアログ・
+  processing カウント・`pending_*` を片付ける。Exclusive の実行スレッドはディスパッチャへの完了を
+  Drop（`DoneOnDrop`）で送るので、`run_job` の外側（完了通知など）が panic してもレーンは塞がらない。
+  前提はビルドが `panic = "unwind"`（Cargo.toml に `[profile]` の `panic` 指定が無い既定）であること。
+  なお結果を専用メッセージで運ぶ `CompletionRoute::Dedicated` のジョブは、panic すると専用メッセージが
+  出ないため UI の待ち状態（読み込み中など）は残る。
 - `list_jobs()` は**未完了ジョブ（待機中・実行中の両方）**を `JobDescriptor`
   （`JobId` / `JobStatus` / `JobLane` / `op_type` / 投入時刻）として `JobId` 昇順で返す（#2018）。
   採番が単調なので昇順＝投入順で、**同じ時刻に投入された 2 件でも並びが決定的**になる。
