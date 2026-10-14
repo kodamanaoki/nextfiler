@@ -973,7 +973,11 @@ fn verify_does_not_follow_links_inside_the_base() {
         matches!(c, CallLog::ListDirectory(p) if p.as_path() == std::path::Path::new("C:/work/link"))
     });
     assert!(!listed_link, "リンクのフォルダーへ降りない");
-    for p in ["C:/work/link/x.txt", "C:/work/link.txt", "C:/work/sftp_link.txt"] {
+    for p in [
+        "C:/work/link/x.txt",
+        "C:/work/link.txt",
+        "C:/work/sftp_link.txt",
+    ] {
         assert_eq!(open_reads(&fs, &PathBuf::from(p)), 0, "{p} を読まない");
     }
 }
