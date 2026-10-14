@@ -17,7 +17,6 @@
 //!     crate::presentation::windows::window_state::TransferReportController
 
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -124,8 +123,8 @@ const COL_WIDTHS: [i32; 3] = [200, 340, 200];
 
 struct DialogState {
     rows: Vec<ReportRow>,
-    /// 再試行に選ばれた出所。モーダルを抜けるときに書き込む。
-    selected: Rc<RefCell<Vec<PathBuf>>>,
+    /// 再試行に選ばれた行の index（`rows` と報告は同順・同数）。モーダルを抜けるときに書き込む。
+    selected: Rc<RefCell<Vec<usize>>>,
     h_font: HFONT,
     dpi: u32,
     /// 一覧に検証の行（#1387）があるか。要約の文言を切り替える。
@@ -268,12 +267,15 @@ impl DialogState {
         }
     }
 
-    /// チェックの付いた行の出所を集める。
+    /// チェックの付いた行の index を集める。
+    ///
+    /// **出所のパスを返さない**（#2648）。同じパスで出所 FS の違う行（横断集約一覧）が並ぶと、
+    /// パスで引き戻す側が片方のチェックで両方を選んでしまう。
     ///
     /// **チェック状態は `LVM_GETITEMSTATE` の `LVIS_STATEIMAGEMASK` で読む。** 状態イメージの
     /// 添字が 2 のときチェック済み（1 が未チェック）——`LVIS_SELECTED` とは別物で、そちらを
     /// 読むと「ハイライトされている行」を返してしまう。
-    fn checked_sources(&self, window: HWND) -> Vec<PathBuf> {
+    fn checked_rows(&self, window: HWND) -> Vec<usize> {
         // SAFETY: `window` の子の ListView へ状態を問い合わせる。
         unsafe {
             let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
@@ -291,7 +293,7 @@ impl DialogState {
                     );
                     (state.0 as u32) >> 12 == 2
                 })
-                .map(|(_, row)| row.src.clone())
+                .map(|(index, _)| index)
                 .collect()
         }
     }
@@ -318,7 +320,7 @@ impl DialogHandler for DialogState {
     fn on_command(&mut self, window: HWND, ctrl_id: i32, _code: u32) -> LRESULT {
         match ctrl_id {
             ID_RETRY => {
-                *self.selected.borrow_mut() = self.checked_sources(window);
+                *self.selected.borrow_mut() = self.checked_rows(window);
                 DialogHelper::restore_parent_and_close(window);
             }
             // 閉じるときは何も選ばれていない扱い。**ここで `selected` を消さない**——
@@ -334,7 +336,7 @@ impl DialogHandler for DialogState {
     }
 }
 
-/// 一覧を出し、**再試行に選ばれた出所**を返す（何も選ばれなければ空）。
+/// 一覧を出し、**再試行に選ばれた行の index**（`unfinished` の位置）を返す（何も選ばれなければ空）。
 ///
 /// 投入はここでは行わない（モジュールの冒頭を参照）。`is_move` は文言の出し分けだけに使う
 /// ——コピーと移動では「運ばれなかった」の意味が違う（移動なら出所に残っている）。
@@ -343,7 +345,7 @@ pub fn show(
     unfinished: &[UnfinishedItem],
     is_move: bool,
     h_font: HFONT,
-) -> Vec<PathBuf> {
+) -> Vec<usize> {
     // SAFETY: `parent` は有効なウィンドウ。0 は取得失敗（既定の 96 へ倒す）。
     let dpi = unsafe { GetDpiForWindow(parent) };
     let dpi = if dpi == 0 { 96 } else { dpi };
@@ -368,7 +370,7 @@ pub fn show(
         },
     );
     let has_verify = has_verify_rows(unfinished);
-    let selected: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+    let selected: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
     let state = Rc::new(RefCell::new(DialogState {
         rows,
         selected: selected.clone(),

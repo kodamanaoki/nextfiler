@@ -26,6 +26,7 @@
 use crate::application::job_manager::TransferReport;
 use crate::domain::file_system::{
     Descend, FailureDetail, FileSystem, TransferSource, UnfinishedItem, UnfinishedKind,
+    is_same_filesystem,
 };
 use crate::domain::virtual_path::VirtualPath;
 use std::path::{Path, PathBuf};
@@ -212,14 +213,21 @@ fn location_of(src: &Path) -> String {
 /// 投入し直す——器はまだフォルダーのはずなので、もう一度直下の子を展開させる。器の下の子が
 /// 個別に読めなかった行（`item.src != item.top_src`）はそのファイル / フォルダー自身を
 /// そのまま運べばよいだけなので、従来（`None`）と同じ経路へ落とす。
+///
+/// # owner は出所 FS ごと引き当てる（#2648）
+///
+/// 行は [`ChosenRow::src_fs`] に自分の出所 FS を持って来る。横断集約一覧（`tag://{id}` /
+/// `pinned://`）では別の SFTP 接続の同じサーバー内パス（`/home/u/a.txt`）が 1 転送に混ざる
+/// ので、パスだけで引くと**別の接続のファイルを運び直す**。
 pub fn retry_sources(
     submitted: &[TransferSource],
-    selected: &[&UnfinishedItem],
+    selected: &[ChosenRow<'_>],
 ) -> Vec<TransferSource> {
     selected
         .iter()
-        .filter_map(|item| {
-            let mut source = retry_source(submitted, item)?;
+        .filter_map(|row| {
+            let item = row.item;
+            let mut source = retry_source(submitted, item, row.src_fs)?;
             // 検証で問題になった行（#1387）は、宛先で実際に名乗っている名前へ書き直す。
             // 元の名前で再投入すると「両方残す」で残した既存のほうを上書きしうる。
             // どの分岐で組んだ項目にも効くよう、分岐ごとでなくここ 1 か所で行う。
@@ -231,11 +239,72 @@ pub fn retry_sources(
         .collect()
 }
 
+/// 一覧で選ばれた 1 行と、その出所 FS（#2648）。
+#[derive(Clone, Copy)]
+pub struct ChosenRow<'a> {
+    pub item: &'a UnfinishedItem,
+    /// 行の出所 FS。報告の行と FS の列が食い違っていた（積み込みの不具合）ときだけ `None`。
+    pub src_fs: Option<&'a dyn FileSystem>,
+}
+
+/// ダイアログが返した行の index（[`report_rows`] は報告と同順・同数）を、報告の行と出所 FS の
+/// 対へ戻す（#2648）。
+///
+/// **パスで引き戻さない**——同じパスで出所 FS の違う行（横断集約一覧）が並ぶと、片方を
+/// チェックしただけで両方が選ばれる。範囲外の index は捨てる。
+///
+/// 行と FS の列の長さが合わない報告は積み込みの不具合で、どの FS が行のものか決まらない。
+/// そのときは全行を `None`（FS 不明）で返し、引き当ては [`retry_sources`] が曖昧さを断る側へ倒す。
+pub fn chosen_rows<'a>(report: &'a TransferReport, indices: &[usize]) -> Vec<ChosenRow<'a>> {
+    let fs_known = report.unfinished_src_fs.len() == report.unfinished.len();
+    if !fs_known {
+        log::error!(
+            "転送報告の行と出所 FS の数が合わない（行 {} / FS {}）",
+            report.unfinished.len(),
+            report.unfinished_src_fs.len()
+        );
+    }
+    indices
+        .iter()
+        .filter_map(|&i| {
+            let item = report.unfinished.get(i)?;
+            let src_fs = fs_known.then(|| report.unfinished_src_fs[i].0.as_ref());
+            Some(ChosenRow { item, src_fs })
+        })
+        .collect()
+}
+
+/// 行の owner（投入時 / 展開後のトップレベル項目）を引き当てる（#2648）。
+///
+/// 突き合わせは**トップレベルのパスの一致**（実パス系でもフラット id 系でも同じ 1 本で成立
+/// する）**と出所 FS の同一性**（[`is_same_filesystem`]。ジョブのグループ分けと同じ規約）。
+///
+/// 出所 FS が分からない行（`None`）はパスだけで引くが、同じパスで FS の違う owner が 2 つ以上
+/// あれば**決めずに落とす**——先頭を採ると別の接続のファイルを運び直しうる。
+fn find_owner<'a>(
+    submitted: &'a [TransferSource],
+    item: &UnfinishedItem,
+    src_fs: Option<&dyn FileSystem>,
+) -> Option<&'a TransferSource> {
+    let mut candidates = submitted.iter().filter(|s| s.path == item.top_src);
+    match src_fs {
+        Some(fs) => candidates.find(|s| is_same_filesystem(s.fs.as_ref(), fs)),
+        None => {
+            let first = candidates.next()?;
+            candidates
+                .all(|s| is_same_filesystem(s.fs.as_ref(), first.fs.as_ref()))
+                .then_some(first)
+        }
+    }
+}
+
 /// 行 1 件を再投入用の項目へ組む（`retry_sources` の分岐本体）。
-fn retry_source(submitted: &[TransferSource], item: &UnfinishedItem) -> Option<TransferSource> {
-    // 突き合わせは**投入時トップレベルのパスの一致**だけ。実パス系でもフラット id 系
-    // でも同じ 1 本で成立する。
-    let owner = submitted.iter().find(|s| s.path == item.top_src)?;
+fn retry_source(
+    submitted: &[TransferSource],
+    item: &UnfinishedItem,
+    src_fs: Option<&dyn FileSystem>,
+) -> Option<TransferSource> {
+    let owner = find_owner(submitted, item, src_fs)?;
     match owner.descend {
         Some(Descend::Flatten { separator }) => {
             return Some(descended_retry(item, owner, separator));
@@ -378,13 +447,9 @@ impl TransferReportController {
         if selected.is_empty() {
             return;
         }
-        // ダイアログが返すのは出所のパスだけ。名前は一覧の行が持っているので引き当てる
-        // （`retry_sources` の規約）。
-        let chosen: Vec<&UnfinishedItem> = report
-            .unfinished
-            .iter()
-            .filter(|item| selected.contains(&item.src))
-            .collect();
+        // ダイアログが返すのは行の index。名前と出所 FS は報告の行が持っているので引き当てる
+        // （`retry_sources` の規約。パスで引き戻すと同じパスの別 FS の行まで選ばれる, #2648）。
+        let chosen = chosen_rows(&report, &selected);
         // **突き合わせ先は 2 本ある**（#1984）。降下集約はジョブの入口でフォルダーを配下の
         // ファイルへ展開するので、展開後のトップレベル（`report.sources`）と投入時の項目
         // （`pending.sources`）のどちらにしか居ない行がある——衝突でスキップされた配下の
