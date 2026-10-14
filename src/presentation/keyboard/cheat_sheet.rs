@@ -620,6 +620,7 @@ mod tests {
     /// 消える。`Shift` を起動修飾にすると、押すとサーチが始まる `Shift+Q` の行も消える。
     #[test]
     fn isearch_rows_follow_settings() {
+        crate::tests::i18n::init_i18n();
         fn keys_of(sheet: &[ShortcutCategory], label: &str) -> Vec<String> {
             let description = tr(label);
             sheet

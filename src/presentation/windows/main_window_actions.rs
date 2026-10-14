@@ -2534,6 +2534,7 @@ mod tests {
     fn every_tab_menu_item_has_a_label() {
         use crate::infrastructure::i18n::tr;
 
+        crate::tests::i18n::init_i18n();
         for item in TAB_MENU_ITEMS {
             let command = crate::presentation::command_registry::by_id(item.command)
                 .unwrap_or_else(|| panic!("id={} がコマンドレジストリに無い", item.command));
