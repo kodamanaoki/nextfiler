@@ -52,6 +52,11 @@ pub struct Tab {
     /// このタブで実行中の listing ジョブ。新ナビ投入時に旧ジョブを `request_cancel` し、
     /// 完了通知時に JobId 一致で stale 結果を破棄するための識別子。
     pub in_flight_listing: Option<JobId>,
+    /// 列挙ジョブの要求パスを `JobId` と組で控える。ジョブが panic して専用の完了（`ListDirComplete`）
+    /// が届かないとき、UI 側が失敗版を組むのに使う（#2646）。受け手は「現在地 == 要求パス」で
+    /// 失敗表示の宛先を決めるので、現在地で代用すると移動先の失敗が表示中のフォルダーに重なる。
+    /// 組にするのは、古い値を別のジョブへ誤用しないため。
+    pub in_flight_listing_path: Option<(JobId, crate::domain::virtual_path::VirtualPath)>,
     /// 継続的パス同期（#1432）がこのタブへ投入した列挙ジョブの印。完了してもこれを追従の起点に
     /// しない（起点にすると、追従された側がさらに反対側を追って往復する）。
     pub nav_sync_job: Option<NavSyncJob>,
@@ -477,6 +482,7 @@ impl Tab {
             list_view: None,
             pending_advance_landing: None,
             in_flight_listing: None,
+            in_flight_listing_path: None,
             nav_sync_job: None,
             streaming_listing: None,
             view_id: next_lv_view_id(),

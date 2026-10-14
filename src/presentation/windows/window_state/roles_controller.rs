@@ -532,7 +532,8 @@ impl RolesController {
     /// （#1480）。要求だけが残ると、タブへ戻ったときにメニュー / パレットのチェック（要求値を
     /// 読む）が古い並びのままの一覧と食い違い、ヘッダーのトグル基準もずれる。`in_flight_sort` が
     /// この `job_id` でない（上書き済み）なら、残っている要求は後続ジョブのものなので触らない。
-    pub(crate) fn forget_discarded_sort(
+    /// panic で完了が届かなかった背景ソート（#2646）の後始末にも使う。
+    pub(super) fn forget_discarded_sort(
         state: &mut WindowState,
         view_id: crate::application::roles_updater::ViewId,
         job_id: crate::application::job_manager::JobId,

@@ -224,21 +224,30 @@ impl FileOperationController {
         // 宣言する。ここに列挙を持たないので、新しいジョブを足したときの載せ忘れは起きない。
         //
         // ただし**ジョブ本体が panic した**ときだけは、専用メッセージが出ないので待ちが誰にも
-        // 外されない（`in_flight_listing` などが残る, #2646）。そのときも汎用経路へは載せず、
-        // 種別ごとの「待ちを解く」専用メッセージ（失敗版）を投函するだけにする。panic 以外の
-        // `Err`（キャンセル等）と `Ok` は従来どおり何もしない。
+        // 外されない（`in_flight_listing` などが残る, #2646）。そのときも汎用経路へは載せない。
+        // 種別ごとの解き方は `release_dedicated_wait` が持ち、Dedicated の全種別が腕を持つことは
+        // テストで表明する。作り直せる種別は専用メッセージの失敗版を投函し、作り直せない種別は
+        // そこで待ちを直接外す。panic 以外の `Err`（キャンセル等）と `Ok` は従来どおり何もしない。
         if file_op::completion_route(op_type) == CompletionRoute::Dedicated {
             if let Err(err) = &result
                 && crate::application::job_manager::is_job_panic(err)
             {
-                let release = Self::release_dedicated_wait(state, job_id, op_type, err);
-                if let Some(message) = release.post {
-                    crate::presentation::windows::main_window::app_message::post_app_message(
-                        window, message,
-                    );
-                }
-                if release.notify {
-                    Self::handle_error(window, op_type, err);
+                match Self::release_dedicated_wait(state, job_id, op_type, err) {
+                    Some(release) => {
+                        if let Some(message) = release.post {
+                            crate::presentation::windows::main_window::app_message::post_app_message(
+                                window, message,
+                            );
+                        }
+                        if release.notify {
+                            Self::handle_error(window, op_type, err);
+                        }
+                    }
+                    None => log::warn!(
+                        "job {} (op_type={op_type}) panicked but no panic release is defined; \
+                         its UI wait is not released",
+                        job_id.to_raw()
+                    ),
                 }
             }
             return;

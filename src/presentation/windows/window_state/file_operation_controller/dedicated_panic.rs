@@ -69,28 +69,32 @@ impl FileOperationController {
         job_id: JobId,
         op_type: usize,
         err: &AppError,
-    ) -> DedicatedRelease {
+    ) -> Option<DedicatedRelease> {
+        // `None` は「この種別の panic の扱いを決めていない」。Dedicated の全種別が `Some` を返す
+        // ことは `every_dedicated_op_has_a_panic_release` が表明する。
         match op_type {
-            file_op::LIST_DIR => Self::release_list_dir(state, job_id, err),
-            file_op::TREE_EXPAND => Self::release_tree_expand(state, job_id, err),
-            file_op::PREVIEW => Self::release_preview(state, job_id),
-            file_op::INFO_METADATA => Self::release_info_metadata(state, job_id),
-            file_op::FOLDER_SIZE => Self::release_folder_size(state, job_id),
+            file_op::LIST_DIR => Some(Self::release_list_dir(state, job_id, err)),
+            file_op::TREE_EXPAND => Some(Self::release_tree_expand(state, job_id, err)),
+            file_op::PREVIEW => Some(Self::release_preview(state, job_id)),
+            file_op::INFO_METADATA => Some(Self::release_info_metadata(state, job_id)),
+            file_op::FOLDER_SIZE => Some(Self::release_folder_size(state, job_id)),
             // 以下の4種は投入時の材料（並び順・リンクのパス・対象項目）が UI 側に残らず、専用
             // メッセージを作り直せない。待ちのフィールドを `job_id` 一致のときだけ直接外す。
-            file_op::SORT => Self::release_sort(state, job_id),
-            file_op::RESOLVE_SHORTCUT => {
-                Self::release_pending_pair(&mut state.ui.in_flight_shortcut, job_id)
-            }
-            file_op::RESOLVE_DUPLICATE_NAME => {
-                Self::release_pending_pair(&mut state.ui.in_flight_duplicate_name, job_id)
-            }
-            file_op::METADATA_SCAN => Self::release_metadata_scan(state, job_id),
+            file_op::SORT => Some(Self::release_sort(state, job_id)),
+            file_op::RESOLVE_SHORTCUT => Some(Self::release_pending_pair(
+                &mut state.ui.in_flight_shortcut,
+                job_id,
+            )),
+            file_op::RESOLVE_DUPLICATE_NAME => Some(Self::release_pending_pair(
+                &mut state.ui.in_flight_duplicate_name,
+                job_id,
+            )),
+            file_op::METADATA_SCAN => Some(Self::release_metadata_scan(state, job_id)),
             // ROLE_RESOLVE は**恒久的に何もしない**。resolve が `Err` で終わったときにも
             // in_flight が残る既存の扱いと揃えてある。ここで外すと、可視範囲の同期のたびに
             // 同じ範囲を再投入し → また panic → 外れる、のループになりうる。
-            file_op::ROLE_RESOLVE => DedicatedRelease::nothing(),
-            _ => DedicatedRelease::nothing(),
+            file_op::ROLE_RESOLVE => Some(DedicatedRelease::nothing()),
+            _ => None,
         }
     }
 
@@ -163,10 +167,16 @@ impl FileOperationController {
                 .iter()
                 .find(|t| t.in_flight_listing == Some(job_id))
             {
+                // 受け手は「現在地 == 要求パス」で失敗の表示先を決めるので、要求パスを控えから
+                // 取る。控えが無い（または別ジョブの）ときだけ現在地で代用する。
+                let path = match &tab.in_flight_listing_path {
+                    Some((id, requested)) if *id == job_id => requested.clone(),
+                    _ => tab.navigator.get_current_path().clone(),
+                };
                 return DedicatedRelease::post(AppMessage::ListDirComplete(ListDirCompletion {
                     job_id,
                     pane_index,
-                    path: tab.navigator.get_current_path().clone(),
+                    path,
                     result: Err(panic_error_copy(err)),
                 }));
             }
@@ -279,7 +289,12 @@ impl FileOperationController {
     /// 計算中の表示が `job_id` のものなら、中断（`Cancelled`）として畳ませる。受け手は
     /// 表示ごと消すだけで利用者へは何も見せないので、失敗の通知は完了側で出す（`notify`）。
     fn release_folder_size(state: &WindowState, job_id: JobId) -> DedicatedRelease {
-        let Some(current) = state.ui.folder_size.as_ref().filter(|f| f.job_id == job_id) else {
+        let Some(current) = state
+            .ui
+            .folder_size
+            .as_ref()
+            .filter(|f| f.job_id == job_id && f.running)
+        else {
             return DedicatedRelease::nothing();
         };
         DedicatedRelease {
@@ -361,7 +376,8 @@ mod tests {
             id,
             file_op::LIST_DIR,
             &panic_err(),
-        );
+        )
+        .expect("腕がある");
         let Some(AppMessage::ListDirComplete(completion)) = release.post else {
             panic!("ListDirComplete を組むはず");
         };
@@ -396,7 +412,8 @@ mod tests {
             id,
             file_op::PREVIEW,
             &panic_err(),
-        );
+        )
+        .expect("腕がある");
         assert!(!release.notify);
         let Some(AppMessage::PreviewReady(payload)) = release.post else {
             panic!("PreviewReady を組むはず");
@@ -427,7 +444,8 @@ mod tests {
             id,
             file_op::INFO_METADATA,
             &panic_err(),
-        );
+        )
+        .expect("腕がある");
         let Some(AppMessage::InfoMetadataReady(payload)) = release.post else {
             panic!("InfoMetadataReady を組むはず");
         };
@@ -461,7 +479,8 @@ mod tests {
             id,
             file_op::FOLDER_SIZE,
             &panic_err(),
-        );
+        )
+        .expect("腕がある");
         assert!(release.notify, "受け手は何も見せないので完了側で通知する");
         let Some(AppMessage::FolderSizeUpdate(update)) = release.post else {
             panic!("FolderSizeUpdate を組むはず");
@@ -489,7 +508,8 @@ mod tests {
                 id,
                 file_op::TREE_EXPAND,
                 &panic_err(),
-            );
+            )
+            .expect("腕がある");
             match release.post {
                 Some(AppMessage::TreeExpandComplete(c)) => {
                     assert_eq!(c.job_id, id);
@@ -521,6 +541,48 @@ mod tests {
         let c = target_of(&mut state, job(22)).expect("PathCompletion の持ち主");
         assert_eq!(c.target, ExpansionTarget::PathCompletion);
 
+        // BreadcrumbFlyout。
+        let view_id0 = state.ui.pane_manager.panes[0].active_tab().view_id;
+        state.ui.ui_components.breadcrumb_flyout = Some(
+            crate::presentation::windows::window_state::ui_components::BreadcrumbFlyoutPending {
+                job_id: job(24),
+                view_id: view_id0,
+                segment_index: 0,
+                target: crate::domain::virtual_path::VirtualPath::from_physical(
+                    std::path::PathBuf::from("C:\\"),
+                ),
+                anchor: (0, 0),
+            },
+        );
+        let c = target_of(&mut state, job(24)).expect("BreadcrumbFlyout の持ち主");
+        assert_eq!(c.target, ExpansionTarget::BreadcrumbFlyout);
+
+        // DialogPathCompletion。
+        state.ui.ui_components.dialog_path_completion = Some(
+            crate::presentation::windows::window_state::ui_components::DialogPathCompletionSlot {
+                dialog: window(),
+                parent_text: "C:\\".to_string(),
+                job_id: job(25),
+            },
+        );
+        let c = target_of(&mut state, job(25)).expect("DialogPathCompletion の持ち主");
+        assert_eq!(c.target, ExpansionTarget::DialogPathCompletion);
+
+        // CascadeDestMenu: 別の job が先に積まれていても、目的の job を探し当てる。
+        state.ui.ui_components.cascade_dest = Some(
+            crate::presentation::windows::window_state::cascade_dest_menu::CascadeDestSlot {
+                inbox: std::rc::Rc::new(
+                    crate::presentation::windows::window_state::cascade_dest_menu::CascadeInbox::new(
+                        window(),
+                    ),
+                ),
+                active_index: 0,
+                pending: vec![(job(300), 1), (job(26), 2)],
+            },
+        );
+        let c = target_of(&mut state, job(26)).expect("CascadeDestMenu の持ち主");
+        assert_eq!(c.target, ExpansionTarget::CascadeDestMenu);
+
         // PreviewSibling: 受け手へ渡すと preview_advance が外れる。
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
         state.ui.layout_state.preview_advance = Some(PendingAdvance {
@@ -548,6 +610,7 @@ mod tests {
 
     fn release(state: &mut WindowState, id: JobId, op: usize) -> DedicatedRelease {
         FileOperationController::release_dedicated_wait(state, id, op, &panic_err())
+            .expect("腕がある")
     }
 
     #[test]
@@ -669,6 +732,96 @@ mod tests {
     }
 
     #[test]
+    fn panic_releases_list_dir_carries_requested_path() {
+        use crate::domain::virtual_path::VirtualPath;
+        let (mut state, _d, _fs) = setup_test_state();
+        let id = job(15);
+        let requested = VirtualPath::from_physical(std::path::PathBuf::from("C:\\other"));
+        {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.in_flight_listing = Some(id);
+            tab.in_flight_listing_path = Some((id, requested.clone()));
+        }
+        let current = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .clone();
+        assert_ne!(current, requested, "前提: 現在地と要求パスは別");
+
+        let Some(AppMessage::ListDirComplete(completion)) =
+            release(&mut state, id, file_op::LIST_DIR).post
+        else {
+            panic!("ListDirComplete を組むはず");
+        };
+        assert_eq!(completion.path, requested);
+        DirectoryListingController::handle_list_dir_complete(&mut state, window(), completion);
+        assert_eq!(in_flight(&state), None);
+
+        // 控えの job_id が違えば現在地へ落ちる（古い値を別ジョブへ誤用しない）。
+        {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.in_flight_listing = Some(id);
+            tab.in_flight_listing_path = Some((job(16), requested.clone()));
+        }
+        let Some(AppMessage::ListDirComplete(completion)) =
+            release(&mut state, id, file_op::LIST_DIR).post
+        else {
+            panic!("ListDirComplete を組むはず");
+        };
+        assert_eq!(completion.path, current);
+    }
+
+    /// Dedicated の全種別が panic の扱いを持つ。新しい Dedicated を足して腕を忘れると落ちる。
+    #[test]
+    fn every_dedicated_op_has_a_panic_release() {
+        use crate::application::job_manager::file_op::CompletionRoute;
+        let (mut state, _d, _fs) = setup_test_state();
+        let mut count = 0;
+        for op in 0..10_000usize {
+            if file_op::completion_route(op) != CompletionRoute::Dedicated {
+                continue;
+            }
+            count += 1;
+            assert!(
+                FileOperationController::release_dedicated_wait(
+                    &mut state,
+                    job(777),
+                    op,
+                    &panic_err()
+                )
+                .is_some(),
+                "Dedicated の op_type {op} に panic の腕が無い（release_dedicated_wait に足す）"
+            );
+        }
+        assert_eq!(
+            count, 10,
+            "Dedicated の件数が変わった。新しい種別の腕を足したうえでこの数を更新する"
+        );
+    }
+
+    /// 計算が終わって結果を出している表示は、同じ job_id の panic 完了で消さない。
+    #[test]
+    fn panic_does_not_clear_a_finished_folder_size() {
+        use crate::presentation::windows::window_state::FolderSizeState;
+        let (mut state, _d, _fs) = setup_test_state();
+        let id = job(17);
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        state.ui.folder_size = Some(FolderSizeState {
+            job_id: id,
+            pane_index: 0,
+            view_id,
+            collected: Default::default(),
+            totals: Default::default(),
+            running: false,
+            mask: None,
+            on_disk: false,
+        });
+        let r = release(&mut state, id, file_op::FOLDER_SIZE);
+        assert!(r.post.is_none() && !r.notify);
+    }
+
+    #[test]
     fn release_without_owner_returns_none() {
         let (mut state, _d, _fs) = setup_test_state();
         for op in [
@@ -688,7 +841,8 @@ mod tests {
                 job(404),
                 op,
                 &panic_err(),
-            );
+            )
+            .expect("腕がある");
             assert!(release.post.is_none(), "op_type {op}");
             assert!(!release.notify, "op_type {op}");
         }
