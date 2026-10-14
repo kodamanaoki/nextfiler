@@ -5,6 +5,7 @@
 use super::*;
 use crate::domain::file_system::SubtreeFilter;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
+use std::path::PathBuf;
 
 fn fs() -> Arc<dyn FileSystem> {
     Arc::new(LocalFileSystem::new())
@@ -250,9 +251,36 @@ fn rows_keep_the_order_they_arrived_in() {
 
 // ─── 再試行の材料 ────────────────────────────────────────────────────────
 
+/// 本番と同じく**出所 FS の分かる行**として再試行を組む。行の FS は、パスの一致する owner の
+/// FS（owner が見つからない行は無関係な FS）——引き当ての `Some` 側を全テストが通るように。
+/// FS 不明（`None`）の側は `retry_without_fs` と曖昧さのテストが受け持つ。
 fn retry(submitted: &[TransferSource], selected: &[UnfinishedItem]) -> Vec<TransferSource> {
-    let refs: Vec<&UnfinishedItem> = selected.iter().collect();
-    retry_sources(submitted, &refs)
+    let stranger = fs();
+    let rows: Vec<ChosenRow<'_>> = selected
+        .iter()
+        .map(|item| ChosenRow {
+            item,
+            src_fs: Some(
+                submitted
+                    .iter()
+                    .find(|s| s.path == item.top_src)
+                    .map_or(stranger.as_ref(), |s| s.fs.as_ref()),
+            ),
+        })
+        .collect();
+    retry_sources(submitted, &rows)
+}
+
+/// 出所 FS を持たない行（FS 不明。報告の列が食い違ったとき）として再試行を組む。
+fn retry_without_fs(
+    submitted: &[TransferSource],
+    selected: &[UnfinishedItem],
+) -> Vec<TransferSource> {
+    let rows: Vec<ChosenRow<'_>> = selected
+        .iter()
+        .map(|item| ChosenRow { item, src_fs: None })
+        .collect();
+    retry_sources(submitted, &rows)
 }
 
 /// 配下の葉 1 行。**関係（owner と置き場所）は行が持って来る**ので、テストでも明示する。
@@ -645,4 +673,120 @@ fn a_row_without_a_submitted_owner_is_dropped() {
         "推測して宛先直下へ置かないこと: {:?}",
         out.iter().map(|s| &s.path).collect::<Vec<_>>()
     );
+}
+
+// ─── 出所 FS ごとの引き当て（#2648） ──────────────────────────────────────
+
+/// `fs` を出所に持つ、`path` のトップレベル項目。
+fn top_on(path: &str, fs: &Arc<dyn FileSystem>) -> TransferSource {
+    TransferSource {
+        fs: fs.clone(),
+        ..top(path)
+    }
+}
+
+/// 同じパス・別 FS の 2 行と出所 FS を持つ報告（横断集約一覧で別の SFTP 接続の
+/// `/home/u/a.txt` を 2 つ運んだ形）。
+fn same_path_report(fs_a: &Arc<dyn FileSystem>, fs_b: &Arc<dyn FileSystem>) -> TransferReport {
+    TransferReport {
+        unfinished: vec![skipped("/home/u/a.txt"), skipped("/home/u/a.txt")],
+        unfinished_src_fs: vec![
+            crate::application::job_manager::SourceFs(fs_a.clone()),
+            crate::application::job_manager::SourceFs(fs_b.clone()),
+        ],
+        sources: vec![],
+        nothing_matched: false,
+    }
+}
+
+/// **owner は行の出所 FS ごと引き当てる。** 同じパスの owner が 2 つ（別 FS）あるとき、各行の
+/// 再試行はその行の FS で組まれる。
+///
+/// 落ちる条件: パスだけで owner を引く（2 行とも先頭の owner の FS で組まれ、別の接続の
+/// ファイルを運び直す）。
+#[test]
+fn retry_uses_the_owner_on_the_rows_own_fs() {
+    let (fs_a, fs_b) = (fs(), fs());
+    let submitted = vec![
+        top_on("/home/u/a.txt", &fs_a),
+        top_on("/home/u/a.txt", &fs_b),
+    ];
+    let report = same_path_report(&fs_a, &fs_b);
+
+    // 2 行目だけ・1 行目だけ、の両方で確かめる（先頭を採る実装は 2 行目だけで落ちる）。
+    let second = retry_sources(&submitted, &chosen_rows(&report, &[1]));
+    assert_eq!(second.len(), 1);
+    assert!(
+        Arc::ptr_eq(&second[0].fs, &fs_b),
+        "2 行目は自分の FS で再試行すること"
+    );
+    let first = retry_sources(&submitted, &chosen_rows(&report, &[0]));
+    assert_eq!(first.len(), 1);
+    assert!(
+        Arc::ptr_eq(&first[0].fs, &fs_a),
+        "1 行目は自分の FS で再試行すること"
+    );
+}
+
+/// **出所 FS が分からない行は、同じパスで FS の違う owner があれば落とす。**
+///
+/// 落ちる条件: FS 不明の行で先頭の owner を採る（別の接続のファイルを運びうる）。
+#[test]
+fn an_ambiguous_owner_without_a_known_fs_is_dropped() {
+    let (fs_a, fs_b) = (fs(), fs());
+    let submitted = vec![
+        top_on("/home/u/a.txt", &fs_a),
+        top_on("/home/u/a.txt", &fs_b),
+    ];
+    let out = retry_without_fs(&submitted, &[skipped("/home/u/a.txt")]);
+    assert!(out.is_empty(), "推測で片方の接続を選ばないこと");
+}
+
+/// FS 不明の行でも、同じパスの owner が**同じ FS** に重なるだけ（展開後と投入時の列の両方に
+/// 居る項目）なら引き当てる。
+///
+/// 落ちる条件: 曖昧さの判定が FS ではなく件数で断る（従来の再試行が落ちる）。
+#[test]
+fn an_owner_repeated_on_the_same_fs_is_not_ambiguous() {
+    let fs_a = fs();
+    let submitted = vec![
+        top_on("/home/u/a.txt", &fs_a),
+        top_on("/home/u/a.txt", &fs_a),
+    ];
+    let out = retry_without_fs(&submitted, &[skipped("/home/u/a.txt")]);
+    assert_eq!(out.len(), 1);
+}
+
+/// **選ばれた行は index で引き戻す。** 同じパスの 2 行のうち 1 行だけ選べば 1 行だけが返る。
+///
+/// 落ちる条件: 行をパスで引き戻す（片方のチェックで同じパスの両方が選ばれる）。
+#[test]
+fn chosen_rows_picks_by_index_not_by_path() {
+    let (fs_a, fs_b) = (fs(), fs());
+    let report = same_path_report(&fs_a, &fs_b);
+    let chosen = chosen_rows(&report, &[1]);
+    assert_eq!(chosen.len(), 1);
+    assert!(std::ptr::eq(chosen[0].item, &report.unfinished[1]));
+    assert!(
+        chosen[0]
+            .src_fs
+            .is_some_and(|f| is_same_filesystem(f, fs_b.as_ref()))
+    );
+    assert!(
+        chosen_rows(&report, &[5]).is_empty(),
+        "範囲外の index は捨てる"
+    );
+}
+
+/// 行と FS の列の長さが合わない報告（積み込みの不具合）では、行の FS を推測しない。
+///
+/// 落ちる条件: 位置ずれのまま FS を対にする（別の行の FS で再試行が組まれる）。
+#[test]
+fn chosen_rows_without_a_matching_fs_column_has_no_fs() {
+    let (fs_a, fs_b) = (fs(), fs());
+    let mut report = same_path_report(&fs_a, &fs_b);
+    report.unfinished_src_fs.pop();
+    let chosen = chosen_rows(&report, &[0, 1]);
+    assert_eq!(chosen.len(), 2);
+    assert!(chosen.iter().all(|row| row.src_fs.is_none()));
 }

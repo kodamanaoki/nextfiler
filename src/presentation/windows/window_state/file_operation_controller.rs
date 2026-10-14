@@ -1241,6 +1241,7 @@ mod tests {
         use crate::presentation::components::job_history::JobOutcome;
         let report = |unfinished| crate::application::job_manager::TransferReport {
             unfinished,
+            unfinished_src_fs: vec![],
             sources: vec![],
             nothing_matched: true,
         };
@@ -1418,6 +1419,7 @@ mod tests {
                 std::path::PathBuf::from("C:\\a.txt"),
                 crate::domain::file_system::UnfinishedKind::VerifyMismatch,
             )],
+            unfinished_src_fs: vec![],
             sources: vec![],
             nothing_matched: false,
         };

@@ -16,7 +16,7 @@ use super::super::{
 use crate::domain::file_system::{Descend, FileItem, FileSystem, UnfinishedItem, UnfinishedKind};
 use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
 use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -943,4 +943,128 @@ fn flattened_items_after_failure_resolve_to_their_owner() {
             report.sources.iter().map(|s| &s.path).collect::<Vec<_>>()
         );
     }
+}
+
+// ---- #2648: 行ごとの出所 FS ----
+
+/// 報告の `unfinished_src_fs` が `unfinished` と同順・同数で、行ごとに `expected(行)` の FS を指すこと。
+fn assert_row_fs(
+    report: &TransferReport,
+    expected: impl Fn(&UnfinishedItem) -> Arc<dyn FileSystem>,
+) {
+    assert_eq!(
+        report.unfinished_src_fs.len(),
+        report.unfinished.len(),
+        "unfinished_src_fs は unfinished と同数: {:?}",
+        report.unfinished
+    );
+    for (row, fs) in report.unfinished.iter().zip(&report.unfinished_src_fs) {
+        let want = expected(row);
+        assert!(
+            crate::domain::file_system::is_same_filesystem(fs.0.as_ref(), want.as_ref()),
+            "行 {row:?} に別グループの FS が付いている"
+        );
+    }
+}
+
+/// 同じパス `C:\src\dir` を、別インスタンスの 2 つの FS から出す（横断集約一覧の再現）。
+/// 1 つ目は `sub` の列挙に失敗して止まり、2 つ目は未試行になる。
+fn same_path_two_fs_items(
+    src1: &Arc<MockFileSystem>,
+    src2: &Arc<MockFileSystem>,
+) -> Vec<TransferSource> {
+    let fs1: Arc<dyn FileSystem> = src1.clone();
+    let fs2: Arc<dyn FileSystem> = src2.clone();
+    let mut items = TransferSource::all_from(
+        vec![PathBuf::from("C:\\src\\dir")],
+        vec!["dir".to_string()],
+        &fs1,
+    );
+    items.extend(TransferSource::all_from(
+        vec![PathBuf::from("C:\\src\\dir")],
+        vec!["dir".to_string()],
+        &fs2,
+    ));
+    items
+}
+
+fn same_path_report_fs_check(
+    report: &TransferReport,
+    fs1: &Arc<dyn FileSystem>,
+    fs2: &Arc<dyn FileSystem>,
+) {
+    // 失敗行（sub）・同じトップレベルの未試行（a.txt）は 1 つ目の FS、後続グループの
+    // `C:\src\dir`（1 つ目と同じパス）は 2 つ目の FS。
+    assert_eq!(report.unfinished.len(), 3, "{:?}", report.unfinished);
+    assert_row_fs(report, |row| {
+        if row.kind == UnfinishedKind::NotAttempted && row.src == Path::new("C:\\src\\dir") {
+            fs2.clone()
+        } else {
+            fs1.clone()
+        }
+    });
+}
+
+/// 同じ境界パスが 2 つの FS から混ざっても、一覧の各行は**自分のグループの FS** を運ぶ（#2648）。
+/// Copy 側。
+///
+/// 落ちる条件: FS を積まない（長さが合わない）、先頭グループの FS を全行に付ける、
+/// 未試行行にグループごとの FS ではなく失敗したグループの FS を付ける。
+#[test]
+fn unfinished_rows_carry_their_group_fs_copy() {
+    let src1 = source(&["C:\\src\\dir\\sub"]);
+    let src2 = source(&[]);
+    let dest = dest();
+    let (res, report) = run_report(copy_job(same_path_two_fs_items(&src1, &src2), &dest), false);
+    assert!(res.is_err());
+    let (fs1, fs2): (Arc<dyn FileSystem>, Arc<dyn FileSystem>) = (src1, src2);
+    same_path_report_fs_check(&report, &fs1, &fs2);
+}
+
+/// [`unfinished_rows_carry_their_group_fs_copy`] の Move 側（`MoveJob` の積み込みは別の腕）。
+///
+/// 落ちる条件: コピー側と同じ（Move の積み込み箇所だけ FS を付け忘れる／取り違える）。
+#[test]
+fn unfinished_rows_carry_their_group_fs_move() {
+    let src1 = source(&["C:\\src\\dir\\sub"]);
+    let src2 = source(&[]);
+    let dest = dest();
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+    let job = MoveJob {
+        items: same_path_two_fs_items(&src1, &src2),
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs,
+        hwnd: None,
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        verify: false,
+    };
+    let (res, report) = run_report(job, false);
+    assert!(res.is_err());
+    let (fs1, fs2): (Arc<dyn FileSystem>, Arc<dyn FileSystem>) = (src1, src2);
+    same_path_report_fs_check(&report, &fs1, &fs2);
+}
+
+/// 経路 (c): 先頭グループの失敗で止まったあとの `untried_group_rows`。後続グループ（別の FS、
+/// 別のパス）の未試行行は、その項目自身の FS を運ぶ。
+///
+/// 落ちる条件: 未試行行に失敗したグループの FS を付ける／グループをまたいで FS の列がずれる。
+#[test]
+fn untried_group_rows_carry_the_fs_of_their_own_group() {
+    let src1 = source(&["C:\\src\\dir\\sub"]);
+    let src2 = other_source();
+    let dest = dest();
+    let (res, report) = run_report(copy_job(two_group_items(&src1, &src2), &dest), false);
+    assert!(res.is_err());
+    let (fs1, fs2): (Arc<dyn FileSystem>, Arc<dyn FileSystem>) = (src1, src2);
+    assert_eq!(report.unfinished.len(), 4, "{:?}", report.unfinished);
+    assert_row_fs(&report, |row| {
+        if row.src.starts_with("C:\\other") {
+            fs2.clone()
+        } else {
+            fs1.clone()
+        }
+    });
 }

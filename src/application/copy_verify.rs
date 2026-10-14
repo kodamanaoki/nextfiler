@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::application::file_hash::{HashAlgorithm, hash_stream};
+use crate::application::job_manager::UnfinishedRows;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, FailureDetail, FileSystem, PasswordSource, ProgressInfo, UnfinishedItem,
@@ -44,6 +45,8 @@ pub enum VerifyTargets {
     /// サーバー内コピーなど、ファイル単位の着地を名指せない転送。検証できなかったことを
     /// 報せるため、投入時のトップレベル項目だけを持つ。
     NotVerifiable {
+        /// 行の出所 FS（#2648。再試行の owner 引き当てに使う）。
+        src_fs: Arc<dyn FileSystem>,
         srcs: Vec<PathBuf>,
         names: Vec<String>,
     },
@@ -76,9 +79,9 @@ pub fn verify_targets(
     password: PasswordSource<'_>,
     cancel: Option<&AtomicBool>,
     progress: &dyn Fn(ProgressInfo),
-) -> (Vec<UnfinishedItem>, Result<(), AppError>) {
+) -> (UnfinishedRows, Result<(), AppError>) {
     let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
-    let mut issues = Vec::new();
+    let mut issues = UnfinishedRows::new();
     let mut jobs = Vec::new();
 
     // 段階 1: フォルダーを除き、大きさを引く（総量を先に出すため）。
@@ -96,12 +99,17 @@ pub fn verify_targets(
                             pair,
                             size: item.size,
                         }),
-                        Err(e) => issues.push(pair.into_unfinished(unreadable(&e))),
+                        Err(e) => issues.push(&src_fs, pair.into_unfinished(unreadable(&e))),
                     }
                 }
             }
-            VerifyTargets::NotVerifiable { srcs, names } => {
+            VerifyTargets::NotVerifiable {
+                src_fs,
+                srcs,
+                names,
+            } => {
                 issues.extend(
+                    &src_fs,
                     srcs.into_iter()
                         .zip(names)
                         .map(|(src, name)| UnfinishedItem {
@@ -143,13 +151,16 @@ pub fn verify_targets(
         report(index + 1, done_bytes);
         match verdict {
             Verdict::Match => {}
-            Verdict::Mismatch => {
-                issues.push(job.pair.into_unfinished(UnfinishedKind::VerifyMismatch))
-            }
+            Verdict::Mismatch => issues.push(
+                &job.src_fs,
+                job.pair.into_unfinished(UnfinishedKind::VerifyMismatch),
+            ),
             Verdict::Unreadable(AppError::OperationCancelled) => {
                 return (issues, Err(AppError::OperationCancelled));
             }
-            Verdict::Unreadable(e) => issues.push(job.pair.into_unfinished(unreadable(&e))),
+            Verdict::Unreadable(e) => {
+                issues.push(&job.src_fs, job.pair.into_unfinished(unreadable(&e)))
+            }
         }
     }
     (issues, Ok(()))
@@ -226,13 +237,14 @@ mod tests {
         pairs: Vec<VerifyPair>,
     ) -> (Vec<UnfinishedItem>, Result<(), AppError>) {
         let src_fs: Arc<dyn FileSystem> = src;
-        verify_targets(
+        let (rows, res) = verify_targets(
             vec![VerifyTargets::Pairs { src_fs, pairs }],
             dest,
             None,
             None,
             &|_| {},
-        )
+        );
+        (rows.into_parts().0, res)
     }
 
     fn opened(fs: &MockFileSystem) -> usize {
@@ -387,8 +399,10 @@ mod tests {
     #[test]
     fn not_verifiable_groups_become_not_verified_rows() {
         let dest = MockFileSystem::new(vec![]);
+        let src_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let (rows, res) = verify_targets(
             vec![VerifyTargets::NotVerifiable {
+                src_fs: src_fs.clone(),
                 srcs: vec![PathBuf::from("od://a")],
                 names: vec!["a.txt".to_string()],
             }],
@@ -398,7 +412,9 @@ mod tests {
             &|_| {},
         );
         assert!(res.is_ok());
+        let (rows, fs) = rows.into_parts();
         assert_eq!(rows.len(), 1);
+        assert!(Arc::ptr_eq(&fs[0].0, &src_fs));
         assert_eq!(rows[0].kind, UnfinishedKind::NotVerified);
         assert_eq!(rows[0].name, "a.txt");
     }
@@ -463,6 +479,7 @@ mod tests {
             },
         );
         assert!(matches!(res, Err(AppError::OperationCancelled)));
+        let rows = rows.into_parts().0;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, UnfinishedKind::VerifyMismatch);
     }

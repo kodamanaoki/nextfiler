@@ -103,13 +103,14 @@
 //! [`Descend::Lift`] とは併用しない（除外付きの転送は通常の配置でしか投入されない）ので、
 //! 両者の腕では除外を見ない。
 
+use crate::application::job_manager::UnfinishedRows;
 use crate::application::roles_updater::RoleResolver;
 use crate::application::subtree_mask::SubtreeMask;
 use crate::domain::error::AppError;
 use crate::domain::exclude_patterns::ExcludePatterns;
 use crate::domain::file_system::{
     ByteProgressScope, Descend, DescendOrigin, DescendedPlacement, EmptyDirRemoval, FailureDetail,
-    FileItem, FileType, ProgressInfo, SubtreeFilter, TransferSource, UnfinishedItem,
+    FileItem, FileSystem, FileType, ProgressInfo, SubtreeFilter, TransferSource, UnfinishedItem,
     UnfinishedKind, VecSink, descended_flatten_name,
 };
 use std::cmp::Reverse;
@@ -239,7 +240,7 @@ pub(super) fn expand_descended(
     items: &[TransferSource],
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
     cancellation_token: &AtomicBool,
-    unfinished: &mut Vec<UnfinishedItem>,
+    rows_out: &mut UnfinishedRows,
     metadata: &dyn RoleResolver,
 ) -> Result<DescendExpansion, AppError> {
     // 降下の指示もマスクも 1 つも無ければ、従来の転送と 1 バイトも違わない道を通す
@@ -266,8 +267,17 @@ pub(super) fn expand_descended(
     let mut top_mask: Option<(String, SubtreeMask)> = None;
     // 展開が長引いたときだけ「収集中」を知らせる（#2577）。
     let mut ticker = CollectTicker::new();
+    // 項目ごとの取りこぼし行（#2648）。内部ヘルパーは `Vec` に積むので、**その項目由来の行**を
+    // 次の項目の頭（と最後）で `item.fs` と対にして `rows_out` へ移す。`continue` の経路も
+    // 同じ場所で拾える。`?` で抜けるときは `expand_descended` ごと `Err` で、一覧は書かれない。
+    let mut unfinished: Vec<UnfinishedItem> = Vec::new();
+    let mut unfinished_fs: Option<&Arc<dyn FileSystem>> = None;
 
     for item in items {
+        if let Some(fs) = unfinished_fs.take() {
+            rows_out.extend(fs, std::mem::take(&mut unfinished));
+        }
+        unfinished_fs = Some(&item.fs);
         // 直接選んだファイルもメタデータを 1 件ずつ読みうる（#2577）ので、項目ごとに中断を見る。
         if cancellation_token.load(Ordering::Relaxed) {
             return Err(AppError::OperationCancelled);
@@ -350,7 +360,7 @@ pub(super) fn expand_descended(
                         mask,
                         progress,
                         cancellation_token,
-                        unfinished,
+                        &mut unfinished,
                         &mut placements,
                         &mut opened,
                         &mut expanded,
@@ -367,7 +377,7 @@ pub(super) fn expand_descended(
                         progress,
                         cancellation_token,
                         &mut ExcludeOut {
-                            unfinished,
+                            unfinished: &mut unfinished,
                             placements: &mut placements,
                             expanded: &mut expanded,
                             ensure_dirs: &mut ensure_dirs,
@@ -414,7 +424,7 @@ pub(super) fn expand_descended(
                     entry,
                     progress,
                     cancellation_token,
-                    unfinished,
+                    &mut unfinished,
                     &mut placements,
                     &mut opened,
                     &mut expanded,
@@ -599,6 +609,10 @@ pub(super) fn expand_descended(
         }
     }
 
+    if let Some(fs) = unfinished_fs {
+        rows_out.extend(fs, unfinished);
+    }
+
     // 分母を確定させた 1 通（進捗ダイアログはここで作られ、転送が始まるまで現れない）。
     progress(collecting(expanded.len(), "", ticker.scope()));
     Ok(DescendExpansion {
@@ -655,13 +669,16 @@ pub(super) fn collect_masked_files(
         }
         descendable.push(item.clone());
     }
+    // 件数しか使わないので、出所 FS つきの集約へ受けてから行だけを渡す。
+    let mut rows = UnfinishedRows::new();
     let expansion = expand_descended(
         &descendable,
         progress,
         cancellation_token,
-        unfinished,
+        &mut rows,
         metadata,
     )?;
+    unfinished.extend(rows.into_parts().0);
     Ok(expansion.items)
 }
 
