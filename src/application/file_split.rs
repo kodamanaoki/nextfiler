@@ -49,6 +49,13 @@ pub(crate) struct DirEntry {
     pub(crate) path: PathBuf,
     pub(crate) size: u64,
     pub(crate) is_file: bool,
+    /// リンク（シンボリックリンク・ジャンクション・その他の opaque な reparse point）か。
+    /// 分割・結合は見ない。チェックサムの検証が、基準のフォルダーの外へ辿らないために使う（#2634）。
+    ///
+    /// 属性ビットとドメインの種別を両方見る。SFTP / FTP はリンクを `FileType::Symlink` +
+    /// `attributes = 0` で返すので、属性だけでは素通りする（重複検索の走査と同じ規則）。
+    /// 中身を透過的に読める tag（重複除去など）は実体なのでリンクとしない（#2402）。
+    pub(crate) is_link: bool,
 }
 
 /// キャンセル済みなら `true`。トークンが無いときは常に `false`。
@@ -107,10 +114,12 @@ pub(crate) fn index_directory(
         if item.file_type == FileType::ParentDir {
             continue;
         }
+        let is_link = item.file_type == FileType::Symlink || item.is_opaque_reparse_point();
         index
             .entry(equivalence.name_key(&item.name))
             .or_default()
             .push(DirEntry {
+                is_link,
                 name: item.name,
                 path: item.path,
                 size: item.size,
