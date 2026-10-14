@@ -956,6 +956,7 @@ op-compare-content-title = 内容の比較
 op-fetch-for-diff-title = 差分ツールへ渡すファイルの取得
 op-fetch-for-edit-title = 編集のためのファイルの取得
 op-edit-write-back-title = 編集したファイルの書き戻し
+op-resolve-shortcut-title = ショートカットを開く
 
 dialog-property-title = 属性の変更: {$filename}
 dialog-property-readonly = 読み取り専用

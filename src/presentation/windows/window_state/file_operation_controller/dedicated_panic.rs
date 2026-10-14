@@ -76,13 +76,82 @@ impl FileOperationController {
             file_op::PREVIEW => Self::release_preview(state, job_id),
             file_op::INFO_METADATA => Self::release_info_metadata(state, job_id),
             file_op::FOLDER_SIZE => Self::release_folder_size(state, job_id),
-            // SORT / RESOLVE_SHORTCUT / RESOLVE_DUPLICATE_NAME / METADATA_SCAN は M2 で実装する。
-            //
+            // 以下の4種は投入時の材料（並び順・リンクのパス・対象項目）が UI 側に残らず、専用
+            // メッセージを作り直せない。待ちのフィールドを `job_id` 一致のときだけ直接外す。
+            file_op::SORT => Self::release_sort(state, job_id),
+            file_op::RESOLVE_SHORTCUT => {
+                Self::release_pending_pair(&mut state.ui.in_flight_shortcut, job_id)
+            }
+            file_op::RESOLVE_DUPLICATE_NAME => {
+                Self::release_pending_pair(&mut state.ui.in_flight_duplicate_name, job_id)
+            }
+            file_op::METADATA_SCAN => Self::release_metadata_scan(state, job_id),
             // ROLE_RESOLVE は**恒久的に何もしない**。resolve が `Err` で終わったときにも
             // in_flight が残る既存の扱いと揃えてある。ここで外すと、可視範囲の同期のたびに
             // 同じ範囲を再投入し → また panic → 外れる、のループになりうる。
+            file_op::ROLE_RESOLVE => DedicatedRelease::nothing(),
             _ => DedicatedRelease::nothing(),
         }
+    }
+
+    /// 背景ソートの待ち。`apply_sort_sync` 等の同期再ソートへは**落とさない**（同じ比較で
+    /// UI スレッドが panic しうる）。要求の記憶も含めた後始末は `forget_discarded_sort` と同じ。
+    /// ヘッダー表示が元へ戻るだけなので通知しない。
+    fn release_sort(state: &mut WindowState, job_id: JobId) -> DedicatedRelease {
+        let view_id = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .flat_map(|pane| pane.tabs.iter())
+            .find(|tab| tab.in_flight_sort == Some(job_id))
+            .map(|tab| tab.view_id);
+        if let Some(view_id) = view_id {
+            crate::presentation::windows::window_state::RolesController::forget_discarded_sort(
+                state, view_id, job_id,
+            );
+        }
+        DedicatedRelease::nothing()
+    }
+
+    /// `(添字, JobId)` の形の待ち（ショートカット解決・複製の一意名解決）を、`job_id` 一致のとき
+    /// だけ外す。利用者が起こした操作が無言で消えるので通知する。
+    fn release_pending_pair(slot: &mut Option<(usize, JobId)>, job_id: JobId) -> DedicatedRelease {
+        if slot.is_some_and(|(_, id)| id == job_id) {
+            *slot = None;
+            return DedicatedRelease {
+                post: None,
+                notify: true,
+            };
+        }
+        DedicatedRelease::nothing()
+    }
+
+    /// メタデータ全件走査の待ちを外す。**再投入（`ensure_metadata_scan`）も、待ちマークを今ある
+    /// 値で当てること（`apply_pending_mark`）もしない**——決まって panic する入力だと
+    /// panic → 再投入のループになり、未走査のまま当てると誤マークになる。この走査を待っていた
+    /// マークは捨てる（残すと後の `ensure_metadata_scan` が未走査の値で当ててしまう）。
+    fn release_metadata_scan(state: &mut WindowState, job_id: JobId) -> DedicatedRelease {
+        for pane in state.ui.pane_manager.panes.iter_mut() {
+            for tab in pane.tabs.iter_mut() {
+                if tab.metadata_scan != Some(job_id) {
+                    continue;
+                }
+                tab.metadata_scan = None;
+                let awaited = tab
+                    .pending_metadata_mark
+                    .as_ref()
+                    .is_some_and(|m| m.awaiting == Some(job_id));
+                if awaited {
+                    tab.pending_metadata_mark = None;
+                }
+                return DedicatedRelease {
+                    post: None,
+                    notify: awaited,
+                };
+            }
+        }
+        DedicatedRelease::nothing()
     }
 
     /// `Tab.in_flight_listing == Some(job_id)` のタブを探し、`ListDirComplete(Err)` を組む。
@@ -477,6 +546,128 @@ mod tests {
         assert!(target_of(&mut state, job(99)).is_none());
     }
 
+    fn release(state: &mut WindowState, id: JobId, op: usize) -> DedicatedRelease {
+        FileOperationController::release_dedicated_wait(state, id, op, &panic_err())
+    }
+
+    #[test]
+    fn panic_releases_sort() {
+        let (mut state, _d, _fs) = setup_test_state();
+        let id = job(51);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_sort = Some(id);
+        let r = release(&mut state, job(52), file_op::SORT);
+        assert!(r.post.is_none() && !r.notify);
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab().in_flight_sort,
+            Some(id),
+            "job_id 不一致なら触らない"
+        );
+        let r = release(&mut state, id, file_op::SORT);
+        assert!(r.post.is_none() && !r.notify);
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab().in_flight_sort,
+            None
+        );
+    }
+
+    #[test]
+    fn panic_releases_shortcut() {
+        let (mut state, _d, _fs) = setup_test_state();
+        state.ui.in_flight_shortcut = Some((0, job(61)));
+        let r = release(&mut state, job(62), file_op::RESOLVE_SHORTCUT);
+        assert!(r.post.is_none() && !r.notify);
+        assert!(state.ui.in_flight_shortcut.is_some());
+        let r = release(&mut state, job(61), file_op::RESOLVE_SHORTCUT);
+        assert!(r.post.is_none() && r.notify);
+        assert!(state.ui.in_flight_shortcut.is_none());
+    }
+
+    #[test]
+    fn panic_releases_duplicate_name() {
+        let (mut state, _d, _fs) = setup_test_state();
+        state.ui.in_flight_duplicate_name = Some((0, job(71)));
+        let r = release(&mut state, job(72), file_op::RESOLVE_DUPLICATE_NAME);
+        assert!(r.post.is_none() && !r.notify);
+        assert!(state.ui.in_flight_duplicate_name.is_some());
+        let r = release(&mut state, job(71), file_op::RESOLVE_DUPLICATE_NAME);
+        assert!(r.post.is_none() && r.notify);
+        assert!(state.ui.in_flight_duplicate_name.is_none());
+    }
+
+    /// 待ちマークを当てずに捨て、走査を再投入しない。残すと後の `ensure_metadata_scan` の
+    /// idle_with_pending が未走査の値でマークを当てる。
+    #[test]
+    fn metadata_scan_panic_does_not_resubmit_or_mark() {
+        use crate::presentation::windows::window_state::tab::PendingMetadataMark;
+        let (mut state, _d, _fs) = setup_test_state();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let mark = |awaiting| PendingMetadataMark {
+            pattern: "*.jpg".to_string(),
+            toggle: false,
+            location: String::new(),
+            awaiting: Some(awaiting),
+        };
+        let id = job(81);
+        {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.metadata_scan = Some(id);
+            tab.pending_metadata_mark = Some(mark(id));
+        }
+        let r = release(&mut state, id, file_op::METADATA_SCAN);
+        assert!(r.post.is_none());
+        assert!(r.notify, "待ちマークがあったので通知する");
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        assert!(tab.metadata_scan.is_none(), "再投入していない");
+        assert!(tab.pending_metadata_mark.is_none(), "当てずに捨てる");
+
+        // 待ちマークが無ければ通知しない。
+        let id2 = job(82);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .metadata_scan = Some(id2);
+        let r = release(&mut state, id2, file_op::METADATA_SCAN);
+        assert!(!r.notify);
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .metadata_scan
+                .is_none()
+        );
+
+        // 別の走査を待つマークは捨てない。
+        let id3 = job(83);
+        {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.metadata_scan = Some(id3);
+            tab.pending_metadata_mark = Some(mark(job(999)));
+        }
+        let r = release(&mut state, id3, file_op::METADATA_SCAN);
+        assert!(!r.notify);
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .pending_metadata_mark
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn role_resolve_panic_is_untouched() {
+        let (mut state, _d, _fs) = setup_test_state();
+        let id = job(91);
+        state.ui.tree_view_state.in_flight_role_jobs.insert(3, id);
+        let r = release(&mut state, id, file_op::ROLE_RESOLVE);
+        assert!(r.post.is_none() && !r.notify);
+        assert_eq!(
+            state.ui.tree_view_state.in_flight_role_jobs.get(&3),
+            Some(&id)
+        );
+    }
+
     #[test]
     fn release_without_owner_returns_none() {
         let (mut state, _d, _fs) = setup_test_state();
@@ -486,6 +677,11 @@ mod tests {
             file_op::PREVIEW,
             file_op::INFO_METADATA,
             file_op::FOLDER_SIZE,
+            file_op::SORT,
+            file_op::RESOLVE_SHORTCUT,
+            file_op::RESOLVE_DUPLICATE_NAME,
+            file_op::METADATA_SCAN,
+            file_op::ROLE_RESOLVE,
         ] {
             let release = FileOperationController::release_dedicated_wait(
                 &mut state,
