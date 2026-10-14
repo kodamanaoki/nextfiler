@@ -20,6 +20,7 @@ use crate::application::job_manager::{
 };
 use crate::application::preview::{MetaReason, PreviewMeta, PreviewResult};
 use crate::domain::error::AppError;
+use crate::presentation::itemviews::item_list_view::ViewPlaceholder;
 use crate::presentation::windows::main_window::app_message::AppMessage;
 use crate::presentation::windows::window_state::WindowState;
 use crate::presentation::windows::window_state::ui_components::PathListing;
@@ -89,7 +90,7 @@ impl FileOperationController {
                 &mut state.ui.in_flight_duplicate_name,
                 job_id,
             )),
-            file_op::METADATA_SCAN => Some(Self::release_metadata_scan(state, job_id)),
+            file_op::METADATA_SCAN => Some(Self::release_metadata_scan(state, job_id, err)),
             // ROLE_RESOLVE は**恒久的に何もしない**。resolve が `Err` で終わったときにも
             // in_flight が残る既存の扱いと揃えてある。ここで外すと、可視範囲の同期のたびに
             // 同じ範囲を再投入し → また panic → 外れる、のループになりうる。
@@ -135,7 +136,18 @@ impl FileOperationController {
     /// 値で当てること（`apply_pending_mark`）もしない**——決まって panic する入力だと
     /// panic → 再投入のループになり、未走査のまま当てると誤マークになる。この走査を待っていた
     /// マークは捨てる（残すと後の `ensure_metadata_scan` が未走査の値で当ててしまう）。
-    fn release_metadata_scan(state: &mut WindowState, job_id: JobId) -> DedicatedRelease {
+    ///
+    /// メタデータ条件の即時フィルター（#2572）が掛かっているなら、一覧のプレースホルダーを
+    /// 失敗へ切り替えて通知する。「読み込み中」の表示はジョブの有無でなくキーに `Unscanned` が
+    /// 残るかで決まる（`filter_awaits_metadata`）ので、待ちを外しただけでは可視 0 件の一覧が
+    /// 完了しない「メタデータを読み込み中」のまま残る（PR#2654 レビュー P2）。未取得の値を
+    /// 走査済みとして書き込む（成功扱いにする）ことはしない。プレースホルダーは 1 件でも行が
+    /// あれば描かれないので、件数を見ずに立ててよい。
+    fn release_metadata_scan(
+        state: &mut WindowState,
+        job_id: JobId,
+        err: &AppError,
+    ) -> DedicatedRelease {
         for pane in state.ui.pane_manager.panes.iter_mut() {
             for tab in pane.tabs.iter_mut() {
                 if tab.metadata_scan != Some(job_id) {
@@ -149,9 +161,19 @@ impl FileOperationController {
                 if awaited {
                     tab.pending_metadata_mark = None;
                 }
+                let filter_waits = tab
+                    .list_view
+                    .as_ref()
+                    .is_some_and(|lv| lv.filter_reads_metadata());
+                if filter_waits && let Some(lv) = &tab.list_view {
+                    lv.set_placeholder(ViewPlaceholder::Error {
+                        key: err.message_key(),
+                        args: err.message_args(),
+                    });
+                }
                 return DedicatedRelease {
                     post: None,
-                    notify: awaited,
+                    notify: awaited || filter_waits,
                 };
             }
         }

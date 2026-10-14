@@ -555,7 +555,9 @@ let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // 未完了ジョブを
     `job_id` の持ち主を探して宛先を決める。
   - 材料が UI 側に残らない種別（SORT / RESOLVE_SHORTCUT / RESOLVE_DUPLICATE_NAME / METADATA_SCAN）は
     待ちのフィールドを直接外す。METADATA_SCAN は再投入もパターンマークの適用もしない
-    （決まって panic する入力で panic → 再投入のループになるため）。
+    （決まって panic する入力で panic → 再投入のループになるため）。メタデータ条件の即時フィルターが
+    掛かっていれば一覧のプレースホルダーを失敗へ切り替えて通知する——「読み込み中」の表示はジョブの
+    有無でなくキーに `Unscanned` が残るかで決まるので、待ちを外すだけでは消えない。
   - ROLE_RESOLVE は何もしない。`resolve` の `Err` でも in_flight が残る既存の扱いと揃え、
     可視範囲の同期のたびに再投入して panic を繰り返さないため（範囲外へのスクロールか再列挙で解ける）。
   - 利用者の操作が無反応で終わる種別（フォルダーサイズ・ショートカットを開く・複製・待ちのあった
