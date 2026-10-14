@@ -2272,6 +2272,9 @@ toast-checksum-verify-unsupported = この場所ではチェックサムファ�
 toast-checksum-created = {$count} 個のチェックサムファイルを作成しました
 # SFV は「;」で始まる行をコメントとして読み飛ばす（#1391）。トーストは約 27 文字で切れるので短く。
 toast-checksum-sfv-unrepresentable = 「;」で始まる名前は SFV で書けません
+# SFV にはエスケープが無く、「\」は区切り・改行は行の切れ目・末尾の空白は削れて読まれる（#2628）。
+toast-checksum-sfv-backslash-newline = 「\」か改行を含む名前は SFV で書けません
+toast-checksum-sfv-trailing-space = 末尾が空白の名前は SFV で書けません
 checksum-verify-title = チェックサムファイルで検証
 checksum-verify-col-status = 結果
 checksum-verify-col-file = ファイル

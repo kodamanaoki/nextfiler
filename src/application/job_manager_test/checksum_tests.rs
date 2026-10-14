@@ -416,6 +416,48 @@ fn create_refuses_sfv_names_that_would_read_as_comments() {
     run(&job).unwrap();
 }
 
+/// SFV で `\`・改行・末尾の空白を含む名前は、書いても自分で検証できない（`\` は区切り、改行は
+/// 行の切れ目、末尾の空白は解析で削れる）ので、書く前に断る。GNU 形式ならエスケープで書ける。
+/// これらの名前はローカルには（末尾の全角空白を除き）付かず、リモート FS への作成（#2627）で届く。
+#[test]
+fn create_refuses_sfv_names_with_backslash_newline_or_trailing_space() {
+    for name in ["a\\b.txt", "a\nb.txt", "a.txt ", "a.txt\u{3000}"] {
+        let fs = mock_with_files(&[(name, b"abc")]);
+        let (job, outcome) = create_job(
+            fs.clone(),
+            vec![target(name, 3)],
+            ChecksumFormat::Sfv,
+            ChecksumCreateMode::Combined {
+                name: "out.sfv".to_string(),
+            },
+        );
+        let err = run(&job).expect_err("SFV では書けない");
+        assert!(
+            matches!(err, AppError::InvalidFileName(ref n) if n == name),
+            "{name:?}: {err:?}"
+        );
+        assert!(
+            !fs.get_calls().iter().any(|c| matches!(
+                c,
+                CallLog::OpenRead(_) | CallLog::CreateFile(..) | CallLog::OpenWrite(..)
+            )),
+            "{name:?}: 読みも作りもしない"
+        );
+        assert!(outcome.lock().unwrap().is_none(), "{name:?}");
+
+        // 対照: SHA-256（GNU 形式）なら同じ名前で書ける。
+        let (job, _) = create_job(
+            fs.clone(),
+            vec![target(name, 3)],
+            ChecksumFormat::Sha256,
+            ChecksumCreateMode::Combined {
+                name: "out.sha256".to_string(),
+            },
+        );
+        run(&job).unwrap_or_else(|e| panic!("{name:?}: {e:?}"));
+    }
+}
+
 /// 排他的な新規作成を保証できない FS（SFTP / FTP / WebDAV / S3 / クラウド相当）では始めない。
 /// そこでの `create_file` は既存を上書きするので、計算中に現れた同名を壊し、後始末で消しうる。
 #[test]

@@ -2608,6 +2608,38 @@ fn create_checksum_refuses_sfv_for_names_starting_with_a_semicolon() {
     );
 }
 
+/// 作成: SFV で `\` を含む名前（リモート FS で付けられる）を書こうとしたら、ジョブを投げずに断る
+/// （検証で `\` が区切りとして分割され、自分で作ったファイルを検証できないため）。
+#[test]
+fn create_checksum_refuses_sfv_for_names_with_backslash() {
+    use crate::application::checksum_file::{ChecksumCreateMode, ChecksumFormat};
+    use crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateChoice;
+
+    let mut setup = TestSetup::new();
+    enter_test_dir(&mut setup);
+    attach_checked_items(&mut setup, vec![verify_file("back\\slash.txt", 4)], &[0]);
+    let dialogs = setup.attach_dialog_service();
+    dialogs
+        .checksum_create_results
+        .lock()
+        .unwrap()
+        .push_back(Some(ChecksumCreateChoice {
+            format: ChecksumFormat::Sfv,
+            mode: ChecksumCreateMode::PerFile,
+        }));
+    setup.attach_job_manager();
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_TOOLS_CREATE_CHECKSUM as u32)
+    });
+
+    assert_eq!(dialogs.checksum_create_calls.lock().unwrap().len(), 1);
+    assert!(
+        setup.state.ui.pending_create_checksum.is_empty(),
+        "書けない名前でジョブを投げてはならない"
+    );
+}
+
 /// 作成: ダイアログをキャンセルしたらジョブを起こさない。
 #[test]
 fn create_checksum_cancelled_dialog_submits_nothing() {
