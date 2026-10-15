@@ -1322,3 +1322,49 @@ fn copy_job_failure_with_writes_reports_changed_any() {
         "何も書いていない失敗が実変更になっている"
     );
 }
+
+/// 既存のフォルダーへ結合した直後に失敗すると、作った物は無いが既存フォルダーの日時は
+/// 書き戻しで変わる。それも実変更として `wrote` に数える（PR#2659 レビュー P2）。
+///
+/// 出所は `C:\src\d\bad.txt` だけで、`bad.txt` は読めない（`open_read` は `create_file` /
+/// `open_write` より前なので、宛先には何も作られない）。宛先には `C:\dest\d` が既にある。
+///
+/// 落ちる条件: 失敗時の日時の書き戻しを `wrote` に反映しない——`Failed { wrote: false }` に
+/// なり、既存フォルダーの日時を変えたのに古い Redo が生き残る。
+#[test]
+fn failed_merge_that_restamps_an_existing_folder_counts_as_written() {
+    let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    let src = Arc::new(
+        MockFileSystem::new(vec!["C:\\src\\d", "C:\\src\\d\\bad.txt"]).item_last_modified(stamp),
+    );
+    src.mark_as_dir(PathBuf::from("C:\\src\\d"));
+    src.set_directory_listing(
+        PathBuf::from("C:\\src\\d"),
+        vec![item(
+            "C:\\src\\d\\bad.txt",
+            "bad.txt",
+            crate::domain::FileType::File,
+        )],
+    );
+    src.set_open_read_unsupported(PathBuf::from("C:\\src\\d\\bad.txt"));
+    let dst = Arc::new(
+        MockFileSystem::new(vec!["C:\\dest", "C:\\dest\\d"])
+            .timestamp_support(crate::domain::file_system::TimestampSupport::ModifiedOnly),
+    );
+    dst.mark_as_dir(PathBuf::from("C:\\dest\\d"));
+
+    let (outcomes, _unfinished, res) = copy_preserving_dir_times(&src, &dst, &["C:\\src\\d"], None);
+
+    assert!(res.is_err());
+    assert_eq!(stamped(&dst), vec![PathBuf::from("C:\\dest\\d")]);
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [ItemOutcome {
+                kind: ItemOutcomeKind::Failed { wrote: true },
+                ..
+            }]
+        ),
+        "既存フォルダーの日時を変えたのに wrote が立たない: {outcomes:?}"
+    );
+}

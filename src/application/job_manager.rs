@@ -3564,7 +3564,10 @@ pub(crate) fn cross_fs_copy_items(
                 // 書き込みはここで終わっている（fail-fast で後続も運ばない）ので、完走したときと
                 // 同じ位置づけ。ネイティブ経路も途中で失敗した転送の実績へ書き戻している
                 // （`restore_native_dir_times`）。
-                transfer_timestamps::apply_modified(ctx.dest_fs, &stop.dir_times);
+                //
+                // 書き戻しそのものも実変更（PR#2659 レビュー P2）。既存のフォルダーへ結合した直後に
+                // 失敗すると、作った物は無い（`wrote` が立たない）のに既存フォルダーの日時は変わる。
+                stop.wrote |= transfer_timestamps::apply_modified(ctx.dest_fs, &stop.dir_times);
                 // 失敗がトップレベルの配下なら、その葉（フォルダー / ファイル）を名指しする（#2632）。
                 // トップレベル自身の失敗は従来どおりトップレベルの行。
                 let (src, name, rel_dir) = match stop.failed.take() {

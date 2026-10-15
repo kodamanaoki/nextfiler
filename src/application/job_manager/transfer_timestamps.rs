@@ -185,20 +185,27 @@ pub(super) fn resolve_dest_paths(
 /// **ベストエフォート**。1 件の失敗で転送そのものを失敗させない——バイトはもう運び終わって
 /// おり、日時が揃わないことを理由に「コピーに失敗しました」を出すのは事実に反する。
 /// 失敗は warn ログに残す。
-pub(super) fn apply_modified(dest_fs: &dyn FileSystem, pairs: &[(PathBuf, SystemTime)]) {
+///
+/// 戻り値は **1 件でも書き換えたか**（#2633）。途中で失敗した転送が既存のフォルダーへ結合して
+/// いたとき、作った物は無くても既存フォルダーの日時はここで変わる——呼び出し側はそれを実変更
+/// として数える。
+pub(super) fn apply_modified(dest_fs: &dyn FileSystem, pairs: &[(PathBuf, SystemTime)]) -> bool {
     // 能力の判定は [`dest_accepts_timestamps`] の 1 本だけを通す。ここで
     // `timestamp_change_support()` をもう一度書くと、同じ規則が 2 か所に割れる。
     if pairs.is_empty() || !dest_accepts_timestamps(dest_fs) {
-        return;
+        return false;
     }
     let Some(w) = dest_fs.as_writable() else {
-        return;
+        return false;
     };
+    let mut changed = false;
     for (path, modified) in pairs.iter().rev() {
-        if let Err(e) = w.update_timestamps(path, None, Some(*modified), None, None) {
-            log_failure(path, &e);
+        match w.update_timestamps(path, None, Some(*modified), None, None) {
+            Ok(()) => changed = true,
+            Err(e) => log_failure(path, &e),
         }
     }
+    changed
 }
 
 /// 運び終えた**ファイル 1 件**へ、出所の更新日時を書き戻す（#1827）。
