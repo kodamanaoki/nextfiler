@@ -108,7 +108,11 @@ impl CreateChecksumJob {
     /// `;` 始まりの行はコメントとして読み飛ばされて**黙って抜け落ちる**——作成も検証も成功し、
     /// 利用者は全部確かめたと思う（ジョブの doc が避けると書いた「一部しか見ていない成果物」）。
     /// `\`・改行・末尾の空白は、自分で作ったファイルを自分で検証できなくする（「見つかりません」）。
-    /// GNU / BSD 形式は行頭が 16 進で、`\` と改行はエスケープできるので、これらでは起きない。
+    /// `;` 始まり・`\`・改行・末尾の空白は、GNU / BSD 形式なら行頭が 16 進で `\` と改行もエスケープ
+    /// できるので起きない（`/` は GNU / BSD でも起きる）。
+    ///
+    /// 出力名の検査（`output_names`）より先に呼ぶ。ファイルごとに作るとき、出力名
+    /// `a/b.txt.sha256` で先に落ちると、まとめるときと違って入力名でなく出力名を報告する。
     fn ensure_names_representable(&self) -> Result<(), AppError> {
         // 入口（`ChecksumController::open_create`）が理由を添えて先に断るので、ここは最後の砦。
         match crate::application::checksum_file::unrepresentable_name(
@@ -179,8 +183,8 @@ impl FileJob for CreateChecksumJob {
         if !w_fs.supports_exclusive_create() {
             return Err(AppError::Unsupported);
         }
-        let names = self.output_names()?;
         self.ensure_names_representable()?;
+        let names = self.output_names()?;
         self.ensure_names_free(&names)?;
 
         let total_bytes: u64 = self.items.iter().map(|i| i.size).sum();

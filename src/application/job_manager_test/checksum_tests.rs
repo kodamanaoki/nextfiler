@@ -486,6 +486,19 @@ fn create_refuses_names_with_a_slash_in_every_format() {
         );
         assert!(outcome.lock().unwrap().is_none(), "{format:?}");
     }
+    // ファイルごとに作るときも、出力名（`a/b.txt.sha256`）でなく入力名で断る。
+    let fs = mock_with_files(&[(name, b"abc")]);
+    let (job, _) = create_job(
+        fs.clone(),
+        vec![target(name, 3)],
+        ChecksumFormat::Sha256,
+        ChecksumCreateMode::PerFile,
+    );
+    let err = run(&job).expect_err("ファイルごとでも書けない");
+    assert!(
+        matches!(err, AppError::InvalidFileName(ref n) if n == name),
+        "{err:?}"
+    );
 }
 
 /// 排他的な新規作成を保証できない FS（SFTP / FTP / WebDAV / S3 / クラウド相当）では始めない。
