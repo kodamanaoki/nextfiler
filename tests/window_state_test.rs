@@ -17,10 +17,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM};
 
-use std::sync::Once;
-
-static INIT: Once = Once::new();
-
 /// 設定ファイルの入れ物も返す。**呼び出し側はテストの終わりまで持ち続けること**——
 /// 落とすと `ConfigRepository` の書き込み先ごと消える（#1708）。
 fn setup_window_state() -> (
@@ -42,9 +38,7 @@ fn setup_window_state_with_notifier() -> (
     Arc<CapturingFileOperationNotifier>,
     TempConfig,
 ) {
-    INIT.call_once(|| {
-        let _ = nextfiler::infrastructure::i18n::init(Some("ja".to_string()));
-    });
+    nextfiler::tests::i18n::init_i18n();
     let config = AppConfig::default();
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\test"]));
     let history_manager = Arc::new(HistoryManager::new());
@@ -755,9 +749,7 @@ fn setup_shared() -> (
     AppConfig,
     TempConfig,
 ) {
-    INIT.call_once(|| {
-        let _ = nextfiler::infrastructure::i18n::init(Some("ja".to_string()));
-    });
+    nextfiler::tests::i18n::init_i18n();
     let config = AppConfig::default();
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\test"]));
     let temp_config = TempConfig::new();
