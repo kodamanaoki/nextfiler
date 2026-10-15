@@ -2290,6 +2290,7 @@ toast-checksum-sfv-backslash-newline = SFV cannot store names containing "\" or 
 toast-checksum-sfv-trailing-space = SFV cannot store names ending with a space
 checksum-verify-title = Verify with Checksum File
 checksum-verify-col-status = Result
+checksum-verify-col-source = Checksum file
 checksum-verify-col-file = File
 checksum-verify-col-algorithm = Algorithm
 checksum-verify-status-match = ✓ OK

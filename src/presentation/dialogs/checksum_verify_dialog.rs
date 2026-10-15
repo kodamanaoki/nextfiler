@@ -80,30 +80,93 @@ fn problem_text(problem: &ChecksumSourceProblem) -> String {
     }
 }
 
-/// 一覧の行（列: 結果 / ファイル / 方式）。チェックサムファイル自体の問題を先頭に、
+/// 一覧とコピー文の列。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Column {
+    Status,
+    /// 行の由来のチェックサムファイル（#2629）。2 つ以上を検証したときだけ出す。
+    Source,
+    File,
+    Algorithm,
+}
+
+/// 検証したチェックサムファイルが 2 つ以上なら「チェックサム」列を足す（#2629）。ファイルごとに
+/// 作った `*.sha256` をまとめて検証すると、同じ名前の行が複数のファイルに現れ、どれが不一致か
+/// 見分けられない。1 つのときは由来が自明なので 3 列のまま。問題のあったファイルも数に入れる
+/// （その行も由来の列で名前を示す）。
+fn columns(outcome: &ChecksumVerifyOutcome) -> Vec<Column> {
+    if outcome.sources.len() >= 2 {
+        vec![
+            Column::Status,
+            Column::Source,
+            Column::File,
+            Column::Algorithm,
+        ]
+    } else {
+        vec![Column::Status, Column::File, Column::Algorithm]
+    }
+}
+
+fn column_header(column: Column) -> String {
+    match column {
+        Column::Status => crate::fl!("checksum-verify-col-status"),
+        Column::Source => crate::fl!("checksum-verify-col-source"),
+        Column::File => crate::fl!("checksum-verify-col-file"),
+        Column::Algorithm => crate::fl!("checksum-verify-col-algorithm"),
+    }
+}
+
+/// 列見出し。一覧とコピー文で同じものを使う。
+pub fn column_headers(outcome: &ChecksumVerifyOutcome) -> Vec<String> {
+    columns(outcome).into_iter().map(column_header).collect()
+}
+
+/// 一覧の行（列は [`column_headers`] の並び）。チェックサムファイル自体の問題を先頭に、
 /// 続いて行を状態の重い順（同じ状態内は元の順）に並べる。
-pub fn verify_rows(outcome: &ChecksumVerifyOutcome) -> Vec<[String; 3]> {
-    let mut rows: Vec<[String; 3]> = outcome
+///
+/// 問題のあったファイルの行は、由来の列があればそこに名前を入れてファイル列を空にする
+/// （同じ名前を 2 列に出さない）。無ければファイル列に入れる。
+pub fn verify_rows(outcome: &ChecksumVerifyOutcome) -> Vec<Vec<String>> {
+    let columns = columns(outcome);
+    let has_source = columns.contains(&Column::Source);
+    let cells = |status: String, source: &str, file: String, algorithm: String| -> Vec<String> {
+        columns
+            .iter()
+            .map(|column| match column {
+                Column::Status => status.clone(),
+                Column::Source => source.to_string(),
+                Column::File => file.clone(),
+                Column::Algorithm => algorithm.clone(),
+            })
+            .collect()
+    };
+    let mut rows: Vec<Vec<String>> = outcome
         .sources
         .iter()
         .filter_map(|source| {
             source.problem.as_ref().map(|problem| {
-                [
+                cells(
                     problem_text(problem),
-                    source.source_name.clone(),
+                    &source.source_name,
+                    if has_source {
+                        String::new()
+                    } else {
+                        source.source_name.clone()
+                    },
                     crate::fl!("file-verify-no-algorithm"),
-                ]
+                )
             })
         })
         .collect();
     let mut sorted: Vec<_> = outcome.rows.iter().collect();
     sorted.sort_by_key(|row| severity(&row.verdict));
     rows.extend(sorted.into_iter().map(|row| {
-        [
+        cells(
             verdict_text(&row.verdict),
+            &row.source_name,
             row.raw_path.clone(),
             row.algorithm.label().to_string(),
-        ]
+        )
     }));
     rows
 }
@@ -163,12 +226,8 @@ pub fn summary_text(outcome: &ChecksumVerifyOutcome) -> String {
 
 /// クリップボード用。列見出し、行（タブ区切り・CRLF）、空行、要約の順。
 pub fn copy_text(outcome: &ChecksumVerifyOutcome) -> String {
-    let mut text = format!(
-        "{}\t{}\t{}\r\n",
-        crate::fl!("checksum-verify-col-status"),
-        crate::fl!("checksum-verify-col-file"),
-        crate::fl!("checksum-verify-col-algorithm")
-    );
+    let mut text = column_headers(outcome).join("\t");
+    text.push_str("\r\n");
     for row in verify_rows(outcome) {
         text.push_str(&row.join("\t"));
         text.push_str("\r\n");
@@ -197,9 +256,18 @@ const BUTTON_W: i32 = 120;
 const BUTTON_H: i32 = 30;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
 
-/// 結果 / ファイル / 方式の初期幅。結果列と方式列は行を入れたあと内容ちょうどへ詰め直し、
-/// 残りをファイル列へ回す（[`DialogState::fit_columns`]）。
-const COL_WIDTHS: [i32; 3] = [160, 400, 88];
+/// 列の初期幅（96 DPI 基準）。ファイル列以外は行を入れたあと内容ちょうどへ詰め直し、
+/// 残りをファイル列へ回す（[`DialogState::fit_columns`]）。合計が [`CONTENT_W`] になるよう、
+/// 由来の列があるときはファイル列の分から取る。
+fn initial_width(column: Column, has_source: bool) -> i32 {
+    match column {
+        Column::Status => 160,
+        Column::Source => 140,
+        Column::File if has_source => 260,
+        Column::File => 400,
+        Column::Algorithm => 88,
+    }
+}
 
 /// `LVSCW_AUTOSIZE`（`windows` クレートが定数を公開していない）。
 const LVSCW_AUTOSIZE: isize = -1;
@@ -213,7 +281,8 @@ const FILE_COLUMN_MIN_W: i32 = 160;
 
 struct DialogState {
     outcome: ChecksumVerifyOutcome,
-    rows: Vec<[String; 3]>,
+    columns: Vec<Column>,
+    rows: Vec<Vec<String>>,
     h_font: HFONT,
     dpi: u32,
 }
@@ -246,17 +315,15 @@ impl DialogState {
                         (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize,
                     )),
                 );
-                let cols = [
-                    crate::fl!("checksum-verify-col-status"),
-                    crate::fl!("checksum-verify-col-file"),
-                    crate::fl!("checksum-verify-col-algorithm"),
-                ];
-                for (index, text) in cols.iter().enumerate() {
-                    let mut wide: Vec<u16> =
-                        text.encode_utf16().chain(std::iter::once(0)).collect();
+                let has_source = self.columns.contains(&Column::Source);
+                for (index, column) in self.columns.iter().enumerate() {
+                    let mut wide: Vec<u16> = column_header(*column)
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
                     let mut col = LVCOLUMNW {
                         mask: LVCF_TEXT | LVCF_WIDTH,
-                        cx: s(COL_WIDTHS[index], dpi),
+                        cx: s(initial_width(*column, has_source), dpi),
                         pszText: windows::core::PWSTR(wide.as_mut_ptr()),
                         ..Default::default()
                     };
@@ -346,7 +413,7 @@ impl DialogState {
         self.fit_columns(lv);
     }
 
-    /// 結果列と方式列を内容ちょうど（＋余白）へ詰め直し、残りをファイル列へ回す。
+    /// ファイル列以外を内容ちょうど（＋余白）へ詰め直し、残りをファイル列へ回す。
     ///
     /// 列幅を文言の長さから決め打てない（比例フォント＋DPI、#643 の知見）。**行を入れたあとで
     /// なければ効かない**（`LVSCW_AUTOSIZE` が見るのは入っているセル）。ファイル列が下限を
@@ -375,17 +442,25 @@ impl DialogState {
                 );
                 width
             };
-            let status_w = fit(0);
-            let algorithm_w = fit(2);
+            let mut fitted_total: isize = 0;
+            let mut file_index = None;
+            for (index, column) in self.columns.iter().enumerate() {
+                if *column == Column::File {
+                    file_index = Some(index);
+                } else {
+                    fitted_total += fit(index);
+                }
+            }
             let mut client = RECT::default();
-            if GetClientRect(lv, &mut client).is_ok() {
+            if let Some(file_index) = file_index
+                && GetClientRect(lv, &mut client).is_ok()
+            {
                 let available = (client.right - client.left) as isize;
-                let file_w =
-                    (available - status_w - algorithm_w).max(s(FILE_COLUMN_MIN_W, dpi) as isize);
+                let file_w = (available - fitted_total).max(s(FILE_COLUMN_MIN_W, dpi) as isize);
                 SendMessageW(
                     lv,
                     LVM_SETCOLUMNWIDTH,
-                    Some(WPARAM(1)),
+                    Some(WPARAM(file_index)),
                     Some(LPARAM(file_w)),
                 );
             }
@@ -445,9 +520,11 @@ impl ChecksumVerifyDialog {
         let dpi = unsafe { GetDpiForWindow(self.parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
 
+        let columns = columns(&outcome);
         let rows = verify_rows(&outcome);
         let state = Rc::new(RefCell::new(DialogState {
             outcome,
+            columns,
             rows,
             h_font,
             dpi,
@@ -564,11 +641,13 @@ mod tests {
         let rows = verify_rows(&o);
         let dash = crate::fl!("file-verify-no-algorithm");
         assert_eq!(rows.len(), 4);
+        // 4 つを検証したので由来の列がある。問題の行は名前を由来の列に入れ、ファイル列は空。
         assert_eq!(
             rows[0],
             [
                 crate::fl!("checksum-verify-source-too-large"),
                 "big.sha256".to_string(),
+                String::new(),
                 dash.clone()
             ]
         );
@@ -577,6 +656,7 @@ mod tests {
             [
                 crate::fl!("checksum-verify-source-no-entries"),
                 "e.sha1".to_string(),
+                String::new(),
                 dash.clone()
             ]
         );
@@ -585,11 +665,110 @@ mod tests {
             [
                 crate::fl!("checksum-verify-source-read-failed", message = "denied"),
                 "r.md5".to_string(),
+                String::new(),
                 dash
             ]
         );
-        assert_eq!(rows[3][1], "bad");
-        assert_eq!(rows[3][2], HashAlgorithm::Sha256.label());
+        assert_eq!(rows[3][1], "a.sha256");
+        assert_eq!(rows[3][2], "bad");
+        assert_eq!(rows[3][3], HashAlgorithm::Sha256.label());
+    }
+
+    /// 1 つだけなら列は 3 つのまま、問題の行も名前をファイル列に出す。
+    #[test]
+    fn one_source_keeps_three_columns() {
+        crate::tests::i18n::init_i18n();
+        let o = outcome(
+            vec![row("f", ChecksumVerdict::Mismatch)],
+            vec![source("a.sha256", 0, None)],
+        );
+        assert_eq!(
+            column_headers(&o),
+            [
+                crate::fl!("checksum-verify-col-status"),
+                crate::fl!("checksum-verify-col-file"),
+                crate::fl!("checksum-verify-col-algorithm"),
+            ]
+        );
+        assert!(verify_rows(&o).iter().all(|r| r.len() == 3));
+
+        let o = outcome(
+            vec![],
+            vec![source(
+                "big.sha256",
+                0,
+                Some(ChecksumSourceProblem::TooLarge),
+            )],
+        );
+        assert_eq!(
+            verify_rows(&o),
+            [[
+                crate::fl!("checksum-verify-source-too-large"),
+                "big.sha256".to_string(),
+                crate::fl!("file-verify-no-algorithm"),
+            ]]
+        );
+    }
+
+    /// 2 つ以上なら由来の列が足され、同じ名前の行をどのファイルから来たかで見分けられる。
+    #[test]
+    fn two_sources_add_the_source_column() {
+        crate::tests::i18n::init_i18n();
+        let from = |name: &str, verdict| ChecksumVerifyRow {
+            source_name: name.to_string(),
+            ..row("x.txt", verdict)
+        };
+        let o = outcome(
+            vec![
+                from("a.sha256", ChecksumVerdict::Match),
+                from("b.sha256", ChecksumVerdict::Mismatch),
+            ],
+            vec![source("a.sha256", 0, None), source("b.sha256", 0, None)],
+        );
+        assert_eq!(
+            column_headers(&o),
+            [
+                crate::fl!("checksum-verify-col-status"),
+                crate::fl!("checksum-verify-col-source"),
+                crate::fl!("checksum-verify-col-file"),
+                crate::fl!("checksum-verify-col-algorithm"),
+            ]
+        );
+        let rows = verify_rows(&o);
+        // 不一致が先頭へ並ぶ。どちらも同じ x.txt だが、由来の列で区別できる。
+        assert_eq!(
+            rows[0],
+            [
+                crate::fl!("checksum-verify-status-mismatch"),
+                "b.sha256".to_string(),
+                "x.txt".to_string(),
+                HashAlgorithm::Sha256.label().to_string(),
+            ]
+        );
+        assert_eq!(
+            rows[1][..3],
+            [
+                crate::fl!("checksum-verify-status-match"),
+                "a.sha256".to_string(),
+                "x.txt".to_string(),
+            ]
+        );
+    }
+
+    /// コピー文の見出しと各行は一覧と同じ列数・並び。
+    #[test]
+    fn copy_text_header_matches_the_columns() {
+        crate::tests::i18n::init_i18n();
+        let o = outcome(
+            vec![row("f", ChecksumVerdict::Mismatch)],
+            vec![source("a.sha256", 0, None), source("b.sha256", 0, None)],
+        );
+        let text = copy_text(&o);
+        let lines: Vec<&str> = text.split("\r\n").collect();
+        assert_eq!(lines[0], column_headers(&o).join("\t"));
+        assert_eq!(lines[0].split('\t').count(), 4);
+        assert_eq!(lines[1], verify_rows(&o)[0].join("\t"));
+        assert_eq!(lines[1].split('\t').count(), 4);
     }
 
     #[test]
