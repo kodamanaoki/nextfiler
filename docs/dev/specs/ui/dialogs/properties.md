@@ -84,11 +84,17 @@
 **3 状態チェックボックス**（`BS_AUTO3STATE`）で一括変更する独自ダイアログ（#939）。
 
 - タイトルに対象名（単一なら実名、複数なら「N 個の項目」）を表示
-- 編集対象の属性（チェックボックス 4 種）:
+- 編集対象の属性（チェックボックス 7 種）:
   - 読み取り専用（`FILE_ATTRIBUTE_READONLY`）
   - 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）
   - システム（`FILE_ATTRIBUTE_SYSTEM`）
   - アーカイブ（`FILE_ATTRIBUTE_ARCHIVE`）
+  - インデックスを作成しない（`FILE_ATTRIBUTE_NOT_CONTENT_INDEXED`, #1464）
+  - 圧縮（`FILE_ATTRIBUTE_COMPRESSED`, #1464）
+  - 暗号化（`FILE_ATTRIBUTE_ENCRYPTED`, #1464）
+- **圧縮と暗号化は排他**。NTFS では両方を同時に付けられないので、片方を「付与」にすると相方の表示が
+  「解除」へ倒れる。結果も `AttributeChange::exclusive()` で同じ規則に揃える（表示の連動に頼らない）。
+  「変更しない」のまま残すと、暗号化済みの項目へ圧縮を付けた新属性が `C | E` になり FS 側が拒否する。
 - 各チェックボックスの 3 状態: **中間（変更しない）／チェック（付与）／未チェック（解除）**。
   複数選択の一括変更に合わせ、初期状態はすべて中間（触った属性だけ変える）。
 - `show(target_label, font)` は付与/解除マスク（`AttributeChange { set_mask, clear_mask }`）を
@@ -108,6 +114,20 @@ PropertyDialog.show() で付与/解除マスクを確定
 属性ビットを持つのはローカル FS のみのため、`WritableFileSystem::supports_attribute_change()` が
 `false` の FS（クラウド/アーカイブ）では toast を出してダイアログを開かない。Undo は各項目を旧属性へ、
 Redo は新属性へ絶対値で書き戻す（削除を伴わないため部分失敗でも冪等的で安全）。
+
+**圧縮と暗号化は `SetFileAttributesW` では変わらない**——両ビットを渡しても成功を返して何も起きない
+（実測, #1464）。ローカル FS の `set_attributes`（`local_filesystem::crud`）は現在の属性を読み、
+差分から手順を組んで（`ntfs_attributes::plan_steps`）圧縮は `FSCTL_SET_COMPRESSION`、暗号化は
+`EncryptFileW` / `DecryptFileW` で変える。読み取り専用の項目は先に `R` を外して最後に戻し、
+暗号化への切り替えでは圧縮解除を挟まない（`EncryptFileW` が自分で解凍する）。フォルダーへの圧縮・
+暗号化はフォルダー自身の属性で、配下へは再帰しない（後から作る子に継承される）。
+
+- 圧縮に対応しないボリューム（FAT / SMB 等）や、EFS の無い Windows Home での暗号化は
+  `ERROR_INVALID_FUNCTION`(1) / `ERROR_NOT_SUPPORTED`(50) で失敗し、`AppError::Unsupported` として
+  ジョブの失敗に出る。**ボリュームの能力はダイアログで問い合わせない**——SMB では UI スレッドを
+  数十秒止めうるうえ、`GetVolumeInformationW` の暗号化フラグは Home でも立つ（実測）ので判定にならない。
+- リンク（リパースポイント）の圧縮・暗号化は拒否する（`Unsupported`）。どちらの API もリンク先の実体を
+  開くので、リンク自体を対象にする方針（#1402）と食い違い、一覧に出ているのとは別の項目を変えてしまう。
 
 途中キャンセル・部分失敗のときは、ジョブが「実際に適用できたパス」を完了通知へ載せ、履歴にはその
 subset だけが 1 操作として積まれる（`ForwardBulkChange`）。適用されなかった項目は Undo/Redo の対象に
