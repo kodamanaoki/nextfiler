@@ -334,9 +334,10 @@ fn list_label(entry: &UserCommandConfig) -> String {
         Some(alias) => format!("{name} [{alias}]"),
         None => name,
     };
-    match entry.program() {
-        Some(program) => format!("{name}  —  {program}"),
-        None => name,
+    match (entry.program(), entry.steps()) {
+        (Some(program), _) => format!("{name}  —  {program}"),
+        (None, steps) if !steps.is_empty() => format!("{name}  —  {}", steps.join(" ")),
+        _ => name,
     }
 }
 
@@ -432,6 +433,20 @@ mod tests {
             alias: Some(alias.to_string()),
             ..entry(Some(name), Some(program))
         }
+    }
+
+    /// 手順（#1536）だけの登録は、実行ファイルの代わりに手順を並べる。
+    #[test]
+    fn list_label_shows_steps_for_a_steps_entry() {
+        crate::tests::i18n::init_i18n();
+        let steps_entry = UserCommandConfig {
+            steps: Some(vec!["select-all".to_string(), "clipboard-copy".to_string()]),
+            ..entry(Some("copy all"), None)
+        };
+        assert_eq!(
+            list_label(&steps_entry),
+            "copy all  —  select-all clipboard-copy"
+        );
     }
 
     /// 一覧の行は表示名と実行ファイルを並べ、名前が無い登録も**消さずに**出す。
