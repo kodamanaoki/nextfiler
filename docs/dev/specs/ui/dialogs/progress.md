@@ -437,5 +437,6 @@ UI スレッド                       バックグラウンドスレッド (JobM
 - スリープ・休止は `SetSuspendState`。シャットダウンは `SeShutdownPrivilege` を有効化して
   `ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF)`。設定は既存の `WM_ENDSESSION` で保存されます（#2194）。
 - 失敗は `AppMessage::FinishActionFailed` でトースト。
-- debug ビルドだけ、環境変数 `NEXTFILER_FINISH_ACTION_DRY_RUN` があれば実行の代わりに
-  `finish action: would execute <X>` をログへ書きます（実機検証用の縫い目。release では読みません）。
+- debug ビルドは**既定で空実行**です。環境変数 `NEXTFILER_FINISH_ACTION_LIVE` が無い限り、実行の代わりに
+  `finish action: would execute <X>` をログへ書きます（release では読まず常に実行）。開発機では複数の
+  セッションが debug ビルドを同時に検証するので、付け忘れで開発機ごと落とさないよう既定を安全側に置いています。

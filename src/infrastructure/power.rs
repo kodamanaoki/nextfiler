@@ -8,16 +8,25 @@
 //!   `ExitWindowsEx` は要求を受け付けた時点で戻り、各窓には `WM_QUERYENDSESSION` /
 //!   `WM_ENDSESSION` が届く（NextFiler は後者で設定を保存する、#2194）。
 //!
-//! # 空実行（debug ビルドのみ）
+//! # debug ビルドは既定で空実行
 //!
-//! 環境変数 `NEXTFILER_FINISH_ACTION_DRY_RUN` が設定されていると、実行の代わりに
-//! `finish action: would execute <X>` をログへ書いて `Ok` を返す。実機検証で開発機を
-//! 落とさずに「実行に至ったこと」を観測するための縫い目で、release ビルドでは読まない。
+//! debug ビルドは、環境変数 `NEXTFILER_FINISH_ACTION_LIVE` が設定されていない限り、実行の
+//! 代わりに `finish action: would execute <X>` をログへ書いて `Ok` を返す。release ビルドは
+//! 読まずに常に実行する。
+//!
+//! **既定を空実行の側に置く**のは、開発機では複数のセッションが同時に debug ビルドを起動して
+//! 検証するから。空実行を環境変数で**頼む**形にすると、付け忘れた 1 回で開発機ごと落ち、
+//! 他のセッションの作業まで巻き込む。実機で本当に眠らせる検証だけが明示的に頼む。
 
 use crate::domain::finish_action::FinishAction;
 
-/// 空実行を指示する環境変数（debug ビルドでだけ読む）。
-pub const DRY_RUN_ENV: &str = "NEXTFILER_FINISH_ACTION_DRY_RUN";
+/// debug ビルドで本当に実行させる環境変数（release ビルドでは読まない）。
+pub const LIVE_ENV: &str = "NEXTFILER_FINISH_ACTION_LIVE";
+
+/// この呼び出しを空実行にするか。
+fn dry_run() -> bool {
+    cfg!(debug_assertions) && std::env::var_os(LIVE_ENV).is_none()
+}
 
 /// この機で選べる電源操作か。`None` は常に選べる。
 ///
@@ -44,7 +53,7 @@ pub fn execute(action: FinishAction) -> windows::core::Result<()> {
     if action == FinishAction::None {
         return Ok(());
     }
-    if cfg!(debug_assertions) && std::env::var_os(DRY_RUN_ENV).is_some() {
+    if dry_run() {
         log::info!("finish action: would execute {action:?}");
         return Ok(());
     }
