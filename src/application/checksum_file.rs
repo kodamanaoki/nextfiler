@@ -11,8 +11,8 @@
 //!   他と区別できない（かつ名前中の 8 桁 16 進と紛れる）ので、呼び出し側が拡張子で
 //!   `sfv` を指定する。
 //! - **書き出しは UTF-8・BOM なし・LF 改行**。GNU coreutils の `sha256sum -c` がそのまま
-//!   読める形にして、Linux / macOS 側の検証と互換を保つ。名前に `\` や改行を含むときは
-//!   GNU の規則どおり行頭に `\` を付けてエスケープする。
+//!   読める形にして、Linux / macOS 側の検証と互換を保つ。名前に `\`・改行・CR を含むときは
+//!   GNU の規則どおり行頭に `\` を付けてエスケープする（CR は coreutils 9 系の規則）。
 //! - **壊れた行・不明な桁数の行は「不一致」にせず `unreadable_lines` として数える。**
 //!   不一致は「内容が改ざんされた」という主張になる。貼り間違いや途中で切れた行を
 //!   不一致と呼ぶと、その区別が付かなくなる（#643 の知見）。
@@ -60,9 +60,15 @@ impl ChecksumFormat {
     }
 }
 
-/// GNU 形式の名前エスケープが要るか（`\` か改行を含む）。
+/// GNU 形式の名前エスケープが要るか（`\`・改行・CR のどれかを含む）。
+///
+/// CR は coreutils 9 系と同じく位置を問わずエスケープする。生のまま書くと、名前の末尾の CR を
+/// 解析が行末の CR（CRLF）として落とし、自分で作ったファイルが「見つかりません」になる（#2645）。
+/// 代わりに coreutils 8.x の `-c` はこの行を「improperly formatted」として読まない（8.32 で実測。
+/// 8.x の戻しは `\\` と `\n` だけ）。名前の途中の CR は生のままなら 8.x でも読めていたが、末尾の CR を
+/// 自分で検証できることを優先する。
 fn gnu_needs_escape(name: &str) -> bool {
-    name.contains(['\\', '\n'])
+    name.contains(['\\', '\n', '\r'])
 }
 
 /// 1 行を書式化する（末尾改行なし）。
@@ -75,7 +81,10 @@ pub fn format_line(format: ChecksumFormat, hex: &str, name: &str) -> String {
         _ => {
             let hex = hex.to_ascii_lowercase();
             if gnu_needs_escape(name) {
-                let escaped = name.replace('\\', "\\\\").replace('\n', "\\n");
+                let escaped = name
+                    .replace('\\', "\\\\")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r");
                 format!("\\{hex} *{escaped}")
             } else {
                 format!("{hex} *{name}")
@@ -125,7 +134,7 @@ fn is_hex(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// GNU 形式のエスケープ（`\\` → `\`、`\n` → 改行）を戻す。
+/// GNU 形式のエスケープ（`\\` → `\`、`\n` → 改行、`\r` → CR）を戻す。
 fn gnu_unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -137,6 +146,7 @@ fn gnu_unescape(s: &str) -> String {
         match chars.next() {
             Some('\\') => out.push('\\'),
             Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
             Some(other) => {
                 out.push('\\');
                 out.push(other);
@@ -357,9 +367,9 @@ pub enum SfvUnrepresentable {
 
 /// `format` で書くと検証で元の名前へ戻らない名前を、理由と一緒に返す（無ければ `None`）。
 ///
-/// 判定するのは SFV に固有の形だけ——GNU / BSD 形式は行頭が 16 進で、`\` と改行は GNU の規則で
-/// エスケープできる。どの形式でも戻らない形（`/` を含む・2 文字目が `:`・GNU で末尾が `\r`）は
-/// ここでは見ない。作成の入口（理由を添えて断る）とジョブ（最後の砦）が共有する。
+/// 判定するのは SFV に固有の形だけ——GNU / BSD 形式は行頭が 16 進で、`\`・改行・CR は GNU の規則で
+/// エスケープできる。どの形式でも戻らない形（`/` を含む・2 文字目が `:`）はここでは見ない。
+/// 作成の入口（理由を添えて断る）とジョブ（最後の砦）が共有する。
 pub fn unrepresentable_name<'a>(
     format: ChecksumFormat,
     names: impl IntoIterator<Item = &'a str>,
@@ -504,6 +514,19 @@ mod tests {
         let p = parse(&format!("\\{H256} *a\\\\b\n\\{H5} *x\\ny\n"));
         assert_eq!(p.entries[0].raw_path, "a\\b");
         assert_eq!(p.entries[1].raw_path, "x\ny");
+    }
+
+    /// エスケープした `\r` は CR に戻り、CRLF の行末の CR とは別物として扱う（GNU・BSD タグの両方）。
+    /// 戻しの腕が無いと `a\r` という 2 文字の名前になり、行末の CR と区別しないと名前の CR が消える。
+    #[test]
+    fn parses_escaped_carriage_returns() {
+        let p = parse(&format!(
+            "\\{H5} *a\\r\r\n\\SHA256 (b\\r) = {H256}\r\n\\{H5} *c\\rd\n"
+        ));
+        assert_eq!(p.unreadable_lines, 0);
+        let names: Vec<&str> = p.entries.iter().map(|e| e.raw_path.as_str()).collect();
+        assert_eq!(names, ["a\r", "b\r", "c\rd"]);
+        assert!(p.entries.iter().all(|e| e.backslash_in_name));
     }
 
     #[test]
@@ -664,7 +687,16 @@ mod tests {
 
     #[test]
     fn format_line_round_trips_through_parse() {
-        let names = ["plain.txt", "with space.txt", "back\\slash.txt", "nl\nname"];
+        // 末尾の CR は GNU の 3 形式で往復する（#2645）。SFV では末尾が空白として断る名前なので、
+        // 下の `unrepresentable_name` のフィルターで外れる。
+        let names = [
+            "plain.txt",
+            "with space.txt",
+            "back\\slash.txt",
+            "nl\nname",
+            "cr\r",
+            "mid\rcr",
+        ];
         for format in ChecksumFormat::ALL {
             let sfv = format == ChecksumFormat::Sfv;
             let hex = match format {
@@ -698,6 +730,11 @@ mod tests {
         assert_eq!(
             format_line(ChecksumFormat::Md5, H5, "a\\b"),
             format!("\\{H5} *a\\\\b")
+        );
+        // CR は coreutils 9 系と同じく `\r` の 2 文字で書く。
+        assert_eq!(
+            format_line(ChecksumFormat::Md5, H5, "a\r"),
+            format!("\\{H5} *a\\r")
         );
     }
 
