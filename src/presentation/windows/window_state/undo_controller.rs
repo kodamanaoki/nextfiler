@@ -3613,8 +3613,14 @@ impl UndoState {
                     // 可逆レコードを作れない失敗（cross-FS copy・上書きあり・move_source_retained）でも、
                     // 実変更が残るなら新たな前向き変更として redo 系列を無効化する。これを怠ると直前の
                     // Undo 後にこの失敗を挟んだとき古い Redo が不整合な状態に対して実行可能なまま残る。
+                    //
+                    // `changed_any` は `items` に載らない実変更（#2633）——途中で失敗した項目が宛先に
+                    // 作ったフォルダー・書いた子。最初の項目で失敗すると他の印はどれも立たない。
                     let mutated = undo_info.as_ref().is_some_and(|i| {
-                        !i.items.is_empty() || i.overwrote || i.move_source_retained
+                        !i.items.is_empty()
+                            || i.overwrote
+                            || i.move_source_retained
+                            || i.changed_any
                     });
                     if let Some(record) = build_partial_transfer_record(pt, undo_info) {
                         // 完了済みの可逆な部分集合は手動 Undo（`Z`）で取り消せるよう記録する

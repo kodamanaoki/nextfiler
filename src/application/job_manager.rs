@@ -461,8 +461,11 @@ pub struct TransferUndoInfo {
     /// キャンセルされても `Ok` を返す）。判定規則は
     /// `UndoController::has_mutation_evidence` に 1 か所だけ置く。
     ///
-    /// 転送（copy/move）は立てない——あちらの実変更判定は `apply_completion` の
-    /// `ForwardTransfer` 腕が `items` / `overwrote` / `move_source_retained` から導く。
+    /// 転送（copy/move）は **`items` に載らない実変更だけ**をここで運ぶ（#2633）——途中で失敗・
+    /// 中断した項目が宛先に残した物（[`ItemOutcomeKind::Failed`] の `wrote`）。取り消せる記録には
+    /// 載らないが、`apply_completion` の `ForwardTransfer` 腕が `items` / `overwrote` /
+    /// `move_source_retained` と並べて実変更と読み、Redo の系列を捨てる。`items` と同じものを
+    /// 二重に表さないので、完了済み項目があってもここは立たないことがある。
     pub changed_any: bool,
     /// アクセス権を調整した項目の**調整前**のアクセス権（#1583）。移動ジョブだけが埋める。
     ///
@@ -2742,8 +2745,14 @@ pub enum ItemOutcomeKind {
     Landed { dest: PathBuf },
     /// 競合により（トップレベル項目が）スキップされた。
     Skipped,
-    /// 失敗した。
-    Failed,
+    /// 失敗した（中断も含む）。
+    ///
+    /// `wrote` は**失敗するまでに宛先へ作った・書いたものが残るか**（#2633）。ストリーミングは
+    /// 配下を 1 件ずつ運ぶので、途中で失敗すると作ったフォルダーと書き終えた子が宛先に残る
+    /// （#544 で自動ロールバックはしない）。取り消せる記録には載せない——コピーは FS 跨ぎの
+    /// 取り消しを持たず、移動は出所が残るので戻すと衝突する——が、実変更ではあるので
+    /// `TransferUndoInfo::changed_any` へ写して Redo の系列を捨てる材料にする。
+    Failed { wrote: bool },
 }
 
 /// `cross_fs_copy_items` のストリーミングコピーで項目間を通して使う不変コンテキスト。
@@ -2895,6 +2904,15 @@ struct CopyStop {
     /// `child.name`——行の名前欄に使い、`src` の `file_name()` からは導かない（フラット id 系
     /// では id になる）。完走すれば空、`Err` で抜けたら残りが未試行。
     queue: Vec<(PathBuf, PathBuf, Vec<String>, Option<String>)>,
+    /// 宛先に何かを作った・書いたか（#2633。[`ItemOutcomeKind::Failed`] の `wrote`）。
+    /// `create_dir` / `create_file` / `open_write` の成功で立つ。トップレベルのフォルダーが既存へ
+    /// 着地した（#2532）ときの `create_dir` は数えない（新しく作った物ではない）。配下の結合は
+    /// 見分けないので立ちうるが、それは Redo を捨てる側＝安全側に倒れるだけ。
+    wrote: bool,
+    /// 作ったフォルダーの `(実宛先, 出所の更新日時)`（#1486）。**親が必ず子より先**に並ぶ
+    /// （子はその親を作った後にキューへ積まれるため）。呼び出し側が持つのは、`Err` で抜けた
+    /// ときにもそこまでに作ったフォルダーへ書き戻すため（#2633）。
+    dir_times: Vec<(PathBuf, std::time::SystemTime)>,
 }
 
 impl CopyStop {
@@ -2928,7 +2946,9 @@ impl CopyStop {
 /// 黙って飛ばすと、運んでいない子を残したまま `Copied` になり Move が出所を消す（#2625）。
 /// そのとき**失敗した葉**（配下の項目）を `stop.failed` に、まだ試していない配下を `stop.queue`
 /// に残す（#2632）。失敗がトップレベル項目自身なら `stop.failed` は `None`。呼び出し側は `Err` が
-/// 来たときだけ読む（キャンセルでは読まない）。葉の名指しは「ループの中の `Err` はすべて
+/// 来たときだけ読む（キャンセルでは読まない）。宛先に作った・書いた物が残るかは `stop.wrote` に、
+/// そこまでに作ったフォルダーの更新日時は `stop.dir_times` に残す（#2633。こちらは中断でも
+/// `wrote` だけ読む）。葉の名指しは「ループの中の `Err` はすべて
 /// **その反復で取り出した項目**の失敗」という前提に立つ——ディレクトリの反復の中で子に対する
 /// 往復を足すと、失敗した子ではなく親フォルダーを名指しすることになる。
 ///
@@ -2967,6 +2987,8 @@ fn copy_one_item(
     // 残りが未試行として読める（#2632）。
     stop.failed = None;
     stop.queue.clear();
+    stop.wrote = false;
+    stop.dir_times.clear();
     stop.queue.push((
         top_src.to_path_buf(),
         dest_dir.to_path_buf(),
@@ -2975,10 +2997,9 @@ fn copy_one_item(
     ));
     // キューの最初の 1 件がトップレベル項目自身。以降は配下。
     let mut is_root = true;
-    // 作ったフォルダーの `(実宛先, 出所の更新日時)`（#1486）。**親が必ず子より先**に並ぶ
-    // （子はその親を作った後にキューへ積まれるため）。適用はこのループを抜けてから——
-    // フォルダーの更新日時は子を書き込んだ時点で進むので、作った直後に設定しても消える。
-    let mut dir_times: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    // 作ったフォルダーの更新日時は `stop.dir_times` へ控える（#1486）。適用はこのループを
+    // 抜けてから——フォルダーの更新日時は子を書き込んだ時点で進むので、作った直後に設定しても
+    // 消える。`Err` で抜けたときは呼び出し側が適用する（#2633）。
 
     while let Some((src_path, current_dest_dir, rel_dir, listed_name)) = stop.queue.pop() {
         // 以降の `?` で抜けたときに、どの項目で止まったかを呼び出し側へ残す（#2632）。
@@ -3023,7 +3044,11 @@ fn copy_one_item(
                 .w_dest_fs
                 .create_dir(&current_dest_dir, placed_name, None)
             {
-                Ok(p) => p,
+                Ok(p) => {
+                    // 既存のフォルダーへ着地したトップレベルは作った物ではない（#2532）。
+                    stop.wrote |= !(is_root && landed);
+                    p
+                }
                 // ID ベース FS は親 id が無いと先へ進めないため失敗を伝播する。
                 Err(e) if ctx.w_dest_fs.requires_create_before_write() => return Err(e),
                 // パスベース FS は従来どおりエラーを無視し、合成パスを親として続行する。
@@ -3045,7 +3070,7 @@ fn copy_one_item(
             if ctx.preserve_dir_timestamps
                 && let Some(modified) = item.last_modified
             {
-                dir_times.push((created_dir.clone(), modified));
+                stop.dir_times.push((created_dir.clone(), modified));
             }
 
             // 中身を列挙する。**失敗は伝播する**（#2625）——列挙できないフォルダーには運べない
@@ -3276,7 +3301,9 @@ fn copy_one_item(
             let write_target = match planned_target {
                 PlannedWriteTarget::Resolved(path) => path,
                 PlannedWriteTarget::ToCreate(name) => {
-                    ctx.w_dest_fs.create_file(&current_dest_dir, &name, None)?
+                    let created = ctx.w_dest_fs.create_file(&current_dest_dir, &name, None)?;
+                    stop.wrote = true;
+                    created
                 }
             };
             // サイズヒントは**運ぶバイト列のもの**。変換する項目で一覧の `size` を渡すと、
@@ -3290,6 +3317,8 @@ fn copy_one_item(
             let mut writer =
                 ctx.w_dest_fs
                     .open_write(&write_target, write_size_hint, None, None)?;
+            // 開いた時点で宛先は作られている（パス型は空の実体ができ、上書きなら切り詰まる）。
+            stop.wrote = true;
 
             let mut chunk = [0u8; 8192];
             loop {
@@ -3379,7 +3408,7 @@ fn copy_one_item(
     // 配下を全部書き終えた**後**にフォルダーの更新日時を戻す（#1486）。トップレベル項目 1 件の
     // ツリーはここで完結しているので、この位置なら以降の書き込みに日時を上書きされない
     // （次のトップレベル項目は別のフォルダーへ書くため、既に運び終えたこの木には触らない）。
-    transfer_timestamps::apply_modified(ctx.dest_fs, &dir_times);
+    transfer_timestamps::apply_modified(ctx.dest_fs, &std::mem::take(&mut stop.dir_times));
 
     // ループを完走したらコピー成功。root_dest は通常必ず設定されている
     // （空入力でない限り最初の 1 件で設定される）。安全側で合成パスへフォールバック。
@@ -3511,14 +3540,23 @@ pub(crate) fn cross_fs_copy_items(
                 // `copy_one_item` は `Err` で返るが、それは「運べなかった項目」ではなく
                 // 「利用者が操作を止めた」——一覧に「失敗」として並べると、自分で止めたものを
                 // 失敗として見せることになる。
+                //
+                // 中断ではフォルダーの更新日時も書き戻さない（#2633）——利用者が止めたのだから
+                // 宛先（クラウドなら往復）へ手を足さない（`remove_emptied_sources` と同じ規約）。
+                // 作った・書いた物が残ることは `wrote` で運ぶ（Redo を捨てる材料）。
                 if matches!(e, AppError::OperationCancelled) {
                     outcomes.push(ItemOutcome {
                         src: top_src,
-                        kind: ItemOutcomeKind::Failed,
+                        kind: ItemOutcomeKind::Failed { wrote: stop.wrote },
                         descendants: Vec::new(),
                     });
                     return (outcomes, ctx.unfinished.into_inner(), Err(e));
                 }
+                // 失敗するまでに作ったフォルダーの更新日時を書き戻す（#1486 / #2633）。この木への
+                // 書き込みはここで終わっている（fail-fast で後続も運ばない）ので、完走したときと
+                // 同じ位置づけ。ネイティブ経路も途中で失敗した転送の実績へ書き戻している
+                // （`restore_native_dir_times`）。
+                transfer_timestamps::apply_modified(ctx.dest_fs, &stop.dir_times);
                 // 失敗がトップレベルの配下なら、その葉（フォルダー / ファイル）を名指しする（#2632）。
                 // トップレベル自身の失敗は従来どおりトップレベルの行。
                 let (src, name, rel_dir) = match stop.failed.take() {
@@ -3573,7 +3611,7 @@ pub(crate) fn cross_fs_copy_items(
                 }));
                 outcomes.push(ItemOutcome {
                     src: top_src,
-                    kind: ItemOutcomeKind::Failed,
+                    kind: ItemOutcomeKind::Failed { wrote: stop.wrote },
                     descendants: Vec::new(),
                 });
                 return (outcomes, ctx.unfinished.into_inner(), Err(e));

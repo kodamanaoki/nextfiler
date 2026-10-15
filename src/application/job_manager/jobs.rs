@@ -57,6 +57,9 @@ struct TransferUndoAccumulator {
     /// 移動で出所が残ったトップレベル項目の `(出所 FS, 出所)`（#2543）。`mark_sources_retained`
     /// だけが積む。
     retained_sources: Vec<(super::SourceFs, PathBuf)>,
+    /// `items` に載らない実変更があったか（#2633）。途中で失敗・中断した項目が宛先に作った・
+    /// 書いた物を残したとき（`ItemOutcomeKind::Failed { wrote: true }`）に立つ。
+    changed_any: bool,
 }
 
 impl TransferUndoAccumulator {
@@ -72,6 +75,7 @@ impl TransferUndoAccumulator {
             descended_placements: std::collections::HashMap::new(),
             descendant_items: Default::default(),
             retained_sources: Default::default(),
+            changed_any: false,
         }
     }
 
@@ -195,10 +199,15 @@ impl TransferUndoAccumulator {
                             .insert(o.src.clone(), o.descendants.clone());
                     }
                 }
-                ItemOutcomeKind::CopiedPartial { .. }
-                | ItemOutcomeKind::Skipped
-                | ItemOutcomeKind::Failed => {
+                ItemOutcomeKind::CopiedPartial { .. } | ItemOutcomeKind::Skipped => {
                     self.clean = false;
+                }
+                // 途中まで運んで失敗した項目（#2633）は取り消せる記録に載せない——コピーは FS
+                // 跨ぎの取り消しを持たず、移動は出所が残るので戻すと衝突する。ただし宛先に残した
+                // 物は実変更なので印だけ立て、Redo の系列を捨てさせる。
+                ItemOutcomeKind::Failed { wrote } => {
+                    self.clean = false;
+                    self.changed_any |= wrote;
                 }
             }
         }
@@ -219,7 +228,7 @@ impl TransferUndoAccumulator {
             overwrote: self.overwrote,
             overwritten: self.overwritten,
             move_source_retained: self.move_source_retained,
-            changed_any: false,
+            changed_any: self.changed_any,
             deleted_paths: Vec::new(),
             acl_snapshots: self.acl_snapshots,
             descended_placements: self.descended_placements,
@@ -238,7 +247,9 @@ impl TransferUndoAccumulator {
 /// - `CopiedPartial`: 配下にスキップが残る。消すと未コピー項目を失う
 /// - `Converted`: 書き出した `.docx` は Drive のネイティブ文書と**同一物ではない**。消すと
 ///   コメント・変更履歴・共同編集の状態が復元できない（Drive の削除はごみ箱を経由しない）
-/// - `Skipped` / `Failed`: そもそも宛先に何も無い
+/// - `Skipped`: そもそも宛先に何も無い
+/// - `Failed`: 運べていない子が出所に残る。宛先には失敗するまでに運んだ分が残りうる
+///   （`wrote`、#2633）が、出所を消すと残りを失う
 ///
 /// **関数に切り出しているのは、この写像がジョブを 1 本組まないと観測できなかったから。**
 /// 種別を 1 つ足したときに「消してよい側」へ倒す間違いは、実アカウントのデータ損失に直結する
@@ -254,7 +265,7 @@ fn sources_safe_to_delete(outcomes: Vec<ItemOutcome>) -> Vec<PathBuf> {
             ItemOutcomeKind::Converted { .. }
             | ItemOutcomeKind::CopiedPartial { .. }
             | ItemOutcomeKind::Skipped
-            | ItemOutcomeKind::Failed => None,
+            | ItemOutcomeKind::Failed { .. } => None,
         })
         .collect()
 }
@@ -275,7 +286,7 @@ fn sources_kept_by_conversion(outcomes: &[ItemOutcome]) -> Vec<PathBuf> {
             | ItemOutcomeKind::Landed { .. }
             | ItemOutcomeKind::CopiedPartial { .. }
             | ItemOutcomeKind::Skipped
-            | ItemOutcomeKind::Failed => None,
+            | ItemOutcomeKind::Failed { .. } => None,
         })
         .collect()
 }

@@ -161,7 +161,7 @@ fn copy_reports_a_subfolder_that_cannot_be_listed() {
         matches!(
             outcomes.as_slice(),
             [ItemOutcome {
-                kind: ItemOutcomeKind::Failed,
+                kind: ItemOutcomeKind::Failed { wrote: true },
                 ..
             }]
         ),
@@ -261,7 +261,7 @@ fn root_folder_that_cannot_be_listed_fails() {
         matches!(
             outcomes.as_slice(),
             [ItemOutcome {
-                kind: ItemOutcomeKind::Failed,
+                kind: ItemOutcomeKind::Failed { wrote: true },
                 ..
             }]
         ),
