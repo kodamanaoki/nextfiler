@@ -125,7 +125,8 @@ pub fn column_headers(outcome: &ChecksumVerifyOutcome) -> Vec<String> {
 /// 続いて行を状態の重い順（同じ状態内は元の順）に並べる。
 ///
 /// 問題のあったファイルの行は、由来の列があればそこに名前を入れてファイル列を空にする
-/// （同じ名前を 2 列に出さない）。無ければファイル列に入れる。
+/// （同じ名前を 2 列に出さない）。無ければファイル列に入れる。全部が問題の行でもファイル列は
+/// 残す（列の構成はチェックサムファイルの数だけで決め、コピー文の列数を中身で変えない）。
 pub fn verify_rows(outcome: &ChecksumVerifyOutcome) -> Vec<Vec<String>> {
     let columns = columns(outcome);
     let has_source = columns.contains(&Column::Source);
@@ -271,6 +272,9 @@ fn initial_width(column: Column, has_source: bool) -> i32 {
 
 /// `LVSCW_AUTOSIZE`（`windows` クレートが定数を公開していない）。
 const LVSCW_AUTOSIZE: isize = -1;
+
+/// `LVSCW_AUTOSIZE_USEHEADER`（同上）。見出しと中身の広い方に合わせる。
+const LVSCW_AUTOSIZE_USEHEADER: isize = -2;
 
 /// 詰め直した列に足す余白（96 DPI 基準）。比例フォントで行ごとに実幅が違うのを吸収する
 /// （file_verify_dialog の実機で、ちょうどの幅では 1 行だけ省略記号になった）。
@@ -424,16 +428,20 @@ impl DialogState {
         }
         let dpi = self.dpi;
         unsafe {
-            let fit = |index: usize| -> isize {
+            let measure = |index: usize, mode: isize| -> isize {
                 SendMessageW(
                     lv,
                     LVM_SETCOLUMNWIDTH,
                     Some(WPARAM(index)),
-                    Some(LPARAM(LVSCW_AUTOSIZE)),
+                    Some(LPARAM(mode)),
                 );
-                let fitted =
-                    SendMessageW(lv, LVM_GETCOLUMNWIDTH, Some(WPARAM(index)), Some(LPARAM(0))).0;
-                let width = fitted + s(COLUMN_SLACK, dpi) as isize;
+                SendMessageW(lv, LVM_GETCOLUMNWIDTH, Some(WPARAM(index)), Some(LPARAM(0))).0
+            };
+            // `LVSCW_AUTOSIZE` は見出しを見ない。中身が短い列（`a.md5` だけの「チェックサム」、
+            // MD5 だけの「Algorithm」）で見出しが省略記号になるので、見出しの幅も下限にする。
+            let fit = |index: usize| -> isize {
+                let content = measure(index, LVSCW_AUTOSIZE) + s(COLUMN_SLACK, dpi) as isize;
+                let width = content.max(measure(index, LVSCW_AUTOSIZE_USEHEADER));
                 SendMessageW(
                     lv,
                     LVM_SETCOLUMNWIDTH,
