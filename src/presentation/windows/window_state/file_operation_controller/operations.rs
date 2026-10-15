@@ -789,6 +789,10 @@ impl FileOperationController {
         label: Option<OpLabel>,
     ) {
         state.ui.processing_tasks_count += 1;
+        // 内蔵コマンドの列（#1536）は、ステップが投入したジョブの完了を待つ。汎用経路の
+        // ジョブはどれもここを通る（processing カウントを +1 する唯一の場所）ので、ここで
+        // 控えれば入口ごとに足す必要が無い。
+        super::super::CommandSequenceController::on_job_submitted(state, id);
         if let Some(label) = label {
             state.ui.pending_op_labels.insert(id, label);
         }

@@ -565,6 +565,16 @@ pub enum AppMessage {
     RunUserCommandAlias {
         alias: String,
     },
+    /// 内蔵コマンドの列（#1536）を見直す。今のステップが落ち着いていれば次へ進め、
+    /// まだなら何もしない。
+    ///
+    /// 次のステップを**その場で呼ばずに投函する**のは、落ち着いたと分かる地点（ジョブの
+    /// 完了処理・モーダルの配送の出口）がどれも別の処理の途中だから。そこで次のコマンドを
+    /// 走らせると、完了処理の残り（再列挙の投入など）より先に次のステップが動く。
+    /// 判定と実行は [`CommandSequenceController`] が持つ。
+    ///
+    /// [`CommandSequenceController`]: crate::presentation::windows::window_state::CommandSequenceController
+    AdvanceCommandSequence,
     /// 設定一式を外から読み込んだ（#1504）。
     ///
     /// [`SettingsChanged`](Self::SettingsChanged) と違い、**設定ファイルが丸ごと別物へ
@@ -601,6 +611,114 @@ pub enum AppMessage {
     /// 建てると、その配送で作られる `&mut WindowState` と重なる（`popup_host` と同じ族）。
     /// 受信側は共有サービス群の `Arc` を値で取り出して借用を閉じてから建てる。
     OpenWindow(crate::presentation::windows::window_state::WindowOpen),
+}
+
+impl AppMessage {
+    /// 配送先がモーダルループ（ダイアログ・ポップアップメニュー・`MessageBoxW`）を回すか（#1536）。
+    ///
+    /// 内蔵コマンドの列は、ステップが投函したこれらが**閉じるまで**次へ進まない
+    /// （[`CommandSequenceController`]）。閉じたことを返す手段は配送先に無いので、投函と配送の
+    /// 数を突き合わせて測る。
+    ///
+    /// **網羅 `match` にしてある。** バリアントを足したときに、ここで「開くか」を決めないと
+    /// コンパイルが通らない——`_ => false` にすると、新しいダイアログを開くバリアントが黙って
+    /// 「開かない」側へ落ち、列がダイアログの返事を待たずに次のステップ（削除など）へ進む。
+    ///
+    /// [`CommandSequenceController`]: crate::presentation::windows::window_state::CommandSequenceController
+    pub fn opens_modal_loop(&self) -> bool {
+        match self {
+            AppMessage::ShowMountLetterMenu { .. }
+            | AppMessage::ShowCommandOverflow { .. }
+            | AppMessage::ShowPopupMenu { .. }
+            | AppMessage::ShowModalDialog { .. }
+            | AppMessage::NotifyUser { .. }
+            | AppMessage::ShowOpenWithMenu { .. }
+            | AppMessage::ShowMarkPresetMenu { .. }
+            | AppMessage::BreadcrumbFlyoutRequested { .. }
+            | AppMessage::BreadcrumbContextMenuRequested { .. } => true,
+            AppMessage::FileOpComplete { .. }
+            | AppMessage::FileOpProgress { .. }
+            | AppMessage::FileOpCancel { .. }
+            | AppMessage::ListDirComplete { .. }
+            | AppMessage::ListDirPartial { .. }
+            | AppMessage::RoleResolved { .. }
+            | AppMessage::SortDone { .. }
+            | AppMessage::MetadataScanned { .. }
+            | AppMessage::PreviewReady { .. }
+            | AppMessage::InfoMetadataReady { .. }
+            | AppMessage::ShortcutResolved { .. }
+            | AppMessage::DuplicateNameResolved { .. }
+            | AppMessage::FolderSizeUpdate { .. }
+            | AppMessage::FolderSizeCacheChecked { .. }
+            | AppMessage::FolderSizeCacheDiscarded { .. }
+            | AppMessage::TreeExpandComplete { .. }
+            | AppMessage::VirtualMoveDelete { .. }
+            | AppMessage::VirtualEntriesFailed
+            | AppMessage::OverlayStatesScanned { .. }
+            | AppMessage::DiskSpaceProbed { .. }
+            | AppMessage::HomeContentLoaded { .. }
+            | AppMessage::FolderExistenceProbed { .. }
+            | AppMessage::FsChanged { .. }
+            | AppMessage::TreeFsChanged
+            | AppMessage::ReapplyWatchPolicy { .. }
+            | AppMessage::EjectDriveRequested { .. }
+            | AppMessage::MountFolderRequested { .. }
+            | AppMessage::UnmountDriveRequested { .. }
+            | AppMessage::DisconnectNetworkDriveRequested { .. }
+            | AppMessage::NetworkDriveDisconnectFinished { .. }
+            | AppMessage::DrivesChanged
+            | AppMessage::DriveUnmounted { .. }
+            | AppMessage::DriveEjectFinished { .. }
+            | AppMessage::FsEventsStatted { .. }
+            | AppMessage::SearchEventsRematched { .. }
+            | AppMessage::TreeFsEventsStatted { .. }
+            | AppMessage::LoginSuccess { .. }
+            | AppMessage::LoginError { .. }
+            | AppMessage::TokenRefreshed { .. }
+            | AppMessage::TokenRefreshFailed { .. }
+            | AppMessage::KeyEvent { .. }
+            | AppMessage::CloseTab { .. }
+            | AppMessage::TabSelected { .. }
+            | AppMessage::TabMenuCommand { .. }
+            | AppMessage::NewTab { .. }
+            | AppMessage::ReopenClosedTab { .. }
+            | AppMessage::TabDragHoverSwitch { .. }
+            | AppMessage::TabReordered { .. }
+            | AppMessage::TabDroppedOnPane { .. }
+            // タブのドラッグ中の目印とドロップ（#1497）。メニューもダイアログも開かない。
+            | AppMessage::TabSplitHover { .. }
+            | AppMessage::TabDroppedToSplit { .. }
+            | AppMessage::BreadcrumbSegmentClicked { .. }
+            | AppMessage::BreadcrumbEditRequested
+            | AppMessage::DialogPathCompletion { .. }
+            | AppMessage::CascadeDestListing { .. }
+            | AppMessage::UpdateAvailable { .. }
+            | AppMessage::RemoteEditSaved { .. }
+            | AppMessage::RemoteEditProcessExited { .. }
+            | AppMessage::TagSweepFinished { .. }
+            | AppMessage::ConfigLoadFailed { .. }
+            | AppMessage::ResidentApplyFailed { .. }
+            | AppMessage::ToastsFlushRequested
+            | AppMessage::HideToTrayRequested
+            // ジョブ一覧はモードレスの窓（開いたまま他の操作ができる）。
+            | AppMessage::ShowJobList
+            | AppMessage::RefreshJobList
+            | AppMessage::SyncTree
+            | AppMessage::ApplyTheme
+            | AppMessage::PublishJumpList
+            | AppMessage::PreviewHandlerSettled
+            | AppMessage::InfoPaneAction { .. }
+            | AppMessage::SettingsChanged
+            | AppMessage::RunUserCommandAlias { .. }
+            | AppMessage::AdvanceCommandSequence
+            | AppMessage::SettingsImported
+            | AppMessage::TabDecorationsChanged { .. }
+            | AppMessage::AuthDialogClosed
+            | AppMessage::MigemoDictionaryLoaded
+            | AppMessage::IpcCommand { .. }
+            | AppMessage::OpenWindow { .. } => false,
+        }
+    }
 }
 
 /// [`ModalDialogKind::CloudLoginConfirm`] が運ぶ要求（#1957）。
@@ -1253,20 +1371,34 @@ pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
 // 大きさを持ち回るコストは payload の再確保より安い。
 #[allow(clippy::result_large_err)]
 pub fn try_post_app_message(hwnd: HWND, msg: AppMessage) -> Result<(), AppMessage> {
+    // 内蔵コマンドの列（#1536）が走っている間に投函したモーダルを数える。数えた投函には
+    // `WPARAM` に印を付け、配送の出口（`app_messages::handle`）が印を見て数を戻す——
+    // 数えていない投函（列の外・背景スレッドから）を配送で減らすと、列が待っている
+    // モーダルの分まで打ち消してしまう。
+    let counted = crate::presentation::windows::window_state::command_sequence_controller::modal_track::note_posting(hwnd, &msg);
     // テストは `HWND(null)` で回るのでモーダルの投函がここで落ちる。捕まえて配送まで回す
     // （#1942、`crate::tests::modal_pump` のモジュールコメント）。捕まえるのは `ShowModalDialog`
     // と `NotifyUser`（#1957）の 2 つだけで、他のメッセージは投函の成否も含めてこれまでどおり。
     // 足場が載っていなければ
     // `capture` は受け取った値をそのまま返すので、製品では下の `PostMessageW` へ落ちる。
-    let msg = match crate::tests::modal_pump::capture(msg) {
+    let msg = match crate::tests::modal_pump::capture(msg, counted) {
         Ok(()) => return Ok(()),
         Err(msg) => msg,
     };
     let ptr = Box::into_raw(Box::new(msg));
     // SAFETY: ptr は直前の Box::into_raw で得た有効な非ヌルポインタ。
     unsafe {
-        if let Err(e) = PostMessageW(Some(hwnd), WM_APP_DISPATCH, WPARAM(0), LPARAM(ptr as isize)) {
+        if let Err(e) = PostMessageW(
+            Some(hwnd),
+            WM_APP_DISPATCH,
+            WPARAM(if counted { WPARAM_COUNTED_MODAL } else { 0 }),
+            LPARAM(ptr as isize),
+        ) {
             log::warn!("post_app_message failed for {hwnd:?}: {e:?}");
+            if counted {
+                // 届かないので配送の出口も通らない。数えた分をここで戻す。
+                crate::presentation::windows::window_state::command_sequence_controller::modal_track::note_delivered(hwnd);
+            }
             // 投函失敗時はキューへ渡っていないため、ここで回収して呼び出し元へ返す。
             Err(*Box::from_raw(ptr))
         } else {
@@ -1274,6 +1406,10 @@ pub fn try_post_app_message(hwnd: HWND, msg: AppMessage) -> Result<(), AppMessag
         }
     }
 }
+
+/// [`try_post_app_message`] が「列が数えたモーダル」の投函に付ける `WPARAM` の値（#1536）。
+/// 配送の出口がこれを見て数を戻す。数えていない投函は `0`。
+pub const WPARAM_COUNTED_MODAL: usize = 1;
 
 /// `AppMessage` を `Box` 化して `SendMessageW`（同期）で UI スレッドへ送る。
 ///

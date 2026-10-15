@@ -53,6 +53,9 @@ const ID_MACRO_LEGEND: i32 = 110;
 /// 凡例の左列・右列。スコープのチェックボックス（120〜）とぶつからない位置に置く。
 const ID_MACRO_LEGEND_LEFT: i32 = 130;
 const ID_MACRO_LEGEND_RIGHT: i32 = 131;
+/// 内蔵コマンドの列（#1536）。実行ファイルの代わりに書く。
+const ID_STEPS_LABEL: i32 = 132;
+const ID_STEPS_EDIT: i32 = 133;
 const ID_PATTERNS_LABEL: i32 = 114;
 const ID_PATTERNS_EDIT: i32 = 115;
 const ID_WHEN_LABEL: i32 = 117;
@@ -87,7 +90,9 @@ const ALIAS_LABEL_Y: i32 = NAME_EDIT_Y + EDIT_H + FIELD_GAP;
 const ALIAS_EDIT_Y: i32 = ALIAS_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 const PROGRAM_LABEL_Y: i32 = ALIAS_EDIT_Y + EDIT_H + FIELD_GAP;
 const PROGRAM_EDIT_Y: i32 = PROGRAM_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
-const ARGS_LABEL_Y: i32 = PROGRAM_EDIT_Y + EDIT_H + FIELD_GAP;
+const STEPS_LABEL_Y: i32 = PROGRAM_EDIT_Y + EDIT_H + FIELD_GAP;
+const STEPS_EDIT_Y: i32 = STEPS_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
+const ARGS_LABEL_Y: i32 = STEPS_EDIT_Y + EDIT_H + FIELD_GAP;
 const ARGS_EDIT_Y: i32 = ARGS_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 const WORKDIR_LABEL_Y: i32 = ARGS_EDIT_Y + EDIT_H + FIELD_GAP;
 const WORKDIR_EDIT_Y: i32 = WORKDIR_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
@@ -182,6 +187,8 @@ const FIELD_LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
         BROWSE_W,
         EDIT_H,
     ),
+    (ID_STEPS_LABEL, FIELD_X, STEPS_LABEL_Y, FIELD_W, LABEL_H),
+    (ID_STEPS_EDIT, FIELD_X, STEPS_EDIT_Y, FIELD_W, EDIT_H),
     (ID_ARGS_LABEL, FIELD_X, ARGS_LABEL_Y, FIELD_W, LABEL_H),
     (ID_ARGS_EDIT, FIELD_X, ARGS_EDIT_Y, FIELD_W, EDIT_H),
     (ID_WORKDIR_LABEL, FIELD_X, WORKDIR_LABEL_Y, FIELD_W, LABEL_H),
@@ -283,6 +290,7 @@ impl DialogState {
                 ID_ALIAS_LABEL => crate::fl!("user-command-edit-label-alias"),
                 ID_PROGRAM_LABEL => crate::fl!("user-command-edit-label-program"),
                 ID_PROGRAM_BROWSE => crate::fl!("settings-viewer-browse"),
+                ID_STEPS_LABEL => crate::fl!("user-command-edit-label-steps"),
                 ID_ARGS_LABEL => crate::fl!("user-command-edit-label-args"),
                 ID_WORKDIR_LABEL => crate::fl!("user-command-edit-label-workdir"),
                 ID_PATTERNS_LABEL => crate::fl!("user-command-edit-label-patterns"),
@@ -301,8 +309,8 @@ impl DialogState {
                 .rect(x, y, w, h)
                 .id(ctrl_id);
             builder = match ctrl_id {
-                ID_NAME_EDIT | ID_ALIAS_EDIT | ID_PROGRAM_EDIT | ID_ARGS_EDIT | ID_WORKDIR_EDIT
-                | ID_PATTERNS_EDIT | ID_WHEN_EDIT => builder
+                ID_NAME_EDIT | ID_ALIAS_EDIT | ID_PROGRAM_EDIT | ID_STEPS_EDIT | ID_ARGS_EDIT
+                | ID_WORKDIR_EDIT | ID_PATTERNS_EDIT | ID_WHEN_EDIT => builder
                     .class(w!("EDIT"))
                     .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
                     .style(edit_style),
@@ -390,7 +398,7 @@ impl DialogState {
         }
     }
 
-    /// 入力を検証して 1 件の登録へまとめる。表示名と実行ファイルは必須。
+    /// 入力を検証して 1 件の登録へまとめる。表示名は必須で、実行ファイルと手順（#1536）はちょうど一方。
     ///
     /// 必須欄が空のまま通すと、その登録はランチャーに出てこない（`user_commands()` が落とす）
     /// ——「保存したのに出ない」を作らないよう、ここで理由を示して止める。
@@ -404,12 +412,36 @@ impl DialogState {
         let name = Self::get_text(window, ID_NAME_EDIT).trim().to_string();
         let program = Self::get_text(window, ID_PROGRAM_EDIT).trim().to_string();
 
-        for (value, ctrl_id) in [(&name, ID_NAME_EDIT), (&program, ID_PROGRAM_EDIT)] {
-            if value.is_empty() {
+        if name.is_empty() {
+            self.reject(
+                window,
+                ID_NAME_EDIT,
+                &crate::fl!("user-command-edit-error-required"),
+            );
+            return None;
+        }
+
+        // 実行ファイルと手順（#1536）はちょうど一方。両方空は何も起こさない登録、両方ありは
+        // どちらを実行するか決まらない登録になる（`is_runnable` と同じ規則）。
+        let steps = parse_steps_input(&Self::get_text(window, ID_STEPS_EDIT));
+        if program.is_empty() == steps.is_none() {
+            self.reject(
+                window,
+                ID_PROGRAM_EDIT,
+                &crate::fl!("user-command-edit-error-program-or-steps"),
+            );
+            return None;
+        }
+        if let Some(names) = &steps {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            if let Err(problem) = user_entries::resolve_steps(&names) {
                 self.reject(
                     window,
-                    ctrl_id,
-                    &crate::fl!("user-command-edit-error-required"),
+                    ID_STEPS_EDIT,
+                    &crate::infrastructure::i18n::tr_args(
+                        problem.message_key(),
+                        &[("name", problem.name().to_string())],
+                    ),
                 );
                 return None;
             }
@@ -420,6 +452,20 @@ impl DialogState {
         let alias = Self::get_text(window, ID_ALIAS_EDIT).trim().to_string();
         let args = Self::get_text(window, ID_ARGS_EDIT).trim().to_string();
         let working_dir = Self::get_text(window, ID_WORKDIR_EDIT).trim().to_string();
+        // 手順（#1536）の登録は外部プロセスを起こさないので、引数・作業ディレクトリ・項目ごとの
+        // 実行は使われない。黙って保存すると、利用者は効いていると思い込む。
+        if steps.is_some()
+            && (!args.is_empty()
+                || !working_dir.is_empty()
+                || Self::is_checked(window, ID_PER_ITEM_CHECK))
+        {
+            self.reject(
+                window,
+                ID_STEPS_EDIT,
+                &crate::fl!("user-command-edit-error-steps-with-launch-options"),
+            );
+            return None;
+        }
         // 掲載を絞るパターン（#1358）。空欄は `None` にして config へ書かない（未設定＝
         // 常に掲載、と同じ意味なので無い状態を保つ）。**読めるかどうかはここで拒まない**
         // ——照合できない綴りでも絞り込みなしとして扱う側に倒してあり（`matches_target`）、
@@ -442,7 +488,7 @@ impl DialogState {
         let candidate = UserCommandConfig {
             name: Some(name),
             alias: (!alias.is_empty()).then_some(alias),
-            program: Some(program),
+            program: (!program.is_empty()).then_some(program),
             args: (!args.is_empty()).then_some(args),
             working_dir: (!working_dir.is_empty()).then_some(working_dir),
             patterns: (!patterns.is_empty()).then_some(patterns),
@@ -451,6 +497,7 @@ impl DialogState {
             // 外していれば `None`（＝未設定）にして config へ書かない。`Some(false)` を
             // 書くと、既定と同じ意味の行が全登録へ増えるだけになる。
             per_item: Self::is_checked(window, ID_PER_ITEM_CHECK).then_some(true),
+            steps,
         };
 
         if let Some(problem) =
@@ -512,6 +559,18 @@ impl DialogState {
         );
         Self::focus(window, ctrl_id);
     }
+}
+
+/// 手順欄（#1536）の入力を内蔵コマンド名の列へ分ける。空白区切りで、空なら `None`
+/// （＝config へ書かない。未設定と同じ意味なので無い状態を保つ）。
+fn parse_steps_input(text: &str) -> Option<Vec<String>> {
+    let names: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+    (!names.is_empty()).then_some(names)
+}
+
+/// 手順欄の初期表示。[`parse_steps_input`] の逆（空白 1 個で連結）。
+fn steps_input_text(entry: &UserCommandConfig) -> String {
+    entry.steps().join(" ")
 }
 
 /// `when` 欄（#1736）の保存前検査の結果。
@@ -576,6 +635,7 @@ impl DialogHandler for DialogState {
             ID_PROGRAM_EDIT,
             initial.program.as_deref().unwrap_or(""),
         );
+        Self::set_text(window, ID_STEPS_EDIT, &steps_input_text(&initial));
         Self::set_text(window, ID_ARGS_EDIT, initial.args.as_deref().unwrap_or(""));
         Self::set_text(
             window,
@@ -838,6 +898,31 @@ impl UserCommandEditDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 手順欄（#1536）は空白区切りで分け、空要素を作らず、空なら `None`。
+    #[test]
+    fn parse_steps_input_splits_on_whitespace_and_drops_empty() {
+        assert_eq!(
+            parse_steps_input("  select-all   clipboard-copy "),
+            Some(vec!["select-all".to_string(), "clipboard-copy".to_string()])
+        );
+        assert_eq!(parse_steps_input("   "), None);
+        assert_eq!(parse_steps_input(""), None);
+    }
+
+    /// 初期表示の文字列を解釈し直すと元の列に戻る（編集して OK しただけで列が変わらない）。
+    #[test]
+    fn steps_input_text_round_trips_through_parse() {
+        let entry = UserCommandConfig {
+            name: Some("copy all".to_string()),
+            steps: Some(vec!["select-all".to_string(), "clipboard-copy".to_string()]),
+            ..Default::default()
+        };
+        let text = steps_input_text(&entry);
+        assert_eq!(text, "select-all clipboard-copy");
+        assert_eq!(parse_steps_input(&text), entry.steps.clone(),);
+        assert_eq!(steps_input_text(&UserCommandConfig::default()), "");
+    }
 
     /// `when` 欄（#1736）の保存前検査。読めない値は拒否、落とすトークンは確認、それ以外は通す。
     ///

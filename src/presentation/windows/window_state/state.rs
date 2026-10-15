@@ -487,6 +487,10 @@ pub struct UIState {
     /// ジョブごとの続きの進入。完了通知で**作成が成功したときだけ**引いて遷移する。
     /// エントリはどの結末でも取り除く。
     pub pending_enter_created_dir: HashMap<JobId, PendingEnterCreatedDir>,
+    /// 実行中の内蔵コマンドの列（#1536）。同時に走る列はウィンドウあたり 1 本だけで、
+    /// 走っていなければ `None`。進め方は
+    /// [`CommandSequenceController`](crate::presentation::windows::window_state::CommandSequenceController)。
+    pub command_sequence: Option<crate::presentation::windows::window_state::CommandSequence>,
 
     /// 各ペイン（ListView/TreeView）がフォーカスを得た際に保存されるハンドル。
     /// Tabキー等での復帰に使用する。

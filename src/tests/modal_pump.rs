@@ -70,8 +70,9 @@ thread_local! {
     /// [`with_modal_pump`] が載せた `WindowState`。載っていない間は null で、そのときは
     /// `state_of` も `post_app_message` も製品の経路のままになる。
     static STATE: Cell<*mut WindowState> = const { Cell::new(std::ptr::null_mut()) };
-    /// 捕まえた投函のキュー。
-    static PENDING: RefCell<Vec<AppMessage>> = const { RefCell::new(Vec::new()) };
+    /// 捕まえた投函のキュー。2 つ目は内蔵コマンドの列（#1536）が数えた投函か——製品で
+    /// `WPARAM` に付ける印の代わりで、配送したら数を戻す。
+    static PENDING: RefCell<Vec<(AppMessage, bool)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// 配送を 1 回の [`with_modal_pump`] で回す上限。
@@ -98,7 +99,7 @@ pub fn installed_state() -> Option<*mut WindowState> {
 // 捕まえない側——製品の経路——に余分な確保が 1 つ増える。返すのは「投函しなかった元の値」
 // なので、そのまま渡して呼び出し元が `PostMessageW` へ流す。
 #[allow(clippy::result_large_err)]
-pub fn capture(msg: AppMessage) -> Result<(), AppMessage> {
+pub fn capture(msg: AppMessage, counted: bool) -> Result<(), AppMessage> {
     if !matches!(
         msg,
         AppMessage::ShowModalDialog(_) | AppMessage::NotifyUser(_)
@@ -106,7 +107,7 @@ pub fn capture(msg: AppMessage) -> Result<(), AppMessage> {
     {
         return Err(msg);
     }
-    PENDING.with(|q| q.borrow_mut().push(msg));
+    PENDING.with(|q| q.borrow_mut().push((msg, counted)));
     Ok(())
 }
 
@@ -272,11 +273,17 @@ pub fn deliver_pending() {
 /// 溜まった投函を、新しく積まれなくなるまで配送する。
 fn drain(window: HWND, state_ptr: *mut WindowState) {
     for _ in 0..MAX_ROUNDS {
-        let batch: Vec<AppMessage> = PENDING.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        let batch: Vec<(AppMessage, bool)> = PENDING.with(|q| std::mem::take(&mut *q.borrow_mut()));
         if batch.is_empty() {
             return;
         }
-        for msg in batch {
+        for (msg, counted) in batch {
+            use crate::presentation::windows::window_state::CommandSequenceController;
+            // 製品の配送（`app_messages::handle`）と同じく、数えた投函は配送の前に比べる値を
+            // 控え、配送の後で数を戻して列を見直させる。
+            let mark = counted.then(|| unsafe {
+                CommandSequenceController::on_counted_modal_opening(window, state_ptr)
+            });
             // SAFETY: `state_ptr` は `with_modal_pump` が受け取った `&mut WindowState` 由来で、
             // この呼び出しの間だけ有効。配送先は製品と同じく借用を自分で細切れに持つ。
             unsafe {
@@ -299,6 +306,9 @@ fn drain(window: HWND, state_ptr: *mut WindowState) {
                         app_messages::notify_user(window, state_ptr, notification)
                     }
                     _ => unreachable!("`capture` が受け付けないバリアントがキューに入っている"),
+                }
+                if let Some(mark) = mark {
+                    CommandSequenceController::on_counted_modal_delivered(window, state_ptr, mark);
                 }
             }
         }

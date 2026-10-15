@@ -54,7 +54,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `diff` | `Option<DiffConfig>` | 「差分ツールで比較」が起動する外部ツールの明示指定。未設定なら WinMerge を自動検出する。詳細は [1.35](#135-差分ツールdiff) |
 | `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューアー）の登録と、拡張子パターン別の振り分け。詳細は [1.6](#16-ビューアーviewer) |
 | `open_rules` | `Option<Vec<LaunchRuleConfig>>` | `X` / Enter / ダブルクリックで開くアプリの、ファイル名パターン別の振り分け（配列＝評価順）。一致する行が無ければ Windows の関連付けで開く。1 行に 2 件以上のアプリを書くと実行時に選択メニューが出る（#1919）。詳細は [1.23](#123-開くアプリの振り分けopen_rules) |
-| `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャー（と `context_menus` を書いた登録は右クリックメニュー）に並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。`patterns` を書いた登録は対象のファイル名に一致したときだけ、`when` を書いた登録は対象が条件（ItemCondition）に一致したときだけ並ぶ。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
+| `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャー（と `context_menus` を書いた登録は右クリックメニュー）に並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。`patterns` を書いた登録は対象のファイル名に一致したときだけ、`when` を書いた登録は対象が条件（ItemCondition）に一致したときだけ並ぶ。`steps` を書いた登録は外部プログラムの代わりに内蔵コマンドを順に実行する。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
 | `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分け・隠しファイルの淡色表示・偽装名の警告色・経過時間の色分け・属性の色分け。詳細は [1.8](#18-一覧の色分けfile_colors) |
 | `overlays` | `Option<OverlayConfig>` | アイテム状態オーバーレイ（Git 等の状態バッジ）。詳細は [1.9](#19-アイテム状態オーバーレイoverlays) |
 | `migemo` | `Option<MigemoConfig>` | ローマ字で日本語ファイル名を引くインクリメンタルサーチ（migemo）。詳細は [1.10](#110-migemomigemo) |
@@ -507,13 +507,14 @@ commands = ['"C:\tools\binviewer.exe"']
 | --- | --- | --- |
 | `name` | `Option<String>` | ランチャーに出す表示名。空欄の登録は一覧に出さない |
 | `alias` | `Option<String>` | コマンドパレットと `[keybindings]` から名指しするための英単語名（#1344）。未設定はランチャー専用 |
-| `program` | `Option<String>` | 実行ファイルのパス、または PATH 上の名前。空欄の登録は一覧に出さない |
+| `program` | `Option<String>` | 実行ファイルのパス、または PATH 上の名前。`steps`（#1536）とはどちらか一方で、両方空・両方ありの登録は一覧に出さない |
 | `args` | `Option<String>` | 引数テンプレート（マクロと `%NAME%` の環境変数が使える。一覧は [コマンド仕様](commands.md#ユーザーコマンド)）。未設定・空欄は「引数なし」 |
 | `working_dir` | `Option<String>` | 作業ディレクトリのテンプレート（マクロと環境変数が使える）。未設定・空欄は NextFiler と同じ |
 | `patterns` | `Option<String>` | この登録を出す対象のファイル名パターン（#1358）。未設定・空欄は常に出す。書き方は `[[viewer.rules]]` の `patterns` と同一 |
 | `when` | `Option<String>` | この登録を出す対象の条件（#1736）。`ItemCondition` の検索トークン文法（`type:image` / `size:>1MB` / `attr:hidden` / `after:` など）。`patterns` とは別欄で AND。未設定・空欄は常に出す |
 | `context_menus` | `Option<Vec<String>>` | この登録を出す右クリックメニュー（#1440 / #1735）。`"item"`（一覧の項目の上）/ `"background"`（一覧の余白）/ `"tree"`（フォルダーツリー）。未設定・空配列はランチャー専用 |
 | `per_item` | `Option<bool>` | チェック項目 1 件ごとに 1 回ずつ起動する（#1345）。未設定・`false` は従来どおり 1 回だけ |
+| `steps` | `Option<Vec<String>>` | 外部プログラムの代わりに順に実行する内蔵コマンド名の列（#1536）。`program` とはどちらか一方。名前は起動時に一括で解決し、1 つでも引けなければ何も始めない。詳細は [コマンド仕様](commands.md#内蔵コマンドの列1536) |
 
 ```toml
 [[user_commands]]
@@ -542,7 +543,7 @@ when = "type:image size:<10MB"
   「前置き 1 本・引用は利用者の責任」なのとは規約が違う。
 - 使えるマクロは [コマンド仕様の「ユーザーコマンド」](commands.md#ユーザーコマンド)を参照。
   `$$` は `$` そのもの、未知の綴り（`$JAVA_HOME` など）はリテラルとして通る。
-- 表示名か実行ファイルを欠く登録は `AppConfig::user_commands()` が落とす（設定ダイアログは
+- 表示名を欠く登録と、実行ファイルと `steps` のちょうど一方を持たない登録（`is_runnable`）は `AppConfig::user_commands()` が落とす（設定ダイアログは
   打ちかけの登録もそのまま保存するため、判定は 1 か所に寄せてある）。
 - 設定ダイアログで全部消すと `user_commands = []` として保存される（キーごと消すと旧値が
   残ってしまうため）。

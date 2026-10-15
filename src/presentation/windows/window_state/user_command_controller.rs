@@ -658,6 +658,12 @@ impl UserCommandController {
         target: MacroTarget,
         window: HWND,
     ) {
+        // 内蔵コマンドの列（#1536）を持つ登録は外部プロセスを起こさない。マクロも対象
+        // （`target`）も使わず、各ステップは内蔵コマンドとして今のフォーカスと選択に効く。
+        if !entry.steps().is_empty() {
+            super::CommandSequenceController::start(state, &entry, window);
+            return;
+        }
         match Self::run_action(state, entry, &target) {
             RunAction::Launch(plan) => {
                 // 確認が要るなら**投函してから**訊く（#1957。`E` の `handle_edit_file` と
@@ -1327,6 +1333,7 @@ mod tests {
             when: None,
             context_menus: None,
             per_item: None,
+            steps: None,
         }
     }
 
@@ -1491,7 +1498,7 @@ mod tests {
             "空の配列も未登録"
         );
 
-        // 表示名か実行ファイルを欠く登録は選べないので、あっても未登録扱い。
+        // 実行できない登録（表示名を欠く等、`is_runnable`）は選べないので、あっても未登録扱い。
         let mut state = local_state();
         set_user_commands(
             &mut state,
@@ -1726,7 +1733,7 @@ mod tests {
         );
     }
 
-    /// 実行できない登録（表示名か実行ファイルを欠く）は index を消費しない（#1440）。
+    /// 実行できない登録（表示名を欠く・実行ファイルと steps のちょうど一方を持たない）は index を消費しない（#1440）。
     ///
     /// 走査するのが `user_commands()`（実行できる行だけの列）である以上、ランチャー・パレットと
     /// 同じ基準になる。生の配列を見ると、編集途中の空行が index をずらす。
@@ -1993,6 +2000,7 @@ mod tests {
                 when: None,
                 context_menus: None,
                 per_item: None,
+                steps: None,
             }],
         );
 
@@ -2218,6 +2226,7 @@ mod tests {
                 when: None,
                 context_menus: None,
                 per_item: None,
+                steps: None,
             }],
         );
 

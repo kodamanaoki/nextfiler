@@ -1280,6 +1280,33 @@ impl JobManager {
             .and_then(|r| r.get(&id).map(|e| e.status.clone()))
     }
 
+    /// 次に採番される `JobId`（#1536）。これ以降に投入されたジョブを [`has_pending_since`]
+    /// で問うための目印にする。
+    ///
+    /// [`has_pending_since`]: Self::has_pending_since
+    pub fn next_job_id(&self) -> JobId {
+        JobId(self.next_id.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// `since` 以降に採番されたジョブが未完了（待機中・実行中）で残っているか（#1536）。
+    ///
+    /// 種別を問わない——結果を専用メッセージで運ぶ `Dedicated` のジョブ（複製名の解決など）も
+    /// 数える。それらは UI 側の記帳（processing カウント）を通らないので、ここでしか見えない。
+    /// registry からの削除は完了通知より前（[`run_job`](Self::run_job)）なので、偽になった
+    /// 時点で結果のメッセージも完了通知も投函済みである。
+    pub fn has_pending_since(&self, since: JobId) -> bool {
+        self.registry
+            .lock()
+            .map(|reg| reg.keys().any(|id| id.0 >= since.0))
+            .unwrap_or(false)
+    }
+
+    /// テストから任意のジョブを投入する（#1536。完了を止めておけるジョブで「未完了」を作る）。
+    #[cfg(test)]
+    pub(crate) fn submit_for_test(&self, job: Box<dyn FileJob>) -> JobId {
+        self.submit(job)
+    }
+
     /// 未完了ジョブ（待機中・実行中の両方）を**投入順**に返す（#2018）。
     ///
     /// 完了したジョブは registry から消える（#450）ので、ここには現れない。並びは `JobId`
