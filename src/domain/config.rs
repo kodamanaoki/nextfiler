@@ -5530,7 +5530,8 @@ show_tree_view = true
             steps: steps.map(|s| s.iter().map(|step| step.to_string()).collect()),
             ..Default::default()
         };
-        let cases: [(Option<&str>, Option<&[&str]>, bool, &str); 6] = [
+        type Case<'a> = (Option<&'a str>, Option<&'a [&'a str]>, bool, &'a str);
+        let cases: [Case; 6] = [
             (None, Some(&["select-all"]), true, "列だけ"),
             (Some("tool.exe"), None, true, "実行ファイルだけ（従来）"),
             (Some("tool.exe"), Some(&["select-all"]), false, "両方"),
@@ -5573,7 +5574,10 @@ show_tree_view = true
             ..Default::default()
         };
         let text = toml::to_string(&unset).expect("serialize");
-        assert!(!text.contains("steps"), "未設定の steps を書き出した: {text}");
+        assert!(
+            !text.contains("steps"),
+            "未設定の steps を書き出した: {text}"
+        );
     }
 
     /// 自然順ソートはオプトアウト（#1357）。セクションごと無い旧 config でも有効として扱い、

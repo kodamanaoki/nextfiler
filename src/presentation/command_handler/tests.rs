@@ -22,6 +22,8 @@ use crate::tests::mocks::{
 use crate::tests::modal_pump::with_modal_pump;
 
 use std::sync::{Arc, Mutex, mpsc};
+
+mod command_sequence;
 use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LRESULT};
 

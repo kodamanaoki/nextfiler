@@ -6,15 +6,15 @@ use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::cascade_dest_menu::{self, CascadeDestController};
 use crate::presentation::windows::window_state::{
+    CommandSequenceController, DirWatcherController, DirectoryListingController,
+    FileExecuteController, MetadataSortController, NavigationController, PaneLifecycleController,
+    RolesController, StatusUiController,
+};
+use crate::presentation::windows::window_state::{
     DialogPathCompletionController, OmnibarController, PreviewAdvanceController, WindowOpen,
     WindowState, file_operation_controller::FileOperationController,
     folder_size_controller::FolderSizeController, preview_controller::PreviewController,
     tree_controller::TreeController,
-};
-use crate::presentation::windows::window_state::{
-    DirWatcherController, DirectoryListingController, FileExecuteController,
-    MetadataSortController, NavigationController, PaneLifecycleController, RolesController,
-    StatusUiController,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
@@ -227,7 +227,7 @@ unsafe fn handle_token_refresh_failed(
 pub unsafe fn handle(
     hwnd: HWND,
     msg: u32,
-    _wparam: WPARAM,
+    wparam: WPARAM,
     lparam: LPARAM,
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
@@ -247,6 +247,9 @@ pub unsafe fn handle(
                         hwnd,
                         *payload,
                     );
+                    // 内蔵コマンドの列（#1536）はジョブの完了を待っている。完了処理が投入した
+                    // 再列挙まで見てから進むので、見直しは完了処理の**後**に置く。
+                    CommandSequenceController::schedule_check(unsafe { &mut *state_ptr }, hwnd);
                 }
             }
             AppMessage::FileOpProgress(payload) => {
@@ -273,6 +276,8 @@ pub unsafe fn handle(
                         hwnd,
                         completion,
                     );
+                    // 列（#1536）は再列挙の完了も待つ（次のステップが古い一覧へ効かないように）。
+                    CommandSequenceController::schedule_check(unsafe { &mut *state_ptr }, hwnd);
                 }
             }
             AppMessage::ListDirPartial(partial) => {
@@ -1090,6 +1095,11 @@ pub unsafe fn handle(
                 }
             }
             AppMessage::SettingsChanged => on_settings_changed(hwnd, state_ptr),
+            AppMessage::AdvanceCommandSequence => {
+                if !state_ptr.is_null() {
+                    CommandSequenceController::advance(unsafe { &mut *state_ptr }, hwnd);
+                }
+            }
             AppMessage::RunUserCommandAlias { alias } => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };
@@ -1151,6 +1161,13 @@ pub unsafe fn handle(
 
             // --- マルチウィンドウ（#798）---
             AppMessage::OpenWindow(open) => unsafe { open_window(hwnd, state_ptr, open) },
+        }
+        // 内蔵コマンドの列（#1536）が数えたモーダルなら、閉じた（＝配送が戻った）ことを知らせる。
+        // 印は投函側（`try_post_app_message`）が付ける。各アームの中ではなくここに置くのは、
+        // モーダルを開くアームがどれでも漏れなく通る唯一の出口だから。
+        if wparam.0 == crate::presentation::windows::main_window::app_message::WPARAM_COUNTED_MODAL
+        {
+            unsafe { CommandSequenceController::on_counted_modal_delivered(hwnd, state_ptr) };
         }
         return Some(LRESULT(0));
     }

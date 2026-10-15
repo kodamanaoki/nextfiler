@@ -253,6 +253,10 @@ impl FileOperationController {
             return;
         }
 
+        // 内蔵コマンドの列（#1536）へ結末を渡す。次へ進むかの判断はここではしない——完了処理の
+        // 残り（再列挙の投入）が済んでから、配送の出口が見直しを投函する。
+        super::CommandSequenceController::on_job_complete(state, job_id, &result);
+
         // ツリー由来の操作元の控え（#1306）は**このジョブのぶんだけ**を取り出す。ここで
         // 必ず取り除くので、再列挙しない完了経路（`GenericNoRefresh`）でもエントリは残らない。
         let operated_parent = state
@@ -1838,6 +1842,7 @@ mod tests {
             pending_paste_temp: Default::default(),
             pending_move_into_new_dir: Default::default(),
             pending_enter_created_dir: Default::default(),
+            command_sequence: None,
             last_focused_hwnd: None,
             toast_manager: None,
             roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),

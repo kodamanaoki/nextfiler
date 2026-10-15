@@ -658,6 +658,12 @@ impl UserCommandController {
         target: MacroTarget,
         window: HWND,
     ) {
+        // 内蔵コマンドの列（#1536）を持つ登録は外部プロセスを起こさない。マクロも対象
+        // （`target`）も使わず、各ステップは内蔵コマンドとして今のフォーカスと選択に効く。
+        if !entry.steps().is_empty() {
+            super::CommandSequenceController::start(state, &entry, window);
+            return;
+        }
         match Self::run_action(state, entry, &target) {
             RunAction::Launch(plan) => {
                 // 確認が要るなら**投函してから**訊く（#1957。`E` の `handle_edit_file` と
