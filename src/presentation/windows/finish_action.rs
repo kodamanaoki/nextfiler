@@ -1,0 +1,320 @@
+//! ジョブ完了時アクションの予約と、プロセス全体の「処理中」の台帳（#1460）。
+//!
+//! 進捗ダイアログのコンボで電源操作（スリープ / 休止 / シャットダウン）を予約すると、
+//! **プロセス内の全窓で汎用経路のジョブが 1 本も無くなった**ときにカウントダウン
+//! （`finish_action_countdown_dialog`）が出て、取り消されなければ実行する。
+//!
+//! # なぜプロセス単位か
+//!
+//! `JobManager` と `processing_tasks_count` は**窓ごと**にある（#798）。窓 1 枚の数だけを
+//! 見ると、別の窓でコピーが走っている最中にシャットダウンする。そこで各窓が自分の
+//! 「処理中か」をこの台帳へ書き、判定は台帳の全体で行う。窓どうしの `WindowState` を
+//! 覗き合わない（別の窓がモーダルループの中で `&mut` を握っていることがある）。
+//!
+//! # 「処理中」の中身
+//!
+//! - 汎用経路のジョブ（`processing_tasks_count > 0`）。増減は投入の合流点
+//!   `record_job_submission` と完了の合流点 `handle_file_op_complete` の 1 か所ずつで、
+//!   どちらも直後に [`sync_window`] を呼ぶ。`Dedicated` 経路（一覧の取得など）は数えない
+//!   ——同じ線引きで `processing_tasks_count` も数えていない。
+//! - 内蔵コマンドの列（#1536、`command_sequence`）。ジョブの完了から次のステップの投入までの
+//!   間は件数が 0 になるので、列そのものを処理中とみなす。
+//!
+//! 窓が壊れたら台帳から外す（[`forget_window`]）。
+//!
+//! # 予約は 1 回きり
+//!
+//! 実行・取り消しのどちらでも「何もしない」へ戻す。config には書かない。
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows::Win32::UI::WindowsAndMessaging::{CB_SETCURSEL, IsWindow, SendMessageW};
+
+use crate::domain::finish_action::FinishAction;
+use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
+use crate::presentation::windows::window_state::WindowState;
+
+/// カウントダウンの秒数。
+pub const COUNTDOWN_SECONDS: u32 = 60;
+
+/// Win32 非依存の台帳本体。
+#[derive(Debug, Default)]
+pub struct Ledger {
+    /// 処理中の窓（ハンドル値）。空なら全窓が落ち着いている。
+    busy: HashSet<isize>,
+    reservation: FinishAction,
+}
+
+impl Ledger {
+    /// 窓の「処理中」を書き、**この書き込みで全窓が落ち着いた**かを返す。
+    pub fn set_busy(&mut self, window: isize, busy: bool) -> bool {
+        let was_idle = self.busy.is_empty();
+        if busy {
+            self.busy.insert(window);
+        } else {
+            self.busy.remove(&window);
+        }
+        !was_idle && self.busy.is_empty()
+    }
+
+    /// 窓を台帳から外す。戻り値は [`Self::set_busy`] と同じ。
+    pub fn forget(&mut self, window: isize) -> bool {
+        self.set_busy(window, false)
+    }
+
+    pub fn all_idle(&self) -> bool {
+        self.busy.is_empty()
+    }
+
+    pub fn reservation(&self) -> FinishAction {
+        self.reservation
+    }
+
+    pub fn set_reservation(&mut self, action: FinishAction) {
+        self.reservation = action;
+    }
+}
+
+thread_local! {
+    /// UI スレッドの台帳。全窓が同じ UI スレッドに乗る（#798）。
+    static LEDGER: RefCell<Ledger> = RefCell::new(Ledger::default());
+    /// 予約を映すコンボ（進捗ダイアログの「完了時」）のハンドル値。予約が変わったら全部へ
+    /// 映す——どのダイアログで変えても、他のダイアログの表示が古いまま残らないように。
+    static COMBOS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with<R>(f: impl FnOnce(&mut Ledger) -> R) -> R {
+    LEDGER.with(|l| f(&mut l.borrow_mut()))
+}
+
+/// いまの予約。
+pub fn reservation() -> FinishAction {
+    with(|l| l.reservation())
+}
+
+/// 全窓が落ち着いているか。
+pub fn all_idle() -> bool {
+    with(|l| l.all_idle())
+}
+
+/// 予約を変え、登録済みのコンボすべてへ映す（`CB_SETCURSEL` は `CBN_SELCHANGE` を起こさない
+/// ので、映した先から再び予約が書かれることはない）。
+pub fn set_reservation(action: FinishAction) {
+    with(|l| l.set_reservation(action));
+    log::info!("finish action: reservation = {action:?}");
+    let combos = COMBOS.with(|c| c.borrow().clone());
+    for raw in combos {
+        let combo = HWND(raw as *mut _);
+        // SAFETY: 登録時に作った子コントロール。破棄済みかは `IsWindow` で確かめる。
+        unsafe {
+            if IsWindow(Some(combo)).as_bool() {
+                SendMessageW(
+                    combo,
+                    CB_SETCURSEL,
+                    Some(WPARAM(action.index())),
+                    Some(LPARAM(0)),
+                );
+            }
+        }
+    }
+}
+
+/// 予約を映すコンボを登録する（進捗ダイアログの `on_create`）。
+pub fn register_combo(combo: HWND) {
+    COMBOS.with(|c| c.borrow_mut().push(combo.0 as isize));
+}
+
+/// コンボの登録を外す（進捗ダイアログの `on_destroy`）。
+pub fn unregister_combo(combo: HWND) {
+    COMBOS.with(|c| c.borrow_mut().retain(|raw| *raw != combo.0 as isize));
+}
+
+/// 窓の「処理中」を `WindowState` から読み直して台帳へ書く。
+///
+/// この書き込みで全窓が落ち着き、予約があれば、この窓へ [`AppMessage::CheckFinishAction`]
+/// を投函する。**その場でカウントダウンを出さない**——ここは完了処理や列の判定の途中で、
+/// その残り（次のステップの投入・再列挙）より先に判定を確定させないため。投函先で
+/// もう一度確かめる。
+pub fn sync_window(state: &WindowState) {
+    let Some(window) = state.ui.main_window else {
+        return;
+    };
+    let busy = state.ui.processing_tasks_count > 0 || state.ui.command_sequence.is_some();
+    let became_idle = with(|l| l.set_busy(window.0 as isize, busy));
+    if became_idle && reservation().is_reserved() {
+        post_app_message(window, AppMessage::CheckFinishAction);
+    }
+}
+
+/// 壊れる窓を台帳から外す（`WM_DESTROY`）。これで全窓が落ち着いたら、残っている窓へ
+/// 見直しを投函する。
+pub fn forget_window(window: HWND) {
+    let became_idle = with(|l| l.forget(window.0 as isize));
+    if became_idle
+        && reservation().is_reserved()
+        && let Some(target) = crate::presentation::windows::window_registry::all()
+            .into_iter()
+            .find(|w| *w != window)
+    {
+        post_app_message(target, AppMessage::CheckFinishAction);
+    }
+}
+
+/// どれかの主窓がモーダルで無効化されているか。
+///
+/// 利用者の判断を待つ画面（エラー・転送レポート・同期のプレビュー等）は owner の主窓を
+/// 無効化する。その間はカウントダウンを進めない（推奨 B）。
+pub fn any_main_window_disabled() -> bool {
+    crate::presentation::windows::window_registry::all()
+        .into_iter()
+        // SAFETY: 台帳の窓は生存中の主窓。
+        .any(|w| unsafe { !IsWindowEnabled(w).as_bool() })
+}
+
+/// カウントダウンの 1 秒ごとの判定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tick {
+    /// 予約が外れた、またはジョブが再び走り出した。窓を閉じて待ちへ戻る（予約は残す）。
+    Abort,
+    /// モーダルが開いている。秒数を進めない。
+    Pause,
+    /// 1 秒進めた。残り秒数。
+    Continue(u32),
+    /// 0 に達した。実行する。
+    Execute,
+}
+
+/// `remaining` 秒が残っている状態で 1 秒経ったときの判定（純関数）。
+///
+/// 見る順は「止める理由 → 待つ理由 → 進める」。ジョブが走り出したのにモーダルがあるからと
+/// 待ち続けると、ジョブが終わる前にモーダルが閉じた瞬間に実行へ進みうる。
+pub fn tick_decision(remaining: u32, reserved: bool, idle: bool, modal_open: bool) -> Tick {
+    if !reserved || !idle {
+        return Tick::Abort;
+    }
+    if modal_open {
+        return Tick::Pause;
+    }
+    match remaining.saturating_sub(1) {
+        0 => Tick::Execute,
+        left => Tick::Continue(left),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_for_test() {
+    with(|l| *l = Ledger::default());
+    COMBOS.with(|c| c.borrow_mut().clear());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_requires_every_window() {
+        let mut ledger = Ledger::default();
+        assert!(!ledger.set_busy(1, true));
+        assert!(!ledger.set_busy(2, true));
+        assert!(!ledger.set_busy(1, false), "窓 2 がまだ処理中");
+        assert!(!ledger.all_idle());
+        assert!(ledger.set_busy(2, false), "最後の窓が落ち着いた");
+        assert!(ledger.all_idle());
+    }
+
+    #[test]
+    fn staying_idle_is_not_a_transition() {
+        let mut ledger = Ledger::default();
+        assert!(!ledger.set_busy(1, false), "最初から落ち着いている窓は遷移しない");
+        ledger.set_busy(1, true);
+        assert!(ledger.set_busy(1, false));
+        assert!(!ledger.set_busy(1, false), "2 度目の書き込みは遷移しない");
+    }
+
+    #[test]
+    fn destroyed_window_no_longer_blocks() {
+        let mut ledger = Ledger::default();
+        ledger.set_busy(1, true);
+        ledger.set_busy(2, true);
+        ledger.set_busy(2, false);
+        assert!(ledger.forget(1), "壊れた窓を外したら全体が落ち着く");
+        assert!(ledger.all_idle());
+    }
+
+    #[test]
+    fn reservation_defaults_to_none() {
+        assert_eq!(Ledger::default().reservation(), FinishAction::None);
+    }
+
+    #[test]
+    fn tick_aborts_when_reservation_is_gone() {
+        assert_eq!(tick_decision(30, false, true, false), Tick::Abort);
+    }
+
+    #[test]
+    fn tick_aborts_when_a_job_is_running_again() {
+        assert_eq!(tick_decision(30, true, false, false), Tick::Abort);
+        assert_eq!(
+            tick_decision(30, true, false, true),
+            Tick::Abort,
+            "止める理由は待つ理由より先に見る"
+        );
+    }
+
+    #[test]
+    fn tick_pauses_while_a_modal_is_open() {
+        assert_eq!(tick_decision(30, true, true, true), Tick::Pause);
+        assert_eq!(
+            tick_decision(1, true, true, true),
+            Tick::Pause,
+            "残り 1 秒でもモーダルがあれば実行しない"
+        );
+    }
+
+    #[test]
+    fn tick_counts_down_and_executes_at_zero() {
+        assert_eq!(tick_decision(30, true, true, false), Tick::Continue(29));
+        assert_eq!(tick_decision(2, true, true, false), Tick::Continue(1));
+        assert_eq!(tick_decision(1, true, true, false), Tick::Execute);
+    }
+
+    #[test]
+    fn running_sequence_counts_as_busy() {
+        use crate::presentation::windows::window_state::CommandSequence;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        reset_for_test();
+        let window = HWND(0x1460 as *mut _);
+        let mut state = create_test_state();
+        state.ui.main_window = Some(window);
+        state.ui.command_sequence = Some(CommandSequence::new(Vec::new(), window));
+        sync_window(&state);
+        assert!(!all_idle(), "列が走っている窓は処理中");
+
+        state.ui.command_sequence = None;
+        sync_window(&state);
+        assert!(all_idle());
+        reset_for_test();
+    }
+
+    #[test]
+    fn pending_jobs_count_as_busy() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        reset_for_test();
+        let window = HWND(0x1461 as *mut _);
+        let mut state = create_test_state();
+        state.ui.main_window = Some(window);
+        state.ui.processing_tasks_count = 1;
+        sync_window(&state);
+        assert!(!all_idle());
+
+        state.ui.processing_tasks_count = 0;
+        sync_window(&state);
+        assert!(all_idle());
+        reset_for_test();
+    }
+}

@@ -19,6 +19,7 @@ pub mod export_list_dialog;
 pub mod file_operation_dialog;
 pub mod file_progress_dialog;
 pub mod file_type_summary_dialog;
+pub mod finish_action_countdown_dialog;
 pub mod file_verify_dialog;
 pub mod folder_compare_dialog;
 pub mod ftp_connect_dialog;

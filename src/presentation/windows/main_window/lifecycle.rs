@@ -617,4 +617,7 @@ unsafe fn handle_wm_destroy(window: HWND, state_ptr: *mut WindowState) {
     if crate::presentation::windows::window_registry::unregister(window) == 0 {
         unsafe { PostQuitMessage(0) };
     }
+    // 完了時アクション（#1460）の台帳から外す。残った窓が落ち着いていれば見直しを投函する
+    // （台帳から外した後なので、宛先にこの窓は選ばれない）。
+    crate::presentation::windows::finish_action::forget_window(window);
 }

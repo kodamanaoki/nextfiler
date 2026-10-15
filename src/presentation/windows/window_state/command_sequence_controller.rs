@@ -173,7 +173,7 @@ impl std::fmt::Debug for CommandSequence {
 }
 
 impl CommandSequence {
-    fn new(steps: Vec<&'static Command>, window: HWND) -> Self {
+    pub(crate) fn new(steps: Vec<&'static Command>, window: HWND) -> Self {
         Self {
             steps,
             next: 0,
@@ -276,6 +276,7 @@ impl CommandSequenceController {
         use crate::presentation::command_registry::user_entries;
 
         if state.ui.command_sequence.take().is_some() {
+            crate::presentation::windows::finish_action::sync_window(state);
             log::info!("command sequence: 実行中にもう一度起動されたので止めた");
             Self::toast(state, crate::fl!("toast-command-sequence-stopped"));
             return;
@@ -283,6 +284,8 @@ impl CommandSequenceController {
         match user_entries::resolve_steps(&entry.steps()) {
             Ok(steps) => {
                 state.ui.command_sequence = Some(CommandSequence::new(steps, window));
+                // 列が走っている間は完了時アクション（#1460）の「処理中」に数える。
+                crate::presentation::windows::finish_action::sync_window(state);
                 Self::schedule_check(state, window);
             }
             Err(problem) => {
@@ -425,6 +428,7 @@ impl CommandSequenceController {
 
         let Some(&command) = sequence.steps.get(sequence.next) else {
             state.ui.command_sequence = None;
+            crate::presentation::windows::finish_action::sync_window(state);
             return;
         };
         // 有効かは**実行する直前の文脈**で見る。前のステップが選択や場所を変えるので、
@@ -467,6 +471,7 @@ impl CommandSequenceController {
     /// 列を外し、止めた理由を知らせる。
     fn halt(state: &mut WindowState, halt: Halt, step: &str) {
         state.ui.command_sequence = None;
+        crate::presentation::windows::finish_action::sync_window(state);
         let step = step.to_string();
         let message = match halt {
             Halt::Failed => crate::fl!("toast-command-sequence-failed", step = step),

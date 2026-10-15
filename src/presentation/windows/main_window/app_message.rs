@@ -575,6 +575,18 @@ pub enum AppMessage {
     ///
     /// [`CommandSequenceController`]: crate::presentation::windows::window_state::CommandSequenceController
     AdvanceCommandSequence,
+    /// 全窓のジョブが落ち着いたので、完了時アクション（#1460）の予約を見直す。
+    ///
+    /// 落ち着いたと分かる地点（完了処理・列の終わり）はどれも別の処理の途中なので、そこでは
+    /// 判定せずに投函する。配送先でもう一度確かめ、予約があり全窓が落ち着いていれば
+    /// カウントダウンの窓を開く。判定は [`finish_action`] が持つ。
+    ///
+    /// [`finish_action`]: crate::presentation::windows::finish_action
+    CheckFinishAction,
+    /// 完了時アクション（#1460）の実行が失敗した。本文をトーストで知らせる。
+    FinishActionFailed {
+        message: String,
+    },
     /// 設定一式を外から読み込んだ（#1504）。
     ///
     /// [`SettingsChanged`](Self::SettingsChanged) と違い、**設定ファイルが丸ごと別物へ
@@ -711,6 +723,9 @@ impl AppMessage {
             | AppMessage::SettingsChanged
             | AppMessage::RunUserCommandAlias { .. }
             | AppMessage::AdvanceCommandSequence
+            // カウントダウンはモードレスの窓（#1460）。
+            | AppMessage::CheckFinishAction
+            | AppMessage::FinishActionFailed { .. }
             | AppMessage::SettingsImported
             | AppMessage::TabDecorationsChanged { .. }
             | AppMessage::AuthDialogClosed

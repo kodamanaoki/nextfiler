@@ -2555,6 +2555,23 @@ notification-kind-success = 成功
 notification-kind-warning = 警告
 notification-kind-error = エラー
 
+# ジョブ完了時アクション（#1460）。進捗ダイアログで選び、全窓のファイル操作ジョブが終わったら
+# 取り消せるカウントダウンの後に 1 回だけ実行する。
+finish-action-label = 完了時:
+finish-action-none = 何もしない
+finish-action-sleep = スリープ
+finish-action-hibernate = 休止状態
+finish-action-shutdown = シャットダウン
+finish-action-countdown-title = すべてのジョブが完了しました
+finish-action-countdown =
+    すべてのジョブが完了しました。{ $seconds } 秒後に「{ $action }」を実行します。
+    PC を使い続けるときは［キャンセル］を押してください。
+finish-action-countdown-paused =
+    応答を待っている画面があるため、カウントダウンを止めています。
+    その画面を閉じると、{ $seconds } 秒後に「{ $action }」を実行します。
+finish-action-execute-now = 今すぐ実行
+finish-action-failed = 「{ $action }」を実行できませんでした: { $detail }
+
 # ジョブ一覧（#2019）。実行中・待機中のファイル操作ジョブを投入順に出し、選んだ 1 件を止める。
 # モードレスなので、開いたまま一覧が更新され続ける。
 job-list-title = ジョブ一覧

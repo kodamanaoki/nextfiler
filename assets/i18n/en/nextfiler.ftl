@@ -2565,6 +2565,23 @@ notification-kind-success = Success
 notification-kind-warning = Warning
 notification-kind-error = Error
 
+# Finish action (#1460). Chosen in the progress dialog; runs once after every file operation job
+# in every window has finished, after a countdown that can be cancelled.
+finish-action-label = When done:
+finish-action-none = Do nothing
+finish-action-sleep = Sleep
+finish-action-hibernate = Hibernate
+finish-action-shutdown = Shut down
+finish-action-countdown-title = All jobs finished
+finish-action-countdown =
+    All jobs have finished. "{ $action }" will run in { $seconds } seconds.
+    Click Cancel to keep using the computer.
+finish-action-countdown-paused =
+    Paused while a window is waiting for your answer.
+    "{ $action }" will run { $seconds } seconds after it is closed.
+finish-action-execute-now = Run now
+finish-action-failed = Could not run "{ $action }": { $detail }
+
 # Job list (#2019). Lists running and queued file operation jobs in submission order and
 # cancels the selected one. It is modeless, so it keeps updating while it stays open.
 job-list-title = Job List
