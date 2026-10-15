@@ -685,6 +685,9 @@ impl AppMessage {
             | AppMessage::TabDragHoverSwitch { .. }
             | AppMessage::TabReordered { .. }
             | AppMessage::TabDroppedOnPane { .. }
+            // タブのドラッグ中の目印とドロップ（#1497）。メニューもダイアログも開かない。
+            | AppMessage::TabSplitHover { .. }
+            | AppMessage::TabDroppedToSplit { .. }
             | AppMessage::BreadcrumbSegmentClicked { .. }
             | AppMessage::BreadcrumbEditRequested
             | AppMessage::DialogPathCompletion { .. }
