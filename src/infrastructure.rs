@@ -64,6 +64,7 @@ pub mod onedrive_root_filesystem;
 pub mod overlay;
 pub mod path_identity;
 pub mod pinned_root_filesystem;
+pub mod power;
 pub mod preview_resolver;
 pub mod process_exit_wait;
 pub mod process_launch;
