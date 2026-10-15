@@ -44,6 +44,9 @@
 //!   それを呼ぶだけの形は見ない。導入時に数えた該当は、文言を入力として渡すだけで比較しない
 //!   もの（`file_ops_properties.rs` の `timestamp_target`）だけだった。
 //! - **期待値を literal で書く形**（`"引き上げの確認"`）。これは単独実行で落ちるので見つかる。
+//! - **名前だけで照合する**。初期化関数は同じファイルの関数名で辿り、同名の別関数（別モジュールの
+//!   `setup`）や `path::name(` の呼び出しを区別しない。推移的に辿るぶん、取り違えは連鎖の各段で
+//!   起こりうる（通す側に倒れる）。
 
 mod common;
 use common::{lex, line_of, rel, rust_files};
@@ -296,13 +299,15 @@ fn a_test_file_that_switches_the_locale_has_a_single_test() {
 
 #[test]
 fn passes_a_test_that_initializes_through_a_wrapped_helper() {
-    // `outer` → `inner` → `init_i18n` の 2 段（window_state_test.rs の setup の形）は通す。
+    // `outer` → `middle` → `inner` → `init_i18n` の連鎖（window_state_test.rs の setup の形）は
+    // 通す。呼ぶ側を先に定義しておくので、1 回の走査で止めると `outer` を拾えずに落ちる。
     // 初期化に届かないヘルパーの包み（`plain` → `nothing`）は通さない。
-    let src = "fn inner() { nextfiler::tests::i18n::init_i18n(); }\nfn outer() { inner(); }\n\
-               fn nothing() {}\nfn plain() { nothing(); }\n\
+    let src = "fn outer() { middle(); }\nfn middle() { inner(); }\n\
+               fn inner() { nextfiler::tests::i18n::init_i18n(); }\n\
+               fn plain() { nothing(); }\nfn nothing() {}\n\
                #[test]\nfn a() { outer(); let _ = nextfiler::fl!(\"k\"); }\n\
                #[test]\nfn b() { plain(); let _ = nextfiler::fl!(\"k\"); }\n";
-    assert_eq!(offenders(src), vec![(8, "b".to_string())]);
+    assert_eq!(offenders(src), vec![(9, "b".to_string())]);
 }
 
 #[test]

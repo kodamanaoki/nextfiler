@@ -192,8 +192,9 @@ rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT).expect("結果が届�
 
 ## i18n の文言を見るテスト
 
-lib のユニットテスト（`src/` 内）の規約。`tests/` の統合テストは別バイナリで別のローダーを
-持つので対象外（`crate::tests` も統合テストからは `nextfiler::tests` になる）。
+lib のユニットテスト（`src/` 内）と統合テスト（`tests/`）の両方の規約（#2656）。統合テストは
+別バイナリで別のローダーを持つが、`nextfiler::tests` は cfg なしで公開されているので同じ補助を
+`nextfiler::tests::i18n::init_i18n()` として呼べる。
 
 未初期化の `fl!` は**メッセージキーをそのまま返す**。登録名・件数の差し込みや訳文の中身を
 見るテストは、先頭で `crate::tests::i18n::init_i18n()` を呼ぶ（#2404）。呼ばないと、同じ
@@ -202,8 +203,14 @@ lib のユニットテスト（`src/` 内）の規約。`tests/` の統合テス
 
 - **直接 `i18n::init` を呼ばない。** 言語の引数や事後条件がばらつくので、1 か所に寄せてある。
   `tests/test_i18n_init_test.rs` が走査で縛る。
+- **最初の `fl!` / `tr` より前に初期化する。** 期待値と製品側の解決の合間に並行テストが初期化
+  すると片側だけ訳文になる（#2652）。本体で直接呼ぶか、初期化を持つ同じファイルの関数
+  （`setup()` など。何段包んでもよい）を呼ぶ。`tests/i18n_test_init_order_test.rs` が縛る。
 - **ロケールは切り替えない。** ローダーはプロセス全体で 1 つで、並行に走る他のテストへ波及する。
   言語ごとの値は ftl を直接読む（`layout_constants.rs` の `ftl_message`）。
+  例外は `change_language` そのものを検査する統合テストで、**1 ファイルに `#[test]` を 1 本だけ**
+  置いてプロセスを専有させる（統合テストはファイルごとに別プロセス）。本数は
+  `tests/i18n_test_init_order_test.rs` が縛り、このファイルは初期化順の検査から外れる。
 - **期待値にキーを直書きしない。** `fl!` / `i18n::tr` / `i18n::resolved_like` で期待値を作る
   （`tests/i18n_key_expectation_test.rs`）。
 - **単独実行で落ちるテストは `tools/audit_test_isolation.ps1` で洗い出せる。** lib テストを
