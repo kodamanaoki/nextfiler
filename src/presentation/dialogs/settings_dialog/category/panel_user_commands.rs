@@ -423,6 +423,7 @@ mod tests {
             when: None,
             context_menus: None,
             per_item: None,
+            steps: None,
         }
     }
 

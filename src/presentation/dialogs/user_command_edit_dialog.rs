@@ -451,6 +451,7 @@ impl DialogState {
             // 外していれば `None`（＝未設定）にして config へ書かない。`Some(false)` を
             // 書くと、既定と同じ意味の行が全登録へ増えるだけになる。
             per_item: Self::is_checked(window, ID_PER_ITEM_CHECK).then_some(true),
+            steps: None,
         };
 
         if let Some(problem) =

@@ -285,9 +285,84 @@ pub fn address_input_command(
     find_by_alias(&load_config(), input)
 }
 
+/// 内蔵コマンドの列（#1536）の 1 要素を実行できない理由。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepProblem {
+    /// 内蔵コマンドの語空間（コマンド名・エイリアス）に無い名前。ユーザーコマンドの
+    /// エイリアスもここに入る——列に書けるのは内蔵コマンドだけである。
+    Unknown(String),
+    /// 内蔵コマンドだが、名指しで実行できない（パレット非掲載＝`WM_COMMAND` 未配線）。
+    NotRunnable(String),
+}
+
+impl StepProblem {
+    /// 理由を説明する i18n キー（`user-command-step-*`）。
+    pub fn message_key(&self) -> &'static str {
+        match self {
+            StepProblem::Unknown(_) => "user-command-step-unknown",
+            StepProblem::NotRunnable(_) => "user-command-step-not-runnable",
+        }
+    }
+
+    /// 問題のあった名前（書かれたまま）。
+    pub fn name(&self) -> &str {
+        match self {
+            StepProblem::Unknown(name) | StepProblem::NotRunnable(name) => name,
+        }
+    }
+}
+
+/// 内蔵コマンドの列（#1536）を、実行する内蔵コマンドへ**一括で**解決する。
+///
+/// 1 つでも解決できない名前があれば最初のものを返し、列の実行は 1 歩も始めない
+/// （途中まで動いてから止まると、利用者は何が済んだかを画面から辿るしかない）。
+/// 実行時と設定ダイアログの入力チェックが同じこの関数を通る——別々に判定すると
+/// 「保存できたのに動かない」がずれとして出る（[`resolve`] と同じ理由）。
+///
+/// 照合は [`by_name`](super::by_name)＝パレット・`[keybindings]` と同じ規則（区切りと
+/// 大小を無視し、エイリアスも引く）。名指しで実行できるのはパレットに掲載された
+/// コマンドだけなので、非掲載は [`StepProblem::NotRunnable`] として拒む。
+pub fn resolve_steps(steps: &[&str]) -> Result<Vec<&'static super::Command>, StepProblem> {
+    steps
+        .iter()
+        .map(|&step| match super::by_name(step) {
+            Some(command) if command.in_palette => Ok(command),
+            Some(_) => Err(StepProblem::NotRunnable(step.to_string())),
+            None => Err(StepProblem::Unknown(step.to_string())),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 列（#1536）は内蔵コマンドへ一括で解決する。1 つでも引けなければ最初の名前を返す。
+    /// ユーザーコマンドのエイリアスは内蔵ではないので引けない（再帰させない）。
+    #[test]
+    fn resolve_steps_resolves_builtin_names_all_or_nothing() {
+        let resolved = resolve_steps(&["select-all", "Clipboard_Copy"]).expect("resolve");
+        assert_eq!(
+            resolved.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![menu::IDM_EDIT_SELECT_ALL, menu::IDM_CLIPBOARD_COPY],
+            "区切りと大小は無視する"
+        );
+
+        assert_eq!(
+            resolve_steps(&["select-all", "win-merge", "no-such"]).err(),
+            Some(StepProblem::Unknown("win-merge".to_string())),
+            "最初に引けなかった名前を返す"
+        );
+
+        let hidden = COMMANDS
+            .iter()
+            .find(|c| !c.in_palette)
+            .expect("パレット非掲載のコマンドがある");
+        assert_eq!(
+            resolve_steps(&[hidden.name]).err(),
+            Some(StepProblem::NotRunnable(hidden.name.to_string()))
+        );
+    }
     use crate::domain::config::UserCommandConfig;
 
     /// エイリアス付きの登録 1 件。

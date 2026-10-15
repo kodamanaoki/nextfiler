@@ -1387,7 +1387,8 @@ impl AppConfig {
 
     /// ランチャーに出せるユーザー定義外部コマンド（#867）。登録順のまま返す。
     ///
-    /// **表示名か実行ファイルを欠く登録は落とす**。設定ダイアログは編集途中の空欄も
+    /// **実行できない登録（[`UserCommandConfig::is_runnable`]）は落とす**——表示名を欠く、
+    /// 実行ファイルと内蔵コマンドの列（#1536）の両方を欠くか両方を持つ。設定ダイアログは編集途中の空欄も
     /// そのまま保存できる（打ちかけの登録を消さない）ので、「選べない項目がランチャーに
     /// 並ぶ」のを防ぐ判定はここへ寄せて 1 か所にする（`viewer_command` と同じ方針）。
     pub fn user_commands(&self) -> Vec<&UserCommandConfig> {
@@ -2780,6 +2781,19 @@ pub struct UserCommandConfig {
     /// [`CommandMacro::is_per_item`](crate::domain::user_command::CommandMacro::is_per_item)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_item: Option<bool>,
+    /// 外部プログラムの代わりに、内蔵コマンドの名前を並べて順に実行する（#1536）。
+    /// `["select-all", "clipboard-copy"]` のように書く。
+    ///
+    /// [`program`](Self::program) とは**どちらか一方**だけを書く。両方を書いた登録は
+    /// 実行できない（[`is_runnable`](Self::is_runnable)）——どちらを動かすつもりかを
+    /// こちらで推測すると、利用者が見ている名前と違うものが動く。
+    ///
+    /// 名前の照合（内蔵コマンドに実在するか）はここでは見ない。語空間を持つのは
+    /// [`command_registry`](crate::presentation::command_registry) である（`alias` と同じ）。
+    /// 書けるのは内蔵コマンドだけで、ユーザーコマンドのエイリアスは書けない——自分自身を
+    /// 名指す列で再帰しないため。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<String>>,
 }
 
 impl UserCommandConfig {
@@ -2835,9 +2849,25 @@ impl UserCommandConfig {
         self.per_item.unwrap_or(false)
     }
 
-    /// ランチャーに出せる登録か（表示名と実行ファイルの両方がある）。
+    /// 順に実行する内蔵コマンドの名前（#1536）。前後の空白を落とし、空欄の要素は落とす。
+    /// 1 つも残らなければ空（＝列を持たない登録）。
+    pub fn steps(&self) -> Vec<&str> {
+        self.steps
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|step| step.trim())
+            .filter(|step| !step.is_empty())
+            .collect()
+    }
+
+    /// ランチャーに出せる登録か。表示名があり、実行ファイルと内蔵コマンドの列（#1536）の
+    /// **ちょうど一方**を持つ。
+    ///
+    /// 両方を持つ登録を落とすのは、どちらを動かすかをこちらで決めると利用者が名前から
+    /// 期待したのと違うものが動くため。設定ダイアログはこの組み合わせを保存させない。
     pub fn is_runnable(&self) -> bool {
-        self.display_name().is_some() && self.program().is_some()
+        self.display_name().is_some() && (self.program().is_some() != !self.steps().is_empty())
     }
 
     /// この登録を出す右クリックメニュー（#1440）。未設定なら空＝どこにも出さない。
@@ -5488,6 +5518,62 @@ show_tree_view = true
                 "{stored:?}（TOML 往復後）"
             );
         }
+    }
+
+    /// 内蔵コマンドの列（#1536）だけを持つ登録は実行できる。実行ファイルと列の**両方**を
+    /// 持つ登録は、どちらを動かすかを決められないので実行できない（ランチャーから落ちる）。
+    #[test]
+    fn steps_entry_is_runnable_without_program() {
+        let entry = |program: Option<&str>, steps: Option<&[&str]>| UserCommandConfig {
+            name: Some("まとめて".to_string()),
+            program: program.map(str::to_string),
+            steps: steps.map(|s| s.iter().map(|step| step.to_string()).collect()),
+            ..Default::default()
+        };
+        let cases: [(Option<&str>, Option<&[&str]>, bool, &str); 6] = [
+            (None, Some(&["select-all"]), true, "列だけ"),
+            (Some("tool.exe"), None, true, "実行ファイルだけ（従来）"),
+            (Some("tool.exe"), Some(&["select-all"]), false, "両方"),
+            (None, None, false, "どちらも無い"),
+            (None, Some(&[]), false, "空の列"),
+            (None, Some(&["  ", ""]), false, "空欄だけの列"),
+        ];
+        for (program, steps, expected, desc) in cases {
+            assert_eq!(entry(program, steps).is_runnable(), expected, "{desc}");
+        }
+    }
+
+    /// `steps`（#1536）は前後の空白と空欄の要素を落として読み、TOML 往復で保持し、
+    /// 未設定なら出力にキー自体が出ない。
+    #[test]
+    fn user_command_steps_round_trip_and_are_omitted_when_unset() {
+        let config = AppConfig {
+            user_commands: Some(vec![UserCommandConfig {
+                name: Some("まとめて".to_string()),
+                steps: Some(vec![
+                    " select-all ".to_string(),
+                    String::new(),
+                    "clipboard-copy".to_string(),
+                ]),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        assert_eq!(
+            roundtrip(config).user_commands()[0].steps(),
+            vec!["select-all", "clipboard-copy"]
+        );
+
+        let unset = AppConfig {
+            user_commands: Some(vec![UserCommandConfig {
+                name: Some("ツール".to_string()),
+                program: Some("tool.exe".to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let text = toml::to_string(&unset).expect("serialize");
+        assert!(!text.contains("steps"), "未設定の steps を書き出した: {text}");
     }
 
     /// 自然順ソートはオプトアウト（#1357）。セクションごと無い旧 config でも有効として扱い、
