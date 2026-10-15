@@ -189,7 +189,7 @@ fn finish_action_layout(y_base: i32, dpi: u32) -> [(i32, i32, i32, i32, i32); 2]
 /// （`finish_action::set_reservation`）。
 fn create_finish_action_controls(window: HWND, y_base: i32, dpi: u32) {
     use crate::presentation::windows::finish_action;
-    use windows::Win32::UI::WindowsAndMessaging::{CBS_DROPDOWNLIST, WS_TABSTOP, WS_VSCROLL};
+    use windows::Win32::UI::WindowsAndMessaging::{CBS_DROPDOWNLIST, WS_VSCROLL};
 
     let [label, combo] = finish_action_layout(y_base, dpi);
     let _ = ControlBuilder::new(window, dpi)
@@ -199,9 +199,7 @@ fn create_finish_action_controls(window: HWND, y_base: i32, dpi: u32) {
         .build();
     let Ok(combo) = ControlBuilder::new(window, dpi)
         .class(w!("COMBOBOX"))
-        .style(
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-        )
+        .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32))
         .rect_raw(combo.1, combo.2, combo.3, combo.4)
         .id(combo.0)
         .build()
@@ -1541,9 +1539,7 @@ mod tests {
     fn a_finish_action_chosen_in_one_dialog_shows_in_every_dialog() {
         use crate::domain::finish_action::FinishAction;
         use crate::presentation::windows::finish_action;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CBN_SELCHANGE, GetDlgItem, WM_COMMAND,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::{CBN_SELCHANGE, GetDlgItem, WM_COMMAND};
 
         finish_action::reset_for_test();
         let mut multi = open_multi();

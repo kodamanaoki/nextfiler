@@ -31,8 +31,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, GetDlgItem, IsChild, IsDialogMessageW, IsWindow, KillTimer, MSG,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW,
+    BS_DEFPUSHBUTTON, DestroyWindow, GetDlgItem, IsChild, IsDialogMessageW, IsWindow, KillTimer,
+    MSG, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW,
     WINDOW_EX_STYLE, WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_POPUP,
     WS_SYSMENU, WS_VISIBLE,
 };
@@ -114,9 +114,7 @@ pub fn active() -> Option<HWND> {
     }
     let hwnd = HWND(raw as *mut _);
     // SAFETY: 本モジュールが作った窓。破棄済みかは OS にも確かめる。
-    unsafe { IsWindow(Some(hwnd)) }
-        .as_bool()
-        .then_some(hwnd)
+    unsafe { IsWindow(Some(hwnd)) }.as_bool().then_some(hwnd)
 }
 
 /// メッセージループの前処理（`ui_thread` から呼ぶ）。`Tab` と `Esc` を効かせる。
@@ -130,6 +128,20 @@ pub fn pretranslate(message: &MSG) -> bool {
     let mine = target == window || unsafe { IsChild(window, target) }.as_bool();
     // SAFETY: `window` は生存を確かめた自前の窓。
     mine && unsafe { IsDialogMessageW(window, message) }.as_bool()
+}
+
+/// 窓を壊す。
+///
+/// **`DialogHelper::restore_parent_and_close` を使わない。** あちらは親を無効化していた
+/// モーダル用で、`modal_parent` の台帳に押さえ手が居なければ親を有効へ戻す。この窓は親を
+/// 無効化しておらず、しかも**別のモーダル（システムの `MessageBox` など台帳に載らないもの）が
+/// 主窓を無効化している最中に**閉じられうる——そこで有効へ戻すと、答えを待っている画面の
+/// 裏で主窓が動き出す。
+fn close_window(window: HWND) {
+    // SAFETY: 自前の窓。`WM_DESTROY` は `dialog_wnd_proc` が借用の外で後始末する。
+    unsafe {
+        let _ = DestroyWindow(window);
+    }
 }
 
 /// 操作の表示名（進捗ダイアログのコンボと同じ語）。
@@ -192,9 +204,13 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
-            .style(WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
-                BS_DEFPUSHBUTTON as u32,
-            ))
+            .style(
+                WS_CHILD
+                    | WS_VISIBLE
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                        BS_DEFPUSHBUTTON as u32,
+                    ),
+            )
             .group_member(GroupMember::Button)
             .rect_raw(layout[2].1, layout[2].2, layout[2].3, layout[2].4)
             .id(ID_BTN_CANCEL)
@@ -219,7 +235,7 @@ impl DialogState {
     fn cancel(window: HWND) {
         finish_action::set_reservation(FinishAction::None);
         log::info!("finish action: cancelled from countdown");
-        DialogHelper::restore_parent_and_close(window);
+        close_window(window);
     }
 
     /// 予約を外し、窓を閉じてから実行する。
@@ -230,7 +246,7 @@ impl DialogState {
         let action = self.action;
         let owner = self.owner;
         finish_action::set_reservation(FinishAction::None);
-        DialogHelper::restore_parent_and_close(window);
+        close_window(window);
         if let Err(e) = crate::infrastructure::power::execute(action) {
             log::error!("finish action: {action:?} failed: {e}");
             post_app_message(
@@ -255,8 +271,10 @@ impl DialogState {
         );
         match decision {
             Tick::Abort => {
-                log::info!("finish action: countdown aborted (jobs resumed or reservation changed)");
-                DialogHelper::restore_parent_and_close(window);
+                log::info!(
+                    "finish action: countdown aborted (jobs resumed or reservation changed)"
+                );
+                close_window(window);
             }
             Tick::Pause => {
                 if !self.paused {
@@ -455,7 +473,10 @@ mod tests {
         crate::tests::i18n::init_i18n();
         let text = message_text(FinishAction::Shutdown, 42, false);
         assert!(text.contains("42"), "{text}");
-        assert!(text.contains(&action_label(FinishAction::Shutdown)), "{text}");
+        assert!(
+            text.contains(&action_label(FinishAction::Shutdown)),
+            "{text}"
+        );
         let paused = message_text(FinishAction::Shutdown, 42, true);
         assert_ne!(text, paused, "止まっている間は理由を添える");
     }

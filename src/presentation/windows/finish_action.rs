@@ -291,7 +291,10 @@ mod tests {
     #[test]
     fn staying_idle_is_not_a_transition() {
         let mut ledger = Ledger::default();
-        assert!(!ledger.set_busy(1, false), "最初から落ち着いている窓は遷移しない");
+        assert!(
+            !ledger.set_busy(1, false),
+            "最初から落ち着いている窓は遷移しない"
+        );
         ledger.set_busy(1, true);
         assert!(ledger.set_busy(1, false));
         assert!(!ledger.set_busy(1, false), "2 度目の書き込みは遷移しない");
