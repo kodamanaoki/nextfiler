@@ -2715,6 +2715,7 @@ pub struct UserCommandConfig {
     pub alias: Option<String>,
     /// 実行ファイルのパス（`C:\tools\diff.exe`）または PATH 上の名前（`notepad.exe`）。
     /// 空白を含んでいても利用者が引用する必要はない——組み立て側が 1 引数として囲む。
+    /// [`steps`](Self::steps)（#1536）とはどちらか一方だけを書く。
     #[serde(default)]
     pub program: Option<String>,
     /// 引数テンプレート（[`user_command`](crate::domain::user_command) のマクロが使える）。

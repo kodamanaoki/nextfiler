@@ -336,6 +336,7 @@ pub fn resolve_steps(steps: &[&str]) -> Result<Vec<&'static super::Command>, Ste
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::config::UserCommandConfig;
 
     /// 列（#1536）は内蔵コマンドへ一括で解決する。1 つでも引けなければ最初の名前を返す。
     /// ユーザーコマンドのエイリアスは内蔵ではないので引けない（再帰させない）。
@@ -363,7 +364,6 @@ mod tests {
             Some(StepProblem::NotRunnable(hidden.name.to_string()))
         );
     }
-    use crate::domain::config::UserCommandConfig;
 
     /// エイリアス付きの登録 1 件。
     fn entry(name: &str, alias: Option<&str>) -> UserCommandConfig {
@@ -511,7 +511,7 @@ mod tests {
         );
     }
 
-    /// 実行できない登録（表示名か実行ファイルを欠く）は index を消費しない。
+    /// 実行できない登録（表示名を欠く・実行ファイルと steps のちょうど一方を持たない）は index を消費しない。
     ///
     /// ここが `config.user_commands()` ではなく生の配列を見ていると、編集途中の空行が
     /// index をずらし「パレットで選んだのと違うコマンドが起動する」形で現れる。

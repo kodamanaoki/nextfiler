@@ -10,24 +10,34 @@
 //! 何が起きたか（同期で済んだ・ジョブを投入した・モーダルを投函した・門番で何もしなかった）は
 //! 分からない。そこでコマンドの中身を分類せず、**起きたことを外から数える**:
 //!
-//! | 待つもの | 数える場所（どれも合流点 1 か所） |
+//! | 待つもの | 数える場所 |
 //! | :--- | :--- |
-//! | 汎用経路のジョブ | 投入: `FileOperationController::record_job_submission`／完了: `handle_file_op_complete` |
+//! | ステップの開始後に採番されたジョブ（種別を問わない） | `JobManager::has_pending_since`（開始時の `next_job_id` が目印） |
+//! | 汎用経路のジョブの結末 | 投入: `FileOperationController::record_job_submission`／完了: `handle_file_op_complete` |
 //! | モーダル・ポップアップ | 投函: `try_post_app_message`／配送の出口: `app_messages::handle` の末尾 |
-//! | 一覧の再列挙 | 各ペインの `in_flight_listing`（コピー後の再列挙まで待ち、次のステップを古い一覧へ効かせない） |
+//! | 一覧の再列挙の反映 | 各ペインの `in_flight_listing`（コピー後の再列挙まで待ち、次のステップを古い一覧へ効かせない） |
 //!
-//! 3 つとも空になったらステップは落ち着いた。見直しは**投函で**行う
+//! ジョブを種別を問わず数えるのは、**ジョブの前に結果を専用メッセージで運ぶ段を挟む**コマンドが
+//! あるため（`duplicate` は複製名の解決 `RESOLVE_DUPLICATE_NAME` を済ませてから複製を投入する）。
+//! その段は UI 側の記帳を通らないので、汎用経路の記帳だけを見ると何も起きていないように見え、
+//! 名前の解決中に次のステップが走る（セルフレビュー high）。registry からの削除は完了通知より
+//! 前なので、空になった時点で結果のメッセージも投函済み＝その配送で起きた続き（モーダル・
+//! 本体のジョブ）は配送の後で数えられている。
+//!
+//! 全部が空になったらステップは落ち着いた。見直しは**投函で**行う
 //! （[`AppMessage::AdvanceCommandSequence`]）——落ち着いたと分かる地点はどれも別の処理の途中なので、
 //! そこで次のコマンドを走らせると完了処理の残りより先に動く。
 //!
 //! # 止める条件
 //!
 //! - ジョブが失敗・キャンセルされた
-//! - 実行する直前のステップが今の文脈で無効（`Command::enabled`）
+//! - 実行する直前に、そのステップが今の文脈で無効（`Command::enabled`）
 //! - **モーダルを開いたのにジョブが 1 つも起きずに閉じた**——キャンセルとみなす。
 //!   `["copy", "delete"]` で宛先ダイアログを閉じたのに削除へ進む事故を構造で防ぐための規則で、
 //!   OK で同期に完了するモーダル（パターンマーク等）の後でも止まる。配送先は OK/キャンセルを
 //!   返さない（100 を超える腕を改修しない限り区別できない）ので、迷ったら止まる側へ倒す。
+//! - 列が走っている間に、もう一度 steps の登録を起動した——**新しい列は始めず、走っている列を
+//!   止める**。待ちが解けない（遅い場所の再列挙など）ときに、利用者が列を外す唯一の手段になる。
 //!
 //! [`AppMessage::AdvanceCommandSequence`]: crate::presentation::windows::main_window::app_message::AppMessage::AdvanceCommandSequence
 
@@ -44,12 +54,18 @@ use crate::presentation::windows::window_state::WindowState;
 /// 列が待つモーダルの数え方（#1536）。
 ///
 /// 投函（`try_post_app_message`）と配送の出口は `WindowState` を持たないので、数は UI スレッドの
-/// スレッドローカルに置く。**数えるのは列が走っている間に、このスレッドで投函したものだけ**——
-/// 背景スレッドの投函や列の外の投函まで数えると、配送で戻す分が列の待っているモーダルの分を
-/// 打ち消す。数えたかどうかは投函に印（`WPARAM_COUNTED_MODAL`）として載り、配送の出口は印の
-/// あるものだけを戻す。
+/// スレッドローカルに**窓ごと**に置く。複数の窓（#798）は同じ UI スレッドに乗り、モーダルは
+/// owner の窓しか止めないので、別の窓で開いたダイアログを数えると、その窓の列が止まったり
+/// （ジョブの無いダイアログ＝キャンセル扱い）待ち続けたりする（セルフレビュー medium）。
+///
+/// **数えるのは、列が走っている窓へ投函したものだけ**——背景スレッドの投函や列の外の投函まで
+/// 数えると、配送で戻す分が列の待っているモーダルの分を打ち消す。数えたかどうかは投函に印
+/// （`WPARAM_COUNTED_MODAL`）として載り、配送の出口は印のあるものだけを戻す。
 pub mod modal_track {
-    use std::cell::Cell;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use windows::Win32::Foundation::HWND;
 
     #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
     pub(super) struct Snapshot {
@@ -60,73 +76,67 @@ pub mod modal_track {
     }
 
     thread_local! {
-        /// このスレッドで走っている列の数（窓ごとに 1 本、窓は同じ UI スレッドに乗る）。
-        static RUNNING: Cell<usize> = const { Cell::new(0) };
-        static TRACK: Cell<Snapshot> = const { Cell::new(Snapshot { pending: 0, opened: false }) };
+        /// 列が走っている窓ごとの数。鍵は窓のハンドル値。列が無い窓は載っていない。
+        static TRACK: RefCell<HashMap<isize, Snapshot>> = RefCell::new(HashMap::new());
+    }
+
+    fn key(window: HWND) -> isize {
+        window.0 as isize
+    }
+
+    fn update(window: HWND, f: impl FnOnce(&mut Snapshot)) -> bool {
+        TRACK.with(|t| match t.borrow_mut().get_mut(&key(window)) {
+            Some(snapshot) => {
+                f(snapshot);
+                true
+            }
+            None => false,
+        })
     }
 
     /// 投函の直前に呼ぶ。数える投函なら数を進めて `true`（呼び出し側は印を付ける）。
     pub fn note_posting(
+        window: HWND,
         msg: &crate::presentation::windows::main_window::app_message::AppMessage,
     ) -> bool {
-        if RUNNING.with(Cell::get) == 0 || !msg.opens_modal_loop() {
-            return false;
-        }
-        TRACK.with(|t| {
-            let mut s = t.get();
-            s.pending += 1;
-            s.opened = true;
-            t.set(s);
-        });
-        true
+        msg.opens_modal_loop()
+            && update(window, |s| {
+                s.pending += 1;
+                s.opened = true;
+            })
     }
 
     /// 印の付いた投函の配送が戻った（または投函に失敗した）。
-    pub fn note_delivered() {
-        TRACK.with(|t| {
-            let mut s = t.get();
-            s.pending = s.pending.saturating_sub(1);
-            t.set(s);
-        });
+    pub fn note_delivered(window: HWND) {
+        update(window, |s| s.pending = s.pending.saturating_sub(1));
     }
 
-    pub(super) fn snapshot() -> Snapshot {
-        TRACK.with(Cell::get)
+    pub(super) fn snapshot(window: HWND) -> Snapshot {
+        TRACK.with(|t| t.borrow().get(&key(window)).copied().unwrap_or_default())
     }
 
     /// ステップを始める。「開いたか」だけを戻す——前のステップのモーダルが閉じきるまで
     /// 次へは進まないので、ここで `pending` が残っていることは無い。
-    pub(super) fn begin_step() {
-        TRACK.with(|t| {
-            let mut s = t.get();
-            s.opened = false;
-            t.set(s);
-        });
+    pub(super) fn begin_step(window: HWND) {
+        update(window, |s| s.opened = false);
     }
 
-    /// 列が走っている間だけ数えるための札。列（[`CommandSequence`](super::CommandSequence)）が
-    /// 持ち、落とせば数えるのをやめる——列を外す経路（完了・中止・窓の破棄）のどれでも外れる。
+    /// 列が走っている間だけ、その窓への投函を数えるための札。列
+    /// （[`CommandSequence`](super::CommandSequence)）が持ち、落とせば数えるのをやめて数も捨てる
+    /// ——列を外す経路（完了・中止・窓の破棄）のどれでも外れる。
     #[derive(Debug)]
-    pub(super) struct Running(());
+    pub(super) struct Running(isize);
 
     impl Running {
-        pub(super) fn acquire() -> Self {
-            RUNNING.with(|r| r.set(r.get() + 1));
-            Running(())
+        pub(super) fn acquire(window: HWND) -> Self {
+            TRACK.with(|t| t.borrow_mut().insert(key(window), Snapshot::default()));
+            Running(key(window))
         }
     }
 
     impl Drop for Running {
         fn drop(&mut self) {
-            let left = RUNNING.with(|r| {
-                let left = r.get().saturating_sub(1);
-                r.set(left);
-                left
-            });
-            if left == 0 {
-                // 走っている列が無くなったら数を捨てる。残っていても待つ相手がいない。
-                TRACK.with(|t| t.set(Snapshot::default()));
-            }
+            TRACK.with(|t| t.borrow_mut().remove(&self.0));
         }
     }
 }
@@ -161,13 +171,13 @@ impl std::fmt::Debug for CommandSequence {
 }
 
 impl CommandSequence {
-    fn new(steps: Vec<&'static Command>) -> Self {
+    fn new(steps: Vec<&'static Command>, window: HWND) -> Self {
         Self {
             steps,
             next: 0,
             current: None,
             check_posted: false,
-            _running: modal_track::Running::acquire(),
+            _running: modal_track::Running::acquire(window),
         }
     }
 }
@@ -177,9 +187,12 @@ impl CommandSequence {
 struct StepWatch {
     /// `steps` での位置（トーストに名前を出すため）。
     index: usize,
-    /// 投入されてまだ完了していないジョブ。
+    /// ステップを始める直前の `next_job_id`。これ以降に採番されたジョブが残っている間は待つ。
+    /// ジョブマネージャーが無ければ `None`（数えるものが無い）。
+    first_job: Option<JobId>,
+    /// 汎用経路で投入されてまだ完了していないジョブ（結末を控えるため）。
     jobs: HashSet<JobId>,
-    /// ジョブを 1 つでも投入したか（完了して `jobs` から消えても残る）。
+    /// 汎用経路のジョブを 1 つでも投入したか（完了して `jobs` から消えても残る）。
     submitted: bool,
     /// 止める理由が決まっていれば、その理由。
     halt: Option<Halt>,
@@ -190,8 +203,10 @@ struct StepWatch {
 enum Halt {
     /// ステップのジョブが失敗した。
     Failed,
-    /// ジョブがキャンセルされた、またはモーダルがジョブを起こさずに閉じた。
+    /// ステップのジョブがキャンセルされた。
     Cancelled,
+    /// ステップが開いたモーダルが、ジョブを起こさずに閉じた（キャンセルとみなす）。
+    DialogClosed,
     /// 実行する直前のステップが今の文脈で無効だった。
     Disabled,
 }
@@ -207,21 +222,35 @@ enum Verdict {
     Halt(Halt),
 }
 
-/// ステップの待ちと、モーダル・一覧の状態から、次に何をするかを決める（純関数）。
+/// 見直しの時点で、ステップの外から見えている状態。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Outside {
+    modal: modal_track::Snapshot,
+    /// ステップの開始後に採番されたジョブが残っている。
+    jobs_pending: bool,
+    /// どれかのペインが一覧の読み込み結果をまだ反映していない。
+    listing_in_flight: bool,
+}
+
+/// ステップの待ちと外の状態から、次に何をするかを決める（純関数）。
 ///
 /// **止める理由は待ちより先に見る。** 失敗したジョブがあれば、残りのジョブやエラー表示の
 /// モーダルを待たずに止めてよい——止めても後続のステップを走らせないだけで、走っている
 /// ものには触らない。
-fn judge(watch: &StepWatch, modal: modal_track::Snapshot, listing_in_flight: bool) -> Verdict {
+fn judge(watch: &StepWatch, outside: Outside) -> Verdict {
     if let Some(halt) = watch.halt {
         return Verdict::Halt(halt);
     }
-    if !watch.jobs.is_empty() || modal.pending > 0 || listing_in_flight {
+    if !watch.jobs.is_empty()
+        || outside.jobs_pending
+        || outside.modal.pending > 0
+        || outside.listing_in_flight
+    {
         return Verdict::Wait;
     }
     // モーダルを開いたのにジョブが起きなかった＝キャンセルとみなす（モジュールコメント）。
-    if modal.opened && !watch.submitted {
-        return Verdict::Halt(Halt::Cancelled);
+    if outside.modal.opened && !watch.submitted {
+        return Verdict::Halt(Halt::DialogClosed);
     }
     Verdict::Next
 }
@@ -232,18 +261,21 @@ pub struct CommandSequenceController;
 impl CommandSequenceController {
     /// 登録の列を始める。名前を全部解決できなければ 1 歩も始めない。
     ///
+    /// **列が走っていれば、新しい列は始めずに走っている列を止める**（モジュールコメント）。
+    ///
     /// 最初のステップも**投函してから**実行する。ここは入口（パレット・キー・ランチャー）の
     /// 処理の途中で、その後始末（パレットを畳む等）より先にステップが動かないようにする。
     pub fn start(state: &mut WindowState, entry: &UserCommandConfig, window: HWND) {
         use crate::presentation::command_registry::user_entries;
 
-        if state.ui.command_sequence.is_some() {
-            Self::toast(state, crate::fl!("toast-command-sequence-busy"));
+        if state.ui.command_sequence.take().is_some() {
+            log::info!("command sequence: 実行中にもう一度起動されたので止めた");
+            Self::toast(state, crate::fl!("toast-command-sequence-stopped"));
             return;
         }
         match user_entries::resolve_steps(&entry.steps()) {
             Ok(steps) => {
-                state.ui.command_sequence = Some(CommandSequence::new(steps));
+                state.ui.command_sequence = Some(CommandSequence::new(steps, window));
                 Self::schedule_check(state, window);
             }
             Err(problem) => {
@@ -278,7 +310,7 @@ impl CommandSequenceController {
     /// UI スレッドから呼ぶこと。`state_ptr` は有効な `WindowState` を指すか null であること。
     /// 呼ぶ時点で `state_ptr` からの借用が他に生きていないこと（配送のアームが戻った後）。
     pub unsafe fn on_counted_modal_delivered(window: HWND, state_ptr: *mut WindowState) {
-        modal_track::note_delivered();
+        modal_track::note_delivered(window);
         if !state_ptr.is_null() {
             Self::schedule_check(unsafe { &mut *state_ptr }, window);
         }
@@ -318,13 +350,25 @@ impl CommandSequenceController {
     /// [`AppMessage::AdvanceCommandSequence`]: crate::presentation::windows::main_window::app_message::AppMessage::AdvanceCommandSequence
     pub fn advance(state: &mut WindowState, window: HWND) {
         let listing_in_flight = Self::listing_in_flight(state);
+        let job_manager = state.services.job_manager.as_ref();
+        let jobs_pending = |watch: &StepWatch| {
+            watch
+                .first_job
+                .zip(job_manager)
+                .is_some_and(|(first, jm)| jm.has_pending_since(first))
+        };
         let Some(sequence) = state.ui.command_sequence.as_mut() else {
             return;
         };
         sequence.check_posted = false;
 
         if let Some(watch) = &sequence.current {
-            match judge(watch, modal_track::snapshot(), listing_in_flight) {
+            let outside = Outside {
+                modal: modal_track::snapshot(window),
+                jobs_pending: jobs_pending(watch),
+                listing_in_flight,
+            };
+            match judge(watch, outside) {
                 Verdict::Wait => return,
                 Verdict::Halt(halt) => {
                     let step = sequence.steps[watch.index].name;
@@ -347,14 +391,20 @@ impl CommandSequenceController {
             Self::halt(state, Halt::Disabled, command.name);
             return;
         }
+        let first_job = state
+            .services
+            .job_manager
+            .as_ref()
+            .map(|jm| jm.next_job_id());
         if let Some(sequence) = state.ui.command_sequence.as_mut() {
             sequence.current = Some(StepWatch {
                 index: sequence.next,
+                first_job,
                 ..Default::default()
             });
             sequence.next += 1;
         }
-        modal_track::begin_step();
+        modal_track::begin_step(window);
         log::info!("command sequence: {} を実行", command.name);
         // パレット・キー入力と同じく直に呼ぶ（`SendMessageW` で自窓へ回すと `&mut WindowState`
         // が二重になる）。
@@ -378,6 +428,9 @@ impl CommandSequenceController {
         let message = match halt {
             Halt::Failed => crate::fl!("toast-command-sequence-failed", step = step),
             Halt::Cancelled => crate::fl!("toast-command-sequence-cancelled", step = step),
+            Halt::DialogClosed => {
+                crate::fl!("toast-command-sequence-after-dialog", step = step)
+            }
             Halt::Disabled => crate::fl!("toast-command-sequence-disabled", step = step),
         };
         log::info!("command sequence: 中止 ({halt:?})");
@@ -413,7 +466,7 @@ impl CommandSequenceController {
 
 #[cfg(test)]
 impl CommandSequenceController {
-    /// 今のステップが待っているジョブ（テストが完了通知を組むのに使う）。
+    /// 今のステップが待っている汎用経路のジョブ（テストが完了通知を組むのに使う）。
     pub(crate) fn awaited_jobs_for_test(state: &WindowState) -> Vec<JobId> {
         state
             .ui
@@ -439,46 +492,81 @@ mod tests {
         modal_track::Snapshot { pending, opened }
     }
 
+    fn outside(modal: modal_track::Snapshot) -> Outside {
+        Outside {
+            modal,
+            ..Default::default()
+        }
+    }
+
+    fn window(n: isize) -> HWND {
+        HWND(n as *mut std::ffi::c_void)
+    }
+
     /// 落ち着いたかの判定（純関数）。止める理由は待ちより先、モーダルが開いてジョブが
     /// 起きなければ止める、が要点。
     #[test]
     fn judge_waits_for_jobs_modals_and_listings() {
-        let idle = modal(0, false);
-        assert_eq!(
-            judge(&watch(), idle, false),
-            Verdict::Next,
-            "何も起きていない"
-        );
+        let idle = outside(modal(0, false));
+        assert_eq!(judge(&watch(), idle), Verdict::Next, "何も起きていない");
 
         let mut busy = watch();
         busy.jobs.insert(JobId::from_raw(7));
         busy.submitted = true;
-        assert_eq!(judge(&busy, idle, false), Verdict::Wait, "ジョブ待ち");
+        assert_eq!(judge(&busy, idle), Verdict::Wait, "汎用ジョブ待ち");
         assert_eq!(
-            judge(&watch(), modal(1, true), false),
+            judge(
+                &watch(),
+                Outside {
+                    jobs_pending: true,
+                    ..idle
+                }
+            ),
+            Verdict::Wait,
+            "記帳を通らないジョブ（Dedicated）待ち"
+        );
+        assert_eq!(
+            judge(&watch(), outside(modal(1, true))),
             Verdict::Wait,
             "モーダル待ち"
         );
-        assert_eq!(judge(&watch(), idle, true), Verdict::Wait, "列挙待ち");
+        assert_eq!(
+            judge(
+                &watch(),
+                Outside {
+                    listing_in_flight: true,
+                    ..idle
+                }
+            ),
+            Verdict::Wait,
+            "列挙待ち"
+        );
 
         let mut done = watch();
         done.submitted = true;
         assert_eq!(
-            judge(&done, modal(0, true), false),
+            judge(&done, outside(modal(0, true))),
             Verdict::Next,
             "モーダルの後でジョブが起きて済んだ"
         );
         assert_eq!(
-            judge(&watch(), modal(0, true), false),
-            Verdict::Halt(Halt::Cancelled),
-            "モーダルが閉じたのにジョブが起きなかった＝キャンセル"
+            judge(&watch(), outside(modal(0, true))),
+            Verdict::Halt(Halt::DialogClosed),
+            "モーダルが閉じたのにジョブが起きなかった＝キャンセル扱い"
         );
 
         let mut failed = watch();
         failed.jobs.insert(JobId::from_raw(8));
         failed.halt = Some(Halt::Failed);
         assert_eq!(
-            judge(&failed, modal(1, true), true),
+            judge(
+                &failed,
+                Outside {
+                    modal: modal(1, true),
+                    jobs_pending: true,
+                    listing_in_flight: true,
+                }
+            ),
             Verdict::Halt(Halt::Failed),
             "止める理由は待ちより先に見る"
         );
@@ -486,7 +574,7 @@ mod tests {
 
     fn running_state() -> WindowState {
         let mut state = create_test_state();
-        let mut sequence = CommandSequence::new(Vec::new());
+        let mut sequence = CommandSequence::new(Vec::new(), window(0));
         sequence.current = Some(StepWatch::default());
         state.ui.command_sequence = Some(sequence);
         state
@@ -530,33 +618,50 @@ mod tests {
         assert!(state.ui.command_sequence.is_none());
     }
 
-    /// モーダルを数えるのは**列が走っている間**の、モーダルループを回す投函だけ。
-    /// 列が外れたら数は捨てる。
+    /// モーダルを数えるのは**列が走っている窓へ**の、モーダルループを回す投函だけ。
+    /// 別の窓への投函は数えない。列が外れたら数は捨てる。
     #[test]
-    fn modal_posts_are_counted_only_while_a_sequence_runs() {
+    fn modal_posts_are_counted_per_window_only_while_a_sequence_runs() {
+        let a = window(0x1000);
+        let b = window(0x2000);
         let overflow = AppMessage::ShowCommandOverflow { x: 0, y: 0 };
         assert!(
-            !modal_track::note_posting(&overflow),
+            !modal_track::note_posting(a, &overflow),
             "列の外の投函を数えた"
         );
 
-        let sequence = CommandSequence::new(Vec::new());
-        modal_track::begin_step();
+        let sequence = CommandSequence::new(Vec::new(), a);
+        modal_track::begin_step(a);
         assert!(
-            !modal_track::note_posting(&AppMessage::SettingsChanged),
+            !modal_track::note_posting(a, &AppMessage::SettingsChanged),
             "モーダルを開かない投函を数えた"
         );
-        assert!(modal_track::note_posting(&overflow));
-        assert_eq!(modal_track::snapshot(), modal(1, true));
-        modal_track::note_delivered();
-        assert_eq!(modal_track::snapshot(), modal(0, true));
+        assert!(
+            !modal_track::note_posting(b, &overflow),
+            "列の無い別の窓への投函を数えた"
+        );
+        assert_eq!(modal_track::snapshot(a), modal(0, false));
+        assert!(modal_track::note_posting(a, &overflow));
+        assert_eq!(modal_track::snapshot(a), modal(1, true));
+        modal_track::note_delivered(b);
+        assert_eq!(
+            modal_track::snapshot(a),
+            modal(1, true),
+            "別の窓の配送で減った"
+        );
+        modal_track::note_delivered(a);
+        assert_eq!(modal_track::snapshot(a), modal(0, true));
 
-        assert!(modal_track::note_posting(&overflow));
+        assert!(modal_track::note_posting(a, &overflow));
         drop(sequence);
         assert_eq!(
-            modal_track::snapshot(),
+            modal_track::snapshot(a),
             modal(0, false),
             "列が外れたのに数が残った"
+        );
+        assert!(
+            !modal_track::note_posting(a, &overflow),
+            "列が外れた後も数えた"
         );
     }
 }

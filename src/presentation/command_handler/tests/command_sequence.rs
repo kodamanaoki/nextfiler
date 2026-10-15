@@ -112,6 +112,17 @@ fn relisting(setup: &TestSetup) -> bool {
         .any(|p| p.active_tab().in_flight_listing.is_some())
 }
 
+/// 裏で走っているジョブ（実物の削除・再列挙）が全部終わるまで待つ。
+fn drain_jobs(setup: &TestSetup) {
+    let jm = setup
+        .state
+        .services
+        .job_manager
+        .as_ref()
+        .expect("ジョブマネージャーを据えてある");
+    crate::tests::wait::until(|| jm.list_jobs().is_empty(), "裏のジョブの完了");
+}
+
 /// 再列挙の完了（`ListDirComplete`）の代わりに、列挙中の印を外す。
 fn finish_listings(setup: &mut TestSetup) {
     for pane in &mut setup.state.ui.pane_manager.panes {
@@ -166,6 +177,10 @@ fn the_next_step_waits_for_the_job_and_the_relisting() {
         );
         finish_listings(&mut setup);
     }
+    // 手で組んだ完了通知とは別に、実物の削除ジョブと再列挙ジョブが裏で走っている。
+    // ステップの開始後に採番されたジョブが残っている間は待つ（それ自体が守る挙動）ので、
+    // 終わるのを待ってから見直す。
+    drain_jobs(&setup);
 
     advance(&mut setup);
     assert!(
@@ -232,18 +247,86 @@ fn a_disabled_step_stops_before_running() {
     );
 }
 
-/// 走っている列があれば、次の起動は拒む（列は 1 本だけ）。
+/// 走っている列があるときの起動は、新しい列を始めずに**走っている列を止める**。待ちが
+/// 解けない列を利用者が外す唯一の手段で、止めないと以後どの steps 登録も起動できない。
 #[test]
-fn a_second_start_while_running_is_rejected() {
-    let (mut setup, _) = setup_with_dialogs();
-    seed(&mut setup);
+fn a_second_start_stops_the_running_sequence_without_starting_another() {
+    let (mut setup, dialogs) = setup_with_dialogs();
+    let calls = seed(&mut setup);
     start(&mut setup, &["select-all"]);
     start(&mut setup, &["delete"]);
-    let running = format!("{:?}", setup.state.ui.command_sequence);
     assert!(
-        running.contains("select-all") && !running.contains("\"delete\""),
-        "後から起動した列が先の列を置き換えた: {running}"
+        setup.state.ui.command_sequence.is_none(),
+        "走っている列が残った、または後の列が始まった"
     );
+
+    advance_pumped(&mut setup);
+    assert!(!selected_all(&calls), "止めた列のステップが走った");
+    assert!(
+        dialogs.delete_confirm_names.lock().unwrap().is_empty(),
+        "止めるための起動が新しい列を始めた"
+    );
+}
+
+/// 完了を止めておけるジョブ。`release` を受け取るまで戻らない。
+struct HeldJob(std::sync::mpsc::Receiver<()>);
+
+impl crate::application::job_manager::FileJob for HeldJob {
+    fn op_type(&self) -> usize {
+        file_op::RESOLVE_DUPLICATE_NAME
+    }
+
+    fn execute(&self, _ctx: &crate::application::job_manager::JobContext) -> Result<(), AppError> {
+        let _ = self.0.recv();
+        Ok(())
+    }
+
+    fn lane(&self) -> crate::application::job_manager::JobLane {
+        crate::application::job_manager::JobLane::Concurrent
+    }
+}
+
+/// **汎用経路の記帳を通らないジョブ**（結果を専用メッセージで運ぶ `Dedicated`）も、ステップの
+/// 開始後に採番されたものは完了まで待つ（セルフレビュー high）。`duplicate` は複製名の解決を
+/// 済ませてから複製を投入するので、解決中に次のステップへ進むと、まだ複製していない元を
+/// 次のステップ（削除など）が触る。
+#[test]
+fn the_next_step_waits_for_a_job_outside_the_ledger() {
+    let (mut setup, _) = setup_with_dialogs();
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    let calls = seed(&mut setup);
+    let count = |calls: &Calls| {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == "select_all(true)")
+            .count()
+    };
+    start(&mut setup, &["select-all", "select-all"]);
+    advance(&mut setup);
+    assert_eq!(count(&calls), 1, "1 歩目が走っていない");
+
+    // 1 歩目が `Dedicated` のジョブを投げた形を作る（`duplicate` の名前解決と同じ経路）。
+    let (release, held) = std::sync::mpsc::channel();
+    setup
+        .state
+        .services
+        .job_manager
+        .as_ref()
+        .expect("ジョブマネージャーを据えてある")
+        .submit_for_test(Box::new(HeldJob(held)));
+    advance(&mut setup);
+    assert_eq!(
+        count(&calls),
+        1,
+        "記帳を通らないジョブの完了前に 2 歩目が走った"
+    );
+
+    release.send(()).unwrap();
+    notifier.wait_for_completion(file_op::RESOLVE_DUPLICATE_NAME);
+    advance(&mut setup);
+    assert_eq!(count(&calls), 2, "ジョブの完了後に 2 歩目が走っていない");
 }
 
 /// `steps` を持つ登録は、ユーザーコマンドの入口（`run_entry`）から列として始まる。

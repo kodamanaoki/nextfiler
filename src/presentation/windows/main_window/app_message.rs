@@ -1372,7 +1372,7 @@ pub fn try_post_app_message(hwnd: HWND, msg: AppMessage) -> Result<(), AppMessag
     // `WPARAM` に印を付け、配送の出口（`app_messages::handle`）が印を見て数を戻す——
     // 数えていない投函（列の外・背景スレッドから）を配送で減らすと、列が待っている
     // モーダルの分まで打ち消してしまう。
-    let counted = crate::presentation::windows::window_state::command_sequence_controller::modal_track::note_posting(&msg);
+    let counted = crate::presentation::windows::window_state::command_sequence_controller::modal_track::note_posting(hwnd, &msg);
     // テストは `HWND(null)` で回るのでモーダルの投函がここで落ちる。捕まえて配送まで回す
     // （#1942、`crate::tests::modal_pump` のモジュールコメント）。捕まえるのは `ShowModalDialog`
     // と `NotifyUser`（#1957）の 2 つだけで、他のメッセージは投函の成否も含めてこれまでどおり。
@@ -1394,7 +1394,7 @@ pub fn try_post_app_message(hwnd: HWND, msg: AppMessage) -> Result<(), AppMessag
             log::warn!("post_app_message failed for {hwnd:?}: {e:?}");
             if counted {
                 // 届かないので配送の出口も通らない。数えた分をここで戻す。
-                crate::presentation::windows::window_state::command_sequence_controller::modal_track::note_delivered();
+                crate::presentation::windows::window_state::command_sequence_controller::modal_track::note_delivered(hwnd);
             }
             // 投函失敗時はキューへ渡っていないため、ここで回収して呼び出し元へ返す。
             Err(*Box::from_raw(ptr))

@@ -398,7 +398,7 @@ impl DialogState {
         }
     }
 
-    /// 入力を検証して 1 件の登録へまとめる。表示名と実行ファイルは必須。
+    /// 入力を検証して 1 件の登録へまとめる。表示名は必須で、実行ファイルと手順（#1536）はちょうど一方。
     ///
     /// 必須欄が空のまま通すと、その登録はランチャーに出てこない（`user_commands()` が落とす）
     /// ——「保存したのに出ない」を作らないよう、ここで理由を示して止める。
@@ -452,6 +452,20 @@ impl DialogState {
         let alias = Self::get_text(window, ID_ALIAS_EDIT).trim().to_string();
         let args = Self::get_text(window, ID_ARGS_EDIT).trim().to_string();
         let working_dir = Self::get_text(window, ID_WORKDIR_EDIT).trim().to_string();
+        // 手順（#1536）の登録は外部プロセスを起こさないので、引数・作業ディレクトリ・項目ごとの
+        // 実行は使われない。黙って保存すると、利用者は効いていると思い込む。
+        if steps.is_some()
+            && (!args.is_empty()
+                || !working_dir.is_empty()
+                || Self::is_checked(window, ID_PER_ITEM_CHECK))
+        {
+            self.reject(
+                window,
+                ID_STEPS_EDIT,
+                &crate::fl!("user-command-edit-error-steps-with-launch-options"),
+            );
+            return None;
+        }
         // 掲載を絞るパターン（#1358）。空欄は `None` にして config へ書かない（未設定＝
         // 常に掲載、と同じ意味なので無い状態を保つ）。**読めるかどうかはここで拒まない**
         // ——照合できない綴りでも絞り込みなしとして扱う側に倒してあり（`matches_target`）、

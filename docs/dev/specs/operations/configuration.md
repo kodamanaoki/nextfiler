@@ -507,7 +507,7 @@ commands = ['"C:\tools\binviewer.exe"']
 | --- | --- | --- |
 | `name` | `Option<String>` | ランチャーに出す表示名。空欄の登録は一覧に出さない |
 | `alias` | `Option<String>` | コマンドパレットと `[keybindings]` から名指しするための英単語名（#1344）。未設定はランチャー専用 |
-| `program` | `Option<String>` | 実行ファイルのパス、または PATH 上の名前。空欄の登録は一覧に出さない |
+| `program` | `Option<String>` | 実行ファイルのパス、または PATH 上の名前。`steps`（#1536）とはどちらか一方で、両方空・両方ありの登録は一覧に出さない |
 | `args` | `Option<String>` | 引数テンプレート（マクロと `%NAME%` の環境変数が使える。一覧は [コマンド仕様](commands.md#ユーザーコマンド)）。未設定・空欄は「引数なし」 |
 | `working_dir` | `Option<String>` | 作業ディレクトリのテンプレート（マクロと環境変数が使える）。未設定・空欄は NextFiler と同じ |
 | `patterns` | `Option<String>` | この登録を出す対象のファイル名パターン（#1358）。未設定・空欄は常に出す。書き方は `[[viewer.rules]]` の `patterns` と同一 |
@@ -543,7 +543,7 @@ when = "type:image size:<10MB"
   「前置き 1 本・引用は利用者の責任」なのとは規約が違う。
 - 使えるマクロは [コマンド仕様の「ユーザーコマンド」](commands.md#ユーザーコマンド)を参照。
   `$$` は `$` そのもの、未知の綴り（`$JAVA_HOME` など）はリテラルとして通る。
-- 表示名か実行ファイルを欠く登録は `AppConfig::user_commands()` が落とす（設定ダイアログは
+- 表示名を欠く登録と、実行ファイルと `steps` のちょうど一方を持たない登録（`is_runnable`）は `AppConfig::user_commands()` が落とす（設定ダイアログは
   打ちかけの登録もそのまま保存するため、判定は 1 か所に寄せてある）。
 - 設定ダイアログで全部消すと `user_commands = []` として保存される（キーごと消すと旧値が
   残ってしまうため）。
