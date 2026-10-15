@@ -10,15 +10,19 @@
 //!
 //! # 縛りの形
 //!
-//! `src/` の Rust ファイルで、コメントと文字列リテラルを潰したソースに直接呼び出しの
-//! 形が現れてよいのは許可リスト（製品の起動 `src/main.rs` と集約先 `src/tests/i18n.rs`）
-//! だけ。各テストモジュールが持っていた局所の `Once` ガードは、どんな名前で書いても中で
-//! 直接呼ぶしかないので、この 1 本で捕まる。
+//! `src/` と `tests/` の Rust ファイルで、コメントと文字列リテラルを潰したソースに直接
+//! 呼び出しの形が現れてよいのは許可リスト（製品の起動 `src/main.rs` と集約先
+//! `src/tests/i18n.rs`）だけ。各テストモジュールが持っていた局所の `Once` ガードは、どんな
+//! 名前で書いても中で直接呼ぶしかないので、この 1 本で捕まる。
+//!
+//! 結合テストは別バイナリで別のローダーを持つが、`nextfiler::tests` は cfg なしで公開されて
+//! いるので、同じ `nextfiler::tests::i18n::init_i18n()` を呼べる。`tests/window_state_test.rs`
+//! は `Once` と言語指定つきの初期化を 2 か所に複製していたので、そこへ寄せた（#2656）。
+//! そのとき `ja` 固定をやめて OS ロケールに揃えた（日本語の文字列そのものを比べるテストは無く、
+//! 期待値はどれも `fl!` で作っている）。
 //!
 //! # 対象にしないもの
 //!
-//! - `tests/`。統合テストは別バイナリで別のローダーを持つので、`tests/window_state_test.rs`
-//!   の言語指定つき初期化はここの規約の外。
 //! - `change_language`。製品のランタイム言語切り替えで、テストの初期化ではない。
 //! - コメントと文字列リテラル（字句解析で潰す。`tests/common/mod.rs`）。
 
@@ -45,11 +49,11 @@ fn violations(src: &str, needle: &str) -> Vec<usize> {
         .collect()
 }
 
-fn src_files() -> Vec<(String, String)> {
+fn scanned_files() -> Vec<(String, String)> {
     rust_files()
         .into_iter()
         .map(|p| (rel(&p), p))
-        .filter(|(r, _)| r.starts_with("src/"))
+        .filter(|(r, _)| r.starts_with("src/") || r.starts_with("tests/"))
         .map(|(r, p)| {
             let text = std::fs::read_to_string(&p)
                 .unwrap_or_else(|e| panic!("{} を読めない: {e}", p.display()));
@@ -62,7 +66,7 @@ fn src_files() -> Vec<(String, String)> {
 fn no_test_calls_i18n_init_directly() {
     let needle = banned_call();
     let mut offenders = Vec::new();
-    for (path, text) in src_files() {
+    for (path, text) in scanned_files() {
         if ALLOWED.contains(&path.as_str()) {
             continue;
         }
@@ -73,7 +77,7 @@ fn no_test_calls_i18n_init_directly() {
     assert!(
         offenders.is_empty(),
         "i18n の初期化を直接呼んでいる（#2404）:\n{}\n\
-         テストでは `crate::tests::i18n::init_i18n()` を使う。",
+         テストでは `crate::tests::i18n::init_i18n()`（結合テストは `nextfiler::tests::i18n::init_i18n()`）を使う。",
         offenders.join("\n")
     );
 }
@@ -81,7 +85,7 @@ fn no_test_calls_i18n_init_directly() {
 #[test]
 fn the_allow_list_is_alive() {
     let needle = banned_call();
-    let files = src_files();
+    let files = scanned_files();
     for allowed in ALLOWED {
         let (_, text) = files
             .iter()
