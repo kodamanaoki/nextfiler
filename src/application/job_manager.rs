@@ -465,7 +465,9 @@ pub struct TransferUndoInfo {
     /// 中断した項目が宛先に残した物（[`ItemOutcomeKind::Failed`] の `wrote`）。取り消せる記録には
     /// 載らないが、`apply_completion` の `ForwardTransfer` 腕が `items` / `overwrote` /
     /// `move_source_retained` と並べて実変更と読み、Redo の系列を捨てる。`items` と同じものを
-    /// 二重に表さないので、完了済み項目があってもここは立たないことがある。
+    /// 二重に表さないので、完了済み項目があってもここは立たないことがある。履歴文脈を持たない
+    /// 転送の完了通知では `UndoController::has_mutation_evidence` 経由で `Opaque` が積まれる
+    /// （成功した転送と同じ扱い。今日の投入口はすべて文脈を登録するので通らない）。
     pub changed_any: bool,
     /// アクセス権を調整した項目の**調整前**のアクセス権（#1583）。移動ジョブだけが埋める。
     ///
@@ -3032,11 +3034,15 @@ fn copy_one_item(
             // ID ベース FS（`requires_create_before_write`）は見ない。同名を新しく作る
             // （Google Drive）か、作成の失敗を下で伝播する（Box の 409）ので結合は起きず、
             // 合成パスは有効な id でもない。
-            if is_root
-                && !ctx.w_dest_fs.requires_create_before_write()
-                && !matches!(ctx.dest_fs.try_exists(&target_path), Ok(false))
-            {
-                landed = true;
+            //
+            // 「作った物か」（`stop.wrote`, #2633）は逆向きに倒す——既存だと**確かめた**ときだけ
+            // 作っていないと読む。確かめられなかったのに作れていたら、それは新しい実体で、数え
+            // 落とすと Redo が実態とずれたまま残る。
+            let mut confirmed_existing = false;
+            if is_root && !ctx.w_dest_fs.requires_create_before_write() {
+                let presence = ctx.dest_fs.try_exists(&target_path);
+                confirmed_existing = matches!(presence, Ok(true));
+                landed = !matches!(presence, Ok(false));
             }
             // ディレクトリを作成し、子の親には作成先の「実パス/実 id」を使う。
             // ID ベース FS（GD）では合成パスが無効 id になるため、戻り値の伝播が必須。
@@ -3045,8 +3051,8 @@ fn copy_one_item(
                 .create_dir(&current_dest_dir, placed_name, None)
             {
                 Ok(p) => {
-                    // 既存のフォルダーへ着地したトップレベルは作った物ではない（#2532）。
-                    stop.wrote |= !(is_root && landed);
+                    // 既存だと確かめたトップレベルは作った物ではない（#2532）。
+                    stop.wrote |= !confirmed_existing;
                     p
                 }
                 // ID ベース FS は親 id が無いと先へ進めないため失敗を伝播する。
@@ -3317,7 +3323,9 @@ fn copy_one_item(
             let mut writer =
                 ctx.w_dest_fs
                     .open_write(&write_target, write_size_hint, None, None)?;
-            // 開いた時点で宛先は作られている（パス型は空の実体ができ、上書きなら切り詰まる）。
+            // 開いた後は、この先で失敗しても宛先に実体が残りうる——パス型は開いた時点で空の実体が
+            // でき（上書きなら切り詰まる）、アップロードセッション型も書き込みハンドルを落とせば
+            // 確定する（`DropboxWriter::drop`。#1080）。
             stop.wrote = true;
 
             let mut chunk = [0u8; 8192];

@@ -1256,3 +1256,69 @@ fn failed_item_reports_what_it_wrote() {
         "何も書いていないのに wrote が立っている: {outcomes:?}"
     );
 }
+
+/// ジョブを実行して `transfer_undo`（履歴の材料）を取り出す。
+fn run_undo(
+    job: impl FileJob,
+) -> (
+    Result<(), crate::domain::error::AppError>,
+    crate::application::job_manager::TransferUndoInfo,
+) {
+    let cancel = AtomicBool::new(false);
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let progress = |_: crate::domain::file_system::ProgressInfo| {};
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &ui,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    let res = job.execute(&ctx);
+    let info = ctx
+        .transfer_undo
+        .borrow_mut()
+        .take()
+        .expect("TransferUndoInfo が書かれていない");
+    (res, info)
+}
+
+/// 途中で失敗したコピーが宛先に残した物は、ジョブが書き出す履歴の材料（`TransferUndoInfo`）の
+/// `changed_any` に載る（#2633）。取り消せる記録（`items`）には載らない。何も書かずに失敗したら
+/// 立たない。
+///
+/// 落ちる条件: アキュムレーターの印を `finish` で書き出さない（`changed_any: false` へ戻す）
+/// ——履歴側は Redo を捨てる材料を受け取れず、残した物があるのに古い Redo が生き残る。
+#[test]
+fn copy_job_failure_with_writes_reports_changed_any() {
+    let src = source_with_times();
+    let src_fs: Arc<dyn FileSystem> = src.clone();
+    let dst = dest();
+    let items = TransferSource::all_from(
+        vec![PathBuf::from("C:\\src\\d")],
+        vec!["d".to_string()],
+        &src_fs,
+    );
+    let (res, info) = run_undo(copy_job(items, &dst));
+    assert!(res.is_err());
+    assert!(info.changed_any, "宛先に残した物が実変更として届かない");
+    assert!(info.items.is_empty(), "{:?}", info.items);
+
+    let src = source(&[]);
+    src.set_open_read_unsupported(PathBuf::from("C:\\src\\solo.txt"));
+    let src_fs: Arc<dyn FileSystem> = src.clone();
+    let dst = dest();
+    let items = TransferSource::all_from(
+        vec![PathBuf::from("C:\\src\\solo.txt")],
+        vec!["solo.txt".to_string()],
+        &src_fs,
+    );
+    let (res, info) = run_undo(copy_job(items, &dst));
+    assert!(res.is_err());
+    assert!(
+        !info.changed_any,
+        "何も書いていない失敗が実変更になっている"
+    );
+}
