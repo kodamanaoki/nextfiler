@@ -1339,6 +1339,83 @@ pub unsafe fn transfer_tab(
     }
 }
 
+/// タブを一覧の右端へ落として 2 ペイン化するとき（#1497）の運び方。
+///
+/// 2 枚以上なら移動、最後の 1 枚なら複製。移動すると元ペインが空になるので
+/// （[`transfer_availability`] が拒否する）、最後の 1 枚は「2 ペイン化して同じ場所を
+/// 開く」に倒す——ペイン化の操作を、落としたのに何も起きない行き止まりにしないため。
+pub fn split_transfer_mode(source_tab_count: usize) -> TransferMode {
+    if source_tab_count >= 2 {
+        TransferMode::Move
+    } else {
+        TransferMode::Copy
+    }
+}
+
+/// 単一ペインの `from_pane` の `tab_index` のタブで 2 ペイン目を作り、そこへ運ぶ（#1497）。
+///
+/// タブドラッグの右端ドロップ（`AppMessage::TabDroppedToSplit`）の合流点。手順:
+///
+/// 1. 単一ペインでなければ何もしない（2 ペインのときのペイン間移動は帯どうしの #1417）。
+/// 2. [`LayoutController::set_pane_mode`] で 2 ペインにする。増えなければ諦める。
+/// 3. **`set_dual_mode` が作った仮タブ（左ペインの現在地）を `view_id` で控え**、
+///    [`transfer_tab`] で運んだあとで記録せずに閉じる——残すと新しいペインに頼んでいない
+///    タブが 1 枚余る。閉じたのではなく「作らなかった」ものなので、閉じたタブ履歴（#1343）
+///    には積まない（`close_tabs_unrecorded`）。
+///
+/// 運び方は [`split_transfer_mode`]。ロック等の属性・履歴・カーソルの扱いは
+/// [`transfer_tab`] の規約そのまま。
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn split_tab_to_new_pane(
+    state: &mut WindowState,
+    window: HWND,
+    from_pane: usize,
+    tab_index: usize,
+) {
+    if state.ui.pane_manager.panes.len() != 1 {
+        return;
+    }
+    let Some(source_tab_count) = state
+        .ui
+        .pane_manager
+        .panes
+        .get(from_pane)
+        .map(|pane| pane.tabs.len())
+    else {
+        return;
+    };
+    if tab_index >= source_tab_count {
+        return;
+    }
+    let mode = split_transfer_mode(source_tab_count);
+
+    LayoutController::set_pane_mode(state, window, true);
+    let Some(new_pane) = state.ui.pane_manager.panes.get(1) else {
+        // 器を作れなかった（ビューの生成失敗など）。`set_dual_mode` は失敗をペインが
+        // 増えないという形で表すので、ここで黙って諦める（`open_path_in_other_pane` と同じ）。
+        return;
+    };
+    let placeholders: Vec<ViewId> = new_pane.tabs.iter().map(|tab| tab.view_id).collect();
+
+    unsafe { transfer_tab(state, window, from_pane, tab_index, mode, None) };
+
+    let Some(new_pane) = state.ui.pane_manager.panes.get(1) else {
+        return;
+    };
+    let indices: Vec<usize> = new_pane
+        .tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, tab)| placeholders.contains(&tab.view_id))
+        .map(|(index, _)| index)
+        .collect();
+    // 運べなかったとき（相手ペインへ挿さらなかった）は仮タブが唯一のタブなので、
+    // `close_tabs_unrecorded` が「最後の 1 枚」として拒否し、2 ペインのまま残る。
+    unsafe { close_tabs_unrecorded(state, window, 1, &indices) };
+}
+
 /// 直近に閉じたタブを `pane_index` へ開き直す（#1343）。履歴が空なら何もしない。
 ///
 /// **ペインがもう無ければ記録に触らず何もしない**——右クリックメニュー経由は投函
@@ -4239,5 +4316,113 @@ mod tests {
             drop_transfer(1, 0, TabDropTarget::NewTab),
             Some((TransferMode::Copy, None))
         );
+    }
+
+    // ===== タブの右端ドロップで 2 ペイン化（#1497）=====
+
+    /// 最後の 1 枚は複製、2 枚以上は移動。最後の 1 枚を移動にすると元ペインが空になる
+    /// （`transfer_tab` が拒否して、落としたのにタブが運ばれない）。
+    #[test]
+    fn split_transfer_mode_copies_the_last_tab() {
+        assert_eq!(split_transfer_mode(1), TransferMode::Copy);
+        assert_eq!(split_transfer_mode(2), TransferMode::Move);
+        assert_eq!(split_transfer_mode(5), TransferMode::Move);
+    }
+
+    /// 運んだタブ 1 枚だけの右ペインができ、左ペインは 1 枚減る。`set_dual_mode` の仮タブ
+    /// （左の現在地）が残ると右ペインが 2 枚になる。
+    #[test]
+    fn split_tab_to_new_pane_moves_tab_into_a_fresh_right_pane() {
+        let (mut state, _) = state_with_tabs(0);
+        let before = state.ui.pane_manager.panes[0].tabs.len();
+
+        unsafe { split_tab_to_new_pane(&mut state, null_hwnd(), 0, 2) };
+
+        assert_eq!(state.ui.pane_manager.panes.len(), 2, "2 ペインになるべき");
+        let right: Vec<VirtualPath> = state.ui.pane_manager.panes[1]
+            .tabs
+            .iter()
+            .map(|t| t.navigator.get_current_path().clone())
+            .collect();
+        assert_eq!(
+            right,
+            vec![vpath("D:\\two")],
+            "右ペインは運んだタブ 1 枚だけ"
+        );
+        assert_eq!(
+            tab_paths(&state),
+            vec![vpath("C:\\"), vpath("D:\\one"), vpath("D:\\three")],
+            "左ペインからそのタブだけが消えるべき"
+        );
+        assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), before - 1);
+    }
+
+    /// 仮タブも運んだタブも「閉じた」ものではないので、閉じたタブ履歴（#1343）は増えない。
+    #[test]
+    fn split_tab_to_new_pane_keeps_closed_tab_history() {
+        let (mut state, _) = state_with_tabs(0);
+
+        unsafe { split_tab_to_new_pane(&mut state, null_hwnd(), 0, 1) };
+
+        assert_eq!(state.ui.pane_manager.panes.len(), 2);
+        assert_eq!(
+            state.ui.pane_manager.closed_tabs().len(),
+            0,
+            "閉じたタブ履歴に何も積まないべき"
+        );
+    }
+
+    /// 移動はロック（`TabAttributes`）を新しいペインへ運ぶ。
+    #[test]
+    fn split_tab_to_new_pane_carries_lock() {
+        let (mut state, _) = state_with_tabs(0);
+        set_tab_locked(&mut state, 0, 1, true);
+
+        unsafe { split_tab_to_new_pane(&mut state, null_hwnd(), 0, 1) };
+
+        let right = &state.ui.pane_manager.panes[1];
+        assert_eq!(right.tabs.len(), 1);
+        assert!(right.tabs[0].attrs.locked, "ロックを運ぶべき");
+        assert_eq!(
+            right.tabs[0].navigator.get_current_path(),
+            &vpath("D:\\one")
+        );
+    }
+
+    /// タブ 1 枚の単一ペインでは複製に倒れ、左のタブは残り、右に同じ場所が開く。
+    #[test]
+    fn split_tab_to_new_pane_duplicates_the_only_tab() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        let mut state = create_test_state();
+        assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 1, "前提: 1 枚");
+
+        unsafe { split_tab_to_new_pane(&mut state, null_hwnd(), 0, 0) };
+
+        assert_eq!(state.ui.pane_manager.panes.len(), 2);
+        assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 1, "左は残る");
+        assert_eq!(state.ui.pane_manager.panes[1].tabs.len(), 1, "右は 1 枚");
+        assert_eq!(
+            state.ui.pane_manager.panes[1].tabs[0]
+                .navigator
+                .get_current_path(),
+            state.ui.pane_manager.panes[0].tabs[0]
+                .navigator
+                .get_current_path(),
+            "右は左と同じ場所"
+        );
+    }
+
+    /// 2 ペインのときは何もしない（ペイン間移動は帯どうしの #1417 の担当）。
+    #[test]
+    fn split_tab_to_new_pane_is_noop_in_dual_pane() {
+        let (mut state, _) = state_with_tabs_and_second_pane(0);
+        let left = tab_paths(&state);
+        let right = state.ui.pane_manager.panes[1].tabs.len();
+
+        unsafe { split_tab_to_new_pane(&mut state, null_hwnd(), 0, 1) };
+
+        assert_eq!(tab_paths(&state), left);
+        assert_eq!(state.ui.pane_manager.panes[1].tabs.len(), right);
     }
 }
