@@ -2299,6 +2299,8 @@ toast-checksum-created = Created {$count} checksum file(s)
 toast-checksum-sfv-unrepresentable = SFV cannot store names starting with ";"
 toast-checksum-sfv-backslash-newline = SFV cannot store names containing "\" or line breaks
 toast-checksum-sfv-trailing-space = SFV cannot store names ending with a space
+# No format can escape "/"; it is read back as a path separator (#2644).
+toast-checksum-slash = Checksum files cannot store names containing "/"
 checksum-verify-title = Verify with Checksum File
 checksum-verify-col-status = Result
 checksum-verify-col-source = Checksum file

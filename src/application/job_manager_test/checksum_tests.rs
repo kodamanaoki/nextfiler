@@ -458,6 +458,49 @@ fn create_refuses_sfv_names_with_backslash_newline_or_trailing_space() {
     }
 }
 
+/// 名前に `/` を含むファイル（Google Drive では付けられる）は、どの形式にもエスケープが無く、検証で
+/// 区切りとして割られて戻らないので、4 形式すべてで書く前に断る。
+#[test]
+fn create_refuses_names_with_a_slash_in_every_format() {
+    let name = "a/b.txt";
+    for format in ChecksumFormat::ALL {
+        let fs = mock_with_files(&[(name, b"abc")]);
+        let out = format!("out.{}", format.extension());
+        let (job, outcome) = create_job(
+            fs.clone(),
+            vec![target(name, 3)],
+            format,
+            ChecksumCreateMode::Combined { name: out },
+        );
+        let err = run(&job).expect_err("`/` はどの形式でも書けない");
+        assert!(
+            matches!(err, AppError::InvalidFileName(ref n) if n == name),
+            "{format:?}: {err:?}"
+        );
+        assert!(
+            !fs.get_calls().iter().any(|c| matches!(
+                c,
+                CallLog::OpenRead(_) | CallLog::CreateFile(..) | CallLog::OpenWrite(..)
+            )),
+            "{format:?}: 読みも作りもしない"
+        );
+        assert!(outcome.lock().unwrap().is_none(), "{format:?}");
+    }
+    // ファイルごとに作るときも、出力名（`a/b.txt.sha256`）でなく入力名で断る。
+    let fs = mock_with_files(&[(name, b"abc")]);
+    let (job, _) = create_job(
+        fs.clone(),
+        vec![target(name, 3)],
+        ChecksumFormat::Sha256,
+        ChecksumCreateMode::PerFile,
+    );
+    let err = run(&job).expect_err("ファイルごとでも書けない");
+    assert!(
+        matches!(err, AppError::InvalidFileName(ref n) if n == name),
+        "{err:?}"
+    );
+}
+
 /// 排他的な新規作成を保証できない FS（SFTP / FTP / WebDAV / S3 / クラウド相当）では始めない。
 /// そこでの `create_file` は既存を上書きするので、計算中に現れた同名を壊し、後始末で消しうる。
 #[test]
@@ -772,6 +815,41 @@ fn verify_round_trips_a_name_containing_a_backslash() {
     assert!(
         document.starts_with('\\'),
         "GNU のエスケープ付きで書かれる: {document}"
+    );
+    fs.set_read_data(path("sums.sha256"), document.as_bytes().to_vec());
+    fs.set_directory_listing(
+        PathBuf::from(DIR),
+        vec![
+            FileItem::new(
+                name.to_string(),
+                item_path.clone(),
+                FileType::File,
+                3,
+                None,
+                0,
+            ),
+            file_item(DIR, "sums.sha256", document.len() as u64),
+        ],
+    );
+    let (job, outcome) = verify_job(
+        Arc::new(fs),
+        vec![target("sums.sha256", document.len() as u64)],
+    );
+    run(&job).unwrap();
+    assert_eq!(verdicts(&outcome), vec![ChecksumVerdict::Match]);
+}
+
+/// 2 文字目が `:` の名前（SFTP などでは付けられる）を SHA-256 でまとめて作り、そのまま検証すると
+/// 一致する。ドライブ指定（`C:\`・`C:/`）と取り違えて「場所を解決できません」にしない。
+#[test]
+fn verify_round_trips_a_name_with_a_colon_second() {
+    let name = "x:y.txt";
+    let fs = MockFileSystem::new(vec![DIR]);
+    let item_path = PathBuf::from(format!("{DIR}/id-colon"));
+    fs.set_read_data(item_path.clone(), b"abc".to_vec());
+    let document = format_document(
+        ChecksumFormat::Sha256,
+        &[(name.to_string(), hex(HashAlgorithm::Sha256, b"abc"))],
     );
     fs.set_read_data(path("sums.sha256"), document.as_bytes().to_vec());
     fs.set_directory_listing(
