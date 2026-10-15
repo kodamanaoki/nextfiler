@@ -1352,6 +1352,54 @@ pub fn split_transfer_mode(source_tab_count: usize) -> TransferMode {
     }
 }
 
+/// スクリーン座標 `screen_pt` が 2 ペイン化の落とし先（#1497）なら、新しいペインが現れる
+/// 範囲（スクリーン座標）を返す。目印の掲載（`AppMessage::TabSplitHover`）と実行
+/// （`AppMessage::TabDroppedToSplit`）は**ここだけを見る**——別々に書くと「目印が出たのに
+/// 離しても何も起きない」が静かに生まれる（[`transfer_availability`] と同じ設計）。
+///
+/// 単一ペインのときだけ。区域と範囲は `MainWindowLayout::split_drop_zone` /
+/// `split_preview_rect`（配置と同じ数 `pane_content_rect` から引く）。
+pub fn split_drop_preview(
+    state: &WindowState,
+    window: HWND,
+    screen_pt: windows::Win32::Foundation::POINT,
+) -> Option<windows::Win32::Foundation::RECT> {
+    use crate::presentation::windows::main_window_layout::MainWindowLayout;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+
+    if state.ui.pane_manager.panes.len() != 1 || window.0.is_null() {
+        return None;
+    }
+    let area = state.ui.layout_state.pane_content_rect;
+    let mut pt = screen_pt;
+    unsafe {
+        let _ = ScreenToClient(window, &mut pt);
+    }
+    if !MainWindowLayout::split_drop_zone(area, pt) {
+        return None;
+    }
+    let rect = MainWindowLayout::split_preview_rect(area, state.ui.layout_state.pane_splitter_pos);
+    let mut top_left = POINT {
+        x: rect.left,
+        y: rect.top,
+    };
+    let mut bottom_right = POINT {
+        x: rect.right,
+        y: rect.bottom,
+    };
+    unsafe {
+        let _ = ClientToScreen(window, &mut top_left);
+        let _ = ClientToScreen(window, &mut bottom_right);
+    }
+    Some(windows::Win32::Foundation::RECT {
+        left: top_left.x,
+        top: top_left.y,
+        right: bottom_right.x,
+        bottom: bottom_right.y,
+    })
+}
+
 /// 単一ペインの `from_pane` の `tab_index` のタブで 2 ペイン目を作り、そこへ運ぶ（#1497）。
 ///
 /// タブドラッグの右端ドロップ（`AppMessage::TabDroppedToSplit`）の合流点。手順:

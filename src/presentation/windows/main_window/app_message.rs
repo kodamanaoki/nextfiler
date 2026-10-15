@@ -332,6 +332,28 @@ pub enum AppMessage {
         to_pane: usize,
         target: crate::presentation::components::tab_control::TabDropTarget,
     },
+    /// タブバーのタブが帯の外（一覧の上）を運ばれている（#1497）。`screen_pt` はスクリーン座標。
+    ///
+    /// 2 ペイン化の落とし先（単一ペインで、一覧の右端 1/4）なら親は新しいペインの範囲に目印
+    /// （`split_drop_overlay`）を出して `LRESULT(1)` を返し、そうでなければ目印を消して
+    /// `LRESULT(0)` を返す。判定は [`tab_ops::split_drop_preview`] の 1 か所。
+    ///
+    /// [`tab_ops::split_drop_preview`]: crate::presentation::keyboard::tab_ops::split_drop_preview
+    TabSplitHover {
+        screen_pt: windows::Win32::Foundation::POINT,
+    },
+    /// タブバーのタブが一覧の右端（2 ペイン化の落とし先）で離された（#1497）。
+    ///
+    /// 親は `screen_pt` で落とし先を判定し直し、当たっていれば
+    /// [`tab_ops::split_tab_to_new_pane`] で 2 ペイン目を作ってそこへ運ぶ。
+    ///
+    /// [`tab_ops::split_tab_to_new_pane`]:
+    ///     crate::presentation::keyboard::tab_ops::split_tab_to_new_pane
+    TabDroppedToSplit {
+        from_pane: usize,
+        tab_index: usize,
+        screen_pt: windows::Win32::Foundation::POINT,
+    },
     /// コマンドバーの「…」が押された（#677）。`(x, y)` はメニューを出す画面座標。
     /// メニューの構築には i18n とコマンド可否が要るため、バーではなく親側で組み立てる。
     ShowCommandOverflow {
@@ -1257,7 +1279,7 @@ pub fn try_post_app_message(hwnd: HWND, msg: AppMessage) -> Result<(), AppMessag
 ///
 /// 同期配送のため受信 wnd_proc が単一の `from_lparam` で回収する。宛先（親ウィンドウ）が常に
 /// 有効な子ウィンドウ起点の同期メッセージ（CloseTab / TabSelected / NewTab / TabReordered /
-/// TabDroppedOnPane /
+/// TabDroppedOnPane / TabSplitHover / TabDroppedToSplit /
 /// TabDragHoverSwitch /
 /// ShowCommandOverflow / BreadcrumbSegmentClicked / BreadcrumbEditRequested）専用。
 /// パンくずの `BreadcrumbFlyoutRequested`（#825）と `BreadcrumbContextMenuRequested`（#1714）は

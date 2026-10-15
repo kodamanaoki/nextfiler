@@ -1220,6 +1220,7 @@ mod tests {
             dx: 60,
             pointer_x: 65,
             cross: None,
+            split: false,
         });
 
         event_handler::handle_capture_changed(&mut tc.state, HWND(std::ptr::null_mut()));
@@ -1264,6 +1265,7 @@ mod tests {
                 dx: 60,
                 pointer_x: 65,
                 cross: None,
+                split: false,
             });
 
             match change {
@@ -1291,6 +1293,7 @@ mod tests {
             dx: 200,
             pointer_x: 205,
             cross: None,
+            split: false,
         });
 
         tc.move_tab(0, 2);
@@ -2159,6 +2162,7 @@ mod tests {
             dx: 400,
             pointer_x: tc.state.geometry.viewport_right + 20,
             cross: None,
+            split: false,
         });
         event_handler::sync_drag_scroll_timer(&mut tc.state, tc.handle);
         assert!(tc.state.drag_scroll_timer, "前提: 窓の外なら送る");
@@ -2189,6 +2193,7 @@ mod tests {
                     bar: HWND(std::ptr::null_mut()),
                     target: TabDropTarget::NewTab,
                 }),
+                split: false,
             });
             match cancel {
                 "capture" => {
@@ -2209,8 +2214,14 @@ mod tests {
                 bar: HWND(std::ptr::null_mut()),
                 target: TabDropTarget::Slot(2),
             }),
+            // 一覧の右端の目印（#1497）も同じ経路で畳む。
+            split: true,
         });
         event_handler::abandon_cross_drag(&mut state);
+        assert!(
+            !state.drag.as_ref().unwrap().split,
+            "2 ペイン化の落とし先が残った"
+        );
         assert!(
             state.drag.as_ref().unwrap().cross.is_none(),
             "運搬先が残った"

@@ -388,6 +388,42 @@ impl MainWindowLayout {
                 list_height,
             );
         }
+        // タブを右端へ運んで 2 ペイン化する落とし先（#1497）。ペインの配置
+        // （`SinglePaneLayout` / `DualPaneLayout`）と同じく、タブ帯の高さぶん下げた面。
+        let tab_height = state.ui.theme_state.theme.scale(layout::TAB_CONTROL_HEIGHT);
+        state.ui.layout_state.pane_content_rect = RECT {
+            left: split.content_x,
+            top: list_y + tab_height,
+            right: split.content_x + split.content_width,
+            bottom: (list_y + list_height).max(list_y + tab_height),
+        };
+    }
+
+    /// タブを運んできた点 `pt`（クライアント座標）が、2 ペイン化の落とし先（#1497）か。
+    ///
+    /// 一覧面 `area` の**右端 1/4**。新しいペインは必ず右に出る（ペインの左右は ID で固定）ので
+    /// 右端だけを受ける。幅を半分にしないのは、並べ替えのつもりで帯から下へ滑らせただけの
+    /// ドラッグをペイン化に取らないため。
+    pub(crate) fn split_drop_zone(area: RECT, pt: windows::Win32::Foundation::POINT) -> bool {
+        let width = area.right - area.left;
+        if width <= 0 || area.bottom <= area.top {
+            return false;
+        }
+        let zone_left = area.right - width / 4;
+        (zone_left..area.right).contains(&pt.x) && (area.top..area.bottom).contains(&pt.y)
+    }
+
+    /// 2 ペイン化したときに新しい（右の）ペインが占める範囲（#1497 の目印）。境界は
+    /// [`ContentSplit::pane_split_x`] と同じ式で、`area` は [`LayoutState::pane_content_rect`]。
+    ///
+    /// [`LayoutState::pane_content_rect`]:
+    ///     crate::presentation::windows::window_state::LayoutState::pane_content_rect
+    pub(crate) fn split_preview_rect(area: RECT, pane_splitter_pos: f32) -> RECT {
+        let width = (area.right - area.left).max(0);
+        RECT {
+            left: area.left + (pane_splitter_pos * width as f32) as i32,
+            ..area
+        }
     }
 
     unsafe fn layout_panes(
@@ -596,6 +632,60 @@ fn breadcrumb_height(ab_height: i32, combo_visible: Option<i32>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn area() -> RECT {
+        RECT {
+            left: 100,
+            top: 50,
+            right: 500,
+            bottom: 450,
+        }
+    }
+
+    fn pt(x: i32, y: i32) -> windows::Win32::Foundation::POINT {
+        windows::Win32::Foundation::POINT { x, y }
+    }
+
+    /// 落とし先は一覧面の右端 1/4 だけ（#1497）。左 3/4・面の外・タブ帯の高さ（面の上）は
+    /// 受けない。
+    #[test]
+    fn split_drop_zone_accepts_only_the_right_quarter() {
+        // 幅 400 の 1/4 = 100 → x は 400..500。
+        assert!(MainWindowLayout::split_drop_zone(area(), pt(400, 60)));
+        assert!(MainWindowLayout::split_drop_zone(area(), pt(499, 449)));
+        assert!(!MainWindowLayout::split_drop_zone(area(), pt(399, 200)));
+        assert!(!MainWindowLayout::split_drop_zone(area(), pt(500, 200)));
+        assert!(!MainWindowLayout::split_drop_zone(area(), pt(450, 49)));
+        assert!(!MainWindowLayout::split_drop_zone(area(), pt(450, 450)));
+        assert!(!MainWindowLayout::split_drop_zone(
+            RECT::default(),
+            pt(0, 0)
+        ));
+    }
+
+    /// 目印は 2 ペイン時のペイン境界（`pane_split_x` と同じ式）から右端まで。
+    #[test]
+    fn split_preview_rect_starts_at_pane_split() {
+        let rect = MainWindowLayout::split_preview_rect(area(), 0.5);
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (300, 50, 500, 450)
+        );
+        let split = ContentSplit::new(400, 0, 0, false, 0.0);
+        assert_eq!(
+            MainWindowLayout::split_preview_rect(
+                RECT {
+                    left: split.content_x,
+                    right: split.content_x + split.content_width,
+                    ..area()
+                },
+                0.37
+            )
+            .left,
+            split.pane_split_x(0.37),
+            "ペイン境界と同じ式であるべき"
+        );
+    }
 
     #[test]
     fn breadcrumb_height_follows_the_combobox_visible_height() {

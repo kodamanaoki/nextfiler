@@ -28,6 +28,12 @@ pub struct LayoutState {
     /// システムバックドロップの受理可否から決め、親 WM_PAINT の帯クリアと子 renderer の
     /// グラス描画切替に使う。非対応 OS では false のまま＝従来の不透明帯。
     pub header_mica_active: bool,
+    /// ペインの一覧面（タブ帯の下、ツリー・プレビューを除く）全体の矩形。メインウィンドウの
+    /// クライアント座標で、`MainWindowLayout::layout` が配置のたびに書く。
+    ///
+    /// タブを一覧の右端へ運んで 2 ペイン化する（#1497）ときの落とし先の判定と目印の範囲に使う。
+    /// 配置と同じ数から引かないと、目印と実際に現れるペインがずれる。
+    pub pane_content_rect: windows::Win32::Foundation::RECT,
     /// プレビューペイン（#795）の表示状態。既定 OFF。`IDM_VIEW_PREVIEW` でトグルする。
     /// 非永続（#796 で幅/ON-OFF を WindowConfig へ永続化する器へ移す）。
     pub preview_visible: bool,
@@ -287,6 +293,7 @@ impl Default for LayoutState {
             show_status_bar: true,
             last_focused_pane: FocusedPane::ListView,
             header_mica_active: false,
+            pane_content_rect: windows::Win32::Foundation::RECT::default(),
             preview_visible: false,
             // 96 DPI 論理ピクセルでの既定幅（Explorer のプレビュー相当）。
             preview_width_px: 320,
