@@ -15,9 +15,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{
     ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_TEXT, LVCF_WIDTH,
-    LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_GETCOLUMNWIDTH, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
-    LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, WC_LISTVIEWW,
+    LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_GETCOLUMNWIDTH, LVM_GETSTRINGWIDTHW, LVM_INSERTCOLUMNW,
+    LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -273,9 +273,6 @@ fn initial_width(column: Column, has_source: bool) -> i32 {
 /// `LVSCW_AUTOSIZE`（`windows` クレートが定数を公開していない）。
 const LVSCW_AUTOSIZE: isize = -1;
 
-/// `LVSCW_AUTOSIZE_USEHEADER`（同上）。見出しと中身の広い方に合わせる。
-const LVSCW_AUTOSIZE_USEHEADER: isize = -2;
-
 /// 詰め直した列に足す余白（96 DPI 基準）。比例フォントで行ごとに実幅が違うのを吸収する
 /// （file_verify_dialog の実機で、ちょうどの幅では 1 行だけ省略記号になった）。
 const COLUMN_SLACK: i32 = 12;
@@ -428,20 +425,31 @@ impl DialogState {
         }
         let dpi = self.dpi;
         unsafe {
-            let measure = |index: usize, mode: isize| -> isize {
+            // `LVSCW_AUTOSIZE` は見出しを見ない。中身が短い列（`a.md5` だけの「チェックサム」、
+            // MD5 だけの「Algorithm」）で見出しが省略記号になるので、見出しの文字幅も下限にする。
+            // `LVSCW_AUTOSIZE_USEHEADER` は使えない——最後の列（方式）では窓の残り幅まで伸ばし、
+            // ファイル列へ回す分を奪う（150% の実機で方式列が 350px になった）。
+            let fit = |index: usize| -> isize {
                 SendMessageW(
                     lv,
                     LVM_SETCOLUMNWIDTH,
                     Some(WPARAM(index)),
-                    Some(LPARAM(mode)),
+                    Some(LPARAM(LVSCW_AUTOSIZE)),
                 );
-                SendMessageW(lv, LVM_GETCOLUMNWIDTH, Some(WPARAM(index)), Some(LPARAM(0))).0
-            };
-            // `LVSCW_AUTOSIZE` は見出しを見ない。中身が短い列（`a.md5` だけの「チェックサム」、
-            // MD5 だけの「Algorithm」）で見出しが省略記号になるので、見出しの幅も下限にする。
-            let fit = |index: usize| -> isize {
-                let content = measure(index, LVSCW_AUTOSIZE) + s(COLUMN_SLACK, dpi) as isize;
-                let width = content.max(measure(index, LVSCW_AUTOSIZE_USEHEADER));
+                let content =
+                    SendMessageW(lv, LVM_GETCOLUMNWIDTH, Some(WPARAM(index)), Some(LPARAM(0))).0;
+                let header: Vec<u16> = column_header(self.columns[index])
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let header_w = SendMessageW(
+                    lv,
+                    LVM_GETSTRINGWIDTHW,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(header.as_ptr() as isize)),
+                )
+                .0;
+                let width = content.max(header_w) + s(COLUMN_SLACK, dpi) as isize;
                 SendMessageW(
                     lv,
                     LVM_SETCOLUMNWIDTH,
