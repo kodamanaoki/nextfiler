@@ -24,6 +24,7 @@ mod elevation_probe;
 mod extract_nas_probe;
 pub mod extract_output;
 pub mod link;
+mod ntfs_attributes;
 pub mod progress_sink;
 pub mod query;
 pub mod resource_key;

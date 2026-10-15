@@ -1,0 +1,260 @@
+//! NTFS 固有の属性（圧縮 `C` / 暗号化 `E`）の変更（#1464）。
+//!
+//! `SetFileAttributesW` に `FILE_ATTRIBUTE_COMPRESSED` / `FILE_ATTRIBUTE_ENCRYPTED` を渡しても
+//! **成功を返して何も変わらない**（実機で測った挙動で、文書化された契約ではない）。実際に
+//! 変えるには圧縮は `FSCTL_SET_COMPRESSION`、暗号化は `EncryptFileW` / `DecryptFileW` を
+//! 呼ぶ必要がある。そのため「何をどの順で行うか」を純粋関数 [`plan_steps`] に切り出し、
+//! [`apply`] がそれを順に実行する。
+//!
+//! - 圧縮と暗号化は同時に付けられない（`C` と `E` の両方を含む指定は拒否する）。
+//! - 読み取り専用ファイルは書き込みアクセスで開けないことがあるため、`C` / `E` を変えるときは
+//!   先頭で `R` を外し、最後の `SetAttrs(new)` で戻す。
+//! - `EncryptFileW` は圧縮済みファイルを自分で解凍してから暗号化するので、圧縮解除は挟まない。
+//! - 非対応のボリューム（FAT / SMB 等）や Windows Home の暗号化は
+//!   `ERROR_INVALID_FUNCTION`(1) / `ERROR_NOT_SUPPORTED`(50) で失敗する → [`AppError::Unsupported`]。
+
+use crate::domain::error::AppError;
+use std::io;
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE};
+use windows::Win32::Storage::FileSystem::{
+    COMPRESSION_FORMAT_DEFAULT, COMPRESSION_FORMAT_NONE, CreateFileW, DecryptFileW, EncryptFileW,
+    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SetFileAttributesW,
+};
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Ioctl::FSCTL_SET_COMPRESSION;
+use windows::core::PCWSTR;
+
+const COMPRESSED: u32 = FILE_ATTRIBUTE_COMPRESSED.0;
+const ENCRYPTED: u32 = FILE_ATTRIBUTE_ENCRYPTED.0;
+const READONLY: u32 = FILE_ATTRIBUTE_READONLY.0;
+const REPARSE_POINT: u32 = FILE_ATTRIBUTE_REPARSE_POINT.0;
+
+/// `ERROR_INVALID_FUNCTION`。圧縮に対応しないボリュームの FSCTL が返す。
+const ERROR_INVALID_FUNCTION: u32 = 1;
+/// `ERROR_NOT_SUPPORTED`。暗号化に対応しない SKU / ボリュームが返す。
+const ERROR_NOT_SUPPORTED: u32 = 50;
+
+/// [`plan_steps`] が返す 1 手。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Step {
+    /// `SetFileAttributesW` で属性を書く（`C` / `E` ビットは OS が無視する）。
+    SetAttrs(u32),
+    /// `DecryptFileW`。
+    Decrypt,
+    /// `EncryptFileW`。
+    Encrypt,
+    /// `FSCTL_SET_COMPRESSION`（`true` で圧縮、`false` で解除）。
+    Compress(bool),
+}
+
+/// 現在の属性 `cur` から `new` へ変えるための手順を組む（純粋関数）。
+pub(super) fn plan_steps(cur: u32, new: u32) -> Result<Vec<Step>, AppError> {
+    if new & COMPRESSED != 0 && new & ENCRYPTED != 0 {
+        return Err(AppError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "compression and encryption cannot be set at the same time",
+        )));
+    }
+    if (cur ^ new) & (COMPRESSED | ENCRYPTED) == 0 {
+        return Ok(vec![Step::SetAttrs(new)]);
+    }
+    // リンク（シンボリックリンク / ジャンクション）は拒否する。`CreateFileW` も `EncryptFileW` も
+    // リンク先の実体を開くので、リンク自体を対象にする属性・日時変更の方針（#1402）と食い違い、
+    // 一覧に出ているのとは別の項目を圧縮・暗号化してしまう。
+    if cur & REPARSE_POINT != 0 {
+        return Err(AppError::Unsupported);
+    }
+
+    let mut steps = Vec::new();
+    if cur & READONLY != 0 {
+        steps.push(Step::SetAttrs(cur & !READONLY));
+    }
+    let cur_e = cur & ENCRYPTED != 0;
+    let new_e = new & ENCRYPTED != 0;
+    if cur_e && !new_e {
+        steps.push(Step::Decrypt);
+    }
+    if !new_e && (cur & COMPRESSED) != (new & COMPRESSED) {
+        steps.push(Step::Compress(new & COMPRESSED != 0));
+    }
+    if !cur_e && new_e {
+        steps.push(Step::Encrypt);
+    }
+    steps.push(Step::SetAttrs(new));
+    Ok(steps)
+}
+
+/// Win32 エラーコードが「この環境では非対応」を意味するなら [`AppError::Unsupported`] に写し、
+/// それ以外は `err` をそのまま包む。
+fn map_win32_error(code: u32, err: io::Error) -> AppError {
+    match code {
+        ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED => AppError::Unsupported,
+        _ => AppError::Io(err),
+    }
+}
+
+fn map_windows_error(e: windows::core::Error) -> AppError {
+    // HRESULT_FROM_WIN32 の下位 16 bit が Win32 エラーコード。
+    let code = (e.code().0 as u32) & 0xFFFF;
+    map_win32_error(code, e.into())
+}
+
+fn set_compression(path_wide: &[u16], compress: bool) -> Result<(), AppError> {
+    // FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES 相当。
+    let access = GENERIC_READ.0 | GENERIC_WRITE.0;
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path_wide.as_ptr()),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .map_err(map_windows_error)?;
+
+    let format: u16 = if compress {
+        COMPRESSION_FORMAT_DEFAULT.0
+    } else {
+        COMPRESSION_FORMAT_NONE.0
+    };
+    let mut returned = 0u32;
+    let outcome = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_COMPRESSION,
+            Some(&format as *const u16 as *const core::ffi::c_void),
+            std::mem::size_of::<u16>() as u32,
+            None,
+            0,
+            Some(&mut returned),
+            None,
+        )
+    };
+    // SAFETY: `handle` は直前の `CreateFileW` が返した有効なハンドルで、以後使わない。
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    outcome.map_err(map_windows_error)
+}
+
+fn run_step(path_wide: &[u16], step: Step) -> Result<(), AppError> {
+    let pcw = PCWSTR(path_wide.as_ptr());
+    match step {
+        Step::SetAttrs(a) => unsafe { SetFileAttributesW(pcw, FILE_FLAGS_AND_ATTRIBUTES(a)) }
+            .map_err(|e| AppError::Io(e.into())),
+        Step::Decrypt => unsafe { DecryptFileW(pcw, None) }.map_err(map_windows_error),
+        Step::Encrypt => unsafe { EncryptFileW(pcw) }.map_err(map_windows_error),
+        Step::Compress(on) => set_compression(path_wide, on),
+    }
+}
+
+/// `cur` から `new` へ属性を変える。途中で失敗したら、先頭で `R` を外していた場合に限り
+/// best-effort で `cur` へ戻して元のエラーを返す。
+pub(super) fn apply(path_wide: &[u16], cur: u32, new: u32) -> Result<(), AppError> {
+    let steps = plan_steps(cur, new)?;
+    let cleared_readonly = steps.len() > 1 && cur & READONLY != 0;
+    for step in steps {
+        if let Err(e) = run_step(path_wide, step) {
+            if cleared_readonly {
+                let _ = run_step(path_wide, Step::SetAttrs(cur));
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const R: u32 = READONLY;
+    const H: u32 = 0x2;
+    const A: u32 = 0x20;
+    const N: u32 = 0x2000;
+
+    #[test]
+    fn plan_compress_readonly_clears_and_restores_r() {
+        let steps = plan_steps(R | A, R | A | COMPRESSED).unwrap();
+        assert_eq!(
+            steps,
+            vec![
+                Step::SetAttrs(A),
+                Step::Compress(true),
+                Step::SetAttrs(R | A | COMPRESSED)
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_encrypt_from_compressed_skips_fsctl() {
+        let steps = plan_steps(COMPRESSED, ENCRYPTED).unwrap();
+        assert_eq!(steps, vec![Step::Encrypt, Step::SetAttrs(ENCRYPTED)]);
+        assert!(!steps.contains(&Step::Compress(false)));
+    }
+
+    #[test]
+    fn plan_compress_from_encrypted_decrypts_first() {
+        let steps = plan_steps(ENCRYPTED, COMPRESSED).unwrap();
+        assert_eq!(
+            steps,
+            vec![
+                Step::Decrypt,
+                Step::Compress(true),
+                Step::SetAttrs(COMPRESSED)
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_rejects_both_c_and_e() {
+        assert!(plan_steps(0, COMPRESSED | ENCRYPTED).is_err());
+    }
+
+    #[test]
+    fn plan_rhsa_only_has_no_ntfs_step() {
+        let new = R | H | A | N;
+        assert_eq!(plan_steps(0, new).unwrap(), vec![Step::SetAttrs(new)]);
+        // cur に C があり、new にも C が残る場合。
+        let new = COMPRESSED | H | N;
+        assert_eq!(
+            plan_steps(COMPRESSED | A, new).unwrap(),
+            vec![Step::SetAttrs(new)]
+        );
+        // 0 は NORMAL 扱いの全クリアとしてそのまま渡る。
+        assert_eq!(plan_steps(A, 0).unwrap(), vec![Step::SetAttrs(0)]);
+    }
+
+    #[test]
+    fn plan_rejects_ntfs_change_on_reparse_point() {
+        let link = REPARSE_POINT | A;
+        assert!(matches!(
+            plan_steps(link, link | COMPRESSED),
+            Err(AppError::Unsupported)
+        ));
+        assert!(matches!(
+            plan_steps(link, link | ENCRYPTED),
+            Err(AppError::Unsupported)
+        ));
+        // C / E に触れない変更はリンクでも通常どおり。
+        assert_eq!(
+            plan_steps(link, link | H).unwrap(),
+            vec![Step::SetAttrs(link | H)]
+        );
+    }
+
+    #[test]
+    fn map_unsupported_errors() {
+        for code in [1u32, 50] {
+            let e = map_win32_error(code, io::Error::from_raw_os_error(code as i32));
+            assert!(matches!(e, AppError::Unsupported), "code {code}: {e:?}");
+        }
+        let e = map_win32_error(5, io::Error::from_raw_os_error(5));
+        assert!(matches!(e, AppError::Io(ref io) if io.raw_os_error() == Some(5)));
+    }
+}
