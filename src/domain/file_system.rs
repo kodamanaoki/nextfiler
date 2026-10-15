@@ -3223,6 +3223,22 @@ pub trait WritableFileSystem: Send + Sync {
     /// Set file attributes
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError>;
 
+    /// `mask` に立っているビットだけを `attributes` の値にし、それ以外のビットは呼んだ時点の
+    /// 実際の属性を保つ。一覧や Undo 記録の値が古くても、操作が触らなかった属性
+    /// （圧縮・暗号化など、変えると実処理が走るもの）を書き換えないため（#1464）。
+    ///
+    /// 既定は [`set_attributes`](Self::set_attributes) へ委ねる。属性ビットを持たない FS は
+    /// 今までどおり。
+    fn set_attributes_masked(
+        &self,
+        path: &Path,
+        attributes: u32,
+        mask: u32,
+    ) -> Result<(), AppError> {
+        let _ = mask;
+        self.set_attributes(path, attributes)
+    }
+
     /// この FS がタイムスタンプ変更をどこまで受け付けるか（#939）。
     ///
     /// 既定は [`TimestampSupport::None`]（非対応）。一括タイムスタンプ変更ダイアログの

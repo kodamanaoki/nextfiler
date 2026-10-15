@@ -3828,7 +3828,7 @@ fn exclusive_create_declaration_matches_create_file() {
 
 // ---- #1464 圧縮 / 暗号化 / 非インデックスの属性変更 ----
 
-mod ntfs_attribute_tests {
+pub(super) mod ntfs_attribute_tests {
     use super::*;
     use crate::domain::error::AppError;
     use std::os::windows::fs::MetadataExt;
@@ -3842,13 +3842,40 @@ mod ntfs_attribute_tests {
         std::fs::metadata(path).expect("metadata").file_attributes()
     }
 
-    /// 圧縮に対応しない一時ディレクトリならログを出して `true`（テストを飛ばす）。
-    fn skip_if_unsupported(r: &Result<(), AppError>, what: &str) -> bool {
-        if matches!(r, Err(AppError::Unsupported)) {
-            eprintln!("skip {what}: 一時ディレクトリのボリュームが圧縮に対応しない");
-            return true;
+    /// `path` のボリュームが圧縮（`FILE_FILE_COMPRESSION`）を報告するか。報告しないときだけ
+    /// ログを出して `false`（テストを飛ばす）。報告するなら `true` で、以降の `Unsupported` は
+    /// 退行として失敗させる——黙って緑にしない。
+    pub(in crate::infrastructure::local_filesystem) fn compression_available(
+        path: &Path,
+        what: &str,
+    ) -> bool {
+        use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+        use windows::core::PCWSTR;
+        const FILE_FILE_COMPRESSION: u32 = 0x10;
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut root = vec![0u16; 261];
+        // SAFETY: `wide` は NUL 終端、`root` は書き込み先の可変バッファ。
+        let got_root = unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut root) }.is_ok();
+        let mut flags = 0u32;
+        let supported = got_root
+            // SAFETY: `root` は `GetVolumePathNameW` が NUL 終端で書いたパス。
+            && unsafe {
+                GetVolumeInformationW(
+                    PCWSTR(root.as_ptr()),
+                    None,
+                    None,
+                    None,
+                    Some(&mut flags),
+                    None,
+                )
+            }
+            .is_ok()
+            && flags & FILE_FILE_COMPRESSION != 0;
+        if !supported {
+            eprintln!("skip {what}: 一時ディレクトリのボリュームが圧縮を報告しない");
         }
-        false
+        supported
     }
 
     #[test]
@@ -3859,14 +3886,13 @@ mod ntfs_attribute_tests {
         let dir = tmp.path().join("sub");
         std::fs::create_dir(&dir).expect("mkdir");
         let fs = LocalFileSystem::new();
+        if !compression_available(tmp.path(), "compress") {
+            return;
+        }
 
         for target in [&file, &dir] {
             let cur = attrs(target);
-            let r = fs.set_attributes(target, cur | C);
-            if skip_if_unsupported(&r, "compress") {
-                return;
-            }
-            r.expect("compress");
+            fs.set_attributes(target, cur | C).expect("compress");
             assert_eq!(attrs(target) & C, C, "{target:?} に C が立つ");
             let cur = attrs(target);
             fs.set_attributes(target, cur & !C).expect("decompress");
@@ -3880,15 +3906,14 @@ mod ntfs_attribute_tests {
         let file = tmp.path().join("ro.txt");
         std::fs::write(&file, vec![b'b'; 32 * 1024]).expect("write");
         let fs = LocalFileSystem::new();
+        if !compression_available(tmp.path(), "compress readonly") {
+            return;
+        }
         let base = attrs(&file);
         fs.set_attributes(&file, base | R).expect("readonly");
 
-        let r = fs.set_attributes(&file, attrs(&file) | C);
-        if skip_if_unsupported(&r, "compress readonly") {
-            fs.set_attributes(&file, base).expect("cleanup");
-            return;
-        }
-        r.expect("compress readonly");
+        fs.set_attributes(&file, attrs(&file) | C)
+            .expect("compress readonly");
         let a = attrs(&file);
         assert_eq!(a & (R | C), R | C, "R と C が両方立つ: {a:#x}");
         // 後始末（読み取り専用だと TempDir の削除が失敗しうる）。
@@ -3908,6 +3933,52 @@ mod ntfs_attribute_tests {
         assert_eq!(attrs(&file) & N, 0);
     }
 
+    /// mask の外のビット（圧縮 C）は、渡した値が 0 でも実際の属性のまま残る（#1464）。
+    /// 退行（mask の外を値どおり 0 にして解凍する）で C が消えて落ちる。
+    #[test]
+    fn set_attributes_masked_keeps_bits_outside_mask() {
+        const H: u32 = 0x2;
+        let tmp = TempDir::new().expect("tempdir");
+        let file = tmp.path().join("m.txt");
+        std::fs::write(&file, vec![b'c'; 64 * 1024]).expect("write");
+        let fs = LocalFileSystem::new();
+        if !compression_available(tmp.path(), "masked keeps compressed") {
+            return;
+        }
+        fs.set_attributes(&file, attrs(&file) | C)
+            .expect("compress");
+        assert_eq!(attrs(&file) & C, C, "前提: C が立っている");
+
+        // 古い値（C 無し）+ H を、mask=H で適用する。
+        let stale = attrs(&file) & !C;
+        fs.set_attributes_masked(&file, stale | H, H)
+            .expect("masked");
+        let a = attrs(&file);
+        assert_eq!(a & C, C, "mask の外の C が残る: {a:#x}");
+        assert_eq!(a & H, H, "H が付く: {a:#x}");
+
+        fs.set_attributes_masked(&file, 0, H | C).expect("cleanup");
+    }
+
+    /// mask のビットだけが外れ、他（読み取り専用 R）は残る。
+    #[test]
+    fn set_attributes_masked_clears_only_masked_bit() {
+        const H: u32 = 0x2;
+        let tmp = TempDir::new().expect("tempdir");
+        let file = tmp.path().join("hr.txt");
+        std::fs::write(&file, b"x").expect("write");
+        let fs = LocalFileSystem::new();
+        fs.set_attributes(&file, attrs(&file) | H | R).expect("H|R");
+
+        fs.set_attributes_masked(&file, 0, H).expect("clear H");
+        let a = attrs(&file);
+        assert_eq!(a & H, 0, "H が外れる: {a:#x}");
+        assert_eq!(a & R, R, "R は残る: {a:#x}");
+
+        fs.set_attributes(&file, a & !R).expect("cleanup");
+    }
+
+    #[ignore = "EncryptFileW は初回にユーザーの証明書ストアへ EFS 証明書を自動生成し、実行環境を恒久的に変えるため手動実行のみ"]
     #[test]
     fn set_attributes_encrypt_ok_or_unsupported() {
         let tmp = TempDir::new().expect("tempdir");

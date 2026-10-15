@@ -96,9 +96,13 @@ fn map_win32_error(code: u32, err: io::Error) -> AppError {
 }
 
 fn map_windows_error(e: windows::core::Error) -> AppError {
-    // HRESULT_FROM_WIN32 の下位 16 bit が Win32 エラーコード。
-    let code = (e.code().0 as u32) & 0xFFFF;
-    map_win32_error(code, e.into())
+    // FACILITY_WIN32 の HRESULT だけが Win32 コードへ戻る（`raw_os_error` が None なら
+    // Win32 由来でないので、下位 16 bit を誤って Win32 コードとみなさず `Io` のまま返す）。
+    let err = io::Error::from(e);
+    match err.raw_os_error() {
+        Some(code) => map_win32_error(code as u32, err),
+        None => AppError::Io(err),
+    }
 }
 
 fn set_compression(path_wide: &[u16], compress: bool) -> Result<(), AppError> {

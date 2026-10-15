@@ -80,13 +80,34 @@ pub struct LinkRecordItem {
     pub identity: Option<crate::domain::link::LinkIdentity>,
 }
 
-/// 属性一括変更（#939）の 1 項目。旧値 = Undo、新値 = Redo に使う。いずれも「設定する完全な
-/// 属性 u32」で、ジョブは絶対値を書くだけ。
+/// 属性一括変更（#939）の 1 項目。旧値 = Undo、新値 = Redo に使う。ジョブへは
+/// `old ^ new`（この操作が変えたビット）を mask として渡し、そのビットだけ戻す／付け直す
+/// （#1464）。mask の外は適用時点の実際の属性が残る。
 #[derive(Clone)]
 pub struct AttrChangeItem {
     pub path: PathBuf,
     pub old_attributes: u32,
     pub new_attributes: u32,
+}
+
+impl AttrChangeItem {
+    /// Undo 用のジョブ entry `(パス, 値, mask)`: 変えたビットだけ旧値へ戻す。
+    pub fn undo_entry(&self) -> (PathBuf, u32, u32) {
+        (
+            self.path.clone(),
+            self.old_attributes,
+            self.old_attributes ^ self.new_attributes,
+        )
+    }
+
+    /// Redo 用のジョブ entry `(パス, 値, mask)`: 変えたビットだけ新値へ付け直す。
+    pub fn redo_entry(&self) -> (PathBuf, u32, u32) {
+        (
+            self.path.clone(),
+            self.new_attributes,
+            self.old_attributes ^ self.new_attributes,
+        )
+    }
 }
 
 /// タイムスタンプ一括変更（#939）の 1 項目。`new` は変更する種別のみ `Some`、`old` は同じ種別の
@@ -4224,12 +4245,9 @@ impl UndoController {
                 fs.clone(),
                 hwnd,
             ),
-            // 属性一括変更の Undo: 各項目を旧属性へ絶対値設定する（#939）。
+            // 属性一括変更の Undo: その操作が変えたビットだけ旧属性へ戻す（#939 / #1464）。
             OperationRecord::SetAttributes { fs, items } => {
-                let entries = items
-                    .iter()
-                    .map(|i| (i.path.clone(), i.old_attributes))
-                    .collect();
+                let entries = items.iter().map(AttrChangeItem::undo_entry).collect();
                 jm.request_change_attributes(entries, fs.clone())
             }
             // タイムスタンプ一括変更の Undo: 各項目を旧日時（変更した種別のみ）へ戻す（#939）。
@@ -4396,12 +4414,9 @@ impl UndoController {
                 fs.clone(),
                 hwnd,
             ),
-            // 属性一括変更の Redo: 各項目を新属性へ絶対値設定する（#939）。
+            // 属性一括変更の Redo: その操作が変えたビットだけ付け直す（#939 / #1464）。
             OperationRecord::SetAttributes { fs, items } => {
-                let entries = items
-                    .iter()
-                    .map(|i| (i.path.clone(), i.new_attributes))
-                    .collect();
+                let entries = items.iter().map(AttrChangeItem::redo_entry).collect();
                 jm.request_change_attributes(entries, fs.clone())
             }
             // タイムスタンプ一括変更の Redo: 各項目を新日時（変更した種別のみ）へ設定する（#939）。
@@ -12510,6 +12525,21 @@ mod tests {
             old_attributes: old,
             new_attributes: new,
         }
+    }
+
+    /// Undo/Redo は `old ^ new`（変えたビット）を mask にしてジョブを組む（#1464）。
+    /// mask の外（例: 外部で後から付いた暗号化 E）を古い記録の値で上書きしないため。
+    #[test]
+    fn attr_undo_redo_entries_carry_changed_bits_as_mask() {
+        const H: u32 = 0x2;
+        const E: u32 = 0x4000;
+        // 隠しを付けた操作（旧: 0 → 新: H）。
+        let it = attr_item("C:\\a.txt", 0, H);
+        assert_eq!(it.undo_entry(), (PathBuf::from("C:\\a.txt"), 0, H));
+        assert_eq!(it.redo_entry(), (PathBuf::from("C:\\a.txt"), H, H));
+        // E は触っていないので mask に入らない。
+        assert_eq!(it.undo_entry().2 & E, 0);
+        assert_eq!(it.redo_entry().2 & E, 0);
     }
 
     /// 属性は対象が空でなければ可逆。タイムスタンプ側（#1621）と**揃えない**のは意図的。

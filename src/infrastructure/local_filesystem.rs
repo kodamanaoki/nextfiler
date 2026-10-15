@@ -330,6 +330,16 @@ impl WritableFileSystem for LocalFileSystem {
         crud::set_attributes(path, attributes).map_err(|e| write_denied::admin_required_or(e, path))
     }
 
+    fn set_attributes_masked(
+        &self,
+        path: &Path,
+        attributes: u32,
+        mask: u32,
+    ) -> Result<(), AppError> {
+        crud::set_attributes_masked(path, attributes, mask)
+            .map_err(|e| write_denied::admin_required_or(e, path))
+    }
+
     fn create_dir_impl(
         &self,
         parent_path: &Path,

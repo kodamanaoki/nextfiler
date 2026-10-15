@@ -1902,11 +1902,12 @@ impl FileJob for BatchRenameJob {
 
 /// 複数対象の属性を一括変更するジョブ（#939）。
 ///
-/// 各 `(パス, 属性値)` は「そのパスへ設定する完全な属性 u32」。付与/解除のマスク計算は投入側
-/// （UI スレッド、旧属性が既知）で済ませ、ジョブは絶対値を書くだけにする。これにより Undo/Redo
-/// も同じジョブを旧値/新値の entries で呼ぶだけで対称に扱える。
+/// 各 `(パス, 属性値, mask)` は「そのパスの属性のうち `mask` のビットだけを属性値の値にする」。
+/// `mask` の外のビットは適用時点の実際の属性を保つ——一覧や Undo 記録の値が古くても、操作が
+/// 触らなかった圧縮・暗号化を巻き込まないため（#1464）。Undo/Redo も、その操作が変えたビット
+/// だけを mask にして同じジョブを呼ぶ。
 pub struct ChangeAttributesJob {
-    pub entries: Vec<(PathBuf, u32)>,
+    pub entries: Vec<(PathBuf, u32, u32)>,
     pub fs: Arc<dyn FileSystem>,
 }
 
@@ -1922,7 +1923,7 @@ impl FileJob for ChangeAttributesJob {
         let total = self.entries.len();
         let mut applied: Vec<PathBuf> = Vec::new();
         let mut error = None;
-        for (i, (path, attributes)) in self.entries.iter().enumerate() {
+        for (i, (path, attributes, mask)) in self.entries.iter().enumerate() {
             if ctx
                 .cancellation_token
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -1931,7 +1932,7 @@ impl FileJob for ChangeAttributesJob {
                 break;
             }
             report_item_progress(ctx, total, i, path);
-            match w.set_attributes(path, *attributes) {
+            match w.set_attributes_masked(path, *attributes, *mask) {
                 Ok(()) => applied.push(path.clone()),
                 Err(e) => {
                     error = Some(e);

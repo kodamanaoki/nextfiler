@@ -556,7 +556,7 @@ fn test_request_change_attributes() {
 
     let target = PathBuf::from("C:\\test\\file.txt");
     let attrs = 123;
-    service.request_change_attributes(vec![(target.clone(), attrs)], fs.clone());
+    service.request_change_attributes(vec![(target.clone(), attrs, u32::MAX)], fs.clone());
 
     notifier.wait_for_completion(file_op::CHANGE_ATTRIBUTES);
 
@@ -589,7 +589,10 @@ fn test_request_change_attributes_multi() {
 
     let a = PathBuf::from("C:\\test\\a.txt");
     let b = PathBuf::from("C:\\test\\b.txt");
-    service.request_change_attributes(vec![(a.clone(), 1), (b.clone(), 2)], fs.clone());
+    service.request_change_attributes(
+        vec![(a.clone(), 1, u32::MAX), (b.clone(), 2, u32::MAX)],
+        fs.clone(),
+    );
 
     notifier.wait_for_completion(file_op::CHANGE_ATTRIBUTES);
 

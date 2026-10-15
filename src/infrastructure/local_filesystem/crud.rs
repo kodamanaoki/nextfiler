@@ -81,6 +81,13 @@ pub(super) fn resolved_item_path(path: &Path) -> PathBuf {
 /// 同じファイル内でも `SHCreateItemFromParsingName` へ渡す側は変換しない——シェルは
 /// `\\?\` を受け付けない（`infrastructure::win32_path` を参照）。
 pub fn set_attributes(path: &Path, attributes: u32) -> Result<(), AppError> {
+    set_attributes_masked(path, attributes, u32::MAX)
+}
+
+/// [`set_attributes`] の mask 版。`mask` のビットだけ `attributes` の値にし、それ以外は
+/// **呼んだ時点の実際の属性**を保つ（`(cur & !mask) | (attributes & mask)`）。
+/// 一覧や Undo 記録の値が古くても、操作が触らなかった C / E を巻き込まないため（#1464）。
+pub fn set_attributes_masked(path: &Path, attributes: u32, mask: u32) -> Result<(), AppError> {
     let path = resolved_target(path);
     let path_wide = win32_path::existing_item_wide(&path);
 
@@ -88,7 +95,8 @@ pub fn set_attributes(path: &Path, attributes: u32) -> Result<(), AppError> {
     if current == INVALID_FILE_ATTRIBUTES {
         return Err(AppError::Io(std::io::Error::last_os_error()));
     }
-    ntfs_attributes::apply(&path_wide, current, attributes)
+    let new = (current & !mask) | (attributes & mask);
+    ntfs_attributes::apply(&path_wide, current, new)
 }
 
 /// `path` の `Zone.Identifier`（Mark of the Web）ストリームを削除する（#1373）。

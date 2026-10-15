@@ -106,14 +106,20 @@
 PropertyDialog.show() で付与/解除マスクを確定
   → 各対象の新属性 = (現在属性 | set_mask) & !clear_mask を UI スレッドで算出（旧属性は Undo 用に捕捉）
   → OperationRecord::SetAttributes を Forward 文脈で Undo 履歴へ登録
-  → JobManager::request_change_attributes(entries: Vec<(path, 新属性)>, fs)
+  → JobManager::request_change_attributes(entries: Vec<(path, 新属性, mask = set_mask | clear_mask)>, fs)
   → ChangeAttributesJob を Exclusive レーンに投入（進捗通知＋キャンセル対応）
-  → ワーカースレッドで各 entry に fs.as_writable().set_attributes(...) を実行
+  → ワーカースレッドで各 entry に fs.as_writable().set_attributes_masked(...) を実行
 ```
 
 属性ビットを持つのはローカル FS のみのため、`WritableFileSystem::supports_attribute_change()` が
 `false` の FS（クラウド/アーカイブ）では toast を出してダイアログを開かない。Undo は各項目を旧属性へ、
-Redo は新属性へ絶対値で書き戻す（削除を伴わないため部分失敗でも冪等的で安全）。
+Redo は新属性へ書き戻す（削除を伴わないため部分失敗でも冪等的で安全）。
+
+**書き戻すのは「その操作が変えたビット」だけ**（#1464）。ジョブは `(パス, 値, mask)` を運び、
+ローカル FS は適用時点の実属性を読み直して `(cur & !mask) | (値 & mask)` を書く。mask は順方向が
+`set_mask | clear_mask`、Undo / Redo が `旧属性 ^ 新属性`。新属性も Undo 記録も一覧の `FileItem`
+（列挙した時点の値）から作るので、絶対値で書くと**古い値が触っていない属性を巻き戻す**——圧縮・暗号化は
+実処理を伴うので、「隠しを付けた」操作の Undo が、その後に外部で掛けた暗号化を黙って外すことになる。
 
 **圧縮と暗号化は `SetFileAttributesW` では変わらない**——両ビットを渡しても成功を返して何も起きない
 （実測, #1464）。ローカル FS の `set_attributes`（`local_filesystem::crud`）は現在の属性を読み、
