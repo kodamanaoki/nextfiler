@@ -154,6 +154,96 @@ fn a_modal_closed_without_a_job_stops_the_sequence() {
     );
 }
 
+/// **ジョブの後で開いた確認**をキャンセルしても止める（PR #2662 レビュー P1）。
+///
+/// 条件付き削除（`delete-filtered`）は、走査ジョブ → 完了 → 削除確認の順に進む。ステップ全体で
+/// 「ジョブが一度でも起きたか」を見ると、走査のぶんで起きた扱いになり、確認をキャンセルしても
+/// 後続のステップ（通常の削除など）がキャンセルした対象へ進む。判定はモーダル 1 つの配送ごとに
+/// 行う。
+///
+/// ステップの起点は、パレットからは選べない保存フィルターのポップアップ（足場では回せない）なので、
+/// 1 歩目を走らせてから、そのステップの中で走査ジョブの投入と完了・確認の投函を製品と同じ関数で
+/// 起こす。
+#[test]
+fn a_confirmation_cancelled_after_a_job_still_stops_the_sequence() {
+    use crate::application::job_manager::FilteredDeleteScan;
+    use crate::domain::file_system::TransferSource;
+    use crate::presentation::windows::window_state::file_operation_controller::PendingFilteredDelete;
+
+    for (approve, desc) in [(false, "キャンセル"), (true, "承認")] {
+        let (mut setup, dialogs) = setup_with_dialogs();
+        let _job_manager = setup.attach_job_manager_capturing();
+        let calls = seed(&mut setup);
+        let count = |calls: &Calls| {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| *c == "select_all(true)")
+                .count()
+        };
+        start(&mut setup, &["select-all", "select-all"]);
+        advance(&mut setup);
+        assert_eq!(count(&calls), 1, "{desc}: 1 歩目が走っていない");
+
+        // 走査ジョブが投入されて成功した（汎用経路の記帳を通る）。
+        let scan = JobId::from_raw(1_000_000);
+        CommandSequenceController::on_job_submitted(&mut setup.state, scan);
+        CommandSequenceController::on_job_complete(&mut setup.state, scan, &Ok(()));
+
+        // 走査の完了で削除確認が投函され、利用者が答える。
+        dialogs.push_delete_confirm_result(approve);
+        let sources = TransferSource::all_from(
+            vec![std::path::PathBuf::from(r"C:\test_dir\a.log")],
+            vec!["a.log".to_string()],
+            &(setup.fs.clone() as std::sync::Arc<dyn crate::domain::FileSystem>),
+        );
+        let pending = PendingFilteredDelete {
+            collected: Arc::new(Mutex::new(FilteredDeleteScan {
+                files: sources,
+                unfinished_count: 0,
+            })),
+            filter_name: "cond".to_string(),
+            query: "*.log".to_string(),
+        };
+        with_modal_pump(&mut setup.state, |s, w| {
+            FileOperationController::on_filtered_delete_scan_complete(s, w, pending)
+        });
+        assert!(
+            !dialogs.delete_confirm_names.lock().unwrap().is_empty(),
+            "{desc}: 削除確認が出ていない"
+        );
+
+        drain_jobs(&setup);
+        finish_listings(&mut setup);
+        if approve {
+            // 承認した削除のジョブを完了させる。
+            for job in CommandSequenceController::awaited_jobs_for_test(&setup.state) {
+                complete(&mut setup, job, Ok(()));
+            }
+            drain_jobs(&setup);
+            finish_listings(&mut setup);
+            advance(&mut setup);
+            assert_eq!(
+                count(&calls),
+                2,
+                "{desc}: 確認の後でジョブが起きたのに止まった"
+            );
+        } else {
+            advance(&mut setup);
+            assert!(
+                setup.state.ui.command_sequence.is_none(),
+                "{desc}: 列が残った"
+            );
+            assert_eq!(
+                count(&calls),
+                1,
+                "{desc}: ジョブの後の確認をキャンセルしたのに次のステップが走った"
+            );
+        }
+    }
+}
+
 /// ジョブを起こしたステップは、その完了と再列挙を待ってから次へ進む。
 #[test]
 fn the_next_step_waits_for_the_job_and_the_relisting() {

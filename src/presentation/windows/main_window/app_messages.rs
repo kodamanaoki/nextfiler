@@ -239,6 +239,13 @@ pub unsafe fn handle(
     if msg == WM_APP_DISPATCH {
         // 回収先行: null 判定より前に無条件で Box を回収し、box leak を構造的に防ぐ。
         let app_msg = unsafe { from_lparam(lparam) };
+        // 内蔵コマンドの列（#1536）が数えたモーダルなら、配送の前に比べる値を控える。印は投函側
+        // （`try_post_app_message`）が付ける。
+        let counted_modal = (wparam.0
+            == crate::presentation::windows::main_window::app_message::WPARAM_COUNTED_MODAL)
+            .then(|| unsafe {
+                CommandSequenceController::on_counted_modal_opening(hwnd, state_ptr)
+            });
         match app_msg {
             AppMessage::FileOpComplete(payload) => {
                 if !state_ptr.is_null() {
@@ -1165,9 +1172,8 @@ pub unsafe fn handle(
         // 内蔵コマンドの列（#1536）が数えたモーダルなら、閉じた（＝配送が戻った）ことを知らせる。
         // 印は投函側（`try_post_app_message`）が付ける。各アームの中ではなくここに置くのは、
         // モーダルを開くアームがどれでも漏れなく通る唯一の出口だから。
-        if wparam.0 == crate::presentation::windows::main_window::app_message::WPARAM_COUNTED_MODAL
-        {
-            unsafe { CommandSequenceController::on_counted_modal_delivered(hwnd, state_ptr) };
+        if let Some(mark) = counted_modal {
+            unsafe { CommandSequenceController::on_counted_modal_delivered(hwnd, state_ptr, mark) };
         }
         return Some(LRESULT(0));
     }

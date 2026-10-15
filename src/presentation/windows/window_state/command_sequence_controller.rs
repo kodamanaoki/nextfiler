@@ -32,10 +32,17 @@
 //!
 //! - ジョブが失敗・キャンセルされた
 //! - 実行する直前に、そのステップが今の文脈で無効（`Command::enabled`）
-//! - **モーダルを開いたのにジョブが 1 つも起きずに閉じた**——キャンセルとみなす。
+//! - **モーダルが、その配送の間にジョブも次のモーダルも起こさずに閉じた**——キャンセルとみなす。
 //!   `["copy", "delete"]` で宛先ダイアログを閉じたのに削除へ進む事故を構造で防ぐための規則で、
 //!   OK で同期に完了するモーダル（パターンマーク等）の後でも止まる。配送先は OK/キャンセルを
 //!   返さない（100 を超える腕を改修しない限り区別できない）ので、迷ったら止まる側へ倒す。
+//!
+//!   判定は**モーダル 1 つの配送ごと**に行う（配送の前後でジョブの投入数と数えた投函数を比べる）。
+//!   ステップ全体で「ジョブが一度でも起きたか」を見ると、走査ジョブの**後で**開く確認
+//!   （条件付き削除 `delete-filtered`: 走査 → 完了 → 削除確認）をキャンセルしても、走査のぶんで
+//!   起きた扱いになり、後続のステップがキャンセルした対象へ進む（PR #2662 レビュー P1）。
+//!   配送の間に次のモーダルを投函したもの（宛先の選択 → 操作前の確認）は続きがあるので止めず、
+//!   その次のモーダルの配送で同じ判定をする。
 //! - 列が走っている間に、もう一度 steps の登録を起動した——**新しい列は始めず、走っている列を
 //!   止める**。待ちが解けない（遅い場所の再列挙など）ときに、利用者が列を外す唯一の手段になる。
 //!
@@ -71,8 +78,9 @@ pub mod modal_track {
     pub(super) struct Snapshot {
         /// 投函したがまだ配送が戻っていない数。
         pub pending: usize,
-        /// 今のステップがモーダルを 1 つでも投函したか。
-        pub opened: bool,
+        /// 列が始まってから数えた投函の総数（減らない）。配送の前後で比べ、その配送の間に
+        /// 次のモーダルが投函されたかを見る。
+        pub posted: usize,
     }
 
     thread_local! {
@@ -102,7 +110,7 @@ pub mod modal_track {
         msg.opens_modal_loop()
             && update(window, |s| {
                 s.pending += 1;
-                s.opened = true;
+                s.posted += 1;
             })
     }
 
@@ -113,12 +121,6 @@ pub mod modal_track {
 
     pub(super) fn snapshot(window: HWND) -> Snapshot {
         TRACK.with(|t| t.borrow().get(&key(window)).copied().unwrap_or_default())
-    }
-
-    /// ステップを始める。「開いたか」だけを戻す——前のステップのモーダルが閉じきるまで
-    /// 次へは進まないので、ここで `pending` が残っていることは無い。
-    pub(super) fn begin_step(window: HWND) {
-        update(window, |s| s.opened = false);
     }
 
     /// 列が走っている間だけ、その窓への投函を数えるための札。列
@@ -192,8 +194,9 @@ struct StepWatch {
     first_job: Option<JobId>,
     /// 汎用経路で投入されてまだ完了していないジョブ（結末を控えるため）。
     jobs: HashSet<JobId>,
-    /// 汎用経路のジョブを 1 つでも投入したか（完了して `jobs` から消えても残る）。
-    submitted: bool,
+    /// 汎用経路で投入したジョブの数（減らない）。モーダルの配送の前後で比べ、その配送が
+    /// ジョブを起こしたかを見る。
+    submissions: usize,
     /// 止める理由が決まっていれば、その理由。
     halt: Option<Halt>,
 }
@@ -205,7 +208,7 @@ enum Halt {
     Failed,
     /// ステップのジョブがキャンセルされた。
     Cancelled,
-    /// ステップが開いたモーダルが、ジョブを起こさずに閉じた（キャンセルとみなす）。
+    /// ステップが開いたモーダルが、ジョブも次のモーダルも起こさずに閉じた（キャンセルとみなす）。
     DialogClosed,
     /// 実行する直前のステップが今の文脈で無効だった。
     Disabled,
@@ -248,11 +251,15 @@ fn judge(watch: &StepWatch, outside: Outside) -> Verdict {
     {
         return Verdict::Wait;
     }
-    // モーダルを開いたのにジョブが起きなかった＝キャンセルとみなす（モジュールコメント）。
-    if outside.modal.opened && !watch.submitted {
-        return Verdict::Halt(Halt::DialogClosed);
-    }
     Verdict::Next
+}
+
+/// モーダル 1 つの配送の前に控える値（[`CommandSequenceController::on_counted_modal_opening`]）。
+/// 配送の後に同じ値なら、その配送はジョブも次のモーダルも起こさなかった。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeliveryMark {
+    submissions: usize,
+    posted: usize,
 }
 
 /// 内蔵コマンドの列の起動と進行（#1536）。
@@ -303,24 +310,61 @@ impl CommandSequenceController {
         sequence.check_posted = post_app_message(window, AppMessage::AdvanceCommandSequence);
     }
 
+    /// 印の付いたモーダルを配送する直前に呼び、比べる値を控える（[`DeliveryMark`]）。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`state_ptr` は有効な `WindowState` を指すか null であること。
+    /// 呼ぶ時点で `state_ptr` からの借用が他に生きていないこと（配送のアームに入る前）。
+    pub unsafe fn on_counted_modal_opening(
+        window: HWND,
+        state_ptr: *mut WindowState,
+    ) -> DeliveryMark {
+        let submissions = (!state_ptr.is_null())
+            .then(|| unsafe { &*state_ptr })
+            .and_then(|state| state.ui.command_sequence.as_ref())
+            .and_then(|sequence| sequence.current.as_ref())
+            .map_or(0, |watch| watch.submissions);
+        DeliveryMark {
+            submissions,
+            posted: modal_track::snapshot(window).posted,
+        }
+    }
+
     /// 印の付いたモーダルの配送が戻った（[`modal_track`] のモジュールコメント）。
+    ///
+    /// 配送の間にジョブも次のモーダルも起きていなければ、キャンセルとみなして止める理由を
+    /// 立てる（モジュールコメント「止める条件」）。止めるのは見直しの時点。
     ///
     /// # Safety
     ///
     /// UI スレッドから呼ぶこと。`state_ptr` は有効な `WindowState` を指すか null であること。
     /// 呼ぶ時点で `state_ptr` からの借用が他に生きていないこと（配送のアームが戻った後）。
-    pub unsafe fn on_counted_modal_delivered(window: HWND, state_ptr: *mut WindowState) {
+    pub unsafe fn on_counted_modal_delivered(
+        window: HWND,
+        state_ptr: *mut WindowState,
+        mark: DeliveryMark,
+    ) {
         modal_track::note_delivered(window);
-        if !state_ptr.is_null() {
-            Self::schedule_check(unsafe { &mut *state_ptr }, window);
+        if state_ptr.is_null() {
+            return;
         }
+        let state = unsafe { &mut *state_ptr };
+        let posted = modal_track::snapshot(window).posted;
+        if let Some(watch) = Self::watch_mut(state)
+            && watch.submissions == mark.submissions
+            && posted == mark.posted
+        {
+            watch.halt.get_or_insert(Halt::DialogClosed);
+        }
+        Self::schedule_check(state, window);
     }
 
     /// 汎用経路のジョブが投入された（`record_job_submission`）。
     pub fn on_job_submitted(state: &mut WindowState, id: JobId) {
         if let Some(watch) = Self::watch_mut(state) {
             watch.jobs.insert(id);
-            watch.submitted = true;
+            watch.submissions += 1;
         }
     }
 
@@ -404,7 +448,6 @@ impl CommandSequenceController {
             });
             sequence.next += 1;
         }
-        modal_track::begin_step(window);
         log::info!("command sequence: {} を実行", command.name);
         // パレット・キー入力と同じく直に呼ぶ（`SendMessageW` で自窓へ回すと `&mut WindowState`
         // が二重になる）。
@@ -488,8 +531,8 @@ mod tests {
         StepWatch::default()
     }
 
-    fn modal(pending: usize, opened: bool) -> modal_track::Snapshot {
-        modal_track::Snapshot { pending, opened }
+    fn modal(pending: usize, posted: usize) -> modal_track::Snapshot {
+        modal_track::Snapshot { pending, posted }
     }
 
     fn outside(modal: modal_track::Snapshot) -> Outside {
@@ -503,16 +546,15 @@ mod tests {
         HWND(n as *mut std::ffi::c_void)
     }
 
-    /// 落ち着いたかの判定（純関数）。止める理由は待ちより先、モーダルが開いてジョブが
-    /// 起きなければ止める、が要点。
+    /// 落ち着いたかの判定（純関数）。止める理由は待ちより先に見る、が要点。
     #[test]
     fn judge_waits_for_jobs_modals_and_listings() {
-        let idle = outside(modal(0, false));
+        let idle = outside(modal(0, 0));
         assert_eq!(judge(&watch(), idle), Verdict::Next, "何も起きていない");
 
         let mut busy = watch();
         busy.jobs.insert(JobId::from_raw(7));
-        busy.submitted = true;
+        busy.submissions = 1;
         assert_eq!(judge(&busy, idle), Verdict::Wait, "汎用ジョブ待ち");
         assert_eq!(
             judge(
@@ -526,7 +568,7 @@ mod tests {
             "記帳を通らないジョブ（Dedicated）待ち"
         );
         assert_eq!(
-            judge(&watch(), outside(modal(1, true))),
+            judge(&watch(), outside(modal(1, 1))),
             Verdict::Wait,
             "モーダル待ち"
         );
@@ -542,17 +584,10 @@ mod tests {
             "列挙待ち"
         );
 
-        let mut done = watch();
-        done.submitted = true;
         assert_eq!(
-            judge(&done, outside(modal(0, true))),
+            judge(&watch(), outside(modal(0, 1))),
             Verdict::Next,
-            "モーダルの後でジョブが起きて済んだ"
-        );
-        assert_eq!(
-            judge(&watch(), outside(modal(0, true))),
-            Verdict::Halt(Halt::DialogClosed),
-            "モーダルが閉じたのにジョブが起きなかった＝キャンセル扱い"
+            "閉じたモーダルは、配送の出口が止める理由を立てていなければ進む"
         );
 
         let mut failed = watch();
@@ -562,7 +597,7 @@ mod tests {
             judge(
                 &failed,
                 Outside {
-                    modal: modal(1, true),
+                    modal: modal(1, 1),
                     jobs_pending: true,
                     listing_in_flight: true,
                 }
@@ -631,7 +666,6 @@ mod tests {
         );
 
         let sequence = CommandSequence::new(Vec::new(), a);
-        modal_track::begin_step(a);
         assert!(
             !modal_track::note_posting(a, &AppMessage::SettingsChanged),
             "モーダルを開かない投函を数えた"
@@ -640,23 +674,23 @@ mod tests {
             !modal_track::note_posting(b, &overflow),
             "列の無い別の窓への投函を数えた"
         );
-        assert_eq!(modal_track::snapshot(a), modal(0, false));
+        assert_eq!(modal_track::snapshot(a), modal(0, 0));
         assert!(modal_track::note_posting(a, &overflow));
-        assert_eq!(modal_track::snapshot(a), modal(1, true));
+        assert_eq!(modal_track::snapshot(a), modal(1, 1));
         modal_track::note_delivered(b);
         assert_eq!(
             modal_track::snapshot(a),
-            modal(1, true),
+            modal(1, 1),
             "別の窓の配送で減った"
         );
         modal_track::note_delivered(a);
-        assert_eq!(modal_track::snapshot(a), modal(0, true));
+        assert_eq!(modal_track::snapshot(a), modal(0, 1));
 
         assert!(modal_track::note_posting(a, &overflow));
         drop(sequence);
         assert_eq!(
             modal_track::snapshot(a),
-            modal(0, false),
+            modal(0, 0),
             "列が外れたのに数が残った"
         );
         assert!(

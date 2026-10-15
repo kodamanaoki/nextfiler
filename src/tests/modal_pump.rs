@@ -278,6 +278,12 @@ fn drain(window: HWND, state_ptr: *mut WindowState) {
             return;
         }
         for (msg, counted) in batch {
+            use crate::presentation::windows::window_state::CommandSequenceController;
+            // 製品の配送（`app_messages::handle`）と同じく、数えた投函は配送の前に比べる値を
+            // 控え、配送の後で数を戻して列を見直させる。
+            let mark = counted.then(|| unsafe {
+                CommandSequenceController::on_counted_modal_opening(window, state_ptr)
+            });
             // SAFETY: `state_ptr` は `with_modal_pump` が受け取った `&mut WindowState` 由来で、
             // この呼び出しの間だけ有効。配送先は製品と同じく借用を自分で細切れに持つ。
             unsafe {
@@ -301,12 +307,8 @@ fn drain(window: HWND, state_ptr: *mut WindowState) {
                     }
                     _ => unreachable!("`capture` が受け付けないバリアントがキューに入っている"),
                 }
-                // 製品の配送の出口（`app_messages::handle`）と同じく、数えた投函は配送の後で
-                // 数を戻して列を見直させる。
-                if counted {
-                    crate::presentation::windows::window_state::CommandSequenceController::on_counted_modal_delivered(
-                        window, state_ptr,
-                    );
+                if let Some(mark) = mark {
+                    CommandSequenceController::on_counted_modal_delivered(window, state_ptr, mark);
                 }
             }
         }
