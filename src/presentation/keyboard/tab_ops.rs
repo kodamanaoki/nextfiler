@@ -1368,18 +1368,20 @@ pub fn split_drop_preview(
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 
-    if state.ui.pane_manager.panes.len() != 1 || window.0.is_null() {
+    if window.0.is_null() {
         return None;
     }
-    let area = state.ui.layout_state.pane_content_rect;
     let mut pt = screen_pt;
     unsafe {
         let _ = ScreenToClient(window, &mut pt);
     }
-    if !MainWindowLayout::split_drop_zone(area, pt) {
-        return None;
-    }
-    let rect = MainWindowLayout::split_preview_rect(area, state.ui.layout_state.pane_splitter_pos);
+    let rect = split_drop_preview_client(
+        state.ui.pane_manager.panes.len(),
+        state.ui.layout_state.pane_content_rect,
+        state.ui.layout_state.pane_splitter_pos,
+        MainWindowLayout::pane_gap(state),
+        pt,
+    )?;
     let mut top_left = POINT {
         x: rect.left,
         y: rect.top,
@@ -1398,6 +1400,21 @@ pub fn split_drop_preview(
         right: bottom_right.x,
         bottom: bottom_right.y,
     })
+}
+
+/// [`split_drop_preview`] の判定の中核（クライアント座標、Win32 不要）。単一ペインで、`pt` が
+/// 一覧面 `area` の右端 1/4 にあるときだけ、新しいペインの一覧が占める範囲を返す。
+pub(crate) fn split_drop_preview_client(
+    pane_count: usize,
+    area: windows::Win32::Foundation::RECT,
+    pane_splitter_pos: f32,
+    gap: i32,
+    pt: windows::Win32::Foundation::POINT,
+) -> Option<windows::Win32::Foundation::RECT> {
+    use crate::presentation::windows::main_window_layout::MainWindowLayout;
+
+    (pane_count == 1 && MainWindowLayout::split_drop_zone(area, pt))
+        .then(|| MainWindowLayout::split_preview_rect(area, pane_splitter_pos, gap))
 }
 
 /// 単一ペインの `from_pane` の `tab_index` のタブで 2 ペイン目を作り、そこへ運ぶ（#1497）。
@@ -4458,6 +4475,34 @@ mod tests {
                 .navigator
                 .get_current_path(),
             "右は左と同じ場所"
+        );
+    }
+
+    /// 落とし先（目印と実行の唯一の判定）は単一ペインかつ右端 1/4 のときだけ。2 ペインで
+    /// 目印が出ると、離しても `split_tab_to_new_pane` が何もしない「出たのに効かない」になる。
+    #[test]
+    fn split_drop_preview_client_requires_single_pane_and_right_quarter() {
+        use windows::Win32::Foundation::{POINT, RECT};
+
+        let area = RECT {
+            left: 0,
+            top: 40,
+            right: 400,
+            bottom: 440,
+        };
+        let inside = POINT { x: 350, y: 200 };
+        let left = POINT { x: 250, y: 200 };
+
+        let rect = split_drop_preview_client(1, area, 0.5, 2, inside).expect("右端は落とし先");
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (202, 40, 400, 440)
+        );
+        assert_eq!(split_drop_preview_client(1, area, 0.5, 2, left), None);
+        assert_eq!(
+            split_drop_preview_client(2, area, 0.5, 2, inside),
+            None,
+            "2 ペインでは落とし先にならない"
         );
     }
 

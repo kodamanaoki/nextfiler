@@ -2178,6 +2178,29 @@ mod tests {
         assert_eq!(tc.state.scroll_x, before, "反対ペインの上で帯が送られた");
     }
 
+    /// 一覧の右端（2 ペイン化の落とし先、#1497）の上に居る間も端送りしない。
+    #[test]
+    fn edge_scrolling_stops_while_over_the_split_zone() {
+        let mut tc = overflowing_bar();
+        tc.state.drag = Some(state::TabDrag {
+            index: 0,
+            origin_x: 5,
+            dx: 400,
+            pointer_x: tc.state.geometry.viewport_right + 20,
+            cross: None,
+            split: false,
+        });
+        event_handler::sync_drag_scroll_timer(&mut tc.state, tc.handle);
+        assert!(tc.state.drag_scroll_timer, "前提: 窓の外なら送る");
+
+        tc.state.drag.as_mut().unwrap().split = true;
+        event_handler::sync_drag_scroll_timer(&mut tc.state, tc.handle);
+        assert!(!tc.state.drag_scroll_timer, "右端の上で送りが残った");
+        let before = tc.state.scroll_x;
+        event_handler::on_drag_scroll_tick(&mut tc.state, tc.handle);
+        assert_eq!(tc.state.scroll_x, before, "右端の上で帯が送られた");
+    }
+
     /// ドラッグが終わる経路（キャプチャ喪失・タブの増減）では相手への運搬も畳む。
     #[test]
     fn ending_the_drag_abandons_the_cross_pane_target() {

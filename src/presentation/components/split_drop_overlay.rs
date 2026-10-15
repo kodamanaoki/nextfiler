@@ -25,8 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GW_OWNER, GetClientRect, GetWindow,
     HTTRANSPARENT, IsWindow, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY,
     RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
-    SetWindowPos, ShowWindow, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    SetWindowPos, ShowWindow, WM_DESTROY, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -180,6 +180,16 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         WM_PAINT => {
             unsafe { paint(hwnd) };
             LRESULT(0)
+        }
+        // 所有者（メインウィンドウ）の破棄で道連れになったら控えを捨てる。残すと、同じ HWND
+        // 値が別の窓に再利用されたとき `hide` がその窓を隠しうる。
+        WM_DESTROY => {
+            OVERLAY.with(|cell| {
+                if cell.get() == Some(hwnd) {
+                    cell.set(None);
+                }
+            });
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }

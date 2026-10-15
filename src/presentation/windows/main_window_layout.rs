@@ -413,17 +413,24 @@ impl MainWindowLayout {
         (zone_left..area.right).contains(&pt.x) && (area.top..area.bottom).contains(&pt.y)
     }
 
-    /// 2 ペイン化したときに新しい（右の）ペインが占める範囲（#1497 の目印）。境界は
-    /// [`ContentSplit::pane_split_x`] と同じ式で、`area` は [`LayoutState::pane_content_rect`]。
+    /// 2 ペイン化したときに新しい（右の）ペインの**一覧**が占める範囲（#1497 の目印）。
+    /// 左端は `DualPaneLayout` の右ペインと同じ式（[`ContentSplit::pane_split_x`] ＋ 境界の
+    /// 余白 `gap`）、上端はタブ帯の下。`area` は [`LayoutState::pane_content_rect`]。
     ///
     /// [`LayoutState::pane_content_rect`]:
     ///     crate::presentation::windows::window_state::LayoutState::pane_content_rect
-    pub(crate) fn split_preview_rect(area: RECT, pane_splitter_pos: f32) -> RECT {
+    pub(crate) fn split_preview_rect(area: RECT, pane_splitter_pos: f32, gap: i32) -> RECT {
         let width = (area.right - area.left).max(0);
         RECT {
-            left: area.left + (pane_splitter_pos * width as f32) as i32,
+            left: (area.left + (pane_splitter_pos * width as f32) as i32 + gap).min(area.right),
             ..area
         }
+    }
+
+    /// 境界の余白（物理 px）。[`Self::split_preview_rect`] の `gap` に渡す。配置
+    /// （`content_split` / `DualPaneLayout`）と同じ値。
+    pub(crate) fn pane_gap(state: &WindowState) -> i32 {
+        state.ui.theme_state.theme.scale(layout::SIDE_MARGIN)
     }
 
     unsafe fn layout_panes(
@@ -663,13 +670,13 @@ mod tests {
         ));
     }
 
-    /// 目印は 2 ペイン時のペイン境界（`pane_split_x` と同じ式）から右端まで。
+    /// 目印は 2 ペイン時の右ペインの左端（`pane_split_x` ＋ 余白）から右端まで。
     #[test]
     fn split_preview_rect_starts_at_pane_split() {
-        let rect = MainWindowLayout::split_preview_rect(area(), 0.5);
+        let rect = MainWindowLayout::split_preview_rect(area(), 0.5, 2);
         assert_eq!(
             (rect.left, rect.top, rect.right, rect.bottom),
-            (300, 50, 500, 450)
+            (302, 50, 500, 450)
         );
         let split = ContentSplit::new(400, 0, 0, false, 0.0);
         assert_eq!(
@@ -679,7 +686,8 @@ mod tests {
                     right: split.content_x + split.content_width,
                     ..area()
                 },
-                0.37
+                0.37,
+                0
             )
             .left,
             split.pane_split_x(0.37),

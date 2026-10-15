@@ -32,7 +32,7 @@ pub struct LayoutState {
     /// クライアント座標で、`MainWindowLayout::layout` が配置のたびに書く。
     ///
     /// タブを一覧の右端へ運んで 2 ペイン化する（#1497）ときの落とし先の判定と目印の範囲に使う。
-    /// 配置と同じ数から引かないと、目印と実際に現れるペインがずれる。
+    /// 配置と同じ数から引かないと、目印と実際に現れるペインの一覧がずれる。
     pub pane_content_rect: windows::Win32::Foundation::RECT,
     /// プレビューペイン（#795）の表示状態。既定 OFF。`IDM_VIEW_PREVIEW` でトグルする。
     /// 非永続（#796 で幅/ON-OFF を WindowConfig へ永続化する器へ移す）。
