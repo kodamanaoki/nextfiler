@@ -3613,8 +3613,14 @@ impl UndoState {
                     // 可逆レコードを作れない失敗（cross-FS copy・上書きあり・move_source_retained）でも、
                     // 実変更が残るなら新たな前向き変更として redo 系列を無効化する。これを怠ると直前の
                     // Undo 後にこの失敗を挟んだとき古い Redo が不整合な状態に対して実行可能なまま残る。
+                    //
+                    // `changed_any` は `items` に載らない実変更（#2633）——途中で失敗した項目が宛先に
+                    // 作ったフォルダー・書いた子。最初の項目で失敗すると他の印はどれも立たない。
                     let mutated = undo_info.as_ref().is_some_and(|i| {
-                        !i.items.is_empty() || i.overwrote || i.move_source_retained
+                        !i.items.is_empty()
+                            || i.overwrote
+                            || i.move_source_retained
+                            || i.changed_any
                     });
                     if let Some(record) = build_partial_transfer_record(pt, undo_info) {
                         // 完了済みの可逆な部分集合は手動 Undo（`Z`）で取り消せるよう記録する
@@ -7905,6 +7911,37 @@ mod tests {
         s.apply_completion(id, false, Some(overwrite_info()), Vec::new());
 
         assert!(s.undo_stack.is_empty());
+    }
+
+    /// #2633: 取り消せる記録（`items`）が空でも、途中で失敗した項目が宛先に残した物（`changed_any`）が
+    /// あれば実変更で、Redo の系列を捨てる。`undo_stack` には何も積まない。
+    /// 落ちる条件: `mutated` に `changed_any` を含めない（残した物があるのに古い Redo が生き残り、
+    /// 次の Redo が実態とずれた状態へ適用される）／対照の `changed_any: false` まで捨てる。
+    #[test]
+    fn forward_transfer_failure_with_partial_landing_clears_redo() {
+        for (changed_any, redo_len) in [(true, 0), (false, 1)] {
+            let mut s = UndoState::default();
+            s.redo_stack.push(opaque().into());
+            let fs = local_fs();
+            let id = JobId::from_raw(15);
+            s.pending.insert(
+                id,
+                JobHistoryContext::ForwardTransfer(pending_copy(&fs, false)),
+            );
+            let info = TransferUndoInfo {
+                items: Vec::new(),
+                clean: false,
+                overwrote: false,
+                move_source_retained: false,
+                changed_any,
+                ..clean_info()
+            };
+
+            s.apply_completion(id, false, Some(info), Vec::new());
+
+            assert_eq!(s.redo_stack.len(), redo_len, "changed_any={changed_any}");
+            assert!(s.undo_stack.is_empty(), "changed_any={changed_any}");
+        }
     }
 
     #[test]

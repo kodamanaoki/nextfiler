@@ -57,6 +57,9 @@ struct TransferUndoAccumulator {
     /// 移動で出所が残ったトップレベル項目の `(出所 FS, 出所)`（#2543）。`mark_sources_retained`
     /// だけが積む。
     retained_sources: Vec<(super::SourceFs, PathBuf)>,
+    /// `items` に載らない実変更があったか（#2633）。途中で失敗・中断した項目が宛先に作った・
+    /// 書いた物を残したとき（`ItemOutcomeKind::Failed { wrote: true }`）に立つ。
+    changed_any: bool,
 }
 
 impl TransferUndoAccumulator {
@@ -72,6 +75,7 @@ impl TransferUndoAccumulator {
             descended_placements: std::collections::HashMap::new(),
             descendant_items: Default::default(),
             retained_sources: Default::default(),
+            changed_any: false,
         }
     }
 
@@ -195,10 +199,15 @@ impl TransferUndoAccumulator {
                             .insert(o.src.clone(), o.descendants.clone());
                     }
                 }
-                ItemOutcomeKind::CopiedPartial { .. }
-                | ItemOutcomeKind::Skipped
-                | ItemOutcomeKind::Failed => {
+                ItemOutcomeKind::CopiedPartial { .. } | ItemOutcomeKind::Skipped => {
                     self.clean = false;
+                }
+                // 途中まで運んで失敗した項目（#2633）は取り消せる記録に載せない——コピーは FS
+                // 跨ぎの取り消しを持たず、移動は出所が残るので戻すと衝突する。ただし宛先に残した
+                // 物は実変更なので印だけ立て、Redo の系列を捨てさせる。
+                ItemOutcomeKind::Failed { wrote } => {
+                    self.clean = false;
+                    self.changed_any |= wrote;
                 }
             }
         }
@@ -219,7 +228,7 @@ impl TransferUndoAccumulator {
             overwrote: self.overwrote,
             overwritten: self.overwritten,
             move_source_retained: self.move_source_retained,
-            changed_any: false,
+            changed_any: self.changed_any,
             deleted_paths: Vec::new(),
             acl_snapshots: self.acl_snapshots,
             descended_placements: self.descended_placements,
@@ -238,7 +247,9 @@ impl TransferUndoAccumulator {
 /// - `CopiedPartial`: 配下にスキップが残る。消すと未コピー項目を失う
 /// - `Converted`: 書き出した `.docx` は Drive のネイティブ文書と**同一物ではない**。消すと
 ///   コメント・変更履歴・共同編集の状態が復元できない（Drive の削除はごみ箱を経由しない）
-/// - `Skipped` / `Failed`: そもそも宛先に何も無い
+/// - `Skipped`: そもそも宛先に何も無い
+/// - `Failed`: 運べていない子が出所に残る。宛先には失敗するまでに運んだ分が残りうる
+///   （`wrote`、#2633）が、出所を消すと残りを失う
 ///
 /// **関数に切り出しているのは、この写像がジョブを 1 本組まないと観測できなかったから。**
 /// 種別を 1 つ足したときに「消してよい側」へ倒す間違いは、実アカウントのデータ損失に直結する
@@ -254,7 +265,7 @@ fn sources_safe_to_delete(outcomes: Vec<ItemOutcome>) -> Vec<PathBuf> {
             ItemOutcomeKind::Converted { .. }
             | ItemOutcomeKind::CopiedPartial { .. }
             | ItemOutcomeKind::Skipped
-            | ItemOutcomeKind::Failed => None,
+            | ItemOutcomeKind::Failed { .. } => None,
         })
         .collect()
 }
@@ -275,7 +286,7 @@ fn sources_kept_by_conversion(outcomes: &[ItemOutcome]) -> Vec<PathBuf> {
             | ItemOutcomeKind::Landed { .. }
             | ItemOutcomeKind::CopiedPartial { .. }
             | ItemOutcomeKind::Skipped
-            | ItemOutcomeKind::Failed => None,
+            | ItemOutcomeKind::Failed { .. } => None,
         })
         .collect()
 }
@@ -6897,6 +6908,41 @@ mod transfer_undo_accumulator_tests {
             ],
             "着地した項目も実績に載る（Undo / Redo の分割が「残る」と読まないため）"
         );
+    }
+
+    /// #2633: 途中で失敗した項目が宛先に何かを残した（`Failed { wrote: true }`）ときは、取り消せる記録
+    /// （`items`）には載せず、実変更の旗 `changed_any` だけを立てる。何も書いていなければ立てない。
+    /// 落ちる条件: `Failed` を無視する（Redo が捨てられず、残した物があるのに古い Redo が生き残る）／
+    /// `items` に載せる（コピーは FS 跨ぎの取り消しを持たず、移動は出所が残るので戻すと衝突する）／
+    /// `wrote` を見ずに常に立てる（何も書いていない失敗でも Redo を捨てる）。
+    #[test]
+    fn add_streaming_failed_with_writes_marks_changed_any() {
+        let src_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\src"]));
+        let mut acc = TransferUndoAccumulator::new();
+        acc.add_streaming(
+            &src_fs,
+            &[outcome(
+                "C:\\src\\a",
+                ItemOutcomeKind::Failed { wrote: true },
+            )],
+        );
+        assert!(acc.changed_any, "残した物が実変更として数えられない");
+        assert!(
+            acc.items.is_empty(),
+            "失敗した項目は取り消せる記録に載らない"
+        );
+        assert!(!acc.clean, "途中で失敗した転送は完全コピーではない");
+
+        let mut acc = TransferUndoAccumulator::new();
+        acc.add_streaming(
+            &src_fs,
+            &[outcome(
+                "C:\\src\\a",
+                ItemOutcomeKind::Failed { wrote: false },
+            )],
+        );
+        assert!(!acc.changed_any, "何も書いていない失敗が実変更になっている");
+        assert!(acc.items.is_empty());
     }
 
     /// #2532: 着地の無いストリーミングの実績は従来どおり clean で、`overwritten` は空。
