@@ -188,16 +188,20 @@ unsafe fn paint_tabs(hdc: HDC, state: &TabState) {
 
         // ドラッグ並べ替え中（#901）は、掴んでいないタブを「落とした後の並び」で詰め直し、
         // 掴んだタブだけをポインタに追従させて最後に（他タブの上へ）描く。
-        // 反対ペインの帯の上へ運んでいる間（#1417）は並べ替えではないので、掴んだタブは元の
+        // 反対ペインの帯・一覧の右端の上へ運んでいる間（#1417 / #1497）は並べ替えではないので、掴んだタブは元の
         // 位置へ戻して描く（自分の帯に落とし先があるように見せない）。
-        let dragging = state.drag.as_ref().filter(|d| d.cross.is_none()).map(|d| {
-            let target = drag::drop_index(&state.layouts, d.index, d.dx, &state.geometry);
-            (
-                d.index,
-                drag::clamp_offset(&state.layouts, d.index, d.dx, &state.geometry),
-                drag::slide_offsets(&state.layouts, d.index, target),
-            )
-        });
+        let dragging = state
+            .drag
+            .as_ref()
+            .filter(|d| !d.is_carried_out())
+            .map(|d| {
+                let target = drag::drop_index(&state.layouts, d.index, d.dx, &state.geometry);
+                (
+                    d.index,
+                    drag::clamp_offset(&state.layouts, d.index, d.dx, &state.geometry),
+                    drag::slide_offsets(&state.layouts, d.index, target),
+                )
+            });
 
         // 各タブ描画
         for (i, layout) in state.layouts.iter().enumerate() {

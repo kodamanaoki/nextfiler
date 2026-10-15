@@ -78,6 +78,22 @@ pub(crate) struct TabDrag {
     /// 変わったとき・外れたとき・ドラッグが終わる全経路で、相手の帯へ
     /// [`NFTB_TAB_DRAG_LEAVE`](super::NFTB_TAB_DRAG_LEAVE) を送って目印を畳ませる。
     pub(crate) cross: Option<CrossDrag>,
+    /// ポインタが**一覧の右端の 2 ペイン化の落とし先**の上にあるか（#1497）。
+    ///
+    /// 親（メインウィンドウ）が `AppMessage::TabSplitHover` で答えた値で、立っている間は
+    /// 親が新しいペインの範囲を目印（`split_drop_overlay`）で示している。ドラッグが終わる
+    /// 全経路で目印を消す（`event_handler::abandon_cross_drag`）。
+    pub(crate) split: bool,
+}
+
+impl TabDrag {
+    /// 自分の帯の外（反対ペインの帯 #1417・一覧の右端 #1497）へ運び出している最中か。
+    ///
+    /// 運び出している間は並べ替えではないので、端送り（#1257）を止め、掴んだタブは元の位置へ
+    /// 戻して描く（自分の帯に落とし先があるように見せない）。
+    pub(crate) fn is_carried_out(&self) -> bool {
+        self.cross.is_some() || self.split
+    }
 }
 
 /// ペインをまたぐタブドラッグの相手（#1417）。[`TabDrag::cross`] を参照。

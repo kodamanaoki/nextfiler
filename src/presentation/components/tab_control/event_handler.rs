@@ -117,11 +117,14 @@ fn update_drag(state: &mut TabState, window: HWND, pt: POINT, wparam: WPARAM) ->
                 dx: pt.x - origin.x,
                 pointer_x: pt.x,
                 cross: None,
+                split: false,
             });
         }
     }
     // 反対ペインの帯の上に居るか（#1417）。居る間は端送りを止める（下の同期が見る）。
     track_cross_drag(state, window, pt);
+    // 一覧の右端（2 ペイン化の落とし先、#1497）の上に居るか。帯の上なら問わない。
+    track_split_drag(state, window, pt);
     // 窓の外まで運んでいる間は帯を送り続ける（#1257）。
     sync_drag_scroll_timer(state, window);
     unsafe {
@@ -135,10 +138,10 @@ fn update_drag(state: &mut TabState, window: HWND, pt: POINT, wparam: WPARAM) ->
 /// **ドラッグの状態やポインタ位置が変わる経路すべてで呼ぶ。** 張りっぱなしにすると、掴んでいない
 /// のに帯が動き続ける。
 pub(crate) fn sync_drag_scroll_timer(state: &mut TabState, window: HWND) {
-    // 反対ペインの帯の上に居る間（#1417）は送らない——そこは「もっと先へ落としたい」ではなく
-    // 帯の外へ運び出している最中で、送ると自分の帯が勝手に流れ続ける。
+    // 反対ペインの帯・一覧の右端の上に居る間（#1417 / #1497）は送らない——そこは「もっと先へ
+    // 落としたい」ではなく帯の外へ運び出している最中で、送ると自分の帯が勝手に流れ続ける。
     let want = state.drag.as_ref().is_some_and(|d| {
-        d.cross.is_none()
+        !d.is_carried_out()
             && scroll::drag_scroll_dir(&state.geometry, d.pointer_x)
                 .is_some_and(|dir| scroll::can_scroll(&state.geometry, state.scroll_x, dir))
     });
@@ -171,7 +174,7 @@ pub(crate) fn on_drag_scroll_tick(state: &mut TabState, window: HWND) {
     let Some(dir) = state
         .drag
         .as_ref()
-        .filter(|d| d.cross.is_none())
+        .filter(|d| !d.is_carried_out())
         .and_then(|d| scroll::drag_scroll_dir(&state.geometry, d.pointer_x))
     else {
         sync_drag_scroll_timer(state, window);
@@ -531,6 +534,13 @@ pub(crate) unsafe fn handle_lbutton_up(
                 send_to_parent(window, message);
                 return LRESULT(0);
             }
+            // 一覧の右端で離したら 2 ペイン化（#1497）。並べ替えより先に見る——帯の外で
+            // 離した点は並べ替えでは端のスロットへ丸められてしまう。
+            if let Some(message) = finish_split_drag(window, &drag, pt) {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
+                send_to_parent(window, message);
+                return LRESULT(0);
+            }
             if let Some(message) = finish_drag(state, window, drag) {
                 // 借用を手放してから送る（親はこの通知の中でこのバーの並びを書き換える）。
                 send_to_parent(window, message);
@@ -596,6 +606,64 @@ fn finish_cross_drag(window: HWND, drag: &TabDrag, pt: POINT) -> Option<AppMessa
     })
 }
 
+/// 一覧の右端で離したなら、親へ送る 2 ペイン化の通知を返す（#1497）。
+///
+/// 落とし先は**離した点で親に問い直す**（最後の `WM_MOUSEMOVE` から動いていることがある）。
+/// 問い合わせは目印を出し直すので、答えを得たら必ず消す。親は受け取った通知でもう一度
+/// 判定するので、ここの答えは「並べ替えとどちらへ流すか」を決めるだけ。
+fn finish_split_drag(window: HWND, drag: &TabDrag, pt: POINT) -> Option<AppMessage> {
+    if window.0.is_null() || drag.cross.is_some() {
+        crate::presentation::components::split_drop_overlay::hide();
+        return None;
+    }
+    let screen_pt = to_screen(window, pt);
+    let over = query_split(window, screen_pt);
+    crate::presentation::components::split_drop_overlay::hide();
+    over.then(|| AppMessage::TabDroppedToSplit {
+        from_pane: pane_index_of(window),
+        tab_index: drag.index,
+        screen_pt,
+    })
+}
+
+/// ドラッグ中のポインタが一覧の右端（2 ペイン化の落とし先、#1497）の上にあるかを親に問い、
+/// [`TabDrag::split`] に控える。目印の出し入れは親が問い合わせの中で行う。
+///
+/// 反対ペインの帯の上（#1417）に居る間は問わない（そちらが落とし先）——その場合、前に
+/// 出ていた目印は消す。HWND を持たないダミー（単体テスト）では何もしない。
+fn track_split_drag(state: &mut TabState, window: HWND, pt: POINT) {
+    if window.0.is_null() {
+        return;
+    }
+    let Some(drag) = state.drag.as_mut() else {
+        return;
+    };
+    if drag.cross.is_some() {
+        if std::mem::take(&mut drag.split) {
+            crate::presentation::components::split_drop_overlay::hide();
+        }
+        return;
+    }
+    drag.split = query_split(window, to_screen(window, pt));
+}
+
+/// 親に、スクリーン座標 `screen_pt` が 2 ペイン化の落とし先かを尋ねる（#1497）。
+/// 副作用として親は目印を出す／消す。
+fn query_split(window: HWND, screen_pt: POINT) -> bool {
+    let Ok(parent) = (unsafe { GetParent(window) }) else {
+        return false;
+    };
+    send_app_message(parent, AppMessage::TabSplitHover { screen_pt }).0 == 1
+}
+
+fn to_screen(window: HWND, pt: POINT) -> POINT {
+    let mut screen_pt = pt;
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(window, &mut screen_pt);
+    }
+    screen_pt
+}
+
 /// ドラッグ中のポインタが反対ペインの帯の上にあるかを追い、相手へ目印を出させる（#1417）。
 ///
 /// 帯が変わった・外れたときは、前の相手へ `NFTB_TAB_DRAG_LEAVE` を送る。HWND を持たない
@@ -627,9 +695,20 @@ fn track_cross_drag(state: &mut TabState, window: HWND, pt: POINT) {
 ///
 /// **ドラッグが終わる全経路（離した・キャプチャを奪われた・ボタンが離れていた・
 /// タブの増減）から呼ぶ。** 1 つでも漏れると、相手の帯に挿入位置の縦線が居座る。
+///
+/// 一覧の右端の目印（#1497）もここで消す。**親へは送らない**——この関数は親が
+/// `&mut WindowState` を借りている最中（`TabControl::forget_press`）にも呼ばれるので、
+/// 目印は `WindowState` を見ない [`split_drop_overlay::hide`] で直接消す。
+///
+/// [`split_drop_overlay::hide`]: crate::presentation::components::split_drop_overlay::hide
 pub(crate) fn abandon_cross_drag(state: &mut TabState) {
     if let Some(cross) = state.drag.as_mut().and_then(|d| d.cross.take()) {
         super::send_cross_leave(cross.bar);
+    }
+    if let Some(drag) = state.drag.as_mut()
+        && std::mem::take(&mut drag.split)
+    {
+        crate::presentation::components::split_drop_overlay::hide();
     }
 }
 

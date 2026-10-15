@@ -796,6 +796,37 @@ pub unsafe fn handle(
                 }
             }
 
+            // タブを一覧の右端へ運んで 2 ペイン化（#1497）。目印は `WindowState` の外に
+            // あるので、ペインが無い（`state_ptr` が null）ときも消すだけは行う。
+            AppMessage::TabSplitHover { screen_pt } => {
+                use crate::presentation::components::split_drop_overlay;
+                use crate::presentation::keyboard::tab_ops;
+                if !state_ptr.is_null() {
+                    let state = unsafe { &*state_ptr };
+                    if let Some(rect) = tab_ops::split_drop_preview(state, hwnd, screen_pt) {
+                        split_drop_overlay::show(hwnd, rect, &state.ui.theme_state.theme);
+                        return Some(LRESULT(1));
+                    }
+                }
+                split_drop_overlay::hide();
+            }
+            AppMessage::TabDroppedToSplit {
+                from_pane,
+                tab_index,
+                screen_pt,
+            } => {
+                use crate::presentation::keyboard::tab_ops;
+                crate::presentation::components::split_drop_overlay::hide();
+                if !state_ptr.is_null()
+                    && tab_ops::split_drop_preview(unsafe { &*state_ptr }, hwnd, screen_pt)
+                        .is_some()
+                {
+                    unsafe {
+                        tab_ops::split_tab_to_new_pane(&mut *state_ptr, hwnd, from_pane, tab_index);
+                    }
+                }
+            }
+
             // ポップアップを開くアームは `&mut *state_ptr` を渡さない（#1725）。ハンドラーは
             // モーダルループを回し、その間に別の `AppMessage` が同じ `state_ptr` から
             // `&mut WindowState` を作って再入する。借用の区間割りは `popup_host` が持つ。
