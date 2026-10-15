@@ -20,7 +20,12 @@
 //! - 内蔵コマンドの列（#1536、`command_sequence`）。ジョブの完了から次のステップの投入までの
 //!   間は件数が 0 になるので、列そのものを処理中とみなす。
 //!
-//! 窓が壊れたら台帳から外す（[`forget_window`]）。
+//! 窓が壊れたら台帳から外す（[`forget_window`]）。ただし**処理中のまま壊れた窓は「落ち着いた」に
+//! 数えない**。窓を閉じても `JobManager` は走っているジョブを止めない（`Drop` を持たず、
+//! ワーカーのスレッドはそのまま書き続ける）のに、完了通知は壊れた窓へ届かず誰も数を減らさない。
+//! 外したとたんに落ち着いた扱いにすると、残ったジョブの書き込み中に電源を落とす。終わりを
+//! 数える手段が無いので、そうした窓は孤児として数え続け、このプロセスでは予約を発火させない
+//! （安全側。最後の窓が閉じればプロセスごと終わる）。
 //!
 //! # 予約は 1 回きり
 //!
@@ -47,30 +52,42 @@ pub const COUNTDOWN_SECONDS: u32 = 60;
 /// Win32 非依存の台帳本体。
 #[derive(Debug, Default)]
 pub struct Ledger {
-    /// 処理中の窓（ハンドル値）。空なら全窓が落ち着いている。
+    /// 処理中の窓（ハンドル値）。
     busy: HashSet<isize>,
+    /// 処理中のまま壊れた窓の数（モジュールコメント）。ハンドル値の集合に残さず数で持つ——
+    /// 壊れた窓のハンドル値は新しい窓に再利用されうるので、集合に残すとその窓の書き込みで
+    /// 消えてしまう。
+    orphaned: usize,
     reservation: FinishAction,
 }
 
 impl Ledger {
     /// 窓の「処理中」を書き、**この書き込みで全窓が落ち着いた**かを返す。
     pub fn set_busy(&mut self, window: isize, busy: bool) -> bool {
-        let was_idle = self.busy.is_empty();
+        let was_idle = self.all_idle();
         if busy {
             self.busy.insert(window);
         } else {
             self.busy.remove(&window);
         }
-        !was_idle && self.busy.is_empty()
+        !was_idle && self.all_idle()
     }
 
-    /// 窓を台帳から外す。戻り値は [`Self::set_busy`] と同じ。
+    /// 壊れる窓を台帳から外す。処理中だった窓は孤児として数え、`true` を返す。
+    ///
+    /// **この呼び出しで落ち着いた状態へ遷移することは無い**——処理中でなかった窓を外しても
+    /// 全体は変わらず、処理中だった窓は孤児として残る。
     pub fn forget(&mut self, window: isize) -> bool {
-        self.set_busy(window, false)
+        let orphaned = self.busy.remove(&window);
+        if orphaned {
+            self.orphaned += 1;
+        }
+        orphaned
     }
 
+    /// 全窓が落ち着いていて、孤児になったジョブも無いか。
     pub fn all_idle(&self) -> bool {
-        self.busy.is_empty()
+        self.busy.is_empty() && self.orphaned == 0
     }
 
     pub fn reservation(&self) -> FinishAction {
@@ -207,17 +224,14 @@ pub fn sync_window(state: &WindowState) {
     }
 }
 
-/// 壊れる窓を台帳から外す（`WM_DESTROY`）。これで全窓が落ち着いたら、残っている窓へ
-/// 見直しを投函する。
+/// 壊れる窓を台帳から外す（`WM_DESTROY`）。処理中のまま壊れた窓は孤児として残す
+/// （[`Ledger::forget`]）ので、ここから見直しを投函することは無い。
 pub fn forget_window(window: HWND) {
-    let became_idle = with(|l| l.forget(window.0 as isize));
-    if became_idle
-        && reservation().is_reserved()
-        && let Some(target) = crate::presentation::windows::window_registry::all()
-            .into_iter()
-            .find(|w| *w != window)
-    {
-        post_app_message(target, AppMessage::CheckFinishAction);
+    if with(|l| l.forget(window.0 as isize)) {
+        log::warn!(
+            "finish action: a window closed while its jobs were running; \
+             the finish action will not run in this process"
+        );
     }
 }
 
@@ -301,13 +315,35 @@ mod tests {
     }
 
     #[test]
-    fn destroyed_window_no_longer_blocks() {
+    fn destroying_an_idle_window_changes_nothing() {
+        let mut ledger = Ledger::default();
+        ledger.set_busy(1, true);
+        ledger.set_busy(1, false);
+        assert!(!ledger.forget(1));
+        assert!(ledger.all_idle());
+    }
+
+    /// 処理中のまま壊れた窓のジョブは走り続ける（`JobManager` は止めない）のに、完了は
+    /// もう数えられない。外して落ち着いた扱いにすると、その書き込み中に電源を落とす。
+    #[test]
+    fn destroying_a_busy_window_keeps_the_process_busy() {
         let mut ledger = Ledger::default();
         ledger.set_busy(1, true);
         ledger.set_busy(2, true);
         ledger.set_busy(2, false);
-        assert!(ledger.forget(1), "壊れた窓を外したら全体が落ち着く");
-        assert!(ledger.all_idle());
+        assert!(ledger.forget(1), "処理中の窓は孤児として数える");
+        assert!(
+            !ledger.all_idle(),
+            "孤児のジョブがあるのに落ち着いた扱いになった"
+        );
+
+        // 壊れた窓のハンドル値が新しい窓に再利用されても、孤児は消えない。
+        assert!(!ledger.set_busy(1, true));
+        assert!(
+            !ledger.set_busy(1, false),
+            "再利用された窓の書き込みで落ち着いた"
+        );
+        assert!(!ledger.all_idle());
     }
 
     #[test]

@@ -2,7 +2,14 @@
 //!
 //! 予約した電源操作（スリープ / 休止 / シャットダウン）を、全窓のジョブが落ち着いてから
 //! [`COUNTDOWN_SECONDS`] 秒後に実行する。［今すぐ実行］で待たずに、［キャンセル］で予約ごと
-//! 取り消す。無人なら 0 秒で実行する。
+//! 取り消す。誰も操作しなければ、残りが 0 秒になった時点で実行する。
+//!
+//! # 自分で閉じた以外の破棄は取り消し
+//!
+//! この窓は主窓が所有する（owned popup）ので、主窓が壊れると一緒に壊れる。そのとき通るのは
+//! `on_destroy` だけで、取り消しも実行も走らない。予約だけが残ると、どのコンボにも表示されない
+//! まま、後日の別のコピーの完了で思いがけずカウントダウンが出る。そこで、窓が自分で閉じた
+//! （取り消し・実行・中断）印が無いまま壊れたら、取り消しとして予約を外す。
 //!
 //! # モードレスでなければならない
 //!
@@ -17,8 +24,9 @@
 //!
 //! - 予約が外れた・ジョブが再び走り出した → 窓を閉じて待ちへ戻る（予約は残す。次に全窓が
 //!   落ち着いたとき、台帳がもう一度見直しを投函する）。
-//! - どれかの主窓がモーダルで無効 → 秒数を止める。利用者の判断を待つ画面（エラー・転送
-//!   レポート・同期のプレビュー）が出たまま電源を落とさない。
+//! - どれかの主窓がモーダルで無効 → 秒数を止める。主窓を無効化する、利用者の判断を待つ画面
+//!   （エラー・転送レポート・同期のプレビュー）が出たまま電源を落とさない。**主窓以外を owner に
+//!   したモーダルは主窓を無効化しないので、この判定には掛からない。**
 //! - 0 秒 → 実行。
 //!
 //! [`COUNTDOWN_SECONDS`]: crate::presentation::windows::finish_action::COUNTDOWN_SECONDS
@@ -181,6 +189,9 @@ struct DialogState {
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
+    /// 窓が自分で閉じた（取り消し・実行・中断）か。立っていないまま `on_destroy` へ来たら、
+    /// 所有窓ごと壊された＝取り消しとして扱う（モジュールコメント）。
+    closed_on_purpose: bool,
 }
 
 impl DialogState {
@@ -231,22 +242,28 @@ impl DialogState {
         }
     }
 
+    /// 自分の意思で閉じる。`on_destroy` が取り消しと取り違えないよう、先に印を立てる。
+    fn close(&mut self, window: HWND) {
+        self.closed_on_purpose = true;
+        close_window(window);
+    }
+
     /// 予約を外して閉じる（取り消し）。
-    fn cancel(window: HWND) {
+    fn cancel(&mut self, window: HWND) {
         finish_action::set_reservation(FinishAction::None);
         log::info!("finish action: cancelled from countdown");
-        close_window(window);
+        self.close(window);
     }
 
     /// 予約を外し、窓を閉じてから実行する。
     ///
     /// **閉じてから実行する**——シャットダウンは要求を受け付けて戻るが、スリープは復帰する
     /// まで戻らない。先に実行すると、復帰した画面にカウントダウンが残る。
-    fn execute(&self, window: HWND) {
+    fn execute(&mut self, window: HWND) {
         let action = self.action;
         let owner = self.owner;
         finish_action::set_reservation(FinishAction::None);
-        close_window(window);
+        self.close(window);
         if let Err(e) = crate::infrastructure::power::execute(action) {
             log::error!("finish action: {action:?} failed: {e}");
             post_app_message(
@@ -274,7 +291,7 @@ impl DialogState {
                 log::info!(
                     "finish action: countdown aborted (jobs resumed or reservation changed)"
                 );
-                close_window(window);
+                self.close(window);
             }
             Tick::Pause => {
                 if !self.paused {
@@ -319,7 +336,7 @@ impl DialogHandler for DialogState {
         match ctrl_id {
             ID_BTN_EXECUTE_NOW => self.execute(window),
             // `Esc`（`IDCANCEL`）も取り消し。`Enter`（`IDOK`）は既定ボタン＝取り消しへ落とす。
-            ID_BTN_CANCEL | id::ID_OK => Self::cancel(window),
+            ID_BTN_CANCEL | id::ID_OK => self.cancel(window),
             _ => {}
         }
         LRESULT(0)
@@ -328,7 +345,7 @@ impl DialogHandler for DialogState {
     /// 閉じるボタン（×）も取り消し。黙って閉じて予約だけ残すと、次に全窓が落ち着いた
     /// ときに思いがけず実行される。
     fn on_close(&mut self, window: HWND) -> LRESULT {
-        Self::cancel(window);
+        self.cancel(window);
         LRESULT(0)
     }
 
@@ -378,6 +395,10 @@ impl DialogHandler for DialogState {
             }
         }
         ACTIVE.with(|a| a.set(0));
+        if !self.closed_on_purpose {
+            log::info!("finish action: countdown destroyed with its owner; reservation cancelled");
+            finish_action::set_reservation(FinishAction::None);
+        }
         LRESULT(0)
     }
 
@@ -424,6 +445,7 @@ pub fn open(owner: HWND, action: FinishAction, h_font: HFONT) {
         h_font,
         owned_font: None,
         dpi,
+        closed_on_purpose: false,
     }));
     // 作成失敗時に所有権の行方を見分ける見張り（`job_list_dialog::open` と同じ）。
     let ownership = Rc::downgrade(&state);
@@ -479,5 +501,107 @@ mod tests {
         );
         let paused = message_text(FinishAction::Shutdown, 42, true);
         assert_ne!(text, paused, "止まっている間は理由を添える");
+    }
+
+    /// シャットダウンを予約してカウントダウンを開く。所有窓は持たせない（親無しでも
+    /// `register_and_create_window` は窓を作る。進捗ダイアログのテストと同じ）。
+    fn open_with_shutdown() -> HWND {
+        finish_action::reset_for_test();
+        finish_action::set_reservation(FinishAction::Shutdown);
+        open(HWND::default(), FinishAction::Shutdown, HFONT::default());
+        active().expect("カウントダウンが開いていない")
+    }
+
+    fn send(window: HWND, message: u32, wparam: usize) {
+        // SAFETY: 生存中の自前の窓へ同期で送る。
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                window,
+                message,
+                Some(WPARAM(wparam)),
+                Some(LPARAM(0)),
+            );
+        }
+    }
+
+    /// **取り消しの入口（［キャンセル］= `Esc`・`Enter`・×）はどれも予約を外して閉じること。**
+    ///
+    /// どれかが閉じるだけで予約を残すと、次に全窓が落ち着いたときに思いがけず電源が落ちる。
+    /// `Enter` が実行側へ寄ると、目の前の利用者が誤って電源を落とす。
+    #[test]
+    fn every_way_to_dismiss_the_countdown_cancels_the_reservation() {
+        use windows::Win32::UI::WindowsAndMessaging::{WM_CLOSE, WM_COMMAND};
+
+        for (how, message, wparam) in [
+            ("［キャンセル］/ Esc", WM_COMMAND, ID_BTN_CANCEL as usize),
+            ("Enter", WM_COMMAND, id::ID_OK as usize),
+            ("×", WM_CLOSE, 0),
+        ] {
+            let window = open_with_shutdown();
+            send(window, message, wparam);
+            assert!(active().is_none(), "{how}: 窓が閉じていない");
+            assert_eq!(
+                finish_action::reservation(),
+                FinishAction::None,
+                "{how}: 予約が残っている"
+            );
+        }
+        finish_action::reset_for_test();
+    }
+
+    /// **所有窓ごと壊されたら、取り消しとして予約を外すこと。**
+    ///
+    /// 主窓を閉じるとこの窓も壊れるが、そのとき通るのは `on_destroy` だけ。予約が残ると、
+    /// どのコンボにも出ないまま後日のコピーの完了でカウントダウンが出る。
+    #[test]
+    fn destroying_the_countdown_from_outside_cancels_the_reservation() {
+        let window = open_with_shutdown();
+        // SAFETY: 自前の窓を外から壊す（所有窓の破棄と同じく `on_destroy` だけが走る）。
+        unsafe {
+            let _ = DestroyWindow(window);
+        }
+        assert!(active().is_none());
+        assert_eq!(finish_action::reservation(), FinishAction::None);
+        finish_action::reset_for_test();
+    }
+
+    /// **ジョブが再び走り出したら、窓は閉じても予約は残すこと。**
+    ///
+    /// 予約まで外すと、カウントダウン中に次のコピーを始めた利用者の予約が黙って消え、
+    /// 夜間に電源が落ちない。
+    #[test]
+    fn a_tick_while_jobs_are_running_closes_the_window_but_keeps_the_reservation() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        let window = open_with_shutdown();
+        let mut state = create_test_state();
+        state.ui.main_window = Some(HWND(0x1463 as *mut _));
+        state.ui.processing_tasks_count = 1;
+        finish_action::sync_window(&state);
+
+        send(window, WM_TIMER, TICK_TIMER_ID);
+        assert!(active().is_none(), "ジョブが走っているのに窓が残っている");
+        assert_eq!(
+            finish_action::reservation(),
+            FinishAction::Shutdown,
+            "中断で予約が外れた"
+        );
+        finish_action::reset_for_test();
+    }
+
+    /// **落ち着いたままなら 1 秒ぶん進めるだけで、窓も予約もそのまま。**（上の対照。
+    /// `on_tick` が材料を取り違えて常に閉じる退行を拾う）
+    #[test]
+    fn a_tick_while_idle_counts_down_without_closing() {
+        let window = open_with_shutdown();
+        send(window, WM_TIMER, TICK_TIMER_ID);
+        assert_eq!(active(), Some(window));
+        assert_eq!(finish_action::reservation(), FinishAction::Shutdown);
+        send(
+            window,
+            windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
+            ID_BTN_CANCEL as usize,
+        );
+        finish_action::reset_for_test();
     }
 }

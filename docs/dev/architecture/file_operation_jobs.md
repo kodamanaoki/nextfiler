@@ -626,7 +626,9 @@ let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // 未完了ジョブを
 （窓どうしの `WindowState` は覗き合わない）。
 
 - 書く地点は、投入の合流点 `record_job_submission`、完了の合流点 `handle_file_op_complete`、
-  内蔵コマンドの列（#1536）の開始・終了、窓の `WM_DESTROY`（`forget_window`）。`Dedicated` 経路は
+  内蔵コマンドの列（#1536）の開始・終了、窓の `WM_DESTROY`（`forget_window`）。**処理中のまま壊れた
+  窓は孤児として数え続ける**（`JobManager` は `Drop` でジョブを止めず、完了通知は壊れた窓へ届かない。
+  外して落ち着いた扱いにすると残ったジョブの書き込み中に電源を落とす）。`Dedicated` 経路は
   `processing_tasks_count` と同じ線引きで数えない。
 - 全窓が落ち着いた遷移で予約があれば `AppMessage::CheckFinishAction` を**投函**する。その場で
   カウントダウンを出さないのは、落ち着いた地点が完了処理や列の判定の途中で、次の投入より先に
