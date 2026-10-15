@@ -2280,6 +2280,7 @@ toast-checksum-sfv-backslash-newline = 「\」か改行を含む名前は SFV �
 toast-checksum-sfv-trailing-space = 末尾が空白の名前は SFV で書けません
 checksum-verify-title = チェックサムファイルで検証
 checksum-verify-col-status = 結果
+checksum-verify-col-source = チェックサム
 checksum-verify-col-file = ファイル
 checksum-verify-col-algorithm = 方式
 checksum-verify-status-match = ✓ 一致
