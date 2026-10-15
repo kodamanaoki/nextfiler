@@ -95,13 +95,24 @@ fn map_win32_error(code: u32, err: io::Error) -> AppError {
     }
 }
 
+/// `windows::core::Error` から Win32 エラーコードを取り出す。FACILITY_WIN32 の HRESULT
+/// （`0x8007xxxx`）のときだけ `Some`。
+///
+/// `io::Error::from(e).raw_os_error()` は使えない——Win32 コードではなく **HRESULT そのもの**
+/// （例: `ERROR_NOT_SUPPORTED` は `-2147024846` = `0x80070032`）を返すので、1 / 50 と一致せず
+/// 非対応が汎用の入出力エラーとして出ていた（#1464 の実機検証で実測）。下位 16 bit を無条件に
+/// 読むと、今度は別 facility の HRESULT を Win32 コードと取り違える。
+fn win32_code_of(e: &windows::core::Error) -> Option<u32> {
+    const FACILITY_WIN32: u32 = 7;
+    let hr = e.code().0 as u32;
+    let failure = hr & 0x8000_0000 != 0;
+    (failure && (hr >> 16) & 0x1FFF == FACILITY_WIN32).then_some(hr & 0xFFFF)
+}
+
 fn map_windows_error(e: windows::core::Error) -> AppError {
-    // FACILITY_WIN32 の HRESULT だけが Win32 コードへ戻る（`raw_os_error` が None なら
-    // Win32 由来でないので、下位 16 bit を誤って Win32 コードとみなさず `Io` のまま返す）。
-    let err = io::Error::from(e);
-    match err.raw_os_error() {
-        Some(code) => map_win32_error(code as u32, err),
-        None => AppError::Io(err),
+    match win32_code_of(&e) {
+        Some(code) => map_win32_error(code, e.into()),
+        None => AppError::Io(e.into()),
     }
 }
 
@@ -260,5 +271,31 @@ mod tests {
         }
         let e = map_win32_error(5, io::Error::from_raw_os_error(5));
         assert!(matches!(e, AppError::Io(ref io) if io.raw_os_error() == Some(5)));
+    }
+
+    /// API が実際に返す形（`windows::core::Error` の HRESULT）から写す。`map_win32_error` だけを
+    /// 測っていたため、HRESULT を Win32 コードとして渡す退行（実機で「入出力エラー」表示）を
+    /// 見逃した。
+    #[test]
+    fn map_windows_error_from_hresult() {
+        use windows::core::{Error, HRESULT};
+        let err = |hr: u32| Error::from(HRESULT(hr as i32));
+        // HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED / ERROR_INVALID_FUNCTION)。
+        for hr in [0x8007_0032u32, 0x8007_0001] {
+            assert!(
+                matches!(map_windows_error(err(hr)), AppError::Unsupported),
+                "{hr:#x}"
+            );
+        }
+        // HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) は Io のまま。
+        assert!(matches!(
+            map_windows_error(err(0x8007_0005)),
+            AppError::Io(_)
+        ));
+        // 別 facility で下位 16 bit が 50 のもの（FACILITY_ITF）は Win32 コードとみなさない。
+        assert!(matches!(
+            map_windows_error(err(0x8004_0032)),
+            AppError::Io(_)
+        ));
     }
 }
