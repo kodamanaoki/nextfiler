@@ -616,6 +616,26 @@ let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // 未完了ジョブを
   結末・エラー本文を積み、ジョブ一覧の下段「完了」の区画が新しい順に出す。判断の記録は
   [`job_queue_visibility.md`](job_queue_visibility.md) の「完了ジョブの履歴」。
 
+### 完了時アクションの台帳（#1460）
+
+進捗ダイアログの「完了時」コンボで予約した電源操作は、**プロセス内の全窓でジョブが無くなった**ときに
+実行します。`JobManager` と `processing_tasks_count` は窓ごとにある（#798）ので、窓 1 枚の数だけを
+見ると別の窓のコピー中に実行してしまいます。そこで各窓が自分の「処理中」
+（`processing_tasks_count > 0 || command_sequence.is_some()`）を
+`presentation/windows/finish_action.rs` のスレッドローカルな台帳へ書き、判定は台帳全体で行います
+（窓どうしの `WindowState` は覗き合わない）。
+
+- 書く地点は、投入の合流点 `record_job_submission`、完了の合流点 `handle_file_op_complete`、
+  内蔵コマンドの列（#1536）の開始・終了、窓の `WM_DESTROY`（`forget_window`）。`Dedicated` 経路は
+  `processing_tasks_count` と同じ線引きで数えない。
+- 全窓が落ち着いた遷移で予約があれば `AppMessage::CheckFinishAction` を**投函**する。その場で
+  カウントダウンを出さないのは、落ち着いた地点が完了処理や列の判定の途中で、次の投入より先に
+  判定を確定させないため。配送先で再確認してから `NextFilerFinishActionWindow` を開く。
+- カウントダウン中の中断・停止・実行の判定は純関数 `tick_decision`。実行は
+  `infrastructure/power.rs`、失敗は `AppMessage::FinishActionFailed`。
+- 予約は台帳に 1 つだけで config には書かず、実行・取り消しで「何もしない」へ戻る。
+- UI 仕様: [progress.md §12](../specs/ui/dialogs/progress.md)
+
 ## 後続子 Issue のスコープ外
 
 - **Undo/Redo**（`FileUndoManager` 相当）— Epic #443 の対象外。後に #541（コマンドスタック基盤）以降で
