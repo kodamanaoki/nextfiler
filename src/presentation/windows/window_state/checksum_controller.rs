@@ -158,14 +158,14 @@ impl ChecksumController {
             return;
         };
         if let Some(choice) = choice {
-            // 選んだ形式で書けない名前（SFV の `;` 始まり・`\` か改行・末尾の空白）は、ジョブを
+            // 選んだ形式で書けない名前（全形式の `/`・SFV の `;` 始まり・`\` か改行・末尾の空白）は、ジョブを
             // 投げる前に理由を添えて断る。ジョブの `InvalidFileName` は「無効なファイル名です」と
             // しか言えず、同じ名前が SHA-256 なら書けることが伝わらない（実機で確認）。
             if let Some((_, reason)) = crate::application::checksum_file::unrepresentable_name(
                 choice.format,
                 modal.items.iter().map(|i| i.name.as_str()),
             ) {
-                Self::toast_warn(state, sfv_unrepresentable_toast(reason));
+                Self::toast_warn(state, unrepresentable_toast(reason));
                 return;
             }
             Self::submit_create(state, modal, choice);
@@ -332,18 +332,17 @@ impl ChecksumController {
     }
 }
 
-/// SFV で書けない理由ごとのトースト。どの形が書けないかを名指しする（トーストは約 27 文字で
+/// 書けない理由ごとのトースト。どの形が書けないかを名指しする（トーストは約 27 文字で
 /// 切れるので、ほかの形式の案内は仕様書に置く）。
-fn sfv_unrepresentable_toast(
-    reason: crate::application::checksum_file::SfvUnrepresentable,
-) -> String {
-    use crate::application::checksum_file::SfvUnrepresentable;
+fn unrepresentable_toast(reason: crate::application::checksum_file::Unrepresentable) -> String {
+    use crate::application::checksum_file::Unrepresentable;
     match reason {
-        SfvUnrepresentable::CommentMark => crate::fl!("toast-checksum-sfv-unrepresentable"),
-        SfvUnrepresentable::BackslashOrNewline => {
+        Unrepresentable::Slash => crate::fl!("toast-checksum-slash"),
+        Unrepresentable::CommentMark => crate::fl!("toast-checksum-sfv-unrepresentable"),
+        Unrepresentable::BackslashOrNewline => {
             crate::fl!("toast-checksum-sfv-backslash-newline")
         }
-        SfvUnrepresentable::TrailingWhitespace => crate::fl!("toast-checksum-sfv-trailing-space"),
+        Unrepresentable::TrailingWhitespace => crate::fl!("toast-checksum-sfv-trailing-space"),
     }
 }
 
@@ -415,19 +414,23 @@ mod tests {
     /// 理由ごとに、その形を名指しするトーストを選ぶ（腕の取り違えは入口のテストでは見えない——
     /// テストのハーネスにはトーストが無い）。
     #[test]
-    fn sfv_unrepresentable_toast_names_the_reason() {
-        use crate::application::checksum_file::SfvUnrepresentable::*;
+    fn unrepresentable_toast_names_the_reason() {
+        use crate::application::checksum_file::Unrepresentable::*;
         crate::tests::i18n::init_i18n();
         assert_eq!(
-            sfv_unrepresentable_toast(CommentMark),
+            unrepresentable_toast(Slash),
+            crate::fl!("toast-checksum-slash")
+        );
+        assert_eq!(
+            unrepresentable_toast(CommentMark),
             crate::fl!("toast-checksum-sfv-unrepresentable")
         );
         assert_eq!(
-            sfv_unrepresentable_toast(BackslashOrNewline),
+            unrepresentable_toast(BackslashOrNewline),
             crate::fl!("toast-checksum-sfv-backslash-newline")
         );
         assert_eq!(
-            sfv_unrepresentable_toast(TrailingWhitespace),
+            unrepresentable_toast(TrailingWhitespace),
             crate::fl!("toast-checksum-sfv-trailing-space")
         );
     }

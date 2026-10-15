@@ -291,20 +291,26 @@ pub enum EntryPath {
 ///
 /// 区切りは `/` と `\`。ただし `backslash_in_name` が真（行頭 `\` のエスケープで戻した名前）なら
 /// `\` は名前の一部で、区切りは `/` だけ（[`ChecksumEntry::backslash_in_name`]）。
+///
+/// ドライブ指定とみなすのは「ASCII 英字＋`:`＋その行の区切り文字」で始まる行（`C:\…`・`C:/…`）だけ。
+/// `x:y.txt` のように 2 文字目が `:` なだけの名前（SFTP などでは付けられる）は名前として探す。
+/// 検証は一覧の名前キー照合で 1 セグメントずつ降りる（パスを合成しない）ので、判定を絞っても
+/// 基準フォルダーの外は読まない。
 pub fn split_relative_entry(raw: &str, backslash_in_name: bool) -> EntryPath {
-    let starts_absolute = if backslash_in_name {
-        raw.starts_with('/')
-    } else {
-        raw.starts_with(['/', '\\'])
-    };
-    if starts_absolute || raw.contains("://") || raw.chars().nth(1) == Some(':') {
-        return EntryPath::Unresolvable;
-    }
     let separators: &[char] = if backslash_in_name {
         &['/']
     } else {
         &['/', '\\']
     };
+    let starts_absolute = raw.starts_with(separators);
+    let mut chars = raw.chars();
+    let has_drive = matches!(
+        (chars.next(), chars.next(), chars.next()),
+        (Some(d), Some(':'), Some(sep)) if d.is_ascii_alphabetic() && separators.contains(&sep)
+    );
+    if starts_absolute || raw.contains("://") || has_drive {
+        return EntryPath::Unresolvable;
+    }
     let mut segments = Vec::new();
     for seg in raw.split(separators) {
         match seg {
@@ -349,41 +355,48 @@ pub fn swap_extension(name: &str, from: ChecksumFormat, to: ChecksumFormat) -> S
     }
 }
 
-/// SFV で書けない名前の理由。SFV にはエスケープの規則が無いので、[`parse_sfv_line`] と
-/// [`split_relative_entry`] が元の名前へ戻せない形はどれも書く前に断るしかない。
+/// チェックサムファイルに書けない名前の理由。[`parse_sfv_line`] / [`split_relative_entry`] が
+/// 元の名前へ戻せない形は、書く前に断るしかない。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SfvUnrepresentable {
+pub enum Unrepresentable {
+    /// `/` を含む。どの形式にもエスケープが無く、区切りとして割られて「見つかりません」になる
+    /// （同名のフォルダー内のファイルを照合しうる）。ローカルの名前には付かないが、
+    /// Google Drive では付けられる。**全形式**で断る。
+    Slash,
     /// `;` で始まる（前の空白も含む）。行ごとコメントとして読み飛ばされ、検証で結果にも
-    /// 「読み取れない行」にも出ずに**黙って抜け落ちる**。
+    /// 「読み取れない行」にも出ずに**黙って抜け落ちる**。SFV だけ。
     CommentMark,
     /// `\` か改行を含む。`\` は区切りとして分割され（「見つかりません」、同名のフォルダーと
     /// ファイルがあれば別の実体を照合する）、改行は行そのものを割る。ローカルの名前には
-    /// 付かないが、Google Drive / SFTP / WebDAV では付けられる。
+    /// 付かないが、Google Drive / SFTP / WebDAV では付けられる。SFV だけ。
     BackslashOrNewline,
     /// 末尾が空白（`char::is_whitespace`）。解析が名前の末尾を `trim_end` するので削れて
-    /// 「見つかりません」になる。全角空白はローカルの名前の末尾にも付けられる。
+    /// 「見つかりません」になる。全角空白はローカルの名前の末尾にも付けられる。SFV だけ。
     TrailingWhitespace,
 }
 
 /// `format` で書くと検証で元の名前へ戻らない名前を、理由と一緒に返す（無ければ `None`）。
 ///
-/// 判定するのは SFV に固有の形だけ——GNU / BSD 形式は行頭が 16 進で、`\`・改行・CR は GNU の規則で
-/// エスケープできる。どの形式でも戻らない形（`/` を含む・2 文字目が `:`）はここでは見ない。
+/// `/` は全形式で断る（判定順は先頭）。残りは SFV に固有の形だけ——GNU / BSD 形式は行頭が 16 進で、
+/// `\`・改行・CR は GNU の規則でエスケープできる。2 文字目が `:` の名前は検証側で名前として
+/// 探すので、ここでは見ない（[`split_relative_entry`]）。
 /// 作成の入口（理由を添えて断る）とジョブ（最後の砦）が共有する。
 pub fn unrepresentable_name<'a>(
     format: ChecksumFormat,
     names: impl IntoIterator<Item = &'a str>,
-) -> Option<(&'a str, SfvUnrepresentable)> {
-    if format != ChecksumFormat::Sfv {
-        return None;
-    }
+) -> Option<(&'a str, Unrepresentable)> {
+    let sfv = format == ChecksumFormat::Sfv;
     names.into_iter().find_map(|n| {
-        let reason = if n.trim_start().starts_with(';') {
-            SfvUnrepresentable::CommentMark
+        let reason = if n.contains('/') {
+            Unrepresentable::Slash
+        } else if !sfv {
+            return None;
+        } else if n.trim_start().starts_with(';') {
+            Unrepresentable::CommentMark
         } else if n.contains(['\\', '\n']) {
-            SfvUnrepresentable::BackslashOrNewline
+            Unrepresentable::BackslashOrNewline
         } else if n.ends_with(char::is_whitespace) {
-            SfvUnrepresentable::TrailingWhitespace
+            Unrepresentable::TrailingWhitespace
         } else {
             return None;
         };
@@ -763,11 +776,11 @@ mod tests {
         );
     }
 
-    /// SFV でだけ、`;` 始まり（前の空白も含む）・`\` か改行を含む・末尾が空白の名前を、理由と
-    /// 一緒に書けない名前として返す（最初に当たったもの）。
+    /// `/` は全形式で、`;` 始まり（前の空白も含む）・`\` か改行を含む・末尾が空白の名前は SFV でだけ、
+    /// 理由と一緒に書けない名前として返す（最初に当たったもの。`/` が先頭の判定）。
     #[test]
-    fn only_sfv_rejects_unrepresentable_names_with_a_reason() {
-        use SfvUnrepresentable::*;
+    fn rejects_unrepresentable_names_with_a_reason() {
+        use Unrepresentable::*;
         let sfv = |n: &'static str| unrepresentable_name(ChecksumFormat::Sfv, [n]);
         assert_eq!(
             unrepresentable_name(ChecksumFormat::Sfv, ["a.txt", " ;b.txt", ";c.txt"]),
@@ -781,6 +794,17 @@ mod tests {
             Some(("a.txt\u{3000}", TrailingWhitespace))
         );
         assert_eq!(sfv("a;b.txt"), None);
+        // `/` は全形式。SFV 固有の形と重なっても `/` が先に返る。
+        for format in ChecksumFormat::ALL {
+            assert_eq!(
+                unrepresentable_name(format, ["ok.txt", "a/b.txt"]),
+                Some(("a/b.txt", Slash)),
+                "{format:?}"
+            );
+        }
+        assert_eq!(sfv(";a/b"), Some((";a/b", Slash)));
+        assert_eq!(sfv("a\\b/c "), Some(("a\\b/c ", Slash)));
+        // SFV 固有の形は GNU 3 形式では書ける。
         let names = [";a", "a\\b", "a\nb", "a "];
         for format in [
             ChecksumFormat::Sha256,
@@ -791,12 +815,11 @@ mod tests {
         }
     }
 
-    /// 列挙した形について、SFV で断る名前は、書いて読み戻すと元の名前の 1 セグメントにならない
-    /// ものと一致する（`/` を含む・2 文字目が `:` の名前は形式によらず戻らないので対象外）。
-    /// 解析器（`parse_sfv_line` の区切り・`trim_end`、`split_relative_entry` の区切り）と判定が
-    /// ずれると、黙って壊れたファイルを書くか、書ける名前を断るかのどちらかになる。
+    /// 全形式について、断る名前は、書いて読み戻すと元の名前の 1 セグメントにならないものと一致する。
+    /// 解析器（`parse_sfv_line` の区切り・`trim_end`、`split_relative_entry` の区切りとドライブ判定）と
+    /// 判定がずれると、黙って壊れたファイルを書くか、書ける名前を断るかのどちらかになる。
     #[test]
-    fn sfv_unrepresentable_matches_what_parse_cannot_round_trip() {
+    fn unrepresentable_matches_what_parse_cannot_round_trip() {
         let names = [
             "plain.txt",
             "a b",
@@ -812,24 +835,65 @@ mod tests {
             "a\u{a0}",
             ";x",
             " ;x",
+            "a/b",
+            "x:y.txt",
+            "1:x",
+            "C:",
+            "C:x",
+            "C:\\x",
+            "a::b",
+            "/a",
+            "a/",
         ];
-        for name in names {
-            let doc = format_document(
-                ChecksumFormat::Sfv,
-                &[(name.to_string(), "deadbeef".to_string())],
-            );
-            let parsed = parse_checksum_text(&doc, true);
-            let round_trips = matches!(
-                parsed.entries.as_slice(),
-                [e] if split_relative_entry(&e.raw_path, e.backslash_in_name)
-                    == EntryPath::Relative(vec![name.to_string()])
-            );
+        for format in ChecksumFormat::ALL {
+            let sfv = format == ChecksumFormat::Sfv;
+            let hex = match format {
+                ChecksumFormat::Sha256 => H256,
+                ChecksumFormat::Sha1 => H1,
+                ChecksumFormat::Md5 => H5,
+                ChecksumFormat::Sfv => "deadbeef",
+            };
+            for name in names {
+                let doc = format_document(format, &[(name.to_string(), hex.to_string())]);
+                let parsed = parse_checksum_text(&doc, sfv);
+                let round_trips = matches!(
+                    parsed.entries.as_slice(),
+                    [e] if split_relative_entry(&e.raw_path, e.backslash_in_name)
+                        == EntryPath::Relative(vec![name.to_string()])
+                );
+                assert_eq!(
+                    unrepresentable_name(format, [name]).is_none(),
+                    round_trips,
+                    "{format:?} {name:?}"
+                );
+            }
+        }
+    }
+
+    /// ドライブ指定とみなすのは「英字＋`:`＋行の区切り文字」で始まる行だけ。2 文字目が `:` なだけの
+    /// 名前は名前として探す（SFTP などでは付けられる）。
+    #[test]
+    fn drive_letter_followed_by_separator_is_unresolvable() {
+        for raw in ["C:\\x", "C:/x", "c:\\x"] {
             assert_eq!(
-                unrepresentable_name(ChecksumFormat::Sfv, [name]).is_none(),
-                round_trips,
-                "{name:?}"
+                split_relative_entry(raw, false),
+                EntryPath::Unresolvable,
+                "{raw}"
             );
         }
+        for raw in ["x:y.txt", "C:x", "1:x", "C:"] {
+            assert_eq!(
+                split_relative_entry(raw, false),
+                EntryPath::Relative(vec![raw.to_string()]),
+                "{raw}"
+            );
+        }
+        // 行頭 `\` のエスケープで戻した名前では `\` は区切りでなく名前の一部。
+        assert_eq!(
+            split_relative_entry("C:\\x", true),
+            EntryPath::Relative(vec!["C:\\x".to_string()])
+        );
+        assert_eq!(split_relative_entry("C:/x", true), EntryPath::Unresolvable);
     }
 
     #[test]

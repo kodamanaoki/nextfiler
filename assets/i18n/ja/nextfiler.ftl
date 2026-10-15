@@ -2289,6 +2289,8 @@ toast-checksum-sfv-unrepresentable = 「;」で始まる名前は SFV で書け�
 # SFV にはエスケープが無く、「\」は区切り・改行は行の切れ目・末尾の空白は削れて読まれる（#2628）。
 toast-checksum-sfv-backslash-newline = 「\」か改行を含む名前は SFV で書けません
 toast-checksum-sfv-trailing-space = 末尾が空白の名前は SFV で書けません
+# どの形式にも「/」のエスケープは無く、区切りとして割られて読まれる（#2644）。
+toast-checksum-slash = 「/」を含む名前はチェックサムファイルに書けません
 checksum-verify-title = チェックサムファイルで検証
 checksum-verify-col-status = 結果
 checksum-verify-col-source = チェックサム
