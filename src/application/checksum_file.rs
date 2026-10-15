@@ -64,6 +64,9 @@ impl ChecksumFormat {
 ///
 /// CR は coreutils 9 系と同じく位置を問わずエスケープする。生のまま書くと、名前の末尾の CR を
 /// 解析が行末の CR（CRLF）として落とし、自分で作ったファイルが「見つかりません」になる（#2645）。
+/// 代わりに coreutils 8.x の `-c` はこの行を「improperly formatted」として読まない（8.32 で実測。
+/// 8.x の戻しは `\\` と `\n` だけ）。名前の途中の CR は生のままなら 8.x でも読めていたが、末尾の CR を
+/// 自分で検証できることを優先する。
 fn gnu_needs_escape(name: &str) -> bool {
     name.contains(['\\', '\n', '\r'])
 }
@@ -365,7 +368,8 @@ pub enum SfvUnrepresentable {
 /// `format` で書くと検証で元の名前へ戻らない名前を、理由と一緒に返す（無ければ `None`）。
 ///
 /// 判定するのは SFV に固有の形だけ——GNU / BSD 形式は行頭が 16 進で、`\`・改行・CR は GNU の規則で
-/// エスケープできる。どの形式でも戻らない形（`/` を含む・2 文字目が `:`）はここでは見ない。作成の入口（理由を添えて断る）とジョブ（最後の砦）が共有する。
+/// エスケープできる。どの形式でも戻らない形（`/` を含む・2 文字目が `:`）はここでは見ない。
+/// 作成の入口（理由を添えて断る）とジョブ（最後の砦）が共有する。
 pub fn unrepresentable_name<'a>(
     format: ChecksumFormat,
     names: impl IntoIterator<Item = &'a str>,
