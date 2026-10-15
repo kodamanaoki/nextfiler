@@ -6910,6 +6910,41 @@ mod transfer_undo_accumulator_tests {
         );
     }
 
+    /// #2633: 途中で失敗した項目が宛先に何かを残した（`Failed { wrote: true }`）ときは、取り消せる記録
+    /// （`items`）には載せず、実変更の旗 `changed_any` だけを立てる。何も書いていなければ立てない。
+    /// 落ちる条件: `Failed` を無視する（Redo が捨てられず、残した物があるのに古い Redo が生き残る）／
+    /// `items` に載せる（コピーは FS 跨ぎの取り消しを持たず、移動は出所が残るので戻すと衝突する）／
+    /// `wrote` を見ずに常に立てる（何も書いていない失敗でも Redo を捨てる）。
+    #[test]
+    fn add_streaming_failed_with_writes_marks_changed_any() {
+        let src_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\src"]));
+        let mut acc = TransferUndoAccumulator::new();
+        acc.add_streaming(
+            &src_fs,
+            &[outcome(
+                "C:\\src\\a",
+                ItemOutcomeKind::Failed { wrote: true },
+            )],
+        );
+        assert!(acc.changed_any, "残した物が実変更として数えられない");
+        assert!(
+            acc.items.is_empty(),
+            "失敗した項目は取り消せる記録に載らない"
+        );
+        assert!(!acc.clean, "途中で失敗した転送は完全コピーではない");
+
+        let mut acc = TransferUndoAccumulator::new();
+        acc.add_streaming(
+            &src_fs,
+            &[outcome(
+                "C:\\src\\a",
+                ItemOutcomeKind::Failed { wrote: false },
+            )],
+        );
+        assert!(!acc.changed_any, "何も書いていない失敗が実変更になっている");
+        assert!(acc.items.is_empty());
+    }
+
     /// #2532: 着地の無いストリーミングの実績は従来どおり clean で、`overwritten` は空。
     /// 落ちる条件: 着地の判定を締めすぎて、取り消せる FS 跨ぎの移動まで Undo 対象から落とす。
     #[test]

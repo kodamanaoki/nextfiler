@@ -7913,6 +7913,37 @@ mod tests {
         assert!(s.undo_stack.is_empty());
     }
 
+    /// #2633: 取り消せる記録（`items`）が空でも、途中で失敗した項目が宛先に残した物（`changed_any`）が
+    /// あれば実変更で、Redo の系列を捨てる。`undo_stack` には何も積まない。
+    /// 落ちる条件: `mutated` に `changed_any` を含めない（残した物があるのに古い Redo が生き残り、
+    /// 次の Redo が実態とずれた状態へ適用される）／対照の `changed_any: false` まで捨てる。
+    #[test]
+    fn forward_transfer_failure_with_partial_landing_clears_redo() {
+        for (changed_any, redo_len) in [(true, 0), (false, 1)] {
+            let mut s = UndoState::default();
+            s.redo_stack.push(opaque().into());
+            let fs = local_fs();
+            let id = JobId::from_raw(15);
+            s.pending.insert(
+                id,
+                JobHistoryContext::ForwardTransfer(pending_copy(&fs, false)),
+            );
+            let info = TransferUndoInfo {
+                items: Vec::new(),
+                clean: false,
+                overwrote: false,
+                move_source_retained: false,
+                changed_any,
+                ..clean_info()
+            };
+
+            s.apply_completion(id, false, Some(info), Vec::new());
+
+            assert_eq!(s.redo_stack.len(), redo_len, "changed_any={changed_any}");
+            assert!(s.undo_stack.is_empty(), "changed_any={changed_any}");
+        }
+    }
+
     #[test]
     fn partial_record_cross_fs_copy_is_none() {
         // FS 跨ぎ copy の完了済み項目は dest をごみ箱送りできない（クラウド永続削除）ため対象外。

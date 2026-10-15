@@ -1068,3 +1068,191 @@ fn untried_group_rows_carry_the_fs_of_their_own_group() {
         }
     });
 }
+
+// -------------------------------------------------------------------------
+// 途中で失敗・中断した転送の後始末（#2633）
+// -------------------------------------------------------------------------
+
+/// 出所: `C:\src\d\{sub\x.txt, bad.txt}`。すべての項目が更新日時を持つ。
+///
+/// 列挙は `[bad.txt, sub]` の順で、キューが LIFO なので `sub` が先に運ばれ（`x.txt` を書く）、
+/// 最後に `bad.txt` で止まる。`bad.txt` は読めない（`open_read` が失敗する）。
+fn source_with_times() -> Arc<MockFileSystem> {
+    let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    let src = Arc::new(
+        MockFileSystem::new(vec![
+            "C:\\src\\d",
+            "C:\\src\\d\\sub",
+            "C:\\src\\d\\sub\\x.txt",
+            "C:\\src\\d\\bad.txt",
+        ])
+        .item_last_modified(stamp),
+    );
+    src.mark_as_dir(PathBuf::from("C:\\src\\d"));
+    src.mark_as_dir(PathBuf::from("C:\\src\\d\\sub"));
+    src.set_directory_listing(
+        PathBuf::from("C:\\src\\d"),
+        vec![
+            item(
+                "C:\\src\\d\\bad.txt",
+                "bad.txt",
+                crate::domain::FileType::File,
+            ),
+            item("C:\\src\\d\\sub", "sub", crate::domain::FileType::Directory),
+        ],
+    );
+    src.set_directory_listing(
+        PathBuf::from("C:\\src\\d\\sub"),
+        vec![item(
+            "C:\\src\\d\\sub\\x.txt",
+            "x.txt",
+            crate::domain::FileType::File,
+        )],
+    );
+    src.set_read_data(PathBuf::from("C:\\src\\d\\sub\\x.txt"), b"data".to_vec());
+    src.set_open_read_unsupported(PathBuf::from("C:\\src\\d\\bad.txt"));
+    src
+}
+
+/// 更新日時の変更を受け付ける宛先。
+fn timestamp_dest() -> Arc<MockFileSystem> {
+    Arc::new(
+        MockFileSystem::new(vec!["C:\\dest"])
+            .timestamp_support(crate::domain::file_system::TimestampSupport::ModifiedOnly),
+    )
+}
+
+/// 宛先へ届いた `update_timestamps` のパス（呼ばれた順）。
+fn stamped(dest: &Arc<MockFileSystem>) -> Vec<PathBuf> {
+    dest.get_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            CallLog::UpdateTimestamps(p) => Some(p),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `preserve_dir_timestamps = true` で `cross_fs_copy_items` を走らせる。
+/// `cancel` を渡したときは、最初の進捗通知で立てる（フォルダーの配下で中断する）。
+fn copy_preserving_dir_times(
+    src: &Arc<MockFileSystem>,
+    dest: &Arc<MockFileSystem>,
+    srcs: &[&str],
+    cancel: Option<&AtomicBool>,
+) -> (
+    Vec<ItemOutcome>,
+    Vec<UnfinishedItem>,
+    Result<(), crate::domain::error::AppError>,
+) {
+    let src_fs: Arc<dyn FileSystem> = src.clone();
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
+    let progress = |_: crate::domain::file_system::ProgressInfo| {
+        if let Some(c) = cancel {
+            c.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
+    cross_fs_copy_items(
+        srcs.iter().map(PathBuf::from).collect(),
+        None,
+        None,
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &progress,
+        cancel,
+        &mut conflict,
+        true,
+        None,
+        None,
+    )
+}
+
+/// 途中で失敗しても、それまでに作ったフォルダー（`d` と `d\sub`）の更新日時を書き戻す。
+///
+/// 書き戻しを完走時だけに置く実装（#2633 以前）では、`x.txt` を書いた時点で進んだ `d\sub` の
+/// 日時が転送時刻のまま残る。なお書き戻す値（出所の日時）はモックのログに載らないので、
+/// ここは「どのパスへ届いたか」だけを見る。
+#[test]
+fn failed_item_restores_times_of_folders_it_created() {
+    let src = source_with_times();
+    let dest = timestamp_dest();
+    let (_outcomes, _unfinished, res) =
+        copy_preserving_dir_times(&src, &dest, &["C:\\src\\d"], None);
+
+    assert!(res.is_err(), "bad.txt の失敗が成功として返った");
+    let dirs: Vec<PathBuf> = stamped(&dest)
+        .into_iter()
+        .filter(|p| p.extension().is_none())
+        .collect();
+    // 適用は子が先（`apply_modified` は逆順）。
+    assert_eq!(
+        dirs,
+        vec![
+            PathBuf::from("C:\\dest\\d\\sub"),
+            PathBuf::from("C:\\dest\\d")
+        ]
+    );
+}
+
+/// 利用者が中断したときは、フォルダーの更新日時を書き戻さない（`update_timestamps` が 1 件も届かない）。
+///
+/// 中断でも書き戻す実装は、止めた操作のあとに宛先（クラウドなら往復）へ手を足す。
+#[test]
+fn cancelled_item_does_not_restore_folder_times() {
+    let src = source_with_times();
+    let dest = timestamp_dest();
+    let cancel = AtomicBool::new(false);
+    let (_outcomes, _unfinished, res) =
+        copy_preserving_dir_times(&src, &dest, &["C:\\src\\d"], Some(&cancel));
+
+    assert!(matches!(
+        res,
+        Err(crate::domain::error::AppError::OperationCancelled)
+    ));
+    assert!(
+        stamped(&dest).is_empty(),
+        "中断なのに日時を書き戻した: {:?}",
+        stamped(&dest)
+    );
+}
+
+/// 失敗した項目は、失敗するまでに宛先へ書いたかを `wrote` で運ぶ。
+///
+/// 子を書いた後の失敗は `wrote: true`。トップレベルのファイル自身が `open_read` で失敗したときは
+/// 宛先に何も作っていない（`open_read` は `create_file` / `open_write` より前）ので `wrote: false`。
+#[test]
+fn failed_item_reports_what_it_wrote() {
+    let src = source_with_times();
+    let dst = dest();
+    let (outcomes, _unfinished, res) = copy(&src, &dst, &["C:\\src\\d"]);
+    assert!(res.is_err());
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [ItemOutcome {
+                kind: ItemOutcomeKind::Failed { wrote: true },
+                ..
+            }]
+        ),
+        "書いた物が残るのに wrote が立たない: {outcomes:?}"
+    );
+
+    let src = source(&[]);
+    src.set_open_read_unsupported(PathBuf::from("C:\\src\\solo.txt"));
+    let dst = dest();
+    let (outcomes, _unfinished, res) = copy(&src, &dst, &["C:\\src\\solo.txt"]);
+    assert!(res.is_err());
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [ItemOutcome {
+                kind: ItemOutcomeKind::Failed { wrote: false },
+                ..
+            }]
+        ),
+        "何も書いていないのに wrote が立っている: {outcomes:?}"
+    );
+}
