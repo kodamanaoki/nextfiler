@@ -46,6 +46,16 @@ const CANCEL_BUTTON_ID: i32 = 2; // IDCANCEL
 const CASCADE_STEP: i32 = 24;
 /// 速度・残り時間の行のコントロール id（100/101/102/103 は既存のラベル・バー）。
 const RATE_TEXT_ID: i32 = 104;
+/// 「完了時:」のラベルとコンボ（#1460）。ボタン行の左に置く。
+const FINISH_LABEL_ID: i32 = 105;
+const FINISH_COMBO_ID: i32 = 106;
+const FINISH_LABEL_W: i32 = 72;
+const FINISH_COMBO_W: i32 = 140;
+/// コンボのドロップダウンを含めた高さ（項目は最大 4 つ）。
+const FINISH_COMBO_DROP_H: i32 = 160;
+/// ボタン（高さ 30）の行の中で縦に揃えるためのずれ。
+const FINISH_LABEL_DY: i32 = 7;
+const FINISH_COMBO_DY: i32 = 4;
 
 // 1ファイル用ダイアログのレイアウト定数（ファイル数バーなし、96 DPI 基準）
 // ギャップ: op_label→item_text=8px, item_text→bar=8px, bar→rate=8px, rate→separator=12px,
@@ -150,6 +160,98 @@ fn create_cancel_button(window: HWND, y_base: i32, dpi: u32) -> HWND {
         .id(CANCEL_BUTTON_ID)
         .build()
         .unwrap_or_default()
+}
+
+/// 「完了時」のラベルとコンボの置き場所（`(id, x, y, w, h)`）。作成時も DPI 変更時もここから引く。
+fn finish_action_layout(y_base: i32, dpi: u32) -> [(i32, i32, i32, i32, i32); 2] {
+    let mx = scale_to_dpi(DIALOG_MARGIN_X, dpi);
+    [
+        (
+            FINISH_LABEL_ID,
+            mx,
+            scale_to_dpi(y_base + FINISH_LABEL_DY, dpi),
+            scale_to_dpi(FINISH_LABEL_W, dpi),
+            scale_to_dpi(OPERATION_LABEL_H, dpi),
+        ),
+        (
+            FINISH_COMBO_ID,
+            mx + scale_to_dpi(FINISH_LABEL_W + 4, dpi),
+            scale_to_dpi(y_base + FINISH_COMBO_DY, dpi),
+            scale_to_dpi(FINISH_COMBO_W, dpi),
+            scale_to_dpi(FINISH_COMBO_DROP_H, dpi),
+        ),
+    ]
+}
+
+/// 「完了時」のラベルとコンボを作り、予約を映すコンボとして台帳へ登録する（#1460）。
+///
+/// 予約はダイアログごとではなく**プロセスで 1 つ**——どのダイアログで変えても全部へ映る
+/// （`finish_action::set_reservation`）。
+fn create_finish_action_controls(window: HWND, y_base: i32, dpi: u32) {
+    use crate::presentation::windows::finish_action;
+    use windows::Win32::UI::WindowsAndMessaging::{CBS_DROPDOWNLIST, WS_TABSTOP, WS_VSCROLL};
+
+    let [label, combo] = finish_action_layout(y_base, dpi);
+    let _ = ControlBuilder::new(window, dpi)
+        .text(&crate::fl!("finish-action-label"))
+        .rect_raw(label.1, label.2, label.3, label.4)
+        .id(label.0)
+        .build();
+    let Ok(combo) = ControlBuilder::new(window, dpi)
+        .class(w!("COMBOBOX"))
+        .style(
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+        )
+        .rect_raw(combo.1, combo.2, combo.3, combo.4)
+        .id(combo.0)
+        .build()
+    else {
+        return;
+    };
+    finish_action::fill_combo(
+        combo,
+        crate::presentation::dialogs::finish_action_countdown_dialog::action_label,
+    );
+    finish_action::register_combo(combo);
+}
+
+/// DPI が変わったら「完了時」のラベルとコンボを置き直す。
+fn place_finish_action_controls(window: HWND, y_base: i32, dpi: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::GetDlgItem;
+    for (ctrl_id, x, y, w, h) in finish_action_layout(y_base, dpi) {
+        // SAFETY: 自前の子コントロールを置き直すだけ。
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+                let _ = SetWindowPos(ctrl, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
+}
+
+/// コンボの選択が変わったら予約を書き換える（`CBN_SELCHANGE`）。
+fn handle_finish_action_command(window: HWND, id: i32, code: u32) {
+    use crate::presentation::windows::finish_action;
+    use windows::Win32::UI::WindowsAndMessaging::{CBN_SELCHANGE, GetDlgItem};
+
+    if id != FINISH_COMBO_ID || code != CBN_SELCHANGE {
+        return;
+    }
+    // SAFETY: 自前の子コントロール。
+    let Ok(combo) = (unsafe { GetDlgItem(Some(window), FINISH_COMBO_ID) }) else {
+        return;
+    };
+    if let Some(action) = finish_action::combo_selection(combo) {
+        finish_action::set_reservation(action);
+    }
+}
+
+/// 窓が壊れる前に、コンボの登録を外す。
+fn unregister_finish_action_combo(window: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::GetDlgItem;
+    // SAFETY: `WM_DESTROY` の時点では子はまだ生きている。
+    if let Ok(combo) = unsafe { GetDlgItem(Some(window), FINISH_COMBO_ID) } {
+        crate::presentation::windows::finish_action::unregister_combo(combo);
+    }
 }
 
 /// 窓を `slot` 段ぶん右下へずらす（[`CASCADE_STEP`]）。`slot == 0` は親の中央のままで触らない。
@@ -322,19 +424,29 @@ impl DialogHandler for SingleFileDialogState {
             create_progress_bar_control(window, 103, SINGLE_FILE_BYTES_BAR_Y, dpi);
         self.rate_text = create_rate_text(window, SINGLE_FILE_RATE_Y, dpi);
         self._cancel_button = create_cancel_button(window, SINGLE_FILE_CANCEL_Y, dpi);
+        create_finish_action_controls(window, SINGLE_FILE_CANCEL_Y, dpi);
 
         DialogHelper::apply_font_to_controls(
             window,
-            &[100, 101, 103, RATE_TEXT_ID, CANCEL_BUTTON_ID],
+            &[
+                100,
+                101,
+                103,
+                RATE_TEXT_ID,
+                CANCEL_BUTTON_ID,
+                FINISH_LABEL_ID,
+                FINISH_COMBO_ID,
+            ],
             self.h_font,
         );
         LRESULT(0)
     }
 
-    fn on_command(&mut self, _window: HWND, id: i32, _code: u32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, id: i32, code: u32) -> LRESULT {
         if id == CANCEL_BUTTON_ID {
             handle_cancel_click(self.item_text, self.parent, self.job_id);
         }
+        handle_finish_action_command(window, id, code);
         LRESULT(0)
     }
 
@@ -375,7 +487,15 @@ impl DialogHandler for SingleFileDialogState {
         if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
             DialogHelper::apply_font_to_controls(
                 window,
-                &[100, 101, 103, RATE_TEXT_ID, CANCEL_BUTTON_ID],
+                &[
+                    100,
+                    101,
+                    103,
+                    RATE_TEXT_ID,
+                    CANCEL_BUTTON_ID,
+                    FINISH_LABEL_ID,
+                    FINISH_COMBO_ID,
+                ],
                 new_font,
             );
             if let Some(old) = self.owned_font.replace(new_font) {
@@ -463,14 +583,16 @@ impl DialogHandler for SingleFileDialogState {
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+            place_finish_action_controls(window, SINGLE_FILE_CANCEL_Y, dpi);
             let _ = InvalidateRect(Some(window), None, true);
         }
 
         LRESULT(0)
     }
 
-    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+    fn on_destroy(&mut self, window: HWND) -> LRESULT {
         use windows::Win32::Graphics::Gdi::DeleteObject;
+        unregister_finish_action_combo(window);
         // ここから先、このダイアログのハンドルはどれも無効（#2036）。窓の死をオブジェクト側へ
         // 伝えられるのはこの 1 点だけで、以降 `live()` が何も配らなくなる。
         self.destroyed = true;
@@ -700,19 +822,30 @@ impl DialogHandler for MultiFileDialogState {
             create_progress_bar_control(window, 103, MULTI_FILE_BYTES_BAR_Y, dpi);
         self.rate_text = create_rate_text(window, MULTI_FILE_RATE_Y, dpi);
         self._cancel_button = create_cancel_button(window, MULTI_FILE_CANCEL_Y, dpi);
+        create_finish_action_controls(window, MULTI_FILE_CANCEL_Y, dpi);
 
         DialogHelper::apply_font_to_controls(
             window,
-            &[100, 101, 102, 103, RATE_TEXT_ID, CANCEL_BUTTON_ID],
+            &[
+                100,
+                101,
+                102,
+                103,
+                RATE_TEXT_ID,
+                CANCEL_BUTTON_ID,
+                FINISH_LABEL_ID,
+                FINISH_COMBO_ID,
+            ],
             self.h_font,
         );
         LRESULT(0)
     }
 
-    fn on_command(&mut self, _window: HWND, id: i32, _code: u32) -> LRESULT {
+    fn on_command(&mut self, window: HWND, id: i32, code: u32) -> LRESULT {
         if id == CANCEL_BUTTON_ID {
             handle_cancel_click(self.item_text, self.parent, self.job_id);
         }
+        handle_finish_action_command(window, id, code);
         LRESULT(0)
     }
 
@@ -747,7 +880,16 @@ impl DialogHandler for MultiFileDialogState {
         if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
             DialogHelper::apply_font_to_controls(
                 window,
-                &[100, 101, 102, 103, RATE_TEXT_ID, CANCEL_BUTTON_ID],
+                &[
+                    100,
+                    101,
+                    102,
+                    103,
+                    RATE_TEXT_ID,
+                    CANCEL_BUTTON_ID,
+                    FINISH_LABEL_ID,
+                    FINISH_COMBO_ID,
+                ],
                 new_font,
             );
             if let Some(old) = self.owned_font.replace(new_font) {
@@ -846,14 +988,16 @@ impl DialogHandler for MultiFileDialogState {
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+            place_finish_action_controls(window, MULTI_FILE_CANCEL_Y, dpi);
             let _ = InvalidateRect(Some(window), None, true);
         }
 
         LRESULT(0)
     }
 
-    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+    fn on_destroy(&mut self, window: HWND) -> LRESULT {
         use windows::Win32::Graphics::Gdi::DeleteObject;
+        unregister_finish_action_combo(window);
         // ここから先、このダイアログのハンドルはどれも無効（#2036）。窓の死をオブジェクト側へ
         // 伝えられるのはこの 1 点だけで、以降 `live()` が何も配らなくなる。
         self.destroyed = true;
@@ -1385,5 +1529,69 @@ mod tests {
 
         base.close();
         shifted.close();
+    }
+
+    /// **「完了時」の予約はプロセスで 1 つで、どの進捗ダイアログで変えても全部へ映ること（#1460）。**
+    ///
+    /// 進捗ダイアログはジョブごとに 1 枚出る（#2021）。片方で選んだ予約がもう片方の表示に
+    /// 映らないと、「何もしない」と出ている窓の裏でシャットダウンが予約されたままになる。
+    /// 閉じた窓のコンボが登録に残らないことも合わせて見る（残ると、破棄済みの `HWND` へ
+    /// 予約の変更を送り続ける）。
+    #[test]
+    fn a_finish_action_chosen_in_one_dialog_shows_in_every_dialog() {
+        use crate::domain::finish_action::FinishAction;
+        use crate::presentation::windows::finish_action;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CBN_SELCHANGE, GetDlgItem, WM_COMMAND,
+        };
+
+        finish_action::reset_for_test();
+        let mut multi = open_multi();
+        let mut single = open_single();
+        let combo_of = |window: HWND| {
+            // SAFETY: 生存中の自前の窓の子。
+            unsafe { GetDlgItem(Some(window), FINISH_COMBO_ID) }.expect("「完了時」のコンボが無い")
+        };
+        let multi_window = multi.live().expect("窓が生きていない").window;
+        let single_window = single.live().expect("窓が生きていない").window;
+        let multi_combo = combo_of(multi_window);
+        let single_combo = combo_of(single_window);
+        assert_eq!(
+            finish_action::combo_selection(single_combo),
+            Some(FinishAction::None),
+            "初期値は「何もしない」"
+        );
+
+        // 利用者がコンボで選んだのと同じ形: 選択を変え、`CBN_SELCHANGE` を親へ届ける。
+        finish_action::select_in_combo(multi_combo, FinishAction::Shutdown);
+        // SAFETY: 生存中の自前の窓へ同期で送る。
+        unsafe {
+            SendMessageW(
+                multi_window,
+                WM_COMMAND,
+                Some(WPARAM(
+                    (FINISH_COMBO_ID as usize) | ((CBN_SELCHANGE as usize) << 16),
+                )),
+                Some(LPARAM(multi_combo.0 as isize)),
+            );
+        }
+        assert_eq!(finish_action::reservation(), FinishAction::Shutdown);
+        assert_eq!(
+            finish_action::combo_selection(single_combo),
+            Some(FinishAction::Shutdown),
+            "もう片方のダイアログに予約が映っていない"
+        );
+
+        // 閉じた窓は登録から外れる。
+        assert_eq!(finish_action::registered_combo_count(), 2);
+        multi.close();
+        assert_eq!(
+            finish_action::registered_combo_count(),
+            1,
+            "閉じた窓のコンボが登録に残っている"
+        );
+        single.close();
+        assert_eq!(finish_action::registered_combo_count(), 0);
+        finish_action::reset_for_test();
     }
 }

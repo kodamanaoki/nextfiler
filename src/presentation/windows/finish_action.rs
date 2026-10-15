@@ -31,7 +31,11 @@ use std::collections::HashSet;
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-use windows::Win32::UI::WindowsAndMessaging::{CB_SETCURSEL, IsWindow, SendMessageW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CB_ADDSTRING, CB_ERR, CB_GETCOUNT, CB_GETCURSEL, CB_GETITEMDATA, CB_SETCURSEL, CB_SETITEMDATA,
+    IsWindow, SendMessageW,
+};
+use windows::core::HSTRING;
 
 use crate::domain::finish_action::FinishAction;
 use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
@@ -109,16 +113,70 @@ pub fn set_reservation(action: FinishAction) {
     for raw in combos {
         let combo = HWND(raw as *mut _);
         // SAFETY: 登録時に作った子コントロール。破棄済みかは `IsWindow` で確かめる。
+        if unsafe { IsWindow(Some(combo)) }.as_bool() {
+            select_in_combo(combo, action);
+        }
+    }
+}
+
+/// コンボへ選択肢を詰め、いまの予約を選ぶ。
+///
+/// **この機で使えない操作は載せない**（休止ファイルの無い機の「休止状態」など）。コンボの
+/// 項目は個別に無効化できないので、載せると選べてしまい、0 秒の時点で失敗する。そのため
+/// 項目の位置と [`FinishAction::ALL`] の位置は一致しない——項目には `ALL` での位置を
+/// アイテムデータとして持たせ、読み書きはそれで行う。
+pub fn fill_combo(combo: HWND, label: impl Fn(FinishAction) -> String) {
+    for action in FinishAction::ALL {
+        if !crate::infrastructure::power::is_available(action) {
+            continue;
+        }
+        // SAFETY: 呼び出し側が作ったコンボ。文字列は呼び出しの間だけ有効。
         unsafe {
-            if IsWindow(Some(combo)).as_bool() {
+            let text = HSTRING::from(label(action));
+            let index = SendMessageW(
+                combo,
+                CB_ADDSTRING,
+                Some(WPARAM(0)),
+                Some(LPARAM(text.as_ptr() as isize)),
+            )
+            .0;
+            if index >= 0 {
                 SendMessageW(
                     combo,
-                    CB_SETCURSEL,
-                    Some(WPARAM(action.index())),
-                    Some(LPARAM(0)),
+                    CB_SETITEMDATA,
+                    Some(WPARAM(index as usize)),
+                    Some(LPARAM(action.index() as isize)),
                 );
             }
         }
+    }
+    select_in_combo(combo, reservation());
+}
+
+/// コンボで `action` の項目を選ぶ。載っていなければ何も選ばない。
+pub fn select_in_combo(combo: HWND, action: FinishAction) {
+    // SAFETY: 生存中のコンボへの問い合わせと選択。
+    unsafe {
+        let count = SendMessageW(combo, CB_GETCOUNT, None, None).0;
+        let position = (0..count.max(0)).find(|&i| {
+            SendMessageW(combo, CB_GETITEMDATA, Some(WPARAM(i as usize)), None).0
+                == action.index() as isize
+        });
+        let target = position.map_or(usize::MAX, |i| i as usize);
+        SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(target)), Some(LPARAM(0)));
+    }
+}
+
+/// コンボでいま選ばれている操作。
+pub fn combo_selection(combo: HWND) -> Option<FinishAction> {
+    // SAFETY: 生存中のコンボへの問い合わせ。
+    unsafe {
+        let index = SendMessageW(combo, CB_GETCURSEL, None, None).0;
+        if index == CB_ERR as isize {
+            return None;
+        }
+        let data = SendMessageW(combo, CB_GETITEMDATA, Some(WPARAM(index as usize)), None).0;
+        FinishAction::from_index(usize::try_from(data).ok()?)
     }
 }
 
@@ -202,6 +260,11 @@ pub fn tick_decision(remaining: u32, reserved: bool, idle: bool, modal_open: boo
         0 => Tick::Execute,
         left => Tick::Continue(left),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn registered_combo_count() -> usize {
+    COMBOS.with(|c| c.borrow().len())
 }
 
 #[cfg(test)]
