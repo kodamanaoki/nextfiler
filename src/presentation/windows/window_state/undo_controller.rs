@@ -1835,8 +1835,8 @@ enum HistoryOutcome {
     /// 記録の全体が動いた（成功、または失敗でも全項目が済んでいた）。
     Whole,
     /// 記録の一部だけが動いた（一括リネームの Undo / Redo・リンクの Undo・複製の Undo / Redo・
-    /// 一括作成とショートカットの Undo・移動とコピーの Undo / Redo）。`done` は
-    /// 向こう側のスタックへ、`rest` は元のスタックへ。
+    /// 一括作成とショートカットの Undo・移動とコピーの Undo / Redo・属性／タイムスタンプ一括変更の
+    /// Undo / Redo）。`done` は向こう側のスタックへ、`rest` は元のスタックへ。
     Partial {
         done: Box<HistoryEntry>,
         rest: Box<HistoryEntry>,
@@ -1875,6 +1875,8 @@ enum HistoryOutcome {
 /// #2492 / [`split_copy`]。#2495）。済みの判定は削除ジョブの `deleted_paths`。
 /// 移動の Undo / Redo も、運べた項目と残りを分ける（[`split_move`]。#2496）。移動は**成功でも**分ける
 /// ——シェルの確認で［スキップ］した項目は成功で返り、実績に載らない（#2502）。
+/// 属性／タイムスタンプ一括変更の Undo / Redo も、適用できた項目と残りを分ける
+/// （[`split_bulk_change`]。#2675）。済みの判定は実績の左（適用できたパス）。
 ///
 /// 一括リネーム・移動・コピーのタグの変更は、項目ごとの区切り `tag_spans` で振り分ける
 /// （[`partition_tag_changes`]。移動とコピーのやり直しは [`item_tag_slices`] で切り、降りて展開した
@@ -1917,6 +1919,17 @@ fn split_history_outcome(
     }
     if success {
         return HistoryOutcome::Whole;
+    }
+    // 属性／タイムスタンプ一括変更の Undo / Redo（#2675）。ジョブは失敗した項目を飛ばして続行し
+    // （#2668 / #2672）、適用できたパスを成否に関わらず実績の `(p, p)` に載せる——前向きが
+    // `build_bulk_change_record` で適用分に絞って積むのと同じ形。向きを問わず投入したパスの
+    // まま返るので、済みの判定は実績の左に項目のパスがあるか。全体を元へ戻すと、動いた項目が
+    // どの記録にも載らず、次の `Z` が 1 つ前の操作を取り消す。
+    if let Some(info) = info
+        && let OperationRecord::SetAttributes { .. } | OperationRecord::UpdateTimestamps { .. } =
+            &entry.record
+    {
+        return split_bulk_change(entry, info);
     }
     if let (true, Some(info)) = (undo, info) {
         match &entry.record {
@@ -1987,6 +2000,58 @@ fn split_history_outcome(
     HistoryOutcome::Partial {
         done: Box::new(part(done_entries, done_tags)),
         rest: Box::new(part(rest_entries, rest_tags)),
+    }
+}
+
+/// 属性／タイムスタンプ一括変更の Undo / Redo が失敗したとき、適用できた項目と残りを分ける
+/// （#2675）。済みの判定は実績の左（適用できたパス。`write_applied_subset`）に項目のパスがあるか。
+/// 0 件は `Unchanged`、全件は `Whole`。一括変更の記録はタグの変更を持たないが、区切りの扱いは
+/// 他の記録と同じ [`partition_tag_changes`] に任せる。
+fn split_bulk_change(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
+    let applied: std::collections::HashSet<&Path> =
+        info.items.iter().map(|(p, _)| p.as_path()).collect();
+    let is_done: Vec<bool> = match &entry.record {
+        OperationRecord::SetAttributes { items, .. } => items
+            .iter()
+            .map(|i| applied.contains(i.path.as_path()))
+            .collect(),
+        OperationRecord::UpdateTimestamps { items, .. } => items
+            .iter()
+            .map(|i| applied.contains(i.path.as_path()))
+            .collect(),
+        _ => return HistoryOutcome::Unchanged,
+    };
+    if let Some(outcome) = whole_or_unchanged(&is_done) {
+        return outcome;
+    }
+    let (done_record, rest_record) = match &entry.record {
+        OperationRecord::SetAttributes { fs, items } => {
+            let (done, rest) = partition_by(items, &is_done);
+            let part = |items| OperationRecord::SetAttributes {
+                fs: fs.clone(),
+                items,
+            };
+            (part(done), part(rest))
+        }
+        OperationRecord::UpdateTimestamps { fs, items } => {
+            let (done, rest) = partition_by(items, &is_done);
+            let part = |items| OperationRecord::UpdateTimestamps {
+                fs: fs.clone(),
+                items,
+            };
+            (part(done), part(rest))
+        }
+        _ => return HistoryOutcome::Unchanged,
+    };
+    let (done_tags, rest_tags) = partition_tag_changes(entry, &is_done);
+    let part = |record, (tag_changes, tag_spans)| HistoryEntry {
+        record,
+        tag_changes,
+        tag_spans,
+    };
+    HistoryOutcome::Partial {
+        done: Box::new(part(done_record, done_tags)),
+        rest: Box::new(part(rest_record, rest_tags)),
     }
 }
 
@@ -3731,11 +3796,11 @@ impl UndoState {
                 }
             }
             // 項目ごとの済み／未済が実績から分かる記録（一括リネーム・リンクの Undo・複製・
-            // 一括作成とショートカットの Undo・移動とコピー）の部分失敗は、前向きが部分成功を実績の 1 バッチ
-            // として積む（`build_batch_rename_record`）のと対称に、実際に動いた分だけが向こうの
-            // スタックへ移り、残りが元のスタックに残る（#2358 / #2492 / #2495 / #2513）。移動とコピーの
-            // やり直しは成功でも、［スキップ］した項目が残れば同じく分かれる（#2502 / #2514）。判定は `follow_tags` と同じ
-            // `split_history_outcome`。
+            // 一括作成とショートカットの Undo・移動とコピー・属性／タイムスタンプ一括変更）の部分失敗は、
+            // 前向きが部分成功を実績の 1 バッチとして積む（`build_batch_rename_record`）のと対称に、
+            // 実際に動いた分だけが向こうのスタックへ移り、残りが元のスタックに残る（#2358 / #2492 /
+            // #2495 / #2513 / #2675）。移動とコピーのやり直しは成功でも、［スキップ］した項目が
+            // 残れば同じく分かれる（#2502 / #2514）。判定は `follow_tags` と同じ `split_history_outcome`。
             JobHistoryContext::Undo(done) => {
                 let to_redo = |done: HistoryEntry| {
                     // 戻しが衝突回避で別名になったら、やり直しがその名前から始まるよう直す（#2353）。
@@ -12731,6 +12796,15 @@ mod tests {
         }
     }
 
+    /// 失敗・キャンセルで終わった一括変更の実績。ジョブは適用できたパスを載せ、`clean` を偽で返す
+    /// （`write_applied_subset`）。
+    fn failed_info(paths: &[&str]) -> TransferUndoInfo {
+        TransferUndoInfo {
+            clean: false,
+            ..applied_info(paths)
+        }
+    }
+
     /// 全件適用できたときの実績（`TransferUndoInfo`）。一括変更は `(path, path)` 対で運ぶ。
     fn applied_info(paths: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
@@ -12876,6 +12950,146 @@ mod tests {
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.undo_stack[0].is_undoable());
         assert!(s.redo_stack.is_empty(), "実変更があったので redo は無効化");
+    }
+
+    /// 一括変更の記録が持つ項目のパス（`SetAttributes` / `UpdateTimestamps`）。
+    fn bulk_change_paths(record: &OperationRecord) -> Vec<PathBuf> {
+        match record {
+            OperationRecord::SetAttributes { items, .. } => {
+                items.iter().map(|i| i.path.clone()).collect()
+            }
+            OperationRecord::UpdateTimestamps { items, .. } => {
+                items.iter().map(|i| i.path.clone()).collect()
+            }
+            _ => panic!("一括変更の記録ではない"),
+        }
+    }
+
+    /// a / b / c の 3 件を持つ属性・タイムスタンプの一括変更記録。
+    fn bulk_change_records_abc() -> Vec<OperationRecord> {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let paths = ["C:\\a.txt", "C:\\b.txt", "C:\\c.txt"];
+        let old = FileTimestamps {
+            modified: ts(100),
+            ..Default::default()
+        };
+        let new = FileTimestamps {
+            modified: ts(200),
+            ..Default::default()
+        };
+        vec![
+            OperationRecord::SetAttributes {
+                fs,
+                items: paths.iter().map(|p| attr_item(p, 0, 1)).collect(),
+            },
+            ts_record(paths.iter().map(|p| ts_item(p, old, new)).collect()),
+        ]
+    }
+
+    #[test]
+    fn bulk_change_undo_redo_partial_failure_splits_done_and_rest() {
+        // #2675: 一括変更の Undo / Redo が b だけで失敗し a と c が適用できたら、a と c を向こう側、
+        // b を元の側へ分ける。全体を元へ戻すと、動いた a と c がどの記録にも載らない。
+        let info = failed_info(&["C:\\a.txt", "C:\\c.txt"]);
+        for record in bulk_change_records_abc() {
+            for undo in [true, false] {
+                let entry = HistoryEntry::from(record.clone());
+                let HistoryOutcome::Partial { done, rest } =
+                    split_history_outcome(&entry, undo, false, Some(&info))
+                else {
+                    panic!("部分失敗は分ける（undo = {undo}）");
+                };
+                assert_eq!(
+                    bulk_change_paths(&done.record),
+                    vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\c.txt")],
+                    "適用できた a と c が向こう側（undo = {undo}）"
+                );
+                assert_eq!(
+                    bulk_change_paths(&rest.record),
+                    vec![PathBuf::from("C:\\b.txt")],
+                    "失敗した b が元の側（undo = {undo}）"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_change_undo_redo_failure_with_none_or_all_done_is_unchanged_or_whole() {
+        // 0 件は従来どおり記録全体を元へ（`Unchanged`）、全件は全体を向こうへ（`Whole`）。
+        let none = failed_info(&[]);
+        let all = failed_info(&["C:\\a.txt", "C:\\b.txt", "C:\\c.txt"]);
+        for record in bulk_change_records_abc() {
+            for undo in [true, false] {
+                let entry = HistoryEntry::from(record.clone());
+                assert!(
+                    matches!(
+                        split_history_outcome(&entry, undo, false, Some(&none)),
+                        HistoryOutcome::Unchanged
+                    ),
+                    "0 件は Unchanged（undo = {undo}）"
+                );
+                assert!(
+                    matches!(
+                        split_history_outcome(&entry, undo, false, Some(&all)),
+                        HistoryOutcome::Whole
+                    ),
+                    "全件は Whole（undo = {undo}）"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_change_partial_undo_redo_moves_done_across_stacks() {
+        // #2675: Redo が一部だけ通ったら、やり直せた分が Undo スタックへ積まれ、次の `Z` が
+        // 1 つ前の操作でなくそれを取り消す。Undo の一部成功も対称に、戻せた分が Redo へ。
+        let info = failed_info(&["C:\\a.txt", "C:\\c.txt"]);
+        for record in bulk_change_records_abc() {
+            // Redo の部分成功。
+            let mut s = UndoState::default();
+            s.undo_stack.push(opaque().into()); // 一括変更より前の操作。
+            let id = JobId::from_raw(2675);
+            s.pending.insert(
+                id,
+                JobHistoryContext::Redo(HistoryEntry::from(record.clone())),
+            );
+            s.apply_completion(id, false, Some(info.clone()), Vec::new());
+            assert_eq!(
+                s.undo_stack.len(),
+                2,
+                "やり直せた分が Undo スタックの先頭へ"
+            );
+            assert_eq!(
+                bulk_change_paths(&s.undo_stack[1].record),
+                vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\c.txt")]
+            );
+            assert_eq!(s.redo_stack.len(), 1);
+            assert_eq!(
+                bulk_change_paths(&s.redo_stack[0].record),
+                vec![PathBuf::from("C:\\b.txt")]
+            );
+
+            // Undo の部分成功。
+            let mut s = UndoState::default();
+            let id = JobId::from_raw(2676);
+            s.pending
+                .insert(id, JobHistoryContext::Undo(HistoryEntry::from(record)));
+            s.apply_completion(id, false, Some(info.clone()), Vec::new());
+            assert_eq!(s.redo_stack.len(), 1, "戻せた分が Redo スタックへ");
+            assert_eq!(
+                bulk_change_paths(&s.redo_stack[0].record),
+                vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\c.txt")]
+            );
+            assert_eq!(
+                s.undo_stack.len(),
+                1,
+                "戻せなかった分が Undo スタックに残る"
+            );
+            assert_eq!(
+                bulk_change_paths(&s.undo_stack[0].record),
+                vec![PathBuf::from("C:\\b.txt")]
+            );
+        }
     }
 
     // ─── #1079 新規ファイル作成（完了時にレコード確定） ──────────────────────
