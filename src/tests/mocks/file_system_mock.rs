@@ -14,6 +14,9 @@ use std::sync::{Arc, Mutex};
 /// [`MockFileSystem::rename_batch_script`] の中身: `(改名できた添字, エラー文言)`。
 pub type RenameBatchScript = (Vec<usize>, String);
 
+/// [`MockFileSystem::attribute_errors`] に注入するエラーの作り方（`AppError` は `Clone` でない）。
+pub type MakeError = fn() -> AppError;
+
 /// [`MockFileSystem::script_get_item`] の 1 回分（#2362）。
 #[derive(Debug, Clone)]
 pub enum GetItemStep {
@@ -70,7 +73,7 @@ pub struct MockFileSystem {
     pub attribute_masks: Arc<Mutex<Vec<(PathBuf, u32)>>>,
     /// `set_attributes_masked` を項目別に失敗させる（#2668）。呼び出しの記録の後でその関数の
     /// 結果を `Err` で返す。`should_fail` の全体失敗とは独立。
-    pub attribute_errors: Arc<Mutex<HashMap<PathBuf, fn() -> AppError>>>,
+    pub attribute_errors: Arc<Mutex<HashMap<PathBuf, MakeError>>>,
     /// `get_item(path)` を失敗させるパス（#1984）。
     ///
     /// [`errors`](Self::errors) と**別の枠**にしてあるのは、あちらを `get_item` にも効かせると
