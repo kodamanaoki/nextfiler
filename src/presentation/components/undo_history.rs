@@ -178,6 +178,13 @@ pub enum SelectionVerdict {
         row: usize,
         by: usize,
     },
+    /// 行 `row` は、それより新しい**取り消せない**行 `by` に塞がれている。`by` を選んでも
+    /// 解けないので、[`BlockedBy`](Self::BlockedBy) と分ける——同じ文言で「`by` も選んで
+    /// ください」と案内すると、言われたとおり選んだ利用者が今度は「取り消せません」に当たる。
+    BlockedByIrreversible {
+        row: usize,
+        by: usize,
+    },
 }
 
 /// 選択行（`rows` の添字）を判定する。`plan_selective_undo` と同じ規則——取り消せない行が
@@ -197,6 +204,12 @@ pub fn selection_verdict(rows: &[UndoHistoryRow], selected: &[usize]) -> Selecti
     // 行は新しい順なので、添字が大きいほど古い。
     let mut oldest_first = selected.clone();
     oldest_first.sort_unstable_by(|a, b| b.cmp(a));
+    // 取り消せない阻害元は選んでも解けないので、選ぶよう案内する前に見る。
+    for &row in &oldest_first {
+        if let Some(&by) = rows[row].blockers.iter().find(|&&b| !rows[b].undoable) {
+            return SelectionVerdict::BlockedByIrreversible { row, by };
+        }
+    }
     for &row in &oldest_first {
         if let Some(&by) = rows[row].blockers.iter().find(|b| !selected.contains(b)) {
             return SelectionVerdict::BlockedBy { row, by };
@@ -357,10 +370,15 @@ mod tests {
             selection_verdict(&rows, &[0]),
             SelectionVerdict::NotReversible { row: 0 }
         );
-        // 移動は Opaque（行 0）に塞がれる。
+        // 移動は Opaque（行 0）に塞がれる。Opaque は選んでも解けないので「選んで」とは言わない。
         assert_eq!(
             selection_verdict(&rows, &[1]),
-            SelectionVerdict::BlockedBy { row: 1, by: 0 }
+            SelectionVerdict::BlockedByIrreversible { row: 1, by: 0 }
+        );
+        // a→b は移動（取り消せる）と Opaque の両方に塞がれる。取り消せない方を先に示す。
+        assert_eq!(
+            selection_verdict(&rows, &[3]),
+            SelectionVerdict::BlockedByIrreversible { row: 3, by: 0 }
         );
         // Opaque を選んでも取り消せない行が先に見つかる。
         assert_eq!(

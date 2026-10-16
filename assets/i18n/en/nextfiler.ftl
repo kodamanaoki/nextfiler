@@ -2612,6 +2612,7 @@ undo-history-summary-none = Select operations to undo (multiple selection allowe
 undo-history-summary-ready = Undo the { $count } selected operation(s), newest first
 undo-history-summary-not-reversible = "{ $operation }" cannot be undone
 undo-history-summary-blocked = To undo "{ $operation }", also select the newer operation "{ $by }" that changed the same items
+undo-history-summary-blocked-irreversible = "{ $operation }" cannot be undone because the newer operation "{ $by }" cannot be undone
 undo-history-button-undo = Undo
 
 # Toast kinds (`ToastKind`), shown in the Kind column.

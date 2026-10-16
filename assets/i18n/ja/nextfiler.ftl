@@ -2602,6 +2602,7 @@ undo-history-summary-none = 取り消す操作を選んでください（複数�
 undo-history-summary-ready = 選んだ { $count } 件を新しい順に取り消します
 undo-history-summary-not-reversible = 「{ $operation }」は取り消せません
 undo-history-summary-blocked = 「{ $operation }」を取り消すには、同じ項目を変更した新しい操作「{ $by }」も選んでください
+undo-history-summary-blocked-irreversible = 「{ $operation }」より新しい「{ $by }」は取り消せない操作のため、「{ $operation }」は取り消せません
 undo-history-button-undo = 取り消す
 
 # トーストの種別（`ToastKind`）。一覧の「種別」列に出る。

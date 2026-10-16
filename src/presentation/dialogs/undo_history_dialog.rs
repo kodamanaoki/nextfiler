@@ -326,6 +326,11 @@ fn summary_text(rows: &[UndoHistoryRow], verdict: &SelectionVerdict) -> String {
             operation = row_label(&rows[*row]),
             by = row_label(&rows[*by])
         ),
+        SelectionVerdict::BlockedByIrreversible { row, by } => crate::fl!(
+            "undo-history-summary-blocked-irreversible",
+            operation = row_label(&rows[*row]),
+            by = row_label(&rows[*by])
+        ),
     }
 }
 
