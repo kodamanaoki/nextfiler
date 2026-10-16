@@ -704,6 +704,26 @@ impl WritableFileSystem for LocalFileSystem {
         })?;
         Ok(Box::new(file))
     }
+
+    fn open_overwrite_existing(
+        &self,
+        path: &Path,
+    ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+        // `File::create` は CREATE_ALWAYS で、隠し属性のファイルにはアクセス拒否になり、成功しても
+        // 属性を消す。ここは TRUNCATE_EXISTING（create しない）なので、属性・ACL・作成日時・
+        // 代替データストリームを保ち、無いパスは作らずに失敗する（#1369）。入口は `open_write` と同じ。
+        let resolved = crud::resolved_item_path(path);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&resolved)
+            .map_err(|e| {
+                let code = e.raw_os_error().map(|c| c as u32);
+                crud::in_use_error(code, &resolved)
+                    .unwrap_or_else(|| write_denied::admin_required_or(AppError::Io(e), path))
+            })?;
+        Ok(Box::new(file))
+    }
 }
 
 impl CompressibleFileSystem for LocalFileSystem {

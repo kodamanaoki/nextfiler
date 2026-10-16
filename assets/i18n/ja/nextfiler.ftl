@@ -1255,6 +1255,11 @@ error-attributes-not-changed-mixed = 次の項目の属性を変更できませ�
 # タイムスタンプ変更の部分失敗（#2672）。原因が複数ありうるので、最初の失敗の原因だけを添える。
 error-timestamps-not-changed = 次の項目の日時を変更できませんでした: {$names}。原因: {$cause}
 error-timestamps-not-changed-mixed = 次の項目の日時を変更できませんでした: {$names}。最初に失敗した項目の原因: {$cause}
+error-text-undecodable = {$encoding} として読めないバイト列を含んでいます。変換元の文字コードを指定し直してください
+error-text-unmappable = {$target} で表せない文字「{$ch}」を含んでいます
+error-text-file-too-large = {$limit_mib} MiB を超えるファイルは変換できません
+error-text-not-converted = 次のファイルを変換できませんでした: {$names}。原因: {$cause}
+error-text-not-converted-mixed = 次のファイルを変換できませんでした: {$names}。最初に失敗したファイルの原因: {$cause}
 # 暗号化の解除がアクセス拒否で失敗（#2668）。ACL の拒否も同じコードで届くので原因を断定しない。
 error-decrypt-key-unavailable = 暗号化を解除できません（圧縮するときも先に暗号化の解除が要ります）。この項目を暗号化したユーザーの証明書（EFS の鍵）がこのアカウントに無いか、書き込みの権限がありません。鍵が無い場合は、管理者として実行しても解除できません。
 # 転送は終わったのにアクセス権の調整だけが失敗した（#1583）。上の「転送できなかった」とは

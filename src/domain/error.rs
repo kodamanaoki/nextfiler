@@ -314,6 +314,29 @@ pub enum AppError {
         mixed: bool,
     },
 
+    /// テキストの文字コード変換（#1369）: 変換元の文字コードとして欠けなく読めないバイト列を含む。
+    /// `encoding` は変換元の文字コードの表示名（固有名詞なので訳さない）。
+    #[error("The text is not valid {encoding}")]
+    TextUndecodable { encoding: String },
+
+    /// テキストの文字コード変換（#1369）: 変換先の文字コードで表せない文字を含む。`ch` は最初の
+    /// 1 文字、`target` は変換先の表示名（固有名詞なので訳さない）。
+    #[error("Cannot represent '{ch}' in {target}")]
+    TextUnmappable { ch: String, target: String },
+
+    /// テキストの文字コード変換（#1369）: 変換できる上限（`limit_mib` MiB）を超えている。
+    #[error("The file is larger than {limit_mib} MiB")]
+    TextFileTooLarge { limit_mib: u64 },
+
+    /// テキスト変換の部分失敗（#1369）。`names` / `cause` / `mixed` の意味と、モーダルである
+    /// 理由は [`AppError::AttributesNotChanged`] と同じ。
+    #[error("Text files were not converted: {names} (cause: {cause})")]
+    TextNotConverted {
+        names: String,
+        cause: std::sync::Arc<AppError>,
+        mixed: bool,
+    },
+
     /// 暗号化の解除（`DecryptFileW`）がアクセス拒否で失敗した（#2668）。他ユーザーが暗号化した
     /// 項目では EFS の鍵（証明書）が無いので、管理者として実行しても解除できない。
     /// [`AppError::WriteAccessDenied`] の昇格案内は誤誘導になるため分ける。ACL による書き込み
@@ -897,6 +920,11 @@ impl AppError {
             AppError::TimestampsNotChanged { mixed: true, .. } => {
                 "error-timestamps-not-changed-mixed"
             }
+            AppError::TextUndecodable { .. } => "error-text-undecodable",
+            AppError::TextUnmappable { .. } => "error-text-unmappable",
+            AppError::TextFileTooLarge { .. } => "error-text-file-too-large",
+            AppError::TextNotConverted { mixed: false, .. } => "error-text-not-converted",
+            AppError::TextNotConverted { mixed: true, .. } => "error-text-not-converted-mixed",
             AppError::DecryptKeyUnavailable => "error-decrypt-key-unavailable",
             AppError::AclNotAdjusted(_) => "error-acl-not-adjusted",
             AppError::UnaddressableDestination(_) => "error-unaddressable-destination",
@@ -1059,6 +1087,19 @@ impl AppError {
                 ]
             }
             AppError::TimestampsNotChanged { names, cause, .. } => {
+                vec![
+                    ("names", names.clone().into()),
+                    ("cause", cause.as_detail()),
+                ]
+            }
+            AppError::TextUndecodable { encoding } => vec![("encoding", encoding.clone().into())],
+            AppError::TextUnmappable { ch, target } => {
+                vec![("ch", ch.clone().into()), ("target", target.clone().into())]
+            }
+            AppError::TextFileTooLarge { limit_mib } => {
+                vec![("limit_mib", limit_mib.to_string().into())]
+            }
+            AppError::TextNotConverted { names, cause, .. } => {
                 vec![
                     ("names", names.clone().into()),
                     ("cause", cause.as_detail()),
@@ -1614,6 +1655,28 @@ mod tests {
             make(true).message_key(),
             "error-timestamps-not-changed-mixed"
         );
+        assert_eq!(plain.severity(), ErrorSeverity::Blocking);
+        assert_eq!(make(true).severity(), ErrorSeverity::Blocking);
+    }
+
+    /// テキスト変換の部分失敗（#1369）。形は `TimestampsNotChanged` と同じ。
+    #[test]
+    fn text_not_converted_carries_cause_and_switches_key_on_mixed() {
+        let make = |mixed| AppError::TextNotConverted {
+            names: "b.txt".into(),
+            cause: std::sync::Arc::new(AppError::Unsupported),
+            mixed,
+        };
+        let plain = make(false);
+        assert_eq!(plain.message_key(), "error-text-not-converted");
+        assert_eq!(
+            plain.message_args(),
+            vec![
+                ("names", "b.txt".into()),
+                ("cause", AppError::Unsupported.as_detail()),
+            ]
+        );
+        assert_eq!(make(true).message_key(), "error-text-not-converted-mixed");
         assert_eq!(plain.severity(), ErrorSeverity::Blocking);
         assert_eq!(make(true).severity(), ErrorSeverity::Blocking);
     }

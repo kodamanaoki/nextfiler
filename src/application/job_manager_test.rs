@@ -70,6 +70,8 @@ mod refactor_unit_tests;
 mod sharepoint_copy_tests;
 #[path = "job_manager_test/shortcut_resolve_tests.rs"]
 mod shortcut_resolve_tests;
+#[path = "job_manager_test/text_convert_tests.rs"]
+mod text_convert_tests;
 #[path = "job_manager_test/transfer_report_tests.rs"]
 mod transfer_report_tests;
 #[path = "job_manager_test/transfer_timestamps_tests.rs"]

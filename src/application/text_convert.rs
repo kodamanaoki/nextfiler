@@ -73,6 +73,8 @@ pub enum Exclusion {
     Undetectable,
     /// [`TEXT_CONVERT_MAX_BYTES`] を超える。
     TooLarge,
+    /// 読めなかった（開けない・読み取り中の失敗）。理由はジョブが別に運ぶ。
+    Unreadable,
 }
 
 /// 1 ファイルの判定結果。
@@ -158,6 +160,30 @@ pub enum ConvertError {
     Undecodable(TextEncoding),
     /// 変換先で表せない文字がある（最初の 1 文字）。
     Unmappable { ch: char, target: TargetEncoding },
+}
+
+impl TargetEncoding {
+    /// 表示名。文字コード名は固有名詞なので i18n しない。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Utf8Bom => "UTF-8 (BOM)",
+            other => other.encoding().label(),
+        }
+    }
+}
+
+impl From<ConvertError> for crate::domain::error::AppError {
+    fn from(e: ConvertError) -> Self {
+        match e {
+            ConvertError::Undecodable(encoding) => Self::TextUndecodable {
+                encoding: encoding.label().to_string(),
+            },
+            ConvertError::Unmappable { ch, target } => Self::TextUnmappable {
+                ch: ch.to_string(),
+                target: target.label().to_string(),
+            },
+        }
+    }
 }
 
 /// 変換の計画。

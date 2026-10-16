@@ -845,7 +845,7 @@ fn report_item_progress(ctx: &JobContext, total: usize, processed: usize, path: 
 /// パスから名前を導けない FS があるため、呼び出し側が実名を持っているならそれを使う
 /// ——フラット ID のクラウド（Google Drive / Box）では `file_name()` が file id になり、
 /// 進捗ダイアログに `1a2B3c…` と出る。
-fn report_named_item_progress(
+pub(super) fn report_named_item_progress(
     ctx: &JobContext,
     total: usize,
     processed: usize,
@@ -1907,7 +1907,7 @@ impl FileJob for BatchRenameJob {
 /// `failures` は `(表示名, エラー)`。`untried` は接続を失って試さなかった項目の表示名で、
 /// 変更できなかった項目として名前の末尾に足す（原因の同一性 `mixed` には入れない）。
 /// `wrap` は `(names, cause, mixed)` から集計エラーを作る。
-fn bulk_change_result(
+pub(super) fn bulk_change_result(
     single: bool,
     mut failures: Vec<(String, AppError)>,
     untried: Vec<String>,

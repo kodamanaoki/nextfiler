@@ -3333,6 +3333,19 @@ pub trait WritableFileSystem: Send + Sync {
             "Write operation is not supported by this file system",
         )))
     }
+
+    /// 既存ファイルの中身を置き換える書き込み口（#1369）。作らない・属性を変えない。
+    ///
+    /// ローカルの [`open_write`](Self::open_write) は `File::create`（CREATE_ALWAYS）で、隠し属性の
+    /// ファイルにはアクセス拒否で失敗し、成功しても既存の属性をクリアする。テキストの文字コード
+    /// 変換のように「同じファイルの中身だけ」を書き換える用途はこちらを使う。既定は
+    /// `open_write` と同じ（属性を保つ保証が要る FS は上書きする）。
+    fn open_overwrite_existing(
+        &self,
+        path: &Path,
+    ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+        self.open_write(path, None, None, None)
+    }
 }
 
 /// 暗号化された書庫の鍵を、展開の途中で調達する先（#1397）。
