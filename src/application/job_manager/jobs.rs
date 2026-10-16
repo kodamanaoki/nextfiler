@@ -1274,6 +1274,74 @@ impl FileJob for CreateFromTemplateJob {
     }
 }
 
+/// 一括ファイル作成ジョブの結果（#2678）。完了トーストの材料で、ジョブが書き、
+/// presentation が完了通知の受信時に読む（`Arc<Mutex<_>>` で共有する）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreateFilesOutcome {
+    /// 新規に作ったファイルの数。
+    pub created: usize,
+    /// 失敗した項目。`(名前, エラー文言)`。
+    pub failed: Vec<(String, String)>,
+}
+
+/// ShellNew テンプレートから、確定済みの名前列でファイルを一括作成するジョブ（#2678）。
+/// ローカル物理パス専用（[`CreateFromTemplateJob`] と同じ）。既存の名前は上書きせず
+/// （`create_from_template` が失敗を返す）、その項目だけ失敗に数えて続行する。
+pub struct CreateFilesFromTemplateJob {
+    pub template: crate::domain::shell_new::ShellNewTemplate,
+    pub parent: PathBuf,
+    pub names: Vec<String>,
+    pub outcome: Arc<std::sync::Mutex<CreateFilesOutcome>>,
+}
+
+impl FileJob for CreateFilesFromTemplateJob {
+    fn op_type(&self) -> usize {
+        file_op::CREATE_FILES_FROM_TEMPLATE
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let mut outcome = CreateFilesOutcome::default();
+        let mut items: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut first_error: Option<AppError> = None;
+        let mut cancelled = false;
+        for name in &self.names {
+            if ctx
+                .cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                cancelled = true;
+                break;
+            }
+            let dest = self.parent.join(name);
+            match crate::infrastructure::shell_new::create_from_template(&self.template, &dest) {
+                Ok(()) => {
+                    outcome.created += 1;
+                    items.push((dest.clone(), dest));
+                }
+                Err(e) => {
+                    outcome.failed.push((name.clone(), e.to_string()));
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        // 実績は成否・キャンセルに関わらず書く（途中までの作成も履歴に残す。`CreateDirsJob` と同じ）。
+        if !items.is_empty() {
+            write_created_items(ctx, items, outcome.failed.is_empty() && !cancelled);
+        }
+        *self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = outcome;
+        if cancelled {
+            return Err(AppError::OperationCancelled);
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
 /// ショートカット（`.lnk`）を生成するジョブ（#590）。`items` は `(リンク先, 生成する .lnk のフルパス)`。
 /// ローカル物理パス専用。COM はワーカースレッドの `ComScope` で初期化済み。
 pub struct CreateShortcutsJob {

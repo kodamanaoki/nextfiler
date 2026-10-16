@@ -30,15 +30,15 @@ pub use edit_write_back::EditWriteBackJob;
 pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, ContentCompareJob,
     CopyDirTreeJob, CopyDirTreeOutcome, CopyJob, CreateDirJob, CreateDirsJob, CreateDirsOutcome,
-    CreateFileJob, CreateFromTemplateJob, CreateLinksJob, CreateShortcutsJob, DeleteJob,
-    DirTreeRoot, DuplicateJob, DuplicateNameResolveJob, DuplicateNameResolveRequest,
-    DuplicateReference, DuplicateScanJob, DuplicateScanRoot, ExportListJob, ExportOutcome,
-    ExportTarget, ExtractJob, FileHashJob, FileJob, FilteredDeleteScan, FilteredDeleteScanJob,
-    FolderSizeJob, InfoMetadataJob, JobContext, JobLane, JoinFilesJob, ListDirectoryJob,
-    MetadataScanJob, MetadataScanTarget, MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob,
-    RestoreItemsJob, RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob,
-    SplitFileJob, SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UnblockJob,
-    UndoLinksJob, UpdateTimestampsJob,
+    CreateFileJob, CreateFilesFromTemplateJob, CreateFilesOutcome, CreateFromTemplateJob,
+    CreateLinksJob, CreateShortcutsJob, DeleteJob, DirTreeRoot, DuplicateJob,
+    DuplicateNameResolveJob, DuplicateNameResolveRequest, DuplicateReference, DuplicateScanJob,
+    DuplicateScanRoot, ExportListJob, ExportOutcome, ExportTarget, ExtractJob, FileHashJob,
+    FileJob, FilteredDeleteScan, FilteredDeleteScanJob, FolderSizeJob, InfoMetadataJob, JobContext,
+    JobLane, JoinFilesJob, ListDirectoryJob, MetadataScanJob, MetadataScanTarget, MoveJob,
+    PreviewJob, RenameJob, RestoreAllItemsJob, RestoreItemsJob, RoleResolveJob, ShortcutResolveJob,
+    ShortcutResolveRequest, SortJob, SplitFileJob, SyncApplyJob, SyncScanJob, TreeExpansionJob,
+    TreeExpansionProducer, UnblockJob, UndoLinksJob, UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -193,6 +193,8 @@ pub mod file_op {
         RESOLVE_SHORTCUT => Dedicated;
         /// シェルの「新規作成」テンプレートからのファイル生成ジョブ（#884）。
         CREATE_FROM_TEMPLATE => Generic;
+        /// シェルの「新規作成」テンプレートからのファイル一括作成ジョブ（#2678）。
+        CREATE_FILES_FROM_TEMPLATE => Generic;
         /// 複製の一意名解決ジョブ（#1087。Concurrent レーン）。名前を決めるだけで何も変えない。
         /// 結果は `AppMessage::DuplicateNameResolved`。
         RESOLVE_DUPLICATE_NAME => Dedicated;
@@ -1473,6 +1475,26 @@ impl JobManager {
         dest: PathBuf,
     ) -> Option<JobId> {
         Some(self.submit(Box::new(CreateFromTemplateJob { template, dest })))
+    }
+
+    /// テンプレートから、確定済みの名前列でファイルを一括作成するジョブを投入する（#2678）。
+    /// 結果は `outcome` へ書かれる（完了通知の受信時に読む）。`names` が空なら投入しない。
+    pub fn request_create_files_from_template(
+        &self,
+        template: crate::domain::shell_new::ShellNewTemplate,
+        parent: PathBuf,
+        names: Vec<String>,
+        outcome: Arc<std::sync::Mutex<CreateFilesOutcome>>,
+    ) -> Option<JobId> {
+        if names.is_empty() {
+            return None;
+        }
+        Some(self.submit(Box::new(CreateFilesFromTemplateJob {
+            template,
+            parent,
+            names,
+            outcome,
+        })))
     }
 
     /// ショートカット（`.lnk`）作成ジョブを投入する（#590）。`items` は `(リンク先, .lnk フルパス)`。

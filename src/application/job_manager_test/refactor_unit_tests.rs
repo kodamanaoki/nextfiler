@@ -1388,3 +1388,157 @@ fn create_dirs_chain_carries_the_real_id_of_every_segment() {
         Some(vec![PathBuf::from("ID::a"), PathBuf::from("ID::b")])
     );
 }
+
+// ---- CreateFilesFromTemplateJob（#2678）----
+
+fn create_files_job(
+    template: crate::domain::shell_new::ShellNewTemplate,
+    parent: &std::path::Path,
+    names: &[&str],
+) -> (CreateFilesFromTemplateJob, Arc<Mutex<CreateFilesOutcome>>) {
+    let outcome = Arc::new(Mutex::new(CreateFilesOutcome::default()));
+    let job = CreateFilesFromTemplateJob {
+        template,
+        parent: parent.to_path_buf(),
+        names: names.iter().map(|s| s.to_string()).collect(),
+        outcome: outcome.clone(),
+    };
+    (job, outcome)
+}
+
+fn data_template(
+    content: crate::domain::shell_new::ShellNewContent,
+) -> crate::domain::shell_new::ShellNewTemplate {
+    crate::domain::shell_new::ShellNewTemplate {
+        extension: ".dat".to_string(),
+        display_name: "Data".to_string(),
+        item_name: None,
+        content,
+    }
+}
+
+/// 名前の数だけ、テンプレートの中身で作る（`Data` も `FileName` も）。
+#[test]
+fn create_files_from_template_creates_all_with_template_content() {
+    use crate::domain::shell_new::ShellNewContent;
+    let dir = tempfile::tempdir().unwrap();
+    let (job, outcome) = create_files_job(
+        data_template(ShellNewContent::Data(vec![1, 2, 3])),
+        dir.path(),
+        &["a.dat", "b.dat", "c.dat"],
+    );
+    assert_eq!(job.op_type(), file_op::CREATE_FILES_FROM_TEMPLATE);
+    assert!(run_job(&job).is_ok());
+    for n in ["a.dat", "b.dat", "c.dat"] {
+        assert_eq!(std::fs::read(dir.path().join(n)).unwrap(), vec![1, 2, 3]);
+    }
+    let o = outcome.lock().unwrap();
+    assert_eq!(o.created, 3);
+    assert!(o.failed.is_empty());
+    drop(o);
+
+    let src = dir.path().join("template.src");
+    std::fs::write(&src, b"from-file").unwrap();
+    let (job, outcome) = create_files_job(
+        data_template(ShellNewContent::FileName(src)),
+        dir.path(),
+        &["copy.dat"],
+    );
+    assert!(run_job(&job).is_ok());
+    assert_eq!(
+        std::fs::read(dir.path().join("copy.dat")).unwrap(),
+        b"from-file"
+    );
+    assert_eq!(outcome.lock().unwrap().created, 1);
+}
+
+/// 既存の名前はその項目だけ失敗し、中身は上書きされず、他の項目は作られる。
+#[test]
+fn create_files_existing_name_fails_only_that_item_and_keeps_content() {
+    use crate::domain::shell_new::ShellNewContent;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("b.dat"), b"keep").unwrap();
+    let (job, outcome) = create_files_job(
+        data_template(ShellNewContent::Data(vec![9])),
+        dir.path(),
+        &["a.dat", "b.dat", "c.dat"],
+    );
+    assert!(run_job(&job).is_err());
+    assert_eq!(std::fs::read(dir.path().join("a.dat")).unwrap(), vec![9]);
+    assert_eq!(std::fs::read(dir.path().join("b.dat")).unwrap(), b"keep");
+    assert_eq!(std::fs::read(dir.path().join("c.dat")).unwrap(), vec![9]);
+    let o = outcome.lock().unwrap();
+    assert_eq!(o.created, 2);
+    assert_eq!(o.failed.len(), 1);
+    assert_eq!(o.failed[0].0, "b.dat");
+}
+
+/// 開始前に取り消されていれば何も作らず、`OperationCancelled` を返す。
+#[test]
+fn create_files_cancel_reports_only_created() {
+    use crate::domain::shell_new::ShellNewContent;
+    let dir = tempfile::tempdir().unwrap();
+    let (job, outcome) = create_files_job(
+        data_template(ShellNewContent::NullFile),
+        dir.path(),
+        &["a.dat", "b.dat"],
+    );
+    let token = std::sync::atomic::AtomicBool::new(true);
+    let progress: &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) =
+        &noop_progress;
+    let ui = crate::domain::job_ui::NoopJobUiDelegate;
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress,
+        cancellation_token: &token,
+        ui: &ui,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    assert!(matches!(
+        job.execute(&ctx),
+        Err(AppError::OperationCancelled)
+    ));
+    assert!(ctx.transfer_undo.borrow().is_none());
+    assert!(!dir.path().join("a.dat").exists());
+    assert!(!dir.path().join("b.dat").exists());
+    assert_eq!(outcome.lock().unwrap().created, 0);
+}
+
+/// Undo 用の実績は作れた項目の `(dest, dest)` だけで、失敗があれば `clean == false`。
+#[test]
+fn create_files_undo_info_lists_created_paths() {
+    use crate::domain::shell_new::ShellNewContent;
+    let dir = tempfile::tempdir().unwrap();
+    let (job, _) = create_files_job(
+        data_template(ShellNewContent::NullFile),
+        dir.path(),
+        &["a.dat", "b.dat"],
+    );
+    let (result, undo) = run_job_capturing_undo(&job);
+    assert!(result.is_ok());
+    let undo = undo.expect("実績が書かれる");
+    assert!(undo.clean);
+    assert_eq!(
+        undo.items,
+        vec![
+            (dir.path().join("a.dat"), dir.path().join("a.dat")),
+            (dir.path().join("b.dat"), dir.path().join("b.dat")),
+        ]
+    );
+
+    let (job, _) = create_files_job(
+        data_template(ShellNewContent::NullFile),
+        dir.path(),
+        &["b.dat", "c.dat"],
+    );
+    let (result, undo) = run_job_capturing_undo(&job);
+    assert!(result.is_err());
+    let undo = undo.expect("部分成功でも実績が書かれる");
+    assert!(!undo.clean);
+    assert_eq!(
+        undo.items,
+        vec![(dir.path().join("c.dat"), dir.path().join("c.dat"))]
+    );
+}

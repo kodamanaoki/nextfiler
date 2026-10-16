@@ -1129,6 +1129,7 @@ op-join-title = ファイルの結合
 op-restore-title = 復元
 op-create-file = ファイル作成
 op-create-from-template = テンプレートから作成
+op-create-files-from-template = ファイル一括作成
 shellnew-generic-type = {$ext} ファイル
 shellnew-item-name = 新しい{$kind}
 op-change-attributes = 属性変更

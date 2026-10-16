@@ -1131,6 +1131,7 @@ op-join-title = Join Files
 op-restore-title = Restore
 op-create-file = Create File
 op-create-from-template = Create from Template
+op-create-files-from-template = Create Files from Template
 shellnew-generic-type = {$ext} File
 shellnew-item-name = New {$kind}
 op-change-attributes = Change Attributes
