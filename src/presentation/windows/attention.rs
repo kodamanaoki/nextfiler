@@ -31,8 +31,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GA_ROOTOWNER, GetAncestor,
-    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE,
-    ShowWindow,
+    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    SW_SHOWNOACTIVATE, ShowWindow,
 };
 
 use crate::domain::config::AppConfig;
@@ -68,13 +68,10 @@ pub enum Foreground {
 
 /// 設定と窓の状態から、何をするかを決める。
 ///
-/// - `restore`: 最小化されていて、元に戻す設定がオンで、**前面が同じプロセスの別の窓ではない**。
-///   `SW_RESTORE` は窓をアクティブにし、全主窓は同じ UI スレッドに乗る（#798）ので、前面が同じ
-///   スレッドの窓ならフォアグラウンドの制限が効かず、戻した窓がキーボードフォーカスを奪う——
-///   別の窓へ打っていたキー（Del・Enter）がこの窓の選択に当たる。その場合は点滅だけで知らせる。
-///   前面が別プロセスなら、フォアグラウンドの制限で前面には来ない。
-/// - `flash`: 点滅の設定がオンで、前面がこの窓（とその owned 窓）でない。戻した後も点滅させる
-///   ——戻すだけでは前面に来ないので、利用者が気付く手掛かりは点滅のほうになる。
+/// - `restore`: 最小化されていて、元に戻す設定がオン。戻し方は**アクティブにしない**
+///   （[`apply`] の `SW_SHOWNOACTIVATE`）ので、前面がどこでもキーボードフォーカスは動かない。
+/// - `flash`: 点滅の設定がオンで、前面がこの窓（とその owned 窓）でない。戻した窓は前面に
+///   来ないので、戻した後も点滅させる——利用者が気付く手掛かりは点滅のほうになる。
 pub fn decide(
     flash_enabled: bool,
     restore_enabled: bool,
@@ -82,7 +79,7 @@ pub fn decide(
     foreground: Foreground,
 ) -> AttentionActions {
     AttentionActions {
-        restore: restore_enabled && iconic && foreground != Foreground::OtherWindowOfThisProcess,
+        restore: restore_enabled && iconic,
         flash: flash_enabled && foreground != Foreground::ThisWindow,
     }
 }
@@ -135,7 +132,12 @@ pub fn apply(window: HWND, config: &AppConfig, reason: AttentionReason) {
     // SAFETY: `window` は直前に `IsWindow` で確かめた、この UI スレッドの主窓。
     unsafe {
         if actions.restore {
-            let _ = ShowWindow(window, SW_RESTORE);
+            // `SW_RESTORE` は窓をアクティブにする。前面が別プロセスでも前面を取り（#2669 の
+            // 実機検証で実測）、全主窓が同じ UI スレッドに乗る（#798）ので別の主窓からも取る
+            // ——利用者が別の場所へ打っていたキー（Del・Enter）がこの窓の選択に当たる。
+            // `SW_SHOWNOACTIVATE` は前面を動かさず、最小化する前に最大化していた窓は最大化で
+            // 戻る（どちらも実測）。
+            let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
         }
         if actions.flash {
             let info = FLASHWINFO {
@@ -186,13 +188,13 @@ mod tests {
         assert_eq!(decide(true, true, true, Elsewhere), actions(true, true));
     }
 
-    /// 前面が同じ UI スレッドの別の窓だと `SW_RESTORE` がフォーカスを奪う（打っていたキーが
-    /// この窓に当たる）ので戻さない。点滅は出す。
+    /// 戻し方はアクティブにしない（`SW_SHOWNOACTIVATE`）ので、前面が同じプロセスの別の窓でも
+    /// 戻してよい（フォーカスは動かない）。点滅も出す。
     #[test]
-    fn a_window_is_not_restored_over_another_window_of_this_process() {
+    fn a_window_is_restored_even_behind_another_window_of_this_process() {
         assert_eq!(
             decide(true, true, true, OtherWindowOfThisProcess),
-            actions(false, true)
+            actions(true, true)
         );
     }
 
