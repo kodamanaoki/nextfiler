@@ -14,8 +14,8 @@
 //!
 //! # 何を数えるか
 //!
-//! `#[test]` 関数の本体に、verb の実行へ直接届く関数（[`VERB_ENTRIES`]）の**呼び出し**がある
-//! こと。関数呼び出し・メソッド呼び出し・マクロの引数（`assert!(restore_items(..).1.is_ok())`）
+//! `#[test]` / `#[tokio::test]` 関数の本体に、verb の実行へ直接届く関数（[`VERB_ENTRIES`]）の
+//! **呼び出し**があること。関数呼び出し・メソッド呼び出し・マクロの引数（`assert!(restore_items(..).1.is_ok())`）
 //! のどれで書いても拾う。識別子は**完全一致**で見るので、`request_restore_items`（ジョブの投入）
 //! や `handle_restore_items`（コントローラー）は当たらない——それらをモックで通すテストは verb に
 //! 届かない。
@@ -23,6 +23,10 @@
 //! # 拾えないもの
 //!
 //! 呼び出しを遡らない。テストが自前のヘルパー関数を経由して verb を叩く形はすり抜ける。
+//! 関数を値として渡す形（`.map(restore_items)`）と、`macro_rules!` が生成する `#[test]` も
+//! 拾わない。逆に、`MockFileSystem` に対して `fs.restore_items(..)` を直に呼ぶテストは verb に
+//! 届かないのに赤くなる——そのときは呼び出しを `request_restore_items` などの入口側へ寄せるか、
+//! この検査に除外を足す（どちらも現時点では該当なし）。
 //! 画面に出たかどうかの最終判定は、可視窓の監視つきでフル `cargo test` を回す実測である
 //! （#2683 の PR 本文）。
 
@@ -58,13 +62,21 @@ struct TestFns {
     out: Vec<(usize, String, String)>,
 }
 
-fn has_attr(attrs: &[syn::Attribute], name: &str) -> bool {
-    attrs.iter().any(|a| a.path().is_ident(name))
+/// テスト属性か——`#[test]` も `#[tokio::test]` も拾うため、**経路の最後の成分**で見る
+/// （`is_ident` は 1 成分の経路にしか当たらず、`tokio::test` を黙って検査の外へ落とす）。
+fn is_test_fn(attrs: &[syn::Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|a| a.path().segments.last().is_some_and(|s| s.ident == "test"))
+}
+
+fn is_ignored(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| a.path().is_ident("ignore"))
 }
 
 impl<'ast> Visit<'ast> for TestFns {
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        if has_attr(&node.attrs, "test") && !has_attr(&node.attrs, "ignore") {
+        if is_test_fn(&node.attrs) && !is_ignored(&node.attrs) {
             let mut calls = Calls { out: Vec::new() };
             calls.visit_block(&node.block);
             for (line, name) in calls.out {
@@ -172,6 +184,9 @@ fn the_scanner_separates_verb_calls_from_the_allowed_forms() {
         #[test]
         fn in_a_macro() { assert!(restore_all_items(None).1.is_ok()); }
 
+        #[tokio::test]
+        async fn async_test() { let _ = fs.restore_items(&paths, None); }
+
         #[test]
         #[ignore = "manual"]
         fn ignored() { let _ = restore_items(&paths, None); }
@@ -197,6 +212,7 @@ fn the_scanner_separates_verb_calls_from_the_allowed_forms() {
         ("qualified", "restore_items"),
         ("method", "delete_recycle_bin_items"),
         ("in_a_macro", "restore_all_items"),
+        ("async_test", "restore_items"),
     ]
     .into_iter()
     .map(|(t, n)| (t.to_string(), n.to_string()))

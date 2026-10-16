@@ -114,7 +114,7 @@
 //! 検査は手動実行（`#[ignore]`）の 2 本へ移してある——`shell_action::live_shell_tests` の
 //! `the_undelete_verb_restores_a_plain_and_a_lone_surrogate_row` と、復元で対の `$I` が残る
 //! という Windows の挙動を固定する `tests::the_undelete_verb_leaves_the_pair_metadata_behind`。
-//! `shell_action_delete_probe` の 2 本も同じく `#[ignore]`。**この 0 本は
+//! `shell_action_delete_probe` で verb を叩く 3 本も同じく `#[ignore]`。**この 0 本は
 //! `tests/shell_verb_test_ignored_test.rs` が守る**——verb を叩くテストを `#[ignore]` 無しで
 //! 足すとそこが赤くなる。
 //!
