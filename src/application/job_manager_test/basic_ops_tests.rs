@@ -802,6 +802,144 @@ fn change_attributes_mixed_causes_sets_mixed() {
     assert!(applied.is_empty());
 }
 
+/// キーが同じでも OS のコードが違う `Io` どうしは別の原因（#2668）。`message_key` だけで比べると
+/// 「消えた」と「使用中」が 1 つの原因として畳まれ、`mixed` が偽になる。
+#[test]
+fn change_attributes_io_with_different_codes_is_mixed() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    {
+        let mut errors = fs.attribute_errors.lock().unwrap();
+        errors.insert(a.clone(), || {
+            AppError::Io(std::io::Error::from_raw_os_error(2))
+        });
+        errors.insert(b.clone(), || {
+            AppError::Io(std::io::Error::from_raw_os_error(32))
+        });
+    }
+    let (result, _) = run_change_attributes(&fs, &[&a, &b]);
+    assert!(
+        matches!(
+            result,
+            Err(AppError::AttributesNotChanged { mixed: true, .. })
+        ),
+        "{result:?}"
+    );
+
+    // 同じ原因なら mixed は偽。
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    {
+        let mut errors = fs.attribute_errors.lock().unwrap();
+        errors.insert(a.clone(), || AppError::Unsupported);
+        errors.insert(b.clone(), || AppError::Unsupported);
+    }
+    let (result, _) = run_change_attributes(&fs, &[&a, &b]);
+    assert!(
+        matches!(
+            result,
+            Err(AppError::AttributesNotChanged { mixed: false, .. })
+        ),
+        "{result:?}"
+    );
+}
+
+/// 対象が 1 件なら包まず元のエラーを返す（#2668）。どの項目かは利用者に分かっており、
+/// 包むと `Unsupported` のトーストがモーダルへ変わる。
+#[test]
+fn change_attributes_single_failure_returns_original_error() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let a = PathBuf::from("C:\\test\\a.txt");
+    fs.attribute_errors
+        .lock()
+        .unwrap()
+        .insert(a.clone(), || AppError::Unsupported);
+    let (result, applied) = run_change_attributes(&fs, &[&a]);
+    assert!(matches!(result, Err(AppError::Unsupported)), "{result:?}");
+    assert!(applied.is_empty());
+}
+
+/// 属性変更ジョブを、`cancel_at` 回目の進捗報告でキャンセルを立てて走らせる（#2668）。
+/// 進捗は各項目の処理直前に報告され、キャンセルはその次の項目の前で効く。
+fn run_change_attributes_cancelling(
+    fs: &Arc<MockFileSystem>,
+    paths: &[&PathBuf],
+    cancel_at: usize,
+) -> (Result<(), AppError>, bool) {
+    let token = std::sync::atomic::AtomicBool::new(cancel_at == 0);
+    let reports = std::sync::atomic::AtomicUsize::new(0);
+    let record = |_info: ProgressInfo| {
+        let n = reports.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n == cancel_at {
+            token.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+    let progress: &(dyn Fn(ProgressInfo) + Send + Sync) = &record;
+    let ui = crate::domain::job_ui::NoopJobUiDelegate;
+    let ctx = JobContext {
+        job_id: JobId::from_raw(0),
+        progress,
+        cancellation_token: &token,
+        ui: &ui,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    let result = ChangeAttributesJob {
+        entries: paths.iter().map(|p| ((*p).clone(), 1, u32::MAX)).collect(),
+        fs: fs_dyn,
+    }
+    .execute(&ctx);
+    let clean = ctx.transfer_undo.borrow().as_ref().is_some_and(|u| u.clean);
+    (result, clean)
+}
+
+/// 失敗のあとでキャンセルしても、失敗の通知を優先する（#2668）。キャンセルの判定を先に置くと
+/// 失敗した項目が Notice のトーストに埋もれる。キャンセル以降の項目は処理しない。
+#[test]
+fn change_attributes_cancel_after_failure_reports_failure() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    let c = PathBuf::from("C:\\test\\c.txt");
+    fs.attribute_errors
+        .lock()
+        .unwrap()
+        .insert(a.clone(), || AppError::Unsupported);
+    // 2 回目の報告（b の直前）で立てる → b は処理され、c の前で止まる。
+    let (result, clean) = run_change_attributes_cancelling(&fs, &[&a, &b, &c], 2);
+    match result {
+        Err(AppError::AttributesNotChanged { names, .. }) => {
+            assert!(
+                names.contains("a.txt") && !names.contains("b.txt"),
+                "{names}"
+            );
+        }
+        other => panic!("AttributesNotChanged を期待: {other:?}"),
+    }
+    assert!(!clean);
+    assert_eq!(
+        fs.get_calls(),
+        vec![CallLog::SetAttributes(a, 1), CallLog::SetAttributes(b, 1)]
+    );
+}
+
+/// 失敗なしのキャンセルは従来どおり `OperationCancelled`（#2668）。
+#[test]
+fn change_attributes_cancel_without_failure_is_cancelled() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    let (result, clean) = run_change_attributes_cancelling(&fs, &[&a, &b], 0);
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "{result:?}"
+    );
+    assert!(!clean);
+    assert!(fs.get_calls().is_empty());
+}
+
 /// ブロックの解除（#1373）はフォルダーを再帰するが、reparse point のフォルダーへは降りない。
 /// フォルダー自身（起点も配下も）も削除対象に入る。
 #[test]

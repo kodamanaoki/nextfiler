@@ -295,7 +295,7 @@ pub enum AppError {
     ItemsNotTransferred(String),
 
     /// 属性変更の部分失敗（#2668）。`names` は失敗した項目名（[`summarize_names`]）、`cause` は
-    /// 最初の失敗、`mixed` は失敗の `message_key` が揃わないとき true。原因が複数ありうるので
+    /// 最初の失敗、`mixed` は失敗の原因（`as_detail()`）が揃わないとき true。原因が複数ありうるので
     /// 最初の失敗の原因だけを添え、`mixed` で文言を切り替える。名前一覧はトーストに入らない
     /// のでモーダル（既定の `Blocking`、#1706 と同じ理由）。
     #[error("Attributes were not changed: {names} (cause: {cause})")]

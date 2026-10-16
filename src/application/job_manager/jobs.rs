@@ -1942,9 +1942,18 @@ impl FileJob for ChangeAttributesJob {
         }
         write_applied_subset(ctx, applied, failures.is_empty() && !cancelled);
         // 失敗を優先する。キャンセルで未処理の項目は利用者自身の操作の結果なので通知しない。
+        // 対象が 1 件なら、どの項目かは利用者に分かっているので包まず元のエラー（と元の重大度）を
+        // 返す。名前一覧が要るのは複数対象のときだけ。
+        if self.entries.len() == 1
+            && let Some((_, e)) = failures.pop()
+        {
+            return Err(e);
+        }
         if !failures.is_empty() {
-            let key = failures[0].1.message_key();
-            let mixed = failures.iter().any(|(_, e)| e.message_key() != key);
+            // 原因の同一性は差し込み後の内容で比べる。`message_key` だけだと、OS のコードが違う
+            // `Io` どうし（消えた／使用中）が同じ原因として 1 つの文に畳まれる。
+            let first = failures[0].1.as_detail();
+            let mixed = failures.iter().any(|(_, e)| e.as_detail() != first);
             let names = crate::domain::error::summarize_names(failures.iter().map(|(p, _)| {
                 p.file_name()
                     .map(|n| n.to_string_lossy().into_owned())
