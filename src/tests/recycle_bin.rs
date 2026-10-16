@@ -107,16 +107,16 @@
 //! [`shell_action::items_deleted_under`] の doc）。
 //!
 //! **回収の観点では等価である。** 戻した実体はどのみち直後に消していたので、戻す行程は
-//! 検査に何も足していなかった。実 `undelete` が効くことは、自分で `restore_items` を呼ぶ
-//! テストが引き続き実 API で確かめる。**既定の `cargo test` で verb を叩く（＝進捗窓を 1 つ
-//! ずつ増やす）のはその 4 本だけ**——`shell_action::live_shell_tests` の
-//! `a_recycled_item_exposes_delete_but_not_rename` /
-//! `an_item_with_a_lone_surrogate_name_is_matched` /
-//! `a_lone_surrogate_row_from_the_recycle_bin_view_is_matched` と、復元後に対の `$I` が残る
-//! ことを固定する `tests::the_guard_removes_the_metadata_of_an_item_the_test_restored`
-//! （#1964）である。`shell_action_delete_probe` の 2 本も verb を使うが `#[ignore]` なので
-//! 既定では走らない。**verb を使うテストを足すときはこの数を更新すること**——#1922 が
-//! 減らした代金の残高がこの行だからである。
+//! 検査に何も足していなかった。
+//!
+//! **既定の `cargo test` で verb を叩くテストは 0 本**（#2683）。#1922 の後も、自分で
+//! `restore_items` を呼ぶ 4 本が実行のたびに進捗窓を 1 つずつ作っていた。実 `undelete` の
+//! 検査は手動実行（`#[ignore]`）の 2 本へ移してある——`shell_action::live_shell_tests` の
+//! `the_undelete_verb_restores_a_plain_and_a_lone_surrogate_row` と、復元で対の `$I` が残る
+//! という Windows の挙動を固定する `tests::the_undelete_verb_leaves_the_pair_metadata_behind`。
+//! `shell_action_delete_probe` の 2 本も同じく `#[ignore]`。**この 0 本は
+//! `tests/shell_verb_test_ignored_test.rs` が守る**——verb を叩くテストを `#[ignore]` 無しで
+//! 足すとそこが赤くなる。
 //!
 //! **ごみ箱直下を直接消すので、安全弁は [`recycled_metadata_path`] 1 か所に置く。**
 //!
@@ -2702,10 +2702,17 @@ mod tests {
 
     /// テストが**自分で復元した**項目でも、対の `$I` を残さない（#1964）。
     ///
-    /// `live_shell_tests` の 3 本は `restore_items` を自分で呼ぶ。復元は `$R` しか消さないので
-    /// ——Explorer の「元に戻す」でも同じ——対の `$I` がごみ箱に残る。以前のガードは
+    /// 復元は `$R` しか消さないので——Explorer の「元に戻す」でも同じ——対の `$I` がごみ箱に
+    /// 残る（実 `undelete` での実測は手動実行の
+    /// [`the_undelete_verb_leaves_the_pair_metadata_behind`]）。以前のガードは
     /// [`in_bin`] が `!= Some(false)` のものだけに絞っていたので、その項目は回収対象から
     /// 丸ごと外れていた。**絞りを戻すとこのテストが赤くなる。**
+    ///
+    /// # 復元済みの状態は `rename` で作る（#2683）
+    ///
+    /// 実 `undelete` はシェルの進捗窓を出し、抑止する手段が無い（[`shell_action::items_deleted_under`]
+    /// の doc）。ガードが見るのは「`$R` が無く `$I` が在る」という**終状態だけ**なので、`$R` を
+    /// 元のパスへ `std::fs::rename` して同じ状態を作る。
     ///
     /// # 他のどの段でも代わりに測れない
     ///
@@ -2716,9 +2723,8 @@ mod tests {
     ///
     /// # 前提を先に固定する
     ///
-    /// `drop` の前に「`$R` が消えて `$I` が残っている」ことを assert する。これが Windows の
-    /// 挙動そのもので、**そこが変われば守るべきものも変わる**（前提が崩れたまま緑になる形に
-    /// しない）。回収を止めても前提は通り、最後の 1 行だけが赤くなる。
+    /// `drop` の前に「`$R` が消えて `$I` が残っている」ことを assert する。回収を止めても前提は
+    /// 通り、最後の 1 行だけが赤くなる。
     #[test]
     fn the_guard_removes_the_metadata_of_an_item_the_test_restored() {
         let _com = ComScope::new();
@@ -2732,7 +2738,51 @@ mod tests {
         assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない");
         let meta = recycled_metadata_path(&trash[0]).expect("捕捉した `$R` は消してよい形のはず");
 
-        // 漏れる 3 本と同じ形——本番の入口へ `$R` パスを渡して復元する。
+        // 復元の終状態だけを作る（`$R` を元のパスへ戻し、`$I` は触らない）。
+        std::fs::rename(&trash[0], &file).expect("`$R` を元のパスへ戻せる");
+        assert!(file.exists(), "前提: 実体が元の場所へ戻っている");
+        assert_eq!(
+            in_bin(&trash[0]),
+            Some(false),
+            "前提: `$R` が消えている"
+        );
+        assert_eq!(in_bin(&meta), Some(true), "前提: 対の `$I` は残っている");
+
+        drop(guard);
+
+        assert_eq!(
+            in_bin(&meta),
+            Some(false),
+            "復元済み項目の対の `$I` がごみ箱に残った（列挙に出ないので誰も拾えない）: {}",
+            meta.display()
+        );
+    }
+
+    /// **実 `undelete` は `$R` だけを消し、対の `$I` を残す**——上のテストが `rename` で作る
+    /// 終状態が Windows の挙動そのものであること（#1964 の前提。#2683 で手動実行へ移した）。
+    ///
+    /// **そこが変われば守るべきものも変わる**（前提が崩れたまま緑になる形にしない）。手動実行
+    /// （`#[ignore]`）なのは、verb の実行がシェルの進捗窓を出し、抑止する手段が無いため
+    /// （[`shell_action::items_deleted_under`] の doc）。`undelete` の呼び出し方を変えたら手で回す:
+    ///
+    /// ```text
+    /// cargo test --lib -- --ignored the_undelete_verb_leaves_the_pair_metadata_behind
+    /// ```
+    #[test]
+    #[ignore = "シェルの進捗窓（OperationStatusWindow）が出るため手動実行（#2683）"]
+    fn the_undelete_verb_leaves_the_pair_metadata_behind() {
+        let _com = ComScope::new();
+        let dir = temp_dir();
+        let file = dir.path().join("undelete_probe.txt");
+        std::fs::write(&file, b"x").expect("write");
+
+        let (guard, result) = Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
+        result.expect("ごみ箱へ送れる");
+        let trash = guard.trash_paths();
+        assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない");
+        let meta = recycled_metadata_path(&trash[0]).expect("捕捉した `$R` は消してよい形のはず");
+
+        // 本番の入口へ `$R` パスを渡して復元する。
         let (outcome, restored) = shell_action::restore_items(&trash[0..1], None);
         restored.expect("復元できる");
         assert!(outcome.restored_any, "前提: 戻ったと申告している");

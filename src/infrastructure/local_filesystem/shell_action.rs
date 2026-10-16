@@ -1799,6 +1799,11 @@ mod live_shell_tests {
     ///
     /// 後始末は [`Recycled`] の `Drop` が行う。以前はここの**最後の 1 行**で `restore_items` を
     /// 呼んでいたので、途中の `assert!` で落ちた回は実ごみ箱に残っていた（#1786）。
+    ///
+    /// **`undelete` も実行しない**（#2683）。verb の実行はシェルの進捗集約
+    /// （`OperationStatusWindow`）へ登録され、抑止する手段が無い（[`items_deleted_under`] の
+    /// doc）。実 `undelete` が効くことは手動実行の
+    /// [`the_undelete_verb_restores_a_plain_and_a_lone_surrogate_row`] が確かめる。
     #[test]
     fn a_recycled_item_exposes_delete_but_not_rename() {
         let _com = ComScope::new();
@@ -1832,18 +1837,6 @@ mod live_shell_tests {
             !verbs.iter().any(|v| v == "rename"),
             "ごみ箱項目に rename verb がある——名前の変更を開く判断を見直すこと（{verbs:?}）"
         );
-
-        // 復元そのものが効くことは、ここで明示的に確かめておく（`Drop` の側は失敗しても
-        // panic できないので、`undelete` が壊れたときに赤くなるのはこの 1 行）。
-        let (outcome, result) = restore_items(&trash_paths, None);
-        result.expect("元の場所へ戻せる");
-        assert!(file.exists(), "復元されていない");
-        // 実績が立つこと（#1784）。ここが立たないと履歴に何も積まれず、直後の `Z` が一つ前の
-        // 無関係な操作を取り消す。**実体が戻ったかとは別に測る**——`Ok` は実績を意味しない。
-        assert!(
-            outcome.restored_any,
-            "戻ったのに実績が立っていない（#1784）"
-        );
     }
 
     /// 妥当な UTF-16 でない名前のごみ箱項目でも突き合わせが成立すること（#1785）。
@@ -1853,7 +1846,8 @@ mod live_shell_tests {
     /// 変われば `has_lone_surrogate` の assert が落ちて気づける）。
     ///
     /// 修正前はここが `missing == 1` になり、実機では `RestoreFailed(1)` として利用者に見えた。
-    /// `undelete` は確認ダイアログを出さないので、この経路は自動で実行して確かめられる。
+    /// 突き合わせまでを測り、`undelete` そのものは実行しない（#2683。理由と代わりの検査は
+    /// [`a_recycled_item_exposes_delete_but_not_rename`] の doc）。
     #[test]
     fn an_item_with_a_lone_surrogate_name_is_matched() {
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -1892,16 +1886,6 @@ mod live_shell_tests {
             "妥当な UTF-16 でない名前の項目が突き合わせで見つからない（#1785）"
         );
         assert_eq!(matched.items.len(), 1);
-
-        // 復元が効くことはここで確かめる。後始末そのものは [`Recycled`] の `Drop` が持つので、
-        // 途中の `assert!` で落ちた回もごみ箱に残らない（#1786）。
-        let (outcome, result) = restore_items(&trash_paths, None);
-        result.expect("元の場所へ戻せる");
-        assert!(file.exists(), "復元されていない");
-        assert!(
-            outcome.restored_any,
-            "戻ったのに実績が立っていない（#1784）"
-        );
     }
 
     /// **ごみ箱ビューの行のパスから突き合わせが成立すること**（利用者が通る入口, #1785）。
@@ -1969,12 +1953,80 @@ mod live_shell_tests {
             "ビューの行から突き合わせできない——復元・恒久削除の主経路が直っていない（#1785）"
         );
         assert_eq!(matched.items.len(), 1);
+    }
 
-        // **行のパスをそのまま本番の入口へ渡す**。`handle_restore_items` が選択行から渡すのと
-        // 同じ材料で、ここまで通れば残るのは選択の受け渡しだけになる。
-        let (outcome, result) = restore_items(std::slice::from_ref(&row.path), None);
-        result.expect("ビューの行から元の場所へ戻せる");
-        assert!(file.exists(), "復元されていない");
+    /// **実 `undelete` verb で元の場所へ戻せること**——普通の名前の項目と、ごみ箱ビューの行から
+    /// 拾った未対サロゲート名の項目を、1 回の [`restore_items`] で（#2683 で上の 3 本から移した）。
+    ///
+    /// # 手動実行（`#[ignore]`）にしてある理由
+    ///
+    /// verb の実行はシェルの進捗集約（class `OperationStatusWindow`）へ登録され、抑止する手段が
+    /// 無い（[`items_deleted_under`] の doc。別デスクトップへ移したスレッドから叩いても、窓は
+    /// シェル自身のスレッドが既定のデスクトップに作る——#2683 で実測）。既定の `cargo test` に
+    /// 置くと、実行のたびに開発者の画面へ進捗窓が出る。**`undelete` の呼び出し方を変えたら
+    /// 手で回す**:
+    ///
+    /// ```text
+    /// cargo test --lib -- --ignored the_undelete_verb_restores_a_plain_and_a_lone_surrogate_row
+    /// ```
+    ///
+    /// verb を叩くテストを `#[ignore]` 無しで足すと `tests/shell_verb_test_ignored_test.rs` が
+    /// 赤くなる。
+    #[test]
+    #[ignore = "シェルの進捗窓（OperationStatusWindow）が出るため手動実行（#2683）"]
+    fn the_undelete_verb_restores_a_plain_and_a_lone_surrogate_row() {
+        use crate::domain::file_system::collect_directory;
+        use crate::infrastructure::shell_filesystem::ShellFileSystem;
+        use std::os::windows::ffi::OsStringExt;
+
+        let _com = ComScope::new();
+        let dir = recycle_bin::temp_dir();
+        let plain = dir.path().join("nextfiler_undelete_probe.txt");
+        let mut wide: Vec<u16> = "nextfiler_undelete_surrogate_probe.".encode_utf16().collect();
+        wide.push(0xD83D);
+        wide.extend("txt".encode_utf16());
+        let surrogate = dir.path().join(std::ffi::OsString::from_wide(&wide));
+        for file in [&plain, &surrogate] {
+            std::fs::write(file, b"x").expect("write");
+        }
+
+        let (trash, result) =
+            Recycled::send(&LocalFileSystem::new(), &[plain.clone(), surrogate.clone()]);
+        result.expect("ごみ箱へ送れる");
+        let trash_paths: Vec<PathBuf> = trash.trash_paths();
+        assert_eq!(trash_paths.len(), 2, "ごみ箱内パスを捕捉できていない");
+        // `$R` 名は拡張子を引き継ぐので、未対サロゲートの側だけが UTF-8 に写せない。
+        let surrogate_trash = trash_paths
+            .iter()
+            .find(|p| p.to_str().is_none())
+            .expect("未対サロゲートを持つ `$R` パスがある")
+            .clone();
+
+        // 未対サロゲートの側は**ビューの行のパス**を渡す（`handle_restore_items` が選択行から
+        // 渡すのと同じ材料）。
+        let tag: String = surrogate_trash
+            .file_stem()
+            .expect("$R 名")
+            .to_string_lossy()
+            .into_owned();
+        let rows = collect_directory(&ShellFileSystem::new(), Path::new(RECYCLE_BIN_PARSING_NAME))
+            .expect("ごみ箱を列挙できる");
+        let row = rows
+            .iter()
+            .find(|r| r.path.to_string_lossy().contains(&tag))
+            .unwrap_or_else(|| panic!("送った項目の行が見つからない（tag={tag}）"));
+        let plain_trash = trash_paths
+            .iter()
+            .find(|p| p.to_str().is_some())
+            .expect("普通の名前の `$R` パスがある")
+            .clone();
+
+        let (outcome, result) = restore_items(&[plain_trash, row.path.clone()], None);
+        result.expect("元の場所へ戻せる");
+        assert!(plain.exists(), "普通の名前の項目が復元されていない");
+        assert!(surrogate.exists(), "ビューの行から渡した項目が復元されていない");
+        // 実績が立つこと（#1784）。ここが立たないと履歴に何も積まれず、直後の `Z` が一つ前の
+        // 無関係な操作を取り消す。**実体が戻ったかとは別に測る**——`Ok` は実績を意味しない。
         assert!(
             outcome.restored_any,
             "戻ったのに実績が立っていない（#1784）"
