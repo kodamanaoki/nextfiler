@@ -183,7 +183,22 @@ pub(super) fn apply(path_wide: &[u16], cur: u32, new: u32) -> Result<(), AppErro
             return Err(e);
         }
     }
+    // API の成功だけでは C / E が変わったと言えない。`EncryptFileW` は読み取り専用の子を含む
+    // フォルダーに対して**成功を返して暗号化しない**（公式仕様）し、`DecryptFileW` にも同じ形の
+    // 条件がある。成功扱いにするとジョブが適用済みとして履歴へ載せ、利用者は暗号化できたと思う。
+    if (cur ^ new) & (COMPRESSED | ENCRYPTED) != 0 {
+        let now = unsafe { GetFileAttributesW(PCWSTR(path_wide.as_ptr())) };
+        if now == INVALID_FILE_ATTRIBUTES || !ntfs_bits_took_effect(now, new) {
+            rollback(path_wide, cur);
+            return Err(AppError::Unsupported);
+        }
+    }
     Ok(())
+}
+
+/// 適用後の実属性 `now` の C / E が、要求した `new` と一致しているか。
+fn ntfs_bits_took_effect(now: u32, new: u32) -> bool {
+    (now ^ new) & (COMPRESSED | ENCRYPTED) == 0
 }
 
 /// 途中で止まった項目を `cur` へ戻す（best-effort）。
@@ -263,6 +278,24 @@ mod tests {
             plan_steps(now, cur).unwrap(),
             vec![Step::Encrypt, Step::SetAttrs(cur)]
         );
+    }
+
+    /// `EncryptFileW` が成功を返しても E が立っていなければ未反映（読み取り専用の子を含む
+    /// フォルダー）。C / E 以外のビットの差（OS が付ける A 等）は判定に入れない。
+    #[test]
+    fn ntfs_bits_took_effect_checks_only_c_and_e() {
+        let dir = 0x10;
+        assert!(
+            !ntfs_bits_took_effect(dir, dir | ENCRYPTED),
+            "成功扱いの未暗号化"
+        );
+        assert!(
+            !ntfs_bits_took_effect(dir | ENCRYPTED, dir),
+            "成功扱いの未復号"
+        );
+        assert!(!ntfs_bits_took_effect(A, A | COMPRESSED));
+        assert!(ntfs_bits_took_effect(dir | ENCRYPTED | A, dir | ENCRYPTED));
+        assert!(ntfs_bits_took_effect(A | COMPRESSED, COMPRESSED | H));
     }
 
     #[test]
