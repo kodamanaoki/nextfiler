@@ -1527,6 +1527,19 @@ fn update_timestamps_progress_shows_display_name_not_flat_id() {
     assert_eq!(progress, vec!["report.txt", "memo.txt"]);
 }
 
+/// 表示名が運ばれない（添字が範囲外）ときは、進捗の項目名をパスのファイル名へ落とす（#2674）。
+/// 落とし先が空文字列になると、進捗ダイアログの項目名が空になる。
+#[test]
+fn update_timestamps_progress_falls_back_to_file_name_without_names() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    let (result, _, _, progress) =
+        run_update_timestamps_with_progress(&fs, &[&a, &b], vec!["first.txt".to_string()], None);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(progress, vec!["first.txt", "b.txt"]);
+}
+
 /// 接続そのものを失ったら残りは試さず、変更できなかった項目に含める（#2672）。続行すると
 /// 残り全件が 1 件ずつ再接続・再認証を試みる。
 #[test]
