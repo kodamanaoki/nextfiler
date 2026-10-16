@@ -17,16 +17,16 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{
     ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_TEXT, LVCF_WIDTH,
-    LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW, LVN_ITEMCHANGED, LVNI_SELECTED,
+    LVCOLUMNW, LVIF_STATE, LVIF_TEXT, LVIS_SELECTED, LVITEMW, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
+    LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW, LVN_ITEMCHANGED, LVNI_SELECTED,
     LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, NM_DBLCLK, NMHDR,
-    WC_LISTVIEWW,
+    NMLISTVIEW, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, BS_PUSHBUTTON, GetDlgItem, PostMessageW, SendMessageW, SetWindowTextW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COMMAND, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD,
     WS_DISABLED, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::w;
@@ -51,6 +51,9 @@ const ID_SUMMARY: i32 = 101;
 const ID_BTN_UNDO: i32 = 102;
 /// 閉じるボタン。`Esc` は `IsDialogMessageW` が `IDCANCEL` として届けるので、この id で受ける。
 const ID_BTN_CLOSE: i32 = id::ID_CANCEL;
+/// 選択の取り直し（投函してまとめる。`on_message` の `LVN_ITEMCHANGED` を参照）。この窓だけが
+/// 受けるので、他の窓の `WM_APP` 系と衝突しない。
+const WM_REFRESH_SELECTION: u32 = WM_APP + 1;
 
 // レイアウト（96 DPI 基準）。幅は `notification_history_dialog` に揃える——**広げて解決しない**
 // （#643 が 880 まで広げて 150% の実機で画面外へはみ出した）。
@@ -79,6 +82,8 @@ struct DialogState {
     dpi: u32,
     /// 今の選択（`rows` の添字）。選択の変更通知で取り直す。
     selected: Vec<usize>,
+    /// 選択の取り直しを投函済みか（[`WM_REFRESH_SELECTION`]）。
+    refresh_posted: bool,
     /// ［取り消す］で確定した段の id。閉じた後に呼び出し側へ返す。
     result: Option<Vec<u64>>,
 }
@@ -147,8 +152,9 @@ impl DialogState {
             .build()?;
 
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
-        // ［取り消す］は選ぶまで無効。既定ボタンにしない——Enter で意図せず取り消さないよう、
-        // 既定は［閉じる］に置く（Enter の扱いは `on_command` を参照）。
+        // ［取り消す］は選ぶまで無効。既定ボタンは［閉じる］に置く——何も選んでいない・取り消せない
+        // 選択のときの Enter は何もしない。取り消せる選択での Enter は取り消す（`on_command` の
+        // `ID_OK` の腕。一覧で選んでから Enter を押すのは取り消す意図なので）。
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("undo-history-button-undo"))
@@ -353,13 +359,35 @@ impl DialogHandler for DialogState {
         _wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<LRESULT> {
+        if message == WM_REFRESH_SELECTION {
+            self.refresh_posted = false;
+            self.refresh_selection(window);
+            return Some(LRESULT(0));
+        }
         // ListView の選択変更とダブルクリックは WM_NOTIFY でしか届かない。
         if message == WM_NOTIFY {
             // SAFETY: WM_NOTIFY の lParam は送り手の NMHDR を指す。
             let header = unsafe { &*(lparam.0 as *const NMHDR) };
             if header.idFrom == ID_LISTVIEW as usize {
                 if header.code == LVN_ITEMCHANGED {
-                    self.refresh_selection(window);
+                    // SAFETY: LVN_ITEMCHANGED の lParam は NMLISTVIEW を指す。
+                    let change = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                    let selection_changed = change.uChanged.contains(LVIF_STATE)
+                        && ((change.uOldState ^ change.uNewState) & LVIS_SELECTED.0) != 0;
+                    // 全選択（Ctrl+A）は行数ぶんの通知を一度に送ってくる。そのたびに選択を数え
+                    // 直すと行数の 2 乗になるので、取り直しは投函して 1 回にまとめる。
+                    if selection_changed && !self.refresh_posted {
+                        self.refresh_posted = true;
+                        // SAFETY: 自分の窓へ投函するだけ。
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(window),
+                                WM_REFRESH_SELECTION,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
                 } else if header.code == NM_DBLCLK {
                     // ここで閉じると、通知を送ってきた ListView の処理の最中に親ごと壊すことに
                     // なる。［取り消す］の押下として投函し、通知から戻った後に確定させる。
@@ -418,6 +446,7 @@ pub fn show(parent: HWND, rows: Vec<UndoHistoryRow>, h_font: HFONT) -> Option<Ve
         h_font,
         dpi,
         selected: Vec::new(),
+        refresh_posted: false,
         result: None,
     }));
     let state_ptr = Rc::into_raw(state);

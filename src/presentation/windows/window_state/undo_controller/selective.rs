@@ -100,14 +100,57 @@ fn path_key(path: &Path) -> String {
     key
 }
 
-/// `a` と `b` が同じ項目か、片方がもう片方の配下か。
-fn keys_overlap(a: &str, b: &str) -> bool {
-    let nested = |outer: &str, inner: &str| {
-        inner.len() > outer.len()
-            && inner.starts_with(outer)
-            && (outer.ends_with('\\') || inner.as_bytes()[outer.len()] == b'\\')
-    };
-    a == b || nested(a, b) || nested(b, a)
+/// 1 段が変更したパスの比較キーの集合（整列・重複なし）。
+///
+/// 重なりの判定を全組み合わせの比較にしないための形。全選択した削除やコピーは 1 段で数万件の
+/// パスを持ち、それが 2 段並ぶだけで総当たりは 10^8 回を超える——一覧を開くたび・取り消しの
+/// 各段の投入前に UI スレッドで走るので、ここで止まると画面が固まる。
+struct KeySet(Vec<String>);
+
+impl KeySet {
+    fn new(paths: Vec<&Path>) -> Self {
+        let mut keys: Vec<String> = paths.into_iter().map(path_key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        Self(keys)
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.0.binary_search_by(|k| k.as_str().cmp(key)).is_ok()
+    }
+
+    /// `key` そのものか、その配下を含むか。配下は `key\` で始まるキーで、整列順では
+    /// `key\` 以上の連続区間に並ぶ（`key` と `key\…` の間には `key ` などの別名が挟まりうる
+    /// ので、`key` の位置からでなく `key\` の位置から引く）。
+    fn has_self_or_descendant(&self, key: &str) -> bool {
+        if self.contains(key) {
+            return true;
+        }
+        let prefix = format!("{key}\\");
+        let at = self.0.partition_point(|k| k.as_str() < prefix.as_str());
+        self.0.get(at).is_some_and(|k| k.starts_with(&prefix))
+    }
+
+    /// `key` の祖先（区切りまでの接頭辞）を含むか。
+    fn has_ancestor(&self, key: &str) -> bool {
+        key.match_indices('\\')
+            .map(|(at, _)| &key[..at])
+            .filter(|prefix| !prefix.is_empty())
+            .any(|prefix| self.contains(prefix))
+    }
+
+    /// 2 つの集合に、同じ項目か祖先・子孫の組があるか。小さい方を回して大きい方を引く。
+    fn overlaps(&self, other: &KeySet) -> bool {
+        let (small, big) = if self.0.len() <= other.0.len() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        small
+            .0
+            .iter()
+            .any(|k| big.has_self_or_descendant(k) || big.has_ancestor(k))
+    }
 }
 
 /// 各段の阻害元（#1463）。`stack[i]` を単独で取り消すのに一緒に取り消す必要がある、
@@ -117,13 +160,9 @@ fn keys_overlap(a: &str, b: &str) -> bool {
 /// `stack[i]` 自身が分からない段なら、重なりは判定できないが、そもそも取り消せない
 /// （`is_undoable` が偽）ので空のままにする。
 pub fn undo_blockers(stack: &[HistoryEntry]) -> Vec<Vec<usize>> {
-    let keys: Vec<Option<Vec<String>>> = stack
+    let keys: Vec<Option<KeySet>> = stack
         .iter()
-        .map(|e| {
-            e.record
-                .mutated_paths()
-                .map(|paths| paths.into_iter().map(path_key).collect())
-        })
+        .map(|e| e.record.mutated_paths().map(KeySet::new))
         .collect();
     (0..stack.len())
         .map(|i| {
@@ -131,12 +170,7 @@ pub fn undo_blockers(stack: &[HistoryEntry]) -> Vec<Vec<usize>> {
                 return Vec::new();
             };
             (i + 1..stack.len())
-                .filter(|&j| match &keys[j] {
-                    None => true,
-                    Some(theirs) => mine
-                        .iter()
-                        .any(|a| theirs.iter().any(|b| keys_overlap(a, b))),
-                })
+                .filter(|&j| keys[j].as_ref().is_none_or(|theirs| mine.overlaps(theirs)))
                 .collect()
         })
         .collect()
@@ -226,12 +260,13 @@ impl UndoController {
     /// 知らせる——見たものと違う状態へ取り消しを当てない。
     pub fn start_selective_undo(state: &mut WindowState, window: HWND, ids: Vec<u64>) {
         let undo = &state.ui.undo;
-        let plan = if undo.has_inflight_history_job() || undo.selective.is_some() {
-            None
-        } else {
-            plan_selective_undo(&undo.undo_stack, &ids).ok()
-        };
-        let Some(order) = plan else {
+        // 走っている取り消し／やり直しがあるなら、履歴が変わったのではなく順番待ち。理由を
+        // 取り違えないよう別の文言で知らせる（`Z` は黙って無視するが、ここは押したボタンの結果）。
+        if undo.has_inflight_history_job() || undo.selective.is_some() {
+            Self::toast_warning(state, crate::fl!("toast-undo-selective-busy"));
+            return;
+        }
+        let Ok(order) = plan_selective_undo(&undo.undo_stack, &ids) else {
             Self::toast_warning(state, crate::fl!("toast-undo-selective-changed"));
             return;
         };
@@ -311,9 +346,10 @@ impl UndoController {
             run.in_flight = Some(id);
         }
         Self::submit_reverse(state, window, entry);
-        // 投入できなかった（ジョブマネージャーが無い）なら続きは来ない。
+        // 投入できなかった（ジョブマネージャーが無い）なら続きは来ない。ここで止めて、済んだ
+        // 件数を知らせる（投入中の印は残してあるので `done` に数えない）。
         if !state.ui.undo.has_inflight_history_job() {
-            state.ui.undo.selective = None;
+            Self::stop_selective_undo(state);
         }
     }
 
@@ -389,13 +425,27 @@ mod tests {
 
     #[test]
     fn mutated_paths_overlap_by_ancestor_and_case() {
-        let k = |s: &str| path_key(Path::new(s));
-        assert!(keys_overlap(&k(r"C:\A\b.txt"), &k(r"c:\a\B.TXT")));
-        assert!(keys_overlap(&k(r"C:\A"), &k(r"c:\a\b\c.txt")));
-        assert!(keys_overlap(&k(r"C:\A\b\c.txt"), &k(r"C:\a\")));
-        // 名前の前方一致は配下ではない。
-        assert!(!keys_overlap(&k(r"C:\A\b"), &k(r"C:\A\bc")));
-        assert!(!keys_overlap(&k(r"C:\A\b.txt"), &k(r"C:\A\c.txt")));
+        let set = |paths: &[&str]| KeySet::new(paths.iter().map(Path::new).collect());
+        let overlap = |a: &[&str], b: &[&str]| {
+            let (a, b) = (set(a), set(b));
+            // 向きに依らないこと（小さい方を回す実装なので、両向きで同じ答えを要る）。
+            assert_eq!(a.overlaps(&b), b.overlaps(&a));
+            a.overlaps(&b)
+        };
+        assert!(overlap(&[r"C:\A\b.txt"], &[r"c:\a\B.TXT"]));
+        assert!(overlap(&[r"C:\A"], &[r"c:\a\b\c.txt"]));
+        assert!(overlap(&[r"C:\A\b\c.txt"], &[r"C:\a\"]));
+        assert!(overlap(&[r"C:/A/b"], &[r"c:\a\b\c"]));
+        // 名前の前方一致は配下ではない。`a\b` と `a\b\…` の間に並ぶ `a\b c` を挟んでも引ける。
+        assert!(!overlap(&[r"C:\A\b"], &[r"C:\A\bc"]));
+        assert!(overlap(&[r"C:\A\b"], &[r"C:\A\b c", r"C:\A\b\d"]));
+        assert!(!overlap(&[r"C:\A\b.txt"], &[r"C:\A\c.txt"]));
+        // 件数の違う集合（大きい方を引く側）。
+        let many: Vec<String> = (0..1000).map(|i| format!(r"C:\big\f{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(overlap(&[r"C:\big"], &many));
+        assert!(overlap(&[r"C:\big\f999\x"], &many));
+        assert!(!overlap(&[r"C:\other"], &many));
     }
 
     #[test]
@@ -479,14 +529,22 @@ mod tests {
         crate::tests::temp_files::TempConfig,
         Arc<MockFileSystem>,
     ) {
+        three_renames_over(vec![r"C:\d\b", r"C:\d\y", r"C:\d\q", r"C:\d\c"])
+    }
+
+    /// [`three_renames`] の FS に置くパスを指定する形（外部で消えた段を作る）。
+    fn three_renames_over(
+        existing: Vec<&str>,
+    ) -> (
+        WindowState,
+        crate::tests::temp_files::TempConfig,
+        Arc<MockFileSystem>,
+    ) {
         let (mut state, cfg) = make_window_state();
         state.services.job_manager = Some(JobManager::new(
             state.services.file_operation_notifier.clone(),
         ));
-        let local = Arc::new(
-            MockFileSystem::new(vec![r"C:\d\b", r"C:\d\y", r"C:\d\q", r"C:\d\c"])
-                .shell_actionable(),
-        );
+        let local = Arc::new(MockFileSystem::new(existing).shell_actionable());
         for (from, to) in [
             (r"C:\d\a", r"C:\d\b"),
             (r"C:\d\x", r"C:\d\y"),
@@ -616,6 +674,38 @@ mod tests {
         assert!(state.ui.undo.pending.is_empty(), "重なった段は投入しない");
         assert_eq!(ids(&state.ui.undo.undo_stack), vec![1, 2, 4]);
         assert_eq!(ids(&state.ui.undo.redo_stack), vec![3]);
+    }
+
+    /// 対象が無くなった段は `Z` と同じく**その段だけ**を履歴から外して止まる。古い段へ黙って
+    /// 進まない。
+    #[test]
+    fn selective_batch_drops_only_the_missing_step_and_stops() {
+        // 段 2（x→y）の改名後の `y` が外部で消えた状態。
+        let (mut state, _cfg, _fs) = three_renames_over(vec![r"C:\d\b", r"C:\d\q"]);
+        UndoController::start_selective_undo(&mut state, window(), vec![3, 2, 1]);
+        assert_eq!(in_flight(&state).1, 3);
+
+        finish(&mut state, true, r"C:\d\q", r"C:\d\p");
+
+        assert!(state.ui.undo.selective.is_none());
+        assert!(state.ui.undo.pending.is_empty(), "段 1 へ進まない");
+        assert_eq!(ids(&state.ui.undo.undo_stack), vec![1], "外すのは段 2 だけ");
+        assert_eq!(ids(&state.ui.undo.redo_stack), vec![3]);
+    }
+
+    /// 取り消し／やり直しが走っている間は何も投入しない（段の逐次化, #561）。
+    #[test]
+    fn start_does_nothing_while_a_history_job_runs() {
+        let (mut state, _cfg, _fs) = three_renames();
+        UndoController::perform_undo(&mut state, window());
+        let (_, running) = in_flight(&state);
+        assert_eq!(running, 3);
+
+        UndoController::start_selective_undo(&mut state, window(), vec![1]);
+
+        assert!(state.ui.undo.selective.is_none());
+        assert_eq!(in_flight(&state).1, 3, "走っている取り消しだけが残る");
+        assert_eq!(ids(&state.ui.undo.undo_stack), vec![1, 2]);
     }
 
     /// 開いている間に段が消えていたら、何も投入しない。

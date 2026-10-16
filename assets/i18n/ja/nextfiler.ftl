@@ -63,6 +63,7 @@ toast-undo-links-overwritten = 上書きした { $count } 件のリンクは取�
 toast-undo-target-missing = 対象が見つからないため、この操作を履歴から削除しました
 toast-redo-target-missing = 対象が見つからないため、この操作を履歴から削除しました
 toast-undo-selective-changed = 履歴が変わったため、選んだ操作を取り消しませんでした
+toast-undo-selective-busy = 取り消し／やり直しの実行中のため、選んだ操作を取り消しませんでした
 toast-undo-selective-done = { $count } 件の操作を取り消しました
 toast-undo-selective-stopped = { $total } 件中 { $done } 件を取り消したところで止めました
 toast-clipboard-cut-local-only = 切り取りはローカルファイルのみ対応しています
