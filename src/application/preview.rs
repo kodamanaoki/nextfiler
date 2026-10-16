@@ -254,7 +254,7 @@ impl TextEncoding {
     }
 
     /// 対応する復号器。
-    fn codec(self) -> &'static encoding_rs::Encoding {
+    pub(crate) fn codec(self) -> &'static encoding_rs::Encoding {
         match self {
             Self::Utf8 => encoding_rs::UTF_8,
             Self::Utf16Le => encoding_rs::UTF_16LE,
@@ -281,7 +281,7 @@ impl TextEncoding {
     }
 
     /// このエンコーディングの BOM（持たないものは `None`）。
-    fn bom(self) -> Option<&'static [u8]> {
+    pub(crate) fn bom(self) -> Option<&'static [u8]> {
         match self {
             Self::Utf8 => Some(&[0xEF, 0xBB, 0xBF]),
             Self::Utf16Le => Some(&[0xFF, 0xFE]),

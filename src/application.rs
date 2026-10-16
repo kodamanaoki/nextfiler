@@ -45,6 +45,7 @@ pub mod tab_decoration_manager;
 pub mod tag_follow;
 pub mod tag_manager;
 pub mod tag_rule;
+pub mod text_convert;
 pub mod transfer_rate;
 pub mod tree_item_model;
 pub mod unique_name;
