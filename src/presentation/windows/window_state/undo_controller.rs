@@ -258,6 +258,23 @@ pub enum OperationRecord {
         /// ので、入力から引き直さずジョブが辿った根との対応をそのまま持つ。
         entry_roots: Vec<Option<PathBuf>>,
     },
+    /// ファイル一括作成（#2678）。**1 回の一括作成 = 1 レコード**で、`created` は実際に作れた
+    /// ファイルだけ（ジョブの実績から確定する）。Undo = `created` をごみ箱へ送る。Redo = 同じ
+    /// 名前（`created` の末尾名）で同じ `parent` へ `template` から作り直す。
+    ///
+    /// [`Create`](Self::Create) の `FromTemplate` を件数ぶん積まないのは、[`Duplicate`](Self::Duplicate)
+    /// と同じ理由（1 回の操作が `Z` を N 回要求するのは不誠実）。名前は呼び出し側が確定させて
+    /// 渡し、ジョブは採番し直さない（既存と重なった項目は失敗になる）ので、記録の名前がそのまま
+    /// やり直しの名前になる。ローカル宛先限定。
+    CreateFiles {
+        fs: Arc<dyn FileSystem>,
+        /// 作成先のフォルダー。Redo の投入先。
+        parent: PathBuf,
+        /// 作った中身（空ファイルは `NullFile` のテンプレート）。Redo が同じ中身で作り直す。
+        template: crate::domain::shell_new::ShellNewTemplate,
+        /// 実際に作ったファイル。Undo の対象。
+        created: Vec<PathBuf>,
+    },
     /// ショートカット（`.lnk`）作成（#590）。`items` は `(リンク先, 生成した .lnk)` の対。
     /// Undo = 生成した `.lnk` 群をごみ箱送り。Redo = `items` から再生成。ローカル宛先限定。
     Shortcut {
@@ -344,6 +361,10 @@ impl OperationRecord {
             OperationRecord::CreateDirs {
                 fs, created_roots, ..
             } => !created_roots.is_empty() && fs.as_shell_actionable().is_some(),
+            // ファイル一括作成（#2678）も同じ（生成物のごみ箱送り・実績が空なら不可）。
+            OperationRecord::CreateFiles { fs, created, .. } => {
+                !created.is_empty() && fs.as_shell_actionable().is_some()
+            }
             // Delete の Undo（ごみ箱からの復元）は、削除時に捕捉したごみ箱内パス（`trash_paths`）
             // へ `restore_items`（undelete verb）を実行する（#563）。捕捉できた（＝ごみ箱送りに
             // 成功した）かつ復元能力を持つローカル FS のときのみ可逆。捕捉漏れ／恒久削除／クラウドは
@@ -653,6 +674,77 @@ fn create_dirs_facts(
         })
         .collect();
     (created_roots, entry_roots)
+}
+
+/// ファイル一括作成（#2678）の投入時に保持し、完了時の実績（`TransferUndoInfo.items` の
+/// `(作ったパス, 作ったパス)`）から `CreateFiles` レコードを確定するための文脈。
+pub struct PendingCreateFiles {
+    pub fs: Arc<dyn FileSystem>,
+    pub parent: PathBuf,
+    pub template: crate::domain::shell_new::ShellNewTemplate,
+}
+
+/// 実績から作ったファイルを取り出す（出現順）。
+fn created_files(info: Option<&TransferUndoInfo>) -> Vec<PathBuf> {
+    info.map(|i| i.items.iter().map(|(_, c)| c.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// `PendingCreateFiles` と実績から `CreateFiles` レコードを確定する（#2678）。1 件も作れて
+/// いなければ `None`——空のレコードを積むと `Z` が「取り消せません」で 1 段消費する。
+fn build_create_files_record(
+    pc: PendingCreateFiles,
+    undo_info: Option<&TransferUndoInfo>,
+) -> Option<OperationRecord> {
+    let created = created_files(undo_info);
+    if created.is_empty() {
+        return None;
+    }
+    Some(OperationRecord::CreateFiles {
+        fs: pc.fs,
+        parent: pc.parent,
+        template: pc.template,
+        created,
+    })
+}
+
+/// ファイル一括作成の Undo / Redo が失敗で終わったときの記録の分け方（#2678）。`is_done` は
+/// その生成物が今回済んだか（Undo ならごみ箱へ送れた、Redo なら作り直せた）。理由は
+/// [`split_duplicate`] と同じ——全体を元のスタックへ戻すと、Undo では次の `Z` の投入前チェックが
+/// 送り済みの項目で成り立たず記録ごと破棄され、Redo では作り直した分がどの記録にも載らない。
+/// 一括作成はタグを動かさないので、`tag_changes` は残す側（`rest`）へ寄せる。
+fn split_create_files(entry: &HistoryEntry, is_done: impl Fn(&Path) -> bool) -> HistoryOutcome {
+    let OperationRecord::CreateFiles {
+        fs,
+        parent,
+        template,
+        created,
+    } = &entry.record
+    else {
+        return HistoryOutcome::Unchanged;
+    };
+    let (done, rest): (Vec<PathBuf>, Vec<PathBuf>) =
+        created.iter().cloned().partition(|p| is_done(p));
+    if done.is_empty() {
+        return HistoryOutcome::Unchanged;
+    }
+    if rest.is_empty() {
+        return HistoryOutcome::Whole;
+    }
+    let part = |created, tag_changes| HistoryEntry {
+        record: OperationRecord::CreateFiles {
+            fs: fs.clone(),
+            parent: parent.clone(),
+            template: template.clone(),
+            created,
+        },
+        tag_changes,
+        tag_spans: None,
+    };
+    HistoryOutcome::Partial {
+        done: Box::new(part(done, Vec::new())),
+        rest: Box::new(part(rest, entry.tag_changes.clone())),
+    }
 }
 
 /// `PendingDuplicate` と完了時の `TransferUndoInfo` から `Duplicate` レコードを確定する（#1427）。
@@ -1302,6 +1394,27 @@ fn rebuild_redo_record(
                 entries,
             }
         }
+        // ファイル一括作成のやり直し（#2678）も、生成物は今回の実績から作り直す。名前は採番し
+        // 直さないので普通は記録どおりだが、作り直せなかった項目（Undo の後に利用者が同じ名前を
+        // 作った）を記録に残すと、次の Undo が**利用者のファイル**をごみ箱へ送る。実績が無ければ
+        // （通知を載せない経路）元の記録を保つ。
+        OperationRecord::CreateFiles {
+            fs,
+            parent,
+            template,
+            created,
+        } => {
+            let created = match &undo_info {
+                Some(info) => created_files(Some(info)),
+                None => created,
+            };
+            OperationRecord::CreateFiles {
+                fs,
+                parent,
+                template,
+                created,
+            }
+        }
         // 複製のやり直し（#2487）も前向きと同じ確定（`build_duplicate_record`）を通す。ローカルの
         // 複製は一時名からの改名に失敗すると一時名のまま完成品を返すので、記録の `created` のまま
         // だと次の Undo が**その名前を後から使った別の項目**を消しに行く。実績が無い・空なら
@@ -1941,6 +2054,10 @@ fn split_history_outcome(
                 return split_duplicate(entry, |i| trashed.contains(i.created.as_path()));
             }
             OperationRecord::CreateDirs { .. } => return split_create_dirs_undo(entry, info),
+            OperationRecord::CreateFiles { .. } => {
+                let trashed = trashed_set(info);
+                return split_create_files(entry, |p| trashed.contains(p));
+            }
             OperationRecord::Shortcut { .. } => return split_shortcut_undo(entry, info),
             OperationRecord::Copy { .. } => return split_copy(entry, true, info),
             _ => {}
@@ -1955,6 +2072,15 @@ fn split_history_outcome(
         && !info.items.is_empty()
     {
         return HistoryOutcome::Whole;
+    }
+    // ファイル一括作成のやり直し（#2678）も、作り直せた生成物を Undo 側へ、残りを Redo 側へ
+    // 分ける（作り直せたものは実績に現れる）。
+    if let (false, Some(info)) = (undo, info)
+        && let OperationRecord::CreateFiles { .. } = &entry.record
+    {
+        let made: std::collections::HashSet<&Path> =
+            info.items.iter().map(|(_, c)| c.as_path()).collect();
+        return split_create_files(entry, |p| made.contains(p));
     }
     if let (false, Some(info)) = (undo, info)
         && let OperationRecord::Duplicate { .. } = &entry.record
@@ -3109,6 +3235,9 @@ fn target_paths(
             Undo,
         ) => Some((fs, created_roots.clone())),
         (OperationRecord::CreateDirs { fs, parent, .. }, Redo) => Some((fs, vec![parent.clone()])),
+        // ファイル一括作成（#2678）: Undo は生成物が在ることを要し、Redo は作成先が在ることを要する。
+        (OperationRecord::CreateFiles { fs, created, .. }, Undo) => Some((fs, created.clone())),
+        (OperationRecord::CreateFiles { fs, parent, .. }, Redo) => Some((fs, vec![parent.clone()])),
         (
             OperationRecord::Delete {
                 fs, trash_paths, ..
@@ -3598,6 +3727,9 @@ pub enum JobHistoryContext {
     /// （`TransferUndoInfo.items` = 新規に作った根）があれば `CreateDirs` を `undo_stack` へ
     /// push する。部分失敗・キャンセルでも作れた分を 1 バッチとして取り消せるようにするため。
     ForwardCreateDirs(PendingCreateDirs),
+    /// ファイル一括作成の前向き操作（#2678）。**成否に関わらず**完了通知の実績（作ったファイル）が
+    /// あれば `CreateFiles` を `undo_stack` へ push する（一括フォルダー作成と同じ理由）。
+    ForwardCreateFiles(PendingCreateFiles),
     /// リンク作成の前向き操作（#1342）。**成否に関わらず**完了通知の実績（`TransferUndoInfo`）と
     /// 突き合わせ、作れた分だけの `Link` を `undo_stack` へ push する。上書きして作った分は
     /// `Link` から外して名前だけ持ち（`overwritten`）、残りが無ければ `Opaque` を積む（#2380）。
@@ -3762,6 +3894,15 @@ impl UndoState {
                 // （#1365）。成功時のみ記録にすると、一部の項目が失敗した一括作成が履歴に
                 // 載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
                 if let Some(record) = build_create_dirs_record(pc, undo_info) {
+                    self.undo_stack.push(entry(record));
+                    self.redo_stack.clear();
+                }
+            }
+            JobHistoryContext::ForwardCreateFiles(pc) => {
+                // 成功・部分失敗・キャンセルのいずれでも、作れたファイルがあれば記録する（#2678）。
+                // 成功時のみにすると、一部が失敗した一括作成が履歴に載らず、次の Undo が
+                // 「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
+                if let Some(record) = build_create_files_record(pc, undo_info.as_ref()) {
                     self.undo_stack.push(entry(record));
                     self.redo_stack.clear();
                 }
@@ -4292,6 +4433,11 @@ impl UndoController {
                     hwnd,
                 )
             }
+            // ファイル一括作成の Undo: 作ったファイル群をごみ箱送り（#2678）。
+            OperationRecord::CreateFiles { fs, created, .. } => {
+                let names = file_names(created);
+                jm.request_delete_items(TransferSource::all_from(created.clone(), names, fs), hwnd)
+            }
             // Shortcut の Undo: 生成した .lnk 群をごみ箱送り（#590）。
             OperationRecord::Shortcut { fs, items } => {
                 let lnks: Vec<PathBuf> = items.iter().map(|(_, lnk)| lnk.clone()).collect();
@@ -4400,6 +4546,20 @@ impl UndoController {
                 entries.clone(),
                 fs.clone(),
                 hwnd,
+                Default::default(),
+            ),
+            // ファイル一括作成の Redo: 記録した名前で同じ中身を作り直す（#2678）。採番し直さない
+            // ——Undo で送った後なので空いており、別名にするとやり直しの結果が元と食い違う。
+            // 埋まっていれば（利用者が同じ名前を作った）その項目だけ失敗する。結果は使い捨て。
+            OperationRecord::CreateFiles {
+                parent,
+                template,
+                created,
+                ..
+            } => jm.request_create_files_from_template(
+                template.clone(),
+                parent.clone(),
+                file_names(created),
                 Default::default(),
             ),
             // Delete の Redo: 元 paths を再度ごみ箱送り（Undo で復元済みのため元の場所にある）。
@@ -8393,6 +8553,202 @@ mod tests {
             !targets_present(&elsewhere, HistoryDirection::Redo),
             "記録した親が無ければ Redo は止まるべき"
         );
+    }
+
+    // ─── ファイル一括作成（#2678）─────────────────────────────────────────
+
+    fn null_template() -> crate::domain::shell_new::ShellNewTemplate {
+        crate::domain::shell_new::ShellNewTemplate {
+            extension: ".txt".to_string(),
+            display_name: "Text".to_string(),
+            item_name: None,
+            content: crate::domain::shell_new::ShellNewContent::NullFile,
+        }
+    }
+
+    fn create_files_record(fs: Arc<dyn FileSystem>, created: &[&str]) -> OperationRecord {
+        OperationRecord::CreateFiles {
+            fs,
+            parent: PathBuf::from("C:\\dir"),
+            template: null_template(),
+            created: created.iter().map(PathBuf::from).collect(),
+        }
+    }
+
+    /// 実績 `(作ったパス, 作ったパス)` と、削除ジョブが消したパス。
+    fn create_files_info(made: &[&str], deleted: &[&str]) -> TransferUndoInfo {
+        TransferUndoInfo {
+            items: made
+                .iter()
+                .map(|p| (PathBuf::from(p), PathBuf::from(p)))
+                .collect(),
+            deleted_paths: deleted.iter().map(PathBuf::from).collect(),
+            ..create_dirs_undo_info(&[])
+        }
+    }
+
+    fn files_created_of(entry: &HistoryEntry) -> Vec<PathBuf> {
+        match &entry.record {
+            OperationRecord::CreateFiles { created, .. } => created.clone(),
+            _ => panic!("CreateFiles であること"),
+        }
+    }
+
+    fn pending_create_files() -> JobHistoryContext {
+        JobHistoryContext::ForwardCreateFiles(PendingCreateFiles {
+            fs: local_with(vec![]),
+            parent: PathBuf::from("C:\\dir"),
+            template: null_template(),
+        })
+    }
+
+    /// 前向きの記録は実績（実際に作れたファイル）だけを持つ。部分失敗でも作れた分があれば積み、
+    /// 1 件も作れていなければ積まない（空のレコードは `Z` を 1 段無駄に消費する）。
+    #[test]
+    fn create_files_record_keeps_only_actual() {
+        let mut s = UndoState::default();
+        s.redo_stack.push(opaque().into());
+        let id = JobId::from_raw(1);
+        s.pending.insert(id, pending_create_files());
+        s.apply_completion(
+            id,
+            false,
+            Some(create_files_info(
+                &["C:\\dir\\a1.txt", "C:\\dir\\a3.txt"],
+                &[],
+            )),
+            vec![],
+        );
+        assert_eq!(s.undo_stack.len(), 1, "失敗でも作れた分があれば積む");
+        assert!(s.redo_stack.is_empty(), "前向きの操作で redo は無効化する");
+        assert_eq!(
+            files_created_of(&s.undo_stack[0]),
+            vec![
+                PathBuf::from("C:\\dir\\a1.txt"),
+                PathBuf::from("C:\\dir\\a3.txt")
+            ]
+        );
+    }
+
+    #[test]
+    fn create_files_empty_actual_records_nothing() {
+        let mut s = UndoState::default();
+        s.redo_stack.push(opaque().into());
+        let id = JobId::from_raw(1);
+        s.pending.insert(id, pending_create_files());
+        s.apply_completion(id, false, Some(create_files_info(&[], &[])), vec![]);
+        assert!(s.undo_stack.is_empty());
+        assert_eq!(
+            s.redo_stack.len(),
+            1,
+            "何も作らなかったので redo は触らない"
+        );
+        let id = JobId::from_raw(2);
+        s.pending.insert(id, pending_create_files());
+        s.apply_completion(id, true, None, vec![]);
+        assert!(s.undo_stack.is_empty(), "実績が無ければ成功でも積まない");
+    }
+
+    /// 可逆条件は一括フォルダー作成と同じ（ごみ箱送りなのでローカル FS 限定・実績が空なら不可）。
+    /// Undo は生成物が在ること、Redo は作成先が在ることを要する。
+    #[test]
+    fn create_files_undoable_only_on_shell_fs_and_targets_are_created_then_parent() {
+        assert!(create_files_record(local_with(vec![]), &["C:\\dir\\a1.txt"]).is_undoable());
+        assert!(
+            !create_files_record(Arc::new(MockFileSystem::new(vec![])), &["C:\\dir\\a1.txt"])
+                .is_undoable()
+        );
+        assert!(!create_files_record(local_with(vec![]), &[]).is_undoable());
+
+        let rec = create_files_record(local_with(vec![]), &["C:\\dir\\a1.txt", "C:\\dir\\a2.txt"]);
+        let (_, undo) = target_paths(&rec, HistoryDirection::Undo).expect("対象あり");
+        assert_eq!(
+            undo,
+            vec![
+                PathBuf::from("C:\\dir\\a1.txt"),
+                PathBuf::from("C:\\dir\\a2.txt")
+            ]
+        );
+        let (_, redo) = target_paths(&rec, HistoryDirection::Redo).expect("対象あり");
+        assert_eq!(redo, vec![PathBuf::from("C:\\dir")]);
+    }
+
+    /// Undo のごみ箱送りが一部で失敗したら、送れた分を Redo 側へ、残った分を Undo 側へ分ける。
+    /// 全体を Undo 側へ戻すと、次の `Z` の投入前チェックが送り済みの項目で成り立たず、残った
+    /// ファイルが二度と取り消せなくなる。
+    #[test]
+    fn create_files_undo_partial_splits_by_trashed() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        let rec = create_files_record(local_with(vec![]), &["C:\\dir\\a1.txt", "C:\\dir\\a2.txt"]);
+        s.pending.insert(id, JobHistoryContext::Undo(rec.into()));
+        s.apply_completion(
+            id,
+            false,
+            Some(create_files_info(&[], &["C:\\dir\\a1.txt"])),
+            vec![],
+        );
+        assert_eq!(
+            files_created_of(&s.redo_stack[0]),
+            vec![PathBuf::from("C:\\dir\\a1.txt")]
+        );
+        assert_eq!(
+            files_created_of(&s.undo_stack[0]),
+            vec![PathBuf::from("C:\\dir\\a2.txt")]
+        );
+    }
+
+    /// やり直しが一部で失敗したら（Undo の後に利用者が同じ名前を作った）、作り直せた分を
+    /// Undo 側へ、残りを Redo 側へ分ける。作れなかった名前を Undo 側へ載せると、次の `Z` が
+    /// **利用者のファイル**をごみ箱へ送る。
+    #[test]
+    fn create_files_redo_partial_splits_by_created() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        let rec = create_files_record(local_with(vec![]), &["C:\\dir\\a1.txt", "C:\\dir\\a2.txt"]);
+        s.pending.insert(id, JobHistoryContext::Redo(rec.into()));
+        s.apply_completion(
+            id,
+            false,
+            Some(create_files_info(&["C:\\dir\\a2.txt"], &[])),
+            vec![],
+        );
+        assert_eq!(
+            files_created_of(&s.undo_stack[0]),
+            vec![PathBuf::from("C:\\dir\\a2.txt")]
+        );
+        assert_eq!(
+            files_created_of(&s.redo_stack[0]),
+            vec![PathBuf::from("C:\\dir\\a1.txt")]
+        );
+
+        // 1 件も作り直せなければ記録は Redo 側のまま。
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(2);
+        let rec = create_files_record(local_with(vec![]), &["C:\\dir\\a1.txt"]);
+        s.pending.insert(id, JobHistoryContext::Redo(rec.into()));
+        s.apply_completion(id, false, Some(create_files_info(&[], &[])), vec![]);
+        assert!(s.undo_stack.is_empty());
+        assert_eq!(
+            files_created_of(&s.redo_stack[0]),
+            vec![PathBuf::from("C:\\dir\\a1.txt")]
+        );
+    }
+
+    /// 成功したやり直しは生成物を今回の実績から作り直す。実績が無い経路では元の記録を保つ。
+    #[test]
+    fn create_files_redo_record_rebuilt_from_actual() {
+        let rec = create_files_record(local_with(vec![]), &["C:\\dir\\a1.txt", "C:\\dir\\a2.txt"]);
+        let rebuilt = rebuild_redo_record(
+            rec.clone(),
+            Some(create_files_info(&["C:\\dir\\a2.txt"], &[])),
+        );
+        assert_eq!(
+            files_created_of(&rebuilt.into()),
+            vec![PathBuf::from("C:\\dir\\a2.txt")]
+        );
+        let kept = rebuild_redo_record(rec, None);
+        assert_eq!(files_created_of(&kept.into()).len(), 2);
     }
 
     // ─── 一括フォルダー作成（#1365）─────────────────────────────────────────
