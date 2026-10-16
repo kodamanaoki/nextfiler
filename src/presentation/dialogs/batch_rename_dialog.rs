@@ -56,12 +56,13 @@ use crate::application::batch_rename::{
     RenamePlan, RenameRule, ReplaceSpec, SearchMode, SequenceNumber, auto_pad_width, build_plan,
     build_replace_rule, parse_replacement,
 };
-use crate::application::rename_tokens::{MetadataLookup, RenameTemplate, TemplateError};
+use crate::application::rename_tokens::{
+    ItemFacts, PathNames, RenameTemplate, Scanned, TemplateError, TokenLookup, folder_names,
+};
 use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue};
 use crate::domain::FileSystem;
 use crate::domain::config::BatchRenamePresetConfig;
 use crate::domain::file_system::FileType;
-use crate::domain::item_metadata::ItemMetadata;
 // 名前付き登録一覧の作法（空名は登録しない・同名は上書き・並び順は保存順）は
 // `domain::named_presets` が持つ（#1487 でパターンマークのプリセットが 2 つ目の利用者に
 // なった時点で抽出した）。ここでは呼び名だけを合わせる。
@@ -390,7 +391,8 @@ const CHECK_COLUMNS: [(i32, i32); 2] = [(0, 224), (230, 214)];
 /// 連番 1 行目: 前置き欄 / 後置きラベル / 後置き欄。
 const SEQ_ROW1_SLOTS: [(i32, i32); 3] = [(0, 160), (176, 64), (248, 196)];
 /// メタデータ挿入ボタン（#2573）の 2 行目右端のスロット。置換の置換文字列欄と連番の 2 行目
-/// （桁数欄の右）が共有する。幅は英語の `Metadata(&M)...`（約 100px）が収まる値で、
+/// （桁数欄の右）が共有する。幅は #2573 当時の英語 `Metadata(&M)...`（約 100px）が収まる値で、
+/// 日時・フォルダー名を足した #1370 でラベルを短い `Tokens(&M)...` /「差し込み(&M)...」にした。
 /// 連番 2 行目の桁数欄（〜364）の右に 4px 空けた位置から右端まで。
 const META_BUTTON_SLOT: (i32, i32) = (368, 116);
 /// 置換 2 行目: 置換文字列欄 / メタデータ挿入ボタン。欄はボタンの手前まで（4px 空ける）。
@@ -1219,55 +1221,85 @@ fn plan_summary(plan: &RenamePlan) -> String {
     }
 }
 
-// ---- メタデータの背景読み取り（#2573）----
+// ---- メタデータ・日時の背景読み取り（#2573 / #1370）----
 //
 // `JobManager` は state が所有していてモーダル中は借りられないので、ダイアログが自前のワーカー
-// スレッドで読む。読み始めるのはメタデータトークンを使うルールになった最初の 1 回だけで（使わない
-// 限り I/O しない）、一度読んだ結果はトークンを消しても保つ。
+// スレッドで読む。読み始めるのは読み取りの要るトークン（メタデータ・日時）を使うルールになった
+// 最初の 1 回だけで（使わない限り I/O しない）、一度読んだ結果はトークンを消しても保つ。
+// `{parent}` / `{grandparent}` はパスから組むので読み取りを起こさない（[`item_folder_names`]）。
 
 /// 読み終えたことをダイアログへ知らせるメッセージ。`WM_APP` 帯は窓ごとの名前空間で、この
 /// ダイアログのクラスは他に使っていない。ペイロードは載せず（LPARAM のポインタはメッセージが
 /// 捨てられるとリークする）、結果は [`ScanSlot`] に置いて、受けた側が取り出す。
 const WM_APP_METADATA_SCANNED: u32 = WM_APP + 1;
 
-/// 読み取り結果。`(読んだ項目の元パス, メタデータ)` を項目順に持つ。
-type ScanResults = Vec<(PathBuf, Option<Arc<ItemMetadata>>)>;
+/// 読み取り結果。`(読んだ項目の元パス, 読めた値)` を項目順に持つ。
+type ScanResults = Vec<(PathBuf, ItemFacts)>;
 
 /// ワーカーからダイアログへの受け渡し口。
 type ScanSlot = Arc<Mutex<Option<ScanResults>>>;
 
-/// メタデータ読み取りの進み具合。
+/// メタデータ・日時の読み取りの進み具合。`times` はその回で FS の日時も読む（読んだ）か。
 enum ScanState {
-    /// まだ読み始めていない（トークンを使うルールになっていない）。
+    /// まだ読み始めていない（読み取りの要るトークンを使うルールになっていない）。
     NotStarted,
     /// ワーカーが読んでいる。
-    Running,
-    /// 読み終えた。`items` と同じ並びで、値の無い項目・読めなかった項目は `None`。
-    Done(Vec<Option<Arc<ItemMetadata>>>),
+    Running { times: bool },
+    /// 読み終えた。`items` と同じ並びで、値の無いフィールド・読めなかった項目は `None`。
+    Done { facts: Vec<ItemFacts>, times: bool },
 }
 
-/// 読み取りを始めるか。ルールがトークンを使い、まだ始めていないときだけ。一度始めたら
-/// （トークンを消しても）再び始めない。
-fn should_start_scan(rule_uses_metadata: bool, state: &ScanState) -> bool {
-    rule_uses_metadata && matches!(state, ScanState::NotStarted)
-}
-
-/// 項目 `index` の引き当て結果。読み終えるまでは `Pending`（実行を止める）。
-fn scan_lookup(state: &ScanState, index: usize) -> MetadataLookup<'_> {
+/// 読み取りを始めるなら、その回で日時も読むかを返す（始めないなら `None`）。
+///
+/// ルールが読み取りの要るトークンを使い、まだ始めていないときに始める。日時はそれを使う
+/// ルールのときだけ読む——クラウド・接続型の `fs.get_item` は 1 件ごとに往復するので、
+/// メタデータのトークンだけで項目数ぶん待たせない。日時を読まずに終えた後で日時のトークンが
+/// 足されたときだけ、日時込みでもう一度読む。それ以外は（トークンを消しても）再び始めない。
+fn scan_to_start(needs_scan: bool, needs_times: bool, state: &ScanState) -> Option<bool> {
     match state {
-        ScanState::Done(values) => {
-            MetadataLookup::Ready(values.get(index).and_then(|v| v.as_deref()))
-        }
-        ScanState::NotStarted | ScanState::Running => MetadataLookup::Pending,
+        ScanState::NotStarted if needs_scan => Some(needs_times),
+        ScanState::Done { times: false, .. } if needs_times => Some(true),
+        _ => None,
     }
 }
 
-/// 全項目のメタデータを 1 件ずつ読む。項目ごとに `cancel` を見て、立っていれば何も返さず止まる。
+/// 項目 `index` の読み取り結果の引き当て。読み終えるまでは `Pending`（実行を止める）。
+/// ルールが日時を要るのに日時を読んでいない結果も `Pending`（読み直しを待つ。値なしと
+/// 確定させるとその間だけ全項目がスキップに見える）。
+fn scan_lookup(state: &ScanState, index: usize, needs_times: bool) -> Scanned<'_> {
+    match state {
+        ScanState::Done { facts, times } if *times || !needs_times => {
+            Scanned::Ready(facts.get(index))
+        }
+        ScanState::NotStarted | ScanState::Running { .. } | ScanState::Done { .. } => {
+            Scanned::Pending
+        }
+    }
+}
+
+/// `{parent}` / `{grandparent}` の値（#1370）。Windows の絶対パス（ドライブ・UNC）を持つ項目
+/// だけパスから組み、それ以外（クラウド・接続型の URL 形）は値なしにする——Google Drive の
+/// `gdrive://{id}` のように、パスの親がフォルダーを表さない形があるため。
+fn item_folder_names(path: &Path) -> (Option<String>, Option<String>) {
+    if path.is_absolute() {
+        folder_names(path)
+    } else {
+        (None, None)
+    }
+}
+
+/// 全項目のメタデータと（`fs` を渡されたら）日時を 1 件ずつ読む。項目ごとに `cancel` を見て、
+/// 立っていれば何も返さず止まる。
 ///
-/// フォルダーは種別を `Directory` として渡し、リゾルバーに読ませない（値なし）。
+/// 日時（#1370）は `fs.get_item` で読む。一覧と同じ FS の値なので、クラウド・接続型でも一覧の
+/// 列と同じ日時になる。読めなければその項目の日時は値なし。
+///
+/// フォルダーは種別を `Directory` として渡し、リゾルバーに読ませない（メタデータは値なし。
+/// 日時は持つ）。`resolver` が `None` ならメタデータは全項目で値なし。
 fn scan_items(
     items: &[(PathBuf, String)],
-    resolver: &dyn RoleResolver,
+    resolver: Option<&dyn RoleResolver>,
+    fs: Option<&dyn FileSystem>,
     cancel: &AtomicBool,
 ) -> Option<ScanResults> {
     let mut results = Vec::with_capacity(items.len());
@@ -1275,28 +1307,41 @@ fn scan_items(
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
+        let stat = fs.and_then(|fs| fs.get_item(path).ok());
         let is_virtual = resolves_as_virtual(path);
         // フォルダーはリゾルバーが読まずに「値なし」を返す（`file_type` で判定する）。種別は
-        // `items` に無いので、実パスだけここ（ワーカー）で問い合わせる。仮想パスには触らない。
-        let file_type = if !is_virtual && std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        // `items` に無いので、FS から読んだ項目があればそれで、無ければ実パスだけここ
+        // （ワーカー）で問い合わせる。仮想パスには触らない。
+        let is_dir = match &stat {
+            Some(item) => item.is_dir(),
+            None => !is_virtual && std::fs::metadata(path).is_ok_and(|m| m.is_dir()),
+        };
+        let file_type = if is_dir {
             FileType::Directory
         } else {
             FileType::File
         };
-        let item = RoleItem {
-            index,
-            path: path.clone(),
-            file_type,
-            name: name.clone(),
-            is_virtual,
-            thumb_size: 0,
-            entry_fs: None,
+        let metadata = resolver.and_then(|resolver| {
+            let item = RoleItem {
+                index,
+                path: path.clone(),
+                file_type,
+                name: name.clone(),
+                is_virtual,
+                thumb_size: 0,
+                entry_fs: None,
+            };
+            match resolver.resolve(&item, RoleKind::Metadata) {
+                Ok(RoleValue::Metadata(m)) => m,
+                _ => None,
+            }
+        });
+        let facts = ItemFacts {
+            metadata,
+            created: stat.as_ref().and_then(|i| i.created),
+            modified: stat.as_ref().and_then(|i| i.last_modified),
         };
-        let metadata = match resolver.resolve(&item, RoleKind::Metadata) {
-            Ok(RoleValue::Metadata(m)) => m,
-            _ => None,
-        };
-        results.push((path.clone(), metadata));
+        results.push((path.clone(), facts));
     }
     Some(results)
 }
@@ -1304,16 +1349,13 @@ fn scan_items(
 /// 読み取り結果を `items` の並びへ合わせる。**元パスが一致する項目だけ**値を採る——食い違う
 /// 結果（項目の集合が変わった後の古い結果など）を別の項目の値として使わないため。一致しない
 /// 項目は値なし扱いで、再走査はしない。
-fn align_scan_results(
-    items: &[(PathBuf, String)],
-    results: ScanResults,
-) -> Vec<Option<Arc<ItemMetadata>>> {
+fn align_scan_results(items: &[(PathBuf, String)], results: ScanResults) -> Vec<ItemFacts> {
     items
         .iter()
         .enumerate()
         .map(|(i, (path, _))| match results.get(i) {
-            Some((source, metadata)) if source == path => metadata.clone(),
-            _ => None,
+            Some((source, facts)) if source == path => facts.clone(),
+            _ => ItemFacts::default(),
         })
         .collect()
 }
@@ -1342,7 +1384,8 @@ impl Drop for CancelOnDrop {
 /// これはスレッド安全（ウィンドウが既に無ければ失敗するだけ）。
 fn spawn_scan(
     items: Vec<(PathBuf, String)>,
-    resolver: Arc<dyn RoleResolver>,
+    resolver: Option<Arc<dyn RoleResolver>>,
+    fs: Option<Arc<dyn FileSystem>>,
     cancel: Arc<AtomicBool>,
     slot: ScanSlot,
     window: isize,
@@ -1352,11 +1395,16 @@ fn spawn_scan(
         // プロパティハンドラー起因の panic で受け渡し口が埋まらないと、ダイアログは「読み込み中」の
         // まま実行できなくなる。panic したら全項目を値なしとして届ける（その項目群はスキップになる）。
         let scanned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            scan_items(&items, resolver.as_ref(), &cancel)
+            scan_items(&items, resolver.as_deref(), fs.as_deref(), &cancel)
         }))
         .unwrap_or_else(|_| {
             log::warn!("一括リネーム: メタデータの読み取り中に panic。全項目を値なしとして扱う");
-            Some(items.iter().map(|(path, _)| (path.clone(), None)).collect())
+            Some(
+                items
+                    .iter()
+                    .map(|(path, _)| (path.clone(), ItemFacts::default()))
+                    .collect(),
+            )
         });
         let Some(results) = scanned else {
             return;
@@ -1387,7 +1435,7 @@ const ID_TOKEN_MENU_FIRST: i32 = 1000;
 
 /// 挿入メニューの項目: `(表示名, 挿入するトークン文字列)`。表示は「タイトル  {title}」のように
 /// 実トークンを併記する（タブで右に揃う）。
-fn token_menu() -> [(String, &'static str); 8] {
+fn token_menu() -> [(String, &'static str); 14] {
     [
         (crate::fl!("batch-rename-token-taken"), "{taken}"),
         (
@@ -1400,6 +1448,22 @@ fn token_menu() -> [(String, &'static str); 8] {
         (crate::fl!("batch-rename-token-artist"), "{artist}"),
         (crate::fl!("batch-rename-token-album"), "{album}"),
         (crate::fl!("batch-rename-token-pages"), "{pages}"),
+        // ファイルの日時と所在（#1370）。
+        (crate::fl!("batch-rename-token-created"), "{created}"),
+        (
+            crate::fl!("batch-rename-token-created-ymd"),
+            "{created:%Y-%m-%d}",
+        ),
+        (crate::fl!("batch-rename-token-modified"), "{modified}"),
+        (
+            crate::fl!("batch-rename-token-modified-ymd"),
+            "{modified:%Y-%m-%d}",
+        ),
+        (crate::fl!("batch-rename-token-parent"), "{parent}"),
+        (
+            crate::fl!("batch-rename-token-grandparent"),
+            "{grandparent}",
+        ),
     ]
 }
 
@@ -1484,6 +1548,9 @@ struct DialogState {
     /// リネーム対象の `(パス, 表示名)`。呼び出し側の選択順（＝一覧のソート順）を保つ。
     /// 連番の採番順はこの並びに従う。
     items: Vec<(PathBuf, String)>,
+    /// 項目ごとの `(親フォルダー名, その上のフォルダー名)`（`{parent}` / `{grandparent}`, #1370）。
+    /// `items` と同じ並びで、ダイアログを開くときに 1 度だけパスから組む。
+    folder_names: Vec<(Option<String>, Option<String>)>,
     /// 既存ファイル衝突の判定に使う FS。[`existing`](Self::existing) に載らない親配下の
     /// フォールバック（1 件ずつ `exists` を問い合わせる）に使う。
     fs: Arc<dyn FileSystem>,
@@ -1506,15 +1573,18 @@ struct DialogState {
     /// パターンが不正でルールを構築できなかったときの表示用メッセージ（#936）。
     /// `Some` の間はプランを空にし、サマリ欄へ理由を出して実行を抑止する。
     pattern_error: Option<RuleError>,
-    /// 現在のルールがメタデータトークンを使うか（直近の [`recompute`](Self::recompute) の結果）。
-    rule_uses_metadata: bool,
-    /// メタデータ読み取りの進み具合（#2573）。
+    /// 現在のルールが読み取りの要るトークン（メタデータ・日時）を使うか（直近の
+    /// [`recompute`](Self::recompute) の結果）。
+    rule_needs_scan: bool,
+    /// 現在のルールが FS の日時のトークン（`{created}` / `{modified}`）を使うか（同上）。
+    rule_needs_times: bool,
+    /// メタデータ・日時の読み取りの進み具合（#2573 / #1370）。
     scan: ScanState,
     /// ワーカーから結果を受け取る口。
     scan_slot: ScanSlot,
     /// ダイアログが落ちるときにワーカーへ取り消しを伝える。
     scan_cancel: CancelOnDrop,
-    /// ワーカーが使うリゾルバー。`None` ならメタデータを読めない（全項目が値なし扱い）。
+    /// ワーカーが使うリゾルバー。`None` ならメタデータを読めない（全項目が値なし扱い。日時は読む）。
     metadata_resolver: Option<Arc<dyn RoleResolver>>,
     /// 最後にフォーカスがあったトークン挿入先の欄（置換文字列・前置き・後置き）。
     last_token_edit: Option<i32>,
@@ -2216,43 +2286,53 @@ impl DialogState {
             }
             Err(error) => {
                 self.pattern_error = Some(error);
-                self.rule_uses_metadata = false;
+                self.rule_needs_scan = false;
+                self.rule_needs_times = false;
                 self.plan = RenamePlan::default();
                 return;
             }
         };
-        self.rule_uses_metadata = rule.uses_metadata();
+        self.rule_needs_scan = rule.needs_scan();
+        self.rule_needs_times = rule.needs_fs_times();
         let case = self.case;
         let fs = self.fs.as_ref();
         let scan = &self.scan;
+        let needs_times = self.rule_needs_times;
+        let names = &self.folder_names;
         self.plan = build_plan(
             &self.items,
             rule.as_ref(),
             self.scope,
             case,
             |p| self.existing.exists(fs, case, p),
-            &|i| scan_lookup(scan, i),
+            &|i| TokenLookup {
+                names: names
+                    .get(i)
+                    .map(|(parent, grandparent)| PathNames {
+                        parent: parent.as_deref(),
+                        grandparent: grandparent.as_deref(),
+                    })
+                    .unwrap_or_default(),
+                scanned: scan_lookup(scan, i, needs_times),
+            },
         );
     }
 
-    /// 現在のルールがメタデータトークンを使い、まだ読み始めていなければワーカーを起こす。
+    /// 現在のルールが読み取りの要るトークンを使い、まだ読み始めていなければワーカーを起こす。
     ///
     /// トークンを使わない間は何も読まない。起こした時点のプランは既に `Pending` で組まれて
     /// いる（[`scan_lookup`] は読み終えるまで `Pending`）ので、組み直しは要らない。リゾルバーが
-    /// 無い（読めない）ときだけ、全項目を値なしとして確定させて組み直す。
+    /// 無くても日時は FS から読めるので、ワーカーは起こす（メタデータだけが値なしになる）。
     fn start_scan_if_needed(&mut self, window: HWND) {
-        if !should_start_scan(self.rule_uses_metadata, &self.scan) {
-            return;
-        }
-        let Some(resolver) = self.metadata_resolver.clone() else {
-            self.scan = ScanState::Done(vec![None; self.items.len()]);
-            self.recompute();
+        let Some(times) = scan_to_start(self.rule_needs_scan, self.rule_needs_times, &self.scan)
+        else {
             return;
         };
-        self.scan = ScanState::Running;
+        self.scan = ScanState::Running { times };
         spawn_scan(
             self.items.clone(),
-            resolver,
+            self.metadata_resolver.clone(),
+            times.then(|| Arc::clone(&self.fs)),
             Arc::clone(&self.scan_cancel.0),
             Arc::clone(&self.scan_slot),
             window.0 as isize,
@@ -2266,13 +2346,16 @@ impl DialogState {
     /// 残っているので、そうしたループから戻った直後にも呼んで取りこぼさない。何度呼んでも、
     /// 受け渡し口が空なら何もしない。
     fn apply_scan_result(&mut self, window: HWND) {
-        if !matches!(self.scan, ScanState::Running) {
+        let ScanState::Running { times } = self.scan else {
             return;
-        }
+        };
         let Some(results) = take_scan_result(&self.scan_slot) else {
             return;
         };
-        self.scan = ScanState::Done(align_scan_results(&self.items, results));
+        self.scan = ScanState::Done {
+            facts: align_scan_results(&self.items, results),
+            times,
+        };
         self.refresh_preview(window);
     }
 
@@ -2579,8 +2662,13 @@ impl BatchRenameDialog {
         let case = fs.name_equivalence();
         // 既存衝突判定用のスナップショットは、ウィンドウを作る前に 1 度だけ取る。
         let existing = collect_existing(&fs, &items, case);
+        let folder_names = items
+            .iter()
+            .map(|(path, _)| item_folder_names(path))
+            .collect();
         let state = Rc::new(RefCell::new(DialogState {
             items,
+            folder_names,
             fs,
             case,
             existing,
@@ -2588,7 +2676,8 @@ impl BatchRenameDialog {
             scope: ExtensionScope::Stem,
             shown_op: None,
             pattern_error: None,
-            rule_uses_metadata: false,
+            rule_needs_scan: false,
+            rule_needs_times: false,
             scan: ScanState::NotStarted,
             scan_slot: ScanSlot::default(),
             scan_cancel: CancelOnDrop(Arc::new(AtomicBool::new(false))),
@@ -2646,6 +2735,8 @@ impl BatchRenameDialog {
 mod tests {
     use super::*;
     use crate::application::batch_rename::RenamePlanEntry;
+    use crate::domain::item_metadata::ItemMetadata;
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
     use crate::tests::mocks::file_system_mock::{CallLog, MockFileSystem};
 
     fn entry(status: EntryStatus) -> RenamePlanEntry {
@@ -3138,20 +3229,33 @@ mod tests {
     #[test]
     fn token_menu_items_parse_as_tokens() {
         let menu = token_menu();
-        assert_eq!(menu.len(), 8);
+        assert_eq!(menu.len(), 14);
         for (label, token) in &menu {
             assert!(!label.is_empty(), "{token} の表示名が空");
             let template = RenameTemplate::parse(token)
                 .unwrap_or_else(|e| panic!("{token} が解析できない: {e}"));
             assert!(
-                template.uses_metadata(),
+                template.has_tokens(),
                 "{token} がトークンとして解釈されない"
             );
         }
         let distinct: HashSet<&str> = menu.iter().map(|(_, t)| *t).collect();
         assert_eq!(distinct.len(), menu.len(), "トークンが重複している");
+        let labels: HashSet<&str> = menu.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels.len(), menu.len(), "表示名が重複している");
         // 撮影日時の年月日_時分は、書式つきの形で差し込む。
         assert!(menu.iter().any(|(_, t)| *t == "{taken:%Y-%m-%d_%H%M}"));
+        // 日時と所在（#1370）。
+        for t in [
+            "{created}",
+            "{created:%Y-%m-%d}",
+            "{modified}",
+            "{modified:%Y-%m-%d}",
+            "{parent}",
+            "{grandparent}",
+        ] {
+            assert!(menu.iter().any(|(_, m)| *m == t), "{t} がメニューに無い");
+        }
     }
 
     /// 挿入ボタンは置換・連番だけに属し、群は互いに素で、ボタン群の写像と一致する。
@@ -3241,37 +3345,152 @@ mod tests {
     /// 落ちる条件: トークン無しで始める（I/O が走る）／始めた後にもう一度始める（二重読み）。
     #[test]
     fn scan_starts_only_when_tokens_used() {
-        assert!(!should_start_scan(false, &ScanState::NotStarted));
-        assert!(should_start_scan(true, &ScanState::NotStarted));
-        assert!(!should_start_scan(true, &ScanState::Running));
-        assert!(!should_start_scan(true, &ScanState::Done(vec![])));
+        let running = |times| ScanState::Running { times };
+        let done = |times| ScanState::Done {
+            facts: vec![],
+            times,
+        };
+        assert_eq!(scan_to_start(false, false, &ScanState::NotStarted), None);
+        assert_eq!(
+            scan_to_start(true, false, &ScanState::NotStarted),
+            Some(false)
+        );
+        assert_eq!(scan_to_start(true, false, &running(false)), None);
+        assert_eq!(scan_to_start(true, false, &done(false)), None);
         // 始めた後にトークンを消しても、再び始めない。
-        assert!(!should_start_scan(false, &ScanState::Running));
+        assert_eq!(scan_to_start(false, false, &running(false)), None);
+        assert_eq!(scan_to_start(false, false, &done(true)), None);
     }
 
-    /// 読み終えるまでは `Pending`、終えたら項目ごとの値（無ければ `Ready(None)`）。
+    /// 日時は日時のトークンを使うときだけ読む（#1370）。メタデータだけで読み終えた後に日時の
+    /// トークンが足されたら、日時込みで 1 度だけ読み直す。
+    ///
+    /// 落ちる条件: メタデータのトークンだけで日時まで読む（クラウドで項目数ぶん往復する）／
+    /// 後から足された日時のトークンが読み直されず全項目スキップになる／読み直しを繰り返す。
+    #[test]
+    fn timestamps_are_read_only_for_date_tokens() {
+        assert_eq!(
+            scan_to_start(true, true, &ScanState::NotStarted),
+            Some(true)
+        );
+        let without = ScanState::Done {
+            facts: vec![ItemFacts::default()],
+            times: false,
+        };
+        assert_eq!(scan_to_start(true, true, &without), Some(true));
+        assert!(matches!(scan_lookup(&without, 0, true), Scanned::Pending));
+        assert!(matches!(
+            scan_lookup(&without, 0, false),
+            Scanned::Ready(Some(_))
+        ));
+        // 読み直し中・読み直し後は始めない。
+        assert_eq!(
+            scan_to_start(true, true, &ScanState::Running { times: true }),
+            None
+        );
+        let with = ScanState::Done {
+            facts: vec![ItemFacts::default()],
+            times: true,
+        };
+        assert_eq!(scan_to_start(true, true, &with), None);
+        assert!(matches!(
+            scan_lookup(&with, 0, true),
+            Scanned::Ready(Some(_))
+        ));
+    }
+
+    /// 読み終えるまでは `Pending`、終えたら項目ごとの値（範囲外は `Ready(None)`）。
     #[test]
     fn scan_lookup_is_pending_until_done() {
-        let meta = Arc::new(ItemMetadata {
-            title: Some("t".to_string()),
-            ..ItemMetadata::default()
-        });
+        let facts = ItemFacts {
+            metadata: Some(Arc::new(ItemMetadata {
+                title: Some("t".to_string()),
+                ..ItemMetadata::default()
+            })),
+            ..ItemFacts::default()
+        };
         assert!(matches!(
-            scan_lookup(&ScanState::NotStarted, 0),
-            MetadataLookup::Pending
+            scan_lookup(&ScanState::NotStarted, 0, false),
+            Scanned::Pending
         ));
         assert!(matches!(
-            scan_lookup(&ScanState::Running, 0),
-            MetadataLookup::Pending
+            scan_lookup(&ScanState::Running { times: false }, 0, false),
+            Scanned::Pending
         ));
-        let done = ScanState::Done(vec![Some(meta), None]);
+        let done = ScanState::Done {
+            facts: vec![facts, ItemFacts::default()],
+            times: false,
+        };
         assert!(matches!(
-            scan_lookup(&done, 0),
-            MetadataLookup::Ready(Some(m)) if m.title.as_deref() == Some("t")
+            scan_lookup(&done, 0, false),
+            Scanned::Ready(Some(f))
+                if f.metadata.as_ref().and_then(|m| m.title.as_deref()) == Some("t")
         ));
-        assert!(matches!(scan_lookup(&done, 1), MetadataLookup::Ready(None)));
+        assert!(matches!(
+            scan_lookup(&done, 1, false),
+            Scanned::Ready(Some(f)) if f.metadata.is_none()
+        ));
         // 範囲外は値なし（Pending にすると永久に実行できなくなる）。
-        assert!(matches!(scan_lookup(&done, 9), MetadataLookup::Ready(None)));
+        assert!(matches!(scan_lookup(&done, 9, false), Scanned::Ready(None)));
+    }
+
+    fn local_fs() -> LocalFileSystem {
+        LocalFileSystem::new()
+    }
+
+    /// 落ちる条件: 日時を読まない／フォルダーの日時を値なしにする／リゾルバーが無いと日時まで
+    /// 読まない（`{modified}` だけのルールが全項目スキップになる）。
+    #[test]
+    fn scan_items_reads_timestamps_for_files_and_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file = dir.path().join("a.jpg");
+        std::fs::write(&file, b"x").unwrap();
+        let items = vec![
+            (sub.clone(), "sub".to_string()),
+            (file.clone(), "a.jpg".to_string()),
+            (dir.path().join("missing"), "missing".to_string()),
+        ];
+        let fs = local_fs();
+        let results = scan_items(&items, None, Some(&fs), &AtomicBool::new(false)).unwrap();
+        for (i, path) in [sub, file].iter().enumerate() {
+            let want = std::fs::metadata(path).unwrap();
+            assert_eq!(results[i].1.modified, want.modified().ok(), "{path:?}");
+            assert_eq!(results[i].1.created, want.created().ok(), "{path:?}");
+            assert!(results[i].1.metadata.is_none());
+        }
+        assert_eq!(results[2].1, ItemFacts::default(), "実体の無いパスは値なし");
+
+        // `fs` を渡さない回（メタデータのトークンだけ）は日時を読まない。
+        let without = scan_items(&items, None, None, &AtomicBool::new(false)).unwrap();
+        assert!(without.iter().all(|(_, f)| *f == ItemFacts::default()));
+    }
+
+    /// 落ちる条件: 仮想パスをパスの親から名前付けする（`gdrive://{id}` で `gdrive:` を返す）、
+    /// または実パスの親を取りこぼす。
+    #[test]
+    fn folder_names_only_for_real_paths() {
+        assert_eq!(
+            item_folder_names(Path::new(r"C:\Photos\Trip\a.jpg")),
+            (Some("Trip".into()), Some("Photos".into()))
+        );
+        assert_eq!(
+            item_folder_names(Path::new(r"\\nas\share\Trip\a.jpg")),
+            (Some("Trip".into()), None)
+        );
+        // シェルが指せない異常名を含む実パスでも、フォルダー名は組める。
+        assert_eq!(
+            item_folder_names(Path::new(r"C:\data\AUX\x.jpg")),
+            (Some("AUX".into()), Some("data".into()))
+        );
+        for virtual_path in ["gdrive://abc123", "sftp://host/dir/a.jpg", "https://x/y/z"] {
+            assert_eq!(
+                item_folder_names(Path::new(virtual_path)),
+                (None, None),
+                "{virtual_path}"
+            );
+        }
     }
 
     /// 問い合わせの回数と、渡された項目を数えるリゾルバー。
@@ -3313,7 +3532,8 @@ mod tests {
         let resolver = CountingResolver::new();
         let cancel = AtomicBool::new(false);
 
-        let results = scan_items(&items, &resolver, &cancel).expect("取り消されていない");
+        let results =
+            scan_items(&items, Some(&resolver), None, &cancel).expect("取り消されていない");
 
         let calls = resolver.calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 3);
@@ -3325,13 +3545,17 @@ mod tests {
         assert_eq!(results.len(), 3);
         assert_eq!(results[1].0, items[1].0);
         assert_eq!(
-            results[1].1.as_ref().and_then(|m| m.title.as_deref()),
+            results[1]
+                .1
+                .metadata
+                .as_ref()
+                .and_then(|m| m.title.as_deref()),
             Some("b.jpg")
         );
 
         // 取り消し済み: 何も読まず、結果も返さない。
         let cancelled = CountingResolver::new();
-        assert!(scan_items(&items, &cancelled, &AtomicBool::new(true)).is_none());
+        assert!(scan_items(&items, Some(&cancelled), None, &AtomicBool::new(true)).is_none());
         assert!(cancelled.calls.lock().unwrap().is_empty());
     }
 
@@ -3363,11 +3587,16 @@ mod tests {
             (dir.path().join("missing"), "missing".to_string()),
         ];
         let recorder = TypeRecorder(std::sync::Mutex::new(Vec::new()));
-        scan_items(&items, &recorder, &AtomicBool::new(false)).unwrap();
-        assert_eq!(
-            *recorder.0.lock().unwrap(),
-            vec![FileType::Directory, FileType::File, FileType::File]
-        );
+        // 日時を読まない回（`std::fs` で種別を見る）と、読む回（`fs.get_item` で見る）の両方。
+        let fs = local_fs();
+        for fs in [None, Some(&fs as &dyn FileSystem)] {
+            recorder.0.lock().unwrap().clear();
+            scan_items(&items, Some(&recorder), fs, &AtomicBool::new(false)).unwrap();
+            assert_eq!(
+                *recorder.0.lock().unwrap(),
+                vec![FileType::Directory, FileType::File, FileType::File]
+            );
+        }
     }
 
     /// 途中で取り消されたら、その項目以降を読まず結果も返さない。
@@ -3393,7 +3622,7 @@ mod tests {
             cancel: Arc::clone(&cancel),
             calls: std::sync::atomic::AtomicUsize::new(0),
         };
-        let result = scan_items(&items(&["a", "b", "c"]), &resolver, &cancel);
+        let result = scan_items(&items(&["a", "b", "c"]), Some(&resolver), None, &cancel);
         assert!(result.is_none());
         assert_eq!(resolver.calls.load(Ordering::Relaxed), 1);
     }
@@ -3404,12 +3633,14 @@ mod tests {
     #[test]
     fn scan_result_ignored_on_path_mismatch() {
         let items = items(&["a.jpg", "b.jpg", "c.jpg"]);
-        let meta = |t: &str| {
-            Some(Arc::new(ItemMetadata {
+        let meta = |t: &str| ItemFacts {
+            metadata: Some(Arc::new(ItemMetadata {
                 title: Some(t.to_string()),
                 ..ItemMetadata::default()
-            }))
+            })),
+            ..ItemFacts::default()
         };
+        let title = |f: &ItemFacts| f.metadata.as_ref().and_then(|m| m.title.clone());
         let results: ScanResults = vec![
             (items[0].0.clone(), meta("a")),
             // 2 件目は別のパスの結果（項目が入れ替わった後の古い結果）。
@@ -3418,14 +3649,18 @@ mod tests {
         ];
         let aligned = align_scan_results(&items, results);
         assert_eq!(aligned.len(), 3);
-        assert_eq!(aligned[0].as_ref().unwrap().title.as_deref(), Some("a"));
-        assert!(aligned[1].is_none(), "パス不一致の結果が適用された");
-        assert_eq!(aligned[2].as_ref().unwrap().title.as_deref(), Some("c"));
+        assert_eq!(title(&aligned[0]).as_deref(), Some("a"));
+        assert_eq!(
+            aligned[1],
+            ItemFacts::default(),
+            "パス不一致の結果が適用された"
+        );
+        assert_eq!(title(&aligned[2]).as_deref(), Some("c"));
 
         // 結果が項目より短いときも、足りない分は値なし。
         let short = align_scan_results(&items, vec![(items[0].0.clone(), meta("a"))]);
         assert_eq!(short.len(), 3);
-        assert!(short[1].is_none() && short[2].is_none());
+        assert!(short[1] == ItemFacts::default() && short[2] == ItemFacts::default());
     }
 
     /// 受け渡し口は取り出すと空になる（同じ結果を二重に適用しない）。
@@ -3433,7 +3668,7 @@ mod tests {
     fn scan_slot_is_emptied_by_take() {
         let slot = ScanSlot::default();
         assert!(take_scan_result(&slot).is_none());
-        *slot.lock().unwrap() = Some(vec![(PathBuf::from("C:\\d\\a"), None)]);
+        *slot.lock().unwrap() = Some(vec![(PathBuf::from("C:\\d\\a"), ItemFacts::default())]);
         assert!(take_scan_result(&slot).is_some());
         assert!(take_scan_result(&slot).is_none());
     }
