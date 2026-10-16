@@ -7829,3 +7829,88 @@ fn only_commands_consuming_the_list_marks_capture_them() {
         "複製はフォーカスに依らず一覧のマークを消費する"
     );
 }
+
+// ─── ファイル一括作成（#2678）─────────────────────────────────────────
+
+/// 入口: ローカルの物理フォルダーでなければダイアログを出さずに断る（`[keybindings]` のキーは
+/// メニューの淡色を通らないので、入口でも見る）。
+#[test]
+fn bulk_create_refuses_non_local_folders_without_opening_the_dialog() {
+    let mut setup = TestSetup::new();
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .navigator
+        .set_current_path_for_test(VirtualPath::Shell("shell:RecycleBinFolder".to_string()));
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_job_manager();
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_FILE_BULK_CREATE as u32)
+    });
+
+    assert!(dialogs.bulk_create_calls.lock().unwrap().is_empty());
+    assert!(setup.state.ui.pending_create_files.is_empty());
+}
+
+/// 入口 → ダイアログ → ジョブ: ダイアログへは一覧の（フィルター前の）名前が既存として渡り、
+/// 確定した名前で現在地へ作られ、履歴と結果の受け皿が同じジョブで登録される。
+#[test]
+fn bulk_create_passes_existing_names_and_creates_the_chosen_files() {
+    use crate::domain::shell_new::{ShellNewContent, ShellNewTemplate};
+    use crate::presentation::dialogs::bulk_create_dialog::BulkCreateChoice;
+    use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut setup = TestSetup::new();
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .navigator
+        .set_current_path_for_test(VirtualPath::from_physical(dir.path().to_path_buf()));
+    attach_checked_items(&mut setup, vec![verify_file("Memo 01.txt", 1)], &[]);
+    let dialogs = setup.attach_dialog_service();
+    dialogs
+        .bulk_create_results
+        .lock()
+        .unwrap()
+        .push_back(Some(BulkCreateChoice {
+            template: ShellNewTemplate {
+                extension: ".txt".to_string(),
+                display_name: "Empty".to_string(),
+                item_name: None,
+                content: ShellNewContent::NullFile,
+            },
+            names: vec!["a1.txt".to_string(), "a2.txt".to_string()],
+        }));
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_FILE_BULK_CREATE as u32)
+    });
+
+    let calls = dialogs.bulk_create_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "ダイアログが 1 回開くべき");
+    assert!(
+        calls[0].existing.contains("MEMO 01.TXT"),
+        "一覧の名前が大文字小文字を区別せず既存として渡るべき"
+    );
+    assert!(
+        calls[0].kinds[0].template.is_none(),
+        "先頭の種類は空ファイルであるべき"
+    );
+    assert_eq!(setup.state.ui.pending_create_files.len(), 1);
+    assert!(
+        setup
+            .state
+            .ui
+            .undo
+            .pending
+            .values()
+            .any(|ctx| matches!(ctx, JobHistoryContext::ForwardCreateFiles(_))),
+        "履歴の文脈が登録されるべき"
+    );
+
+    notifier
+        .wait_for_completion(crate::application::job_manager::file_op::CREATE_FILES_FROM_TEMPLATE);
+    assert!(dir.path().join("a1.txt").is_file());
+    assert!(dir.path().join("a2.txt").is_file());
+}

@@ -201,6 +201,7 @@ fn every_job_submission_path_sets_an_operation_label() {
     const DIFF: &str = "src/presentation/windows/window_state/diff_controller.rs";
     const REMOTE_EDIT: &str = "src/presentation/windows/window_state/remote_edit_controller.rs";
     const CHECKSUM: &str = "src/presentation/windows/window_state/checksum_controller.rs";
+    const BULK_CREATE: &str = "src/presentation/windows/window_state/bulk_create_controller.rs";
 
     let found = collect_operation_label_assignments();
     let locations: BTreeSet<(String, String)> = found.into_iter().collect();
@@ -263,6 +264,8 @@ fn every_job_submission_path_sets_an_operation_label() {
         // へ合流して投入し、検証は入口が直接投入する。
         (CHECKSUM, "submit_create"),
         (CHECKSUM, "start_verify"),
+        // ファイル一括作成（#2678）。ダイアログを閉じた配送先が `submit` へ合流して投入する。
+        (BULK_CREATE, "submit"),
     ]
     .into_iter()
     .map(|(file, function)| (file.to_string(), function.to_string()))

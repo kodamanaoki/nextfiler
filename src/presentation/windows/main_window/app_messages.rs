@@ -2402,6 +2402,11 @@ pub(crate) unsafe fn open_modal_dialog(
                     hwnd, *request,
                 )
             }
+            Kind::BulkCreateFiles { request } => {
+                crate::presentation::windows::window_state::BulkCreateController::open(
+                    hwnd, *request,
+                )
+            }
             Kind::ChecksumVerify { pending } => {
                 crate::presentation::windows::window_state::ChecksumController::open_verify_result(
                     hwnd, *pending,

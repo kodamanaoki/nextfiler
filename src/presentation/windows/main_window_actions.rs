@@ -112,6 +112,11 @@ fn new_item_submenu(
                 builder = builder.add_item(menu::SHELLNEW_CMD_FIRST + index, &t.display_name);
             }
         }
+        // ファイル一括作成（#2678）。同じテンプレート一覧から種類を選ぶので、テンプレートの
+        // 並びの後ろに置く（テンプレートが 0 件でも空ファイルを一括で作れる）。
+        builder = builder
+            .add_separator()
+            .add_item(menu::IDM_FILE_BULK_CREATE, &crate::fl!("menu-bulk-create"));
     }
     Some(builder)
 }

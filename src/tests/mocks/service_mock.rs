@@ -380,6 +380,14 @@ pub struct MockDialogService {
     pub checksum_create_calls: Arc<
         Mutex<Vec<crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateRequest>>,
     >,
+    /// ファイル一括作成ダイアログ（#2678）の戻り値。`None` を積むとキャンセル相当。
+    /// 積んでいなければ `None`。
+    pub bulk_create_results: Arc<
+        Mutex<VecDeque<Option<crate::presentation::dialogs::bulk_create_dialog::BulkCreateChoice>>>,
+    >,
+    /// 一括作成ダイアログへ渡された材料の記録。
+    pub bulk_create_calls:
+        Arc<Mutex<Vec<crate::presentation::dialogs::bulk_create_dialog::BulkCreateRequest>>>,
     /// チェックサムで検証（#1391）の結果ダイアログへ渡された結果の記録。
     pub checksum_verify_calls:
         Arc<Mutex<Vec<crate::application::checksum_file::ChecksumVerifyOutcome>>>,
@@ -492,6 +500,8 @@ impl MockDialogService {
             export_list_calls: Arc::new(Mutex::new(Vec::new())),
             checksum_create_results: Arc::new(Mutex::new(VecDeque::new())),
             checksum_create_calls: Arc::new(Mutex::new(Vec::new())),
+            bulk_create_results: Arc::new(Mutex::new(VecDeque::new())),
+            bulk_create_calls: Arc::new(Mutex::new(Vec::new())),
             checksum_verify_calls: Arc::new(Mutex::new(Vec::new())),
             export_path_results: Arc::new(Mutex::new(VecDeque::new())),
             export_path_calls: Arc::new(Mutex::new(Vec::new())),
@@ -984,6 +994,20 @@ impl DialogService for MockDialogService {
     ) -> Option<crate::application::list_export::ExportOptions> {
         self.export_list_calls.lock().unwrap().push(request.clone());
         self.export_list_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten()
+    }
+
+    fn show_bulk_create_dialog(
+        &self,
+        _parent: HWND,
+        request: &crate::presentation::dialogs::bulk_create_dialog::BulkCreateRequest,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::bulk_create_dialog::BulkCreateChoice> {
+        self.bulk_create_calls.lock().unwrap().push(request.clone());
+        self.bulk_create_results
             .lock()
             .unwrap()
             .pop_front()

@@ -1299,6 +1299,15 @@ pub enum ModalDialogKind {
             crate::presentation::windows::window_state::checksum_controller::ChecksumCreateModal,
         >,
     },
+    /// ファイル一括作成（#2678）。ダイアログ → 投入。
+    ///
+    /// **作成先・種類の一覧・既にある名前は投函する側で確定させて値で運ぶ**（`ChecksumCreate`
+    /// と同じ作法）。
+    BulkCreateFiles {
+        request: Box<
+            crate::presentation::windows::window_state::bulk_create_controller::BulkCreateModal,
+        >,
+    },
     /// チェックサムファイルで検証した結果（#1391）。閉じるだけで結果は持ち帰らない。
     ChecksumVerify {
         pending: Box<

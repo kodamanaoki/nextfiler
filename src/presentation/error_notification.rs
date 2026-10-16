@@ -220,6 +220,15 @@ mod tests {
         ) {
         }
 
+        fn show_bulk_create_dialog(
+            &self,
+            _parent: HWND,
+            _request: &crate::presentation::dialogs::bulk_create_dialog::BulkCreateRequest,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        ) -> Option<crate::presentation::dialogs::bulk_create_dialog::BulkCreateChoice> {
+            None
+        }
+
         fn show_checksum_create_dialog(
             &self,
             _parent: HWND,

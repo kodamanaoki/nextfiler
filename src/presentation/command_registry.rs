@@ -1510,6 +1510,22 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_movable_source,
         checked: None,
     },
+    // ファイル一括作成（#2678）。テンプレートからの新規作成（#884）と同じくローカルの物理
+    // フォルダーにしか作れないので、淡色の条件もカレントの種別まで見る（`needs_local_folder`）。
+    // 選択は使わない。既定キーは持たない（#1379 方針）。
+    Command {
+        id: menu::IDM_FILE_BULK_CREATE,
+        name: "bulk-create",
+        name_key: "cmd-bulk-create",
+        menu_key: Some("menu-bulk-create"),
+        glyph: None,
+        aliases: &["new-files", "bulk-new", "filenewex"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_local_folder,
+        checked: None,
+    },
     // ショートカット（`.lnk`）作成（#882）。生成先はアクティブペインのカレントで、Ctrl+Shift
     // ドロップ（#590）と同じジョブ・同じ命名規則へ合流する。
     Command {

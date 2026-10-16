@@ -161,6 +161,13 @@ dispatch_commands! {
         FileOperationController::handle_paste_into_folder(state, window);
     }
 
+    // ファイル一括作成（#2678）。ダイアログを投函し、配送先（`BulkCreateController::open`）が
+    // ジョブへつなぐ（チェックサムファイルの作成と同型）。
+    menu::IDM_FILE_BULK_CREATE => {
+        use crate::presentation::windows::window_state::BulkCreateController;
+        BulkCreateController::start(state, window, active_idx);
+    }
+
     // ショートカット（`.lnk`）作成（#882）。Ctrl+Shift ドロップ（#590）と同じ生成ジョブへ
     // 合流し、宛先だけがアクティブペインのカレントに固定される。
     menu::IDM_FILE_CREATE_SHORTCUT => {
