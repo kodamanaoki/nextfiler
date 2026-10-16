@@ -2741,11 +2741,7 @@ mod tests {
         // 復元の終状態だけを作る（`$R` を元のパスへ戻し、`$I` は触らない）。
         std::fs::rename(&trash[0], &file).expect("`$R` を元のパスへ戻せる");
         assert!(file.exists(), "前提: 実体が元の場所へ戻っている");
-        assert_eq!(
-            in_bin(&trash[0]),
-            Some(false),
-            "前提: `$R` が消えている"
-        );
+        assert_eq!(in_bin(&trash[0]), Some(false), "前提: `$R` が消えている");
         assert_eq!(in_bin(&meta), Some(true), "前提: 対の `$I` は残っている");
 
         drop(guard);

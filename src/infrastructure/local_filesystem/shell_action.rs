@@ -1982,7 +1982,9 @@ mod live_shell_tests {
         let _com = ComScope::new();
         let dir = recycle_bin::temp_dir();
         let plain = dir.path().join("nextfiler_undelete_probe.txt");
-        let mut wide: Vec<u16> = "nextfiler_undelete_surrogate_probe.".encode_utf16().collect();
+        let mut wide: Vec<u16> = "nextfiler_undelete_surrogate_probe."
+            .encode_utf16()
+            .collect();
         wide.push(0xD83D);
         wide.extend("txt".encode_utf16());
         let surrogate = dir.path().join(std::ffi::OsString::from_wide(&wide));
@@ -2024,7 +2026,10 @@ mod live_shell_tests {
         let (outcome, result) = restore_items(&[plain_trash, row.path.clone()], None);
         result.expect("元の場所へ戻せる");
         assert!(plain.exists(), "普通の名前の項目が復元されていない");
-        assert!(surrogate.exists(), "ビューの行から渡した項目が復元されていない");
+        assert!(
+            surrogate.exists(),
+            "ビューの行から渡した項目が復元されていない"
+        );
         // 実績が立つこと（#1784）。ここが立たないと履歴に何も積まれず、直後の `Z` が一つ前の
         // 無関係な操作を取り消す。**実体が戻ったかとは別に測る**——`Ok` は実績を意味しない。
         assert!(
