@@ -1,8 +1,8 @@
 //! 単体リネームダイアログの補助（#2676）——名前の整形と、現在名の部分の切り出し。
 //!
 //! どれも**入力欄に今ある文字列**（または開いた時点の名前）を受けて新しい文字列を返すだけで、
-//! FS には触れない。拡張子の分け方は一括リネームと同じ [`split_stem_ext`] に従う
-//! （フォルダーも区別しない——一括リネームの「拡張子を除く」と同じ扱い）。
+//! FS には触れない。拡張子の分け方は [`split_name`]——一括リネームと同じ [`split_stem_ext`] に、
+//! 「拡張子」側に空白があれば拡張子と見なさない例外を 1 つ足したもの（フォルダーも区別しない）。
 //!
 //! 整形はどれも**語幹だけ**に効き、拡張子は残す。結果の語幹が空になるなら変えない
 //! （`(2).txt` の「コピー除去」で `.txt` が残るより、何もしないほうが予測しやすい）。
@@ -22,7 +22,7 @@ pub enum NamePart {
 
 /// `original` の `part` を返す。拡張子が無い名前の [`NamePart::Extension`] は空。
 pub fn name_part(original: &str, part: NamePart) -> &str {
-    let (stem, ext) = split_stem_ext(original);
+    let (stem, ext) = split_name(original);
     match part {
         NamePart::Whole => original,
         NamePart::Stem => stem,
@@ -72,16 +72,32 @@ pub fn strip_trailing_digits(name: &str) -> Option<String> {
     })
 }
 
+/// `name` を（語幹, 拡張子）へ分ける。補助のすべて（整形・貼り付け・挿入位置）がこれを引く。
+///
+/// [`split_stem_ext`] は最後の `.` 以降を無条件に拡張子とするので、`v1.0 - コピー`（ドットを
+/// 含むフォルダーの複製）が語幹 `v1`・拡張子 `.0 - コピー` に割れ、語尾の除去が何もしなくなる。
+/// **「拡張子」に空白が含まれるならそれは拡張子ではない**として名前全体を語幹に戻す——複製や
+/// 衝突回避の語尾は必ず空白で始まり、実在の拡張子は空白を持たない。
+pub fn split_name(name: &str) -> (&str, &str) {
+    let (stem, ext) = split_stem_ext(name);
+    if ext.chars().any(char::is_whitespace) {
+        (name, "")
+    } else {
+        (stem, ext)
+    }
+}
+
 /// 挿入する範囲（UTF-16 単位の `(start, end)`）。`selection` は入力欄の現在の選択。
 ///
-/// **全体が選ばれているときは置き換えず、語幹の末尾へ挿す**。ダイアログは名前を全選択して
-/// 開くので、素直に選択を置き換えると「開いてすぐ日付を挿入」で名前が丸ごと消える。
-/// それ以外（キャレットだけ・部分選択）は選択をそのまま置き換える。
-pub fn insertion_range(text: &str, selection: (usize, usize)) -> (usize, usize) {
+/// `pristine`（開いてからまだ入力欄が編集されていない）で**全体が選ばれているときは置き換えず、
+/// 語幹の末尾へ挿す**。ダイアログは名前を全選択して開くので、素直に選択を置き換えると
+/// 「開いてすぐ日付を挿入」で名前が丸ごと消える。利用者が自分で全選択したとき（`pristine` が偽）
+/// とキャレット・部分選択は、選択をそのまま置き換える。
+pub fn insertion_range(text: &str, selection: (usize, usize), pristine: bool) -> (usize, usize) {
     let (start, end) = (selection.0.min(selection.1), selection.0.max(selection.1));
     let len = utf16_len(text);
-    if len > 0 && start == 0 && end >= len {
-        let stem_end = utf16_len(split_stem_ext(text).0);
+    if pristine && len > 0 && start == 0 && end >= len {
+        let stem_end = utf16_len(split_name(text).0);
         return (stem_end, stem_end);
     }
     (start.min(len), end.min(len))
@@ -89,7 +105,7 @@ pub fn insertion_range(text: &str, selection: (usize, usize)) -> (usize, usize) 
 
 /// 語幹へ `f` を当てて拡張子を戻す。変わらない・語幹が空になるなら `None`。
 fn map_stem(name: &str, f: impl FnOnce(&str) -> String) -> Option<String> {
-    let (stem, ext) = split_stem_ext(name);
+    let (stem, ext) = split_name(name);
     let new_stem = f(stem);
     if new_stem.is_empty() || new_stem == stem {
         return None;
@@ -148,6 +164,10 @@ mod tests {
             ("report~1.txt", "report.txt"),
             ("report - コピー - コピー.txt", "report.txt"),
             ("New Folder (2)", "New Folder"),
+            // ドットを含むフォルダーの複製（「拡張子」に空白があれば名前全体が語幹）。
+            ("v1.0 - コピー", "v1.0"),
+            ("My.Project (2)", "My.Project"),
+            ("node.js - Copy", "node.js"),
         ];
         for (input, expected) in cases {
             assert_eq!(
@@ -197,6 +217,11 @@ mod tests {
         assert_eq!(strip_trailing_digits("1photo.jpg"), None);
         // 拡張子の数字（`.mp3` の 3）は語幹ではないので触らない。
         assert_eq!(strip_trailing_digits("song.mp3"), None);
+        // 空白を含む「拡張子」は拡張子ではない。
+        assert_eq!(
+            strip_trailing_digits("Photos.2024 12").as_deref(),
+            Some("Photos.2024")
+        );
     }
 
     #[test]
@@ -208,20 +233,25 @@ mod tests {
         assert_eq!(name_part("noext", NamePart::Extension), "");
         assert_eq!(name_part(".gitignore", NamePart::Stem), ".gitignore");
         assert_eq!(name_part(".gitignore", NamePart::Extension), "");
+        assert_eq!(name_part("v1.0 - コピー", NamePart::Stem), "v1.0 - コピー");
+        assert_eq!(name_part("v1.0 - コピー", NamePart::Extension), "");
     }
 
     #[test]
-    fn whole_selection_inserts_at_stem_end_partial_replaces() {
-        // 全選択（開いた直後）は語幹の末尾へ。逆向きの選択も同じ。
-        assert_eq!(insertion_range("report.txt", (0, 10)), (6, 6));
-        assert_eq!(insertion_range("report.txt", (10, 0)), (6, 6));
-        assert_eq!(insertion_range("noext", (0, 5)), (5, 5));
+    fn whole_selection_inserts_at_stem_end_only_while_pristine() {
+        // 開いた直後の全選択は語幹の末尾へ。逆向きの選択も同じ。
+        assert_eq!(insertion_range("report.txt", (0, 10), true), (6, 6));
+        assert_eq!(insertion_range("report.txt", (10, 0), true), (6, 6));
+        assert_eq!(insertion_range("noext", (0, 5), true), (5, 5));
+        assert_eq!(insertion_range("v1.0 - コピー", (0, 10), true), (10, 10));
+        // 利用者が編集した後の全選択は、ふつうの選択どおり置き換える。
+        assert_eq!(insertion_range("report.txt", (0, 10), false), (0, 10));
         // キャレットと部分選択はそのまま。
-        assert_eq!(insertion_range("report.txt", (3, 3)), (3, 3));
-        assert_eq!(insertion_range("report.txt", (0, 6)), (0, 6));
+        assert_eq!(insertion_range("report.txt", (3, 3), true), (3, 3));
+        assert_eq!(insertion_range("report.txt", (0, 6), true), (0, 6));
         // 空の入力欄はキャレット 0。
-        assert_eq!(insertion_range("", (0, 0)), (0, 0));
+        assert_eq!(insertion_range("", (0, 0), true), (0, 0));
         // UTF-16 単位で数える（サロゲートペアは 2）。
-        assert_eq!(insertion_range("𠮷.txt", (0, 6)), (2, 2));
+        assert_eq!(insertion_range("𠮷.txt", (0, 6), true), (2, 2));
     }
 }

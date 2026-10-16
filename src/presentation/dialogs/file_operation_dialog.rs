@@ -37,10 +37,9 @@ use crate::presentation::windows::main_window::app_message::{
 use crate::application::history_manager::HistoryManager;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::archive_format::{ArchiveFormat, CompressionLevel};
-use crate::domain::file_name::split_stem_ext;
 use crate::domain::job_ui::UnattendedPolicy;
 use crate::domain::rename_assist::{
-    NamePart, insertion_range, name_part, strip_copy_suffix, strip_leading_digits,
+    NamePart, insertion_range, name_part, split_name, strip_copy_suffix, strip_leading_digits,
     strip_trailing_digits,
 };
 use crate::domain::virtual_path::VirtualPath;
@@ -171,19 +170,24 @@ struct AssistEdit {
 
 /// 補助 1 回ぶんの書き換えを決める。何も変わらないなら `None`。
 ///
-/// `text` は入力欄の今の文字列、`selection` はその選択、`original` は開いた時点の名前、
-/// `now` は挿入する日時。挿入は [`insertion_range`] の規則（全選択なら語幹の末尾）に従い、
-/// 整形は入力欄全体を置き換えてキャレットを語幹の末尾へ置く。
+/// `text` は入力欄の今の文字列、`selection` はその選択、`pristine` は開いてからまだ入力欄が
+/// 編集されていないか、`original` は開いた時点の名前、`now` は挿入する日時。挿入は
+/// [`insertion_range`] の規則（開いた直後の全選択なら語幹の末尾）に従う。ただし**名前全体の
+/// 貼り付けだけは常に選択を置き換える**——全選択して `Alt+F` は「元の名前に戻す」操作で、
+/// 語幹の末尾へ挿すと `reportreport.txt.txt` になる。整形は入力欄全体を置き換えてキャレットを
+/// 語幹の末尾へ置く。
 fn plan_assist(
     action: AssistAction,
     text: &str,
     selection: (usize, usize),
+    pristine: bool,
     original: &str,
     now: &chrono::DateTime<chrono::Local>,
 ) -> Option<AssistEdit> {
+    let keeps_whole_selection = pristine && action != AssistAction::Paste(NamePart::Whole);
     let insert = |inserted: String| {
         (!inserted.is_empty()).then(|| AssistEdit {
-            range: insertion_range(text, selection),
+            range: insertion_range(text, selection, keeps_whole_selection),
             text: inserted,
             caret: None,
         })
@@ -191,7 +195,7 @@ fn plan_assist(
     let replace = |new_text: Option<String>| {
         new_text.map(|new_text| AssistEdit {
             range: (0, text.encode_utf16().count()),
-            caret: Some(split_stem_ext(&new_text).0.encode_utf16().count()),
+            caret: Some(split_name(&new_text).0.encode_utf16().count()),
             text: new_text,
         })
     };
@@ -973,6 +977,9 @@ struct DialogState {
     /// [`FileOperationDialog::show_rename`] だけが `Some` にし、そのときだけ「補助」ボタンと
     /// `Alt` キーが効く——複製名・タブ名・宛先などの入力には出さない。
     rename_assist: Option<String>,
+    /// 開いてからまだ入力欄が編集されていないか（#2676）。真の間だけ、全選択への挿入を
+    /// 「語幹の末尾へ」と読む（[`insertion_range`]）。打鍵と補助の適用で落ちる。
+    assist_pristine: bool,
 }
 
 /// 確定（OK / Enter / Shift+Enter）を受け付けてよいか（#1871）。
@@ -1109,6 +1116,7 @@ impl DialogState {
             action,
             &text,
             (start as usize, end as usize),
+            self.assist_pristine,
             original,
             &chrono::Local::now(),
         );
@@ -1137,6 +1145,7 @@ impl DialogState {
                 }
             }
             self.mode.after_edit(EditSource::User);
+            self.assist_pristine = false;
             self.sync_ok_enabled(window);
         }
         unsafe {
@@ -2234,6 +2243,7 @@ impl DialogHandler for DialogState {
                 self.mode.after_edit(EditSource::Cycling);
             } else {
                 self.mode.after_edit(EditSource::User);
+                self.assist_pristine = false;
                 let text = Self::get_edit_text(self.edit_handle);
                 if let Some(completion) = self.completion.as_mut() {
                     let effects = completion.session.on_user_edit(&text);
@@ -2554,6 +2564,7 @@ impl FileOperationDialog {
             }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show_inner(
         &self,
         title: &str,
@@ -2605,6 +2616,7 @@ impl FileOperationDialog {
                 popup: None,
             }),
             rename_assist,
+            assist_pristine: true,
         }));
 
         // Raw pointer to pass to CreateWindow
@@ -2727,12 +2739,10 @@ mod tests {
             let ok_x = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH), 2, dpi)[0];
             assert!(x + w < ok_x, "{dpi} DPI で補助ボタンが OK に重なる");
         }
-        // 任意行の ID と衝突しない（衝突すると `CBN_SELCHANGE` の行判別やフォントの再適用が
-        // 補助ボタンを行と取り違える）。
-        assert!(
-            (0..32).all(|i| id_extra_label(i) != ID_RENAME_ASSIST
-                && id_extra_control(i) != ID_RENAME_ASSIST)
-        );
+        // 任意行の ID 空間（ラベル 300〜、本体 400〜。本体の基底から先は 100 本ぶん）の外に
+        // 置く。中にあると `CBN_SELCHANGE` の行判別やフォントの再適用が補助ボタンを行と取り違える。
+        let row_space_end = ID_EXTRA_CONTROL_BASE + (ID_EXTRA_CONTROL_BASE - ID_EXTRA_LABEL_BASE);
+        assert!(ID_RENAME_ASSIST >= row_space_end);
     }
 
     /// メニューの項目 ID は並びの位置から往復する。区切り線と範囲外は補助にならない。
@@ -2785,7 +2795,7 @@ mod tests {
         let text = "report.txt";
         let all = (0, 10);
         assert_eq!(
-            plan_assist(AssistAction::InsertDate, text, all, text, &now),
+            plan_assist(AssistAction::InsertDate, text, all, true, text, &now),
             Some(AssistEdit {
                 range: (6, 6),
                 text: "2026-10-17".to_string(),
@@ -2793,7 +2803,8 @@ mod tests {
             })
         );
         assert_eq!(
-            plan_assist(AssistAction::InsertDateTime, text, all, text, &now).map(|edit| edit.text),
+            plan_assist(AssistAction::InsertDateTime, text, all, true, text, &now)
+                .map(|edit| edit.text),
             Some("20261017_090807".to_string())
         );
         // キャレット位置へはそのまま。貼り付け元は入力欄ではなく開いた時点の名前。
@@ -2802,6 +2813,7 @@ mod tests {
                 AssistAction::Paste(NamePart::Stem),
                 "x",
                 (0, 0),
+                true,
                 "report.txt",
                 &now
             ),
@@ -2811,12 +2823,34 @@ mod tests {
                 caret: None
             })
         );
+        // 全選択して `Alt+F` は元の名前に戻す（語幹の末尾へ挿さない）。
+        assert_eq!(
+            plan_assist(
+                AssistAction::Paste(NamePart::Whole),
+                "typed.txt",
+                (0, 9),
+                true,
+                "report.txt",
+                &now
+            ),
+            Some(AssistEdit {
+                range: (0, 9),
+                text: "report.txt".to_string(),
+                caret: None
+            })
+        );
+        // 利用者が編集した後の全選択は、日付の挿入でもふつうに置き換える。
+        assert_eq!(
+            plan_assist(AssistAction::InsertDate, text, all, false, text, &now).map(|e| e.range),
+            Some((0, 10))
+        );
         // 拡張子の無い名前の「拡張子のみ」は何もしない。
         assert_eq!(
             plan_assist(
                 AssistAction::Paste(NamePart::Extension),
                 "x",
                 (1, 1),
+                true,
                 "noext",
                 &now
             ),
@@ -2830,7 +2864,14 @@ mod tests {
         let now = fixed_now();
         let text = "report - コピー (2).txt";
         assert_eq!(
-            plan_assist(AssistAction::StripCopy, text, (0, 0), "orig.txt", &now),
+            plan_assist(
+                AssistAction::StripCopy,
+                text,
+                (0, 0),
+                true,
+                "orig.txt",
+                &now
+            ),
             Some(AssistEdit {
                 range: (0, text.encode_utf16().count()),
                 text: "report.txt".to_string(),
@@ -2842,6 +2883,7 @@ mod tests {
                 AssistAction::StripLeadingDigits,
                 "001_a.jpg",
                 (0, 0),
+                true,
                 "",
                 &now
             )
@@ -2849,7 +2891,14 @@ mod tests {
             Some("a.jpg".to_string())
         );
         assert_eq!(
-            plan_assist(AssistAction::StripTrailingDigits, "a.jpg", (0, 0), "", &now),
+            plan_assist(
+                AssistAction::StripTrailingDigits,
+                "a.jpg",
+                (0, 0),
+                true,
+                "",
+                &now
+            ),
             None
         );
     }
