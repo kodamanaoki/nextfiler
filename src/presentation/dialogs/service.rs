@@ -811,15 +811,14 @@ impl DialogService for WindowsDialogService {
         >,
     ) -> anyhow::Result<Option<String>> {
         let title = crate::fl!("toolbar-rename");
-        self.show_input_dialog(
+        // 汎用の入力ダイアログ（`show_input_dialog`）ではなくリネーム専用の入口を通す——補助
+        // ボタンと `Alt+F/W/E`（#2676）を、複製名・タブ名などの入力へは出さないため。
+        let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
             parent,
-            &title,
-            current_name,
-            history,
-            h_font,
             history_manager,
             registered_folder_manager,
-        )
+        );
+        dialog.show_rename(&title, current_name, history, h_font)
     }
 
     fn show_batch_rename_dialog(

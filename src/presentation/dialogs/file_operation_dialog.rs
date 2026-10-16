@@ -1,10 +1,16 @@
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
-use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETLIMITTEXT, EM_SETSEL};
+use windows::Win32::UI::Controls::{EM_GETSEL, EM_REPLACESEL, EM_SETLIMITTEXT, EM_SETSEL};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, GetKeyState, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
-    VK_UP,
+    EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN,
+    VK_SHIFT, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DLGC_WANTMESSAGE, DestroyMenu, GetWindowRect, MF_SEPARATOR,
+    MF_STRING, MSG, PM_REMOVE, PeekMessageW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    TrackPopupMenu, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_GETDLGCODE, WM_KILLFOCUS, WM_MOVE,
+    WM_PASTE, WM_SYSCHAR, WM_SYSKEYDOWN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT,
@@ -14,10 +20,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN,
     WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU,
     WS_VISIBLE, WS_VSCROLL,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DLGC_WANTMESSAGE, MSG, PM_REMOVE, PeekMessageW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR,
-    WM_GETDLGCODE, WM_KILLFOCUS, WM_MOVE, WM_PASTE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -35,7 +37,12 @@ use crate::presentation::windows::main_window::app_message::{
 use crate::application::history_manager::HistoryManager;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::archive_format::{ArchiveFormat, CompressionLevel};
+use crate::domain::file_name::split_stem_ext;
 use crate::domain::job_ui::UnattendedPolicy;
+use crate::domain::rename_assist::{
+    NamePart, insertion_range, name_part, strip_copy_suffix, strip_leading_digits,
+    strip_trailing_digits,
+};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
@@ -75,6 +82,131 @@ const ID_EXTRA_CONTROL_BASE: i32 = 400;
 /// 公開していないので、`batch_rename_dialog` と同じく数値で持つ。
 const BST_UNCHECKED: usize = 0;
 const BST_CHECKED: usize = 1;
+
+/// 単体リネームの「補助」ボタン（#2676）。任意行の ID 空間（300〜499）の外に置く。
+const ID_RENAME_ASSIST: i32 = 600;
+/// 補助メニューの項目 ID の起点。`TrackPopupMenu` は選ばれなかったとき 0 を返すので 1 以上。
+const ID_ASSIST_MENU_FIRST: usize = 1000;
+/// 「日付を挿入」の書式。一括リネームの差し込みメニューの「年月日」（`{created:%Y-%m-%d}`）と
+/// 同じ綴り。「日時を挿入」は日時トークンの既定書式
+/// （[`DEFAULT_DATE_FORMAT`](crate::application::rename_tokens::DEFAULT_DATE_FORMAT)）。
+const ASSIST_DATE_FORMAT: &str = "%Y-%m-%d";
+
+/// 単体リネームの補助（#2676）。メニューの項目と `Alt` キーの両方がここを引く。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssistAction {
+    InsertDate,
+    InsertDateTime,
+    /// 開いた時点の名前の一部を貼り付ける（あふw の拡張改名の ALT+F / ALT+W / ALT+E）。
+    Paste(NamePart),
+    StripCopy,
+    StripLeadingDigits,
+    StripTrailingDigits,
+}
+
+impl AssistAction {
+    /// メニューの並び。`None` は区切り線。
+    const MENU: [Option<AssistAction>; 10] = [
+        Some(Self::InsertDate),
+        Some(Self::InsertDateTime),
+        None,
+        Some(Self::Paste(NamePart::Whole)),
+        Some(Self::Paste(NamePart::Stem)),
+        Some(Self::Paste(NamePart::Extension)),
+        None,
+        Some(Self::StripCopy),
+        Some(Self::StripLeadingDigits),
+        Some(Self::StripTrailingDigits),
+    ];
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::InsertDate => "op-rename-assist-date",
+            Self::InsertDateTime => "op-rename-assist-datetime",
+            Self::Paste(NamePart::Whole) => "op-rename-assist-paste-whole",
+            Self::Paste(NamePart::Stem) => "op-rename-assist-paste-stem",
+            Self::Paste(NamePart::Extension) => "op-rename-assist-paste-ext",
+            Self::StripCopy => "op-rename-assist-strip-copy",
+            Self::StripLeadingDigits => "op-rename-assist-strip-leading-digits",
+            Self::StripTrailingDigits => "op-rename-assist-strip-trailing-digits",
+        }
+    }
+
+    /// 入力欄で効く `Alt` + 英字の仮想キー。メニューにもこの表記を併記する。
+    ///
+    /// `Ctrl` + 英字にしないのは、入力欄の既定（`Ctrl+A` 全選択・`Ctrl+Z` 取り消しなど）と
+    /// 主窓のインクリメンタルサーチの予約を避けるため。`Alt` + 英字はモーダルループの中だけで
+    /// 届くので、主窓の束縛とは衝突しない。
+    const fn alt_key(self) -> Option<u8> {
+        match self {
+            Self::Paste(NamePart::Whole) => Some(b'F'),
+            Self::Paste(NamePart::Stem) => Some(b'W'),
+            Self::Paste(NamePart::Extension) => Some(b'E'),
+            _ => None,
+        }
+    }
+
+    fn from_alt_key(vk: u16) -> Option<Self> {
+        Self::MENU
+            .into_iter()
+            .flatten()
+            .find(|action| action.alt_key().is_some_and(|key| u16::from(key) == vk))
+    }
+
+    fn from_menu_id(id: usize) -> Option<Self> {
+        Self::MENU
+            .get(id.checked_sub(ID_ASSIST_MENU_FIRST)?)
+            .copied()?
+    }
+}
+
+/// 補助 1 回ぶんの入力欄の書き換え（UTF-16 単位）。`range` を `text` で置き換え、キャレットを
+/// `caret`（`None` なら挿入した文字列の直後＝`EM_REPLACESEL` の既定）へ置く。
+#[derive(Debug, PartialEq, Eq)]
+struct AssistEdit {
+    range: (usize, usize),
+    text: String,
+    caret: Option<usize>,
+}
+
+/// 補助 1 回ぶんの書き換えを決める。何も変わらないなら `None`。
+///
+/// `text` は入力欄の今の文字列、`selection` はその選択、`original` は開いた時点の名前、
+/// `now` は挿入する日時。挿入は [`insertion_range`] の規則（全選択なら語幹の末尾）に従い、
+/// 整形は入力欄全体を置き換えてキャレットを語幹の末尾へ置く。
+fn plan_assist(
+    action: AssistAction,
+    text: &str,
+    selection: (usize, usize),
+    original: &str,
+    now: &chrono::DateTime<chrono::Local>,
+) -> Option<AssistEdit> {
+    let insert = |inserted: String| {
+        (!inserted.is_empty()).then(|| AssistEdit {
+            range: insertion_range(text, selection),
+            text: inserted,
+            caret: None,
+        })
+    };
+    let replace = |new_text: Option<String>| {
+        new_text.map(|new_text| AssistEdit {
+            range: (0, text.encode_utf16().count()),
+            caret: Some(split_stem_ext(&new_text).0.encode_utf16().count()),
+            text: new_text,
+        })
+    };
+    match action {
+        AssistAction::InsertDate => insert(now.format(ASSIST_DATE_FORMAT).to_string()),
+        AssistAction::InsertDateTime => insert(
+            now.format(crate::application::rename_tokens::DEFAULT_DATE_FORMAT)
+                .to_string(),
+        ),
+        AssistAction::Paste(part) => insert(name_part(original, part).to_string()),
+        AssistAction::StripCopy => replace(strip_copy_suffix(text)),
+        AssistAction::StripLeadingDigits => replace(strip_leading_digits(text)),
+        AssistAction::StripTrailingDigits => replace(strip_trailing_digits(text)),
+    }
+}
 
 const fn id_extra_label(index: usize) -> i32 {
     ID_EXTRA_LABEL_BASE + index as i32
@@ -837,6 +969,10 @@ struct DialogState {
     programmatic_edit: bool,
     /// サブフォルダー補完（#2317）。補完を有効にした入口だけ `Some`。
     completion: Option<DialogCompletion>,
+    /// 単体リネームの補助（#2676）。開いた時点の名前（`Alt+F/W/E` の貼り付け元）。
+    /// [`FileOperationDialog::show_rename`] だけが `Some` にし、そのときだけ「補助」ボタンと
+    /// `Alt` キーが効く——複製名・タブ名・宛先などの入力には出さない。
+    rename_assist: Option<String>,
 }
 
 /// 確定（OK / Enter / Shift+Enter）を受け付けてよいか（#1871）。
@@ -945,6 +1081,106 @@ impl DialogState {
         }
         if wrote {
             self.sync_ok_enabled(window);
+        }
+    }
+
+    /// 補助 1 回を入力欄へ当てる（#2676）。リネームの入口でなければ何もしない。
+    ///
+    /// `EM_REPLACESEL`（WPARAM = TRUE）で書くので `Ctrl+Z` で戻せる。呼び出し側は `self` を
+    /// 借りたままなので、書き換えの `EN_CHANGE` は `dialog_wnd_proc` の借用に弾かれて
+    /// `on_message` へ届かない。そこが担う「循環のモードを抜ける」をここで行う——抜けないと、
+    /// 履歴を循環中に整形したとき、確定が整形後の文字列ではなく履歴の項目を返す。
+    fn apply_assist(&mut self, window: HWND, action: AssistAction) {
+        let Some(original) = self.rename_assist.as_deref() else {
+            return;
+        };
+        let edit = self.edit_handle;
+        let text = Self::get_edit_text(edit);
+        let (mut start, mut end) = (0u32, 0u32);
+        unsafe {
+            let _ = SendMessageW(
+                edit,
+                EM_GETSEL,
+                Some(WPARAM(&mut start as *mut u32 as usize)),
+                Some(LPARAM(&mut end as *mut u32 as isize)),
+            );
+        }
+        let plan = plan_assist(
+            action,
+            &text,
+            (start as usize, end as usize),
+            original,
+            &chrono::Local::now(),
+        );
+        if let Some(plan) = plan {
+            let wide: Vec<u16> = plan.text.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                let _ = SendMessageW(
+                    edit,
+                    EM_SETSEL,
+                    Some(WPARAM(plan.range.0)),
+                    Some(LPARAM(plan.range.1 as isize)),
+                );
+                let _ = SendMessageW(
+                    edit,
+                    EM_REPLACESEL,
+                    Some(WPARAM(1)),
+                    Some(LPARAM(wide.as_ptr() as isize)),
+                );
+                if let Some(caret) = plan.caret {
+                    let _ = SendMessageW(
+                        edit,
+                        EM_SETSEL,
+                        Some(WPARAM(caret)),
+                        Some(LPARAM(caret as isize)),
+                    );
+                }
+            }
+            self.mode.after_edit(EditSource::User);
+            self.sync_ok_enabled(window);
+        }
+        unsafe {
+            let _ = SetFocus(Some(edit));
+        }
+    }
+
+    /// 「補助」ボタンの直下にメニューを出し、選ばれた補助を返す（#2676）。
+    fn pick_assist(window: HWND) -> Option<AssistAction> {
+        unsafe {
+            let menu = CreatePopupMenu().ok()?;
+            for (index, entry) in AssistAction::MENU.iter().enumerate() {
+                let Some(action) = entry else {
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                    continue;
+                };
+                let label = crate::infrastructure::i18n::tr(action.label_key());
+                let text = match action.alt_key() {
+                    Some(key) => format!("{label}\tAlt+{}", key as char),
+                    None => label,
+                };
+                let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    ID_ASSIST_MENU_FIRST + index,
+                    PCWSTR(wide.as_ptr()),
+                );
+            }
+            let mut rect = RECT::default();
+            if let Ok(button) = GetDlgItem(Some(window), ID_RENAME_ASSIST) {
+                let _ = GetWindowRect(button, &mut rect);
+            }
+            let chosen = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                rect.left,
+                rect.bottom,
+                None,
+                window,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            AssistAction::from_menu_id(usize::try_from(chosen.0).ok()?)
         }
     }
 
@@ -1070,6 +1306,31 @@ impl DialogState {
             && let Ok(mut state) = unsafe { (*state_ptr).try_borrow_mut() }
         {
             state.dismiss_completion(parent_hwnd);
+        }
+
+        // 単体リネームの `Alt+F/W/E`（#2676）: 開いた時点の名前の全体 / 語幹 / 拡張子を貼る。
+        // `Alt` + 英字は `WM_SYSKEYDOWN` で入力欄へ届く（ビット 29 が `Alt` 押下）。対になる
+        // `WM_SYSCHAR` はキューに残っていて、放置するとニーモニック不一致で警告音が鳴るので捨てる。
+        if message == WM_SYSKEYDOWN
+            && lparam.0 & (1 << 29) != 0
+            && unsafe { GetKeyState(VK_CONTROL.0 as i32) } >= 0
+            && let Some(action) = AssistAction::from_alt_key(wparam.0 as u16)
+            && let Ok(mut state) = unsafe { (*state_ptr).try_borrow_mut() }
+            && state.rename_assist.is_some()
+        {
+            state.apply_assist(parent_hwnd, action);
+            drop(state);
+            let mut pending = MSG::default();
+            unsafe {
+                let _ = PeekMessageW(
+                    &mut pending,
+                    Some(window),
+                    WM_SYSCHAR,
+                    WM_SYSCHAR,
+                    PM_REMOVE,
+                );
+            }
+            return LRESULT(0);
         }
 
         if message == WM_KEYDOWN {
@@ -1542,11 +1803,24 @@ impl DialogState {
         }
     }
 
+    /// 「補助」ボタンの矩形（実 DPI, #2676）。作成時も DPI 変更時も同じ式を通す。
+    /// 縦位置と大きさは OK / Cancel と揃え、左端は入力欄と揃える。
+    fn assist_button_rect(rows: usize, dpi: u32) -> (i32, i32, i32, i32) {
+        let s = |v: i32| v * dpi as i32 / 96;
+        (
+            s(DIALOG_MARGIN_X),
+            s(button_y_96(rows)),
+            s(crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH),
+            s(BUTTON_HEIGHT),
+        )
+    }
+
     unsafe fn create_controls(
         window: HWND,
         h_font: HFONT,
         dpi: u32,
         extra: &[ExtraRowKind],
+        rename_assist: bool,
     ) -> anyhow::Result<(HWND, Vec<ExtraRowHandles>)> {
         let s = |v: i32| v * dpi as i32 / 96;
 
@@ -1585,9 +1859,30 @@ impl DialogState {
 
         use crate::presentation::constants::id;
 
+        let button_y = s(button_y_96(extra.len()));
+        // 単体リネームの「補助」（#2676）はボタン帯の左端。行を足さないので高さは変わらない。
+        // OK / Cancel より先に作るので、Tab 巡回は 入力欄 → 補助 → OK → Cancel。
+        if rename_assist {
+            let (x, y, w, h) = Self::assist_button_rect(extra.len(), dpi);
+            let button = ControlBuilder::new(window, dpi)
+                .class(windows::core::w!("BUTTON"))
+                .text(&crate::fl!("op-rename-assist-button"))
+                .style(WS_CHILD | WS_VISIBLE)
+                .rect_raw(x, y, w, h)
+                .id(ID_RENAME_ASSIST)
+                .build()?;
+            unsafe {
+                let _ = SendMessageW(
+                    button,
+                    WM_SETFONT,
+                    Some(WPARAM(h_font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
+        }
+
         // OK/Cancel Buttons（右揃え）
         let x_positions = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH), 2, dpi);
-        let button_y = s(button_y_96(extra.len()));
         DialogHelper::create_ok_cancel_buttons(
             window,
             x_positions[0],
@@ -1609,7 +1904,15 @@ impl DialogHandler for DialogState {
         let initial_extra: Vec<ExtraRowKind> =
             self.extra_rows.iter().map(|r| r.kind.clone()).collect();
 
-        let controls_res = unsafe { Self::create_controls(window, h_font, dpi, &initial_extra) };
+        let controls_res = unsafe {
+            Self::create_controls(
+                window,
+                h_font,
+                dpi,
+                &initial_extra,
+                self.rename_assist.is_some(),
+            )
+        };
         let (edit_h, extra_handles) = match controls_res {
             Ok(v) => v,
             Err(e) => {
@@ -1717,7 +2020,7 @@ impl DialogHandler for DialogState {
                 self.h_font = new_font;
                 DialogHelper::apply_font_to_controls(
                     window,
-                    &[const_id::ID_OK, const_id::ID_CANCEL],
+                    &[const_id::ID_OK, const_id::ID_CANCEL, ID_RENAME_ASSIST],
                     new_font,
                 );
                 // EditBox にもフォントを適用する
@@ -1766,6 +2069,12 @@ impl DialogHandler for DialogState {
             }
             if let Ok(cancel_btn) = GetDlgItem(Some(window), const_id::ID_CANCEL) {
                 let _ = MoveWindow(cancel_btn, x_positions[1], button_y, btn_w, btn_h, true);
+            }
+            if self.rename_assist.is_some()
+                && let Ok(assist_btn) = GetDlgItem(Some(window), ID_RENAME_ASSIST)
+            {
+                let (x, y, w, h) = Self::assist_button_rect(self.extra_rows.len(), new_dpi);
+                let _ = MoveWindow(assist_btn, x, y, w, h, true);
             }
 
             let _ = InvalidateRect(Some(window), None, true);
@@ -1840,6 +2149,14 @@ impl DialogHandler for DialogState {
             // Cancel
             self.result_path = None;
             DialogHelper::restore_parent_and_close(window);
+        } else if id == ID_RENAME_ASSIST && self.rename_assist.is_some() {
+            // 取り消したときも入力欄へ戻す（ボタンにフォーカスを残すと Enter が補助を開き直す）。
+            match Self::pick_assist(window) {
+                Some(action) => self.apply_assist(window, action),
+                None => unsafe {
+                    let _ = SetFocus(Some(self.edit_handle));
+                },
+            }
         }
         LRESULT(0)
     }
@@ -1985,7 +2302,41 @@ impl FileOperationDialog {
         h_font: HFONT,
     ) -> anyhow::Result<Option<String>> {
         Ok(self
-            .show_inner(title, initial_path, history, h_font, Vec::new(), false)?
+            .show_inner(
+                title,
+                initial_path,
+                history,
+                h_font,
+                Vec::new(),
+                false,
+                None,
+            )?
+            .map(|(name, _)| name))
+    }
+
+    /// 単体リネームとして表示する（#2676）。
+    ///
+    /// [`show`](Self::show) と違うのは、ボタン帯の左端に「補助」ボタン（日付・日時の挿入、
+    /// 現在名の部分の貼り付け、「コピー」や数字の除去）が付き、入力欄で `Alt+F/W/E`
+    /// （開いた時点の名前の全体 / 拡張子以外 / 拡張子のみ）が効くことだけ。戻り値は入力欄の
+    /// 文字列そのもの。
+    pub fn show_rename(
+        &self,
+        title: &str,
+        current_name: &str,
+        history: Vec<String>,
+        h_font: HFONT,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .show_inner(
+                title,
+                current_name,
+                history,
+                h_font,
+                Vec::new(),
+                false,
+                Some(current_name.to_string()),
+            )?
             .map(|(name, _)| name))
     }
 
@@ -2012,7 +2363,7 @@ impl FileOperationDialog {
     ) -> anyhow::Result<Option<(String, bool, bool)>> {
         let rows = create_dir_rows(offer_move, move_initially_checked, enter_initially_checked);
         Ok(self
-            .show_inner(title, "", history, h_font, rows, true)?
+            .show_inner(title, "", history, h_font, rows, true, None)?
             .map(|(name, extra)| {
                 (
                     name,
@@ -2042,7 +2393,15 @@ impl FileOperationDialog {
             choices: choices.to_vec(),
         };
         Ok(self
-            .show_inner(title, initial_name, history, h_font, vec![kind], false)?
+            .show_inner(
+                title,
+                initial_name,
+                history,
+                h_font,
+                vec![kind],
+                false,
+                None,
+            )?
             .map(|(name, extra)| {
                 let size = extra
                     .into_iter()
@@ -2082,6 +2441,7 @@ impl FileOperationDialog {
                 h_font,
                 compress_rows(initial_format, initial_level),
                 false,
+                None,
             )?
             .map(|(name, extra)| compress_choice(name, extra)))
     }
@@ -2110,6 +2470,7 @@ impl FileOperationDialog {
                 h_font,
                 vec![ExtraRowKind::SkipSingleRoot(initially_checked)],
                 false,
+                None,
             )?
             .map(|(path, extra)| {
                 let checked = extra
@@ -2158,6 +2519,7 @@ impl FileOperationDialog {
                 h_font,
                 transfer_dest_rows(initial_policy, rename_from, initial_verify),
                 false,
+                None,
             )?
             .map(|(dest, extra)| TransferDestChoice {
                 dest,
@@ -2184,6 +2546,7 @@ impl FileOperationDialog {
                 h_font,
                 create_link_rows(initial_mode),
                 false,
+                None,
             )?
             .map(|(dest, extra)| CreateLinkChoice {
                 dest,
@@ -2199,6 +2562,7 @@ impl FileOperationDialog {
         h_font: HFONT,
         initial_extra: Vec<ExtraRowKind>,
         require_name: bool,
+        rename_assist: Option<String>,
     ) -> anyhow::Result<Option<(String, Vec<ExtraRowKind>)>> {
         let class_name = w!("NextFilerFileOperationDialog");
 
@@ -2240,6 +2604,7 @@ impl FileOperationDialog {
                 session: PathCompletionSession::default(),
                 popup: None,
             }),
+            rename_assist,
         }));
 
         // Raw pointer to pass to CreateWindow
@@ -2347,6 +2712,146 @@ mod tests {
         assert_eq!(button_area_top_96(0), 51);
         assert_eq!(button_y_96(0), 63);
         assert_eq!(dialog_height(0), 105);
+    }
+
+    /// 「補助」ボタン（#2676）はボタン帯の左端に OK / Cancel と同じ高さで並び、行を足さない
+    /// （リネームのダイアログの高さは補助の有無で変わらない）。OK に重ならないことも見る。
+    #[test]
+    fn the_assist_button_sits_left_in_the_button_row() {
+        for dpi in [96, 144] {
+            let (x, y, w, h) = DialogState::assist_button_rect(0, dpi);
+            let s = |v: i32| v * dpi as i32 / 96;
+            assert_eq!(y, s(button_y_96(0)));
+            assert_eq!(h, s(BUTTON_HEIGHT));
+            assert_eq!(x, s(DIALOG_MARGIN_X));
+            let ok_x = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH), 2, dpi)[0];
+            assert!(x + w < ok_x, "{dpi} DPI で補助ボタンが OK に重なる");
+        }
+        // 任意行の ID と衝突しない（衝突すると `CBN_SELCHANGE` の行判別やフォントの再適用が
+        // 補助ボタンを行と取り違える）。
+        assert!(
+            (0..32).all(|i| id_extra_label(i) != ID_RENAME_ASSIST
+                && id_extra_control(i) != ID_RENAME_ASSIST)
+        );
+    }
+
+    /// メニューの項目 ID は並びの位置から往復する。区切り線と範囲外は補助にならない。
+    #[test]
+    fn assist_menu_ids_round_trip() {
+        for (index, entry) in AssistAction::MENU.iter().enumerate() {
+            assert_eq!(
+                AssistAction::from_menu_id(ID_ASSIST_MENU_FIRST + index),
+                *entry
+            );
+        }
+        assert_eq!(AssistAction::from_menu_id(0), None);
+        assert_eq!(
+            AssistAction::from_menu_id(ID_ASSIST_MENU_FIRST + AssistAction::MENU.len()),
+            None
+        );
+    }
+
+    /// `Alt+F/W/E` は貼り付けの 3 種だけに当たり、メニューの表記と同じ表から引く。
+    #[test]
+    fn alt_keys_name_only_the_paste_actions() {
+        assert_eq!(
+            AssistAction::from_alt_key(u16::from(b'F')),
+            Some(AssistAction::Paste(NamePart::Whole))
+        );
+        assert_eq!(
+            AssistAction::from_alt_key(u16::from(b'W')),
+            Some(AssistAction::Paste(NamePart::Stem))
+        );
+        assert_eq!(
+            AssistAction::from_alt_key(u16::from(b'E')),
+            Some(AssistAction::Paste(NamePart::Extension))
+        );
+        // ボタンのニーモニック（`Alt+A`）は入力欄で横取りしない。
+        assert_eq!(AssistAction::from_alt_key(u16::from(b'A')), None);
+    }
+
+    fn fixed_now() -> chrono::DateTime<chrono::Local> {
+        use chrono::TimeZone;
+        chrono::Local
+            .with_ymd_and_hms(2026, 10, 17, 9, 8, 7)
+            .unwrap()
+    }
+
+    /// 挿入は全選択（開いた直後）で名前を消さず語幹の末尾へ入り、書式は一括リネームの
+    /// 日時トークンと同じ綴りになる。
+    #[test]
+    fn inserting_into_a_freshly_opened_name_keeps_the_name() {
+        let now = fixed_now();
+        let text = "report.txt";
+        let all = (0, 10);
+        assert_eq!(
+            plan_assist(AssistAction::InsertDate, text, all, text, &now),
+            Some(AssistEdit {
+                range: (6, 6),
+                text: "2026-10-17".to_string(),
+                caret: None
+            })
+        );
+        assert_eq!(
+            plan_assist(AssistAction::InsertDateTime, text, all, text, &now).map(|edit| edit.text),
+            Some("20261017_090807".to_string())
+        );
+        // キャレット位置へはそのまま。貼り付け元は入力欄ではなく開いた時点の名前。
+        assert_eq!(
+            plan_assist(
+                AssistAction::Paste(NamePart::Stem),
+                "x",
+                (0, 0),
+                "report.txt",
+                &now
+            ),
+            Some(AssistEdit {
+                range: (0, 0),
+                text: "report".to_string(),
+                caret: None
+            })
+        );
+        // 拡張子の無い名前の「拡張子のみ」は何もしない。
+        assert_eq!(
+            plan_assist(
+                AssistAction::Paste(NamePart::Extension),
+                "x",
+                (1, 1),
+                "noext",
+                &now
+            ),
+            None
+        );
+    }
+
+    /// 整形は入力欄の今の文字列全体を置き換え、キャレットを語幹の末尾へ置く。変わらなければ何もしない。
+    #[test]
+    fn stripping_replaces_the_whole_text_and_parks_the_caret_at_the_stem_end() {
+        let now = fixed_now();
+        let text = "report - コピー (2).txt";
+        assert_eq!(
+            plan_assist(AssistAction::StripCopy, text, (0, 0), "orig.txt", &now),
+            Some(AssistEdit {
+                range: (0, text.encode_utf16().count()),
+                text: "report.txt".to_string(),
+                caret: Some(6)
+            })
+        );
+        assert_eq!(
+            plan_assist(
+                AssistAction::StripLeadingDigits,
+                "001_a.jpg",
+                (0, 0),
+                "",
+                &now
+            )
+            .map(|edit| edit.text),
+            Some("a.jpg".to_string())
+        );
+        assert_eq!(
+            plan_assist(AssistAction::StripTrailingDigits, "a.jpg", (0, 0), "", &now),
+            None
+        );
     }
 
     /// 任意行があるぶんだけ、ボタン帯とダイアログ高さが**行数に比例して**下がる。

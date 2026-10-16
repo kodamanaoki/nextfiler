@@ -42,6 +42,7 @@ pub mod office_uri;
 pub mod onedrive_models;
 pub mod overlay_state;
 pub mod path_patterns;
+pub mod rename_assist;
 pub mod romaji;
 pub mod search_backend;
 pub mod sharepoint_models;
