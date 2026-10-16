@@ -27,6 +27,30 @@ fn fit_into_work_area(origin: (i32, i32), width: i32, height: i32, work: &RECT) 
     )
 }
 
+/// 作成に使うスタイル。**テストでは画面に出さず、最前面にも置かない**（#2682）。
+///
+/// `cargo test` はバックグラウンドで回すもので、利用者の画面に窓を出してはいけない。テストは
+/// 親無し（`HWND::default()`）で開くことが多く、親の矩形が無いと [`DialogHelper::center_in_parent`]
+/// は原点中心の位置を返すため、`WS_VISIBLE` の窓は画面左上に 1/4 だけ見える（実測: 完了時
+/// アクションのカウントダウンがフル実行 1 回で 10 回、`WS_EX_TOPMOST` 付きで出ていた）。個々の
+/// テストに外させるのでなく、全ダイアログが通るここで落とす。メッセージの送受は不可視でも変わらない。
+#[cfg(test)]
+fn creation_styles(
+    style: WINDOW_STYLE,
+    ex_style: WINDOW_EX_STYLE,
+) -> (WINDOW_STYLE, WINDOW_EX_STYLE) {
+    use windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST;
+    (style & !WS_VISIBLE, ex_style & !WS_EX_TOPMOST)
+}
+
+#[cfg(not(test))]
+fn creation_styles(
+    style: WINDOW_STYLE,
+    ex_style: WINDOW_EX_STYLE,
+) -> (WINDOW_STYLE, WINDOW_EX_STYLE) {
+    (style, ex_style)
+}
+
 pub fn scale_to_dpi(v: i32, dpi: u32) -> i32 {
     v * dpi as i32 / 96
 }
@@ -170,12 +194,13 @@ impl DialogHelper {
             let (x, y) = Self::center_in_parent(params.parent, real_width, real_height);
 
             let title_wide = to_pcwstr(params.title);
+            let (style, ex_style) = creation_styles(params.style, params.ex_style);
 
             let hwnd = CreateWindowExW(
-                params.ex_style,
+                ex_style,
                 params.class_name,
                 PCWSTR(title_wide.as_ptr()),
-                params.style,
+                style,
                 x,
                 y,
                 real_width,
@@ -844,6 +869,41 @@ mod tests {
             PostMessageW(Some(window), WM_APP, WPARAM(0), LPARAM(0))
                 .expect("検証用の投函に失敗した");
         }
+    }
+
+    /// **テストで作るダイアログは、`WS_VISIBLE` / `WS_EX_TOPMOST` を頼んでも画面に出ない**（#2682）。
+    ///
+    /// 親無しの窓は原点中心に置かれ、可視なら CI 中に利用者の画面左上へ出る（完了時アクションの
+    /// カウントダウンが最前面で出ていた）。ガードを外すとこのテストが落ちる。
+    #[test]
+    fn a_dialog_created_under_test_is_neither_visible_nor_topmost() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, IsWindowVisible, WS_EX_TOPMOST,
+        };
+
+        let window = DialogHelper::register_and_create_window(WindowCreateParams {
+            parent: HWND::default(),
+            class_name: w!("NextFilerHeadlessTestDialog"),
+            title: "headless-test",
+            width: 200,
+            height: 100,
+            style: WS_POPUP | WS_VISIBLE,
+            ex_style: WS_EX_TOPMOST,
+            wnd_proc: self_closing_proc,
+            state_ptr: std::ptr::null_mut(),
+            dpi: 96,
+        })
+        .expect("検証用の窓を作れない");
+
+        // SAFETY: 直前に作った自前の窓。測ってから壊す。
+        let (visible, ex) = unsafe {
+            let visible = IsWindowVisible(window).as_bool();
+            let ex = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+            let _ = DestroyWindow(window);
+            (visible, ex)
+        };
+        assert!(!visible, "テストで作った窓が画面に出ている");
+        assert_eq!(ex & WS_EX_TOPMOST.0, 0, "テストで作った窓が最前面にいる");
     }
 
     /// 閉じ口その 1。外側がまだ開いているのに内側を閉じただけで主窓が動くのが #1973 の症状。

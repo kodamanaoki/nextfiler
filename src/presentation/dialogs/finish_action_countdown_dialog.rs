@@ -624,6 +624,11 @@ mod tests {
     #[test]
     fn destroying_the_countdown_from_outside_cancels_the_reservation() {
         let window = open_with_shutdown();
+        // 親無しで開くので、可視なら CI 中に画面左上へ最前面で出る（#2682）。
+        // SAFETY: 生存中の自前の窓を問い合わせるだけ。
+        let visible =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(window) }.as_bool();
+        assert!(!visible, "テストで開いたカウントダウンが画面に出ている");
         // SAFETY: 自前の窓を外から壊す（所有窓の破棄と同じく `on_destroy` だけが走る）。
         unsafe {
             let _ = DestroyWindow(window);
