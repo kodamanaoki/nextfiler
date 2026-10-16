@@ -355,6 +355,9 @@ pub struct MockDialogService {
     /// 入力ダイアログに渡された `(タイトル, 初期値)` の記録（#1087 の複製名の検証用）。
     /// ダイアログを開いたかどうかの判定にも使う。
     pub input_calls: Arc<Mutex<Vec<(String, String)>>>,
+    /// 複製の名前入力（`show_duplicate_name_dialog`, #2677）が返す複製数欄の文字列。名前は
+    /// `input_results` から取り、こちらが空なら `"1"`（欄を触らずに確定した相当）。
+    pub duplicate_count_results: Arc<Mutex<VecDeque<String>>>,
     /// 圧縮ダイアログ（#866）の戻り値。`None` を積むとキャンセル相当。
     pub compress_results: Arc<Mutex<VecDeque<Option<CompressDialogResult>>>>,
     /// 圧縮ダイアログに渡された `(初期名, 初期選択形式, 初期選択レベル)` の記録。
@@ -483,6 +486,7 @@ impl MockDialogService {
             duplicate_scan: Arc::new(Mutex::new(None)),
             input_results: Arc::new(Mutex::new(VecDeque::new())),
             input_calls: Arc::new(Mutex::new(Vec::new())),
+            duplicate_count_results: Arc::new(Mutex::new(VecDeque::new())),
             progress_rate_texts: Arc::new(Mutex::new(Vec::new())),
             progress_created_totals: Arc::new(Mutex::new(Vec::new())),
             progress_events: Arc::new(Mutex::new(Vec::new())),
@@ -761,6 +765,38 @@ impl DialogService for MockDialogService {
             .unwrap()
             .push((title.to_string(), initial_value.to_string()));
         Ok(self.input_results.lock().unwrap().pop_front().flatten())
+    }
+
+    fn show_duplicate_name_dialog(
+        &self,
+        _parent: HWND,
+        title: &str,
+        initial_name: &str,
+        _history: Vec<String>,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        _registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        // 開いたかどうかの判定は既存のテストと同じく `input_calls` を基準にする。
+        self.input_calls
+            .lock()
+            .unwrap()
+            .push((title.to_string(), initial_name.to_string()));
+        let count = self
+            .duplicate_count_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| "1".to_string());
+        Ok(self
+            .input_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten()
+            .map(|name| (name, count)))
     }
 
     fn show_create_dir_dialog(

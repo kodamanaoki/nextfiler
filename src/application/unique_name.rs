@@ -166,6 +166,20 @@ where
     resolved
 }
 
+/// 1 回の複製で作れる個数の上限（#2677）。打ち間違い（`1000` のつもりで `10000` 等）で
+/// 桁違いの生成物を作らないための歯止めで、連番の解決もこの数だけ往復する。
+pub const MAX_DUPLICATE_COUNT: usize = 999;
+
+/// 複製数欄の文字列を個数として読む（#2677）。前後の空白は無視し、`1..=MAX_DUPLICATE_COUNT`
+/// の整数だけを受け付ける（空・0・上限超え・数字以外は `None`）。欄は `ES_NUMBER` だが貼り付けは
+/// 通るので、ここが唯一の検証になる。
+pub fn parse_duplicate_count(text: &str) -> Option<usize> {
+    text.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=MAX_DUPLICATE_COUNT).contains(n))
+}
+
 /// フォルダー `dir` 直下に名前 `name` が既に存在するかを、FS 能力に応じて判定する。
 ///
 /// フラットID系クラウド(Box/GD)は合成パスが有効な id にならず `exists` が常に false を返すため、
@@ -332,6 +346,19 @@ mod tests {
             resolve_series_duplicate_names("a.txt", 1, NameEquivalence::Exact, |_n| true),
             vec!["a.txt"]
         );
+    }
+
+    /// #2677: 複製数は 1〜上限の整数だけ。境界の両側と、空・数字以外を見る。
+    #[test]
+    fn parse_duplicate_count_accepts_only_the_allowed_range() {
+        assert_eq!(parse_duplicate_count("1"), Some(1));
+        assert_eq!(parse_duplicate_count(" 3 "), Some(3));
+        assert_eq!(parse_duplicate_count("999"), Some(MAX_DUPLICATE_COUNT));
+        assert_eq!(parse_duplicate_count("1000"), None);
+        assert_eq!(parse_duplicate_count("0"), None);
+        assert_eq!(parse_duplicate_count(""), None);
+        assert_eq!(parse_duplicate_count("-1"), None);
+        assert_eq!(parse_duplicate_count("2a"), None);
     }
 
     /// 分音記号だけが違う名前も Box では同じ名前（`IgnoreCaseAndAccents`）。

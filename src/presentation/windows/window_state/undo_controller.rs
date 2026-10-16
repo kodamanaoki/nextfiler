@@ -2587,15 +2587,14 @@ fn split_duplicate(entry: &HistoryEntry, is_done: Vec<bool>) -> HistoryOutcome {
     let OperationRecord::Duplicate { fs, items } = &entry.record else {
         return HistoryOutcome::Unchanged;
     };
-    let (done, rest): (
-        Vec<(&DuplicateRecordItem, bool)>,
-        Vec<(&DuplicateRecordItem, bool)>,
-    ) = items
+    let mut done: Vec<DuplicateRecordItem> = Vec::new();
+    let mut rest: Vec<DuplicateRecordItem> = Vec::new();
+    for (item, is_done) in items
         .iter()
         .zip(is_done.into_iter().chain(std::iter::repeat(false)))
-        .partition(|(_, done)| *done);
-    let done: Vec<DuplicateRecordItem> = done.into_iter().map(|(i, _)| i.clone()).collect();
-    let rest: Vec<DuplicateRecordItem> = rest.into_iter().map(|(i, _)| i.clone()).collect();
+    {
+        if is_done { &mut done } else { &mut rest }.push(item.clone());
+    }
     if done.is_empty() {
         return HistoryOutcome::Unchanged;
     }

@@ -7894,6 +7894,23 @@ impl FileOperationController {
         if current_view != Some(payload.view_id) {
             return;
         }
+        // 連番の解決結果（#2677）。名前と複製数を訊いたダイアログが承認を兼ねたので、ここでは
+        // 承認を取り直さない——`confirm_duplicate` へ通すと件数が複数なので `before_copy` の確認が
+        // 重なり、1 件の複製で「名前入力が承認を兼ねる」規約（#1924）が複製数によって変わる。
+        if payload.pre_approved {
+            if payload.items.is_empty() {
+                LayoutController::restore_focus(state);
+            } else {
+                Self::submit_duplicate(
+                    state,
+                    window,
+                    payload.items,
+                    payload.fs,
+                    payload.pane_index,
+                );
+            }
+            return;
+        }
 
         match Self::confirm_duplicate(state, payload.items) {
             DuplicateApproval::Approved(items) => {
@@ -8061,9 +8078,9 @@ impl FileOperationController {
             return;
         };
         // --- 2. モーダル中: 借用ゼロ ---
-        let new_name = ctx
+        let answer = ctx
             .dialog_service
-            .show_input_dialog(
+            .show_duplicate_name_dialog(
                 window,
                 crate::fl!("op-duplicate-title").as_str(),
                 &item.new_name,
@@ -8073,20 +8090,88 @@ impl FileOperationController {
                 ctx.registered_folder_manager,
             )
             .unwrap_or_else(|e| {
-                log::error!("show_input_dialog failed: {}", e);
+                log::error!("show_duplicate_name_dialog failed: {}", e);
                 None
             })
-            .filter(|name| name != &item.display_name && !name.is_empty());
+            .filter(|(name, _)| name != &item.display_name && !name.is_empty());
         // --- 3. 閉じた後 ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
-        let Some(new_name) = new_name else {
+        let Some((new_name, count_text)) = answer else {
             LayoutController::restore_focus(state);
             return;
         };
+        // 読めない複製数はジョブを起こさずここで返す（分割サイズと同じ扱い）。
+        let Some(count) = crate::application::unique_name::parse_duplicate_count(&count_text)
+        else {
+            Self::warn_and_restore(
+                state,
+                crate::fl!(
+                    "toast-duplicate-invalid-count",
+                    count = count_text,
+                    max = crate::application::unique_name::MAX_DUPLICATE_COUNT.to_string()
+                ),
+            );
+            return;
+        };
+        if count > 1 {
+            Self::request_duplicate_series(state, item, new_name, count, fs, pane_index);
+            return;
+        }
         let items = vec![crate::application::job_manager::DuplicateItem { new_name, ..item }];
         Self::submit_duplicate(state, window, items, fs, pane_index);
+    }
+
+    /// 複製数が 2 以上のとき、2 個目以降の名前を解決するジョブを出す（#2677）。
+    ///
+    /// 2 個目以降は `first_name` から `~N` で採番するが、空きの判定はクラウド FS で同期 HTTP に
+    /// なるので UI スレッドでは決めない（#1087 と同じ理由）。最初の解決と同じ
+    /// [`DuplicateNameResolveJob`] を**連番モード**で出し、結果（承認済みの印付き）を
+    /// [`Self::handle_duplicate_name_resolved`] で受けて投入する。待ちは
+    /// `in_flight_duplicate_name` を共有するので、連打・ペインの移動・タブ切替で古い結果を捨てる
+    /// 判定もそのまま効く。
+    ///
+    /// 照合に使うタブは**いま**の active tab から取る。ダイアログの間は他の操作ができないので、
+    /// 開いたときの場所と同じである。
+    ///
+    /// [`DuplicateNameResolveJob`]: crate::application::job_manager::DuplicateNameResolveJob
+    fn request_duplicate_series(
+        state: &mut WindowState,
+        item: crate::application::job_manager::DuplicateItem,
+        first_name: String,
+        count: usize,
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        pane_index: usize,
+    ) {
+        if let Some((_, old)) = state.ui.in_flight_duplicate_name.take()
+            && let Some(jm) = state.services.job_manager.as_ref()
+        {
+            jm.request_cancel(old);
+        }
+        let Some(view_id) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|pane| pane.active_tab().view_id)
+        else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+        let Some(jm) = state.services.job_manager.as_ref() else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+        let job_id = jm.request_resolve_duplicate_name(DuplicateNameResolveRequest {
+            pane_index,
+            view_id,
+            items: vec![(item.source, item.display_name, item.dest_dir)],
+            fs,
+            series: Some(crate::application::job_manager::DuplicateSeries { first_name, count }),
+        });
+        state.ui.in_flight_duplicate_name = Some((pane_index, job_id));
+        LayoutController::restore_focus(state);
     }
 
     /// 承認済みの複製を投入する（#1427）。

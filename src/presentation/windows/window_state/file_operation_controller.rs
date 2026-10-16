@@ -4124,6 +4124,128 @@ mod tests {
         );
     }
 
+    /// #2677: 複製数が 2 以上なら、その場で投入せず 2 個目以降の名前を解決するジョブを
+    /// **連番モード**で出す（空きの判定はクラウドで同期 HTTP なので UI スレッドで決めない）。
+    /// 結果は 1 個目がダイアログで確定した名前のまま、`~N` で続き、承認済みの印が付く。
+    #[test]
+    fn duplicate_with_a_count_requests_a_series_resolution() {
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let notifier = install_duplicate_name_capture(&mut state);
+        dialog_service.push_input_result(Some("foo~1.txt".to_string()));
+        dialog_service
+            .duplicate_count_results
+            .lock()
+            .unwrap()
+            .push_back("3".to_string());
+        let job_id = crate::application::job_manager::JobId::from_raw(1);
+        state.ui.in_flight_duplicate_name = Some((0, job_id));
+        let payload = duplicate_payload(&state, job_id, fs.clone());
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_duplicate_name_resolved(s, w, payload)
+        });
+
+        assert!(
+            !state
+                .ui
+                .undo
+                .pending
+                .values()
+                .any(|ctx| matches!(ctx, JobHistoryContext::ForwardDuplicate(_))),
+            "名前が揃う前に複製を投入してはいけない"
+        );
+        assert!(
+            state.ui.in_flight_duplicate_name.is_some(),
+            "連番の解決を待ちに入れるべき"
+        );
+        let resolved = wait_for_resolved_items(&notifier);
+        let names: Vec<&str> = resolved.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(names, vec!["foo~1.txt", "foo~2.txt", "foo~3.txt"]);
+        assert!(
+            notifier.0.lock().unwrap()[0].pre_approved,
+            "連番の結果は承認済み"
+        );
+    }
+
+    /// #2677: 連番の解決結果（承認済み）は確認を通さず全件投入する。`before_copy = true` でも
+    /// 訊かない——1 件の複製は名前と複製数を訊いたダイアログが承認を兼ねる（#1924 の規約）。
+    /// 承認済みの印を見ずに `confirm_duplicate` へ通すと、件数が複数なので確認が重なる。
+    #[test]
+    fn a_pre_approved_series_is_submitted_without_the_confirmation() {
+        let (mut state, dialog_service, fs) = setup_test_state();
+        enable_before_copy(&mut state);
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let job_id = crate::application::job_manager::JobId::from_raw(1);
+        state.ui.in_flight_duplicate_name = Some((0, job_id));
+        let mut payload = duplicate_payload(&state, job_id, fs.clone());
+        let first = payload.items[0].clone();
+        payload.items = ["foo~1.txt", "foo~2.txt", "foo~3.txt"]
+            .iter()
+            .map(|name| crate::application::job_manager::DuplicateItem {
+                new_name: name.to_string(),
+                ..first.clone()
+            })
+            .collect();
+        payload.pre_approved = true;
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_duplicate_name_resolved(s, w, payload)
+        });
+
+        assert!(
+            dialog_service.confirm_calls.lock().unwrap().is_empty(),
+            "承認済みの連番に確認を重ねない"
+        );
+        assert!(
+            dialog_service.input_calls.lock().unwrap().is_empty(),
+            "名前も訊き直さない"
+        );
+        let items = pending_duplicate_items(&state);
+        let names: Vec<&str> = items.iter().map(|i| i.new_name.as_str()).collect();
+        assert_eq!(names, vec!["foo~1.txt", "foo~2.txt", "foo~3.txt"]);
+    }
+
+    /// #2677: 読めない複製数（0・上限超え）ではジョブを起こさない（分割サイズと同じ扱い）。
+    #[test]
+    fn duplicate_with_an_invalid_count_submits_nothing() {
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+        for bad in ["0", "1000"] {
+            let (mut state, dialog_service, fs) = setup_test_state();
+            let notifier = install_duplicate_name_capture(&mut state);
+            dialog_service.push_input_result(Some("foo~1.txt".to_string()));
+            dialog_service
+                .duplicate_count_results
+                .lock()
+                .unwrap()
+                .push_back(bad.to_string());
+            let job_id = crate::application::job_manager::JobId::from_raw(1);
+            state.ui.in_flight_duplicate_name = Some((0, job_id));
+            let payload = duplicate_payload(&state, job_id, fs.clone());
+
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_duplicate_name_resolved(s, w, payload)
+            });
+
+            assert!(
+                state.ui.in_flight_duplicate_name.is_none(),
+                "{bad}: 連番の解決を出してはいけない"
+            );
+            assert!(
+                !state
+                    .ui
+                    .undo
+                    .pending
+                    .values()
+                    .any(|ctx| matches!(ctx, JobHistoryContext::ForwardDuplicate(_))),
+                "{bad}: 複製を投入してはいけない"
+            );
+            assert!(notifier.0.lock().unwrap().is_empty());
+        }
+    }
+
     /// #1087: 古い解決結果（より新しい要求が走っている）は捨てる。ダイアログを開くと、待って
     /// いる新しい解決の結果と二重にダイアログが出る。
     #[test]
