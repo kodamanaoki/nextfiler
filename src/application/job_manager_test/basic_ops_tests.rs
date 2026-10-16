@@ -1234,7 +1234,12 @@ fn test_request_update_timestamps_multi() {
         modified: Some(std::time::UNIX_EPOCH),
         ..Default::default()
     };
-    service.request_update_timestamps(vec![(a.clone(), ts), (b.clone(), ts)], fs.clone(), None);
+    service.request_update_timestamps(
+        vec![(a.clone(), ts), (b.clone(), ts)],
+        vec![],
+        fs.clone(),
+        None,
+    );
 
     notifier.wait_for_completion(file_op::UPDATE_TIMESTAMPS);
 
@@ -1254,7 +1259,7 @@ fn test_request_update_timestamps_multi() {
     // 空 entries はジョブを起こさない。
     assert!(
         service
-            .request_update_timestamps(vec![], fs.clone(), None)
+            .request_update_timestamps(vec![], vec![], fs.clone(), None)
             .is_none()
     );
 }
@@ -1280,19 +1285,21 @@ fn test_update_timestamps_partial_failure_reports_applied_subset() {
     };
     service.request_update_timestamps(
         vec![(a.clone(), ts), (b.clone(), ts), (c.clone(), ts)],
+        vec![],
         fs.clone(),
         None,
     );
 
     notifier.wait_for_completion(file_op::UPDATE_TIMESTAMPS);
 
-    // 失敗した 2 件目で停止し、3 件目は試行しない。
+    // 失敗した 2 件目を飛ばして 3 件目も試行する（#2672）。
     let calls = fs.get_calls();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
     assert_eq!(calls[0], CallLog::UpdateTimestamps(a.clone()));
     assert_eq!(calls[1], CallLog::UpdateTimestamps(b));
+    assert_eq!(calls[2], CallLog::UpdateTimestamps(c.clone()));
 
-    // 完了通知はエラー。ただし適用済みの 1 件目だけが実績として載る。
+    // 完了通知はエラー。ただし適用できた a と c だけが実績として載る。
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);
     assert!(completions[0].1.is_err());
@@ -1301,7 +1308,240 @@ fn test_update_timestamps_partial_failure_reports_applied_subset() {
     let info = undos[0].as_ref().expect("実績が載っていること");
     assert!(!info.clean, "部分失敗なので clean=false");
     let applied: Vec<&PathBuf> = info.items.iter().map(|(p, _)| p).collect();
-    assert_eq!(applied, vec![&a], "成功した 1 件目だけが適用済み");
+    assert_eq!(applied, vec![&a, &c], "成功した a と c だけが適用済み");
+}
+
+/// タイムスタンプ変更ジョブを直接走らせ、結果と Undo 用の適用集合を返す（#2672）。
+/// `cancel_at` 回目の進捗報告でキャンセルを立てる（0 なら最初から立てる、`None` は立てない）。
+/// 進捗は各項目の処理直前に報告され、キャンセルはその次の項目の前で効く。
+fn run_update_timestamps(
+    fs: &Arc<MockFileSystem>,
+    paths: &[&PathBuf],
+    cancel_at: Option<usize>,
+) -> (Result<(), AppError>, Vec<PathBuf>, bool) {
+    run_update_timestamps_named(fs, paths, vec![], cancel_at)
+}
+
+/// [`run_update_timestamps`] に表示名（投入側が運ぶ名前）を渡せる版。
+fn run_update_timestamps_named(
+    fs: &Arc<MockFileSystem>,
+    paths: &[&PathBuf],
+    names: Vec<String>,
+    cancel_at: Option<usize>,
+) -> (Result<(), AppError>, Vec<PathBuf>, bool) {
+    let token = std::sync::atomic::AtomicBool::new(cancel_at == Some(0));
+    let reports = std::sync::atomic::AtomicUsize::new(0);
+    let record = |_info: ProgressInfo| {
+        let n = reports.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if Some(n) == cancel_at {
+            token.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+    let progress: &(dyn Fn(ProgressInfo) + Send + Sync) = &record;
+    let ui = crate::domain::job_ui::NoopJobUiDelegate;
+    let ctx = JobContext {
+        job_id: JobId::from_raw(0),
+        progress,
+        cancellation_token: &token,
+        ui: &ui,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    let ts = crate::domain::file_system::FileTimestamps {
+        modified: Some(std::time::UNIX_EPOCH),
+        ..Default::default()
+    };
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    let result = UpdateTimestampsJob {
+        entries: paths.iter().map(|p| ((*p).clone(), ts)).collect(),
+        names,
+        fs: fs_dyn,
+        hwnd: None,
+    }
+    .execute(&ctx);
+    let undo = ctx.transfer_undo.borrow();
+    let applied = undo
+        .as_ref()
+        .map(|u| u.items.iter().map(|(_, d)| d.clone()).collect())
+        .unwrap_or_default();
+    let clean = undo.as_ref().is_some_and(|u| u.clean);
+    (result, applied, clean)
+}
+
+/// 失敗した項目だけを名指しし、他の項目は名前に入れない（#2672）。
+#[test]
+fn update_timestamps_continues_past_failure_and_names_it() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    let c = PathBuf::from("C:\\test\\c.txt");
+    fs.set_error(b.clone(), "boom".to_string());
+    let (result, applied, clean) = run_update_timestamps(&fs, &[&a, &b, &c], None);
+    match result {
+        Err(AppError::TimestampsNotChanged {
+            names,
+            cause,
+            mixed,
+        }) => {
+            assert!(names.contains("b.txt"), "{names}");
+            assert!(
+                !names.contains("a.txt") && !names.contains("c.txt"),
+                "{names}"
+            );
+            assert!(
+                matches!(*cause, AppError::Unknown(ref m) if *m == crate::domain::error::ErrorDetail::from("boom"))
+            );
+            assert!(!mixed);
+        }
+        other => panic!("TimestampsNotChanged を期待: {other:?}"),
+    }
+    assert_eq!(applied, vec![a, c]);
+    assert!(!clean);
+}
+
+/// 失敗の原因が揃わないと `mixed` が立つ。原因は最初の失敗のものを添える（#2672）。
+#[test]
+fn update_timestamps_mixed_causes_sets_mixed() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    let c = PathBuf::from("C:\\test\\c.txt");
+    fs.set_error(b.clone(), "boom-b".to_string());
+    fs.set_error(c.clone(), "boom-c".to_string());
+    let (result, applied, _) = run_update_timestamps(&fs, &[&a, &b, &c], None);
+    match result {
+        Err(AppError::TimestampsNotChanged {
+            names,
+            cause,
+            mixed,
+        }) => {
+            assert!(
+                names.contains("b.txt") && names.contains("c.txt"),
+                "{names}"
+            );
+            assert!(
+                matches!(*cause, AppError::Unknown(ref m) if *m == crate::domain::error::ErrorDetail::from("boom-b"))
+            );
+            assert!(mixed);
+        }
+        other => panic!("TimestampsNotChanged を期待: {other:?}"),
+    }
+    assert_eq!(applied, vec![a]);
+}
+
+/// 対象が 1 件なら包まず元のエラーを返す（#2672）。
+#[test]
+fn update_timestamps_single_failure_returns_original_error() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let a = PathBuf::from("C:\\test\\a.txt");
+    fs.set_error(a.clone(), "boom".to_string());
+    let (result, applied, _) = run_update_timestamps(&fs, &[&a], None);
+    assert!(
+        matches!(result, Err(AppError::Unknown(ref m)) if *m == crate::domain::error::ErrorDetail::from("boom")),
+        "{result:?}"
+    );
+    assert!(applied.is_empty());
+}
+
+/// 失敗のあとでキャンセルしても、失敗の通知を優先する（#2672）。キャンセル以降の項目は処理しない。
+#[test]
+fn update_timestamps_cancel_after_failure_reports_failure() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    let c = PathBuf::from("C:\\test\\c.txt");
+    fs.set_error(a.clone(), "boom".to_string());
+    // 2 回目の報告（b の直前）で立てる → b は処理され、c の前で止まる。
+    let (result, applied, clean) = run_update_timestamps(&fs, &[&a, &b, &c], Some(2));
+    match result {
+        Err(AppError::TimestampsNotChanged { names, .. }) => {
+            assert!(
+                names.contains("a.txt") && !names.contains("b.txt"),
+                "{names}"
+            );
+        }
+        other => panic!("TimestampsNotChanged を期待: {other:?}"),
+    }
+    assert_eq!(applied, vec![b.clone()]);
+    assert!(!clean);
+    assert_eq!(
+        fs.get_calls(),
+        vec![CallLog::UpdateTimestamps(a), CallLog::UpdateTimestamps(b)]
+    );
+}
+
+/// クラウドのフラット ID パスでは `file_name` が ID になる。失敗通知には投入側が運んだ表示名を
+/// 出す（#2672）。`file_name` へ退行すると names に `1AbCdEf` が出る。
+#[test]
+fn update_timestamps_names_failure_by_display_name_not_flat_id() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let a = PathBuf::from("gdrive://1AbCdEf");
+    let b = PathBuf::from("gdrive://2XyZ");
+    fs.set_error(a.clone(), "boom".to_string());
+    let (result, _, _) = run_update_timestamps_named(
+        &fs,
+        &[&a, &b],
+        vec!["report.txt".to_string(), "memo.txt".to_string()],
+        None,
+    );
+    match result {
+        Err(AppError::TimestampsNotChanged { names, .. }) => {
+            assert!(names.contains("report.txt"), "{names}");
+            assert!(!names.contains("1AbCdEf"), "{names}");
+            assert!(!names.contains("memo.txt"), "{names}");
+        }
+        other => panic!("TimestampsNotChanged を期待: {other:?}"),
+    }
+}
+
+/// 接続そのものを失ったら残りは試さず、変更できなかった項目に含める（#2672）。続行すると
+/// 残り全件が 1 件ずつ再接続・再認証を試みる。
+#[test]
+fn update_timestamps_stops_on_connection_loss() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    let c = PathBuf::from("C:\\test\\c.txt");
+    fs.timestamp_errors.lock().unwrap().insert(b.clone(), || {
+        AppError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+    });
+    let (result, applied, clean) = run_update_timestamps(&fs, &[&a, &b, &c], None);
+    match result {
+        Err(AppError::TimestampsNotChanged { names, cause, .. }) => {
+            assert!(
+                names.contains("b.txt") && names.contains("c.txt"),
+                "{names}"
+            );
+            assert!(!names.contains("a.txt"), "{names}");
+            assert!(matches!(*cause, AppError::Io(_)));
+        }
+        other => panic!("TimestampsNotChanged を期待: {other:?}"),
+    }
+    assert_eq!(
+        fs.get_calls(),
+        vec![
+            CallLog::UpdateTimestamps(a.clone()),
+            CallLog::UpdateTimestamps(b)
+        ]
+    );
+    assert_eq!(applied, vec![a]);
+    assert!(!clean);
+}
+
+/// 失敗なしのキャンセルは従来どおり `OperationCancelled`（#2672）。
+#[test]
+fn update_timestamps_cancel_without_failure_is_cancelled() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    let (result, _, clean) = run_update_timestamps(&fs, &[&a, &b], Some(0));
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "{result:?}"
+    );
+    assert!(!clean);
+    assert!(fs.get_calls().is_empty());
 }
 
 /// `(複製元, 表示名, 生成する名前)` から投入用の項目を組む（#1427）。複製先は複製元の親

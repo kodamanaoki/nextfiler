@@ -33,7 +33,7 @@
 //! （[`RecursiveWalkSearchBackend`] / [`CloudSearchBackend`] / [`ConnectionSearchBackend`]）が決める。
 
 use crate::application::navigator::child_location_of;
-use crate::domain::connection_provider::is_disconnect_io_error;
+use crate::domain::connection_provider::is_connection_lost;
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::exclude_patterns::ExcludePatterns;
 use crate::domain::file_system::{
@@ -77,33 +77,6 @@ pub const LOCAL_LOCATION_SEPARATOR: char = '\\';
 /// クラウド基底の「場所」列が階層を区切る文字＝URL の区切り。接続型（SFTP / FTP / WebDAV / S3）
 /// もアドレスがサーバー上の `/` 区切りのパスなので同じ文字を使う。
 pub const CLOUD_LOCATION_SEPARATOR: char = '/';
-
-/// 接続型の基底 FS が返したエラーが、そのフォルダー固有でなく**接続そのものの喪失**か（#1388）。
-///
-/// 4 プロトコルとも切断・タイムアウトは切断系の [`ErrorKind`](std::io::ErrorKind) を保った
-/// `AppError::Io` へ写像している（プールの自動再接続と同じ基準、[`is_disconnect_io_error`]）。
-/// 再接続そのものの失敗（接続拒否・到達不能）、認証の失敗、プールの無効化（#1593）も同じく、
-/// 以降のどのフォルダーも読めないことを意味する。権限不足・不在はフォルダー固有なので含めない。
-fn is_connection_lost(error: &AppError) -> bool {
-    use std::io::ErrorKind;
-    is_disconnect_io_error(error)
-        || matches!(
-            error,
-            AppError::FileSystemRetired(_)
-                | AppError::AuthenticationError(_)
-                | AppError::CredentialsNotConfigured(_)
-        )
-        || matches!(
-            error,
-            AppError::Io(e) if matches!(
-                e.kind(),
-                ErrorKind::ConnectionRefused
-                    | ErrorKind::HostUnreachable
-                    | ErrorKind::NetworkUnreachable
-                    | ErrorKind::NetworkDown
-            )
-        )
-}
 
 /// 「場所」列の区切り文字を基底の種別から決める（#1303）。**単一ソース。**
 ///

@@ -305,6 +305,15 @@ pub enum AppError {
         mixed: bool,
     },
 
+    /// タイムスタンプ変更の部分失敗（#2672）。`names` / `cause` / `mixed` の意味と、モーダルである
+    /// 理由は [`AppError::AttributesNotChanged`] と同じ。
+    #[error("Timestamps were not changed: {names} (cause: {cause})")]
+    TimestampsNotChanged {
+        names: String,
+        cause: std::sync::Arc<AppError>,
+        mixed: bool,
+    },
+
     /// 暗号化の解除（`DecryptFileW`）がアクセス拒否で失敗した（#2668）。他ユーザーが暗号化した
     /// 項目では EFS の鍵（証明書）が無いので、管理者として実行しても解除できない。
     /// [`AppError::WriteAccessDenied`] の昇格案内は誤誘導になるため分ける。ACL による書き込み
@@ -884,6 +893,10 @@ impl AppError {
             AppError::AttributesNotChanged { mixed: true, .. } => {
                 "error-attributes-not-changed-mixed"
             }
+            AppError::TimestampsNotChanged { mixed: false, .. } => "error-timestamps-not-changed",
+            AppError::TimestampsNotChanged { mixed: true, .. } => {
+                "error-timestamps-not-changed-mixed"
+            }
             AppError::DecryptKeyUnavailable => "error-decrypt-key-unavailable",
             AppError::AclNotAdjusted(_) => "error-acl-not-adjusted",
             AppError::UnaddressableDestination(_) => "error-unaddressable-destination",
@@ -1040,6 +1053,12 @@ impl AppError {
             }
             AppError::ItemsNotTransferred(names) => vec![("names", names.clone().into())],
             AppError::AttributesNotChanged { names, cause, .. } => {
+                vec![
+                    ("names", names.clone().into()),
+                    ("cause", cause.as_detail()),
+                ]
+            }
+            AppError::TimestampsNotChanged { names, cause, .. } => {
                 vec![
                     ("names", names.clone().into()),
                     ("cause", cause.as_detail()),
@@ -1569,6 +1588,31 @@ mod tests {
         assert_eq!(
             make(true).message_key(),
             "error-attributes-not-changed-mixed"
+        );
+        assert_eq!(plain.severity(), ErrorSeverity::Blocking);
+        assert_eq!(make(true).severity(), ErrorSeverity::Blocking);
+    }
+
+    /// タイムスタンプ変更の部分失敗（#2672）。形は `AttributesNotChanged` と同じ。
+    #[test]
+    fn timestamps_not_changed_carries_cause_and_switches_key_on_mixed() {
+        let make = |mixed| AppError::TimestampsNotChanged {
+            names: "b.txt".into(),
+            cause: std::sync::Arc::new(AppError::Unsupported),
+            mixed,
+        };
+        let plain = make(false);
+        assert_eq!(plain.message_key(), "error-timestamps-not-changed");
+        assert_eq!(
+            plain.message_args(),
+            vec![
+                ("names", "b.txt".into()),
+                ("cause", AppError::Unsupported.as_detail()),
+            ]
+        );
+        assert_eq!(
+            make(true).message_key(),
+            "error-timestamps-not-changed-mixed"
         );
         assert_eq!(plain.severity(), ErrorSeverity::Blocking);
         assert_eq!(make(true).severity(), ErrorSeverity::Blocking);

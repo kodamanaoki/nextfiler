@@ -1900,6 +1900,52 @@ impl FileJob for BatchRenameJob {
     }
 }
 
+/// 一括変更ジョブ（属性・タイムスタンプ）の結末を 1 つのエラーへ畳む（#2668 / #2672）。
+///
+/// `failures` は `(表示名, エラー)`。`untried` は接続を失って試さなかった項目の表示名で、
+/// 変更できなかった項目として名前の末尾に足す（原因の同一性 `mixed` には入れない）。
+/// `wrap` は `(names, cause, mixed)` から集計エラーを作る。
+fn bulk_change_result(
+    single: bool,
+    mut failures: Vec<(String, AppError)>,
+    untried: Vec<String>,
+    cancelled: bool,
+    wrap: fn(String, Arc<AppError>, bool) -> AppError,
+) -> Result<(), AppError> {
+    // 失敗を優先する。キャンセルで未処理の項目は利用者自身の操作の結果なので通知しない。
+    // 対象が 1 件なら、どの項目かは利用者に分かっているので包まず元のエラー（と元の重大度）を
+    // 返す。名前一覧が要るのは複数対象のときだけ。
+    if single && let Some((_, e)) = failures.pop() {
+        return Err(e);
+    }
+    if !failures.is_empty() {
+        // 原因の同一性は差し込み後の内容で比べる。`message_key` だけだと、OS のコードが違う
+        // `Io` どうし（消えた／使用中）が同じ原因として 1 つの文に畳まれる。
+        let first = failures[0].1.as_detail();
+        let mixed = failures.iter().any(|(_, e)| e.as_detail() != first);
+        let names = crate::domain::error::summarize_names(
+            failures
+                .iter()
+                .map(|(n, _)| n.clone())
+                .chain(untried.iter().cloned()),
+        );
+        let cause = failures.remove(0).1;
+        return Err(wrap(names, Arc::new(cause), mixed));
+    }
+    if cancelled {
+        return Err(AppError::OperationCancelled);
+    }
+    Ok(())
+}
+
+/// パスの末尾要素を表示名にする（なければパス全体）。クラウドのフラット ID パスでは末尾が
+/// ID になるので、表示名を運べる経路はそちらを使う。
+fn path_display_name(p: &std::path::Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.display().to_string())
+}
+
 /// 複数対象の属性を一括変更するジョブ（#939）。
 ///
 /// 各 `(パス, 属性値, mask)` は「そのパスの属性のうち `mask` のビットだけを属性値の値にする」。
@@ -1924,7 +1970,7 @@ impl FileJob for ChangeAttributesJob {
         };
         let total = self.entries.len();
         let mut applied: Vec<PathBuf> = Vec::new();
-        let mut failures: Vec<(PathBuf, AppError)> = Vec::new();
+        let mut failures: Vec<(String, AppError)> = Vec::new();
         let mut cancelled = false;
         for (i, (path, attributes, mask)) in self.entries.iter().enumerate() {
             if ctx
@@ -1937,39 +1983,21 @@ impl FileJob for ChangeAttributesJob {
             report_item_progress(ctx, total, i, path);
             match w.set_attributes_masked(path, *attributes, *mask) {
                 Ok(()) => applied.push(path.clone()),
-                Err(e) => failures.push((path.clone(), e)),
+                Err(e) => failures.push((path_display_name(path), e)),
             }
         }
         write_applied_subset(ctx, applied, failures.is_empty() && !cancelled);
-        // 失敗を優先する。キャンセルで未処理の項目は利用者自身の操作の結果なので通知しない。
-        // 対象が 1 件なら、どの項目かは利用者に分かっているので包まず元のエラー（と元の重大度）を
-        // 返す。名前一覧が要るのは複数対象のときだけ。
-        if self.entries.len() == 1
-            && let Some((_, e)) = failures.pop()
-        {
-            return Err(e);
-        }
-        if !failures.is_empty() {
-            // 原因の同一性は差し込み後の内容で比べる。`message_key` だけだと、OS のコードが違う
-            // `Io` どうし（消えた／使用中）が同じ原因として 1 つの文に畳まれる。
-            let first = failures[0].1.as_detail();
-            let mixed = failures.iter().any(|(_, e)| e.as_detail() != first);
-            let names = crate::domain::error::summarize_names(failures.iter().map(|(p, _)| {
-                p.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| p.display().to_string())
-            }));
-            let cause = failures.remove(0).1;
-            return Err(AppError::AttributesNotChanged {
+        bulk_change_result(
+            self.entries.len() == 1,
+            failures,
+            Vec::new(),
+            cancelled,
+            |names, cause, mixed| AppError::AttributesNotChanged {
                 names,
-                cause: Arc::new(cause),
+                cause,
                 mixed,
-            });
-        }
-        if cancelled {
-            return Err(AppError::OperationCancelled);
-        }
-        Ok(())
+            },
+        )
     }
 }
 
@@ -3780,8 +3808,14 @@ impl FileJob for JoinFilesJob {
 /// 各 `(パス, FileTimestamps)` の `Some` の種別のみ設定し、`None` は据え置く。forward は全 entries
 /// が同一の日時（ダイアログで指定した一様値）を持ち、Undo は項目ごとの旧値を持つ。ジョブ側は
 /// どちらも「指定された値を書く」だけなので対称に扱える。
+///
+/// 失敗した項目は飛ばして続行し、集計して返す（#2672）。Undo は適用できた分だけ。
+/// 接続そのものを失ったら残りは試さず、変更できなかった項目に含める。
 pub struct UpdateTimestampsJob {
     pub entries: Vec<(PathBuf, FileTimestamps)>,
+    /// `entries` と同じ並びの表示名。クラウドのフラット ID パスでは `file_name` が ID になるので
+    /// 投入側が運ぶ。添字が範囲外なら `path_display_name` へ落とす。
+    pub names: Vec<String>,
     pub fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
 }
@@ -3797,29 +3831,55 @@ impl FileJob for UpdateTimestampsJob {
         };
         let total = self.entries.len();
         let mut applied: Vec<PathBuf> = Vec::new();
-        let mut error = None;
+        let mut failures: Vec<(String, AppError)> = Vec::new();
+        let mut untried: Vec<String> = Vec::new();
+        let mut cancelled = false;
+        let name_of = |i: usize, path: &std::path::Path| {
+            self.names
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| path_display_name(path))
+        };
         for (i, (path, ts)) in self.entries.iter().enumerate() {
             if ctx
                 .cancellation_token
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
-                error = Some(AppError::OperationCancelled);
+                cancelled = true;
                 break;
             }
             report_item_progress(ctx, total, i, path);
             match w.update_timestamps(path, ts.created, ts.modified, ts.accessed, self.hwnd) {
                 Ok(()) => applied.push(path.clone()),
                 Err(e) => {
-                    error = Some(e);
-                    break;
+                    let lost = crate::domain::connection_provider::is_connection_lost(&e);
+                    failures.push((name_of(i, path), e));
+                    if lost {
+                        // 接続そのものを失った。残りを 1 件ずつ再接続・再認証させない。
+                        untried = self
+                            .entries
+                            .iter()
+                            .enumerate()
+                            .skip(i + 1)
+                            .map(|(j, (p, _))| name_of(j, p))
+                            .collect();
+                        break;
+                    }
                 }
             }
         }
-        write_applied_subset(ctx, applied, error.is_none());
-        match error {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        write_applied_subset(ctx, applied, failures.is_empty() && !cancelled);
+        bulk_change_result(
+            self.entries.len() == 1,
+            failures,
+            untried,
+            cancelled,
+            |names, cause, mixed| AppError::TimestampsNotChanged {
+                names,
+                cause,
+                mixed,
+            },
+        )
     }
 }
 

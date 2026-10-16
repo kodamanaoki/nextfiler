@@ -561,6 +561,7 @@ impl FilePropertiesController {
         // 相対シフトではこれが**新日時の基準**そのものになる。
         let mut undo_items = Vec::with_capacity(items.len());
         let mut entries: Vec<(PathBuf, FileTimestamps)> = Vec::with_capacity(items.len());
+        let mut names: Vec<String> = Vec::with_capacity(items.len());
         let mut skipped = 0usize;
         for item in &items {
             let old = Self::capture_old_timestamps(&active_fs, item, kinds);
@@ -580,10 +581,12 @@ impl FilePropertiesController {
             };
             undo_items.push(TimestampChangeItem {
                 path: item.path.clone(),
+                name: item.name.clone(),
                 old,
                 new,
             });
             entries.push((item.path.clone(), new));
+            names.push(item.name.clone());
         }
 
         if skipped > 0 {
@@ -606,7 +609,7 @@ impl FilePropertiesController {
         FileOperationController::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardBulkChange(record)),
-            |jm| jm.request_update_timestamps(entries, active_fs, Some(window.into())),
+            |jm| jm.request_update_timestamps(entries, names, active_fs, Some(window.into())),
         );
         LayoutController::restore_focus(state);
     }
@@ -1412,6 +1415,7 @@ mod tests {
                 fs: fs.clone(),
                 items: vec![TimestampChangeItem {
                     path: item.path.clone(),
+                    name: item.name.clone(),
                     old,
                     new: spec,
                 }],
