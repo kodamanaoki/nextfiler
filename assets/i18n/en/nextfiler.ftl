@@ -2301,6 +2301,8 @@ toast-checksum-sfv-backslash-newline = SFV cannot store names containing "\" or 
 toast-checksum-sfv-trailing-space = SFV cannot store names ending with a space
 # No format can escape "/"; it is read back as a path separator (#2644).
 toast-checksum-slash = Checksum files cannot store names containing "/"
+toast-checksum-per-file-unplaceable = Names containing ":" or "\" cannot get a checksum file each
+toast-checksum-combined-name-invalid = File names cannot contain "/", "\" or ":", or be "." or ".."
 checksum-verify-title = Verify with Checksum File
 checksum-verify-col-status = Result
 checksum-verify-col-source = Checksum file

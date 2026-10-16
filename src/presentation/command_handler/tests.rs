@@ -2610,6 +2610,75 @@ fn create_checksum_refuses_sfv_for_names_starting_with_a_semicolon() {
     );
 }
 
+/// 作成: ファイルごとで `:` か `\` を含む名前（SFTP の `x:y.txt`・GD / SFTP の `a\b.txt`）が
+/// あると、出力名 `<名前>.sha256` が出力先直下の名前にならないので、ジョブを投げずに断る（#2664）。
+/// SHA-256 なので `unrepresentable_name`（SFV に固有の形）ではなく出力名の検査で止まる。
+#[test]
+fn create_checksum_refuses_per_file_for_names_that_cannot_name_the_output() {
+    use crate::application::checksum_file::{ChecksumCreateMode, ChecksumFormat};
+    use crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateChoice;
+
+    for name in ["x:y.txt", "a\\b.txt"] {
+        let mut setup = TestSetup::new();
+        enter_test_dir(&mut setup);
+        attach_checked_items(&mut setup, vec![verify_file(name, 4)], &[0]);
+        let dialogs = setup.attach_dialog_service();
+        dialogs
+            .checksum_create_results
+            .lock()
+            .unwrap()
+            .push_back(Some(ChecksumCreateChoice {
+                format: ChecksumFormat::Sha256,
+                mode: ChecksumCreateMode::PerFile,
+            }));
+        setup.attach_job_manager();
+
+        with_modal_pump(&mut setup.state, |s, w| {
+            FileOpsHandler::handle(w, s, menu::IDM_TOOLS_CREATE_CHECKSUM as u32)
+        });
+
+        assert_eq!(dialogs.checksum_create_calls.lock().unwrap().len(), 1);
+        assert!(
+            setup.state.ui.pending_create_checksum.is_empty(),
+            "{name:?}: 出力名を作れない入力でジョブを投げてはならない"
+        );
+    }
+}
+
+/// 作成: まとめるで付けた名前が `:` を含むと、ジョブを投げずに断る（#2664）。ジョブの
+/// `InvalidFileName` は理由を言えない。
+#[test]
+fn create_checksum_refuses_combined_name_that_is_not_a_plain_child() {
+    use crate::application::checksum_file::{ChecksumCreateMode, ChecksumFormat};
+    use crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateChoice;
+
+    let mut setup = TestSetup::new();
+    enter_test_dir(&mut setup);
+    attach_checked_items(&mut setup, vec![verify_file("a.bin", 3)], &[0]);
+    let dialogs = setup.attach_dialog_service();
+    dialogs
+        .checksum_create_results
+        .lock()
+        .unwrap()
+        .push_back(Some(ChecksumCreateChoice {
+            format: ChecksumFormat::Sha256,
+            mode: ChecksumCreateMode::Combined {
+                name: "a:b.sha256".to_string(),
+            },
+        }));
+    setup.attach_job_manager();
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_TOOLS_CREATE_CHECKSUM as u32)
+    });
+
+    assert_eq!(dialogs.checksum_create_calls.lock().unwrap().len(), 1);
+    assert!(
+        setup.state.ui.pending_create_checksum.is_empty(),
+        "出力先直下の名前にならない名前でジョブを投げてはならない"
+    );
+}
+
 /// 作成: SFV で `\` を含む名前（リモート FS で付けられる）を書こうとしたら、ジョブを投げずに断る
 /// （検証で `\` が区切りとして分割され、自分で作ったファイルを検証できないため）。
 #[test]
