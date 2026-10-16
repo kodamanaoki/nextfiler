@@ -1,4 +1,4 @@
-//! `unsafe impl Send` / `unsafe impl Sync` が許可リストの 3 本だけであることを検証する（#2044）。
+//! `unsafe impl Send` / `unsafe impl Sync` が許可リストの 4 本だけであることを検証する（#2044）。
 //!
 //! # なぜ機械で押さえるか
 //!
@@ -59,13 +59,14 @@ struct Allowed {
     required_by: &'static str,
 }
 
-/// 許可リスト。3 本とも `*mut c_void` を包む Win32 ハンドルを持つ型で、自動導出では `Send` に
-/// ならない。**`Sync` は 1 本も要らない**（どれも共有せず move するだけ）。
+/// 許可リスト。3 本は `*mut c_void` を包む Win32 ハンドルを持つ型、1 本（`CancelRef`）は借用を
+/// 写した `NonNull` で、どれも自動導出では `Send` にならない。**`Sync` は 1 本も要らない**
+/// （ハンドルの 3 本は共有せず move するだけ、`CancelRef` は `Mutex` の中身として `Send` だけが要る）。
 ///
 /// 足すときは「要求元」を必ず書く。「外して通るなら外す」で棚卸しできるのは、要求元が
 /// 表に残っているときだけ——#2044 では要求元を分けずに測っていて、`PipeServer` の `Send` を
 /// 「不要」と誤記した（`main.rs` の `thread::spawn` が要求している）。
-const ALLOWED: [Allowed; 3] = [
+const ALLOWED: [Allowed; 4] = [
     Allowed {
         file: "src/infrastructure/wic_image.rs",
         ty: "WicDib",
@@ -83,6 +84,12 @@ const ALLOWED: [Allowed; 3] = [
         ty: "GdiThumbBitmap",
         trait_name: "Send",
         required_by: "`ThumbBitmap: Send`（src/application/roles_updater.rs）",
+    },
+    Allowed {
+        file: "src/infrastructure/thumbnail.rs",
+        ty: "CancelRef",
+        trait_name: "Send",
+        required_by: "`static ARCHIVE_READS` の `Mutex<CoordinatorState>: Sync`（src/infrastructure/thumbnail.rs）",
     },
 ];
 
@@ -392,7 +399,7 @@ fn allowed_table() -> String {
         .join("\n")
 }
 
-/// `unsafe impl Send/Sync` は [`ALLOWED`] の 3 本だけ。
+/// `unsafe impl Send/Sync` は [`ALLOWED`] の 4 本だけ。
 ///
 /// 増えていたら、まずフィールドが全部 `Send`（`Sync`）で自動導出で足りないかを見る。足りるなら
 /// `unsafe impl` は要らない（書くと検査だけが黙る）。足りないなら、どの境界が要求しているかを
