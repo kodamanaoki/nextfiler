@@ -1,0 +1,332 @@
+//! 任意選択 Undo（#1463）——履歴の途中の段を、新しい段を残したまま取り消す。
+//!
+//! 先頭からの `Z` は「直前の操作」しか戻さないので、後の操作の前提を壊すことが無い。途中の段を
+//! 抜くときはそれが崩れる——`a → b` の改名の後に `b` を移動していれば、改名だけ戻しても `b` は
+//! もう無い。ここでは**後の操作が同じ項目を変えていない段だけ**を単独で取り消せるものとし、
+//! 変えている後の操作（阻害元）も一緒に選ばれたときは、新しい方から順に戻す。
+//!
+//! 判定は「変更したパス」の重なりで行う（同一パスか、祖先・子孫）。読んだだけのパス（コピー元・
+//! リンク先）は含めない——コピーの Undo は宛先を消すだけで、出所が後で変わっていても困らない。
+//! 取り消せない記録（`Opaque`）は対象を持たないので、**それより古い段をすべて塞ぐ**
+//! （何を変えたか分からない操作を飛び越えない。#541 の柱の、判定できない場合への延長）。
+
+use super::{HistoryEntry, OperationRecord, file_op};
+use std::collections::HashSet;
+use std::path::Path;
+
+impl OperationRecord {
+    /// この記録の操作種別（`file_op::*`）。履歴一覧の「操作」列の名前を
+    /// `FileOperationLogic::get_operation_name` から引くのに使う。
+    pub fn op_type(&self) -> usize {
+        match self {
+            OperationRecord::Rename { .. } => file_op::RENAME,
+            OperationRecord::Create { kind, .. } => match kind {
+                super::CreateKind::Dir { .. } => file_op::CREATE_DIR,
+                super::CreateKind::File { .. } => file_op::CREATE_FILE,
+                super::CreateKind::FromTemplate { .. } => file_op::CREATE_FROM_TEMPLATE,
+            },
+            OperationRecord::Delete { .. } => file_op::DELETE_ITEMS,
+            OperationRecord::Copy { .. } => file_op::COPY_ITEMS,
+            OperationRecord::Move { .. } => file_op::MOVE_ITEMS,
+            OperationRecord::Duplicate { .. } => file_op::DUPLICATE_ITEM,
+            OperationRecord::CreateDirs { .. } => file_op::CREATE_DIRS,
+            OperationRecord::Shortcut { .. } => file_op::CREATE_SHORTCUTS,
+            OperationRecord::Link { .. } => file_op::CREATE_LINKS,
+            OperationRecord::BatchRename { .. } => file_op::BATCH_RENAME,
+            OperationRecord::SetAttributes { .. } => file_op::CHANGE_ATTRIBUTES,
+            OperationRecord::UpdateTimestamps { .. } => file_op::UPDATE_TIMESTAMPS,
+            OperationRecord::Opaque { op_type } => *op_type,
+        }
+    }
+
+    /// この操作が**変えた**パス（作った・消した・名前を変えた・中身や属性を変えた項目）。
+    /// `None` ＝ 分からない（`Opaque`）。
+    ///
+    /// 出所を読んだだけのパス（コピー元・複製元・リンク先・ショートカットの先）は入れない。
+    /// 削除のごみ箱内パスも入れない——利用者の名前空間の外で、他の操作が触れない。
+    pub fn mutated_paths(&self) -> Option<Vec<&Path>> {
+        let paths: Vec<&Path> = match self {
+            OperationRecord::Rename {
+                old_path, new_path, ..
+            } => vec![old_path, new_path],
+            OperationRecord::Create { created, .. } => vec![created],
+            OperationRecord::Delete { paths, .. } => paths.iter().map(|p| p.as_path()).collect(),
+            OperationRecord::Copy { items, .. } => {
+                items.iter().map(|(_, dest)| dest.as_path()).collect()
+            }
+            OperationRecord::Move { items, .. } => items
+                .iter()
+                .flat_map(|(src, dest)| [src.as_path(), dest.as_path()])
+                .collect(),
+            OperationRecord::Duplicate { items, .. } => {
+                items.iter().map(|i| i.created.as_path()).collect()
+            }
+            OperationRecord::CreateDirs { created_roots, .. } => {
+                created_roots.iter().map(|p| p.as_path()).collect()
+            }
+            OperationRecord::Shortcut { items, .. } => {
+                items.iter().map(|(_, lnk)| lnk.as_path()).collect()
+            }
+            OperationRecord::Link { items, .. } => items.iter().map(|i| i.link.as_path()).collect(),
+            OperationRecord::BatchRename { undo, .. } => undo
+                .entries
+                .iter()
+                .flat_map(|e| [e.old_path.as_path(), e.new_path.as_path()])
+                .collect(),
+            OperationRecord::SetAttributes { items, .. } => {
+                items.iter().map(|i| i.path.as_path()).collect()
+            }
+            OperationRecord::UpdateTimestamps { items, .. } => {
+                items.iter().map(|i| i.path.as_path()).collect()
+            }
+            OperationRecord::Opaque { .. } => return None,
+        };
+        Some(paths)
+    }
+}
+
+/// パスの比較キー。ローカルは大文字小文字を区別しないので小文字へ畳み、区切りを `\` に揃え、
+/// 末尾の区切りを落とす。他の FS（クラウドの ID パス等）も同じ規則で畳む——区別して取りこぼす
+/// より、畳んで余分に塞ぐ側へ倒す。
+fn path_key(path: &Path) -> String {
+    let mut key = path.to_string_lossy().to_lowercase().replace('/', "\\");
+    while key.ends_with('\\') && key.len() > 1 {
+        key.pop();
+    }
+    key
+}
+
+/// `a` と `b` が同じ項目か、片方がもう片方の配下か。
+fn keys_overlap(a: &str, b: &str) -> bool {
+    let nested = |outer: &str, inner: &str| {
+        inner.len() > outer.len()
+            && inner.starts_with(outer)
+            && (outer.ends_with('\\') || inner.as_bytes()[outer.len()] == b'\\')
+    };
+    a == b || nested(a, b) || nested(b, a)
+}
+
+/// 各段の阻害元（#1463）。`stack[i]` を単独で取り消すのに一緒に取り消す必要がある、
+/// **より新しい段の添字**を古い順に返す（`stack` は `undo_stack` と同じ古い順）。
+///
+/// 阻害元は「`stack[i]` と変更したパスが重なる段」と「変えたものが分からない段（`Opaque`）」。
+/// `stack[i]` 自身が分からない段なら、重なりは判定できないが、そもそも取り消せない
+/// （`is_undoable` が偽）ので空のままにする。
+pub fn undo_blockers(stack: &[HistoryEntry]) -> Vec<Vec<usize>> {
+    let keys: Vec<Option<Vec<String>>> = stack
+        .iter()
+        .map(|e| {
+            e.record
+                .mutated_paths()
+                .map(|paths| paths.into_iter().map(path_key).collect())
+        })
+        .collect();
+    (0..stack.len())
+        .map(|i| {
+            let Some(mine) = &keys[i] else {
+                return Vec::new();
+            };
+            (i + 1..stack.len())
+                .filter(|&j| match &keys[j] {
+                    None => true,
+                    Some(theirs) => mine
+                        .iter()
+                        .any(|a| theirs.iter().any(|b| keys_overlap(a, b))),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// 任意選択 Undo を始められない理由（#1463）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectiveBlock {
+    /// 選んだ段が履歴に無い（開いてから取り消された・破棄された）。
+    Missing,
+    /// 選んだ段が取り消せない記録。
+    NotReversible { id: u64 },
+    /// 選んだ段 `id` より新しい段 `by` が同じ項目を変えていて、`by` は選ばれていない。
+    BlockedBy { id: u64, by: u64 },
+}
+
+/// 選んだ段（`ids`）を取り消す順を決める（#1463）。新しい段から順に並べて返す。
+///
+/// 選んだ段の阻害元がすべて選ばれていて、選んだ段がすべて取り消せるときだけ `Ok`。阻害元が
+/// 取り消せない段なら、それを選んでも [`SelectiveBlock::NotReversible`] で止まる。
+pub fn plan_selective_undo(
+    stack: &[HistoryEntry],
+    ids: &[u64],
+) -> Result<Vec<u64>, SelectiveBlock> {
+    let mut indices = Vec::with_capacity(ids.len());
+    for id in ids {
+        let i = stack
+            .iter()
+            .position(|e| e.meta.id == *id)
+            .ok_or(SelectiveBlock::Missing)?;
+        indices.push(i);
+    }
+    if indices.is_empty() {
+        return Err(SelectiveBlock::Missing);
+    }
+    let chosen: HashSet<usize> = indices.iter().copied().collect();
+    for &i in &indices {
+        if !stack[i].is_undoable() {
+            return Err(SelectiveBlock::NotReversible {
+                id: stack[i].meta.id,
+            });
+        }
+    }
+    let blockers = undo_blockers(stack);
+    // 古い段から見る——同じ選択に複数の詰まりがあるとき、利用者に示すのは最も古い段の阻害元
+    // （新しい順に解いていけば、そこで止まる）でなく、決まった 1 つであればよい。
+    let mut order: Vec<usize> = chosen.iter().copied().collect();
+    order.sort_unstable();
+    for &i in &order {
+        if let Some(&j) = blockers[i].iter().find(|j| !chosen.contains(j)) {
+            return Err(SelectiveBlock::BlockedBy {
+                id: stack[i].meta.id,
+                by: stack[j].meta.id,
+            });
+        }
+    }
+    Ok(order.into_iter().rev().map(|i| stack[i].meta.id).collect())
+}
+
+/// 実行中の任意選択 Undo（#1463）。
+///
+/// 1 段ずつ投入し、その段の完了通知を受けてから次を投入する（Undo / Redo の in-flight 逐次化,
+/// #561 と同じ）。各段の投入前に [`plan_selective_undo`] で残りを判定し直すので、実行中に別の
+/// 操作が完了して依存が生じたら、その段で止まる。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectiveUndo {
+    /// まだ投入していない段（新しい順）。
+    pub remaining: Vec<u64>,
+    /// 選んだ段の数（途中で止まったときの「N 件中 M 件」の N）。
+    pub total: usize,
+    /// 投入中の段。`None` ＝ 次の段を投入できる状態。
+    pub in_flight: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::windows::window_state::undo_controller::EntryMeta;
+    use crate::tests::mocks::file_system_mock::MockFileSystem;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn fs() -> Arc<dyn crate::domain::FileSystem> {
+        Arc::new(MockFileSystem::new(vec![]).shell_actionable())
+    }
+
+    fn at(id: u64, record: OperationRecord) -> HistoryEntry {
+        HistoryEntry {
+            meta: EntryMeta {
+                id,
+                recorded_at: None,
+            },
+            ..HistoryEntry::from(record)
+        }
+    }
+
+    fn rename(from: &str, to: &str) -> OperationRecord {
+        OperationRecord::Rename {
+            fs: fs(),
+            old_path: PathBuf::from(from),
+            old_name: Path::new(from).file_name().unwrap().to_string_lossy().into(),
+            new_path: PathBuf::from(to),
+            new_name: Path::new(to).file_name().unwrap().to_string_lossy().into(),
+        }
+    }
+
+    fn mv(src: &str, dest: &str) -> OperationRecord {
+        OperationRecord::Move {
+            src_fs: fs(),
+            dest_fs: fs(),
+            dest_dir: PathBuf::from(dest).parent().unwrap().to_path_buf(),
+            items: vec![(PathBuf::from(src), PathBuf::from(dest))],
+            src_parent: PathBuf::from(src).parent().unwrap().to_path_buf(),
+            placements: Default::default(),
+            undo_placements: Default::default(),
+            acl_snapshots: Vec::new(),
+            verify: false,
+        }
+    }
+
+    #[test]
+    fn mutated_paths_overlap_by_ancestor_and_case() {
+        let k = |s: &str| path_key(Path::new(s));
+        assert!(keys_overlap(&k(r"C:\A\b.txt"), &k(r"c:\a\B.TXT")));
+        assert!(keys_overlap(&k(r"C:\A"), &k(r"c:\a\b\c.txt")));
+        assert!(keys_overlap(&k(r"C:\A\b\c.txt"), &k(r"C:\a\")));
+        // 名前の前方一致は配下ではない。
+        assert!(!keys_overlap(&k(r"C:\A\b"), &k(r"C:\A\bc")));
+        assert!(!keys_overlap(&k(r"C:\A\b.txt"), &k(r"C:\A\c.txt")));
+    }
+
+    #[test]
+    fn blockers_include_newer_overlap_and_opaque() {
+        // 0: a→b、1: 無関係な改名、2: b の移動（0 を塞ぐ）、3: Opaque（0〜2 を塞ぐ）、4: 無関係。
+        let stack = vec![
+            at(1, rename(r"C:\w\a", r"C:\w\b")),
+            at(2, rename(r"C:\w\x", r"C:\w\y")),
+            at(3, mv(r"C:\w\b", r"C:\w\sub\b")),
+            at(4, OperationRecord::Opaque { op_type: 0 }),
+            at(5, rename(r"C:\w\p", r"C:\w\q")),
+        ];
+        let blockers = undo_blockers(&stack);
+        assert_eq!(blockers[0], vec![2, 3]);
+        assert_eq!(blockers[1], vec![3]);
+        assert_eq!(blockers[2], vec![3]);
+        assert!(blockers[3].is_empty(), "Opaque 自身は判定しない");
+        assert!(blockers[4].is_empty());
+    }
+
+    #[test]
+    fn plan_requires_blockers_selected_and_orders_newest_first() {
+        let stack = vec![
+            at(1, rename(r"C:\w\a", r"C:\w\b")),
+            at(2, rename(r"C:\w\x", r"C:\w\y")),
+            at(3, mv(r"C:\w\b", r"C:\w\sub\b")),
+        ];
+        // 途中の無関係な段は単独で取り消せる。
+        assert_eq!(plan_selective_undo(&stack, &[2]), Ok(vec![2]));
+        // 阻害元を選ばずに古い段だけは不可。
+        assert_eq!(
+            plan_selective_undo(&stack, &[1]),
+            Err(SelectiveBlock::BlockedBy { id: 1, by: 3 })
+        );
+        // 阻害元も選べば、新しい順に並ぶ。
+        assert_eq!(plan_selective_undo(&stack, &[1, 3]), Ok(vec![3, 1]));
+        assert_eq!(
+            plan_selective_undo(&stack, &[9]),
+            Err(SelectiveBlock::Missing)
+        );
+        assert_eq!(plan_selective_undo(&stack, &[]), Err(SelectiveBlock::Missing));
+    }
+
+    #[test]
+    fn plan_rejects_opaque_blocker_even_when_selected() {
+        let stack = vec![
+            at(1, rename(r"C:\w\a", r"C:\w\b")),
+            at(2, OperationRecord::Opaque { op_type: 0 }),
+        ];
+        assert_eq!(
+            plan_selective_undo(&stack, &[1]),
+            Err(SelectiveBlock::BlockedBy { id: 1, by: 2 })
+        );
+        assert_eq!(
+            plan_selective_undo(&stack, &[1, 2]),
+            Err(SelectiveBlock::NotReversible { id: 2 })
+        );
+    }
+
+    #[test]
+    fn op_type_maps_every_record_kind() {
+        // `get_operation_name` が「操作(n)」へ落ちない種別を返すこと。網羅は `op_type` の
+        // `match` がコンパイル時に保証する。ここでは代表が既知の値を返すかだけを見る。
+        assert_eq!(rename(r"C:\a", r"C:\b").op_type(), file_op::RENAME);
+        assert_eq!(mv(r"C:\a", r"C:\d\a").op_type(), file_op::MOVE_ITEMS);
+        assert_eq!(OperationRecord::Opaque { op_type: 7 }.op_type(), 7);
+    }
+}
