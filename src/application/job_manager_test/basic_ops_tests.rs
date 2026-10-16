@@ -1329,9 +1329,23 @@ fn run_update_timestamps_named(
     names: Vec<String>,
     cancel_at: Option<usize>,
 ) -> (Result<(), AppError>, Vec<PathBuf>, bool) {
+    let (result, applied, clean, _) =
+        run_update_timestamps_with_progress(fs, paths, names, cancel_at);
+    (result, applied, clean)
+}
+
+/// [`run_update_timestamps_named`] に加え、進捗報告が受けた `current_item_name` を順に返す（#2674）。
+fn run_update_timestamps_with_progress(
+    fs: &Arc<MockFileSystem>,
+    paths: &[&PathBuf],
+    names: Vec<String>,
+    cancel_at: Option<usize>,
+) -> (Result<(), AppError>, Vec<PathBuf>, bool, Vec<String>) {
     let token = std::sync::atomic::AtomicBool::new(cancel_at == Some(0));
     let reports = std::sync::atomic::AtomicUsize::new(0);
-    let record = |_info: ProgressInfo| {
+    let progress_names = std::sync::Mutex::new(Vec::new());
+    let record = |info: ProgressInfo| {
+        progress_names.lock().unwrap().push(info.current_item_name);
         let n = reports.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if Some(n) == cancel_at {
             token.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1366,7 +1380,8 @@ fn run_update_timestamps_named(
         .map(|u| u.items.iter().map(|(_, d)| d.clone()).collect())
         .unwrap_or_default();
     let clean = undo.as_ref().is_some_and(|u| u.clean);
-    (result, applied, clean)
+    drop(undo);
+    (result, applied, clean, progress_names.into_inner().unwrap())
 }
 
 /// 失敗した項目だけを名指しし、他の項目は名前に入れない（#2672）。
@@ -1493,6 +1508,23 @@ fn update_timestamps_names_failure_by_display_name_not_flat_id() {
         }
         other => panic!("TimestampsNotChanged を期待: {other:?}"),
     }
+}
+
+/// 進捗ダイアログの項目名も投入側が運んだ表示名で出す（#2674）。`report_item_progress(path)`
+/// へ退行すると `file_name` 由来の file id（`1AbCdEf`）が出る。
+#[test]
+fn update_timestamps_progress_shows_display_name_not_flat_id() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let a = PathBuf::from("gdrive://1AbCdEf");
+    let b = PathBuf::from("gdrive://2XyZ");
+    let (result, _, _, progress) = run_update_timestamps_with_progress(
+        &fs,
+        &[&a, &b],
+        vec!["report.txt".to_string(), "memo.txt".to_string()],
+        None,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(progress, vec!["report.txt", "memo.txt"]);
 }
 
 /// 接続そのものを失ったら残りは試さず、変更できなかった項目に含める（#2672）。続行すると

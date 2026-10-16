@@ -826,7 +826,9 @@ fn drive_letter_of(path: &std::path::Path) -> Option<[u8; 2]> {
     }
 }
 
-/// 件数ベースのジョブ（属性/タイムスタンプ一括変更）の進捗を 1 件分通知する（#939）。
+/// 件数ベースのジョブ（属性一括変更・ブロック解除）の進捗を 1 件分通知する（#939）。
+/// どちらもローカル FS 限定でフラット ID パスが来ない。クラウドへ届くジョブは
+/// [`report_named_item_progress`] を使う（#2674）。
 ///
 /// 進捗を通知しないと進捗ダイアログ（＝キャンセルボタン）が生成されず、大量件数を中断できない。
 /// バイト量は扱わないため 0 のままとし、件数のみで進捗を表す。
@@ -3848,7 +3850,8 @@ impl FileJob for UpdateTimestampsJob {
                 cancelled = true;
                 break;
             }
-            report_item_progress(ctx, total, i, path);
+            // 進捗も失敗通知と同じ表示名で出す（フラット ID のクラウドでは file_name が ID）（#2674）。
+            report_named_item_progress(ctx, total, i, name_of(i, path));
             match w.update_timestamps(path, ts.created, ts.modified, ts.accessed, self.hwnd) {
                 Ok(()) => applied.push(path.clone()),
                 Err(e) => {
