@@ -10,7 +10,8 @@
 //! - 読み取り専用ファイルは書き込みアクセスで開けないことがあるため、`C` / `E` を変えるときは
 //!   先頭で `R` を外し、最後の `SetAttrs(new)` で戻す。
 //! - `EncryptFileW` は圧縮済みファイルを自分で解凍してから暗号化するので、圧縮解除は挟まない。
-//! - 非対応のボリューム（FAT / SMB 等）や Windows Home の暗号化は
+//! - 圧縮に対応しないボリューム（FAT / exFAT / ReFS、圧縮を報告しない共有先など）や
+//!   Windows Home の暗号化は
 //!   `ERROR_INVALID_FUNCTION`(1) / `ERROR_NOT_SUPPORTED`(50) で失敗する → [`AppError::Unsupported`]。
 
 use crate::domain::error::AppError;
@@ -20,7 +21,8 @@ use windows::Win32::Storage::FileSystem::{
     COMPRESSION_FORMAT_DEFAULT, COMPRESSION_FORMAT_NONE, CreateFileW, DecryptFileW, EncryptFileW,
     FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SetFileAttributesW,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW,
+    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, SetFileAttributesW,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::FSCTL_SET_COMPRESSION;
@@ -168,20 +170,44 @@ fn run_step(path_wide: &[u16], step: Step) -> Result<(), AppError> {
     }
 }
 
-/// `cur` から `new` へ属性を変える。途中で失敗したら、先頭で `R` を外していた場合に限り
-/// best-effort で `cur` へ戻して元のエラーを返す。
+/// `cur` から `new` へ属性を変える。途中で失敗したら best-effort で `cur` へ戻し
+/// （[`rollback`]）、元のエラーを返す。
 pub(super) fn apply(path_wide: &[u16], cur: u32, new: u32) -> Result<(), AppError> {
     let steps = plan_steps(cur, new)?;
-    let cleared_readonly = steps.len() > 1 && cur & READONLY != 0;
+    let multi_step = steps.len() > 1;
     for step in steps {
         if let Err(e) = run_step(path_wide, step) {
-            if cleared_readonly {
-                let _ = run_step(path_wide, Step::SetAttrs(cur));
+            if multi_step {
+                rollback(path_wide, cur);
             }
             return Err(e);
         }
     }
     Ok(())
+}
+
+/// 途中で止まった項目を `cur` へ戻す（best-effort）。
+///
+/// 外した `R` だけでなく、**済ませた C / E の変換も戻す**。暗号化済みの項目へ圧縮を付ける手順は
+/// `Decrypt → Compress` で、圧縮できないボリューム（クラスタ 4KB 超の NTFS 等）では復号だけが
+/// 済んで止まる。ジョブはこの項目を「適用できた分」に数えないので Undo にも載らず、戻さなければ
+/// 利用者が「非対応」の通知しか見ないまま**平文で残る**。
+///
+/// 戻す手順は済んだ手順を裏返して組むのではなく、**実際の属性を読み直して [`plan_steps`] に
+/// 組ませる**——`EncryptFileW` が黙って圧縮を解くような副作用まで裏返しの表に持たずに済む。
+fn rollback(path_wide: &[u16], cur: u32) {
+    let now = unsafe { GetFileAttributesW(PCWSTR(path_wide.as_ptr())) };
+    if now == INVALID_FILE_ATTRIBUTES {
+        return;
+    }
+    let Ok(steps) = plan_steps(now, cur) else {
+        return;
+    };
+    for step in steps {
+        if run_step(path_wide, step).is_err() {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -223,6 +249,19 @@ mod tests {
                 Step::Compress(true),
                 Step::SetAttrs(COMPRESSED)
             ]
+        );
+    }
+
+    /// 戻しは [`plan_steps`] に「止まった時点の実属性 → 元の属性」を組ませる。復号だけ済んで
+    /// 圧縮で止まった項目（R 付き）は、R を外したまま再暗号化して最後に R を戻す。
+    #[test]
+    fn rollback_plan_after_decrypt_reencrypts() {
+        let cur = R | A | ENCRYPTED;
+        // 先頭で R を外し、復号まで済んだ状態。
+        let now = A;
+        assert_eq!(
+            plan_steps(now, cur).unwrap(),
+            vec![Step::Encrypt, Step::SetAttrs(cur)]
         );
     }
 

@@ -121,6 +121,52 @@ fn exclusive_partner(id: i32) -> Option<i32> {
     }
 }
 
+/// 圧縮・暗号化の連動で、相方を「解除」へ倒したときの控え（#1464）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ForcedPartner {
+    /// 倒した側（相方）の ID。
+    id: i32,
+    /// 倒す前の状態（`BST_*`）。
+    previous: usize,
+}
+
+/// 圧縮・暗号化のどちらか（`id`）がクリックされた直後の連動を決める（純粋関数, #1464）。
+///
+/// - `id` が「付与」になったら、相方を「解除」へ倒し、倒す前の状態を控える。
+/// - `id` が「付与」でなくなったら、自分が倒した相方を控えの状態へ**戻す**。戻さないと、圧縮を
+///   一度付与して取りやめただけで暗号化が「解除」のまま残り、OK で暗号化済みの項目を復号する
+///   ——利用者は暗号化に触っていない。
+/// - 倒された側を利用者が自分で触ったら、控えは捨てる（以後はその選択が優先）。
+///
+/// 戻り値は `(新しい控え, 相方へ設定する状態)`。相方を変えないなら後者は `None`。
+fn exclusive_transition(
+    forced: Option<ForcedPartner>,
+    id: i32,
+    id_state: usize,
+    partner: i32,
+    partner_state: usize,
+) -> (Option<ForcedPartner>, Option<usize>) {
+    let forced = forced.filter(|f| f.id != id);
+    if id_state == BST_CHECKED {
+        let previous = match forced {
+            // 既に倒してある相方の控えは、最初に倒す前の状態のまま引き継ぐ。
+            Some(f) if f.id == partner => f.previous,
+            _ => partner_state,
+        };
+        return (
+            Some(ForcedPartner {
+                id: partner,
+                previous,
+            }),
+            Some(BST_UNCHECKED),
+        );
+    }
+    match forced {
+        Some(f) if f.id == partner => (None, Some(f.previous)),
+        other => (other, None),
+    }
+}
+
 fn label_of(id: i32) -> String {
     match id {
         ID_CHK_READONLY => crate::fl!("dialog-property-readonly"),
@@ -143,6 +189,8 @@ struct DialogState {
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
+    /// 圧縮・暗号化の連動で倒した相方の控え（[`exclusive_transition`]）。
+    forced: Option<ForcedPartner>,
 }
 
 impl DialogState {
@@ -211,19 +259,24 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
         if let Some(partner) = exclusive_partner(id) {
-            // 圧縮と暗号化は同時に付けられない。片方が「付与」になったら相方を「解除」へ倒す
-            // （#1464）。表示を合わせるだけで、結果は OK 時に `AttributeChange::exclusive` で揃える。
-            let checked = unsafe { GetDlgItem(Some(window), id) }.is_ok_and(|chk| {
-                (unsafe { SendMessageW(chk, BM_GETCHECK, None, None).0 }) as usize == BST_CHECKED
-            });
-            if checked && let Ok(other) = unsafe { GetDlgItem(Some(window), partner) } {
+            // 圧縮と暗号化は同時に付けられない。片方が「付与」になったら相方を「解除」へ倒し、
+            // 取りやめたら戻す（#1464, [`exclusive_transition`]）。表示を合わせるだけで、結果は
+            // OK 時に `AttributeChange::exclusive` で揃える。
+            let state_of = |ctrl_id: i32| {
+                unsafe { GetDlgItem(Some(window), ctrl_id) }
+                    .map(|chk| unsafe { SendMessageW(chk, BM_GETCHECK, None, None).0 } as usize)
+            };
+            let (Ok(id_state), Ok(partner_state)) = (state_of(id), state_of(partner)) else {
+                return LRESULT(0);
+            };
+            let (forced, set_partner) =
+                exclusive_transition(self.forced, id, id_state, partner, partner_state);
+            self.forced = forced;
+            if let Some(new_state) = set_partner
+                && let Ok(other) = unsafe { GetDlgItem(Some(window), partner) }
+            {
                 unsafe {
-                    SendMessageW(
-                        other,
-                        BM_SETCHECK,
-                        Some(WPARAM(BST_UNCHECKED)),
-                        Some(LPARAM(0)),
-                    );
+                    SendMessageW(other, BM_SETCHECK, Some(WPARAM(new_state)), Some(LPARAM(0)));
                 }
             }
             return LRESULT(0);
@@ -363,6 +416,7 @@ impl PropertyDialog {
             h_font,
             owned_font: None,
             dpi,
+            forced: None,
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
@@ -444,6 +498,57 @@ mod tests {
                 assert_eq!(exclusive_partner(id), None, "id {id}");
             }
         }
+    }
+
+    const IND: usize = BST_INDETERMINATE;
+    const ON: usize = BST_CHECKED;
+    const OFF: usize = BST_UNCHECKED;
+    const CMP: i32 = ID_CHK_COMPRESSED;
+    const ENC: i32 = ID_CHK_ENCRYPTED;
+
+    /// 圧縮を付与→相方を解除へ倒して控える→取りやめ（中間）で相方を元へ戻す。戻さないと、
+    /// 圧縮を試しただけで暗号化が「解除」のまま残り、OK で暗号化済みの項目を復号する。
+    #[test]
+    fn exclusive_transition_restores_partner_when_withdrawn() {
+        let (forced, set) = exclusive_transition(None, CMP, ON, ENC, IND);
+        assert_eq!(set, Some(OFF));
+        assert_eq!(
+            forced,
+            Some(ForcedPartner {
+                id: ENC,
+                previous: IND
+            })
+        );
+        let (forced, set) = exclusive_transition(forced, CMP, IND, ENC, OFF);
+        assert_eq!(set, Some(IND), "倒す前の「変更しない」へ戻る");
+        assert_eq!(forced, None);
+    }
+
+    /// 倒された側を利用者が自分で触ったら、その選択を優先して以後は戻さない。
+    #[test]
+    fn exclusive_transition_forgets_when_partner_touched() {
+        let (forced, _) = exclusive_transition(None, CMP, ON, ENC, IND);
+        // 利用者が暗号化（倒された側）を付与へ → 圧縮を解除へ倒し、控えは圧縮側へ移る。
+        let (forced, set) = exclusive_transition(forced, ENC, ON, CMP, ON);
+        assert_eq!(set, Some(OFF));
+        assert_eq!(
+            forced,
+            Some(ForcedPartner {
+                id: CMP,
+                previous: ON
+            })
+        );
+        // 暗号化を取りやめると、圧縮は直前の「付与」へ戻る。
+        let (forced, set) = exclusive_transition(forced, ENC, IND, CMP, OFF);
+        assert_eq!(set, Some(ON));
+        assert_eq!(forced, None);
+    }
+
+    /// 付与でない状態へのクリックで、倒していない相方には触れない。
+    #[test]
+    fn exclusive_transition_leaves_untouched_partner() {
+        assert_eq!(exclusive_transition(None, CMP, OFF, ENC, IND), (None, None));
+        assert_eq!(exclusive_transition(None, ENC, IND, CMP, ON), (None, None));
     }
 
     /// 7 つのチェックボックスが別々の属性ビットを担う（取り違えると別属性を書き換える）。

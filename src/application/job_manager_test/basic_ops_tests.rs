@@ -580,6 +580,30 @@ fn test_request_change_attributes() {
     assert!(completions[0].1.is_ok());
 }
 
+/// ジョブは entry の mask をそのまま FS へ渡す（#1464）。mask を落として `set_attributes`
+/// （ローカルでは全ビット＝`u32::MAX` 扱い）へ退行すると、一覧の古い値で圧縮・暗号化を
+/// 巻き戻す。既存テストは `u32::MAX` しか渡さないので、ここだけがその退行を捕まえる。
+#[test]
+fn test_request_change_attributes_passes_mask() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    service.request_change_attributes(
+        vec![(a.clone(), 0x2, 0x2), (b.clone(), 0x800, 0x4800)],
+        fs.clone(),
+    );
+
+    notifier.wait_for_completion(file_op::CHANGE_ATTRIBUTES);
+
+    assert_eq!(
+        *fs.attribute_masks.lock().unwrap(),
+        vec![(a, 0x2), (b, 0x4800)]
+    );
+}
+
 #[test]
 fn test_request_change_attributes_multi() {
     // 複数対象を 1 ジョブで処理し、各パスへ set_attributes が呼ばれる（#939）。
