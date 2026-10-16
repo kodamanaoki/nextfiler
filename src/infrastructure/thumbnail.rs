@@ -85,9 +85,9 @@ const ARCHIVE_READ_POLL: std::time::Duration = std::time::Duration::from_millis(
 /// 待ち手をアイコンへ落とさない）。待ち手は次のリーダーで読み直す。取り消されたリーダー自身の
 /// 要求は「読み中」を下ろすのと同じロックで外すので、次の一括読みには入らない（#2670）。
 ///
-/// 要求は取り消しフラグを持たないので、一括読みを組むリーダーは**他の要求の**取り消しを見られない。
-/// 条件変数で寝ている間に取り消された待ち手は、起きて自分を外すまで（通知か最大
-/// [`ARCHIVE_READ_POLL`]）次の一括読みに入りうる（無駄読みで、結果の取り違えは無い）。
+/// 要求は待ち手の取り消しフラグ（[`CancelRef`]）を持ち、一括読みを組むリーダーは取り消し済みの
+/// 要求を除く。条件変数で寝ている間に取り消された待ち手が、起きて自分を外す前に次の一括読みに
+/// 入ることはない（#2679）。一括読みを組んだ後に取り消された要求は読む（結果は捨てる）。
 struct ArchiveReadCoordinator {
     state: std::sync::Mutex<CoordinatorState>,
     changed: std::sync::Condvar,
@@ -115,6 +115,45 @@ struct PendingRead {
     path: std::path::PathBuf,
     /// 上限。一括読みは 1 つの上限で読むので、上限の違う要求は同じ一括読みに混ぜない。
     limit: u64,
+    /// 要求した待ち手の取り消し。一括読みを組むときに取り消し済みの要求を除く（#2679）。
+    cancel: CancelRef,
+}
+
+/// 待ち手の取り消しフラグ（`&AtomicBool`）を、`static` の窓口の待ち行列に載せるための借用の写し。
+///
+/// フラグはジョブの `cancellation_token` で `RoleResolver::resolve_cancellable` から借用で
+/// 届くので、`'static` の待ち行列には参照のまま置けない。`Arc` 化は application 層の
+/// `JobContext` とトレイトへ波及するため、寿命は次の不変条件で担保する（#2679）:
+///
+/// - 写しは [`ArchiveReadCoordinator::read`] の中で `pending` に入り、`read` から戻る前に必ず
+///   窓口のロックの中で外れる（`wait_for` の戻り口の `retain` か、panic の巻き戻しも含む
+///   [`Registration`] の `Drop`）。
+/// - 読むのは窓口のロックを持ち、写しが `pending` に載っている間だけ（[`Self::is_set`]）。
+///
+/// 載っている間は要求したスレッドがまだ `read` の中にいて、`cancel` の借用は生きている。
+struct CancelRef(std::ptr::NonNull<std::sync::atomic::AtomicBool>);
+
+// SAFETY: 指す先は `AtomicBool`（`Sync`）で、別スレッドから読んでよい。寿命は型の doc の不変条件
+// （`pending` に載っている間だけ、窓口のロックの中で読む）で担保する。
+//
+// 要求元: `static ARCHIVE_READS` の `Mutex<CoordinatorState>: Sync`（`CoordinatorState: Send` が要る）。
+// `NonNull` は自動では `Send` にならない。許可リストは `tests/unsafe_send_sync_test.rs`。
+unsafe impl Send for CancelRef {}
+
+impl CancelRef {
+    fn new(cancel: &std::sync::atomic::AtomicBool) -> Self {
+        Self(std::ptr::NonNull::from(cancel))
+    }
+
+    /// 取り消されているか。
+    ///
+    /// # Safety
+    ///
+    /// 窓口のロックを持ち、この写しを持つ要求が `pending` に載っている間だけ呼ぶこと。
+    unsafe fn is_set(&self) -> bool {
+        // SAFETY: 呼び出し側の約束により、要求したスレッドは `read` の中にいて借用が生きている。
+        unsafe { self.0.as_ref() }.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// 要求の登録を、どの経路で抜けても外す。
@@ -196,6 +235,7 @@ impl ArchiveReadCoordinator {
                 fs: fs.clone(),
                 path: path.to_path_buf(),
                 limit,
+                cancel: CancelRef::new(cancel),
             });
             ticket
         };
@@ -235,6 +275,9 @@ impl ArchiveReadCoordinator {
                         std::sync::Arc::ptr_eq(&p.fs, fs)
                             && p.limit == limit
                             && !state.done.contains_key(&p.ticket)
+                            // 寝ている間に取り消された待ち手の要求は読まない（#2679）。
+                            // SAFETY: ロックを持ち、`p` は `pending` に載っている。
+                            && !unsafe { p.cancel.is_set() }
                     })
                     .map(|p| (p.ticket, p.path.clone()))
                     .collect();
@@ -962,8 +1005,8 @@ mod tests {
 
     /// 待っている間に取り消された要求は、リーダーの読みが終わるのを待たずに抜け、抜けた後の一括読み
     /// の対象には入らない。取り消しを見ずに条件変数で待ち続けると、関門を開けるまで抜けずに落ちる。
-    /// 寝ている間に取り消され、抜ける前に次の一括読みが組まれる窓はこのテストの対象外（構造体の
-    /// doc を参照）。
+    /// 寝ている間に取り消され、抜ける前に次の一括読みが組まれる窓は
+    /// `coordinator_batch_skips_waiter_cancelled_while_asleep` が見る。
     #[test]
     fn coordinator_cancelled_waiter_leaves_without_read() {
         let coordinator = ArchiveReadCoordinator::new();
@@ -1003,6 +1046,54 @@ mod tests {
         });
         assert_eq!(*fs.batches.lock().unwrap(), vec![vec!["a".to_string()]]);
         assert!(coordinator.lock().pending.is_empty());
+    }
+
+    /// 待ち手のスレッドを走らせずに、条件変数で寝ている待ち手の要求を登録する。
+    fn register_sleeping(
+        coordinator: &ArchiveReadCoordinator,
+        fs: &Arc<dyn FileSystem>,
+        path: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> u64 {
+        let mut state = coordinator.lock();
+        let ticket = state.next_ticket;
+        state.next_ticket += 1;
+        state.pending.push(PendingRead {
+            ticket,
+            fs: fs.clone(),
+            path: path.into(),
+            limit: 16,
+            cancel: CancelRef::new(cancel),
+        });
+        ticket
+    }
+
+    /// 条件変数で寝ている間に取り消された待ち手の要求は、その待ち手が起きて自分を外す前に組まれた
+    /// 一括読みにも入らない（#2679）。起床順はスレッドでは決められないので、「登録済み・取り消し
+    /// 済み・まだ起きていない」状態を直に作る。取り消しで除かないと一括読みに `"b"` が混ざって
+    /// 落ち、取り消されていない `"d"` まで除くと欠けて落ちる。
+    #[test]
+    fn coordinator_batch_skips_waiter_cancelled_while_asleep() {
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let not_cancelled = std::sync::atomic::AtomicBool::new(false);
+        let coordinator = ArchiveReadCoordinator::new();
+        let (fs, open, _started) = batch_fs();
+        open.send(()).unwrap();
+        let dyn_fs: Arc<dyn FileSystem> = fs.clone();
+        let asleep = register_sleeping(&coordinator, &dyn_fs, "b", &cancelled);
+        let control = register_sleeping(&coordinator, &dyn_fs, "d", &not_cancelled);
+        let result = coordinator.read(&dyn_fs, std::path::Path::new("c"), 16, &not_cancelled);
+        assert_eq!(result.unwrap(), b"c");
+        let mut batches = fs.batches.lock().unwrap().clone();
+        batches.iter_mut().for_each(|b| b.sort());
+        assert_eq!(batches, vec![vec!["c".to_string(), "d".to_string()]]);
+        let mut state = coordinator.lock();
+        // 寝ている待ち手の登録はリーダーが外さない（起きた待ち手が自分で外す）。
+        assert!(state.pending.iter().any(|p| p.ticket == asleep));
+        assert!(!state.done.contains_key(&asleep));
+        assert!(state.done.contains_key(&control));
+        state.pending.clear();
+        state.done.clear();
     }
 
     /// リーダーが取り消されても、待ち手は失敗（＝アイコン）にならず、次のリーダーで読み直して
