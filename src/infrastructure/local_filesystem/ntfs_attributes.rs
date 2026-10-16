@@ -37,6 +37,8 @@ const REPARSE_POINT: u32 = FILE_ATTRIBUTE_REPARSE_POINT.0;
 const ERROR_INVALID_FUNCTION: u32 = 1;
 /// `ERROR_NOT_SUPPORTED`。暗号化に対応しない SKU / ボリュームが返す。
 const ERROR_NOT_SUPPORTED: u32 = 50;
+/// `ERROR_ACCESS_DENIED`。`DecryptFileW` が鍵の無い項目・書き込み拒否で返す（#2668）。
+const ERROR_ACCESS_DENIED: u32 = 5;
 
 /// [`plan_steps`] が返す 1 手。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +120,16 @@ fn map_windows_error(e: windows::core::Error) -> AppError {
     }
 }
 
+/// `DecryptFileW` の失敗の写像（#2668）。アクセス拒否は他ユーザーの EFS 鍵が無い場合に
+/// 届くので、`WriteAccessDenied`（管理者権限の案内）へ変わる `Io(5)` ではなく専用の型にする。
+fn map_decrypt_error(e: windows::core::Error) -> AppError {
+    if win32_code_of(&e) == Some(ERROR_ACCESS_DENIED) {
+        AppError::DecryptKeyUnavailable
+    } else {
+        map_windows_error(e)
+    }
+}
+
 fn set_compression(path_wide: &[u16], compress: bool) -> Result<(), AppError> {
     // FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES 相当。
     let access = GENERIC_READ.0 | GENERIC_WRITE.0;
@@ -164,7 +176,7 @@ fn run_step(path_wide: &[u16], step: Step) -> Result<(), AppError> {
     match step {
         Step::SetAttrs(a) => unsafe { SetFileAttributesW(pcw, FILE_FLAGS_AND_ATTRIBUTES(a)) }
             .map_err(|e| AppError::Io(e.into())),
-        Step::Decrypt => unsafe { DecryptFileW(pcw, None) }.map_err(map_windows_error),
+        Step::Decrypt => unsafe { DecryptFileW(pcw, None) }.map_err(map_decrypt_error),
         Step::Encrypt => unsafe { EncryptFileW(pcw) }.map_err(map_windows_error),
         Step::Compress(on) => set_compression(path_wide, on),
     }
@@ -367,6 +379,25 @@ mod tests {
         // 別 facility で下位 16 bit が 50 のもの（FACILITY_ITF）は Win32 コードとみなさない。
         assert!(matches!(
             map_windows_error(err(0x8004_0032)),
+            AppError::Io(_)
+        ));
+    }
+
+    /// 復号のアクセス拒否だけが専用の型になる（#2668）。それ以外は通常の写像のまま。
+    #[test]
+    fn map_decrypt_error_separates_access_denied() {
+        use windows::core::{Error, HRESULT};
+        let err = |hr: u32| Error::from(HRESULT(hr as i32));
+        assert!(matches!(
+            map_decrypt_error(err(0x8007_0005)),
+            AppError::DecryptKeyUnavailable
+        ));
+        assert!(matches!(
+            map_decrypt_error(err(0x8007_0032)),
+            AppError::Unsupported
+        ));
+        assert!(matches!(
+            map_decrypt_error(err(0x8007_0020)),
             AppError::Io(_)
         ));
     }
