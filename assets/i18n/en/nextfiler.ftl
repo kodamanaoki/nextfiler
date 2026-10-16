@@ -29,6 +29,7 @@ toast-no-registered-folders = No registered folders
 toast-readonly-location = This location is read-only
 toast-synthetic-view-not-writable = Cannot create or duplicate items in search results or tag views
 toast-duplicate-parent-unknown = Cannot duplicate: the parent folder of some items could not be determined
+toast-duplicate-invalid-count = Cannot read the number of copies: "{$count}" (enter a whole number from 1 to {$max})
 toast-transfer-masked-into-self = A folder with the held filter applied cannot be transferred into itself or its subfolders
 toast-transfer-excluded-into-self = A folder cannot be copied or moved with exclusions into itself or its subfolders
 toast-rename-pinned = Pinned items cannot be renamed
@@ -955,6 +956,7 @@ group-pages-many = 11–100 pages
 group-pages-lots = 101+ pages
 
 op-duplicate-title = Duplicate
+op-duplicate-count-label = Copies
 # Operation nouns (error titles and the job history's kind column, #2020). The progressive forms live in progress-operation-*.
 op-apply-viewprops-title = Apply View Settings
 op-find-duplicates-title = Find Duplicates

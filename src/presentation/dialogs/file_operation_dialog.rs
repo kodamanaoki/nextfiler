@@ -324,7 +324,8 @@ enum ExtraShape {
     /// COMBOBOX。`editable` が真なら `CBS_DROPDOWN`（候補以外も手で打てる）。
     Combo { editable: bool },
     /// 単一行の EDIT。`password` が真なら伏せ字（#1650）、偽なら素の入力欄（#1473 の名前行）。
-    Edit { password: bool },
+    /// `numeric` が真なら数字だけを受け付ける（`ES_NUMBER`。#2677 の複製数）。
+    Edit { password: bool, numeric: bool },
     /// チェックボックス（#1412）。**文字は自分で描く**ので左のラベル列を使わず、行の幅を
     /// まるごと使う（`BS_AUTOCHECKBOX` は `needs_own_label` が偽＝ボタン自身がテキストを持つ、
     /// [`dialog_theme`](crate::presentation::dialogs::dialog_theme) の規約）。
@@ -447,6 +448,12 @@ enum ExtraRowKind {
     /// ので別の変種にしてある。初期値は設定 `[file_operations] verify_after_move`。
     /// Shift+Enter の意味づけは持たない。
     VerifyBeforeSourceDelete(bool),
+    /// 複製数（#2677）。数字だけの EDIT。初期値は `1`。
+    ///
+    /// この行を持たせるのは単一項目の複製の名前入力（`show_duplicate`）だけ。値は打たれた
+    /// 文字列のまま返し、範囲の検証（`parse_duplicate_count`）は呼び出し側が行う。Shift+Enter の
+    /// 意味づけは持たない。
+    CopyCount(String),
 }
 
 /// 「種類」コンボの候補（#1342）。`LinkMode` からフラグを外したもの——相対パスは別のチェック
@@ -487,6 +494,7 @@ impl ExtraRowKind {
             Self::RelativeLink(_) => "op-link-relative",
             Self::VerifyAfterCopy(_) => "op-transfer-verify",
             Self::VerifyBeforeSourceDelete(_) => "op-transfer-verify-move",
+            Self::CopyCount(_) => "op-duplicate-count-label",
         }
     }
 
@@ -497,8 +505,18 @@ impl ExtraRowKind {
                 ExtraShape::Combo { editable: false }
             }
             Self::Size { .. } => ExtraShape::Combo { editable: true },
-            Self::Password(_) => ExtraShape::Edit { password: true },
-            Self::DestName(_) => ExtraShape::Edit { password: false },
+            Self::Password(_) => ExtraShape::Edit {
+                password: true,
+                numeric: false,
+            },
+            Self::DestName(_) => ExtraShape::Edit {
+                password: false,
+                numeric: false,
+            },
+            Self::CopyCount(_) => ExtraShape::Edit {
+                password: false,
+                numeric: true,
+            },
             Self::MoveSelection(_)
             | Self::SkipSingleRoot(_)
             | Self::EnterCreatedDir(_)
@@ -531,6 +549,7 @@ impl ExtraRowKind {
                 .collect(),
             Self::Password(_)
             | Self::DestName(_)
+            | Self::CopyCount(_)
             | Self::MoveSelection(_)
             | Self::SkipSingleRoot(_)
             | Self::EnterCreatedDir(_)
@@ -558,6 +577,7 @@ impl ExtraRowKind {
             Self::Size { .. }
             | Self::Password(_)
             | Self::DestName(_)
+            | Self::CopyCount(_)
             | Self::MoveSelection(_)
             | Self::SkipSingleRoot(_)
             | Self::EnterCreatedDir(_)
@@ -583,7 +603,7 @@ impl ExtraRowKind {
             | Self::VerifyAfterCopy(_)
             | Self::VerifyBeforeSourceDelete(_) => None,
             Self::Size { text, .. } => Some(text),
-            Self::Password(text) | Self::DestName(text) => Some(text),
+            Self::Password(text) | Self::DestName(text) | Self::CopyCount(text) => Some(text),
         }
     }
 
@@ -602,6 +622,7 @@ impl ExtraRowKind {
             | Self::Size { .. }
             | Self::Password(_)
             | Self::DestName(_)
+            | Self::CopyCount(_)
             | Self::ConflictPolicy(_)
             | Self::LinkMode(_) => None,
         }
@@ -640,7 +661,7 @@ impl ExtraRowKind {
             }
             // 編集欄を持つ種別は、候補を選んでも手で打っても文字列が最新の値。
             Self::Size { text, .. } => *text = DialogState::get_edit_text(control),
-            Self::Password(text) | Self::DestName(text) => {
+            Self::Password(text) | Self::DestName(text) | Self::CopyCount(text) => {
                 *text = DialogState::get_edit_text(control)
             }
             Self::MoveSelection(checked)
@@ -721,6 +742,22 @@ fn create_dir_rows(
     rows
 }
 
+/// 複製の名前入力が載せる任意行（#2677 の複製数）。読み取りは [`duplicate_count_value`]。
+fn duplicate_rows() -> Vec<ExtraRowKind> {
+    vec![ExtraRowKind::CopyCount("1".to_string())]
+}
+
+/// 確定した任意行から複製数欄の文字列を取り出す（[`duplicate_rows`] の対）。
+fn duplicate_count_value(extra: Vec<ExtraRowKind>) -> String {
+    extra
+        .into_iter()
+        .find_map(|kind| match kind {
+            ExtraRowKind::CopyCount(text) => Some(text),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 /// 圧縮ダイアログが載せる任意行（#866 の形式 / #1454 の圧縮レベル / #1650 のパスワード /
 /// #1478 の個別圧縮）。
 ///
@@ -777,6 +814,7 @@ fn compress_choice(name: String, extra: Vec<ExtraRowKind>) -> CompressChoice {
             | ExtraRowKind::EnterCreatedDir(_)
             | ExtraRowKind::ConflictPolicy(_)
             | ExtraRowKind::DestName(_)
+            | ExtraRowKind::CopyCount(_)
             | ExtraRowKind::LinkMode(_)
             | ExtraRowKind::RelativeLink(_)
             | ExtraRowKind::VerifyAfterCopy(_)
@@ -1598,12 +1636,17 @@ impl DialogState {
             }
             // `ES_AUTOHSCROLL` が無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（#985）。
             // パスワードも名前も表示幅より長くなりうるため必須。
-            ExtraShape::Edit { password } => {
+            ExtraShape::Edit { password, numeric } => {
                 let mut style = WS_CHILD
                     | WS_VISIBLE
                     | WINDOW_STYLE(windows::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32);
                 if *password {
                     style |= WINDOW_STYLE(ES_PASSWORD as u32);
+                }
+                // 数字以外の打鍵を EDIT 自身が拒む（貼り付けは通るので、値の検証は呼び出し側）。
+                if *numeric {
+                    style |=
+                        WINDOW_STYLE(windows::Win32::UI::WindowsAndMessaging::ES_NUMBER as u32);
                 }
                 builder
                     .class(windows::core::w!("EDIT"))
@@ -2383,6 +2426,30 @@ impl FileOperationDialog {
             }))
     }
 
+    /// 複製数の欄付きで表示する（単一項目の複製専用、#2677）。
+    ///
+    /// 戻り値は「入力された名前」と「複製数欄の文字列」の組。文字列のまま返すのは分割サイズ
+    /// （[`show_with_size`](Self::show_with_size)）と同じ理由で、解釈できない値の扱い（トーストで
+    /// 知らせる）は呼び出し側の責任。
+    pub fn show_duplicate(
+        &self,
+        title: &str,
+        initial_name: &str,
+        history: Vec<String>,
+        h_font: HFONT,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        Ok(self
+            .show_inner(
+                title,
+                initial_name,
+                history,
+                h_font,
+                duplicate_rows(),
+                false,
+            )?
+            .map(|(name, extra)| (name, duplicate_count_value(extra))))
+    }
+
     /// 分割サイズのコンボ付きで表示する（分割専用、#868）。
     ///
     /// 戻り値は「入力されたパートの基底名」と「サイズ欄の文字列」の組。文字列のまま返すのは、
@@ -3013,7 +3080,10 @@ mod tests {
         let password = ExtraRowKind::Password("hunter2".to_string());
         assert!(matches!(
             password.shape(),
-            ExtraShape::Edit { password: true }
+            ExtraShape::Edit {
+                password: true,
+                numeric: false
+            }
         ));
         assert_eq!(password.initial_text(), Some("hunter2"));
         assert_eq!(password.initial_index(), None);
@@ -3327,8 +3397,20 @@ mod tests {
     #[test]
     fn only_the_checkbox_row_spans_the_label_column() {
         assert!(ExtraShape::Combo { editable: false }.has_label());
-        assert!(ExtraShape::Edit { password: true }.has_label());
-        assert!(ExtraShape::Edit { password: false }.has_label());
+        assert!(
+            ExtraShape::Edit {
+                password: true,
+                numeric: false
+            }
+            .has_label()
+        );
+        assert!(
+            ExtraShape::Edit {
+                password: false,
+                numeric: false
+            }
+            .has_label()
+        );
         assert!(!ExtraShape::Checkbox.has_label());
 
         for dpi in [96, 144] {
@@ -3340,13 +3422,19 @@ mod tests {
 
             let (px, _, _, _) = DialogState::extra_control_rect(
                 0,
-                &ExtraShape::Edit { password: true },
+                &ExtraShape::Edit {
+                    password: true,
+                    numeric: false,
+                },
                 dpi as u32,
             );
             assert!(px > cx, "ラベルを持つ行はラベル列のぶん右から始まる");
             let (nx, _, _, _) = DialogState::extra_control_rect(
                 0,
-                &ExtraShape::Edit { password: false },
+                &ExtraShape::Edit {
+                    password: false,
+                    numeric: false,
+                },
                 dpi as u32,
             );
             assert_eq!(nx, px, "名前の行は伏せ字かどうかに関わらず同じ矩形");
@@ -3398,11 +3486,19 @@ mod tests {
             EXTRA_COMBO_DROPPED_H
         );
         assert_eq!(
-            ExtraShape::Edit { password: true }.create_h(),
+            ExtraShape::Edit {
+                password: true,
+                numeric: false
+            }
+            .create_h(),
             EXTRA_CONTROL_H
         );
         assert_eq!(
-            ExtraShape::Edit { password: false }.create_h(),
+            ExtraShape::Edit {
+                password: false,
+                numeric: false
+            }
+            .create_h(),
             EXTRA_CONTROL_H
         );
     }
@@ -3437,7 +3533,13 @@ mod tests {
         );
 
         let name = ExtraRowKind::DestName("a.txt".to_string());
-        assert!(matches!(name.shape(), ExtraShape::Edit { password: false }));
+        assert!(matches!(
+            name.shape(),
+            ExtraShape::Edit {
+                password: false,
+                numeric: false
+            }
+        ));
         assert_eq!(name.initial_text(), Some("a.txt"));
         assert_eq!(name.initial_index(), None);
         assert_eq!(name.initial_check(), None);
@@ -3544,6 +3646,34 @@ mod tests {
             Some(UnattendedPolicy::KeepBoth),
             "名前の行が前に並んでも衝突時の値は引ける"
         );
+    }
+
+    #[test]
+    fn duplicate_rows_are_a_numeric_count_edit_starting_at_one() {
+        // #2677: 複製の名前入力が載せるのは複製数の 1 行だけ。数字だけの EDIT で、ラベルを持ち、
+        // 初期値は 1（触らずに確定すれば従来どおり 1 個）。読み取りは打たれた文字列のまま。
+        // 落ちる条件: 行数がずれる、数字の制限が外れる、初期値が 1 でない、読み戻しが別の行を拾う。
+        let rows = duplicate_rows();
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(
+            rows[0].shape(),
+            ExtraShape::Edit {
+                password: false,
+                numeric: true
+            }
+        ));
+        assert!(rows[0].shape().has_label());
+        assert_eq!(rows[0].text_key(), "op-duplicate-count-label");
+        assert_eq!(rows[0].initial_text(), Some("1"));
+        assert_eq!(rows[0].initial_check(), None);
+        assert_eq!(
+            duplicate_count_value(vec![
+                ExtraRowKind::DestName("x".to_string()),
+                ExtraRowKind::CopyCount("12".to_string()),
+            ]),
+            "12"
+        );
+        assert_eq!(duplicate_count_value(Vec::new()), "");
     }
 
     /// リンク作成の宛先入力は「種類」コンボと「相対パスで作成」チェックの 2 行固定（#1342）。

@@ -419,6 +419,82 @@ fn the_next_step_waits_for_a_job_outside_the_ledger() {
     assert_eq!(count(&calls), 2, "ジョブの完了後に 2 歩目が走っていない");
 }
 
+/// 複製数を指定した複製（#2677）は、名前入力を確定すると連番の名前解決を**汎用経路の記帳を
+/// 通らずに**投入する。それを列へ知らせないと、確定したのに配送の前後で何も起きていない
+/// ように見え、キャンセル扱いで後続のステップが止まる（PR #2693 レビュー P2）。対照として、
+/// 名前入力を閉じたときは従来どおり止まること。
+///
+/// ステップの起点は 1 歩目（`select-all`）にして、そのステップの中で名前解決の結果の配送を
+/// 製品と同じ関数で起こす（`a_confirmation_cancelled_after_a_job_still_stops_the_sequence` と同じ形）。
+#[test]
+fn a_duplicate_series_confirmed_in_a_step_continues_the_sequence() {
+    for (confirm, desc) in [(true, "複製数 3 で確定"), (false, "名前入力を閉じた")] {
+        let (mut setup, dialogs) = setup_with_dialogs();
+        let (notifier, _rx) = setup.attach_job_manager_capturing();
+        let calls = seed(&mut setup);
+        let count = |calls: &Calls| {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| *c == "select_all(true)")
+                .count()
+        };
+        start(&mut setup, &["select-all", "select-all"]);
+        advance(&mut setup);
+        assert_eq!(count(&calls), 1, "{desc}: 1 歩目が走っていない");
+
+        dialogs.push_input_result(confirm.then(|| "a~1.txt".to_string()));
+        dialogs
+            .duplicate_count_results
+            .lock()
+            .unwrap()
+            .push_back("3".to_string());
+        let job_id = JobId::from_raw(1_000_000);
+        setup.state.ui.in_flight_duplicate_name = Some((0, job_id));
+        let payload = crate::application::job_manager::DuplicateNameResolvedPayload {
+            job_id,
+            pane_index: 0,
+            view_id: setup.state.ui.pane_manager.panes[0].active_tab().view_id,
+            items: vec![crate::application::job_manager::DuplicateItem {
+                source: std::path::PathBuf::from("C:\\a.txt"),
+                display_name: "a.txt".to_string(),
+                new_name: "a~1.txt".to_string(),
+                dest_dir: VirtualPath::from_physical(std::path::PathBuf::from("C:\\")),
+            }],
+            fs: setup.fs.clone(),
+            approved_listing: None,
+        };
+        with_modal_pump(&mut setup.state, |s, w| {
+            FileOperationController::handle_duplicate_name_resolved(s, w, payload)
+        });
+        assert_eq!(
+            dialogs.input_calls.lock().unwrap().len(),
+            1,
+            "{desc}: 名前入力が開いていない"
+        );
+
+        if confirm {
+            notifier.wait_for_completion(file_op::RESOLVE_DUPLICATE_NAME);
+            drain_jobs(&setup);
+            finish_listings(&mut setup);
+            advance(&mut setup);
+            assert_eq!(
+                count(&calls),
+                2,
+                "{desc}: 確定して連番の解決を起こしたのに止まった"
+            );
+        } else {
+            advance(&mut setup);
+            assert!(
+                setup.state.ui.command_sequence.is_none(),
+                "{desc}: 列が残った"
+            );
+            assert_eq!(count(&calls), 1, "{desc}: 閉じたのに次のステップが走った");
+        }
+    }
+}
+
 /// `steps` を持つ登録は、ユーザーコマンドの入口（`run_entry`）から列として始まる。
 #[test]
 fn run_entry_starts_a_sequence_for_a_steps_entry() {

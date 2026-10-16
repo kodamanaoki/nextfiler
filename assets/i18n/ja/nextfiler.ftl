@@ -29,6 +29,7 @@ toast-no-registered-folders = 登録フォルダーがありません
 toast-readonly-location = この場所は読み取り専用です
 toast-synthetic-view-not-writable = 検索結果やタグの一覧には作成・複製できません
 toast-duplicate-parent-unknown = 親フォルダーを特定できない項目があるため複製できません
+toast-duplicate-invalid-count = 複製数を解釈できません: 「{$count}」（1〜{$max} の整数で指定してください）
 toast-transfer-masked-into-self = マスクを適用したフォルダーは、そのフォルダー自身やその中へは転送できません
 toast-transfer-excluded-into-self = 除外パターンを付けたフォルダーは、そのフォルダー自身やその中へは転送できません
 toast-rename-pinned = ピン留めは改名できません
@@ -952,6 +953,7 @@ group-pages-many = 11〜100 ページ
 group-pages-lots = 101 ページ以上
 
 op-duplicate-title = 複製
+op-duplicate-count-label = 複製数
 # 操作の名詞（エラーの題名・ジョブ履歴の種別。#2020）。進行形は progress-operation-* が持つ。
 op-apply-viewprops-title = 表示設定の適用
 op-find-duplicates-title = 重複ファイルの検索

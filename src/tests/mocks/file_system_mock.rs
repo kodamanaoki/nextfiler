@@ -1897,6 +1897,12 @@ impl WritableFileSystem for MockFileSystem {
         if let Some(err) = self.errors.lock().unwrap().get(src) {
             return (None, Err(AppError::Unknown(err.clone().into())));
         }
+        // 生成先（`join_child(dest_dir, new_name)`）に仕込んだ失敗（#2677）。同じ複製元から
+        // 作る連番の**途中の 1 個だけ**を失敗させるために、複製元とは別に引く。
+        let dest = crate::domain::fs_boundary_path::join_child(dest_dir, new_name);
+        if let Some(err) = self.errors.lock().unwrap().get(&dest) {
+            return (None, Err(AppError::Unknown(err.clone().into())));
+        }
 
         if *self.should_fail.lock().unwrap() {
             return (

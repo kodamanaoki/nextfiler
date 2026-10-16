@@ -661,31 +661,55 @@ fn create_dirs_facts(
 /// を記録する。1 件も作れていなければ実変更が無いので `None`（記録自体を積まない）——空の
 /// レコードを積むと `Z` が「取り消せません」で 1 段消費し、その手前の操作へ届かなくなる。
 ///
-/// 突き合わせのキーを `source` にするのは、生成物のパスが FS 境界形の合成である一方、複製元は
-/// 投入した値がそのまま返ってくるため。同じ項目を 2 回選ぶことはできない（一覧の選択なので
-/// `source` は一意）。WindowState を介さない純粋ロジック。
+/// 突き合わせは [`duplicate_actuals`]（`source` の出現順）。WindowState を介さない純粋ロジック。
 fn build_duplicate_record(
     pd: PendingDuplicate,
     undo_info: Option<TransferUndoInfo>,
 ) -> Option<OperationRecord> {
     let created: Vec<(PathBuf, PathBuf)> = undo_info.map(|i| i.items).unwrap_or_default();
+    let actuals = duplicate_actuals(pd.items.iter(), &created);
     let items: Vec<DuplicateRecordItem> = pd
         .items
         .into_iter()
-        .filter_map(|item| {
-            created
-                .iter()
-                .find(|(source, _)| *source == item.source)
-                .map(|(_, dest)| DuplicateRecordItem {
-                    item,
-                    created: dest.clone(),
-                })
+        .zip(actuals)
+        .filter_map(|(item, actual)| {
+            actual.map(|dest| DuplicateRecordItem {
+                item,
+                created: dest.clone(),
+            })
         })
         .collect();
     if items.is_empty() {
         return None;
     }
     Some(OperationRecord::Duplicate { fs: pd.fs, items })
+}
+
+/// 複製の項目ごとに、実績（`(複製元, 生成物)` の対）のどれが当たるかを返す（項目と同順・同数。
+/// 実績に現れない項目は `None`）。
+///
+/// キーを `source` にするのは、生成物のパスが FS 境界形の合成である一方、複製元は投入した値が
+/// そのまま返ってくるため。**同じ `source` が複数回現れる**（複製数を指定した連番, #2677）ので、
+/// `find` で最初の 1 件を引くと全部が 1 個目の生成物に結び付く——実績は 1 度使ったら消費し、
+/// 同じ `source` の項目と実績を**出現順に**対にする。これが正しいのは、`DuplicateJob` が連番の
+/// 1 つが失敗した時点でその `source` の残りを試さず、実績が項目列の先頭からの連続になるから。
+/// 前向きの確定・やり直しの分割・やり直しの着地の付け替えの 3 か所がこれを引く。
+fn duplicate_actuals<'a, 'i>(
+    items: impl IntoIterator<Item = &'i crate::application::job_manager::DuplicateItem>,
+    created: &'a [(PathBuf, PathBuf)],
+) -> Vec<Option<&'a PathBuf>> {
+    let mut used = vec![false; created.len()];
+    items
+        .into_iter()
+        .map(|item| {
+            let hit = created
+                .iter()
+                .enumerate()
+                .position(|(i, (source, _))| !used[i] && *source == item.source)?;
+            used[hit] = true;
+            Some(&created[hit].1)
+        })
+        .collect()
 }
 
 /// リンク作成の投入時に保持し、完了通知の `TransferUndoInfo`（実際に作れた `(出所, 生成した
@@ -1770,10 +1794,12 @@ fn duplicate_landing_tops(
     items: &[DuplicateRecordItem],
     info: &TransferUndoInfo,
 ) -> Vec<(String, String)> {
+    let actuals = duplicate_actuals(items.iter().map(|i| &i.item), &info.items);
     items
         .iter()
-        .filter_map(|i| {
-            let (_, actual) = info.items.iter().find(|(src, _)| *src == i.item.source)?;
+        .zip(actuals)
+        .filter_map(|(i, actual)| {
+            let actual = actual?;
             if *actual == i.created {
                 return None;
             }
@@ -1936,9 +1962,13 @@ fn split_history_outcome(
             OperationRecord::Link { .. } => return split_link_undo(entry, info),
             // 生成物をごみ箱へ送る Undo（#2492）。削除ジョブは失敗しても消えた項目を
             // `deleted_paths`（渡したパスのまま）に載せるので、送れた分と残りに分ける。
-            OperationRecord::Duplicate { .. } => {
+            OperationRecord::Duplicate { items, .. } => {
                 let trashed = trashed_set(info);
-                return split_duplicate(entry, |i| trashed.contains(i.created.as_path()));
+                let done = items
+                    .iter()
+                    .map(|i| trashed.contains(i.created.as_path()))
+                    .collect();
+                return split_duplicate(entry, done);
             }
             OperationRecord::CreateDirs { .. } => return split_create_dirs_undo(entry, info),
             OperationRecord::Shortcut { .. } => return split_shortcut_undo(entry, info),
@@ -1957,12 +1987,15 @@ fn split_history_outcome(
         return HistoryOutcome::Whole;
     }
     if let (false, Some(info)) = (undo, info)
-        && let OperationRecord::Duplicate { .. } = &entry.record
+        && let OperationRecord::Duplicate { items, .. } = &entry.record
     {
         // 作り直せた項目は実績に `source` が現れる（[`build_duplicate_record`] と同じ見方）。
-        return split_duplicate(entry, |i| {
-            info.items.iter().any(|(src, _)| *src == i.item.source)
-        });
+        // 連番（#2677）では同じ `source` が並ぶので、出現順で対にする（[`duplicate_actuals`]）。
+        let done = duplicate_actuals(items.iter().map(|i| &i.item), &info.items)
+            .into_iter()
+            .map(|actual| actual.is_some())
+            .collect();
+        return split_duplicate(entry, done);
     }
     // コピーのやり直し（#2513）も、作り直せた宛先を Undo 側へ、残りを Redo 側へ分ける。全体を
     // Redo 側へ戻すと、作り直した宛先がどの記録にも載らず取り消せない。
@@ -2546,15 +2579,22 @@ fn trashed_set(info: &TransferUndoInfo) -> std::collections::HashSet<&Path> {
 /// 振り分ける（Redo では計画上の着地。付け替えは分けた後に [`history_tag_changes`] が行う）。
 /// どの項目にも属さない変更は `rest` へ寄せる——`done` へ寄せると、済まなかった項目の宛先に
 /// タグが当たりうる。
-fn split_duplicate(
-    entry: &HistoryEntry,
-    is_done: impl Fn(&DuplicateRecordItem) -> bool,
-) -> HistoryOutcome {
+///
+/// 済んだかどうかは項目と同順の `is_done` で受け取る。述語（項目 → 真偽）にしないのは、連番
+/// （#2677）では同じ `source` の項目が並び、項目の中身だけでは実績のどれに当たるかが決まらない
+/// ため（[`duplicate_actuals`]）。
+fn split_duplicate(entry: &HistoryEntry, is_done: Vec<bool>) -> HistoryOutcome {
     let OperationRecord::Duplicate { fs, items } = &entry.record else {
         return HistoryOutcome::Unchanged;
     };
-    let (done, rest): (Vec<DuplicateRecordItem>, Vec<DuplicateRecordItem>) =
-        items.iter().cloned().partition(|i| is_done(i));
+    let mut done: Vec<DuplicateRecordItem> = Vec::new();
+    let mut rest: Vec<DuplicateRecordItem> = Vec::new();
+    for (item, is_done) in items
+        .iter()
+        .zip(is_done.into_iter().chain(std::iter::repeat(false)))
+    {
+        if is_done { &mut done } else { &mut rest }.push(item.clone());
+    }
     if done.is_empty() {
         return HistoryOutcome::Unchanged;
     }
@@ -8916,6 +8956,100 @@ mod tests {
             dup_created(&s.redo_stack[0].record).len(),
             2,
             "何も作れなければ記録の全体を Redo 側へ戻す"
+        );
+    }
+
+    /// 1 つの複製元から作った連番（#2677）。
+    fn series_dup_items() -> Vec<DuplicateRecordItem> {
+        vec![
+            dup_record_item("C:\\dir\\a.txt", "a~1.txt", "C:\\dir\\a~1.txt"),
+            dup_record_item("C:\\dir\\a.txt", "a~2.txt", "C:\\dir\\a~2.txt"),
+            dup_record_item("C:\\dir\\a.txt", "a~3.txt", "C:\\dir\\a~3.txt"),
+        ]
+    }
+
+    /// #2677: 同じ複製元から作った連番は、実績と**出現順に**対にする。`source` の `find` で最初の
+    /// 1 件を引くと、3 件とも 1 個目の生成物に結び付き、`Z` が同じものを 3 回消しに行く。
+    /// 連番は失敗した時点で残りを作らない（`DuplicateJob`）ので、実績は先頭からの連続になる。
+    #[test]
+    fn duplicate_record_pairs_copies_of_one_source_in_order() {
+        let pending = PendingDuplicate {
+            fs: local_with(vec![]),
+            items: vec![
+                dup_item("C:\\dir\\a.txt", "a~1.txt"),
+                dup_item("C:\\dir\\a.txt", "a~2.txt"),
+                dup_item("C:\\dir\\a.txt", "a~3.txt"),
+            ],
+        };
+        let info = dup_undo_info(&[
+            ("C:\\dir\\a.txt", "C:\\dir\\a~1.txt"),
+            ("C:\\dir\\a.txt", "C:\\dir\\a~2.txt"),
+        ]);
+        let record = build_duplicate_record(pending, Some(info)).expect("実績があれば記録する");
+        assert_eq!(
+            dup_created(&record),
+            vec![
+                ("a~1.txt".to_string(), PathBuf::from("C:\\dir\\a~1.txt")),
+                ("a~2.txt".to_string(), PathBuf::from("C:\\dir\\a~2.txt")),
+            ],
+            "作れた 2 個を、それぞれの名前と生成物の組で記録すること"
+        );
+    }
+
+    /// #2677: 連番のやり直しが途中で失敗したら、作り直せた先頭側を Undo 側へ、残りを Redo 側へ
+    /// 分ける。済みの判定を `source` の有無で行うと、1 個でも作れれば 3 個とも「済み」になり、
+    /// 作れなかった `a~3` がどの記録からも消える。
+    #[test]
+    fn a_partially_failed_series_redo_splits_by_occurrence() {
+        let record = OperationRecord::Duplicate {
+            fs: local_with(vec![]),
+            items: series_dup_items(),
+        };
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending
+            .insert(id, JobHistoryContext::Redo(record.clone().into()));
+        s.apply_completion(
+            id,
+            false,
+            Some(dup_undo_info(&[
+                ("C:\\dir\\a.txt", "C:\\dir\\a~1.txt"),
+                ("C:\\dir\\a.txt", "C:\\dir\\a~2.txt"),
+            ])),
+            vec![],
+        );
+        assert_eq!(
+            dup_created(&s.undo_stack[0].record),
+            vec![
+                ("a~1.txt".to_string(), PathBuf::from("C:\\dir\\a~1.txt")),
+                ("a~2.txt".to_string(), PathBuf::from("C:\\dir\\a~2.txt")),
+            ]
+        );
+        assert_eq!(
+            dup_created(&s.redo_stack[0].record),
+            vec![("a~3.txt".to_string(), PathBuf::from("C:\\dir\\a~3.txt"))]
+        );
+    }
+
+    /// #2677: 連番のやり直しで 2 個目だけ一時名に着地したら、付け替えるのは 2 個目のキーだけ。
+    /// `source` の `find` だと全項目が 1 個目の実績（記録どおり）を見て、付け替えが起きない。
+    #[test]
+    fn series_redo_landing_tops_follow_each_copy() {
+        let items = series_dup_items();
+        let info = dup_undo_info(&[
+            ("C:\\dir\\a.txt", "C:\\dir\\a~1.txt"),
+            ("C:\\dir\\a.txt", "C:\\dir\\a~2.txt.nfdup-1-2"),
+            ("C:\\dir\\a.txt", "C:\\dir\\a~3.txt"),
+        ]);
+        let tops = duplicate_landing_tops(&items, &info);
+        assert_eq!(tops.len(), 1, "着地が違うのは 2 個目だけ: {tops:?}");
+        assert_eq!(
+            tops[0].0,
+            duplicate_top_key(&items[1], Path::new("C:\\dir\\a~2.txt")).unwrap()
+        );
+        assert_eq!(
+            tops[0].1,
+            duplicate_top_key(&items[1], Path::new("C:\\dir\\a~2.txt.nfdup-1-2")).unwrap()
         );
     }
 
