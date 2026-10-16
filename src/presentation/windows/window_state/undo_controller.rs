@@ -3752,8 +3752,7 @@ impl UndoState {
             JobHistoryContext::ForwardTransfer(pt) => {
                 if success {
                     // 実宛先から可逆なら Copy/Move、不可逆なら Opaque を積む（厳密逆順を維持）。
-                    self
-                        .push_undo(entry_with_spans(build_transfer_record(pt, undo_info)));
+                    self.push_undo(entry_with_spans(build_transfer_record(pt, undo_info)));
                     self.redo_stack.clear();
                 } else {
                     // 失敗でも実ファイルが部分的に変更されたか（完了済み項目／上書き／move 出所残存）。
@@ -3794,16 +3793,14 @@ impl UndoState {
                 // 届かなくなる。成功は実績の有無に関わらず積む——通知を載せない経路でも
                 // 操作は起きている。
                 if success || deleted_something(&undo_info) {
-                    self
-                        .push_undo(entry(build_delete_record(pd, undo_info)));
+                    self.push_undo(entry(build_delete_record(pd, undo_info)));
                     self.redo_stack.clear();
                 }
             }
             JobHistoryContext::ForwardCreateFile(pc) => {
                 if success {
                     // 実際に作られたパスから Create を確定して積む（実績が無ければ Opaque）。
-                    self
-                        .push_undo(entry(build_create_file_record(pc, undo_info)));
+                    self.push_undo(entry(build_create_file_record(pc, undo_info)));
                     self.redo_stack.clear();
                 }
             }
@@ -3927,8 +3924,7 @@ impl UndoState {
     /// `Opaque` として `undo_stack` に積む。これにより全操作が履歴に乗り、非可逆操作が
     /// 先頭にあるときの Undo は「何もしない」（厳密逆順を維持し、古い操作を飛び越えない）。
     fn record_opaque(&mut self, op_type: usize) {
-        self
-            .push_undo(OperationRecord::Opaque { op_type }.into());
+        self.push_undo(OperationRecord::Opaque { op_type }.into());
         // 新規前向き操作なので redo 系列を無効化する。
         self.redo_stack.clear();
     }

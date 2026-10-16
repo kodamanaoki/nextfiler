@@ -136,6 +136,7 @@ define_menu_ids! {
     IDM_EDIT_SELECT_ALL;
     IDM_EDIT_UNDO;
     IDM_EDIT_REDO;
+    IDM_EDIT_UNDO_HISTORY;
     IDM_VIEW_REFRESH;
     /// 自動更新（ディレクトリ監視）の一時停止をトグルする（#1375）。停止中は一覧もツリーも
     /// 外部変更を追わず、表示中フォルダーの存在確認も止まる。セッション限りで保存しない。
@@ -1394,6 +1395,7 @@ const MENUBAR: &[MenuSection] = &[
         items: &[
             MenuNode::Item(IDM_EDIT_UNDO),
             MenuNode::Item(IDM_EDIT_REDO),
+            MenuNode::Item(IDM_EDIT_UNDO_HISTORY),
             MenuNode::Separator,
             MenuNode::Item(IDM_EDIT_COPY),
             MenuNode::Item(IDM_EDIT_MOVE),

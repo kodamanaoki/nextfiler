@@ -2173,6 +2173,7 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::ShortcutHelp => ViewHandler::open_shortcut_help(hwnd),
             Kind::About => ViewHandler::open_about(hwnd),
             Kind::NotificationHistory => open_notification_history(hwnd, state_ptr),
+            Kind::UndoHistory => open_undo_history(hwnd, state_ptr),
             Kind::FileTypeSummary { all, selected } => {
                 open_file_type_summary(hwnd, state_ptr, *all, selected.map(|s| *s))
             }
@@ -2540,6 +2541,9 @@ unsafe fn open_notification_history(hwnd: HWND, state_ptr: *mut WindowState) {
     // 区間 2。借用は 1 つも生きていない。
     history_dialog::show(hwnd, rows, ui_font);
 }
+
+/// 取り消し履歴（#1463）。本体は M3 で書く。
+unsafe fn open_undo_history(_hwnd: HWND, _state_ptr: *mut WindowState) {}
 
 /// ジョブ一覧の現在の行を組む（#2019 / #2020）。
 ///

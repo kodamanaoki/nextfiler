@@ -233,7 +233,11 @@ mod tests {
         OperationRecord::Rename {
             fs: fs(),
             old_path: PathBuf::from(from),
-            old_name: Path::new(from).file_name().unwrap().to_string_lossy().into(),
+            old_name: Path::new(from)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into(),
             new_path: PathBuf::from(to),
             new_name: Path::new(to).file_name().unwrap().to_string_lossy().into(),
         }
@@ -302,7 +306,10 @@ mod tests {
             plan_selective_undo(&stack, &[9]),
             Err(SelectiveBlock::Missing)
         );
-        assert_eq!(plan_selective_undo(&stack, &[]), Err(SelectiveBlock::Missing));
+        assert_eq!(
+            plan_selective_undo(&stack, &[]),
+            Err(SelectiveBlock::Missing)
+        );
     }
 
     #[test]
