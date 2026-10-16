@@ -32,13 +32,13 @@ pub use jobs::{
     CopyDirTreeJob, CopyDirTreeOutcome, CopyJob, CreateDirJob, CreateDirsJob, CreateDirsOutcome,
     CreateFileJob, CreateFromTemplateJob, CreateLinksJob, CreateShortcutsJob, DeleteJob,
     DirTreeRoot, DuplicateJob, DuplicateNameResolveJob, DuplicateNameResolveRequest,
-    DuplicateReference, DuplicateScanJob, DuplicateScanRoot, ExportListJob, ExportOutcome,
-    ExportTarget, ExtractJob, FileHashJob, FileJob, FilteredDeleteScan, FilteredDeleteScanJob,
-    FolderSizeJob, InfoMetadataJob, JobContext, JobLane, JoinFilesJob, ListDirectoryJob,
-    MetadataScanJob, MetadataScanTarget, MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob,
-    RestoreItemsJob, RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob,
-    SplitFileJob, SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UnblockJob,
-    UndoLinksJob, UpdateTimestampsJob,
+    DuplicateReference, DuplicateScanJob, DuplicateScanRoot, DuplicateSeries, ExportListJob,
+    ExportOutcome, ExportTarget, ExtractJob, FileHashJob, FileJob, FilteredDeleteScan,
+    FilteredDeleteScanJob, FolderSizeJob, InfoMetadataJob, JobContext, JobLane, JoinFilesJob,
+    ListDirectoryJob, MetadataScanJob, MetadataScanTarget, MoveJob, PreviewJob, RenameJob,
+    RestoreAllItemsJob, RestoreItemsJob, RoleResolveJob, ShortcutResolveJob,
+    ShortcutResolveRequest, SortJob, SplitFileJob, SyncApplyJob, SyncScanJob, TreeExpansionJob,
+    TreeExpansionProducer, UnblockJob, UndoLinksJob, UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -908,6 +908,8 @@ pub struct DuplicateNameResolvedPayload {
     pub items: Vec<DuplicateItem>,
     /// 複製元と各項目の `dest_dir` が属する FS。
     pub fs: Arc<dyn FileSystem>,
+    /// 連番の解決結果（#2677）。名前ダイアログが承認を兼ねたので確認を重ねない。
+    pub pre_approved: bool,
 }
 
 /// テスト/ヘッドレス向けの no-op `DuplicateNameResolvedNotifier`。

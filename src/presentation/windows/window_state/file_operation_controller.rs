@@ -3664,6 +3664,7 @@ mod tests {
                 })
                 .collect(),
             fs,
+            pre_approved: false,
         }
     }
 

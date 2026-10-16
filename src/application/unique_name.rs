@@ -130,6 +130,42 @@ where
     resolved
 }
 
+/// 1 つの項目を `count` 個に複製するときの連番名を解決する（#2677）。
+///
+/// 1 個目は `first`（ダイアログで確定した名前）をそのまま使う。**存在判定はしない**——N=1 の
+/// 現行と同じく、既にあれば複製時に失敗する。ただし確保集合には最初から入れるので、2 個目以降は
+/// それを避ける。2 個目以降は `first` を基に [`resolve_duplicate_name`]（`~N` 規則）で、既存名
+/// （`exists`）と確保済みの名前を避けて次の空きを取る。`first=a~1.txt`・既存 `a~2.txt` なら
+/// `[a~1.txt, a~3.txt, a~4.txt]`、`first=b.txt` なら `[b.txt, b~1.txt, b~2.txt]`。
+///
+/// 確保集合は [`resolve_duplicate_names`] と同じく `equivalence` の `name_key` で畳む。
+/// `count == 0` は空、`count == 1` は `[first]`。**UI スレッドから呼んではいけない**のは同じ。
+pub fn resolve_series_duplicate_names<F>(
+    first: &str,
+    count: usize,
+    equivalence: NameEquivalence,
+    exists: F,
+) -> Vec<String>
+where
+    F: Fn(&str) -> bool,
+{
+    let mut reserved: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut resolved = Vec::with_capacity(count);
+    if count == 0 {
+        return resolved;
+    }
+    reserved.insert(equivalence.name_key(first));
+    resolved.push(first.to_string());
+    while resolved.len() < count {
+        let name = resolve_duplicate_name(first, |n| {
+            reserved.contains(&equivalence.name_key(n)) || exists(n)
+        });
+        reserved.insert(equivalence.name_key(&name));
+        resolved.push(name);
+    }
+    resolved
+}
+
 /// フォルダー `dir` 直下に名前 `name` が既に存在するかを、FS 能力に応じて判定する。
 ///
 /// フラットID系クラウド(Box/GD)は合成パスが有効な id にならず `exists` が常に false を返すため、
@@ -251,6 +287,51 @@ mod tests {
                 .any(|e| equivalence.name_key(e) == equivalence.name_key(n))
         });
         assert_eq!(resolved, vec!["foo~2.txt", "FOO~3.txt"]);
+    }
+
+    /// #2677: 既存名を避け、1 個目は `first` のまま。
+    #[test]
+    fn resolve_series_duplicate_names_skips_existing() {
+        let existing: std::collections::HashSet<&str> = ["a~2.txt"].into_iter().collect();
+        let resolved = resolve_series_duplicate_names("a~1.txt", 3, NameEquivalence::Exact, |n| {
+            existing.contains(n)
+        });
+        assert_eq!(resolved, vec!["a~1.txt", "a~3.txt", "a~4.txt"]);
+    }
+
+    /// #2677: 連番の付いていない名前を打ったときは `~1` から。
+    #[test]
+    fn resolve_series_duplicate_names_numbers_from_a_typed_base() {
+        let resolved =
+            resolve_series_duplicate_names("b.txt", 3, NameEquivalence::Exact, |_n| false);
+        assert_eq!(resolved, vec!["b.txt", "b~1.txt", "b~2.txt"]);
+    }
+
+    /// #2677: 既存名の照合も確保集合も `name_key` で畳む。確保集合を外すと 2 個目以降が
+    /// 同じ名前になって落ちる。
+    #[test]
+    fn resolve_series_duplicate_names_folds_reservations_by_equivalence() {
+        let equivalence = NameEquivalence::IgnoreCase;
+        let resolved = resolve_series_duplicate_names("A~1.txt", 3, equivalence, |n| {
+            equivalence.name_key(n) == "a~2.txt"
+        });
+        assert_eq!(resolved, vec!["A~1.txt", "A~3.txt", "A~4.txt"]);
+        let keys: std::collections::HashSet<String> =
+            resolved.iter().map(|n| equivalence.name_key(n)).collect();
+        assert_eq!(keys.len(), resolved.len());
+    }
+
+    /// #2677: 0 個は空、1 個は `first` だけ（存在判定もしない）。
+    #[test]
+    fn resolve_series_duplicate_names_count_one_is_first_only() {
+        assert!(
+            resolve_series_duplicate_names("a.txt", 0, NameEquivalence::Exact, |_n| true)
+                .is_empty()
+        );
+        assert_eq!(
+            resolve_series_duplicate_names("a.txt", 1, NameEquivalence::Exact, |_n| true),
+            vec!["a.txt"]
+        );
     }
 
     /// 分音記号だけが違う名前も Box では同じ名前（`IgnoreCaseAndAccents`）。

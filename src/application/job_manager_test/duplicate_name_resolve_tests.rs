@@ -86,6 +86,7 @@ fn run_job_multi_dest(
                 })
                 .collect(),
             fs,
+            series: None,
         },
         duplicate_name_notifier: notifier.clone(),
     };
@@ -121,6 +122,7 @@ fn resolves_next_free_name_on_hierarchical_fs() {
     let payloads = run_job(fs, "C:\\dir", "foo.txt", false);
     assert_eq!(payloads.len(), 1);
     assert_eq!(payloads[0].items.len(), 1);
+    assert!(!payloads[0].pre_approved, "通常モードは承認済みにしない");
     assert_eq!(payloads[0].items[0].new_name, "foo~2.txt");
     // 投入元の識別子と複製先はそのまま運ぶ（受信側の陳腐化判定と投入に要る）。
     assert_eq!(payloads[0].job_id, JobId::from_raw(7));
@@ -141,6 +143,62 @@ fn resolves_next_free_name_on_hierarchical_fs() {
 /// バッチ内で名前がぶつからないことも同時に見る——`foo.txt` と `foo~1.txt` はどちらも
 /// 実在するので、1 件ずつ独立に解決すると両方 `foo~2.txt` になる（採番の確保集合を外すと
 /// ここが赤になる）。
+#[test]
+fn series_mode_expands_one_item_into_count_names_and_is_pre_approved() {
+    use crate::application::job_manager::DuplicateSeries;
+    let fs = Arc::new(MockFileSystem::new(vec![
+        "C:\\dir\\a~1.txt",
+        "C:\\dir\\a~2.txt",
+    ]));
+    let notifier = Arc::new(CapturingNotifier::default());
+    let dest = crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from("C:\\dir"));
+    let job = DuplicateNameResolveJob {
+        request: DuplicateNameResolveRequest {
+            pane_index: 0,
+            view_id: ViewId(1),
+            items: vec![(
+                PathBuf::from("C:\\dir").join("a.txt"),
+                "a.txt".to_string(),
+                dest.clone(),
+            )],
+            fs,
+            series: Some(DuplicateSeries {
+                first_name: "a~1.txt".to_string(),
+                count: 3,
+            }),
+        },
+        duplicate_name_notifier: notifier.clone(),
+    };
+    let progress: &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) =
+        &noop_progress;
+    let ui = NoopJobUiDelegate;
+    let token = AtomicBool::new(false);
+    let ctx = JobContext {
+        job_id: JobId::from_raw(7),
+        progress,
+        cancellation_token: &token,
+        ui: &ui,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    assert!(job.execute(&ctx).is_ok());
+    let payloads = notifier.0.lock().unwrap();
+    assert_eq!(payloads.len(), 1);
+    assert!(payloads[0].pre_approved, "連番の結果は承認済み");
+    let names: Vec<&str> = payloads[0]
+        .items
+        .iter()
+        .map(|i| i.new_name.as_str())
+        .collect();
+    assert_eq!(names, vec!["a~1.txt", "a~3.txt", "a~4.txt"]);
+    for item in &payloads[0].items {
+        assert_eq!(item.source, PathBuf::from("C:\\dir").join("a.txt"));
+        assert_eq!(item.display_name, "a.txt");
+        assert_eq!(item.dest_dir, dest);
+    }
+}
+
 #[test]
 fn resolves_all_requested_names_in_order_without_collision() {
     let fs = Arc::new(MockFileSystem::new(vec![

@@ -7837,6 +7837,7 @@ impl FileOperationController {
             view_id,
             items,
             fs,
+            series: None,
         });
         state.ui.in_flight_duplicate_name = Some((active_idx, job_id));
     }

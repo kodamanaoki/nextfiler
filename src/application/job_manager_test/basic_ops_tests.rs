@@ -1750,6 +1750,57 @@ fn duplicate_job_keeps_going_after_a_failure_and_names_the_skipped() {
     );
 }
 
+/// #2677: 連番（同じ source が複数回現れるバッチ）では、その source の 1 件が失敗したら
+/// **その source の残りは試さず**、取りこぼしとして `new_name` で報告する。他の source は続行する。
+///
+/// モックは失敗を source 単位でしか仕込めないので、連番 `a` の**先頭**を失敗させる形で見る
+/// （`b` は先に成功し、実績は `b` の 1 件）。打ち切り規則を消すと `a~2` / `a~3` も試されて
+/// 呼び出しが 4 件になり落ちる。
+#[test]
+fn duplicate_job_stops_the_rest_of_a_series_after_a_failure() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_error(PathBuf::from("C:\\test\\a.txt"), "boom".to_string());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    service.request_duplicate_items(
+        vec![
+            dup_item("C:\\test\\b.txt", "b~1.txt"),
+            dup_item("C:\\test\\a.txt", "a~1.txt"),
+            dup_item("C:\\test\\a.txt", "a~2.txt"),
+            dup_item("C:\\test\\a.txt", "a~3.txt"),
+        ],
+        fs.clone(),
+        None,
+        Default::default(),
+    );
+    notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 2, "失敗した連番の残りは試さないこと");
+    assert!(
+        !calls.iter().any(
+            |c| matches!(c, CallLog::DuplicateItem(_, _, n) if n == "a~2.txt" || n == "a~3.txt")
+        )
+    );
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(
+        completions[0]
+            .1
+            .as_ref()
+            .expect_err("部分失敗は Err で返す"),
+        &crate::domain::error::AppError::ItemsNotTransferred(
+            "a~1.txt, a~2.txt, a~3.txt".to_string()
+        )
+        .to_string(),
+        "連番の取りこぼしは new_name で名指しすること"
+    );
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos[0].as_ref().expect("実績が載っていること");
+    assert_eq!(info.items.len(), 1);
+    assert_eq!(info.items[0].0, PathBuf::from("C:\\test\\b.txt"));
+}
+
 /// #2066: 中止の旗は項目の**内部**にも届く。1 件目の複製中に旗が立ったら 2 件目へ進まず、
 /// 作れた 1 件だけを実績に載せて `OperationCancelled` で終わること。
 ///
