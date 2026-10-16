@@ -272,6 +272,18 @@ mode = "system"
 # tray = true
 # hotkey = "Ctrl+Shift+F9"
 
+# --- 注意喚起（ジョブ完了・入力待ち、#2669）-------------------------------------
+# ファイル操作がすべて終わったとき、または上書きの確認や書庫のパスワードなど操作の途中で
+# 応答を待つときに、窓へ注意を向けさせます。どちらも既定はオフです。
+#
+# attention_flash_taskbar = true は、窓が前面に無いときタスクバーのボタンを点滅させます
+# （窓を前面にすると止まります）。
+# attention_restore_minimized = true は、窓が最小化されていたら元のサイズへ戻します。
+#
+# [file_operations]
+# attention_flash_taskbar = true
+# attention_restore_minimized = true
+
 # --- クラウドストレージの OAuth クライアント情報 ---------------------------
 # client_id は公開識別子のため平文で保存します。
 # client_secret / tenant_id（特定テナント GUID）/ 個人 URL 履歴は配布物に含めません。
