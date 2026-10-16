@@ -2668,10 +2668,9 @@ fn request_attention(
     state: &WindowState,
     reason: crate::presentation::windows::attention::AttentionReason,
 ) {
-    use crate::presentation::windows::attention::{self, AttentionReason};
-    use crate::presentation::windows::finish_action;
+    use crate::presentation::windows::{attention, finish_action};
 
-    if reason == AttentionReason::Settled && finish_action::window_busy(hwnd) {
+    if !attention::should_apply(reason, finish_action::window_busy(hwnd)) {
         return;
     }
     let config = state

@@ -71,8 +71,10 @@ pub enum Foreground {
 /// - `restore`: 最小化されていて、元に戻す設定がオン。戻し方は**アクティブにしない**
 ///   （[`apply`] の `SW_SHOWNOACTIVATE`。それでも前面へ来たら直前の前面窓へ返す）ので、
 ///   前面がどこでもキーボードフォーカスは動かない。
-/// - `flash`: 点滅の設定がオンで、前面がこの窓（とその owned 窓）でない。戻した窓は前面に
-///   来ないので、戻した後も点滅させる——利用者が気付く手掛かりは点滅のほうになる。
+/// - `flash`: 点滅の設定がオンで、前面がこの窓（とその owned 窓）でないか、**この窓が最小化
+///   されている**。最小化中の窓が前面扱いになっていても（スレッドのアクティブ窓のまま最小化
+///   された）、利用者には見えていないので知らせる。戻した窓は前面に来ないので、戻した後も
+///   点滅させる——利用者が気付く手掛かりは点滅のほうになる。
 pub fn decide(
     flash_enabled: bool,
     restore_enabled: bool,
@@ -81,7 +83,17 @@ pub fn decide(
 ) -> AttentionActions {
     AttentionActions {
         restore: restore_enabled && iconic,
-        flash: flash_enabled && foreground != Foreground::ThisWindow,
+        flash: flash_enabled && (foreground != Foreground::ThisWindow || iconic),
+    }
+}
+
+/// 配送先で適用するか。落ち着いた遷移からの投函は、配送までの間に次のジョブ（新規フォルダーへの
+/// 移動・列の次のステップ）が投入されて窓が再び処理中なら鳴らさない——そのジョブの完了で
+/// もう一度投函される。入力待ちは確かめずに鳴らす（ジョブは走っている最中なので処理中が正しい）。
+pub fn should_apply(reason: AttentionReason, window_busy: bool) -> bool {
+    match reason {
+        AttentionReason::Settled => !window_busy,
+        AttentionReason::WaitingForInput => true,
     }
 }
 
@@ -144,6 +156,9 @@ pub fn apply(window: HWND, config: &AppConfig, reason: AttentionReason) {
             // owner（最小化中の主窓）をアクティブにするので、ジョブの完了では毎回そうなる
             // （#2669 で `WM_ACTIVATE` のバックトレースから実測）。前面が移っていたら、
             // 直前の前面窓へ返す——いまはこのプロセスが前面なので `SetForegroundWindow` が通る。
+            // 入力待ちでは、ワーカーが作った確認ダイアログ（owner はこの窓）がこの間に前面を
+            // 取っていても返す。応答を待つダイアログでも、利用者が打っていた別の場所のキーを
+            // 横取りさせないほうを取る（気付く手掛かりは点滅）。
             if foreground != Foreground::ThisWindow && !fg.is_invalid() {
                 let now = GetForegroundWindow();
                 if now == window || GetAncestor(now, GA_ROOTOWNER) == window {
@@ -179,6 +194,27 @@ mod tests {
     #[test]
     fn nothing_happens_when_both_settings_are_off() {
         assert_eq!(decide(false, false, true, Elsewhere), actions(false, false));
+    }
+
+    /// スレッドのアクティブ窓のまま最小化された窓は前面扱いになるが、見えていないので点滅させる。
+    #[test]
+    fn a_minimized_window_is_flashed_even_if_it_is_the_foreground() {
+        assert_eq!(decide(true, true, true, ThisWindow), actions(true, true));
+    }
+
+    #[test]
+    fn a_settled_request_is_dropped_when_the_window_is_busy_again() {
+        assert!(should_apply(AttentionReason::Settled, false));
+        assert!(
+            !should_apply(AttentionReason::Settled, true),
+            "続けて投入されたジョブ・列の次のステップの前に鳴らした"
+        );
+    }
+
+    #[test]
+    fn a_waiting_request_is_applied_while_the_job_runs() {
+        assert!(should_apply(AttentionReason::WaitingForInput, true));
+        assert!(should_apply(AttentionReason::WaitingForInput, false));
     }
 
     #[test]
