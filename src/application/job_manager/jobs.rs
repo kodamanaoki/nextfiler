@@ -1900,6 +1900,40 @@ impl FileJob for BatchRenameJob {
     }
 }
 
+/// 一括変更ジョブ（属性・タイムスタンプ）の結末を 1 つのエラーへ畳む（#2668 / #2672）。
+///
+/// `wrap` は `(names, cause, mixed)` から集計エラーを作る。
+fn bulk_change_result(
+    single: bool,
+    mut failures: Vec<(PathBuf, AppError)>,
+    cancelled: bool,
+    wrap: fn(String, Arc<AppError>, bool) -> AppError,
+) -> Result<(), AppError> {
+    // 失敗を優先する。キャンセルで未処理の項目は利用者自身の操作の結果なので通知しない。
+    // 対象が 1 件なら、どの項目かは利用者に分かっているので包まず元のエラー（と元の重大度）を
+    // 返す。名前一覧が要るのは複数対象のときだけ。
+    if single && let Some((_, e)) = failures.pop() {
+        return Err(e);
+    }
+    if !failures.is_empty() {
+        // 原因の同一性は差し込み後の内容で比べる。`message_key` だけだと、OS のコードが違う
+        // `Io` どうし（消えた／使用中）が同じ原因として 1 つの文に畳まれる。
+        let first = failures[0].1.as_detail();
+        let mixed = failures.iter().any(|(_, e)| e.as_detail() != first);
+        let names = crate::domain::error::summarize_names(failures.iter().map(|(p, _)| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string())
+        }));
+        let cause = failures.remove(0).1;
+        return Err(wrap(names, Arc::new(cause), mixed));
+    }
+    if cancelled {
+        return Err(AppError::OperationCancelled);
+    }
+    Ok(())
+}
+
 /// 複数対象の属性を一括変更するジョブ（#939）。
 ///
 /// 各 `(パス, 属性値, mask)` は「そのパスの属性のうち `mask` のビットだけを属性値の値にする」。
@@ -1941,35 +1975,16 @@ impl FileJob for ChangeAttributesJob {
             }
         }
         write_applied_subset(ctx, applied, failures.is_empty() && !cancelled);
-        // 失敗を優先する。キャンセルで未処理の項目は利用者自身の操作の結果なので通知しない。
-        // 対象が 1 件なら、どの項目かは利用者に分かっているので包まず元のエラー（と元の重大度）を
-        // 返す。名前一覧が要るのは複数対象のときだけ。
-        if self.entries.len() == 1
-            && let Some((_, e)) = failures.pop()
-        {
-            return Err(e);
-        }
-        if !failures.is_empty() {
-            // 原因の同一性は差し込み後の内容で比べる。`message_key` だけだと、OS のコードが違う
-            // `Io` どうし（消えた／使用中）が同じ原因として 1 つの文に畳まれる。
-            let first = failures[0].1.as_detail();
-            let mixed = failures.iter().any(|(_, e)| e.as_detail() != first);
-            let names = crate::domain::error::summarize_names(failures.iter().map(|(p, _)| {
-                p.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| p.display().to_string())
-            }));
-            let cause = failures.remove(0).1;
-            return Err(AppError::AttributesNotChanged {
+        bulk_change_result(
+            self.entries.len() == 1,
+            failures,
+            cancelled,
+            |names, cause, mixed| AppError::AttributesNotChanged {
                 names,
-                cause: Arc::new(cause),
+                cause,
                 mixed,
-            });
-        }
-        if cancelled {
-            return Err(AppError::OperationCancelled);
-        }
-        Ok(())
+            },
+        )
     }
 }
 
@@ -3780,6 +3795,8 @@ impl FileJob for JoinFilesJob {
 /// 各 `(パス, FileTimestamps)` の `Some` の種別のみ設定し、`None` は据え置く。forward は全 entries
 /// が同一の日時（ダイアログで指定した一様値）を持ち、Undo は項目ごとの旧値を持つ。ジョブ側は
 /// どちらも「指定された値を書く」だけなので対称に扱える。
+///
+/// 失敗した項目は飛ばして続行し、集計して返す（#2672）。Undo は適用できた分だけ。
 pub struct UpdateTimestampsJob {
     pub entries: Vec<(PathBuf, FileTimestamps)>,
     pub fs: Arc<dyn FileSystem>,
@@ -3797,29 +3814,33 @@ impl FileJob for UpdateTimestampsJob {
         };
         let total = self.entries.len();
         let mut applied: Vec<PathBuf> = Vec::new();
-        let mut error = None;
+        let mut failures: Vec<(PathBuf, AppError)> = Vec::new();
+        let mut cancelled = false;
         for (i, (path, ts)) in self.entries.iter().enumerate() {
             if ctx
                 .cancellation_token
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
-                error = Some(AppError::OperationCancelled);
+                cancelled = true;
                 break;
             }
             report_item_progress(ctx, total, i, path);
             match w.update_timestamps(path, ts.created, ts.modified, ts.accessed, self.hwnd) {
                 Ok(()) => applied.push(path.clone()),
-                Err(e) => {
-                    error = Some(e);
-                    break;
-                }
+                Err(e) => failures.push((path.clone(), e)),
             }
         }
-        write_applied_subset(ctx, applied, error.is_none());
-        match error {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        write_applied_subset(ctx, applied, failures.is_empty() && !cancelled);
+        bulk_change_result(
+            self.entries.len() == 1,
+            failures,
+            cancelled,
+            |names, cause, mixed| AppError::TimestampsNotChanged {
+                names,
+                cause,
+                mixed,
+            },
+        )
     }
 }
 

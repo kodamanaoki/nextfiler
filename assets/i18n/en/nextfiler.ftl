@@ -1247,6 +1247,9 @@ error-items-not-transferred = These items were not transferred: {$names}
 # Partial failure of an attribute change (#2668). Several causes are possible, so only the first failure's cause is attached.
 error-attributes-not-changed = The attributes of these items were not changed: {$names}. Cause: {$cause}
 error-attributes-not-changed-mixed = The attributes of these items were not changed: {$names}. Cause of the first failure: {$cause}
+# Partial failure of a timestamp change (#2672). Several causes are possible, so only the first failure's cause is attached.
+error-timestamps-not-changed = The timestamps of these items were not changed: {$names}. Cause: {$cause}
+error-timestamps-not-changed-mixed = The timestamps of these items were not changed: {$names}. Cause of the first failure: {$cause}
 # Decryption failed with access denied (#2668). An ACL denial arrives with the same code, so the cause is not asserted.
 error-decrypt-key-unavailable = Cannot remove the encryption (compressing an encrypted item also requires removing it first). This account may not have the certificate (EFS key) of the user who encrypted the item, or write access is denied. Without the key, running as administrator does not help.
 # The transfer finished but the access-control adjustment did not (#1583). The opposite of the
