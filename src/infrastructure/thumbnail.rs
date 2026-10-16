@@ -267,7 +267,6 @@ impl ArchiveReadCoordinator {
                 return Err(cancelled_read());
             }
             if !state.reading {
-                state.reading = true;
                 let batch: Vec<(u64, std::path::PathBuf)> = state
                     .pending
                     .iter()
@@ -281,6 +280,12 @@ impl ArchiveReadCoordinator {
                     })
                     .map(|p| (p.ticket, p.path.clone()))
                     .collect();
+                // 自分の要求は上の判定の後に自分が取り消されたときだけ除かれる。空の一括読みで
+                // 書庫を開かず、ループ先頭の取り消しで抜ける。
+                if batch.is_empty() {
+                    continue;
+                }
+                state.reading = true;
                 drop(state);
                 let reading = ReadingGuard(self);
                 self.read_batch(fs.as_ref(), &batch, limit, cancel);
@@ -1049,6 +1054,9 @@ mod tests {
     }
 
     /// 待ち手のスレッドを走らせずに、条件変数で寝ている待ち手の要求を登録する。
+    ///
+    /// `read` を通らないので [`CancelRef`] の不変条件（`read` から戻る前に外れる）の外にある。
+    /// `cancel` は `coordinator` より長く生かし、登録はテストの末尾で自分で外すこと。
     fn register_sleeping(
         coordinator: &ArchiveReadCoordinator,
         fs: &Arc<dyn FileSystem>,
