@@ -115,6 +115,8 @@ impl AttrChangeItem {
 #[derive(Clone)]
 pub struct TimestampChangeItem {
     pub path: PathBuf,
+    /// 表示名（#2672）。失敗通知の項目名に使う。クラウドのフラット ID パスでは `file_name` が ID。
+    pub name: String,
     pub old: FileTimestamps,
     pub new: FileTimestamps,
 }
@@ -4253,7 +4255,8 @@ impl UndoController {
             // タイムスタンプ一括変更の Undo: 各項目を旧日時（変更した種別のみ）へ戻す（#939）。
             OperationRecord::UpdateTimestamps { fs, items } => {
                 let entries = items.iter().map(|i| (i.path.clone(), i.old)).collect();
-                jm.request_update_timestamps(entries, fs.clone(), hwnd)
+                let names = items.iter().map(|i| i.name.clone()).collect();
+                jm.request_update_timestamps(entries, names, fs.clone(), hwnd)
             }
             OperationRecord::Opaque { .. } => None,
         });
@@ -4422,7 +4425,8 @@ impl UndoController {
             // タイムスタンプ一括変更の Redo: 各項目を新日時（変更した種別のみ）へ設定する（#939）。
             OperationRecord::UpdateTimestamps { fs, items } => {
                 let entries = items.iter().map(|i| (i.path.clone(), i.new)).collect();
-                jm.request_update_timestamps(entries, fs.clone(), hwnd)
+                let names = items.iter().map(|i| i.name.clone()).collect();
+                jm.request_update_timestamps(entries, names, fs.clone(), hwnd)
             }
             OperationRecord::Opaque { .. } => None,
         });
@@ -12578,6 +12582,7 @@ mod tests {
     fn ts_item(path: &str, old: FileTimestamps, new: FileTimestamps) -> TimestampChangeItem {
         TimestampChangeItem {
             path: PathBuf::from(path),
+            name: path.to_string(),
             old,
             new,
         }

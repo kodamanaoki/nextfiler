@@ -1234,7 +1234,12 @@ fn test_request_update_timestamps_multi() {
         modified: Some(std::time::UNIX_EPOCH),
         ..Default::default()
     };
-    service.request_update_timestamps(vec![(a.clone(), ts), (b.clone(), ts)], fs.clone(), None);
+    service.request_update_timestamps(
+        vec![(a.clone(), ts), (b.clone(), ts)],
+        vec![],
+        fs.clone(),
+        None,
+    );
 
     notifier.wait_for_completion(file_op::UPDATE_TIMESTAMPS);
 
@@ -1254,7 +1259,7 @@ fn test_request_update_timestamps_multi() {
     // 空 entries はジョブを起こさない。
     assert!(
         service
-            .request_update_timestamps(vec![], fs.clone(), None)
+            .request_update_timestamps(vec![], vec![], fs.clone(), None)
             .is_none()
     );
 }
@@ -1280,6 +1285,7 @@ fn test_update_timestamps_partial_failure_reports_applied_subset() {
     };
     service.request_update_timestamps(
         vec![(a.clone(), ts), (b.clone(), ts), (c.clone(), ts)],
+        vec![],
         fs.clone(),
         None,
     );
@@ -1313,6 +1319,16 @@ fn run_update_timestamps(
     paths: &[&PathBuf],
     cancel_at: Option<usize>,
 ) -> (Result<(), AppError>, Vec<PathBuf>, bool) {
+    run_update_timestamps_named(fs, paths, vec![], cancel_at)
+}
+
+/// [`run_update_timestamps`] に表示名（投入側が運ぶ名前）を渡せる版。
+fn run_update_timestamps_named(
+    fs: &Arc<MockFileSystem>,
+    paths: &[&PathBuf],
+    names: Vec<String>,
+    cancel_at: Option<usize>,
+) -> (Result<(), AppError>, Vec<PathBuf>, bool) {
     let token = std::sync::atomic::AtomicBool::new(cancel_at == Some(0));
     let reports = std::sync::atomic::AtomicUsize::new(0);
     let record = |_info: ProgressInfo| {
@@ -1339,6 +1355,7 @@ fn run_update_timestamps(
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     let result = UpdateTimestampsJob {
         entries: paths.iter().map(|p| ((*p).clone(), ts)).collect(),
+        names,
         fs: fs_dyn,
         hwnd: None,
     }
@@ -1452,6 +1469,64 @@ fn update_timestamps_cancel_after_failure_reports_failure() {
         fs.get_calls(),
         vec![CallLog::UpdateTimestamps(a), CallLog::UpdateTimestamps(b)]
     );
+}
+
+/// クラウドのフラット ID パスでは `file_name` が ID になる。失敗通知には投入側が運んだ表示名を
+/// 出す（#2672）。`file_name` へ退行すると names に `1AbCdEf` が出る。
+#[test]
+fn update_timestamps_names_failure_by_display_name_not_flat_id() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let a = PathBuf::from("gdrive://1AbCdEf");
+    let b = PathBuf::from("gdrive://2XyZ");
+    fs.set_error(a.clone(), "boom".to_string());
+    let (result, _, _) = run_update_timestamps_named(
+        &fs,
+        &[&a, &b],
+        vec!["report.txt".to_string(), "memo.txt".to_string()],
+        None,
+    );
+    match result {
+        Err(AppError::TimestampsNotChanged { names, .. }) => {
+            assert!(names.contains("report.txt"), "{names}");
+            assert!(!names.contains("1AbCdEf"), "{names}");
+            assert!(!names.contains("memo.txt"), "{names}");
+        }
+        other => panic!("TimestampsNotChanged を期待: {other:?}"),
+    }
+}
+
+/// 接続そのものを失ったら残りは試さず、変更できなかった項目に含める（#2672）。続行すると
+/// 残り全件が 1 件ずつ再接続・再認証を試みる。
+#[test]
+fn update_timestamps_stops_on_connection_loss() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let a = PathBuf::from("C:\\test\\a.txt");
+    let b = PathBuf::from("C:\\test\\b.txt");
+    let c = PathBuf::from("C:\\test\\c.txt");
+    fs.timestamp_errors.lock().unwrap().insert(b.clone(), || {
+        AppError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+    });
+    let (result, applied, clean) = run_update_timestamps(&fs, &[&a, &b, &c], None);
+    match result {
+        Err(AppError::TimestampsNotChanged { names, cause, .. }) => {
+            assert!(
+                names.contains("b.txt") && names.contains("c.txt"),
+                "{names}"
+            );
+            assert!(!names.contains("a.txt"), "{names}");
+            assert!(matches!(*cause, AppError::Io(_)));
+        }
+        other => panic!("TimestampsNotChanged を期待: {other:?}"),
+    }
+    assert_eq!(
+        fs.get_calls(),
+        vec![
+            CallLog::UpdateTimestamps(a.clone()),
+            CallLog::UpdateTimestamps(b)
+        ]
+    );
+    assert_eq!(applied, vec![a]);
+    assert!(!clean);
 }
 
 /// 失敗なしのキャンセルは従来どおり `OperationCancelled`（#2672）。

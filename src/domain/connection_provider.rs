@@ -54,6 +54,32 @@ pub fn is_disconnect_io_error(error: &AppError) -> bool {
     )
 }
 
+/// 接続型の基底 FS が返したエラーが、そのフォルダー固有でなく**接続そのものの喪失**か（#1388）。
+///
+/// 4 プロトコルとも切断・タイムアウトは切断系の [`ErrorKind`](std::io::ErrorKind) を保った
+/// `AppError::Io` へ写像している（プールの自動再接続と同じ基準、[`is_disconnect_io_error`]）。
+/// 再接続そのものの失敗（接続拒否・到達不能）、認証の失敗、プールの無効化（#1593）も同じく、
+/// 以降のどのフォルダーも読めないことを意味する。権限不足・不在はフォルダー固有なので含めない。
+pub fn is_connection_lost(error: &AppError) -> bool {
+    is_disconnect_io_error(error)
+        || matches!(
+            error,
+            AppError::FileSystemRetired(_)
+                | AppError::AuthenticationError(_)
+                | AppError::CredentialsNotConfigured(_)
+        )
+        || matches!(
+            error,
+            AppError::Io(e) if matches!(
+                e.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::NetworkDown
+            )
+        )
+}
+
 /// 転送（read/write）の間だけ 1 本のセッションを占有し、**転送完了後にプールへ返す**ための
 /// RAII リース。
 ///

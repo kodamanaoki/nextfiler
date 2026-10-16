@@ -1861,9 +1861,13 @@ impl JobManager {
     /// 複数対象のタイムスタンプを一括変更する（#939）。`entries` は各 `(パス, 設定する日時)`。
     /// 各 `FileTimestamps` は `Some` の種別のみ設定し `None` は据え置く。空ならジョブを起こさず
     /// `None`。
+    ///
+    /// `names` は `entries` と同じ並びの表示名。クラウドのフラット ID パスでは `file_name` が ID
+    /// になるため投入側が運ぶ（#2672）。
     pub fn request_update_timestamps(
         &self,
         entries: Vec<(PathBuf, FileTimestamps)>,
+        names: Vec<String>,
         fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
@@ -1872,6 +1876,7 @@ impl JobManager {
         }
         Some(self.submit(Box::new(UpdateTimestampsJob {
             entries,
+            names,
             fs,
             hwnd: hwnd.map(|h| h.0),
         })))
