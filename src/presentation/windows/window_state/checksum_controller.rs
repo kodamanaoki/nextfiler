@@ -176,7 +176,7 @@ impl ChecksumController {
                 &choice.mode,
                 modal.items.iter().map(|i| i.name.as_str()),
             ) {
-                Self::toast_warn(state, unplaceable_toast(&unplaceable));
+                Self::toast_warn(state, unplaceable_toast(unplaceable));
                 return;
             }
             Self::submit_create(state, modal, choice);
@@ -359,11 +359,11 @@ fn unrepresentable_toast(reason: crate::application::checksum_file::Unrepresenta
 
 /// 出力名が置けない理由ごとのトースト（#2664）。名前そのものは載せない（約 27 文字で切れる）。
 /// ファイルごとのときに「まとめれば作れる」ことは仕様書に置く。
-fn unplaceable_toast(reason: &crate::application::checksum_file::UnplaceableOutput) -> String {
+fn unplaceable_toast(reason: crate::application::checksum_file::UnplaceableOutput) -> String {
     use crate::application::checksum_file::UnplaceableOutput;
     match reason {
-        UnplaceableOutput::PerFileSource(_) => crate::fl!("toast-checksum-per-file-unplaceable"),
-        UnplaceableOutput::CombinedName(_) => crate::fl!("toast-checksum-combined-name-invalid"),
+        UnplaceableOutput::PerFileSource => crate::fl!("toast-checksum-per-file-unplaceable"),
+        UnplaceableOutput::CombinedName => crate::fl!("toast-checksum-combined-name-invalid"),
     }
 }
 
@@ -438,11 +438,11 @@ mod tests {
         use crate::application::checksum_file::UnplaceableOutput::*;
         crate::tests::i18n::init_i18n();
         assert_eq!(
-            unplaceable_toast(&PerFileSource("x:y.txt".into())),
+            unplaceable_toast(PerFileSource),
             crate::fl!("toast-checksum-per-file-unplaceable")
         );
         assert_eq!(
-            unplaceable_toast(&CombinedName("a:b.sha256".into())),
+            unplaceable_toast(CombinedName),
             crate::fl!("toast-checksum-combined-name-invalid")
         );
         assert_ne!(

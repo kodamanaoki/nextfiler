@@ -418,16 +418,17 @@ pub fn per_file_output_name(format: ChecksumFormat, file_name: &str) -> String {
 }
 
 /// 出力名が出力先直下の 1 セグメント（[`is_plain_child_name`]）にならない理由（#2664）。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 名前そのものは持たない——トーストは約 27 文字で切れて名前を載せられない。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnplaceableOutput {
     /// ファイルごとに作るとき、この入力の名前から作る `<名前>.<拡張子>` が名前にならない
     /// （`:` か `\` を含む）。画面に名前を変える手段が無いので、まとめて作るよう促すしかない。
-    PerFileSource(String),
+    PerFileSource,
     /// まとめるときに利用者が付けた名前が名前にならない（`/` `\` `:` を含む・`.`・`..`）。
-    CombinedName(String),
+    CombinedName,
 }
 
-/// `mode` で書き出す出力名のうち、出力先直下の名前にならない最初のものを返す（無ければ `None`）。
+/// `mode` で書き出す出力名に、出力先直下の名前にならないものがあればその理由を返す（無ければ `None`）。
 ///
 /// ジョブの出力名検査（`CreateChecksumJob::output_names`）と同じ判定を、**投げる前に理由を
 /// 添えて断る**ために入口で先に行う。ジョブの側は `InvalidFileName`（「無効なファイル名です」）
@@ -439,12 +440,12 @@ pub fn unplaceable_output<'a>(
 ) -> Option<UnplaceableOutput> {
     match mode {
         ChecksumCreateMode::Combined { name } => {
-            (!is_plain_child_name(name)).then(|| UnplaceableOutput::CombinedName(name.clone()))
+            (!is_plain_child_name(name)).then_some(UnplaceableOutput::CombinedName)
         }
         ChecksumCreateMode::PerFile => input_names
             .into_iter()
-            .find(|n| !is_plain_child_name(&per_file_output_name(format, n)))
-            .map(|n| UnplaceableOutput::PerFileSource(n.to_string())),
+            .any(|n| !is_plain_child_name(&per_file_output_name(format, n)))
+            .then_some(UnplaceableOutput::PerFileSource),
     }
 }
 
@@ -853,19 +854,18 @@ mod tests {
         for bad in ["a:b.sha256", "a\\b.sha256", "a/b.sha256", ".", ".."] {
             assert_eq!(
                 unplaceable_output(f, &combined(bad), ["ok.txt"]),
-                Some(UnplaceableOutput::CombinedName(bad.to_string())),
+                Some(UnplaceableOutput::CombinedName),
                 "{bad:?}"
             );
         }
         assert_eq!(unplaceable_output(f, &PerFile, ["a.txt", "b.txt"]), None);
-        assert_eq!(
-            unplaceable_output(f, &PerFile, ["a.txt", "x:y.txt", "a\\b.txt"]),
-            Some(UnplaceableOutput::PerFileSource("x:y.txt".to_string()))
-        );
-        assert_eq!(
-            unplaceable_output(f, &PerFile, ["a\\b.txt"]),
-            Some(UnplaceableOutput::PerFileSource("a\\b.txt".to_string()))
-        );
+        for inputs in [&["a.txt", "x:y.txt"][..], &["a\\b.txt"][..]] {
+            assert_eq!(
+                unplaceable_output(f, &PerFile, inputs.iter().copied()),
+                Some(UnplaceableOutput::PerFileSource),
+                "{inputs:?}"
+            );
+        }
     }
 
     /// `/` は全形式で、`;` 始まり（前の空白も含む）・`\` か改行を含む・末尾が空白の名前は SFV でだけ、
