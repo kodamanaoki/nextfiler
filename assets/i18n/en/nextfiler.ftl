@@ -2386,7 +2386,10 @@ toast-text-convert-unsupported = Cannot convert in this folder
 toast-text-convert-no-files = No files to convert
 toast-text-converted = Converted {$count} files
 toast-text-convert-nothing = No files need conversion
-toast-text-convert-backup-kept = Write failed; kept {$name}
+toast-text-convert-backup-kept = Write failed; kept {$name}{ $others ->
+    [0] {""}
+   *[other] { " " }and {$others} more
+}
 
 # Duplicate file search (#879)
 progress-operation-find-duplicates = Looking for duplicate files...

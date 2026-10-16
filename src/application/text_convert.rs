@@ -20,7 +20,9 @@
 //! - **出力が元と同じなら「変更なし」で書かない。** 変換元と変換先が同じ文字コード（BOM の
 //!   有無まで）で、改行も変えないなら符号化すらせずに変更なしとする——Shift_JIS の NEC / IBM
 //!   拡張の重複符号のように、復号→符号化で別のバイト列へ写る文字があり、往復すると「何も
-//!   変えていないのにファイルが書き換わる」ため。
+//!   変えていないのにファイルが書き換わる」ため。改行だけを変えるとき（Shift_JIS → Shift_JIS で
+//!   CRLF → LF 等）は符号化を通るので、重複符号は WHATWG の選ぶ側（IBM 拡張の `0xFA40` 等）へ
+//!   そろう。文字としては同じ（読み戻した Unicode は一致する）なので、これは受け入れている。
 
 use crate::application::preview::TextEncoding;
 use std::borrow::Cow;
@@ -363,6 +365,21 @@ pub fn encode_strict(text: &str, target: TargetEncoding) -> Result<Vec<u8>, Conv
                     .unwrap_or(char::REPLACEMENT_CHARACTER);
                 return Err(ConvertError::Unmappable { ch, target });
             }
+            // WHATWG の Shift_JIS 符号化器は `had_unmappable` を立てずに別の字へ写す文字を持つ
+            // （U+00A5 ¥ → 0x5C `\`、U+203E ‾ → 0x7E `~`、U+2212 − → U+FF0D の符号）。
+            // 読み戻して元の文字列と一致しなければ、最初に食い違った文字を表せない文字とする。
+            // 重複符号（NEC / IBM 拡張）は往復しても同じ Unicode に戻るので、ここには掛からない。
+            let decoded = codec
+                .decode_without_bom_handling_and_without_replacement(&bytes)
+                .unwrap_or_default();
+            if decoded != text {
+                let ch = text
+                    .chars()
+                    .zip(decoded.chars().map(Some).chain(std::iter::repeat(None)))
+                    .find(|(a, b)| Some(*a) != *b)
+                    .map_or(char::REPLACEMENT_CHARACTER, |(a, _)| a);
+                return Err(ConvertError::Unmappable { ch, target });
+            }
             out.extend_from_slice(&bytes);
         }
     }
@@ -555,6 +572,24 @@ mod tests {
                 target: TargetEncoding::ShiftJis
             })
         );
+    }
+
+    /// 落ちる条件: `had_unmappable` だけを見て、WHATWG の符号化器が黙って別の字へ写す文字
+    /// （¥ → `\`、‾ → `~`、− → －）を成功として書く。
+    #[test]
+    fn sjis_silent_substitutions_are_unmappable() {
+        for ch in ['\u{00A5}', '\u{203E}', '\u{2212}'] {
+            let text = format!("a{ch}1");
+            assert_eq!(
+                encode_strict(&text, TargetEncoding::ShiftJis),
+                Err(ConvertError::Unmappable {
+                    ch,
+                    target: TargetEncoding::ShiftJis
+                }),
+                "U+{:04X}",
+                ch as u32
+            );
+        }
     }
 
     #[test]

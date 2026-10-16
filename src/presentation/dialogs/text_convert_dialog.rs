@@ -5,8 +5,8 @@
 //!
 //! 「状態」列は**見込み**で、確定は変換ジョブが元のバイト列から改めて決める
 //! （`plan_conversion`）。手で変換元を指定した行の BOM と改行は、先頭の [`SAMPLE_BYTES`] だけから
-//! 推すため外れうる——なので変換元のある行は「変更なし」の見込みでもジョブへ渡し、本当に
-//! 変更なしかはジョブに決めさせる。
+//! 推すため外れうる——なのでその行の見込みは常に「変換」とし、変換元のある行は「変更なし」の
+//! 見込みでもジョブへ渡して、本当に変更なしかはジョブに決めさせる。
 //!
 //! 選んだ設定は保存せず、毎回既定（UTF-8・改行は変更しない・`.bak` を残す）から始まる——
 //! チェックサムの作成（#1391）と同じ判断で、対象ごとに変換先を選び直す操作だから。
@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
     CBN_SELCHANGE, CBS_DROPDOWNLIST, GetDlgItem, SM_CXVSCROLL, SendMessageW, SetWindowTextW,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, w};
 
@@ -120,6 +120,12 @@ pub fn row_status(
     let Some(source) = row_source(row, override_) else {
         return RowStatus::Excluded(row.detection.exclusion.unwrap_or(Exclusion::Undetectable));
     };
+    // 判定と違う変換元を手で選んだ行は、BOM と改行を先頭の生バイト列からしか推せない。
+    // 先頭だけ見て「変更なし」と見込むと、後ろに違う改行があっても OK を押せなくなる
+    // （その行しか無いとき）ので、見込みは「変換」に倒し、本当に変更なしかはジョブが決める。
+    if row.detection.encoding != Some(source) {
+        return RowStatus::Convert;
+    }
     let (bom, line_ending) = row_shape(row, source);
     if source == target.encoding() && bom == target.with_bom() && eol.already(line_ending) {
         RowStatus::Unchanged
@@ -354,12 +360,7 @@ impl DialogState {
         let lv = ControlBuilder::new(window, dpi)
             .class(WC_LISTVIEWW)
             .style(WINDOW_STYLE(
-                WS_CHILD.0
-                    | WS_VISIBLE.0
-                    | WS_BORDER.0
-                    | WS_TABSTOP.0
-                    | LVS_REPORT
-                    | LVS_SHOWSELALWAYS,
+                WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | LVS_REPORT | LVS_SHOWSELALWAYS,
             ))
             .rect(MARGIN_X, LIST_Y, CONTENT_W, LIST_H)
             .id(ID_LISTVIEW)
@@ -421,7 +422,7 @@ impl DialogState {
                 .build()
         };
         let combo_style =
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32);
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32);
         let combo = |id: i32, x: i32, y: i32, w: i32| {
             ControlBuilder::new(window, dpi)
                 .class(w!("COMBOBOX"))
@@ -490,7 +491,7 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("text-convert-keep-backup"))
-            .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32))
+            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32))
             .rect(MARGIN_X, BACKUP_Y, CONTENT_W, ROW_H)
             .id(ID_KEEP_BACKUP)
             .build()?;
@@ -903,6 +904,33 @@ mod tests {
         assert_eq!(
             row_source(&undetectable, Some(TextEncoding::Windows1252)),
             Some(TextEncoding::Windows1252)
+        );
+    }
+
+    /// 落ちる条件: 手で選んだ変換元の行を先頭の生バイト列だけで「変更なし」と見込み、その行しか
+    /// 無いときに OK を押せなくする（先頭 4KiB の後ろに違う改行があっても変換できない）。
+    #[test]
+    fn overridden_row_is_always_expected_to_convert() {
+        let undetectable = row(&[b'a', 0xFD, b'\n']);
+        let overrides = [Some(TextEncoding::ShiftJis)];
+        assert_eq!(
+            row_status(
+                &undetectable,
+                overrides[0],
+                TargetEncoding::ShiftJis,
+                EolTarget::Lf
+            ),
+            RowStatus::Convert
+        );
+        assert!(
+            build_choice(
+                std::slice::from_ref(&undetectable),
+                &overrides,
+                TargetEncoding::ShiftJis,
+                EolTarget::Lf,
+                true
+            )
+            .is_some()
         );
     }
 

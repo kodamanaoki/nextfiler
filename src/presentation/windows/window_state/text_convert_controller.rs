@@ -90,7 +90,10 @@ impl TextConvertController {
         let exclusive = fs
             .as_writable()
             .is_some_and(|w| w.supports_exclusive_create());
-        if !exclusive || !current.is_physical() || current.is_synthetic_view() {
+        // 実ローカルパス（絶対パス）であること。`is_physical` は疑似 Physical のルート
+        // （`onedrive-root://` 等）でも真になるので、署名検証（`supports_signature_check`）と同じ形で見る。
+        let local = current.as_physical_path().is_some_and(|p| p.is_absolute());
+        if !exclusive || !local || current.is_synthetic_view() {
             return Err(crate::fl!("toast-text-convert-unsupported"));
         }
         Ok((fs, items))
@@ -258,26 +261,107 @@ impl TextConvertController {
         let Some(toast) = &mut state.ui.toast_manager else {
             return;
         };
-        if let Some(name) = outcome.preserved_backups.first() {
-            toast.show(ToastOptions::warning(crate::fl!(
-                "toast-text-convert-backup-kept",
-                name = name.as_str()
-            )));
+        for (warning, message) in completion_toasts(&outcome, result.is_ok()) {
+            toast.show(if warning {
+                ToastOptions::warning(message)
+            } else {
+                ToastOptions::info(message)
+            });
         }
-        if result.is_err() {
-            return;
-        }
-        let message = if outcome.converted.is_empty() {
-            crate::fl!("toast-text-convert-nothing")
-        } else {
-            crate::fl!("toast-text-converted", count = outcome.converted.len())
-        };
-        toast.show(ToastOptions::info(message));
     }
 
     fn toast_warn(state: &mut WindowState, message: String) {
         if let Some(toast) = &mut state.ui.toast_manager {
             toast.show(ToastOptions::warning(message));
         }
+    }
+}
+
+/// 変換の完了で出すトースト（`(警告か, 文言)` を出す順に）。
+///
+/// - 書き込み途中の失敗で残した `.bak` は**成否にかかわらず**先頭の名前と残りの件数を出す
+///   （`keep_backup` を外していた利用者は `.bak` があること自体を知らない）。
+/// - 件数は成功のときだけ。失敗はエラー通知（汎用経路）が項目名つきで出す。
+pub(crate) fn completion_toasts(
+    outcome: &ConvertTextOutcome,
+    succeeded: bool,
+) -> Vec<(bool, String)> {
+    let mut toasts = Vec::new();
+    if let Some(first) = outcome.preserved_backups.first() {
+        let others: usize = outcome.preserved_backups.len() - 1;
+        toasts.push((
+            true,
+            crate::fl!(
+                "toast-text-convert-backup-kept",
+                name = first.as_str(),
+                others = others
+            ),
+        ));
+    }
+    if succeeded {
+        toasts.push((
+            false,
+            if outcome.converted.is_empty() {
+                crate::fl!("toast-text-convert-nothing")
+            } else {
+                crate::fl!("toast-text-converted", count = outcome.converted.len())
+            },
+        ));
+    }
+    toasts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outcome(converted: &[&str], preserved: &[&str]) -> ConvertTextOutcome {
+        ConvertTextOutcome {
+            converted: converted.iter().map(|s| s.to_string()).collect(),
+            preserved_backups: preserved.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// 落ちる条件: 書き込み途中の失敗で残した `.bak` を、ジョブが失敗で終わったときに知らせない
+    /// （件数のトーストの後ろ＝`succeeded` の条件の内側へ移す退行）／2 件目以降の件数を落とす。
+    #[test]
+    fn preserved_backups_are_reported_even_on_failure_with_their_count() {
+        crate::tests::i18n::init_i18n();
+        let toasts = completion_toasts(&outcome(&[], &["a.txt.bak", "b.txt.bak"]), false);
+        assert_eq!(
+            toasts.len(),
+            1,
+            "失敗では件数のトーストは出さない: {toasts:?}"
+        );
+        assert!(toasts[0].0, "警告として出す");
+        assert_eq!(
+            toasts[0].1,
+            crate::fl!(
+                "toast-text-convert-backup-kept",
+                name = "a.txt.bak",
+                others = 1
+            )
+        );
+        assert!(toasts[0].1.contains("a.txt.bak"));
+        assert!(
+            toasts[0].1.contains('1'),
+            "残りの件数を出す: {}",
+            toasts[0].1
+        );
+    }
+
+    #[test]
+    fn success_reports_the_converted_count_or_nothing_to_do() {
+        crate::tests::i18n::init_i18n();
+        assert_eq!(
+            completion_toasts(&outcome(&["a.txt", "b.txt"], &[]), true),
+            vec![(false, crate::fl!("toast-text-converted", count = 2))]
+        );
+        assert_eq!(
+            completion_toasts(&outcome(&[], &[]), true),
+            vec![(false, crate::fl!("toast-text-convert-nothing"))]
+        );
+        assert!(completion_toasts(&outcome(&["a.txt"], &[]), false).is_empty());
     }
 }

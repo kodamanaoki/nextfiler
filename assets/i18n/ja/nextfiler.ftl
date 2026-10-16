@@ -2376,7 +2376,10 @@ toast-text-convert-unsupported = このフォルダーでは変換できませ�
 toast-text-convert-no-files = 変換するファイルがありません
 toast-text-converted = {$count} 件を変換しました
 toast-text-convert-nothing = 変換が必要なファイルはありません
-toast-text-convert-backup-kept = 書き込みに失敗したため {$name} を残しました
+toast-text-convert-backup-kept = 書き込みに失敗: {$name}{ $others ->
+    [0] {""}
+   *[other] { " " }ほか {$others} 件
+} を残しました
 
 # 重複ファイル検索（#879）
 progress-operation-find-duplicates = 重複ファイルを探しています...
