@@ -2,6 +2,7 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{DeleteOutcome, RenameBatchOutcome, RenameIntent};
 use crate::infrastructure::filetime_utils::system_time_to_filetime;
 use crate::infrastructure::local_filesystem::display_names;
+use crate::infrastructure::local_filesystem::ntfs_attributes;
 use crate::infrastructure::local_filesystem::progress_sink::ProgressSink;
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
@@ -15,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::SystemTime;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
+use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_RENAMEONCOLLISION,
@@ -72,21 +73,30 @@ pub(super) fn resolved_item_path(path: &Path) -> PathBuf {
 /// `exact_wide` は `.` / `..` を解決しないので、選び分けの前に [`resolved_target`] を通す
 /// （[`update_timestamps`] / [`read_timestamps`] と同じ順序）。
 ///
+/// 圧縮 `C` / 暗号化 `E` は `SetFileAttributesW` では変わらない（成功を返して無視される）ので、
+/// 現在の属性を読んで [`ntfs_attributes::apply`] へ委譲し、FSCTL / EFS で変える（#1464）。
+/// `NOT_CONTENT_INDEXED` は通常の属性として反映される。非対応環境は `AppError::Unsupported`。
+///
 /// kernel32 のファイル API なので `\\?\` が付く（`MAX_PATH` 超で失敗しないため。#1327）。
 /// 同じファイル内でも `SHCreateItemFromParsingName` へ渡す側は変換しない——シェルは
 /// `\\?\` を受け付けない（`infrastructure::win32_path` を参照）。
 pub fn set_attributes(path: &Path, attributes: u32) -> Result<(), AppError> {
+    set_attributes_masked(path, attributes, u32::MAX)
+}
+
+/// [`set_attributes`] の mask 版。`mask` のビットだけ `attributes` の値にし、それ以外は
+/// **呼んだ時点の実際の属性**を保つ（`(cur & !mask) | (attributes & mask)`）。
+/// 一覧や Undo 記録の値が古くても、操作が触らなかった C / E を巻き込まないため（#1464）。
+pub fn set_attributes_masked(path: &Path, attributes: u32, mask: u32) -> Result<(), AppError> {
     let path = resolved_target(path);
     let path_wide = win32_path::existing_item_wide(&path);
 
-    unsafe {
-        SetFileAttributesW(
-            PCWSTR(path_wide.as_ptr()),
-            FILE_FLAGS_AND_ATTRIBUTES(attributes),
-        )
-        .map_err(|e| AppError::Io(e.into()))?;
-        Ok(())
+    let current = unsafe { GetFileAttributesW(PCWSTR(path_wide.as_ptr())) };
+    if current == INVALID_FILE_ATTRIBUTES {
+        return Err(AppError::Io(std::io::Error::last_os_error()));
     }
+    let new = (current & !mask) | (attributes & mask);
+    ntfs_attributes::apply(&path_wide, current, new)
 }
 
 /// `path` の `Zone.Identifier`（Mark of the Web）ストリームを削除する（#1373）。

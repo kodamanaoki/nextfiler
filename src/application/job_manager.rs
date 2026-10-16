@@ -1576,12 +1576,12 @@ impl JobManager {
         })))
     }
 
-    /// 複数対象の属性を一括変更する（#939）。`entries` は各 `(パス, 設定する完全な属性値)`。
-    /// 付与/解除のマスク計算は呼び出し側（UI スレッド、旧属性が既知）で済ませておく。空なら
+    /// 複数対象の属性を一括変更する（#939）。`entries` は各 `(パス, 属性値, mask)`。
+    /// `mask` のビットだけを属性値にし、残りは適用時点の実際の属性を保つ（#1464）。空なら
     /// ジョブを起こさず `None`。
     pub fn request_change_attributes(
         &self,
-        entries: Vec<(PathBuf, u32)>,
+        entries: Vec<(PathBuf, u32, u32)>,
         fs: Arc<dyn FileSystem>,
     ) -> Option<JobId> {
         if entries.is_empty() {

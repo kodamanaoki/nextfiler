@@ -3,7 +3,9 @@ use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_SYSTEM,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -39,6 +41,25 @@ impl AttributeChange {
     pub fn is_empty(&self) -> bool {
         self.set_mask == 0 && self.clear_mask == 0
     }
+
+    /// 圧縮と暗号化の排他を揃える（#1464）。
+    ///
+    /// NTFS では両者を同時に付けられないので、片方を付与するならもう片方は**解除**にする。
+    /// 「変更しない」のまま残すと、既に暗号化されている項目へ圧縮を付けた新属性が `C | E` になり、
+    /// FS 側（`ntfs_attributes::plan_steps`）がその項目を拒否する。ダイアログの表示も同じ規則で
+    /// 連動させているが、結果はこの関数を通したものだけを返す（表示の連動に頼らない）。
+    /// 両方を付与する指定は表示上作れないが、来たら暗号化を優先する（圧縮側を解除へ倒す）。
+    pub fn exclusive(mut self) -> Self {
+        let c = FILE_ATTRIBUTE_COMPRESSED.0;
+        let e = FILE_ATTRIBUTE_ENCRYPTED.0;
+        if self.set_mask & e != 0 {
+            self.set_mask &= !c;
+            self.clear_mask |= c;
+        } else if self.set_mask & c != 0 {
+            self.clear_mask |= e;
+        }
+        self
+    }
 }
 
 // レイアウト定数（96 DPI 基準）
@@ -48,33 +69,113 @@ const CHECKBOX_WIDTH: i32 = DIALOG_CLIENT_WIDTH - MARGIN_LEFT - 12;
 const CHECKBOX_HEIGHT: i32 = 25;
 const CHECKBOX_Y0: i32 = 20;
 const CHECKBOX_SPACING: i32 = 32; // CHECKBOX_HEIGHT(25) + gap(7)
-const CHECKBOX_Y1: i32 = CHECKBOX_Y0 + CHECKBOX_SPACING; // 52
-const CHECKBOX_Y2: i32 = CHECKBOX_Y1 + CHECKBOX_SPACING; // 84
-const CHECKBOX_Y3: i32 = CHECKBOX_Y2 + CHECKBOX_SPACING; // 116
-const BUTTON_AREA_TOP: i32 = CHECKBOX_Y3 + CHECKBOX_HEIGHT + 12; // 153
+const BUTTON_AREA_TOP: i32 = checkbox_y(CHECKBOX_IDS.len() - 1) + CHECKBOX_HEIGHT + 12; // 249
 const BUTTON_AREA_TOP_MARGIN: i32 = 12;
-const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_AREA_TOP_MARGIN; // 165
-const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12; // 207
+const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_AREA_TOP_MARGIN; // 261
+const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12; // 303
 
 const ID_CHK_READONLY: i32 = 101;
 const ID_CHK_HIDDEN: i32 = 102;
 const ID_CHK_SYSTEM: i32 = 103;
 const ID_CHK_ARCHIVE: i32 = 104;
+const ID_CHK_NOT_INDEXED: i32 = 105;
+const ID_CHK_COMPRESSED: i32 = 106;
+const ID_CHK_ENCRYPTED: i32 = 107;
 
-const CHECKBOX_IDS: [i32; 4] = [
+/// 並び順（上から）。位置は [`checkbox_y`] が添字から決めるので、作成と DPI 変更の配置が
+/// 別々の表を持たない。
+const CHECKBOX_IDS: [i32; 7] = [
     ID_CHK_READONLY,
     ID_CHK_HIDDEN,
     ID_CHK_SYSTEM,
     ID_CHK_ARCHIVE,
+    ID_CHK_NOT_INDEXED,
+    ID_CHK_COMPRESSED,
+    ID_CHK_ENCRYPTED,
 ];
 
-/// 各チェックボックスが担う属性ビット（`CHECKBOX_IDS` と同順）。
+/// `CHECKBOX_IDS[index]` の上端（96 DPI 基準）。
+const fn checkbox_y(index: usize) -> i32 {
+    CHECKBOX_Y0 + CHECKBOX_SPACING * index as i32
+}
+
+/// 各チェックボックスが担う属性ビット。
 fn attr_of(id: i32) -> u32 {
     match id {
         ID_CHK_READONLY => FILE_ATTRIBUTE_READONLY.0,
         ID_CHK_HIDDEN => FILE_ATTRIBUTE_HIDDEN.0,
         ID_CHK_SYSTEM => FILE_ATTRIBUTE_SYSTEM.0,
-        _ => FILE_ATTRIBUTE_ARCHIVE.0,
+        ID_CHK_ARCHIVE => FILE_ATTRIBUTE_ARCHIVE.0,
+        ID_CHK_NOT_INDEXED => FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0,
+        ID_CHK_COMPRESSED => FILE_ATTRIBUTE_COMPRESSED.0,
+        _ => FILE_ATTRIBUTE_ENCRYPTED.0,
+    }
+}
+
+/// 圧縮と暗号化の相方（排他の連動用, #1464）。それ以外は `None`。
+fn exclusive_partner(id: i32) -> Option<i32> {
+    match id {
+        ID_CHK_COMPRESSED => Some(ID_CHK_ENCRYPTED),
+        ID_CHK_ENCRYPTED => Some(ID_CHK_COMPRESSED),
+        _ => None,
+    }
+}
+
+/// 圧縮・暗号化の連動で、相方を「解除」へ倒したときの控え（#1464）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ForcedPartner {
+    /// 倒した側（相方）の ID。
+    id: i32,
+    /// 倒す前の状態（`BST_*`）。
+    previous: usize,
+}
+
+/// 圧縮・暗号化のどちらか（`id`）がクリックされた直後の連動を決める（純粋関数, #1464）。
+///
+/// - `id` が「付与」になったら、相方を「解除」へ倒し、倒す前の状態を控える。
+/// - `id` が「付与」でなくなったら、自分が倒した相方を控えの状態へ**戻す**。戻さないと、圧縮を
+///   一度付与して取りやめただけで暗号化が「解除」のまま残り、OK で暗号化済みの項目を復号する
+///   ——利用者は暗号化に触っていない。
+/// - 倒された側を利用者が自分で触ったら、控えは捨てる（以後はその選択が優先）。
+///
+/// 戻り値は `(新しい控え, 相方へ設定する状態)`。相方を変えないなら後者は `None`。
+fn exclusive_transition(
+    forced: Option<ForcedPartner>,
+    id: i32,
+    id_state: usize,
+    partner: i32,
+    partner_state: usize,
+) -> (Option<ForcedPartner>, Option<usize>) {
+    let forced = forced.filter(|f| f.id != id);
+    if id_state == BST_CHECKED {
+        let previous = match forced {
+            // 既に倒してある相方の控えは、最初に倒す前の状態のまま引き継ぐ。
+            Some(f) if f.id == partner => f.previous,
+            _ => partner_state,
+        };
+        return (
+            Some(ForcedPartner {
+                id: partner,
+                previous,
+            }),
+            Some(BST_UNCHECKED),
+        );
+    }
+    match forced {
+        Some(f) if f.id == partner => (None, Some(f.previous)),
+        other => (other, None),
+    }
+}
+
+fn label_of(id: i32) -> String {
+    match id {
+        ID_CHK_READONLY => crate::fl!("dialog-property-readonly"),
+        ID_CHK_HIDDEN => crate::fl!("dialog-property-hidden"),
+        ID_CHK_SYSTEM => crate::fl!("dialog-property-system"),
+        ID_CHK_ARCHIVE => crate::fl!("dialog-property-archive"),
+        ID_CHK_NOT_INDEXED => crate::fl!("dialog-property-not-indexed"),
+        ID_CHK_COMPRESSED => crate::fl!("dialog-property-compressed"),
+        _ => crate::fl!("dialog-property-encrypted"),
     }
 }
 
@@ -88,41 +189,25 @@ struct DialogState {
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
+    /// 圧縮・暗号化の連動で倒した相方の控え（[`exclusive_transition`]）。
+    forced: Option<ForcedPartner>,
 }
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        let checkbox_defs = [
-            (
-                crate::fl!("dialog-property-readonly"),
-                CHECKBOX_Y0,
-                ID_CHK_READONLY,
-            ),
-            (
-                crate::fl!("dialog-property-hidden"),
-                CHECKBOX_Y1,
-                ID_CHK_HIDDEN,
-            ),
-            (
-                crate::fl!("dialog-property-system"),
-                CHECKBOX_Y2,
-                ID_CHK_SYSTEM,
-            ),
-            (
-                crate::fl!("dialog-property-archive"),
-                CHECKBOX_Y3,
-                ID_CHK_ARCHIVE,
-            ),
-        ];
-
-        for (text, y, id) in checkbox_defs.iter() {
+        for (index, id) in CHECKBOX_IDS.iter().enumerate() {
             // 3 状態チェックボックス（付与/解除/変更しない）。複数選択の一括変更では、初期状態を
             // 中間（変更しない）にして「触った属性だけ変える」挙動にする（#939）。
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
-                .text(text)
+                .text(&label_of(*id))
                 .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTO3STATE as u32))
-                .rect(MARGIN_LEFT, *y, CHECKBOX_WIDTH, CHECKBOX_HEIGHT)
+                .rect(
+                    MARGIN_LEFT,
+                    checkbox_y(index),
+                    CHECKBOX_WIDTH,
+                    CHECKBOX_HEIGHT,
+                )
                 .id(*id)
                 .build()?;
         }
@@ -173,6 +258,29 @@ impl DialogHandler for DialogState {
     }
 
     fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
+        if let Some(partner) = exclusive_partner(id) {
+            // 圧縮と暗号化は同時に付けられない。片方が「付与」になったら相方を「解除」へ倒し、
+            // 取りやめたら戻す（#1464, [`exclusive_transition`]）。表示を合わせるだけで、結果は
+            // OK 時に `AttributeChange::exclusive` で揃える。
+            let state_of = |ctrl_id: i32| {
+                unsafe { GetDlgItem(Some(window), ctrl_id) }
+                    .map(|chk| unsafe { SendMessageW(chk, BM_GETCHECK, None, None).0 } as usize)
+            };
+            let (Ok(id_state), Ok(partner_state)) = (state_of(id), state_of(partner)) else {
+                return LRESULT(0);
+            };
+            let (forced, set_partner) =
+                exclusive_transition(self.forced, id, id_state, partner, partner_state);
+            self.forced = forced;
+            if let Some(new_state) = set_partner
+                && let Ok(other) = unsafe { GetDlgItem(Some(window), partner) }
+            {
+                unsafe {
+                    SendMessageW(other, BM_SETCHECK, Some(WPARAM(new_state)), Some(LPARAM(0)));
+                }
+            }
+            return LRESULT(0);
+        }
         if id == const_id::ID_OK {
             let mut change = AttributeChange::default();
             for chk_id in CHECKBOX_IDS {
@@ -187,7 +295,7 @@ impl DialogHandler for DialogState {
                     _ => {} // BST_INDETERMINATE: 変更しない
                 }
             }
-            self.result = Some(change);
+            self.result = Some(change.exclusive());
             DialogHelper::restore_parent_and_close(window);
         } else if id == const_id::ID_CANCEL {
             self.result = None;
@@ -228,20 +336,14 @@ impl DialogHandler for DialogState {
             );
         }
 
-        let checkbox_layout = [
-            (ID_CHK_READONLY, CHECKBOX_Y0),
-            (ID_CHK_HIDDEN, CHECKBOX_Y1),
-            (ID_CHK_SYSTEM, CHECKBOX_Y2),
-            (ID_CHK_ARCHIVE, CHECKBOX_Y3),
-        ];
         unsafe {
-            for (ctrl_id, y) in checkbox_layout {
+            for (index, ctrl_id) in CHECKBOX_IDS.into_iter().enumerate() {
                 if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
                     let _ = SetWindowPos(
                         ctrl,
                         None,
                         s(MARGIN_LEFT, dpi),
-                        s(y, dpi),
+                        s(checkbox_y(index), dpi),
                         s(CHECKBOX_WIDTH, dpi),
                         s(CHECKBOX_HEIGHT, dpi),
                         SWP_NOZORDER | SWP_NOACTIVATE,
@@ -314,6 +416,7 @@ impl PropertyDialog {
             h_font,
             owned_font: None,
             dpi,
+            forced: None,
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
@@ -339,5 +442,124 @@ impl PropertyDialog {
         let state = unsafe { Rc::from_raw(state_ptr) };
         let result = state.borrow().result;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const C: u32 = FILE_ATTRIBUTE_COMPRESSED.0;
+    const E: u32 = FILE_ATTRIBUTE_ENCRYPTED.0;
+    const H: u32 = FILE_ATTRIBUTE_HIDDEN.0;
+
+    fn change(set_mask: u32, clear_mask: u32) -> AttributeChange {
+        AttributeChange {
+            set_mask,
+            clear_mask,
+        }
+    }
+
+    /// 圧縮の付与は暗号化の解除を伴う。落ちると、暗号化済みの項目へ圧縮を付けた新属性が
+    /// `C | E` になり FS 側で拒否される。
+    #[test]
+    fn attribute_change_exclusive_compress_clears_encrypt() {
+        assert_eq!(change(C, 0).exclusive(), change(C, E));
+    }
+
+    #[test]
+    fn attribute_change_exclusive_encrypt_clears_compress() {
+        assert_eq!(change(E, 0).exclusive(), change(E, C));
+        // 両方の付与が来たら暗号化を優先する。
+        assert_eq!(change(C | E, 0).exclusive(), change(E, C));
+    }
+
+    /// C / E を付与しない変更は手を加えない（解除だけ・他属性だけ）。
+    #[test]
+    fn attribute_change_exclusive_leaves_others_untouched() {
+        for c in [
+            change(H, 0),
+            change(0, C),
+            change(0, E),
+            change(0, C | E),
+            change(0, 0),
+        ] {
+            assert_eq!(c.exclusive(), c);
+        }
+    }
+
+    /// 表示の連動は C と E の間だけ。
+    #[test]
+    fn exclusive_partner_pairs_only_compress_and_encrypt() {
+        assert_eq!(exclusive_partner(ID_CHK_COMPRESSED), Some(ID_CHK_ENCRYPTED));
+        assert_eq!(exclusive_partner(ID_CHK_ENCRYPTED), Some(ID_CHK_COMPRESSED));
+        for id in CHECKBOX_IDS {
+            if id != ID_CHK_COMPRESSED && id != ID_CHK_ENCRYPTED {
+                assert_eq!(exclusive_partner(id), None, "id {id}");
+            }
+        }
+    }
+
+    const IND: usize = BST_INDETERMINATE;
+    const ON: usize = BST_CHECKED;
+    const OFF: usize = BST_UNCHECKED;
+    const CMP: i32 = ID_CHK_COMPRESSED;
+    const ENC: i32 = ID_CHK_ENCRYPTED;
+
+    /// 圧縮を付与→相方を解除へ倒して控える→取りやめ（中間）で相方を元へ戻す。戻さないと、
+    /// 圧縮を試しただけで暗号化が「解除」のまま残り、OK で暗号化済みの項目を復号する。
+    #[test]
+    fn exclusive_transition_restores_partner_when_withdrawn() {
+        let (forced, set) = exclusive_transition(None, CMP, ON, ENC, IND);
+        assert_eq!(set, Some(OFF));
+        assert_eq!(
+            forced,
+            Some(ForcedPartner {
+                id: ENC,
+                previous: IND
+            })
+        );
+        let (forced, set) = exclusive_transition(forced, CMP, IND, ENC, OFF);
+        assert_eq!(set, Some(IND), "倒す前の「変更しない」へ戻る");
+        assert_eq!(forced, None);
+    }
+
+    /// 倒された側を利用者が自分で触ったら、その選択を優先して以後は戻さない。
+    #[test]
+    fn exclusive_transition_forgets_when_partner_touched() {
+        let (forced, _) = exclusive_transition(None, CMP, ON, ENC, IND);
+        // 利用者が暗号化（倒された側）を付与へ → 圧縮を解除へ倒し、控えは圧縮側へ移る。
+        let (forced, set) = exclusive_transition(forced, ENC, ON, CMP, ON);
+        assert_eq!(set, Some(OFF));
+        assert_eq!(
+            forced,
+            Some(ForcedPartner {
+                id: CMP,
+                previous: ON
+            })
+        );
+        // 暗号化を取りやめると、圧縮は直前の「付与」へ戻る。
+        let (forced, set) = exclusive_transition(forced, ENC, IND, CMP, OFF);
+        assert_eq!(set, Some(ON));
+        assert_eq!(forced, None);
+    }
+
+    /// 付与でない状態へのクリックで、倒していない相方には触れない。
+    #[test]
+    fn exclusive_transition_leaves_untouched_partner() {
+        assert_eq!(exclusive_transition(None, CMP, OFF, ENC, IND), (None, None));
+        assert_eq!(exclusive_transition(None, ENC, IND, CMP, ON), (None, None));
+    }
+
+    /// 7 つのチェックボックスが別々の属性ビットを担う（取り違えると別属性を書き換える）。
+    #[test]
+    fn checkbox_attributes_are_distinct() {
+        let mut seen = 0u32;
+        for id in CHECKBOX_IDS {
+            let a = attr_of(id);
+            assert_eq!(a.count_ones(), 1, "id {id}");
+            assert_eq!(seen & a, 0, "id {id} が重複");
+            seen |= a;
+        }
     }
 }

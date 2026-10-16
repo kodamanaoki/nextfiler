@@ -24,6 +24,7 @@ mod elevation_probe;
 mod extract_nas_probe;
 pub mod extract_output;
 pub mod link;
+mod ntfs_attributes;
 pub mod progress_sink;
 pub mod query;
 pub mod resource_key;
@@ -327,6 +328,16 @@ impl WritableFileSystem for LocalFileSystem {
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
         // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
         crud::set_attributes(path, attributes).map_err(|e| write_denied::admin_required_or(e, path))
+    }
+
+    fn set_attributes_masked(
+        &self,
+        path: &Path,
+        attributes: u32,
+        mask: u32,
+    ) -> Result<(), AppError> {
+        crud::set_attributes_masked(path, attributes, mask)
+            .map_err(|e| write_denied::admin_required_or(e, path))
     }
 
     fn create_dir_impl(

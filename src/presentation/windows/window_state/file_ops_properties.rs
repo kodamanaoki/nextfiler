@@ -297,8 +297,10 @@ impl FilePropertiesController {
         }
 
         // 各項目の新属性は現在の属性に付与/解除マスクを適用して求める。旧属性は Undo に使う。
+        // ジョブへは変更ビットの mask も渡し、適用時の実属性とマージさせる（#1464）。
         let mut undo_items = Vec::with_capacity(items.len());
-        let mut entries: Vec<(PathBuf, u32)> = Vec::with_capacity(items.len());
+        let mut entries: Vec<(PathBuf, u32, u32)> = Vec::with_capacity(items.len());
+        let mask = change.set_mask | change.clear_mask;
         for item in &items {
             let old = item.attributes;
             let new = (old | change.set_mask) & !change.clear_mask;
@@ -307,7 +309,7 @@ impl FilePropertiesController {
                 old_attributes: old,
                 new_attributes: new,
             });
-            entries.push((item.path.clone(), new));
+            entries.push((item.path.clone(), new, mask));
         }
 
         // 途中キャンセル・部分失敗でも「実際に適用できた分」だけが履歴へ載るよう、専用の

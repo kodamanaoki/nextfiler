@@ -64,6 +64,10 @@ pub struct MockFileSystem {
     pub rename_batch_script: Arc<Mutex<Option<RenameBatchScript>>>,
     /// `rename_batch` が受け取った `intent`（呼び出しごとに 1 要素、#2366）。
     pub rename_batch_intents: Arc<Mutex<Vec<crate::domain::file_system::RenameIntent>>>,
+    /// `set_attributes_masked` が受け取った `(パス, mask)`（呼び出しごとに 1 要素、#1464）。
+    /// 値の側は従来どおり [`CallLog::SetAttributes`] に積む——「呼ばれていない」を表明する
+    /// 既存のテストが、記録先が変わって素通りにならないため。
+    pub attribute_masks: Arc<Mutex<Vec<(PathBuf, u32)>>>,
     /// `get_item(path)` を失敗させるパス（#1984）。
     ///
     /// [`errors`](Self::errors) と**別の枠**にしてあるのは、あちらを `get_item` にも効かせると
@@ -433,6 +437,7 @@ impl MockFileSystem {
             create_file_owners: Arc::new(Mutex::new(Vec::new())),
             rename_batch_script: Arc::new(Mutex::new(None)),
             rename_batch_intents: Arc::new(Mutex::new(Vec::new())),
+            attribute_masks: Arc::new(Mutex::new(Vec::new())),
             get_item_errors: Arc::new(Mutex::new(HashMap::new())),
             permanent_delete_errors: Arc::new(Mutex::new(HashMap::new())),
             get_item_script: Arc::new(Mutex::new(HashMap::new())),
@@ -1492,6 +1497,19 @@ impl WritableFileSystem for MockFileSystem {
             ));
         }
         Ok(())
+    }
+
+    fn set_attributes_masked(
+        &self,
+        path: &Path,
+        attributes: u32,
+        mask: u32,
+    ) -> Result<(), AppError> {
+        self.attribute_masks
+            .lock()
+            .unwrap()
+            .push((path.to_path_buf(), mask));
+        self.set_attributes(path, attributes)
     }
 
     fn create_dir_impl(

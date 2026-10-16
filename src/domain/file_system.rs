@@ -3221,7 +3221,28 @@ pub trait WritableFileSystem: Send + Sync {
     ) -> Result<(), AppError>;
 
     /// Set file attributes
+    ///
+    /// **`attributes` は全ビットの絶対値**として扱われる。ローカル FS では圧縮 `C` / 暗号化 `E` の
+    /// 差分で実処理（解凍・復号を含む）が走るので、`C` / `E` を落とした値を渡すと黙って解凍・復号
+    /// する（#1464）。一覧や記録の値から書くなら、変えるビットだけを指定できる
+    /// [`set_attributes_masked`](Self::set_attributes_masked) を使う。
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError>;
+
+    /// `mask` に立っているビットだけを `attributes` の値にし、それ以外のビットは呼んだ時点の
+    /// 実際の属性を保つ。一覧や Undo 記録の値が古くても、操作が触らなかった属性
+    /// （圧縮・暗号化など、変えると実処理が走るもの）を書き換えないため（#1464）。
+    ///
+    /// 既定は [`set_attributes`](Self::set_attributes) へ委ねる。属性ビットを持たない FS は
+    /// 今までどおり。
+    fn set_attributes_masked(
+        &self,
+        path: &Path,
+        attributes: u32,
+        mask: u32,
+    ) -> Result<(), AppError> {
+        let _ = mask;
+        self.set_attributes(path, attributes)
+    }
 
     /// この FS がタイムスタンプ変更をどこまで受け付けるか（#939）。
     ///

@@ -84,11 +84,19 @@
 **3 状態チェックボックス**（`BS_AUTO3STATE`）で一括変更する独自ダイアログ（#939）。
 
 - タイトルに対象名（単一なら実名、複数なら「N 個の項目」）を表示
-- 編集対象の属性（チェックボックス 4 種）:
+- 編集対象の属性（チェックボックス 7 種）:
   - 読み取り専用（`FILE_ATTRIBUTE_READONLY`）
   - 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）
   - システム（`FILE_ATTRIBUTE_SYSTEM`）
   - アーカイブ（`FILE_ATTRIBUTE_ARCHIVE`）
+  - インデックスを作成しない（`FILE_ATTRIBUTE_NOT_CONTENT_INDEXED`, #1464）
+  - 圧縮（`FILE_ATTRIBUTE_COMPRESSED`, #1464）
+  - 暗号化（`FILE_ATTRIBUTE_ENCRYPTED`, #1464）
+- **圧縮と暗号化は排他**。NTFS では両方を同時に付けられないので、片方を「付与」にすると相方の表示が
+  「解除」へ倒れ、付与を取りやめると倒す前の状態へ戻る（試しに付けただけで相方が「解除」に残ると、
+  OK で暗号化済みの項目を復号してしまう）。結果も `AttributeChange::exclusive()` で同じ規則に揃える
+  （表示の連動に頼らない）。
+  「変更しない」のまま残すと、暗号化済みの項目へ圧縮を付けた新属性が `C | E` になり FS 側が拒否する。
 - 各チェックボックスの 3 状態: **中間（変更しない）／チェック（付与）／未チェック（解除）**。
   複数選択の一括変更に合わせ、初期状態はすべて中間（触った属性だけ変える）。
 - `show(target_label, font)` は付与/解除マスク（`AttributeChange { set_mask, clear_mask }`）を
@@ -100,14 +108,45 @@
 PropertyDialog.show() で付与/解除マスクを確定
   → 各対象の新属性 = (現在属性 | set_mask) & !clear_mask を UI スレッドで算出（旧属性は Undo 用に捕捉）
   → OperationRecord::SetAttributes を Forward 文脈で Undo 履歴へ登録
-  → JobManager::request_change_attributes(entries: Vec<(path, 新属性)>, fs)
+  → JobManager::request_change_attributes(entries: Vec<(path, 新属性, mask = set_mask | clear_mask)>, fs)
   → ChangeAttributesJob を Exclusive レーンに投入（進捗通知＋キャンセル対応）
-  → ワーカースレッドで各 entry に fs.as_writable().set_attributes(...) を実行
+  → ワーカースレッドで各 entry に fs.as_writable().set_attributes_masked(...) を実行
 ```
 
 属性ビットを持つのはローカル FS のみのため、`WritableFileSystem::supports_attribute_change()` が
 `false` の FS（クラウド/アーカイブ）では toast を出してダイアログを開かない。Undo は各項目を旧属性へ、
-Redo は新属性へ絶対値で書き戻す（削除を伴わないため部分失敗でも冪等的で安全）。
+Redo は新属性へ書き戻す（削除を伴わないため部分失敗でも冪等的で安全）。
+
+**書き戻すのは「その操作が変えたビット」だけ**（#1464）。ジョブは `(パス, 値, mask)` を運び、
+ローカル FS は適用時点の実属性を読み直して `(cur & !mask) | (値 & mask)` を書く。mask は順方向が
+`set_mask | clear_mask`、Undo / Redo が `旧属性 ^ 新属性`。新属性も Undo 記録も一覧の `FileItem`
+（列挙した時点の値）から作るので、絶対値で書くと**古い値が触っていない属性を巻き戻す**——圧縮・暗号化は
+実処理を伴うので、「隠しを付けた」操作の Undo が、その後に外部で掛けた暗号化を黙って外すことになる。
+
+**圧縮と暗号化は `SetFileAttributesW` では変わらない**——両ビットを渡しても成功を返して何も起きない
+（実測, #1464）。ローカル FS の `set_attributes`（`local_filesystem::crud`）は現在の属性を読み、
+差分から手順を組んで（`ntfs_attributes::plan_steps`）圧縮は `FSCTL_SET_COMPRESSION`、暗号化は
+`EncryptFileW` / `DecryptFileW` で変える。読み取り専用の項目は先に `R` を外して最後に戻し、
+暗号化への切り替えでは圧縮解除を挟まない（`EncryptFileW` が自分で解凍する）。フォルダーへの圧縮・
+暗号化はフォルダー自身の属性で、配下へは再帰しない（後から作る子に継承される）。
+
+- 圧縮に対応しないボリューム（FAT / exFAT / ReFS、圧縮を報告しない共有先など。SMB 越しかどうかでなく
+  共有先のファイルシステムで決まる——開発機の NAS `L:` は `FILE_FILE_COMPRESSION` を報告しない）や、
+  EFS の無い Windows Home での暗号化は
+  `ERROR_INVALID_FUNCTION`(1) / `ERROR_NOT_SUPPORTED`(50) で失敗し、`AppError::Unsupported` として
+  ジョブの失敗に出る。**ボリュームの能力はダイアログで問い合わせない**——SMB では UI スレッドを
+  数十秒止めうるうえ、`GetVolumeInformationW` の暗号化フラグは Home でも立つ（実測）ので判定にならない。
+- **API の成功だけでは完了扱いにしない**。`EncryptFileW` は読み取り専用の子を含むフォルダーに対して成功を
+  返して暗号化しない（公式仕様。`DecryptFileW` にも同じ形の条件がある）ので、C / E を変えたら実属性を読み
+  直し、要求と違えば元へ戻して `Unsupported` にする（成功扱いだとジョブが適用済みとして履歴へ載せる）。
+- 途中で止まった項目は、実際の属性を読み直して元の属性へ戻す（best-effort）。暗号化済みの項目へ
+  圧縮を付ける手順は「復号 → 圧縮」で、圧縮できないボリュームでは復号だけが済んで止まる。ジョブはこの
+  項目を適用済みに数えず Undo にも載らないので、戻さなければ平文のまま残る。
+- **既知の制約**: 新属性も Undo 記録も一覧の値から作る。一覧を取った後に外部で暗号化された項目へ圧縮を
+  付けると、順方向は（排他の mask で）復号してから圧縮するが、記録の旧値に暗号化が無いので Undo は
+  解凍だけを行い、暗号化は戻らない。
+- リンク（リパースポイント）の圧縮・暗号化は拒否する（`Unsupported`）。どちらの API もリンク先の実体を
+  開くので、リンク自体を対象にする方針（#1402）と食い違い、一覧に出ているのとは別の項目を変えてしまう。
 
 途中キャンセル・部分失敗のときは、ジョブが「実際に適用できたパス」を完了通知へ載せ、履歴にはその
 subset だけが 1 操作として積まれる（`ForwardBulkChange`）。適用されなかった項目は Undo/Redo の対象に

@@ -169,6 +169,32 @@ fn set_attributes_works_on_paths_longer_than_max_path() {
     );
 }
 
+/// 長いパスのファイルで圧縮の付与と解除が効く（#1464）。FSCTL は `CreateFileW` で開くので、
+/// `\\?\` 変換が欠けると `MAX_PATH` 超でだけ失敗する。
+#[test]
+fn set_attributes_compresses_file_longer_than_max_path() {
+    use std::os::windows::fs::MetadataExt;
+    const C: u32 = 0x800;
+
+    let tmp = TempDir::new().expect("temp dir");
+    if !super::tests::ntfs_attribute_tests::compression_available(tmp.path(), "compress long path")
+    {
+        return;
+    }
+    let deep = deep_dir(tmp.path());
+    let file = deep.join("child.txt");
+    std::fs::write(&file, vec![b'a'; 64 * 1024]).expect("write");
+    let attrs = |p: &Path| std::fs::metadata(p).expect("metadata").file_attributes();
+
+    let fs = LocalFileSystem::new();
+    fs.set_attributes(&file, attrs(&file) | C)
+        .expect("長いパスで圧縮できること");
+    assert_eq!(attrs(&file) & C, C, "C が立つ");
+    fs.set_attributes(&file, attrs(&file) & !C)
+        .expect("長いパスで解凍できること");
+    assert_eq!(attrs(&file) & C, 0, "C が消える");
+}
+
 /// 長いパスに対する日時の読み書き（`CreateFileW` + `SetFileTime`）。
 #[test]
 fn update_timestamps_works_on_paths_longer_than_max_path() {
