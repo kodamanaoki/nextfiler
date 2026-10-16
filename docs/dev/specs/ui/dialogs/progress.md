@@ -484,9 +484,12 @@ UI スレッド                       バックグラウンドスレッド (JobM
 
 ### 動作
 
-- 最小化されていて `attention_restore_minimized` がオン → `ShowWindow(SW_RESTORE)`。
+- 最小化されていて `attention_restore_minimized` がオン → `ShowWindow(SW_RESTORE)`。ただし**前面が同じプロセスの
+  別の窓（別の主窓・ジョブ一覧など）なら戻しません**。`SW_RESTORE` は窓をアクティブにし、全主窓は同じ UI スレッドに
+  乗る（#798）のでフォアグラウンドの制限が効かず、別の窓へ打っていたキーが戻した窓の選択に当たるためです
+  （点滅だけで知らせます）。前面が別プロセスなら、フォアグラウンドの制限で前面には来ません。
 - `attention_flash_taskbar` がオンで、前面の窓がこの主窓（またはその owned 窓）でない →
   `FlashWindowEx(FLASHW_TRAY | FLASHW_TIMERNOFG)`。窓が前面に来ると OS が止めます。最小化から戻しただけでは
-  前面に来ない（フォアグラウンドの制限）ので、戻した後も点滅させます。
-- 判定は `attention: reason=… restore=… flash=…` としてログへ書きます。
-- 常駐でトレイへ隠している窓（タスクバーのボタンが無い）は対象外です。
+  前面に来ないので、戻した後も点滅させます。
+- 判定は `attention: reason=… foreground=… restore=… flash=…` としてログへ書きます。
+- 常駐でトレイへ隠している窓（`IsWindowVisible` が偽。タスクバーのボタンが無い）には何もしません。

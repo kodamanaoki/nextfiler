@@ -28,9 +28,11 @@
 //! [`finish_action::sync_window`]: crate::presentation::windows::finish_action::sync_window
 
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GA_ROOTOWNER, GetAncestor,
-    GetForegroundWindow, IsIconic, IsWindow, SW_RESTORE, ShowWindow,
+    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE,
+    ShowWindow,
 };
 
 use crate::domain::config::AppConfig;
@@ -53,21 +55,35 @@ pub struct AttentionActions {
     pub flash: bool,
 }
 
+/// 前面の窓がどこにあるか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Foreground {
+    /// この主窓か、その owned 窓（ダイアログ等）。
+    ThisWindow,
+    /// 同じプロセスの別の窓（別の主窓・この窓に owned でないモードレス窓）。
+    OtherWindowOfThisProcess,
+    /// 別のプロセスの窓、または前面の窓が無い。
+    Elsewhere,
+}
+
 /// 設定と窓の状態から、何をするかを決める。
 ///
-/// - `restore`: 最小化されていて、元に戻す設定がオン。
-/// - `flash`: 点滅の設定がオンで、前面がこの窓（とその owned 窓）でない。最小化されている窓は
-///   前面になりえないので、戻した後も点滅させる——戻すだけでは前面に来ない（フォアグラウンドの
-///   制限）ので、利用者が気付く手掛かりは点滅のほうになる。
+/// - `restore`: 最小化されていて、元に戻す設定がオンで、**前面が同じプロセスの別の窓ではない**。
+///   `SW_RESTORE` は窓をアクティブにし、全主窓は同じ UI スレッドに乗る（#798）ので、前面が同じ
+///   スレッドの窓ならフォアグラウンドの制限が効かず、戻した窓がキーボードフォーカスを奪う——
+///   別の窓へ打っていたキー（Del・Enter）がこの窓の選択に当たる。その場合は点滅だけで知らせる。
+///   前面が別プロセスなら、フォアグラウンドの制限で前面には来ない。
+/// - `flash`: 点滅の設定がオンで、前面がこの窓（とその owned 窓）でない。戻した後も点滅させる
+///   ——戻すだけでは前面に来ないので、利用者が気付く手掛かりは点滅のほうになる。
 pub fn decide(
     flash_enabled: bool,
     restore_enabled: bool,
     iconic: bool,
-    foreground_is_ours: bool,
+    foreground: Foreground,
 ) -> AttentionActions {
     AttentionActions {
-        restore: restore_enabled && iconic,
-        flash: flash_enabled && !foreground_is_ours,
+        restore: restore_enabled && iconic && foreground != Foreground::OtherWindowOfThisProcess,
+        flash: flash_enabled && foreground != Foreground::ThisWindow,
     }
 }
 
@@ -87,18 +103,31 @@ pub fn apply(window: HWND, config: &AppConfig, reason: AttentionReason) {
         return;
     }
     // SAFETY: 読むだけの Win32 呼び出し。`window` が壊れていれば `IsWindow` が偽を返す。
-    let (iconic, foreground_is_ours) = unsafe {
-        if !IsWindow(Some(window)).as_bool() {
+    let (iconic, foreground) = unsafe {
+        // 常駐でトレイへ隠した窓（`SW_HIDE`）は対象外——戻すとトレイの窓が勝手に画面へ出る。
+        // 最小化した窓は `WS_VISIBLE` を保つので、ここでは落ちない。
+        if !IsWindow(Some(window)).as_bool() || !IsWindowVisible(window).as_bool() {
             return;
         }
-        let foreground = GetForegroundWindow();
-        let ours = !foreground.is_invalid()
-            && (foreground == window || GetAncestor(foreground, GA_ROOTOWNER) == window);
-        (IsIconic(window).as_bool(), ours)
+        let fg = GetForegroundWindow();
+        let foreground = if fg.is_invalid() {
+            Foreground::Elsewhere
+        } else if fg == window || GetAncestor(fg, GA_ROOTOWNER) == window {
+            Foreground::ThisWindow
+        } else {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            if pid == GetCurrentProcessId() {
+                Foreground::OtherWindowOfThisProcess
+            } else {
+                Foreground::Elsewhere
+            }
+        };
+        (IsIconic(window).as_bool(), foreground)
     };
-    let actions = decide(flash_enabled, restore_enabled, iconic, foreground_is_ours);
+    let actions = decide(flash_enabled, restore_enabled, iconic, foreground);
     log::info!(
-        "attention: reason={reason:?} iconic={iconic} foreground_is_ours={foreground_is_ours} \
+        "attention: reason={reason:?} iconic={iconic} foreground={foreground:?} \
          restore={} flash={}",
         actions.restore,
         actions.flash
@@ -123,62 +152,57 @@ pub fn apply(window: HWND, config: &AppConfig, reason: AttentionReason) {
 
 #[cfg(test)]
 mod tests {
+    use super::Foreground::{Elsewhere, OtherWindowOfThisProcess, ThisWindow};
     use super::*;
+
+    fn actions(restore: bool, flash: bool) -> AttentionActions {
+        AttentionActions { restore, flash }
+    }
 
     #[test]
     fn nothing_happens_when_both_settings_are_off() {
-        assert_eq!(
-            decide(false, false, true, false),
-            AttentionActions::default()
-        );
+        assert_eq!(decide(false, false, true, Elsewhere), actions(false, false));
     }
 
     #[test]
     fn a_foreground_window_is_not_flashed() {
         assert_eq!(
-            decide(true, false, false, true),
-            AttentionActions {
-                restore: false,
-                flash: false
-            }
+            decide(true, false, false, ThisWindow),
+            actions(false, false)
         );
     }
 
     #[test]
     fn a_background_window_is_flashed() {
+        assert_eq!(decide(true, false, false, Elsewhere), actions(false, true));
         assert_eq!(
-            decide(true, false, false, false),
-            AttentionActions {
-                restore: false,
-                flash: true
-            }
+            decide(true, false, false, OtherWindowOfThisProcess),
+            actions(false, true)
         );
     }
 
     #[test]
     fn a_minimized_window_is_restored_and_flashed() {
+        assert_eq!(decide(true, true, true, Elsewhere), actions(true, true));
+    }
+
+    /// 前面が同じ UI スレッドの別の窓だと `SW_RESTORE` がフォーカスを奪う（打っていたキーが
+    /// この窓に当たる）ので戻さない。点滅は出す。
+    #[test]
+    fn a_window_is_not_restored_over_another_window_of_this_process() {
         assert_eq!(
-            decide(true, true, true, false),
-            AttentionActions {
-                restore: true,
-                flash: true
-            }
+            decide(true, true, true, OtherWindowOfThisProcess),
+            actions(false, true)
         );
     }
 
     #[test]
     fn restore_alone_does_not_flash() {
-        assert_eq!(
-            decide(false, true, true, false),
-            AttentionActions {
-                restore: true,
-                flash: false
-            }
-        );
+        assert_eq!(decide(false, true, true, Elsewhere), actions(true, false));
     }
 
     #[test]
     fn a_window_that_is_not_minimized_is_not_restored() {
-        assert!(!decide(false, true, false, false).restore);
+        assert!(!decide(false, true, false, Elsewhere).restore);
     }
 }

@@ -101,6 +101,18 @@ impl Ledger {
         self.busy.contains(&window)
     }
 
+    /// 窓の「処理中」を書き、遷移を返す。`window_settled` は**この窓が**処理中から落ち着いた
+    /// 書き込みだけで真（注意喚起, #2669）——落ち着いたままの書き直し（列の進行・再列挙のたびに
+    /// 呼ばれる）では鳴らさない。`all_settled` は [`set_busy`](Self::set_busy) の戻り値と同じ。
+    pub fn transition(&mut self, window: isize, busy: bool) -> BusyTransition {
+        let was_busy = self.is_busy(window);
+        let all_settled = self.set_busy(window, busy);
+        BusyTransition {
+            window_settled: was_busy && !busy,
+            all_settled,
+        }
+    }
+
     /// 全窓が落ち着いていて、孤児になったジョブも無いか。
     pub fn all_idle(&self) -> bool {
         self.busy.is_empty() && self.orphaned == 0
@@ -122,6 +134,15 @@ impl Ledger {
     pub fn set_reservation(&mut self, action: FinishAction) {
         self.reservation = action;
     }
+}
+
+/// [`Ledger::transition`] の結果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BusyTransition {
+    /// この窓が処理中から落ち着いた。
+    pub window_settled: bool,
+    /// この書き込みで全窓が落ち着いた。
+    pub all_settled: bool,
 }
 
 thread_local! {
@@ -264,12 +285,11 @@ pub fn sync_window(state: &WindowState) {
         return;
     };
     let busy = state.ui.processing_tasks_count > 0 || state.ui.command_sequence.is_some();
-    let (window_settled, became_idle) = with(|l| {
-        let was_busy = l.is_busy(window.0 as isize);
-        let became_idle = l.set_busy(window.0 as isize, busy);
-        (was_busy && !busy, became_idle)
-    });
-    if became_idle && reservation().is_reserved() {
+    let BusyTransition {
+        window_settled,
+        all_settled,
+    } = with(|l| l.transition(window.0 as isize, busy));
+    if all_settled && reservation().is_reserved() {
         post_app_message(window, AppMessage::CheckFinishAction);
     }
     // 注意喚起（#2669）は**この窓の**遷移で鳴らす（全窓ではない——別の窓が処理中でも、この窓の
@@ -388,15 +408,48 @@ mod tests {
         assert!(!ledger.set_busy(1, false), "2 度目の書き込みは遷移しない");
     }
 
-    /// 注意喚起（#2669）は窓ごとに判定する。別の窓が処理中でも、この窓は落ち着いている。
+    /// 注意喚起（#2669）は窓ごとに判定する。別の窓が処理中でも、この窓の遷移は報告する。
     #[test]
     fn a_window_settles_while_another_is_busy() {
         let mut ledger = Ledger::default();
-        ledger.set_busy(1, true);
-        ledger.set_busy(2, true);
-        assert!(!ledger.set_busy(1, false), "全窓はまだ落ち着いていない");
-        assert!(!ledger.is_busy(1), "窓 1 は落ち着いた");
-        assert!(ledger.is_busy(2));
+        ledger.transition(1, true);
+        ledger.transition(2, true);
+        assert_eq!(
+            ledger.transition(1, false),
+            BusyTransition {
+                window_settled: true,
+                all_settled: false
+            },
+            "窓 2 が処理中でも窓 1 の遷移は報告する"
+        );
+        assert_eq!(
+            ledger.transition(2, false),
+            BusyTransition {
+                window_settled: true,
+                all_settled: true
+            }
+        );
+    }
+
+    /// 遷移でない書き込み（落ち着いたまま・処理中のまま・処理中へ入る）では鳴らさない。
+    /// `sync_window` は列の進行や再列挙のたびに呼ばれるので、ここが崩れると点滅が繰り返される。
+    #[test]
+    fn only_busy_to_idle_settles_a_window() {
+        let mut ledger = Ledger::default();
+        assert!(
+            !ledger.transition(1, false).window_settled,
+            "最初から落ち着いている"
+        );
+        assert!(!ledger.transition(1, true).window_settled, "処理中へ入る");
+        assert!(!ledger.transition(1, true).window_settled, "処理中のまま");
+        assert!(
+            ledger.transition(1, false).window_settled,
+            "処理中→落ち着いた"
+        );
+        assert!(
+            !ledger.transition(1, false).window_settled,
+            "落ち着いたままの書き直し"
+        );
     }
 
     #[test]
