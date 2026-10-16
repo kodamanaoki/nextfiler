@@ -92,17 +92,21 @@ Concurrent レーンで並行実行中のジョブ（ファイルの検証・チ
 │  [アイテム名（省略表示）                           ]    │  Y=43
 │  [████████████████████████████ バイト進捗バー    ]    │  Y=71
 │  [12.3 MB/秒　残り 約 1 分 20 秒                  ]    │  Y=99
-│                               [キャンセル]              │  Y=143
+│  完了時: [何もしない ▼]                                 │  Y=127
+│                               [キャンセル]              │  Y=175
 └─────────────────────────────────────────────────────────┘
- 高さ: 185 px
+ 高さ: 217 px
 ```
 
 | 定数 | 値 |
 | ---- | -- |
-| ダイアログ高さ (`SINGLE_FILE_DIALOG_HEIGHT`) | 185 px |
+| ダイアログ高さ (`SINGLE_FILE_DIALOG_HEIGHT`) | 217 px |
 | バイト進捗バー Y (`SINGLE_FILE_BYTES_BAR_Y`) | 71 px |
 | 速度・残り時間の行 Y (`SINGLE_FILE_RATE_Y`) | 99 px |
-| キャンセルボタン Y (`SINGLE_FILE_CANCEL_Y`) | 143 px |
+| 「完了時」の行 Y (`SINGLE_FILE_FINISH_Y`) | 127 px |
+| キャンセルボタン Y (`SINGLE_FILE_CANCEL_Y`) | 175 px |
+
+「完了時」の行（§12、#1460）は**ボタン帯の外**に置きます。帯は `button_area_bg` で塗られますが、STATIC の地は `WM_CTLCOLORSTATIC` でウィンドウの地になるので、帯の中に置くとラベルだけが違う色の箱として浮くためです（`the_finish_action_row_stays_above_the_button_area` が固定）。行の高さは 24 px（`FINISH_ROW_H`）、ラベル（id 105）は行の上端から +4 px、ドロップダウンリストのコンボ（id 106）は行の上端に置きます。
 
 ### 2-2. 複数ファイル用ダイアログ
 
@@ -115,18 +119,22 @@ Concurrent レーンで並行実行中のジョブ（ファイルの検証・チ
 │  [████████████████████████████ ファイル数バー    ]    │  Y=71
 │  [████████████████████████████ バイト進捗バー    ]    │  Y=99
 │  [12.3 MB/秒                                      ]    │  Y=127
-│                               [キャンセル]              │  Y=171
+│  完了時: [何もしない ▼]                                 │  Y=155
+│                               [キャンセル]              │  Y=203
 └─────────────────────────────────────────────────────────┘
- 高さ: 213 px
+ 高さ: 245 px
 ```
 
 | 定数 | 値 |
 | ---- | -- |
-| ダイアログ高さ (`MULTI_FILE_DIALOG_HEIGHT`) | 213 px |
+| ダイアログ高さ (`MULTI_FILE_DIALOG_HEIGHT`) | 245 px |
 | ファイル数バー Y (`MULTI_FILE_COUNT_BAR_Y`) | 71 px |
 | バイト進捗バー Y (`MULTI_FILE_BYTES_BAR_Y`) | 99 px |
 | 速度・残り時間の行 Y (`MULTI_FILE_RATE_Y`) | 127 px |
-| キャンセルボタン Y (`MULTI_FILE_CANCEL_Y`) | 171 px |
+| 「完了時」の行 Y (`MULTI_FILE_FINISH_Y`) | 155 px |
+| キャンセルボタン Y (`MULTI_FILE_CANCEL_Y`) | 203 px |
+
+「完了時」の行の置き方は 1 ファイル用と同じです（§12）。
 
 ---
 
@@ -138,6 +146,8 @@ Concurrent レーンで並行実行中のジョブ（ファイルの検証・チ
 | プログレスバー | `msctls_progress32` | `PBS_SMOOTH` |
 | 速度・残り時間の行 | `STATIC` | 既定（ID = `RATE_TEXT_ID` = 104） |
 | キャンセルボタン | `BUTTON` | `BS_PUSHBUTTON`、ID = `IDCANCEL` (2) |
+| 「完了時:」ラベル | `STATIC` | 既定（ID = `FINISH_LABEL_ID` = 105、幅 72 px） |
+| 「完了時」コンボ | `COMBOBOX` | `CBS_DROPDOWNLIST`、ID = `FINISH_COMBO_ID` = 106（幅 140 px、ドロップダウン込みの高さ 160 px） |
 
 プログレスバーの範囲は `PBM_SETRANGE32` で設定します。
 
@@ -349,6 +359,19 @@ UI スレッド                       バックグラウンドスレッド (JobM
 | `duration-minutes-seconds` | 約 {$minutes} 分 {$seconds} 秒 | about {$minutes} min {$seconds} sec |
 | `duration-seconds` | 約 {$seconds} 秒 | about {$seconds} sec |
 | `progress-calculating-size` | サイズを計算中... | Calculating size... |
+| `finish-action-label` | 完了時: | When done: |
+| `finish-action-none` | 何もしない | Do nothing |
+| `finish-action-sleep` | スリープ | Sleep |
+| `finish-action-hibernate` | 休止状態 | Hibernate |
+| `finish-action-shutdown` | シャットダウン | Shut down |
+| `finish-action-countdown-title` | すべてのジョブが完了しました | All jobs finished |
+| `finish-action-countdown` | カウントダウン窓の本文（`$seconds` `$action`） | 同左 |
+| `finish-action-countdown-paused` | モーダル待ちで止めている間の本文（`$seconds` `$action`） | 同左 |
+| `finish-action-execute-now` | 今すぐ実行 | Run now |
+| `finish-action-failed` | 「{ $action }」を実行できませんでした: { $detail } | Could not run "{ $action }": { $detail } |
+| `finish-action-orphaned` | ジョブの途中でウィンドウが閉じられたので予約を取り消した旨 | 同左 |
+| `finish-action-unavailable` | 孤児があるので予約できない旨（再起動で戻る） | 同左 |
+| `finish-action-cancelled-window-closed` | カウントダウンの窓が閉じられたので「{ $action }」を取り消した旨 | 同左 |
 
 ---
 
@@ -366,3 +389,72 @@ UI スレッド                       バックグラウンドスレッド (JobM
 | [src/infrastructure/local_filesystem/total_bytes.rs](../../../../../src/infrastructure/local_filesystem/total_bytes.rs) | 総バイト量の算出（フォルダーを含む場合の非同期走査） |
 | [src/application/job_manager.rs](../../../../../src/application/job_manager.rs) | 進捗コールバック（`FileOperationNotifier` トレイト）/ `request_cancel()` |
 | [src/presentation/windows/main_window/app_message.rs](../../../../../src/presentation/windows/main_window/app_message.rs) | `AppMessage::FileOpProgress` / `FileOpComplete` / `FileOpCancel` の定義と搬送 |
+| [src/presentation/windows/finish_action.rs](../../../../../src/presentation/windows/finish_action.rs) | 完了時アクションの予約・全窓の「処理中」台帳・コンボの同期・`tick_decision`（#1460） |
+| [src/presentation/dialogs/finish_action_countdown_dialog.rs](../../../../../src/presentation/dialogs/finish_action_countdown_dialog.rs) | カウントダウン窓（`NextFilerFinishActionWindow`） |
+| [src/infrastructure/power.rs](../../../../../src/infrastructure/power.rs) | 電源操作の可否（`is_available`）と実行（`execute`） |
+
+---
+
+## 12. 完了時アクション（#1460）
+
+進捗ダイアログ（1 ファイル用・複数ファイル用の両方）のボタン行に「完了時」コンボを置き、
+ジョブがすべて終わったあとの電源操作を予約できます。
+
+### 項目と予約
+
+- 項目は **何もしない / スリープ / 休止状態 / シャットダウン**。この機で使えない操作は項目に載せません
+  （コンボの項目は個別に無効化できず、載せると選べて 0 秒で失敗するため）。可否は
+  `power::is_available`（`GetPwrCapabilities`）で、スリープは S1〜S3 かモダンスタンバイ（AoAc）、
+  休止は S4 かつ休止ファイルあり。項目の位置は `FinishAction::ALL` の位置と一致しないので、
+  項目データに `ALL` での位置を持たせて読み書きします。
+- 予約は**プロセスで 1 つ**。どのダイアログで変えても `finish_action::set_reservation` が
+  登録済みの全コンボへ `CB_SETCURSEL` で映します。config には保存しません。
+- 実行・取り消しのあとは「何もしない」へ戻ります（1 回きり）。
+
+### 「全ジョブ完了」の判定
+
+- 判定はプロセス全体（全窓）。各窓が `processing_tasks_count > 0 || command_sequence.is_some()` を
+  台帳（`finish_action.rs` のスレッドローカル）へ書き、全窓が空になった瞬間が「完了」です。
+- 書く地点は、投入の合流点 `record_job_submission`、完了の合流点 `handle_file_op_complete`、
+  内蔵コマンドの列（#1536）の開始・終了、窓の `WM_DESTROY`（`forget_window`）。
+  **処理中のまま壊れた窓は「落ち着いた」に数えません**——窓を閉じても `JobManager` は走っているジョブを止めず、
+  完了は壊れた窓へ届かないので数えられません。そうした窓は孤児として数え続け、そのプロセスでは予約を発火させません（安全側）。
+  孤児が出た時点で予約があれば外し（全コンボの表示も「何もしない」へ戻す）、残っている窓へトーストで知らせます
+  （`finish-action-orphaned`）。以降コンボで予約を選んでも「何もしない」へ戻し、予約できない旨を知らせます
+  （`finish-action-unavailable`）。
+  `Dedicated` 経路のジョブ（一覧取得など）は数えません。
+- 全窓が落ち着いた瞬間に予約があれば `AppMessage::CheckFinishAction` を**投函**し、配送先で
+  再確認してからカウントダウン窓を開きます。落ち着いた地点は完了処理や列の判定の途中で、
+  その残り（次の投入）より先に判定を確定させないためです。
+
+### カウントダウン
+
+- モードレス・最前面の窓（`NextFilerFinishActionWindow`）で、60 秒（`COUNTDOWN_SECONDS`）。
+- 1 秒ごとに `tick_decision`:
+  - 予約が外れた／ジョブが再び走った → 窓を閉じて待ちへ戻る（予約は残す）。「走った」は状態だけでなく
+    台帳の世代（窓が処理中へ入った回数）でも見る——1 秒の間に始まって終わる短いジョブ（リネーム等）は、
+    見直しの時点では落ち着いて見えるため。開いている間にもう一度見直しが届いたら、その時点の予約の操作で
+    60 秒から数え直す（開いている間に予約を変えていても、新しい操作へ差し替わる）
+  - どれかの主窓がモーダルで無効化されている → 秒数を止める（主窓を owner にしたエラー・転送レポート・
+    同期プレビューなど、利用者の判断待ちの画面がある間は実行しない。主窓以外を owner にしたモーダルは
+    主窓を無効化しないので、この判定には掛からない）
+  - 0 秒 → 実行
+- ［今すぐ実行］で待たずに実行、［キャンセル］（既定ボタン。Enter・×も取り消し）で予約ごと取り消します。
+  ［今すぐ実行］も 1 秒ごとの見直しと同じ条件を通します。ジョブが再び走った・予約が変わったなら実行せずに
+  閉じて待ちへ戻り、判断待ちのモーダルがあるなら何もしません（見直しを待たずに押されると、別の窓で始めた
+  コピーの書き込み中に電源を落とせてしまうため）。
+  Esc（`IDCANCEL`）が効くのは主窓の通常のメッセージループの間だけです（モーダルループの中では
+  `pretranslate` を通らない。その間はカウントダウン自体が止まっている）。
+- カウントダウン窓は主窓が所有するので、主窓を閉じると一緒に壊れます。自分で閉じた（取り消し・実行・
+  中断）以外の破棄は取り消しとして扱い、予約を外して、残っている窓へトーストで知らせます
+  （`finish-action-cancelled-window-closed`）。主窓を最小化すると一緒に隠れます（`WS_EX_TOPMOST` は Z 順を
+  変えるだけ）が、その間もカウントダウンは進みます。
+
+### 実行
+
+- スリープ・休止は `SetSuspendState`。シャットダウンは `SeShutdownPrivilege` を有効化して
+  `ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF)`。設定は既存の `WM_ENDSESSION` で保存されます（#2194）。
+- 失敗と予約の取り消しは `AppMessage::FinishActionNotice` でトースト。
+- debug ビルドは**既定で空実行**です。環境変数 `NEXTFILER_FINISH_ACTION_LIVE` が無い限り、実行の代わりに
+  `finish action: would execute <X>` をログへ書きます（release では読まず常に実行）。開発機では複数の
+  セッションが debug ビルドを同時に検証するので、付け忘れで開発機ごと落とさないよう既定を安全側に置いています。

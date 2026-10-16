@@ -85,6 +85,7 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 - キャンセルボタンで操作を中断可能
 - 進捗ダイアログを出すかはレーンではなく `op_type` で決まります（読み取り系は出さない）
 - 詳細仕様: [progress.md](ui/dialogs/progress.md) / [ファイル操作ジョブと JobManager](../architecture/file_operation_jobs.md)
+- 完了時アクション（#1460）: 進捗ダイアログの「完了時」コンボでスリープ / 休止状態 / シャットダウンを予約でき、全窓のジョブが終わると 60 秒の取り消せるカウントダウンのあとに 1 回だけ実行します（予約は保存しません）。詳細は [progress.md §12](ui/dialogs/progress.md)
 
 ---
 

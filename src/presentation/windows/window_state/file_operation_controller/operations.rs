@@ -793,6 +793,8 @@ impl FileOperationController {
         // ジョブはどれもここを通る（processing カウントを +1 する唯一の場所）ので、ここで
         // 控えれば入口ごとに足す必要が無い。
         super::super::CommandSequenceController::on_job_submitted(state, id);
+        // 完了時アクション（#1460）の台帳へ、この窓が処理中になったことを書く。
+        crate::presentation::windows::finish_action::sync_window(state);
         if let Some(label) = label {
             state.ui.pending_op_labels.insert(id, label);
         }

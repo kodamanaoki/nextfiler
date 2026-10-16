@@ -1107,6 +1107,19 @@ pub unsafe fn handle(
                     CommandSequenceController::advance(unsafe { &mut *state_ptr }, hwnd);
                 }
             }
+            // 完了時アクション（#1460）。借用は開く前に閉じる（`open_job_list` と同じ区間割り）。
+            AppMessage::CheckFinishAction => unsafe {
+                open_finish_action_countdown(hwnd, state_ptr);
+            },
+            AppMessage::FinishActionNotice { message } => {
+                if !state_ptr.is_null() {
+                    use crate::presentation::components::toast_notification::ToastOptions;
+                    let state = unsafe { &mut *state_ptr };
+                    if let Some(toast) = &mut state.ui.toast_manager {
+                        toast.show(ToastOptions::warning(message));
+                    }
+                }
+            }
             AppMessage::RunUserCommandAlias { alias } => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };
@@ -2606,6 +2619,36 @@ unsafe fn open_job_list(hwnd: HWND, state_ptr: *mut WindowState) {
     };
     // 区間 2。借用は 1 つも生きていない。
     job_list_dialog::open(hwnd, rows, ui_font);
+}
+
+/// 完了時アクションのカウントダウンを開く（[`AppMessage::CheckFinishAction`] の配送先, #1460）。
+///
+/// 投函から配送までの間に状況が変わりうるので、予約と「全窓が落ち着いている」をここで
+/// もう一度確かめる。既に開いていれば何もしない。
+///
+/// [`AppMessage::CheckFinishAction`]: crate::presentation::windows::main_window::app_message::AppMessage::CheckFinishAction
+///
+/// # Safety
+///
+/// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
+unsafe fn open_finish_action_countdown(hwnd: HWND, state_ptr: *mut WindowState) {
+    use crate::presentation::dialogs::finish_action_countdown_dialog;
+    use crate::presentation::windows::finish_action;
+
+    if state_ptr.is_null() {
+        return;
+    }
+    let action = finish_action::reservation();
+    if !action.is_reserved() || !finish_action::all_idle() {
+        return;
+    }
+    // 区間 1。`ui_font` は `Copy`。
+    let ui_font = {
+        let state = unsafe { &*state_ptr };
+        state.ui.theme_state.ui_font.unwrap_or_default()
+    };
+    // 区間 2。借用は 1 つも生きていない。
+    finish_action_countdown_dialog::open(hwnd, action, ui_font);
 }
 
 /// ジョブ一覧の行を組み直して押し込む（[`AppMessage::RefreshJobList`] の配送先, #2019）。

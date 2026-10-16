@@ -107,6 +107,11 @@ pub fn run_message_loop() {
             if crate::presentation::dialogs::job_list_dialog::pretranslate(&message) {
                 continue;
             }
+            // 完了時アクションのカウントダウン（#1460）も同じ理由のモードレス窓。
+            if crate::presentation::dialogs::finish_action_countdown_dialog::pretranslate(&message)
+            {
+                continue;
+            }
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }

@@ -422,6 +422,9 @@ impl FileOperationController {
         UndoController::handle_completion(state, job_id, op_type, result.is_ok(), transfer_undo);
 
         state.ui.processing_tasks_count = state.ui.processing_tasks_count.saturating_sub(1);
+        // 完了時アクション（#1460）の台帳へ。全窓が落ち着けば見直しを**投函**する——この後に
+        // 続く投入（新規フォルダーへの移動・同期の実行）や列の次のステップより先に判定しない。
+        crate::presentation::windows::finish_action::sync_window(state);
         let label = state.ui.pending_op_labels.remove(&job_id);
         // 完了したジョブをセッション内履歴へ（#2020）。registry は notify_complete の前に消えて
         // いるので、ここで受けた材料（ラベル・結果・報告）が履歴の全てになる。UI 側で確定した
@@ -6116,6 +6119,67 @@ mod tests {
                 "処理中件数: {why}"
             );
         }
+    }
+
+    /// **投入の合流点が、完了時アクション（#1460）の台帳へこの窓を「処理中」と書くこと。**
+    ///
+    /// こちらが抜けると危ない側に倒れる——カウントダウン中に新しいコピーを始めても台帳は
+    /// 落ち着いたままで、そのコピーの書き込み中に電源を落とす。
+    #[test]
+    fn submission_marks_the_window_busy_for_the_finish_action() {
+        use crate::presentation::windows::finish_action;
+
+        finish_action::reset_for_test();
+        let (mut state, _dialog_service, _fs) = setup_test_state();
+        state.ui.main_window = Some(HWND(0x1467 as *mut _));
+        finish_action::sync_window(&state);
+        assert!(finish_action::all_idle(), "前提: 何も走っていない");
+
+        FileOperationController::record_job_submission(
+            &mut state,
+            crate::application::job_manager::JobId::from_raw(1),
+            None,
+        );
+        assert!(!finish_action::all_idle(), "投入しても処理中にならない");
+        finish_action::reset_for_test();
+    }
+
+    /// 完了の合流点が、完了時アクション（#1460）の台帳へこの窓の「処理中」を書き戻す。
+    ///
+    /// 書き戻しが抜けると、全窓のジョブが終わっても台帳は処理中のままで、予約した
+    /// シャットダウンが永久に起きない（逆に投入側が抜けると、走っている最中に起きる）。
+    #[test]
+    fn completion_updates_the_finish_action_ledger() {
+        use crate::presentation::windows::finish_action;
+
+        finish_action::reset_for_test();
+        let (mut state, _dialog_service, _fs) = setup_test_state();
+        state.ui.main_window = Some(HWND(0x1462 as *mut _));
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        state.ui.processing_tasks_count = 2;
+        finish_action::sync_window(&state);
+        assert!(!finish_action::all_idle());
+
+        let complete = |state: &mut WindowState, raw: u64| {
+            FileOperationController::handle_file_op_complete(
+                state,
+                HWND(std::ptr::null_mut()),
+                CompletePayload {
+                    job_id: crate::application::job_manager::JobId::from_raw(raw),
+                    op_type: crate::application::job_manager::file_op::COPY_ITEMS,
+                    result: Ok(()),
+                    transfer_undo: None,
+                    transfer_report: None,
+                },
+            );
+        };
+        complete(&mut state, 1);
+        assert!(!finish_action::all_idle(), "まだ 1 本走っている");
+        complete(&mut state, 2);
+        assert!(finish_action::all_idle(), "最後の 1 本が終わった");
+        finish_action::reset_for_test();
     }
 
     // ================================================================
