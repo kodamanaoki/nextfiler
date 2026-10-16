@@ -89,6 +89,34 @@ impl OperationRecord {
     }
 }
 
+impl OperationRecord {
+    /// [`mutated_paths`](Self::mutated_paths) のどれかが、ローカル（シェルで扱える FS）以外の
+    /// FS にあるか。そこではパスから親子を導けないので、依存の判定を保守側へ倒すのに使う
+    /// （[`undo_blockers`]）。転送は変えた側の FS——コピーは宛先、移動は出所と宛先——を見る。
+    fn touches_non_local(&self) -> bool {
+        let remote =
+            |fs: &std::sync::Arc<dyn crate::domain::FileSystem>| fs.as_shell_actionable().is_none();
+        match self {
+            OperationRecord::Copy { dest_fs, .. } => remote(dest_fs),
+            OperationRecord::Move {
+                src_fs, dest_fs, ..
+            } => remote(src_fs) || remote(dest_fs),
+            OperationRecord::Rename { fs, .. }
+            | OperationRecord::Create { fs, .. }
+            | OperationRecord::Delete { fs, .. }
+            | OperationRecord::Duplicate { fs, .. }
+            | OperationRecord::CreateDirs { fs, .. }
+            | OperationRecord::Shortcut { fs, .. }
+            | OperationRecord::Link { fs, .. }
+            | OperationRecord::BatchRename { fs, .. }
+            | OperationRecord::SetAttributes { fs, .. }
+            | OperationRecord::UpdateTimestamps { fs, .. } => remote(fs),
+            // 変えたものが分からない段は、`mutated_paths` が `None` を返して別に塞ぐ。
+            OperationRecord::Opaque { .. } => true,
+        }
+    }
+}
+
 /// パスの比較キー。ローカルは大文字小文字を区別しないので小文字へ畳み、区切りを `\` に揃え、
 /// 末尾の区切りを落とす。他の FS（クラウドの ID パス等）も同じ規則で畳む——区別して取りこぼす
 /// より、畳んで余分に塞ぐ側へ倒す。
@@ -159,18 +187,33 @@ impl KeySet {
 /// 阻害元は「`stack[i]` と変更したパスが重なる段」と「変えたものが分からない段（`Opaque`）」。
 /// `stack[i]` 自身が分からない段なら、重なりは判定できないが、そもそも取り消せない
 /// （`is_undoable` が偽）ので空のままにする。
+///
+/// **ローカル以外の FS を変えた段どうしは、パスに関係なく重なるものとみなす**（PR#2699 レビュー
+/// P2）。パスの前方一致で親子を言えるのはローカルだけで、Google Drive / Box はフラットな ID の
+/// パスなので、子のパスは親の配下に現れない。ローカルのフォルダーを Google Drive へ移動して中に
+/// ファイルを作った後で移動だけを戻すと、宛先と子のパスが重ならないまま、作ったファイルごと
+/// フォルダーを持ち帰る。FS は親子を答える手段を持たないので、判定できない組は塞ぐ側へ倒す
+/// （パスで階層を表す SFTP なども一緒に塞がれるが、取りこぼすより余分に塞ぐ）。
 pub fn undo_blockers(stack: &[HistoryEntry]) -> Vec<Vec<usize>> {
-    let keys: Vec<Option<KeySet>> = stack
+    let keys: Vec<Option<(KeySet, bool)>> = stack
         .iter()
-        .map(|e| e.record.mutated_paths().map(KeySet::new))
+        .map(|e| {
+            e.record
+                .mutated_paths()
+                .map(|paths| (KeySet::new(paths), e.record.touches_non_local()))
+        })
         .collect();
     (0..stack.len())
         .map(|i| {
-            let Some(mine) = &keys[i] else {
+            let Some((mine, mine_remote)) = &keys[i] else {
                 return Vec::new();
             };
             (i + 1..stack.len())
-                .filter(|&j| keys[j].as_ref().is_none_or(|theirs| mine.overlaps(theirs)))
+                .filter(|&j| {
+                    keys[j].as_ref().is_none_or(|(theirs, theirs_remote)| {
+                        (*mine_remote && *theirs_remote) || mine.overlaps(theirs)
+                    })
+                })
                 .collect()
         })
         .collect()
@@ -464,6 +507,45 @@ mod tests {
         assert_eq!(blockers[2], vec![3]);
         assert!(blockers[3].is_empty(), "Opaque 自身は判定しない");
         assert!(blockers[4].is_empty());
+    }
+
+    /// ID ベースの FS では子のパスが親の配下に現れないので、ローカル以外を変えた段どうしは
+    /// パスが重ならなくても塞ぐ（PR#2699 レビュー P2）。ローカルの段は巻き込まない。
+    #[test]
+    fn blockers_treat_non_local_steps_as_overlapping() {
+        let cloud: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        // 0: ローカルのフォルダーをクラウドへ移動（宛先は ID のパス）。
+        let move_to_cloud = OperationRecord::Move {
+            src_fs: fs(),
+            dest_fs: cloud.clone(),
+            dest_dir: PathBuf::from("gdrive://root"),
+            items: vec![(PathBuf::from(r"C:\w\dir"), PathBuf::from("gdrive://idA"))],
+            src_parent: PathBuf::from(r"C:\w"),
+            placements: Default::default(),
+            undo_placements: Default::default(),
+            acl_snapshots: Vec::new(),
+            verify: false,
+        };
+        // 1: ローカルの無関係な改名。2: 移動したフォルダーの中にファイルを作る（子は別 ID）。
+        let create_in_cloud = OperationRecord::Create {
+            fs: cloud,
+            created: PathBuf::from("gdrive://idB"),
+            name: "new.txt".into(),
+            kind: super::super::CreateKind::File {
+                parent: PathBuf::from("gdrive://idA"),
+            },
+        };
+        let stack = vec![
+            at(1, move_to_cloud),
+            at(2, rename(r"C:\w\x", r"C:\w\y")),
+            at(3, create_in_cloud),
+        ];
+        let blockers = undo_blockers(&stack);
+        assert_eq!(blockers[0], vec![2], "クラウドでの作成が移動を塞ぐ");
+        assert!(
+            blockers[1].is_empty(),
+            "ローカルの段はクラウドの段に塞がれない"
+        );
     }
 
     #[test]
