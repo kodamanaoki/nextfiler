@@ -1836,8 +1836,7 @@ enum HistoryOutcome {
     Whole,
     /// 記録の一部だけが動いた（一括リネームの Undo / Redo・リンクの Undo・複製の Undo / Redo・
     /// 一括作成とショートカットの Undo・移動とコピーの Undo / Redo・属性／タイムスタンプ一括変更の
-    /// Undo / Redo）。`done` は
-    /// 向こう側のスタックへ、`rest` は元のスタックへ。
+    /// Undo / Redo）。`done` は向こう側のスタックへ、`rest` は元のスタックへ。
     Partial {
         done: Box<HistoryEntry>,
         rest: Box<HistoryEntry>,
@@ -3800,9 +3799,8 @@ impl UndoState {
             // 一括作成とショートカットの Undo・移動とコピー・属性／タイムスタンプ一括変更）の部分失敗は、
             // 前向きが部分成功を実績の 1 バッチとして積む（`build_batch_rename_record`）のと対称に、
             // 実際に動いた分だけが向こうのスタックへ移り、残りが元のスタックに残る（#2358 / #2492 /
-            // #2495 / #2513 / #2675）。移動とコピーの
-            // やり直しは成功でも、［スキップ］した項目が残れば同じく分かれる（#2502 / #2514）。判定は `follow_tags` と同じ
-            // `split_history_outcome`。
+            // #2495 / #2513 / #2675）。移動とコピーのやり直しは成功でも、［スキップ］した項目が
+            // 残れば同じく分かれる（#2502 / #2514）。判定は `follow_tags` と同じ `split_history_outcome`。
             JobHistoryContext::Undo(done) => {
                 let to_redo = |done: HistoryEntry| {
                     // 戻しが衝突回避で別名になったら、やり直しがその名前から始まるよう直す（#2353）。
@@ -12798,6 +12796,15 @@ mod tests {
         }
     }
 
+    /// 失敗・キャンセルで終わった一括変更の実績。ジョブは適用できたパスを載せ、`clean` を偽で返す
+    /// （`write_applied_subset`）。
+    fn failed_info(paths: &[&str]) -> TransferUndoInfo {
+        TransferUndoInfo {
+            clean: false,
+            ..applied_info(paths)
+        }
+    }
+
     /// 全件適用できたときの実績（`TransferUndoInfo`）。一括変更は `(path, path)` 対で運ぶ。
     fn applied_info(paths: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
@@ -12983,7 +12990,7 @@ mod tests {
     fn bulk_change_undo_redo_partial_failure_splits_done_and_rest() {
         // #2675: 一括変更の Undo / Redo が b だけで失敗し a と c が適用できたら、a と c を向こう側、
         // b を元の側へ分ける。全体を元へ戻すと、動いた a と c がどの記録にも載らない。
-        let info = applied_info(&["C:\\a.txt", "C:\\c.txt"]);
+        let info = failed_info(&["C:\\a.txt", "C:\\c.txt"]);
         for record in bulk_change_records_abc() {
             for undo in [true, false] {
                 let entry = HistoryEntry::from(record.clone());
@@ -13009,8 +13016,8 @@ mod tests {
     #[test]
     fn bulk_change_undo_redo_failure_with_none_or_all_done_is_unchanged_or_whole() {
         // 0 件は従来どおり記録全体を元へ（`Unchanged`）、全件は全体を向こうへ（`Whole`）。
-        let none = applied_info(&[]);
-        let all = applied_info(&["C:\\a.txt", "C:\\b.txt", "C:\\c.txt"]);
+        let none = failed_info(&[]);
+        let all = failed_info(&["C:\\a.txt", "C:\\b.txt", "C:\\c.txt"]);
         for record in bulk_change_records_abc() {
             for undo in [true, false] {
                 let entry = HistoryEntry::from(record.clone());
@@ -13036,7 +13043,7 @@ mod tests {
     fn bulk_change_partial_undo_redo_moves_done_across_stacks() {
         // #2675: Redo が一部だけ通ったら、やり直せた分が Undo スタックへ積まれ、次の `Z` が
         // 1 つ前の操作でなくそれを取り消す。Undo の一部成功も対称に、戻せた分が Redo へ。
-        let info = applied_info(&["C:\\a.txt", "C:\\c.txt"]);
+        let info = failed_info(&["C:\\a.txt", "C:\\c.txt"]);
         for record in bulk_change_records_abc() {
             // Redo の部分成功。
             let mut s = UndoState::default();

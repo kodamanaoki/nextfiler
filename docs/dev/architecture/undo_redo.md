@@ -90,7 +90,7 @@ Application   JobManager (job_manager.rs)
   （batch rename と同じ扱い）。全件をそのまま記録すると、途中キャンセルで適用されなかった項目まで Redo が
   変更してしまい、逆に成功時のみ記録すると、部分失敗で数件だけ変わった状態が履歴に載らず次の Undo が
   「その 1 つ前の操作」を取り消してしまう。逆適用は削除を伴わない絶対値設定なので冪等的で、subset に対して
-  安全に適用できる。
+  安全に適用できる。Undo / Redo の部分失敗も同じ実績で済んだ分と残りへ分ける（#2675。下の「スタック間の移動」）。
 - **旧値が欠けた項目を含む `UpdateTimestamps` は可逆にしない**（#1621）。Undo は `old` を絶対値で
   書き戻すので、`new` が `Some` の種別に `old` が無いとその種別は据え置きになり、3 種とも欠ければ
   `update_timestamps(None, None, None)` ＝**成功扱いの no-op**（ローカルは `SetFileTime` に NULL を 3 つ、
@@ -580,6 +580,12 @@ Undo は `DescendedPlacement.origin`（器の実名 `rel_dir` と子の実名 `n
     `placements` は項目と一緒に、タグの写しは区切り `tag_spans` で振り分ける（コピーの Undo #2495 と同じ）。
   - 一括作成（`CreateDirs`。#1365）のやり直しの部分失敗は分けずに全体を Undo 側へ移す。根は
     実績から作り直すので残りを持たず、タグも動かさないため。
+- **属性／タイムスタンプ一括変更（`SetAttributes` / `UpdateTimestamps`）の Undo / Redo も、部分失敗なら
+  「済んだ分」と「残り」へ分ける**（`split_bulk_change`。#2675）。ジョブは失敗した項目を飛ばして続行し
+  （#2668 / #2672）、適用できたパスを成否に関わらず実績の `(p, p)` に載せる。済みの判定は実績の左に
+  項目の `path` があるか（向きに依らない。投入したパスのまま返る）。0 件は元のスタックへ戻し、全件は
+  成功と同じ扱い。全体を元へ戻すと、たとえば Redo の一部成功でやり直した項目がどの記録にも載らず、
+  次の `Z` が一括変更より 1 つ前の操作を取り消す。
 - **改名の Undo は「改名前に実在した名前へ戻す」として投入する**（#2366）。`submit_reverse` は単独・
   一括とも `RenameIntent::RestoreName` で、`submit_forward`（Redo）と前向きの改名は
   `RenameIntent::NewName` で `WritableFileSystem::rename_batch` を呼ぶ。
