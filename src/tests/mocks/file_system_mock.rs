@@ -14,6 +14,9 @@ use std::sync::{Arc, Mutex};
 /// [`MockFileSystem::rename_batch_script`] の中身: `(改名できた添字, エラー文言)`。
 pub type RenameBatchScript = (Vec<usize>, String);
 
+/// [`MockFileSystem::attribute_errors`] に注入するエラーの作り方（`AppError` は `Clone` でない）。
+pub type MakeError = fn() -> AppError;
+
 /// [`MockFileSystem::script_get_item`] の 1 回分（#2362）。
 #[derive(Debug, Clone)]
 pub enum GetItemStep {
@@ -68,6 +71,9 @@ pub struct MockFileSystem {
     /// 値の側は従来どおり [`CallLog::SetAttributes`] に積む——「呼ばれていない」を表明する
     /// 既存のテストが、記録先が変わって素通りにならないため。
     pub attribute_masks: Arc<Mutex<Vec<(PathBuf, u32)>>>,
+    /// `set_attributes_masked` を項目別に失敗させる（#2668）。呼び出しの記録の後でその関数の
+    /// 結果を `Err` で返す。`should_fail` の全体失敗とは独立。
+    pub attribute_errors: Arc<Mutex<HashMap<PathBuf, MakeError>>>,
     /// `get_item(path)` を失敗させるパス（#1984）。
     ///
     /// [`errors`](Self::errors) と**別の枠**にしてあるのは、あちらを `get_item` にも効かせると
@@ -438,6 +444,7 @@ impl MockFileSystem {
             rename_batch_script: Arc::new(Mutex::new(None)),
             rename_batch_intents: Arc::new(Mutex::new(Vec::new())),
             attribute_masks: Arc::new(Mutex::new(Vec::new())),
+            attribute_errors: Arc::new(Mutex::new(HashMap::new())),
             get_item_errors: Arc::new(Mutex::new(HashMap::new())),
             permanent_delete_errors: Arc::new(Mutex::new(HashMap::new())),
             get_item_script: Arc::new(Mutex::new(HashMap::new())),
@@ -1509,7 +1516,12 @@ impl WritableFileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push((path.to_path_buf(), mask));
-        self.set_attributes(path, attributes)
+        let result = self.set_attributes(path, attributes);
+        let injected = self.attribute_errors.lock().unwrap().get(path).copied();
+        match injected {
+            Some(make) => Err(make()),
+            None => result,
+        }
     }
 
     fn create_dir_impl(

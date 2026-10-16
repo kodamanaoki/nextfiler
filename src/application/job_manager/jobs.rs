@@ -1906,6 +1906,8 @@ impl FileJob for BatchRenameJob {
 /// `mask` の外のビットは適用時点の実際の属性を保つ——一覧や Undo 記録の値が古くても、操作が
 /// 触らなかった圧縮・暗号化を巻き込まないため（#1464）。Undo/Redo も、その操作が変えたビット
 /// だけを mask にして同じジョブを呼ぶ。
+///
+/// 失敗した項目は飛ばして続行し、集計して返す（#2668）。Undo は適用できた分だけ。
 pub struct ChangeAttributesJob {
     pub entries: Vec<(PathBuf, u32, u32)>,
     pub fs: Arc<dyn FileSystem>,
@@ -1922,29 +1924,52 @@ impl FileJob for ChangeAttributesJob {
         };
         let total = self.entries.len();
         let mut applied: Vec<PathBuf> = Vec::new();
-        let mut error = None;
+        let mut failures: Vec<(PathBuf, AppError)> = Vec::new();
+        let mut cancelled = false;
         for (i, (path, attributes, mask)) in self.entries.iter().enumerate() {
             if ctx
                 .cancellation_token
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
-                error = Some(AppError::OperationCancelled);
+                cancelled = true;
                 break;
             }
             report_item_progress(ctx, total, i, path);
             match w.set_attributes_masked(path, *attributes, *mask) {
                 Ok(()) => applied.push(path.clone()),
-                Err(e) => {
-                    error = Some(e);
-                    break;
-                }
+                Err(e) => failures.push((path.clone(), e)),
             }
         }
-        write_applied_subset(ctx, applied, error.is_none());
-        match error {
-            Some(e) => Err(e),
-            None => Ok(()),
+        write_applied_subset(ctx, applied, failures.is_empty() && !cancelled);
+        // 失敗を優先する。キャンセルで未処理の項目は利用者自身の操作の結果なので通知しない。
+        // 対象が 1 件なら、どの項目かは利用者に分かっているので包まず元のエラー（と元の重大度）を
+        // 返す。名前一覧が要るのは複数対象のときだけ。
+        if self.entries.len() == 1
+            && let Some((_, e)) = failures.pop()
+        {
+            return Err(e);
         }
+        if !failures.is_empty() {
+            // 原因の同一性は差し込み後の内容で比べる。`message_key` だけだと、OS のコードが違う
+            // `Io` どうし（消えた／使用中）が同じ原因として 1 つの文に畳まれる。
+            let first = failures[0].1.as_detail();
+            let mixed = failures.iter().any(|(_, e)| e.as_detail() != first);
+            let names = crate::domain::error::summarize_names(failures.iter().map(|(p, _)| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string())
+            }));
+            let cause = failures.remove(0).1;
+            return Err(AppError::AttributesNotChanged {
+                names,
+                cause: Arc::new(cause),
+                mixed,
+            });
+        }
+        if cancelled {
+            return Err(AppError::OperationCancelled);
+        }
+        Ok(())
     }
 }
 

@@ -294,6 +294,25 @@ pub enum AppError {
     #[error("Some items were not transferred: {0}")]
     ItemsNotTransferred(String),
 
+    /// 属性変更の部分失敗（#2668）。`names` は失敗した項目名（[`summarize_names`]）、`cause` は
+    /// 最初の失敗、`mixed` は失敗の原因（`as_detail()`）が揃わないとき true。原因が複数ありうるので
+    /// 最初の失敗の原因だけを添え、`mixed` で文言を切り替える。名前一覧はトーストに入らない
+    /// のでモーダル（既定の `Blocking`、#1706 と同じ理由）。
+    #[error("Attributes were not changed: {names} (cause: {cause})")]
+    AttributesNotChanged {
+        names: String,
+        cause: std::sync::Arc<AppError>,
+        mixed: bool,
+    },
+
+    /// 暗号化の解除（`DecryptFileW`）がアクセス拒否で失敗した（#2668）。他ユーザーが暗号化した
+    /// 項目では EFS の鍵（証明書）が無いので、管理者として実行しても解除できない。
+    /// [`AppError::WriteAccessDenied`] の昇格案内は誤誘導になるため分ける。ACL による書き込み
+    /// 拒否も同じコードで届き区別できないので、文言は原因を断定しない。開発機（Home）では
+    /// EFS が使えず実機未実測。
+    #[error("Cannot decrypt: the encryption key is not available or write access is denied")]
+    DecryptKeyUnavailable,
+
     /// **転送そのものは終わったのに、アクセス権の調整だけが失敗した**（#1583）。`0` は対象の
     /// 名前（[`summarize_names`] で組む）。
     ///
@@ -861,6 +880,11 @@ impl AppError {
             AppError::ItemsNotDeletedInUse { .. } => "error-items-not-deleted-in-use",
             AppError::FileInUse { .. } => "error-file-in-use",
             AppError::ItemsNotTransferred(_) => "error-items-not-transferred",
+            AppError::AttributesNotChanged { mixed: false, .. } => "error-attributes-not-changed",
+            AppError::AttributesNotChanged { mixed: true, .. } => {
+                "error-attributes-not-changed-mixed"
+            }
+            AppError::DecryptKeyUnavailable => "error-decrypt-key-unavailable",
             AppError::AclNotAdjusted(_) => "error-acl-not-adjusted",
             AppError::UnaddressableDestination(_) => "error-unaddressable-destination",
             AppError::OperationCancelled => "error-operation-cancelled",
@@ -1015,6 +1039,13 @@ impl AppError {
                 vec![("name", name.clone().into()), ("apps", apps.clone().into())]
             }
             AppError::ItemsNotTransferred(names) => vec![("names", names.clone().into())],
+            AppError::AttributesNotChanged { names, cause, .. } => {
+                vec![
+                    ("names", names.clone().into()),
+                    ("cause", cause.as_detail()),
+                ]
+            }
+            AppError::DecryptKeyUnavailable => vec![],
             AppError::AclNotAdjusted(names) => vec![("names", names.clone().into())],
             AppError::UnaddressableDestination(name) => vec![("name", name.clone().into())],
             AppError::OperationCancelled => vec![],
@@ -1515,6 +1546,41 @@ mod tests {
         let unnamed = AppError::GoogleDriveNotDownloadable(None);
         assert_eq!(unnamed.message_key(), "error-google-drive-not-downloadable");
         assert!(unnamed.message_args().is_empty());
+    }
+
+    /// 属性変更の部分失敗（#2668）。原因は内側の `as_detail()` で運び、`mixed` でキーが
+    /// 切り替わる。名前一覧はトーストに入らないのでモーダル。
+    #[test]
+    fn attributes_not_changed_carries_cause_and_switches_key_on_mixed() {
+        let make = |mixed| AppError::AttributesNotChanged {
+            names: "b.txt".into(),
+            cause: std::sync::Arc::new(AppError::Unsupported),
+            mixed,
+        };
+        let plain = make(false);
+        assert_eq!(plain.message_key(), "error-attributes-not-changed");
+        assert_eq!(
+            plain.message_args(),
+            vec![
+                ("names", "b.txt".into()),
+                ("cause", AppError::Unsupported.as_detail()),
+            ]
+        );
+        assert_eq!(
+            make(true).message_key(),
+            "error-attributes-not-changed-mixed"
+        );
+        assert_eq!(plain.severity(), ErrorSeverity::Blocking);
+        assert_eq!(make(true).severity(), ErrorSeverity::Blocking);
+    }
+
+    /// 暗号化の解除の拒否は引数なし・モーダル（#2668）。
+    #[test]
+    fn decrypt_key_unavailable_has_no_args_and_is_blocking() {
+        let e = AppError::DecryptKeyUnavailable;
+        assert_eq!(e.message_key(), "error-decrypt-key-unavailable");
+        assert!(e.message_args().is_empty());
+        assert_eq!(e.severity(), ErrorSeverity::Blocking);
     }
 
     /// 転送できなかった項目の通知も**モーダル**（#1720）。
