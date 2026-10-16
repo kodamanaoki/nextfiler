@@ -1766,11 +1766,12 @@ mod tests {
     /// 引き継ぎ**、メッセージを汲まないテストでは離しが反映されないので、libtest がワーカー
     /// スレッドを作った瞬間に机上で Ctrl が押されていると、そのテストの間ずっと Ctrl が残る
     /// （実測: 外から Ctrl を 300ms 押す間の `text_body` 全件で 18 回中 2 回、`End` が末尾へ）。
+    /// 下ろすのはキーを送る直前なので、Ctrl がどの経路で立っていても効く。
     /// キー状態はスレッドごとなので、ここで下ろしても他のテストには漏れない。
     unsafe fn release_modifier_keys() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            GetKeyboardState, SetKeyboardState, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU,
-            VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+            GetKeyboardState, SetKeyboardState, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RCONTROL,
+            VK_RMENU, VK_RSHIFT,
         };
         let mut keys = [0u8; 256];
         unsafe {
