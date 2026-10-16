@@ -286,13 +286,38 @@ impl DialogState {
         }
     }
 
-    fn on_tick(&mut self, window: HWND) {
-        let decision = finish_action::tick_decision(
-            self.remaining,
+    /// 残り `remaining` 秒からの判定（[`finish_action::tick_decision`]）。材料をここ 1 か所で
+    /// 揃える——1 秒ごとの見直しと［今すぐ実行］が同じ条件で判定するため。
+    fn decide(&self, remaining: u32) -> Tick {
+        finish_action::tick_decision(
+            remaining,
             finish_action::reservation() == self.action,
             finish_action::all_idle() && finish_action::generation() == self.generation,
             finish_action::any_main_window_disabled(),
-        );
+        )
+    }
+
+    /// ［今すぐ実行］。**見直しと同じ条件を通してから実行する**（PR#2665 レビュー P1）。
+    ///
+    /// ジョブの再開による中断は 1 秒ごとの見直しまで遅れるので、無条件に実行すると、別の窓で
+    /// 始めたコピーの書き込み中や、予約を取り消した直後でも電源を落とせてしまう。条件が崩れて
+    /// いれば実行しない——ジョブが走った・予約が変わったなら閉じて待ちへ戻り（見直しの中断と
+    /// 同じ）、判断待ちのモーダルがあるなら何もしない。
+    fn execute_now(&mut self, window: HWND) {
+        match self.decide(1) {
+            Tick::Execute => self.execute(window),
+            Tick::Abort => {
+                log::info!("finish action: run-now refused (jobs resumed or reservation changed)");
+                self.close(window);
+            }
+            Tick::Pause | Tick::Continue(_) => {
+                log::info!("finish action: run-now refused while a modal is open");
+            }
+        }
+    }
+
+    fn on_tick(&mut self, window: HWND) {
+        let decision = self.decide(self.remaining);
         match decision {
             Tick::Abort => {
                 log::info!(
@@ -341,7 +366,7 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, ctrl_id: i32, _code: u32) -> LRESULT {
         match ctrl_id {
-            ID_BTN_EXECUTE_NOW => self.execute(window),
+            ID_BTN_EXECUTE_NOW => self.execute_now(window),
             // `Esc`（`IDCANCEL`）も取り消し。`Enter`（`IDOK`）は既定ボタン＝取り消しへ落とす。
             ID_BTN_CANCEL | id::ID_OK => self.cancel(window),
             _ => {}
@@ -433,6 +458,12 @@ impl DialogHandler for DialogState {
             // 開いている間にジョブが走って終わった（[`open`]）。全窓が落ち着いた時点から
             // 数え直す——「全ジョブ完了から 60 秒」を守る。
             WM_FINISH_RESTART => {
+                // 操作も最新へ差し替える（PR#2665 レビュー P2）。開いている間に予約を変えて
+                // からジョブが終わると、ここへ来る。古い操作のままだと次の見直しで予約と
+                // 食い違って閉じ、全窓は既に落ち着いているので見直しは二度と投函されない。
+                if let Some(action) = FinishAction::from_index(wparam.0) {
+                    self.action = action;
+                }
                 self.remaining = COUNTDOWN_SECONDS;
                 self.generation = finish_action::generation();
                 self.paused = false;
@@ -450,7 +481,7 @@ impl DialogHandler for DialogState {
 
 /// カウントダウンを開く（**モードレス**、最前面）。
 ///
-/// 既に開いていれば、新しく作らずに**数え直させて**前面へ出す。開いている窓へ見直しが
+/// 既に開いていれば、新しく作らずに**最新の操作で数え直させて**前面へ出す。開いている窓へ見直しが
 /// 届くのは、開いている間にジョブが走って終わったときだけ（台帳が落ち着いた遷移でしか
 /// 投函しない）で、そのときは落ち着いた時点から 60 秒を数え直すのが仕様。
 pub fn open(owner: HWND, action: FinishAction, h_font: HFONT) {
@@ -460,7 +491,7 @@ pub fn open(owner: HWND, action: FinishAction, h_font: HFONT) {
             windows::Win32::UI::WindowsAndMessaging::SendMessageW(
                 existing,
                 WM_FINISH_RESTART,
-                None,
+                Some(WPARAM(action.index())),
                 None,
             );
             let _ = SetForegroundWindow(existing);
@@ -672,6 +703,60 @@ mod tests {
         open(HWND::default(), FinishAction::Shutdown, HFONT::default());
         assert_eq!(active(), Some(window), "2 枚目を作った");
         assert!(text_of(window).contains("60"), "{}", text_of(window));
+        send(
+            window,
+            windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
+            ID_BTN_CANCEL as usize,
+        );
+        finish_action::reset_for_test();
+    }
+
+    /// **［今すぐ実行］も見直しと同じ条件を通すこと**（PR#2665 レビュー P1）。
+    ///
+    /// ジョブが再び走っているのに押されたら、実行せずに閉じて待ちへ戻る（予約は残す）。
+    /// 実行へ進むと予約は「何もしない」へ戻るので、予約が残っていることで実行していないと分かる。
+    #[test]
+    fn run_now_is_refused_while_jobs_are_running() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        let window = open_with_shutdown();
+        let mut state = create_test_state();
+        state.ui.main_window = Some(HWND(0x1468 as *mut _));
+        state.ui.processing_tasks_count = 1;
+        finish_action::sync_window(&state);
+
+        send(
+            window,
+            windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
+            ID_BTN_EXECUTE_NOW as usize,
+        );
+        assert!(active().is_none(), "ジョブが走っているのに窓が残っている");
+        assert_eq!(
+            finish_action::reservation(),
+            FinishAction::Shutdown,
+            "ジョブが走っているのに実行へ進んだ"
+        );
+        finish_action::reset_for_test();
+    }
+
+    /// **予約を変えたあとに使い回された窓は、新しい操作で数え直すこと**（PR#2665 レビュー P2）。
+    ///
+    /// 古い操作のままだと次の見直しで予約と食い違って閉じ、全窓は既に落ち着いているので
+    /// 見直しは二度と来ない——予約が残ったまま発火しない。
+    #[test]
+    fn reopening_with_a_changed_reservation_switches_the_action() {
+        let window = open_with_shutdown();
+        finish_action::set_reservation(FinishAction::Sleep);
+        open(HWND::default(), FinishAction::Sleep, HFONT::default());
+        assert_eq!(active(), Some(window), "2 枚目を作った");
+
+        send(window, WM_TIMER, TICK_TIMER_ID);
+        assert_eq!(
+            active(),
+            Some(window),
+            "操作が古いまま予約と食い違って閉じた"
+        );
+        assert_eq!(finish_action::reservation(), FinishAction::Sleep);
         send(
             window,
             windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
