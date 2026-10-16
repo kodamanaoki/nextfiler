@@ -534,9 +534,11 @@ impl FileOperationController {
             Self::show_create_dirs_toast(state, &outcome);
         }
 
-        // ファイル一括作成（#2678）の結果を知らせる。キャンセルは利用者の意思なので重ねない。
+        // ファイル一括作成（#2678）の結果を知らせる。キャンセルは利用者の意思なので重ねない——
+        // ただし**キャンセルの前に失敗した項目があれば知らせる**。キャンセルでは `handle_error`
+        // も黙るので、ここで出さないとその失敗はどこにも現れない。
         if let Some(outcome) = create_files
-            && !matches!(result, Err(AppError::OperationCancelled))
+            && (!matches!(result, Err(AppError::OperationCancelled)) || !outcome.failed.is_empty())
         {
             super::BulkCreateController::show_outcome(state, &outcome);
         }

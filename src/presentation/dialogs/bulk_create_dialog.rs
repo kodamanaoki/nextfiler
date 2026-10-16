@@ -14,7 +14,7 @@
 //! [`is_executable`]: crate::application::bulk_create::is_executable
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT};
+use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::Controls::{
     ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_TEXT, LVCF_WIDTH,
     LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
@@ -25,15 +25,15 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     EN_CHANGE, ES_AUTOHSCROLL, ES_NUMBER, GetDlgItem, GetWindowTextLengthW, GetWindowTextW,
-    SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETREDRAW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::w;
 
 use crate::application::batch_rename::MAX_ZERO_PAD_WIDTH;
 use crate::application::bulk_create::{
-    BulkCreateSpec, BulkNamePlanEntry, BulkNameStatus, ExistingNames, MAX_BULK_CREATE_COUNT,
-    is_executable, normalize_extension, plan,
+    BulkCreateSpec, BulkCreateSpecError, BulkNamePlanEntry, BulkNameStatus, ExistingNames,
+    MAX_BULK_CREATE_COUNT, is_executable, normalize_extension, plan,
 };
 use crate::domain::shell_new::{ShellNewContent, ShellNewTemplate};
 use crate::presentation::constants::id::{ID_CANCEL, ID_OK};
@@ -95,6 +95,8 @@ pub enum BulkInputError {
     Width,
     /// 作成数が数でないか 1〜上限の外。
     Count,
+    /// 開始値から作成数ぶん進めると番号が溢れる。
+    StartTooLarge,
 }
 
 /// 入力から書式を組む純関数部分。
@@ -118,6 +120,11 @@ pub fn parse_spec(inputs: &BulkCreateInputs) -> Result<BulkCreateSpec, BulkInput
         .map_err(|_| BulkInputError::Count)?;
     if count == 0 || count > MAX_BULK_CREATE_COUNT {
         return Err(BulkInputError::Count);
+    }
+    // 最後の番号が溢れる開始値（`BulkCreateSpec::names` の `NumberOverflow`）。理由を名指しする
+    // ため、プレビューを作る前にここで断る。
+    if start.checked_add(count as u64 - 1).is_none() {
+        return Err(BulkInputError::StartTooLarge);
     }
     Ok(BulkCreateSpec {
         prefix: inputs.prefix.clone(),
@@ -151,6 +158,7 @@ pub fn default_prefix(stem: &str) -> String {
 pub fn summary_text(result: &Result<Vec<BulkNamePlanEntry>, BulkInputError>) -> String {
     match result {
         Err(BulkInputError::Start) => crate::fl!("bulk-create-error-start"),
+        Err(BulkInputError::StartTooLarge) => crate::fl!("bulk-create-error-start-too-large"),
         Err(BulkInputError::Width) => {
             crate::fl!("bulk-create-error-width", max = MAX_ZERO_PAD_WIDTH)
         }
@@ -337,8 +345,12 @@ impl DialogState {
         window: HWND,
     ) -> Result<(BulkCreateSpec, Vec<BulkNamePlanEntry>), BulkInputError> {
         let spec = parse_spec(&Self::inputs(window))?;
-        // 件数は `parse_spec` が確かめ済みなので `plan` は失敗しない。
-        let rows = plan(&spec, &self.request.existing).map_err(|_| BulkInputError::Count)?;
+        // 件数・番号の溢れは `parse_spec` が確かめ済みなので `plan` は失敗しないが、規則が
+        // 片方だけ変わっても理由を取り違えないよう対応づけておく。
+        let rows = plan(&spec, &self.request.existing).map_err(|e| match e {
+            BulkCreateSpecError::CountOutOfRange => BulkInputError::Count,
+            BulkCreateSpecError::NumberOverflow => BulkInputError::StartTooLarge,
+        })?;
         Ok((spec, rows))
     }
 
@@ -352,6 +364,9 @@ impl DialogState {
         // SAFETY: `window` の子として作った ListView を入れ替える。
         unsafe {
             if let Ok(lv) = GetDlgItem(Some(window), ID_PREVIEW) {
+                // 打鍵のたびに最大 1000 行を作り直すので、入れ替えの間は描画を止める（ちらつきと
+                // 1 行ごとの再描画による入力の遅れを避ける）。
+                SendMessageW(lv, WM_SETREDRAW, Some(WPARAM(0)), None);
                 SendMessageW(lv, LVM_DELETEALLITEMS, None, None);
                 for (row_index, row) in rows.iter().enumerate() {
                     for (col_index, text) in [row.name.clone(), status_text(row.status)]
@@ -381,6 +396,8 @@ impl DialogState {
                         );
                     }
                 }
+                SendMessageW(lv, WM_SETREDRAW, Some(WPARAM(1)), None);
+                let _ = InvalidateRect(Some(lv), None, true);
             }
         }
         set_text(window, ID_SUMMARY, &summary_text(&result));
@@ -832,6 +849,12 @@ mod tests {
             parse_spec(&inputs("1", "2", "0")),
             Err(BulkInputError::Count)
         );
+        // 最後の番号が溢れる開始値は、数としては読めても理由を名指しして断る。
+        assert_eq!(
+            parse_spec(&inputs(&(u64::MAX - 1).to_string(), "2", "3")),
+            Err(BulkInputError::StartTooLarge)
+        );
+        assert!(parse_spec(&inputs(&(u64::MAX - 1).to_string(), "2", "2")).is_ok());
         assert_eq!(
             parse_spec(&inputs("1", "2", &(MAX_BULK_CREATE_COUNT + 1).to_string())),
             Err(BulkInputError::Count)

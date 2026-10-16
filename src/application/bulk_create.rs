@@ -43,6 +43,8 @@ pub struct BulkCreateSpec {
 pub enum BulkCreateSpecError {
     /// 件数が 0 か上限を超える。
     CountOutOfRange,
+    /// 開始値から件数ぶん進めると番号が `u64` を溢れる。
+    NumberOverflow,
 }
 
 /// 1 件の名前の判定。
@@ -104,11 +106,16 @@ impl BulkCreateSpec {
         if self.count == 0 || self.count > MAX_BULK_CREATE_COUNT {
             return Err(BulkCreateSpecError::CountOutOfRange);
         }
+        // 最後の番号が溢れる書式は受け付けない。一括リネームの連番のように飽和させると、上限で
+        // 同じ番号が続き、モジュール doc の「バッチ内で名前が重ならない」が崩れる——プレビューは
+        // 全行「作成」なのに、ジョブが 2 件目以降を `AlreadyExists` で落とす。
+        if self.start.checked_add(self.count as u64 - 1).is_none() {
+            return Err(BulkCreateSpecError::NumberOverflow);
+        }
         let width = self.width.min(MAX_ZERO_PAD_WIDTH);
         Ok((0..self.count)
             .map(|i| {
-                // 巨大な開始値で panic させない（一括リネームの連番と同じく飽和させる）。
-                let n = self.start.saturating_add(i as u64);
+                let n = self.start + i as u64;
                 format!(
                     "{}{n:0width$}{}{}",
                     self.prefix, self.suffix, self.extension
@@ -198,10 +205,20 @@ mod tests {
         );
     }
 
+    /// 番号が溢れる書式は拒否する（飽和させると同じ名前が続き、プレビューと結果が食い違う）。
+    /// 最後の番号がちょうど上限なら受け付ける。
     #[test]
-    fn huge_start_saturates_instead_of_panicking() {
-        let names = spec("f", u64::MAX, 0, 2).names().unwrap();
-        assert_eq!(names[0], names[1]);
+    fn overflowing_numbers_are_rejected_instead_of_repeating() {
+        assert_eq!(
+            spec("f", u64::MAX, 0, 2).names(),
+            Err(BulkCreateSpecError::NumberOverflow)
+        );
+        assert_eq!(
+            plan(&spec("f", u64::MAX - 1, 0, 3), &ExistingNames::default()),
+            Err(BulkCreateSpecError::NumberOverflow)
+        );
+        let names = spec("f", u64::MAX - 1, 0, 2).names().unwrap();
+        assert_ne!(names[0], names[1]);
     }
 
     #[test]
