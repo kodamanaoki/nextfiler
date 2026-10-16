@@ -21,7 +21,7 @@ Application  JobManager (job_manager.rs)
              FileJob (trait, job_manager/jobs.rs)
                ├── lane() -> JobLane { Exclusive | Concurrent }
                ├── resource_keys() -> Vec<ResourceKey>（既定 All。Copy/Move/Duplicate/Compress/Extract が宣言）
-               ├── [Exclusive] CreateDirJob / CreateFileJob / CreateShortcutsJob
+               ├── [Exclusive] CreateDirJob / CreateFileJob / CreateShortcutsJob / CreateFilesFromTemplateJob
                ├── [Exclusive] RenameJob / BatchRenameJob / ChangeAttributesJob
                ├── [Exclusive] DeleteJob / RestoreItemsJob
                ├── [Exclusive] CopyJob / MoveJob / DuplicateJob
