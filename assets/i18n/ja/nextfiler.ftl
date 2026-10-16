@@ -1093,6 +1093,17 @@ op-link-mode-symbolic = シンボリックリンク
 op-link-mode-hard = ハードリンク / ジャンクション
 op-link-relative = 相対パスで作成（シンボリックリンクのみ）
 
+# 単体リネームの補助（#2676）
+op-rename-assist-button = 補助(&A)...
+op-rename-assist-date = 今日の日付を挿入
+op-rename-assist-datetime = 今の日時を挿入
+op-rename-assist-paste-whole = 元の名前を貼り付け（全体）
+op-rename-assist-paste-stem = 元の名前を貼り付け（拡張子以外）
+op-rename-assist-paste-ext = 元の名前を貼り付け（拡張子のみ）
+op-rename-assist-strip-copy = 「コピー」や (2) などの語尾を除去
+op-rename-assist-strip-leading-digits = 先頭の数字を除去
+op-rename-assist-strip-trailing-digits = 末尾の数字を除去
+
 # 暗号化書庫のパスワード入力（#1397）
 archive-password-title = パスワードの入力
 archive-password-prompt = 「{$name}」はパスワードで保護されています。

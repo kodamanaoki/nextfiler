@@ -1095,6 +1095,17 @@ op-link-mode-symbolic = Symbolic link
 op-link-mode-hard = Hard link / Junction
 op-link-relative = Store the target as a relative path (symbolic links only)
 
+# Single-item rename helpers (#2676)
+op-rename-assist-button = &Assist...
+op-rename-assist-date = Insert today's date
+op-rename-assist-datetime = Insert the current date and time
+op-rename-assist-paste-whole = Paste original name (whole)
+op-rename-assist-paste-stem = Paste original name (without extension)
+op-rename-assist-paste-ext = Paste original name (extension only)
+op-rename-assist-strip-copy = Remove "Copy" / (2) suffixes
+op-rename-assist-strip-leading-digits = Remove leading digits
+op-rename-assist-strip-trailing-digits = Remove trailing digits
+
 # Password prompt for encrypted archives (#1397)
 archive-password-title = Enter Password
 archive-password-prompt = "{$name}" is password protected.
