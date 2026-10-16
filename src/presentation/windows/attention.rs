@@ -32,7 +32,7 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GA_ROOTOWNER, GetAncestor,
     GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    SW_SHOWNOACTIVATE, ShowWindow,
+    SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindow,
 };
 
 use crate::domain::config::AppConfig;
@@ -69,7 +69,8 @@ pub enum Foreground {
 /// 設定と窓の状態から、何をするかを決める。
 ///
 /// - `restore`: 最小化されていて、元に戻す設定がオン。戻し方は**アクティブにしない**
-///   （[`apply`] の `SW_SHOWNOACTIVATE`）ので、前面がどこでもキーボードフォーカスは動かない。
+///   （[`apply`] の `SW_SHOWNOACTIVATE`。それでも前面へ来たら直前の前面窓へ返す）ので、
+///   前面がどこでもキーボードフォーカスは動かない。
 /// - `flash`: 点滅の設定がオンで、前面がこの窓（とその owned 窓）でない。戻した窓は前面に
 ///   来ないので、戻した後も点滅させる——利用者が気付く手掛かりは点滅のほうになる。
 pub fn decide(
@@ -100,7 +101,7 @@ pub fn apply(window: HWND, config: &AppConfig, reason: AttentionReason) {
         return;
     }
     // SAFETY: 読むだけの Win32 呼び出し。`window` が壊れていれば `IsWindow` が偽を返す。
-    let (iconic, foreground) = unsafe {
+    let (iconic, fg, foreground) = unsafe {
         // 常駐でトレイへ隠した窓（`SW_HIDE`）は対象外——戻すとトレイの窓が勝手に画面へ出る。
         // 最小化した窓は `WS_VISIBLE` を保つので、ここでは落ちない。
         if !IsWindow(Some(window)).as_bool() || !IsWindowVisible(window).as_bool() {
@@ -120,7 +121,7 @@ pub fn apply(window: HWND, config: &AppConfig, reason: AttentionReason) {
                 Foreground::Elsewhere
             }
         };
-        (IsIconic(window).as_bool(), foreground)
+        (IsIconic(window).as_bool(), fg, foreground)
     };
     let actions = decide(flash_enabled, restore_enabled, iconic, foreground);
     log::info!(
@@ -138,6 +139,20 @@ pub fn apply(window: HWND, config: &AppConfig, reason: AttentionReason) {
             // `SW_SHOWNOACTIVATE` は前面を動かさず、最小化する前に最大化していた窓は最大化で
             // 戻る（どちらも実測）。
             let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+            // それでも**最小化中にこの窓がスレッドのアクティブ窓になっていた**ら、戻したとたんに
+            // 前面へ来る。完了処理で進捗ダイアログを閉じる `restore_parent_and_close` が
+            // owner（最小化中の主窓）をアクティブにするので、ジョブの完了では毎回そうなる
+            // （#2669 で `WM_ACTIVATE` のバックトレースから実測）。前面が移っていたら、
+            // 直前の前面窓へ返す——いまはこのプロセスが前面なので `SetForegroundWindow` が通る。
+            if foreground != Foreground::ThisWindow && !fg.is_invalid() {
+                let now = GetForegroundWindow();
+                if now == window || GetAncestor(now, GA_ROOTOWNER) == window {
+                    let returned = SetForegroundWindow(fg).as_bool();
+                    log::info!(
+                        "attention: restored window took the foreground; returned={returned}"
+                    );
+                }
+            }
         }
         if actions.flash {
             let info = FLASHWINFO {

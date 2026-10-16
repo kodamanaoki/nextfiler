@@ -488,6 +488,10 @@ UI スレッド                       バックグラウンドスレッド (JobM
   戻します。`SW_RESTORE` は窓をアクティブにし、前面が別プロセスでも前面を取り（実測）、全主窓が同じ UI スレッドに
   乗る（#798）ので別の主窓からも取ります——利用者が別の場所へ打っていたキー（Del・Enter）が戻した窓の選択に
   当たります。`SW_SHOWNOACTIVATE` は前面を動かさず、最小化する前に最大化していた窓は最大化で戻ります（実測）。
+  ただしジョブの完了では、進捗ダイアログを閉じる `restore_parent_and_close` が最小化中の主窓をスレッドの
+  アクティブ窓にしているため、戻したとたんに前面へ来ます（`WM_ACTIVATE` のバックトレースで実測）。前面が移ったら
+  直前の前面窓へ `SetForegroundWindow` で返します（このプロセスが前面になった直後なので通る。ログ
+  `attention: restored window took the foreground; returned=…`）。
 - `attention_flash_taskbar` がオンで、前面の窓がこの主窓（またはその owned 窓）でない →
   `FlashWindowEx(FLASHW_TRAY | FLASHW_TIMERNOFG)`。窓が前面に来ると OS が止めます。最小化から戻しただけでは
   前面に来ないので、戻した後も点滅させます。
