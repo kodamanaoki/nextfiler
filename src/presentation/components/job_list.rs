@@ -248,6 +248,8 @@ mod tests {
             op::HASH_FILES,
             op::CREATE_CHECKSUM,
             op::VERIFY_CHECKSUMS,
+            op::ANALYZE_TEXT,
+            op::CONVERT_TEXT,
             op::FIND_DUPLICATES,
             op::SYNC_SCAN,
             op::APPLY_VIEW_PROPS,

@@ -300,6 +300,11 @@ impl FileOperationController {
         let checksum_created = state.ui.pending_create_checksum.remove(&job_id);
         let checksum_verified = state.ui.pending_verify_checksum.remove(&job_id);
 
+        // テキストの文字コード変換（#1369）の判定・変換。ダイアログとトーストは進捗ダイアログを
+        // 閉じたあと（この関数の末尾）。取り出しはどの結末でも行い、エントリを残さない。
+        let text_analyzed = state.ui.pending_analyze_text.remove(&job_id);
+        let text_converted = state.ui.pending_convert_text.remove(&job_id);
+
         // 転送で運ばれなかった項目の一覧（#1904）。**取り出しはどの結末でも行い、エントリを
         // 残さない**——失敗・キャンセルで終わった転送にも一覧は要る（むしろそこでこそ要る）。
         // 一覧を出すかどうかは完了通知が `transfer_report` を載せてきたかで決まる。
@@ -569,6 +574,19 @@ impl FileOperationController {
             && result.is_ok()
         {
             super::ChecksumController::on_verify_complete(window, pending);
+        }
+
+        // テキストの変換（#1369）。判定は `AnalyzeTextJob` が `Err` を返すのがキャンセルだけ
+        // （読めないファイルは結果の行に畳まれている）なので `is_ok()` のときだけダイアログへ進む。
+        // 変換の件数と、書き込み途中の失敗で残した `.bak` の知らせは結末を問わず
+        // `on_convert_complete` が決める。
+        if let Some(pending) = text_analyzed
+            && result.is_ok()
+        {
+            super::TextConvertController::on_analyze_complete(window, pending);
+        }
+        if let Some(pending) = text_converted {
+            super::TextConvertController::on_convert_complete(state, pending, &result);
         }
 
         // 転送で運ばれなかった項目があれば一覧を出す（#1904）。進捗ダイアログを閉じた**後**
@@ -1830,6 +1848,8 @@ mod tests {
             pending_file_verify: Default::default(),
             pending_create_checksum: Default::default(),
             pending_verify_checksum: Default::default(),
+            pending_analyze_text: Default::default(),
+            pending_convert_text: Default::default(),
             pending_transfer_report: Default::default(),
             archive_prompt: Default::default(),
             folder_size: None,

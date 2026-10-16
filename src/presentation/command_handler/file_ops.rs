@@ -255,6 +255,13 @@ dispatch_commands! {
         ChecksumController::start_verify(state, active_idx);
     }
 
+    // テキストの文字コード・改行コード一括変換（#1369）。判定ジョブを投げ、完了通知で
+    // ダイアログ → 変換ジョブへ繋ぐ（条件付き削除 #2240 と同型）。
+    menu::IDM_TOOLS_CONVERT_TEXT => {
+        use crate::presentation::windows::window_state::TextConvertController;
+        TextConvertController::start(state, active_idx);
+    }
+
     // 差分ツールで比較（#1382）。対象の選定と起動は `DiffController` が持つ。
     menu::IDM_TOOLS_EXTERNAL_DIFF => {
         use crate::presentation::windows::window_state::DiffController;

@@ -1305,6 +1305,12 @@ pub enum ModalDialogKind {
             crate::presentation::windows::window_state::checksum_controller::PendingVerifyChecksum,
         >,
     },
+    /// テキストの文字コード・改行コード変換（#1369）。判定結果のダイアログ → 変換の投入。
+    TextConvert {
+        pending: Box<
+            crate::presentation::windows::window_state::text_convert_controller::PendingAnalyzeText,
+        >,
+    },
     /// 重複ファイル検索の結果（#879, ダイアログの投函は #1942）。
     ///
     /// 選ばれた対象は配送先が既存の削除経路へ渡す（確認・ごみ箱・Undo をそこで作り直さない）。

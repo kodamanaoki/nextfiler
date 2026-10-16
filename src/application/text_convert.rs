@@ -144,7 +144,7 @@ impl EolTarget {
     pub const ALL: [EolTarget; 3] = [Self::Keep, Self::Crlf, Self::Lf];
 
     /// この改行コードのファイルを変えずに済むか（`Keep` は常に真）。
-    fn already(self, current: LineEnding) -> bool {
+    pub fn already(self, current: LineEnding) -> bool {
         match self {
             Self::Keep => true,
             Self::Crlf => matches!(current, LineEnding::Crlf | LineEnding::None),
