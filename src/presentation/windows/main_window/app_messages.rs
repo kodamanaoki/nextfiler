@@ -1111,12 +1111,12 @@ pub unsafe fn handle(
             AppMessage::CheckFinishAction => unsafe {
                 open_finish_action_countdown(hwnd, state_ptr);
             },
-            AppMessage::FinishActionFailed { message } => {
+            AppMessage::FinishActionNotice { message } => {
                 if !state_ptr.is_null() {
                     use crate::presentation::components::toast_notification::ToastOptions;
                     let state = unsafe { &mut *state_ptr };
                     if let Some(toast) = &mut state.ui.toast_manager {
-                        toast.show(ToastOptions::error(message));
+                        toast.show(ToastOptions::warning(message));
                     }
                 }
             }

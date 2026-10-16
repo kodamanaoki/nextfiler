@@ -583,8 +583,9 @@ pub enum AppMessage {
     ///
     /// [`finish_action`]: crate::presentation::windows::finish_action
     CheckFinishAction,
-    /// 完了時アクション（#1460）の実行が失敗した。本文をトーストで知らせる。
-    FinishActionFailed {
+    /// 完了時アクション（#1460）について知らせる（実行の失敗・予約の取り消し）。本文を
+    /// トーストで出す。
+    FinishActionNotice {
         message: String,
     },
     /// 設定一式を外から読み込んだ（#1504）。
@@ -725,7 +726,7 @@ impl AppMessage {
             | AppMessage::AdvanceCommandSequence
             // カウントダウンはモードレスの窓（#1460）。
             | AppMessage::CheckFinishAction
-            | AppMessage::FinishActionFailed { .. }
+            | AppMessage::FinishActionNotice { .. }
             | AppMessage::SettingsImported
             | AppMessage::TabDecorationsChanged { .. }
             | AppMessage::AuthDialogClosed

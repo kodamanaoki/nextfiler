@@ -6121,6 +6121,29 @@ mod tests {
         }
     }
 
+    /// **投入の合流点が、完了時アクション（#1460）の台帳へこの窓を「処理中」と書くこと。**
+    ///
+    /// こちらが抜けると危ない側に倒れる——カウントダウン中に新しいコピーを始めても台帳は
+    /// 落ち着いたままで、そのコピーの書き込み中に電源を落とす。
+    #[test]
+    fn submission_marks_the_window_busy_for_the_finish_action() {
+        use crate::presentation::windows::finish_action;
+
+        finish_action::reset_for_test();
+        let (mut state, _dialog_service, _fs) = setup_test_state();
+        state.ui.main_window = Some(HWND(0x1467 as *mut _));
+        finish_action::sync_window(&state);
+        assert!(finish_action::all_idle(), "前提: 何も走っていない");
+
+        FileOperationController::record_job_submission(
+            &mut state,
+            crate::application::job_manager::JobId::from_raw(1),
+            None,
+        );
+        assert!(!finish_action::all_idle(), "投入しても処理中にならない");
+        finish_action::reset_for_test();
+    }
+
     /// 完了の合流点が、完了時アクション（#1460）の台帳へこの窓の「処理中」を書き戻す。
     ///
     /// 書き戻しが抜けると、全窓のジョブが終わっても台帳は処理中のままで、予約した

@@ -2571,6 +2571,9 @@ finish-action-countdown-paused =
     その画面を閉じると、{ $seconds } 秒後に「{ $action }」を実行します。
 finish-action-execute-now = 今すぐ実行
 finish-action-failed = 「{ $action }」を実行できませんでした: { $detail }
+finish-action-orphaned = ジョブの途中でウィンドウが閉じられたため、完了時アクションの予約を取り消しました（そのジョブがいつ終わるかを数えられなくなったため）。
+finish-action-unavailable = ジョブの途中で閉じられたウィンドウがあるため、完了時アクションは予約できません。NextFiler を再起動すると予約できます。
+finish-action-cancelled-window-closed = カウントダウンを出していたウィンドウが閉じられたため、「{ $action }」の予約を取り消しました。
 
 # ジョブ一覧（#2019）。実行中・待機中のファイル操作ジョブを投入順に出し、選んだ 1 件を止める。
 # モードレスなので、開いたまま一覧が更新され続ける。

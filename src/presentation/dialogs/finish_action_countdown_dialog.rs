@@ -60,6 +60,10 @@ use crate::presentation::windows::main_window::app_message::{AppMessage, post_ap
 const TICK_TIMER_ID: usize = 1;
 const TICK_INTERVAL_MS: u32 = 1000;
 
+/// 開いている窓へ「数え直し」を頼む私信（[`open`] が既存の窓に送る）。この窓のクラスにしか
+/// 送らない。
+const WM_FINISH_RESTART: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+
 const ID_MESSAGE: i32 = 100;
 const ID_BTN_EXECUTE_NOW: i32 = 101;
 /// 取り消し。`Esc` は `IsDialogMessageW` が `IDCANCEL` として届けるので、この id で受ける。
@@ -192,6 +196,9 @@ struct DialogState {
     /// 窓が自分で閉じた（取り消し・実行・中断）か。立っていないまま `on_destroy` へ来たら、
     /// 所有窓ごと壊された＝取り消しとして扱う（モジュールコメント）。
     closed_on_purpose: bool,
+    /// 数え始めた時点の台帳の世代（[`finish_action::generation`]）。見直しの時点で変わって
+    /// いれば、その 1 秒の間にジョブが走った（始まって終わった短いジョブを含む）。
+    generation: u64,
 }
 
 impl DialogState {
@@ -268,7 +275,7 @@ impl DialogState {
             log::error!("finish action: {action:?} failed: {e}");
             post_app_message(
                 owner,
-                AppMessage::FinishActionFailed {
+                AppMessage::FinishActionNotice {
                     message: crate::fl!(
                         "finish-action-failed",
                         action = action_label(action),
@@ -283,7 +290,7 @@ impl DialogState {
         let decision = finish_action::tick_decision(
             self.remaining,
             finish_action::reservation() == self.action,
-            finish_action::all_idle(),
+            finish_action::all_idle() && finish_action::generation() == self.generation,
             finish_action::any_main_window_disabled(),
         );
         match decision {
@@ -398,6 +405,15 @@ impl DialogHandler for DialogState {
         if !self.closed_on_purpose {
             log::info!("finish action: countdown destroyed with its owner; reservation cancelled");
             finish_action::set_reservation(FinishAction::None);
+            // 利用者から見ると「窓を閉じた」と「電源操作をやめた」は別の操作なので、残っている
+            // 窓で知らせる（所有窓はこの直後に壊れる）。
+            finish_action::notify_other_window(
+                self.owner,
+                crate::fl!(
+                    "finish-action-cancelled-window-closed",
+                    action = action_label(self.action)
+                ),
+            );
         }
         LRESULT(0)
     }
@@ -414,6 +430,15 @@ impl DialogHandler for DialogState {
                 self.on_tick(window);
                 Some(LRESULT(0))
             }
+            // 開いている間にジョブが走って終わった（[`open`]）。全窓が落ち着いた時点から
+            // 数え直す——「全ジョブ完了から 60 秒」を守る。
+            WM_FINISH_RESTART => {
+                self.remaining = COUNTDOWN_SECONDS;
+                self.generation = finish_action::generation();
+                self.paused = false;
+                self.update_message(window);
+                Some(LRESULT(0))
+            }
             _ => None,
         }
     }
@@ -423,11 +448,21 @@ impl DialogHandler for DialogState {
     }
 }
 
-/// カウントダウンを開く（**モードレス**、最前面）。既に開いていれば前面へ出すだけ。
+/// カウントダウンを開く（**モードレス**、最前面）。
+///
+/// 既に開いていれば、新しく作らずに**数え直させて**前面へ出す。開いている窓へ見直しが
+/// 届くのは、開いている間にジョブが走って終わったときだけ（台帳が落ち着いた遷移でしか
+/// 投函しない）で、そのときは落ち着いた時点から 60 秒を数え直すのが仕様。
 pub fn open(owner: HWND, action: FinishAction, h_font: HFONT) {
     if let Some(existing) = active() {
         // SAFETY: 生存を確かめた自前の窓。
         unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                existing,
+                WM_FINISH_RESTART,
+                None,
+                None,
+            );
             let _ = SetForegroundWindow(existing);
         }
         return;
@@ -446,6 +481,7 @@ pub fn open(owner: HWND, action: FinishAction, h_font: HFONT) {
         owned_font: None,
         dpi,
         closed_on_purpose: false,
+        generation: finish_action::generation(),
     }));
     // 作成失敗時に所有権の行方を見分ける見張り（`job_list_dialog::open` と同じ）。
     let ownership = Rc::downgrade(&state);
@@ -458,8 +494,9 @@ pub fn open(owner: HWND, action: FinishAction, h_font: HFONT) {
         width: s(DIALOG_CLIENT_WIDTH, dpi),
         height: s(DIALOG_CLIENT_HEIGHT, dpi),
         style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
-        // 主窓が最小化・背面でも見えるように最前面へ置く（無人のつもりで離れた利用者が戻って
-        // きたとき、取り消せる窓が隠れていない）。
+        // 他のアプリの窓の下に隠れないよう最前面へ置く（無人のつもりで離れた利用者が戻って
+        // きたとき、取り消せる窓が隠れていない）。**主窓を最小化すると、所有される窓として
+        // 一緒に隠れる**（`WS_EX_TOPMOST` は Z 順を変えるだけ）。その間もカウントダウンは進む。
         ex_style: WINDOW_EX_STYLE::default() | WS_EX_TOPMOST,
         wnd_proc: dialog_wnd_proc::<DialogState>,
         state_ptr: state_ptr as *mut _,
@@ -585,6 +622,60 @@ mod tests {
             finish_action::reservation(),
             FinishAction::Shutdown,
             "中断で予約が外れた"
+        );
+        finish_action::reset_for_test();
+    }
+
+    /// **1 秒の見直しの間に始まって終わった短いジョブも「走った」と数えること。**
+    ///
+    /// 見直しの時点では落ち着いて見えるので、状態だけを見ると残り 1 秒のまま実行へ進み、
+    /// 「全ジョブ完了から 60 秒」が崩れる。
+    #[test]
+    fn a_job_that_started_and_finished_between_ticks_aborts_the_countdown() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        let window = open_with_shutdown();
+        let mut state = create_test_state();
+        state.ui.main_window = Some(HWND(0x1465 as *mut _));
+        state.ui.processing_tasks_count = 1;
+        finish_action::sync_window(&state);
+        state.ui.processing_tasks_count = 0;
+        finish_action::sync_window(&state);
+        assert!(
+            finish_action::all_idle(),
+            "前提: 見直しの時点では落ち着いて見える"
+        );
+
+        send(window, WM_TIMER, TICK_TIMER_ID);
+        assert!(active().is_none(), "間に走ったジョブを見逃した");
+        assert_eq!(finish_action::reservation(), FinishAction::Shutdown);
+        finish_action::reset_for_test();
+    }
+
+    /// **開いている窓へもう一度開く要求が来たら、60 秒から数え直すこと。**
+    #[test]
+    fn reopening_restarts_the_countdown() {
+        crate::tests::i18n::init_i18n();
+        let window = open_with_shutdown();
+        send(window, WM_TIMER, TICK_TIMER_ID);
+        send(window, WM_TIMER, TICK_TIMER_ID);
+        let text_of = |w: HWND| {
+            // SAFETY: 生存中の自前の窓の子。
+            let ctrl = unsafe { GetDlgItem(Some(w), ID_MESSAGE) }.expect("本文が無い");
+            let mut buf = [0u16; 512];
+            let n =
+                unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(ctrl, &mut buf) };
+            String::from_utf16_lossy(&buf[..n as usize])
+        };
+        assert!(text_of(window).contains("58"), "{}", text_of(window));
+
+        open(HWND::default(), FinishAction::Shutdown, HFONT::default());
+        assert_eq!(active(), Some(window), "2 枚目を作った");
+        assert!(text_of(window).contains("60"), "{}", text_of(window));
+        send(
+            window,
+            windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
+            ID_BTN_CANCEL as usize,
         );
         finish_action::reset_for_test();
     }

@@ -58,6 +58,10 @@ pub struct Ledger {
     /// 壊れた窓のハンドル値は新しい窓に再利用されうるので、集合に残すとその窓の書き込みで
     /// 消えてしまう。
     orphaned: usize,
+    /// 窓が処理中へ入った回数（減らない）。カウントダウンは開いた時点の値を控え、変わって
+    /// いたら「その間にジョブが走った」とみなす——1 秒の見直しの間に始まって終わる短い
+    /// ジョブ（リネーム等）は、見直しの時点では落ち着いて見えるため、状態だけでは拾えない。
+    generation: u64,
     reservation: FinishAction,
 }
 
@@ -66,7 +70,9 @@ impl Ledger {
     pub fn set_busy(&mut self, window: isize, busy: bool) -> bool {
         let was_idle = self.all_idle();
         if busy {
-            self.busy.insert(window);
+            if self.busy.insert(window) {
+                self.generation += 1;
+            }
         } else {
             self.busy.remove(&window);
         }
@@ -88,6 +94,15 @@ impl Ledger {
     /// 全窓が落ち着いていて、孤児になったジョブも無いか。
     pub fn all_idle(&self) -> bool {
         self.busy.is_empty() && self.orphaned == 0
+    }
+
+    /// 処理中のまま壊れた窓があったか（このプロセスでは予約が発火しない）。
+    pub fn has_orphans(&self) -> bool {
+        self.orphaned > 0
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn reservation(&self) -> FinishAction {
@@ -119,6 +134,27 @@ pub fn reservation() -> FinishAction {
 /// 全窓が落ち着いているか。
 pub fn all_idle() -> bool {
     with(|l| l.all_idle())
+}
+
+/// 処理中のまま壊れた窓があったか（[`Ledger::has_orphans`]）。
+pub fn has_orphans() -> bool {
+    with(|l| l.has_orphans())
+}
+
+/// 窓が処理中へ入った回数（[`Ledger::generation`]）。
+pub fn generation() -> u64 {
+    with(|l| l.generation())
+}
+
+/// 残っている主窓のどれか（`except` 以外）へトーストを投函する。予約を取り消したことを、
+/// 取り消しの原因になった窓が消えていても知らせるため。
+pub fn notify_other_window(except: HWND, message: String) {
+    if let Some(target) = crate::presentation::windows::window_registry::all()
+        .into_iter()
+        .find(|w| *w != except)
+    {
+        post_app_message(target, AppMessage::FinishActionNotice { message });
+    }
 }
 
 /// 予約を変え、登録済みのコンボすべてへ映す（`CB_SETCURSEL` は `CBN_SELCHANGE` を起こさない
@@ -226,12 +262,21 @@ pub fn sync_window(state: &WindowState) {
 
 /// 壊れる窓を台帳から外す（`WM_DESTROY`）。処理中のまま壊れた窓は孤児として残す
 /// （[`Ledger::forget`]）ので、ここから見直しを投函することは無い。
+///
+/// 孤児が出たら、このプロセスでは予約が発火しない。**予約を外して全コンボの表示を事実に
+/// 合わせ、残っている窓へ知らせる**——表示だけ「シャットダウン」のまま残すと、利用者は
+/// 予約が生きていると信じて離席する。
 pub fn forget_window(window: HWND) {
-    if with(|l| l.forget(window.0 as isize)) {
-        log::warn!(
-            "finish action: a window closed while its jobs were running; \
-             the finish action will not run in this process"
-        );
+    if !with(|l| l.forget(window.0 as isize)) {
+        return;
+    }
+    log::warn!(
+        "finish action: a window closed while its jobs were running; \
+         the finish action will not run in this process"
+    );
+    if reservation().is_reserved() {
+        set_reservation(FinishAction::None);
+        notify_other_window(window, crate::fl!("finish-action-orphaned"));
     }
 }
 
@@ -312,6 +357,37 @@ mod tests {
         ledger.set_busy(1, true);
         assert!(ledger.set_busy(1, false));
         assert!(!ledger.set_busy(1, false), "2 度目の書き込みは遷移しない");
+    }
+
+    #[test]
+    fn entering_busy_advances_the_generation_once() {
+        let mut ledger = Ledger::default();
+        let start = ledger.generation();
+        ledger.set_busy(1, true);
+        ledger.set_busy(1, true);
+        assert_eq!(
+            ledger.generation(),
+            start + 1,
+            "処理中のままの書き直しは数えない"
+        );
+        ledger.set_busy(1, false);
+        assert_eq!(ledger.generation(), start + 1, "落ち着く側は数えない");
+        ledger.set_busy(1, true);
+        assert_eq!(ledger.generation(), start + 2);
+    }
+
+    /// 孤児が出たら予約を外し、全コンボの表示を事実に合わせる（表示だけ残すと、利用者は
+    /// 予約が生きていると信じて離席する）。
+    #[test]
+    fn orphaning_a_window_withdraws_the_reservation() {
+        reset_for_test();
+        set_reservation(FinishAction::Shutdown);
+        let window = HWND(0x1464 as *mut _);
+        with(|l| l.set_busy(window.0 as isize, true));
+        forget_window(window);
+        assert!(has_orphans());
+        assert_eq!(reservation(), FinishAction::None);
+        reset_for_test();
     }
 
     #[test]

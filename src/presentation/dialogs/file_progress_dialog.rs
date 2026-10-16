@@ -1,5 +1,6 @@
 use crate::application::job_manager::JobId;
 use crate::domain::file_system::ProgressInfo;
+use crate::domain::finish_action::FinishAction;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{
     BUTTON_HEIGHT, BUTTON_WIDTH, DialogHelper, MARGIN_RIGHT, scale_to_dpi,
@@ -53,24 +54,32 @@ const FINISH_LABEL_W: i32 = 72;
 const FINISH_COMBO_W: i32 = 140;
 /// コンボのドロップダウンを含めた高さ（項目は最大 4 つ）。
 const FINISH_COMBO_DROP_H: i32 = 160;
-/// ボタン（高さ 30）の行の中で縦に揃えるためのずれ。
-const FINISH_LABEL_DY: i32 = 7;
-const FINISH_COMBO_DY: i32 = 4;
+/// 「完了時」の行の高さ（コンボの選択欄が収まる高さ）。
+const FINISH_ROW_H: i32 = 24;
+/// 行の中でラベルの文字をコンボの文字と揃えるためのずれ。
+const FINISH_LABEL_DY: i32 = 4;
 
 // 1ファイル用ダイアログのレイアウト定数（ファイル数バーなし、96 DPI 基準）
-// ギャップ: op_label→item_text=8px, item_text→bar=8px, bar→rate=8px, rate→separator=12px,
-// separator→button=12px
+// ギャップ: op_label→item_text=8px, item_text→bar=8px, bar→rate=8px, rate→finish=8px,
+// finish→separator=12px, separator→button=12px
+//
+// 「完了時」の行（#1460）は**ボタン帯の外**に置く。帯は `button_area_bg` で塗られるが、STATIC の
+// 地は `WM_CTLCOLORSTATIC` でウィンドウの地（`static_bg_brush`）になり、2 色は別物
+// （`dialog_theme` のテストが `assert_ne!` で表明している）。帯の中に置くとラベルの矩形だけが
+// 違う色の箱として浮く。
 const SINGLE_FILE_BYTES_BAR_Y: i32 = 71; // ITEM_TEXT_Y(43) + ITEM_TEXT_H(20) + 8
 const SINGLE_FILE_RATE_Y: i32 = 99; // SINGLE_FILE_BYTES_BAR_Y(71) + PROGRESS_BAR_H(20) + 8
-const SINGLE_FILE_CANCEL_Y: i32 = 143; // SINGLE_FILE_RATE_Y(99) + RATE_TEXT_H(20) + 12 + 12
-const SINGLE_FILE_DIALOG_HEIGHT: i32 = 185; // SINGLE_FILE_CANCEL_Y(143) + CANCEL_BUTTON_H(30) + 12
+const SINGLE_FILE_FINISH_Y: i32 = 127; // SINGLE_FILE_RATE_Y(99) + RATE_TEXT_H(20) + 8
+const SINGLE_FILE_CANCEL_Y: i32 = 175; // SINGLE_FILE_FINISH_Y(127) + FINISH_ROW_H(24) + 12 + 12
+const SINGLE_FILE_DIALOG_HEIGHT: i32 = 217; // SINGLE_FILE_CANCEL_Y(175) + CANCEL_BUTTON_H(30) + 12
 
 // 複数ファイル用ダイアログのレイアウト定数（ファイル数バー + バイトバー、96 DPI 基準）
 const MULTI_FILE_COUNT_BAR_Y: i32 = 71; // ITEM_TEXT_Y(43) + ITEM_TEXT_H(20) + 8
 const MULTI_FILE_BYTES_BAR_Y: i32 = 99; // MULTI_FILE_COUNT_BAR_Y(71) + PROGRESS_BAR_H(20) + 8
 const MULTI_FILE_RATE_Y: i32 = 127; // MULTI_FILE_BYTES_BAR_Y(99) + PROGRESS_BAR_H(20) + 8
-const MULTI_FILE_CANCEL_Y: i32 = 171; // MULTI_FILE_RATE_Y(127) + RATE_TEXT_H(20) + 12 + 12
-const MULTI_FILE_DIALOG_HEIGHT: i32 = 213; // MULTI_FILE_CANCEL_Y(171) + CANCEL_BUTTON_H(30) + 12
+const MULTI_FILE_FINISH_Y: i32 = 155; // MULTI_FILE_RATE_Y(127) + RATE_TEXT_H(20) + 8
+const MULTI_FILE_CANCEL_Y: i32 = 203; // MULTI_FILE_FINISH_Y(155) + FINISH_ROW_H(24) + 12 + 12
+const MULTI_FILE_DIALOG_HEIGHT: i32 = 245; // MULTI_FILE_CANCEL_Y(203) + CANCEL_BUTTON_H(30) + 12
 
 // ── 共通ヘルパー ─────────────────────────────────────────────────────────────
 
@@ -163,20 +172,21 @@ fn create_cancel_button(window: HWND, y_base: i32, dpi: u32) -> HWND {
 }
 
 /// 「完了時」のラベルとコンボの置き場所（`(id, x, y, w, h)`）。作成時も DPI 変更時もここから引く。
-fn finish_action_layout(y_base: i32, dpi: u32) -> [(i32, i32, i32, i32, i32); 2] {
+fn finish_action_layout(row_y: i32, dpi: u32) -> [(i32, i32, i32, i32, i32); 2] {
     let mx = scale_to_dpi(DIALOG_MARGIN_X, dpi);
     [
         (
             FINISH_LABEL_ID,
             mx,
-            scale_to_dpi(y_base + FINISH_LABEL_DY, dpi),
+            scale_to_dpi(row_y + FINISH_LABEL_DY, dpi),
             scale_to_dpi(FINISH_LABEL_W, dpi),
-            scale_to_dpi(OPERATION_LABEL_H, dpi),
+            // 行の下端で止める（帯へはみ出さない）。
+            scale_to_dpi(FINISH_ROW_H - FINISH_LABEL_DY, dpi),
         ),
         (
             FINISH_COMBO_ID,
             mx + scale_to_dpi(FINISH_LABEL_W + 4, dpi),
-            scale_to_dpi(y_base + FINISH_COMBO_DY, dpi),
+            scale_to_dpi(row_y, dpi),
             scale_to_dpi(FINISH_COMBO_W, dpi),
             scale_to_dpi(FINISH_COMBO_DROP_H, dpi),
         ),
@@ -187,11 +197,11 @@ fn finish_action_layout(y_base: i32, dpi: u32) -> [(i32, i32, i32, i32, i32); 2]
 ///
 /// 予約はダイアログごとではなく**プロセスで 1 つ**——どのダイアログで変えても全部へ映る
 /// （`finish_action::set_reservation`）。
-fn create_finish_action_controls(window: HWND, y_base: i32, dpi: u32) {
+fn create_finish_action_controls(window: HWND, row_y: i32, dpi: u32) {
     use crate::presentation::windows::finish_action;
     use windows::Win32::UI::WindowsAndMessaging::{CBS_DROPDOWNLIST, WS_VSCROLL};
 
-    let [label, combo] = finish_action_layout(y_base, dpi);
+    let [label, combo] = finish_action_layout(row_y, dpi);
     let _ = ControlBuilder::new(window, dpi)
         .text(&crate::fl!("finish-action-label"))
         .rect_raw(label.1, label.2, label.3, label.4)
@@ -214,9 +224,9 @@ fn create_finish_action_controls(window: HWND, y_base: i32, dpi: u32) {
 }
 
 /// DPI が変わったら「完了時」のラベルとコンボを置き直す。
-fn place_finish_action_controls(window: HWND, y_base: i32, dpi: u32) {
+fn place_finish_action_controls(window: HWND, row_y: i32, dpi: u32) {
     use windows::Win32::UI::WindowsAndMessaging::GetDlgItem;
-    for (ctrl_id, x, y, w, h) in finish_action_layout(y_base, dpi) {
+    for (ctrl_id, x, y, w, h) in finish_action_layout(row_y, dpi) {
         // SAFETY: 自前の子コントロールを置き直すだけ。
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
@@ -227,7 +237,10 @@ fn place_finish_action_controls(window: HWND, y_base: i32, dpi: u32) {
 }
 
 /// コンボの選択が変わったら予約を書き換える（`CBN_SELCHANGE`）。
-fn handle_finish_action_command(window: HWND, id: i32, code: u32) {
+///
+/// 処理中のまま閉じた窓がある（孤児が居る）プロセスでは予約が発火しないので、**選ばせて
+/// 黙って何も起こさない**のではなく、選択を「何もしない」へ戻して `parent`（主窓）で知らせる。
+fn handle_finish_action_command(window: HWND, parent: HWND, id: i32, code: u32) {
     use crate::presentation::windows::finish_action;
     use windows::Win32::UI::WindowsAndMessaging::{CBN_SELCHANGE, GetDlgItem};
 
@@ -238,9 +251,20 @@ fn handle_finish_action_command(window: HWND, id: i32, code: u32) {
     let Ok(combo) = (unsafe { GetDlgItem(Some(window), FINISH_COMBO_ID) }) else {
         return;
     };
-    if let Some(action) = finish_action::combo_selection(combo) {
-        finish_action::set_reservation(action);
+    let Some(action) = finish_action::combo_selection(combo) else {
+        return;
+    };
+    if action.is_reserved() && finish_action::has_orphans() {
+        finish_action::set_reservation(FinishAction::None);
+        post_app_message(
+            parent,
+            AppMessage::FinishActionNotice {
+                message: crate::fl!("finish-action-unavailable"),
+            },
+        );
+        return;
     }
+    finish_action::set_reservation(action);
 }
 
 /// 窓が壊れる前に、コンボの登録を外す。
@@ -422,7 +446,7 @@ impl DialogHandler for SingleFileDialogState {
             create_progress_bar_control(window, 103, SINGLE_FILE_BYTES_BAR_Y, dpi);
         self.rate_text = create_rate_text(window, SINGLE_FILE_RATE_Y, dpi);
         self._cancel_button = create_cancel_button(window, SINGLE_FILE_CANCEL_Y, dpi);
-        create_finish_action_controls(window, SINGLE_FILE_CANCEL_Y, dpi);
+        create_finish_action_controls(window, SINGLE_FILE_FINISH_Y, dpi);
 
         DialogHelper::apply_font_to_controls(
             window,
@@ -444,7 +468,7 @@ impl DialogHandler for SingleFileDialogState {
         if id == CANCEL_BUTTON_ID {
             handle_cancel_click(self.item_text, self.parent, self.job_id);
         }
-        handle_finish_action_command(window, id, code);
+        handle_finish_action_command(window, self.parent, id, code);
         LRESULT(0)
     }
 
@@ -581,7 +605,7 @@ impl DialogHandler for SingleFileDialogState {
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            place_finish_action_controls(window, SINGLE_FILE_CANCEL_Y, dpi);
+            place_finish_action_controls(window, SINGLE_FILE_FINISH_Y, dpi);
             let _ = InvalidateRect(Some(window), None, true);
         }
 
@@ -820,7 +844,7 @@ impl DialogHandler for MultiFileDialogState {
             create_progress_bar_control(window, 103, MULTI_FILE_BYTES_BAR_Y, dpi);
         self.rate_text = create_rate_text(window, MULTI_FILE_RATE_Y, dpi);
         self._cancel_button = create_cancel_button(window, MULTI_FILE_CANCEL_Y, dpi);
-        create_finish_action_controls(window, MULTI_FILE_CANCEL_Y, dpi);
+        create_finish_action_controls(window, MULTI_FILE_FINISH_Y, dpi);
 
         DialogHelper::apply_font_to_controls(
             window,
@@ -843,7 +867,7 @@ impl DialogHandler for MultiFileDialogState {
         if id == CANCEL_BUTTON_ID {
             handle_cancel_click(self.item_text, self.parent, self.job_id);
         }
-        handle_finish_action_command(window, id, code);
+        handle_finish_action_command(window, self.parent, id, code);
         LRESULT(0)
     }
 
@@ -986,7 +1010,7 @@ impl DialogHandler for MultiFileDialogState {
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            place_finish_action_controls(window, MULTI_FILE_CANCEL_Y, dpi);
+            place_finish_action_controls(window, MULTI_FILE_FINISH_Y, dpi);
             let _ = InvalidateRect(Some(window), None, true);
         }
 
@@ -1527,6 +1551,33 @@ mod tests {
 
         base.close();
         shifted.close();
+    }
+
+    /// **「完了時」のラベルとコンボはボタン帯の外（区切り線より上）にあること（#1460）。**
+    ///
+    /// 帯は `button_area_bg` で塗られ、STATIC の地はウィンドウの地になる。帯の中へ戻すと
+    /// ラベルの矩形だけが違う色の箱として浮く（どの DPI でも同じ）。コンボの選択欄の高さ
+    /// （[`FINISH_ROW_H`]）までで比べる——ドロップダウンを含めた高さは閉じている間は描かれない。
+    #[test]
+    fn the_finish_action_row_stays_above_the_button_area() {
+        for dpi in [96u32, 144, 192] {
+            for (row_y, cancel_y, which) in [
+                (SINGLE_FILE_FINISH_Y, SINGLE_FILE_CANCEL_Y, "1 ファイル用"),
+                (MULTI_FILE_FINISH_Y, MULTI_FILE_CANCEL_Y, "複数ファイル用"),
+            ] {
+                let band_top =
+                    scale_to_dpi(cancel_y, dpi) - scale_to_dpi(BUTTON_AREA_TOP_MARGIN, dpi);
+                let [label, combo] = finish_action_layout(row_y, dpi);
+                assert!(
+                    label.2 + label.4 <= band_top,
+                    "{which} @{dpi}: ラベルが帯に入っている"
+                );
+                assert!(
+                    combo.2 + scale_to_dpi(FINISH_ROW_H, dpi) <= band_top,
+                    "{which} @{dpi}: コンボが帯に入っている"
+                );
+            }
+        }
     }
 
     /// **「完了時」の予約はプロセスで 1 つで、どの進捗ダイアログで変えても全部へ映ること（#1460）。**

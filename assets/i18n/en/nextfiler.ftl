@@ -2581,6 +2581,9 @@ finish-action-countdown-paused =
     "{ $action }" will run { $seconds } seconds after it is closed.
 finish-action-execute-now = Run now
 finish-action-failed = Could not run "{ $action }": { $detail }
+finish-action-orphaned = A window was closed while its jobs were still running, so the finish action was cancelled (NextFiler can no longer tell when those jobs end).
+finish-action-unavailable = The finish action cannot be set because a window was closed while its jobs were still running. Restart NextFiler to use it again.
+finish-action-cancelled-window-closed = The window showing the countdown was closed, so "{ $action }" was cancelled.
 
 # Job list (#2019). Lists running and queued file operation jobs in submission order and
 # cancels the selected one. It is modeless, so it keeps updating while it stays open.

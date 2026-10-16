@@ -634,7 +634,7 @@ let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // 未完了ジョブを
   カウントダウンを出さないのは、落ち着いた地点が完了処理や列の判定の途中で、次の投入より先に
   判定を確定させないため。配送先で再確認してから `NextFilerFinishActionWindow` を開く。
 - カウントダウン中の中断・停止・実行の判定は純関数 `tick_decision`。実行は
-  `infrastructure/power.rs`、失敗は `AppMessage::FinishActionFailed`。
+  `infrastructure/power.rs`、失敗と予約の取り消しは `AppMessage::FinishActionNotice`。
 - 予約は台帳に 1 つだけで config には書かず、実行・取り消しで「何もしない」へ戻る。
 - UI 仕様: [progress.md §12](../specs/ui/dialogs/progress.md)
 

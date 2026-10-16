@@ -649,6 +649,66 @@ mod tests {
         }
     }
 
+    /// **列が走っている間は完了時アクション（#1460）の「処理中」に数え、外れたら外すこと。**
+    ///
+    /// 列の 4 つの出入り口（開始・走っている列の止め直し・完走・中止）のどれかで台帳を書き
+    /// 忘れると、片方では次のステップの投入を待たずに電源操作へ進み、もう片方では列が
+    /// 終わっても永久に発火しない。
+    #[test]
+    fn every_way_in_and_out_of_a_sequence_updates_the_finish_action_ledger() {
+        use crate::domain::config::UserCommandConfig;
+        use crate::presentation::windows::finish_action;
+
+        let main = window(0x1466);
+        let entry = UserCommandConfig {
+            steps: Some(vec!["select-all".to_string()]),
+            ..Default::default()
+        };
+
+        // 開始 → 止め直し（走っている列をもう一度起動する）。
+        finish_action::reset_for_test();
+        let mut state = create_test_state();
+        state.ui.main_window = Some(main);
+        CommandSequenceController::start(&mut state, &entry, main);
+        assert!(state.ui.command_sequence.is_some(), "前提: 列が始まった");
+        assert!(!finish_action::all_idle(), "開始で処理中にならない");
+        CommandSequenceController::start(&mut state, &entry, main);
+        assert!(state.ui.command_sequence.is_none(), "前提: 列が止まった");
+        assert!(finish_action::all_idle(), "止め直しで処理中が外れない");
+
+        // 完走（残りのステップが無い）。
+        finish_action::reset_for_test();
+        let mut state = running_state();
+        state.ui.main_window = Some(main);
+        finish_action::sync_window(&state);
+        assert!(!finish_action::all_idle());
+        CommandSequenceController::advance(&mut state, main);
+        assert!(state.ui.command_sequence.is_none(), "前提: 列が完走した");
+        assert!(finish_action::all_idle(), "完走で処理中が外れない");
+
+        // 中止（待っていたジョブが失敗した）。止めた理由のトーストがステップ名を引くので、
+        // 実在のステップを 1 つ持つ列にする。
+        finish_action::reset_for_test();
+        let mut state = create_test_state();
+        state.ui.main_window = Some(main);
+        let steps =
+            crate::presentation::command_registry::user_entries::resolve_steps(&["select-all"])
+                .expect("select-all が解決できない");
+        let mut sequence = CommandSequence::new(steps, main);
+        sequence.current = Some(StepWatch {
+            halt: Some(Halt::Failed),
+            ..Default::default()
+        });
+        sequence.next = 1;
+        state.ui.command_sequence = Some(sequence);
+        finish_action::sync_window(&state);
+        assert!(!finish_action::all_idle());
+        CommandSequenceController::advance(&mut state, main);
+        assert!(state.ui.command_sequence.is_none(), "前提: 列が止まった");
+        assert!(finish_action::all_idle(), "中止で処理中が外れない");
+        finish_action::reset_for_test();
+    }
+
     /// 列が走っていなければ、投入・完了の知らせは何もしない（列の外の操作に影響しない）。
     #[test]
     fn hooks_are_inert_without_a_sequence() {
