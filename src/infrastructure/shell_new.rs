@@ -37,35 +37,57 @@ pub fn templates() -> &'static [ShellNewTemplate] {
     CACHE.get_or_init(enumerate_templates)
 }
 
-/// テンプレートから `dest` を作る。既存ファイルは上書きしない（呼び出し側が一意名を決めてから
-/// 渡す規約。`Data` / `NullFile` は `create_new` で、`FileName` は事前存在チェックで担保する）。
+/// テンプレートから `dest` を作る。
+///
+/// **3 種類とも宛先を `create_new` で排他的に確保してから中身を書く**。既存ファイルは上書きしない
+/// （呼び出し側が一意名・プレビューで名前を決めてから渡す規約で、こちらは最後の砦）。`FileName` を
+/// 「`exists` で確かめてから `std::fs::copy`」にすると、確かめてからコピーするまでに他のプロセスが
+/// 作った同名を上書きし、それを自分の生成物として履歴へ載せる（次の Undo がそのファイルをごみ箱へ
+/// 送る。PR#2694 レビュー P2）。
+///
+/// **中身の書き込みに失敗したら、確保した宛先を消してから失敗を返す**。容量不足や SMB の書き込み
+/// エラーで空や途中までのファイルが残ると、呼び出し側は失敗としか知らないので履歴に載らず、取り消せ
+/// ないまま残る（同 P2）。消すのは `create_new` で自分が作ったファイルだけなので、他人の物は消さない。
 pub fn create_from_template(template: &ShellNewTemplate, dest: &Path) -> Result<(), AppError> {
+    match &template.content {
+        ShellNewContent::NullFile => create_and_fill(dest, |_| Ok(())),
+        ShellNewContent::Data(bytes) => {
+            use std::io::Write;
+            create_and_fill(dest, |f| f.write_all(bytes))
+        }
+        ShellNewContent::FileName(src) => {
+            // テンプレートの読み取りの拒否を書き込みの拒否と取り違えないよう、宛先を作る前に開く
+            // （開けなければ何も作らない）。
+            let mut input = std::fs::File::open(src)?;
+            create_and_fill(dest, |f| std::io::copy(&mut input, f).map(|_| ()))
+        }
+    }
+}
+
+/// `dest` を排他的に新規作成し、`fill` で中身を書く。`fill` が失敗したら作ったファイルを消して
+/// その失敗を返す（[`create_from_template`] の doc）。
+fn create_and_fill(
+    dest: &Path,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<(), AppError> {
     // 直接の書き込みなので昇格できない。宛先を作る呼び出しのアクセス拒否だけを専用の文言へ写す（#2343）。
-    let denied = |e: std::io::Error| {
+    let mut file = std::fs::File::create_new(dest).map_err(|e| {
         crate::infrastructure::local_filesystem::write_denied::admin_required_or(
             AppError::Io(e),
             dest,
         )
-    };
-    match &template.content {
-        ShellNewContent::NullFile => Ok(std::fs::File::create_new(dest)
-            .map(|_| ())
-            .map_err(denied)?),
-        ShellNewContent::Data(bytes) => {
-            use std::io::Write;
-            let mut f = std::fs::File::create_new(dest).map_err(denied)?;
-            Ok(f.write_all(bytes)?)
+    })?;
+    if let Err(e) = fill(&mut file) {
+        drop(file);
+        if let Err(remove) = std::fs::remove_file(dest) {
+            log::warn!(
+                "テンプレートの書き込みに失敗した生成物を消せませんでした: {} ({remove})",
+                dest.display()
+            );
         }
-        ShellNewContent::FileName(src) => {
-            // `std::fs::copy` は既存を上書きするため、`create_new` 相当のガードを自前で置く。
-            if dest.exists() {
-                return Err(AppError::AlreadyExists(dest.display().to_string()));
-            }
-            // テンプレートの読み取りの拒否を書き込みの拒否と取り違えないよう、先に読めるか確かめる。
-            drop(std::fs::File::open(src)?);
-            Ok(std::fs::copy(src, dest).map(|_| ()).map_err(denied)?)
-        }
+        return Err(AppError::Io(e));
     }
+    Ok(())
 }
 
 // ============================================================
@@ -471,5 +493,51 @@ mod tests {
             assert!(create_from_template(&t, &dest).is_err());
             assert_eq!(std::fs::read(&dest).unwrap(), b"old");
         }
+    }
+
+    /// 中身の書き込みに失敗したら、作りかけの宛先を消して失敗を返す（PR#2694 レビュー P2）。
+    /// 残すと呼び出し側は失敗としか知らず、履歴に載らない空／途中までのファイルが取り消せずに残る。
+    #[test]
+    fn create_and_fill_removes_the_file_when_writing_fails() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("partial.bin");
+        let result = create_and_fill(&dest, |f| {
+            f.write_all(b"half")?;
+            Err(std::io::Error::other("disk full"))
+        });
+        assert!(result.is_err());
+        assert!(!dest.exists(), "書きかけのファイルが残ってはならない");
+    }
+
+    /// 宛先が既にあれば `fill` を呼ばずに失敗し、既存を消さない（作っていない物は後始末しない）。
+    #[test]
+    fn create_and_fill_leaves_an_existing_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("taken.bin");
+        std::fs::write(&dest, b"theirs").unwrap();
+        let mut called = false;
+        let result = create_and_fill(&dest, |_| {
+            called = true;
+            Err(std::io::Error::other("unreachable"))
+        });
+        assert!(result.is_err());
+        assert!(!called, "既存なら中身を書きに行かない");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"theirs");
+    }
+
+    /// `FileName` のテンプレートが読めなければ、宛先を作らずに失敗する（空のファイルを残さない）。
+    #[test]
+    fn unreadable_file_name_template_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = ShellNewTemplate {
+            extension: ".txt".to_string(),
+            item_name: None,
+            display_name: "T".to_string(),
+            content: ShellNewContent::FileName(dir.path().join("missing.txt")),
+        };
+        let dest = dir.path().join("out.txt");
+        assert!(create_from_template(&t, &dest).is_err());
+        assert!(!dest.exists());
     }
 }
