@@ -1753,9 +1753,9 @@ fn duplicate_job_keeps_going_after_a_failure_and_names_the_skipped() {
 /// #2677: 連番（同じ source が複数回現れるバッチ）では、その source の 1 件が失敗したら
 /// **その source の残りは試さず**、取りこぼしとして `new_name` で報告する。他の source は続行する。
 ///
-/// モックは失敗を source 単位でしか仕込めないので、連番 `a` の**先頭**を失敗させる形で見る
-/// （`b` は先に成功し、実績は `b` の 1 件）。打ち切り規則を消すと `a~2` / `a~3` も試されて
-/// 呼び出しが 4 件になり落ちる。
+/// ここは連番 `a` の**先頭**を複製元ごと失敗させる形（`b` は先に成功し、実績は `b` の 1 件）。
+/// 途中の 1 個が失敗する形は `duplicate_job_keeps_a_series_prefix_when_a_middle_copy_fails`。
+/// 打ち切り規則を消すと `a~2` / `a~3` も試されて呼び出しが 4 件になり落ちる。
 #[test]
 fn duplicate_job_stops_the_rest_of_a_series_after_a_failure() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1799,6 +1799,61 @@ fn duplicate_job_stops_the_rest_of_a_series_after_a_failure() {
     let info = undos[0].as_ref().expect("実績が載っていること");
     assert_eq!(info.items.len(), 1);
     assert_eq!(info.items[0].0, PathBuf::from("C:\\test\\b.txt"));
+}
+
+/// #2677: 連番の**途中**が失敗したら、それより前に作れた分は残し、後ろは試さない——実績が
+/// 複製元の項目列の先頭からの連続になること。Undo 側（`duplicate_actuals`）は同じ複製元の
+/// 項目と実績を出現順に対にするので、ここが崩れる（`a~2` が失敗して `a~3` が作られる）と
+/// `a~3` の生成物が `a~2` の記録に結び付く。
+#[test]
+fn duplicate_job_keeps_a_series_prefix_when_a_middle_copy_fails() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_error(
+        crate::domain::fs_boundary_path::join_child(Path::new("C:\\test"), "a~2.txt"),
+        "boom".to_string(),
+    );
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    service.request_duplicate_items(
+        vec![
+            dup_item("C:\\test\\a.txt", "a~1.txt"),
+            dup_item("C:\\test\\a.txt", "a~2.txt"),
+            dup_item("C:\\test\\a.txt", "a~3.txt"),
+        ],
+        fs.clone(),
+        None,
+        Default::default(),
+    );
+    notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
+
+    let names: Vec<String> = fs
+        .get_calls()
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::DuplicateItem(_, _, n) => Some(n.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, vec!["a~1.txt", "a~2.txt"], "失敗の後ろは試さない");
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(
+        completions[0]
+            .1
+            .as_ref()
+            .expect_err("部分失敗は Err で返す"),
+        &crate::domain::error::AppError::ItemsNotTransferred("a~2.txt, a~3.txt".to_string())
+            .to_string(),
+    );
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos[0].as_ref().expect("実績が載っていること");
+    let created: Vec<String> = info
+        .items
+        .iter()
+        .map(|(_, d)| d.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(created.len(), 1);
+    assert!(created[0].ends_with("a~1.txt"), "{created:?}");
 }
 
 /// #2066: 中止の旗は項目の**内部**にも届く。1 件目の複製中に旗が立ったら 2 件目へ進まず、

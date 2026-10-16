@@ -122,7 +122,10 @@ fn resolves_next_free_name_on_hierarchical_fs() {
     let payloads = run_job(fs, "C:\\dir", "foo.txt", false);
     assert_eq!(payloads.len(), 1);
     assert_eq!(payloads[0].items.len(), 1);
-    assert!(!payloads[0].pre_approved, "通常モードは承認済みにしない");
+    assert!(
+        payloads[0].approved_listing.is_none(),
+        "通常モードは承認済みにしない"
+    );
     assert_eq!(payloads[0].items[0].new_name, "foo~2.txt");
     // 投入元の識別子と複製先はそのまま運ぶ（受信側の陳腐化判定と投入に要る）。
     assert_eq!(payloads[0].job_id, JobId::from_raw(7));
@@ -138,11 +141,7 @@ fn resolves_next_free_name_on_hierarchical_fs() {
     );
 }
 
-/// #1427: 複数対象の名前は**1 回の要求で**まとめて解決し、要求と同順で返すこと。
-///
-/// バッチ内で名前がぶつからないことも同時に見る——`foo.txt` と `foo~1.txt` はどちらも
-/// 実在するので、1 件ずつ独立に解決すると両方 `foo~2.txt` になる（採番の確保集合を外すと
-/// ここが赤になる）。
+/// #2677: 連番モードは 1 項目を複製数ぶんの名前へ展開し、承認時点の一覧を運ぶ。
 #[test]
 fn series_mode_expands_one_item_into_count_names_and_is_pre_approved() {
     use crate::application::job_manager::DuplicateSeries;
@@ -165,6 +164,7 @@ fn series_mode_expands_one_item_into_count_names_and_is_pre_approved() {
             series: Some(DuplicateSeries {
                 first_name: "a~1.txt".to_string(),
                 count: 3,
+                listing: dest.clone(),
             }),
         },
         duplicate_name_notifier: notifier.clone(),
@@ -185,7 +185,11 @@ fn series_mode_expands_one_item_into_count_names_and_is_pre_approved() {
     assert!(job.execute(&ctx).is_ok());
     let payloads = notifier.0.lock().unwrap();
     assert_eq!(payloads.len(), 1);
-    assert!(payloads[0].pre_approved, "連番の結果は承認済み");
+    assert_eq!(
+        payloads[0].approved_listing.as_ref(),
+        Some(&dest),
+        "連番の結果は承認済みで、承認時点の一覧を運ぶ"
+    );
     let names: Vec<&str> = payloads[0]
         .items
         .iter()
@@ -199,6 +203,11 @@ fn series_mode_expands_one_item_into_count_names_and_is_pre_approved() {
     }
 }
 
+/// #1427: 複数対象の名前は**1 回の要求で**まとめて解決し、要求と同順で返すこと。
+///
+/// バッチ内で名前がぶつからないことも同時に見る——`foo.txt` と `foo~1.txt` はどちらも
+/// 実在するので、1 件ずつ独立に解決すると両方 `foo~2.txt` になる（採番の確保集合を外すと
+/// ここが赤になる）。
 #[test]
 fn resolves_all_requested_names_in_order_without_collision() {
     let fs = Arc::new(MockFileSystem::new(vec![

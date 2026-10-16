@@ -73,12 +73,14 @@ where
         }
     }
 
-    let mut counter = 1;
+    // 番号は `u64` で数える。読み取る側は `u32` までなので、引き継いだ番号に足してもあふれない
+    // ——連番（#2677）では利用者が打った名前（`a~4294967295.txt`）がそのまま基になる。
+    let mut counter: u64 = 1;
     if let Some(tilde_pos) = base_name.rfind('~') {
         let suffix = &base_name[tilde_pos + 1..];
         if let Ok(existing_num) = suffix.parse::<u32>() {
             base_name = base_name[..tilde_pos].to_string();
-            counter = existing_num + 1;
+            counter = u64::from(existing_num) + 1;
         }
     }
 
@@ -133,13 +135,19 @@ where
 /// 1 つの項目を `count` 個に複製するときの連番名を解決する（#2677）。
 ///
 /// 1 個目は `first`（ダイアログで確定した名前）をそのまま使う。**存在判定はしない**——N=1 の
-/// 現行と同じく、既にあれば複製時に失敗する。ただし確保集合には最初から入れるので、2 個目以降は
-/// それを避ける。2 個目以降は `first` を基に [`resolve_duplicate_name`]（`~N` 規則）で、既存名
-/// （`exists`）と確保済みの名前を避けて次の空きを取る。`first=a~1.txt`・既存 `a~2.txt` なら
+/// 現行と同じく、既にあれば複製時に失敗する。2 個目以降は**直前に決まった名前**を基に
+/// [`resolve_duplicate_name`]（`~N` 規則）で次の空きを取る。`first=a~1.txt`・既存 `a~2.txt` なら
 /// `[a~1.txt, a~3.txt, a~4.txt]`、`first=b.txt` なら `[b.txt, b~1.txt, b~2.txt]`。
 ///
-/// 確保集合は [`resolve_duplicate_names`] と同じく `equivalence` の `name_key` で畳む。
-/// `count == 0` は空、`count == 1` は `[first]`。**UI スレッドから呼んではいけない**のは同じ。
+/// **直前の名前から数えるのは、`exists` を各候補につき 1 回で済ませるため**（PR セルフレビュー）。
+/// 毎回 `first` から数え直すと、既存の番号を回ごとに問い合わせ直す——`exists` はクラウド FS で
+/// 同期 HTTP（フラット ID では子の列挙）なので、999 個なら往復が個数 × 既存数になる。番号は
+/// 単調に増えるので、直前より小さい番号を見直す必要は無い。
+///
+/// 確保集合は [`resolve_duplicate_names`] と同じく `equivalence` の `name_key` で畳む（直前から
+/// 数えるので通常は当たらないが、`first` が `~N` を持たない名前で `first~1` と同値になる綴りの
+/// ときの歯止め）。`count == 0` は空、`count == 1` は `[first]`。**UI スレッドから呼んではいけない**
+/// のは同じ。
 pub fn resolve_series_duplicate_names<F>(
     first: &str,
     count: usize,
@@ -157,7 +165,8 @@ where
     reserved.insert(equivalence.name_key(first));
     resolved.push(first.to_string());
     while resolved.len() < count {
-        let name = resolve_duplicate_name(first, |n| {
+        let previous = resolved.last().expect("1 個目を入れてある");
+        let name = resolve_duplicate_name(previous, |n| {
             reserved.contains(&equivalence.name_key(n)) || exists(n)
         });
         reserved.insert(equivalence.name_key(&name));
@@ -333,6 +342,39 @@ mod tests {
         let keys: std::collections::HashSet<String> =
             resolved.iter().map(|n| equivalence.name_key(n)).collect();
         assert_eq!(keys.len(), resolved.len());
+    }
+
+    /// #2677: 既存名の問い合わせは候補ごとに 1 回だけ。毎回 `first` から数え直すと、既存の
+    /// `a~2`〜`a~11` を個数の回数だけ問い合わせ直す（クラウドでは同期 HTTP の往復）。
+    #[test]
+    fn resolve_series_duplicate_names_asks_each_candidate_once() {
+        let existing: std::collections::HashSet<String> =
+            (2..=11).map(|n| format!("a~{n}.txt")).collect();
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let resolved = resolve_series_duplicate_names("a~1.txt", 5, NameEquivalence::Exact, |n| {
+            asked.borrow_mut().push(n.to_string());
+            existing.contains(n)
+        });
+        assert_eq!(
+            resolved,
+            vec!["a~1.txt", "a~12.txt", "a~13.txt", "a~14.txt", "a~15.txt"]
+        );
+        let asked = asked.into_inner();
+        let unique: std::collections::HashSet<&String> = asked.iter().collect();
+        assert_eq!(
+            unique.len(),
+            asked.len(),
+            "同じ名前を 2 度問い合わせない: {asked:?}"
+        );
+    }
+
+    /// #2677: 打たれた番号が `u32` の上限でもあふれない（連番では利用者の入力が基になる）。
+    #[test]
+    fn resolve_duplicate_name_does_not_overflow_at_the_largest_number() {
+        assert_eq!(
+            resolve_duplicate_name("a~4294967295.txt", |_n| false),
+            "a~4294967296.txt"
+        );
     }
 
     /// #2677: 0 個は空、1 個は `first` だけ（存在判定もしない）。

@@ -3565,6 +3565,9 @@ pub struct DuplicateSeries {
     pub first_name: String,
     /// 作る個数（`first_name` を含む）。
     pub count: usize,
+    /// 承認した時点の投入元ペインの一覧（場所）。タグ追従の出所キーをこれで組む——結果を受け取る
+    /// 頃にはペインが別の場所・別のタブを見ていることがあり、受信時に引き直すと出所を取り違える。
+    pub listing: crate::domain::virtual_path::VirtualPath,
 }
 
 /// 複製の一意名解決ジョブ。Concurrent レーンで `thread::spawn` 実行される。
@@ -3602,6 +3605,7 @@ impl FileJob for DuplicateNameResolveJob {
         let req = &self.request;
         if let Some(series) = &req.series {
             // 連番モード（#2677）: 1 項目を `count` 個に展開する。
+            debug_assert_eq!(req.items.len(), 1, "連番の名前解決は 1 件だけを受け付ける");
             let [(source, display_name, dest_dir)] = req.items.as_slice() else {
                 log::warn!(
                     "連番の名前解決は 1 件だけを受け付ける（items={}）",
@@ -3634,7 +3638,7 @@ impl FileJob for DuplicateNameResolveJob {
                         })
                         .collect(),
                     fs: req.fs.clone(),
-                    pre_approved: true,
+                    approved_listing: Some(series.listing.clone()),
                 },
             );
             return Ok(());
@@ -3712,7 +3716,7 @@ impl FileJob for DuplicateNameResolveJob {
                     )
                     .collect(),
                 fs: req.fs.clone(),
-                pre_approved: false,
+                approved_listing: None,
             },
         );
         Ok(())

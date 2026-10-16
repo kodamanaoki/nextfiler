@@ -908,8 +908,10 @@ pub struct DuplicateNameResolvedPayload {
     pub items: Vec<DuplicateItem>,
     /// 複製元と各項目の `dest_dir` が属する FS。
     pub fs: Arc<dyn FileSystem>,
-    /// 連番の解決結果（#2677）。名前ダイアログが承認を兼ねたので確認を重ねない。
-    pub pre_approved: bool,
+    /// 連番の解決結果なら `Some`（#2677）。名前と複製数を訊いたダイアログが承認を兼ねたので、
+    /// 受信側は確認を重ねず、陳腐化の判定（`job_id` / `view_id`）にもかけずに投入する。中身は
+    /// 承認時点の投入元の一覧（[`DuplicateSeries::listing`]）。
+    pub approved_listing: Option<crate::domain::virtual_path::VirtualPath>,
 }
 
 /// テスト/ヘッドレス向けの no-op `DuplicateNameResolvedNotifier`。

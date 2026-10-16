@@ -3094,10 +3094,6 @@ mod tests {
         );
     }
 
-    /// リンク作成の宛先入力は「種類」コンボと「相対パスで作成」チェックの 2 行固定（#1342）。
-    ///
-    /// 落ちる条件: 行数がずれる、コンボが編集可能（`CBS_DROPDOWN`）になる、候補数が
-    /// `LinkModeChoice::ALL` と合わない、初期選択が渡した `initial` と食い違う。
     #[test]
     fn duplicate_rows_are_a_numeric_count_edit_starting_at_one() {
         // #2677: 複製の名前入力が載せるのは複製数の 1 行だけ。数字だけの EDIT で、ラベルを持ち、
@@ -3126,6 +3122,10 @@ mod tests {
         assert_eq!(duplicate_count_value(Vec::new()), "");
     }
 
+    /// リンク作成の宛先入力は「種類」コンボと「相対パスで作成」チェックの 2 行固定（#1342）。
+    ///
+    /// 落ちる条件: 行数がずれる、コンボが編集可能（`CBS_DROPDOWN`）になる、候補数が
+    /// `LinkModeChoice::ALL` と合わない、初期選択が渡した `initial` と食い違う。
     #[test]
     fn create_link_rows_are_a_combo_and_a_checkbox() {
         let rows = create_link_rows(crate::domain::link::LinkMode::Symbolic { relative: false });

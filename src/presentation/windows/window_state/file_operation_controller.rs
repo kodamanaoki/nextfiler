@@ -3664,7 +3664,7 @@ mod tests {
                 })
                 .collect(),
             fs,
-            pre_approved: false,
+            approved_listing: None,
         }
     }
 
@@ -4156,15 +4156,16 @@ mod tests {
             "名前が揃う前に複製を投入してはいけない"
         );
         assert!(
-            state.ui.in_flight_duplicate_name.is_some(),
-            "連番の解決を待ちに入れるべき"
+            state.ui.in_flight_duplicate_name.is_none(),
+            "連番の解決は「ダイアログを開く前の待ち」に載せない（後の操作で捨てられないように）"
         );
         let resolved = wait_for_resolved_items(&notifier);
         let names: Vec<&str> = resolved.iter().map(|(_, n)| n.as_str()).collect();
         assert_eq!(names, vec!["foo~1.txt", "foo~2.txt", "foo~3.txt"]);
-        assert!(
-            notifier.0.lock().unwrap()[0].pre_approved,
-            "連番の結果は承認済み"
+        assert_eq!(
+            notifier.0.lock().unwrap()[0].approved_listing.as_ref(),
+            Some(state.ui.pane_manager.panes[0].get_current_path()),
+            "連番の結果は承認済みで、承認時点の一覧を運ぶ"
         );
     }
 
@@ -4189,7 +4190,7 @@ mod tests {
                 ..first.clone()
             })
             .collect();
-        payload.pre_approved = true;
+        payload.approved_listing = Some(state.ui.pane_manager.panes[0].get_current_path().clone());
 
         with_modal_pump(&mut state, |s, w| {
             FileOperationController::handle_duplicate_name_resolved(s, w, payload)
@@ -4206,6 +4207,44 @@ mod tests {
         let items = pending_duplicate_items(&state);
         let names: Vec<&str> = items.iter().map(|i| i.new_name.as_str()).collect();
         assert_eq!(names, vec!["foo~1.txt", "foo~2.txt", "foo~3.txt"]);
+    }
+
+    /// #2677: 承認済みの連番は、解決を待つ間にタブを切り替えた・別の複製を始めた後でも投入する。
+    /// ダイアログを開く前の解決と同じ陳腐化判定（`job_id` / `view_id`）にかけると、承認した
+    /// 複製が何の知らせも無く消える（解決ジョブは進捗に出ない）。別の複製の待ちも壊さない。
+    #[test]
+    fn an_approved_series_is_submitted_after_a_tab_switch_and_a_new_request() {
+        let (mut state, _dialog_service, fs) = setup_test_state();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let series_job = crate::application::job_manager::JobId::from_raw(1);
+        let newer = crate::application::job_manager::JobId::from_raw(2);
+        let mut payload = duplicate_payload(&state, series_job, fs.clone());
+        let first = payload.items[0].clone();
+        payload.items = ["foo~1.txt", "foo~2.txt"]
+            .iter()
+            .map(|name| crate::application::job_manager::DuplicateItem {
+                new_name: name.to_string(),
+                ..first.clone()
+            })
+            .collect();
+        payload.approved_listing = Some(state.ui.pane_manager.panes[0].get_current_path().clone());
+        // 別のタブへ移り、別の項目の複製を始めた（その解決を待っている）状態。
+        payload.view_id = crate::application::roles_updater::ViewId(9999);
+        state.ui.in_flight_duplicate_name = Some((0, newer));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_duplicate_name_resolved(s, w, payload)
+        });
+
+        let items = pending_duplicate_items(&state);
+        assert_eq!(items.len(), 2, "承認済みの連番は投入する");
+        assert_eq!(
+            state.ui.in_flight_duplicate_name,
+            Some((0, newer)),
+            "別の複製の待ちを壊さない"
+        );
     }
 
     /// #2677: 読めない複製数（0・上限超え）ではジョブを起こさない（分割サイズと同じ扱い）。
