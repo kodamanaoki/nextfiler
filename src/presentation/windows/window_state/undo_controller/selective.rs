@@ -10,9 +10,13 @@
 //! 取り消せない記録（`Opaque`）は対象を持たないので、**それより古い段をすべて塞ぐ**
 //! （何を変えたか分からない操作を飛び越えない。#541 の柱の、判定できない場合への延長）。
 
-use super::{HistoryEntry, OperationRecord, file_op};
+use super::{
+    HistoryDirection, HistoryEntry, OperationRecord, UndoController, WindowState, file_op,
+    targets_present,
+};
 use std::collections::HashSet;
 use std::path::Path;
+use windows::Win32::Foundation::HWND;
 
 impl OperationRecord {
     /// この記録の操作種別（`file_op::*`）。履歴一覧の「操作」列の名前を
@@ -207,6 +211,132 @@ pub struct SelectiveUndo {
     pub in_flight: Option<u64>,
 }
 
+impl SelectiveUndo {
+    /// 取り消し終えた段の数。
+    fn done(&self) -> usize {
+        self.total - self.remaining.len() - usize::from(self.in_flight.is_some())
+    }
+}
+
+impl UndoController {
+    /// 取り消し履歴で選んだ段（`ids`）を取り消し始める（#1463）。
+    ///
+    /// 一覧はモーダルを開いた時点の写しなので、**ここで今の履歴に対して判定し直す**。選んだ段が
+    /// 消えていた・新しい段が重なった・取り消し／やり直しが走っている、のいずれかなら何もせず
+    /// 知らせる——見たものと違う状態へ取り消しを当てない。
+    pub fn start_selective_undo(state: &mut WindowState, window: HWND, ids: Vec<u64>) {
+        let undo = &state.ui.undo;
+        let plan = if undo.has_inflight_history_job() || undo.selective.is_some() {
+            None
+        } else {
+            plan_selective_undo(&undo.undo_stack, &ids).ok()
+        };
+        let Some(order) = plan else {
+            Self::toast_warning(state, crate::fl!("toast-undo-selective-changed"));
+            return;
+        };
+        state.ui.undo.selective = Some(SelectiveUndo {
+            total: order.len(),
+            remaining: order,
+            in_flight: None,
+        });
+        Self::step_selective_undo(state, window);
+    }
+
+    /// ジョブの完了処理の末尾から呼ぶ（#1463）。走っている任意選択 Undo があれば、投入中の段の
+    /// 結末を見て、次の段を投入するか止める。
+    ///
+    /// 段が丸ごと Redo へ移った（`HistoryOutcome::Whole` / `Rewritten`）ときだけ進む。元の位置へ
+    /// 戻った（失敗）・残りが戻った（部分失敗）なら止める——続けると、利用者が「全部戻した」と
+    /// 思った履歴の途中に戻らなかった段が残る。投入中の段がまだ走っていれば何もしない（他の
+    /// ジョブの完了でも呼ばれる）。
+    pub fn continue_selective_undo(state: &mut WindowState, window: HWND) {
+        let undo = &state.ui.undo;
+        let Some(run) = &undo.selective else {
+            return;
+        };
+        if undo.has_inflight_history_job() {
+            return;
+        }
+        let Some(id) = run.in_flight else {
+            // 投入中の段が無いのに走っている＝投入できなかった。`step` が片付けるので来ない。
+            return;
+        };
+        let moved = undo.redo_stack.last().is_some_and(|e| e.meta.id == id)
+            && !undo.undo_stack.iter().any(|e| e.meta.id == id);
+        if !moved {
+            Self::stop_selective_undo(state);
+            return;
+        }
+        if let Some(run) = &mut state.ui.undo.selective {
+            run.in_flight = None;
+        }
+        Self::step_selective_undo(state, window);
+    }
+
+    /// 次の段を投入する。残りが無ければ終える。
+    fn step_selective_undo(state: &mut WindowState, window: HWND) {
+        let Some(run) = &state.ui.undo.selective else {
+            return;
+        };
+        let Some(&id) = run.remaining.first() else {
+            let count = run.total;
+            state.ui.undo.selective = None;
+            Self::toast_info(
+                state,
+                crate::fl!("toast-undo-selective-done", count = count),
+            );
+            return;
+        };
+        // 残りをまとめて判定し直す。前の段の完了までに別の操作が積まれて重なっていれば止める。
+        let stack = &state.ui.undo.undo_stack;
+        if plan_selective_undo(stack, &run.remaining).is_err() {
+            Self::stop_selective_undo(state);
+            return;
+        }
+        let Some(index) = stack.iter().position(|e| e.meta.id == id) else {
+            Self::stop_selective_undo(state);
+            return;
+        };
+        // 対象が無い段は `Z` と同じく履歴から外して知らせる（#561）。古い段へ黙って進まない。
+        if !targets_present(&stack[index].record, HistoryDirection::Undo) {
+            state.ui.undo.undo_stack.remove(index);
+            Self::toast_warning(state, crate::fl!("toast-undo-target-missing"));
+            Self::stop_selective_undo(state);
+            return;
+        }
+        let entry = state.ui.undo.undo_stack.remove(index);
+        if let Some(run) = &mut state.ui.undo.selective {
+            run.remaining.remove(0);
+            run.in_flight = Some(id);
+        }
+        Self::submit_reverse(state, window, entry);
+        // 投入できなかった（ジョブマネージャーが無い）なら続きは来ない。
+        if !state.ui.undo.has_inflight_history_job() {
+            state.ui.undo.selective = None;
+        }
+    }
+
+    /// 途中で止め、何件取り消したかを知らせる。1 件も戻していなければ件数は言わない
+    /// （失敗そのものはジョブのエラー通知が伝えている）。
+    fn stop_selective_undo(state: &mut WindowState) {
+        let Some(run) = state.ui.undo.selective.take() else {
+            return;
+        };
+        let done = run.done();
+        if done > 0 {
+            Self::toast_warning(
+                state,
+                crate::fl!(
+                    "toast-undo-selective-stopped",
+                    done = done,
+                    total = run.total
+                ),
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +465,166 @@ mod tests {
         assert_eq!(rename(r"C:\a", r"C:\b").op_type(), file_op::RENAME);
         assert_eq!(mv(r"C:\a", r"C:\d\a").op_type(), file_op::MOVE_ITEMS);
         assert_eq!(OperationRecord::Opaque { op_type: 7 }.op_type(), 7);
+    }
+
+    // ─── 実行（`start_selective_undo` / `continue_selective_undo`） ─────────────
+
+    use super::super::tests::{make_window_state, rename_info};
+    use crate::application::job_manager::{JobId, JobManager};
+
+    /// 3 段（`a→b`・`x→y`・`p→q`。互いに独立）を積んだ状態。`targets_present` が改名後の
+    /// 名前の実在を見るので、FS にはそれを置く。
+    fn three_renames() -> (
+        WindowState,
+        crate::tests::temp_files::TempConfig,
+        Arc<MockFileSystem>,
+    ) {
+        let (mut state, cfg) = make_window_state();
+        state.services.job_manager = Some(JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let local = Arc::new(
+            MockFileSystem::new(vec![r"C:\d\b", r"C:\d\y", r"C:\d\q", r"C:\d\c"])
+                .shell_actionable(),
+        );
+        for (from, to) in [
+            (r"C:\d\a", r"C:\d\b"),
+            (r"C:\d\x", r"C:\d\y"),
+            (r"C:\d\p", r"C:\d\q"),
+        ] {
+            let record = OperationRecord::Rename {
+                fs: local.clone(),
+                old_path: PathBuf::from(from),
+                old_name: Path::new(from)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into(),
+                new_path: PathBuf::from(to),
+                new_name: Path::new(to).file_name().unwrap().to_string_lossy().into(),
+            };
+            state.ui.undo.push_undo(record.into());
+        }
+        (state, cfg, local)
+    }
+
+    fn window() -> HWND {
+        HWND(std::ptr::null_mut())
+    }
+
+    fn ids(stack: &[HistoryEntry]) -> Vec<u64> {
+        stack.iter().map(|e| e.meta.id).collect()
+    }
+
+    /// 投入中の取り消しの JobId と、それが運ぶ段の id。
+    fn in_flight(state: &WindowState) -> (JobId, u64) {
+        let pending: Vec<_> = state
+            .ui
+            .undo
+            .pending
+            .iter()
+            .filter_map(|(job, ctx)| match ctx {
+                super::super::JobHistoryContext::Undo(e) => Some((*job, e.meta.id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pending.len(), 1, "取り消しは 1 段ずつ投入する");
+        pending[0]
+    }
+
+    /// 投入中の段を完了させ、完了処理の末尾と同じく続きを呼ぶ。
+    fn finish(state: &mut WindowState, success: bool, from: &str, to: &str) {
+        let (job, _) = in_flight(state);
+        UndoController::handle_completion(
+            state,
+            job,
+            file_op::RENAME,
+            success,
+            success.then(|| rename_info(from, to)),
+        );
+        UndoController::continue_selective_undo(state, window());
+    }
+
+    #[test]
+    fn selective_undo_removes_middle_and_pushes_redo() {
+        let (mut state, _cfg, _fs) = three_renames();
+        UndoController::start_selective_undo(&mut state, window(), vec![2]);
+        assert_eq!(in_flight(&state).1, 2);
+        assert_eq!(
+            ids(&state.ui.undo.undo_stack),
+            vec![1, 3],
+            "途中の段だけが抜ける"
+        );
+
+        finish(&mut state, true, r"C:\d\y", r"C:\d\x");
+
+        assert_eq!(ids(&state.ui.undo.undo_stack), vec![1, 3]);
+        assert_eq!(ids(&state.ui.undo.redo_stack), vec![2]);
+        assert!(state.ui.undo.selective.is_none(), "全部済んだら終わる");
+        assert!(state.ui.undo.pending.is_empty());
+    }
+
+    #[test]
+    fn selective_undo_runs_selected_steps_newest_first() {
+        let (mut state, _cfg, _fs) = three_renames();
+        UndoController::start_selective_undo(&mut state, window(), vec![1, 3]);
+        assert_eq!(in_flight(&state).1, 3, "新しい段から");
+
+        finish(&mut state, true, r"C:\d\q", r"C:\d\p");
+        assert_eq!(in_flight(&state).1, 1, "完了を受けて次の段を投入する");
+
+        finish(&mut state, true, r"C:\d\b", r"C:\d\a");
+        assert_eq!(ids(&state.ui.undo.undo_stack), vec![2]);
+        assert_eq!(ids(&state.ui.undo.redo_stack), vec![3, 1]);
+        assert!(state.ui.undo.selective.is_none());
+    }
+
+    /// 段が失敗したら次を投入しない。失敗した段は元の位置へ戻る。
+    #[test]
+    fn selective_batch_stops_on_failed_step() {
+        let (mut state, _cfg, _fs) = three_renames();
+        UndoController::start_selective_undo(&mut state, window(), vec![3, 1]);
+
+        finish(&mut state, false, "", "");
+
+        assert!(state.ui.undo.selective.is_none());
+        assert!(state.ui.undo.pending.is_empty(), "古い段へ進まない");
+        assert_eq!(ids(&state.ui.undo.undo_stack), vec![1, 2, 3]);
+        assert!(state.ui.undo.redo_stack.is_empty());
+    }
+
+    /// 実行中に別の操作が完了し、残りの段と同じ項目を変えていたら、そこで止める。
+    #[test]
+    fn selective_batch_stops_when_new_blocker_lands() {
+        let (mut state, _cfg, fs) = three_renames();
+        UndoController::start_selective_undo(&mut state, window(), vec![3, 1]);
+        // 1 段目の最中に、段 1 が作った `b` を `c` へ改名する前向き操作が完了する。
+        state.ui.undo.push_undo(
+            OperationRecord::Rename {
+                fs: fs.clone(),
+                old_path: PathBuf::from(r"C:\d\b"),
+                old_name: "b".into(),
+                new_path: PathBuf::from(r"C:\d\c"),
+                new_name: "c".into(),
+            }
+            .into(),
+        );
+
+        finish(&mut state, true, r"C:\d\q", r"C:\d\p");
+
+        assert!(state.ui.undo.selective.is_none());
+        assert!(state.ui.undo.pending.is_empty(), "重なった段は投入しない");
+        assert_eq!(ids(&state.ui.undo.undo_stack), vec![1, 2, 4]);
+        assert_eq!(ids(&state.ui.undo.redo_stack), vec![3]);
+    }
+
+    /// 開いている間に段が消えていたら、何も投入しない。
+    #[test]
+    fn start_rejects_vanished_id() {
+        let (mut state, _cfg, _fs) = three_renames();
+        UndoController::start_selective_undo(&mut state, window(), vec![2, 99]);
+        assert!(state.ui.undo.pending.is_empty());
+        assert!(state.ui.undo.selective.is_none());
+        assert_eq!(ids(&state.ui.undo.undo_stack), vec![1, 2, 3]);
     }
 }

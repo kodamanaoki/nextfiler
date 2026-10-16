@@ -49,5 +49,6 @@ pub mod tag_manage_dialog;
 pub mod tag_rules_dialog;
 pub mod timestamp_dialog;
 pub mod transfer_report_dialog;
+pub mod undo_history_dialog;
 pub mod user_command_edit_dialog;
 pub mod webdav_connect_dialog;

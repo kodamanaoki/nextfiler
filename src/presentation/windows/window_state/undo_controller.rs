@@ -4916,7 +4916,7 @@ mod tests {
         }
     }
 
-    fn rename_info(old: &str, new: &str) -> TransferUndoInfo {
+    pub(super) fn rename_info(old: &str, new: &str) -> TransferUndoInfo {
         let mut info = renamed_info(0, true);
         info.items = vec![(PathBuf::from(old), PathBuf::from(new))];
         info
@@ -12544,7 +12544,7 @@ mod tests {
     /// `perform_undo`/`perform_redo` を叩くための最小 `WindowState` を組む。
     /// `command_handler` テストの `TestSetup` を踏襲した重量級コンストラクタ。一時ファイルは
     /// config ストアの実体がテスト中に生存する必要があるため呼び出し側で保持する。
-    fn make_window_state() -> (WindowState, TempConfig) {
+    pub(super) fn make_window_state() -> (WindowState, TempConfig) {
         use crate::domain::config::AppConfig;
         use crate::tests::mocks::{CapturingFileOperationNotifier, MockFactory};
 

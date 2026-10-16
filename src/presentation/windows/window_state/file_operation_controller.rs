@@ -636,6 +636,11 @@ impl FileOperationController {
         {
             Self::enter_created_dir(state, window, pending, created);
         }
+
+        // 取り消し履歴で選んだ段の続き（#1463）。投入は進捗ダイアログを閉じた後（上の移動・
+        // 進入と同じ理由）。履歴の解決（`handle_completion`）が済んだ後なので、いま終わった
+        // 段が Redo へ移ったかをここで見られる。
+        UndoController::continue_selective_undo(state, window);
     }
 
     /// フォルダー構造のコピー（#1365）の完了処理。行が無ければクリップボードに触れずに知らせ、
