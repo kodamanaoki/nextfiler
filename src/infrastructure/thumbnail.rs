@@ -82,11 +82,22 @@ const ARCHIVE_READ_POLL: std::time::Duration = std::time::Duration::from_millis(
 ///
 /// 待ち手は [`ARCHIVE_READ_POLL`] ごとに自分の取り消しを見て、取り消されていれば読まずに抜ける。
 /// リーダーが取り消されたときは、他の要求の**失敗**は渡さない（取り消しで止まった読みの失敗で
-/// 待ち手をアイコンへ落とさない）。待ち手は次のリーダーで読み直す。
+/// 待ち手をアイコンへ落とさない）。待ち手は次のリーダーで読み直す。取り消されたリーダー自身の
+/// 要求は「読み中」を下ろすのと同じロックで外すので、次の一括読みには入らない（#2670）。
+///
+/// 要求は取り消しフラグを持たないので、一括読みを組むリーダーは**他の要求の**取り消しを見られない。
+/// 条件変数で寝ている間に取り消された待ち手は、起きて自分を外すまで（通知か最大
+/// [`ARCHIVE_READ_POLL`]）次の一括読みに入りうる（無駄読みで、結果の取り違えは無い）。
 struct ArchiveReadCoordinator {
     state: std::sync::Mutex<CoordinatorState>,
     changed: std::sync::Condvar,
+    /// テスト用の縫い目: リーダーが一括読みから戻り、ロックを取り直す前に呼ぶ。
+    #[cfg(test)]
+    after_batch: std::sync::Mutex<Option<CoordinatorHook>>,
 }
+
+#[cfg(test)]
+type CoordinatorHook = Box<dyn Fn(&ArchiveReadCoordinator) + Send + Sync>;
 
 struct CoordinatorState {
     /// リーダーが読んでいる最中か。
@@ -124,6 +135,17 @@ impl Drop for Registration<'_> {
 /// 以後の書庫サムネイルが誰も読まないまま待ち続ける。
 struct ReadingGuard<'a>(&'a ArchiveReadCoordinator);
 
+impl ReadingGuard<'_> {
+    /// 取り直したロックの中で「読み中」を下ろす。リーダーは同じロックのまま自分の結果と取り消しを
+    /// 見て登録を外すので、下ろしたのを見た次のリーダーが、取り消されたリーダーの要求を
+    /// 「まだ届いていない要求」として読み直すことはない（#2670）。
+    fn release(self, state: &mut CoordinatorState) {
+        state.reading = false;
+        self.0.changed.notify_all();
+        std::mem::forget(self);
+    }
+}
+
 impl Drop for ReadingGuard<'_> {
     fn drop(&mut self) {
         self.0.lock().reading = false;
@@ -148,6 +170,8 @@ impl ArchiveReadCoordinator {
                 done: std::collections::BTreeMap::new(),
             }),
             changed: std::sync::Condvar::new(),
+            #[cfg(test)]
+            after_batch: std::sync::Mutex::new(None),
         }
     }
 
@@ -215,11 +239,15 @@ impl ArchiveReadCoordinator {
                     .map(|p| (p.ticket, p.path.clone()))
                     .collect();
                 drop(state);
-                {
-                    let _reading = ReadingGuard(self);
-                    self.read_batch(fs.as_ref(), &batch, limit, cancel);
+                let reading = ReadingGuard(self);
+                self.read_batch(fs.as_ref(), &batch, limit, cancel);
+                #[cfg(test)]
+                if let Some(hook) = self.after_batch.lock().unwrap().as_ref() {
+                    hook(self);
                 }
+                // 「読み中」を下ろすのは、ループ先頭で登録を外すのと同じロックの中（#2670）。
                 state = self.lock();
+                reading.release(&mut state);
                 continue;
             }
             state = self
@@ -932,8 +960,10 @@ mod tests {
         assert!(coordinator.lock().done.is_empty());
     }
 
-    /// 待っている間に取り消された要求は、リーダーの読みが終わるのを待たずに抜け、次の一括読みの
-    /// 対象にも入らない。取り消しを見ずに条件変数で待ち続けると、関門を開けるまで抜けずに落ちる。
+    /// 待っている間に取り消された要求は、リーダーの読みが終わるのを待たずに抜け、抜けた後の一括読み
+    /// の対象には入らない。取り消しを見ずに条件変数で待ち続けると、関門を開けるまで抜けずに落ちる。
+    /// 寝ている間に取り消され、抜ける前に次の一括読みが組まれる窓はこのテストの対象外（構造体の
+    /// doc を参照）。
     #[test]
     fn coordinator_cancelled_waiter_leaves_without_read() {
         let coordinator = ArchiveReadCoordinator::new();
@@ -977,11 +1007,27 @@ mod tests {
 
     /// リーダーが取り消されても、待ち手は失敗（＝アイコン）にならず、次のリーダーで読み直して
     /// 正しいバイト列を得る。取り消しで止まった読みの失敗を待ち手へ渡すと落ちる。
+    ///
+    /// 取り消されたリーダー自身の要求は次の一括読みに入らず、リーダーは `Interrupted` で返る
+    /// （#2670）。縫い目で「一括読みから戻ってロックを取り直すまで」の隙間を広げ、その時点で
+    /// 「読み中」が既に下りていれば次のリーダーの一括読みが始まるまで待つ。「読み中」を下ろすのと
+    /// 登録を外すのが別のロックだと、次の一括読みが `["a", "b"]` になって決定的に落ちる。
     #[test]
     fn coordinator_leader_cancel_does_not_fail_others() {
         let coordinator = ArchiveReadCoordinator::new();
         let (fs, open, started) = batch_fs();
         let dyn_fs: Arc<dyn FileSystem> = fs.clone();
+        let hook_fs = fs.clone();
+        *coordinator.after_batch.lock().unwrap() = Some(Box::new(move |c| {
+            if c.lock().reading {
+                return;
+            }
+            let deadline = std::time::Instant::now() + WAIT;
+            while hook_fs.batches.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+        }));
         let leader_cancel = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
             let leader = s
@@ -1000,7 +1046,11 @@ mod tests {
             wait_pending(&coordinator, 2);
             leader_cancel.store(true, Ordering::Relaxed);
             open.send(()).unwrap();
-            assert!(leader.join().unwrap().is_err());
+            let result = leader.join().unwrap();
+            assert!(
+                matches!(&result, Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted),
+                "{result:?}"
+            );
             assert_eq!(waiter.join().unwrap().unwrap(), b"b");
         });
         let batches = fs.batches.lock().unwrap().clone();
