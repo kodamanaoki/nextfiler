@@ -27,6 +27,11 @@
 //! 数える手段が無いので、そうした窓は孤児として数え続け、このプロセスでは予約を発火させない
 //! （安全側。最後の窓が閉じればプロセスごと終わる）。
 //!
+//! # 注意喚起（#2669）も同じ台帳から
+//!
+//! 窓ごとの「処理中→落ち着いた」遷移で [`AppMessage::RequestAttention`] を投函する
+//! （[`attention`](crate::presentation::windows::attention)）。予約と違って全窓を待たない。
+//!
 //! # 予約は 1 回きり
 //!
 //! 実行・取り消しのどちらでも「何もしない」へ戻す。config には書かない。
@@ -89,6 +94,11 @@ impl Ledger {
             self.orphaned += 1;
         }
         orphaned
+    }
+
+    /// この窓が処理中か。
+    pub fn is_busy(&self, window: isize) -> bool {
+        self.busy.contains(&window)
     }
 
     /// 全窓が落ち着いていて、孤児になったジョブも無いか。
@@ -254,10 +264,29 @@ pub fn sync_window(state: &WindowState) {
         return;
     };
     let busy = state.ui.processing_tasks_count > 0 || state.ui.command_sequence.is_some();
-    let became_idle = with(|l| l.set_busy(window.0 as isize, busy));
+    let (window_settled, became_idle) = with(|l| {
+        let was_busy = l.is_busy(window.0 as isize);
+        let became_idle = l.set_busy(window.0 as isize, busy);
+        (was_busy && !busy, became_idle)
+    });
     if became_idle && reservation().is_reserved() {
         post_app_message(window, AppMessage::CheckFinishAction);
     }
+    // 注意喚起（#2669）は**この窓の**遷移で鳴らす（全窓ではない——別の窓が処理中でも、この窓の
+    // 完了は知らせる）。予約と同じく投函し、配送先で「まだ落ち着いているか」を確かめ直す。
+    if window_settled {
+        post_app_message(
+            window,
+            AppMessage::RequestAttention(
+                crate::presentation::windows::attention::AttentionReason::Settled,
+            ),
+        );
+    }
+}
+
+/// 窓が処理中か（注意喚起の配送先での確かめ直し, #2669）。
+pub fn window_busy(window: HWND) -> bool {
+    with(|l| l.is_busy(window.0 as isize))
 }
 
 /// 壊れる窓を台帳から外す（`WM_DESTROY`）。処理中のまま壊れた窓は孤児として残す
@@ -357,6 +386,17 @@ mod tests {
         ledger.set_busy(1, true);
         assert!(ledger.set_busy(1, false));
         assert!(!ledger.set_busy(1, false), "2 度目の書き込みは遷移しない");
+    }
+
+    /// 注意喚起（#2669）は窓ごとに判定する。別の窓が処理中でも、この窓は落ち着いている。
+    #[test]
+    fn a_window_settles_while_another_is_busy() {
+        let mut ledger = Ledger::default();
+        ledger.set_busy(1, true);
+        ledger.set_busy(2, true);
+        assert!(!ledger.set_busy(1, false), "全窓はまだ落ち着いていない");
+        assert!(!ledger.is_busy(1), "窓 1 は落ち着いた");
+        assert!(ledger.is_busy(2));
     }
 
     #[test]
@@ -475,6 +515,33 @@ mod tests {
         state.ui.command_sequence = None;
         sync_window(&state);
         assert!(all_idle());
+        reset_for_test();
+    }
+
+    /// 列（#1536）のステップの合間はジョブの件数が 0 でも窓は処理中——注意喚起（#2669）が
+    /// ステップごとに鳴らない根拠。
+    #[test]
+    fn a_running_sequence_keeps_the_window_busy_between_steps() {
+        use crate::presentation::windows::window_state::CommandSequence;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        reset_for_test();
+        let window = HWND(0x2669 as *mut _);
+        let mut state = create_test_state();
+        state.ui.main_window = Some(window);
+        state.ui.command_sequence = Some(CommandSequence::new(Vec::new(), window));
+        state.ui.processing_tasks_count = 1;
+        sync_window(&state);
+        state.ui.processing_tasks_count = 0;
+        sync_window(&state);
+        assert!(
+            window_busy(window),
+            "ステップの合間に落ち着いた扱いになった"
+        );
+
+        state.ui.command_sequence = None;
+        sync_window(&state);
+        assert!(!window_busy(window));
         reset_for_test();
     }
 

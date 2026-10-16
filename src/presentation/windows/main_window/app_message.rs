@@ -583,6 +583,12 @@ pub enum AppMessage {
     ///
     /// [`finish_action`]: crate::presentation::windows::finish_action
     CheckFinishAction,
+    /// 注意喚起（#2669）。設定に従ってタスクバーを点滅させ、最小化から戻す。投函元は
+    /// 窓が落ち着いた遷移（UI スレッド）とジョブの入力待ち（ワーカースレッド）。判定と適用は
+    /// [`attention`] が持つ。
+    ///
+    /// [`attention`]: crate::presentation::windows::attention
+    RequestAttention(crate::presentation::windows::attention::AttentionReason),
     /// 完了時アクション（#1460）について知らせる（実行の失敗・予約の取り消し）。本文を
     /// トーストで出す。
     FinishActionNotice {
@@ -726,6 +732,8 @@ impl AppMessage {
             | AppMessage::AdvanceCommandSequence
             // カウントダウンはモードレスの窓（#1460）。
             | AppMessage::CheckFinishAction
+            // 点滅と最小化からの復帰だけで、窓は開かない（#2669）。
+            | AppMessage::RequestAttention(_)
             | AppMessage::FinishActionNotice { .. }
             | AppMessage::SettingsImported
             | AppMessage::TabDecorationsChanged { .. }

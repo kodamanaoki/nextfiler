@@ -390,6 +390,7 @@ UI スレッド                       バックグラウンドスレッド (JobM
 | [src/application/job_manager.rs](../../../../../src/application/job_manager.rs) | 進捗コールバック（`FileOperationNotifier` トレイト）/ `request_cancel()` |
 | [src/presentation/windows/main_window/app_message.rs](../../../../../src/presentation/windows/main_window/app_message.rs) | `AppMessage::FileOpProgress` / `FileOpComplete` / `FileOpCancel` の定義と搬送 |
 | [src/presentation/windows/finish_action.rs](../../../../../src/presentation/windows/finish_action.rs) | 完了時アクションの予約・全窓の「処理中」台帳・コンボの同期・`tick_decision`（#1460） |
+| [src/presentation/windows/attention.rs](../../../../../src/presentation/windows/attention.rs) | 注意喚起（タスクバー点滅・最小化からの復帰）の判定 `decide` と適用（#2669、§13） |
 | [src/presentation/dialogs/finish_action_countdown_dialog.rs](../../../../../src/presentation/dialogs/finish_action_countdown_dialog.rs) | カウントダウン窓（`NextFilerFinishActionWindow`） |
 | [src/infrastructure/power.rs](../../../../../src/infrastructure/power.rs) | 電源操作の可否（`is_available`）と実行（`execute`） |
 
@@ -458,3 +459,34 @@ UI スレッド                       バックグラウンドスレッド (JobM
 - debug ビルドは**既定で空実行**です。環境変数 `NEXTFILER_FINISH_ACTION_LIVE` が無い限り、実行の代わりに
   `finish action: would execute <X>` をログへ書きます（release では読まず常に実行）。開発機では複数の
   セッションが debug ビルドを同時に検証するので、付け忘れで開発機ごと落とさないよう既定を安全側に置いています。
+
+## 13. 注意喚起（#2669）
+
+ジョブが終わったとき・ジョブが利用者の応答を待って止まったときに、窓へ注意を向けさせます。
+電源操作（§12）と違い**常設の設定**（`[file_operations]` の `attention_flash_taskbar` /
+`attention_restore_minimized`、どちらも既定オフ）で、設定ダイアログの「一般 › ファイル操作 › 注意喚起」から
+切り替えます。判定と適用は `presentation/windows/attention.rs`。
+
+### 契機
+
+- **窓が落ち着いた**: §12 と同じ台帳で、**その窓の** `processing_tasks_count > 0 || command_sequence.is_some()` が
+  真から偽へ変わった瞬間。全窓は待ちません（別の窓が処理中でも、この窓の完了は知らせる）。ジョブ 1 本ごとでは
+  ないので、内蔵コマンドの列（#1536）のステップの合間や並列ジョブの途中では鳴らず、列の最後・窓の最後の
+  ジョブが終わったときに 1 回鳴ります。
+- **入力待ち**: 上書きの確認と書庫のパスワード。ジョブから尋ねる経路は `Win32JobUiDelegate` の
+  `ask_overwrite` / `ask_archive_password` だけなので、そこでダイアログを出す直前に頼みます
+  （ジョブ由来モーダルの門の内側——門で待っている間はまだ尋ねていない）。
+- 投入前に UI が出す確認（削除の確認など）は対象外です（その時点で利用者は操作している）。
+
+どちらも `AppMessage::RequestAttention` を**投函**し、UI スレッドで適用します。落ち着いた遷移からの投函は、
+配送先で「その窓がまだ落ち着いているか」を確かめ直します——完了処理の後に続けて投入されるジョブ
+（新規フォルダーへの移動・列の次のステップ）があれば鳴らさず、そのジョブの完了で鳴らします。
+
+### 動作
+
+- 最小化されていて `attention_restore_minimized` がオン → `ShowWindow(SW_RESTORE)`。
+- `attention_flash_taskbar` がオンで、前面の窓がこの主窓（またはその owned 窓）でない →
+  `FlashWindowEx(FLASHW_TRAY | FLASHW_TIMERNOFG)`。窓が前面に来ると OS が止めます。最小化から戻しただけでは
+  前面に来ない（フォアグラウンドの制限）ので、戻した後も点滅させます。
+- 判定は `attention: reason=… restore=… flash=…` としてログへ書きます。
+- 常駐でトレイへ隠している窓（タスクバーのボタンが無い）は対象外です。

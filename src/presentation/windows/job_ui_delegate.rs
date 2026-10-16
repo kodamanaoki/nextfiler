@@ -110,6 +110,8 @@ impl JobUiDelegate for Win32JobUiDelegate {
         }
         let parent = HWND(self.hwnd as *mut _);
         let _gate = self.enter_modal();
+        // 注意喚起（#2669）。門の内側で頼む——門で待っている間はまだ尋ねていない。
+        crate::presentation::windows::attention::request_from_worker(parent);
         // h_font に null を渡すとダイアログ側で既定フォント（Body 14px）を生成する
         self.dialog_service.show_overwrite_confirm_dialog(
             parent,
@@ -127,6 +129,7 @@ impl JobUiDelegate for Win32JobUiDelegate {
         }
         let parent = HWND(self.hwnd as *mut _);
         let _gate = self.enter_modal();
+        crate::presentation::windows::attention::request_from_worker(parent);
         let prompt = if retry {
             crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt::Retry
         } else {

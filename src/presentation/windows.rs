@@ -1,3 +1,4 @@
+pub mod attention;
 pub mod file_operation_notifier;
 pub mod finish_action;
 pub mod home_view_notify_handler;

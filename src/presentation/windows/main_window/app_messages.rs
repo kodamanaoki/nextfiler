@@ -1111,6 +1111,12 @@ pub unsafe fn handle(
             AppMessage::CheckFinishAction => unsafe {
                 open_finish_action_countdown(hwnd, state_ptr);
             },
+            // 注意喚起（#2669）。窓は開かないので借用は 1 区間で済む。
+            AppMessage::RequestAttention(reason) => {
+                if !state_ptr.is_null() {
+                    request_attention(hwnd, unsafe { &*state_ptr }, reason);
+                }
+            }
             AppMessage::FinishActionNotice { message } => {
                 if !state_ptr.is_null() {
                     use crate::presentation::components::toast_notification::ToastOptions;
@@ -2649,6 +2655,32 @@ unsafe fn open_finish_action_countdown(hwnd: HWND, state_ptr: *mut WindowState) 
     };
     // 区間 2。借用は 1 つも生きていない。
     finish_action_countdown_dialog::open(hwnd, action, ui_font);
+}
+
+/// 注意喚起を適用する（[`AppMessage::RequestAttention`] の配送先, #2669）。
+///
+/// 落ち着いた遷移からの投函は、配送までの間に次のジョブ（新規フォルダーへの移動・列の次の
+/// ステップ）が投入されていれば鳴らさない——そのジョブの完了でもう一度投函される。
+///
+/// [`AppMessage::RequestAttention`]: crate::presentation::windows::main_window::app_message::AppMessage::RequestAttention
+fn request_attention(
+    hwnd: HWND,
+    state: &WindowState,
+    reason: crate::presentation::windows::attention::AttentionReason,
+) {
+    use crate::presentation::windows::attention::{self, AttentionReason};
+    use crate::presentation::windows::finish_action;
+
+    if reason == AttentionReason::Settled && finish_action::window_busy(hwnd) {
+        return;
+    }
+    let config = state
+        .services
+        .config_repository
+        .as_ref()
+        .map(|repo| repo.load())
+        .unwrap_or_default();
+    attention::apply(hwnd, &config, reason);
 }
 
 /// ジョブ一覧の行を組み直して押し込む（[`AppMessage::RefreshJobList`] の配送先, #2019）。
