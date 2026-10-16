@@ -54,6 +54,12 @@ pub trait RenameRule: Send + Sync {
     fn needs_scan(&self) -> bool {
         false
     }
+
+    /// FS の日時（`{created}` / `{modified}`）を要るトークンを含むルールか（#1370）。背景読み取りは
+    /// これが真のときだけ `fs.get_item` を呼ぶ（クラウド・接続型では 1 件ごとに往復するため）。
+    fn needs_fs_times(&self) -> bool {
+        false
+    }
 }
 
 /// MVP 実装: 固定文字列の全置換（大文字小文字を区別）。`search` が空なら無変換。
@@ -200,6 +206,12 @@ impl RenameRule for RegexReplace {
     fn needs_scan(&self) -> bool {
         match &self.replacement {
             Replacement::Literal(t) | Replacement::Expand(t) => t.needs_scan(),
+        }
+    }
+
+    fn needs_fs_times(&self) -> bool {
+        match &self.replacement {
+            Replacement::Literal(t) | Replacement::Expand(t) => t.needs_fs_times(),
         }
     }
 }
@@ -349,6 +361,10 @@ impl RenameRule for SequenceNumber {
 
     fn needs_scan(&self) -> bool {
         self.prefix.needs_scan() || self.suffix.needs_scan()
+    }
+
+    fn needs_fs_times(&self) -> bool {
+        self.prefix.needs_fs_times() || self.suffix.needs_fs_times()
     }
 }
 
@@ -3085,6 +3101,17 @@ mod tests {
             width: 0,
         };
         assert!(rule.needs_scan());
+        assert!(rule.needs_fs_times());
+        assert!(
+            !build_replace_rule(&spec(SearchMode::Fixed, "a", "{taken}", false))
+                .unwrap()
+                .needs_fs_times()
+        );
+        assert!(
+            build_replace_rule(&spec(SearchMode::Regex, "a", "{created}", false))
+                .unwrap()
+                .needs_fs_times()
+        );
         assert_eq!(
             rule.apply_with("x", 0, &in_trip(Scanned::Pending)),
             Err(TokenUnavailable::Pending)

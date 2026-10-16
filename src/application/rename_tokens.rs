@@ -192,6 +192,14 @@ impl Token {
         !matches!(self, Token::Parent | Token::Grandparent)
     }
 
+    /// FS の日時（[`ItemFacts::created`] / [`ItemFacts::modified`]）を要るか。
+    fn needs_fs_times(&self) -> bool {
+        matches!(
+            self,
+            Token::Date(DateField::Created | DateField::Modified, _)
+        )
+    }
+
     /// 正規化前の値。参照先が無ければ `Ok(None)`、読み込みが済んでいなければ `Err(Pending)`。
     fn raw_value(&self, lookup: &TokenLookup<'_>) -> Result<Option<String>, TokenUnavailable> {
         match self {
@@ -204,31 +212,27 @@ impl Token {
             Scanned::Ready(None) => return Ok(None),
             Scanned::Ready(Some(f)) => f,
         };
-        if let Token::Date(field, fmt) = self {
-            let time = match field {
-                DateField::Taken => facts.metadata.as_ref().and_then(|m| m.date_taken),
-                DateField::Created => facts.created,
-                DateField::Modified => facts.modified,
-            };
-            return Ok(time.and_then(|t| format_date(&DateTime::<Local>::from(t), fmt)));
-        }
-        let Some(m) = facts.metadata.as_deref() else {
-            return Ok(None);
-        };
+        let m = facts.metadata.as_deref();
         Ok(match self {
-            Token::Width => m.width.map(|v| v.to_string()),
-            Token::Height => m.height.map(|v| v.to_string()),
-            Token::Title => m.title.clone(),
-            Token::Artist => {
-                if m.artists.is_empty() {
-                    None
-                } else {
-                    Some(m.artists.join("; "))
-                }
+            Token::Date(field, fmt) => {
+                let time = match field {
+                    DateField::Taken => m.and_then(|m| m.date_taken),
+                    DateField::Created => facts.created,
+                    DateField::Modified => facts.modified,
+                };
+                time.and_then(|t| format_date(&DateTime::<Local>::from(t), fmt))
             }
-            Token::Album => m.album.clone(),
-            Token::Pages => m.page_count.map(|v| v.to_string()),
-            Token::Date(..) | Token::Parent | Token::Grandparent => unreachable!("上で処理済み"),
+            Token::Width => m.and_then(|m| m.width).map(|v| v.to_string()),
+            Token::Height => m.and_then(|m| m.height).map(|v| v.to_string()),
+            Token::Title => m.and_then(|m| m.title.clone()),
+            Token::Artist => m
+                .filter(|m| !m.artists.is_empty())
+                .map(|m| m.artists.join("; ")),
+            Token::Album => m.and_then(|m| m.album.clone()),
+            Token::Pages => m.and_then(|m| m.page_count).map(|v| v.to_string()),
+            // 上で返している（所在の名前は読み取りの状態に関わらず引ける）。
+            Token::Parent => lookup.names.parent.map(str::to_string),
+            Token::Grandparent => lookup.names.grandparent.map(str::to_string),
         })
     }
 }
@@ -422,6 +426,14 @@ impl RenameTemplate {
         self.segments
             .iter()
             .any(|s| matches!(s, Segment::Token(t) if t.needs_scan()))
+    }
+
+    /// FS の日時を要るトークン（`{created}` / `{modified}`）を含むか。`{taken}` は撮影日時
+    /// （メタデータ）なので含めない。
+    pub fn needs_fs_times(&self) -> bool {
+        self.segments
+            .iter()
+            .any(|s| matches!(s, Segment::Token(t) if t.needs_fs_times()))
     }
 
     /// リテラル部分だけを `f` で変換した写しを返す（ワイルドカードの `*` / `?` 変換用）。
@@ -642,6 +654,19 @@ mod tests {
             "2020-01-02_1314"
         );
         assert_eq!(expand_with("{taken:%Y}", &f).unwrap(), "1999");
+        // FS の日時を読むのは `{created}` / `{modified}` だけ（`{taken}` はメタデータ）。
+        for (t, want) in [
+            ("{created}", true),
+            ("x{modified:%Y}", true),
+            ("{taken}", false),
+            ("{title}", false),
+        ] {
+            assert_eq!(
+                RenameTemplate::parse(t).unwrap().needs_fs_times(),
+                want,
+                "{t}"
+            );
+        }
     }
 
     /// 落ちる条件: FS が日時を返さなかった項目（`None`）を値なし（スキップ）にしない。
@@ -689,6 +714,7 @@ mod tests {
         let t = RenameTemplate::parse("{grandparent}-{parent}").unwrap();
         assert!(t.has_tokens());
         assert!(!t.needs_scan());
+        assert!(!t.needs_fs_times());
         assert_eq!(
             t.expand(&named(Some("Trip"), Some("2024")), ValueEscape::None)
                 .unwrap(),
