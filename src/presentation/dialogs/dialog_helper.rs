@@ -33,7 +33,13 @@ fn fit_into_work_area(origin: (i32, i32), width: i32, height: i32, work: &RECT) 
 /// 親無し（`HWND::default()`）で開くことが多く、親の矩形が無いと [`DialogHelper::center_in_parent`]
 /// は原点中心の位置を返すため、`WS_VISIBLE` の窓は画面左上に 1/4 だけ見える（実測: 完了時
 /// アクションのカウントダウンがフル実行 1 回で 10 回、`WS_EX_TOPMOST` 付きで出ていた）。個々の
-/// テストに外させるのでなく、全ダイアログが通るここで落とす。メッセージの送受は不可視でも変わらない。
+/// テストに外させるのでなく、ダイアログの作成が通るここで落とす。
+///
+/// 効くのは**作成時のスタイルだけ**。作成後に `ShowWindow` / `SWP_SHOWWINDOW` で出す経路（進捗
+/// ダイアログの `reveal` など）はここを通らないので、生きた窓へそれを呼ぶテストは画面に出る。
+/// また不可視で作ると、作成時の表示と活性化（`WM_SHOWWINDOW` / `WM_ACTIVATE` / `WM_SETFOCUS`）は
+/// 起きない——送ったメッセージや `EnableWindow` の処理は変わらないが、活性化に頼る経路をテストする
+/// なら製品と同じ状態ではない。
 #[cfg(test)]
 fn creation_styles(
     style: WINDOW_STYLE,

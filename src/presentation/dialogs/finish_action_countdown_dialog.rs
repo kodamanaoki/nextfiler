@@ -624,7 +624,8 @@ mod tests {
     #[test]
     fn destroying_the_countdown_from_outside_cancels_the_reservation() {
         let window = open_with_shutdown();
-        // 親無しで開くので、可視なら CI 中に画面左上へ最前面で出る（#2682）。
+        // 親無しで開くので、可視なら CI 中に画面左上へ出る（#2682。最前面を落とすことは
+        // `dialog_helper` 側のテストが縛る）。
         // SAFETY: 生存中の自前の窓を問い合わせるだけ。
         let visible =
             unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(window) }.as_bool();
