@@ -168,6 +168,17 @@ impl ChecksumController {
                 Self::toast_warn(state, unrepresentable_toast(reason));
                 return;
             }
+            // 出力名が出力先直下の名前にならない（ファイルごとで入力名が `:` か `\` を含む・
+            // まとめるで付けた名前が `/` `\` `:` を含む等）ものも、ジョブの理由なしの
+            // `InvalidFileName` の前に理由を添えて断る（#2664）。
+            if let Some(unplaceable) = crate::application::checksum_file::unplaceable_output(
+                choice.format,
+                &choice.mode,
+                modal.items.iter().map(|i| i.name.as_str()),
+            ) {
+                Self::toast_warn(state, unplaceable_toast(unplaceable));
+                return;
+            }
             Self::submit_create(state, modal, choice);
         }
         LayoutController::restore_focus(state);
@@ -346,6 +357,16 @@ fn unrepresentable_toast(reason: crate::application::checksum_file::Unrepresenta
     }
 }
 
+/// 出力名が置けない理由ごとのトースト（#2664）。名前そのものは載せない（約 27 文字で切れる）。
+/// ファイルごとのときに「まとめれば作れる」ことは仕様書に置く。
+fn unplaceable_toast(reason: crate::application::checksum_file::UnplaceableOutput) -> String {
+    use crate::application::checksum_file::UnplaceableOutput;
+    match reason {
+        UnplaceableOutput::PerFileSource => crate::fl!("toast-checksum-per-file-unplaceable"),
+        UnplaceableOutput::CombinedName => crate::fl!("toast-checksum-combined-name-invalid"),
+    }
+}
+
 /// 複数件のときの既定のファイル名に使うフォルダー名。
 ///
 /// **場所のパス（`VirtualPath`）だけから**取る。表示名を FS に問い合わせると、クラウドでは
@@ -410,6 +431,25 @@ fn supports_verify_base(current: &VirtualPath) -> bool {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    /// 置けない理由ごとに、その形を名指しするトーストを選ぶ（#2664）。
+    #[test]
+    fn unplaceable_toast_names_the_reason() {
+        use crate::application::checksum_file::UnplaceableOutput::*;
+        crate::tests::i18n::init_i18n();
+        assert_eq!(
+            unplaceable_toast(PerFileSource),
+            crate::fl!("toast-checksum-per-file-unplaceable")
+        );
+        assert_eq!(
+            unplaceable_toast(CombinedName),
+            crate::fl!("toast-checksum-combined-name-invalid")
+        );
+        assert_ne!(
+            crate::fl!("toast-checksum-per-file-unplaceable"),
+            crate::fl!("toast-checksum-combined-name-invalid")
+        );
+    }
 
     /// 理由ごとに、その形を名指しするトーストを選ぶ（腕の取り違えは入口のテストでは見えない——
     /// テストのハーネスにはトーストが無い）。

@@ -328,13 +328,21 @@ pub fn split_relative_entry(raw: &str, backslash_in_name: bool) -> EntryPath {
 
 /// 出力ファイル名の既定。選択 1 件ならその名前、複数ならフォルダー名を使う。
 /// フォルダー名が無い・空・単純な名前でない（ドライブルート等）ときは `checksums`。
+///
+/// 1 件の名前が単純な名前でない（`:` か `\` を含む。SFTP の `x:y.txt`・Google Drive の
+/// `a\b.txt`）ときも、複数件と同じくフォルダー名 → `checksums` へ倒す（#2664）。その名前から
+/// 作った `x:y.txt.sha256` はジョブの出力名検査（[`is_plain_child_name`]）が理由なしで弾くので、
+/// 名前欄に入れても触らずに OK すると必ず落ちる。`_` などへ置き換えないのは、別の入力
+/// `x_y.txt` の既定名と同じになり、置き換えた名前を利用者が自分の付けた名前と区別できないから。
 pub fn default_output_name(
     format: ChecksumFormat,
     selected_names: &[&str],
     folder_name: Option<&str>,
 ) -> String {
     let ext = format.extension();
-    if let [only] = selected_names {
+    if let [only] = selected_names
+        && is_plain_child_name(only)
+    {
         return format!("{only}.{ext}");
     }
     match folder_name {
@@ -407,6 +415,38 @@ pub fn unrepresentable_name<'a>(
 /// ファイルごとに 1 つ書き出すときの名前 `<file_name>.<ext>`。
 pub fn per_file_output_name(format: ChecksumFormat, file_name: &str) -> String {
     format!("{file_name}.{}", format.extension())
+}
+
+/// 出力名が出力先直下の 1 セグメント（[`is_plain_child_name`]）にならない理由（#2664）。
+/// 名前そのものは持たない——トーストは約 27 文字で切れて名前を載せられない。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnplaceableOutput {
+    /// ファイルごとに作るとき、この入力の名前から作る `<名前>.<拡張子>` が名前にならない
+    /// （`:` か `\` を含む）。画面に名前を変える手段が無いので、まとめて作るよう促すしかない。
+    PerFileSource,
+    /// まとめるときに利用者が付けた名前が名前にならない（`/` `\` `:` を含む・`.`・`..`）。
+    CombinedName,
+}
+
+/// `mode` で書き出す出力名に、出力先直下の名前にならないものがあればその理由を返す（無ければ `None`）。
+///
+/// ジョブの出力名検査（`CreateChecksumJob::output_names`）と同じ判定を、**投げる前に理由を
+/// 添えて断る**ために入口で先に行う。ジョブの側は `InvalidFileName`（「無効なファイル名です」）
+/// としか言えない。ジョブの検査は最後の砦として残る。
+pub fn unplaceable_output<'a>(
+    format: ChecksumFormat,
+    mode: &ChecksumCreateMode,
+    input_names: impl IntoIterator<Item = &'a str>,
+) -> Option<UnplaceableOutput> {
+    match mode {
+        ChecksumCreateMode::Combined { name } => {
+            (!is_plain_child_name(name)).then_some(UnplaceableOutput::CombinedName)
+        }
+        ChecksumCreateMode::PerFile => input_names
+            .into_iter()
+            .any(|n| !is_plain_child_name(&per_file_output_name(format, n)))
+            .then_some(UnplaceableOutput::PerFileSource),
+    }
 }
 
 /// チェックサムファイルとして読む上限（これを超えるものは `TooLarge`）。
@@ -774,6 +814,58 @@ mod tests {
             default_output_name(f, &["a", "b"], Some("")),
             "checksums.sha256"
         );
+    }
+
+    /// 1 件の名前が出力先で名前にならない（`:` か `\` を含む）ときは、その名前から作らず
+    /// フォルダー名 → `checksums` へ倒す（#2664）。名前から作るとジョブの出力名検査が
+    /// 理由なしで弾くので、名前欄を触らずに OK すると必ず失敗する。
+    #[test]
+    fn default_output_name_skips_single_name_that_cannot_be_a_child() {
+        let f = ChecksumFormat::Sha256;
+        for name in ["x:y.txt", "a\\b.txt"] {
+            assert_eq!(
+                default_output_name(f, &[name], Some("dir")),
+                "dir.sha256",
+                "{name:?}"
+            );
+            assert_eq!(
+                default_output_name(f, &[name], None),
+                "checksums.sha256",
+                "{name:?}"
+            );
+            // 倒した先の名前はジョブの検査を通る。
+            assert!(is_plain_child_name(&default_output_name(f, &[name], None)));
+        }
+    }
+
+    /// まとめるときは付けた名前を、ファイルごとのときは入力から作る名前を、出力先直下の
+    /// 名前になるかで見る（#2664）。ジョブの `output_names` と同じ判定。
+    #[test]
+    fn unplaceable_output_names_the_offending_name() {
+        use ChecksumCreateMode::{Combined, PerFile};
+        let f = ChecksumFormat::Sha256;
+        let combined = |n: &str| Combined {
+            name: n.to_string(),
+        };
+        assert_eq!(
+            unplaceable_output(f, &combined("sums.sha256"), ["x:y.txt"]),
+            None
+        );
+        for bad in ["a:b.sha256", "a\\b.sha256", "a/b.sha256", ".", ".."] {
+            assert_eq!(
+                unplaceable_output(f, &combined(bad), ["ok.txt"]),
+                Some(UnplaceableOutput::CombinedName),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(unplaceable_output(f, &PerFile, ["a.txt", "b.txt"]), None);
+        for inputs in [&["a.txt", "x:y.txt"][..], &["a\\b.txt"][..]] {
+            assert_eq!(
+                unplaceable_output(f, &PerFile, inputs.iter().copied()),
+                Some(UnplaceableOutput::PerFileSource),
+                "{inputs:?}"
+            );
+        }
     }
 
     /// `/` は全形式で、`;` 始まり（前の空白も含む）・`\` か改行を含む・末尾が空白の名前は SFV でだけ、

@@ -180,9 +180,10 @@ fn set_text(window: HWND, ctrl_id: i32, text: &str) {
 
 /// 画面の入力から確定値を組む純関数部分。まとめるのに名前が空（空白だけ）なら `None`。
 ///
-/// 名前の前後の空白は落とす。名前として正しいか（区切り・`..` を含まないか）はここでは見ない——
-/// ジョブが `is_plain_child_name` で弾き、理由付きのエラーとして出す（ダイアログを閉じずに
-/// 理由を出す場所がこの画面には無い）。
+/// 名前の前後の空白は落とす。名前として正しいか（区切り・`:`・`..` を含まないか）はここでは
+/// 見ない——閉じた後の入口（`ChecksumController::open_create` の `unplaceable_output`）が理由付きの
+/// トーストで断る（ダイアログを閉じずに理由を出す場所がこの画面には無い）。ジョブの
+/// `is_plain_child_name` は最後の砦で、こちらは「無効なファイル名です」としか言えない（#2664）。
 pub fn build_choice(
     format: ChecksumFormat,
     per_file: bool,
