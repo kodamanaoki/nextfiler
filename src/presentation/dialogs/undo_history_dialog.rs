@@ -35,7 +35,7 @@ use crate::presentation::components::undo_history::{
     RowStatus, SelectionVerdict, UndoHistoryLabels, UndoHistoryRow, history_rows, selection_verdict,
 };
 use crate::presentation::constants::id;
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{
     DialogHelper, WindowCreateParams, scale_to_dpi as s,
 };
@@ -172,6 +172,8 @@ impl DialogState {
                 s(BUTTON_H, dpi),
             )
             .id(ID_BTN_CLOSE)
+            // 帯の 2 個目は矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+            .group_member(GroupMember::Button)
             .build()?;
 
         DialogHelper::apply_font_to_controls(
