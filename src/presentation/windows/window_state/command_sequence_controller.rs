@@ -42,7 +42,11 @@
 //!   （条件付き削除 `delete-filtered`: 走査 → 完了 → 削除確認）をキャンセルしても、走査のぶんで
 //!   起きた扱いになり、後続のステップがキャンセルした対象へ進む（PR #2662 レビュー P1）。
 //!   配送の間に次のモーダルを投函したもの（宛先の選択 → 操作前の確認）は続きがあるので止めず、
-//!   その次のモーダルの配送で同じ判定をする。
+//!   その次のモーダルの配送で同じ判定をする。配送の間に**結果を専用メッセージで運ぶ続きの
+//!   ジョブ**を起こしたもの（複製数を指定した複製の名前解決 → 複製, #2677）も続きがあるので
+//!   止めない——そのジョブは汎用経路の記帳を通らないので、投入側が
+//!   [`CommandSequenceController::on_continuation_submitted`] で知らせる。ジョブそのものの待ちは
+//!   `has_pending_since` が持ち、本体のジョブは結果の配送で汎用経路から数えられる。
 //! - 列が走っている間に、もう一度 steps の登録を起動した——**新しい列は始めず、走っている列を
 //!   止める**。待ちが解けない（遅い場所の再列挙など）ときに、利用者が列を外す唯一の手段になる。
 //!
@@ -194,8 +198,8 @@ struct StepWatch {
     first_job: Option<JobId>,
     /// 汎用経路で投入されてまだ完了していないジョブ（結末を控えるため）。
     jobs: HashSet<JobId>,
-    /// 汎用経路で投入したジョブの数（減らない）。モーダルの配送の前後で比べ、その配送が
-    /// ジョブを起こしたかを見る。
+    /// 汎用経路で投入したジョブの数と、続きのジョブ（[`CommandSequenceController::on_continuation_submitted`]）
+    /// の数の和（減らない）。モーダルの配送の前後で比べ、その配送がジョブを起こしたかを見る。
     submissions: usize,
     /// 止める理由が決まっていれば、その理由。
     halt: Option<Halt>,
@@ -367,6 +371,19 @@ impl CommandSequenceController {
     pub fn on_job_submitted(state: &mut WindowState, id: JobId) {
         if let Some(watch) = Self::watch_mut(state) {
             watch.jobs.insert(id);
+            watch.submissions += 1;
+        }
+    }
+
+    /// 汎用経路を通らない**続きのジョブ**を投入した（#2677）。結果を専用メッセージで運び、
+    /// その配送で本体のジョブを投入するもの——複製数を指定した複製の名前解決が該当する。
+    ///
+    /// モーダルの配送の中でこれを起こしたなら、そのモーダルは閉じて終わったのではなく続きが
+    /// ある。知らせないと、確定したのに配送の前後で何も起きていないように見え、キャンセルとして
+    /// 列が止まる（PR #2693 レビュー P2）。ジョブの結末は待たない（`jobs` へ入れない）——
+    /// 完了までの待ちは `has_pending_since` が持ち、失敗は本体のジョブの側で数える。
+    pub fn on_continuation_submitted(state: &mut WindowState) {
+        if let Some(watch) = Self::watch_mut(state) {
             watch.submissions += 1;
         }
     }

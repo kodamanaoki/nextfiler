@@ -8183,6 +8183,10 @@ impl FileOperationController {
                 listing,
             }),
         });
+        // 内蔵コマンドの列（#1536）へ、名前入力のモーダルに続きがあることを知らせる。この解決は
+        // 汎用経路の記帳を通らないので、知らせないと確定がキャンセルとして数えられ、後続の
+        // ステップが止まる（PR #2693 レビュー P2）。
+        super::super::CommandSequenceController::on_continuation_submitted(state);
         LayoutController::restore_focus(state);
     }
 
