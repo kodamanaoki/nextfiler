@@ -134,7 +134,8 @@ fn le_u32(b: &[u8], at: usize) -> Option<u32> {
 ///
 /// 対応は 24bpp / 32bpp の `BI_RGB`、および標準マスク（R=0x00FF0000, G=0x0000FF00,
 /// B=0x000000FF）の 32bpp `BI_BITFIELDS`。32bpp は**全画素のアルファが 0 なら不透明として扱う**
-/// （スクリーンショットの `CF_DIB` はアルファを使わず 0 を入れてくる）。
+/// （スクリーンショットの `CF_DIB` はアルファを使わず 0 を入れてくる）。ただしヘッダーがアルファ
+/// マスク（`0xFF000000`）を明示しているときは、0 を透明のまま残す（全透明の画像を不透明にしない）。
 pub fn dib_to_rgba(dib: &[u8]) -> Result<RgbaImage, DibError> {
     const BI_RGB: u32 = 0;
     const BI_BITFIELDS: u32 = 3;
@@ -164,6 +165,9 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<RgbaImage, DibError> {
         return Err(DibError::Unsupported);
     }
     let mut extra_masks = 0usize;
+    // アルファを明示するマスク（V3 以降のヘッダーの `bV5AlphaMask`）があるか。あれば 0 は
+    // 「アルファ未使用」ではなく「透明」なので、全画素 0 でも不透明へ補正しない。
+    let mut alpha_declared = false;
     match compression {
         BI_RGB => {}
         BI_BITFIELDS if bit_count == 32 => {
@@ -185,6 +189,15 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<RgbaImage, DibError> {
             };
             if (r, g, b) != (0x00FF_0000, 0x0000_FF00, 0x0000_00FF) {
                 return Err(DibError::Unsupported);
+            }
+            // アルファマスクは 56 バイト以上のヘッダー（V3 / V4 / V5）の offset 52。0 は「アルファ
+            // なし」、標準の上位バイト以外は解釈できない。
+            if bi_size >= 56 {
+                match le_u32(dib, 52).ok_or(t)? {
+                    0 => {}
+                    0xFF00_0000 => alpha_declared = true,
+                    _ => return Err(DibError::Unsupported),
+                }
             }
         }
         _ => return Err(DibError::Unsupported),
@@ -233,7 +246,7 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<RgbaImage, DibError> {
             };
         }
     }
-    if bpp == 4 && !any_alpha {
+    if bpp == 4 && !any_alpha && !alpha_declared {
         for px in pixels.chunks_exact_mut(4) {
             px[3] = 255;
         }
@@ -482,6 +495,43 @@ mod tests {
         d.extend_from_slice(&[10, 20, 30, 128]);
         let img = dib_to_rgba(&d).unwrap();
         assert_eq!(img.pixels, vec![30, 20, 10, 128]);
+    }
+
+    /// アルファマスクを明示した V5 ヘッダーでは、全画素のアルファが 0 でも透明のまま残す
+    /// （0 は「アルファ未使用」ではない）。マスクの無い V5 では従来どおり不透明へ補正する。
+    #[test]
+    fn dib_v5_declared_alpha_keeps_zero_alpha() {
+        let v5 = |alpha_mask: u32| {
+            let mut d = Vec::new();
+            d.extend_from_slice(&124u32.to_le_bytes());
+            d.extend_from_slice(&1i32.to_le_bytes());
+            d.extend_from_slice(&(-1i32).to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&32u16.to_le_bytes());
+            d.extend_from_slice(&3u32.to_le_bytes());
+            d.extend_from_slice(&[0u8; 20]);
+            for m in [0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF, alpha_mask] {
+                d.extend_from_slice(&m.to_le_bytes());
+            }
+            d.resize(124, 0);
+            d.extend_from_slice(&[10, 20, 30, 0]);
+            d
+        };
+        assert_eq!(
+            dib_to_rgba(&v5(0xFF00_0000)).unwrap().pixels,
+            vec![30, 20, 10, 0],
+            "宣言されたアルファの 0 は透明"
+        );
+        assert_eq!(
+            dib_to_rgba(&v5(0)).unwrap().pixels,
+            vec![30, 20, 10, 255],
+            "アルファの無い V5 は不透明へ補正"
+        );
+        assert_eq!(
+            dib_to_rgba(&v5(0x0000_00FF)),
+            Err(DibError::Unsupported),
+            "標準でないアルファマスクは解釈しない"
+        );
     }
 
     /// `biClrUsed` が非 0 なら、その数のカラーテーブル（4 バイトずつ）の後ろから画素が始まる。
