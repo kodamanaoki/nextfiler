@@ -1270,8 +1270,116 @@ impl FileJob for CreateFromTemplateJob {
         file_op::CREATE_FROM_TEMPLATE
     }
 
-    fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
-        crate::infrastructure::shell_new::create_from_template(&self.template, &self.dest)
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        match crate::infrastructure::shell_new::create_from_template(&self.template, &self.dest) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // 作りかけを消せずに残したら、生成物として実績へ載せる（失敗でも履歴が拾えるように。
+                // `record_template_result` と同じ理由。PR#2694 レビュー P2 の再指摘）。
+                if e.left_behind
+                    && let Some(parent) = self.dest.parent()
+                {
+                    write_created_item(ctx, parent, self.dest.clone());
+                }
+                Err(e.error)
+            }
+        }
+    }
+}
+
+/// 一括ファイル作成（#2678）の 1 件の結果を、実績（`items`）と完了トーストの材料（`outcome`）へ
+/// 振り分ける。失敗ならその失敗を返す。
+///
+/// **失敗でも作りかけを残した項目は実績へ載せる**（`TemplateCreateError::left_behind`）。後始末の
+/// 削除まで失敗した宛先は実在しうる自分の生成物で、載せないと変更が履歴から漏れ、全件がこの形で
+/// 失敗したときに次の Undo が 1 つ前の別の操作を取り消す（PR#2694 レビュー P2 の再指摘）。載せた
+/// 項目は Undo がごみ箱へ送る。失敗の数え方は変えない（トーストは失敗として知らせる）。
+pub(crate) fn record_template_result(
+    result: Result<(), crate::infrastructure::shell_new::TemplateCreateError>,
+    dest: &std::path::Path,
+    items: &mut Vec<(PathBuf, PathBuf)>,
+    outcome: &mut CreateFilesOutcome,
+) -> Result<(), AppError> {
+    match result {
+        Ok(()) => {
+            outcome.created += 1;
+            items.push((dest.to_path_buf(), dest.to_path_buf()));
+            Ok(())
+        }
+        Err(e) => {
+            if e.left_behind {
+                items.push((dest.to_path_buf(), dest.to_path_buf()));
+            }
+            let name = dest
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            outcome.failed.push((name, e.error.to_string()));
+            Err(e.error)
+        }
+    }
+}
+
+/// 一括ファイル作成ジョブの結果（#2678）。完了トーストの材料で、ジョブが書き、
+/// presentation が完了通知の受信時に読む（`Arc<Mutex<_>>` で共有する）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreateFilesOutcome {
+    /// 新規に作ったファイルの数。
+    pub created: usize,
+    /// 失敗した項目。`(名前, エラー文言)`。
+    pub failed: Vec<(String, String)>,
+}
+
+/// ShellNew テンプレートから、確定済みの名前列でファイルを一括作成するジョブ（#2678）。
+/// ローカル物理パス専用（[`CreateFromTemplateJob`] と同じ）。既存の名前は上書きせず
+/// （`create_from_template` が失敗を返す）、その項目だけ失敗に数えて続行する。
+pub struct CreateFilesFromTemplateJob {
+    pub template: crate::domain::shell_new::ShellNewTemplate,
+    pub parent: PathBuf,
+    pub names: Vec<String>,
+    pub outcome: Arc<std::sync::Mutex<CreateFilesOutcome>>,
+}
+
+impl FileJob for CreateFilesFromTemplateJob {
+    fn op_type(&self) -> usize {
+        file_op::CREATE_FILES_FROM_TEMPLATE
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let mut outcome = CreateFilesOutcome::default();
+        let mut items: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut first_error: Option<AppError> = None;
+        let mut cancelled = false;
+        for name in &self.names {
+            if ctx
+                .cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                cancelled = true;
+                break;
+            }
+            let dest = self.parent.join(name);
+            let result =
+                crate::infrastructure::shell_new::create_from_template(&self.template, &dest);
+            if let Err(e) = record_template_result(result, &dest, &mut items, &mut outcome) {
+                first_error.get_or_insert(e);
+            }
+        }
+        // 実績は成否・キャンセルに関わらず書く（途中までの作成も履歴に残す。`CreateDirsJob` と同じ）。
+        if !items.is_empty() {
+            write_created_items(ctx, items, outcome.failed.is_empty() && !cancelled);
+        }
+        *self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = outcome;
+        if cancelled {
+            return Err(AppError::OperationCancelled);
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 

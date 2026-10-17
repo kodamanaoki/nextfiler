@@ -90,6 +90,9 @@ fn target_text(record: &OperationRecord, labels: &UndoHistoryLabels<'_>) -> Stri
         OperationRecord::CreateDirs { created_roots, .. } => {
             created_roots.iter().map(|p| file_name_of(p)).collect()
         }
+        OperationRecord::CreateFiles { created, .. } => {
+            created.iter().map(|p| file_name_of(p)).collect()
+        }
         OperationRecord::Shortcut { items, .. } => {
             items.iter().map(|(_, lnk)| file_name_of(lnk)).collect()
         }

@@ -2,6 +2,7 @@ pub mod about_dialog;
 pub mod archive_password_dialog;
 pub mod auth_dialog;
 pub mod batch_rename_dialog;
+pub mod bulk_create_dialog;
 pub mod checksum_create_dialog;
 pub mod checksum_verify_dialog;
 pub mod cloud_connection_edit_dialog;

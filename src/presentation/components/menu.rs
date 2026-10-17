@@ -783,6 +783,11 @@ define_menu_ids! {
     /// 衝突時は連番）で、宛先だけが「アクティブペインのカレント」に固定される。ローカル FS 限定。
     IDM_FILE_CREATE_SHORTCUT;
 
+    /// ファイル一括作成（#2678）。種類（空ファイルか ShellNew テンプレート）・連番の書式・件数を
+    /// ダイアログで指定し、カレントフォルダーへまとめて作る。ローカルの物理フォルダー限定
+    /// （テンプレートからの新規作成 #884 と同じ）。既定キーは持たない。
+    IDM_FILE_BULK_CREATE;
+
     /// カレントフォルダーを作業ディレクトリにしてターミナルを開く（#877）。起動先は
     /// Windows Terminal → `pwsh` → `powershell` の順にフォールバックする。対象は選択項目では
     /// なく**カレントフォルダー**なので、`..` にカーソルがあっても関係しない。ローカル FS 限定
@@ -1351,6 +1356,9 @@ const MENUBAR: &[MenuSection] = &[
         items: &[
             MenuNode::Item(IDM_FILE_NEW_WINDOW),
             MenuNode::Separator,
+            // ファイル一括作成（#2678）。カレントへ作る項目として、ショートカット・リンクの作成と
+            // 同じ帯に置く。
+            MenuNode::Item(IDM_FILE_BULK_CREATE),
             MenuNode::Item(IDM_FILE_CREATE_SHORTCUT),
             MenuNode::Item(IDM_FILE_CREATE_LINK),
             MenuNode::Separator,

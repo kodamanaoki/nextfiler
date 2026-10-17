@@ -433,6 +433,14 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     );
 
+    /// ファイル一括作成（#2678）の内容を尋ねる。`None` は中断（キャンセル・閉じる）。
+    fn show_bulk_create_dialog(
+        &self,
+        parent: HWND,
+        request: &crate::presentation::dialogs::bulk_create_dialog::BulkCreateRequest,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::bulk_create_dialog::BulkCreateChoice>;
+
     /// チェックサムファイルの作成（#1391）の設定を尋ねる。`None` は中断（キャンセル・閉じる）。
     fn show_checksum_create_dialog(
         &self,
@@ -964,6 +972,16 @@ impl DialogService for WindowsDialogService {
         {
             log::error!("ファイル検証ダイアログの表示に失敗: {e}");
         }
+    }
+
+    fn show_bulk_create_dialog(
+        &self,
+        parent: HWND,
+        request: &crate::presentation::dialogs::bulk_create_dialog::BulkCreateRequest,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::bulk_create_dialog::BulkCreateChoice> {
+        crate::presentation::dialogs::bulk_create_dialog::BulkCreateDialog::new(parent)
+            .show(request, h_font)
     }
 
     fn show_checksum_create_dialog(

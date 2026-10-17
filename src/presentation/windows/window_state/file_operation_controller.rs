@@ -335,6 +335,19 @@ impl FileOperationController {
                 .clone()
         });
 
+        // ファイル一括作成（#2678）の結果。取り出しはどの結末でも行い、エントリを残さない。
+        // トーストは進捗ダイアログを閉じた後（この関数の末尾）。
+        let create_files = state
+            .ui
+            .pending_create_files
+            .remove(&job_id)
+            .map(|outcome| {
+                outcome
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            });
+
         // フォルダー構造のコピー（#1365）の結果。取り出しはどの結末でも行い、エントリを残さない。
         // クリップボードへの設定とトーストは進捗ダイアログを閉じた後（この関数の末尾）。
         let dir_tree = state
@@ -462,10 +475,13 @@ impl FileOperationController {
         // （`toast-create-dirs-partial`）ので、同じ失敗をエラーのモーダルで重ねない。
         // 項目の失敗が無いのに `Err` のとき（書き込み非対応の FS など）は従来どおりモーダル。
         let create_dirs_will_explain = create_dirs.as_ref().is_some_and(|o| !o.failed.is_empty());
+        // ファイル一括作成（#2678）も同じく、項目ごとの失敗は完了トーストが理由つきで伝える。
+        let create_files_will_explain = create_files.as_ref().is_some_and(|o| !o.failed.is_empty());
         if let Err(error) = &result
             && !matches!(error, AppError::OperationCancelled)
             && !report_will_explain
             && !create_dirs_will_explain
+            && !create_files_will_explain
         {
             Self::handle_error(window, op_type, error);
         }
@@ -521,6 +537,15 @@ impl FileOperationController {
             && !matches!(result, Err(AppError::OperationCancelled))
         {
             Self::show_create_dirs_toast(state, &outcome);
+        }
+
+        // ファイル一括作成（#2678）の結果を知らせる。キャンセルは利用者の意思なので重ねない——
+        // ただし**キャンセルの前に失敗した項目があれば知らせる**。キャンセルでは `handle_error`
+        // も黙るので、ここで出さないとその失敗はどこにも現れない。
+        if let Some(outcome) = create_files
+            && (!matches!(result, Err(AppError::OperationCancelled)) || !outcome.failed.is_empty())
+        {
+            super::BulkCreateController::show_outcome(state, &outcome);
         }
 
         // 内容比較（#1349）が終わっていればマークする。中止・一覧の変化の扱いは
@@ -1861,6 +1886,7 @@ mod tests {
             pending_duplicate_scan: Default::default(),
             pending_export_list: Default::default(),
             pending_create_dirs: Default::default(),
+            pending_create_files: Default::default(),
             pending_copy_dir_tree: Default::default(),
             pending_compare_mark: Default::default(),
             pending_diff_fetch: Default::default(),

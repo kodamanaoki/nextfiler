@@ -2446,6 +2446,9 @@ impl FileOperationDialog {
                 h_font,
                 duplicate_rows(),
                 false,
+                // 単体リネームの補助（#2676）は複製には付けない（他の呼び出しと同じ）。#2693 と
+                // #2691 が別々に通って組み合わさったときに欠けた引数。
+                None,
             )?
             .map(|(name, extra)| (name, duplicate_count_value(extra))))
     }

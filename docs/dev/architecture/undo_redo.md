@@ -46,6 +46,7 @@ Application   JobManager (job_manager.rs)
 | `Rename` | `fs` / `old_path` / `old_name` / `new_path` / `new_name` | `new_path` を `old_name` へ戻す | `old_path` を `new_name` へ |
 | `Create` | `fs` / `created` / `name` / `kind`（`CreateKind`） | `created` を削除（ごみ箱送り） | `kind` に応じて元の生成操作を再実行 |
 | `Duplicate` | `fs` / `dest_dir` / `items`（`(複製元・表示名・生成名, 生成物)` の列） | 生成物を全件ごみ箱送り | `items` を同じ名前で作り直す |
+| `CreateFiles` | `fs` / `parent` / `template` / `created`（実際に作ったファイル） | 生成物を全件ごみ箱送り | `created` の名前で同じ `template` から作り直す（採番し直さない。#2678） |
 | `Delete` | `fs` / `paths` / `names` / `trash_paths` | `trash_paths`（ごみ箱内パス）へ `restore_items`（undelete）で復元 | 元 `paths` を再度ごみ箱送り |
 | `Copy` | `src_fs` / `dest_fs` / `dest_dir` / `items`（`(src, dest)` 対） | 生成した `dest` 群をごみ箱送り | `src` 群を `dest_dir` へ再コピー |
 | `Move` | 上記に加え `src_parent`（戻し先）・`undo_placements`（降下集約の戻し先階層, #2030 / #2033） | `dest` 群を `src_parent` へ、降下していれば `undo_placements` の相対階層へ move | `src` 群を `dest_dir` へ再 move |
@@ -131,6 +132,7 @@ Application   JobManager (job_manager.rs)
 | `Create` | `fs` がごみ箱能力を持つ（ローカル） |
 | `BatchRename` | `undo` が非空（1 件以上改名済み）かつ `fs` がごみ箱能力を持つ**かつ全項目の `old_path` の末尾が `String` で表せる**（#2376） |
 | `Duplicate` | `items` が非空（1 件以上作成済み）かつ `fs` がごみ箱能力を持つ（#1427） |
+| `CreateFiles` | `created` が非空かつ `fs` がごみ箱能力を持つ（#2678） |
 | `Delete` | `trash_paths` が非空（消えた分を捕捉できた）かつ `fs` がごみ箱能力を持つ |
 | `Copy` / `Move` | 常に `true`（可逆条件を満たしたときだけ構築されるため） |
 | `SetAttributes` | `items` が非空。逆適用は変えたビットの書き戻しで削除を伴わないため、ごみ箱能力は不要（#939） |
@@ -200,6 +202,7 @@ Delete の `clean` は意味が違い、**出所 FS が 1 つか**だけを表�
 | 完全削除（#862） | `submit_delete(permanent = true)` | 登録しない | 文脈を持たないまま完了するので `Opaque` を積む（下記） |
 | 一括リネーム | `submit_batch_rename` → `register_forward_batch_rename` | `ForwardBatchRename(PendingBatchRename)` | `build_batch_rename_record` で**実際に改名できた分だけ**を確定（成否を問わない） |
 | 複製（#1427） | `submit_duplicate` → `with_job_manager_history` | `ForwardDuplicate(PendingDuplicate)` | `build_duplicate_record` で**実際に作れた分だけ**を確定（成否を問わない。1 件も無ければ積まない） |
+| ファイル一括作成（#2678） | `BulkCreateController::submit` → `with_job_manager_history` | `ForwardCreateFiles(PendingCreateFiles)` | `build_create_files_record` で**実際に作れた分だけ**を確定（成否を問わない。1 件も無ければ積まない） |
 | フォルダー同期（#940） | `with_job_manager_history(None)` | 登録しない | 履歴に積まない（下記） |
 | ごみ箱の恒久削除 / ごみ箱を空にする（#1600 / #1326） | ジョブを起こさない（同期実行） | なし | 完了通知を通らないので、**呼び出し側が実績を見て**`Opaque` を積む（下記） |
 | ごみ箱からの復元（#563 / #1326） | ジョブを起こさない（同期実行） | なし | 恒久削除と同じく**呼び出し側が実績を見て**`Opaque` を積む（#1784。下記） |
@@ -520,6 +523,7 @@ Undo は `DescendedPlacement.origin`（器の実名 `rel_dir` と子の実名 `n
 | `BatchRename` | 全項目の `new_path` | 全項目の `old_path` |
 | `Create` | `created` | 親ディレクトリ（`CreateKind` 別） |
 | `Duplicate` | 全項目の生成物 | 全項目の複製元 |
+| `CreateFiles` | 全項目の生成物 | 作成先 `parent` |
 | `Delete` | `trash_paths`（ごみ箱内） | 復元済み `paths` |
 | `Copy` / `Move` | 生成 `dest` 群 | `src` 群 |
 | `SetAttributes` / `UpdateTimestamps` | 全項目の `path`（向きに依らず同じ） | 全項目の `path` |
@@ -581,6 +585,10 @@ Undo は `DescendedPlacement.origin`（器の実名 `rel_dir` と子の実名 `n
     `placements` は項目と一緒に、タグの写しは区切り `tag_spans` で振り分ける（コピーの Undo #2495 と同じ）。
   - 一括作成（`CreateDirs`。#1365）のやり直しの部分失敗は分けずに全体を Undo 側へ移す。根は
     実績から作り直すので残りを持たず、タグも動かさないため。
+  - ファイル一括作成（`CreateFiles`。#2678）は**やり直しの部分失敗でも分ける**（`split_create_files`）。
+    `CreateDirs` と違い、作り直せなかった名前（Undo の後に利用者が同じ名前を作った）は Redo 側へ
+    残す——全体を Undo 側へ移すと、次の `Z` が利用者のファイルをごみ箱へ送る。済みの判定は、Undo は
+    削除ジョブの `deleted_paths`、Redo は実績の右（作ったパス）に生成物があるか。
 - **属性／タイムスタンプ一括変更（`SetAttributes` / `UpdateTimestamps`）の Undo / Redo も、部分失敗なら
   「済んだ分」と「残り」へ分ける**（`split_bulk_change`。#2675）。ジョブは失敗した項目を飛ばして続行し
   （#2668 / #2672）、適用できたパスを成否に関わらず実績の `(p, p)` に載せる。済みの判定は実績の左に

@@ -2247,10 +2247,16 @@ impl FileOperationController {
     where
         F: Fn(&str) -> bool,
     {
-        let stem = template.item_name.clone().unwrap_or_else(|| {
+        Self::unique_name_with_stem(&Self::template_stem(template), &template.extension, exists)
+    }
+
+    /// テンプレートから作るファイルの基底名（拡張子なし）。レジストリの `ShellNew\ItemName` を
+    /// 優先し、無ければ種別名から「新しい&lt;種別名&gt;」を組み立てる。ファイル一括作成（#2678）の
+    /// 前置きの既定も同じ規則で決める。
+    pub(crate) fn template_stem(template: &crate::domain::shell_new::ShellNewTemplate) -> String {
+        template.item_name.clone().unwrap_or_else(|| {
             crate::fl!("shellnew-item-name", kind = template.display_name.clone())
-        });
-        Self::unique_name_with_stem(&stem, &template.extension, exists)
+        })
     }
 
     /// `<stem><ext>` を基底に、衝突していれば Explorer と同じく「…… (2)」「…… (3)」と

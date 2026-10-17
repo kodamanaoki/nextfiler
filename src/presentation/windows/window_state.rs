@@ -4,6 +4,7 @@
 
 pub mod archive_encoding_controller;
 pub mod archive_password_controller;
+pub mod bulk_create_controller;
 pub mod cascade_dest_menu;
 pub mod checksum_controller;
 pub mod closed_tabs;
@@ -89,6 +90,7 @@ pub mod watch_state;
 
 pub use archive_encoding_controller::ArchiveEncodingController;
 pub use archive_password_controller::ArchivePasswordController;
+pub use bulk_create_controller::BulkCreateController;
 pub use checksum_controller::{ChecksumController, PendingCreateChecksum, PendingVerifyChecksum};
 pub use closed_tabs::{ClosedTab, ClosedTabHistory};
 pub use command_sequence_controller::{CommandSequence, CommandSequenceController};

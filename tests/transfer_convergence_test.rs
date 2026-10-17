@@ -69,7 +69,7 @@ const TRANSFER_REQUESTS: [&str; 4] = [
 /// どちらかへ分類しないと通らない**——4 つの綴りを決め打ちしただけでは、新しい転送系ジョブが
 /// 生えたときに投入地点の検査が黙って素通りする（それでは「4 本目が生えたら赤になる」という
 /// この検査の触れ込みが嘘になる）。
-const NON_TRANSFER_REQUESTS: [&str; 48] = [
+const NON_TRANSFER_REQUESTS: [&str; 49] = [
     // 読み取り・解決だけで、何も作らない。
     "request_cancel",
     "request_list_directory",
@@ -99,6 +99,8 @@ const NON_TRANSFER_REQUESTS: [&str; 48] = [
     "request_create_dirs",
     "request_create_file",
     "request_create_from_template",
+    // ファイル一括作成（#2678）。その場で作るだけで運ぶ先が無い。
+    "request_create_files_from_template",
     "request_rename",
     "request_batch_rename",
     "request_change_attributes",

@@ -8,6 +8,7 @@ impl FileOperationLogic {
             op::CREATE_DIRS => crate::fl!("toolbar-mkdir"),
             op::CREATE_FILE => crate::fl!("op-create-file"),
             op::CREATE_FROM_TEMPLATE => crate::fl!("op-create-from-template"),
+            op::CREATE_FILES_FROM_TEMPLATE => crate::fl!("op-create-files-from-template"),
             op::RENAME => crate::fl!("toolbar-rename"),
             op::BATCH_RENAME => crate::fl!("batch-rename-title"),
             op::CHANGE_ATTRIBUTES => crate::fl!("op-change-attributes"),
@@ -74,6 +75,10 @@ mod tests {
             (op::CREATE_DIRS, "toolbar-mkdir"),
             (op::CREATE_FILE, "op-create-file"),
             (op::CREATE_FROM_TEMPLATE, "op-create-from-template"),
+            (
+                op::CREATE_FILES_FROM_TEMPLATE,
+                "op-create-files-from-template",
+            ),
             (op::RENAME, "toolbar-rename"),
             (op::BATCH_RENAME, "batch-rename-title"),
             (op::CHANGE_ATTRIBUTES, "op-change-attributes"),

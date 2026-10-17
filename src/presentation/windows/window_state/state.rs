@@ -455,6 +455,12 @@ pub struct UIState {
         JobId,
         std::sync::Arc<std::sync::Mutex<crate::application::job_manager::CreateDirsOutcome>>,
     >,
+    /// 実行中のファイル一括作成（#2678）ごとの結果の受け皿。完了通知
+    /// （`op_type = CREATE_FILES_FROM_TEMPLATE`）でこのエントリを引き、作成数と失敗をトーストに出す。
+    pub pending_create_files: HashMap<
+        JobId,
+        std::sync::Arc<std::sync::Mutex<crate::application::job_manager::CreateFilesOutcome>>,
+    >,
     /// 実行中のフォルダー構造のコピー（#1365）ごとの結果の受け皿。完了通知
     /// （`op_type = COPY_DIR_TREE`）でこのエントリを引き、行をクリップボードへ載せる。
     pub pending_copy_dir_tree: HashMap<

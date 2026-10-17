@@ -247,6 +247,7 @@ mod tests {
             op::BATCH_RENAME,
             op::HASH_FILES,
             op::CREATE_CHECKSUM,
+            op::CREATE_FILES_FROM_TEMPLATE,
             op::VERIFY_CHECKSUMS,
             op::ANALYZE_TEXT,
             op::CONVERT_TEXT,
