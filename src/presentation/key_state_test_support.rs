@@ -56,9 +56,12 @@ pub(crate) unsafe fn release_modifier_keys() {
     }
 }
 
-/// このスレッドのキー状態で Shift を立てる（Shift 付きの実キー経路を表明するため）。
+/// このスレッドのキー状態を「修飾キーは Shift だけが立っている」にする（Shift 付きの実キー
+/// 経路を表明するため）。机上から引き継いだ Ctrl / Alt を先に下ろすので、Ctrl も読む経路
+/// （←→ の通知判定など）で使っても Ctrl+Shift にならない。
 pub(crate) unsafe fn hold_shift() {
     unsafe {
+        release_modifier_keys();
         set_keys_down(&[VK_SHIFT, VK_LSHIFT], true);
         assert!(
             GetKeyState(VK_SHIFT.0 as i32) < 0,
