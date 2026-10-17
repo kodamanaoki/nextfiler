@@ -80,7 +80,9 @@ impl StartupRegistrar for RunKeyRegistrar {
             key.set_string(VALUE_NAME, &command_line)
         } else {
             // 解除はキーを作らない（作ってから値を消すのは無駄で、#2698 ではテストどうしの
-            // 親キーの作成・削除の競合の片側にもなっていた）。
+            // 親キーの作成・削除の競合の片側にもなっていた）。キーが無い以外の失敗（アクセス
+            // 拒否など）は失敗として返す——旧実装は開けなければ一律に成功扱いで、外したつもりの
+            // 自動起動が残っても設定パネルは何も言わなかった。
             match RegKey::open_existing_for_write(HKEY_CURRENT_USER, &self.subkey) {
                 Ok(key) => key.delete_value(VALUE_NAME),
                 // キー自体が無ければ、その値も「無い」ので解除としては成功。
@@ -136,9 +138,6 @@ mod tests {
         )
     }
 
-    /// [`create_test_subkey`] が `ERROR_KEY_DELETED` でやり直した回数（全テスト通算）。
-    static KEY_DELETED_RETRIES: AtomicU32 = AtomicU32::new(0);
-
     /// テスト専用サブキーの**葉を作る**。共有の親（`Tests` / `StartupRegistration`）は、別の
     /// テスト（同プロセスの並列実行でも、他 worktree の `cargo test` でも）の [`CleanupGuard`]
     /// が空になった時点で消すので、葉を作る途中で親を消されると `RegCreateKeyExW` は
@@ -147,14 +146,18 @@ mod tests {
     ///
     /// 葉ができてしまえば、サブキーを持つ親は `RegDeleteKeyW` で消せないので、以後の
     /// `set_registered` / `is_registered` はこの競合に当たらない。
+    ///
+    /// やり直すたびに 1 行を標準エラーへ出す。`--nocapture` で数えれば、門番が実際に働いた
+    /// 回数（＝これが無ければ落ちていた回数）を確かめられる。
     fn create_test_subkey(subkey: &str) {
         const MAX_ATTEMPTS: u32 = 100;
-        for _ in 0..MAX_ATTEMPTS {
+        for attempt in 1..=MAX_ATTEMPTS {
             match RegKey::open_for_write(HKEY_CURRENT_USER, subkey) {
                 Ok(_) => return,
                 Err(e) if e == ERROR_KEY_DELETED => {
-                    let n = KEY_DELETED_RETRIES.fetch_add(1, Ordering::SeqCst) + 1;
-                    eprintln!("create_test_subkey: ERROR_KEY_DELETED, retrying ({n} so far)");
+                    eprintln!(
+                        "create_test_subkey: ERROR_KEY_DELETED, retrying (attempt {attempt})"
+                    );
                 }
                 Err(e) => panic!("failed to create test subkey {subkey}: {e:?}"),
             }

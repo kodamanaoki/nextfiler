@@ -1,6 +1,6 @@
-//! Windows レジストリ読み取りの共有ラッパ（#1071）。
+//! Windows レジストリ読み書きの共有ラッパ（#1071）。
 //!
-//! 読み取り専用（`KEY_READ`）に限った薄いラッパで、`RegOpenKeyExW` / `RegQueryValueExW` を直に
+//! 読み取りが主の薄いラッパで（書き込みは下記の限られた用途だけ）、`RegOpenKeyExW` / `RegQueryValueExW` を直に
 //! 書くときの定型 —— UTF-16 への詰め替え、`RegCloseKey` の閉じ忘れ、「型とサイズを問い合わせて
 //! から本読みする」2 段構え —— をここへ集約する。読めない・型が違う場合は一律 `None` を返し、
 //! 呼び出し側は「読めなければ既定へ落とす」形で書ける（レジストリの欠落は異常ではない）。
@@ -11,7 +11,8 @@
 //!
 //! 書き込みは **HKCU 配下の自アプリの値**に限る（スタートアップ登録、#1441）。`HKLM` や
 //! 他アプリのキーへは書かない。読み取りの [`RegKey::open`] は従来どおり `KEY_READ` のみで、
-//! 書き込みが要る場面では [`RegKey::open_for_write`] を別に使う。
+//! 書き込みが要る場面では [`RegKey::open_for_write`]（無ければ作る）か
+//! [`RegKey::open_existing_for_write`]（作らない。値を消すだけの用途）を別に使う。
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Registry::{
@@ -65,7 +66,11 @@ impl RegKey {
                 &mut hkey,
                 None,
             );
-            if res.is_ok() { Ok(RegKey(hkey)) } else { Err(res) }
+            if res.is_ok() {
+                Ok(RegKey(hkey))
+            } else {
+                Err(res)
+            }
         }
     }
 
@@ -83,7 +88,11 @@ impl RegKey {
                 KEY_SET_VALUE | KEY_QUERY_VALUE,
                 &mut hkey,
             );
-            if res.is_ok() { Ok(RegKey(hkey)) } else { Err(res) }
+            if res.is_ok() {
+                Ok(RegKey(hkey))
+            } else {
+                Err(res)
+            }
         }
     }
 
