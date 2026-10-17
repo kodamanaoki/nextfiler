@@ -38,7 +38,7 @@
   で部分一致（名前のどこかに含む）へ切り替えられる（下記「[一致方式の設定](#一致方式の設定1469)」）。
   migemo 辞書を設定している場合は、ローマ字から導いた候補（漢字・ひらがな・カタカナ）の一致も
   加わり、候補にも同じ方式（前方一致／部分一致）が効く（下記「migemo」）
-- **大文字小文字**: 区別しない（クエリとファイル名をともに小文字に変換して比較）
+- **大文字小文字**: 区別しない（クエリとファイル名をともに NFC 正規化したうえで小文字化して比較する。`migemo::normalize_for_match`。分解済みの濁点などは合成されて照合される）
 - **正規表現には対応しない。** 正規表現（`m/…/`）は即時フィルター（`/`）と検索（`S`）の名前部で
   使える（#1444）が、インクリメンタルサーチは `IncrementalMatcher` の前方一致／部分一致＋migemo のまま
   変わらない。
@@ -96,7 +96,12 @@
 
 ### ステータスバー表示
 
-検索中はステータスバーに `Search: [クエリ]` の形式で現在のクエリが表示される。検索モード終了時は通常の表示（アイテム数等）に戻る。
+検索中はステータスバー Part 0 に現在のクエリが表示される。文言はメッセージ ID `status-search`
+（ja: `検索: {$query}` / en: `Search: {$query}`）。一致方式が部分一致、またはマークだけを対象に
+しているときは、その旨のタグを足した `status-search-tagged`（ja: `検索 [{$tags}]: {$query}` /
+en: `Search [{$tags}]: {$query}`）になる。タグは `status-search-tag-substring`（ja: 部分一致 /
+en: substring）と `status-search-tag-marked`（ja: マークのみ / en: marked only）で、両方のときは
+`status-search-tag-separator`（ja: `・` / en: `, `）でつなぐ（`SearchController::search_status_text`）。検索モード終了時は通常の表示（アイテム数等）に戻る。
 
 - **検索中はずっとクエリを出す**（#2315）。一致項目へカーソルが動いたときの選択変更通知、ディスク容量の問い合わせ完了、バックグラウンドジョブの完了、言語変更など、打鍵と無関係な経路から状態バーが書き直されてもクエリ表示のまま。検索中に `Shift+↓` などで選択を動かしても、選択件数ではなくクエリを出す（件数表示は検索の終了で戻る）。処理中の件数表示（`status-processing`）より優先する。
 - 実装: 状態バー Part 0 の合成（`StatusUiController::status_part0_text`）が、検索中なら `SearchController::search_status_text` を返す。サーチ側は直接書かず `update_status_info` を呼び、`end_search` も自分で `update_status_info` を呼んで件数表示へ戻す（詳細は [status_bar.md](../ui/status_bar.md)「インクリメンタルサーチ中の表示」）。
