@@ -1192,6 +1192,7 @@ mod tests {
         descended: HashMap<PathBuf, DescendedPlacement>,
     ) -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items,
             clean: true,

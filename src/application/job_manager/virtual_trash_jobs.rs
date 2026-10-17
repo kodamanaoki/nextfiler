@@ -1,0 +1,475 @@
+//! 仮想ごみ箱（#1434）の退避と復元。
+//!
+//! ごみ箱の無い保存先（[`WritableFileSystem::supports_virtual_trash`] が真の項目）の通常削除を、
+//! ローカルの退避フォルダーへの**移動**に置き換える。移動そのものは [`MoveJob`] に任せる——
+//! FS 跨ぎは「コピー → 運べた分だけ出所を削除」、ローカルどうしはシェルの移動で、部分失敗・
+//! 照合（#2621）・出所が残った項目の扱いは移動と同じ規約に乗る。ここが持つのは
+//! **退避単位の器**（名前・マニフェスト・期限切れの掃除）と、移動の実績を削除の実績へ
+//! 読み替えることだけ。
+//!
+//! # 退避単位の形
+//!
+//! ```text
+//! <root>\<YYYYMMDD-HHMMSS-xxxxxxxx>\manifest.toml
+//!                                  \0\<名前>     ← 元の親フォルダーごとに 1 つの番号
+//!                                  \1\<名前>
+//! ```
+//!
+//! 親ごとに番号を切るのは、検索結果のように**別の親の同じ名前**を 1 回で消せるから。番号は
+//! 移動の `rel_dir`（宛先の下に切るサブフォルダー）として渡すので、移動側は 1 行も変えない。
+//!
+//! # 何もしない側へ倒す規則
+//!
+//! - **上限を超えたら 1 件も動かさない**（[`AppError::VirtualTrashTooLarge`]）。測れなかった
+//!   ときも同じ——測れない木は、運ぶ途中でも同じ所で止まる。
+//! - **掃除で消すのは名前が退避単位の形のものだけ**（[`is_expired`]）。退避フォルダーに利用者が
+//!   置いた物は読めない名前なので残る。
+//! - 掃除の失敗は削除を止めない（ログだけ）。掃除は利用者が頼んだ操作ではない。
+//!
+//! [`WritableFileSystem::supports_virtual_trash`]: crate::domain::file_system::WritableFileSystem::supports_virtual_trash
+//! [`is_expired`]: crate::domain::virtual_trash::is_expired
+
+use super::file_op;
+use super::jobs::{CopyJob, FileJob, JobContext, MoveJob};
+use crate::domain::error::{AppError, summarize_names};
+use crate::domain::file_system::{FileSystem, FileType, TransferSource, VecSink};
+use crate::domain::fs_boundary_path::split_child;
+use crate::domain::virtual_trash::{
+    MANIFEST_FILE, Manifest, ManifestItem, VirtualTrashPolicy, entry_name, is_expired,
+};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+/// `FILE_ATTRIBUTE_REPARSE_POINT`。リンクの先は運ばない（移動はリンク自体を動かす）ので
+/// サイズにも数えない。
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+/// 退避の実績（[`trash_into_virtual`] が返す）。
+#[derive(Debug, Default)]
+pub(super) struct VirtualTrashOutcome {
+    /// 退避できた項目の `(元パス, 退避先のローカルパス)`。出所が消えたものだけ。
+    pub trashed: Vec<(PathBuf, PathBuf)>,
+}
+
+/// `paths`（すべて `fs` の項目で、仮想ごみ箱の対象）を退避単位へ移す。
+///
+/// 実績は成否に関わらず返す（削除ジョブの規約。途中で失敗しても運べた分は出所から消えている）。
+pub(super) fn trash_into_virtual(
+    ctx: &JobContext,
+    policy: &VirtualTrashPolicy,
+    fs: &Arc<dyn FileSystem>,
+    paths: &[PathBuf],
+    names: &[String],
+    hwnd: Option<isize>,
+) -> (VirtualTrashOutcome, Result<(), AppError>) {
+    let none = VirtualTrashOutcome::default();
+    // 1. 上限。**何かを動かす前に**測る。
+    match measure_within(fs.as_ref(), paths, policy.max_bytes, ctx) {
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                none,
+                Err(AppError::VirtualTrashTooLarge {
+                    names: summarize_names(names.iter()),
+                    limit: format!("{} MiB", policy.max_bytes / (1024 * 1024)),
+                }),
+            );
+        }
+        Err(e) => return (none, Err(e)),
+    }
+
+    // 2. 期限切れの掃除。器を作る前に済ませる（今回の退避単位を巻き込まない）。
+    purge_expired(policy, std::time::SystemTime::now());
+
+    // 3. 退避単位の器とマニフェスト。
+    let (entry, items) = match prepare_entry(policy, fs.as_ref(), paths, names) {
+        Ok(v) => v,
+        Err(e) => return (none, Err(e)),
+    };
+
+    // 4. 移動。出所 FS の項目を、親ごとの番号フォルダーへ。
+    let sources: Vec<TransferSource> = paths
+        .iter()
+        .zip(names)
+        .zip(&items)
+        .flat_map(|((path, name), item)| {
+            TransferSource::all_from(vec![path.clone()], vec![name.clone()], fs)
+                .into_iter()
+                .map(|s| s.with_rel_segments(vec![item.group.to_string()]))
+        })
+        .collect();
+    let job = MoveJob {
+        items: sources,
+        dest: entry.clone(),
+        dest_fs: policy.local_fs.clone(),
+        hwnd,
+        // 退避先はローカルの私物フォルダーなので、権限は OS の既定のまま。
+        acl: Default::default(),
+        // 戻したときに元の日時で戻るよう、作り直したフォルダーの日時も揃える。
+        preserve_dir_timestamps: true,
+        // 新しい器へ運ぶので衝突は起きない。起きたら確認する側へ倒す。
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        verify: policy.verify,
+    };
+    let result = job.execute(ctx);
+    let info = ctx.transfer_undo.borrow_mut().take();
+    // 運ばれなかった項目の一覧は移動の画面の語彙なので、削除の完了通知へは載せない。
+    // 失敗は `result` が運ぶ。
+    ctx.transfer_report.borrow_mut().take();
+
+    let mut outcome = VirtualTrashOutcome::default();
+    if let Some(info) = info {
+        for (src, dest) in &info.items {
+            if info.is_source_retained(fs.as_ref(), src) {
+                // 出所の削除に失敗した（コピーだけ残った）。退避先の複製は要らない。
+                discard_local(policy, std::slice::from_ref(dest));
+                continue;
+            }
+            // 実績の出所は**投入した綴り**へ戻して載せる。ローカルのシェル転送は正規化した
+            // 綴りで返すので、そのままだと記録（`build_delete_record`）が投入項目と突き合わない。
+            match submitted_spelling(paths, src) {
+                Some(path) => outcome.trashed.push((path.clone(), dest.clone())),
+                None => log::warn!(
+                    "仮想ごみ箱: 投入していない出所の実績を無視: {}",
+                    src.display()
+                ),
+            }
+        }
+    }
+    if outcome.trashed.is_empty() {
+        // 1 件も退避できなかった器（途中まで書いた残骸ごと）は残さない。
+        discard_local(policy, std::slice::from_ref(&entry));
+    }
+    (outcome, result)
+}
+
+/// 実績の出所 `src` に当たる投入時の綴り。
+fn submitted_spelling<'a>(paths: &'a [PathBuf], src: &Path) -> Option<&'a PathBuf> {
+    paths.iter().find(|p| same_path(p, src))
+}
+
+/// 綴りの正規化を通して同じパスか（転送の実績どうしの比較と同じ規則）。
+fn same_path(a: &Path, b: &Path) -> bool {
+    let normalize = crate::domain::virtual_path::normalize_path_buf;
+    normalize(a) == normalize(b)
+}
+
+/// `paths` の合計サイズが `limit` 以下か。超えた時点で走査をやめて `false`。
+fn measure_within(
+    fs: &dyn FileSystem,
+    paths: &[PathBuf],
+    limit: u64,
+    ctx: &JobContext,
+) -> Result<bool, AppError> {
+    let mut total: u64 = 0;
+    let mut pending: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        let item = fs.get_item(path)?;
+        if is_descendable(item.file_type, item.attributes) {
+            pending.push(path.clone());
+        } else {
+            total = total.saturating_add(item.size);
+        }
+        if total > limit {
+            return Ok(false);
+        }
+    }
+    while let Some(dir) = pending.pop() {
+        if ctx.cancellation_token.load(Ordering::Relaxed) {
+            return Err(AppError::OperationCancelled);
+        }
+        let mut sink = VecSink::default();
+        fs.list_directory(&dir, &mut sink, Some(ctx.cancellation_token))?;
+        for child in sink.items {
+            match child.file_type {
+                FileType::ParentDir => {}
+                t if is_descendable(t, child.attributes) => pending.push(child.path),
+                _ => total = total.saturating_add(child.size),
+            }
+            if total > limit {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// 降りて中身を数えるフォルダーか（リンクは降りない）。
+fn is_descendable(file_type: FileType, attributes: u32) -> bool {
+    file_type == FileType::Directory && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+}
+
+/// 退避単位の器を作り、マニフェストを書く。戻り値は器のパスと項目ごとのマニフェスト行
+/// （`paths` と同順）。
+fn prepare_entry(
+    policy: &VirtualTrashPolicy,
+    fs: &dyn FileSystem,
+    paths: &[PathBuf],
+    names: &[String],
+) -> Result<(PathBuf, Vec<ManifestItem>), AppError> {
+    let local = policy.local_fs.as_writable().ok_or(AppError::Unsupported)?;
+    if !policy.local_fs.exists(&policy.root) {
+        let (parent, name) = split_child(&policy.root);
+        local.create_dir(&parent, &name, None)?;
+    }
+    let nonce: u32 = rand::random();
+    let entry = local.create_dir(
+        &policy.root,
+        &entry_name(std::time::SystemTime::now(), nonce),
+        None,
+    )?;
+
+    // 親ごとの番号。出現順に振る。
+    let mut parents: Vec<PathBuf> = Vec::new();
+    let items: Vec<ManifestItem> = paths
+        .iter()
+        .zip(names)
+        .map(|(path, name)| {
+            let (parent, _) = split_child(path);
+            let group = match parents.iter().position(|p| *p == parent) {
+                Some(i) => i,
+                None => {
+                    parents.push(parent);
+                    parents.len() - 1
+                }
+            };
+            ManifestItem {
+                group: group as u32,
+                original: path.to_string_lossy().into_owned(),
+                name: name.clone(),
+            }
+        })
+        .collect();
+    let manifest = Manifest {
+        deleted_at: chrono::Utc::now().to_rfc3339(),
+        // 元の場所の表示用（接続先の URL 等）。持たない FS では空——項目ごとの元パスは
+        // `items` が持つ。
+        source: paths
+            .first()
+            .and_then(|p| fs.filesystem_location(p))
+            .map(|l| l.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        items: items.clone(),
+    };
+    let text = manifest.to_toml()?;
+    let mut w = local.open_write(&entry.join(MANIFEST_FILE), None, None, None)?;
+    std::io::Write::write_all(&mut w, text.as_bytes())?;
+    Ok((entry, items))
+}
+
+/// 保持期限を過ぎた退避単位を恒久削除する。失敗はログだけ。
+pub(super) fn purge_expired(policy: &VirtualTrashPolicy, now: std::time::SystemTime) {
+    if policy.retention_days == 0 || !policy.local_fs.exists(&policy.root) {
+        return;
+    }
+    let mut sink = VecSink::default();
+    if let Err(e) = policy
+        .local_fs
+        .list_directory(&policy.root, &mut sink, None)
+    {
+        log::warn!("仮想ごみ箱: 一覧に失敗したので掃除しない: {e}");
+        return;
+    }
+    let expired: Vec<PathBuf> = sink
+        .items
+        .into_iter()
+        .filter(|i| i.file_type == FileType::Directory)
+        .filter(|i| is_expired(&i.name, now, policy.retention_days))
+        .map(|i| i.path)
+        .collect();
+    discard_local(policy, &expired);
+}
+
+/// 退避フォルダーの中の物を恒久削除する。失敗はログだけ。
+fn discard_local(policy: &VirtualTrashPolicy, paths: &[PathBuf]) {
+    discard(&policy.local_fs, paths);
+}
+
+/// [`discard_local`] の本体（方針を持たない復元ジョブからも呼ぶ）。
+fn discard(local_fs: &Arc<dyn FileSystem>, paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let Some(local) = local_fs.as_writable() else {
+        return;
+    };
+    if let Err(e) = local.delete_items_permanently(paths, None, None, None, None) {
+        log::warn!("仮想ごみ箱: 片付けに失敗: {e}");
+    }
+}
+
+/// 仮想ごみ箱へ退避した項目を元の場所へ戻すジョブ（削除の Undo。#1434）。
+///
+/// 同じ削除にシェルのごみ箱へ送った項目が混ざっていれば（1 つのローカル FS の中で固定ディスクと
+/// 共有フォルダーを同時に消したとき）、そちらは `shell_paths` で受けて `restore_items` へ回す
+/// ——取り消しは 1 回の操作で 1 本のジョブにする（`Z` 1 回で両方が戻る）。
+///
+/// 戻しは元の親ごとに [`CopyJob`] でコピーし、着いた分の退避先を**自分で恒久削除**する。
+/// 移動にしないのは、FS 跨ぎの移動が出所（退避フォルダー）を `delete_items_partial`＝シェルの
+/// ごみ箱送りで消すから——戻した物の複製が OS のごみ箱に溜まり、「削除した覚えのない物」に見える。
+/// **無人モードは効かせない**（取り消しが 2 度目の破壊にならないように。移動の Undo と同じ）。
+/// 衝突でスキップした項目は退避先に残る。戻せた分は `TransferUndoInfo::items` に
+/// `(元パス, 退避先)` で載る。
+pub struct RestoreVirtualTrashJob {
+    /// `(元パス, 退避先のローカルパス)`。
+    pub items: Vec<(PathBuf, PathBuf)>,
+    /// 元の場所の FS。
+    pub fs: Arc<dyn FileSystem>,
+    /// 退避先の FS（ローカル）。
+    pub local_fs: Arc<dyn FileSystem>,
+    /// 同じ削除でシェルのごみ箱へ送った項目のごみ箱内パス。
+    pub shell_paths: Vec<PathBuf>,
+    pub hwnd: Option<isize>,
+}
+
+impl FileJob for RestoreVirtualTrashJob {
+    fn op_type(&self) -> usize {
+        file_op::RESTORE_ITEMS
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let mut changed_any = false;
+        let mut first_err: Option<AppError> = None;
+        if !self.shell_paths.is_empty() {
+            match self.fs.as_shell_actionable() {
+                Some(s) => {
+                    let (outcome, res) = s.restore_items(&self.shell_paths, self.hwnd);
+                    changed_any |= outcome.restored_any;
+                    if let Err(e) = res {
+                        first_err.get_or_insert(e);
+                    }
+                }
+                None => {
+                    first_err.get_or_insert(AppError::Unsupported);
+                }
+            }
+        }
+
+        // 元の親ごとに束ねる（出現順）。
+        let mut groups: Vec<(PathBuf, Vec<&(PathBuf, PathBuf)>)> = Vec::new();
+        for pair in &self.items {
+            let (parent, _) = split_child(&pair.0);
+            match groups.iter_mut().find(|(p, _)| *p == parent) {
+                Some((_, v)) => v.push(pair),
+                None => groups.push((parent, vec![pair])),
+            }
+        }
+
+        let mut restored: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (parent, pairs) in groups {
+            if ctx.cancellation_token.load(Ordering::Relaxed) {
+                first_err.get_or_insert(AppError::OperationCancelled);
+                break;
+            }
+            let sources: Vec<TransferSource> = pairs
+                .iter()
+                .flat_map(|(orig, trash)| {
+                    let (_, name) = split_child(orig);
+                    TransferSource::all_from(
+                        vec![trash.clone()],
+                        vec![name.clone()],
+                        &self.local_fs,
+                    )
+                    .into_iter()
+                    .map(move |s| s.with_dest_name(Some(name.clone())))
+                })
+                .collect();
+            let job = CopyJob {
+                items: sources,
+                dest: parent,
+                dest_fs: self.fs.clone(),
+                hwnd: self.hwnd,
+                acl: Default::default(),
+                preserve_dir_timestamps: true,
+                unattended: None,
+                timestamp_tolerance: Default::default(),
+                verify: false,
+            };
+            let res = job.execute(ctx);
+            ctx.transfer_report.borrow_mut().take();
+            let mut landed: Vec<PathBuf> = Vec::new();
+            if let Some(info) = ctx.transfer_undo.borrow_mut().take() {
+                // 既存物へ着地した項目（上書き・結合）は「戻した」と言えない——利用者の物と
+                // 混ざっている。退避先も消さずに残す。
+                for (trash, _dest) in &info.items {
+                    if info.overwritten.iter().any(|o| o == trash) {
+                        continue;
+                    }
+                    if let Some((orig, _)) = pairs.iter().find(|(_, t)| same_path(t, trash)) {
+                        restored.push((orig.clone(), trash.clone()));
+                        landed.push(trash.clone());
+                    }
+                }
+            }
+            discard(&self.local_fs, &landed);
+            if let Err(e) = res {
+                first_err.get_or_insert(e);
+                if matches!(first_err, Some(AppError::OperationCancelled)) {
+                    break;
+                }
+            }
+        }
+        changed_any |= !restored.is_empty();
+
+        remove_emptied_entries(&self.local_fs, &restored);
+
+        *ctx.transfer_undo.borrow_mut() = Some(super::TransferUndoInfo {
+            items: restored,
+            clean: true,
+            changed_any,
+            ..Default::default()
+        });
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+/// 戻し終えて空になった退避単位を片付ける。番号フォルダーが全部空なら器ごと消す
+/// （残るのはマニフェストだけ）。1 件でも残っていれば触らない。
+fn remove_emptied_entries(local_fs: &Arc<dyn FileSystem>, restored: &[(PathBuf, PathBuf)]) {
+    let Some(local) = local_fs.as_writable() else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for (_, trash) in restored {
+        if let Some(entry) = trash.parent().and_then(Path::parent)
+            && !entries.iter().any(|e| e == entry)
+        {
+            entries.push(entry.to_path_buf());
+        }
+    }
+    for entry in entries {
+        if entry_is_empty(local_fs.as_ref(), &entry)
+            && let Err(e) = local.delete_items_permanently(&[entry.clone()], None, None, None, None)
+        {
+            log::warn!(
+                "仮想ごみ箱: 空の退避単位を消せない: {}: {e}",
+                entry.display()
+            );
+        }
+    }
+}
+
+/// 退避単位にマニフェスト以外の実体が残っていないか（番号フォルダーはすべて空）。
+fn entry_is_empty(fs: &dyn FileSystem, entry: &Path) -> bool {
+    let mut sink = VecSink::default();
+    if fs.list_directory(entry, &mut sink, None).is_err() {
+        return false;
+    }
+    sink.items.iter().all(|i| match i.file_type {
+        FileType::ParentDir => true,
+        FileType::Directory => {
+            let mut inner = VecSink::default();
+            fs.list_directory(&i.path, &mut inner, None).is_ok()
+                && inner
+                    .items
+                    .iter()
+                    .all(|c| c.file_type == FileType::ParentDir)
+        }
+        _ => i.name.eq_ignore_ascii_case(MANIFEST_FILE),
+    })
+}

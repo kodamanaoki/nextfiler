@@ -38,6 +38,8 @@ pub struct MockFileSystem {
     /// `create_file` が排他的な新規作成だと宣言するか（#1391）。既定は `true`（ローカル FS 相当）。
     /// SFTP / クラウド相当（既存を上書きする作成）を再現したいテストは `set_exclusive_create_support(false)`。
     pub exclusive_create_supported: Arc<Mutex<bool>>,
+    /// 仮想ごみ箱（#1434）の対象だと宣言するか。既定は `false`（既定実装と同じ）。
+    pub virtual_trash_supported: Arc<Mutex<bool>>,
     /// ごみ箱へ送れないと宣言するパス（#1706）。既定は空＝全部送れる。
     ///
     /// **名前の形から自分で判定させない。** 判定そのものは実 FS
@@ -445,6 +447,7 @@ impl MockFileSystem {
             calls: Arc::new(Mutex::new(Vec::new())),
             should_fail: Arc::new(Mutex::new(false)),
             permanent_delete_supported: Arc::new(Mutex::new(true)),
+            virtual_trash_supported: Arc::new(Mutex::new(false)),
             exclusive_create_supported: Arc::new(Mutex::new(true)),
             untrashable_paths: Arc::new(Mutex::new(Vec::new())),
             unknown_presence: Arc::new(Mutex::new(Vec::new())),
@@ -737,6 +740,11 @@ impl MockFileSystem {
     /// 恒久削除の対応可否を切り替える（#862）。
     pub fn set_permanent_delete_support(&self, supported: bool) {
         *self.permanent_delete_supported.lock().unwrap() = supported;
+    }
+
+    /// 仮想ごみ箱（#1434）の対象かを切り替える。
+    pub fn set_virtual_trash_support(&self, supported: bool) {
+        *self.virtual_trash_supported.lock().unwrap() = supported;
     }
 
     /// 排他的な新規作成の対応可否を切り替える（#1391）。
@@ -1750,6 +1758,10 @@ impl WritableFileSystem for MockFileSystem {
 
     fn supports_exclusive_create(&self) -> bool {
         *self.exclusive_create_supported.lock().unwrap()
+    }
+
+    fn supports_virtual_trash(&self, _path: &Path) -> bool {
+        *self.virtual_trash_supported.lock().unwrap()
     }
 
     fn can_move_to_trash(&self, path: &Path) -> bool {

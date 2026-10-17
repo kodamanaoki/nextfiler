@@ -5111,6 +5111,7 @@ mod tests {
     /// 実績（実際に改名できた対）を載せた完了通知。
     fn renamed_info(n: u32, clean: bool) -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: (1..=n)
                 .map(|i| {
@@ -5985,6 +5986,7 @@ mod tests {
         // ローカル FS の通常の削除では同じ集合になる）。
         let deleted: Vec<&str> = captured.iter().map(|(src, _)| *src).collect();
         TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: captured
                 .iter()
@@ -6010,6 +6012,7 @@ mod tests {
     /// 消えた同一性だけを載せる。`deleted` が空なら「何かは消えたがどれとは言えない」。
     fn delete_info_without_material(deleted: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
             deleted_paths: deleted.iter().map(PathBuf::from).collect(),
@@ -6220,6 +6223,7 @@ mod tests {
         );
         // グループ 1（ローカル）は消せた。グループ 2（クラウド）で失敗＝ジョブは Err。
         let info = TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\a.txt"),
@@ -6277,6 +6281,7 @@ mod tests {
         );
         // グループ 1（クラウド）は消せたが捕捉非対応で実績は空。グループ 2 で失敗。
         let info = TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
             clean: false,
@@ -6371,6 +6376,7 @@ mod tests {
             }),
         );
         let info = TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
             clean: false,
@@ -6433,6 +6439,7 @@ mod tests {
         let id = JobId::from_raw(30);
         s.pending.insert(id, JobHistoryContext::Redo(stale.into()));
         let fresh = TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\a.txt"),
@@ -6483,6 +6490,7 @@ mod tests {
             }),
         );
         let info = TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\a.txt"),
@@ -6610,6 +6618,7 @@ mod tests {
         state.ui.undo.redo_stack.push(opaque().into());
 
         let changed_any = |changed_any: bool| TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
             clean: false,
@@ -6686,6 +6695,7 @@ mod tests {
             crate::application::job_manager::file_op::DELETE_ITEMS,
             true,
             Some(TransferUndoInfo {
+                virtual_trashed: Vec::new(),
                 links: Default::default(),
                 items: vec![(
                     PathBuf::from("C:\\a.txt"),
@@ -6769,6 +6779,7 @@ mod tests {
     /// 復元の完了通知に載せる `TransferUndoInfo`（材料は持たず、運ぶのは実変更の印だけ）。
     fn restore_info(restored_any: bool) -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
             clean: false,
@@ -6951,6 +6962,7 @@ mod tests {
 
     fn clean_info() -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\src\\a.txt"),
@@ -8065,6 +8077,7 @@ mod tests {
     /// 失うため非 clean かつ Undo 対象外になる。#544 の部分失敗テストでも使う。
     fn overwrite_info() -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\src\\a.txt"),
@@ -8195,6 +8208,7 @@ mod tests {
         let cloud_src: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let local_dest: Arc<dyn FileSystem> = local_fs();
         let info = TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
                 PathBuf::from("gdrive://file_a"),
@@ -9032,6 +9046,7 @@ mod tests {
 
     fn create_dirs_undo_info(roots: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             // 先頭の根は項目 `a\x` に属し、残りは根自身をキーにする（`(項目のキー, 根)`）。
             items: roots
@@ -9231,6 +9246,7 @@ mod tests {
         };
         // 実績は b だけ（a は異常名などで作れなかった）。
         let undo_info = TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\dir\\b.txt"),
@@ -10279,6 +10295,7 @@ mod tests {
 
     fn link_undo_info(items: Vec<(&str, &str)>, clean: bool, overwrote: bool) -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: items
                 .into_iter()
@@ -13535,6 +13552,7 @@ mod tests {
     /// 全件適用できたときの実績（`TransferUndoInfo`）。一括変更は `(path, path)` 対で運ぶ。
     fn applied_info(paths: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: paths
                 .iter()
@@ -13832,6 +13850,7 @@ mod tests {
     /// ジョブが載せた `(親ディレクトリ, 生成物の実パス)` の実績。
     fn created_info(created: &str) -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(PathBuf::from("C:\\dir"), PathBuf::from(created))],
             clean: true,
@@ -13887,6 +13906,7 @@ mod tests {
                 base_name: "New File".to_string(),
             },
             Some(TransferUndoInfo {
+                virtual_trashed: Vec::new(),
                 links: Default::default(),
                 items: vec![(PathBuf::from("box://0"), PathBuf::from("box://12345"))],
                 clean: true,

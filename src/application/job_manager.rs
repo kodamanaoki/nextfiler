@@ -25,6 +25,7 @@ pub(crate) use jobs::create_dirs_entry_key;
 mod scheduler;
 mod text_convert_jobs;
 mod transfer_timestamps;
+mod virtual_trash_jobs;
 pub use checksum_jobs::{CreateChecksumJob, VerifyChecksumJob};
 pub use diff_fetch::{DiffFetchJob, DiffFetchTarget, FetchPurpose};
 pub use edit_write_back::EditWriteBackJob;
@@ -564,6 +565,11 @@ pub struct TransferUndoInfo {
     /// **控えめであること**が枠の役目。名指しできないだけで消えたものは
     /// [`changed_any`](Self::changed_any) が拾うので、迷ったらここへは載せない。
     pub deleted_paths: Vec<PathBuf>,
+    /// 仮想ごみ箱（#1434）へ退避したトップレベル項目の `(元パス, 退避先のローカルパス)`。
+    /// 削除ジョブだけが埋める。[`items`](Self::items)（シェルのごみ箱内パス）と枠を分けるのは
+    /// 戻し方が違うから——あちらは `undelete`、こちらは退避先からの戻し転送。同じ枠に混ぜると、
+    /// 記録が 1 つの削除のどちらの材料かを項目ごとに見分けられない。
+    pub virtual_trashed: Vec<(PathBuf, PathBuf)>,
 }
 
 impl TransferUndoInfo {
@@ -1123,6 +1129,10 @@ pub struct JobManager {
     /// ジョブには遡らない。ディスパッチャ側で読むと、前のジョブのキー解決でディスパッチャが
     /// 止まっている間に投入した分が、切り替え後のモードで解かれる（PR#2072 レビュー P2）。
     parallel_transfers: AtomicBool,
+    /// 仮想ごみ箱の方針（#1434）。`None` は無効（ごみ箱の無い保存先の削除は恒久のまま）。
+    /// [`parallel_transfers`](Self::parallel_transfers) と同じく **投入の瞬間に読んで**
+    /// 削除ジョブへ同梱する——切り替えは以後の削除から効く。
+    virtual_trash: std::sync::Mutex<Option<crate::domain::virtual_trash::VirtualTrashPolicy>>,
     cancellation_tokens: CancellationTokenStore,
     next_id: AtomicU64,
     registry: JobRegistry,
@@ -1245,6 +1255,7 @@ impl JobManager {
             sender,
             _dispatcher_thread: Some(thread_handle),
             parallel_transfers: AtomicBool::new(false),
+            virtual_trash: std::sync::Mutex::new(None),
             cancellation_tokens,
             next_id: AtomicU64::new(1),
             registry,
@@ -1273,6 +1284,23 @@ impl JobManager {
     /// 利用者だけが選ぶ。
     pub fn set_parallel_transfers(&self, enabled: bool) {
         self.parallel_transfers.store(enabled, Ordering::Relaxed);
+    }
+
+    /// 仮想ごみ箱の方針を差し替える（#1434）。起動時と設定変更時に presentation 側が流し込む。
+    /// `None` で無効。
+    pub fn set_virtual_trash(
+        &self,
+        policy: Option<crate::domain::virtual_trash::VirtualTrashPolicy>,
+    ) {
+        *self.virtual_trash.lock().unwrap_or_else(|e| e.into_inner()) = policy;
+    }
+
+    /// [`set_virtual_trash`](Self::set_virtual_trash) の現在値。
+    pub fn virtual_trash(&self) -> Option<crate::domain::virtual_trash::VirtualTrashPolicy> {
+        self.virtual_trash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// [`set_parallel_transfers`](Self::set_parallel_transfers) の現在値。
@@ -1663,7 +1691,35 @@ impl JobManager {
             items,
             hwnd: hwnd.map(|h| h.0),
             permanent,
+            // 恒久削除には効かない（`DeleteJob::virtual_trash`）。載せておいても読まれないが、
+            // 「この削除は退避しうるか」を投入の時点で読めるようにしておく。
+            virtual_trash: (!permanent).then(|| self.virtual_trash()).flatten(),
         })))
+    }
+
+    /// 仮想ごみ箱からの戻しを投入する（削除の Undo。#1434）。`items` は `(元パス, 退避先)`、
+    /// `shell_paths` は同じ削除でシェルのごみ箱へ送った項目のごみ箱内パス。両方空なら投入せず
+    /// `None`。
+    pub fn request_restore_virtual_trash(
+        &self,
+        items: Vec<(PathBuf, PathBuf)>,
+        shell_paths: Vec<PathBuf>,
+        fs: Arc<dyn FileSystem>,
+        local_fs: Arc<dyn FileSystem>,
+        hwnd: Option<WindowHandle>,
+    ) -> Option<JobId> {
+        if items.is_empty() && shell_paths.is_empty() {
+            return None;
+        }
+        Some(
+            self.submit(Box::new(virtual_trash_jobs::RestoreVirtualTrashJob {
+                items,
+                fs,
+                local_fs,
+                shell_paths,
+                hwnd: hwnd.map(|h| h.0),
+            })),
+        )
     }
 
     /// リンク作成の Undo（作ったリンクをごみ箱へ送る）を投入する（#2369）。
