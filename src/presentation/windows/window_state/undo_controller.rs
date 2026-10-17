@@ -748,6 +748,7 @@ fn split_create_files(entry: &HistoryEntry, is_done: impl Fn(&Path) -> bool) -> 
         return HistoryOutcome::Whole;
     }
     let part = |created, tag_changes| HistoryEntry {
+        meta: entry.meta,
         record: OperationRecord::CreateFiles {
             fs: fs.clone(),
             parent: parent.clone(),

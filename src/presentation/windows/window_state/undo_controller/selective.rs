@@ -34,6 +34,7 @@ impl OperationRecord {
             OperationRecord::Move { .. } => file_op::MOVE_ITEMS,
             OperationRecord::Duplicate { .. } => file_op::DUPLICATE_ITEM,
             OperationRecord::CreateDirs { .. } => file_op::CREATE_DIRS,
+            OperationRecord::CreateFiles { .. } => file_op::CREATE_FILES_FROM_TEMPLATE,
             OperationRecord::Shortcut { .. } => file_op::CREATE_SHORTCUTS,
             OperationRecord::Link { .. } => file_op::CREATE_LINKS,
             OperationRecord::BatchRename { .. } => file_op::BATCH_RENAME,
@@ -67,6 +68,9 @@ impl OperationRecord {
             }
             OperationRecord::CreateDirs { created_roots, .. } => {
                 created_roots.iter().map(|p| p.as_path()).collect()
+            }
+            OperationRecord::CreateFiles { created, .. } => {
+                created.iter().map(|p| p.as_path()).collect()
             }
             OperationRecord::Shortcut { items, .. } => {
                 items.iter().map(|(_, lnk)| lnk.as_path()).collect()
@@ -106,6 +110,7 @@ impl OperationRecord {
             | OperationRecord::Delete { fs, .. }
             | OperationRecord::Duplicate { fs, .. }
             | OperationRecord::CreateDirs { fs, .. }
+            | OperationRecord::CreateFiles { fs, .. }
             | OperationRecord::Shortcut { fs, .. }
             | OperationRecord::Link { fs, .. }
             | OperationRecord::BatchRename { fs, .. }
