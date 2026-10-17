@@ -16,6 +16,7 @@ pub struct RegisteredFolder {
     pub path: String,           // ローカルパス または クラウド URL
     pub label: Option<String>,  // 表示ラベル（None なら path から導出）
     pub cascade: bool,          // #1359: カスケード宛先メニューで階層サブメニューとして展開する（既定 false）
+    pub alias: Option<String>,  // #1461: アドレス欄・移動先ダイアログで `/名前` と打って開くための別名（None なら無し）
 }
 ```
 
@@ -24,6 +25,10 @@ pub struct RegisteredFolder {
 | `path` | `String` | （必須） | 常に出力 |
 | `label` | `Option<String>` | `None` | `None` なら省略 |
 | `cascade` | `bool` | `false` | `false` なら省略（`true` のときだけ `cascade = true`） |
+| `alias` | `Option<String>` | `None` | `None` なら省略（キーごと出さない） |
+
+- `alias`（#1461）は `/alias` で開くための別名。綴りの規則・重複の扱い・解決順（内蔵フォルダー名より
+  優先）は [アドレスバー仕様 §12](../ui/address_bar.md#12-フォルダーエイリアス1461) を参照。
 
 - `path` を欠く（または空白だけの）エントリは読み込み時に**そのエントリだけ**が捨てられる（#1289）。
   設定ファイル全体や他のエントリは巻き添えにならない。詳細は
@@ -46,6 +51,7 @@ registered_folders = [
     { path = "C:\\Users\\user\\Documents", label = "ドキュメント" },
     { path = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents", label = "Team" },
     { path = "D:\\Archive" },  # label は None のため省略される
+    { path = "D:\\Work\\docs", alias = "docs" },  # アドレス欄で /docs と打つとここへ移動する
 ]
 ```
 
@@ -80,6 +86,7 @@ pub struct RegisteredFolderManager {
 | `get()` | 全登録フォルダーのリストを取得（複製） |
 | `remove(path)` | 指定パスを削除（無ければ何もしない） |
 | `rename(path, label)` | 指定パスのラベルを変更（`None` で削除） |
+| `set_alias(index, alias)` | 指定インデックスのエイリアス（#1461）を設定。`None`・空白だけで解除。使えない綴り（`AliasRejection::Invalid`）と、大文字小文字を無視した他の行との重複（`Duplicate`）は拒否する。内蔵フォルダー名と同名は許可（ユーザー定義が優先＝上書き）。範囲外は何もしない |
 | `move_up(index)` / `move_down(index)` | 並び順を 1 つ上/下へ入れ替え |
 | `load_state(...)` | 設定から状態をロードし、既存内容を置き換え |
 | `to_vec()` | 現在の状態を `Vec<RegisteredFolder>` で返す（設定保存用） |
@@ -173,6 +180,7 @@ CRUD・並べ替えする。
 | 削除 | 選択行を削除 |
 | 上へ / 下へ | 選択行の並び順を入れ替え |
 | 階層メニューで展開（チェック） | 選択行の `cascade` を切り替える（#1359）。未選択なら無効。展開する行は一覧の末尾に ` ▸` |
+| エイリアス（テキスト欄） | 選択行の `alias` を編集する（#1461）。未選択なら無効。打鍵ごとに `set_alias` で反映し、拒否されたときはバルーンで知らせて保存しない。フォーカスを外すと欄を保存値へ戻す。設定した行は一覧に ` /alias` を添える（` ▸` の手前） |
 
 OK 確定時に `config.registered_folders = manager.to_vec()` を設定へ反映し、設定リポジトリ経由で保存する。
 
@@ -181,4 +189,4 @@ OK 確定時に `config.registered_folders = manager.to_vec()` を設定へ反�
 ## 4. 関連ドキュメント
 
 - [キーボードショートカット](keyboard.md) — アドレスバーのキー操作
-- [アドレスバー UI 仕様](../ui/address_bar.md)
+- [アドレスバー UI 仕様](../ui/address_bar.md) — §12 にフォルダーエイリアス（`/alias`・`/$ラベル`・`~`、#1461）の展開規則

@@ -72,6 +72,7 @@ src/
 │   ├── item_model.rs              # リストビュー用アイテムモデル（ItemModel）
 │   ├── job_manager.rs             # ファイル操作ジョブの管理（JobManager）
 │   ├── job_manager/jobs.rs        # 操作ごとの FileJob 実装
+│   ├── location_alias.rs          # 場所入力のフォルダーエイリアス展開規則（`/名前` `/$ラベル` `~`、#1461）
 │   ├── job_manager_test/          # JobManager の各種テスト（クロスFS・競合解決等）
 │   ├── mark_pattern.rs            # パターンマークの入力書式（スイッチ）。正規表現の解析は NameMatcher へ委譲
 │   ├── navigator.rs               # ナビゲーションロジック本体
@@ -160,6 +161,7 @@ src/
 │   ├── chunk_uploader.rs          # 分割アップロード
 │   ├── upload_config.rs           # 分割アップロード設定
 │   ├── directory_watcher.rs       # ローカルフォルダーの外部変更監視
+│   ├── volume_labels.rs           # ローカルドライブのボリュームラベル列挙（`/$ラベル`、#1461）
 │   ├── http_client.rs             # HTTP クライアント共通基盤
 │   ├── graph_api_utils.rs         # Microsoft Graph API ユーティリティ
 │   ├── transfer_utils.rs          # クロスFS 転送ユーティリティ
@@ -266,6 +268,7 @@ src/
 │   ├── command_handler.rs         # コマンドハンドラー本体
 │   ├── command_registry.rs        # コマンドの単一レジストリ（メニュー/コマンドバー共用）
 │   ├── breadcrumb.rs              # パンくずセグメントの生成
+│   ├── location_alias_sources.rs  # フォルダーエイリアス展開へ実機の情報（登録一覧・既知フォルダー・ボリューム）を差し込む供給元
 │   ├── components.rs / dialogs.rs / keyboard.rs / windows.rs / itemviews.rs / panels.rs # モジュール定義
 │   ├── constants.rs               # 定数定義（レイアウト・タイマー等）
 │   ├── dark_mode.rs               # ダークモード判定・適用
@@ -384,6 +387,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `unique_name.rs`               | 生成物の一意名解決（`New File (2)` 等の採番、#541 / #774 / #1079）                                                                   |
 | `item_condition.rs` | 検索トークン文法を「名前部（`NameMatcher`）＋メタデータ部（`SearchMatcher`）」に分けて照合する（即時フィルター #1356・タグ自動付与ルール #1455・パターン一括マーク・ユーザーコマンドの `when` で共用。`content:` / `empty:` / `tag:` は落として報告。メタデータ条件は `parse_for_listing` で残し、一覧系は走査済みの値で #2572 / #2578、条件付き操作・保持スコープはジョブが 1 件ずつ読んで #2577 評価する） |
 | `mark_pattern.rs`              | パターンマーク（`G`）の入力書式（#1487）。スイッチ（`-D` / `-F` / `-U` / `-!` / `--`）を解析し、パターン本体は `NameMatcher`（`m/…/` の正規表現を含む、#1444）へ委譲する |
+| `location_alias.rs`            | アドレス欄・移動先ダイアログのフォルダーエイリアス（`/名前` `/$ラベル` `~`、#1461）を展開後の場所文字列へ変える純粋規則（`expand` / `is_valid_alias`）。登録一覧・既知フォルダー・ボリューム列挙は `AliasSources` トレイトで受け取り、infrastructure には依存しない（実体は presentation の `location_alias_sources.rs` が差し込む）。詳細: [`specs/ui/address_bar.md`](specs/ui/address_bar.md) §12 |
 | `registered_folder_manager.rs` | 登録フォルダー（ブックマーク）の管理。詳細: [`specs/operations/registered_folders.md`](specs/operations/registered_folders.md) |
 | `pinned_folder_manager.rs`     | 左ペイン「ピン留め」セクションのピン一覧の管理（#657。登録フォルダーとは独立）        |
 | `smb_connection_service.rs`    | SMB 接続のユースケース                                                                                                                |
@@ -482,6 +486,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `cert_tofu.rs`                              | TLS サーバー証明書の TOFU 検証と信頼済み証明書の永続化（FTPS / `davs://`） |
 | `chunk_uploader.rs` / `upload_config.rs`    | クラウド向け分割アップロード。詳細: [`specs/operations/chunk_upload.md`](specs/operations/chunk_upload.md) |
 | `directory_watcher.rs`                      | ローカルフォルダーの外部変更監視。監視ハンドルが `DirectoryWatch` を実装し、能力を公開する `WatchableFileSystem` 側は `LocalFileSystem` が実装する。詳細: [`architecture/directory_watcher.md`](architecture/directory_watcher.md) |
+| `volume_labels.rs`                          | ローカルドライブのボリュームラベル列挙（#1461、`/$ラベル`）。固定・リムーバブル・CD-ROM・RAM ディスクだけを `SEM_FAILCRITICALERRORS` の下で引き、ネットワークドライブ（ラベル取得が UI スレッドを数十秒止める）と `subst`（実体と同じラベルで重複する）は外す。詳細: [`specs/ui/address_bar.md`](specs/ui/address_bar.md) §12.2 |
 | `dos_device.rs`                             | ドライブ文字の割り当て（#1414、`subst` 相当）。`DefineDosDeviceW` / `QueryDosDeviceW` の薄い包みで、空き文字の判定・張る・外す・`subst` の実体の解釈を持つ。同じ文字への定義は積み重なるので、空きは張る直前に確かめ直し、外すときは現在の定義だけを完全一致で外す。即座に戻る（I/O をしない）ので UI スレッドから呼んでよい |
 | `network_drive.rs`                          | ネットワークドライブ（OS のネットワーク接続, #1378）。OS 標準の割り当てダイアログ（`WNetConnectionDialog1W`）・切断（`WNetCancelConnection2W`、`CONNECT_UPDATE_PROFILE` で永続割り当ても消す）・ドライブ文字の接続先の照会（`WNetGetConnectionW`。`local_filesystem::resource_key` の UNC 化もここを使う）。アプリ内の保存接続（`smb_filesystem` / #1329）には触れない |
 | `http_client.rs` / `graph_api_utils.rs`     | HTTP クライアントと Microsoft Graph API ユーティリティ       |
@@ -687,6 +692,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | --------------------- | ---------------------------- |
 | `command_handler.rs`    | コマンドハンドラー本体         |
 | `command_registry.rs`   | コマンドの単一レジストリ（#876）。メニューバーとコマンドバーが同じ定義を参照する |
+| `location_alias_sources.rs` | フォルダーエイリアス展開（#1461）の供給元 `AppAliasSources`。登録フォルダー（確定 1 回ぶんの写し）・既知フォルダー（`FOLDERID_Profile` 等。存在は確かめない）・ボリューム列挙（`infrastructure::volume_labels`）を `application::location_alias::AliasSources` の形で渡す。アドレス欄の Enter・移動先ダイアログ・パス補完の親の解決が共用する |
 | `breadcrumb.rs`         | `VirtualPath` をクリック可能な階層セグメントの列へ落とす（#676）。シェブロンのフライアウト項目（子フォルダー）の生成も持つ（#825） |
 | `key_event_filter.rs`   | キーイベントのフィルター処理 |
 | `keyboard_handler.rs`   | キーボードハンドラー統合       |
