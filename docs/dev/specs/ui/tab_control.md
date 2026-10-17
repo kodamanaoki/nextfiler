@@ -459,7 +459,7 @@ hover の面・警告色への寄せは出しません——押しても閉じ�
 
 ### 8.7 ホイール（#1257）
 
-`WM_MOUSEWHEEL` はフォーカスを持つ窓へ届く仕様ですが、**タブバーは `set_focus` を呼ばれる経路が無くフォーカスを持ちません**。バー側でハンドラーを書いても永久に届かないため、メッセージループ（`MainWindow::run`）が `tab_control::retarget_wheel` で宛先を振り替えます。
+`WM_MOUSEWHEEL` はフォーカスを持つ窓へ届く仕様ですが、**タブバーは `set_focus` を呼ばれる経路が無くフォーカスを持ちません**。バー側でハンドラーを書いても永久に届かないため、メッセージループ（`ui_thread.rs` の `run_message_loop`。#798）が `tab_control::retarget_wheel` で宛先を振り替えます。
 
 - 振り替えるのは **カーソル下がタブバー（`WindowFromPoint` の結果がクラス `NextFilerTabBar`）のときだけ**。全コントロールをホバー優先にすると、編集欄やコンボまで含めた既存の経路の意味が変わります（それは別の判断）
 - バー側の `handle_mouse_wheel` は `scroll::wheel_delta` で送り量と端数（`wheel_accum`）を出します

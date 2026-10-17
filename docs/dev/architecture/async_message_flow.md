@@ -56,7 +56,7 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
     `BreadcrumbContextMenuRequested`（#1714）で、子ウィンドウ起点だが投函する**——前者は親の
     処理がそのバーの状態を書き換えるため（同期にすると `wnd_proc` が握っている
     `&mut BreadcrumbState` の内側で同じ状態をもう一度可変借用することになる）、後者は親が
-    `TrackPopupMenu`（閉じるまで戻らないモーダルループ）を回すため。
+    ポップアップメニュー（閉じるまで戻らないモーダルループ。#853 以降は自前ポップアップ）を回すため。
   - [`send_key_event_via`] … `KeyboardStateProvider` 抽象経由で `KeyEvent` を同期送信（テスト可能化）。
     同じく `WM_APP_DISPATCH` の同期配送だが、モックへ差し替えられるよう [`send_app_message`] は経由しない。
 - 受信は `app_messages::handle` が [`from_lparam`] で所有権をちょうど 1 回だけ回収し、
@@ -111,7 +111,7 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 | `BreadcrumbEditRequested` | — | Send | パンくずの空白部クリック（#676）。編集モード（COMBOBOX）へ切り替える |
 | `DialogPathCompletion` | `DialogPathCompletionRequest` | Send | 移動先・宛先ダイアログ（`FileOperationDialog`）の入力欄からのサブフォルダー補完要求・取り消し（#2317）。ダイアログはモーダル中で主窓の状態を持たないため、開く側の借用ゼロの区間（#1940）から送る。列挙の投入はアドレスバーの補完（#1377）と同じ経路で行い、結果は `TreeExpandComplete` 経由で受け取ってから `WM_NF_PATH_COMPLETION_LISTING` でダイアログへ転送する |
 | `BreadcrumbFlyoutRequested` | `{ segment_index, x, y }` | Post | パンくずのシェブロン（`segment_index = Some(i)`）または「…」（`None`）の押下（#825）。親が子フォルダーを非同期に取り、`TreeExpandComplete` で戻ってからフライアウトを開く（「…」は手元のセグメント列で作れるため列挙なしで即開く）。**子ウィンドウ起点だが Post** ＝ 親の処理がバーの状態を書き換えるため、同期にすると `wnd_proc` の `&mut BreadcrumbState` と二重借用になる |
-| `BreadcrumbContextMenuRequested` | `{ segment_index, x, y }` | Post | パンくずセグメントの右クリック（#1714）。親がそのセグメントの指すフォルダーを対象にしたコンテキストメニュー（新しいタブ / もう一方のペイン）を開く。**子ウィンドウ起点だが Post** ＝ `TrackPopupMenu` は閉じるまで戻らないモーダルループで、同期にするとバーの `wnd_proc` の内側・マウスキャプチャを握ったまま回ることになる |
+| `BreadcrumbContextMenuRequested` | `{ segment_index, x, y }` | Post | パンくずセグメントの右クリック（#1714）。親がそのセグメントの指すフォルダーを対象にしたコンテキストメニュー（新しいタブ / もう一方のペイン）を開く。**子ウィンドウ起点だが Post** ＝ ポップアップメニューは閉じるまで戻らないモーダルループで、同期にするとバーの `wnd_proc` の内側・マウスキャプチャを握ったまま回ることになる |
 | `SyncTree` | — | Post | ツリービュー同期・リフレッシュ要求 |
 | `ApplyTheme` | — | Post | テーマ適用処理 |
 | `SettingsChanged` | — | Post | 設定変更の反映通知 |

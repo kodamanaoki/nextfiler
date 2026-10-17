@@ -121,7 +121,6 @@ Presentation
    ここでログイン確認に流れる）。
 2. `NavigationController::navigate_to_path()`（`window_state/navigation_controller.rs`）が
    `Navigator::prepare_set_path()` で FS 解決まで行い、列挙は Concurrent レーンへ非同期に投入する。
-   `PaneController::set_path` という入口は無い。
 3. `prepare_set_path` の中で `FileSystemRouter::resolve()` が登録済みの `SchemeProvider` を **先頭一致**で
    評価し、対応する provider に `FileSystem` の生成を委ねる（クラウドは `CloudSchemeProvider` が認証済みかつ
    未生成のときだけ遅延生成する）。
