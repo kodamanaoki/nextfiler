@@ -295,6 +295,7 @@ steps = ["select-all", "clipboard-copy"]
 | `empty-recycle-bin` | `empty-trash` `empty-bin` | ごみ箱を空にする | ○ |
 | `undo` | — | 元に戻す | ○ |
 | `redo` | — | やり直し | ○ |
+| `undo-history` | `undo-list` | 取り消し履歴（一覧から選んで取り消す） | ○ |
 | `new-folder` | `mkdir` `new-dir` | 新しいフォルダー | ○ |
 | `new-folder-with-selection` | `mkdir-move` `new-dir-with-selection` | 選択項目を新しいフォルダーへ移動 | ○ |
 | `register-folder` | `bookmark` `favorite` | 登録フォルダーの切替 | ○ |

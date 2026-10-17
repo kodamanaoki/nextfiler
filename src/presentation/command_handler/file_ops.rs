@@ -604,6 +604,15 @@ dispatch_commands! {
         crate::presentation::windows::window_state::UndoController::perform_redo(state, window);
     }
 
+    menu::IDM_EDIT_UNDO_HISTORY => {
+        // 取り消し履歴（#1463）。開かず投函する——理由は `view.rs` の
+        // `IDM_TOOLS_NOTIFICATIONS` の腕と同じ（モーダルループを借用の内側で回さない）。
+        crate::presentation::command_handler::network::NetworkHandler::post_modal(
+            window,
+            crate::presentation::windows::main_window::app_message::ModalDialogKind::UndoHistory,
+        );
+    }
+
     menu::IDM_FILE_PROPERTIES => {
         FilePropertiesController::handle_show_properties(state, active_idx, window);
     }

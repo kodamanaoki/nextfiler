@@ -23,4 +23,5 @@ pub mod tab_control;
 pub mod toast_notification;
 pub mod toolbar;
 pub mod tooltip;
+pub mod undo_history;
 pub mod view_factory;
