@@ -70,7 +70,10 @@ pub(crate) struct ZipIndexEntry {
 // ─── エラー ────────────────────────────────────────────────────────────────
 
 fn corrupt(what: &str) -> AppError {
-    AppError::ArchiveError(ErrorDetail::from(format!("corrupt zip archive: {what}")))
+    AppError::ArchiveError(ErrorDetail::key_with(
+        "error-detail-archive-write-corrupt",
+        vec![("message", what.to_string())],
+    ))
 }
 
 fn encrypted_error() -> AppError {
@@ -401,8 +404,8 @@ fn norm(p: &str) -> String {
 fn norm_required(p: &str) -> Result<String, AppError> {
     let n = norm(p);
     if n.is_empty() {
-        return Err(AppError::InvalidPath(ErrorDetail::from(
-            "empty archive entry name",
+        return Err(AppError::InvalidPath(ErrorDetail::key(
+            "error-detail-no-folder-name",
         )));
     }
     Ok(n)
@@ -548,6 +551,14 @@ fn resolve(
     // 5. 追加（同名の既存は置き換える）
     for a in &plan.additions {
         let path = norm_required(&a.path)?;
+        // 同名の既存が種類違い（ファイルの上へフォルダー、フォルダーの上へファイル）なら置き換えない。
+        let is_directory = matches!(a.source, ArchiveAddSource::Directory);
+        if works
+            .iter()
+            .any(|w| w.path == path && entries[w.idx].is_dir != is_directory)
+        {
+            return Err(AppError::AlreadyExists(path));
+        }
         works.retain(|w| w.path != path);
         upsert_addition(
             &mut additions,
@@ -574,7 +585,51 @@ fn resolve(
         }
     }
 
+    check_kinds(entries, &works, &additions)?;
     Ok(Resolved { works, additions })
+}
+
+/// 適用後の姿でファイルとフォルダーが同じ名前を取り合わないか確かめる（最後の砦）。
+///
+/// - ファイルを足す path の配下に、残るエントリや他の追加がある。
+/// - 足す・改名・複製する path の祖先が、ファイルとして在る。
+fn check_kinds(
+    entries: &[SrcEntry],
+    works: &[Work],
+    additions: &[ArchiveAddition],
+) -> Result<(), AppError> {
+    let mut files: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut parents: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for w in works {
+        if !entries[w.idx].is_dir {
+            files.insert(w.path.as_str());
+        }
+        parents.extend(ancestors_deepest_first(&w.path));
+    }
+    for a in additions {
+        if !matches!(a.source, ArchiveAddSource::Directory) {
+            files.insert(a.path.as_str());
+        }
+        parents.extend(ancestors_deepest_first(&a.path));
+    }
+    let check_ancestors = |path: &str| {
+        for anc in ancestors_deepest_first(path) {
+            if files.contains(anc) {
+                return Err(AppError::AlreadyExists(anc.to_string()));
+            }
+        }
+        Ok(())
+    };
+    for a in additions {
+        if !matches!(a.source, ArchiveAddSource::Directory) && parents.contains(a.path.as_str()) {
+            return Err(AppError::AlreadyExists(a.path.clone()));
+        }
+        check_ancestors(&a.path)?;
+    }
+    for w in works.iter().filter(|w| w.renamed) {
+        check_ancestors(&w.path)?;
+    }
+    Ok(())
 }
 
 /// 同じ path の追加は後勝ちにする。
@@ -862,35 +917,125 @@ pub(crate) fn replace_count(archive: &Path) -> usize {
     map.get(&lock_key(archive)).copied().unwrap_or(0)
 }
 
-/// `ReplaceFileW` で `archive` を `replacement` の中身に置き換える。
-fn replace_file(archive: &Path, replacement: &Path) -> Result<(), AppError> {
-    use windows::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
-    use windows::core::PCWSTR;
+/// `ReplaceFileW` / `MoveFileExW` の呼び出し口。失敗は Win32 エラーコード（取れなければ 0）。
+/// 失敗時の後始末を試験するために差し替えられるようにしてある。
+trait ReplaceOps {
+    fn replace(&self, archive: &Path, replacement: &Path, backup: &Path) -> Result<(), u32>;
+    fn move_file(&self, from: &Path, to: &Path, replace_existing: bool) -> Result<(), u32>;
+}
 
-    let target = win32_path::file_api_wide(archive);
-    let source = win32_path::file_api_wide(replacement);
-    // SAFETY: どちらも NUL 終端の UTF-16 で、呼び出しの間 `target` / `source` が生きている。
-    let result = unsafe {
-        ReplaceFileW(
-            PCWSTR(target.as_ptr()),
-            PCWSTR(source.as_ptr()),
-            PCWSTR::null(),
-            REPLACEFILE_IGNORE_MERGE_ERRORS,
-            None,
-            None,
-        )
-    };
-    match result {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            // HRESULT_FROM_WIN32 (0x8007xxxx) から Win32 エラーを取り出す。
-            let hr = e.code().0 as u32;
-            let win32 = if hr >> 16 == 0x8007 { hr & 0xFFFF } else { 0 };
-            match win32 {
-                // ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION /
-                // ERROR_UNABLE_TO_REMOVE_REPLACED / ERROR_UNABLE_TO_MOVE_REPLACEMENT
-                5 | 32 | 1175 | 1176 => Err(replace_failed_error()),
-                0 => Err(AppError::Io(io::Error::other(e.message()))),
+/// 本番の実装（Win32 を呼ぶ）。
+struct Win32ReplaceOps;
+
+/// `HRESULT_FROM_WIN32` (0x8007xxxx) から Win32 エラーを取り出す。
+fn win32_code(e: &windows::core::Error) -> u32 {
+    let hr = e.code().0 as u32;
+    if hr >> 16 == 0x8007 { hr & 0xFFFF } else { 0 }
+}
+
+impl ReplaceOps for Win32ReplaceOps {
+    fn replace(&self, archive: &Path, replacement: &Path, backup: &Path) -> Result<(), u32> {
+        use windows::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
+        use windows::core::PCWSTR;
+
+        let target = win32_path::file_api_wide(archive);
+        let source = win32_path::file_api_wide(replacement);
+        let backup = win32_path::file_api_wide(backup);
+        // SAFETY: いずれも NUL 終端の UTF-16 で、呼び出しの間 `target` / `source` / `backup` が生きている。
+        unsafe {
+            ReplaceFileW(
+                PCWSTR(target.as_ptr()),
+                PCWSTR(source.as_ptr()),
+                PCWSTR(backup.as_ptr()),
+                REPLACEFILE_IGNORE_MERGE_ERRORS,
+                None,
+                None,
+            )
+        }
+        .map_err(|e| win32_code(&e))
+    }
+
+    fn move_file(&self, from: &Path, to: &Path, replace_existing: bool) -> Result<(), u32> {
+        use windows::Win32::Storage::FileSystem::{
+            MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+        use windows::core::PCWSTR;
+
+        let from = win32_path::file_api_wide(from);
+        let to = win32_path::file_api_wide(to);
+        let flags = if replace_existing {
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        } else {
+            MOVE_FILE_FLAGS(0)
+        };
+        // SAFETY: どちらも NUL 終端の UTF-16 で、呼び出しの間 `from` / `to` が生きている。
+        unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), flags) }
+            .map_err(|e| win32_code(&e))
+    }
+}
+
+const ERROR_UNABLE_TO_MOVE_REPLACEMENT: u32 = 1176;
+const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: u32 = 1177;
+
+/// 同じフォルダーの、まだ存在しないバックアップ名（名前を決めるだけで作らない）。
+fn backup_path(archive: &Path) -> std::path::PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut name = archive.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".~nfbak{}-{nanos}", std::process::id()));
+    archive.with_file_name(name)
+}
+
+fn remove_backup(backup: &Path) {
+    if let Err(e) = std::fs::remove_file(backup)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        log::warn!("書庫のバックアップを消せませんでした: {backup:?}: {e}");
+    }
+}
+
+/// `archive` を `replacement` の中身に置き換える。
+///
+/// バックアップ名を渡して `ReplaceFileW` を呼ぶ。渡さないと 1176 で元の書庫が既に消えており、
+/// 直後の一時ファイルの Drop で新旧どちらも失う。成功したら `replacement` は消えている。
+fn replace_file_with(
+    archive: &Path,
+    replacement: tempfile::TempPath,
+    ops: &dyn ReplaceOps,
+) -> Result<(), AppError> {
+    let backup = backup_path(archive);
+    match ops.replace(archive, &replacement, &backup) {
+        Ok(()) => {
+            let _ = replacement.keep();
+            remove_backup(&backup);
+            Ok(())
+        }
+        // 元の書庫はバックアップ名、新しい中身は一時名のまま残っている。
+        Err(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) => {
+            if ops.move_file(&replacement, archive, true).is_ok() {
+                let _ = replacement.keep();
+                remove_backup(&backup);
+                return Ok(());
+            }
+            if ops.move_file(&backup, archive, false).is_err() {
+                log::error!(
+                    "書庫を置き換えられず、元に戻せませんでした。元の書庫はバックアップとして残っています: {backup:?}"
+                );
+            }
+            Err(replace_failed_error())
+        }
+        // バックアップ指定時は両ファイルとも元の名前のまま（書庫は無傷）。
+        Err(ERROR_UNABLE_TO_MOVE_REPLACEMENT) => Err(replace_failed_error()),
+        Err(code) => {
+            // 両ファイルとも変わっていない。バックアップ名ができていたら（書庫が在るときだけ）消す。
+            if archive.exists() {
+                remove_backup(&backup);
+            }
+            match code {
+                // ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION / ERROR_UNABLE_TO_REMOVE_REPLACED
+                5 | 32 | 1175 => Err(replace_failed_error()),
+                0 => Err(AppError::Io(io::Error::other("ReplaceFileW failed"))),
                 code => Err(AppError::Io(io::Error::from_raw_os_error(code as i32))),
             }
         }
@@ -986,10 +1131,8 @@ pub(crate) fn apply(
     drop(added);
     drop(original);
     let temp_path = temp.into_temp_path();
-    // 失敗したときは `temp_path` の Drop が一時ファイルを消す。
-    replace_file(archive, &temp_path)?;
-    // 成功したら一時パスは消えている。二重に消さない。
-    let _ = temp_path.keep();
+    // 失敗したときは `temp_path` の Drop が一時ファイルを消す（成功時は消えているので `keep` 済み）。
+    replace_file_with(archive, temp_path, &Win32ReplaceOps)?;
 
     #[cfg(test)]
     {

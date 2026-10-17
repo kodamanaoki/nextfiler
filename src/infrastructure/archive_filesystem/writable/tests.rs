@@ -146,15 +146,16 @@ fn flush_outside_a_batch_commits_immediately() {
 fn flush_error_outside_a_batch_is_returned_from_flush() {
     let f = fixture(&[("a.txt", Some(b"a"))]);
     let w = writable(&f);
+    // 種類の食い違いを開く前に確かめる（書庫を読む）ので、排他で握るのは writer を開いたあと。
+    let mut writer = w
+        .open_write(Path::new("new.txt"), None, None, None)
+        .unwrap();
+    writer.write_all(b"x").unwrap();
     let hold = File::options()
         .read(true)
         .share_mode(0)
         .open(&f.zip)
         .unwrap();
-    let mut writer = w
-        .open_write(Path::new("new.txt"), None, None, None)
-        .unwrap();
-    writer.write_all(b"x").unwrap();
     assert!(writer.flush().is_err());
     drop(hold);
     assert_eq!(names(&f.zip), vec!["a.txt"]);
@@ -399,4 +400,98 @@ fn root_targets_and_unsupported_operations_are_refused() {
         f.fs.name_equivalence(),
         crate::domain::file_system::NameEquivalence::Exact
     );
+}
+
+#[test]
+fn open_write_refuses_a_path_whose_kind_conflicts() {
+    let f = fixture(&[("d/x", Some(b"x")), ("f", Some(b"f"))]);
+    let w = writable(&f);
+    let before = std::fs::read(&f.zip).unwrap();
+    let refused = |r: Result<Box<dyn Write + Send>, AppError>| {
+        let err = r.err().expect("断られるはず");
+        assert!(matches!(err, AppError::AlreadyExists(_)), "{err:?}");
+    };
+
+    // バッチの外: 既存のフォルダーの上へファイル、既存のファイルの下へ書く。
+    refused(w.open_write(Path::new("d"), None, None, None));
+    refused(w.open_write(Path::new("f/y"), None, None, None));
+    refused(w.open_write(Path::new("d/x/z"), None, None, None));
+    assert!(matches!(
+        w.create_dir_impl(Path::new("f"), "q", None),
+        Err(AppError::AlreadyExists(_))
+    ));
+    assert!(matches!(
+        w.create_file(Path::new("d/x"), "q", None),
+        Err(AppError::AlreadyExists(_))
+    ));
+
+    // バッチ中: 仮置きしたファイルの下 / 仮置きしたフォルダーの上も同じ。
+    w.begin_write_batch().unwrap();
+    write_through(w, "n", b"n", true);
+    write_through(w, "m/k", b"k", true);
+    refused(w.open_write(Path::new("n/y"), None, None, None));
+    refused(w.open_write(Path::new("m"), None, None, None));
+    assert!(matches!(
+        w.create_dir_impl(Path::new("n"), "q", None),
+        Err(AppError::AlreadyExists(_))
+    ));
+    // 断られても、バッチの他の項目は生きている。
+    w.commit_write_batch().unwrap();
+    assert_eq!(replace_count(&f.zip), 1);
+    assert!(f.fs.exists(Path::new("n")));
+    assert!(f.fs.exists(Path::new("m/k")));
+    assert_ne!(std::fs::read(&f.zip).unwrap(), before);
+}
+
+#[test]
+fn update_timestamps_on_a_missing_path_fails_now_not_at_commit() {
+    let f = fixture(&[("a.txt", Some(b"a"))]);
+    let w = writable(&f);
+    let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    w.begin_write_batch().unwrap();
+    write_through(w, "n.txt", b"n", true);
+    let err = w
+        .update_timestamps(Path::new("nope.txt"), None, Some(t), None, None)
+        .unwrap_err();
+    assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+    // 失敗はその場で返り、バッチ全体は落ちない。
+    w.commit_write_batch().unwrap();
+    assert_eq!(replace_count(&f.zip), 1);
+    assert!(f.fs.exists(Path::new("n.txt")));
+}
+
+#[test]
+fn a_write_from_another_thread_during_a_batch_is_applied_immediately() {
+    let f = fixture(&[("a.txt", Some(b"a"))]);
+    let w = writable(&f);
+    let provider = ZipArchiveProvider::with_code_page(932);
+    let listed = |name: &str| {
+        provider
+            .list_entries(&f.zip, None)
+            .unwrap()
+            .iter()
+            .any(|e| e.name == name)
+    };
+
+    // スレッド A がバッチを開いて 1 件積む。
+    w.begin_write_batch().unwrap();
+    write_through(w, "from_a.txt", b"a", true);
+    assert_eq!(replace_count(&f.zip), 0);
+
+    // スレッド B の書き込みは A のバッチへ取り込まれず、flush でその場で書庫へ入る。
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| write_through(w, "from_b.txt", b"b", true))
+            .join()
+            .unwrap();
+    });
+    assert_eq!(replace_count(&f.zip), 1);
+    assert!(listed("from_b.txt"), "A の commit 前に見える");
+    assert!(!listed("from_a.txt"), "A の分はまだ確定していない");
+
+    // A の commit は A の分だけを足す。
+    w.commit_write_batch().unwrap();
+    assert_eq!(replace_count(&f.zip), 2);
+    assert!(listed("from_a.txt"));
+    assert!(listed("from_b.txt"));
 }

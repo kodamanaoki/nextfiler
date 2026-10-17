@@ -718,6 +718,13 @@ fn replace_count_counts_only_successful_replacements() {
     ok.deletions.push("a.txt".into());
     apply(&path, CP_UTF8, &ok, None).unwrap();
     assert_eq!(replace_count(&path), 1);
+    // 一時ファイルの TEMPORARY 属性が置き換え後の書庫に残らない。
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
+        let attributes = std::fs::metadata(&path).unwrap().file_attributes();
+        assert_eq!(attributes & FILE_ATTRIBUTE_TEMPORARY, 0, "{attributes:#x}");
+    }
 
     let mut bad = plan();
     bad.deletions.push("nope".into());
@@ -735,4 +742,190 @@ fn replace_count_counts_only_successful_replacements() {
     apply(&path, CP_UTF8, &many, None).unwrap();
     assert_eq!(replace_count(&path), 2);
     assert_eq!(replace_count(&other), 0, "パスごとに数える");
+}
+
+// ─── 置き換え失敗の後始末（#1477 セルフレビュー H1） ─────────────────────────
+
+/// `ReplaceFileW` / `MoveFileExW` の代役。実ファイルを動かして、Win32 の失敗後の姿を再現する。
+struct FakeOps {
+    /// `replace` の振る舞い: 書庫をバックアップ名へ改名してから返すか。
+    renames_archive_to_backup: bool,
+    replace_error: u32,
+    /// 一時 → 書庫の移動を失敗させるか。
+    fail_move_new: bool,
+    /// バックアップ → 書庫の戻しを失敗させるか。
+    fail_restore: bool,
+}
+
+impl ReplaceOps for FakeOps {
+    fn replace(&self, archive: &Path, _replacement: &Path, backup: &Path) -> Result<(), u32> {
+        if self.renames_archive_to_backup {
+            std::fs::rename(archive, backup).unwrap();
+        }
+        Err(self.replace_error)
+    }
+
+    fn move_file(&self, from: &Path, to: &Path, replace_existing: bool) -> Result<(), u32> {
+        let fail = if replace_existing {
+            self.fail_move_new
+        } else {
+            self.fail_restore
+        };
+        if fail {
+            return Err(5);
+        }
+        std::fs::rename(from, to).map_err(|_| 5)
+    }
+}
+
+/// 元の書庫（`OLD`）と、新しい中身（`NEW`）を持つ一時ファイルを作る。
+fn replace_fixture(dir: &Path) -> (std::path::PathBuf, tempfile::TempPath) {
+    let archive = dir.join("a.zip");
+    std::fs::write(&archive, b"OLD").unwrap();
+    let mut temp = tempfile::NamedTempFile::new_in(dir).unwrap();
+    temp.write_all(b"NEW").unwrap();
+    (archive, temp.into_temp_path())
+}
+
+fn dir_names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn replace_unable_to_move_replacement_2_puts_the_new_archive_in_place() {
+    let dir = tmp();
+    let (archive, temp) = replace_fixture(dir.path());
+    let ops = FakeOps {
+        renames_archive_to_backup: true,
+        replace_error: ERROR_UNABLE_TO_MOVE_REPLACEMENT_2,
+        fail_move_new: false,
+        fail_restore: false,
+    };
+    replace_file_with(&archive, temp, &ops).unwrap();
+    assert_eq!(std::fs::read(&archive).unwrap(), b"NEW");
+    assert_eq!(
+        dir_names(dir.path()),
+        ["a.zip"],
+        "バックアップも一時も残さない"
+    );
+}
+
+#[test]
+fn replace_unable_to_move_replacement_keeps_the_original() {
+    let dir = tmp();
+    let (archive, temp) = replace_fixture(dir.path());
+    let ops = FakeOps {
+        renames_archive_to_backup: false,
+        replace_error: ERROR_UNABLE_TO_MOVE_REPLACEMENT,
+        fail_move_new: false,
+        fail_restore: false,
+    };
+    let err = replace_file_with(&archive, temp, &ops).unwrap_err();
+    assert!(matches!(err, AppError::ArchiveError(_)), "{err:?}");
+    assert_eq!(std::fs::read(&archive).unwrap(), b"OLD");
+    assert_eq!(dir_names(dir.path()), ["a.zip"], "一時ファイルは消える");
+}
+
+#[test]
+fn a_failed_restore_keeps_the_backup() {
+    // 一時 → 書庫が失敗しても、バックアップから元へ戻る。
+    let dir = tmp();
+    let (archive, temp) = replace_fixture(dir.path());
+    let ops = FakeOps {
+        renames_archive_to_backup: true,
+        replace_error: ERROR_UNABLE_TO_MOVE_REPLACEMENT_2,
+        fail_move_new: true,
+        fail_restore: false,
+    };
+    let err = replace_file_with(&archive, temp, &ops).unwrap_err();
+    assert!(matches!(err, AppError::ArchiveError(_)), "{err:?}");
+    assert_eq!(std::fs::read(&archive).unwrap(), b"OLD");
+    assert_eq!(dir_names(dir.path()), ["a.zip"]);
+
+    // 戻しも失敗したら、元の中身はバックアップに残す（消さない）。
+    let dir = tmp();
+    let (archive, temp) = replace_fixture(dir.path());
+    let ops = FakeOps {
+        renames_archive_to_backup: true,
+        replace_error: ERROR_UNABLE_TO_MOVE_REPLACEMENT_2,
+        fail_move_new: true,
+        fail_restore: true,
+    };
+    replace_file_with(&archive, temp, &ops).unwrap_err();
+    assert!(!archive.exists());
+    let left = dir_names(dir.path());
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].starts_with("a.zip.~nfbak"), "{left:?}");
+    assert_eq!(std::fs::read(dir.path().join(&left[0])).unwrap(), b"OLD");
+}
+
+// ─── ファイルとフォルダーの同名衝突（#1477 セルフレビュー H3） ───────────────
+
+fn empty_file(path: &str) -> ArchiveAddition {
+    ArchiveAddition {
+        path: path.into(),
+        source: ArchiveAddSource::Empty,
+        modified: None,
+    }
+}
+
+#[test]
+fn a_file_cannot_replace_a_folder_and_a_folder_cannot_land_on_a_file() {
+    let dir = tmp();
+    let path = dir.path().join("a.zip");
+    make_zip(
+        &path,
+        &[("a/x", Some(b"x")), ("e/", None), ("f", Some(b"f"))],
+    );
+    let before = std::fs::read(&path).unwrap();
+    let refused = |p: ArchiveEditPlan| {
+        let err = apply(&path, CP_UTF8, &p, None).unwrap_err();
+        assert!(matches!(err, AppError::AlreadyExists(_)), "{err:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "何も書かない");
+    };
+
+    // (1) ファイルが、中身のあるフォルダー / 明示フォルダー / 同じ計画の子と取り合う。
+    let mut p = plan();
+    p.additions.push(empty_file("a"));
+    refused(p);
+    let mut p = plan();
+    p.additions.push(empty_file("e"));
+    refused(p);
+    let mut p = plan();
+    p.additions.push(empty_file("n"));
+    p.additions.push(empty_file("n/y"));
+    refused(p);
+
+    // (2) フォルダーが既存のファイルの上へ来る。
+    let mut p = plan();
+    p.additions.push(ArchiveAddition {
+        path: "f".into(),
+        source: ArchiveAddSource::Directory,
+        modified: None,
+    });
+    refused(p);
+
+    // (3) 祖先がファイル。追加・改名・複製のどれでも。
+    let mut p = plan();
+    p.additions.push(empty_file("f/z"));
+    refused(p);
+    let mut p = plan();
+    p.additions.push(empty_file("a/x/deep"));
+    refused(p);
+    let mut p = plan();
+    p.renames.push(("a/x".into(), "f/q".into()));
+    refused(p);
+    let mut p = plan();
+    p.copies.push(("a/x".into(), "f/q".into()));
+    refused(p);
+
+    // 正当な置き換え（ファイル → ファイル）は通る。
+    let mut p = plan();
+    p.additions.push(empty_file("f"));
+    apply(&path, CP_UTF8, &p, None).unwrap();
 }

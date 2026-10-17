@@ -22,17 +22,25 @@ use crate::domain::file_system::{
 };
 use crate::domain::job_ui::ConflictResolver;
 use crate::domain::{FileItem, FileType};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::ThreadId;
 use std::time::SystemTime;
 
 /// 書き込みバッチの状態。書き込み手段（[`StagedWriter`]）が FS から独立に生きるので `Arc` で共有する。
+///
+/// バッチは**スレッドごと**に持つ。同じ `ArchiveFileSystem` の `Arc` を別ジョブ（別スレッド）が
+/// 並走して使うので（編集の書き戻しは Concurrent レーン、コピーは Exclusive レーン）、FS 単位だと
+/// 他のジョブの書き込みを自分のバッチへ取り込み、そのジョブの commit が失敗したときに黙って消える。
 #[derive(Default)]
 pub(super) struct WriteState {
-    batch: Mutex<Batch>,
+    batches: Mutex<HashMap<ThreadId, Batch>>,
+    /// 最後に払い出したバッチの世代（スレッドをまたいで一意）。
+    generation: AtomicU64,
 }
 
 #[derive(Default)]
@@ -47,8 +55,21 @@ struct Batch {
 }
 
 impl WriteState {
-    fn lock(&self) -> MutexGuard<'_, Batch> {
-        self.batch.lock().unwrap_or_else(|p| p.into_inner())
+    fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, Batch>> {
+        self.batches.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// 呼んだスレッドの、生きている（`depth > 0`）バッチに対して `f` を実行する。無ければ `None`。
+    fn with_current<R>(&self, f: impl FnOnce(&mut Batch) -> R) -> Option<R> {
+        let mut map = self.lock();
+        map.get_mut(&std::thread::current().id())
+            .filter(|b| b.depth > 0)
+            .map(f)
+    }
+
+    /// 呼んだスレッドのバッチから見た `key` の姿。
+    fn staged(&self, key: &str) -> Option<Staged> {
+        self.with_current(|b| b.staged(key)).flatten()
     }
 }
 
@@ -105,7 +126,7 @@ enum Staged {
 impl Batch {
     /// `key` そのもの、またはその配下が追加されていれば姿を返す。
     fn staged(&self, key: &str) -> Option<Staged> {
-        if self.depth == 0 || key.is_empty() {
+        if key.is_empty() {
             return None;
         }
         let prefix = format!("{key}/");
@@ -148,11 +169,47 @@ impl ArchiveFileSystem {
 
     /// 在るか。バッチ中は仮置きした追加を先に見て、無ければ provider に委譲する。
     fn exists_key(&self, key: &str) -> Result<bool, AppError> {
-        if self.writes.lock().staged(key).is_some() {
+        if self.writes.staged(key).is_some() {
             return Ok(true);
         }
         self.provider
             .exists(&self.archive_path, Path::new(key), None)
+    }
+
+    /// `key` の種類（`Some(true)` = フォルダー）。無ければ `None`。仮置き → provider の順に見る。
+    fn kind_of(&self, key: &str) -> Result<Option<bool>, AppError> {
+        if key.is_empty() {
+            return Ok(Some(true));
+        }
+        match self.writes.staged(key) {
+            Some(Staged::Directory) => return Ok(Some(true)),
+            Some(Staged::File { .. }) => return Ok(Some(false)),
+            None => {}
+        }
+        if !self
+            .provider
+            .exists(&self.archive_path, Path::new(key), None)?
+        {
+            return Ok(None);
+        }
+        let item = self.get_item_impl(Path::new(key))?;
+        Ok(Some(matches!(item.file_type, FileType::Directory)))
+    }
+
+    /// 祖先のどれかが既存または仮置きのファイルなら `AlreadyExists`。浅い順に見て、
+    /// 無いと分かった時点で打ち切る（それより深くは在り得ない）。
+    fn refuse_file_ancestor(&self, key: &str) -> Result<(), AppError> {
+        let mut end = 0;
+        while let Some(i) = key[end..].find('/') {
+            let anc = &key[..end + i];
+            match self.kind_of(anc)? {
+                None => return Ok(()),
+                Some(false) => return Err(AppError::AlreadyExists(anc.to_string())),
+                Some(true) => {}
+            }
+            end += i + 1;
+        }
+        Ok(())
     }
 }
 
@@ -167,7 +224,7 @@ impl ArchiveFileSystem {
         let key = normalize(path);
         let name = leaf(&key).to_string();
         let out_path = PathBuf::from(&key);
-        let staged = self.writes.lock().staged(&key);
+        let staged = self.writes.staged(&key);
         match staged {
             Some(Staged::Directory) => {
                 return Ok(FileItem::new(
@@ -235,7 +292,8 @@ struct StagedWriter {
     file: File,
     /// バッチ外の書き込みが自分で持つ仮置き先。バッチ中は `None`（バッチの staging に置く）。
     _own_dir: Option<tempfile::TempDir>,
-    /// 開いたときのバッチ（バッチ外なら `None`）。
+    /// 開いたスレッドと、そのときのバッチ（バッチ外なら `None`）。
+    thread: ThreadId,
     generation: Option<u64>,
     cancel: Option<Arc<AtomicBool>>,
     registered: bool,
@@ -250,12 +308,15 @@ impl Write for StagedWriter {
         self.file.flush()?;
         match self.generation {
             Some(generation) => {
-                let mut batch = self.state.lock();
-                if batch.depth == 0 || batch.generation != generation {
-                    return Err(io::Error::other(
-                        "the write batch ended before the archive entry was flushed",
-                    ));
-                }
+                let mut map = self.state.lock();
+                let batch = match map.get_mut(&self.thread) {
+                    Some(b) if b.depth > 0 && b.generation == generation => b,
+                    _ => {
+                        return Err(io::Error::other(AppError::ArchiveError(ErrorDetail::key(
+                            "error-detail-archive-write-batch-ended",
+                        ))));
+                    }
+                };
                 let add = ArchiveAddition {
                     path: self.key.clone(),
                     source: ArchiveAddSource::File(self.temp.clone()),
@@ -266,9 +327,10 @@ impl Write for StagedWriter {
                 batch.plan.additions.push(add);
             }
             None => {
-                let editor = self.provider.editor().ok_or_else(|| {
-                    io::Error::other("the archive provider cannot write archives")
-                })?;
+                let editor = self
+                    .provider
+                    .editor()
+                    .ok_or_else(|| io::Error::other(AppError::Unsupported))?;
                 let plan = ArchiveEditPlan {
                     additions: vec![ArchiveAddition {
                         path: self.key.clone(),
@@ -309,6 +371,7 @@ impl WritableFileSystem for ArchiveFileSystem {
         if self.exists_key(&key)? {
             return Err(AppError::AlreadyExists(key));
         }
+        self.refuse_file_ancestor(&key)?;
         self.add_or_apply(ArchiveAddition {
             path: key.clone(),
             source: ArchiveAddSource::Directory,
@@ -327,6 +390,7 @@ impl WritableFileSystem for ArchiveFileSystem {
         if self.exists_key(&key)? {
             return Err(AppError::AlreadyExists(key));
         }
+        self.refuse_file_ancestor(&key)?;
         self.add_or_apply(ArchiveAddition {
             path: key.clone(),
             source: ArchiveAddSource::Empty,
@@ -456,22 +520,32 @@ impl WritableFileSystem for ArchiveFileSystem {
             return Ok(());
         };
         let key = non_root(normalize(path))?;
-        {
-            let mut batch = self.writes.lock();
-            if batch.depth > 0 {
-                if let Some(add) = batch
-                    .plan
-                    .additions
-                    .iter_mut()
-                    .rev()
-                    .find(|a| a.path == key)
-                {
-                    add.modified = Some(modified);
-                } else {
-                    batch.plan.retimes.push((key, modified));
+        // バッチ中: 仮置きした追加なら日時を差し替える。そうでなければ書庫に在る path だけを積む
+        // （無い path を commit まで持ち越すと、バッチ全体がそこで落ちる）。
+        let amended = self.writes.with_current(|batch| {
+            batch
+                .plan
+                .additions
+                .iter_mut()
+                .rev()
+                .find(|a| a.path == key)
+                .map(|add| add.modified = Some(modified))
+                .is_some()
+        });
+        match amended {
+            Some(true) => return Ok(()),
+            Some(false) => {
+                if !self.exists_key(&key)? {
+                    return Err(AppError::PathNotFound(key));
                 }
-                return Ok(());
+                let pushed = self
+                    .writes
+                    .with_current(|batch| batch.plan.retimes.push((key.clone(), modified)));
+                if pushed.is_some() {
+                    return Ok(());
+                }
             }
+            None => {}
         }
         let plan = ArchiveEditPlan {
             retimes: vec![(key, modified)],
@@ -506,17 +580,24 @@ impl WritableFileSystem for ArchiveFileSystem {
         cancellation_token: Option<Arc<AtomicBool>>,
     ) -> Result<Box<dyn Write + Send>, AppError> {
         let key = non_root(normalize(path))?;
-        // 仮置き先の決定とバッチの世代の取得は 1 回のロックで行う。
-        let (dir, own_dir, generation) = {
-            let batch = self.writes.lock();
-            match (&batch.staging, batch.depth) {
-                (Some(staging), depth) if depth > 0 => {
-                    (staging.path().to_path_buf(), None, Some(batch.generation))
-                }
-                _ => {
-                    let own = tempfile::TempDir::new().map_err(AppError::Io)?;
-                    (own.path().to_path_buf(), Some(own), None)
-                }
+        // 種類の食い違い（フォルダーの上へファイル、ファイルの下へ書く）は書き始める前に断る。
+        // バッチの commit まで持ち越すと、他の項目ごと落ちる。
+        if self.kind_of(&key)? == Some(true) {
+            return Err(AppError::AlreadyExists(key));
+        }
+        self.refuse_file_ancestor(&key)?;
+        // 仮置き先の決定とバッチの世代の取得は 1 回のロックで行う（呼んだスレッドのバッチだけを見る）。
+        let in_batch = self.writes.with_current(|batch| {
+            batch
+                .staging
+                .as_ref()
+                .map(|staging| (staging.path().to_path_buf(), batch.generation))
+        });
+        let (dir, own_dir, generation) = match in_batch.flatten() {
+            Some((dir, generation)) => (dir, None, Some(generation)),
+            None => {
+                let own = tempfile::TempDir::new().map_err(AppError::Io)?;
+                (own.path().to_path_buf(), Some(own), None)
             }
         };
         // バッチ中は同じ staging に複数の writer が並ぶので、名前は一意にする。
@@ -536,21 +617,35 @@ impl WritableFileSystem for ArchiveFileSystem {
             temp,
             file,
             _own_dir: own_dir,
+            thread: std::thread::current().id(),
             generation,
             cancel: cancellation_token,
             registered: false,
         }))
     }
 
-    /// バッチを始める。最外では書庫が書き換えてよいものかを先に確かめる（断る書庫は何も始めずに
-    /// `Err`）。
+    /// バッチを始める（呼んだスレッドのバッチ）。最外では書庫が書き換えてよいものかを先に確かめる
+    /// （断る書庫は何も始めずに `Err`）。
     fn begin_write_batch(&self) -> Result<(), AppError> {
-        let mut batch = self.writes.lock();
-        if batch.depth == 0 {
+        let thread = std::thread::current().id();
+        let outermost = self
+            .writes
+            .lock()
+            .get(&thread)
+            .is_none_or(|batch| batch.depth == 0);
+        // 確認と仮置き先の作成はロックの外で行う（このスレッドのバッチは他のスレッドが触らない）。
+        let fresh = if outermost {
             self.editor()?.check_editable(&self.archive_path)?;
-            batch.staging = Some(tempfile::TempDir::new().map_err(AppError::Io)?);
+            Some(tempfile::TempDir::new().map_err(AppError::Io)?)
+        } else {
+            None
+        };
+        let mut map = self.writes.lock();
+        let batch = map.entry(thread).or_default();
+        if let Some(staging) = fresh {
+            batch.staging = Some(staging);
             batch.plan = ArchiveEditPlan::default();
-            batch.generation += 1;
+            batch.generation = self.writes.generation.fetch_add(1, Ordering::Relaxed) + 1;
         }
         batch.depth += 1;
         Ok(())
@@ -560,7 +655,11 @@ impl WritableFileSystem for ArchiveFileSystem {
     /// ——`Err` なら 1 件も確定していない（契約）。
     fn commit_write_batch(&self) -> Result<(), AppError> {
         let (plan, _staging) = {
-            let mut batch = self.writes.lock();
+            let mut map = self.writes.lock();
+            let thread = std::thread::current().id();
+            let Some(batch) = map.get_mut(&thread) else {
+                return Ok(());
+            };
             if batch.depth == 0 {
                 return Ok(());
             }
@@ -568,7 +667,9 @@ impl WritableFileSystem for ArchiveFileSystem {
             if batch.depth > 0 {
                 return Ok(());
             }
-            (std::mem::take(&mut batch.plan), batch.staging.take())
+            // 終わったスレッドの項目は取り除く（増え続けない）。
+            let batch = map.remove(&thread).unwrap_or_default();
+            (batch.plan, batch.staging)
         };
         // `_staging` は適用が終わるまで生かし、関数の終わりで消える。
         let plan_is_empty = plan.deletions.is_empty()
@@ -586,14 +687,14 @@ impl WritableFileSystem for ArchiveFileSystem {
 impl ArchiveFileSystem {
     /// バッチ中なら計画へ積み、バッチ外ならその場で 1 件の計画として適用する。
     fn add_or_apply(&self, addition: ArchiveAddition) -> Result<(), AppError> {
-        {
-            let mut batch = self.writes.lock();
-            if batch.depth > 0 {
-                batch.plan.additions.retain(|a| a.path != addition.path);
-                batch.plan.additions.push(addition);
-                return Ok(());
-            }
-        }
+        // 呼んだスレッドのバッチだけを見る。無ければバッチの外（その場で適用）。
+        let addition = match self.writes.with_current(|batch| {
+            batch.plan.additions.retain(|a| a.path != addition.path);
+            batch.plan.additions.push(addition.clone());
+        }) {
+            Some(()) => return Ok(()),
+            None => addition,
+        };
         let plan = ArchiveEditPlan {
             additions: vec![addition],
             ..ArchiveEditPlan::default()
