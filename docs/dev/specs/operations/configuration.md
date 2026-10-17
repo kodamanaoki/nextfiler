@@ -1510,6 +1510,7 @@ remember_cursor_positions = true
 | `virtual_trash_max_mb` | `Option<u64>` | 1 回の削除で仮想ごみ箱へ退避できる合計サイズの上限（MiB）。`None`/未設定は **1024**、1〜1048576 にクランプ。超えると何も消さずに `Shift+Delete` を案内する |
 | `attention_flash_taskbar` | `Option<bool>` | ジョブ完了・入力待ちのとき、窓が前面に無ければタスクバーのボタンを点滅するか（#2669）。`None`/未設定と `false` は無効（既定・現行挙動）。詳細は[下の節](#attention_flash_taskbar2669) |
 | `attention_restore_minimized` | `Option<bool>` | 同じ契機で、窓が最小化されていたら元のサイズへ戻すか（#2669）。`None`/未設定と `false` は無効（既定・現行挙動）。詳細は[下の節](#attention_restore_minimized2669) |
+| `paste_name_format` | `Option<String>` | スマートペースト（#1367。クリップボードにファイルが無くテキスト / 画像だけのとき、貼り付けでファイルを作る）で付ける名前の strftime 書式。拡張子は含めない。`None`/未設定は `"clip_%Y%m%d_%H%M%S"`。不正な書式、およびファイル名に使えない結果（`:` を含む・空）は警告ログを残して既定へ落ちる。同名があれば `名前 (2).txt` から連番を送る |
 
 ```toml
 [file_operations]
@@ -1526,6 +1527,7 @@ virtual_trash_days = 7
 virtual_trash_max_mb = 1024
 attention_flash_taskbar = false
 attention_restore_minimized = false
+paste_name_format = "clip_%Y%m%d_%H%M%S"
 ```
 
 - **どちらも既定は現行挙動。** #1476 の実測が示したとおり事故は両方向にあり——コピーは継承の

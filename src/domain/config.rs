@@ -54,6 +54,10 @@ pub struct RegisteredFolder {
     /// 保存時にキーごと省略する（既存の設定ファイルの見た目を変えない）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub cascade: bool,
+    /// #1461: `/名前` で開くための別名。None のときは保存時にキーごと省略する。
+    /// 綴りの規則と重複の扱いは `application::location_alias` / `RegisteredFolderManager::set_alias`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -66,6 +70,7 @@ impl RegisteredFolder {
             path,
             label: None,
             cascade: false,
+            alias: None,
         }
     }
 
@@ -205,6 +210,8 @@ where
         label: Option<String>,
         #[serde(default)]
         cascade: bool,
+        #[serde(default)]
+        alias: Option<String>,
     }
     let entries: Option<Vec<Entry>> = Option::deserialize(deserializer)?;
     Ok(entries.map(|list| {
@@ -218,6 +225,7 @@ where
                     path,
                     label: entry.label,
                     cascade: entry.cascade,
+                    alias: entry.alias,
                 })
             })
             .collect()
@@ -959,6 +967,13 @@ impl AppConfig {
             .as_ref()
             .and_then(|c| c.attention_restore_minimized)
             .unwrap_or(false)
+    }
+
+    /// スマートペーストの名前書式（#1367）。未設定は `None`（検証は `smart_paste` 側）。
+    pub fn paste_name_format(&self) -> Option<&str> {
+        self.file_operations
+            .as_ref()
+            .and_then(|c| c.paste_name_format.as_deref())
     }
 
     /// 集中複写 / 集中移動で所在を名前へ畳むときの区切り文字（#1479）。
@@ -3291,6 +3306,13 @@ pub struct FileOperationsConfig {
     /// 解釈は [`AppConfig::virtual_trash_max_bytes`] が 1 か所で持つ。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtual_trash_max_mb: Option<u64>,
+    /// スマートペースト（#1367）で、クリップボードのテキスト/画像から作るファイル名の
+    /// **strftime 書式**（拡張子は含めない）。`None`/未設定は既定 `"clip_%Y%m%d_%H%M%S"`
+    /// （application 層の `smart_paste::DEFAULT_PASTE_NAME_FORMAT`）。
+    ///
+    /// 書式が不正・ファイル名に使えない結果になる場合の既定への倒しは `smart_paste` が持つ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste_name_format: Option<String>,
 }
 
 /// 仮想ごみ箱（#1434）の保持日数の既定。
@@ -5976,6 +5998,29 @@ auto_fit = true
     }
 
     #[test]
+    fn test_registered_folder_alias_none_is_omitted_and_some_roundtrips() {
+        // None のときは TOML にキーを出さない（既存の設定ファイルの見た目を変えない）。
+        let plain = AppConfig {
+            registered_folders: Some(vec![RegisteredFolder::new("C:\\p".to_string())]),
+            ..AppConfig::default()
+        };
+        let text = toml::to_string(&plain).expect("シリアライズできる");
+        assert!(!text.contains("alias"), "{text}");
+
+        let mut aliased = RegisteredFolder::new("C:\\p".to_string());
+        aliased.alias = Some("仕事".to_string());
+        let config = AppConfig {
+            registered_folders: Some(vec![aliased]),
+            ..AppConfig::default()
+        };
+        let text = toml::to_string(&config).expect("シリアライズできる");
+        assert!(text.contains("alias"), "{text}");
+        let loaded: AppConfig = toml::from_str(&text).expect("読み戻せる");
+        let folders = loaded.registered_folders.expect("登録フォルダーが残る");
+        assert_eq!(folders[0].alias.as_deref(), Some("仕事"));
+    }
+
+    #[test]
     fn test_onedrive_config_default() {
         let config = OneDriveConfig::default();
         assert_eq!(config.client_id, None);
@@ -7909,6 +7954,7 @@ D = \"\"
                 verify_after_move: None,
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
+                paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
@@ -7930,6 +7976,7 @@ D = \"\"
                 verify_after_move: None,
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
+                paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
@@ -7960,6 +8007,7 @@ D = \"\"
                 verify_after_move: None,
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
+                paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
@@ -7991,6 +8039,7 @@ D = \"\"
                 verify_after_move: None,
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
+                paste_name_format: None,
                 unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
@@ -8032,6 +8081,7 @@ D = \"\"
                     verify_after_move: None,
                     attention_flash_taskbar: None,
                     attention_restore_minimized: None,
+                    paste_name_format: None,
                     unattended: None,
                     timestamp_tolerance_secs: Some(secs),
                     virtual_trash_days: None,
@@ -8059,6 +8109,7 @@ D = \"\"
                 verify_after_move: None,
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
+                paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: Some(u32::MAX),
                 virtual_trash_days: None,
@@ -8108,6 +8159,16 @@ D = \"\"
         );
     }
 
+    /// スマートペーストの名前書式（#1367）は未設定なら `None`、設定すれば TOML を往復して残る。
+    #[test]
+    fn paste_name_format_round_trips() {
+        assert_eq!(AppConfig::default().paste_name_format(), None);
+        let config: AppConfig =
+            toml::from_str("[file_operations]\npaste_name_format = \"memo-%Y\"\n").unwrap();
+        assert_eq!(config.paste_name_format(), Some("memo-%Y"));
+        assert_eq!(roundtrip(config).paste_name_format(), Some("memo-%Y"));
+    }
+
     /// 並列実行（#1475）は `None`/`Some(false)` が既定（＝直列）で、`Some(true)` のときだけ効く。
     #[test]
     fn parallel_transfers_defaults_to_false() {
@@ -8124,6 +8185,7 @@ D = \"\"
                 verify_after_move: None,
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
+                paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
@@ -8144,6 +8206,7 @@ D = \"\"
                 verify_after_move: None,
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
+                paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
@@ -8321,6 +8384,7 @@ parallel_transfers = true
                     verify_after_move: None,
                     attention_flash_taskbar: None,
                     attention_restore_minimized: None,
+                    paste_name_format: None,
                     unattended: value.clone(),
                     timestamp_tolerance_secs: None,
                     virtual_trash_days: None,
@@ -8347,6 +8411,7 @@ parallel_transfers = true
                     verify_after_move: None,
                     attention_flash_taskbar: None,
                     attention_restore_minimized: None,
+                    paste_name_format: None,
                     unattended: None,
                     timestamp_tolerance_secs: None,
                     virtual_trash_days: None,
@@ -8396,6 +8461,7 @@ parallel_transfers = true
                     verify_after_move: None,
                     attention_flash_taskbar: None,
                     attention_restore_minimized: None,
+                    paste_name_format: None,
                     unattended: None,
                     timestamp_tolerance_secs: None,
                     virtual_trash_days: None,

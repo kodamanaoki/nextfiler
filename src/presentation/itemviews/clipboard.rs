@@ -254,6 +254,85 @@ pub fn get_clipboard_text(owner: HWND) -> Option<String> {
     text
 }
 
+/// 画像の登録形式 `"PNG"` のクリップボード形式番号（#1367）。ブラウザーや Office が `CF_DIB` と
+/// 並べて載せる。アルファを含めて元のまま持てるので、`CF_DIB` より優先して読む。
+fn png_clipboard_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(w!("PNG")) }
+}
+
+/// クリップボードに、ファイルとして貼り付けられるテキストか画像が載っているか（#1367）。
+/// [`clipboard_has_files`] と同じく、クリップボードを開かない `IsClipboardFormatAvailable` で
+/// 確かめる（メニューの活性判定から毎回呼ぶため）。
+pub fn clipboard_has_pastable_content() -> bool {
+    [
+        CF_UNICODETEXT.0 as u32,
+        CF_DIB.0 as u32,
+        png_clipboard_format(),
+    ]
+    .into_iter()
+    .any(|cf| cf != 0 && unsafe { IsClipboardFormatAvailable(cf) }.is_ok())
+}
+
+/// クリップボードから読んだ画像（#1367）。中身の解釈（PNG の検証・`CF_DIB` の変換）は
+/// [`crate::application::smart_paste`] が行う。
+pub enum ClipboardImage {
+    /// 登録形式 `"PNG"` のバイト列（未検証）。
+    Png(Vec<u8>),
+    /// `CF_DIB` のバイト列（`BITMAPINFOHEADER` で始まるパック DIB、未検証）。
+    Dib(Vec<u8>),
+}
+
+/// クリップボードの画像を読む（#1367）。`"PNG"` があればそれを、無ければ `CF_DIB` を返す。
+/// どちらも無い・開けないなら `None`。`CF_DIB` は `CF_BITMAP` / `CF_DIBV5` しか無いときも
+/// OS が合成して返す。
+///
+/// # Safety 前提
+///
+/// UI スレッドから呼ぶこと。`owner` はクリップボードを開くウィンドウ。
+pub fn get_clipboard_image(owner: HWND) -> Option<ClipboardImage> {
+    let png = png_clipboard_format();
+    let has_png = png != 0 && unsafe { IsClipboardFormatAvailable(png) }.is_ok();
+    let has_dib = unsafe { IsClipboardFormatAvailable(CF_DIB.0 as u32) }.is_ok();
+    if !has_png && !has_dib {
+        return None;
+    }
+    if !open_clipboard_with_retry(owner) {
+        log::warn!("OpenClipboard failed; clipboard is busy");
+        return None;
+    }
+    let image = has_png
+        .then(|| read_open_clipboard_bytes(png))
+        .flatten()
+        .map(ClipboardImage::Png)
+        .or_else(|| {
+            has_dib
+                .then(|| read_open_clipboard_bytes(CF_DIB.0 as u32))
+                .flatten()
+                .map(ClipboardImage::Dib)
+        });
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    image
+}
+
+/// 開いているクリップボードから `cf` の `HGLOBAL` を丸ごと複製する。確保サイズ（`GlobalSize`）を
+/// 上限に読むので、送り手が中身の長さを偽っても確保の外は読まない。
+fn read_open_clipboard_bytes(cf: u32) -> Option<Vec<u8>> {
+    let handle = unsafe { GetClipboardData(cf) }.ok()?;
+    let hglobal = HGLOBAL(handle.0);
+    let size = unsafe { GlobalSize(hglobal) };
+    let ptr = unsafe { GlobalLock(hglobal) } as *const u8;
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec();
+    unsafe {
+        let _ = GlobalUnlock(hglobal);
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
+
 /// プレビュー中の画像を `CF_DIB` でクリップボードへ載せる（#1488）。
 ///
 /// `pixels` はトップダウン 32bpp PBGRA（プレビューが持っている形そのまま）、`width` /

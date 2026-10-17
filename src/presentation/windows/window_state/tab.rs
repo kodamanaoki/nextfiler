@@ -102,7 +102,8 @@ pub struct Tab {
     /// ヒントは**列挙を投入する前**の表示から採る。ストリーミングの初回バッチ（#533）が
     /// `set_model` で選択を先頭行へ潰すため、完了時に一覧から読み直すと必ず先頭になっている。
     pub pending_selection: Option<PendingSelection>,
-    /// 一覧に現れ次第その場編集（#899）を始めたい行の名前。
+    /// 一覧に現れ次第その場編集（#899）を始めたい行の名前。編集せずカーソルを合わせるだけの
+    /// 保留（[`PendingInlineEdit::edit`] が偽。スマートペースト #1367）もここへ積む。
     ///
     /// 積む入口は 2 つで、どちらも**投入した非同期ジョブが着地するまで対象の行が定まらない**:
     ///
@@ -256,12 +257,29 @@ pub struct PendingInlineEdit {
     /// ので、分かっているならこちらで同定する。名前だけで探すと、別フォルダーの同名ファイルを
     /// 先に見つけてそこで編集が始まり、利用者は隣の行のつもりで別のファイルを改名する。
     pub path: Option<std::path::PathBuf>,
+    /// 行が現れたらその場編集まで始めるか。偽なら**カーソルを合わせるだけ**（スマートペースト
+    /// #1367 の作成物）。作成で元のフォーカス行は消えないので、実体パスを第一候補にする
+    /// [`Tab::select_after_op`] ではカーソルが動かない——行が現れるのを待つこちらに相乗りする。
+    pub edit: bool,
 }
 
 impl PendingInlineEdit {
     /// 名前しか分からない対象（新規作成 #884）。
     pub fn by_name(name: String) -> Self {
-        Self { name, path: None }
+        Self {
+            name,
+            path: None,
+            edit: true,
+        }
+    }
+
+    /// 名前しか分からない対象へ、編集せずにカーソルだけを合わせる（スマートペースト #1367）。
+    pub fn focus_by_name(name: String) -> Self {
+        Self {
+            name,
+            path: None,
+            edit: false,
+        }
     }
 
     /// 実体パスまで分かっている対象（`Tab` の移動先 #1453）。
@@ -269,6 +287,7 @@ impl PendingInlineEdit {
         Self {
             name,
             path: Some(path),
+            edit: true,
         }
     }
 

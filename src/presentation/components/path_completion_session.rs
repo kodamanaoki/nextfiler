@@ -9,7 +9,8 @@
 //! [`path_completion`]: crate::presentation::components::path_completion
 
 use super::path_completion::{
-    CANDIDATE_LIMIT, accept_text, candidate_text, parent_location, rank, split_input,
+    CANDIDATE_LIMIT, accept_text, candidate_text, is_alias_parent_form, parent_location, rank,
+    split_input,
 };
 
 /// 呼び出し側（Win32 側）が適用する効果。
@@ -59,9 +60,26 @@ pub struct PathCompletionSession {
     shown: Vec<String>,
     selected: Option<usize>,
     open: bool,
+    /// フォルダーエイリアスの親（`/名前\`・`~\`、#1461）も補完するか。確定でエイリアスを展開する
+    /// 入口（移動先ダイアログ）だけ真——展開しない入口（コピー / 移動 / 展開 / リンクの宛先）で
+    /// 補完だけ展開すると、候補に出た `C:\p\src` と確定で開く `\proj\src` が別の場所になる。
+    location_aliases: bool,
 }
 
 impl PathCompletionSession {
+    /// フォルダーエイリアスの親も補完するセッション（[`Self::location_aliases`] の doc）。
+    pub fn with_location_aliases() -> Self {
+        Self {
+            location_aliases: true,
+            ..Self::default()
+        }
+    }
+
+    /// フォルダーエイリアスの親も補完するか。列挙を頼むとき主窓へ一緒に伝える。
+    pub fn location_aliases(&self) -> bool {
+        self.location_aliases
+    }
+
     /// 候補が**開いて見えている**か。
     pub fn is_open(&self) -> bool {
         self.open
@@ -89,7 +107,11 @@ impl PathCompletionSession {
             };
         }
         let mut effects = self.fold();
-        if parent_location(parent).is_some() {
+        // エイリアスの親（#1461）はここでは展開できない（登録一覧を持たない）ので、形だけで
+        // 頼む。展開できなければ主窓側が列挙を投げず、`Pending` のまま残る（上の doc）。
+        if parent_location(parent).is_some()
+            || (self.location_aliases && is_alias_parent_form(parent))
+        {
             self.parent_text = Some(parent.to_string());
             self.listing = Listing::Pending;
             effects.push(CompletionEffect::Request(parent.to_string()));
@@ -451,6 +473,26 @@ mod tests {
             "archive://C:/x.zip!/d",
         ] {
             let mut s = PathCompletionSession::default();
+            assert_eq!(s.on_user_edit(text), Vec::new(), "{text}");
+        }
+    }
+
+    /// エイリアスの親（#1461）は、エイリアスを展開する入口のセッションでだけ形で主窓へ頼む
+    /// （展開は主窓側）。`/$ラベル` と `/` 単独は頼まない。展開しない入口（既定）は頼まない。
+    #[test]
+    fn alias_parents_are_requested_by_form_only_where_aliases_expand() {
+        for (text, parent) in [(r"/proj\s", r"/proj\"), ("~/do", "~/")] {
+            let mut s = PathCompletionSession::with_location_aliases();
+            assert_eq!(
+                s.on_user_edit(text),
+                vec![CompletionEffect::Request(parent.to_string())],
+                "{text}"
+            );
+            let mut s = PathCompletionSession::default();
+            assert_eq!(s.on_user_edit(text), Vec::new(), "宛先ダイアログ: {text}");
+        }
+        for text in ["/pro", r"/$USB\x", r"//srv\x"] {
+            let mut s = PathCompletionSession::with_location_aliases();
             assert_eq!(s.on_user_edit(text), Vec::new(), "{text}");
         }
     }

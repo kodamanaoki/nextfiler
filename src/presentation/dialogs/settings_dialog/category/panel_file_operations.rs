@@ -317,6 +317,7 @@ mod tests {
             verify_after_move: None,
             attention_flash_taskbar: None,
             attention_restore_minimized: None,
+            paste_name_format: None,
             unattended: None,
             timestamp_tolerance_secs: None,
             virtual_trash_days: None,

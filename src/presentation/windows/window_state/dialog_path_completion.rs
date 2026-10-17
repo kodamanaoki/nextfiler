@@ -39,6 +39,7 @@ impl DialogPathCompletionController {
             DialogPathCompletionRequest::Start {
                 dialog,
                 parent_text,
+                location_aliases,
             } => {
                 Self::cancel_slot(state);
                 // 解決できない親（未ログインのクラウド・未接続の接続先）は黙って補完しない。
@@ -47,6 +48,7 @@ impl DialogPathCompletionController {
                     state,
                     &parent_text,
                     ExpansionTarget::DialogPathCompletion,
+                    location_aliases,
                 ) else {
                     return;
                 };
@@ -162,6 +164,7 @@ mod tests {
             DialogPathCompletionRequest::Start {
                 dialog,
                 parent_text: parent.to_string(),
+                location_aliases: false,
             },
         );
     }
