@@ -6667,6 +6667,10 @@ impl FileOperationController {
     /// 3. **`CFSTR_FILEDESCRIPTORW`**（Outlook 添付・他アプリの仮想ファイル）: 一時ディレクトリへ
     ///    実体化してからローカルソースとして同じ転送経路に乗せる（
     ///    [`paste_file_group`](Self::paste_file_group)）。
+    /// 4. **ファイルが無く、テキストか画像がある**（スマートペースト, #1367）: その中身から
+    ///    `.txt` / `.png` を宛先へ新規作成する（[`paste_clipboard_content`](Self::paste_clipboard_content)）。
+    ///    ファイル形式が 1 つでもあればそちらが勝つ——Explorer のコピーも名前のテキストを
+    ///    並べて載せるので、テキストを先に見ると「ファイルを貼ったのに名前の .txt ができる」になる。
     ///
     /// [`VirtualClipboardSource`]: crate::presentation::itemviews::clipboard::VirtualClipboardSource
     fn paste_to(state: &mut WindowState, window: HWND, dest: PasteDest) {
@@ -6692,7 +6696,110 @@ impl FileOperationController {
             return;
         }
 
-        Self::paste_file_group(state, window, dest);
+        if clipboard::file_group::clipboard_has_file_group() {
+            Self::paste_file_group(state, window, dest);
+            return;
+        }
+
+        Self::paste_clipboard_content(state, window, dest);
+    }
+
+    /// クリップボードのテキスト/画像を、宛先へ新しいファイルとして作る（スマートペースト, #1367）。
+    ///
+    /// 作り方は「新規作成」テンプレート（#884）の `Data` そのもの——中身のバイト列を
+    /// [`ShellNewTemplate`](crate::domain::shell_new::ShellNewTemplate) に詰め、
+    /// `request_create_from_template` で排他的に作る。記録も同じ `CreateKind::FromTemplate` なので、
+    /// Undo はごみ箱へ送り、Redo は**同じバイト列で**作り直す（`CreateKind::File` にすると Redo が
+    /// 0 バイトになる。[`template_create_record`](Self::template_create_record) の注意と同じ）。
+    ///
+    /// - テキストを画像より優先する。Excel のセルのコピーは両方を載せ、欲しいのは表のテキストの側。
+    /// - テキストは UTF-8（BOM なし・改行はそのまま）で `.txt`。
+    /// - 画像は登録形式 `"PNG"` があればそのまま、無ければ `CF_DIB` を PNG へ変換して `.png`。
+    /// - 名前は `[file_operations] paste_name_format`（strftime）から組み、衝突は `(2)` から送る。
+    ///
+    /// 宛先はローカルの物理フォルダーに限る（テンプレートの書き込みが `std::fs` 直書きのため）。
+    /// 有効条件（`needs_paste`）もカレントで同じ判定をするが、選択フォルダーへの貼り付け（#1501）は
+    /// 宛先がカレントと別なので、ここが判定の本体になる。宛先の一意名の判定はローカルの syscall
+    /// なので UI スレッドで解いてよい（`handle_create_from_template` と同じ）。
+    fn paste_clipboard_content(state: &mut WindowState, window: HWND, dest: PasteDest) {
+        use crate::application::smart_paste;
+        use crate::presentation::components::toast_notification::ToastOptions;
+        use crate::presentation::itemviews::clipboard::{self, ClipboardImage};
+
+        let warn = |state: &mut WindowState, msg: String| {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(msg));
+            }
+        };
+
+        // 中身を先に取る。何も無ければ（貼り付けられる形式が 1 つも無い）従来どおり黙って返す。
+        let content = if let Some(bytes) =
+            clipboard::get_clipboard_text(window).and_then(|t| smart_paste::text_bytes(&t))
+        {
+            Some((bytes, ".txt"))
+        } else {
+            match clipboard::get_clipboard_image(window) {
+                Some(ClipboardImage::Png(bytes)) if smart_paste::is_png(&bytes) => {
+                    Some((bytes, ".png"))
+                }
+                Some(ClipboardImage::Png(_)) => {
+                    warn(state, crate::fl!("toast-smart-paste-unsupported-image"));
+                    return;
+                }
+                Some(ClipboardImage::Dib(dib)) => match smart_paste::dib_to_rgba(&dib) {
+                    Ok(image) => Some((smart_paste::encode_png(&image), ".png")),
+                    Err(e) => {
+                        log::warn!("smart paste: CF_DIB を解釈できない: {e:?}");
+                        warn(state, crate::fl!("toast-smart-paste-unsupported-image"));
+                        return;
+                    }
+                },
+                None => None,
+            }
+        };
+        let Some((bytes, extension)) = content else {
+            return;
+        };
+
+        if !(dest.dest.is_physical()
+            && is_same_filesystem(dest.fs.as_ref(), state.services.file_system.as_ref())
+            && dest.fs.as_writable().is_some())
+        {
+            warn(state, crate::fl!("toast-smart-paste-local-only"));
+            return;
+        }
+
+        let stem = smart_paste::paste_file_stem(
+            super::paste_name_format(state).as_deref(),
+            &chrono::Local::now(),
+        );
+        let template = Self::clipboard_content_template(stem, extension, bytes);
+        let parent = dest.dest.fs_boundary_path();
+        let name = {
+            let fs = dest.fs.clone();
+            let parent = parent.clone();
+            Self::unique_template_name(&template, move |n| {
+                crate::application::unique_name::name_exists(fs.as_ref(), &parent, n)
+            })
+        };
+        let created = parent.join(&name);
+        let record =
+            Self::template_create_record(dest.fs.clone(), &parent, &created, &name, &template);
+        state.ui.current_op_label = Some(
+            OpLabel::new(crate::fl!("progress-operation-paste-as-file"))
+                .with_target(summarize_targets(std::slice::from_ref(&name), None)),
+        );
+        Self::with_job_manager_recorded(state, Some(record), |jm| {
+            jm.request_create_from_template(template, created)
+        });
+        // 宛先を表示しているなら、作った行へカーソルを合わせる（作成ジョブ完了後の再列挙が拾う）。
+        // 選択フォルダーへの貼り付け（#1501）は宛先が見えていないので合わせない。
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        let pane = &mut state.ui.pane_manager.panes[active_idx];
+        if pane.get_current_path().fs_boundary_path() == parent {
+            pane.active_tab_mut().select_after_op = Some(name);
+        }
+        LayoutController::restore_focus(state);
     }
 
     /// `CF_HDROP`（ローカル物理パス）のクリップボード貼り付け（#873）。
@@ -6865,6 +6972,21 @@ impl FileOperationController {
             },
         );
         LayoutController::restore_focus(state);
+    }
+
+    /// スマートペースト（#1367）の中身を「新規作成」テンプレートの値にする。名前の基底は
+    /// `item_name`（[`template_stem`](Self::template_stem) が種別名より優先する）に置く。
+    fn clipboard_content_template(
+        stem: String,
+        extension: &str,
+        bytes: Vec<u8>,
+    ) -> crate::domain::shell_new::ShellNewTemplate {
+        crate::domain::shell_new::ShellNewTemplate {
+            extension: extension.to_string(),
+            display_name: String::new(),
+            item_name: Some(stem),
+            content: crate::domain::shell_new::ShellNewContent::Data(bytes),
+        }
     }
 
     /// 解決済みの貼り付け先へ、可否を判定してから転送を投入する（#873 / #1501）。
@@ -10035,6 +10157,47 @@ mod tests {
             }
             _ => panic!("FromTemplate で記録すること（Redo が空ファイルになる）"),
         }
+    }
+
+    /// スマートペースト（#1367）の作成物は、名前が書式の基底＋拡張子で衝突時は `(2)` へ送られ、
+    /// 記録は**貼り付けたバイト列ごと** `FromTemplate` で持つ（Redo が同じ中身を書き戻す）。
+    #[test]
+    fn smart_paste_record_keeps_bytes_for_redo() {
+        use crate::domain::shell_new::ShellNewContent;
+        use crate::presentation::windows::window_state::undo_controller::CreateKind;
+        use crate::tests::mocks::MockFileSystem;
+
+        let template = FileOperationController::clipboard_content_template(
+            "clip_20261018_090507".to_string(),
+            ".txt",
+            b"hello".to_vec(),
+        );
+        assert_eq!(
+            FileOperationController::unique_template_name(&template, |_| false),
+            "clip_20261018_090507.txt"
+        );
+        assert_eq!(
+            FileOperationController::unique_template_name(&template, |n| n
+                == "clip_20261018_090507.txt"),
+            "clip_20261018_090507 (2).txt",
+            "同じ秒の 2 回目は番号を送る"
+        );
+
+        let record = FileOperationController::template_create_record(
+            std::sync::Arc::new(MockFileSystem::new(vec![])),
+            std::path::Path::new(r"C:\dir"),
+            std::path::Path::new(r"C:\dir\clip_20261018_090507.txt"),
+            "clip_20261018_090507.txt",
+            &template,
+        );
+        let OperationRecord::Create {
+            kind: CreateKind::FromTemplate { template: kept, .. },
+            ..
+        } = record
+        else {
+            panic!("FromTemplate で記録すること（File だと Redo が 0 バイトになる）");
+        };
+        assert_eq!(kept.content, ShellNewContent::Data(b"hello".to_vec()));
     }
 
     /// 新規フォルダー作成の投入パスに `\` を混ぜないこと（#1086）。

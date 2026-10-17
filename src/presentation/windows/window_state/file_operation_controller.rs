@@ -139,6 +139,19 @@ pub(super) fn flatten_separator(state: &WindowState) -> char {
         .flatten_separator()
 }
 
+/// スマートペースト（#1367）の名前書式。未設定は `None`（既定への倒しは
+/// [`paste_file_stem`](crate::application::smart_paste::paste_file_stem) が持つ）。
+pub(super) fn paste_name_format(state: &WindowState) -> Option<String> {
+    state
+        .services
+        .config_repository
+        .as_ref()
+        .map(|repo| repo.load())
+        .unwrap_or_default()
+        .paste_name_format()
+        .map(str::to_string)
+}
+
 pub struct FileOperationController;
 
 impl FileOperationController {
