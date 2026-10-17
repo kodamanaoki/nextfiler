@@ -1816,6 +1816,15 @@ pub unsafe fn handle(
         // 並列実行（#1475）の反映。旗は投入時に読まれるので、以後の投入から効く。
         if let Some(jm) = &state.services.job_manager {
             jm.set_parallel_transfers(config.parallel_transfers());
+            // 仮想ごみ箱（#1434）の方針。並列実行と同じく投入時に読まれる。退避済みの分の
+            // 取り消しは記録が退避先を持つので、ここで切っても戻せる。
+            jm.set_virtual_trash(
+                crate::domain::virtual_trash::VirtualTrashPolicy::from_config(
+                    &config,
+                    crate::infrastructure::app_paths::virtual_trash_dir(),
+                    state.services.file_system.clone(),
+                ),
+            );
         }
 
         // ネットワーク到達性プローブの予算（#1376）の反映。列挙のたびに読まれるので、以後の

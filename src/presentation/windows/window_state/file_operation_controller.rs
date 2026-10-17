@@ -2637,6 +2637,7 @@ mod tests {
                 op_type: crate::application::job_manager::file_op::CREATE_DIR,
                 result: Ok(()),
                 transfer_undo: Some(crate::application::job_manager::TransferUndoInfo {
+                    virtual_trash_fs: None,
                     virtual_trashed: Vec::new(),
                     links: Default::default(),
                     items: vec![(PathBuf::from("C:\\"), PathBuf::from("C:\\actually-created"))],
@@ -2860,6 +2861,7 @@ mod tests {
                     },
                     transfer_undo: reported.map(|created| {
                         crate::application::job_manager::TransferUndoInfo {
+                            virtual_trash_fs: None,
                             virtual_trashed: Vec::new(),
                             links: Default::default(),
                             items: vec![(PathBuf::from("C:\\"), PathBuf::from(created))],
@@ -7050,6 +7052,7 @@ mod tests {
             })
         };
         let info = |new: &str| TransferUndoInfo {
+            virtual_trash_fs: None,
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(PathBuf::from("C:\\d\\a.txt"), PathBuf::from(new))],

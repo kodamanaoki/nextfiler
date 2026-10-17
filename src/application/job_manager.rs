@@ -570,6 +570,10 @@ pub struct TransferUndoInfo {
     /// 戻し方が違うから——あちらは `undelete`、こちらは退避先からの戻し転送。同じ枠に混ぜると、
     /// 記録が 1 つの削除のどちらの材料かを項目ごとに見分けられない。
     pub virtual_trashed: Vec<(PathBuf, PathBuf)>,
+    /// [`virtual_trashed`](Self::virtual_trashed) の退避先（ローカル）の FS。退避した削除だけが
+    /// `Some`。取り消しはこの FS から戻す——設定で仮想ごみ箱を切ったあとでも、既に退避した分は
+    /// 戻せなければならないので、取り消す時点の方針からは引かない。
+    pub virtual_trash_fs: Option<SourceFs>,
 }
 
 impl TransferUndoInfo {

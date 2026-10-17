@@ -39,6 +39,27 @@ pub struct VirtualTrashPolicy {
     pub verify: bool,
 }
 
+impl VirtualTrashPolicy {
+    /// 設定から方針を組む。保持日数が `0`（無効）なら `None`——削除は従来どおり。
+    ///
+    /// 照合（`verify`）は**移動の照合の設定**（`verify_after_move`, #2621）に従う。退避は
+    /// 「出所を消す前に宛先へ運ぶ」移動そのもので、壊れた写しを残して出所を消す危険も同じだから。
+    pub fn from_config(
+        config: &crate::domain::config::AppConfig,
+        root: PathBuf,
+        local_fs: Arc<dyn FileSystem>,
+    ) -> Option<Self> {
+        let retention_days = config.virtual_trash_days();
+        (retention_days > 0).then(|| Self {
+            root,
+            local_fs,
+            retention_days,
+            max_bytes: config.virtual_trash_max_bytes(),
+            verify: config.verify_after_move(),
+        })
+    }
+}
+
 impl std::fmt::Debug for VirtualTrashPolicy {
     /// `local_fs` は trait オブジェクトで `Debug` を持たないため除く。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
