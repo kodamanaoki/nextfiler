@@ -40,6 +40,7 @@ pub mod remote_edit;
 pub mod removable_drives;
 pub mod rename_tokens;
 pub mod roles_updater;
+pub mod smart_paste;
 pub mod smb_connection_service;
 pub mod subtree_mask;
 pub mod tab_decoration_manager;
