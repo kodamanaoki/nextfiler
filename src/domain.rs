@@ -57,6 +57,7 @@ pub mod timestamp_tolerance;
 pub mod update_check;
 pub mod user_command;
 pub mod virtual_path;
+pub mod virtual_trash;
 pub mod visibility_filter;
 pub mod watcher;
 pub mod wildcard;

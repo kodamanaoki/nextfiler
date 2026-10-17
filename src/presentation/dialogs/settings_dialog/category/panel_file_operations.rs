@@ -319,6 +319,8 @@ mod tests {
             attention_restore_minimized: None,
             unattended: None,
             timestamp_tolerance_secs: None,
+            virtual_trash_days: None,
+            virtual_trash_max_mb: None,
         };
         assert_eq!(copy_index(saved.copy_acl.as_deref()), 1);
         assert_eq!(move_index(saved.move_acl.as_deref()), 1);

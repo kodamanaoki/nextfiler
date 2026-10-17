@@ -4043,3 +4043,40 @@ fn open_overwrite_existing_does_not_create() {
     assert!(fs.open_overwrite_existing(&path).is_err());
     assert!(!path.exists(), "無いパスにファイルが作られた");
 }
+
+/// 仮想ごみ箱（#1434）: UNC は文字列の形だけで対象になる（`\\?\UNC\` の拡張表記も）。
+#[test]
+fn unc_paths_support_virtual_trash() {
+    let fs = LocalFileSystem::new();
+    assert!(fs.supports_virtual_trash(Path::new(r"\\server\share\a")));
+    assert!(fs.supports_virtual_trash(Path::new(r"\\?\UNC\server\share\a")));
+}
+
+/// 仮想ごみ箱（#1434）: 固定ディスク（実機のシステムドライブ）はシェルのごみ箱を使うので対象外。
+#[test]
+fn fixed_system_drive_does_not_support_virtual_trash() {
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    let fs = LocalFileSystem::new();
+    assert!(!fs.supports_virtual_trash(Path::new(&format!(r"{drive}\Windows\a.txt"))));
+}
+
+/// 仮想ごみ箱（#1434）の分類規則。ドライブ種別を差し替えて、リムーバブル・ネットワークだけが
+/// 真になること、`\\?\C:\` の長形式もドライブ文字として扱うこと、判定できない形は偽であることを守る。
+#[test]
+fn virtual_trash_location_rule_depends_on_drive_type() {
+    let types = |letter: char| match letter.to_ascii_lowercase() {
+        'r' => DRIVE_REMOVABLE,
+        'n' => DRIVE_REMOTE,
+        _ => 3, // DRIVE_FIXED
+    };
+    assert!(location_lacks_recycle_bin(r"R:\a", types));
+    assert!(location_lacks_recycle_bin(r"n:\a", types));
+    assert!(location_lacks_recycle_bin(r"\\?\N:\a", types));
+    assert!(!location_lacks_recycle_bin(r"C:\a", types));
+    assert!(!location_lacks_recycle_bin(r"\\?\C:\a", types));
+    assert!(location_lacks_recycle_bin("//server/share/a", types));
+    assert!(!location_lacks_recycle_bin(r"relative\a", types));
+    assert!(!location_lacks_recycle_bin("::{GUID}", types));
+    assert_eq!(classify_location(r"\\?\unc\s\x"), PathLocation::Unc);
+    assert_eq!(classify_location(r"\\?\C:\x"), PathLocation::Drive('C'));
+}

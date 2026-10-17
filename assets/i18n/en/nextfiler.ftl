@@ -1259,6 +1259,9 @@ error-invalid-file-name = Invalid file name: {$name}
 # the toast is a single 320-logical-px line and cut the hint off mid-word on real hardware.
 error-untrashable-name = These items cannot be moved to the recycle bin: {$names}
     Use Shift+Delete to delete them permanently (this cannot be undone).
+# Deleting would exceed the virtual trash size limit (#1434). Nothing was deleted.
+error-virtual-trash-too-large = These items exceed the virtual trash limit ({$limit}) and were not deleted: {$names}
+    Use Shift+Delete to delete them permanently (this cannot be undone).
 # Items that survived a delete request (#1706). The cause is not one thing, so only state
 # that they were not deleted.
 error-items-not-deleted = These items were not deleted: {$names}

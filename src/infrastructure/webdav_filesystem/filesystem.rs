@@ -590,6 +590,11 @@ impl WritableFileSystem for WebDavFileSystem {
         true
     }
 
+    /// プロトコルにごみ箱が無く削除は恒久なので、仮想ごみ箱へ退避できる（#1434）。
+    fn supports_virtual_trash(&self, _path: &Path) -> bool {
+        true
+    }
+
     // `remove_empty_dir`（#2029）は実装しない。RFC 4918 の `DELETE` はコレクションごと消すので
     // 「空でなければ失敗する」を満たせない。
     fn delete_items(

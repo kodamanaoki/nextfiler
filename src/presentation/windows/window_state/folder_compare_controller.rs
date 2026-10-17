@@ -488,6 +488,8 @@ mod tests {
                 attention_restore_minimized: None,
                 unattended: None,
                 timestamp_tolerance_secs: secs,
+                virtual_trash_days: None,
+                virtual_trash_max_mb: None,
             }),
             ..Default::default()
         })));

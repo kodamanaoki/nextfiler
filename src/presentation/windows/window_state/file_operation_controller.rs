@@ -5755,6 +5755,8 @@ mod tests {
                 attention_restore_minimized: None,
                 unattended: Some(UnattendedPolicy::Skip.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
+                virtual_trash_days: None,
+                virtual_trash_max_mb: None,
             }),
             ..Default::default()
         };
@@ -6099,6 +6101,8 @@ mod tests {
                 attention_restore_minimized: None,
                 unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
+                virtual_trash_days: None,
+                virtual_trash_max_mb: None,
             }),
             ..Default::default()
         };
@@ -6135,6 +6139,8 @@ mod tests {
                 attention_restore_minimized: None,
                 unattended: None,
                 timestamp_tolerance_secs: Some(0),
+                virtual_trash_days: None,
+                virtual_trash_max_mb: None,
             }),
             ..Default::default()
         };
