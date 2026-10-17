@@ -4022,8 +4022,11 @@ impl FileJob for UpdateTimestampsJob {
         let Some(w) = self.fs.as_writable() else {
             return Err(unsupported_write_err());
         };
+        // 書き込みバッチ（#1477）。始められなければ何も書かずに返す（commit も呼ばない）。
+        w.begin_write_batch()?;
         let total = self.entries.len();
         let mut applied: Vec<PathBuf> = Vec::new();
+        let mut applied_names: Vec<String> = Vec::new();
         let mut failures: Vec<(String, AppError)> = Vec::new();
         let mut untried: Vec<String> = Vec::new();
         let mut cancelled = false;
@@ -4044,7 +4047,10 @@ impl FileJob for UpdateTimestampsJob {
             // 進捗も失敗通知と同じ表示名で出す（フラット ID のクラウドでは file_name が ID）（#2674）。
             report_named_item_progress(ctx, total, i, name_of(i, path));
             match w.update_timestamps(path, ts.created, ts.modified, ts.accessed, self.hwnd) {
-                Ok(()) => applied.push(path.clone()),
+                Ok(()) => {
+                    applied.push(path.clone());
+                    applied_names.push(name_of(i, path));
+                }
                 Err(e) => {
                     let lost = crate::domain::connection_provider::is_connection_lost(&e);
                     failures.push((name_of(i, path), e));
@@ -4061,6 +4067,19 @@ impl FileJob for UpdateTimestampsJob {
                     }
                 }
             }
+        }
+        // 書き込みバッチの確定（#1477）。キャンセル・接続喪失で打ち切った場合も呼ぶ。失敗したら
+        // 仮置きは 1 件も確定していない——`AppError` は `Clone` でないので、成功扱いだった
+        // 最初の 1 件に `ce` を載せ、残りは名前だけ `untried`（変更できなかった項目）へ移す。
+        if let Err(ce) = w.commit_write_batch()
+            && !applied.is_empty()
+        {
+            let mut names = std::mem::take(&mut applied_names).into_iter();
+            if let Some(first) = names.next() {
+                failures.push((first, ce));
+            }
+            untried.extend(names);
+            applied.clear();
         }
         write_applied_subset(ctx, applied, failures.is_empty() && !cancelled);
         bulk_change_result(

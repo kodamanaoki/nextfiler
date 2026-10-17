@@ -3346,6 +3346,21 @@ pub trait WritableFileSystem: Send + Sync {
     ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
         self.open_write(path, None, None, None)
     }
+
+    /// 一連の書き込み（転送ジョブ 1 回ぶん）を始める（#1477）。`commit_write_batch` と**必ず対で**呼ぶ。
+    /// 入れ子にしてよい（実装は深さを数え、最外の commit で確定する）。
+    /// 既定は何もしない。全体を書き直す形式（書庫）だけが、間の書き込みを仮置きして commit でまとめて確定する。
+    /// `Err` を返したら、呼び出し側はこの一連の書き込みを始めない（commit も呼ばない）。
+    fn begin_write_batch(&self) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    /// [`begin_write_batch`](Self::begin_write_batch) 以降の書き込みを確定する（#1477）。`Err` なら**仮置きした書き込みは
+    /// 1 件も確定していない**のが契約（呼び出し側は、その間に成功したと報告していた項目を失敗へ戻す）。
+    /// キャンセル・途中失敗で一連の書き込みを打ち切ったときも呼ぶ（書き終えた分は確定する。自動ロールバックしない方針）。
+    fn commit_write_batch(&self) -> Result<(), AppError> {
+        Ok(())
+    }
 }
 
 /// 暗号化された書庫の鍵を、展開の途中で調達する先（#1397）。

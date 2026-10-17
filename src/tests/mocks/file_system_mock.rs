@@ -120,6 +120,14 @@ pub struct MockFileSystem {
     pub write_data: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
     /// When true, `open_write()` returns a `PermissionDenied` error.
     pub open_write_fail: Arc<Mutex<bool>>,
+    /// When true, `begin_write_batch()` fails (#1477).
+    pub begin_batch_fail: Arc<Mutex<bool>>,
+    /// `begin_write_batch()` / `commit_write_batch()` の呼び出し回数（#1477）。`calls` へ積むと
+    /// 呼び出し列を厳密に比べる既存テストが崩れるので別枠。
+    pub begin_batch_calls: Arc<Mutex<usize>>,
+    pub commit_batch_calls: Arc<Mutex<usize>>,
+    /// When true, `commit_write_batch()` fails (#1477).
+    pub commit_batch_fail: Arc<Mutex<bool>>,
     /// Custom directory listings returned by `list_directory()`.
     /// When set for a path, the exists() check is bypassed.
     pub directory_listings: Arc<Mutex<HashMap<PathBuf, Vec<FileItem>>>>,
@@ -459,6 +467,10 @@ impl MockFileSystem {
             open_read_unsupported: Arc::new(Mutex::new(Vec::new())),
             write_data: Arc::new(Mutex::new(HashMap::new())),
             open_write_fail: Arc::new(Mutex::new(false)),
+            begin_batch_fail: Arc::new(Mutex::new(false)),
+            begin_batch_calls: Arc::new(Mutex::new(0)),
+            commit_batch_calls: Arc::new(Mutex::new(0)),
+            commit_batch_fail: Arc::new(Mutex::new(false)),
             directory_listings: Arc::new(Mutex::new(HashMap::new())),
             dir_paths: Arc::new(Mutex::new(Vec::new())),
             item_names: Arc::new(Mutex::new(HashMap::new())),
@@ -1379,6 +1391,22 @@ impl ShellActionFileSystem for MockFileSystem {
 }
 
 impl WritableFileSystem for MockFileSystem {
+    fn begin_write_batch(&self) -> Result<(), AppError> {
+        *self.begin_batch_calls.lock().unwrap() += 1;
+        if *self.begin_batch_fail.lock().unwrap() {
+            return Err(AppError::Unknown("Mock begin_write_batch failure".into()));
+        }
+        Ok(())
+    }
+
+    fn commit_write_batch(&self) -> Result<(), AppError> {
+        *self.commit_batch_calls.lock().unwrap() += 1;
+        if *self.commit_batch_fail.lock().unwrap() {
+            return Err(AppError::Unknown("Mock commit_write_batch failure".into()));
+        }
+        Ok(())
+    }
+
     fn requires_create_before_write(&self) -> bool {
         self.requires_create
     }
