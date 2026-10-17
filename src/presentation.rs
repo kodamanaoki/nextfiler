@@ -14,6 +14,9 @@ pub mod icon_helper;
 pub mod image_loader;
 pub mod itemviews;
 pub mod key_event_filter;
+/// テストスレッドのキー状態（修飾キー）を整えるテスト共通ヘルパー（#2688, #2690）。
+#[cfg(test)]
+pub(crate) mod key_state_test_support;
 pub mod keyboard;
 pub mod motion;
 pub mod paint;

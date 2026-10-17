@@ -1697,7 +1697,9 @@ mod tests {
         unsafe {
             let _ = SetFocus(Some(hwnd));
             assert_eq!(GetFocus(), hwnd, "前提: EDIT にフォーカス");
-            release_modifier_keys();
+            // EDIT は `WM_KEYDOWN` の処理中に `GetKeyState(VK_CONTROL)` を読み、立っていれば `End` を
+            // `Ctrl+End`（本文の末尾）として扱う。机上から引き継いだ Ctrl を下ろしておく（#2688）。
+            crate::presentation::key_state_test_support::release_modifier_keys();
             body.select(0, 0);
             // `End` で折り返し境界へ（EDIT が `WM_KEYDOWN` で自分で処理する）。
             SendMessageW(
@@ -1757,46 +1759,6 @@ mod tests {
         );
 
         fx.body.take();
-    }
-
-    /// このスレッドのキー状態から修飾キーを下ろす（#2688）。
-    ///
-    /// EDIT は `WM_KEYDOWN` の処理中に `GetKeyState(VK_CONTROL)` を読み、立っていれば `End` を
-    /// `Ctrl+End`（本文の末尾）として扱う。スレッドのキー状態は**生まれた瞬間の物理キー状態を
-    /// 引き継ぎ**、メッセージを汲まないテストでは離しが反映されないので、libtest がワーカー
-    /// スレッドを作った瞬間に机上で Ctrl が押されていると、そのテストの間ずっと Ctrl が残る
-    /// （実測: 外から Ctrl を 300ms 押す間の `text_body` 全件で 18 回中 2 回、`End` が末尾へ）。
-    /// 下ろすのはキーを送る直前なので、Ctrl がどの経路で立っていても効く。
-    /// キー状態はスレッドごとなので、ここで下ろしても他のテストには漏れない。
-    unsafe fn release_modifier_keys() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            GetKeyboardState, SetKeyboardState, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RCONTROL,
-            VK_RMENU, VK_RSHIFT,
-        };
-        let mut keys = [0u8; 256];
-        unsafe {
-            GetKeyboardState(&mut keys).expect("GetKeyboardState");
-            for vk in [
-                VK_CONTROL,
-                VK_LCONTROL,
-                VK_RCONTROL,
-                VK_SHIFT,
-                VK_LSHIFT,
-                VK_RSHIFT,
-                VK_MENU,
-                VK_LMENU,
-                VK_RMENU,
-                VK_LWIN,
-                VK_RWIN,
-            ] {
-                keys[vk.0 as usize] = 0;
-            }
-            SetKeyboardState(&keys).expect("SetKeyboardState");
-            assert!(
-                GetKeyState(VK_CONTROL.0 as i32) >= 0,
-                "前提: このスレッドの Ctrl が下りている"
-            );
-        }
     }
 
     /// **見えていない行へ伸ばすとスクロールで追随する。** 300px の窓に収まらない 60 行の本文で

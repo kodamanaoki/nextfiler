@@ -6230,8 +6230,13 @@ mod tests {
     }
 
     /// 実キー経路（`WM_KEYDOWN`）でキーを 1 打する。
+    ///
+    /// 受け手（`input::handle_keydown` / `group_focus::handle_keydown`）は本物の
+    /// `GetKeyState(VK_SHIFT)` を読む。スレッドが生まれた瞬間に机上で押されていた修飾キーを
+    /// 引き継ぐと ↑↓ が範囲選択になり端で回らないので、送る直前に下ろす（#2690）。
     fn press(view: &ItemListView, vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) {
         unsafe {
+            crate::presentation::key_state_test_support::release_modifier_keys();
             SendMessageW(
                 view.handle,
                 WM_KEYDOWN,
@@ -6247,8 +6252,7 @@ mod tests {
 
     /// 詳細表示（グループ無し）で、実キーの ↑↓ が端で回る（有効時）／止まる（無効時）。
     /// `apply_nav` の `wrap_target` 呼び出しや `handle_keydown` の `wrap` 引数の配線を外すと落ちる。
-    /// Shift+↑ が回らないことは `wrap_target` の純関数テストで固定する（テストプロセスから
-    /// `GetKeyState` の Shift を立てられないため、ここでは省略）。
+    /// Shift+↑ が回らないことは `real_shift_up_does_not_wrap_at_the_edge_in_details_view` で固定する。
     #[test]
     fn real_up_down_keys_wrap_at_the_edges_in_details_view() {
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
@@ -6297,6 +6301,43 @@ mod tests {
             unsafe {
                 let _ = DestroyWindow(host);
             }
+        }
+    }
+
+    /// 詳細表示で、端ループが有効でも実キーの Shift+↑ / Shift+↓ は端で回らない（範囲選択のまま
+    /// 端に留まる）。`press()` は修飾キーを下ろしてしまうので直接送る。`input::handle_keydown` が
+    /// `GetKeyState(VK_SHIFT)` を読まずに `false` を渡すと落ちる（`wrap_target` の純関数テストでは
+    /// 届かない配線）。
+    #[test]
+    fn real_shift_up_does_not_wrap_at_the_edge_in_details_view() {
+        use crate::presentation::key_state_test_support::hold_shift;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let _guard = input::CursorWrapGuard::set(true);
+        let (host, view) = wrap_test_view(&["a.txt", "b.txt", "c.txt"], None, false);
+        let shift_press = |vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| unsafe {
+            hold_shift();
+            SendMessageW(
+                view.handle,
+                WM_KEYDOWN,
+                Some(WPARAM(vk.0 as usize)),
+                Some(LPARAM(0)),
+            );
+        };
+        unsafe { state_mut(view.handle) }
+            .expect("状態")
+            .selection
+            .select_single(0);
+        shift_press(VK_UP);
+        assert_eq!(current_of(&view), Some(0), "先頭の Shift+↑ が末尾へ回った");
+        unsafe { state_mut(view.handle) }
+            .expect("状態")
+            .selection
+            .select_single(2);
+        shift_press(VK_DOWN);
+        assert_eq!(current_of(&view), Some(2), "末尾の Shift+↓ が先頭へ回った");
+        unsafe {
+            crate::presentation::key_state_test_support::release_modifier_keys();
+            let _ = DestroyWindow(host);
         }
     }
 
