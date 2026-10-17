@@ -140,11 +140,12 @@ impl KeyboardHandler {
             // `hr` など）が語形に合い、同名のエイリアスがあると、再読込のつもりがコマンド起動になる。
             //
             // [`open_goto`]: Self::open_goto
-            let alias = if state.ui.ui_components.omnibar_mode == OmnibarMode::Edit
+            let typed = state.ui.ui_components.omnibar_mode == OmnibarMode::Edit
                 && !Self::is_unchanged_address_text(
                     &raw_path,
                     state.ui.ui_components.address_text_origin.as_ref(),
-                ) {
+                );
+            let alias = if typed {
                 use crate::presentation::command_registry::user_entries;
                 use crate::presentation::windows::window_state::UserCommandController;
                 user_entries::address_input_command(&alias_candidate, || {
@@ -164,6 +165,25 @@ impl KeyboardHandler {
                 UserCommandController::run_by_alias(state, &alias, window);
                 return Some(LRESULT(0));
             }
+
+            // フォルダーエイリアス（`/名前` `/$ラベル` `~`、#1461）を展開する。渡すのは場所として
+            // 解決する側の値（空白を落とした後）で、展開結果は以降の UNC・接続先・書庫の分岐を
+            // 通常の入力と同じく通る。未変更の Enter（#2420）は控えた場所で解決するので対象外。
+            let path_str = if typed {
+                let sources = crate::presentation::location_alias_sources::AppAliasSources::new(
+                    state.services.registered_folder_manager.get(),
+                );
+                match Self::expand_location_alias(&path_str, &sources) {
+                    Ok(expanded) => expanded,
+                    Err(e) => {
+                        // 入力欄は畳まない（綴りを直して打ち直せるように）。
+                        NavigationController::show_navigation_error(window, &e);
+                        return Some(LRESULT(0));
+                    }
+                }
+            } else {
+                path_str
+            };
 
             // UNCパス（\\server\share）の場合は SMB 接続チェックを行う
             if path_str.starts_with(r"\\") || path_str.starts_with("//") {
@@ -733,6 +753,23 @@ impl KeyboardHandler {
         Self::normalize_drive_letter_input(Self::trim_location_input(raw))
     }
 
+    /// 正規化済みの場所入力のフォルダーエイリアス（#1461）を展開する。エイリアスでなければ
+    /// 入力をそのまま返す。
+    ///
+    /// アドレス欄・移動先ダイアログの 2 入口が**正規化の直後**に呼ぶ。渡すのは場所として解決
+    /// する側の値（[`Self::address_bar_inputs`] の 2 番目／[`Self::normalize_goto_input`] の結果）で、
+    /// 前後の空白は落ちている。`/$ラベル` のときだけボリュームを列挙する（I/O）。
+    fn expand_location_alias(
+        input: &str,
+        sources: &impl crate::application::location_alias::AliasSources,
+    ) -> Result<String, crate::domain::error::AppError> {
+        use crate::application::location_alias::{AliasOutcome, expand};
+        Ok(match expand(input, sources)? {
+            AliasOutcome::Expanded(path) => path,
+            AliasOutcome::NotAlias => input.to_string(),
+        })
+    }
+
     /// 移動先（Goto）ダイアログの入力を、**現在地の子の名前**として `join` してよいか（#1892）。
     ///
     /// `Path::is_relative()` だけで決めてはいけない。Windows のそれは「ドライブレターでも
@@ -847,6 +884,21 @@ impl KeyboardHandler {
         let active_idx = state.ui.pane_manager.active_pane_index();
         if let Some(raw_path) = raw_path {
             let target_path = Self::normalize_goto_input(&raw_path);
+
+            // フォルダーエイリアス（#1461）。アドレス欄（`handle_return_key`）と同じく正規化の
+            // 直後に展開する。展開結果は絶対の場所なので、下の相対名の `join` には落ちない。
+            // 一致しなければ入力のまま——`/foo` は従来どおり現在のドライブのルート相対になる。
+            let sources = crate::presentation::location_alias_sources::AppAliasSources::new(
+                state.services.registered_folder_manager.get(),
+            );
+            let target_path = match Self::expand_location_alias(&target_path, &sources) {
+                Ok(expanded) => expanded,
+                Err(e) => {
+                    NavigationController::show_navigation_error(window, &e);
+                    LayoutController::restore_active_pane_focus(state);
+                    return;
+                }
+            };
 
             // UNCパス（\\server\share）の場合は SMB 接続チェックを行う
             if target_path.starts_with(r"\\") || target_path.starts_with("//") {
@@ -2590,5 +2642,70 @@ mod tests {
             );
         }
         assert!(!KeyboardHandler::is_unchanged_address_text("hr", None));
+    }
+
+    /// フォルダーエイリアス（#1461）の供給元。登録 1 件（`proj` → `C:\p`）とホームだけ。
+    struct AliasFake;
+
+    impl crate::application::location_alias::AliasSources for AliasFake {
+        fn registered(&self) -> Vec<crate::domain::config::RegisteredFolder> {
+            let mut folder = crate::domain::config::RegisteredFolder::new(r"C:\p".to_string());
+            folder.alias = Some("proj".to_string());
+            vec![folder]
+        }
+        fn builtin(
+            &self,
+            folder: crate::application::location_alias::BuiltinFolder,
+        ) -> Option<String> {
+            (folder == crate::application::location_alias::BuiltinFolder::Home)
+                .then(|| r"C:\Users\u".to_string())
+        }
+        fn volumes(&self) -> Vec<crate::application::location_alias::Volume> {
+            Vec::new()
+        }
+    }
+
+    /// アドレス欄は**場所として解決する側**（`address_bar_inputs` の 2 番目）を展開に渡す。
+    /// 空白と末尾 `/` を落とした後なので、`" /proj/ "` も登録先へ届く。
+    #[test]
+    fn address_bar_expands_folder_alias_after_normalizing() {
+        let expanded = |raw: &str| {
+            KeyboardHandler::expand_location_alias(
+                &KeyboardHandler::address_bar_inputs(raw).1,
+                &AliasFake,
+            )
+            .unwrap()
+        };
+        assert_eq!(expanded("/proj"), r"C:\p");
+        assert_eq!(expanded(" /proj/ "), r"C:\p");
+        assert_eq!(expanded("/PROJ/sub"), r"C:\p\sub");
+        assert_eq!(expanded(r"~\Documents"), r"C:\Users\u\Documents");
+        // エイリアスでなければ入力のまま（従来の解釈へ落ちる）。UNC は候補にならない。
+        assert_eq!(expanded("/nope"), "/nope");
+        assert_eq!(expanded("//srv/share"), "//srv/share");
+        assert_eq!(expanded(r"\\srv\share"), r"\\srv\share");
+        assert_eq!(expanded("c"), "C:\\");
+    }
+
+    /// 移動先ダイアログでは、展開結果が絶対の場所になり相対名の `join` に落ちないこと。
+    /// 一致しない `/foo` は従来どおり相対扱い（＝現在のドライブのルート相対）のまま。
+    #[test]
+    fn goto_expanded_alias_is_not_joined_as_a_child_name() {
+        let goto = |raw: &str| {
+            KeyboardHandler::expand_location_alias(
+                &KeyboardHandler::normalize_goto_input(raw),
+                &AliasFake,
+            )
+            .unwrap()
+        };
+        let target = goto(r" /proj\sub ");
+        assert_eq!(target, r"C:\p\sub");
+        assert!(!KeyboardHandler::is_relative_name_input(&target));
+        let target = goto("~");
+        assert!(!KeyboardHandler::is_relative_name_input(&target));
+
+        let untouched = goto("/foo");
+        assert_eq!(untouched, "/foo");
+        assert!(KeyboardHandler::is_relative_name_input(&untouched));
     }
 }

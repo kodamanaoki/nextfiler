@@ -18,6 +18,7 @@ pub mod key_event_filter;
 #[cfg(test)]
 pub(crate) mod key_state_test_support;
 pub mod keyboard;
+pub(crate) mod location_alias_sources;
 pub mod motion;
 pub mod paint;
 pub mod panels;
