@@ -243,6 +243,10 @@ pub struct CommandContext {
     /// Windows クリップボードに貼り付け可能なファイル（`CF_HDROP`）が載っている（#873）。
     /// `WM_CLIPBOARDUPDATE` を機に文脈を取り直すことで、他アプリのコピーにも追随する。
     pub clipboard_has_files: bool,
+    /// Windows クリップボードに、ファイルとして貼り付けられるテキストか画像が載っている
+    /// （スマートペースト, #1367）。ファイル（[`clipboard_has_files`](Self::clipboard_has_files)）
+    /// が無いときだけ使われ、作れるのはローカルの物理フォルダーに限られる。
+    pub clipboard_has_content: bool,
     /// アクティブペインのカレントが**実体のあるディレクトリ**（#873）。検索結果ロケーション
     /// （#482）は複数の実フォルダーの寄せ集めで書き込み先になる実体を持たないが、
     /// `SearchFileSystem::as_writable()` は base FS へ委譲するため `writable` だけでは弾けない。
@@ -528,8 +532,15 @@ fn needs_items(ctx: &CommandContext) -> bool {
 /// `has_real_dest` は実際の宛先とずれない（コピー / 移動 / 削除で書き込み可否を見ない理由は
 /// [`needs_writable_real_dest`] のコメントを参照）。`has_real_dest` まで見るのは、検索結果ロケーションが
 /// `writable == true` になりつつ実行時には必ず拒否されるため（有効なのに押すと警告、を防ぐ）。
+///
+/// ファイルが無くテキストか画像だけがあるとき（スマートペースト, #1367）は、カレントが
+/// ローカルの物理フォルダーのときだけ有効。中身は「新規作成」テンプレート（#884）と同じ経路で
+/// ローカルへ直接書くので、クラウド／アーカイブには**原理的に**作れない（[`needs_local_dest`] と
+/// 同じ「迷ったら有効にする」の例外）。
 fn needs_paste(ctx: &CommandContext) -> bool {
-    ctx.clipboard_has_files && ctx.writable && ctx.has_real_dest
+    ctx.writable
+        && ctx.has_real_dest
+        && (ctx.clipboard_has_files || (ctx.clipboard_has_content && ctx.local_dest))
 }
 /// クリップボードにファイルがあり、一覧で**ちょうど 1 件のフォルダー**を選んでいるときだけ
 /// 有効（選択フォルダーへ貼り付け, #1501）。
@@ -543,8 +554,17 @@ fn needs_paste(ctx: &CommandContext) -> bool {
 /// 宛先の FS の書き込み可否は、パスと FS を一組で解いた実行側
 /// （`FileOperationController::handle_paste_into_folder` の `writable_or_warn` と
 /// `evaluate_drop`）が最後の砦として見る。
+///
+/// テキストか画像だけのとき（スマートペースト, #1367）は、カレントがローカルの物理フォルダー
+/// のときだけ有効にする。テキストはほぼ常にクリップボードにあるので、これが無いとクラウドや
+/// 書庫でフォルダーを選ぶたびに「押すと必ず断られる」項目が出る。ローカルのフォルダーの子は
+/// ローカルなので、カレントで決めてよい。検索結果など横断のビューでは淡色になる（行の実体が
+/// ローカルでも）——その場合は宛先を開いてから貼る。宛先の最終判定は実行側
+/// （`FileOperationController::paste_clipboard_content`）が持つ。
 fn needs_paste_into_folder(ctx: &CommandContext) -> bool {
-    ctx.clipboard_has_files && ctx.list_focused && ctx.single_folder_target
+    (ctx.clipboard_has_files || (ctx.clipboard_has_content && ctx.local_dest))
+        && ctx.list_focused
+        && ctx.single_folder_target
 }
 /// 操作対象があり、かつカレントがローカル物理フォルダーのときだけ有効
 /// （ショートカット作成, #882）。
@@ -5357,6 +5377,7 @@ mod tests {
             unrenamable_tree_target: false,
             has_parent: true,
             clipboard_has_files: true,
+            clipboard_has_content: true,
             has_real_dest: true,
             local_dest: true,
             // 取り外し可能なドライブ上（#1495）。
@@ -5986,9 +6007,11 @@ mod tests {
 
     #[test]
     fn paste_needs_files_on_the_clipboard() {
-        // クリップボードにファイルが無ければ貼り付けは無効（#873）。他のコマンドは影響を受けない。
+        // クリップボードにファイルもテキスト/画像も無ければ貼り付けは無効（#873 / #1367）。
+        // 他のコマンドは影響を受けない。
         let ctx = CommandContext {
             clipboard_has_files: false,
+            clipboard_has_content: false,
             ..full()
         };
         assert!(!enabled(menu::IDM_CLIPBOARD_PASTE, &ctx));
@@ -5996,6 +6019,78 @@ mod tests {
         assert!(enabled(menu::IDM_DIR_NEW, &ctx));
         // 揃っていれば有効。
         assert!(enabled(menu::IDM_CLIPBOARD_PASTE, &full()));
+    }
+
+    /// テキスト/画像だけのクリップボード（スマートペースト, #1367）は、カレントがローカルの
+    /// 物理フォルダーのときだけ貼り付けを有効にする。ファイルがあればローカルでなくても従来どおり。
+    #[test]
+    fn paste_enabled_for_clipboard_content_only_on_local_dest() {
+        let content_only = CommandContext {
+            clipboard_has_files: false,
+            clipboard_has_content: true,
+            ..full()
+        };
+        assert!(enabled(menu::IDM_CLIPBOARD_PASTE, &content_only));
+        assert!(
+            !enabled(
+                menu::IDM_CLIPBOARD_PASTE,
+                &CommandContext {
+                    local_dest: false,
+                    ..content_only
+                }
+            ),
+            "クラウド／アーカイブではテキスト/画像からファイルを作れない"
+        );
+        assert!(
+            !enabled(
+                menu::IDM_CLIPBOARD_PASTE,
+                &CommandContext {
+                    has_real_dest: false,
+                    ..content_only
+                }
+            ),
+            "検索結果などの合成ビューは宛先にならない"
+        );
+        // ファイルがあれば、ローカルでなくても従来どおり貼り付けられる（#873）。
+        assert!(enabled(
+            menu::IDM_CLIPBOARD_PASTE,
+            &CommandContext {
+                clipboard_has_content: false,
+                local_dest: false,
+                ..full()
+            }
+        ));
+    }
+
+    /// 選択フォルダーへの貼り付け（#1501）も、テキスト/画像だけで有効になる（#1367）。ただし
+    /// カレントがローカルの物理フォルダーのときだけ——クラウド／書庫では押すと必ず断られる。
+    #[test]
+    fn paste_into_folder_enabled_for_clipboard_content() {
+        let ctx = CommandContext {
+            clipboard_has_files: false,
+            clipboard_has_content: true,
+            ..full()
+        };
+        assert!(enabled(menu::IDM_PASTE_INTO_FOLDER, &ctx));
+        assert!(
+            !enabled(
+                menu::IDM_PASTE_INTO_FOLDER,
+                &CommandContext {
+                    local_dest: false,
+                    ..ctx
+                }
+            ),
+            "ローカルでないカレントのフォルダーへはテキスト/画像から作れない"
+        );
+        // ファイルなら従来どおり、ローカルでなくても有効（#1501）。
+        assert!(enabled(
+            menu::IDM_PASTE_INTO_FOLDER,
+            &CommandContext {
+                clipboard_has_content: false,
+                local_dest: false,
+                ..full()
+            }
+        ));
     }
 
     /// 選択フォルダーへの貼り付け（#1501）は、**一覧でちょうど 1 件のフォルダー**を選んでいる
@@ -6009,9 +6104,10 @@ mod tests {
 
         for (why, ctx) in [
             (
-                "クリップボードにファイルが無い",
+                "クリップボードにファイルもテキスト/画像も無い",
                 CommandContext {
                     clipboard_has_files: false,
+                    clipboard_has_content: false,
                     ..full()
                 },
             ),

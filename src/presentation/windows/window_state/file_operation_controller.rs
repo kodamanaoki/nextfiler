@@ -139,6 +139,19 @@ pub(super) fn flatten_separator(state: &WindowState) -> char {
         .flatten_separator()
 }
 
+/// スマートペースト（#1367）の名前書式。未設定は `None`（既定への倒しは
+/// [`paste_file_stem`](crate::application::smart_paste::paste_file_stem) が持つ）。
+pub(super) fn paste_name_format(state: &WindowState) -> Option<String> {
+    state
+        .services
+        .config_repository
+        .as_ref()
+        .map(|repo| repo.load())
+        .unwrap_or_default()
+        .paste_name_format()
+        .map(str::to_string)
+}
+
 pub struct FileOperationController;
 
 impl FileOperationController {
@@ -5753,6 +5766,7 @@ mod tests {
                 verify_after_move: None,
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
+                paste_name_format: None,
                 unattended: Some(UnattendedPolicy::Skip.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
             }),
@@ -6097,6 +6111,7 @@ mod tests {
                 verify_after_move: None,
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
+                paste_name_format: None,
                 unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
             }),
@@ -6133,6 +6148,7 @@ mod tests {
                 verify_after_move: None,
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
+                paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: Some(0),
             }),

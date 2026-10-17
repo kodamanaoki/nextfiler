@@ -939,6 +939,13 @@ impl AppConfig {
             .unwrap_or(false)
     }
 
+    /// スマートペーストの名前書式（#1367）。未設定は `None`（検証は `smart_paste` 側）。
+    pub fn paste_name_format(&self) -> Option<&str> {
+        self.file_operations
+            .as_ref()
+            .and_then(|c| c.paste_name_format.as_deref())
+    }
+
     /// 集中複写 / 集中移動で所在を名前へ畳むときの区切り文字（#1479）。
     ///
     /// **反する綴りはすべて既定へ落ちる**——空・2 文字以上・ファイル名に使えない 1 文字
@@ -3257,6 +3264,13 @@ pub struct FileOperationsConfig {
     /// **既定を現行挙動にしてある**理由は `attention_flash_taskbar` と同じ。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention_restore_minimized: Option<bool>,
+    /// スマートペースト（#1367）で、クリップボードのテキスト/画像から作るファイル名の
+    /// **strftime 書式**（拡張子は含めない）。`None`/未設定は既定 `"clip_%Y%m%d_%H%M%S"`
+    /// （application 層の `smart_paste::DEFAULT_PASTE_NAME_FORMAT`）。
+    ///
+    /// 書式が不正・ファイル名に使えない結果になる場合の既定への倒しは `smart_paste` が持つ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste_name_format: Option<String>,
 }
 
 /// ディレクトリ監視（自動更新）のチューニング（#1375）。`[watch]` セクション。
@@ -7866,6 +7880,7 @@ D = \"\"
                 verify_after_move: None,
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
+                paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
@@ -7885,6 +7900,7 @@ D = \"\"
                 verify_after_move: None,
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
+                paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
@@ -7913,6 +7929,7 @@ D = \"\"
                 verify_after_move: None,
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
+                paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
@@ -7942,6 +7959,7 @@ D = \"\"
                 verify_after_move: None,
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
+                paste_name_format: None,
                 unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
             }),
@@ -7981,6 +7999,7 @@ D = \"\"
                     verify_after_move: None,
                     attention_flash_taskbar: None,
                     attention_restore_minimized: None,
+                    paste_name_format: None,
                     unattended: None,
                     timestamp_tolerance_secs: Some(secs),
                 }),
@@ -8006,6 +8025,7 @@ D = \"\"
                 verify_after_move: None,
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
+                paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: Some(u32::MAX),
             }),
@@ -8015,6 +8035,16 @@ D = \"\"
             roundtrip(config).timestamp_tolerance().as_secs(),
             crate::domain::timestamp_tolerance::MAX_TOLERANCE_SECS
         );
+    }
+
+    /// スマートペーストの名前書式（#1367）は未設定なら `None`、設定すれば TOML を往復して残る。
+    #[test]
+    fn paste_name_format_round_trips() {
+        assert_eq!(AppConfig::default().paste_name_format(), None);
+        let config: AppConfig =
+            toml::from_str("[file_operations]\npaste_name_format = \"memo-%Y\"\n").unwrap();
+        assert_eq!(config.paste_name_format(), Some("memo-%Y"));
+        assert_eq!(roundtrip(config).paste_name_format(), Some("memo-%Y"));
     }
 
     /// 並列実行（#1475）は `None`/`Some(false)` が既定（＝直列）で、`Some(true)` のときだけ効く。
@@ -8033,6 +8063,7 @@ D = \"\"
                 verify_after_move: None,
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
+                paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
@@ -8051,6 +8082,7 @@ D = \"\"
                 verify_after_move: None,
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
+                paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
@@ -8226,6 +8258,7 @@ parallel_transfers = true
                     verify_after_move: None,
                     attention_flash_taskbar: None,
                     attention_restore_minimized: None,
+                    paste_name_format: None,
                     unattended: value.clone(),
                     timestamp_tolerance_secs: None,
                 }),
@@ -8250,6 +8283,7 @@ parallel_transfers = true
                     verify_after_move: None,
                     attention_flash_taskbar: None,
                     attention_restore_minimized: None,
+                    paste_name_format: None,
                     unattended: None,
                     timestamp_tolerance_secs: None,
                 }),
@@ -8297,6 +8331,7 @@ parallel_transfers = true
                     verify_after_move: None,
                     attention_flash_taskbar: None,
                     attention_restore_minimized: None,
+                    paste_name_format: None,
                     unattended: None,
                     timestamp_tolerance_secs: None,
                 }),
