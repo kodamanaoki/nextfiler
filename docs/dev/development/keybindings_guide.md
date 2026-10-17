@@ -15,11 +15,14 @@ src/presentation/keyboard/
 ├── navigation.rs      # Enter / Backspace / Tab / Esc の特殊段 (dispatch から呼ぶ)
 ├── search.rs          # インクリメンタルサーチの特殊段 (dispatch から呼ぶ)
 ├── tab_ops.rs         # タブ操作の実装
+├── cheat_sheet.rs     # F1 のショートカット一覧の内容モデル (#906)
+├── global_hotkey.rs   # 前面化グローバルホットキー (RegisterHotKey) の chord 解釈・検証 (#1441)
 ├── key_mapping.rs     # ナビゲーションキー判定 / 横取り判定 (should_handle_in_list_view)
 ├── binding.rs         # chord→Command ID 束縛テーブル (単一ソース) + 実効表の解決
 ├── binding/
 │   ├── parse.rs       # chord 文字列 ("Ctrl+Shift+N") ⇔ Chord の相互変換
-│   └── merge.rs       # config [keybindings] を既定表へ重ねて実効表を作る (#41)
+│   ├── merge.rs       # config [keybindings] を既定表へ重ねて実効表を作る (#41)
+│   └── keymap_draft.rs  # キーバインド編集パネルの編集状態 (Win32 非依存, #1409)
 ├── handlers.rs        # KeyHandler / KeyboardStateProvider トレイト定義 + サブモジュール宣言
 └── handlers/          # KeyHandler 実装 (フォーカス先ごとの前段)
     ├── global.rs
@@ -28,6 +31,7 @@ src/presentation/keyboard/
     ├── address_bar.rs
     ├── filter_input.rs    # Omnibar の Filter / Search / Mark モード
     ├── command_input.rs   # Omnibar の Command / Tabs モード
+    ├── preview.rs         # プレビューペイン本文 / 検索バーのキー処理 (#1362)
     └── test_support.rs    # #[cfg(test)]。記録用プロバイダーと Outcome (#895)
 ```
 
@@ -40,15 +44,18 @@ src/presentation/keyboard/
 |---|---|
 | `constants.rs` | `u16` 仮想キーコード定数を集約。新しいキーはここに追加する。 |
 | `handler.rs` | `KeyboardHandler::dispatch` が転送されたキーイベントを受け取り、特殊段（Omnibar 起動・検索・Enter/Esc/Tab/Backspace）を順に通したのち、束縛テーブルで Command ID を引いて `WM_COMMAND` を送る。特殊段の実体は `search.rs` / `navigation.rs` にある。 |
-| `navigation.rs` | `Enter` / `Backspace` / `Tab` / `Esc` の特殊段（`handle_navigation`）。Omnibar 各モード連携・アドレス入力の正規化・SMB 接続・D&D 中止・フォーカス巡回などのフォーカス文脈カスケードを持つ。`Tab` の巡回順（コマンドバー → ツリー → 各ペイン, #827）は `TabCycle` が唯一の定義元。 |
+| `navigation.rs` | `Enter` / `Backspace` / `Tab` / `Esc` の特殊段（`handle_navigation`）。Omnibar 各モード連携・アドレス入力の正規化・SMB 接続・D&D 中止・フォーカス巡回などのフォーカス文脈カスケードを持つ。`Tab` の巡回順（アドレスバー → コマンドバー → ツリー → ペイン群 → プレビュー。`Shift+Tab` は逆回り。#827 / #1532 / #1362）は `TabCycle` が唯一の定義元。 |
 | `search.rs` | インクリメンタルサーチの特殊段（`handle_search`）と、前方 / 後方への再ジャンプ。 |
 | `tab_ops.rs` | タブの追加 / クローズ / 切替の実処理。`Ctrl` 併用のタブ操作コマンドの実行先。 |
 | `binding.rs` | **キー割当の単一ソース**。既定表 `BINDINGS`、コマンド名の引き当て `command_for_name`、chord の引き当て `command_for` / 横取り判定 `intercept_in_view`・`intercept_shift_in_view`・`intercept_ctrl_in_view`・`intercept_alt_in_view`、実効表の解決 `init_from_config` / `table()`。コマンドごとの `scope` / `category` は `command_registry` が持つ（#1530）。 |
 | `binding/parse.rs` | chord 文字列 ⇔ `Chord` の相互変換と、予約キー判定 `is_reserved`。 |
 | `binding/merge.rs` | `config.toml` の `[keybindings]` を既定表へ重ねて実効束縛表を作る（`build_effective`）。バリデーションと警告。 |
 | `key_mapping.rs` | 「コントロール既定へ素通しするキー」（`is_navigation_key` / `is_tree_navigation_key`。完全一致の割当があれば `intercept_pass_through_key` が横取りへ回す・#1575）と、「そのキーをコマンドとして横取りするか」（`should_handle_in_list_view`、束縛テーブルから導出。修飾なし・`Shift`・`Ctrl` の 3 レーンを引く）の判定。 |
+| `cheat_sheet.rs` | `F1`（`IDM_HELP_SHORTCUTS`）で開くショートカット一覧ダイアログの「カテゴリ → 行」を組み立てる、Win32 に触れない内容モデル（#906）。 |
+| `global_hotkey.rs` | 前面化のグローバルホットキー（`RegisterHotKey`, #1441）の chord の解釈・検証と、Win32 の 2 つの表現との変換。受け付ける集合は `[keybindings]` と同じパーサ・予約述語に、「`Ctrl` か `Alt` を含む」条件を足したもの。 |
+| `binding/keymap_draft.rs` | キーバインド編集パネル（#1409）の編集状態（`KeymapDraft`）。いま効いている束縛表を複製して割当・削除・既定へ戻すを当て、衝突の判定と置き換えを決める。保存するのは既定表との差分だけ。 |
 | `handlers.rs` | `KeyHandler`（キーイベント処理の共通インターフェース）と `KeyboardStateProvider`（フォーカス / キー状態の注入点。テストで差し替える）のトレイト定義。 |
-| `handlers/` | `KeyHandler` を実装したフォーカス先ごとの前段。`KeyEventFilter` がフォーカスから 1 つ選んで呼ぶ。 |
+| `handlers/` | `KeyHandler` を実装したフォーカス先ごとの前段。`KeyEventFilter` がフォーカスから 1 つ選んで呼ぶ。`preview.rs` はプレビューペインにフォーカスがある間だけ働き、一覧のキーは奪わない（#1362）。 |
 
 ---
 
@@ -64,12 +71,13 @@ KeyEventFilter::process_keydown   (key_event_filter.rs)  ← 横取り段
     │       は dispatch へ転送し、それ以外（アドレスバー等）なら待ちを解除して通常処理へ進む。
     │  ① GlobalKeyHandler（フォーカス非依存で最初に走る）
     │       Shift+Q はテーブルを経由せず固定コマンドを送る。
-    │       binding::FOCUS_INDEPENDENT_COMMANDS（#906 の F1）はテーブルから引いて送る。
+    │       binding::FOCUS_INDEPENDENT_COMMANDS（F1 など 8 件。#906 ほか）はテーブルから引いて送る。
     │       Tab と Ctrl+タブ操作はメインウィンドウへ転送。1〜3（表示モード）も転送するが、
     │       メッセージがリストビュー由来のときだけ。この 1〜3 は束縛テーブルから
     │       導出されない固定条件なので、既定キーを増減したら手で追随させる（#1526 で 4 を撤去）。
     │  ② フォーカス先（ActiveControl）を判定して 1 つの KeyHandler へ委譲
-    │       ListView / TreeView / AddressBar / FilterInput / CommandInput
+    │       ListView / TreeView / AddressBar / FilterInput / CommandInput /
+    │       Preview / PreviewFind（プレビュー本文と検索バー, #1362）
     │       各ハンドラーは「素通し / 転送 / 消費のみ」の 3 択に振り分ける。
     │       リスト・ツリーは is_(tree_)navigation_key を先に見て、intercept_exact_in_view
     │       （chord + scope の完全一致, #1575）が引ければ転送・引けなければ素通しする。
@@ -223,6 +231,12 @@ Windows はメニュー活性化の要否を入力キュー側で追跡してお
 `BINDINGS` にも `constants.rs` にも現れない空きキーです。既存キーを選ぶと `BINDINGS` の
 重複になるため、先に空きであることを確かめてください）。
 
+> **これは手順の説明のための例です。** 既定のキー割当は「使用頻度で選び、空いているからでは配らない」
+> 原則（#1379。[コマンド仕様](../specs/operations/commands.md) の `swap-panes` の項、
+> [キーボード仕様](../specs/operations/keyboard.md) の「予約キーの見直しの結論（#1351）」を参照）に従う。
+> 実在のコマンドに既定キーを足すかどうかは、空きがあるかではなくこの原則で決める。既定キーを持たせない
+> コマンドは、レジストリへの登録だけで利用者が `[keybindings]` から割り当てられる（ステップ 3 の末尾）。
+
 ### ステップ 1: Command ID を用意する
 
 `src/presentation/components/menu.rs` の `define_menu_ids!` ブロック内に `IDM_*` を宣言します
@@ -288,8 +302,8 @@ b(Chord::plain(KEY_H), Scope::List, menu::IDM_FILE_HASH),
 > **注意: 素通し集合に載っているキーは、既定表へ足しても普通には効きません（#1044）。**
 > `key_mapping.rs` の `is_navigation_key` / `is_tree_navigation_key` に載るキーは、
 > `ListViewKeyHandler` / `TreeViewKeyHandler` が横取り判定より**手前**で `false` を返して
-> コントロール既定へ素通しさせます。ここに載ったキーは 2 レーン（`intercept_in_view` /
-> `intercept_ctrl_in_view`）へ届かないため、`BINDINGS` に足しても無反応になります。実際に `F5` が
+> コントロール既定へ素通しさせます。ここに載ったキーは 3 レーン（`intercept_in_view` /
+> `intercept_shift_in_view`（#1494）/ `intercept_ctrl_in_view`）へ届かないため、`BINDINGS` に足しても無反応になります。実際に `F5` が
 > この状態で、「更新が効かない」不具合として現れました（#1044 で素通し集合から外して解決）。
 > **束縛を足したら、そのキーが素通し集合に載っていないことも確認してください**
 > （`free_keys::no_default_binding_lands_on_a_pass_through_key` が既定表について見張っています）。

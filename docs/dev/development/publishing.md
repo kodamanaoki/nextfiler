@@ -43,7 +43,7 @@
 
 | 残すもの | 理由 |
 | --- | --- |
-| `kodamanaoki/nextfiler` | 更新チェック（#803）の通信先。`src/infrastructure/github_release_source.rs` / `src/application/update_check_service.rs` / [設定・構成](../specs/operations/configuration.md) / [リリース手順](release.md) で使う。**実装上必要** |
+| `kodamanaoki/nextfiler` | 更新チェック（#803）の通信先。`src/infrastructure/github_release_source.rs` / `src/application/update_check_service.rs` / [設定・構成](../specs/operations/configuration.md) / [リリース手順](release.md) で使うほか、バージョン情報ダイアログのリポジトリ URL（`src/presentation/dialogs/about_dialog.rs` の `REPOSITORY_URL`）と `Cargo.toml` の `repository` にも使う。**実装上必要** |
 | `AKIAEXAMPLE` / `AKIAIOSFODNN7EXAMPLE` | AWS が公式ドキュメントで使うサンプルのアクセスキー ID。実在しない |
 | 履歴に残る作業ゴミ | `check_err.txt`（空）・`test_config_cmd.toml`・`build.bat`・`.agent/`。いずれも秘匿情報を含まず、消すには履歴の書き換えが要る |
 | 個人メールアドレス（履歴の author） | 749 コミット（2026-08-23 時点）。書き換えのコストが上と同じ |
