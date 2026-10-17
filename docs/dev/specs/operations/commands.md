@@ -115,7 +115,7 @@ args = "$D $O"
 
 | 入口 | 実行時に何を運ぶか |
 | :--- | :--- |
-| `Shift+X` ランチャー | **並べた登録そのもの**（`menu::USER_CMD_FIRST` の帯の id は「表示した並びの位置」）。`TrackPopupMenu` は同期で、開いた瞬間の並びをそのまま持ち越すので陳腐化しない |
+| `Shift+X` ランチャー | **並べた登録そのもの**（`menu::USER_CMD_FIRST` の帯の id は「表示した並びの位置」）。ポップアップメニュー（#853 以降は `popup_host` の自前ポップアップ）は同期で、開いた瞬間の並びをそのまま持ち越すので陳腐化しない |
 | コマンドパレット（`:`） | エイリアス（`PaletteTarget::UserCommand`） |
 | `[keybindings]` | エイリアスの slot（`menu::USER_ALIAS_CMD_FIRST` の帯） |
 | アドレス欄の打鍵即実行（#1538） | エイリアス（打たれた語そのもの）。[address_bar.md](../ui/address_bar.md) §10 |

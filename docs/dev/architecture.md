@@ -532,7 +532,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `ExportableFileSystem`    | `as_exportable()`       | `RestCloudFileSystem`（実際に変換するのは Google Drive のネイティブ形式だけ。#1874。書き出す形式は設定で選べる #1885） | どの項目もそのまま `open_read` で運ぶ |
 | `WatchableFileSystem`     | `as_watchable()`        | ローカルのみ                            | 監視なし（手動更新のみ）                  |
 | `SearchableFileSystem`    | `as_searchable()`       | `GraphFileSystem` / `RestCloudFileSystem` / シェルネームスペース（#1301。サーバーサイド検索 API を持つ FS） | 検索バックエンドが配下の再帰走査へフォールバックする |
-| `LiveSearchFileSystem`    | `as_live_search()`      | `SearchFileSystem`（#2250。走査——再帰 walk・外部索引——で集めた結果で、基底 FS が `as_watchable()` を持つものだけ） | 検索結果は追従しない（手動更新へフォールバック） |
+| `LiveSearchFileSystem`    | `as_live_search()`      | `SearchFileSystem`（#2250。走査——再帰 walk・外部索引——で集めた結果で、基底 FS が `as_watchable()` を持ち、条件が空でなく、空フォルダー検索（`empty:folders`）でないものだけ） | 検索結果は追従しない（手動更新へフォールバック） |
 
 `SearchFileSystem`（`search://`）は自前では持たず、`as_writable()` / `as_shell_actionable()` /
 `as_web_openable()` / `as_exportable()` を検索元 FS へそのまま委譲する（検索結果の項目パスは

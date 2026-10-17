@@ -512,7 +512,7 @@ Simple PUT / Upload Session のいずれも Tokio ランタイムの有無に応
 
 | エラー場面 | 原因 | メッセージ例 |
 | --- | --- | --- |
-| 認証未完了 | `onedrive_fs` が `None` | `"OneDrive Personal is not configured or not logged in"`（個人用）／`"OneDrive for Business is not configured or not logged in"`（Business）（`scheme_provider.rs`） |
+| 認証未完了 | `CloudSchemeProvider` のスロット（`get_slot`）が空 → `not_configured` | `"OneDrive Personal is not configured or not logged in"`（個人用）／`"OneDrive for Business is not configured or not logged in"`（Business）（`scheme_provider.rs`） |
 | 共有リンク解決失敗 | 無効なリンク / 権限不足 | `"Graph API error: {details}"` |
 | webUrl 未取得 | 共有アイテムに `webUrl` なし | `"Shared item has no webUrl"` |
 | アイテム ID 解決失敗 | 存在しないパス | `"Failed to resolve item ID: {details}"` |
