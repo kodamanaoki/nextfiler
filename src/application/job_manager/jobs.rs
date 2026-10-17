@@ -1269,8 +1269,53 @@ impl FileJob for CreateFromTemplateJob {
         file_op::CREATE_FROM_TEMPLATE
     }
 
-    fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
-        crate::infrastructure::shell_new::create_from_template(&self.template, &self.dest)
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        match crate::infrastructure::shell_new::create_from_template(&self.template, &self.dest) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // 作りかけを消せずに残したら、生成物として実績へ載せる（失敗でも履歴が拾えるように。
+                // `record_template_result` と同じ理由。PR#2694 レビュー P2 の再指摘）。
+                if e.left_behind
+                    && let Some(parent) = self.dest.parent()
+                {
+                    write_created_item(ctx, parent, self.dest.clone());
+                }
+                Err(e.error)
+            }
+        }
+    }
+}
+
+/// 一括ファイル作成（#2678）の 1 件の結果を、実績（`items`）と完了トーストの材料（`outcome`）へ
+/// 振り分ける。失敗ならその失敗を返す。
+///
+/// **失敗でも作りかけを残した項目は実績へ載せる**（`TemplateCreateError::left_behind`）。後始末の
+/// 削除まで失敗した宛先は実在しうる自分の生成物で、載せないと変更が履歴から漏れ、全件がこの形で
+/// 失敗したときに次の Undo が 1 つ前の別の操作を取り消す（PR#2694 レビュー P2 の再指摘）。載せた
+/// 項目は Undo がごみ箱へ送る。失敗の数え方は変えない（トーストは失敗として知らせる）。
+pub(crate) fn record_template_result(
+    result: Result<(), crate::infrastructure::shell_new::TemplateCreateError>,
+    dest: &std::path::Path,
+    items: &mut Vec<(PathBuf, PathBuf)>,
+    outcome: &mut CreateFilesOutcome,
+) -> Result<(), AppError> {
+    match result {
+        Ok(()) => {
+            outcome.created += 1;
+            items.push((dest.to_path_buf(), dest.to_path_buf()));
+            Ok(())
+        }
+        Err(e) => {
+            if e.left_behind {
+                items.push((dest.to_path_buf(), dest.to_path_buf()));
+            }
+            let name = dest
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            outcome.failed.push((name, e.error.to_string()));
+            Err(e.error)
+        }
     }
 }
 
@@ -1313,15 +1358,10 @@ impl FileJob for CreateFilesFromTemplateJob {
                 break;
             }
             let dest = self.parent.join(name);
-            match crate::infrastructure::shell_new::create_from_template(&self.template, &dest) {
-                Ok(()) => {
-                    outcome.created += 1;
-                    items.push((dest.clone(), dest));
-                }
-                Err(e) => {
-                    outcome.failed.push((name.clone(), e.to_string()));
-                    first_error.get_or_insert(e);
-                }
+            let result =
+                crate::infrastructure::shell_new::create_from_template(&self.template, &dest);
+            if let Err(e) = record_template_result(result, &dest, &mut items, &mut outcome) {
+                first_error.get_or_insert(e);
             }
         }
         // 実績は成否・キャンセルに関わらず書く（途中までの作成も履歴に残す。`CreateDirsJob` と同じ）。

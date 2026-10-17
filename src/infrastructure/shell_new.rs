@@ -48,7 +48,15 @@ pub fn templates() -> &'static [ShellNewTemplate] {
 /// **中身の書き込みに失敗したら、確保した宛先を消してから失敗を返す**。容量不足や SMB の書き込み
 /// エラーで空や途中までのファイルが残ると、呼び出し側は失敗としか知らないので履歴に載らず、取り消せ
 /// ないまま残る（同 P2）。消すのは `create_new` で自分が作ったファイルだけなので、他人の物は消さない。
-pub fn create_from_template(template: &ShellNewTemplate, dest: &Path) -> Result<(), AppError> {
+///
+/// **消せなかったら、そのことを失敗に添えて返す**（[`TemplateCreateError::left_behind`]）。SMB の
+/// 切断が書き込みと後始末の両方を落とす、削除だけが拒否される場所で容量不足になる、などで作りかけは
+/// 残りうる。呼び出し側はそれを生成物として履歴へ載せる——載せないと変更が履歴から漏れ、全件が
+/// この形で失敗したときに次の Undo が 1 つ前の別の操作を取り消す（PR#2694 レビュー P2 の再指摘）。
+pub fn create_from_template(
+    template: &ShellNewTemplate,
+    dest: &Path,
+) -> Result<(), TemplateCreateError> {
     match &template.content {
         ShellNewContent::NullFile => create_and_fill(dest, |_| Ok(())),
         ShellNewContent::Data(bytes) => {
@@ -58,9 +66,27 @@ pub fn create_from_template(template: &ShellNewTemplate, dest: &Path) -> Result<
         ShellNewContent::FileName(src) => {
             // テンプレートの読み取りの拒否を書き込みの拒否と取り違えないよう、宛先を作る前に開く
             // （開けなければ何も作らない）。
-            let mut input = std::fs::File::open(src)?;
+            let mut input = std::fs::File::open(src).map_err(|e| TemplateCreateError {
+                error: AppError::Io(e),
+                left_behind: false,
+            })?;
             create_and_fill(dest, |f| std::io::copy(&mut input, f).map(|_| ()))
         }
+    }
+}
+
+/// [`create_from_template`] の失敗。
+#[derive(Debug)]
+pub struct TemplateCreateError {
+    pub error: AppError,
+    /// 作りかけの宛先を消せずに残したか。真なら宛先は実在しうる（自分が `create_new` で作ったもの）
+    /// ので、呼び出し側は生成物として履歴へ載せる。
+    pub left_behind: bool,
+}
+
+impl From<TemplateCreateError> for AppError {
+    fn from(e: TemplateCreateError) -> Self {
+        e.error
     }
 }
 
@@ -69,23 +95,41 @@ pub fn create_from_template(template: &ShellNewTemplate, dest: &Path) -> Result<
 fn create_and_fill(
     dest: &Path,
     fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
-) -> Result<(), AppError> {
+) -> Result<(), TemplateCreateError> {
+    create_and_fill_with(dest, fill, |p| std::fs::remove_file(p))
+}
+
+/// [`create_and_fill`] の後始末（`remove`）を差し替えられる本体。後始末の失敗はテストで作り
+/// にくいので、ここを縫い目にする。
+fn create_and_fill_with(
+    dest: &Path,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    remove: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), TemplateCreateError> {
     // 直接の書き込みなので昇格できない。宛先を作る呼び出しのアクセス拒否だけを専用の文言へ写す（#2343）。
-    let mut file = std::fs::File::create_new(dest).map_err(|e| {
-        crate::infrastructure::local_filesystem::write_denied::admin_required_or(
+    let mut file = std::fs::File::create_new(dest).map_err(|e| TemplateCreateError {
+        error: crate::infrastructure::local_filesystem::write_denied::admin_required_or(
             AppError::Io(e),
             dest,
-        )
+        ),
+        left_behind: false,
     })?;
     if let Err(e) = fill(&mut file) {
         drop(file);
-        if let Err(remove) = std::fs::remove_file(dest) {
-            log::warn!(
-                "テンプレートの書き込みに失敗した生成物を消せませんでした: {} ({remove})",
-                dest.display()
-            );
-        }
-        return Err(AppError::Io(e));
+        let left_behind = match remove(dest) {
+            Ok(()) => false,
+            Err(remove_err) => {
+                log::warn!(
+                    "テンプレートの書き込みに失敗した生成物を消せませんでした: {} ({remove_err})",
+                    dest.display()
+                );
+                true
+            }
+        };
+        return Err(TemplateCreateError {
+            error: AppError::Io(e),
+            left_behind,
+        });
     }
     Ok(())
 }
@@ -338,7 +382,7 @@ mod tests {
             "読めないテンプレート（ディレクトリは File::open がアクセス拒否 5 になる）",
         );
         assert!(
-            matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(5)),
+            matches!(&err.error, AppError::Io(e) if e.raw_os_error() == Some(5)),
             "{err:?}"
         );
         assert!(!dest.exists());
@@ -506,8 +550,32 @@ mod tests {
             f.write_all(b"half")?;
             Err(std::io::Error::other("disk full"))
         });
-        assert!(result.is_err());
+        let err = result.expect_err("書き込みの失敗を返すべき");
+        assert!(!err.left_behind, "消せたので残していない");
         assert!(!dest.exists(), "書きかけのファイルが残ってはならない");
+    }
+
+    /// 後始末の削除まで失敗したら、作りかけを残したことを失敗に添える（呼び出し側が履歴へ載せる。
+    /// PR#2694 レビュー P2 の再指摘）。
+    #[test]
+    fn create_and_fill_reports_a_file_it_could_not_remove() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("stuck.bin");
+        let err = create_and_fill_with(
+            &dest,
+            |f| {
+                f.write_all(b"half")?;
+                Err(std::io::Error::other("disk full"))
+            },
+            |_| Err(std::io::Error::other("delete denied")),
+        )
+        .expect_err("書き込みの失敗を返すべき");
+        assert!(err.left_behind, "消せなかったことを返すべき");
+        assert!(
+            dest.exists(),
+            "実際に残っている（だから履歴へ載せる必要がある）"
+        );
     }
 
     /// 宛先が既にあれば `fill` を呼ばずに失敗し、既存を消さない（作っていない物は後始末しない）。

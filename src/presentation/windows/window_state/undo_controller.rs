@@ -676,6 +676,20 @@ fn create_dirs_facts(
     (created_roots, entry_roots)
 }
 
+/// 失敗したテンプレートからの作成（`Create` の `FromTemplate`。#884）が、作りかけの生成物を残したか。
+/// ジョブは後始末の削除まで失敗したときだけ、その宛先を実績へ載せる（`CreateFromTemplateJob`）。
+fn left_template_behind(record: &OperationRecord, info: Option<&TransferUndoInfo>) -> bool {
+    let OperationRecord::Create {
+        created,
+        kind: CreateKind::FromTemplate { .. },
+        ..
+    } = record
+    else {
+        return false;
+    };
+    info.is_some_and(|i| i.items.iter().any(|(_, c)| c == created))
+}
+
 /// ファイル一括作成（#2678）の投入時に保持し、完了時の実績（`TransferUndoInfo.items` の
 /// `(作ったパス, 作ったパス)`）から `CreateFiles` レコードを確定するための文脈。
 pub struct PendingCreateFiles {
@@ -2071,6 +2085,12 @@ fn split_history_outcome(
         && let OperationRecord::CreateDirs { .. } = &entry.record
         && !info.items.is_empty()
     {
+        return HistoryOutcome::Whole;
+    }
+    // テンプレートからの作成（#884）のやり直しが失敗しても、作りかけを消せずに残したなら記録を
+    // Undo 側へ移す（前向きの `left_template_behind` と同じ扱い）。Redo 側へ戻すと、残った生成物が
+    // どの記録にも載らず、次の Redo も同名で失敗し続ける。
+    if !undo && left_template_behind(&entry.record, info) {
         return HistoryOutcome::Whole;
     }
     // ファイル一括作成のやり直し（#2678）も、作り直せた生成物を Undo 側へ、残りを Redo 側へ
@@ -3819,6 +3839,12 @@ impl UndoState {
                     let record = build_create_dir_record(record, undo_info.as_ref());
                     self.undo_stack.push(entry(record));
                     // 新規前向き操作で redo 系列は無効化する（標準的な undo セマンティクス）。
+                    self.redo_stack.clear();
+                } else if left_template_behind(&record, undo_info.as_ref()) {
+                    // テンプレートからの作成（#884）が失敗しても、作りかけを消せずに残したなら
+                    // （ジョブが実績へ載せる）その生成物を記録する。積まないと変更が履歴から漏れ、
+                    // 次の Undo が 1 つ前の別の操作を取り消す（PR#2694 レビュー P2 の再指摘）。
+                    self.undo_stack.push(entry(record));
                     self.redo_stack.clear();
                 }
             }
@@ -8749,6 +8775,52 @@ mod tests {
         );
         let kept = rebuild_redo_record(rec, None);
         assert_eq!(files_created_of(&kept.into()).len(), 2);
+    }
+
+    fn from_template_record() -> OperationRecord {
+        OperationRecord::Create {
+            fs: local_with(vec![]),
+            created: PathBuf::from("C:\\dir\\new.txt"),
+            name: "new.txt".to_string(),
+            kind: CreateKind::FromTemplate {
+                parent: PathBuf::from("C:\\dir"),
+                template: null_template(),
+            },
+        }
+    }
+
+    /// テンプレートからの作成（#884）が失敗しても、作りかけを消せずに残した（ジョブが実績へ
+    /// 載せた）なら記録を積む。実績が無い失敗は従来どおり積まない（PR#2694 レビュー P2 の再指摘）。
+    #[test]
+    fn failed_template_create_is_recorded_only_when_it_left_a_file_behind() {
+        let left = TransferUndoInfo {
+            items: vec![(PathBuf::from("C:\\dir"), PathBuf::from("C:\\dir\\new.txt"))],
+            ..create_dirs_undo_info(&[])
+        };
+        let mut s = UndoState::default();
+        s.redo_stack.push(opaque().into());
+        let id = JobId::from_raw(1);
+        s.pending
+            .insert(id, JobHistoryContext::Forward(from_template_record()));
+        s.apply_completion(id, false, Some(left.clone()), vec![]);
+        assert_eq!(s.undo_stack.len(), 1, "残した生成物は取り消せるよう積む");
+        assert!(s.redo_stack.is_empty());
+
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(2);
+        s.pending
+            .insert(id, JobHistoryContext::Forward(from_template_record()));
+        s.apply_completion(id, false, None, vec![]);
+        assert!(s.undo_stack.is_empty(), "何も残していない失敗は積まない");
+
+        // やり直しが残した場合も、記録を Undo 側へ移す（Redo 側へ戻すと残った生成物が漏れる）。
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(3);
+        s.pending
+            .insert(id, JobHistoryContext::Redo(from_template_record().into()));
+        s.apply_completion(id, false, Some(left), vec![]);
+        assert_eq!(s.undo_stack.len(), 1);
+        assert!(s.redo_stack.is_empty());
     }
 
     // ─── 一括フォルダー作成（#1365）─────────────────────────────────────────

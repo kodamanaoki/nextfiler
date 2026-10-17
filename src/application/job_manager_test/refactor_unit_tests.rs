@@ -1542,3 +1542,57 @@ fn create_files_undo_info_lists_created_paths() {
         vec![(dir.path().join("c.dat"), dir.path().join("c.dat"))]
     );
 }
+
+/// 作りかけを消せずに残した失敗（`left_behind`）は、失敗に数えつつ実績へも載せる（Undo が
+/// ごみ箱へ送れるように。PR#2694 レビュー P2 の再指摘）。消せた失敗は実績へ載せない。
+#[test]
+fn create_files_records_a_failed_item_that_was_left_behind() {
+    use crate::infrastructure::shell_new::TemplateCreateError;
+    use std::path::Path;
+
+    let mut items = Vec::new();
+    let mut outcome = CreateFilesOutcome::default();
+    let failed = |left_behind| {
+        Err(TemplateCreateError {
+            error: AppError::Io(std::io::Error::other("disk full")),
+            left_behind,
+        })
+    };
+
+    let r = super::super::jobs::record_template_result(
+        failed(true),
+        Path::new(r"C:\d\stuck.txt"),
+        &mut items,
+        &mut outcome,
+    );
+    assert!(r.is_err());
+    let r = super::super::jobs::record_template_result(
+        failed(false),
+        Path::new(r"C:\d\clean.txt"),
+        &mut items,
+        &mut outcome,
+    );
+    assert!(r.is_err());
+    let r = super::super::jobs::record_template_result(
+        Ok(()),
+        Path::new(r"C:\d\ok.txt"),
+        &mut items,
+        &mut outcome,
+    );
+    assert!(r.is_ok());
+
+    assert_eq!(
+        items,
+        vec![
+            (
+                PathBuf::from(r"C:\d\stuck.txt"),
+                PathBuf::from(r"C:\d\stuck.txt")
+            ),
+            (PathBuf::from(r"C:\d\ok.txt"), PathBuf::from(r"C:\d\ok.txt")),
+        ],
+        "残した失敗と成功だけが実績に載る"
+    );
+    assert_eq!(outcome.created, 1);
+    let failed_names: Vec<&str> = outcome.failed.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(failed_names, vec!["stuck.txt", "clean.txt"]);
+}
