@@ -3467,7 +3467,7 @@ fn copy_one_item(
                     byte_scope: crate::domain::file_system::ByteProgressScope::Item,
                 });
             }
-            writer.flush().map_err(AppError::Io)?;
+            writer.flush().map_err(AppError::from_io)?;
             // **書き込みハンドルを先に落とす**（#1827）。宛先の実体が確定するのが `flush()`
             // だとは限らない——`DropboxWriter::drop` はここでアップロードセッションを確定する
             // （`finish(false)`。#1080）。落とす前に日時を書くと、まだ在らない / これから
@@ -3578,8 +3578,109 @@ fn copy_one_item(
 ///
 /// `verify_pairs` は書き込みを終えたファイルの `(出所, 着地)` の控え先（#1387）。`Some` のときだけ
 /// 積む。スキップ・失敗・変換書き出しの項目は積まない。
+///
+/// **書き込みバッチ（#1477）。** 宛先 FS の [`begin_write_batch`] と [`commit_write_batch`] で
+/// 全体を挟む（キャンセル・失敗の終わり方でも commit する）。書庫のように全体を書き直す形式は、
+/// 間の書き込みを仮置きして commit で 1 回に確定するため、commit が失敗したら**宛先は 1 件も
+/// 確定していない**——成功扱いだった項目を `Failed { wrote: false }` へ戻し、Move が出所を
+/// 消さないようにする。begin が失敗したら何も書かずに返す。
+///
+/// [`begin_write_batch`]: crate::domain::file_system::WritableFileSystem::begin_write_batch
+/// [`commit_write_batch`]: crate::domain::file_system::WritableFileSystem::commit_write_batch
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cross_fs_copy_items(
+    srcs: Vec<PathBuf>,
+    src_names: Option<&[String]>,
+    dest_names: Option<&[Option<String>]>,
+    src_fs: Arc<dyn FileSystem>,
+    dest_dir: PathBuf,
+    dest_fs: Arc<dyn FileSystem>,
+    progress_callback: &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    conflict: &mut ConflictResolver,
+    preserve_dir_timestamps: bool,
+    password_source: crate::domain::file_system::PasswordSource<'_>,
+    verify_pairs: Option<&std::cell::RefCell<Vec<crate::application::copy_verify::VerifyPair>>>,
+) -> (
+    Vec<ItemOutcome>,
+    Vec<crate::domain::file_system::UnfinishedItem>,
+    Result<(), AppError>,
+) {
+    let Some(w_dest_fs) = dest_fs.as_writable() else {
+        return (
+            Vec::new(),
+            Vec::new(),
+            Err(AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Destination file system does not support writing",
+            ))),
+        );
+    };
+    // begin が失敗したら何も書いていない（commit も呼ばない）。
+    if let Err(e) = w_dest_fs.begin_write_batch() {
+        return (Vec::new(), Vec::new(), Err(e));
+    }
+    let srcs_for_names = srcs.clone();
+    let (mut outcomes, mut unfinished, result) = cross_fs_copy_items_in_batch(
+        srcs,
+        src_names,
+        dest_names,
+        src_fs,
+        dest_dir,
+        dest_fs.clone(),
+        progress_callback,
+        cancellation_token,
+        conflict,
+        preserve_dir_timestamps,
+        password_source,
+        verify_pairs,
+    );
+    let Err(ce) = w_dest_fs.commit_write_batch() else {
+        return (outcomes, unfinished, result);
+    };
+    // commit が失敗: 仮置きした書き込みは 1 件も確定していない。
+    for (index, outcome) in outcomes.iter_mut().enumerate() {
+        let was_written = matches!(
+            outcome.kind,
+            ItemOutcomeKind::Copied { .. }
+                | ItemOutcomeKind::CopiedPartial { .. }
+                | ItemOutcomeKind::Converted { .. }
+                | ItemOutcomeKind::Landed { .. }
+        );
+        match outcome.kind {
+            ItemOutcomeKind::Failed { .. } => {
+                outcome.kind = ItemOutcomeKind::Failed { wrote: false };
+            }
+            _ if was_written => {
+                outcome.kind = ItemOutcomeKind::Failed { wrote: false };
+                outcome.descendants.clear();
+                let top_src = outcome.src.clone();
+                unfinished.push(crate::domain::file_system::UnfinishedItem {
+                    top_src: top_src.clone(),
+                    src: top_src.clone(),
+                    name: top_level_name(
+                        src_names,
+                        index,
+                        srcs_for_names.get(index).unwrap_or(&top_src),
+                    ),
+                    rel_dir: Vec::new(),
+                    kind: crate::domain::file_system::UnfinishedKind::Failed {
+                        detail: crate::domain::file_system::FailureDetail::of(&ce),
+                    },
+                    landed_name: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    if let Some(pairs) = verify_pairs {
+        pairs.borrow_mut().clear();
+    }
+    (outcomes, unfinished, Err(ce))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cross_fs_copy_items_in_batch(
     srcs: Vec<PathBuf>,
     // トップレベル項目の表示名（`srcs` と同じ並び）。一覧（#1904）の名前欄に使う。
     // **`srcs` から導けない**——フラット id 系では `file_name()` が id を返す。

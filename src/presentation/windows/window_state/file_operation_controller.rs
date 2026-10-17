@@ -4617,8 +4617,8 @@ mod tests {
     /// 「コピーが FS へ届いたか」に置くのは、そこが**実際に取り出しが起きた**最初の地点だから。
     ///
     /// 展開先が**尋ねられる**ことも同時に見る（初期値は書庫が置かれているフォルダー）。
-    /// カレント（書庫の中）を初期値にすると、そのまま Enter を押した利用者が読み取り専用の
-    /// 場所へ書きに行くことになる。
+    /// カレント（書庫の中）を初期値にすると、そのまま Enter を押した利用者が書庫の中（ZIP 以外・
+    /// ネストした書庫では読み取り専用）へ書きに行くことになる。
     #[test]
     fn extract_inside_an_archive_takes_the_selected_entries_to_a_chosen_destination() {
         use crate::application::job_manager::file_op;

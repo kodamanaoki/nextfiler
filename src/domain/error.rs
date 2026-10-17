@@ -849,6 +849,25 @@ fn link_left_suffix(link_left: Option<&LeftLink>) -> String {
 }
 
 impl AppError {
+    /// `io::Error` を `AppError` へ戻す。**書き込み手段（`Write`）越しに運ばれた `AppError` は
+    /// 包みを外して元へ戻す**（#1477）。
+    ///
+    /// `Write::flush` は `io::Error` しか返せないので、flush で確定する書き込み手段（書庫の
+    /// `StagedWriter`）は `io::Error::other(AppError)` に包んで返す。flush を受ける側が
+    /// `AppError::Io` で包み直すと、文言は `Display`（ログ用、i18n キーがそのまま出る）を通って
+    /// 利用者へ届く。**flush の失敗はここを通すこと**。
+    pub fn from_io(e: io::Error) -> Self {
+        if !e.get_ref().is_some_and(|inner| inner.is::<AppError>()) {
+            return AppError::Io(e);
+        }
+        match e.into_inner().map(|inner| inner.downcast::<AppError>()) {
+            Some(Ok(app)) => *app,
+            // 直前に型を確かめているので来ない。来ても失敗を捨てない。
+            Some(Err(other)) => AppError::Io(io::Error::other(other)),
+            None => AppError::Io(io::Error::other("I/O error")),
+        }
+    }
+
     /// 包みを剥がした**本当の失敗理由**を返す（#1802）。包んでいなければ自分自身。
     ///
     /// [`AppError::Unresolved`] は「解決を経ずに掴んでいた」という素性を運ぶだけの包みなので、
@@ -1234,6 +1253,24 @@ impl AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Write::flush` 越しに運ばれた `AppError` は元の形へ戻る（#1477）。`Io` に包んだままだと
+    /// 書庫の書き換え失敗が i18n キーの生文字列で利用者へ出る。
+    #[test]
+    fn from_io_unwraps_an_app_error_carried_through_a_writer() {
+        // 比べるのは「包む前と同じ詳細が戻るか」で、キーの文言そのものではない。
+        let detail = ErrorDetail::key("error-detail-archive-write-replace-failed");
+        let carried = io::Error::other(AppError::ArchiveError(detail.clone()));
+        match AppError::from_io(carried) {
+            AppError::ArchiveError(back) => assert_eq!(back, detail),
+            other => panic!("ArchiveError のキーが戻るべき: {other:?}"),
+        }
+        // ふつうの I/O 失敗は従来どおり `Io`。
+        let plain = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(
+            matches!(AppError::from_io(plain), AppError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied)
+        );
+    }
 
     /// ログ用の `Display` が**引数まで**出すこと（#1652 / PR #1655 のレビュー指摘）。
     ///

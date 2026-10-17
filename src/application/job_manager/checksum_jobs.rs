@@ -237,7 +237,7 @@ impl FileJob for CreateChecksumJob {
                 let mut writer = w_fs.open_write(&target, Some(body.len() as u64), None, None)?;
                 writer.write_all(body.as_bytes()).map_err(AppError::Io)?;
                 // クラウド FS では `flush` の完了がアップロードの完了。
-                writer.flush().map_err(AppError::Io)?;
+                writer.flush().map_err(AppError::from_io)?;
                 drop(writer);
                 report(total_bytes, name);
             }

@@ -119,8 +119,9 @@ src/
 │   ├── local_filesystem.rs        # LocalFileSystem 本体
 │   ├── local_filesystem/          # query / crud / transfer / archive / validation /
 │   │                              #   progress_sink / shell_action / win32_error_codes / tests
-│   ├── archive_filesystem.rs      # アーカイブFS 実装（読み取り専用）
+│   ├── archive_filesystem.rs      # アーカイブFS 実装（物理書庫の ZIP のみ書き込み可）
 │   ├── zip_provider.rs            # ZIP 形式
+│   ├── zip_edit.rs                # ZIP 書庫の編集合成器（#1477。触らないエントリは元のバイト範囲のまま写す）
 │   ├── rar_provider.rs            # RAR 形式
 │   ├── sevenz_provider.rs         # 7z 形式
 │   ├── tar_provider.rs            # tar 系（.tar / .tar.gz / .tar.bz2 / .tar.xz 等）
@@ -335,7 +336,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 
 | ケイパビリティ            | アクセサ                | 実装する FS                             | `None` のときの扱い                       |
 | ------------------------- | ----------------------- | --------------------------------------- | ----------------------------------------- |
-| `WritableFileSystem`      | `as_writable()`         | ローカル / `GraphFileSystem` / `RestCloudFileSystem` / WebDAV / `ConnectionFileSystem`（SFTP・FTP） | 読み取り専用（アーカイブ FS・疑似ルート FS） |
+| `WritableFileSystem`      | `as_writable()`         | ローカル / `GraphFileSystem` / `RestCloudFileSystem` / WebDAV / `ConnectionFileSystem`（SFTP・FTP） / アーカイブ FS（物理書庫の ZIP のみ。#1477） | 読み取り専用（ネストした書庫・ZIP 以外の書庫・疑似ルート FS） |
 | `CompressibleFileSystem`  | `as_compressible()`     | ローカルのみ                            | 圧縮/展開コマンドの入口ガードが弾く       |
 | `ShellActionFileSystem`   | `as_shell_actionable()` | ローカル / シェルネームスペース          | `as_web_openable()` へフォールバック      |
 | `WebOpenableFileSystem`   | `as_web_openable()`     | `GraphFileSystem` / `RestCloudFileSystem` / WebDAV（#857 / #858） | 外部で開く手段が無い                      |
@@ -460,7 +461,8 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | モジュール                                  | 責務                                                         |
 | ------------------------------------------- | ------------------------------------------------------------ |
 | `local_filesystem.rs`                       | `FileSystem` トレイトの Windows ローカルファイルシステム実装 |
-| `archive_filesystem.rs`                     | `FileSystem` トレイトのアーカイブファイルシステム実装（読み取り専用） |
+| `archive_filesystem.rs`                     | `FileSystem` トレイトのアーカイブファイルシステム実装（物理書庫の ZIP のみ書き込み可。それ以外は読み取り専用） |
+| `zip_edit.rs`                               | ZIP 書庫の編集合成器（#1477）。既存エントリを元のバイト範囲のまま新しい書庫へ写し、追加・削除・改名分だけを合成する。`ArchiveFileSystem` の書き込み側（`archive_filesystem/writable.rs`）が `ArchiveEditor` 経由で使う: [`development/archive_providers.md`](development/archive_providers.md#書き込み1477) |
 | `zip_provider.rs` 他 `*_provider.rs`        | `ArchiveProvider` 実装。ZIP / RAR / 7z / tar 系 / gz / bz2 / xz / zst / lz4 / CAB / ISO / LZH に対応。provider の保持と拡張子による選択は `ArchiveSchemeProvider`（#691）が担う。詳細: [`development/archive_providers.md`](development/archive_providers.md) |
 | `rest_cloud_filesystem.rs` / `graph_filesystem.rs` / `cloud_primitives.rs` | クラウド FS の共通基盤（#689）。クラウドは **2 クラスタ**に分かれ、簡易REST三種（Dropbox / Box / Google Drive）は `RestCloudFileSystem<P>` + `CloudProvider`、Graph 双子（OneDrive / SharePoint）は `GraphFileSystem<P>` + `GraphProvider` を土台とする。両者に共通するのは `cloud_primitives` のプリミティブ（ストリーミングダウンロード・レスポンス検証・進捗表示名）のみ |
 | `sharepoint_filesystem.rs` / `onedrive_filesystem.rs` / `google_drive_filesystem.rs` / `dropbox_filesystem.rs` / `box_filesystem.rs` | 上記基盤に差し込む各サービスの固有点（URL 構造・モデル・認証・エラー整形）。実装ガイド: [`development/cloud_storage_providers.md`](development/cloud_storage_providers.md)／個別仕様: [SharePoint](specs/filesystem/sharepoint.md) / [OneDrive](specs/filesystem/onedrive.md) / [Google Drive](specs/filesystem/google_drive.md) / [Dropbox](specs/filesystem/dropbox.md) / [Box](specs/filesystem/box.md) |
@@ -762,7 +764,7 @@ Application 層のうち、**FS の生成・配線や OS 機能の実行その�
 Domain のみに依存し、Win32 にも具象 FS にも触れないため、`MockFileSystem` だけでユニットテスト
 できる。
 
-なお `grep -rl "crate::infrastructure" src/application/` は **33 ファイル**返す。うち 12 件は
+なお `grep -rl "crate::infrastructure" src/application/` は **34 ファイル**返す。うち 13 件は
 `job_manager_test/` 配下のテストコードで、残る 21 件のうち **7 件**（`preview.rs` /
 `roles_updater.rs` / `home_model.rs` / `jump_list.rs` / `overlay_provider.rs` / `tag_manager.rs` /
 `icon_tuning.rs`）は

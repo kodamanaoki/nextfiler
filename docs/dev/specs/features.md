@@ -13,7 +13,7 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 | ------------------------ | --------------------------------------------------------- |
 | **ローカル**             | Windows ファイルシステム（UNC パスを含む）                |
 | **シェルネームスペース** | PC・ごみ箱などのシェルネームスペースのブラウズ            |
-| **圧縮ファイル**         | 圧縮ファイルのブラウズ（読み取り専用。ZIP / RAR / 7z / tar 系 / gz / bz2 / xz / zst / lz4 / CAB / ISO / LZH）。アーカイブ内のアーカイブも多段で開ける |
+| **圧縮ファイル**         | 圧縮ファイルのブラウズ（ZIP / RAR / 7z / tar 系 / gz / bz2 / xz / zst / lz4 / CAB / ISO / LZH）。**物理書庫の ZIP だけは書き込み可**（追加・削除・名前の変更など、#1477）で、ネストした書庫と ZIP 以外は読み取り専用。アーカイブ内のアーカイブも多段で開ける |
 | **クラウド**             | SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox / Box。サービスごとに有効／無効を設定でき、既定はすべて無効。iCloud Drive は公開 API が無いため対象外（iCloud for Windows の同期フォルダーをローカルとして扱う）。デスクトップクライアントの同期フォルダー（OneDrive / iCloud Drive / Nutstore / SeaDrive ほか Cloud Files API に乗るもの、Dropbox、Google Drive for desktop のミラーフォルダー、Box Drive、pCloud の同期フォルダー）は自動検出してツリーの「同期フォルダー」セクションに並べる（#1508 / #2467 / #2468 / #2470 / #2472 / #2473） |
 | **ネットワーク**         | SMB（UNC パスとして扱う。ツリーの「ネットワーク」→ サーバー（`\\HOST`）→ 共有と辿れ、サーバーの共有一覧は WNet で列挙する #1489）/ SFTP（`sftp://`）/ FTP・FTPS（`ftp://` / `ftps://`）/ WebDAV（`webdav://` / `davs://`）/ S3・S3 互換（`s3://` / `s3http://`）/ Seafile（`seafile://` / `seafilehttp://`、Web API） |
 | **疑似フォルダー**       | ツリーのセクション見出し（`pinned://` / `tag://` / `drives://` / `cloud://` / `sync://` / `wsl://`）、クラウドの合成ルート（`onedrive-root://` / `sharepoint-root://`）、検索結果（`search://`）、タグの横断集約（`tag://{id}`） |

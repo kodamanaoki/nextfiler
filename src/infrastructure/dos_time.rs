@@ -10,7 +10,10 @@
 //! なお 7z (Windows FILETIME) / tar・gz (Unix エポック秒) / ISO (GMT オフセット付き) の
 //! ように元データが UTC 基準の形式は対象外で、これらは各プロバイダーがそのまま扱う。
 
-use chrono::{Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone};
+use chrono::{
+    DateTime, Datelike, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta,
+    TimeZone, Timelike,
+};
 use std::time::SystemTime;
 
 /// DST 開始で存在しない壁時計を前進させて解決するときの刻み幅（分）。
@@ -70,6 +73,25 @@ pub fn dos_bits_to_system_time(dos_datetime: u32) -> Option<SystemTime> {
     let year = ((dos_datetime >> 25) & 0x7f) as i32 + 1980;
 
     dos_ymd_hms_to_system_time(year, month, day, hour, minute, second)
+}
+
+/// [`dos_local_to_system_time`] の逆変換。`SystemTime` を**現地時刻の壁時計**にして、
+/// MS-DOS の `(日付, 時刻)` ビット列（それぞれ 16 bit）へ詰める。
+///
+/// 秒は 2 秒単位に切り捨てる。MS-DOS 形式が表せる 1980 年未満・2107 年超は `None`。
+/// 書き込み側（書庫への追加・日時変更）が、読み側と同じ「現地時刻の壁時計」の規約で
+/// 格納するための対（#1154）。
+pub fn system_time_to_dos_local(t: SystemTime) -> Option<(u16, u16)> {
+    let local = DateTime::<Local>::from(t);
+    let year = local.year();
+    if !(1980..=2107).contains(&year) {
+        return None;
+    }
+    let date = (((year - 1980) as u16) << 9) | ((local.month() as u16) << 5) | local.day() as u16;
+    let time = ((local.hour() as u16) << 11)
+        | ((local.minute() as u16) << 5)
+        | (local.second() / 2) as u16;
+    Some((date, time))
 }
 
 /// 壁時計を指定タイムゾーンの一時点へ解決する。
@@ -170,6 +192,57 @@ mod tests {
         assert_eq!(dos_ymd_hms_to_system_time(2026, 1, 32, 0, 0, 0), None);
         // 時 24 も存在しない
         assert_eq!(dos_ymd_hms_to_system_time(2026, 1, 1, 24, 0, 0), None);
+    }
+
+    /// 逆変換は読み側と対称: ビット列 → `SystemTime` → ビット列で元に戻る。
+    #[test]
+    fn system_time_to_dos_local_round_trips_with_dos_local_to_system_time() {
+        // 2000-06-15 13:30:44（秒は 2 秒単位に収まる値）
+        let naive = NaiveDate::from_ymd_opt(2000, 6, 15)
+            .unwrap()
+            .and_hms_opt(13, 30, 44)
+            .unwrap();
+        let t = dos_local_to_system_time(naive).expect("変換できるべき");
+        let (date, time) = system_time_to_dos_local(t).expect("変換できるべき");
+
+        assert_eq!(date, ((20u16 << 9) | (6 << 5) | 15));
+        assert_eq!(time, ((13u16 << 11) | (30 << 5) | 22));
+        let back = dos_bits_to_system_time(((date as u32) << 16) | time as u32).unwrap();
+        assert_eq!(back, t);
+    }
+
+    /// 奇数秒は 2 秒単位へ切り捨てる。
+    #[test]
+    fn system_time_to_dos_local_truncates_odd_seconds() {
+        let naive = NaiveDate::from_ymd_opt(2024, 1, 1)
+            .unwrap()
+            .and_hms_opt(12, 0, 59)
+            .unwrap();
+        let t = dos_local_to_system_time(naive).unwrap();
+        let (_, time) = system_time_to_dos_local(t).unwrap();
+        assert_eq!(time & 0x1f, 29);
+    }
+
+    /// 1980 未満・2107 超は MS-DOS 形式で表せない。
+    #[test]
+    fn system_time_to_dos_local_rejects_out_of_range_years() {
+        let before = NaiveDate::from_ymd_opt(1979, 12, 31)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        let after = NaiveDate::from_ymd_opt(2108, 1, 2)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        assert_eq!(
+            system_time_to_dos_local(dos_local_to_system_time(before).unwrap()),
+            None
+        );
+        assert_eq!(
+            system_time_to_dos_local(dos_local_to_system_time(after).unwrap()),
+            None
+        );
+        assert_eq!(system_time_to_dos_local(SystemTime::UNIX_EPOCH), None);
     }
 
     // --- DST の折り返し規約 ---

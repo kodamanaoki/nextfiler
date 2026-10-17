@@ -265,6 +265,7 @@ UI スレッド
 
 クラウド（SharePoint / OneDrive / Google Drive / Dropbox / Box）と接続型 FS（SFTP / FTP / WebDAV）、
 アーカイブには監視が無く、上の 2 経路——親ディレクトリ監視も存在確認タイマーも——が働かない。
+（ZIP 書庫への書き込み後の一覧は、監視ではなくファイル操作ジョブの完了で全ペインを再列挙して反映する。）
 **判定と祖先探索は同じ経路（`AppMessage::FolderExistenceProbed`）を通し、起こし方だけを変えている。**
 
 | | ローカル | 監視を持たない FS |

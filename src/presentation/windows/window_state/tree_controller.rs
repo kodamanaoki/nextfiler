@@ -3284,7 +3284,8 @@ impl TreeController {
 ///   セクション見出しになる（`VirtualPath::parent()`、#656）
 /// - ピン留め項目（`pinned://` **直下**）。実フォルダーのパスを持つためパスだけでは実階層の
 ///   ノードと区別できず、ツリー上の親で判別するほかない
-/// - シェル名前空間（ごみ箱・ネットワーク）・アーカイブ内（読み取り専用 FS）・検索結果
+/// - シェル名前空間（ごみ箱・ネットワーク）・アーカイブ内（ZIP は #1477 で書き込み可だが、ツリー上のノード改名は後続 Issue まで
+///   断る。それ以外の書庫は読み取り専用 FS）・検索結果
 fn is_renamable_tree_node(vpath: &VirtualPath, tree_parent: Option<&VirtualPath>) -> bool {
     // ルートノードはセクション見出しやホーム等の特殊ノードで、改名の対象にならない。
     let Some(tree_parent) = tree_parent else {

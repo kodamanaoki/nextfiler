@@ -191,9 +191,9 @@ pub struct CommandContext {
     /// フォーカス（コンテンツペイン）のときだけ `writable` と同じ値を入れ、確定しないときは
     /// 真のままにする（[`needs_writable_target`] のポリシー）。
     ///
-    /// 判定の源は FS の `as_writable()` だけで、「アーカイブかどうか」は見ない。書庫への直接
-    /// 書き込み（#1477）が入って `ArchiveFileSystem::as_writable()` が `Some` を返すように
-    /// なれば、ここも実行時ガードも自動的に開く。
+    /// 判定の源は FS の `as_writable()` だけで、「アーカイブかどうか」は見ない。#1477 で ZIP
+    /// （物理書庫）が書き込み可能になり（`ArchiveFileSystem::as_writable()` が `Some`）、ここも
+    /// 実行時ガードも自動的に開いた。ネストした書庫と ZIP 以外は従来どおり読み取り専用。
     pub target_writable: bool,
     /// アクティブペインの一覧の行が、カレントの FS ではなく**行ごとに実 FS を引く**一覧か。
     /// 横断集約一覧（`pinned://` / `tag://{id}`, #1644）と、Shell 一覧（`shell:Desktop` 等、

@@ -490,7 +490,7 @@ impl FileExecuteController {
                 return EditAction::Warn(EditBlocked::RemoteMultiple);
             }
             let (fs, path) = targets.swap_remove(index);
-            // 書き戻せない置き場所（書庫など）では、編集しても保存の行き先が無い。
+            // 書き戻せない置き場所（ネスト書庫・ZIP 以外の書庫など）では、編集しても保存の行き先が無い。
             if fs.as_writable().is_none() {
                 return EditAction::Warn(EditBlocked::NotWritable);
             }

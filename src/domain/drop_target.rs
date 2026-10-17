@@ -4,7 +4,7 @@
 //! 「宛先へ転送を投入してよいか」の純粋な判定ロジックを提供する。Win32 非依存で
 //! 単体テスト可能。実際のジョブ投入や UI 反映は呼び出し側が行う。
 
-use super::file_system::{FileSystem, TransferSource, is_same_filesystem};
+use super::file_system::{FileSystem, TransferSource, is_same_store, physical_path_contains};
 use super::fs_boundary_path::join_child;
 use std::path::{Path, PathBuf};
 
@@ -31,10 +31,14 @@ pub enum DropEligibility {
 /// 対してパスの包含関係だけで自己/子孫判定をしてしまう。
 ///
 /// 空の選択は真（判定の対象が無いので「混ざっていない」）。呼び出し側は空を先に弾く。
+///
+/// **同じ物理書庫の別インスタンスも同一**（#1477）。書庫 FS はペインごとに別インスタンスなので、
+/// インスタンス比較だけだと両ペインで同じ書庫を開いたときの自己転送ガードが効かない
+/// （[`is_same_store`]）。
 pub fn all_same_filesystem(sources: &[TransferSource], dest_fs: &dyn FileSystem) -> bool {
     sources
         .iter()
-        .all(|s| is_same_filesystem(s.fs.as_ref(), dest_fs))
+        .all(|s| is_same_store(s.fs.as_ref(), dest_fs))
 }
 
 /// 全 source が宛先と同一 FS で、かつ全 source の親ディレクトリが**実効宛先**と一致するなら
@@ -139,6 +143,19 @@ pub fn evaluate_drop(
         return DropEligibility::Redundant;
     }
 
+    // move で書庫ファイル自身（またはそれを含むフォルダー）をその書庫の中へ入れると、書庫を
+    // エントリとして書き込んだ後に出所（＝物理書庫）を消して、書庫ごと失う（#1477）。出所と
+    // 宛先は FS が別（ローカルと書庫）なので下の同一 FS 前提の判定には掛からない。copy は
+    // 書庫の中に古い写しが入るだけでデータは失われないので許す。
+    if is_move
+        && let Some(archive) = dest_fs.backing_file()
+        && sources
+            .iter()
+            .any(|s| physical_path_contains(&s.path, archive))
+    {
+        return DropEligibility::IntoSelfOrChild;
+    }
+
     // move では自分自身/子孫フォルダーを宛先にできない。パスの包含関係でしか判定できないため
     // 宛先と同一 FS の項目についてのみ評価する（`starts_with` は宛先＝source 自身のケースも含む）。
     //
@@ -150,7 +167,7 @@ pub fn evaluate_drop(
     // 転送だけを特別扱いで許すと壊れた形になるので、`subtree` が付いた項目は `is_move` と
     // 同じ扱いに揃える。
     if sources.iter().any(|s| {
-        is_same_filesystem(s.fs.as_ref(), dest_fs)
+        is_same_store(s.fs.as_ref(), dest_fs)
             && target_dir.starts_with(&s.path)
             && (is_move || s.subtree.is_some())
     }) {
@@ -170,7 +187,7 @@ pub fn masked_into_self(
 ) -> bool {
     sources.iter().any(|s| {
         s.subtree.is_some()
-            && is_same_filesystem(s.fs.as_ref(), dest_fs)
+            && is_same_store(s.fs.as_ref(), dest_fs)
             && target_dir.starts_with(&s.path)
     })
 }
@@ -178,8 +195,8 @@ pub fn masked_into_self(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::file_system::RelativeLocation;
-    use crate::tests::mocks::{MockDelegatingFs, MockFileSystem, MockReadOnlyFs};
+    use crate::domain::file_system::{RelativeLocation, is_same_filesystem};
+    use crate::tests::mocks::{MockBackedFs, MockDelegatingFs, MockFileSystem, MockReadOnlyFs};
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -215,6 +232,89 @@ mod tests {
                 subtree: None,
             })
             .collect()
+    }
+
+    fn backed_fs(archive: &str) -> Arc<dyn FileSystem> {
+        Arc::new(MockBackedFs::new(archive))
+    }
+
+    /// 同じ物理書庫の別インスタンスは、自己転送・冗長転送の判定では同じ保存先（#1477）。
+    /// 書庫が違えば別（従来どおり投入してよい）。
+    #[test]
+    fn two_instances_of_the_same_archive_are_the_same_store_for_redundancy() {
+        let left = backed_fs("C:\\work\\a.zip");
+        let right = backed_fs("c:/WORK/A.ZIP");
+        let other = backed_fs("C:\\work\\b.zip");
+        let sources = srcs(&["a.txt"], &left);
+
+        assert!(!is_same_filesystem(left.as_ref(), right.as_ref()));
+        assert!(is_redundant_transfer(
+            &sources,
+            Path::new(""),
+            right.as_ref()
+        ));
+        assert_eq!(
+            evaluate_drop(true, &sources, Path::new(""), right.as_ref()),
+            DropEligibility::Redundant
+        );
+        assert!(!is_redundant_transfer(
+            &sources,
+            Path::new(""),
+            other.as_ref()
+        ));
+        assert_eq!(
+            evaluate_drop(true, &sources, Path::new(""), other.as_ref()),
+            DropEligibility::Eligible
+        );
+    }
+
+    #[test]
+    fn moving_a_folder_into_its_own_child_across_archive_instances_is_refused() {
+        let left = backed_fs("C:\\work\\a.zip");
+        let right = backed_fs("C:\\work\\a.zip");
+        let sources = srcs(&["dir"], &left);
+
+        assert_eq!(
+            evaluate_drop(true, &sources, Path::new("dir/sub"), right.as_ref()),
+            DropEligibility::IntoSelfOrChild
+        );
+        let other = backed_fs("C:\\work\\b.zip");
+        assert_eq!(
+            evaluate_drop(true, &sources, Path::new("dir/sub"), other.as_ref()),
+            DropEligibility::Eligible
+        );
+    }
+
+    #[test]
+    fn moving_an_archive_or_its_ancestor_into_that_archive_is_refused() {
+        let archive = backed_fs("C:\\work\\a.zip");
+        let local = mock_fs();
+        for src in ["C:\\work\\a.zip", "C:\\work", "c:\\WORK\\A.ZIP"] {
+            assert_eq!(
+                evaluate_drop(true, &srcs(&[src], &local), Path::new(""), archive.as_ref()),
+                DropEligibility::IntoSelfOrChild,
+                "{src}"
+            );
+            assert_eq!(
+                evaluate_drop(
+                    false,
+                    &srcs(&[src], &local),
+                    Path::new(""),
+                    archive.as_ref()
+                ),
+                DropEligibility::Eligible,
+                "copy は許す: {src}"
+            );
+        }
+        assert_eq!(
+            evaluate_drop(
+                true,
+                &srcs(&["C:\\workspace"], &local),
+                Path::new(""),
+                archive.as_ref()
+            ),
+            DropEligibility::Eligible
+        );
     }
 
     #[test]

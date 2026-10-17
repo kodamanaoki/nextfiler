@@ -63,6 +63,54 @@ pub fn is_archive_extension(name: &str) -> bool {
         || lower.ends_with(".lha")
 }
 
+/// 追加するエントリの中身（#1477）。
+#[derive(Debug, Clone)]
+pub enum ArchiveAddSource {
+    /// 中身を読む一時ファイル。
+    File(PathBuf),
+    Empty,
+    Directory,
+}
+
+/// 書庫へ追加する 1 エントリ。
+#[derive(Debug, Clone)]
+pub struct ArchiveAddition {
+    /// 書庫内のパス（復号後・`/` 区切り・先頭末尾の `/` なし）。
+    pub path: String,
+    pub source: ArchiveAddSource,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// 1 回の書き換えで行う編集。適用順は deletions → renames → copies → retimes → additions。
+/// 名前の照合は復号後・`/` 区切り・先頭末尾 `/` なしの形で行う。
+#[derive(Debug, Clone, Default)]
+pub struct ArchiveEditPlan {
+    /// エントリ path。フォルダーなら配下全部も消す。
+    pub deletions: Vec<String>,
+    /// (from, to)。ファイル単体、またはフォルダー接頭辞の付け替え。
+    pub renames: Vec<(String, String)>,
+    /// (from, to)。元を残したまま複製（ファイルまたはフォルダー）。
+    pub copies: Vec<(String, String)>,
+    /// 既存エントリの更新日時変更。
+    pub retimes: Vec<(String, std::time::SystemTime)>,
+    /// 新規。同名の既存（適用後に残るもの）があれば置き換える。
+    pub additions: Vec<ArchiveAddition>,
+}
+
+/// 書庫を書き換えられる形式の口（#1477）。現状は ZIP だけが持つ。
+pub trait ArchiveEditor: Send + Sync {
+    /// 書き換えてよい書庫か（暗号化・ZIP64 等を断る）。バッチ開始時に 1 回呼ぶ。
+    fn check_editable(&self, archive_path: &Path) -> Result<(), AppError>;
+
+    /// `plan` を 1 回の原子的な書き換えで適用する。失敗時は書庫を変えない。
+    fn apply(
+        &self,
+        archive_path: &Path,
+        plan: &ArchiveEditPlan,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError>;
+}
+
 /// 圧縮形式プロバイダーのトレイト。
 ///
 /// ZIP / RAR / 7z / tar 系 / gz 系など各圧縮形式がこのトレイトを実装する。
@@ -133,6 +181,14 @@ pub trait ArchiveProvider: Send + Sync {
     ///
     /// [`ArchiveEncoding`]: crate::application::archive_encoding::ArchiveEncoding
     fn filename_code_page_default(&self) -> Option<u32> {
+        None
+    }
+
+    /// この形式の書庫を書き換える口（#1477）。書き換えられない形式は `None`。
+    ///
+    /// **UI 側で拡張子を見て判断しない**ための問い合わせ口（`uses_filename_code_page` と同じ
+    /// 理由）。書き写すと、対応形式が増えたときに導線の出し分けだけ取り残される。
+    fn editor(&self) -> Option<&dyn ArchiveEditor> {
         None
     }
 

@@ -1,11 +1,14 @@
 use crate::application::archive_encoding::ArchiveEncoding;
 use crate::application::archive_password::ArchivePassword;
-use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
+use crate::domain::archive_provider::{
+    ArchiveEditPlan, ArchiveEditor, ArchiveEntry, ArchiveProvider, read_prefix,
+};
 use crate::domain::error::AppError;
 use crate::infrastructure::code_page;
 use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceFailure, SourceOpener, failure_or_io,
 };
+use crate::infrastructure::zip_edit;
 use crate::infrastructure::zip_utils;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
@@ -331,6 +334,21 @@ impl Default for ZipArchiveProvider {
     }
 }
 
+impl ArchiveEditor for ZipArchiveProvider {
+    fn check_editable(&self, archive_path: &Path) -> Result<(), AppError> {
+        zip_edit::read_index(archive_path, self.code_page_for(archive_path)).map(|_| ())
+    }
+
+    fn apply(
+        &self,
+        archive_path: &Path,
+        plan: &ArchiveEditPlan,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        zip_edit::apply(archive_path, self.code_page_for(archive_path), plan, cancel)
+    }
+}
+
 impl ArchiveProvider for ZipArchiveProvider {
     fn supported_extensions(&self) -> &[&str] {
         &["zip"]
@@ -345,6 +363,11 @@ impl ArchiveProvider for ZipArchiveProvider {
     /// `ArchivePassword` から鍵を引いて復号する（#2177）。
     fn accepts_password(&self) -> bool {
         true
+    }
+
+    /// ZIP は `zip_edit` で書き換えられる（#1477）。
+    fn editor(&self) -> Option<&dyn ArchiveEditor> {
+        Some(self)
     }
 
     fn list_entries(
