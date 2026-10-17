@@ -8,7 +8,8 @@
 | --- | :---: | --- | --- |
 | `Breadcrumb`（既定, #676） | 隠れる | — | — |
 | `Edit`（パス編集） | 可視 | パンくずの空白部クリック / `Tab` 巡回（#1532） / パレット `focus-address-bar` | パスとしてナビゲート（登録済みエイリアスの完全一致だけはユーザー定義コマンドを起動, §10 / #1538。`/名前` `/$ラベル` `~` で始まる入力はフォルダーエイリアスとして展開してからナビゲート, §12 / #1461）。打ちかけの入力に応じてサブフォルダー補完の候補を出す（§11 / #1377） |
-| `Filter`（即時フィルター, #642） | 可視 | `/` | 打鍵ごとに適用（Enter でリストへ）。`Shift+Enter` で今の照合語を保持へ移す（保持フィルター、#1347）。保持中はフォルダーを照合から免除して常に表示する（入力中は従来どおりフォルダーも絞る、#2229。保持はフォルダー移動をまたぐので、フォルダーが見えないと配下へ辿れない） |
+| `Filter`（即時フィルター, #642） | 可視 | `/`（ツリー以外にフォーカスがあるとき） | 打鍵ごとに適用（Enter でリストへ）。`Shift+Enter` で今の照合語を保持へ移す（保持フィルター、#1347）。保持中はフォルダーを照合から免除して常に表示する（入力中は従来どおりフォルダーも絞る、#2229。保持はフォルダー移動をまたぐので、フォルダーが見えないと配下へ辿れない） |
+| `TreeFilter`（ツリー絞り込み, #1447） | 可視 | `/`（ツリーが表示中でツリーにフォーカスがあるとき。振り分けは `OmnibarController::activate_for_focus`）/ コマンド `IDM_TREE_FILTER`（メニュー・パレットからはフォーカスの振り分けを通さず直接入る） | 打鍵ごとにツリーのノードを絞り込む（一致ノードとその祖先だけを表示）。照合規則・器・打鍵の扱いは `Filter` と同じ。`Enter` / `Shift+Enter` は絞り込みを維持したままツリーへフォーカスを移す（保持はしない）。一覧の起点（`omnibar_origin`）を持たない——ツリーは窓に 1 本の共有ビューで、ペインを移っても畳まない |
 | `Command`（コマンドパレット, #42） | 可視 | `:` | 選択候補（未選択なら先頭）の `WM_COMMAND` を送出 |
 | `Search`（検索, #649） | 可視 | `S` | 入力語を `SearchQuery::parse_omnibar_text` で解釈し `VirtualPath::Search` へナビゲート（#482） |
 | `Mark`（パターン一括マーク, #860） | 可視 | `G` | 該当行をまとめてマーク |
@@ -22,7 +23,7 @@
 
 `CBS_DROPDOWN` により編集フィールドとドロップダウンリストの両方を持ちます（`CBS_DROPDOWNLIST` と異なり直接入力が可能です）。ドロップダウンの中身は普段はパス履歴＋登録フォルダーで、`Command` / `Tabs` モードの間だけ候補へ差し替わり、モードを抜けるときに `rebuild_history_items()` で作り直されます。`Edit` モードでサブフォルダー補完の候補を出している間も同じドロップダウンが候補へ差し替わります（§11 / #1377）。
 
-検索モードの確定は `search://{base}?q={語}` の形になりますが、`type:` / `after:` / `before:` / `size:` / `attr:` / `content:` / `empty:` / `tag:` のトークン（#650 / #1356 ほか。一覧は [features.md §3](../features.md#3-検索絞り込み)）も追加のクエリ引数として載ります。`base` は現在フォルダーで、現在地が既に検索結果なら元の `base` を引き継ぎます（`search://` の入れ子回避）。
+検索モードの確定は `search://{base}?q={語}` の形になりますが、`type:` / `after:` / `before:` / `size:` / `attr:` / `content:` / `empty:` / `tag:` に加え、検索範囲を決める `in:` / `exclude:`（#1400）とメタデータ条件（`width:` / `taken:` / `title:` など、#2572）のトークン（#650 / #1356 ほか。一覧は [features.md §3](../features.md#3-検索絞り込み)）も追加のクエリ引数として載ります。`base` は現在フォルダーで、現在地が既に検索結果なら元の `base` を引き継ぎます（`search://` の入れ子回避）。
 
 ---
 
@@ -88,7 +89,9 @@ Omnibar 化で後から追加されたメソッドには**トレイト側に既�
 | `set_cue_banner(text)` | プレースホルダ（cue banner）を設定/解除する（#644 のモード表示）。COMBOBOX 自体は `EM_SETCUEBANNER` を受けないため、実装は `GetComboBoxInfo` で得た EDIT 子（`hwndItem`）へ転送する。文言は Fluent の `omnibar-*-placeholder` |
 | `apply_font(font)` | フォントを適用する |
 | `set_item_height(index, height)` | ドロップダウンアイテムの高さを設定する。`index = -1` で編集フィールドの高さを決める |
-| `apply_dark_mode(is_dark, text, bg)` | ダークテーマへ追随させる（#833）。詳細は §8 |
+| `apply_field_theme(is_dark, field)` | システム COMBOBOX をテーマへ追随させる（#833）。`is_dark` は非クライアントのダーク化、`field: Option<(文字色, 地の色)>` は EDIT／リストの配色。ライトでも `Some` を渡し、編集時の地をパンくずの島（#2609）と同じ色にそろえる。`None`（ハイコントラスト）はシステム既定の描画に任せる。既定は何もしない。詳細は §8 |
+| `visible_height()` | 選択フィールド（可視部）の実高さ（px, #2609）。`CB_SETITEMHEIGHT` 後の COMBOBOX は指定値どおりの高さにならないため、重ねるパンくずの高さをこれに合わせ、編集モードへの切り替えで跳ばないようにする。取れないときは `None`（既定） |
+| `apply_accessible_name()` | 支援技術向けの名前を現在のロケールで載せ直す（#1667）。既定は no-op。名前は `SetWindowTextW`（ウィンドウテキストは表示中のパスそのもの）ではなく動的アノテーション（`IAccPropServices`）で持つ |
 | `invalidate()` | 再描画をスケジュールする。**現状の呼び出し元なし** |
 
 配置は `main_window_layout` が `get_handle()` を `DeferWindowPos` へ渡して行います（`resize()` は呼び出し元が無く #1194 で廃止）。
@@ -103,7 +106,7 @@ Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`d
 
 `AddressBarKeyHandler`（`keyboard/handlers/address_bar.rs`）が Ctrl+Backspace を**その場で処理し切ります**。履歴/登録フォルダー循環中ならモードを通常へ戻したうえで `delete_word_backwards()` を呼び、`true` を返してキーを消費します。メインウィンドウへも COMBOBOX の既定処理へも渡しません。
 
-したがってこのキーが届くのは、`KeyEventFilter` が `ActiveControl::AddressBar` と判定するとき＝Omnibar が `Edit` / `Breadcrumb` モードのときだけです（振り分けは [keybindings_guide.md](../../development/keybindings_guide.md) を参照）。`Filter` / `Search` / `Mark` / `Command` / `Tabs` の各モードは別ハンドラーへ渡るため、単語削除は起きません。
+したがってこのキーが届くのは、`KeyEventFilter` が `ActiveControl::AddressBar` と判定するとき＝Omnibar が `Edit` / `Breadcrumb` モードのときだけです（振り分けは [keybindings_guide.md](../../development/keybindings_guide.md) を参照）。`Filter` / `TreeFilter` / `Search` / `Mark` / `Command` / `Tabs` の各モードは別ハンドラーへ渡るため、単語削除は起きません。
 
 ### 4.2 削除範囲
 
@@ -142,7 +145,7 @@ Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`d
 | `EM_SETCUEBANNER` | プレースホルダ設定。COMBOBOX ではなく EDIT 子（`hwndItem`）へ送る |
 | `EM_GETSEL` / `EM_SETSEL` | 単語削除の選択範囲取得・キャレット再配置（§4）、全選択（`select_all`＝`EM_SETSEL(0, -1)`）、補完候補を開いたときの選択の復元（`show_dropdown_keeping_text`、§11）。いずれも EDIT 子（`hwndItem`）へ送る |
 | `WM_SETFONT` | フォント適用 |
-| `WM_CTLCOLOREDIT` / `WM_CTLCOLORLISTBOX` | サブクラスで受け、ダーク時に暗色ブラシ・文字色を返す（#833、§8） |
+| `WM_CTLCOLOREDIT` / `WM_CTLCOLORLISTBOX` | サブクラスで受け、`apply_field_theme` が渡された配色（ライト／ダーク。ハイコントラストでは持たない）のブラシ・文字色を返す（#833、§8） |
 | `WM_NCDESTROY` | サブクラスを解除する（`RemoveWindowSubclass`） |
 
 補足：
@@ -166,21 +169,21 @@ Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`d
 | `components/path_completion.rs` | 補完の純粋な規則（入力の分割・補完してよい親の判定・候補の順位付け、§11 / #1377）。I/O を持たない |
 | `windows/main_window_layout.rs` | 配置（`get_handle()` + `DeferWindowPos`）とアイテム高さの決定 |
 | `presentation/dark_mode` | `allow_dark_mode_for_window`（#833） |
-| `presentation/theme` | フォント・配色（`text_primary` / `layer_fill_default`）の供給元。`layout_controller` 経由で渡る |
+| `presentation/theme` | フォント・配色（`text_primary` / パンくずの島と同じ `BreadcrumbColors::field_bg`＝`input_field_fill`）の供給元。`layout_controller` 経由で渡る |
 
 ---
 
 ## 7. リソース管理
 
 - `handle` は親ウィンドウの破棄に伴い自動破棄されます。
-- `theme`（`ComboTheme`）は生ポインタで保持しつつ明示解放しません（アプリ生存＝コントロール生存で、プロセス終了時に OS が回収）。サブクラスの `WM_NCDESTROY` と Drop の二重解放を避けるための割り切りです。ダーク時の背景ブラシは `apply_dark_mode` がテーマ変更のたびに旧ブラシを破棄して作り直します。
+- `theme`（`ComboTheme`）は生ポインタで保持しつつ明示解放しません（アプリ生存＝コントロール生存で、プロセス終了時に OS が回収）。サブクラスの `WM_NCDESTROY` と Drop の二重解放を避けるための割り切りです。背景ブラシは `apply_field_theme` がテーマ変更のたびに旧ブラシを破棄して作り直します。
 - 履歴項目の itemdata は `Box<String>` を `Box::into_raw` した生ポインタです。解放するのは `add_history_display` の重複排除と `clear_items()` の 2 箇所だけで、ウィンドウ破棄時には回収しません（`theme` と同じくプロセス終了に委ねる割り切り）。項目を削除する経路を増やすときは、`CB_DELETESTRING` の前に `CB_GETITEMDATA` で取り出して `Box::from_raw` する手順を必ず踏んでください。
 
 ---
 
 ## 8. Mica ヘッダー帯上の編集モードとダーク追随（#822 / #833）
 
-`AddressBar`（システム COMBOBOX）は既定のパンくず表示（#676）と同じ矩形に重なり、編集系モード（`Edit` / `Filter` / `Command` / `Search` / `Mark` / `Tabs`）でのみ可視になります。ヘッダー帯へ Mica を広げた（#822）ことで、この編集 COMBOBOX に 2 つの課題が生じ、#833 で対処しました。
+`AddressBar`（システム COMBOBOX）は既定のパンくず表示（#676）と同じ矩形に重なり、編集系モード（`Edit` / `Filter` / `TreeFilter` / `Command` / `Search` / `Mark` / `Tabs`）でのみ可視になります。ヘッダー帯へ Mica を広げた（#822）ことで、この編集 COMBOBOX に 2 つの課題が生じ、#833 で対処しました。
 
 ### 8.1 退色（案A：編集中はフレーム延長を 0 に畳む）
 
@@ -192,13 +195,13 @@ Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`d
 
 ### 8.2 ダーク追随（A'：COMBOBOX をサブクラス化して WM_CTLCOLOR で暗色を返す）
 
-案Aで帯を不透明化しても、システム COMBOBOX 自体はダークモード未適用だとダークテーマで白背景黒文字のまま悪目立ちします。`apply_dark_mode(is_dark, text, bg)` で追随させます。
+案Aで帯を不透明化しても、システム COMBOBOX 自体はダークモード未適用だとダークテーマで白背景黒文字のまま悪目立ちします。`apply_field_theme(is_dark, field)` で追随させます。
 
 - COMBOBOX 本体・ドロップダウンリストには `AllowDarkModeForWindow` ＋ `SetWindowTheme(DarkMode_CFD)` を当て、非クライアント（ドロップダウンボタン／枠／スクロールバー）を暗くします。
 - **EDIT 子にはテーマを当てません**。`DarkMode_CFD` を当てるとテーマ描画が `WM_CTLCOLOREDIT` の送出を抑止し、暗色ブラシを返せなくなるためです（実測）。EDIT の背景・文字色は `WM_CTLCOLOREDIT` が返す暗色ブラシで与えます。
 - システム COMBOBOX は内部 EDIT／リストが送る `WM_CTLCOLOREDIT` / `WM_CTLCOLORLISTBOX` を自身で処理し親へ転送しないため、**COMBOBOX 自体を `SetWindowSubclass` でサブクラス化**して捕捉します（メインウィンドウでは受け取れません）。
-- 配色は DriveBar（#832）と同じ `layer_fill_default`（背景）／`text_primary`（文字）で島と色を揃えます。
-- ライト時はブラシ `None`＝既定描画へフォールバックし、白背景黒文字（Explorer 同等）を保ちます。
+- 配色はパンくずの島（#2609）と同じ `BreadcrumbColors::field_bg`（＝`input_field_fill`、背景）／`text_color`（文字）です。`LayoutController::apply_theme_all` がパンくずと同じ導出（`Theme::breadcrumb_colors()`）から渡すので、編集モードへの切り替えで面の色が跳びません。DriveBar の島（[drive_bar.md](drive_bar.md) §7）とも同じトークンです。
+- **ライトでも塗ります。** `field` は `Some` で渡り、ブラシはライトでも作ります。`None` になるのはハイコントラスト（`BreadcrumbColors::high_contrast`）だけで、そのときだけブラシを持たずシステム既定の描画に任せます。
 
 ---
 
@@ -235,7 +238,10 @@ Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`d
    `request_tree_expansion` を投入。**待っている間はそのシェブロンを押下状態で描く**（UI は
    止めないので、これが唯一の手掛かり）
 3. 完了 → `job_id` 一致・同じセグメントが同じ場所を指す・まだパンくずモード の 3 点を確かめて
-   `TrackPopupMenu` を開く
+   自前ポップアップ（#853）を開く（`popup_host::with_state` の中で `MenuBuilder` を組む。
+   `omnibar_controller.rs` の `show_flyout_menu`）。閉じるまで戻らないモーダルループで同期という点は
+   変わらず、`WindowState` の借用は開く前 / メニュー中 / 閉じた後の 3 区間に
+   割る（#1725。[popup_menu.md §1.1](popup_menu.md#11-開くのは-popup_host-だけ1725)）
 4. 選択 → `NavigationController::navigate_to_path`
 
 - FS 解決を `Navigator` に委ねるのは、セクション疑似ルート（`drives://` 等）・クラウド・アーカイブ・
@@ -250,6 +256,8 @@ Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`d
   `ErrorPresenter` へ回します。
 - 項目のアイコンは Fluent の `Folder` グリフを `MenuBuilder::add_icon_item` で載せます（#678 と同じ
   経路。ハイコントラストではアイコンなし, #1110）。
+- 既知フォルダー（デスクトップ・ダウンロードなど）の項目名は、パンくずと同じローカライズ名で並べます
+  （#2429。`known_folder_names::localized_name` を `flyout_children` へ渡す）。
 
 ### 9.2 支援技術への公開（#1222 / #825）
 
@@ -285,14 +293,40 @@ Files v4.1.5 のパンくず右クリックに倣ったもので、現在地へ�
 - 押下バックプレートは描きません（コンテキストメニューの呼び出しは手応えを出さない）。押下位置の
   記録先も左とは別の `right_pressed` で、1 つに混ぜると左で押して右で離した組でゾーンが一致し、
   押していないボタンの動作が走ります。
-- 通知は `BreadcrumbContextMenuRequested` を**投函**します（`TrackPopupMenu` は閉じるまで戻らない
+- 通知は `BreadcrumbContextMenuRequested` を**投函**します（ポップアップは閉じるまで戻らない
   モーダルループなので、同期にするとバーの `wnd_proc` の内側・マウスキャプチャを握ったまま回る）。
+  開くのはフライアウトと同じく `popup_host::with_state` の自前ポップアップ（#853）です。
 - 実行は `WM_COMMAND` を親へ回さず、**メニューが閉じた後の戻り値で直接分岐**します（シェブロンの
   フライアウトと同じ形）。対象は `OmnibarController::on_breadcrumb_context_menu_requested` の
   スコープに居るので、`IDM_TAB_OPEN_IN_NEW_TAB`（`last_focused_pane` から対象を選ぶ）に乗せると
   押したセグメントではなくフォーカス行が開いてしまいます。
 - パンくずは `set_focus` を持たないマウス専用のため、キーボード（`Shift+F10` / メニューキー）からの
   呼び出しはありません。支援技術への公開（§9.2）も既定アクションは移動・展開のままです。
+
+### 9.4 パンくずの島（#2609）
+
+パンくずは編集モードの COMBOBOX と同じ矩形に重なるため、編集に入る・出るときに見た目が跳ばないよう、
+帯全体を**入力欄と同じ見た目の島**として描きます（`breadcrumb_bar/renderer.rs` の `draw_field`）。
+
+- **島の矩形と形。** クライアント全面（編集モードの COMBOBOX と同じ矩形、`field_layout`）に、面を
+  `BreadcrumbColors::field_bg`（＝`input_field_fill`）、縁を `field_border`（＝`control_stroke_default`）の
+  1px 枠で描きます。角丸は `BREADCRUMB_FIELD_RADIUS`（4px、DPI スケール）で、ハイコントラスト（#905）は 0。
+  セグメントなどの矩形は、枠 1px＋余白 1px ぶん縦に内側へ寄せます（`field_inset`、最低 2px）。
+  Mica 帯（#822）の上でもアルファ 255 で載るよう、GDI+ の角丸塗りを使い、描画後に
+  `opacify_round_rect` で角丸領域を不透明化します。
+- **編集モードの面と揃える。** 編集時の COMBOBOX の地は `LayoutController::apply_theme_all` が同じ導出
+  （`Theme::breadcrumb_colors()` の `field_bg`）から `apply_field_theme` へ渡します（§8.2）。別々に選ぶと
+  片方だけ直したときに切り替えで面の色が跳びます。
+- **帯全体の hover。** カーソルが帯の上にあるあいだ、位置に依らず島の面を hover 色へ寄せます
+  （`BreadcrumbState::field_hover`。出入りは短いフェード、`WM_TIMER` の ID 2＝`FIELD_HOVER_FADE_TIMER_ID`）。
+  セグメント単位の hover（ID 1）とはタイマーを分けています。非ハイコントラストでは面を `field_bg` から
+  `field_hover_bg`（`input_field_fill` と `input_field_hover_fill` の中間）へ補間し、ハイコントラストでは
+  面を変えず、hover 中だけ枠を `hover_stroke` にします（面の中間色を作れないため。DriveBar と同じ規則）。
+  セグメント・シェブロン・「…」のバックプレートは島の面の上に載るので、`hover_bg`（＝`input_field_hover_fill`）・
+  `pressed_bg`（＝`input_field_pressed_fill`）は島の面に合成した値です。
+- **当たり判定は縦を帯全体で見る。** セグメントなどの矩形は縦に内側へ寄っていますが、`hit_test` の縦は
+  矩形でなくクライアント全体（`0..client_height`）で判定します。枠の位置のクリックが `Blank`（＝編集モード
+  へ入る）に落ちないようにするためです。帯の外（`SetCapture` 中に外で離した位置）は従来どおり `Blank` です。
 
 ---
 
@@ -373,7 +407,8 @@ Files v4.1.5 のパンくず右クリックに倣ったもので、現在地へ�
 | 対象 | 判定 |
 | --- | --- |
 | 絶対の物理パス | ドライブのルート以下（`C:\`）、または共有名まで揃った UNC（`\\nas\share\`）。相対パスと `\\server\` 止まり（共有の列挙）は対象外 |
-| SFTP / FTP / WebDAV / S3 / Seafile | ホストが埋まっていること（`sftp://host/`）。ホストの入力途中は対象外 |
+| SFTP / FTP / WebDAV / S3 | ホストが埋まっていること（`sftp://host/`）。ホストの入力途中は対象外 |
+| Seafile | ホストが埋まっており、かつ**ライブラリの中**（path が空でない）のときだけ。ルート（ライブラリ一覧）の子は表示名がライブラリ名で、境界パスの区間は repo_id なので、名前を継ぐと repo_id でない区間を組んで 404 になる（#2537）。ライブラリ内は名前と区間が一致する |
 | 対象外 | ID ベースのクラウド（Google Drive / Box。名前を継いでもどこも指さない、#1366 と同じ理由）、URL 型クラウド、シェル、検索結果、書庫（`archive://`） |
 
 書庫を外すのは、書庫の FS は**解決そのもの**が書庫を開く（入れ子なら内側を一時ファイルへ展開する）
@@ -472,7 +507,7 @@ Omnibar は COMBOBOX のドロップダウンをそのまま使えますが、�
 
 - **規則**は §11.1〜11.3 と同じ
   [`components/path_completion.rs`](../../../../src/presentation/components/path_completion.rs)
-  を共用します。補完する親の判定（絶対の物理パス・共有名つき UNC・SFTP/FTP/WebDAV/S3。
+  を共用します。補完する親の判定（絶対の物理パス・共有名つき UNC・SFTP/FTP/WebDAV/S3、ライブラリ内の Seafile。
   Google Drive/Box・書庫・シェル等は対象外）も変わりません。
 - **状態機械**は Win32 を持たない新規
   [`components/path_completion_session.rs`](../../../../src/presentation/components/path_completion_session.rs)

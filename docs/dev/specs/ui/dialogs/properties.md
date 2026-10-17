@@ -53,8 +53,10 @@
   （`::{CLSID}\…`）の両方が入ってくるため、パス形に依存しない指定にして 1 経路で扱う
 - PIDL は呼び出し後に `CoTaskMemFree` で解放する
 
-`execute`（実行）・`edit`（編集）は従来どおり `ShellExecuteW` のまま。verb を差し替えたのは
-プロパティだけである。
+通常の `execute`（実行）・`edit`（編集）は従来どおり `ShellExecuteW` のまま。verb を差し替えたのは
+プロパティだけである。リモートファイルの編集（#1458）で終了を追う `shell_edit_tracked`
+（`local_filesystem/shell_action.rs`）だけは `ShellExecuteExW`（`SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI`）で、
+`hProcess` を返して編集アプリの終了を待てるようにしている。
 
 ### 2.2 どの FS で開くか（入口ごと）
 
@@ -113,8 +115,9 @@ PropertyDialog.show() で付与/解除マスクを確定
   → ワーカースレッドで各 entry に fs.as_writable().set_attributes_masked(...) を実行
 ```
 
-属性ビットを持つのはローカル FS のみのため、`WritableFileSystem::supports_attribute_change()` が
-`false` の FS（クラウド/アーカイブ）では toast を出してダイアログを開かない。Undo は各項目を旧属性へ、
+属性ビットを持つのはローカル FS のみのため（`supports_attribute_change()` が `true` なのはローカルだけ、
+`local_filesystem.rs`）、`WritableFileSystem::supports_attribute_change()` が
+`false` の FS（クラウド・接続型・S3・書庫内）では toast を出してダイアログを開かない。Undo は各項目を旧属性へ、
 Redo は新属性へ書き戻す（削除を伴わないため部分失敗でも冪等的で安全）。
 
 **失敗した項目は飛ばして残りを続行する**（#2668）。ジョブは失敗をパスごとに集め、1 件でもあれば
@@ -258,7 +261,7 @@ Undo 記録は適用できた項目だけ。キャンセルすると次の項目
 
 **旧日時を捕捉できなかった項目を含む操作は、記録は残るが Undo できない**（#1621）。Undo は旧日時を絶対値で
 書き戻すため、変更した種別の旧値が無いとその種別は据え置きになり、3 種とも欠ければ成功扱いの no-op
-（＝「取り消した」と見えて値が戻らない）になる。旧値は `read_timestamps` を実装するローカル FS 以外では
+（＝「取り消した」と見えて値が戻らない）になる。旧値は `read_timestamps` を実装する FS（ローカル、および ZIP 書庫〔#1477。`archive_filesystem/writable.rs`〕）以外では
 `FileItem.last_modified` が唯一の供給元なので、Google Drive が `modifiedTime` を返さない項目で空になりうる。
 1 件でも欠けたら操作ごと不可とし、`Z` は「取り消せません」と返す。対象が 1 件のツリー入口は、旧日時を
 取れない時点で操作を始めない（#1527）。属性側は旧値が必ず実測値（列挙 / `get_item` の
@@ -330,7 +333,8 @@ reparse point（ジャンクション / シンボリックリンク）に対し�
 
 `All` 未満の FS では未対応の日時フィールド（作成/アクセス）が無効化され、`None` の FS では T キーが
 toast を出してダイアログを開かない。作成/更新/アクセス日時の読み取り（初期値・Undo 旧値）は
-`WritableFileSystem::read_timestamps()`（ローカルは `std::fs::metadata`）で行う。
+`WritableFileSystem::read_timestamps()`（ローカルは `std::fs::symlink_metadata(resolved_item_path(path))`、
+`local_filesystem/crud.rs`）で行う。
 
 ### 4.4 相対シフト（時計ズレ補正）
 
@@ -364,7 +368,7 @@ toast を出してダイアログを開かない。作成/更新/アクセス日
 2 つあり、どちらも「変更する種別のうち 1 つでも」で判定する（[§4.1](#41-適用フロー非同期ジョブundo-対応)
 の `submit_timestamp_change`）:
 
-- 旧日時が無い。`read_timestamps` を実装しないローカル以外の FS では `FileItem.last_modified` が
+- 旧日時が無い。`read_timestamps` を実装する FS（ローカル・ZIP 書庫）以外では `FileItem.last_modified` が
   唯一の供給元で、Google Drive が `modifiedTime` を返さない項目では空になる
 - シフト結果が表現できる範囲（1601〜9999 年）を外れる。書き込めても日時ピッカーで表示・編集できず、
   Undo するまで手が出せなくなる

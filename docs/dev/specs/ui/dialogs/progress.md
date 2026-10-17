@@ -10,11 +10,15 @@
 
 | 条件 | ダイアログ種別 | クラス名 |
 | ---- | -------------- | -------- |
-| 対象ファイル数 == 1 | 1ファイル用ダイアログ | `SingleFileProgressDialog` |
-| 対象ファイル数 >= 2 | 複数ファイル用ダイアログ | `MultiFileProgressDialog` |
+| `total_items == 1` | 1ファイル用ダイアログ | `SingleFileProgressDialog` |
+| それ以外（0 を含む） | 複数ファイル用ダイアログ | `MultiFileProgressDialog` |
 
 切り替えは `DialogService::create_progress_dialog(parent, total_items, job_id, slot)` が担います。
 `job_id` はキャンセル（ボタン押下・タイトルバーの X）時に対象ジョブを特定するために保持されます。
+`total_items == 0` は `IFileOperation` の初期化通知として窓を作る前に無視されるので（§4）、実際に 0 で
+作られることはありません。対象の収集が長引いて `ByteProgressScope::Collecting`（§6-1）で窓を出す場合の
+`total_items` は「それまでに見つかった件数」で最終の件数ではないため、1 件に固定された窓にならないよう
+`total_items.max(2)` で渡して複数ファイル用を選ばせます。
 
 ### ジョブごとに 1 枚（#2021）
 
@@ -24,9 +28,12 @@
 振り分けます。完了通知も自分の 1 枚だけを閉じます。
 
 以前は 1 枚固定で、表示中と違う `JobId` の進捗は「Exclusive レーンは直列だから」と捨てていました。
-しかし Concurrent レーンで進捗ダイアログを出すジョブ（ファイルの検証 `HASH_FILES` / 重複検索
+しかし Concurrent レーンで進捗ダイアログを出すジョブ（例えばファイルの検証 `HASH_FILES` / 重複検索
 `FIND_DUPLICATES` / フォルダー同期の走査 `SYNC_SCAN` / ビュー設定のサブツリー適用
-`APPLY_VIEW_PROPS`）はコピーと同時に走るので、後から来た側は進捗もキャンセルボタンも一切出ませんでした。
+`APPLY_VIEW_PROPS`。ほかに絞り込み削除の対象収集 `FilteredDeleteScanJob`・一覧エクスポート
+`ExportListJob`・ディレクトリツリーのコピー `CopyDirTreeJob`・差分／編集用の取得 `DiffFetchJob`・
+編集結果の書き戻し `EditWriteBackJob`・文字コードの解析 `AnalyzeTextJob`・チェックサムファイルでの検証
+`VerifyChecksumJob`。網羅は `JobLane::Concurrent` を返す `FileJob` を正典とする）はコピーと同時に走るので、後から来た側は進捗もキャンセルボタンも一切出ませんでした。
 既定（直列）では同時に開くのは「Exclusive 1 枚 ＋ Concurrent の枚数」で、並列実行（#1475）を
 オンにすると Exclusive の窓も並走している数だけ開きます。
 
@@ -46,7 +53,7 @@ Concurrent の検証の窓に付けると「検証の後ろに N 件並んでい
 
 残り件数は `JobManager::list_jobs()`（#2018）の記述子のうち **`lane == Exclusive` かつ
 `status == Queued`** のものを数えます（`FileOperationController::queued_exclusive_count`, #2022）。
-Concurrent レーンで並行実行中のジョブ（ファイルの検証・チェックサムファイルで検証・重複検索・
+Concurrent レーンで並行実行中のジョブ（例えばファイルの検証・チェックサムファイルで検証・重複検索・
 フォルダー同期の走査・ビュー設定のサブツリー適用）は進捗ダイアログを出しますが順番待ちではないので数えません。
 ステータスバーの「処理中 N 件」（`processing_tasks_count`）はレーンを跨いで数える別のカウントで、
 残り件数の材料にはしません——1 つのカウントを 2 つの意味で使うと、コピー中に始めた検証が
@@ -66,7 +73,7 @@ Concurrent レーンで並行実行中のジョブ（ファイルの検証・チ
 
 ## 2. レイアウト仕様
 
-共通定数（すべて 96 DPI 基準。実値は [`file_progress_dialog.rs`](../../../../../src/presentation/dialogs/file_progress_dialog.rs) と [`dialog_helper.rs`](../../../../../src/presentation/dialogs/dialog_helper.rs)）:
+共通定数（すべて 96 DPI 基準。実値は [`file_progress_dialog.rs`](../../../../../src/presentation/dialogs/file_progress_dialog.rs)・[`dialog_helper.rs`](../../../../../src/presentation/dialogs/dialog_helper.rs)・[`layout_constants.rs`](../../../../../src/presentation/dialogs/layout_constants.rs)。`DIALOG_WIDTH` は `layout_constants.rs` に、`BUTTON_WIDTH` / `BUTTON_HEIGHT` / `MARGIN_RIGHT` は `dialog_helper.rs` に、その他は `file_progress_dialog.rs` にあります）:
 
 | 定数 | 値 |
 | ---- | -- |
@@ -159,17 +166,27 @@ Concurrent レーンで並行実行中のジョブ（ファイルの検証・チ
 ## 4. 表示タイミング
 
 ダイアログはウィンドウ生成直後には表示せず、**実際の処理が始まった最初の進捗**
-（`processed_items > 0` またはファイルサイズが判明して `total_bytes > 0`）が届いた時点で
-`FileOperationController` が `reveal()` を呼んで表示します。
+（`processed_items > 0`、ファイルサイズが判明して `total_bytes > 0`、または対象の収集が長引いて
+`ByteProgressScope::Collecting` が届いた）時点で `FileOperationController` が `reveal()` を呼んで
+表示します。
 
 ```
 handle_file_op_progress()
   └─ 最初の進捗 → create_progress_dialog + show()（この時点では非表示）
-  └─ processed_items > 0 || total_bytes > 0 → dialog.reveal()（一度だけ）
+  └─ processed_items > 0 || total_bytes > 0 || collecting → dialog.reveal()（一度だけ）
 ```
 
 これにより、上書き確認ダイアログが先に出ている間は進捗ダイアログを出さずに済みます。
 その前に操作が終われば、ダイアログは一度も表示されないまま破棄されます。
+
+窓の生成そのものにも条件があります。`total_items == 0` は `IFileOperation` の初期化通知（スキャン前）
+なので無視し、生成するのは `total_items > 0 || collecting` のときだけです。
+
+**収集中（`Collecting`、#2577）は例外で、上書き確認より先でも出ます。** 展開がメタデータを 1 件ずつ
+読むなどで対象の収集が 0.5 秒を超えたときだけ `Collecting` が送られます。出さないと処理件数 0 のまま
+何も見えず、キャンセルの手段も無いまま待たせるためです。トレードオフとして、一度出した窓は収集の後に
+来る上書き確認の間も表示されたままになります（転送の途中で衝突したときと同じ見え方）。一瞬で終わる展開では
+従来どおり確認より先には出ません。
 
 ---
 
@@ -178,13 +195,14 @@ handle_file_op_progress()
 ```
 FileOperationController::handle_file_op_progress()
   └─ ProgressPayload{JobId, info} を回収し、JobId でダイアログを振り分け
-  └─ 最初の進捗通知受信時のみダイアログを生成
+  └─ 最初の進捗通知受信時のみダイアログを生成（total_items > 0 || collecting のとき。total_items == 0 は無視）
        └─ slot = next_free_slot(開いている窓の段)
-       └─ DialogService::create_progress_dialog(window, info.total_items, job_id, slot)
+       └─ DialogService::create_progress_dialog(window, total_items, job_id, slot)
+            │    （collecting のときの total_items は info.total_items.max(2)）
             ├─ total_items == 1 → SingleFileProgressDialog
-            └─ total_items >= 2 → MultiFileProgressDialog
+            └─ それ以外 → MultiFileProgressDialog
        └─ dialog.show(title, operation, h_font)（slot > 0 なら右下へずらす）
-       └─ progress_dialogs.insert(job_id, ProgressDialogEntry { dialog, shown: false, rate, slot })
+       └─ progress_dialogs.insert(job_id, ProgressDialogEntry { dialog, shown: false, rate, slot, verifying: false })
   └─ 以降の進捗は progress_dialogs[job_id] の 1 枚だけを更新
 ```
 
@@ -226,6 +244,8 @@ pub struct ProgressInfo {
 | `Item` | 処理中の 1 項目分 | 出す | `total_items <= 1` のときだけ |
 | `Ratio` | バイトでない代用スケール（Graph サーバーサイドコピーの百分率） | 出さない | 出さない |
 | `Calculating` | 総量を算出中（バイト値は 0） | 出さない（代わりに「計算中」） | 出さない |
+| `Collecting` | 運ぶ対象を集めている最中（降下・マスクの展開、#2577）。バイト値は 0 で、`total_items` はそれまでに見つかった件数 | 出さない（代わりに `progress-collecting-items`） | 出さない |
+| `Verify` | コピー後の検証段階（#1387）。総量は検証段階のジョブ全体で、出所と宛先の両方を読むので対象の合計の 2 倍 | 出す | 出す（`Job` と同じ） |
 
 推定は [`TransferRateEstimator`](../../../../../src/application/transfer_rate.rs) が担い、直近 3 秒の窓に
 入るサンプルから移動平均で速度を出します（観測が 500 ms に満たないうちは値を出さず、行は空のまま）。
@@ -291,13 +311,34 @@ pub struct ProgressInfo {
 
 ---
 
+## 6-2. コピー後／移動前の検証（#1387 / #2621）
+
+コピーの後に宛先を読み戻して照合する検証段階（#1387）と、移動で削除の前に行う照合（#2621）は、進捗を
+`ByteProgressScope::Verify` で届けます。`Job` と分けているのは、UI が段階の切り替わりを知るためです
+——コピー段階の値と同じ顔で届くと、総量が急に変わった進捗として読まれます。
+
+`FileOperationController::handle_file_op_progress` は次の規則で `ProgressDialogEntry`（`window_state/state.rs`）の
+`verifying` を動かします。
+
+- **`Verify` の最初の進捗で**（`verifying` が偽のとき）印を立て、操作ラベルに「（検証中）」
+  （`progress-operation-verifying`）を添え、速度推定（`TransferRateEstimator`）をやり直します。コピー段階の
+  総量・速度の観測を持ち越すと、最初の推定が狂うためです。
+- **`Verify` 以外に戻ったら**（`verifying` が真のとき）印を外し、推定をやり直し、ラベルを組み直します。
+  移動はグループごとに「コピー → 照合 → 削除」を繰り返すので、進捗は `Job` → `Verify` → `Job` … と行き来します。
+  「（検証中）」を残したままだと、次のグループのコピーや削除まで検証中と読めてしまいます。
+- **操作ラベルは `compose_operation_label` が組む唯一の場所です。** 投入時の操作名へ、検証段階なら「（検証中）」を、
+  順番待ちがあれば「（残り N 件）」（§1）を添えます。順番待ちの件数が変わるたびに引き直されるので、検証中の印も
+  ここで付けないと次の引き直しで消えます。
+
+---
+
 ## 7. キャンセル
 
 キャンセルボタンを押すと以下の処理が行われます。
 
 1. `AppMessage::FileOpCancel { job_id }` を親ウィンドウへ `post_app_message`（`PostMessageW`）で送信
 2. ファイル名テキストを i18n 文字列 `progress-dialog-cancelling` に変更
-3. `FileOperationController::handle_file_op_cancel(JobId)` が `JobManager::request_cancel(JobId)` を呼び出し、当該ジョブのキャンセルトークンに `true` をセット
+3. `FileOperationController::handle_file_op_cancel(JobId)`（`file_operation_controller/operations.rs`）が `JobManager::request_cancel(JobId)` を呼び出し、当該ジョブのキャンセルトークンに `true` をセット
 4. バックグラウンドスレッドがトークンを確認して処理を中断
 
 **タイトルバーの X / Alt+F4 / システムメニューの「閉じる」も同じ意味です**（#2037）。これらは
@@ -350,7 +391,7 @@ UI スレッド                       バックグラウンドスレッド (JobM
 | ---- | ------ | ---- |
 | `progress-dialog-title-default` | ファイル操作 | File Operation |
 | `progress-dialog-cancelling` | キャンセル処理中... | Cancelling... |
-| `progress-remaining-jobs` | （残り {$count} 件） | ({$count} queued) |
+| `progress-remaining-jobs` | `{" "}（残り {$count} 件）`（先頭に半角空白。操作ラベルへそのまま連結するため） | `{" "}({$count} queued)` |
 | `progress-speed` | {$size}/秒 | {$size}/s |
 | `progress-eta` | 残り {$time} | {$time} left |
 | `progress-rate-line` | {$speed}　{$eta}（区切りは U+3000） | {$speed}  {$eta}（区切りは半角空白 2 つ） |
@@ -359,6 +400,8 @@ UI スレッド                       バックグラウンドスレッド (JobM
 | `duration-minutes-seconds` | 約 {$minutes} 分 {$seconds} 秒 | about {$minutes} min {$seconds} sec |
 | `duration-seconds` | 約 {$seconds} 秒 | about {$seconds} sec |
 | `progress-calculating-size` | サイズを計算中... | Calculating size... |
+| `progress-collecting-items` | 対象を集めています…（{ $found } 件） | Collecting items... ({ $found } found) |
+| `progress-operation-verifying` | { $operation }（検証中） | { $operation } (verifying) |
 | `finish-action-label` | 完了時: | When done: |
 | `finish-action-none` | 何もしない | Do nothing |
 | `finish-action-sleep` | スリープ | Sleep |
@@ -381,7 +424,8 @@ UI スレッド                       バックグラウンドスレッド (JobM
 | -------- | ---- |
 | [src/presentation/dialogs/file_progress_dialog.rs](../../../../../src/presentation/dialogs/file_progress_dialog.rs) | `SingleFileProgressDialog` / `MultiFileProgressDialog` の実装 |
 | [src/presentation/dialogs/service.rs](../../../../../src/presentation/dialogs/service.rs) | `ProgressDialog` トレイト / `DialogService::create_progress_dialog()` |
-| [src/presentation/windows/window_state/file_operation_controller.rs](../../../../../src/presentation/windows/window_state/file_operation_controller.rs) | 進捗・完了・キャンセルハンドラー |
+| [src/presentation/windows/window_state/file_operation_controller.rs](../../../../../src/presentation/windows/window_state/file_operation_controller.rs) | 進捗・完了ハンドラー。キャンセルの `handle_file_op_cancel` は [file_operation_controller/operations.rs](../../../../../src/presentation/windows/window_state/file_operation_controller/operations.rs) |
+| [src/presentation/windows/window_state/state.rs](../../../../../src/presentation/windows/window_state/state.rs) | `ProgressDialogEntry`（ダイアログ・表示済みフラグ・速度推定器・段・検証中の印）の定義 |
 | [src/domain/file_system.rs](../../../../../src/domain/file_system.rs) | `ProgressInfo` 構造体 / `ByteProgressScope` |
 | [src/application/transfer_rate.rs](../../../../../src/application/transfer_rate.rs) | 転送速度・残り時間の推定（移動平均） |
 | [src/presentation/utils.rs](../../../../../src/presentation/utils.rs) | 速度・残り時間の表示整形（`format_transfer_rate` / `duration_parts`） |
@@ -389,6 +433,7 @@ UI スレッド                       バックグラウンドスレッド (JobM
 | [src/infrastructure/local_filesystem/total_bytes.rs](../../../../../src/infrastructure/local_filesystem/total_bytes.rs) | 総バイト量の算出（フォルダーを含む場合の非同期走査） |
 | [src/application/job_manager.rs](../../../../../src/application/job_manager.rs) | 進捗コールバック（`FileOperationNotifier` トレイト）/ `request_cancel()` |
 | [src/presentation/windows/main_window/app_message.rs](../../../../../src/presentation/windows/main_window/app_message.rs) | `AppMessage::FileOpProgress` / `FileOpComplete` / `FileOpCancel` の定義と搬送 |
+| [src/domain/finish_action.rs](../../../../../src/domain/finish_action.rs) | `FinishAction`（何もしない / スリープ / 休止状態 / シャットダウン）と `FinishAction::ALL` |
 | [src/presentation/windows/finish_action.rs](../../../../../src/presentation/windows/finish_action.rs) | 完了時アクションの予約・全窓の「処理中」台帳・コンボの同期・`tick_decision`（#1460） |
 | [src/presentation/windows/attention.rs](../../../../../src/presentation/windows/attention.rs) | 注意喚起（タスクバー点滅・最小化からの復帰）の判定 `decide` と適用（#2669、§13） |
 | [src/presentation/dialogs/finish_action_countdown_dialog.rs](../../../../../src/presentation/dialogs/finish_action_countdown_dialog.rs) | カウントダウン窓（`NextFilerFinishActionWindow`） |
@@ -398,7 +443,7 @@ UI スレッド                       バックグラウンドスレッド (JobM
 
 ## 12. 完了時アクション（#1460）
 
-進捗ダイアログ（1 ファイル用・複数ファイル用の両方）のボタン行に「完了時」コンボを置き、
+進捗ダイアログ（1 ファイル用・複数ファイル用の両方）に、キャンセルボタンの上の**ボタン帯の外の独立した行**（§2-1）として「完了時」コンボを置き、
 ジョブがすべて終わったあとの電源操作を予約できます。
 
 ### 項目と予約
@@ -494,6 +539,7 @@ UI スレッド                       バックグラウンドスレッド (JobM
   `attention: restored window took the foreground; returned=…`）。
 - `attention_flash_taskbar` がオンで、前面の窓がこの主窓（またはその owned 窓）でない →
   `FlashWindowEx(FLASHW_TRAY | FLASHW_TIMERNOFG)`。窓が前面に来ると OS が止めます。最小化から戻しただけでは
-  前面に来ないので、戻した後も点滅させます。
-- 判定は `attention: reason=… foreground=… restore=… flash=…` としてログへ書きます。
+  前面に来ないので、戻した後も点滅させます。点滅の条件は `flash_enabled && (foreground != ThisWindow || iconic)`
+  （`attention::decide`）で、**最小化中の窓は前面扱いに見えていても点滅**させます——利用者には見えていないためです。
+- 判定は `attention: reason=… iconic=… foreground=… restore=… flash=…` としてログへ書きます。
 - 常駐でトレイへ隠している窓（`IsWindowVisible` が偽。タスクバーのボタンが無い）には何もしません。

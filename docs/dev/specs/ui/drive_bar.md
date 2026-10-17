@@ -7,7 +7,7 @@
 以前は素の `WC_COMBOBOX`（`CBS_DROPDOWNLIST`）でしたが、ヘッダー帯へ Mica を広げた（#822）結果、システム COMBOBOX の描画がグラス面で退色したため、コマンドバー（#677）／パンくず（#676）と同じ流儀の自前描画ウィンドウへ置換しました（#832）。Mica 帯上で「不透明の島」（角丸フィールド）として描かれます。
 
 - **ウィンドウクラス:** 自前登録 `NextFilerDriveBar`（`WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS`）
-- **実装ファイル:** `src/presentation/components/drive_bar.rs` ＋ `drive_bar/{state,layout,renderer,event_handler,capacity}.rs`
+- **実装ファイル:** `src/presentation/components/drive_bar.rs` ＋ `drive_bar/{state,layout,renderer,event_handler,capacity,accessible}.rs`（`accessible.rs` は支援技術への公開、#1222。[アクセシビリティ](../../development/accessibility.md)）
 
 ---
 
@@ -46,12 +46,13 @@ pub struct DriveBar {
 | `set_cur_sel(index)` | 選択インデックスを設定する（通知は送らない） |
 | `set_item_height(index, height)` | 自前描画のため no-op（互換のため残置） |
 | `apply_font(font)` | 描画フォントを設定する |
+| `apply_accessible_name()` | 支援技術向けの名前を現在のロケールで載せ直す（#1667）。既定は no-op。呼び出し側が `Toolbar::get_drive_bar()` 越しに呼ぶ |
 
 ### 固有メソッド（`Toolbar` から呼ばれる）
 
 | メソッド | 説明 |
 | --- | --- |
-| `apply_theme(colors, dpi, font)` | `DriveBarColors`・DPI・フォントを反映する |
+| `apply_theme(colors, menu_style, dpi, font)` | `DriveBarColors`・ドロップダウンの自前ポップアップ（#853）用テーマ `MenuPopupStyle`・DPI・フォントを反映する。`menu_style` は開くたびに読むので、テーマ切替は次に開いた時点で反映される |
 | `set_mica_active(active)` | Mica 帯延長の可否（#822）を反映する |
 
 ---
@@ -66,7 +67,7 @@ pub struct DriveBar {
 
 ## 5. 選択とナビゲーション
 
-ユーザーがフィールドを**押す**（`WM_LBUTTONDOWN`。または下矢印 / F4 / Space / Enter）と、自前ポップアップ（#853。`popup_host::open` → [popup_menu.md](popup_menu.md)）でドライブ一覧を島の直下に開きます（現在選択にチェック、各項目に空き容量を併記 → §6）。押下で開くので、その押下の離しはポップアップの外（島の上）で起きます。ポップアップは外側の離しでは閉じない（`TrackPopupMenu` と同じ）ので開いたまま残り、押したまま項目へ移って離せばその項目を選べます（#2556。以前は離しで閉じ、開いた直後に消えていました）。下に収まらないときは島の**上端より上**へ反転します——島の画面矩形を除外矩形として渡す（`MenuBuilder::with_exclude`、#2558）ので、反転したポップアップが島に重なることはありません。重なると、開いた押下の離しがそのまま最下段の項目の上に落ちて、押しただけでそのドライブへ移動します（ウィンドウを作業領域の下端近くへ寄せた配置で実測。詳細は [popup_menu.md](popup_menu.md) §3「配置と除外矩形」）。項目が選ばれると選択を更新し、システム COMBOBOX と同じ **`WM_COMMAND(id, CBN_SELCHANGE)`** を親へ送って既存のナビゲーション経路（`command_handler/control.rs`）へ合流します。`select_drive_from_path` / `set_cur_sel` は表示同期のみでこの通知を送りません。
+ユーザーがフィールドを**押す**（`WM_LBUTTONDOWN`。または下矢印 / F4 / Space / Enter）と、自前ポップアップ（#853。`popup_host::open` → [popup_menu.md](popup_menu.md)）でドライブ一覧を島の直下に開きます（現在選択にチェック、各項目に空き容量を併記 → §6）。押下で開くので、その押下の離しはポップアップの外（島の上）で起きます。ポップアップは外側の離しでは閉じない（OS 標準メニューの `TrackPopupMenu` と同じ）ので開いたまま残り、押したまま項目へ移って離せばその項目を選べます（#2556。以前は離しで閉じ、開いた直後に消えていました）。下に収まらないときは島の**上端より上**へ反転します——島の画面矩形を除外矩形として渡す（`MenuBuilder::with_exclude`、#2558）ので、反転したポップアップが島に重なることはありません。重なると、開いた押下の離しがそのまま最下段の項目の上に落ちて、押しただけでそのドライブへ移動します（ウィンドウを作業領域の下端近くへ寄せた配置で実測。詳細は [popup_menu.md](popup_menu.md) §3「配置と除外矩形」）。項目が選ばれると選択を更新し、システム COMBOBOX と同じ **`WM_COMMAND(id, CBN_SELCHANGE)`** を親へ送って既存のナビゲーション経路（`command_handler/control.rs`）へ合流します。`select_drive_from_path` / `set_cur_sel` は表示同期のみでこの通知を送りません。
 
 **現在選択中の項目が選ばれた場合も通知します**（#972）。これはシステム COMBOBOX の意味論（選択が変わらなければ `CBN_SELCHANGE` を送らない）からの意図的な逸脱です。選択は現在パスのドライブへ追随するため `C:\Windows` を表示中は `C:` が選択済みですが、そこで `C:` を選ぶ操作の意図は「ドライブ直下へ戻る」ことであり、送らないとこの導線が無反応になります。同じ理由でパンくずの最終セグメント（現在ディレクトリ自身）もクリック可能です。再描画だけは選択が実際に変わったときに限ります。
 
@@ -87,7 +88,7 @@ pub struct DriveBar {
 | ドロップダウン項目 | `C:\` + `\t` + 「空き 120.5 GB / 全体 465.8 GB」 | ドロップダウンを開くたび | 最大 `PROBE_BUDGET`（400ms） |
 | 島（フィールド）のツールチップ | `drive-bar-tooltip`（`{$drive} — {$capacity}`） | hover 開始・選択変更 | **なし**（投げっぱなし＋キャッシュ表示） |
 
-- **`\t` で右寄せ列にする**のは、Win32 のポップアップメニューが**項目ごとのツールチップを持てない**ためです（`AppendMenuW` の `MF_STRING` は `\t` 以降をアクセラレータ列として右寄せする）。「各ドライブの容量を一覧で比べられる」という要件は、ステータスバー（#680 は現在ドライブぶんしか出せない）ではなくここが満たします。
+- **容量は項目の文言へ `\t` で併記します。** 自前ポップアップは項目ごとのツールチップを持たず（`popup_menu/` にツールチップの実装は無い）、`\t` 以降を右端の列に描きます（`popup_menu/layout.rs` の `split_shortcut`、[popup_menu.md](popup_menu.md) §2）。「各ドライブの容量を一覧で比べられる」という要件は、ステータスバー（#680 は現在ドライブぶんしか出せない）ではなくここが満たします。
 - **取得できないドライブ**はドロップダウンではドライブ名のみ、ツールチップは**空文字＝出さない**（容量が無ければ島のラベルと同じ内容しか残らず、hover のたびに同じ文字列を出すだけのノイズになるため）。
 - **一度取れたドライブが取れなくなったら、キャッシュから消します**（`finish_probe`）。更新しないだけだと、切断・メディア排出・一時エラーの後も旧容量を出し続け、上記の契約が破れます。
 - **ドライブ構成の作り直し（ホットプラグ #661 の `clear_drives`）ではキャッシュを捨て、世代を進めます**（`clear_cache`）。同じドライブ文字が別デバイスへ再割り当てされうるためです。世代は進行中のワーカーが開始時に持ち歩き、完了時に一致するときだけ結果を反映します。これが無いと、**遅いドライブの問い合わせ中に再構築が起きたとき、旧デバイスの容量がクリア後に復活します**。進行中の印も同時に流すので、新しい問い合わせは旧ワーカーの完了を待たずに始められます（旧ワーカーは世代が合わないので、その新しい印を下ろすこともできません）。
@@ -123,7 +124,7 @@ DriveBar とコマンドバーは**同じ親サーフェス上に重なる兄弟
 バーの塗り（グラス commit 含む）が島を上書きして消す。`resize` は `SetWindowPos(HWND_TOP, …)`
 で毎回 DriveBar を兄弟の最前面へ置き直す（旧 COMBOBOX が生成順で最前面だったのと同じ前提）。
 
-配色 `DriveBarColors` は `theme.rs` でカラートークンから導出（島=`layer_fill_default`、枠=`control_stroke_default`、文字=`text_primary`、シェブロン=`text_secondary`）。ライト/ダーク切替・DPI 変更は `LayoutController::apply_theme_all` → `Toolbar::apply_theme` 経由でこの 1 点に追従します。
+配色 `DriveBarColors` は `theme.rs` でカラートークンから導出（島=`input_field_fill`、hover 時の島=`input_field_hover_fill`、枠=`control_stroke_default`、文字=`text_primary`、シェブロン=`text_secondary`）。島の面と hover はアドレスバーのパンくずの島・編集時の COMBOBOX と同じトークンです（#2609 でアドレスバーと揃えた。[address_bar.md](address_bar.md)）。ライト/ダーク切替・DPI 変更は `LayoutController::apply_theme_all` → `Toolbar::apply_theme` 経由でこの 1 点に追従します。
 
 ハイコントラスト（#905）では Mica 自体が無効になるため常に不透明経路を通り、島の角丸は 0 になります。hover は面ではなく**枠の色**（`field_border` → `hover_stroke`）で示します。ハイコントラストの面はシステム配色の 2 値しかなく、hover 用の中間色を作れないためです。
 
@@ -141,6 +142,7 @@ hover の出入りは短いフェードで繋ぎます（#682。入場 167ms / �
 | `WM_LBUTTONDOWN` | ドロップダウンを開く |
 | `WM_CONTEXTMENU` | 選択中のドライブが `subst` なら「マウント解除」（#1414）、ネットワークドライブなら「ネットワークドライブの切断」（#1378）、どちらでもなく取り外し可能なら「ドライブの安全な取り外し」（#1495）のメニューを出す。どれでもなければ何も出さない |
 | `WM_KEYDOWN` / `WM_GETDLGCODE` | 下矢印 / F4 / Space / Enter でドロップダウンを開く |
+| `WM_GETOBJECT` | 支援技術（MSAA）への公開（#1222）。`OBJID_CLIENT` のときだけ `accessible::on_get_object` が答える。`wnd_proc` は処理の後に `accessible::notify_changes` を呼ぶ。詳細は [アクセシビリティ](../../development/accessibility.md) |
 | `WM_SETFOCUS` / `WM_KILLFOCUS` | フォーカス枠の表示 |
 
 ---
@@ -153,6 +155,7 @@ hover の出入りは短いフェードで繋ぎます（#682。入場 167ms / �
 | `gdiplus::AaCanvas` | 島の角丸不透明塗り・枠 |
 | `glass_buffer::{GlassBuffer, TextTheme}` | Mica 面への 32bpp DIB 描画とアルファ付きテキスト |
 | `components/menu_builder.rs` | ドロップダウン（自前ポップアップ #853。[popup_menu.md](popup_menu.md)） |
+| `window_state/popup_host.rs` | ドロップダウンと右クリックメニューを開く入口 `popup_host::open`（#1725。モーダルループ越しの借用の区間割りを持つ） |
 | `components/tooltip.rs` | 島の空き容量ツールチップ（矩形単位・ツール 1 個 #881） |
 | `presentation/utils.rs` | 容量取得 `disk_free_total` と文言整形 `format_disk_free_total`（#881） |
 | `infrastructure/drives_root_filesystem.rs` | 各ワーカースレッドで容量問い合わせを包む `with_fail_critical_errors`（#881） |
