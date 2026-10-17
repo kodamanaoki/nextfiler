@@ -1,7 +1,8 @@
 # チャンクアップロード 仕様書
 
-SharePoint・OneDrive への大容量ファイルアップロードの仕組み。
-Microsoft Graph API のレジュームアップロードセッションを使用し、`ChunkUploader` がプロバイダー非依存のオーケストレーションを担う。
+SharePoint・OneDrive・Google Drive・Box への大容量ファイルアップロードの仕組み。
+Microsoft Graph API のレジュームアップロードセッション（SharePoint・OneDrive）、Google Drive の再開可能セッション、Box のアップロードセッションを使用し、`ChunkUploader` がプロバイダー非依存のオーケストレーションを担う。
+以降の記述は、特記が無い限り Graph 双子（SharePoint・OneDrive）の経路を説明する。
 
 ---
 
@@ -30,7 +31,8 @@ Graph 双子で 1 系統に統合されている（provider 別の Writer は存
 - [`src/infrastructure/graph_filesystem.rs`](../../../../src/infrastructure/graph_filesystem.rs) — `open_write`（モード判定・タスクのスポーン）
 - [`src/infrastructure/graph_filesystem/writer.rs`](../../../../src/infrastructure/graph_filesystem/writer.rs) — Graph 双子共通の Writer（`GraphWriter` / `GraphUploadMode`）
 - [`src/infrastructure/graph_filesystem/upload.rs`](../../../../src/infrastructure/graph_filesystem/upload.rs) — Graph 双子共通のセッション作成・バックグラウンドタスク
-- [`src/infrastructure/box_filesystem/writer.rs`](../../../../src/infrastructure/box_filesystem/writer.rs) — Box Writer
+- [`src/infrastructure/box_filesystem/writer.rs`](../../../../src/infrastructure/box_filesystem/writer.rs) — Box Writer（`BoxChunkStrategy` で `ChunkUploader` を生成する）
+- [`src/infrastructure/google_drive_filesystem/writer.rs`](../../../../src/infrastructure/google_drive_filesystem/writer.rs) — Google Drive Writer（`GoogleDriveChunkStrategy` で `ChunkUploader` を生成する）
 
 > [!NOTE]
 > `ChunkUploadStrategy` は HTTP 送信を担うプロバイダー固有トレイトで、`GraphApiChunkStrategy`
@@ -125,7 +127,7 @@ Graph API はチャンクごとに `Content-Range: bytes {start}-{end}/{total}` 
 
 バックオフ: `500ms × attempt` の線形バックオフ（attempt は 1 始まり）。
 
-試行上限（`MAX_CHUNK_ATTEMPTS` 回）まで成功しなかった場合、`ChunkUploader::run` はチャネルを枯渇させて `result_tx` にエラーを送信し、`flush()` でエラーが返る。
+試行上限（`MAX_CHUNK_ATTEMPTS` 回）まで成功しなかった場合、`ChunkUploader::run` はチャネルを枯渇させず、受信ループを `break` して抜ける。これで `rx`（Receiver）と `ack_tx` が drop され、writer 側の `ack_rx.recv()` / `blocking_send` がエラーで戻る（キャンセル分岐と同じ扱い）。あわせて `result_tx` にもエラーを送信し、`flush()` でエラーが返る。
 
 ---
 

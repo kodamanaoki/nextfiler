@@ -30,7 +30,9 @@ SharePoint Online のリソース階層を NextFiler のファイルシステム
 
 ### 1.3 ドメインモデル
 
-`src/domain/sharepoint_models.rs` で定義される構造体:
+`src/domain/sharepoint_models.rs` で定義される構造体。**名残であり現行ビルドは使わない**
+（参照は `domain.rs` の `pub mod sharepoint_models;` だけ。現行の SharePoint FS は Graph 双子共通の
+`GraphItem` などと `sharepoint_filesystem/models.rs` の `GraphDrive` を使う）:
 
 | 構造体 | フィールド | 用途 |
 | --- | --- | --- |
@@ -55,9 +57,11 @@ pub type SharePointFileSystem = GraphFileSystem<SharePointProvider>;
 | `GraphWriter` | `graph_filesystem/writer.rs` | アップロードの `Write` 実装（`GraphUploadMode::SimplePut` / `UploadSession` を内包）。OneDrive と共通 |
 | `CloudStreamingReader` | `cloud_primitives.rs` | ダウンロードのストリーミング `Read` 実装（クラウド FS 共通）。`spawn_streaming_download()` が生成する |
 
-`GraphProvider` トレイトに切り出されている provider 固有点は `resolve_context` / `item_path` /
-`content_root` / `build_result_path` / `dest_parent_reference` / `is_sharing_url` /
-`list_sharing_url` / `should_refresh_on_unauthorized` / `make_error` である。
+`GraphProvider` トレイトに切り出されている provider 固有点は `resolve_context_impl`（`resolve_context` は
+関門を通す唯一の入口で、オーバーライドしない）/ `item_path` / `content_root` / `build_result_path` /
+`dest_parent_reference` / `is_sharing_url` / `list_sharing_url` / `should_refresh_on_unauthorized` /
+`make_error` / `SERVICE_NAME`、および既定実装を持つ `supports_conflict_behavior` / `document_url` /
+`browser_url` である（網羅は `GraphProvider` の定義を正典とする）。
 
 ---
 
@@ -78,12 +82,13 @@ https://contoso.sharepoint.com/sites/TeamSite/Shared Documents/Reports/2024
 | ホスト部分 | テナント識別子 |
 | `/sites/{name}` or `/teams/{name}` or `/personal/{name}` | `site_url` = `{host}/{prefix}/{name}` |
 | 3番目のセグメント | ドキュメントライブラリ名 |
-| 4番目以降 | `item_path`（フォルダー/ファイルパス） |
+| 4番目以降 | `item_path`（フォルダー/ファイルパス。**1 セグメント 1 要素の `Vec<String>`**、#1794） |
+| 上記の接頭辞が無い URL | `(host, 先頭セグメント, 残り)`（`site_url` = ホストのみ、先頭セグメントがライブラリ名） |
 
 **判定条件**: `https://` で始まり `.sharepoint.com` を含む文字列。
 
-**内部表現** (`VirtualPath::SharePoint { url }`): URL をデコードしてそのまま保持。
-例: `"https://contoso.sharepoint.com/sites/TeamSite/Shared Documents/Reports/Q1.xlsx"`
+**内部表現** (`VirtualPath::SharePoint { url }`): パスセグメントを `normalize_https_url_for_input`（decode→encode の冪等変換）で正規化した**エンコード済み**の URL を保持する。共有リンクは正規化をスキップして綴りのまま保持する。
+例: `"https://contoso.sharepoint.com/sites/TeamSite/Shared%20Documents/Reports/Q1.xlsx"`
 
 > [!NOTE]
 > 旧スキーム `sp://` は非サポートになりました。`sp://` で始まる文字列は Physical パスとして扱われます。
@@ -103,23 +108,24 @@ SharePoint の「リンクのコピー」で生成される共有リンク（`/:
 
 ### 2.3 認証済みセッションからのアクセス
 
-- メニュー「ネットワーク → SharePoint ログイン」で OAuth 2.0 認証を実行
+- メニュー「ネットワーク → Microsoft 365 ログイン」（`IDM_NET_M365_LOGIN`。OneDrive for Business と共通）で OAuth 2.0 認証を実行
 - 認証成功後、`AuthService` がアクセストークンを保持
 - `Navigator` は `VirtualPath::SharePoint` の遷移時に `SharePointFileSystem` を動的に構築
 
 ### 2.4 事前登録サイト/ドライブの参照
 
-> [!NOTE]
-> この機能は未実装。将来的に `config.toml` でブックマーク的に登録したサイト/ドライブへのクイックアクセスを提供予定。
+登録したサイト/ライブラリはツリーの SharePoint ノード配下に並ぶ。専用の設定セクション（`[[sharepoint.bookmarks]]` のようなもの）は無く、
+実体は**登録フォルダー**（`RegisteredFolderManager`）に入る `VirtualPath::SharePoint` の URL である
+（登録フォルダー全般は [registered_folders.md](../operations/registered_folders.md) を参照）。
 
-**想定される設定例**:
+- **サイトの追加**: 認証済みの状態で SharePoint ルートノード（`sharepoint-root://`）を展開したとき、登録済みの SharePoint フォルダーが 0 件ならば「SharePoint サイトの追加」ダイアログ（`dialogs/sharepoint_site_dialog.rs`）が開く（`ModalDialogKind::SharepointSite` の投函。`tree_controller.rs` の `populate_sharepoint_root_children`）。
+  利用者が入力した URL と表示名（省略可）を、`open_sharepoint_site` が `registered_folder_manager.add_with_label` で登録し、`save_config` で永続化してから `populate_sharepoint_root_children` で子を作り直す。取り消した場合は折り畳んで未ロードへ戻す。
+  未認証のときは、登録の有無によらずログインの確認が先に出る。
+- **ナビゲーションによる自動登録**: SharePoint の URL へ遷移に成功すると、その URL が未登録なら登録フォルダーへ追加され、ツリーにも反映される（`directory_listing_controller.rs`）。
+- **ツリーの形**: 通常のサイト（`site_url` に `/` を含む）は 1 サイト 1 ノードの `sharepoint-site://{site_url}` として並び、ライブラリはその下に遅延展開される。デフォルトサイト（`/sites/` を含まない）はライブラリが SharePoint ノードの直下に並ぶ。
+- **疑似 FS**: `sharepoint-root://` / `sharepoint-site://{site_url}` を ListView で開いたときの中身は、読み取り専用の疑似 FS（`sharepoint_root_filesystem.rs`、#609）が登録フォルダーから列挙する。ネットワークアクセスや認証は行わない。
 
-```toml
-[[sharepoint.bookmarks]]
-name = "チームサイト"
-site_url = "contoso.sharepoint.com/sites/TeamSite"
-library = "Shared Documents"
-```
+サイトの検索 API（4.3）は未実装のまま。
 
 ---
 
@@ -131,8 +137,8 @@ library = "Shared Documents"
 
 ```rust
 VirtualPath::SharePoint {
-    url: String,  // デコード済み https:// WebURL
-                  // 例: "https://contoso.sharepoint.com/sites/TeamSite/Shared Documents/Reports"
+    url: String,  // パーセントエンコード済み https:// WebURL
+                  // 例: "https://contoso.sharepoint.com/sites/TeamSite/Shared%20Documents/Reports"
 }
 ```
 
@@ -140,8 +146,9 @@ URL は `parse_sharepoint_url_parts()` でオンデマンドに分解される:
 
 ```rust
 VirtualPath::parse_sharepoint_url_parts(&url)
-// → Some(("contoso.sharepoint.com/sites/TeamSite", "Shared Documents", "Reports"))
-//       (site_url,                                   library_name,        item_path)
+// → Some(("contoso.sharepoint.com/sites/TeamSite", "Shared Documents", vec!["Reports"]))
+//       (site_url,                                   library_name,        item_segments)
+//    戻り値の型は Option<(String, String, Vec<String>)>。各要素はデコード済み（#1794）
 ```
 
 ### 3.2 パス操作
@@ -163,7 +170,8 @@ VirtualPath::parse_sharepoint_url_parts(&url)
 `sharepoint_filesystem/sharing.rs` の関数群:
 
 ```text
-1. parse_sharepoint_url_parts(url) → (site_url, library_name, item_path)
+1. parse_sharepoint_url_parts(url) → (site_url, library_name, item_segments)
+   （FS 境界では parse_drive_path が item_segments を join_sharepoint_item_path で `/` 連結の item_path にする）
 2. sharing::resolve_drive_id_cached(fs, site_url, library_name)
    └── キャッシュヒット時はそのまま返す
    └── キャッシュミス時:
@@ -185,15 +193,9 @@ Graph API の URL に埋め込む `item_path` は `encode_item_path_for_api()` �
 
 ### 3.5 パス変換（Navigator との連携）
 
-`Navigator.list_current()` では `VirtualPath::SharePoint { url }` の URL を `PathBuf` に変換して `SharePointFileSystem.list_directory()` に渡す:
+`Navigator::list_current()` は `collect_directory(self.current_fs.as_ref(), &self.current_path.to_fs_path())` で列挙する。`VirtualPath::SharePoint { url }` の `to_fs_path()` は URL を `PathBuf` にしたもので、それが `SharePointFileSystem` の `list_directory()` へ届く。
 
-```rust
-VirtualPath::SharePoint { url } => {
-    self.current_fs.list_directory(&PathBuf::from(url))
-}
-```
-
-`sharing::parse_drive_path()`（`sharepoint_filesystem/sharing.rs`）が `https://` URL を検出して `parse_sharepoint_url_parts()` に委譲し、`(site_url, library_name, item_path)` タプルを返す。
+`sharing::parse_drive_path()`（`sharepoint_filesystem/sharing.rs`）が `https://` URL を検出して `parse_sharepoint_url_parts()` に委譲し、`item_segments` を `join_sharepoint_item_path` で連結した `(site_url, library_name, item_path)` タプルを返す。
 
 ### 3.6 共有リンクの正規パス解決
 
@@ -232,7 +234,7 @@ VirtualPath::SharePoint { url } => {
 **Graph API エンドポイント**: `GET /sites/{siteId}/drives`
 
 > [!NOTE]
-> 現在の `list_drives()` 実装は空のベクタを返す（SP-004 対応予定）。サイト内のドキュメントライブラリ一覧を表示するためには、サイト選択 UI との連携が必要。
+> `FileSystem::list_drives()` の Graph 双子共通実装は空のベクタを返す。ツリーに並ぶライブラリは、この API ではなく登録フォルダーから組み立てる（2.4）。
 
 ### 4.3 サイト一覧の表示
 
@@ -244,9 +246,9 @@ VirtualPath::SharePoint { url } => {
 
 ### 4.4 表示上の考慮事項
 
-- SharePoint パスではアイコンにネットワークオーバーレイを表示（将来）
-- ステータスバーに認証状態と接続先テナントを表示
-- ページネーション: Graph API の `@odata.nextLink` による追加ページの取得（未実装）
+- SharePoint パスでアイコンにネットワークオーバーレイを重ねる機能は**未実装（構想）**。現行のオーバーレイ（`OverlayState`）は VCS の状態バッジ（変更・追加・削除・衝突・未追跡）だけである。
+- ステータスバー右端に、接続中のクラウドサービスのアイコンが並ぶ（`cloud_status_icons.rs`）。Microsoft 365（SharePoint）もその 1 つで、ツールチップに接続中のユーザー（`Microsoft 365: {user}`）が出る。**接続先テナントの表示は未実装（構想）**。
+- ページネーション: Graph API の `@odata.nextLink` による追加ページの取得は実装済み（一覧は `graph_filesystem.rs` の取得ループが `next_link` を辿る。サーバー側検索はページ単位で進み、401 の再試行は失敗したページだけをやり直す）。
 
 ---
 
@@ -272,11 +274,13 @@ parentReference の組み立てだけを差し込む。
 | 移動 | `move_items` | ✅ 実装済 | `PATCH /drives/{id}/root:/{path}` |
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /drives/{id}/root:/{path}:/copy` |
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /drives/{id}/root:/{parentPath}:/children`（ライブラリルート直下は `POST /drives/{id}/root/children`） |
-| ファイル作成 | `create_file` | ✅ 実装済 | `PUT /drives/{id}/root:/{path}:/content` |
+| ファイル作成 | `create_file` | ✅ 実装済 | `PUT /drives/{id}/root:/{path}:/content?@microsoft.graph.conflictBehavior=fail`（同名は 409 `nameAlreadyExists` で既存は変わらない。#2627） |
 | Office 直リンク取得 | `document_url` | ✅ 実装済 | （API 呼び出しなし。項目パスがそのまま直リンク） |
 | ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | （API 呼び出しなし。項目パスをそのまま使う） |
 | タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | (Graph API 非サポート) |
 | 属性変更 | `set_attributes` | ❌ 非サポート | (Graph API 非サポート) |
+| 空フォルダー削除 | `remove_empty_dir` | ❌ 非実装 | `DELETE driveItem` は配下ごと消すので「空でなければ失敗する」を満たせない（#2029） |
+| 検索 | サーバー側検索 | ✅ 実装済 | Graph 検索（#1301）。詳細は [search_backends.md](../../development/search_backends.md) |
 
 ### 5.1.1 ファイルの実行（外部オープン、#857 / #858）
 
@@ -474,9 +478,12 @@ POST /drives/{driveId}/root:/{parentPath}:/children
 空ファイルを作成する:
 
 ```text
-PUT /drives/{driveId}/root:/{parentPath}/{name}:/content
+PUT /drives/{driveId}/root:/{parentPath}/{name}:/content?@microsoft.graph.conflictBehavior=fail
 (body: 空)
 ```
+
+同名があれば 409 `nameAlreadyExists` を返し、既存の中身は変えない（`supports_exclusive_create() == true`、#2627。
+SharePoint は OneDrive for Business と同じ Graph で、実アカウントの生 API プローブは OneDrive 個人・Business で確認、2026-10-13）。
 
 成功時は新規アイテムの `VirtualPath::SharePoint` URL を `PathBuf` で返す。
 
@@ -533,7 +540,7 @@ Graph API レスポンスのデシリアライズに使用する内部 `serde` �
 | コピー失敗 | クロスドライブ / 権限不足 | `"Failed to copy item: {details}"` |
 | 移動失敗 | クロスドライブ / 権限不足 | `"Failed to move item: {details}"` |
 | リネーム失敗 | 権限不足 / 名前重複 | `"Failed to rename: {details}"` |
-| アップロード失敗 | セッション作成 / チャンク失敗 | `"Failed to upload to SharePoint: {details}"` |
+| アップロード失敗 | セッション作成 / チャンク失敗 | `"Failed to upload to Graph drive: {details}"`（`graph_filesystem/upload.rs`） |
 | キャンセル | ユーザー操作 | `AppError::OperationCancelled` |
 
 ### 7.3 非サポート操作
