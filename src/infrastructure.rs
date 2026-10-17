@@ -111,6 +111,7 @@ pub mod unresolved_filesystem;
 pub(crate) mod upload_config;
 pub mod user_command_launch;
 pub mod user_sid;
+pub mod volume_labels;
 pub mod webdav_filesystem;
 pub mod wic_image;
 pub mod win32_path;
