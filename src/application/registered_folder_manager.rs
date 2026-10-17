@@ -1,6 +1,16 @@
 use std::sync::Mutex;
 
+use crate::application::location_alias::is_valid_alias;
 use crate::domain::config::RegisteredFolder;
+
+/// [`RegisteredFolderManager::set_alias`] が受け付けなかった理由。
+#[derive(Debug, PartialEq, Eq)]
+pub enum AliasRejection {
+    /// エイリアスとして使えない綴り（[`is_valid_alias`] が偽）。
+    Invalid,
+    /// 別の行が大文字小文字を無視して同じエイリアスを持っている。
+    Duplicate,
+}
 
 pub struct RegisteredFolderManager {
     folders: Mutex<Vec<RegisteredFolder>>,
@@ -75,6 +85,39 @@ impl RegisteredFolderManager {
         }
     }
 
+    /// 指定インデックスのエイリアス（#1461）を設定する。`None`（または前後の空白を落とすと
+    /// 空になる文字列）で解除。範囲外は何もせず `Ok(())`。
+    ///
+    /// 大文字小文字を無視して他の行と重複する名前は拒否する（`/名前` は先頭の一致を
+    /// 取るため、重複を許すと後ろの行が黙って到達不能になる）。内蔵フォルダー名と同じ名前は
+    /// 許可する——ユーザー定義が内蔵より優先されるので、それが上書きの手段になる。
+    pub fn set_alias(&self, index: usize, alias: Option<String>) -> Result<(), AliasRejection> {
+        let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
+        if index >= folders.len() {
+            return Ok(());
+        }
+        let alias = alias
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty());
+        if let Some(name) = &alias {
+            if !is_valid_alias(name) {
+                return Err(AliasRejection::Invalid);
+            }
+            let wanted = name.to_lowercase();
+            let taken = folders.iter().enumerate().any(|(i, f)| {
+                i != index
+                    && f.alias
+                        .as_deref()
+                        .is_some_and(|a| a.to_lowercase() == wanted)
+            });
+            if taken {
+                return Err(AliasRejection::Duplicate);
+            }
+        }
+        folders[index].alias = alias;
+        Ok(())
+    }
+
     /// 設定から状態を読み込む。既存の内容を置き換える。
     pub fn load_state(&self, folders: &[RegisteredFolder]) {
         let mut guard = self.folders.lock().unwrap_or_else(|e| e.into_inner());
@@ -143,6 +186,40 @@ impl RegisteredFolderManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_alias_validates_and_rejects_duplicates() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\A".to_string());
+        manager.add("C:\\B".to_string());
+        assert_eq!(manager.set_alias(0, Some("Proj".into())), Ok(()));
+        assert_eq!(manager.get()[0].alias.as_deref(), Some("Proj"));
+        assert_eq!(
+            manager.set_alias(1, Some("a b".into())),
+            Err(AliasRejection::Invalid)
+        );
+        assert_eq!(
+            manager.set_alias(1, Some("pROJ".into())),
+            Err(AliasRejection::Duplicate)
+        );
+        assert_eq!(manager.get()[1].alias, None);
+        // 自分自身への再設定は重複ではない。内蔵名と同じ名前も許可。
+        assert_eq!(manager.set_alias(0, Some("PROJ".into())), Ok(()));
+        assert_eq!(manager.set_alias(1, Some("downloads".into())), Ok(()));
+    }
+
+    #[test]
+    fn set_alias_clears_on_none_blank_and_ignores_out_of_range() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\A".to_string());
+        manager.set_alias(0, Some("x".into())).unwrap();
+        assert_eq!(manager.set_alias(0, None), Ok(()));
+        assert_eq!(manager.get()[0].alias, None);
+        manager.set_alias(0, Some("x".into())).unwrap();
+        assert_eq!(manager.set_alias(0, Some("   ".to_string())), Ok(()));
+        assert_eq!(manager.get()[0].alias, None);
+        assert_eq!(manager.set_alias(9, Some("y".into())), Ok(()));
+    }
 
     #[test]
     fn set_cascade_flips_only_the_target() {

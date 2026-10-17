@@ -177,6 +177,20 @@ pub enum AppError {
     #[error("Sharing links have no addressable children: {0}")]
     SharingLinkHasNoChildren(String),
 
+    /// `/$ラベル` で指されたボリュームラベルのドライブが無い（#1461）。`0` はラベル。
+    #[error("No drive has the volume label: {0}")]
+    VolumeLabelNotFound(String),
+
+    /// `/$ラベル` に一致するドライブが複数ある（#1461）。どれを指すか決められないので
+    /// 先頭を黙って選ばず、候補のルート（`"E:\\"` 形式）を添えて利用者に選ばせる。
+    #[error("Several drives have the volume label {label}: {roots:?}")]
+    VolumeLabelAmbiguous { label: String, roots: Vec<String> },
+
+    /// 後続パスを付けられない場所（URL 型クラウドなど）へのエイリアスに、続くパスが
+    /// 付いていた（#1461）。`0` はエイリアス名。
+    #[error("Alias target cannot take a sub path: {0}")]
+    AliasSubpathUnsupported(String),
+
     /// 共有リンクが指す項目が**自分のアカウントの中に無い**（#1806）。`0` は共有リンクの URL。
     ///
     /// Dropbox の `sharing/get_shared_link_metadata` が返す `path_lower` は、「リンク先が
@@ -922,6 +936,9 @@ impl AppError {
             AppError::UnsupportedScheme(_) => "error-unsupported-scheme",
             AppError::UnsupportedUrl(_) => "error-unsupported-url",
             AppError::SharingLinkHasNoChildren(_) => "error-sharing-link-no-children",
+            AppError::VolumeLabelNotFound(_) => "error-volume-label-not-found",
+            AppError::VolumeLabelAmbiguous { .. } => "error-volume-label-ambiguous",
+            AppError::AliasSubpathUnsupported(_) => "error-alias-subpath-unsupported",
             AppError::SharingLinkNotInAccount(_) => "error-sharing-link-not-in-account",
             AppError::InvalidFileName(_) => "error-invalid-file-name",
             AppError::UntrashableName(_) => "error-untrashable-name",
@@ -1083,6 +1100,14 @@ impl AppError {
             AppError::UnsupportedScheme(scheme) => vec![("scheme", scheme.clone().into())],
             AppError::UnsupportedUrl(url) => vec![("url", url.clone().into())],
             AppError::SharingLinkHasNoChildren(name) => vec![("name", name.clone().into())],
+            AppError::VolumeLabelNotFound(label) => vec![("label", label.clone().into())],
+            AppError::VolumeLabelAmbiguous { label, roots } => {
+                vec![
+                    ("label", label.clone().into()),
+                    ("roots", roots.join(", ").into()),
+                ]
+            }
+            AppError::AliasSubpathUnsupported(alias) => vec![("alias", alias.clone().into())],
             AppError::SharingLinkNotInAccount(url) => vec![("url", url.clone().into())],
             AppError::InvalidFileName(n) => vec![("name", n.clone().into())],
             AppError::UntrashableName(names) => vec![("names", names.clone().into())],
