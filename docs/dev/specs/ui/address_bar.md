@@ -601,7 +601,7 @@ Omnibar は COMBOBOX のドロップダウンをそのまま使えますが、�
 | 展開先 | 継ぎ方 |
 | --- | --- |
 | 物理パス・UNC | `\` で連結（残りの `/` は `\` に直す）。ドライブルート `E:\` でも `E:\sub` になる |
-| SFTP / FTP / WebDAV / S3 / Seafile | セグメントを `encode_segment` で符号化して `/` で連結（解析がパーセントデコードするため。§11.2 と同じ） |
+| SFTP / FTP / WebDAV / S3 / Seafile（ライブラリ内のみ） | セグメントを `encode_segment` で符号化して `/` で連結（解析がパーセントデコードするため。§11.2 と同じ）。Seafile のサーバールート（ライブラリ一覧）は直下の区間がライブラリ名でなく repo_id（#2537）なので、§11.1 の補完と同じく「それ以外」に入る |
 | それ以外 | `AppError::AliasSubpathUnsupported`（`error-alias-subpath-unsupported`） |
 
 「それ以外」は Google Drive / Box / https などの ID ベース・URL 型クラウド（名前から子を指せない、#1366 と

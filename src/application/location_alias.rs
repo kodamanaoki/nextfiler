@@ -169,7 +169,19 @@ fn join_rest(base: &str, rest: &str, alias_name: &str) -> Result<String, AppErro
     if rest.is_empty() {
         return Ok(base.to_string());
     }
-    match VirtualPath::from_string(base) {
+    let location = VirtualPath::from_string(base);
+    let url_joinable = match &location {
+        VirtualPath::Sftp { .. }
+        | VirtualPath::Ftp { .. }
+        | VirtualPath::WebDav { .. }
+        | VirtualPath::S3 { .. } => true,
+        // Seafile はライブラリの**中**だけ。サーバールート（ライブラリ一覧）の直下の区間は
+        // ライブラリ名ではなく repo_id（#2537）で、名前を継ぐと `Documents` を ID として
+        // 問い合わせて失敗する。補完の `parent_location` と同じ線引き。
+        VirtualPath::Seafile { path, .. } => !path.trim_matches('/').is_empty(),
+        _ => false,
+    };
+    match location {
         // `home://` などの疑似ルートやシェルの解析名も `Physical` で返るが、`\` で名前を継ぐと
         // `home:\sub` のような別物になる。継げるのは素のローカルパス・UNC だけ。
         VirtualPath::Physical(_)
@@ -179,11 +191,7 @@ fn join_rest(base: &str, rest: &str, alias_name: &str) -> Result<String, AppErro
             let head = base.trim_end_matches(is_sep);
             Ok(format!("{head}\\{}", rest.replace('/', "\\")))
         }
-        VirtualPath::Sftp { .. }
-        | VirtualPath::Ftp { .. }
-        | VirtualPath::WebDav { .. }
-        | VirtualPath::S3 { .. }
-        | VirtualPath::Seafile { .. } => {
+        _ if url_joinable => {
             let head = base.trim_end_matches('/');
             let tail = rest
                 .split(is_sep)
@@ -403,6 +411,28 @@ mod tests {
         };
         assert_eq!(ex(&s, "/s\\a b"), expanded("sftp://u@h:22/home/u/a%20b"));
         assert_eq!(ex(&s, "/s"), expanded("sftp://u@h:22/home/u"));
+    }
+
+    /// Seafile はライブラリの中なら名前を継げるが、サーバールート（ライブラリ一覧）の直下は
+    /// repo_id の区間なので継がない（PR#2705 レビュー P2）。
+    #[test]
+    fn seafile_joins_only_inside_a_library() {
+        let s = Fake {
+            registered: vec![
+                reg("seafile://u@host/", "root"),
+                reg("seafile://u@host/repo1", "lib"),
+            ],
+            ..Fake::default()
+        };
+        assert!(matches!(
+            expand("/root\\Documents", &s),
+            Err(AppError::AliasSubpathUnsupported(_))
+        ));
+        assert_eq!(ex(&s, "/root"), expanded("seafile://u@host/"));
+        assert_eq!(
+            ex(&s, "/lib\\a b"),
+            expanded("seafile://u@host/repo1/a%20b")
+        );
     }
 
     #[test]
