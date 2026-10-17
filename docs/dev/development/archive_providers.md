@@ -12,10 +12,21 @@ Domain
   ArchiveProvider (trait)          src/domain/archive_provider.rs
   ArchiveEntry (struct)
   ArchiveFileSystemFactory (trait)
+  ArchiveEditor (trait)            書庫内の編集の口（#1477。現状は ZIP だけが持つ）
+  ArchiveEditPlan (struct)         1 回の書き換えで行う編集（削除・改名・複製・日時変更・追加）
+  ArchiveAddition (struct)         追加する 1 エントリ
+  ArchiveAddSource (enum)          追加するエントリの中身（一時ファイル・空・フォルダー）
 
 Infrastructure
   ArchiveFileSystem                src/infrastructure/archive_filesystem.rs
     └── ArchiveProvider に処理を委譲。FileSystem トレイトとして公開。
+  ArchiveFileSystem の書き込み側   src/infrastructure/archive_filesystem/writable.rs
+    └── `WritableFileSystem` の実装（#1477）。書き込みバッチを計画へ積み、editor で適用する。
+  zip_edit (module)                src/infrastructure/zip_edit.rs（pub(crate)）
+    └── ZIP の編集合成器（#1477）。`ArchiveEditor` は `ZipArchiveProvider` が実装する。
+  archive_wiring                   src/infrastructure/archive_wiring.rs
+    └── 対応する全形式の provider 一覧と書庫 FS の生成器を、同じエンコーディング・鍵の
+        預かり所から組む（#1972）。
   ZipArchiveProvider               src/infrastructure/zip_provider.rs
   RarArchiveProvider               src/infrastructure/rar_provider.rs
   SevenZArchiveProvider            src/infrastructure/sevenz_provider.rs
@@ -35,7 +46,8 @@ Infrastructure
 Application
   FileSystemRouter                 src/application/navigator/filesystem_router.rs
     └── スキーム→FS の解決は SchemeProvider レジストリ（#691）へ委譲する。
-    └── プロバイダー一覧は src/main.rs でインスタンス化してコンストラクタ注入され、
+    └── プロバイダー一覧は src/infrastructure/archive_wiring.rs の `archive_wiring()` が組む。
+        src/main.rs はそれを呼ぶだけで、結果は `SharedServices::new` へ渡り、
         build_scheme_providers 経由で ArchiveSchemeProvider へ渡される。
   ArchiveSchemeProvider            src/application/navigator/scheme_provider.rs
     └── Arc<dyn ArchiveProvider> のリストと ArchiveFileSystemFactory を保持し、
@@ -95,11 +107,17 @@ Application
 実装しているので、`zip::ZipArchive::new` や各ストリーム復号器へは `File` と同じように渡せる。
 閲覧側のプロバイダーと、作成側の圧縮元（zip / 7z は #2082、tar 系は #2089）・展開側の書庫・
 `ArchiveProvider` の外にある設定一式の読み込み（`settings_archive`、#2121）がこの 1 つの読み口に
-乗っており、**乗せられる形式で素の `File::open` を使って書庫を読む箇所は残っていない**。
-新しい形式も同じにする。`AppError` を持たない呼び出し元は `archive_source::failure_or`
+乗っており、**乗せられる形式で素の `File::open` を使って書庫を読む箇所は、閲覧・作成・展開側には
+残っていない**（書庫内の編集 `zip_edit.rs` は例外。下記）。新しい形式も同じにする。`AppError` を持たない呼び出し元は `archive_source::failure_or`
 （`failure_or_io` の戻りの型を固定しない本体）で同じ分類規則を自分のエラー型に載せる。
 
-例外は **rar のエントリ走査**（`unrar::Archive::new` / `with_password`）だけで、**パスから直接開く** API しか
+例外は **rar のエントリ走査**（`unrar::Archive::new` / `with_password`）と、書庫内の編集
+`src/infrastructure/zip_edit.rs`（#1477）の 2 つ。後者は `Src::load` が EOCD の検査（`File::open`）と
+`ZipArchive::new(File::open(..))` で素の `File` を使い、`ArchiveSource` に載っていない
+（`tests/archive_source_open_scan_test.rs` の走査対象にも入らない）。編集は書庫全体を同じフォルダーの
+一時ファイルへ書き直して置き換える前提の経路である（コード側の扱いはこの文書の範囲外）。
+
+rar のエントリ走査は **パスから直接開く** API しか
 公開していないため乗っていない（エントリ走査では `cancel` を使わない。provider の `impl` 直前の
 コメント）。unrar の走査中の NAS の瞬断は再開されない。一方、rar の切断検出
 `ensure_not_truncated`（#2150）の読み口は `ArchiveSource` に載っており、瞬断が再開され、`cancel` は
@@ -354,8 +372,9 @@ rar は展開対象外（閲覧のみの形式）なので、鍵を尋ねる経�
   「保護されています」の失敗で終わっていた。
 - **ネストした書庫への進入**: `resolve` が失敗してナビゲーションのメッセージボックスになる
   （#1972 の「外側が鍵を要求する形」と同じ境界）。
-- **内容検索・サムネイル**: 黙って飛ばす（尋ねない規約）。グリッドのサムネイル（#1445）は `open_read_bounded`
-  で読むので、鍵が無ければ `ArchivePasswordRequired` を受けてアイコンのまま（預けた鍵があればそれで読む）。
+- **内容検索・サムネイル**: 黙って飛ばす（尋ねない規約）。グリッドのサムネイル（#1445）は #2636 以降
+  `FileSystem::read_many_bounded` で読む（書庫 FS は `ArchiveProvider::read_entries_bounded` へ委譲する）ので、
+  鍵が無ければ `ArchivePasswordRequired` を受けてアイコンのまま（預けた鍵があればそれで読む）。
 
 ZIP のメタデータは `by_index_raw`（復号を一切試みない入口）で読む。`by_index` は暗号化フラグが
 立ったエントリで**中身に触れる前に**「鍵が要る」を返すため、そちらを使うと名前もサイズも平文で
@@ -454,7 +473,7 @@ provider 側の契約は変わらない——**受け取った物理パスでそ
 
 `ArchiveFileSystem` が `as_writable()` で `Some` を返すのは、**物理書庫で、かつ provider が
 `ArchiveProvider::editor()` で `ArchiveEditor` を返すとき**だけである。現状 editor を持つのは ZIP
-（`ZipProvider`）だけで、ネストした書庫（一時コピーを開いたもの。書き換えても元の書庫へ戻らない）と、
+（`ZipArchiveProvider`）だけで、ネストした書庫（一時コピーを開いたもの。書き換えても元の書庫へ戻らない）と、
 7z / RAR / tar 系 / 単体圧縮 / CAB / ISO / LZH は従来どおり読み取り専用（`None`）。`as_compressible()`
 は常に `None`。`test_read_only_operations_return_none` が「editor を持たない形式は読み取り専用のまま」を守る。
 
@@ -469,9 +488,18 @@ provider 側の契約は変わらない——**受け取った物理パスでそ
 
 `src/domain/archive_provider.rs` の `ArchiveEditor` が書き換えの口である。呼び出し側（FS 側の
 `archive_filesystem/writable.rs`）は、追加・削除・改名・更新日時の変更を `ArchiveEditPlan` にまとめて
-渡し、editor は書庫全体を同じフォルダーの一時ファイルへ書き直す。FS 側は最後に `ReplaceFileW` で
-原子的に置き換える（ACL・属性・作成日時は保たれる）。他のプログラムが書庫を開いていると置き換えに
-失敗し、書庫は変わらない。
+渡し、editor（`zip_edit.rs`）は書庫全体を同じフォルダーの一時ファイルへ書き直して、`ReplaceFileW` で
+原子的に置き換える（ACL・属性・作成日時は保たれる）。`writable.rs` に `ReplaceFileW` の呼び出しは無い。
+他のプログラムが書庫を開いていると置き換えに失敗し、書庫は変わらない。
+
+書庫 FS は、書き込みに関わる次の能力も持つ。
+
+- `name_equivalence()` は `Exact`（書庫内の照合は大小を区別する。provider の照合が厳密一致のため）。
+- `backing_file()` は物理書庫だけ `Some`（ネストした書庫は `None`）。
+- 書き込みバッチは**スレッドごと**に持つ（`writable.rs`）。同じ `ArchiveFileSystem` の `Arc` を
+  Concurrent レーンの編集の書き戻しと Exclusive レーンのコピーが共有するため。
+- 書庫内の copy / move のネイティブ転送（`copy_items` / `move_items`）と `set_attributes` は
+  `Unsupported`（転送は `cross_fs_copy_items` が受け持つ）。
 
 コピー・移動の転送と日時の一括変更は **1 回の書き換えにまとめる**。名前の変更（一括リネームを含む）・複製・削除・新規作成は操作 1 回（一括リネームと複製は 1 件）ごとに書庫を書き直すので、大きな書庫では時間がかかる。転送ジョブは宛先 FS の
 `WritableFileSystem::begin_write_batch` / `commit_write_batch` で挟まれ（`cross_fs_copy_items`、
@@ -491,6 +519,8 @@ UTF-8 名（フラグ付き）で書く。既存の名前も圧縮データも 1
 - 暗号化エントリを含む
 - ZIP64（4 GiB 超・65535 件以上）
 - 自己解凍などの先頭データ付き、分割書庫
+- 壊れて見える書庫（ブロックの範囲が重なる、読めたエントリ数が EOCD の記録と合わない＝生の名前が
+  同名で重複していて `ZipArchive` が畳んだ場合など）
 
 #### 他の形式に足すとき
 
@@ -502,7 +532,7 @@ UTF-8 名（フラグ付き）で書く。既存の名前も圧縮データも 1
 
 ### 作成側（圧縮・展開）との関係
 
-このページが扱うのは**閲覧（読み取り）側**である。アーカイブの**作成と展開**は別系統で、
+このページが扱うのは**閲覧と書庫内の編集（ZIP）**である。アーカイブの**作成と展開**は別系統で、
 `LocalFileSystem` の `CompressibleFileSystem` 実装（`src/infrastructure/local_filesystem/archive.rs`）が
 担当する。形式の識別も別で、読み側が「どのプロバイダーが `supports()` を返したか」でしか
 形式を表さないのに対し、作成側は `ArchiveFormat`（`src/domain/archive_format.rs`）という
@@ -541,8 +571,10 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
 - **対応拡張子**: `.zip`
 - **依存クレート**: `zip`
 - **特記事項**: macOS メタデータ（`__MACOSX/`）を自動的に除外する。
-  唯一コンストラクタ引数を取るプロバイダーで、`ZipArchiveProvider::new(encoding)` に
-  `Arc<ArchiveEncoding>`（`src/application/archive_encoding.rs`）を渡す。**1 つのコードページ
+  コンストラクタ引数を取るプロバイダーの 1 つで、`ZipArchiveProvider::new(encoding)` に
+  `Arc<ArchiveEncoding>`（`src/application/archive_encoding.rs`）を渡す（エンコーディングを受けるのは
+  ZIP と LZH。鍵の `ArchivePassword` を受けるのは ZIP の `.with_password(..)` / 7z の
+  `SevenZArchiveProvider::new(password)` / rar の `RarArchiveProvider::new(password)`）。**1 つのコードページ
   ではなく解決器を持つ**のは、書庫ごとの上書き（#1502）があるため——復号に使う値は
   「どの書庫を開いているか」で決まるので、`list_*` / `exists` / `read_entry` の各呼び出しで
   受け取った書庫パスを使って**呼び出しごとに 1 度**（エントリごとではなく）引く。
@@ -776,7 +808,7 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
 - **対応拡張子**: `.lzh`, `.lha`
 - **依存クレート**: `delharc`（`lhx` feature 有効）
 - **特記事項**: LZH / LHA 形式。複数エントリを内包できる。
-  ZIP と並ぶ**もう 1 つのコンストラクタ引数を取るプロバイダー**で、`LzhArchiveProvider::new(encoding)`
+  ZIP と並んで**エンコーディングを受け取るプロバイダー**で、`LzhArchiveProvider::new(encoding)`
   に ZIP と同じ `Arc<ArchiveEncoding>` を渡す（#1633）。LZH ヘッダーは ZIP の UTF-8 フラグに
   相当するものを持たず、エントリ名の文字コードは外から与えるしかないため
   `uses_filename_code_page()` が `true`。
@@ -975,7 +1007,8 @@ impl ArchiveProvider for XarArchiveProvider {
 渡すと、NAS の一過性エラーからの再開待ちを止められる。`Some` で来るのは一覧
 （`ArchiveFileSystem::list_directory`）と、`FileSystem::open_read_bounded` 経由の `read_entry_bounded`
 のうちトークンを持つ呼び出し元——内容検索（`SearchFileSystem::walk`）と重複検索の先頭ハッシュ
-（`DuplicateScanJob::hash_file`）——である（#2108）。`exists` / `get_item` / `read_entry`（無制限の
+（`DuplicateScanJob::hash_file`）——と、サムネイルの一括読み（`FileSystem::read_many_bounded` →
+`ArchiveProvider::read_entries_bounded`、#2636）である（#2108）。`exists` / `get_item` / `read_entry`（無制限の
 `open_read`）は `FileSystem` 側にトークンの口が無く、プレビュー・ネスト進入（UI スレッド）・
 リンク解決は口があっても出所にトークンが無いため `None` で来る。
 位置指定で読める形式（zip の中央ディレクトリ、7z / cab のヘッダー、iso のディレクトリレコード、
@@ -1005,8 +1038,9 @@ impl ArchiveProvider for XarArchiveProvider {
 | 形式 | 実装 |
 | --- | --- |
 | エントリの `Read` が取れる（zip / gz 系 / tar / lzh / cab / 単体圧縮） | `read_prefix(reader, limit)` に渡す |
+| エントリの先頭 `limit` バイトだけを自前で読める（iso） | ISO 9660 は `read_entry_prefix` が extent を辿って `min(申告サイズ, limit)` ぶんだけ確保して読み、UDF（`iso_provider/udf.rs`、#1856）も `limit` までを返す。`ArchiveEntryTooLarge` は返さない |
 | エントリを逐次コールバックで受け取る（7z の `BlockDecoder::for_each_entries`） | 対象の `Read` から `take(limit)` して打ち切る。ソリッドなら先行エントリは `io::sink()` へ捨てて位置を合わせる。要るブロックだけを復号する（[SevenZArchiveProvider](#sevenzarchiveprovider)） |
-| 一括でしか読めない（rar / iso） | 申告サイズで事前に判定する。**ただしその申告がライブラリ側で強制されることを確認すること**（libunrar は出力を申告値でクランプし、ISO の `read_file` は申告ぶんだけ読む）。先頭だけを返せないなら `AppError::ArchiveEntryTooLarge` を返す（#1094。汎用の `ArchiveError` に混ぜると呼び出し側が「上限超過」を破損等と区別できず、用途ごとの文言へ変換できない） |
+| 一括でしか読めない（rar） | 申告サイズで事前に判定する。**ただしその申告がライブラリ側で強制されることを確認すること**（libunrar は出力を申告値でクランプする）。先頭だけを返せないなら `AppError::ArchiveEntryTooLarge` を返す（#1094。汎用の `ArchiveError` に混ぜると呼び出し側が「上限超過」を破損等と区別できず、用途ごとの文言へ変換できない） |
 
 **複数エントリの一括読み `read_entries_bounded`（#2636）。** 既定実装は `read_entry_bounded` の繰り返しで、
 非ソリッド形式はこれで足りる。**ソリッド形式は上書きして書庫を 1 パスで読むこと**——1 件ずつ先頭から
@@ -1035,28 +1069,28 @@ pub mod xar_provider;
 
 ### 3. プロバイダーを登録する
 
-プロバイダーのリストは `src/main.rs` でインスタンス化され、`FileSystemRouter`
-（`src/application/navigator/filesystem_router.rs`）にコンストラクタ注入される。
-`src/main.rs` の providers 初期化ブロックに追加する:
+プロバイダーのリストは `src/infrastructure/archive_wiring.rs` の `archive_wiring()` が組む
+（#1972。本番とテストが同じ関数を通る）。`src/main.rs` はそれを呼ぶだけで、戻りの一覧は
+`SharedServices::new` へ渡り、`build_scheme_providers` 経由で `ArchiveSchemeProvider` に届く。
+`archive_wiring()` の `vec!` に追加する:
 
 ```rust
-// src/main.rs
-use nextfiler::infrastructure::xar_provider::XarArchiveProvider;
+// src/infrastructure/archive_wiring.rs（archive_wiring() の中）
+use crate::infrastructure::xar_provider::XarArchiveProvider;
 
-let xar_provider = Arc::new(XarArchiveProvider);
 let providers: Vec<Arc<dyn ArchiveProvider>> = vec![
-    zip_provider,
-    sevenz_provider,
-    tar_provider,
-    rar_provider,
-    gz_provider,
-    xz_provider,
-    zst_provider,
-    lz4_provider,
-    cab_provider,
-    iso_provider,
-    lzh_provider,
-    xar_provider, // 追加
+    Arc::new(ZipArchiveProvider::new(encoding.clone()).with_password(password.clone())),
+    Arc::new(SevenZArchiveProvider::new(password.clone())),
+    Arc::new(TarArchiveProvider),
+    Arc::new(RarArchiveProvider::new(password.clone())),
+    Arc::new(GzArchiveProvider),
+    Arc::new(XzArchiveProvider),
+    Arc::new(ZstArchiveProvider),
+    Arc::new(Lz4ArchiveProvider),
+    Arc::new(CabArchiveProvider),
+    Arc::new(IsoArchiveProvider),
+    Arc::new(LzhArchiveProvider::new(encoding)),
+    Arc::new(XarArchiveProvider), // 追加
 ];
 ```
 
@@ -1139,7 +1173,7 @@ mod tests {
 期待値もテストから読める。新しい形式もこちらを優先すること。
 
 生成できない（または生成が煩雑な）形式だけ、実ファイルを `tests/fixtures/` に置く。
-現在フィクスチャを持つのは以下の 3 形式:
+現在フィクスチャを持つのは以下の 3 形式（`.iso` は UDF 用の 2 本を含む）:
 
 ```
 tests/fixtures/test.rar            # 基本的なファイル・ディレクトリ構成（RAR4）
@@ -1149,6 +1183,8 @@ tests/fixtures/rar5_encrypted_headers.rar  # RAR5・ヘッダー暗号化・鍵 
 tests/fixtures/rar4_encrypted_files.rar    # RAR4・中身のみ暗号化・鍵 unrar（同 data/crypted.rar の複製、#2151）
 tests/fixtures/test.lzh
 tests/fixtures/test.iso
+tests/fixtures/udf_only.iso        # UDF のみ（#1856）
+tests/fixtures/udf_iso9660.iso     # UDF と ISO 9660 の両方（#1856）
 ```
 
 既存の生成ヘルパーは `src/infrastructure/sevenz_provider.rs` の `make_test_7z` と
