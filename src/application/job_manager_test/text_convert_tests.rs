@@ -229,6 +229,86 @@ fn run(job: &dyn FileJob) -> Result<(), AppError> {
     run_with(job, &AtomicBool::new(false), &|_| {})
 }
 
+/// ジョブを実行し、完了通知へ載せた「実変更があったか」（`TransferUndoInfo::changed_any`）も返す。
+fn run_reporting_change(job: &dyn FileJob) -> (Result<(), AppError>, bool) {
+    let progress: &(dyn Fn(ProgressInfo) + Send + Sync) = &|_| {};
+    let token = AtomicBool::new(false);
+    let ui = crate::domain::job_ui::NoopJobUiDelegate;
+    let ctx = JobContext {
+        job_id: JobId::from_raw(0),
+        progress,
+        cancellation_token: &token,
+        ui: &ui,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    let result = job.execute(&ctx);
+    let changed = ctx
+        .transfer_undo
+        .borrow()
+        .as_ref()
+        .is_some_and(|i| i.changed_any);
+    (result, changed)
+}
+
+/// 部分失敗で `Err` に終わっても、書き換えた実体があれば完了通知に実変更として載る（PR#2697
+/// レビュー P2）。何も書き換えていない失敗は載らない。
+///
+/// 落ちる条件: `changed_any` を立てない（部分成功が履歴に積まれず、直後の Undo が一つ前の
+/// 無関係な操作に届く）／何も書いていない失敗でも立てる。
+#[test]
+fn partial_failure_reports_the_change_to_history() {
+    let dir = TempDir::new().unwrap();
+    let bad = put(&dir, "bad.txt", "😀".as_bytes());
+    let good = put(&dir, "good.txt", "日本語".as_bytes());
+    let (job, _) = convert_job(
+        FaultyLocalFs::new(),
+        vec![
+            item(&bad, TextEncoding::Utf8),
+            item(&good, TextEncoding::Utf8),
+        ],
+        TargetEncoding::ShiftJis,
+        true,
+    );
+    let (result, changed) = run_reporting_change(&job);
+    assert!(result.is_err());
+    assert!(changed, "書き換えた good.txt が実変更として載っていない");
+
+    let dir = TempDir::new().unwrap();
+    let bad = put(&dir, "bad.txt", "😀".as_bytes());
+    let (job, _) = convert_job(
+        FaultyLocalFs::new(),
+        vec![item(&bad, TextEncoding::Utf8)],
+        TargetEncoding::ShiftJis,
+        true,
+    );
+    let (result, changed) = run_reporting_change(&job);
+    assert!(result.is_err());
+    assert!(!changed, "何も書き換えていない失敗が実変更になっている");
+}
+
+/// 書き込みの途中で失敗した（元を切り詰めた）項目も実変更として載る。
+#[test]
+fn write_failure_reports_the_change_to_history() {
+    let dir = TempDir::new().unwrap();
+    let a = put(&dir, "a.txt", &sjis("日本語"));
+    let fs = FaultyLocalFs::new();
+    fs.fail_overwrite_write.store(true, Ordering::Relaxed);
+    let (job, _) = convert_job(
+        fs,
+        vec![item(&a, TextEncoding::ShiftJis)],
+        TargetEncoding::Utf8,
+        false,
+    );
+    let (result, changed) = run_reporting_change(&job);
+    assert!(result.is_err());
+    assert!(
+        changed,
+        "切り詰めた可能性のある上書きが実変更として載っていない"
+    );
+}
+
 fn sjis(text: &str) -> Vec<u8> {
     encoding_rs::SHIFT_JIS.encode(text).0.into_owned()
 }

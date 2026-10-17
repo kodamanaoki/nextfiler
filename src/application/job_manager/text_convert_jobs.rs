@@ -301,6 +301,16 @@ impl FileJob for ConvertTextJob {
                 }
             }
         }
+        // 実体を書き換えた（書き換えの途中で失敗したものを含む）ことを、成否と独立して完了通知へ
+        // 載せる。部分失敗・キャンセルで `Err` に終わっても、履歴に記録が積まれ古い Redo が
+        // 捨てられるようにするため——積まないと直後の `Z` が一つ前の無関係な操作を取り消し、
+        // 古い Redo が書き換え済みの実体へ当たる（`UndoController::has_mutation_evidence`）。
+        let changed_any = !outcome.converted.is_empty() || !outcome.preserved_backups.is_empty();
+        *ctx.transfer_undo.borrow_mut() = Some(crate::application::job_manager::TransferUndoInfo {
+            changed_any,
+            clean: failures.is_empty() && untried.is_empty() && !cancelled,
+            ..Default::default()
+        });
         *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = outcome;
         bulk_change_result(
             total == 1,

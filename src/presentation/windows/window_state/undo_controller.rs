@@ -6183,6 +6183,7 @@ mod tests {
         // チェックサムファイルの作成（#1391）は生成物を消す逆操作を持たないので記録だけ。
         // 積まないと直後の `Z` が一つ前の無関係な操作を取り消す。検証は何も変えない。
         assert!(UndoController::is_recordable_mutation(op::CREATE_CHECKSUM));
+        assert!(UndoController::is_recordable_mutation(op::CONVERT_TEXT));
         assert!(!UndoController::is_recordable_mutation(
             op::VERIFY_CHECKSUMS
         ));
