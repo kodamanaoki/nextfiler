@@ -6230,8 +6230,13 @@ mod tests {
     }
 
     /// 実キー経路（`WM_KEYDOWN`）でキーを 1 打する。
+    ///
+    /// 受け手（`input::handle_keydown` / `group_focus::handle_keydown`）は本物の
+    /// `GetKeyState(VK_SHIFT)` を読む。スレッドが生まれた瞬間に机上で押されていた修飾キーを
+    /// 引き継ぐと ↑↓ が範囲選択になり端で回らないので、送る直前に下ろす（#2690）。
     fn press(view: &ItemListView, vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) {
         unsafe {
+            crate::presentation::key_state_test_support::release_modifier_keys();
             SendMessageW(
                 view.handle,
                 WM_KEYDOWN,
@@ -6241,14 +6246,30 @@ mod tests {
         }
     }
 
+    /// 実キー経路で Shift+キーを 1 打する（修飾キーは Shift だけが立った状態で送る）。
+    fn press_with_shift(
+        view: &ItemListView,
+        vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY,
+    ) {
+        unsafe {
+            crate::presentation::key_state_test_support::hold_shift();
+            SendMessageW(
+                view.handle,
+                WM_KEYDOWN,
+                Some(WPARAM(vk.0 as usize)),
+                Some(LPARAM(0)),
+            );
+            crate::presentation::key_state_test_support::release_modifier_keys();
+        }
+    }
+
     fn current_of(view: &ItemListView) -> Option<usize> {
         unsafe { state_mut(view.handle) }.and_then(|s| s.selection.current())
     }
 
     /// 詳細表示（グループ無し）で、実キーの ↑↓ が端で回る（有効時）／止まる（無効時）。
     /// `apply_nav` の `wrap_target` 呼び出しや `handle_keydown` の `wrap` 引数の配線を外すと落ちる。
-    /// Shift+↑ が回らないことは `wrap_target` の純関数テストで固定する（テストプロセスから
-    /// `GetKeyState` の Shift を立てられないため、ここでは省略）。
+    /// Shift+↑ が回らないことは `real_shift_up_does_not_wrap_at_the_edge_in_details_view` で固定する。
     #[test]
     fn real_up_down_keys_wrap_at_the_edges_in_details_view() {
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
@@ -6300,6 +6321,32 @@ mod tests {
         }
     }
 
+    /// 詳細表示で、端ループが有効でも実キーの Shift+↑ / Shift+↓ は端で回らない（範囲選択のまま
+    /// 端に留まる）。`input::handle_keydown` が
+    /// `GetKeyState(VK_SHIFT)` を読まずに `false` を渡すと落ちる（`wrap_target` の純関数テストでは
+    /// 届かない配線）。
+    #[test]
+    fn real_shift_up_does_not_wrap_at_the_edge_in_details_view() {
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let _guard = input::CursorWrapGuard::set(true);
+        let (host, view) = wrap_test_view(&["a.txt", "b.txt", "c.txt"], None, false);
+        unsafe { state_mut(view.handle) }
+            .expect("状態")
+            .selection
+            .select_single(0);
+        press_with_shift(&view, VK_UP);
+        assert_eq!(current_of(&view), Some(0), "先頭の Shift+↑ が末尾へ回った");
+        unsafe { state_mut(view.handle) }
+            .expect("状態")
+            .selection
+            .select_single(2);
+        press_with_shift(&view, VK_DOWN);
+        assert_eq!(current_of(&view), Some(2), "末尾の Shift+↓ が先頭へ回った");
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
     /// グループ表示のグリッドで、先頭アイテムの ↑ は見出しへ乗り（アイテムへは回らない）、
     /// 見出しからのさらなる ↑ で末尾アイテムへ回り、末尾の ↓ で先頭アイテムへ回る。
     /// `apply_nav` で grid_group 分岐と `wrap_target` の順を入れ替える・`grid_group_nav` の
@@ -6346,6 +6393,73 @@ mod tests {
             focus_spot(&view),
             FocusSpot::Item(0),
             "末尾アイテムの ↓ が先頭アイテムへ回らない"
+        );
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// グループ表示のグリッドで、端ループが有効でも実キーの Shift+↑ / Shift+↓ は回らない。
+    /// アイテム上のキーは `input::handle_keydown`（`grid_group_nav`）が、見出し上のキーは
+    /// `group_focus::handle_keydown`（`wrap_keep`）が Shift を読む。前者が `false` を渡すと先頭の
+    /// Shift+↑ が見出しへ乗り、後者が `false` を渡すと見出し上の Shift+↑ が末尾へ回って落ちる。
+    #[test]
+    fn real_shift_up_down_keys_do_not_wrap_in_grouped_grid() {
+        use crate::presentation::itemviews::item_list_view::group_focus::{FocusSpot, spot};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let _guard = input::CursorWrapGuard::set(true);
+        let (host, view) = wrap_test_view(
+            &["a1.txt", "a2.txt", "b1.txt", "b2.txt"],
+            Some(ViewMode::Grid),
+            true,
+        );
+        let focus_spot =
+            |view: &ItemListView| spot(unsafe { state_mut(view.handle) }.expect("状態"));
+        assert!(
+            unsafe { state_mut(view.handle) }
+                .expect("状態")
+                .layouter
+                .group_layout()
+                .is_some(),
+            "前提: グループ表示になっていない"
+        );
+        unsafe { state_mut(view.handle) }
+            .expect("状態")
+            .selection
+            .select_single(0);
+        press_with_shift(&view, VK_UP);
+        assert_eq!(
+            focus_spot(&view),
+            FocusSpot::Item(0),
+            "先頭アイテムの Shift+↑ が見出しへ乗った／回った"
+        );
+        unsafe { state_mut(view.handle) }
+            .expect("状態")
+            .selection
+            .select_single(3);
+        press_with_shift(&view, VK_DOWN);
+        assert_eq!(
+            focus_spot(&view),
+            FocusSpot::Item(3),
+            "末尾アイテムの Shift+↓ が先頭へ回った"
+        );
+        // 見出しへは先頭アイテムから Shift 無しの ↑ で乗る（見出しのフォーカスは
+        // `select_single` では外れないので、見出し上の確認は最後に置く）。
+        unsafe { state_mut(view.handle) }
+            .expect("状態")
+            .selection
+            .select_single(0);
+        press(&view, VK_UP);
+        assert_eq!(
+            focus_spot(&view),
+            FocusSpot::Header(0),
+            "前提: 見出しへ乗る"
+        );
+        press_with_shift(&view, VK_UP);
+        assert_eq!(
+            focus_spot(&view),
+            FocusSpot::Header(0),
+            "見出し上の Shift+↑ が末尾アイテムへ回った"
         );
         unsafe {
             let _ = DestroyWindow(host);
