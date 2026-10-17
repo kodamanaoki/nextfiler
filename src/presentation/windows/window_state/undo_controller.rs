@@ -3944,7 +3944,7 @@ impl UndoState {
                     // テンプレートからの作成（#884）が失敗しても、作りかけを消せずに残したなら
                     // （ジョブが実績へ載せる）その生成物を記録する。積まないと変更が履歴から漏れ、
                     // 次の Undo が 1 つ前の別の操作を取り消す（PR#2694 レビュー P2 の再指摘）。
-                    self.undo_stack.push(entry(record));
+                    self.push_undo(entry(record));
                     self.redo_stack.clear();
                 }
             }
@@ -4026,7 +4026,7 @@ impl UndoState {
                 // 成功時のみにすると、一部が失敗した一括作成が履歴に載らず、次の Undo が
                 // 「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
                 if let Some(record) = build_create_files_record(pc, undo_info.as_ref()) {
-                    self.undo_stack.push(entry(record));
+                    self.push_undo(entry(record));
                     self.redo_stack.clear();
                 }
             }
@@ -8933,6 +8933,38 @@ mod tests {
         );
         let kept = rebuild_redo_record(rec, None);
         assert_eq!(files_created_of(&kept.into()).len(), 2);
+    }
+
+    /// 一括作成の記録も他の前向き完了と同じく段の同一性（`EntryMeta.id`）を振られる。振られないと
+    /// 取り消し履歴の一覧（#1463）で後の一括作成だけを選んでも、同じ id 0 の古い方へ解決して
+    /// 選んでいない方のファイルをごみ箱へ送る（PR#2694 レビュー P2）。
+    #[test]
+    fn create_files_records_get_distinct_ids_and_resolve_to_the_selected_one() {
+        let mut s = UndoState::default();
+        for (n, file) in [(1, "C:\\dir\\a1.txt"), (2, "C:\\dir\\b1.txt")] {
+            let id = JobId::from_raw(n);
+            s.pending.insert(id, pending_create_files());
+            s.apply_completion(id, true, Some(create_files_info(&[file], &[])), vec![]);
+        }
+        let (a, b) = (s.undo_stack[0].meta.id, s.undo_stack[1].meta.id);
+        assert!(a != 0 && b > a, "採番されて昇順に並ぶ（{a}, {b}）");
+        assert!(s.undo_stack.iter().all(|e| e.meta.recorded_at.is_some()));
+        // 互いに独立な 2 バッチの後の方だけを選ぶと、その段だけに解決する。
+        assert_eq!(
+            selective::plan_selective_undo(&s.undo_stack, &[b]),
+            Ok(vec![b])
+        );
+
+        // 作りかけを残した単一のテンプレート作成の記録も同じく採番される。
+        let id = JobId::from_raw(3);
+        s.pending
+            .insert(id, JobHistoryContext::Forward(from_template_record()));
+        let left = TransferUndoInfo {
+            items: vec![(PathBuf::from("C:\\dir"), PathBuf::from("C:\\dir\\new.txt"))],
+            ..create_dirs_undo_info(&[])
+        };
+        s.apply_completion(id, false, Some(left), vec![]);
+        assert!(s.undo_stack[2].meta.id > b);
     }
 
     fn from_template_record() -> OperationRecord {
