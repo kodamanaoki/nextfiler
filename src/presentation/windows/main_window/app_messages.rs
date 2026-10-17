@@ -2178,6 +2178,7 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::ShortcutHelp => ViewHandler::open_shortcut_help(hwnd),
             Kind::About => ViewHandler::open_about(hwnd),
             Kind::NotificationHistory => open_notification_history(hwnd, state_ptr),
+            Kind::UndoHistory => open_undo_history(hwnd, state_ptr),
             Kind::FileTypeSummary { all, selected } => {
                 open_file_type_summary(hwnd, state_ptr, *all, selected.map(|s| *s))
             }
@@ -2554,6 +2555,38 @@ unsafe fn open_notification_history(hwnd: HWND, state_ptr: *mut WindowState) {
     };
     // 区間 2。借用は 1 つも生きていない。
     history_dialog::show(hwnd, rows, ui_font);
+}
+
+/// 取り消し履歴（#1463）。選んで閉じたら、その段を取り消す。
+///
+/// 借用の区切りは [`open_notification_history`] と同じで、閉じた後にもう 1 区間ある。
+/// 返ってくるのは段の id だけで、取り消してよいかは
+/// [`UndoController::start_selective_undo`](crate::presentation::windows::window_state::UndoController::start_selective_undo)
+/// が**今の履歴で**判定し直す——モーダルの間に届いた完了通知で履歴が動いていても、見たものと
+/// 違う段を取り消さない。
+unsafe fn open_undo_history(hwnd: HWND, state_ptr: *mut WindowState) {
+    use crate::presentation::dialogs::undo_history_dialog as history_dialog;
+
+    if state_ptr.is_null() {
+        return;
+    }
+    // 区間 1。行と `ui_font`（`Copy`）は `WindowState` を借りていない値。
+    let (rows, ui_font) = {
+        let state = unsafe { &*state_ptr };
+        (
+            history_dialog::rows_for(&state.ui.undo.undo_stack),
+            state.ui.theme_state.ui_font.unwrap_or_default(),
+        )
+    };
+    // 区間 2。借用は 1 つも生きていない。
+    let Some(ids) = history_dialog::show(hwnd, rows, ui_font) else {
+        return;
+    };
+    // 区間 3。モーダルを抜けた後なので、可変の借用はこれ 1 つ。
+    let state = unsafe { &mut *state_ptr };
+    crate::presentation::windows::window_state::UndoController::start_selective_undo(
+        state, hwnd, ids,
+    );
 }
 
 /// ジョブ一覧の現在の行を組む（#2019 / #2020）。

@@ -63,6 +63,10 @@ toast-redo-not-reversible = This operation cannot be redone
 toast-undo-links-overwritten = Kept { $count } link(s) that overwrote items
 toast-undo-target-missing = Target not found; removed this operation from history
 toast-redo-target-missing = Target not found; removed this operation from history
+toast-undo-selective-changed = The history changed, so the selected operations were not undone
+toast-undo-selective-busy = Another undo or redo is still running, so the selected operations were not undone
+toast-undo-selective-done = Undid { $count } operation(s)
+toast-undo-selective-stopped = Stopped after undoing { $done } of { $total } operation(s)
 toast-clipboard-cut-local-only = Only local files can be cut to the clipboard
 toast-clipboard-copy-unsupported = These items cannot be copied to the clipboard
 toast-clipboard-failed = Failed to set the clipboard
@@ -299,6 +303,7 @@ menu-edit-empty-recycle-bin = Empty Recycle Bin(&S)
 menu-go-recycle-bin = Open Recycle Bin(&T)
 menu-edit-undo = Undo(&Z)
 menu-edit-redo = Redo(&Y)
+menu-edit-undo-history = Undo History(&8)...
 menu-edit-select-all = Select All(&A)
 menu-mark-pattern = Mark by Pattern(&G)...
 menu-mark-pattern-preset = Mark by Preset(&Q)...
@@ -596,6 +601,7 @@ cmd-edit-empty-recycle-bin = Empty Recycle Bin
 cmd-go-recycle-bin = Open Recycle Bin
 cmd-edit-undo = Undo
 cmd-edit-redo = Redo
+cmd-edit-undo-history = Undo history
 cmd-dir-new = New Folder
 cmd-dir-new-with-selection = Move Selection to New Folder
 cmd-register-folder = Toggle Registered Folder
@@ -2663,6 +2669,26 @@ notification-history-summary = Showing the { $count } most recent notification(s
 # An empty history gets its own wording rather than a count of zero, which would not tell
 # "nothing has been shown yet" apart from "something is broken".
 notification-history-empty = No notifications have been shown yet.
+
+# Undo history list (#1463). Pick operations in the middle of the history and undo them.
+undo-history-title = Undo History
+undo-history-col-time = Time
+undo-history-col-operation = Operation
+undo-history-col-target = Target
+undo-history-col-location = Location
+undo-history-col-status = Status
+undo-history-status-ready = Can undo
+undo-history-status-not-reversible = Cannot undo
+undo-history-status-blocked = Overlaps a newer operation
+undo-history-more = { $first } (+{ $count } total)
+undo-history-empty = No operations to undo
+undo-history-summary-none = Select operations to undo (multiple selection allowed)
+undo-history-summary-ready = Undo the { $count } selected operation(s), newest first
+undo-history-summary-not-reversible = "{ $operation }" cannot be undone
+undo-history-summary-blocked = To undo "{ $operation }", also select the newer operation "{ $by }" that changed the same items
+undo-history-summary-blocked-irreversible = "{ $operation }" cannot be undone because the newer operation "{ $by }" cannot be undone
+undo-history-button-undo = Undo
+
 # Toast kinds (`ToastKind`), shown in the Kind column.
 notification-kind-info = Info
 notification-kind-success = Success

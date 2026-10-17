@@ -63,6 +63,10 @@ toast-redo-not-reversible = この操作はやり直せません
 toast-undo-links-overwritten = 上書きした { $count } 件のリンクは取り消さずに残します
 toast-undo-target-missing = 対象が見つからないため、この操作を履歴から削除しました
 toast-redo-target-missing = 対象が見つからないため、この操作を履歴から削除しました
+toast-undo-selective-changed = 履歴が変わったため、選んだ操作を取り消しませんでした
+toast-undo-selective-busy = 取り消し／やり直しの実行中のため、選んだ操作を取り消しませんでした
+toast-undo-selective-done = { $count } 件の操作を取り消しました
+toast-undo-selective-stopped = { $total } 件中 { $done } 件を取り消したところで止めました
 toast-clipboard-cut-local-only = 切り取りはローカルファイルのみ対応しています
 toast-clipboard-copy-unsupported = この項目はクリップボードにコピーできません
 toast-clipboard-failed = クリップボードへの設定に失敗しました
@@ -300,6 +304,7 @@ menu-edit-empty-recycle-bin = ごみ箱を空にする(&S)
 menu-go-recycle-bin = ごみ箱を開く(&T)
 menu-edit-undo = 取り消し(&Z)
 menu-edit-redo = やり直し(&Y)
+menu-edit-undo-history = 取り消し履歴(&8)...
 menu-edit-select-all = すべて選択(&A)
 menu-mark-pattern = パターンでマーク(&G)...
 menu-mark-pattern-preset = プリセットでマーク(&Q)...
@@ -595,6 +600,7 @@ cmd-edit-empty-recycle-bin = ごみ箱を空にする
 cmd-go-recycle-bin = ごみ箱を開く
 cmd-edit-undo = 元に戻す
 cmd-edit-redo = やり直し
+cmd-edit-undo-history = 取り消し履歴
 cmd-dir-new = 新しいフォルダー
 cmd-dir-new-with-selection = 選択項目を新しいフォルダーへ移動
 cmd-register-folder = 登録フォルダーの切替
@@ -2653,6 +2659,26 @@ notification-history-summary = 直近の { $count } 件を新しい順に表示�
 # 0 件は件数ではなく専用の文言を出す。「まだ何も出ていない」と「壊れて出せていない」の
 # 区別が付かないため。
 notification-history-empty = 表示された通知はまだありません。
+
+# 取り消し履歴の一覧（#1463）。履歴の途中の操作を選んで取り消す。
+undo-history-title = 取り消し履歴
+undo-history-col-time = 時刻
+undo-history-col-operation = 操作
+undo-history-col-target = 対象
+undo-history-col-location = 場所
+undo-history-col-status = 状態
+undo-history-status-ready = 取り消せます
+undo-history-status-not-reversible = 取り消せません
+undo-history-status-blocked = 新しい操作と重なる
+undo-history-more = { $first } ほか { $count } 件
+undo-history-empty = 取り消せる操作はありません
+undo-history-summary-none = 取り消す操作を選んでください（複数選択できます）
+undo-history-summary-ready = 選んだ { $count } 件を新しい順に取り消します
+undo-history-summary-not-reversible = 「{ $operation }」は取り消せません
+undo-history-summary-blocked = 「{ $operation }」を取り消すには、同じ項目を変更した新しい操作「{ $by }」も選んでください
+undo-history-summary-blocked-irreversible = 「{ $operation }」より新しい「{ $by }」は取り消せない操作のため、「{ $operation }」は取り消せません
+undo-history-button-undo = 取り消す
+
 # トーストの種別（`ToastKind`）。一覧の「種別」列に出る。
 notification-kind-info = 情報
 notification-kind-success = 成功

@@ -2428,6 +2428,19 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    Command {
+        id: menu::IDM_EDIT_UNDO_HISTORY,
+        name: "undo-history",
+        name_key: "cmd-edit-undo-history",
+        menu_key: Some("menu-edit-undo-history"),
+        glyph: None,
+        aliases: &["undo-list"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: always,
+        checked: None,
+    },
     // ===== ディレクトリ =====
     Command {
         id: menu::IDM_DIR_NEW,

@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
 
+pub mod selective;
+
 /// `Create` レコードが「どの前向き操作で生成されたか」を保持し、Redo（再適用）に使う。
 /// Undo（取り消し）はいずれも `created` の削除（ごみ箱送り）で共通。
 #[derive(Clone)]
@@ -2169,6 +2171,7 @@ fn split_history_outcome(
     let (done_entries, rest_entries) = partition_by(&batch.entries, &is_done);
     let (done_tags, rest_tags) = partition_tag_changes(entry, &is_done);
     let part = |entries, (tag_changes, tag_spans)| HistoryEntry {
+        meta: entry.meta,
         record: OperationRecord::BatchRename {
             fs: fs.clone(),
             undo: BatchRenameUndo { entries },
@@ -2224,6 +2227,7 @@ fn split_bulk_change(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOu
     };
     let (done_tags, rest_tags) = partition_tag_changes(entry, &is_done);
     let part = |record, (tag_changes, tag_spans)| HistoryEntry {
+        meta: entry.meta,
         record,
         tag_changes,
         tag_spans,
@@ -2622,6 +2626,7 @@ fn split_move(
         side.acl_snapshots.push(snapshot.clone());
     }
     let part = |side: TransferStepSide| HistoryEntry {
+        meta: entry.meta,
         record: OperationRecord::Move {
             src_fs: src_fs.clone(),
             dest_fs: dest_fs.clone(),
@@ -2684,6 +2689,7 @@ fn split_link_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
         return HistoryOutcome::Whole;
     }
     let part = |items, tag_changes| HistoryEntry {
+        meta: entry.meta,
         record: OperationRecord::Link {
             fs: fs.clone(),
             dest_dir: dest_dir.clone(),
@@ -2763,6 +2769,7 @@ fn split_duplicate(entry: &HistoryEntry, is_done: Vec<bool>) -> HistoryOutcome {
                 .any(|top| crate::application::navigator::is_key_at_or_under(key, top))
         });
     let part = |items, tag_changes| HistoryEntry {
+        meta: entry.meta,
         record: OperationRecord::Duplicate {
             fs: fs.clone(),
             items,
@@ -2833,6 +2840,7 @@ fn split_create_dirs_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hist
         }
     }
     let part = |entries, created_roots, entry_roots, tag_changes| HistoryEntry {
+        meta: entry.meta,
         record: OperationRecord::CreateDirs {
             fs: fs.clone(),
             parent: parent.clone(),
@@ -2874,6 +2882,7 @@ fn split_shortcut_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> History
         return HistoryOutcome::Whole;
     }
     let part = |items, tag_changes| HistoryEntry {
+        meta: entry.meta,
         record: OperationRecord::Shortcut {
             fs: fs.clone(),
             items,
@@ -2934,6 +2943,7 @@ fn split_copy(entry: &HistoryEntry, undo: bool, info: &TransferUndoInfo) -> Hist
         let srcs: std::collections::HashSet<&Path> =
             items.iter().map(|(src, _)| src.as_path()).collect();
         HistoryEntry {
+            meta: entry.meta,
             record: OperationRecord::Copy {
                 src_fs: src_fs.clone(),
                 dest_fs: dest_fs.clone(),
@@ -3099,6 +3109,7 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
         }
     }
     let part = |side: TransferStepSide| HistoryEntry {
+        meta: entry.meta,
         record: OperationRecord::Copy {
             src_fs: src_fs.clone(),
             dest_fs: dest_fs.clone(),
@@ -3744,6 +3755,23 @@ pub struct HistoryEntry {
     /// それ以外の記録・不明のときは `None`。キー名の照合では、配下だけタグ付きの項目（頂点の変更が無い）や検索結果の
     /// 同名を区別できないので、前向きに記録する時点で項目ごとの件数を残す。
     pub tag_spans: Option<Vec<usize>>,
+    /// 履歴の中での同一性と記録時刻（#1463）。値を振るのは `undo_stack` へ**新しく**積む
+    /// [`UndoState::push_undo`] だけで、記録を組み立てる側は控えを運ぶだけ（取り消しに
+    /// 失敗して戻る記録・部分失敗の残りは元の値のまま [`UndoState::reinsert_undo`] で戻る）。
+    pub meta: EntryMeta,
+}
+
+/// 履歴の 1 段の同一性と記録時刻（#1463）。
+///
+/// `id` は `undo_stack` へ新しく積むたびに単調に増える。**`undo_stack` は常に `id` の昇順**
+/// ——任意選択 Undo で途中の段を抜き出しても、失敗して戻る段は `id` で元の位置へ差し戻す。
+/// 既定値（`id == 0`・時刻なし）は「まだ積まれていない」記録の印で、テストが直に積んだ段も
+/// これになる。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EntryMeta {
+    pub id: u64,
+    /// `undo_stack` へ積んだ時刻（操作が完了した時刻。Redo なら再適用が完了した時刻）。
+    pub recorded_at: Option<chrono::DateTime<chrono::Local>>,
 }
 
 impl From<OperationRecord> for HistoryEntry {
@@ -3752,6 +3780,7 @@ impl From<OperationRecord> for HistoryEntry {
             record,
             tag_changes: Vec::new(),
             tag_spans: None,
+            meta: EntryMeta::default(),
         }
     }
 }
@@ -3821,9 +3850,37 @@ pub struct UndoState {
     /// `pending` と別の表にしてあるのは、履歴文脈を持たない投入（恒久削除は `Opaque` として
     /// 積まれるので `pending` に載らない, #1758）にも追従が要るため。
     pub tag_follow: HashMap<JobId, TagFollowPlan>,
+    /// 最後に振った [`EntryMeta::id`]（#1463）。0 は「未採番」の印なので 1 から振る。
+    last_id: u64,
+    /// 実行中の任意選択 Undo（#1463）。`None` ＝ 走っていない。
+    pub selective: Option<selective::SelectiveUndo>,
 }
 
 impl UndoState {
+    /// 新しく `undo_stack` の先頭へ積む（前向きの完了・やり直しの完了, #1463）。ここで
+    /// [`EntryMeta`] を振り直すので、`undo_stack` は常に `id` の昇順になる。
+    fn push_undo(&mut self, mut entry: HistoryEntry) {
+        self.last_id += 1;
+        entry.meta = EntryMeta {
+            id: self.last_id,
+            recorded_at: Some(chrono::Local::now()),
+        };
+        self.undo_stack.push(entry);
+    }
+
+    /// 取り消しに失敗した段・部分失敗の残りを、**元の `id` の位置へ**差し戻す（#1463）。
+    ///
+    /// 先頭へ積み直す形だと、任意選択 Undo で途中から抜いた段が新しい操作の上に来る。
+    /// そうなると次の `Z` がそれを先に取り消し、依存の判定（新しい操作が同じ項目を変えて
+    /// いないか）も逆向きに読まれる。`Z` で先頭から抜いた段は元々先頭なので、従来どおり
+    /// 先頭へ戻る——ただし取り消しの最中に別の前向き操作が積まれたときは、その下へ戻る
+    /// （完了順でなく操作順を保つ）。
+    fn reinsert_undo(&mut self, entry: HistoryEntry) {
+        let id = entry.meta.id;
+        let at = self.undo_stack.partition_point(|e| e.meta.id <= id);
+        self.undo_stack.insert(at, entry);
+    }
+
     /// 完了したジョブの履歴文脈を解決し、成否に応じてスタック間でレコードを移動する。
     /// 当該ジョブが履歴に関与していれば（pending を消費したら）`true` を返す。無関係なら
     /// `false`（呼び出し側が非可逆操作の記録判断に使う）。WindowState を介さない純粋ロジック。
@@ -3861,12 +3918,14 @@ impl UndoState {
             return false;
         };
         let entry = |record: OperationRecord| HistoryEntry {
+            meta: EntryMeta::default(),
             record,
             tag_changes: tag_changes.clone(),
             tag_spans: None,
         };
         // 項目ごとに分ける部分失敗を持つ記録（一括リネーム・移動・コピー）は、区切りも一緒に積む。
         let entry_with_spans = |record: OperationRecord| HistoryEntry {
+            meta: EntryMeta::default(),
             tag_spans: record_tag_spans(&record, tag_spans.as_deref(), tag_changes.len()),
             ..entry(record)
         };
@@ -3877,7 +3936,7 @@ impl UndoState {
                     // （それ以外は素通し）。
                     let record = build_rename_record(record, undo_info.as_ref());
                     let record = build_create_dir_record(record, undo_info.as_ref());
-                    self.undo_stack.push(entry(record));
+                    self.push_undo(entry(record));
                     // 新規前向き操作で redo 系列は無効化する（標準的な undo セマンティクス）。
                     self.redo_stack.clear();
                 } else if left_template_behind(&record, undo_info.as_ref()) {
@@ -3891,8 +3950,7 @@ impl UndoState {
             JobHistoryContext::ForwardTransfer(pt) => {
                 if success {
                     // 実宛先から可逆なら Copy/Move、不可逆なら Opaque を積む（厳密逆順を維持）。
-                    self.undo_stack
-                        .push(entry_with_spans(build_transfer_record(pt, undo_info)));
+                    self.push_undo(entry_with_spans(build_transfer_record(pt, undo_info)));
                     self.redo_stack.clear();
                 } else {
                     // 失敗でも実ファイルが部分的に変更されたか（完了済み項目／上書き／move 出所残存）。
@@ -3912,7 +3970,7 @@ impl UndoState {
                         // 完了済みの可逆な部分集合は手動 Undo（`Z`）で取り消せるよう記録する
                         // （#544, Explorer 準拠: 部分結果は保持し取り消しはユーザー起動）。可逆なレコードが
                         // 得られたときのみ積み、Opaque は積まない（古い Undo を塞がない）。
-                        self.undo_stack.push(entry_with_spans(record));
+                        self.push_undo(entry_with_spans(record));
                         self.redo_stack.clear();
                     } else if mutated {
                         // 可逆レコードは作らないが実変更は残った。履歴の分岐破壊を防ぐため redo のみ無効化。
@@ -3933,16 +3991,14 @@ impl UndoState {
                 // 届かなくなる。成功は実績の有無に関わらず積む——通知を載せない経路でも
                 // 操作は起きている。
                 if success || deleted_something(&undo_info) {
-                    self.undo_stack
-                        .push(entry(build_delete_record(pd, undo_info)));
+                    self.push_undo(entry(build_delete_record(pd, undo_info)));
                     self.redo_stack.clear();
                 }
             }
             JobHistoryContext::ForwardCreateFile(pc) => {
                 if success {
                     // 実際に作られたパスから Create を確定して積む（実績が無ければ Opaque）。
-                    self.undo_stack
-                        .push(entry(build_create_file_record(pc, undo_info)));
+                    self.push_undo(entry(build_create_file_record(pc, undo_info)));
                     self.redo_stack.clear();
                 }
             }
@@ -3951,7 +4007,7 @@ impl UndoState {
                 // 記録する（#1427）。成功時のみ記録にすると、5 件中 4 件だけ作れた状態が履歴に
                 // 載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
                 if let Some(record) = build_duplicate_record(pd, undo_info) {
-                    self.undo_stack.push(entry(record));
+                    self.push_undo(entry(record));
                     self.redo_stack.clear();
                 }
             }
@@ -3960,7 +4016,7 @@ impl UndoState {
                 // （#1365）。成功時のみ記録にすると、一部の項目が失敗した一括作成が履歴に
                 // 載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
                 if let Some(record) = build_create_dirs_record(pc, undo_info) {
-                    self.undo_stack.push(entry(record));
+                    self.push_undo(entry(record));
                     self.redo_stack.clear();
                 }
             }
@@ -3978,7 +4034,7 @@ impl UndoState {
                 // （#1342）。成功時のみ記録にすると、途中キャンセルで一部だけ作れた状態が履歴に
                 // 載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
                 if let Some(record) = build_link_record(pl, undo_info) {
-                    self.undo_stack.push(entry(record));
+                    self.push_undo(entry(record));
                     self.redo_stack.clear();
                 }
             }
@@ -3988,7 +4044,7 @@ impl UndoState {
                 // 履歴に載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう
                 // （厳密逆順の破れ）。1 件も改名できていなければ実変更が無いので記録しない。
                 if let Some(record) = build_batch_rename_record(pb, undo_info) {
-                    self.undo_stack.push(entry_with_spans(record));
+                    self.push_undo(entry_with_spans(record));
                     self.redo_stack.clear();
                 }
             }
@@ -3998,7 +4054,7 @@ impl UndoState {
                 // 履歴へ載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
                 // 逆に全件を記録すると、適用されなかった項目まで Redo で変更してしまう。
                 if let Some(record) = build_bulk_change_record(record, undo_info) {
-                    self.undo_stack.push(entry(record));
+                    self.push_undo(entry(record));
                     self.redo_stack.clear();
                 }
             }
@@ -4015,6 +4071,7 @@ impl UndoState {
                     let tag_changes = history_tag_changes(&done, true, undo_info.as_ref());
                     // 区切りは不変（再構築も着地の付け替えも項目数と変更の件数・順序を保つ）。
                     HistoryEntry {
+                        meta: done.meta,
                         record: rebuild_undone_record(done.record, undo_info.as_ref()),
                         tag_changes,
                         tag_spans: done.tag_spans,
@@ -4023,10 +4080,10 @@ impl UndoState {
                 match split_history_outcome(&done, true, success, undo_info.as_ref()) {
                     HistoryOutcome::Whole => self.redo_stack.push(to_redo(done)),
                     // 逆操作が失敗したらレコードを undo スタックへ戻し、状態整合を保つ。
-                    HistoryOutcome::Unchanged => self.undo_stack.push(done),
+                    HistoryOutcome::Unchanged => self.reinsert_undo(done),
                     HistoryOutcome::Partial { done, rest } => {
                         self.redo_stack.push(to_redo(*done));
-                        self.undo_stack.push(*rest);
+                        self.reinsert_undo(*rest);
                     }
                     HistoryOutcome::Rewritten { done } => self.redo_stack.push(to_redo(*done)),
                 }
@@ -4039,19 +4096,20 @@ impl UndoState {
                     // リネームのやり直しが別名に着地したら、タグも実際に当てたもので積み直す（#2353）。
                     let tag_changes = history_tag_changes(&done, false, undo_info.as_ref());
                     HistoryEntry {
+                        meta: done.meta,
                         record: rebuild_redo_record(done.record, undo_info.clone()),
                         tag_changes,
                         tag_spans: done.tag_spans,
                     }
                 };
                 match split_history_outcome(&done, false, success, undo_info.as_ref()) {
-                    HistoryOutcome::Whole => self.undo_stack.push(to_undo(done)),
+                    HistoryOutcome::Whole => self.push_undo(to_undo(done)),
                     HistoryOutcome::Unchanged => self.redo_stack.push(done),
                     HistoryOutcome::Partial { done, rest } => {
-                        self.undo_stack.push(to_undo(*done));
+                        self.push_undo(to_undo(*done));
                         self.redo_stack.push(*rest);
                     }
-                    HistoryOutcome::Rewritten { done } => self.undo_stack.push(to_undo(*done)),
+                    HistoryOutcome::Rewritten { done } => self.push_undo(to_undo(*done)),
                 }
             }
         }
@@ -4073,8 +4131,7 @@ impl UndoState {
     /// `Opaque` として `undo_stack` に積む。これにより全操作が履歴に乗り、非可逆操作が
     /// 先頭にあるときの Undo は「何もしない」（厳密逆順を維持し、古い操作を飛び越えない）。
     fn record_opaque(&mut self, op_type: usize) {
-        self.undo_stack
-            .push(OperationRecord::Opaque { op_type }.into());
+        self.push_undo(OperationRecord::Opaque { op_type }.into());
         // 新規前向き操作なので redo 系列を無効化する。
         self.redo_stack.clear();
     }
@@ -4795,6 +4852,59 @@ mod tests {
         assert!(s.pending.is_empty());
     }
 
+    /// 前向き操作を `n` 本完了させ、積まれた段の id を返す（#1463）。
+    fn complete_forwards(s: &mut UndoState, n: u64) {
+        for raw in 0..n {
+            let id = JobId::from_raw(1000 + raw);
+            s.pending.insert(id, JobHistoryContext::Forward(opaque()));
+            s.apply_completion(id, true, None, Vec::new());
+        }
+    }
+
+    fn stack_ids(stack: &[HistoryEntry]) -> Vec<u64> {
+        stack.iter().map(|e| e.meta.id).collect()
+    }
+
+    #[test]
+    fn forward_completion_stamps_increasing_id_and_time() {
+        let mut s = UndoState::default();
+        complete_forwards(&mut s, 3);
+        assert_eq!(stack_ids(&s.undo_stack), vec![1, 2, 3]);
+        assert!(s.undo_stack.iter().all(|e| e.meta.recorded_at.is_some()));
+    }
+
+    /// 任意選択 Undo で途中から抜いた段が失敗したら、先頭でなく元の位置へ戻る（#1463）。
+    /// 先頭へ戻ると、次の `Z` が古い段を先に取り消し、依存の判定も逆向きに読まれる。
+    #[test]
+    fn reinsert_returns_failed_middle_undo_to_its_position() {
+        let mut s = UndoState::default();
+        complete_forwards(&mut s, 3);
+        let middle = s.undo_stack.remove(1);
+        let id = JobId::from_raw(1);
+        s.pending.insert(id, JobHistoryContext::Undo(middle));
+
+        s.apply_completion(id, false, None, Vec::new());
+
+        assert_eq!(stack_ids(&s.undo_stack), vec![1, 2, 3]);
+        assert!(s.redo_stack.is_empty());
+    }
+
+    /// `Z` の取り消しの最中に別の前向き操作が完了してから取り消しが失敗したら、戻る段は
+    /// 新しい操作の**下**に入る（#1463。操作順を保つ）。
+    #[test]
+    fn forward_landing_during_undo_stays_above_failed_entry() {
+        let mut s = UndoState::default();
+        complete_forwards(&mut s, 2);
+        let top = s.undo_stack.pop().unwrap();
+        let id = JobId::from_raw(1);
+        s.pending.insert(id, JobHistoryContext::Undo(top));
+        complete_forwards(&mut s, 1);
+
+        s.apply_completion(id, false, None, Vec::new());
+
+        assert_eq!(stack_ids(&s.undo_stack), vec![1, 2, 3]);
+    }
+
     #[test]
     fn forward_failure_records_nothing() {
         let mut s = UndoState::default();
@@ -5035,7 +5145,7 @@ mod tests {
         }
     }
 
-    fn rename_info(old: &str, new: &str) -> TransferUndoInfo {
+    pub(super) fn rename_info(old: &str, new: &str) -> TransferUndoInfo {
         let mut info = renamed_info(0, true);
         info.items = vec![(PathBuf::from(old), PathBuf::from(new))];
         info
@@ -5228,6 +5338,7 @@ mod tests {
 
     fn history(record: OperationRecord) -> HistoryEntry {
         HistoryEntry {
+            meta: EntryMeta::default(),
             record,
             tag_changes: Vec::new(),
             tag_spans: None,
@@ -5369,6 +5480,7 @@ mod tests {
             tags: Vec::new(),
         };
         let done = HistoryEntry {
+            meta: EntryMeta::default(),
             record: rename_record(),
             tag_changes: vec![moved("C:\\d\\a.txt", "C:\\d\\b.txt")],
             tag_spans: None,
@@ -5412,6 +5524,7 @@ mod tests {
     /// 3 件の一括リネーム記録（`old{i}.txt <-> new{i}.txt`、i = 1..=3）。
     fn batch3(tag_changes: Vec<TagKeyChange>, tag_spans: Option<Vec<usize>>) -> HistoryEntry {
         HistoryEntry {
+            meta: EntryMeta::default(),
             record: OperationRecord::BatchRename {
                 fs: local_fs(),
                 undo: pending_batch(local_fs(), 3).undo,
@@ -9493,6 +9606,7 @@ mod tests {
         let a = copied_to(&items[0], "C:\\dir\\a~1.txt", "red");
         let b = copied_to(&items[1], "C:\\dir\\b~1.txt", "blue");
         let entry = HistoryEntry {
+            meta: EntryMeta::default(),
             record: OperationRecord::Duplicate {
                 fs: local_with(vec![]),
                 items,
@@ -9576,6 +9690,7 @@ mod tests {
         let a = copied_to(&items[0], "C:\\dir\\a~1.txt", "red");
         let b = copied_to(&items[1], "C:\\dir\\b~1.txt", "blue");
         let entry = HistoryEntry {
+            meta: EntryMeta::default(),
             record: OperationRecord::Duplicate {
                 fs: local_with(vec![]),
                 items,
@@ -10044,6 +10159,7 @@ mod tests {
         s.pending.insert(
             id,
             JobHistoryContext::Redo(HistoryEntry {
+                meta: EntryMeta::default(),
                 record: OperationRecord::Duplicate {
                     fs: local_with(vec![]),
                     items,
@@ -10081,6 +10197,7 @@ mod tests {
     fn duplicate_redo_retargets_copied_tags_to_the_actual_landing() {
         let items = two_dup_items();
         let entry = HistoryEntry {
+            meta: EntryMeta::default(),
             record: OperationRecord::Duplicate {
                 fs: local_with(vec![]),
                 items: items.clone(),
@@ -10767,6 +10884,7 @@ mod tests {
             protected: false,
         };
         HistoryEntry {
+            meta: EntryMeta::default(),
             record: OperationRecord::Move {
                 src_fs: local_fs(),
                 dest_fs: local_fs(),
@@ -11399,6 +11517,7 @@ mod tests {
     /// 階層、2 番に名前）を持たせる。
     fn copy3(tag_changes: Vec<TagKeyChange>, tag_spans: Option<Vec<usize>>) -> HistoryEntry {
         HistoryEntry {
+            meta: EntryMeta::default(),
             record: OperationRecord::Copy {
                 src_fs: local_fs(),
                 dest_fs: local_fs(),
@@ -11874,6 +11993,7 @@ mod tests {
         let planned = dest_of(0).join("x.txt");
         let landed = dest_of(0).join("x (2).txt");
         let entry = HistoryEntry {
+            meta: EntryMeta::default(),
             tag_changes: vec![copied(&planned)],
             tag_spans: Some(vec![1, 0, 0]),
             ..copy3(Vec::new(), None)
@@ -11910,6 +12030,7 @@ mod tests {
         };
         let folder = dest_of(0);
         let entry = HistoryEntry {
+            meta: EntryMeta::default(),
             tag_changes: vec![
                 copied(&folder),
                 copied(&folder.join("x.txt")),
@@ -11948,6 +12069,7 @@ mod tests {
             tags: Vec::new(),
         };
         let entry = HistoryEntry {
+            meta: EntryMeta::default(),
             tag_changes: (0..3).map(|i| copied(&dest_of(i))).collect(),
             tag_spans: Some(vec![1, 1, 1]),
             ..copy3(Vec::new(), None)
@@ -12009,6 +12131,7 @@ mod tests {
             tags: Vec::new(),
         };
         let entry = HistoryEntry {
+            meta: EntryMeta::default(),
             tag_changes: (0..3).map(|i| copied(&dest_of(i))).collect(),
             tag_spans: Some(vec![1, 1, 1]),
             ..copy3(Vec::new(), None)
@@ -12087,6 +12210,7 @@ mod tests {
         };
         let landed = PathBuf::from("C:\\dst\\a.txt");
         let entry = HistoryEntry {
+            meta: EntryMeta::default(),
             record: OperationRecord::Move {
                 src_fs: Arc::new(MockFileSystem::new(vec![])),
                 dest_fs: local_fs(),
@@ -12141,6 +12265,7 @@ mod tests {
         let landed = PathBuf::from("C:\\dst\\Top");
         let child = PathBuf::from("C:\\dst\\Top\\b.txt");
         let entry = HistoryEntry {
+            meta: EntryMeta::default(),
             record: OperationRecord::Move {
                 src_fs: Arc::new(MockFileSystem::new(vec![])),
                 dest_fs: local_fs(),
@@ -12236,6 +12361,7 @@ mod tests {
         let src = PathBuf::from("c:\\work\\a.txt");
         let dest = PathBuf::from("C:\\dst\\a.txt");
         let entry = HistoryEntry {
+            meta: EntryMeta::default(),
             record: OperationRecord::Move {
                 src_fs: local_fs(),
                 dest_fs: local_fs(),
@@ -12777,6 +12903,7 @@ mod tests {
             |from: PathBuf, to: PathBuf| moved_keys(from.to_str().unwrap(), to.to_str().unwrap());
         let x = moved(move_dir_src().join("x.txt"), move_dir_dest().join("x.txt"));
         let entry = HistoryEntry {
+            meta: EntryMeta::default(),
             tag_changes: vec![
                 moved(move_dir_src(), move_dir_dest()),
                 x.clone(),
@@ -12807,6 +12934,7 @@ mod tests {
             moved(move_dir_src().join("x.txt"), move_dir_dest().join("x.txt")),
         ];
         let entry = HistoryEntry {
+            meta: EntryMeta::default(),
             tag_changes: changes.clone(),
             tag_spans: Some(vec![2]),
             ..move_dir_entry()
@@ -12982,7 +13110,7 @@ mod tests {
     /// `perform_undo`/`perform_redo` を叩くための最小 `WindowState` を組む。
     /// `command_handler` テストの `TestSetup` を踏襲した重量級コンストラクタ。一時ファイルは
     /// config ストアの実体がテスト中に生存する必要があるため呼び出し側で保持する。
-    fn make_window_state() -> (WindowState, TempConfig) {
+    pub(super) fn make_window_state() -> (WindowState, TempConfig) {
         use crate::domain::config::AppConfig;
         use crate::tests::mocks::{CapturingFileOperationNotifier, MockFactory};
 

@@ -7494,6 +7494,7 @@ fn read_only_and_cursor_commands_stay_out_of_the_table() {
         ("IDM_EDIT_RENAME_INLINE", menu::IDM_EDIT_RENAME_INLINE),
         ("IDM_SELECT_TOGGLE", menu::IDM_SELECT_TOGGLE),
         ("IDM_EDIT_UNDO", menu::IDM_EDIT_UNDO),
+        ("IDM_EDIT_UNDO_HISTORY", menu::IDM_EDIT_UNDO_HISTORY),
     ] {
         assert!(
             !super::MARK_CONSUMING_COMMANDS
@@ -7920,6 +7921,7 @@ fn a_command_outside_the_table_is_never_gated() {
         menu::IDM_FILE_EXECUTE,
         menu::IDM_FILE_INFO,
         menu::IDM_EDIT_UNDO,
+        menu::IDM_EDIT_UNDO_HISTORY,
     ] {
         assert!(
             super::CommandHandler::passes_unmarked_gate(&mut setup.state, id),
