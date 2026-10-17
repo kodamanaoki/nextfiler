@@ -819,3 +819,61 @@ fn markdown_uses_consistent_terminology() {
          （文書とコードの中だけの語）にある。\n\n{hits}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 5. 開発者向けドキュメントの索引が漏れない（#2591）
+// ---------------------------------------------------------------------------
+
+/// `docs/dev/` 配下の文書は、すべて `docs/dev/README.md` の索引から辿れる。
+///
+/// 索引は文書を足した人が手で書き足すので、足し忘れても何も壊れずに黙って古くなる。
+/// #2591 の監査では `home_view.md` / `popup_menu.md` / `accessibility.md` の 3 本が漏れていた。
+/// リンクが**解決するか**は [`markdown_links_resolve`] が見るので、ここでは**載っているか**だけを見る。
+#[test]
+fn dev_readme_lists_every_dev_doc() {
+    let dev = repo_root().join("docs").join("dev");
+    let readme = dev.join("README.md");
+    let text =
+        fs::read_to_string(&readme).unwrap_or_else(|e| panic!("{} を読めない: {e}", rel(&readme)));
+
+    let listed: BTreeSet<PathBuf> = link_targets(&text)
+        .into_iter()
+        .filter(|(_, target)| !is_external(target))
+        .filter_map(|(_, target)| {
+            let file = target.split_once('#').map_or(target.as_str(), |(f, _)| f);
+            if file.is_empty() {
+                return None;
+            }
+            dev.join(file).canonicalize().ok()
+        })
+        .collect();
+
+    let mut docs = Vec::new();
+    collect(&dev, &mut docs);
+    assert!(
+        docs.len() > 1,
+        "docs/dev に Markdown が README しか見つからない。走査の起点が壊れている"
+    );
+
+    let readme_key = readme
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("{} を辿れない: {e}", rel(&readme)));
+    let missing: Vec<String> = docs
+        .iter()
+        .filter(|path| {
+            let key = path
+                .canonicalize()
+                .unwrap_or_else(|e| panic!("{} を辿れない: {e}", rel(path)));
+            key != readme_key && !listed.contains(&key)
+        })
+        .map(|path| rel(path))
+        .collect();
+
+    assert!(
+        missing.is_empty(),
+        "docs/dev/README.md の索引に載っていない文書がある（{} 件）。docs/dev に文書を足したら、\n\
+         README の該当する節の表へ 1 行足すこと。\n\n{}",
+        missing.len(),
+        missing.join("\n")
+    );
+}
