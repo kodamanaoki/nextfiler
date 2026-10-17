@@ -450,6 +450,15 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     );
 
+    /// テキストの文字コード・改行コード変換（#1369）の設定を尋ねる。`request` は
+    /// `AnalyzeTextJob` の判定結果で、ダイアログは読み書きしない。`None` は中断。
+    fn show_text_convert_dialog(
+        &self,
+        parent: HWND,
+        request: &crate::presentation::dialogs::text_convert_dialog::TextConvertRequest,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::text_convert_dialog::TextConvertChoice>;
+
     /// 重複ファイル検索（#879）の結果を表示し、削除が選ばれたら対象の `(パス, 表示名)` を返す。
     ///
     /// `scan` は `DuplicateScanJob` が判定済みの結果で、ダイアログは表示と選択しかしない
@@ -964,6 +973,16 @@ impl DialogService for WindowsDialogService {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateChoice> {
         crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateDialog::new(parent)
+            .show(request, h_font)
+    }
+
+    fn show_text_convert_dialog(
+        &self,
+        parent: HWND,
+        request: &crate::presentation::dialogs::text_convert_dialog::TextConvertRequest,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::text_convert_dialog::TextConvertChoice> {
+        crate::presentation::dialogs::text_convert_dialog::TextConvertDialog::new(parent)
             .show(request, h_font)
     }
 

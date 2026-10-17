@@ -363,6 +363,7 @@ menu-file-verify = Verify Files(&V)...
 # Checksum files (#1391). H and F are free mnemonics in the Tools menu.
 menu-create-checksum = Create Checksum File(&H)...
 menu-verify-checksum = Verify with Checksum File(&F)...
+menu-convert-text = Convert Text Encoding / Line Endings(&P)...
 menu-compare-files = Compare with Diff Tool(&C)
 menu-find-duplicates = Find Duplicate Files(&D)...
 menu-open-terminal = Open Terminal Here(&T)
@@ -784,6 +785,7 @@ cmd-export-list = Export file list (CSV / TSV)
 cmd-file-verify = Verify files (hashes and digital signatures)
 cmd-create-checksum = Create a checksum file (.sha256 / .sha1 / .md5 / .sfv)
 cmd-verify-checksum = Verify files with a checksum file
+cmd-convert-text = Batch-convert text file encoding and line endings (with .bak backup)
 cmd-compare-files = Compare with diff tool
 cmd-find-duplicates = Find duplicate files (matched by content)
 cmd-open-terminal = Open terminal here
@@ -1263,6 +1265,11 @@ error-attributes-not-changed-mixed = The attributes of these items were not chan
 # Partial failure of a timestamp change (#2672). Several causes are possible, so only the first failure's cause is attached.
 error-timestamps-not-changed = The timestamps of these items were not changed: {$names}. Cause: {$cause}
 error-timestamps-not-changed-mixed = The timestamps of these items were not changed: {$names}. Cause of the first failure: {$cause}
+error-text-undecodable = Contains bytes that cannot be read as {$encoding}. Specify the source encoding again
+error-text-unmappable = Contains a character that cannot be represented in {$target}: "{$ch}"
+error-text-file-too-large = Files larger than {$limit_mib} MiB cannot be converted
+error-text-not-converted = These files were not converted: {$names}. Cause: {$cause}
+error-text-not-converted-mixed = These files were not converted: {$names}. Cause of the first failure: {$cause}
 # Decryption failed with access denied (#2668). An ACL denial arrives with the same code, so the cause is not asserted.
 error-decrypt-key-unavailable = Cannot remove the encryption (compressing an encrypted item also requires removing it first). This account may not have the certificate (EFS key) of the user who encrypted the item, or write access is denied. Without the key, running as administrator does not help.
 # The transfer finished but the access-control adjustment did not (#1583). The opposite of the
@@ -2257,6 +2264,8 @@ toast-file-verify-no-files = No files selected to verify (folders are not suppor
 file-verify-title = Verify Files
 op-create-checksum-title = Create checksum file
 op-verify-checksum-title = Verify with checksum file
+op-analyze-text-title = Detect text encoding
+op-convert-text-title = Convert text encoding
 file-verify-col-file = File
 # The list mixes hash values and digital signatures, so the columns get neutral headings.
 file-verify-col-item = Item
@@ -2318,6 +2327,8 @@ file-verify-copy-all = Copy &All
 # Checksum files (#1391)
 progress-operation-create-checksum = Creating checksum file...
 progress-operation-verify-checksum = Verifying with checksum file...
+progress-operation-analyze-text = Detecting text encoding...
+progress-operation-convert-text = Converting text encoding...
 checksum-create-title = Create Checksum File
 checksum-create-targets = {$count} file(s)
 checksum-create-format-label = Format:
@@ -2356,6 +2367,35 @@ checksum-verify-summary = OK {$matched}, mismatch {$mismatch}, missing {$missing
 checksum-verify-summary-unresolvable = {", "}unresolved {$count}
 checksum-verify-summary-unreadable-lines = {" / "}unreadable lines {$count}
 checksum-verify-copy = Copy Results(&C)
+text-convert-title = Convert Text Encoding / Line Endings
+text-convert-col-name = File
+text-convert-col-encoding = Encoding
+text-convert-col-eol = Line endings
+text-convert-col-sample = Beginning
+text-convert-col-status = Status
+text-convert-source-label = Source for selected rows(&S):
+text-convert-source-detected = As detected
+text-convert-target-label = Convert to(&T):
+text-convert-eol-label = Line endings(&L):
+text-convert-eol-keep = Keep as is
+text-convert-eol-none = None
+text-convert-eol-mixed = Mixed
+text-convert-keep-backup = Keep the original file as .bak(&B)
+text-convert-status-convert = Convert
+text-convert-status-unchanged = Unchanged
+text-convert-status-binary = Skipped (binary)
+text-convert-status-undetectable = Skipped (cannot detect)
+text-convert-status-too-large = Skipped (too large)
+text-convert-status-unreadable = Skipped (cannot read: {$reason})
+text-convert-summary = Convert {$convert} - Unchanged {$unchanged} - Skipped {$excluded}
+toast-text-convert-unsupported = Cannot convert in this folder
+toast-text-convert-no-files = No files to convert
+toast-text-converted = Converted {$count} files
+toast-text-convert-nothing = No files need conversion
+toast-text-convert-backup-kept = Write failed; kept {$name}{ $others ->
+    [0] {""}
+   *[other] { " " }and {$others} more
+}
 
 # Duplicate file search (#879)
 progress-operation-find-duplicates = Looking for duplicate files...

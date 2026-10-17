@@ -415,6 +415,14 @@ pub struct UIState {
     /// （`op_type = VERIFY_CHECKSUMS`）でこのエントリを引き、結果ダイアログを出す。
     pub pending_verify_checksum:
         HashMap<JobId, crate::presentation::windows::window_state::PendingVerifyChecksum>,
+    /// 実行中のテキスト判定ジョブ（#1369）ごとの結果の受け皿。完了通知
+    /// （`op_type = ANALYZE_TEXT`）でこのエントリを引き、変換ダイアログを出す。
+    pub pending_analyze_text:
+        HashMap<JobId, crate::presentation::windows::window_state::PendingAnalyzeText>,
+    /// 実行中のテキスト変換ジョブ（#1369）ごとの結果の受け皿。完了通知
+    /// （`op_type = CONVERT_TEXT`）でこのエントリを引き、変換した件数をトーストに出す。
+    pub pending_convert_text:
+        HashMap<JobId, crate::presentation::windows::window_state::PendingConvertText>,
     /// 実行中のコピー / 移動ジョブ（#1904）ごとの、投入した項目列と宛先。完了通知が
     /// 運ばれなかった項目を載せてきたら、このエントリを引いて一覧ダイアログを出し、
     /// 選ばれたぶんを再投入する。**完了通知は「どこへ向かう転送だったか」を運ばない**ので、

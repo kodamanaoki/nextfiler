@@ -201,6 +201,7 @@ fn every_job_submission_path_sets_an_operation_label() {
     const DIFF: &str = "src/presentation/windows/window_state/diff_controller.rs";
     const REMOTE_EDIT: &str = "src/presentation/windows/window_state/remote_edit_controller.rs";
     const CHECKSUM: &str = "src/presentation/windows/window_state/checksum_controller.rs";
+    const TEXT_CONVERT: &str = "src/presentation/windows/window_state/text_convert_controller.rs";
 
     let found = collect_operation_label_assignments();
     let locations: BTreeSet<(String, String)> = found.into_iter().collect();
@@ -263,6 +264,10 @@ fn every_job_submission_path_sets_an_operation_label() {
         // へ合流して投入し、検証は入口が直接投入する。
         (CHECKSUM, "submit_create"),
         (CHECKSUM, "start_verify"),
+        // テキストの文字コード変換（#1369）。判定は入口が `submit_analyze` で投入し、変換は
+        // ダイアログを閉じた配送先が `submit_convert` で投入する。
+        (TEXT_CONVERT, "submit_analyze"),
+        (TEXT_CONVERT, "submit_convert"),
     ]
     .into_iter()
     .map(|(file, function)| (file.to_string(), function.to_string()))

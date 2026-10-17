@@ -364,6 +364,7 @@ menu-file-verify = ファイルの検証(&V)...
 # チェックサムファイル（#1391）。ツールメニューで空いているニーモニックは H と F。
 menu-create-checksum = チェックサムファイルの作成(&H)...
 menu-verify-checksum = チェックサムファイルで検証(&F)...
+menu-convert-text = 文字コード・改行コードの変換(&P)...
 menu-compare-files = 差分ツールで比較(&C)
 menu-find-duplicates = 重複ファイルを検索(&D)...
 menu-open-terminal = ターミナルをここで開く(&T)
@@ -782,6 +783,7 @@ cmd-export-list = ファイル一覧をエクスポート（CSV / TSV）
 cmd-file-verify = ファイルの検証（ハッシュ計算・照合・デジタル署名）
 cmd-create-checksum = チェックサムファイルの作成（.sha256 / .sha1 / .md5 / .sfv）
 cmd-verify-checksum = チェックサムファイルで一括検証
+cmd-convert-text = テキストファイルの文字コード・改行コードを一括変換（.bak 退避付き）
 cmd-compare-files = 差分ツールで比較
 cmd-find-duplicates = 重複ファイルを検索（内容の一致で判定）
 cmd-open-terminal = ターミナルをここで開く
@@ -1257,6 +1259,11 @@ error-attributes-not-changed-mixed = 次の項目の属性を変更できませ�
 # タイムスタンプ変更の部分失敗（#2672）。原因が複数ありうるので、最初の失敗の原因だけを添える。
 error-timestamps-not-changed = 次の項目の日時を変更できませんでした: {$names}。原因: {$cause}
 error-timestamps-not-changed-mixed = 次の項目の日時を変更できませんでした: {$names}。最初に失敗した項目の原因: {$cause}
+error-text-undecodable = {$encoding} として読めないバイト列を含んでいます。変換元の文字コードを指定し直してください
+error-text-unmappable = {$target} で表せない文字「{$ch}」を含んでいます
+error-text-file-too-large = {$limit_mib} MiB を超えるファイルは変換できません
+error-text-not-converted = 次のファイルを変換できませんでした: {$names}。原因: {$cause}
+error-text-not-converted-mixed = 次のファイルを変換できませんでした: {$names}。最初に失敗したファイルの原因: {$cause}
 # 暗号化の解除がアクセス拒否で失敗（#2668）。ACL の拒否も同じコードで届くので原因を断定しない。
 error-decrypt-key-unavailable = 暗号化を解除できません（圧縮するときも先に暗号化の解除が要ります）。この項目を暗号化したユーザーの証明書（EFS の鍵）がこのアカウントに無いか、書き込みの権限がありません。鍵が無い場合は、管理者として実行しても解除できません。
 # 転送は終わったのにアクセス権の調整だけが失敗した（#1583）。上の「転送できなかった」とは
@@ -2246,6 +2253,8 @@ toast-file-verify-no-files = 検証できるファイルが選択されていま
 file-verify-title = ファイルの検証
 op-create-checksum-title = チェックサムファイルの作成
 op-verify-checksum-title = チェックサムファイルで検証
+op-analyze-text-title = 文字コードの判定
+op-convert-text-title = 文字コードの変換
 file-verify-col-file = ファイル
 # 一覧にはハッシュ値とデジタル署名が同居するため、列は「項目 / 値」という中立な見出しにする。
 file-verify-col-item = 項目
@@ -2306,6 +2315,8 @@ file-verify-copy-all = すべてコピー(&A)
 # チェックサムファイル（#1391）
 progress-operation-create-checksum = チェックサムファイルを作成中...
 progress-operation-verify-checksum = チェックサムファイルで検証中...
+progress-operation-analyze-text = 文字コードを判定中...
+progress-operation-convert-text = 文字コードを変換中...
 checksum-create-title = チェックサムファイルの作成
 checksum-create-targets = {$count} 個のファイル
 checksum-create-format-label = 形式:
@@ -2346,6 +2357,35 @@ checksum-verify-summary = 一致 {$matched}・不一致 {$mismatch}・見つか�
 checksum-verify-summary-unresolvable = ・場所を解決できません {$count}
 checksum-verify-summary-unreadable-lines = {" "}／ 読み取れない行 {$count}
 checksum-verify-copy = 結果をコピー(&C)
+text-convert-title = 文字コード・改行コードの変換
+text-convert-col-name = ファイル
+text-convert-col-encoding = 文字コード
+text-convert-col-eol = 改行
+text-convert-col-sample = 冒頭
+text-convert-col-status = 状態
+text-convert-source-label = 選択行の変換元(&S):
+text-convert-source-detected = 判定どおり
+text-convert-target-label = 変換先(&T):
+text-convert-eol-label = 改行(&L):
+text-convert-eol-keep = 変更しない
+text-convert-eol-none = なし
+text-convert-eol-mixed = 混在
+text-convert-keep-backup = 変換前のファイルを .bak として残す(&B)
+text-convert-status-convert = 変換する
+text-convert-status-unchanged = 変更なし
+text-convert-status-binary = 対象外（バイナリ）
+text-convert-status-undetectable = 対象外（判定不能）
+text-convert-status-too-large = 対象外（大きすぎる）
+text-convert-status-unreadable = 対象外（読めない: {$reason}）
+text-convert-summary = 変換 {$convert} 件・変更なし {$unchanged} 件・対象外 {$excluded} 件
+toast-text-convert-unsupported = このフォルダーでは変換できません
+toast-text-convert-no-files = 変換するファイルがありません
+toast-text-converted = {$count} 件を変換しました
+toast-text-convert-nothing = 変換が必要なファイルはありません
+toast-text-convert-backup-kept = 書き込みに失敗: {$name}{ $others ->
+    [0] {""}
+   *[other] { " " }ほか {$others} 件
+} を残しました
 
 # 重複ファイル検索（#879）
 progress-operation-find-duplicates = 重複ファイルを探しています...

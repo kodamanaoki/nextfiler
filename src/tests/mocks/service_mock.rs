@@ -386,6 +386,16 @@ pub struct MockDialogService {
     /// チェックサムで検証（#1391）の結果ダイアログへ渡された結果の記録。
     pub checksum_verify_calls:
         Arc<Mutex<Vec<crate::application::checksum_file::ChecksumVerifyOutcome>>>,
+    /// 文字コード変換ダイアログ（#1369）の戻り値。`None` を積むとキャンセル相当。
+    /// 積んでいなければ `None`。
+    pub text_convert_results: Arc<
+        Mutex<
+            VecDeque<Option<crate::presentation::dialogs::text_convert_dialog::TextConvertChoice>>,
+        >,
+    >,
+    /// 文字コード変換ダイアログへ渡された判定結果の記録。
+    pub text_convert_calls:
+        Arc<Mutex<Vec<crate::presentation::dialogs::text_convert_dialog::TextConvertRequest>>>,
     /// 保存先の選択（#1366）の戻り値。`None` を積むとキャンセル相当。
     pub export_path_results: Arc<Mutex<VecDeque<Option<std::path::PathBuf>>>>,
     /// 保存先の選択に渡された形式の記録。
@@ -497,6 +507,8 @@ impl MockDialogService {
             checksum_create_results: Arc::new(Mutex::new(VecDeque::new())),
             checksum_create_calls: Arc::new(Mutex::new(Vec::new())),
             checksum_verify_calls: Arc::new(Mutex::new(Vec::new())),
+            text_convert_results: Arc::new(Mutex::new(VecDeque::new())),
+            text_convert_calls: Arc::new(Mutex::new(Vec::new())),
             export_path_results: Arc::new(Mutex::new(VecDeque::new())),
             export_path_calls: Arc::new(Mutex::new(Vec::new())),
             archive_password_results: Arc::new(Mutex::new(VecDeque::new())),
@@ -1050,6 +1062,23 @@ impl DialogService for MockDialogService {
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) {
         self.checksum_verify_calls.lock().unwrap().push(outcome);
+    }
+
+    fn show_text_convert_dialog(
+        &self,
+        _parent: HWND,
+        request: &crate::presentation::dialogs::text_convert_dialog::TextConvertRequest,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::text_convert_dialog::TextConvertChoice> {
+        self.text_convert_calls
+            .lock()
+            .unwrap()
+            .push(request.clone());
+        self.text_convert_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten()
     }
 
     fn choose_export_list_path(

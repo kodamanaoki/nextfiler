@@ -2412,6 +2412,11 @@ pub(crate) unsafe fn open_modal_dialog(
                     hwnd, *pending,
                 )
             }
+            Kind::TextConvert { pending } => {
+                crate::presentation::windows::window_state::TextConvertController::open(
+                    hwnd, *pending,
+                )
+            }
             Kind::DuplicateResult { pending } => {
                 DuplicateFinderController::open_result(hwnd, *pending)
             }

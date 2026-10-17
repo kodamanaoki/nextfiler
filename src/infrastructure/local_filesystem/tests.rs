@@ -4003,3 +4003,43 @@ pub(super) mod ntfs_attribute_tests {
         }
     }
 }
+
+// ─── open_overwrite_existing（#1369）───────────────────────────────────────
+
+/// 隠し属性のファイルを置き換えられ、隠し属性が残る。`File::create`（CREATE_ALWAYS）で実装すると
+/// アクセス拒否で失敗する（成功しても属性が消える）。
+#[test]
+fn open_overwrite_existing_keeps_hidden_attribute() {
+    use std::io::Write;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("hidden.txt");
+    std::fs::write(&path, b"old old old").expect("write");
+    let fs = LocalFileSystem::new();
+    let hidden = FILE_ATTRIBUTE_HIDDEN.0;
+    fs.set_attributes(&path, hidden).expect("set hidden");
+
+    let mut w = fs
+        .open_overwrite_existing(&path)
+        .unwrap_or_else(|e| panic!("隠し属性のファイルを開けない: {e:?}"));
+    w.write_all(b"new").expect("write");
+    w.flush().expect("flush");
+    drop(w);
+
+    assert_eq!(std::fs::read(&path).expect("read"), b"new");
+    assert_eq!(
+        fs.get_item(&path).expect("get_item").attributes & hidden,
+        hidden,
+        "隠し属性が消えた"
+    );
+}
+
+/// 無いパスは作らずに失敗する（置き換え専用の口で、新規作成に化けない）。
+#[test]
+fn open_overwrite_existing_does_not_create() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("missing.txt");
+    let fs = LocalFileSystem::new();
+    assert!(fs.open_overwrite_existing(&path).is_err());
+    assert!(!path.exists(), "無いパスにファイルが作られた");
+}
