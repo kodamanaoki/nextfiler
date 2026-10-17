@@ -591,8 +591,12 @@ impl WritableFileSystem for WebDavFileSystem {
     }
 
     /// プロトコルにごみ箱が無く削除は恒久なので、仮想ごみ箱へ退避できる（#1434）。
-    fn supports_virtual_trash(&self, _path: &Path) -> bool {
-        true
+    ///
+    /// **例外は Nextcloud / ownCloud**（[`has_server_trashbin`]）。DAV の `DELETE` がサーバー側の
+    /// ごみ箱（trashbin）へ入るので、退避すると全量のダウンロードが無駄になり、上限で削除が
+    /// 止まる（以前はサーバー側から戻せる削除だった）。
+    fn supports_virtual_trash(&self, path: &Path) -> bool {
+        !has_server_trashbin(path)
     }
 
     // `remove_empty_dir`（#2029）は実装しない。RFC 4918 の `DELETE` はコレクションごと消すので
@@ -823,9 +827,38 @@ impl WritableFileSystem for WebDavFileSystem {
     }
 }
 
+/// `path` がサーバー側のごみ箱を持つ WebDAV 実装の配下か（#1434）。
+///
+/// Nextcloud / ownCloud の DAV はすべて `/remote.php/`（`/remote.php/dav/files/<user>` /
+/// 旧 `/remote.php/webdav`）の下に置かれ、そこでの `DELETE` は trashbin へ入る。WebDAV には
+/// サーバーのごみ箱の有無を尋ねる標準の手段が無いので、このパスの形で見分ける。外すと
+/// Nextcloud の通常削除が仮想ごみ箱へ回り、外さない側（wsgidav / Apache mod_dav 等）は
+/// 従来どおり恒久削除になる。
+fn has_server_trashbin(path: &Path) -> bool {
+    let s = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    s.contains("/remote.php/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nextcloud / ownCloud の配下だけを仮想ごみ箱の対象から外す（#1434）。
+    #[test]
+    fn nextcloud_paths_have_a_server_trashbin() {
+        assert!(has_server_trashbin(Path::new(
+            "/remote.php/dav/files/alice/a.txt"
+        )));
+        assert!(has_server_trashbin(Path::new(
+            "/nc/remote.php/webdav/a.txt"
+        )));
+        assert!(has_server_trashbin(Path::new("/Remote.PHP/dav/files/a")));
+        assert!(!has_server_trashbin(Path::new("/share/a.txt")));
+        assert!(!has_server_trashbin(Path::new("/remote.php.bak/a.txt")));
+    }
 
     #[test]
     fn test_to_server_path_normalizes_separators_and_root() {

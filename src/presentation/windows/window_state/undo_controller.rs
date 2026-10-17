@@ -2132,7 +2132,7 @@ fn split_history_outcome(
         Some(info),
     ) = (undo, &entry.record, info)
     {
-        return split_virtual_delete_undo(entry, success, info);
+        return split_virtual_delete_undo(entry, info);
     }
     if success {
         return HistoryOutcome::Whole;
@@ -2317,13 +2317,10 @@ fn whole_or_unchanged(is_done: &[bool]) -> Option<HistoryOutcome> {
 ///
 /// 済んだかの判定は項目の材料で分かれる。退避先から戻した項目は実績（`items` の左＝元パス）に
 /// 現れる。同じ削除でシェルのごみ箱へ送った項目は `undelete` が項目ごとの結末を返さないので、
-/// **ジョブの成否で決める**（成功なら済み、失敗なら残り）——判定できないものを済みに倒すと、
-/// 戻っていない項目を次の `Y` が消しにいく。
-fn split_virtual_delete_undo(
-    entry: &HistoryEntry,
-    success: bool,
-    info: &TransferUndoInfo,
-) -> HistoryOutcome {
+/// **`restore_items` 自身が成功したか**でまとめて決める（ジョブはそのときだけごみ箱内パスを
+/// 実績へ載せる）。ジョブ全体の成否で決めると、戻し転送だけが失敗したときに戻ったシェル側が
+/// 「残り」に入り、判定できないものを済みに倒すと戻っていない項目を次の `Y` が消しにいく。
+fn split_virtual_delete_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
     let OperationRecord::Delete {
         fs,
         paths,
@@ -2336,6 +2333,10 @@ fn split_virtual_delete_undo(
     };
     let restored: std::collections::HashSet<&Path> =
         info.items.iter().map(|(orig, _)| orig.as_path()).collect();
+    // シェル側はジョブがごみ箱内パスを実績へ載せたか（`restore_items` 自身が成功したか）で決める。
+    // ジョブ全体の成否で決めると、戻し転送だけが失敗したときに戻ったシェル側が「残り」になる。
+    let shell_done =
+        !trash_paths.is_empty() && trash_paths.iter().all(|t| restored.contains(t.as_path()));
     let is_virtual = |p: &PathBuf| v.items.iter().any(|(orig, _)| orig == p);
     let is_done: Vec<bool> = paths
         .iter()
@@ -2343,7 +2344,7 @@ fn split_virtual_delete_undo(
             if is_virtual(p) {
                 restored.contains(p.as_path())
             } else {
-                success
+                shell_done
             }
         })
         .collect();
@@ -2358,8 +2359,8 @@ fn split_virtual_delete_undo(
         .iter()
         .cloned()
         .partition(|(orig, _)| restored.contains(orig.as_path()));
-    // シェルのごみ箱の材料は成否でまとめて片側へ寄せる（上の判定と同じ規則）。
-    let (done_shell, rest_shell) = if success {
+    // シェルのごみ箱の材料はまとめて片側へ寄せる（上の判定と同じ規則）。
+    let (done_shell, rest_shell) = if shell_done {
         (trash_paths.clone(), Vec::new())
     } else {
         (Vec::new(), trash_paths.clone())
@@ -3460,21 +3461,15 @@ fn target_paths(
         (OperationRecord::CreateFiles { fs, parent, .. }, Redo) => Some((fs, vec![parent.clone()])),
         // 仮想ごみ箱（#1434）の分は退避先（ローカル）に在ることを要する。期限切れで掃除された
         // 退避単位はここで不在になり、記録ごと破棄される（ジョブを投げて失敗し続けない）。
-        // 同じ記録のシェルのごみ箱内パスも同じローカルにあるので合わせて確かめる。
+        // 同じ記録のシェルのごみ箱内パスは見ない——部分失敗で先に戻った分が不在になり、まだ
+        // 戻せる退避の分まで記録ごと捨てることになる（シェル側の不在はジョブが失敗で返す）。
         (
             OperationRecord::Delete {
-                trash_paths,
                 virtual_trash: Some(v),
                 ..
             },
             Undo,
-        ) => Some((
-            &v.local_fs,
-            dests_of(&v.items)
-                .into_iter()
-                .chain(trash_paths.iter().cloned())
-                .collect(),
-        )),
+        ) => Some((&v.local_fs, dests_of(&v.items))),
         (
             OperationRecord::Delete {
                 fs, trash_paths, ..
@@ -4801,6 +4796,13 @@ impl UndoController {
         let policy = super::file_operation_controller::transfer_policy(state);
         // 移動の振る舞いは `redo_move_behavior` が同じ `policy` から組む。
         let copy_acl = policy.copy_acl.clone();
+        // 仮想ごみ箱へ退避した削除のやり直し（#1434）が、設定を切られていたときの方針の材料。
+        let redo_config = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default();
         let job_id = Self::with_jm(state, |jm| match &entry.record {
             OperationRecord::Rename {
                 fs,
@@ -4868,6 +4870,25 @@ impl UndoController {
                 parent.clone(),
                 file_names(created),
                 Default::default(),
+            ),
+            // 仮想ごみ箱（#1434）へ退避した削除の Redo は、もう一度退避する。方針は
+            // `for_redo`——設定を切ったあとでも恒久削除に化けさせない。
+            OperationRecord::Delete {
+                fs,
+                paths,
+                names,
+                virtual_trash: Some(v),
+                ..
+            } => jm.request_delete_items_to_virtual_trash(
+                TransferSource::all_from(paths.clone(), names.clone(), fs),
+                hwnd,
+                Some(jm.virtual_trash().unwrap_or_else(|| {
+                    crate::domain::virtual_trash::VirtualTrashPolicy::for_redo(
+                        &redo_config,
+                        crate::infrastructure::app_paths::virtual_trash_dir(),
+                        v.local_fs.clone(),
+                    )
+                })),
             ),
             // Delete の Redo: 元 paths を再度ごみ箱送り（Undo で復元済みのため元の場所にある）。
             OperationRecord::Delete {
@@ -6943,6 +6964,7 @@ mod tests {
                 Default::default(),
                 HWND(std::ptr::null_mut()),
                 permanent,
+                true,
             );
 
             let registered = state

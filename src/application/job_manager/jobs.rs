@@ -2308,8 +2308,11 @@ impl DeleteJob {
         };
         let (mut vp, mut vn, mut rp, mut rn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (path, name) in paths.into_iter().zip(names) {
+            // 退避フォルダーの配下も祖先も退避しない。祖先を退避すると、退避フォルダーごと
+            // 自分自身の配下へ運ぼうとする（ポータブル運用で exe のフォルダーを消したとき）。
             if writable.supports_virtual_trash(&path)
                 && !crate::domain::virtual_trash::is_under_root(&path, &policy.root)
+                && !crate::domain::virtual_trash::is_under_root(&policy.root, &path)
             {
                 vp.push(path);
                 vn.push(name);

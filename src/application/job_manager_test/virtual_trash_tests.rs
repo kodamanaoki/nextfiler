@@ -17,14 +17,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// ジョブを実行し、結果と実績を返す。
+/// ジョブを実行し、結果と実績を返す（衝突は常に「上書き」）。
 fn run(job: impl FileJob) -> (Result<(), AppError>, Option<TransferUndoInfo>) {
+    run_choosing(job, OverwriteChoice::Overwrite)
+}
+
+/// 衝突の答えを選んで実行する。
+fn run_choosing(
+    job: impl FileJob,
+    choice: OverwriteChoice,
+) -> (Result<(), AppError>, Option<TransferUndoInfo>) {
     // 退避先の片付け（ローカル FS の恒久削除）は IFileOperation を通るので COM が要る。本番の
     // ジョブスレッドは初期化済み。
     let _com = crate::infrastructure::com_scope::ComScope::new();
     let progress = |_: ProgressInfo| {};
     let cancel = AtomicBool::new(false);
-    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let ui = FixedChoiceDelegate(choice);
     let ctx = JobContext {
         job_id: crate::application::job_manager::JobId::from_raw(0),
         progress: &progress,
@@ -337,4 +345,153 @@ fn restore_virtual_trash_job_moves_back_and_removes_entry() {
     assert_eq!(info.items, trashed, "戻せた分は実績に載る");
     assert!(info.changed_any);
     assert!(entries(&root).is_empty(), "空になった退避単位は消える");
+}
+
+/// `/r/a.txt` を 1 件退避し、その実績を返す。
+fn trash_one(root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let (_mock, fs) = remote();
+    let (res, info) = run(delete_job(
+        &fs,
+        &["/r/a.txt"],
+        false,
+        Some(policy(root, 1024)),
+    ));
+    res.unwrap();
+    info.unwrap().virtual_trashed
+}
+
+fn restore_job(
+    items: Vec<(PathBuf, PathBuf)>,
+    fs: Arc<dyn FileSystem>,
+    shell_paths: Vec<PathBuf>,
+) -> RestoreVirtualTrashJob {
+    RestoreVirtualTrashJob {
+        items,
+        fs,
+        local_fs: Arc::new(LocalFileSystem::new()),
+        shell_paths,
+        hwnd: None,
+    }
+}
+
+/// 戻し先に同名があって［スキップ］したら、退避先は残り、戻した実績にも載らない。退避先を
+/// 消す（戻せない消失）・実績に載せる（記録が「戻した」になる）、で落ちる。
+#[test]
+fn restore_skipped_on_conflict_keeps_the_trash_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let trashed = trash_one(&root);
+    let dest = Arc::new(MockFileSystem::new(vec!["/r/a.txt"]));
+    let (res, info) = run_choosing(
+        restore_job(trashed.clone(), dest.clone(), Vec::new()),
+        OverwriteChoice::Skip,
+    );
+    let _ = res;
+    assert!(trashed[0].1.exists(), "スキップした項目の退避先は残す");
+    assert!(info.unwrap().items.is_empty(), "戻していない");
+    assert!(dest.get_write_data(Path::new("/r/a.txt")).is_none());
+}
+
+/// 戻し先の既存を［上書き］した項目も、退避先は消さない（利用者の物と混ざった着地は
+/// 「戻した」と言えない）。消す、で落ちる。
+#[test]
+fn restore_overwriting_an_existing_item_keeps_the_trash_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let trashed = trash_one(&root);
+    let dest = Arc::new(MockFileSystem::new(vec!["/r/a.txt"]));
+    let (_res, info) = run_choosing(
+        restore_job(trashed.clone(), dest, Vec::new()),
+        OverwriteChoice::Overwrite,
+    );
+    assert!(trashed[0].1.exists(), "上書きで着地した項目の退避先は残す");
+    assert!(info.unwrap().items.is_empty());
+}
+
+/// 同じ削除でシェルのごみ箱へ送った分は、同じジョブが `restore_items` で戻し、戻せたら
+/// ごみ箱内パスを実績へ載せる。呼ばない・載せない、で落ちる。
+#[test]
+fn restore_also_undeletes_the_shell_part_of_a_mixed_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let trashed = trash_one(&root);
+    let dest = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+    let bin = PathBuf::from("C:/$Recycle.Bin/S-1/$R1.txt");
+    let (res, info) = run(restore_job(
+        trashed.clone(),
+        dest.clone(),
+        vec![bin.clone()],
+    ));
+    res.expect("両方とも戻る");
+    assert!(
+        dest.get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::RestoreItems(p) if p == &vec![bin.clone()])),
+        "シェルの復元を呼ぶ"
+    );
+    let items = info.unwrap().items;
+    assert!(
+        items.contains(&(bin.clone(), bin)),
+        "シェル側の済みを実績に載せる"
+    );
+    assert!(items.contains(&trashed[0]), "退避側も戻る");
+}
+
+/// 退避フォルダーの**祖先**の削除は退避しない（自分自身の配下へ運ぼうとしない）。
+#[test]
+fn delete_job_does_not_trash_an_ancestor_of_the_trash_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("app").join("virtual-trash");
+    let (mock, fs) = remote();
+    let ancestor = dir.path().join("app");
+
+    let (res, info) = run(delete_job(
+        &fs,
+        &[ancestor.to_str().unwrap()],
+        false,
+        Some(policy(&root, 1024)),
+    ));
+    res.expect("従来の削除へ渡る");
+    assert!(info.unwrap().virtual_trashed.is_empty());
+    assert_eq!(deletes(&mock), vec![vec![ancestor]]);
+}
+
+fn opened(mock: &MockFileSystem) -> bool {
+    mock.calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| matches!(c, CallLog::OpenRead(_)))
+}
+
+/// `request_delete_items` は、方針が設定されていても仮想ごみ箱を通さない（Undo の生成物の削除・
+/// 外部への移動の出所削除が使う入口。退避すると上限で取り消しや移動が止まる）。利用者の削除の
+/// 入口だけが退避する（陽性対照）。前者が退避する（出所を読む）、で落ちる。
+#[test]
+fn only_the_user_delete_request_uses_the_virtual_trash() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let jm = crate::application::job_manager::JobManager::new(Arc::new(
+        crate::tests::mocks::CapturingFileOperationNotifier::new(),
+    ));
+    jm.set_virtual_trash(Some(policy(&root, 1024)));
+
+    let (plain, plain_fs) = remote();
+    jm.request_delete_items(
+        TransferSource::all_from(vec![PathBuf::from("/r/a.txt")], Vec::new(), &plain_fs),
+        None,
+    );
+    crate::tests::wait::until(|| !deletes(&plain).is_empty(), "従来の削除");
+    assert!(!opened(&plain), "退避しない（出所を読まない）");
+    assert!(entries(&root).is_empty());
+
+    let (user, user_fs) = remote();
+    jm.request_delete_items_to_virtual_trash(
+        TransferSource::all_from(vec![PathBuf::from("/r/a.txt")], Vec::new(), &user_fs),
+        None,
+        jm.virtual_trash(),
+    );
+    crate::tests::wait::until(|| !deletes(&user).is_empty(), "退避の後段の削除");
+    assert!(opened(&user), "利用者の削除は退避する（陽性対照）");
+    assert_eq!(entries(&root).len(), 1);
 }

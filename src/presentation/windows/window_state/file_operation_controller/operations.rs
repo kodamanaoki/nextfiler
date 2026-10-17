@@ -1409,6 +1409,11 @@ impl FileOperationController {
     /// `TagController::transfer_tag_keys` で確定した表, #2069）。`permanent = true` で呼ぶ経路を
     /// 足すなら、対象を集めた側でキーも集めて渡すこと。
     ///
+    /// `virtual_trash` は、ごみ箱の無い保存先の項目を仮想ごみ箱（#1434）へ退避させるか。真に
+    /// するのは利用者が削除として選んだ経路だけ——外部への移動の出所削除
+    /// （[`Self::submit_virtual_move_delete`]）は中身を運び終えているので、退避すると転送量が
+    /// 倍になり、上限で移動が「コピーだけ」に終わる。
+    ///
     /// [`PendingDelete::from_sources`]:
     ///     crate::presentation::windows::window_state::undo_controller::PendingDelete::from_sources
     pub(in crate::presentation::windows::window_state) fn submit_delete(
@@ -1417,6 +1422,7 @@ impl FileOperationController {
         tag_keys: TagSourceKeys,
         window: HWND,
         permanent: bool,
+        virtual_trash: bool,
     ) {
         // 対象の要約（#2018）。動詞ごとの合流点はここ 1 か所——恒久削除・ごみ箱送りの
         // どちらも、ツリー由来の仮想 move の出所削除（`submit_virtual_move_delete`）も、
@@ -1441,6 +1447,13 @@ impl FileOperationController {
         let job_id = Self::with_job_manager_history(state, ctx, |jm| {
             if permanent {
                 jm.request_delete_items_permanently(sources, Some(window.into()))
+            } else if virtual_trash {
+                // 利用者が選んだ削除だけが仮想ごみ箱（#1434）を使う。方針は今の設定。
+                jm.request_delete_items_to_virtual_trash(
+                    sources,
+                    Some(window.into()),
+                    jm.virtual_trash(),
+                )
             } else {
                 jm.request_delete_items(sources, Some(window.into()))
             }
@@ -2789,7 +2802,7 @@ impl FileOperationController {
         // 確定するため、投入時は元 paths/names を `ForwardDelete` 文脈として登録する。
         // 恒久削除（#862）は復元できないため `submit_delete` 側で文脈を登録しないが、完了時に
         // `Opaque` として履歴には積まれる（#1758）。
-        Self::submit_delete(state, sources, tag_keys, window, permanent);
+        Self::submit_delete(state, sources, tag_keys, window, permanent, true);
         LayoutController::restore_focus(state);
     }
 
@@ -7102,6 +7115,8 @@ impl FileOperationController {
             TransferSource::all_from(paths, names, &src_fs),
             TagSourceKeys::default(),
             window,
+            false,
+            // 出所の中身は移動先へ運び終えている（#1434。理由は `submit_delete`）。
             false,
         );
     }
@@ -11514,6 +11529,72 @@ mod tests {
         pane.active_tab_mut().list_view = Some(lv);
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
         (state, dialogs, fs)
+    }
+
+    /// 外部への移動の出所削除（#597）は、仮想ごみ箱（#1434）を通さない——中身は運び終えて
+    /// いるので、退避すると転送量が倍になり、上限で移動が「コピーだけ」に終わる。利用者の削除
+    /// （陽性対照）は同じ FS・同じ方針で退避する。前者が退避する（出所を読む）、で落ちる。
+    #[test]
+    fn virtual_move_source_delete_bypasses_the_virtual_trash() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, create_test_state_observing_dialogs,
+        };
+        use crate::tests::mocks::{CallLog, MockFileSystem};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("virtual-trash");
+        let make = || {
+            let mock = MockFileSystem::new(vec![]);
+            mock.set_virtual_trash_support(true);
+            mock.set_read_data(PathBuf::from("/r/a.txt"), b"hello".to_vec());
+            std::sync::Arc::new(mock)
+        };
+        let calls = |m: &MockFileSystem, pred: fn(&CallLog) -> bool| {
+            m.calls.lock().unwrap().iter().any(pred)
+        };
+        let deleted: fn(&CallLog) -> bool = |c| matches!(c, CallLog::DeleteItems(_));
+        let read: fn(&CallLog) -> bool = |c| matches!(c, CallLog::OpenRead(_));
+
+        let local = std::sync::Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let (mut state, _dialogs) = create_test_state_observing_dialogs(local);
+        let _rx = attach_listing_job_manager(&mut state);
+        state
+            .services
+            .job_manager
+            .as_ref()
+            .unwrap()
+            .set_virtual_trash(Some(crate::domain::virtual_trash::VirtualTrashPolicy {
+                root: root.clone(),
+                local_fs: std::sync::Arc::new(
+                    crate::infrastructure::local_filesystem::LocalFileSystem::new(),
+                ),
+                retention_days: 7,
+                max_bytes: 1024,
+                verify: false,
+            }));
+
+        let moved = make();
+        FileOperationController::submit_virtual_move_delete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            moved.clone(),
+            vec![(PathBuf::from("/r/a.txt"), "a.txt".to_string())],
+        );
+        crate::tests::wait::until(|| calls(&moved, deleted), "出所の削除");
+        assert!(!calls(&moved, read), "外部への移動の出所は退避しない");
+
+        let user = make();
+        let user_fs: std::sync::Arc<dyn crate::domain::FileSystem> = user.clone();
+        FileOperationController::submit_delete(
+            &mut state,
+            TransferSource::all_from(vec![PathBuf::from("/r/a.txt")], Vec::new(), &user_fs),
+            TagSourceKeys::default(),
+            HWND(std::ptr::null_mut()),
+            false,
+            true,
+        );
+        crate::tests::wait::until(|| calls(&user, deleted), "利用者の削除");
+        assert!(calls(&user, read), "利用者の削除は退避する（陽性対照）");
     }
 
     /// 退避フォルダーがまだ無いとき、仮想ごみ箱を開くコマンドはフォルダーを作らず、
@@ -17360,6 +17441,7 @@ mod tests {
                 ),
                 HWND(std::ptr::null_mut()),
                 permanent,
+                true,
             );
             let job = *state
                 .ui

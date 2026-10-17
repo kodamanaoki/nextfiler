@@ -373,8 +373,20 @@ pub struct JobContext<'a> {
 グループの先頭で退避を処理し、失敗なら `?` で抜ける——実績は抜ける前に書く規約のとおり。
 恒久削除（`permanent`）には効かない。
 
-**仮想ごみ箱に入らない削除**がある。`DeleteJob` を通らず、FS の削除（`delete_items` /
-`delete_items_partial`）を直接呼ぶ次の経路である。
+**退避するのは利用者が削除として選んだ操作だけ**である。`DeleteJob` の `virtual_trash` は
+既定で `None` で、方針を載せるのは `JobManager::request_delete_items_to_virtual_trash` だけ——
+呼ぶのは一覧・ツリーの削除（`FileOperationController::submit_delete` に `virtual_trash = true` を
+渡す経路。条件付き削除を含む）と、退避した削除のやり直し（`Y`）。`request_delete_items` は
+方針を載せない。これを使う次の経路は退避しない。
+
+- **Undo の生成物の削除**（コピー・作成・複製・一括作成・ショートカットの取り消し）——退避すると
+  上限で取り消しそのものが止まり（NAS へ 3 GiB コピーして `Z`）、上限以下でも取り消すたびに
+  生成物の複製が退避フォルダーへ溜まる。
+- **外部への移動の出所削除**（`submit_virtual_move_delete`, #597）——中身は移動先へ運び終えて
+  いるので、退避すると転送量が倍になり、上限で移動が「コピーだけ」に終わる。
+
+`DeleteJob` を通らず、FS の削除（`delete_items` / `delete_items_partial`）を直接呼ぶ次の経路も
+退避しない。
 
 - **移動の出所削除** — 運んだ先に中身があるので、出所の複製を退避しても意味がない（移動の
   Undo も宛先側で行う）。
@@ -383,8 +395,9 @@ pub struct JobContext<'a> {
   結合の途中失敗で出た生成物の片付け。`file_split.rs`）であり、利用者が削除として選んだ
   ものではない。
 
-一方、`request_delete_items` を使う経路（コピー・作成などの Undo が生成物を消す場合を含む）は
-`DeleteJob` なので、対象の場所であれば退避になる。
+上限（`max_bytes`）は**出所 FS のグループごと**に測る。横断集約一覧で複数の FS を同時に消すと、
+前のグループが退避されたあとで後ろのグループだけが上限で止まりうる（グループごとに実績を
+書く削除ジョブの規約どおり、止まる前に退避した分は記録に載る）。
 
 転送（`CopyJob` / `MoveJob`）はグループ単位で次のいずれかへ振り分ける。
 

@@ -60,6 +60,28 @@ impl VirtualTrashPolicy {
     }
 }
 
+impl VirtualTrashPolicy {
+    /// 退避した削除の**やり直し**（`Y`）の方針。設定が有効ならそれ（[`from_config`](Self::from_config)）、
+    /// 無効（保持 `0`）でも退避は行い、期限切れの掃除だけをしない（`retention_days = 0`）。
+    ///
+    /// やり直しの時点の設定へ素直に従うと、`Z` のあとで仮想ごみ箱を切った利用者の `Y` が
+    /// **確認なしの恒久削除**になる——元の操作は「戻せる削除」だったのに、やり直しだけが
+    /// 戻せない操作に化ける。上限（`max_bytes`）は設定どおりで、超えれば何も消さずに止まる。
+    pub fn for_redo(
+        config: &crate::domain::config::AppConfig,
+        root: PathBuf,
+        local_fs: Arc<dyn FileSystem>,
+    ) -> Self {
+        Self::from_config(config, root.clone(), local_fs.clone()).unwrap_or_else(|| Self {
+            root,
+            local_fs,
+            retention_days: 0,
+            max_bytes: config.virtual_trash_max_bytes(),
+            verify: config.verify_after_move(),
+        })
+    }
+}
+
 impl std::fmt::Debug for VirtualTrashPolicy {
     /// `local_fs` は trait オブジェクトで `Debug` を持たないため除く。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -173,6 +195,27 @@ mod tests {
 
     /// 2026-10-18 12:34:56 UTC。
     const T: u64 = 1_792_326_896;
+
+    /// やり直しの方針は、設定が無効でも退避を行い、掃除だけを止める。設定が有効ならその値。
+    /// 無効のとき `None`（＝恒久削除へ倒れる）にすると落ちる。
+    #[test]
+    fn for_redo_keeps_trashing_even_when_disabled() {
+        use crate::domain::config::{AppConfig, FileOperationsConfig};
+        let local: Arc<dyn FileSystem> = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]));
+        let disabled = AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                virtual_trash_days: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let p = VirtualTrashPolicy::for_redo(&disabled, PathBuf::from("C:\\vt"), local.clone());
+        assert_eq!(p.retention_days, 0, "掃除はしない");
+        assert_eq!(p.max_bytes, disabled.virtual_trash_max_bytes());
+        let enabled = AppConfig::default();
+        let p = VirtualTrashPolicy::for_redo(&enabled, PathBuf::from("C:\\vt"), local);
+        assert_eq!(p.retention_days, 7);
+    }
 
     /// 名前に埋めた時刻を秒単位で読み戻せること。書式と解析がずれると落ちる。
     #[test]

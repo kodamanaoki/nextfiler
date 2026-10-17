@@ -1716,8 +1716,8 @@ attention_restore_minimized = false
 - `virtual_trash_days` は保持日数です。退避するたびに、期限を過ぎた器（名前が
   `YYYYMMDD-HHMMSS-xxxxxxxx` の形のもの）だけを恒久削除します。**`0` は機能の無効化**で、掃除も
   しません。退避済みの分は無効にした後でも `Z` で戻せます（記録が退避先の FS を持つため）。
-- `virtual_trash_max_mb` は 1 回の削除の合計サイズの上限です。測ってから動かすので、超えたときは
-  1 件も消えません。
+- `virtual_trash_max_mb` は 1 回の削除の合計サイズの上限です（出所の FS ごとに測ります）。測って
+  から動かすので、超えたときはその FS の項目は 1 件も消えません。
 - 設定ダイアログには項目が無く、`config.toml` で直接編集します。起動時と設定ダイアログの OK で
   `JobManager` へ流し込みます（`set_virtual_trash`）。以後の削除から効きます。
 

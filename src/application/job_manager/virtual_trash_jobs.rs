@@ -332,13 +332,20 @@ impl FileJob for RestoreVirtualTrashJob {
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         let mut changed_any = false;
         let mut first_err: Option<AppError> = None;
+        // シェルのごみ箱から戻せたか。`undelete` は項目別の結末を返さないので、この呼び出しの
+        // 成否でまとめて決める（戻し転送の失敗と混ぜない——混ぜると、戻ったシェル側の項目が
+        // 「残り」として取り消し側に居残る）。
+        let mut shell_restored = false;
         if !self.shell_paths.is_empty() {
             match self.fs.as_shell_actionable() {
                 Some(s) => {
                     let (outcome, res) = s.restore_items(&self.shell_paths, self.hwnd);
                     changed_any |= outcome.restored_any;
-                    if let Err(e) = res {
-                        first_err.get_or_insert(e);
+                    match res {
+                        Ok(()) => shell_restored = true,
+                        Err(e) => {
+                            first_err.get_or_insert(e);
+                        }
                     }
                 }
                 None => {
@@ -366,14 +373,10 @@ impl FileJob for RestoreVirtualTrashJob {
             let sources: Vec<TransferSource> = pairs
                 .iter()
                 .flat_map(|(orig, trash)| {
+                    // 退避は改名しない（退避先の名前は元の名前のまま）ので宛先名は載せない。
+                    // 表示名だけ元パスから取る。
                     let (_, name) = split_child(orig);
-                    TransferSource::all_from(
-                        vec![trash.clone()],
-                        vec![name.clone()],
-                        &self.local_fs,
-                    )
-                    .into_iter()
-                    .map(move |s| s.with_dest_name(Some(name.clone())))
+                    TransferSource::all_from(vec![trash.clone()], vec![name], &self.local_fs)
                 })
                 .collect();
             let job = CopyJob {
@@ -415,6 +418,12 @@ impl FileJob for RestoreVirtualTrashJob {
 
         remove_emptied_entries(&self.local_fs, &restored);
 
+        // 実績: 退避先から戻した `(元パス, 退避先)` に続けて、シェルのごみ箱から戻せたなら
+        // そのごみ箱内パスを `(ごみ箱内パス, ごみ箱内パス)` で載せる（記録の分割が項目の済みを
+        // 引く材料。シェル側の項目は元パスを知らないのでごみ箱内パスで引く）。
+        if shell_restored {
+            restored.extend(self.shell_paths.iter().map(|p| (p.clone(), p.clone())));
+        }
         *ctx.transfer_undo.borrow_mut() = Some(super::TransferUndoInfo {
             items: restored,
             clean: true,

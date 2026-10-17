@@ -1665,12 +1665,30 @@ impl JobManager {
     ///
     /// **単一 FS の呼び出し元も同じ入口を使う**（[`TransferSource::all_from`] で包む）。
     /// 「単一 FS 用」を別に残すと、per-item に解けていない経路がどれか分からなくなる。
+    ///
+    /// **仮想ごみ箱（#1434）は通さない。** ここを通るのは Undo の生成物の削除・外部への移動の
+    /// 出所削除など、利用者が「削除」として選んだのではない削除で、退避すると上限で取り消しや
+    /// 移動そのものが止まり、運び終えた中身を二重に持つ。利用者の削除は
+    /// [`request_delete_items_to_virtual_trash`](Self::request_delete_items_to_virtual_trash)。
     pub fn request_delete_items(
         &self,
         items: Vec<TransferSource>,
         hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
-        self.submit_delete(items, hwnd, false)
+        self.submit_delete(items, hwnd, false, None)
+    }
+
+    /// 利用者が選んだ通常削除を投入する（#1434）。`policy` が `Some` なら、ごみ箱の無い保存先の
+    /// 項目は仮想ごみ箱へ退避する。`None` なら [`request_delete_items`](Self::request_delete_items)
+    /// と同じ。方針は呼び出し側が決める——やり直し（`Y`）は記録の退避先から組み直すので、
+    /// 投入の時点の設定（[`virtual_trash`](Self::virtual_trash)）とは限らない。
+    pub fn request_delete_items_to_virtual_trash(
+        &self,
+        items: Vec<TransferSource>,
+        hwnd: Option<WindowHandle>,
+        policy: Option<crate::domain::virtual_trash::VirtualTrashPolicy>,
+    ) -> Option<JobId> {
+        self.submit_delete(items, hwnd, false, policy)
     }
 
     /// ごみ箱を経由しない恒久削除を投入する（#862）。Undo 対象外。
@@ -1679,7 +1697,7 @@ impl JobManager {
         items: Vec<TransferSource>,
         hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
-        self.submit_delete(items, hwnd, true)
+        self.submit_delete(items, hwnd, true, None)
     }
 
     fn submit_delete(
@@ -1687,6 +1705,7 @@ impl JobManager {
         items: Vec<TransferSource>,
         hwnd: Option<WindowHandle>,
         permanent: bool,
+        virtual_trash: Option<crate::domain::virtual_trash::VirtualTrashPolicy>,
     ) -> Option<JobId> {
         if items.is_empty() {
             return None;
@@ -1695,9 +1714,7 @@ impl JobManager {
             items,
             hwnd: hwnd.map(|h| h.0),
             permanent,
-            // 恒久削除には効かない（`DeleteJob::virtual_trash`）。載せておいても読まれないが、
-            // 「この削除は退避しうるか」を投入の時点で読めるようにしておく。
-            virtual_trash: (!permanent).then(|| self.virtual_trash()).flatten(),
+            virtual_trash,
         })))
     }
 

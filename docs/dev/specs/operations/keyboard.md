@@ -184,7 +184,8 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 | --- | --- | :---: |
 | ローカルの固定ドライブ | シェルのごみ箱 | ○ |
 | ローカルの共有（UNC）・ネットワークドライブ・リムーバブル | 仮想ごみ箱（exe の隣の `virtual-trash\`）へ退避 | ○ |
-| WebDAV / SFTP / FTP / S3 | 仮想ごみ箱へ退避 | ○ |
+| WebDAV（Nextcloud / ownCloud を除く）/ SFTP / FTP / S3 | 仮想ごみ箱へ退避 | ○ |
+| Nextcloud / ownCloud（WebDAV） | サーバー側のごみ箱 | × |
 | OneDrive / SharePoint / Box / Dropbox / Seafile | サーバー側のごみ箱 | × |
 | Google Drive | 恒久削除 | × |
 
