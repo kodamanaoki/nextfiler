@@ -54,6 +54,10 @@ pub struct RegisteredFolder {
     /// 保存時にキーごと省略する（既存の設定ファイルの見た目を変えない）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub cascade: bool,
+    /// #1461: `/名前` で開くための別名。None のときは保存時にキーごと省略する。
+    /// 綴りの規則と重複の扱いは `application::location_alias` / `RegisteredFolderManager::set_alias`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -66,6 +70,7 @@ impl RegisteredFolder {
             path,
             label: None,
             cascade: false,
+            alias: None,
         }
     }
 
@@ -205,6 +210,8 @@ where
         label: Option<String>,
         #[serde(default)]
         cascade: bool,
+        #[serde(default)]
+        alias: Option<String>,
     }
     let entries: Option<Vec<Entry>> = Option::deserialize(deserializer)?;
     Ok(entries.map(|list| {
@@ -218,6 +225,7 @@ where
                     path,
                     label: entry.label,
                     cascade: entry.cascade,
+                    alias: entry.alias,
                 })
             })
             .collect()
@@ -5944,6 +5952,29 @@ auto_fit = true
         // ローカルパスのパーセント記号は変換しない（実在ディレクトリ名を変えない）
         let f = RegisteredFolder::new("C:\\Projects\\foo%20bar".to_string());
         assert_eq!(f.display_label(), "foo%20bar");
+    }
+
+    #[test]
+    fn test_registered_folder_alias_none_is_omitted_and_some_roundtrips() {
+        // None のときは TOML にキーを出さない（既存の設定ファイルの見た目を変えない）。
+        let plain = AppConfig {
+            registered_folders: Some(vec![RegisteredFolder::new("C:\\p".to_string())]),
+            ..AppConfig::default()
+        };
+        let text = toml::to_string(&plain).expect("シリアライズできる");
+        assert!(!text.contains("alias"), "{text}");
+
+        let mut aliased = RegisteredFolder::new("C:\\p".to_string());
+        aliased.alias = Some("仕事".to_string());
+        let config = AppConfig {
+            registered_folders: Some(vec![aliased]),
+            ..AppConfig::default()
+        };
+        let text = toml::to_string(&config).expect("シリアライズできる");
+        assert!(text.contains("alias"), "{text}");
+        let loaded: AppConfig = toml::from_str(&text).expect("読み戻せる");
+        let folders = loaded.registered_folders.expect("登録フォルダーが残る");
+        assert_eq!(folders[0].alias.as_deref(), Some("仕事"));
     }
 
     #[test]

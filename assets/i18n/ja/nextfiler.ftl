@@ -1188,6 +1188,9 @@ error-unsupported-scheme = このスキームには対応していません: {$s
 error-unsupported-url = この URL は開けません: {$url}
 error-sharing-link-not-in-account = この共有リンクの項目は自分の Dropbox にありません。開けるのは自分が作成した共有リンクだけです: {$url}
 error-sharing-link-no-children = 共有リンクの配下は名前で指定できません。共有リンクを開いてから、一覧で項目を選んでください: {$name}
+error-volume-label-not-found = ボリュームラベル「{$label}」のドライブが見つかりません。
+error-volume-label-ambiguous = ボリュームラベル「{$label}」のドライブが複数あります（{$roots}）。
+error-alias-subpath-unsupported = エイリアス「{$alias}」の登録先には、続くパスを付けられません。
 error-operation-cancelled = 操作がキャンセルされました。
 error-authentication = 認証エラー: {$message}
 error-authentication-cancelled = 認証がキャンセルされました
@@ -2121,6 +2124,10 @@ settings-font-family-label = フォント名
 settings-font-size-label = フォントサイズ
 settings-bookmarks-btn-add = 追加
 settings-bookmarks-cascade = 階層メニューで展開
+settings-bookmarks-alias = エイリアス:
+settings-bookmarks-alias-title = エイリアス
+settings-bookmarks-alias-invalid = 空白と \ / : は使えません。先頭に $ と ~ も使えません（64 文字まで）。アドレス欄で /名前 と打つと開きます。
+settings-bookmarks-alias-duplicate = 同じエイリアスが別の登録フォルダーにあります（大文字と小文字は区別しません）。
 
 # パターンマークのプリセット（#1487）
 dialog-settings-category-mark-presets = パターンマーク

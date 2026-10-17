@@ -1190,6 +1190,9 @@ error-unsupported-scheme = This scheme is not supported: {$scheme}
 error-unsupported-url = This URL cannot be opened: {$url}
 error-sharing-link-not-in-account = This shared link points to an item that is not in your Dropbox. Only links you created can be opened: {$url}
 error-sharing-link-no-children = Items under a sharing link cannot be addressed by name. Open the sharing link first, then pick the item from the listing: {$name}
+error-volume-label-not-found = No drive with the volume label "{$label}" was found.
+error-volume-label-ambiguous = Several drives have the volume label "{$label}" ({$roots}).
+error-alias-subpath-unsupported = The target of the alias "{$alias}" cannot take a sub path.
 error-operation-cancelled = Operation cancelled.
 error-authentication = Authentication error: {$message}
 error-authentication-cancelled = Authentication cancelled.
@@ -2132,6 +2135,10 @@ settings-font-family-label = Font Family
 settings-font-size-label = Font Size
 settings-bookmarks-btn-add = Add
 settings-bookmarks-cascade = Expand as cascading menu
+settings-bookmarks-alias = Alias:
+settings-bookmarks-alias-title = Alias
+settings-bookmarks-alias-invalid = Spaces and \ / : are not allowed, and an alias cannot start with $ or ~ (up to 64 characters). Type /name in the address bar to open it.
+settings-bookmarks-alias-duplicate = Another registered folder already uses this alias (case is ignored).
 
 # Pattern mark presets (#1487)
 dialog-settings-category-mark-presets = Pattern Marks

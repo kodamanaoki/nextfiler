@@ -78,7 +78,9 @@ const KNOWN_FOLDER_FLAGS: windows::Win32::UI::Shell::KNOWN_FOLDER_FLAG =
     windows::Win32::UI::Shell::KF_FLAG_DONT_VERIFY;
 
 /// 既知フォルダーの実パス（存在は確かめない）。解決できなければ `None`。
-fn known_folder_path(rfid: &windows::core::GUID) -> Option<PathBuf> {
+///
+/// 表の構築のほか、`/downloads` などの内蔵エイリアス（#1461）の解決にも使う。
+pub fn known_folder_path(rfid: &windows::core::GUID) -> Option<PathBuf> {
     use windows::Win32::UI::Shell::SHGetKnownFolderPath;
     // SAFETY: `rfid` は有効な KNOWNFOLDERID。成功時の PWSTR は CoTaskMemAlloc 確保で、
     //         文字列へ写した後に解放する。

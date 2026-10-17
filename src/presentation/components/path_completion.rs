@@ -87,6 +87,43 @@ fn is_absolute_local_parent(path: &Path) -> bool {
     }
 }
 
+/// 親の綴りがフォルダーエイリアス（`/名前\` `~\`、#1461）の形をしているか。登録一覧を
+/// 見ない文字の形だけの判定で、一覧を持たない入力欄の状態機械（ダイアログ側）が
+/// 「主窓へ列挙を頼む価値があるか」を決めるのに使う。展開できるかは主窓側が
+/// [`resolve_parent`] で決める。
+///
+/// `/$ラベル` は含めない——ラベルの照合はボリュームの列挙（ドライブへの問い合わせ）を伴い、
+/// 打鍵を引き金にしない。`//srv`（UNC 風）・`/` 単独も含めない。
+pub fn is_alias_parent_form(parent_text: &str) -> bool {
+    if parent_text.starts_with("~\\") || parent_text.starts_with("~/") {
+        return true;
+    }
+    let mut chars = parent_text.chars();
+    chars.next() == Some('/') && chars.next().is_some_and(|c| !matches!(c, '/' | '\\' | '$'))
+}
+
+/// 親の綴りを、子を列挙してよい場所へ解決する。[`parent_location`] に加えて、エイリアスの
+/// 親（[`is_alias_parent_form`]）は展開してから同じ判定に掛ける。
+///
+/// 候補の文字列は利用者の綴り（`/proj\名前`）のまま作るので（[`candidate_text`]）、展開は
+/// 列挙する場所を決めるためだけに使う。確定（Enter）でもう一度展開される。
+pub fn resolve_parent(
+    parent_text: &str,
+    sources: &impl crate::application::location_alias::AliasSources,
+) -> Option<VirtualPath> {
+    use crate::application::location_alias::{AliasOutcome, expand};
+    if let Some(location) = parent_location(parent_text) {
+        return Some(location);
+    }
+    if !is_alias_parent_form(parent_text) {
+        return None;
+    }
+    match expand(parent_text, sources).ok()? {
+        AliasOutcome::Expanded(path) => parent_location(&path),
+        AliasOutcome::NotAlias => None,
+    }
+}
+
 /// 列挙結果からフォルダー名の一覧を取り出す。
 ///
 /// 列挙には親を指す `..`（と `.`）が混ざるので名前で除く（実機で `C:\Windows\..` が候補に並び、
@@ -311,5 +348,42 @@ mod tests {
         assert_eq!(accept_text(r"C:\", "Users"), r"C:\Users\");
         assert_eq!(accept_text("C:/", "Users"), "C:/Users/");
         assert_eq!(accept_text("sftp://h/a/", "b"), "sftp://h/a/b/");
+    }
+
+    /// エイリアスの供給元。`proj` → `C:\p`、ホーム → `C:\Users\u`。ボリュームは列挙させない。
+    struct AliasFake;
+
+    impl crate::application::location_alias::AliasSources for AliasFake {
+        fn registered(&self) -> Vec<crate::domain::config::RegisteredFolder> {
+            let mut folder = crate::domain::config::RegisteredFolder::new(r"C:\p".to_string());
+            folder.alias = Some("proj".to_string());
+            vec![folder]
+        }
+        fn builtin(
+            &self,
+            folder: crate::application::location_alias::BuiltinFolder,
+        ) -> Option<String> {
+            (folder == crate::application::location_alias::BuiltinFolder::Home)
+                .then(|| r"C:\Users\u".to_string())
+        }
+        fn volumes(&self) -> Vec<crate::application::location_alias::Volume> {
+            panic!("打鍵の補完でボリュームを列挙してはいけない")
+        }
+    }
+
+    /// エイリアスの親（#1461）は展開した先を列挙の親にし、候補は利用者の綴りのまま継ぐ。
+    #[test]
+    fn alias_parent_resolves_to_the_expanded_location() {
+        use std::path::PathBuf;
+        let at = |text: &str| resolve_parent(text, &AliasFake).map(|l| l.to_fs_path());
+        assert_eq!(at(r"/proj\"), Some(PathBuf::from(r"C:\p")));
+        assert_eq!(at("/PROJ/sub/"), Some(PathBuf::from(r"C:\p\sub")));
+        assert_eq!(at("~/"), Some(PathBuf::from(r"C:\Users\u")));
+        // 通常の親はそのまま。展開できない・ラベル・UNC 風は補完しない。
+        assert_eq!(at(r"C:\"), Some(PathBuf::from(r"C:\")));
+        for text in [r"/nope\", "/", r"/$USB\", r"//srv\", r"~user\"] {
+            assert_eq!(at(text), None, "{text}");
+        }
+        assert_eq!(candidate_text(r"/proj\", "src"), r"/proj\src");
     }
 }
