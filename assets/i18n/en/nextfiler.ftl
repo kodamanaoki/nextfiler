@@ -2132,6 +2132,10 @@ settings-font-family-label = Font Family
 settings-font-size-label = Font Size
 settings-bookmarks-btn-add = Add
 settings-bookmarks-cascade = Expand as cascading menu
+settings-bookmarks-alias = Alias:
+settings-bookmarks-alias-title = Alias
+settings-bookmarks-alias-invalid = Spaces and \ / : are not allowed, and an alias cannot start with $ or ~ (up to 64 characters). Type /name in the address bar to open it.
+settings-bookmarks-alias-duplicate = Another registered folder already uses this alias (case is ignored).
 
 # Pattern mark presets (#1487)
 dialog-settings-category-mark-presets = Pattern Marks

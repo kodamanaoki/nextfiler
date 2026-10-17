@@ -1,20 +1,25 @@
+use std::cell::Cell;
 use std::sync::Arc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::UI::Controls::{EDITBALLOONTIP, EM_SHOWBALLOONTIP, TTI_WARNING};
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetDlgItem, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LBN_SELCHANGE,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, WINDOW_STYLE, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_VISIBLE, WS_VSCROLL,
+    ES_AUTOHSCROLL, GetDlgItem, LB_ADDSTRING, LB_DELETESTRING, LB_GETCURSEL, LB_INSERTSTRING,
+    LB_RESETCONTENT, LB_SETCURSEL, LBN_SELCHANGE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetWindowPos, SetWindowTextW, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
+use windows::core::HSTRING;
 
-use crate::application::registered_folder_manager::RegisteredFolderManager;
-use crate::domain::config::AppConfig as Config;
+use crate::application::registered_folder_manager::{AliasRejection, RegisteredFolderManager};
+use crate::domain::config::{AppConfig as Config, RegisteredFolder};
 use crate::presentation::dialogs::control_builder::{
     ControlBuilder, GroupMember, LIST_BOX_SELECTABLE,
 };
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::settings_dialog::category::executable_prefix::read_edit;
 
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
@@ -25,6 +30,12 @@ pub const ID_BM_BTN_DELETE: i32 = 702;
 pub const ID_BM_BTN_UP: i32 = 703;
 pub const ID_BM_BTN_DOWN: i32 = 704;
 pub const ID_BM_CASCADE: i32 = 705;
+pub const ID_BM_ALIAS_LABEL: i32 = 706;
+pub const ID_BM_ALIAS_EDIT: i32 = 707;
+
+/// EDIT の通知コード（winuser.h。`windows` crate は出していない）。
+const EN_CHANGE: u32 = 0x0300;
+const EN_KILLFOCUS: u32 = 0x0200;
 
 // `windows` crate はボタンのスタイル・メッセージ定数を出していないので、他のパネルと同じく
 // ここで定義する（値は winuser.h）。
@@ -56,14 +67,21 @@ const BM_BTN_DOWN_W: i32 = 40;
 const BM_CASCADE_Y: i32 = BM_BTN_Y + BM_BTN_H + 10;
 const BM_CASCADE_W: i32 = 320;
 const BM_CASCADE_H: i32 = 24;
+const BM_ALIAS_Y: i32 = BM_CASCADE_Y + BM_CASCADE_H + 8;
+const BM_ALIAS_H: i32 = 24;
+const BM_ALIAS_LABEL_W: i32 = 96;
+const BM_ALIAS_EDIT_X: i32 = BM_BTN_ADD_X + BM_ALIAS_LABEL_W + 8;
+const BM_ALIAS_EDIT_W: i32 = 200;
 
-const ALL_IDS: [i32; 6] = [
+const ALL_IDS: [i32; 8] = [
     ID_BM_LISTBOX,
     ID_BM_BTN_ADD,
     ID_BM_BTN_DELETE,
     ID_BM_BTN_UP,
     ID_BM_BTN_DOWN,
     ID_BM_CASCADE,
+    ID_BM_ALIAS_LABEL,
+    ID_BM_ALIAS_EDIT,
 ];
 
 /// 登録フォルダー（ブックマーク）カテゴリのパネル。
@@ -75,6 +93,14 @@ pub struct BookmarkPanel {
     container: HWND,
     listbox: HWND,
     cascade_check: HWND,
+    alias_edit: HWND,
+    /// エイリアス欄が今どの行を映しているか（#1461）。反映先は**この行**で、リストの
+    /// 現在選択ではない——別の行をクリックしたとき、エディットのフォーカス喪失と
+    /// リストの選択変更のどちらが先に届くかに依らないようにする。
+    alias_row: Cell<Option<usize>>,
+    /// エイリアス欄をプログラムで書き換えている最中か。その `EN_CHANGE` は反映しない
+    /// （フォーカス喪失は別の行のクリックの途中で届くので、そこからリストを書き換えない）。
+    writing_alias: Cell<bool>,
     manager: Arc<RegisteredFolderManager>,
 }
 
@@ -133,16 +159,84 @@ pub fn create(
         .id(ID_BM_CASCADE)
         .build()?;
 
-    sync_cascade_check(listbox, cascade_check, &manager);
+    ControlBuilder::new(parent, dpi)
+        .text(&crate::fl!("settings-bookmarks-alias"))
+        .rect(BM_BTN_ADD_X, BM_ALIAS_Y + 4, BM_ALIAS_LABEL_W, BM_ALIAS_H)
+        .id(ID_BM_ALIAS_LABEL)
+        .build()?;
+    let alias_edit = ControlBuilder::new(parent, dpi)
+        .class(windows::core::w!("EDIT"))
+        .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
+        .rect(BM_ALIAS_EDIT_X, BM_ALIAS_Y, BM_ALIAS_EDIT_W, BM_ALIAS_H)
+        .id(ID_BM_ALIAS_EDIT)
+        .build()?;
 
     DialogHelper::apply_font_to_controls(parent, &ALL_IDS, h_font);
 
-    Ok(Box::new(BookmarkPanel {
+    let panel = BookmarkPanel {
         container: parent,
         listbox,
         cascade_check,
+        alias_edit,
+        alias_row: Cell::new(None),
+        writing_alias: Cell::new(false),
         manager,
-    }))
+    };
+    panel.sync_selection();
+    Ok(Box::new(panel))
+}
+
+impl BookmarkPanel {
+    /// 選択行に合わせてチェックとエイリアス欄を揃える。選択・追加・削除・上下移動のあとは
+    /// 必ずここへ集約して呼ぶ（#1359 / #1461）。
+    fn sync_selection(&self) {
+        sync_cascade_check(self.listbox, self.cascade_check, &self.manager);
+        let row = selected_index(self.listbox).filter(|&i| i < self.manager.get().len());
+        self.alias_row.set(row);
+        self.show_stored_alias();
+        unsafe {
+            let _ = EnableWindow(self.alias_edit, row.is_some());
+        }
+    }
+
+    /// エイリアス欄へ、映している行に保存されている値を書く（無ければ空）。
+    fn show_stored_alias(&self) {
+        let stored = self
+            .alias_row
+            .get()
+            .and_then(|i| self.manager.get().get(i).and_then(|f| f.alias.clone()))
+            .unwrap_or_default();
+        if read_edit(self.alias_edit) != stored {
+            self.writing_alias.set(true);
+            unsafe {
+                let _ = SetWindowTextW(self.alias_edit, &HSTRING::from(stored.as_str()));
+            }
+            self.writing_alias.set(false);
+        }
+    }
+
+    /// 打鍵ごとに（`EN_CHANGE`）、映している行へエイリアスを反映する。
+    ///
+    /// 使えない綴り・重複は保存せずバルーンで知らせる（直前の有効な値が残る）。フォーカスを
+    /// 外したときに欄を保存値へ戻すので（[`Self::show_stored_alias`]）、画面に残るのは常に
+    /// 保存された値。リストの表示（` /alias`）も反映できたときだけその行を書き換える。
+    fn commit_alias(&self) {
+        if self.writing_alias.get() {
+            return;
+        }
+        let Some(row) = self.alias_row.get() else {
+            return;
+        };
+        let text = read_edit(self.alias_edit);
+        match self.manager.set_alias(row, Some(text)) {
+            Ok(()) => {
+                if let Some(folder) = self.manager.get().get(row) {
+                    replace_row(self.listbox, row, &list_label(folder));
+                }
+            }
+            Err(rejection) => show_alias_balloon(self.alias_edit, rejection),
+        }
+    }
 }
 
 impl SettingsPanel for BookmarkPanel {
@@ -192,6 +286,26 @@ impl SettingsPanel for BookmarkPanel {
                 s(BM_CASCADE_H, dpi),
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            if let Ok(label) = GetDlgItem(Some(self.container), ID_BM_ALIAS_LABEL) {
+                let _ = SetWindowPos(
+                    label,
+                    None,
+                    s(BM_BTN_ADD_X, dpi),
+                    s(BM_ALIAS_Y + 4, dpi),
+                    s(BM_ALIAS_LABEL_W, dpi),
+                    s(BM_ALIAS_H, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = SetWindowPos(
+                self.alias_edit,
+                None,
+                s(BM_ALIAS_EDIT_X, dpi),
+                s(BM_ALIAS_Y, dpi),
+                s(BM_ALIAS_EDIT_W, dpi),
+                s(BM_ALIAS_H, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
     }
 
@@ -208,33 +322,42 @@ impl SettingsPanel for BookmarkPanel {
         match id {
             ID_BM_LISTBOX => {
                 if code == LBN_SELCHANGE {
-                    sync_cascade_check(listbox, check, manager);
+                    self.sync_selection();
                 }
                 true
             }
             ID_BM_BTN_ADD => {
                 handle_add(window, listbox, manager);
-                sync_cascade_check(listbox, check, manager);
+                self.sync_selection();
                 true
             }
             ID_BM_BTN_DELETE => {
                 handle_delete(listbox, manager);
-                sync_cascade_check(listbox, check, manager);
+                self.sync_selection();
                 true
             }
             ID_BM_BTN_UP => {
                 handle_move_up(listbox, manager);
-                sync_cascade_check(listbox, check, manager);
+                self.sync_selection();
                 true
             }
             ID_BM_BTN_DOWN => {
                 handle_move_down(listbox, manager);
-                sync_cascade_check(listbox, check, manager);
+                self.sync_selection();
                 true
             }
             ID_BM_CASCADE => {
                 if code == BN_CLICKED {
                     handle_cascade_toggle(listbox, check, manager);
+                }
+                true
+            }
+            ID_BM_ALIAS_EDIT => {
+                match code {
+                    EN_CHANGE => self.commit_alias(),
+                    // 反映できなかった打鍵を画面に残さない（保存値へ戻す）。リストには触らない。
+                    EN_KILLFOCUS => self.show_stored_alias(),
+                    _ => {}
                 }
                 true
             }
@@ -249,11 +372,10 @@ fn populate(listbox: HWND, manager: &RegisteredFolderManager) {
         let _ = SendMessageW(listbox, LB_RESETCONTENT, None, None);
     }
     for folder in manager.get() {
-        let mut name = folder.label.unwrap_or(folder.path);
-        if folder.cascade {
-            name.push_str(CASCADE_MARK);
-        }
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide: Vec<u16> = list_label(&folder)
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         unsafe {
             let _ = SendMessageW(
                 listbox,
@@ -262,6 +384,60 @@ fn populate(listbox: HWND, manager: &RegisteredFolderManager) {
                 Some(LPARAM(wide.as_ptr() as isize)),
             );
         }
+    }
+}
+
+/// 一覧の 1 行の表示。ラベル（無ければパス）に、エイリアス（` /alias`、#1461）と
+/// 展開の印（#1359）を添える。
+fn list_label(folder: &RegisteredFolder) -> String {
+    let mut name = folder.label.clone().unwrap_or_else(|| folder.path.clone());
+    if let Some(alias) = &folder.alias {
+        name.push_str("  /");
+        name.push_str(alias);
+    }
+    if folder.cascade {
+        name.push_str(CASCADE_MARK);
+    }
+    name
+}
+
+/// `row` 行の文字列だけを差し替え、選択を保つ（全体を作り直すとスクロール位置まで戻る）。
+fn replace_row(listbox: HWND, row: usize, text: &str) {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = SendMessageW(listbox, LB_DELETESTRING, Some(WPARAM(row)), None);
+        let _ = SendMessageW(
+            listbox,
+            LB_INSERTSTRING,
+            Some(WPARAM(row)),
+            Some(LPARAM(wide.as_ptr() as isize)),
+        );
+        let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(row)), None);
+    }
+}
+
+/// エイリアス欄に、受け付けなかった理由をバルーンで出す。フォーカスを動かさない
+/// （打鍵中に出るので、そのまま打ち直せる）。
+fn show_alias_balloon(edit: HWND, rejection: AliasRejection) {
+    let title = HSTRING::from(crate::fl!("settings-bookmarks-alias-title"));
+    let text = HSTRING::from(match rejection {
+        AliasRejection::Invalid => crate::fl!("settings-bookmarks-alias-invalid"),
+        AliasRejection::Duplicate => crate::fl!("settings-bookmarks-alias-duplicate"),
+    });
+    let tip = EDITBALLOONTIP {
+        cbStruct: std::mem::size_of::<EDITBALLOONTIP>() as u32,
+        pszTitle: windows::core::PCWSTR(title.as_ptr()),
+        pszText: windows::core::PCWSTR(text.as_ptr()),
+        ttiIcon: TTI_WARNING,
+    };
+    // SAFETY: `tip` と文字列は送信が戻るまで生きている（同期送信）。
+    unsafe {
+        let _ = SendMessageW(
+            edit,
+            EM_SHOWBALLOONTIP,
+            None,
+            Some(LPARAM(&tip as *const EDITBALLOONTIP as isize)),
+        );
     }
 }
 
@@ -361,5 +537,21 @@ fn handle_move_down(listbox: HWND, manager: &RegisteredFolderManager) {
         unsafe {
             let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(idx + 1)), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_label_shows_alias_before_the_cascade_mark() {
+        let mut folder = RegisteredFolder::new("C:/work".to_string());
+        assert_eq!(list_label(&folder), "C:/work");
+        folder.alias = Some("w".to_string());
+        assert_eq!(list_label(&folder), "C:/work  /w");
+        folder.label = Some("Work".to_string());
+        folder.cascade = true;
+        assert_eq!(list_label(&folder), format!("Work  /w{CASCADE_MARK}"));
     }
 }
