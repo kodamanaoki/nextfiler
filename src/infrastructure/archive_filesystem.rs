@@ -525,6 +525,9 @@ mod tests {
         assert!(fs.exists(Path::new("any/path")));
     }
 
+    /// editor を持たない provider（ZIP 以外の形式）の書庫は読み取り専用のまま
+    /// （`as_writable` / `as_compressible` が `None`）であることを守る。ZIP の書き込み可は
+    /// `archive_filesystem/writable.rs` 側のテストが見る。
     #[test]
     fn test_read_only_operations_return_none() {
         let provider = Arc::new(MockArchiveProvider);

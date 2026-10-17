@@ -2811,7 +2811,8 @@ impl FileJob for CopyJob {
                     //
                     // 書庫から外へのコピーは利用者が明示的に始めた経路なので鍵を尋ねてよい
                     // （#2187）。ネイティブ転送腕（上の `use_native_transfer` 側）には渡さない
-                    // ——あちらは `as_writable()` を要求し、書庫はそこを持たないので通らない。
+                    // ——あちらは `as_writable()` を要求する。書庫（ZIP）は #1477 で書けるようになったが
+                    // `supports_native_transfer = false` なので、ネイティブ転送腕へは来ない。
                     let password_source = ctx.archive_password.map(|store| {
                         crate::application::archive_password::JobArchivePassword::new(store, ctx.ui)
                     });
@@ -3334,8 +3335,8 @@ impl FileJob for MoveJob {
                     let name_by_path: std::collections::HashMap<PathBuf, String> =
                         paths.iter().cloned().zip(names.iter().cloned()).collect();
                     // 書庫からの移動は利用者が明示的に始めた経路なので鍵を尋ねてよい（#2187）。
-                    // 今日 UI は書庫からの移動を弾く（`sources_writable_or_warn`）のでここへは
-                    // 到達しないが、Copy と対の同じ行なので揃える。
+                    // 書庫（ZIP, #1477）からの移動はここへ来る（出所を消せるのは書庫が書き込み可の
+                    // ときだけで、`sources_writable_or_warn` が先に弾く）。Copy と対の同じ行なので揃える。
                     let password_source = ctx.archive_password.map(|store| {
                         crate::application::archive_password::JobArchivePassword::new(store, ctx.ui)
                     });

@@ -6864,7 +6864,7 @@ impl FileOperationController {
     /// 解決済みの貼り付け先へ、可否を判定してから転送を投入する（#873 / #1501）。
     ///
     /// 3 経路（`CF_HDROP` / 自前の仮想データ / FileGroupDescriptor）で共通の後半部分。宛先は
-    /// 書き込み可能な FS であればクラウドでもよい（外部ドロップと同条件。読み取り専用のアーカイブ／
+    /// 書き込み可能な FS であればクラウドでもよい（外部ドロップと同条件。読み取り専用のアーカイブ（ネストした書庫・ZIP 以外）／
     /// 疑似 FS は `evaluate_drop` が `DestReadOnly` で弾く）。投入できたら `JobId` を返す。
     /// `tag_keys` は貼り付け元の出所キーの表（タグ追従 #1319 のキー導出用, #2069）。
     /// `CF_HDROP` / FileGroupDescriptor はローカル物理パスなので `source_keys(None, …)`、
@@ -7420,7 +7420,7 @@ impl FileOperationController {
     /// 開いていることがあり、パスだけ背面タブ・FS はアクティブタブ、という組で転送すると
     /// まったく別の場所へ書く。
     ///
-    /// 弾くのは検索結果（#482）だけで足りる。読み取り専用の宛先（アーカイブ）と疑似ルートの
+    /// 弾くのは検索結果（#482）だけで足りる。読み取り専用の宛先（ネストした書庫・ZIP 以外の書庫）と疑似ルートの
     /// 合成リスティング（`drives://` / `cloud://` / `pinned://` / `onedrive-root://` /
     /// `home://` …）は、いずれも FS が `as_writable()` を持たないので `evaluate_drop` が
     /// `DestReadOnly` で弾く＝既存の門番に委ねられる。検索結果だけは
@@ -8870,7 +8870,7 @@ impl FileOperationController {
         let sources = Self::same_fs_sources(&items, &src_fs);
 
         // 既定の展開先は**書庫ファイルが置かれているフォルダー**。カレント（書庫の中）は
-        // 読み取り専用なので初期値にできない。入れ子の書庫でも実体のある一番外側まで戻る。
+        // 初期値にできない（ZIP 以外・ネストした書庫は読み取り専用、ZIP でも展開先の既定ではない）。入れ子の書庫でも実体のある一番外側まで戻る。
         let initial_dest = current
             .outermost_physical_path()
             .and_then(|p| p.parent())
@@ -9173,9 +9173,9 @@ impl FileOperationController {
     /// `WM_COMMAND` を直接投げるためそこを通らない（分割・結合の [`Self::can_write_to_current`]
     /// と同じ関係）。
     ///
-    /// 判定は `as_writable()` の有無だけで、「アーカイブかどうか」は**見ない**。書庫への直接
-    /// 書き込み（#1477）が入って `ArchiveFileSystem::as_writable()` が `Some` を返すようになれば、
-    /// ここは何も変えずに通るようになる。
+    /// 判定は `as_writable()` の有無だけで、「アーカイブかどうか」は**見ない**。#1477 で ZIP
+    /// （物理書庫）が書き込み可能になり（`ArchiveFileSystem::as_writable()` が `Some`）、ここは
+    /// 何も変えずに自動で開いた。ネストした書庫と ZIP 以外は従来どおり弾かれる。
     pub(in crate::presentation::windows::window_state) fn writable_or_warn(
         state: &mut WindowState,
         fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
