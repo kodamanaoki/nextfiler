@@ -12,25 +12,31 @@
 ```text
 Application  JobManager (job_manager.rs)
                ├── JobId 採番 / submit()（レーンで振り分け）
-               ├── Exclusive レーン: Dispatcher（投入順の待ち行列 1 本・資源キーの予約で並走を決める。既定は直列）
+               ├── Exclusive レーン: Dispatcher（投入口は channel の Sender<Submission> だけ。待ち行列は Dispatcher 自身の
+               │     queue: VecDeque<Pending> 1 本で、資源キーの予約で並走を決める。既定は直列）
                ├── Concurrent レーン: ジョブごとに spawn（無制限・並列実行）
-               ├── cancellation_tokens: HashMap<JobId, Arc<AtomicBool>>
-               └── registry: HashMap<JobId, JobEntry>（状態 / レーン / op_type / 投入時刻）
+               ├── cancellation_tokens: CancellationTokenStore（JobId → Arc<AtomicBool>。Dispatcher と共有）
+               └── registry: JobRegistry（JobId → JobEntry: 状態 / レーン / op_type / 投入時刻。Dispatcher と共有）
                         └── list_jobs() -> Vec<JobDescriptor>（未完了ジョブを投入順に列挙）
                         │ holds / executes
              FileJob (trait, job_manager/jobs.rs)
                ├── lane() -> JobLane { Exclusive | Concurrent }
                ├── resource_keys() -> Vec<ResourceKey>（既定 All。Copy/Move/Duplicate/Compress/Extract が宣言）
-               ├── [Exclusive] CreateDirJob / CreateFileJob / CreateShortcutsJob / CreateFilesFromTemplateJob
-               ├── [Exclusive] RenameJob / BatchRenameJob / ChangeAttributesJob
-               ├── [Exclusive] DeleteJob / RestoreItemsJob
+               │   （一覧は `impl FileJob for` の実装を数えたもの。網羅は各 `impl` と `file_op::*` の宣言を正典とする）
+               ├── [Exclusive] CreateDirJob / CreateDirsJob / CreateFileJob / CreateFromTemplateJob / CreateFilesFromTemplateJob
+               ├── [Exclusive] CreateShortcutsJob / CreateLinksJob / UndoLinksJob
+               ├── [Exclusive] RenameJob / BatchRenameJob / ChangeAttributesJob / UnblockJob
+               ├── [Exclusive] DeleteJob / RestoreItemsJob / RestoreAllItemsJob
                ├── [Exclusive] CopyJob / MoveJob / DuplicateJob
-               ├── [Exclusive] CompressJob / ExtractJob / UpdateTimestampsJob
+               ├── [Exclusive] CompressJob / ExtractJob / SplitFileJob / JoinFilesJob
+               ├── [Exclusive] UpdateTimestampsJob / CreateChecksumJob / ConvertTextJob
                ├── [Exclusive] SyncApplyJob
                ├── [Concurrent] ListDirectoryJob / TreeExpansionJob
-               ├── [Concurrent] RoleResolveJob / SortJob / PreviewJob
+               ├── [Concurrent] RoleResolveJob / MetadataScanJob / SortJob / PreviewJob / InfoMetadataJob
                ├── [Concurrent] ShortcutResolveJob / DuplicateNameResolveJob
-               └── [Concurrent] ApplyViewPropsJob / SyncScanJob / FileHashJob / FolderSizeJob
+               ├── [Concurrent] ApplyViewPropsJob / SyncScanJob / FileHashJob / FolderSizeJob
+               ├── [Concurrent] DuplicateScanJob / VerifyChecksumJob / ContentCompareJob / AnalyzeTextJob
+               └── [Concurrent] FilteredDeleteScanJob / ExportListJob / CopyDirTreeJob / DiffFetchJob / EditWriteBackJob
 ```
 
 ## 実行レーン（#445）
@@ -42,12 +48,12 @@ Application  JobManager (job_manager.rs)
 | `Exclusive`（既定） | 投入順の待ち行列を `Dispatcher` が捌く。**既定は 1 件ずつ直列**。並列化（`[file_operations] parallel_transfers`, #1475）を選ぶと、`resource_keys` の交わらないジョブどうしだけが並走し、交わるジョブは投入順のまま | ファイル操作全般（コピー/移動/削除/作成/リネーム/一括リネーム/属性/圧縮/展開/分割/結合/同期の実行など）。クラウドストレージで時間がかかり得るため既定は全て直列。 |
 | `Concurrent` | ジョブごとに `thread::spawn`（**無制限・並列**） | 読み取り系（一覧取得・ツリー展開・ロール解決・並べ替え計算・プレビュー生成・ショートカット解決）と、読み取り主体で他のファイル操作をブロックすべきでない走査（ビュー設定のサブツリー適用・フォルダー同期の走査）。 |
 
-`Concurrent` を返すジョブは以下のとおり。
+`Concurrent` を返すジョブは以下のとおり（2026-10 時点で 22 種。増減したらこの表も直す）。
 
 | ジョブ | `op_type` | 導入 |
 | --- | --- | --- |
 | `ListDirectoryJob` | `LIST_DIR` | #451 |
-| `TreeExpansionJob` | `TREE_EXPAND` | #452（宛先は `ExpansionTarget`。ツリー展開とパンくずのシェブロンフライアウト #825 が共用） |
+| `TreeExpansionJob` | `TREE_EXPAND` | #452（宛先は `ExpansionTarget`（6 種）。ツリー展開・パンくずのシェブロンフライアウト #825・プレビューの隣フォルダー探し #1408・パス補完 #1377 / #2317・カスケード宛先メニュー #1359 が共用） |
 | `RoleResolveJob` | `ROLE_RESOLVE` | #477 |
 | `ApplyViewPropsJob` | `APPLY_VIEW_PROPS` | #485 |
 | `SortJob` | `SORT` | #540 |
@@ -59,6 +65,15 @@ Application  JobManager (job_manager.rs)
 | `FolderSizeJob` | `FOLDER_SIZE` | #39 |
 | `DuplicateScanJob` | `FIND_DUPLICATES` | #879 |
 | `VerifyChecksumJob` | `VERIFY_CHECKSUMS` | #1391 |
+| `MetadataScanJob` | `METADATA_SCAN` | #1385（メタデータ列・条件のための全件走査） |
+| `InfoMetadataJob` | `INFO_METADATA` | #1507（詳細タブ） |
+| `FilteredDeleteScanJob` | `COLLECT_FILTERED_DELETE` | #2240（条件付き削除の確認前走査） |
+| `ExportListJob` | `EXPORT_LIST` | #1366（一覧の CSV/TSV エクスポート） |
+| `CopyDirTreeJob` | `COPY_DIR_TREE` | #1365（フォルダー構造のコピー） |
+| `ContentCompareJob` | `COMPARE_CONTENT` | #1349（フォルダー比較マークの内容比較） |
+| `DiffFetchJob` | `FETCH_FOR_DIFF` / `FETCH_FOR_EDIT` | #1382 / #1458（リモートのファイルを一時ファイルへ取得。取得の目的で `op_type` が変わる） |
+| `EditWriteBackJob` | `EDIT_WRITE_BACK` | #1458（リモート編集の書き戻し） |
+| `AnalyzeTextJob` | `ANALYZE_TEXT` | #1369（文字コード・改行コードの判定） |
 
 **進捗ダイアログを出すかはレーンではなく `op_type` で決まる。** どちら扱いかは `op_type` 定数と同じ
 入力から `define_file_ops!` が宣言する `file_op::CompletionRoute` が正典で、
@@ -67,9 +82,9 @@ Application  JobManager (job_manager.rs)
 
 | `CompletionRoute` | 扱い | 該当 `op_type` |
 | --- | --- | --- |
-| `Dedicated` | 汎用の完了経路（進捗ダイアログ・processing カウント・全ペイン再列挙）から除外し、結果データは専用の `AppMessage` バリアントが運ぶ | `LIST_DIR` / `TREE_EXPAND` / `ROLE_RESOLVE` / `SORT` / `PREVIEW` / `RESOLVE_SHORTCUT` / `RESOLVE_DUPLICATE_NAME` / `FOLDER_SIZE` |
-| `Generic` | 汎用の完了経路に載せる | 上記以外（書き込み系全般 ＋ `APPLY_VIEW_PROPS` / `SYNC_SCAN`） |
-| `GenericNoRefresh` | 汎用の完了経路に載せるが、**再列挙（`refresh_ui_after_op`）だけ飛ばす**。進捗ダイアログ・processing カウント・エラー通知は `Generic` と同じ | `HASH_FILES` / `FIND_DUPLICATES` |
+| `Dedicated` | 汎用の完了経路（進捗ダイアログ・processing カウント・全ペイン再列挙）から除外し、結果データは専用の `AppMessage` バリアントが運ぶ | `LIST_DIR` / `TREE_EXPAND` / `ROLE_RESOLVE` / `METADATA_SCAN` / `SORT` / `PREVIEW` / `INFO_METADATA` / `RESOLVE_SHORTCUT` / `RESOLVE_DUPLICATE_NAME` / `FOLDER_SIZE` |
+| `Generic` | 汎用の完了経路に載せる | 上記以外（書き込み系全般 ＋ `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `EDIT_WRITE_BACK`） |
+| `GenericNoRefresh` | 汎用の完了経路に載せるが、**再列挙（`refresh_ui_after_op`）だけ飛ばす**。進捗ダイアログ・processing カウント・エラー通知は `Generic` と同じ | `HASH_FILES` / `FIND_DUPLICATES` / `VERIFY_CHECKSUMS` / `COLLECT_FILTERED_DELETE` / `EXPORT_LIST` / `COPY_DIR_TREE` / `COMPARE_CONTENT` / `FETCH_FOR_DIFF` / `FETCH_FOR_EDIT` / `ANALYZE_TEXT` |
 
 `Dedicated` にする理由は 2 つある。完了で再列挙すると読み取り系ジョブが再投入されて無限ループになる
 こと（#477 で `ROLE_RESOLVE` の漏れによりフリッカが発生した）、そしてループにならなくても背景ソートは
@@ -109,7 +124,8 @@ Concurrent レーンでも `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `HASH_FILES` / `FI
 `Job` へ切り替えて件数バーと残り時間を出す。速度推定は `Calculating` のあいだサンプルを積まないので、
 分母が判明した瞬間に「それまでに進んだぶん」を一気に足した初速の跳ねは起きない。
 
-`HASH_FILES` / `FIND_DUPLICATES` が `GenericNoRefresh` なのは、**読み取るだけで何も変えない**ため。
+`HASH_FILES` / `FIND_DUPLICATES`（と、同じ理由で表に挙げた他の `GenericNoRefresh`）が `GenericNoRefresh` なのは、
+**読み取るだけで何も変えない**（一時ファイルや新しい出力ファイルを作るだけで、表示中の実体は変わらない）ため。
 なお `FIND_DUPLICATES` の結果ダイアログから削除へ進んだ場合は、別途 `DELETE_ITEMS` が投入される
 （そちらは当然 `Generic` として再列挙する）。完了で再列挙しても
 新しい情報は 1 つも得られないのに、両ペインの選択状態が揺れ、クラウド FS では不要な一覧 API を叩く。
@@ -132,7 +148,7 @@ Concurrent レーンでも `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `HASH_FILES` / `FI
 
 | 種類 | 対象 | 解決 |
 | --- | --- | --- |
-| `Volume` | ローカルボリューム・書庫内 | ネットワーク判定が先（`is_network_path`）。ネットワークでなければボリューム GUID（`GetVolumeNameForVolumeMountPointW`）。ドライブレターでは代用しない。書庫内パスは**書庫ファイルが載っているボリューム**のキーになる（`ArchiveFileSystem::resource_key`。引数のパスは見ない） |
+| `Volume` | ローカルボリューム・書庫内 | ネットワーク判定が先（`is_network_path`）。ネットワークでなければボリューム GUID（`GetVolumeNameForVolumeMountPointW`）。ドライブレターでは代用しない。ただし `subst` ドライブはボリュームのマウントポイントではなく GUID が引けないので、`QueryDosDeviceW` で実体のパスへ読み替えてから解き直す（`resource_key.rs` の `subst_target`。入れ子は `MAX_SUBST_HOPS` まで）。書庫内パスは**書庫ファイルが載っているボリューム**のキーになる（`ArchiveFileSystem::resource_key`。引数のパスは見ない） |
 | `Share` | ネットワーク共有 | ネットワークなら UNC へ正規化（割り当て済みドライブは `WNetGetUniversalNameW` / `WNetGetConnectionW`）してから `\\server\share` を取る |
 | `Instance` | クラウド / 接続型 FS（`FileSystem::resource_key` の既定 `None`） | 委譲ラッパーを剥がした基底 FS インスタンス（＝アカウント）の番地（`resource_key_of`。`is_same_filesystem` と同じ取り方） |
 | `All` | 解決に失敗した、または宣言しない FS の既定値 | 他のあらゆるキー（`All` 自身も含む）と競合する。安全側（＝常に直列化される）へ倒す |
@@ -185,7 +201,9 @@ pub struct JobContext<'a> {
     pub progress: &'a (dyn Fn(ProgressInfo) + Send + Sync),  // 進捗コールバック
     pub cancellation_token: &'a AtomicBool,                  // キャンセルトークン
     pub ui: &'a dyn JobUiDelegate,                           // 上書き競合などの UI 委譲先（#446）
+    pub archive_password: Option<&'a ArchivePassword>,       // 暗号化書庫の鍵の預かり所（#1397 / #2187。None は鍵を尋ねない経路）
     pub transfer_undo: RefCell<Option<TransferUndoInfo>>,    // copy/move が実宛先を書き戻す枠（#560）
+    pub transfer_report: RefCell<Option<TransferReport>>,    // 運ばれなかった項目の記録枠（#1904）
 }
 ```
 
@@ -310,7 +328,8 @@ pub struct JobContext<'a> {
 呼ぶのはそのため（#1764。`copy_items_partial` / #1720 と同型）。既定実装が `delete_items` へ
 委譲するので、部分成功を返せる FS だけが override すればよい。
 
-`TransferUndoInfo` の 4 つの枠は役割が違う。
+`TransferUndoInfo` の主な枠は役割が違う（実体は 14 フィールド前後で、ここは削除の判断に関わるものを挙げる。
+網羅は `TransferUndoInfo` の定義を正典とする）。
 
 | 枠 | 意味 |
 | --- | --- |
@@ -459,6 +478,8 @@ KIO の `AskUserActionInterface` / `JobUiDelegate` に相当する。
 ```rust
 pub trait JobUiDelegate: Send + Sync {
     fn ask_overwrite(&self, conflict: &ConflictInfo, multiple: bool) -> OverwriteChoice;
+    /// 暗号化書庫のパスワード（#1397）。None は利用者の中断。既定は尋ねずに中断
+    fn ask_archive_password(&self, archive_name: &str, retry: bool) -> Option<String> { None }
 }
 ```
 
@@ -466,8 +487,10 @@ pub trait JobUiDelegate: Send + Sync {
   `ConflictSide`（サイズ・更新日時・ディレクトリか）を運ぶ。ダイアログはこれを並べて新しい方 / 大きい方を
   示す。FS によって取れない値があるためどのフィールドも `Option` で、取れなかった行は空のまま出す。
   宛先側は競合検出の往復で既に取れており、コピー元側だけが 1 往復増えるが、走るのは
-  **実際にユーザーへ尋ねるときだけ**である（`ConflictResolver::will_ask()` が偽、つまり
-  「すべて〜」が確定した後は収集ごと省き、`ConflictInfo::named()` を渡す）。ここを省かないと、
+  **材料が要るときだけ**である（`ConflictResolver::needs_conflict_info()`（`domain/job_ui.rs`）が偽、つまり
+  「すべて〜」が確定した後や、名前を見ずに答えが決まる無人モードの方針では収集ごと省き、`ConflictInfo::named()` を渡す）。
+  **「尋ねるか」ではない**（#1448）: 無人モードの「新しい方を残す」（`KeepNewer`）は delegate へ尋ねないが、両側の
+  更新日時を比べるので材料は要る。ここを省かないと、
   多数選択の一括コピーで件数ぶんの往復を無駄に払う。
 - **更新日時の許容誤差は `ConflictResolver` が刻む**（#1485）: `ConflictInfo::timestamp_tolerance`
   は「新しい」の印を付ける幅で、設定から来る。競合を作るのは FS 実装（クラウド / WebDAV / S3 /
@@ -525,8 +548,8 @@ let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // 未完了ジョブを
   （空リスト等で未投入の場合は `None`）。
 - `submit()` は `JobId` を採番し、`registry` に `JobEntry`（`Queued` ＋ レーン・`op_type`・投入時刻）と
   `cancellation_tokens` にトークンを登録した上で、
-  ジョブの `lane()` に応じてディスパッチャの待ち行列へ送る（`DispatchMsg::Submit`）／Concurrent
-  スレッドを spawn する。
+  ジョブの `lane()` に応じてディスパッチャへ送る（`Submission`。ディスパッチャが資源キーを解いて
+  `Pending` として待ち行列 `queue` の末尾へ積む）／Concurrent スレッドを spawn する。
   **記述子の材料が採れるのはここだけ**で、この後ジョブ本体は channel か spawn したスレッドへ渡る。
 - 各レーンは受信したジョブを `Queued` → `Running` と状態遷移させながら `execute()` し、完了時に
   `FileOperationNotifier` で UI スレッドへ通知する。Exclusive はディスパッチャが走り出せるジョブ

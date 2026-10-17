@@ -29,12 +29,25 @@ pub trait WatchableFileSystem: Send + Sync {
         events: Option<Arc<Mutex<Vec<FsEvent>>>>,
         debounce: Duration,
     ) -> Result<Box<dyn DirectoryWatch>, AppError>;
+
+    /// 再帰（`bWatchSubtree` 相当）の監視（#2250）。契約は `watch` と同じで、`events` の名前だけが
+    /// 監視ルートからの相対パスになる。既定は `Err(AppError::Unsupported)`。
+    fn watch_subtree(
+        &self,
+        path: &Path,
+        on_change: Box<dyn Fn() + Send + 'static>,
+        events: Option<Arc<Mutex<Vec<FsEvent>>>>,
+        debounce: Duration,
+    ) -> Result<Box<dyn DirectoryWatch>, AppError> { Err(AppError::Unsupported) }
 }
 
 /// 稼働中の監視ハンドル。`Drop` で停止を要求し、後始末は背景で完遂する（非ブロッキング, #1214）。
 pub trait DirectoryWatch: Send {
     /// 監視が実際に張られる（arming 完了）まで待つ観測点 (#1155)。
     fn wait_until_armed(&self, timeout: Duration) -> bool;
+
+    /// 監視がまだ動いているか（#2250）。既定は `true`（止まり方を持たない実装）。
+    fn is_alive(&self) -> bool { true }
 }
 ```
 
@@ -48,6 +61,13 @@ pub trait DirectoryWatch: Send {
   表示フォルダー自身の消失を検知する親ディレクトリ監視 #552 で、受信側は存在確認のきっかけに使う）。
 - `Err` を返すのは、監視を開始できないことが**その場で判る**場合（未対応 FS・資源枯渇等）のみ。
   呼び出し側は監視なしへフォールバックする。
+- `watch_subtree`（#2250）: 再帰監視。`watch` と契約は同じで、`events` が運ぶ名前だけが**監視ルートからの
+  相対パス**（`\` 区切り）になる。既定は `Err(AppError::Unsupported)` で、ローカル実装だけが応じる。使うのは
+  検索結果一覧の追従（[4.4](#44-検索結果一覧の追従2250)）。
+- `is_alive`（#2250）: 監視がまだ動いているかを返す。ローカル実装は監視中のフォルダー自身が消えると
+  監視を畳んで終わる（#572）。表示フォルダーならペインが祖先へ移る（#552）ので問題にならないが、検索の
+  起点にはその仕組みが無く、「同じ起点なら張り替えない」ガードが止まった監視を持ち続けてしまう。張り替えの
+  判定がここで生死を見て、止まっていれば張り直す。既定は `true`。
 - **`watch()` はブロックしない（#1214）。** 唯一の呼び出し元は UI スレッドで、ネットワークドライブでは
   ハンドルのオープンが数十秒返らないことがあるため、時間のかかる手続きは実装側が背景スレッドへ逃がす。
   対象を開けない（実体のないパス・アクセス不可）失敗は `Err` ではなく `wait_until_armed()` の `false`
@@ -69,7 +89,8 @@ Microsoft Graph delta query / Dropbox longpoll+cursor / Google Drive changes API
 ## 2. DirectoryWatcher
 
 `src/infrastructure/directory_watcher.rs`。上記ケイパビリティのローカル実装で、単一ディレクトリを
-**非再帰**で監視するコンポーネント。
+監視するコンポーネント。**既定は非再帰**（`subtree = false`）で、検索結果一覧の追従（#2250）のときだけ
+サブツリー全体を監視する（`watch_subtree`）。
 
 ```rust
 pub struct DirectoryWatcher {
@@ -83,6 +104,7 @@ pub fn new(
     on_change: Box<dyn Fn() + Send + 'static>,
     events: Option<Arc<Mutex<Vec<FsEvent>>>>,
     debounce: Duration,
+    subtree: bool,                // true で bWatchSubtree = TRUE（再帰。#2250）
 ) -> windows::core::Result<Self>
 ```
 
@@ -94,7 +116,7 @@ pub fn new(
 | API | 用途 |
 | --- | --- |
 | `CreateFileW`（`FILE_FLAG_BACKUP_SEMANTICS \| FILE_FLAG_OVERLAPPED`） | 監視対象ディレクトリのハンドルを開く（**ワーカースレッド側**, #1214） |
-| `ReadDirectoryChangesW` | オーバーラップド非同期 I/O で変更を継続監視（`bWatchSubtree = FALSE`） |
+| `ReadDirectoryChangesW` | オーバーラップド非同期 I/O で変更を継続監視（`bWatchSubtree` は `new` の `subtree` 引数。既定は `FALSE`） |
 | `CreateEventW` | 停止用の手動リセットイベント / overlapped 完了用の自動リセットイベント |
 | `WaitForSingleObject` | オープンのリトライ間隔を停止イベントを待ちながらあける（#1214） |
 | `WaitForMultipleObjects` | 変更通知イベントと停止イベントを待機 |
@@ -119,6 +141,10 @@ pub enum FsEvent {
 
 リネームの OLD/NEW は監視スレッド側でペアリングしてから通知する。デバウンス窓内に NEW が来なかった OLD は
 削除として確定する。
+
+受信バッファは非再帰が 4 KiB、再帰（`subtree = true`）が 64 KiB。再帰はサブツリー全体の変更を拾うので
+取りこぼし（`Overflow` → フル再列挙）を避けたく拡げるが、ネットワーク共有越しの `ReadDirectoryChangesW` は
+64 KiB を超えるバッファ長で `ERROR_INVALID_PARAMETER` になるので、その上限は超えない。
 
 ### 2.3 ハンドルのオープンとリトライ
 
@@ -263,7 +289,7 @@ UI スレッド
 
 ### 4.1.1 監視を持たない FS の自己削除（#1310）
 
-クラウド（SharePoint / OneDrive / Google Drive / Dropbox / Box）と接続型 FS（SFTP / FTP / WebDAV）、
+クラウド（SharePoint / OneDrive / Google Drive / Dropbox / Box）と接続型 FS（SFTP / FTP / WebDAV / S3 / Seafile）、
 アーカイブには監視が無く、上の 2 経路——親ディレクトリ監視も存在確認タイマーも——が働かない。
 （ZIP 書庫への書き込み後の一覧は、監視ではなくファイル操作ジョブの完了で全ペインを再列挙して反映する。）
 **判定と祖先探索は同じ経路（`AppMessage::FolderExistenceProbed`）を通し、起こし方だけを変えている。**
@@ -350,6 +376,12 @@ HRESULT の比較を誤っていて `AppError::Io` ＝ `Unknown` にしか落ち
 | `Modified(name)` | stat 結果から `ListDiff::Update` |
 | `Renamed { old, new }` | 新名の stat 結果から `ListDiff::Rename` |
 | `Overflow` | 情報欠落のためフォルダーをフル再列挙してフォールバック（stat 不要） |
+
+**フォルダーサイズの永続キャッシュ（#1415）も、ここと同じ入口で無効化する。** `apply_fs_events` は
+バッチの対象——監視先自身と祖先、イベントが指す子（配下ごと。リネームは旧名・新名の両方）、`Overflow`
+なら監視先の配下すべて——のキャッシュを、イベントをドレインした直後——stat や表示中のフォルダーとの照合より前——に済ませる
+（フル再列挙へ倒す経路でも、変わった場所自体は分かっているため）。イベントの名前は監視先からの相対なので、基点は表示中の
+フォルダーではなく監視先（`dir_watcher_controller.rs` の `invalidate_folder_size_cache_for_events`）。
 
 新規に可視となったアイテムにはロール（アイコン等）解決ジョブを投入する。stat 失敗や監視先とアクティブタブの
 不一致もフル再列挙へフォールバックする。フォールバック時、フォーカス中アイテムがそのバッチでリネームされて
@@ -464,6 +496,7 @@ HRESULT の比較を誤っていて `AppError::Io` ＝ `Unknown` にしか落ち
 | | 保持先 | 効く先 |
 | --- | --- | --- |
 | 一時停止 | `WatchState`（セッション限り・保存しない） | 一覧・親・ツリーの全監視 ＋ 存在確認タイマー |
+| 取り外し中のドライブ | `removable_drives`（プロセス全体で共有、#1495） | `WatchState::allows` が配下の監視を外す |
 | デバウンス窓 | `WatchTuning`（`[watch] debounce_ms`） | 監視スレッド（生成時に渡し切り） |
 | 項目数の閾値 | `WatchTuning`（`[watch] max_items`） | 一覧のみ（検索結果の追従には効かない、4.4） |
 | 除外パターン | `WatchTuning`（`[watch] excludes`） | 一覧・親・ツリーの全監視 |
@@ -496,6 +529,13 @@ HRESULT の比較を誤っていて `AppError::Io` ＝ `Unknown` にしか落ち
   続けても監視されたままになる（閾値が効くのは「超えた状態で開き直したとき」だけ、という穴）。
 - **設定変更では全監視を落として張り直す。** デバウンス窓は生成時に渡し切り、除外・閾値も装着時に
   しか見ないため、同一パスガードに阻まれて反映されない。
+- **取り外し中のドライブ配下も張らない（#1495）。** `WatchState::allows` は一時停止の次に
+  `removable_drives::is_ejecting_path` を見て、取り外し中のドライブ配下を外す——NextFiler 自身の
+  監視ハンドルが取り外しを拒否させる（veto する）ため。取り外し中の文字はプロセス全体で
+  1 つの状態なので、要求した窓以外の窓へは `AppMessage::ReapplyWatchPolicy { resync }` を配って
+  全監視を張り直させる（ネットワークドライブの切断 #1378 も同じ印で放す）。取り外しが失敗して除外を
+  戻すとき（`resync = true`）は、外していた間の変更が届いていないので、自動更新の再開と同じく
+  一覧の再列挙とツリーの再取得で取り込み直す。
 
 ---
 

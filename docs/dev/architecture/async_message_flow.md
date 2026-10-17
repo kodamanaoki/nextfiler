@@ -46,10 +46,13 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 - 送信は用途で 3 経路：
   - [`post_app_message`] … `PostMessageW`（非同期）。背景スレッド → UI の通知全般。
   - [`send_app_message`] … `SendMessageW`（同期）。UIスレッド上の子ウィンドウ → 親ウィンドウの通知専用
-    （宛先が常に有効）。`CloseTab` / `TabSelected` / `NewTab` / `TabReordered` /
-    `TabDragHoverSwitch`（タブコントロール）・`ShowCommandOverflow`
-    （コマンドバー）・`BreadcrumbSegmentClicked` / `BreadcrumbEditRequested`（パンくず）の
-    8 バリアントが使う。**例外はパンくずの `BreadcrumbFlyoutRequested`（#825）と
+    （宛先が常に有効）。主な送り手は、タブコントロール（`CloseTab` / `TabSelected` / `NewTab` /
+    `TabReordered` / `TabDragHoverSwitch` / `TabDroppedOnPane` / `TabSplitHover` / `TabDroppedToSplit`）・
+    コマンドバー（`ShowCommandOverflow`）・パンくず（`BreadcrumbSegmentClicked` /
+    `BreadcrumbEditRequested`）・移動先ダイアログの入力欄（`DialogPathCompletion`、モーダル中の
+    ダイアログ → 主窓）。タブの右クリックメニューを受けた主窓も、ポップアップを閉じて借用を手放した
+    あとに自窓へ同期送信する（`TabMenuCommand` ほか、`main_window_actions.rs`）。網羅は
+    `send_app_message` の呼び出し元を正典とする。**例外はパンくずの `BreadcrumbFlyoutRequested`（#825）と
     `BreadcrumbContextMenuRequested`（#1714）で、子ウィンドウ起点だが投函する**——前者は親の
     処理がそのバーの状態を書き換えるため（同期にすると `wnd_proc` が握っている
     `&mut BreadcrumbState` の内側で同じ状態をもう一度可変借用することになる）、後者は親が
@@ -71,6 +74,10 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 
 ### AppMessage バリアント一覧
 
+主なバリアントを挙げる（網羅は `AppMessage` の定義を正典とする。ほかに仮想エントリの収集失敗、
+ドライブの取り外し／マウント／ネットワークドライブ切断の要求と結果、更新チェック・リモート編集・タグ掃除・設定読み込み失敗の
+通知などがある）。
+
 | バリアント | 内包ペイロード | 送信 | 用途 |
 |---|---|---|---|
 | `FileOpComplete` | `CompletePayload` | Post | ファイル操作完了通知 |
@@ -84,7 +91,7 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 | `InfoMetadataReady` | `InfoMetadataPayload` | Post | 詳細タブ（#1507）のメタデータ読み取り完了（`InfoMetadataJob`・完了経路は Dedicated）。`target` が `info_generation` と一致するときだけ採用 |
 | `InfoPaneAction` | `InfoPaneAction` | Post | 詳細タブのクリック（タブ切替・タグチップの移動／外す／追加）。`PreviewHost` からトップレベルへ投函し、`WM_COMMAND` は経由しない。追加のポップアップは `&mut WindowState` を作る前に開く（#1725） |
 | `ShortcutResolved` | `ShortcutResolvedPayload` | Post | リンクファイル（`.lnk` / `.url`）の参照先解決完了（#1054 / #1055 / #1062） |
-| `TreeExpandComplete` | `TreeExpansionCompletion` | Post | 子フォルダー 1 階層の非同期読み込み完了。宛先はペイロードの `ExpansionTarget` が持ち、受信側が `TreeNode`（ツリー展開）・`BreadcrumbFlyout`（パンくずのシェブロンフライアウト、#825）・`PreviewSibling`（プレビューの隣フォルダー探し、#1408）・`PathCompletion`（アドレスバーのパス編集中のサブフォルダー補完、#1377）・`DialogPathCompletion`（移動先・宛先ダイアログの入力欄のサブフォルダー補完、#2317）へ振り分ける |
+| `TreeExpandComplete` | `TreeExpansionCompletion` | Post | 子フォルダー 1 階層の非同期読み込み完了。宛先はペイロードの `ExpansionTarget`（6 種）が持ち、受信側が `TreeNode`（ツリー展開）・`BreadcrumbFlyout`（パンくずのシェブロンフライアウト、#825）・`PreviewSibling`（プレビューの隣フォルダー探し、#1408）・`PathCompletion`（アドレスバーのパス編集中のサブフォルダー補完、#1377）・`DialogPathCompletion`（移動先・宛先ダイアログの入力欄のサブフォルダー補完、#2317）・`CascadeDestMenu`（カスケード宛先メニューのサブメニュー、#1359）へ振り分ける |
 | `VirtualMoveDelete` | `VirtualMoveDeletePayload` | Post | 仮想データオブジェクトの move 後削除（外部D&D） |
 | `DiskSpaceProbed` | `{ query, value }` | Post | ステータスバーのディスク空き容量の問い合わせ完了（#1192。`GetDiskFreeSpaceExW` はコールドなマップドライブで実測 5.8 秒のため背景スレッドで走らせ、`query` が受信時の現在パスと一致するときだけ採用する） |
 | `FolderExistenceProbed` | `{ pane_index, path, fallback }` | Post | 表示中フォルダーの存在確認の完了（#552 / #1198 / #1310。`Path::exists()` はマップネットワークドライブで実測 47.6 秒ブロックのため確認は背景スレッドで走らせ、`path` が受信時の表示中パスと一致するときだけ採用する。起こし方はローカルが 1 秒周期のタイマー、監視を持たない FS（クラウド・接続型）は列挙完了時の 1 回） |
@@ -110,6 +117,22 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 | `SettingsChanged` | — | Post | 設定変更の反映通知 |
 | `AuthDialogClosed` | — | Post | 認証ダイアログのキャンセル/タイムアウト通知（成功・失敗時は流れない） |
 | `IpcCommand` | `IpcCommand` | Post | 外部アプリ / コマンドライン / 二重起動からの要求（#487）。IPC 受信スレッドに加え、第 1 インスタンス自身の起動引数も同じ経路で処理する |
+| `MetadataScanned` | `MetadataScanCompletion` | Post | メタデータ全件走査（#1385・`MetadataScanJob`・完了経路は Dedicated）の完了。`Tab.metadata_scan` の JobId と一致するものだけ採用する |
+| `FolderSizeUpdate` | `FolderSizeUpdate` | Post | フォルダーサイズ計算（#39）の途中経過・完了・中断（`phase` で区別） |
+| `HomeContentLoaded` | `{ pane_index, content }` | Post | ホーム画面（#681）の中身の収集完了。収集は背景スレッドで、受信時にそのペインがホームを表示していなければ捨てる |
+| `ReapplyWatchPolicy` | `{ resync }` | Post | 全監視を今の方針へ張り直す（#1495。取り外し中のドライブ配下を外す／戻すとき、要求した窓以外の窓へ配る）。受け側は `DirWatcherController::reapply_watch_policy` |
+| `DrivesChanged` | — | Post | ドライブの増減をツリー・ドライブバー・ホームへ再同期する（#1414。`subst` を張った/外した窓から他の窓へ配る） |
+| `TabSplitHover` | `{ screen_pt }` | Send | タブがバーの外（一覧の上）を運ばれている（#1497）。2 ペイン化の落とし先なら親が目印を出して `LRESULT(1)` を返し、そうでなければ消して `LRESULT(0)` を返す（戻り値で答える） |
+| `TabDroppedToSplit` | `{ from_pane, tab_index, screen_pt }` | Send | タブが一覧の右端（2 ペイン化の落とし先）で離された（#1497）。親が落とし先を判定し直し、2 ペイン目を作って運ぶ |
+| `TabMenuCommand` | `{ pane_index, tab_index, action }` | Send | タブの右クリックメニュー（#1734）で選ばれた、**押したタブを対象に取る**操作。`WM_COMMAND` は id しか運べないため専用。送るのは主窓自身で、ポップアップを閉じて借用を手放したあと |
+| `ShowPopupMenu` | `PopupMenuKind` | Post | コマンドの経路（`&mut WindowState` を握っている）から直に開けないポップアップ（#1725）。投函して借用を切る |
+| `ShowModalDialog` | `ModalDialogKind` | Post | `WindowState` を借用している最中に要求されたモーダルダイアログ（#1940）。`ShowPopupMenu` と同じ理由で投函する |
+| `NotifyUser` | `UserNotification` | Post | 借用中に出したくなった通知（#1957）。戻り値を使わない側だけがここへ来る（通知が 1 メッセージ遅れて出る） |
+| `RequestAttention` | `AttentionReason` | Post | 注意喚起（#2669）。設定に従ってタスクバーを点滅させ、最小化から戻す。投函元は UI スレッドの遷移とワーカースレッドのジョブの入力待ち |
+| `CheckFinishAction` | — | Post | 全窓のジョブが落ち着いたので、完了時アクション（#1460）の予約を見直す。判定は配送先でもう一度行う |
+| `AdvanceCommandSequence` | — | Post | 内蔵コマンドの列（#1536）を見直し、今のステップが落ち着いていれば次へ進める。落ち着いたと分かる地点は別の処理の途中なので、その場で呼ばず投函する |
+| `RunUserCommandAlias` | `{ alias }` | Post | マウスジェスチャ・ダブルクリックからユーザー定義コマンドを実行する（#1344 / #1409）。投函した時点で解決したエイリアスを運ぶ（slot で運ぶと設定の作り直しで別の外部プロセスが起動しうる） |
+| `CascadeDestListing` | `{ key }` | Post | カスケード宛先メニュー（#1359）のサブメニューの子フォルダーの列挙要求。投函するのはポップアップの受け箱で、結果は `TreeExpandComplete`（`ExpansionTarget::CascadeDestMenu`）から受け箱へ戻る |
 
 > 認証系はサービス種別を `ServiceType` ペイロードで表現し、ログイン成功/失敗・トークン更新成功/失敗の
 > 4 バリアントへ集約している（#687）。受信側はサービス種別で処理を振り分け、タイマー ID・クリア対象 FS・
@@ -149,15 +172,16 @@ sequenceDiagram
 ```
 
 - **注意:** 結果データを専用バリアントで運ぶジョブ（`ListDirectoryJob` / `TreeExpansionJob` /
-  `RoleResolveJob` / `SortJob` / `PreviewJob` / `ShortcutResolveJob` / `DuplicateNameResolveJob` /
-  `FolderSizeJob`）も
+  `RoleResolveJob` / `SortJob` / `MetadataScanJob` / `PreviewJob` / `InfoMetadataJob` /
+  `ShortcutResolveJob` / `DuplicateNameResolveJob` / `FolderSizeJob`）も
   `run_job` が必ず `notify_complete` を呼ぶため `FileOpComplete` は届くが、
   `handle_file_op_complete` は `op_type` を見て早期 return する。進捗ダイアログにも processing
   カウントにも全ペイン再列挙にも載せない（載せると再列挙 → 読み取り系ジョブ再投入 → 完了 →
   再列挙の無限ループになる。ループにならなくても、背景ソートは完了ごとに全ペイン再列挙を招き、
   重いソートを UI スレッドから外した #540 の意図をその再列挙が相殺する ← #1098）。
-- **どちら扱いかの正典**は `file_op::CompletionRoute`（`Dedicated` = 早期 return /
-  `Generic` = 汎用完了経路）で、`define_file_ops!` が `op_type` 定数と同じ入力から宣言する
+- **どちら扱いかの正典**は `file_op::CompletionRoute`（3 値。`Dedicated` = 早期 return /
+  `Generic` = 汎用完了経路 / `GenericNoRefresh` = 汎用完了経路に載せるが再列挙だけしない——
+  何も変えないジョブ向け）で、`define_file_ops!` が `op_type` 定数と同じ入力から宣言する
   （[`src/application/job_manager.rs`](../../../src/application/job_manager.rs)）。受信側は
   `completion_route(op_type)` を見るだけで列挙を持たないため、新しいジョブを足したときの
   載せ忘れ（#1098 で `SORT` が落ちた穴）が起きない。同じ Concurrent レーンでも
@@ -191,7 +215,7 @@ sequenceDiagram
     UI->>JM: request_tree_expansion(target)<br/>TreeExpansionJob を投入（同一宛先の先行ジョブは request_cancel）
     JM->>JM: fs.list_directory() でディレクトリスキャン
     JM-->>UI: post_app_message(AppMessage::TreeExpandComplete(TreeExpansionCompletion))
-    UI->>UI: target で宛先を振り分け → JobId 照合で古い completion を破棄<br/>→ TreeNode: TreeController が子要素を挿入 → sync_tree_with_current_path() でリトライ（必要時）<br/>→ BreadcrumbFlyout: OmnibarController がフライアウトを開く<br/>→ PreviewSibling（#1408）/ PathCompletion（#1377）/ DialogPathCompletion（#2317）: それぞれの持ち主が結果を消費する
+    UI->>UI: target で宛先を振り分け → JobId 照合で古い completion を破棄<br/>→ TreeNode: TreeController が子要素を挿入 → sync_tree_with_current_path() でリトライ（必要時）<br/>→ BreadcrumbFlyout: OmnibarController がフライアウトを開く<br/>→ PreviewSibling（#1408）/ PathCompletion（#1377）/ DialogPathCompletion（#2317）/ CascadeDestMenu（#1359）: それぞれの持ち主が結果を消費する
 ```
 
 - **関連ファイル:**
@@ -207,7 +231,7 @@ sequenceDiagram
   （捨てないと空 Vec で子要素が消える）。フライアウト側も同じく `JobId` で照合し、さらに**投入時の
   対象パスが今も同じセグメントに載っているか**を確かめる（取得中に別の場所へ移れるため）。
 - **注意:** 宛先は `ExpansionTarget`（`TreeNode(isize)` / `BreadcrumbFlyout` / `PreviewSibling`（#1408） /
-  `PathCompletion`（#1377） / `DialogPathCompletion`（#2317））という**型**で区別する。番兵値
+  `PathCompletion`（#1377） / `DialogPathCompletion`（#2317） / `CascadeDestMenu`（#1359）の 6 種）という**型**で区別する。番兵値
   （負のノードハンドル等）で兼用すると、値の意味が送信側と受信側の暗黙の取り決めになる。
 
 ---
@@ -408,26 +432,33 @@ match app_msg { /* バリアントごとに分岐 */ }
 `true` を返したメッセージはディスパッチせず消費する。
 
 ```
-メッセージループ（MainWindow::run）
+メッセージループ（ui_thread.rs の run_message_loop, #798）
   └── KeyEventFilter::process_keydown(&MSG)
         ├── 自身が処理（Alt 束縛の横取り、#1037）
         ├── GlobalKeyHandler::handle()
         └── per-control ハンドラー（ListView / TreeView / AddressBar /
-              FilterInput / CommandInput。determine_active_control で選択）
+              FilterInput / CommandInput / Preview / PreviewFind。determine_active_control で選択）
                     │
                     └── send_key_event_via(provider, hwnd, vkey)
                           └── SendMessageW(hwnd, WM_APP_DISPATCH, …, Box<AppMessage::KeyEvent { vkey }>)
                                 └── app_messages::handle() → KeyboardHandler::handle_app_key_event()
 ```
 
+プレビュー（`Preview` / `PreviewFind`、#1362）のレーンだけは主窓へ `KeyEvent` を送らない。
+`keyboard/handlers/preview.rs` がプレビューホストへ `NFPV_*` メッセージ（本文内検索・矩形選択・
+詳細タブのチップ操作など）を送り、`WM_COMMAND` で主窓へ行くのは矩形のコピーだけ。検索の入力欄
+（`PreviewFind`）はテキストを打つ場所なので `GlobalKeyHandler` より手前で処理する。
+
 `send_key_event_via` は `KeyboardStateProvider` 抽象経由で送るため、テスト時はモックの
-`send_message` が送信を記録できる。子ウィンドウ起点の同期メッセージ（`CloseTab` / `TabSelected` /
-`ShowCommandOverflow` / `BreadcrumbSegmentClicked` / `BreadcrumbEditRequested`）は
+`send_message` が送信を記録できる。子ウィンドウ起点の同期メッセージ（`CloseTab` / `TabSelected` / `TabSplitHover` /
+`ShowCommandOverflow` / `BreadcrumbSegmentClicked` / `BreadcrumbEditRequested` /
+`DialogPathCompletion` ほか。一覧は上表の送信が `Send` の行）は
 [`send_app_message`] を直接使う（`BreadcrumbFlyoutRequested` と
 `BreadcrumbContextMenuRequested` だけは上表のとおり投函）。
 
 **参照:** [`src/presentation/key_event_filter.rs`](../../../src/presentation/key_event_filter.rs) /
-[`src/presentation/keyboard/handlers/global.rs`](../../../src/presentation/keyboard/handlers/global.rs)
+[`src/presentation/keyboard/handlers/global.rs`](../../../src/presentation/keyboard/handlers/global.rs) /
+[`src/presentation/keyboard/handlers/preview.rs`](../../../src/presentation/keyboard/handlers/preview.rs)
 
 [`AppMessage`]: ../../../src/presentation/windows/main_window/app_message.rs
 [`post_app_message`]: ../../../src/presentation/windows/main_window/app_message.rs
