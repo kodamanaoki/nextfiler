@@ -921,6 +921,24 @@ impl AppConfig {
             .unwrap_or(false)
     }
 
+    /// ジョブ完了・入力待ちのとき、窓が前面に無ければタスクバーのボタンを点滅するか（#2669）。
+    /// `None`/未設定は無効（既定・現行挙動＝点滅しない）。
+    pub fn attention_flash_taskbar(&self) -> bool {
+        self.file_operations
+            .as_ref()
+            .and_then(|c| c.attention_flash_taskbar)
+            .unwrap_or(false)
+    }
+
+    /// ジョブ完了・入力待ちのとき、窓が最小化されていたら元のサイズへ戻すか（#2669）。
+    /// `None`/未設定は無効（既定・現行挙動＝最小化のまま）。
+    pub fn attention_restore_minimized(&self) -> bool {
+        self.file_operations
+            .as_ref()
+            .and_then(|c| c.attention_restore_minimized)
+            .unwrap_or(false)
+    }
+
     /// 集中複写 / 集中移動で所在を名前へ畳むときの区切り文字（#1479）。
     ///
     /// **反する綴りはすべて既定へ落ちる**——空・2 文字以上・ファイル名に使えない 1 文字
@@ -3227,6 +3245,18 @@ pub struct FileOperationsConfig {
     /// `verify_after_copy` と同じ。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_after_move: Option<bool>,
+    /// ジョブ完了・入力待ちのとき、窓が前面に無ければタスクバーのボタンを点滅するか（#2669）。
+    /// `None`/未設定は無効（既定・現行挙動＝点滅しない）。
+    ///
+    /// **既定を現行挙動にしてある**のは、別の作業をしている利用者の注意を勝手に引かないため。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_flash_taskbar: Option<bool>,
+    /// ジョブ完了・入力待ちのとき、窓が最小化されていたら元のサイズへ戻すか（#2669）。
+    /// `None`/未設定は無効（既定・現行挙動＝最小化のまま）。
+    ///
+    /// **既定を現行挙動にしてある**理由は `attention_flash_taskbar` と同じ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_restore_minimized: Option<bool>,
 }
 
 /// ディレクトリ監視（自動更新）のチューニング（#1375）。`[watch]` セクション。
@@ -7834,6 +7864,8 @@ D = \"\"
                 parallel_transfers: None,
                 verify_after_copy: None,
                 verify_after_move: None,
+                attention_flash_taskbar: None,
+                attention_restore_minimized: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
@@ -7851,6 +7883,8 @@ D = \"\"
                 parallel_transfers: None,
                 verify_after_copy: None,
                 verify_after_move: None,
+                attention_flash_taskbar: None,
+                attention_restore_minimized: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
@@ -7877,6 +7911,8 @@ D = \"\"
                 parallel_transfers: None,
                 verify_after_copy: None,
                 verify_after_move: None,
+                attention_flash_taskbar: None,
+                attention_restore_minimized: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
@@ -7904,6 +7940,8 @@ D = \"\"
                 parallel_transfers: None,
                 verify_after_copy: None,
                 verify_after_move: None,
+                attention_flash_taskbar: None,
+                attention_restore_minimized: None,
                 unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
             }),
@@ -7941,6 +7979,8 @@ D = \"\"
                     parallel_transfers: None,
                     verify_after_copy: None,
                     verify_after_move: None,
+                    attention_flash_taskbar: None,
+                    attention_restore_minimized: None,
                     unattended: None,
                     timestamp_tolerance_secs: Some(secs),
                 }),
@@ -7964,6 +8004,8 @@ D = \"\"
                 parallel_transfers: None,
                 verify_after_copy: None,
                 verify_after_move: None,
+                attention_flash_taskbar: None,
+                attention_restore_minimized: None,
                 unattended: None,
                 timestamp_tolerance_secs: Some(u32::MAX),
             }),
@@ -7989,6 +8031,8 @@ D = \"\"
                 parallel_transfers: Some(false),
                 verify_after_copy: None,
                 verify_after_move: None,
+                attention_flash_taskbar: None,
+                attention_restore_minimized: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
@@ -8005,6 +8049,8 @@ D = \"\"
                 parallel_transfers: Some(true),
                 verify_after_copy: None,
                 verify_after_move: None,
+                attention_flash_taskbar: None,
+                attention_restore_minimized: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
             }),
@@ -8043,6 +8089,39 @@ parallel_transfers = true
         )
         .unwrap();
         assert!(!other.verify_after_copy());
+    }
+
+    /// 注意喚起の 2 キー（#2669）は未設定・`Some(false)`・`Some(true)` を bool に写し、互いに独立。
+    #[test]
+    fn attention_flags_default_to_false() {
+        let default = AppConfig::default();
+        assert!(!default.attention_flash_taskbar());
+        assert!(!default.attention_restore_minimized());
+
+        let make = |flash, restore| AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                attention_flash_taskbar: flash,
+                attention_restore_minimized: restore,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let off = make(Some(false), Some(false));
+        assert!(!off.attention_flash_taskbar());
+        assert!(!off.attention_restore_minimized());
+        let flash_only = make(Some(true), None);
+        assert!(flash_only.attention_flash_taskbar());
+        assert!(!flash_only.attention_restore_minimized());
+        let restore_only = make(None, Some(true));
+        assert!(!restore_only.attention_flash_taskbar());
+        assert!(restore_only.attention_restore_minimized());
+
+        let from_toml: AppConfig = toml::from_str(
+            "[file_operations]\nattention_flash_taskbar = true\nattention_restore_minimized = true\n",
+        )
+        .unwrap();
+        assert!(from_toml.attention_flash_taskbar());
+        assert!(from_toml.attention_restore_minimized());
     }
 
     /// 移動前の検証（#2621）は未設定が false（既定・現行挙動）で、TOML の
@@ -8145,6 +8224,8 @@ parallel_transfers = true
                     parallel_transfers: None,
                     verify_after_copy: None,
                     verify_after_move: None,
+                    attention_flash_taskbar: None,
+                    attention_restore_minimized: None,
                     unattended: value.clone(),
                     timestamp_tolerance_secs: None,
                 }),
@@ -8167,6 +8248,8 @@ parallel_transfers = true
                     parallel_transfers: None,
                     verify_after_copy: None,
                     verify_after_move: None,
+                    attention_flash_taskbar: None,
+                    attention_restore_minimized: None,
                     unattended: None,
                     timestamp_tolerance_secs: None,
                 }),
@@ -8212,6 +8295,8 @@ parallel_transfers = true
                     parallel_transfers: None,
                     verify_after_copy: None,
                     verify_after_move: None,
+                    attention_flash_taskbar: None,
+                    attention_restore_minimized: None,
                     unattended: None,
                     timestamp_tolerance_secs: None,
                 }),

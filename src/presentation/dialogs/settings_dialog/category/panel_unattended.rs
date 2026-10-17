@@ -293,6 +293,8 @@ mod tests {
             parallel_transfers: None,
             verify_after_copy: None,
             verify_after_move: None,
+            attention_flash_taskbar: None,
+            attention_restore_minimized: None,
             unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
             timestamp_tolerance_secs: None,
         };

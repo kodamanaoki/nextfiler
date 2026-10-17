@@ -637,6 +637,11 @@ let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // 未完了ジョブを
   `infrastructure/power.rs`、失敗と予約の取り消しは `AppMessage::FinishActionNotice`。
 - 予約は台帳に 1 つだけで config には書かず、実行・取り消しで「何もしない」へ戻る。
 - UI 仕様: [progress.md §12](../specs/ui/dialogs/progress.md)
+- 同じ台帳の**窓ごとの**「処理中→落ち着いた」遷移で、注意喚起（#2669、タスクバー点滅・最小化からの
+  復帰）の `AppMessage::RequestAttention` も投函する。こちらは全窓を待たず、配送先で「その窓がまだ
+  落ち着いているか」を確かめ直す。ジョブの入力待ち（`Win32JobUiDelegate` の上書き確認・書庫の
+  パスワード）はワーカースレッドから同じメッセージを投函する。判定は `presentation/windows/attention.rs`、
+  UI 仕様は [progress.md §13](../specs/ui/dialogs/progress.md)
 
 ## 後続子 Issue のスコープ外
 
