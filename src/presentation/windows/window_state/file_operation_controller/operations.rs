@@ -2324,8 +2324,11 @@ impl FileOperationController {
         };
         lv.set_selected_item(index);
         lv.ensure_visible(index);
-        let rows_named_by_path = Self::is_shell_listing(pane.get_current_path());
-        let started = Self::start_inline_rename_at(lv.as_ref(), index as usize, rows_named_by_path);
+        // カーソルを合わせるだけの保留（スマートペースト #1367）は編集を始めない。
+        let started = pending.edit.then(|| {
+            let rows_named_by_path = Self::is_shell_listing(pane.get_current_path());
+            Self::start_inline_rename_at(lv.as_ref(), index as usize, rows_named_by_path)
+        });
         // 行は見つかったので、開始できてもできなくても保留は使い切る。残すと次の再列挙で
         // 何度も編集が始まってしまう。
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
@@ -2335,7 +2338,7 @@ impl FileOperationController {
         // プログラム的スクロールを親へ通知しないため、現れた行のロール解決をここで投入する
         // （#1116）。直前の列挙完了時の seed はスクロール前の可視範囲で投入済み。
         RolesController::update_roles_viewport_for_active_tab(state, pane_index);
-        if started != InlineRenameStart::Started {
+        if started.is_some_and(|s| s != InlineRenameStart::Started) {
             log::debug!(
                 "{} のその場編集を開始できなかった（選択のみ）",
                 pending.name
@@ -6810,12 +6813,15 @@ impl FileOperationController {
         Self::with_job_manager_recorded(state, Some(record), |jm| {
             jm.request_create_from_template(template, created)
         });
-        // 宛先を表示しているなら、作った行へカーソルを合わせる（作成ジョブ完了後の再列挙が拾う）。
-        // 選択フォルダーへの貼り付け（#1501）は宛先が見えていないので合わせない。
+        // 宛先を表示しているなら、作った行が一覧に現れ次第カーソルを合わせる（テンプレート作成の
+        // その場編集と同じ保留を、編集なしで積む）。`select_after_op` は実体パスが第一候補なので、
+        // 元のフォーカス行が残る作成ではカーソルが動かない。選択フォルダーへの貼り付け（#1501）は
+        // 宛先が見えていないので合わせない。
         let active_idx = state.ui.pane_manager.active_pane_index();
         let pane = &mut state.ui.pane_manager.panes[active_idx];
         if pane.get_current_path().fs_boundary_path() == parent {
-            pane.active_tab_mut().select_after_op = Some(name);
+            pane.active_tab_mut().pending_inline_rename =
+                Some(PendingInlineEdit::focus_by_name(name));
         }
         LayoutController::restore_focus(state);
     }
@@ -11058,6 +11064,61 @@ mod tests {
                 .pending_inline_rename
                 .is_none(),
             "保留は使い切る（次の再列挙で再び編集が始まらないように）"
+        );
+    }
+
+    /// スマートペースト（#1367）の作成物は、一覧に現れたら**カーソルを合わせるだけ**で編集を
+    /// 始めない。元のフォーカス行（`..`）が残るので、実体パスが第一候補の `select_after_op`
+    /// ではカーソルが動かない（実機で確認した）——この保留に相乗りする形を守る。
+    #[test]
+    fn pending_focus_selects_row_without_inline_edit() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::MockListView;
+
+        let mut state = create_test_state();
+        let lv = MockListView::new();
+        let started = lv.inline_rename_at.clone();
+        let selected = lv.selected_index.clone();
+        for (i, name) in ["..", "a.txt", "clip_20261018_090507.txt"]
+            .iter()
+            .enumerate()
+        {
+            lv.model_items.lock().unwrap().push(FileItem::new(
+                name.to_string(),
+                PathBuf::from(format!(r"C:\{name}")),
+                if i == 0 {
+                    FileType::ParentDir
+                } else {
+                    FileType::File
+                },
+                0,
+                None,
+                0,
+            ));
+        }
+        *lv.item_count.lock().unwrap() = 3;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .pending_inline_rename = Some(PendingInlineEdit::focus_by_name(
+            "clip_20261018_090507.txt".to_string(),
+        ));
+
+        FileOperationController::try_begin_pending_inline_rename(&mut state, 0);
+
+        assert_eq!(
+            *selected.lock().unwrap(),
+            Some(2),
+            "作成物の行へカーソルが移る"
+        );
+        assert_eq!(*started.lock().unwrap(), None, "その場編集は始めない");
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .pending_inline_rename
+                .is_none(),
+            "保留は使い切る"
         );
     }
 
