@@ -444,7 +444,8 @@ fn remove_emptied_entries(local_fs: &Arc<dyn FileSystem>, restored: &[(PathBuf, 
     }
     for entry in entries {
         if entry_is_empty(local_fs.as_ref(), &entry)
-            && let Err(e) = local.delete_items_permanently(&[entry.clone()], None, None, None, None)
+            && let Err(e) =
+                local.delete_items_permanently(std::slice::from_ref(&entry), None, None, None, None)
         {
             log::warn!(
                 "仮想ごみ箱: 空の退避単位を消せない: {}: {e}",

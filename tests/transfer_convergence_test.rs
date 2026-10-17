@@ -69,7 +69,7 @@ const TRANSFER_REQUESTS: [&str; 4] = [
 /// どちらかへ分類しないと通らない**——4 つの綴りを決め打ちしただけでは、新しい転送系ジョブが
 /// 生えたときに投入地点の検査が黙って素通りする（それでは「4 本目が生えたら赤になる」という
 /// この検査の触れ込みが嘘になる）。
-const NON_TRANSFER_REQUESTS: [&str; 49] = [
+const NON_TRANSFER_REQUESTS: [&str; 50] = [
     // 読み取り・解決だけで、何も作らない。
     "request_cancel",
     "request_list_directory",
@@ -116,6 +116,9 @@ const NON_TRANSFER_REQUESTS: [&str; 49] = [
     // ごみ箱からの復元。宛先は「元あった場所」で、利用者が選ぶ新しい宛先を持たない。
     "request_restore_items",
     "request_restore_all_items",
+    // 仮想ごみ箱からの戻し（削除の Undo, #1434）。内部でコピーするが、宛先は記録した
+    // 「元あった場所」で、利用者が選ぶ新しい宛先を持たない（上の 2 つと同じ）。
+    "request_restore_virtual_trash",
     // 実体を運ばず参照（`.lnk`）を作るだけ。出所は増えも減りもしない。
     "request_create_shortcuts",
     // 同上。リンク（シンボリック / ハード / ジャンクション, #1342）も出所を指す参照を作る
