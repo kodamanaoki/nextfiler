@@ -2402,6 +2402,21 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // 仮想ごみ箱（#1434）の退避フォルダーを開く導線。再起動で取り消し履歴は消えるが退避は
+    // 残るので、手で戻すための入口になる。
+    Command {
+        id: menu::IDM_GO_VIRTUAL_TRASH,
+        name: "open-virtual-trash",
+        name_key: "cmd-go-virtual-trash",
+        menu_key: Some("menu-go-virtual-trash"),
+        glyph: None,
+        aliases: &["vtrash", "virtual-trash"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Navigation,
+        enabled: always,
+        checked: None,
+    },
     Command {
         id: menu::IDM_EDIT_UNDO,
         name: "undo",
@@ -7617,6 +7632,23 @@ mod tests {
                 .iter()
                 .any(|c| builtin_id(c) == Some(menu::IDM_EDIT_EMPTY_RECYCLE_BIN))
         );
+    }
+
+    /// 仮想ごみ箱を開くコマンドは、どこからでも実行でき、パレットにも別名でも出る（#1434）。
+    #[test]
+    fn open_virtual_trash_is_reachable_from_anywhere() {
+        assert!(enabled(
+            menu::IDM_GO_VIRTUAL_TRASH,
+            &CommandContext::default()
+        ));
+        for query in ["open-virtual-trash", "vtrash", "virtual-trash"] {
+            assert!(
+                palette(query, &CommandContext::default())
+                    .iter()
+                    .any(|c| builtin_id(c) == Some(menu::IDM_GO_VIRTUAL_TRASH)),
+                "{query} でパレットに出ない"
+            );
+        }
     }
 
     /// 空クエリでは実行可能なパレットコマンドが全件出る（起動直後の一覧）。

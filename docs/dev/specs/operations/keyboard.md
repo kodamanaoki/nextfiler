@@ -172,10 +172,26 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 × の FS で `Shift+Delete` を押すと、**通常削除**として実行します（確認ダイアログも通常削除の
 文言）。サーバー側のごみ箱から復元できるものを「元に戻せません」と案内しないためです。
 
-ただし、この通常削除も **NextFiler の Undo（`Z`）では戻せません**。これらの FS の `delete_items`
-はごみ箱内パス（`TrashedItem`）を捕捉できず空を返すため、履歴に積まれる `Delete` レコードの
-`trash_paths` が空になり、[undo_redo.md](../../architecture/undo_redo.md) の「可逆性の判定」で
-定めた条件を満たさないからです。復元は各サービスの Web UI 等でサーバー側のごみ箱から行ってください。
+ただし、この通常削除（OneDrive / SharePoint / Box / Dropbox）は **NextFiler の Undo（`Z`）では戻せません**。
+これらの FS の `delete_items` はごみ箱内パス（`TrashedItem`）を捕捉できず空を返すため、履歴に
+積まれる `Delete` レコードの `trash_paths` が空になり、[undo_redo.md](../../architecture/undo_redo.md)
+の「可逆性の判定」で定めた条件を満たさないからです。復元は各サービスの Web UI 等でサーバー側の
+ごみ箱から行ってください。
+
+通常削除（`D` / `Delete`）のほうは、ごみ箱の無い保存先を**仮想ごみ箱**で受けます（#1434）。
+
+| 場所 | 通常削除 | `Z` |
+| --- | --- | :---: |
+| ローカルの固定ドライブ | シェルのごみ箱 | ○ |
+| ローカルの共有（UNC）・ネットワークドライブ・リムーバブル | 仮想ごみ箱（exe の隣の `virtual-trash\`）へ退避 | ○ |
+| WebDAV / SFTP / FTP / S3 | 仮想ごみ箱へ退避 | ○ |
+| OneDrive / SharePoint / Box / Dropbox / Seafile | サーバー側のごみ箱 | × |
+| Google Drive | 恒久削除 | × |
+
+完全削除（`Shift+Delete`）は仮想ごみ箱を通らず、常に恒久削除です。退避には合計サイズの上限
+（`virtual_trash_max_mb`、既定 1024 MiB）があり、超えると何も消さずに `Shift+Delete` を案内します。
+保持日数（`virtual_trash_days`、既定 7 日。`0` で無効）を過ぎた退避は、次の退避のときに消えます。
+詳細は [commands.md の削除](commands.md#削除)と[設定](configuration.md#118-コピー--移動の振る舞いfile_operations)。
 
 **注記**: フォルダーパスのコピーは既定のキー割当を持たず、右クリックメニューの「パスのコピー」
 サブメニュー・編集メニュー・コマンドパレットから実行します。クラウド／アーカイブなど仮想パスの

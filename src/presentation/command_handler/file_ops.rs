@@ -685,6 +685,9 @@ dispatch_commands! {
         FileOperationController::handle_empty_recycle_bin(state, window);
     }
 
+    menu::IDM_GO_VIRTUAL_TRASH => {
+        FileOperationController::handle_go_virtual_trash(state, window);
+    }
     menu::IDM_GO_RECYCLE_BIN => {
         FileOperationController::handle_go_recycle_bin(state, window);
     }

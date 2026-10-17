@@ -47,7 +47,7 @@ Application   JobManager (job_manager.rs)
 | `Create` | `fs` / `created` / `name` / `kind`（`CreateKind`） | `created` を削除（ごみ箱送り） | `kind` に応じて元の生成操作を再実行 |
 | `Duplicate` | `fs` / `dest_dir` / `items`（`(複製元・表示名・生成名, 生成物)` の列） | 生成物を全件ごみ箱送り | `items` を同じ名前で作り直す |
 | `CreateFiles` | `fs` / `parent` / `template` / `created`（実際に作ったファイル） | 生成物を全件ごみ箱送り | `created` の名前で同じ `template` から作り直す（採番し直さない。#2678） |
-| `Delete` | `fs` / `paths` / `names` / `trash_paths` | `trash_paths`（ごみ箱内パス）へ `restore_items`（undelete）で復元 | 元 `paths` を再度ごみ箱送り |
+| `Delete` | `fs` / `paths` / `names` / `trash_paths` / `virtual_trash` | `trash_paths`（ごみ箱内パス）へ `restore_items`（undelete）で復元。`virtual_trash` があれば退避先からコピーで戻す（[仮想ごみ箱](#仮想ごみ箱1434)） | 元 `paths` を再度ごみ箱送り（仮想ごみ箱の対象は再退避） |
 | `Copy` | `src_fs` / `dest_fs` / `dest_dir` / `items`（`(src, dest)` 対） | 生成した `dest` 群をごみ箱送り | `src` 群を `dest_dir` へ再コピー |
 | `Move` | 上記に加え `src_parent`（戻し先）・`undo_placements`（降下集約の戻し先階層, #2030 / #2033） | `dest` 群を `src_parent` へ、降下していれば `undo_placements` の相対階層へ move | `src` 群を `dest_dir` へ再 move |
 | `BatchRename` | `fs` / `undo`（`BatchRenameUndo` = 実行した全リネームの列） | 各項目を `new_path → old_name` へ**逆順**で戻す | `old_path → new_name` を前向き順で再適用 |
@@ -133,7 +133,7 @@ Application   JobManager (job_manager.rs)
 | `BatchRename` | `undo` が非空（1 件以上改名済み）かつ `fs` がごみ箱能力を持つ**かつ全項目の `old_path` の末尾が `String` で表せる**（#2376） |
 | `Duplicate` | `items` が非空（1 件以上作成済み）かつ `fs` がごみ箱能力を持つ（#1427） |
 | `CreateFiles` | `created` が非空かつ `fs` がごみ箱能力を持つ（#2678） |
-| `Delete` | `trash_paths` が非空（消えた分を捕捉できた）かつ `fs` がごみ箱能力を持つ |
+| `Delete` | `trash_paths` が非空（消えた分を捕捉できた）かつ `fs` がごみ箱能力を持つ。**または `virtual_trash` がある**（退避先から戻すのでシェルの能力は要らない。#1434） |
 | `Copy` / `Move` | 常に `true`（可逆条件を満たしたときだけ構築されるため） |
 | `SetAttributes` | `items` が非空。逆適用は変えたビットの書き戻しで削除を伴わないため、ごみ箱能力は不要（#939） |
 | `UpdateTimestamps` | `items` が非空**かつ全項目が「変更した種別の旧値」を持つ**（#1621） |
@@ -295,6 +295,33 @@ Undo 可能にするという #541 の柱に反する。取り消せないこと
 **削除の Undo とは二重にならない。** `Z` による復元も同じ `RESTORE_ITEMS` を通るが、投入時に
 `Undo` 文脈を持つので `apply_completion` が消費する（#1758 で `DELETE_ITEMS` を足したときと
 同じ構図）。前向きでここへ来るのは「すべて元に戻す」だけである。
+
+### 仮想ごみ箱（#1434）
+
+ごみ箱の無い保存先の通常削除は、ローカルの退避フォルダーへの移動になる
+（[file_operation_jobs.md](file_operation_jobs.md#削除ジョブと仮想ごみ箱1434)）。Undo の材料は
+`Delete` レコードの `virtual_trash: Option<VirtualTrashRecord>`——退避先の FS（`local_fs`）と
+`(元パス, 退避先のローカルパス)` の列——である。ジョブ実績は `TransferUndoInfo::virtual_trashed` /
+`virtual_trash_fs` で運び、`build_delete_record` が `clean`（出所 FS が 1 つ）のときだけレコードへ
+載せる。`paths` / `names` はシェルのごみ箱へ入った分と退避した分を合わせた「実際に消えた分」。
+
+- **Undo は退避先から元の親フォルダーへ「コピー」して戻し、戻せた分の退避先を恒久削除する**
+  （`RestoreVirtualTrashJob`）。移動にしないのは、FS をまたぐ移動が出所を `delete_items_partial`＝
+  シェルのごみ箱送りで消すため。戻した物の複製が OS のごみ箱に溜まり、削除した覚えのない物に見える。
+  衝突は確認ダイアログで、無人モードは効かせない（取り消しが 2 度目の破壊にならないように）。
+- **同じ削除にシェルのごみ箱へ送った分が混ざっていれば**（固定ドライブと共有を同時に消したとき）、
+  同じジョブが `restore_items` も行う。`Z` 1 回で両方が戻る。
+- **成功でも記録を分割する**（`split_virtual_delete_undo`）。戻し転送の衝突で［スキップ］した項目は
+  成功で返り、退避先に残る。全体を Redo 側へ移すと残りがどの記録からも取り消せなくなるので、
+  済んだ分と残りを分け、残りを Undo 側へ戻す。シェル側の `undelete` は項目別の結末を返さないため
+  ジョブの成否で決める（成功なら済み、失敗なら残り）。判定できないものを済みに倒すと、戻って
+  いない項目を次の `Y` が消しにいく。
+- **投入前確認は退避先で行う**。元の場所は削除済みで不在が正常なので、`targets_present` は
+  `virtual_trash` を持つ記録の Undo では退避先（`local_fs`）の存在を見る。期限切れで掃除された
+  器は不在になり、記録ごと破棄される。
+- **設定を切った後でも戻せる**。退避先の FS をレコードが持ち、取り消す時点の設定
+  （`virtual_trash_days = 0` など）からは引かない。
+- Redo はもう一度、通常削除として投入する（対象は退避になる）。
 
 ### 出所 FS が複数にまたがる削除（#1757）
 

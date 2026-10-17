@@ -402,6 +402,8 @@ define_menu_ids! {
     // 「開く → 戻す／空にする」をメニューとコマンドパレットからも通す。
     /// アクティブペインでごみ箱を開く。既定のキー割当は持たない（#1381）。
     IDM_GO_RECYCLE_BIN;
+    /// アクティブペインで仮想ごみ箱（#1434）の退避フォルダーを開く。キー割当は持たない。
+    IDM_GO_VIRTUAL_TRASH;
     /// ごみ箱の全項目を元の場所へ戻す。ごみ箱を開いているときだけ有効。
     IDM_EDIT_RESTORE_ALL;
     /// ごみ箱を空にする（恒久削除）。確認は OS のダイアログに任せる。
@@ -1379,6 +1381,7 @@ const MENUBAR: &[MenuSection] = &[
             // ごみ箱を開く（#1326）。移動先を選ぶ項目なのでディレクトリへ置く。ツリーの
             // ごみ箱ノードと並ぶ 2 本目の入口で、ツリーを隠していても復元へ辿り着ける。
             MenuNode::Item(IDM_GO_RECYCLE_BIN),
+            MenuNode::Item(IDM_GO_VIRTUAL_TRASH),
         ],
     },
     MenuSection {

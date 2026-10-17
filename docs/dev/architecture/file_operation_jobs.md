@@ -348,6 +348,44 @@ pub struct JobContext<'a> {
 ——逆操作も再削除も単一 FS へ投げる形だから（投入側の `PendingDelete::from_sources` と二重に
 倒してある）。
 
+### 削除ジョブと仮想ごみ箱（#1434）
+
+通常削除（`permanent == false`）の `DeleteJob` は、`virtual_trash: Option<VirtualTrashPolicy>` が
+`Some` のとき、各グループの項目を `split_virtual` で次の 2 つに分ける。
+
+1. **仮想ごみ箱へ退避する分** — `WritableFileSystem::supports_virtual_trash(path)` が真で、
+   退避フォルダーの配下ではない項目（配下を退避すると自分自身へ入れ子になる）。
+2. **従来どおり消す分** — それ以外。シェルのごみ箱送り、または FS の恒久削除。
+
+退避する分は `trash_into_virtual`（`virtual_trash_jobs.rs`）が次の順で進める。
+
+1. **サイズ測定** — 動かす前に合計を測り、`max_bytes` を超えれば `AppError::VirtualTrashTooLarge`
+   で**何もせず**返す。測れなかったときも同じ。
+2. **期限切れの掃除** — 名前が器の形のものだけ恒久削除する。失敗は削除を止めない（ログのみ）。
+3. **器とマニフェスト** — `<root>\<YYYYMMDD-HHMMSS-xxxxxxxx>\` を作り、`manifest.toml` を書く。
+4. **移動ジョブの再利用** — 元の親ごとの番号を `rel_dir` として `MoveJob` に渡す。部分失敗・照合・
+   出所が残った項目の扱いは移動と同じ規約に乗る。
+5. **実績の読み替え** — 移動の実績のうち「出所が消えたもの」だけを退避扱い
+   （`TransferUndoInfo::virtual_trashed` / `virtual_trash_fs`）にし、`deleted_paths` と
+   `changed_any` にも載せる。出所を消せなかった項目の退避先の複製は消し、1 件も退避できなければ
+   器ごと消す。
+
+グループの先頭で退避を処理し、失敗なら `?` で抜ける——実績は抜ける前に書く規約のとおり。
+恒久削除（`permanent`）には効かない。
+
+**仮想ごみ箱に入らない削除**がある。`DeleteJob` を通らず、FS の削除（`delete_items` /
+`delete_items_partial`）を直接呼ぶ次の経路である。
+
+- **移動の出所削除** — 運んだ先に中身があるので、出所の複製を退避しても意味がない（移動の
+  Undo も宛先側で行う）。
+- **リンクの Undo** — 作ったリンクを消すだけで、中身は別の場所にある。
+- **フォルダー同期の適用・ファイル分割** — ジョブ内部の後始末（同期の削除計画の適用・分割や
+  結合の途中失敗で出た生成物の片付け。`file_split.rs`）であり、利用者が削除として選んだ
+  ものではない。
+
+一方、`request_delete_items` を使う経路（コピー・作成などの Undo が生成物を消す場合を含む）は
+`DeleteJob` なので、対象の場所であれば退避になる。
+
 転送（`CopyJob` / `MoveJob`）はグループ単位で次のいずれかへ振り分ける。
 
 - ネイティブ転送: グループの出所 FS が宛先と **同一インスタンス** かつ

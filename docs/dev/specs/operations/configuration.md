@@ -1506,6 +1506,8 @@ remember_cursor_positions = true
 | `parallel_transfers` | `Option<bool>` | 無関係な宛先どうしの操作（コピー / 移動 / 複製 / 圧縮 / 展開）を同時に実行するか。`None`/未設定と `false` は無効（既定・現行挙動＝1 件ずつ） |
 | `verify_after_copy` | `Option<bool>` | コピーの後で出所と宛先を読み直して SHA-256 で照合するか（の既定）。`None`/未設定と `false` は無効（既定・現行挙動＝照合しない） |
 | `verify_after_move` | `Option<bool>` | FS をまたぐ移動・別ボリュームの移動で、出所を消す前に出所と宛先を読み直して SHA-256 で照合するか（の既定、#2621）。`None`/未設定と `false` は無効（既定・現行挙動＝照合しない） |
+| `virtual_trash_days` | `Option<u32>` | 仮想ごみ箱（#1434）に退避した削除を残す日数。`None`/未設定は **7**、上限 3650 にクランプ。**`0` で仮想ごみ箱を無効**にし、ごみ箱の無い保存先の削除は従来どおり恒久削除になる |
+| `virtual_trash_max_mb` | `Option<u64>` | 1 回の削除で仮想ごみ箱へ退避できる合計サイズの上限（MiB）。`None`/未設定は **1024**、1〜1048576 にクランプ。超えると何も消さずに `Shift+Delete` を案内する |
 | `attention_flash_taskbar` | `Option<bool>` | ジョブ完了・入力待ちのとき、窓が前面に無ければタスクバーのボタンを点滅するか（#2669）。`None`/未設定と `false` は無効（既定・現行挙動）。詳細は[下の節](#attention_flash_taskbar2669) |
 | `attention_restore_minimized` | `Option<bool>` | 同じ契機で、窓が最小化されていたら元のサイズへ戻すか（#2669）。`None`/未設定と `false` は無効（既定・現行挙動）。詳細は[下の節](#attention_restore_minimized2669) |
 
@@ -1520,6 +1522,8 @@ flatten_separator = "_"
 parallel_transfers = false
 verify_after_copy = false
 verify_after_move = false
+virtual_trash_days = 7
+virtual_trash_max_mb = 1024
 attention_flash_taskbar = false
 attention_restore_minimized = false
 ```
@@ -1702,6 +1706,23 @@ attention_restore_minimized = false
 （`ConflictResolver` が `ConflictInfo` へ刻む）・
 `src/presentation/dialogs/overwrite_confirm_dialog.rs`（「新しい」印）・
 `src/presentation/dialogs/settings_dialog/category/panel_timestamps.rs`。
+
+#### `virtual_trash_days` / `virtual_trash_max_mb`（#1434）
+
+ごみ箱の無い保存先（SFTP / FTP・WebDAV・S3、ローカルの共有・ネットワークドライブ・リムーバブル）の
+通常削除を、exe の隣の `virtual-trash\` への退避に置き換える機能の設定です。仕組みは
+[commands.md の削除](commands.md#削除)、記録は [undo_redo.md](../../architecture/undo_redo.md#仮想ごみ箱1434)。
+
+- `virtual_trash_days` は保持日数です。退避するたびに、期限を過ぎた器（名前が
+  `YYYYMMDD-HHMMSS-xxxxxxxx` の形のもの）だけを恒久削除します。**`0` は機能の無効化**で、掃除も
+  しません。退避済みの分は無効にした後でも `Z` で戻せます（記録が退避先の FS を持つため）。
+- `virtual_trash_max_mb` は 1 回の削除の合計サイズの上限です。測ってから動かすので、超えたときは
+  1 件も消えません。
+- 設定ダイアログには項目が無く、`config.toml` で直接編集します。起動時と設定ダイアログの OK で
+  `JobManager` へ流し込みます（`set_virtual_trash`）。以後の削除から効きます。
+
+実装: `src/domain/virtual_trash.rs`（方針・器の名前・期限・マニフェスト）・
+`src/application/job_manager/virtual_trash_jobs.rs`（退避と復元）。
 
 #### `parallel_transfers`（#1475）
 

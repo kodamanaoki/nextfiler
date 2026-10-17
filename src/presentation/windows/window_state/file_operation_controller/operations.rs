@@ -9606,6 +9606,36 @@ impl FileOperationController {
         }
     }
 
+    /// アクティブペインで仮想ごみ箱の退避フォルダー（#1434）を開く。
+    ///
+    /// 退避フォルダーは exe の隣のローカルフォルダーなので、存在確認は UI スレッドで行ってよい。
+    /// まだ無いとき（一度も退避していない）は**作らずに**トーストで伝える。
+    pub fn handle_go_virtual_trash(state: &mut WindowState, window: HWND) {
+        let dir = crate::infrastructure::app_paths::virtual_trash_dir();
+        Self::open_virtual_trash_at(state, window, dir);
+    }
+
+    fn open_virtual_trash_at(state: &mut WindowState, window: HWND, dir: PathBuf) {
+        if !dir.is_dir() {
+            use crate::presentation::components::toast_notification::ToastOptions;
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::info(crate::fl!(
+                    "toast-virtual-trash-not-created"
+                )));
+            }
+            LayoutController::restore_focus(state);
+            return;
+        }
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        NavigationController::navigate_to_path(
+            state,
+            window,
+            active_idx,
+            VirtualPath::Physical(dir),
+            Some(String::new()),
+        );
+    }
+
     /// アクティブペインでごみ箱を開く（#1326）。
     ///
     /// ツリーのごみ箱ノードと同じ行き先（`VirtualPath::Shell`）へ、通常のナビゲーション経路で
@@ -11484,6 +11514,38 @@ mod tests {
         pane.active_tab_mut().list_view = Some(lv);
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
         (state, dialogs, fs)
+    }
+
+    /// 退避フォルダーがまだ無いとき、仮想ごみ箱を開くコマンドはフォルダーを作らず、
+    /// 移動の要求も出さない（#1434）。
+    #[test]
+    fn open_virtual_trash_does_not_create_a_missing_folder() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+        use crate::tests::mocks::MockFileSystem;
+
+        let fs = std::sync::Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let (mut state, dialogs) = create_test_state_observing_dialogs(fs);
+        let missing = std::env::temp_dir().join(format!(
+            "nf-vtrash-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        assert!(!missing.exists());
+
+        FileOperationController::open_virtual_trash_at(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            missing.clone(),
+        );
+
+        assert!(
+            !missing.exists(),
+            "存在しない退避フォルダーを作ってはならない"
+        );
+        assert!(dialogs.error_calls.lock().unwrap().is_empty());
     }
 
     /// ごみ箱を開く（#1326）が、ツリーのごみ箱ノードと**同じ行き先**を要求すること。
