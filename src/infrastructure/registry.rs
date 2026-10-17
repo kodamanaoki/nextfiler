@@ -13,7 +13,7 @@
 //! 他アプリのキーへは書かない。読み取りの [`RegKey::open`] は従来どおり `KEY_READ` のみで、
 //! 書き込みが要る場面では [`RegKey::open_for_write`] を別に使う。
 
-use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Registry::{
     HKEY, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ,
     REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
@@ -47,11 +47,14 @@ impl RegKey {
     /// `root\subkey` を書き込み可能で開く。無ければ作る（`RegCreateKeyExW`）。
     /// **HKCU 配下の自アプリの値に限って**使うこと（[`Self::set_string`] / [`Self::delete_value`]
     /// と対）。`KEY_QUERY_VALUE` も含めるため、開いたキーで `read_string` 等も使える。
-    pub fn open_for_write(root: HKEY, subkey: &str) -> Option<Self> {
+    ///
+    /// 失敗は `WIN32_ERROR` のまま返す。途中の親キーを作った直後に別の誰かがそれを消すと
+    /// `ERROR_KEY_DELETED` になる（#2698）ので、コードを捨てると原因が追えない。
+    pub fn open_for_write(root: HKEY, subkey: &str) -> Result<Self, WIN32_ERROR> {
         let w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             let mut hkey = HKEY::default();
-            RegCreateKeyExW(
+            let res = RegCreateKeyExW(
                 root,
                 PCWSTR(w.as_ptr()),
                 None,
@@ -61,9 +64,26 @@ impl RegKey {
                 None,
                 &mut hkey,
                 None,
-            )
-            .is_ok()
-            .then_some(RegKey(hkey))
+            );
+            if res.is_ok() { Ok(RegKey(hkey)) } else { Err(res) }
+        }
+    }
+
+    /// `root\subkey` を書き込み可能で開く。[`Self::open_for_write`] と違い**キーを作らない**
+    /// （値を消すだけの用途で、無いキーを作ってから消す無駄を避ける。#2698）。無ければ
+    /// `ERROR_FILE_NOT_FOUND`。
+    pub fn open_existing_for_write(root: HKEY, subkey: &str) -> Result<Self, WIN32_ERROR> {
+        let w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let mut hkey = HKEY::default();
+            let res = RegOpenKeyExW(
+                root,
+                PCWSTR(w.as_ptr()),
+                Some(0),
+                KEY_SET_VALUE | KEY_QUERY_VALUE,
+                &mut hkey,
+            );
+            if res.is_ok() { Ok(RegKey(hkey)) } else { Err(res) }
         }
     }
 
