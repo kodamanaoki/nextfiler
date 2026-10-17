@@ -1258,13 +1258,11 @@ mod tests {
     /// 書庫の書き換え失敗が i18n キーの生文字列で利用者へ出る。
     #[test]
     fn from_io_unwraps_an_app_error_carried_through_a_writer() {
-        let carried = io::Error::other(AppError::ArchiveError(ErrorDetail::key(
-            "error-detail-archive-write-replace-failed",
-        )));
+        // 比べるのは「包む前と同じ詳細が戻るか」で、キーの文言そのものではない。
+        let detail = ErrorDetail::key("error-detail-archive-write-replace-failed");
+        let carried = io::Error::other(AppError::ArchiveError(detail.clone()));
         match AppError::from_io(carried) {
-            AppError::ArchiveError(ErrorDetail::Localized { key, .. }) => {
-                assert_eq!(key, "error-detail-archive-write-replace-failed");
-            }
+            AppError::ArchiveError(back) => assert_eq!(back, detail),
             other => panic!("ArchiveError のキーが戻るべき: {other:?}"),
         }
         // ふつうの I/O 失敗は従来どおり `Io`。
