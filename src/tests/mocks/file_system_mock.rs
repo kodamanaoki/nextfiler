@@ -2225,6 +2225,65 @@ impl FileSystem for MockDelegatingFs {
     }
 }
 
+/// 物理ファイルの上に載った FS のモック（#1477）。物理書庫の書庫 FS が名乗る
+/// [`FileSystem::backing_file`] だけを足し、読み書きは基底へそのまま流す。
+///
+/// 「同じ書庫を 2 つのペインで別インスタンスとして開いた」状況を、実書庫なしで作るために使う。
+pub struct MockBackedFs {
+    base: MockFileSystem,
+    backing: PathBuf,
+}
+
+impl MockBackedFs {
+    pub fn new(backing: &str) -> Self {
+        Self {
+            base: MockFileSystem::new(vec![]),
+            backing: PathBuf::from(backing),
+        }
+    }
+}
+
+impl FileSystem for MockBackedFs {
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.base.list_directory(path, sink, cancel)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.base.exists(path)
+    }
+
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        self.base.list_drives()
+    }
+
+    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+        self.base.get_item(path)
+    }
+
+    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.base.open_read(path)
+    }
+
+    fn backing_file(&self) -> Option<&Path> {
+        Some(self.backing.as_path())
+    }
+
+    /// 書き込みを基底へ委譲するので、同一性も基底を名乗る（#1763 の規約）。同じ書庫かどうかは
+    /// 自分の `backing_file` で答える（`is_same_store` は剥がす前の名乗りも見る）。
+    fn delegation_base(&self) -> Option<&dyn FileSystem> {
+        Some(&self.base)
+    }
+
+    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+        self.base.as_writable()
+    }
+}
+
 #[cfg(test)]
 mod zone_identifier_tests {
     use super::*;

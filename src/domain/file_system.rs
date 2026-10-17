@@ -883,6 +883,47 @@ pub fn is_same_filesystem(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
     )
 }
 
+/// `a` と `b` が**同じ保存先**を指すか（#1477）。[`is_same_filesystem`] に加えて、同じ物理書庫を
+/// 背負う別インスタンスも同一とみなす。**自己転送・冗長転送の判定にだけ使う**（ネイティブ転送の
+/// 判定は従来どおりインスタンス同一性）。
+pub fn is_same_store(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
+    if is_same_filesystem(a, b) {
+        return true;
+    }
+    match (backing_file_of(a), backing_file_of(b)) {
+        (Some(x), Some(y)) => same_physical_path(x, y),
+        _ => false,
+    }
+}
+
+/// `fs` が背負う物理ファイル。名乗るのは委譲ラッパー自身でも基底でもよい——検索結果の
+/// `SearchFileSystem` は書庫 FS を包んでも自分では名乗らない（基底が答える）。
+fn backing_file_of(fs: &dyn FileSystem) -> Option<&Path> {
+    fs.backing_file()
+        .or_else(|| identity_base(fs).backing_file())
+}
+
+/// 物理パスをコンポーネント列へ割る（区切りは `/` `\` の両方、大小無視、空要素は捨てる）。
+fn physical_components(path: &Path) -> Vec<String> {
+    path.to_string_lossy()
+        .split(['/', '\\'])
+        .filter(|c| !c.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// 2 つの物理パスが同じか（区切り `/` と `\` を同一視、大小無視, #1477）。
+pub fn same_physical_path(a: &Path, b: &Path) -> bool {
+    physical_components(a) == physical_components(b)
+}
+
+/// `path` が `ancestor` そのもの、またはその配下か（コンポーネント単位・大小無視, #1477）。
+/// `C:\work` は `C:\workspace\a.zip` を含まない。
+pub fn physical_path_contains(ancestor: &Path, path: &Path) -> bool {
+    let (anc, p) = (physical_components(ancestor), physical_components(path));
+    !anc.is_empty() && p.starts_with(&anc)
+}
+
 /// 項目の照会（`stat` / `HEAD` / `get_metadata`）の結果を [`FileSystem::try_exists`] の形へ
 /// 畳む（#2139）。
 ///
@@ -1192,6 +1233,14 @@ pub trait FileSystem: Send + Sync {
     /// 入れ子（手打ちでのみ到達する `search://search://…`）は
     /// [`is_same_filesystem`] 側が繰り返し剥がすので、実装は**自分の 1 段下**を返せばよい。
     fn delegation_base(&self) -> Option<&dyn FileSystem> {
+        None
+    }
+
+    /// この FS 全体が載っている**物理ファイル**（物理書庫の書庫 FS なら書庫ファイルのパス）。#1477。
+    /// 書庫 FS はペインごとに別インスタンスなので、ポインター比較（[`is_same_filesystem`]）では
+    /// 同じ書庫を 2 つのペインで開いたときに「別の FS」になり、自己転送ガードが効かない。
+    /// 既定は `None`。ネストした書庫（一時コピー）は `None`。
+    fn backing_file(&self) -> Option<&Path> {
         None
     }
 

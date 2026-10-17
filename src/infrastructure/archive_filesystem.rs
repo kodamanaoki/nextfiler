@@ -214,6 +214,14 @@ impl FileSystem for ArchiveFileSystem {
         (self._temp_guards.is_empty() && self.provider.editor().is_some()).then_some(self)
     }
 
+    /// 物理書庫なら書庫ファイルのパス（#1477）。ネストした書庫（一時コピー）は物理の同一性を
+    /// 名乗れないので `None`。
+    fn backing_file(&self) -> Option<&std::path::Path> {
+        self._temp_guards
+            .is_empty()
+            .then_some(self.archive_path.as_path())
+    }
+
     /// アーカイブ内にドライブの概念はないため、常に空ベクターを返す。
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         Ok(Vec::new())

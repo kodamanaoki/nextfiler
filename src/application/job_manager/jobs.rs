@@ -2902,6 +2902,64 @@ impl FileJob for CopyJob {
     }
 }
 
+/// 書庫の自己移動（#1477）を断る。`MoveJob` の FS 跨ぎ（ストリーミング）の腕が、転送の前に呼ぶ。
+///
+/// 次のどちらかに当たる出所があれば `Err`（1 件も運ばない）——
+///
+/// 1. 宛先が物理書庫で、出所が**その書庫ファイル自身またはそれを含むフォルダー**。書庫を
+///    エントリとして書き込んだ後に出所（物理書庫）を消して、書庫ごと失う。
+/// 2. 出所と宛先が**同じ書庫**（別インスタンスでもよい）で、出所の親が宛先と同じ（その場への
+///    移動）、または宛先が出所自身・その配下。自分自身を同じエントリへ書いた後に出所を消すと、
+///    唯一のエントリが消える。宛先で別の名前になる項目（`dest_name`）は、その場での改名なので
+///    親が同じでも断らない。
+fn refuse_archive_self_move(
+    src_fs: &dyn FileSystem,
+    dest_fs: &dyn FileSystem,
+    paths: &[PathBuf],
+    names: &[String],
+    dest_names: &[Option<String>],
+    dest: &std::path::Path,
+) -> Result<(), AppError> {
+    use crate::domain::error::ErrorDetail;
+    use crate::domain::file_system::{is_same_store, physical_path_contains};
+    let Some(archive) = dest_fs.backing_file() else {
+        return Ok(());
+    };
+    if paths.iter().any(|p| physical_path_contains(p, archive)) {
+        return Err(AppError::ArchiveError(ErrorDetail::key(
+            "error-detail-archive-move-into-itself",
+        )));
+    }
+    if !is_same_store(src_fs, dest_fs) {
+        return Ok(());
+    }
+    // 書庫内パスは先頭末尾の区切りを落として `/` 区切りにそろえる。
+    let norm = |p: &std::path::Path| {
+        p.to_string_lossy()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_string()
+    };
+    let dest_norm = norm(dest);
+    let onto_itself = paths.iter().enumerate().any(|(i, p)| {
+        let src_norm = norm(p);
+        let parent = src_norm.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let renamed = match (dest_names.get(i), names.get(i)) {
+            (Some(Some(dn)), Some(n)) => dn != n,
+            _ => false,
+        };
+        (parent == dest_norm && !renamed)
+            || dest_norm == src_norm
+            || dest_norm.starts_with(&format!("{src_norm}/"))
+    });
+    if onto_itself {
+        return Err(AppError::ArchiveError(ErrorDetail::key(
+            "error-detail-move-onto-itself",
+        )));
+    }
+    Ok(())
+}
+
 pub struct MoveJob {
     /// 移動対象。項目ごとに `(パス, 表示名, 出所 FS)` を持ち、複数 FS 跨ぎの選択にも対応する。
     pub items: Vec<TransferSource>,
@@ -3327,6 +3385,17 @@ impl FileJob for MoveJob {
                     undo.add_native(&src_fs, &paths, dests);
                     res.and(acl_res)?;
                 } else {
+                    // 書庫（#1477）の自己移動は、**何も書く前に**断る。書庫へ commit した後に出所を消すと、
+                    // 唯一の実体（書庫ファイルそのもの、または書庫の中の同じエントリ）を失う。UI の
+                    // ガード（`evaluate_drop`）を通らない投入（Undo/Redo・外部ドロップ等）のための最後の砦。
+                    refuse_archive_self_move(
+                        src_fs.as_ref(),
+                        self.dest_fs.as_ref(),
+                        &paths,
+                        &names,
+                        &dest_names,
+                        &dest,
+                    )?;
                     // 異なる FS 間、またはネイティブ転送非対応の同一 FS は、コピーしてから
                     // 「コピー成功項目のみ」を出所 FS から削除する（部分失敗時に未コピー項目を消さない）。
                     // 後段削除で実名を表示するため、パス→表示名の対応を保持しておく（#467）。

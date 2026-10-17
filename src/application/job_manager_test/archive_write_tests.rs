@@ -270,3 +270,113 @@ fn move_from_zip_to_local_deletes_the_entries_from_the_archive() {
         "移動した分が書庫から消えていない"
     );
 }
+
+/// `MoveJob` を 1 回走らせて結果を返す（出所 FS・宛先 FS・宛先ディレクトリを指定する）。
+fn run_move(
+    items: Vec<(PathBuf, Arc<dyn FileSystem>)>,
+    dest: PathBuf,
+    dest_fs: Arc<dyn FileSystem>,
+) -> Result<(), AppError> {
+    let job = MoveJob {
+        items: items
+            .into_iter()
+            .map(|(path, fs)| TransferSource {
+                dest_name: None,
+                descend: None,
+                subtree: None,
+                name: path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                path,
+                fs,
+                rel_dir: Vec::new(),
+            })
+            .collect(),
+        dest,
+        dest_fs,
+        hwnd: None,
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        verify: false,
+    };
+    let cancel = AtomicBool::new(false);
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let progress = |_: ProgressInfo| {};
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &ui,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    job.execute(&ctx)
+}
+
+/// 書庫自身（またはそれを含むフォルダー）をその書庫の中へ移すと、書庫を commit した後に物理
+/// 書庫が消える。何も書かずに断り、書庫が無傷で残ること。
+#[test]
+fn move_of_the_archive_itself_into_it_is_refused_and_the_archive_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let zip = work.join("a.zip");
+    make_zip(&zip, &[("x.txt", b"XXX")]);
+    let before = std::fs::read(&zip).unwrap();
+
+    let local: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    for src in [zip.clone(), work.clone()] {
+        let dest_fs: Arc<dyn FileSystem> = archive_fs(&zip);
+        let result = run_move(vec![(src.clone(), local.clone())], PathBuf::new(), dest_fs);
+        assert!(
+            matches!(
+                &result,
+                Err(AppError::ArchiveError(detail))
+                    if *detail == ErrorDetail::key("error-detail-archive-move-into-itself")
+            ),
+            "{}: {result:?}",
+            src.display()
+        );
+        assert!(zip.exists(), "{}: 物理書庫が消えた", src.display());
+        assert_eq!(std::fs::read(&zip).unwrap(), before);
+    }
+    assert_eq!(replace_count(&zip), 0);
+}
+
+/// 同じ zip を 2 つのインスタンスで開き（両ペイン）、ルートの `a.txt` を同じルートへ移す。
+/// 自分自身を書いた後に出所として消すと唯一のエントリが消える。断って中身ごと残ること。
+#[test]
+fn self_move_across_two_instances_of_the_same_archive_keeps_the_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = dir.path().join("a.zip");
+    make_zip(&zip, &[("a.txt", b"AAA"), ("b.txt", b"BBB")]);
+    let before = std::fs::read(&zip).unwrap();
+
+    let src_fs: Arc<dyn FileSystem> = archive_fs(&zip);
+    let dest_fs: Arc<dyn FileSystem> = archive_fs(&zip);
+    let result = run_move(
+        vec![(PathBuf::from("a.txt"), src_fs)],
+        PathBuf::new(),
+        dest_fs,
+    );
+    assert!(
+        matches!(
+            &result,
+            Err(AppError::ArchiveError(detail))
+                if *detail == ErrorDetail::key("error-detail-move-onto-itself")
+        ),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read(&zip).unwrap(), before);
+    assert_eq!(
+        read_all(&zip),
+        vec![
+            ("a.txt".to_string(), b"AAA".to_vec()),
+            ("b.txt".to_string(), b"BBB".to_vec())
+        ]
+    );
+}
