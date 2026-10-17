@@ -228,6 +228,8 @@ fn every_job_submission_path_sets_an_operation_label() {
         (OPERATIONS, "open_create_dir"),
         (OPERATIONS, "handle_create_file"),
         (OPERATIONS, "handle_create_from_template"),
+        // スマートペースト（#1367）。テンプレート作成と同じジョブを、貼り付けの動詞で立てる。
+        (OPERATIONS, "paste_clipboard_content"),
         (OPERATIONS, "submit_single_rename"),
         (OPERATIONS, "submit_compress"),
         (OPERATIONS, "open_whole_archive_extract"),

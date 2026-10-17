@@ -5360,10 +5360,11 @@ impl FileOperationController {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return false;
         };
-        let fs = pane.get_current_fs();
-        pane.get_current_path().is_physical()
-            && is_same_filesystem(fs.as_ref(), state.services.file_system.as_ref())
-            && fs.as_writable().is_some()
+        is_local_physical_dest(
+            pane.get_current_path(),
+            &pane.get_current_fs(),
+            state.services.file_system.as_ref(),
+        )
     }
 
     /// `pane_index` に**並んでいる項目**が、外部プロセスへ渡せる OS のパスを持つか
@@ -6659,7 +6660,7 @@ impl FileOperationController {
     /// `JobId` と紐付けて預け、完了通知（[`finish_paste_move`](Self::finish_paste_move)）で
     /// 成功が確定してから申告する。
     ///
-    /// クリップボードの中身により 3 経路に分かれる（#874 で後 2 者を追加）。
+    /// クリップボードの中身により 4 経路に分かれる（#874 で 2・3 を、#1367 で 4 を追加）。
     ///
     /// 1. **自前の仮想データ**（クラウド／アーカイブを自分で載せたもの）: 遅延レンダリングを
     ///    経由せず、投入時に記録したソース（[`VirtualClipboardSource`]）から直接クロス FS 転送する。
@@ -6676,7 +6677,7 @@ impl FileOperationController {
     fn paste_to(state: &mut WindowState, window: HWND, dest: PasteDest) {
         use crate::presentation::itemviews::clipboard;
 
-        // 読み取り専用（アーカイブ等）なら 3 経路とも書けないので、分岐より前に 1 か所で弾く
+        // 読み取り専用（アーカイブ等）ならどの経路も書けないので、分岐より前に 1 か所で弾く
         // （#1328）。メニューは有効条件でグレーになるが、`[keybindings]` のキーはそこを通らない。
         if !Self::writable_or_warn(state, &dest.fs) {
             return;
@@ -6698,6 +6699,20 @@ impl FileOperationController {
 
         if clipboard::file_group::clipboard_has_file_group() {
             Self::paste_file_group(state, window, dest);
+            return;
+        }
+
+        // ファイル形式（`CF_HDROP`）が**載っているのに取り出せなかった**とき（他アプリが握って
+        // いる・中身が空）は、スマートペーストへ進まない。ファイルとテキストを並べて載せる
+        // アプリのコピーで、ファイルを貼ったつもりが名前の `.txt` ができてしまう。
+        if clipboard::clipboard_has_files() {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(
+                    crate::presentation::components::toast_notification::ToastOptions::warning(
+                        crate::fl!("toast-clipboard-paste-fetch-failed"),
+                    ),
+                );
+            }
             return;
         }
 
@@ -6739,13 +6754,13 @@ impl FileOperationController {
             Some((bytes, ".txt"))
         } else {
             match clipboard::get_clipboard_image(window) {
-                Some(ClipboardImage::Png(bytes)) if smart_paste::is_png(&bytes) => {
-                    Some((bytes, ".png"))
-                }
-                Some(ClipboardImage::Png(_)) => {
-                    warn(state, crate::fl!("toast-smart-paste-unsupported-image"));
-                    return;
-                }
+                Some(ClipboardImage::Png(bytes)) => match smart_paste::trim_png(bytes) {
+                    Some(png) => Some((png, ".png")),
+                    None => {
+                        warn(state, crate::fl!("toast-smart-paste-unsupported-image"));
+                        return;
+                    }
+                },
                 Some(ClipboardImage::Dib(dib)) => match smart_paste::dib_to_rgba(&dib) {
                     Ok(image) => Some((smart_paste::encode_png(&image), ".png")),
                     Err(e) => {
@@ -6758,13 +6773,16 @@ impl FileOperationController {
             }
         };
         let Some((bytes, extension)) = content else {
+            // 形式はあるのに中身が取れなかった（空のテキスト・送り手が既に居ない）。黙ると
+            // 「押したのに何も起きない」になる。形式が 1 つも無い（キー割当から空のクリップボードで
+            // 呼んだ）ときは従来どおり黙る。
+            if clipboard::clipboard_has_pastable_content() {
+                warn(state, crate::fl!("toast-clipboard-paste-fetch-failed"));
+            }
             return;
         };
 
-        if !(dest.dest.is_physical()
-            && is_same_filesystem(dest.fs.as_ref(), state.services.file_system.as_ref())
-            && dest.fs.as_writable().is_some())
-        {
+        if !is_local_physical_dest(&dest.dest, &dest.fs, state.services.file_system.as_ref()) {
             warn(state, crate::fl!("toast-smart-paste-local-only"));
             return;
         }
@@ -6908,8 +6926,7 @@ impl FileOperationController {
     /// ファイルの貼り付けと同じ経路（宛先がクラウドでもよい）に乗せる。一時ディレクトリは転送
     /// ジョブの完了時に削除する（`pending_paste_temp`）。投入できなかったときはこの場で消す。
     ///
-    /// 実体化はクリップボードのデータオブジェクトが載っていないときも呼ばれる（貼り付け可能な
-    /// 形式が何も無い場合）。そのときは `None` が返るので黙って何もしない。
+    /// 呼ぶのは `FileGroupDescriptor` が載っているときだけ（[`paste_to`](Self::paste_to) が先に見る）。
     fn paste_file_group(state: &mut WindowState, window: HWND, dest: PasteDest) {
         use crate::presentation::components::toast_notification::ToastOptions;
         use crate::presentation::itemviews::clipboard::file_group;
@@ -9857,6 +9874,18 @@ fn default_is_move<'a>(
 ///
 /// 判定できないとき（`transfer_undo` が無い）は **申告しない**。取りこぼしても切り取り元の
 /// 表示が残るだけだが、誤って申告すると移動されていない項目まで完了扱いになる。
+/// `path` / `fs` の組がローカルの物理フォルダー（書き込める）か（#882 / #884 / #1367）。
+/// [`FileOperationController::local_physical_dest_ok`] はカレントを、スマートペーストは貼り付けの
+/// 宛先（選択フォルダーのこともある）を、この 1 本で判定する。ごみ箱（`VirtualPath::Shell`）は
+/// ローカル FS を共有するのでパス種別の方で外れる。
+fn is_local_physical_dest(
+    path: &VirtualPath,
+    fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
+    local_fs: &dyn crate::domain::FileSystem,
+) -> bool {
+    path.is_physical() && is_same_filesystem(fs.as_ref(), local_fs) && fs.as_writable().is_some()
+}
+
 pub(super) fn paste_move_completed(
     top_level: usize,
     info: Option<&crate::application::job_manager::TransferUndoInfo>,
@@ -10161,6 +10190,32 @@ mod tests {
 
     /// スマートペースト（#1367）の作成物は、名前が書式の基底＋拡張子で衝突時は `(2)` へ送られ、
     /// 記録は**貼り付けたバイト列ごと** `FromTemplate` で持つ（Redo が同じ中身を書き戻す）。
+    /// スマートペースト（#1367）の宛先判定。ローカル FS の物理パスだけが通り、別の FS・
+    /// ローカル FS を共有するシェル名前空間（ごみ箱など）は落ちる。
+    #[test]
+    fn local_physical_dest_needs_local_fs_and_physical_path() {
+        use crate::tests::mocks::MockFileSystem;
+
+        let local: std::sync::Arc<dyn crate::domain::FileSystem> =
+            std::sync::Arc::new(MockFileSystem::new(vec![]));
+        let other: std::sync::Arc<dyn crate::domain::FileSystem> =
+            std::sync::Arc::new(MockFileSystem::new(vec![]));
+        let dir = VirtualPath::Physical(PathBuf::from(r"C:\dir"));
+        assert!(is_local_physical_dest(&dir, &local, local.as_ref()));
+        assert!(
+            !is_local_physical_dest(&dir, &other, local.as_ref()),
+            "別の FS（クラウド・書庫）へは作らない"
+        );
+        assert!(
+            !is_local_physical_dest(
+                &VirtualPath::Shell("shell:RecycleBinFolder".to_string()),
+                &local,
+                local.as_ref()
+            ),
+            "ローカル FS を共有するシェル名前空間はパス種別で落とす"
+        );
+    }
+
     #[test]
     fn smart_paste_record_keeps_bytes_for_redo() {
         use crate::domain::shell_new::ShellNewContent;

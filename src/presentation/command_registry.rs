@@ -555,11 +555,14 @@ fn needs_paste(ctx: &CommandContext) -> bool {
 /// （`FileOperationController::handle_paste_into_folder` の `writable_or_warn` と
 /// `evaluate_drop`）が最後の砦として見る。
 ///
-/// テキストか画像だけのとき（スマートペースト, #1367）も有効にする。宛先がローカルの物理
-/// フォルダーかは選択フォルダー側の性質でカレントの材料からは決まらないので、実行側
-/// （`FileOperationController::paste_clipboard_content`）が判定して警告トーストで返す。
+/// テキストか画像だけのとき（スマートペースト, #1367）は、カレントがローカルの物理フォルダー
+/// のときだけ有効にする。テキストはほぼ常にクリップボードにあるので、これが無いとクラウドや
+/// 書庫でフォルダーを選ぶたびに「押すと必ず断られる」項目が出る。ローカルのフォルダーの子は
+/// ローカルなので、カレントで決めてよい。検索結果など横断のビューでは淡色になる（行の実体が
+/// ローカルでも）——その場合は宛先を開いてから貼る。宛先の最終判定は実行側
+/// （`FileOperationController::paste_clipboard_content`）が持つ。
 fn needs_paste_into_folder(ctx: &CommandContext) -> bool {
-    (ctx.clipboard_has_files || ctx.clipboard_has_content)
+    (ctx.clipboard_has_files || (ctx.clipboard_has_content && ctx.local_dest))
         && ctx.list_focused
         && ctx.single_folder_target
 }
@@ -6059,22 +6062,33 @@ mod tests {
         ));
     }
 
-    /// 選択フォルダーへの貼り付け（#1501）も、テキスト/画像だけで有効になる（#1367）。宛先の
-    /// ローカル判定は実行側が持つので、カレントの `local_dest` は見ない。
+    /// 選択フォルダーへの貼り付け（#1501）も、テキスト/画像だけで有効になる（#1367）。ただし
+    /// カレントがローカルの物理フォルダーのときだけ——クラウド／書庫では押すと必ず断られる。
     #[test]
     fn paste_into_folder_enabled_for_clipboard_content() {
         let ctx = CommandContext {
             clipboard_has_files: false,
             clipboard_has_content: true,
-            local_dest: false,
             ..full()
         };
         assert!(enabled(menu::IDM_PASTE_INTO_FOLDER, &ctx));
-        assert!(!enabled(
+        assert!(
+            !enabled(
+                menu::IDM_PASTE_INTO_FOLDER,
+                &CommandContext {
+                    local_dest: false,
+                    ..ctx
+                }
+            ),
+            "ローカルでないカレントのフォルダーへはテキスト/画像から作れない"
+        );
+        // ファイルなら従来どおり、ローカルでなくても有効（#1501）。
+        assert!(enabled(
             menu::IDM_PASTE_INTO_FOLDER,
             &CommandContext {
                 clipboard_has_content: false,
-                ..ctx
+                local_dest: false,
+                ..full()
             }
         ));
     }

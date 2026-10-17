@@ -3265,8 +3265,8 @@ pub struct FileOperationsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention_restore_minimized: Option<bool>,
     /// スマートペースト（#1367）で、クリップボードのテキスト/画像から作るファイル名の
-    /// **strftime 書式**（拡張子は含めない）。`None`/未設定は既定
-    /// [`DEFAULT_PASTE_NAME_FORMAT`](crate::application::smart_paste::DEFAULT_PASTE_NAME_FORMAT)。
+    /// **strftime 書式**（拡張子は含めない）。`None`/未設定は既定 `"clip_%Y%m%d_%H%M%S"`
+    /// （application 層の `smart_paste::DEFAULT_PASTE_NAME_FORMAT`）。
     ///
     /// 書式が不正・ファイル名に使えない結果になる場合の既定への倒しは `smart_paste` が持つ。
     #[serde(default, skip_serializing_if = "Option::is_none")]

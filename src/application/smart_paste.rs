@@ -17,8 +17,10 @@ use std::io::Write as _;
 /// 名前書式が未設定、または使えないときの既定の書式（拡張子は含めない）。
 pub const DEFAULT_PASTE_NAME_FORMAT: &str = "clip_%Y%m%d_%H%M%S";
 
-/// 画素数の上限。これを越える `CF_DIB` は巨大な確保を避けるため受け付けない。
-const MAX_PIXELS: u64 = 1 << 28;
+/// 画素数の上限（約 6700 万画素＝8K の正方形相当、RGBA で 256MiB）。これを越える `CF_DIB` は
+/// 受け付けない。変換と PNG 化は貼り付けた UI スレッドで行うので、確保と圧縮の大きさをここで
+/// 頭打ちにする（複数の 4K モニター全体のスクリーンショットでも 2500 万画素程度）。
+const MAX_PIXELS: u64 = 1 << 26;
 
 /// 貼り付けで作るファイルの名前部（拡張子なし）を返す。
 ///
@@ -69,6 +71,34 @@ const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 /// `bytes` が PNG のシグネチャで始まるか。
 pub fn is_png(bytes: &[u8]) -> bool {
     bytes.starts_with(&PNG_SIGNATURE)
+}
+
+/// クリップボードの登録形式 `"PNG"` の中身を、`IEND` チャンクの終わりまでに切り詰める。
+/// PNG として読めない（シグネチャが無い・チャンクが壊れている・`IEND` が無い）なら `None`。
+///
+/// クリップボードの `HGLOBAL` は要求より大きく確保されることがあり（`GlobalSize` は確保の
+/// 大きさを返す）、そのまま書くと末尾に余計なバイトの付いたファイルになる。
+pub fn trim_png(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+    if !is_png(&bytes) {
+        return None;
+    }
+    let mut at = PNG_SIGNATURE.len();
+    loop {
+        let len = bytes.get(at..at.checked_add(4)?)?;
+        let len = u32::from_be_bytes(len.try_into().ok()?) as usize;
+        let kind = bytes.get(at.checked_add(4)?..at.checked_add(8)?)?;
+        let is_end = kind == b"IEND";
+        // 長さ（4）・種別（4）・データ・CRC（4）。
+        let end = at.checked_add(12)?.checked_add(len)?;
+        if end > bytes.len() {
+            return None;
+        }
+        if is_end {
+            bytes.truncate(end);
+            return Some(bytes);
+        }
+        at = end;
+    }
 }
 
 /// トップダウン・RGBA8 の画像。`pixels.len() == width * height * 4`。
@@ -226,18 +256,19 @@ fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 }
 
 /// 画像を PNG（8bit RGBA・フィルタなし）へエンコードする。
+///
+/// 行ごとに圧縮器へ流し、フィルタ行を付けた画素の複製は作らない（画像が大きいと複製だけで
+/// 画素と同じ大きさの確保になる）。
 pub fn encode_png(image: &RgbaImage) -> Vec<u8> {
     let row_len = image.width as usize * 4;
-    let mut raw = Vec::with_capacity((row_len + 1) * image.height as usize);
-    if row_len > 0 {
-        for row in image.pixels.chunks(row_len) {
-            raw.push(0);
-            raw.extend_from_slice(row);
-        }
-    }
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
     // Vec への書き込みは失敗しない。
-    let _ = encoder.write_all(&raw);
+    if row_len > 0 {
+        for row in image.pixels.chunks(row_len) {
+            let _ = encoder.write_all(&[0]);
+            let _ = encoder.write_all(row);
+        }
+    }
     let compressed = encoder.finish().unwrap_or_default();
 
     let mut ihdr = Vec::with_capacity(13);
@@ -413,6 +444,55 @@ mod tests {
         // BI_BITFIELDS でマスク領域が切れている。
         let cut = header(1, -1, 32, 3);
         assert_eq!(dib_to_rgba(&cut), Err(DibError::Truncated));
+    }
+
+    #[test]
+    fn trim_png_cuts_after_iend() {
+        let png = encode_png(&RgbaImage {
+            width: 1,
+            height: 1,
+            pixels: vec![1, 2, 3, 4],
+        });
+        let mut padded = png.clone();
+        padded.extend_from_slice(&[0u8; 37]);
+        assert_eq!(trim_png(padded), Some(png.clone()), "IEND より後ろは捨てる");
+        assert_eq!(trim_png(png.clone()), Some(png.clone()));
+        // IEND が無い・チャンクが途中で切れている・シグネチャが無い。
+        assert_eq!(trim_png(png[..png.len() - 12].to_vec()), None);
+        assert_eq!(trim_png(png[..png.len() - 3].to_vec()), None);
+        assert_eq!(trim_png(b"GIF89a..".to_vec()), None);
+    }
+
+    /// `BITMAPV5HEADER`（124 バイト）の `BI_BITFIELDS` はマスクをヘッダーの中に持ち、ヘッダーの
+    /// 直後から画素が始まる（`CF_DIBV5` から OS が合成した `CF_DIB` もこの形で来うる）。
+    #[test]
+    fn dib_v5_header_bitfields_accepted() {
+        let mut d = Vec::new();
+        d.extend_from_slice(&124u32.to_le_bytes());
+        d.extend_from_slice(&1i32.to_le_bytes());
+        d.extend_from_slice(&(-1i32).to_le_bytes());
+        d.extend_from_slice(&1u16.to_le_bytes());
+        d.extend_from_slice(&32u16.to_le_bytes());
+        d.extend_from_slice(&3u32.to_le_bytes());
+        d.extend_from_slice(&[0u8; 20]);
+        for m in [0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000] {
+            d.extend_from_slice(&m.to_le_bytes());
+        }
+        d.resize(124, 0);
+        d.extend_from_slice(&[10, 20, 30, 128]);
+        let img = dib_to_rgba(&d).unwrap();
+        assert_eq!(img.pixels, vec![30, 20, 10, 128]);
+    }
+
+    /// `biClrUsed` が非 0 なら、その数のカラーテーブル（4 バイトずつ）の後ろから画素が始まる。
+    #[test]
+    fn dib_color_table_is_skipped() {
+        let mut d = header(1, -1, 24, 0);
+        d[32..36].copy_from_slice(&2u32.to_le_bytes());
+        d.extend_from_slice(&[0xEE; 8]);
+        d.extend_from_slice(&[1, 2, 3, 0]);
+        let img = dib_to_rgba(&d).unwrap();
+        assert_eq!(img.pixels, vec![3, 2, 1, 255]);
     }
 
     #[test]
