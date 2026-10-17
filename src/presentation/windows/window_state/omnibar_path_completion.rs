@@ -23,7 +23,7 @@ use crate::domain::FileItem;
 use crate::domain::error::AppError;
 use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::path_completion::{
-    CANDIDATE_LIMIT, accept_text, candidate_text, folder_names, parent_location, rank, split_input,
+    CANDIDATE_LIMIT, accept_text, candidate_text, folder_names, rank, resolve_parent, split_input,
 };
 
 /// 親の綴り `parent_text` の子フォルダーの列挙を投げる。補完しない親・解決できない親なら `None`。
@@ -36,7 +36,11 @@ pub(super) fn request_completion_listing(
     parent_text: &str,
     target: ExpansionTarget,
 ) -> Option<JobId> {
-    let location = parent_location(parent_text)?;
+    // エイリアスの親（`/proj\`・`~\`、#1461）は展開した先を列挙する。
+    let sources = crate::presentation::location_alias_sources::AppAliasSources::new(
+        state.services.registered_folder_manager.get(),
+    );
+    let location = resolve_parent(parent_text, &sources)?;
     // FS の解決はフライアウトと同じくアクティブペインの `Navigator` に委ねる。失敗（未ログインの
     // クラウド・未接続の接続先）は黙って補完しない——打鍵のたびにログイン確認やエラーを
     // 出すわけにはいかない。
