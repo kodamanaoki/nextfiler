@@ -224,7 +224,7 @@ impl ConvertTextJob {
         let backed_up = (|| -> Result<(), AppError> {
             let mut writer = w.open_write(&bak, Some(raw.len() as u64), None, None)?;
             writer.write_all(&raw).map_err(AppError::Io)?;
-            writer.flush().map_err(AppError::Io)?;
+            writer.flush().map_err(AppError::from_io)?;
             Ok(())
         })();
         if let Err(e) = backed_up {
@@ -244,7 +244,7 @@ impl ConvertTextJob {
         let written = writer
             .write_all(&output)
             .and_then(|()| writer.flush())
-            .map_err(AppError::Io);
+            .map_err(AppError::from_io);
         drop(writer);
         if let Err(e) = written {
             outcome.preserved_backups.push(bak_name);

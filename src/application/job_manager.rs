@@ -3467,7 +3467,7 @@ fn copy_one_item(
                     byte_scope: crate::domain::file_system::ByteProgressScope::Item,
                 });
             }
-            writer.flush().map_err(AppError::Io)?;
+            writer.flush().map_err(AppError::from_io)?;
             // **書き込みハンドルを先に落とす**（#1827）。宛先の実体が確定するのが `flush()`
             // だとは限らない——`DropboxWriter::drop` はここでアップロードセッションを確定する
             // （`finish(false)`。#1080）。落とす前に日時を書くと、まだ在らない / これから

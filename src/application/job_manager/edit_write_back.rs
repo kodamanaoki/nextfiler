@@ -83,7 +83,7 @@ impl FileJob for EditWriteBackJob {
             written += n as u64;
             report(written);
         }
-        writer.flush()?;
+        writer.flush().map_err(AppError::from_io)?;
         // 書き込みハンドルを先に落とす。実体が確定するのが `flush` だとは限らない（Dropbox は
         // `Drop` でアップロードセッションを確定する。コピーの `copy_one_item` と同じ, #1827）。
         drop(writer);

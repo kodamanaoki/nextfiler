@@ -4,6 +4,8 @@ mod acl_option_tests;
 mod apply_view_props_tests;
 #[path = "job_manager_test/archive_password_tests.rs"]
 mod archive_password_tests;
+#[path = "job_manager_test/archive_write_tests.rs"]
+mod archive_write_tests;
 #[path = "job_manager_test/basic_ops_tests.rs"]
 mod basic_ops_tests;
 #[path = "job_manager_test/checksum_tests.rs"]

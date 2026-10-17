@@ -338,7 +338,7 @@ fn split_stream(
         }
         // クラウド FS では `flush` の完了がアップロードの完了。ここを待たずに次のパートへ
         // 進むと、進捗の「n 個目まで完了」が実際より先行する。
-        writer.flush().map_err(AppError::Io)?;
+        writer.flush().map_err(AppError::from_io)?;
         report(created.len(), written_total, &name);
 
         if eof && carry == filled {
@@ -492,7 +492,7 @@ fn join_stream(
     }
 
     // クラウド FS ではここでアップロードが完了する。完了の進捗はその後に送る。
-    writer.flush().map_err(AppError::Io)?;
+    writer.flush().map_err(AppError::from_io)?;
     report(parts.len(), written);
     Ok(())
 }

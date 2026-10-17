@@ -152,8 +152,8 @@ fn replace_all(haystack: &[u8], from: &[u8], to: &[u8]) -> (Vec<u8>, usize) {
     (out, hits)
 }
 
-fn plan() -> ZipEditPlan {
-    ZipEditPlan::default()
+fn plan() -> ArchiveEditPlan {
+    ArchiveEditPlan::default()
 }
 
 fn tmp() -> tempfile::TempDir {
@@ -262,9 +262,9 @@ fn added_entry_carries_the_given_local_dos_time() {
 
     let t = local_time(2024, 3, 5, 14, 30, 20);
     let mut p = plan();
-    p.additions.push(Addition {
+    p.additions.push(ArchiveAddition {
         path: "sub/new.txt".into(),
-        source: AddSource::File(src),
+        source: ArchiveAddSource::File(src),
         modified: Some(t),
     });
     apply(&path, CP_UTF8, &p, None).unwrap();
@@ -469,9 +469,9 @@ fn addition_replaces_an_existing_entry_of_the_same_name() {
     let src = dir.path().join("src.txt");
     std::fs::write(&src, b"new").unwrap();
     let mut p = plan();
-    p.additions.push(Addition {
+    p.additions.push(ArchiveAddition {
         path: "same.txt".into(),
-        source: AddSource::File(src),
+        source: ArchiveAddSource::File(src),
         modified: None,
     });
     apply(&path, CP_UTF8, &p, None).unwrap();
@@ -617,14 +617,14 @@ fn the_result_reads_back_with_the_app_provider() {
     p.deletions.push("del.txt".into());
     p.renames.push(("old".into(), "new".into()));
     p.copies.push(("表示.txt".into(), "コピー.txt".into()));
-    p.additions.push(Addition {
+    p.additions.push(ArchiveAddition {
         path: "dir/add.txt".into(),
-        source: AddSource::File(src),
+        source: ArchiveAddSource::File(src),
         modified: Some(local_time(2022, 2, 2, 2, 2, 2)),
     });
-    p.additions.push(Addition {
+    p.additions.push(ArchiveAddition {
         path: "empty.txt".into(),
-        source: AddSource::Empty,
+        source: ArchiveAddSource::Empty,
         modified: None,
     });
     apply(&path, CP932, &p, None).unwrap();
@@ -692,9 +692,9 @@ fn archive_comment_is_preserved() {
     assert!(!comment_before.is_empty());
 
     let mut p = plan();
-    p.additions.push(Addition {
+    p.additions.push(ArchiveAddition {
         path: "b.txt".into(),
-        source: AddSource::Empty,
+        source: ArchiveAddSource::Empty,
         modified: None,
     });
     apply(&path, CP_UTF8, &p, None).unwrap();
@@ -727,9 +727,9 @@ fn replace_count_counts_only_successful_replacements() {
     // 1 回の apply に複数の編集を詰めても置き換えは 1 回。
     let mut many = plan();
     many.renames.push(("b.txt".into(), "c.txt".into()));
-    many.additions.push(Addition {
+    many.additions.push(ArchiveAddition {
         path: "d.txt".into(),
-        source: AddSource::Empty,
+        source: ArchiveAddSource::Empty,
         modified: None,
     });
     apply(&path, CP_UTF8, &many, None).unwrap();

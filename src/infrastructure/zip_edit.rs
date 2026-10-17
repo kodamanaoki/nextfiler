@@ -17,11 +17,12 @@
 //! 暗号化・ZIP64・先頭にデータが付くもの（自己解凍）・分割は、書き始める前に断る
 //! （[`read_index`] も同じ判定）。壊れて見える書庫（ブロックの範囲が重なる等）も断る。
 //!
-//! # 契約との関係（M1）
+//! # 呼び出し元
 //!
-//! 呼び出し元は M3（`ArchiveFileSystem`）で結ぶ。それまでは使われないので `dead_code` を許す。
-#![allow(dead_code)]
+//! 計画の型（[`ArchiveEditPlan`] 等）は domain にあり、`ArchiveFileSystem` が
+//! `ArchiveEditor`（`ZipArchiveProvider` が実装）越しに呼ぶ。
 
+use crate::domain::archive_provider::{ArchiveAddSource, ArchiveAddition, ArchiveEditPlan};
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::code_page::CP_UTF8;
 use crate::infrastructure::dos_time::system_time_to_dos_local;
@@ -30,7 +31,7 @@ use crate::infrastructure::zip_utils;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
@@ -64,37 +65,6 @@ pub(crate) struct ZipIndexEntry {
     pub is_dir: bool,
     pub size: u64,
     pub last_modified: Option<SystemTime>,
-}
-
-/// 追加するエントリの中身。
-#[derive(Debug, Clone)]
-pub(crate) enum AddSource {
-    /// 中身を読む一時ファイル。
-    File(PathBuf),
-    Empty,
-    Directory,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct Addition {
-    pub path: String,
-    pub source: AddSource,
-    pub modified: Option<SystemTime>,
-}
-
-/// 1 回の書き換えで行う編集。適用順は deletions → renames → copies → retimes → additions。
-#[derive(Default)]
-pub(crate) struct ZipEditPlan {
-    /// エントリ path。フォルダーなら配下全部も消す。
-    pub deletions: Vec<String>,
-    /// (from, to)。ファイル単体、またはフォルダー接頭辞の付け替え。
-    pub renames: Vec<(String, String)>,
-    /// (from, to)。元を残したまま複製（ファイルまたはフォルダー）。
-    pub copies: Vec<(String, String)>,
-    /// 既存エントリの更新日時変更。
-    pub retimes: Vec<(String, SystemTime)>,
-    /// 新規。同名の既存（適用後に残るもの）があれば置き換える。
-    pub additions: Vec<Addition>,
 }
 
 // ─── エラー ────────────────────────────────────────────────────────────────
@@ -421,7 +391,7 @@ impl Work {
 
 struct Resolved {
     works: Vec<Work>,
-    additions: Vec<Addition>,
+    additions: Vec<ArchiveAddition>,
 }
 
 fn norm(p: &str) -> String {
@@ -459,7 +429,7 @@ fn ancestors_deepest_first(path: &str) -> Vec<&str> {
 
 fn resolve(
     entries: &[SrcEntry],
-    plan: &ZipEditPlan,
+    plan: &ArchiveEditPlan,
     now: SystemTime,
 ) -> Result<Resolved, AppError> {
     let mut works: Vec<Work> = entries
@@ -472,7 +442,7 @@ fn resolve(
             dos: None,
         })
         .collect();
-    let mut additions: Vec<Addition> = Vec::new();
+    let mut additions: Vec<ArchiveAddition> = Vec::new();
     // 去ったエントリの祖先を後で保全するための起点。
     let mut removal_roots: Vec<String> = Vec::new();
 
@@ -564,9 +534,9 @@ fn resolve(
             // 暗黙のディレクトリ: その時刻の明示エントリを足す。
             upsert_addition(
                 &mut additions,
-                Addition {
+                ArchiveAddition {
                     path,
-                    source: AddSource::Directory,
+                    source: ArchiveAddSource::Directory,
                     modified: Some(*time),
                 },
             );
@@ -581,7 +551,7 @@ fn resolve(
         works.retain(|w| w.path != path);
         upsert_addition(
             &mut additions,
-            Addition {
+            ArchiveAddition {
                 path,
                 source: a.source.clone(),
                 modified: a.modified,
@@ -595,9 +565,9 @@ fn resolve(
             let remains = works.iter().any(|w| under(&w.path, anc))
                 || additions.iter().any(|a| under(&a.path, anc));
             if !remains {
-                additions.push(Addition {
+                additions.push(ArchiveAddition {
                     path: anc.to_string(),
-                    source: AddSource::Directory,
+                    source: ArchiveAddSource::Directory,
                     modified: Some(now),
                 });
             }
@@ -608,7 +578,7 @@ fn resolve(
 }
 
 /// 同じ path の追加は後勝ちにする。
-fn upsert_addition(additions: &mut Vec<Addition>, add: Addition) {
+fn upsert_addition(additions: &mut Vec<ArchiveAddition>, add: ArchiveAddition) {
     additions.retain(|a| a.path != add.path);
     additions.push(add);
 }
@@ -622,7 +592,7 @@ fn dos_datetime(t: SystemTime) -> zip::DateTime {
 
 fn write_additions_zip(
     path: &Path,
-    additions: &[Addition],
+    additions: &[ArchiveAddition],
     now: SystemTime,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), AppError> {
@@ -637,7 +607,7 @@ fn write_additions_zip(
             .large_file(false)
             .last_modified_time(modified);
         match &a.source {
-            AddSource::Directory => {
+            ArchiveAddSource::Directory => {
                 writer
                     .add_directory(
                         a.path.as_str(),
@@ -645,7 +615,7 @@ fn write_additions_zip(
                     )
                     .map_err(zip_error)?;
             }
-            AddSource::Empty => {
+            ArchiveAddSource::Empty => {
                 writer
                     .start_file(
                         a.path.as_str(),
@@ -653,7 +623,7 @@ fn write_additions_zip(
                     )
                     .map_err(zip_error)?;
             }
-            AddSource::File(source) => {
+            ArchiveAddSource::File(source) => {
                 let mut input = File::open(source).map_err(AppError::Io)?;
                 let size = input.metadata().map_err(AppError::Io)?.len();
                 if size >= u32::MAX as u64 {
@@ -935,7 +905,7 @@ fn replace_file(archive: &Path, replacement: &Path) -> Result<(), AppError> {
 pub(crate) fn apply(
     archive: &Path,
     code_page: u32,
-    plan: &ZipEditPlan,
+    plan: &ArchiveEditPlan,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), AppError> {
     let lock = archive_lock(archive);

@@ -9,14 +9,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+mod writable;
+
+use writable::WriteState;
+
 /// アーカイブファイルを `FileSystem` トレイトとして扱うアダプター。
 ///
 /// `ArchiveProvider` に処理を委譲することで、ZIP / RAR / 7z / tar 系など
 /// 複数の圧縮形式をファイルシステムとして統一的にナビゲートできる。
 ///
-/// # 読み取り専用
-/// 書き込み操作（`as_writable`）および圧縮操作（`as_compressible`）は常に `None` を返す。
-/// アーカイブ内のファイルは展開せずに閲覧専用として扱われる。
+/// # 書き込み（#1477）
+/// 書けるのは**物理書庫の ZIP だけ**（`ArchiveProvider::editor` が `Some` で、一時コピーの
+/// ネストでない）。ネストした書庫と ZIP 以外は従来どおり読み取り専用（`as_writable` は `None`）。
+/// 圧縮操作（`as_compressible`）は常に `None`。
+///
+/// 書庫は 1 回の書き換えでしか変えられないので、`begin_write_batch` / `commit_write_batch` の間の
+/// 加える系の操作（`open_write` / `create_dir` / `create_file` / `update_timestamps`）は仮置きして
+/// commit で 1 回に適用する。バッチの外ではその場で 1 回適用する。書き換える系（改名・削除・複製）は
+/// 常にその場で適用する。書庫内の削除はごみ箱が無く戻せない（Undo の対象外）。
 ///
 /// # パス規則
 /// アーカイブ内パスは `/` 区切りの相対パスで表現する。
@@ -38,6 +48,8 @@ pub struct ArchiveFileSystem {
     /// には預かり所へ載せるしかない——provider は `password_for(archive_path)` でしか鍵を
     /// 受け取らない。`None` は鍵を尋ねられない FS（テストの直組み等）。
     password: Option<Arc<crate::application::archive_password::ArchivePassword>>,
+    /// 書き込みバッチの状態（#1477）。書き込み手段が FS から独立に生きるので `Arc`。
+    writes: Arc<WriteState>,
 }
 
 impl ArchiveFileSystem {
@@ -48,6 +60,7 @@ impl ArchiveFileSystem {
             _temp_guards: Vec::new(),
             _password_alias: None,
             password: None,
+            writes: Arc::default(),
         }
     }
 
@@ -63,6 +76,7 @@ impl ArchiveFileSystem {
             _temp_guards: temp_guards,
             _password_alias: None,
             password: None,
+            writes: Arc::default(),
         }
     }
 
@@ -79,6 +93,7 @@ impl ArchiveFileSystem {
             _temp_guards: temp_guards,
             _password_alias: Some(alias),
             password: None,
+            writes: Arc::default(),
         }
     }
 
@@ -168,11 +183,23 @@ impl FileSystem for ArchiveFileSystem {
         self.try_exists(path).unwrap_or(false)
     }
 
-    /// `path` に対応するエントリが存在するか返す。判定は `ArchiveProvider` に委譲する。
+    /// `path` に対応するエントリが存在するか返す。判定は `ArchiveProvider` に委譲する。書き込みバッチ中は
+    /// 仮置きした追加を先に見る（`writable.rs`、#1477）。
     ///
     /// `FileSystem::exists` にトークンの口が無いので `None`（`open_read` の doc を参照）。
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
-        self.provider.exists(&self.archive_path, path, None)
+        self.try_exists_impl(path)
+    }
+
+    /// 書庫内の照合は大小を区別する（provider の照合が厳密一致のため、#1477）。
+    fn name_equivalence(&self) -> crate::domain::file_system::NameEquivalence {
+        crate::domain::file_system::NameEquivalence::Exact
+    }
+
+    /// 物理書庫の編集できる形式（ZIP）だけが書ける（#1477）。ネストした書庫（一時コピー）は
+    /// 書き換えても元の書庫へ戻らないので読み取り専用のまま。
+    fn as_writable(&self) -> Option<&dyn crate::domain::file_system::WritableFileSystem> {
+        (self._temp_guards.is_empty() && self.provider.editor().is_some()).then_some(self)
     }
 
     /// アーカイブ内にドライブの概念はないため、常に空ベクターを返す。
@@ -204,42 +231,7 @@ impl FileSystem for ArchiveFileSystem {
             ));
         }
 
-        let name = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let parent = path.parent().unwrap_or(Path::new(""));
-
-        // 親ディレクトリを列挙し、名前一致するエントリの is_dir を権威として用いる。
-        // `get_item` にトークンの口が無いので `None`（`open_read(_bounded)` の doc を参照）。
-        let entries = self
-            .provider
-            .list_directory(&self.archive_path, parent, None)?;
-        let entry = entries
-            .into_iter()
-            .find(|e| e.name == name)
-            .ok_or_else(|| {
-                AppError::ArchiveError(
-                    format!("Path not found in archive: {}", path.display()).into(),
-                )
-            })?;
-
-        let file_type = if entry.is_dir {
-            FileType::Directory
-        } else if is_archive_extension(&name) {
-            FileType::Archive
-        } else {
-            FileType::File
-        };
-
-        Ok(FileItem::new(
-            name,
-            path.to_path_buf(),
-            file_type,
-            entry.size,
-            entry.last_modified,
-            0,
-        ))
+        self.get_item_impl(path)
     }
 
     /// パスの最終コンポーネントを表示名として返す。
