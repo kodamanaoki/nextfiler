@@ -33,6 +33,7 @@ use crate::domain::config::AppConfig;
 use super::panel::SettingsPanel;
 
 pub(crate) mod executable_prefix;
+pub mod panel_attention;
 pub mod panel_bookmark;
 pub mod panel_box;
 pub mod panel_cloud;
@@ -252,6 +253,16 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("file-operations"),
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_verify::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // 注意喚起（#2669）。ジョブ完了・入力待ちのときのタスクバー点滅と最小化の復元。**同じ
+    // `[file_operations]` を触る 5 枚目**で clone-modify-write。
+    CategorySpec {
+        id: "file-operations-attention",
+        i18n_key: "dialog-settings-category-file-operations-attention",
+        parent: Some("file-operations"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_attention::create(hwnd, font, dpi, deps.config)
         }),
     },
     // 確認と自動化（#1448 / #1484）。確認をどこで出す / 出さないか。「ファイル操作」の隣に

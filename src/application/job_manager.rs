@@ -23,6 +23,7 @@ mod flatten_descend;
 mod jobs;
 pub(crate) use jobs::create_dirs_entry_key;
 mod scheduler;
+mod text_convert_jobs;
 mod transfer_timestamps;
 pub use checksum_jobs::{CreateChecksumJob, VerifyChecksumJob};
 pub use diff_fetch::{DiffFetchJob, DiffFetchTarget, FetchPurpose};
@@ -33,12 +34,16 @@ pub use jobs::{
     CreateFileJob, CreateFilesFromTemplateJob, CreateFilesOutcome, CreateFromTemplateJob,
     CreateLinksJob, CreateShortcutsJob, DeleteJob, DirTreeRoot, DuplicateJob,
     DuplicateNameResolveJob, DuplicateNameResolveRequest, DuplicateReference, DuplicateScanJob,
-    DuplicateScanRoot, ExportListJob, ExportOutcome, ExportTarget, ExtractJob, FileHashJob,
-    FileJob, FilteredDeleteScan, FilteredDeleteScanJob, FolderSizeJob, InfoMetadataJob, JobContext,
-    JobLane, JoinFilesJob, ListDirectoryJob, MetadataScanJob, MetadataScanTarget, MoveJob,
-    PreviewJob, RenameJob, RestoreAllItemsJob, RestoreItemsJob, RoleResolveJob, ShortcutResolveJob,
-    ShortcutResolveRequest, SortJob, SplitFileJob, SyncApplyJob, SyncScanJob, TreeExpansionJob,
-    TreeExpansionProducer, UnblockJob, UndoLinksJob, UpdateTimestampsJob,
+    DuplicateScanRoot, DuplicateSeries, ExportListJob, ExportOutcome, ExportTarget, ExtractJob,
+    FileHashJob, FileJob, FilteredDeleteScan, FilteredDeleteScanJob, FolderSizeJob,
+    InfoMetadataJob, JobContext, JobLane, JoinFilesJob, ListDirectoryJob, MetadataScanJob,
+    MetadataScanTarget, MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob, RestoreItemsJob,
+    RoleResolveJob, ShortcutResolveJob, ShortcutResolveRequest, SortJob, SplitFileJob,
+    SyncApplyJob, SyncScanJob, TreeExpansionJob, TreeExpansionProducer, UnblockJob, UndoLinksJob,
+    UpdateTimestampsJob,
+};
+pub use text_convert_jobs::{
+    AnalyzeTextJob, AnalyzedText, ConvertItem, ConvertTextJob, ConvertTextOutcome,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -252,6 +257,13 @@ pub mod file_op {
         /// 項目そのもの（取得に使ったパス・ID）へ上書きする。表示中の実体のサイズと更新日時が
         /// 変わるので `Generic`（再列挙する）。
         EDIT_WRITE_BACK => Generic;
+        /// テキストファイルの文字コード・改行コードを調べるジョブ（#1369。Concurrent レーン）。
+        /// 読むだけで何も変えないので `HASH_FILES` と同じ `GenericNoRefresh`。結果は汎用経路の
+        /// 受信側が進捗ダイアログを閉じた後に変換ダイアログへ出す。
+        ANALYZE_TEXT => GenericNoRefresh;
+        /// テキストファイルの文字コード・改行コードを変換して書き換えるジョブ（#1369）。サイズと
+        /// 更新日時が変わり、`.bak` が増えうるので再列挙する（`Generic`）。
+        CONVERT_TEXT => Generic;
     }
 }
 
@@ -910,6 +922,10 @@ pub struct DuplicateNameResolvedPayload {
     pub items: Vec<DuplicateItem>,
     /// 複製元と各項目の `dest_dir` が属する FS。
     pub fs: Arc<dyn FileSystem>,
+    /// 連番の解決結果なら `Some`（#2677）。名前と複製数を訊いたダイアログが承認を兼ねたので、
+    /// 受信側は確認を重ねず、陳腐化の判定（`job_id` / `view_id`）にもかけずに投入する。中身は
+    /// 承認時点の投入元の一覧（[`DuplicateSeries::listing`]）。
+    pub approved_listing: Option<crate::domain::virtual_path::VirtualPath>,
 }
 
 /// テスト/ヘッドレス向けの no-op `DuplicateNameResolvedNotifier`。
@@ -2138,6 +2154,54 @@ impl JobManager {
             dest_dir,
             format,
             mode,
+            outcome,
+        })))
+    }
+
+    /// テキストファイルの文字コード・改行コードの分析を Concurrent レーンに投入する（#1369）。
+    ///
+    /// 読むだけ。対象が空ならジョブを起こさず `None`。結果は入力と同じ順で `outcome` へ入る。
+    /// `ansi` は BOM も UTF-8 の妥当性も無い本文を読む候補（システムの ANSI コードページ）。
+    pub fn request_analyze_text(
+        &self,
+        items: Vec<crate::application::file_hash::HashTarget>,
+        fs: Arc<dyn FileSystem>,
+        ansi: crate::application::preview::TextEncoding,
+        outcome: Arc<std::sync::Mutex<Vec<AnalyzedText>>>,
+    ) -> Option<JobId> {
+        if items.is_empty() {
+            return None;
+        }
+        Some(self.submit(Box::new(AnalyzeTextJob {
+            items,
+            fs,
+            ansi,
+            outcome,
+        })))
+    }
+
+    /// テキストファイルの文字コード・改行コード変換（元のファイルの書き換え）を投入する（#1369）。
+    ///
+    /// 対象が空ならジョブを起こさず `None`。結果（書き換えた／変更なし／残した `.bak`）は
+    /// エラーで終わっても途中経過まで `outcome` に入る。
+    pub fn request_convert_text(
+        &self,
+        items: Vec<ConvertItem>,
+        fs: Arc<dyn FileSystem>,
+        target: crate::application::text_convert::TargetEncoding,
+        eol: crate::application::text_convert::EolTarget,
+        keep_backup: bool,
+        outcome: Arc<std::sync::Mutex<ConvertTextOutcome>>,
+    ) -> Option<JobId> {
+        if items.is_empty() {
+            return None;
+        }
+        Some(self.submit(Box::new(ConvertTextJob {
+            items,
+            fs,
+            target,
+            eol,
+            keep_backup,
             outcome,
         })))
     }

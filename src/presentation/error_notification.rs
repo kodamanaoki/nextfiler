@@ -34,7 +34,7 @@ impl ErrorPresenter {
     }
 
     /// 詳細文を現在のロケールで解決する。`Raw` は OS／外部由来で訳せないのでそのまま。
-    fn localize_detail(detail: &ErrorDetail) -> String {
+    pub fn localize_detail(detail: &ErrorDetail) -> String {
         match detail {
             ErrorDetail::Raw(text) => text.clone(),
             ErrorDetail::Localized { key, args } => crate::infrastructure::i18n::tr_args(key, args),
@@ -236,6 +236,15 @@ mod tests {
             _h_font: windows::Win32::Graphics::Gdi::HFONT,
         ) -> Option<crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateChoice>
         {
+            None
+        }
+
+        fn show_text_convert_dialog(
+            &self,
+            _parent: HWND,
+            _request: &crate::presentation::dialogs::text_convert_dialog::TextConvertRequest,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        ) -> Option<crate::presentation::dialogs::text_convert_dialog::TextConvertChoice> {
             None
         }
 

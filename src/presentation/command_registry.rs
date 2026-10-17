@@ -2025,6 +2025,21 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_target,
         checked: None,
     },
+    // テキストの文字コード・改行コードの一括変換（#1369）。既定キーは持たない（#1379 の方針）。
+    // 場所の可否（書けない FS・書庫・検索結果など）は FS で絞らず、実行時にトーストで断る。
+    Command {
+        id: menu::IDM_TOOLS_CONVERT_TEXT,
+        name: "convert-text",
+        name_key: "cmd-convert-text",
+        menu_key: Some("menu-convert-text"),
+        glyph: None,
+        aliases: &["chgtxt", "encoding"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
     // 差分ツールで比較（#1382）。対象は両ペインのカーソル／マークから決まるので、淡色の条件は
     // `needs_target` 止まり（config を読まない＝#1266 のホットパス対策。対象不足・未設定は
     // 実行時にトーストで伝える）。alias に `diff`（compare-mark）・`merge`（join）は使えず、

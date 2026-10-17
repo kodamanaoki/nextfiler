@@ -207,6 +207,7 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         // チェックサムの作成ダイアログ・検証結果も `DialogService` 越し（#1391）。
         | K::ChecksumCreate { .. }
         | K::ChecksumVerify { .. }
+        | K::TextConvert { .. }
         // ファイル一括作成（#2678）も `DialogService` 越し。
         | K::BulkCreateFiles { .. }
         | K::FolderCompare

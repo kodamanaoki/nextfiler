@@ -1111,6 +1111,11 @@ pub unsafe fn handle(
             AppMessage::CheckFinishAction => unsafe {
                 open_finish_action_countdown(hwnd, state_ptr);
             },
+            // 注意喚起（#2669）。最小化からの復元は同期の `WM_SIZE` で `wnd_proc` へ再入するので、
+            // 借用は適用の前に閉じる（`open_finish_action_countdown` と同じ区間割り）。
+            AppMessage::RequestAttention(reason) => unsafe {
+                request_attention(hwnd, state_ptr, reason);
+            },
             AppMessage::FinishActionNotice { message } => {
                 if !state_ptr.is_null() {
                     use crate::presentation::components::toast_notification::ToastOptions;
@@ -2412,6 +2417,11 @@ pub(crate) unsafe fn open_modal_dialog(
                     hwnd, *pending,
                 )
             }
+            Kind::TextConvert { pending } => {
+                crate::presentation::windows::window_state::TextConvertController::open(
+                    hwnd, *pending,
+                )
+            }
             Kind::DuplicateResult { pending } => {
                 DuplicateFinderController::open_result(hwnd, *pending)
             }
@@ -2654,6 +2664,44 @@ unsafe fn open_finish_action_countdown(hwnd: HWND, state_ptr: *mut WindowState) 
     };
     // 区間 2。借用は 1 つも生きていない。
     finish_action_countdown_dialog::open(hwnd, action, ui_font);
+}
+
+/// 注意喚起を適用する（[`AppMessage::RequestAttention`] の配送先, #2669）。
+///
+/// 落ち着いた遷移からの投函は、配送までの間に次のジョブ（新規フォルダーへの移動・列の次の
+/// ステップ）が投入されていれば鳴らさない——そのジョブの完了でもう一度投函される。
+///
+/// **適用の前に `WindowState` の借用を閉じる。** 最小化からの復元（`ShowWindow`）は同期の
+/// `WM_SIZE` を送り、`layout.rs` のハンドラーが同じ `state_ptr` から `&mut WindowState` を
+/// 作る——借用を持ったまま入ると共有参照と可変参照が重なる。
+///
+/// [`AppMessage::RequestAttention`]: crate::presentation::windows::main_window::app_message::AppMessage::RequestAttention
+///
+/// # Safety
+///
+/// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
+unsafe fn request_attention(
+    hwnd: HWND,
+    state_ptr: *mut WindowState,
+    reason: crate::presentation::windows::attention::AttentionReason,
+) {
+    use crate::presentation::windows::{attention, finish_action};
+
+    if state_ptr.is_null() || !attention::should_apply(reason, finish_action::window_busy(hwnd)) {
+        return;
+    }
+    // 区間 1。設定は値で取り出す（`AppConfig` は `WindowState` を借りていない）。
+    let config = {
+        let state = unsafe { &*state_ptr };
+        state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default()
+    };
+    // 区間 2。借用は 1 つも生きていない。
+    attention::apply(hwnd, &config, reason);
 }
 
 /// ジョブ一覧の行を組み直して押し込む（[`AppMessage::RefreshJobList`] の配送先, #2019）。

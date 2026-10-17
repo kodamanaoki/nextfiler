@@ -29,6 +29,7 @@ toast-no-registered-folders = No registered folders
 toast-readonly-location = This location is read-only
 toast-synthetic-view-not-writable = Cannot create or duplicate items in search results or tag views
 toast-duplicate-parent-unknown = Cannot duplicate: the parent folder of some items could not be determined
+toast-duplicate-invalid-count = Cannot read the number of copies: "{$count}" (enter a whole number from 1 to {$max})
 toast-transfer-masked-into-self = A folder with the held filter applied cannot be transferred into itself or its subfolders
 toast-transfer-excluded-into-self = A folder cannot be copied or moved with exclusions into itself or its subfolders
 toast-rename-pinned = Pinned items cannot be renamed
@@ -387,6 +388,7 @@ menu-file-verify = Verify Files(&V)...
 # Checksum files (#1391). H and F are free mnemonics in the Tools menu.
 menu-create-checksum = Create Checksum File(&H)...
 menu-verify-checksum = Verify with Checksum File(&F)...
+menu-convert-text = Convert Text Encoding / Line Endings(&P)...
 menu-compare-files = Compare with Diff Tool(&C)
 menu-find-duplicates = Find Duplicate Files(&D)...
 menu-open-terminal = Open Terminal Here(&T)
@@ -809,6 +811,7 @@ cmd-export-list = Export file list (CSV / TSV)
 cmd-file-verify = Verify files (hashes and digital signatures)
 cmd-create-checksum = Create a checksum file (.sha256 / .sha1 / .md5 / .sfv)
 cmd-verify-checksum = Verify files with a checksum file
+cmd-convert-text = Batch-convert text file encoding and line endings (with .bak backup)
 cmd-compare-files = Compare with diff tool
 cmd-find-duplicates = Find duplicate files (matched by content)
 cmd-open-terminal = Open terminal here
@@ -981,6 +984,7 @@ group-pages-many = 11–100 pages
 group-pages-lots = 101+ pages
 
 op-duplicate-title = Duplicate
+op-duplicate-count-label = Copies
 # Operation nouns (error titles and the job history's kind column, #2020). The progressive forms live in progress-operation-*.
 op-apply-viewprops-title = Apply View Settings
 op-find-duplicates-title = Find Duplicates
@@ -1288,6 +1292,11 @@ error-attributes-not-changed-mixed = The attributes of these items were not chan
 # Partial failure of a timestamp change (#2672). Several causes are possible, so only the first failure's cause is attached.
 error-timestamps-not-changed = The timestamps of these items were not changed: {$names}. Cause: {$cause}
 error-timestamps-not-changed-mixed = The timestamps of these items were not changed: {$names}. Cause of the first failure: {$cause}
+error-text-undecodable = Contains bytes that cannot be read as {$encoding}. Specify the source encoding again
+error-text-unmappable = Contains a character that cannot be represented in {$target}: "{$ch}"
+error-text-file-too-large = Files larger than {$limit_mib} MiB cannot be converted
+error-text-not-converted = These files were not converted: {$names}. Cause: {$cause}
+error-text-not-converted-mixed = These files were not converted: {$names}. Cause of the first failure: {$cause}
 # Decryption failed with access denied (#2668). An ACL denial arrives with the same code, so the cause is not asserted.
 error-decrypt-key-unavailable = Cannot remove the encryption (compressing an encrypted item also requires removing it first). This account may not have the certificate (EFS key) of the user who encrypted the item, or write access is denied. Without the key, running as administrator does not help.
 # The transfer finished but the access-control adjustment did not (#1583). The opposite of the
@@ -2025,6 +2034,7 @@ dialog-settings-category-file-operations-acl = Permissions
 dialog-settings-category-file-operations-timestamps = Timestamps
 dialog-settings-category-file-operations-parallel = Parallel execution
 dialog-settings-category-file-operations-verify = Verification
+dialog-settings-category-file-operations-attention = Attention
 settings-file-operations-description = Choose how copying and moving treat access control (NTFS permissions). Both defaults match Windows. Changing a setting rewrites the permissions of the transferred items once the transfer is done. This applies between local folders on the same drive only — cloud and network locations ignore it.
 settings-file-operations-copy-acl-label = Permissions on copies and duplicates
 settings-file-operations-copy-acl-inherit = Inherit from the destination folder (same as Windows)
@@ -2041,6 +2051,9 @@ settings-parallel-description = When enabled, copies, moves, duplicates, compres
 settings-verify-check = Verify copies after they finish (default)
 settings-verify-move-check = Verify moves before deleting the source (default)
 settings-verify-description = After a copy finishes, the source and the copy are read back and compared with SHA-256. Any item that does not match appears in the list shown when the operation completes. You can switch this on or off for a single copy in the destination dialog. It takes roughly as long again as reading the files back, so it is off by default. Whether a move is verified is decided by the second check: for a move across drives or clouds, the item is copied, compared, and the source is deleted only for items that match. A move within the same drive does not rewrite the contents, so it is not verified.
+settings-attention-flash-check = Flash the taskbar button when the window is not in the foreground
+settings-attention-restore-check = Restore the window if it is minimized
+settings-attention-description = Draws your attention to the window when all file operations have finished, or when an operation stops partway to wait for your answer, such as an overwrite confirmation or an archive password. The flashing stops when you bring the window to the front. Each window is judged on its own, and a built-in command sequence notifies you once, when its last step has finished. Both options are off by default.
 dialog-settings-category-confirm-automation = Confirmations
 dialog-settings-category-confirm-before = Before acting
 dialog-settings-category-confirm-unattended = Unattended
@@ -2279,6 +2292,8 @@ toast-file-verify-no-files = No files selected to verify (folders are not suppor
 file-verify-title = Verify Files
 op-create-checksum-title = Create checksum file
 op-verify-checksum-title = Verify with checksum file
+op-analyze-text-title = Detect text encoding
+op-convert-text-title = Convert text encoding
 file-verify-col-file = File
 # The list mixes hash values and digital signatures, so the columns get neutral headings.
 file-verify-col-item = Item
@@ -2340,6 +2355,8 @@ file-verify-copy-all = Copy &All
 # Checksum files (#1391)
 progress-operation-create-checksum = Creating checksum file...
 progress-operation-verify-checksum = Verifying with checksum file...
+progress-operation-analyze-text = Detecting text encoding...
+progress-operation-convert-text = Converting text encoding...
 checksum-create-title = Create Checksum File
 checksum-create-targets = {$count} file(s)
 checksum-create-format-label = Format:
@@ -2378,6 +2395,35 @@ checksum-verify-summary = OK {$matched}, mismatch {$mismatch}, missing {$missing
 checksum-verify-summary-unresolvable = {", "}unresolved {$count}
 checksum-verify-summary-unreadable-lines = {" / "}unreadable lines {$count}
 checksum-verify-copy = Copy Results(&C)
+text-convert-title = Convert Text Encoding / Line Endings
+text-convert-col-name = File
+text-convert-col-encoding = Encoding
+text-convert-col-eol = Line endings
+text-convert-col-sample = Beginning
+text-convert-col-status = Status
+text-convert-source-label = Source for selected rows(&S):
+text-convert-source-detected = As detected
+text-convert-target-label = Convert to(&T):
+text-convert-eol-label = Line endings(&L):
+text-convert-eol-keep = Keep as is
+text-convert-eol-none = None
+text-convert-eol-mixed = Mixed
+text-convert-keep-backup = Keep the original file as .bak(&B)
+text-convert-status-convert = Convert
+text-convert-status-unchanged = Unchanged
+text-convert-status-binary = Skipped (binary)
+text-convert-status-undetectable = Skipped (cannot detect)
+text-convert-status-too-large = Skipped (too large)
+text-convert-status-unreadable = Skipped (cannot read: {$reason})
+text-convert-summary = Convert {$convert} - Unchanged {$unchanged} - Skipped {$excluded}
+toast-text-convert-unsupported = Cannot convert in this folder
+toast-text-convert-no-files = No files to convert
+toast-text-converted = Converted {$count} files
+toast-text-convert-nothing = No files need conversion
+toast-text-convert-backup-kept = Write failed; kept {$name}{ $others ->
+    [0] {""}
+   *[other] { " " }and {$others} more
+}
 
 # Duplicate file search (#879)
 progress-operation-find-duplicates = Looking for duplicate files...

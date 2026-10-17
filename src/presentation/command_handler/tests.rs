@@ -2831,6 +2831,163 @@ fn create_checksum_refuses_file_links() {
     }
 }
 
+// ---- テキストの文字コード・改行コード変換（#1369） ----
+
+/// 判定 → ダイアログ → 変換: id が判定ジョブを起こし、判定結果がダイアログへ渡り、ダイアログの
+/// 確定値で変換ジョブが走って、元のバイト列が `.bak` へ・変換後が元のファイルへ書かれる。
+///
+/// 落ちる条件: 判定の完了がダイアログへ繋がらない／ダイアログの変換元・変換先が変換ジョブへ
+/// 渡らない／`.bak` を作らずに書き換える。
+#[test]
+fn convert_text_analyze_then_dialog_submits_choice() {
+    use crate::application::job_manager::file_op;
+    use crate::application::preview::TextEncoding;
+    use crate::application::text_convert::{EolTarget, TargetEncoding};
+    use crate::presentation::dialogs::text_convert_dialog::TextConvertChoice;
+    use crate::presentation::windows::window_state::TextConvertController;
+
+    let sjis = encoding_rs::SHIFT_JIS.encode("日本語\r\n").0.into_owned();
+    let mut setup = TestSetup::new();
+    enter_test_dir(&mut setup);
+    let path = std::path::PathBuf::from(r"C:\test_dir\a.txt");
+    setup.fs.set_read_data(path.clone(), sjis.clone());
+    attach_checked_items(
+        &mut setup,
+        vec![verify_file("a.txt", sjis.len() as u64), verify_dir("sub")],
+        &[0, 1],
+    );
+    let dialogs = setup.attach_dialog_service();
+    dialogs
+        .text_convert_results
+        .lock()
+        .unwrap()
+        .push_back(Some(TextConvertChoice {
+            sources: vec![(0, TextEncoding::ShiftJis)],
+            target: TargetEncoding::Utf8,
+            eol: EolTarget::Lf,
+            keep_backup: true,
+        }));
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_TOOLS_CONVERT_TEXT as u32)
+    });
+    let job_id = *setup
+        .state
+        .ui
+        .pending_analyze_text
+        .keys()
+        .next()
+        .expect("判定ジョブが投入されるべき");
+    notifier.wait_for_completion(file_op::ANALYZE_TEXT);
+    let pending = setup.state.ui.pending_analyze_text.remove(&job_id).unwrap();
+
+    with_modal_pump(&mut setup.state, |_, w| {
+        TextConvertController::on_analyze_complete(w, pending)
+    });
+
+    let calls = dialogs.text_convert_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "変換ダイアログが 1 回開くべき");
+    assert_eq!(calls[0].rows.len(), 1, "フォルダーは対象から落とすべき");
+    assert_eq!(
+        calls[0].rows[0].detection.encoding,
+        Some(TextEncoding::ShiftJis)
+    );
+    assert_eq!(setup.state.ui.pending_convert_text.len(), 1);
+
+    notifier.wait_for_completion(file_op::CONVERT_TEXT);
+    assert_eq!(
+        setup
+            .fs
+            .get_write_data(&std::path::PathBuf::from(r"C:\test_dir\a.txt.bak")),
+        Some(sjis),
+        "元のバイト列が .bak へ書かれるべき"
+    );
+    assert_eq!(
+        setup.fs.get_write_data(&path),
+        Some("日本語\n".as_bytes().to_vec()),
+        "変換後の内容が元のファイルへ書かれるべき"
+    );
+}
+
+/// 変換: ダイアログをキャンセルしたら変換ジョブを起こさない。
+#[test]
+fn convert_text_cancelled_dialog_submits_nothing() {
+    use crate::application::job_manager::AnalyzedText;
+    use crate::presentation::windows::window_state::{PendingAnalyzeText, TextConvertController};
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    dialogs.text_convert_results.lock().unwrap().push_back(None);
+    setup.attach_job_manager();
+    let analyzed = AnalyzedText {
+        target: crate::application::file_hash::HashTarget {
+            path: std::path::PathBuf::from(r"C:\test_dir\a.txt"),
+            name: "a.txt".into(),
+            size: 3,
+        },
+        detection: crate::application::text_convert::detect(
+            b"abc",
+            crate::application::preview::TextEncoding::ShiftJis,
+        ),
+        sample: b"abc".to_vec(),
+        error: None,
+    };
+    let pending = PendingAnalyzeText {
+        outcome: Arc::new(Mutex::new(vec![analyzed])),
+        fs: setup.fs.clone(),
+    };
+
+    with_modal_pump(&mut setup.state, |_, w| {
+        TextConvertController::on_analyze_complete(w, pending)
+    });
+
+    assert_eq!(dialogs.text_convert_calls.lock().unwrap().len(), 1);
+    assert!(setup.state.ui.pending_convert_text.is_empty());
+}
+
+/// 変換: 実フォルダーでない場所（検索結果）・排他的に作れない FS では判定を始める前に断る。
+/// `[keybindings]` のキーは淡色の判定を通らないので、入口で塞ぐ必要がある。
+#[test]
+fn convert_text_refuses_non_physical_location() {
+    use crate::presentation::windows::window_state::TextConvertController;
+
+    let mut setup = TestSetup::new();
+    attach_checked_items(&mut setup, vec![verify_file("a.txt", 3)], &[0]);
+    assert!(
+        TextConvertController::analyze_targets(&setup.state, 0).is_ok(),
+        "対照: 実フォルダーでは受け付ける"
+    );
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .navigator
+        .set_current_path_for_test(crate::domain::virtual_path::VirtualPath::from_string(
+            "search://C:/test_dir?q=a",
+        ));
+    assert!(TextConvertController::analyze_targets(&setup.state, 0).is_err());
+
+    let mut setup = TestSetup::new();
+    attach_checked_items(&mut setup, vec![verify_file("a.txt", 3)], &[0]);
+    setup.fs.set_exclusive_create_support(false);
+    assert!(TextConvertController::analyze_targets(&setup.state, 0).is_err());
+}
+
+/// 変換: フォルダーと `..` しか選んでいなければ判定ジョブを起こさない。
+#[test]
+fn convert_text_refuses_no_files() {
+    let mut setup = TestSetup::new();
+    attach_checked_items(&mut setup, vec![verify_dir("sub")], &[0]);
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_job_manager();
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_TOOLS_CONVERT_TEXT as u32)
+    });
+
+    assert!(setup.state.ui.pending_analyze_text.is_empty());
+    assert!(dialogs.text_convert_calls.lock().unwrap().is_empty());
+}
+
 /// 検証: id がコントローラーへ届き、ジョブが現在地を基準に解決して、完了待ちに載る。
 #[test]
 fn verify_checksum_submits_a_job_resolving_against_the_current_folder() {

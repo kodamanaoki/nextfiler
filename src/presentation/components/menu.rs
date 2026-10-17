@@ -850,6 +850,10 @@ define_menu_ids! {
     /// そのファイルのあるフォルダー基準で照合する。既定キーは持たない。
     IDM_TOOLS_VERIFY_CHECKSUM;
 
+    /// テキストファイルの文字コード・改行コードの一括変換（#1369）。選択ファイルの中身を
+    /// 書き換える（元は `.bak` に退避）。既定キーは持たない。
+    IDM_TOOLS_CONVERT_TEXT;
+
     /// 差分ツールで比較（#1382）。2 件のファイル（またはフォルダー）を外部の差分ツール
     /// （WinMerge など。`[diff] command`、未設定なら WinMerge を自動検出）へ渡す。対象は
     /// アクティブペインのマーク 2 件、なければ両ペインのカーソル項目（または各ペインのマーク 1 件）。
@@ -1532,6 +1536,9 @@ const MENUBAR: &[MenuSection] = &[
             // チェックサムファイル（#1391）。ファイルの検証と同じ「配布物の検証」の帯。
             MenuNode::Item(IDM_TOOLS_CREATE_CHECKSUM),
             MenuNode::Item(IDM_TOOLS_VERIFY_CHECKSUM),
+            // 文字コード・改行コードの変換（#1369）。選んだファイルの中身を書き換える道具で、
+            // チェックサムと同じ「選択ファイルを対象にするダイアログ起動」の帯に置く。
+            MenuNode::Item(IDM_TOOLS_CONVERT_TEXT),
             MenuNode::Item(IDM_TOOLS_EXTERNAL_DIFF),
             MenuNode::Item(IDM_TOOLS_OPEN_TERMINAL),
             // 管理者版とエクスプローラー（#1360）。通常版の直後に置いて「同じ場所を別の

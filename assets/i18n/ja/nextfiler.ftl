@@ -29,6 +29,7 @@ toast-no-registered-folders = 登録フォルダーがありません
 toast-readonly-location = この場所は読み取り専用です
 toast-synthetic-view-not-writable = 検索結果やタグの一覧には作成・複製できません
 toast-duplicate-parent-unknown = 親フォルダーを特定できない項目があるため複製できません
+toast-duplicate-invalid-count = 複製数を解釈できません: 「{$count}」（1〜{$max} の整数で指定してください）
 toast-transfer-masked-into-self = マスクを適用したフォルダーは、そのフォルダー自身やその中へは転送できません
 toast-transfer-excluded-into-self = 除外パターンを付けたフォルダーは、そのフォルダー自身やその中へは転送できません
 toast-rename-pinned = ピン留めは改名できません
@@ -388,6 +389,7 @@ menu-file-verify = ファイルの検証(&V)...
 # チェックサムファイル（#1391）。ツールメニューで空いているニーモニックは H と F。
 menu-create-checksum = チェックサムファイルの作成(&H)...
 menu-verify-checksum = チェックサムファイルで検証(&F)...
+menu-convert-text = 文字コード・改行コードの変換(&P)...
 menu-compare-files = 差分ツールで比較(&C)
 menu-find-duplicates = 重複ファイルを検索(&D)...
 menu-open-terminal = ターミナルをここで開く(&T)
@@ -807,6 +809,7 @@ cmd-export-list = ファイル一覧をエクスポート（CSV / TSV）
 cmd-file-verify = ファイルの検証（ハッシュ計算・照合・デジタル署名）
 cmd-create-checksum = チェックサムファイルの作成（.sha256 / .sha1 / .md5 / .sfv）
 cmd-verify-checksum = チェックサムファイルで一括検証
+cmd-convert-text = テキストファイルの文字コード・改行コードを一括変換（.bak 退避付き）
 cmd-compare-files = 差分ツールで比較
 cmd-find-duplicates = 重複ファイルを検索（内容の一致で判定）
 cmd-open-terminal = ターミナルをここで開く
@@ -978,6 +981,7 @@ group-pages-many = 11〜100 ページ
 group-pages-lots = 101 ページ以上
 
 op-duplicate-title = 複製
+op-duplicate-count-label = 複製数
 # 操作の名詞（エラーの題名・ジョブ履歴の種別。#2020）。進行形は progress-operation-* が持つ。
 op-apply-viewprops-title = 表示設定の適用
 op-find-duplicates-title = 重複ファイルの検索
@@ -1282,6 +1286,11 @@ error-attributes-not-changed-mixed = 次の項目の属性を変更できませ�
 # タイムスタンプ変更の部分失敗（#2672）。原因が複数ありうるので、最初の失敗の原因だけを添える。
 error-timestamps-not-changed = 次の項目の日時を変更できませんでした: {$names}。原因: {$cause}
 error-timestamps-not-changed-mixed = 次の項目の日時を変更できませんでした: {$names}。最初に失敗した項目の原因: {$cause}
+error-text-undecodable = {$encoding} として読めないバイト列を含んでいます。変換元の文字コードを指定し直してください
+error-text-unmappable = {$target} で表せない文字「{$ch}」を含んでいます
+error-text-file-too-large = {$limit_mib} MiB を超えるファイルは変換できません
+error-text-not-converted = 次のファイルを変換できませんでした: {$names}。原因: {$cause}
+error-text-not-converted-mixed = 次のファイルを変換できませんでした: {$names}。最初に失敗したファイルの原因: {$cause}
 # 暗号化の解除がアクセス拒否で失敗（#2668）。ACL の拒否も同じコードで届くので原因を断定しない。
 error-decrypt-key-unavailable = 暗号化を解除できません（圧縮するときも先に暗号化の解除が要ります）。この項目を暗号化したユーザーの証明書（EFS の鍵）がこのアカウントに無いか、書き込みの権限がありません。鍵が無い場合は、管理者として実行しても解除できません。
 # 転送は終わったのにアクセス権の調整だけが失敗した（#1583）。上の「転送できなかった」とは
@@ -2014,6 +2023,7 @@ dialog-settings-category-file-operations-acl = アクセス権
 dialog-settings-category-file-operations-timestamps = タイムスタンプ
 dialog-settings-category-file-operations-parallel = 並列実行
 dialog-settings-category-file-operations-verify = 検証
+dialog-settings-category-file-operations-attention = 注意喚起
 settings-file-operations-description = コピーと移動でアクセス権（NTFS のアクセス許可）をどう扱うかを選びます。既定はどちらも Windows と同じ扱いです。設定を変えると、転送し終えたあとで運んだ項目のアクセス許可を書き換えます。効くのは同じドライブのローカルフォルダーどうしだけで、クラウドやネットワーク上の場所では無視されます。
 settings-file-operations-copy-acl-label = コピー先・複製先のアクセス権
 settings-file-operations-copy-acl-inherit = 運び先フォルダーから継承する（Windows と同じ）
@@ -2030,6 +2040,9 @@ settings-parallel-description = オンにすると、コピー・移動・複製
 settings-verify-check = コピー後に検証する（既定）
 settings-verify-move-check = 移動で出所を消す前に検証する（既定）
 settings-verify-description = コピーが終わった後で、出所と宛先を読み直して SHA-256 で照合します。一致しなかった項目は、完了時に表示される一覧に出ます。宛先入力ダイアログで、1 回ごとにオン・オフを切り替えられます。時間はおおむね読み直しの分だけ増えるため、既定ではオフです。移動を検証するかは 2 つ目のチェックで決まり、ドライブやクラウドをまたぐ移動では、コピー → 照合のあと、一致した項目だけ出所を削除します。同じドライブ内の移動は中身を書き直さないので、照合しません。
+settings-attention-flash-check = 窓が前面に無いとき、タスクバーのボタンを点滅させる
+settings-attention-restore-check = 最小化されていたら元のサイズに戻す
+settings-attention-description = ファイル操作がすべて終わったとき、または上書きの確認や書庫のパスワードなど操作の途中で応答を待つときに、窓へ注意を向けさせます。点滅は窓を前面にすると止まります。窓ごとに判定し、内蔵コマンドの連続実行は最後のステップが終わったときに知らせます。既定ではどちらもオフです。
 dialog-settings-category-confirm-automation = 確認と自動化
 dialog-settings-category-confirm-before = 操作前の確認
 dialog-settings-category-confirm-unattended = 無人モード
@@ -2268,6 +2281,8 @@ toast-file-verify-no-files = 検証できるファイルが選択されていま
 file-verify-title = ファイルの検証
 op-create-checksum-title = チェックサムファイルの作成
 op-verify-checksum-title = チェックサムファイルで検証
+op-analyze-text-title = 文字コードの判定
+op-convert-text-title = 文字コードの変換
 file-verify-col-file = ファイル
 # 一覧にはハッシュ値とデジタル署名が同居するため、列は「項目 / 値」という中立な見出しにする。
 file-verify-col-item = 項目
@@ -2328,6 +2343,8 @@ file-verify-copy-all = すべてコピー(&A)
 # チェックサムファイル（#1391）
 progress-operation-create-checksum = チェックサムファイルを作成中...
 progress-operation-verify-checksum = チェックサムファイルで検証中...
+progress-operation-analyze-text = 文字コードを判定中...
+progress-operation-convert-text = 文字コードを変換中...
 checksum-create-title = チェックサムファイルの作成
 checksum-create-targets = {$count} 個のファイル
 checksum-create-format-label = 形式:
@@ -2368,6 +2385,35 @@ checksum-verify-summary = 一致 {$matched}・不一致 {$mismatch}・見つか�
 checksum-verify-summary-unresolvable = ・場所を解決できません {$count}
 checksum-verify-summary-unreadable-lines = {" "}／ 読み取れない行 {$count}
 checksum-verify-copy = 結果をコピー(&C)
+text-convert-title = 文字コード・改行コードの変換
+text-convert-col-name = ファイル
+text-convert-col-encoding = 文字コード
+text-convert-col-eol = 改行
+text-convert-col-sample = 冒頭
+text-convert-col-status = 状態
+text-convert-source-label = 選択行の変換元(&S):
+text-convert-source-detected = 判定どおり
+text-convert-target-label = 変換先(&T):
+text-convert-eol-label = 改行(&L):
+text-convert-eol-keep = 変更しない
+text-convert-eol-none = なし
+text-convert-eol-mixed = 混在
+text-convert-keep-backup = 変換前のファイルを .bak として残す(&B)
+text-convert-status-convert = 変換する
+text-convert-status-unchanged = 変更なし
+text-convert-status-binary = 対象外（バイナリ）
+text-convert-status-undetectable = 対象外（判定不能）
+text-convert-status-too-large = 対象外（大きすぎる）
+text-convert-status-unreadable = 対象外（読めない: {$reason}）
+text-convert-summary = 変換 {$convert} 件・変更なし {$unchanged} 件・対象外 {$excluded} 件
+toast-text-convert-unsupported = このフォルダーでは変換できません
+toast-text-convert-no-files = 変換するファイルがありません
+toast-text-converted = {$count} 件を変換しました
+toast-text-convert-nothing = 変換が必要なファイルはありません
+toast-text-convert-backup-kept = 書き込みに失敗: {$name}{ $others ->
+    [0] {""}
+   *[other] { " " }ほか {$others} 件
+} を残しました
 
 # 重複ファイル検索（#879）
 progress-operation-find-duplicates = 重複ファイルを探しています...

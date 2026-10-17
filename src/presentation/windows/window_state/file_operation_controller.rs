@@ -300,6 +300,11 @@ impl FileOperationController {
         let checksum_created = state.ui.pending_create_checksum.remove(&job_id);
         let checksum_verified = state.ui.pending_verify_checksum.remove(&job_id);
 
+        // テキストの文字コード変換（#1369）の判定・変換。ダイアログとトーストは進捗ダイアログを
+        // 閉じたあと（この関数の末尾）。取り出しはどの結末でも行い、エントリを残さない。
+        let text_analyzed = state.ui.pending_analyze_text.remove(&job_id);
+        let text_converted = state.ui.pending_convert_text.remove(&job_id);
+
         // 転送で運ばれなかった項目の一覧（#1904）。**取り出しはどの結末でも行い、エントリを
         // 残さない**——失敗・キャンセルで終わった転送にも一覧は要る（むしろそこでこそ要る）。
         // 一覧を出すかどうかは完了通知が `transfer_report` を載せてきたかで決まる。
@@ -594,6 +599,19 @@ impl FileOperationController {
             && result.is_ok()
         {
             super::ChecksumController::on_verify_complete(window, pending);
+        }
+
+        // テキストの変換（#1369）。判定は `AnalyzeTextJob` が `Err` を返すのがキャンセルだけ
+        // （読めないファイルは結果の行に畳まれている）なので `is_ok()` のときだけダイアログへ進む。
+        // 変換の件数と、書き込み途中の失敗で残した `.bak` の知らせは結末を問わず
+        // `on_convert_complete` が決める。
+        if let Some(pending) = text_analyzed
+            && result.is_ok()
+        {
+            super::TextConvertController::on_analyze_complete(window, pending);
+        }
+        if let Some(pending) = text_converted {
+            super::TextConvertController::on_convert_complete(state, pending, &result);
         }
 
         // 転送で運ばれなかった項目があれば一覧を出す（#1904）。進捗ダイアログを閉じた**後**
@@ -1855,6 +1873,8 @@ mod tests {
             pending_file_verify: Default::default(),
             pending_create_checksum: Default::default(),
             pending_verify_checksum: Default::default(),
+            pending_analyze_text: Default::default(),
+            pending_convert_text: Default::default(),
             pending_transfer_report: Default::default(),
             archive_prompt: Default::default(),
             folder_size: None,
@@ -3690,6 +3710,7 @@ mod tests {
                 })
                 .collect(),
             fs,
+            approved_listing: None,
         }
     }
 
@@ -4147,6 +4168,167 @@ mod tests {
                 .any(|ctx| matches!(ctx, JobHistoryContext::ForwardDuplicate(_))),
             "複製元と同じ名前では投入しない"
         );
+    }
+
+    /// #2677: 複製数が 2 以上なら、その場で投入せず 2 個目以降の名前を解決するジョブを
+    /// **連番モード**で出す（空きの判定はクラウドで同期 HTTP なので UI スレッドで決めない）。
+    /// 結果は 1 個目がダイアログで確定した名前のまま、`~N` で続き、承認済みの印が付く。
+    #[test]
+    fn duplicate_with_a_count_requests_a_series_resolution() {
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let notifier = install_duplicate_name_capture(&mut state);
+        dialog_service.push_input_result(Some("foo~1.txt".to_string()));
+        dialog_service
+            .duplicate_count_results
+            .lock()
+            .unwrap()
+            .push_back("3".to_string());
+        let job_id = crate::application::job_manager::JobId::from_raw(1);
+        state.ui.in_flight_duplicate_name = Some((0, job_id));
+        let payload = duplicate_payload(&state, job_id, fs.clone());
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_duplicate_name_resolved(s, w, payload)
+        });
+
+        assert!(
+            !state
+                .ui
+                .undo
+                .pending
+                .values()
+                .any(|ctx| matches!(ctx, JobHistoryContext::ForwardDuplicate(_))),
+            "名前が揃う前に複製を投入してはいけない"
+        );
+        assert!(
+            state.ui.in_flight_duplicate_name.is_none(),
+            "連番の解決は「ダイアログを開く前の待ち」に載せない（後の操作で捨てられないように）"
+        );
+        let resolved = wait_for_resolved_items(&notifier);
+        let names: Vec<&str> = resolved.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(names, vec!["foo~1.txt", "foo~2.txt", "foo~3.txt"]);
+        assert_eq!(
+            notifier.0.lock().unwrap()[0].approved_listing.as_ref(),
+            Some(state.ui.pane_manager.panes[0].get_current_path()),
+            "連番の結果は承認済みで、承認時点の一覧を運ぶ"
+        );
+    }
+
+    /// #2677: 連番の解決結果（承認済み）は確認を通さず全件投入する。`before_copy = true` でも
+    /// 訊かない——1 件の複製は名前と複製数を訊いたダイアログが承認を兼ねる（#1924 の規約）。
+    /// 承認済みの印を見ずに `confirm_duplicate` へ通すと、件数が複数なので確認が重なる。
+    #[test]
+    fn a_pre_approved_series_is_submitted_without_the_confirmation() {
+        let (mut state, dialog_service, fs) = setup_test_state();
+        enable_before_copy(&mut state);
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let job_id = crate::application::job_manager::JobId::from_raw(1);
+        state.ui.in_flight_duplicate_name = Some((0, job_id));
+        let mut payload = duplicate_payload(&state, job_id, fs.clone());
+        let first = payload.items[0].clone();
+        payload.items = ["foo~1.txt", "foo~2.txt", "foo~3.txt"]
+            .iter()
+            .map(|name| crate::application::job_manager::DuplicateItem {
+                new_name: name.to_string(),
+                ..first.clone()
+            })
+            .collect();
+        payload.approved_listing = Some(state.ui.pane_manager.panes[0].get_current_path().clone());
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_duplicate_name_resolved(s, w, payload)
+        });
+
+        assert!(
+            dialog_service.confirm_calls.lock().unwrap().is_empty(),
+            "承認済みの連番に確認を重ねない"
+        );
+        assert!(
+            dialog_service.input_calls.lock().unwrap().is_empty(),
+            "名前も訊き直さない"
+        );
+        let items = pending_duplicate_items(&state);
+        let names: Vec<&str> = items.iter().map(|i| i.new_name.as_str()).collect();
+        assert_eq!(names, vec!["foo~1.txt", "foo~2.txt", "foo~3.txt"]);
+    }
+
+    /// #2677: 承認済みの連番は、解決を待つ間にタブを切り替えた・別の複製を始めた後でも投入する。
+    /// ダイアログを開く前の解決と同じ陳腐化判定（`job_id` / `view_id`）にかけると、承認した
+    /// 複製が何の知らせも無く消える（解決ジョブは進捗に出ない）。別の複製の待ちも壊さない。
+    #[test]
+    fn an_approved_series_is_submitted_after_a_tab_switch_and_a_new_request() {
+        let (mut state, _dialog_service, fs) = setup_test_state();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let series_job = crate::application::job_manager::JobId::from_raw(1);
+        let newer = crate::application::job_manager::JobId::from_raw(2);
+        let mut payload = duplicate_payload(&state, series_job, fs.clone());
+        let first = payload.items[0].clone();
+        payload.items = ["foo~1.txt", "foo~2.txt"]
+            .iter()
+            .map(|name| crate::application::job_manager::DuplicateItem {
+                new_name: name.to_string(),
+                ..first.clone()
+            })
+            .collect();
+        payload.approved_listing = Some(state.ui.pane_manager.panes[0].get_current_path().clone());
+        // 別のタブへ移り、別の項目の複製を始めた（その解決を待っている）状態。
+        payload.view_id = crate::application::roles_updater::ViewId(9999);
+        state.ui.in_flight_duplicate_name = Some((0, newer));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_duplicate_name_resolved(s, w, payload)
+        });
+
+        let items = pending_duplicate_items(&state);
+        assert_eq!(items.len(), 2, "承認済みの連番は投入する");
+        assert_eq!(
+            state.ui.in_flight_duplicate_name,
+            Some((0, newer)),
+            "別の複製の待ちを壊さない"
+        );
+    }
+
+    /// #2677: 読めない複製数（0・上限超え）ではジョブを起こさない（分割サイズと同じ扱い）。
+    #[test]
+    fn duplicate_with_an_invalid_count_submits_nothing() {
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+        for bad in ["0", "1000"] {
+            let (mut state, dialog_service, fs) = setup_test_state();
+            let notifier = install_duplicate_name_capture(&mut state);
+            dialog_service.push_input_result(Some("foo~1.txt".to_string()));
+            dialog_service
+                .duplicate_count_results
+                .lock()
+                .unwrap()
+                .push_back(bad.to_string());
+            let job_id = crate::application::job_manager::JobId::from_raw(1);
+            state.ui.in_flight_duplicate_name = Some((0, job_id));
+            let payload = duplicate_payload(&state, job_id, fs.clone());
+
+            with_modal_pump(&mut state, |s, w| {
+                FileOperationController::handle_duplicate_name_resolved(s, w, payload)
+            });
+
+            assert!(
+                state.ui.in_flight_duplicate_name.is_none(),
+                "{bad}: 連番の解決を出してはいけない"
+            );
+            assert!(
+                !state
+                    .ui
+                    .undo
+                    .pending
+                    .values()
+                    .any(|ctx| matches!(ctx, JobHistoryContext::ForwardDuplicate(_))),
+                "{bad}: 複製を投入してはいけない"
+            );
+            assert!(notifier.0.lock().unwrap().is_empty());
+        }
     }
 
     /// #1087: 古い解決結果（より新しい要求が走っている）は捨てる。ダイアログを開くと、待って
@@ -5564,6 +5746,8 @@ mod tests {
                 parallel_transfers: None,
                 verify_after_copy: None,
                 verify_after_move: None,
+                attention_flash_taskbar: None,
+                attention_restore_minimized: None,
                 unattended: Some(UnattendedPolicy::Skip.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
             }),
@@ -5906,6 +6090,8 @@ mod tests {
                 parallel_transfers: None,
                 verify_after_copy: None,
                 verify_after_move: None,
+                attention_flash_taskbar: None,
+                attention_restore_minimized: None,
                 unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
             }),
@@ -5940,6 +6126,8 @@ mod tests {
                 parallel_transfers: None,
                 verify_after_copy: None,
                 verify_after_move: None,
+                attention_flash_taskbar: None,
+                attention_restore_minimized: None,
                 unattended: None,
                 timestamp_tolerance_secs: Some(0),
             }),

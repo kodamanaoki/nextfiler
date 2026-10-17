@@ -3,7 +3,8 @@ use crate::application::file_hash::{FileHashEntry, HashAlgorithm, HashTarget, ha
 use crate::application::file_signature::SignatureVerifier;
 use crate::application::folder_size::{FolderSizeEntry, FolderSizeTarget, FolderSizeTotals};
 use crate::application::unique_name::{
-    name_exists, resolve_duplicate_name, resolve_duplicate_names, resolve_unique_name,
+    name_exists, resolve_duplicate_name, resolve_duplicate_names, resolve_series_duplicate_names,
+    resolve_unique_name,
 };
 use crate::domain::FileSystem;
 use crate::domain::archive_format::CompressOptions;
@@ -845,7 +846,7 @@ fn report_item_progress(ctx: &JobContext, total: usize, processed: usize, path: 
 /// パスから名前を導けない FS があるため、呼び出し側が実名を持っているならそれを使う
 /// ——フラット ID のクラウド（Google Drive / Box）では `file_name()` が file id になり、
 /// 進捗ダイアログに `1a2B3c…` と出る。
-fn report_named_item_progress(
+pub(super) fn report_named_item_progress(
     ctx: &JobContext,
     total: usize,
     processed: usize,
@@ -2015,7 +2016,7 @@ impl FileJob for BatchRenameJob {
 /// `failures` は `(表示名, エラー)`。`untried` は接続を失って試さなかった項目の表示名で、
 /// 変更できなかった項目として名前の末尾に足す（原因の同一性 `mixed` には入れない）。
 /// `wrap` は `(names, cause, mixed)` から集計エラーを作る。
-fn bulk_change_result(
+pub(super) fn bulk_change_result(
     single: bool,
     mut failures: Vec<(String, AppError)>,
     untried: Vec<String>,
@@ -3494,6 +3495,15 @@ impl FileJob for DuplicateJob {
     /// 成功分の書き出しは**成否に関わらず**行う。積まないと部分実行が履歴に残らず、次の `Z`
     /// が 1 つ前の無関係な操作を取り消す（#935 / #1720 と同じ理由）。
     ///
+    /// # 連番の打ち切り（#2677）
+    ///
+    /// 同じ `source` が複数回現れるバッチ（複製数を指定した連番）では、その source の項目が
+    /// 1 つ失敗（`OperationCancelled` 以外の `Err`）したら**その source の残りは試さず**、
+    /// 取りこぼしとして報告する（他の source は続行する）。報告名は、その source がバッチ内で
+    /// 複数回現れるなら `new_name`（どの連番かを区別するため）、そうでなければ `display_name`。
+    /// これで「各 source の実績は、その source の項目列の先頭からの連続」が保証される——
+    /// Undo 側が出現順で実績と突き合わせる前提で、途中が抜けた連番を作ると取り違える。
+    ///
     /// 中止の旗は**項目の間**（このループ）と**項目の内部**（`duplicate_item` へ渡す
     /// `ctx.cancellation_token`。#2066）の両方で見る。項目の間だけだと、利用者が選ぶのは
     /// 大抵 1 件なので「ジョブを中止」が一度も効かない。
@@ -3518,6 +3528,18 @@ impl FileJob for DuplicateJob {
         let mut skipped: Vec<String> = Vec::new();
         let mut first_error: Option<AppError> = None;
         let mut cancelled = false;
+        // 連番（#2677）: 同じ `source` が複数回現れるバッチでは、その source の項目が 1 つ失敗したら
+        // 残りを試さない。取りこぼしの報告名もその source に限って `new_name` にする。
+        let repeated =
+            |source: &PathBuf| self.items.iter().filter(|x| &x.source == source).count() > 1;
+        let skipped_name = |item: &super::DuplicateItem| {
+            if repeated(&item.source) {
+                item.new_name.clone()
+            } else {
+                item.display_name.clone()
+            }
+        };
+        let mut failed_sources: Vec<&PathBuf> = Vec::new();
         for (i, item) in self.items.iter().enumerate() {
             if ctx
                 .cancellation_token
@@ -3525,6 +3547,10 @@ impl FileJob for DuplicateJob {
             {
                 cancelled = true;
                 break;
+            }
+            if failed_sources.contains(&&item.source) {
+                skipped.push(skipped_name(item));
+                continue;
             }
             report_named_item_progress(ctx, total, i, item.display_name.clone());
             let dest_dir = item.dest_dir.fs_boundary_path();
@@ -3557,7 +3583,8 @@ impl FileJob for DuplicateJob {
                     break;
                 }
                 Err(e) => {
-                    skipped.push(item.display_name.clone());
+                    skipped.push(skipped_name(item));
+                    failed_sources.push(&item.source);
                     first_error.get_or_insert(e);
                 }
             }
@@ -3634,6 +3661,21 @@ pub struct DuplicateNameResolveRequest {
     pub items: Vec<(PathBuf, String, crate::domain::virtual_path::VirtualPath)>,
     /// 複製元と各項目の複製先が属する FS。
     pub fs: Arc<dyn FileSystem>,
+    /// `Some` のとき `items` はちょうど 1 件で、その項目を `count` 個に展開する（#2677）。
+    /// 結果は承認済み（名前ダイアログが承認を兼ねたので、UI は確認を重ねない）。
+    pub series: Option<DuplicateSeries>,
+}
+
+/// 複製数を指定した連番複製の指定（#2677）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DuplicateSeries {
+    /// 1 個目の名前（ダイアログで確定した名前。そのまま使う）。2 個目以降はこれを基に採番する。
+    pub first_name: String,
+    /// 作る個数（`first_name` を含む）。
+    pub count: usize,
+    /// 承認した時点の投入元ペインの一覧（場所）。タグ追従の出所キーをこれで組む——結果を受け取る
+    /// 頃にはペインが別の場所・別のタブを見ていることがあり、受信時に引き直すと出所を取り違える。
+    pub listing: crate::domain::virtual_path::VirtualPath,
 }
 
 /// 複製の一意名解決ジョブ。Concurrent レーンで `thread::spawn` 実行される。
@@ -3669,6 +3711,46 @@ impl FileJob for DuplicateNameResolveJob {
             return Ok(());
         }
         let req = &self.request;
+        if let Some(series) = &req.series {
+            // 連番モード（#2677）: 1 項目を `count` 個に展開する。
+            debug_assert_eq!(req.items.len(), 1, "連番の名前解決は 1 件だけを受け付ける");
+            let [(source, display_name, dest_dir)] = req.items.as_slice() else {
+                log::warn!(
+                    "連番の名前解決は 1 件だけを受け付ける（items={}）",
+                    req.items.len()
+                );
+                return Ok(());
+            };
+            let boundary = dest_dir.fs_boundary_path();
+            let names = resolve_series_duplicate_names(
+                &series.first_name,
+                series.count,
+                req.fs.name_equivalence(),
+                |n| !cancelled() && name_exists(req.fs.as_ref(), &boundary, n),
+            );
+            if cancelled() {
+                return Ok(());
+            }
+            self.duplicate_name_notifier.notify_duplicate_name_resolved(
+                super::DuplicateNameResolvedPayload {
+                    job_id: ctx.job_id,
+                    pane_index: req.pane_index,
+                    view_id: req.view_id,
+                    items: names
+                        .into_iter()
+                        .map(|new_name| super::DuplicateItem {
+                            source: source.clone(),
+                            display_name: display_name.clone(),
+                            new_name,
+                            dest_dir: dest_dir.clone(),
+                        })
+                        .collect(),
+                    fs: req.fs.clone(),
+                    approved_listing: Some(series.listing.clone()),
+                },
+            );
+            return Ok(());
+        }
         // **問い合わせ 1 回ごとに**キャンセルを確認する。採番は空き番号が見つかるまで
         // `foo~1`, `foo~2` … を 1 つずつ潰していくので、開始時だけの確認では、捨てたはずの
         // ジョブが残りの往復を最後まで続けてしまう（既存の複製が多いフォルダーで連打・移動を
@@ -3742,6 +3824,7 @@ impl FileJob for DuplicateNameResolveJob {
                     )
                     .collect(),
                 fs: req.fs.clone(),
+                approved_listing: None,
             },
         );
         Ok(())

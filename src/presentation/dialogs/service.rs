@@ -108,6 +108,40 @@ pub trait DialogService: Send + Sync {
         )
     }
 
+    /// 単一項目の複製の名前入力（#2677）。[`show_input_dialog`] と同じダイアログに複製数の欄を
+    /// 1 行足して開き、`(名前, 複製数欄の文字列)` を返す。数の解釈は呼び出し側
+    /// （`parse_duplicate_count`）。
+    ///
+    /// 既定の実装は欄の無い [`show_input_dialog`] へ委ね、複製数は `"1"` を返す（テスト用の実装が
+    /// 個別に持たなくても従来の 1 個の複製として振る舞う）。
+    ///
+    /// [`show_input_dialog`]: Self::show_input_dialog
+    #[allow(clippy::too_many_arguments)]
+    fn show_duplicate_name_dialog(
+        &self,
+        parent: HWND,
+        title: &str,
+        initial_name: &str,
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        Ok(self
+            .show_input_dialog(
+                parent,
+                title,
+                initial_name,
+                history,
+                h_font,
+                history_manager,
+                registered_folder_manager,
+            )?
+            .map(|name| (name, "1".to_string())))
+    }
+
     /// 新規フォルダー作成ダイアログを表示する（#1412 / #1483）。
     ///
     /// `show_input_dialog` と別の入口にしてあるのは、「選択項目をこのフォルダーへ移動する」
@@ -424,6 +458,15 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     );
 
+    /// テキストの文字コード・改行コード変換（#1369）の設定を尋ねる。`request` は
+    /// `AnalyzeTextJob` の判定結果で、ダイアログは読み書きしない。`None` は中断。
+    fn show_text_convert_dialog(
+        &self,
+        parent: HWND,
+        request: &crate::presentation::dialogs::text_convert_dialog::TextConvertRequest,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::text_convert_dialog::TextConvertChoice>;
+
     /// 重複ファイル検索（#879）の結果を表示し、削除が選ばれたら対象の `(パス, 表示名)` を返す。
     ///
     /// `scan` は `DuplicateScanJob` が判定済みの結果で、ダイアログは表示と選択しかしない
@@ -572,6 +615,26 @@ impl DialogService for WindowsDialogService {
         )
         .with_path_completion(parent);
         dialog.show(title, initial_value, history, h_font)
+    }
+
+    fn show_duplicate_name_dialog(
+        &self,
+        parent: HWND,
+        title: &str,
+        initial_name: &str,
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+            parent,
+            history_manager,
+            registered_folder_manager,
+        );
+        dialog.show_duplicate(title, initial_name, history, h_font)
     }
 
     fn show_create_dir_dialog(
@@ -928,6 +991,16 @@ impl DialogService for WindowsDialogService {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateChoice> {
         crate::presentation::dialogs::checksum_create_dialog::ChecksumCreateDialog::new(parent)
+            .show(request, h_font)
+    }
+
+    fn show_text_convert_dialog(
+        &self,
+        parent: HWND,
+        request: &crate::presentation::dialogs::text_convert_dialog::TextConvertRequest,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::text_convert_dialog::TextConvertChoice> {
+        crate::presentation::dialogs::text_convert_dialog::TextConvertDialog::new(parent)
             .show(request, h_font)
     }
 

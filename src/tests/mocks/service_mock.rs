@@ -355,6 +355,9 @@ pub struct MockDialogService {
     /// 入力ダイアログに渡された `(タイトル, 初期値)` の記録（#1087 の複製名の検証用）。
     /// ダイアログを開いたかどうかの判定にも使う。
     pub input_calls: Arc<Mutex<Vec<(String, String)>>>,
+    /// 複製の名前入力（`show_duplicate_name_dialog`, #2677）が返す複製数欄の文字列。名前は
+    /// `input_results` から取り、こちらが空なら `"1"`（欄を触らずに確定した相当）。
+    pub duplicate_count_results: Arc<Mutex<VecDeque<String>>>,
     /// 圧縮ダイアログ（#866）の戻り値。`None` を積むとキャンセル相当。
     pub compress_results: Arc<Mutex<VecDeque<Option<CompressDialogResult>>>>,
     /// 圧縮ダイアログに渡された `(初期名, 初期選択形式, 初期選択レベル)` の記録。
@@ -391,6 +394,16 @@ pub struct MockDialogService {
     /// チェックサムで検証（#1391）の結果ダイアログへ渡された結果の記録。
     pub checksum_verify_calls:
         Arc<Mutex<Vec<crate::application::checksum_file::ChecksumVerifyOutcome>>>,
+    /// 文字コード変換ダイアログ（#1369）の戻り値。`None` を積むとキャンセル相当。
+    /// 積んでいなければ `None`。
+    pub text_convert_results: Arc<
+        Mutex<
+            VecDeque<Option<crate::presentation::dialogs::text_convert_dialog::TextConvertChoice>>,
+        >,
+    >,
+    /// 文字コード変換ダイアログへ渡された判定結果の記録。
+    pub text_convert_calls:
+        Arc<Mutex<Vec<crate::presentation::dialogs::text_convert_dialog::TextConvertRequest>>>,
     /// 保存先の選択（#1366）の戻り値。`None` を積むとキャンセル相当。
     pub export_path_results: Arc<Mutex<VecDeque<Option<std::path::PathBuf>>>>,
     /// 保存先の選択に渡された形式の記録。
@@ -491,6 +504,7 @@ impl MockDialogService {
             duplicate_scan: Arc::new(Mutex::new(None)),
             input_results: Arc::new(Mutex::new(VecDeque::new())),
             input_calls: Arc::new(Mutex::new(Vec::new())),
+            duplicate_count_results: Arc::new(Mutex::new(VecDeque::new())),
             progress_rate_texts: Arc::new(Mutex::new(Vec::new())),
             progress_created_totals: Arc::new(Mutex::new(Vec::new())),
             progress_events: Arc::new(Mutex::new(Vec::new())),
@@ -503,6 +517,8 @@ impl MockDialogService {
             bulk_create_results: Arc::new(Mutex::new(VecDeque::new())),
             bulk_create_calls: Arc::new(Mutex::new(Vec::new())),
             checksum_verify_calls: Arc::new(Mutex::new(Vec::new())),
+            text_convert_results: Arc::new(Mutex::new(VecDeque::new())),
+            text_convert_calls: Arc::new(Mutex::new(Vec::new())),
             export_path_results: Arc::new(Mutex::new(VecDeque::new())),
             export_path_calls: Arc::new(Mutex::new(Vec::new())),
             archive_password_results: Arc::new(Mutex::new(VecDeque::new())),
@@ -773,6 +789,38 @@ impl DialogService for MockDialogService {
         Ok(self.input_results.lock().unwrap().pop_front().flatten())
     }
 
+    fn show_duplicate_name_dialog(
+        &self,
+        _parent: HWND,
+        title: &str,
+        initial_name: &str,
+        _history: Vec<String>,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        _registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        // 開いたかどうかの判定は既存のテストと同じく `input_calls` を基準にする。
+        self.input_calls
+            .lock()
+            .unwrap()
+            .push((title.to_string(), initial_name.to_string()));
+        let count = self
+            .duplicate_count_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| "1".to_string());
+        Ok(self
+            .input_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten()
+            .map(|name| (name, count)))
+    }
+
     fn show_create_dir_dialog(
         &self,
         _parent: HWND,
@@ -1038,6 +1086,23 @@ impl DialogService for MockDialogService {
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) {
         self.checksum_verify_calls.lock().unwrap().push(outcome);
+    }
+
+    fn show_text_convert_dialog(
+        &self,
+        _parent: HWND,
+        request: &crate::presentation::dialogs::text_convert_dialog::TextConvertRequest,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::text_convert_dialog::TextConvertChoice> {
+        self.text_convert_calls
+            .lock()
+            .unwrap()
+            .push(request.clone());
+        self.text_convert_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten()
     }
 
     fn choose_export_list_path(

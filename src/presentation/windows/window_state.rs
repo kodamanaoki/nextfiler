@@ -82,6 +82,7 @@ pub mod global_hide_state;
 pub mod layout_state;
 pub mod pane_manager;
 pub mod search_state;
+pub mod text_convert_controller;
 pub mod theme_state;
 pub mod tree_view_state;
 pub mod ui_components;
@@ -144,6 +145,7 @@ pub use tab::{
 };
 pub use tab_set_controller::TabSetController;
 pub use tag_controller::TagController;
+pub use text_convert_controller::{PendingAnalyzeText, PendingConvertText, TextConvertController};
 pub use transfer_report_controller::{PendingTransferReport, TransferReportController};
 pub use tree_controller::TreeController;
 pub use undo_controller::{OperationRecord, UndoController};

@@ -7843,6 +7843,7 @@ impl FileOperationController {
             view_id,
             items,
             fs,
+            series: None,
         });
         state.ui.in_flight_duplicate_name = Some((active_idx, job_id));
     }
@@ -7881,11 +7882,33 @@ impl FileOperationController {
     ///
     /// 複製先の FS とフォルダーはペイロードが運ぶものを使い、受信時のアクティブペインから
     /// 引き直さない。完了までにアクティブペインが別へ移っていても、**投入元の場所へ**複製する。
+    ///
+    /// **連番の解決結果（承認済み, #2677）はこの判定にかけない。** 利用者はダイアログで名前と
+    /// 複製数を確定し終えていて、解決を待つ間にタブを切り替えたり別の項目を複製し始めたり
+    /// できる。そこで捨てると、承認した複製が何の知らせも無く消える（解決ジョブは進捗に出ない）。
+    /// 複製先・FS・出所キーを組む一覧はペイロードが運ぶので、受信時のペインの状態は要らない。
     pub fn handle_duplicate_name_resolved(
         state: &mut WindowState,
         window: HWND,
-        payload: crate::application::job_manager::DuplicateNameResolvedPayload,
+        mut payload: crate::application::job_manager::DuplicateNameResolvedPayload,
     ) {
+        // 連番の解決結果（#2677）。名前と複製数を訊いたダイアログが承認を兼ねたので、ここでは
+        // 承認を取り直さない——`confirm_duplicate` へ通すと件数が複数なので `before_copy` の確認が
+        // 重なり、1 件の複製で「名前入力が承認を兼ねる」規約（#1924）が複製数によって変わる。
+        // 待ち（`in_flight_duplicate_name`）にも載せていないので、そちらには触らない。
+        if let Some(listing) = payload.approved_listing.take() {
+            if !payload.items.is_empty() {
+                Self::submit_duplicate(
+                    state,
+                    window,
+                    payload.items,
+                    payload.fs,
+                    payload.pane_index,
+                    Some(listing),
+                );
+            }
+            return;
+        }
         if state.ui.in_flight_duplicate_name.map(|(_, id)| id) != Some(payload.job_id) {
             return;
         }
@@ -7902,7 +7925,7 @@ impl FileOperationController {
 
         match Self::confirm_duplicate(state, payload.items) {
             DuplicateApproval::Approved(items) => {
-                Self::submit_duplicate(state, window, items, payload.fs, payload.pane_index)
+                Self::submit_duplicate(state, window, items, payload.fs, payload.pane_index, None)
             }
             // 複数件の確認（#1924）。`MessageBoxW` も OS の中で `AppMessage` を配送するので、
             // 名前入力と同じく投函する（#1957）。
@@ -7935,9 +7958,13 @@ impl FileOperationController {
     /// `fs` は**ジョブへ渡すのと同じ** FS（#2073）。実績（`TransferUndoInfo::item_src_fs`）は
     /// `DuplicateJob::fs` で返るので、表の鍵もそれと同じ値から組む——ペインから引き直すと、
     /// 同じ材料から 2 度導く形になる。
+    ///
+    /// 出所キーを組む一覧は `listing` が渡ればそれ、無ければ投入元ペインの現在地。渡すのは連番
+    /// （#2677）だけで、承認から投入までにペインが別の場所を見ていることがあるため。
     fn duplicate_tag_follow(
         state: &WindowState,
         pane_index: usize,
+        listing: Option<&VirtualPath>,
         fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
         items: &[crate::application::job_manager::DuplicateItem],
     ) -> Option<crate::application::tag_follow::TagFollowPlan> {
@@ -7945,12 +7972,15 @@ impl FileOperationController {
         if store.is_empty() {
             return None;
         }
-        let listing = state
-            .ui
-            .pane_manager
-            .panes
-            .get(pane_index)?
-            .get_current_path();
+        let listing = match listing {
+            Some(listing) => listing,
+            None => state
+                .ui
+                .pane_manager
+                .panes
+                .get(pane_index)?
+                .get_current_path(),
+        };
         Some(crate::application::tag_follow::TagFollowPlan::Duplicate {
             sources: crate::application::tag_follow::TagSourceKeys::single_fs(
                 fs.clone(),
@@ -8042,7 +8072,7 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        Self::submit_duplicate(state, window, items, fs, pane_index);
+        Self::submit_duplicate(state, window, items, fs, pane_index, None);
     }
 
     /// 複製名の入力ダイアログを開く（[`ModalDialogKind::DuplicateName`] の配送先, #1942）。
@@ -8066,9 +8096,9 @@ impl FileOperationController {
             return;
         };
         // --- 2. モーダル中: 借用ゼロ ---
-        let new_name = ctx
+        let answer = ctx
             .dialog_service
-            .show_input_dialog(
+            .show_duplicate_name_dialog(
                 window,
                 crate::fl!("op-duplicate-title").as_str(),
                 &item.new_name,
@@ -8078,29 +8108,103 @@ impl FileOperationController {
                 ctx.registered_folder_manager,
             )
             .unwrap_or_else(|e| {
-                log::error!("show_input_dialog failed: {}", e);
+                log::error!("show_duplicate_name_dialog failed: {}", e);
                 None
             })
-            .filter(|name| name != &item.display_name && !name.is_empty());
+            .filter(|(name, _)| name != &item.display_name && !name.is_empty());
         // --- 3. 閉じた後 ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
-        let Some(new_name) = new_name else {
+        let Some((new_name, count_text)) = answer else {
             LayoutController::restore_focus(state);
             return;
         };
+        // 読めない複製数はジョブを起こさずここで返す（分割サイズと同じ扱い）。
+        let Some(count) = crate::application::unique_name::parse_duplicate_count(&count_text)
+        else {
+            Self::warn_and_restore(
+                state,
+                crate::fl!(
+                    "toast-duplicate-invalid-count",
+                    count = count_text,
+                    max = crate::application::unique_name::MAX_DUPLICATE_COUNT.to_string()
+                ),
+            );
+            return;
+        };
+        if count > 1 {
+            Self::request_duplicate_series(state, item, new_name, count, fs, pane_index);
+            return;
+        }
         let items = vec![crate::application::job_manager::DuplicateItem { new_name, ..item }];
-        Self::submit_duplicate(state, window, items, fs, pane_index);
+        Self::submit_duplicate(state, window, items, fs, pane_index, None);
     }
 
-    /// 承認済みの複製を投入する（#1427）。
+    /// 複製数が 2 以上のとき、2 個目以降の名前を解決するジョブを出す（#2677）。
+    ///
+    /// 2 個目以降は `first_name` から `~N` で採番するが、空きの判定はクラウド FS で同期 HTTP に
+    /// なるので UI スレッドでは決めない（#1087 と同じ理由）。最初の解決と同じ
+    /// [`DuplicateNameResolveJob`] を**連番モード**で出し、結果（承認済みの印付き）を
+    /// [`Self::handle_duplicate_name_resolved`] で受けて投入する。
+    ///
+    /// **待ち（`in_flight_duplicate_name`）には載せない。** あちらは「ダイアログをまだ開いて
+    /// いない解決」の待ちで、連打・ペインの移動・タブ切替で捨てる。連番はダイアログで承認を
+    /// 済ませた後の解決なので、解決を待つ間の操作（ダイアログは閉じていて、利用者は他のことが
+    /// できる）で捨てると、承認した複製が黙って消える。その代わり、出所キーを組む一覧
+    /// （ペインの現在地）を**ここで**控えてペイロードに運ばせる——受信時のペインはもう別の場所を
+    /// 見ているかもしれない。ここではダイアログを閉じた直後なので、開いたときと同じ場所である。
+    ///
+    /// [`DuplicateNameResolveJob`]: crate::application::job_manager::DuplicateNameResolveJob
+    fn request_duplicate_series(
+        state: &mut WindowState,
+        item: crate::application::job_manager::DuplicateItem,
+        first_name: String,
+        count: usize,
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        pane_index: usize,
+    ) {
+        let Some((view_id, listing)) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|pane| (pane.active_tab().view_id, pane.get_current_path().clone()))
+        else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+        let Some(jm) = state.services.job_manager.as_ref() else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+        jm.request_resolve_duplicate_name(DuplicateNameResolveRequest {
+            pane_index,
+            view_id,
+            items: vec![(item.source, item.display_name, item.dest_dir)],
+            fs,
+            series: Some(crate::application::job_manager::DuplicateSeries {
+                first_name,
+                count,
+                listing,
+            }),
+        });
+        // 内蔵コマンドの列（#1536）へ、名前入力のモーダルに続きがあることを知らせる。この解決は
+        // 汎用経路の記帳を通らないので、知らせないと確定がキャンセルとして数えられ、後続の
+        // ステップが止まる（PR #2693 レビュー P2）。
+        super::super::CommandSequenceController::on_continuation_submitted(state);
+        LayoutController::restore_focus(state);
+    }
+
+    /// 承認済みの複製を投入する（#1427）。`listing` はタグ追従の出所キーを組む一覧で、連番
+    /// （#2677）だけが承認時点の値を渡す（[`Self::duplicate_tag_follow`]）。
     fn submit_duplicate(
         state: &mut WindowState,
         window: HWND,
         items: Vec<crate::application::job_manager::DuplicateItem>,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         pane_index: usize,
+        listing: Option<VirtualPath>,
     ) {
         state.ui.current_op_label = Some(
             OpLabel::new(crate::fl!("progress-operation-copy")).with_target(summarize_targets(
@@ -8124,8 +8228,9 @@ impl FileOperationController {
         // 宛先は項目ごとの `dest_dir`（#2261）。出所キーを組む一覧はペインの**現在地**を読んで
         // よい。`view_id` はタブごとの id でナビゲーションでは変わらないが、投入元ペインが移動した時点で `NavigationController` が
         // `in_flight_duplicate_name` を捨てて解決ジョブをキャンセルするので、冒頭の `job_id`
-        // 照合を通った時点で「投入時と同じ場所」が確定している。
-        let follow = Self::duplicate_tag_follow(state, pane_index, &fs, &items);
+        // 照合を通った時点で「投入時と同じ場所」が確定している。連番（#2677）はその照合を
+        // 通らないので、承認時点の一覧を `listing` で受け取る。
+        let follow = Self::duplicate_tag_follow(state, pane_index, listing.as_ref(), &fs, &items);
         // 複製はコピーなので、アクセス権の調整もコピー側の設定に従う（#1583）。フォルダーの
         // 更新日時（#1486）は複製には効かない——複製は `duplicate_item` という別経路で、
         // Issue のスコープも「コピー / 移動」。
