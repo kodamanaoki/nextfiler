@@ -58,7 +58,7 @@ Omnibar 化で後から追加されたメソッドには**トレイト側に既�
 | `get_handle()` | `HWND` を返す。フォーカス判定（`IsChild` で EDIT 子まで含める）や配置に使う |
 | `set_focus()` | フォーカスを移す |
 | `set_path(path)` | 編集フィールドのテキストを設定する（`SetWindowTextW`）。現在パスの同期は `StatusUiController::refresh_address_drive_bar` が行い、入力中の上書きは `force` 引数で抑止する（#531） |
-| `get_path()` | 編集フィールドの現在テキストを返す（`GetWindowTextW`）。`Filter` / `Command` / `Search` / `Mark` / `Tabs` モードでは**パスではなく照合語**が返る |
+| `get_path()` | 編集フィールドの現在テキストを返す（`GetWindowTextW`）。`Filter` / `TreeFilter` / `Command` / `Search` / `Mark` / `Tabs` モードでは**パスではなく照合語**が返る |
 | `select_all()` | 編集フィールド内のテキストを全選択する。EDIT 子へ `EM_SETSEL(0, -1)` を送る（§4.3 と同じ送り先。#1547） |
 | `set_caret_to_end()` | 選択を解いてキャレットを末尾へ置く。EDIT 子へ `EM_SETSEL(len, len)` を送る。即時フィルターのプリセット（#1356）がトークンを足した後に呼び、`activate` の全選択のまま次の 1 打で足した分ごと消えないようにする |
 | `delete_word_backwards()` | 直前のパスセグメントを削除する（Ctrl+Backspace、§4） |
@@ -76,7 +76,7 @@ Omnibar 化で後から追加されたメソッドには**トレイト側に既�
 | `get_selected_history()` | 選択項目の**遷移先**を返す。itemdata に `nav` があればそれを、無ければ項目テキストをフォールバックで返す |
 | `get_cur_sel()` | 現在の選択インデックス（未選択は `None`）。`Command` モードで実行するコマンドの決定に使う |
 | `show_dropdown()` | ドロップダウンを開く（#42 コマンド候補の表示） |
-| `close_dropdown()` | ドロップダウンを閉じる。`Filter` / `Search` / `Mark` 中は履歴表示が照合語入力と意味衝突するため抑止する |
+| `close_dropdown()` | ドロップダウンを閉じる。`Filter` / `TreeFilter` / `Search` / `Mark` 中は履歴表示が照合語入力と意味衝突するため抑止する |
 | `show_dropdown_keeping_text()` | ドロップダウンを開いたまま EDIT の文字列を保つ（サブフォルダー補完、§11 / #1377）。`CB_SHOWDROPDOWN` は開く拍子に EDIT の文字列で前方一致する行を選び、その行の文字列で EDIT を上書きするため、`CB_SETCURSEL(-1)` で自動選択を外してから、開く前の文字列と `EM_GETSEL` で控えた選択を戻す。既定実装は `show_dropdown()` そのもの |
 | `is_dropdown_open()` | ドロップダウンが開いているか（`CB_GETDROPPEDSTATE`）。既定 `false` |
 | `edit_changed_by_user()` | 直前の `CBN_EDITCHANGE` が利用者の打鍵によるものか（`true`）、プログラムの書き換え（履歴・登録フォルダーの循環、`Esc` の復元）によるものか（`false`）。`set_path()` が書いた未照合の控え `pending_set_text` と今の文字列を比べ、控えは照合 1 回で使い切る（通知の有無ではなく文字列で比べるため `SetWindowTextW` が通知を出すかどうかに依らない。使い切らないと、利用者が打鍵でたまたま同じ文字列へ戻ったときまで書き換えと誤認する）。既定 `true` |

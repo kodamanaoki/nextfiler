@@ -93,7 +93,7 @@ pub struct RegisteredFolderManager {
 | `set_cascade(index, cascade) -> bool` | 指定インデックスの「階層メニューで展開」フラグ（#1359）を設定する。範囲外なら何もせず `false`、成功で `true` |
 | `load_state(...)` | 設定から状態をロードし、既存内容を置き換え |
 | `to_vec()` | 現在の状態を `Vec<RegisteredFolder>` で返す（設定保存用） |
-| `next_registered()` / `prev_registered()` | カーソルを進め/戻し、対応するパスを返す（端で循環）。登録 0 件なら `None`。**名残であり現行ビルドは使わない**（参照はこのファイルのテストだけ。アドレスバーの循環は [§ 3.1](#31-アドレスバーからの呼び出し) の `AddressBarMode::RegisteredFolder` が自前の `cursor` で行う） |
+| `next_registered()` / `prev_registered()` | カーソルを進め/戻し、対応するパスを返す（端で循環）。登録 0 件なら `None`。**名残であり現行ビルドは使わない**（参照はこのファイルのテストだけ。アドレスバーの送り（端で止まり循環しない）は [§ 3.1](#31-アドレスバーからの呼び出し) の `AddressBarMode::RegisteredFolder` が自前の `cursor` で行う） |
 
 ---
 
