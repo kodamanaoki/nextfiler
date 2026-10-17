@@ -890,7 +890,14 @@ pub enum PopupMenuKind {
 pub enum DialogPathCompletionRequest {
     /// `parent_text`（ダイアログで打たれたままの親の綴り）の子フォルダーを列挙する。取得中の
     /// 列挙があれば取り消してから投げる（モーダルは同時に 1 枚なので控えは 1 本）。
-    Start { dialog: HWND, parent_text: String },
+    ///
+    /// `location_aliases` は親がフォルダーエイリアス（`/名前\`・`~\`、#1461）なら展開して列挙するか。
+    /// 確定でエイリアスを展開する入口（移動先ダイアログ）だけが真で送る。
+    Start {
+        dialog: HWND,
+        parent_text: String,
+        location_aliases: bool,
+    },
     /// `dialog` の取得中の列挙を取り消す（入力が補完の対象外になった・ダイアログを閉じる）。
     /// 別のダイアログの控えには触らない。
     Cancel { dialog: HWND },

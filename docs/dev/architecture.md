@@ -72,8 +72,8 @@ src/
 │   ├── item_model.rs              # リストビュー用アイテムモデル（ItemModel）
 │   ├── job_manager.rs             # ファイル操作ジョブの管理（JobManager）
 │   ├── job_manager/jobs.rs        # 操作ごとの FileJob 実装
-│   ├── location_alias.rs          # 場所入力のフォルダーエイリアス展開規則（`/名前` `/$ラベル` `~`、#1461）
 │   ├── job_manager_test/          # JobManager の各種テスト（クロスFS・競合解決等）
+│   ├── location_alias.rs          # 場所入力のフォルダーエイリアス展開規則（`/名前` `/$ラベル` `~`、#1461）
 │   ├── mark_pattern.rs            # パターンマークの入力書式（スイッチ）。正規表現の解析は NameMatcher へ委譲
 │   ├── navigator.rs               # ナビゲーションロジック本体
 │   ├── navigator/                 # filesystem_router / scheme_provider / scheme_registry /

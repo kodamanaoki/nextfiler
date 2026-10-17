@@ -12,6 +12,38 @@ pub enum AliasRejection {
     Duplicate,
 }
 
+/// 前後の空白を落とし、空なら解除（`None`）にする。
+fn normalized_alias(alias: Option<String>) -> Option<String> {
+    alias
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+}
+
+/// `index` 行へ `alias` を付けてよいか。綴りの規則と、大文字小文字を無視した他の行との重複。
+fn check_alias(
+    folders: &[RegisteredFolder],
+    index: usize,
+    alias: Option<&str>,
+) -> Result<(), AliasRejection> {
+    let Some(name) = alias else {
+        return Ok(());
+    };
+    if !is_valid_alias(name) {
+        return Err(AliasRejection::Invalid);
+    }
+    let wanted = name.to_lowercase();
+    let taken = folders.iter().enumerate().any(|(i, f)| {
+        i != index
+            && f.alias
+                .as_deref()
+                .is_some_and(|a| a.to_lowercase() == wanted)
+    });
+    if taken {
+        return Err(AliasRejection::Duplicate);
+    }
+    Ok(())
+}
+
 pub struct RegisteredFolderManager {
     folders: Mutex<Vec<RegisteredFolder>>,
     registered_cursor: Mutex<usize>,
@@ -96,34 +128,44 @@ impl RegisteredFolderManager {
         if index >= folders.len() {
             return Ok(());
         }
-        let alias = alias
-            .map(|a| a.trim().to_string())
-            .filter(|a| !a.is_empty());
-        if let Some(name) = &alias {
-            if !is_valid_alias(name) {
-                return Err(AliasRejection::Invalid);
-            }
-            let wanted = name.to_lowercase();
-            let taken = folders.iter().enumerate().any(|(i, f)| {
-                i != index
-                    && f.alias
-                        .as_deref()
-                        .is_some_and(|a| a.to_lowercase() == wanted)
-            });
-            if taken {
-                return Err(AliasRejection::Duplicate);
-            }
-        }
+        let alias = normalized_alias(alias);
+        check_alias(&folders, index, alias.as_deref())?;
         folders[index].alias = alias;
         Ok(())
     }
 
+    /// [`Self::set_alias`] が受け付けるかだけを調べる（保存しない）。設定欄の打鍵中の検証に使う
+    /// ——打ちかけの綴り（`my docs` を打つ途中の `my`）を保存しないため。
+    pub fn check_alias(&self, index: usize, alias: Option<String>) -> Result<(), AliasRejection> {
+        let folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
+        if index >= folders.len() {
+            return Ok(());
+        }
+        check_alias(&folders, index, normalized_alias(alias).as_deref())
+    }
+
     /// 設定から状態を読み込む。既存の内容を置き換える。
+    ///
+    /// エイリアス（#1461）は [`Self::set_alias`] と同じ規則で読み直す。手で編集した設定ファイルの
+    /// 前後の空白は落とし、使えない綴り・先の行と重複する名前は捨てる（`None`）——残すと一致しない
+    /// 名前や到達不能な行が黙って残り、一覧に `  /` だけが出る。
     pub fn load_state(&self, folders: &[RegisteredFolder]) {
         let mut guard = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
         for f in folders {
-            guard.push(f.clone());
+            let mut folder = f.clone();
+            let alias = normalized_alias(folder.alias.take());
+            let index = guard.len();
+            match check_alias(&guard, index, alias.as_deref()) {
+                Ok(()) => folder.alias = alias,
+                Err(rejection) => log::warn!(
+                    "登録フォルダー {} のエイリアス {:?} を無視します（{:?}）",
+                    folder.path,
+                    alias,
+                    rejection
+                ),
+            }
+            guard.push(folder);
         }
     }
 
@@ -206,6 +248,42 @@ mod tests {
         // 自分自身への再設定は重複ではない。内蔵名と同じ名前も許可。
         assert_eq!(manager.set_alias(0, Some("PROJ".into())), Ok(()));
         assert_eq!(manager.set_alias(1, Some("downloads".into())), Ok(()));
+    }
+
+    /// 打鍵中の検証は保存しない。
+    #[test]
+    fn check_alias_does_not_store() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\A".to_string());
+        assert_eq!(manager.check_alias(0, Some("my".into())), Ok(()));
+        assert_eq!(manager.get()[0].alias, None);
+        assert_eq!(
+            manager.check_alias(0, Some("my d".into())),
+            Err(AliasRejection::Invalid)
+        );
+    }
+
+    /// 設定ファイルから読んだエイリアスも同じ規則で整える（空白は落とし、無効と重複は捨てる）。
+    #[test]
+    fn load_state_sanitizes_aliases() {
+        let folder = |path: &str, alias: &str| {
+            let mut f = RegisteredFolder::new(path.to_string());
+            f.alias = Some(alias.to_string());
+            f
+        };
+        let manager = RegisteredFolderManager::new();
+        manager.load_state(&[
+            folder("C:\\A", " docs "),
+            folder("C:\\B", "DOCS"),
+            folder("C:\\C", "$x"),
+            folder("C:\\D", ""),
+            folder("C:\\E", "ok"),
+        ]);
+        let aliases: Vec<Option<String>> = manager.get().into_iter().map(|f| f.alias).collect();
+        assert_eq!(
+            aliases,
+            vec![Some("docs".into()), None, None, None, Some("ok".into())]
+        );
     }
 
     #[test]

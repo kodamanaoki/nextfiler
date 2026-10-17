@@ -865,7 +865,9 @@ impl KeyboardHandler {
             history_manager,
             folders,
         )
-        .with_path_completion(window);
+        .with_path_completion(window)
+        // 確定でエイリアスを展開する入口なので、補完もエイリアスの親を展開する（#1461）。
+        .with_location_aliases();
         let raw_path = dialog
             .show(
                 &crate::fl!("op-goto-title"),

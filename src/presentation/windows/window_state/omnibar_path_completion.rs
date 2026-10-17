@@ -23,7 +23,8 @@ use crate::domain::FileItem;
 use crate::domain::error::AppError;
 use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::path_completion::{
-    CANDIDATE_LIMIT, accept_text, candidate_text, folder_names, rank, resolve_parent, split_input,
+    CANDIDATE_LIMIT, accept_text, candidate_text, folder_names, parent_location, rank,
+    resolve_parent, split_input,
 };
 
 /// 親の綴り `parent_text` の子フォルダーの列挙を投げる。補完しない親・解決できない親なら `None`。
@@ -31,16 +32,25 @@ use crate::presentation::components::path_completion::{
 /// アドレスバー（#1377）と移動先・宛先ダイアログ（#2317）が共有する。違うのは完了の宛先
 /// `target` だけで、どの親を補完するか・FS をどう解決するか・隠しフォルダーをどう扱うかは
 /// 入力欄によらず同じでなければならない。
+///
+/// 例外はフォルダーエイリアス（#1461）で、`location_aliases` が真のときだけエイリアスの親
+/// （`/proj\`・`~\`）を展開した先を列挙する。真にするのは**確定でもエイリアスを展開する入口**
+/// （アドレスバー・移動先ダイアログ）だけ——展開しない宛先ダイアログで補完だけ展開すると、
+/// 候補の場所と確定で開く場所が食い違う。
 pub(super) fn request_completion_listing(
     state: &mut WindowState,
     parent_text: &str,
     target: ExpansionTarget,
+    location_aliases: bool,
 ) -> Option<JobId> {
-    // エイリアスの親（`/proj\`・`~\`、#1461）は展開した先を列挙する。
-    let sources = crate::presentation::location_alias_sources::AppAliasSources::new(
-        state.services.registered_folder_manager.get(),
-    );
-    let location = resolve_parent(parent_text, &sources)?;
+    let location = if location_aliases {
+        let sources = crate::presentation::location_alias_sources::AppAliasSources::new(
+            state.services.registered_folder_manager.get(),
+        );
+        resolve_parent(parent_text, &sources)?
+    } else {
+        parent_location(parent_text)?
+    };
     // FS の解決はフライアウトと同じくアクティブペインの `Navigator` に委ねる。失敗（未ログインの
     // クラウド・未接続の接続先）は黙って補完しない——打鍵のたびにログイン確認やエラーを
     // 出すわけにはいかない。
@@ -96,7 +106,7 @@ impl OmnibarController {
         }
         Self::cancel_path_completion(state);
         let Some(job_id) =
-            request_completion_listing(state, parent_text, ExpansionTarget::PathCompletion)
+            request_completion_listing(state, parent_text, ExpansionTarget::PathCompletion, true)
         else {
             return;
         };

@@ -252,6 +252,9 @@ pub struct FileOperationDialog {
     /// サブフォルダー補完（#2317）の列挙を頼む主窓。[`with_path_completion`](Self::with_path_completion)
     /// を通した入口だけ `Some`（リネームや名前の入力では補完しない）。
     path_completion: Option<HWND>,
+    /// 補完でフォルダーエイリアスの親（`/名前\`・`~\`、#1461）も展開するか。
+    /// [`with_location_aliases`](Self::with_location_aliases) を通した入口だけ真。
+    location_aliases: bool,
 }
 
 /// 圧縮ダイアログで確定した内容（#866 の形式 + #1650 のパスワード + #1454 の圧縮レベル）。
@@ -1111,6 +1114,7 @@ impl DialogState {
                         AppMessage::DialogPathCompletion(DialogPathCompletionRequest::Start {
                             dialog: window,
                             parent_text,
+                            location_aliases: completion.session.location_aliases(),
                         }),
                     );
                 }
@@ -2334,7 +2338,16 @@ impl FileOperationDialog {
             parent,
             registered_folder_manager,
             path_completion: None,
+            location_aliases: false,
         }
+    }
+
+    /// 補完がフォルダーエイリアスの親（#1461）も展開するようにする。**確定でもエイリアスを
+    /// 展開する入口（移動先ダイアログ）だけ**が付ける。展開しない入口に付けると、候補に出た
+    /// 場所と確定で開く場所が食い違う。
+    pub fn with_location_aliases(mut self) -> Self {
+        self.location_aliases = true;
+        self
     }
 
     /// 入力欄にサブフォルダーの補完を付ける（#2317）。`main` は列挙を頼む主窓。
@@ -2682,7 +2695,11 @@ impl FileOperationDialog {
             programmatic_edit: false,
             completion: self.path_completion.map(|main| DialogCompletion {
                 main,
-                session: PathCompletionSession::default(),
+                session: if self.location_aliases {
+                    PathCompletionSession::with_location_aliases()
+                } else {
+                    PathCompletionSession::default()
+                },
                 popup: None,
             }),
             rename_assist,

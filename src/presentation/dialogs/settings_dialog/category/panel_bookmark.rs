@@ -8,8 +8,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     ES_AUTOHSCROLL, GetDlgItem, LB_ADDSTRING, LB_DELETESTRING, LB_GETCURSEL, LB_INSERTSTRING,
     LB_RESETCONTENT, LB_SETCURSEL, LBN_SELCHANGE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetWindowPos, SetWindowTextW, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    SetWindowPos, SetWindowTextW, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::HSTRING;
 
@@ -98,8 +98,10 @@ pub struct BookmarkPanel {
     /// 現在選択ではない——別の行をクリックしたとき、エディットのフォーカス喪失と
     /// リストの選択変更のどちらが先に届くかに依らないようにする。
     alias_row: Cell<Option<usize>>,
-    /// エイリアス欄をプログラムで書き換えている最中か。その `EN_CHANGE` は反映しない
-    /// （フォーカス喪失は別の行のクリックの途中で届くので、そこからリストを書き換えない）。
+    /// エイリアス欄をプログラムで書き換えている最中か。その `EN_CHANGE` では検証しない。
+    /// いまは同期の `EN_CHANGE` が `dialogs/handler.rs` の `try_borrow_mut` で捨てられて
+    /// パネルまで届かないが、その経路に依らず「書き戻しを打鍵と見なさない」ことを
+    /// ここで持つ。
     writing_alias: Cell<bool>,
     manager: Arc<RegisteredFolderManager>,
 }
@@ -166,7 +168,7 @@ pub fn create(
         .build()?;
     let alias_edit = ControlBuilder::new(parent, dpi)
         .class(windows::core::w!("EDIT"))
-        .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
+        .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
         .rect(BM_ALIAS_EDIT_X, BM_ALIAS_Y, BM_ALIAS_EDIT_W, BM_ALIAS_H)
         .id(ID_BM_ALIAS_EDIT)
         .build()?;
@@ -196,6 +198,9 @@ impl BookmarkPanel {
         self.show_stored_alias();
         unsafe {
             let _ = EnableWindow(self.alias_edit, row.is_some());
+            if let Ok(label) = GetDlgItem(Some(self.container), ID_BM_ALIAS_LABEL) {
+                let _ = EnableWindow(label, row.is_some());
+            }
         }
     }
 
@@ -215,27 +220,43 @@ impl BookmarkPanel {
         }
     }
 
-    /// 打鍵ごとに（`EN_CHANGE`）、映している行へエイリアスを反映する。
-    ///
-    /// 使えない綴り・重複は保存せずバルーンで知らせる（直前の有効な値が残る）。フォーカスを
-    /// 外したときに欄を保存値へ戻すので（[`Self::show_stored_alias`]）、画面に残るのは常に
-    /// 保存された値。リストの表示（` /alias`）も反映できたときだけその行を書き換える。
-    fn commit_alias(&self) {
+    /// 打鍵ごとに（`EN_CHANGE`）、欄の綴りを**検証だけ**する。使えない綴り・重複はバルーンで
+    /// 知らせる。保存はしない——打ちかけの綴り（`my docs` を打つ途中の `my`）が残らないように。
+    fn validate_alias(&self) {
         if self.writing_alias.get() {
             return;
         }
         let Some(row) = self.alias_row.get() else {
             return;
         };
-        let text = read_edit(self.alias_edit);
-        match self.manager.set_alias(row, Some(text)) {
-            Ok(()) => {
-                if let Some(folder) = self.manager.get().get(row) {
-                    replace_row(self.listbox, row, &list_label(folder));
-                }
-            }
-            Err(rejection) => show_alias_balloon(self.alias_edit, rejection),
+        if let Err(rejection) = self
+            .manager
+            .check_alias(row, Some(read_edit(self.alias_edit)))
+        {
+            show_alias_balloon(self.alias_edit, rejection);
         }
+    }
+
+    /// 欄の綴りを映している行へ保存する（フォーカスを外したとき・OK のとき）。
+    ///
+    /// 受け付けない綴りは保存せず、欄を保存値へ戻す（画面に残るのは常に保存された値。理由は
+    /// 打鍵中のバルーンで知らせ済み）。一覧の行（` /alias`）は表示が変わるときだけ書き換え、
+    /// 選択は動かさない——フォーカス喪失は別の行のクリックの途中で届く。
+    fn commit_alias(&self) {
+        let Some(row) = self.alias_row.get() else {
+            return;
+        };
+        let before = self.manager.get().get(row).map(list_label);
+        if self
+            .manager
+            .set_alias(row, Some(read_edit(self.alias_edit)))
+            .is_ok()
+            && let Some(after) = self.manager.get().get(row).map(list_label)
+            && before.as_ref() != Some(&after)
+        {
+            replace_row(self.listbox, row, &after);
+        }
+        self.show_stored_alias();
     }
 }
 
@@ -245,6 +266,8 @@ impl SettingsPanel for BookmarkPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
+        // Enter で OK した場合は欄からフォーカスが外れないので、ここで打った綴りを保存する。
+        self.commit_alias();
         config.registered_folders = Some(self.manager.to_vec());
     }
 
@@ -354,9 +377,8 @@ impl SettingsPanel for BookmarkPanel {
             }
             ID_BM_ALIAS_EDIT => {
                 match code {
-                    EN_CHANGE => self.commit_alias(),
-                    // 反映できなかった打鍵を画面に残さない（保存値へ戻す）。リストには触らない。
-                    EN_KILLFOCUS => self.show_stored_alias(),
+                    EN_CHANGE => self.validate_alias(),
+                    EN_KILLFOCUS => self.commit_alias(),
                     _ => {}
                 }
                 true
@@ -401,9 +423,11 @@ fn list_label(folder: &RegisteredFolder) -> String {
     name
 }
 
-/// `row` 行の文字列だけを差し替え、選択を保つ（全体を作り直すとスクロール位置まで戻る）。
+/// `row` 行の文字列だけを差し替え、**その時点の**選択を保つ（全体を作り直すとスクロール位置まで
+/// 戻る。別の行をクリックした途中に呼ばれうるので、`row` を選び直してもいけない）。
 fn replace_row(listbox: HWND, row: usize, text: &str) {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let selected = selected_index(listbox);
     unsafe {
         let _ = SendMessageW(listbox, LB_DELETESTRING, Some(WPARAM(row)), None);
         let _ = SendMessageW(
@@ -412,7 +436,9 @@ fn replace_row(listbox: HWND, row: usize, text: &str) {
             Some(WPARAM(row)),
             Some(LPARAM(wide.as_ptr() as isize)),
         );
-        let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(row)), None);
+        if let Some(sel) = selected {
+            let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(sel)), None);
+        }
     }
 }
 
