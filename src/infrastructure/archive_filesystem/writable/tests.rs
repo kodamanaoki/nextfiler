@@ -109,6 +109,39 @@ fn leading_slash_paths_are_normalized() {
     ));
 }
 
+/// 読み出し側も先頭 `/` つきのパスで引ける（#1477 の実機検証で発見）。転送の宛先は
+/// `join_child("", name)` が `"/name"` に組み、その形のまま移動の Undo 記録に残る——Undo は
+/// それを出所として読むので、読み出し側が落とさないと `entry not found: /y.txt` で失敗した。
+#[test]
+fn reads_accept_the_leading_slash_form_recorded_by_transfers() {
+    use std::io::Read;
+    let f = fixture(&[("y.txt", Some(b"Y")), ("d/b.txt", Some(b"b"))]);
+    let mut body = Vec::new();
+    f.fs.open_read(Path::new("/y.txt"))
+        .unwrap()
+        .read_to_end(&mut body)
+        .unwrap();
+    assert_eq!(body, b"Y");
+
+    let mut bounded = Vec::new();
+    f.fs.open_read_bounded(Path::new("/y.txt"), 16, None)
+        .unwrap()
+        .read_to_end(&mut bounded)
+        .unwrap();
+    assert_eq!(bounded, b"Y");
+
+    let mut many = Vec::new();
+    f.fs.read_many_bounded(&[Path::new("/d/b.txt")], 16, None, &mut |_, r| {
+        many.push(r.unwrap())
+    });
+    assert_eq!(many, vec![b"b".to_vec()]);
+
+    let mut listed = crate::domain::file_system::VecSink::default();
+    f.fs.list_directory(Path::new("/d"), &mut listed, None)
+        .unwrap();
+    assert!(listed.items.iter().any(|i| i.name == "b.txt"));
+}
+
 #[test]
 fn a_writer_dropped_without_flush_changes_nothing() {
     let f = fixture(&[("a.txt", Some(b"a"))]);

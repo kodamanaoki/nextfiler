@@ -13,6 +13,16 @@ mod writable;
 
 use writable::WriteState;
 
+/// provider へ渡す書庫内パス（先頭・末尾の区切りを落とし `/` 区切りにした形, #1477）。
+///
+/// 書き込み側（`writable.rs`）と**同じ正規化を読み出し側にも通す**。転送の宛先は
+/// `join_child("", name)` で `"/name"` の形に組まれ、その形のまま Undo の記録に残る——移動の
+/// Undo は記録した宛先を出所として読むので、読み出し側が先頭の `/` を落とさないと
+/// `entry not found: /y.txt` で失敗する（実機で再現）。
+fn entry_path(path: &Path) -> PathBuf {
+    PathBuf::from(writable::normalize(path))
+}
+
 /// アーカイブファイルを `FileSystem` トレイトとして扱うアダプター。
 ///
 /// `ArchiveProvider` に処理を委譲することで、ZIP / RAR / 7z / tar 系など
@@ -123,6 +133,8 @@ impl FileSystem for ArchiveFileSystem {
         // そのまま出すと、古いナビゲーションの失敗がエラーモーダルになってしまうため、まず
         // キャンセル済みかを見てから元エラーを返す（展開側 `local_filesystem/archive.rs::write_entry`
         // と同じ規則、#2090）。
+        let path = entry_path(path);
+        let path = path.as_path();
         let entries = match self
             .provider
             .list_directory(&self.archive_path, path, cancel)
@@ -247,7 +259,9 @@ impl FileSystem for ArchiveFileSystem {
     /// `FileSystem::open_read` にトークンの口が無いので `None`（#2108 でも `open_read` 側は
     /// 据え置き。bounded 側だけ通した）。
     fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
-        let bytes = self.provider.read_entry(&self.archive_path, path, None)?;
+        let bytes = self
+            .provider
+            .read_entry(&self.archive_path, &entry_path(path), None)?;
         Ok(Box::new(std::io::Cursor::new(bytes)))
     }
 
@@ -266,10 +280,12 @@ impl FileSystem for ArchiveFileSystem {
         limit: u64,
         cancel: Option<&AtomicBool>,
     ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
-        let bytes = match self
-            .provider
-            .read_entry_bounded(&self.archive_path, path, limit, cancel)
-        {
+        let bytes = match self.provider.read_entry_bounded(
+            &self.archive_path,
+            &entry_path(path),
+            limit,
+            cancel,
+        ) {
             Ok(bytes) => bytes,
             Err(e) => {
                 check_cancellation(cancel)?;
@@ -291,9 +307,11 @@ impl FileSystem for ArchiveFileSystem {
         cancel: Option<&AtomicBool>,
         on_entry: &mut dyn FnMut(usize, Result<Vec<u8>, AppError>),
     ) {
+        let normalized: Vec<PathBuf> = paths.iter().map(|p| entry_path(p)).collect();
+        let paths: Vec<&Path> = normalized.iter().map(PathBuf::as_path).collect();
         self.provider.read_entries_bounded(
             &self.archive_path,
-            paths,
+            &paths,
             limit,
             cancel,
             &mut |index, result| match result {
@@ -345,6 +363,8 @@ impl FileSystem for ArchiveFileSystem {
         let (Some(source), Some(store)) = (source, &self.password) else {
             return self.open_read(path);
         };
+        let path = entry_path(path);
+        let path = path.as_path();
         let identity = store.identity_for(&self.archive_path);
         // この関数が預けた鍵（通ったら `accept`、通らなければ捨てる）。
         let mut tentative: Option<String> = None;

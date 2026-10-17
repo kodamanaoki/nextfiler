@@ -5110,6 +5110,12 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
+        // 書き込めない宛先（ネストした書庫・ZIP 以外の書庫など）は投入前に断る（#1477）。
+        // 素通しにすると、ジョブ層の `cross_fs_copy_items` が英語の内部文言のエラーモーダルで
+        // 返していた（実機検証で発見。2 ペインの即時投入と宛先入力ダイアログの両方がここを通る）。
+        if !Self::writable_or_warn(state, &dest_fs) {
+            return;
+        }
 
         state.ui.current_op_label = Some(OpLabel::new(if is_move {
             crate::fl!("progress-operation-move")

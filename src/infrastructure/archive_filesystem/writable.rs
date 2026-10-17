@@ -76,7 +76,7 @@ impl WriteState {
 /// 書庫内パスを照合用の形へ直す——`'\\'` を `'/'` にし、先頭と末尾の `'/'` を落とす。
 /// `join_child("", name)` は `"/name"` を作るので、これを通さないと衝突検出が素通りする。
 /// ルートは空文字列になる。
-fn normalize(path: &Path) -> String {
+pub(super) fn normalize(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
     let trimmed = s.trim_matches('/');
     if trimmed == "." {
