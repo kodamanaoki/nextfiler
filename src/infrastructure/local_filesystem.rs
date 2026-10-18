@@ -324,6 +324,62 @@ impl ShellActionFileSystem for LocalFileSystem {
     }
 }
 
+/// `GetDriveTypeW` が返すリムーバブルドライブの値（`winbase.h` の公開 ABI。windows crate の
+/// 定数は別 feature の下にあるため `network_path` と同じくここに置く）。
+const DRIVE_REMOVABLE: u32 = 2;
+/// `GetDriveTypeW` が返すネットワークドライブの値。
+const DRIVE_REMOTE: u32 = 4;
+
+/// パスの置き場所の分類（`supports_virtual_trash` の純粋部分）。
+#[derive(Debug, PartialEq, Eq)]
+enum PathLocation {
+    /// `\\server\share` / `//server/share` / `\\?\UNC\server\share`。
+    Unc,
+    /// ドライブ文字で始まるパス（`C:\` / `\\?\C:\`）。
+    Drive(char),
+    /// 相対パス・シェルパーシング名など。判定できない。
+    Other,
+}
+
+fn classify_location(text: &str) -> PathLocation {
+    if let Some(rest) = text
+        .strip_prefix(r"\\?\")
+        .or_else(|| text.strip_prefix(r"\\.\"))
+    {
+        // `\\?\UNC\server\share` は UNC の拡張表記。`\\?\C:\...` はローカルのドライブ。
+        if rest
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("UNC\\"))
+        {
+            return PathLocation::Unc;
+        }
+        return classify_drive(rest);
+    }
+    if text.starts_with(r"\\") || text.starts_with("//") {
+        return PathLocation::Unc;
+    }
+    classify_drive(text)
+}
+
+fn classify_drive(text: &str) -> PathLocation {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        PathLocation::Drive(bytes[0] as char)
+    } else {
+        PathLocation::Other
+    }
+}
+
+/// シェルのごみ箱が使えない場所か。ドライブ種別の取得だけを引数に切り出してあり、CI に
+/// ネットワーク / リムーバブルドライブが無くても規則そのものを測れる。
+fn location_lacks_recycle_bin(text: &str, drive_type: impl Fn(char) -> u32) -> bool {
+    match classify_location(text) {
+        PathLocation::Unc => true,
+        PathLocation::Drive(letter) => matches!(drive_type(letter), DRIVE_REMOTE | DRIVE_REMOVABLE),
+        PathLocation::Other => false,
+    }
+}
+
 impl WritableFileSystem for LocalFileSystem {
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
         // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
@@ -437,6 +493,17 @@ impl WritableFileSystem for LocalFileSystem {
     /// `FOF_ALLOWUNDO` を外して削除するため恒久削除を保証できる（#862）。
     fn supports_permanent_delete(&self) -> bool {
         true
+    }
+
+    /// ごみ箱が使えない場所（UNC・ネットワークドライブ・リムーバブル）では通常削除が恒久に
+    /// なるので、仮想ごみ箱へ退避する（#1434）。固定ディスクはシェルのごみ箱を使う。
+    fn supports_virtual_trash(&self, path: &Path) -> bool {
+        location_lacks_recycle_bin(&path.to_string_lossy(), |letter| {
+            let root = windows::core::HSTRING::from(format!("{letter}:\\"));
+            // SAFETY: `root` は null 終端 UTF-16。`GetDriveTypeW` はマウント情報を引くだけで、
+            // 失敗時も種別値を返し、未装着のドライブでもダイアログを出さない。
+            unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&root) }
+        })
     }
 
     /// ボリュームをまたぐ移動はシェルがコピーと削除で行う（#2621）。判定は

@@ -730,6 +730,11 @@ impl WritableFileSystem for S3FileSystem {
         true
     }
 
+    /// プロトコルにごみ箱が無く削除は恒久なので、仮想ごみ箱へ退避できる（#1434）。
+    fn supports_virtual_trash(&self, _path: &Path) -> bool {
+        true
+    }
+
     fn delete_items(
         &self,
         paths: &[PathBuf],

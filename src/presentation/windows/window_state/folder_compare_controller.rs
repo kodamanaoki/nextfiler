@@ -489,6 +489,8 @@ mod tests {
                 paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: secs,
+                virtual_trash_days: None,
+                virtual_trash_max_mb: None,
             }),
             ..Default::default()
         })));

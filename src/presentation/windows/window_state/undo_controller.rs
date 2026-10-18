@@ -149,6 +149,15 @@ impl TimestampChangeItem {
     }
 }
 
+/// 削除で仮想ごみ箱（#1434）へ退避した分の記録。
+#[derive(Clone)]
+pub struct VirtualTrashRecord {
+    /// 退避先（ローカル）の FS。取り消す時点の設定からは引かない（切ったあとでも戻せるように）。
+    pub local_fs: Arc<dyn FileSystem>,
+    /// `(元パス, 退避先のローカルパス)`。元パスは投入した綴りのまま（`paths` と突き合う）。
+    pub items: Vec<(PathBuf, PathBuf)>,
+}
+
 /// すべてのファイル操作を記録する統一履歴レコード。
 ///
 /// `undo_action`/`redo_action` 相当の逆操作・再適用は [`UndoController`] が種別ごとに
@@ -174,11 +183,16 @@ pub enum OperationRecord {
     /// 削除（ごみ箱送り）。Undo = `trash_paths`（ごみ箱内パス）へ `restore_items` で復元。
     /// Redo = 元 `paths` を再度ごみ箱送り。`trash_paths` は削除時に捕捉したごみ箱内シェルパスで、
     /// 空（捕捉漏れ／恒久削除／クラウド）のときは Undo 不可（記録のみ。#563）。
+    ///
+    /// 仮想ごみ箱（#1434）へ退避した項目は `virtual_trash` が持つ。Undo は退避先から戻す
+    /// （`trash_paths` が同時にあれば同じジョブでシェルの復元もする）。`paths` / `names` は両方の
+    /// 材料を合わせた「実際に消えた分」。
     Delete {
         fs: Arc<dyn FileSystem>,
         paths: Vec<PathBuf>,
         names: Vec<String>,
         trash_paths: Vec<PathBuf>,
+        virtual_trash: Option<VirtualTrashRecord>,
     },
     /// 同一 FS・上書きなしのコピー（#560）。`items` はトップレベルの `(src, dest)` 対。
     /// Undo = 生成した `dest` 群をごみ箱送り。Redo = `src` 群を `dest_dir` へ再コピー。
@@ -371,9 +385,18 @@ impl OperationRecord {
             // へ `restore_items`（undelete verb）を実行する（#563）。捕捉できた（＝ごみ箱送りに
             // 成功した）かつ復元能力を持つローカル FS のときのみ可逆。捕捉漏れ／恒久削除／クラウドは
             // `trash_paths` が空になり Undo 不可（記録のみ・厳密逆順は維持）。
+            //
+            // 仮想ごみ箱（#1434）へ退避した分があれば、それだけで可逆（戻しは退避先からの転送で、
+            // 元の FS にごみ箱能力は要らない）。
             OperationRecord::Delete {
-                fs, trash_paths, ..
-            } => !trash_paths.is_empty() && fs.as_shell_actionable().is_some(),
+                fs,
+                trash_paths,
+                virtual_trash,
+                ..
+            } => {
+                virtual_trash.is_some()
+                    || (!trash_paths.is_empty() && fs.as_shell_actionable().is_some())
+            }
             // Copy/Move は可逆条件を満たしたときのみ構築されるため常に Undo 可能（#560）。
             OperationRecord::Copy { .. } | OperationRecord::Move { .. } => true,
             // 属性/タイムスタンプ一括変更（#939）は旧値を絶対値で書き戻すだけで削除を伴わない
@@ -1244,16 +1267,27 @@ fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -
     // FS のときだけ意味を持つ。`clean` を見るのは複数 FS を可逆にしないための二重ガード
     // （投入側の `pd.fs` と合わせて 2 か所。#1757）。
     let restorable = fs.as_shell_actionable().is_some();
-    let (captured, deleted) = match undo_info {
+    let (captured, deleted, virtual_trash) = match undo_info {
         Some(info) => {
             let captured = if info.clean && restorable {
                 info.items
             } else {
                 Vec::new()
             };
-            (captured, info.deleted_paths)
+            // 仮想ごみ箱（#1434）の材料は退避先の FS と対で載る。シェルの復元能力は要らない
+            // （戻しは退避先からの転送）が、`clean`（出所 FS が 1 つ）は同じく要る。
+            let virtual_trash = match info.virtual_trash_fs {
+                Some(local) if info.clean && !info.virtual_trashed.is_empty() => {
+                    Some(VirtualTrashRecord {
+                        local_fs: local.0,
+                        items: info.virtual_trashed,
+                    })
+                }
+                _ => None,
+            };
+            (captured, info.deleted_paths, virtual_trash)
         }
-        None => (Vec::new(), Vec::new()),
+        None => (Vec::new(), Vec::new(), None),
     };
 
     // **実績分だけを記録する**（#1764。`build_duplicate_record` / #1427 と同型）。
@@ -1265,14 +1299,24 @@ fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -
     // **絞る材料は 2 段ある。** 復元の鍵（`captured`）を持てるのはローカル FS だけだが、
     // 「どれが消えたか」（`deleted`）は捕捉非対応の FS でも分かる。鍵で絞れないときに全件へ
     // 戻すと、クラウドの部分失敗が「全部消した」という記録になる。
+    //
+    // 鍵は 2 種類ある（#1434）——シェルのごみ箱内パスと仮想ごみ箱の退避先。どちらかを持つ項目が
+    // 「戻せる分」で、仮想ごみ箱の項目は `trash_paths` に空のパスで載る（`subset` が落とす）。
     let with_key = subset(&submitted, &submitted_names, |path| {
         captured
             .iter()
             .find(|(src, _)| src == path)
             .map(|(_, trash)| trash.clone())
+            .or_else(|| {
+                virtual_trash
+                    .as_ref()
+                    .is_some_and(|v| v.items.iter().any(|(src, _)| src == path))
+                    .then(PathBuf::new)
+            })
     });
-    if !with_key.trash_paths.is_empty() {
+    if !with_key.trash_paths.is_empty() || virtual_trash.is_some() {
         return OperationRecord::Delete {
+            virtual_trash,
             fs,
             paths: with_key.paths,
             names: with_key.names,
@@ -1290,6 +1334,7 @@ fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -
         (named.paths, named.names)
     };
     OperationRecord::Delete {
+        virtual_trash: None,
         fs,
         paths,
         names,
@@ -1358,12 +1403,14 @@ fn rebuild_redo_record(
             paths,
             names,
             trash_paths,
+            virtual_trash,
         } => {
             // 実績が無ければ（通知を載せない経路）元のレコードを保つ。作り直すと
             // `trash_paths` が空になり、まだ生きている Undo 対象を履歴から取りこぼす
             // （`Create` と同じ守り）。
             if undo_info.is_none() {
                 return OperationRecord::Delete {
+                    virtual_trash,
                     fs,
                     paths,
                     names,
@@ -2073,6 +2120,20 @@ fn split_history_outcome(
     {
         return split_copy(entry, false, info);
     }
+    // 仮想ごみ箱（#1434）からの戻しも**成功でも分ける**——戻し転送の衝突で［スキップ］した
+    // 項目は成功で返り、退避先に残る。全体を Redo 側へ移すと、残った項目がどの記録からも
+    // 取り消せず、やり直しは元の場所に無い項目を消しにいく。
+    if let (
+        true,
+        OperationRecord::Delete {
+            virtual_trash: Some(_),
+            ..
+        },
+        Some(info),
+    ) = (undo, &entry.record, info)
+    {
+        return split_virtual_delete_undo(entry, info);
+    }
     if success {
         return HistoryOutcome::Whole;
     }
@@ -2250,6 +2311,141 @@ fn whole_or_unchanged(is_done: &[bool]) -> Option<HistoryOutcome> {
         return Some(HistoryOutcome::Whole);
     }
     None
+}
+
+/// 仮想ごみ箱（#1434）を含む削除の Undo の記録の分け方。
+///
+/// 実績（`items`）は `(着地したパス, 退避先)` で、**退避先で引き当てる**。元パスで引くと、
+/// 衝突で［両方残す］を選んで `a~1.txt` に戻った項目が「`a.txt` を戻した」と読まれ、やり直し
+/// （`Y`）が利用者の残した既存の `a.txt` を消しにいく。済んだ項目のやり直しの対象は着地した
+/// パスへ付け替える（全件済みでも付け替えが要れば `Rewritten`）。
+///
+/// 同じ削除でシェルのごみ箱へ送った項目は `undelete` が項目ごとの結末を返さないので、
+/// **`restore_items` 自身が成功したか**でまとめて決める（ジョブはそのときだけごみ箱内パスを
+/// `(ごみ箱内パス, ごみ箱内パス)` で実績へ載せる）。ジョブ全体の成否で決めると、戻し転送だけが
+/// 失敗したときに戻ったシェル側が「残り」に入り、判定できないものを済みに倒すと戻っていない
+/// 項目を次の `Y` が消しにいく。
+fn split_virtual_delete_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
+    let OperationRecord::Delete {
+        fs,
+        paths,
+        names,
+        trash_paths,
+        virtual_trash: Some(v),
+    } = &entry.record
+    else {
+        return HistoryOutcome::Unchanged;
+    };
+    // 退避先 → 着地したパス。
+    let landing_by_trash: std::collections::HashMap<&Path, &Path> = info
+        .items
+        .iter()
+        .map(|(landing, trash)| (trash.as_path(), landing.as_path()))
+        .collect();
+    let shell_done = !trash_paths.is_empty()
+        && trash_paths
+            .iter()
+            .all(|t| landing_by_trash.contains_key(t.as_path()));
+    // 元パス → 着地したパス（仮想ごみ箱の項目で、戻せたものだけ）。
+    let landing_of = |p: &PathBuf| -> Option<PathBuf> {
+        v.items
+            .iter()
+            .find(|(orig, _)| orig == p)
+            .and_then(|(_, trash)| landing_by_trash.get(trash.as_path()))
+            .map(|l| l.to_path_buf())
+    };
+    let is_virtual = |p: &PathBuf| v.items.iter().any(|(orig, _)| orig == p);
+    let is_done: Vec<bool> = paths
+        .iter()
+        .map(|p| {
+            if is_virtual(p) {
+                landing_of(p).is_some()
+            } else {
+                shell_done
+            }
+        })
+        .collect();
+    if is_done.iter().all(|d| !d) {
+        return HistoryOutcome::Unchanged;
+    }
+    let (done_paths, rest_paths) = partition_by(paths, &is_done);
+    let (done_names, rest_names) = partition_by(names, &is_done);
+    // 済んだ側はやり直しの対象を着地したパスへ付け替える（名前も着地の名前に）。
+    let mut relanded = false;
+    let (done_paths, done_names): (Vec<PathBuf>, Vec<String>) = done_paths
+        .into_iter()
+        .zip(done_names)
+        .map(|(p, n)| match landing_of(&p) {
+            Some(landing) if landing != p => {
+                relanded = true;
+                let name = name_of(&landing, n);
+                (landing, name)
+            }
+            _ => (p, n),
+        })
+        .unzip();
+    let (done_virtual, rest_virtual): (Vec<_>, Vec<_>) = v
+        .items
+        .iter()
+        .cloned()
+        .partition(|(orig, _)| landing_of(orig).is_some());
+    let done_virtual: Vec<(PathBuf, PathBuf)> = done_virtual
+        .into_iter()
+        .map(|(orig, trash)| (landing_of(&orig).unwrap_or(orig), trash))
+        .collect();
+    // シェルのごみ箱の材料はまとめて片側へ寄せる（上の判定と同じ規則）。
+    let (done_shell, rest_shell) = if shell_done {
+        (trash_paths.clone(), Vec::new())
+    } else {
+        (Vec::new(), trash_paths.clone())
+    };
+    let all_done = is_done.iter().all(|d| *d);
+    let (done_tags, rest_tags) = if all_done {
+        (
+            (entry.tag_changes.clone(), entry.tag_spans.clone()),
+            (Vec::new(), None),
+        )
+    } else {
+        partition_tag_changes(entry, &is_done)
+    };
+    let part =
+        |paths, names, trash_paths, items: Vec<(PathBuf, PathBuf)>, (tag_changes, tag_spans)| {
+            HistoryEntry {
+                meta: entry.meta,
+                record: OperationRecord::Delete {
+                    fs: fs.clone(),
+                    paths,
+                    names,
+                    trash_paths,
+                    virtual_trash: (!items.is_empty()).then(|| VirtualTrashRecord {
+                        local_fs: v.local_fs.clone(),
+                        items,
+                    }),
+                },
+                tag_changes,
+                tag_spans,
+            }
+        };
+    let done = part(done_paths, done_names, done_shell, done_virtual, done_tags);
+    if all_done {
+        return if relanded {
+            HistoryOutcome::Rewritten {
+                done: Box::new(done),
+            }
+        } else {
+            HistoryOutcome::Whole
+        };
+    }
+    HistoryOutcome::Partial {
+        done: Box::new(done),
+        rest: Box::new(part(
+            rest_paths,
+            rest_names,
+            rest_shell,
+            rest_virtual,
+            rest_tags,
+        )),
+    }
 }
 
 /// `items` を `is_done`（同順・同数）で済んだ分と残りへ分ける。
@@ -3310,6 +3506,17 @@ fn target_paths(
         // ファイル一括作成（#2678）: Undo は生成物が在ることを要し、Redo は作成先が在ることを要する。
         (OperationRecord::CreateFiles { fs, created, .. }, Undo) => Some((fs, created.clone())),
         (OperationRecord::CreateFiles { fs, parent, .. }, Redo) => Some((fs, vec![parent.clone()])),
+        // 仮想ごみ箱（#1434）の分は退避先（ローカル）に在ることを要する。期限切れで掃除された
+        // 退避単位はここで不在になり、記録ごと破棄される（ジョブを投げて失敗し続けない）。
+        // 同じ記録のシェルのごみ箱内パスは見ない——部分失敗で先に戻った分が不在になり、まだ
+        // 戻せる退避の分まで記録ごと捨てることになる（シェル側の不在はジョブが失敗で返す）。
+        (
+            OperationRecord::Delete {
+                virtual_trash: Some(v),
+                ..
+            },
+            Undo,
+        ) => Some((&v.local_fs, dests_of(&v.items))),
         (
             OperationRecord::Delete {
                 fs, trash_paths, ..
@@ -4489,6 +4696,21 @@ impl UndoController {
             ),
             // Delete の Undo: 捕捉したごみ箱内パス（trash_paths）へ restore_items（undelete verb）。
             // 元 paths では復元できない（消えている）ため、ごみ箱内シェルパスを使う（#563）。
+            //
+            // 仮想ごみ箱（#1434）へ退避した分があれば、退避先から戻すジョブへ回す。同じ削除で
+            // シェルのごみ箱へ送った分も同じジョブが戻す（`Z` 1 回で両方）。
+            OperationRecord::Delete {
+                fs,
+                trash_paths,
+                virtual_trash: Some(v),
+                ..
+            } => jm.request_restore_virtual_trash(
+                v.items.clone(),
+                trash_paths.clone(),
+                fs.clone(),
+                v.local_fs.clone(),
+                hwnd,
+            ),
             OperationRecord::Delete {
                 fs, trash_paths, ..
             } => jm.request_restore_items(trash_paths.clone(), fs.clone(), hwnd),
@@ -4621,6 +4843,13 @@ impl UndoController {
         let policy = super::file_operation_controller::transfer_policy(state);
         // 移動の振る舞いは `redo_move_behavior` が同じ `policy` から組む。
         let copy_acl = policy.copy_acl.clone();
+        // 仮想ごみ箱へ退避した削除のやり直し（#1434）が、設定を切られていたときの方針の材料。
+        let redo_config = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default();
         let job_id = Self::with_jm(state, |jm| match &entry.record {
             OperationRecord::Rename {
                 fs,
@@ -4688,6 +4917,25 @@ impl UndoController {
                 parent.clone(),
                 file_names(created),
                 Default::default(),
+            ),
+            // 仮想ごみ箱（#1434）へ退避した削除の Redo は、もう一度退避する。方針は
+            // `for_redo`——設定を切ったあとでも恒久削除に化けさせない。
+            OperationRecord::Delete {
+                fs,
+                paths,
+                names,
+                virtual_trash: Some(v),
+                ..
+            } => jm.request_delete_items_to_virtual_trash(
+                TransferSource::all_from(paths.clone(), names.clone(), fs),
+                hwnd,
+                Some(jm.virtual_trash().unwrap_or_else(|| {
+                    crate::domain::virtual_trash::VirtualTrashPolicy::for_redo(
+                        &redo_config,
+                        crate::infrastructure::app_paths::virtual_trash_dir(),
+                        v.local_fs.clone(),
+                    )
+                })),
             ),
             // Delete の Redo: 元 paths を再度ごみ箱送り（Undo で復元済みのため元の場所にある）。
             OperationRecord::Delete {
@@ -4831,6 +5079,7 @@ mod tests {
     /// 渡されたものを使い、ごみ箱能力の有無で可逆性を切り替えてテストする。
     fn delete_record(fs: Arc<dyn FileSystem>, trash_paths: Vec<PathBuf>) -> OperationRecord {
         OperationRecord::Delete {
+            virtual_trash: None,
             fs,
             paths: vec![PathBuf::from("C:\\a.txt")],
             names: vec!["a.txt".to_string()],
@@ -5111,6 +5360,8 @@ mod tests {
     /// 実績（実際に改名できた対）を載せた完了通知。
     fn renamed_info(n: u32, clean: bool) -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: (1..=n)
                 .map(|i| {
@@ -5985,6 +6236,8 @@ mod tests {
         // ローカル FS の通常の削除では同じ集合になる）。
         let deleted: Vec<&str> = captured.iter().map(|(src, _)| *src).collect();
         TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: captured
                 .iter()
@@ -6010,6 +6263,8 @@ mod tests {
     /// 消えた同一性だけを載せる。`deleted` が空なら「何かは消えたがどれとは言えない」。
     fn delete_info_without_material(deleted: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
             deleted_paths: deleted.iter().map(PathBuf::from).collect(),
@@ -6220,6 +6475,8 @@ mod tests {
         );
         // グループ 1（ローカル）は消せた。グループ 2（クラウド）で失敗＝ジョブは Err。
         let info = TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\a.txt"),
@@ -6277,6 +6534,8 @@ mod tests {
         );
         // グループ 1（クラウド）は消せたが捕捉非対応で実績は空。グループ 2 で失敗。
         let info = TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
             clean: false,
@@ -6371,6 +6630,8 @@ mod tests {
             }),
         );
         let info = TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
             clean: false,
@@ -6425,6 +6686,7 @@ mod tests {
         let mut s = UndoState::default();
         let fs = local_fs();
         let stale = OperationRecord::Delete {
+            virtual_trash: None,
             fs: fs.clone(),
             paths: vec![PathBuf::from("C:\\a.txt")],
             names: vec!["a.txt".to_string()],
@@ -6433,6 +6695,8 @@ mod tests {
         let id = JobId::from_raw(30);
         s.pending.insert(id, JobHistoryContext::Redo(stale.into()));
         let fresh = TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\a.txt"),
@@ -6483,6 +6747,8 @@ mod tests {
             }),
         );
         let info = TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\a.txt"),
@@ -6610,6 +6876,8 @@ mod tests {
         state.ui.undo.redo_stack.push(opaque().into());
 
         let changed_any = |changed_any: bool| TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
             clean: false,
@@ -6686,6 +6954,8 @@ mod tests {
             crate::application::job_manager::file_op::DELETE_ITEMS,
             true,
             Some(TransferUndoInfo {
+                virtual_trash_fs: None,
+                virtual_trashed: Vec::new(),
                 links: Default::default(),
                 items: vec![(
                     PathBuf::from("C:\\a.txt"),
@@ -6741,6 +7011,7 @@ mod tests {
                 Default::default(),
                 HWND(std::ptr::null_mut()),
                 permanent,
+                true,
             );
 
             let registered = state
@@ -6769,6 +7040,8 @@ mod tests {
     /// 復元の完了通知に載せる `TransferUndoInfo`（材料は持たず、運ぶのは実変更の印だけ）。
     fn restore_info(restored_any: bool) -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
             clean: false,
@@ -6951,6 +7224,8 @@ mod tests {
 
     fn clean_info() -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\src\\a.txt"),
@@ -8065,6 +8340,8 @@ mod tests {
     /// 失うため非 clean かつ Undo 対象外になる。#544 の部分失敗テストでも使う。
     fn overwrite_info() -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\src\\a.txt"),
@@ -8195,6 +8472,8 @@ mod tests {
         let cloud_src: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let local_dest: Arc<dyn FileSystem> = local_fs();
         let info = TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
                 PathBuf::from("gdrive://file_a"),
@@ -9032,6 +9311,8 @@ mod tests {
 
     fn create_dirs_undo_info(roots: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             // 先頭の根は項目 `a\x` に属し、残りは根自身をキーにする（`(項目のキー, 根)`）。
             items: roots
@@ -9231,6 +9512,8 @@ mod tests {
         };
         // 実績は b だけ（a は異常名などで作れなかった）。
         let undo_info = TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
                 PathBuf::from("C:\\dir\\b.txt"),
@@ -10279,6 +10562,8 @@ mod tests {
 
     fn link_undo_info(items: Vec<(&str, &str)>, clean: bool, overwrote: bool) -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: items
                 .into_iter()
@@ -13535,6 +13820,8 @@ mod tests {
     /// 全件適用できたときの実績（`TransferUndoInfo`）。一括変更は `(path, path)` 対で運ぶ。
     fn applied_info(paths: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: paths
                 .iter()
@@ -13832,6 +14119,8 @@ mod tests {
     /// ジョブが載せた `(親ディレクトリ, 生成物の実パス)` の実績。
     fn created_info(created: &str) -> TransferUndoInfo {
         TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(PathBuf::from("C:\\dir"), PathBuf::from(created))],
             clean: true,
@@ -13887,6 +14176,8 @@ mod tests {
                 base_name: "New File".to_string(),
             },
             Some(TransferUndoInfo {
+                virtual_trash_fs: None,
+                virtual_trashed: Vec::new(),
                 links: Default::default(),
                 items: vec![(PathBuf::from("box://0"), PathBuf::from("box://12345"))],
                 clean: true,
@@ -14028,5 +14319,230 @@ mod tests {
 
         assert!(s.undo_stack.is_empty());
         assert!(s.redo_stack.is_empty());
+    }
+
+    // ─── 仮想ごみ箱（#1434）───────────────────────────────────────────
+
+    /// 退避の実績を載せた削除の完了通知。`virtual_trashed` は `(元パス, 退避先)`。
+    fn virtual_delete_info(
+        virtual_trashed: &[(&str, &str)],
+        local: Arc<dyn FileSystem>,
+    ) -> TransferUndoInfo {
+        TransferUndoInfo {
+            virtual_trashed: virtual_trashed
+                .iter()
+                .map(|(s, t)| (PathBuf::from(s), PathBuf::from(t)))
+                .collect(),
+            virtual_trash_fs: Some(crate::application::job_manager::SourceFs(local)),
+            deleted_paths: virtual_trashed
+                .iter()
+                .map(|(s, _)| PathBuf::from(s))
+                .collect(),
+            clean: true,
+            changed_any: true,
+            ..Default::default()
+        }
+    }
+
+    fn virtual_delete_record(
+        fs: Arc<dyn FileSystem>,
+        local: Arc<dyn FileSystem>,
+        items: &[(&str, &str)],
+    ) -> OperationRecord {
+        OperationRecord::Delete {
+            fs,
+            paths: items.iter().map(|(s, _)| PathBuf::from(s)).collect(),
+            names: items
+                .iter()
+                .map(|(s, _)| name_of(Path::new(s), String::new()))
+                .collect(),
+            trash_paths: Vec::new(),
+            virtual_trash: Some(VirtualTrashRecord {
+                local_fs: local,
+                items: items
+                    .iter()
+                    .map(|(s, t)| (PathBuf::from(s), PathBuf::from(t)))
+                    .collect(),
+            }),
+        }
+    }
+
+    /// ごみ箱能力の無い FS の削除でも、退避できた分は可逆な記録になり、記録は退避できた分へ
+    /// 絞られる。退避の材料を捨てる（取り消せない）・投入した全件を載せる、で落ちる。
+    #[test]
+    fn build_delete_record_virtual_items_are_undoable_without_shell() {
+        let remote: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let local: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        assert!(remote.as_shell_actionable().is_none());
+        let pd = PendingDelete {
+            fs: Some(remote.clone()),
+            paths: vec![PathBuf::from("/r/a.txt"), PathBuf::from("/r/locked.txt")],
+            names: vec!["a.txt".into(), "locked.txt".into()],
+        };
+        let rec = build_delete_record(
+            pd,
+            Some(virtual_delete_info(
+                &[("/r/a.txt", "C:\\vt\\e\\0\\a.txt")],
+                local,
+            )),
+        );
+        match &rec {
+            OperationRecord::Delete {
+                paths,
+                names,
+                trash_paths,
+                virtual_trash: Some(v),
+                ..
+            } => {
+                assert_eq!(paths, &vec![PathBuf::from("/r/a.txt")]);
+                assert_eq!(names, &vec!["a.txt".to_string()]);
+                assert!(trash_paths.is_empty());
+                assert_eq!(
+                    v.items,
+                    vec![(
+                        PathBuf::from("/r/a.txt"),
+                        PathBuf::from("C:\\vt\\e\\0\\a.txt")
+                    )]
+                );
+            }
+            _ => panic!("退避の材料を持つ Delete になるべき"),
+        }
+        assert!(rec.is_undoable(), "ごみ箱能力が無くても退避分は戻せる");
+    }
+
+    /// 戻し転送で［スキップ］された項目（成功で返る）は Undo 側に残し、戻せた分だけを Redo 側へ
+    /// 移す。全体を移す（残った項目が取り消せなくなる）で落ちる。
+    #[test]
+    fn virtual_delete_undo_splits_skipped_items_even_on_success() {
+        let remote: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let local: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let entry = history(virtual_delete_record(
+            remote,
+            local,
+            &[
+                ("/r/a.txt", "C:\\vt\\e\\0\\a.txt"),
+                ("/r/b.txt", "C:\\vt\\e\\0\\b.txt"),
+            ],
+        ));
+        let info = TransferUndoInfo {
+            items: vec![(
+                PathBuf::from("/r/a.txt"),
+                PathBuf::from("C:\\vt\\e\\0\\a.txt"),
+            )],
+            changed_any: true,
+            clean: true,
+            ..Default::default()
+        };
+        let HistoryOutcome::Partial { done, rest } =
+            split_history_outcome(&entry, true, true, Some(&info))
+        else {
+            panic!("戻せた分と残りに分かれるべき");
+        };
+        let paths_of = |e: &HistoryEntry| match &e.record {
+            OperationRecord::Delete {
+                paths,
+                virtual_trash: Some(v),
+                ..
+            } => (paths.clone(), v.items.len()),
+            _ => panic!("Delete のまま"),
+        };
+        assert_eq!(paths_of(&done), (vec![PathBuf::from("/r/a.txt")], 1));
+        assert_eq!(paths_of(&rest), (vec![PathBuf::from("/r/b.txt")], 1));
+    }
+
+    /// 投入前の存在確認は**退避先**で行う（期限切れで掃除された退避単位の記録は破棄する）。
+    /// 元の FS（リモート）で確かめる・確かめない、で落ちる。
+    #[test]
+    fn virtual_delete_undo_checks_the_trash_copy_on_the_local_fs() {
+        let remote: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let local: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let rec = virtual_delete_record(
+            remote,
+            local.clone(),
+            &[("/r/a.txt", "C:\\vt\\e\\0\\a.txt")],
+        );
+        let (fs, paths) = target_paths(&rec, HistoryDirection::Undo).expect("確かめる対象");
+        assert!(Arc::ptr_eq(fs, &local), "退避先の FS で確かめる");
+        assert_eq!(paths, vec![PathBuf::from("C:\\vt\\e\\0\\a.txt")]);
+        assert!(
+            !targets_present(&rec, HistoryDirection::Undo),
+            "退避先に無ければ不在"
+        );
+    }
+
+    /// `Z` は退避先から元の場所へ戻すジョブを投入する。シェルの `restore_items` へ回す・
+    /// 何も投入しない、で落ちる。
+    #[test]
+    fn undo_virtual_delete_dispatches_restore_virtual_trash() {
+        let (mut state, _cfg) = make_window_state();
+        let window = HWND(std::ptr::null_mut());
+        state.services.job_manager = Some(JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let trash = dir.path().join("e").join("0").join("a.txt");
+        std::fs::create_dir_all(trash.parent().unwrap()).unwrap();
+        std::fs::write(&trash, b"hi").unwrap();
+        let remote = Arc::new(MockFileSystem::new(vec![]));
+        let local: Arc<dyn FileSystem> =
+            Arc::new(crate::infrastructure::local_filesystem::LocalFileSystem::new());
+        state.ui.undo.undo_stack.push(
+            virtual_delete_record(
+                remote.clone(),
+                local,
+                &[("/r/a.txt", trash.to_str().unwrap())],
+            )
+            .into(),
+        );
+
+        UndoController::perform_undo(&mut state, window);
+
+        crate::tests::wait::until(
+            || remote.get_write_data(Path::new("/r/a.txt")).is_some(),
+            "退避先からの戻し",
+        );
+        assert_eq!(
+            remote.get_write_data(Path::new("/r/a.txt")).as_deref(),
+            Some(&b"hi"[..])
+        );
+        assert!(
+            !remote.get_calls().iter().any(|c| matches!(
+                c,
+                crate::tests::mocks::file_system_mock::CallLog::RestoreItems(_)
+            )),
+            "シェルの復元へは回さない"
+        );
+    }
+
+    /// 別名に着地した戻し（［両方残す］）は、やり直しの対象を**着地したパス**へ付け替えて
+    /// Redo 側へ移す。元パス（利用者が残した既存物）のまま移す、で落ちる。
+    #[test]
+    fn virtual_delete_undo_relands_the_redo_target_on_a_renamed_restore() {
+        let remote: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let local: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let trash = PathBuf::from("C:/vt/e/0/a.txt");
+        let entry = history(virtual_delete_record(
+            remote,
+            local,
+            &[("/r/a.txt", trash.to_str().unwrap())],
+        ));
+        let info = TransferUndoInfo {
+            items: vec![(PathBuf::from("/r/a~1.txt"), trash)],
+            changed_any: true,
+            clean: true,
+            ..Default::default()
+        };
+        let HistoryOutcome::Rewritten { done } =
+            split_history_outcome(&entry, true, true, Some(&info))
+        else {
+            panic!("付け替えた記録で Redo 側へ移るべき");
+        };
+        match &done.record {
+            OperationRecord::Delete { paths, names, .. } => {
+                assert_eq!(paths, &vec![PathBuf::from("/r/a~1.txt")]);
+                assert_eq!(names, &vec!["a~1.txt".to_string()]);
+            }
+            _ => panic!("Delete のまま"),
+        }
     }
 }

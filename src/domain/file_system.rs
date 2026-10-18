@@ -2954,6 +2954,19 @@ pub trait WritableFileSystem: Send + Sync {
         false
     }
 
+    /// `path` の項目の通常削除を**仮想ごみ箱**（ローカルの退避フォルダーへの移動。#1434）に
+    /// 置き換えてよいか。既定は `false`＝opt-in。
+    ///
+    /// 真を宣言してよいのは、(1) 通常削除が恒久で、サーバー / OS 側に NextFiler が戻せる
+    /// ごみ箱が無く、かつ (2) パスから元の親を導ける（パス型の）FS だけ。ID ベースの FS
+    /// （Google Drive 等）や、削除がサーバー側のごみ箱送りになる FS は偽のままにする。
+    ///
+    /// 項目ごとに変わりうる（`LocalFileSystem` は場所＝UNC・ネットワークドライブ・リムーバブルか
+    /// で決まる）ので、FS 全体の宣言である `supports_permanent_delete` と違い `path` を取る。
+    fn supports_virtual_trash(&self, _path: &Path) -> bool {
+        false
+    }
+
     /// この項目をごみ箱へ送れるか（#1706）。既定は真。
     ///
     /// `supports_permanent_delete` が **FS 全体**の性質を宣言するのに対し、こちらは

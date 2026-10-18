@@ -223,6 +223,8 @@ impl TransferUndoAccumulator {
             self.overwrote = true;
         }
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: self.items,
             clean: self.clean,
@@ -873,6 +875,8 @@ pub(super) fn report_named_item_progress(
 /// 本ジョブでは同じパスを両側に入れて「適用できたパス」の集合として使う。
 fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
     *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+        virtual_trash_fs: None,
+        virtual_trashed: Vec::new(),
         links: Default::default(),
         items: applied.into_iter().map(|p| (p.clone(), p)).collect(),
         clean,
@@ -899,6 +903,8 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
 /// ——生成物が無いのに Undo レコードを積むと、`Z` が存在しないパスを削除しにいく。
 fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathBuf) {
     *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+        virtual_trash_fs: None,
+        virtual_trashed: Vec::new(),
         links: Default::default(),
         items: vec![(parent.to_path_buf(), created)],
         clean: true,
@@ -922,6 +928,8 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
 /// キーは [`create_dirs_entry_key`]。
 fn write_created_items(ctx: &JobContext, items: Vec<(PathBuf, PathBuf)>, clean: bool) {
     *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+        virtual_trash_fs: None,
+        virtual_trashed: Vec::new(),
         links: Default::default(),
         items,
         clean,
@@ -1858,6 +1866,8 @@ impl FileJob for CreateLinksJob {
         }
 
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: super::LinkUndoFacts {
                 identities,
                 settled: Vec::new(),
@@ -1918,6 +1928,8 @@ impl FileJob for RenameJob {
             && let Some(actual) = outcome.actual_paths.get(&0)
         {
             *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+                virtual_trash_fs: None,
+                virtual_trashed: Vec::new(),
                 links: Default::default(),
                 items: vec![(self.target.clone(), actual.clone())],
                 clean: outcome.error.is_none(),
@@ -1983,6 +1995,8 @@ impl FileJob for BatchRenameJob {
         // 完了通知へ載せる契約に乗っている（copy/move が `?` より前に `undo.finish()` を通すのと
         // 同じ理由）。ここを「成功時のみ運ぶ」に変えると、本ジョブのキャンセル対応も同時に壊れる。
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: outcome
                 .undo
@@ -2272,6 +2286,43 @@ pub struct DeleteJob {
     /// 復元の材料（ごみ箱内パス）は載らない——載るのは「実体が消えた」という印だけで、
     /// それを頼りに履歴へ `Opaque` が積まれる（#1757 / #1758）。
     pub permanent: bool,
+    /// 仮想ごみ箱の方針（#1434）。`Some` のとき、通常削除のうち FS が
+    /// [`supports_virtual_trash`](crate::domain::file_system::WritableFileSystem::supports_virtual_trash)
+    /// を宣言した項目は、シェルのごみ箱でも恒久削除でもなくローカルの退避フォルダーへ移す。
+    /// **恒久削除（`permanent`）には効かない**——利用者が「戻せなくてよい」と選んだ操作。
+    pub virtual_trash: Option<crate::domain::virtual_trash::VirtualTrashPolicy>,
+}
+
+impl DeleteJob {
+    /// グループの項目を「仮想ごみ箱へ退避する分」と「従来どおり消す分」へ分ける（#1434）。
+    /// 退避フォルダーの配下は退避しない（ポータブル運用で退避先がリムーバブルにあるとき、
+    /// 退避フォルダーの中身を消すと自分自身へ入れ子に退避してしまう）。
+    fn split_virtual(
+        &self,
+        writable: &dyn crate::domain::file_system::WritableFileSystem,
+        paths: Vec<PathBuf>,
+        names: Vec<String>,
+    ) -> (Vec<PathBuf>, Vec<String>, Vec<PathBuf>, Vec<String>) {
+        let Some(policy) = self.virtual_trash.as_ref().filter(|_| !self.permanent) else {
+            return (Vec::new(), Vec::new(), paths, names);
+        };
+        let (mut vp, mut vn, mut rp, mut rn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (path, name) in paths.into_iter().zip(names) {
+            // 退避フォルダーの配下も祖先も退避しない。祖先を退避すると、退避フォルダーごと
+            // 自分自身の配下へ運ぼうとする（ポータブル運用で exe のフォルダーを消したとき）。
+            if writable.supports_virtual_trash(&path)
+                && !crate::domain::virtual_trash::is_under_root(&path, &policy.root)
+                && !crate::domain::virtual_trash::is_under_root(&policy.root, &path)
+            {
+                vp.push(path);
+                vn.push(name);
+            } else {
+                rp.push(path);
+                rn.push(name);
+            }
+        }
+        (vp, vn, rp, rn)
+    }
 }
 
 impl FileJob for DeleteJob {
@@ -2296,6 +2347,14 @@ impl FileJob for DeleteJob {
         // - `changed_any` … **実変更の印**。同一性を名指しできない実変更でも立つ。「消えたか」を
         //   捕捉件数で測ると、成功したクラウド削除が「何も起きなかった」に化ける。
         let mut trashed: Vec<(PathBuf, PathBuf)> = Vec::new();
+        // 仮想ごみ箱（#1434）へ退避した `(元パス, 退避先)`。`trashed` と枠を分けるのは、戻し方が
+        // 違うから（あちらはシェルの `undelete`、こちらは退避先からの戻し転送）。
+        let mut virtual_trashed: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let virtual_trash_fs = self
+            .virtual_trash
+            .as_ref()
+            .filter(|_| !self.permanent)
+            .map(|p| super::SourceFs(p.local_fs.clone()));
         let mut deleted_paths: Vec<PathBuf> = Vec::new();
         // `deleted_paths` と同順・同数の出所 FS（#2073）。
         let mut deleted_src_fs: Vec<super::SourceFs> = Vec::new();
@@ -2315,6 +2374,26 @@ impl FileJob for DeleteJob {
                 let Some(writable) = fs.as_writable() else {
                     return Err(unsupported_write_err());
                 };
+                let (vpaths, vnames, paths, names) = self.split_virtual(writable, paths, names);
+                if let Some(policy) = self.virtual_trash.as_ref()
+                    && !vpaths.is_empty()
+                {
+                    let (outcome, vresult) = super::virtual_trash_jobs::trash_into_virtual(
+                        ctx, policy, &fs, &vpaths, &vnames, self.hwnd,
+                    );
+                    // 部分削除のフォルダー（配下の一部が消えた）も実変更。記録には載らないが、
+                    // 履歴を飛び越えさせない（#1757 の柱）。
+                    changed_any |= !outcome.trashed.is_empty() || outcome.partial;
+                    for (src, _) in &outcome.trashed {
+                        deleted_paths.push(src.clone());
+                        deleted_src_fs.push(super::SourceFs(fs.clone()));
+                    }
+                    virtual_trashed.extend(outcome.trashed);
+                    vresult?;
+                }
+                if paths.is_empty() {
+                    continue;
+                }
                 let (outcome, group_result) = if self.permanent {
                     // 恒久削除（#862）。ごみ箱内パスは生まれないため復元の材料は無く、
                     // 呼び出し側（UI）も Undo 文脈を登録しない。**失っても「失った」ことは
@@ -2362,6 +2441,8 @@ impl FileJob for DeleteJob {
             descended_placements: std::collections::HashMap::new(),
             descendant_items: Default::default(),
             retained_sources: Default::default(),
+            virtual_trash_fs: virtual_trash_fs.filter(|_| !virtual_trashed.is_empty()),
+            virtual_trashed,
         });
         result
     }
@@ -2464,6 +2545,8 @@ impl FileJob for UndoLinksJob {
         settled.extend(absent);
         settled.extend(replaced.iter().cloned());
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: super::LinkUndoFacts {
                 identities: std::collections::HashMap::new(),
                 settled,
@@ -2559,6 +2642,8 @@ impl FileJob for RestoreAllItemsJob {
         };
         let (outcome, result) = shell.restore_all_items(self.hwnd);
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             // 逆操作を持たない（`Opaque`）ので材料は要らない。運ぶのは実変更の印だけ。
             items: Vec::new(),
@@ -3673,6 +3758,8 @@ impl FileJob for DuplicateJob {
             .collect();
         let (_snapshots, acl_res) = adjust_transfer_acl(self.fs.as_ref(), &dests, &self.acl);
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             item_src_fs: vec![super::SourceFs(self.fs.clone()); created.len()],
             items: created.clone(),

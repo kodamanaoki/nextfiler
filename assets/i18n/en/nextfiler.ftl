@@ -38,6 +38,7 @@ toast-synced-root-not-movable = Synced folders can't be moved from here
 toast-rename-scattered = Items on different services or connections cannot be renamed together
 toast-move-into-new-folder-failed = Could not move the selected items
 toast-compress-unsupported = Compression is not supported in this location
+toast-virtual-trash-not-created = The virtual trash has not been used yet. Deleting from a location without a Recycle Bin moves items here.
 toast-compress-no-parent = A root cannot be compressed: there is no parent folder to put the archive in
 toast-compress-scattered = Items in different folders cannot be compressed together
 toast-compress-dest-is-source = Cannot use the name of an item being compressed
@@ -303,6 +304,7 @@ menu-edit-restore = Restore(&U)
 menu-edit-restore-all = Restore All(&L)
 menu-edit-empty-recycle-bin = Empty Recycle Bin(&S)
 menu-go-recycle-bin = Open Recycle Bin(&T)
+menu-go-virtual-trash = Open Virtual Trash(&V)
 menu-edit-undo = Undo(&Z)
 menu-edit-redo = Redo(&Y)
 menu-edit-undo-history = Undo History(&8)...
@@ -601,6 +603,7 @@ cmd-edit-restore = Restore
 cmd-edit-restore-all = Restore All
 cmd-edit-empty-recycle-bin = Empty Recycle Bin
 cmd-go-recycle-bin = Open Recycle Bin
+cmd-go-virtual-trash = Open Virtual Trash
 cmd-edit-undo = Undo
 cmd-edit-redo = Redo
 cmd-edit-undo-history = Undo history
@@ -1263,6 +1266,9 @@ error-invalid-file-name = Invalid file name: {$name}
 # bin (#1706). Permanent delete still works, so point at the next move. Shown as a modal —
 # the toast is a single 320-logical-px line and cut the hint off mid-word on real hardware.
 error-untrashable-name = These items cannot be moved to the recycle bin: {$names}
+    Use Shift+Delete to delete them permanently (this cannot be undone).
+# Deleting would exceed the virtual trash size limit (#1434). Nothing was deleted.
+error-virtual-trash-too-large = These items exceed the virtual trash limit ({$limit}) and were not deleted: {$names}
     Use Shift+Delete to delete them permanently (this cannot be undone).
 # Items that survived a delete request (#1706). The cause is not one thing, so only state
 # that they were not deleted.

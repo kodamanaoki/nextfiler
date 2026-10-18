@@ -329,6 +329,7 @@ mod tests {
         assert_eq!(rows[0].target, "a.txt → b.txt");
 
         let delete = OperationRecord::Delete {
+            virtual_trash: None,
             fs: fs(),
             paths: vec![
                 PathBuf::from(r"C:\w\p"),

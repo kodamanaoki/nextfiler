@@ -298,6 +298,8 @@ mod tests {
             paste_name_format: None,
             unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
             timestamp_tolerance_secs: None,
+            virtual_trash_days: None,
+            virtual_trash_max_mb: None,
         };
         assert_eq!(
             unattended_index(saved.unattended.as_deref()),

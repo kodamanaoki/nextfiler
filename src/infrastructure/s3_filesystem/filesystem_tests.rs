@@ -523,6 +523,18 @@ fn test_delete_reports_no_trashed_items() {
     assert!(fs.as_writable().unwrap().supports_permanent_delete());
 }
 
+/// S3 は削除が恒久でごみ箱が無いので、仮想ごみ箱の対象になる（#1434）。
+#[test]
+fn test_supports_virtual_trash() {
+    let server = mockito::Server::new();
+    let fs = fs_for(&server);
+    assert!(
+        fs.as_writable()
+            .unwrap()
+            .supports_virtual_trash(&PathBuf::from("/b/a.txt"))
+    );
+}
+
 // ─── remove_empty_dir（#2029）────────────────────────────────────────
 
 /// 配下がマーカー自身だけ（＝空フォルダー）なら、マーカーだけを `DELETE` して `Removed`。

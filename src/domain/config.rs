@@ -929,6 +929,28 @@ impl AppConfig {
             .unwrap_or(false)
     }
 
+    /// 仮想ごみ箱（#1434）の保持日数。未設定は 7 日、上限 3650 日にクランプ。**`0` は無効**
+    /// （ごみ箱の無い保存先の削除は従来どおり恒久削除）。
+    pub fn virtual_trash_days(&self) -> u32 {
+        self.file_operations
+            .as_ref()
+            .and_then(|c| c.virtual_trash_days)
+            .unwrap_or(DEFAULT_VIRTUAL_TRASH_DAYS)
+            .min(MAX_VIRTUAL_TRASH_DAYS)
+    }
+
+    /// 仮想ごみ箱（#1434）へ退避する合計サイズの上限（バイト）。未設定は 1024 MiB。設定値（MiB）を
+    /// 1〜1048576 にクランプしてから換算する。
+    pub fn virtual_trash_max_bytes(&self) -> u64 {
+        let mb = self
+            .file_operations
+            .as_ref()
+            .and_then(|c| c.virtual_trash_max_mb)
+            .unwrap_or(DEFAULT_VIRTUAL_TRASH_MAX_MB)
+            .clamp(1, MAX_VIRTUAL_TRASH_MAX_MB);
+        mb * 1024 * 1024
+    }
+
     /// ジョブ完了・入力待ちのとき、窓が前面に無ければタスクバーのボタンを点滅するか（#2669）。
     /// `None`/未設定は無効（既定・現行挙動＝点滅しない）。
     pub fn attention_flash_taskbar(&self) -> bool {
@@ -3272,6 +3294,18 @@ pub struct FileOperationsConfig {
     /// **既定を現行挙動にしてある**理由は `attention_flash_taskbar` と同じ。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention_restore_minimized: Option<bool>,
+    /// 仮想ごみ箱（#1434）の保持日数。`None`/未設定は既定 7 日、`0` は無効（ごみ箱の無い保存先は
+    /// 従来どおり恒久削除）。読み出し時に上限 3650 日へクランプする。
+    ///
+    /// 解釈は [`AppConfig::virtual_trash_days`] が 1 か所で持つ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_trash_days: Option<u32>,
+    /// 仮想ごみ箱（#1434）へ退避する 1 回の削除の合計サイズの上限（MiB）。`None`/未設定は既定
+    /// 1024 MiB。超えたら**何も消さずに**エラーにする。読み出し時に 1〜1048576 へクランプする。
+    ///
+    /// 解釈は [`AppConfig::virtual_trash_max_bytes`] が 1 か所で持つ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_trash_max_mb: Option<u64>,
     /// スマートペースト（#1367）で、クリップボードのテキスト/画像から作るファイル名の
     /// **strftime 書式**（拡張子は含めない）。`None`/未設定は既定 `"clip_%Y%m%d_%H%M%S"`
     /// （application 層の `smart_paste::DEFAULT_PASTE_NAME_FORMAT`）。
@@ -3280,6 +3314,15 @@ pub struct FileOperationsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paste_name_format: Option<String>,
 }
+
+/// 仮想ごみ箱（#1434）の保持日数の既定。
+const DEFAULT_VIRTUAL_TRASH_DAYS: u32 = 7;
+/// 仮想ごみ箱の保持日数の上限（約 10 年）。
+const MAX_VIRTUAL_TRASH_DAYS: u32 = 3650;
+/// 仮想ごみ箱の退避サイズ上限（MiB）の既定。
+const DEFAULT_VIRTUAL_TRASH_MAX_MB: u64 = 1024;
+/// 仮想ごみ箱の退避サイズ上限（MiB）の最大（1 TiB）。
+const MAX_VIRTUAL_TRASH_MAX_MB: u64 = 1_048_576;
 
 /// ディレクトリ監視（自動更新）のチューニング（#1375）。`[watch]` セクション。
 ///
@@ -7914,6 +7957,8 @@ D = \"\"
                 paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
+                virtual_trash_days: None,
+                virtual_trash_max_mb: None,
             }),
             ..Default::default()
         };
@@ -7934,6 +7979,8 @@ D = \"\"
                 paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
+                virtual_trash_days: None,
+                virtual_trash_max_mb: None,
             }),
             ..Default::default()
         };
@@ -7963,6 +8010,8 @@ D = \"\"
                 paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
+                virtual_trash_days: None,
+                virtual_trash_max_mb: None,
             }),
             ..Default::default()
         };
@@ -7993,6 +8042,8 @@ D = \"\"
                 paste_name_format: None,
                 unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
+                virtual_trash_days: None,
+                virtual_trash_max_mb: None,
             }),
             ..Default::default()
         };
@@ -8033,6 +8084,8 @@ D = \"\"
                     paste_name_format: None,
                     unattended: None,
                     timestamp_tolerance_secs: Some(secs),
+                    virtual_trash_days: None,
+                    virtual_trash_max_mb: None,
                 }),
                 ..Default::default()
             };
@@ -8059,12 +8112,50 @@ D = \"\"
                 paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: Some(u32::MAX),
+                virtual_trash_days: None,
+                virtual_trash_max_mb: None,
             }),
             ..Default::default()
         };
         assert_eq!(
             roundtrip(config).timestamp_tolerance().as_secs(),
             crate::domain::timestamp_tolerance::MAX_TOLERANCE_SECS
+        );
+    }
+
+    /// 仮想ごみ箱の保持日数（#1434）は未設定で 7、`0` は無効、上限 3650 にクランプされる。
+    #[test]
+    fn virtual_trash_days_defaults_and_zero_disables() {
+        assert_eq!(AppConfig::default().virtual_trash_days(), 7);
+        let with = |d: Option<u32>| AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                virtual_trash_days: d,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(with(Some(0)).virtual_trash_days(), 0);
+        assert_eq!(with(Some(30)).virtual_trash_days(), 30);
+        assert_eq!(with(Some(u32::MAX)).virtual_trash_days(), 3650);
+    }
+
+    /// 仮想ごみ箱の上限（#1434）は未設定で 1024 MiB、MiB 値を 1..=1048576 にクランプして換算する。
+    #[test]
+    fn virtual_trash_max_bytes_defaults_and_clamps() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(AppConfig::default().virtual_trash_max_bytes(), 1024 * MIB);
+        let with = |m: Option<u64>| AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                virtual_trash_max_mb: m,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(with(Some(0)).virtual_trash_max_bytes(), MIB);
+        assert_eq!(with(Some(5)).virtual_trash_max_bytes(), 5 * MIB);
+        assert_eq!(
+            with(Some(u64::MAX)).virtual_trash_max_bytes(),
+            1_048_576 * MIB
         );
     }
 
@@ -8097,6 +8188,8 @@ D = \"\"
                 paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
+                virtual_trash_days: None,
+                virtual_trash_max_mb: None,
             }),
             ..Default::default()
         };
@@ -8116,6 +8209,8 @@ D = \"\"
                 paste_name_format: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
+                virtual_trash_days: None,
+                virtual_trash_max_mb: None,
             }),
             ..Default::default()
         };
@@ -8292,6 +8387,8 @@ parallel_transfers = true
                     paste_name_format: None,
                     unattended: value.clone(),
                     timestamp_tolerance_secs: None,
+                    virtual_trash_days: None,
+                    virtual_trash_max_mb: None,
                 }),
                 ..Default::default()
             };
@@ -8317,6 +8414,8 @@ parallel_transfers = true
                     paste_name_format: None,
                     unattended: None,
                     timestamp_tolerance_secs: None,
+                    virtual_trash_days: None,
+                    virtual_trash_max_mb: None,
                 }),
                 ..Default::default()
             };
@@ -8365,6 +8464,8 @@ parallel_transfers = true
                     paste_name_format: None,
                     unattended: None,
                     timestamp_tolerance_secs: None,
+                    virtual_trash_days: None,
+                    virtual_trash_max_mb: None,
                 }),
                 ..Default::default()
             };

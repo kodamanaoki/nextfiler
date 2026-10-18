@@ -1107,6 +1107,7 @@ fn delete_job_groups_by_src_fs() {
 
     // 交互に並べても、届く単位は FS ごとにまとまる（1 FS あたり 1 回）。
     let job = DeleteJob {
+        virtual_trash: None,
         items: srcs(vec![
             (a1.clone(), "1.txt".into(), fs_a.clone()),
             (b1.clone(), "報告書".into(), fs_b.clone()),
@@ -1143,6 +1144,7 @@ fn permanent_delete_job_groups_by_src_fs() {
     let a1 = PathBuf::from("C:\\a\\1.txt");
     let b1 = PathBuf::from("gdrive://b1");
     let job = DeleteJob {
+        virtual_trash: None,
         items: srcs(vec![
             (a1.clone(), "1.txt".into(), fs_a.clone()),
             (b1.clone(), "報告書".into(), fs_b.clone()),
@@ -1181,6 +1183,7 @@ fn a_partially_failed_delete_still_records_what_was_trashed() {
 
     let a1 = PathBuf::from("C:\\a\\1.txt");
     let job = DeleteJob {
+        virtual_trash: None,
         items: srcs(vec![
             (a1.clone(), "1.txt".into(), fs_a),
             (b1, "報告書".into(), fs_b),
@@ -1220,6 +1223,7 @@ fn a_failed_delete_reports_the_change_even_when_the_first_group_captured_nothing
     let fs_local: Arc<dyn FileSystem> = Arc::new(local_inner);
 
     let job = DeleteJob {
+        virtual_trash: None,
         items: srcs(vec![
             (PathBuf::from("gdrive://x"), "報告書".into(), fs_cloud),
             (local_path, "1.txt".into(), fs_local),
@@ -1256,6 +1260,7 @@ fn a_partially_failed_permanent_delete_reports_that_something_was_destroyed() {
     let fs_b: Arc<dyn FileSystem> = Arc::new(fs_b_inner);
 
     let job = DeleteJob {
+        virtual_trash: None,
         items: srcs(vec![
             (PathBuf::from("C:\\a\\1.txt"), "1.txt".into(), fs_a),
             (b1, "b1".into(), fs_b),
@@ -1287,6 +1292,7 @@ fn a_permanent_delete_that_destroyed_nothing_reports_nothing() {
     let fs: Arc<dyn FileSystem> = Arc::new(inner);
 
     let job = DeleteJob {
+        virtual_trash: None,
         items: srcs(vec![(a1, "1.txt".into(), fs)]),
         hwnd: None,
         permanent: true,
@@ -1318,6 +1324,7 @@ fn a_delete_that_fails_midway_through_one_fs_still_reports_what_it_removed() {
     let fs: Arc<dyn FileSystem> = Arc::new(inner);
 
     let job = DeleteJob {
+        virtual_trash: None,
         items: srcs(vec![
             (gone.clone(), "gone.txt".into(), fs.clone()),
             (locked, "locked.txt".into(), fs),
@@ -1357,6 +1364,7 @@ fn a_permanent_delete_that_fails_midway_through_one_fs_reports_the_destruction()
     let fs: Arc<dyn FileSystem> = Arc::new(inner);
 
     let job = DeleteJob {
+        virtual_trash: None,
         items: srcs(vec![
             (gone.clone(), "gone".into(), fs.clone()),
             (locked, "locked".into(), fs),
@@ -1395,6 +1403,7 @@ fn a_multi_fs_delete_is_never_clean() {
     let fs_b: Arc<dyn FileSystem> = Arc::new(fs_b_inner);
 
     let job = DeleteJob {
+        virtual_trash: None,
         items: srcs(vec![
             (PathBuf::from("C:\\a\\1.txt"), "1.txt".into(), fs_a),
             (PathBuf::from("D:\\b\\1.txt"), "1.txt".into(), fs_b),
@@ -1422,6 +1431,7 @@ fn a_single_fs_delete_stays_reversible() {
     let a2 = PathBuf::from("C:\\a\\2.txt");
 
     let job = DeleteJob {
+        virtual_trash: None,
         items: srcs(vec![
             (a1.clone(), "1.txt".into(), fs.clone()),
             (a2.clone(), "2.txt".into(), fs.clone()),
@@ -1539,6 +1549,7 @@ fn delete_outcome_carries_the_source_fs_of_each_deleted_path() {
     let fs_b: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
 
     let job = DeleteJob {
+        virtual_trash: None,
         items: srcs(vec![
             (p.clone(), "a.txt".into(), fs_a.clone()),
             (p.clone(), "a.txt".into(), fs_b.clone()),

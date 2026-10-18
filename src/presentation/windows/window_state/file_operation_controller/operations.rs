@@ -1409,6 +1409,11 @@ impl FileOperationController {
     /// `TagController::transfer_tag_keys` で確定した表, #2069）。`permanent = true` で呼ぶ経路を
     /// 足すなら、対象を集めた側でキーも集めて渡すこと。
     ///
+    /// `virtual_trash` は、ごみ箱の無い保存先の項目を仮想ごみ箱（#1434）へ退避させるか。真に
+    /// するのは利用者が削除として選んだ経路だけ——外部への移動の出所削除
+    /// （[`Self::submit_virtual_move_delete`]）は中身を運び終えているので、退避すると転送量が
+    /// 倍になり、上限で移動が「コピーだけ」に終わる。
+    ///
     /// [`PendingDelete::from_sources`]:
     ///     crate::presentation::windows::window_state::undo_controller::PendingDelete::from_sources
     pub(in crate::presentation::windows::window_state) fn submit_delete(
@@ -1417,6 +1422,7 @@ impl FileOperationController {
         tag_keys: TagSourceKeys,
         window: HWND,
         permanent: bool,
+        virtual_trash: bool,
     ) {
         // 対象の要約（#2018）。動詞ごとの合流点はここ 1 か所——恒久削除・ごみ箱送りの
         // どちらも、ツリー由来の仮想 move の出所削除（`submit_virtual_move_delete`）も、
@@ -1441,6 +1447,13 @@ impl FileOperationController {
         let job_id = Self::with_job_manager_history(state, ctx, |jm| {
             if permanent {
                 jm.request_delete_items_permanently(sources, Some(window.into()))
+            } else if virtual_trash {
+                // 利用者が選んだ削除だけが仮想ごみ箱（#1434）を使う。方針は今の設定。
+                jm.request_delete_items_to_virtual_trash(
+                    sources,
+                    Some(window.into()),
+                    jm.virtual_trash(),
+                )
             } else {
                 jm.request_delete_items(sources, Some(window.into()))
             }
@@ -2792,7 +2805,7 @@ impl FileOperationController {
         // 確定するため、投入時は元 paths/names を `ForwardDelete` 文脈として登録する。
         // 恒久削除（#862）は復元できないため `submit_delete` 側で文脈を登録しないが、完了時に
         // `Opaque` として履歴には積まれる（#1758）。
-        Self::submit_delete(state, sources, tag_keys, window, permanent);
+        Self::submit_delete(state, sources, tag_keys, window, permanent, true);
         LayoutController::restore_focus(state);
     }
 
@@ -7248,6 +7261,8 @@ impl FileOperationController {
             TagSourceKeys::default(),
             window,
             false,
+            // 出所の中身は移動先へ運び終えている（#1434。理由は `submit_delete`）。
+            false,
         );
     }
 
@@ -9751,6 +9766,36 @@ impl FileOperationController {
         }
     }
 
+    /// アクティブペインで仮想ごみ箱の退避フォルダー（#1434）を開く。
+    ///
+    /// 退避フォルダーは exe の隣のローカルフォルダーなので、存在確認は UI スレッドで行ってよい。
+    /// まだ無いとき（一度も退避していない）は**作らずに**トーストで伝える。
+    pub fn handle_go_virtual_trash(state: &mut WindowState, window: HWND) {
+        let dir = crate::infrastructure::app_paths::virtual_trash_dir();
+        Self::open_virtual_trash_at(state, window, dir);
+    }
+
+    fn open_virtual_trash_at(state: &mut WindowState, window: HWND, dir: PathBuf) {
+        if !dir.is_dir() {
+            use crate::presentation::components::toast_notification::ToastOptions;
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::info(crate::fl!(
+                    "toast-virtual-trash-not-created"
+                )));
+            }
+            LayoutController::restore_focus(state);
+            return;
+        }
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        NavigationController::navigate_to_path(
+            state,
+            window,
+            active_idx,
+            VirtualPath::Physical(dir),
+            Some(String::new()),
+        );
+    }
+
     /// アクティブペインでごみ箱を開く（#1326）。
     ///
     /// ツリーのごみ箱ノードと同じ行き先（`VirtualPath::Shell`）へ、通常のナビゲーション経路で
@@ -11763,6 +11808,104 @@ mod tests {
         pane.active_tab_mut().list_view = Some(lv);
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
         (state, dialogs, fs)
+    }
+
+    /// 外部への移動の出所削除（#597）は、仮想ごみ箱（#1434）を通さない——中身は運び終えて
+    /// いるので、退避すると転送量が倍になり、上限で移動が「コピーだけ」に終わる。利用者の削除
+    /// （陽性対照）は同じ FS・同じ方針で退避する。前者が退避する（出所を読む）、で落ちる。
+    #[test]
+    fn virtual_move_source_delete_bypasses_the_virtual_trash() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, create_test_state_observing_dialogs,
+        };
+        use crate::tests::mocks::{CallLog, MockFileSystem};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("virtual-trash");
+        let make = || {
+            let mock = MockFileSystem::new(vec![]);
+            mock.set_virtual_trash_support(true);
+            mock.set_read_data(PathBuf::from("/r/a.txt"), b"hello".to_vec());
+            std::sync::Arc::new(mock)
+        };
+        let calls = |m: &MockFileSystem, pred: fn(&CallLog) -> bool| {
+            m.calls.lock().unwrap().iter().any(pred)
+        };
+        let deleted: fn(&CallLog) -> bool = |c| matches!(c, CallLog::DeleteItems(_));
+        let read: fn(&CallLog) -> bool = |c| matches!(c, CallLog::OpenRead(_));
+
+        let local = std::sync::Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let (mut state, _dialogs) = create_test_state_observing_dialogs(local);
+        let _rx = attach_listing_job_manager(&mut state);
+        state
+            .services
+            .job_manager
+            .as_ref()
+            .unwrap()
+            .set_virtual_trash(Some(crate::domain::virtual_trash::VirtualTrashPolicy {
+                root: root.clone(),
+                local_fs: std::sync::Arc::new(
+                    crate::infrastructure::local_filesystem::LocalFileSystem::new(),
+                ),
+                retention_days: 7,
+                max_bytes: 1024,
+                verify: false,
+            }));
+
+        let moved = make();
+        FileOperationController::submit_virtual_move_delete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            moved.clone(),
+            vec![(PathBuf::from("/r/a.txt"), "a.txt".to_string())],
+        );
+        crate::tests::wait::until(|| calls(&moved, deleted), "出所の削除");
+        assert!(!calls(&moved, read), "外部への移動の出所は退避しない");
+
+        let user = make();
+        let user_fs: std::sync::Arc<dyn crate::domain::FileSystem> = user.clone();
+        FileOperationController::submit_delete(
+            &mut state,
+            TransferSource::all_from(vec![PathBuf::from("/r/a.txt")], Vec::new(), &user_fs),
+            TagSourceKeys::default(),
+            HWND(std::ptr::null_mut()),
+            false,
+            true,
+        );
+        crate::tests::wait::until(|| calls(&user, deleted), "利用者の削除");
+        assert!(calls(&user, read), "利用者の削除は退避する（陽性対照）");
+    }
+
+    /// 退避フォルダーがまだ無いとき、仮想ごみ箱を開くコマンドはフォルダーを作らず、
+    /// 移動の要求も出さない（#1434）。
+    #[test]
+    fn open_virtual_trash_does_not_create_a_missing_folder() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+        use crate::tests::mocks::MockFileSystem;
+
+        let fs = std::sync::Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let (mut state, dialogs) = create_test_state_observing_dialogs(fs);
+        let missing = std::env::temp_dir().join(format!(
+            "nf-vtrash-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        assert!(!missing.exists());
+
+        FileOperationController::open_virtual_trash_at(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            missing.clone(),
+        );
+
+        assert!(
+            !missing.exists(),
+            "存在しない退避フォルダーを作ってはならない"
+        );
+        assert!(dialogs.error_calls.lock().unwrap().is_empty());
     }
 
     /// ごみ箱を開く（#1326）が、ツリーのごみ箱ノードと**同じ行き先**を要求すること。
@@ -16752,6 +16895,8 @@ mod tests {
         move_source_retained: bool,
     ) -> crate::application::job_manager::TransferUndoInfo {
         crate::application::job_manager::TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: (0..moved)
                 .map(|i| {
@@ -17149,6 +17294,8 @@ mod tests {
         dest: &str,
     ) -> crate::application::job_manager::TransferUndoInfo {
         crate::application::job_manager::TransferUndoInfo {
+            virtual_trash_fs: None,
+            virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(PathBuf::from(src), PathBuf::from(dest))],
             clean: true,
@@ -17573,6 +17720,7 @@ mod tests {
                 ),
                 HWND(std::ptr::null_mut()),
                 permanent,
+                true,
             );
             let job = *state
                 .ui

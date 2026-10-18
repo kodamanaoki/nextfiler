@@ -7434,6 +7434,7 @@ mod tests {
             Default::default(),
             HWND(std::ptr::null_mut()),
             false,
+            true,
         );
 
         let parent = state

@@ -39,6 +39,11 @@ pub fn folder_sizes_file() -> PathBuf {
     data_dir().join("folder_sizes.toml")
 }
 
+/// 仮想ごみ箱（#1434）の退避フォルダー（`virtual-trash`）のパス。
+pub fn virtual_trash_dir() -> PathBuf {
+    data_dir().join("virtual-trash")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,5 +68,7 @@ mod tests {
             folder_sizes_file().file_name().unwrap(),
             "folder_sizes.toml"
         );
+        assert_eq!(virtual_trash_dir().file_name().unwrap(), "virtual-trash");
+        assert_eq!(virtual_trash_dir().parent(), Some(data_dir().as_path()));
     }
 }

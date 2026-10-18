@@ -84,5 +84,7 @@ mod tree_expansion_tests;
 mod undo_links_tests;
 #[path = "job_manager_test/virtual_path_cross_fs_tests.rs"]
 mod virtual_path_cross_fs_tests;
+#[path = "job_manager_test/virtual_trash_tests.rs"]
+mod virtual_trash_tests;
 #[path = "job_manager_test/write_batch_tests.rs"]
 mod write_batch_tests;

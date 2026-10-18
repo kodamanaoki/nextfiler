@@ -687,6 +687,14 @@ impl MainWindowInitializer {
             .map(|repo| repo.load())
             .unwrap_or_default();
         job_manager.set_parallel_transfers(startup_config.parallel_transfers());
+        // 仮想ごみ箱（#1434）の方針も同じく起動時に 1 回。以後は `on_settings_changed`。
+        job_manager.set_virtual_trash(
+            crate::domain::virtual_trash::VirtualTrashPolicy::from_config(
+                &startup_config,
+                crate::infrastructure::app_paths::virtual_trash_dir(),
+                state.services.file_system.clone(),
+            ),
+        );
 
         if let Ok(ab) = address_bar {
             // 履歴・登録フォルダーの投入は OmnibarController に集約（#42: コマンドモード終了時の

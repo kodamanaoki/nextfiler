@@ -224,6 +224,12 @@ pub enum AppError {
     #[error("Cannot move to the recycle bin: {0}")]
     UntrashableName(String),
 
+    /// 仮想ごみ箱（#1434）へ退避する項目の合計サイズが上限を超えるため、**何も消さずに**止めた。
+    /// `names` は対象の名前（[`summarize_names`] で組む）、`limit` は上限の表示文字列。
+    /// 次の一手（Shift+Delete）が本文に入るので [`AppError::UntrashableName`] と同じくモーダル。
+    #[error("Items exceed the virtual trash limit ({limit}): {names}")]
+    VirtualTrashTooLarge { names: String, limit: String },
+
     /// 削除を要求した項目のうち、**消えないまま残ったもの**がある（#1706 / PR#1721 のレビュー
     /// 指摘）。`0` は残った項目の名前（[`summarize_names`] で組む）。
     ///
@@ -942,6 +948,7 @@ impl AppError {
             AppError::SharingLinkNotInAccount(_) => "error-sharing-link-not-in-account",
             AppError::InvalidFileName(_) => "error-invalid-file-name",
             AppError::UntrashableName(_) => "error-untrashable-name",
+            AppError::VirtualTrashTooLarge { .. } => "error-virtual-trash-too-large",
             AppError::ItemsNotDeleted(_) => "error-items-not-deleted",
             AppError::ItemsNotDeletedAccessDenied(_) => "error-items-not-deleted-access-denied",
             AppError::WriteAccessDenied(_) => "error-write-access-denied",
@@ -1111,6 +1118,10 @@ impl AppError {
             AppError::SharingLinkNotInAccount(url) => vec![("url", url.clone().into())],
             AppError::InvalidFileName(n) => vec![("name", n.clone().into())],
             AppError::UntrashableName(names) => vec![("names", names.clone().into())],
+            AppError::VirtualTrashTooLarge { names, limit } => vec![
+                ("names", names.clone().into()),
+                ("limit", limit.clone().into()),
+            ],
             AppError::ItemsNotDeleted(names) => vec![("names", names.clone().into())],
             AppError::ItemsNotDeletedAccessDenied(names) => vec![("names", names.clone().into())],
             AppError::WriteAccessDenied(path) => vec![("path", path.clone().into())],
@@ -1623,6 +1634,14 @@ mod tests {
     fn untrashable_name_is_blocking_because_the_hint_must_be_readable() {
         assert_eq!(
             AppError::UntrashableName("dot.".into()).severity(),
+            ErrorSeverity::Blocking
+        );
+        assert_eq!(
+            AppError::VirtualTrashTooLarge {
+                names: "a".into(),
+                limit: "1 GiB".into()
+            }
+            .severity(),
             ErrorSeverity::Blocking
         );
     }

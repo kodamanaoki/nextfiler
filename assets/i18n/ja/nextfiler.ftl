@@ -38,6 +38,7 @@ toast-synced-root-not-movable = 同期フォルダーはここから移動でき
 toast-rename-scattered = 別の接続先の項目は一緒に改名できません
 toast-move-into-new-folder-failed = 選択項目を移動できませんでした
 toast-compress-unsupported = この場所は圧縮に対応していません
+toast-virtual-trash-not-created = 仮想ごみ箱はまだ使われていません。ごみ箱の無い保存先で削除すると、ここに退避されます。
 toast-compress-no-parent = ルートは圧縮できません（書庫を置く親フォルダーがありません）
 toast-compress-scattered = 別々のフォルダーの項目は一緒に圧縮できません
 toast-compress-dest-is-source = 圧縮対象と同じ名前は指定できません
@@ -304,6 +305,7 @@ menu-edit-restore = 元に戻す(&U)
 menu-edit-restore-all = すべて元に戻す(&L)
 menu-edit-empty-recycle-bin = ごみ箱を空にする(&S)
 menu-go-recycle-bin = ごみ箱を開く(&T)
+menu-go-virtual-trash = 仮想ごみ箱を開く(&V)
 menu-edit-undo = 取り消し(&Z)
 menu-edit-redo = やり直し(&Y)
 menu-edit-undo-history = 取り消し履歴(&8)...
@@ -600,6 +602,7 @@ cmd-edit-restore = 復元
 cmd-edit-restore-all = すべて復元
 cmd-edit-empty-recycle-bin = ごみ箱を空にする
 cmd-go-recycle-bin = ごみ箱を開く
+cmd-go-virtual-trash = 仮想ごみ箱を開く
 cmd-edit-undo = 元に戻す
 cmd-edit-redo = やり直し
 cmd-edit-undo-history = 取り消し履歴
@@ -1260,6 +1263,8 @@ error-invalid-file-name = 無効なファイル名です: {$name}
 # 単一行で、実機では「Shift+Delete」の途中で切れて次の一手が読めなかった）。
 error-untrashable-name = 次の項目はごみ箱へ送れません: {$names}
     Shift+Delete で完全に削除できます（元に戻せません）。
+# 仮想ごみ箱の上限を超える削除（#1434）。何も削除していない。
+error-virtual-trash-too-large = 次の項目は仮想ごみ箱の上限（{ $limit }）を超えるため削除しませんでした: { $names }。完全に削除するには Shift+Delete を使ってください。
 # 削除を要求したのに残った項目（#1706）。原因は 1 つに決まらないので「消えていない」だけを言う。
 error-items-not-deleted = 次の項目は削除されませんでした: {$names}
     既に削除されているか、ほかのアプリが使用中の可能性があります。
