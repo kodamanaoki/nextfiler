@@ -29,7 +29,11 @@ pub(crate) fn is_access_denied(e: &AppError) -> bool {
 /// `PermissionDenied` に落とす os error は `ERROR_ACCESS_DENIED` と `WSAEACCES` だけで、
 /// ファイルの作成で返るのは前者に限られる。
 pub(crate) fn temp_file_denied_or(e: std::io::Error, path: &Path) -> AppError {
-    temp_file_classify(e, path, crate::infrastructure::network_path::is_network_path)
+    temp_file_classify(
+        e,
+        path,
+        crate::infrastructure::network_path::is_network_path,
+    )
 }
 
 /// [`temp_file_denied_or`] の判定本体（ネットワーク判定を引数にする理由は [`classify`] と同じ）。
@@ -114,9 +118,7 @@ mod tests {
         let r = temp_file_classify(wrapped(), Path::new(r"C:\x"), |_| false);
         assert!(matches!(r, AppError::WriteAccessDenied(p) if p == r"C:\x"));
         let r = temp_file_classify(wrapped(), Path::new(r"\\nas\share\x"), |_| true);
-        assert!(
-            matches!(r, AppError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
-        );
+        assert!(matches!(r, AppError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied));
     }
 
     /// 他の種別、および os error を持つ失敗は従来の規則（コードで判定）。

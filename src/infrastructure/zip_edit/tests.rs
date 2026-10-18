@@ -11,6 +11,21 @@ use zip::write::{ExtendedFileOptions, FileOptions};
 
 const CP932: u32 = 932;
 
+static REPLACE_COUNTS: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// `apply` が置き換えに成功したときに数える（パスごと）。
+pub(super) fn record_replace(archive: &Path) {
+    let mut map = REPLACE_COUNTS.lock().unwrap_or_else(|p| p.into_inner());
+    *map.entry(lock_key(archive)).or_default() += 1;
+}
+
+/// その書庫で置き換えが成功した回数（テスト専用の観測口。パスごとに数える）。
+pub(crate) fn replace_count(archive: &Path) -> usize {
+    let map = REPLACE_COUNTS.lock().unwrap_or_else(|p| p.into_inner());
+    map.get(&lock_key(archive)).copied().unwrap_or(0)
+}
+
 /// `(名前, Some(中身))` はファイル、`(名前, None)` はディレクトリ。zip クレートで UTF-8 の書庫を作る。
 fn make_zip(path: &Path, entries: &[(&str, Option<&[u8]>)]) {
     let mut writer = zip::ZipWriter::new(File::create(path).unwrap());
@@ -976,7 +991,11 @@ fn a_folder_refusing_file_creation_is_refused_as_write_access_denied() {
     };
     // WD = ファイルの作成（フォルダーに対しては FILE_ADD_FILE）。継承させない。
     let out = std::process::Command::new("icacls")
-        .args([&*dir.path().to_string_lossy(), "/deny", &format!("*{sid}:(WD)")])
+        .args([
+            &*dir.path().to_string_lossy(),
+            "/deny",
+            &format!("*{sid}:(WD)"),
+        ])
         .output()
         .expect("icacls の起動に失敗");
     assert!(out.status.success(), "icacls /deny が失敗した: {out:?}");
