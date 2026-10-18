@@ -578,6 +578,10 @@ pub struct TransferUndoInfo {
     /// `Some`。取り消しはこの FS から戻す——設定で仮想ごみ箱を切ったあとでも、既に退避した分は
     /// 戻せなければならないので、取り消す時点の方針からは引かない。
     pub virtual_trash_fs: Option<SourceFs>,
+    /// ごみ箱からの復元（`RestoreItemsJob` の `restore_trashed` 経路, #2712）で確かに無かった項目。
+    /// 戻せないので記録から外す（外さないと同じ記録が Undo スタックに居座り、`Z` が古い履歴へ
+    /// 届かなくなる）。
+    pub trash_gone: Vec<PathBuf>,
 }
 
 impl TransferUndoInfo {
@@ -1796,6 +1800,7 @@ impl JobManager {
     pub fn request_restore_items(
         &self,
         paths: Vec<PathBuf>,
+        names: Option<Vec<String>>,
         fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
@@ -1804,6 +1809,7 @@ impl JobManager {
         }
         Some(self.submit(Box::new(RestoreItemsJob {
             paths,
+            names,
             fs,
             hwnd: hwnd.map(|h| h.0),
         })))

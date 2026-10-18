@@ -168,13 +168,16 @@ command = '"C:\Program Files\Notepad++\notepad++.exe" -multiInst'
 | --- | --- | --- |
 | ローカル | 完全に削除されます | 取り消せます（ごみ箱送りの場合） |
 | WebDAV / SFTP / FTP | **常に完全削除です。ごみ箱はありません** | 取り消せません |
-| Google Drive | 完全に削除されます | 取り消せません |
+| Google Drive | 完全に削除されます | 取り消せます（通常の削除のとき） |
 | OneDrive / SharePoint / Dropbox / Box | サービス側のごみ箱へ入ります | **取り消せません** |
 
 - 右側の 4 サービスでは `Shift+Delete` を押しても、通常の削除として実行されます。サービス側の
   ごみ箱から戻せるものを「元に戻せません」と案内しないためです。
 - これらのサービスで消したファイルは、**各サービスの Web 画面のごみ箱から**復元してください。
-- WebDAV / SFTP / FTP / Google Drive では削除が取り返しのつかない操作になります。
+- Google Drive の通常の削除（`Delete`）は Google Drive のごみ箱へ送られ、`Z` で元に戻せます。ただし
+  取り消す前に Google Drive のごみ箱を空にした（または 30 日が過ぎた）ファイルは戻せません。
+- WebDAV / SFTP / FTP の削除、および Google Drive の `Shift+Delete`（完全削除）は取り返しのつかない
+  操作になります。
 
 ## 圧縮ファイルの中の日本語ファイル名が文字化けする
 

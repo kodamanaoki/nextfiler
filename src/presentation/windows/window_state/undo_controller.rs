@@ -181,8 +181,10 @@ pub enum OperationRecord {
         kind: CreateKind,
     },
     /// 削除（ごみ箱送り）。Undo = `trash_paths`（ごみ箱内パス）へ `restore_items` で復元。
+    /// シェルを持たなくてもサーバー側ごみ箱を ID のまま戻せる FS（Google Drive, #2712）は
+    /// `restore_trashed` で戻す（[`restores_deleted_items`]）。
     /// Redo = 元 `paths` を再度ごみ箱送り。`trash_paths` は削除時に捕捉したごみ箱内シェルパスで、
-    /// 空（捕捉漏れ／恒久削除／クラウド）のときは Undo 不可（記録のみ。#563）。
+    /// 空（捕捉漏れ／恒久削除／戻せないクラウド）のときは Undo 不可（記録のみ。#563）。
     ///
     /// 仮想ごみ箱（#1434）へ退避した項目は `virtual_trash` が持つ。Undo は退避先から戻す
     /// （`trash_paths` が同時にあれば同じジョブでシェルの復元もする）。`paths` / `names` は両方の
@@ -383,7 +385,8 @@ impl OperationRecord {
             }
             // Delete の Undo（ごみ箱からの復元）は、削除時に捕捉したごみ箱内パス（`trash_paths`）
             // へ `restore_items`（undelete verb）を実行する（#563）。捕捉できた（＝ごみ箱送りに
-            // 成功した）かつ復元能力を持つローカル FS のときのみ可逆。捕捉漏れ／恒久削除／クラウドは
+            // 成功した）かつ復元能力を持つ FS（ローカル、またはサーバー側ごみ箱を戻せる Google Drive。
+            // #2712）のときのみ可逆。捕捉漏れ／恒久削除／サーバー側ごみ箱を戻せる FS を除くクラウドは
             // `trash_paths` が空になり Undo 不可（記録のみ・厳密逆順は維持）。
             //
             // 仮想ごみ箱（#1434）へ退避した分があれば、それだけで可逆（戻しは退避先からの転送で、
@@ -393,10 +396,7 @@ impl OperationRecord {
                 trash_paths,
                 virtual_trash,
                 ..
-            } => {
-                virtual_trash.is_some()
-                    || (!trash_paths.is_empty() && fs.as_shell_actionable().is_some())
-            }
+            } => virtual_trash.is_some() || (!trash_paths.is_empty() && restores_deleted_items(fs)),
             // Copy/Move は可逆条件を満たしたときのみ構築されるため常に Undo 可能（#560）。
             OperationRecord::Copy { .. } | OperationRecord::Move { .. } => true,
             // 属性/タイムスタンプ一括変更（#939）は旧値を絶対値で書き戻すだけで削除を伴わない
@@ -1251,6 +1251,13 @@ fn deleted_something(undo_info: &Option<TransferUndoInfo>) -> bool {
     undo_info.as_ref().is_some_and(|i| i.changed_any)
 }
 
+/// Delete の Undo の材料（`trash_paths`）を戻せる FS か。シェルのごみ箱（ローカル）か、
+/// サーバー側ごみ箱を ID のまま戻せる FS（Google Drive, #2712）。
+fn restores_deleted_items(fs: &Arc<dyn FileSystem>) -> bool {
+    fs.as_shell_actionable().is_some()
+        || fs.as_writable().is_some_and(|w| w.supports_trash_restore())
+}
+
 fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -> OperationRecord {
     // `pd.fs` を先に取り出すと以降 `pd` を借りられなくなるので、丸ごと分解しておく。
     let PendingDelete {
@@ -1266,7 +1273,7 @@ fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -
     // 復元の材料。出所 FS が 1 つ（`clean`）で、ごみ箱内パスを捕捉でき、かつ復元能力を持つ
     // FS のときだけ意味を持つ。`clean` を見るのは複数 FS を可逆にしないための二重ガード
     // （投入側の `pd.fs` と合わせて 2 か所。#1757）。
-    let restorable = fs.as_shell_actionable().is_some();
+    let restorable = restores_deleted_items(&fs);
     let (captured, deleted, virtual_trash) = match undo_info {
         Some(info) => {
             let captured = if info.clean && restorable {
@@ -1296,7 +1303,8 @@ fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -
     // **消えなかった項目まで**消しにいく——記録は「この操作が実際にしたこと」でなければ、
     // 逆向きにも同じ向きにも正しく再生できない。
     //
-    // **絞る材料は 2 段ある。** 復元の鍵（`captured`）を持てるのはローカル FS だけだが、
+    // **絞る材料は 2 段ある。** 復元の鍵（`captured`）を持てるのはローカル FS と Google Drive
+    // （#2712）だけだが、
     // 「どれが消えたか」（`deleted`）は捕捉非対応の FS でも分かる。鍵で絞れないときに全件へ
     // 戻すと、クラウドの部分失敗が「全部消した」という記録になる。
     //
@@ -2049,6 +2057,13 @@ enum HistoryOutcome {
     /// 運んだ子へ展開したとき（#2521。[`split_copy`]）。空の `rest` を積む `Partial` で代えると、
     /// 何も運ばない記録が Redo に残り、次の `Y` が 1 段消費する。
     Rewritten { done: Box<HistoryEntry> },
+    /// 記録の一部の項目が確かに無くなっていて、どちらの記録にも載せず捨てる（#2712。
+    /// [`split_trash_restore_undo`]）。`done` は向こうのスタックへ、`rest` は元のスタックへ。
+    /// 両方 `None` なら記録ごと消える。残すと同じ記録が先頭に居座り、`Z` が古い履歴へ届かない。
+    Reduced {
+        done: Option<Box<HistoryEntry>>,
+        rest: Option<Box<HistoryEntry>>,
+    },
 }
 
 /// Undo（`undo = true`）/ Redo の完了を、記録の動かし方へ分類する（#2358）。
@@ -2133,6 +2148,39 @@ fn split_history_outcome(
     ) = (undo, &entry.record, info)
     {
         return split_virtual_delete_undo(entry, info);
+    }
+    // サーバー側ごみ箱を戻す Delete（Google Drive, #2712）の Undo も**成功でも分ける**——
+    // 成功なら全件 restored で `Whole` になる。失敗では、戻せた分を Redo へ移し、ごみ箱にも
+    // 無い分を記録から外す（履歴を塞がない）。シェルのごみ箱（ローカル）の Delete は対象外。
+    if let (
+        true,
+        OperationRecord::Delete {
+            virtual_trash: None,
+            fs,
+            ..
+        },
+        Some(info),
+    ) = (undo, &entry.record, info)
+        && fs.as_shell_actionable().is_none()
+    {
+        return split_trash_restore_undo(entry, info);
+    }
+    // その Redo（もう一度ごみ箱へ送る, #2712）も分ける。シェルのごみ箱と違い、Redo で
+    // 送り直した項目は次の `Z` で戻せる——全体を Redo 側へ戻すと、送れた項目がどの記録にも
+    // 載らず、直後の `Z` が一つ前の無関係な操作を取り消す。
+    if let (
+        false,
+        OperationRecord::Delete {
+            virtual_trash: None,
+            fs,
+            ..
+        },
+        Some(info),
+    ) = (undo, &entry.record, info)
+        && fs.as_shell_actionable().is_none()
+        && restores_deleted_items(fs)
+    {
+        return split_trash_delete_redo(entry, info);
     }
     if success {
         return HistoryOutcome::Whole;
@@ -2448,6 +2496,153 @@ fn split_virtual_delete_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> H
     }
 }
 
+/// サーバー側ごみ箱から戻す Delete（Google Drive, #2712）の Undo の完了で、記録をどう動かすか。
+///
+/// 項目 i の結末は `trash_paths[i]`（`trash == src`）で引く: 実績 `info.items` の左にあれば
+/// 戻せた（`done`＝Redo 側へ）、`info.trash_gone` にあればごみ箱にも無い（捨てる）、どちらでも
+/// なければ残り（`rest`＝Undo 側に残す。一時的な失敗やキャンセルで未処理）。
+///
+/// - 全部戻せた → `Whole`。何も戻せず何も無くなっていない → `Unchanged`。
+/// - 無くなった項目が無く一部だけ戻せた → `Partial`。戻せた分が Redo に載らないと、戻った項目の
+///   再削除ができず、記録全体を Undo に戻すと次の `Z` が戻した項目を再び戻しにいく。
+/// - 無くなった項目がある → `Reduced`。外さないと、`untrash` が 404 の記録が先頭に居座って
+///   `Z` が永久に同じエラーになり、それより古い履歴へ届かない。
+///
+/// タグの変更は `rest` 側に元のまま載せ、`done` 側は空（`split_link_undo` と同じ扱い）。
+fn split_trash_restore_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
+    let OperationRecord::Delete {
+        fs,
+        paths,
+        names,
+        trash_paths,
+        virtual_trash: None,
+    } = &entry.record
+    else {
+        return HistoryOutcome::Unchanged;
+    };
+    let restored: std::collections::HashSet<&Path> =
+        info.items.iter().map(|(p, _)| p.as_path()).collect();
+    let gone: std::collections::HashSet<&Path> =
+        info.trash_gone.iter().map(PathBuf::as_path).collect();
+    if paths.len() != trash_paths.len() || names.len() != trash_paths.len() {
+        // `subset` は 3 列を同数で作るので通常は来ない。列がずれていて項目別に分けられないときは、
+        // 全件戻せたときだけ動いたことにする。
+        let all = trash_paths.iter().all(|t| restored.contains(t.as_path()));
+        return if all && !trash_paths.is_empty() {
+            HistoryOutcome::Whole
+        } else {
+            HistoryOutcome::Unchanged
+        };
+    }
+    let is_restored: Vec<bool> = trash_paths
+        .iter()
+        .map(|t| restored.contains(t.as_path()))
+        .collect();
+    let is_rest: Vec<bool> = trash_paths
+        .iter()
+        .zip(&is_restored)
+        .map(|(t, r)| !*r && !gone.contains(t.as_path()))
+        .collect();
+    let any_gone = trash_paths.iter().any(|t| gone.contains(t.as_path()));
+    let any_restored = is_restored.iter().any(|r| *r);
+    let any_rest = is_rest.iter().any(|r| *r);
+    if !any_gone {
+        if !any_restored {
+            return HistoryOutcome::Unchanged;
+        }
+        if !any_rest {
+            return HistoryOutcome::Whole;
+        }
+    }
+    let select = |keep: &[bool]| -> Option<Vec<usize>> {
+        let idx: Vec<usize> = keep
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| **k)
+            .map(|(i, _)| i)
+            .collect();
+        (!idx.is_empty()).then_some(idx)
+    };
+    let part = |idx: Vec<usize>, tag_changes: Vec<TagKeyChange>| {
+        Box::new(HistoryEntry {
+            meta: entry.meta,
+            record: OperationRecord::Delete {
+                fs: fs.clone(),
+                paths: idx.iter().map(|&i| paths[i].clone()).collect(),
+                names: idx.iter().map(|&i| names[i].clone()).collect(),
+                trash_paths: idx.iter().map(|&i| trash_paths[i].clone()).collect(),
+                virtual_trash: None,
+            },
+            tag_changes,
+            tag_spans: None,
+        })
+    };
+    let done = select(&is_restored).map(|idx| part(idx, Vec::new()));
+    let rest = select(&is_rest).map(|idx| part(idx, entry.tag_changes.clone()));
+    if any_gone {
+        return HistoryOutcome::Reduced { done, rest };
+    }
+    match (done, rest) {
+        (Some(done), Some(rest)) => HistoryOutcome::Partial { done, rest },
+        _ => HistoryOutcome::Unchanged,
+    }
+}
+
+/// サーバー側ごみ箱へ送る Delete（Google Drive, #2712）の Redo の完了で、記録をどう動かすか。
+///
+/// 削除ジョブは途中で失敗・キャンセルしても、送れた項目を実績 `info.items` の左（投入した
+/// パスのまま）に載せる。送れた分を `done`（Undo 側へ。`rebuild_redo_record` がその分の
+/// `trash_paths` を実績から作り直す）、残りを `rest`（Redo 側に残す）へ分ける。成功なら全件が
+/// 載って `Whole`。何も送れなければ `Unchanged`。
+///
+/// タグの変更は `rest` 側に元のまま載せ、`done` 側は空（[`split_trash_restore_undo`] と同じ扱い）。
+fn split_trash_delete_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
+    let OperationRecord::Delete {
+        fs,
+        paths,
+        names,
+        virtual_trash: None,
+        ..
+    } = &entry.record
+    else {
+        return HistoryOutcome::Unchanged;
+    };
+    if paths.len() != names.len() {
+        return HistoryOutcome::Unchanged;
+    }
+    let trashed: std::collections::HashSet<&Path> =
+        info.items.iter().map(|(src, _)| src.as_path()).collect();
+    let is_done: Vec<bool> = paths
+        .iter()
+        .map(|p| trashed.contains(p.as_path()))
+        .collect();
+    if let Some(outcome) = whole_or_unchanged(&is_done) {
+        return outcome;
+    }
+    let (done_paths, rest_paths) = partition_by(paths, &is_done);
+    let (done_names, rest_names) = partition_by(names, &is_done);
+    // `trash_paths` は Undo の材料で、Redo 側に残す記録では使わない（次の Redo で取り直す）。
+    // Undo 側へ移す記録は `to_undo` が実績から作り直すので、ここでは元パスを仮に置く。
+    let part = |paths: Vec<PathBuf>, names: Vec<String>, tag_changes: Vec<TagKeyChange>| {
+        Box::new(HistoryEntry {
+            meta: entry.meta,
+            record: OperationRecord::Delete {
+                fs: fs.clone(),
+                trash_paths: paths.clone(),
+                paths,
+                names,
+                virtual_trash: None,
+            },
+            tag_changes,
+            tag_spans: None,
+        })
+    };
+    HistoryOutcome::Partial {
+        done: part(done_paths, done_names, Vec::new()),
+        rest: part(rest_paths, rest_names, entry.tag_changes.clone()),
+    }
+}
+
 /// `items` を `is_done`（同順・同数）で済んだ分と残りへ分ける。
 fn partition_by<T: Clone>(items: &[T], is_done: &[bool]) -> (Vec<T>, Vec<T>) {
     let mut done = Vec::new();
@@ -2599,6 +2794,9 @@ fn history_applied_tag_changes(
         HistoryOutcome::Partial { done, .. } | HistoryOutcome::Rewritten { done } => {
             history_tag_changes(&done, undo, undo_info)
         }
+        HistoryOutcome::Reduced { done, .. } => done
+            .map(|done| history_tag_changes(&done, undo, undo_info))
+            .unwrap_or_default(),
         HistoryOutcome::Unchanged => Vec::new(),
     };
     if let Some(info) = undo_info {
@@ -4294,6 +4492,14 @@ impl UndoState {
                         self.reinsert_undo(*rest);
                     }
                     HistoryOutcome::Rewritten { done } => self.redo_stack.push(to_redo(*done)),
+                    HistoryOutcome::Reduced { done, rest } => {
+                        if let Some(done) = done {
+                            self.redo_stack.push(to_redo(*done));
+                        }
+                        if let Some(rest) = rest {
+                            self.reinsert_undo(*rest);
+                        }
+                    }
                 }
             }
             JobHistoryContext::Redo(done) => {
@@ -4318,6 +4524,14 @@ impl UndoState {
                         self.redo_stack.push(*rest);
                     }
                     HistoryOutcome::Rewritten { done } => self.push_undo(to_undo(*done)),
+                    HistoryOutcome::Reduced { done, rest } => {
+                        if let Some(done) = done {
+                            self.push_undo(to_undo(*done));
+                        }
+                        if let Some(rest) = rest {
+                            self.redo_stack.push(*rest);
+                        }
+                    }
                 }
             }
         }
@@ -4712,8 +4926,17 @@ impl UndoController {
                 hwnd,
             ),
             OperationRecord::Delete {
-                fs, trash_paths, ..
-            } => jm.request_restore_items(trash_paths.clone(), fs.clone(), hwnd),
+                fs,
+                names,
+                trash_paths,
+                ..
+            } => {
+                // `restore_trashed` の進捗に実名を出すための表示名。この腕の記録は `subset` が
+                // `paths` / `names` / `trash_paths` を同数で作るので通常は一致し、長さの確認は
+                // 保険（ずれた名前を実名として出さないため）。
+                let trash_names = (names.len() == trash_paths.len()).then(|| names.clone());
+                jm.request_restore_items(trash_paths.clone(), trash_names, fs.clone(), hwnd)
+            }
             // Copy の Undo: 生成した dest 群をごみ箱送り（#560）。
             OperationRecord::Copy { dest_fs, items, .. } => {
                 let dests = dests_of(items);
@@ -5253,6 +5476,205 @@ mod tests {
         assert!(!rec.is_undoable());
     }
 
+    // ─── サーバー側ごみ箱の復元（#2712）の Undo の分け方 ───────────────────────
+
+    fn trash_restorable_fs() -> Arc<dyn FileSystem> {
+        let mock = MockFileSystem::new(vec![]);
+        mock.set_trash_restore_support(true);
+        Arc::new(mock)
+    }
+
+    /// `ids` を削除した記録（`trash == src`、名前は `<id>.txt`）。
+    fn gd_delete_entry(ids: &[&str]) -> HistoryEntry {
+        OperationRecord::Delete {
+            fs: trash_restorable_fs(),
+            paths: ids
+                .iter()
+                .map(|i| PathBuf::from(format!("gdrive://{i}")))
+                .collect(),
+            names: ids.iter().map(|i| format!("{i}.txt")).collect(),
+            trash_paths: ids
+                .iter()
+                .map(|i| PathBuf::from(format!("gdrive://{i}")))
+                .collect(),
+            virtual_trash: None,
+        }
+        .into()
+    }
+
+    /// `restore_trashed` の実績（戻せた分と、ごみ箱にも無い分）。
+    fn gd_restore_info(restored: &[&str], gone: &[&str]) -> TransferUndoInfo {
+        let p = |i: &&str| PathBuf::from(format!("gdrive://{i}"));
+        TransferUndoInfo {
+            items: restored.iter().map(|i| (p(i), p(i))).collect(),
+            trash_gone: gone.iter().map(p).collect(),
+            clean: true,
+            changed_any: !restored.is_empty(),
+            ..Default::default()
+        }
+    }
+
+    /// 記録の `(names)`。`paths` / `trash_paths` と同順同数であることも確かめる。
+    fn gd_names(e: &HistoryEntry) -> Vec<String> {
+        match &e.record {
+            OperationRecord::Delete {
+                paths,
+                names,
+                trash_paths,
+                ..
+            } => {
+                assert_eq!(paths.len(), names.len());
+                assert_eq!(paths, trash_paths);
+                names.clone()
+            }
+            _ => panic!("Delete であること"),
+        }
+    }
+
+    fn names_of(v: &[&str]) -> Vec<String> {
+        v.iter().map(|i| format!("{i}.txt")).collect()
+    }
+
+    /// A は戻り B は一時的な失敗: 戻せた A は Redo 側、B は Undo 側に残る。実績を捨てて全体を
+    /// Undo に戻すと、戻った A が Redo に載らず落ちる。
+    #[test]
+    fn trash_restore_undo_partial_moves_restored_to_redo() {
+        let entry = gd_delete_entry(&["A", "B"]);
+        match split_history_outcome(&entry, true, false, Some(&gd_restore_info(&["A"], &[]))) {
+            HistoryOutcome::Partial { done, rest } => {
+                assert_eq!(gd_names(&done), names_of(&["A"]));
+                assert_eq!(gd_names(&rest), names_of(&["B"]));
+            }
+            _ => panic!("Partial であること"),
+        }
+        // 成功で全件戻れば Whole、何も戻らなければ Unchanged。
+        assert!(matches!(
+            split_history_outcome(&entry, true, true, Some(&gd_restore_info(&["A", "B"], &[]))),
+            HistoryOutcome::Whole
+        ));
+        assert!(matches!(
+            split_history_outcome(&entry, true, false, Some(&gd_restore_info(&[], &[]))),
+            HistoryOutcome::Unchanged
+        ));
+    }
+
+    /// A は戻り B はごみ箱にも無い: A は Redo 側、B は記録から外れる（どちらにも残らない）。
+    #[test]
+    fn trash_restore_undo_drops_gone_items() {
+        let entry = gd_delete_entry(&["A", "B"]);
+        match split_history_outcome(&entry, true, false, Some(&gd_restore_info(&["A"], &["B"]))) {
+            HistoryOutcome::Reduced { done, rest } => {
+                assert_eq!(gd_names(&done.expect("done")), names_of(&["A"]));
+                assert!(rest.is_none());
+            }
+            _ => panic!("Reduced であること"),
+        }
+    }
+
+    /// 全部ごみ箱にも無い: 記録ごと消える。残すと先頭に居座って `Z` が古い履歴へ届かない。
+    #[test]
+    fn trash_restore_undo_all_gone_discards_record() {
+        let entry = gd_delete_entry(&["A", "B"]);
+        assert!(matches!(
+            split_history_outcome(
+                &entry,
+                true,
+                false,
+                Some(&gd_restore_info(&[], &["A", "B"]))
+            ),
+            HistoryOutcome::Reduced {
+                done: None,
+                rest: None
+            }
+        ));
+    }
+
+    /// A は無く B は一時的な失敗: A は捨て、B だけ Undo 側に残して再試行できる。
+    #[test]
+    fn trash_restore_undo_gone_and_failed_keeps_rest() {
+        let entry = gd_delete_entry(&["A", "B"]);
+        match split_history_outcome(&entry, true, false, Some(&gd_restore_info(&[], &["A"]))) {
+            HistoryOutcome::Reduced { done, rest } => {
+                assert!(done.is_none());
+                assert_eq!(gd_names(&rest.expect("rest")), names_of(&["B"]));
+            }
+            _ => panic!("Reduced であること"),
+        }
+    }
+
+    /// `apply_completion` を通して: 全部ごみ箱に無い Undo の完了後、その記録は Undo スタックから
+    /// 消え、下の記録が先頭になる（Redo にも載らない）。`Unchanged` 扱いだと記録が居座って落ちる。
+    #[test]
+    fn trash_restore_undo_all_gone_unblocks_the_stack() {
+        let mut s = UndoState::default();
+        complete_forwards(&mut s, 1);
+        let below = s.undo_stack[0].meta.id;
+        let entry = gd_delete_entry(&["A"]);
+        s.push_undo(entry);
+        let top = s.undo_stack.pop().unwrap();
+        let id = JobId::from_raw(1);
+        s.pending.insert(id, JobHistoryContext::Undo(top));
+
+        s.apply_completion(id, false, Some(gd_restore_info(&[], &["A"])), Vec::new());
+
+        assert_eq!(s.undo_stack.len(), 1);
+        assert_eq!(s.undo_stack.last().unwrap().meta.id, below);
+        assert!(s.redo_stack.is_empty());
+    }
+
+    /// 削除ジョブ（Redo の再削除）の実績: `sent` をごみ箱へ送れた（`trash == src`）。
+    fn gd_redelete_info(sent: &[&str]) -> TransferUndoInfo {
+        let p = |i: &&str| PathBuf::from(format!("gdrive://{i}"));
+        TransferUndoInfo {
+            items: sent.iter().map(|i| (p(i), p(i))).collect(),
+            deleted_paths: sent.iter().map(p).collect(),
+            clean: true,
+            changed_any: !sent.is_empty(),
+            ..Default::default()
+        }
+    }
+
+    /// Redo（再びごみ箱へ）の部分成功・途中キャンセル: 送れた A は Undo 側、B は Redo 側に残る。
+    /// 分けずに全体を Redo へ戻すと、ごみ箱にある A がどの記録にも載らない（PR#2723 レビュー P2）。
+    #[test]
+    fn trash_delete_redo_partial_moves_sent_to_undo() {
+        let entry = gd_delete_entry(&["A", "B"]);
+        match split_history_outcome(&entry, false, false, Some(&gd_redelete_info(&["A"]))) {
+            HistoryOutcome::Partial { done, rest } => {
+                assert_eq!(gd_names(&done), names_of(&["A"]));
+                assert_eq!(gd_names(&rest), names_of(&["B"]));
+            }
+            _ => panic!("Partial であること"),
+        }
+        // 全件送れれば Whole、何も送れなければ Unchanged。
+        assert!(matches!(
+            split_history_outcome(&entry, false, true, Some(&gd_redelete_info(&["A", "B"]))),
+            HistoryOutcome::Whole
+        ));
+        assert!(matches!(
+            split_history_outcome(&entry, false, false, Some(&gd_redelete_info(&[]))),
+            HistoryOutcome::Unchanged
+        ));
+    }
+
+    /// `apply_completion` を通して: A だけ送れて失敗した Redo の後、Undo の先頭は A だけの Delete
+    /// （`trash_paths` も A）で、Redo には B だけが残る。直後の `Z` が A を戻せる。
+    #[test]
+    fn trash_delete_redo_partial_keeps_sent_item_undoable() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending
+            .insert(id, JobHistoryContext::Redo(gd_delete_entry(&["A", "B"])));
+
+        s.apply_completion(id, false, Some(gd_redelete_info(&["A"])), Vec::new());
+
+        let top = s.undo_stack.last().expect("A の記録が Undo に載る");
+        assert_eq!(gd_names(top), names_of(&["A"]));
+        assert!(top.record.is_undoable());
+        assert_eq!(s.redo_stack.len(), 1);
+        assert_eq!(gd_names(&s.redo_stack[0]), names_of(&["B"]));
+    }
+
     // ─── #935 一括リネーム Undo ──────────────────────────────────────────────
 
     /// `old1.txt -> new1.txt` / `old2.txt -> new2.txt` の実績を持つ一括リネームレコード。
@@ -5361,6 +5783,7 @@ mod tests {
     fn renamed_info(n: u32, clean: bool) -> TransferUndoInfo {
         TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: (1..=n)
@@ -6237,6 +6660,7 @@ mod tests {
         let deleted: Vec<&str> = captured.iter().map(|(src, _)| *src).collect();
         TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: captured
@@ -6264,6 +6688,7 @@ mod tests {
     fn delete_info_without_material(deleted: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -6306,6 +6731,50 @@ mod tests {
             other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
         }
         assert!(rec.is_undoable());
+    }
+
+    /// シェルを持たず `supports_trash_restore` を宣言する FS（Google Drive, #2712）の削除は、
+    /// 捕捉したサーバー側ごみ箱のパス（`trash == src`）を載せた可逆 Delete になる。判定を
+    /// シェル限定に戻すと `trash_paths` が空になり落ちる。
+    #[test]
+    fn delete_on_trash_restorable_remote_is_undoable() {
+        let mock = MockFileSystem::new(vec![]);
+        mock.set_trash_restore_support(true);
+        assert!(mock.as_shell_actionable().is_none());
+        let fs: Arc<dyn FileSystem> = Arc::new(mock);
+        let pd = PendingDelete {
+            fs: Some(fs),
+            paths: vec![PathBuf::from("gdrive://A")],
+            names: vec!["a.txt".to_string()],
+        };
+        let rec = build_delete_record(pd, Some(delete_info(&[("gdrive://A", "gdrive://A")])));
+        match &rec {
+            OperationRecord::Delete { trash_paths, .. } => {
+                assert_eq!(trash_paths, &vec![trash("gdrive://A")]);
+            }
+            other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
+        }
+        assert!(rec.is_undoable());
+    }
+
+    /// 対照: シェルも `supports_trash_restore` も無い FS（その他のクラウド）は、同じ材料が
+    /// 来ても `trash_paths` を載せず Undo 不可のまま。
+    #[test]
+    fn delete_on_plain_remote_stays_not_undoable() {
+        let mock = MockFileSystem::new(vec![]);
+        assert!(mock.as_shell_actionable().is_none());
+        let fs: Arc<dyn FileSystem> = Arc::new(mock);
+        let pd = PendingDelete {
+            fs: Some(fs),
+            paths: vec![PathBuf::from("gdrive://A")],
+            names: vec!["a.txt".to_string()],
+        };
+        let rec = build_delete_record(pd, Some(delete_info(&[("gdrive://A", "gdrive://A")])));
+        match &rec {
+            OperationRecord::Delete { trash_paths, .. } => assert!(trash_paths.is_empty()),
+            other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
+        }
+        assert!(!rec.is_undoable());
     }
 
     /// **部分的にしか消えなかった削除は、消えた分だけを可逆に記録する**（#1764）。
@@ -6476,6 +6945,7 @@ mod tests {
         // グループ 1（ローカル）は消せた。グループ 2（クラウド）で失敗＝ジョブは Err。
         let info = TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -6535,6 +7005,7 @@ mod tests {
         // グループ 1（クラウド）は消せたが捕捉非対応で実績は空。グループ 2 で失敗。
         let info = TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -6631,6 +7102,7 @@ mod tests {
         );
         let info = TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -6696,6 +7168,7 @@ mod tests {
         s.pending.insert(id, JobHistoryContext::Redo(stale.into()));
         let fresh = TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -6748,6 +7221,7 @@ mod tests {
         );
         let info = TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -6887,6 +7361,7 @@ mod tests {
 
         let changed_any = |changed_any: bool| TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -6965,6 +7440,7 @@ mod tests {
             true,
             Some(TransferUndoInfo {
                 virtual_trash_fs: None,
+                trash_gone: Vec::new(),
                 virtual_trashed: Vec::new(),
                 links: Default::default(),
                 items: vec![(
@@ -7051,6 +7527,7 @@ mod tests {
     fn restore_info(restored_any: bool) -> TransferUndoInfo {
         TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: Vec::new(),
@@ -7235,6 +7712,7 @@ mod tests {
     fn clean_info() -> TransferUndoInfo {
         TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -8351,6 +8829,7 @@ mod tests {
     fn overwrite_info() -> TransferUndoInfo {
         TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -8483,6 +8962,7 @@ mod tests {
         let local_dest: Arc<dyn FileSystem> = local_fs();
         let info = TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -9322,6 +9802,7 @@ mod tests {
     fn create_dirs_undo_info(roots: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             // 先頭の根は項目 `a\x` に属し、残りは根自身をキーにする（`(項目のキー, 根)`）。
@@ -9523,6 +10004,7 @@ mod tests {
         // 実績は b だけ（a は異常名などで作れなかった）。
         let undo_info = TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(
@@ -10573,6 +11055,7 @@ mod tests {
     fn link_undo_info(items: Vec<(&str, &str)>, clean: bool, overwrote: bool) -> TransferUndoInfo {
         TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: items
@@ -13831,6 +14314,7 @@ mod tests {
     fn applied_info(paths: &[&str]) -> TransferUndoInfo {
         TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: paths
@@ -14130,6 +14614,7 @@ mod tests {
     fn created_info(created: &str) -> TransferUndoInfo {
         TransferUndoInfo {
             virtual_trash_fs: None,
+            trash_gone: Vec::new(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
             items: vec![(PathBuf::from("C:\\dir"), PathBuf::from(created))],
@@ -14187,6 +14672,7 @@ mod tests {
             },
             Some(TransferUndoInfo {
                 virtual_trash_fs: None,
+                trash_gone: Vec::new(),
                 virtual_trashed: Vec::new(),
                 links: Default::default(),
                 items: vec![(PathBuf::from("box://0"), PathBuf::from("box://12345"))],
@@ -14344,6 +14830,7 @@ mod tests {
                 .map(|(s, t)| (PathBuf::from(s), PathBuf::from(t)))
                 .collect(),
             virtual_trash_fs: Some(crate::application::job_manager::SourceFs(local)),
+            trash_gone: Vec::new(),
             deleted_paths: virtual_trashed
                 .iter()
                 .map(|(s, _)| PathBuf::from(s))

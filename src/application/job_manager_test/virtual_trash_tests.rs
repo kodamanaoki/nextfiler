@@ -4,7 +4,7 @@
 //! 一時ディレクトリの実ローカル FS。退避先を実物にするのは、器・マニフェスト・掃除が実際に
 //! ディスクへ何を残すかを測りたいから（モックの書き込み記録では「消えたか」が見えない）。
 
-use super::super::jobs::{DeleteJob, FileJob, JobContext};
+use super::super::jobs::{DeleteJob, FileJob, JobContext, RestoreItemsJob};
 use super::super::virtual_trash_jobs::RestoreVirtualTrashJob;
 use crate::application::job_manager::TransferUndoInfo;
 use crate::domain::error::AppError;
@@ -900,4 +900,86 @@ fn discard_accepts_entry_dirs() {
     let (res, _) = run(discard_job(&root, vec![e1.clone(), e2.clone()]));
     res.unwrap();
     assert!(!e1.exists() && !e2.exists());
+}
+
+// ─── サーバー側ごみ箱の復元（#2712）────────────────────────────────────────────
+
+/// シェルを持たず `supports_trash_restore` を宣言する FS（Google Drive 相当）の Delete の Undo は
+/// `restore_trashed` を `paths` と `names` のまま 1 回呼ぶ。ジョブがシェル限定のままだと
+/// 「未対応」で落ち、`names` を捨てると記録が合わず落ちる。
+#[test]
+fn restore_items_job_uses_trash_restore_without_shell() {
+    let mock = Arc::new(MockFileSystem::new(vec![]));
+    mock.set_trash_restore_support(true);
+    assert!(mock.as_shell_actionable().is_none());
+    let paths = vec![PathBuf::from("gdrive://A"), PathBuf::from("gdrive://B")];
+    let names = vec!["a.txt".to_string(), "b.txt".to_string()];
+    let (res, info) = run(RestoreItemsJob {
+        paths: paths.clone(),
+        names: Some(names.clone()),
+        fs: mock.clone(),
+        hwnd: None,
+    });
+    res.expect("trash restore should succeed");
+    let info = info.expect("実績を載せる");
+    assert_eq!(
+        info.items,
+        paths
+            .iter()
+            .map(|p| (p.clone(), p.clone()))
+            .collect::<Vec<_>>()
+    );
+    assert!(info.trash_gone.is_empty());
+    assert!(info.changed_any);
+    let calls: Vec<_> = mock
+        .get_calls()
+        .into_iter()
+        .filter(|c| matches!(c, CallLog::RestoreTrashed(..)))
+        .collect();
+    assert_eq!(calls.len(), 1, "restore_trashed は 1 回");
+    assert!(matches!(
+        &calls[0],
+        CallLog::RestoreTrashed(p, n) if p == &paths && n.as_ref() == Some(&names)
+    ));
+}
+
+/// シェルも `supports_trash_restore` も無い FS では未対応エラーで、何も呼ばない。
+#[test]
+fn restore_items_job_rejects_fs_without_any_restore() {
+    let mock = Arc::new(MockFileSystem::new(vec![]));
+    let (res, _info) = run(RestoreItemsJob {
+        paths: vec![PathBuf::from("/r/a.txt")],
+        names: None,
+        fs: mock.clone(),
+        hwnd: None,
+    });
+    assert!(res.is_err());
+    assert!(
+        !mock
+            .get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::RestoreTrashed(..)))
+    );
+}
+
+/// ごみ箱にも無い項目は `trash_gone` に載り、戻せた項目だけ `items` に載る。ジョブはエラーで
+/// 返る（トースト用）。実績を載せない・`gone` を `items` に混ぜる、で落ちる。
+#[test]
+fn restore_items_job_reports_gone_items() {
+    let mock = Arc::new(MockFileSystem::new(vec![]));
+    mock.set_trash_restore_support(true);
+    mock.set_trash_restore_gone(vec![PathBuf::from("gdrive://B")]);
+    let (res, info) = run(RestoreItemsJob {
+        paths: vec![PathBuf::from("gdrive://A"), PathBuf::from("gdrive://B")],
+        names: None,
+        fs: mock.clone(),
+        hwnd: None,
+    });
+    assert!(matches!(res, Err(AppError::PathNotFound(_))));
+    let info = info.expect("失敗でも実績を載せる");
+    assert_eq!(
+        info.items,
+        vec![(PathBuf::from("gdrive://A"), PathBuf::from("gdrive://A"))]
+    );
+    assert_eq!(info.trash_gone, vec![PathBuf::from("gdrive://B")]);
 }

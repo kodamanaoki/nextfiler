@@ -838,6 +838,12 @@ fn test_does_not_declare_permanent_delete() {
     assert!(!BoxProvider::create().deletes_permanently());
 }
 
+/// Box は trash 行きだが `trash == src` で戻せる保証が無いので、復元可能なごみ箱送りは宣言しない（#2712）。
+#[test]
+fn test_does_not_declare_restorable_trash() {
+    assert!(!BoxProvider::create().trashes_restorably());
+}
+
 // ─── 同一アカウント内 copy/move の衝突解決（#1153）──────────────────────────
 //
 // `supports_native_transfer()` が既定 `true` のため、この経路は共通層の

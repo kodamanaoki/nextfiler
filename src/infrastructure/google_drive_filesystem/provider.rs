@@ -105,6 +105,30 @@ pub(crate) async fn check_drive_response(
     .await
 }
 
+/// `PATCH /files/{id}` で `trashed` を切り替える（#2712）。ID は trash で変わらないので、
+/// ごみ箱送りも復元も同じ ID を指す。
+async fn set_trashed(http: &CloudHttp<'_>, path: &Path, trashed: bool) -> Result<(), AppError> {
+    let resp = http
+        .client
+        .patch(format!("{}/files/{}", http.base_url, extract_file_id(path)))
+        .bearer_auth(http.token)
+        .json(&serde_json::json!({ "trashed": trashed }))
+        .send()
+        .await
+        .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+    // untrash の 404 だけ `PathNotFound` へ写す（ごみ箱からも消えた＝もう戻せない。Undo が
+    // 履歴を塞がないよう呼び出し側が見分ける。#2712）。trash 側の 404 は従来どおり
+    // `check_drive_response` のエラー（削除の部分失敗の扱いを変えないため）。
+    if !trashed && resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(AppError::PathNotFound(format!(
+            "gdrive://{}",
+            extract_file_id(path)
+        )));
+    }
+    check_drive_response(resp, if trashed { "trash" } else { "untrash" }).await?;
+    Ok(())
+}
+
 /// 受け取ったパスから Google Drive の file_id を取り出す。
 ///
 /// 一覧アイテムの `FileItem.path` は `gdrive://{id}` 形式（仮想パス）で生成されるため、
@@ -622,9 +646,30 @@ impl CloudProvider for GoogleDriveProvider {
         Ok(())
     }
 
-    /// `DELETE /files/{id}` は trash を経由せず完全に削除する（#862）。
+    /// `DELETE /files/{id}` は trash を経由せず完全に削除する（#862）。`delete_one` は完全削除用で、
+    /// 通常削除は `trash_one`（#2712）。
     fn deletes_permanently(&self) -> bool {
         true
+    }
+
+    fn trashes_restorably(&self) -> bool {
+        true
+    }
+
+    async fn trash_one<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        path: &'a Path,
+    ) -> Result<(), AppError> {
+        set_trashed(http, path, true).await
+    }
+
+    async fn untrash_one<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        path: &'a Path,
+    ) -> Result<(), AppError> {
+        set_trashed(http, path, false).await
     }
 
     // `remove_empty_dir`（#2029）は実装しない。この API の削除は配下ごと消すので

@@ -331,6 +331,11 @@ UI スレッドを待たせないこと。
   チェックサムファイルのように「作ったものだけを自分の物として後始末する」処理が成り立たない。
 - `supports_permanent_delete()`（#862、既定 `false`）— ごみ箱を経由しない恒久削除を保証できるか。
   通常の削除がサーバー側のごみ箱送りになる FS は `false` のままにする。
+- `supports_trash_restore()` / `restore_trashed(paths, names, ..)`（#2712、既定 `false` / 未対応エラー）—
+  通常削除でサーバー側ごみ箱へ送った項目を Undo で元へ戻せるか。宣言してよいのは、ごみ箱送りで識別子が
+  変わらず `trash == src` のまま復元できる FS だけ（Google Drive のみ。Box / Dropbox は識別子が変わる
+  か復元 API を持たないので偽）。宣言した FS は `delete_items` が `trash == src` の `TrashedItem` を返し、
+  `restore_trashed` で戻す。完全削除（`delete_items_permanently`）はこの経路に乗せない。
   `can_move_to_trash(path)`（#1706、既定は真）は**項目ごと**の宣言で、ローカルでは名前の形
   （末尾ピリオド / スペース・裸の予約デバイス名）でごみ箱へ送れない項目を偽にする。
 - `native_move_rewrites_data(srcs, dest)`（#2621、既定 `false`）— ネイティブ move が実質

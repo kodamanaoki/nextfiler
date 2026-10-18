@@ -205,7 +205,7 @@ provider 固有点の最小インターフェース。provider は「1 ページ
 | 必須のポリシー | `item_name` / `duplicate_parent` | **既定実装の無い必須メソッド**（`rest_cloud_filesystem.rs`。階層パス系の Dropbox も自前で実装する）。`item_name` は進捗表示名かつ `find_existing` へ渡す衝突検出のキー。`duplicate_parent` は複製先フォルダー（階層パスは `src.parent()`、フラット id は `dest_dir`） |
 | ポリシー hook（既定あり） | `finalize_listing` / `requires_create_before_write` / `copies_folders` / `set_attributes` / `resolve_existing` / `resolve_virtual_path` | 既定値は Dropbox 系（＝階層パスの挙動）。フラット id 系は override する。`copies_folders` は `copy_one` がフォルダーを受け付けるかで、偽なら共通層が階層再現へ置き換える（#1844。下記） |
 | 同一性・衝突 | `name_equivalence()` / `is_same_item(a, b)` | `name_equivalence` は既定 `IgnoreCase`（Box `IgnoreCaseAndAccents`・Google Drive `Exact`。下記「名前の同一性」）。`is_same_item`（#1153）は既定がパスの一致で、「同じフォルダーへの転送」で宛先に見つかった同名項目が転送元自身でないかの判定に使う。スキーム付きと裸 id が混在するフラット id 系（Box / Google Drive）が override する |
-| 削除の性質 | `deletes_permanently()` / `remove_empty_dir` | `deletes_permanently`（#862）は既定 `false` で、`true` を返すのは Google Drive だけ（`WritableFileSystem::supports_permanent_delete` としてそのまま UI へ伝わる）。`remove_empty_dir`（#2029）は既定「持たない」で、実装するのは Box だけ（`recursive=true` を付けない `DELETE /folders/{id}`） |
+| 削除の性質 | `deletes_permanently()` / `trashes_restorably()` / `trash_one` / `untrash_one` / `remove_empty_dir` | `deletes_permanently`（#862）は既定 `false` で、`true` を返すのは Google Drive だけ（`WritableFileSystem::supports_permanent_delete` としてそのまま UI へ伝わる）。`trashes_restorably`（#2712）は既定 `false` で、**`true` を返すのも Google Drive だけ**。真なら `delete_items`（通常削除）が `delete_one` ではなく `trash_one`（`PATCH {trashed: true}`。ID は変わらない）を呼び、`WritableFileSystem::supports_trash_restore` / `restore_trashed`（= `untrash_one`、`{trashed: false}`）で Undo できる。`trash_one` / `untrash_one` は宣言と対で実装する（既定は `Err(Unsupported)`）。完全削除（`delete_items_permanently`）と上書き・書き出し後始末の `delete_one` は宣言にかかわらず完全削除のまま。`remove_empty_dir`（#2029）は既定「持たない」で、実装するのは Box だけ（`recursive=true` を付けない `DELETE /folders/{id}`） |
 | 排他的作成 | `supports_exclusive_create()` | 既定 `false`。`create_file` が既存の実体を変えないと保証できるときだけ `true`（#2627）。3 provider とも `true`（Dropbox は `strict_conflict: true` で 409 `path/conflict`、Box は 409 `item_name_in_use`、Google Drive は同名でも別 id の実体を作る）。実測は #2627 |
 | 検索（#1301） | `supports_search(base, query)` / `search_page(http, base, query, cursor)` | 既定は `false` / 未実装エラー。真を返す provider は `RestCloudFileSystem` の `as_searchable()` 経由でサーバーサイド検索を引き受ける。詳細は [search_backends.md](search_backends.md) |
 | 書き出し（#1874） | `export_plan(name, subkind)` / `open_export` | 既定は変換しない（`None`）/ `Err`。**対で実装する**。実装するのは Google Drive だけ（ネイティブ形式を変換して持ち出す） |
@@ -250,7 +250,7 @@ override しない。したがって**同一アカウント内**の copy/move �
 
 | ユーザーの選択 | 実際の動き |
 |---------------|-----------|
-| 上書き | **①一時名（`foo.txt.nextfiler-replacing`）で転送 → ②置けたことを確認 → ③既存を `delete_one` → ④目的の名前へ `rename`（出所の更新日時を同じ要求に載せる。#1835 / #1845）** の 4 手。3 provider とも Graph の `@microsoft.graph.conflictBehavior=replace` に相当する指定を持たないための遠回りだが、**既存を消すのは転送が成功してから**でなければならない（下記）。削除は Dropbox / Box が trash 行き（復元可）、Google Drive は完全削除（#862） |
+| 上書き | **①一時名（`foo.txt.nextfiler-replacing`）で転送 → ②置けたことを確認 → ③既存を `delete_one` → ④目的の名前へ `rename`（出所の更新日時を同じ要求に載せる。#1835 / #1845）** の 4 手。3 provider とも Graph の `@microsoft.graph.conflictBehavior=replace` に相当する指定を持たないための遠回りだが、**既存を消すのは転送が成功してから**でなければならない（下記）。削除は Dropbox / Box が trash 行き（復元可）、Google Drive は `delete_one` による完全削除（#862。通常削除の trash 送り〔#2712〕は通らない） |
 | 上書き（フォルダー同士） | 投げる前に `AppError::OverwriteUnsupported`。既存フォルダーを中身ごと消すことになり、Explorer やクロス FS コピーの「マージして中のファイルごとに尋ねる」と結果が別物になるため（#1102 / #1124 と同じ判断） |
 | スキップ | その項目を飛ばす（1 リクエストも投げない） |
 | 両方残す | `application::unique_name::resolve_duplicate_name`（`foo.txt` → `foo~1.txt`）で決めた名前を `copy_one` / `move_one` の `new_name` に載せる。空き名の判定は宛先フォルダーを 1 度だけ列挙して行い、同一性は `provider.name_equivalence()` に従う（`rest_cloud_filesystem.rs` の `keep_both_name` / `replacement_name` / `taken_names`。Dropbox は `IgnoreCase`、Box は `IgnoreCaseAndAccents`、Google Drive は `Exact`） |
@@ -258,7 +258,7 @@ override しない。したがって**同一アカウント内**の copy/move �
 
 **上書きで既存を消す順序**は「転送が成功してから」で固定する。先に消すと、転送が認証切れ・通信
 障害・quota で落ちたときに既存だけが失われる——上書きの承認は「転送に失敗したら消えてよい」の承認
-ではない。とくに Google Drive の削除は trash を経由しないので取り返しがつかない。この順序なら途中の
+ではない。とくに Google Drive の `delete_one` は trash を経由しない完全削除なので取り返しがつかない。この順序なら途中の
 どの段階で失敗しても実体は残る（削除に失敗すれば新旧 2 つ、改名に失敗すれば新しい実体が一時名の
 まま）。一時名から実体を引き直すのは、`copy_one` / `move_one` が生成物のパス / id を返さず、フラット
 id 系では合成もできないため。

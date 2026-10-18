@@ -164,7 +164,7 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 | --- | :---: | --- |
 | ローカル | ○ | `FOF_ALLOWUNDO` を外して削除する |
 | WebDAV / SFTP / FTP | ○ | プロトコルにごみ箱の概念が無く、削除は常に恒久 |
-| Google Drive | ○ | `DELETE /files/{id}` は trash をバイパスする |
+| Google Drive | ○ | 完全削除は `DELETE /files/{id}`（trash をバイパスする）。通常削除は Drive のごみ箱（`trashed`。#2712） |
 | OneDrive / SharePoint | × | `DELETE driveItem` は recycle bin 行き |
 | Box | × | `DELETE /files\|folders/{id}` は trash 行き |
 | Dropbox | × | `files/delete_v2` は trash 行き |
@@ -187,7 +187,7 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 | WebDAV（Nextcloud / ownCloud を除く）/ SFTP / FTP / S3 | 仮想ごみ箱へ退避 | ○ |
 | Nextcloud / ownCloud（WebDAV） | サーバー側のごみ箱 | × |
 | OneDrive / SharePoint / Box / Dropbox / Seafile | サーバー側のごみ箱 | × |
-| Google Drive | 恒久削除 | × |
+| Google Drive | Drive のごみ箱（`PATCH /files/{id}` `{"trashed": true}`。#2712） | ○（`{"trashed": false}` で戻す。仮想ごみ箱は使わない） |
 
 完全削除（`Shift+Delete`）は仮想ごみ箱を通らず、常に恒久削除です。退避には合計サイズの上限
 （`virtual_trash_max_mb`、既定 1024 MiB）があり、超えると何も消さずに `Shift+Delete` を案内します。

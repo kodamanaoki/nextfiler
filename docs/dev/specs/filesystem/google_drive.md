@@ -36,7 +36,8 @@ pub type GoogleDriveFileSystem = RestCloudFileSystem<GoogleDriveProvider>;
 `resolve_existing` / `name_equivalence` / `is_same_item` などのポリシー hook である。
 Google Drive 固有の hook には、ほかに次がある（網羅は `CloudProvider` トレイトの定義を正典とする）:
 
-- `deletes_permanently`: 削除が trash を経由しない（`true`、#862）。
+- `deletes_permanently`: `delete_one`（完全削除）が trash を経由しない（`true`、#862）。
+- `trashes_restorably` / `trash_one` / `untrash_one`: 通常削除を Drive のごみ箱へ送り（`PATCH /files/{id}` `{"trashed": true}`）、`{"trashed": false}` で戻す（`true`、#2712）。ID は変わらない。
 - `export_plan` / `open_export`: ネイティブ形式の書き出し（5.3.1）。
 - `resolve_virtual_path`: ルートの綴りを `("root", "Google Drive")` へ揃え、各セグメントの所在を補完する。
 - `supports_exclusive_create`: `true`（5.1、#2627）。
@@ -321,7 +322,7 @@ id からは分からず、その id を渡してくる側（タブの復元・�
 | 書き出し | `open_export` | ✅ 実装済 | `GET /files/{id}/export?mimeType=...`（5.3.1, #1874）。ネイティブ形式を docx / xlsx / pptx / png 等へ変換して持ち出す（形式は設定で選べる, #1885）。**コピーと外部への D&D／貼り付けだけが通る** |
 | アップロード | `open_write` | ✅ 実装済 | `PATCH /upload/.../files/{id}` (media / resumable) |
 | リネーム | `rename` | ✅ 実装済 | `PATCH /files/{id}` `{ "name", "modifiedTime" }`（#1845。`name` だけの PATCH は更新日時を現在時刻へ進めるため、直前の値を同じ要求へ載せる） |
-| 削除 | `delete_items` | ✅ 実装済 | `DELETE /files/{id}` |
+| 削除 | `delete_items` / `delete_items_permanently` | ✅ 実装済 | 通常削除は `PATCH /files/{id}` `{ "trashed": true }`（Drive のごみ箱。ID は変わらない。#2712）、完全削除（`Shift+Delete`）は `DELETE /files/{id}`（ごみ箱を経由しない・#862）。**Undo（`Z`）は `restore_trashed` が `{ "trashed": false }` で元へ戻し、Redo（`Y`）は再びごみ箱へ送る。** 取り消しの前に Drive のごみ箱から完全に消された項目は戻せずエラーになる（untrash の 404 を `PathNotFound` に写し、その項目は記録から外れて履歴を塞がない。Drive 側のごみ箱は 30 日で空になる）。仮想ごみ箱（#1434）は使わない。上書きの `delete_one` と書き出し後始末は従来どおり完全削除 |
 | コピー | `copy_items` | ✅ 実装済 | ファイルは `POST /files/{id}/copy`、フォルダーは階層再現（5.5.1, #1844） |
 | 移動 | `move_items` | ✅ 実装済 | `PATCH /files/{id}?addParents=...&removeParents=...` |
 | 複製 | `duplicate_item` | ✅ 実装済 | コピーと同じ `copy_item` を通る（フォルダーは階層再現） |
@@ -474,7 +475,9 @@ GET /files/{id}/export?mimeType={書き出す形式}
 
 **変換した項目は `ItemOutcomeKind::Converted` として返す**（`copy_one_item`）。書き出した `.docx` は
 Drive のネイティブ文書と同一物ではなく、コメント・変更履歴・共同編集の状態が落ちる。`Copied` を
-返すと `MoveJob` が出所を削除し、それらは復元できない（Drive の削除はごみ箱を経由しない）。
+返すと `MoveJob` が出所を削除し、それらは変換後の書き出しでは復元できない（出所の削除は Drive のごみ箱行き〔#2712〕なので、Web のごみ箱からは戻せる。Drive のごみ箱は
+容量に数えられ最大 30 日残る——ローカルの FS 跨ぎ移動の出所がシェルのごみ箱へ行くのと同じ扱い。
+フォルダー同期のミラーの余剰削除も同じく Drive のごみ箱行きになる）。
 
 **`CopiedPartial` には畳まない**（PR#1884 レビュー P2）。あちらは Move の出所削除を抑えると同時に
 **宛先を Undo の記録から落とす**ので、安全に取り消せる Copy まで取り消せなくなる。抑止したいのは
@@ -558,7 +561,7 @@ POST /files/{folderId}/copy
 - **自分の配下へコピーしても終わる。** この操作で作った器を控えて列挙から外す——外さないと、
   配下を列挙した時点でさっき作った複製が現れて際限なくフォルダーが増え続ける。フラット id 系では
   パスの包含関係を持てないので、入口で弾く形（S3）は採れない。
-- 途中で失敗しても巻き戻さない（作った器と運べたぶんは残す）。**この FS の削除は trash を
+- 途中で失敗しても巻き戻さない（作った器と運べたぶんは残す）。**この FS の完全削除（`delete_one`）は trash を
   経由しない**ので、後始末のつもりの削除が取り返しのつかない消失になる。
 - **移動は無関係。** 親の付け替え PATCH（5.6）はフォルダーにも効く。
 
@@ -585,8 +588,8 @@ Google Drive は親を `parents` 配列で管理するため、移動は親の�
   黙って同名が 2 つできる。
 - **上書き**: `files/copy` に replace 相当の指定が無いので、**①一時名で転送 → ②name 検索で置けた
   ことを確認 → ③既存 id を `DELETE /files/{id}` → ④`PATCH` で目的の名前へ改名**の 4 手で行う。
-  **消すのは転送が成功してから**——**この削除は trash を経由しない**（`deletes_permanently` = `true`,
-  #862）ので、先に消すと転送の失敗が取り返しのつかない消失になる。
+  **消すのは転送が成功してから**——**この削除（`delete_one`）は完全削除で trash を経由しない**（`deletes_permanently` = `true`,
+  #862。通常削除の trash 送り〔#2712〕は通らない）ので、先に消すと転送の失敗が取り返しのつかない消失になる。
 - **フォルダー同士の上書き**: 投げる前に `AppError::OverwriteUnsupported`（既存フォルダーを中身ごと
   消すことになるため）。
 - **両方残す**: `resolve_duplicate_name`（`foo.txt` → `foo~1.txt`）。空き名は宛先フォルダーの列挙で判定。
@@ -657,4 +660,5 @@ UI の扱いが異なるものは専用バリアントへ落とす（下表）�
 | コピー（ファイル） | POST | `/files/{id}/copy` | body: `{parents, name?, modifiedTime?}` |
 | コピー（フォルダー） | POST + GET | `/files` ＋ `/files?q=…` | `files.copy` が 403 `cannotCopyFile` なので階層再現（5.5.1） |
 | 移動 | PATCH | `/files/{id}` | `addParents`, `removeParents` |
-| 削除 | DELETE | `/files/{id}` | — |
+| 削除（完全削除） | DELETE | `/files/{id}` | — |
+| 削除（ごみ箱へ送る／戻す。#2712） | PATCH | `/files/{id}` | body: `{trashed: true}` ／ `{trashed: false}` |
