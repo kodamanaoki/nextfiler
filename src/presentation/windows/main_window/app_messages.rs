@@ -1826,6 +1826,9 @@ pub unsafe fn handle(
                 ),
             );
         }
+        // 永続操作ログ（#1449）の保持件数。以後の記録から効く。
+        crate::infrastructure::operation_log_repository::OperationLogWriter::global()
+            .set_max_entries(config.operation_log_max_entries());
 
         // ネットワーク到達性プローブの予算（#1376）の反映。列挙のたびに読まれるので、以後の
         // ナビゲーションから効く。

@@ -222,8 +222,6 @@ impl FileOperationController {
             transfer_report,
             subjects,
         } = payload;
-        // #1449: 永続操作ログへの記録は後続で足す。
-        let _ = &subjects;
 
         // 結果データを専用の `AppMessage` バリアントで運ぶジョブ（`CompletionRoute::Dedicated`）は
         // 汎用の進捗ダイアログ・processing カウント・`refresh_ui_after_op`
@@ -450,6 +448,12 @@ impl FileOperationController {
         // 間に合う。Undo 文脈（pending）を読むので、それを消費する履歴の解決より前に置く。
         Self::retarget_rename_cursor(state, job_id, transfer_undo.as_ref());
 
+        // 永続操作ログ（#1449）の出どころ（通常 / 取り消し / やり直し）。Undo 文脈は次の
+        // `handle_completion` が取り除くので、その前に読む。
+        let log_origin = crate::presentation::components::operation_log::origin_of(
+            state.ui.undo.pending.get(&job_id),
+        );
+
         // Undo 履歴の解決（#541, #560）。前向き/Undo/Redo のスタック移動に加え、copy/move は
         // `transfer_undo`（実際に作られた宛先）から可逆なら Copy/Move レコードを、不可逆なら
         // Opaque を記録し、全操作の厳密逆順を保つ。
@@ -467,13 +471,18 @@ impl FileOperationController {
             Some(e) => Err(e),
             None => result.as_ref().map(|_| ()),
         };
-        state.ui.job_history.push(Self::completed_job_record(
-            job_id,
-            op_type,
-            label,
-            effective,
-            transfer_report.as_ref(),
-        ));
+        let completed =
+            Self::completed_job_record(job_id, op_type, label, effective, transfer_report.as_ref());
+        // 永続操作ログ（#1449）へ。セッション内履歴と同じ材料に、ジョブが宣言した対象と出どころを
+        // 足す。対象を宣言しないジョブ（読むだけのもの）は載せない。**記録点はここ 1 か所**
+        // （`tests/operation_log_record_point_test.rs`）。書き込みは専用スレッドで、ここは投函だけ。
+        if let Some(subjects) = subjects {
+            crate::infrastructure::operation_log_repository::OperationLogWriter::global()
+                .record_configured(crate::presentation::components::operation_log::entry_from(
+                    &completed, log_origin, subjects,
+                ));
+        }
+        state.ui.job_history.push(completed);
         StatusUiController::update_status_bar(state);
 
         // 運ばれなかった項目の一覧（#1904）をこの後に出すなら、**同じことを言うモーダルを

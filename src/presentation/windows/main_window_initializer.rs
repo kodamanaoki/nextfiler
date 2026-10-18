@@ -695,6 +695,9 @@ impl MainWindowInitializer {
                 state.services.file_system.clone(),
             ),
         );
+        // 永続操作ログ（#1449）の保持件数も同じく起動時に 1 回。以後は `on_settings_changed`。
+        crate::infrastructure::operation_log_repository::OperationLogWriter::global()
+            .set_max_entries(startup_config.operation_log_max_entries());
 
         if let Ok(ab) = address_bar {
             // 履歴・登録フォルダーの投入は OmnibarController に集約（#42: コマンドモード終了時の

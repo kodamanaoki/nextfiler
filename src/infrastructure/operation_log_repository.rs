@@ -14,6 +14,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use crate::application::operation_log::OperationLogEntry;
@@ -47,7 +48,7 @@ impl OperationLogRepository {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
             Err(e) => {
-                log::warn!("操作ログを読めません: {e}");
+                log::warn!("failed to read the operation log: {e}");
                 return Vec::new();
             }
         };
@@ -60,7 +61,7 @@ impl OperationLogRepository {
             }
         }
         if skipped > 0 {
-            log::warn!("操作ログの解釈できない行を {skipped} 件飛ばしました");
+            log::warn!("skipped {skipped} unparsable operation log lines");
         }
         entries
     }
@@ -115,11 +116,14 @@ enum Command {
     },
 }
 
-/// 書き込みスレッドへの窓口。UI からの入口は [`record`](Self::record) と
+/// 書き込みスレッドへの窓口。UI からの入口は [`record_configured`](Self::record_configured) と
 /// [`snapshot`](Self::snapshot) の 2 つ。
 pub struct OperationLogWriter {
     tx: mpsc::Sender<Command>,
     repo: OperationLogRepository,
+    /// 保持件数（`AppConfig::operation_log_max_entries`）。窓ごとの状態に持たず、起動時と設定の
+    /// 反映時にここへ流し込む（並列実行・仮想ごみ箱の方針を `JobManager` へ流すのと同じ 2 か所）。
+    max_entries: AtomicUsize,
 }
 
 impl OperationLogWriter {
@@ -137,7 +141,7 @@ impl OperationLogWriter {
                             match worker_repo.append(&entry) {
                                 Ok(()) => *n += 1,
                                 Err(e) => {
-                                    log::warn!("操作ログへ追記できません: {e}");
+                                    log::warn!("failed to append to the operation log: {e}");
                                     continue;
                                 }
                             }
@@ -145,7 +149,9 @@ impl OperationLogWriter {
                             if *n > max_entries + slack {
                                 match worker_repo.compact(max_entries) {
                                     Ok(()) => *n = max_entries,
-                                    Err(e) => log::warn!("操作ログを書き直せません: {e}"),
+                                    Err(e) => {
+                                        log::warn!("failed to compact the operation log: {e}")
+                                    }
                                 }
                             }
                         }
@@ -156,9 +162,26 @@ impl OperationLogWriter {
                 }
             });
         if let Err(e) = spawned {
-            log::warn!("操作ログのスレッドを起こせません: {e}");
+            log::warn!("failed to spawn the operation log writer: {e}");
         }
-        Self { tx, repo }
+        Self {
+            tx,
+            repo,
+            // **流し込まれるまでは無効（0）。** 主窓の初期化（`main_window_initializer`）が設定の
+            // 値で必ず差し替える。既定値（1000）で始めると、主窓を作らずに完了処理を通すテスト
+            // （`tests/window_state_test.rs` など）が、テスト exe の隣の本物のログへ書き込む。
+            max_entries: AtomicUsize::new(0),
+        }
+    }
+
+    /// 保持件数を差し替える。`0` で以後の記録を止める。
+    pub fn set_max_entries(&self, max_entries: usize) {
+        self.max_entries.store(max_entries, Ordering::Relaxed);
+    }
+
+    /// 設定された保持件数で 1 件を記録する。
+    pub fn record_configured(&self, entry: OperationLogEntry) {
+        self.record(entry, self.max_entries.load(Ordering::Relaxed));
     }
 
     /// 1 件を記録する。`max_entries == 0` は無効で何もしない。
@@ -171,7 +194,7 @@ impl OperationLogWriter {
             max_entries,
         };
         if self.tx.send(cmd).is_err() {
-            log::warn!("操作ログのスレッドが止まっているため記録できません");
+            log::warn!("operation log writer is gone; entry dropped");
         }
     }
 
