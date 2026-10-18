@@ -247,6 +247,8 @@ pub struct CommandContext {
     /// （スマートペースト, #1367）。ファイル（[`clipboard_has_files`](Self::clipboard_has_files)）
     /// が無いときだけ使われ、作れるのはローカルの物理フォルダーに限られる。
     pub clipboard_has_content: bool,
+    /// 自前のクリップボード履歴（#1433）に 1 世代以上ある。
+    pub clipboard_history_nonempty: bool,
     /// アクティブペインのカレントが**実体のあるディレクトリ**（#873）。検索結果ロケーション
     /// （#482）は複数の実フォルダーの寄せ集めで書き込み先になる実体を持たないが、
     /// `SearchFileSystem::as_writable()` は base FS へ委譲するため `writable` だけでは弾けない。
@@ -541,6 +543,12 @@ fn needs_paste(ctx: &CommandContext) -> bool {
     ctx.writable
         && ctx.has_real_dest
         && (ctx.clipboard_has_files || (ctx.clipboard_has_content && ctx.local_dest))
+}
+/// クリップボード履歴から貼り付け（#1433）の可否。宛先はカレントなので [`needs_paste`] と同じく
+/// カレントの材料（書き込み可否・実体の有無）を見る。載せ直す世代は履歴側にあるため、
+/// 実際のクリップボードの中身（`clipboard_has_files` など）は見ない。
+fn needs_paste_history(ctx: &CommandContext) -> bool {
+    needs_writable_real_dest(ctx) && ctx.clipboard_history_nonempty
 }
 /// クリップボードにファイルがあり、一覧で**ちょうど 1 件のフォルダー**を選んでいるときだけ
 /// 有効（選択フォルダーへ貼り付け, #1501）。
@@ -1750,6 +1758,21 @@ pub const COMMANDS: &[Command] = &[
         scope: Scope::List,
         category: Category::FileOps,
         enabled: needs_paste_into_folder,
+        checked: None,
+    },
+    // クリップボード履歴から貼り付け（#1433）。世代の一覧ポップアップを開く。
+    Command {
+        id: menu::IDM_CLIPBOARD_PASTE_HISTORY,
+        name: "clipboard-paste-history",
+        name_key: "cmd-clipboard-paste-history",
+        menu_key: Some("menu-clipboard-paste-history"),
+        glyph: Some(glyph::PASTE),
+        // 既定のキー割当は持たない（Ctrl+英字はインクリメンタルサーチ予約, #1379 の方針）。
+        aliases: &["paste-history", "clipboard-history"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_paste_history,
         checked: None,
     },
     Command {
@@ -5393,6 +5416,7 @@ mod tests {
             has_parent: true,
             clipboard_has_files: true,
             clipboard_has_content: true,
+            clipboard_history_nonempty: true,
             has_real_dest: true,
             local_dest: true,
             // 取り外し可能なドライブ上（#1495）。
@@ -6018,6 +6042,32 @@ mod tests {
                 "{why}: 素の新規フォルダー作成の条件が巻き添えになっている"
             );
         }
+    }
+
+    #[test]
+    fn paste_history_needs_history_and_writable_real_dest() {
+        let ok = CommandContext {
+            clipboard_history_nonempty: true,
+            writable: true,
+            has_real_dest: true,
+            ..full()
+        };
+        assert!(enabled(menu::IDM_CLIPBOARD_PASTE_HISTORY, &ok));
+        let empty = CommandContext {
+            clipboard_history_nonempty: false,
+            ..ok
+        };
+        assert!(!enabled(menu::IDM_CLIPBOARD_PASTE_HISTORY, &empty));
+        let read_only = CommandContext {
+            writable: false,
+            ..ok
+        };
+        assert!(!enabled(menu::IDM_CLIPBOARD_PASTE_HISTORY, &read_only));
+        let search = CommandContext {
+            has_real_dest: false,
+            ..ok
+        };
+        assert!(!enabled(menu::IDM_CLIPBOARD_PASTE_HISTORY, &search));
     }
 
     #[test]

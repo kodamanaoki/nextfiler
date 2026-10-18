@@ -650,6 +650,9 @@ define_menu_ids! {
     /// 転送・move の完了申告はすべて同じ実装を通る。対象は一覧の選択がちょうど 1 件の
     /// フォルダーのときだけで、ツリーにフォーカスがあるときは働かない。
     IDM_PASTE_INTO_FOLDER;
+    /// NextFiler 自身のクリップボード履歴（#1433）から世代を選び、クリップボードへ載せ直して
+    /// アクティブペインのカレントへ貼り付ける。一覧ポップアップは投函して開く。
+    IDM_CLIPBOARD_PASTE_HISTORY;
 
     /// 選択項目のフルパスをテキストとしてクリップボードへコピーする（#863）。ファイルの実体を
     /// 載せる [`IDM_CLIPBOARD_COPY`] とは別で、載せるのは文字列（`CF_UNICODETEXT`）のみ。
@@ -1431,6 +1434,7 @@ const MENUBAR: &[MenuSection] = &[
             // 選択サブフォルダーへの直接貼り付け（#1501）。宛先だけが違う貼り付けなので
             // 真下に並べる。
             MenuNode::Item(IDM_PASTE_INTO_FOLDER),
+            MenuNode::Item(IDM_CLIPBOARD_PASTE_HISTORY),
             MenuNode::Separator,
             MenuNode::Item(IDM_COPY_PATH),
             MenuNode::Item(IDM_COPY_NAME),

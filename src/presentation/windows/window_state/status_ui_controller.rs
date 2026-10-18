@@ -696,6 +696,8 @@ impl StatusUiController {
             // スマートペースト（#1367）の材料。同じく開かない形式問い合わせ。
             clipboard_has_content:
                 crate::presentation::itemviews::clipboard::clipboard_has_pastable_content(),
+            // クリップボード履歴（#1433）に 1 世代以上ある。
+            clipboard_history_nonempty: !state.ui.clipboard.history().is_empty(),
             // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先を持たない。検索は
             // 書き込み可否が base FS 由来で `writable == true` になるため、これが無いと
             // 素通しする。`handle_clipboard_paste` の拒否条件と同じ述語を見る。

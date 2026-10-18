@@ -103,4 +103,3 @@ fn build(state: &mut WindowState, window: HWND) -> Option<PopupRequest<Shown>> {
 
     Some(PopupRequest::new(builder, window, anchor).with_data(shown))
 }
-
