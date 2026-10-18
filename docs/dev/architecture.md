@@ -165,13 +165,11 @@ src/
 │   ├── name_matcher.rs            # 表示名の照合規則（即時フィルター・パターン一括マーク・検索の term 共用）
 │   ├── named_presets.rs           # 名前付き登録一覧の作法（一括リネーム・パターンマーク共用）
 │   ├── office_uri.rs              # Office URI スキーム（`ms-excel:` 等）の組み立て
-│   ├── onedrive_models.rs         # OneDrive API モデル（名残。現行ビルドは使わない）
 │   ├── overlay_state.rs           # アイテム状態オーバーレイの意味（#479）
 │   ├── path_patterns.rs           # 場所を指すワイルドカードパターンの照合（#1375 / #1471）
 │   ├── rename_assist.rs           # 単体リネームダイアログの補助（名前の整形・選択範囲、#2676）
 │   ├── romaji.rs                  # ローマ字 → ひらがな読みの変換（migemo 検索、#864）
 │   ├── search_backend.rs          # 検索バックエンドのプロバイダーレジストリ
-│   ├── sharepoint_models.rs       # SharePoint API モデル（名残。現行ビルドは使わない）
 │   ├── shell_new.rs               # 「新規作成」テンプレートのモデル
 │   ├── shortcut.rs                # `.lnk` / `.url` のリンク先解決の抽象
 │   ├── split_size.rs              # ファイル分割のサイズ指定とパート名の規約（#868）
@@ -476,7 +474,6 @@ src/
 | `auth.rs`             | 認証関連のドメインモデル（アカウント種別・トークン等）                  |
 | `credential.rs` / `connection_profile.rs` | 資格情報 `Credential` と接続プロファイル `ConnectionProfile`、およびその永続化トレイト（`CredentialStore` / `ConnectionProfileStore`） |
 | `connection_provider.rs` | 接続型（非HTTP）FS のプロトコル固有点を切り出すトレイト（#890）      |
-| `onedrive_models.rs` / `sharepoint_models.rs` | OneDrive / SharePoint の API レスポンスモデル。**名残であり現行ビルドは使わない**（参照は `domain.rs` の `pub mod` だけ） |
 | `shortcut.rs` / `internet_shortcut.rs` | `.lnk` / `.url` のリンク先解決の抽象と `.url` の解釈（#1054 / #1055） |
 | `office_uri.rs` / `cloud_web_url.rs` | Office URI（`ms-excel:` 等）の組み立てと、クラウド項目 → ブラウザー用 Web URL の変換（#857 / #858） |
 | `shell_new.rs`        | シェルの「新規作成」テンプレートのモデル（#884）                       |

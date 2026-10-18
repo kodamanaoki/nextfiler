@@ -30,15 +30,8 @@ SharePoint Online のリソース階層を NextFiler のファイルシステム
 
 ### 1.3 ドメインモデル
 
-`src/domain/sharepoint_models.rs` で定義される構造体。**名残であり現行ビルドは使わない**
-（参照は `domain.rs` の `pub mod sharepoint_models;` だけ。現行の SharePoint FS は Graph 双子共通の
-`GraphItem` などと `sharepoint_filesystem/models.rs` の `GraphDrive` を使う）:
-
-| 構造体 | フィールド | 用途 |
-| --- | --- | --- |
-| `SharePointSite` | `id`, `display_name`, `web_url` | サイト情報の保持 |
-| `SharePointDrive` | `id`, `name`, `drive_type` | ドライブ情報の保持 |
-| `SharePointItem` | `id`, `name`, `size`, `is_folder`, `last_modified`, `web_url: Option<String>` | ファイル/フォルダーのメタデータ |
+SharePoint 固有のドメインモデルは持たない。Graph 双子共通の `GraphItem`（`graph_api_utils.rs`）などと
+`sharepoint_filesystem/models.rs` の `GraphDrive` を使う（型構成は §1.4）。
 
 ### 1.4 ファイルシステムの型構成
 
