@@ -762,8 +762,8 @@ fn scoped_part(name: &str, scope: ExtensionScope) -> &str {
 /// 返すのは対象数値の**有効桁（先頭ゼロを除いた桁数）の最大**。対象の数値が 1 つも無ければ
 /// `0`（＝[`PadNumbers`] は無変換）。
 ///
-/// 見るのは名前だけなので、[`build_plan`] の `items` からは
-/// `items.iter().map(|(_, name)| name.as_str())` で渡す。
+/// 見るのは名前だけ。呼び出し元は [`ComposedRule`] で、名前テンプレートと置換を掛けた後の
+/// 中間名を（既に対象範囲で切り出してあるので）`ExtensionScope::FullName` として渡す。
 pub fn auto_pad_width<'a, I>(names: I, scope: ExtensionScope, target: NumberTarget) -> usize
 where
     I: IntoIterator<Item = &'a str>,
@@ -3384,6 +3384,40 @@ mod tests {
         assert_eq!(
             new_names(&spec, &items, ExtensionScope::Stem),
             vec!["[a]a.txt"]
+        );
+    }
+
+    /// 拡張子を対象に含めない（`Stem`）とき、`build_plan` は結果に拡張子を付け直すので、
+    /// 名前テンプレートの `{ext}` は二重になる。`{ext}` は拡張子を含める（`FullName`）とき用。
+    ///
+    /// 落ちる条件: `Stem` で `{ext}` が二重にならなくなる（付け直しの挙動が変わる）、または
+    /// `FullName` で `{ext}` が拡張子を落とす／余計に付く。
+    #[test]
+    fn ext_token_doubles_extension_under_stem_scope() {
+        let items = items(&[("C:\\d\\a.txt", "a.txt")]);
+        let stem = ComposeSpec {
+            template: "{name}{ext}".into(),
+            ..ComposeSpec::default()
+        };
+        assert_eq!(
+            new_names(&stem, &items, ExtensionScope::Stem),
+            vec!["a.txt.txt"]
+        );
+        let full = ComposeSpec {
+            template: "{counter}{ext}".into(),
+            ..ComposeSpec::default()
+        };
+        assert_eq!(
+            new_names(&full, &items, ExtensionScope::FullName),
+            vec!["1.txt"]
+        );
+        let same = ComposeSpec {
+            template: "{name}".into(),
+            ..ComposeSpec::default()
+        };
+        assert_eq!(
+            new_names(&same, &items, ExtensionScope::FullName),
+            vec!["a.txt"]
         );
     }
 

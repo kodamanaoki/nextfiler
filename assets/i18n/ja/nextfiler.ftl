@@ -1545,6 +1545,8 @@ batch-rename-case-upper = すべて大文字
 batch-rename-case-lower = すべて小文字
 batch-rename-case-title = タイトルケース
 batch-rename-include-extension = 拡張子も対象にする
+# 名前テンプレートが元の名前を使わない（連番だけ等）ときは拡張子が消えるので、文言で明示する（#937 / #1386）。
+batch-rename-replace-extension = 拡張子も置き換える
 # 検索モード（#936）
 batch-rename-mode-label = モード:
 batch-rename-mode-fixed = 固定文字列(&F)
@@ -1568,6 +1570,8 @@ batch-rename-summary-loading = 読み込み中…
 batch-rename-invalid-date-format = 日時の書式が不正です: {$format}
 batch-rename-invalid-token = トークンの書式が不正です: {$token}
 batch-rename-insert-metadata = 差し込み(&M)...
+# 名前行のボタン。置換行の (&M) と別のアクセスキーにする。
+batch-rename-insert-metadata-name = 差し込み(&N)...
 batch-rename-token-name = 元の名前
 batch-rename-token-name-part = 元の名前の一部（1〜8 文字目）
 batch-rename-token-ext = 拡張子

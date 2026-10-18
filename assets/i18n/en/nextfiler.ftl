@@ -1552,6 +1552,8 @@ batch-rename-case-upper = UPPERCASE
 batch-rename-case-lower = lowercase
 batch-rename-case-title = Title Case
 batch-rename-include-extension = Include file extension
+# Shown when the name template does not use the original name (e.g. counter only), so the extension is dropped (#937 / #1386).
+batch-rename-replace-extension = Replace file extension too
 # Search mode (#936)
 batch-rename-mode-label = Mode:
 # Mnemonics use the inline `&` convention, matching `&Rename` in this dialog.
@@ -1578,6 +1580,8 @@ batch-rename-summary-loading = Loading...
 batch-rename-invalid-date-format = Invalid date format: {$format}
 batch-rename-invalid-token = Invalid token: {$token}
 batch-rename-insert-metadata = Macros(&M)...
+# Button on the Name row. Uses a different access key from the Replace row's (&M).
+batch-rename-insert-metadata-name = Macros(&N)...
 batch-rename-token-name = Original name
 batch-rename-token-name-part = Part of original name (chars 1-8)
 batch-rename-token-ext = Extension

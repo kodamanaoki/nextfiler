@@ -57,7 +57,8 @@ use crate::application::batch_rename::{
     ReplaceSpec, SearchMode, build_plan,
 };
 use crate::application::rename_tokens::{
-    CounterDefaults, ItemFacts, PathNames, Scanned, TemplateError, TokenLookup, folder_names,
+    CounterDefaults, ItemFacts, PathNames, RenameTemplate, Scanned, TemplateError, TokenLookup,
+    folder_names,
 };
 use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue};
 use crate::domain::FileSystem;
@@ -373,6 +374,9 @@ const LIST_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
 const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
 const BUTTON_H: i32 = 30;
 const BUTTON_Y: i32 = SUMMARY_Y + 20 + 12;
+/// 高さ。#1386 で全段を常時表示にした（排他の操作ごとの出し分けを廃止した）ため、502 → 約 610
+/// 論理 px（キャプション込みで約 641）になった。作業領域が約 576 論理 px しか無い環境
+/// （1366x768 の 125% 等）では下端が切れうるが、出し分けの廃止の代償として受け入れている。
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
 const LIST_COL_WIDTHS: [i32; 3] = [200, 200, 140];
 /// ListView の幅のうち列に使えない分。枠（`WS_BORDER` の左右 1px）と縦スクロールバー
@@ -956,6 +960,23 @@ fn pad_control_enabled(inputs: &RuleInputs, ctrl_id: i32) -> bool {
     }
 }
 
+/// 「拡張子も対象にする」チェックの文言（#937 / #1386）。
+///
+/// 名前テンプレートが元の名前も拡張子も使わない（`{counter}` だけ等）と、元の名前を捨てて
+/// 作り直すので**拡張子が消える**。生成名としては妥当で衝突検出にも掛からないまま拡張子を
+/// 一括で失う導線になるため、その場合だけ「置き換える」文言にして意図を明示する。空・既定
+/// （`{name}`）・解析できないテンプレートは元の名前を保つ（または不明）ので通常の文言。
+fn ext_check_label(inputs: &RuleInputs) -> String {
+    let drops_name = !inputs.template.is_empty()
+        && inputs.template != DEFAULT_NAME_TEMPLATE
+        && RenameTemplate::parse(&inputs.template).is_ok_and(|t| !t.refers_to_original());
+    if drops_name {
+        crate::fl!("batch-rename-replace-extension")
+    } else {
+        crate::fl!("batch-rename-include-extension")
+    }
+}
+
 /// 差し込みボタンがトークンを入れる欄。**ボタンは自分の行の欄へ入れる**（名前行は名前欄、
 /// 置換行は置換欄）。
 fn meta_button_target(button_id: i32) -> Option<i32> {
@@ -1493,6 +1514,9 @@ struct DialogState {
     /// 項目ごとの `(親フォルダー名, その上のフォルダー名)`（`{parent}` / `{grandparent}`, #1370）。
     /// `items` と同じ並びで、ダイアログを開くときに 1 度だけパスから組む。
     folder_names: Vec<(Option<String>, Option<String>)>,
+    /// 拡張子チェックに直近に出した文言（[`ext_check_label`]）。変わったときだけ差し替えるための
+    /// メモ（入力 1 文字ごとに `SetWindowText` を撒かない）。
+    shown_ext_label: String,
     /// 既存ファイル衝突の判定に使う FS。[`existing`](Self::existing) に載らない親配下の
     /// フォールバック（1 件ずつ `exists` を問い合わせる）に使う。
     fs: Arc<dyn FileSystem>,
@@ -1624,16 +1648,17 @@ impl DialogState {
             Ok(())
         };
 
-        let meta_button = |slot: (i32, i32), y: i32, ctrl_id: i32| -> anyhow::Result<()> {
-            ControlBuilder::new(window, dpi)
-                .class(w!("BUTTON"))
-                .text(&crate::fl!("batch-rename-insert-metadata"))
-                .style(WS_CHILD | WS_VISIBLE)
-                .rect(FIELD_X + slot.0, y, slot.1, ROW_H)
-                .id(ctrl_id)
-                .build()?;
-            Ok(())
-        };
+        let meta_button =
+            |text: &str, slot: (i32, i32), y: i32, ctrl_id: i32| -> anyhow::Result<()> {
+                ControlBuilder::new(window, dpi)
+                    .class(w!("BUTTON"))
+                    .text(text)
+                    .style(WS_CHILD | WS_VISIBLE)
+                    .rect(FIELD_X + slot.0, y, slot.1, ROW_H)
+                    .id(ctrl_id)
+                    .build()?;
+                Ok(())
+            };
 
         // ---- 名前付きプリセット（常時表示。#1452） ----
         label(
@@ -1696,7 +1721,13 @@ impl DialogState {
             ID_NAME_EDIT,
             edit_style,
         )?;
-        meta_button(META_ROW_SLOTS[1], NAME_Y, ID_NAME_META_BUTTON)?;
+        // 名前行は置換行の (&M) と別のアクセスキー (&N) にする。
+        meta_button(
+            &crate::fl!("batch-rename-insert-metadata-name"),
+            META_ROW_SLOTS[1],
+            NAME_Y,
+            ID_NAME_META_BUTTON,
+        )?;
 
         // ---- 置換（2 段目） ----
         label(
@@ -1727,7 +1758,12 @@ impl DialogState {
             ID_REPLACE_EDIT,
             edit_style,
         )?;
-        meta_button(META_ROW_SLOTS[1], REPLACE_Y, ID_REPLACE_META_BUTTON)?;
+        meta_button(
+            &crate::fl!("batch-rename-insert-metadata"),
+            META_ROW_SLOTS[1],
+            REPLACE_Y,
+            ID_REPLACE_META_BUTTON,
+        )?;
         label(
             &crate::fl!("batch-rename-mode-label"),
             MARGIN_H,
@@ -2160,6 +2196,15 @@ impl DialogState {
         enable_control(window, ID_PRESET_DELETE, can_delete);
     }
 
+    /// 拡張子チェックの文言を入力に合わせる。直近に出した文言から変わったときだけ差し替える。
+    fn apply_ext_label(&mut self, window: HWND) {
+        let label = ext_check_label(&self.inputs);
+        if label != self.shown_ext_label {
+            set_control_text(window, ID_EXT_CHECK, &label);
+            self.shown_ext_label = label;
+        }
+    }
+
     /// 桁揃えの段が無効の間、従属するコントロールを無効化する（#1386）。有効でも、自動の間は
     /// 固定桁数を、対象が「n 番目」でない間は n の欄を使わない（判定は [`pad_control_enabled`]）。
     ///
@@ -2351,6 +2396,7 @@ impl DialogState {
     fn refresh_preview(&mut self, window: HWND) {
         self.read_inputs(window);
         self.apply_pad_enabled(window);
+        self.apply_ext_label(window);
         self.recompute();
         self.start_scan_if_needed(window);
         self.refresh_list(window);
@@ -2574,6 +2620,7 @@ impl BatchRenameDialog {
         let state = Rc::new(RefCell::new(DialogState {
             items,
             folder_names,
+            shown_ext_label: String::new(),
             fs,
             case,
             existing,
@@ -3159,6 +3206,60 @@ mod tests {
         ] {
             assert!(menu.iter().any(|(_, m)| *m == t), "{t} がメニューに無い");
         }
+    }
+
+    #[test]
+    fn ext_check_label_warns_when_template_drops_name() {
+        crate::tests::i18n::init_i18n();
+        let label = |template: &str| {
+            ext_check_label(&RuleInputs {
+                template: template.to_string(),
+                ..RuleInputs::default()
+            })
+        };
+        let replace = crate::fl!("batch-rename-replace-extension");
+        let include = crate::fl!("batch-rename-include-extension");
+        assert_ne!(replace, include);
+        for t in ["{counter}", "photo_{counter}"] {
+            assert_eq!(label(t), replace, "{t}");
+        }
+        for t in [
+            "{name}",
+            "",
+            "{counter}_{name}",
+            "{counter}{ext}",
+            "{counter:+}",
+        ] {
+            assert_eq!(label(t), include, "{t}");
+        }
+    }
+
+    /// 名前行・置換行の差し込みボタンのアクセスキーが互いに、またダイアログの他のアクセスキー
+    /// （検索モード 3 つ・実行）とも重ならない（現在の言語で見る）。
+    #[test]
+    fn meta_button_access_keys_do_not_collide() {
+        crate::tests::i18n::init_i18n();
+        let key = |text: String| {
+            let at = text
+                .find('&')
+                .unwrap_or_else(|| panic!("{text} にアクセスキーが無い"));
+            text[at + 1..]
+                .chars()
+                .next()
+                .unwrap()
+                .to_lowercase()
+                .to_string()
+        };
+        let keys = [
+            key(crate::fl!("batch-rename-insert-metadata-name")),
+            key(crate::fl!("batch-rename-insert-metadata")),
+            key(crate::fl!("batch-rename-mode-fixed")),
+            key(crate::fl!("batch-rename-mode-wildcard")),
+            key(crate::fl!("batch-rename-mode-regex")),
+            key(crate::fl!("batch-rename-execute")),
+        ];
+        let unique: HashSet<&String> = keys.iter().collect();
+        assert_eq!(unique.len(), keys.len(), "アクセスキーが重複: {keys:?}");
     }
 
     /// 差し込みボタンは**自分の行の欄**へ入れる（名前行 → 名前欄、置換行 → 置換欄）。

@@ -2188,8 +2188,9 @@ extension_scope = "full-name"
 | `"case"` | 名前 `{name}`・検索は空・桁揃えなし・`case_mode`（未設定・未知は `"upper"`） |
 
 連番の開始値・増分・桁数、検索モード、桁揃えの幅・対象、拡張子の扱いは、どの場合も保存値を読む。
-旧形式の `seq_prefix` に `{name}` のような文字が入っていた場合は、#1386 以後はトークンとして
-読まれる。**保存し直すと新形式で書き**、`operation` / `seq_prefix` / `seq_suffix` は書かない。
+旧形式の `seq_prefix` / `replace` に `{name}` / `{ext}` / `{counter}` のような文字が入っていた
+場合は、#1386 以後はトークンとして読まれる（`{name:x}` のように指定が読めなければ、ダイアログが
+理由を出して実行を止める）。**保存し直すと新形式で書き**、`operation` / `seq_prefix` / `seq_suffix` は書かない。
 
 **規約**
 

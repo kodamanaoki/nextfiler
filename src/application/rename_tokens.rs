@@ -660,6 +660,14 @@ impl RenameTemplate {
         self.segments.iter().any(|s| matches!(s, Segment::Token(_)))
     }
 
+    /// 元の名前か拡張子（`{name}` / `{name:<範囲>}` / `{ext}`）を 1 つでも含むか。偽なら
+    /// 元の名前を捨てて作り直すテンプレート（`{counter}` だけ等）で、拡張子も残らない。
+    pub fn refers_to_original(&self) -> bool {
+        self.segments
+            .iter()
+            .any(|s| matches!(s, Segment::Token(Token::Name(_) | Token::Ext)))
+    }
+
     /// 背景読み取り（メタデータ・日時）を要るトークンを含むか。`{parent}` だけなら偽。
     pub fn needs_scan(&self) -> bool {
         self.segments
@@ -792,6 +800,23 @@ mod tests {
         RenameTemplate::parse(t)
             .unwrap()
             .expand(&item(original, ".txt", index), ValueEscape::None)
+    }
+
+    /// 落ちる条件: `{name}` / `{name:<範囲>}` / `{ext}` を含むのに偽になる、または含まないのに真になる。
+    #[test]
+    fn refers_to_original_detects_name_and_ext() {
+        for t in ["{name}", "{name:1..2}", "x{ext}", "{counter}_{name}"] {
+            assert!(
+                RenameTemplate::parse(t).unwrap().refers_to_original(),
+                "{t}"
+            );
+        }
+        for t in ["{counter}", "photo_{title}", "literal", ""] {
+            assert!(
+                !RenameTemplate::parse(t).unwrap().refers_to_original(),
+                "{t}"
+            );
+        }
     }
 
     /// 落ちる条件: `{name:<範囲>}` の 1 始まり・両端を含む・負は末尾から・省略は端、の規則が
