@@ -251,6 +251,7 @@ mod tests {
             op::VERIFY_CHECKSUMS,
             op::ANALYZE_TEXT,
             op::CONVERT_TEXT,
+            op::DISCARD_VIRTUAL_TRASH,
             op::FIND_DUPLICATES,
             op::SYNC_SCAN,
             op::APPLY_VIEW_PROPS,
@@ -284,7 +285,7 @@ mod tests {
         // 宣言済みの op が走査範囲に収まっていること。`define_file_ops!` は宣言順に採番する
         // ので、最後に宣言された op が上限より下なら全部入っている。定数どうしの比較なので
         // コンパイル時に確かめる（範囲を広げ忘れたまま足された op は、この行で止まる）。
-        const { assert!(op::EDIT_WRITE_BACK < UPPER) };
+        const { assert!(op::DISCARD_VIRTUAL_TRASH < UPPER) };
 
         let mut visible = 0usize;
         let mut hidden = 0usize;

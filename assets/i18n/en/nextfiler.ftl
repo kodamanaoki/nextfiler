@@ -1170,6 +1170,7 @@ split-size-note-cd = CD-R
 split-size-note-fat32 = FAT32 limit
 op-join-title = Join Files
 op-restore-title = Restore
+op-discard-virtual-trash-title = Permanently delete from virtual trash
 op-create-file = Create File
 op-create-from-template = Create from Template
 op-create-files-from-template = Create Files from Template

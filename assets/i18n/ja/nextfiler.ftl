@@ -1168,6 +1168,7 @@ split-size-note-cd = CD-R
 split-size-note-fat32 = FAT32 上限
 op-join-title = ファイルの結合
 op-restore-title = 復元
+op-discard-virtual-trash-title = 仮想ごみ箱から完全に削除
 op-create-file = ファイル作成
 op-create-from-template = テンプレートから作成
 op-create-files-from-template = ファイル一括作成

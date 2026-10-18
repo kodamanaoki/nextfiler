@@ -495,9 +495,6 @@ impl FileJob for RestoreVirtualTrashJob {
 /// 戻し終えて空になった退避単位を片付ける。番号フォルダーが全部空なら器ごと消す
 /// （残るのはマニフェストだけ）。1 件でも残っていれば触らない。
 fn remove_emptied_entries(local_fs: &Arc<dyn FileSystem>, restored: &[(PathBuf, PathBuf)]) {
-    let Some(local) = local_fs.as_writable() else {
-        return;
-    };
     let mut entries: Vec<PathBuf> = Vec::new();
     for (_, trash) in restored {
         if let Some(entry) = trash.parent().and_then(Path::parent)
@@ -506,10 +503,18 @@ fn remove_emptied_entries(local_fs: &Arc<dyn FileSystem>, restored: &[(PathBuf, 
             entries.push(entry.to_path_buf());
         }
     }
+    remove_empty_entry_dirs(local_fs, &entries);
+}
+
+/// `entries`（退避単位のフォルダー）のうち、実体が残っていないものを消す。
+fn remove_empty_entry_dirs(local_fs: &Arc<dyn FileSystem>, entries: &[PathBuf]) {
+    let Some(local) = local_fs.as_writable() else {
+        return;
+    };
     for entry in entries {
-        if entry_is_empty(local_fs.as_ref(), &entry)
+        if entry_is_empty(local_fs.as_ref(), entry)
             && let Err(e) =
-                local.delete_items_permanently(std::slice::from_ref(&entry), None, None, None, None)
+                local.delete_items_permanently(std::slice::from_ref(entry), None, None, None, None)
         {
             log::warn!(
                 "仮想ごみ箱: 空の退避単位を消せない: {}: {e}",
@@ -517,6 +522,81 @@ fn remove_emptied_entries(local_fs: &Arc<dyn FileSystem>, restored: &[(PathBuf, 
             );
         }
     }
+}
+
+/// 仮想ごみ箱の退避を完全に削除するジョブ（#2714 の復元画面。「完全に削除」「すべて空にする」）。
+///
+/// `targets` は退避単位の中の項目（`<entry>\<group>\<name>`）か退避単位のフォルダー。
+/// **何かを消す前に全件を検査し**、`root` の外・`root` 自身（とその祖先）が 1 件でもあれば
+/// 何も消さずに失敗する——画面の選択が壊れていても退避フォルダーの外を消さないため。
+/// 消したあとで空になった退避単位（マニフェストだけが残る器）も片付ける。
+pub struct DiscardVirtualTrashJob {
+    pub root: PathBuf,
+    pub local_fs: Arc<dyn FileSystem>,
+    pub targets: Vec<PathBuf>,
+    pub hwnd: Option<isize>,
+}
+
+impl FileJob for DiscardVirtualTrashJob {
+    fn op_type(&self) -> usize {
+        file_op::DISCARD_VIRTUAL_TRASH
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        use crate::domain::virtual_trash::{is_under_root, parse_entry_time};
+        // 1. 全件の検査。`is_under_root(root, t)` が真なら t は root 自身かその祖先。
+        if let Some(bad) = self
+            .targets
+            .iter()
+            .find(|t| !is_under_root(t, &self.root) || is_under_root(&self.root, t))
+        {
+            return Err(AppError::InvalidPath(bad.to_string_lossy().into_owned().into()));
+        }
+        let local = self.local_fs.as_writable().ok_or(AppError::Unsupported)?;
+
+        // 2. 恒久削除。
+        let result = local.delete_items_permanently(
+            &self.targets,
+            None,
+            self.hwnd,
+            None,
+            Some(ctx.cancellation_token),
+        );
+        let changed_any = self.targets.iter().any(|t| !self.local_fs.exists(t));
+
+        // 3. 空になった退避単位。退避単位の直下より深い target の、退避単位だけを見る。
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for t in &self.targets {
+            if let Some(entry) = entry_of(&self.root, t)
+                && entry != *t
+                && entry
+                    .file_name()
+                    .is_some_and(|n| parse_entry_time(&n.to_string_lossy()).is_some())
+                && !entries.contains(&entry)
+            {
+                entries.push(entry);
+            }
+        }
+        remove_empty_entry_dirs(&self.local_fs, &entries);
+
+        *ctx.transfer_undo.borrow_mut() = Some(super::TransferUndoInfo {
+            changed_any,
+            ..Default::default()
+        });
+        result
+    }
+}
+
+/// `target`（`root` の配下）が属する退避単位のフォルダー。`root` 直下の最初の要素。
+fn entry_of(root: &Path, target: &Path) -> Option<PathBuf> {
+    const BACKSLASH: char = '\\';
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\");
+    let root_s = norm(root);
+    let target_s = norm(target);
+    let root_len = root_s.trim_end_matches(BACKSLASH).chars().count();
+    let rest: String = target_s.chars().skip(root_len).collect();
+    let first = rest.split(BACKSLASH).find(|c| !c.is_empty())?;
+    Some(root.join(first))
 }
 
 /// 退避単位にマニフェスト以外の実体が残っていないか（番号フォルダーはすべて空）。

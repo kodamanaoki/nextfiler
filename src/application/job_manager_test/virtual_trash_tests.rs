@@ -611,3 +611,239 @@ fn partial_folder_is_marked_in_manifest() {
         .collect();
     assert_eq!(flags, vec![("/r/a.txt", false), ("/r/d", true)]);
 }
+
+// ---- 一覧（catalog）と片付けジョブ（#2714） ----
+
+use super::super::virtual_trash_jobs::DiscardVirtualTrashJob;
+use crate::application::virtual_trash_catalog::list_entries;
+use crate::domain::virtual_trash::ManifestItem;
+
+const OLD_ENTRY: &str = "20260101-000000-00000001";
+const NEW_ENTRY: &str = "20260201-000000-00000002";
+
+fn manifest_item(group: u32, original: &str, name: &str, location: Option<&str>) -> ManifestItem {
+    ManifestItem {
+        group,
+        original: original.to_string(),
+        name: name.to_string(),
+        location: location.map(str::to_string),
+        partial: false,
+    }
+}
+
+/// `<root>\<entry>` を作り、manifest と、`present` の `(group, name, 中身 or None=フォルダー)` を置く。
+fn make_entry(
+    root: &Path,
+    entry: &str,
+    items: Vec<ManifestItem>,
+    present: &[(u32, &str, Option<&[u8]>)],
+) -> PathBuf {
+    let dir = root.join(entry);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = Manifest {
+        deleted_at: "2026-01-01T00:00:00Z".into(),
+        source: String::new(),
+        items,
+    };
+    std::fs::write(dir.join(MANIFEST_FILE), manifest.to_toml().unwrap()).unwrap();
+    for (group, name, data) in present {
+        let p = dir.join(group.to_string()).join(name);
+        match data {
+            Some(d) => {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, d).unwrap();
+            }
+            None => std::fs::create_dir_all(&p).unwrap(),
+        }
+    }
+    dir
+}
+
+fn local() -> Arc<dyn FileSystem> {
+    Arc::new(LocalFileSystem::new())
+}
+
+fn discard_job(root: &Path, targets: Vec<PathBuf>) -> DiscardVirtualTrashJob {
+    DiscardVirtualTrashJob {
+        root: root.to_path_buf(),
+        local_fs: local(),
+        targets,
+        hwnd: None,
+    }
+}
+
+/// 利用者のフォルダーは出ない・実体の無い項目は出ない・新しい順。
+#[test]
+fn list_skips_foreign_names_and_missing_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    std::fs::create_dir_all(root.join("my-notes")).unwrap();
+    make_entry(
+        &root,
+        OLD_ENTRY,
+        vec![manifest_item(0, "C:\\x\\a.txt", "a.txt", None)],
+        &[(0, "a.txt", Some(b"a"))],
+    );
+    make_entry(
+        &root,
+        NEW_ENTRY,
+        vec![
+            manifest_item(0, "C:\\x\\b.txt", "b.txt", None),
+            manifest_item(0, "C:\\x\\gone.txt", "gone.txt", None),
+        ],
+        &[(0, "b.txt", Some(b"b"))],
+    );
+    let fs = local();
+    let es = list_entries(fs.as_ref(), &root);
+    let names: Vec<_> = es
+        .iter()
+        .map(|e| e.dir.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec![NEW_ENTRY, OLD_ENTRY],
+        "新しい順・my-notes は出ない"
+    );
+    let items: Vec<_> = es[0].items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(items, vec!["b.txt"], "実体の無い項目は出ない");
+    assert!(es[0].deleted_at.is_some());
+    assert!(list_entries(fs.as_ref(), &dir.path().join("nothing")).is_empty());
+}
+
+/// manifest が壊れた／無い器は捨てずに unreadable で返る。
+#[test]
+fn unreadable_manifest_is_listed_not_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let broken = root.join(OLD_ENTRY);
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(broken.join(MANIFEST_FILE), "これは toml ではない = = =").unwrap();
+    std::fs::create_dir_all(root.join(NEW_ENTRY)).unwrap();
+    let fs = local();
+    let es = list_entries(fs.as_ref(), &root);
+    assert_eq!(es.len(), 2);
+    assert!(es.iter().all(|e| e.unreadable && e.items.is_empty()));
+}
+
+/// 戻す先・partial・is_dir が項目に載る。
+#[test]
+fn list_resolves_targets_and_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let mut part = manifest_item(0, "/r/d", "d", Some("sftp://h/r/d"));
+    part.partial = true;
+    make_entry(
+        &root,
+        NEW_ENTRY,
+        vec![
+            manifest_item(0, "/r/a.txt", "a.txt", Some("sftp://h/r/a.txt")),
+            manifest_item(1, "/home/a", "old.txt", None),
+            part,
+        ],
+        &[
+            (0, "a.txt", Some(b"a")),
+            (1, "old.txt", Some(b"o")),
+            (0, "d", None),
+        ],
+    );
+    let fs = local();
+    let es = list_entries(fs.as_ref(), &root);
+    let by = |n: &str| es[0].items.iter().find(|i| i.name == n).unwrap();
+    assert!(by("a.txt").target.is_some());
+    assert!(!by("a.txt").is_dir && !by("a.txt").partial);
+    assert!(
+        by("old.txt").target.is_none(),
+        "旧形式の /home/a は戻せない"
+    );
+    assert!(by("d").is_dir && by("d").partial && by("d").target.is_some());
+}
+
+/// 器の全項目を指すと器ごと消える。
+#[test]
+fn discard_removes_items_and_emptied_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let entry = make_entry(
+        &root,
+        NEW_ENTRY,
+        vec![
+            manifest_item(0, "C:\\x\\a.txt", "a.txt", None),
+            manifest_item(0, "C:\\x\\b.txt", "b.txt", None),
+        ],
+        &[(0, "a.txt", Some(b"a")), (0, "b.txt", Some(b"b"))],
+    );
+    let (res, info) = run(discard_job(
+        &root,
+        vec![entry.join("0").join("a.txt"), entry.join("0").join("b.txt")],
+    ));
+    res.expect("片付けは成功する");
+    assert!(!entry.exists(), "空になった器は消える");
+    assert!(root.exists());
+    assert!(info.expect("実績を書く").changed_any);
+}
+
+/// 一部だけ指すと、器と残りは残る。
+#[test]
+fn discard_keeps_entry_with_remaining_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let entry = make_entry(
+        &root,
+        NEW_ENTRY,
+        vec![
+            manifest_item(0, "C:\\x\\a.txt", "a.txt", None),
+            manifest_item(0, "C:\\x\\b.txt", "b.txt", None),
+        ],
+        &[(0, "a.txt", Some(b"a")), (0, "b.txt", Some(b"b"))],
+    );
+    let (res, _) = run(discard_job(&root, vec![entry.join("0").join("a.txt")]));
+    res.unwrap();
+    assert!(!entry.join("0").join("a.txt").exists());
+    assert!(entry.join("0").join("b.txt").exists(), "残りは残る");
+    assert!(entry.join(MANIFEST_FILE).exists(), "器は残る");
+}
+
+/// root の外・root 自身を混ぜると何も消さずに失敗する（root 内の target も消えない）。
+#[test]
+fn discard_refuses_paths_outside_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let entry = make_entry(
+        &root,
+        NEW_ENTRY,
+        vec![manifest_item(0, "C:\\x\\a.txt", "a.txt", None)],
+        &[(0, "a.txt", Some(b"a"))],
+    );
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, b"x").unwrap();
+    let inside = entry.join("0").join("a.txt");
+
+    let (res, _) = run(discard_job(&root, vec![inside.clone(), outside.clone()]));
+    assert!(matches!(res, Err(AppError::InvalidPath(_))));
+    let (res, _) = run(discard_job(&root, vec![inside.clone(), root.clone()]));
+    assert!(matches!(res, Err(AppError::InvalidPath(_))));
+    let (res, _) = run(discard_job(
+        &root,
+        vec![inside.clone(), dir.path().to_path_buf()],
+    ));
+    assert!(matches!(res, Err(AppError::InvalidPath(_))), "祖先も拒否");
+    assert!(inside.exists(), "root 内の target も消えていない");
+    assert!(outside.exists());
+}
+
+/// 器のフォルダーそのものを指すと消える（「すべて空にする」）。
+#[test]
+fn discard_accepts_entry_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let e1 = make_entry(
+        &root,
+        OLD_ENTRY,
+        vec![manifest_item(0, "C:\\x\\a.txt", "a.txt", None)],
+        &[(0, "a.txt", Some(b"a"))],
+    );
+    let e2 = make_entry(&root, NEW_ENTRY, vec![], &[]);
+    let (res, _) = run(discard_job(&root, vec![e1.clone(), e2.clone()]));
+    res.unwrap();
+    assert!(!e1.exists() && !e2.exists());
+}

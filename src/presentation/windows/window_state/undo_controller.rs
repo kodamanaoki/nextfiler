@@ -6775,6 +6775,16 @@ mod tests {
         assert!(s.redo_stack.is_empty());
     }
 
+    /// 仮想ごみ箱の片付け（#2714）は退避フォルダー（利用者の実体ではない）の恒久削除で、
+    /// 取り消す対象が無い。記録対象に入れると直後の `Z` が履歴の空きを埋める。
+    #[test]
+    fn discard_virtual_trash_is_not_recorded() {
+        use crate::application::job_manager::file_op as op;
+        assert!(!UndoController::is_recordable_mutation(
+            op::DISCARD_VIRTUAL_TRASH
+        ));
+    }
+
     #[test]
     fn record_opaque_is_recordable_mutation() {
         use crate::application::job_manager::file_op as op;
