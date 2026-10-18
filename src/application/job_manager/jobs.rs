@@ -6713,7 +6713,12 @@ impl FileJob for ExportListJob {
                 &self.dest,
             )
         };
-        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(denied)?;
+        // 一時ファイルの作成の失敗は `tempfile` が os error を包むので、種別で写す（#2725）。
+        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| {
+            crate::infrastructure::local_filesystem::write_denied::temp_file_denied_or(
+                e, &self.dest,
+            )
+        })?;
         let (rows, unreadable) = {
             let mut sink = ExportSink {
                 out: std::io::BufWriter::new(tmp.as_file_mut()),

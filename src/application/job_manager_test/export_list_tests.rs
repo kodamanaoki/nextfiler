@@ -436,7 +436,11 @@ fn access_denied_on_creating_the_temp_file_is_reported_as_write_access_denied() 
         sid,
     };
     let out = std::process::Command::new("icacls")
-        .args([&*protected.to_string_lossy(), "/deny", &format!("*{sid}:(WD)")])
+        .args([
+            &*protected.to_string_lossy(),
+            "/deny",
+            &format!("*{sid}:(WD)"),
+        ])
         .output()
         .expect("icacls の起動に失敗");
     assert!(out.status.success(), "icacls /deny が失敗した");
