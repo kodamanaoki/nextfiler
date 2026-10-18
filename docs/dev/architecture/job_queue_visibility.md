@@ -192,7 +192,7 @@ DOpus Jobs Bar #1338 / Files #1341）で広く集まっているので、採否�
 | 論点 | 決めたこと | 理由 |
 | --- | --- | --- |
 | 記録点 | `FileOperationController::handle_file_op_complete` の 1 か所。`Dedicated` の早期 return の**後**で、`pending_op_labels.remove(&job_id)` が返す `OpLabel` をそのまま使う | 完了通知の本番配送先はここ 1 つ（`app_messages.rs` の `FileOpComplete` の腕）。`notify_complete` を呼ぶのも `run_job` の 2 行だけ。絞り込みが一覧（`job_list::is_user_visible`）と同じ集合になるので、一覧に出たものだけが履歴へ載る |
-| 上限と永続化 | 直近 **100 件**・セッション内のみ | 通知履歴の 50 件に対し、新規フォルダー / 単体リネームも 1 件ずつ載るので倍。1 件は数百バイトで上限を上げる費用は無い。永続ログは #1449 の担当のまま |
+| 上限と永続化 | 直近 **100 件**・セッション内のみ | 通知履歴の 50 件に対し、新規フォルダー / 単体リネームも 1 件ずつ載るので倍。1 件は数百バイトで上限を上げる費用は無い。永続ログは #1449 で別に持った（下の「永続操作ログ（#1449）」の節）。この履歴は画面の見返し用のまま |
 | 結末の値 | **成功 / 一部未転送 / 失敗 / 中止**の 4 値（`JobOutcome`）。`Ok` かつ `transfer_report` が `Some` なら「一部未転送」 | `Ok` の中に「方針どおりスキップした項目がある転送」が混ざる（#1904）。成功と同じ顔で並べると、スキップされたことを後から知る手段がまた無くなる |
 | `TransferReport` の扱い | 詳細に**要約して残す**（`名前 [出所]: 理由 (詳細)` を 1 行ずつ、200 件で打ち切って「ほか N 件」）。再試行は既存の転送レポートダイアログの仕事のまま | レポートダイアログはモーダルで閉じたら消える。見返したいのはまさにこの一覧なので本文は残すが、再試行に要る `TransferSource` まで抱えると履歴が転送の器になる。**出所は落とさない**——同名の葉が複数並びうるので、名前だけでは `report.txt: 失敗` が 2 行並んでどちらか分からない（レポートダイアログが「出所」の列を持つのと同じ理由。セルフレビューの指摘）。フラット id 系は `location_of` の規約どおり空 |
 
@@ -232,6 +232,27 @@ OS の文言をそのまま出す（`FailureDetail::Raw`）が、Restart Manager
 **詳細は読み取り専用の EDIT。** STATIC だとエラー本文を選んでコピーできず、運ばれなかった項目が
 数十行あってもスクロールできない。`WM_NOTIFY` は選択変更以外でも届くので、出している本文と同じなら
 `WM_SETTEXT` しない——書き直すたびに EDIT の中で選んでいた範囲が消える。
+
+## 永続操作ログ（#1449）
+
+「いつ・何を・どこへ・どう終わったか」をアプリを閉じても残す。材料は完了ジョブ履歴（#2020）と同じ
+`CompletedJob` に、ジョブが宣言した対象と出どころ（通常 / 取り消し / やり直し）を足したもの。
+画面は「ツール > 操作ログ」とコマンド `operation-log`（別名 `file-log` / `operation-history`）。
+
+| 論点 | 決めたこと | 理由 |
+| --- | --- | --- |
+| 記録点 | `FileOperationController::handle_file_op_complete` の 1 か所（`record_configured`）。セッション内履歴の `job_history.push` と同じ箇所で、出どころ（`components::operation_log::origin_of`）は `UndoController::handle_completion` が Undo 文脈を消費する**前に**読む。`tests/operation_log_record_point_test.rs` が呼び出しの数を縛る | 完了通知の本番配送先がここ 1 つで、`notify_complete` を呼ぶのも `run_job` の 2 か所（待機中キャンセルの経路と通常の完了）だけ。Undo 文脈を消費した後では「やり直し由来か」が分からなくなる |
+| 対象の取り方 | ラベルでなく**ジョブ自身**から取る。`FileJob::log_subjects()` は既定実装の無い必須メソッドで、実体を変えうるジョブは `Some(OperationSubjects)`、読むだけのジョブは `None`。`run_job` がキャンセル判定より前に 1 回だけ取り、`notify_complete(…, subjects)` から `CompletePayload.subjects` に載せる（待機中キャンセルでも載る）。`None` なら記録しない。型は `application/operation_log.rs`（1 件に載せる項目は `MAX_SUBJECT_ITEMS = 1000` まで、超えた分は件数だけ） | ラベル（`OpLabel`）の合流点が持つのは要約だけで項目ごとのパスを持たず、Undo / Redo の投入はラベルの合流点を通らない。必須メソッドにしたのは、新しいジョブを足すときに「記録するか」の判断を省けないようにするため（既定実装を置くと、書き忘れが黙って「記録しない」になる） |
+| 保存形式と上限 | exe の隣の `operation_log.jsonl` に **1 行 1 件**で追記（`infrastructure/operation_log_repository.rs`）。解釈できない行は読み飛ばす。件数が `max + max(max/10, 10)` を超えたら新しい `max` 件に書き直す。保持件数は `[file_operations] operation_log_max_entries`（既定 1000、`0` で無効、最大 100000）。書き込み口へは起動時（`main_window_initializer`）と設定の反映時（`app_messages.rs`）に `set_max_entries` で流す。流し込まれるまでの初期値は 0 | 1 行 1 件の追記なら、解釈できない行を読み飛ばすだけで残りを読める。余白（`max/10`、最低 10）を持たせるのは、超えるたびに全体を書き直さないため。初期値を 0 にしたのは、主窓を作らずに完了処理を通すテストが本物のログへ書かないため。設定のエクスポート（`settings_archive::ARCHIVED_FILES`）には含めない——履歴であって設定ではない |
+| 書き込みスレッド | 専用スレッド（`OperationLogWriter::global()`）へ投函するだけで、UI スレッドは I/O しない。画面は `snapshot()` で、待ち行列を先に処理してから読む | 完了通知は UI スレッドで処理されるので、そこでファイル I/O をして止めない。`snapshot()` が待ち行列を先に流すので、直前の操作が画面に出ない食い違いが起きない |
+| 載らないもの | `JobManager` を通らない操作（シェルの右クリックメニューの動詞、他アプリの操作）、読むだけのジョブ（`log_subjects` が `None`）、`Dedicated` 経路のジョブ（完了通知自体を専用メッセージで運ぶもの） | 記録点は完了通知の合流点なので、そこを通らないものは構造上載らない。足すなら入口ごとに別の記録点が要り、「1 か所」の保証が崩れる |
+| 既知の限界 | フラット id 系 FS（Google Drive / Box）ではパス列が id になる（名前はジョブが持つ表示名）。`SyncApplyJob` は同期先のルートを持たないので宛先が空（各項目はフルパスを持つ）。`RenameJob` は改名前の表示名を持たないので名前は新しい名前。複数プロセスが同時に書き直す競合は防いでいない | ジョブが持っていない情報は記録点で作れない（作るために I/O を足すと完了通知が遅れる）。競合は複数プロセスが同時に件数超過を踏む場合に限られるので、この Issue では排他を入れていない |
+
+画面（`presentation/dialogs/operation_log_dialog.rs`、モーダル）は `ModalDialogKind::OperationLog` を投函し、
+`app_messages.rs` の `open_operation_log` が開く。検索は列と詳細の全文に当たる（大文字小文字を区別せず、
+空白区切りは AND）。詳細は宛先とフルパス（改名は「前 → 後」）とエラー本文で、表示する名前は
+`display_safe` を通す。エクスポートは表示中の行を UTF-8（BOM 付き）のテキストへ書き、保存ダイアログは
+`export_list_dialog::choose_save_path` を一覧エクスポートと共有する。
 
 ## #1475 の結論: 実行モデルは今は触らず、順序とキーを決める
 

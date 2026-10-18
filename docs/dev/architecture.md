@@ -105,6 +105,7 @@ src/
 │   ├── navigator/                 # filesystem_router / scheme_provider / scheme_registry /
 │   │                              #   path_resolver / cloud_file_systems / ancestry /
 │   │                              #   navigation_history / sharing_url_resolver / item_location
+│   ├── operation_log.rs           # 永続操作ログの型（対象・出どころ・結末・1 件、#1449）
 │   ├── overlay_provider.rs        # アイテム状態オーバーレイの提供口（#479）
 │   ├── pinned_folder_manager.rs   # 「ピン留め」セクションのピン一覧管理
 │   ├── preview.rs                 # プレビュー描画基盤の抽象層（Win32 非依存）
@@ -287,6 +288,7 @@ src/
 │   ├── tab_set_repository.rs      # タブセットの永続化（`tab_sets.toml`）
 │   ├── folder_size_cache_repository.rs # フォルダーサイズの永続キャッシュの読み書き（`folder_sizes.toml`）
 │   ├── settings_archive.rs        # 設定一式の書き出し / 読み込み（zip + マニフェスト）
+│   ├── operation_log_repository.rs # 永続操作ログ（`operation_log.jsonl`）の読み書きと書き込みスレッド（#1449）
 │   ├── smb_connection_repository.rs # SMB 接続情報の永続化
 │   ├── github_release_source.rs   # GitHub Releases から最新リリースを取得する `ReleaseSource` 実装（#803）
 │   ├── migemo_dict_loader.rs      # migemo 辞書ファイルの読み込み（#864）
@@ -323,6 +325,7 @@ src/
 │   │   ├── job_list.rs            # ジョブ一覧の行組み立て（#2019）
 │   │   ├── menu.rs / menu_builder.rs # メニューバー
 │   │   ├── notification_history.rs # トースト通知の履歴（#1411）
+│   │   ├── operation_log.rs       # 永続操作ログの行・詳細の組み立てと検索（#1449）
 │   │   ├── omnibar.rs             # Omnibar（統合入力欄）のモード定義
 │   │   ├── pane.rs                # ペイン管理
 │   │   ├── path_completion.rs / path_completion_session.rs # パス入力のサブフォルダー補完の規則・状態機械（#1377 / #2317）
@@ -374,6 +377,7 @@ src/
 │   │   ├── exclude_pattern_dialog.rs / export_list_dialog.rs / file_type_summary_dialog.rs # 除外コピー・一覧エクスポート・タイプサマリー
 │   │   ├── finish_action_countdown_dialog.rs # ジョブ完了時アクションのカウントダウン
 │   │   ├── job_list_dialog.rs / notification_history_dialog.rs / undo_history_dialog.rs / transfer_report_dialog.rs # 各種履歴・一覧
+│   │   ├── operation_log_dialog.rs # 操作ログ（検索・詳細・エクスポート、#1449）
 │   │   ├── keybinding_edit_dialog.rs / launch_rule_edit_dialog.rs / user_command_edit_dialog.rs # 設定パネルの 1 件編集
 │   │   ├── tag_manage_dialog.rs / tag_rules_dialog.rs # タグの管理・自動付与ルール
 │   │   ├── path_completion_popup.rs / settings_transfer.rs # サブフォルダー補完の候補リスト・設定の書き出し/読み込みのフロー
@@ -589,6 +593,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `folder_size.rs` / `folder_size_cache.rs` | フォルダーサイズのオンデマンド計算（#39）と、その永続キャッシュ（#1415。永続化は infrastructure の `folder_size_cache_repository`） |
 | `text_convert.rs`              | テキストファイルの文字コード・改行コードの判定と一括変換（#1369）。純関数で、読み書きはジョブが行う |
 | `list_export.rs`               | 一覧の CSV/TSV エクスポート（#1366）の行の組み立てと書式化 |
+| `operation_log.rs`             | 永続操作ログ（#1449）の純粋な型（`SubjectItem` / `OperationSubjects` / `OperationLogEntry` / `LogOrigin` / `LogOutcome`）。ジョブが `FileJob::log_subjects` で対象を宣言し、完了通知が運ぶ。詳細: [`architecture/job_queue_visibility.md`](architecture/job_queue_visibility.md) |
 | `transfer_rate.rs`             | ファイル操作の転送速度と残り時間の推定（#904） |
 | `tag_manager.rs` / `tag_follow.rs` / `tag_rule.rs` | ファイルタグのメモリ上の保持と問い合わせ（`TagStore` の実装、#641 / #1317）、ファイル操作へのタグ追従（#1319）、タグの自動付与ルール（#1455） |
 | `tab_decoration_manager.rs`    | タブの装飾（色・名前）のメモリ上の保持（#1437）。パスごとに保持し、両方未設定のエントリは持たない |
@@ -730,6 +735,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `device_eject.rs`                           | ドライブ文字 → ディスクのデバイスノード → 取り外し可能なノード（ディスク自身か直接の親まで）を解決し、`CM_Request_Device_EjectW` で安全な取り外しを要求する（#1495）。拒否の種類（`PNP_VETO_TYPE`）を利用者向けの理由へ分類する。すべてブロックしうる I/O で、背景スレッド専用 |
 | `folder_size_cache_repository.rs`           | フォルダーサイズの永続キャッシュ（#1415）の読み書き（`folder_sizes.toml`）。作り直せるので壊れた原本は退避せず空で始める |
 | `settings_archive.rs`                       | 設定一式（`config.toml` / `tags.toml` / `tab_sets.toml`）の書き出し / 読み込み（#1504）。zip + マニフェストの形・検証・原子的な置き換え: [`specs/operations/configuration.md`](specs/operations/configuration.md) |
+| `operation_log_repository.rs`               | 永続操作ログ（#1449）。exe の隣の `operation_log.jsonl` へ 1 行 1 件で追記し、専用スレッド（`OperationLogWriter`）が書く。件数が保持件数を超えたら新しい側へ書き直す |
 | `unresolved_filesystem.rs`                  | まだ解決できていない場所の埋め草 FS（#1802）。タブが「何も掴んでいない状態」を表すための、何も出さない `FileSystem` |
 | `everything_search.rs` (`everything_search/`) | voidtools Everything を `search://` の外部索引として使う（#651）。既定の再帰走査より速く、IPC・検索構文の変換・カバレッジ判定に分かれる |
 | `item_metadata.rs` / `sync_status.rs`       | OS のプロパティシステムを引く解決バックエンド——項目メタデータ（EXIF・音声タグ・ページ数、#1385）とクラウド同期状態（`System.StorageProviderState`、#1105） |
@@ -900,6 +906,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `path_completion.rs` / `path_completion_session.rs` | パス入力のサブフォルダー補完の純粋な規則（#1377）と、EDIT ベースの入力欄（移動先・宛先ダイアログ）向けの補完状態機械（#2317） |
 | `job_list.rs` / `job_history.rs` | ジョブ一覧の行組み立て（#2019）と、完了ジョブのセッション内履歴（#2020） |
 | `notification_history.rs` / `undo_history.rs` | トースト通知の履歴（#1411）と、取り消し履歴の一覧の行モデル（#1463） |
+| `operation_log.rs` | 永続操作ログ（#1449）の 1 件の組み立て（`entry_from` / `origin_of`）と、一覧の行・検索・エクスポート本文 |
 | `split_drop_overlay.rs` | タブを一覧の右端へ運んでいる間、新しいペインが現れる範囲を示す半透明の目印（#1497） |
 
 > ファイル一覧・フォルダーツリーの実体は Win32 ネイティブの ListView/TreeView ではなく、
@@ -957,6 +964,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `exclude_pattern_dialog.rs` / `export_list_dialog.rs` / `file_type_summary_dialog.rs` | 除外してコピー / 移動の除外パターン入力（#1406）、一覧の CSV/TSV エクスポートのオプション（#1366）、ファイルタイプサマリー（#1467） |
 | `finish_action_countdown_dialog.rs`                   | ジョブ完了時アクションのカウントダウン（#1460）    |
 | `job_list_dialog.rs` / `notification_history_dialog.rs` / `undo_history_dialog.rs` / `transfer_report_dialog.rs` | ジョブ一覧（#2019）、通知履歴（#1411）、取り消し履歴（#1463）、転送で運ばれなかった項目の一覧（#1904） |
+| `operation_log_dialog.rs` | 操作ログの画面（#1449）。検索・詳細・エクスポートを持つモーダル。入口はツールメニューとコマンド `operation-log` |
 | `keybinding_edit_dialog.rs` / `launch_rule_edit_dialog.rs` / `user_command_edit_dialog.rs` | 設定パネルから開く 1 件の追加・編集——キー割当（#1409）、起動の振り分け（#1384 / #1358）、ユーザー定義外部コマンド（#867） |
 | `tag_manage_dialog.rs` / `tag_rules_dialog.rs`        | タグの管理（作成・改名・色変更・削除）とタグの自動付与ルールの編集（#641 / #1317 / #1455） |
 | `about_dialog.rs` / `shortcut_help_dialog.rs`         | バージョン情報（#1183）とキーボードショートカット一覧（チートシート、#906、`F1`） |
