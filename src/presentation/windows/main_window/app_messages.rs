@@ -2190,7 +2190,7 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::ShortcutHelp => ViewHandler::open_shortcut_help(hwnd),
             Kind::About => ViewHandler::open_about(hwnd),
             Kind::NotificationHistory => open_notification_history(hwnd, state_ptr),
-            Kind::OperationLog => open_operation_log(hwnd, state_ptr),
+            Kind::OperationLog { entries } => open_operation_log(hwnd, state_ptr, entries),
             Kind::UndoHistory => open_undo_history(hwnd, state_ptr),
             Kind::VirtualTrash => open_virtual_trash(hwnd, state_ptr),
             Kind::FileTypeSummary { all, selected } => {
@@ -2572,13 +2572,17 @@ unsafe fn open_notification_history(hwnd: HWND, state_ptr: *mut WindowState) {
 }
 
 /// 操作ログ（#1449）。借用の区切りは [`open_notification_history`] と同じで、`WindowState` から
-/// 取るのは UI フォントだけ。記録は書き込みスレッド経由で読む（`snapshot`）——待ち行列に積まれた
-/// 直前の完了も先に書かれてから読むので、終わったばかりの操作も載る。
+/// 取るのは UI フォントだけ。記録（`entries`）は書き込みスレッドが読み終えて運んできたもので、
+/// ここではファイルに触れない（`IDM_TOOLS_OPERATION_LOG` の腕を参照）。
 ///
 /// # Safety
 ///
 /// `state_ptr` は有効な `WindowState` を指すか null であること。
-unsafe fn open_operation_log(hwnd: HWND, state_ptr: *mut WindowState) {
+unsafe fn open_operation_log(
+    hwnd: HWND,
+    state_ptr: *mut WindowState,
+    entries: Vec<crate::application::operation_log::OperationLogEntry>,
+) {
     use crate::infrastructure::operation_log_repository::OperationLogWriter;
     use crate::presentation::components::operation_log::{LogLabels, newest_rows};
 
@@ -2591,7 +2595,6 @@ unsafe fn open_operation_log(hwnd: HWND, state_ptr: *mut WindowState) {
         state.ui.theme_state.ui_font.unwrap_or_default()
     };
     let writer = OperationLogWriter::global();
-    let entries = writer.snapshot();
     // 文言は**開くたびに**現在のロケールで解決する（#1652）。
     let labels = LogLabels {
         forward: &crate::fl!("operation-log-origin-forward"),

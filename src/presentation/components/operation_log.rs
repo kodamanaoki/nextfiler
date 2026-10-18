@@ -64,6 +64,43 @@ pub fn entry_from(
     }
 }
 
+/// 完了したジョブ 1 件を永続操作ログへ記録する（書き込みスレッドへ投函するだけ）。
+///
+/// 記録点（`handle_file_op_complete`）から呼ぶ**唯一の口**で、書き込み口の
+/// `record_configured` を呼ぶのもここだけ（`tests/operation_log_record_point_test.rs`）。
+/// テストでは [`capture_records`] で書き込み口の代わりに積み、記録点が何を組んだかを見る。
+pub fn record_completed_job(entry: OperationLogEntry) {
+    #[cfg(test)]
+    if CAPTURED.with(|c| {
+        let mut c = c.borrow_mut();
+        match c.as_mut() {
+            Some(list) => {
+                list.push(entry.clone());
+                true
+            }
+            None => false,
+        }
+    }) {
+        return;
+    }
+    crate::infrastructure::operation_log_repository::OperationLogWriter::global()
+        .record_configured(entry);
+}
+
+#[cfg(test)]
+thread_local! {
+    static CAPTURED: std::cell::RefCell<Option<Vec<OperationLogEntry>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// テスト用: `f` の間に記録された分を、書き込み口へ流さずに集めて返す（このスレッドだけ）。
+#[cfg(test)]
+pub fn capture_records(f: impl FnOnce()) -> Vec<OperationLogEntry> {
+    CAPTURED.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    f();
+    CAPTURED.with(|c| c.borrow_mut().take().unwrap_or_default())
+}
+
 /// 一覧・詳細・エクスポートに使う文言。i18n は呼び出し側が解決してここへ渡す
 /// （`job_history::OutcomeLabels` と同じ形。この関数群の中では `fl!` を引かない）。
 pub struct LogLabels<'a> {
@@ -113,6 +150,9 @@ pub struct LogRow {
     pub target: String,
     /// 詳細の EDIT へ流す本文（CRLF 区切り）。
     pub detail: String,
+    /// 検索に当てる全文を小文字にしたもの。打鍵のたびに全行を組み直さないよう、行を組むときに
+    /// 1 回だけ作る（保持件数は最大 100000 件、1 件の詳細は最大 1000 パス）。
+    search_text: String,
 }
 
 /// 一覧に出す時刻の書式。セッション内履歴・通知履歴と同じく秒まで。
@@ -155,14 +195,26 @@ fn row_of(entry: &OperationLogEntry, labels: &LogLabels<'_>) -> LogRow {
             None => String::new(),
         }
     };
-    LogRow {
+    let mut row = LogRow {
         time,
         operation: entry.operation.clone(),
         origin: labels.origin(entry.origin).to_string(),
         outcome: labels.outcome(entry.outcome).to_string(),
         target,
         detail: detail_text(entry, labels),
-    }
+        search_text: String::new(),
+    };
+    row.search_text = [
+        row.time.as_str(),
+        row.operation.as_str(),
+        row.origin.as_str(),
+        row.outcome.as_str(),
+        row.target.as_str(),
+        row.detail.as_str(),
+    ]
+    .join("\n")
+    .to_lowercase();
+    row
 }
 
 /// 詳細の本文。宛先、対象のフルパス（改名は `前 → 後`）、記録しなかった件数、エラー本文の順。
@@ -196,7 +248,10 @@ fn detail_text(entry: &OperationLogEntry, labels: &LogLabels<'_>) -> String {
         if !lines.is_empty() {
             lines.push(String::new());
         }
-        lines.push(entry.detail.clone());
+        // エラー本文には運ばれなかった項目の名前が入る（セッション内履歴の `detail_text` が
+        // 組んだもの）。名前と同じく双方向制御文字を開く——記録は再起動をまたいで読まれるので、
+        // 記録した版がどう組んだかに頼らない。
+        lines.push(display_safe(&entry.detail).into_owned());
     }
     lines.join("\r\n")
 }
@@ -205,19 +260,9 @@ fn detail_text(entry: &OperationLogEntry, labels: &LogLabels<'_>) -> String {
 /// 当てるのは一覧に見えている列と詳細の全文（フルパス・宛先・エラー本文）——「消えたファイル」
 /// を名前やフォルダーで引けることが目的なので、一覧の要約だけを見ては足りない。
 pub fn matches(row: &LogRow, query: &str) -> bool {
-    let haystack = [
-        row.time.as_str(),
-        row.operation.as_str(),
-        row.origin.as_str(),
-        row.outcome.as_str(),
-        row.target.as_str(),
-        row.detail.as_str(),
-    ]
-    .join("\n")
-    .to_lowercase();
     query
         .split_whitespace()
-        .all(|word| haystack.contains(&word.to_lowercase()))
+        .all(|word| row.search_text.contains(&word.to_lowercase()))
 }
 
 /// 検索語に当たる行の添字（並びは保つ）。空の検索語は全件。
@@ -284,6 +329,29 @@ mod tests {
     #[test]
     fn jobs_without_an_undo_context_are_forward() {
         assert_eq!(origin_of(None), LogOrigin::Forward);
+    }
+
+    /// 取り消し・やり直しの文脈はそれぞれの出どころになり、前向きの文脈は「通常」。
+    #[test]
+    fn undo_and_redo_contexts_name_their_origin() {
+        use crate::presentation::windows::window_state::undo_controller::{
+            HistoryEntry, OperationRecord,
+        };
+        let entry = || HistoryEntry::from(OperationRecord::Opaque { op_type: 0 });
+        assert_eq!(
+            origin_of(Some(&JobHistoryContext::Undo(entry()))),
+            LogOrigin::Undo
+        );
+        assert_eq!(
+            origin_of(Some(&JobHistoryContext::Redo(entry()))),
+            LogOrigin::Redo
+        );
+        assert_eq!(
+            origin_of(Some(&JobHistoryContext::Forward(OperationRecord::Opaque {
+                op_type: 0
+            }))),
+            LogOrigin::Forward
+        );
     }
 
     /// 1 件には対象・宛先・結末・時刻がすべて載る。

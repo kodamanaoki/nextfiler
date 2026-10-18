@@ -2622,7 +2622,7 @@ impl JobManager {
     ) {
         let op_type = job.op_type();
         // 操作ログ（#1449）に載せる対象。待機中キャンセルの経路にも渡すため、判定より前に取る。
-        let subjects = job.log_subjects();
+        let mut subjects = job.log_subjects();
         let cancellation_guard = CancellationGuard::new(cancellation_tokens, id);
 
         // キュー待機中にキャンセルされていた場合は実行せず Cancelled として完了する。
@@ -2692,6 +2692,11 @@ impl JobManager {
             .borrow_mut()
             .take()
             .filter(TransferReport::has_anything);
+        // 宣言は走らせる前の計画値なので、実績があれば着地で確かめ直す（#1449。改名の衝突回避
+        // などで計画と違う場所に着くことがある）。
+        if let (Some(subjects), Some(landed)) = (subjects.as_mut(), transfer_undo.as_ref()) {
+            job.land_subjects(subjects, landed);
+        }
 
         // 完了したジョブは registry から削除する（#450）。実行中追跡専用のため終了状態は保持しない。
         // notify_complete より前に削除することで、完了通知を観測した時点で job_status が確実に

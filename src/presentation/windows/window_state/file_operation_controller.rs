@@ -477,10 +477,10 @@ impl FileOperationController {
         // 足す。対象を宣言しないジョブ（読むだけのもの）は載せない。**記録点はここ 1 か所**
         // （`tests/operation_log_record_point_test.rs`）。書き込みは専用スレッドで、ここは投函だけ。
         if let Some(subjects) = subjects {
-            crate::infrastructure::operation_log_repository::OperationLogWriter::global()
-                .record_configured(crate::presentation::components::operation_log::entry_from(
-                    &completed, log_origin, subjects,
-                ));
+            use crate::presentation::components::operation_log::{
+                entry_from, record_completed_job,
+            };
+            record_completed_job(entry_from(&completed, log_origin, subjects));
         }
         state.ui.job_history.push(completed);
         StatusUiController::update_status_bar(state);
@@ -7172,5 +7172,80 @@ mod tests {
             Some(&info("C:\\d\\b (2).txt")),
         );
         assert_eq!(after(&state).as_deref(), Some("z.txt"));
+    }
+
+    /// 永続操作ログ（#1449）の記録点は、対象を宣言したジョブの完了を 1 件だけ記録し、その
+    /// 出どころを **Undo 文脈が消費される前に**読む。
+    ///
+    /// 読み出しを `UndoController::handle_completion` の後ろへ動かすと、文脈は取り除かれた後で
+    /// 取り消し・やり直しがすべて「通常」と記録される（セルフレビュー medium）。走査テストは
+    /// 記録点の数しか見ないので、ここで中身を縛る。
+    #[test]
+    fn the_completion_records_one_entry_with_the_undo_origin() {
+        use crate::application::operation_log::{LogOrigin, OperationSubjects, SubjectItem};
+        use crate::presentation::components::operation_log::capture_records;
+        use crate::presentation::windows::window_state::undo_controller::{
+            HistoryEntry, JobHistoryContext, OperationRecord,
+        };
+
+        let (mut state, _, _) = setup_test_state();
+        let job_id = crate::application::job_manager::JobId::from_raw(4242);
+        state.ui.undo.pending.insert(
+            job_id,
+            JobHistoryContext::Undo(HistoryEntry::from(OperationRecord::Opaque {
+                op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
+            })),
+        );
+        let subjects = OperationSubjects::new(
+            [SubjectItem::of(
+                "a.txt",
+                std::path::Path::new("C:\\w\\a.txt"),
+            )],
+            None,
+        );
+        let recorded = capture_records(|| {
+            FileOperationController::handle_file_op_complete(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                CompletePayload {
+                    job_id,
+                    op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
+                    result: Ok(()),
+                    transfer_undo: None,
+                    transfer_report: None,
+                    subjects: Some(subjects),
+                },
+            );
+        });
+        assert_eq!(recorded.len(), 1, "対象を宣言した完了は 1 件だけ記録する");
+        assert_eq!(recorded[0].origin, LogOrigin::Undo);
+        assert_eq!(recorded[0].items[0].path, "C:\\w\\a.txt");
+        assert!(
+            !state.ui.undo.pending.contains_key(&job_id),
+            "前提: 完了処理が Undo 文脈を消費している（消費の前に読む意味がある）"
+        );
+    }
+
+    /// 対象を宣言しないジョブ（読むだけのもの）の完了は記録しない。
+    #[test]
+    fn a_completion_without_subjects_records_nothing() {
+        use crate::presentation::components::operation_log::capture_records;
+
+        let (mut state, _, _) = setup_test_state();
+        let recorded = capture_records(|| {
+            FileOperationController::handle_file_op_complete(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                CompletePayload {
+                    job_id: crate::application::job_manager::JobId::from_raw(4243),
+                    op_type: crate::application::job_manager::file_op::HASH_FILES,
+                    result: Ok(()),
+                    transfer_undo: None,
+                    transfer_report: None,
+                    subjects: None,
+                },
+            );
+        });
+        assert!(recorded.is_empty(), "{recorded:?}");
     }
 }

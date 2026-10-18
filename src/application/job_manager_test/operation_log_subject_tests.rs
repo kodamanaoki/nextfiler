@@ -318,3 +318,65 @@ fn cancelled_before_start_still_carries_subjects() {
     assert!(carried[0].is_none(), "記録しないジョブは None");
     assert_eq!(carried[1].as_ref().map(|s| s.total), Some(2));
 }
+
+/// 改名の着地が計画と違えば（衝突回避の `b (2).txt`、#2353）、記録の行き先は実績になる。
+/// 計画値のままだと、操作ログが**別の既存ファイル**を「行き先」として指す（セルフレビュー high）。
+#[test]
+fn rename_records_where_it_actually_landed() {
+    let (_, fs) = mock();
+    let job = RenameJob {
+        target: PathBuf::from("C:\\src\\a.txt"),
+        new_name: "b.txt".to_string(),
+        intent: RenameIntent::NewName,
+        fs,
+        hwnd: None,
+    };
+    let mut s = job.log_subjects().expect("改名は記録対象");
+    job.land_subjects(
+        &mut s,
+        &TransferUndoInfo {
+            items: vec![(
+                PathBuf::from("C:\\src\\a.txt"),
+                PathBuf::from("C:\\src\\b (2).txt"),
+            )],
+            ..Default::default()
+        },
+    );
+    assert_eq!(s.items[0].to.as_deref(), Some("C:\\src\\b (2).txt"));
+}
+
+/// 新規ファイルは実行時に一意名へ採番される。記録は**実際に作ったもの**になる——`run_job` が
+/// 実績で確かめ直すことを、完了通知に載った対象で見る。
+#[test]
+fn created_file_is_recorded_under_its_actual_name() {
+    let (_, fs) = mock();
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let manager = JobManager::new(notifier.clone());
+    manager.submit(Box::new(CreateFileJob {
+        parent_path: PathBuf::from("C:\\src"),
+        // 既にある名前なので、ジョブは別の名前へ採番する。
+        base_name: "a.txt".to_string(),
+        fs,
+        hwnd: None,
+    }));
+    notifier.wait_for_completion(file_op::CREATE_FILE);
+
+    let carried = notifier.subjects.lock().unwrap();
+    let s = carried[0].as_ref().expect("作成は記録対象");
+    assert_eq!(s.items.len(), 1);
+    assert_ne!(
+        s.items[0].path, "C:\\src\\a.txt",
+        "計画値（既存のファイル）のまま記録している"
+    );
+    assert!(
+        s.items[0].path.starts_with("C:\\src\\"),
+        "作った場所が記録されていない: {:?}",
+        s.items[0]
+    );
+    assert_eq!(
+        std::path::Path::new(&s.items[0].path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned()),
+        Some(s.items[0].name.clone())
+    );
+}

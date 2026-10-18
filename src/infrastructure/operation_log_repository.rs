@@ -3,15 +3,19 @@
 //! - 1 行 1 件の JSON Lines で追記する。`config.toml` と別ファイルなのは
 //!   [`folder_size_cache_repository`](super::folder_size_cache_repository) と同じ理由で、
 //!   設定の全体書き戻しに巻き込まれないため。
-//! - 解釈できない行（書きかけ・未知の値）は読み飛ばす。
+//! - 解釈できない行（書きかけ・未知の値）は読み飛ばす。**書き直しではその行は消える**
+//!   （読めないものは書き戻せない）。書きかけの行の後ろへ追記するときは改行を補い、新しい 1 件
+//!   まで巻き込んで読めなくしない。
 //! - 上限を超えたら新しい N 件へ書き直す。
-//! - 書き込みは専用スレッド（[`OperationLogWriter`]）で行う。UI スレッドを I/O で止めない
-//!   （exe が SMB 上にあると数十秒止まりうる）。
+//! - 書き込みも読み出しも専用スレッド（[`OperationLogWriter`]）で行う。UI スレッドを I/O で
+//!   止めない（exe が SMB 上にあると数十秒止まりうる）。画面は
+//!   [`snapshot_with`](OperationLogWriter::snapshot_with) で読み終えてから開く。終了時だけは
+//!   [`flush`](OperationLogWriter::flush) で待ち行列を書き切るまで待つ。
 //! - 複数プロセスが同時に追記してもよい（append モードで 1 行を 1 回の write）が、
 //!   書き直しの競合までは防がない。
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,13 +36,25 @@ impl OperationLogRepository {
     }
 
     /// 1 件を末尾へ追記する。1 行を 1 回の `write_all` で書く。
+    ///
+    /// 末尾が改行で終わっていなければ（前のプロセスが書きかけで落ちた）、先に改行を補う。補わないと
+    /// 書きかけの行と新しい 1 件が 1 行に連なり、**新しい 1 件まで**読めなくなる。
     pub fn append(&self, entry: &OperationLogEntry) -> std::io::Result<()> {
         let mut line = serde_json::to_string(entry).map_err(std::io::Error::other)?;
         line.push('\n');
         let mut file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&self.file_path)?;
+        if file.metadata()?.len() > 0 {
+            let mut last = [0u8; 1];
+            file.seek(SeekFrom::End(-1))?;
+            file.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                line.insert(0, '\n');
+            }
+        }
         file.write_all(line.as_bytes())
     }
 
@@ -114,10 +130,15 @@ enum Command {
     Snapshot {
         reply: mpsc::Sender<Vec<OperationLogEntry>>,
     },
+    /// 読み終えたら書き込みスレッドの上で `deliver` を呼ぶ（呼び出し元を待たせない）。
+    SnapshotWith { deliver: Deliver },
 }
 
+/// [`OperationLogWriter::snapshot_with`] に渡す受け取り口。
+pub type Deliver = Box<dyn FnOnce(Vec<OperationLogEntry>) + Send>;
+
 /// 書き込みスレッドへの窓口。UI からの入口は [`record_configured`](Self::record_configured) と
-/// [`snapshot`](Self::snapshot) の 2 つ。
+/// [`snapshot_with`](Self::snapshot_with) の 2 つ（ほかに終了時の [`flush`](Self::flush)）。
 pub struct OperationLogWriter {
     tx: mpsc::Sender<Command>,
     repo: OperationLogRepository,
@@ -158,6 +179,7 @@ impl OperationLogWriter {
                         Command::Snapshot { reply } => {
                             let _ = reply.send(worker_repo.load());
                         }
+                        Command::SnapshotWith { deliver } => deliver(worker_repo.load()),
                     }
                 }
             });
@@ -184,13 +206,14 @@ impl OperationLogWriter {
         self.max_entries.load(Ordering::Relaxed)
     }
 
-    /// 設定された保持件数で 1 件を記録する。
+    /// 設定された保持件数で 1 件を記録する。**呼ぶのは記録点の 1 か所だけ**
+    /// （`tests/operation_log_record_point_test.rs`）。件数を直に渡す口は外へ出さない。
     pub fn record_configured(&self, entry: OperationLogEntry) {
-        self.record(entry, self.max_entries.load(Ordering::Relaxed));
+        self.record_with(entry, self.max_entries.load(Ordering::Relaxed));
     }
 
     /// 1 件を記録する。`max_entries == 0` は無効で何もしない。
-    pub fn record(&self, entry: OperationLogEntry, max_entries: usize) {
+    fn record_with(&self, entry: OperationLogEntry, max_entries: usize) {
         if max_entries == 0 {
             return;
         }
@@ -203,7 +226,24 @@ impl OperationLogWriter {
         }
     }
 
-    /// 全件（古い順）。待ち行列に積まれた記録を先に処理してから読む。
+    /// 全件（古い順）を読み、**書き込みスレッドの上で** `deliver` へ渡す。呼び出し元は待たない。
+    ///
+    /// 待ち行列に積まれた記録を先に処理してから読むので、終わったばかりの操作も載る。スレッドが
+    /// 死んでいれば、読み出し専用の使い捨てスレッドで読む（呼び出し元を I/O で止めないことは
+    /// 変えない）。
+    pub fn snapshot_with(&self, deliver: Deliver) {
+        if let Err(mpsc::SendError(Command::SnapshotWith { deliver })) =
+            self.tx.send(Command::SnapshotWith { deliver })
+        {
+            let repo = self.repo.clone();
+            let _ = std::thread::Builder::new()
+                .name("operation-log-read".into())
+                .spawn(move || deliver(repo.load()));
+        }
+    }
+
+    /// 全件（古い順）。待ち行列を先に処理してから読み、**呼び出し元はその間待つ**——UI からは
+    /// 呼ばない（[`snapshot_with`](Self::snapshot_with) を使う）。終了時の書き切りとテストのため。
     /// スレッドが死んでいれば呼び出し元のスレッドで直接読む。
     pub fn snapshot(&self) -> Vec<OperationLogEntry> {
         let (reply, rx) = mpsc::channel();
@@ -223,8 +263,8 @@ impl OperationLogWriter {
         })
     }
 
-    /// テスト用: 待ち行列を掃く。
-    #[cfg(test)]
+    /// 待ち行列を書き切るまで待つ。アプリの終了時に 1 回呼ぶ——書き込みスレッドは切り離して
+    /// あり、プロセスの終了で待ち行列ごと消えるので、閉じる直前に終わった操作が残らない。
     pub fn flush(&self) {
         let _ = self.snapshot();
     }
@@ -282,6 +322,35 @@ mod tests {
         assert_eq!(loaded[1].operation, "op2");
     }
 
+    /// 前のプロセスが書きかけで落ちた（末尾に改行が無い）ファイルへ追記しても、**新しい 1 件は
+    /// 読める**。改行を補わないと書きかけの行と 1 行に連なり、新しい 1 件まで捨てられる。
+    #[test]
+    fn append_after_a_torn_line_keeps_the_new_entry() {
+        let (_dir, repo) = temp_repo();
+        let good = serde_json::to_string(&entry(1)).unwrap();
+        fs::write(&repo.file_path, format!("{good}\n{{\"at\":\"tor")).unwrap();
+        repo.append(&entry(2)).unwrap();
+        let ops: Vec<String> = repo.load().into_iter().map(|e| e.operation).collect();
+        assert_eq!(ops, vec!["op1", "op2"]);
+    }
+
+    /// 呼び出し元を待たせずに読む口も、待ち行列に積まれた記録を先に書いてから読む。
+    #[test]
+    fn snapshot_with_delivers_after_queued_records() {
+        let (_dir, repo) = temp_repo();
+        let writer = OperationLogWriter::spawn(repo);
+        writer.record_with(entry(3), 100);
+        let (tx, rx) = mpsc::channel();
+        writer.snapshot_with(Box::new(move |entries| {
+            let _ = tx.send(entries);
+        }));
+        let entries = rx
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("読み終えた一覧が届くはず");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].operation, "op3");
+    }
+
     #[test]
     fn load_of_missing_file_is_empty() {
         let (_dir, repo) = temp_repo();
@@ -308,7 +377,7 @@ mod tests {
         let (_dir, repo) = temp_repo();
         let writer = OperationLogWriter::spawn(repo.clone());
         for i in 0..21 {
-            writer.record(entry(i), 10);
+            writer.record_with(entry(i), 10);
         }
         writer.flush();
         let loaded = repo.load();
@@ -320,7 +389,7 @@ mod tests {
     fn writer_with_zero_max_records_nothing() {
         let (_dir, repo) = temp_repo();
         let writer = OperationLogWriter::spawn(repo.clone());
-        writer.record(entry(1), 0);
+        writer.record_with(entry(1), 0);
         writer.flush();
         assert!(!repo.file_path.exists());
     }
@@ -329,7 +398,7 @@ mod tests {
     fn snapshot_sees_records_queued_before_it() {
         let (_dir, repo) = temp_repo();
         let writer = OperationLogWriter::spawn(repo);
-        writer.record(entry(7), 100);
+        writer.record_with(entry(7), 100);
         let snap = writer.snapshot();
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].operation, "op7");

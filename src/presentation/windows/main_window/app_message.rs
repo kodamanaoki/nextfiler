@@ -939,9 +939,12 @@ pub enum ModalDialogKind {
     About,
     /// 通知履歴の一覧（#1411）。
     NotificationHistory,
-    /// 操作ログ（#1449）。中身は開くときにログファイルから読む（押した時点の写しを運ぶ理由が
-    /// 無い。開く直前までに完了したジョブも載せたいので、むしろ遅く読むほうがよい）。
-    OperationLog,
+    /// 操作ログ（#1449）。**記録は読み終えたものを値で運ぶ。** 読むのは書き込みスレッドで
+    /// （`OperationLogWriter::snapshot_with`）、読み終えたらこの種別で投函する——UI スレッドで
+    /// 読むと、exe が SMB 上にあるとき・保持件数が大きいときに主窓が止まる（セルフレビュー）。
+    OperationLog {
+        entries: Vec<crate::application::operation_log::OperationLogEntry>,
+    },
     /// 取り消し履歴の一覧（#1463）。中身は開くときの最新でよい——確定時に id で引き直して
     /// 判定し直すので、値で運ばない。
     UndoHistory,

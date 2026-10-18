@@ -81,6 +81,32 @@ impl OperationSubjects {
             destination: destination.map(|d| d.to_string_lossy().into_owned()),
         }
     }
+
+    /// 実績（`TransferUndoInfo::items` の `(元, 着地)`）で行き先を確かめ直す。
+    ///
+    /// **計画値のままにしない。** 宣言はジョブを走らせる前の値で、改名の衝突回避（シェルが
+    /// `b (2).txt` へ着地させる、#2353）やコピーの「両方残す」では、実際の着地が計画と違う。
+    /// 計画値を記録すると、「消えたファイルの行方」を引く画面が**別の既存ファイル**を指す。
+    ///
+    /// 照合は元のパスの完全一致だけで行う（推定しない）。左が項目のどれとも一致しない実績
+    /// （作成系の `(親, 作ったもの)`、降下した配下の項目など）は触らない。
+    pub fn apply_landed(&mut self, landed: &[(std::path::PathBuf, std::path::PathBuf)]) {
+        if landed.is_empty() {
+            return;
+        }
+        let by_source: std::collections::HashMap<String, &std::path::PathBuf> = landed
+            .iter()
+            .rev()
+            .map(|(from, to)| (from.to_string_lossy().into_owned(), to))
+            .collect();
+        for item in &mut self.items {
+            if let Some(to) = by_source.get(&item.path)
+                && to.to_string_lossy() != item.path
+            {
+                item.to = Some(to.to_string_lossy().into_owned());
+            }
+        }
+    }
 }
 
 /// 記録された操作の由来。
@@ -170,6 +196,39 @@ mod tests {
         let s = OperationSubjects::new(items, None);
         assert_eq!(s.items.len(), MAX_SUBJECT_ITEMS);
         assert_eq!(s.total, MAX_SUBJECT_ITEMS + 1);
+    }
+
+    /// 改名の着地が計画と違えば、行き先は実績になる。コピーの項目には着地が足される。
+    /// 一致しない実績（作成系の `(親, 作ったもの)`）は何も変えない。
+    #[test]
+    fn landed_paths_replace_the_planned_destination() {
+        use std::path::PathBuf;
+        let mut s = OperationSubjects::new(
+            [
+                SubjectItem::renamed(
+                    "b.txt",
+                    Path::new("C:\\w\\a.txt"),
+                    Path::new("C:\\w\\b.txt"),
+                ),
+                SubjectItem::of("c.txt", Path::new("C:\\w\\c.txt")),
+                SubjectItem::of("d.txt", Path::new("C:\\w\\d.txt")),
+            ],
+            None,
+        );
+        s.apply_landed(&[
+            (
+                PathBuf::from("C:\\w\\a.txt"),
+                PathBuf::from("C:\\w\\b (2).txt"),
+            ),
+            (
+                PathBuf::from("C:\\w\\c.txt"),
+                PathBuf::from("D:\\dst\\c.txt"),
+            ),
+            (PathBuf::from("C:\\w"), PathBuf::from("C:\\w\\new")),
+        ]);
+        assert_eq!(s.items[0].to.as_deref(), Some("C:\\w\\b (2).txt"));
+        assert_eq!(s.items[1].to.as_deref(), Some("D:\\dst\\c.txt"));
+        assert_eq!(s.items[2].to, None);
     }
 
     #[test]

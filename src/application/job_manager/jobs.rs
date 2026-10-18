@@ -756,6 +756,20 @@ pub trait FileJob: Send {
     /// 一覧・走査・計算など**読むだけのジョブ（と内部用のジョブ）は `None`**。
     /// 新しいジョブを足すとき「記録するか」の判断を省けないよう、**既定実装は持たせていない**。
     fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects>;
+
+    /// 実行後の実績（`ctx.transfer_undo`）で [`log_subjects`](Self::log_subjects) の宣言を確かめ直す。
+    ///
+    /// 既定は「実績の左が項目のパスと一致したら、行き先を実績の右にする」
+    /// （[`OperationSubjects::apply_landed`](crate::application::operation_log::OperationSubjects::apply_landed)）。
+    /// 改名の衝突回避・コピーの別名着地・ごみ箱内の行き先がこれで実績になる。実績の左が項目の
+    /// パスでないジョブ（作成系の `(親, 作ったもの)`）は自分で上書きする。
+    fn land_subjects(
+        &self,
+        subjects: &mut crate::application::operation_log::OperationSubjects,
+        landed: &TransferUndoInfo,
+    ) {
+        subjects.apply_landed(&landed.items);
+    }
 }
 
 /// 転送系ジョブの `log_subjects`（#1449）: 各項目の表示名とパス、宛先フォルダー。
@@ -1311,12 +1325,27 @@ impl FileJob for CreateFileJob {
 
     fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
         use crate::application::operation_log::{OperationSubjects, SubjectItem};
-        // 一意名の解決は実行時（I/O を伴う）なので、ここでは基底名で宣言する。
+        // 一意名の解決は実行時（I/O を伴う）なので、ここでは基底名で宣言し、実際に作った
+        // ものは `land_subjects` で差し替える。
         let path = crate::domain::fs_boundary_path::join_child(&self.parent_path, &self.base_name);
         Some(OperationSubjects::new(
             [SubjectItem::of(self.base_name.clone(), &path)],
             None,
         ))
+    }
+
+    /// 実績は `(親, 作ったもの)`（`write_created_item`）なので、既定の照合は当たらない。
+    /// 作ったもの（`New File (2).txt` のような実際の名前）で項目を置き換える。
+    fn land_subjects(
+        &self,
+        subjects: &mut crate::application::operation_log::OperationSubjects,
+        landed: &TransferUndoInfo,
+    ) {
+        if let Some((_, created)) = landed.items.first()
+            && let Some(item) = subjects.items.first_mut()
+        {
+            *item = crate::application::operation_log::SubjectItem::named_by_path(created);
+        }
     }
 }
 

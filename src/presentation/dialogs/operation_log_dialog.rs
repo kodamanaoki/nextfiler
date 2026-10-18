@@ -386,7 +386,9 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, ctrl_id: i32, code: u32) -> LRESULT {
         match ctrl_id {
-            // 1 文字ごとに絞り直す。記録は上限（既定 1000 件）までなので貼り直しは軽い。
+            // 1 文字ごとに絞り直す。照合は行を組むときに作った小文字の全文（`LogRow`）に当てるので
+            // 打鍵ごとに全行を組み直さない。ListView の貼り直しは行数に比例する——既定の 1000 件
+            // では軽いが、保持件数を上限（100000）近くまで上げると打鍵ごとに目に見えて待つ。
             ID_SEARCH if code == EN_CHANGE => {
                 let query = get_text(window, ID_SEARCH);
                 self.apply_filter(window, &query);
