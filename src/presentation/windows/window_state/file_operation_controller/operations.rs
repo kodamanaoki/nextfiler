@@ -19116,7 +19116,11 @@ mod dest_input_tests {
     /// 一致しないエイリアスの形は、ルート相対・cwd 相対へ落とさずに止める。
     #[test]
     fn unmatched_alias_forms_are_errors() {
-        for (raw, name) in [("/nosuch", "nosuch"), (" /nosuch\\x", "nosuch"), ("/$", "$")] {
+        for (raw, name) in [
+            ("/nosuch", "nosuch"),
+            (" /nosuch\\x", "nosuch"),
+            ("/$", "$"),
+        ] {
             assert!(
                 matches!(dest(raw, true), Err(AppError::LocationAliasNotFound(n)) if n == name),
                 "{raw:?}"
