@@ -25,7 +25,8 @@ pub type BoxFileSystem = RestCloudFileSystem<BoxProvider>;
 | 型 | 所在 | 用途 |
 | --- | --- | --- |
 | `RestCloudFileSystem<P>` | `rest_cloud_filesystem.rs` | `FileSystem` / `WritableFileSystem` トレイトの実装本体（共通）。`auth_service` / `reqwest::Client` / `base_url` と provider を保持し、全ページ収集ループ・件数ベースの cancel/progress ループ・トレイトブリッジを担う |
-| `BoxProvider` | `box_filesystem/provider.rs` | `CloudProvider` 実装。「1 ページ / 1 件」単位の API 呼び出しと Box 固有ポリシー（フラット id・`/folders`↔`/files`↔`/web_links` の 404 フォールバック・複製先導出・進捗表示名・`requires_create_before_write() == true`）のみを持つ |
+| `BoxProvider` | `box_filesystem/provider.rs` | `CloudProvider` 実装。「1 ページ / 1 件」単位の API 呼び出しと Box 固有ポリシー（フラット id・`/folders`↔`/files`↔`/web_links` の 404 フォールバック・複製先導出・進捗表示名・`requires_create_before_write() == true`・`supports_exclusive_create() == true`）のみを持つ |
+| `open_read` | `box_filesystem/reader.rs` | ダウンロードの実体（`GET /files/{id}/content`）。失敗後にだけ種別を確かめ、`web_link` は `Unsupported` に落とす（#1864）。`BoxProvider::open_read()` はここへ委譲するだけ |
 | `CloudStreamingReader` | `cloud_primitives.rs` | ダウンロードのストリーミング `Read` 実装（クラウド FS 共通）。`spawn_streaming_download()` が生成する |
 | `BoxWriter` | `box_filesystem/writer.rs` | アップロードの `Write` 実装（Simple multipart / chunked upload セッションを内包）。モジュール内の非公開型で、`open_write()` が `Box<dyn Write + Send>` として返す |
 
@@ -109,7 +110,7 @@ box://{id}:{name}/{id}:{name}/...
 | --- | --- |
 | `to_canonical_url()` | 上記 `box://...` 形式を返す |
 | `address_bar_path()` | 各セグメントの表示名を `/` で連結した人間可読パス（例 `Box/フォルダー1`） |
-| `parent()` | `segments.len() <= 1` なら `None`、それ以外は末尾セグメントを除去 |
+| `parent()` | `segments.len() <= 1`（ルート）なら `Some(Physical("cloud://"))`（ツリー階層の「クラウドドライブ」セクション、#656）、それ以外は末尾セグメントを除去 |
 | `box_child(id, name)` | `segments` に `(id, name)` を追加した子パスを返す（一覧/ナビ時に ID チェーンを保つ） |
 | `file_name()` | 末尾セグメントの表示名（未設定時は ID または `"Box"`） |
 | `normalize()` | `.` / `..` の概念がないため no-op（自身を複製して返す） |
@@ -266,7 +267,7 @@ Box の ID は種別を持たず、エンドポイントは **`files` / `folders
 | 一覧取得 | `list_directory` | ✅ 実装済 | `GET /folders/{id}/items` |
 | 存在確認 | `exists` / `try_exists` | ✅ 実装済 | `GET /folders\|files\|web_links/{id}`（`try_exists` は 404 だけ `Ok(false)`、他の失敗は `Err`、#2139） |
 | アイテム取得 | `get_item` | ✅ 実装済 | `GET /folders\|files\|web_links/{id}` |
-| ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}/content`（302 追従）。`web_link` は本体バイトを持たないので届かない |
+| ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}/content`（302 追従）。実体は `box_filesystem/reader.rs`。`web_link` は本体バイトを持たないので `AppError::Unsupported`（#1864） |
 | アップロード | `open_write` | ✅ 実装済 | `POST /files/{id}/content`（simple） / upload session（chunked） |
 | リネーム | `rename` | ✅ 実装済 | `PUT /files\|folders\|web_links/{id}` `{ "name": ... }` |
 | 削除 | `delete_items` | ✅ 実装済 | `DELETE /files\|web_links/{id}` ／ `DELETE /folders/{id}?recursive=true`（`recursive` はフォルダーの腕にだけ付く） |
@@ -274,7 +275,9 @@ Box の ID は種別を持たず、エンドポイントは **`files` / `folders
 | 移動 | `move_items` | ✅ 実装済 | `PUT /files\|folders\|web_links/{id}` `{ "parent": { "id": ... } }` |
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /files\|folders\|web_links/{id}/copy`（ラッパー） |
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /folders` `{ name, parent }` |
-| ファイル作成 | `create_file` | ✅ 実装済 | 空ファイルの simple upload（`POST /files/content`） |
+| ファイル作成 | `create_file` | ✅ 実装済 | 空ファイルの simple upload（`POST /files/content`）。同名があると 409 `item_name_in_use` で既存は変わらない（`supports_exclusive_create() == true`、#2627） |
+| 空フォルダー削除 | `remove_empty_dir` | ✅ 実装済 | `DELETE /folders/{id}`（`recursive` を付けない）。空でなければ 409 `folder_not_empty`、ファイル id は `folders` で 404 になりフォルダー以外は消えない（#2029） |
+| 検索 | サーバー側検索 | ✅ 実装済 | `GET /search`（offset は 10000 で頭打ち）。詳細は [search_backends.md](../../development/search_backends.md) |
 | タイムスタンプ変更 | `update_timestamps` | ✅ 実装済（更新日時のみ） | `PUT /files\|folders/{id}` `{ "content_modified_at": ... }`。`TimestampSupport::ModifiedOnly`（#1847）。読み側を `content_modified_at` へ移したことで、**書ける口と読む値が同じフィールドになった**（#1846 の時点で非対応だったのは、読み側が指定不能な `modified_at` だったため）。作成日時は不可——`content_created_at` はフォルダーで `content_modified_at` に連動して動き、独立に指定できない。**秒未満は落として送る**（Box は小数部を RFC 3339 と認めず 400 を返す。実測 2026-08-24。Google Drive は逆に秒未満まで渡す必要がある・#1845）。**ここだけ試す族が 2 つで、`web_links` を含めてはならない**（#1858）。改名・移動・削除・コピーは `web_links` を 3 族目に足したが、`content_modified_at` を載せた `PUT /web_links/{id}` は **200 を返して黙って無視し、`modified_at` はその PUT で「今」へ進む**（実測 2026-08-24）——足すと「成功と出るのに変わらない」（#1828 と同じ形）になる。**同じ `update_item` を通る操作でも「web_link に届くか」は操作ごとに違う。** そこで `web_link` は `AppError::Unsupported` へ落とす（#1847。`PUT /files\|folders/{id}` が両方 404 になり、そのままだと実体は在るのに「見つからない」という嘘のエラーになるため）。判定は失敗した後の `GET /web_links/{id}` 1 本なので、成功経路の往復は増えない |
 | 属性変更 | `set_attributes` | ❌ 非サポート | （`AppError::Unsupported`） |
 | ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | `box://{id}` から合成するが、**綴りを決める種別を訊く往復が 1 本要る**（#1859。`GET /files\|folders\|web_links/{id}`、ファイル先行なので通常のファイルは 1 往復）。URL の経路は種別ごとに厳密で、取り違えると Box 内の 404 になる（5.1.1） |
@@ -315,12 +318,20 @@ Box の Web URL は id だけで決まる純関数（`domain/cloud_web_url.rs` �
 無いため、`create_file()` で**空ファイルを simple upload** して**実 ID を取得**し、その後 `open_write()` が
 その ID へ**新バージョン**をアップロードする（Google Drive と同パターン）。
 
+`create_file()` は同名のファイルがあると 409 `item_name_in_use` を返し、既存の中身を変えない。
+`supports_exclusive_create()` は `true`（#2627。実アカウントの生 API プローブ、2026-10-13）。
+
 ### 5.3 ダウンロード（`open_read`）
 
 `GET /files/{id}/content` を呼び、`302` リダイレクト（実体の配信 URL）を追従してストリーミング受信する。
-`BoxProvider::open_read()` は共通プリミティブ `spawn_streaming_download()`（`cloud_primitives.rs`）へ
-リクエストと Box 固有のレスポンス検証を渡すだけの薄い橋渡しで、実体の `Read` は共通の
+実体は `box_filesystem/reader.rs` の `open_read` で、`BoxProvider::open_read()` はそこへ委譲するだけ。
+`open_read` は共通プリミティブ `spawn_streaming_download()`（`cloud_primitives.rs`）へ
+リクエストと Box 固有のレスポンス検証を渡し、実体の `Read` は共通の
 `CloudStreamingReader`（バックグラウンドスレッド + `sync_channel` バッファ 4）である。
+
+ダウンロードが失敗したときにだけ `GET /web_links/{id}` で種別を確かめ、`web_link`（ブックマーク）なら
+`AppError::Unsupported` に落とす（#1864）。ブックマークに本体バイトは無く `/files/{id}/content` は 404 に
+なるため。成功経路には往復を足さない。
 
 ### 5.4 アップロード（`open_write`）
 
@@ -422,6 +433,8 @@ chunked upload のバックグラウンドタスクは既存の Tokio ランタ�
 | トークン無効（HTTP 401） | `AppError::Unauthorized` |
 | HTTP / ネットワーク / JSON パース失敗 | `AppError::BoxError` |
 | 属性変更 | `AppError::Unsupported` |
+| `web_link` の `open_read` / 更新日時の変更 | `AppError::Unsupported`（#1864 / #1847） |
+| `files` / `folders` / `web_links` の最後の族まで 404 | `AppError::PathNotFound`（4.4） |
 | キャンセル | `AppError::OperationCancelled` |
 
 ---

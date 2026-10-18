@@ -27,10 +27,11 @@ UI コンポーネントの一覧です。多くは `src/presentation/components
 | InfoTip（#896） | `components/info_tip.rs` | — | 自前 `NextFilerInfoTip`（`WS_POPUP`） | なし |
 | PopupMenu（#853） | `components/popup_menu.rs`＋`components/menu_builder.rs` | [popup_menu.md](popup_menu.md) | 自前 `NextFilerPopupMenu`（`WS_POPUP` ×N） | なし（`MenuBuilder` が直接開く） |
 | Tooltip | `components/tooltip.rs` | [toolbar.md](toolbar.md) | システム `TOOLTIPS_CLASS` | なし |
+| SplitDropOverlay（#1497） | `components/split_drop_overlay.rs` | [tab_control.md](tab_control.md) §8.4.2 | 自前 `NextFilerSplitDropOverlay`（所有者付きの `WS_POPUP`＋`WS_EX_LAYERED`。マウスは `WS_EX_TRANSPARENT` で奪わない） | なし |
 | DateTimeField（#996） | `components/date_time_field.rs` | [dialogs/properties.md](dialogs/properties.md) | 自前 `NextFilerDateTimeField` | `DateTimeFieldOperation` |
 
 - ウィンドウクラス名はクラス登録時に渡している実文字列で、すべて `NextFiler` 接頭辞に揃えてあります（#1662。綴りは `tests/product_name_test.rs` が機械で固定しています）。
-- **窓を持たないものはこの表に載せません。** `components/notification_history.rs`（#1411。`ToastManager` が抱える通知の控え）は `src/presentation/components/` 以下にありますが、描画も入力も担わない純データなので、下の所有関係の図にだけ現れます。
+- **窓を持たないものはこの表に載せません。** `components/notification_history.rs`（#1411。`ToastManager` が抱える通知の控え）は `src/presentation/components/` 以下にありますが、描画も入力も担わない純データなので、下の所有関係の図にだけ現れます。同じく窓を持たない純データの例は `job_history.rs`（#2020。完了ジョブの控え）・`job_list.rs`（#2019）・`undo_history.rs`（#1463）・`path_completion.rs` / `path_completion_session.rs`・`omnibar.rs`（`OmnibarMode`）・`view_factory.rs` など（網羅は `components/` の各ファイルを正典とする）です。
 - **トレイトを実装していても差し替えられるとは限りません。** `Box<dyn ...>` として保持しているのは ListView / TreeView / TabControl / AddressBar / Toolbar の 5 つだけです。BreadcrumbBar・StatusBar・DateTimeField は保持側が具象型なので、トレイトはインターフェースの宣言にとどまり、テスト用モックへ差し替える余地はありません（DriveBar は `ToolbarOperation::get_drive_bar` が `&dyn DriveBarOperation` として公開するため、Toolbar ごと差し替えれば届きます）。
 
 ---
@@ -55,7 +56,8 @@ MainWindow（HWND / GWLP_USERDATA → WindowState）
         │   ├─ cloud_status_icons: CloudStatusIcons（status_bar のオーナードロー区画へ描画）
         │   └─ preview_host: PreviewHost（#795。プレビューペイン ON で遅延生成）
         │       ├─ text_body: TextBody（#1362。本文を載せる読み取り専用 EDIT）
-        │       └─ find: FindBar（#1362。本文内検索の帯。入力欄 1 枚の EDIT）
+        │       ├─ find: FindBar（#1362。本文内検索の帯。入力欄 1 枚の EDIT）
+        │       └─ handler_sessions: SessionTable（#1363。IPreviewHandler を UI スレッドの外でホストする生成の締切と隔離を持つ）
         ├─ pane_manager: PaneManager
         │   └─ panes: Vec<Pane>（単一ペインなら 1 個、2 ペイン表示で 2 個）
         │       ├─ tab_control: Box<dyn TabControlOperation> → TabControl
@@ -66,12 +68,14 @@ MainWindow（HWND / GWLP_USERDATA → WindowState）
         │   └─ view: Box<dyn TreeViewOperation> → ItemListView（ツリーモード）
         ├─ toast_manager: ToastManager → NextFilerToast ×N
         │   └─ history: NotificationHistory（#1411。出した通知の控え。窓は持たない）
+        ├─ job_history: JobHistory（#2020。完了ジョブの控え。窓は持たない）
         └─ panels: Vec<Box<dyn Panel>>（#483。AddressBarPanel / TreeViewPanel）
 ```
 
 - **Win32 の親子は上図と一致しません。** `DriveBar` は Rust では `Toolbar` が所有しますが、ウィンドウとしてはコマンドバーの子ではなくメインウィンドウの子（`WS_CHILD`）です（`Toolbar::new` が受け取った `parent` へ直接作るため、帯とは兄弟）。プレビューペインの `PreviewHost` も同じくメインウィンドウの子で、ペインの子ではありません。
 - **`WS_POPUP` のウィンドウは親ではなくオーナーを持ちます。** `CreateWindowExW` の同じ引数でも、`WS_CHILD` なら親、`WS_POPUP` ならオーナーとして解釈されます。トースト・InfoTip・`Tooltip`（コマンドバー用と `CloudStatusIcons` 用の 2 つ）がこれに当たり、いずれもオーナーはメインウィンドウです。**`Tooltip` は Rust では `Toolbar` の所有ですが、`DriveBar` のような子ウィンドウではありません**（ツール自体は `TTF_SUBCLASS` で対象ウィンドウの矩形へ登録します）。
 - **`PreviewHost` の子は Win32 の子ウィンドウでもあります**（#1362）。本文の `TextBody` と検索バーの `FindBar` はどちらもホストの `WS_CHILD` な EDIT で、上の 2 つ（`DriveBar` / `Tooltip`）と違ってRust の所有と Win32 の親子が一致します。地と文字色はホストが `WM_CTLCOLOREDIT` で返し、スクロールバーだけは `SetWindowTheme` を明暗で切り替えます（非クライアント側には `WM_CTLCOLOREDIT` が効かないため）。
+- **`IPreviewHandler`（#1363）の holder も Win32 の子です。** `PreviewHost` の子として `Static` の `WS_CHILD` を `handler_session.rs` が作り、ハンドラーはそこへ `SetWindow` で描きます。holder は**ワーカースレッドで作られる**ので、作った時点で UI スレッドの窓と結ばれ、UI 側の同期の窓操作（ホストの破棄など）がそのスレッドを待つようになります。ハンドラーの初期化（ファイルを同期 I/O で開く）は holder を作る前に済ませ、UI まで止まらないようにしています。
 - **`PreviewHost` は 1 個だけ**です（`UIComponents::preview_host`）。かつては Quick Look ポップアップ（#40）が自分のクライアント全域にもう 1 個敷いており、開いている間はそちらが描画先を奪っていましたが、#1531 でポップアップごと廃止してプレビューペインへ一本化しました。
 - `Panel`（#483）はコンポーネントを所有しません。アクティブ URL を保持し、変化したときに `PanelContext` 経由でアドレスバー／ツリーを更新させる薄いアダプターです。
 - `ItemListView` はリストとツリーで**同じウィンドウクラスの同じ実装**で、モードだけが異なります。リストはタブごとに 1 個、ツリーはウィンドウ全体で 1 個です。`InfoTip` を持つ内部状態も両モード共通ですが、チップを出すのはリストだけなので、ツリー側ではポップアップが 1 つも作られません。
@@ -96,7 +100,7 @@ on_tab_selected()（main_window/app_messages.rs）
 NavigationController::refresh_pane() で再列挙
 ```
 
-子ウィンドウ起点の通知（`CloseTab` / `TabSelected` / `ShowCommandOverflow` / `BreadcrumbSegmentClicked` / `BreadcrumbEditRequested`）は宛先の親が常に有効なので同期送信です。例外はパンくずの `BreadcrumbFlyoutRequested`（#825）で、親の処理がそのバーの状態を書き換えるため投函します。詳細は [async_message_flow.md](../../architecture/async_message_flow.md) を参照してください。
+子ウィンドウ起点の通知（`CloseTab` / `TabSelected` / `ShowCommandOverflow` / `BreadcrumbSegmentClicked` / `BreadcrumbEditRequested` / タブドラッグ中の `TabSplitHover`〔#1497。戻り値で 2 ペイン化の落とし先かを返す〕など）は宛先の親が常に有効なので同期送信です。例外はパンくずの `BreadcrumbFlyoutRequested`（#825）で、親の処理がそのバーの状態を書き換えるため投函します。ほかにも子の側から投函するものがあります（詳細パネルの `InfoPaneAction`〔`preview_host.rs`、#1507〕、ハンドラー生成の決着を知らせる `PreviewHandlerSettled`〔#1363〕、マウスジェスチャの `RunUserCommandAlias`〔`gesture.rs`、#1436〕など）。詳細は [async_message_flow.md](../../architecture/async_message_flow.md) を参照してください。
 
 ### ファイルダブルクリック
 
@@ -108,8 +112,8 @@ ItemListView が親へ WM_NOTIFY（ILVN_ITEM_ACTIVATED）
 listview_notify_handler::handle_item_activated()
   ↓
 項目の FileType で分岐
-  ├─ ParentDir  → NavigationController::navigate_go_up()
-  ├─ Directory  → NavigationController::navigate_to_path()
+  ├─ ParentDir  → NavigationController::navigate_go_up_ignoring_filter()（#1442。行を選んで開く操作なので、即時フィルター中でもそのまま移動する）
+  ├─ Directory  → listview_notify_handler::open_directory_listing_item()（検索結果・ID ベースのクラウドの行き先の規則は VirtualPath::child_for_listing_item が持つ）→ navigate_to_path()
   ├─ Archive    → VirtualPath::enter_archive() → navigate_to_path()
   └─ File 他    → FileExecuteController::open_file_item()（#857 の能力ベース分岐）
   ↓（ディレクトリ系）
@@ -130,13 +134,13 @@ ListViewOperation::set_model() で ItemModel を差し替え（一覧の唯一�
 
 ### GWLP_USERDATA ポインタパターン
 
-自前ウィンドウクラスはいずれも `GWLP_USERDATA` に状態の生ポインタを格納します。**置き方と解放のしかたは 3 通り**あり、どれを使うかで「いつ null になるか」が変わります。
+自前ウィンドウクラスは `GWLP_USERDATA` に状態の生ポインタを格納します（例外は `SplitDropOverlay`〔#1497〕で、窓がスレッドに 1 つだけなので `thread_local!` に持ち、`GWLP_USERDATA` を使いません）。**置き方と解放のしかたは 3 通り**あり、どれを使うかで「いつ null になるか」が変わります。
 
 | 型 | ポインタの置き方 | 解放 | 使用箇所 |
 | --- | --- | --- | --- |
-| A: Rust 側が `Box` を持つ | `CreateWindowExW` の**後**に `SetWindowLongPtrW`（`Box` はラッパー構造体のフィールド） | ラッパーの `Drop` でポインタを 0 にするだけ（`Box` は通常どおり落ちる） | `TabControl` / `BreadcrumbBar` / `DriveBar` / コマンドバー |
+| A: Rust 側が `Box` を持つ | `CreateWindowExW` の**後**に `SetWindowLongPtrW`（`Box` はラッパー構造体のフィールド） | ラッパーの `Drop` でポインタを 0 にするだけ（`Box` は通常どおり落ちる） | `TabControl` / `BreadcrumbBar` / `DriveBar` / コマンドバー / `HomeView`（`home_view.rs`） |
 | B: `lpCreateParams` で渡す | `CreateWindowExW` の最終引数へ `Box::into_raw`、`WM_NCCREATE` で `SetWindowLongPtrW` | `WM_DESTROY` でポインタを 0 にしてから `Box::from_raw` | `ToastNotification` / `PreviewHost` / `ItemListView` |
-| C: 生成後に `Box::into_raw` | `CreateWindowExW` の後に `SetWindowLongPtrW(..., Box::into_raw(state))` | `WM_NCDESTROY`（`DateTimeField`）/ `WM_DESTROY`（`InfoTip`）で `Box::from_raw` | `DateTimeField` / `InfoTip` |
+| C: 生成後に `Box::into_raw` | `CreateWindowExW` の後に `SetWindowLongPtrW(..., Box::into_raw(state))` | `WM_NCDESTROY`（`DateTimeField`）/ `WM_DESTROY`（`InfoTip` / `PopupMenu`）で `Box::from_raw` | `DateTimeField` / `InfoTip` / `PopupMenu`（`popup_menu/window.rs`） |
 
 ```rust
 // A: ラッパーが Box を持ち、ウィンドウへは借用ポインタだけ渡す
@@ -183,7 +187,7 @@ fn scale(px: i32, dpi: u32) -> i32 {
 
 DPI 変更はメインウィンドウの `WM_DPICHANGED` で検出し、次の順で配ります（`main_window/layout.rs`）。
 
-1. `ThemeState::update_dpi()` で `Theme` の DPI を更新し、フォントを作り直す
+1. `ThemeState::update_dpi()` で `Theme` の DPI を更新し、タイトルバー・タスクバーのアイコンを新しい DPI の大きさで付け直し（`icon_helper::apply_app_icon`、#2193）、フォントを作り直す
 2. Windows が渡してくる推奨矩形へ `SetWindowPos`
 3. `LayoutController::apply_theme_all()` が各コンポーネントへ配る
 4. `CloudStatusIcons::on_dpi_change()` / `ToastManager::update_dpi()`

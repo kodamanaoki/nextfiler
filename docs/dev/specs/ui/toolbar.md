@@ -9,7 +9,7 @@
 コマンドの実体は [`menu`](../../../../src/presentation/components/menu.rs) の `IDM_*` で、クリック時は `WM_COMMAND(IDM_*)` を親へ送るだけです。メニューバー・コマンドパレット（#42）と同じディスパッチへ合流するため、**コマンドバー専用の ID 空間も専用の実行経路も持ちません**。
 
 - **ウィンドウクラス:** 自前登録 `NextFilerCommandBar`（`WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_TABSTOP`）
-- **実装ファイル:** `src/presentation/components/toolbar.rs` ＋ `toolbar/{commands,state,renderer,event_handler}.rs`
+- **実装ファイル:** `src/presentation/components/toolbar.rs` ＋ `toolbar/{commands,state,renderer,event_handler,accessible}.rs`（`accessible.rs` は支援技術への公開、#1222。[アクセシビリティ](../../development/accessibility.md)）
 
 ### 1.1 表示・非表示（#1505）
 
@@ -108,12 +108,14 @@ id・表示名・グリフ・ショートカット表記・有効条件は [`com
 | `get_handle()` | バーの `HWND` を返す |
 | `get_drive_bar()` | `Option<&dyn DriveBarOperation>` を返す |
 | `resize(x, y, w, h)` | バー・`DriveBar` を配置し、ボタンのレイアウトを再計算する |
-| `apply_theme(colors, drive_colors, dpi, font)` | 配色・DPI・フォントを反映する（テーマ切替と DPI 変更の双方から呼ばれる） |
+| `set_focus()` | 帯そのものへフォーカスを移す（#827 の `Tab` 巡回の入口。移す先はボタンではなく常に帯で、どのボタンを指すかは帯自身が持つ） |
+| `apply_theme(colors, drive_colors, menu_style, dpi, font)` | 配色・DPI・フォントを反映する（テーマ切替と DPI 変更の双方から呼ばれる）。`menu_style` は `DriveBar` のドロップダウン（自前ポップアップ、#853）用 |
 | `set_command_context(context)` | コマンドの実行可否を更新する |
 | `overflow_items()` | 「…」に載せるコマンドを `(IDM_*, 有効)` の並びで返す |
 | `set_mica_active(active)` | ヘッダー帯の Mica 延長可否（#822）を反映する。既定は no-op（モック用） |
+| `apply_accessible_name()` | 支援技術向けの名前を現在のロケールで載せ直す（#1667）。既定は no-op。帯自身の名前だけを載せ、内側の `DriveBar` は呼び出し側が `get_drive_bar()` 越しに載せ直す |
 
-`apply_theme` が `&Theme` ではなく Copy な導出値（`CommandBarColors` / `DriveBarColors`）を受け取るのは、呼び出し側の `LayoutController` が `theme_state` と `ui_components.toolbar` を同時に借りるためです（テーマへの参照を持ったままバーを可変借用できない）。`drive_colors` は `DriveBar` 用の別配色で、Mica 帯上の不透明な島として描くため導出が異なります（#832）。
+`apply_theme` が `&Theme` ではなく Copy な導出値（`CommandBarColors` / `DriveBarColors`）を受け取るのは、呼び出し側の `LayoutController` が `theme_state` と `ui_components.toolbar` を同時に借りるためです（テーマへの参照を持ったままバーを可変借用できない）。`drive_colors` は `DriveBar` 用の別配色で、Mica 帯上の不透明な島として描くため導出が異なります（#832）。`menu_style`（`MenuPopupStyle`）は `DriveBar` のドロップダウンを自前ポップアップで描くためのテーマで、導出元のトークンを丸ごと要るため、薄い導出ビューの `DriveBarColors` とは別に渡します。
 
 ---
 
@@ -144,27 +146,28 @@ id・表示名・グリフ・ショートカット表記・有効条件は [`com
 
 ## 6. DPI スケーリング
 
-すべての寸法は `Toolbar::scale`（`px * dpi / 96`）でスケールします。DPI は `apply_theme(_, _, dpi, _)` で受け取り、`WM_DPICHANGED` とテーマ切替の双方がこの 1 点を通ります。DPI が変わるとグリフ `HICON` も現在の色・サイズで描き直します（`rebuild_icons`）。
+すべての寸法は `Toolbar::scale`（`px * dpi / 96`）でスケールします。DPI は `apply_theme(_, _, _, dpi, _)` で受け取り、`WM_DPICHANGED` とテーマ切替の双方がこの 1 点を通ります。DPI が変わるとグリフ `HICON` も現在の色・サイズで描き直します（`rebuild_icons`）。
 
 ---
 
 ## 7. コマンドの実行可否
 
-`CommandContext`（`command_registry`）は `has_target` / `has_items` / `writable` / `target_writable` / `has_parent` / `clipboard_has_files` / `has_real_dest` / `local_dest` / `can_go_back` / `can_go_forward` で、`StatusUiController::command_context` がアクティブペインの状態から組み立てます。履歴の 2 つはペインではなく**アクティブタブ**の `Navigator` から取ります（タブを切り替えれば履歴も切り替わる）。「操作対象があるか」は `Pane::get_selected_items` と同じ規則で数えます（チェック集合が空ならフォーカス行が対象。フォーカスがツリーにあればツリーのノード）。ここがずれると「押せるのに何も起きない／押せないのにメニューからは実行できる」不一致になります。
+`CommandContext`（`command_registry`）は `has_target` / `has_items` / `writable` / `target_writable` / `has_parent` / `clipboard_has_files` / `has_real_dest` / `local_dest` / `can_go_back` / `can_go_forward` などの主なもの（網羅は `command_registry` の `CommandContext` を正典とする）で、`StatusUiController::command_context` がアクティブペインの状態から組み立てます。履歴の 2 つはペインではなく**アクティブタブ**の `Navigator` から取ります（タブを切り替えれば履歴も切り替わる）。「操作対象があるか」は `Pane::get_selected_items` と同じ規則で数えます（チェック集合が空ならフォーカス行が対象。フォーカスがツリーにあればツリーのノード）。ここがずれると「押せるのに何も起きない／押せないのにメニューからは実行できる」不一致になります。
 
 書き込み可否は 2 つに分かれます（#1328）。`writable` は**アクティブペインのカレント**へ書けるか（新規フォルダー・新規ファイル・貼り付けの可否）、`target_writable` は**操作対象そのもの**を書き換えられるか（削除・名前の変更・複製・移動などの可否）です。分かれているのは、対象の FS がカレントの FS と一致するとは限らないためです——リストにフォーカスがあれば対象は今の一覧の項目なので一致し、`writable` をそのまま流します。ツリーにフォーカスがあるときの対象はアクティブペインとは別の場所を指しうる（アーカイブを開いたままツリーのローカルフォルダーを消す等）ので、`target_writable` は真のまま通し、実際に書く FS での判定は実行側（`FileOperationController::writable_or_warn`）へ委ねます。ツリーノードの FS を引くには `Navigator::resolve_fs`（`&mut` を要し、アーカイブなら実体を開きにいく）が必要で、選択のたびに走るこのホットパスには置けない、という制約もあります。例外は同期フォルダーのルート（ツリーの「同期フォルダー」節直下のノード・`sync://` 一覧）で、FS を引かずに構造とパスの形だけで判定できるので、`synced_root_target`（#2449）で移動・削除・切り取りを淡色にします（判定は実行側の門番 `FileOperationController::synced_root_selection` と同じ 1 本。詳細は [treeview.md](treeview.md)）。同じく構造判定で済むものとして、ツリーの改名できない疑似ノード（セクション見出し・ドライブ・クラウドルート・ピン留め・同期フォルダー項目など。全体は [treeview.md](treeview.md) の判定表）では `unrenamable_tree_target`（#2461）で名前の変更・一括リネームを淡色にします（判定は改名の合流点 `rename_target` の拒否と同じ `FileOperationController::unrenamable_tree_selection`）。新規フォルダー・新規ファイルは `writable` に加えて `has_real_dest`（カレントが検索結果・タグの一覧など実体を持たない合成ビューでないか, #2256）も見ます——`writable` だけでは、合成ビューの `as_writable()` が基底 FS へ委譲して真を返す場合（検索結果）を弾けないためです。複製は `has_real_dest` の代わりに `has_real_dest || in_search_view` を見ます（#2261）——検索結果の複製先はカレントではなく各項目の元の親フォルダーに決まるため、`has_real_dest` が偽（実体のある単一の宛先を持たない）でも検索結果（`in_search_view`）なら有効にします。タグの一覧は `in_search_view` が偽のままなので、引き続き無効です。
 
 例外は `..`（`ParentDir`）にフォーカスがあるときです（#1274）。`Pane::get_selected_file_items` は `..` を対象から落とす（＝ファイル操作は空振りする）一方、`has_target` は真のままにします。「開く」（`X`）は `..` でも上へ移動として正当に働き、その対象は選択ではなく `NavigationController::get_focused_item` から来るためです。「実行できるのに押せない」ほうが害が大きい、という実行可否の述語のポリシーに従っています。
 
-同じ `CommandContext` は、トグルコマンドの**現在状態**も併せて運びます（#1266）: `tree_visible` / `grid_view` / `show_hidden` / `preview_visible`。これは実行可否ではなくメニューのチェックマーク（`Command::checked`）用で、コマンドバーのボタン外観には現在使っていません。埋めるのは `WM_INITMENUPOPUP` 用の `StatusUiController::menu_command_context` だけで、**`command_context` は `false` のまま残します**——こちらは選択行が動くたびに走るため、config 読み取りを伴う隠しファイルの解決を入れると矢印キー 1 打ごとに UI スレッドでファイル I/O が走ります。詳細は [レイアウト仕様の「メニューバー」](layout.md#22-メニューバー) を参照してください。
+同じ `CommandContext` は、トグルコマンドの**現在状態**も併せて運びます（#1266）。例: `tree_visible` / `grid_view` / `show_hidden` / `preview_visible`。これは実行可否ではなくメニューのチェックマーク（`Command::checked`）用で、コマンドバーのボタン外観には現在使っていません。埋めるのは `WM_INITMENUPOPUP` 用の `StatusUiController::menu_command_context` だけで、**`command_context` は原則 `false` のまま残します**——こちらは選択行が動くたびに走るため、config 読み取りを伴う隠しファイルの解決を入れると矢印キー 1 打ごとに UI スレッドでファイル I/O が走ります。例外は `tree_visible`（#1468）と `side_pane_open`（#2611）で、`command_context` も埋めます。この 2 つは `enabled` の述語（`is_tree_visible` など）が参照し、ホットパス側で `false` に固定するとコマンドパレットの候補（`palette_candidates` は `enabled` で絞る）から該当コマンドが消えるためです。値は `LayoutState` の bool を読むだけで、config も FS も触りません。詳細は [レイアウト仕様の「メニューバー」](layout.md#22-メニューバー) を参照してください。
 
-更新の入口は `StatusUiController::update_command_states` です。呼び出し経路は 3 本あります。
+更新の入口は `StatusUiController::update_command_states` です。呼び出し経路は 4 本あります。
 
 | 経路 | 契機 |
 | --- | --- |
 | `StatusUiController::update_status_bar` の末尾 | ナビゲーション・ファイル操作の完了など、状態が動いた後の再描画点（事実上ここへ集まっている） |
 | `listview_notify_handler`（`ILVN_COMMAND_TARGET_CHANGED`） | リストの操作対象（チェック集合 / フォーカス行）が変わったとき。非アクティブペインからも届くが、可否はアクティブペインだけで決まるためそのまま再計算してよい |
 | `treeview_notify_handler`（`ILVN_GOT_FOCUS`） | ツリーがフォーカスを得たとき。対象は「フォーカスのあるペイン」で決まるため、選択そのものが動かなくても計算し直す（リスト側はフォーカス獲得が `PanelHost::url_changed` → `update_status_bar` へ流れるので明示呼び出しを持たない） |
+| `main_window.rs` の `WM_CLIPBOARDUPDATE` | クリップボードの中身が変わったとき。貼り付けの可否（#873）がクリップボードの中身で変わるため、ボタンへ即時反映する（メニューは `WM_INITMENUPOPUP` で毎回取り直すので不要） |
 
 - `set_command_context` は文脈が同じなら再描画しません。
 - 無効になったボタンからは hover / 押下 / フォーカスを外します（押しても何も起きないボタンがフォーカス枠を持ったままになるのを防ぐ）。
@@ -176,7 +179,7 @@ id・表示名・グリフ・ショートカット表記・有効条件は [`com
 
 「…」を押すと、`AppMessage::ShowCommandOverflow { x, y }`（「…」の左下の画面座標）を親へ送ります。メニューの構築には i18n 文言とコマンド可否が要り、それらは `WindowState` 側の責務のため、バーは座標を渡すだけです。
 
-親側（`StatusUiController::show_command_overflow`）は `overflow_items()` の並びから `MenuBuilder` でポップアップを組み、`TrackPopupMenu(TPM_RETURNCMD)` で選択を受け取り、`WM_COMMAND` としてメインウィンドウへ送り直します（`TPM_RETURNCMD` は自動送出しないため）。これでメニューバー・コマンドパレットと同じディスパッチへ合流します。
+親側（`StatusUiController::show_command_overflow`）は `popup_host::with_state`（#1725）の中で `overflow_items()` の並びから `MenuBuilder::with_style` の自前ポップアップ（#853）を組み、選択されたコマンドを `popup_host::forward_as_command` で `WM_COMMAND` としてメインウィンドウへ送り直します。これでメニューバー・コマンドパレットと同じディスパッチへ合流します。開閉と借用の区間割りは [popup_menu.md §1.1](popup_menu.md#11-開くのは-popup_host-だけ1725) を参照してください。
 
 ---
 
@@ -193,7 +196,7 @@ hover のバックプレートは即時に現れず、短いフェードで出�
 
 ハイコントラスト（#905）では角丸を 0 にし、hover / pressed を**塗らずに `hover_stroke` の 1px 枠**で示します。アイコンは `apply_theme` の時点で色を焼き込んだ `HICON` なので、面を `COLOR_HIGHLIGHT` で塗るとグリフだけ取り残されてコントラストが崩れるためです。この枠は hover 表現そのものなので、GDI+ が使えない場合も `FrameRect` で必ず描きます（塗りと違って「無くても分かる」装飾ではない）。
 
-配色 `CommandBarColors` は `theme.rs` でカラートークンから導出します（`bar_bg` / `button_hover_bg` / `button_pressed_bg` / `icon` / `icon_disabled` / `separator` / `focus_stroke`）。
+配色 `CommandBarColors` は `theme.rs` でカラートークンから導出します（`bar_bg` / `button_hover_bg` / `button_pressed_bg` / `icon` / `icon_disabled` / `separator` / `focus_stroke` / `hover_stroke` / `high_contrast`）。`hover_stroke` はハイコントラストで hover / pressed を示す 1px 枠の色（#905）、`high_contrast` は角丸を落として塗りではなく枠で描くかの旗です。
 
 ---
 
@@ -213,7 +216,7 @@ Tab 巡回にはアプリ独自の順序として入っています（#827）。
 
 #### `WM_CHAR` の破棄
 
-Space / Enter による実行の直前に、キューへ積まれた `WM_CHAR` を `PeekMessageW(PM_REMOVE)` で 1 件捨てます。メッセージループの `TranslateMessage` は `WM_KEYDOWN(VK_SPACE / VK_RETURN)` から `WM_CHAR` を生成しますが、こちらはその `WM_KEYDOWN` の処理中にメニュー（`TrackPopupMenu`）やダイアログという**入れ子のモーダルループ**へ入るため、残った `WM_CHAR` がそちらへ流れ込みます。実機で確認した症状（どちらもこの 1 行で消える）:
+Space / Enter による実行の直前に、キューへ積まれた `WM_CHAR` を `PeekMessageW(PM_REMOVE)` で 1 件捨てます。メッセージループの `TranslateMessage` は `WM_KEYDOWN(VK_SPACE / VK_RETURN)` から `WM_CHAR` を生成しますが、こちらはその `WM_KEYDOWN` の処理中にメニュー（自前ポップアップ、#853）やダイアログという**入れ子のモーダルループ**へ入るため、残った `WM_CHAR` がそちらへ流れ込みます。実機で確認した症状（どちらもこの 1 行で消える）:
 
 - 「…」を Space / Enter で開くと、メニューが `WM_CHAR` をニーモニック不一致とみなして警告音を鳴らす
 - コピー等を Space で実行すると、開いたダイアログの入力欄へ空白が入る
@@ -226,7 +229,8 @@ Space / Enter による実行の直前に、キューへ積まれた `WM_CHAR` �
 
 - ツールはバー自身へ紐づけているため、矩形は**バーのクライアント座標**で渡します（親の座標へ換算してはいけない）。
 - 幅が足りず落としたボタンのツールは矩形を空にして当たらなくします（前回の矩形が残ると、そこに居ないボタンのツールチップが出る）。
-- 文言は `command_registry` の `name_key` を `tr()` で解決し、ショートカットがあるコマンドは `名前 (キー)` の形で併記します。言語切替でも文言が変わるため `apply_theme` から張り替えます。
+- 文言は `command_registry` の `name_key` を `tr()` で解決し、ショートカットがあるコマンドは `名前 (キー)` の形で併記します。キー表記は実効の束縛表（`binding::effective()`）から導出するので（`shortcut_label`、#2372）、`[keybindings]` の再割当・解除も表記に届きます。言語切替でも文言が変わり、`[keybindings]` の変更も `SettingsChanged` が実効束縛表を作り直してから `apply_theme` 経由で届くため、どちらも `apply_theme` から張り替えます。
+- 「…」メニューの項目も、ショートカットを `\t` 区切りで併記します（`display_name`。自前ポップアップは `\t` 以降を右端の列に描く、[popup_menu.md](popup_menu.md)）。
 
 ---
 
@@ -239,6 +243,7 @@ Space / Enter による実行の直前に、キューへ積まれた `WM_CHAR` �
 | `WM_TIMER`（ID 1） | hover フェードのコマ送り（#682）。進行中だけ張る |
 | `WM_LBUTTONDOWN` / `WM_LBUTTONUP` | 押下・実行（`SetCapture` / `ReleaseCapture`） |
 | `WM_GETDLGCODE` | ←→ と Space / Enter を自前処理すると宣言 |
+| `WM_GETOBJECT` | 支援技術（MSAA）への公開（#1222）。`OBJID_CLIENT` のときだけ `accessible::on_get_object` が答える。`wnd_proc` は処理の後に `accessible::notify_changes` を呼んで変化を通知する。詳細は [アクセシビリティ](../../development/accessibility.md) |
 | `WM_KEYDOWN` | フォーカス移動・実行 |
 | `WM_SETFOCUS` / `WM_KILLFOCUS` | フォーカス枠の表示 |
 | `WM_COMMAND`（親へ送出） | コマンド実行（`code` = 0、メニュー選択と同じ形） |

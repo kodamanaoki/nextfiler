@@ -49,7 +49,11 @@ Infrastructure
 4. 変換後の `toml::Value` を `AppConfig` へデシリアライズする。
 
 いずれかの段階で失敗した場合は、起動を妨げないようデフォルト値で続行し warn ログを残す
-（`ConfigRepository::load` のエラーハンドリング方針）。
+（`ConfigRepository::load` のエラーハンドリング方針）。失敗は `load_reporting` が
+`ConfigLoadFailure` として返し、起動時にトーストで通知する。読めなかった原本は
+`preserve_if_unreadable` が `.invalid` へ退避し（退避できなければ以降の `save` を止める
+`save_blocked`）、上書き保存の前には直前の内容を `.bak` に 1 世代だけ残す（#1290 / #1446）。
+詳細は [設定・構成](../specs/operations/configuration.md#全体フォールバックの通知と原本の退避1290) を参照。
 
 ### バージョンの扱い
 
@@ -170,9 +174,12 @@ pub const MIGRATIONS: &[Migration] = &[
 （`test_load_v0_config_without_version_field` / `test_load_v1_config_with_empty_user_sftp_keys`
 が v0 / v1 の回帰テストの雛形）。
 
-`window` は `Option` でも `#[serde(default)]` でもない必須フィールドなので、固定 TOML
-には検証対象と関係なく `[window]` を含めること。欠けるとデシリアライズが失敗し、
-`load` がデフォルト値へフォールバックして**テストが移行結果ではなく既定値を見る**。
+`AppConfig` はコンテナ属性 `#[serde(default)]` を持つ（`src/domain/config.rs`、#1289）ので、
+`[window]` が無い固定 TOML でも `window` だけが既定になり、読み込み自体は失敗しない。
+全体が既定へ落ちるのは TOML として壊れているときと、型が合わないフィールドがあるとき
+（`ConfigLoadFailure::Parse` / `Deserialize`）。固定 TOML に型の合わない値を書くと、
+**テストが移行結果ではなく既定値を見る**ので、検証対象のフィールドが期待どおりの値で
+読めていることを必ず assert すること。
 
 ```rust
 #[test]
@@ -230,5 +237,4 @@ cargo clippy --all-targets -- -D warnings
 - **回帰テスト（必須）**: `src/infrastructure/config_repository.rs` に、各旧バージョンの
   固定 TOML が現行コードで読めることを検証するテストを置く。破壊的変更のたびに追加する。
 
-CI は `windows-latest` で動作するが、これらのテストは Win32 API に依存しないため
-すべてのプラットフォームで実行可能である。
+CI は `windows-latest` で動作する。

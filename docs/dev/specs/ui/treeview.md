@@ -39,6 +39,7 @@
 | `update_child(parent, child, item)` | 子の表示元データを差し替え再ソート（RENAMED 用、#549。展開状態・子は保持） |
 | `node_children(node)` | `node` 直下の子ハンドル列（表示順） |
 | `node_text(node)` | `node` の表示テキスト（`gdrive://{id}` 等パスと乖離する表示名も保持） |
+| `set_node_text(node, text)` | `node` の表示テキストを差し替える（ロケール切替の載せ直し用、#1675）。ノードを作り直さないので展開状態・選択・スクロール位置は動かず、並べ替えも起きない。**並びが名前に依存しないノード**（セクション見出し＝ルート、固定順で取り付けた子）にだけ使う。名前で並ぶ兄弟の改名は `update_child` |
 | `node_parent(node)` | 親ハンドル（ルートは `None`）。所属セクションで決まる性質の判定に使う（#1050） |
 | `is_node_loaded(node)` | 子取得済みか（未ロードのコンテナ展開時に遅延ロードが要る判定） |
 | `reset_node_children(node)` | 「未展開・未ロード・子なし」へ戻す（クラウドルート refresh 用） |
@@ -53,12 +54,17 @@
 | メソッド | 説明 |
 | --- | --- |
 | `expand_node(node)` / `collapse_node(node)` | プログラム的な展開／折りたたみ |
+| `collapse_all_nodes()` | すべてのノードを折りたたむ（#1752）。既定実装を置かない——no-op の既定を置くと、実装し忘れたビューでもコンパイルもテストも通ったまま何も畳まれないため |
 | `is_node_expanded(node)` | 現在展開されているか（ツリー監視の対象収集、#537） |
 | `is_node_visible(node)` | 可視ツリー上に存在するか（＝全祖先が展開済み）。**構造上の判定で、絞り込み（#1447）中も変わらない**——ツリー監視と展開状態の保存がこれを使うため |
 | `set_tree_filter(query)` / `tree_filter_active()` | ツリーの絞り込み（#1447）を設定する（`None` / 空で解除）／絞り込み中か。下の「ツリーの絞り込み」節 |
 | `select_node(node)` | 単独選択・フォーカスし可視へスクロール（選択変化通知・可視範囲変化通知は送らない） |
 | `selected_node()` | 現在ユーザー選択されているノードハンドル |
+| `node_at_point(screen_x, screen_y)` | **スクリーン**座標の下にあるノードハンドル（#1742）。余白は `None`。右クリックメニューの対象決定に使う——`WM_CONTEXTMENU` が運ぶのはスクリーン座標なので、変換をここへ寄せる。選択ノードでは代用できない（`WM_RBUTTONDOWN` はヒットテストが当たったときしか選択を動かさず、余白の右クリックで離れた場所の選択ノードが対象になる） |
+| `navigate_to_edge(to_end, extend)` | 先頭／末尾へフォーカスを移す（`Ctrl+Home` / `Ctrl+End` 等、#1390）。ツリーは単独選択なので `extend` は無視する。**非同期（自窓へ `PostMessage`）で実装する規約**——呼び出し側のコマンドハンドラーは `WindowState` を借用中に呼ぶことがあり、同期に実行すると親通知（`ILVN_*`）が同じ借用へ再入する。実キー押下と同じ経路を通るので、呼び出し側は `update_roles_viewport` を呼び直さなくてよい |
 | `take_pending_expand()` | 展開され子取得待ちのノードを取り出す（`ILVN_EXPAND_NEEDED` 受信時） |
+| `take_pending_middle_click_node()` | 中クリックされたノードハンドルを取り出す（取り出すとクリアする、#1418。`ILVN_MIDDLE_CLICK` 受信時）。未対応ビューは `None` |
+| `take_pending_modifier_click_node()` | 修飾キー付きで左クリックされたノードハンドルとその意図（`ModifierClickAction`）を取り出す（取り出すとクリアする、#1468。`ILVN_TREE_MODIFIER_CLICK` 受信時）。未対応ビューは `None` |
 | `visible_nodes()` | 現在**ビューポート（スクロール範囲）内**にあるノードハンドル列（ロール解決の対象収集）。可視ツリー上にあっても窓の外の行は含まない |
 | `viewport_range()` | 可視な表示順インデックスの半開区間（リスト側と同じ形。ツリーのロール解決は表示順に依存しない `visible_nodes()` を使う） |
 
@@ -110,7 +116,8 @@
 | --- | --- |
 | `apply_resolved_icon_for_node(node, icon)` | 解決済み実アイコン（`IconRef` = 索引＋シェルのオーバーレイ索引、#898）を反映（ロール解決完了時） |
 | `add_custom_icon(icon)` | `HICON` をカスタム用イメージリストへ追加し iIcon を返す（失敗時 -1） |
-| `custom_icon_from_svg(res_id)` | SVG リソースをラスタライズしてカスタムアイコンとして登録し iIcon を返す（#656、失敗時 -1） |
+| `custom_icon_from_svg(res_id, tint)` | SVG リソースをラスタライズしてカスタムアイコンとして登録し iIcon を返す（#656、失敗時 -1）。`tint: Option<u32>` は `0xRRGGBB`、`None` は元色のまま（#1771。タグノードのアイコン色など） |
+| `apply_accessible_name()` | 支援技術向けの名前を現在のロケールで載せ直す（#1667）。既定は no-op |
 | `apply_theme(theme, font)` | テーマを適用（ダークモード対応）。`font` はトレイト共通の引数で、tree モードでは使わずフォントは `Theme` から導出する |
 
 解決値はノードハンドルをキーに `TreeItemModel` が保持し、`data()` が仮アイコンへ優先適用します。シェルのオーバーレイ（ショートカットの矢印・ジャンクション等）は詳細表示と同じ経路で描かれます（[listview.md の「非同期アイコン解決」](listview.md) 参照）。カスタム（SVG）アイコンにオーバーレイは付きません。

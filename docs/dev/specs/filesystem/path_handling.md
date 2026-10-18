@@ -21,7 +21,10 @@ pub enum VirtualPath {
     Sftp { host, port, user, path },                // SFTP サーバー上の絶対パス（#539）
     Ftp { host, port, user, path, secure },         // FTP / FTPS（secure で分岐、#871）
     WebDav { host, port, user, path, secure },      // WebDAV（secure で davs:// / webdav:// を分岐、#870）
+    S3 { host, port, user, path, secure },          // S3 / S3 互換（secure で s3:// / s3http:// を分岐、#407）
+    Seafile { host, port, user, path, secure },     // Seafile（secure で seafile:// / seafilehttp:// を分岐、#2537）
     Search { base: Box<VirtualPath>, query },       // 検索結果ロケーション（#482）
+    TagQuery { id: String },                        // タグの横断集約ロケーション（#1318）
 }
 ```
 
@@ -39,7 +42,7 @@ Windows の `PathBuf` で表現する。セパレータはバックスラッシ�
 | `\\server\share\folder` | UNC パス |
 
 - ドライブレターのみの入力（`C:`）は `C:\` と補完される（Issue #102）。
-- `LocalFileSystem` はファイル名の大文字小文字を小文字に統一して比較する（Issue #101）。
+- ローカルのファイル名は大文字小文字を区別せずに比較する（Issue #101 / #970。§4.2）。
 
 ### 2.2 Archive（圧縮ファイル内パス）
 
@@ -71,15 +74,17 @@ Windows シェルの仮想フォルダーを CLSID またはシェルパス文�
 https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports
 ```
 
-**判定条件**: `https://` で始まり `.sharepoint.com` を含む、かつ `-my.sharepoint.com` ではない（OneDrive for Business を除外するため）。
+**判定条件**: `https://` で始まり `.sharepoint.com` を含む。ただし判定は OneDrive が先（§3.1）なので、`-my.sharepoint.com` は OneDrive for Business になる。`-my.sharepoint.com` でも `/sites/` か `/teams/` を含むものは OneDrive にならず、SharePoint 側で受ける（§2.5）。
 
-**内部分解**: `parse_sharepoint_url_parts()` でオンデマンドに `(site_url, library_name, item_path)` に分割する。
+**内部分解**: `parse_sharepoint_url_parts()` でオンデマンドに `(site_url, library_name, item_segments)` に分割する。戻り値は `Option<(String, String, Vec<String>)>`。
 
 ```text
-site_url:    "contoso.sharepoint.com/sites/Team"
-library:     "Shared Documents"   (URLデコード済み)
-item_path:   "Reports"            (URLデコード済み、/ 区切り)
+site_url:       "contoso.sharepoint.com/sites/Team"
+library:        "Shared Documents"        (URLデコード済み)
+item_segments:  ["Reports", "Q1.xlsx"]    (URLデコード済み、1 セグメント 1 要素 — #1794)
 ```
+
+アイテム側を `/` 連結の 1 本の文字列にすると、名前に含まれる `/`（`a%2Fb`）が階層に化けるので、ドメインではセグメント列のまま持つ。`/` 連結の `item_path` が要るのは FS 境界だけで、`join_sharepoint_item_path()` / `split_sharepoint_item_path()` を通す。
 
 ### 2.5 OneDrive（OneDrive Consumer / Business）
 
@@ -90,6 +95,8 @@ item_path:   "Reports"            (URLデコード済み、/ 区切り)
 | Consumer | `onedrive.live.com` |
 | 短縮共有リンク | `1drv.ms` |
 | Business | `contoso-my.sharepoint.com` (`/sites/` `/teams/` を含まないもの) |
+
+判定は OneDrive が先で（§3.1）、`-my.sharepoint.com` を含んでいても `/sites/` か `/teams/` を含む URL は OneDrive ではなく SharePoint 側になる。
 
 OneDrive Business のパス構造:
 
@@ -153,22 +160,31 @@ Dropbox（§2.7）と違い、`SharePoint { url }` / `OneDrive { url }` は**ク
 Dropbox の Web URL（`https://www.dropbox.com/home/...`）をパーセントエンコードした形式で格納する
 （SharePoint / OneDrive と同じ扱い。#1779）。ルートは `https://www.dropbox.com/home` で、その親は
 「クラウドドライブ」セクション（`cloud://`）になる。**クエリ（`?role=…` / `?preview=…`）は
-格納時に落とす**ので、`Dropbox { url }` は常にクエリを持たない（#1788）。**`/home` 配下でない
-dropbox.com の URL（共有リンク等）はこのバリアントにならない**——ルートの別綴り（ホストのみ・
-末尾スラッシュ）だけがルートへ潰され、残りは `Physical` として `UnsupportedUrl` になる（#1800）。
-詳細は [Dropbox 仕様](dropbox.md)。
+格納時に落とす**ので、`/home` 配下の `Dropbox { url }` はクエリを持たない（#1788）。
+**共有リンク**（`/scl/fo/…`・`/scl/fi/…`・`/sh/…`・`/s/…`）は #1806 以降 `Dropbox` として**貼られた綴りのまま**
+格納する（`rlkey` はリンクの一部なのでクエリを落とさない。判定は `is_dropbox_sharing_url()`）。
+**共有リンク以外で `/home` 配下でない dropbox.com の URL はこのバリアントにならない**——ルートの別綴り
+（ホストのみ・末尾スラッシュ）だけがルートへ潰され、残りは `Physical` として `UnsupportedUrl` になる
+（#1800）。詳細は [Dropbox 仕様](dropbox.md)。
 
-### 2.8 Sftp / Ftp / WebDav（接続型サーバー）
+### 2.8 Sftp / Ftp / WebDav / S3 / Seafile（接続型サーバー）
 
-OAuth ではなく接続プロファイル + 資格情報（DPAPI 暗号化して保存）で認証するサーバー。3 バリアントは
+OAuth ではなく接続プロファイル + 資格情報（DPAPI 暗号化して保存）で認証するサーバー。5 バリアントは
 `host` / `port` / `user` でサーバー identity を表し、`path` に**サーバー上の絶対パス**
-（`/` 区切り、ルートは `/`、**デコード済み**で保持）を持つ同じモデルを共有する。
+（`/` 区切り、ルートは `/`、**デコード済み**で保持）を持つ同じモデルを共有する。`is_connection()` が
+この 5 バリアントで真になる。
 
 | バリアント | スキーム | 既定ポート |
 | ---------- | -------- | ---------- |
 | `Sftp` | `sftp://` | 22 |
 | `Ftp { secure: false }` / `{ secure: true }` | `ftp://` / `ftps://` | 21 |
 | `WebDav { secure: false }` / `{ secure: true }` | `webdav://` / `davs://` | 80 / 443 |
+| `S3 { secure: false }` / `{ secure: true }` | `s3http://` / `s3://` | 80 / 443 |
+| `Seafile { secure: false }` / `{ secure: true }` | `seafilehttp://` / `seafile://` | 80 / 443 |
+
+- **S3 / Seafile は `secure` の割り当てが FTP / WebDAV と逆**——短い綴り（`s3://` / `seafile://`）が HTTPS、`http` を足した綴りが平文 HTTP。
+  FTP / WebDAV は短い綴り（`ftp://` / `webdav://`）が平文で、TLS 側が別綴り（`ftps://` / `davs://`）。
+- `S3` の `user` はアクセスキー ID、`path` は `/バケット名/キー`（ルート `/` がバケット一覧）。`Seafile` の `user` はログイン名（メールアドレス）、`path` は `/<repo_id>/<ライブラリ内パス>`（ルート `/` がライブラリ一覧）。詳細は [virtual_path.md](../../architecture/virtual_path.md)。
 
 - パスワード・秘密鍵パスフレーズは `VirtualPath` に含めない（正規 URL にも出さない）。
 - `ftps://` / `davs://` のサーバー証明書は指紋 TOFU（`infrastructure::cert_tofu`）で検証する。
@@ -213,8 +229,10 @@ search://file:///C:/Users/foo?q=report&type=pdf&modified_since=2026-01-01&conten
 アドレスバーへの入力など、文字列からの生成には `VirtualPath::from_string()` を使う。判定の優先順位は以下の通り:
 
 1. 正規 URL スキーム → `gdrive://` / `box://` / `sftp://` / `ftps://` / `ftp://` / `davs://` / `webdav://` /
-   `file://` / `archive://` / `shell://` / `search://` を最優先で判定
-2. `https://www.dropbox.com/` → `Dropbox`
+   `s3http://` / `s3://` / `seafilehttp://` / `seafile://` / `file://` / `archive://` / `shell://` /
+   `tag://`（id が非空のときだけ `TagQuery`。`tag://` だけは「タグ」セクション見出しで `Physical` へ落ちる）/
+   `search://` を最優先で判定
+2. Dropbox → 共有リンク（`is_dropbox_sharing_url()`）は綴りのまま、`/home` 配下とルートの別綴り（ホストのみ・末尾スラッシュ）は `dropbox_location_url()` を通して `Dropbox`。それ以外の dropbox.com の URL は受けず、後続の判定を経て `Physical` に落ちる
 3. `::{` または `shell:` で始まる → `Shell`
 4. OneDrive URL に該当 → `OneDrive`
 5. SharePoint URL に該当 → `SharePoint`
@@ -237,8 +255,8 @@ search://file:///C:/Users/foo?q=report&type=pdf&modified_since=2026-01-01&conten
 
 | スキーム | 分解 |
 | -------- | ---- |
-| `gdrive://` / `box://` | `/` でセグメント分割し、各セグメントを `id:name`（`name` はパーセントデコード）または `id` のみとして解釈する。空（`box://`）はルート扱い |
-| `sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` | 最初の `/` までを authority、以降を path とする。authority は**最後の** `@` で `user`、**最後の** `:` で `port` を切る（ユーザー名中の `@`・IPv6 角括弧表記は非対応）。`user@` / `:port` / `/path` はすべて省略可（省略時は空ユーザー・スキーム既定ポート・ルート `/`）。path の各セグメントはパーセントデコードして格納する |
+| `gdrive://` / `box://` | `/` でセグメント分割し、各セグメントを `id:name`（`name` はパーセントデコード）または `id` のみとして解釈する。空（`gdrive://` / `box://`）はルート扱い |
+| `sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` / `s3://` / `s3http://` / `seafile://` / `seafilehttp://` | 最初の `/` までを authority、以降を path とする。authority は**最後の** `@` で `user`、**最後の** `:` で `port` を切る（最後の `@` で切るので、メールアドレス形のユーザー名のように `@` を含むユーザー名も通る。IPv6 角括弧表記は非対応）。`user@` / `:port` / `/path` はすべて省略可（省略時は空ユーザー・スキーム既定ポート・ルート `/`）。path の各セグメントはパーセントデコードして格納する |
 | `search://` | **最初の** `?` をクエリ境界とし、base を再帰的に `from_string()` で復元する。未知のキーと不正な値は黙って捨てる（手打ち URL でも解決を止めない）。境界より前が空（`search://?...`）のときだけ `base=` キーの値をパーセントデコードして base とする（§2.9 の退避形式、#1026） |
 
 > [!NOTE]
@@ -315,7 +333,12 @@ Windows のドライブ相対パスは本来「そのドライブのカレント
 
 ### 4.2 ローカルファイルシステムの大文字小文字統一 (Issue #101)
 
-`LocalFileSystem` はパスの大文字小文字を小文字に統一して比較する。NTFS は大文字小文字を区別しないが、Rust の `PathBuf` による文字列比較では区別されるため、正規化が必要。
+NTFS は大文字小文字を区別しないが、Rust の `PathBuf` による文字列比較では区別されるため、名前を比べる側で正規化が要る。
+この正規化は `LocalFileSystem` 自身ではなく、FS が宣言する `FileSystem::name_equivalence()` に従って**比べる側**が行う
+（#970）。既定値は `NameEquivalence::IgnoreCase`（Windows ローカル FS の挙動）で、`LocalFileSystem` は既定のまま。
+比較キーは `NameEquivalence::key` が作り、`IgnoreCase` なら区切りを揃えたうえで小文字化する。大小を区別する FS
+（書庫・Google Drive 等）は `Exact` を、Box は `IgnoreCaseAndAccents` を宣言する（宣言の一覧は
+[FS 実装の要件](../../development/filesystem_requirements.md) を参照）。
 
 ### 4.3 ドライブレター補完 (Issue #102)
 
@@ -374,7 +397,7 @@ SharePoint / OneDrive URL の item_path 部分に対して `.` と `..` を解�
 "a/b/../c"       →  "a/c"
 ```
 
-接続型サーバー（`Sftp` / `Ftp` / `WebDav`）の `path` も同じ関数で正規化する。こちらは戻り値が
+接続型サーバー（`Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile`）の `path` も同じ関数で正規化する。こちらは戻り値が
 相対形になるため、`normalize()` 側で先頭 `/` を復元して絶対パスに戻す。
 
 ### 4.7 ポータル URL のクエリ解決 — `resolve_onedrive_id_query()`
@@ -501,7 +524,7 @@ SharePoint / OneDrive の共有リンクは通常の URL と構造が異なる�
 
 **共有リンクの判定** — `is_sharepoint_sharing_url()`:
 
-- `1drv.ms` ドメインを含む
+- ホストが `1drv.ms`（`is_onedrive_short_link()`。**部分文字列ではなくホストで判定する**——`1drv.ms` は項目名として実在しうる綴りのため）
 - `/:X:/s/` または `/:X:/g/` のパスパターンを含む
 
 **特別扱いの内容**:
@@ -551,7 +574,7 @@ SharePoint / OneDrive の共有リンクは通常の URL と構造が異なる�
 >   落ちる別の経路で、そこは #1808 の対象外。）
 
 > [!NOTE]
-> 共有リンク経由のアクセス（Drive not found エラー）は未解決。詳細は [SharePoint 仕様](sharepoint.md) の § 2.2「共有リンクへのアクセス」および § 3.6「共有リンクの正規パス解決」を参照。
+> 共有リンクの一覧は、`GraphFileSystem::list_directory_async` が `resolve_context`（ライブラリ名からのドライブ解決）より**先に**共有リンクを検出し、`GraphProvider::list_sharing_url`（`/shares/{id}/driveItem` で解決）へ振る。このため一覧の経路ではドライブ解決の「Drive not found」は出ない。解決結果は `sharing_url_cache` に載り、`resolve_canonical_path` が `SharingUrlResolver` へ正規 URL を返す。詳細は [SharePoint 仕様](sharepoint.md) の § 2.2「共有リンクへのアクセス」および § 3.6「共有リンクの正規パス解決」を参照。
 
 ---
 
@@ -559,19 +582,20 @@ SharePoint / OneDrive の共有リンクは通常の URL と構造が異なる�
 
 | メソッド | 動作 |
 | -------- | ---- |
-| `to_canonical_url()` | 永続化・シリアライズ用の正規 URL（`scheme://path`）を返す。`file://` / `archive://` / `shell://` / `https://` / `gdrive://` / `box://` / `sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` / `search://`。`from_string()` との往復が保証される（base がクエリを持つ `search://` は `base=` への退避形式を使う — §2.9 / §3.1 と #1026） |
+| `to_canonical_url()` | 永続化・シリアライズ用の正規 URL（`scheme://path`）を返す。`file://` / `archive://` / `shell://` / `https://` / `gdrive://` / `box://` / `sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` / `s3://` / `s3http://` / `seafile://` / `seafilehttp://` / `tag://` / `search://`。`from_string()` との往復が保証される（base がクエリを持つ `search://` は `base=` への退避形式を使う — §2.9 / §3.1 と #1026） |
 | `address_bar_path()` | アドレスバー表示用。ローカル/アーカイブ/シェルはネイティブ表記、リモートはデコード済み実 URL |
 | `parent()` | 親パスを返す。ルートの場合は `None` またはシェルパス |
 | `join(child)` | 子パスを連結。URL 系は `child` をエンコードしてから連結。**クエリを持つ URL（SharePoint / OneDrive）は本体へ足してクエリを末尾へ付け直す**（§2.5、#1795）。**配下を持たない場所（不透明な共有リンク）では `None`**（§5、#1808） |
 | `file_name()` | 最後のパスセグメントを返す。URL 系はデコードして返す。**クエリは名前に含めない**（同上） |
 | `normalize()` | `.` / `..` を解決して正規化した新インスタンスを返す |
-| `is_in_archive()` / `is_shell()` / `is_sharepoint()` / `is_onedrive()` / `is_google_drive()` / `is_dropbox()` / `is_box()` / `is_sftp()` / `is_ftp()` / `is_webdav()` / `is_search()` | バリアント単位の種別判定（`is_smb()` は `Physical` の UNC プレフィックス判定） |
+| `is_in_archive()` / `is_shell()` / `is_sharepoint()` / `is_onedrive()` / `is_google_drive()` / `is_dropbox()` / `is_box()` / `is_sftp()` / `is_ftp()` / `is_webdav()` / `is_s3()` / `is_seafile()` / `is_tag_query()` / `is_search()` | バリアント単位の種別判定（`is_smb()` は `Physical` の UNC プレフィックス判定） |
+| `is_connection()` | 接続型サーバー（`Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile`）か。`is_cloud()` と排他で、どちらも真になるバリアントは無い |
 | `is_archive_root()` | `Archive` で `internal_path` が空か `"."`＝書庫ルート（圧縮ファイル自身）。`is_in_archive()` が「書庫の中」なら、こちらはその**天井**。`parent()` が FS 境界を跨ぐ（書庫ファイルの置き場所へ抜ける）唯一の場所で、判定は `parent()` の Archive 枝と共有する（#2174） |
 | `is_cloud()` / `is_id_based()` / `service_type()` | 複数バリアントをまとめた構造的判別子 (#777)。「クラウドか」= SharePoint / OneDrive / GoogleDrive / Dropbox / Box、「ID ベースか」= GoogleDrive / Box の単一定義。いずれも全バリアント網羅 `match` で書かれており、新バリアント追加時に漏れがコンパイルエラーになる |
 | `search_base()` | `Search` の場合のみ検索起点 `base` を返す。検索結果の「場所」列 (#653) が実体パスを base 基準の相対パスへ変換するのに使う |
 | `as_physical_path()` | `Physical` の場合のみ `&PathBuf` を返す。それ以外は `None` |
 | `to_path_buf()` | `PathBuf` への変換。`Physical` 以外はロッシー（URL 系クラウド・接続型・`Search` は `to_canonical_url()` 文字列、ID ベースは末尾セグメントの ID、`Shell` は parsing name、`Archive` は archive_path と internal_path の単純連結） |
-| `fs_boundary_path()` | FS 境界へパス文字列として渡す形を返す。`SharePoint` は生 URL、`Archive` は `internal_path`、接続型（`Sftp` / `Ftp` / `WebDav`）はサーバー上の絶対パス、それ以外は `to_path_buf()` に委譲（ID ベースは末尾セグメントの ID、`Shell` は parsing name、`OneDrive` / `Dropbox` / `Search` は正規 URL） |
+| `fs_boundary_path()` | FS 境界へパス文字列として渡す形を返す。`SharePoint` は生 URL、`Archive` は `internal_path`、接続型（`Sftp` / `Ftp` / `WebDav` / `S3` / `Seafile`）はサーバー上の絶対パス（`S3` は `/バケット/キー`、`Seafile` は `/<repo_id>/…`）、それ以外は `to_path_buf()` に委譲（ID ベースは末尾セグメントの ID、`Shell` は parsing name、`OneDrive` / `Dropbox` / `Search` / `TagQuery` は正規 URL） |
 
 > [!WARNING]
 > `to_path_buf()` は `Physical` 以外のすべてのバリアントでロッシーな変換となる。FileSystem 操作で物理パスが必要な場合は `as_physical_path()` を使い、`None` の場合は適切にエラー処理すること。
@@ -627,17 +651,17 @@ SharePoint / OneDrive の共有リンクは通常の URL と構造が異なる�
 
 ```rust
 VirtualPath::parse_sharepoint_url_parts(url)
-// → Some(("contoso.sharepoint.com/sites/Team", "Shared Documents", "Reports/Q1.xlsx"))
-//          site_url                              library_name         item_path
+// → Some(("contoso.sharepoint.com/sites/Team", "Shared Documents", vec!["Reports", "Q1.xlsx"]))
+//          site_url                              library_name         item_segments
 ```
 
-パスセグメントは URLデコードして返す。
+戻り値は `Option<(String, String, Vec<String>)>`。パスセグメントは URLデコードして返し、アイテム側は 1 セグメント 1 要素の `Vec<String>`（#1794）。`sites` / `teams` / `personal` の接頭辞が無い URL は `(host, 先頭セグメント, 残り)` に分かれる。FS 境界で `/` 連結の `item_path` が要るときは `join_sharepoint_item_path()` で連結する（逆は `split_sharepoint_item_path()`）。
 
-### 7.2 組み立て — `build_sharepoint_url(site_url, library, item_path)`
+### 7.2 組み立て — `build_sharepoint_url(site_url, library, item_segments)`
 
 ```rust
-VirtualPath::build_sharepoint_url("contoso.sharepoint.com/sites/Team", "Shared Documents", "Reports")
+VirtualPath::build_sharepoint_url("contoso.sharepoint.com/sites/Team", "Shared Documents", &["Reports".to_string()])
 // → "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports"
 ```
 
-`library` と `item_path` の各セグメントはパーセントエンコードして格納する。
+第 3 引数は `&[String]`（デコード済みのセグメント列）。`library` と各セグメントはパーセントエンコードして格納する。名前に含まれる `/` は `%2F` として 1 セグメントの中に収まり、階層に化けない（#1794）。

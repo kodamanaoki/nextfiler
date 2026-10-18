@@ -1,17 +1,17 @@
 # アクセシビリティ（支援技術への公開）
 
 スクリーンリーダー（ナレーター / NVDA）が NextFiler の中身を読めるようにするための仕組み。
-**ファイル一覧・フォルダーツリーの行**（#802 / #1223）と**自前描画バーの項目**（#1222）を要素と
-して公開し、各コントロールに名前を付けている。
+**ファイル一覧・フォルダーツリーの行**（#802 / #1223）と**自前描画バーの項目**（#1222）、
+**自前ポップアップメニューの項目**（#853）を要素として公開し、各コントロールに名前を付けている。
 
 公開の経路は 2 つあり、`WM_GETOBJECT` の object id で分かれる。
 
 | object id | 実装 | 対象 |
 | --- | --- | --- |
-| `OBJID_CLIENT` | MSAA（`IAccessible`） | 一覧・ツリーの行、バー 4 本の項目、詳細ペインのタブとタグ（#2612） |
+| `OBJID_CLIENT` | MSAA（`IAccessible`） | 一覧・ツリーの行、バー 4 本の項目、詳細ペインのタブとタグ（#2612）、自前ポップアップメニューの項目（#853） |
 | `UiaRootObjectId` | UI Automation ネイティブプロバイダー | 一覧・ツリー（行・列セル・列ヘッダー） |
 
-両者は**併存**する。バー 4 本と詳細ペインは MSAA だけを持ち、UIA クライアントからは OS の MSAA-UIA ブリッジ
+両者は**併存**する。バー 4 本・詳細ペイン・ポップアップメニューは MSAA だけを持ち、UIA クライアントからは OS の MSAA-UIA ブリッジ
 越しに見える。
 
 ## なぜ独自の対応が要るのか
@@ -26,8 +26,10 @@ NextFiler の主要なコントロールは Win32 の標準コントロールで
 | コマンドバー | 自前描画・ボタンは子ウィンドウを持たない | `NextFilerCommandBar` |
 | タブバー | 同上 | `NextFilerTabBar` |
 | パンくず | 同上 | `NextFilerBreadcrumbBar` |
-| ドライブバー | 同上（ドロップダウンは `TrackPopupMenu`） | `NextFilerDriveBar` |
+| ドライブバー | 同上（ドロップダウンは自前ポップアップ） | `NextFilerDriveBar` |
 | 詳細ペイン（プレビューホストの［詳細］タブ） | 同上（タブ帯・タグのチップを自前描画） | `NextFilerPreviewHost` |
+| ポップアップメニュー（#853） | 自前描画・項目は子ウィンドウを持たない。`WS_EX_NOACTIVATE` | `NextFilerPopupMenu` |
+| ホームビュー（#681） | 自前描画のカード。`WM_GETOBJECT` を持たず、カードは公開していない（ウィンドウ名だけ `set_accessible_name`） | `NextFilerHomeView` |
 | アドレスバー | 標準 `COMBOBOX` | — |
 | ステータスバー | 標準 `msctls_statusbar32` | — |
 | ダイアログ | 標準 `BUTTON` / `EDIT` / `STATIC` / `SysListView32` | — |
@@ -164,8 +166,8 @@ Root (List / Tree)
 
 ### バーの項目の公開（`accessibility/bar.rs` ＋ 各バーの `accessible.rs`）
 
-コマンドバー・タブバー・パンくず・ドライブバーも、行と同じく `WM_GETOBJECT` に応答して項目を
-child id で公開する。技術は 4 つとも同じなので、COM の作法・child id の規約・WinEvent の送出は
+コマンドバー・タブバー・パンくず・ドライブバー、詳細ペイン、自前ポップアップメニューも、行と同じく
+`WM_GETOBJECT` に応答して項目を child id で公開する。技術はどれも同じなので、COM の作法・child id の規約・WinEvent の送出は
 `accessibility/bar.rs` が持ち、各バーの `accessible.rs` は「今どんな項目が、どんな状態で
 並んでいるか」を `BarSnapshot` として数え上げるだけにしてある。
 
@@ -176,6 +178,7 @@ child id で公開する。技術は 4 つとも同じなので、COM の作法�
 | パンくず | `TOOLBAR` | セグメントは `PUSHBUTTON`、シェブロンは `BUTTONMENU`（`HASPOPUP`, #825） | 移動する / 展開する |
 | ドライブバー | `COMBOBOX`（`HASPOPUP`） | `LISTITEM` | 移動する |
 | 詳細ペイン（#2612） | `PANE` | タブは `PAGETAB`、タグのチップ・「×」・「＋」は `PUSHBUTTON` | 切り替える / 開く / 押す |
+| ポップアップメニュー（#853） | `MENUPOPUP` | `MENUITEM`（区切りは `SEPARATOR`、サブメニューを持つ項目は `HASPOPUP`、チェック付きは `CHECKED`） | 押す / 展開する（サブメニューを持つ項目） |
 
 実行は既存の経路（`WM_COMMAND(IDM_*)` / `AppMessage::TabSelected` /
 `AppMessage::BreadcrumbSegmentClicked` / `AppMessage::BreadcrumbFlyoutRequested` /
@@ -233,6 +236,15 @@ child id にするとウィンドウ幅を変えただけで支援技術のキ�
 - 支援技術の `accSelect(SELFLAG_TAKEFOCUS)` は、指定のチップ／「＋」へ選択位置を移してからホストへ
   フォーカスを渡す（`BarAccess::focus_item`）。停止点でない項目（タブ・「×」・落ちたチップ）は
   `E_INVALIDARG`。項目単位の選択位置を持たない他のバーは `None` で、従来どおりバーへフォーカスを移すだけ。
+
+**自前ポップアップメニュー（#853）** は `components/popup_menu/accessible.rs`。標準の `TrackPopupMenu` なら
+OS が公開していた中身を、自前描画に替えたことで自分で公開している。コンテナは `MENUPOPUP`、項目は
+`MENUITEM`（区切りは `SEPARATOR`）。サブメニューを持つ項目は `HASPOPUP` ＋「展開する」、チェック付きは
+`CHECKED`、実行できない項目にはアクションを付けない。実行は自分のウィンドウへ `WM_POPUP_INVOKE` を投げ、
+モーダルループに拾わせる。ポップアップは `WS_EX_NOACTIVATE` で Win32 のフォーカスを取らないので
+`bar::has_focus` は常に偽になるが、開いている間の入力を受けているのはこのポップアップなので、
+`focus_authority: Some(true)` でコンテナを「フォーカスを持っている」と報告する（偽のままだと選択中の項目が
+`FOCUSED` を主張できず、読み上げ位置が伝わらない）。
 
 ### 変化の通知
 
@@ -351,15 +363,16 @@ pwsh -NoProfile -File tools/dump_uia_tree.ps1 -Measure
 `UIAutomationClient`（`AutomationElement`）が**本物の `msctls_statusbar32` や `ComboBox` ですら
 `Pane`・子なしに潰した**のは、この環境で MSAA-UIA ブリッジが効かなかったため。ネイティブ
 プロバイダーはブリッジを通らないので、この制約は掛からない（2026-08-02 実測）。逆に言うと、
-**MSAA だけの要素（バー 4 本・詳細ペイン）は今も UIA クライアントからは正しく見えない**。
+**MSAA だけの要素（バー 4 本・詳細ペイン・ポップアップメニュー）は今も UIA クライアントからは正しく見えない**。
 
 ## 現状の範囲と未対応
 
 公開しているのは上表のとおり。
 
-Tab キーによるフォーカス巡回は「コマンドバー → ツリー → 各ペイン」（#827）。メインループに
-`IsDialogMessageW` が無いため `WS_TABSTOP` は効かず、`keyboard/navigation.rs` の `TabCycle` が
-独自に巡る。**`FOCUSABLE` を立ててよいのはここに載っている要素だけ**で、立てると支援技術は
+Tab キーによるフォーカス巡回は「アドレスバー → コマンドバー → ツリー → ペイン群 → プレビュー」
+（#827 / #1532 / #1362）で、`Shift+Tab` は逆回り。表示されていない要素は並びから抜けるだけで、
+末尾から先頭へ折り返す。メインループに `IsDialogMessageW` が無いため `WS_TABSTOP` は効かず、
+`keyboard/navigation.rs` の `TabCycle` が独自に巡る。**`FOCUSABLE` を立ててよいのはここに載っている要素だけ**で、立てると支援技術は
 そこへフォーカスを移せると解釈する。
 
 以下は**未対応**（後続 Issue）。
@@ -367,8 +380,11 @@ Tab キーによるフォーカス巡回は「コマンドバー → ツリー �
 - **残りのバー 3 本（パンくず・ドライブ・タブ）はキーボードで到達できない**。そのためパンくずと
   ドライブ項目には `FOCUSABLE` を立てていない（コマンドバーのボタンは巡回に載ったので立てている）。
 - タブの×ボタンは項目として公開していない（タブ本体のみ）。
-- コマンドバーの「…」とドライブバーのドロップダウンは `TrackPopupMenu` なので、**開いている間**の
-  項目は OS が公開する。閉じている間の中身は、ドライブだけ `COMBOBOX` の子として並べている。
+- コマンドバーの「…」とドライブバーのドロップダウンは自前ポップアップ（#853）なので、**開いている間**の
+  項目は OS ではなく自前の MSAA（上記「バーの項目の公開」）が公開する。閉じている間の中身は、
+  ドライブだけ `COMBOBOX` の子として並べている。
+- **ホームビュー（`NextFilerHomeView`, #681）のカードは公開していない**。`WM_GETOBJECT` を持たず、
+  ウィンドウの名前だけを `set_accessible_name` で付けている。
 - **バー 4 本の UIA ネイティブ化**。項目が高々 20 個で遅延生成の動機が無いため #1223 の対象外に
   した。UIA クライアントからは MSAA ブリッジ越しに見えるので、ブリッジが効かない環境では
   読めない（上記「検証」）。

@@ -27,6 +27,7 @@ pub type DropboxFileSystem = RestCloudFileSystem<DropboxProvider>;
 | --- | --- | --- |
 | `RestCloudFileSystem<P>` | `rest_cloud_filesystem.rs` | `FileSystem` / `WritableFileSystem` の実装本体（共通）。`auth_service` / `reqwest::Client` / `base_url`（= RPC 側 `API_BASE_URL`）と provider を保持し、全ページ収集ループ・件数ベースの cancel/progress ループ・トレイトブリッジを担う |
 | `DropboxProvider` | `dropbox_filesystem.rs` | `CloudProvider` 実装。「1 ページ / 1 件」単位の API 呼び出しと Dropbox 固有ポリシー（階層パスの複製先 `src.parent()`・`file_name()` 由来の進捗表示名・`finalize_listing` のクライアント側ソート）を持つ。コンテンツ系の追加ベース URL `content_base_url` は provider 側フィールド |
+| `open_read` | `dropbox_filesystem/reader.rs` | ダウンロードの実体（`POST /files/download`）。`DropboxProvider::open_read()` はここへ委譲する |
 | `CloudStreamingReader` | `cloud_primitives.rs` | ダウンロードのストリーミング `Read` 実装（クラウド FS 共通）。`spawn_streaming_download()` が生成する |
 | `DropboxWriter` | `dropbox_filesystem/writer.rs` | Upload Session を用いた段階的アップロードの `Write` 実装（4 MB チャンク）。モジュール内の非公開型で、`open_write()` が `Box<dyn Write + Send>` として返す |
 
@@ -135,7 +136,7 @@ FS 側の `url_to_api_path()` は `/home` を剥がせないと**空文字列＝
 | --- | --- |
 | `to_canonical_url()` | `url` フィールドをそのまま返す（既に正規形） |
 | `address_bar_path()` | パスセグメントを**デコード**した URL（`…/My Work`）。オリジンとクエリ（`?role=…` / `?preview=…`）は触らない。ただし名前の中の `%` / `/` / `?` は `%25` / `%2F` / `%3F` のまま残す（#1779） |
-| `parent()` | ルート（`.../home`）なら `None`、それ以外は末尾セグメントを除去 |
+| `parent()` | ルート（`.../home`）なら `Some(Physical("cloud://"))`（ツリー階層の「クラウドドライブ」セクション、#656）、それ以外は末尾セグメントを除去 |
 | `join(child)` | `child` をパーセントエンコードして URL 末尾に追加 |
 | `file_name()` | 末尾セグメント（デコード済み）。ルートは `"Dropbox"` |
 | `normalize()` | no-op（自身を複製して返す） |
@@ -329,7 +330,7 @@ POST /files/list_folder
 | 一覧取得 | `list_directory` | ✅ 実装済 | `POST /files/list_folder` |
 | 存在確認 | `exists` / `try_exists` | ✅ 実装済 | `POST /files/get_metadata`（`try_exists` は 409 `path/not_found` だけ `Ok(false)`、他の失敗は `Err`、#2139） |
 | アイテム取得 | `get_item` | ✅ 実装済 | `POST /files/get_metadata` |
-| ダウンロード | `open_read` | ✅ 実装済 | `POST /files/download` |
+| ダウンロード | `open_read` | ✅ 実装済 | `POST /files/download`（実体は `dropbox_filesystem/reader.rs`） |
 | アップロード | `open_write` | ✅ 実装済 | `POST /files/upload`（< 4 MB）/ `upload_session/*`（≥ 4 MB） |
 | リネーム | `rename` | ✅ 実装済 | `POST /files/move_v2` |
 | 削除 | `delete_items` | ✅ 実装済 | `POST /files/delete_v2` |
@@ -337,7 +338,9 @@ POST /files/list_folder
 | 移動 | `move_items` | ✅ 実装済 | `POST /files/move_v2` |
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /files/copy_v2`（ラッパー） |
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /files/create_folder_v2` |
-| ファイル作成 | `create_file` | ✅ 実装済 | `POST /files/upload`（空コンテンツ） |
+| ファイル作成 | `create_file` | ✅ 実装済 | `POST /files/upload`（空コンテンツ、`mode:add` / `autorename:false` / `strict_conflict:true`）。同名があれば 409 `path/conflict` → `AppError::AlreadyExists` で既存は変わらない（`supports_exclusive_create() == true`、#2627）。`strict_conflict` が要る理由は 5.3.1 |
+| 空フォルダー削除 | `remove_empty_dir` | ❌ 非実装 | `files/delete_v2` は配下ごと消すので「空でなければ失敗する」を満たせない（#2029） |
+| 検索 | サーバー側検索 | ✅ 実装済 | `POST /files/search_v2`（続きは `search/continue_v2`）。共有リンクを基点にした検索は引き受けず走査へ回す（#1806）。詳細は [search_backends.md](../../development/search_backends.md) |
 | タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | Dropbox API v2 は更新日時の直接設定に未対応（`client_modified` を申告できるのはアップロード時だけ）。`AppError::Unsupported` を返す（#1846。以前は `Ok(())` で黙って成功していた） |
 | 属性変更 | `set_attributes` | ❌ 非サポート | `Ok(())` を返すのみ（実変更なし） |
 | ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | （API 呼び出しなし。項目パスから合成） |
@@ -360,8 +363,9 @@ Dropbox Web はフォルダーを表示して中の 1 件をプレビューす�
 
 ### 5.2 ダウンロード（`open_read`）
 
-`DropboxProvider::open_read()` は共通プリミティブ `spawn_streaming_download()`
-（`cloud_primitives.rs`）へリクエストと Dropbox 固有のレスポンス検証を渡すだけの薄い橋渡しである:
+実体は `dropbox_filesystem/reader.rs` の `open_read` で、`DropboxProvider::open_read()` はそこへ委譲する。
+`open_read` は共通プリミティブ `spawn_streaming_download()`（`cloud_primitives.rs`）へ
+リクエストと Dropbox 固有のレスポンス検証を渡すだけの薄い橋渡しである:
 
 1. バックグラウンドスレッドで Tokio ランタイムを生成し `POST /files/download` を実行
 2. `response.chunk()` で逐次受信し、`sync_channel`（バッファ 4）経由で `CloudStreamingReader` に送信
@@ -388,6 +392,22 @@ Upload Session のフロー:
 `write()` は 4 MB に達するとブロッキングでチャンクを送信する。コンテンツ系の API パラメーターは
 `Dropbox-API-Arg` ヘッダに JSON として載せる（ボディはファイルデータが占有するため）。日本語などの
 非 ASCII を含むパスは `header_safe_json()` で `\uXXXX` エスケープしてヘッダに格納する。
+
+**未使用の writer を `Drop` しても何も送らない**（#1080）。`cross_fs_copy_items` は writer を作った
+直後・最初の `write` の前にキャンセル判定を行うため、そこで中断すると 1 バイトも書かれないまま
+`Drop` に来る。ここで送ると中断したはずの上書きコピーが宛先を 0 バイトにしてしまう（`mode: overwrite`）。
+空ボディの確定を許すのは明示的な `flush()` だけで、まだ 1 度も送っていない場合に限る。
+
+### 5.3.1 ファイル作成（`create_file`）
+
+`create_file` は `POST /files/upload` に空ボディを `mode: add` / `autorename: false` /
+`strict_conflict: true` で送る。同名があれば 409 `path/conflict` が返り `AppError::AlreadyExists` に
+なって、既存の実体は変わらない。`supports_exclusive_create()` は `true`（#2627）。
+
+`strict_conflict: true` が要る理由: 実測（2026-10-13）では、既存が**空ファイル（同一内容）**だと
+`mode: add` / `autorename: false` だけでは 409 にならず、200 で**既存のメタデータ（同じ id）**を返す。
+他者の空ファイルを自分が作った物として返してしまう。`strict_conflict` を足すと 409
+`path/conflict/file/` になる。中身のある既存には strict の有無によらず 409 になる。
 
 ### 5.4 コピー / 移動
 
@@ -477,8 +497,9 @@ Reader / Writer はそれぞれ専用スレッド・ランタイムでブロッ�
 | リネーム / 移動 | POST | `/files/move_v2` | API |
 | コピー | POST | `/files/copy_v2` | API |
 | 削除 | POST | `/files/delete_v2` | API |
+| 検索 | POST | `/files/search_v2` ／ `/files/search/continue_v2` | API |
 | ダウンロード | POST | `/files/download` | CONTENT |
-| アップロード（小） | POST | `/files/upload` | CONTENT |
+| アップロード（小）／ファイル作成 | POST | `/files/upload`（`create_file` は `mode:add` / `autorename:false` / `strict_conflict:true`） | CONTENT |
 | セッション開始 | POST | `/files/upload_session/start` | CONTENT |
 | セッション追記 | POST | `/files/upload_session/append_v2` | CONTENT |
 | セッション終了 | POST | `/files/upload_session/finish` | CONTENT |

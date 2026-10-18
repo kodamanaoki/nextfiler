@@ -20,7 +20,7 @@ cargo build --release     # リリースビルド（target\release\nextfiler.exe
 
 | 項目 | 内容 |
 | --- | --- |
-| 言語 | Rust |
+| 言語 | Rust（edition 2024、`rust-version = "1.93"`。`Cargo.toml`） |
 | UI フレームワーク | Win32 API（`windows` クレート。外部 UI フレームワークは使わない） |
 | アーキテクチャ | クリーンアーキテクチャ（4 層） |
 | 並行処理 | 専用ジョブスレッド（`JobManager`）。クラウド API の async は Tokio で同期橋渡し |
@@ -41,7 +41,7 @@ cargo build --release     # リリースビルド（target\release\nextfiler.exe
 各層の責務とモジュール一覧は [アーキテクチャドキュメント](../architecture.md) を参照。
 実際のファイル構成は変化するため、ディレクトリを読んで確認すること。
 
-設定ファイル（`config.toml`）は実行ファイルと同じディレクトリに置かれ、`.gitignore` 済み。
+設定ファイル（`config.toml`）は実行ファイルと同じディレクトリに置かれ、`.gitignore` 済み。アプリのデータファイルは `config.toml` のほか `tags.toml` / `tab_sets.toml` / `folder_sizes.toml` も同じディレクトリに置かれる（`src/infrastructure/app_paths.rs`）。
 プレースホルダのみの [`config.toml.example`](../../../config.toml.example) を同梱している。
 
 ---
@@ -56,7 +56,7 @@ cargo build --release     # リリースビルド（target\release\nextfiler.exe
 ### 1.2 言語
 
 - **完全日本語化**: コード内のコメント・ドキュメント・Gitコミットメッセージ・ユーザーへの対話はすべて日本語で行うこと。
-- **表記の統一**: 表記が割れやすい用語は `src/infrastructure/i18n.rs` の 2 つの表に置いてある。`JA_TERMS` は画面にも出る語（現在は「フォルダー」「フィルター」「ビューアー」「ブラウザー」の長音符）で、ja カタログ（`assets/i18n/ja/nextfiler.ftl`）とリポジトリ内のすべての Markdown の両方を CI が照合する。`JA_DOC_TERMS` は画面に出ない語（「プロバイダー」「ハンドラー」「パラメーター」「コントローラー」）で、照合対象は Markdown だけ——カタログに 1 件も無いのが正しい状態なので、同じ表に混ぜると空回りガードが常時赤になる（#1637）。どちらの表も、表記を変えるときは表のほうも一緒に直す（用語が消えると検査が空回りするため、そちらも落ちる）。**カタカナ語には現在の表記基準どおり長音符を付ける**のが原則で、正形は多数派では決めない（#1632 / #1636 / #1637）。`src/` のコメントは検査しないが、表記は同じ原則で揃える。
+- **表記の統一**: 表記が割れやすい用語は `src/infrastructure/i18n.rs` の 2 つの表に置いてある。`JA_TERMS` は画面にも出る語（現在は「フォルダー」「フィルター」「ビューアー」「ブラウザー」「エディター」の長音符。「エディター」は #1490）で、ja カタログ（`assets/i18n/ja/nextfiler.ftl`）とリポジトリ内のすべての Markdown の両方を CI が照合する。`JA_DOC_TERMS` は画面に出ない語（「プロバイダー」「ハンドラー」「パラメーター」「コントローラー」）で、照合対象は Markdown だけ——カタログに 1 件も無いのが正しい状態なので、同じ表に混ぜると空回りガードが常時赤になる（#1637）。どちらの表も、表記を変えるときは表のほうも一緒に直す（用語が消えると検査が空回りするため、そちらも落ちる）。**カタカナ語には現在の表記基準どおり長音符を付ける**のが原則で、正形は多数派では決めない（#1632 / #1636 / #1637）。`src/` のコメントは検査しないが、表記は同じ原則で揃える。
 - **製品名の綴り**: 正しい姿は 3 つだけで、用途が重ならない——`NextFiler`（製品名そのものと、ウィンドウクラス名・クリップボード形式名の接頭辞）／`nextfiler`（クレート名・`nextfiler.exe`・`%APPDATA%\nextfiler\`・GitHub の URL）／`NEXTFILER`（環境変数名の接頭辞）。単一ソースは `presentation::constants::APP_NAME` で、`tests/product_name_test.rs` がリポジトリ内のテキストファイル全部を走査して固定する（#1662）。**識別子だからと据え置いた綴りは 1 つも無い**——据え置くと誤形が正当な用途として残り、検査が個別の許可リストを持つことになる（許可リストへ入れた項目はそのあと黙って壊せる、#1666）。走査は拡張子で絞らず、テキストとして読めないファイルだけを外して「走査数 + 除外数 == 総数」で数を合わせる。
 - **生の制御文字を置かない**: テキストには TAB・LF・CRLF 以外の C0 制御文字を置かず、TAB も原則置かない（字下げは空白）。Bash や JSON を経由した書き込みでは raw 文字列中の `\a` `\b` `\f` `\r` `\t` がエスケープとして解釈されて 1 バイトに化け、端末では見えないまま残る（PR#2387 で 20 か所）。`tests/control_char_test.rs` が全テキストを走査して固定する（#2388）。生の TAB が正当なファイル（TSV など）は同テストの `TAB_ALLOWED` へ理由つきで足す。`\n` の化けだけは LF と区別できず捕まらない。
 
@@ -86,7 +86,7 @@ FS 境界でのパス連結には `fs_boundary_path` の規約を用いる。
 
 統一エラー型 `AppError`（`src/domain/error.rs`）を使い、`?` 演算子で伝播させる。
 
-**`anyhow::Error` や `Box<dyn Error>` を関数シグネチャに使ってはならない。** 詳細な使い分けと変換パターンは [エラーハンドリング](../architecture/error_handling.md) を参照。
+**domain / application / infrastructure の関数シグネチャに `anyhow::Error` や `Box<dyn Error>` を使ってはならない。** `anyhow` が現れてよいのは presentation の Win32 コントロール・ダイアログを生成する関数の戻り値だけで、`AppError` で表すべき失敗（ファイル操作・認証・パス）はそこへ持ち込まない。詳細な使い分けと変換パターンは [エラーハンドリング](../architecture/error_handling.md) を参照。
 
 ### 1.7 国際化 (i18n)
 
@@ -106,7 +106,7 @@ FS 境界でのパス連結には `fs_boundary_path` の規約を用いる。
 
 - **ファイル操作を UI スレッドで実行しない。** `JobManager` にジョブとして投入し、専用スレッド（`JobLane::Exclusive` はディスパッチャが投入順に捌き既定は直列、`JobLane::Concurrent` はジョブごとに起動）で走らせる。
 - **UI への通知は単一のカスタムウィンドウメッセージに集約する。** 完了・進捗は `AppMessage` に包み、`WM_APP_DISPATCH` でメインウィンドウへ送る。
-- **Tokio をエグゼキュータとして使わない。** クラウド FS の非同期 HTTP を同期の `FileSystem` 契約へ橋渡しする用途（`src/infrastructure/async_utils.rs` の `block_on_async`）に限る。
+- **Tokio をエグゼキュータとして使わない。** 非同期 API（クラウド FS の HTTP、SFTP など）を同期の `FileSystem` 契約へ橋渡しする用途に限る。入口は `src/infrastructure/async_utils.rs` の `block_on_async` だが、ランタイムを自前で組む箇所が他にもある（2026-10 時点。`Builder::new_current_thread` / `new_multi_thread` を grep して確認する）: `cloud_primitives.rs`、`auth/oauth_token_provider.rs`、各クラウド FS のアップロード／転送（`box_filesystem/writer.rs`・`dropbox_filesystem/writer.rs`・`google_drive_filesystem/writer.rs`・`graph_filesystem.rs`・`s3_filesystem/transfer.rs`・`seafile_filesystem/transfer.rs`・`webdav_filesystem/transfer.rs`）、`sftp_filesystem/`（専用の `SftpRuntime`）。
 - **`unsafe impl Send` / `unsafe impl Sync` は、要求している境界が実在するときだけ書く。** フィールドが全部 `Send + Sync` なら自動導出で足りるので書かない（書くと検査だけが黙り、後で `Rc` などを足しても診断が出ない。#2036 / #2044）。**Win32 ハンドルを `isize` / `AtomicIsize` へ整数化するのは回避策ではない**——自動導出が通るようになるだけで、ハンドルのスレッド親和性や寿命が安全になるわけではなく、`unsafe impl` 無しで「検査だけを黙らせる」同じ状態を作れる。整数で持ってよいのは、そのハンドルに対して**別スレッドから行う操作がスレッド安全だと個別に確かめた**場合だけで（`DirectoryWatcher` の `SetEvent`、`FileOperationWindowsNotifier` の `PostMessage`）、何を許すかと寿命を型の doc に書く。スレッド親和性を持つハンドル（ウィンドウの所有・スレッド固有の DC・フックなど）は整数化でも `unsafe impl` でも渡さない。どうしても `unsafe impl` が要るときは、直上の `// SAFETY:` に**根拠と要求元**（`PreviewBitmap: Send` のような境界、または `thread::spawn` への move）を書き、`tests/unsafe_send_sync_test.rs` の許可リストへ 1 行足す。許可リスト外は同テストが落とす。
 
 フローの詳細は [アーキテクチャドキュメント](../architecture.md) と [非同期メッセージフロー](../architecture/async_message_flow.md) を参照。
@@ -123,7 +123,7 @@ FS 境界でのパス連結には `fs_boundary_path` の規約を用いる。
 
 **`CreateFileW` が返した `HANDLE` の寿命を型に預けるときは `windows::core::Owned<HANDLE>` を使う。自前の RAII 包みを書かない。** `Owned::new` は `unsafe` で（所有権が自分にあることを呼び出し側が保証する）、`Drop` が `CloseHandle` を呼び、`Deref` で `*handle` をそのまま API へ渡せる。`authenticode.rs` と `zone_identifier.rs` に同じ形の私的な包みが重複していたのを #2182 で寄せた。
 
-`HANDLE` 以外の資源（`CryptCATAdminAcquireContext2` の文脈など）は解放 API が別で、`Free` 実装があればそれも `Owned<T>` で表せる。無ければそのモジュール内の包み（`CatAdminHandle` 等）のまま。既存の手動 `CloseHandle`（`local_filesystem/crud.rs` / `link.rs` / `directory_watcher.rs`）は挙動不変のため据え置きで、触るときに `Owned` へ寄せる。
+`HANDLE` 以外の資源（`CryptCATAdminAcquireContext2` の文脈など）は解放 API が別で、`Free` 実装があればそれも `Owned<T>` で表せる。無ければそのモジュール内の包み（`CatAdminHandle` 等）のまま。既存の手動 `CloseHandle` は挙動不変のため据え置きで、触るときに `Owned` へ寄せる。残っている箇所の例（網羅は `CloseHandle` の grep で確認する）: `local_filesystem/crud.rs` / `link.rs` / `ntfs_attributes.rs`、`directory_watcher.rs`、`process_launch.rs`、`single_instance/pipe.rs`、`user_sid.rs`、`everything_search/coverage.rs`。
 
 ---
 
@@ -167,7 +167,7 @@ cargo test          # テスト実行
 | Domain         | ユニットテスト | `cargo test` で実行、モック不要                   |
 | Application    | ユニットテスト | `MockFileSystem` を使用                           |
 | Infrastructure | 統合テスト     | `tempfile` クレートを使用した実ファイル操作テスト |
-| Presentation   | 手動テスト     | Win32 API 依存のため自動化困難                    |
+| Presentation   | ユニットテスト＋手動確認 | 状態遷移・コマンド処理・描画計算などは `#[test]` で縛る。実ウィンドウでの見た目や操作感は手動確認 |
 
 ### テスト関連ファイル
 
@@ -178,6 +178,7 @@ cargo test          # テスト実行
 | `src/presentation/command_handler/tests.rs`    | コマンドハンドラーのテスト                  |
 | `src/infrastructure/local_filesystem/tests.rs` | ローカル FS の統合テスト                  |
 | `tests/window_state_test.rs`                   | ウィンドウ状態のテスト                    |
+| `src/tests/modal_pump.rs`                      | モーダルダイアログの投函→配送をウィンドウ無しで回す補助（#1942） |
 
 CI は **`windows-latest` のみ**で実行される。Win32 API に依存するテストは他プラットフォームではコンパイルすら通らないため、この制約は意図的なものである。テスト種別の選び方・`MockFileSystem` の使い方・CI 制約の詳細は [テスト戦略ガイド](testing_strategy.md) を参照。
 

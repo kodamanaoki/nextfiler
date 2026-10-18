@@ -4,8 +4,10 @@
 両者は独立した機能に見えるが、**片方の前提がもう片方**であることが調査で判明したため 1 つの文書にまとめる
 （詳細は「#1475 の結論」の節）。
 
-現在の実装そのものは [file_operation_jobs.md](file_operation_jobs.md) を参照。この文書が扱うのは
-**まだ無いもの**と、それを足すときに従う判断である。
+現在の実装そのものは [file_operation_jobs.md](file_operation_jobs.md) を参照。この文書は
+**検討と決定の記録**で、#2018〜#2022 と #1475 は実装済み（各節に「完了」「解消」を付けてある）。
+「起票時」「当時」と書いた箇所はその時点の実測で、今のコードの説明ではない。
+この先に何かを足すときは、ここに残した判断（見送った理由・守る不変条件）に従う。
 
 ## 現状の実測
 
@@ -15,7 +17,7 @@ Issue 本文の「Exclusive レーンのキューで順番待ちしているジ�
 | 論点 | 実測 |
 | --- | --- |
 | 待機ジョブの列挙 | **起票時は状態は取れるが API が無かった。** `submit()` は投入時点で registry へ `Queued` を入れ、`run_job` が走り始めて初めて `Running` に変えるので、「いま待っている `JobId` の集合」は当時の registry にも**あった**。無かったのは列挙 API と記述メタデータで、**どちらも #2018 で入れた**（`JobEntry` / `JobManager::list_jobs()`） |
-| 待機ジョブの**順序** | **取れない。** Exclusive レーンは `crossbeam_channel::unbounded()` で、待機中のジョブ本体は channel の中にある（`JobManager::sender`）。channel は覗くことも要素を抜くこともできない（件数だけは `Sender::len()` で取れる）。**並べ替えを見送る理由はここ**であって、列挙ができない理由ではない |
+| 待機ジョブの**順序** | **起票時は取れなかった。** Exclusive レーンは `crossbeam_channel::unbounded()` で、待機中のジョブ本体は channel の中にあり、channel は覗くことも要素を抜くこともできなかった（件数だけは `Sender::len()` で取れる）。**並べ替えを見送る理由はここ**であって、列挙ができない理由ではない。**#1475 で待機列は `Dispatcher` が持つ `queue: VecDeque<Pending>` に移り、channel は投入口（`Sender<Submission>`）だけになった**（`job_manager.rs`）。キューは Dispatcher スレッドの私物なので、外から並べ替えるには Dispatcher へ制御メッセージを足す必要がある |
 | 待機ジョブのキャンセル | **既にできる。** `submit()` は投入時点でトークンを登録し、`run_job` は `execute()` の前にトークンを見て、立っていれば実行せず `Cancelled` として完了通知を出す。**欠けているのは JobId を名指しする UI だけ**である |
 | registry の中身 | 起票時は `HashMap<JobId, JobStatus>` で、状態の 2 値しか持たなかった（**何のジョブで何を対象にしているかを持たない**）。**#2018 で `JobEntry`（状態 / レーン / `op_type` / 投入時刻）へ広げ、`list_jobs()` を生やした。** `job_status()` の本番利用者が存在しない（読者はテストのみ）のは #450 のまま |
 | UI 側が持っている材料 | 起票時は `WindowState.ui.pending_op_labels: HashMap<JobId, String>` が**汎用文言だけ**を持ち、2 本のコピーが並んでも見分けられなかった。**#2018 で `OpLabel { operation, target }` へ分けた**（`presentation/windows/window_state/op_label.rs`）。`target` は「`report.txt` ほか 3 件 → `D:\backup`」の形で、動詞ごとの合流点（転送 / 削除 / 単体リネーム / 一括リネーム / 複製）が投入時に組む |
@@ -70,7 +72,12 @@ Concurrent ジョブはまず `Queued` に見え、ラベルは次の投入か�
 Exclusive ジョブも、ラベルを組む瞬間はまだ `Queued` で、ワーカーが取り出して `Running` を書くのは
 その後。そのまま数えると検証（Concurrent）のダイアログへ「（残り 1 件）」が付く。`Running` 遷移で
 ラベルを更新する通知経路は足さず、**Exclusive に `Running` が無ければ先頭の 1 件を差し引く**ことで
-純関数のまま解いた——ワーカーは単一スレッドなので、何も走っていなければ先頭は待っていない。
+純関数のまま解いた——何も走っていなければディスパッチャは必ず先頭を起こすので、先頭は待っていない
+（#2022 当時はワーカーが単一スレッドで同じことが言えた）。並列実行（`parallel_transfers` 有効、#1475）では
+Exclusive にも同時に走るジョブがあるので、走っているジョブがあるときに投入した非競合のジョブも「これから
+走る」のに `Queued` で数えてしまう。キーはディスパッチャしか知らず、この純関数では見分けられない——
+その分は窓が開いた瞬間に全窓のラベルを引き直す（`handle_file_op_progress`）ことで消える
+（`file_operation_controller.rs` の `queued_exclusive_count` の doc）。
 
 ## #1354 の結論: 一覧 UI を足す（検討クローズにはしない）
 
@@ -97,7 +104,7 @@ DOpus Jobs Bar #1338 / Files #1341）で広く集まっているので、採否�
 
 | 要件 | 出どころ | 見送る理由 |
 | --- | --- | --- |
-| キューの並べ替え | TC BTM | 待機列が `crossbeam_channel` である限り実現できない。`Mutex<VecDeque>` + `Condvar` への置換はレーンの中核の書き換えで、得られるもの（直列キューの順序入れ替え）に対して危険が大きい |
+| キューの並べ替え | TC BTM | 起票時の理由は「待機列が `crossbeam_channel` である限り実現できない」だった。#1475 で待機列が `Dispatcher` の `VecDeque<Pending>` に移ったため**この理由は成り立たなくなった**。並べ替えは今も実装しておらず、新しい前提での再検討もまだしていない。再検討するときは、順序の入れ替えが下記「キーの予約で解く」の追い越し禁止の規則と整合するかを見る |
 | 一時停止 / 再開 | TC BTM / DOpus Jobs Bar | `IFileOperation` に中断の仕組みが無い。止められるのはストリーミング経路（`cross_fs_copy_items`）だけで、**同じ「一時停止」ボタンがローカル同士では効かずクラウド跨ぎでは効く**という割れ方をする。経路によって意味が変わる操作は UI に出さない |
 | 手動エントリの追加（`sleep:` 等） | TC BTM | NextFiler にはジョブを外から組み立てる語彙が無く、用途に対して土台が大きすぎる |
 | ジョブ開始前の衝突解決の事前指定 | OC Taskmaster | 独立した機能で、既に受け皿がある（#1352 の検討から分離した #2017「転送ごとの衝突方針指定」）。ここでは扱わない |
@@ -143,8 +150,12 @@ DOpus Jobs Bar #1338 / Files #1341）で広く集まっているので、採否�
   `JobDescriptor::cancel_requested`（`list_jobs()` がトークンから読む）
 - **モードレスの窓はダイアログのキー操作を自分では受け取れない。** `Tab` の巡回も `Esc` の
   取り消しも `IsDialogMessageW` が作る動きで、主窓のメッセージループはそれを呼んでいない
-  （進捗ダイアログで両方効かないのはこのため）。`MainWindow::run` に「宛先が一覧とその子の
-  ときだけ `IsDialogMessageW` へ通す」前処理を足してある
+  （進捗ダイアログで両方効かないのはこのため）。メッセージループは `ui_thread.rs` の
+  `run_message_loop`（#798。`MainWindow::run` ではない）で、そこから「宛先が一覧とその子の
+  ときだけ `IsDialogMessageW` へ通す」前処理（`job_list_dialog::pretranslate`。完了時アクションの
+  カウントダウン窓 #1460 の `finish_action_countdown_dialog::pretranslate` も同じ形）を呼んでいる。
+  `IsDialogMessageW` を実際に呼ぶのは各ダイアログモジュールのその関数と、モーダルの
+  `DialogHelper::run_modal_loop` で、ループ本体は呼ばない
 
 ## 記述子はどこに置くか
 
@@ -229,8 +240,10 @@ OS の文言をそのまま出す（`FailureDetail::Raw`）が、Restart Manager
 `Win32JobUiDelegate` の門へ排他を移して解消した。
 
 #1475 は「宛先/送信元の物理デバイス・共有単位でキューを分割し、無関係な操作を並列化する」提案である。
-調査の結果、**提案そのものは妥当だが、前提が 3 つ未達**であることが分かった。3 つは互いに独立で、
-どれか 1 つを直しても他は残る（前提 1 は #2021 で解消済み。残るのは前提 2 と 3）。
+調査の結果、**提案そのものは妥当だが、前提が 3 つ未達**であることが分かった（検討時）。3 つは互いに独立で、
+どれか 1 つを直しても他は残る。いまは**3 つとも解消済み**——前提 1 は #2021、前提 3 は #1475
+（排他を `modal_gate` へ移した、`tests/job_ui_modal_premise_test.rs` で固定）、前提 2（パスから引く新しいキー）は
+#1475 の資源キー（`ResourceKey`）で解いた。
 
 ### 前提 1: 進捗ダイアログは 1 枚しか出ない（**#2021 で解消**）
 
@@ -306,8 +319,10 @@ ASCII の大文字化と一般には一致しない）。**保持中のキーは
 パス文字列そのものを代用してはならない——**同じ実体を別キーと誤認する側**へ倒れると、同一デバイス
 への同時書き込みが起きる。並列化は最適化であって、失敗したときに諦めるべきは速度のほうである。
 
-なお `WNetGetUniversalNameW` / `WNetGetConnectionW` はまだコードベースのどこでも使っていない
-（`is_network_path` は `GetDriveTypeW` だけで判定している）。導入はこの Issue の作業に含まれる。
+なお検討時は `WNetGetUniversalNameW` / `WNetGetConnectionW` をコードベースのどこでも使っていなかった
+（`is_network_path` は `GetDriveTypeW` だけで判定している）が、**#1475 で導入済み**——
+`WNetGetUniversalNameW` は `local_filesystem/resource_key.rs` の UNC 化、`WNetGetConnectionW` は
+`network_drive.rs`（`local_filesystem::resource_key` の UNC 化もここを使う）。
 
 ### 「同じキューへ入れる」では表せない——キーの予約で解く
 
@@ -346,7 +361,8 @@ A（`C:`→`D:`）、B（`D:`→`E:`）、C（`E:`→`F:`）を考える。A と
 つまり **Exclusive レーンが 1 本であることが、上書き確認ダイアログと書庫パスワードダイアログの
 排他そのものになっている。** レーンを分割すると、この根拠が消える。
 
-実測（`grep -rn "ctx\.ui" src/` は 4 件、いずれも `jobs.rs`）:
+検討時（#1475 着手前）の実測（`grep -rn "ctx\.ui" src/` は 4 件、いずれも `jobs.rs`。**行番号は当時のもの**で、
+いまのコードとは一致しない。現在の利用者は下の表の 4 型と「その後の追加」の 2 型の計 6 型＝`tests/job_ui_modal_premise_test.rs` の `DOCUMENTED_USERS`）:
 
 | 行 | 囲っている `impl` | `lane()` |
 | --- | --- | --- |
@@ -355,8 +371,8 @@ A（`C:`→`D:`）、B（`D:`→`E:`）、C（`E:`→`F:`）を考える。A と
 | `jobs.rs:1588` | `impl FileJob for ExtractJob` | 未実装 |
 | `jobs.rs:2612` | **`impl SyncApplyJob`（inherent impl）** | 未実装 |
 
-`jobs.rs` の `fn lane` は 13 か所で、内訳は `JobLane::Concurrent` を返す 12 型と trait の既定
-（`jobs.rs:483`）1 つ。上の 4 型はどれも書いていない。
+当時の `jobs.rs` の `fn lane` は 13 か所で、内訳は `JobLane::Concurrent` を返す 12 型と trait の既定
+（当時の `jobs.rs:483`）1 つ。上の 4 型はどれも書いていない。
 
 **並列化したとき何が起きるかは未計測である。** 同じ親（メインウィンドウ）に対して別々の
 ワーカースレッドから 2 枚のモーダルが同時に出うる状態になるが、#1973 の
@@ -374,7 +390,7 @@ A（`C:`→`D:`）、B（`D:`→`E:`）、C（`E:`→`F:`）を考える。A と
 本文へ要件として書いた——**レーン分割より前に入っていないと意味がない**ためである（分割が前提を
 壊した瞬間に赤くするのが目的なので、分割と同じ PR で足しても手遅れになる）。
 
-**書くときは `jobs.rs:2612` に注意する**——ここは `impl FileJob for SyncApplyJob` の**外**にある
+**書くときは（当時の）`jobs.rs:2612` に注意する**——ここは `impl FileJob for SyncApplyJob` の**外**にある
 inherent な `impl SyncApplyJob` なので、`impl FileJob` のブロックだけを見る走査器では 4 件のうち
 これだけ取り逃がす（#1940 の「検査で縛った範囲は走査器が見えている範囲でしかない」と同じ形）。
 
@@ -426,7 +442,7 @@ seek penalty 自体は `DeviceIoControl` の `IOCTL_STORAGE_QUERY_PROPERTY` に
 | --- | --- | --- |
 | #2018 | ジョブ記述子と `list_jobs()`（`JobManager` 側の土台）＋ 記帳 3 か所を 1 本へ畳む（**完了**） | — |
 | #2019 | ジョブ一覧 UI（モードレス・実行中/待機中の表示・個別キャンセル）（**完了**） | #2018 |
-| #2020 | 完了ジョブのセッション内履歴（結果とエラーの見返し） | #2019 |
+| #2020 | 完了ジョブのセッション内履歴（結果とエラーの見返し）（**完了**） | #2019 |
 | #2021 | 複数同時進捗の器（進捗ダイアログ 1 枚固定の解消）（**完了**） | #2019 |
 | #2022 | 「残り N 件」がレーンを跨いで数えている件（既存の小さな欠陥）（**完了**） | #2018 |
 

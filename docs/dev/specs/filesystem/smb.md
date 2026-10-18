@@ -207,6 +207,8 @@ pub enum Credential {
     UsernamePassword { username: String, domain: Option<String>, password: String },
     PrivateKey { .. },   // SFTP 等（SMB では未使用）
     SshAgent { .. },     // SFTP のエージェント認証（SMB では未使用）
+    AccessKey { .. },    // S3 / S3 互換（#407。SMB では未使用）
+    ApiToken { .. },     // Seafile（#2537。SMB では未使用）
     Oauth(AuthToken),    // クラウド（SMB では未使用）
 }
 ```

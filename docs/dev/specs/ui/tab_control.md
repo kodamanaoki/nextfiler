@@ -9,7 +9,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 - **ウィンドウスタイル:** `WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN`
 - **実装ファイル:** `src/presentation/components/tab_control.rs` と同名サブディレクトリ
   - `tab_control.rs` … ウィンドウ生成・`wnd_proc` のディスパッチ・`TabControlOperation` 実装
-  - `tab_control/state.rs` … `TabItem` / `TabLayout` / `TabDrag` / `TabState`
+  - `tab_control/state.rs` … `TabItem` / `TabLayout` / `TabDrag` / `TabState`、ホバー対象 `TabHoverTarget`、ペインをまたぐドラッグ `CrossDrag`（#1417）、落とし先 `TabDropTarget`（`Slot` / `NewTab`）
   - `tab_control/layout.rs` … タブ矩形の計算とタブ幅圧縮（#1255）。幅の決め方は純関数
   - `tab_control/renderer.rs` … `WM_PAINT` 処理と全描画
   - `tab_control/event_handler.rs` … マウス系メッセージのハンドラー
@@ -107,7 +107,10 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 | `dpi` | `u32` | 現在の DPI（デフォルト 96） |
 | `colors` | `TabColors` | 描画カラーセット |
 | `tracking_mouse` | `bool` | `TrackMouseEvent` 登録済みフラグ |
+| `menu_target` | `Option<usize>` | 開いている右クリックメニューが対象にしているタブ（#1734）。表示 index で持ち、立っている間そのタブはポインタが離れていても hover の見た目で描く（8.9） |
+| `cross_drop_hint` | `Option<TabDropTarget>` | 反対ペインから運ばれてきたタブの落とし先の目印（#1417）。`NFTB_TAB_DRAG_OVER` で立ち `NFTB_TAB_DRAG_LEAVE` で倒れる。スロットなら挿入位置の縦線、+ ボタンならその hover |
 | `last_a11y` | `BarSignature` | 最後に支援技術へ WinEvent を送ったときの状態（#1222） |
+| `locale_epoch` | `Cell<u32>` | 言語切替（#1667）の版数（#1437）。タブの支援技術向け名前は色名を今のロケールで訳すが、変化検知の digest は訳す前の材料しか畳まないので、`apply_accessible_name` がこれを進めて digest に混ぜる |
 
 初期値は `TabState::default()` が与えます（`dpi = 96`、`client_width = TAB_MIN_WIDTH` ＝ 生成時のプレースホルダー幅、他はゼロ値）。
 
@@ -456,7 +459,7 @@ hover の面・警告色への寄せは出しません——押しても閉じ�
 
 ### 8.7 ホイール（#1257）
 
-`WM_MOUSEWHEEL` はフォーカスを持つ窓へ届く仕様ですが、**タブバーは `set_focus` を呼ばれる経路が無くフォーカスを持ちません**。バー側でハンドラーを書いても永久に届かないため、メッセージループ（`MainWindow::run`）が `tab_control::retarget_wheel` で宛先を振り替えます。
+`WM_MOUSEWHEEL` はフォーカスを持つ窓へ届く仕様ですが、**タブバーは `set_focus` を呼ばれる経路が無くフォーカスを持ちません**。バー側でハンドラーを書いても永久に届かないため、メッセージループ（`ui_thread.rs` の `run_message_loop`。#798）が `tab_control::retarget_wheel` で宛先を振り替えます。
 
 - 振り替えるのは **カーソル下がタブバー（`WindowFromPoint` の結果がクラス `NextFilerTabBar`）のときだけ**。全コントロールをホバー優先にすると、編集欄やコンボまで含めた既存の経路の意味が変わります（それは別の判断）
 - バー側の `handle_mouse_wheel` は `scroll::wheel_delta` で送り量と端数（`wheel_accum`）を出します
@@ -506,7 +509,7 @@ hover の面・警告色への寄せは出しません——押しても閉じ�
 - **淡色化と「実際に閉じる対象」は同じ関数から引きます**（`tab_ops::close_range_targets`）。このメニューは `WM_INITMENUPOPUP` を通らないので、押した後に有効・無効が直る余地がありません
 - **対象のタブに目印を出します**（`TabControlOperation::set_menu_target`）。メニューを開く直前に立て、閉じた直後に倒す 1 往復で、立っている間そのタブは**ポインタが離れていても hover の見た目**で描かれます（`renderer::tab_hover_alpha`）。目印は選択（`selected_index`）と同じく表示 index で持つので、`insert_tab` / `delete_tab` / `move_tab` が選択と並べて追随させます——#1991 の自動クローズはメニューを開いている間にタブを減らすため、据え置くと目印が別のタブへ移り、破壊的な項目の唯一の対象表示と実際の対象が食い違います。**対象自身が消えたときだけは隣へ寄せずに落とします**（コマンド側は `view_id` で引き直して「消えていたら何もしない」ので、寄せると何も起きない操作の対象として無関係なタブが光ります）。選択もアクティブ化もしない設計なので、これが無いと「他 / 左 / 右を閉じる」を選ぶ瞬間にどのタブを基準にしているかを示すものが画面上に 1 つも無くなります——ポインタの hover は、ポップアップがキャプチャを取った時点で届く `WM_MOUSELEAVE` で消えるためです。倒すのは選ばれずに閉じたときも同じ（`popup_host::with_state` の `act` は選択が無くても呼ばれます）。選択中のタブを押したときは見た目が変わりませんが、そちらは選択の強調そのものが目印になっています
 
-タブの無い余白（+ ボタンやスクロールボタンの脇を含む）では「新しいタブ」と「閉じたタブを開き直す」だけの別メニューになります。押したタブを取る項目は 1 つも出さず、ユーザーコマンドの帯も並べません（対象になるタブが無く、アクティブタブで代用すると押していない場所で外部プロセスが動きます）。掲載の絞り込みは `TabMenuEffect::needs_tab` そのもので行うため、「余白に出すかどうか」を別のフラグに持たせて食い違う余地がありません。ツリー余白（#1752）と同じ線引きです。
+タブの無い余白（+ ボタンやスクロールボタンの脇を含む）では「新しいタブ」「閉じたタブを開き直す」「タブセットを保存…」「タブセットを開く…」の 4 つ（`TabMenuEffect::needs_tab` が偽のもの）だけの別メニューになります。押したタブを取る項目は 1 つも出さず、ユーザーコマンドの帯も並べません（対象になるタブが無く、アクティブタブで代用すると押していない場所で外部プロセスが動きます）。掲載の絞り込みは `TabMenuEffect::needs_tab` そのもので行うため、「余白に出すかどうか」を別のフラグに持たせて食い違う余地がありません。ツリー余白（#1752）と同じ線引きです。
 
 キーボード（`Shift+F10`）からは**今のところ届きません**。帯は `TabControlOperation::set_focus` の実装を持ちますが呼び出し元が 1 か所も無く（ホイールを `retarget_wheel` で振り替えているのも同じ理由, 8.7）、フォーカスを持てない窓はキーボード由来 `WM_CONTEXTMENU` の宛先になりません。将来フォーカスを持たせたときに黙って壊れないよう、共有の `context_menu_target` へアクティブタブを渡す形だけ揃えてあります。
 
@@ -525,6 +528,8 @@ hover の面・警告色への寄せは出しません——押しても閉じ�
 | `AppMessage::TabDroppedOnPane` | `{ from_pane, tab_index, to_pane, target }` | タブが反対ペインの帯の上で離された（#1417。`target` は + なら複製、スロットならそこへの移動） |
 | `AppMessage::NewTab` | `{ pane_index }` | + ボタンが押された（#679） |
 | `AppMessage::TabDragHoverSwitch` | `{ pane_index, tab_index }` | ファイルドラッグがタブの上に 700ms 留まった（#1498） |
+| `AppMessage::TabSplitHover` | `{ screen_pt }` | タブのドラッグ中、帯の外（一覧の上）を運ばれている（#1497）。**同期送信**で、2 ペイン化の落とし先なら親が目印を出して `1`、そうでなければ目印を消して `0` を返す（8.4.2） |
+| `AppMessage::TabDroppedToSplit` | `{ from_pane, tab_index, screen_pt }` | タブが一覧の右端（2 ペイン化の落とし先）で離された（#1497。8.4.2） |
 | `AppMessage::TabMenuCommand` | `{ pane_index, tab_index, action }` | 右クリックメニューで複製 / 範囲クローズ / ロック / 反対ペインへの移動・複製（#1417）/ タブ名の変更・色（#1437）が選ばれた（#1734） |
 | `AppMessage::ReopenClosedTab` | `{ pane_index }` | 右クリックメニューで「閉じたタブを開き直す」が選ばれた（#1343） |
 
@@ -566,6 +571,7 @@ DPI の更新は `set_dpi(dpi)` を呼び出すと `layout::recompute` + 再描�
 | `set_item_text(index, text)` | タブのキャプションを変更する |
 | `set_tab_icon(tab_index, icon)` | タブのアイコンを差し替える。旧アイコンを解放 |
 | `set_tab_loading(tab_index, loading)` | タブの「読み込み中」を設定する（#679）。値が変わったときだけ再描画し、タイマーを張り直す |
+| `set_tab_locked(tab_index, locked)` | タブロック（#1395）の表示状態を設定する。立っているタブは × の代わりに錠を描き、× の当たり判定を立てない |
 | `set_tab_color(tab_index, color)` | タブの色帯を設定する（#1437）。値が変わったときだけ再描画する |
 | `refresh_animation_setting()` | アニメーション設定を読み直してスピナーの回転を合わせ直す（#679）。読み込み状態は変えない |
 | `get_current_sel()` | 選択中タブのインデックスを返す（なければ `None`） |
@@ -573,13 +579,15 @@ DPI の更新は `set_dpi(dpi)` を呼び出すと `layout::recompute` + 再描�
 | `apply_theme(theme, font)` | テーマとフォントを適用してレイアウトを再計算する |
 | `set_dpi(dpi)` | DPI を更新してレイアウトを再計算する |
 | `hit_test(pt)` | クライアント座標からタブインデックスを返す。判定はバー内部と同じ `tab_at`（8.0）を通すので、帯の付属物の上と窓の外は `None` |
+| `set_menu_target(index)` | 右クリックメニューが対象にしているタブを立てる / 倒す（#1734、8.9）。呼ぶのは `show_tab_context_menu` だけで、開く直前に `Some`、閉じた直後に `None` を渡す 1 往復。選ばれずに閉じても倒す |
+| `apply_accessible_name()` | 支援技術向けの名前を現在のロケールで載せ直す（#1667）。既定は no-op |
 
 ---
 
 ## 12. リソース管理
 
 - タブの `HICON` は `TabControl` が所有し、不要になった時点で `DestroyIcon` を呼びます
-- `Drop` 実装で `GWLP_USERDATA` をゼロクリアし、スピナー（#679）・ドラッグ端送り（#1257）・自動切替（#1498）のタイマーを `KillTimer` し、`RevokeDragDrop` で `IDropTarget` を外し、全アイコンを解放してから `DestroyWindow` します
+- `Drop` 実装で `GWLP_USERDATA` をゼロクリアし、スピナー（#679）・hover フェード（#682。タブ本体と × の 2 本、タイマー ID 3 / 4）・ドラッグ端送り（#1257）・自動切替（#1498）のタイマーを止め、`RevokeDragDrop` で `IDropTarget` を外し、全アイコンを解放してから `DestroyWindow` します
 - GDI オブジェクト（ブラシ・ペン・リージョン・ビットマップ）は描画関数内で生成し、使用後に `DeleteObject` / `DeleteDC` で解放します
 - スピナーのタイマーは「読み込み中のタブが 1 枚も無くなった時点」で落とします。タブを閉じて最後の 1 枚が消えた場合も含みます
 

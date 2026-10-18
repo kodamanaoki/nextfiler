@@ -18,6 +18,7 @@ NextFiler の設計・実装・開発手順に関する資料の索引です。
 | [機能仕様](specs/features.md)                   | ファイルシステム対応・実行モデル等 |
 | [開発者ガイド](development/guide.md)            | コーディング規約（層の依存方向・パス抽象化・エラー処理・i18n・非同期）・Git 運用・CI・テスト戦略 |
 | [テスト戦略の詳細](development/testing_strategy.md) | テストの分類・書き方           |
+| [アクセシビリティ](development/accessibility.md) | MSAA 公開・自前描画コントロールの対応状況 |
 | [UI スレッド停止の計測](development/ui_thread_stall_measurement.md) | 応答しなくなる時間の実測手順 |
 | [ビューの行を外から叩く](development/view_row_coordinates.md) | 自前描画ビューの行座標の出し方・展開結果の観測点 |
 | [リリース手順](development/release.md)          | タグ付け・成果物の公開             |
@@ -57,6 +58,8 @@ NextFiler の設計・実装・開発手順に関する資料の索引です。
 | [テーマ](specs/ui/theme.md)                         | ダークモード・カラートークン         |
 | [進捗ダイアログ](specs/ui/dialogs/progress.md)      | ファイル操作の進捗表示               |
 | [プロパティダイアログ](specs/ui/dialogs/properties.md) | ファイルのプロパティ表示          |
+| [ホームビュー](specs/ui/home_view.md)               | ホーム画面（自前描画のカード）       |
+| [ポップアップメニュー](specs/ui/popup_menu.md)      | 自前描画のポップアップメニュー       |
 | [列とロール](development/columns_and_roles.md)      | 列の定義と非同期ロール解決           |
 
 ### ファイルシステム

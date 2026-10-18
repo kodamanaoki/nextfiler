@@ -118,7 +118,10 @@ GitHub Releases に nextfiler-<タグ>-x64.zip と nextfiler.exe を添付
 
 ### 配布物の中身（#1513）
 
-| 同梱物 | もと |
+zip は直下に `nextfiler-<タグ>-x64/` フォルダーが 1 つあり、その中に下の同梱物を詰めます
+（梱包スクリプトが、zip 内のすべてのパスがこのフォルダーの下にあることを検査します）。
+
+| 同梱物（`nextfiler-<タグ>-x64/` の中） | もと |
 | --- | --- |
 | `nextfiler.exe` | `target/release/nextfiler.exe` |
 | `README.md` | [packaging/README.dist.md](../../../packaging/README.dist.md) |
@@ -160,9 +163,9 @@ pwsh packaging/package_release.ps1
 差し替える運用（[インストールと起動](../../user/installation.md#新しい版へ入れ替える)）を
 壊さないためです。
 
-### Actions のアーティファクトから確認する
+### Actions のログから確認する
 
-リリースワークフロー実行中・実行後に Actions タブから該当ワークフローを開き、**Artifacts** セクションで中間成果物を確認することもできます。梱包ステップのログには zip の中身が 1 行ずつ出ます。
+リリースワークフロー（`.github/workflows/release.yml`）は中間成果物をアーティファクトとして保存しません（`upload-artifact` を使っていない）。リリースへ添付する前の zip の中身は、Actions タブで該当ワークフローを開き、梱包ステップのログで確認します。ログには zip の中身が 1 行ずつ出ます。
 
 ---
 

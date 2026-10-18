@@ -60,9 +60,11 @@ pub type OneDriveFileSystem = GraphFileSystem<OneDriveProvider>;
 | `GraphWriter` | `graph_filesystem/writer.rs` | アップロードの `Write` 実装（`GraphUploadMode::SimplePut` / `UploadSession` を内包）。SharePoint と共通 |
 | `CloudStreamingReader` | `cloud_primitives.rs` | ダウンロードのストリーミング `Read` 実装（クラウド FS 共通）。`spawn_streaming_download()` が生成する |
 
-`GraphProvider` トレイトに切り出されている provider 固有点は `resolve_context` / `item_path` /
-`content_root` / `build_result_path` / `dest_parent_reference` / `is_sharing_url` /
-`list_sharing_url` / `should_refresh_on_unauthorized` / `make_error` である。
+`GraphProvider` トレイトに切り出されている provider 固有点は `resolve_context_impl`（`resolve_context` は
+関門を通す唯一の入口で、オーバーライドしない）/ `item_path` / `content_root` / `build_result_path` /
+`dest_parent_reference` / `is_sharing_url` / `list_sharing_url` / `should_refresh_on_unauthorized` /
+`make_error` / `SERVICE_NAME`、および既定実装を持つ `supports_conflict_behavior` / `document_url` /
+`browser_url` である（網羅は `GraphProvider` の定義を正典とする）。
 
 Graph API レスポンスのデシリアライズに使用する内部 serde 型:
 
@@ -83,7 +85,7 @@ Graph API レスポンスのデシリアライズに使用する内部 serde 型
 
 ```rust
 VirtualPath::OneDrive {
-    url: String,  // デコード済み https:// WebURL
+    url: String,  // パーセントエンコード済み https:// WebURL
 }
 ```
 
@@ -101,16 +103,17 @@ https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents
 https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/Reports/Q1.xlsx
 ```
 
-SharePoint (`VirtualPath::SharePoint`) との違い: SharePoint はパーセントエンコード済み URL を格納するのに対し、OneDrive はデコード済み（生の文字列）URL を格納する。`build_onedrive_url` / `encode_item_path_for_api` でエンコードは API 呼び出し直前に行う。
+SharePoint (`VirtualPath::SharePoint`) と同じく、OneDrive もパーセントエンコード済み URL を格納する。入力は `normalize_https_url_for_input`（パスセグメントの decode→encode の冪等変換）を通して 1 通りの綴りへ揃える（共有リンクは正規化をスキップして綴りのまま格納する、2.3）。Graph の `{item_path}` はデコード済みで扱い、URL の組み立ては `graph_api_utils::build_graph_url`（セグメントごとのパーセントエンコード）、API 呼び出し用のパスは `encode_item_path_for_api` が担う。
 
 ### 2.2 URL 判定ロジック（`is_onedrive_url`）
 
 以下のいずれかに該当する場合に `VirtualPath::OneDrive` として扱われる:
 
 - `onedrive.live.com` を含む
-- `{tenant}-my.sharepoint.com` を含む（`-my.sharepoint.com` パターン）
+- `1drv.ms` を含む（個人用の短縮共有リンク、3.2.1）
+- `{tenant}-my.sharepoint.com` を含む（`-my.sharepoint.com` パターン）。ただし `/sites/` か `/teams/` を含むものは偽（SharePoint 側）
 
-`.sharepoint.com` を含んでも `-my.` でない場合は `VirtualPath::SharePoint` として扱われる。
+`.sharepoint.com` を含んでも `-my.` でない場合、および `-my.sharepoint.com` でも `/sites/` か `/teams/` を含む場合は `VirtualPath::SharePoint` として扱われる。
 
 ### 2.3 入力時の正規化フロー
 
@@ -173,7 +176,7 @@ https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents
 https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/Reports
 ```
 
-**判定条件** (`is_onedrive_url`): `onedrive.live.com` または `{tenant}-my.sharepoint.com` を含む文字列。
+**判定条件** (`is_onedrive_url`): `onedrive.live.com`・`1drv.ms`、または `{tenant}-my.sharepoint.com`（`/sites/` と `/teams/` を含まないもの）を含む文字列。
 
 **内部表現**: パスセグメントを正規化（decode→encode）してから `VirtualPath::OneDrive { url }` として格納。
 
@@ -183,7 +186,7 @@ https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/Reports
 
 `https://1drv.ms/f/c/...` 形式の短縮リンクを貼り付けてアクセスできる。
 
-**判定条件** (`is_sharing_url`): `1drv.ms` を含む文字列。
+**判定条件** (`is_sharing_url`): ホストで判定する `VirtualPath::is_onedrive_short_link`（`onedrive_filesystem.rs` の `is_sharing_url_impl` が呼ぶ）。`1drv.ms` は項目名として実在しうる綴りなので部分文字列では判定しない。
 
 **解決フロー**:
 
@@ -211,7 +214,7 @@ SharePoint 上の OneDrive for Business フォルダーの「リンクのコピ�
 
 ### 3.3 認証済みセッション
 
-- メニュー「ネットワーク → OneDrive ログイン」または「OneDrive for Business ログイン」で OAuth 2.0 認証を実行
+- メニュー「ネットワーク → OneDrive (個人) ログイン」（`IDM_NET_ODP_LOGIN`、個人用）または「Microsoft 365 ログイン」（`IDM_NET_M365_LOGIN`、OneDrive for Business。SharePoint と共通）で OAuth 2.0 認証を実行
 - 認証成功後、`AuthService` がアクセストークンを保持
 - `Navigator` は `VirtualPath::OneDrive` の遷移時に `OneDriveFileSystem` を動的に構築
 
@@ -291,6 +294,9 @@ Graph API の `@odata.nextLink` による追加ページ取得に対応してい
 | ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | Business は項目パスそのもの（API 呼び出しなし）／Personal は `GET /me/drive/root:/{path}?select=id,webUrl` |
 | タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | (Graph API 非サポート) |
 | 属性変更 | `set_attributes` | ❌ 非サポート | (Graph API 非サポート) |
+| 空フォルダー削除 | `remove_empty_dir` | ❌ 非実装 | `DELETE driveItem` は配下ごと消すので「空でなければ失敗する」を満たせない（#2029） |
+| 検索 | サーバー側検索 | ✅ 実装済 | Graph 検索（#1301）。詳細は [search_backends.md](../../development/search_backends.md) |
+| ルートビュー | `onedrive-root://` | ✅ 実装済 | Personal / Business を束ねる読み取り専用の合成ビュー（#608）。`OneDriveRootFileSystem`（`onedrive_root_filesystem.rs`）が各ドライブのルートを項目として列挙し、未ログインは `onedrive-personal://` / `onedrive-business://` のプレースホルダーで表示する |
 
 ### 5.1.1 ファイルの実行（外部オープン、#857 / #858）
 
@@ -376,7 +382,7 @@ POST /me/drive/root:/{srcPath}:/copy[?@microsoft.graph.conflictBehavior=replace]
 }
 ```
 
-- 宛先フォルダーの item ID は `resolve_item_id_async` で事前に解決する
+- 宛先フォルダーの item ID は `GraphFileSystem::resolve_item_id` で事前に解決する
 - `conflictBehavior` は URL クエリパラメーターとして渡す（リクエストボディでは無効）
 - `conflictBehavior=replace` は**宛先に同名があり、ユーザーが上書きを選んだときだけ**付ける（#1102）。
   Graph は `replace` をフォルダーに受け付けず、宛先に同名が無くても
@@ -407,7 +413,7 @@ PATCH /me/drive/root:/{srcPath}[?@microsoft.graph.conflictBehavior=replace]
 }
 ```
 
-- 宛先フォルダーの item ID を `resolve_item_id_async` で解決してから実行
+- 宛先フォルダーの item ID を `GraphFileSystem::resolve_item_id` で解決してから実行
 - 競合処理はコピーと同様のダイアログを使用し、**上書きの判定・可否ガードもコピーと完全に同型**
   （#1124）。衝突確認は `get_item_async`（1 往復で「存在するか」と「フォルダーか」を得る）、
   上書きと決めたときだけ `conflictBehavior=replace` を付ける、上書き不能な組み合わせ
@@ -447,9 +453,13 @@ POST /me/drive/root:/{parentPath}:/children
 空ファイルを作成する:
 
 ```text
-PUT /me/drive/root:/{parentPath}/{name}:/content
+PUT /me/drive/root:/{parentPath}/{name}:/content?@microsoft.graph.conflictBehavior=fail
 (body: 空)
 ```
+
+同名があれば 409 `nameAlreadyExists` を返し、既存の中身は変えない（`supports_exclusive_create() == true`、#2627。
+個人用・Business とも実アカウントの生 API プローブで確認、2026-10-13）。`create_file` はコピー/移動の
+`supports_conflict_behavior`（個人用は `false`）を見ずに常に `conflictBehavior=fail` を付ける。
 
 成功時は新規アイテムの `VirtualPath::OneDrive` URL を `PathBuf` で返す。
 
@@ -502,7 +512,7 @@ Simple PUT / Upload Session のいずれも Tokio ランタイムの有無に応
 
 | エラー場面 | 原因 | メッセージ例 |
 | --- | --- | --- |
-| 認証未完了 | `onedrive_fs` が `None` | `"OneDrive is not configured or not logged in"` |
+| 認証未完了 | `CloudSchemeProvider` のスロット（`get_slot`）が空 → `not_configured` | `"OneDrive Personal is not configured or not logged in"`（個人用）／`"OneDrive for Business is not configured or not logged in"`（Business）（`scheme_provider.rs`） |
 | 共有リンク解決失敗 | 無効なリンク / 権限不足 | `"Graph API error: {details}"` |
 | webUrl 未取得 | 共有アイテムに `webUrl` なし | `"Shared item has no webUrl"` |
 | アイテム ID 解決失敗 | 存在しないパス | `"Failed to resolve item ID: {details}"` |
@@ -510,7 +520,7 @@ Simple PUT / Upload Session のいずれも Tokio ランタイムの有無に応
 | コピー失敗 | 権限不足 | `"Failed to copy item: {details}"` |
 | 移動失敗 | 権限不足 | `"Failed to move item: {details}"` |
 | リネーム失敗 | 権限不足 / 名前重複 | `"Failed to rename: {details}"` |
-| アップロード失敗 | セッション作成 / チャンク失敗 | `"Failed to upload to OneDrive: {details}"` |
+| アップロード失敗 | セッション作成 / チャンク失敗 | `"Failed to upload to Graph drive: {details}"`（`graph_filesystem/upload.rs`） |
 | ドライブルートへの書き込み | item_path が空 | `"Cannot write file content to drive root"` |
 | キャンセル | ユーザー操作 | `AppError::OperationCancelled` |
 

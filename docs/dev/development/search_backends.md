@@ -16,10 +16,13 @@
 Domain
   SearchBackendProvider (trait)     src/domain/search_backend.rs
     └── supports(base, query) / create(base, query) -> Arc<dyn FileSystem>
-  SearchBaseResolver (trait)        src/domain/search_backend.rs
-    └── resolve_base(base) -> Arc<dyn FileSystem>。基底の場所を読める FS を引く入口。
+  LocationFileSystemResolver (trait) src/domain/fs_resolver.rs
+    └── resolve_location(location) / resolve_location_unverified(location) -> Arc<dyn FileSystem>。
+        ロケーションの場所を読める FS を引く入口。検索のバックエンドは基底の解決に使う
+        （タグ集約の項目・タグ掃除も同じ口を使う）。
   SearchQuery (struct)              src/domain/virtual_path/search_query.rs
-    └── term / file_type / modified_since / content / empty_folders と照合ロジック（matcher）
+    └── Omnibar の検索条件一式（名前・種類・日時・サイズ・属性・内容・空フォルダー・タグ・
+        in/exclude・平坦化・メタデータ）と照合ロジック（matcher）
 
   SearchableFileSystem (trait)      src/domain/file_system.rs
     └── サーバーサイド検索 API を持つ FS の能力（#1301）。FileSystem::as_searchable() で公開。
@@ -35,7 +38,7 @@ Infrastructure
   RecursiveWalkSearchBackend        src/infrastructure/search_filesystem.rs
     └── 既定バックエンド。絶対ローカル基底を受け、SearchFileSystem を生成。
   CloudSearchBackend                src/infrastructure/search_filesystem.rs
-    └── クラウド基底（#652 / #1301）。SearchBaseResolver で基底 FS を引き、その能力宣言に
+    └── クラウド基底（#652 / #1301）。LocationFileSystemResolver で基底 FS を引き、その能力宣言に
         従ってサーバーサイド検索と再帰走査を選ぶ。
   ConnectionSearchBackend           src/infrastructure/search_filesystem.rs
     └── 接続型基底（#1388）。LocationFileSystemResolver で基底 FS を引き、再帰走査だけで集める。
@@ -52,8 +55,10 @@ Application
   SearchSchemeProvider              src/application/navigator/scheme_provider.rs
     └── VirtualPath::Search を担当する SchemeProvider。
         backends レジストリを先頭一致で評価し、対応バックエンドの FS を返す。
-  SchemeBaseResolver                src/application/navigator/scheme_provider.rs
-    └── SearchBaseResolver の実装。検索以外の SchemeProvider 一覧で基底を解決する。
+  SchemeLocationResolver            src/application/navigator/scheme_provider.rs
+    └── LocationFileSystemResolver の実装。検索とタグ集約（TagQuerySchemeProvider）を除いた
+        SchemeProvider 一覧でロケーションを解決する。build_scheme_providers が検索とタグ集約の
+        両方へ渡し、ルーターにも返す。
 ```
 
 ### データフロー
@@ -95,7 +100,7 @@ Application
 - **対応する基底**: 絶対ローカルフォルダー（`VirtualPath::Physical` かつ `is_absolute()`）のみ。
   `is_absolute()` は疑似ルート（`onedrive-root://` 等の `://` 入り `Physical`）と相対パス
   （CWD 依存になる）の両方を弾く。
-- **対応するクエリ条件**: 全種別（名前（部分一致・ワイルドカードマスク・正規表現 `m/…/`、#1444） / 種類 / 更新日時 / 内容）。対応可否は基底だけで決まる。
+- **対応するクエリ条件**: 全種別（`SearchQuery` の全条件）。対応可否は基底だけで決まる。
 - **実装**: `SearchFileSystem` を生成し、base 配下を深さ優先で再帰走査する。
 
 #### 複数起点（`in:`）と除外（`exclude:`, #1400）
@@ -118,7 +123,8 @@ Application
   降りないことで除ける）。索引・サーバー検索の行は祖先を辿らずに届くので、`FilteringSink` が
   名前と `relative_dir` の各段を見る。`FilteringSink` は前置きの**前**（`PrefixSink` の外側）に
   置く——前置きした段に掛けると、起点までの道のりの名前に誤一致する。クラウドのサーバー検索は
-  祖先を確かめられない行を返しうるので、`exclude:` があれば再帰走査へ倒す。
+  祖先を確かめられない行を返しうるので、`exclude:` があれば再帰走査へ倒す（`content:` と併用なら
+  走査でも引き受けられないので、`search-unsupported-cloud-exclude-content` を先に返す）。
 - **除外した中身は「空」の根拠にしない**。`empty:folders` の後順判定では、除外した項目を
   非空のブロッカーとして数える（削除候補に出したフォルダーの中に見えていない中身があると困る）。
 - **`ItemCondition::parse` は両方を `dropped` に落とす**。転送の展開（`expand_masked`）は名前しか
@@ -200,11 +206,13 @@ infrastructure 側で行う。暴走防止として次を不一致（スキッ�
   SharePoint / Dropbox / Box）。疑似ルート（`onedrive-root://` 等）は `Physical` なので
   ここには来ない — サービスをまたぐ合成ビューであり、走査の起点にならない。
 - **対応するクエリ条件**: `supports` では全種別（上記「データフロー」参照）。
-- **実装**: `SearchBaseResolver` で基底 FS を引き、**その FS の能力宣言だけで**集め方を選ぶ。
+- **実装**: `LocationFileSystemResolver` で基底 FS を引き、**その FS の能力宣言だけで**集め方を選ぶ。
   1. `as_searchable()` が `Some` で `supports_search(base, query)` も真 →
      [サーバーサイド検索](#サーバーサイド検索1301)（`SearchFileSystem::with_server_search`）
   2. そうでなければ[再帰走査](#再帰走査へのフォールバック)（`SearchFileSystem::new`）。
-     このとき `content:` は引き受けられないので `SearchUnsupported` を返す。
+     このとき `content:` は引き受けられないので `SearchUnsupported` を返す。`exclude:` と
+     `content:` の併用は `search-unsupported-cloud-exclude-content` を先に返す
+     （除外がサーバーサイド検索を塞いだ以上、理由を取り違えないため）。
 
 ### 再帰走査へのフォールバック
 
@@ -301,6 +309,11 @@ FS は、列挙で返した `FileItem.path` を**そのまま `list_directory` �
 判定を `SearchMatcher` でなく infrastructure に置くのは、項目 → 同一性キーの導出が application
 層（`item_location`）の単一ソースにあり、domain から呼べないため。
 
+メタデータ条件（`width:` `height:` `pages:` `taken:` `title:` `artist:` `album:`、#2572）も同じ
+`ItemFilter::matches` → `metadata_matches` で後段照合する（`SearchMatcher::matches` は判定しない）。
+サーバーへは送らない。値の読み取りに実ファイルの I/O が要るので、`item.path` が絶対パスでない基底
+（クラウドのフラット ID や URL 形の FS 境界パス）では I/O をせず不一致＝その起点では 0 件になる。
+
 照合キーは一覧のバッジと**同じ関数**（`item_identity_key`）から引く。そのために
 `SearchFileSystem` は基点を `PathBuf`（FS 境界形）ではなく `VirtualPath` で保持する——
 結果行の `path` は基底 FS の**境界パス**であって正規 URL ではないので、基点を知らないと
@@ -326,6 +339,11 @@ FS は、列挙で返した `FileItem.path` を**そのまま `list_directory` �
 
 空フォルダー条件（`empty:folders`, #941）はどのサービスの検索 API でも表現できないので、
 `RestCloudFileSystem` / `GraphFileSystem` の双方が宣言の段階で落とす。
+
+**共有リンクを基点にした検索は Graph（OneDrive / SharePoint）と Dropbox が引き受けず、走査へ回す**
+（#1806。`graph_filesystem.rs` と `dropbox_filesystem/provider.rs` の `supports_search`）。列挙は共有リンクを
+別経路で解決するが、検索 API の `options.path` / `root:/{path}` はそれを API パスへ剥がせないため。
+走査へ譲れば、列挙側の解決がそのまま効いて正規パスの配下が検索される。
 
 ### サービス固有の事情
 
@@ -493,15 +511,16 @@ FS は、列挙で返した `FileItem.path` を**そのまま `list_directory` �
   （`is_recycle_bin_root_parsing_name`）。**他のシェル名前空間（PC / ネットワーク /
   コントロールパネル）は引き受けない**——引き受けると、全ドライブをシェル越しに走査する
   検索が黙って走る。**ごみ箱の配下も引き受けない**（下記）。
-- **対応するクエリ条件**: 名前（部分一致・ワイルドカードマスク・正規表現 `m/…/`、#1444）と種類（`type:`）のみ。判定は `ShellFileSystem` の
-  `supports_search` が持つ（バックエンド側に条件の表を書き写さない）。
-- **実装**: `SearchBaseResolver` で `ShellFileSystem` を引き、その
+- **対応するクエリ条件**: `content:` と `empty:folders` 以外。判定は `ShellFileSystem` の
+  `supports_search`（`shell_filesystem.rs`）が持つ（バックエンド側に条件の表を書き写さない）。
+- **実装**: `LocationFileSystemResolver` で `ShellFileSystem` を引き、その
   [サーバーサイド検索](#サーバーサイド検索1301)の枠組み（`SearchFileSystem::with_server_search`）
   へ載せる。「サーバー」と言っても実体はごみ箱を 1 段だけ列挙する COM 呼び出しで、
   枠組みだけを共有している。
 
-レジストリでは**先頭**に積む。ごみ箱は `VirtualPath::Shell` なので既存の 2 つ
-（絶対ローカル / クラウド）とは決して競合しないが、先頭一致の規約（特殊なものを前へ）に従う。
+レジストリでは**先頭**に積む。ごみ箱は `VirtualPath::Shell` なので他のバックエンド
+（絶対ローカル 2 本・クラウド・接続型。登録は計 5 本）とは決して競合しないが、先頭一致の規約
+（特殊なものを前へ）に従う。
 
 #### 登録前は「検索そのもの」が成立していなかった
 
@@ -535,15 +554,17 @@ Explorer のごみ箱の検索も平坦。
 `the_shell_does_not_resolve_a_path_below_the_bin` が実 API で固定してあり、落ちたときが
 見直しの合図になる。
 
-**2 つの述語は用途で使い分ける。**比較の中身は同じで、違うのは入力の型と `search://` の扱い。
+**3 つの述語は用途で使い分ける。**（3 つ目は入力の型が違う 2 つの入口を持つので、表は 4 行。）入力の型・`search://` の扱い・
+真になる対象が異なる。
 
 | 述語 | 入力 | `search://` | 用途 |
 | --- | --- | --- | --- |
 | `VirtualPath::is_recycle_bin()` | `VirtualPath` | **基点まで透過** | **文脈**（復元系コマンドの有効条件・コンテキストメニュー） |
 | `is_recycle_bin_root_parsing_name()` | 生の解析名 | 透過しない | **検索基点として引き受けてよいか**（このバックエンドと `ShellFileSystem::supports_search`） |
-| `VirtualPath::is_recycle_bin_internal()` | `VirtualPath` | **基点まで透過** | **遷移先・実行先として拒むか**（#1672。`Navigator::prepare_set_path` と `FileExecuteController::open_file_item`） |
+| `VirtualPath::is_recycle_bin_internal()` | `VirtualPath` | **基点まで透過** | **遷移先として拒むか**（#1672。`Navigator::prepare_set_path`。転送元の解決 `operations.rs` も呼ぶ） |
+| `is_recycle_bin_internal_path(&Path)`（自由関数） | 実パス | （`Path` なので無し） | **実行先として拒むか**（#1672。`FileExecuteController::open_file_item` ほか（`file_execute_controller.rs`）と `diff_controller.rs` が呼ぶ。`VirtualPath::is_recycle_bin_internal()` の `Physical` 腕もこれに委ねる） |
 
-3 つ目は上の 2 つと**真になる対象が重ならない**。ごみ箱そのものは前 2 者が真でこれは偽、削除された項目（`C:\$Recycle.Bin\{SID}\$R…`）はこれだけが真。ごみ箱を基点にした検索 `search://shell://::{645FF040-…}?q=…` は基点まで透過して偽になるので、**この検索結果の一覧は従来どおり開ける**——塞ぐのは結果の項目を開いたときだけ。
+3 つ目（`is_recycle_bin_internal*`）は上の 2 つと**真になる対象が重ならない**。ごみ箱そのものは前 2 者が真でこれは偽、削除された項目（`C:\$Recycle.Bin\{SID}\$R…`）はこれだけが真。ごみ箱を基点にした検索 `search://shell://::{645FF040-…}?q=…` は基点まで透過して偽になるので、**この検索結果の一覧は従来どおり開ける**——塞ぐのは結果の項目を開いたときだけ。
 
 基点の判定に透過する側を使ってはいけない。入れ子の `search://search://shell://…`（手打ちで
 到達できる）を引き受けてしまい、解析名でない `search://…` をシェルへ渡すことになる。
@@ -592,7 +613,7 @@ voidtools Everything が常駐していれば、ローカルフォルダーの�
 索引が基点を答えられない・居ない場合は**同じ `SearchFileSystem` がその場で走査へ落ちる**——
 結果の集合は変わらず、速さだけが変わる。実装は `src/infrastructure/everything_search.rs`
 （`EverythingIndex` / `EverythingSearchBackend`）と `src/infrastructure/everything_search/ipc.rs`
-（IPC クライアント）・`syntax.rs`（クエリの写像）に分かれる。
+（IPC クライアント）・`syntax.rs`（クエリの写像）・`coverage.rs`（索引が基底全体を覆っているかの被覆の判定）に分かれる。
 
 ### 経路の実測
 
@@ -670,6 +691,12 @@ SDK の DLL（`Everything64.dll`）は Everything 本体に同梱されておら
 属性を既に持っているため、`SearchFileSystem` の後段照合（`ItemFilter`）で `SearchMatcher::matches`
 が絞る——索引には**超集合を返させて、絞り込みは後段に任せる**形（`tag:` と同じ分担）。
 
+`tag:`（#1319）も索引へ送らず、`supports_query` は断らない（`syntax.rs`）。付与表はローカルの
+`tags.toml` にあり、走査でも索引でも `SearchFileSystem` 自身が同じ述語（`ItemFilter`）で後段に絞る
+（#1319 の規約）。メタデータ条件（`width:` `height:` `pages:` `taken:` `title:` `artist:` `album:`、
+#2572）も同じで、`ItemFilter::matches` → `metadata_matches` が実ファイルを読んで後段で照合する
+（Everything にもサーバー検索にも送らない）。
+
 ### 引き受けない条件とその理由
 
 `EverythingIndex::supports_query` が偽を返すと、レジストリは次のバックエンド（再帰走査）へ
@@ -684,7 +711,8 @@ SDK の DLL（`Everything64.dll`）は Everything 本体に同梱されておら
 | `type:` の生の拡張子に `;` `\|` `!` `<` `>` `"` `*` `?` `:` 空白 `\` を含む | `ext:` の値は引用で守れず、`;` は複数拡張子の区切りに読まれる（`type:foo;bar` → 「`foo` または `bar`」で、走査なら一致する `x.foo;bar` が候補に来ない） |
 | `content:` | Everything 1.4 の `content:` は索引でなく実読みで、走査と同じ速さにしかならない |
 | `empty:folders` | 「実質空」は配下の再帰的な構成を見ないと決まらず、索引に無い |
-| `tag:` | 索引へは送らない。付与表はローカルの `tags.toml` にあり、走査でも索引でも `SearchFileSystem` 自身が同じ述語（`ItemFilter`）で照合する（#1319 の規約） |
+
+`tag:` はこの表に載らない（`supports_query` が断らず、後段の `ItemFilter` で絞る。上の「クエリの写像」末尾の段落）。
 
 ### 実測で分かった落とし穴
 
@@ -780,13 +808,15 @@ pub fn build_search_backends(
 }
 ```
 
-基底の場所を読む FS が要るだけなら `SearchBaseResolver` を使う（クラウドの遅延生成・認証は
-その先が持っている）。それ以外の依存が必要なら `build_search_backends()` の引数を増やし、
+基底の場所を読む FS が要るだけなら `LocationFileSystemResolver` を使う（クラウドの遅延生成・認証は
+その先が持っている）。Cloud / Connection / RecycleBin の 3 つのバックエンドは
+`resolver: Arc<dyn LocationFileSystemResolver>` を持つ。それ以外の依存が必要なら `build_search_backends()` の引数を増やし、
 呼び出し元（`build_scheme_providers`、`scheme_provider.rs`）から渡す。
 
 **検索プロバイダーは他のプロバイダーが揃ってから組む。** `build_scheme_providers` は
-検索以外を先に並べ、その一覧を `SchemeBaseResolver` として `SearchSchemeProvider` へ渡す。
-自分自身を含めないので基底の解決は循環しない（`search://` の基底が `search://` になることも
+検索以外を先に並べ、その一覧を `SchemeLocationResolver` として `SearchSchemeProvider` と
+タグ集約（`TagQuerySchemeProvider`）の両方へ渡し、ルーターにも返す。検索とタグ集約は一覧に含めない
+ので基底の解決は循環しない（`search://` の基底が `search://` になることも
 無い — Omnibar の再検索は base を引き継ぐ）。
 
 ### 3. 結果項目に所在を載せる

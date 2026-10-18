@@ -78,14 +78,14 @@ cargo test --test app_icon_test
 | 入口 | 経路 |
 | --- | --- |
 | 主窓 | `main_window.rs` の `WNDCLASSEXW.hIcon` / `hIconSm`（システム DPI）。生成直後と `main_window/layout.rs` の `WM_DPICHANGED` で `apply_app_icon` が窓のモニター DPI へ付け直す |
-| ダイアログ | `dialogs/dialog_helper.rs::register_and_create_window` の `WNDCLASSW.hIcon` |
+| ダイアログ | `dialogs/dialog_helper.rs::register_and_create_window` の `WNDCLASSW.hIcon`。生成直後（同関数）と `dialogs/handler.rs` の `WM_DPICHANGED`（#2193）で `apply_app_icon` が窓の DPI へ付け直す |
 | トレイ | `windows/resident/host.rs::tray_icon()` が主モニターの実効 DPI（`GetDpiForMonitor`。ホスト窓は表示しないので窓の DPI は使わない）での `SM_CXSMICON` サイズを引く。主モニターの拡大率が変わった後の差し替えは `refresh_tray_icon` の `NIM_MODIFY` で、引き金はホスト窓への `WM_DPICHANGED` と、全トップレベル窓へブロードキャストされる `WM_DISPLAYCHANGE` の 2 つ（一度も表示しない窓へ前者が配達される保証を文書から取れなかったため。実機では `WM_DISPLAYCHANGE` の投函で経路を確認した——OS の拡大率変更そのものは手動確認）。引けなければ `IDI_APPLICATION` へフォールバックする |
 
 `apply_app_icon(hwnd, dpi)` はトップレベル窓のタイトルバー（`ICON_SMALL`）とタスクバー・
 Alt+Tab（`ICON_BIG`）を `WM_SETICON` で付け直す共通ヘルパー。クラス登録時の `hIcon` /
 `hIconSm` はシステム DPI の大きさで固定なので、別 DPI のモニターに建った窓や
 `WM_DPICHANGED` で移った窓では拡縮されてぼける——それを直すために生成直後と
-`WM_DPICHANGED` の 2 か所から呼ぶ。
+`WM_DPICHANGED` の 2 か所から呼ぶ（主窓とダイアログのどちらも同じ）。
 
 ---
 

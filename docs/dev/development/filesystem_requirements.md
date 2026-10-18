@@ -39,7 +39,8 @@ NextFiler に**新しい種類のファイルシステム**（クラウド・接
 └─ いずれの汎用基盤にも当てはまらない
    （合成/疑似ルート・アーカイブ・OS 委譲など）
    → FileSystem を直接実装する（§3 の最低要件を満たす）
-      例: SectionRootFileSystem / ArchiveFileSystem / LocalFileSystem /
+      例: SectionRootFileSystem / ArchiveFileSystem（物理書庫の ZIP は `as_writable` も返す。
+          書き込みバッチと `backing_file`、#1477。§3.2 / §3.4）/ LocalFileSystem /
           ShellFileSystem / SmbConnectionManager（OS の UNC マウントへ委譲）
 ```
 
@@ -159,11 +160,21 @@ FS は 0 を入れる。**FS 固有のフラグを生で載せてはならない
   へ委譲し、ソリッド 7z を 1 パスで復号する（1 件ずつだと N 件で O(N²)）。使うのは書庫内画像の
   サムネイル（`thumbnail.rs` の `ArchiveReadCoordinator`）。**他 FS へ委譲する FS は転送しなくても
   正しい**——既定実装は自分の `open_read_bounded()` を呼ぶので、そちらの転送がそのまま効く。
+- **`open_read()` を他 FS へ委譲する FS（`SearchFileSystem` など）が `open_read_bounded()` と同じく転送すべき
+  読み口が、あと 3 つある**。既定はどれも `open_read()` 相当で、転送しないと委譲先の上書きが呼ばれず黙って
+  無効になる。
+  - `open_read_for_verify(path)`（#1387）— コピー後の検証で、書いたばかりの宛先を読み直す口。キャッシュを
+    迂回できる FS（ローカル）が上書きする。
+  - `open_read_with_password(path, source)`（#2187）— 暗号化書庫の鍵を調達しながら開ける版。尋ねてよいのは
+    利用者が明示的に始めた経路（コピー／移動ジョブ）だけで、プレビュー・内容検索・ネスト進入は呼ばない。
+    転送しないと、検索結果・タグ一覧を出所にしたコピーだけ鍵を尋ねなくなる。
+  - `file_identity(path)` — 実体の識別子（ボリュームのシリアル番号と FileId）。取れなければ `None`
+    （`None` は「別物」の意味ではない）。ハンドルを開くので UI スレッドから呼ばない。
 - `preserves_listing_order()` — 合成リスティングで表示順を固定したいとき `true`。
 - `name_equivalence()` — 名前をどこまで同一視する FS か（#970 / #1162）。パスの大小を区別するなら
   `NameEquivalence::Exact`。既定は `IgnoreCase`（Windows ローカル FS の挙動）。一括リネームの衝突検出が
   この宣言でキーの正規化を切り替えるため、区別するサーバー（`sftp://` / `ftp://` / `webdav://`）は
-  必ず宣言する。宣言し忘れると `readme.txt` → `README.TXT` が「自分自身への改名」と誤認され、既存
+  必ず宣言する。書庫（`ArchiveFileSystem`、#1477）も `Exact`（provider の照合が厳密一致のため）。宣言し忘れると `readme.txt` → `README.TXT` が「自分自身への改名」と誤認され、既存
   ファイルとの衝突を検出できない（サーバー次第では黙って上書きになる）。OneDrive / SharePoint /
   Dropbox は既定のままでよい。Box は大小に加えて分音記号も区別しないので `IgnoreCaseAndAccents`
   （#1162）。Google Drive は同名共存を許すためパスキーでは扱えず、能力ベースの一意名解決
@@ -174,7 +185,11 @@ FS は 0 を入れる。**FS 固有のフラグを生で載せてはならない
   `Path::file_name()` で、**境界パスの最終セグメントがそのまま見せられる FS だけ**が既定のままで
   よい。上書きが要るのは 2 種類:
   - **パスを見ても分からない名前を持つ FS** — シェル（COM 由来の `ごみ箱`）・検索
-    （`検索: report type:image`）・タグ集約（定義表が持つタグ名）。名前を供給できるのはここだけ。
+    （`検索: report type:image`）・タグ集約（定義表が持つタグ名）・Seafile（ライブラリ `/<repo_id>` は
+    ライブラリ名。控え済みのときだけ答え、それ以外は `None`）。
+    疑似ルート（OneDrive / SharePoint / セクション見出し / サーバー共有のホスト名）やローカル
+    （既知フォルダーのローカライズ名、#2320）も上書きする。書庫も上書きするが、返すのは既定と同じ
+    最終セグメント。上書きする FS の網羅は `fn get_display_name` の grep を正典とする。
   - **境界パスの綴りが表示名でない FS** — URL 系クラウド（セグメントがパーセントエンコード
     済み）とフラット ID のクラウド（`to_fs_path()` が返すのは裸の id）。この場合は
     **`None` を返す**。呼び出し元（`Navigator::get_display_name`）は
@@ -200,6 +215,24 @@ FS は 0 を入れる。**FS 固有のフラグを生で載せてはならない
   無い」の契約に反する。現状の消費側（タグ掃除は resolver 経由・Undo の破棄は
   `as_shell_actionable` の関門）には埋め草が届かないが、タブの `current_fs` から `try_exists`
   を引く消費側が増えた時点で未ログインのタブが恒久削除の根拠になるので、先に塞いである。
+- `retire()`（#1593、既定 no-op）— **このインスタンスを以後使わせない**。ホルダーがキャッシュから外すのと
+  同じ場所で呼ぶ。`Arc<dyn FileSystem>` は既にタブ・実行中ジョブへ配られており、外しても配った先には届かない
+  ので、これが配った先ごと無効化する唯一の手段（以後の操作は `AppError::FileSystemRetired` で失敗させる）。
+  **資格情報やセッションを自分で保持している FS は実装が必須**（接続型 FS・WebDAV・S3・Seafile）。クラウド FS
+  は資格情報が共有の `AuthService` 側にあり、ログアウトでトークンが消えるので実装しない。retire したインスタンスは
+  復活せず、開き直すとホルダーが保存済みプロファイルから新しいインスタンスを作る。
+- `resource_key(path)`（#1475）— 並列実行の可否を決める資源キー。`None` は「FS インスタンスそのものが
+  キー」（クラウド / 接続型の既定）。**ローカルと書庫だけが上書きする**。
+- `backing_file()`（#1477）— この FS 全体が載っている物理ファイル（物理書庫の書庫 FS なら書庫ファイル）。
+  既定 `None`。書庫 FS はペインごとに別インスタンスで、ポインター比較（`is_same_filesystem`）では同じ書庫を
+  2 つのペインで開いても「別の FS」になるため、`is_same_store`（`backing_file` が一致する別インスタンスも
+  同一とみなす）が自己転送・冗長転送の判定に使う。書庫の自己移動を断る `refuse_archive_self_move`
+  （`application/job_manager/jobs.rs`）と D&D の判定（`domain/drop_target.rs`）がこの口を読む。
+  ネストした書庫（一時コピー）は `None`。
+- `filesystem_location(path)`（#2299）— 場所が実フォルダーに対応するなら、その絶対パス。対応しなければ
+  `None`（Shell の名前空間ルートも `None`）。
+- `namespace_parsing_name(path)`（#2416）— `path` が名前空間の場所の別名なら正規の解析名（Shell の
+  `shell:RecycleBinFolder` → `::{645FF040-…}` など）。正規化が要らなければ `None`。
 
 ### 3.3 ケイパビリティ・アクセサ（既定 `None` ＝ 非対応）
 
@@ -208,6 +241,10 @@ FS は 0 を入れる。**FS 固有のフラグを生で載せてはならない
 - `as_shell_actionable()` → OS シェルの実行/プロパティ
 - `as_web_openable()` → 外部オープン用 Web URL の提供（#857 / #858）
 - `as_watchable()` → 外部変更監視（#693）
+- `as_searchable()` → サーバーサイド検索 API（#1301）。`Some` を返すとバックエンドは 1 リクエストの検索へ
+  切り替える（無ければ `list_directory` の再帰走査）。実装するのはクラウド FS と `ShellFileSystem`（S3 など実装しない FS は走査になる）
+- `as_live_search()` → 検索結果一覧を起点フォルダーの監視イベントで追従させる口（#2250）。`SearchFileSystem` が、
+  走査で結果を集めていて基底 FS が `as_watchable()` を持ち、条件が空でなく、空フォルダー検索（`empty:folders`）でない場合だけ `Some`
 - `as_exportable()` → 本体バイトを持たない項目の**変換書き出し**（#1874）。`Some(self)` は「必ず変換する」ではなく、変換するかは項目ごとに `export_plan` が答える。**見に行くのはコピーと外部への D&D／貼り付けだけ**で、ハッシュ検証・ファイル分割・重複走査は `open_read` を直に呼ぶ
 
 **これらを別の FS インスタンスへ丸ごと委譲するなら、`delegation_base()` で基底 FS を名乗ること**
@@ -231,7 +268,7 @@ FS（クラウド）は `as_web_openable()` を実装すること。
 | 置き場所の FS | 入口 | 読み方 |
 | --- | --- | --- |
 | シェル能力あり（ローカル / シェル名前空間 / 検索） | `ShortcutResolver::resolve` | パスをそのままシェル API へ渡す |
-| シェル能力なし（クラウド / WebDAV / FTP / SFTP / アーカイブ） | `ShortcutResolver::resolve_remote` | `open_read()` → 一時ファイル → 同じ解釈 |
+| シェル能力なし（クラウド / WebDAV / S3 / Seafile / FTP / SFTP / アーカイブ） | `ShortcutResolver::resolve_remote` | `open_read()` → 一時ファイル → 同じ解釈 |
 
 そのため**リンクファイルを載せうる FS は `get_item()` と `open_read()` を実装していること**
 （読めない・上限超過なら `Unresolved` として上表の従来経路へフォールバックし、無反応にはしない）。
@@ -274,13 +311,49 @@ UI スレッドを待たせないこと。
 ### 3.4 `WritableFileSystem`（`as_writable` で `Some` を返すなら）
 
 `create_dir_impl` / `create_file` / `rename` / `delete_items` / `copy_items` / `move_items` /
-`duplicate_item` / `update_timestamps` / `set_attributes` / `open_write` を実装する
+`duplicate_item` / `update_timestamps` / `set_attributes` を実装する
 （`create_dir` は関門つきの提供メソッドで、実装するのは `create_dir_impl` のほう。後述）。
+`open_write` は既定実装（`Unsupported`）があるので必須ではない（書き込める FS は実装する）。
 `requires_create_before_write` / `supports_native_transfer` / `resolve_existing` は
 デフォルトありで、id ベースや非ネイティブ転送の FS が上書きする。
 
+**`supports_native_transfer` の既定は `true`**（`WritableFileSystem`）。§4 の
+`ConnectionProvider::supports_native_transfer` の既定は `false` で、**逆**である。ネイティブ転送を
+持たない `WritableFileSystem` は `false` を返して、同一インスタンスの copy / move も
+`cross_fs_copy_items`（ストリーミング）へ流す。
+
+デフォルトありで、必要な FS だけが上書きする宣言・口（網羅は `WritableFileSystem` の定義を正典とする）:
+
+- `supports_exclusive_create()`（#1391 / #2627、既定 `false`）— `create_file` が**既存の実体を変えない**
+  ことの宣言。既存に触らず `AlreadyExists` を返すか、既存とは別の新しい実体を作って返せるときだけ `true`。
+  宣言するのは Local / SFTP / WebDAV / S3 / Seafile / Graph（OneDrive / SharePoint）/ Box / Dropbox /
+  Google Drive で、FTP と書庫は既定の `false`（2026-10 時点で実装を grep して全数確認）。偽の FS では
+  チェックサムファイルのように「作ったものだけを自分の物として後始末する」処理が成り立たない。
+- `supports_permanent_delete()`（#862、既定 `false`）— ごみ箱を経由しない恒久削除を保証できるか。
+  通常の削除がサーバー側のごみ箱送りになる FS は `false` のままにする。
+  `can_move_to_trash(path)`（#1706、既定は真）は**項目ごと**の宣言で、ローカルでは名前の形
+  （末尾ピリオド / スペース・裸の予約デバイス名）でごみ箱へ送れない項目を偽にする。
+- `native_move_rewrites_data(srcs, dest)`（#2621、既定 `false`）— ネイティブ move が実質
+  「コピーして消す」になるか。真だと検証つき移動は「コピー → 検証 → 一致した出所だけ削除」へ回る。
+  ローカルは出所のどれかが宛先と別ボリュームのとき真。迷うときは真（遅くなるだけで出所は失わない）。
+- `rename_batch(items, intent, owner, cancel, progress)`（#2346）— 一括リネームの口。既定は項目ごとの
+  `rename` を逐次実行し、最初の失敗で止まる（自動ロールバックしない）。
+- `set_attributes_masked(path, attributes, mask)`（#1464）— `mask` のビットだけを変える。既定は
+  `set_attributes` へ委ねる。`set_attributes` の値は全ビットの絶対値で、ローカルでは圧縮 `C` / 暗号化 `E`
+  の差分が実処理（解凍・復号）になるため、一覧や記録の値から書くときはこちらを使う。
+- `open_overwrite_existing(path)`（#1369）— 既存ファイルの中身だけを置き換える書き込み口（作らない・
+  属性を変えない）。既定は `open_write`。
+- `begin_write_batch()` / `commit_write_batch()`（#1477）— 転送ジョブ 1 回ぶんの書き込みを挟む対の口。
+  既定は何もしない。全体を書き直す形式（書庫）だけが、間の書き込みを仮置きして commit でまとめて確定する。
+  `Err` の commit は仮置きが 1 件も確定していない契約で、呼び出し側は成功と報告した項目を失敗へ戻す。
+  `backing_file()` を使う自己転送ガードは §3.2。
+- タイムスタンプ・ゾーン系の宣言と口（`timestamp_change_support` / `read_timestamps` /
+  `supports_attribute_change` / `supports_zone_identifier_removal` / `remove_zone_identifier`）— 既定は
+  いずれも非対応。`timestamp_change_support` に FS 名は並べない（#1862。文書側の表は
+  `docs/dev/specs/ui/dialogs/properties.md` の §4.3 だけ）。
+
 - **作成・改名は `(親, 名前)` で受ける**（#1855）。`create_dir(parent, name, owner)` /
-  `create_file(parent, base_name)` / `rename(target, new_name, owner)` /
+  `create_file(parent_path, base_name, owner)` / `rename(target, new_name, owner)` /
   `resolve_existing(dir, name)` はいずれも名前を別引数で取り、**呼び出し側が連結しない**。
   連結してから `Path::file_name()` / `Path::parent()` で割り戻す形は、**名前に区切りを
   持てる FS で壊れる**——Google Drive は項目名に `/` と `\` を許すので、`a/b` が名前 `b`・
@@ -321,6 +394,12 @@ UI スレッドを待たせないこと。
   決まる FS だけ**が上書きすればよい。`Result` は「成功」と「実績」を同じ枠に載せているため、
   `Err` にすると実際に転送/削除できた分がジョブ層へ届かず、履歴に何も載らないまま直後の Undo が
   **一つ前の無関係な操作**を取り消す。
+  - 転送の実績は `NativeCopyOutcome`（`copy_items_partial` / `move_items_partial` の戻り値は
+    `(NativeCopyOutcome, Result<(), AppError>)`。#1904）。Undo 用の実宛先（`TransferDest`）とは別に、
+    その転送が再現したフォルダーの更新日時（#1854）と運ばれなかった項目も運ぶ。`copy_items_partial` だけが
+    末尾に `collect_verify_pairs: bool` を取り、真のときだけファイル単位の着地
+    （`NativeCopyOutcome::verify_pairs`）を組む（#1387。組むには捕捉した全件の帰属計算が要るので、
+    検証しない転送には払わせない）。
   - 削除の実績は `DeleteOutcome` で、`trashed`（**復元の材料**）・`deleted`（**消えたものの
     同一性**）・`deleted_any`（**実変更の印**）を分けて持つ。ごみ箱内パスを捕捉できない FS でも
     `deleted` と `deleted_any` は埋めること——材料が無いことは「消えなかった」ではない。
@@ -447,13 +526,18 @@ UI スレッドを待たせないこと。
 - `type Session` — 確立済みライブ接続。プールが `&Session` を貸し出し、転送（read/write）では
   `SessionLease` で **1 本を占有**する（FTP のようにデータ転送中は制御チャネルへ他コマンドを送れ
   ないプロトコルでも安全）。
+- `scheme()` / `default_port()` — URL スキーム名と、プロファイルのポートが `None` のときの既定ポート
+  （既定実装なし）。
 - `connect(profile, credential, timeout)` — #885 の [`Credential`] からセッションを確立する。
 - 単位操作 — `list_dir` / `stat` / `create_dir` / `create_file` / `rename` / `delete_one` /
-  `copy_one` / `move_one` / `open_read` / `open_write`。
+  `remove_empty_dir`（#2029。既定は「持たない」）/ `copy_one` / `move_one` /
+  `update_modified_time`（既定は `Err`。`timestamp_change_support` の宣言と対にする）/
+  `open_read` / `open_write`。
 - `is_fatal_disconnect(err)` — セッション断の判定。既定の `is_disconnect_io_error`（ソケット由来の
   `ConnectionReset` / `BrokenPipe` / `UnexpectedEof` / `TimedOut` 等）をそのまま使える。
 - ポリシー hook — `finalize_listing` / `progress_name` / `requires_create_before_write` /
-  `supports_native_transfer` / `name_equivalence`。
+  `supports_native_transfer` / `name_equivalence` / `timestamp_change_support`（既定 `None`）/
+  `supports_exclusive_create`（既定 `false`。SFTP は `true`、FTP は既定のまま）。
 - `name_equivalence()` — **既定は `Exact`**（接続型プロトコルの相手は POSIX 系サーバーが大半で
   `readme.txt` と `README.TXT` が共存しうる、#970）。`ConnectionFileSystem` がこの宣言を
   `FileSystem::name_equivalence` としてそのまま公開する。非区別のサーバー（Windows 上の FTP
@@ -473,7 +557,8 @@ UI スレッドを待たせないこと。
   プールへ戻り、次の転送で再利用される（複数ファイル転送で毎回 SSH/FTP 再接続・再認証しない）。
   I/O が失敗しセッションが壊れた場合は、リーダー／ライター内で **`SessionLease::poison()` を呼んで
   返却を抑止する**こと。
-- **`supports_native_transfer` の既定は `false`**。`copy_one` / `move_one` の既定は `Unsupported` で、
+- **`ConnectionProvider::supports_native_transfer` の既定は `false`**（`WritableFileSystem::supports_native_transfer`
+  の既定は `true` で逆。§3.4）。`copy_one` / `move_one` の既定は `Unsupported` で、
   既定のまま（native 非対応）だと同一 FS の copy/move はクロス FS ストリーミングへフォールバック
   する。サーバーサイド操作を持つ provider は、**`copy_one` と `move_one` の双方を実装したうえで**
   `true` を返して opt-in する。
@@ -492,7 +577,7 @@ UI スレッドを待たせないこと。
 | `list_dir` / `stat` | `SftpSession::read_dir` / `metadata` |
 | `open_read` | `SftpSession::open` の `File` を `SftpReader`（`Read`）で包み `SessionLease` で 1 本占有（健全終了でプール返却／I/O 失敗時 `lease.poison()`） |
 | `open_write` | `SftpSession::create`（`CREATE\|TRUNCATE\|WRITE`）の `File` を `SftpWriter`（`Write`）で包む。`flush` で ack をドレインし耐久性を確保。キャンセルは `ErrorKind::Other`（`write_all` が再試行する `Interrupted` は不可）で中断し `poison` |
-| `create_dir` / `create_file` / `rename` | `create_dir` / `create`（空ファイル）/ POSIX `rename`（同一ディレクトリ内改名） |
+| `create_dir` / `create_file` / `rename` | `create_dir` / `open_with_flags` の `CREATE\|EXCLUDE\|WRITE`（O_EXCL。空ファイルを残して閉じる。既存は切り詰めず失敗させる、#2627）/ POSIX `rename`（同一ディレクトリ内改名） |
 | `delete_one` | `symlink_metadata` で種別判定。ディレクトリは配下を再帰削除後 `remove_dir`、それ以外は `remove_file`（シンボリックリンクは辿らずリンク自体を削除） |
 | `copy_one` / native | 素の SFTP にサーバーサイド copy は無い。capability フラグは copy/move 一体のため、`supports_native_transfer` は**既定 `false` のまま**にして copy/move をストリーミング（copy=download+upload、move=copy+delete）へ流す。POSIX `rename` を使った同一サーバー move のネイティブ最適化は後続 Issue で検討 |
 | `is_fatal_disconnect` | 既定（ソケット断） |
@@ -543,7 +628,7 @@ HTTP 接続の再利用は reqwest の内部プールが担うため、接続プ
 | `list_directory` / `get_item` | `PROPFIND`（Depth:1 / Depth:0）。名前空間接頭辞は無視しローカル名で判定、**2xx の propstat のプロパティだけ**採用（404 側の空値で潰さない）。表示名は `displayname` ではなく href から導く（パスの一貫性を優先） |
 | `open_read` | `GET` を共通の `spawn_streaming_download`（クラウドと同じヘルパー）でストリーミング。ストリーミングは 401 を受けても再送できないため、転送前に `OPTIONS` で認証を整える（Digest 利用時は nonce の取り直し、まだ一度も認証を通せていないときは方式の確定。Basic で通ると分かっているサーバーと匿名では往復ゼロ） |
 | `open_write` | `PUT`。素の WebDAV にチャンクアップロードセッションは無い（Nextcloud 固有拡張はスコープ外）ため 1 回の `PUT` で送るが、有界チャンネル + `Body::wrap_stream` で**全体をメモリに載せない**。`size_hint` 既知なら `Content-Length` を明示（chunked 非対応サーバー対策）。`flush` でサーバー応答を検査（FTP のライターと同じ契約）。`open_read` と同じく転送前に認証を整える |
-| `create_dir` / `create_file` / `rename` | `MKCOL` / 空ボディの `PUT` / `MOVE`（同一ディレクトリ内） |
+| `create_dir` / `create_file` / `rename` | `MKCOL` / 空ボディの `PUT` に `If-None-Match: *` を付ける（既存なら 412 → `AlreadyExists`、中身は変わらない、#2627）/ `MOVE`（同一ディレクトリ内） |
 | `delete_one` | `DELETE`。コレクションは RFC 4918 §9.6 によりサーバー側で再帰削除される |
 | `copy_one` / native | **`COPY` / `MOVE` の双方をサーバーサイドで実装**し `supports_native_transfer = true` で opt-in。同一サーバー内のコピー・移動が download+upload なしに完結する（FTP が `false` だった点と対照的） |
 | 往復回数 | 削除・コピー・移動・改名・複製は**対象 1 件につき 1 リクエスト**（#960）。対象がコレクションかは調べない（`Depth` を送らず RFC 4918 §9.8.3 / §9.9.2 の既定 infinity に委ね、末尾 `/` はリダイレクト再試行で補う）。宛先の存在も先に確かめず、`Overwrite: F` の 412 で検出して衝突時だけ上書き再送する |
@@ -584,6 +669,7 @@ AWS SDK（`aws-sdk-s3`）は採らず、既存の reqwest + rustls + quick-xml �
 | object と同名 prefix | S3 は `foo` オブジェクトと `foo/bar.txt` を**同時に持てる**。一覧では両方が出るが FS 境界のパスはどちらも `/バケット/foo` で区別が付かない。表示（`get_item`）はオブジェクトを優先し、**破壊的操作の入口（`expand_source`）は衝突を検出して投げる前に止める** — 「フォルダーを消したつもりでファイルが消える」を防ぐため |
 | キーの前後空白 | 応答 XML の `Key` / `CommonPrefixes/Prefix` は **trim しない**。`" report.txt"` と `"report.txt"` は別オブジェクトで、畳むと一覧から得たパスで別物を操作し本物へ辿り着けなくなる。trim するのは数値・真偽・トークン・エラーコードなど空白が意味を持たない値だけ |
 | フォルダー | 明示（`key/` の 0 バイトマーカー）と暗黙（配下にキーがあるだけ）の 2 種類を同じフォルダーとして扱う。マーカーは一覧では**隠す**（出すと自分自身が子として並ぶ）。`create_dir` はマーカーを `PUT` する |
+| `create_file` | 空の `PutObject` に `If-None-Match: *` を付ける（`put_object_if_absent`）。既存なら 412、同時の条件付き書き込みとの衝突は 409 のうち `ConditionalRequestConflict` のときだけ `AlreadyExists`（#2627） |
 | `get_item` | 最大 2 往復（`HeadObject` → 失敗なら `prefix={key}/` で 1 件だけ列挙）。マーカーはプレフィックス列挙に含まれるので専用の往復は要らない |
 | `open_read` | `GetObject` を共通の `spawn_streaming_download` でストリーミング（WebDAV と同じヘルパー） |
 | `open_write` | **パート単位でバッファしてから実ハッシュを付ける**（`UNSIGNED-PAYLOAD` は使わない。平文 HTTP の互換サーバーで拒否されうるうえ本文が署名で守られない）。1 チャンクに収まれば `PutObject` 1 本、超えたらマルチパートへ切り替え。パートサイズは `ceil(size/10000)` を下限に取り 10,000 パートの上限に当たらないようにする（8 MiB 固定だと 80 GiB で頭打ち）。0 バイトでも実体を作る。**`Drop` では確定せず中断する** — 共通層はキャンセルや読み込み失敗で `flush()` を呼ばずに return するので、そこで確定すると S3 の無条件上書きが既存の宛先を 0 バイトや途中までの内容へ壊す（#1080 と同型） |
@@ -594,7 +680,7 @@ AWS SDK（`aws-sdk-s3`）は採らず、既存の reqwest + rustls + quick-xml �
 | `name_equivalence` | `Exact`（S3 のキーはバイト列として比較され大小を区別する） |
 | バケットの作成・削除 | **対象外**。ルート直下の作成・削除・転送は理由の分かるエラーで手前から止める（誤操作でバケットが消えない） |
 | 外部オープン | `as_web_openable()` を実装しない。S3 のオブジェクト URL は既定で非公開なのでブラウザーへ渡しても 403 になる（署名付き URL は別 Issue） |
-| サーバーサイド検索 | 非対応（`supports_search` を偽のまま）。S3 の一覧はプレフィックス前方一致しかできず、`SearchQuery` を表現できない（#652 の「表現できない条件では偽を返す」に従う） |
+| サーバーサイド検索 | 非対応（`as_searchable()` を実装しない）。S3 の一覧はプレフィックス前方一致しかできず、`SearchQuery` を表現できない（#652 の「表現できない条件では偽を返す」に従う） |
 
 IAM ロール / STS AssumeRole / インスタンスプロファイル・ストレージクラス操作・バケットポリシー /
 ACL・バージョニング・署名付き URL・自己署名証明書の HTTPS エンドポイントは初回スコープ外

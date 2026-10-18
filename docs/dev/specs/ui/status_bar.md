@@ -79,14 +79,21 @@ sb.set_part_owner_draw(1);
 | 条件 | 表示 | メッセージ ID |
 | --- | --- | --- |
 | インクリメンタルサーチ中（#2315） | クエリ（一致方式・マークサーチの一時切り替え中はその旨を添える。他のセグメントは出さない） | `status-search` / `status-search-tagged` |
+| 二段ストロークの 2 打目待ち（#1351） | 1 打目のキー表記と取り消し方（他のセグメントは出さない。検索中の次、処理中より優先。タイムアウトを持たないので待っているあいだ見せ続ける） | `status-key-prefix-pending` |
 | バックグラウンドジョブ実行中 | 処理中（他のセグメントは出さない） | `status-processing` |
 | 上記以外は常時 | 項目数（`..` を除く） | `status-items` |
 | 即時フィルター中（#642） | 可視 / 全件（項目数の代わり） | `status-items-filtered` |
+| 保持フィルター中（#1347） | 保持している照合語（件数の直後。アクティブタブが保持しているときだけ）。操作にも適用する設定（#2229）で、実際に操作へ渡るマスクがあるときは別の文言 | `status-held-filter` / `status-held-filter-scoped` |
 | 選択 1 件以上・ファイルを含む | 選択件数と合計サイズ | `status-selection` |
 | 選択 1 件以上・フォルダーのみ | 選択件数のみ | `status-selection-simple` |
 | フォルダーサイズを計算したとき（#39） | 走査中は「計算中... + 途中経過」、完了後は合計 | `status-folder-size-computing` / `status-folder-size` / `status-folder-size-partial` |
+| 〃（マスク付き、#2229） | 上と同じ出し分けに「（マスク …）」を添える。マスク付きは但し書きより優先する専用文言で、「一部読み取れず」はその文言へ添える | `status-folder-size-masked` / `status-folder-size-masked-computing` / `status-folder-size-masked-partial` |
 | ディスク使用量を計算したとき（#1481） | 上と同じ文言の `{$size}` を「論理（ディスク上 占有）」へ差し替える。ハードリンクの重複を除いたら件数も添える | `folder-size-with-allocated` / `folder-size-with-allocated-dedup` |
 | ローカルドライブ配下 | 空き / 全体 | `status-disk` |
+| 自動更新の一時停止中（#1375） | 停止中だけ出す（ウィンドウ全体の状態なので場所にまつわる列を割らず末尾側） | `status-auto-update-paused` |
+| 継続的パス同期がオン（#1432） | オンのときだけ出す（同上） | `status-nav-sync` |
+
+セグメントの並びは 件数 → 保持フィルター → 選択 → フォルダーサイズ → ディスク → 一時停止 → パス同期 です（`build_status_segments` と `push_nav_sync_segment`）。
 
 表の「選択」は**操作の対象**と同じ集合です（`Pane::get_selected_file_items` と同じ規則, #2424）。マーク（チェック）が 1 件でもあればマークした行、無ければカーソル行の 1 件を数え、`..` は数えません。ハイライトではありません——ハイライトは実質カーソル行の 1 件なので、数えると何行マークしても「1 個選択」と出て、コピー・削除で実際に操作される件数と食い違います。カーソルが `..` にありマークも無いときは、選択のセグメント自体を出しません。
 
@@ -96,7 +103,7 @@ sb.set_part_owner_draw(1);
 
 ディスク使用量の計算（#1481）は同じセグメントを使い、`{$size}` に渡す文字列だけを `folder-size-with-allocated(-dedup)` で組み直します（マスク・計算中・但し書きの出し分けはそのまま。キーの組み合わせを増やさない）。占有を取れず論理サイズで代用したファイルがあるときも `-partial` の但し書きを出します（`FolderSizeTotals::alloc_unknown`）。この条件は表示だけのもので、`is_partial()`（キャッシュの可否）には含めません。
 
-ディスク容量の問い合わせ（`GetDiskFreeSpaceExW`）は、選択変更のたびではなく `StatusUiController::update_status_bar` を通る節目（ナビゲーション完了・ファイル操作完了・ディレクトリ監視の変更通知など約 28 箇所）でのみ起こします。状態は `UIState::disk_space`（`window_state/disk_space.rs` の `DiskSpaceState`）が持ちます。
+ディスク容量の問い合わせ（`GetDiskFreeSpaceExW`）は、選択変更のたびではなく `StatusUiController::update_status_bar` を通る節目（ナビゲーション完了・ファイル操作完了・ディレクトリ監視の変更通知など）でのみ起こします。状態は `UIState::disk_space`（`window_state/disk_space.rs` の `DiskSpaceState`）が持ちます。
 
 `status-disk` の整形 `utils::format_disk_free_total` と、背景問い合わせ `utils::spawn_disk_free_total`（`disk_free_total` を `with_fail_critical_errors` 付きで `thread::Builder` のワーカーへ出す）は、ドライブバーの空き容量表示（#881・[drive_bar.md](drive_bar.md) §6）と共有する単一ソースです。ステータスバーは**現在ドライブ**ぶんだけを出し、ドライブごとの比較はドライブバーのドロップダウンが担います。
 
@@ -115,7 +122,7 @@ sb.set_part_owner_draw(1);
 
 #### インクリメンタルサーチ中の表示（#2315）
 
-**Part 0 を書くのは `update_status_info` の 1 か所だけ**で、検索中かどうかは合成（`status_part0_text`）が見て、検索中なら `SearchController::search_status_text` を返します。サーチ側（`keyboard/search.rs`）も直接は書かず、クエリを変えるたびに `update_status_info` を呼びます。検索の終了（`end_search`）も自分で `update_status_info` を呼んで件数表示へ戻します（呼び出し元それぞれの後始末に任せない）。
+**Part 0 を書くのは `update_status_info` の 1 か所だけ**で、検索中かどうかは合成（`status_part0_text`）が見て、検索中なら `SearchController::search_status_text` を返します。サーチ側（`keyboard/search.rs`）も直接は書かず、クエリを変えるたびに `update_status_info` を呼ぶだけで、検索表示の文字列は `SearchController::search_status_text`（`search_controller.rs`）が組み立てます。検索の終了（`end_search`）も自分で `update_status_info` を呼んで件数表示へ戻します（呼び出し元それぞれの後始末に任せない）。
 
 かつてはサーチ側が `set_text` で直接書き、他の書き手には遠慮させていました（`may_repaint_status_part0`）。これは「サーチ自身が起こす選択変更通知より後に書くので勝つ」前提に立っていましたが、一覧ビューは選択の変化を**次のメッセージ（実測では `WM_PAINT`）の出口**でまとめて `ILVN_COMMAND_TARGET_CHANGED` として送るため、通知はサーチが書いた**後**に届きます。一致項目へカーソルが動く検索では毎回、件数表示がクエリ表示を上書きしていました（#2315）。書き手ごとに遠慮させる形は、書き手が増えるたびに漏れるので、合成側の優先順位 1 つへ置き換えています。検索表示はバックグラウンドジョブの処理中表示より優先します（打鍵中の利用者が見たいのはクエリで、処理件数は検索の終了＝最後の検索操作からリセットタイマーの 3 秒で戻る）。
 
@@ -194,7 +201,8 @@ MainWindow::wnd_proc  WM_DRAWITEM
 | `components/cloud_status_icons.rs` | Part 1 のアイコン描画とツールチップ |
 | `windows/main_window.rs` | `WM_DRAWITEM` を `CloudStatusIcons::draw` へ振り分ける |
 | `window_state/layout_controller.rs` | ダークモード適用とフォント適用 |
-| `keyboard/search.rs` | インクリメンタルサーチ中のクエリ表示（**唯一の出口**。非表示中は見えない、#1505） |
+| `keyboard/search.rs` | クエリが変わるたびに `update_status_info` を呼ぶ（Part 0 を書くのは `update_status_info` の 1 か所だけ。検索表示の文字列は `SearchController::search_status_text`。非表示中は見えない、#1505） |
+| `window_state/search_controller.rs` | 検索中の Part 0 の文字列 `search_status_text`（#2315） |
 | `window_state/layout_controller.rs` | 表示・非表示の反映（`apply_bar_visibility`、#1505） |
 
 ---

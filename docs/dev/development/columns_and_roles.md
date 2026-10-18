@@ -13,8 +13,10 @@
 ```text
 Application（ビュー非依存のデータ層）
   ItemRoles (struct)               src/application/item_model.rs
-    └── 1 アイテムの表示ロール一式（名前/サイズ/種別/更新日時/場所テキスト・アイコン・
-        text_color・overlays）。**FileItem から同期的に導ける値だけ**を持つ。
+    └── 1 アイテムの表示ロール一式（主なもの: 名前/サイズ/種別/更新日時/場所テキスト・アイコン・
+        text_color・overlays。ほかに created_text / tags_text / modified_color / created_color /
+        dimmed / level / expandable など。網羅は `ItemRoles` の定義を正典とする）。
+        **FileItem から同期的に導ける値だけ**を持つ。
   RowOverlay / OverlayKind / OverlayCorner
     └── 行に重ねるバッジの純粋な描画記述子（Win32 非依存）。
   RowDecorator (trait)             src/application/item_model.rs
@@ -59,7 +61,7 @@ Presentation（ピクセル幾何・Win32 描画）
 | `label_key` | i18n メッセージ ID。動的キーのため `fl!` ではなく `tr()` で解決する。 |
 | `default_width` | 既定幅（96dpi 論理 px）。DPI スケールは呼び出し側。 |
 | `right_aligned` | テキスト右寄せ（サイズ列など）。 |
-| `sort_role` | クリックソートのロール。ソート不可（場所列・状態列）は `None`。 |
+| `sort_role` | クリックソートのロール。ソート不可（状態列・ゾーン列・タグ列・場所列の 4 列）は `None`。 |
 | `value: fn(&ItemRoles) -> &str` | 行データから当該列のセルテキストを引く。`resolved_role` が `Some` の列では使われないため `\|_\| ""` にしておく。 |
 | `toggleable` | ヘッダーメニューでトグルできる基本列か（#836）。場所列は自動軸のため `false`。 |
 | `default_visible` | 保存済み設定が無いフォルダーで最初から表示するか（#1105）。`toggleable` が真でもこれが偽なら、ユーザーがメニューで足すまで出ない。 |
@@ -383,7 +385,7 @@ Dolphin の 3 メソッド契約との対応は `beginRetrieval`→`begin` / `it
 ## FileItem メタデータの拡張方針（設計判断）
 
 `FileItem`（`src/domain/file_system.rs`）は name / path / file_type / size / last_modified /
-created / attributes の固定フィールドを持つ。追加のメタデータをどこへ置くか、2 方式を比較する。
+created / attributes / reparse_tag / relative_dir / subkind の固定フィールドを持つ。追加のメタデータをどこへ置くか、2 方式を比較する。
 
 ### 方式 A: `FileItem` へフィールドを追加する
 
@@ -404,13 +406,15 @@ created / attributes の固定フィールドを持つ。追加のメタデー�
 - **列挙で自然に得られる属性**（サイズ・更新日時・作成日時 #1500・属性ビット等）は方式 A
   （`FileItem` フィールド）。**構築点への波及は `FileItem::new` のシグネチャを据え置き、供給できる
   FS だけが呼ぶ後付けビルダー（`with_created()` / `with_relative_dir()`）にすれば避けられる**
-  ——`FileItem::new` は 240 か所から呼ばれており、その大半はその属性を持たない FS・合成項目・
-  テスト補助で、引数に足すと全箇所へ `None` を書いて回ることになる。**呼ばない = 既定値**が正しい。
+  ——`FileItem::new` は非常に多くの箇所から呼ばれており（件数は変わるので `grep` で数え直すこと）、
+  その大半はその属性を持たない FS・合成項目・テスト補助で、引数に足すと全箇所へ `None` を書いて
+  回ることになる。**呼ばない = 既定値**が正しい。
   供給できない FS が残る点は方式 A の欠点ではなく前提で、列は `----` として出る。
   **列に出さない値でも同じ**——Box のブックマーク（`FileItem::subkind` / #1873）は列を持たず、
   読むのはパスコピーの URL 合成 1 か所だけだが、出所が列挙の応答なので方式 A に載る。
-  実測: `FileItem { .. }` の構造体リテラルは全体で **4 か所**（Box / Google Drive / Dropbox の
-  `to_file_item` と `FileItem::new` 本体）で、残りはすべて `FileItem::new` 経由。
+  当時の実測: `FileItem { .. }` の構造体リテラルは全体で **4 か所**（Box / Google Drive / Dropbox の
+  `to_file_item` と `FileItem::new` 本体）で、残りはすべて `FileItem::new` 経由だった（件数は
+  変わるので `grep` で数え直すこと）。
   「全構築点に波及する」という見立ては後付けビルダーを前提にすると当たらない。
   **既にあるフィールドを後から広げるのも同じ形**——所在（`relative_dir` / #1303）は「場所」列の
   ための名前の列だったが、フラット ID のクラウドで祖先を復元する材料が足りず、所在フォルダーの
@@ -456,7 +460,8 @@ created / attributes の固定フィールドを持つ。追加のメタデー�
 ## 関連
 
 - 可視カラム切替と永続化（#836）: `ViewProperties.visible_columns` は `ColumnId::as_str()` の
-  文字列列で保存する。詳細は [config_migration.md](config_migration.md)。
+  文字列列で保存する。詳細は [ListView の列定義](../specs/ui/listview.md#5-列定義) と
+  [設定・構成](../specs/operations/configuration.md) の `ViewProperties` の項。
 - 列幅ドラッグ／永続化（#834）・オートフィット（#1499）: `ColumnState.widths` は `ColumnId` キー。
   オートフィットの対象列も並び順 index ではなく `ColumnId` で運ぶ（#1440）。
 - ソートパイプライン（#540 / #1480）: 列ヘッダークリック → `columns::sort_role(id)` → `SortRole`、
