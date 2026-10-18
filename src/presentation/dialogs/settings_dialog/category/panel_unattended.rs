@@ -300,6 +300,7 @@ mod tests {
             timestamp_tolerance_secs: None,
             virtual_trash_days: None,
             virtual_trash_max_mb: None,
+            operation_log_max_entries: None,
         };
         assert_eq!(
             unattended_index(saved.unattended.as_deref()),

@@ -951,6 +951,15 @@ impl AppConfig {
         mb * 1024 * 1024
     }
 
+    /// 永続操作ログ（#1449）の保持件数。未設定は 1000、上限 100000 にクランプ。**`0` は記録しない**。
+    pub fn operation_log_max_entries(&self) -> usize {
+        self.file_operations
+            .as_ref()
+            .and_then(|c| c.operation_log_max_entries)
+            .unwrap_or(DEFAULT_OPERATION_LOG_MAX_ENTRIES)
+            .min(MAX_OPERATION_LOG_MAX_ENTRIES) as usize
+    }
+
     /// ジョブ完了・入力待ちのとき、窓が前面に無ければタスクバーのボタンを点滅するか（#2669）。
     /// `None`/未設定は無効（既定・現行挙動＝点滅しない）。
     pub fn attention_flash_taskbar(&self) -> bool {
@@ -3306,6 +3315,12 @@ pub struct FileOperationsConfig {
     /// 解釈は [`AppConfig::virtual_trash_max_bytes`] が 1 か所で持つ。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtual_trash_max_mb: Option<u64>,
+    /// 永続操作ログ（#1449）の保持件数。`None`/未設定は既定 1000、`0` は記録しない。読み出し時に
+    /// 上限 100000 へクランプする。
+    ///
+    /// 解釈は [`AppConfig::operation_log_max_entries`] が 1 か所で持つ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_log_max_entries: Option<u32>,
     /// スマートペースト（#1367）で、クリップボードのテキスト/画像から作るファイル名の
     /// **strftime 書式**（拡張子は含めない）。`None`/未設定は既定 `"clip_%Y%m%d_%H%M%S"`
     /// （application 層の `smart_paste::DEFAULT_PASTE_NAME_FORMAT`）。
@@ -3323,6 +3338,10 @@ pub const MAX_VIRTUAL_TRASH_DAYS: u32 = 3650;
 pub const DEFAULT_VIRTUAL_TRASH_MAX_MB: u64 = 1024;
 /// 仮想ごみ箱の退避サイズ上限（MiB）の最大（1 TiB）。
 pub const MAX_VIRTUAL_TRASH_MAX_MB: u64 = 1_048_576;
+/// 永続操作ログ（#1449）の保持件数の既定。
+pub const DEFAULT_OPERATION_LOG_MAX_ENTRIES: u32 = 1000;
+/// 永続操作ログの保持件数の上限。
+pub const MAX_OPERATION_LOG_MAX_ENTRIES: u32 = 100_000;
 
 /// ディレクトリ監視（自動更新）のチューニング（#1375）。`[watch]` セクション。
 ///
@@ -7959,6 +7978,7 @@ D = \"\"
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
                 virtual_trash_max_mb: None,
+                operation_log_max_entries: None,
             }),
             ..Default::default()
         };
@@ -7981,6 +8001,7 @@ D = \"\"
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
                 virtual_trash_max_mb: None,
+                operation_log_max_entries: None,
             }),
             ..Default::default()
         };
@@ -8012,6 +8033,7 @@ D = \"\"
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
                 virtual_trash_max_mb: None,
+                operation_log_max_entries: None,
             }),
             ..Default::default()
         };
@@ -8044,6 +8066,7 @@ D = \"\"
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
                 virtual_trash_max_mb: None,
+                operation_log_max_entries: None,
             }),
             ..Default::default()
         };
@@ -8086,6 +8109,7 @@ D = \"\"
                     timestamp_tolerance_secs: Some(secs),
                     virtual_trash_days: None,
                     virtual_trash_max_mb: None,
+                    operation_log_max_entries: None,
                 }),
                 ..Default::default()
             };
@@ -8114,6 +8138,7 @@ D = \"\"
                 timestamp_tolerance_secs: Some(u32::MAX),
                 virtual_trash_days: None,
                 virtual_trash_max_mb: None,
+                operation_log_max_entries: None,
             }),
             ..Default::default()
         };
@@ -8137,6 +8162,22 @@ D = \"\"
         assert_eq!(with(Some(0)).virtual_trash_days(), 0);
         assert_eq!(with(Some(30)).virtual_trash_days(), 30);
         assert_eq!(with(Some(u32::MAX)).virtual_trash_days(), 3650);
+    }
+
+    /// 操作ログの保持件数（#1449）は未設定で 1000、`0` は無効、上限 100000 にクランプされる。
+    #[test]
+    fn operation_log_max_entries_defaults_and_zero_disables() {
+        assert_eq!(AppConfig::default().operation_log_max_entries(), 1000);
+        let with = |n: Option<u32>| AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                operation_log_max_entries: n,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(with(Some(0)).operation_log_max_entries(), 0);
+        assert_eq!(with(Some(50)).operation_log_max_entries(), 50);
+        assert_eq!(with(Some(u32::MAX)).operation_log_max_entries(), 100_000);
     }
 
     /// 仮想ごみ箱の上限（#1434）は未設定で 1024 MiB、MiB 値を 1..=1048576 にクランプして換算する。
@@ -8190,6 +8231,7 @@ D = \"\"
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
                 virtual_trash_max_mb: None,
+                operation_log_max_entries: None,
             }),
             ..Default::default()
         };
@@ -8211,6 +8253,7 @@ D = \"\"
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
                 virtual_trash_max_mb: None,
+                operation_log_max_entries: None,
             }),
             ..Default::default()
         };
@@ -8389,6 +8432,7 @@ parallel_transfers = true
                     timestamp_tolerance_secs: None,
                     virtual_trash_days: None,
                     virtual_trash_max_mb: None,
+                    operation_log_max_entries: None,
                 }),
                 ..Default::default()
             };
@@ -8416,6 +8460,7 @@ parallel_transfers = true
                     timestamp_tolerance_secs: None,
                     virtual_trash_days: None,
                     virtual_trash_max_mb: None,
+                    operation_log_max_entries: None,
                 }),
                 ..Default::default()
             };
@@ -8466,6 +8511,7 @@ parallel_transfers = true
                     timestamp_tolerance_secs: None,
                     virtual_trash_days: None,
                     virtual_trash_max_mb: None,
+                    operation_log_max_entries: None,
                 }),
                 ..Default::default()
             };

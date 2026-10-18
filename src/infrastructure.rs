@@ -61,6 +61,7 @@ pub mod network_path;
 pub mod network_reachability;
 pub mod onedrive_filesystem;
 pub mod onedrive_root_filesystem;
+pub mod operation_log_repository;
 pub mod overlay;
 pub mod path_identity;
 pub mod pinned_root_filesystem;

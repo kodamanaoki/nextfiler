@@ -1,5 +1,5 @@
 //! アプリが持つデータファイル（`config.toml` / `tags.toml` / `tab_sets.toml` /
-//! `folder_sizes.toml`）の置き場所（#1317）。
+//! `folder_sizes.toml` / `operation_log.jsonl`）の置き場所（#1317）。
 //!
 //! NextFiler はポータブル運用を前提に、設定を **実行ファイルの隣**へ置く（`%APPDATA%` では
 //! ない）。導出をファイルごとに書くと、`main` が `config.toml` を読む場所と別のモジュールが
@@ -39,6 +39,11 @@ pub fn folder_sizes_file() -> PathBuf {
     data_dir().join("folder_sizes.toml")
 }
 
+/// 永続操作ログ（`operation_log.jsonl`, #1449）のパス。
+pub fn operation_log_file() -> PathBuf {
+    data_dir().join("operation_log.jsonl")
+}
+
 /// 仮想ごみ箱（#1434）の退避フォルダー（`virtual-trash`）のパス。
 pub fn virtual_trash_dir() -> PathBuf {
     data_dir().join("virtual-trash")
@@ -56,6 +61,7 @@ mod tests {
         assert_eq!(config_file().parent(), tags_file().parent());
         assert_eq!(config_file().parent(), tab_sets_file().parent());
         assert_eq!(config_file().parent(), folder_sizes_file().parent());
+        assert_eq!(config_file().parent(), operation_log_file().parent());
         assert_eq!(config_file().parent(), Some(data_dir().as_path()));
     }
 

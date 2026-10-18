@@ -83,9 +83,85 @@ impl OperationSubjects {
     }
 }
 
+/// 記録された操作の由来。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogOrigin {
+    Forward,
+    Undo,
+    Redo,
+}
+
+/// 記録された操作の結末。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogOutcome {
+    Succeeded,
+    Incomplete,
+    Failed,
+    Cancelled,
+}
+
+/// 永続操作ログの 1 件。`operation_log.jsonl` の 1 行になる。
+///
+/// chrono には serde 機能を入れていないので、時刻は文字列で持つ。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OperationLogEntry {
+    /// 完了時刻。RFC 3339（ローカルのオフセット付き。`chrono::Local::now().to_rfc3339()`）。
+    pub at: String,
+    /// 種別（記録時のロケールで凍った名詞。「コピー」など）。
+    pub operation: String,
+    pub origin: LogOrigin,
+    pub outcome: LogOutcome,
+    /// 対象の要約（ラベル由来）。無ければ空。
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub items: Vec<SubjectItem>,
+    /// 切り詰め前の項目数。
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    /// エラー本文と運ばれなかった項目（CRLF 区切り）。無ければ空。
+    #[serde(default)]
+    pub detail: String,
+}
+
+impl OperationLogEntry {
+    /// `at` を時刻として読む。解釈できなければ `None`。
+    pub fn at_local(&self) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        chrono::DateTime::parse_from_rfc3339(&self.at).ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_round_trips_through_json() {
+        let mut e = OperationLogEntry {
+            at: chrono::Local::now().to_rfc3339(),
+            operation: "コピー".into(),
+            origin: LogOrigin::Undo,
+            outcome: LogOutcome::Incomplete,
+            target: "a.txt ほか 1 件".into(),
+            items: vec![SubjectItem::named_by_path(Path::new("C:\\a\\a.txt"))],
+            total: 2,
+            destination: None,
+            detail: "x\r\ny".into(),
+        };
+        let json = serde_json::to_string(&e).unwrap();
+        assert!(!json.contains("destination"));
+        assert!(!json.contains('\n'));
+        assert_eq!(serde_json::from_str::<OperationLogEntry>(&json).unwrap(), e);
+        assert!(e.at_local().is_some());
+        e.destination = Some("D:\\dst".into());
+        let json = serde_json::to_string(&e).unwrap();
+        assert!(json.contains("destination"));
+        assert_eq!(serde_json::from_str::<OperationLogEntry>(&json).unwrap(), e);
+    }
 
     #[test]
     fn subjects_cap_items_but_keep_the_total() {

@@ -5784,6 +5784,7 @@ mod tests {
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
                 virtual_trash_max_mb: None,
+                operation_log_max_entries: None,
             }),
             ..Default::default()
         };
@@ -6131,6 +6132,7 @@ mod tests {
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
                 virtual_trash_max_mb: None,
+                operation_log_max_entries: None,
             }),
             ..Default::default()
         };
@@ -6170,6 +6172,7 @@ mod tests {
                 timestamp_tolerance_secs: Some(0),
                 virtual_trash_days: None,
                 virtual_trash_max_mb: None,
+                operation_log_max_entries: None,
             }),
             ..Default::default()
         };
