@@ -398,3 +398,41 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 接続そのものが無い・失われた状態は、検索やジョブの「残りを打ち切る」判定に入る。
+    /// 未登録を表すバリアントを `CredentialsNotConfigured` から分けたとき（#2720）に、
+    /// 新しい側が判定から漏れて、未接続の場所へ 1 件ずつ失敗を積む挙動へ戻らないように固定する。
+    #[test]
+    fn unconnected_and_lost_connections_stop_the_rest() {
+        for err in [
+            AppError::ConnectionNotRegistered("sftp://nas.local:22".into()),
+            AppError::ConnectionAmbiguous {
+                endpoint: "s3://s3.example.com:443".into(),
+                count: 2,
+            },
+            AppError::CredentialsNotConfigured("Google Drive".into()),
+            AppError::FileSystemRetired("sftp://nas.local:22".into()),
+            AppError::AuthenticationError("a".into()),
+            AppError::Io(std::io::Error::from(ErrorKind::ConnectionReset)),
+            AppError::Io(std::io::Error::from(ErrorKind::ConnectionRefused)),
+        ] {
+            assert!(is_connection_lost(&err), "{err:?}");
+        }
+    }
+
+    /// 権限不足・不在はそのフォルダー固有なので打ち切らない。
+    #[test]
+    fn folder_specific_errors_do_not_stop_the_rest() {
+        for err in [
+            AppError::PermissionDenied("/home/a".into()),
+            AppError::PathNotFound("/home/a".into()),
+            AppError::Io(std::io::Error::from(ErrorKind::NotFound)),
+        ] {
+            assert!(!is_connection_lost(&err), "{err:?}");
+        }
+    }
+}
