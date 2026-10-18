@@ -275,6 +275,10 @@ fn is_within(inner: &str, outer: &str) -> bool {
 /// 両側に在るディレクトリはこの階層では差分にせず [`LevelOutcome::descend`] へ回す
 /// （中身の差分だけを見たいため）。片側にしか無いディレクトリは中へ降りず 1 件の差分として
 /// 出す（丸ごとコピー / 丸ごと削除の方が往復も少なく、プレビューも読みやすい）。
+///
+/// `compare_content`（#1383）が真なら、両側に在る同種別のファイルを同一でも捨てずに出す
+/// （日付が同じでも中身が違いうる。一致の行は [`resolve_content`] が外す）。
+#[allow(clippy::too_many_arguments)]
 pub fn classify_level(
     source_dir: &VirtualPath,
     target_dir: &VirtualPath,

@@ -250,7 +250,8 @@ fn every_job_submission_path_sets_an_operation_label() {
         // ブロックの解除（#1373）。確認あり／なし両方の入口がここへ合流して投入する。
         (FILE_OPS_PROPERTIES, "start_unblock"),
         (FILE_VERIFY, "start"),
-        (FOLDER_SYNC, "start"),
+        // #1383 で走査の投入は `submit_scan` へ移った（`start` と「内容も比較」の再走査の合流点）。
+        (FOLDER_SYNC, "submit_scan"),
         (FOLDER_SYNC, "open_preview"),
         // #1466 で投入はオプションダイアログを閉じた後の `submit` へ移った（`start` は投函だけ）。
         (DUPLICATE_FINDER, "submit"),

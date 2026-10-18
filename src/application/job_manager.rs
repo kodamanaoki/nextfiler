@@ -2195,6 +2195,7 @@ impl JobManager {
     /// 直さないのは、走査の途中で設定が変わると同じ 1 回の比較に 2 つの世代が混ざるため。
     ///
     /// `compare_content`（#1383）が真なら、同サイズのファイル組の内容まで読んで比べる。
+    #[allow(clippy::too_many_arguments)]
     pub fn request_sync_scan(
         &self,
         source_root: crate::domain::virtual_path::VirtualPath,
