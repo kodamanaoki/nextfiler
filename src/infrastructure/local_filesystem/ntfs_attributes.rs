@@ -16,7 +16,7 @@
 
 use crate::domain::error::AppError;
 use std::io;
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE};
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows::Win32::Storage::FileSystem::{
     COMPRESSION_FORMAT_DEFAULT, COMPRESSION_FORMAT_NONE, CreateFileW, DecryptFileW, EncryptFileW,
     FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_READONLY,
@@ -26,7 +26,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::FSCTL_SET_COMPRESSION;
-use windows::core::PCWSTR;
+use windows::core::{Owned, PCWSTR};
 
 const COMPRESSED: u32 = FILE_ATTRIBUTE_COMPRESSED.0;
 const ENCRYPTED: u32 = FILE_ATTRIBUTE_ENCRYPTED.0;
@@ -133,6 +133,8 @@ fn map_decrypt_error(e: windows::core::Error) -> AppError {
 fn set_compression(path_wide: &[u16], compress: bool) -> Result<(), AppError> {
     // FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES 相当。
     let access = GENERIC_READ.0 | GENERIC_WRITE.0;
+    // SAFETY: `path_wide` は NUL 終端済みで、呼び出し中は生存する。返ったハンドルは所有権ごと
+    // `Owned` へ預け、どの経路でも一度だけ閉じさせる（guide 1.10）。
     let handle = unsafe {
         CreateFileW(
             PCWSTR(path_wide.as_ptr()),
@@ -143,6 +145,7 @@ fn set_compression(path_wide: &[u16], compress: bool) -> Result<(), AppError> {
             FILE_FLAG_BACKUP_SEMANTICS,
             None,
         )
+        .map(|handle| Owned::new(handle))
     }
     .map_err(map_windows_error)?;
 
@@ -152,9 +155,9 @@ fn set_compression(path_wide: &[u16], compress: bool) -> Result<(), AppError> {
         COMPRESSION_FORMAT_NONE.0
     };
     let mut returned = 0u32;
-    let outcome = unsafe {
+    unsafe {
         DeviceIoControl(
-            handle,
+            *handle,
             FSCTL_SET_COMPRESSION,
             Some(&format as *const u16 as *const core::ffi::c_void),
             std::mem::size_of::<u16>() as u32,
@@ -163,12 +166,8 @@ fn set_compression(path_wide: &[u16], compress: bool) -> Result<(), AppError> {
             Some(&mut returned),
             None,
         )
-    };
-    // SAFETY: `handle` は直前の `CreateFileW` が返した有効なハンドルで、以後使わない。
-    unsafe {
-        let _ = CloseHandle(handle);
     }
-    outcome.map_err(map_windows_error)
+    .map_err(map_windows_error)
 }
 
 fn run_step(path_wide: &[u16], step: Step) -> Result<(), AppError> {
