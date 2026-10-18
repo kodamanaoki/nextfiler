@@ -99,21 +99,27 @@ fn sortable_listing(path: &VirtualPath) -> bool {
 /// - **同じ名前が複数あるフォルダー**（Google Drive など同名を許す FS）。運ぶときは名前で
 ///   宛先を引き直す（`ensure_dest_subdir`）ので、プレビューで見た方へ入る保証が無い。
 ///
-/// パスの比較は一覧の行が持つ `FileItem::path` どうしで行う。別の FS の行は綴りが一致しない
-/// ので、比較しても誤って落とすことはない。
+/// 最初の 3 つ（パスの比較）は **`same_store` のときだけ**行う。一覧の行が持つ `FileItem::path`
+/// は保存先の中のパスでしかなく、別の保存先どうしでも綴りが一致しうる——SFTP / FTP はホストを
+/// 含まない `/work/ABC` を返すので、host-a の出所と host-b のフォルダーを比べると、正当な
+/// 仕分け先を「今いる場所」と誤って落とす（PR#2729 レビュー P2）。同名の除外は保存先に
+/// 関係なく要る。
 fn unreachable_candidates(
     folders: &[crate::domain::FileItem],
     selected: &[crate::domain::FileItem],
+    same_store: bool,
 ) -> Vec<usize> {
     folders
         .iter()
         .enumerate()
         .filter(|(_, f)| {
-            selected.iter().any(|s| {
-                f.path == s.path
-                    || (s.is_dir() && f.path.starts_with(&s.path))
-                    || s.path.parent() == Some(f.path.as_path())
-            }) || folders.iter().filter(|other| other.name == f.name).count() > 1
+            (same_store
+                && selected.iter().any(|s| {
+                    f.path == s.path
+                        || (s.is_dir() && f.path.starts_with(&s.path))
+                        || s.path.parent() == Some(f.path.as_path())
+                }))
+                || folders.iter().filter(|other| other.name == f.name).count() > 1
         })
         .map(|(index, _)| index)
         .collect()
@@ -238,7 +244,8 @@ impl FileOperationController {
 
         let folders = panes[active_index].listed_folders();
         if !folders.is_empty() {
-            let excluded = unreachable_candidates(&folders, selected);
+            // 出所と同じペインの一覧なので、保存先は必ず同じ。
+            let excluded = unreachable_candidates(&folders, selected, true);
             targets.push(SimilarSortTarget {
                 label: crate::fl!(
                     "similar-sort-target-current",
@@ -262,7 +269,11 @@ impl FileOperationController {
                 if !folders.is_empty() {
                     // 反対側が出所の親や選んだフォルダーの中を開いていることがある（PR 前の
                     // セルフレビュー）。同じ規則で落とさないと、今いる場所や自分の配下へ運ぶ。
-                    let excluded = unreachable_candidates(&folders, selected);
+                    let same_store = crate::domain::file_system::is_same_store(
+                        panes[active_index].get_current_fs().as_ref(),
+                        panes[opposite_index].get_current_fs().as_ref(),
+                    );
+                    let excluded = unreachable_candidates(&folders, selected, same_store);
                     targets.push(SimilarSortTarget {
                         label: crate::fl!(
                             "similar-sort-target-opposite",
@@ -409,7 +420,7 @@ mod tests {
             item(r"C:\取引先\DEF物産", true),
         ];
         let selected = [item(r"C:\取引先\ABC商事\ABC商事_見積.pdf", false)];
-        assert_eq!(unreachable_candidates(&folders, &selected), vec![0]);
+        assert_eq!(unreachable_candidates(&folders, &selected, true), vec![0]);
     }
 
     /// 反対側のペインが選んだフォルダーの中を開いている: 配下のフォルダーは候補にならない。
@@ -420,7 +431,7 @@ mod tests {
             item(r"C:\b\ABC商事_2023x", true),
         ];
         let selected = [item(r"C:\a\ABC商事", true)];
-        assert_eq!(unreachable_candidates(&folders, &selected), vec![0]);
+        assert_eq!(unreachable_candidates(&folders, &selected, true), vec![0]);
     }
 
     /// 選んだフォルダー自身は候補にならない。名前が前方一致するだけの兄弟は落とさない。
@@ -428,7 +439,27 @@ mod tests {
     fn selected_folder_itself_is_not_a_candidate() {
         let folders = [item(r"C:\a\ABC", true), item(r"C:\a\ABC2", true)];
         let selected = [item(r"C:\a\ABC", true)];
-        assert_eq!(unreachable_candidates(&folders, &selected), vec![0]);
+        assert_eq!(unreachable_candidates(&folders, &selected, true), vec![0]);
+    }
+
+    /// 別の保存先（SFTP の別ホストなど）では、パスの綴りが一致しても今いる場所とはみなさない。
+    /// 同名の除外だけは残る。
+    #[test]
+    fn path_rules_apply_only_within_the_same_store() {
+        let folders = [
+            item("/work/ABC", true),
+            item("/work/DEF", true),
+            item("/x/DEF", true),
+        ];
+        let selected = [item("/work/ABC/ABC_見積.pdf", false)];
+        assert_eq!(
+            unreachable_candidates(&folders, &selected, true),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            unreachable_candidates(&folders, &selected, false),
+            vec![1, 2]
+        );
     }
 
     /// 同じ名前が複数あるフォルダー（同名を許す FS）は、どちらへ入るか決まらないので候補にしない。
@@ -440,6 +471,9 @@ mod tests {
             item(r"C:\x\ABC", true),
         ];
         let selected = [item(r"C:\y\ガイド.txt", false)];
-        assert_eq!(unreachable_candidates(&folders, &selected), vec![0, 1]);
+        assert_eq!(
+            unreachable_candidates(&folders, &selected, true),
+            vec![0, 1]
+        );
     }
 }
