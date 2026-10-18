@@ -326,11 +326,22 @@ pub struct MockDialogService {
     pub duplicate_options_requests: Arc<
         Mutex<Vec<crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptionsRequest>>,
     >,
-    /// 同期プレビュー（#940）の戻り値。`None` を積むとキャンセル相当。
+    /// 同期プレビュー（#940 / #1383）の戻り値。空なら `Cancel` 相当。
     pub sync_preview_results:
-        Arc<Mutex<VecDeque<Option<crate::application::folder_sync::SyncPlan>>>>,
+        Arc<Mutex<VecDeque<crate::presentation::dialogs::sync_preview_dialog::SyncPreviewOutcome>>>,
     /// 直近の同期プレビューに渡された走査結果（差分の検証用）。
     pub sync_preview_scan: Arc<Mutex<Option<crate::application::folder_sync::SyncScan>>>,
+    /// 直近の同期プレビューに渡された初期モード・オプション・上書き（#1383。再走査の引き継ぎの
+    /// 検証用）。
+    pub sync_preview_initial: Arc<
+        Mutex<
+            Option<(
+                crate::application::folder_sync::SyncMode,
+                crate::application::folder_sync::SyncOptions,
+                crate::application::folder_sync::SyncOverrides,
+            )>,
+        >,
+    >,
     /// 直近の同期プレビューに渡された `(左, 右)` の表示パス（向きの検証用）。
     pub sync_preview_paths: Arc<Mutex<Option<(String, String)>>>,
     /// ファイル検証ダイアログ（#643）へ渡された計算結果。呼び出しごとに 1 要素積む
@@ -497,6 +508,7 @@ impl MockDialogService {
             duplicate_options_requests: Arc::new(Mutex::new(Vec::new())),
             sync_preview_results: Arc::new(Mutex::new(VecDeque::new())),
             sync_preview_scan: Arc::new(Mutex::new(None)),
+            sync_preview_initial: Arc::new(Mutex::new(None)),
             sync_preview_paths: Arc::new(Mutex::new(None)),
             file_verify_calls: Arc::new(Mutex::new(Vec::new())),
             file_verify_signature_checked: Arc::new(Mutex::new(Vec::new())),
@@ -667,11 +679,22 @@ impl MockDialogService {
         *self.compare_during_modal.lock().unwrap() = Some(Box::new(f));
     }
 
+    /// 承認（`Some`＝そのプランで実行）かキャンセル（`None`）を積む。
     pub fn push_sync_preview_result(
         &self,
         result: Option<crate::application::folder_sync::SyncPlan>,
     ) {
-        self.sync_preview_results.lock().unwrap().push_back(result);
+        use crate::presentation::dialogs::sync_preview_dialog::SyncPreviewOutcome;
+        self.push_sync_preview_outcome(result.map_or(SyncPreviewOutcome::Cancel, |plan| {
+            SyncPreviewOutcome::Execute(plan)
+        }));
+    }
+
+    pub fn push_sync_preview_outcome(
+        &self,
+        outcome: crate::presentation::dialogs::sync_preview_dialog::SyncPreviewOutcome,
+    ) {
+        self.sync_preview_results.lock().unwrap().push_back(outcome);
     }
 
     pub fn push_duplicate_options_result(
@@ -1242,20 +1265,21 @@ impl DialogService for MockDialogService {
     fn show_sync_preview_dialog(
         &self,
         _parent: HWND,
-        scan: crate::application::folder_sync::SyncScan,
-        source_path: &str,
-        target_path: &str,
-        _initial: crate::application::folder_sync::SyncMode,
+        request: crate::presentation::dialogs::sync_preview_dialog::SyncPreviewRequest<'_>,
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
-    ) -> Option<crate::application::folder_sync::SyncPlan> {
-        *self.sync_preview_scan.lock().unwrap() = Some(scan);
-        *self.sync_preview_paths.lock().unwrap() =
-            Some((source_path.to_string(), target_path.to_string()));
+    ) -> crate::presentation::dialogs::sync_preview_dialog::SyncPreviewOutcome {
+        *self.sync_preview_initial.lock().unwrap() =
+            Some((request.mode, request.options, request.overrides));
+        *self.sync_preview_scan.lock().unwrap() = Some(request.scan);
+        *self.sync_preview_paths.lock().unwrap() = Some((
+            request.source_path.to_string(),
+            request.target_path.to_string(),
+        ));
         self.sync_preview_results
             .lock()
             .unwrap()
             .pop_front()
-            .flatten()
+            .unwrap_or_default()
     }
 
     fn show_file_verify_dialog(

@@ -409,21 +409,19 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::presentation::dialogs::duplicate_options_dialog::DuplicateOptions>;
 
-    /// フォルダー同期の実行前プレビューを表示する（#940）。
+    /// フォルダー同期の実行前プレビューを表示する（#940 / #1383）。
     ///
-    /// `scan` は走査済みの差分（モード非依存）。`initial` は最初に選ばれるモード。実行が
-    /// 選ばれたらそのとき表示していた [`SyncPlan`](crate::application::folder_sync::SyncPlan)
-    /// をそのまま返し、キャンセルなら `None`。返ったプランがそのまま実行されることで
-    /// 「プレビュー＝実行内容」が保たれる。
+    /// `request.scan` は走査済みの差分（モード非依存）。実行が選ばれたらそのとき表示していた
+    /// [`SyncPlan`](crate::application::folder_sync::SyncPlan) をそのまま `Execute` で返す。
+    /// 返ったプランがそのまま実行されることで「プレビュー＝実行内容」が保たれる。
+    /// 「内容も比較」が切り替えられたら `Rescan`、閉じられたら `Cancel`（表示に失敗したときも
+    /// `Cancel`）。
     fn show_sync_preview_dialog(
         &self,
         parent: HWND,
-        scan: crate::application::folder_sync::SyncScan,
-        source_path: &str,
-        target_path: &str,
-        initial: crate::application::folder_sync::SyncMode,
+        request: crate::presentation::dialogs::sync_preview_dialog::SyncPreviewRequest<'_>,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
-    ) -> Option<crate::application::folder_sync::SyncPlan>;
+    ) -> crate::presentation::dialogs::sync_preview_dialog::SyncPreviewOutcome;
 
     /// ファイル検証（#643）の結果を表示する。
     ///
@@ -957,17 +955,13 @@ impl DialogService for WindowsDialogService {
     fn show_sync_preview_dialog(
         &self,
         parent: HWND,
-        scan: crate::application::folder_sync::SyncScan,
-        source_path: &str,
-        target_path: &str,
-        initial: crate::application::folder_sync::SyncMode,
+        request: crate::presentation::dialogs::sync_preview_dialog::SyncPreviewRequest<'_>,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
-    ) -> Option<crate::application::folder_sync::SyncPlan> {
+    ) -> crate::presentation::dialogs::sync_preview_dialog::SyncPreviewOutcome {
         crate::presentation::dialogs::sync_preview_dialog::SyncPreviewDialog::new(parent)
-            .show(scan, source_path, target_path, initial, h_font)
+            .show(request, h_font)
             .inspect_err(|e| log::error!("同期プレビューダイアログの表示に失敗: {e}"))
-            .ok()
-            .flatten()
+            .unwrap_or_default()
     }
 
     fn show_file_verify_dialog(
