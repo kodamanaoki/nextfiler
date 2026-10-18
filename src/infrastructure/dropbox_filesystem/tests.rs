@@ -1915,6 +1915,12 @@ fn test_does_not_declare_permanent_delete() {
     assert!(!DropboxProvider::create().deletes_permanently());
 }
 
+/// Dropbox は trash 行きだが `trash == src` で戻せる保証が無いので、復元可能なごみ箱送りは宣言しない（#2712）。
+#[test]
+fn test_does_not_declare_restorable_trash() {
+    assert!(!DropboxProvider::create().trashes_restorably());
+}
+
 // ─── 外部オープン（#858）─────────────────────────────────────────────────────
 
 /// Dropbox Web はフォルダーを開いて 1 件をプレビューする作りなので、項目 URL を

@@ -26,8 +26,8 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, EmptyDirRemoval, ExportPlan, ExportableFileSystem, FileItem,
     FileSystem, FileType, ItemSubkind, ListingSink, NameEquivalence, NativeCopyOutcome,
-    ProgressInfo, SearchableFileSystem, TimestampSupport, TransferDest, TrashedItem,
-    WritableFileSystem, exists_from_lookup,
+    ProgressInfo, RestoreOutcome, SearchableFileSystem, TimestampSupport, TransferDest,
+    TrashedItem, WritableFileSystem, exists_from_lookup,
 };
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
@@ -173,6 +173,39 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     ///     crate::domain::file_system::WritableFileSystem::supports_permanent_delete
     fn deletes_permanently(&self) -> bool {
         false
+    }
+
+    /// 通常削除が [`trash_one`](Self::trash_one) でサーバー側ごみ箱へ送られ、
+    /// [`untrash_one`](Self::untrash_one) で元へ戻せるか（#2712）。既定は `false`。
+    ///
+    /// 真なら `trash_one` / `untrash_one` を実装すること。通常削除は `trash_one`、完全削除は
+    /// [`delete_one`](Self::delete_one) を使う。ごみ箱送りで ID が変わらない provider
+    /// （Google Drive）だけが宣言できる。
+    fn trashes_restorably(&self) -> bool {
+        false
+    }
+
+    /// 単一アイテムをサーバー側ごみ箱へ送る（#2712）。[`trashes_restorably`](Self::trashes_restorably)
+    /// が真の provider だけが実装する。
+    fn trash_one<'a>(
+        &'a self,
+        _http: &'a CloudHttp<'a>,
+        _path: &'a Path,
+    ) -> impl Future<Output = Result<(), AppError>> + Send + 'a {
+        std::future::ready(Err(
+            crate::domain::file_system::unsupported_trash_restore_err(),
+        ))
+    }
+
+    /// 単一アイテムをサーバー側ごみ箱から元へ戻す（#2712）。
+    fn untrash_one<'a>(
+        &'a self,
+        _http: &'a CloudHttp<'a>,
+        _path: &'a Path,
+    ) -> impl Future<Output = Result<(), AppError>> + Send + 'a {
+        std::future::ready(Err(
+            crate::domain::file_system::unsupported_trash_restore_err(),
+        ))
     }
 
     /// 単一アイテムを削除する。
@@ -657,10 +690,14 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     /// 落ちてもそこまでは消えている**——`?` で抜けると実績が伝わらず、実体が消えたのに履歴へ
     /// 何も載らないまま直後の `Z` が一つ前の無関係な操作を取り消す。件数でなくパスを返すのは、
     /// 消費者（履歴の絞り込み・タグ追従）が**どれが消えたか**を要るため。
+    ///
+    /// `permanent` が偽で provider が [`CloudProvider::trashes_restorably`] なら
+    /// `trash_one`（ごみ箱送り）、それ以外は `delete_one`（#2712）。
     async fn delete_all(
         &self,
         paths: &[PathBuf],
         names: Option<&[String]>,
+        permanent: bool,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> (Vec<PathBuf>, Result<(), AppError>) {
@@ -673,7 +710,11 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 if Self::is_cancelled(cancellation_token) {
                     return Err(AppError::OperationCancelled);
                 }
-                self.provider.delete_one(&http, path).await?;
+                if !permanent && self.provider.trashes_restorably() {
+                    self.provider.trash_one(&http, path).await?;
+                } else {
+                    self.provider.delete_one(&http, path).await?;
+                }
                 deleted.push(path.clone());
                 let name = self.provider.item_name(path, names, i);
                 emit_progress(progress_callback, &name, i + 1, total);
@@ -1729,14 +1770,16 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TrashedItem>, AppError> {
-        // クラウドはごみ箱内パスを捕捉できないため空 Vec を返す（Undo 対象外）。
-        self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
-            .1
-            .map(|()| Vec::new())
+        // ごみ箱内パスを返せるのは `trashes_restorably` の provider だけ（Google Drive は
+        // `trash == src`）。それ以外は空 Vec を返す（Undo 対象外）。
+        let (outcome, result) =
+            self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token);
+        result.map(|()| outcome.trashed)
     }
 
-    /// 失敗しても消せた分の実績を返す（#1764）。復元の材料（ごみ箱内パス）は持てないので、
-    /// 返るのは「消えたか」の印だけ——それでも要るのは、サーバー側ごみ箱へ移った実体が
+    /// 失敗しても消せた分の実績を返す（#1764）。復元の材料（ごみ箱内パス）を持てるのは
+    /// `trashes_restorably` の provider だけ（#2712。ID が変わらないので `trash == src`）。
+    /// それ以外は「消えたか」の印だけ——それでも要るのは、サーバー側ごみ箱へ移った実体が
     /// 履歴から落ちると直後の `Z` が一つ前の無関係な操作を取り消すから。
     fn delete_items_partial(
         &self,
@@ -1746,26 +1789,44 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> (DeleteOutcome, Result<(), AppError>) {
-        match block_on_async(self.delete_all(paths, names, progress_callback, cancellation_token)) {
+        match block_on_async(self.delete_all(
+            paths,
+            names,
+            false,
+            progress_callback,
+            cancellation_token,
+        )) {
             // ランタイムを起こせなかった＝1 件も消していない。
             Err(e) => (DeleteOutcome::none(), Err(e)),
-            Ok((deleted, result)) => (
-                DeleteOutcome::without_material(paths, deleted, false, &result),
-                result,
-            ),
+            Ok((deleted, result)) => {
+                let outcome = if self.provider.trashes_restorably() {
+                    let trashed = deleted
+                        .iter()
+                        .map(|p| TrashedItem {
+                            src: p.clone(),
+                            trash: p.clone(),
+                        })
+                        .collect();
+                    DeleteOutcome::from_progress(paths, deleted, false, trashed, &result)
+                } else {
+                    DeleteOutcome::without_material(paths, deleted, false, &result)
+                };
+                (outcome, result)
+            }
         }
     }
 
-    /// 通常の削除が元から恒久削除なので、[`Self::delete_items_partial`] と同じ（#1764）。
+    /// `delete_all` を `permanent = true` で直接呼ぶ（#1764 / #2712）。
     ///
     /// 既定実装は非 partial 版へ委譲するため**部分実績を落とす**——`Shift+Delete` で途中まで
-    /// 消えたことが履歴に載らず、直後の `Z` が一つ前の無関係な操作を取り消す。恒久削除を
-    /// 宣言できているかの門は既定と同じくここで通す。
+    /// 消えたことが履歴に載らず、直後の `Z` が一つ前の無関係な操作を取り消す。
+    /// `delete_items_partial` へ委譲してはいけない（ごみ箱送りの provider では trash に化ける）。
+    /// 恒久削除を宣言できているかの門は既定と同じくここで通す。
     fn delete_items_permanently_partial(
         &self,
         paths: &[PathBuf],
         names: Option<&[String]>,
-        owner: Option<isize>,
+        _owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> (DeleteOutcome, Result<(), AppError>) {
@@ -1775,7 +1836,85 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                 Err(crate::domain::file_system::unsupported_permanent_delete_err()),
             );
         }
-        self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
+        match block_on_async(self.delete_all(
+            paths,
+            names,
+            true,
+            progress_callback,
+            cancellation_token,
+        )) {
+            Err(e) => (DeleteOutcome::none(), Err(e)),
+            Ok((deleted, result)) => (
+                DeleteOutcome::without_material(paths, deleted, false, &result),
+                result,
+            ),
+        }
+    }
+
+    /// 既定は `delete_items` へ委譲するため、ごみ箱送りの provider では trash に化ける。
+    /// [`Self::delete_items_permanently_partial`] の結果を返す（#2712）。
+    fn delete_items_permanently(
+        &self,
+        paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.delete_items_permanently_partial(
+            paths,
+            names,
+            owner,
+            progress_callback,
+            cancellation_token,
+        )
+        .1
+    }
+
+    fn supports_trash_restore(&self) -> bool {
+        self.provider.trashes_restorably()
+    }
+
+    /// 各項目を `untrash_one` で戻す。失敗しても残りを続け、最初の失敗を返す（#2712）。
+    fn restore_trashed(
+        &self,
+        paths: &[PathBuf],
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> (RestoreOutcome, Result<(), AppError>) {
+        let run = async {
+            let token = self.get_token()?;
+            let http = self.http(&token);
+            let total = paths.len();
+            let mut restored_any = false;
+            let mut first_err: Option<AppError> = None;
+            for (i, path) in paths.iter().enumerate() {
+                if Self::is_cancelled(cancellation_token) {
+                    first_err.get_or_insert(AppError::OperationCancelled);
+                    break;
+                }
+                match self.provider.untrash_one(&http, path).await {
+                    Ok(()) => restored_any = true,
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+                let name = self.provider.item_name(path, None, i);
+                emit_progress(progress_callback, &name, i + 1, total);
+            }
+            Ok::<_, AppError>((restored_any, first_err))
+        };
+        match block_on_async(run) {
+            Err(e) | Ok(Err(e)) => (RestoreOutcome::none(), Err(e)),
+            Ok(Ok((restored_any, first_err))) => (
+                if restored_any {
+                    RestoreOutcome::restored()
+                } else {
+                    RestoreOutcome::none()
+                },
+                first_err.map_or(Ok(()), Err),
+            ),
+        }
     }
 
     /// 同一アカウント内のサーバーサイドコピー。`conflict` の扱いは

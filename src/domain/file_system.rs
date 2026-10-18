@@ -1758,6 +1758,9 @@ pub fn split_transfer_result(
 /// [`WritableFileSystem::delete_items`] がトップレベル項目ごとに返す。ごみ箱内パスを
 /// 捕捉できない FS（クラウド等）は空 `Vec` を返し、呼び出し側はそれを非可逆
 /// （Undo 対象外）として扱う。
+///
+/// ID ベースでごみ箱送りが ID を変えない FS（Google Drive）は `trash == src` を返す。
+/// 復元は [`WritableFileSystem::restore_trashed`]（#2712）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashedItem {
     pub src: PathBuf,
@@ -1891,6 +1894,15 @@ pub fn unsupported_permanent_delete_err() -> AppError {
     AppError::Io(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "File system does not support permanent delete",
+    ))
+}
+
+/// ごみ箱からの復元に対応しない FS へ [`WritableFileSystem::restore_trashed`] を要求された
+/// ときのエラー（#2712）。
+pub fn unsupported_trash_restore_err() -> AppError {
+    AppError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "File system does not support trash restore",
     ))
 }
 
@@ -2880,6 +2892,9 @@ pub trait WritableFileSystem: Send + Sync {
     /// 削除したトップレベル項目ごとに `(元パス, ごみ箱内パス)`（[`TrashedItem`]）を返す。ごみ箱内
     /// パスは Delete の Undo（復元）の鍵になる（#563）。ごみ箱内パスを捕捉できない FS（恒久削除・
     /// クラウド等）は空 `Vec` を返し、呼び出し側はその削除を非可逆（Undo 対象外）として扱う。
+    ///
+    /// ID ベースでごみ箱送りが ID を変えない FS（Google Drive）は `trash == src` を返し、
+    /// 復元は [`restore_trashed`](Self::restore_trashed)（#2712）。
     fn delete_items(
         &self,
         paths: &[PathBuf],
@@ -2950,7 +2965,8 @@ pub trait WritableFileSystem: Send + Sync {
     ///
     /// - `LocalFileSystem`: `FOF_ALLOWUNDO` を外して削除する（override 済み）
     /// - WebDAV / SFTP / FTP: プロトコルにごみ箱の概念が無く、削除は常に恒久
-    /// - Google Drive: `DELETE /files/{id}` は trash をバイパスして完全削除する
+    /// - Google Drive: `DELETE /files/{id}`（完全削除用。通常削除は trash へ送る、#2712）は
+    ///   trash をバイパスして完全削除する
     ///
     /// 逆に、通常の削除がサーバー側のごみ箱送りになる FS は `false` のままにすること
     /// （OneDrive / SharePoint の `DELETE driveItem` は recycle bin 行き、Box の
@@ -2967,12 +2983,41 @@ pub trait WritableFileSystem: Send + Sync {
     ///
     /// 真を宣言してよいのは、(1) 通常削除が恒久で、サーバー / OS 側に NextFiler が戻せる
     /// ごみ箱が無く、かつ (2) パスから元の親を導ける（パス型の）FS だけ。ID ベースの FS
-    /// （Google Drive 等）や、削除がサーバー側のごみ箱送りになる FS は偽のままにする。
+    /// （Google Drive 等。サーバー側ごみ箱で戻す、#2712）や、削除がサーバー側のごみ箱送りになる FS は
+    /// 偽のままにする。
     ///
     /// 項目ごとに変わりうる（`LocalFileSystem` は場所＝UNC・ネットワークドライブ・リムーバブルか
     /// で決まる）ので、FS 全体の宣言である `supports_permanent_delete` と違い `path` を取る。
     fn supports_virtual_trash(&self, _path: &Path) -> bool {
         false
+    }
+
+    /// `delete_items` がサーバー側ごみ箱へ送り、返した [`TrashedItem::trash`] を
+    /// [`restore_trashed`](Self::restore_trashed) で元へ戻せるか（#2712）。**既定は `false`**。
+    ///
+    /// 真を宣言してよいのは、ごみ箱送りで項目の識別子（パス）が変わらず、`trash == src` の
+    /// まま復元できる FS だけ。Google Drive は trash してもファイル ID が変わらないので該当する。
+    /// Box / Dropbox は trash 行きだが識別子が変わる（または復元 API を持たない）ので偽のまま。
+    /// 嘘をつくと、Undo が復元できない項目を「戻せる」と履歴に積む。
+    fn supports_trash_restore(&self) -> bool {
+        false
+    }
+
+    /// サーバー側ごみ箱の項目を元へ戻す（#2712）。`paths` は [`TrashedItem::trash`]。
+    ///
+    /// **途中で失敗しても残りを続ける**。1 件でも戻れば [`RestoreOutcome::restored_any`] を立て、
+    /// 失敗があれば**最初の失敗**を `Err` で返す（実績は `Result` と別に返す。#1784）。
+    /// キャンセルは各項目の前に確認する。
+    ///
+    /// 既定は未対応エラー（[`supports_trash_restore`](Self::supports_trash_restore) を宣言した
+    /// FS だけが override する）。
+    fn restore_trashed(
+        &self,
+        _paths: &[PathBuf],
+        _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (RestoreOutcome, Result<(), AppError>) {
+        (RestoreOutcome::none(), Err(unsupported_trash_restore_err()))
     }
 
     /// この項目をごみ箱へ送れるか（#1706）。既定は真。

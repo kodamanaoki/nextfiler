@@ -1273,8 +1273,9 @@ async fn test_open_write_session_rejects_308_on_last_chunk_of_exact_multiple() {
 fn test_delete_items_uses_provided_display_name() {
     let mut server = Server::new();
     let _m = server
-        .mock("DELETE", Matcher::Regex(r"^/files/ABC".to_string()))
-        .with_status(204)
+        .mock("PATCH", Matcher::Regex(r"^/files/ABC".to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"ABC"}"#)
         .create();
 
     let fs = create_test_fs(&server.url());
@@ -1301,8 +1302,9 @@ fn test_delete_items_uses_provided_display_name() {
 fn test_delete_items_falls_back_to_file_id_without_names() {
     let mut server = Server::new();
     let _m = server
-        .mock("DELETE", Matcher::Regex(r"^/files/ABC".to_string()))
-        .with_status(204)
+        .mock("PATCH", Matcher::Regex(r"^/files/ABC".to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"ABC"}"#)
         .create();
 
     let fs = create_test_fs(&server.url());
@@ -1324,6 +1326,152 @@ fn test_delete_items_falls_back_to_file_id_without_names() {
 #[test]
 fn test_declares_permanent_delete() {
     assert!(GoogleDriveProvider::create().deletes_permanently());
+}
+
+/// 通常削除は trash へ送って戻せる（#2712）。ID が変わらないので復元できる。
+#[test]
+fn test_declares_restorable_trash() {
+    assert!(GoogleDriveProvider::create().trashes_restorably());
+    let server = Server::new();
+    assert!(create_test_fs(&server.url()).supports_trash_restore());
+}
+
+/// 通常削除は `DELETE` でなく `PATCH {"trashed":true}`。戻りは `trash == src`（#2712）。
+/// 恒久のままなら DELETE が呼ばれ、trashed が空なら Undo の材料が無い。
+#[test]
+fn delete_items_partial_trashes_instead_of_deleting() {
+    let mut server = Server::new();
+    let patch = server
+        .mock("PATCH", "/files/A")
+        .match_body(Matcher::Json(serde_json::json!({ "trashed": true })))
+        .with_status(200)
+        .with_body(r#"{"id":"A"}"#)
+        .expect(1)
+        .create();
+    let delete = server.mock("DELETE", "/files/A").expect(0).create();
+
+    let fs = create_test_fs(&server.url());
+    let p = PathBuf::from("gdrive://A");
+    let (outcome, result) =
+        fs.delete_items_partial(std::slice::from_ref(&p), None, None, None, None);
+
+    result.expect("trash should succeed");
+    patch.assert();
+    delete.assert();
+    assert_eq!(
+        outcome.trashed,
+        vec![crate::domain::file_system::TrashedItem {
+            src: p.clone(),
+            trash: p.clone()
+        }]
+    );
+    assert_eq!(outcome.deleted, vec![p]);
+}
+
+/// 完全削除（`delete_items_permanently_partial`）は trash に化けず `DELETE` を送る（#2712）。
+#[test]
+fn delete_items_permanently_partial_sends_delete_not_trash() {
+    let mut server = Server::new();
+    let delete = server
+        .mock("DELETE", "/files/A")
+        .with_status(204)
+        .expect(1)
+        .create();
+    let patch = server.mock("PATCH", "/files/A").expect(0).create();
+
+    let fs = create_test_fs(&server.url());
+    let p = PathBuf::from("gdrive://A");
+    let (outcome, result) =
+        fs.delete_items_permanently_partial(std::slice::from_ref(&p), None, None, None, None);
+
+    result.expect("permanent delete should succeed");
+    delete.assert();
+    patch.assert();
+    assert!(outcome.trashed.is_empty());
+    assert_eq!(outcome.deleted, vec![p]);
+}
+
+/// 完全削除（`delete_items_permanently`）も trash に化けず `DELETE` を送る（#2712）。
+/// 既定実装は `delete_items`（trash）へ委譲するので、override が外れると落ちる。
+#[test]
+fn delete_items_permanently_sends_delete_not_trash() {
+    let mut server = Server::new();
+    let delete = server
+        .mock("DELETE", "/files/A")
+        .with_status(204)
+        .expect(1)
+        .create();
+    let patch = server.mock("PATCH", "/files/A").expect(0).create();
+
+    let fs = create_test_fs(&server.url());
+    fs.delete_items_permanently(&[PathBuf::from("gdrive://A")], None, None, None, None)
+        .expect("permanent delete should succeed");
+
+    delete.assert();
+    patch.assert();
+}
+
+/// 復元は各項目に `PATCH {"trashed":false}`（#2712）。
+#[test]
+fn restore_trashed_untrashes_each_item() {
+    let mut server = Server::new();
+    let a = server
+        .mock("PATCH", "/files/A")
+        .match_body(Matcher::Json(serde_json::json!({ "trashed": false })))
+        .with_status(200)
+        .with_body(r#"{"id":"A"}"#)
+        .expect(1)
+        .create();
+    let b = server
+        .mock("PATCH", "/files/B")
+        .match_body(Matcher::Json(serde_json::json!({ "trashed": false })))
+        .with_status(200)
+        .with_body(r#"{"id":"B"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let (outcome, result) = fs.restore_trashed(
+        &[PathBuf::from("gdrive://A"), PathBuf::from("gdrive://B")],
+        None,
+        None,
+    );
+
+    result.expect("restore should succeed");
+    a.assert();
+    b.assert();
+    assert!(outcome.restored_any);
+}
+
+/// 1 件目が失敗しても 2 件目を続け、実績は立て、最初の失敗を返す（#2712）。
+#[test]
+fn restore_trashed_continues_past_a_failure() {
+    let mut server = Server::new();
+    let a = server
+        .mock("PATCH", "/files/A")
+        .with_status(404)
+        .with_body(r#"{"error":{"code":404,"message":"not found"}}"#)
+        .expect(1)
+        .create();
+    let b = server
+        .mock("PATCH", "/files/B")
+        .match_body(Matcher::Json(serde_json::json!({ "trashed": false })))
+        .with_status(200)
+        .with_body(r#"{"id":"B"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let (outcome, result) = fs.restore_trashed(
+        &[PathBuf::from("gdrive://A"), PathBuf::from("gdrive://B")],
+        None,
+        None,
+    );
+
+    a.assert();
+    b.assert();
+    assert!(outcome.restored_any);
+    assert!(result.is_err());
 }
 
 // ─── 外部オープン（#858）─────────────────────────────────────────────────────
@@ -2900,7 +3048,7 @@ fn rename_still_succeeds_when_the_modified_time_is_unreadable() {
 ///
 /// フラット id 系は `src.parent()` を導けないため UI 側の no-op ガードが素通りする。宛先に
 /// 見つかる同名項目は移動元自身なので、上書きを選ばれても削除に進んではいけない。Google Drive の
-/// 削除は trash を経由しない（`deletes_permanently`）ため、進むと取り返しがつかない。
+/// 削除は完全削除（`DELETE`）でも trash 送り（`PATCH`）でも、進むと利用者の実体を失わせる。
 #[test]
 fn move_items_into_same_folder_never_deletes_the_source() {
     let mut server = Server::new();
