@@ -32,6 +32,7 @@ pub mod migemo;
 pub mod name_sort;
 pub mod nav_sync;
 pub mod navigator;
+pub mod operation_log;
 pub mod overlay_provider;
 pub mod pinned_folder_manager;
 pub mod preview;

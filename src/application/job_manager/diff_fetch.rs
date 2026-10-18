@@ -203,4 +203,8 @@ impl FileJob for DiffFetchJob {
         }
         Ok(())
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
+    }
 }

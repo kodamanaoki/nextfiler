@@ -39,6 +39,10 @@ impl FileJob for KeyedGateJob {
     fn resource_keys(&self) -> Vec<ResourceKey> {
         self.keys.clone()
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
+    }
 }
 
 /// `resource_keys` を宣言しない（既定＝`All`）ジョブ。
@@ -51,6 +55,10 @@ impl FileJob for UndeclaredGateJob {
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         self.0.execute(ctx)
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
     }
 }
 
@@ -409,6 +417,10 @@ fn the_parallel_flag_is_snapshotted_at_submit_time() {
             wait::until(|| self.gate.load(Ordering::SeqCst), "キー解決の関門");
             vec![volume("A")]
         }
+
+        fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+            None
+        }
     }
     /// `resource_keys` が呼ばれたかどうかを記録するジョブ。
     struct ProbeJob {
@@ -424,6 +436,10 @@ fn the_parallel_flag_is_snapshotted_at_submit_time() {
         fn resource_keys(&self) -> Vec<ResourceKey> {
             self.keys_asked.store(true, Ordering::SeqCst);
             vec![volume("B")]
+        }
+
+        fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+            None
         }
     }
 

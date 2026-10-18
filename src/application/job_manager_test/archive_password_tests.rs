@@ -218,6 +218,10 @@ fn job_manager_provides_the_store_it_was_built_with() {
                 .map(|store| store as *const ArchivePassword as usize);
             Ok(())
         }
+
+        fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+            None
+        }
     }
 
     let store = Arc::new(ArchivePassword::new());

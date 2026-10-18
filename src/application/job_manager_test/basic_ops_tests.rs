@@ -2505,6 +2505,10 @@ fn test_cancellation_behavior() {
             }
             Err(AppError::OperationCancelled)
         }
+
+        fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+            None
+        }
     }
 
     let notifier = Arc::new(CapturingFileOperationNotifier::new());

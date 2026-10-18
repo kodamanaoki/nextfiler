@@ -611,6 +611,8 @@ pub trait FileOperationNotifier: Send + Sync {
         // 運ばれなかった項目の一覧（#1904）。**報せることがあるときだけ `Some`**——
         // 受け取り側は `Some` を「一覧を出す」の合図として使う。
         transfer_report: Option<TransferReport>,
+        // ジョブの `log_subjects()`（#1449）。記録しないジョブは `None`。
+        subjects: Option<crate::application::operation_log::OperationSubjects>,
     );
 }
 
@@ -2619,6 +2621,8 @@ impl JobManager {
         archive_password: &Arc<crate::application::archive_password::ArchivePassword>,
     ) {
         let op_type = job.op_type();
+        // 操作ログ（#1449）に載せる対象。待機中キャンセルの経路にも渡すため、判定より前に取る。
+        let subjects = job.log_subjects();
         let cancellation_guard = CancellationGuard::new(cancellation_tokens, id);
 
         // キュー待機中にキャンセルされていた場合は実行せず Cancelled として完了する。
@@ -2628,7 +2632,14 @@ impl JobManager {
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             Self::remove_status(registry, id);
-            notifier.notify_complete(id, op_type, Err(AppError::OperationCancelled), None, None);
+            notifier.notify_complete(
+                id,
+                op_type,
+                Err(AppError::OperationCancelled),
+                None,
+                None,
+                subjects,
+            );
             return;
         }
 
@@ -2686,7 +2697,14 @@ impl JobManager {
         // notify_complete より前に削除することで、完了通知を観測した時点で job_status が確実に
         // `None` を返す（成否は通知の `result` で伝える）。
         Self::remove_status(registry, id);
-        notifier.notify_complete(id, op_type, result, transfer_undo, transfer_report);
+        notifier.notify_complete(
+            id,
+            op_type,
+            result,
+            transfer_undo,
+            transfer_report,
+            subjects,
+        );
         // cancellation_guard の Drop でトークンを自動クリア
     }
 

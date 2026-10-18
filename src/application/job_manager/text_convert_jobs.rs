@@ -164,6 +164,10 @@ impl FileJob for AnalyzeTextJob {
             Ok(())
         }
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
+    }
 }
 
 /// 文字コード・改行コードを変換して元のファイルを書き換えるジョブ。
@@ -323,5 +327,14 @@ impl FileJob for ConvertTextJob {
                 mixed,
             },
         )
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        let items = self
+            .items
+            .iter()
+            .map(|i| SubjectItem::of(i.target.name.clone(), &i.target.path));
+        Some(OperationSubjects::new(items, None))
     }
 }

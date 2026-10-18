@@ -220,7 +220,10 @@ impl FileOperationController {
             result,
             transfer_undo,
             transfer_report,
+            subjects,
         } = payload;
+        // #1449: 永続操作ログへの記録は後続で足す。
+        let _ = &subjects;
 
         // 結果データを専用の `AppMessage` バリアントで運ぶジョブ（`CompletionRoute::Dedicated`）は
         // 汎用の進捗ダイアログ・processing カウント・`refresh_ui_after_op`
@@ -2646,6 +2649,7 @@ mod tests {
             &mut state,
             HWND(std::ptr::null_mut()),
             CompletePayload {
+                subjects: None,
                 job_id,
                 op_type: crate::application::job_manager::file_op::CREATE_DIR,
                 result: Ok(()),
@@ -2706,6 +2710,7 @@ mod tests {
             &mut state,
             HWND(std::ptr::null_mut()),
             CompletePayload {
+                subjects: None,
                 job_id,
                 op_type: crate::application::job_manager::file_op::CREATE_DIR,
                 result: Err(AppError::Unknown("already exists".to_string().into())),
@@ -2744,6 +2749,7 @@ mod tests {
             &mut state,
             HWND(std::ptr::null_mut()),
             CompletePayload {
+                subjects: None,
                 job_id,
                 op_type: crate::application::job_manager::file_op::CREATE_DIR,
                 result: Ok(()),
@@ -2866,6 +2872,7 @@ mod tests {
                 state,
                 HWND(std::ptr::null_mut()),
                 CompletePayload {
+                    subjects: None,
                     job_id,
                     op_type: crate::application::job_manager::file_op::CREATE_DIR,
                     result: if succeeded {
@@ -6347,6 +6354,7 @@ mod tests {
                 &mut state,
                 window,
                 CompletePayload {
+                    subjects: None,
                     job_id: crate::application::job_manager::JobId::from_raw(1),
                     op_type: *op_type,
                     result: Ok(()),
@@ -6414,6 +6422,7 @@ mod tests {
                 state,
                 HWND(std::ptr::null_mut()),
                 CompletePayload {
+                    subjects: None,
                     job_id: crate::application::job_manager::JobId::from_raw(raw),
                     op_type: crate::application::job_manager::file_op::COPY_ITEMS,
                     result: Ok(()),
@@ -6863,6 +6872,7 @@ mod tests {
             &mut state,
             window,
             CompletePayload {
+                subjects: None,
                 job_id: job1,
                 op_type: crate::application::job_manager::file_op::COPY_ITEMS,
                 result: Ok(()),
@@ -6958,6 +6968,7 @@ mod tests {
             &mut state,
             window,
             CompletePayload {
+                subjects: None,
                 job_id: job1,
                 op_type: crate::application::job_manager::file_op::COPY_ITEMS,
                 result: Ok(()),

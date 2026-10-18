@@ -34,6 +34,9 @@ pub struct CompletePayload {
     /// copy/move ジョブで**運ばれなかった項目**の一覧（#1904）。報せることが無ければ `None`
     /// ——受け取り側はこれを「完了時に一覧を出すか」の合図に使う。他操作は常に `None`。
     pub transfer_report: Option<TransferReport>,
+    /// ジョブが宣言した操作の対象（`FileJob::log_subjects`。永続操作ログ #1449 の材料）。
+    /// 記録しないジョブ（読むだけ・内部用）は `None`。
+    pub subjects: Option<crate::application::operation_log::OperationSubjects>,
 }
 
 /// ジョブスレッドからの通知を `post_app_message` で UI スレッドへ転送する通知先。
@@ -100,6 +103,7 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
         result: Result<(), AppError>,
         transfer_undo: Option<TransferUndoInfo>,
         transfer_report: Option<TransferReport>,
+        subjects: Option<crate::application::operation_log::OperationSubjects>,
     ) {
         // エラー・キャンセルで最終進捗（is_complete）が届かないままここへ来ても
         // スロットリング状態が残らないよう、当該ジョブのエントリを必ず解放する。
@@ -121,6 +125,7 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
                 result,
                 transfer_undo,
                 transfer_report,
+                subjects,
             })),
         );
     }

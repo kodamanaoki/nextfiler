@@ -93,6 +93,7 @@ fn complete(setup: &mut TestSetup, job_id: JobId, result: Result<(), AppError>) 
         &mut setup.state,
         null(),
         CompletePayload {
+            subjects: None,
             job_id,
             op_type: file_op::DELETE_ITEMS,
             result,
@@ -373,6 +374,10 @@ impl crate::application::job_manager::FileJob for HeldJob {
 
     fn lane(&self) -> crate::application::job_manager::JobLane {
         crate::application::job_manager::JobLane::Concurrent
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
     }
 }
 

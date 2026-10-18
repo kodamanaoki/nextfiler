@@ -364,6 +364,7 @@ mod tests {
 
     fn complete(op_type: usize, job_id: JobId, result: Result<(), AppError>) -> CompletePayload {
         CompletePayload {
+            subjects: None,
             job_id,
             op_type,
             result,
