@@ -2628,7 +2628,13 @@ impl KeyboardLayout {
 pub struct BatchRenamePresetConfig {
     /// ドロップダウンに出す名前。空欄の登録は一覧に出さない（選べない項目になるため）。
     pub name: Option<String>,
-    /// 操作の選択（`"replace"` / `"sequence"` / `"pad"` / `"case"`）。未設定・未知は置換扱い。
+    /// 名前テンプレート（`{name}` / `{counter}` などのトークンを含む文字列, #1386）。
+    /// **有れば新形式**（名前・置換・桁揃え・大文字小文字を同時に掛ける合成モデル）、
+    /// 無ければ旧形式として `operation` から読み替える。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_template: Option<String>,
+    /// 旧形式（#1386 以前）の操作の選択（`"replace"` / `"sequence"` / `"pad"` / `"case"`）。
+    /// 読み込み専用で、保存では書かない。未設定・未知は置換扱い。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
     /// ルールを名前のどの範囲に当てるか（`"stem"` / `"full-name"`）。未設定・未知は `"stem"`
@@ -2647,10 +2653,10 @@ pub struct BatchRenamePresetConfig {
     /// 置換で大文字小文字を区別しないか。未設定は偽（＝区別する）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignore_case: Option<bool>,
-    /// 連番の接頭辞。
+    /// 旧形式（#1386 以前）の連番の接頭辞。読み込み専用で、保存では書かない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq_prefix: Option<String>,
-    /// 連番の接尾辞。
+    /// 旧形式（#1386 以前）の連番の接尾辞。読み込み専用で、保存では書かない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq_suffix: Option<String>,
     /// 連番の開始値。
@@ -2662,6 +2668,9 @@ pub struct BatchRenamePresetConfig {
     /// 連番のゼロ埋め桁数。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq_width: Option<u64>,
+    /// 桁揃えの段を有効にするか（#1386）。未設定は偽。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_enabled: Option<bool>,
     /// 桁揃えの幅をバッチ内の最大桁に自動追従させるか。未設定は真（＝自動）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pad_auto: Option<bool>,
@@ -2674,7 +2683,9 @@ pub struct BatchRenamePresetConfig {
     /// `pad_target = "nth"` のときの n（**1 始まり**）。他の対象では使わない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pad_nth: Option<u64>,
-    /// 大文字小文字変換の種類（`"upper"` / `"lower"` / `"title"`）。未設定・未知は `"upper"` 扱い。
+    /// 大文字小文字変換の種類（`"none"`（変えない）/ `"upper"` / `"lower"` / `"title"`）。
+    /// 新形式では未設定・未知は `"none"` 扱い。旧形式（`operation = "case"`）では未設定・未知は
+    /// `"upper"` 扱い。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_mode: Option<String>,
 }

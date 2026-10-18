@@ -1,6 +1,6 @@
 //! 一括リネームダイアログ（#935、親 #43）。
 //!
-//! 上段で操作（置換 / 連番 / 桁揃え / 大文字小文字）とそのパラメーターを編集し、下段の ListView に
+//! 上段で名前テンプレート・置換・連番の既定値・桁揃え・大文字小文字を編集し、下段の ListView に
 //! 「対象名 / 新しい名前 / 状態」をリアルタイムでプレビューする。ルールの構築とプランの
 //! 算出は [`crate::application::batch_rename`] に委ね、本ダイアログは入力の収集と結果の
 //! 描画だけを担う。
@@ -9,15 +9,16 @@
 //! または変更対象が 0 件の間は実行ボタンを無効化する。OK 時は算出済みの [`RenamePlan`] を
 //! そのまま返し、呼び出し側（`FileOperationController`）がジョブ投入と Undo 記録に使う。
 //!
-//! 操作は**排他**にしている（#937）。連番は元の名前を捨てて `prefix + 番号 + suffix` を
-//! 合成するため置換と連鎖させても置換が無意味になり、4 種を同時に並べるとダイアログが
-//! 縦に伸びるだけになる。パラメーター行は操作ごとに同じ位置へ重ねて配置し、`ShowWindow`
-//! で切り替える。検索モード（固定文字列/ワイルドカード/正規表現、#936）と
-//! 「大文字小文字を区別しない」は置換操作のパラメーターなので、置換を選んだときだけ出す。
-//! 大文字小文字変換（#938）も同じ枠組みで、変換の種類（大文字/小文字/タイトルケース）を
-//! パラメーター 1 行目に出す。拡張子を対象に含めるかは全操作共通のチェックボックスが担う。
+//! 各段は排他の「操作」ではなく**固定順で同時に**掛ける（#1386）: 名前テンプレート → 置換 →
+//! 桁揃え → 大文字小文字。どの段も既定では何もしないので、1 つの段だけを使えば従来の排他の
+//! 操作と同じ結果になる。全ての行を常に表示し、出し分けはしない（桁揃えの段が無効の間だけ、
+//! 従属するコントロールを無効化する）。連番の行は `{counter}` トークンの既定値で、名前
+//! テンプレートにも置換文字列にも効く。検索モード（固定文字列/ワイルドカード/正規表現、#936）と
+//! 「大文字小文字を区別しない」は置換の段のパラメーター、拡張子を対象に含めるかは全段共通の
+//! チェックボックスが担う。差し込みボタン（#2573）は**自分の行の欄**（名前行は名前欄、置換行は
+//! 置換欄）へトークンを入れる。
 //!
-//! 不正な正規表現はプレビュー段階でサマリ欄にメッセージを出し、実行を抑止する。
+//! 不正な正規表現・トークンの書式はプレビュー段階でサマリ欄にメッセージを出し、実行を抑止する。
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -42,22 +43,22 @@ use windows::Win32::UI::WindowsAndMessaging::GetParent;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
     CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBN_EDITCHANGE, CBN_SELCHANGE,
-    CBN_SELENDOK, CBS_DROPDOWN, CreatePopupMenu, DestroyMenu, EN_CHANGE, EN_SETFOCUS,
-    ES_AUTOHSCROLL, ES_NUMBER, GetDlgItem, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    IsWindow, MF_STRING, PostMessageW, SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
-    WS_VSCROLL,
+    CBN_SELENDOK, CBS_DROPDOWN, CreatePopupMenu, DestroyMenu, EN_CHANGE, ES_AUTOHSCROLL, ES_NUMBER,
+    GetDlgItem, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsWindow, MF_STRING,
+    PostMessageW, SendMessageW, SetWindowTextW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_NOTIFY, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::w;
 
 use crate::application::batch_rename::{
-    CaseMode, ConflictKind, ConvertCase, EntryStatus, ExtensionScope, NumberTarget, PadNumbers,
-    RenamePlan, RenameRule, ReplaceSpec, SearchMode, SequenceNumber, auto_pad_width, build_plan,
-    build_replace_rule, parse_replacement,
+    CaseMode, ComposeError, ComposeSpec, ComposedRule, ConflictKind, DEFAULT_NAME_TEMPLATE,
+    EntryStatus, ExtensionScope, NumberTarget, PadSpec, PadWidth, RenamePlan, RenameRule,
+    ReplaceSpec, SearchMode, build_plan,
 };
 use crate::application::rename_tokens::{
-    ItemFacts, PathNames, RenameTemplate, Scanned, TemplateError, TokenLookup, folder_names,
+    CounterDefaults, ItemFacts, PathNames, RenameTemplate, Scanned, TemplateError, TokenLookup,
+    folder_names,
 };
 use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue};
 use crate::domain::FileSystem;
@@ -84,20 +85,20 @@ use crate::presentation::windows::window_state::roles_controller::resolves_as_vi
 const BS_AUTORADIOBUTTON: u32 = 0x0009;
 const BST_CHECKED: usize = 1;
 
-// 名前付きプリセット（#1452。全操作で常に表示）
+// 名前付きプリセット（#1452）
 const ID_PRESET_LABEL: i32 = 90;
 const ID_PRESET_COMBO: i32 = 91;
 const ID_PRESET_SAVE: i32 = 92;
 const ID_PRESET_DELETE: i32 = 93;
 
-// 操作の選択（全操作で常に表示）
-const ID_OP_LABEL: i32 = 100;
-const ID_OP_REPLACE: i32 = 101;
-const ID_OP_SEQUENCE: i32 = 102;
-const ID_OP_PAD: i32 = 103;
-const ID_OP_CASE: i32 = 104;
+// 名前テンプレート（合成の 1 段目, #1386）
+const ID_NAME_LABEL: i32 = 100;
+const ID_NAME_EDIT: i32 = 101;
+/// 名前テンプレートへトークンを差し込むボタン（#2573 / #1386）。置換行の
+/// [`ID_REPLACE_META_BUTTON`] とは別のコントロールで、それぞれ自分の行の欄へ入れる。
+const ID_NAME_META_BUTTON: i32 = 102;
 
-// 置換操作のパラメーター（#935 の検索/置換 + #936 の検索モード・大文字小文字）
+// 置換（合成の 2 段目。#935 の検索/置換 + #936 の検索モード・大文字小文字）
 const ID_SEARCH_LABEL: i32 = 110;
 const ID_SEARCH_EDIT: i32 = 111;
 const ID_REPLACE_LABEL: i32 = 112;
@@ -107,27 +108,20 @@ const ID_MODE_FIXED: i32 = 115;
 const ID_MODE_WILDCARD: i32 = 116;
 const ID_MODE_REGEX: i32 = 117;
 const ID_CASE_CHECK: i32 = 118;
-/// 置換文字列へメタデータトークンを差し込むボタン（#2573）。連番用の [`ID_SEQ_META_BUTTON`] とは
-/// 別のコントロール——操作ごとの表示 ID 群が互いに素である不変条件（表示/非表示が打ち消し合わない）
-/// を保つため、同じ位置に 2 つ重ねて出し分ける。
+/// 置換文字列へトークンを差し込むボタン（#2573）。
 const ID_REPLACE_META_BUTTON: i32 = 119;
 
-// 連番操作のパラメーター（#937）
-const ID_SEQ_PREFIX_LABEL: i32 = 120;
-const ID_SEQ_PREFIX_EDIT: i32 = 121;
-const ID_SEQ_SUFFIX_LABEL: i32 = 122;
-const ID_SEQ_SUFFIX_EDIT: i32 = 123;
+// 連番の既定値（`{counter}` の省略値, #937 / #1386）
+const ID_COUNTER_LABEL: i32 = 120;
 const ID_SEQ_START_LABEL: i32 = 124;
 const ID_SEQ_START_EDIT: i32 = 125;
 const ID_SEQ_STEP_LABEL: i32 = 126;
 const ID_SEQ_STEP_EDIT: i32 = 127;
 const ID_SEQ_WIDTH_LABEL: i32 = 128;
 const ID_SEQ_WIDTH_EDIT: i32 = 129;
-/// 前置き・後置きへメタデータトークンを差し込むボタン（#2573）。
-const ID_SEQ_META_BUTTON: i32 = 130;
 
-// 桁揃え操作のパラメーター（#937）
-const ID_PAD_WIDTH_LABEL: i32 = 140;
+// 桁揃え（合成の 3 段目, #937 / #1386）
+const ID_PAD_LABEL: i32 = 140;
 const ID_PAD_AUTO_CHECK: i32 = 141;
 const ID_PAD_WIDTH_EDIT: i32 = 142;
 const ID_PAD_TARGET_LABEL: i32 = 143;
@@ -136,55 +130,29 @@ const ID_PAD_TARGET_FIRST: i32 = 145;
 const ID_PAD_TARGET_LAST: i32 = 146;
 const ID_PAD_TARGET_NTH: i32 = 147;
 const ID_PAD_NTH_EDIT: i32 = 148;
+/// 桁揃えの段を掛けるか（#1386）。外れている間は他の桁揃えコントロールを無効にする。
+const ID_PAD_ENABLE_CHECK: i32 = 149;
 
-// 大文字小文字変換のパラメーター（#938）。`ID_CASE_CHECK`（置換の「大文字小文字を区別しない」）
-// とは別物なので、こちらは `CASE_MODE` を接頭辞にして取り違えを防ぐ。
+// 大文字小文字変換（合成の 4 段目, #938 / #1386）。`ID_CASE_CHECK`（置換の「大文字小文字を
+// 区別しない」）とは別物なので、こちらは `CASE_MODE` を接頭辞にして取り違えを防ぐ。
 const ID_CASE_MODE_LABEL: i32 = 150;
 const ID_CASE_MODE_UPPER: i32 = 151;
 const ID_CASE_MODE_LOWER: i32 = 152;
 const ID_CASE_MODE_TITLE: i32 = 153;
+/// 「変更しない」（#1386）。大文字小文字の段の既定。
+const ID_CASE_MODE_NONE: i32 = 154;
 
-// 全操作で共通
+// 全段で共通
 const ID_EXT_CHECK: i32 = 160;
 const ID_LISTVIEW: i32 = 161;
 const ID_SUMMARY: i32 = 162;
 
-/// 置換操作のときだけ表示するコントロール。検索モード（#936）と大文字小文字は
-/// 置換のパラメーターなので、連番・桁揃えでは出さない。
-const REPLACE_IDS: &[i32] = &[
-    ID_SEARCH_LABEL,
-    ID_SEARCH_EDIT,
-    ID_REPLACE_LABEL,
-    ID_REPLACE_EDIT,
-    ID_MODE_LABEL,
-    ID_MODE_FIXED,
-    ID_MODE_WILDCARD,
-    ID_MODE_REGEX,
-    ID_CASE_CHECK,
-    ID_REPLACE_META_BUTTON,
-];
-
-/// 連番操作のときだけ表示するコントロール。
-const SEQ_IDS: &[i32] = &[
-    ID_SEQ_PREFIX_LABEL,
-    ID_SEQ_PREFIX_EDIT,
-    ID_SEQ_SUFFIX_LABEL,
-    ID_SEQ_SUFFIX_EDIT,
-    ID_SEQ_START_LABEL,
-    ID_SEQ_START_EDIT,
-    ID_SEQ_STEP_LABEL,
-    ID_SEQ_STEP_EDIT,
-    ID_SEQ_WIDTH_LABEL,
-    ID_SEQ_WIDTH_EDIT,
-    ID_SEQ_META_BUTTON,
-];
-
-/// 桁揃え操作のときだけ表示するコントロール。
-const PAD_IDS: &[i32] = &[
-    ID_PAD_WIDTH_LABEL,
+/// 桁揃えの段が有効なときだけ使えるコントロール（#1386）。段の有効チェック
+/// （[`ID_PAD_ENABLE_CHECK`]）自身は含めない——含めると、一度外したら入れ直せなくなる。
+/// 各コントロールの有効/無効は [`pad_control_enabled`] が決める。
+const PAD_STAGE_IDS: &[i32] = &[
     ID_PAD_AUTO_CHECK,
     ID_PAD_WIDTH_EDIT,
-    ID_PAD_TARGET_LABEL,
     ID_PAD_TARGET_ALL,
     ID_PAD_TARGET_FIRST,
     ID_PAD_TARGET_LAST,
@@ -192,23 +160,15 @@ const PAD_IDS: &[i32] = &[
     ID_PAD_NTH_EDIT,
 ];
 
-/// 大文字小文字変換のときだけ表示するコントロール（#938）。
-const CASE_IDS: &[i32] = &[
-    ID_CASE_MODE_LABEL,
-    ID_CASE_MODE_UPPER,
-    ID_CASE_MODE_LOWER,
-    ID_CASE_MODE_TITLE,
-];
-
-/// メタデータトークンの挿入ボタン（#2573）。押すとトークン一覧のポップアップを出す。
-const META_BUTTON_IDS: &[i32] = &[ID_REPLACE_META_BUTTON, ID_SEQ_META_BUTTON];
+/// トークンの挿入ボタン（#2573 / #1386）。押すとトークン一覧のポップアップを出す。
+/// 入れ先の欄は [`meta_button_target`]。
+const META_BUTTON_IDS: &[i32] = &[ID_NAME_META_BUTTON, ID_REPLACE_META_BUTTON];
 
 /// テキスト入力欄。`EN_CHANGE` を拾ってプレビューを更新する対象。
 const EDIT_IDS: &[i32] = &[
+    ID_NAME_EDIT,
     ID_SEARCH_EDIT,
     ID_REPLACE_EDIT,
-    ID_SEQ_PREFIX_EDIT,
-    ID_SEQ_SUFFIX_EDIT,
     ID_SEQ_START_EDIT,
     ID_SEQ_STEP_EDIT,
     ID_SEQ_WIDTH_EDIT,
@@ -218,10 +178,7 @@ const EDIT_IDS: &[i32] = &[
 
 /// クリックでプレビューを更新するラジオ/チェックボックス。
 const TOGGLE_IDS: &[i32] = &[
-    ID_OP_REPLACE,
-    ID_OP_SEQUENCE,
-    ID_OP_PAD,
-    ID_OP_CASE,
+    ID_CASE_MODE_NONE,
     ID_CASE_MODE_UPPER,
     ID_CASE_MODE_LOWER,
     ID_CASE_MODE_TITLE,
@@ -230,6 +187,7 @@ const TOGGLE_IDS: &[i32] = &[
     ID_MODE_REGEX,
     ID_CASE_CHECK,
     ID_EXT_CHECK,
+    ID_PAD_ENABLE_CHECK,
     ID_PAD_AUTO_CHECK,
     ID_PAD_TARGET_ALL,
     ID_PAD_TARGET_FIRST,
@@ -237,8 +195,7 @@ const TOGGLE_IDS: &[i32] = &[
     ID_PAD_TARGET_NTH,
 ];
 
-/// 名前付きプリセットの行（#1452）。操作に依らず**常に表示する**ので、他の群（`REPLACE_IDS`
-/// 等）と違って出し分けには使わない。`ALL_CONTROL_IDS` への載せ忘れを
+/// 名前付きプリセットの行（#1452）。`ALL_CONTROL_IDS` への載せ忘れを
 /// `all_control_ids_cover_every_group` が見るためだけに置く（`LIST_CHROME_W` と同じ扱い）。
 #[cfg(test)]
 const PRESET_IDS: &[i32] = &[
@@ -248,18 +205,20 @@ const PRESET_IDS: &[i32] = &[
     ID_PRESET_DELETE,
 ];
 
-/// 操作ラジオ群。プリセット呼出でどれか 1 つを選び直すときに、他を消すために使う
-/// （オートラジオが排他になるのは**利用者のクリック**に対してだけで、`BM_SETCHECK` を
+/// 検索モードのラジオ群（#936）。プリセット呼出でどれか 1 つを選び直すときに、他を消すために
+/// 使う（オートラジオが排他になるのは**利用者のクリック**に対してだけで、`BM_SETCHECK` を
 /// 送っただけでは前の選択が残る）。
-const OP_RADIO_IDS: &[i32] = &[ID_OP_REPLACE, ID_OP_SEQUENCE, ID_OP_PAD, ID_OP_CASE];
-
-/// 検索モードのラジオ群（#936）。用途は [`OP_RADIO_IDS`] と同じ。
 const MODE_RADIO_IDS: &[i32] = &[ID_MODE_FIXED, ID_MODE_WILDCARD, ID_MODE_REGEX];
 
-/// 大文字小文字変換のラジオ群（#938）。用途は [`OP_RADIO_IDS`] と同じ。
-const CASE_MODE_RADIO_IDS: &[i32] = &[ID_CASE_MODE_UPPER, ID_CASE_MODE_LOWER, ID_CASE_MODE_TITLE];
+/// 大文字小文字変換のラジオ群（#938 / #1386）。用途は [`MODE_RADIO_IDS`] と同じ。
+const CASE_MODE_RADIO_IDS: &[i32] = &[
+    ID_CASE_MODE_NONE,
+    ID_CASE_MODE_UPPER,
+    ID_CASE_MODE_LOWER,
+    ID_CASE_MODE_TITLE,
+];
 
-/// 桁揃えの対象ラジオ群（#937）。用途は [`OP_RADIO_IDS`] と同じ。
+/// 桁揃えの対象ラジオ群（#937）。用途は [`MODE_RADIO_IDS`] と同じ。
 const PAD_TARGET_RADIO_IDS: &[i32] = &[
     ID_PAD_TARGET_ALL,
     ID_PAD_TARGET_FIRST,
@@ -274,33 +233,28 @@ const ALL_CONTROL_IDS: &[i32] = &[
     ID_PRESET_COMBO,
     ID_PRESET_SAVE,
     ID_PRESET_DELETE,
-    ID_OP_LABEL,
-    ID_OP_REPLACE,
-    ID_OP_SEQUENCE,
-    ID_OP_PAD,
-    ID_OP_CASE,
+    ID_NAME_LABEL,
+    ID_NAME_EDIT,
+    ID_NAME_META_BUTTON,
     ID_SEARCH_LABEL,
     ID_SEARCH_EDIT,
     ID_REPLACE_LABEL,
     ID_REPLACE_EDIT,
+    ID_REPLACE_META_BUTTON,
     ID_MODE_LABEL,
     ID_MODE_FIXED,
     ID_MODE_WILDCARD,
     ID_MODE_REGEX,
     ID_CASE_CHECK,
-    ID_REPLACE_META_BUTTON,
-    ID_SEQ_PREFIX_LABEL,
-    ID_SEQ_PREFIX_EDIT,
-    ID_SEQ_SUFFIX_LABEL,
-    ID_SEQ_SUFFIX_EDIT,
+    ID_COUNTER_LABEL,
     ID_SEQ_START_LABEL,
     ID_SEQ_START_EDIT,
     ID_SEQ_STEP_LABEL,
     ID_SEQ_STEP_EDIT,
     ID_SEQ_WIDTH_LABEL,
     ID_SEQ_WIDTH_EDIT,
-    ID_SEQ_META_BUTTON,
-    ID_PAD_WIDTH_LABEL,
+    ID_PAD_LABEL,
+    ID_PAD_ENABLE_CHECK,
     ID_PAD_AUTO_CHECK,
     ID_PAD_WIDTH_EDIT,
     ID_PAD_TARGET_LABEL,
@@ -310,6 +264,7 @@ const ALL_CONTROL_IDS: &[i32] = &[
     ID_PAD_TARGET_NTH,
     ID_PAD_NTH_EDIT,
     ID_CASE_MODE_LABEL,
+    ID_CASE_MODE_NONE,
     ID_CASE_MODE_UPPER,
     ID_CASE_MODE_LOWER,
     ID_CASE_MODE_TITLE,
@@ -341,22 +296,27 @@ const LABEL_W: i32 = 104;
 const FIELD_X: i32 = MARGIN_H + LABEL_W + 8;
 const FIELD_W: i32 = DIALOG_CLIENT_WIDTH - FIELD_X - MARGIN_H;
 const ROW_H: i32 = 24;
-/// 名前付きプリセットの行（#1452）。**操作より上**に置く——プリセットは「これから何をするか」を
-/// 一手で決める行で、操作とパラメーターはその結果として埋まるためである。
+/// 名前付きプリセットの行（#1452）。合成の各段より上に置く——プリセットは「これから何をするか」を
+/// 一手で決める行で、各段の欄はその結果として埋まるためである。
 const PRESET_Y: i32 = 14;
-const OP_Y: i32 = PRESET_Y + 32;
-/// 操作ごとのパラメーター 1 行目。操作を跨いで同じ位置に重ねる。
-const ROW1_Y: i32 = OP_Y + 32;
-/// 操作ごとのパラメーター 2 行目。
-const ROW2_Y: i32 = ROW1_Y + 32;
-/// 検索モードの行（置換操作専用の 3 行目）。
-///
-/// **置換のときだけ埋まる行**で、連番・桁揃え・大文字小文字ではここが空白になる（パラメーター行と
-/// `CHECK_Y` の間に隙間が見える）。大文字小文字はパラメーターが `ROW1_Y` の 1 行だけなので、
-/// `ROW2_Y` と合わせて空白は 2 行になる。いずれもレイアウトのバグではなく、操作を切り替えても
-/// 下段のコントロールを動かさない（`MoveWindow` を増やさない）ためのトレードオフ。
-const MODE_Y: i32 = ROW2_Y + 32;
-const CHECK_Y: i32 = MODE_Y + 28;
+/// 名前テンプレートの行（合成の 1 段目, #1386）。以降の行はすべて常時表示で、上から掛ける順に
+/// 32px 間隔で並べる。
+const NAME_Y: i32 = PRESET_Y + 32;
+/// 検索の行（置換の段）。
+const SEARCH_Y: i32 = NAME_Y + 32;
+/// 置換文字列の行。
+const REPLACE_Y: i32 = SEARCH_Y + 32;
+/// 検索モードの行。
+const MODE_Y: i32 = REPLACE_Y + 32;
+/// 連番の既定値の行（`{counter}` の省略値）。
+const COUNTER_Y: i32 = MODE_Y + 32;
+/// 桁揃えの 1 行目（段の有効 / 自動 / 固定桁数）。
+const PAD_Y: i32 = COUNTER_Y + 32;
+/// 桁揃えの 2 行目（対象）。
+const PAD_TARGET_Y: i32 = PAD_Y + 32;
+/// 大文字小文字変換の行。
+const CASE_Y: i32 = PAD_TARGET_Y + 32;
+const CHECK_Y: i32 = CASE_Y + 28;
 const LIST_Y: i32 = CHECK_Y + 30;
 
 /// 行内スロットの `(x オフセット, 幅)`。いずれも `FIELD_X` からの相対。
@@ -365,7 +325,7 @@ const LIST_Y: i32 = CHECK_Y + 30;
 /// #936 では 3 列目を 120 にしていたところ、英語の `Regular expression(&E)` が
 /// `Regular express` で切れて記憶子ごと消えた。文言を短く保ちつつ、余りは全て列幅へ配る。
 /// 収まりと重なりは `added_rows_fit_within_dialog_width` が検証する。
-const OP_RADIOS: [(i32, i32); 4] = [(0, 118), (122, 118), (244, 118), (366, 118)];
+///
 /// プリセット行（#1452）: 名前のコンボ / 保存ボタン / 削除ボタン。
 ///
 /// コンボに幅の過半を配るのは、ここに入るのが利用者が付けた任意の名前だからである
@@ -377,45 +337,46 @@ const PRESET_SLOTS: [(i32, i32); 3] = [(0, 264), (276, 100), (384, 100)];
 const PRESET_COMBO_DROP_H: i32 = ROW_H + 20 * 8;
 /// 検索モードのラジオ 3 個（#936）。
 const MODE_RADIOS: [(i32, i32); 3] = [(0, 140), (144, 160), (308, 136)];
-/// 大文字小文字変換のラジオ 3 個（#938）。文言が「すべて大文字」「タイトルケース」と長めなので、
-/// 空いた幅をそのまま列へ配る。
-const CASE_MODE_RADIOS: [(i32, i32); 3] = [(0, 156), (160, 156), (320, 164)];
+/// 大文字小文字変換のラジオ 4 個（#938 / #1386）。日本語の実描画幅（チェックのグリフ込み、
+/// 約）は「変更しない」91・「すべて大文字」「すべて小文字」105・「タイトルケース」119px で、
+/// 空いた幅を列へ配っている。
+const CASE_MODE_RADIOS: [(i32, i32); 4] = [(0, 104), (108, 120), (232, 120), (356, 128)];
 /// 共通チェックボックス（拡張子スコープ / 大文字小文字）2 個。
 ///
 /// 実測（Segoe UI Variable Text / Yu Gothic UI 14px、チェックのグリフ 21px 込み）:
-/// 1 列目は `Replace file extension too` の 180px が最長（#937 で追加した連番用の文言。
-/// 日本語の「拡張子も置き換える」は 140px）、2 列目は「大文字小文字を区別しない」の 185px が
+/// 1 列目は `Include file extension`、2 列目は「大文字小文字を区別しない」の 185px が
 /// 最長（英語の `Ignore case` は 92px）。もとは 190/248 で 1 列目の余裕が 10px しか無かったため、
 /// 余っていた 2 列目から融通して両方に 30px 以上の余裕を持たせている。
 const CHECK_COLUMNS: [(i32, i32); 2] = [(0, 224), (230, 214)];
-/// 連番 1 行目: 前置き欄 / 後置きラベル / 後置き欄。
-const SEQ_ROW1_SLOTS: [(i32, i32); 3] = [(0, 160), (176, 64), (248, 196)];
-/// メタデータ挿入ボタン（#2573）の 2 行目右端のスロット。置換の置換文字列欄と連番の 2 行目
-/// （桁数欄の右）が共有する。幅は #2573 当時の英語 `Metadata(&M)...`（約 100px）が収まる値で、
-/// 日時・フォルダー名を足した #1370 でラベルを短い `Tokens(&M)...` /「差し込み(&M)...」にした。
-/// 連番 2 行目の桁数欄（〜364）の右に 4px 空けた位置から右端まで。
+/// 差し込みボタン（#2573）の右端のスロット。名前行と置換行が共有する。幅は #2573 当時の英語
+/// `Metadata(&M)...`（約 100px）が収まる値で、日時・フォルダー名を足した #1370 でラベルを短い
+/// `Macros(&M)...` /「差し込み(&M)...」にした。
 const META_BUTTON_SLOT: (i32, i32) = (368, 116);
-/// 置換 2 行目: 置換文字列欄 / メタデータ挿入ボタン。欄はボタンの手前まで（4px 空ける）。
-const REPLACE_ROW2_SLOTS: [(i32, i32); 2] = [(0, META_BUTTON_SLOT.0 - 4), META_BUTTON_SLOT];
-/// 連番 2 行目: 開始欄 / 増分ラベル / 増分欄 / 桁数ラベル / 桁数欄 / メタデータ挿入ボタン。
-const SEQ_ROW2_SLOTS: [(i32, i32); 6] = [
-    (0, 68),
-    (84, 56),
-    (148, 68),
-    (232, 56),
-    (296, 68),
-    META_BUTTON_SLOT,
+/// 名前行・置換行: 入力欄 / 差し込みボタン。欄はボタンの手前まで（4px 空ける）。
+const META_ROW_SLOTS: [(i32, i32); 2] = [(0, META_BUTTON_SLOT.0 - 4), META_BUTTON_SLOT];
+/// 連番の行: 開始ラベル / 開始欄 / 増分ラベル / 増分欄 / 桁数ラベル / 桁数欄。行頭のラベル列には
+/// 「連番:」を置くので、各項目のラベルは行内に持つ。
+const COUNTER_SLOTS: [(i32, i32); 6] = [
+    (0, 60),
+    (64, 64),
+    (136, 60),
+    (200, 64),
+    (272, 60),
+    (336, 64),
 ];
-/// 桁揃え 1 行目: 自動チェック / 固定桁数欄。
-const PAD_ROW1_SLOTS: [(i32, i32); 2] = [(0, 220), (228, 68)];
+/// 桁揃え 1 行目: 段の有効チェック / 自動チェック / 固定桁数欄。
+const PAD_ROW1_SLOTS: [(i32, i32); 3] = [(0, 160), (168, 230), (406, 68)];
 /// 桁揃え 2 行目: 対象ラジオ 4 個 / 「n 番目」の値の欄。
 const PAD_ROW2_SLOTS: [(i32, i32); 5] = [(0, 84), (88, 76), (168, 76), (248, 88), (344, 68)];
 
-const LIST_H: i32 = 220;
+const LIST_H: i32 = 200;
 const LIST_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
 const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
 const BUTTON_H: i32 = 30;
 const BUTTON_Y: i32 = SUMMARY_Y + 20 + 12;
+/// 高さ。#1386 で全段を常時表示にした（排他の操作ごとの出し分けを廃止した）ため、502 → 約 610
+/// 論理 px（キャプション込みで約 641）になった。作業領域が約 576 論理 px しか無い環境
+/// （1366x768 の 125% 等）では下端が切れうるが、出し分けの廃止の代償として受け入れている。
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
 const LIST_COL_WIDTHS: [i32; 3] = [200, 200, 140];
 /// ListView の幅のうち列に使えない分。枠（`WS_BORDER` の左右 1px）と縦スクロールバー
@@ -429,7 +390,7 @@ const LIST_COL_WIDTHS: [i32; 3] = [200, 200, 140];
 const LIST_CHROME_W: i32 = 2 + 17;
 
 /// 左ラベル列に置く文言の実測最大幅（96 DPI・Segoe UI Variable Text 14px・
-/// `GetTextExtentPoint32W`）。英語の `Replace with:` が 79px で最長、日本語は `前置き:` の 42px。
+/// `GetTextExtentPoint32W`）。英語の `Replace with:` が 79px で最長、日本語は `検索:` 等の 42px 前後。
 ///
 /// [`LABEL_W`] を詰めるときの根拠として残す。文言を足す・変えるときはここも測り直すこと
 /// （`label_column_has_headroom_for_longest_label` が [`LABEL_W`] との差を見る）。
@@ -454,57 +415,35 @@ const DEFAULT_NTH: u64 = 1;
 /// 衝突行の文字色（赤）。`COLORREF` は 0x00BBGGRR。
 const CONFLICT_COLOR: COLORREF = COLORREF(0x0000_00C0);
 
-/// ダイアログが適用する操作。相互排他で、選ばれた 1 つだけがルールになる。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Operation {
-    /// 検索→置換（#935 の既定。パターンの読み方は [`SearchMode`] で切り替える #936）。
-    Replace,
-    /// 連番付与（#937）。
-    Sequence,
-    /// 既存数値の桁揃え（#937）。
-    Pad,
-    /// 大文字小文字変換（#938）。変換の種類は [`CaseMode`] で選ぶ。
-    Case,
-}
-
-/// 選べる操作の全て。パラメーター行の出し分けと、操作を横断するテストの網羅に使う。
-const ALL_OPERATIONS: [Operation; 4] = [
-    Operation::Replace,
-    Operation::Sequence,
-    Operation::Pad,
-    Operation::Case,
-];
-
-/// 操作ごとの「その操作のときだけ表示するコントロール」の ID 群。
-///
-/// `match` で引くことで、操作を足したときに ID 群を用意し忘れるとビルドが落ちる。
-/// `show_controls(..., op == Operation::X)` を操作の数だけ並べていた形だと、行を書き忘れても
-/// コンパイラもテストも気づかず、その操作を選んだときに前の操作のパラメーターが残る。
-fn op_control_ids(op: Operation) -> &'static [i32] {
-    match op {
-        Operation::Replace => REPLACE_IDS,
-        Operation::Sequence => SEQ_IDS,
-        Operation::Pad => PAD_IDS,
-        Operation::Case => CASE_IDS,
-    }
-}
-
 /// ルールを構築できなかった理由（入力途中の不正。サマリ欄に出して実行を抑止する）。
 ///
-/// 検索パターン（正規表現の構文エラー）と、置換文字列・前置き・後置きの `{taken:<書式>}` の
-/// 書式エラー（#2573）は、見せる文言が違うので種類で持つ。文言は表示時に i18n で引く。
+/// 検索パターン（正規表現の構文エラー）と、名前テンプレート・置換文字列の `{taken:<書式>}` の
+/// 書式エラー（#2573）、`{name:<範囲>}` / `{counter:<指定>}` の指定エラー（#1386）は、見せる
+/// 文言が違うので種類で持つ。文言は表示時に i18n で引く。
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RuleError {
     /// 検索パターンが不正（`regex` の説明の 1 行）。
     Pattern(String),
     /// `{taken:<書式>}` の書式が不正（不正な書式そのもの）。
     InvalidDateFormat(String),
+    /// `{name:<範囲>}` / `{counter:<指定>}` の指定が不正（`{` `}` を含むトークンそのもの）。
+    InvalidToken(String),
 }
 
 impl From<TemplateError> for RuleError {
     fn from(err: TemplateError) -> Self {
         match err {
             TemplateError::InvalidDateFormat(format) => RuleError::InvalidDateFormat(format),
+            TemplateError::InvalidToken(token) => RuleError::InvalidToken(token),
+        }
+    }
+}
+
+impl From<ComposeError> for RuleError {
+    fn from(err: ComposeError) -> Self {
+        match err {
+            ComposeError::Template(e) => RuleError::from(e),
+            ComposeError::Pattern(message) => RuleError::Pattern(message),
         }
     }
 }
@@ -519,6 +458,9 @@ impl RuleError {
             RuleError::InvalidDateFormat(format) => {
                 crate::fl!("batch-rename-invalid-date-format", format = format.as_str())
             }
+            RuleError::InvalidToken(token) => {
+                crate::fl!("batch-rename-invalid-token", token = token.as_str())
+            }
         }
     }
 }
@@ -527,103 +469,90 @@ impl RuleError {
 ///
 /// HWND やフォントを持たないため単体でテストでき、コントロールの読み取り
 /// （[`read_inputs`](DialogState::read_inputs)）とルールの組み立てを分離できる。
+/// 各フィールドは合成の 1 段（または段をまたぐ既定値）に対応する（#1386）。
 #[derive(Debug, PartialEq, Eq)]
 struct RuleInputs {
-    op: Operation,
+    /// 名前テンプレート（1 段目）。既定は [`DEFAULT_NAME_TEMPLATE`]（何も変えない）。
+    template: String,
+    /// 置換の検索文字列（2 段目）。空なら置換しない。
     search: String,
     replace: String,
-    /// 検索文字列の解釈方法（#936）。置換操作でのみ効く。
+    /// 検索文字列の解釈方法（#936）。
     mode: SearchMode,
-    /// 大文字小文字を区別しない（#936）。置換操作でのみ効く。
+    /// 大文字小文字を区別しない（#936）。
     ignore_case: bool,
-    seq_prefix: String,
-    seq_suffix: String,
+    /// `{counter}` の省略値（連番の行）。名前テンプレートにも置換文字列にも効く。
     seq_start: u64,
     seq_step: u64,
     seq_width: usize,
+    /// 桁揃えの段（3 段目）を掛けるか。偽の間は以下の `pad_*` は効かない。
+    pad_enabled: bool,
     /// 桁揃えの幅を「バッチ内の最大桁」に自動追従させるか。
     pad_auto: bool,
     /// `pad_auto` が false のときに使う固定桁数。
     pad_width: usize,
     pad_target: NumberTarget,
-    /// 大文字小文字変換の種類（#938）。変換操作でのみ効く。
-    case_mode: CaseMode,
+    /// 大文字小文字変換（4 段目, #938）。`None` は変えない。
+    case_mode: Option<CaseMode>,
 }
 
 impl Default for RuleInputs {
     fn default() -> Self {
         Self {
-            op: Operation::Replace,
+            template: DEFAULT_NAME_TEMPLATE.to_string(),
             search: String::new(),
             replace: String::new(),
             mode: SearchMode::Fixed,
             ignore_case: false,
-            seq_prefix: String::new(),
-            seq_suffix: String::new(),
             seq_start: DEFAULT_SEQ_START,
             seq_step: DEFAULT_SEQ_STEP,
             seq_width: DEFAULT_SEQ_WIDTH as usize,
+            pad_enabled: false,
             pad_auto: true,
             pad_width: DEFAULT_PAD_WIDTH as usize,
             pad_target: NumberTarget::All,
-            case_mode: CaseMode::default(),
+            case_mode: None,
         }
     }
 }
 
 impl RuleInputs {
-    /// 現在の入力から適用するルールを組み立てる。パターンが不正なら表示用メッセージを返す。
+    /// 現在の入力から適用するルールを組み立てる。パターンやトークンが不正なら表示用の理由を返す。
     ///
-    /// 桁揃えの「自動」はバッチ全体を見ないと幅が決まらないため、ここで [`auto_pad_width`]
-    /// を呼んで確定させてから [`PadNumbers`] に渡す（[`RenameRule::apply`] は 1 件ずつしか
-    /// 見られない）。
-    fn build_rule(
+    /// 桁揃えの「自動」はバッチ全体を見ないと幅が決まらないため、[`ComposedRule::build`] が
+    /// 名前テンプレートと置換を全項目に掛けた結果から確定する。そのとき中間名を引き当てるので、
+    /// `lookup` と `scope` は [`build_plan`] へ渡すものと同じにすること。
+    fn build_rule<'m>(
         &self,
         items: &[(PathBuf, String)],
         scope: ExtensionScope,
-    ) -> Result<Box<dyn RenameRule>, RuleError> {
-        match self.op {
-            Operation::Replace => {
-                // 置換文字列の書式エラーは、`build_replace_rule` の Err（正規表現の構文エラー）と
-                // 混ざらないよう先に解析して拾う。検索文字列が空のときルールは何もしないので
-                // （`build_replace_rule` も解析しない）、そのあいだは書式を見ない。
-                if !self.search.is_empty() {
-                    parse_replacement(self.mode, &self.replace)?;
-                }
-                build_replace_rule(&ReplaceSpec {
-                    mode: self.mode,
-                    search: self.search.clone(),
-                    replace: self.replace.clone(),
-                    case_insensitive: self.ignore_case,
-                })
-                .map_err(|e| RuleError::Pattern(e.message))
-            }
-            Operation::Sequence => Ok(Box::new(SequenceNumber {
-                prefix: RenameTemplate::parse(&self.seq_prefix)?,
-                suffix: RenameTemplate::parse(&self.seq_suffix)?,
+        lookup: &dyn Fn(usize) -> TokenLookup<'m>,
+    ) -> Result<ComposedRule, RuleError> {
+        let spec = ComposeSpec {
+            template: self.template.clone(),
+            replace: ReplaceSpec {
+                mode: self.mode,
+                search: self.search.clone(),
+                replace: self.replace.clone(),
+                case_insensitive: self.ignore_case,
+                ..ReplaceSpec::default()
+            },
+            counter: CounterDefaults {
                 start: self.seq_start,
                 step: self.seq_step,
                 width: self.seq_width,
-            })),
-            Operation::Pad => {
-                let width = if self.pad_auto {
-                    auto_pad_width(
-                        items.iter().map(|(_, name)| name.as_str()),
-                        scope,
-                        self.pad_target,
-                    )
+            },
+            pad: self.pad_enabled.then_some(PadSpec {
+                target: self.pad_target,
+                width: if self.pad_auto {
+                    PadWidth::Auto
                 } else {
-                    self.pad_width
-                };
-                Ok(Box::new(PadNumbers {
-                    target: self.pad_target,
-                    width,
-                }))
-            }
-            Operation::Case => Ok(Box::new(ConvertCase {
-                mode: self.case_mode,
-            })),
-        }
+                    PadWidth::Fixed(self.pad_width)
+                },
+            }),
+            case: self.case_mode,
+        };
+        ComposedRule::build(&spec, items, scope, lookup).map_err(RuleError::from)
     }
 }
 
@@ -632,23 +561,6 @@ impl RuleInputs {
 // 設定へ書く選択肢は enum ではなく文字列で、読み替えと既定へのフォールバックはここが持つ
 // （[`BatchRenamePresetConfig`] の説明を参照）。**綴りは domain 側のドキュメントと対**なので、
 // 変えるときは両方を直すこと。網羅は `preset_config_keys_round_trip` が見る。
-
-/// 操作 ⇄ 設定キー。
-fn op_config_key(op: Operation) -> &'static str {
-    match op {
-        Operation::Replace => "replace",
-        Operation::Sequence => "sequence",
-        Operation::Pad => "pad",
-        Operation::Case => "case",
-    }
-}
-
-/// 設定キー ⇄ 操作。未知の綴りは `None`（呼び出し側が既定へ落とす）。
-fn op_from_config_key(key: &str) -> Option<Operation> {
-    ALL_OPERATIONS
-        .into_iter()
-        .find(|&op| op_config_key(op) == key)
-}
 
 /// 検索モード ⇄ 設定キー（#936）。
 fn search_mode_config_key(mode: SearchMode) -> &'static str {
@@ -665,17 +577,20 @@ fn search_mode_from_config_key(key: &str) -> Option<SearchMode> {
         .find(|&m| search_mode_config_key(m) == key)
 }
 
-/// 大文字小文字変換の種類 ⇄ 設定キー（#938）。
-fn case_mode_config_key(mode: CaseMode) -> &'static str {
+/// 大文字小文字変換の選択 ⇄ 設定キー（#938 / #1386）。`None`（変更しない）は `"none"`。
+fn case_mode_config_key(mode: Option<CaseMode>) -> &'static str {
     match mode {
-        CaseMode::Upper => "upper",
-        CaseMode::Lower => "lower",
-        CaseMode::Title => "title",
+        None => "none",
+        Some(CaseMode::Upper) => "upper",
+        Some(CaseMode::Lower) => "lower",
+        Some(CaseMode::Title) => "title",
     }
 }
 
-fn case_mode_from_config_key(key: &str) -> Option<CaseMode> {
-    ALL_CASE_MODES
+/// 設定キー ⇄ 大文字小文字変換の選択。未知の綴りは外側が `None`（呼び出し側が既定へ落とす）。
+/// 内側の `None` は「変更しない」（`"none"`）。
+fn case_mode_from_config_key(key: &str) -> Option<Option<CaseMode>> {
+    ALL_CASE_CHOICES
         .into_iter()
         .find(|&m| case_mode_config_key(m) == key)
 }
@@ -720,7 +635,13 @@ fn scope_from_config_key(key: &str) -> Option<ExtensionScope> {
 /// 設定キーの網羅テストと、未知の綴りの検索に使う全バリアント。
 const ALL_SEARCH_MODES: [SearchMode; 3] =
     [SearchMode::Fixed, SearchMode::Wildcard, SearchMode::Regex];
-const ALL_CASE_MODES: [CaseMode; 3] = [CaseMode::Upper, CaseMode::Lower, CaseMode::Title];
+/// 大文字小文字変換の選択肢（#1386）。`None` は「変更しない」。
+const ALL_CASE_CHOICES: [Option<CaseMode>; 4] = [
+    None,
+    Some(CaseMode::Upper),
+    Some(CaseMode::Lower),
+    Some(CaseMode::Title),
+];
 const ALL_SCOPES: [ExtensionScope; 2] = [ExtensionScope::Stem, ExtensionScope::FullName];
 /// [`NumberTarget::Nth`] の代表値は 1（キーだけを見るので n は何でもよい）。
 /// 逆引き（[`pad_target_from_config_key`]）は n を伴うので探索に使えず、網羅テスト専用。
@@ -735,24 +656,24 @@ const ALL_PAD_TARGETS: [NumberTarget; 4] = [
 impl RuleInputs {
     /// 現在の入力一式を、設定へ書ける形（[`BatchRenamePresetConfig`]）にする。
     ///
-    /// **操作に関係するフィールドだけを書き出すのではなく全部書く。** 利用者が操作を切り替え
-    /// ながら詰めた値はどれもそのプリセットの中身で、呼び出したときに全部戻るのが期待どおり
-    /// だからである（詳細は [`BatchRenamePresetConfig`]）。
+    /// **段ごとに関係するフィールドだけを書き出すのではなく全部書く。** 利用者が各段を
+    /// 切り替えながら詰めた値はどれもそのプリセットの中身で、呼び出したときに全部戻るのが
+    /// 期待どおりだからである（詳細は [`BatchRenamePresetConfig`]）。`name_template` を書くことが
+    /// 新形式（#1386）の印で、旧形式の `operation` / `seq_prefix` / `seq_suffix` は書かない。
     fn to_preset(&self, name: &str, scope: ExtensionScope) -> BatchRenamePresetConfig {
         // **`self` を分解して受ける。** `self.foo` で引く形だと、[`RuleInputs`] に欄を足しても
         // ここは黙って通り、その欄だけプリセットに乗らない（保存はできたように見えるのに
         // 呼び出すと戻らない）。分解しておけばビルドが落ちて気づく。
         let RuleInputs {
-            op,
+            template,
             search,
             replace,
             mode,
             ignore_case,
-            seq_prefix,
-            seq_suffix,
             seq_start,
             seq_step,
             seq_width,
+            pad_enabled,
             pad_auto,
             pad_width,
             pad_target,
@@ -760,17 +681,19 @@ impl RuleInputs {
         } = self;
         BatchRenamePresetConfig {
             name: Some(name.to_string()),
-            operation: Some(op_config_key(*op).to_string()),
+            name_template: Some(template.clone()),
+            operation: None,
             extension_scope: Some(scope_config_key(scope).to_string()),
             search: Some(search.clone()),
             replace: Some(replace.clone()),
             search_mode: Some(search_mode_config_key(*mode).to_string()),
             ignore_case: Some(*ignore_case),
-            seq_prefix: Some(seq_prefix.clone()),
-            seq_suffix: Some(seq_suffix.clone()),
+            seq_prefix: None,
+            seq_suffix: None,
             seq_start: Some(*seq_start),
             seq_step: Some(*seq_step),
             seq_width: Some(*seq_width as u64),
+            pad_enabled: Some(*pad_enabled),
             pad_auto: Some(*pad_auto),
             pad_width: Some(*pad_width as u64),
             pad_target: Some(pad_target_config_key(*pad_target).to_string()),
@@ -781,6 +704,9 @@ impl RuleInputs {
 
     /// 設定から入力一式を復元する。欠けた項目・未知の綴りは**その項目だけ**既定へ落とす。
     ///
+    /// `name_template` が有れば新形式（#1386）としてそのまま読む。無ければ旧形式（排他の操作
+    /// だった頃）として [`apply_legacy_operation`](Self::apply_legacy_operation) で読み替える。
+    ///
     /// 数値はコントロールの上限（[`MAX_SEQ_VALUE`] 等）で丸める。設定は手で書けるので、
     /// 復元した値がコントロールから読み直せる範囲を外れていると、プレビューと保存した値が
     /// 食い違う。
@@ -788,17 +714,16 @@ impl RuleInputs {
         let d = RuleInputs::default();
         let key = |v: &Option<String>| v.clone().unwrap_or_default();
         let bounded = |v: Option<u64>, default: u64, max: u64| v.unwrap_or(default).min(max);
-        let inputs = RuleInputs {
-            op: op_from_config_key(&key(&preset.operation)).unwrap_or(d.op),
+        let mut inputs = RuleInputs {
+            template: preset.name_template.clone().unwrap_or(d.template),
             search: preset.search.clone().unwrap_or(d.search),
             replace: preset.replace.clone().unwrap_or(d.replace),
             mode: search_mode_from_config_key(&key(&preset.search_mode)).unwrap_or(d.mode),
             ignore_case: preset.ignore_case.unwrap_or(d.ignore_case),
-            seq_prefix: preset.seq_prefix.clone().unwrap_or(d.seq_prefix),
-            seq_suffix: preset.seq_suffix.clone().unwrap_or(d.seq_suffix),
             seq_start: bounded(preset.seq_start, d.seq_start, MAX_SEQ_VALUE),
             seq_step: bounded(preset.seq_step, d.seq_step, MAX_SEQ_VALUE),
             seq_width: bounded(preset.seq_width, d.seq_width as u64, MAX_DIGIT_WIDTH) as usize,
+            pad_enabled: preset.pad_enabled.unwrap_or(d.pad_enabled),
             pad_auto: preset.pad_auto.unwrap_or(d.pad_auto),
             pad_width: bounded(preset.pad_width, d.pad_width as u64, MAX_DIGIT_WIDTH) as usize,
             pad_target: pad_target_from_config_key(
@@ -808,9 +733,48 @@ impl RuleInputs {
             .unwrap_or(d.pad_target),
             case_mode: case_mode_from_config_key(&key(&preset.case_mode)).unwrap_or(d.case_mode),
         };
+        if preset.name_template.is_none() {
+            inputs.apply_legacy_operation(preset);
+        }
         let scope =
             scope_from_config_key(&key(&preset.extension_scope)).unwrap_or(ExtensionScope::Stem);
         (inputs, scope)
+    }
+
+    /// 旧形式（#1386 以前の排他の操作）のプリセットを、合成モデルの入力へ読み替える。
+    ///
+    /// 旧形式は `operation` で選んだ 1 つの操作だけが効いていたので、**その操作の段だけ**を
+    /// 有効にする。他の操作のために保存されていた値（置換の検索文字列・大文字小文字の種類など）を
+    /// そのまま段に載せると、元は効いていなかった段が同時に効いて名前が変わってしまう。
+    /// 連番・検索モード・桁揃えの幅や対象などの値そのものは、呼び出し側が読んだ保存値のまま残す。
+    fn apply_legacy_operation(&mut self, preset: &BatchRenamePresetConfig) {
+        self.template = DEFAULT_NAME_TEMPLATE.to_string();
+        self.pad_enabled = false;
+        self.case_mode = None;
+        match preset.operation.as_deref().unwrap_or_default() {
+            "sequence" => {
+                // 連番は元の名前を捨てて `前置き + 番号 + 後置き` を合成していた。
+                self.template = format!(
+                    "{}{{counter}}{}",
+                    preset.seq_prefix.as_deref().unwrap_or_default(),
+                    preset.seq_suffix.as_deref().unwrap_or_default()
+                );
+                self.search.clear();
+            }
+            "pad" => {
+                self.search.clear();
+                self.pad_enabled = true;
+            }
+            "case" => {
+                self.search.clear();
+                // 旧形式の既定は「すべて大文字」。
+                self.case_mode =
+                    case_mode_from_config_key(preset.case_mode.as_deref().unwrap_or_default())
+                        .unwrap_or(Some(CaseMode::Upper));
+            }
+            // "replace"・未設定・未知は置換。
+            _ => {}
+        }
     }
 }
 
@@ -883,18 +847,6 @@ fn set_checked(window: HWND, ctrl_id: i32, checked: bool) {
                 Some(WPARAM(if checked { BST_CHECKED } else { 0 })),
                 None,
             );
-        }
-    }
-}
-
-/// 指定 ID 群の表示/非表示を切り替える。
-fn show_controls(window: HWND, ids: &[i32], visible: bool) {
-    let cmd = if visible { SW_SHOW } else { SW_HIDE };
-    for &ctrl_id in ids {
-        unsafe {
-            if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
-                let _ = ShowWindow(ctrl, cmd);
-            }
         }
     }
 }
@@ -996,22 +948,73 @@ fn enable_control(window: HWND, ctrl_id: i32, enabled: bool) {
     }
 }
 
-/// 操作に対応するラジオボタンのコントロール ID。
-fn op_ctrl_id(op: Operation) -> i32 {
-    match op {
-        Operation::Replace => ID_OP_REPLACE,
-        Operation::Sequence => ID_OP_SEQUENCE,
-        Operation::Pad => ID_OP_PAD,
-        Operation::Case => ID_OP_CASE,
+/// 桁揃えの従属コントロール（[`PAD_STAGE_IDS`]）が今使えるか（#1386）。
+///
+/// 段が無効の間は全部使えない。有効でも、自動の間は固定桁数欄を、対象が「n 番目」でない間は
+/// n の欄を使わない（#937 以来の規則）。
+fn pad_control_enabled(inputs: &RuleInputs, ctrl_id: i32) -> bool {
+    match ctrl_id {
+        ID_PAD_WIDTH_EDIT => inputs.pad_enabled && !inputs.pad_auto,
+        ID_PAD_NTH_EDIT => inputs.pad_enabled && matches!(inputs.pad_target, NumberTarget::Nth(_)),
+        _ => inputs.pad_enabled,
     }
 }
 
-/// 大文字小文字変換の種類に対応するラジオボタンのコントロール ID（#938）。
-fn case_mode_ctrl_id(mode: CaseMode) -> i32 {
+/// 「拡張子も対象にする」チェックの文言（#937 / #1386）。
+///
+/// 名前テンプレートが元の名前も拡張子も使わない（`{counter}` だけ等）と、元の名前を捨てて
+/// 作り直すので**拡張子が消える**。生成名としては妥当で衝突検出にも掛からないまま拡張子を
+/// 一括で失う導線になるため、その場合だけ「置き換える」文言にして意図を明示する。空・既定
+/// （`{name}`）・解析できないテンプレートは元の名前を保つ（または不明）ので通常の文言。
+fn ext_check_label(inputs: &RuleInputs) -> String {
+    let drops_name = !inputs.template.is_empty()
+        && inputs.template != DEFAULT_NAME_TEMPLATE
+        && RenameTemplate::parse(&inputs.template).is_ok_and(|t| !t.refers_to_original());
+    if drops_name {
+        crate::fl!("batch-rename-replace-extension")
+    } else {
+        crate::fl!("batch-rename-include-extension")
+    }
+}
+
+/// 差し込みボタンがトークンを入れる欄。**ボタンは自分の行の欄へ入れる**（名前行は名前欄、
+/// 置換行は置換欄）。
+fn meta_button_target(button_id: i32) -> Option<i32> {
+    match button_id {
+        ID_NAME_META_BUTTON => Some(ID_NAME_EDIT),
+        ID_REPLACE_META_BUTTON => Some(ID_REPLACE_EDIT),
+        _ => None,
+    }
+}
+
+/// `{parent}` / `{grandparent}` と読み取り結果から、項目 `index` のトークン引き当て口を作る。
+/// [`build_plan`] と [`ComposedRule::build`]（自動桁揃えが中間名を引く）で同じものを使う。
+fn lookup_at<'a>(
+    names: &'a [(Option<String>, Option<String>)],
+    scan: &'a ScanState,
+    needs_times: bool,
+    index: usize,
+) -> TokenLookup<'a> {
+    TokenLookup {
+        names: names
+            .get(index)
+            .map(|(parent, grandparent)| PathNames {
+                parent: parent.as_deref(),
+                grandparent: grandparent.as_deref(),
+            })
+            .unwrap_or_default(),
+        scanned: scan_lookup(scan, index, needs_times),
+        item: None,
+    }
+}
+
+/// 大文字小文字変換の選択に対応するラジオボタンのコントロール ID（#938 / #1386）。
+fn case_mode_ctrl_id(mode: Option<CaseMode>) -> i32 {
     match mode {
-        CaseMode::Upper => ID_CASE_MODE_UPPER,
-        CaseMode::Lower => ID_CASE_MODE_LOWER,
-        CaseMode::Title => ID_CASE_MODE_TITLE,
+        None => ID_CASE_MODE_NONE,
+        Some(CaseMode::Upper) => ID_CASE_MODE_UPPER,
+        Some(CaseMode::Lower) => ID_CASE_MODE_LOWER,
+        Some(CaseMode::Title) => ID_CASE_MODE_TITLE,
     }
 }
 
@@ -1042,20 +1045,11 @@ fn pad_nth_value(target: NumberTarget) -> u64 {
     }
 }
 
-/// 選択中の操作をラジオの実状態から読む。どれも立っていなければ既定の置換。
-fn read_op(window: HWND) -> Operation {
-    ALL_OPERATIONS
+/// 選択中の変換の種類をラジオの実状態から読む。どれも立っていなければ「変更しない」（#1386）。
+fn read_case_mode(window: HWND) -> Option<CaseMode> {
+    [CaseMode::Upper, CaseMode::Lower, CaseMode::Title]
         .into_iter()
-        .find(|&op| is_checked(window, op_ctrl_id(op)))
-        .unwrap_or(Operation::Replace)
-}
-
-/// 選択中の変換の種類をラジオの実状態から読む。どれも立っていなければ既定の大文字（#938）。
-fn read_case_mode(window: HWND) -> CaseMode {
-    [CaseMode::Lower, CaseMode::Title]
-        .into_iter()
-        .find(|&m| is_checked(window, case_mode_ctrl_id(m)))
-        .unwrap_or(CaseMode::Upper)
+        .find(|&m| is_checked(window, case_mode_ctrl_id(Some(m))))
 }
 
 /// 選択中の検索モードをラジオの実状態から読む。どれも立っていなければ既定の固定文字列。
@@ -1161,18 +1155,6 @@ fn plan_can_execute(plan: &RenamePlan) -> bool {
 /// 判定だが、「不正なパターンでは実行しない」条件を状態から直接読めるようにしておく。
 fn can_execute_state(pattern_error: Option<&RuleError>, plan: &RenamePlan) -> bool {
     pattern_error.is_none() && plan_can_execute(plan)
-}
-
-/// 「拡張子も対象にする」チェックの文言。操作で意味が変わるため出し分ける（#937）。
-///
-/// 置換・桁揃えでは「拡張子も変換対象に含める」だが、連番では元の名前を捨てて合成するため
-/// **拡張子が消える**。同じ文言のままだと、生成名としては妥当で衝突検出にも掛からないまま
-/// 拡張子を一括で失う導線になるので、連番のときだけ文言を変えて意図を明示する。
-fn ext_check_label(op: Operation) -> String {
-    match op {
-        Operation::Sequence => crate::fl!("batch-rename-replace-extension"),
-        _ => crate::fl!("batch-rename-include-extension"),
-    }
 }
 
 /// プラン 1 項目の状態を表示文字列にする。
@@ -1435,8 +1417,14 @@ const ID_TOKEN_MENU_FIRST: i32 = 1000;
 
 /// 挿入メニューの項目: `(表示名, 挿入するトークン文字列)`。表示は「タイトル  {title}」のように
 /// 実トークンを併記する（タブで右に揃う）。
-fn token_menu() -> [(String, &'static str); 14] {
+fn token_menu() -> [(String, &'static str); 19] {
     [
+        // 項目そのもの（#1386）。
+        (crate::fl!("batch-rename-token-name"), "{name}"),
+        (crate::fl!("batch-rename-token-name-part"), "{name:1..8}"),
+        (crate::fl!("batch-rename-token-ext"), "{ext}"),
+        (crate::fl!("batch-rename-token-counter"), "{counter}"),
+        (crate::fl!("batch-rename-token-counter-hex"), "{counter:x}"),
         (crate::fl!("batch-rename-token-taken"), "{taken}"),
         (
             crate::fl!("batch-rename-token-taken-ymdhm"),
@@ -1465,31 +1453,6 @@ fn token_menu() -> [(String, &'static str); 14] {
             "{grandparent}",
         ),
     ]
-}
-
-/// トークンを差し込める欄（操作ごと）。置換は置換文字列、連番は前置き・後置き。
-fn token_edit_ids(op: Operation) -> &'static [i32] {
-    match op {
-        Operation::Replace => &[ID_REPLACE_EDIT],
-        Operation::Sequence => &[ID_SEQ_PREFIX_EDIT, ID_SEQ_SUFFIX_EDIT],
-        Operation::Pad | Operation::Case => &[],
-    }
-}
-
-/// `id` が、いずれかの操作でトークンを差し込める欄か。
-fn token_edit_ids_contain(id: i32) -> bool {
-    ALL_OPERATIONS
-        .iter()
-        .any(|&op| token_edit_ids(op).contains(&id))
-}
-
-/// トークンの挿入先。最後にフォーカスがあった欄が今の操作で差し込める欄ならそれ、無ければ
-/// 操作の先頭の欄（置換は置換文字列、連番は前置き）。差し込める欄が無い操作は `None`。
-fn insert_target(op: Operation, last_focused: Option<i32>) -> Option<i32> {
-    let ids = token_edit_ids(op);
-    last_focused
-        .filter(|id| ids.contains(id))
-        .or_else(|| ids.first().copied())
 }
 
 /// 挿入ボタンの直下にトークン一覧を出し、選ばれたトークン文字列を返す。
@@ -1551,6 +1514,9 @@ struct DialogState {
     /// 項目ごとの `(親フォルダー名, その上のフォルダー名)`（`{parent}` / `{grandparent}`, #1370）。
     /// `items` と同じ並びで、ダイアログを開くときに 1 度だけパスから組む。
     folder_names: Vec<(Option<String>, Option<String>)>,
+    /// 拡張子チェックに直近に出した文言（[`ext_check_label`]）。変わったときだけ差し替えるための
+    /// メモ（入力 1 文字ごとに `SetWindowText` を撒かない）。
+    shown_ext_label: String,
     /// 既存ファイル衝突の判定に使う FS。[`existing`](Self::existing) に載らない親配下の
     /// フォールバック（1 件ずつ `exists` を問い合わせる）に使う。
     fs: Arc<dyn FileSystem>,
@@ -1564,12 +1530,9 @@ struct DialogState {
     /// ネットワーク FS（`sftp://` / `ftp://` / クラウド）で入力が固まるため事前に読む。
     /// 列挙できなかった親の配下だけ、従来どおり `fs.exists` へ落とす。
     existing: ExistingSnapshot,
-    /// 操作とそのパラメーター。コントロールから毎回読み直す。
+    /// 各段の入力一式。コントロールから毎回読み直す。
     inputs: RuleInputs,
     scope: ExtensionScope,
-    /// 直近に表示切替を適用した操作。同じ操作の間は `ShowWindow` を呼ばないためのメモ
-    /// （表示が変わるのは操作ラジオを押したときだけで、入力 1 文字ごとには変わらない）。
-    shown_op: Option<Operation>,
     /// パターンが不正でルールを構築できなかったときの表示用メッセージ（#936）。
     /// `Some` の間はプランを空にし、サマリ欄へ理由を出して実行を抑止する。
     pattern_error: Option<RuleError>,
@@ -1586,8 +1549,6 @@ struct DialogState {
     scan_cancel: CancelOnDrop,
     /// ワーカーが使うリゾルバー。`None` ならメタデータを読めない（全項目が値なし扱い。日時は読む）。
     metadata_resolver: Option<Arc<dyn RoleResolver>>,
-    /// 最後にフォーカスがあったトークン挿入先の欄（置換文字列・前置き・後置き）。
-    last_token_edit: Option<i32>,
     /// 直近に算出したプラン。プレビュー表示と OK 時の戻り値を兼ねる。
     plan: RenamePlan,
     /// OK で確定したプラン。キャンセル時は `None` のまま。
@@ -1687,16 +1648,17 @@ impl DialogState {
             Ok(())
         };
 
-        let meta_button = |slot: (i32, i32), y: i32, ctrl_id: i32| -> anyhow::Result<()> {
-            ControlBuilder::new(window, dpi)
-                .class(w!("BUTTON"))
-                .text(&crate::fl!("batch-rename-insert-metadata"))
-                .style(WS_CHILD | WS_VISIBLE)
-                .rect(FIELD_X + slot.0, y, slot.1, ROW_H)
-                .id(ctrl_id)
-                .build()?;
-            Ok(())
-        };
+        let meta_button =
+            |text: &str, slot: (i32, i32), y: i32, ctrl_id: i32| -> anyhow::Result<()> {
+                ControlBuilder::new(window, dpi)
+                    .class(w!("BUTTON"))
+                    .text(text)
+                    .style(WS_CHILD | WS_VISIBLE)
+                    .rect(FIELD_X + slot.0, y, slot.1, ROW_H)
+                    .id(ctrl_id)
+                    .build()?;
+                Ok(())
+            };
 
         // ---- 名前付きプリセット（常時表示。#1452） ----
         label(
@@ -1744,55 +1706,64 @@ impl DialogState {
             ID_PRESET_DELETE,
         )?;
 
-        // ---- 操作の選択（常時表示） ----
+        // ---- 名前テンプレート（合成の 1 段目, #1386） ----
         label(
-            &crate::fl!("batch-rename-op-label"),
+            &crate::fl!("batch-rename-name-label"),
             MARGIN_H,
-            OP_Y,
+            NAME_Y,
             LABEL_W,
-            ID_OP_LABEL,
+            ID_NAME_LABEL,
         )?;
-        radios(
-            OP_Y,
-            &OP_RADIOS,
-            &[
-                (ID_OP_REPLACE, crate::fl!("batch-rename-op-replace")),
-                (ID_OP_SEQUENCE, crate::fl!("batch-rename-op-sequence")),
-                (ID_OP_PAD, crate::fl!("batch-rename-op-pad")),
-                (ID_OP_CASE, crate::fl!("batch-rename-op-case")),
-            ],
+        edit(
+            &self.inputs.template,
+            META_ROW_SLOTS[0],
+            NAME_Y,
+            ID_NAME_EDIT,
+            edit_style,
+        )?;
+        // 名前行は置換行の (&M) と別のアクセスキー (&N) にする。
+        meta_button(
+            &crate::fl!("batch-rename-insert-metadata-name"),
+            META_ROW_SLOTS[1],
+            NAME_Y,
+            ID_NAME_META_BUTTON,
         )?;
 
-        // ---- 置換のパラメーター ----
+        // ---- 置換（2 段目） ----
         label(
             &crate::fl!("batch-rename-search-label"),
             MARGIN_H,
-            ROW1_Y,
+            SEARCH_Y,
             LABEL_W,
             ID_SEARCH_LABEL,
         )?;
         edit(
             &self.inputs.search,
             (0, FIELD_W),
-            ROW1_Y,
+            SEARCH_Y,
             ID_SEARCH_EDIT,
             edit_style,
         )?;
         label(
             &crate::fl!("batch-rename-replace-label"),
             MARGIN_H,
-            ROW2_Y,
+            REPLACE_Y,
             LABEL_W,
             ID_REPLACE_LABEL,
         )?;
         edit(
             &self.inputs.replace,
-            REPLACE_ROW2_SLOTS[0],
-            ROW2_Y,
+            META_ROW_SLOTS[0],
+            REPLACE_Y,
             ID_REPLACE_EDIT,
             edit_style,
         )?;
-        meta_button(REPLACE_ROW2_SLOTS[1], ROW2_Y, ID_REPLACE_META_BUTTON)?;
+        meta_button(
+            &crate::fl!("batch-rename-insert-metadata"),
+            META_ROW_SLOTS[1],
+            REPLACE_Y,
+            ID_REPLACE_META_BUTTON,
+        )?;
         label(
             &crate::fl!("batch-rename-mode-label"),
             MARGIN_H,
@@ -1810,98 +1781,81 @@ impl DialogState {
             ],
         )?;
 
-        // ---- 連番のパラメーター ----
+        // ---- 連番の既定値（`{counter}` の省略値） ----
         label(
-            &crate::fl!("batch-rename-seq-prefix"),
+            &crate::fl!("batch-rename-counter-label"),
             MARGIN_H,
-            ROW1_Y,
+            COUNTER_Y,
             LABEL_W,
-            ID_SEQ_PREFIX_LABEL,
+            ID_COUNTER_LABEL,
         )?;
-        edit(
-            &self.inputs.seq_prefix,
-            SEQ_ROW1_SLOTS[0],
-            ROW1_Y,
-            ID_SEQ_PREFIX_EDIT,
-            edit_style,
-        )?;
-        label(
-            &crate::fl!("batch-rename-seq-suffix"),
-            FIELD_X + SEQ_ROW1_SLOTS[1].0,
-            ROW1_Y,
-            SEQ_ROW1_SLOTS[1].1,
-            ID_SEQ_SUFFIX_LABEL,
-        )?;
-        edit(
-            &self.inputs.seq_suffix,
-            SEQ_ROW1_SLOTS[2],
-            ROW1_Y,
-            ID_SEQ_SUFFIX_EDIT,
-            edit_style,
-        )?;
-
         label(
             &crate::fl!("batch-rename-seq-start"),
-            MARGIN_H,
-            ROW2_Y,
-            LABEL_W,
+            FIELD_X + COUNTER_SLOTS[0].0,
+            COUNTER_Y,
+            COUNTER_SLOTS[0].1,
             ID_SEQ_START_LABEL,
         )?;
         edit(
             &self.inputs.seq_start.to_string(),
-            SEQ_ROW2_SLOTS[0],
-            ROW2_Y,
+            COUNTER_SLOTS[1],
+            COUNTER_Y,
             ID_SEQ_START_EDIT,
             number_style,
         )?;
         label(
             &crate::fl!("batch-rename-seq-step"),
-            FIELD_X + SEQ_ROW2_SLOTS[1].0,
-            ROW2_Y,
-            SEQ_ROW2_SLOTS[1].1,
+            FIELD_X + COUNTER_SLOTS[2].0,
+            COUNTER_Y,
+            COUNTER_SLOTS[2].1,
             ID_SEQ_STEP_LABEL,
         )?;
         edit(
             &self.inputs.seq_step.to_string(),
-            SEQ_ROW2_SLOTS[2],
-            ROW2_Y,
+            COUNTER_SLOTS[3],
+            COUNTER_Y,
             ID_SEQ_STEP_EDIT,
             number_style,
         )?;
         label(
             &crate::fl!("batch-rename-seq-width"),
-            FIELD_X + SEQ_ROW2_SLOTS[3].0,
-            ROW2_Y,
-            SEQ_ROW2_SLOTS[3].1,
+            FIELD_X + COUNTER_SLOTS[4].0,
+            COUNTER_Y,
+            COUNTER_SLOTS[4].1,
             ID_SEQ_WIDTH_LABEL,
         )?;
         edit(
             &self.inputs.seq_width.to_string(),
-            SEQ_ROW2_SLOTS[4],
-            ROW2_Y,
+            COUNTER_SLOTS[5],
+            COUNTER_Y,
             ID_SEQ_WIDTH_EDIT,
             number_style,
         )?;
-        meta_button(SEQ_ROW2_SLOTS[5], ROW2_Y, ID_SEQ_META_BUTTON)?;
 
-        // ---- 桁揃えのパラメーター ----
+        // ---- 桁揃え（3 段目） ----
         label(
-            &crate::fl!("batch-rename-pad-width"),
+            &crate::fl!("batch-rename-pad-label"),
             MARGIN_H,
-            ROW1_Y,
+            PAD_Y,
             LABEL_W,
-            ID_PAD_WIDTH_LABEL,
+            ID_PAD_LABEL,
+        )?;
+        check(
+            &crate::fl!("batch-rename-pad-enable"),
+            PAD_ROW1_SLOTS[0],
+            PAD_Y,
+            ID_PAD_ENABLE_CHECK,
         )?;
         check(
             &crate::fl!("batch-rename-pad-auto"),
-            PAD_ROW1_SLOTS[0],
-            ROW1_Y,
+            PAD_ROW1_SLOTS[1],
+            PAD_Y,
             ID_PAD_AUTO_CHECK,
         )?;
         edit(
             &self.inputs.pad_width.to_string(),
-            PAD_ROW1_SLOTS[1],
-            ROW1_Y,
+            PAD_ROW1_SLOTS[2],
+            PAD_Y,
             ID_PAD_WIDTH_EDIT,
             number_style,
         )?;
@@ -1909,12 +1863,12 @@ impl DialogState {
         label(
             &crate::fl!("batch-rename-pad-target"),
             MARGIN_H,
-            ROW2_Y,
+            PAD_TARGET_Y,
             LABEL_W,
             ID_PAD_TARGET_LABEL,
         )?;
         radios(
-            ROW2_Y,
+            PAD_TARGET_Y,
             &PAD_ROW2_SLOTS[..4],
             &[
                 (ID_PAD_TARGET_ALL, crate::fl!("batch-rename-pad-target-all")),
@@ -1932,23 +1886,24 @@ impl DialogState {
         edit(
             &pad_nth_value(self.inputs.pad_target).to_string(),
             PAD_ROW2_SLOTS[4],
-            ROW2_Y,
+            PAD_TARGET_Y,
             ID_PAD_NTH_EDIT,
             number_style,
         )?;
 
-        // ---- 大文字小文字変換のパラメーター（#938） ----
+        // ---- 大文字小文字変換（4 段目, #938 / #1386） ----
         label(
             &crate::fl!("batch-rename-case-label"),
             MARGIN_H,
-            ROW1_Y,
+            CASE_Y,
             LABEL_W,
             ID_CASE_MODE_LABEL,
         )?;
         radios(
-            ROW1_Y,
+            CASE_Y,
             &CASE_MODE_RADIOS,
             &[
+                (ID_CASE_MODE_NONE, crate::fl!("batch-rename-case-none")),
                 (ID_CASE_MODE_UPPER, crate::fl!("batch-rename-case-upper")),
                 (ID_CASE_MODE_LOWER, crate::fl!("batch-rename-case-lower")),
                 (ID_CASE_MODE_TITLE, crate::fl!("batch-rename-case-title")),
@@ -1957,7 +1912,7 @@ impl DialogState {
 
         // ---- 共通のチェックボックス ----
         check(
-            &ext_check_label(self.inputs.op),
+            &crate::fl!("batch-rename-include-extension"),
             CHECK_COLUMNS[0],
             CHECK_Y,
             ID_EXT_CHECK,
@@ -2040,8 +1995,8 @@ impl DialogState {
         // 既定の選択状態をコントロールへ反映する（以後は読み取りのみ）。いずれも
         // [`RuleInputs`] から導出する。ID を直書きすると、既定値を変えても
         // `read_inputs` がコントロール側を読み直すため黙って無視される。
-        set_checked(window, op_ctrl_id(self.inputs.op), true);
         set_checked(window, mode_ctrl_id(self.inputs.mode), true);
+        set_checked(window, ID_PAD_ENABLE_CHECK, self.inputs.pad_enabled);
         set_checked(window, ID_PAD_AUTO_CHECK, self.inputs.pad_auto);
         set_checked(window, pad_target_ctrl_id(self.inputs.pad_target), true);
         set_checked(window, case_mode_ctrl_id(self.inputs.case_mode), true);
@@ -2055,13 +2010,11 @@ impl DialogState {
     /// 変更されたコントロールだけを見る代わりに毎回まとめて読むのは、通知元ごとの分岐を
     /// 増やさないため。読み取りはローカルなウィンドウテキスト取得だけで I/O を伴わない。
     fn read_inputs(&mut self, window: HWND) {
-        self.inputs.op = read_op(window);
+        self.inputs.template = edit_text(window, ID_NAME_EDIT);
         self.inputs.search = edit_text(window, ID_SEARCH_EDIT);
         self.inputs.replace = edit_text(window, ID_REPLACE_EDIT);
         self.inputs.mode = read_mode(window);
         self.inputs.ignore_case = is_checked(window, ID_CASE_CHECK);
-        self.inputs.seq_prefix = edit_text(window, ID_SEQ_PREFIX_EDIT);
-        self.inputs.seq_suffix = edit_text(window, ID_SEQ_SUFFIX_EDIT);
         self.inputs.seq_start =
             edit_number(window, ID_SEQ_START_EDIT, DEFAULT_SEQ_START, MAX_SEQ_VALUE);
         self.inputs.seq_step =
@@ -2072,6 +2025,7 @@ impl DialogState {
             DEFAULT_SEQ_WIDTH,
             MAX_DIGIT_WIDTH,
         ) as usize;
+        self.inputs.pad_enabled = is_checked(window, ID_PAD_ENABLE_CHECK);
         self.inputs.pad_auto = is_checked(window, ID_PAD_AUTO_CHECK);
         self.inputs.pad_width = edit_number(
             window,
@@ -2104,31 +2058,29 @@ impl DialogState {
         // [`to_preset`](RuleInputs::to_preset) と同じ理由で分解して受ける
         // （欄を足したらビルドが落ち、書き戻しの追加を忘れられないようにする）。
         let RuleInputs {
-            op,
+            template,
             search,
             replace,
             mode,
             ignore_case,
-            seq_prefix,
-            seq_suffix,
             seq_start,
             seq_step,
             seq_width,
+            pad_enabled,
             pad_auto,
             pad_width,
             pad_target,
             case_mode,
         } = &self.inputs;
-        select_radio(window, OP_RADIO_IDS, op_ctrl_id(*op));
+        set_control_text(window, ID_NAME_EDIT, template);
         set_control_text(window, ID_SEARCH_EDIT, search);
         set_control_text(window, ID_REPLACE_EDIT, replace);
         select_radio(window, MODE_RADIO_IDS, mode_ctrl_id(*mode));
         set_checked(window, ID_CASE_CHECK, *ignore_case);
-        set_control_text(window, ID_SEQ_PREFIX_EDIT, seq_prefix);
-        set_control_text(window, ID_SEQ_SUFFIX_EDIT, seq_suffix);
         set_control_text(window, ID_SEQ_START_EDIT, &seq_start.to_string());
         set_control_text(window, ID_SEQ_STEP_EDIT, &seq_step.to_string());
         set_control_text(window, ID_SEQ_WIDTH_EDIT, &seq_width.to_string());
+        set_checked(window, ID_PAD_ENABLE_CHECK, *pad_enabled);
         set_checked(window, ID_PAD_AUTO_CHECK, *pad_auto);
         set_control_text(window, ID_PAD_WIDTH_EDIT, &pad_width.to_string());
         select_radio(
@@ -2244,26 +2196,23 @@ impl DialogState {
         enable_control(window, ID_PRESET_DELETE, can_delete);
     }
 
-    /// 選択中の操作に応じてパラメーター行を出し分け、意味を持たない欄を無効化する。
-    ///
-    /// `ShowWindow` と文言差し替えは操作が変わったときだけ行う（入力 1 文字ごとに走る
-    /// 経路なので、変化が無いのに全コントロールへメッセージを撒かない）。
-    fn apply_op_visibility(&mut self, window: HWND) {
-        let op = self.inputs.op;
-        if self.shown_op != Some(op) {
-            for other in ALL_OPERATIONS {
-                show_controls(window, op_control_ids(other), other == op);
-            }
-            set_control_text(window, ID_EXT_CHECK, &ext_check_label(op));
-            self.shown_op = Some(op);
+    /// 拡張子チェックの文言を入力に合わせる。直近に出した文言から変わったときだけ差し替える。
+    fn apply_ext_label(&mut self, window: HWND) {
+        let label = ext_check_label(&self.inputs);
+        if label != self.shown_ext_label {
+            set_control_text(window, ID_EXT_CHECK, &label);
+            self.shown_ext_label = label;
         }
-        // 自動桁揃えの間は固定桁数を使わない。「n 番目」の値も対象が Nth のときだけ効く。
-        enable_control(window, ID_PAD_WIDTH_EDIT, !self.inputs.pad_auto);
-        enable_control(
-            window,
-            ID_PAD_NTH_EDIT,
-            matches!(self.inputs.pad_target, NumberTarget::Nth(_)),
-        );
+    }
+
+    /// 桁揃えの段が無効の間、従属するコントロールを無効化する（#1386）。有効でも、自動の間は
+    /// 固定桁数を、対象が「n 番目」でない間は n の欄を使わない（判定は [`pad_control_enabled`]）。
+    ///
+    /// 入力 1 文字ごとに走る経路だが、`EnableWindow` は状態が変わらなければ何もしない。
+    fn apply_pad_enabled(&self, window: HWND) {
+        for &ctrl_id in PAD_STAGE_IDS {
+            enable_control(window, ctrl_id, pad_control_enabled(&self.inputs, ctrl_id));
+        }
     }
 
     /// 現在の入力からプランを算出し直す。
@@ -2272,18 +2221,33 @@ impl DialogState {
     /// 済ませ、I/O を伴わないようにする（入力のたびに走るため）。集合を作れなかったときのみ
     /// `fs.exists` へ落とす。
     ///
-    /// パターンが不正（正規表現モードで構文エラー）なら、プランを空にして
-    /// [`pattern_error`](Self::pattern_error) を立てる。入力途中は不正な状態を通るのが普通なので
-    /// ダイアログは出さず、サマリ欄の表示と実行ボタンの無効化だけで知らせる（#936）。
+    /// パターンやトークンが不正（正規表現モードで構文エラー、`{counter:+}` など）なら、プランを
+    /// 空にして [`pattern_error`](Self::pattern_error) を立てる。入力途中は不正な状態を通るのが
+    /// 普通なのでダイアログは出さず、サマリ欄の表示と実行ボタンの無効化だけで知らせる（#936）。
     ///
     /// メタデータトークンの値は [`scan`](Self::scan) から引く。読み終えるまでは `Pending` で、
-    /// プランは実行不可になる（#2573）。
+    /// プランは実行不可になる（#2573）。引き当て口（[`lookup_at`]）は、ルールの構築（自動桁揃えが
+    /// 中間名を見る）と [`build_plan`] で同じものを使う。日時を読み終えていない結果を
+    /// `Pending` とみなすかだけはルール次第（[`RenameRule::needs_fs_times`]）で、ルールは引き当て口が
+    /// 無いと組めないので、前回の値で組んでみて食い違えば確定した値で組み直す。
     fn recompute(&mut self) {
-        let rule = match self.inputs.build_rule(&self.items, self.scope) {
-            Ok(rule) => {
-                self.pattern_error = None;
-                rule
-            }
+        let names = &self.folder_names;
+        let scan = &self.scan;
+        let build = |needs_times: bool| {
+            self.inputs.build_rule(&self.items, self.scope, &|i| {
+                lookup_at(names, scan, needs_times, i)
+            })
+        };
+        let mut needs_times = self.rule_needs_times;
+        let mut built = build(needs_times);
+        if let Ok(rule) = &built
+            && rule.needs_fs_times() != needs_times
+        {
+            needs_times = rule.needs_fs_times();
+            built = build(needs_times);
+        }
+        let rule = match built {
+            Ok(rule) => rule,
             Err(error) => {
                 self.pattern_error = Some(error);
                 self.rule_needs_scan = false;
@@ -2292,29 +2256,18 @@ impl DialogState {
                 return;
             }
         };
+        self.pattern_error = None;
         self.rule_needs_scan = rule.needs_scan();
-        self.rule_needs_times = rule.needs_fs_times();
+        self.rule_needs_times = needs_times;
         let case = self.case;
         let fs = self.fs.as_ref();
-        let scan = &self.scan;
-        let needs_times = self.rule_needs_times;
-        let names = &self.folder_names;
         self.plan = build_plan(
             &self.items,
-            rule.as_ref(),
+            &rule,
             self.scope,
             case,
             |p| self.existing.exists(fs, case, p),
-            &|i| TokenLookup {
-                names: names
-                    .get(i)
-                    .map(|(parent, grandparent)| PathNames {
-                        parent: parent.as_deref(),
-                        grandparent: grandparent.as_deref(),
-                    })
-                    .unwrap_or_default(),
-                scanned: scan_lookup(scan, i, needs_times),
-            },
+            &|i| lookup_at(names, scan, needs_times, i),
         );
     }
 
@@ -2359,13 +2312,13 @@ impl DialogState {
         self.refresh_preview(window);
     }
 
-    /// 挿入ボタンを押したときの処理。トークン一覧から選ばせ、挿入先の欄へ差し込む。
+    /// 挿入ボタンを押したときの処理。トークン一覧から選ばせ、そのボタンの行の欄へ差し込む
+    /// （入れ先は [`meta_button_target`]）。
     ///
     /// 差し込みで `EN_CHANGE` が同期で届くが、ここは状態を借りているフレームの中なので無視される。
     /// プレビューは自分で取り直す。
     fn on_insert_metadata(&mut self, window: HWND, button_id: i32) {
-        self.read_inputs(window);
-        let Some(target) = insert_target(self.inputs.op, self.last_token_edit) else {
+        let Some(target) = meta_button_target(button_id) else {
             return;
         };
         let token = pick_token(window, button_id);
@@ -2439,10 +2392,11 @@ impl DialogState {
         can_execute_state(self.pattern_error.as_ref(), &self.plan)
     }
 
-    /// コントロールを読み直し、表示切替とプレビュー再描画までを一括で行う。
+    /// コントロールを読み直し、有効/無効の反映とプレビュー再描画までを一括で行う。
     fn refresh_preview(&mut self, window: HWND) {
         self.read_inputs(window);
-        self.apply_op_visibility(window);
+        self.apply_pad_enabled(window);
+        self.apply_ext_label(window);
         self.recompute();
         self.start_scan_if_needed(window);
         self.refresh_list(window);
@@ -2543,12 +2497,9 @@ impl DialogState {
             v if EDIT_IDS.contains(&v) => {
                 if code == EN_CHANGE {
                     self.refresh_preview(window);
-                } else if code == EN_SETFOCUS && token_edit_ids_contain(v) {
-                    // 挿入ボタンがトークンを差し込む欄（最後にフォーカスがあった欄）を覚える。
-                    self.last_token_edit = Some(v);
                 }
             }
-            // メタデータトークンの挿入ボタン（#2573）。
+            // トークンの挿入ボタン（#2573 / #1386）。
             v if META_BUTTON_IDS.contains(&v) => {
                 if code == BN_CLICKED {
                     self.on_insert_metadata(window, v);
@@ -2669,12 +2620,12 @@ impl BatchRenameDialog {
         let state = Rc::new(RefCell::new(DialogState {
             items,
             folder_names,
+            shown_ext_label: String::new(),
             fs,
             case,
             existing,
             inputs: RuleInputs::default(),
             scope: ExtensionScope::Stem,
-            shown_op: None,
             pattern_error: None,
             rule_needs_scan: false,
             rule_needs_times: false,
@@ -2682,7 +2633,6 @@ impl BatchRenameDialog {
             scan_slot: ScanSlot::default(),
             scan_cancel: CancelOnDrop(Arc::new(AtomicBool::new(false))),
             metadata_resolver,
-            last_token_edit: None,
             plan: RenamePlan::default(),
             result: None,
             presets: sanitize_presets(presets),
@@ -2984,37 +2934,25 @@ mod tests {
         assert!(!can_execute_state(Some(&err), &plan));
     }
 
-    /// 操作・検索モード・桁揃え対象とラジオのコントロール ID が 1 対 1 に対応する。
+    /// 検索モード・桁揃え対象・大文字小文字とラジオのコントロール ID が 1 対 1 に対応する。
     /// 対応が崩れると切り替えてもプレビューが変わらない（無言の不一致）。
     #[test]
     fn radio_ctrl_ids_are_distinct_per_variant() {
-        let op_ids: Vec<i32> = ALL_OPERATIONS.into_iter().map(op_ctrl_id).collect();
-        let mode_ids: Vec<i32> = [SearchMode::Fixed, SearchMode::Wildcard, SearchMode::Regex]
+        let mode_ids: Vec<i32> = ALL_SEARCH_MODES.into_iter().map(mode_ctrl_id).collect();
+        let target_ids: Vec<i32> = ALL_PAD_TARGETS
             .into_iter()
-            .map(mode_ctrl_id)
+            .map(pad_target_ctrl_id)
             .collect();
-        let target_ids: Vec<i32> = [
-            NumberTarget::All,
-            NumberTarget::First,
-            NumberTarget::Last,
-            NumberTarget::Nth(1),
-        ]
-        .into_iter()
-        .map(pad_target_ctrl_id)
-        .collect();
-        let case_ids: Vec<i32> = [CaseMode::Upper, CaseMode::Lower, CaseMode::Title]
+        let case_ids: Vec<i32> = ALL_CASE_CHOICES
             .into_iter()
             .map(case_mode_ctrl_id)
             .collect();
-        for ids in [&op_ids, &mode_ids, &target_ids, &case_ids] {
+        for ids in [&mode_ids, &target_ids, &case_ids] {
             let unique: HashSet<i32> = ids.iter().copied().collect();
             assert_eq!(unique.len(), ids.len(), "{ids:?} に重複がある");
         }
-        // 4 つのラジオ群が互いに混ざらないこと。
+        // 3 つのラジオ群が互いに混ざらないこと。
         for (a, b) in [
-            (&op_ids, &mode_ids),
-            (&op_ids, &target_ids),
-            (&op_ids, &case_ids),
             (&mode_ids, &target_ids),
             (&mode_ids, &case_ids),
             (&target_ids, &case_ids),
@@ -3055,15 +2993,13 @@ mod tests {
     /// 通過した状態で英語の `Regular expression(&E)` が切れていた（#936）。
     #[test]
     fn added_rows_fit_within_dialog_width() {
-        let rows: [&[(i32, i32)]; 10] = [
+        let rows: [&[(i32, i32)]; 8] = [
             &PRESET_SLOTS,
-            &OP_RADIOS,
             &MODE_RADIOS,
             &CASE_MODE_RADIOS,
             &CHECK_COLUMNS,
-            &REPLACE_ROW2_SLOTS,
-            &SEQ_ROW1_SLOTS,
-            &SEQ_ROW2_SLOTS,
+            &META_ROW_SLOTS,
+            &COUNTER_SLOTS,
             &PAD_ROW1_SLOTS,
             &PAD_ROW2_SLOTS,
         ];
@@ -3115,34 +3051,48 @@ mod tests {
         assert_eq!(FIELD_X + FIELD_W, DIALOG_CLIENT_WIDTH - MARGIN_H);
     }
 
-    /// 操作ごとの表示 ID 群は互いに重ならない（表示/非表示が打ち消し合わない）。
+    /// 桁揃えの従属コントロールの有効/無効（#1386）。段が無効の間は全部無効、有効なら
+    /// 自動の間だけ固定桁数欄が、対象が「n 番目」の間だけ n の欄が使える。
+    ///
+    /// 落ちる条件: 段の無効が従属コントロールへ及ばない／自動・n 番目の規則が崩れる／
+    /// 段の有効チェック自身が従属側に入っていて、一度外すと入れ直せなくなる。
     #[test]
-    fn operation_control_groups_are_disjoint() {
-        for (i, &a) in ALL_OPERATIONS.iter().enumerate() {
-            for &b in &ALL_OPERATIONS[i + 1..] {
-                assert!(
-                    op_control_ids(a)
-                        .iter()
-                        .all(|v| !op_control_ids(b).contains(v)),
-                    "{a:?} と {b:?} の表示 ID 群が重なる"
-                );
+    fn pad_controls_follow_enable_auto_and_target() {
+        let inputs = |pad_enabled, pad_auto, pad_target| RuleInputs {
+            pad_enabled,
+            pad_auto,
+            pad_target,
+            ..RuleInputs::default()
+        };
+        assert!(!PAD_STAGE_IDS.contains(&ID_PAD_ENABLE_CHECK));
+        for pad_auto in [true, false] {
+            for target in ALL_PAD_TARGETS {
+                let off = inputs(false, pad_auto, target);
+                for &ctrl_id in PAD_STAGE_IDS {
+                    assert!(
+                        !pad_control_enabled(&off, ctrl_id),
+                        "段が無効なのに {ctrl_id} が使える"
+                    );
+                }
             }
         }
-    }
-
-    /// 全ての操作にパラメーターの表示 ID 群が対応していること。対応が漏れると、その操作を
-    /// 選んだときに前の操作のパラメーターが出たままになる。
-    #[test]
-    fn every_operation_has_a_control_group() {
-        for op in ALL_OPERATIONS {
-            let ids = op_control_ids(op);
-            assert!(!ids.is_empty(), "{op:?} の表示 ID 群が空");
-            // 操作ラジオ自体は常時表示なので、パラメーター群に混ざっていてはいけない。
-            assert!(
-                !ids.contains(&op_ctrl_id(op)),
-                "{op:?} の操作ラジオがパラメーター群に入っている"
-            );
+        let on_auto_all = inputs(true, true, NumberTarget::All);
+        for &ctrl_id in PAD_STAGE_IDS {
+            let expected = ctrl_id != ID_PAD_WIDTH_EDIT && ctrl_id != ID_PAD_NTH_EDIT;
+            assert_eq!(pad_control_enabled(&on_auto_all, ctrl_id), expected);
         }
+        assert!(pad_control_enabled(
+            &inputs(true, false, NumberTarget::All),
+            ID_PAD_WIDTH_EDIT
+        ));
+        assert!(pad_control_enabled(
+            &inputs(true, true, NumberTarget::Nth(3)),
+            ID_PAD_NTH_EDIT
+        ));
+        assert!(!pad_control_enabled(
+            &inputs(true, true, NumberTarget::Last),
+            ID_PAD_NTH_EDIT
+        ));
     }
 
     /// ListView の列幅が枠と縦スクロールバーのぶんを残していること。食い潰すと、行が
@@ -3160,15 +3110,12 @@ mod tests {
     /// フォント適用漏れを防ぐため、全コントロールが `ALL_CONTROL_IDS` に載っていること。
     #[test]
     fn all_control_ids_cover_every_group() {
-        for id_val in REPLACE_IDS
+        for id_val in PAD_STAGE_IDS
             .iter()
-            .chain(SEQ_IDS)
-            .chain(PAD_IDS)
-            .chain(CASE_IDS)
+            .chain(META_BUTTON_IDS)
             .chain(TOGGLE_IDS)
             .chain(EDIT_IDS)
             .chain(PRESET_IDS)
-            .chain(OP_RADIO_IDS)
             .chain(MODE_RADIO_IDS)
             .chain(CASE_MODE_RADIO_IDS)
             .chain(PAD_TARGET_RADIO_IDS)
@@ -3188,18 +3135,17 @@ mod tests {
     /// 逆に群に余計な ID が混ざれば、関係の無いコントロールのチェックを消して回る。
     #[test]
     fn radio_groups_match_ctrl_id_mapping() {
-        let cases: [(&[i32], Vec<i32>); 4] = [
-            (
-                OP_RADIO_IDS,
-                ALL_OPERATIONS.into_iter().map(op_ctrl_id).collect(),
-            ),
+        let cases: [(&[i32], Vec<i32>); 3] = [
             (
                 MODE_RADIO_IDS,
                 ALL_SEARCH_MODES.into_iter().map(mode_ctrl_id).collect(),
             ),
             (
                 CASE_MODE_RADIO_IDS,
-                ALL_CASE_MODES.into_iter().map(case_mode_ctrl_id).collect(),
+                ALL_CASE_CHOICES
+                    .into_iter()
+                    .map(case_mode_ctrl_id)
+                    .collect(),
             ),
             (
                 PAD_TARGET_RADIO_IDS,
@@ -3229,10 +3175,10 @@ mod tests {
     #[test]
     fn token_menu_items_parse_as_tokens() {
         let menu = token_menu();
-        assert_eq!(menu.len(), 14);
+        assert_eq!(menu.len(), 19);
         for (label, token) in &menu {
             assert!(!label.is_empty(), "{token} の表示名が空");
-            let template = RenameTemplate::parse(token)
+            let template = crate::application::rename_tokens::RenameTemplate::parse(token)
                 .unwrap_or_else(|e| panic!("{token} が解析できない: {e}"));
             assert!(
                 template.has_tokens(),
@@ -3245,6 +3191,10 @@ mod tests {
         assert_eq!(labels.len(), menu.len(), "表示名が重複している");
         // 撮影日時の年月日_時分は、書式つきの形で差し込む。
         assert!(menu.iter().any(|(_, t)| *t == "{taken:%Y-%m-%d_%H%M}"));
+        // 項目そのもの（#1386）。
+        for t in ["{name}", "{name:1..8}", "{ext}", "{counter}", "{counter:x}"] {
+            assert!(menu.iter().any(|(_, m)| *m == t), "{t} がメニューに無い");
+        }
         // 日時と所在（#1370）。
         for t in [
             "{created}",
@@ -3258,77 +3208,102 @@ mod tests {
         }
     }
 
-    /// 挿入ボタンは置換・連番だけに属し、群は互いに素で、ボタン群の写像と一致する。
     #[test]
-    fn meta_buttons_belong_to_replace_and_sequence_only() {
-        assert!(REPLACE_IDS.contains(&ID_REPLACE_META_BUTTON));
-        assert!(SEQ_IDS.contains(&ID_SEQ_META_BUTTON));
-        for op in [Operation::Pad, Operation::Case] {
-            assert!(
-                !op_control_ids(op)
-                    .iter()
-                    .any(|id| META_BUTTON_IDS.contains(id)),
-                "{op:?} に挿入ボタンが載っている"
-            );
+    fn ext_check_label_warns_when_template_drops_name() {
+        crate::tests::i18n::init_i18n();
+        let label = |template: &str| {
+            ext_check_label(&RuleInputs {
+                template: template.to_string(),
+                ..RuleInputs::default()
+            })
+        };
+        let replace = crate::fl!("batch-rename-replace-extension");
+        let include = crate::fl!("batch-rename-include-extension");
+        assert_ne!(replace, include);
+        for t in ["{counter}", "photo_{counter}"] {
+            assert_eq!(label(t), replace, "{t}");
         }
-        let in_groups: HashSet<i32> = ALL_OPERATIONS
-            .into_iter()
-            .flat_map(|op| op_control_ids(op).iter().copied())
-            .filter(|id| META_BUTTON_IDS.contains(id))
+        for t in [
+            "{name}",
+            "",
+            "{counter}_{name}",
+            "{counter}{ext}",
+            "{counter:+}",
+        ] {
+            assert_eq!(label(t), include, "{t}");
+        }
+    }
+
+    /// 名前行・置換行の差し込みボタンのアクセスキーが互いに、またダイアログの他のアクセスキー
+    /// （検索モード 3 つ・実行）とも重ならない（現在の言語で見る）。
+    #[test]
+    fn meta_button_access_keys_do_not_collide() {
+        crate::tests::i18n::init_i18n();
+        let key = |text: String| {
+            let at = text
+                .find('&')
+                .unwrap_or_else(|| panic!("{text} にアクセスキーが無い"));
+            text[at + 1..]
+                .chars()
+                .next()
+                .unwrap()
+                .to_lowercase()
+                .to_string()
+        };
+        let keys = [
+            key(crate::fl!("batch-rename-insert-metadata-name")),
+            key(crate::fl!("batch-rename-insert-metadata")),
+            key(crate::fl!("batch-rename-mode-fixed")),
+            key(crate::fl!("batch-rename-mode-wildcard")),
+            key(crate::fl!("batch-rename-mode-regex")),
+            key(crate::fl!("batch-rename-execute")),
+        ];
+        let unique: HashSet<&String> = keys.iter().collect();
+        assert_eq!(unique.len(), keys.len(), "アクセスキーが重複: {keys:?}");
+    }
+
+    /// 差し込みボタンは**自分の行の欄**へ入れる（名前行 → 名前欄、置換行 → 置換欄）。
+    ///
+    /// 落ちる条件: ボタンと欄の対応が入れ替わる・検索欄など差し込み対象でない欄へ入る／
+    /// 対応を持たないボタンが `META_BUTTON_IDS` に載っている／入れ先が入力欄の一覧
+    /// （`EN_CHANGE` でプレビューが更新される欄）に無い。
+    #[test]
+    fn meta_buttons_insert_into_own_row() {
+        assert_eq!(meta_button_target(ID_NAME_META_BUTTON), Some(ID_NAME_EDIT));
+        assert_eq!(
+            meta_button_target(ID_REPLACE_META_BUTTON),
+            Some(ID_REPLACE_EDIT)
+        );
+        assert_eq!(meta_button_target(ID_SEARCH_EDIT), None);
+        let targets: Vec<i32> = META_BUTTON_IDS
+            .iter()
+            .map(|&button| {
+                meta_button_target(button)
+                    .unwrap_or_else(|| panic!("ボタン {button} の入れ先が無い"))
+            })
             .collect();
-        assert_eq!(in_groups, META_BUTTON_IDS.iter().copied().collect());
-    }
-
-    /// 挿入先: 最後にフォーカスがあった欄を優先し、今の操作で差し込めない欄は使わない。
-    #[test]
-    fn insert_target_follows_last_focused_edit() {
-        assert_eq!(
-            insert_target(Operation::Replace, None),
-            Some(ID_REPLACE_EDIT)
-        );
-        assert_eq!(
-            insert_target(Operation::Sequence, None),
-            Some(ID_SEQ_PREFIX_EDIT)
-        );
-        assert_eq!(
-            insert_target(Operation::Sequence, Some(ID_SEQ_SUFFIX_EDIT)),
-            Some(ID_SEQ_SUFFIX_EDIT)
-        );
-        // 連番の後置きに居たあと置換へ切り替えたら、置換文字列欄へ（後置き欄は隠れている）。
-        assert_eq!(
-            insert_target(Operation::Replace, Some(ID_SEQ_SUFFIX_EDIT)),
-            Some(ID_REPLACE_EDIT)
-        );
-        assert_eq!(insert_target(Operation::Case, Some(ID_REPLACE_EDIT)), None);
-        // 挿入先になる欄は、`EN_SETFOCUS` を拾う入力欄の中にある。
-        for id in [ID_REPLACE_EDIT, ID_SEQ_PREFIX_EDIT, ID_SEQ_SUFFIX_EDIT] {
-            assert!(EDIT_IDS.contains(&id) && token_edit_ids_contain(id));
+        for target in &targets {
+            assert!(EDIT_IDS.contains(target), "{target} が入力欄の一覧に無い");
         }
-        assert!(!token_edit_ids_contain(ID_SEARCH_EDIT));
+        let unique: HashSet<i32> = targets.iter().copied().collect();
+        assert_eq!(unique.len(), targets.len(), "2 つのボタンが同じ欄へ入る");
     }
 
-    /// 書式エラーは正規表現エラーと区別され、置換文字列・前置き・後置きのどれからも拾える。
+    /// 書式エラーは正規表現エラーと区別され、名前テンプレート・置換文字列のどちらからも拾える。
     #[test]
     fn invalid_date_format_is_reported_as_such() {
         let bad = "{taken:%Q}";
+        let template = RuleInputs {
+            template: bad.to_string(),
+            ..RuleInputs::default()
+        };
         let replace = RuleInputs {
-            op: Operation::Replace,
             search: "a".to_string(),
             replace: bad.to_string(),
             ..RuleInputs::default()
         };
-        let prefix = RuleInputs {
-            op: Operation::Sequence,
-            seq_prefix: bad.to_string(),
-            ..RuleInputs::default()
-        };
-        let suffix = RuleInputs {
-            op: Operation::Sequence,
-            seq_suffix: bad.to_string(),
-            ..RuleInputs::default()
-        };
-        for inputs in [replace, prefix, suffix] {
-            match inputs.build_rule(&items(&["a.txt"]), ExtensionScope::Stem) {
+        for inputs in [template, replace] {
+            match build(&inputs, &["a.txt"], ExtensionScope::Stem) {
                 Err(RuleError::InvalidDateFormat(fmt)) => assert_eq!(fmt, "%Q"),
                 Err(other) => panic!("書式エラーが {other:?} になった"),
                 Ok(_) => panic!("不正な書式がエラーにならなかった"),
@@ -3338,6 +3313,43 @@ mod tests {
         let a = RuleError::InvalidDateFormat("%Q".to_string()).summary();
         let b = RuleError::Pattern("%Q".to_string()).summary();
         assert_ne!(a, b);
+    }
+
+    /// `{counter}` / `{name}` の指定エラーは専用の種類で報告され、文言も別（#1386）。
+    ///
+    /// 落ちる条件: 指定エラーが `Pattern`（検索パターンの文言）へ化ける／サマリが
+    /// `batch-rename-invalid-token` の文言にならない。置換文字列の中のトークンでも拾える。
+    #[test]
+    fn invalid_token_is_reported_as_such() {
+        crate::tests::i18n::init_i18n();
+        let bad = "{counter:+}";
+        let template = RuleInputs {
+            template: bad.to_string(),
+            ..RuleInputs::default()
+        };
+        let replace = RuleInputs {
+            search: "a".to_string(),
+            replace: bad.to_string(),
+            ..RuleInputs::default()
+        };
+        for inputs in [template, replace] {
+            match build(&inputs, &["a.txt"], ExtensionScope::Stem) {
+                Err(RuleError::InvalidToken(token)) => assert_eq!(token, bad),
+                Err(other) => panic!("指定エラーが {other:?} になった"),
+                Ok(_) => panic!("不正なトークンがエラーにならなかった"),
+            }
+        }
+        let summary = RuleError::InvalidToken(bad.to_string()).summary();
+        assert_eq!(
+            summary,
+            crate::fl!("batch-rename-invalid-token", token = bad)
+        );
+        assert!(summary.contains(bad));
+        assert_ne!(summary, RuleError::Pattern(bad.to_string()).summary());
+        assert_ne!(
+            summary,
+            RuleError::InvalidDateFormat(bad.to_string()).summary()
+        );
     }
 
     /// 読み取りの開始は、トークンを使うルールになった最初の 1 回だけ。
@@ -3705,35 +3717,64 @@ mod tests {
         assert_eq!(parse_bounded("abc", 3, 12), 3);
     }
 
-    // ---- 操作ごとのルール構築（#937） ----
+    // ---- 合成ルールの構築（#937 / #1386） ----
+
+    /// 値の引き当てが無い（トークンは項目そのものだけ）条件で、合成ルールを組む。
+    fn build(
+        inputs: &RuleInputs,
+        names: &[&str],
+        scope: ExtensionScope,
+    ) -> Result<ComposedRule, RuleError> {
+        inputs.build_rule(&items(names), scope, &|_| TokenLookup::EMPTY)
+    }
+
+    /// 合成ルールを `build_plan` まで通した、項目ごとの新しい名前（拡張子込み）。
+    fn new_names(inputs: &RuleInputs, names: &[&str], scope: ExtensionScope) -> Vec<String> {
+        plan_for(inputs, names, scope)
+            .entries
+            .into_iter()
+            .map(|e| e.new_name)
+            .collect()
+    }
+
+    fn plan_for(inputs: &RuleInputs, names: &[&str], scope: ExtensionScope) -> RenamePlan {
+        let items = items(names);
+        let rule = inputs
+            .build_rule(&items, scope, &|_| TokenLookup::EMPTY)
+            .expect("valid rule");
+        build_plan(
+            &items,
+            &rule,
+            scope,
+            NameEquivalence::IgnoreCase,
+            |_| false,
+            &|_| TokenLookup::EMPTY,
+        )
+    }
 
     #[test]
     fn build_rule_replace_uses_search_mode() {
-        // 置換操作では #936 の検索モードがそのまま効く。
+        // 置換の段では #936 の検索モードがそのまま効く。
         let inputs = RuleInputs {
-            op: Operation::Replace,
             mode: SearchMode::Wildcard,
             search: "img*".to_string(),
             replace: "photo*".to_string(),
             ..RuleInputs::default()
         };
-        let rule = inputs
-            .build_rule(&items(&["img1.txt"]), ExtensionScope::Stem)
-            .expect("valid pattern");
+        let rule = build(&inputs, &["img1.txt"], ExtensionScope::Stem).expect("valid pattern");
         assert_eq!(rule.apply("img1", 0), "photo1");
     }
 
-    /// 不正な正規表現は置換操作でのみ起こり、メッセージとして返る。
+    /// 不正な正規表現はメッセージとして返る。
     #[test]
     fn build_rule_reports_invalid_regex() {
         let inputs = RuleInputs {
-            op: Operation::Replace,
             mode: SearchMode::Regex,
             search: "(".to_string(),
             ..RuleInputs::default()
         };
-        // `Box<dyn RenameRule>` は `Debug` ではないので `expect_err` は使えない。
-        match inputs.build_rule(&items(&["a.txt"]), ExtensionScope::Stem) {
+        // `ComposedRule` は `Debug` ではないので `expect_err` は使えない。
+        match build(&inputs, &["a.txt"], ExtensionScope::Stem) {
             Ok(_) => panic!("不正な正規表現がエラーにならなかった"),
             Err(RuleError::Pattern(message)) => {
                 assert!(!message.is_empty(), "エラーメッセージが空")
@@ -3742,124 +3783,194 @@ mod tests {
         }
     }
 
-    /// 置換以外の操作は検索パターンを見ないので、不正な正規表現が残っていても失敗しない。
-    #[test]
-    fn build_rule_ignores_pattern_for_non_replace_operations() {
-        for op in ALL_OPERATIONS
-            .into_iter()
-            .filter(|&op| op != Operation::Replace)
-        {
-            let inputs = RuleInputs {
-                op,
-                mode: SearchMode::Regex,
-                search: "(".to_string(),
-                ..RuleInputs::default()
-            };
-            assert!(
-                inputs
-                    .build_rule(&items(&["a1.txt"]), ExtensionScope::Stem)
-                    .is_ok(),
-                "{op:?} がパターンエラーで失敗した"
-            );
-        }
-    }
-
+    /// 連番は名前テンプレートの `{counter}` で付き、連番の行の既定値（開始・増分・桁数）が効く。
     #[test]
     fn build_rule_sequence_composes_number() {
         let inputs = RuleInputs {
-            op: Operation::Sequence,
-            seq_prefix: "photo_".to_string(),
+            template: "photo_{counter}".to_string(),
             seq_start: 1,
             seq_step: 1,
             seq_width: 3,
             ..RuleInputs::default()
         };
-        let rule = inputs
-            .build_rule(&items(&["a.jpg", "b.jpg"]), ExtensionScope::Stem)
-            .expect("no pattern");
-        assert_eq!(rule.apply("a", 0), "photo_001");
-        assert_eq!(rule.apply("b", 1), "photo_002");
+        assert_eq!(
+            new_names(&inputs, &["a.jpg", "b.jpg"], ExtensionScope::Stem),
+            ["photo_001.jpg", "photo_002.jpg"]
+        );
+        let stepped = RuleInputs {
+            seq_start: 10,
+            seq_step: 5,
+            seq_width: 1,
+            ..inputs
+        };
+        assert_eq!(
+            new_names(&stepped, &["a.jpg", "b.jpg"], ExtensionScope::Stem),
+            ["photo_10.jpg", "photo_15.jpg"]
+        );
+    }
+
+    /// 各段は固定順で**同時に**掛かる: 名前テンプレート → 置換 → 桁揃え → 大文字小文字。
+    ///
+    /// 落ちる条件: 段が排他になる／順が入れ替わる（置換が名前テンプレートの結果を見ない、
+    /// 桁揃えが置換の結果を見ない、大文字小文字が最後でない）。
+    #[test]
+    fn build_rule_applies_all_stages_in_fixed_order() {
+        let inputs = RuleInputs {
+            template: "{name}_x{counter}".to_string(),
+            seq_width: 1,
+            search: "x".to_string(),
+            replace: "y".to_string(),
+            pad_enabled: true,
+            pad_auto: false,
+            pad_width: 3,
+            pad_target: NumberTarget::Last,
+            case_mode: Some(CaseMode::Upper),
+            ..RuleInputs::default()
+        };
+        // a → a_x1（テンプレート）→ a_y1（置換）→ a_y001（桁揃え。最後の数値）→ A_Y001（大文字）。
+        assert_eq!(
+            new_names(&inputs, &["a.txt"], ExtensionScope::Stem),
+            ["A_Y001.txt"]
+        );
     }
 
     #[test]
     fn build_rule_pad_auto_uses_batch_max_width() {
         // 自動: img1 / img10 のバッチなので幅 2 が選ばれる。
         let inputs = RuleInputs {
-            op: Operation::Pad,
+            pad_enabled: true,
             pad_auto: true,
             pad_width: 5, // 自動が有効な間は無視される
             pad_target: NumberTarget::All,
             ..RuleInputs::default()
         };
-        let rule = inputs
-            .build_rule(&items(&["img1.jpg", "img10.jpg"]), ExtensionScope::Stem)
-            .expect("no pattern");
+        let rule =
+            build(&inputs, &["img1.jpg", "img10.jpg"], ExtensionScope::Stem).expect("no pattern");
         assert_eq!(rule.apply("img1", 0), "img01");
+    }
+
+    /// 自動の桁揃えは、名前テンプレートを掛けた後の名前から幅を決める（#1386）。
+    ///
+    /// 落ちる条件: 桁揃えの幅を元の名前から決めてしまう（連番が増やした桁を見落とす）。
+    #[test]
+    fn build_rule_pad_auto_sees_template_output() {
+        let inputs = RuleInputs {
+            template: "{counter}".to_string(),
+            seq_start: 9,
+            seq_width: 0,
+            pad_enabled: true,
+            pad_auto: true,
+            pad_target: NumberTarget::All,
+            ..RuleInputs::default()
+        };
+        // 元の名前（a / b）に数値は無いが、テンプレートの後は 9 / 10 なので幅は 2。
+        assert_eq!(
+            new_names(&inputs, &["a.txt", "b.txt"], ExtensionScope::Stem),
+            ["09.txt", "10.txt"]
+        );
     }
 
     #[test]
     fn build_rule_pad_manual_uses_specified_width() {
         let inputs = RuleInputs {
-            op: Operation::Pad,
+            pad_enabled: true,
             pad_auto: false,
             pad_width: 4,
             pad_target: NumberTarget::All,
             ..RuleInputs::default()
         };
-        let rule = inputs
-            .build_rule(&items(&["img1.jpg", "img10.jpg"]), ExtensionScope::Stem)
-            .expect("no pattern");
+        let rule =
+            build(&inputs, &["img1.jpg", "img10.jpg"], ExtensionScope::Stem).expect("no pattern");
         assert_eq!(rule.apply("img1", 0), "img0001");
     }
 
     #[test]
     fn build_rule_pad_honors_target() {
         let inputs = RuleInputs {
-            op: Operation::Pad,
+            pad_enabled: true,
             pad_auto: false,
             pad_width: 3,
             pad_target: NumberTarget::Last,
             ..RuleInputs::default()
         };
-        let rule = inputs
-            .build_rule(&items(&["a1b2.txt"]), ExtensionScope::Stem)
-            .expect("no pattern");
+        let rule = build(&inputs, &["a1b2.txt"], ExtensionScope::Stem).expect("no pattern");
         assert_eq!(rule.apply("a1b2", 0), "a1b002");
     }
 
-    /// 大文字小文字変換は選んだ種類がそのままルールになる（#938）。
+    /// 桁揃えの段が無効なら、自動・固定桁数・対象を変えても名前は変わらない（#1386）。
+    ///
+    /// 落ちる条件: `pad_enabled` を見ずに桁揃えが掛かる。
+    #[test]
+    fn pad_disabled_ignores_pad_settings() {
+        let names = ["img1.jpg", "img10.jpg", "a1b2.txt"];
+        let base = new_names(&RuleInputs::default(), &names, ExtensionScope::Stem);
+        assert_eq!(base, names);
+        for pad_auto in [true, false] {
+            for pad_target in ALL_PAD_TARGETS {
+                let inputs = RuleInputs {
+                    pad_enabled: false,
+                    pad_auto,
+                    pad_width: 9,
+                    pad_target,
+                    ..RuleInputs::default()
+                };
+                assert_eq!(
+                    new_names(&inputs, &names, ExtensionScope::Stem),
+                    base,
+                    "auto={pad_auto} target={pad_target:?}"
+                );
+            }
+        }
+    }
+
+    /// 大文字小文字変換は選んだ種類がそのままルールになり、`None` は何も変えない（#938）。
     #[test]
     fn build_rule_case_applies_selected_mode() {
         let cases = [
-            (CaseMode::Upper, "MY FILE"),
-            (CaseMode::Lower, "my file"),
-            (CaseMode::Title, "My File"),
+            (Some(CaseMode::Upper), "MY FILE"),
+            (Some(CaseMode::Lower), "my file"),
+            (Some(CaseMode::Title), "My File"),
+            (None, "My fILE"),
         ];
         for (mode, expected) in cases {
             let inputs = RuleInputs {
-                op: Operation::Case,
                 case_mode: mode,
                 ..RuleInputs::default()
             };
-            let rule = inputs
-                .build_rule(&items(&["My fILE.txt"]), ExtensionScope::Stem)
-                .expect("no pattern");
+            let rule = build(&inputs, &["My fILE.txt"], ExtensionScope::Stem).expect("no pattern");
             assert_eq!(rule.apply("My fILE", 0), expected, "{mode:?}");
         }
     }
 
-    /// 既定値は「置換・無変換」。ダイアログを開いた直後に何も改名されない状態であること。
+    /// 既定の入力では全件が `Unchanged`。ダイアログを開いた直後に何も改名されない状態であること。
+    ///
+    /// 落ちる条件: 既定のどれかの段（名前テンプレート・置換・桁揃え・大文字小文字）が名前を変える。
     #[test]
-    fn default_inputs_are_identity_replace() {
-        let inputs = RuleInputs::default();
-        assert_eq!(inputs.op, Operation::Replace);
-        let rule = inputs
-            .build_rule(&items(&["a.txt"]), ExtensionScope::Stem)
-            .expect("no pattern");
-        assert_eq!(rule.apply("a", 0), "a");
+    fn default_inputs_are_identity() {
+        let names = [
+            "a.txt",
+            "Photo.JPG",
+            "README",
+            "archive.tar.gz",
+            "MiXeD.Name.Txt",
+            "img001.png",
+        ];
+        for scope in ALL_SCOPES {
+            let plan = plan_for(&RuleInputs::default(), &names, scope);
+            assert_eq!(plan.entries.len(), names.len());
+            for entry in &plan.entries {
+                assert_eq!(
+                    entry.status,
+                    EntryStatus::Unchanged,
+                    "{scope:?}: {} → {}",
+                    entry.old_name,
+                    entry.new_name
+                );
+            }
+        }
     }
 
-    // ---- 名前付きプリセット（#1452）----
+    // ---- 名前付きプリセット（#1452 / #1386）----
 
     /// 全ての選択肢が設定キーを往復する。
     ///
@@ -3869,9 +3980,6 @@ mod tests {
     /// 全バリアントを並べて往復を見る。
     #[test]
     fn preset_config_keys_round_trip() {
-        for op in ALL_OPERATIONS {
-            assert_eq!(op_from_config_key(op_config_key(op)), Some(op), "{op:?}");
-        }
         for mode in ALL_SEARCH_MODES {
             assert_eq!(
                 search_mode_from_config_key(search_mode_config_key(mode)),
@@ -3879,7 +3987,7 @@ mod tests {
                 "{mode:?}"
             );
         }
-        for mode in ALL_CASE_MODES {
+        for mode in ALL_CASE_CHOICES {
             assert_eq!(
                 case_mode_from_config_key(case_mode_config_key(mode)),
                 Some(mode),
@@ -3901,18 +4009,21 @@ mod tests {
                 "{target:?}"
             );
         }
+        // 「変更しない」は `"none"` で保存し、未知の綴りとは区別する。
+        assert_eq!(case_mode_config_key(None), "none");
+        assert_eq!(case_mode_from_config_key("none"), Some(None));
+        assert_eq!(case_mode_from_config_key("SHOUT"), None);
     }
 
     /// 選択肢のキーが互いにぶつかっていない（同じ綴りが 2 つの選択肢を指さない）。
     #[test]
     fn preset_config_keys_are_distinct_within_each_group() {
-        let groups: [Vec<&'static str>; 5] = [
-            ALL_OPERATIONS.into_iter().map(op_config_key).collect(),
+        let groups: [Vec<&'static str>; 4] = [
             ALL_SEARCH_MODES
                 .into_iter()
                 .map(search_mode_config_key)
                 .collect(),
-            ALL_CASE_MODES
+            ALL_CASE_CHOICES
                 .into_iter()
                 .map(case_mode_config_key)
                 .collect(),
@@ -3928,37 +4039,234 @@ mod tests {
         }
     }
 
-    /// 全操作ぶんの欄を埋めた入力一式が、保存 → 呼出でそのまま戻る。
+    /// 全フィールドを既定以外にした入力一式。
+    fn non_default_inputs() -> RuleInputs {
+        RuleInputs {
+            template: "{parent}_{name:1..4}_{counter}".to_string(),
+            search: "a(b".to_string(),
+            replace: "${1}x".to_string(),
+            mode: SearchMode::Regex,
+            ignore_case: true,
+            seq_start: 7,
+            seq_step: 3,
+            seq_width: 5,
+            pad_enabled: true,
+            pad_auto: false,
+            pad_width: 4,
+            pad_target: NumberTarget::Nth(9),
+            case_mode: Some(CaseMode::Title),
+        }
+    }
+
+    /// 全フィールドを埋めた入力一式が、保存 → 呼出でそのまま戻る（新形式）。
     ///
-    /// **操作ごとに関係する欄だけを比べない。** 利用者が操作を切り替えながら詰めた値はどれも
+    /// **段ごとに関係する欄だけを比べない。** 利用者が各段を切り替えながら詰めた値はどれも
     /// そのプリセットの中身で、呼び出したときに全部戻るのが期待どおりである。
+    /// 大文字小文字の「変更しない」と桁揃えの有効/無効も両方の値で往復させる。
     #[test]
-    fn preset_round_trips_all_inputs() {
-        for op in ALL_OPERATIONS {
-            let inputs = RuleInputs {
-                op,
-                search: "a(b".to_string(),
-                replace: "${1}x".to_string(),
-                mode: SearchMode::Regex,
-                ignore_case: true,
-                seq_prefix: "photo_".to_string(),
-                seq_suffix: "_raw".to_string(),
-                seq_start: 7,
-                seq_step: 3,
-                seq_width: 5,
-                pad_auto: false,
-                pad_width: 4,
-                pad_target: NumberTarget::Nth(9),
-                case_mode: CaseMode::Title,
-            };
-            for scope in ALL_SCOPES {
-                let preset = inputs.to_preset("p", scope);
-                assert_eq!(preset.name.as_deref(), Some("p"));
-                let (restored, restored_scope) = RuleInputs::from_preset(&preset);
-                assert_eq!(restored, inputs, "{op:?} / {scope:?}");
-                assert_eq!(restored_scope, scope, "{op:?}");
+    fn new_preset_round_trips_all_inputs() {
+        for case_mode in ALL_CASE_CHOICES {
+            for pad_enabled in [false, true] {
+                let inputs = RuleInputs {
+                    case_mode,
+                    pad_enabled,
+                    ..non_default_inputs()
+                };
+                for scope in ALL_SCOPES {
+                    let preset = inputs.to_preset("p", scope);
+                    assert_eq!(preset.name.as_deref(), Some("p"));
+                    let (restored, restored_scope) = RuleInputs::from_preset(&preset);
+                    assert_eq!(
+                        restored, inputs,
+                        "{case_mode:?} / {pad_enabled} / {scope:?}"
+                    );
+                    assert_eq!(restored_scope, scope);
+                }
             }
         }
+    }
+
+    /// 新形式の保存は旧形式のキーを書かず、`name_template` を書く。
+    ///
+    /// 落ちる条件: `operation` / `seq_prefix` / `seq_suffix` を書き戻す（読むと旧形式の読み替えが
+    /// 走って各段が排他になる）／`name_template` を書かない（旧形式として読まれる）。
+    #[test]
+    fn new_preset_omits_legacy_keys() {
+        let preset = non_default_inputs().to_preset("p", ExtensionScope::Stem);
+        assert_eq!(preset.operation, None);
+        assert_eq!(preset.seq_prefix, None);
+        assert_eq!(preset.seq_suffix, None);
+        assert_eq!(
+            preset.name_template.as_deref(),
+            Some("{parent}_{name:1..4}_{counter}")
+        );
+        // 空のテンプレートでも「有る」と書く（旧形式として読み替えさせない）。
+        let empty = RuleInputs {
+            template: String::new(),
+            ..RuleInputs::default()
+        };
+        assert_eq!(
+            empty.to_preset("p", ExtensionScope::Stem).name_template,
+            Some(String::new())
+        );
+    }
+
+    /// 大文字小文字の「変更しない」は `"none"` で保存され、読み戻すと `None` になる。
+    #[test]
+    fn case_none_round_trips() {
+        let inputs = RuleInputs {
+            case_mode: None,
+            ..non_default_inputs()
+        };
+        let preset = inputs.to_preset("p", ExtensionScope::Stem);
+        assert_eq!(preset.case_mode.as_deref(), Some("none"));
+        assert_eq!(RuleInputs::from_preset(&preset).0.case_mode, None);
+    }
+
+    /// 旧形式の登録（`name_template` 無し）。どの操作でも、他の操作のために保存されていた値が
+    /// 入っている状態にして、**選ばれていた操作の段だけ**が有効になることを見る。
+    fn legacy_preset(operation: &str) -> BatchRenamePresetConfig {
+        BatchRenamePresetConfig {
+            name: Some("old".to_string()),
+            operation: Some(operation.to_string()),
+            search: Some("x".to_string()),
+            replace: Some("y".to_string()),
+            search_mode: Some("fixed".to_string()),
+            seq_prefix: Some("photo_".to_string()),
+            seq_suffix: Some(String::new()),
+            seq_start: Some(1),
+            seq_step: Some(1),
+            seq_width: Some(3),
+            pad_auto: Some(false),
+            pad_width: Some(4),
+            pad_target: Some("all".to_string()),
+            case_mode: Some("lower".to_string()),
+            ..BatchRenamePresetConfig::default()
+        }
+    }
+
+    fn legacy_inputs(operation: &str) -> RuleInputs {
+        RuleInputs::from_preset(&legacy_preset(operation)).0
+    }
+
+    /// 旧形式の置換: 置換の段だけが有効。保存されていた桁揃えの幅・大文字小文字の種類は効かない。
+    #[test]
+    fn legacy_preset_replace_enables_only_replace() {
+        let inputs = legacy_inputs("replace");
+        assert_eq!(inputs.template, DEFAULT_NAME_TEMPLATE);
+        assert_eq!(inputs.search, "x");
+        assert_eq!(inputs.replace, "y");
+        assert!(!inputs.pad_enabled);
+        assert_eq!(inputs.case_mode, None);
+        // 小文字化も桁揃えも掛からず、x→y だけが起きる。
+        assert_eq!(
+            new_names(&inputs, &["Xx1.txt"], ExtensionScope::Stem),
+            ["Xy1.txt"]
+        );
+        // 操作の無い登録・未知の操作も置換として読む。
+        for preset in [
+            BatchRenamePresetConfig {
+                operation: None,
+                ..legacy_preset("replace")
+            },
+            legacy_preset("teleport"),
+        ] {
+            let (inputs, _) = RuleInputs::from_preset(&preset);
+            assert_eq!(inputs.template, DEFAULT_NAME_TEMPLATE);
+            assert_eq!(inputs.search, "x");
+            assert!(!inputs.pad_enabled && inputs.case_mode.is_none());
+        }
+    }
+
+    /// 旧形式の連番: `前置き + {counter} + 後置き` の名前テンプレートになり、保存されていた
+    /// 検索文字列・大文字小文字の種類は効かない。
+    #[test]
+    fn legacy_preset_sequence_becomes_counter_template() {
+        let inputs = legacy_inputs("sequence");
+        assert_eq!(inputs.template, "photo_{counter}");
+        assert_eq!(inputs.search, "");
+        assert!(!inputs.pad_enabled);
+        assert_eq!(inputs.case_mode, None);
+        assert_eq!(inputs.seq_width, 3);
+        // 検索 "x" も小文字化も掛からず、旧連番と同じ名前になる。
+        assert_eq!(
+            new_names(&inputs, &["IMG_x.JPG", "B.JPG"], ExtensionScope::Stem),
+            ["photo_001.JPG", "photo_002.JPG"]
+        );
+        // 後置きも合成される。
+        let preset = BatchRenamePresetConfig {
+            seq_suffix: Some("_raw".to_string()),
+            ..legacy_preset("sequence")
+        };
+        assert_eq!(
+            RuleInputs::from_preset(&preset).0.template,
+            "photo_{counter}_raw"
+        );
+        // 前置き・後置きが無ければ `{counter}` だけ。
+        let bare = BatchRenamePresetConfig {
+            seq_prefix: None,
+            seq_suffix: None,
+            ..legacy_preset("sequence")
+        };
+        assert_eq!(RuleInputs::from_preset(&bare).0.template, "{counter}");
+    }
+
+    /// 旧形式の桁揃え: 桁揃えの段だけが有効。保存されていた幅・対象はそのまま使い、検索文字列・
+    /// 大文字小文字の種類は効かない。
+    #[test]
+    fn legacy_preset_pad_enables_only_pad() {
+        let inputs = legacy_inputs("pad");
+        assert_eq!(inputs.template, DEFAULT_NAME_TEMPLATE);
+        assert_eq!(inputs.search, "");
+        assert!(inputs.pad_enabled);
+        assert!(!inputs.pad_auto);
+        assert_eq!(inputs.pad_width, 4);
+        assert_eq!(inputs.case_mode, None);
+        // x→y も小文字化も掛からず、桁だけが揃う。
+        assert_eq!(
+            new_names(&inputs, &["Xx1.jpg"], ExtensionScope::Stem),
+            ["Xx0001.jpg"]
+        );
+    }
+
+    /// 旧形式の大文字小文字: 変換の段だけが有効。検索文字列・桁揃えは効かない。種類が
+    /// 未設定・未知なら旧形式の既定（すべて大文字）。
+    #[test]
+    fn legacy_preset_case_enables_only_case() {
+        let inputs = legacy_inputs("case");
+        assert_eq!(inputs.template, DEFAULT_NAME_TEMPLATE);
+        assert_eq!(inputs.search, "");
+        assert!(!inputs.pad_enabled);
+        assert_eq!(inputs.case_mode, Some(CaseMode::Lower));
+        // x→y も桁揃えも掛からず、小文字化だけが起きる。
+        assert_eq!(
+            new_names(&inputs, &["Xx1.JPG"], ExtensionScope::Stem),
+            ["xx1.JPG"]
+        );
+        for case_mode in [None, Some("SHOUT".to_string())] {
+            let preset = BatchRenamePresetConfig {
+                case_mode,
+                ..legacy_preset("case")
+            };
+            assert_eq!(
+                RuleInputs::from_preset(&preset).0.case_mode,
+                Some(CaseMode::Upper)
+            );
+        }
+    }
+
+    /// 旧形式の前置きに書かれたトークンは、名前テンプレートの中でそのままトークンとして生きる。
+    #[test]
+    fn legacy_sequence_prefix_tokens_survive() {
+        let preset = BatchRenamePresetConfig {
+            seq_prefix: Some("{parent}_".to_string()),
+            seq_suffix: None,
+            ..legacy_preset("sequence")
+        };
+        assert_eq!(
+            RuleInputs::from_preset(&preset).0.template,
+            "{parent}_{counter}"
+        );
     }
 
     /// 未知の綴りは**その項目だけ**既定へ落ちる。他の項目は保存した値のまま残る。
@@ -3969,13 +4277,12 @@ mod tests {
     #[test]
     fn preset_unknown_keys_fall_back_per_field() {
         let inputs = RuleInputs {
-            op: Operation::Sequence,
-            seq_prefix: "keep_me".to_string(),
+            template: "keep_me{counter}".to_string(),
             seq_start: 42,
+            case_mode: Some(CaseMode::Lower),
             ..RuleInputs::default()
         };
         let mut preset = inputs.to_preset("p", ExtensionScope::FullName);
-        preset.operation = Some("teleport".to_string());
         preset.search_mode = Some("fuzzy".to_string());
         preset.case_mode = Some("SHOUT".to_string());
         preset.pad_target = Some("middle".to_string());
@@ -3983,14 +4290,14 @@ mod tests {
 
         let (restored, scope) = RuleInputs::from_preset(&preset);
         let d = RuleInputs::default();
-        // 未知だった項目だけが既定へ。
-        assert_eq!(restored.op, d.op);
+        // 未知だった項目だけが既定へ（新形式の `case_mode` の既定は「変更しない」）。
         assert_eq!(restored.mode, d.mode);
         assert_eq!(restored.case_mode, d.case_mode);
+        assert_eq!(restored.case_mode, None);
         assert_eq!(restored.pad_target, d.pad_target);
         assert_eq!(scope, ExtensionScope::Stem);
         // 綴りが正しかった項目はそのまま。
-        assert_eq!(restored.seq_prefix, "keep_me");
+        assert_eq!(restored.template, "keep_me{counter}");
         assert_eq!(restored.seq_start, 42);
     }
 
@@ -4014,7 +4321,7 @@ mod tests {
     fn preset_numbers_are_clamped_to_control_limits() {
         let preset = BatchRenamePresetConfig {
             name: Some("huge".to_string()),
-            operation: Some(op_config_key(Operation::Sequence).to_string()),
+            name_template: Some("{counter}".to_string()),
             seq_start: Some(u64::MAX),
             seq_step: Some(u64::MAX),
             seq_width: Some(u64::MAX),
@@ -4048,21 +4355,4 @@ mod tests {
     // 名前付き登録一覧の作法そのもの（名前の正規化・空名の除外・同名の畳み込み・上書きの
     // 位置・「保存」「削除」を押せる条件）は `domain::named_presets` の単体テストが持つ
     // （#1487 で抽出）。ここではダイアログ固有の配線だけを見る。
-
-    /// 「拡張子も対象にする」は連番のときだけ文言が変わる（拡張子が消えるため）。
-    #[test]
-    fn ext_check_label_differs_for_sequence() {
-        let seq = ext_check_label(Operation::Sequence);
-        assert!(!seq.is_empty());
-        assert_ne!(seq, ext_check_label(Operation::Replace));
-        assert_eq!(
-            ext_check_label(Operation::Replace),
-            ext_check_label(Operation::Pad)
-        );
-        // 大文字小文字変換は元の名前を保つので、置換と同じ「対象に含める」文言（#938）。
-        assert_eq!(
-            ext_check_label(Operation::Replace),
-            ext_check_label(Operation::Case)
-        );
-    }
 }
