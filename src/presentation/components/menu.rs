@@ -915,6 +915,12 @@ define_menu_ids! {
     /// 割り当てられる）。
     IDM_TOOLS_JOB_LIST;
 
+    /// 操作ログ（#1449）。`JobManager` を通ったファイル操作（Undo 対象外の恒久削除・圧縮・
+    /// 展開・同期なども含む）の永続記録を、検索・エクスポートできる読むだけのダイアログで出す。
+    /// 記録は exe の隣の `operation_log.jsonl`（再起動をまたいで残る）。既定キーは持たない
+    /// （メニューとコマンドパレットから起動。`[keybindings]` で任意に割り当てられる）。
+    IDM_TOOLS_OPERATION_LOG;
+
     /// タグの管理（#1317）。作成・改名・色変更・削除を行うダイアログを開く。付与/解除そのものは
     /// タグ一覧の帯（[`TAG_CMD_FIRST`]）が受け持つ。
     IDM_TAGS_MANAGE;
@@ -1586,6 +1592,9 @@ const MENUBAR: &[MenuSection] = &[
             // ジョブ一覧（#2019）。通知履歴と同じ「単発で開く実用ダイアログ」の帯へ置く。
             // 既定キーを持たないので、メニューが唯一の常設の入口。
             MenuNode::Item(IDM_TOOLS_JOB_LIST),
+            // 操作ログ（#1449）。通知履歴・ジョブ一覧と同じ「単発で開く実用ダイアログ」の帯。
+            // 既定キーを持たないので、メニューが唯一の常設の入口。
+            MenuNode::Item(IDM_TOOLS_OPERATION_LOG),
         ],
     },
     MenuSection {

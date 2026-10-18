@@ -421,6 +421,7 @@ menu-user-commands = ユーザーコマンド(&U)...
 menu-notifications = 通知履歴(&N)...
 # ジョブ一覧（#2019）。ツールメニューで空いているニーモニックは B。
 menu-job-list = ジョブ一覧(&B)...
+menu-operation-log = 操作ログ(&Q)...
 menu-settings = 設定(&S)
 menu-settings-open = 設定を開く(&O)...
 menu-settings-export = 設定を書き出す(&E)...
@@ -767,6 +768,7 @@ cmd-settings-import = 設定を読み込む
 cmd-window-center = ウィンドウを中央へ
 cmd-notifications = 通知履歴
 cmd-job-list = ジョブ一覧
+cmd-operation-log = 操作ログ
 cmd-smb-connect = SMB 接続
 cmd-smb-connections = SMB 接続の一覧
 cmd-sftp-connect = SFTP 接続
@@ -2693,6 +2695,33 @@ notification-history-summary = 直近の { $count } 件を新しい順に表示�
 # 0 件は件数ではなく専用の文言を出す。「まだ何も出ていない」と「壊れて出せていない」の
 # 区別が付かないため。
 notification-history-empty = 表示された通知はまだありません。
+
+# 操作ログ（#1449）。再起動をまたいで残るファイル操作の記録を検索・エクスポートする。
+operation-log-title = 操作ログ
+operation-log-search-label = 検索(&S):
+operation-log-col-time = 時刻
+operation-log-col-operation = 種別
+operation-log-col-origin = 経緯
+operation-log-col-outcome = 結果
+operation-log-col-target = 対象
+operation-log-origin-forward = 通常
+operation-log-origin-undo = 取り消し
+operation-log-origin-redo = やり直し
+# 要約の無い操作（削除など）の対象。先頭の項目名と残りの件数。
+operation-log-target-many = { $first } ほか { $count } 件
+operation-log-detail-destination = 宛先: { $path }
+operation-log-detail-items = 対象（{ $count } 件）:
+operation-log-detail-truncated = ほか { $count } 件は記録していません（1 件の操作に残すのは先頭の { $limit } 件までです）。
+operation-log-summary = { $count } 件の操作を新しい順に表示しています。
+operation-log-summary-filtered = { $total } 件のうち { $shown } 件が一致しました。
+# 0 件は件数ではなく専用の文言を出す（通知履歴と同じ理由）。
+operation-log-empty = 記録された操作はまだありません。
+operation-log-no-match = 一致する操作はありません。
+operation-log-export = エクスポート(&E)...
+operation-log-export-title = 操作ログのエクスポート
+operation-log-export-filter = テキスト ファイル
+operation-log-export-done = { $count } 件を { $path } へ書き出しました。
+operation-log-export-failed = 書き出せませんでした: { $error }
 
 # 取り消し履歴の一覧（#1463）。履歴の途中の操作を選んで取り消す。
 undo-history-title = 取り消し履歴

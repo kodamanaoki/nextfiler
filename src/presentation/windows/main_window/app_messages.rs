@@ -2190,6 +2190,7 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::ShortcutHelp => ViewHandler::open_shortcut_help(hwnd),
             Kind::About => ViewHandler::open_about(hwnd),
             Kind::NotificationHistory => open_notification_history(hwnd, state_ptr),
+            Kind::OperationLog => open_operation_log(hwnd, state_ptr),
             Kind::UndoHistory => open_undo_history(hwnd, state_ptr),
             Kind::VirtualTrash => open_virtual_trash(hwnd, state_ptr),
             Kind::FileTypeSummary { all, selected } => {
@@ -2568,6 +2569,59 @@ unsafe fn open_notification_history(hwnd: HWND, state_ptr: *mut WindowState) {
     };
     // 区間 2。借用は 1 つも生きていない。
     history_dialog::show(hwnd, rows, ui_font);
+}
+
+/// 操作ログ（#1449）。借用の区切りは [`open_notification_history`] と同じで、`WindowState` から
+/// 取るのは UI フォントだけ。記録は書き込みスレッド経由で読む（`snapshot`）——待ち行列に積まれた
+/// 直前の完了も先に書かれてから読むので、終わったばかりの操作も載る。
+///
+/// # Safety
+///
+/// `state_ptr` は有効な `WindowState` を指すか null であること。
+unsafe fn open_operation_log(hwnd: HWND, state_ptr: *mut WindowState) {
+    use crate::infrastructure::operation_log_repository::OperationLogWriter;
+    use crate::presentation::components::operation_log::{LogLabels, newest_rows};
+
+    if state_ptr.is_null() {
+        return;
+    }
+    // 区間 1。`ui_font` は `Copy`。
+    let ui_font = {
+        let state = unsafe { &*state_ptr };
+        state.ui.theme_state.ui_font.unwrap_or_default()
+    };
+    let writer = OperationLogWriter::global();
+    let entries = writer.snapshot();
+    // 文言は**開くたびに**現在のロケールで解決する（#1652）。
+    let labels = LogLabels {
+        forward: &crate::fl!("operation-log-origin-forward"),
+        undo: &crate::fl!("operation-log-origin-undo"),
+        redo: &crate::fl!("operation-log-origin-redo"),
+        succeeded: &crate::fl!("job-list-outcome-succeeded"),
+        incomplete: &crate::fl!("job-list-outcome-incomplete"),
+        failed: &crate::fl!("job-list-outcome-failed"),
+        cancelled: &crate::fl!("job-list-outcome-cancelled"),
+        target_many: &|first, count| {
+            crate::fl!("operation-log-target-many", first = first, count = count)
+        },
+        destination: &|path| crate::fl!("operation-log-detail-destination", path = path),
+        items_heading: &|count| crate::fl!("operation-log-detail-items", count = count),
+        truncated: &|count| {
+            crate::fl!(
+                "operation-log-detail-truncated",
+                count = count,
+                limit = crate::application::operation_log::MAX_SUBJECT_ITEMS
+            )
+        },
+    };
+    // 記録を止めている（保持件数 0）ときも、残っている過去の記録は見せる。
+    let max = match writer.max_entries() {
+        0 => usize::MAX,
+        n => n,
+    };
+    let rows = newest_rows(&entries, max, &labels);
+    // 区間 2。借用は 1 つも生きていない。
+    crate::presentation::dialogs::operation_log_dialog::show(hwnd, rows, ui_font);
 }
 
 /// 取り消し履歴（#1463）。選んで閉じたら、その段を取り消す。

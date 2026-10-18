@@ -179,6 +179,11 @@ impl OperationLogWriter {
         self.max_entries.store(max_entries, Ordering::Relaxed);
     }
 
+    /// いまの保持件数（`0` は記録しない）。
+    pub fn max_entries(&self) -> usize {
+        self.max_entries.load(Ordering::Relaxed)
+    }
+
     /// 設定された保持件数で 1 件を記録する。
     pub fn record_configured(&self, entry: OperationLogEntry) {
         self.record(entry, self.max_entries.load(Ordering::Relaxed));

@@ -56,6 +56,12 @@ dispatch_commands! {
         Self::post_modal(window, ModalDialogKind::NotificationHistory);
     }
 
+    menu::IDM_TOOLS_OPERATION_LOG => {
+        // 操作ログ（#1449、ツールメニュー / コマンドパレット）。開かず投函する理由は
+        // すぐ上の `IDM_TOOLS_NOTIFICATIONS` と同じ（モーダルループを借用の内側で回さない）。
+        Self::post_modal(window, ModalDialogKind::OperationLog);
+    }
+
     menu::IDM_TOOLS_JOB_LIST => {
         // ジョブ一覧（#2019、ツールメニュー / コマンドパレット）。
         //

@@ -420,6 +420,7 @@ menu-user-commands = User Commands(&U)...
 menu-notifications = Notification History(&N)...
 # Job list (#2019). B is the mnemonic still free in the Tools menu.
 menu-job-list = Job List(&B)...
+menu-operation-log = Operation Log(&Q)...
 menu-settings = Settings(&S)
 menu-settings-open = Open Settings(&O)...
 menu-settings-export = Export Settings(&E)...
@@ -769,6 +770,7 @@ cmd-settings-import = Import Settings
 cmd-window-center = Center Window
 cmd-notifications = Notification History
 cmd-job-list = Job List
+cmd-operation-log = Operation Log
 cmd-smb-connect = SMB Connect
 cmd-smb-connections = SMB Connections
 cmd-sftp-connect = SFTP Connect
@@ -2704,6 +2706,33 @@ notification-history-summary = Showing the { $count } most recent notification(s
 # An empty history gets its own wording rather than a count of zero, which would not tell
 # "nothing has been shown yet" apart from "something is broken".
 notification-history-empty = No notifications have been shown yet.
+
+# Operation log (#1449). A record of file operations that survives restarts; search and export it.
+operation-log-title = Operation Log
+operation-log-search-label = &Search:
+operation-log-col-time = Time
+operation-log-col-operation = Operation
+operation-log-col-origin = Origin
+operation-log-col-outcome = Result
+operation-log-col-target = Target
+operation-log-origin-forward = Normal
+operation-log-origin-undo = Undo
+operation-log-origin-redo = Redo
+# The target of an operation without a summary (deletion and so on): the first item and how many more.
+operation-log-target-many = { $first } and { $count } more
+operation-log-detail-destination = Destination: { $path }
+operation-log-detail-items = Items ({ $count }):
+operation-log-detail-truncated = { $count } more item(s) were not recorded (only the first { $limit } items of one operation are kept).
+operation-log-summary = Showing { $count } operation(s), newest first.
+operation-log-summary-filtered = { $shown } of { $total } operation(s) match.
+# An empty log gets its own wording rather than a count of zero (same reason as the notification history).
+operation-log-empty = No operations have been recorded yet.
+operation-log-no-match = No operations match.
+operation-log-export = &Export...
+operation-log-export-title = Export Operation Log
+operation-log-export-filter = Text files
+operation-log-export-done = Exported { $count } operation(s) to { $path }.
+operation-log-export-failed = Could not export: { $error }
 
 # Undo history list (#1463). Pick operations in the middle of the history and undo them.
 undo-history-title = Undo History
