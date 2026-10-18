@@ -2086,18 +2086,55 @@ fn folder_sync_previews_unreadable_branches_even_without_differences() {
     );
 }
 
-#[test]
-fn folder_sync_shows_no_preview_when_there_are_no_differences() {
-    // 空の一覧を閉じるだけの操作をさせない。結果は toast で返す。
+/// 走査結果 `scan` でプレビューが開いたか（開いたなら渡された走査結果）。
+fn previewed_scan(scan: SyncScan) -> Option<SyncScan> {
     let mut setup = TestSetup::new();
     setup.make_dual_panes("C:\\test_dir");
     let dialogs = setup.attach_dialog_service();
-    let pending = pending_sync(&setup, SyncScan::default());
+    let pending = pending_sync(&setup, scan);
+    dialogs.push_sync_preview_result(None);
 
     with_modal_pump(&mut setup.state, |_, w| {
         FolderSyncController::on_scan_complete(w, pending)
     });
-    assert!(dialogs.sync_preview_scan.lock().unwrap().is_none());
+    dialogs.sync_preview_scan.lock().unwrap().clone()
+}
+
+#[test]
+fn folder_sync_shows_no_preview_when_content_was_compared_and_nothing_differs() {
+    // 内容まで比べて差分ゼロなら、空の一覧を閉じるだけの操作をさせない。結果は toast で返す。
+    assert_eq!(
+        previewed_scan(SyncScan {
+            compared_content: true,
+            ..SyncScan::default()
+        }),
+        None
+    );
+}
+
+/// 内容まで比べていない走査で差分ゼロなら、空でもプレビューを開く（#1383 PR#2731 レビュー）。
+///
+/// 日付・サイズが同じで中身だけ違うファイルは、内容比較なしの走査では差分に現れない。
+/// 「内容も比較」はプレビューにしか無いので、ここで toast で閉じるとその比較を始める入口が
+/// 無くなる。落ちる条件: 差分ゼロの判定が `compared_content` を見ない。
+#[test]
+fn folder_sync_previews_an_empty_scan_that_did_not_compare_content() {
+    let scan = SyncScan::default();
+    assert_eq!(previewed_scan(scan.clone()), Some(scan));
+}
+
+/// 内容を読めなかったファイルしか無くても「差分はありません」で終えない（#1383 PR#2731 レビュー）。
+///
+/// 日付・サイズが同じで内容を読めなかった組は一覧から外れ、件数だけが残る。toast で閉じると
+/// 一致を確かめたように見える。落ちる条件: 差分ゼロの判定が `unreadable_files` を見ない。
+#[test]
+fn folder_sync_previews_files_whose_content_could_not_be_read() {
+    let scan = SyncScan {
+        compared_content: true,
+        unreadable_files: 1,
+        ..SyncScan::default()
+    };
+    assert_eq!(previewed_scan(scan.clone()), Some(scan));
 }
 
 #[test]

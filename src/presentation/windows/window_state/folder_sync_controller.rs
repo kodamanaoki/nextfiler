@@ -206,6 +206,26 @@ impl FolderSyncController {
         }
     }
 
+    /// プレビューを開かず「差分はありません」のトーストで終えてよい走査結果か。
+    ///
+    /// 差分ゼロでプレビューを出すと空の一覧を閉じるだけの操作になるので、原則はトーストで返す。
+    /// ただし次のどれかに当たるなら、空でもプレビューを開く（実行対象が無いので実行ボタンは
+    /// 無効のまま）。
+    ///
+    /// - **読めなかったフォルダーがある**（#940）。走査できなかった枝の分だけ結果は不完全で、
+    ///   「差分はありません」は同期済みだと誤解させる。
+    /// - **内容を読めなかったファイルがある**（#1383）。日付・サイズが同じで内容を比べられ
+    ///   なかった組は一覧から外れるので、件数をサマリで見せないと一致を確かめたように見える。
+    /// - **内容まで比べていない**（#1383）。日付・サイズが同じで中身だけ違うファイルは、内容
+    ///   比較なしでは差分に現れない。「内容も比較」のチェックボックスはプレビューにしか無いので、
+    ///   ここで閉じるとその比較を始める入口が無くなる。
+    fn closes_with_toast(scan: &SyncScan) -> bool {
+        scan.entries.is_empty()
+            && scan.unreadable == 0
+            && scan.unreadable_files == 0
+            && scan.compared_content
+    }
+
     /// 走査ジョブ（#940）の完了を受け、差分のプレビューを投函する。
     ///
     /// 呼び出し側（`FileOperationController`）が進捗ダイアログを閉じたあとに呼ぶ。閉じる前に
@@ -248,12 +268,7 @@ impl FolderSyncController {
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
-        // 差分ゼロでプレビューを出すと、空の一覧を閉じるだけの操作になる。結果は toast で返す。
-        //
-        // ただし読めなかったフォルダーがあるなら「差分はありません」で終えてはいけない。
-        // 走査できなかった枝の分だけプレビューは不完全で、同期済みだと誤解させるため、
-        // 件数を示すプレビューを出す（実行対象が無いので実行ボタンは無効のまま）。
-        if scan.entries.is_empty() && scan.unreadable == 0 {
+        if Self::closes_with_toast(&scan) {
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::info(crate::fl!("toast-sync-no-differences")));
             }
