@@ -204,6 +204,46 @@ fn sync_apply_declares_deletes_and_copies() {
     assert_eq!(s.items[0].to, None, "削除には行き先が無い");
 }
 
+/// ID 方式（Google Drive）の宛先へ同期したコピーは、宛先フォルダーの表示パスと子の名前、
+/// 宛先フォルダーの id を残す（PR レビュー P2）。`join` → `to_fs_path` で組むと子の**名前**
+/// だけが id の位置に入り、別のクラウドフォルダーへの同期と区別が付かなくなる。
+#[test]
+fn sync_into_an_id_based_folder_keeps_the_folder_identity() {
+    let (_, fs) = mock();
+    let gd = VirtualPath::GoogleDrive {
+        segments: vec![
+            ("root".to_string(), "Google Drive".to_string()),
+            ("12345".to_string(), "Backup".to_string()),
+        ],
+    };
+    let job = SyncApplyJob {
+        plan: SyncPlan {
+            mode: SyncMode::Update,
+            deletes: Vec::new(),
+            copies: vec![SyncCopy {
+                source: VirtualPath::from_physical(PathBuf::from("C:\\src\\new.txt")),
+                dest_dir: gd,
+                relative: "new.txt".to_string(),
+                is_dir: false,
+                size: 1,
+                overwrite: false,
+            }],
+        },
+        source_fs: fs.clone(),
+        target_fs: fs,
+        hwnd: None,
+        timestamp_tolerance: Default::default(),
+    };
+    let s = job.log_subjects().expect("同期の適用は記録対象");
+    let to = s.items[0].to.clone().expect("コピーは行き先を持つ");
+    assert_ne!(to, "new.txt", "子の名前だけになっている");
+    assert!(
+        to.starts_with("Google Drive/Backup/new.txt"),
+        "宛先フォルダーの表示パスと子の名前が無い: {to}"
+    );
+    assert!(to.contains("12345"), "宛先フォルダーの id が無い: {to}");
+}
+
 /// フォルダー作成は**実際に作ったもの**で記録する（PR レビュー P2）。実績は `(親, 作ったもの)`
 /// なので既定の照合は当たらない。合成した `{親}/{名前}` のままだと、id ベースのクラウドでは
 /// 存在しないパス、シェルが `名前 (2)` へ作り直したローカルでは別の既存フォルダーを指す。

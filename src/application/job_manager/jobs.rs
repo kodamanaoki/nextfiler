@@ -772,6 +772,31 @@ pub trait FileJob: Send {
     }
 }
 
+/// 同期のコピー 1 件の書き込み先を、操作ログの `to` に載せる文字列にする（#1449）。
+///
+/// **ID 方式（Google Drive / Box）では子のパスを合成しない。** `join` は子を未解決の
+/// `(名前, "")` として足すので、`to_fs_path()` は子の**名前**を id の位置に置いた断片を返し、
+/// 宛先フォルダーの id も実体の id も残らない（PR レビュー P2）。書き込む前には子の id は
+/// 分からないので、宛先フォルダーの表示パスに子の名前を続け、括弧の中に宛先フォルダーの
+/// 正規 URL（id の連鎖を持つ）を添える——検索は表示名で当たり、どのフォルダーへ入ったかは
+/// id で追える。それ以外の FS は子の境界パスそのもの。
+fn sync_copy_destination(
+    dest_dir: &crate::domain::virtual_path::VirtualPath,
+    name: &str,
+) -> Option<String> {
+    if dest_dir.is_id_based() {
+        return Some(format!(
+            "{}/{} ({})",
+            dest_dir.address_bar_path(),
+            name,
+            dest_dir.to_canonical_url()
+        ));
+    }
+    dest_dir
+        .join(name)
+        .map(|to| to.to_fs_path().to_string_lossy().into_owned())
+}
+
 /// 転送系ジョブの `log_subjects`（#1449）: 各項目の表示名とパス、宛先フォルダー。
 ///
 /// 表示名は [`TransferSource::name`]（パスから導かない。フラット id 系 FS でパスは id になる）。
@@ -5754,10 +5779,7 @@ impl FileJob for SyncApplyJob {
         let copies = self.plan.copies.iter().map(|c| {
             let name = c.source.file_name().unwrap_or_default();
             let mut item = SubjectItem::of(name.clone(), &c.source.to_fs_path());
-            item.to = c
-                .dest_dir
-                .join(&name)
-                .map(|to| to.to_fs_path().to_string_lossy().into_owned());
+            item.to = sync_copy_destination(&c.dest_dir, &name);
             item
         });
         Some(OperationSubjects::new(deletes.chain(copies), None))
