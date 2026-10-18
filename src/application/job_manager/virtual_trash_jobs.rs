@@ -527,9 +527,9 @@ fn remove_empty_entry_dirs(local_fs: &Arc<dyn FileSystem>, entries: &[PathBuf]) 
 /// 仮想ごみ箱の退避を完全に削除するジョブ（#2714 の復元画面。「完全に削除」「すべて空にする」）。
 ///
 /// `targets` は退避単位の中の項目（`<entry>\<group>\<name>`）か退避単位のフォルダー。
-/// **何かを消す前に全件を検査し**、`root` の外・`root` 自身（とその祖先）が 1 件でもあれば
-/// 何も消さずに失敗する——画面の選択が壊れていても退避フォルダーの外を消さないため。
-/// 消したあとで空になった退避単位（マニフェストだけが残る器）も片付ける。
+/// **何かを消す前に全件を検査し**（[`is_discardable`]）、1 件でも外れれば何も消さずに失敗する
+/// ——画面の選択や manifest が壊れていても、退避フォルダーの外と、退避フォルダーに利用者が
+/// 置いた物を消さないため。消したあとで空になった退避単位（マニフェストだけが残る器）も片付ける。
 pub struct DiscardVirtualTrashJob {
     pub root: PathBuf,
     pub local_fs: Arc<dyn FileSystem>,
@@ -543,13 +543,9 @@ impl FileJob for DiscardVirtualTrashJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        use crate::domain::virtual_trash::{is_under_root, parse_entry_time};
-        // 1. 全件の検査。`is_under_root(root, t)` が真なら t は root 自身かその祖先。
-        if let Some(bad) = self
-            .targets
-            .iter()
-            .find(|t| !is_under_root(t, &self.root) || is_under_root(&self.root, t))
-        {
+        use crate::domain::virtual_trash::parse_entry_time;
+        // 1. 全件の検査。
+        if let Some(bad) = self.targets.iter().find(|t| !is_discardable(&self.root, t)) {
             return Err(AppError::InvalidPath(
                 bad.to_string_lossy().into_owned().into(),
             ));
@@ -587,6 +583,40 @@ impl FileJob for DiscardVirtualTrashJob {
         });
         result
     }
+}
+
+/// `target` を [`DiscardVirtualTrashJob`] が消してよいか。`root` の真の配下で、`root` から先の
+/// 要素がすべて実名（`.` `..` `:` 区切りを含まない。[`is_plain_child_name`]）で、`root` 直下の
+/// 要素が退避単位の形の名前のときだけ真。
+///
+/// `is_under_root` は文字列の前方一致なので、`<root>\<entry>\0\..\..\X` を通してしまう——
+/// 恒久削除は `..` を解決して `root` の外を消す。退避単位の形でない直下の物は利用者が置いた物で、
+/// 一覧にも片付けにも出さない約束（`virtual_trash_catalog`）。
+///
+/// [`is_plain_child_name`]: crate::domain::fs_boundary_path::is_plain_child_name
+fn is_discardable(root: &Path, target: &Path) -> bool {
+    use crate::domain::fs_boundary_path::is_plain_child_name;
+    use crate::domain::virtual_trash::{is_under_root, parse_entry_time};
+    if !is_under_root(target, root) {
+        return false;
+    }
+    let root_len = root
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .chars()
+        .count();
+    let rest: String = target
+        .to_string_lossy()
+        .replace('/', "\\")
+        .chars()
+        .skip(root_len)
+        .collect();
+    let segments: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
+    segments
+        .first()
+        .is_some_and(|entry| parse_entry_time(entry).is_some())
+        && segments.iter().all(|s| is_plain_child_name(s))
 }
 
 /// `target`（`root` の配下）が属する退避単位のフォルダー。`root` 直下の最初の要素。

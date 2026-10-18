@@ -35,7 +35,6 @@ pub struct TrashItem {
     pub target: Option<VirtualPath>,
     /// 出所の削除が途中で止まったフォルダーか。
     pub partial: bool,
-    pub is_dir: bool,
 }
 
 /// `root` 直下の退避単位を新しい順（名前の降順）に返す。
@@ -63,7 +62,16 @@ pub fn list_entries(local_fs: &dyn FileSystem, root: &Path) -> Vec<TrashEntry> {
 fn read_entry(local_fs: &dyn FileSystem, name: String, dir: PathBuf) -> TrashEntry {
     let deleted_at = parse_entry_time(&name);
     let manifest = read_manifest(local_fs, &dir);
-    let Some(manifest) = manifest else {
+    // manifest は利用者から見えるフォルダーに置いた TOML なので、`name` を信じてパスを組まない。
+    // 単一の実名でない名前（`..\..\X`・`C:\X`・`\\srv\x`）は `join` で退避単位の外を指し、
+    // ［元に戻す］はそれを運んで退避側として恒久削除し、［完全に削除］は外を消す。1 つでも
+    // あれば manifest ごと信用せず、読めない単位として扱う（単位のフォルダーは一覧が見つけた
+    // 実物なので、［完全に削除］の対象にはできる）。
+    let Some(manifest) = manifest.filter(|m| {
+        m.items
+            .iter()
+            .all(|i| crate::domain::fs_boundary_path::is_plain_child_name(&i.name))
+    }) else {
         return TrashEntry {
             dir,
             deleted_at,
@@ -76,14 +84,13 @@ fn read_entry(local_fs: &dyn FileSystem, name: String, dir: PathBuf) -> TrashEnt
         .iter()
         .filter_map(|m| {
             let trash_path = dir.join(m.group.to_string()).join(&m.name);
-            let item = local_fs.get_item(&trash_path).ok()?;
+            local_fs.get_item(&trash_path).ok()?;
             Some(TrashItem {
                 trash_path,
                 name: m.name.clone(),
                 original: m.original.clone(),
                 target: restore_target(m),
                 partial: m.partial,
-                is_dir: item.is_dir(),
             })
         })
         .collect();

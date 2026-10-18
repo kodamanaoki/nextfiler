@@ -211,7 +211,6 @@ mod tests {
             original: format!("/home/u/{name}"),
             target,
             partial,
-            is_dir: partial,
         }
     }
 

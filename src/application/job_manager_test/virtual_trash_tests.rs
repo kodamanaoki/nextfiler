@@ -750,12 +750,42 @@ fn list_resolves_targets_and_flags() {
     let es = list_entries(fs.as_ref(), &root);
     let by = |n: &str| es[0].items.iter().find(|i| i.name == n).unwrap();
     assert!(by("a.txt").target.is_some());
-    assert!(!by("a.txt").is_dir && !by("a.txt").partial);
+    assert!(!by("a.txt").partial);
     assert!(
         by("old.txt").target.is_none(),
         "旧形式の /home/a は戻せない"
     );
-    assert!(by("d").is_dir && by("d").partial && by("d").target.is_some());
+    assert!(by("d").partial && by("d").target.is_some());
+}
+
+/// manifest の `name` が単一の実名でない（`..` で抜ける・絶対パス）単位は、項目を 1 つも
+/// 出さずに読めない単位として扱う。名前を信じてパスを組むと、［元に戻す］が退避単位の外を
+/// 運んで恒久削除し、［完全に削除］が外を消す（self-review medium）。
+#[test]
+fn manifest_with_escaping_names_is_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    // 退避単位の外に実在する物（`join` で指されうる先）。
+    let outside = dir.path().join("Documents");
+    std::fs::create_dir_all(&outside).unwrap();
+    for (entry, name) in [
+        (OLD_ENTRY, r"..\..\Documents".to_string()),
+        (NEW_ENTRY, outside.to_string_lossy().into_owned()),
+    ] {
+        make_entry(
+            &root,
+            entry,
+            vec![manifest_item(0, r"C:\x\a.txt", &name, None)],
+            &[],
+        );
+    }
+    let fs = local();
+    let es = list_entries(fs.as_ref(), &root);
+    assert_eq!(es.len(), 2);
+    assert!(
+        es.iter().all(|e| e.unreadable && e.items.is_empty()),
+        "{es:?}"
+    );
 }
 
 /// 器の全項目を指すと器ごと消える。
@@ -827,8 +857,26 @@ fn discard_refuses_paths_outside_root() {
         vec![inside.clone(), dir.path().to_path_buf()],
     ));
     assert!(matches!(res, Err(AppError::InvalidPath(_))), "祖先も拒否");
+    // 前方一致は通るが `..` で root の外へ抜ける形（self-review medium）。
+    let escaping = entry
+        .join("0")
+        .join("..")
+        .join("..")
+        .join("..")
+        .join("outside.txt");
+    let (res, _) = run(discard_job(&root, vec![inside.clone(), escaping]));
+    assert!(matches!(res, Err(AppError::InvalidPath(_))), "`..` も拒否");
+    // root 直下の退避単位の形でない物（利用者が置いた物）。
+    let notes = root.join("my-notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    let (res, _) = run(discard_job(&root, vec![inside.clone(), notes.clone()]));
+    assert!(
+        matches!(res, Err(AppError::InvalidPath(_))),
+        "利用者の物も拒否"
+    );
     assert!(inside.exists(), "root 内の target も消えていない");
     assert!(outside.exists());
+    assert!(notes.exists());
 }
 
 /// 器のフォルダーそのものを指すと消える（「すべて空にする」）。
