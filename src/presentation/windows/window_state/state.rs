@@ -43,6 +43,9 @@ pub struct PendingPasteMove {
     pub data: windows::Win32::System::Com::IDataObject,
     /// 投入時のトップレベル項目数。
     pub top_level: usize,
+    /// 投入時のトップレベル項目（`CF_HDROP` のパス）。完了の申告と一緒に、同じ集合の切り取り
+    /// 世代をクリップボード履歴から消すのに使う（#1433）。
+    pub paths: Vec<std::path::PathBuf>,
 }
 
 /// 新規フォルダー作成に続けて投入する move（#1412）1 件分の材料。

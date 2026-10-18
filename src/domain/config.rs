@@ -8191,9 +8191,10 @@ D = \"\"
     fn clipboard_history_size_defaults_and_clamps() {
         assert_eq!(AppConfig::default().clipboard_history_size(), 15);
         let size = |n: u32| -> usize {
-            let config: AppConfig =
-                toml::from_str(&format!("[file_operations]\nclipboard_history_size = {n}\n"))
-                    .unwrap();
+            let config: AppConfig = toml::from_str(&format!(
+                "[file_operations]\nclipboard_history_size = {n}\n"
+            ))
+            .unwrap();
             config.clipboard_history_size()
         };
         assert_eq!(size(0), 0);
