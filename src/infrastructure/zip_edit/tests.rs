@@ -1,6 +1,7 @@
 use super::*;
 use crate::domain::archive_provider::ArchiveProvider;
 use crate::infrastructure::dos_time::dos_local_to_system_time;
+use crate::infrastructure::local_filesystem::archive_source::testing::Script;
 use crate::infrastructure::zip_provider::ZipArchiveProvider;
 use crate::tests::zip_fixtures::{
     SJIS_HYOU, SJIS_NIHONGO_TXT, build_legacy_zip, make_zip_with_raw_entry_names,
@@ -914,14 +915,10 @@ fn replace_sharing_violation_stays_replace_failed() {
         fail_restore: false,
     };
     let err = replace_file_with(&archive, temp, &ops).unwrap_err();
-    assert!(
-        matches!(
-            &err,
-            AppError::ArchiveError(ErrorDetail::Localized { key, .. })
-                if *key == "error-detail-archive-write-replace-failed"
-        ),
-        "{err:?}"
-    );
+    let expected = AppError::ArchiveError(ErrorDetail::key(
+        "error-detail-archive-write-replace-failed",
+    ));
+    assert_eq!(format!("{err:?}"), format!("{expected:?}"));
     assert_eq!(std::fs::read(&archive).unwrap(), b"OLD");
 }
 
@@ -1009,6 +1006,98 @@ fn a_folder_refusing_file_creation_is_refused_as_write_access_denied() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(dir_names(dir.path()), ["a.zip"]);
+}
+
+// ─── 読み口の瞬断（#2710） ───────────────────────────────────────────────────
+
+/// `ERROR_UNEXP_NET_ERR`。NAS の一過性エラー（`ArchiveSource` が開き直して再開する種別）。
+const UNEXP_NET_ERR: i32 = 59;
+
+/// `bytes` を中身とする読み口を開く手。`n` 本目（0 始まり。0 が EOCD の検査とバイト範囲の写し、
+/// 1 が `ZipArchive`）に開く `Script` へ `prepare` を掛ける。
+fn scripted_open<'a>(
+    bytes: Vec<u8>,
+    cancel: Option<&'a AtomicBool>,
+    prepare: impl Fn(usize, &Script) + 'a,
+) -> impl FnMut() -> io::Result<(Box<dyn ReadSeek + 'a>, SourceFailure)> + 'a {
+    let mut n = 0;
+    move || {
+        let script = Script::new(bytes.clone());
+        prepare(n, &script);
+        n += 1;
+        let source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, cancel)?;
+        let failure = source.failure();
+        Ok((Box::new(source) as Box<dyn ReadSeek + 'a>, failure))
+    }
+}
+
+fn two_entry_zip(dir: &Path) -> (std::path::PathBuf, Vec<u8>) {
+    let path = dir.join("a.zip");
+    make_zip(
+        &path,
+        &[("a.txt", Some(b"alpha")), ("b.txt", Some(b"beta"))],
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    (path, bytes)
+}
+
+/// 2 本の読み口がどちらも 1 回ずつ瞬断しても、開き直して編集を終える。素の `File` では
+/// 操作ごと失敗していた（書庫は変わらないが、大きな書庫を NAS 上で編集すると目立つ）。
+#[test]
+fn a_transient_read_failure_while_editing_is_resumed() {
+    let dir = tmp();
+    let (path, bytes) = two_entry_zip(dir.path());
+    let mut p = plan();
+    p.deletions.push("a.txt".into());
+    let mut open = scripted_open(bytes, None, |_, s| {
+        s.schedule_read_failure(0, UNEXP_NET_ERR)
+    });
+    apply_with(&path, CP_UTF8, &p, None, &mut open).unwrap();
+    assert_eq!(
+        read_all(&path),
+        vec![("b.txt".to_string(), b"beta".to_vec())]
+    );
+}
+
+/// 再開を使い切った `ZipArchive` 側の失敗は、書庫の破損（`ArchiveError`）でなく原因の `Io` で返る。
+/// 書庫は 1 バイトも変えない。
+#[test]
+fn an_exhausted_resume_is_an_io_error_not_a_damaged_archive() {
+    let dir = tmp();
+    let (path, bytes) = two_entry_zip(dir.path());
+    let mut p = plan();
+    p.deletions.push("a.txt".into());
+    let mut open = scripted_open(bytes.clone(), None, |n, s| {
+        if n == 1 {
+            for _ in 0..8 {
+                s.schedule_read_failure(0, UNEXP_NET_ERR);
+            }
+        }
+    });
+    let err = apply_with(&path, CP_UTF8, &p, None, &mut open).unwrap_err();
+    assert!(
+        matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(UNEXP_NET_ERR)),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(dir_names(dir.path()), ["a.zip"]);
+}
+
+/// 取り消した後の瞬断は、読み口が再開せずに元の I/O 失敗を返す。それを「入出力エラー」でなく
+/// 取り消しとして返す（#2710 セルフレビュー M1）。
+#[test]
+fn a_transient_failure_after_cancellation_is_reported_as_cancelled() {
+    let dir = tmp();
+    let (path, bytes) = two_entry_zip(dir.path());
+    let mut p = plan();
+    p.deletions.push("a.txt".into());
+    let token = AtomicBool::new(true);
+    let mut open = scripted_open(bytes.clone(), Some(&token), |_, s| {
+        s.schedule_read_failure(0, UNEXP_NET_ERR)
+    });
+    let err = apply_with(&path, CP_UTF8, &p, Some(&token), &mut open).unwrap_err();
+    assert!(matches!(err, AppError::OperationCancelled), "{err:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
 
 // ─── ファイルとフォルダーの同名衝突（#1477 セルフレビュー H3） ───────────────

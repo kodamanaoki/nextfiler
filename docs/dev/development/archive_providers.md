@@ -144,7 +144,7 @@ provider にその旨をコメントで残し、この段落の例外に足す�
 
 素の `File::open` 等が provider の非テスト行に戻らないことは `tests/archive_source_open_scan_test.rs`
 が走査で縛る（#2122。対象は `*_provider.rs` / `iso_provider/` / `local_filesystem/archive.rs` /
-直下の `*_edit.rs`（#2710）を glob で導出する）。
+直下の `*_edit.rs` と `*_edit/` 配下（`tests.rs` を除く。#2710）を glob で導出する）。
 
 理由は 3 つ。
 

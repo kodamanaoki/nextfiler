@@ -28,7 +28,7 @@ use crate::domain::archive_provider::{ArchiveAddSource, ArchiveAddition, Archive
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::code_page::CP_UTF8;
 use crate::infrastructure::dos_time::system_time_to_dos_local;
-use crate::infrastructure::local_filesystem::archive_source::ArchiveSource;
+use crate::infrastructure::local_filesystem::archive_source::{ArchiveSource, SourceFailure};
 use crate::infrastructure::local_filesystem::write_denied::{
     admin_required_or, temp_file_denied_or,
 };
@@ -133,7 +133,7 @@ fn put_u32(b: &mut [u8], o: usize, v: u32) {
     b[o..o + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-fn read_at(file: &mut ArchiveSource<'_>, offset: u64, len: usize) -> Result<Vec<u8>, AppError> {
+fn read_at(file: &mut dyn ReadSeek, offset: u64, len: usize) -> Result<Vec<u8>, AppError> {
     file.seek(SeekFrom::Start(offset)).map_err(AppError::Io)?;
     let mut buf = vec![0u8; len];
     file.read_exact(&mut buf).map_err(|e| {
@@ -183,8 +183,32 @@ struct SrcEntry {
     block_end: u64,
 }
 
+/// 書庫の読み口（`ArchiveSource`）を型を消して持つための束。
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+/// 書庫の読み口を 1 本開く手。開いた読み口と、その失敗の記録口（[`SourceFailure`]）を返す。
+///
+/// 本番は [`open_path`]（`ArchiveSource::open`）。テストは開き口を差し替えた `ArchiveSource`
+/// （`archive_source::testing::Script`）を渡し、瞬断の再開・使い切り・取り消しを固定する。
+type OpenSource<'o, 'a> =
+    &'o mut dyn FnMut() -> io::Result<(Box<dyn ReadSeek + 'a>, SourceFailure)>;
+
+/// `path` を `ArchiveSource` で開く手（[`OpenSource`] の本番の形）。
+fn open_path<'a>(
+    path: &Path,
+    cancel: Option<&'a AtomicBool>,
+) -> impl FnMut() -> io::Result<(Box<dyn ReadSeek + 'a>, SourceFailure)> + 'a {
+    let path = path.to_path_buf();
+    move || {
+        let source = ArchiveSource::open(&path, cancel)?;
+        let failure = source.failure();
+        Ok((Box::new(source) as Box<dyn ReadSeek + 'a>, failure))
+    }
+}
+
 struct Src<'a> {
-    file: ArchiveSource<'a>,
+    file: Box<dyn ReadSeek + 'a>,
     entries: Vec<SrcEntry>,
     comment: Vec<u8>,
 }
@@ -201,8 +225,8 @@ struct Eocd {
 }
 
 /// 末尾から EOCD を探す（コメント長が末尾と整合するものを採る）。
-fn find_eocd(file: &mut ArchiveSource<'_>) -> Result<Eocd, AppError> {
-    let len = file.metadata().map_err(AppError::Io)?.len();
+fn find_eocd(file: &mut dyn ReadSeek) -> Result<Eocd, AppError> {
+    let len = file.seek(SeekFrom::End(0)).map_err(AppError::Io)?;
     if len < EOCD_FIXED as u64 {
         return Err(corrupt("too small"));
     }
@@ -235,17 +259,19 @@ fn find_eocd(file: &mut ArchiveSource<'_>) -> Result<Eocd, AppError> {
 
 impl<'a> Src<'a> {
     /// 書庫を開いて編集可能か確かめ、エントリを読む。断る条件はここに集約する。
-    fn load(
-        path: &Path,
-        code_page: u32,
-        cancel: Option<&'a AtomicBool>,
-    ) -> Result<Src<'a>, AppError> {
-        let mut file = ArchiveSource::open(path, cancel).map_err(AppError::Io)?;
+    fn load(path: &Path, code_page: u32, cancel: Option<&'a AtomicBool>) -> Result<Self, AppError> {
+        Self::load_with(&mut open_path(path, cancel), code_page)
+    }
+
+    /// [`load`](Self::load) の本体。読み口は `open` で 2 本開く（EOCD の検査とバイト範囲の写し用、
+    /// `ZipArchive` 用）。
+    fn load_with(open: OpenSource<'_, 'a>, code_page: u32) -> Result<Self, AppError> {
+        let (mut file, _) = open().map_err(AppError::Io)?;
 
         // EOCD 側の拒否条件（ZIP64 / 分割）。
-        let eocd = find_eocd(&mut file)?;
+        let eocd = find_eocd(&mut *file)?;
         if eocd.pos >= 20 {
-            let locator = read_at(&mut file, eocd.pos - 20, 4)?;
+            let locator = read_at(&mut *file, eocd.pos - 20, 4)?;
             if u32_at(&locator, 0) == SIG_ZIP64_LOCATOR {
                 return Err(zip64_error());
             }
@@ -265,8 +291,7 @@ impl<'a> Src<'a> {
 
         // `ZipArchive` は読み口を所有するので、失敗の記録口は先に控える。読み口が記録した I/O 失敗を
         // `ArchiveError` に化けさせないため、`zip` の失敗は `zip_failure_or_io` で分類する。
-        let source = ArchiveSource::open(path, cancel).map_err(AppError::Io)?;
-        let failure = source.failure();
+        let (source, failure) = open().map_err(AppError::Io)?;
         let mut archive =
             ZipArchive::new(source).map_err(|e| zip_failure_or_io(&failure, e, zip_error))?;
         if archive.offset() != 0 {
@@ -292,14 +317,14 @@ impl<'a> Src<'a> {
                 )
             };
 
-            let head = read_at(&mut file, central_start, CENTRAL_FIXED)?;
+            let head = read_at(&mut *file, central_start, CENTRAL_FIXED)?;
             if u32_at(&head, 0) != SIG_CENTRAL {
                 return Err(corrupt("central record signature"));
             }
             let var = u16_at(&head, 28) as usize
                 + u16_at(&head, 30) as usize
                 + u16_at(&head, 32) as usize;
-            let central = read_at(&mut file, central_start, CENTRAL_FIXED + var)?;
+            let central = read_at(&mut *file, central_start, CENTRAL_FIXED + var)?;
 
             if u16_at(&central, 8) & FLAG_ENCRYPTED != 0 {
                 return Err(encrypted_error());
@@ -315,7 +340,7 @@ impl<'a> Src<'a> {
                 return Err(layout_error());
             }
 
-            let local = read_at(&mut file, header_start, LOCAL_FIXED)?;
+            let local = read_at(&mut *file, header_start, LOCAL_FIXED)?;
             if u32_at(&local, 0) != SIG_LOCAL {
                 return Err(corrupt("local header signature"));
             }
@@ -376,6 +401,8 @@ impl<'a> Src<'a> {
 
 /// 書庫を開いて編集可能か確かめ、索引を返す。`__MACOSX` のメタデータは除く。
 pub(crate) fn read_index(archive: &Path, code_page: u32) -> Result<Vec<ZipIndexEntry>, AppError> {
+    // 呼び出し口（`ArchiveEditor::check_editable`）がトークンを持たないので取り消しは渡せない。
+    // 瞬断の再開待ちは最大で `MAX_RETRIES` 回 × 1 秒（ジョブスレッド上なので UI は止まらない）。
     let src = Src::load(archive, code_page, None)?;
     Ok(src
         .entries
@@ -830,13 +857,13 @@ struct OutItem {
 }
 
 fn copy_range<W: Write>(
-    file: &mut ArchiveSource<'_>,
+    file: &mut dyn ReadSeek,
     start: u64,
     len: u64,
     out: &mut Counting<W>,
 ) -> Result<(), AppError> {
     file.seek(SeekFrom::Start(start)).map_err(AppError::Io)?;
-    let copied = io::copy(&mut Read::by_ref(file).take(len), out).map_err(AppError::Io)?;
+    let copied = io::copy(&mut (&mut *file).take(len), out).map_err(AppError::Io)?;
     if copied != len {
         return Err(corrupt("truncated"));
     }
@@ -862,14 +889,14 @@ fn write_archive<W: Write>(
         let mut central = e.central.clone();
         if item.name.is_none() && item.dos.is_none() {
             copy_range(
-                &mut src.file,
+                &mut *src.file,
                 e.header_start,
                 e.block_end - e.header_start,
                 out,
             )?;
         } else {
             let local = read_at(
-                &mut src.file,
+                &mut *src.file,
                 e.header_start,
                 (e.data_start - e.header_start) as usize,
             )?;
@@ -879,7 +906,12 @@ fn write_archive<W: Write>(
             };
             let local = rewrite_record(&local, &LOCAL_LAYOUT, &patch)?;
             out.write_all(&local).map_err(AppError::Io)?;
-            copy_range(&mut src.file, e.data_start, e.block_end - e.data_start, out)?;
+            copy_range(
+                &mut *src.file,
+                e.data_start,
+                e.block_end - e.data_start,
+                out,
+            )?;
             central = rewrite_record(&central, &CENTRAL_LAYOUT, &patch)?;
         }
         put_u32(&mut central, 42, offset as u32);
@@ -1070,8 +1102,44 @@ pub(crate) fn apply(
 ) -> Result<(), AppError> {
     let lock = archive_lock(archive);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    apply_with(
+        archive,
+        code_page,
+        plan,
+        cancel,
+        &mut open_path(archive, cancel),
+    )
+}
 
-    let mut original = Src::load(archive, code_page, cancel)?;
+/// [`apply`] の本体。元の書庫の読み口を `open_original` から開く（テストが瞬断を差し込む口）。
+///
+/// 失敗のあとは**キャンセルを先に見る**（`local_filesystem::archive::cancelled_or` と同じ規則。
+/// #2710 セルフレビュー M1）。読み口はトークンが立つと再開せずに元の I/O 失敗（NAS の 59 など）を
+/// 返すので、そのまま上げると止めた利用者に「入出力エラー」が出る。
+fn apply_with(
+    archive: &Path,
+    code_page: u32,
+    plan: &ArchiveEditPlan,
+    cancel: Option<&AtomicBool>,
+    open_original: OpenSource<'_, '_>,
+) -> Result<(), AppError> {
+    apply_body(archive, code_page, plan, cancel, open_original).map_err(|e| {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            AppError::OperationCancelled
+        } else {
+            e
+        }
+    })
+}
+
+fn apply_body(
+    archive: &Path,
+    code_page: u32,
+    plan: &ArchiveEditPlan,
+    cancel: Option<&AtomicBool>,
+    open_original: OpenSource<'_, '_>,
+) -> Result<(), AppError> {
+    let mut original = Src::load_with(open_original, code_page)?;
     let now = SystemTime::now();
     let resolved = resolve(&original.entries, plan, now)?;
 
