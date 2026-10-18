@@ -1526,21 +1526,18 @@ batch-rename-preset-save = Save
 batch-rename-preset-delete = Delete
 batch-rename-preset-overwrite-confirm = A preset named "{ $name }" already exists. Overwrite it?
 batch-rename-preset-delete-confirm = Delete the preset "{ $name }"?
-batch-rename-op-label = Operation:
-batch-rename-op-replace = Replace
-batch-rename-op-sequence = Numbering
-batch-rename-op-pad = Pad digits
-batch-rename-op-case = Change case
+# Composition model: name template, replace, pad and case are applied together in a fixed order (#1386)
+batch-rename-name-label = Name:
 batch-rename-search-label = Find:
 batch-rename-replace-label = Replace with:
-# Sequential numbering (#937)
-batch-rename-seq-prefix = Prefix:
-batch-rename-seq-suffix = Suffix:
+# Counter (#937 / #1386). Defaults for the {counter} token
+batch-rename-counter-label = Counter:
 batch-rename-seq-start = Start:
 batch-rename-seq-step = Step:
 batch-rename-seq-width = Digits:
-# Re-padding existing numbers (#937)
-batch-rename-pad-width = Digits:
+# Re-padding existing numbers (#937 / #1386)
+batch-rename-pad-label = Pad:
+batch-rename-pad-enable = Pad numbers
 batch-rename-pad-auto = Auto (match longest)
 batch-rename-pad-target = Target:
 batch-rename-pad-target-all = All
@@ -1550,13 +1547,11 @@ batch-rename-pad-target-nth = Nth
 # Case conversion (#938). Each label is written in the case it produces, so the
 # result is obvious without further explanation.
 batch-rename-case-label = Convert:
+batch-rename-case-none = Unchanged
 batch-rename-case-upper = UPPERCASE
 batch-rename-case-lower = lowercase
 batch-rename-case-title = Title Case
 batch-rename-include-extension = Include file extension
-# Numbering discards the original name, so including the extension drops it.
-# Use a different wording for numbering so this is not a surprise (#937).
-batch-rename-replace-extension = Replace file extension too
 # Search mode (#936)
 batch-rename-mode-label = Mode:
 # Mnemonics use the inline `&` convention, matching `&Rename` in this dialog.
@@ -1581,7 +1576,13 @@ batch-rename-summary = {$changed} to rename, {$conflicts} conflicts
 batch-rename-summary-with-skipped = {$changed} to rename, {$skipped} skipped, {$conflicts} conflicts
 batch-rename-summary-loading = Loading...
 batch-rename-invalid-date-format = Invalid date format: {$format}
+batch-rename-invalid-token = Invalid token: {$token}
 batch-rename-insert-metadata = Macros(&M)...
+batch-rename-token-name = Original name
+batch-rename-token-name-part = Part of original name (chars 1-8)
+batch-rename-token-ext = Extension
+batch-rename-token-counter = Counter
+batch-rename-token-counter-hex = Counter (hex)
 batch-rename-token-taken = Date taken
 batch-rename-token-taken-ymdhm = Date taken (Y-M-D_HHMM)
 batch-rename-token-width = Width

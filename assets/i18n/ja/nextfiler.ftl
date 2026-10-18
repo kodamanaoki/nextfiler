@@ -1519,21 +1519,18 @@ batch-rename-preset-save = 保存
 batch-rename-preset-delete = 削除
 batch-rename-preset-overwrite-confirm = プリセット「{ $name }」は既にあります。上書きしますか?
 batch-rename-preset-delete-confirm = プリセット「{ $name }」を削除しますか?
-batch-rename-op-label = 操作:
-batch-rename-op-replace = 置換
-batch-rename-op-sequence = 連番
-batch-rename-op-pad = 桁揃え
-batch-rename-op-case = 大文字小文字
+# 名前テンプレートから大文字小文字までを固定順で同時に掛ける合成モデル（#1386）
+batch-rename-name-label = 名前:
 batch-rename-search-label = 検索:
 batch-rename-replace-label = 置換:
-# 連番付与（#937）
-batch-rename-seq-prefix = 前置き:
-batch-rename-seq-suffix = 後置き:
+# 連番（#937 / #1386）。{counter} トークンの既定値
+batch-rename-counter-label = 連番:
 batch-rename-seq-start = 開始:
 batch-rename-seq-step = 増分:
 batch-rename-seq-width = 桁数:
-# 既存数値の桁揃え（#937）
-batch-rename-pad-width = 桁数:
+# 既存数値の桁揃え（#937 / #1386）
+batch-rename-pad-label = 桁揃え:
+batch-rename-pad-enable = 数値の桁を揃える
 batch-rename-pad-auto = 自動（最大桁に合わせる）
 batch-rename-pad-target = 対象:
 batch-rename-pad-target-all = すべて
@@ -1543,13 +1540,11 @@ batch-rename-pad-target-nth = n 番目
 # 大文字小文字変換（#938）。英語版はラジオの文言自体を変換後の見た目（UPPERCASE / lowercase /
 # Title Case）にしているが、日本語には大小の別が無いのでそれができない。説明的な文言を使う。
 batch-rename-case-label = 変換:
+batch-rename-case-none = 変更しない
 batch-rename-case-upper = すべて大文字
 batch-rename-case-lower = すべて小文字
 batch-rename-case-title = タイトルケース
 batch-rename-include-extension = 拡張子も対象にする
-# 連番では元の名前を捨てて合成するため、拡張子を含めると拡張子が消える。
-# 誤操作を避けるため、連番のときだけこの文言に差し替える（#937）。
-batch-rename-replace-extension = 拡張子も置き換える
 # 検索モード（#936）
 batch-rename-mode-label = モード:
 batch-rename-mode-fixed = 固定文字列(&F)
@@ -1571,7 +1566,13 @@ batch-rename-summary = 変更 {$changed} 件 / 衝突 {$conflicts} 件
 batch-rename-summary-with-skipped = 変更 {$changed} 件 / スキップ {$skipped} 件 / 衝突 {$conflicts} 件
 batch-rename-summary-loading = 読み込み中…
 batch-rename-invalid-date-format = 日時の書式が不正です: {$format}
+batch-rename-invalid-token = トークンの書式が不正です: {$token}
 batch-rename-insert-metadata = 差し込み(&M)...
+batch-rename-token-name = 元の名前
+batch-rename-token-name-part = 元の名前の一部（1〜8 文字目）
+batch-rename-token-ext = 拡張子
+batch-rename-token-counter = 連番
+batch-rename-token-counter-hex = 連番（16 進）
 batch-rename-token-taken = 撮影日時
 batch-rename-token-taken-ymdhm = 撮影日時（年-月-日_時分）
 batch-rename-token-width = 幅
