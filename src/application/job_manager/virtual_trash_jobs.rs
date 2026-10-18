@@ -445,6 +445,13 @@ impl FileJob for RestoreVirtualTrashJob {
             ctx.transfer_report.borrow_mut().take();
             let mut landed: Vec<PathBuf> = Vec::new();
             if let Some(info) = ctx.transfer_undo.borrow_mut().take() {
+                // 宛先を変えた証拠はコピーの実績から取る。転送の実績では着地が `items`（上書き・
+                // 結合の着地は `overwritten` にも載る）、途中失敗で書いた分が `changed_any` に
+                // 分かれている（#2633）ので、3 つの和で見る。下の `restored` は「退避側を消して
+                // よいか」の判定で、実変更の有無とは別——上書き・結合だけの回を実変更なしと
+                // すると、履歴文脈なしの戻し（復元画面, #2714）で `Opaque` が積まれず、直後の
+                // `Z` が一つ前の操作へ進む。
+                changed_any |= !info.items.is_empty() || info.changed_any;
                 // 既存物へ着地した項目（上書き・結合）は「戻した」と言えない——利用者の物と
                 // 混ざっている。退避先も消さずに残す。
                 //

@@ -389,7 +389,9 @@ fn restore_skipped_on_conflict_keeps_the_trash_copy() {
     );
     let _ = res;
     assert!(trashed[0].1.exists(), "スキップした項目の退避先は残す");
-    assert!(info.unwrap().items.is_empty(), "戻していない");
+    let info = info.unwrap();
+    assert!(info.items.is_empty(), "戻していない");
+    assert!(!info.changed_any, "何も書いていない回は実変更にしない");
     assert!(dest.get_write_data(Path::new("/r/a.txt")).is_none());
 }
 
@@ -406,7 +408,11 @@ fn restore_overwriting_an_existing_item_keeps_the_trash_copy() {
         OverwriteChoice::Overwrite,
     );
     assert!(trashed[0].1.exists(), "上書きで着地した項目の退避先は残す");
-    assert!(info.unwrap().items.is_empty());
+    let info = info.unwrap();
+    assert!(info.items.is_empty());
+    // 「戻した」とは言えなくても宛先は変わっている。実変更の印を立てないと、履歴文脈なしの
+    // 戻し（復元画面, #2714）で `Opaque` が積まれず、直後の `Z` が前の操作へ進む（PR P2）。
+    assert!(info.changed_any, "上書きで戻した回も実変更");
 }
 
 /// 同じ削除でシェルのごみ箱へ送った分は、同じジョブが `restore_items` で戻し、戻せたら
