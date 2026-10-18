@@ -280,6 +280,12 @@ dispatch_commands! {
         TextConvertController::start(state, active_idx);
     }
 
+    // 似た名前のフォルダーへの自動仕分け（#1368）。対象・候補・宛先を押した時点で確定させ、
+    // プレビューダイアログ → 通常の転送の合流点へ繋ぐ。
+    menu::IDM_TOOLS_SORT_SIMILAR => {
+        FileOperationController::handle_similar_sort(state, window);
+    }
+
     // 差分ツールで比較（#1382）。対象の選定と起動は `DiffController` が持つ。
     menu::IDM_TOOLS_EXTERNAL_DIFF => {
         use crate::presentation::windows::window_state::DiffController;

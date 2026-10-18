@@ -2083,6 +2083,21 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_target,
         checked: None,
     },
+    // 似た名前のフォルダーへの自動仕分けコピー / 移動（#1368）。既定キーは持たない（#1379 の方針）。
+    // 場所の可否（検索結果などの合成ビュー・ツリー側のフォーカス）は実行時にトーストで断る。
+    Command {
+        id: menu::IDM_TOOLS_SORT_SIMILAR,
+        name: "sort-similar",
+        name_key: "cmd-sort-similar",
+        menu_key: Some("menu-sort-similar"),
+        glyph: None,
+        aliases: &["similarcopy", "auto-sort"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
     // 差分ツールで比較（#1382）。対象は両ペインのカーソル／マークから決まるので、淡色の条件は
     // `needs_target` 止まり（config を読まない＝#1266 のホットパス対策。対象不足・未設定は
     // 実行時にトーストで伝える）。alias に `diff`（compare-mark）・`merge`（join）は使えず、

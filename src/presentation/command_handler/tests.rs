@@ -8215,3 +8215,286 @@ fn bulk_create_passes_existing_names_and_creates_the_chosen_files() {
     assert!(dir.path().join("a1.txt").is_file());
     assert!(dir.path().join("a2.txt").is_file());
 }
+
+// ---- 似た名前のフォルダーへの自動仕分け（#1368） ----
+
+fn sort_entry(dir: &str, name: &str, is_dir: bool) -> FileItem {
+    FileItem::new(
+        name.to_string(),
+        std::path::PathBuf::from(format!(r"{dir}\{name}")),
+        if is_dir {
+            FileType::Directory
+        } else {
+            FileType::File
+        },
+        0,
+        None,
+        0,
+    )
+}
+
+/// 仕分けの標準の一覧（`C:\test_dir`）: フォルダー 2 つとファイル 2 つ。ファイル（添字 2, 3）を選ぶ。
+fn attach_sort_listing(setup: &mut TestSetup) {
+    use crate::presentation::windows::window_state::FocusedPane;
+    attach_checked_items(
+        setup,
+        vec![
+            sort_entry(r"C:\test_dir", "ABC商事", true),
+            sort_entry(r"C:\test_dir", "ガイド", true),
+            sort_entry(r"C:\test_dir", "見積_ABC商事.pdf", false),
+            sort_entry(r"C:\test_dir", "ｶﾞｲﾄﾞ.txt", false),
+        ],
+        &[2, 3],
+    );
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    setup.state.ui.pane_manager.set_active_pane_index(0);
+}
+
+fn run_sort_similar(setup: &mut TestSetup) {
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOpsHandler::handle(w, s, menu::IDM_TOOLS_SORT_SIMILAR as u32)
+    });
+}
+
+fn sort_choice(
+    target: usize,
+    is_move: bool,
+    rows: Vec<(usize, usize)>,
+) -> crate::presentation::dialogs::similar_sort_dialog::SimilarSortChoice {
+    crate::presentation::dialogs::similar_sort_dialog::SimilarSortChoice {
+        target,
+        is_move,
+        rows,
+    }
+}
+
+/// 確定した行は、1 回の転送として投入され、各項目が `rel_dir = [仕分け先]` を持つ。
+///
+/// 落ちる条件: 転送が 2 件以上に割れる（Undo が N 回要る）、`rel_dir` が空（仕分け先に入らず
+/// 宛先直下へ運ぶ）、移動の旗や宛先がずれる。
+#[test]
+fn sort_similar_submits_one_transfer_with_rel_dirs() {
+    let mut setup = TestSetup::new();
+    attach_sort_listing(&mut setup);
+    let dialogs = setup.attach_dialog_service();
+    dialogs
+        .similar_sort_results
+        .lock()
+        .unwrap()
+        .push_back(Some(sort_choice(0, true, vec![(0, 0), (1, 1)])));
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+
+    run_sort_similar(&mut setup);
+
+    assert_eq!(dialogs.similar_sort_calls.lock().unwrap().len(), 1);
+    let reports: Vec<_> = setup.state.ui.pending_transfer_report.values().collect();
+    assert_eq!(reports.len(), 1, "仕分けは 1 回の転送であるべき");
+    let report = reports[0];
+    assert!(report.is_move);
+    let rel_dirs: Vec<Vec<String>> = report.sources.iter().map(|s| s.rel_dir.clone()).collect();
+    assert_eq!(
+        rel_dirs,
+        vec![vec!["ABC商事".to_string()], vec!["ガイド".to_string()]]
+    );
+    assert_eq!(
+        report.dest,
+        *setup.state.ui.pane_manager.panes[0].get_current_path()
+    );
+}
+
+/// プレビューでチェックを外した行（確定値に載らない行）は運ばれない。
+///
+/// 落ちる条件: 選択の全項目を運ぶ（rows を無視する）。
+#[test]
+fn sort_similar_unchecked_rows_are_not_transferred() {
+    let mut setup = TestSetup::new();
+    attach_sort_listing(&mut setup);
+    let dialogs = setup.attach_dialog_service();
+    dialogs
+        .similar_sort_results
+        .lock()
+        .unwrap()
+        .push_back(Some(sort_choice(0, false, vec![(1, 1)])));
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+
+    run_sort_similar(&mut setup);
+
+    let reports: Vec<_> = setup.state.ui.pending_transfer_report.values().collect();
+    assert_eq!(reports.len(), 1);
+    assert!(!reports[0].is_move);
+    assert_eq!(reports[0].sources.len(), 1);
+    assert_eq!(reports[0].sources[0].rel_dir, vec!["ガイド".to_string()]);
+}
+
+/// ダイアログをキャンセルしたら何も投入しない。
+#[test]
+fn sort_similar_cancel_submits_nothing() {
+    let mut setup = TestSetup::new();
+    attach_sort_listing(&mut setup);
+    let dialogs = setup.attach_dialog_service();
+    dialogs.similar_sort_results.lock().unwrap().push_back(None);
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+
+    run_sort_similar(&mut setup);
+
+    assert_eq!(dialogs.similar_sort_calls.lock().unwrap().len(), 1);
+    assert!(setup.state.ui.pending_transfer_report.is_empty());
+}
+
+/// 検索結果などの合成ビューでは、ダイアログを開く前に断る（行が「その場所の直下」を表さない）。
+///
+/// 落ちる条件: 合成ビューでダイアログを開く。
+#[test]
+fn sort_similar_refuses_synthetic_view() {
+    let mut setup = TestSetup::new();
+    attach_sort_listing(&mut setup);
+    let dialogs = setup.attach_dialog_service();
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+    // 対照: 実フォルダーではダイアログを開く。
+    run_sort_similar(&mut setup);
+    assert_eq!(dialogs.similar_sort_calls.lock().unwrap().len(), 1);
+    dialogs.similar_sort_calls.lock().unwrap().clear();
+
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .navigator
+        .set_current_path_for_test(VirtualPath::from_string("search://C:/test_dir?q=a"));
+    run_sort_similar(&mut setup);
+
+    assert!(dialogs.similar_sort_calls.lock().unwrap().is_empty());
+}
+
+/// ツリー側にフォーカスがあるときは、ダイアログを開く前に断る。
+///
+/// 落ちる条件: ツリー起点でも一覧の選択を仕分けようとする。
+#[test]
+fn sort_similar_refuses_tree_focus() {
+    use crate::presentation::windows::window_state::FocusedPane;
+
+    let mut setup = TestSetup::new();
+    attach_sort_listing(&mut setup);
+    let dialogs = setup.attach_dialog_service();
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+
+    run_sort_similar(&mut setup);
+
+    assert!(dialogs.similar_sort_calls.lock().unwrap().is_empty());
+}
+
+/// 出所の FS が書き込めないとき、移動は選べない（`move_allowed` が偽）。書ける FS では真。
+///
+/// 落ちる条件: 読み取り専用の出所でも移動を許す（出所から消せない移動を投入する）。
+#[test]
+fn sort_similar_move_not_offered_for_readonly_source() {
+    let mut setup = TestSetup::new();
+    attach_sort_listing(&mut setup);
+    let dialogs = setup.attach_dialog_service();
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+    dialogs.similar_sort_results.lock().unwrap().push_back(None);
+    run_sort_similar(&mut setup);
+    assert!(
+        dialogs.similar_sort_calls.lock().unwrap()[0].move_allowed,
+        "対照: 書ける出所では移動を選べる"
+    );
+    dialogs.similar_sort_calls.lock().unwrap().clear();
+
+    let readonly: Arc<dyn crate::domain::FileSystem> =
+        Arc::new(crate::tests::mocks::MockReadOnlyFs(
+            crate::tests::mocks::MockFileSystem::new(vec!["C:\\test_dir"]),
+        ));
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .navigator
+        .set_current_fs_for_test(readonly);
+    dialogs.similar_sort_results.lock().unwrap().push_back(None);
+    run_sort_similar(&mut setup);
+
+    let calls = dialogs.similar_sort_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].move_allowed);
+}
+
+/// 選んだフォルダー自身は、同じ場所の候補から除かれる（自分の中へは運べない）。
+///
+/// 落ちる条件: `excluded` が空のまま、選んだフォルダーが仕分け先の候補に残る。
+#[test]
+fn sort_similar_request_excludes_selected_folder() {
+    let mut setup = TestSetup::new();
+    // ABC商事（フォルダー, 添字 0）とガイド資料.txt を選ぶ（ファイルの行き先はガイドだけ）。
+    attach_checked_items(
+        &mut setup,
+        vec![
+            sort_entry(r"C:\test_dir", "ABC商事", true),
+            sort_entry(r"C:\test_dir", "ガイド", true),
+            sort_entry(r"C:\test_dir", "ガイド資料.txt", false),
+        ],
+        &[0, 2],
+    );
+    setup.state.ui.layout_state.last_focused_pane =
+        crate::presentation::windows::window_state::FocusedPane::ListView;
+    let dialogs = setup.attach_dialog_service();
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+    dialogs.similar_sort_results.lock().unwrap().push_back(None);
+
+    run_sort_similar(&mut setup);
+
+    let calls = dialogs.similar_sort_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].targets[0].folders[0], "ABC商事");
+    assert_eq!(calls[0].targets[0].excluded, vec![0]);
+}
+
+/// 反対ペインにもフォルダーがあれば走査対象は 2 件になり、それを選ぶと宛先は反対ペインのカレント。
+///
+/// 落ちる条件: 反対側が走査対象に載らない、または選んでも宛先がこのフォルダーのまま。
+#[test]
+fn sort_similar_opposite_target_uses_opposite_dest() {
+    use crate::presentation::windows::window_state::FocusedPane;
+
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes(r"C:\other_dir");
+    let dialogs = setup.attach_dialog_service();
+    let views: [(Vec<FileItem>, Vec<i32>); 2] = [
+        (
+            vec![
+                sort_entry(r"C:\test_dir", "ABC商事", true),
+                sort_entry(r"C:\test_dir", "ガイド資料.txt", false),
+            ],
+            vec![1],
+        ),
+        (
+            vec![sort_entry(r"C:\other_dir", "ガイド", true)],
+            Vec::new(),
+        ),
+    ];
+    for (index, (items, checked)) in views.into_iter().enumerate() {
+        let view = crate::tests::mocks::MockListView::new();
+        view.set_model(Box::new(FileItemModel::new(items)));
+        *view.checked_indices.lock().unwrap() = checked;
+        setup.state.ui.pane_manager.panes[index]
+            .active_tab_mut()
+            .list_view = Some(Box::new(view));
+    }
+    let (_notifier, _rx) = setup.attach_job_manager_capturing();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    setup.state.ui.pane_manager.set_active_pane_index(0);
+    dialogs
+        .similar_sort_results
+        .lock()
+        .unwrap()
+        .push_back(Some(sort_choice(1, false, vec![(0, 0)])));
+
+    run_sort_similar(&mut setup);
+
+    let calls = dialogs.similar_sort_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].targets.len(), 2, "このフォルダーと反対側の 2 件");
+    let reports: Vec<_> = setup.state.ui.pending_transfer_report.values().collect();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        reports[0].dest,
+        *setup.state.ui.pane_manager.panes[1].get_current_path()
+    );
+    assert_eq!(reports[0].sources[0].rel_dir, vec!["ガイド".to_string()]);
+}
