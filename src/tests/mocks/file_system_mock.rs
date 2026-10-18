@@ -40,6 +40,9 @@ pub struct MockFileSystem {
     pub exclusive_create_supported: Arc<Mutex<bool>>,
     /// 仮想ごみ箱（#1434）の対象だと宣言するか。既定は `false`（既定実装と同じ）。
     pub virtual_trash_supported: Arc<Mutex<bool>>,
+    /// `supports_trash_restore`（#2712）の宣言。既定は `false`（既定実装と同じ）。
+    /// `true` のとき `restore_trashed` が [`CallLog::RestoreTrashed`] を記録して成功する。
+    pub trash_restore_supported: Arc<Mutex<bool>>,
     /// `item_location`（#2714）の基準。`Some(base)` なら `base.sibling_from_fs_path(path)` を返す。
     /// 既定は `None`（既定実装と同じ）。
     pub item_location_base: Arc<Mutex<Option<crate::domain::virtual_path::VirtualPath>>>,
@@ -383,6 +386,8 @@ pub enum CallLog {
     /// ごみ箱を経由せず消す操作で、ごみ箱の中では成立しない（`ShellFileSystem` は
     /// `as_writable()` を持たない）。どちらが呼ばれたかを取り違えないよう別の記録にする。
     RecycleBinDelete(Vec<PathBuf>),
+    /// `WritableFileSystem::restore_trashed`（サーバー側ごみ箱の復元、#2712）。`(paths, names)`。
+    RestoreTrashed(Vec<PathBuf>, Option<Vec<String>>),
     /// `WebOpenableFileSystem::document_url`（実行経路の分岐検証用、#858）。
     DocumentUrl(PathBuf),
     /// `WebOpenableFileSystem::browser_url`（実行経路の分岐検証用、#858）。
@@ -451,6 +456,7 @@ impl MockFileSystem {
             should_fail: Arc::new(Mutex::new(false)),
             permanent_delete_supported: Arc::new(Mutex::new(true)),
             virtual_trash_supported: Arc::new(Mutex::new(false)),
+            trash_restore_supported: Arc::new(Mutex::new(false)),
             item_location_base: Arc::new(Mutex::new(None)),
             exclusive_create_supported: Arc::new(Mutex::new(true)),
             untrashable_paths: Arc::new(Mutex::new(Vec::new())),
@@ -749,6 +755,11 @@ impl MockFileSystem {
     /// 仮想ごみ箱（#1434）の対象かを切り替える。
     pub fn set_virtual_trash_support(&self, supported: bool) {
         *self.virtual_trash_supported.lock().unwrap() = supported;
+    }
+
+    /// サーバー側ごみ箱の復元（#2712）に対応すると宣言するかを切り替える。
+    pub fn set_trash_restore_support(&self, supported: bool) {
+        *self.trash_restore_supported.lock().unwrap() = supported;
     }
 
     /// `item_location`（#2714）が返す場所の基準を設定する。`base` の identity に境界パスを載せる。
@@ -1779,6 +1790,24 @@ impl WritableFileSystem for MockFileSystem {
 
     fn supports_virtual_trash(&self, _path: &Path) -> bool {
         *self.virtual_trash_supported.lock().unwrap()
+    }
+
+    fn supports_trash_restore(&self) -> bool {
+        *self.trash_restore_supported.lock().unwrap()
+    }
+
+    fn restore_trashed(
+        &self,
+        paths: &[PathBuf],
+        names: Option<&[String]>,
+        _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (RestoreOutcome, Result<(), AppError>) {
+        self.calls.lock().unwrap().push(CallLog::RestoreTrashed(
+            paths.to_vec(),
+            names.map(<[String]>::to_vec),
+        ));
+        (RestoreOutcome::restored(), Ok(()))
     }
 
     fn can_move_to_trash(&self, path: &Path) -> bool {

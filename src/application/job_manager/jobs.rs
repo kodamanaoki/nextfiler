@@ -2593,10 +2593,14 @@ fn item_file_name(path: &std::path::Path) -> String {
 
 /// ごみ箱に送られた項目を元のパスへ復元するジョブ（Delete の Undo 逆操作。#541）。
 ///
-/// 復元は `ShellActionFileSystem::restore_items`（IContextMenu 経由）で行うため、
-/// ごみ箱を持つローカル FS でのみ機能する。能力が無い FS では未対応エラーを返す。
+/// 復元はシェルを持つ FS（ローカル）なら `ShellActionFileSystem::restore_items`
+/// （IContextMenu 経由）、無ければサーバー側ごみ箱を ID のまま戻せる FS
+/// （`supports_trash_restore`。Google Drive, #2712）の `restore_trashed` で行う。
+/// どちらの能力も無い FS では未対応エラーを返す。
 pub struct RestoreItemsJob {
     pub paths: Vec<PathBuf>,
+    /// `paths` と同順の表示名（`restore_trashed` の進捗用。#467）。長さが合わない記録では `None`。
+    pub names: Option<Vec<String>>,
     pub fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
 }
@@ -2608,11 +2612,22 @@ impl FileJob for RestoreItemsJob {
 
     /// 実績は捨ててよい。この経路は削除の Undo 専用で、履歴は投入時の pending 文脈が決める
     /// （`apply_completion` が消費するので `Opaque` へは落ちない。#1784）。
-    fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
-        self.fs
-            .as_shell_actionable()
-            .map(|s| s.restore_items(&self.paths, self.hwnd).1)
-            .unwrap_or_else(|| Err(unsupported_write_err()))
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        if let Some(s) = self.fs.as_shell_actionable() {
+            return s.restore_items(&self.paths, self.hwnd).1;
+        }
+        match self.fs.as_writable() {
+            Some(w) if w.supports_trash_restore() => {
+                w.restore_trashed(
+                    &self.paths,
+                    self.names.as_deref(),
+                    Some(ctx.progress),
+                    Some(ctx.cancellation_token),
+                )
+                .1
+            }
+            _ => Err(unsupported_write_err()),
+        }
     }
 }
 

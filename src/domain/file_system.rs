@@ -3009,11 +3009,15 @@ pub trait WritableFileSystem: Send + Sync {
     /// 失敗があれば**最初の失敗**を `Err` で返す（実績は `Result` と別に返す。#1784）。
     /// キャンセルは各項目の前に確認する。
     ///
+    /// `names` は [`delete_items`](Self::delete_items) と同じ意味（`paths` と同順の表示名）。
+    /// ID がフラットな FS が進捗に実名を出すために使う（#467）。
+    ///
     /// 既定は未対応エラー（[`supports_trash_restore`](Self::supports_trash_restore) を宣言した
     /// FS だけが override する）。
     fn restore_trashed(
         &self,
         _paths: &[PathBuf],
+        _names: Option<&[String]>,
         _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> (RestoreOutcome, Result<(), AppError>) {

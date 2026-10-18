@@ -1879,6 +1879,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
     fn restore_trashed(
         &self,
         paths: &[PathBuf],
+        names: Option<&[String]>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> (RestoreOutcome, Result<(), AppError>) {
@@ -1899,7 +1900,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                         first_err.get_or_insert(e);
                     }
                 }
-                let name = self.provider.item_name(path, None, i);
+                let name = self.provider.item_name(path, names, i);
                 emit_progress(progress_callback, &name, i + 1, total);
             }
             Ok::<_, AppError>((restored_any, first_err))

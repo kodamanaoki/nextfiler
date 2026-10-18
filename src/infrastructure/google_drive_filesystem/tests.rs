@@ -1435,6 +1435,7 @@ fn restore_trashed_untrashes_each_item() {
         &[PathBuf::from("gdrive://A"), PathBuf::from("gdrive://B")],
         None,
         None,
+        None,
     );
 
     result.expect("restore should succeed");
@@ -1464,6 +1465,7 @@ fn restore_trashed_continues_past_a_failure() {
     let fs = create_test_fs(&server.url());
     let (outcome, result) = fs.restore_trashed(
         &[PathBuf::from("gdrive://A"), PathBuf::from("gdrive://B")],
+        None,
         None,
         None,
     );

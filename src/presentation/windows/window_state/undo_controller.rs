@@ -181,8 +181,10 @@ pub enum OperationRecord {
         kind: CreateKind,
     },
     /// 削除（ごみ箱送り）。Undo = `trash_paths`（ごみ箱内パス）へ `restore_items` で復元。
+    /// シェルを持たなくてもサーバー側ごみ箱を ID のまま戻せる FS（Google Drive, #2712）は
+    /// `restore_trashed` で戻す（[`restores_deleted_items`]）。
     /// Redo = 元 `paths` を再度ごみ箱送り。`trash_paths` は削除時に捕捉したごみ箱内シェルパスで、
-    /// 空（捕捉漏れ／恒久削除／クラウド）のときは Undo 不可（記録のみ。#563）。
+    /// 空（捕捉漏れ／恒久削除／戻せないクラウド）のときは Undo 不可（記録のみ。#563）。
     ///
     /// 仮想ごみ箱（#1434）へ退避した項目は `virtual_trash` が持つ。Undo は退避先から戻す
     /// （`trash_paths` が同時にあれば同じジョブでシェルの復元もする）。`paths` / `names` は両方の
@@ -383,7 +385,8 @@ impl OperationRecord {
             }
             // Delete の Undo（ごみ箱からの復元）は、削除時に捕捉したごみ箱内パス（`trash_paths`）
             // へ `restore_items`（undelete verb）を実行する（#563）。捕捉できた（＝ごみ箱送りに
-            // 成功した）かつ復元能力を持つローカル FS のときのみ可逆。捕捉漏れ／恒久削除／クラウドは
+            // 成功した）かつ復元能力を持つ FS（ローカル、またはサーバー側ごみ箱を戻せる Google Drive。
+            // #2712）のときのみ可逆。捕捉漏れ／恒久削除／サーバー側ごみ箱を戻せる FS を除くクラウドは
             // `trash_paths` が空になり Undo 不可（記録のみ・厳密逆順は維持）。
             //
             // 仮想ごみ箱（#1434）へ退避した分があれば、それだけで可逆（戻しは退避先からの転送で、
@@ -393,10 +396,7 @@ impl OperationRecord {
                 trash_paths,
                 virtual_trash,
                 ..
-            } => {
-                virtual_trash.is_some()
-                    || (!trash_paths.is_empty() && fs.as_shell_actionable().is_some())
-            }
+            } => virtual_trash.is_some() || (!trash_paths.is_empty() && restores_deleted_items(fs)),
             // Copy/Move は可逆条件を満たしたときのみ構築されるため常に Undo 可能（#560）。
             OperationRecord::Copy { .. } | OperationRecord::Move { .. } => true,
             // 属性/タイムスタンプ一括変更（#939）は旧値を絶対値で書き戻すだけで削除を伴わない
@@ -1251,6 +1251,13 @@ fn deleted_something(undo_info: &Option<TransferUndoInfo>) -> bool {
     undo_info.as_ref().is_some_and(|i| i.changed_any)
 }
 
+/// Delete の Undo の材料（`trash_paths`）を戻せる FS か。シェルのごみ箱（ローカル）か、
+/// サーバー側ごみ箱を ID のまま戻せる FS（Google Drive, #2712）。
+fn restores_deleted_items(fs: &Arc<dyn FileSystem>) -> bool {
+    fs.as_shell_actionable().is_some()
+        || fs.as_writable().is_some_and(|w| w.supports_trash_restore())
+}
+
 fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -> OperationRecord {
     // `pd.fs` を先に取り出すと以降 `pd` を借りられなくなるので、丸ごと分解しておく。
     let PendingDelete {
@@ -1266,7 +1273,7 @@ fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -
     // 復元の材料。出所 FS が 1 つ（`clean`）で、ごみ箱内パスを捕捉でき、かつ復元能力を持つ
     // FS のときだけ意味を持つ。`clean` を見るのは複数 FS を可逆にしないための二重ガード
     // （投入側の `pd.fs` と合わせて 2 か所。#1757）。
-    let restorable = fs.as_shell_actionable().is_some();
+    let restorable = restores_deleted_items(&fs);
     let (captured, deleted, virtual_trash) = match undo_info {
         Some(info) => {
             let captured = if info.clean && restorable {
@@ -1296,7 +1303,8 @@ fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -
     // **消えなかった項目まで**消しにいく——記録は「この操作が実際にしたこと」でなければ、
     // 逆向きにも同じ向きにも正しく再生できない。
     //
-    // **絞る材料は 2 段ある。** 復元の鍵（`captured`）を持てるのはローカル FS だけだが、
+    // **絞る材料は 2 段ある。** 復元の鍵（`captured`）を持てるのはローカル FS と Google Drive
+    // （#2712）だけだが、
     // 「どれが消えたか」（`deleted`）は捕捉非対応の FS でも分かる。鍵で絞れないときに全件へ
     // 戻すと、クラウドの部分失敗が「全部消した」という記録になる。
     //
@@ -4712,8 +4720,16 @@ impl UndoController {
                 hwnd,
             ),
             OperationRecord::Delete {
-                fs, trash_paths, ..
-            } => jm.request_restore_items(trash_paths.clone(), fs.clone(), hwnd),
+                fs,
+                names,
+                trash_paths,
+                ..
+            } => {
+                // `restore_trashed` の進捗に実名を出すための表示名。ローカルの混在記録などで
+                // `trash_paths` と長さがずれうるので、揃っているときだけ渡す。
+                let trash_names = (names.len() == trash_paths.len()).then(|| names.clone());
+                jm.request_restore_items(trash_paths.clone(), trash_names, fs.clone(), hwnd)
+            }
             // Copy の Undo: 生成した dest 群をごみ箱送り（#560）。
             OperationRecord::Copy { dest_fs, items, .. } => {
                 let dests = dests_of(items);
@@ -6306,6 +6322,49 @@ mod tests {
             other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
         }
         assert!(rec.is_undoable());
+    }
+
+    /// シェルを持たず `supports_trash_restore` を宣言する FS（Google Drive, #2712）の削除は、
+    /// 捕捉したサーバー側ごみ箱のパス（`trash == src`）を載せた可逆 Delete になる。判定を
+    /// シェル限定に戻すと `trash_paths` が空になり落ちる。
+    #[test]
+    fn delete_on_trash_restorable_remote_is_undoable() {
+        let mock = MockFileSystem::new(vec![]);
+        mock.set_trash_restore_support(true);
+        assert!(mock.as_shell_actionable().is_none());
+        let fs: Arc<dyn FileSystem> = Arc::new(mock);
+        let pd = PendingDelete {
+            fs: Some(fs),
+            paths: vec![PathBuf::from("gdrive://A")],
+            names: vec!["a.txt".to_string()],
+        };
+        let rec = build_delete_record(pd, Some(delete_info(&[("gdrive://A", "gdrive://A")])));
+        match &rec {
+            OperationRecord::Delete { trash_paths, .. } => {
+                assert_eq!(trash_paths, &vec![trash("gdrive://A")]);
+            }
+            other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
+        }
+        assert!(rec.is_undoable());
+    }
+
+    /// 対照: シェルも `supports_trash_restore` も無い FS（その他のクラウド）は、同じ材料が
+    /// 来ても `trash_paths` を載せず Undo 不可のまま。
+    #[test]
+    fn delete_on_plain_remote_stays_not_undoable() {
+        let mock = MockFileSystem::new(vec![]);
+        assert!(mock.as_shell_actionable().is_none());
+        let fs: Arc<dyn FileSystem> = Arc::new(mock);
+        let pd = PendingDelete {
+            fs: Some(fs),
+            paths: vec![PathBuf::from("gdrive://A")],
+            names: vec!["a.txt".to_string()],
+        };
+        let rec = build_delete_record(pd, Some(delete_info(&[("gdrive://A", "gdrive://A")])));
+        if let OperationRecord::Delete { trash_paths, .. } = &rec {
+            assert!(trash_paths.is_empty());
+        }
+        assert!(!rec.is_undoable());
     }
 
     /// **部分的にしか消えなかった削除は、消えた分だけを可逆に記録する**（#1764）。
