@@ -2315,11 +2315,16 @@ fn whole_or_unchanged(is_done: &[bool]) -> Option<HistoryOutcome> {
 
 /// 仮想ごみ箱（#1434）を含む削除の Undo の記録の分け方。
 ///
-/// 済んだかの判定は項目の材料で分かれる。退避先から戻した項目は実績（`items` の左＝元パス）に
-/// 現れる。同じ削除でシェルのごみ箱へ送った項目は `undelete` が項目ごとの結末を返さないので、
+/// 実績（`items`）は `(着地したパス, 退避先)` で、**退避先で引き当てる**。元パスで引くと、
+/// 衝突で［両方残す］を選んで `a~1.txt` に戻った項目が「`a.txt` を戻した」と読まれ、やり直し
+/// （`Y`）が利用者の残した既存の `a.txt` を消しにいく。済んだ項目のやり直しの対象は着地した
+/// パスへ付け替える（全件済みでも付け替えが要れば `Rewritten`）。
+///
+/// 同じ削除でシェルのごみ箱へ送った項目は `undelete` が項目ごとの結末を返さないので、
 /// **`restore_items` 自身が成功したか**でまとめて決める（ジョブはそのときだけごみ箱内パスを
-/// 実績へ載せる）。ジョブ全体の成否で決めると、戻し転送だけが失敗したときに戻ったシェル側が
-/// 「残り」に入り、判定できないものを済みに倒すと戻っていない項目を次の `Y` が消しにいく。
+/// `(ごみ箱内パス, ごみ箱内パス)` で実績へ載せる）。ジョブ全体の成否で決めると、戻し転送だけが
+/// 失敗したときに戻ったシェル側が「残り」に入り、判定できないものを済みに倒すと戻っていない
+/// 項目を次の `Y` が消しにいく。
 fn split_virtual_delete_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
     let OperationRecord::Delete {
         fs,
@@ -2331,39 +2336,77 @@ fn split_virtual_delete_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> H
     else {
         return HistoryOutcome::Unchanged;
     };
-    let restored: std::collections::HashSet<&Path> =
-        info.items.iter().map(|(orig, _)| orig.as_path()).collect();
-    // シェル側はジョブがごみ箱内パスを実績へ載せたか（`restore_items` 自身が成功したか）で決める。
-    // ジョブ全体の成否で決めると、戻し転送だけが失敗したときに戻ったシェル側が「残り」になる。
-    let shell_done =
-        !trash_paths.is_empty() && trash_paths.iter().all(|t| restored.contains(t.as_path()));
+    // 退避先 → 着地したパス。
+    let landing_by_trash: std::collections::HashMap<&Path, &Path> = info
+        .items
+        .iter()
+        .map(|(landing, trash)| (trash.as_path(), landing.as_path()))
+        .collect();
+    let shell_done = !trash_paths.is_empty()
+        && trash_paths
+            .iter()
+            .all(|t| landing_by_trash.contains_key(t.as_path()));
+    // 元パス → 着地したパス（仮想ごみ箱の項目で、戻せたものだけ）。
+    let landing_of = |p: &PathBuf| -> Option<PathBuf> {
+        v.items
+            .iter()
+            .find(|(orig, _)| orig == p)
+            .and_then(|(_, trash)| landing_by_trash.get(trash.as_path()))
+            .map(|l| l.to_path_buf())
+    };
     let is_virtual = |p: &PathBuf| v.items.iter().any(|(orig, _)| orig == p);
     let is_done: Vec<bool> = paths
         .iter()
         .map(|p| {
             if is_virtual(p) {
-                restored.contains(p.as_path())
+                landing_of(p).is_some()
             } else {
                 shell_done
             }
         })
         .collect();
-    if let Some(outcome) = whole_or_unchanged(&is_done) {
-        return outcome;
+    if is_done.iter().all(|d| !d) {
+        return HistoryOutcome::Unchanged;
     }
     let (done_paths, rest_paths) = partition_by(paths, &is_done);
     let (done_names, rest_names) = partition_by(names, &is_done);
-    let (done_tags, rest_tags) = partition_tag_changes(entry, &is_done);
+    // 済んだ側はやり直しの対象を着地したパスへ付け替える（名前も着地の名前に）。
+    let mut relanded = false;
+    let (done_paths, done_names): (Vec<PathBuf>, Vec<String>) = done_paths
+        .into_iter()
+        .zip(done_names)
+        .map(|(p, n)| match landing_of(&p) {
+            Some(landing) if landing != p => {
+                relanded = true;
+                let name = name_of(&landing, n);
+                (landing, name)
+            }
+            _ => (p, n),
+        })
+        .unzip();
     let (done_virtual, rest_virtual): (Vec<_>, Vec<_>) = v
         .items
         .iter()
         .cloned()
-        .partition(|(orig, _)| restored.contains(orig.as_path()));
+        .partition(|(orig, _)| landing_of(orig).is_some());
+    let done_virtual: Vec<(PathBuf, PathBuf)> = done_virtual
+        .into_iter()
+        .map(|(orig, trash)| (landing_of(&orig).unwrap_or(orig), trash))
+        .collect();
     // シェルのごみ箱の材料はまとめて片側へ寄せる（上の判定と同じ規則）。
     let (done_shell, rest_shell) = if shell_done {
         (trash_paths.clone(), Vec::new())
     } else {
         (Vec::new(), trash_paths.clone())
+    };
+    let all_done = is_done.iter().all(|d| *d);
+    let (done_tags, rest_tags) = if all_done {
+        (
+            (entry.tag_changes.clone(), entry.tag_spans.clone()),
+            (Vec::new(), None),
+        )
+    } else {
+        partition_tag_changes(entry, &is_done)
     };
     let part =
         |paths, names, trash_paths, items: Vec<(PathBuf, PathBuf)>, (tag_changes, tag_spans)| {
@@ -2383,14 +2426,18 @@ fn split_virtual_delete_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> H
                 tag_spans,
             }
         };
+    let done = part(done_paths, done_names, done_shell, done_virtual, done_tags);
+    if all_done {
+        return if relanded {
+            HistoryOutcome::Rewritten {
+                done: Box::new(done),
+            }
+        } else {
+            HistoryOutcome::Whole
+        };
+    }
     HistoryOutcome::Partial {
-        done: Box::new(part(
-            done_paths,
-            done_names,
-            done_shell,
-            done_virtual,
-            done_tags,
-        )),
+        done: Box::new(done),
         rest: Box::new(part(
             rest_paths,
             rest_names,
@@ -14465,5 +14512,37 @@ mod tests {
             )),
             "シェルの復元へは回さない"
         );
+    }
+
+    /// 別名に着地した戻し（［両方残す］）は、やり直しの対象を**着地したパス**へ付け替えて
+    /// Redo 側へ移す。元パス（利用者が残した既存物）のまま移す、で落ちる。
+    #[test]
+    fn virtual_delete_undo_relands_the_redo_target_on_a_renamed_restore() {
+        let remote: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let local: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let trash = PathBuf::from("C:/vt/e/0/a.txt");
+        let entry = history(virtual_delete_record(
+            remote,
+            local,
+            &[("/r/a.txt", trash.to_str().unwrap())],
+        ));
+        let info = TransferUndoInfo {
+            items: vec![(PathBuf::from("/r/a~1.txt"), trash)],
+            changed_any: true,
+            clean: true,
+            ..Default::default()
+        };
+        let HistoryOutcome::Rewritten { done } =
+            split_history_outcome(&entry, true, true, Some(&info))
+        else {
+            panic!("付け替えた記録で Redo 側へ移るべき");
+        };
+        match &done.record {
+            OperationRecord::Delete { paths, names, .. } => {
+                assert_eq!(paths, &vec![PathBuf::from("/r/a~1.txt")]);
+                assert_eq!(names, &vec!["a~1.txt".to_string()]);
+            }
+            _ => panic!("Delete のまま"),
+        }
     }
 }

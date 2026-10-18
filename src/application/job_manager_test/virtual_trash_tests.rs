@@ -495,3 +495,51 @@ fn only_the_user_delete_request_uses_the_virtual_trash() {
     assert!(opened(&user), "利用者の削除は退避する（陽性対照）");
     assert_eq!(entries(&root).len(), 1);
 }
+
+/// 衝突で［両方残す］を選んで別名に着地した項目は、実績に**着地したパス**で載る（元パスの
+/// 既存物を「戻した」と載せると、やり直しがそれを消しにいく）。元パスで載せる、で落ちる。
+#[test]
+fn restore_kept_both_reports_the_actual_landing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let trashed = trash_one(&root);
+    let dest = Arc::new(MockFileSystem::new(vec!["/r/a.txt"]));
+    let (_res, info) = run_choosing(
+        restore_job(trashed.clone(), dest, Vec::new()),
+        OverwriteChoice::KeepBoth,
+    );
+    let items = info.unwrap().items;
+    assert_eq!(items.len(), 1, "別名で戻った");
+    assert_ne!(items[0].0, PathBuf::from("/r/a.txt"), "元パスで載せない");
+    assert_eq!(items[0].1, trashed[0].1, "退避先で引き当てられる");
+    assert!(!trashed[0].1.exists(), "戻せた分の退避先は消える");
+}
+
+/// 出所の削除が途中で止まった**フォルダー**の退避先は残す（消えた子の唯一のコピー）。器ごと
+/// 消さず、実変更として扱う。複製を消す・器を消す・実変更にしない、で落ちる。
+#[test]
+fn delete_job_keeps_the_trash_copy_of_a_partially_deleted_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let (mock, fs) = remote();
+    mock.set_error(PathBuf::from("/r/d"), "permission denied".into());
+
+    let (res, info) = run(delete_job(&fs, &["/r/d"], false, Some(policy(&root, 1024))));
+    assert!(res.is_err(), "出所の削除の失敗は報告する");
+    let info = info.unwrap();
+    assert!(
+        info.virtual_trashed.is_empty(),
+        "取り消しの記録には載せない"
+    );
+    assert!(
+        info.changed_any,
+        "配下が消えたかもしれないので実変更として扱う"
+    );
+    let es = entries(&root);
+    assert_eq!(es.len(), 1, "器は残す");
+    assert_eq!(
+        std::fs::read(es[0].join("0").join("d").join("b.txt")).unwrap(),
+        b"bb",
+        "フォルダーの複製を残す"
+    );
+}

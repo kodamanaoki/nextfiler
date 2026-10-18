@@ -50,6 +50,9 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 pub(super) struct VirtualTrashOutcome {
     /// 退避できた項目の `(元パス, 退避先のローカルパス)`。出所が消えたものだけ。
     pub trashed: Vec<(PathBuf, PathBuf)>,
+    /// 出所の削除が途中で止まった**フォルダー**があったか。配下の一部は消えている（退避先の
+    /// 複製だけが唯一のコピー）ので、複製は消さずに残し、実変更として扱う。
+    pub partial: bool,
 }
 
 /// `paths`（すべて `fs` の項目で、仮想ごみ箱の対象）を退避単位へ移す。
@@ -123,8 +126,27 @@ pub(super) fn trash_into_virtual(
     if let Some(info) = info {
         for (src, dest) in &info.items {
             if info.is_source_retained(fs.as_ref(), src) {
-                // 出所の削除に失敗した（コピーだけ残った）。退避先の複製は要らない。
-                discard_local(policy, std::slice::from_ref(dest));
+                // 出所の削除に失敗した。**ファイル**なら 1 回の削除が成否のどちらかなので出所は
+                // 無傷で、退避先の複製は要らない。**フォルダー**は違う——接続型の再帰削除
+                // （`delete_recursive`）は子を順に消し、途中で止まるとトップレベルが残る。
+                // 残ったフォルダーは配下の無変更を保証しないので、消えた子の唯一のコピーで
+                // ある退避先を残す（取り消しの記録には載せない。元の場所にフォルダーが残って
+                // いて、戻すと結合になる）。種別が分からなければ残す側へ倒す。
+                let is_dir = policy
+                    .local_fs
+                    .get_item(dest)
+                    .map(|i| i.is_dir())
+                    .unwrap_or(true);
+                if is_dir {
+                    log::warn!(
+                        "仮想ごみ箱: 出所の削除が途中で止まったフォルダーの退避先を残す: {} -> {}",
+                        src.display(),
+                        dest.display()
+                    );
+                    outcome.partial = true;
+                } else {
+                    discard_local(policy, std::slice::from_ref(dest));
+                }
                 continue;
             }
             // 実績の出所は**投入した綴り**へ戻して載せる。ローカルのシェル転送は正規化した
@@ -138,8 +160,9 @@ pub(super) fn trash_into_virtual(
             }
         }
     }
-    if outcome.trashed.is_empty() {
-        // 1 件も退避できなかった器（途中まで書いた残骸ごと）は残さない。
+    if outcome.trashed.is_empty() && !outcome.partial {
+        // 1 件も退避できなかった器（途中まで書いた残骸ごと）は残さない。部分削除の
+        // フォルダーの複製を残すときは器ごと残す（マニフェストが元の場所の手がかり）。
         discard_local(policy, std::slice::from_ref(&entry));
     }
     (outcome, result)
@@ -311,7 +334,8 @@ fn discard(local_fs: &Arc<dyn FileSystem>, paths: &[PathBuf]) {
 /// ごみ箱送りで消すから——戻した物の複製が OS のごみ箱に溜まり、「削除した覚えのない物」に見える。
 /// **無人モードは効かせない**（取り消しが 2 度目の破壊にならないように。移動の Undo と同じ）。
 /// 衝突でスキップした項目は退避先に残る。戻せた分は `TransferUndoInfo::items` に
-/// `(元パス, 退避先)` で載る。
+/// `(着地したパス, 退避先)` で載る（別名に着地したら元パスとは違う。記録の分割は退避先で
+/// 引き当て、やり直しの対象を着地したパスへ付け替える）。
 pub struct RestoreVirtualTrashJob {
     /// `(元パス, 退避先のローカルパス)`。
     pub items: Vec<(PathBuf, PathBuf)>,
@@ -396,12 +420,16 @@ impl FileJob for RestoreVirtualTrashJob {
             if let Some(info) = ctx.transfer_undo.borrow_mut().take() {
                 // 既存物へ着地した項目（上書き・結合）は「戻した」と言えない——利用者の物と
                 // 混ざっている。退避先も消さずに残す。
-                for (trash, _dest) in &info.items {
+                //
+                // 実績は**実際に着地したパス**で載せる。衝突で［両方残す］を選ぶと `a~1.txt` の
+                // ような別名に着地する——元パス（`a.txt`、利用者が残した既存物）を「戻した」と
+                // 載せると、やり直し（`Y`）がその既存物を消しにいく。
+                for (trash, dest) in &info.items {
                     if info.overwritten.iter().any(|o| o == trash) {
                         continue;
                     }
-                    if let Some((orig, _)) = pairs.iter().find(|(_, t)| same_path(t, trash)) {
-                        restored.push((orig.clone(), trash.clone()));
+                    if pairs.iter().any(|(_, t)| same_path(t, trash)) {
+                        restored.push((dest.clone(), trash.clone()));
                         landed.push(trash.clone());
                     }
                 }

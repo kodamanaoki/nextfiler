@@ -2381,7 +2381,9 @@ impl FileJob for DeleteJob {
                     let (outcome, vresult) = super::virtual_trash_jobs::trash_into_virtual(
                         ctx, policy, &fs, &vpaths, &vnames, self.hwnd,
                     );
-                    changed_any |= !outcome.trashed.is_empty();
+                    // 部分削除のフォルダー（配下の一部が消えた）も実変更。記録には載らないが、
+                    // 履歴を飛び越えさせない（#1757 の柱）。
+                    changed_any |= !outcome.trashed.is_empty() || outcome.partial;
                     for (src, _) in &outcome.trashed {
                         deleted_paths.push(src.clone());
                         deleted_src_fs.push(super::SourceFs(fs.clone()));
