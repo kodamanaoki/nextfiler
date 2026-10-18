@@ -84,6 +84,9 @@ fn build(state: &mut WindowState, window: HWND) -> Option<PopupRequest<Shown>> {
         .with_icon_style(MenuIconStyle::from_tokens(theme.colors(), theme.scale(16)))
         .with_style(MenuPopupStyle::from_theme(theme));
 
+    // 設定で世代数を減らしていれば、ここで詰める（記録の側は次に載せるまで詰めない）。
+    let limit = super::file_operation_controller::clipboard_history_size(state);
+    state.ui.clipboard.history_mut().truncate(limit);
     let entries = state.ui.clipboard.history().entries();
     if entries.is_empty() {
         builder = builder.add_disabled_item(0, &crate::fl!("clipboard-history-empty"));

@@ -10,11 +10,19 @@
 //!   `WM_CLIPBOARDUPDATE` のたびに他アプリのデータを読む必要があり、遅延レンダリングを起こす）。
 //! - **同じ集合をもう一度載せたら、行を足さずに先頭へ移す**。種別（コピー / 切り取り）は最新の
 //!   操作が勝つ。
-//! - **切り取りの世代は 1 回限り。** 貼り付けの move が成功したら（`finish_paste_move`）、同じ
-//!   集合の切り取り世代を [`ClipboardHistory::consume_cut`] で消す。移動済みの場所を指す行を
-//!   残すと、選んだときに「見つからない」で失敗するだけになる。
+//! - **切り取りの世代は、NextFiler の貼り付けで移動し終えたら消す。** 貼り付けの move が成功
+//!   したら（`finish_paste_move`）、同じ集合の切り取り世代を [`ClipboardHistory::consume_cut`] で
+//!   消す。移動済みの場所を指す行を残すと、選んだときに「見つからない」で失敗するだけになる。
+//!   **Explorer など他アプリへ貼って移動された場合は分からないので残る**（選ぶと転送が
+//!   「見つからない」で失敗する。選ぶ時点でパスを確かめるのは、UI スレッドで SMB に触れるので
+//!   しない）。
 //! - セッション中だけ保持する。仮想ソースは FS のインスタンス（`Arc<dyn FileSystem>`）を握るので
 //!   永続化できず、ローカルのパスも再起動の後には動いているかもしれない。
+//! - 仮想の世代は、その FS のインスタンスを世代が追い出されるまで握り続ける（タブを閉じても）。
+//!   ネストした書庫なら展開済みの一時ディレクトリもそれまで残る。上限（既定 15・最大 100）で
+//!   打ち切られるので、受け入れている。
+//! - 世代数を減らしたときの切り詰めは、次に載せたとき（[`ClipboardHistory::push`]）と一覧を
+//!   開いたとき（[`ClipboardHistory::truncate`]）に行う。
 //!
 //! 行の同一性は [`HistoryEntry::id`]（採番は単調増加）で表す。ポップアップのモーダルループの
 //! 間に履歴が動いても（世代の追い出し・切り取りの消費）、閉じた後に id で引き直せば、表示した行と
@@ -156,6 +164,11 @@ impl ClipboardHistory {
         Some(id)
     }
 
+    /// 新しい順で `limit` 世代を超える分を捨てる（設定で世代数を減らした後に一覧を開いたとき）。
+    pub fn truncate(&mut self, limit: usize) {
+        self.entries.truncate(limit);
+    }
+
     /// 新しい順の全行。
     pub fn entries(&self) -> &[HistoryEntry] {
         &self.entries
@@ -286,6 +299,22 @@ mod tests {
         let mut h = ClipboardHistory::default();
         h.push(local(&["C:\\a"], false), at(9, 0), 15);
         assert_eq!(h.push(local(&["C:\\b"], false), at(9, 1), 0), None);
+        assert!(h.is_empty());
+    }
+
+    /// 世代数を減らした後の切り詰めは、新しい世代を残す。0 なら空になる。
+    #[test]
+    fn truncate_keeps_the_newest() {
+        let mut h = ClipboardHistory::default();
+        for name in ["C:\\a", "C:\\b", "C:\\c"] {
+            h.push(local(&[name], false), at(9, 0), 15);
+        }
+        h.truncate(2);
+        assert_eq!(
+            first_paths(&h),
+            vec![vec![PathBuf::from("C:\\c")], vec![PathBuf::from("C:\\b")]]
+        );
+        h.truncate(0);
         assert!(h.is_empty());
     }
 

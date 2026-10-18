@@ -8210,7 +8210,6 @@ D = \"\"
     }
 
     /// スマートペーストの名前書式（#1367）は未設定なら `None`、設定すれば TOML を往復して残る。
-
     #[test]
     fn paste_name_format_round_trips() {
         assert_eq!(AppConfig::default().paste_name_format(), None);

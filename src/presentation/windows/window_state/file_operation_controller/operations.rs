@@ -6651,6 +6651,22 @@ impl FileOperationController {
     /// 中身が入れ替わるのは、利用者が頼んでいない副作用になる。世代が既に無い（ポップアップを
     /// 開いている間に追い出された・切り取りが消費された）ときは何もしない。
     pub fn paste_from_history(state: &mut WindowState, window: HWND, id: u64) {
+        let Some((payload, dest)) = Self::history_paste_plan(state, id) else {
+            return;
+        };
+        if !Self::place_on_clipboard(state, window, payload) {
+            return;
+        }
+        Self::paste_to(state, window, dest);
+    }
+
+    /// 履歴から貼る世代と宛先を決める（[`paste_from_history`](Self::paste_from_history) の前段）。
+    /// **クリップボードには触れない**——ここで `None` なら載せ直さずに終わる。
+    ///
+    /// 合成ビュー（検索結果・タグ集約）を書き込み可否より先に見る（`real_dest_or_warn`）。検索結果
+    /// の FS は `as_writable()` が基底 FS へ委譲して真を返すので、書き込み可否だけでは載せ直した
+    /// 後の最後の砦（`submit_clipboard_paste`）まで素通りし、断る前にクリップボードが入れ替わる。
+    fn history_paste_plan(state: &mut WindowState, id: u64) -> Option<(HistoryPayload, PasteDest)> {
         let Some(payload) = state
             .ui
             .clipboard
@@ -6661,16 +6677,14 @@ impl FileOperationController {
             log::info!(
                 "クリップボード履歴: 選んだ世代（id {id}）が既に無いので貼り付けを取りやめた"
             );
-            return;
+            return None;
         };
         let dest = Self::current_paste_dest(state);
-        if !Self::writable_or_warn(state, &dest.fs) {
-            return;
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        if !Self::real_dest_or_warn(state, active_idx, &dest.fs) {
+            return None;
         }
-        if !Self::place_on_clipboard(state, window, payload) {
-            return;
-        }
-        Self::paste_to(state, window, dest);
+        Some((payload, dest))
     }
 
     /// Windows クリップボードのファイルを、一覧で選んでいる**サブフォルダーの中へ**貼り付ける
@@ -19415,5 +19429,142 @@ mod dest_input_tests {
             AppError::LocationAliasNotFound("nosuch".into()).message_key(),
             "error-location-alias-not-found-root-hint"
         );
+    }
+}
+
+/// クリップボード履歴（#1433）から貼る経路の判定と、move 完了での切り取り世代の消費。
+#[cfg(test)]
+mod clipboard_history_tests {
+    use super::*;
+
+    /// 履歴に 1 世代（ローカルのコピー）を積み、その id を返す。
+    fn push_local_history(state: &mut WindowState, path: &str, cut: bool) -> u64 {
+        state
+            .ui
+            .clipboard
+            .history_mut()
+            .push(
+                HistoryPayload::Local {
+                    paths: vec![PathBuf::from(path)],
+                    cut,
+                },
+                chrono::Local::now(),
+                15,
+            )
+            .expect("上限 15 なら記録される")
+    }
+
+    /// 履歴から貼る世代は、書き込めない場所・合成ビューでは**載せ直す前に**断る（#1433）。
+    ///
+    /// **落ちる条件**: 前段が書き込み可否（`writable_or_warn`）しか見ない——検索結果の FS は
+    /// `as_writable()` が基底 FS へ委譲して真を返すので、`search://` で計画が通り、断る前に
+    /// クリップボードが選んだ世代へ入れ替わる。対照の物理フォルダーは通ること。
+    #[test]
+    fn history_paste_is_refused_before_touching_the_clipboard_where_it_cannot_land() {
+        use crate::domain::virtual_path::SearchQuery;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::{MockFileSystem, MockReadOnlyFs};
+        use std::sync::Arc;
+
+        // 対照: ローカルの物理フォルダーなら世代と宛先が決まる。
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\work")));
+        let id = push_local_history(&mut state, r"C:\src\a.txt", false);
+        let (payload, dest) = FileOperationController::history_paste_plan(&mut state, id)
+            .expect("物理フォルダーは通る");
+        assert!(!payload.is_cut());
+        assert_eq!(
+            dest.dest,
+            VirtualPath::from_physical(PathBuf::from(r"C:\work"))
+        );
+
+        // 検索結果（合成ビュー）。
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Search {
+                base: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\work"))),
+                query: Box::new(SearchQuery::new("a")),
+            });
+        let id = push_local_history(&mut state, r"C:\src\a.txt", false);
+        assert!(
+            FileOperationController::history_paste_plan(&mut state, id).is_none(),
+            "検索結果では載せ直さない"
+        );
+
+        // 読み取り専用の FS（書庫の中など）。
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_fs_for_test(Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![]))));
+        let id = push_local_history(&mut state, r"C:\src\a.txt", false);
+        assert!(
+            FileOperationController::history_paste_plan(&mut state, id).is_none(),
+            "読み取り専用の場所では載せ直さない"
+        );
+    }
+
+    /// ポップアップを開いている間に追い出された世代の id では何もしない（#1433）。
+    ///
+    /// **落ちる条件**: 行を並び順の index で持ち越す・id を使い回す——追い出しの後に、表示した行
+    /// とは別の世代を貼る。
+    #[test]
+    fn history_paste_does_nothing_for_an_evicted_generation() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\work")));
+        let shown = push_local_history(&mut state, r"C:\src\a.txt", false);
+        // 開いている間に、上限 1 で別の世代が載って `shown` が追い出された。
+        state.ui.clipboard.history_mut().push(
+            HistoryPayload::Local {
+                paths: vec![PathBuf::from(r"C:\src\b.txt")],
+                cut: false,
+            },
+            chrono::Local::now(),
+            1,
+        );
+        assert!(FileOperationController::history_paste_plan(&mut state, shown).is_none());
+    }
+
+    /// 貼り付けの move が完了したら、同じ集合の切り取り世代を履歴から消す（#1433）。
+    ///
+    /// **落ちる条件**: 完了処理（`finish_paste_move`）が `consume_cut` を呼ばない、または投入時の
+    /// 項目（`PendingPasteMove::paths`）でなく別の集合を渡す——移動済みの場所を指す行が残り、
+    /// 選ぶと「見つからない」で失敗する。別の集合の切り取り世代は残ること。
+    #[test]
+    fn a_completed_paste_move_consumes_the_matching_cut_generation() {
+        use crate::presentation::itemviews::shell_binding::tests::HdropDataObject;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use windows::Win32::System::Com::IDataObject;
+
+        let mut state = create_test_state();
+        let other = push_local_history(&mut state, r"C:\src\other.txt", true);
+        let moved = push_local_history(&mut state, r"C:\src\a.txt", true);
+        let data: IDataObject = HdropDataObject {
+            paths: Some(vec![r"C:\src\a.txt".into()]),
+        }
+        .into();
+
+        FileOperationController::finish_paste_move(
+            &mut state,
+            &data,
+            &[PathBuf::from(r"C:\src\a.txt")],
+        );
+
+        let history = state.ui.clipboard.history();
+        assert!(
+            history.get(moved).is_none(),
+            "移動し終えた切り取り世代は消える"
+        );
+        assert!(history.get(other).is_some(), "別の集合の切り取り世代は残る");
     }
 }
