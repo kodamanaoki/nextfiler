@@ -98,6 +98,42 @@ pub(crate) fn build_role_item(
     })
 }
 
+/// 投入中のインフォチップ用サムネイル生成（#1435）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TipThumbJob {
+    pub job_id: crate::application::job_manager::JobId,
+    pub view_id: crate::application::roles_updater::ViewId,
+    /// 生成している項目の安定 ID。
+    pub source_id: usize,
+}
+
+/// インフォチップ用サムネイルの要求をどう扱うか（#1435）。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TipThumbAction {
+    /// 同じ項目のジョブが走っている。止まり直すたびに投入し直さない。
+    AlreadyRunning,
+    /// 投入する。`cancel` は取り消す前のジョブ（別の項目のもの）。
+    Submit {
+        cancel: Option<crate::application::job_manager::JobId>,
+    },
+}
+
+/// 走っているジョブ `current` に対し、`view_id` の安定 ID `source_id` の要求をどう扱うか。
+pub(crate) fn tip_thumb_action(
+    current: Option<TipThumbJob>,
+    view_id: crate::application::roles_updater::ViewId,
+    source_id: usize,
+) -> TipThumbAction {
+    match current {
+        Some(job) if job.view_id == view_id && job.source_id == source_id => {
+            TipThumbAction::AlreadyRunning
+        }
+        other => TipThumbAction::Submit {
+            cancel: other.map(|job| job.job_id),
+        },
+    }
+}
+
 /// ペインのアクティブタブが今サムネイルを要求すべきサイズ（正方・**実ピクセル**, #883）。
 ///
 /// ビューのアイコンサイズ段を DPI 換算した値。ビューが無い（テスト等）ときは既定サイズ。
@@ -620,6 +656,111 @@ impl RolesController {
         true
     }
 
+    /// インフォチップ用のサムネイル生成を投入する（`ILVN_TIP_THUMBNAIL_WANTED`、#1435）。
+    ///
+    /// 対象は通知元ペインのアクティブタブがチップに出している項目。要求は一覧の行と同じ
+    /// [`build_role_item`] で組む（`is_virtual` と書庫内の `entry_fs` の判定を行ごとに変えない）。
+    /// サイズはチップの枠（[`TIP_THUMB_PX`]）の実 px。リゾルバは本物のサムネイルだけを返す派生で、
+    /// 作れない項目はアイコンへ落ち、それを「絵なし」と読む。
+    ///
+    /// 結果は [`Self::handle_role_resolved`] がジョブ ID で振り分ける。`roles_updater` には登録
+    /// しない——可視範囲の解決とは別物で、スクロールで取り消されたり、グリッドの同じ安定 ID の
+    /// サムネイルと解決済みの印を食い合ったりしないようにするため。
+    ///
+    /// [`TIP_THUMB_PX`]: crate::presentation::components::info_tip::TIP_THUMB_PX
+    pub(crate) fn request_tip_thumbnail(state: &mut WindowState, pane_index: usize) {
+        let Some(tab) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|p| p.active_tab())
+        else {
+            return;
+        };
+        let Some(lv) = tab.list_view.as_ref() else {
+            return;
+        };
+        let Some((index, source_id)) = lv.take_pending_tip_thumbnail() else {
+            return;
+        };
+        // 通知は同期なので行がずれていることは無いはずだが、別の項目を生成しないよう確かめる。
+        if lv.stable_id(index) != Some(source_id) {
+            return;
+        }
+        let Some(item) = lv.item_at(index) else {
+            return;
+        };
+        let dpi = lv.dpi().unwrap_or(96);
+        let size =
+            (crate::presentation::components::info_tip::TIP_THUMB_PX * dpi as i32 / 96).max(1);
+        let current = tab.navigator.get_current_path().clone();
+        let fs = tab.navigator.get_current_fs();
+        let view_id = tab.view_id;
+        let Some(role) = build_role_item(source_id, &item, &current, size, Some(&fs)) else {
+            return;
+        };
+        let cancel = match tip_thumb_action(state.ui.tip_thumb_job, view_id, source_id) {
+            TipThumbAction::AlreadyRunning => return,
+            TipThumbAction::Submit { cancel } => cancel,
+        };
+        let Some(jm) = state.services.job_manager.as_ref() else {
+            return;
+        };
+        if let Some(old) = cancel {
+            jm.request_cancel(old);
+        }
+        let resolver = std::sync::Arc::new(
+            crate::infrastructure::thumbnail::ThumbnailResolver::thumbnail_only(
+                state.ui.icons.clone(),
+            ),
+        );
+        let job_id = jm.request_role_resolve(
+            view_id,
+            role,
+            crate::application::roles_updater::RoleKind::Thumbnail,
+            resolver,
+        );
+        state.ui.tip_thumb_job = Some(TipThumbJob {
+            job_id,
+            view_id,
+            source_id,
+        });
+    }
+
+    /// インフォチップ用のジョブ（#1435）の結果なら、そのビューへ渡して `true`。
+    ///
+    /// ジョブ ID だけで照合する。`(view_id, index, kind)` で見ると、グリッドで同じ項目の
+    /// サムネイル（可視範囲の解決）が同時に走っていたときに取り違える（#883 と同じ型）。
+    /// 取り消し済みのジョブの遅れた結果は ID が合わず、従来どおり `mark_resolved` で捨てられる。
+    fn route_tip_thumbnail(
+        state: &mut WindowState,
+        job_id: crate::application::job_manager::JobId,
+        value: &mut Option<crate::application::roles_updater::RoleValue>,
+    ) -> bool {
+        let Some(job) = state.ui.tip_thumb_job.filter(|j| j.job_id == job_id) else {
+            return false;
+        };
+        state.ui.tip_thumb_job = None;
+        let thumb = match value.take() {
+            Some(crate::application::roles_updater::RoleValue::Thumbnail(thumb)) => Some(thumb),
+            // アイコンへのフォールバックは「作れなかった」。
+            _ => None,
+        };
+        let lv = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .flat_map(|p| p.tabs.iter())
+            .find(|t| t.view_id == job.view_id)
+            .and_then(|t| t.list_view.as_ref());
+        if let Some(lv) = lv {
+            lv.apply_tip_thumbnail(job.source_id, thumb);
+        }
+        true
+    }
+
     /// `AppMessage::RoleResolved` を受けて 1 アイテムのアイコンを更新する。
     pub fn handle_role_resolved(
         state: &mut WindowState,
@@ -632,6 +773,14 @@ impl RolesController {
             kind,
             value,
         } = payload;
+
+        let mut value = Some(value);
+        if Self::route_tip_thumbnail(state, job_id, &mut value) {
+            return;
+        }
+        let Some(value) = value else {
+            return;
+        };
 
         // TreeView 用は roles_updater を介さず直接 spawn しているため、TREE_VIEW_ID なら
         // そのまま HTREEITEM のアイコン差し替えに転送する。LV 用は roles_updater 経由で
@@ -760,10 +909,15 @@ impl RolesController {
         // メタデータ全件走査（#1385）も同じタブの後始末。タブが既に取り除かれた経路では呼び出し側が
         // 取り除く前に `cancel_for_view` を呼ぶ。
         super::MetadataSortController::cancel_for_view(state, view_id);
+        // インフォチップ用のサムネイル（#1435）も、このタブのものなら取り消す。
+        let tip_job = state.ui.tip_thumb_job.take_if(|job| job.view_id == view_id);
         let Some(jm) = state.services.job_manager.as_ref() else {
             state.ui.roles_updater.clear(view_id, |_| {});
             return;
         };
+        if let Some(job) = tip_job {
+            jm.request_cancel(job.job_id);
+        }
         state
             .ui
             .roles_updater
@@ -838,6 +992,169 @@ mod tests {
     use crate::presentation::itemviews::columns;
     use crate::presentation::itemviews::item_list_view::ViewMode;
     use std::path::PathBuf;
+
+    // ---- インフォチップのサムネイル（#1435）----
+
+    #[derive(Debug)]
+    struct StubThumb(isize);
+
+    impl crate::application::roles_updater::ThumbBitmap for StubThumb {
+        fn hbitmap(&self) -> isize {
+            self.0
+        }
+    }
+
+    /// 一覧へ `items` を載せ、チップの要求口と受け口の観測ハンドルを返す。
+    #[allow(clippy::type_complexity)]
+    fn seed_tip_list(
+        state: &mut WindowState,
+        items: Vec<crate::domain::FileItem>,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<Option<(usize, usize)>>>,
+        std::sync::Arc<std::sync::Mutex<Vec<(usize, Option<isize>)>>>,
+    ) {
+        use crate::presentation::windows::window_state::pane_test_support::enable_role_resolve_jobs;
+        let mock = crate::tests::mocks::ui_mock::MockListView::new();
+        mock.set_viewport(0, 5);
+        let handles = (
+            mock.pending_tip_thumbnail.clone(),
+            mock.tip_thumbnails.clone(),
+        );
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+        enable_role_resolve_jobs(state);
+        super::super::DirectoryListingController::apply_items_to_pane(state, 0, items, None, true)
+            .expect("apply_items_to_pane should succeed");
+        handles
+    }
+
+    fn images(n: usize) -> Vec<crate::domain::FileItem> {
+        use crate::presentation::windows::window_state::pane_test_support::mk_item;
+        (0..n).map(|i| mk_item(&format!("p{i}.png"))).collect()
+    }
+
+    #[test]
+    fn tip_thumb_action_dedups_the_same_item_and_replaces_others() {
+        use crate::application::job_manager::JobId;
+        use crate::application::roles_updater::ViewId;
+        let running = TipThumbJob {
+            job_id: JobId::from_raw(7),
+            view_id: ViewId(3),
+            source_id: 5,
+        };
+        assert_eq!(
+            tip_thumb_action(None, ViewId(3), 5),
+            TipThumbAction::Submit { cancel: None }
+        );
+        assert_eq!(
+            tip_thumb_action(Some(running), ViewId(3), 5),
+            TipThumbAction::AlreadyRunning
+        );
+        // 別の項目・別のビューなら前のジョブを取り消して投入し直す。
+        for (view, sid) in [(ViewId(3), 6), (ViewId(4), 5)] {
+            assert_eq!(
+                tip_thumb_action(Some(running), view, sid),
+                TipThumbAction::Submit {
+                    cancel: Some(JobId::from_raw(7))
+                },
+                "{view:?} {sid}"
+            );
+        }
+    }
+
+    /// チップの要求は 1 項目 1 本で、可視範囲の解決（`roles_updater`）には載らない。
+    #[test]
+    fn tip_thumbnail_request_runs_one_job_outside_the_roles_updater() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, thumbnail_role_submitted,
+        };
+        let mut state = create_test_state();
+        let (pending, _) = seed_tip_list(&mut state, images(5));
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+
+        *pending.lock().unwrap() = Some((2, 2));
+        RolesController::request_tip_thumbnail(&mut state, 0);
+        let first = state.ui.tip_thumb_job.expect("投入される");
+        assert_eq!((first.view_id, first.source_id), (view_id, 2));
+        assert!(pending.lock().unwrap().is_none(), "要求は取り出される");
+        assert!(
+            !thumbnail_role_submitted(&state, 2),
+            "詳細表示の可視範囲の解決にサムネイルは載らない（チップは別口）"
+        );
+
+        // 同じ項目に止まり直しても投入し直さない。
+        *pending.lock().unwrap() = Some((2, 2));
+        RolesController::request_tip_thumbnail(&mut state, 0);
+        assert_eq!(state.ui.tip_thumb_job, Some(first));
+
+        // 別の項目なら置き換わる。
+        *pending.lock().unwrap() = Some((3, 3));
+        RolesController::request_tip_thumbnail(&mut state, 0);
+        let second = state.ui.tip_thumb_job.expect("置き換わる");
+        assert_eq!(second.source_id, 3);
+        assert_ne!(second.job_id, first.job_id);
+    }
+
+    /// 結果はジョブ ID で振り分けてビューの `apply_tip_thumbnail` へ届け、取り消し済み（置き換え
+    /// 済み）のジョブの遅れた結果は届けない。アイコンへのフォールバックは「作れなかった」。
+    #[test]
+    fn tip_thumbnail_result_routes_by_job_id() {
+        use crate::application::job_manager::RoleResolvedPayload;
+        use crate::application::roles_updater::{RoleKind, RoleValue};
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        let mut state = create_test_state();
+        let (pending, tips) = seed_tip_list(&mut state, images(5));
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let payload = |job_id, index, value| RoleResolvedPayload {
+            job_id,
+            view_id,
+            index,
+            kind: RoleKind::Thumbnail,
+            value,
+        };
+
+        *pending.lock().unwrap() = Some((1, 1));
+        RolesController::request_tip_thumbnail(&mut state, 0);
+        let stale = state.ui.tip_thumb_job.unwrap().job_id;
+        *pending.lock().unwrap() = Some((2, 2));
+        RolesController::request_tip_thumbnail(&mut state, 0);
+        let live = state.ui.tip_thumb_job.unwrap().job_id;
+
+        RolesController::handle_role_resolved(
+            &mut state,
+            payload(stale, 1, RoleValue::Thumbnail(Box::new(StubThumb(11)))),
+        );
+        assert!(tips.lock().unwrap().is_empty(), "置き換え済みの結果は届かない");
+
+        RolesController::handle_role_resolved(
+            &mut state,
+            payload(live, 2, RoleValue::Thumbnail(Box::new(StubThumb(22)))),
+        );
+        assert_eq!(*tips.lock().unwrap(), vec![(2, Some(22))]);
+        assert_eq!(state.ui.tip_thumb_job, None, "届いたら待ちを外す");
+
+        *pending.lock().unwrap() = Some((3, 3));
+        RolesController::request_tip_thumbnail(&mut state, 0);
+        let icon_job = state.ui.tip_thumb_job.unwrap().job_id;
+        RolesController::handle_role_resolved(
+            &mut state,
+            payload(icon_job, 3, RoleValue::Icon(Default::default())),
+        );
+        assert_eq!(tips.lock().unwrap().last(), Some(&(3, None)));
+    }
+
+    /// タブの後始末で、そのタブのチップ用ジョブも外す（届け先が無くなるため）。
+    #[test]
+    fn cleanup_drops_the_tip_job_of_the_view() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        let mut state = create_test_state();
+        let (pending, _) = seed_tip_list(&mut state, images(3));
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        *pending.lock().unwrap() = Some((1, 1));
+        RolesController::request_tip_thumbnail(&mut state, 0);
+        assert!(state.ui.tip_thumb_job.is_some());
+        RolesController::cleanup_roles_for_view(&mut state, view_id);
+        assert_eq!(state.ui.tip_thumb_job, None);
+    }
 
     /// 列の解決ゲートは **詳細（List）モードで列が可視のとき** だけ立つ（#1105 / #1373）。
     /// グリッド／ツリーには列そのものが無いので、可視集合に残っていても投入しない。

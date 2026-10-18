@@ -432,6 +432,19 @@ pub trait ListViewOperation {
     fn take_pending_middle_click(&self) -> Option<usize> {
         None
     }
+    /// インフォチップ用に生成してほしいサムネイルの `(表示 index, 安定 ID)` を取り出す（取り出すと
+    /// クリアする、#1435）。`ILVN_TIP_THUMBNAIL_WANTED` 受信時に呼ぶ。未対応ビューは `None`。
+    fn take_pending_tip_thumbnail(&self) -> Option<(usize, usize)> {
+        None
+    }
+    /// インフォチップ用のサムネイル生成（#1435）の結果を渡す。`None` は「作れなかった」。
+    /// 既定は no-op（`thumb` は drop で解放される）。
+    fn apply_tip_thumbnail(
+        &self,
+        _source_id: usize,
+        _thumb: Option<Box<dyn crate::application::roles_updater::ThumbBitmap>>,
+    ) {
+    }
     /// 保存済みの列幅（#834・`ViewProperties.column_widths` 由来）を適用する。`widths` は列
     /// config キー（"name" 等）→ 96dpi 論理 px。未対応ビューは no-op。既定 no-op。
     fn apply_saved_column_widths(&self, _widths: &std::collections::BTreeMap<String, i32>) {}

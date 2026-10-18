@@ -120,6 +120,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             last_focused_hwnd: None,
             toast_manager: None,
             roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
+            tip_thumb_job: None,
             panels: Vec::new(),
             dir_watchers: Vec::new(),
             search_watchers: Vec::new(),

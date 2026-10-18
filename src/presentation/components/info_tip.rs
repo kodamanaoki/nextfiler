@@ -130,7 +130,10 @@ pub fn fit_image(sw: i32, sh: i32, max: i32) -> (i32, i32) {
     if sw <= 0 || sh <= 0 || max <= 0 {
         return (0, 0);
     }
-    let scale = f64::min(1.0, f64::min(max as f64 / sw as f64, max as f64 / sh as f64));
+    let scale = f64::min(
+        1.0,
+        f64::min(max as f64 / sw as f64, max as f64 / sh as f64),
+    );
     (
         ((sw as f64 * scale).round() as i32).max(1),
         ((sh as f64 * scale).round() as i32).max(1),
@@ -977,7 +980,9 @@ mod tests {
 
     #[test]
     fn wants_thumbnail_for_images_and_videos_only() {
-        for name in ["a.png", "B.JPG", "c.jpeg", "d.webp", "e.mp4", "f.MOV", "g.mkv"] {
+        for name in [
+            "a.png", "B.JPG", "c.jpeg", "d.webp", "e.mp4", "f.MOV", "g.mkv",
+        ] {
             assert!(wants_thumbnail(name, false), "{name}");
         }
         // 画像・動画でない拡張子、拡張子なし、TypeScript と衝突する .ts、フォルダー。

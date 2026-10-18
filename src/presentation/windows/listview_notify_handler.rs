@@ -25,7 +25,8 @@ use crate::presentation::itemviews::item_list_view::{
     ILVN_BACKSPACE, ILVN_BLANK_DBLCLK, ILVN_COLUMN_RESIZED, ILVN_COMMAND_TARGET_CHANGED, ILVN_DROP,
     ILVN_GOT_FOCUS, ILVN_GROUP_CHANGED, ILVN_HEADER_CLICK, ILVN_ICON_SIZE_CHANGED,
     ILVN_ITEM_ACTIVATED, ILVN_LEFT_ARROW, ILVN_MIDDLE_CLICK, ILVN_RENAME_COMMIT, ILVN_RIGHT_ARROW,
-    ILVN_SCROLL_BEGIN, ILVN_SCROLL_END, ILVN_SPRING_NAVIGATE, ILVN_VIEWPORT_CHANGED,
+    ILVN_SCROLL_BEGIN, ILVN_SCROLL_END, ILVN_SPRING_NAVIGATE, ILVN_TIP_THUMBNAIL_WANTED,
+    ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
@@ -147,6 +148,11 @@ pub unsafe fn handle(
         }
         ILVN_SPRING_NAVIGATE => {
             handle_spring_navigate(state, window, pane_index);
+            Some(LRESULT(0))
+        }
+        ILVN_TIP_THUMBNAIL_WANTED => {
+            // インフォチップに添えるサムネイル（#1435）。ビューは投入の手段を持たない。
+            RolesController::request_tip_thumbnail(state, pane_index);
             Some(LRESULT(0))
         }
         _ => None,

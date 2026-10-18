@@ -143,7 +143,9 @@ pub(super) fn on_move(hwnd: HWND, x: i32, y: i32) {
     // ポップアップのオーナーはトップレベルウィンドウでなければならない（このビューは子窓）。
     let owner = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let (palette, dpi) = (state.tip_palette, state.dpi);
-    state.info_tip.show(owner, &content, None, palette, dpi, cur);
+    state
+        .info_tip
+        .show(owner, &content, None, palette, dpi, cur);
 }
 
 /// 軌跡チップの内容。1 行目に方向列（矢印）、2 行目に割り当てられたコマンド名。

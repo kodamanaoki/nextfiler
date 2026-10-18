@@ -20,7 +20,9 @@ use crate::application::mark_pattern::MarkPatternSpec;
 use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
 use crate::domain::suspicious_name::display_safe;
-use crate::presentation::components::info_tip::{self, InfoTip, TipPalette};
+use crate::presentation::components::info_tip::{
+    self, InfoTip, InfoTipContent, TipPalette, TipThumbCache,
+};
 use crate::presentation::components::specs::{
     DropDestination, DropEffectKind, ListDiff, ListDiffApplied, PendingDrop,
 };
@@ -403,6 +405,12 @@ pub const ILVN_LEFT_ARROW: u32 = 0x1B14;
 
 /// 詳細表示・グループ無しで →（修飾キー無し）が押された（#1482）。扱いは [`ILVN_LEFT_ARROW`] と同じ。
 pub const ILVN_RIGHT_ARROW: u32 = 0x1B15;
+
+/// インフォチップに添えるサムネイル（#1435）が手元に無いので作ってほしい。親は通知元ビューから
+/// [`ItemListView::take_pending_tip_thumbnail`] で `(表示 index, 安定 ID)` を引き取り、チップ用の
+/// 生成ジョブを投入する。結果は [`ItemListView::apply_tip_thumbnail`] で返す。ビューはジョブも
+/// 解決層も知らない（グリッドのサムネイルと同じく、投入は親の `RolesController` の仕事）。
+pub const ILVN_TIP_THUMBNAIL_WANTED: u32 = 0x1B16;
 
 // ---- 内部 D&D のビュー間 private メッセージ（#587）----
 //
@@ -1030,6 +1038,15 @@ struct ViewState {
     info_tip: InfoTip,
     /// インフォチップの配色。`palette` と同じくテーマ再適用で更新する。
     tip_palette: TipPalette,
+    /// インフォチップのサムネイル（#1435、安定 ID キー）。グリッドの `thumbnails` とは要求サイズが
+    /// 違うので別に持ち、破棄の契機（一覧の差し替え・DPI 変更・内容/パスの差分）は同じにする。
+    tip_thumbs: TipThumbCache,
+    /// 今出しているインフォチップのうち、サムネイルの到着を待てるもの（#1435）。到着した結果が
+    /// この安定 ID なら、同じ内容・同じアンカーで出し直す。チップを畳むと `None`。
+    tip_shown: Option<ShownTip>,
+    /// 親へ生成を頼むサムネイルの `(表示 index, 安定 ID)`（#1435）。`ILVN_TIP_THUMBNAIL_WANTED` を
+    /// 送る直前に置き、親が [`ItemListView::take_pending_tip_thumbnail`] で取り出す。
+    pending_tip_thumb: Option<(usize, usize)>,
     /// 最後に親へ通知したコマンド対象の要約（#677）。[`command_target_summary`] の戻り値。
     last_command_target: CommandTargetSummary,
     /// ステータスバー向け選択サマリのキャッシュ `(集計時のチェック集合の版数, 結果)`（#680 / #2424）。
@@ -1848,6 +1865,9 @@ impl ItemListView {
             hover: HoverState::default(),
             info_tip: InfoTip::default(),
             tip_palette: TipPalette::from_tokens(theme.colors()),
+            tip_thumbs: TipThumbCache::default(),
+            tip_shown: None,
+            pending_tip_thumb: None,
             last_command_target: CommandTargetSummary::default(),
             selection_summary_cache: None,
             columns: ColumnState::default(),
@@ -1950,8 +1970,10 @@ impl ItemListView {
         // 非同期解決のセルテキスト（「状態」列, #1105）も旧一覧のものなので破棄する。残すと
         // 安定 ID の再利用で遷移先の無関係な行へ古い状態が出る（#1121 と同じ失敗の型）。
         state.cell_overrides.clear();
-        // 旧一覧のサムネイルも無効。退避で HBITMAP を解放する（#534）。
+        // 旧一覧のサムネイルも無効。退避で HBITMAP を解放する（#534）。チップのもの（#1435）も
+        // 同じ安定 ID 空間なので、残すと遷移先の無関係な項目に旧一覧の絵が出る。
         state.thumbnails.clear();
+        state.tip_thumbs.clear();
         state.tree.last_selected_node = None;
         // 新規一覧はモデルが既定（Name 昇順）。トグル基準もリセットする（#540 経路B P2）。
         state.sort.requested = None;
@@ -2070,6 +2092,47 @@ impl ItemListView {
         state.pending_middle_click.take()
     }
 
+    /// インフォチップ用に生成してほしいサムネイルの `(表示 index, 安定 ID)` を取り出す（取り出すと
+    /// クリア、#1435）。`ILVN_TIP_THUMBNAIL_WANTED` 受信時に呼ぶ。
+    pub fn take_pending_tip_thumbnail(&self) -> Option<(usize, usize)> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state.pending_tip_thumb.take()
+    }
+
+    /// インフォチップ用のサムネイル生成（#1435）の結果を受け取る。`thumb` が `None` なら
+    /// 「作れなかった」として覚え、同じ項目では頼み直さない。
+    ///
+    /// 今その項目のチップが出ていれば、絵を添えて同じアンカーで出し直す（チップが大きくなる
+    /// ので位置は測り直す）。畳まれた後に届いたものはキャッシュに入れるだけで、次に止まったとき
+    /// 最初から絵付きで出る。
+    pub fn apply_tip_thumbnail(
+        &self,
+        source_id: usize,
+        thumb: Option<Box<dyn crate::application::roles_updater::ThumbBitmap>>,
+    ) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            // ビュー破棄後: thumb はここで drop され HBITMAP が解放される。
+            return;
+        };
+        state.tip_thumbs.insert(source_id, thumb);
+        let Some(shown) = state
+            .tip_shown
+            .as_ref()
+            .filter(|s| s.source_id == source_id)
+        else {
+            return;
+        };
+        let (content, anchor) = (shown.content.clone(), shown.anchor);
+        let Some(Some(image)) = state.tip_thumbs.get(source_id) else {
+            return;
+        };
+        let owner = unsafe { GetAncestor(self.handle, GA_ROOT) };
+        let (palette, dpi) = (state.tip_palette, state.dpi);
+        state
+            .info_tip
+            .show(owner, &content, Some(image), palette, dpi, anchor);
+    }
+
     /// 中クリックされたツリーノードのハンドルを取り出す（取り出すとクリア、#1418）。
     /// `ILVN_MIDDLE_CLICK` 受信時にツリーのビューへ呼ぶ。List/Grid では常に `None`。
     pub fn take_pending_middle_click_node(&self) -> Option<usize> {
@@ -2146,6 +2209,8 @@ impl ItemListView {
         // apply_theme_all`）が `dpi_changed` を見て再 seed する。
         if state.dpi != dpi {
             let _ = state.thumbnails.clear();
+            // チップの要求サイズ（#1435）も DPI 換算なので同じく作り直させる。
+            state.tip_thumbs.clear();
         }
         state.dpi = dpi;
         state.palette = Palette::from_tokens(theme.colors());
@@ -3714,6 +3779,15 @@ fn open_context_menu_at_press(hwnd: HWND, start: POINT, grabbed: Option<usize>) 
     }
 }
 
+/// サムネイル（#1435）の到着を待っているインフォチップ。届いたときに同じ内容で出し直すために控える。
+struct ShownTip {
+    /// チップの項目の安定 ID。
+    source_id: usize,
+    content: InfoTipContent,
+    /// 出したときのアンカー（スクリーン座標）。出し直しでチップが動かないよう同じ点を使う。
+    anchor: POINT,
+}
+
 /// インフォチップ（#896）を畳み、表示待ち・自動消灯タイマーも止める。
 fn cancel_info_tip(hwnd: HWND, state: &mut ViewState) {
     unsafe {
@@ -3721,6 +3795,7 @@ fn cancel_info_tip(hwnd: HWND, state: &mut ViewState) {
         let _ = KillTimer(Some(hwnd), INFOTIP_AUTOPOP_TIMER_ID);
     }
     state.info_tip.hide();
+    state.tip_shown = None;
 }
 
 /// 表示待ちタイマーの発火。カーソル直下の行を測り直してインフォチップを出す（#896）。
@@ -3755,10 +3830,25 @@ fn show_info_tip(hwnd: HWND) {
     if unsafe { GetCursorPos(&mut anchor) }.is_err() {
         return;
     }
+    // 画像・動画ならサムネイルを添える（#1435）。手元にあれば最初から絵付きで、無ければ
+    // テキストだけで出して親へ生成を頼む（届いたら `apply_tip_thumbnail` が出し直す）。
+    // 「作れなかった」記録がある項目は頼み直さない。
+    let source_id = state.model.as_deref().and_then(|m| m.stable_id(index));
+    let (image, request) = match source_id {
+        Some(sid) if info_tip::wants_thumbnail(&roles.name, roles.is_dir) => {
+            match state.tip_thumbs.get(sid) {
+                Some(cached) => (cached, false),
+                None => (None, true),
+            }
+        }
+        _ => (None, false),
+    };
     // ポップアップのオーナーはトップレベルウィンドウでなければならない（このビューは子窓）。
     let owner = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let (palette, dpi) = (state.tip_palette, state.dpi);
-    state.info_tip.show(owner, &content, None, palette, dpi, anchor);
+    state
+        .info_tip
+        .show(owner, &content, image, palette, dpi, anchor);
     unsafe {
         SetTimer(
             Some(hwnd),
@@ -3767,6 +3857,17 @@ fn show_info_tip(hwnd: HWND) {
             None,
         );
     }
+    let Some(sid) = source_id.filter(|_| request) else {
+        return;
+    };
+    state.tip_shown = Some(ShownTip {
+        source_id: sid,
+        content,
+        anchor,
+    });
+    state.pending_tip_thumb = Some((index, sid));
+    // 親は同期で `take_pending_tip_thumbnail` を呼ぶ（`state` の借用はここまでで終わっている）。
+    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_TIP_THUMBNAIL_WANTED);
 }
 
 /// 現在のカーソル位置がビュー内なら直下の行インデックスを、ビュー外なら `None` を返す（#731）。
