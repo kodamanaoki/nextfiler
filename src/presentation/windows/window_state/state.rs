@@ -520,7 +520,7 @@ pub struct UIState {
     /// ViewId 単位で `set_items` / `update_viewport` / `pause` / `resume` する。
     pub roles_updater: ViewportRolesUpdater,
 
-    /// 投入中のインフォチップ用サムネイル生成（#1435）。ウィンドウあたり 1 本で、別の項目を頼むと
+    /// 投入中のインフォチップ用サムネイル生成（#1435）。ウィンドウあたり 1 本で、頼むたびに
     /// 前のジョブは取り消す（チップは同時に 1 つしか出ない）。完了通知はこのジョブ ID で
     /// 振り分け、`roles_updater` の解決状態には触れない。
     pub tip_thumb_job: Option<crate::presentation::windows::window_state::roles_controller::TipThumbJob>,

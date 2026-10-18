@@ -140,6 +140,57 @@ pub fn fit_image(sw: i32, sh: i32, max: i32) -> (i32, i32) {
     )
 }
 
+/// チップを出すときのサムネイルの扱い（#1435）。`wants` は [`wants_thumbnail`] の結果、`cached`
+/// は [`TipThumbCache::get`] の結果。戻り値は（添える画像, 生成を頼むか）。
+///
+/// 手元に絵があれば最初から添え、「作れなかった」記録なら頼み直さない。未記録なら絵なしで出し、
+/// 生成を頼む。
+pub fn plan_tip_image(wants: bool, cached: Option<Option<TipImage>>) -> (Option<TipImage>, bool) {
+    match (wants, cached) {
+        (false, _) => (None, false),
+        (true, Some(cached)) => (cached, false),
+        (true, None) => (None, true),
+    }
+}
+
+/// ビューが最後に生成を頼んだ項目（#1435）。届いた結果がこれと合うときだけ受け取る。
+///
+/// 親のジョブ ID の照合だけでは足りない。ナビゲーションではタブの `view_id` が変わらず、
+/// 安定 ID も新しい一覧で振り直されるので、移動前に頼んだ結果が移動先の同じ安定 ID の別の項目へ
+/// 付いてしまう。差分（内容の更新・改名）の前に頼んだ結果も古い絵になる。一覧の差し替えと差分で
+/// [`forget`](Self::forget) し、受け取りは [`accept`](Self::accept) で 1 回だけ通す。
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct TipThumbRequest(Option<usize>);
+
+impl TipThumbRequest {
+    /// `source_id` の生成を頼んだ。前に頼んでいたものは受け取らなくなる。
+    pub fn ask(&mut self, source_id: usize) {
+        self.0 = Some(source_id);
+    }
+
+    /// 頼んだ記録を捨てる（一覧の差し替え）。
+    pub fn forget(&mut self) {
+        self.0 = None;
+    }
+
+    /// `source_id` を頼んでいたら捨てる（その項目の差分）。
+    pub fn forget_if(&mut self, source_id: usize) {
+        if self.0 == Some(source_id) {
+            self.0 = None;
+        }
+    }
+
+    /// 届いた結果を受け取るか。頼んでいた項目なら `true` を返して記録を消す。
+    pub fn accept(&mut self, source_id: usize) -> bool {
+        if self.0 == Some(source_id) {
+            self.0 = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// チップのサムネイルのキャッシュ（安定 ID キー・LRU, #1435）。値の `None` は「作れなかった」の
 /// 記録で、同じ項目に止まるたびに生成を頼み直さないために持つ。
 ///
@@ -1081,6 +1132,52 @@ mod tests {
         assert_eq!(shown.hbitmap(), 11);
         drop(shown);
         assert_eq!(freed_count(&freed), 2);
+    }
+
+    #[test]
+    fn plan_requests_only_unrecorded_media() {
+        let freed = Freed::default();
+        let image: TipImage = Rc::new(thumb(5, &freed).unwrap());
+        // 対象外は記録があっても絵も要求も無し。
+        assert!(matches!(
+            plan_tip_image(false, Some(Some(image.clone()))),
+            (None, false)
+        ));
+        // 手元の絵はそのまま添え、頼み直さない。
+        let (img, request) = plan_tip_image(true, Some(Some(image)));
+        assert_eq!(img.map(|i| i.hbitmap()), Some(5));
+        assert!(!request);
+        // 「作れなかった」記録は頼み直さない。
+        assert!(matches!(plan_tip_image(true, Some(None)), (None, false)));
+        // 未記録なら頼む。
+        assert!(matches!(plan_tip_image(true, None), (None, true)));
+    }
+
+    #[test]
+    fn request_accepts_only_the_latest_ask_once() {
+        let mut req = TipThumbRequest::default();
+        assert!(!req.accept(1), "頼んでいない結果は受け取らない");
+        req.ask(1);
+        req.ask(2);
+        assert!(!req.accept(1), "置き換えた前の要求は受け取らない");
+        assert!(req.accept(2));
+        assert!(!req.accept(2), "受け取りは 1 回だけ");
+    }
+
+    #[test]
+    fn request_is_forgotten_on_list_change_and_on_its_diff() {
+        let mut req = TipThumbRequest::default();
+        // 一覧の差し替え（ナビゲーション）: 移動先の同じ安定 ID の項目へ付けない。
+        req.ask(1);
+        req.forget();
+        assert!(!req.accept(1));
+        // 差分は当の項目だけ捨てる。
+        req.ask(3);
+        req.forget_if(4);
+        assert!(req.accept(3), "別の項目の差分では捨てない");
+        req.ask(3);
+        req.forget_if(3);
+        assert!(!req.accept(3), "内容が変わった項目の古い結果は受け取らない");
     }
 
     #[test]

@@ -107,33 +107,6 @@ pub struct TipThumbJob {
     pub source_id: usize,
 }
 
-/// インフォチップ用サムネイルの要求をどう扱うか（#1435）。
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum TipThumbAction {
-    /// 同じ項目のジョブが走っている。止まり直すたびに投入し直さない。
-    AlreadyRunning,
-    /// 投入する。`cancel` は取り消す前のジョブ（別の項目のもの）。
-    Submit {
-        cancel: Option<crate::application::job_manager::JobId>,
-    },
-}
-
-/// 走っているジョブ `current` に対し、`view_id` の安定 ID `source_id` の要求をどう扱うか。
-pub(crate) fn tip_thumb_action(
-    current: Option<TipThumbJob>,
-    view_id: crate::application::roles_updater::ViewId,
-    source_id: usize,
-) -> TipThumbAction {
-    match current {
-        Some(job) if job.view_id == view_id && job.source_id == source_id => {
-            TipThumbAction::AlreadyRunning
-        }
-        other => TipThumbAction::Submit {
-            cancel: other.map(|job| job.job_id),
-        },
-    }
-}
-
 /// ペインのアクティブタブが今サムネイルを要求すべきサイズ（正方・**実ピクセル**, #883）。
 ///
 /// ビューのアイコンサイズ段を DPI 換算した値。ビューが無い（テスト等）ときは既定サイズ。
@@ -700,15 +673,15 @@ impl RolesController {
         let Some(role) = build_role_item(source_id, &item, &current, size, Some(&fs)) else {
             return;
         };
-        let cancel = match tip_thumb_action(state.ui.tip_thumb_job, view_id, source_id) {
-            TipThumbAction::AlreadyRunning => return,
-            TipThumbAction::Submit { cancel } => cancel,
-        };
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
-        if let Some(old) = cancel {
-            jm.request_cancel(old);
+        // 走っているジョブは、同じ (view, 安定 ID) でも取り消して置き換える。ナビゲーションでは
+        // `view_id` が変わらず安定 ID も振り直されるので、「同じ項目」はこの 2 つでは判定できない
+        // （移動前の結果を移動先の別の項目へ付けることになる）。ビューが頼むのはチップを出す
+        // ときだけなので、置き換えの費用は止まり直し 1 回ぶんで済む。
+        if let Some(old) = state.ui.tip_thumb_job.take() {
+            jm.request_cancel(old.job_id);
         }
         let resolver = std::sync::Arc::new(
             crate::infrastructure::thumbnail::ThumbnailResolver::thumbnail_only(
@@ -1031,36 +1004,10 @@ mod tests {
         (0..n).map(|i| mk_item(&format!("p{i}.png"))).collect()
     }
 
-    #[test]
-    fn tip_thumb_action_dedups_the_same_item_and_replaces_others() {
-        use crate::application::job_manager::JobId;
-        use crate::application::roles_updater::ViewId;
-        let running = TipThumbJob {
-            job_id: JobId::from_raw(7),
-            view_id: ViewId(3),
-            source_id: 5,
-        };
-        assert_eq!(
-            tip_thumb_action(None, ViewId(3), 5),
-            TipThumbAction::Submit { cancel: None }
-        );
-        assert_eq!(
-            tip_thumb_action(Some(running), ViewId(3), 5),
-            TipThumbAction::AlreadyRunning
-        );
-        // 別の項目・別のビューなら前のジョブを取り消して投入し直す。
-        for (view, sid) in [(ViewId(3), 6), (ViewId(4), 5)] {
-            assert_eq!(
-                tip_thumb_action(Some(running), view, sid),
-                TipThumbAction::Submit {
-                    cancel: Some(JobId::from_raw(7))
-                },
-                "{view:?} {sid}"
-            );
-        }
-    }
-
-    /// チップの要求は 1 項目 1 本で、可視範囲の解決（`roles_updater`）には載らない。
+    /// チップの要求はウィンドウあたり 1 本で、可視範囲の解決（`roles_updater`）には載らない。
+    /// 同じ項目でも頼み直せば置き換える——ナビゲーションでは `view_id` が変わらず安定 ID も
+    /// 振り直されるので、(view, 安定 ID) が同じでも別の項目でありうる（重複抑止で弾くと、移動先の
+    /// 項目のジョブが投入されず移動前の結果が付く）。
     #[test]
     fn tip_thumbnail_request_runs_one_job_outside_the_roles_updater() {
         use crate::presentation::windows::window_state::pane_test_support::{
@@ -1080,10 +1027,12 @@ mod tests {
             "詳細表示の可視範囲の解決にサムネイルは載らない（チップは別口）"
         );
 
-        // 同じ項目に止まり直しても投入し直さない。
+        // 同じ (view, 安定 ID) でも置き換える。
         *pending.lock().unwrap() = Some((2, 2));
         RolesController::request_tip_thumbnail(&mut state, 0);
-        assert_eq!(state.ui.tip_thumb_job, Some(first));
+        let again = state.ui.tip_thumb_job.expect("置き換わる");
+        assert_eq!(again.source_id, 2);
+        assert_ne!(again.job_id, first.job_id);
 
         // 別の項目なら置き換わる。
         *pending.lock().unwrap() = Some((3, 3));

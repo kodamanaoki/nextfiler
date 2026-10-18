@@ -21,7 +21,7 @@ use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
 use crate::domain::suspicious_name::display_safe;
 use crate::presentation::components::info_tip::{
-    self, InfoTip, InfoTipContent, TipPalette, TipThumbCache,
+    self, InfoTip, InfoTipContent, TipPalette, TipThumbCache, TipThumbRequest,
 };
 use crate::presentation::components::specs::{
     DropDestination, DropEffectKind, ListDiff, ListDiffApplied, PendingDrop,
@@ -1047,6 +1047,9 @@ struct ViewState {
     /// 親へ生成を頼むサムネイルの `(表示 index, 安定 ID)`（#1435）。`ILVN_TIP_THUMBNAIL_WANTED` を
     /// 送る直前に置き、親が [`ItemListView::take_pending_tip_thumbnail`] で取り出す。
     pending_tip_thumb: Option<(usize, usize)>,
+    /// 最後に生成を頼んだ項目（#1435）。結果はこれと合うときだけ受け取る。一覧の差し替えと
+    /// その項目の差分で捨てる（同じ安定 ID の別の項目や、変わる前の内容の絵を付けないため）。
+    tip_requested: TipThumbRequest,
     /// 最後に親へ通知したコマンド対象の要約（#677）。[`command_target_summary`] の戻り値。
     last_command_target: CommandTargetSummary,
     /// ステータスバー向け選択サマリのキャッシュ `(集計時のチェック集合の版数, 結果)`（#680 / #2424）。
@@ -1868,6 +1871,7 @@ impl ItemListView {
             tip_thumbs: TipThumbCache::default(),
             tip_shown: None,
             pending_tip_thumb: None,
+            tip_requested: TipThumbRequest::default(),
             last_command_target: CommandTargetSummary::default(),
             selection_summary_cache: None,
             columns: ColumnState::default(),
@@ -1974,6 +1978,7 @@ impl ItemListView {
         // 同じ安定 ID 空間なので、残すと遷移先の無関係な項目に旧一覧の絵が出る。
         state.thumbnails.clear();
         state.tip_thumbs.clear();
+        state.tip_requested.forget();
         state.tree.last_selected_node = None;
         // 新規一覧はモデルが既定（Name 昇順）。トグル基準もリセットする（#540 経路B P2）。
         state.sort.requested = None;
@@ -2100,7 +2105,8 @@ impl ItemListView {
     }
 
     /// インフォチップ用のサムネイル生成（#1435）の結果を受け取る。`thumb` が `None` なら
-    /// 「作れなかった」として覚え、同じ項目では頼み直さない。
+    /// 「作れなかった」として覚え、同じ項目では頼み直さない。最後に頼んだ項目でなければ
+    /// （頼んだ後に一覧が差し替わった・その項目が変わった）捨てる。
     ///
     /// 今その項目のチップが出ていれば、絵を添えて同じアンカーで出し直す（チップが大きくなる
     /// ので位置は測り直す）。畳まれた後に届いたものはキャッシュに入れるだけで、次に止まったとき
@@ -2114,6 +2120,9 @@ impl ItemListView {
             // ビュー破棄後: thumb はここで drop され HBITMAP が解放される。
             return;
         };
+        if !state.tip_requested.accept(source_id) {
+            return;
+        }
         state.tip_thumbs.insert(source_id, thumb);
         let Some(shown) = state
             .tip_shown
@@ -2131,6 +2140,15 @@ impl ItemListView {
         state
             .info_tip
             .show(owner, &content, Some(image), palette, dpi, anchor);
+        // 自動消灯は出し直しから数え直す。消灯の直前に届くと、絵付きのチップが一瞬で消える。
+        unsafe {
+            SetTimer(
+                Some(self.handle),
+                INFOTIP_AUTOPOP_TIMER_ID,
+                INFOTIP_AUTOPOP_MS,
+                None,
+            );
+        }
     }
 
     /// 中クリックされたツリーノードのハンドルを取り出す（取り出すとクリア、#1418）。
@@ -3832,16 +3850,13 @@ fn show_info_tip(hwnd: HWND) {
     }
     // 画像・動画ならサムネイルを添える（#1435）。手元にあれば最初から絵付きで、無ければ
     // テキストだけで出して親へ生成を頼む（届いたら `apply_tip_thumbnail` が出し直す）。
-    // 「作れなかった」記録がある項目は頼み直さない。
     let source_id = state.model.as_deref().and_then(|m| m.stable_id(index));
     let (image, request) = match source_id {
-        Some(sid) if info_tip::wants_thumbnail(&roles.name, roles.is_dir) => {
-            match state.tip_thumbs.get(sid) {
-                Some(cached) => (cached, false),
-                None => (None, true),
-            }
-        }
-        _ => (None, false),
+        Some(sid) => info_tip::plan_tip_image(
+            info_tip::wants_thumbnail(&roles.name, roles.is_dir),
+            state.tip_thumbs.get(sid),
+        ),
+        None => (None, false),
     };
     // ポップアップのオーナーはトップレベルウィンドウでなければならない（このビューは子窓）。
     let owner = unsafe { GetAncestor(hwnd, GA_ROOT) };
@@ -3866,6 +3881,7 @@ fn show_info_tip(hwnd: HWND) {
         anchor,
     });
     state.pending_tip_thumb = Some((index, sid));
+    state.tip_requested.ask(sid);
     // 親は同期で `take_pending_tip_thumbnail` を呼ぶ（`state` の借用はここまでで終わっている）。
     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_TIP_THUMBNAIL_WANTED);
 }

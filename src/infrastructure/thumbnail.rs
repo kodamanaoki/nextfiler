@@ -477,6 +477,11 @@ impl ThumbnailResolver {
     /// [`resolve_icon`] に委ねる（#1374。サムネイル生成に失敗したときのフォールバックでも
     /// アイコン取得のチューニングは効く）。
     fn icon_fallback(&self, item: &RoleItem) -> RoleValue {
+        // チップ用（#1435）はアイコンを「絵なし」と読んで捨てるので、シェルへ引きに行かない
+        // （ネットワーク上では 1 回ずつの `SHGetFileInfoW` が無駄な I/O になる）。
+        if self.thumbnail_only {
+            return RoleValue::Icon(crate::application::item_model::IconRef::default());
+        }
         RoleValue::Icon(resolve_icon(
             &item.path,
             item.file_type,
