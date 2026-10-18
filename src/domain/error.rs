@@ -950,7 +950,12 @@ impl AppError {
             AppError::VolumeLabelNotFound(_) => "error-volume-label-not-found",
             AppError::VolumeLabelAmbiguous { .. } => "error-volume-label-ambiguous",
             AppError::AliasSubpathUnsupported(_) => "error-alias-subpath-unsupported",
-            AppError::LocationAliasNotFound(_) => "error-location-alias-not-found",
+            // `~` に「`\` で始めて」は当てはまらない（`\~` にしても意味が無い）。比較を文字で
+            // 書くのは、この関数の文字列リテラルがすべてカタログのキーとして検査されるため。
+            AppError::LocationAliasNotFound(alias) if alias.starts_with('~') => {
+                "error-location-alias-not-found"
+            }
+            AppError::LocationAliasNotFound(_) => "error-location-alias-not-found-root-hint",
             AppError::SharingLinkNotInAccount(_) => "error-sharing-link-not-in-account",
             AppError::InvalidFileName(_) => "error-invalid-file-name",
             AppError::UntrashableName(_) => "error-untrashable-name",

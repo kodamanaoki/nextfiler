@@ -6442,6 +6442,42 @@ fn a_link_destination_expands_a_folder_alias() {
     assert_eq!(dir, std::path::PathBuf::from("C:\\p"));
 }
 
+/// 書庫の中から取り出す先（部分展開, `open_partial_extract`）もエイリアスを展開する（#2706）。
+/// 4 入口のうち最後の確定経路で、展開しなければ `\proj\out` へ書く。
+#[test]
+fn a_partial_extract_destination_expands_a_folder_alias() {
+    use crate::application::job_manager::file_op;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    crate::tests::i18n::init_i18n();
+    let mut setup = TestSetup::new();
+    let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
+    register_proj_alias(&setup);
+    open_an_archive_in_the_active_pane(&mut setup);
+    dialogs.push_input_result(Some("/proj\\out".to_string()));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_extract_paths(s, w)
+    });
+
+    assert!(
+        setup.state.ui.processing_tasks_count > 0,
+        "展開できる宛先なのに取り出しを投入していない: {:?}",
+        dialogs.error_calls.lock().unwrap()
+    );
+    notifier.wait_for_completion(file_op::COPY_ITEMS);
+    let dest = setup
+        .fs
+        .get_calls()
+        .into_iter()
+        .find_map(|c| match c {
+            CallLog::CopyItems(_, dest) => Some(dest),
+            _ => None,
+        })
+        .expect("取り出しがコピーとして FS へ届くべき");
+    assert_eq!(dest, std::path::PathBuf::from("C:\\p\\out"));
+}
+
 // ---------------------------------------------------------------------------------------------
 // リンク作成（#1342）
 // ---------------------------------------------------------------------------------------------

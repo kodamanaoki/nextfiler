@@ -9312,6 +9312,10 @@ impl FileOperationController {
         match expand(trimmed, sources)? {
             AliasOutcome::Expanded(path) => Ok(path),
             AliasOutcome::NotAlias => match alias_form_name(trimmed) {
+                // `/$` 単独はラベルの書き忘れ。名前「$」のエイリアスとして知らせても伝わらない。
+                Some("$") => Err(crate::domain::error::AppError::VolumeLabelNotFound(
+                    String::new(),
+                )),
                 Some(name) => Err(crate::domain::error::AppError::LocationAliasNotFound(
                     name.to_string(),
                 )),
@@ -19116,11 +19120,7 @@ mod dest_input_tests {
     /// 一致しないエイリアスの形は、ルート相対・cwd 相対へ落とさずに止める。
     #[test]
     fn unmatched_alias_forms_are_errors() {
-        for (raw, name) in [
-            ("/nosuch", "nosuch"),
-            (" /nosuch\\x", "nosuch"),
-            ("/$", "$"),
-        ] {
+        for (raw, name) in [("/nosuch", "nosuch"), (" /nosuch\\x", "nosuch")] {
             assert!(
                 matches!(dest(raw, true), Err(AppError::LocationAliasNotFound(n)) if n == name),
                 "{raw:?}"
@@ -19130,10 +19130,27 @@ mod dest_input_tests {
             dest("~", false),
             Err(AppError::LocationAliasNotFound(n)) if n == "~"
         ));
-        // ボリュームラベルは展開側の固有のエラーのまま。
+        // ボリュームラベルは展開側の固有のエラーのまま。`/$` 単独はラベルの書き忘れとして同じ種類。
         assert!(matches!(
             dest("/$usb", true),
             Err(AppError::VolumeLabelNotFound(_))
         ));
+        assert!(matches!(
+            dest("/$", true),
+            Err(AppError::VolumeLabelNotFound(l)) if l.is_empty()
+        ));
+    }
+
+    /// `~` には「`\` で始めて」の案内を付けない（`\~` は別物）。`/名前` には付ける。
+    #[test]
+    fn the_root_hint_is_only_for_slash_names() {
+        assert_eq!(
+            AppError::LocationAliasNotFound("~".into()).message_key(),
+            "error-location-alias-not-found"
+        );
+        assert_eq!(
+            AppError::LocationAliasNotFound("nosuch".into()).message_key(),
+            "error-location-alias-not-found-root-hint"
+        );
     }
 }
