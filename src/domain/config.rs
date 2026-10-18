@@ -3316,13 +3316,13 @@ pub struct FileOperationsConfig {
 }
 
 /// 仮想ごみ箱（#1434）の保持日数の既定。
-const DEFAULT_VIRTUAL_TRASH_DAYS: u32 = 7;
+pub const DEFAULT_VIRTUAL_TRASH_DAYS: u32 = 7;
 /// 仮想ごみ箱の保持日数の上限（約 10 年）。
-const MAX_VIRTUAL_TRASH_DAYS: u32 = 3650;
+pub const MAX_VIRTUAL_TRASH_DAYS: u32 = 3650;
 /// 仮想ごみ箱の退避サイズ上限（MiB）の既定。
-const DEFAULT_VIRTUAL_TRASH_MAX_MB: u64 = 1024;
+pub const DEFAULT_VIRTUAL_TRASH_MAX_MB: u64 = 1024;
 /// 仮想ごみ箱の退避サイズ上限（MiB）の最大（1 TiB）。
-const MAX_VIRTUAL_TRASH_MAX_MB: u64 = 1_048_576;
+pub const MAX_VIRTUAL_TRASH_MAX_MB: u64 = 1_048_576;
 
 /// ディレクトリ監視（自動更新）のチューニング（#1375）。`[watch]` セクション。
 ///
