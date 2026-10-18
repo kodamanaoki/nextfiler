@@ -106,16 +106,18 @@ Application
 （`src/infrastructure/local_filesystem/archive_source.rs`。#2074 / #2082 / #2088）。`Read + Seek` を
 実装しているので、`zip::ZipArchive::new` や各ストリーム復号器へは `File` と同じように渡せる。
 閲覧側のプロバイダーと、作成側の圧縮元（zip / 7z は #2082、tar 系は #2089）・展開側の書庫・
-`ArchiveProvider` の外にある設定一式の読み込み（`settings_archive`、#2121）がこの 1 つの読み口に
-乗っており、**乗せられる形式で素の `File::open` を使って書庫を読む箇所は、閲覧・作成・展開側には
-残っていない**（書庫内の編集 `zip_edit.rs` は例外。下記）。新しい形式も同じにする。`AppError` を持たない呼び出し元は `archive_source::failure_or`
+`ArchiveProvider` の外にある設定一式の読み込み（`settings_archive`、#2121）・書庫内の編集
+（`zip_edit.rs` の書庫と追加元、#2710）がこの 1 つの読み口に乗っており、**乗せられる形式で素の
+`File::open` を使って書庫を読む箇所は残っていない**。新しい形式も同じにする。`AppError` を持たない呼び出し元は `archive_source::failure_or`
 （`failure_or_io` の戻りの型を固定しない本体）で同じ分類規則を自分のエラー型に載せる。
 
-例外は **rar のエントリ走査**（`unrar::Archive::new` / `with_password`）と、書庫内の編集
-`src/infrastructure/zip_edit.rs`（#1477）の 2 つ。後者は `Src::load` が EOCD の検査（`File::open`）と
-`ZipArchive::new(File::open(..))` で素の `File` を使い、`ArchiveSource` に載っていない
-（`tests/archive_source_open_scan_test.rs` の走査対象にも入らない）。編集は書庫全体を同じフォルダーの
-一時ファイルへ書き直して置き換える前提の経路である（コード側の扱いはこの文書の範囲外）。
+例外は **rar のエントリ走査**（`unrar::Archive::new` / `with_password`）だけ。
+
+書庫内の編集（`src/infrastructure/zip_edit.rs`）は #2710 までこの例外に数えていた。編集は書庫全体を
+読み直して一時ファイルへ書き直すので、大きな書庫を NAS 上で編集すると途中の瞬断で操作ごと失敗して
+いた（書庫は変わらない）。今は EOCD の検査・`ZipArchive::new`・バイト範囲の写しのすべてが
+`ArchiveSource` を読み、瞬断は再開される。zip の失敗は閲覧側と同じ `zip_failure_or_io` で分類する。
+書き出し（一時ファイルへの書き込みと `ReplaceFileW`）の瞬断は再開しない。
 
 rar のエントリ走査は **パスから直接開く** API しか
 公開していないため乗っていない（エントリ走査では `cancel` を使わない。provider の `impl` 直前の
@@ -141,8 +143,8 @@ libunrar が OS のエラーコードを `ERAR_EOPEN` / `ERAR_EREAD` に畳ん�
 provider にその旨をコメントで残し、この段落の例外に足すこと。
 
 素の `File::open` 等が provider の非テスト行に戻らないことは `tests/archive_source_open_scan_test.rs`
-が走査で縛る（#2122。対象は `*_provider.rs` / `iso_provider/` / `local_filesystem/archive.rs` を
-glob で導出する）。
+が走査で縛る（#2122。対象は `*_provider.rs` / `iso_provider/` / `local_filesystem/archive.rs` /
+直下の `*_edit.rs`（#2710）を glob で導出する）。
 
 理由は 3 つ。
 
@@ -491,6 +493,8 @@ provider 側の契約は変わらない——**受け取った物理パスでそ
 渡し、editor（`zip_edit.rs`）は書庫全体を同じフォルダーの一時ファイルへ書き直して、`ReplaceFileW` で
 原子的に置き換える（ACL・属性・作成日時は保たれる）。`writable.rs` に `ReplaceFileW` の呼び出しは無い。
 他のプログラムが書庫を開いていると置き換えに失敗し、書庫は変わらない。
+アクセス拒否（一時ファイルを作れないフォルダー・読み取り専用属性の書庫）は他の直接 API の書き込みと
+同じ専用の文言で伝える（[elevation.md §6](../specs/operations/elevation.md#6-シェルを通らない操作)。#2710）。
 
 書庫 FS は、書き込みに関わる次の能力も持つ。
 
