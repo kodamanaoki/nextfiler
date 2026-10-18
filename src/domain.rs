@@ -46,6 +46,7 @@ pub mod romaji;
 pub mod search_backend;
 pub mod shell_new;
 pub mod shortcut;
+pub mod similar_name;
 pub mod split_size;
 pub mod suspicious_name;
 pub mod sync_status;
