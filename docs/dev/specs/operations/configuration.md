@@ -2149,6 +2149,7 @@ seq_width = 3
 
 [[batch_rename_presets]]
 name = "空白をアンダースコアへ・小文字"
+name_template = "{name}"
 search = " "
 replace = "_"
 case_mode = "lower"
