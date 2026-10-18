@@ -504,6 +504,14 @@ cascade-dest-here = このフォルダーへ
 cascade-dest-loading = 読み込み中…
 cascade-dest-error = サブフォルダーを読み込めませんでした
 nav-history-truncated = 他 {$count} 件は表示していません
+clipboard-history-items = { $others ->
+    [0] {$name}
+   *[other] {$name} ほか {$others} 件
+}
+clipboard-history-kind-copy = コピー
+clipboard-history-kind-cut = 切り取り
+clipboard-history-row = {$time}  {$items}（{$kind}）
+clipboard-history-empty = クリップボード履歴はありません
 search-result-name = 検索: {$term}
 flatten-result-name = サブフォルダーを含む: {$name}
 # タグ集約ビュー（tag://{id}, #1318）のタブ名／パンくず表示。

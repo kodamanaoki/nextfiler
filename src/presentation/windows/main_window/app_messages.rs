@@ -862,6 +862,9 @@ pub unsafe fn handle(
                     PopupMenuKind::NavHistory => {
                         crate::presentation::windows::window_state::history_popup::open(hwnd)
                     }
+                    PopupMenuKind::ClipboardHistory => {
+                        crate::presentation::windows::window_state::clipboard_history_popup::open(hwnd)
+                    }
                     PopupMenuKind::FilterPreset => {
                         crate::presentation::windows::window_state::filter_preset_menu::open(hwnd)
                     }

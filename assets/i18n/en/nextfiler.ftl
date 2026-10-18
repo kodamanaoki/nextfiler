@@ -505,6 +505,14 @@ cascade-dest-here = This Folder
 cascade-dest-loading = Loading…
 cascade-dest-error = Could not read subfolders
 nav-history-truncated = {$count} more not shown
+clipboard-history-items = { $others ->
+    [0] {$name}
+   *[other] {$name} and {$others} more
+}
+clipboard-history-kind-copy = Copy
+clipboard-history-kind-cut = Cut
+clipboard-history-row = {$time}  {$items} ({$kind})
+clipboard-history-empty = No clipboard history
 search-result-name = Search: {$term}
 flatten-result-name = With subfolders: {$name}
 # Tab / breadcrumb name for a tag aggregate view (tag://{id}, #1318).
