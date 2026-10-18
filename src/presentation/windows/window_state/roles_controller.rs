@@ -1005,13 +1005,12 @@ mod tests {
     }
 
     /// 一覧へ `items` を載せ、チップの要求口と受け口の観測ハンドルを返す。
-    #[allow(clippy::type_complexity)]
     fn seed_tip_list(
         state: &mut WindowState,
         items: Vec<crate::domain::FileItem>,
     ) -> (
-        std::sync::Arc<std::sync::Mutex<Option<(usize, usize)>>>,
-        std::sync::Arc<std::sync::Mutex<Vec<(usize, Option<isize>)>>>,
+        crate::tests::mocks::ui_mock::PendingTipThumbnail,
+        crate::tests::mocks::ui_mock::AppliedTipThumbnails,
     ) {
         use crate::presentation::windows::window_state::pane_test_support::enable_role_resolve_jobs;
         let mock = crate::tests::mocks::ui_mock::MockListView::new();
@@ -1123,7 +1122,10 @@ mod tests {
             &mut state,
             payload(stale, 1, RoleValue::Thumbnail(Box::new(StubThumb(11)))),
         );
-        assert!(tips.lock().unwrap().is_empty(), "置き換え済みの結果は届かない");
+        assert!(
+            tips.lock().unwrap().is_empty(),
+            "置き換え済みの結果は届かない"
+        );
 
         RolesController::handle_role_resolved(
             &mut state,
