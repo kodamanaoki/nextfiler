@@ -613,7 +613,9 @@ impl DialogService for WindowsDialogService {
             history_manager,
             registered_folder_manager,
         )
-        .with_path_completion(parent);
+        .with_path_completion(parent)
+        // 確定でもエイリアスを展開する宛先ダイアログなので、補完もそろえる（#2706）。
+        .with_location_aliases();
         dialog.show(title, initial_value, history, h_font)
     }
 
@@ -714,7 +716,9 @@ impl DialogService for WindowsDialogService {
             history_manager,
             registered_folder_manager,
         )
-        .with_path_completion(parent);
+        .with_path_completion(parent)
+        // 確定でもエイリアスを展開する宛先ダイアログなので、補完もそろえる（#2706）。
+        .with_location_aliases();
         dialog.show_extract(title, initial_value, initially_checked, history, h_font)
     }
 
@@ -742,7 +746,9 @@ impl DialogService for WindowsDialogService {
             history_manager,
             registered_folder_manager,
         )
-        .with_path_completion(parent);
+        .with_path_completion(parent)
+        // 確定でもエイリアスを展開する宛先ダイアログなので、補完もそろえる（#2706）。
+        .with_location_aliases();
         dialog.show_transfer_dest(
             title,
             initial_value,
@@ -773,7 +779,9 @@ impl DialogService for WindowsDialogService {
             history_manager,
             registered_folder_manager,
         )
-        .with_path_completion(parent);
+        .with_path_completion(parent)
+        // 確定でもエイリアスを展開する宛先ダイアログなので、補完もそろえる（#2706）。
+        .with_location_aliases();
         dialog.show_create_link(title, initial_value, initial_mode, history, h_font)
     }
 

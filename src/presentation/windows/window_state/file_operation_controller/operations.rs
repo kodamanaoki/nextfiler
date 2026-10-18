@@ -5038,17 +5038,11 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         };
-        let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
-        // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない
-        if vp.is_synthetic_view() {
-            crate::presentation::error_notification::ErrorPresenter::post_message(
-                window,
-                &crate::fl!("error-title-default"),
-                &crate::fl!("error-transfer-into-view"),
-            );
+        // エイリアスの展開と合成ビューの拒否は宛先ダイアログ共通（#2706）。
+        let Some(vp) = Self::dest_location_or_warn(state, window, &dest_path_str) else {
             LayoutController::restore_focus(state);
             return;
-        }
+        };
         let Some(dest_pane) = state.ui.pane_manager.panes.get_mut(dest_pane_index) else {
             log::warn!(
                 "宛先ペイン {} は宛先入力の間に無くなったので転送を投入しない",
@@ -5604,17 +5598,11 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         };
-        let vp = VirtualPath::from_string(&dest_path_str);
-        // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない。
-        if vp.is_synthetic_view() {
-            crate::presentation::error_notification::ErrorPresenter::post_message(
-                window,
-                &crate::fl!("error-title-default"),
-                &crate::fl!("error-transfer-into-view"),
-            );
+        // エイリアスの展開と合成ビューの拒否は宛先ダイアログ共通（#2706）。
+        let Some(vp) = Self::dest_location_or_warn(state, window, &dest_path_str) else {
             LayoutController::restore_focus(state);
             return;
-        }
+        };
         let Some(dest_pane) = state.ui.pane_manager.panes.get_mut(dest_pane_index) else {
             log::warn!(
                 "宛先ペイン {} は宛先入力の間に無くなったのでリンク作成を投入しない",
@@ -5655,7 +5643,7 @@ impl FileOperationController {
         let names: Vec<String> = sources.iter().map(|s| s.name.clone()).collect();
         state.ui.current_op_label = Some(
             OpLabel::new(crate::fl!("progress-operation-link"))
-                .with_target(summarize_targets(&names, Some(&dest_path_str))),
+                .with_target(summarize_targets(&names, Some(&vp.address_bar_path()))),
         );
         // Undo レコードは完了通知の実績（作れたリンクの実パス）で確定する（`ForwardLink`）。
         let pending = PendingLink {
@@ -9145,19 +9133,11 @@ impl FileOperationController {
                 }
             }
             let options = crate::domain::archive_format::ExtractOptions { skip_single_root };
-            let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
-            // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない。判定は
-            // `handle_transfer_paths` / 部分展開（`open_partial_extract`）と同じ 1 か所から引く
-            // （#2256）。
-            if vp.is_synthetic_view() {
-                crate::presentation::error_notification::ErrorPresenter::post_message(
-                    window,
-                    &crate::fl!("error-title-default"),
-                    &crate::fl!("error-transfer-into-view"),
-                );
+            // エイリアスの展開と合成ビュー（#2256）の拒否は宛先ダイアログ共通（#2706）。
+            let Some(vp) = Self::dest_location_or_warn(state, window, &dest_path_str) else {
                 LayoutController::restore_focus(state);
                 return;
-            }
+            };
             let dest_fs_result = state.ui.pane_manager.panes[active_idx]
                 .active_tab_mut()
                 .navigator
@@ -9232,18 +9212,11 @@ impl FileOperationController {
             return;
         };
 
-        let dest = VirtualPath::from_string(&dest_path_str);
-        // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない。判定は
-        // `handle_transfer_paths` と同じ 1 か所から引く。
-        if dest.is_synthetic_view() {
-            crate::presentation::error_notification::ErrorPresenter::post_message(
-                window,
-                &crate::fl!("error-title-default"),
-                &crate::fl!("error-transfer-into-view"),
-            );
+        // エイリアスの展開と合成ビューの拒否は宛先ダイアログ共通（#2706）。
+        let Some(dest) = Self::dest_location_or_warn(state, window, &dest_path_str) else {
             LayoutController::restore_focus(state);
             return;
-        }
+        };
 
         let dest_fs = match state.ui.pane_manager.panes[active_idx]
             .active_tab_mut()
@@ -9285,6 +9258,66 @@ impl FileOperationController {
             PasteFollowUp::default(),
         );
         LayoutController::restore_focus(state);
+    }
+
+    /// 宛先ダイアログ（コピー / 移動・リンク作成・書庫まるごとの展開・部分展開）の入力を
+    /// 宛先の場所へ解く（#2706）。4 入口の確定はここを通る。
+    ///
+    /// 順に、フォルダーエイリアス（#1461）の展開 → [`VirtualPath`] への解析 → 合成ビュー
+    /// （検索 #482 / タグ集約 #1318）の拒否。だめなら知らせて `None` を返す（フォーカスの
+    /// 戻しは呼び出し側）。規則は [`Self::expand_dest_input`]。
+    fn dest_location_or_warn(state: &WindowState, window: HWND, raw: &str) -> Option<VirtualPath> {
+        let sources = crate::presentation::location_alias_sources::AppAliasSources::new(
+            state.services.registered_folder_manager.get(),
+        );
+        let dest = match Self::expand_dest_input(raw, &sources) {
+            Ok(dest) => dest,
+            Err(e) => {
+                crate::presentation::error_notification::ErrorPresenter::post_notify(
+                    window,
+                    &crate::fl!("error-title-default"),
+                    &e,
+                );
+                return None;
+            }
+        };
+        let vp = VirtualPath::from_string(&dest);
+        if vp.is_synthetic_view() {
+            crate::presentation::error_notification::ErrorPresenter::post_message(
+                window,
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-transfer-into-view"),
+            );
+            return None;
+        }
+        Some(vp)
+    }
+
+    /// 宛先ダイアログの入力のフォルダーエイリアスを展開する（#2706）。
+    ///
+    /// - **空白**: 宛先の欄は前後の空白を落とさない契約のまま（名前は空白を持てる）。落とした
+    ///   値はエイリアスの判定と展開にだけ使い、エイリアスでなければ**入力をそのまま**返す
+    ///   （#1894 と同じく、整形で下流の分岐を広げない）。
+    /// - **一致しないエイリアスの形**（`/nosuch`、ホームを解けない `~`）は
+    ///   [`AppError::LocationAliasNotFound`](crate::domain::error::AppError::LocationAliasNotFound)
+    ///   で止める。移動先（Goto）はルート相対へ落とすが、宛先は書き込みを伴い、転送・展開の
+    ///   ジョブは無い宛先を親ごと作る——`/nosuch` がプロセスのカレントドライブのルートに、
+    ///   `~` が cwd の下に黙って作られる。ルート相対で書くなら `\` で始める。
+    fn expand_dest_input(
+        raw: &str,
+        sources: &impl crate::application::location_alias::AliasSources,
+    ) -> Result<String, crate::domain::error::AppError> {
+        use crate::application::location_alias::{AliasOutcome, alias_form_name, expand};
+        let trimmed = raw.trim();
+        match expand(trimmed, sources)? {
+            AliasOutcome::Expanded(path) => Ok(path),
+            AliasOutcome::NotAlias => match alias_form_name(trimmed) {
+                Some(name) => Err(crate::domain::error::AppError::LocationAliasNotFound(
+                    name.to_string(),
+                )),
+                None => Ok(raw.to_string()),
+            },
+        }
     }
 
     /// 分割・結合の対象を 1 件だけ取り出す（#868）。
@@ -13836,6 +13869,53 @@ mod tests {
                 );
             }
             other => panic!("展開が 1 回だけ行の FS へ届くはず: {other:?}"),
+        }
+    }
+
+    /// 展開先の入力もフォルダーエイリアスを展開する（#2706）。コピー / 移動・リンクと別の
+    /// 確定経路（`open_whole_archive_extract`）で、展開しなければ `\proj\out` へ書く。
+    #[test]
+    fn an_extract_destination_expands_a_folder_alias() {
+        use crate::application::job_manager::JobManager;
+        use crate::tests::mocks::CallLog;
+        use crate::tests::mocks::MockFileSystem;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local.clone(),
+            VirtualPath::from_string("tag://t1"),
+            &[],
+            None,
+        );
+        select_single_archive_row(&mut state, "data.zip", "C:\\pinned\\data.zip");
+        state
+            .services
+            .registered_folder_manager
+            .add("C:\\p".to_string());
+        state
+            .services
+            .registered_folder_manager
+            .set_alias(0, Some("proj".to_string()))
+            .expect("proj は別名にできる綴り");
+
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(JobManager::new(notifier.clone()));
+        dialogs.push_extract_result(Some(("/proj\\out", false)));
+
+        with_modal_pump(&mut state, |s, w| {
+            FileOperationController::handle_extract_paths(s, w)
+        });
+
+        assert_eq!(dialogs.extract_calls.lock().unwrap().len(), 1, "前提: 開く");
+        notifier.wait_for_completion(file_op::EXTRACT_ITEMS);
+        match local.get_calls().as_slice() {
+            [CallLog::ExtractItems(_, dest, _)] => {
+                assert_eq!(dest, &PathBuf::from("C:\\p\\out"));
+            }
+            other => panic!("展開が 1 回だけ届くはず: {other:?}"),
         }
     }
 
@@ -18982,5 +19062,74 @@ mod copy_path_text_tests {
                 "{path}: 名前のコピーはノードの表示テキスト"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod dest_input_tests {
+    //! 宛先ダイアログの入力のエイリアス展開（#2706）。`expand_dest_input` の規則だけを見る。
+    use super::FileOperationController;
+    use crate::application::location_alias::{AliasSources, BuiltinFolder, Volume};
+    use crate::domain::config::RegisteredFolder;
+    use crate::domain::error::AppError;
+
+    /// `proj` → `C:\p`、ホームは `home` が真のときだけ解ける。
+    struct Sources {
+        home: bool,
+    }
+
+    impl AliasSources for Sources {
+        fn registered(&self) -> Vec<RegisteredFolder> {
+            let mut f = RegisteredFolder::new(r"C:\p".to_string());
+            f.alias = Some("proj".to_string());
+            vec![f]
+        }
+        fn builtin(&self, folder: BuiltinFolder) -> Option<String> {
+            (self.home && folder == BuiltinFolder::Home).then(|| r"C:\Users\u".to_string())
+        }
+        fn volumes(&self) -> Vec<Volume> {
+            Vec::new()
+        }
+    }
+
+    fn dest(raw: &str, home: bool) -> Result<String, AppError> {
+        FileOperationController::expand_dest_input(raw, &Sources { home })
+    }
+
+    /// エイリアスは前後の空白を落として展開する。
+    #[test]
+    fn aliases_expand_after_trimming() {
+        assert_eq!(dest("/proj", true).unwrap(), r"C:\p");
+        assert_eq!(dest(" /proj\\sub ", true).unwrap(), r"C:\p\sub");
+        assert_eq!(dest("~\\Documents", true).unwrap(), r"C:\Users\u\Documents");
+    }
+
+    /// エイリアスでない入力は**空白ごとそのまま**（宛先の欄は前後を落とさない契約, #1894）。
+    /// UNC 風・`\` 始まりのルート相対・`~user` もエイリアスの形ではないので素通り。
+    #[test]
+    fn non_alias_input_is_returned_verbatim() {
+        for raw in [" C:\\a b ", "//srv/share", "\\proj", "~user", "C:\\x", "/"] {
+            assert_eq!(dest(raw, true).unwrap(), raw, "{raw:?}");
+        }
+    }
+
+    /// 一致しないエイリアスの形は、ルート相対・cwd 相対へ落とさずに止める。
+    #[test]
+    fn unmatched_alias_forms_are_errors() {
+        for (raw, name) in [("/nosuch", "nosuch"), (" /nosuch\\x", "nosuch"), ("/$", "$")] {
+            assert!(
+                matches!(dest(raw, true), Err(AppError::LocationAliasNotFound(n)) if n == name),
+                "{raw:?}"
+            );
+        }
+        assert!(matches!(
+            dest("~", false),
+            Err(AppError::LocationAliasNotFound(n)) if n == "~"
+        ));
+        // ボリュームラベルは展開側の固有のエラーのまま。
+        assert!(matches!(
+            dest("/$usb", true),
+            Err(AppError::VolumeLabelNotFound(_))
+        ));
     }
 }
