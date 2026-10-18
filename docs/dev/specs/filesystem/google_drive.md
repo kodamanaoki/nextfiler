@@ -34,6 +34,13 @@ pub type GoogleDriveFileSystem = RestCloudFileSystem<GoogleDriveProvider>;
 `update_modified_time` の単位操作と、衝突検出の `find_existing`、`open_read` / `open_write` の
 橋渡し、および `item_name` / `duplicate_parent` / `requires_create_before_write` / `copies_folders` /
 `resolve_existing` / `name_equivalence` / `is_same_item` などのポリシー hook である。
+Google Drive 固有の hook には、ほかに次がある（網羅は `CloudProvider` トレイトの定義を正典とする）:
+
+- `deletes_permanently`: 削除が trash を経由しない（`true`、#862）。
+- `export_plan` / `open_export`: ネイティブ形式の書き出し（5.3.1）。
+- `resolve_virtual_path`: ルートの綴りを `("root", "Google Drive")` へ揃え、各セグメントの所在を補完する。
+- `supports_exclusive_create`: `true`（5.1、#2627）。
+- `timestamp_change_support`: `TimestampSupport::ModifiedOnly`。
 
 REST API レスポンスのデシリアライズに使用する内部 serde 型（`google_drive_filesystem/models.rs`）:
 
@@ -95,13 +102,16 @@ gdrive://{id}:{name}/{id}:{name}/...
 
 `parser.rs` は `gdrive://` プレフィックスを検出して `VirtualPath::GoogleDrive` にパースする。
 `/` でセグメントに分割し、各セグメントを `id:name`（`name` はデコード）または `id` のみとして解釈する。
+`gdrive://` の後ろが空（セグメントが 1 つも無い）ならルート `[("root", "Google Drive")]` になる。
 
 ### 2.4 パス操作
 
 | 操作 | 動作 |
 | --- | --- |
 | `to_canonical_url()` | 上記 `gdrive://...` 形式を返す |
-| `parent()` | `segments.len() <= 1` なら `None`、それ以外は末尾セグメントを除去 |
+| `address_bar_path()` | 各セグメントの表示名を `/` で連結した人間可読パス。空なら `"Google Drive"` |
+| `parent()` | `segments.len() <= 1`（ルート）なら `Some(Physical("cloud://"))`（ツリー階層の「クラウドドライブ」セクション、#656）、それ以外は末尾セグメントを除去 |
+| `google_drive_child(file_id, display_name)` | Google Drive 専用。`segments` に `(file_id, display_name)` を追加した子パスを返す（他バリアントでは `None`）。一覧/ナビ時に ID チェーンを保つ |
 | `join(child)` | `segments` に `(child, "")` を追加（表示名は後続の一覧取得で確定） |
 | `file_name()` | 末尾セグメントの表示名（未設定時は ID または `"Google Drive"`） |
 | `normalize()` | `.` / `..` の概念がないため no-op（自身を複製して返す） |
@@ -316,7 +326,7 @@ id からは分からず、その id を渡してくる側（タブの復元・�
 | 移動 | `move_items` | ✅ 実装済 | `PATCH /files/{id}?addParents=...&removeParents=...` |
 | 複製 | `duplicate_item` | ✅ 実装済 | コピーと同じ `copy_item` を通る（フォルダーは階層再現） |
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /files`（folder mimeType） |
-| ファイル作成 | `create_file` | ✅ 実装済 | `POST /files`（メタデータのみ） |
+| ファイル作成 | `create_file` | ✅ 実装済 | `POST /files`（メタデータのみ）。同名があっても**別 id の新しい実体**を作り、既存は変えない（実測 2026-10-13: 同名で 2 回 POST → どちらも 200 で別 id）。`supports_exclusive_create() == true`（#2627） |
 | タイムスタンプ変更 | `update_timestamps` | ⚠️ 部分対応 | `PATCH /files/{id}` `{ "modifiedTime": ... }`（更新日時のみ。作成/アクセス日時は非対応） |
 | 属性変更 | `set_attributes` | ❌ 非サポート | （`AppError::Unsupported`） |
 | ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | `GET /files/{id}?fields=id,name,mimeType,webViewLink`（ショートカットも同じ。4.4 の実測） |
@@ -341,6 +351,9 @@ best-effort。実行経路は 1 往復を許せるため、ドキュメント種
 `requires_create_before_write()` が `true` を返す。Google Drive ではファイル本体のアップロード前に
 `create_file()` でメタデータのみのファイルを作成して**実 ID を取得**してから、その ID に対してコンテンツを
 アップロードする。
+
+`create_file()` は同名のファイルがあっても別 id の新実体を作り、既存の実体は変えない
+（`supports_exclusive_create() == true`、#2627）。
 
 ### 5.3 ダウンロード（`open_read`）
 
@@ -558,7 +571,9 @@ Google Drive は親を `parents` 配列で管理するため、移動は親の�
 2. PATCH /files/{id}?addParents={new_parent}&removeParents={current_parents}
 ```
 
-「両方残す」で別名へ移すときは、2. のボディに `{"name": "..."}` を載せて 1 往復で済ませる。
+「両方残す」で別名へ移すときは、2. のボディに `{"name": "...", "modifiedTime": "..."}` を載せて 1 往復で済ませる。
+名前を載せた PATCH は更新日時を現在時刻へ進める（実測 2026-08-23。親の付け替えだけなら保たれる）ため、
+出所の更新日時を同じボディの `modifiedTime` に載せて保つ（#1835）。
 
 ### 5.6.1 同一アカウント内 copy/move の衝突解決（#1153）
 

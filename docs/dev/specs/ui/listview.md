@@ -32,15 +32,25 @@
 | `item_list_view/placeholder.rs` | 0 件時のビュー内プレースホルダー（#897）。`ViewPlaceholder` と判定の純関数 `resolve` |
 | `item_list_view/label_layout.rs` | フォント 1 世代ぶんのラベルのレイアウト値。実測した行高（#1624）と中間省略の結果キャッシュ（#1625）を `LabelLayout` に閉じ、`for_font` を唯一の作り方にして世代の混在を防ぐ |
 | `item_list_view/ports.rs` | `ListViewOperation` / `TreeViewOperation` の本番実装（inherent API への委譲アダプタ） |
+| `item_list_view/accessible.rs` | MSAA（`IAccessible`）プロバイダー（#802）。`WM_GETOBJECT` の `OBJID_CLIENT` に応答して行を要素として公開する |
+| `item_list_view/uia.rs`（＋ `uia/`） | UI Automation ネイティブプロバイダー（#1223）。MSAA と併存し、`UiaRootObjectId` を受け持つ。`uia/` は root / row / cell / header / group / model（要求された要素だけをその場で作る遅延生成）。詳細は [アクセシビリティ](../../development/accessibility.md) |
+| `item_list_view/auto_hide.rs` | ペイン幅に応じた列の自動非表示（#1422）。入力（列構成とクライアント幅）だけで決まる純関数 |
+| `item_list_view/gesture.rs` | 右ボタンのマウスジェスチャ（#1436）。キャプチャ・軌跡チップ・実行の投函だけを担い、方向列の認識とコマンドの解決は Win32 に依らない側が持つ |
+| `item_list_view/group_focus.rs` | グループ見出しへのキーボードフォーカスと ←/→ による折りたたみ/展開（#1292） |
+| `item_list_view/search_highlight.rs` | インクリメンタルサーチの一致範囲（実名上のバイト範囲）を、実際に描く文字列上の範囲へ写す純関数（#1469） |
+| `item_list_view/scroll_markers.rs` | 検索中の一致位置マーカー（#2294）の純ロジック。一致 index の集合のキャッシュと帯への写像 |
 
 ### 共有部品（`itemviews/` 直下）
 
 | ファイル | 役割 |
 | --- | --- |
-| `layouter.rs` | インデックス ↔ ピクセル幾何（`Layouter` / `LayoutMetrics` / `ColumnSpec` / `LayoutMode` / `GridMetrics`）。ヒットテストと矩形交差（#838）も含む。Win32 非依存 |
+| `layouter.rs`（＋ `layouter/`） | インデックス ↔ ピクセル幾何（`Layouter` / `LayoutMetrics` / `ColumnSpec` / `LayoutMode` / `GridMetrics`）。ヒットテストと矩形交差（#838）も含む。Win32 非依存。`layouter/grid_groups.rs` はグリッドにグループ見出しを挟むときの縦方向の幾何（#1291） |
 | `selection_manager.rs` | ハイライト選択・フォーカス・チェック集合の純粋な集合演算（`epoch` 付き）と、状態一式の写し `SelectionSnapshot`（#838） |
 | `controller.rs` | 入力（ヒットテスト済み index ＋ 修飾キー）を選択操作へ変換する `ItemListController`。`NavKey` / `InputOutcome` |
 | `columns.rs` | 列レジストリ（#887）。`ColumnId` / `ColumnDef` / 組み込み列テーブル |
+| `file_colors.rs` | 拡張子別の色分けと隠しファイルの淡色表示（#865）ほか、行の装飾の色表（`RowDecorator`）。テーマ再適用に相乗りして組み直す |
+| `overlay_badges.rs` | アイテム状態オーバーレイ（#479）の色解決と行への反映（`OverlayDecorator`） |
+| `tag_badges.rs` | ファイルタグ（#1317）の色解決と行への反映（`TagDecorator`）。アイコン枠の隅バッジと「タグ」列のテキスト |
 | `thumbnail_cache.rs` | ビュー側サムネイル LRU キャッシュ（#534。既定容量 256 枚） |
 | `shell_binding.rs` | 選択ローカルパス群からシェル製 COM オブジェクトを得る共有ヘルパー |
 | `shell_context_menu.rs` | シェルコンテキストメニュー統合（#797） |
@@ -164,7 +174,7 @@
 
 シェル API の制約として、**`SHGFI_OVERLAYINDEX` は `SHGFI_ICON` と併用しないとオーバーレイ索引を返しません**（`infrastructure/system_icon.rs` の `ICON_QUERY_FLAGS`）。副産物の `HICON` は取得直後に破棄します。
 
-クラウドルート等の SVG リソースは `custom_icon_from_svg(res_id)` で専用イメージリストへ登録し、返る iIcon を `apply_resolved_icon` で行へ設定します。iIcon が `CUSTOM_ICON_BASE`（`1 << 24`）以上ならシステムイメージリストではなくこの専用リストを引きます。同一リソースはビュー内でキャッシュされ、再表示のたびにリストが成長することはありません（#656）。
+クラウドルート等の SVG リソースは `custom_icon_from_svg(res_id, tint)` で専用イメージリストへ登録し、返る iIcon を `apply_resolved_icon` で行へ設定します。iIcon が `CUSTOM_ICON_BASE`（`1 << 24`）以上ならシステムイメージリストではなくこの専用リストを引きます。同一リソースはビュー内でキャッシュされ、再表示のたびにリストが成長することはありません（#656）。`tint: Option<u32>` は `0xRRGGBB` で SVG に色を載せる指定で（#1771。タグのアイコン色など）、`None` は SVG の元色のままです。
 
 なお、シェル由来のこのオーバーレイと、`RowDecorator` が `ItemRoles::overlays` へ積むアプリ独自の隅バッジ（#887 の拡張基盤、状態オーバーレイ #479 が載る予定）は**別の表示口**で、同時に描かれます。
 
@@ -489,6 +499,8 @@
 照合規則は即時フィルター（#642）と共通の `NameMatcher` です。判別順は `m/…/` の正規表現
 （#1444）→ `*` / `?` を含むワイルドカードマスク（#859）→ 部分一致（#642）の 3 段です。
 
+パターン一括マークもメタデータ条件（`width:` / `taken:` など、#2572）を評価します。値は走査済みのものしか使えないので、表示中の行に未走査のファイルがあるとき（`mark_awaits_metadata()`）は、その場ではマークを当てず、タブに待ちを置いて全件走査を起こし、完了で 1 回だけ当てます（#2578。`OmnibarController::mark_or_defer`）。後から確定したパターンマークは前の待ちを消します。
+
 付けたマークは、同じフォルダーを見ている限り一覧の更新で消えません（[更新でカーソル・マーク・スクロールを維持する](#更新でカーソルマークスクロールを維持する1407)）。
 
 **直前のファイル操作前のマークは復元できます**（#1394、`mark-restore`）。ファイル操作とドラッグの入口で、`checked_paths()` を実行時の場所と組にして 1 世代だけ控えます（`window_state/mark_memory.rs`）。復元は同じ場所を表示しているときだけ `set_checks_by_path` を通して行うので、照合の規則（実体パス・置き換え・`..` 除外・名前へのフォールバック無し）は上の持ち越しと同じ 1 本です。仕様の詳細は[コマンド一覧](../operations/commands.md#マークを復元)を参照してください。
@@ -725,9 +737,11 @@ List / Grid の**行が無い余白**で左ボタンを押してドラッグす�
 
 `set_filter(query)` で非該当行を隠します。並べ替えと違い項目が「隠れる」ため、選択は表示 index の再マップだけでは保てません。フィルター中は「フィルターが無いものとした全選択」を安定 ID で `filter_sel_backup` に保ち、解除時に全件へ復元します。バックアップは「前回バックアップのうち現在不可視のもの」＋「現在の可視選択」の和で更新するため、隠れた選択の保持・フィルター中の新規選択・可視項目の選択解除がすべて両立します。
 
+**保持フィルター（#1347）はフォルダーを照合から外して常に表示します**（#2229、`set_held_filter`）。保持はフォルダー移動をまたぐため、フォルダーが見えないと配下へ辿れず、選ぶ導線も失われるからです。入力中の即時フィルター（`set_filter`）は従来どおりフォルダーも絞ります。
+
 `filter_active()` と `total_item_count()`（`..` を除くフィルター無視の全件数）はステータスバーの「N / M」表示に使います。`filter_active()` は「上へ」を 2 段階にするか（#1442、設定 `[filter] clear_on_go_up`）の判定でも読みます——**行が隠れているか**で決めるので、`/` を押しただけで照合語が空の状態は対象外です。フィルター 0 件のプレースホルダーは、コントローラーからの通知ではなくモデルの `is_filtered()` からビュー側で導出します。
 
-`set_filter` は検索と同じトークン文法（`*.jpg size:>1MB type:file after:… before:… attr:hidden`）を `application::item_condition::ItemCondition` で解釈します（#1356）。名前部（トークンに残った語）は `NameMatcher` が担い（`m/…/` の正規表現・`*` / `?` のマスク・部分一致の 3 段判別、#1444）、`type:` / `after:` / `before:` / `size:` / `attr:` は `SearchMatcher` を通して評価します。`content:` / `empty:` / `tag:` は一覧の再描画では読めない（中身の読み取り・再帰走査・付与表参照が要る）ため落とし、落とした結果条件が 1 つも残らなければ未フィルター扱いにします。メタデータ条件（`width:` / `taken:` / `artist:` など、#2572）は落とさず（`ItemCondition::parse_for_listing`）、比較キーに載った走査済みの値（`SortKey.metadata`）で評価します。値は可視範囲の解決では画面外が埋まらないので、フィルターがメタデータを読む間は `MetadataSortController::ensure_metadata_scan` が全件走査を起こし（ソート・グループ化と同じ走査。入口は `OmnibarController` のフィルター変更 4 か所）、未走査と値なしの項目は隠します。走査完了の `set_item_metadata` が可視ビューを組み直して一致項目を出し、待ちの間の 0 件はプレースホルダー「メタデータを読み込み中…」（`FilterAwaitingMetadata`）で「該当なし」と区別します。照合器は再構築（`set_filter` / `append_items` のバッチ）ごとに**1 回だけ**組み、項目ごとには組み直しません。
+`set_filter` は検索と同じトークン文法（`*.jpg size:>1MB type:file after:… before:… attr:hidden`）を `application::item_condition::ItemCondition` で解釈します（#1356）。名前部（トークンに残った語）は `NameMatcher` が担い（`m/…/` の正規表現・`*` / `?` のマスク・部分一致の 3 段判別、#1444）、`type:` / `after:` / `before:` / `size:` / `attr:` は `SearchMatcher` を通して評価します。`content:` / `empty:` / `tag:` は一覧の再描画では読めない（中身の読み取り・再帰走査・付与表参照が要る）ため落とします。`in:` / `exclude:`（#1400）も落とします（`ItemCondition::parse_for_listing` と `parse` が共有する `parse_inner` が `query.roots` と `query.exclude` を空にする）。落とした結果条件が 1 つも残らなければ未フィルター扱いにします。メタデータ条件（`width:` / `taken:` / `artist:` など、#2572）は落とさず（`ItemCondition::parse_for_listing`）、比較キーに載った走査済みの値（`SortKey.metadata`）で評価します。値は可視範囲の解決では画面外が埋まらないので、フィルターがメタデータを読む間は `MetadataSortController::ensure_metadata_scan` が全件走査を起こし（ソート・グループ化と同じ走査。入口は `OmnibarController` のフィルター変更 4 か所）、未走査と値なしの項目は隠します。走査完了の `set_item_metadata` が可視ビューを組み直して一致項目を出し、待ちの間の 0 件はプレースホルダー「メタデータを読み込み中…」（`FilterAwaitingMetadata`）で「該当なし」と区別します。照合器は再構築（`set_filter` / `append_items` のバッチ）ごとに**1 回だけ**組み、項目ごとには組み直しません。
 
 ### ダブルクリックの行き先（#1506）
 
@@ -873,6 +887,8 @@ FS が混在する選択では、門番（`evaluate_drop`）も項目ごとに�
   - **hover のフェード（#682）の始点はその行の地**です。帯を敷いた行では帯の色から hover 色へ補間します。ビュー共通の `Palette.bg` を始点に決め打つと、hover が乗り始めた瞬間にその行の帯が消えて地色へ飛びます。始点は `BackplateColors::fill` の**引数**で受けており、フィールドに残すと行ごとの差し替え忘れを型が教えてくれません。
   - **帯はクライアント幅いっぱい**に敷きます。列の合計幅で止めると、列が幅に届かないときに縞が画面の途中で切れて縦の継ぎ目が出ます（グループ見出しを全幅で描くのと同じ理由）。**塗る幅・判定する幅・無効化する幅の 3 つとも同じ口から採ります**（`item_extent_rect`。#1933 で 1 本化）——`Layouter::row_rect` の幅は列の合計幅でしかないので、どれか 1 つでもそのままにすると、判定なら列より右だけが更新矩形になったコマで行が飛ばされ、無効化なら塗る幅より狭い矩形しか汚れず、いずれも帯の右側が地のまま残ります。`InvalidateRect` は狭い矩形も空矩形も黙って受けるので、症状はエラーにもパニックにもならず「静かに更新されない」だけになります。行かセルかを決めるのも `item_rect` の 1 か所で、門番 `item_touches`・`item_invalid_rect`・ドロップ先の枠 `draw_drop_highlight`・読み上げ（`accessible` / `uia` の `Element::Row`）はいずれもここを通します（`draw_rows` は詳細・ツリーからしか呼ばれないので `row_rect` を直に読みます）。同じ分岐を書き直すと、一覧の見た目は合っているのに枠や bounding rect だけ別の場所を指す形で食い違い、CI は緑のまま通ります。**広げるのは帯を敷くときだけ**で、オプトインの既定＝オフでは幾何も判定も無効化も #1430 以前のまま——列より右だけが更新矩形になるコマ（他ウィンドウがその部分だけを覆っていて退いた場合など）で、描くものが無いのに全可視行のパス 1・パス 2 を通させないためです。**横方向のウィンドウ拡大はもうこの例ではありません**——#1967 以降、`WM_SIZE` はクライアント全面を無効化します（下の [サイズ変更](#サイズ変更1967)）。グリッドのセルは広げません（セルは隙間なく並ぶので、広げると 1 セルの無効化がその行のセル全部を巻き込みます）。代償は、**帯 ON のときだけ** hover のフェード・選択変更の部分無効化が 1 行ぶん全幅になることです（描き直す行数は `item_touches` が既に全幅で判定しているので増えず、増えるのは塗りの面積だけ）。
   - 色はテーマの背景から導出し（コンテンツレイヤーへ `SubtleFillColorSecondary` を 1 枚重ねた `ColorTokens::list_alternating_fill`。ライトはわずかに暗く・ダークはわずかに明るく）、`[theme] alternating_row_light` / `_dark` で上書きできます。**hover より弱く**——逆転すると、行を追う補助であるはずの帯が状態表示を覆います（実測の地からの距離は、既定アクセントで hover 31 / 帯 27、ダークは 111 / 39）。`the_stripe_stays_weaker_than_the_hover_fill` がこの大小と実測値を固定しています。**無彩色のアクセントではライトの hover が 30 で、差は 3 しかありません**（帯 `#F0F0F0` と hover `#EFEFEF` が 1 チャンネルあたり 1/255 差＝大小は正しくても実質は同値）。#1430 の時点ではここが 18 で逆転しており、`accent_wash` が無彩色を V=100%＝白へ正規化していた #1430 以前からの穴でした（#1937 で正規化に色味の下限を入れて解消）。**この下限は無彩色に限って効くものではありません**——HSV 彩度（`1 - min / max`）が 60% を割ると、白へ潰れるぶんの色味が明度へ振り替わるので、色味を持つアクセントでも選択・hover の実値は動きます（彩度 17% の `#69797E` は hover が `#FBFEFF` → `#EFF3F4`、彩度 50% の `#8080FF` でも `#F2F2FF` → `#EFEFFC`）。#731 の Explorer 実測との一致が保証されるのは彩度 60% 以上のアクセントです。帯の上の hover まで読ませたいなら、帯を一段弱めるか下限を下げることになります（下げると今度は選択が非アクティブ塗りへ近づきます）。**ハイコントラストでは設定に関わらず敷きません**（[テーマ 2.5.1](theme.md)）。判定は `Theme::alternating_row_fill` の 1 か所で、詳細は[設定 1.24](../operations/configuration.md#124-交互行色alternating_rows)。
+- **インクリメンタルサーチの一致範囲ハイライト**（#1469）: 検索中は、見えている行のうちクエリに該当する行すべての名前の一致箇所の背面を `search_match_fill` で塗ります（ハイコントラストは塗らず下線）。照合器は `set_search_highlight` で渡され、実名上の範囲は `search_highlight.rs` が Bidi 制御文字の可視化と中間省略（上の「名前の切り詰め」）の後の文字列へ写します。詳細は [incremental_search.md](../operations/incremental_search.md#一致箇所のハイライト1469)。
+- **スクロール位置の一致マーカー**（#2294）: 検索中、一覧の右端の幅 4 DIP の帯に、一覧全体での一致行の位置を `search_marker_fill` の目印で描きます。標準スクロールバー自体には描かず、一覧の幅も縮めません。一致 index の集合はキャッシュし（`scroll_markers.rs`）、`WM_PAINT` の描画前に更新します。詳細は [incremental_search.md](../operations/incremental_search.md#スクロール位置の一致マーカー2294)。
 - **ハイコントラスト**（#905）: `Palette.high_contrast` が真のとき、バックプレートの角丸を落とし、未選択行の hover は塗らずに 1px 枠（`hover_stroke`）で示します。ラバーバンド（#838）の矩形も同じ理由で塗りを出さず、アクセント色の 1px 枠だけになります。
 - **hover のフェード**（#682）: hover の出入りは即時ではなく、地と hover 色（選択行なら選択面と選択 hover 面）の間を補間して繋ぎます（入場 167ms / 退場 83ms）。動くのは常に**入場中と退場中の 2 項目だけ**で、その 2 つを部分再描画します（`invalidate_item`）。大量の行を抱えるので、他コントロールのような窓全体の**無効化**は使いません。ハイコントラストとシステムのアニメーション無効設定では 1 コマも回さず即時切替へ戻ります。詳細は[テーマ 5.5](theme.md)。
   - **描画も同じ範囲へ絞ります**（#1660）。`paint` は `ps.rcPaint` から作った 1 つの矩形へ描画とブリットを揃えるので、2 項目ぶんの `InvalidateRect` で描くのはその周りだけです。スクロールのコマも同じ経路に乗せ、既存画素をずらして露出した帯だけを無効化します（#1661）。下の [再描画のコスト](#再描画のコスト1651) を参照してください。
@@ -995,7 +1011,7 @@ hover で 5 セルを 2 秒なぞる間に 32 コマ発生し、**約 1.0 秒ぶ
 
 ## 10. `ListViewOperation` トレイト（公開 API）
 
-既定実装を持つメソッドは、対応する機能を持たないビュー（テストモック等）で no-op / 空値へ縮退します。
+既定実装を持つメソッドは、対応する機能を持たないビュー（テストモック等）で no-op / 空値へ縮退します。以下の表は主なもの（網羅は `ListViewOperation`〔`components/specs.rs`〕を正典とする）です。
 
 ### ウィンドウ・表示
 
@@ -1006,6 +1022,7 @@ hover で 5 セルを 2 秒なぞる間に 32 コマ発生し、**約 1.0 秒ぶ
 | `invalidate()` | 再描画をスケジュールする |
 | `set_visible(visible)` | 表示・非表示を切り替える |
 | `apply_theme(theme, font)` | テーマを適用する。**`font` は使われません**（ビューが `theme` から自前生成・破棄する） |
+| `set_search_highlight(matcher, marked_only)` | インクリメンタルサーチの一致範囲ハイライト（#1469）の照合器を設定する。`None` で消す。`marked_only` はマークサーチ中（#2293）で、真のときは未チェック行を塗らない。§9 |
 | `set_inactive_dim(alpha)` | 非アクティブペインの減光量（地色ベールの不透明度、0 は減光なし）を設定する。値が変わったときだけ再描画する（#1429） |
 | `view_mode()` / `set_view_mode(mode)` | 表示モードの取得／List ⇄ Grid の切替（#535） |
 | `icon_size()` / `set_icon_size(size)` | グリッドのアイコンサイズ段の取得／設定。設定は破棄したサムネイルの安定 ID を返す（#883） |
@@ -1036,7 +1053,7 @@ hover で 5 セルを 2 秒なぞる間に 32 コマ発生し、**約 1.0 秒ぶ
 | `apply_resolved_icon(source_id, icon)` | 解決済み実アイコン（`IconRef` = 索引＋シェルのオーバーレイ索引, #898）を 1 行へ反映 |
 | `apply_resolved_thumbnail(source_id, thumb)` | サムネイルを LRU へ格納し、**退避された安定 ID の一覧を返す**（#534） |
 | `apply_resolved_cell_text(source_id, column, text)` | 後から求めたセルテキストを 1 行 1 列へ反映（#1105 / #39）。どの列でも行データより優先される |
-| `custom_icon_from_svg(res_id)` | SVG リソースをカスタムアイコンとして登録し iIcon を返す（#656） |
+| `custom_icon_from_svg(res_id, tint)` | SVG リソースをカスタムアイコンとして登録し iIcon を返す（#656）。`tint: Option<u32>` は `0xRRGGBB`、`None` は元色のまま（#1771） |
 
 ### 列
 
@@ -1047,7 +1064,7 @@ hover で 5 セルを 2 秒なぞる間に 32 コマ発生し、**約 1.0 秒ぶ
 | `point_in_header(screen_x, screen_y)` | 座標が List モードのヘッダー帯の内側か（#836） |
 | `apply_saved_column_widths(widths)` | 保存済み列幅（96dpi 論理 px）を適用（#834） |
 | `take_pending_column_widths()` | 確定した列幅マップを取り出す（#834） |
-| `autofit_column(column)` / `autofit_all_columns()` | 列幅を内容へ合わせる（#1499）。結果は `take_pending_column_widths` で引き取って保存する |
+| `autofit_columns(column)` | 列幅を内容へ合わせる（#1499）。`column` が `Some` ならその列、`None` なら表示中の全列。合わせられたら `true`。結果は `take_pending_column_widths` で引き取って保存する。実ビューの inherent API は `autofit_column(column)` / `autofit_all_columns()` に分かれ、トレイトの `autofit_columns` がそれへ委譲する（`view_ops.rs`） |
 | `request_auto_fit()` | 常時オートフィット（#1829）の合わせ直しを要求する。設定を on にした直後に呼ぶ |
 | `column_at_point(screen_x, screen_y)` | 座標の下にある列の安定 ID（#1499）。ヘッダー帯の外は `None` |
 
@@ -1066,6 +1083,9 @@ hover で 5 セルを 2 秒なぞる間に 32 コマ発生し、**約 1.0 秒ぶ
 | `checked_paths()` / `set_checks_by_path(paths)` | チェック中の行の実体パスの採取／パスで指定した行だけをチェックした状態にする（#1407。再列挙をまたぐマークの持ち越し。後者は加算ではなく置き換え） |
 | `mark_by_pattern` / `toggle_mark_by_pattern` / `invert_checks` | パターン一括マークとチェック反転（#860 / #1487）。入力の解析（スイッチ・正規表現）は呼び出し側（Omnibar）が済ませ、ここへは `MarkPatternSpec` が渡る——書式の誤りは利用者へ知らせる必要があり、それができるのは解析した場所だけである |
 | `mark_by_compare(other, criteria)` | フォルダー比較マーク（#861） |
+| `mark_to_end()` / `mark_to_start()` / `mark_range_from_anchor()` / `mark_similar(kind, case)` | カーソル以降／以前のマーク（#1346）、直前のマーク位置からの範囲マーク（#1346）、同じ拡張子／ベース名のマーク（#1459）。いずれも加算で、`..` を除く |
+| `file_type_summaries()` | 表示中の一覧とチェック集合の 2 本のファイルタイプサマリー（#1467）を 1 呼び出しで返す |
+| `export_targets()` | 一覧エクスポート（#1366）の対象。チェック集合（`..` を除く）が空でなければそれ、空なら表示中の全行。2 つ目はチェックから取ったか |
 | `selection_summary()` | 選択の件数・サイズ合計・ファイル有無（#680） |
 
 ### ソート・フィルター・対話
@@ -1076,6 +1096,8 @@ hover で 5 セルを 2 秒なぞる間に 32 コマ発生し、**約 1.0 秒ぶ
 | `set_sort(spec)` | 同期ソートを適用（#540。`spec` は副キー込みの `SortSpec`、#1462） |
 | `sort_snapshot()` / `apply_sorted_order(spec, order)` | 背景ソートのスナップショット取得／結果適用（#540） |
 | `set_filter(query)` / `filter_active()` | 即時フィルターの適用／有効判定（#642） |
+| `set_held_filter(query)` | `set_filter` と同じ照合で、フォルダーを照合から免除して常に表示する（保持フィルター #1347、#2229）。§8 |
+| `filter_reads_metadata()` / `mark_awaits_metadata()` | 即時フィルターがメタデータ条件を含むか（#2572）／表示中の行にメタデータ未走査のファイルがあるか（#2578）。既定は `false`。§6・§8 |
 | `index_at_point(screen_x, screen_y)` | 座標の下にある行の表示 index（#884。余白は `None`） |
 | `folder_index_at(x, y)` | ドロップ可能なフォルダー行の表示 index（#587） |
 | `take_pending_drop()` | 確定したドロップ情報を取り出す（#587） |
@@ -1120,7 +1142,7 @@ hover で 5 セルを 2 秒なぞる間に 32 コマ発生し、**約 1.0 秒ぶ
 ## 12. リソース管理
 
 - ビューの `HWND` は親ウィンドウ（`MainWindow`）の破棄に伴い自動破棄されます。`DestroyWindow` の明示的呼び出しは不要です。
-- `ViewState` は `GWLP_USERDATA` に `Box` で格納され、`WM_DESTROY` で解放されます。同時に 5 本のタイマー（スクロール停止・自動スクロール・スプリングローディング・インフォチップの表示待ちと自動消去）を `KillTimer` し、`RevokeDragDrop` で `IDropTarget` を、`DeleteObject` で描画フォント（`HFONT`）とカスタムイメージリストを解放します。
+- `ViewState` は `GWLP_USERDATA` に `Box` で格納され、`WM_DESTROY` で解放されます。同時に 7 本のタイマー（スクロール停止〔ID 1〕・自動スクロール〔2〕・スプリングローディング〔3〕・インフォチップの表示待ち〔4〕と自動消去〔5〕・hover フェード〔`HOVER_FADE_TIMER_ID` = 6〕・常時オートフィットのデバウンス〔`AUTOFIT_TIMER_ID` = 7〕）を `KillTimer` し、`RevokeDragDrop` で `IDropTarget` を、`DeleteObject` で描画フォント（`HFONT`）とカスタムイメージリストを解放します。
 - 編集中に破棄された場合の `EDIT` 背景ブラシ（#899）も明示解放が要ります。子ウィンドウ自体は親の破棄で消えますが、GDI ブラシはそれでは解放されません。
 - システムイメージリストは**共有ハンドルなので破棄しません**。カスタムアイコン用のリストだけがビューの所有物です（システムリストの複製にすると、複製後にシェルへ登録されたアイコン index が範囲外になり空白描画になるため独立させています）。
 - サムネイルの `HBITMAP` は `ThumbnailCache` が所有し、容量超過・`set_model`・ビュー破棄で `Box<dyn ThumbBitmap>` の drop を通じて `DeleteObject` されます。

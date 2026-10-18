@@ -33,8 +33,9 @@ pub struct RegisteredFolder {
 - `path` を欠く（または空白だけの）エントリは読み込み時に**そのエントリだけ**が捨てられる（#1289）。
   設定ファイル全体や他のエントリは巻き添えにならない。詳細は
   [設定ファイル仕様](configuration.md#エラーハンドリング方針)。
-- `display_label()` は `label` があればそれを、無ければ `path` の末尾コンポーネントを返す。HTTPS URL の
-  場合は URL デコードして人が読みやすい形にする。
+- `display_label()` は `label` があればそれを、無ければ `path` の末尾コンポーネントを返す。`path` が
+  `https://` / `file://` / `archive://` で始まる場合は、末尾コンポーネントを URL デコードして人が
+  読みやすい形にする（ネイティブパスはデコードしない。実在ディレクトリ名の `%` を変えないため）。
 
 ### 1.2 永続化フィールド
 
@@ -61,8 +62,9 @@ registered_folders = [
 serde のデシリアライズで両書式を区別なく扱うため、旧来のテーブル配列形式の設定ファイルも
 そのまま読み込める。
 
-保存先は実行ファイル（`nextfiler.exe`）と同じディレクトリの `config.toml`。`src/main.rs` が
-`current_exe()` の親ディレクトリに `config.toml` を結合してパスを決め、`ConfigRepository` へ渡す。
+保存先は実行ファイル（`nextfiler.exe`）と同じディレクトリの `config.toml`。パスを決めるのは
+`infrastructure::app_paths::config_file()`（`data_dir()` が `current_exe()` の親ディレクトリ）で、
+`src/main.rs` はそれを呼んで `ConfigRepository` へ渡すだけ。
 詳細は [設定仕様](configuration.md) を参照。
 
 ---
@@ -75,7 +77,7 @@ serde のデシリアライズで両書式を区別なく扱うため、旧来�
 ```rust
 pub struct RegisteredFolderManager {
     folders: Mutex<Vec<RegisteredFolder>>,
-    registered_cursor: Mutex<usize>,  // アドレスバー循環時のカーソル位置
+    registered_cursor: Mutex<usize>,  // next_registered / prev_registered のカーソル位置（名残。下表）
 }
 ```
 
@@ -88,9 +90,10 @@ pub struct RegisteredFolderManager {
 | `rename(path, label)` | 指定パスのラベルを変更（`None` で削除） |
 | `set_alias(index, alias)` | 指定インデックスのエイリアス（#1461）を設定。`None`・空白だけで解除。使えない綴り（`AliasRejection::Invalid`）と、大文字小文字を無視した他の行との重複（`Duplicate`）は拒否する。内蔵フォルダー名と同名は許可（ユーザー定義が優先＝上書き）。範囲外は何もしない |
 | `move_up(index)` / `move_down(index)` | 並び順を 1 つ上/下へ入れ替え |
+| `set_cascade(index, cascade) -> bool` | 指定インデックスの「階層メニューで展開」フラグ（#1359）を設定する。範囲外なら何もせず `false`、成功で `true` |
 | `load_state(...)` | 設定から状態をロードし、既存内容を置き換え |
 | `to_vec()` | 現在の状態を `Vec<RegisteredFolder>` で返す（設定保存用） |
-| `next_registered()` / `prev_registered()` | カーソルを進め/戻し、対応するパスを返す（端で循環）。登録 0 件なら `None` |
+| `next_registered()` / `prev_registered()` | カーソルを進め/戻し、対応するパスを返す（端で循環）。登録 0 件なら `None`。**名残であり現行ビルドは使わない**（参照はこのファイルのテストだけ。アドレスバーの送り（端で止まり循環しない）は [§ 3.1](#31-アドレスバーからの呼び出し) の `AddressBarMode::RegisteredFolder` が自前の `cursor` で行う） |
 
 ---
 

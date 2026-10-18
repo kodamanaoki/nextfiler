@@ -131,16 +131,17 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 `command_registry::apply_menu_enable`（#876）が、トグル項目のチェックマークを `apply_menu_check`
 （#1266）が反映します。チェックが付くのは `Command::checked` を持つコマンドで、いずれも表示
 メニューにあります（`checkable_commands_are_listed_in_the_menubar` が掲載を、
-`only_view_toggles_have_check_predicates` が対象の集合を縛ります）。内訳は 4 種類です:
+`only_view_toggles_have_check_predicates` が対象の集合を縛ります）。内訳は次のとおりです（2026-10 時点で `checked` を持つコマンドは 54 個。`command_registry.rs` の `checked: Some` を正典とする）:
 
 | 種類 | 項目 | 状態の持ち主 |
 | --- | --- | --- |
-| 独立したトグル | `IDM_VIEW_TREE` / `IDM_VIEW_TOOLBAR` / `IDM_VIEW_STATUS_BAR` / `IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` / `IDM_VIEW_FLATTEN_SUBFOLDERS` / `IDM_VIEW_PREVIEW` / `IDM_VIEW_INFO_PANE` / `IDM_VIEW_AUTO_UPDATE` / `IDM_VIEW_SUSPEND_GLOBAL_HIDE` | ウィンドウ全体（ツリー / バー 2 種 / プレビュー / 自動更新 / 常時非表示パターン）・アクティブペイン（表示モード / 平坦化表示＝カレントパスの形）・カレントフォルダー（隠しファイル） |
+| 独立したトグル | `IDM_VIEW_TREE` / `IDM_VIEW_TOOLBAR` / `IDM_VIEW_STATUS_BAR` / `IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` / `IDM_VIEW_FLATTEN_SUBFOLDERS` / `IDM_VIEW_PREVIEW` / `IDM_VIEW_INFO_PANE` / `IDM_VIEW_AUTO_UPDATE` / `IDM_VIEW_NAV_SYNC`（#1432） / `IDM_VIEW_SUSPEND_GLOBAL_HIDE` / `IDM_FILTER_HOLD`（#1347） / `IDM_FILTER_HOLD_SCOPE`（#2229） | ウィンドウ全体（ツリー / バー 2 種 / プレビュー / 自動更新 / パス同期 / 常時非表示パターン）・アクティブペイン（表示モード / 平坦化表示＝カレントパスの形）・カレントフォルダー（隠しファイル）・アクティブタブ（フィルターの保持）・設定値（`[filter] held_scopes_operations`＝保持フィルターを操作にも適用） |
 | ペイン分割のラジオ（#1496） | `IDM_VIEW_SINGLE_PANE` / `IDM_VIEW_DUAL_PANE` | ウィンドウ全体（`PaneManager` のペイン枚数） |
 | アイコンサイズ段のラジオ（#883） | `IDM_VIEW_ICON_SIZE_MEDIUM` / `_LARGE` / `_EXTRA_LARGE` | アクティブペインのビュー |
-| グループ表示のラジオ（#880 / #1500） | `IDM_VIEW_GROUP_NONE` / `_NAME` / `_TYPE` / `_MODIFIED` / `_CREATED` / `_SIZE` | アクティブペインのビュー |
+| グループ表示のラジオ（#880 / #1500 / #2570） | `IDM_VIEW_GROUP_NONE` / `_NAME` / `_TYPE` / `_MODIFIED` / `_CREATED` / `_SIZE` と、メタデータ 6 種（`_DATE_TAKEN` / `_DIMENSIONS` / `_TITLE` / `_ARTIST` / `_ALBUM` / `_PAGES`） | アクティブペインのビュー |
+| 並べ替えのラジオ（#1480 / #1462 / #2571） | 基準 `IDM_VIEW_SORT_NAME` / `_SIZE` / `_MODIFIED` / `_CREATED` / `_TYPE` とメタデータ 6 種、昇降 `IDM_VIEW_SORT_ASCENDING` / `_DESCENDING`、副キー `IDM_VIEW_SORT_THEN_*`（基準と同じ 11 種） | アクティブペインのビュー（`SortSpec`） |
 
-ラジオの 3 組はそれぞれ**1 つの値**から導きます（`dual_pane` / `icon_size` / `group_role`）。
+ラジオの組（ペイン分割・アイコンサイズ・グループ表示・並べ替えの基準・昇降・副キー）はそれぞれ**1 つの値**から導きます（`dual_pane` / `icon_size` / `group_role` / `sort`）。
 項目ごとの bool にすると、同時に 2 つチェックが付く状態を型で許してしまうためです。
 
 持ち主が項目ごとに異なるため、状態はコマンド実行時ではなく開く直前に引き直します
@@ -172,7 +173,7 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 
 | 行 | 中身 |
 | --- | --- |
-| Omnibar 行 | 既定は**パンくず**（`BreadcrumbBar`、#676）。編集 / フィルター / コマンド / 検索 / マーク / タブ一覧の各モードでは、同じ矩形に重ねた `COMBOBOX`（`AddressBar`）が可視になる（#644）。COMBOBOX 側はパス履歴＋登録フォルダーのドロップダウンを持つ |
+| Omnibar 行 | 既定は**パンくず**（`BreadcrumbBar`、#676）。編集 / フィルター / ツリー絞り込み（#1447）/ コマンド / 検索 / マーク / タブ一覧の各モードでは、同じ矩形に重ねた `COMBOBOX`（`AddressBar`）が可視になる（#644）。COMBOBOX 側はパス履歴＋登録フォルダーのドロップダウンを持つ |
 | コマンドバー行 | 帯そのものが 1 枚の自前描画ウィンドウ（`NextFilerCommandBar`、#677）。左端に `DriveBar`（#832）、その右に主ボタン（戻る / 進む / 上へ ｜ コピー / 移動 / 名前の変更 / 削除）、末尾に「…」オーバーフローメニュー |
 
 - 「移動ボタン」に相当するコントロールはありません。パスの確定は Omnibar の `Enter` で行います。
@@ -264,12 +265,19 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 ## 3. ツリービュー
 
 - トップレベルは「ホーム」（`home://`、[home_view.md](home_view.md)）＋セクション見出し
-  （`pinned://` / `drives://` / `cloud://` / `wsl://`）＋単独のシェルノード（ネットワーク / ごみ箱）
-  で構成されます（#655〜#659 / #681）。
+  （`pinned://` / `tag://`〔#1318〕/ `drives://` / `cloud://` / `sync://`〔#1508〕/ `wsl://`）＋単独の
+  シェルノード（ネットワーク / ごみ箱）で構成されます（#655〜#659 / #681）。`cloud://` / `sync://` /
+  `wsl://` は子が 0 件なら見出しごと出ません（`pinned://` はピンが 0 件でも出ます。`tag://` は
+  タグが 0 件でも出ますが、`[tags] enabled = false` のときだけ節ごと出しません）。各節の中身は
+  [treeview.md](treeview.md) に委ねます。
 - 既定で表示されます（`window.show_tree_view` の既定が `true`）。`3` と表示メニューでトグルでき、
   設定ダイアログの「表示」からも切り替えられます。
 - セクション見出しの折りたたみ状態は `window.collapsed_tree_sections` に保存されます
   （**折りたたみ側**を保存するため、一覧に無いセクションは次回起動で展開になります）。
+- 開いていたフォルダーノードは終了時に `window.expanded_tree_nodes` へ書き出し、次回起動で開き直します
+  （#1456。[treeview.md](treeview.md#展開状態の永続化1456)）。
+- ツリーにフォーカスがあるときの `/` は、ツリーのノードを絞り込む入力へ入ります（#1447。
+  [treeview.md](treeview.md#ツリーの絞り込み1447)、モードは [address_bar.md](address_bar.md) の `TreeFilter`）。
 
 > 詳細仕様: [TreeView](treeview.md)
 
@@ -305,7 +313,7 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
    キーの働きが変わる
 3. **任意行（用途による。0 本以上）**——「ラベル ＋ コントロール」を上から順に並べる
    （チェックボックスの行だけはラベルを持たず、文字をボタン自身が描いて行幅をまるごと使う）
-4. OK / キャンセルボタン（右揃え）
+4. OK / キャンセルボタン（右揃え）。単体リネームだけは、帯の左端に「補助」ボタンが加わる（#2676、下の表）
 
 コマンドバー・ステータスバーは持ちません。入力欄は `COMBOBOX` ではなく単一の `EDIT` で、
 履歴と登録フォルダーの選択は上下キーによるモード遷移（`DialogMode`）で行います。
@@ -365,6 +373,8 @@ STATIC のラベルや説明文も群の一員になります。群の境界を�
 | --- | --- | --- |
 | 圧縮（`P`） | `show_compress_dialog` | 「形式」＋ `COMBOBOX`（`CBS_DROPDOWNLIST`。#866）／「圧縮レベル」＋ `COMBOBOX`（同上。#1454）／「パスワード」＋ `EDIT`（`ES_PASSWORD`。#1650）／個別圧縮の `BS_AUTOCHECKBOX`（#1478） |
 | 分割 | `show_split_dialog` | 「分割サイズ」＋ `COMBOBOX`（`CBS_DROPDOWN` ＝ 手入力可。#868） |
+| 複製の名前入力 | `show_duplicate` | 「複製数」＋数字だけの `EDIT`（初期値 1。#2677）。触らずに確定すれば従来どおり 1 個。文字列のまま返し、解釈できない値の扱いは呼び出し側 |
+| 単体リネーム | `show_rename` | 任意行は持たない。ボタン帯の左端に「補助」ボタン（日付・日時の挿入、現在名の部分の貼り付け、「コピー」や数字の除去）が付き、入力欄で `Alt+F` / `Alt+W` / `Alt+E`（開いた時点の名前の全体 / 拡張子以外 / 拡張子のみ）が効く（#2676） |
 | コピー / 移動の宛先入力 | `show_transfer_dest_dialog` | 「衝突時」＋ `COMBOBOX`（`CBS_DROPDOWNLIST`。候補は確認する／上書き／スキップ／両方残す／新しい方を残す、初期値は `[file_operations] unattended`。#2017） |
 
 - 圧縮の形式コンボの選択を変えると、入力欄の拡張子が追従します。確定時は「入力された名前」

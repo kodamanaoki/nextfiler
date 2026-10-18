@@ -7,22 +7,32 @@
 **対象:** domain 層・application 層のビジネスロジック
 
 `MockFileSystem` を依存として注入し、外部 I/O を一切使わずにロジックのみを検証する。
-Win32 API が不要なため、CI の `windows-latest` 以外の環境でも実行できる。
+
+`JobManager::new(notifier)` は完了通知の受け口（`FileOperationNotifier`）だけを受け取る。ジョブは `request_*` で投入し、
+`CapturingFileOperationNotifier::wait_for_completion` で完了通知を待ってから、`MockFileSystem` の呼び出し履歴と通知を検証する
+（`src/application/job_manager_test/basic_ops_tests.rs` の `test_request_create_dir` の要約）。
 
 ```rust
-#[cfg(test)]
-mod tests {
-    use crate::tests::mocks::MockFileSystem;
-    use crate::application::job_manager::JobManager;
+use crate::tests::mocks::{CallLog, CapturingFileOperationNotifier, MockFileSystem};
 
-    #[tokio::test]
-    async fn test_copy_returns_error_on_permission_denied() {
-        let fs = Arc::new(MockFileSystem::new(vec!["C:\\src\\file.txt"]));
-        fs.set_should_fail(true);
-        let service = JobManager::new(fs);
-        let result = service.copy(/* ... */).await;
-        assert!(result.is_err());
-    }
+#[test]
+fn test_request_create_dir() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    service.request_create_dir(
+        PathBuf::from("C:\\test"),
+        "new_dir".to_string(),
+        fs.clone(),
+        None,
+    );
+    notifier.wait_for_completion(file_op::CREATE_DIR);
+
+    let calls = fs.get_calls();
+    assert!(matches!(&calls[0], CallLog::CreateDir(..)));
+    let completions = notifier.completions.lock().unwrap();
+    assert!(completions[0].1.is_ok());
 }
 ```
 
@@ -32,12 +42,16 @@ mod tests {
 
 ---
 
-### インフラテスト (`tests/` 内、`tempfile` 使用)
+### インフラテスト (`tempfile` 使用)
 
 **対象:** `LocalFileSystem` など infrastructure 層の実装
 
 `tempfile::tempdir()` で一時ディレクトリを作成し、実際のファイルシステム操作を通じて Win32 API の呼び出し結果を検証する。
-Win32 API を使うため `windows-latest` 環境でのみ実行される。
+
+**置き場所:** 個々の振る舞いの検証は被テストのそばの `src/` 内 `#[cfg(test)]` に置く
+（`src/infrastructure/local_filesystem/tests.rs` のほか `abnormal_name_tests.rs` / `long_path_tests.rs` / `reparse_point_tests.rs` など）。
+`tests/` に置くのは、クレート外部から公開 API だけで駆動できることの確認（`tests/local_filesystem_test.rs`、#713）と、
+ソースやリポジトリを走査して規約を縛るテスト（下の「自分のソースを読むテスト」）が主。
 
 ```rust
 use tempfile::tempdir;
@@ -85,12 +99,14 @@ let config = TempConfig::new(); // 一時ディレクトリ内の空 config.toml
 
 ---
 
-### 統合テスト (`tests/` 内、外部サービス接続)
+### 統合テスト (外部サービス接続)
 
-**対象:** SMB/SharePoint などの外部サービスとの結合
+**対象:** SFTP / S3 / WebDAV / Seafile / FTP などの外部サービスとの結合
 
-実際のネットワーク接続が必要で、CI では基本的にスキップされる。
-環境変数でサーバー情報を設定し、`#[ignore]` または条件付きスキップで制御する。
+実際のサーバーへの接続が必要なライブテストは、被テストのそばの
+`src/infrastructure/{sftp,s3,webdav,seafile,ftp}_filesystem/live_server_test.rs` に置き、`#[ignore]` で CI から外す。
+実行方法（`cargo test --lib <モジュール>::live_server_test -- --ignored`）と期待するサーバーは各ファイル冒頭のモジュール doc にある。
+`tests/smb_integration_test.rs` は `MockFileSystem` を使うテストで、実接続はしない。
 
 **書くべき場面:** 外部サービスの疎通確認、エンドツーエンドの動作検証
 
@@ -161,6 +177,26 @@ let fs = MockReadOnlyFs(MockFileSystem::new(vec!["C:\\foo"]));
 
 ---
 
+## テスト補助（`src/tests/`）
+
+`nextfiler::tests` は cfg なしで公開されており、lib のユニットテストからも `tests/` の統合テストからも使える。
+
+| モジュール | 用途 |
+| --- | --- |
+| `mocks`（`mocks/`） | `MockFileSystem` ほかテスト用モック |
+| `temp_files` | 被テストへ渡す一時ファイルを兄弟ごと回収できる形で作る（`TempFile` / `TempConfig`、#1708） |
+| `wait` | 非同期の結果を待つ共通の上限とポーリング（#1689） |
+| `i18n` | テストの i18n 初期化（`init_i18n`、#2404） |
+| `recycle_bin` | 実ごみ箱へ送った項目の回収（`temp_dir()`、#1786） |
+| `source`（`source_of!`） | 自分のソースを LF に均して読む（#2039） |
+| `abnormal_names` | 異常名（末尾ピリオド・スペース、予約デバイス名）の材料づくり（#1706） |
+| `long_paths` | `MAX_PATH` を超えるパスの材料づくり（#1327） |
+| `links` | ジャンクション／シンボリックリンクの材料づくり（#1402 / #1516） |
+| `zip_fixtures` | UTF-8 フラグを持たない ZIP（CP932 のエントリ名）の生成 |
+| `modal_pump` | モーダルの「投函→配送」をウィンドウ無しで同期に回す（#1942） |
+
+---
+
 ## 非同期の結果を待つ
 
 ワーカースレッドが返す結果（ジョブの完了通知・チャネル送信・監視の立ち上がり）を待つときは、
@@ -214,7 +250,7 @@ lib のユニットテスト（`src/` 内）と統合テスト（`tests/`）の�
 - **期待値にキーを直書きしない。** `fl!` / `i18n::tr` / `i18n::resolved_like` で期待値を作る
   （`tests/i18n_key_expectation_test.rs`）。
 - **単独実行で落ちるテストは `tools/audit_test_isolation.ps1` で洗い出せる。** lib テストを
-  1 本ずつ別プロセスで流す手動の監査（全件約 9,500 本・20 並列で 2 分弱。CI では回さない）。#2401 の実行順依存は
+  1 本ずつ別プロセスで流す手動の監査（CI では回さない。導入時は全件約 9,500 本・20 並列で 2 分弱だった）。#2401 の実行順依存は
   これで検出できる。
 
 ---
@@ -257,10 +293,11 @@ LF を含むパターンが何にも当たらない。そのとき落ちるの�
 
 CI は `windows-latest` ランナーのみで実行される（`.github/workflows/` 参照）。
 
-Win32 API を呼び出すコードを含むテストは他プラットフォームではコンパイルすら通らないため、この制約は意図的なものである。
+クレート全体が Windows 専用で、他プラットフォームではコンパイルすら通らないため、この制約は意図的なものである。
 
 **Win32 API を使うテストのチェックリスト:**
-- `tests/` に置く（`src/` 内 `#[cfg(test)]` ではなく）
+- 置き場所は上の「インフラテスト」の規約に従う（被テストのそばの `src/` 内 `#[cfg(test)]`、公開 API 経由の確認と走査は `tests/`）
+- **シェルの verb（`IContextMenu::InvokeCommand`）を実行するテストは `#[ignore]` にする**（#2683）。ごみ箱の `undelete` / `delete` はシェルの進捗窓を開発者の画面に出し、抑止する手段が無い。`tests/shell_verb_test_ignored_test.rs` が、verb に届く関数の呼び出しを含む非 `#[ignore]` のテストを禁じる
 - `use windows::...` のインポートが必要な場合は `Cargo.toml` の `dev-dependencies` を確認する
 - COM を使う場合は各テスト関数の先頭で `let _com = ComScope::new();`（初期化 API を直接呼ばない）
 - `tempfile` で一時**ディレクトリ**を作成し、被テストへ渡すパスはその中に置く（`NamedTempFile::new()` は使わない、#1708）
@@ -269,7 +306,7 @@ Win32 API を呼び出すコードを含むテストは他プラットフォー�
   - 回収は**シェルの `undelete` verb を通さない**（#1922）。元の場所へ戻すのではなく `$R` と対の `$I` を直接消す——verb は進捗集約（「N 件の実行中のアクション」）へ登録され、それを抑止する手段が無いため。`IFileOperation` 側（copy/move/delete）は `FOF_SILENT` で抑止しているので、**実シェルを叩くテストを足すときは UI を抑止できる経路か確かめる**
   - 回収できなかった分は標準エラーへ `[recycle-bin-residue]` を付けて出る。**`cargo test` の出力にこの目印があれば、ごみ箱か `%TEMP%` に残骸が残っている**（テストは赤くならない）
   - **消せなかった `$I` は書き留めて次の実行が拾い直す**（#1969）。`$R` を消したあとで対の `$I` を消せなかった回（別プロセスが削除共有なしで開いている）、その孤立 `$I` は**どの列挙にも出ない**ので、その場で名指ししておく以外に拾う手が無い。書き留め先は `%TEMP%` の目印付きディレクトリ（失敗した回にしか作られない）で、次の実行の `reap_orphans` がそのまま拾って消し直し、記録が空になれば書き留め先ごと片付く
-  - **テストが自分で復元しても回収は要る**（#1964）。復元（`undelete` verb）が消すのは `$R` だけで、対の `$I` はごみ箱に残る——Explorer の「元に戻す」でも同じ Windows の挙動である。**孤立 `$I` はシェルの列挙に出ない**ので `SweptTempDir` の掃き出しにも利用者のごみ箱にも現れず、`SHQueryRecycleBin` に数えられないため容量上限の自動削除も「ごみ箱を空にする」も効かない。`$R` パスを握る `Recycled` だけが対を求められるので、**復元済みの項目もガードの回収対象に残す**（自分で `restore_items` を呼ぶテストでもガードを手放さない）
+  - **テストが自分で復元しても回収は要る**（#1964）。復元（`undelete` verb）が消すのは `$R` だけで、対の `$I` はごみ箱に残る——Explorer の「元に戻す」でも同じ Windows の挙動である。**孤立 `$I` はシェルの列挙に出ない**ので `SweptTempDir` の掃き出しにも利用者のごみ箱にも現れず、`SHQueryRecycleBin` に数えられないため容量上限の自動削除も「ごみ箱を空にする」も効かない。`$R` パスを握る `Recycled` だけが対を求められるので、**復元済みの項目もガードの回収対象に残す**（自分で `restore_items` を呼ぶテストでもガードを手放さない。ただし verb を叩くそのようなテストは上の規約（#2683）で `#[ignore]` の手動実行になる）
 
 ---
 
@@ -284,9 +321,11 @@ Win32 API を呼び出すコードを含むテストは他プラットフォー�
         ├─ Win32 API を直接呼び出す infrastructure の実装？
         │         └─ Yes → インフラテストを書く（tempfile 使用）
         │
-        ├─ 外部サービス（SMB / SharePoint）との結合？
-        │         └─ Yes → 統合テストを書く（#[ignore] で通常 CI はスキップ）
+        ├─ 外部サービス（SFTP / S3 / WebDAV など）との結合？
+        │         └─ Yes → ライブテストを書く（#[ignore] で通常 CI はスキップ）
         │
-        └─ UI の描画・イベントループ？
-                  └─ 手動テストのみ（Win32 UI は自動テスト対象外）
+        └─ UI（presentation）？
+                  ├─ 状態遷移・コマンド処理など → ユニットテストを書く
+                  │    （モーダルは src/tests/modal_pump.rs でウィンドウ無しに回せる）
+                  └─ 実ウィンドウでの見た目・操作感 → 手動確認
 ```

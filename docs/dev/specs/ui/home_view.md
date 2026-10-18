@@ -29,12 +29,20 @@
 
 設定「タブ → 新規タブで開く場所」（`window.new_tab_location`）を「ホーム」にすると、新規タブが
 `home://` で開きます。**既定は現在のフォルダー**（従来どおり）で、起動時の初期パスはこの設定の
-対象外です（前回のタブ構成を復元します）。
+対象外です（起動時の行き先は下の「起動時の行き先」）。
 
 分岐は `tab_ops::open_new_tab_in_pane` の 1 か所だけに置きます。`Ctrl+Insert`・タブバーの +
 ボタン（#679）・メニューの「新しいタブ」は全部ここへ合流するため、入口が増えても取りこぼしません。
 逆に**パスを指定して開く経路**（IPC の argv、「新しいタブで開く」）は `open_path_in_new_tab` を
 直接呼ぶので、この設定の影響を受けません。
+
+### 起動時の行き先（#1472）
+
+起動時にどこを開くかは別の設定 `window.startup_location` が決めます。値は `"restore"`（前回の
+セッションを復元・**既定**）/ `"folder"`（`window.startup_folder` の固定フォルダー）/
+`"home"`（`STARTUP_LOCATION_HOME`、ホーム画面）で、読み取りは `AppConfig::startup_location` が
+1 か所で持ちます。未設定・未知の値は復元、`"folder"` で `startup_folder` が未設定／空なら
+モードごと復元へ倒れます。
 
 ## 2. 一覧ビューとは別の窓
 
@@ -136,6 +144,12 @@
 クリックした後にダイアログを閉じる・レイアウトが変わる・タブを閉じるなどでフォーカスが
 **見えない一覧**へ移り、ホームの矢印／Enter／Space が効かなくなります。`HomeView::set_focus` は
 非表示のときは何もしません（`SetFocus` は隠れた窓にも通るため）。
+
+**ホームで起動したときの初期フォーカスも同じ経路です。**
+`main_window_initializer` は左ペインのコンテンツビューを `focus_content_view(state, 0)` で決めます。
+一覧を名指しすると、`startup_location = "home"` で起動したとき、または前回ホームを開いたまま
+終了したセッションの復元で、隠れている一覧がフォーカスを持ち、ホームの矢印／Enter／Space が
+効かなくなります。`FocusedPane` は `ListView` のままです（`HVN_GOT_FOCUS` の扱いと同じ）。
 
 **新規タブを開く経路も同じ形です。** `open_path_in_new_tab` は生成した一覧を直接可視化して
 `SetFocus` するのではなく、`HomeController::sync` → `focus_content_view` の 2 段で決めます。

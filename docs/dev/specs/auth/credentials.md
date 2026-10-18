@@ -4,7 +4,8 @@
 一般化し、パスワード・秘密鍵・接続プロファイルを統一的に扱う（#885）。
 
 SMB がこの抽象の最初の利用者であり、SFTP（#539）・WebDAV（#870）・FTP/FTPS（#871）・
-S3（#407）など今後の接続型 FS がそのまま再利用できる。
+S3（#407）・Seafile（#2537）の各接続型 FS も同じ抽象を使っている
+（接続プロファイルは `*_filesystem/repository.rs` が `JsonConnectionProfileStore::for_scheme(..)` で保存する）。
 
 ---
 
@@ -16,6 +17,8 @@ Domain
     ├─ UsernamePassword            ユーザー名 + パスワード（SMB/FTP/WebDAV）
     ├─ PrivateKey                  秘密鍵ファイル + パスフレーズ（SFTP）
     ├─ SshAgent                    SSH エージェントへ署名委譲（SFTP、#949。秘匿部を持たない）
+    ├─ AccessKey                   アクセスキー ID + シークレットアクセスキー + リージョン（S3、#407）
+    ├─ ApiToken                    ログイン名 + API トークン（Seafile、#2537。パスワードは保存しない）
     └─ Oauth(AuthToken)            OAuth 2.0 トークン（クラウド）
   CredentialKind (enum)            種別のみ（接続プロファイルへ記録）
   CredentialStore (trait)          秘匿部の save/load/delete

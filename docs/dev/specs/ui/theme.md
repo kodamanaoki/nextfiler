@@ -31,6 +31,9 @@ pub struct ThemeConfig {
     pub font_size: Option<i32>,      // pt 指定。None ならタイプランプ既定の px サイズ
     pub backdrop: String,            // "auto" | "off"（#1421, §2.7）
     pub animations: String,          // "auto" | "off"（#1421, §5.5.5）
+    pub alternating_rows: bool,      // 詳細表示の交互行色（#1430）。既定 false
+    pub alternating_row_light: Option<String>, // 帯色のライト用上書き "#RRGGBB"
+    pub alternating_row_dark: Option<String>,  // 帯色のダーク用上書き "#RRGGBB"
 }
 ```
 
@@ -43,12 +46,23 @@ font_family = "Consolas"
 font_size = 12
 backdrop = "auto"
 animations = "auto"
+alternating_rows = false
+# alternating_row_light = "#F0F0F0"   # 省略するとトークンからの導出色
+# alternating_row_dark = "#2A2A2A"
 ```
 
 `theme` が `None` の場合は既定値（`mode="system"`, フォント未指定, 描画効果は `"auto"`）で
 動作する。`backdrop` / `animations` は **`"off"`（大小文字は無視）だけが無効**で、空文字・
 `"auto"`・未知の綴りはすべて自動判定へ倒す（`mode` が未知の文字列を `System` へ倒すのと同じ
 規約。解決は `ThemeConfig::backdrop_allowed` / `animations_allowed` の 2 つだけが持つ）。
+
+`alternating_rows`（#1430）は詳細（List）表示で 1 行おきに帯を敷くか。**既定はオフ**で、素の `bool`
+なので `[theme]` に必ず書き出される（`Option<bool>` にしないのは、オンからオフへ戻したときにキーごと
+消えて旧 `true` が生き残る事故を型で防ぐため）。`alternating_row_light` / `alternating_row_dark` は
+帯の色を `"#RRGGBB"` で上書きし、`None` はトークンの `list_alternating_fill`。読めない値はそのキー
+だけを捨てて導出色へ落ちる。実際に敷く色は `Theme::alternating_row_fill`（§2）が決め、
+ハイコントラストでは常に敷かない（§2.5.1 / §2.5.2）。キーの詳細は
+[設定 1.24](../operations/configuration.md#124-交互行色alternating_rows)。
 
 `font_family` / `font_size` が未指定のときは Windows 11 のタイプランプ既定を使う
 （`presentation/theme/typography.rs`）。面は用途に応じて `Segoe UI Variable Text`（本文・
@@ -63,7 +77,7 @@ animations = "auto"
 | --- | --- |
 | `Theme` | 実行時のテーマ情報（`mode`, `font_family`, `font_size`, `dpi`）と現在の `ColorTokens`。`ThemeConfig` から `Theme::new()` で構築 |
 | `ColorTokens` | **アプリ内の描画色の単一ソース**（`theme/color_tokens.rs`）。ライト/ダークは Fluent 実値を不透明な下地へ事前合成して作り、ハイコントラストは `SystemColors` から作る（§2.5） |
-| `TabColors` / `CommandBarColors` / `BreadcrumbColors` / `DriveBarColors` | 各コンポーネントの配色。いずれも `from_tokens(&ColorTokens)` による薄い導出ビュー。この 4 つだけは `theme.rs` に同居し、`Theme` のアクセサ（`tab_colors()` など）から取る |
+| `TabColors` / `CommandBarColors` / `BreadcrumbColors` / `DriveBarColors` / `HomeColors` | 各コンポーネントの配色。いずれも `from_tokens(&ColorTokens)` による薄い導出ビュー。この 5 つだけは `theme.rs` に同居し、`Theme` のアクセサ（`tab_colors()` / `home_colors()` など）から取る。`HomeColors` はホーム画面（#681）のカード用で、面は `card_fill_*`、ページの地はリスト本体と同じ `layer_fill_default` |
 | `Palette` | 一覧ビュー（`itemviews/item_list_view.rs`）の行・ヘッダー配色。list / tree の両モードを 1 つの型で賄う（`tree_sel_*` を併せ持つ）。ビューの内部でしか使わないため型も `from_tokens` も非公開 |
 | `TipPalette` / `ToastColors` / `PreviewColors` | 同じく `from_tokens(&ColorTokens)` の導出ビュー。自前描画のポップアップ・ペイン（InfoTip #896 / トースト #1108 / プレビュー #1109）は `theme.rs` ではなく各コンポーネント側に配色型を持ち、`apply_theme_all` が各 `HWND` へ配る（§5.2） |
 | `MenuIconStyle` | メニュー項目アイコン（#678）のグリフ色とキャンバス寸法（`components/menu_builder.rs`）。**`from_tokens` が `Option` を返す唯一の導出**で、ハイコントラストでは `None`＝アイコンを付けない（#1110, §2.5.5）。`TrackPopupMenu` へ落ちる経路専用（#853 以降） |
@@ -78,7 +92,7 @@ animations = "auto"
 
 | ファイル | 持ち物 |
 | --- | --- |
-| `theme.rs` | `ThemeMode` / `Theme`（実行時状態と Win32 への適用）、`theme.rs` に同居する 4 つの配色ビュー（`TabColors` / `CommandBarColors` / `BreadcrumbColors` / `DriveBarColors`）、システム状態の判定（`is_system_dark_mode()` / `is_high_contrast()` / `effective_mode()`） |
+| `theme.rs` | `ThemeMode` / `Theme`（実行時状態と Win32 への適用）、`theme.rs` に同居する 5 つの配色ビュー（`TabColors` / `CommandBarColors` / `BreadcrumbColors` / `DriveBarColors` / `HomeColors`）、システム状態の判定（`is_system_dark_mode()` / `is_high_contrast()` / `effective_mode()`） |
 | `theme/color_tokens.rs` | `ColorTokens`（描画色の単一ソース）と `AccentColors` / `SystemColors` / `system_accent()`、および合成ヘルパー（#671） |
 | `theme/typography.rs` | `TextStyle`（Windows 11 タイプランプ）と `create_font()`。フェイス搭載判定とフォールバックもここ（#673） |
 
@@ -97,7 +111,11 @@ animations = "auto"
 | `create_system_menu_font()` | システムメニューフォント（`NONCLIENTMETRICSW::lfMenuFont`）を現在 DPI へ再スケールして生成 |
 | `colors()` | 現在の `ColorTokens`。アプリ内の描画色はすべてここから導出する |
 | `refresh_colors()` | モード・アクセント・ハイコントラストを読み直してトークンを再構築 |
-| `tab_colors()` / `command_bar_colors()` / `breadcrumb_colors()` / `drive_bar_colors()` | トークンから各コンポーネントの配色を導出 |
+| `tab_colors()` / `command_bar_colors()` / `breadcrumb_colors()` / `drive_bar_colors()` / `home_colors()` | トークンから各コンポーネントの配色を導出 |
+| `backdrop_requested()` | 半透明のシステムバックドロップを**要求してよいか**（#1421）。`backdrop_allowed && !high_contrast`。メインウィンドウの Mica とポップアップメニューの Acrylic（`MenuPopupStyle::backdrop`）が同じ 1 つの判定を見る。真でも OS が受理するとは限らない（§2.7） |
+| `animations_allowed()` | 利用者がアプリ内アニメーションを許しているか（`[theme] animations`、#1421）。実際に動くかはシステム設定にも依り、掛け合わせた結論は `motion::animations_enabled` が持つ（§5.5.5） |
+| `alternating_row_fill()` | 詳細表示の交互行の帯色（#1430）。`None` は帯を描かない（設定オフ・ハイコントラスト）。ダーク／ライトで上書き色を選び、無ければ `list_alternating_fill` |
+| `is_dark()` | 実効モードが暗色か。`get_current_mode()` がハイコントラスト中に `Light` を返すので、ハイコントラストでは暗色化しない |
 | `apply_dark_mode_to_window(hwnd)` | `SetWindowTheme` でコントロールにダークモードを適用 |
 | `apply_window_frame_attributes(hwnd, header_height, extend)` | タイトルバーの明暗（`DWMWA_USE_IMMERSIVE_DARK_MODE`）と Mica（`DWMWA_SYSTEMBACKDROP_TYPE`）＋ヘッダー帯のフレーム延長。戻り値は Mica の受理可否 |
 | `set_header_frame_extension(hwnd, top)` | フレーム延長量だけを 0↔帯高さで切り替える軽い入口（#833）。DWM 属性は触らず、Mica 受理可否の再問い合わせもしない |
@@ -144,6 +162,10 @@ Fluent の自前パレットを捨ててシステム配色へ切り替える。�
 | hover の面（`list_hover_fill` / `subtle_fill_*`） | 地と同色（＝塗っても何も出ない） |
 | 交互行色の帯（`list_alternating_fill`, #1430） | 地と同色。そもそも `Theme::alternating_row_fill` が `None` を返して描かないが、塗る経路が残っても「何も出ない」側へ倒す |
 | 状態を示す 4 色（`system_fill_critical` / `success` / `caution` / `attention`） | 4 本とも `COLOR_HOTLIGHT`（＝色では分かれない） |
+| 入力欄の島の面（`input_field_fill` / `input_field_hover_fill` / `input_field_pressed_fill`, #2609） | 3 本とも `COLOR_WINDOW`（編集時の COMBOBOX がハイコントラストで描かれる色。hover / pressed は面でなく枠で示すので面は地のまま） |
+| ホーム画面のカードの面（`card_fill_default` / `card_fill_secondary`, #681） | `COLOR_WINDOW`（面の濃淡で示さず、`control_stroke_default` の枠だけで見せる） |
+| 検索一致範囲の強調（`search_match_fill`, #1469） | 塗らない。一致範囲の下に現在の文字色で下線を引く（色でなく形で区別する） |
+| 一致位置マーカー（`search_marker_fill`, #2294） | `COLOR_WINDOWTEXT`。ハイコントラストでも塗る（描画側が帯の地を背景色で塗ってから描くので、その上で必ず見える文字色にする） |
 
 `SystemFillColor*` の 4 本（WinUI の InfoBar / InfoBadge と同じ用途。ライト / ダークは対の実値を持つ）は、ハイコントラストでは同値へ潰してあります。「見える／見えない」の 2 値で組まれた配色に、4 種を塗り分ける中間色が無いためです。この 4 色に頼る表現は**色以外の軸**で区別を作る必要があり、トースト（#1108）は種別グリフの形で区別しています。
 
@@ -171,7 +193,9 @@ Fluent の自前パレットを捨ててシステム配色へ切り替える。�
 | --- | --- |
 | Mica（`DWMWA_SYSTEMBACKDROP_TYPE` ＋フレーム延長） | 張らない。`apply_window_frame_attributes` が延長 0 で `false` を返し、非対応 OS と同じ不透明帯へ落ちる（設定 `backdrop = "off"` も同じ経路。§2.7） |
 | ポップアップメニューの Acrylic（#853） | 張らない。`MenuPopupStyle::backdrop` が偽になり、地を不透明で塗る（同上） |
-| 角丸（バックプレート・タブ上辺・DriveBar の島） | 半径 0 |
+| 角丸（バックプレート・タブ上辺・DriveBar の島・パンくずの島） | 半径 0 |
+| パンくずの島（#2609） | 面は `COLOR_WINDOW`。hover は面を変えず、帯全体の hover 中だけ枠を `hover_stroke` にする（DriveBar と同じ規則。§5.5.4 の ID 2） |
+| 検索一致範囲の強調（#1469） | 塗らず、一致範囲の下に現在の文字色で下線を引く |
 | hover / pressed のバックプレート（ツールバー・パンくず・タブ・DriveBar・一覧の未選択行） | 塗らず、`hover_stroke` の 1px 枠で示す |
 | 選択行 / 選択タブ | 面は残す（`COLOR_HIGHLIGHT`）。前景は `selection_text` / `tab_selected_text_color` へ切り替える |
 | 交互行色（#1430、オプトイン） | 敷かない。設定でオンにしていても、色を明示的に書いてあっても同じ（`Theme::alternating_row_fill` が `None`）。淡い帯は行を追う手掛かりを増やさずコントラストだけを削る |
@@ -192,7 +216,7 @@ hover を枠にするのは、**前景色を差し替えられない箇所があ
 描かれる。
 
 - タイトルバーの `DWMWA_USE_IMMERSIVE_DARK_MODE`
-- `SetWindowTheme(DarkMode_*)`（`apply_dark_mode_to_window` / `AddressBar::apply_dark_mode`）
+- `SetWindowTheme(DarkMode_*)`（`apply_dark_mode_to_window` / `AddressBarOperation::apply_field_theme`）
 - `SetPreferredAppMode`（`LayoutController` がハイコントラスト中は `FORCE_LIGHT` を渡す）
 
 ダイアログ群（#903）にハイコントラスト専用の分岐は無い。`DialogPalette` のライト分岐が
@@ -308,7 +332,7 @@ pub mod app_mode {
 | 関数 | 呼ぶ場所 |
 | --- | --- |
 | `set_preferred_app_mode(mode)` | `main.rs` の起動処理（ウィンドウ生成前）と、以降は `apply_theme_all` が**毎回**（§5.2 の 2）。内部で `RefreshImmersiveColorPolicyState`（序数 104）も続けて呼ぶため、104 に単独のラッパーは無い |
-| `allow_dark_mode_for_window(hwnd, allow)` | `SetWindowTheme` の前（`Theme::apply_dark_mode_to_window` の中） |
+| `allow_dark_mode_for_window(hwnd, allow)` | `SetWindowTheme` の前。主な呼び出し元は `Theme::apply_dark_mode_to_window` の中、`AddressBar`（`apply_field_theme`）、`ItemListView`、`dialog_theme`、`preview_host` の `find_bar` / `text_body`（網羅は呼び出し箇所の grep を正典とする） |
 | `flush_menu_themes()` | モード変更後（`apply_theme_all`） |
 
 ---
@@ -428,7 +452,7 @@ pub struct ThemeState {
 
 フォント（`font_family` / `font_size`）は同じ `[theme]` セクションだが**別パネル**
 （`panel_font.rs` の `FontPanel`）が持つ。両パネルとも `config.theme` を clone→変更→格納する
-書き方で、設定ダイアログがパネルを index 順（テーマ=4 → フォント=5）に処理するため、
+書き方で、設定ダイアログがパネルを順に（テーマ → フォントの順で）処理するため、
 互いの書き込みを壊さない。
 
 ### 5.2 反映の流れ
@@ -439,14 +463,14 @@ pub struct ThemeState {
        ThemePanel → config.theme.mode / .backdrop / .animations
        FontPanel  → config.theme.font_family, font_size
      config_store.save(&config) で TOML 保存（保存に失敗したら 2 へ進まない）
-2. post_app_message(main_window, AppMessage::SettingsChanged)   // WM_APP_DISPATCH で搬送
-3. メインウィンドウ（main_window/app_messages.rs）が受信
+2. window_registry::broadcast(|| AppMessage::SettingsChanged)   // 全窓へ投函（#798。WM_APP_DISPATCH で搬送）
+3. 各メインウィンドウ（main_window/app_messages.rs）が受信
      config_repository.load() で再ロード → Theme::new(&config.theme) で再構築
      ThemeState.theme に反映（DPI は現在値を引き継ぐ）
      LayoutController::apply_theme_all(state, hwnd)
 ```
 
-`apply_theme_all`（`window_state/layout_controller.rs`）が行う処理:
+`apply_theme_all`（`window_state/layout_controller.rs`）が行う主な段（網羅は `apply_theme_all` 本体を正典とする）:
 
 1. `theme.refresh_colors()` でカラートークンを組み直す（ダーク/ライト・アクセント・
    ハイコントラストをここで読み直す）
@@ -468,6 +492,17 @@ pub struct ThemeState {
 8. 自前描画で `HWND` を別に持つもの（トースト #1108 / プレビューホスト #1109）へ配色を配る。
    親クライアント領域の無効化は子ウィンドウへ伝播しないため、受け取った側が自身を無効化する。
    プレビューホストへは DPI も同じ 1 点で渡す（余白・詳細ストリップ高も DPI から出るため, #1126）
+
+このほかに、同じ関数の中で次を行う（番号の順ではなく本体の並びに従う）。
+
+- 拡張子色（#865）・状態オーバーレイ（#479）・タグ色（#1317）の色表を、確定したトークンと現在の
+  設定から組み直す（テーマ変更と設定変更がどちらもここを通るので、片方だけ古い色が残らない）
+- 非アクティブペインの減光量（#1429）を `config` から引いて配る。ハイコントラストでは 0（§2.5.1）
+- タグ色を焼いたアイコン（ツリー・一覧）を焼き直す（`refresh_tag_section` /
+  `refresh_section_listing_icons`）。メタデータ条件のタグ規則の走査も起こす（`ensure_tag_rule_scans`）
+- 詳細タブ（#1507）のタグのチップは色を焼き込んで渡しているので、組み直す（`PreviewController::refresh_info`）
+- `HomeView`（#681）へ配色・DPI・フォント・カード寸法をまとめて配る（`apply_theme`）
+- COMBOBOX の可視部の高さが変わるので、パンくずの島の高さを合わせ直す（`sync_breadcrumb_height`、#2609）
 
 これにより、再起動なしでアプリ全体のテーマが切り替わる。**起動時・設定適用・システム設定変更
 （ライト/ダーク・アクセント・ハイコントラスト）・DPI 変更のすべてがこの 1 点を通る。**
@@ -531,7 +566,8 @@ decelerate ⇄ accelerate で入れ替わった瞬間に同じ進捗が別の濃
 | --- | --- |
 | 一覧ビュー（`ItemListView`） | 6（1〜5 は既存） |
 | タブバー | 3（本体 / + / シェブロン）・4（× ボタン） |
-| コマンドバー / パンくず / DriveBar / ホーム画面 | 1 |
+| コマンドバー / DriveBar / ホーム画面 | 1 |
+| パンくず | 1（セグメント単位の hover）・2（帯全体の島の面、`FIELD_HOVER_FADE_TIMER_ID`、#2609） |
 
 一覧ビューだけは共通配線（`WindowHoverFade`）を使わない。大量の行を抱えるので窓全体の
 再描画は高く、入場・退場の 2 項目だけを部分再描画する。

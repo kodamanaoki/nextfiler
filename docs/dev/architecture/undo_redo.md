@@ -23,12 +23,15 @@ Presentation  UndoController (undo_controller.rs)
                 ├── handle_completion … 完了通知を受けてスタック間でレコード移動
                 ├── submit_reverse / submit_forward … 逆操作・再適用を JobManager へ投入
                 └── UndoState（UIState が 1 つ保持）
-                      ├── undo_stack: Vec<OperationRecord>
-                      ├── redo_stack: Vec<OperationRecord>
-                      └── pending: HashMap<JobId, JobHistoryContext>
+                      ├── undo_stack: Vec<HistoryEntry>（record + tag_changes / tag_spans + meta（id・記録時刻, #1463））
+                      ├── redo_stack: Vec<HistoryEntry>
+                      ├── pending: HashMap<JobId, JobHistoryContext>
+                      ├── tag_follow: HashMap<JobId, TagFollowPlan>（完了通知で実績と突き合わせるタグ追従の計画, #1319）
+                      ├── selective: Option<SelectiveUndo>（実行中の任意選択 Undo, #1463）
+                      └── last_id（最後に振った EntryMeta::id）
                               │ 完了通知（CompletePayload.transfer_undo）で解決
 Application   JobManager (job_manager.rs)
-                ├── TransferUndoInfo { items, clean, overwrote, move_source_retained, retained_sources }
+                ├── TransferUndoInfo { items, clean, overwrote, move_source_retained, retained_sources, … }（主な枠。網羅は定義を正典とする）
                 ├── JobContext.transfer_undo: RefCell<Option<TransferUndoInfo>>
                 └── CopyJob / MoveJob / DeleteJob（jobs.rs）
                       └── TransferUndoAccumulator … 実宛先・上書き有無を集約して transfer_undo へ書き出す
@@ -39,17 +42,22 @@ Application   JobManager (job_manager.rs)
 
 ## OperationRecord の種別と逆操作
 
-統一履歴の 1 要素は `OperationRecord`。種別ごとに Undo（逆操作）と Redo（再適用）が定義される。
+統一履歴の 1 要素は `HistoryEntry` で、`OperationRecord` に、タグの追従（`tag_changes` / `tag_spans`）と
+履歴の中での同一性・記録時刻（`meta`、#1463）を添えたもの。`OperationRecord` は 14 種（2026-10 時点）で、
+種別ごとに Undo（逆操作）と Redo（再適用）が定義される。
 
 | 種別 | 記録内容 | Undo（逆操作） | Redo（再適用） |
 | --- | --- | --- | --- |
 | `Rename` | `fs` / `old_path` / `old_name` / `new_path` / `new_name` | `new_path` を `old_name` へ戻す | `old_path` を `new_name` へ |
 | `Create` | `fs` / `created` / `name` / `kind`（`CreateKind`） | `created` を削除（ごみ箱送り） | `kind` に応じて元の生成操作を再実行 |
-| `Duplicate` | `fs` / `dest_dir` / `items`（`(複製元・表示名・生成名, 生成物)` の列） | 生成物を全件ごみ箱送り | `items` を同じ名前で作り直す |
+| `Duplicate` | `fs` / `items: Vec<DuplicateRecordItem>`（`item` = 複製元・表示名・生成名・複製先フォルダー `dest_dir`、`created` = 生成物）。複製先は項目ごとに持つ（#2261）ので記録全体の `dest_dir` は無い | 生成物を全件ごみ箱送り | `items` を同じ名前で作り直す |
+| `CreateDirs` | `fs` / `parent` / `entries`（親からのセグメント列）/ `created_roots`（新規に作った根）/ `entry_roots`（`entries` と同順の所属する根。#2492）（#1365） | `created_roots`（各項目で最初に新規になった段）だけをごみ箱送り。既存だった中間・葉は消さない | `entries` を同じ `parent` へ `request_create_dirs` で投げ直す（既存の段はスキップ） |
 | `CreateFiles` | `fs` / `parent` / `template` / `created`（実際に作ったファイル） | 生成物を全件ごみ箱送り | `created` の名前で同じ `template` から作り直す（採番し直さない。#2678） |
 | `Delete` | `fs` / `paths` / `names` / `trash_paths` | `trash_paths`（ごみ箱内パス）へ `restore_items`（undelete）で復元 | 元 `paths` を再度ごみ箱送り |
-| `Copy` | `src_fs` / `dest_fs` / `dest_dir` / `items`（`(src, dest)` 対） | 生成した `dest` 群をごみ箱送り | `src` 群を `dest_dir` へ再コピー |
-| `Move` | 上記に加え `src_parent`（戻し先）・`undo_placements`（降下集約の戻し先階層, #2030 / #2033） | `dest` 群を `src_parent` へ、降下していれば `undo_placements` の相対階層へ move | `src` 群を `dest_dir` へ再 move |
+| `Shortcut` | `fs` / `items`（`(リンク先, 生成した .lnk)` の対, #590） | 生成した `.lnk` 群をごみ箱送り | `items` から再生成（ローカル宛先限定） |
+| `Link` | `fs` / `dest_dir` / `mode` / `items: Vec<LinkRecordItem>`（`target` / `link` / 作成直後に控えた同一性 `identity`）/ `overwritten`（上書きして作ったリンクの名前）（#1342 / #2369 / #2380） | 生成したリンクを、控えと照合してからごみ箱送り。照合できなかった項目は消さずに記録へ残す。上書きして作ったリンク（`overwritten`）は元に戻せないので消さず、件数を Undo 時にトーストで知らせる | `items` の名前で同じ `dest_dir` へ作り直す（`dest_name` に記録した名前を載せる）。`overwritten` は新しい記録へ引き継ぐ（ローカル宛先限定） |
+| `Copy` | `src_fs` / `dest_fs` / `dest_dir` / `items`（`(src, dest)` 対）/ `placements`（項目ごとの前向きの配置, #1645 / #1479） | 生成した `dest` 群をごみ箱送り | `src` 群を `dest_dir` へ同じ配置で再コピー |
+| `Move` | 上記に加え `src_parent`（戻し先）・`undo_placements`（降下集約の戻し先階層, #2030 / #2033）・`acl_snapshots`（転送時に調整した項目の調整前のアクセス権, #1476 / #1583）・`verify`（元の移動が出所を消す前に照合したか, #2621） | `dest` 群を `src_parent` へ、降下していれば `undo_placements` の相対階層へ move。`acl_snapshots` があれば戻し転送で着地した項目へ書き戻す（移動は同じオブジェクトの付け替えなので、戻し転送だけでは権限が戻らない） | `src` 群を `dest_dir` へ同じ配置で再 move（照合は元の移動の `verify` に従う。下記） |
 | `BatchRename` | `fs` / `undo`（`BatchRenameUndo` = 実行した全リネームの列） | 各項目を `new_path → old_name` へ**逆順**で戻す | `old_path → new_name` を前向き順で再適用 |
 | `SetAttributes` | `fs` / `items`（`(path, 旧属性, 新属性)` の列） | 各項目を旧属性へ戻す（mask = 旧 ^ 新、#1464） | 各項目を新属性へ付け直す（同じ mask） |
 | `UpdateTimestamps` | `fs` / `items`（`(path, 旧日時, 新日時)` の列） | 各項目を旧日時（変更した種別のみ）へ | 各項目を新日時へ |
@@ -80,8 +88,9 @@ Application   JobManager (job_manager.rs)
   プロセスの同名作成を巻き込む TOCTOU だった。
   例外は**やり直しの部分失敗**で、作り直せた分と残りの 2 レコードに分かれる（#2487。一括
   リネームの #2358 と同じ。下の「スタック間の移動」）。
-- **`Opaque`** は「記録はするが現状 Undo できない」操作（圧縮・展開、可逆条件を満たさなかった
-  copy/move、および完全削除）の置き場。これがあることで全操作が履歴に乗り、`Opaque` が先頭にある
+- **`Opaque`** は「記録はするが現状 Undo できない」操作（圧縮・展開、ファイルの分割・結合 #868、
+  チェックサムファイルの作成 #1391、テキストの文字コード変換 #1369、可逆条件を満たさなかった
+  copy/move、完全削除、ごみ箱の「すべて元に戻す」#1784）の置き場。これがあることで全操作が履歴に乗り、`Opaque` が先頭にある
   ときの Undo は「何もしない」＝厳密な逆順を保ち、古い可逆操作を飛び越えない。
   **取り返しのつかない操作こそ、飛び越えさせてはいけない側**（#1758）。
 - **`SetAttributes` / `UpdateTimestamps`**（#939）は属性/タイムスタンプの一括変更を **1 ダイアログ適用 =
@@ -132,6 +141,8 @@ Application   JobManager (job_manager.rs)
 | `Create` | `fs` がごみ箱能力を持つ（ローカル） |
 | `BatchRename` | `undo` が非空（1 件以上改名済み）かつ `fs` がごみ箱能力を持つ**かつ全項目の `old_path` の末尾が `String` で表せる**（#2376） |
 | `Duplicate` | `items` が非空（1 件以上作成済み）かつ `fs` がごみ箱能力を持つ（#1427） |
+| `CreateDirs` | `created_roots` が非空（新規に作った根がある）かつ `fs` がごみ箱能力を持つ（#1365） |
+| `Shortcut` / `Link` | `fs` がごみ箱能力を持つ（ローカル。`Create` と同じ条件。#590 / #1342） |
 | `CreateFiles` | `created` が非空かつ `fs` がごみ箱能力を持つ（#2678） |
 | `Delete` | `trash_paths` が非空（消えた分を捕捉できた）かつ `fs` がごみ箱能力を持つ |
 | `Copy` / `Move` | 常に `true`（可逆条件を満たしたときだけ構築されるため） |
@@ -202,6 +213,9 @@ Delete の `clean` は意味が違い、**出所 FS が 1 つか**だけを表�
 | 完全削除（#862） | `submit_delete(permanent = true)` | 登録しない | 文脈を持たないまま完了するので `Opaque` を積む（下記） |
 | 一括リネーム | `submit_batch_rename` → `register_forward_batch_rename` | `ForwardBatchRename(PendingBatchRename)` | `build_batch_rename_record` で**実際に改名できた分だけ**を確定（成否を問わない） |
 | 複製（#1427） | `submit_duplicate` → `with_job_manager_history` | `ForwardDuplicate(PendingDuplicate)` | `build_duplicate_record` で**実際に作れた分だけ**を確定（成否を問わない。1 件も無ければ積まない） |
+| 新規ファイル作成（#1079） | `handle_create_file`（`operations.rs`） | `ForwardCreateFile(PendingCreateFile)` | 成功時に完了通知の生成パスと突き合わせて `Create` を確定（`build_create_file_record`） |
+| 一括フォルダー作成（#1365） | `submit_create_dirs`（`operations.rs`） | `ForwardCreateDirs(PendingCreateDirs)` | `build_create_dirs_record` で**実際に新規に作った根**があれば `CreateDirs` を確定（成否を問わない。部分失敗・キャンセルでも作れた分を 1 バッチとして取り消せる） |
+| リンク作成（#1342） | `handle_create_links`（`operations.rs`） | `ForwardLink(PendingLink)` | `build_link_record` で**作れた分だけ**の `Link` を確定（成否を問わない）。上書きして作った分は `Link` から外して名前だけ持ち（`overwritten`）、残りが無ければ `Opaque` を積む（#2380） |
 | ファイル一括作成（#2678） | `BulkCreateController::submit` → `with_job_manager_history` | `ForwardCreateFiles(PendingCreateFiles)` | `build_create_files_record` で**実際に作れた分だけ**を確定（成否を問わない。1 件も無ければ積まない） |
 | フォルダー同期（#940） | `with_job_manager_history(None)` | 登録しない | 履歴に積まない（下記） |
 | ごみ箱の恒久削除 / ごみ箱を空にする（#1600 / #1326） | ジョブを起こさない（同期実行） | なし | 完了通知を通らないので、**呼び出し側が実績を見て**`Opaque` を積む（下記） |
@@ -380,7 +394,9 @@ Redo（再削除）も**単一 FS へ投げる**形なので、代表 1 つを�
 テスト用の包みで、一括リネームのタグ件数を運ばない）。
 
 - どの pending にも該当せず（`apply_completion` が `false`）成功し、かつ変更系の非可逆操作
-  （copy/move/compress/extract/完全削除）なら `record_opaque` で `Opaque` を積む。可逆系
+  （`is_recordable_mutation`。copy/move/compress/extract、分割 `SPLIT_FILE`・結合 `JOIN_FILES`（#868）、
+  `CREATE_CHECKSUM`（#1391）、`CONVERT_TEXT`（#1369）、完全削除 `DELETE_ITEMS`（#1758）、「すべて元に戻す」の
+  `RESTORE_ITEMS`（#1784。積む条件だけは実績））なら `record_opaque` で `Opaque` を積む。可逆系
   （create/rename/duplicate、および文脈を持つ通常削除）と #939 の属性/タイムスタンプ一括変更は
   `Forward` 経由で実レコードを記録するためここには含めない（含めると `record_opaque` と二重記録になる）。
 - 新規前向き操作が `undo_stack` に積まれると `redo_stack` をクリアする（標準的な undo セマンティクス）。
@@ -490,6 +506,15 @@ Undo は `DescendedPlacement.origin`（器の実名 `rel_dir` と子の実名 `n
 するだけで戻し先を要さないが、Redo は前向きの配置を要る。ただし copy は**導けなくても記録を
 落とさない**（投入時の値へ倒す）——`Opaque` へ倒すと、取り消せるはずのコピーまで履歴から消える。
 
+### 移動の「照合」の実効値は記録に残す（#2621）
+
+移動の検証（出所を消す前に宛先を読み直して照合する）は、設定のほかに宛先入力ダイアログで**その 1 回だけ**
+付けることができる。この実効値を `OperationRecord::Move::verify`（`PendingTransfer::verify` から
+成功経路・失敗経路の両方の記録へ写す）に残し、Redo は設定から解き直さず記録に従う
+（`redo_move_behavior`）。設定から解き直すと、ダイアログで 1 回だけ付けた検証が外れ、同じ移動の
+やり直しが照合なしで出所を消す（PR#2623 レビュー P2）。Undo の戻し転送は常に照合しない。記録を
+分けたとき（`split_move`）も両側が `verify` を引き継ぐ。
+
 ## Undo / Redo の実行と堅牢化（#561）
 
 `perform_undo` / `perform_redo` は対称に動く。
@@ -524,6 +549,9 @@ Undo は `DescendedPlacement.origin`（器の実名 `rel_dir` と子の実名 `n
 | `Create` | `created` | 親ディレクトリ（`CreateKind` 別） |
 | `Duplicate` | 全項目の生成物 | 全項目の複製元 |
 | `CreateFiles` | 全項目の生成物 | 作成先 `parent` |
+| `CreateDirs` | 新規に作った根（`created_roots`） | 作成先の親 `parent` |
+| `Shortcut` | 生成した `.lnk` | リンク先（`src`） |
+| `Link` | 事前に確かめない（Undo のジョブが項目ごとに控えと照合し、確かに無いものは片付いた扱いにする。1 件の不在で記録ごと捨てると、残りのリンクまで取り消せなくなる。#2369） | リンク先（`target`） |
 | `Delete` | `trash_paths`（ごみ箱内） | 復元済み `paths` |
 | `Copy` / `Move` | 生成 `dest` 群 | `src` 群 |
 | `SetAttributes` / `UpdateTimestamps` | 全項目の `path`（向きに依らず同じ） | 全項目の `path` |
@@ -573,7 +601,7 @@ Undo は `DescendedPlacement.origin`（器の実名 `rel_dir` と子の実名 `n
   - Undo の後に利用者が片方と同じ名前の項目を作っていると、やり直しは 1 件だけ作り直してもう
     1 件が `AlreadyExists` で失敗する。記録の全体を Redo 側へ戻すと、作り直した項目はどの記録にも
     載らず取り消せない。全体を Undo 側へ移すと、失敗した項目の宛先（利用者の同名項目）へタグが写る。
-    そこで `split_duplicate_redo` が、実績に `source` が現れた項目を Undo 側へ、残りを Redo 側へ分ける。
+    そこで `split_duplicate`（Undo と Redo で共用）が、実績に `source` が現れた項目を Undo 側へ、残りを Redo 側へ分ける。
   - タグの写し（`Copied`）は区切り（`tag_spans`）を使わず、各項目の**計画上の**生成物の同一性キーの
     配下にあるかで振り分ける。どの項目にも属さない変更は残りの側へ寄せる。振り分けた後、
     `history_tag_changes` が着地の違った項目の写しを実際の着地のキーへ付け替える（記録の作り直しと
@@ -589,6 +617,56 @@ Undo は `DescendedPlacement.origin`（器の実名 `rel_dir` と子の実名 `n
     `CreateDirs` と違い、作り直せなかった名前（Undo の後に利用者が同じ名前を作った）は Redo 側へ
     残す——全体を Undo 側へ移すと、次の `Z` が利用者のファイルをごみ箱へ送る。済みの判定は、Undo は
     削除ジョブの `deleted_paths`、Redo は実績の右（作ったパス）に生成物があるか。
+- **生成物をごみ箱へ送る Undo が部分失敗したら、送れた分と残りへ分ける**（#2492）。複製・一括フォルダー
+  作成・ファイル一括作成・ショートカット作成の Undo は、生成物をごみ箱へ送る削除ジョブで、使用中のロック
+  などで一部だけ残ることがある。全体を Undo 側へ戻すと次の `Z` の投入前チェック（`targets_present`）が
+  送り済みの項目で成り立たず記録ごと破棄され、残った生成物は二度と取り消せない。そこで削除ジョブが
+  失敗でも消えた項目を `deleted_paths`（渡したパスのまま）に載せるのを使い、送れた分を Redo 側へ、残りを
+  Undo 側へ分ける（`split_duplicate` / `split_create_dirs_undo` / `split_shortcut_undo` /
+  `split_create_files`）。
+  - 一括フォルダー作成（`CreateDirs`）は根（`created_roots`）で分け、投入した項目（`entries`）は
+    `entry_roots`（項目と同順で、その項目が属する根）で振り分ける。根はシェルの実パスで、昇格の作り直し
+    （#2344）により入力の綴りと別名（`A` → `A (2)`）になりうるので、入力から合成したパスでは引けない。
+    `entry_roots` が `entries` と同数でない（契約違反）ときは分けない。
+  - ショートカット・一括作成はタグを動かさないので、`tag_changes` は残す側（`rest`）へ寄せる。複製は生成物の
+    頂点キーの配下にあるかでタグの写しを振り分ける。
+  - リンク作成（`Link`）の Undo も、控え（`identity`）と照合できず消さずに残した項目があれば同じく分ける
+    （`split_link_undo`。#2369）。片付いた分（ごみ箱へ送った・確かに無い・別の項目に入れ替わっていた）を
+    Redo 側へ、残した分を Undo 側へ置く。接続が戻ってからの再度の `Z` が送り済みの項目まで照合し直さない
+    ようにするためで、入れ替わっていた項目を Redo 側へ移すのは、それがもう作ったリンクではないから。
+- **コピーの Undo も、送れた宛先と残りへ分ける**（#2495）。済みの判定は削除ジョブの `deleted_paths`
+  （`split_copy`）。前向きの配置 `placements` は項目と一緒に動かし、タグの写しは項目ごとの件数
+  `tag_spans` で振り分ける。コピーのやり直しの分け方は上の複製の Redo と同じ型（#2513 / #2514 / #2521）。
+- **移動の Undo / Redo は、運べた項目・既存物へ着地した項目・降りて展開した項目・残りの 4 通りに分ける**
+  （`split_move`。失敗 #2496、成功でも［スキップ］した項目が残るとき #2502、別名への着地 #2499 / #2507、
+  既存物への結合と降下 #2527 / #2528）。
+  - 向きは「送った側」と「着いた側」で読む。Undo は宛先 `dest` を送って `src` へ着き、Redo は出所 `src` を
+    送って `dest` へ着く。済みは送った側が実績の左に載ったもの。**成功でも分ける**のは、シェルの確認で
+    ［スキップ］した項目が成功で返り実績に載らないため（全体を移すと、元の場所に残った項目で次の操作の
+    投入前チェックが成り立たず記録ごと破棄される）。
+  - 既存物へ着地した項目（`TransferUndoInfo::overwritten`。シェルが無言でフォルダーを結合した・［置き換え］
+    を選んだ）は、着いた側に利用者の元の物を含むので、どちらの記録からも外す（前向きの結合・上書きが
+    `Opaque` になるのと同じ）。ただし中身は実際に運ばれているので、タグの付け替えだけは今回の完了で当てる
+    （`landed_move_tag_changes`）。
+  - 無人モードのやり直しは衝突したフォルダーへ降りて子を運ぶ。実績の左は送った側の配下で送った側自身は
+    載らないので、運んだ子へ記録を展開する（展開はローカル同士のときだけ）。展開した子のアクセス権の控えは
+    実績の `acl_snapshots` から写す（写さないと次の戻しで子の権限が戻らない）。
+  - 項目ごとの付随情報（前向きの配置 `placements`・戻し先の配置 `undo_placements`・`acl_snapshots`・`verify`・
+    タグ）も項目と一緒に動かす。**出所が残った（`move_source_retained`）ときは分けない**——どちらへ寄せても
+    次の操作が残った実体と衝突する。
+  - 戻し先・宛先に利用者が同名の項目を作っていると、OS の確認で［両方残す］を選んだ着地は `a (2).txt`
+    になる。記録が古いパスのままだと次の操作が**利用者の `a.txt` の方**を動かすので、積み直す前に
+    `rebuild_move_landings` が `items` の着いた側・配置の名前・アクセス権の控えのキーを実績の着地へ直し、
+    タグの付け替えも着地へ向ける（`tag_follow::retarget_move_landings`。#2496 / #2499）。大小文字だけの違い
+    （記録は利用者が開いた綴り、シェルは実体の綴りで返す）は同じ着地とみなして触らない（#2507）。コピーの
+    やり直しの別名着地は `rebuild_copy_landings`（#2514）。
+- **Undo の戻し転送が別の FS へ作り直すとき、タグは新しい着地へ向ける**（#2508 / #2531）。Google Drive から
+  ローカルへ移した項目の Undo は、戻し転送がクラウドへ作り直すので ID が変わる（実績の着地は新しい裸の
+  ID）。当てる付け替え（`follow_tags`）も積み直す付け替え（`apply_completion`）も新しい ID のキーへ向ける
+  ——記録どおり旧 ID のキーへ戻すと、戻った実体にタグが付かず旧キーは残骸になる（#2508）。フォルダーなら
+  配下も作り直されて子の ID も変わるが、子の付け替えは頂点の配下に無いので、ジョブが控えた配下の着地
+  （`TransferUndoInfo::descendant_items`）から新しい ID のキーを足す（#2531。
+  `tag_follow::descendant_flat_landings`）。この 2 か所は同じ `history_tag_changes` を通す。
 - **属性／タイムスタンプ一括変更（`SetAttributes` / `UpdateTimestamps`）の Undo / Redo も、部分失敗なら
   「済んだ分」と「残り」へ分ける**（`split_bulk_change`。#2675）。ジョブは失敗した項目を飛ばして続行し
   （#2668 / #2672）、適用できたパスを成否に関わらず実績の `(p, p)` に載せる。済みの判定は実績の左に

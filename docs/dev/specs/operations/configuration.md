@@ -49,14 +49,17 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `mark_pattern_presets` | `Option<Vec<MarkPatternPresetConfig>>` | パターンでマーク（`G`）の名前付きプリセット（配列＝ポップアップの並び順＝保存順）。詳細は [1.25](#125-パターンマークのプリセットmark_pattern_presets) |
 | `saved_filters` | `Option<Vec<SavedFilterConfig>>` | 保存可能フィルターの名前付きプリセット（配列＝設定パネルの一覧の並び順＝保存順）。詳細は [1.33](#133-保存可能フィルターのプリセットsaved_filters) |
 | `update_check` | `Option<UpdateCheckConfig>` | 起動時の更新チェック（有効/無効と前回チェック時刻）。詳細は [1.4](#14-更新チェックupdate_check) |
+| `resident` | `Option<ResidentConfig>` | 常駐運用（トレイ格納・グローバルホットキー。#1441）。セクションごと無い設定ファイルは既定（トレイ格納なし・ホットキーなし）として扱う。詳細は [1.32](#132-常駐運用resident) |
 | `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
 | `editor` | `Option<EditorConfig>` | `E` で開くエディターの明示指定と、複数選択時の扱い。詳細は [1.21](#121-エディターeditor) |
 | `diff` | `Option<DiffConfig>` | 「差分ツールで比較」が起動する外部ツールの明示指定。未設定なら WinMerge を自動検出する。詳細は [1.35](#135-差分ツールdiff) |
 | `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューアー）の登録と、拡張子パターン別の振り分け。詳細は [1.6](#16-ビューアーviewer) |
 | `open_rules` | `Option<Vec<LaunchRuleConfig>>` | `X` / Enter / ダブルクリックで開くアプリの、ファイル名パターン別の振り分け（配列＝評価順）。一致する行が無ければ Windows の関連付けで開く。1 行に 2 件以上のアプリを書くと実行時に選択メニューが出る（#1919）。詳細は [1.23](#123-開くアプリの振り分けopen_rules) |
 | `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャー（と `context_menus` を書いた登録は右クリックメニュー）に並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。`patterns` を書いた登録は対象のファイル名に一致したときだけ、`when` を書いた登録は対象が条件（ItemCondition）に一致したときだけ並ぶ。`steps` を書いた登録は外部プログラムの代わりに内蔵コマンドを順に実行する。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
+| `user_command` | `Option<UserCommandOptionsConfig>` | ユーザー定義外部コマンド全体に掛かる設定（#1345）。登録の配列 `user_commands` とは別のセクション。セクションごと無い設定ファイルは既定として扱う。詳細は [1.27](#127-ユーザーコマンド全体の設定user_command) |
 | `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分け・隠しファイルの淡色表示・偽装名の警告色・経過時間の色分け・属性の色分け。詳細は [1.8](#18-一覧の色分けfile_colors) |
 | `overlays` | `Option<OverlayConfig>` | アイテム状態オーバーレイ（Git 等の状態バッジ）。詳細は [1.9](#19-アイテム状態オーバーレイoverlays) |
+| `tags` | `Option<TagConfig>` | ファイルタグ（#641 / #1317）の表示の可否。タグの実データは `config.toml` ではなく `tags.toml`。詳細は [1.37](#137-タグtags) |
 | `migemo` | `Option<MigemoConfig>` | ローマ字で日本語ファイル名を引くインクリメンタルサーチ（migemo）。詳細は [1.10](#110-migemomigemo) |
 | `search` | `Option<SearchConfig>` | `search://` の実行（Everything の索引を使うか）。詳細は [1.31](#131-検索search) |
 | `panes` | `Option<PaneConfig>` | 非アクティブペインの減光（オプトイン）。詳細は [1.11](#111-ペインの見せ方panes) |
@@ -105,7 +108,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `preview_width` | `Option<i32>` | `None` | プレビューペインの幅（96 DPI 論理ピクセル）。`None` は `LayoutState` の既定幅 |
 | `side_pane_tab` | `"preview"` / `"details"` | `"preview"` | プレビューペインが映すタブ（#1507）。キーの無い旧 config は `"preview"` |
 | `collapsed_tree_sections` | `Option<Vec<String>>` | `None` | ツリーで**折りたたみ中**のセクション見出しの疑似ルートパス（`"drives://"` / `"pinned://"` / `"cloud://"` / `"sync://"` / `"wsl://"`）。ここに無いセクションは展開扱い |
-| `expanded_tree_nodes` | `Option<Vec<String>>` | `None` | ツリーで**展開中**のフォルダーノードのパス（#1456）。再起動後に開き直す。載るのは**ローカルの絶対パスだけ**で、並びは浅い順、上限 200 件。セクション見出しは `collapsed_tree_sections` が持つのでここには入らない |
+| `expanded_tree_nodes` | `Option<Vec<String>>` | `None` | ツリーで**展開中**のフォルダーノードのパス（#1456）。再起動後に開き直す。保存形は正規 URL ではなく**物理パスの文字列**（`C:\work` の形）。載るのは `VirtualPath::Physical` の絶対パスで、ネットワークの場所（UNC・割り当てドライブ。`network_path::is_network_path`）・クラウド・接続型 FS・書庫のノードは載らない（`TreeController::is_persistable_expansion_path`。復元側も同じ門を通す）。可視で展開中のノードに加えて、前回分でまだ開けていない枝（`pending_expansions`）も書き出す。並びは浅い順、上限 200 件。セクション見出しは `collapsed_tree_sections` が持つのでここには入らない |
 | `new_tab_location` | `Option<String>` | `None` | 新規タブの初期表示（`"current"` = 現在のフォルダー / `"home"` = ホーム画面 `home://`）。未設定・未知の値はいずれも `"current"` 扱い |
 | `new_tab_find_existing` | `Option<String>` | `None` | 「新しいタブで開く」で同じ場所のタブが既にあるとき合流するか（`"never"` = 常に新規タブ / `"pane"` = そのペインのタブへ切り替える）。未設定・未知の値はいずれも `"never"` 扱い。`Ctrl+Insert` とタブバーの + は対象外 |
 | `new_tab_position` | `Option<String>` | `None` | 新規タブをタブ列のどこへ挿すか（`"end"` = 末尾 / `"adjacent"` = アクティブタブの右隣）。未設定・未知の値はいずれも `"end"` 扱い（従来の挙動）。**起動時のタブ復元は対象外**。詳細は [1.29](#129-新規タブの挿入位置new_tab_position) |
@@ -2845,6 +2848,37 @@ reachability_timeout_ms = 2500
 
 実装: `src/domain/config.rs`（`NetworkConfig`）・`src/infrastructure/network_reachability.rs`。
 
+### 1.37 タグ（tags）
+
+ファイルタグ（#641 / #1317）の表示の可否を決める `[tags]` セクション。`TagConfig { enabled: Option<bool> }`
+の 1 項目だけで、セクションごと無い設定ファイルは既定として扱う。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `enabled` | `Option<bool>` | タグ機能を使うか。未設定は**有効**（`AppConfig::tags_enabled()` が `unwrap_or(true)`） |
+
+```toml
+[tags]
+enabled = true
+```
+
+- **`false` にすると止まるもの**: 行のタグバッジと「タグ」列、メタデータルール由来のタグ、右クリックの
+  「タグ」メニュー、タグの付与 / 解除の操作（コマンドパレット・`[keybindings]` から起こしたものは
+  `toast-tags-disabled` のトーストで理由を知らせる）、詳細タブ（#1507）のタグ操作の対象、
+  ツリーの「タグ」セクション。
+  いずれも `TagState::is_active()`（設定の `enabled` とストアの配線だけで決まる。ハイコントラストでは
+  落ちない）か `tags_enabled()` を見る箇所で、網羅は両者の参照元を正典とする。
+- **タグそのものは消えない**: 付与の実データは exe 隣の `tags.toml`（`app_paths::tags_file()`）が持ち、
+  `config.toml` には置かない。設定は終了時に全体を書き戻すため、設定が既定へ落ちた 1 回でタグまで
+  失わないようにファイルを分けてある。`enabled = false` から戻せば元どおり出る。
+- **ハイコントラスト**では `enabled` に関わらず色の丸（バッジ）だけを描かない。タグ名・「タグ」列・
+  付与 / 解除のメニューは残る。
+- 設定ダイアログに対応するパネルは無い（`config.toml` のみ）。`config.toml.example` の `[tags]` と
+  同じ内容。
+
+実装: `src/domain/config.rs`（`TagConfig` / `AppConfig::tags_enabled`）・
+`src/presentation/itemviews/tag_badges.rs`（`TagState`）。
+
 ## 2. 永続化フォーマット
 
 ### 2.1 形式と保存場所
@@ -2852,7 +2886,9 @@ reachability_timeout_ms = 2500
 - **形式**: TOML（`toml` クレートでシリアライズ）
 - **ファイル名**: `config.toml`
 - **保存場所**: 実行ファイル（`nextfiler.exe`）と**同じディレクトリ**。
-  `src/main.rs` が `current_exe()` の親ディレクトリに `config.toml` を結合してパスを決める。
+  パスを決めるのは `infrastructure::app_paths::config_file()`（`data_dir()` が `current_exe()` の
+  親ディレクトリを返し、そこに `config.toml` を結合する）。`src/main.rs` はそれを呼んで
+  `ConfigRepository` へ渡すだけ。`tags.toml` などほかのデータファイルも同じ `app_paths` から導く。
 - `config.toml` は `.gitignore` 対象（ユーザー固有の状態のためリポジトリには含めない）。
 - 同じディレクトリに退避ファイルが作られることがある。`config.toml.bak` は保存前の内容を
   1 世代残したもの、`config.toml.invalid` は読めなかった原本の退避で、いずれもアプリは
@@ -2943,8 +2979,9 @@ enabled = true
    1 エントリ 1 ブロックで冗長になるため。他のセクション（`[window]` など）の書式は変えない。
    読み込み側は serde のデシリアライズで両書式を区別なく扱うので、旧来のテーブル配列形式の
    設定ファイルもそのまま読み込める。
-3. **書き込む前に**、いま置かれているファイルを `config.toml.bak` へ 1 世代だけ残す
-   （[保存前バックアップ](#保存前バックアップconfigtomlbak)）。
+3. **書き込む前に**、いま置かれているファイルを `config.toml.bak` へ 1 世代だけ残す。ただし
+   `.bak` を書くのは**起動ごとに最初の、内容が変わる save だけ**で、2 回目以降の save と書く内容が
+   現ファイルと同じ save は触らない（[保存前バックアップ](#保存前バックアップconfigtomlbak)）。
 4. ファイルへ書き込む。ただし**書く内容が現ファイルと一致するなら書き込み自体を行わない**
    （`fs::write` は既存ファイルを先に truncate するため、同じ内容で書き直すだけの save でも
    途中失敗すれば原本を壊す。このケースはバックアップを取らずに済ませているので、書き込みを
@@ -3406,7 +3443,8 @@ zip ツールで開いて保存し直すだけで変わるので、そこで弾�
        config を再ロードし、差分を反映
 ```
 
-受信側（`app_messages.rs` の `on_settings_changed`）が行う反映:
+受信側（`app_messages.rs` の `on_settings_changed`）が行う反映の主なもの（網羅は `on_settings_changed`
+を正典とする）:
 
 | 設定 | 反映内容 |
 | --- | --- |
@@ -3423,6 +3461,20 @@ zip ツールで開いて保存し直すだけで変わるので、そこで弾�
 | 列の自動非表示 | フラグを無条件に更新し、全タブの一覧へ列構成の再計算（`refresh_column_layout`）を毎回要求する（`apply_auto_hide_columns`, #1422）。再計算は軽いので差分判定は挟まない——フラグとの差分で止めると 2 窓目以降へ届かない |
 | 即時フィルター中の「上へ」 | `filter.clear_on_go_up` を `UIComponents` のキャッシュへ写す（#1442）。「上へ」の打鍵ごとに `ConfigRepository::load` を通さないためのもので、次の「上へ」から効く |
 | 常駐運用（`[resident]`） | `resident::apply` を呼び、トレイアイコンの表示 / 非表示・`RegisterHotKey` の登録 / 解除を**差分だけ**反映する（冪等。全窓へ配られるので窓の数だけ呼ばれる）。失敗は primary の窓だけがトーストにする |
+| Google ネイティブ形式の書き出し形式 | `set_google_export_formats` でセルの中身を入れ替えるだけ（生きている FS インスタンスは同じセルを見ているので作り直さない。#1885） |
+| Everything の利用 | `set_everything_search_enabled` でスイッチの中身を入れ替える（タブごとのレジストリは同じハンドルを見ているので組み直さない。#651） |
+| 並列実行（`parallel_transfers`） | `JobManager::set_parallel_transfers`。旗は投入時に読まれるので、以後の投入から効く（#1475） |
+| ネットワーク到達性プローブの予算 | `network_reachability::set_timeout_ms`。列挙のたびに読まれるので、以後のナビゲーションから効く（#1376） |
+| 自動更新（`[watch]`） | `watch.apply_config` が変化を返したときだけ `DirWatcherController::reapply_watch_policy` で監視を張り直す（デバウンス窓・除外・閾値は監視スレッドの生成・装着時にしか読まれないため。一時停止はセッション状態なので触らない。#1375） |
+| プレビューの自動読み込みの除外 | `PreviewController::apply_config`。変わったときは映しているものを新しい除外で出し直す（#1471） |
+| 常時非表示パターン（`[filter] hide_patterns`） | `global_hide.apply_config` が変化を返したときだけ全ペインを再列挙し、現在フォルダーのツリーノードを取り直す。一時解除はセッション状態なので触らない（#1457） |
+| アイコン設定（`[icons]`） | `RolesController::apply_icon_tuning` が変化を返したときだけツリーのルートを再構築し、全ペインのロールを引き直す（#1374） |
+| migemo 辞書 | `migemo.apply_config`。辞書が変わっていなければ読み直さない（#864） |
+| インクリメンタルサーチの一致方式（`match_mode`） | `search_state.set_match_mode` で照合器を組み直し、検索中ならハイライトも新しい照合器へ差し替える（`SearchController::sync_highlight`。#1469） |
+| ツールバー / ステータスバーの表示 | `show_toolbar` / `show_status_bar` を写して `LayoutController::apply_bar_visibility`（Mica の延長量とトーストの下端余白まで追随させる。#1505）。続けてレイアウトを再計算する |
+| Google Drive / Box の BYO 資格情報 | `apply_byo_credentials` が `config.toml` の `client_id` と DPAPI ストアの `client_secret` を読み直し、実行中の `AuthService` を差し替える。資格情報が実際に変わったときだけ、旧 client に紐づくセッション・タイマー・トークンを破棄して再ログインを促す（#792） |
+| ジャンプリストの「最近」 | `config.jump_list_recent_enabled()` を写して `JumpListController::refresh`（#799） |
+| 全パネルへの通知 | 最後に `PanelHost::refresh_settings` を呼ぶ |
 
 > クラウドの差分判定は、統合スキームレジストリのクラウド記述子（`navigator::cloud_services()`）を
 > 反復し、各サービスのツリールートが現在表示されているかと `config` 上の有効/無効を突き合わせる。

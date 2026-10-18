@@ -229,7 +229,7 @@ Google Drive / Box は BYO 方式のため `DEFAULT_CLIENT_ID`（Microsoft の�
 | Microsoft Business（統合）| `MICROSOFT_BUSINESS_SCOPES` | `Files.ReadWrite` / `Files.ReadWrite.All` / `Sites.ReadWrite.All` / `User.Read` / `offline_access` |
 | OneDrive Personal | `ONEDRIVE_PERSONAL_SCOPES` | `Files.ReadWrite` / `User.Read` / `offline_access` |
 | Google Drive | `GOOGLE_DRIVE_SCOPES` | `https://www.googleapis.com/auth/` 配下の `drive` / `userinfo.email` / `userinfo.profile` |
-| Dropbox | `DROPBOX_SCOPES` | `files.content.read` / `files.content.write` / `files.metadata.read` |
+| Dropbox | `DROPBOX_SCOPES` | `files.content.read` / `files.content.write` / `files.metadata.read` / `sharing.read`（共有リンクの解決、#1806） |
 | Box | `BOX_SCOPES` | `root_readwrite` |
 
 Microsoft 系は `User.Read`（ユーザー情報取得）と `offline_access`（`refresh_token` 発行）を要求する。

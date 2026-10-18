@@ -12,14 +12,22 @@ NextFiler のエラー処理は、`AppError` を中心とした型安全な設�
 | クレート | 用途 | 適用層 |
 |---------|------|-------|
 | `thiserror` | `AppError` の定義（型安全・パターンマッチ可能） | ドメイン層のみ |
-| `anyhow` | **使用禁止**。外部クレートの一時的な変換にのみ許容 | 原則なし |
+| `anyhow` | **domain / application / infrastructure では使用禁止**。presentation の Win32 コントロール・ダイアログの生成関数の戻り値にだけ許容 | presentation のみ |
 
-**ルール:** 関数シグネチャに `anyhow::Error` や `Box<dyn Error>` は使わない。
+**ルール:** domain / application / infrastructure の関数シグネチャに `anyhow::Error` や `Box<dyn Error>` は使わない。
 すべての `Result` は `Result<T, AppError>` とし、パターンマッチで全バリアントを処理できる状態を保つ。
+
+**実態（2026-10 時点）:** `anyhow` が現れるのは presentation と、それを実装するテスト用モック（`src/tests/mocks/`）だけで、
+domain / application / infrastructure には 1 件も無い。presentation の使用は、Win32 のコントロール／ダイアログを生成して
+`HWND` を返す関数（`ViewFactory`、`DialogService` と各ダイアログの `show_*`、`control_builder`、`DialogHelper`）が中心で、
+ウィンドウ生成の失敗に `anyhow!` で文脈を足している。`AppError` で表すべき失敗（ファイル操作・認証・パス）を
+ここへ持ち込まないこと。
 
 ---
 
 ## `AppError` バリアント一覧
+
+主なものを挙げる（網羅は `AppError` の定義を正典とする）。
 
 | バリアント | フィールド | 使用場面 |
 |-----------|----------|---------|
@@ -55,12 +63,31 @@ NextFiler のエラー処理は、`AppError` を中心とした型安全な設�
 | `SmbAuthError` | `server: String` | SMB 認証失敗 |
 | `SmbTimeout` | `server: String` | SMB 接続タイムアウト |
 | `Unresolved(Arc<AppError>)` | 解決が失敗した理由 | その場所の `FileSystem` をまだ解決できていない（#1802）。前回終了時に開いていたクラウド／接続型のタブを、ログイン・接続の前に復元したときに出る。**唯一の生成元は `UnresolvedFileSystem`** |
+| `FileSystemRetired(String)` | エンドポイント | 切断／削除で無効化済みの FS への操作（#1593）。`CredentialsNotConfigured` と違い接続ダイアログへ誘導しない（たった今手放した FS を、掴んだままの実行中ジョブが触りに来たときに出る）。`Recoverable` |
+| `UnsupportedScheme(String)` / `UnsupportedUrl(String)` | スキーム部（`dropbox://`）/ URL 全体 | どのスキームにも対応しない `scheme://`、対応クラウドとして解釈できない `http(s)://`（#1302）。綴りを直しても直らないので `InvalidPath` と分ける |
+| `SharingLinkHasNoChildren(String)` / `SharingLinkNotInAccount(String)` | 子の綴り / 共有リンク URL | 共有リンクの配下を名前で指した（#1808）／共有リンクが指す項目が自分のアカウントに無い（#1806） |
+| `SearchUnsupported(ErrorDetail)` / `OverwriteUnsupported(String)` | ローカライズ済みの理由文 / 項目名 | 基底と条件の組では実行できない検索（#652 / #1301）、上書きに対応していない保存先への上書き（#1102 / #1124）。どちらも `Recoverable` |
+| `UntrashableName(String)` | 名前 | ごみ箱へ送れない名前（末尾ピリオド等）を、ごみ箱送りとして削除しようとした（#1706）。恒久削除へ黙って倒さない |
+| `ItemsNotDeleted(String)` / `ItemsNotDeletedAccessDenied(String)` / `ItemsNotDeletedInUse { names, apps }` | 消えなかった項目名（+ 保持者） | 削除で消えないまま残った項目（#1706 / #1450 / #1348）。シェルの削除は 1 件でも積めれば成功を返すため、残りを型で運ぶ。保持者を Restart Manager で名指しできたときは `InUse` |
+| `FileInUse { name, apps }` | 名前 + 保持者 | シェルを通らない単一項目の作成・改名・削除が共有違反で失敗し、保持者を名指しできた（#1348） |
+| `WriteAccessDenied(String)` | パス | シェルを通らないローカルの書き込みでアクセス拒否（#2343）。書き込み箇所でだけ `local_filesystem::write_denied` が作る（読み取りの拒否には使わない） |
+| `ItemsNotTransferred(String)` / `UnaddressableDestination(String)` / `AclNotAdjusted(String)` | 項目名 / 宛先フォルダー名 / 項目名 | 転送されなかった項目（#1720）、宛先の祖先がシェルで指せない名前（#1720）、転送は終わったがアクセス権の調整だけ失敗（#1583） |
+| `AttributesNotChanged` / `TimestampsNotChanged` / `TextNotConverted` | `{ names, cause, mixed }` | 属性変更（#2668）・タイムスタンプ変更（#2672）・テキスト変換（#1369）の部分失敗。名前一覧はトーストに入らないのでモーダル |
+| `TextUndecodable` / `TextUnmappable` / `TextFileTooLarge` | 文字コード名・文字・上限 | テキスト変換（#1369）の個別の失敗 |
+| `DecryptKeyUnavailable` | — | EFS 暗号化の解除がアクセス拒否で失敗（#2668）。昇格の案内は誤誘導になるため `WriteAccessDenied` と分ける |
+| `ArchiveEntryTooLarge(String)` / `UnsupportedArchiveFormat(String)` | アーカイブ内パス / 書庫名 | 上限付き読み取りの上限超過（#1094）、展開できない形式（閲覧専用の形式、#1275） |
+| `ArchivePasswordRequired(String)` / `ArchivePasswordIncorrect(String)` / `ArchiveIntegrityFailed(String)` / `ArchivePasswordUnsupportedFormat(String)` | 書庫名 / 形式ラベル | 暗号化書庫の鍵（#1397）。「鍵が要る」「鍵が違う」「復号後の整合性検査に失敗」を分けるのは、再プロンプトの可否と預かった鍵を捨てるかが変わるため。tar 系など鍵を掛けられない形式への作成要求（#1650） |
+| `SplitTooManyParts(String)` / `SplitPartsMissing(String)` / `SplitPartsAmbiguous(String)` | サイズ表記 / パート名 | ファイル分割・結合（#868）の、パートが多すぎる・連番が欠けている・同名パートが複数ある。いずれも `Recoverable` |
+| `RestoreFailed(usize)` / `RecycleBinDeleteFailed(usize)` | 件数 | ごみ箱からの復元で戻せなかった件数（#563 / #1326）、恒久削除で見つからなかった件数（#1600） |
+| `ElevationFailed(String)` / `ElevationUntrusted` / `EditActionUnavailable` / `ShortcutTargetNotFound(String)` | Win32 の失敗理由 / — / — / 参照先 | 管理者としての起動の失敗・信頼できる実体が無い（#1360）、`edit` 動詞に応えるアプリの不在（#1886）、リンク切れ（#1054） |
+| Link 系: `LinkPrivilegeRequired` / `HardLinkAcrossVolumes` / `LinkReplacesSource(String)` / `LinkReplaceKeptAside { .. }` / `LinkUndoIncomplete { .. }` | 項目名など | リンク作成（#1342）の特権不足・別ボリューム・リンク先自身の上書き（#2095）、上書きに失敗し退避した既存を戻せなかった（#2359）、Undo で消さずに残したリンク（#2369）。後ろ 2 つは利用者の項目の名前が変わっているのでモーダル |
+| `NetworkUnreachable { server }` | サーバー名 | 列挙の前の到達性プローブで応答が無いと分かった（#1376）。再試行で直りうるので `Recoverable` |
 
 各バリアントは `error.rs` の 3 メソッドを**唯一の写像源**として振る舞いが決まる。通知側
 （`ErrorPresenter`）はこれらを再列挙しない。
 
 - `message_key()` — Fluent i18n キーへの写像
-- `message_args()` — メッセージへ差し込む名前付き引数（`{$message}` / `{$name}` / `{$service}` / `{$server}` / `{$scheme}`）。値は `ErrorDetail` で、**解決は表示時**
+- `message_args()` — メッセージへ差し込む名前付き引数（`{$message}` / `{$name}` / `{$names}` / `{$service}` / `{$server}` / `{$scheme}` など。引数名の網羅は `message_args()` を正典とする）。値は `ErrorDetail` で、**解決は表示時**
 - `severity()` — 深刻度（`Notice` / `Recoverable` / `Blocking`）。通知経路（トースト / ダイアログ）の選択基準
 
 ### 包みは剥がしてから振り分ける（#1802）
@@ -185,11 +212,16 @@ path.parent()
 エラー種別に応じて処理を分岐する場合に使う。`Unauthorized` の自動リトライが典型例。
 
 ```rust
-// infrastructure/sharepoint_filesystem.rs
-if matches!(result, Err(AppError::Unauthorized)) {
+// infrastructure/graph_filesystem.rs（GraphFileSystem::list_directory）
+// 再試行するのは SharePoint だけ（P::should_refresh_on_unauthorized()）
+let items = if P::should_refresh_on_unauthorized()
+    && matches!(result, Err(AppError::Unauthorized))
+{
     self.auth_service.force_refresh()?;
-    return block_on_async(self.list_directory_async(path))?;
-}
+    block_on_async(self.list_directory_async(path))??
+} else {
+    result?
+};
 ```
 
 ---
@@ -260,8 +292,11 @@ ErrorPresenter::post_notify(window, &crate::fl!("error-title-default"), &e);
 | severity | 対象バリアント | 表示経路 | 理由 |
 |----------|--------------|---------|------|
 | `Notice` | `OperationCancelled`, `AuthenticationCancelled` | 情報トースト | ユーザー起因のキャンセル。失敗ではなく操作をブロックしない |
-| `Recoverable` | `AlreadyExists`, `Unsupported`, `ExternalOpenFailed`, `ExternalOpenUnavailable` | エラートースト | 別名再試行や非対応の通知。操作をブロックしない |
-| `Blocking` | 上記以外（`Io` / `PermissionDenied` / `PathNotFound` / 認証系 / クラウド・SMB 等） | モーダルダイアログ | 操作が続行不能でユーザーの確認・対応を要する |
+| `Recoverable` | `AlreadyExists`, `Unsupported`, `SearchUnsupported`, `OverwriteUnsupported`, `ShellEnumUnsupported`, `RecycleBinItemNotOpenable`, `ExternalOpenFailed`, `ElevationFailed`, `ElevationUntrusted`, `ExternalOpenUnavailable`, `EditActionUnavailable`, `ShortcutTargetNotFound`, `LinkPrivilegeRequired`, `HardLinkAcrossVolumes`, `LinkReplacesSource`, `SplitTooManyParts`, `SplitPartsMissing`, `SplitPartsAmbiguous`, `FileSystemRetired`, `NetworkUnreachable` | エラートースト | 別名再試行や非対応の通知、利用者が自分で手放した FS・直せば再試行で通る状態。操作をブロックしない |
+| `Blocking` | 上記以外（`Io` / `PermissionDenied` / `PathNotFound` / 認証系 / クラウド・SMB / 部分失敗を名前つきで読ませる `ItemsNotDeleted*` `ItemsNotTransferred` `AttributesNotChanged` 等） | モーダルダイアログ | 操作が続行不能でユーザーの確認・対応を要する |
+
+`Unresolved` は自分の深刻度を持たず、**内側のエラーの severity をそのまま継ぐ**（`message_key()` / `message_args()` と同じ。包みで一律 `Blocking` にすると、キャンセル由来の理由がタブ経由のときだけモーダルになる）。
+表の `Recoverable` の列挙は `error.rs::severity()` の `match` と一致させる（2026-10 時点で 20 個。増減したらここも直す）。
 
 トースト自体の実装は
 [`src/presentation/components/toast_notification.rs`](../../../src/presentation/components/toast_notification.rs)
@@ -282,6 +317,12 @@ ErrorPresenter::post_notify(window, &crate::fl!("error-title-default"), &e);
 - SMB 接続管理ダイアログの接続/再接続/削除
   （[`dialogs/smb_connections_dialog.rs`](../../../src/presentation/dialogs/smb_connections_dialog.rs)）
   — 独自 wndproc で `WindowState` を持たず、操作固有メッセージで包んで modal 内表示する
+- 接続型 FS（SFTP / FTP / WebDAV / S3 / Seafile）の接続確立フロー
+  （[`dialogs/connect_flow.rs`](../../../src/presentation/dialogs/connect_flow.rs)）
+  — 接続ダイアログの中から呼ばれて `WindowState` を持たず、接続・事前検証・永続化の失敗を操作固有メッセージで包んで表示する
+- 接続管理ダイアログ（[`dialogs/connections_dialog.rs`](../../../src/presentation/dialogs/connections_dialog.rs)）
+  — 置き換えで残った古いエントリの後始末の失敗（`forget_replaced`）と、接続の削除の失敗（`forget`）。モーダルの中で
+  `WindowState` を持たないため、その場で提示する
 
 ---
 

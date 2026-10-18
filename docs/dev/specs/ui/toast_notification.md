@@ -4,7 +4,7 @@
 
 `ToastManager` は操作結果（コピー完了・エラー等）をウィンドウ左下にポップアップ通知します。複数のトーストはスタック表示され、一定時間後に自動消去されます。クリックで即座に閉じることもできます。クリック時に URI を開くこともできます（#803 の更新通知でリリースページへ誘導するのに使用）。
 
-- **ウィンドウクラス:** カスタム `NextFilerToast`（クラススタイル `CS_DROPSHADOW`）
+- **ウィンドウクラス:** カスタム `NextFilerToast`（クラススタイル `CS_DROPSHADOW`、クラスカーソル `IDC_ARROW`〔#1746、§9〕）
 - **ウィンドウスタイル:** `WS_POPUP` / 拡張スタイル `WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`
 - **実装ファイル:** `src/presentation/components/toast_notification.rs`
 
@@ -118,6 +118,7 @@ pub struct ToastColors {
 | メソッド | 説明 |
 | --- | --- |
 | `ToastManager::new(parent, bottom_offset, colors)` | `ToastManager` を生成する |
+| `set_bottom_offset(bottom_offset)` | ウィンドウ下端から除外する高さ（96 DPI 論理px）を差し替える。ステータスバーの表示切替（#1505）で `LayoutController::apply_bar_visibility` から呼ぶ。表示中のトーストは動かさず、次に出すものから新しい位置になる |
 | `update_dpi(dpi)` | DPI 変更時に呼び出す |
 | `apply_theme(colors)` | テーマ変更時に配色を差し替える（`LayoutController::apply_theme_all` から） |
 | `ToastColors::from_tokens(&ColorTokens)` | カラートークンからトースト配色を導出する |
@@ -183,6 +184,7 @@ pub struct ToastColors {
 - `ToastManager` の `Drop`（メインウィンドウ終了時）では、`active_toasts` に残るハンドルを `IsWindow` で確認して `DestroyWindow` します（`ToastManager` 側からまとめて閉じるのはこの経路だけです）。
 - `GWLP_USERDATA` に格納した `Box<ToastState>` ポインタは `WM_DESTROY` 内で `Box::from_raw` により再構築・解放します。
 - カスタムウィンドウクラス `"NextFilerToast"` は `std::sync::Once` で一度だけ登録します。
+- クラスカーソルは `IDC_ARROW` です（#1746）。`hCursor` が NULL の窓は `DefWindowProc` が `WM_SETCURSOR` で `SetCursor` を呼ばず、カーソルは直前の形のままです。トーストは窓の左下に出るので、窓幅によってはツリー境界帯（`IDC_SIZEWE`）と x 範囲が重なり、境界帯から降りると左右リサイズカーソルがトースト内へ持ち込まれます。クリックで URI を開く実マウス対象のため、InfoTip（#896）のように `HTTRANSPARENT` で透過させることはできません。
 
 ---
 
@@ -200,7 +202,7 @@ pub struct ToastColors {
 
 ### 記録点が 1 つで足りる理由
 
-トーストのウィンドウを作るのは private の `present()` の `CreateWindowExW` だけで、ウィンドウクラス `NextFilerToast` もこのモジュールに閉じています。`present()` を呼ぶのは `show()`（主窓が表示中）と `flush_pending()`（§11 の保留分。すべて `show()` が履歴へ積んだうえで `pending` に置いたもの）の 2 か所だけ、約 80 か所ある呼び出し元はすべて `show()` を通るため、記録は `show()` 1 か所で足ります。入口の数だけ記録を散らすと、次に足された呼び出し元が黙って履歴から漏れます。テスト `a_toast_window_is_created_only_inside_present` がこの形を固定しています。
+トーストのウィンドウを作るのは private の `present()` の `CreateWindowExW` だけで、ウィンドウクラス `NextFilerToast` もこのモジュールに閉じています。`present()` を呼ぶのは `show()`（主窓が表示中）と `flush_pending()`（§11 の保留分。すべて `show()` が履歴へ積んだうえで `pending` に置いたもの）の 2 か所だけ、呼び出し元はすべて `show()` を通るため、記録は `show()` 1 か所で足ります。入口の数だけ記録を散らすと、次に足された呼び出し元が黙って履歴から漏れます。テスト `a_toast_window_is_created_only_inside_present` がこの形を固定しています。
 
 記録は **ウィンドウの生成可否より前** に行います。`CreateWindowExW` が失敗した通知こそ利用者は一度も見ていないので、成功したものだけ残すのは逆向きです。
 

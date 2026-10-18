@@ -40,7 +40,7 @@ graph TB
         LocalFileSystem["local_filesystem.rs"]
         ArchiveFileSystem["archive_filesystem.rs + *_provider.rs"]
         CloudFileSystem["rest_cloud_filesystem / graph_filesystem (クラウド5サービス)"]
-        ConnectionFileSystem["connection_filesystem.rs (SFTP / FTP) / webdav_filesystem.rs"]
+        ConnectionFileSystem["connection_filesystem.rs (SFTP / FTP) / webdav_filesystem.rs / s3_filesystem/ / seafile_filesystem/"]
         ShellFileSystem["shell_filesystem.rs (+ smb_filesystem.rs は接続管理のみ)"]
         PseudoFileSystem["*_root_filesystem.rs / search_filesystem.rs (疑似FS)"]
         Auth["auth.rs (DPAPI / OAuth)"]
@@ -62,65 +62,141 @@ graph TB
 ```text
 src/
 ├── application/                    # アプリケーション層
-│   ├── auth_service.rs             # OAuth 認証フロー・トークン管理のユースケース
+│   ├── archive_encoding.rs        # 書庫のファイル名エンコーディングの指定（#1502）
+│   ├── archive_password.rs        # 暗号化書庫のパスワード（書庫 1 つ単位で保持、#1397）
+│   ├── auth_service.rs            # OAuth 認証フロー・トークン管理のユースケース
 │   ├── auth_services.rs           # サービス種別 → AuthService の保管庫
 │   ├── batch_rename.rs            # 一括リネームのヘッドレス中核（ルール適用・衝突検出）
+│   ├── bulk_create.rs             # ファイル一括作成（連番名の組み立てと作成前判定、#2678）
+│   ├── checksum_file.rs           # チェックサムファイル（`.sha256` 等）の書式化と解析（#1391）
+│   ├── connection_manager_service.rs # 接続型 FS の保存済み接続を横断して束ねるユースケース（#1329）
+│   ├── copy_verify.rs             # コピー後の検証（実際に書いたファイルの照合、#1387）
+│   ├── duplicate_finder.rs        # 重複ファイル検索の段階比較（#879）
+│   ├── file_hash.rs               # ファイル内容のハッシュ計算と期待値との突き合わせ（#643）
+│   ├── file_signature.rs          # デジタル署名（Authenticode）の検証結果の型と依頼口（#1240）
+│   ├── file_split.rs              # ファイルの分割と結合（#868）
+│   ├── file_type_summary.rs       # ファイルタイプサマリー（拡張子別の内訳、#1467）
 │   ├── folder_compare.rs          # 2ペイン間のフォルダー比較判定
+│   ├── folder_size.rs             # フォルダーサイズのオンデマンド計算（#39）
+│   ├── folder_size_cache.rs       # フォルダーサイズの永続キャッシュ（#1415）
 │   ├── folder_sync.rs             # フォルダー同期（再帰走査と差分の転送化）
 │   ├── history_manager.rs         # 履歴（前へ/次へ）管理・永続化
+│   ├── home_model.rs              # ホーム画面（`home://`）に並べるカードの組み立て（#681）
+│   ├── icon_tuning.rs             # アイコン取得の応答性チューニングの解決（#1374）
+│   ├── incremental_matcher.rs     # インクリメンタルサーチの照合規則（#864 / #1469）
 │   ├── item_condition.rs          # 名前＋メタデータ条件の照合（即時フィルター・タグ自動付与ルール共用）
 │   ├── item_model.rs              # リストビュー用アイテムモデル（ItemModel）
+│   ├── item_model/                # grouping（グループ表示の見出し・折りたたみ）
 │   ├── job_manager.rs             # ファイル操作ジョブの管理（JobManager）
-│   ├── job_manager/jobs.rs        # 操作ごとの FileJob 実装
+│   ├── job_manager/               # jobs（操作ごとの FileJob 実装）/ scheduler（Exclusive のキー予約）/
+│   │                              #   checksum_jobs / text_convert_jobs / diff_fetch / edit_write_back /
+│   │                              #   flatten_descend / transfer_timestamps
 │   ├── job_manager_test/          # JobManager の各種テスト（クロスFS・競合解決等）
+│   ├── jump_list.rs               # ジャンプリストに載せる 2 カテゴリの組み立て（#799）
+│   ├── launch_rules.rs            # 「どのファイル名をどの前置きで開くか」の表（#1384 / #1358 / #1919）
+│   ├── list_export.rs             # 一覧の CSV/TSV エクスポートの整形（#1366）
 │   ├── location_alias.rs          # 場所入力のフォルダーエイリアス展開規則（`/名前` `/$ラベル` `~`、#1461）
 │   ├── mark_pattern.rs            # パターンマークの入力書式（スイッチ）。正規表現の解析は NameMatcher へ委譲
+│   ├── migemo.rs                  # migemo（ローマ字検索）の辞書とクエリ展開（#864）
+│   ├── migemo/                    # candidates / dictionary
+│   ├── name_sort.rs               # ファイル名の自然順の並べ替え規則（#1357）
+│   ├── nav_sync.rs                # 継続的パス同期モード（両ペインの連動）の純粋ロジック（#1432）
 │   ├── navigator.rs               # ナビゲーションロジック本体
 │   ├── navigator/                 # filesystem_router / scheme_provider / scheme_registry /
 │   │                              #   path_resolver / cloud_file_systems / ancestry /
-│   │                              #   navigation_history / sharing_url_resolver
+│   │                              #   navigation_history / sharing_url_resolver / item_location
+│   ├── overlay_provider.rs        # アイテム状態オーバーレイの提供口（#479）
 │   ├── pinned_folder_manager.rs   # 「ピン留め」セクションのピン一覧管理
 │   ├── preview.rs                 # プレビュー描画基盤の抽象層（Win32 非依存）
+│   ├── preview_exclusion.rs       # プレビューの自動読み込みを止める除外パターン（#1471）
 │   ├── registered_folder_manager.rs # 登録フォルダー（ブックマーク）管理
+│   ├── remote_edit.rs             # リモートファイルの編集セッションの判定（#1458）
+│   ├── removable_drives.rs        # 取り外し可能ドライブの状態（取り外し中の文字を持つ純粋な状態、#1495）
+│   ├── rename_tokens.rs           # 一括リネームの置換文字列に差し込むトークン（#2573 / #1370）
 │   ├── roles_updater.rs           # 可視範囲のロール（アイコン等）解決の更新
+│   ├── smart_paste.rs             # スマートペーストの純粋ロジック（作成名の組み立て・テキストのバイト列化・CF_DIB の解釈と PNG 化、#1367）
 │   ├── smb_connection_service.rs  # SMB 接続のユースケース
+│   ├── subtree_mask.rs            # ジョブ側のマスク照合（保持スコープ・条件付きコピー / 移動 / 削除、#2577）
+│   ├── tab_decoration_manager.rs  # タブの装飾（色・名前）のメモリ上の保持（#1437）
+│   ├── tag_follow.rs              # ファイル操作へのタグ追従（#1319）
+│   ├── tag_manager.rs             # ファイルタグのメモリ上の保持と問い合わせ（`TagStore` の実装、#641 / #1317）
+│   ├── tag_rule.rs                # タグの自動付与ルール（#1455）
+│   ├── text_convert.rs            # テキストの文字コード・改行コードの判定と一括変換（#1369）
+│   ├── transfer_rate.rs           # ファイル操作の転送速度と残り時間の推定（#904）
 │   ├── tree_item_model.rs         # ツリービュー用アイテムモデル
 │   ├── unique_name.rs             # 生成物の一意名解決（`New File (2)` 等）
+│   ├── update_check_service.rs    # 更新チェックの実行判断と結果判定（#803）
+│   ├── viewer_rules.rs            # `V`（閲覧）の拡張子別振り分けの解決（#1384）
+│   ├── visibility_filter.rs       # 列挙時の可視性フィルターの適用口（隠し属性・常時非表示パターン、#835 / #1457）
+│   ├── watch_tuning.rs            # ディレクトリ監視のチューニング設定の解決（#1375）
 │   └── web_open.rs                # クラウド項目を Office / ブラウザーのどちらで開くかの振り分け
 ├── domain/                         # ドメイン層
+│   ├── acl.rs                     # 転送後のアクセス権（ACL）の扱い（#1583）
+│   ├── archive_format.rs          # 作成できるアーカイブ形式（#866）
+│   ├── archive_identity.rs        # 書庫の同一性（物理の根 + 成分列、#1972）
 │   ├── archive_provider.rs        # ArchiveProvider トレイト・ArchiveEntry・拡張子判定
 │   ├── auth.rs                    # 認証関連ドメインモデル
+│   ├── bulk_dir_spec.rs           # 一括フォルダー作成の入力解釈（#1365）
 │   ├── cloud_web_url.rs           # クラウド項目 → ブラウザー用 Web URL の変換
 │   ├── config.rs                  # 設定データモデル
+│   ├── confirm_policy.rs          # 操作確認ポリシー（どこで手を止めるか、#1484）
 │   ├── connection_profile.rs      # 接続プロファイル（SFTP/FTP/WebDAV）と永続化トレイト
 │   ├── connection_provider.rs     # 接続型FS のプロトコル固有点を切り出すトレイト
+│   ├── connection_registry.rs     # 接続型 FS の保存済み接続を管理する抽象（#1329）
 │   ├── credential.rs              # 資格情報モデル（Credential）と CredentialStore トレイト
+│   ├── diff_target.rs             # 「差分ツールで比較」の対象選定（#1382）
 │   ├── drop_target.rs             # ドロップ可否判定（D&D とメニュー操作で共用）
 │   ├── error.rs                   # AppError 統一エラー型
+│   ├── exclude_patterns.rs        # コピー/移動から除外するパターン（#1406）
 │   ├── file_name.rs               # ファイル名の分解規則（語幹と拡張子の境界）
 │   ├── file_system.rs             # FileSystem トレイト・ケイパビリティ群・FileItem 等コアデータ型
+│   ├── file_type_group.rs         # 拡張子グループ（実行 / 書庫 / 画像 / 動画 / 音声 / 文書）の単一定義
+│   ├── finish_action.rs           # ジョブ完了時アクション（#1460）
 │   ├── fs_boundary_path.rs        # FS 境界パスへの子名連結規約
+│   ├── fs_resolver.rs             # ロケーション → FileSystem の解決口（LocationFileSystemResolver）
+│   ├── google_export.rs           # Google ドキュメント等の書き出し形式表（#1874 / #1885）
 │   ├── internet_shortcut.rs       # `.url` の解釈（純粋部分）
+│   ├── item_metadata.rs           # 項目メタデータ（EXIF・音声タグ・ページ数等）のモデル（#1385）
 │   ├── job_ui.rs                  # ジョブ→UI 通知の抽象
+│   ├── jump_list.rs               # ジャンプリストの項目モデルと公開の抽象（#799）
 │   ├── link.rs                    # リンク作成の種別（LinkMode / LinkKind）と相対パス計算
+│   ├── live_search.rs             # 検索結果一覧の監視イベントへの追従（#2250）
+│   ├── mouse_gesture.rs           # マウスジェスチャの純粋ロジック（#1436）
 │   ├── name_matcher.rs            # 表示名の照合規則（即時フィルター・パターン一括マーク・検索の term 共用）
 │   ├── named_presets.rs           # 名前付き登録一覧の作法（一括リネーム・パターンマーク共用）
 │   ├── office_uri.rs              # Office URI スキーム（`ms-excel:` 等）の組み立て
-│   ├── onedrive_models.rs         # OneDrive API モデル
+│   ├── onedrive_models.rs         # OneDrive API モデル（名残。現行ビルドは使わない）
+│   ├── overlay_state.rs           # アイテム状態オーバーレイの意味（#479）
+│   ├── path_patterns.rs           # 場所を指すワイルドカードパターンの照合（#1375 / #1471）
+│   ├── rename_assist.rs           # 単体リネームダイアログの補助（名前の整形・選択範囲、#2676）
+│   ├── romaji.rs                  # ローマ字 → ひらがな読みの変換（migemo 検索、#864）
 │   ├── search_backend.rs          # 検索バックエンドのプロバイダーレジストリ
-│   ├── sharepoint_models.rs       # SharePoint API モデル
+│   ├── sharepoint_models.rs       # SharePoint API モデル（名残。現行ビルドは使わない）
 │   ├── shell_new.rs               # 「新規作成」テンプレートのモデル
 │   ├── shortcut.rs                # `.lnk` / `.url` のリンク先解決の抽象
+│   ├── split_size.rs              # ファイル分割のサイズ指定とパート名の規約（#868）
+│   ├── suspicious_name.rs         # 偽装を狙ったファイル名の検出（#1372）
+│   ├── sync_status.rs             # クラウドストレージの 1 アイテム分の同期状態（#1105）
+│   ├── tag.rs                     # ファイルタグのモデル（Tag / TagId / TagColor）と TagStore
+│   ├── timestamp_shift.rs         # タイムスタンプの相対シフト（#1465）
+│   ├── timestamp_tolerance.rs     # 更新日時の許容誤差（#1485）
+│   ├── update_check.rs            # 更新チェックのバージョン比較と取得元の抽象（#803）
+│   ├── user_command.rs            # ユーザー定義外部コマンドの引数テンプレート（#867）
 │   ├── virtual_path.rs            # 物理/アーカイブ/クラウド統一パス型 本体
-│   ├── virtual_path/              # parser / ops / display / url_normalizer /
-│   │                              #   search_query / wsl / tests
+│   ├── virtual_path/              # parser / ops / display / url_normalizer / search_query / wsl /
+│   │                              #   location_key / metadata_condition / unc / tests
+│   ├── visibility_filter.rs       # 列挙時の可視性の規則（隠し属性・常時非表示パターン、#835 / #1457）
 │   ├── watcher.rs                 # 変更監視のケイパビリティ抽象（WatchableFileSystem）
-│   └── wildcard.rs                # ワイルドカードパターン → 正規表現の共通変換
+│   ├── wildcard.rs                # ワイルドカードパターン → 正規表現の共通変換
+│   └── zone_identifier.rs         # Mark of the Web（URL セキュリティゾーン）の意味づけ（#1373）
 ├── infrastructure/                 # インフラストラクチャ層
 │   ├── local_filesystem.rs        # LocalFileSystem 本体
-│   ├── local_filesystem/          # query / crud / transfer / archive / validation /
-│   │                              #   progress_sink / shell_action / win32_error_codes / tests
-│   ├── archive_filesystem.rs      # アーカイブFS 実装（物理書庫の ZIP のみ書き込み可）
+│   ├── local_filesystem/          # query / crud / link / transfer / archive / archive_source / validation /
+│   │                              #   progress_sink / shell_action / win32_error_codes / acl / ntfs_attributes /
+│   │                              #   resource_key / write_denied / total_bytes / unbuffered_read /
+│   │                              #   extract_output / elevation_probe / tests
+│   ├── archive_filesystem.rs      # アーカイブFS 実装（物理書庫の ZIP のみ書き込み可。+ writable）
+│   ├── archive_wiring.rs          # 書庫ごとの値（エンコーディング・鍵）を provider へ配線する（#1972）
 │   ├── zip_provider.rs            # ZIP 形式
 │   ├── zip_edit.rs                # ZIP 書庫の編集合成器（#1477。触らないエントリは元のバイト範囲のまま写す）
 │   ├── rar_provider.rs            # RAR 形式
@@ -145,14 +221,21 @@ src/
 │   ├── sftp_filesystem.rs         # SFTP FS（+ session/transfer/host_key/repository 等）
 │   ├── ftp_filesystem.rs          # FTP/FTPS FS（+ session/transfer/repository 等）
 │   ├── webdav_filesystem.rs       # WebDAV FS 独立実装（+ client/propfind/digest/transfer 等）
+│   ├── s3_filesystem.rs           # S3 / S3 互換 FS 独立実装（#407。+ client/sigv4/xml/transfer/connections/repository 等）
+│   ├── seafile_filesystem.rs      # Seafile FS 独立実装（#2537。+ client/transfer/connections/repository 等）
 │   ├── smb_filesystem.rs          # SMB 共有の接続管理（+ connection.rs）。FS 実装ではない
+│   ├── server_share_filesystem.rs # サーバーだけの UNC（`\\HOST`）の共有一覧を供給する疑似 FS（#1489）
 │   ├── shell_filesystem.rs        # シェルネームスペース（ごみ箱等）
 │   ├── search_filesystem.rs       # 検索結果（`search://`）を供給する疑似 FS
+│   ├── everything_search.rs       # voidtools Everything を検索の外部索引にする（#651。+ ipc/syntax/coverage）
 │   ├── tag_aggregate_filesystem.rs # タグの横断集約（`tag://{id}`）を供給する疑似 FS
+│   ├── unresolved_filesystem.rs   # まだ解決できていない場所の埋め草 FS（#1802）
 │   ├── section_root_filesystem.rs # セクション疑似ルート共通実装
 │   ├── drives_root_filesystem.rs / cloud_root_filesystem.rs / pinned_root_filesystem.rs /
+│   │   synced_folders_filesystem.rs / home_root_filesystem.rs /
 │   │   wsl_root_filesystem.rs     #   各セクションの子供給（`drives://` 等）
 │   ├── onedrive_root_filesystem.rs / sharepoint_root_filesystem.rs # クラウドのトップ/サイト疑似FS
+│   ├── recent_files.rs            # ホーム画面の「最近のファイル」（Recent フォルダーの `.lnk` の解決）
 │   ├── auth.rs                    # 認証基盤（+ auth/dpapi_token_storage / oauth_token_provider /
 │   │                              #   oauth_callback_page / dpapi_secret_store）
 │   ├── credential.rs              # 資格情報・接続プロファイルの永続化（+ credential/ の各実装）
@@ -169,19 +252,56 @@ src/
 │   ├── temp_spill.rs              # 仮想FS の実体を一時ファイルへ書き出す共通処理
 │   ├── async_utils.rs             # 非同期ヘルパー（async → 同期契約の橋渡し）
 │   ├── com_scope.rs               # COM アパートメント初期化の RAII ガード
-│   ├── zip_utils.rs               # ZIP 圧縮ユーティリティ
+│   ├── zip_utils.rs               # ZIP の閲覧側・展開側が共有するユーティリティ（鍵エラーの型付け・パスワード候補・エントリ名の復号と正規化・日時変換）
+│   ├── code_page.rs               # Windows コードページによるバイト列の復号（#1502 / #1633）
+│   ├── dos_time.rs                # MS-DOS 形式の日時の変換（ZIP / RAR / CAB / LZH）
 │   ├── preview_resolver.rs        # ネイティブプレビュー解決（WIC / IPreviewHandler）
+│   ├── wic_image.rs               # WIC による画像デコードの共用（プレビュー・サムネイル）
 │   ├── thumbnail.rs               # サムネイル生成（IShellItemImageFactory）
 │   ├── system_icon.rs             # システムイメージリストのアイコン索引解決
+│   ├── item_metadata.rs           # 項目メタデータ（EXIF・音声タグ等）の読み取りと解決バックエンド（#1385）
+│   ├── sync_status.rs             # クラウド同期状態の解決バックエンド（#1105）
+│   ├── overlay.rs / overlay/      # アイテム状態オーバーレイの提供元の具体実装（#479。+ git_status）
 │   ├── shortcut.rs / internet_shortcut.rs # `.lnk` / `.url` の解決実装
 │   ├── shell_new.rs               # 「新規作成」テンプレートの列挙・生成
 │   ├── external_open.rs           # 外部アプリ／既定ブラウザーで URI を開く
+│   ├── external_app_launch.rs     # 設定に登録した外部アプリ（ビューアー・エディター）での起動（#855 / #1490）
+│   ├── explorer_launch.rs         # カレントフォルダーをエクスプローラーで開く（#1360）
 │   ├── terminal_launch.rs         # ターミナル起動（OS の既定のターミナル アプリに従う）
+│   ├── user_command_launch.rs     # ユーザー定義外部コマンドの起動（#867）
+│   ├── process_launch.rs          # 外部プロセス起動の共通部
+│   ├── process_exit_wait.rs       # 起動した外部プロセスの終了待ち（#1458）
+│   ├── diff_tool.rs               # 外部差分ツールの検出と起動（#1382）
+│   ├── diff_temp.rs               # 差分ツールへ渡すリモートファイルの一時置き場（#1382）
+│   ├── elevation_trust.rs         # 管理者として起動してよいパスかの DACL 判定（#1360）
+│   ├── authenticode.rs            # Authenticode 署名の検証（`WinVerifyTrust`、#1240）
+│   ├── zone_identifier.rs         # `Zone.Identifier`（Mark of the Web）の読み取り・削除（#1373）
+│   ├── restart_manager.rs         # ファイルを掴んでいるプロセスの問い合わせ（Restart Manager、#1348）
+│   ├── power.rs                   # 電源操作（スリープ / 休止 / シャットダウン、#1460）
+│   ├── startup_registration.rs    # サインイン時の自動起動（スタートアップ登録、#1441）
+│   ├── keyboard_layout.rs         # 装着中のキーボード配列の判定（#1529）
+│   ├── jump_list.rs               # タスクバーのジャンプリスト登録（#799）
 │   ├── registry.rs                # Windows レジストリ読み取りの共有ラッパ
 │   ├── single_instance.rs         # シングルインスタンス化 + 名前付きパイプ IPC（+ pipe / protocol）
+│   ├── app_paths.rs               # アプリのデータファイル（`config.toml` 等）の置き場所
 │   ├── config_repository.rs / config_migration.rs # config.toml 読み書き・スキーマ移行
+│   ├── tag_repository.rs          # ファイルタグの永続化（`tags.toml`）
+│   ├── tab_set_repository.rs      # タブセットの永続化（`tab_sets.toml`）
+│   ├── folder_size_cache_repository.rs # フォルダーサイズの永続キャッシュの読み書き（`folder_sizes.toml`）
 │   ├── settings_archive.rs        # 設定一式の書き出し / 読み込み（zip + マニフェスト）
 │   ├── smb_connection_repository.rs # SMB 接続情報の永続化
+│   ├── github_release_source.rs   # GitHub Releases から最新リリースを取得する `ReleaseSource` 実装（#803）
+│   ├── migemo_dict_loader.rs      # migemo 辞書ファイルの読み込み（#864）
+│   ├── dos_device.rs              # ドライブ文字の割り当て（`subst` 相当、#1414）
+│   ├── network_drive.rs           # ネットワークドライブの割り当て・切断・照会（#1378）
+│   ├── network_path.rs            # パスがネットワーク越しかの I/O なし判定（#1374）
+│   ├── network_reachability.rs    # ネットワーク共有の到達性プローブ（#1376）
+│   ├── known_network_hosts.rs     # 「ネットワーク」フォルダーへ補う既知の SMB サーバー（#2561）
+│   ├── known_folder_names.rs      # 既知フォルダーの実パス → ローカライズ表示名の表（#2320）
+│   ├── device_eject.rs            # ドライブの安全な取り外しの要求（#1495）
+│   ├── path_identity.rs           # ファイルシステムへ触らないパスの同一性判定
+│   ├── win32_path.rs              # Win32 へパスを渡すときの UTF-16 変換
+│   ├── user_sid.rs                # 現在のプロセスのユーザー SID の取得
 │   ├── filetime_utils.rs          # ファイル日時ユーティリティ
 │   └── i18n.rs                    # 国際化（多言語対応）
 ├── presentation/                   # プレゼンテーション層
@@ -199,25 +319,38 @@ src/
 │   │   ├── cloud_status_icons.rs  # クラウド接続状態アイコン
 │   │   ├── date_time_field.rs     # 日時入力欄（自前描画）
 │   │   ├── drive_bar.rs           # ドライブ選択バー（+ event_handler/layout/renderer/state）
+│   │   ├── home_view.rs           # ホーム画面（`home://`）のカードビュー（+ event_handler/layout/renderer/state）
 │   │   ├── info_tip.rs            # 項目 hover のインフォチップ
+│   │   ├── job_history.rs         # 完了ジョブのセッション内履歴（#2020）
+│   │   ├── job_list.rs            # ジョブ一覧の行組み立て（#2019）
 │   │   ├── menu.rs / menu_builder.rs # メニューバー
+│   │   ├── notification_history.rs # トースト通知の履歴（#1411）
 │   │   ├── omnibar.rs             # Omnibar（統合入力欄）のモード定義
 │   │   ├── pane.rs                # ペイン管理
+│   │   ├── path_completion.rs / path_completion_session.rs # パス入力のサブフォルダー補完の規則・状態機械（#1377 / #2317）
+│   │   ├── popup_menu.rs          # Windows 11 スタイルの自前ポップアップメニュー（+ popup_menu/）
 │   │   ├── preview_host.rs        # プレビュー描画ホスト（+ handler_session: IPreviewHandler のワーカー）
 │   │   ├── specs.rs               # ビュー操作トレイト・DPI 対応サイズ定数
+│   │   ├── split_drop_overlay.rs  # タブを右端へ運ぶ間に新しいペインの範囲を示す半透明の目印（#1497）
 │   │   ├── status_bar.rs          # ステータスバー
 │   │   ├── tab_control.rs         # タブコントロール（+ event_handler/renderer/state）
 │   │   ├── toast_notification.rs  # トースト通知
 │   │   ├── toolbar.rs             # コマンドバー（+ commands/event_handler/renderer/state）
 │   │   ├── tooltip.rs             # 矩形単位のツールチップ
+│   │   ├── undo_history.rs        # 取り消し履歴の一覧の行モデル（#1463）
 │   │   └── view_factory.rs        # ビュー生成ファクトリ
 │   ├── itemviews/                 # オーナードロー統一ビュー基盤
 │   │   ├── item_list_view.rs      # ItemListView 本体（リスト/ツリー両モード）
 │   │   ├── item_list_view/        # renderer / input / dnd / inline_edit / node_ops /
-│   │   │                          #   placeholder / ports / selection_ops / view_ops
+│   │   │                          #   placeholder / ports / selection_ops / view_ops /
+│   │   │                          #   accessible / uia / auto_hide / autofit / gesture / group_focus /
+│   │   │                          #   label_layout / rubber_band / scroll_markers / search_highlight
 │   │   ├── columns.rs             # 列レジストリ（ColumnDef テーブル）
 │   │   ├── controller.rs          # 入力・状態制御
-│   │   ├── layouter.rs            # 行・列レイアウト計算
+│   │   ├── layouter.rs            # 行・列レイアウト計算（+ layouter/grid_groups）
+│   │   ├── file_colors.rs         # 拡張子別の色分け・隠しファイルの淡色・偽装名の警告色
+│   │   ├── overlay_badges.rs      # アイテム状態オーバーレイの色解決と行への反映
+│   │   ├── tag_badges.rs          # ファイルタグの色解決と行への反映
 │   │   ├── selection_manager.rs   # 選択状態管理
 │   │   ├── clipboard.rs           # クリップボード連携（+ file_group / path_text）
 │   │   ├── drag_source.rs / external_drop_target.rs # D&D の送り出し・受け取り
@@ -229,10 +362,23 @@ src/
 │   │   └── tree_view_panel.rs     # ツリービュー Panel
 │   ├── dialogs/                   # ダイアログ
 │   │   ├── auth_dialog.rs         # 認証ダイアログ
+│   │   ├── about_dialog.rs / shortcut_help_dialog.rs # バージョン情報・ショートカット一覧（チートシート）
 │   │   ├── cloud_connections_dialog.rs / cloud_connection_edit_dialog.rs # クラウド接続管理
 │   │   ├── sharepoint_site_dialog.rs # SharePoint サイト入力
 │   │   ├── smb_connect_dialog.rs / smb_connections_dialog.rs # SMB 接続
 │   │   ├── sftp_connect_dialog.rs / ftp_connect_dialog.rs / webdav_connect_dialog.rs # 接続型FS
+│   │   ├── s3_connect_dialog.rs / seafile_connect_dialog.rs # S3 / Seafile の接続入力
+│   │   ├── connections_dialog.rs / connect_flow.rs # 接続型FS の接続管理（#1329）と接続確立フロー
+│   │   ├── archive_password_dialog.rs # 暗号化書庫のパスワード入力
+│   │   ├── bulk_create_dialog.rs / text_convert_dialog.rs # ファイル一括作成・文字コード/改行コード一括変換
+│   │   ├── checksum_create_dialog.rs / checksum_verify_dialog.rs / file_verify_dialog.rs # チェックサム・ファイル検証
+│   │   ├── duplicate_dialog.rs / duplicate_options_dialog.rs # 重複ファイル検索
+│   │   ├── exclude_pattern_dialog.rs / export_list_dialog.rs / file_type_summary_dialog.rs # 除外コピー・一覧エクスポート・タイプサマリー
+│   │   ├── finish_action_countdown_dialog.rs # ジョブ完了時アクションのカウントダウン
+│   │   ├── job_list_dialog.rs / notification_history_dialog.rs / undo_history_dialog.rs / transfer_report_dialog.rs # 各種履歴・一覧
+│   │   ├── keybinding_edit_dialog.rs / launch_rule_edit_dialog.rs / user_command_edit_dialog.rs # 設定パネルの 1 件編集
+│   │   ├── tag_manage_dialog.rs / tag_rules_dialog.rs # タグの管理・自動付与ルール
+│   │   ├── path_completion_popup.rs / settings_transfer.rs # サブフォルダー補完の候補リスト・設定の書き出し/読み込みのフロー
 │   │   ├── settings_dialog.rs     # 設定ダイアログ（+ settings_dialog/category/ パネル群）
 │   │   ├── registered_folder_dialog.rs # 登録フォルダー編集
 │   │   ├── file_operation_dialog.rs  # コピー/移動/削除パス入力
@@ -245,11 +391,13 @@ src/
 │   │   ├── control_builder.rs / dialog_helper.rs / dialog_theme.rs / handler.rs /
 │   │   │   service.rs / layout_constants.rs / modal_parent.rs # 共通基盤
 │   ├── keyboard/                  # キーボード入力処理
-│   │   ├── binding.rs             # キー束縛テーブル（BINDINGS。+ parse / merge）
+│   │   ├── binding.rs             # キー束縛テーブル（BINDINGS。+ parse / merge / keymap_draft）
+│   │   ├── cheat_sheet.rs         # ショートカット一覧（チートシート）の内容モデル
+│   │   ├── global_hotkey.rs       # グローバルホットキーの chord の解釈・検証
 │   │   ├── constants.rs           # キーコード定数
 │   │   ├── handler.rs             # キーイベントハンドラー（エントリーポイント）
 │   │   ├── handlers/              # global / list_view / tree_view / address_bar /
-│   │   │                          #   command_input / filter_input 別ハンドラー
+│   │   │                          #   command_input / filter_input / preview 別ハンドラー
 │   │   ├── key_mapping.rs         # キーコード→定数マッピング
 │   │   ├── navigation.rs / search.rs / tab_ops.rs # 系統別のキー処理
 │   ├── windows/                   # ウィンドウ管理
@@ -257,7 +405,11 @@ src/
 │   │   ├── shared_services.rs     # プロセス単位の共有サービス群（#798）
 │   │   ├── window_registry.rs     # 開いている窓の台帳（#798）
 │   │   ├── ui_thread.rs           # OLE/GDI+ 初期化とメッセージループ（#798）
-│   │   ├── main_window/           # app_message / app_messages / input / layout / lifecycle
+│   │   ├── main_window/           # app_message / app_messages / input / layout / lifecycle / placement
+│   │   ├── attention.rs           # ジョブ完了時・入力待ち時の注意喚起（#2669）
+│   │   ├── finish_action.rs       # ジョブ完了時アクションの予約と「処理中」の台帳（#1460）
+│   │   ├── home_view_notify_handler.rs # ホームビューからの WM_NOTIFY の処理
+│   │   ├── resident.rs            # 常駐運用（タスクトレイ・グローバルホットキー、#1441。+ host / tray_menu）
 │   │   ├── main_window_actions.rs / main_window_initializer.rs / main_window_layout.rs
 │   │   ├── pane_layout.rs         # ペインレイアウト（+ single / dual）
 │   │   ├── file_operation_notifier.rs # ファイル操作通知
@@ -266,7 +418,9 @@ src/
 │   │   ├── window_state.rs        # ウィンドウ状態管理本体
 │   │   └── window_state/          # state / 各種 controller / tab / search / tree など（後述）
 │   ├── command_handler.rs         # コマンドハンドラー本体
-│   ├── command_registry.rs        # コマンドの単一レジストリ（メニュー/コマンドバー共用）
+│   ├── command_registry.rs        # コマンドの単一レジストリ（メニュー/コマンドバー共用。+ user_entries）
+│   ├── accessibility.rs           # 支援技術へコントロールの名前を出す共通処理（#802。+ accessibility/bar）
+│   ├── motion.rs                  # Fluent モーション（hover の短いフェード、#682。+ motion/window_fade）
 │   ├── breadcrumb.rs              # パンくずセグメントの生成
 │   ├── location_alias_sources.rs  # フォルダーエイリアス展開へ実機の情報（登録一覧・既知フォルダー・ボリューム）を差し込む供給元
 │   ├── components.rs / dialogs.rs / keyboard.rs / windows.rs / itemviews.rs / panels.rs # モジュール定義
@@ -287,9 +441,14 @@ src/
 │   └── utils.rs                   # プレゼンテーション層ユーティリティ
 ├── tests/                          # 共通テストモック
 │   ├── mocks.rs                   # モック モジュール定義
-│   └── mocks/                     # file_system_mock / archive_mock / service_mock /
-│                                  #   job_ui_mock / ui_mock / chunk_strategy_mock
+│   ├── mocks/                     # file_system_mock / archive_mock / service_mock /
+│   │                              #   job_ui_mock / ui_mock / chunk_strategy_mock / cloud_auth_mock
+│   └── （補助）                   # modal_pump / wait / temp_files / recycle_bin / source / i18n /
+│                                  #   zip_fixtures / links / long_paths / abnormal_names ほか
 ├── utils/windows.rs                # Win32 共通ユーティリティ
+├── app_icon.rs                     # アプリアイコン `.ico` の生成と読み取り（#2193）
+├── third_party_licenses.rs         # 同梱するサードパーティーのライセンス告知（#1513）
+├── bin/                            # gen_app_icon / gen_third_party_licenses（生成用ツール）
 ├── main.rs                         # エントリーポイント
 ├── lib.rs                          # ライブラリクレートルート
 ├── logging.rs                      # ログ設定・初期化
@@ -308,7 +467,7 @@ src/
 | --------------------- | ---------------------------------------------------------------------- |
 | `file_system.rs`      | `FileSystem` トレイトと**ケイパビリティ・トレイト群**（後述）、`FileItem`、`FileType` などのコアデータ型を定義 |
 | `watcher.rs`          | 変更監視のケイパビリティ抽象 `WatchableFileSystem` / `DirectoryWatch`（#693）。詳細: [`architecture/directory_watcher.md`](architecture/directory_watcher.md) |
-| `virtual_path.rs`     | 物理パス・アーカイブ内パス・各クラウド URL を統一的に扱う `VirtualPath` 型（`virtual_path/` に parser/ops/display/url_normalizer/search_query/wsl を分割） |
+| `virtual_path.rs`     | 物理パス・アーカイブ内パス・各クラウド URL を統一的に扱う `VirtualPath` 型（`virtual_path/` に parser/ops/display/url_normalizer/search_query/wsl/location_key/metadata_condition/unc を分割。`location_key` は場所ごとの設定を引く照合キー #2302、`metadata_condition` は検索・即時フィルターのメタデータ条件 #2572、`unc` はサーバーだけの UNC（`\\HOST`）の判別 #1489） |
 | `archive_provider.rs` | アーカイブ操作のための `ArchiveProvider` トレイトと拡張子判定          |
 | `file_name.rs`        | 「どこからが拡張子か」の単一規則 `split_stem_ext`。一括リネーム（#43）の拡張子保持と、名前列・グリッドのラベルの中間省略（#1470 / #1554）が共有する |
 | `search_backend.rs`   | 検索（`search://`）バックエンドのプロバイダーレジストリ（#886）           |
@@ -317,7 +476,7 @@ src/
 | `auth.rs`             | 認証関連のドメインモデル（アカウント種別・トークン等）                  |
 | `credential.rs` / `connection_profile.rs` | 資格情報 `Credential` と接続プロファイル `ConnectionProfile`、およびその永続化トレイト（`CredentialStore` / `ConnectionProfileStore`） |
 | `connection_provider.rs` | 接続型（非HTTP）FS のプロトコル固有点を切り出すトレイト（#890）      |
-| `onedrive_models.rs` / `sharepoint_models.rs` | OneDrive / SharePoint の API レスポンスモデル          |
+| `onedrive_models.rs` / `sharepoint_models.rs` | OneDrive / SharePoint の API レスポンスモデル。**名残であり現行ビルドは使わない**（参照は `domain.rs` の `pub mod` だけ） |
 | `shortcut.rs` / `internet_shortcut.rs` | `.lnk` / `.url` のリンク先解決の抽象と `.url` の解釈（#1054 / #1055） |
 | `office_uri.rs` / `cloud_web_url.rs` | Office URI（`ms-excel:` 等）の組み立てと、クラウド項目 → ブラウザー用 Web URL の変換（#857 / #858） |
 | `shell_new.rs`        | シェルの「新規作成」テンプレートのモデル（#884）                       |
@@ -328,6 +487,34 @@ src/
 | `config.rs`           | 設定データのドメインモデル (`WindowConfig` 等)                         |
 | `named_presets.rs`    | 名前付き登録一覧の作法（空名は登録しない・同名はその位置のまま上書き・並び順は保存順）。一括リネーム（#1452）とパターンマーク（#1487）のプリセットが**器は別のまま**共有する |
 | `name_matcher.rs` / `wildcard.rs` | 表示名の照合規則（即時フィルター・パターン一括マーク・検索の term で共用、#2217 で domain へ）とワイルドカード → 正規表現の変換。`m/…/` の正規表現（#1444）の読み手もここ 1 か所 |
+| `acl.rs`              | 転送（コピー / 移動）後のアクセス権（ACL）の扱い（#1583）。既定は Windows の既定のままでセキュリティ記述子には触らない |
+| `archive_format.rs`   | 作成できるアーカイブ形式（#866）。閲覧側の `ArchiveProvider` とは別に、書き出す形式を決める |
+| `archive_identity.rs` | 書庫の同一性（#1972）。物理ファイルとして存在する根と、その中を辿る成分列の 2 つで「どの書庫か」を表す |
+| `bulk_dir_spec.rs`    | 一括フォルダー作成（#1365）の入力解釈。1 本の入力欄から作るフォルダーの階層列を取り出す純粋関数群 |
+| `confirm_policy.rs`   | 操作確認ポリシー（#1484）。どこで手を止めるかを設定から解いた形 |
+| `connection_registry.rs` | 接続型 FS の保存済み接続を管理する抽象（#1329）。各接続ホルダー（infrastructure）が実装し、接続管理 UI が使う |
+| `diff_target.rs`      | 「差分ツールで比較」の対象選定（#1382）。UI 型に依存しない純関数 |
+| `exclude_patterns.rs` | コピー / 移動から除外するパターン（`*.tmp;node_modules/`、#1406） |
+| `file_type_group.rs`  | 拡張子グループ（実行 / 書庫 / 画像 / 動画 / 音声 / 文書）の単一定義 |
+| `finish_action.rs`    | ジョブ完了時アクション（#1460）。プロセス内の全ファイル操作ジョブが終わったときに 1 回だけ実行する予約の型 |
+| `google_export.rs`    | Google ドキュメント等のネイティブ形式を持ち出せるバイト列へ書き出すときの形式表（#1874 / #1885） |
+| `item_metadata.rs`    | 項目メタデータ（EXIF 撮影日時・画像サイズ・音声タグ・文書のページ数、#1385）のモデル。読み取りは infrastructure の `item_metadata` |
+| `jump_list.rs`        | タスクバーのジャンプリスト（#799）の項目モデルと公開の抽象 |
+| `live_search.rs`      | 検索結果一覧の追従（#2250）。`watch_subtree` が届ける変更を再照合して差分にする `LiveSearchFileSystem` |
+| `mouse_gesture.rs`    | マウスジェスチャ（#1436）の純粋ロジック。右ボタン押下中の移動を方向列へ変換して照合する |
+| `overlay_state.rs`    | アイテム 1 件に重ねる「状態」の意味（#479） |
+| `path_patterns.rs`    | 場所を指すワイルドカードパターン（`\\server\*`・`Z:\*`）の照合（自動更新の除外 #1375・プレビューの自動読み込みの除外 #1471） |
+| `rename_assist.rs`    | 単体リネームダイアログの補助（#2676）。名前の整形と、現在名の部分の切り出し |
+| `romaji.rs`           | ローマ字 → ひらがな読みの変換（migemo 対応のインクリメンタルサーチ、#864） |
+| `split_size.rs`       | ファイル分割のサイズ指定とパート名の規約（#868） |
+| `suspicious_name.rs`  | 偽装を狙って組まれたファイル名（拡張子が実際と違って見える名前）の検出（#1372） |
+| `sync_status.rs`      | クラウドストレージの 1 アイテム分の同期状態（#1105） |
+| `timestamp_shift.rs`  | タイムスタンプの相対シフト（#1465）。元の日時を基準に一定量ずらす指定 |
+| `timestamp_tolerance.rs` | 更新日時の許容誤差（#1485）。どこまでの差を「同時刻」とみなすかを設定から解いた形 |
+| `update_check.rs`     | 更新チェック（#803）の純粋ロジック。リリースタグのバージョン比較と取得元の抽象 |
+| `user_command.rs`     | ユーザー定義外部コマンド（ランチャー）の引数テンプレート（#867） |
+| `visibility_filter.rs` | 列挙時の可視性の規則（隠し属性 #835 + 常時非表示パターン #1457）。再帰する列挙も同じ規則を使うため domain に置く |
+| `zone_identifier.rs`  | Mark of the Web（`Zone.Identifier`）の URL セキュリティゾーンの意味づけ（#1373） |
 | `error.rs`            | 統一エラー型 `AppError` と i18n メッセージキーマッピング               |
 
 #### ケイパビリティ・トレイト（能力ベース設計）
@@ -339,18 +526,21 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 
 | ケイパビリティ            | アクセサ                | 実装する FS                             | `None` のときの扱い                       |
 | ------------------------- | ----------------------- | --------------------------------------- | ----------------------------------------- |
-| `WritableFileSystem`      | `as_writable()`         | ローカル / `GraphFileSystem` / `RestCloudFileSystem` / WebDAV / `ConnectionFileSystem`（SFTP・FTP） / アーカイブ FS（物理書庫の ZIP のみ。#1477） | 読み取り専用（ネストした書庫・ZIP 以外の書庫・疑似ルート FS） |
+| `WritableFileSystem`      | `as_writable()`         | ローカル / `GraphFileSystem` / `RestCloudFileSystem` / WebDAV / S3 / Seafile / `ConnectionFileSystem`（SFTP・FTP） / アーカイブ FS（物理書庫の ZIP のみ。#1477） | 読み取り専用（ネストした書庫・ZIP 以外の書庫・疑似ルート FS） |
 | `CompressibleFileSystem`  | `as_compressible()`     | ローカルのみ                            | 圧縮/展開コマンドの入口ガードが弾く       |
 | `ShellActionFileSystem`   | `as_shell_actionable()` | ローカル / シェルネームスペース          | `as_web_openable()` へフォールバック      |
-| `WebOpenableFileSystem`   | `as_web_openable()`     | `GraphFileSystem` / `RestCloudFileSystem` / WebDAV（#857 / #858） | 外部で開く手段が無い                      |
+| `WebOpenableFileSystem`   | `as_web_openable()`     | `GraphFileSystem` / `RestCloudFileSystem` / WebDAV / Seafile（#857 / #858） | 外部で開く手段が無い                      |
 | `ExportableFileSystem`    | `as_exportable()`       | `RestCloudFileSystem`（実際に変換するのは Google Drive のネイティブ形式だけ。#1874。書き出す形式は設定で選べる #1885） | どの項目もそのまま `open_read` で運ぶ |
 | `WatchableFileSystem`     | `as_watchable()`        | ローカルのみ                            | 監視なし（手動更新のみ）                  |
+| `SearchableFileSystem`    | `as_searchable()`       | `GraphFileSystem` / `RestCloudFileSystem` / シェルネームスペース（#1301。サーバーサイド検索 API を持つ FS） | 検索バックエンドが配下の再帰走査へフォールバックする |
+| `LiveSearchFileSystem`    | `as_live_search()`      | `SearchFileSystem`（#2250。走査——再帰 walk・外部索引——で集めた結果で、基底 FS が `as_watchable()` を持ち、条件が空でなく、空フォルダー検索（`empty:folders`）でないものだけ） | 検索結果は追従しない（手動更新へフォールバック） |
 
-`SearchFileSystem`（`search://`）は自前では持たず、`as_writable()` / `as_shell_actionable()` を
-検索元 FS へそのまま委譲する（検索結果の項目パスは実体の完全なロケーション——ローカルなら
-絶対パス、クラウドなら URL やフラット ID——であるため。#1715）。ただし
-`as_compressible()` だけは明示的に `None` を返す（圧縮の宛先既定パスが検索 URL になり実体を
-持たないため）。
+`SearchFileSystem`（`search://`）は自前では持たず、`as_writable()` / `as_shell_actionable()` /
+`as_web_openable()` / `as_exportable()` を検索元 FS へそのまま委譲する（検索結果の項目パスは
+実体の完全なロケーション——ローカルなら絶対パス、クラウドなら URL やフラット ID——であるため。
+#1715）。ただし `as_compressible()` だけは明示的に `None` を返す（圧縮の宛先既定パスが検索 URL に
+なり実体を持たないため）。`as_live_search()` は逆に自前の判定で答える（上の表のとおり、条件を満たす
+検索だけが自分自身を返す）。
 
 `TagAggregateFileSystem`（`tag://{id}`, #1318）は同じ委譲規約を `FileSystem` の各メソッドでは
 守るが（渡されたパスが自ロケーションなら合成応答、それ以外は**そのパス自身の FS** へ委譲）、
@@ -392,6 +582,34 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `pinned_folder_manager.rs`     | 左ペイン「ピン留め」セクションのピン一覧の管理（#657。登録フォルダーとは独立）        |
 | `smb_connection_service.rs`    | SMB 接続のユースケース                                                                                                                |
 | `removable_drives.rs`          | 取り外し可能ドライブの状態（#1495）。「取り外し可能な文字 → 取り外し対象のデバイスノード」と「取り外し中の文字」を持つ純粋な状態で、I/O はしない（判定は `EjectController` の背景スレッドが書き込む）。**このレイヤーで唯一のプロセス全体の `static`**——デバイスは全窓に共通で、取り外し中の除外は全窓の監視（`WatchState::allows`）に効かせる必要があるため |
+| `bulk_create.rs`               | ファイル一括作成（#2678）の名前の組み立て（前置き + ゼロ埋めの番号 + 後置き + 拡張子）と作成前の判定 |
+| `checksum_file.rs` / `file_hash.rs` | チェックサムファイル（`.sha256` / `.sha1` / `.md5` / `.sfv`）の書式化と解析（#1391。I/O を持たない純関数）と、ファイル内容のハッシュ計算・期待値との突き合わせ（#643） |
+| `file_signature.rs`            | デジタル署名（Authenticode）の検証結果の型と依頼口（#1240）。実装は `infrastructure::authenticode` |
+| `copy_verify.rs`               | コピー後の検証（#1387）。ジョブが転送で実際に書いたファイルの `(出所, 着地)` を集めて照合する |
+| `duplicate_finder.rs`          | 重複ファイル検索の段階比較（#879）。サイズ → 先頭ブロック → 全体の順に絞る |
+| `file_split.rs`                | ファイルの分割と結合（#868）。`open_read` / `open_write` だけを相手にするのでどの FS からでも動く |
+| `file_type_summary.rs`         | ファイルタイプサマリー（#1467）。一覧の項目を拡張子別に数える |
+| `folder_size.rs` / `folder_size_cache.rs` | フォルダーサイズのオンデマンド計算（#39）と、その永続キャッシュ（#1415。永続化は infrastructure の `folder_size_cache_repository`） |
+| `text_convert.rs`              | テキストファイルの文字コード・改行コードの判定と一括変換（#1369）。純関数で、読み書きはジョブが行う |
+| `list_export.rs`               | 一覧の CSV/TSV エクスポート（#1366）の行の組み立てと書式化 |
+| `transfer_rate.rs`             | ファイル操作の転送速度と残り時間の推定（#904） |
+| `tag_manager.rs` / `tag_follow.rs` / `tag_rule.rs` | ファイルタグのメモリ上の保持と問い合わせ（`TagStore` の実装、#641 / #1317）、ファイル操作へのタグ追従（#1319）、タグの自動付与ルール（#1455） |
+| `tab_decoration_manager.rs`    | タブの装飾（色・名前）のメモリ上の保持（#1437）。パスごとに保持し、両方未設定のエントリは持たない |
+| `connection_manager_service.rs` | 接続型 FS（SFTP / FTP / WebDAV / S3 等）の保存済み接続を `ConnectionRegistry` として束ねる接続管理のユースケース（#1329） |
+| `archive_encoding.rs` / `archive_password.rs` | 書庫 1 つ単位の読み方の指定——ファイル名の文字コード（#1502）と暗号化書庫の鍵（#1397） |
+| `subtree_mask.rs`              | ジョブ側のマスク照合（保持スコープ #2229・条件付きコピー / 移動 #1451・条件付き削除 #2240・フォルダーサイズの絞り込み）。メタデータ条件も含めて評価する（#2577） |
+| `visibility_filter.rs`         | 列挙時の可視性フィルターの適用口（隠し属性 #835 + 常時非表示パターン #1457）。規則本体は domain の `visibility_filter` |
+| `watch_tuning.rs` / `icon_tuning.rs` / `preview_exclusion.rs` | 設定の生の値を使う側が扱う形へ解決する——監視のデバウンス・閾値・除外（#1375）、アイコン取得の応答性（#1374）、プレビューの自動読み込みの除外パターン（#1471） |
+| `launch_rules.rs` / `viewer_rules.rs` | 「どのファイル名をどの前置きで開くか」の表（#1384 / #1358 / #1919）と、`V`（閲覧）の拡張子別振り分けの解決（#1384） |
+| `incremental_matcher.rs` / `migemo.rs` | インクリメンタルサーチの照合規則（#864 / #1469）と、migemo（ローマ字による日本語検索）の辞書・クエリ展開（#864。辞書ファイルは同梱しない） |
+| `name_sort.rs`                 | ファイル名の自然順の並べ替え規則（#1357）。連番を数値として比較する |
+| `nav_sync.rs`                  | 継続的パス同期モード（#1432）の純粋ロジック。片側が動いたら反対側の行き先を決める |
+| `rename_tokens.rs`             | 一括リネームの置換文字列・連番の接頭辞/接尾辞に差し込むトークン（`{taken}` / `{width}` 等、#2573 / #1370） |
+| `remote_edit.rs`               | リモートファイルの編集セッションの判定（#1458）。一時フォルダーへ取得し、外部エディターで編集し、保存のたびに書き戻す |
+| `smart_paste.rs`               | スマートペースト（#1367）の I/O を持たない部分。クリップボードにファイルが無くテキストか画像があるとき、貼り付けで作る `.txt` / `.png` のファイル名の組み立て・テキストのバイト列化・`CF_DIB` の解釈と PNG 化 |
+| `update_check_service.rs`      | 更新チェックの実行判断（頻度制限）と、取得した最新リリースが新版かの判定（#803） |
+| `home_model.rs` / `jump_list.rs` | ホーム画面（`home://`, #681）に並べるカードの組み立てと、ジャンプリスト（#799）に載せる 2 カテゴリの組み立て |
+| `overlay_provider.rs`          | アイテム状態オーバーレイの提供口（#479）。FS の列挙では得られない 1 ディレクトリ分の状態を供給する抽象 |
 
 #### navigator/ サブモジュール
 
@@ -410,26 +628,36 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `ancestry.rs`            | ある `VirtualPath` から「最上位の祖先 → … → 自分自身」の並びを組み立てる（#676）。ツリーの自動展開とパンくずが同じ並びを使う |
 | `navigation_history.rs`  | ナビゲーションの前後移動スタック。永続化と入力履歴は `history_manager.rs` の担当で、ここでは扱わない |
 | `sharing_url_resolver.rs`| SharePoint / OneDrive / Dropbox の共有リンク URL を、FS 経由で正規 URL へ解決する（共有リンクでなければ素通し。判定はドメインの `is_opaque_sharing_location()` 1 本） |
+| `item_location.rs`       | 一覧の 1 項目を、保存・照合に使える正規 URL へ直す（#657 / #1317）。項目ごとに出所 FS が違う合成一覧（`pinned://` / `sync://` / `tag://{id}`）かの判定 `is_cross_fs_listing` もここ |
 
-`build_scheme_providers()` が構築するベクタは **先頭一致**で評価される。実装は以下の 12 種
-（登録されるインスタンスは 17 個）で、**登録順がそのまま優先順**になる。「任意の `Physical` を
-受ける」`LocalSchemeProvider` は必ず末尾に置き、疑似ルート（`onedrive-root://` 等、`://` を含む
-`Physical`）がそれより前で先取りされるようにする。
+`build_scheme_providers()` が構築するベクタは **先頭一致**で評価される。実装は以下の 16 種
+（2026-10 時点で、解決器の一覧に入るインスタンスは 19 個——クラウドは汎用実装 6 インスタンス——で、
+その後ろに `Search` と `TagQuery` の 2 個が積まれて計 21 個）で、**登録順がそのまま優先順**になる。
+`Physical` を受けるものの中で `LocalSchemeProvider` は必ず末尾に置き、疑似ルート（`onedrive-root://` 等、
+`://` を含む `Physical`）や未対応スキームの止め役がそれより前で先取りされるようにする。
 
 | 順 | プロバイダー                  | 受け持つパス                                             |
 | -- | ----------------------------- | -------------------------------------------------------- |
 | 1  | `OneDriveRootSchemeProvider`  | `onedrive-root://`（Personal / Business を束ねる合成ビュー） |
 | 2  | `SharePointRootSchemeProvider`| `sharepoint-root://` / `sharepoint-site://{url}`          |
 | 3  | `SectionSchemeProvider`       | セクション疑似ルート（`home://` / `drives://` / `cloud://` / `pinned://` / `sync://` / `wsl://` / `tag://`） |
-| 4  | `SearchSchemeProvider`        | `VirtualPath::Search`（`search://`）                      |
-| 5  | `TagQuerySchemeProvider`      | `VirtualPath::TagQuery`（`tag://{id}`）                    |
-| 6  | `ArchiveSchemeProvider`       | `VirtualPath::Archive`（拡張子で `ArchiveProvider` を選択） |
-| 7  | `ShellSchemeProvider`         | `VirtualPath::Shell`（シェルネームスペース）              |
-| 8  | `SftpSchemeProvider`          | `VirtualPath::Sftp`（`sftp://`）                          |
-| 9  | `FtpSchemeProvider`           | `VirtualPath::Ftp`（`ftp://` / `ftps://`）                |
-| 10 | `WebDavSchemeProvider`        | `VirtualPath::WebDav`（`webdav://` / `davs://`）          |
-| 11 | `CloudSchemeProvider` × 6     | クラウド各サービス。SharePoint / Google Drive / Dropbox / Box / OneDrive Personal / OneDrive Business の**汎用実装 6 インスタンス**（OneDrive の 2 つは同じ `OneDrive` バリアントを URL で判別する） |
-| 12 | `LocalSchemeProvider`         | 任意の `VirtualPath::Physical`（**キャッチオール。必ず末尾**） |
+| 4  | `ServerSharesSchemeProvider`  | サーバーだけの UNC（`\\HOST`）。共有一覧を供給する（#1489） |
+| 5  | `ArchiveSchemeProvider`       | `VirtualPath::Archive`（拡張子で `ArchiveProvider` を選択） |
+| 6  | `ShellSchemeProvider`         | `VirtualPath::Shell`（シェルネームスペース）              |
+| 7  | `SftpSchemeProvider`          | `VirtualPath::Sftp`（`sftp://`）                          |
+| 8  | `FtpSchemeProvider`           | `VirtualPath::Ftp`（`ftp://` / `ftps://`）                |
+| 9  | `WebDavSchemeProvider`        | `VirtualPath::WebDav`（`webdav://` / `davs://`）          |
+| 10 | `S3SchemeProvider`            | `VirtualPath::S3`（`s3://`＝HTTPS / `s3http://`、#407）   |
+| 11 | `SeafileSchemeProvider`       | `VirtualPath::Seafile`（`seafile://`＝HTTPS / `seafilehttp://`、#2537） |
+| 12 | `CloudSchemeProvider` × 6     | クラウド各サービス。SharePoint / Google Drive / Dropbox / Box / OneDrive Personal / OneDrive Business の**汎用実装 6 インスタンス**（OneDrive の 2 つは同じ `OneDrive` バリアントを URL で判別する） |
+| 13 | `UnsupportedSchemeProvider`   | 上のどれにも先取りされなかった `scheme://`（未対応スキーム）を、ローカル FS へ落ちる前に専用のエラーで止める（#1302）。**必ず `LocalSchemeProvider` の直前** |
+| 14 | `LocalSchemeProvider`         | 任意の `VirtualPath::Physical`（**`Physical` を受けるものの中で必ず末尾**） |
+| —  | `SearchSchemeProvider`         | `VirtualPath::Search`（`search://`）。`Local` の後ろに積まれ、**解決器の一覧（`LocationFileSystemResolver`）には入らない** |
+| —  | `TagQuerySchemeProvider`       | `VirtualPath::TagQuery`（`tag://{id}`）。同上 |
+
+検索とタグ集約は、合成ビューの起点・項目を解くために上の 14 行（19 インスタンス）の一覧を使う。
+この 2 つ自身を一覧へ入れると合成ビューが自分自身へ解決を戻してしまうため、`Local` の後ろへ別に積む。
+`Search` / `TagQuery` は `Physical` を受けないので、キャッチオールの規約とは干渉しない。
 
 ### 非同期ファイル操作アーキテクチャ
 
@@ -472,6 +700,8 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `sharepoint_filesystem.rs` / `onedrive_filesystem.rs` / `google_drive_filesystem.rs` / `dropbox_filesystem.rs` / `box_filesystem.rs` | 上記基盤に差し込む各サービスの固有点（URL 構造・モデル・認証・エラー整形）。実装ガイド: [`development/cloud_storage_providers.md`](development/cloud_storage_providers.md)／個別仕様: [SharePoint](specs/filesystem/sharepoint.md) / [OneDrive](specs/filesystem/onedrive.md) / [Google Drive](specs/filesystem/google_drive.md) / [Dropbox](specs/filesystem/dropbox.md) / [Box](specs/filesystem/box.md) |
 | `connection_filesystem.rs` (`connection_filesystem/`) | 接続型（非HTTP）プロトコル FS の共通基盤（`ConnectionFileSystem<P>` + `ConnectionPool<P>`）。SFTP/FTP のセッション/接続プール/再接続を集約。新 FS の基盤選択と最低要件: [`development/filesystem_requirements.md`](development/filesystem_requirements.md) |
 | `sftp_filesystem.rs` / `ftp_filesystem.rs`  | 上記基盤に差し込む SFTP（#539）/ FTP・FTPS（#871）のプロトコル実装 |
+| `s3_filesystem.rs` (`s3_filesystem/`)       | Amazon S3 / S3 互換ストレージ（`s3://` が HTTPS・`s3http://` が平文 HTTP、#407）。リクエストごとに SigV4 で署名する HTTP 実装で、接続型基盤にも REST 基盤にも乗らないため WebDAV と同じく **`FileSystem` を直接実装**する |
+| `seafile_filesystem.rs` (`seafile_filesystem/`) | Seafile Web API（`seafile://` が HTTPS・`seafilehttp://` が平文 HTTP、#2537）。OAuth 前提の REST 基盤にも非 HTTP の接続型基盤にも乗らないため **`FileSystem` を直接実装**する。境界パスは `/<repo_id>/<ライブラリ内パス>` |
 | `webdav_filesystem.rs` (`webdav_filesystem/`) | WebDAV（`webdav://` / `davs://`、#870）。HTTP を話すため接続型基盤に乗らず、REST 基盤とも構造が異なるため **`FileSystem` を直接実装**する |
 | `smb_filesystem.rs`                         | SMB（ネットワーク共有）への**接続ライフサイクル管理**（`SmbConnectionManager`）。UNC パスのファイル操作自体は `LocalFileSystem` が扱うため、これ自体は `FileSystem` 実装ではない |
 | `server_share_filesystem.rs`                | サーバーだけの UNC（`\\HOST`）の共有一覧を `WNetOpenEnumW` で供給する読み取り専用の疑似 FS（#1489）。共有以下は `LocalFileSystem` が扱う。詳細: [`specs/filesystem/smb.md`](specs/filesystem/smb.md) §9 |
@@ -496,12 +726,30 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `shortcut.rs` / `internet_shortcut.rs` / `shell_new.rs` / `external_open.rs` | `.lnk` / `.url` のリンク先解決、「新規作成」テンプレートの列挙・生成（#884）、外部アプリ／既定ブラウザーでの URI オープン（#857） |
 | `terminal_launch.rs`                        | 現在フォルダーを作業ディレクトリにしたターミナル起動。Windows Terminal → `pwsh` → `powershell` の順にフォールバックする（#877）。OS の「既定のターミナル アプリ」に Windows Terminal 以外が**明示的に選ばれている**ときは先頭候補を飛ばし、ホストの選択を OS のコンソール引き渡しに委ねる（#1503） |
 | `registry.rs` / `com_scope.rs`              | Windows レジストリ読み取りの共有ラッパ（#1071）と COM アパートメント初期化の RAII ガード |
+| `zip_utils.rs`                              | ZIP の閲覧側（`ZipArchiveProvider`）と展開側（`local_filesystem::archive`）が共有するユーティリティ。鍵に関するエラーの型付け（#1397）・パスワード候補・エントリ名の復号と正規化・MS-DOS 日時の変換 |
 | `single_instance.rs` (`single_instance/`)   | シングルインスタンス化と名前付きパイプ IPC（#487）           |
 | `config_repository.rs` / `config_migration.rs` / `smb_connection_repository.rs` | 設定・SMB 接続情報の永続化。設定スキーマのバージョニングと移行: [`development/config_migration.md`](development/config_migration.md) |
 | `tab_set_repository.rs`                     | タブセット（#1396）の永続化（`tab_sets.toml`）。キャッシュを持たず操作のたびに読む |
 | `device_eject.rs`                           | ドライブ文字 → ディスクのデバイスノード → 取り外し可能なノード（ディスク自身か直接の親まで）を解決し、`CM_Request_Device_EjectW` で安全な取り外しを要求する（#1495）。拒否の種類（`PNP_VETO_TYPE`）を利用者向けの理由へ分類する。すべてブロックしうる I/O で、背景スレッド専用 |
 | `folder_size_cache_repository.rs`           | フォルダーサイズの永続キャッシュ（#1415）の読み書き（`folder_sizes.toml`）。作り直せるので壊れた原本は退避せず空で始める |
 | `settings_archive.rs`                       | 設定一式（`config.toml` / `tags.toml` / `tab_sets.toml`）の書き出し / 読み込み（#1504）。zip + マニフェストの形・検証・原子的な置き換え: [`specs/operations/configuration.md`](specs/operations/configuration.md) |
+| `unresolved_filesystem.rs`                  | まだ解決できていない場所の埋め草 FS（#1802）。タブが「何も掴んでいない状態」を表すための、何も出さない `FileSystem` |
+| `everything_search.rs` (`everything_search/`) | voidtools Everything を `search://` の外部索引として使う（#651）。既定の再帰走査より速く、IPC・検索構文の変換・カバレッジ判定に分かれる |
+| `item_metadata.rs` / `sync_status.rs`       | OS のプロパティシステムを引く解決バックエンド——項目メタデータ（EXIF・音声タグ・ページ数、#1385）とクラウド同期状態（`System.StorageProviderState`、#1105） |
+| `overlay.rs` (`overlay/`)                   | アイテム状態オーバーレイ（#479）の提供元の具体実装（`overlay/git_status.rs` ほか） |
+| `app_paths.rs` / `tag_repository.rs`        | アプリのデータファイル（`config.toml` / `tags.toml` / `tab_sets.toml` / `folder_sizes.toml`）の置き場所（#1317）と、タグの永続化（`tags.toml`） |
+| `archive_wiring.rs` / `code_page.rs` / `dos_time.rs` | 書庫まわりの配線——書庫ごとの値（エンコーディング #1502・鍵 #1397）を provider へ渡す配線（#1972）、Windows コードページによる名前の復号（#1502 / #1633）、MS-DOS 形式日時の変換 |
+| `path_identity.rs` / `win32_path.rs` / `user_sid.rs` | ファイルシステムへ触らないパスの同一性判定、Win32 へ渡す UTF-16 パスの作り方（#1198 / #1327）、現在のプロセスのユーザー SID の取得 |
+| `network_path.rs` / `network_reachability.rs` / `known_network_hosts.rs` | パスがネットワーク越しかの I/O なし判定（#1374）、ネットワーク共有の到達性プローブ（#1376）、「ネットワーク」フォルダーへ補う既知の SMB サーバー（#2561） |
+| `known_folder_names.rs`                     | 既知フォルダー（ダウンロード・ドキュメント等）の実パス → ローカライズ表示名の表（#2320） |
+| `process_launch.rs` / `external_app_launch.rs` / `explorer_launch.rs` / `user_command_launch.rs` | 外部プロセス起動の共通部（`CreateProcessW` 直呼び）と、それに載る起動——登録した外部アプリ（ビューアー #855・エディター #1490）、エクスプローラー（#1360）、ユーザー定義外部コマンド（#867） |
+| `process_exit_wait.rs`                      | 起動した外部プロセスの終了を別スレッドで待って知らせる（リモート編集のセッションを締めるため、#1458） |
+| `diff_tool.rs` / `diff_temp.rs`             | 外部差分ツール（既定候補は WinMerge）の検出と起動（#1382）と、渡すために取得したリモートファイルの一時置き場 |
+| `elevation_trust.rs` / `authenticode.rs` / `zone_identifier.rs` | 管理者として起動してよいパスかの DACL 判定（#1360）、Authenticode 署名の検証（`WinVerifyTrust`、#1240）、`Zone.Identifier`（Mark of the Web）の読み取り・削除（#1373） |
+| `restart_manager.rs` / `power.rs` / `startup_registration.rs` | ファイルを掴んでいるプロセスの問い合わせ（Restart Manager、#1348）、電源操作（スリープ / 休止 / シャットダウン、#1460）、サインイン時の自動起動（HKCU の `Run`、#1441） |
+| `keyboard_layout.rs` / `wic_image.rs`       | 装着中のキーボード配列の判定（初回起動時の 1 回、#1529）と、WIC による画像デコードの共用（プレビュー原寸 #795・書庫内画像のサムネイル #1445） |
+| `jump_list.rs`                              | タスクバーのジャンプリスト登録（#799、`ICustomDestinationList`）。載せる内容は application の `jump_list` が決める |
+| `github_release_source.rs` / `migemo_dict_loader.rs` | GitHub Releases から最新リリースを取得する `ReleaseSource` 実装（#803）と、利用者が置いた migemo 辞書ファイルの読み込み（#864） |
 | `filetime_utils.rs`                         | ファイル日時のフォーマット・変換ユーティリティ               |
 | `i18n.rs`                                   | 国際化（多言語対応）の初期化と管理                           |
 
@@ -521,6 +769,14 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `progress_sink.rs`       | `IFileOperationProgressSink` による進捗・実宛先の捕捉 |
 | `validation.rs`          | ファイル名バリデーション（予約語チェック等） |
 | `win32_error_codes.rs`   | Win32 の失敗コードの判定ヘルパー。シェル操作のキャンセルを示す HRESULT 定数と、`windows::core::Error` から Win32 コードを取り出す `win32_code()`（`Error::code()` は HRESULT を返すので、生のコードと直接比べると分岐が丸ごと死ぬ。#1673）。ローカル FS 外——`terminal_launch.rs`——からも呼ぶ |
+| `acl.rs`                 | 転送後のアクセス権（DACL）の調整（#1583）。`WritableFileSystem::adjust_transfer_acl` のローカル実装 |
+| `ntfs_attributes.rs`     | NTFS 固有の属性（圧縮 `C` / 暗号化 `E`）の変更（#1464） |
+| `resource_key.rs`        | 並列実行（#1475）のための資源キー解決。Volume キーは `subst` ドライブを実体へ寄せる（詳細: [`architecture/job_queue_visibility.md`](architecture/job_queue_visibility.md)） |
+| `write_denied.rs`        | 書き込み箇所のアクセス拒否を専用の `AppError::WriteAccessDenied` へ写す（#2343） |
+| `total_bytes.rs`         | ローカル転送の総バイト量の算出（#1234）。`IFileOperation` が教えてくれない進捗の分母 |
+| `unbuffered_read.rs`     | OS のファイルキャッシュを通さない読み取り（コピー後の検証用、#1387） |
+| `extract_output.rs`      | 展開先への書き出し（#2081） |
+| `elevation_probe.rs`     | 非昇格プロセスが管理者だけが書ける場所へ書くときの各経路の挙動を測るライブ検証（#1450。`#[ignore]`・CI 非対象） |
 | `tests.rs`               | LocalFileSystem のユニットテスト             |
 
 ---
@@ -545,6 +801,10 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `pane_layout.rs`             | ペインレイアウト計算（`single` / `dual`）                |
 | `file_operation_notifier.rs` | ファイル操作の進捗/完了通知                              |
 | `job_ui_delegate.rs`         | `JobUi` トレイトの UI 側実装（ジョブ→UI 反映）           |
+| `attention.rs`               | ジョブ完了時・入力待ち時の注意喚起（#2669）。設定に従い、窓が前面に無いときタスクバーを点滅させ、最小化されていれば元のサイズへ戻す（どちらも既定オフ） |
+| `finish_action.rs`           | ジョブ完了時アクションの予約と、プロセス全体の「処理中」の台帳（#1460）。窓を閉じてもジョブは止まらない |
+| `home_view_notify_handler.rs` | ホームビュー（#681）からの `WM_NOTIFY` を裁く           |
+| `resident.rs` (`resident/`)  | 常駐運用（#1441）。隠しホスト窓・トレイアイコン・`RegisterHotKey`（`host.rs`）と、トレイ右クリックメニューのモデル（`tray_menu.rs`） |
 
 ##### main_window/ サブモジュール
 | モジュール        | 責務                                         |
@@ -554,6 +814,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `input.rs`        | マウス・キーボード入力イベント処理           |
 | `layout.rs`       | ウィンドウレイアウト処理                     |
 | `lifecycle.rs`    | ウィンドウの初期化・終了ライフサイクル管理   |
+| `placement.rs`    | ウィンドウ位置の画面外復帰（#1419）          |
 
 ##### window_state/ サブモジュール
 
@@ -583,16 +844,39 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `search_controller.rs` / `search_state.rs` | インクリメンタルサーチ制御・状態 |
 | `omnibar_controller.rs`          | Omnibar（統合入力欄）のモード調停（#644） |
 | `tree_controller.rs` / `tree_view_state.rs` | ツリービュー制御・状態      |
-| `file_operation_controller.rs`   | ファイル操作の制御（`file_operation_controller/` に context / folder_registration / operations / pin を分割） |
+| `file_operation_controller.rs`   | ファイル操作の制御（`file_operation_controller/` に context / folder_registration / operations / pin / copy_dir_tree（フォルダー構造のコピー #1365）/ dedicated_panic（専用経路のジョブが panic したときの待ちの解除 #2646）/ filtered_delete（条件付き削除 #2240）を分割） |
 | `file_operation_logic.rs`        | ファイル操作の内部ロジック           |
 | `file_execute_controller.rs`     | ファイル実行（開く）制御             |
 | `file_ops_properties.rs`         | プロパティ操作状態管理               |
-| `undo_controller.rs`             | Undo/Redo コマンドスタック（#541）。詳細: [`architecture/undo_redo.md`](architecture/undo_redo.md) |
+| `undo_controller.rs`             | Undo/Redo コマンドスタック（#541）。履歴の途中の段だけを取り消す任意選択 Undo（#1463）は `undo_controller/selective.rs`。詳細: [`architecture/undo_redo.md`](architecture/undo_redo.md) |
 | `folder_compare_controller.rs` / `folder_sync_controller.rs` | フォルダー比較マーク（#861）とフォルダー同期（#940）のコマンド本体 |
 | `preview_controller.rs`          | プレビューペインの制御（#795）       |
 | `archive_encoding_controller.rs` / `archive_password_controller.rs` | 書庫 1 つ単位の読み方の指定——ファイル名の文字コード（#1502）と鍵の明示入力（#2177）。前者は根の物理書庫へ、後者は最内殻の書庫の同一性へ効く |
 | `view_settings_controller.rs`    | 表示設定（`ViewProperties`）の適用・永続化 |
 | `status_ui_controller.rs`        | ステータスバー等の表示更新           |
+| `applied_view_settings.rs`       | この窓の一覧・ツリーへ反映済みの表示設定（自然順ソート・常時オートフィット、#2384）。プロセスに 1 つの旗と窓ごとのこの値との差分で、設定 OK を受けた各窓が自分のタブへ反映するかを決める |
+| `bulk_create_controller.rs` / `checksum_controller.rs` / `text_convert_controller.rs` / `list_export_controller.rs` | ファイル一括作成（#2678）、チェックサムファイルの作成と一括検証（#1391）、文字コード・改行コード一括変換（#1369）、一覧の CSV/TSV エクスポート（#1366）のコマンド本体 |
+| `file_verify_controller.rs` / `duplicate_finder_controller.rs` / `folder_size_controller.rs` | ファイル検証（#643 / #1240）、重複ファイル検索（#879）、フォルダーサイズのオンデマンド計算（#39）のコマンド本体と結果の反映 |
+| `diff_controller.rs` / `remote_edit_controller.rs` | 差分ツールで比較（#1382）と、リモートファイルの編集（#1458、`E` の非ローカル分岐）のコマンド本体 |
+| `user_command_controller.rs`     | ユーザー定義外部コマンド（ランチャー）の起動（#867、`Shift+X`） |
+| `tag_controller.rs`              | ファイルタグの付与/解除と、タグ定義の管理ダイアログの起動（#641 / #1317） |
+| `transfer_report_controller.rs`  | 転送で運ばれなかった項目を完了時にまとめて見せ、選んだぶんを再投入する（#1904） |
+| `command_sequence_controller.rs` / `key_prefix_controller.rs` | 内蔵コマンドの列の逐次実行（#1536）と、二段ストローク（`"X K" = "コマンド"`）の 1 打目を受けてから 2 打目を待つあいだの状態（#1351） |
+| `cascade_dest_menu.rs`           | カスケード宛先メニュー（#1359）。登録フォルダーの配下を階層ポップアップでたどり、選んだフォルダーへコピー / 移動する |
+| `popup_host.rs`                  | ポップアップメニューを開く唯一の合流点（#1725） |
+| `sort_menu.rs` / `group_menu.rs` / `filter_preset_menu.rs` / `saved_filter_menu.rs` / `mark_preset_menu.rs` / `open_with_menu.rs` / `history_popup.rs` | 各種ポップアップ——並べ替え（#1480）、グループ表示の基準（#2570）、即時フィルターのプリセット（#1356）、保存したフィルター（#1451）、パターンマークのプリセット（#1487）、同じ名前に複数割り当てた「開くアプリ」（#1919）、ナビゲーション履歴（#1389） |
+| `dialog_path_completion.rs` / `omnibar_path_completion.rs` | 移動先・宛先ダイアログ（#2317）と Omnibar の `Edit` モード（#1377）のサブフォルダー補完の主窓側 |
+| `home_controller.rs`             | ホーム画面（`home://`, #681）の表示切り替えと中身の読み込み |
+| `overlay_controller.rs`          | アイテム状態オーバーレイ（#479）の走査の起動と取り込み |
+| `locale_controller.rs`           | ロケール切替（#334 / #1667 / #1675）で作り直す表示面を 1 か所へ集めたコントローラー |
+| `migemo_state.rs`                | migemo 辞書の保持と読み込み状態（#864） |
+| `watch_state.rs` / `global_hide_state.rs` | 自動更新（ディレクトリ監視）の効き方（#1375。取り外し中のドライブも除外する）と、全フォルダー共通の常時非表示パターンの効き方（#1457）を決める 1 か所ずつ |
+| `fs_event_stat.rs` / `fs_invalidation_controller.rs` / `folder_existence.rs` | 監視イベントの差分適用に要る per-item stat の背景スレッド化（#1206）、無効化された FS を掴んでいるタブの掃き出し（#1593）、表示中フォルダーの存在確認の進行状態（#552 / #1198） |
+| `jump_list_controller.rs` / `startup_tabs.rs` | タスクバーのジャンプリストの更新（#799）と、起動時に各ペインが最初に開く場所の決定（#1472） |
+| `preview_advance_controller.rs` / `slideshow_controller.rs` | プレビューを次/前のファイルへ送る（#1408）、プレビューのスライドショー（一定間隔の自動送り、#2015） |
+| `metadata_sort_controller.rs`     | メタデータ列（#1385）で並べ替えるための全件走査 |
+| `mark_copy_controller.rs` / `mark_memory.rs` | 逆ペインへのマーク転写（#1459）と、直前のファイル操作前のマーク状態の復元（#1394） |
+| `disk_space.rs` / `op_label.rs`   | ステータスバーのディスク空き容量の取得状態（#680 / #1192）と、ジョブ投入の操作ラベル（#2018） |
 
 #### components/
 | モジュール              | 責務                                                       |
@@ -614,6 +898,12 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `info_tip.rs`           | 項目 hover のインフォチップ（#896）                        |
 | `tooltip.rs`            | 矩形単位のツールチップ（`TOOLTIPS_CLASS` の薄いラッパー）   |
 | `toast_notification.rs` | トースト通知                                               |
+| `home_view.rs`          | ホーム画面（`home://`）のカードビュー（`home_view/` に event_handler/layout/renderer/state を分割）。詳細: [`specs/ui/home_view.md`](specs/ui/home_view.md) |
+| `popup_menu.rs`         | Windows 11 スタイルの自前ポップアップメニュー（#853 / #678） |
+| `path_completion.rs` / `path_completion_session.rs` | パス入力のサブフォルダー補完の純粋な規則（#1377）と、EDIT ベースの入力欄（移動先・宛先ダイアログ）向けの補完状態機械（#2317） |
+| `job_list.rs` / `job_history.rs` | ジョブ一覧の行組み立て（#2019）と、完了ジョブのセッション内履歴（#2020） |
+| `notification_history.rs` / `undo_history.rs` | トースト通知の履歴（#1411）と、取り消し履歴の一覧の行モデル（#1463） |
+| `split_drop_overlay.rs` | タブを一覧の右端へ運んでいる間、新しいペインが現れる範囲を示す半透明の目印（#1497） |
 
 > ファイル一覧・フォルダーツリーの実体は Win32 ネイティブの ListView/TreeView ではなく、
 > オーナードローで統一実装した `itemviews/`（`ItemListView`）が担う。
@@ -623,10 +913,10 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 #### itemviews/
 | モジュール              | 責務                                                       |
 | ----------------------- | ---------------------------------------------------------- |
-| `item_list_view.rs`     | `ItemListView` 本体。リスト/ツリー両モードのオーナードロー描画（`item_list_view/` に renderer / input / dnd / inline_edit / node_ops / placeholder / ports / selection_ops / view_ops を分割） |
+| `item_list_view.rs`     | `ItemListView` 本体。リスト/ツリー両モードのオーナードロー描画（`item_list_view/` に renderer / input / dnd / inline_edit / node_ops / placeholder / ports / selection_ops / view_ops に加え、accessible（MSAA #802）/ uia（UI Automation #1223）/ auto_hide（幅に応じた列の自動非表示 #1422）/ autofit（列幅オートフィット #1499）/ gesture（マウスジェスチャ #1436）/ group_focus（グループ見出しへのフォーカス #1292）/ label_layout / rubber_band（矩形選択 #838）/ scroll_markers・search_highlight（インクリメンタルサーチの一致表示 #2294）を分割） |
 | `columns.rs`            | 列レジストリ（`ColumnDef` テーブル）。列種・行の描画属性の拡張基盤。詳細: [`development/columns_and_roles.md`](development/columns_and_roles.md) |
 | `controller.rs`         | 入力イベント・状態制御                                     |
-| `layouter.rs`           | 行・列のレイアウト計算                                     |
+| `layouter.rs`           | 行・列のレイアウト計算（`layouter/grid_groups.rs` はグリッド表示にグループ見出しを挟むときの縦方向の幾何 #1291） |
 | `selection_manager.rs`  | 複数選択・選択状態の管理                                   |
 | `thumbnail_cache.rs`    | ビュー側サムネイルの LRU キャッシュ（#534）                |
 | `clipboard.rs`          | クリップボードへのコピー/切り取りと貼り付け（#872-874。`clipboard/` に file_group / path_text を分割） |
@@ -634,6 +924,8 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `virtual_data_object.rs`| クラウド/アーカイブ FS から外部アプリへの遅延レンダリングドラッグ（#597。エントリ列の収集は `virtual_data_object/collect.rs` が背景スレッドで行う, #1521） |
 | `shell_binding.rs`      | 選択ローカルパス群からシェル製 COM オブジェクト（`IDataObject` / `IContextMenu`）を得る共有ヘルパー |
 | `shell_context_menu.rs` | シェルのコンテキストメニュー統合（#797）                   |
+| `file_colors.rs`        | 拡張子別の色分け・隠しファイルの淡色表示（#865）・偽装名の警告色（#1372） |
+| `overlay_badges.rs` / `tag_badges.rs` | アイテム状態オーバーレイ（#479）とファイルタグ（#641 / #1317）の色解決と行への反映 |
 
 #### panels/
 | モジュール              | 責務                                                       |
@@ -652,13 +944,26 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `folder_compare_dialog.rs` / `sync_preview_dialog.rs` | フォルダー比較の条件指定（#861）と同期差分のプレビュー（#940） |
 | `property_dialog.rs`                                  | ファイルプロパティ表示ダイアログ。詳細: [`specs/ui/dialogs/properties.md`](specs/ui/dialogs/properties.md) |
 | `timestamp_dialog.rs`                                 | タイムスタンプ変更ダイアログ。詳細: [`specs/ui/dialogs/properties.md`](specs/ui/dialogs/properties.md) |
-| `settings_dialog.rs` (`settings_dialog/`)             | 設定ダイアログ（外観/表示/ビューアー/フォント/言語/テーマ/ブックマーク/クラウド/Google Drive/Box の各パネル） |
+| `settings_dialog.rs` (`settings_dialog/`)             | 設定ダイアログ。カテゴリは `settings_dialog/category.rs` の `CATEGORIES` が正典で、各パネルは `settings_dialog/category/panel_*.rs`（主なもの: 外観/表示/ビューアー/フォント/言語/テーマ/ブックマーク/クラウド/Google Drive/Box/キー割当/ファイル操作/検証/監視）。カテゴリの足し方は `category.rs` 冒頭を参照 |
 | `auth_dialog.rs`                                      | OAuth 認証ダイアログ                               |
 | `cloud_connections_dialog.rs` / `cloud_connection_edit_dialog.rs` | クラウド接続の一覧・編集                |
 | `sharepoint_site_dialog.rs`                           | SharePoint サイト入力ダイアログ                    |
 | `smb_connect_dialog.rs` / `smb_connections_dialog.rs` | SMB 接続入力・一覧ダイアログ                       |
 | `sftp_connect_dialog.rs` / `ftp_connect_dialog.rs` / `webdav_connect_dialog.rs` | SFTP / FTP / WebDAV の接続入力ダイアログ |
 | `registered_folder_dialog.rs`                         | 登録フォルダー（ブックマーク）編集ダイアログ       |
+| `s3_connect_dialog.rs` / `seafile_connect_dialog.rs` | S3（#407）/ Seafile（#2537）の接続入力ダイアログ |
+| `connections_dialog.rs` / `connect_flow.rs`          | 接続型 FS の保存済み接続の管理ダイアログ（#1329）と、接続確立フロー（SFTP / FTP / WebDAV / S3 / Seafile 共通） |
+| `archive_password_dialog.rs`                          | 暗号化書庫のパスワード入力ダイアログ（#1397）      |
+| `bulk_create_dialog.rs` / `text_convert_dialog.rs`    | ファイル一括作成（#2678）と、文字コード・改行コード一括変換（#1369）のダイアログ |
+| `checksum_create_dialog.rs` / `checksum_verify_dialog.rs` / `file_verify_dialog.rs` | チェックサムファイルの作成オプションと検証結果（#1391）、ファイル検証の結果（#643 / #1240） |
+| `duplicate_options_dialog.rs` / `duplicate_dialog.rs` | 重複ファイル検索の走査前オプション（#1466）と結果（#879） |
+| `exclude_pattern_dialog.rs` / `export_list_dialog.rs` / `file_type_summary_dialog.rs` | 除外してコピー / 移動の除外パターン入力（#1406）、一覧の CSV/TSV エクスポートのオプション（#1366）、ファイルタイプサマリー（#1467） |
+| `finish_action_countdown_dialog.rs`                   | ジョブ完了時アクションのカウントダウン（#1460）    |
+| `job_list_dialog.rs` / `notification_history_dialog.rs` / `undo_history_dialog.rs` / `transfer_report_dialog.rs` | ジョブ一覧（#2019）、通知履歴（#1411）、取り消し履歴（#1463）、転送で運ばれなかった項目の一覧（#1904） |
+| `keybinding_edit_dialog.rs` / `launch_rule_edit_dialog.rs` / `user_command_edit_dialog.rs` | 設定パネルから開く 1 件の追加・編集——キー割当（#1409）、起動の振り分け（#1384 / #1358）、ユーザー定義外部コマンド（#867） |
+| `tag_manage_dialog.rs` / `tag_rules_dialog.rs`        | タグの管理（作成・改名・色変更・削除）とタグの自動付与ルールの編集（#641 / #1317 / #1455） |
+| `about_dialog.rs` / `shortcut_help_dialog.rs`         | バージョン情報（#1183）とキーボードショートカット一覧（チートシート、#906、`F1`） |
+| `path_completion_popup.rs` / `settings_transfer.rs`   | 入力欄の直下に出すサブフォルダー補完の候補リスト（#2317）と、設定一式の書き出し / 読み込みの操作フロー（#1504） |
 
 #### keyboard/
 
@@ -667,14 +972,16 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 
 | モジュール       | 責務                                       |
 | ---------------- | ------------------------------------------ |
-| `binding.rs`     | 既定のキー束縛テーブル `BINDINGS`（#878）。`binding/parse.rs` が設定の chord 文字列を解釈し、`binding/merge.rs` が `[keybindings]` を重ねて実効束縛表を作る（#41） |
+| `binding.rs`     | 既定のキー束縛テーブル `BINDINGS`（#878）。`binding/parse.rs` が設定の chord 文字列を解釈し、`binding/merge.rs` が `[keybindings]` を重ねて実効束縛表を作る（#41）。`binding/keymap_draft.rs` はキーバインド編集パネル（#1409）の編集状態を持つ Win32 非依存のモデル |
 | `handler.rs`     | キーイベントハンドラー（エントリーポイント） |
-| `handlers/`      | フォーカス対象別ハンドラー（global / list_view / tree_view / address_bar / command_input / filter_input） |
+| `handlers/`      | フォーカス対象別ハンドラー（global / list_view / tree_view / address_bar / command_input / filter_input / preview） |
 | `key_mapping.rs` | キーコード→定数名マッピング                |
 | `constants.rs`   | キーコード定数                             |
 | `navigation.rs`  | ナビゲーション系キー処理                   |
 | `search.rs`      | インクリメンタルサーチ                     |
 | `tab_ops.rs`     | タブ操作系キー処理                         |
+| `cheat_sheet.rs` | ショートカット一覧（チートシート）の内容モデル（#906）。実効束縛表ほか 3 つの出どころから「カテゴリ → 行」を組む、Win32 に触れない純粋なデータ生成 |
+| `global_hotkey.rs` | グローバルホットキー（#1441）の chord の解釈・検証と、Win32 の 2 つの表現との変換（`[keybindings]` と同じパーサ・予約述語で受け付ける集合を決め、`Ctrl` か `Alt` を含むことを要求する） |
 
 #### command_handler/ サブモジュール
 | モジュール      | 責務                         |
@@ -696,6 +1003,9 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `breadcrumb.rs`         | `VirtualPath` をクリック可能な階層セグメントの列へ落とす（#676）。シェブロンのフライアウト項目（子フォルダー）の生成も持つ（#825） |
 | `key_event_filter.rs`   | キーイベントのフィルター処理 |
 | `keyboard_handler.rs`   | キーボードハンドラー統合       |
+| `accessibility.rs`      | 支援技術（スクリーンリーダー）へコントロールの名前を出す共通処理（#802）。`accessibility/bar.rs` は自前描画バーの項目を公開する共通プロバイダー（#1222） |
+| `motion.rs`             | Fluent モーション（#682）。ホバー等の状態変化を短いフェードで繋ぐ。`motion/window_fade.rs` は窓ごと再描画する自前描画コントロール向けの配線 |
+| `command_registry/`     | `command_registry.rs` の下位。`user_entries.rs` はユーザー定義コマンドのエイリアス層（#1344） |
 | `theme.rs`              | テーマ管理（配色）。`theme/color_tokens.rs` に Fluent カラートークン、`theme/typography.rs` に Windows 11 タイプランプを分割。詳細: [`specs/ui/theme.md`](specs/ui/theme.md) |
 | `dark_mode.rs`          | ダークモードの判定・適用。詳細: [`specs/ui/theme.md`](specs/ui/theme.md) |
 | `icon_helper.rs`        | ファイルアイコン取得・アプリアイコン（#2193） |
@@ -738,7 +1048,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 1. **Domain 層は他のどの層にも依存しない** — Application / Infrastructure / Presentation を
    `use` せず、`windows` クレート（Win32 API）にも触れない。ただし外部クレートを一切使わない
    わけではなく、シリアライズやエラー定義などプラットフォーム非依存のものは使う
-   （`serde` / `thiserror` / `chrono` / `regex`）
+   （`serde` / `thiserror` / `chrono` / `regex` / `url` / `log` 等。テストコードでは `toml` / `serde_json` も使う）
 2. **Application 層は原則として Domain 層のトレイト越しに動く** — 具象の `FileSystem` 実装は
    `Arc<dyn FileSystem>` として受け取り、実装型を知らない
 3. **Infrastructure 層は Domain 層のトレイトを実装**
@@ -753,15 +1063,15 @@ Application 層のうち、**FS の生成・配線や OS 機能の実行その�
 | 依存元                                     | 依存先と理由                                                        |
 | ------------------------------------------ | ------------------------------------------------------------------- |
 | `navigator/scheme_provider.rs` / `navigator/scheme_registry.rs` | 各スキームの `FileSystem` を**構築する**のが仕事のため、具象 FS 型と疑似ルートのパス定数を参照する |
-| `navigator/filesystem_router.rs` / `navigator.rs` | SFTP/FTP/WebDAV/S3/Seafile の接続ホルダー型（`SftpConnections` 等）を受け取る。`navigator.rs` は加えて、列挙の前にネットワーク共有の到達性を `network_reachability::unreachable_host` へ問う（#1376。DNS・TCP・MPR の I/O を伴うのでワーカー上の `list_for_request` からだけ呼ぶ。テストは thread_local の差し替えで判定を固定する） |
+| `navigator/filesystem_router.rs` / `navigator.rs` | SFTP/FTP/WebDAV/S3/Seafile の接続ホルダー型（`SftpConnections` 等）を受け取る。`navigator.rs` は加えて、タブが何も掴んでいない状態の埋め草 FS（`unresolved_filesystem::UnresolvedFileSystem`、#1802）を使い、列挙の前にネットワーク共有の到達性を `network_reachability::unreachable_host` へ問う（#1376。DNS・TCP・MPR の I/O を伴うのでワーカー上の `list_for_request` からだけ呼ぶ。テストは thread_local の差し替えで判定を固定する） |
 | `navigator/ancestry.rs`                    | 疑似ルートのパス定数（`CLOUD_ROOT_PATH` 等）で祖先チェーンの断絶を埋める |
-| `navigator/item_location.rs`               | 疑似ルートのパス定数（`PINNED_ROOT_PATH`）で合成一覧かを判定する |
+| `navigator/item_location.rs`               | 疑似ルートのパス定数（`PINNED_ROOT_PATH` / `synced_folders_filesystem::SYNCED_ROOT_PATH`）で合成一覧かを判定する |
 | `job_manager.rs`                           | ワーカースレッドの COM 初期化（`ComScope`）                          |
-| `job_manager/jobs.rs`                      | ジョブ本体が OS 機能を直接呼ぶ箇所（`shell_new::create_from_template` / `shortcut::create_shortcut`）と、フォルダーサイズの記録に使う直接 stat（`local_filesystem::query::direct_modified`。一覧に載る mtime は NTFS で中身の変化に追随しない、#2327）と、ディスク使用量の計算が使う占有の取得（`local_filesystem::query::file_allocation`。列挙の AllocationSize は WOF 圧縮・ハードリンクで誤る、#1481）と、一覧のエクスポートが一時ファイルを直接書く箇所のアクセス拒否の写し（`local_filesystem::write_denied::admin_required_or`。昇格できない書き込みを専用の文言で伝える、#2343） |
+| `job_manager/jobs.rs`                      | ジョブ本体が OS 機能を直接呼ぶ箇所（`shell_new::create_from_template` / `shortcut::create_shortcut`）と、メタデータ条件の値を読む本番の読み取り器（`item_metadata::MetadataResolver`。条件付き操作・降下の展開・フォルダーサイズの絞り込みへ渡す、#2577 / #1984）と、Shell 名前空間の再帰で実フォルダーを指さない項目（PC・ネットワーク等）へ降りないための判定（`shell_filesystem::shell_location_is_filesystem`、#2298）と、フォルダーサイズの記録に使う直接 stat（`local_filesystem::query::direct_modified`。一覧に載る mtime は NTFS で中身の変化に追随しない、#2327）と、ディスク使用量の計算が使う占有の取得（`local_filesystem::query::file_allocation`。列挙の AllocationSize は WOF 圧縮・ハードリンクで誤る、#1481）と、一覧のエクスポートが一時ファイルを直接書く箇所のアクセス拒否の写し（`local_filesystem::write_denied::admin_required_or`。昇格できない書き込みを専用の文言で伝える、#2343） |
 | `job_manager/scheduler.rs`                 | 資源キーの同一性判定（`path_identity::same_wide`。ボリューム GUID と `\\server\share` は大文字小文字を区別せずに比べる Win32 の序数比較）。#1475 |
 | `item_model.rs`                            | アイコン未解決時のプレースホルダー索引（`system_icon::placeholder_icon_index`）と、行の同一性判定（`path_identity`。検索結果のパスをキーにした差分で、Everything 経路の行と監視イベントの綴りの大小違いを同じ行とみなす、#2250） |
 | `smb_connection_service.rs`                | SMB 接続の実行（`SmbConnectionManager`）と接続情報の永続化           |
-| `archive_encoding.rs`                      | ZIP エントリ名の既定コードページ（`zip_utils::CP_UTF8`。閲覧側・展開側と同じ 1 つの定数を共有する）と、書庫の同一性判定（`path_identity`。Windows の序数・大文字小文字非区別の比較が Win32 の呼び出し）。#1283 / #1502 |
+| `archive_encoding.rs`                      | ZIP エントリ名の既定コードページ（`code_page::CP_UTF8`。閲覧側・展開側と同じ 1 つの定数を共有する）と、書庫の同一性判定（`path_identity`。Windows の序数・大文字小文字非区別の比較が Win32 の呼び出し）。#1283 / #1502 |
 | `archive_password.rs`                      | 書庫の同一性判定（`path_identity`）。暗号化書庫の鍵を書庫 1 つ単位で引くキーが `archive_encoding.rs` と同じ規則である必要があるため、同じ比較器を共有する。ネストした書庫の一時パスは `identity_for` で同一性へ読み替える（別名、#1972）——展開ジョブとコピー／移動ジョブが共用する `JobArchivePassword` もこれで引く（#2187）。#1397 |
 | `subtree_mask.rs`                         | ジョブ側のマスク照合でメタデータ条件を読む前に、シェルで指せない異常名を除く判定（`win32_path::has_shell_unaddressable_component`。末尾ピリオド等の名前をプロパティストアへ渡すと正規化で別物を読む——検索 FS の `metadata_matches` と同じ規則）。値の読み取りそのものは `RoleResolver` の注入で、本番の `MetadataResolver` はジョブ（`jobs.rs`）が渡す。#2577 |
 
@@ -831,8 +1141,13 @@ sequenceDiagram
 ### キーボードコマンド実行
 
 キーは `BINDINGS` テーブル（#878）でフォーカス（スコープ）とキーの組から**コマンド ID** に
-解決され、`WM_COMMAND` として自ウィンドウへ送り返される。これによりメニュー・コマンドバー由来の
-コマンドと**同じ** `CommandHandler` の入口へ合流する。
+解決され、`CommandHandler::handle` を**直に呼ぶ**（#1896）。これによりメニュー・コマンドバー由来の
+コマンド（こちらは `WM_COMMAND` で届く）と**同じ** `CommandHandler` の入口へ合流する。
+`WM_COMMAND` を自窓へ送り返さないのは、受け側の腕が `GWLP_USERDATA` からもう 1 本の
+`&mut WindowState` を作り、キー処理が握っている `state` と排他参照が重なるため。
+二段ストローク（`"X K" = "コマンド"`、#1351）の 1 打目は、単打の引き当てより先に
+`KeyPrefixController` が受けて待ちに入り、2 打目で完了・取り消し・未定義のトーストのいずれかに
+なる。
 
 ```mermaid
 sequenceDiagram
@@ -843,9 +1158,11 @@ sequenceDiagram
     participant Job as job_manager.rs
 
     WndProc->>Key: handle_app_key_event(vkey)
+    alt 二段ストロークの待ち中、または 1 打目（#1351）
+        Key->>Key: KeyPrefixController が 1 打目を保持 / 2 打目で完了・取消
+    end
     Key->>Key: BINDINGS でスコープ+キー → コマンド ID を解決
-    Key->>WndProc: WM_COMMAND(コマンド ID) を SendMessageW
-    WndProc->>Handler: CommandHandler::handle(wparam)
+    Key->>Handler: CommandHandler::handle(コマンド ID) を直呼び（#1896）
     Handler->>State: 状態取得（選択ファイル等）
     Handler->>Job: ジョブ投入（request_* / submit）
     Job-->>State: 完了を AppMessage で通知し UI 更新
