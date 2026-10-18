@@ -84,6 +84,41 @@ fn sortable_listing(path: &VirtualPath) -> bool {
         && !path.is_shell()
 }
 
+/// 候補にしてはいけないフォルダーの添字。
+///
+/// 行き先が次のどれかになる候補を落とす——プレビューでは最高一致に見えるので、利用者が
+/// 止める手掛かりが無い:
+///
+/// - **選んだ項目そのもの**（自分の中へは運べない）。
+/// - **選んだフォルダーの配下**（自分の配下への移動 / コピー。ローカルはシェルが拒否するが、
+///   ストリーミングで運ぶ FS が拒否する保証は無い）。
+/// - **出所の今いるフォルダー**（反対側のペインが親を開いているとき。運んでも動かない転送に
+///   なり、衝突の方針しだいで自分自身への上書きになる）。通常の転送では
+///   `is_redundant_transfer` が落とす形だが、あちらは全項目の一致でしか判定しないので、行ごとに
+///   ここで落とす。
+/// - **同じ名前が複数あるフォルダー**（Google Drive など同名を許す FS）。運ぶときは名前で
+///   宛先を引き直す（`ensure_dest_subdir`）ので、プレビューで見た方へ入る保証が無い。
+///
+/// パスの比較は一覧の行が持つ `FileItem::path` どうしで行う。別の FS の行は綴りが一致しない
+/// ので、比較しても誤って落とすことはない。
+fn unreachable_candidates(
+    folders: &[crate::domain::FileItem],
+    selected: &[crate::domain::FileItem],
+) -> Vec<usize> {
+    folders
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            selected.iter().any(|s| {
+                f.path == s.path
+                    || (s.is_dir() && f.path.starts_with(&s.path))
+                    || s.path.parent() == Some(f.path.as_path())
+            }) || folders.iter().filter(|other| other.name == f.name).count() > 1
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
 impl FileOperationController {
     /// `sort-similar` の入口。
     ///
@@ -119,14 +154,19 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        let (sources, tag_keys) =
-            match Self::selection_transfer_sources_with_tag_keys(state, TransferPlacement::Flat) {
-                Ok(resolved) => resolved,
-                Err(failure) => {
-                    Self::notify_source_resolve_failure(state, window, &failure);
-                    return;
-                }
-            };
+        // 保持フィルター（#2229）は付ける——メニューから選ぶコピー / 移動の入口で、F5 / F6 と
+        // 同じく「見えているものだけ」を運ぶ（候補も表示行から採っている）。マスク付きなら
+        // 合流点が設定に関わらず確認する。
+        let (sources, tag_keys) = match Self::selection_transfer_sources_scoped_with_tag_keys(
+            state,
+            TransferPlacement::Flat,
+        ) {
+            Ok(resolved) => resolved,
+            Err(failure) => {
+                Self::notify_source_resolve_failure(state, window, &failure);
+                return;
+            }
+        };
         // 出所は一覧の選択（`pane_selection_entries`）から同じ順で組まれる。数が合わなければ
         // 行と出所を結べないので、黙って別の項目を運ぶより断る。
         if sources.len() != items.len() {
@@ -198,13 +238,7 @@ impl FileOperationController {
 
         let folders = panes[active_index].listed_folders();
         if !folders.is_empty() {
-            // 仕分ける項目そのもの（選んだフォルダー）は候補にしない——自分の中へは運べない。
-            let excluded = folders
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| selected.iter().any(|s| s.path == f.path))
-                .map(|(index, _)| index)
-                .collect();
+            let excluded = unreachable_candidates(&folders, selected);
             targets.push(SimilarSortTarget {
                 label: crate::fl!(
                     "similar-sort-target-current",
@@ -226,6 +260,9 @@ impl FileOperationController {
             if opposite != current && sortable_listing(opposite) {
                 let folders = panes[opposite_index].listed_folders();
                 if !folders.is_empty() {
+                    // 反対側が出所の親や選んだフォルダーの中を開いていることがある（PR 前の
+                    // セルフレビュー）。同じ規則で落とさないと、今いる場所や自分の配下へ運ぶ。
+                    let excluded = unreachable_candidates(&folders, selected);
                     targets.push(SimilarSortTarget {
                         label: crate::fl!(
                             "similar-sort-target-opposite",
@@ -233,7 +270,7 @@ impl FileOperationController {
                             place = opposite.address_bar_path()
                         ),
                         folders: folders.into_iter().map(|f| f.name).collect(),
-                        excluded: Vec::new(),
+                        excluded,
                     });
                     dests.push(SortDest {
                         path: opposite.clone(),
@@ -337,5 +374,72 @@ impl FileOperationController {
             PasteFollowUp::default(),
         );
         LayoutController::restore_focus(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unreachable_candidates;
+    use crate::domain::{FileItem, FileType};
+    use std::path::PathBuf;
+
+    fn item(path: &str, is_dir: bool) -> FileItem {
+        let path = PathBuf::from(path);
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        FileItem::new(
+            name,
+            path,
+            if is_dir {
+                FileType::Directory
+            } else {
+                FileType::File
+            },
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// 反対側のペインが出所の親を開いている: 出所の今いるフォルダーは候補にならない
+    /// （そこへ運ぶと動かない転送・自分自身への上書きになる）。
+    #[test]
+    fn source_parent_is_not_a_candidate() {
+        let folders = [
+            item(r"C:\取引先\ABC商事", true),
+            item(r"C:\取引先\DEF物産", true),
+        ];
+        let selected = [item(r"C:\取引先\ABC商事\ABC商事_見積.pdf", false)];
+        assert_eq!(unreachable_candidates(&folders, &selected), vec![0]);
+    }
+
+    /// 反対側のペインが選んだフォルダーの中を開いている: 配下のフォルダーは候補にならない。
+    #[test]
+    fn folder_under_selected_folder_is_not_a_candidate() {
+        let folders = [
+            item(r"C:\a\ABC商事\ABC商事_2023", true),
+            item(r"C:\b\ABC商事_2023x", true),
+        ];
+        let selected = [item(r"C:\a\ABC商事", true)];
+        assert_eq!(unreachable_candidates(&folders, &selected), vec![0]);
+    }
+
+    /// 選んだフォルダー自身は候補にならない。名前が前方一致するだけの兄弟は落とさない。
+    #[test]
+    fn selected_folder_itself_is_not_a_candidate() {
+        let folders = [item(r"C:\a\ABC", true), item(r"C:\a\ABC2", true)];
+        let selected = [item(r"C:\a\ABC", true)];
+        assert_eq!(unreachable_candidates(&folders, &selected), vec![0]);
+    }
+
+    /// 同じ名前が複数あるフォルダー（同名を許す FS）は、どちらへ入るか決まらないので候補にしない。
+    #[test]
+    fn duplicated_folder_names_are_not_candidates() {
+        let folders = [
+            item(r"C:\x\1\ガイド", true),
+            item(r"C:\x\2\ガイド", true),
+            item(r"C:\x\ABC", true),
+        ];
+        let selected = [item(r"C:\y\ガイド.txt", false)];
+        assert_eq!(unreachable_candidates(&folders, &selected), vec![0, 1]);
     }
 }

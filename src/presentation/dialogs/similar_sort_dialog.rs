@@ -23,10 +23,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT};
 use windows::Win32::UI::Controls::{
     ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_TEXT, LVCF_WIDTH,
-    LVCOLUMNW, LVIF_TEXT, LVIS_STATEIMAGEMASK, LVITEMW, LVM_DELETEALLITEMS, LVM_GETITEMSTATE,
-    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE,
-    LVM_SETITEMW, LVN_ITEMCHANGED, LVN_ITEMCHANGING, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, NMHDR, NMLISTVIEW, WC_LISTVIEWW,
+    LVCOLUMNW, LVIF_STATE, LVIF_TEXT, LVIS_STATEIMAGEMASK, LVITEMW, LVM_DELETEALLITEMS,
+    LVM_GETITEMSTATE, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEMSTATE, LVM_SETITEMW, LVN_ITEMCHANGED, LVN_ITEMCHANGING, LVS_EX_CHECKBOXES,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, NMHDR, NMLISTVIEW,
+    WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
@@ -135,6 +136,11 @@ pub fn blocks_check(plan: &[Option<SortMatch>], item: i32, old_state: u32, new_s
             .is_some_and(Option::is_none)
 }
 
+/// `LVN_ITEMCHANGED` がチェック（状態イメージ）の変化を含むか。
+pub fn check_changed(changed: u32, old_state: u32, new_state: u32) -> bool {
+    changed & LVIF_STATE.0 != 0 && (old_state ^ new_state) & LVIS_STATEIMAGEMASK.0 != 0
+}
+
 const ID_TARGET_LABEL: i32 = 101;
 const ID_TARGET_COMBO: i32 = 102;
 const ID_OP_LABEL: i32 = 103;
@@ -217,9 +223,11 @@ struct DialogState {
     /// 今の走査対象での照合結果（`request.items` と同順・同数）。
     plan: Vec<Option<SortMatch>>,
     /// 行ごとのチェック。`LVN_ITEMCHANGED` で ListView から写す。
+    ///
+    /// 作り直し（[`rebuild`](Self::rebuild)）で ListView が同期に送る通知はここへ届かない——
+    /// `rebuild` は `on_create` / `on_command` の中、つまり `dialog_wnd_proc` が状態を借りている
+    /// 最中に走るので、再入した `WM_NOTIFY` は借用に失敗して `DefWindowProcW` へ落ちる。
     checks: Vec<bool>,
-    /// 一覧を作り直している最中か。作り直しで飛ぶ `LVN_ITEMCHANGED` で `checks` を上書きしない。
-    filling: bool,
     result: Option<SimilarSortChoice>,
     h_font: HFONT,
     dpi: u32,
@@ -449,7 +457,6 @@ impl DialogState {
         let Some(lv) = control(window, ID_LISTVIEW) else {
             return;
         };
-        self.filling = true;
         unsafe {
             SendMessageW(lv, LVM_DELETEALLITEMS, None, None);
         }
@@ -467,7 +474,6 @@ impl DialogState {
             Self::set_cell(lv, index, COL_SCORE, &score, false);
             Self::set_checked(lv, index, self.checks[index]);
         }
-        self.filling = false;
         self.refresh_summary(window);
     }
 
@@ -491,15 +497,26 @@ impl DialogState {
         }
     }
 
-    /// ListView のチェックを `checks` へ写す（`LVN_ITEMCHANGED` の後）。
-    fn sync_checks(&mut self, window: HWND) {
-        if self.filling {
+    /// 1 行のチェックの変化を `checks` へ写す（`LVN_ITEMCHANGED` の後）。
+    ///
+    /// **変わった行だけを読む。** 選択（ハイライト）の変化でも同じ通知が来るので、通知のたびに
+    /// 全行を読み直すと、数千行で Ctrl+A を押しただけで行数の 2 乗の問い合わせになる。
+    fn sync_check(&mut self, window: HWND, nm: &NMLISTVIEW) {
+        if !check_changed(nm.uChanged.0, nm.uOldState, nm.uNewState) {
             return;
         }
         let Some(lv) = control(window, ID_LISTVIEW) else {
             return;
         };
-        for (index, check) in self.checks.iter_mut().enumerate() {
+        let Some(index) = usize::try_from(nm.iItem).ok() else {
+            // -1 は全行への変更。
+            for (index, check) in self.checks.iter_mut().enumerate() {
+                *check = Self::is_row_checked(lv, index);
+            }
+            self.refresh_summary(window);
+            return;
+        };
+        if let Some(check) = self.checks.get_mut(index) {
             *check = Self::is_row_checked(lv, index);
         }
         self.refresh_summary(window);
@@ -554,7 +571,7 @@ impl DialogHandler for DialogState {
         if message == WM_NOTIFY {
             let header = unsafe { &*(lparam.0 as *const NMHDR) };
             if header.idFrom == ID_LISTVIEW as usize {
-                if header.code == LVN_ITEMCHANGING && !self.filling {
+                if header.code == LVN_ITEMCHANGING {
                     // 候補の無い行にチェックを付ける変更を拒否する（TRUE で取り消し）。
                     let nm = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
                     if blocks_check(&self.plan, nm.iItem, nm.uOldState, nm.uNewState) {
@@ -562,7 +579,8 @@ impl DialogHandler for DialogState {
                     }
                 }
                 if header.code == LVN_ITEMCHANGED {
-                    self.sync_checks(window);
+                    let nm = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                    self.sync_check(window, nm);
                 }
             }
         }
@@ -603,7 +621,6 @@ impl SimilarSortDialog {
             request: request.clone(),
             plan: Vec::new(),
             checks: Vec::new(),
-            filling: false,
             result: None,
             h_font: effective_font,
             dpi,
@@ -703,5 +720,16 @@ mod tests {
         assert!(!blocks_check(&plan, 1, on, off));
         assert!(!blocks_check(&plan, 1, off, off));
         assert!(!blocks_check(&plan, -1, off, on));
+    }
+
+    #[test]
+    fn only_state_image_changes_count_as_check_changes() {
+        let on = state_image(true);
+        let off = state_image(false);
+        assert!(check_changed(LVIF_STATE.0, off, on));
+        // 選択（LVIS_SELECTED = 2）だけの変化はチェックの変化ではない。
+        assert!(!check_changed(LVIF_STATE.0, off, off | 2));
+        // 状態以外の変化（テキスト等）。
+        assert!(!check_changed(LVIF_TEXT.0, off, on));
     }
 }

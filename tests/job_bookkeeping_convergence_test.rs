@@ -195,6 +195,8 @@ fn every_job_submission_path_sets_an_operation_label() {
         "src/presentation/windows/window_state/duplicate_finder_controller.rs";
     const FILTERED_DELETE: &str =
         "src/presentation/windows/window_state/file_operation_controller/filtered_delete.rs";
+    const SIMILAR_SORT: &str =
+        "src/presentation/windows/window_state/file_operation_controller/similar_sort.rs";
     const LIST_EXPORT: &str = "src/presentation/windows/window_state/list_export_controller.rs";
     const FOLDER_COMPARE: &str =
         "src/presentation/windows/window_state/folder_compare_controller.rs";
@@ -256,6 +258,9 @@ fn every_job_submission_path_sets_an_operation_label() {
         (DUPLICATE_FINDER, "submit"),
         // 条件付き削除（#2240）の確認前走査。削除そのものは確認後に `submit_confirmed_delete`。
         (FILTERED_DELETE, "handle_delete_filtered"),
+        // 似た名前のフォルダーへの自動仕分け（#1368）。プレビューで確定した行を `submit_transfer`
+        // へ渡す前に「移動」「コピー」を立てる（`submit_resolved_transfer` と同じ役）。
+        (SIMILAR_SORT, "finish_similar_sort"),
         // 一覧エクスポート（#1366）。オプションと保存先を選んだ配送先がここへ合流して投入する。
         (LIST_EXPORT, "submit"),
         // フォルダー比較マークの内容比較（#1349）。「内容が一致」を選んで組があるときだけ投入する。
