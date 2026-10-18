@@ -1955,13 +1955,21 @@ mod tests {
     /// クラウド（OAuth）向けの文言を接続型の分離で変えていないことの固定（#2720）。
     #[test]
     fn credentials_not_configured_wording_is_unchanged() {
+        // キーは `message_key()` から取り、比べるのは値だけ（期待値にキーを直書きしない）。
+        let key = AppError::CredentialsNotConfigured("Box".into()).message_key();
+        let value = |ftl: &'static str| {
+            ftl_line(ftl, key)
+                .split_once(" = ")
+                .map(|(_, v)| v)
+                .expect("`key = value` の形")
+        };
         assert_eq!(
-            ftl_line(LOCALES[0].1, "error-credentials-not-configured"),
-            "error-credentials-not-configured = {$service} の認証情報（client_id / client_secret）が登録されていません。設定ダイアログの「{$service}」で登録してください。"
+            value(LOCALES[0].1),
+            "{$service} の認証情報（client_id / client_secret）が登録されていません。設定ダイアログの「{$service}」で登録してください。"
         );
         assert_eq!(
-            ftl_line(LOCALES[1].1, "error-credentials-not-configured"),
-            "error-credentials-not-configured = {$service} credentials (client_id / client_secret) are not registered. Please register them under \"{$service}\" in the Settings dialog."
+            value(LOCALES[1].1),
+            "{$service} credentials (client_id / client_secret) are not registered. Please register them under \"{$service}\" in the Settings dialog."
         );
     }
 
