@@ -404,6 +404,56 @@ fn output_file_matches_render_result() {
     assert_eq!(actual, expected);
 }
 
+/// ファイルの作成を拒む ACL のフォルダーへ書き出すと、専用の文言（`WriteAccessDenied`）で
+/// 止まる（#2725）。拒否は一時ファイルの作成で出るが、`tempfile` はその os error を
+/// `PathError` で包むので、コードで判定する `admin_required_or` では入出力エラーのまま
+/// だった。宛先には何も残らない。
+#[test]
+fn access_denied_on_creating_the_temp_file_is_reported_as_write_access_denied() {
+    /// 拒否 ACE を外してから tempdir を消させる（`create_links_tests::DenyAceGuard` と同じ）。
+    struct DenyAceGuard<'a> {
+        dir: &'a std::path::Path,
+        sid: &'static str,
+    }
+    impl Drop for DenyAceGuard<'_> {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("icacls")
+                .args([
+                    &*self.dir.to_string_lossy(),
+                    "/remove:d",
+                    &format!("*{}", self.sid),
+                ])
+                .output();
+        }
+    }
+
+    let sid = crate::infrastructure::user_sid::current_user_sid().expect("ユーザー SID");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let protected = dir.path().join("protected");
+    std::fs::create_dir(&protected).unwrap();
+    let _guard = DenyAceGuard {
+        dir: &protected,
+        sid,
+    };
+    let out = std::process::Command::new("icacls")
+        .args([&*protected.to_string_lossy(), "/deny", &format!("*{sid}:(WD)")])
+        .output()
+        .expect("icacls の起動に失敗");
+    assert!(out.status.success(), "icacls /deny が失敗した");
+
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let targets = vec![target_for(&fs, file_item("top.txt", 1, 0))];
+    let dest = protected.join("out.csv");
+    let outcome = Arc::new(Mutex::new(ExportOutcome::default()));
+    let job = export_job(targets, dest.clone(), &outcome, false);
+
+    match run(&job, &AtomicBool::new(false)) {
+        Err(AppError::WriteAccessDenied(p)) => assert_eq!(p, dest.display().to_string()),
+        other => panic!("WriteAccessDenied(dest) で止まること: {other:?}"),
+    }
+    assert!(!dest.exists(), "宛先には何も残らない");
+}
+
 /// 完了経路は `GenericNoRefresh`（走査して新しい 1 ファイルを作るだけで既存の実体は変えない
 /// ので、再列挙する理由が無い）。
 #[test]
