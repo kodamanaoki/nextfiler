@@ -1419,6 +1419,20 @@ impl MainWindowActions {
                     } else {
                         builder.add_disabled_item(menu::IDM_CLIPBOARD_PASTE, &paste_label)
                     };
+                    // クリップボード履歴から貼り付け（#1433）。同じく可否はレジストリの判定を引く。
+                    let history_label = crate::fl!("menu-clipboard-paste-history");
+                    let builder = if crate::presentation::command_registry::enabled(
+                        menu::IDM_CLIPBOARD_PASTE_HISTORY,
+                        &ctx,
+                    ) {
+                        builder.add_icon_item(
+                            menu::IDM_CLIPBOARD_PASTE_HISTORY,
+                            &history_label,
+                            glyph::PASTE,
+                        )
+                    } else {
+                        builder.add_disabled_item(menu::IDM_CLIPBOARD_PASTE_HISTORY, &history_label)
+                    };
                     // ターミナルをここで開く（#877）。Explorer の余白右クリックと同じ位置づけ。
                     // 開けるのはローカルのカレントだけなので、それ以外では項目ごと出さない
                     // （ショートカット作成と同じ扱い。判定も同じ 1 か所を共有する）。

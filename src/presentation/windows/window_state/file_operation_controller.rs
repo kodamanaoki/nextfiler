@@ -152,6 +152,17 @@ pub(super) fn paste_name_format(state: &WindowState) -> Option<String> {
         .map(str::to_string)
 }
 
+/// クリップボード履歴（#1433）の保持世代数。設定が読めなければ既定。
+pub(super) fn clipboard_history_size(state: &WindowState) -> usize {
+    state
+        .services
+        .config_repository
+        .as_ref()
+        .map(|repo| repo.load())
+        .unwrap_or_default()
+        .clipboard_history_size()
+}
+
 pub struct FileOperationController;
 
 impl FileOperationController {
@@ -429,7 +440,7 @@ impl FileOperationController {
             && result.is_ok()
             && operations::paste_move_completed(pending.top_level, transfer_undo.as_ref())
         {
-            Self::finish_paste_move(state, &pending.data);
+            Self::finish_paste_move(state, &pending.data, &pending.paths);
         }
 
         // 他アプリの仮想ファイルの貼り付け（#874）で使った一時ディレクトリを片付ける。転送の
@@ -5773,6 +5784,7 @@ mod tests {
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
                 paste_name_format: None,
+                clipboard_history_size: None,
                 unattended: Some(UnattendedPolicy::Skip.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
@@ -6120,6 +6132,7 @@ mod tests {
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
                 paste_name_format: None,
+                clipboard_history_size: None,
                 unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
@@ -6159,6 +6172,7 @@ mod tests {
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
                 paste_name_format: None,
+                clipboard_history_size: None,
                 unattended: None,
                 timestamp_tolerance_secs: Some(0),
                 virtual_trash_days: None,

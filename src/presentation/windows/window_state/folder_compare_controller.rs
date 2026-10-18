@@ -487,6 +487,7 @@ mod tests {
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
                 paste_name_format: None,
+                clipboard_history_size: None,
                 unattended: None,
                 timestamp_tolerance_secs: secs,
                 virtual_trash_days: None,

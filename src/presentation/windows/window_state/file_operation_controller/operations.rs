@@ -19,6 +19,7 @@ use crate::presentation::components::specs::{
     DragStartPlan, DropDestination, DropEffectKind, DropMenuItems, PendingDrop,
 };
 use crate::presentation::dialogs::file_operation_dialog::{CompressChoice, TransferVerifyRow};
+use crate::presentation::itemviews::clipboard::history::{HistoryPayload, VirtualHistorySource};
 use crate::presentation::itemviews::clipboard::path_text::{
     PathFormat, PathFormatter, PathTextKind, SelectedEntry,
 };
@@ -6272,27 +6273,7 @@ impl FileOperationController {
         }
 
         if let Some(paths) = Self::drag_source_local_paths(state) {
-            // 直前のカット表示は必ず解除する（別の集合をコピー / 切り取りするため）。解除で表示が
-            // 変わったかを覚えておき、コピー時でも再描画が要るなら描き直す。
-            let had_prev_cut = state.ui.clipboard.clear_cut();
-
-            if !clipboard::set_clipboard_paths(&paths, cut) {
-                Self::warn_clipboard_set_failed(state, had_prev_cut);
-                return;
-            }
-
-            // OleSetClipboard 成功直後にシーケンス番号を記録する（自分の投入後の値）。終了時の
-            // フラッシュ可否（`flush_if_owned`）と薄表示の解除判定の両方がこの番号を見る。
-            if cut {
-                state.ui.clipboard.mark_cut(&paths);
-                Self::invalidate_all_list_views(state);
-            } else {
-                state.ui.clipboard.mark_copy();
-                if had_prev_cut {
-                    // コピーでも、以前のカット表示は解除したので描き直す。
-                    Self::invalidate_all_list_views(state);
-                }
-            }
+            Self::place_on_clipboard(state, window, HistoryPayload::Local { paths, cut });
             return;
         }
 
@@ -6305,8 +6286,7 @@ impl FileOperationController {
             return;
         }
 
-        let Some((src_fs, entries, items)) = Self::drag_source_virtual_entries(state, window)
-        else {
+        let Some((src_fs, top)) = Self::selected_virtual_source(state) else {
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(crate::fl!(
                     "toast-clipboard-copy-unsupported"
@@ -6315,11 +6295,10 @@ impl FileOperationController {
             return;
         };
 
-        let had_prev_cut = state.ui.clipboard.clear_cut();
-        if !clipboard::set_clipboard_virtual(src_fs.clone(), entries) {
-            Self::warn_clipboard_set_failed(state, had_prev_cut);
-            return;
-        }
+        let items: Vec<(PathBuf, String)> = top
+            .iter()
+            .map(|e| (e.path.clone(), e.name.clone()))
+            .collect();
         // 自インスタンス内で貼り付けたときに遅延レンダリングを経由せず既存のクロス FS 転送へ
         // 合流できるよう、投入時点のソース（FS と top-level 項目）を記録する。タグ追従
         // （#1319）の出所キーは境界パスからは組めないので、**コピーした時点で**確定させた
@@ -6331,13 +6310,77 @@ impl FileOperationController {
                 .iter()
                 .map(|(p, n)| (p.as_path(), n.as_str(), &src_fs, p.clone())),
         );
+        Self::place_on_clipboard(
+            state,
+            window,
+            HistoryPayload::Virtual(VirtualHistorySource {
+                source: clipboard::VirtualClipboardSource {
+                    fs: src_fs,
+                    items,
+                    tag_keys,
+                },
+                top,
+            }),
+        );
+    }
+
+    /// 自前の中身を OS クリップボードへ載せる合流点（#872 / #874 / #1433）。成功で `true`。
+    ///
+    /// 「クリップボードへコピー / 切り取り」と「クリップボード履歴から貼り付け」の載せ直しの
+    /// 両方がここを通る。載せる・投入の記録（`mark_*`）・薄表示の付け外し・履歴への記録を
+    /// 1 か所にまとめてあるので、どちらから載せても終了時の flush・貼り付けの経路選び・
+    /// 履歴の並びが同じになる。
+    ///
+    /// 仮想データの記述子集合（`EntrySet`）は毎回ここで上位項目から作る。履歴から載せ直すとき、
+    /// 前回の集合はクリップボードが置き換わった時点で収集を打ち切られている。
+    fn place_on_clipboard(state: &mut WindowState, window: HWND, payload: HistoryPayload) -> bool {
+        use crate::presentation::itemviews::clipboard;
+
+        // 直前のカット表示は必ず解除する（別の集合をコピー / 切り取りするため）。解除で表示が
+        // 変わったかを覚えておき、コピー時でも再描画が要るなら描き直す。
+        let had_prev_cut = state.ui.clipboard.clear_cut();
+        let placed = match &payload {
+            HistoryPayload::Local { paths, cut } => clipboard::set_clipboard_paths(paths, *cut),
+            HistoryPayload::Virtual(v) => {
+                let entries = Self::entry_set_for(&v.source.fs, v.top.clone(), window);
+                clipboard::set_clipboard_virtual(v.source.fs.clone(), entries)
+            }
+        };
+        if !placed {
+            Self::warn_clipboard_set_failed(state, had_prev_cut);
+            return false;
+        }
+
+        // OleSetClipboard 成功直後にシーケンス番号を記録する（自分の投入後の値）。終了時の
+        // フラッシュ可否（`flush_if_owned`）と薄表示の解除判定の両方がこの番号を見る。
+        match &payload {
+            HistoryPayload::Local { paths, cut: true } => {
+                state.ui.clipboard.mark_cut(paths);
+                Self::invalidate_all_list_views(state);
+            }
+            HistoryPayload::Local { cut: false, .. } => {
+                state.ui.clipboard.mark_copy();
+            }
+            HistoryPayload::Virtual(v) => {
+                let source = v.source.clone();
+                state
+                    .ui
+                    .clipboard
+                    .mark_virtual_copy(source.fs, source.items, source.tag_keys);
+            }
+        }
+        if had_prev_cut && !payload.is_cut() {
+            // コピーでも、以前のカット表示は解除したので描き直す。
+            Self::invalidate_all_list_views(state);
+        }
+
+        let limit = super::clipboard_history_size(state);
         state
             .ui
             .clipboard
-            .mark_virtual_copy(src_fs, items, tag_keys);
-        if had_prev_cut {
-            Self::invalidate_all_list_views(state);
-        }
+            .history_mut()
+            .push(payload, chrono::Local::now(), limit);
+        true
     }
 
     /// クリップボード投入に失敗したときの警告トーストと、解除済みカット表示の描き直し（#872）。
@@ -6580,13 +6623,68 @@ impl FileOperationController {
     /// 仕組み——3 経路の振り分け・可否判定・move の完了申告——の説明もそちら）。宛先違いの
     /// [`handle_paste_into_folder`](Self::handle_paste_into_folder)（#1501）と同じ実装を通す。
     pub fn handle_clipboard_paste(state: &mut WindowState, window: HWND) {
+        let dest = Self::current_paste_dest(state);
+        Self::paste_to(state, window, dest);
+    }
+
+    /// アクティブペインのカレント（貼り付けの既定の宛先）。
+    fn current_paste_dest(state: &WindowState) -> PasteDest {
         let active_idx = state.ui.pane_manager.active_pane_index();
         let pane = &state.ui.pane_manager.panes[active_idx];
-        let dest = PasteDest {
+        PasteDest {
             dest: pane.get_current_path().clone(),
             fs: pane.get_current_fs(),
+        }
+    }
+
+    /// クリップボード履歴（#1433）の世代 `id` をクリップボードへ載せ直し、アクティブペインの
+    /// カレントへ貼り付ける。
+    ///
+    /// 載せ直しは「クリップボードへコピー / 切り取り」と同じ合流点
+    /// （[`place_on_clipboard`](Self::place_on_clipboard)）、貼り付けは
+    /// [`handle_clipboard_paste`](Self::handle_clipboard_paste) と同じ [`paste_to`](Self::paste_to)
+    /// を通る。だから切り取りの世代は move になって完了を申告し、仮想データの世代は自前の効率経路に
+    /// 入り、選んだ世代は履歴の先頭へ移る。選んだ世代はクリップボードの中身として残る（Explorer
+    /// へも貼れる）。
+    ///
+    /// 宛先が書き込めないなら**載せ直す前に**断る——貼れない場所で選んだだけでクリップボードの
+    /// 中身が入れ替わるのは、利用者が頼んでいない副作用になる。世代が既に無い（ポップアップを
+    /// 開いている間に追い出された・切り取りが消費された）ときは何もしない。
+    pub fn paste_from_history(state: &mut WindowState, window: HWND, id: u64) {
+        let Some((payload, dest)) = Self::history_paste_plan(state, id) else {
+            return;
         };
+        if !Self::place_on_clipboard(state, window, payload) {
+            return;
+        }
         Self::paste_to(state, window, dest);
+    }
+
+    /// 履歴から貼る世代と宛先を決める（[`paste_from_history`](Self::paste_from_history) の前段）。
+    /// **クリップボードには触れない**——ここで `None` なら載せ直さずに終わる。
+    ///
+    /// 合成ビュー（検索結果・タグ集約）を書き込み可否より先に見る（`real_dest_or_warn`）。検索結果
+    /// の FS は `as_writable()` が基底 FS へ委譲して真を返すので、書き込み可否だけでは載せ直した
+    /// 後の最後の砦（`submit_clipboard_paste`）まで素通りし、断る前にクリップボードが入れ替わる。
+    fn history_paste_plan(state: &mut WindowState, id: u64) -> Option<(HistoryPayload, PasteDest)> {
+        let Some(payload) = state
+            .ui
+            .clipboard
+            .history()
+            .get(id)
+            .map(|e| e.payload.clone())
+        else {
+            log::info!(
+                "クリップボード履歴: 選んだ世代（id {id}）が既に無いので貼り付けを取りやめた"
+            );
+            return None;
+        };
+        let dest = Self::current_paste_dest(state);
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        if !Self::real_dest_or_warn(state, active_idx, &dest.fs) {
+            return None;
+        }
+        Some((payload, dest))
     }
 
     /// Windows クリップボードのファイルを、一覧で選んでいる**サブフォルダーの中へ**貼り付ける
@@ -6853,8 +6951,10 @@ impl FileOperationController {
         // move の Undo 戻し先は元の親。複数親を含むときは一意に定まらないため `None`
         // （外部ドロップと同じ扱いで、その move は非可逆として記録される）。
         let undo_src_dir = common_parent(&paths);
-        // 完了申告の判定に使うトップレベル項目数（`paths` はこの後 submit へ移動する）。
+        // 完了申告の判定に使うトップレベル項目と、その数（`paths` はこの後 submit へ移動する）。
+        // 項目は完了時に同じ集合の切り取り世代を履歴から消すのに使う（#1433）。
         let top_level = paths.len();
+        let moved_paths = if is_move { paths.clone() } else { Vec::new() };
         let src_fs = state.services.file_system.clone();
         // `CF_HDROP` はローカル物理パス。一覧を経由しないので項目パス自身がロケーション。
         // 出所は単一 FS（#2073）。**`paths` / `names` を move する前に組む。**
@@ -6884,7 +6984,11 @@ impl FileOperationController {
             undo_src_dir,
             tag_keys,
             PasteFollowUp {
-                declare_move: is_move.then_some(PendingPasteMove { data, top_level }),
+                declare_move: is_move.then_some(PendingPasteMove {
+                    data,
+                    top_level,
+                    paths: moved_paths,
+                }),
                 temp_dir: None,
             },
         );
@@ -7099,14 +7203,19 @@ impl FileOperationController {
     /// オブジェクトに対しては成功）、`OleFlushClipboard` 済みの静的データが載っている場合は
     /// 失敗する。後者は元アプリが既に居らず伝える相手が存在しないケースなので、失敗しても
     /// 実害はない（薄表示の解除だけを行う）。
+    ///
+    /// 移動し終えた集合（`paths`）の切り取り世代はクリップボード履歴から消す（#1433）。元の
+    /// 場所はもう無いので、残すと選んでも「見つからない」で失敗するだけの行になる。
     pub(in crate::presentation::windows::window_state) fn finish_paste_move(
         state: &mut WindowState,
         data: &windows::Win32::System::Com::IDataObject,
+        paths: &[PathBuf],
     ) {
         crate::presentation::itemviews::clipboard::set_performed_drop_effect(
             data,
             windows::Win32::System::Ole::DROPEFFECT_MOVE,
         );
+        state.ui.clipboard.history_mut().consume_cut(paths);
         if state.ui.clipboard.clear_cut() {
             Self::invalidate_all_list_views(state);
         }
@@ -7148,9 +7257,25 @@ impl FileOperationController {
         std::sync::Arc<crate::presentation::itemviews::virtual_data_object::collect::EntrySet>,
         Vec<(PathBuf, String)>,
     )> {
-        use crate::domain::FileType;
-        use crate::presentation::itemviews::virtual_data_object::collect::EntrySet;
+        let (src_fs, top) = Self::selected_virtual_source(state)?;
+        // 外部 move 完了時の元削除対象（top-level）として呼び出し側へ返す。
+        let items = top
+            .iter()
+            .map(|e| (e.path.clone(), e.name.clone()))
+            .collect();
+        let entries = Self::entry_set_for(&src_fs, top, main_hwnd);
+        Some((src_fs, entries, items))
+    }
 
+    /// 非ローカル（クラウド／アーカイブ）の選択を、遅延レンダリングの上位項目として返す
+    /// （[`drag_source_virtual_entries`](Self::drag_source_virtual_entries) の前半）。選択が
+    /// ローカル・Shell 一覧・ごみ箱・空なら `None`。FS へは問い合わせない（#1521）。
+    fn selected_virtual_source(
+        state: &WindowState,
+    ) -> Option<(
+        std::sync::Arc<dyn crate::domain::FileSystem>,
+        Vec<crate::presentation::itemviews::virtual_data_object::collect::SourceItem>,
+    )> {
         let active_index = state.ui.pane_manager.active_pane_index();
         let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
         if is_same_filesystem(src_fs.as_ref(), state.services.file_system.as_ref()) {
@@ -7166,17 +7291,25 @@ impl FileOperationController {
         if top.is_empty() {
             return None;
         }
-        // 外部 move 完了時の元削除対象（top-level）として呼び出し側へ返す。
-        let items = top
-            .iter()
-            .map(|e| (e.path.clone(), e.name.clone()))
-            .collect();
+        Some((src_fs, top))
+    }
+
+    /// 上位項目から遅延レンダリングの記述子集合を作る（#1521）。
+    fn entry_set_for(
+        src_fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
+        top: Vec<crate::presentation::itemviews::virtual_data_object::collect::SourceItem>,
+        main_hwnd: HWND,
+    ) -> std::sync::Arc<crate::presentation::itemviews::virtual_data_object::collect::EntrySet>
+    {
+        use crate::domain::FileType;
+        use crate::presentation::itemviews::virtual_data_object::collect::EntrySet;
+
         // 種別が確定しているファイルだけの選択なら、収集は要らない（往復ゼロでその場で確定する）。
         // 1 件でもフォルダー／曖昧な種別が混ざれば背景スレッドへ出す。
         let files_only = top
             .iter()
             .all(|e| matches!(e.file_type, FileType::File | FileType::Archive));
-        let entries = if files_only {
+        if files_only {
             // 記述子の組み立ては**収集経路と同じ 1 本**を通す（`into_entry`）。ここで
             // フィールドを直に埋めると、変換して書き出す項目（#1874）の名前とサイズの扱いが
             // 片方の経路にだけ入る——ファイルだけの選択（この腕）とフォルダー混じりの選択とで
@@ -7188,8 +7321,7 @@ impl FileOperationController {
             )
         } else {
             EntrySet::spawn(src_fs.clone(), top, Some(main_hwnd.0 as isize))
-        };
-        Some((src_fs, entries, items))
+        }
     }
 
     /// 選択項目を収集の入力（相対名＝表示名）へ変換する。
@@ -19297,5 +19429,142 @@ mod dest_input_tests {
             AppError::LocationAliasNotFound("nosuch".into()).message_key(),
             "error-location-alias-not-found-root-hint"
         );
+    }
+}
+
+/// クリップボード履歴（#1433）から貼る経路の判定と、move 完了での切り取り世代の消費。
+#[cfg(test)]
+mod clipboard_history_tests {
+    use super::*;
+
+    /// 履歴に 1 世代（ローカルのコピー）を積み、その id を返す。
+    fn push_local_history(state: &mut WindowState, path: &str, cut: bool) -> u64 {
+        state
+            .ui
+            .clipboard
+            .history_mut()
+            .push(
+                HistoryPayload::Local {
+                    paths: vec![PathBuf::from(path)],
+                    cut,
+                },
+                chrono::Local::now(),
+                15,
+            )
+            .expect("上限 15 なら記録される")
+    }
+
+    /// 履歴から貼る世代は、書き込めない場所・合成ビューでは**載せ直す前に**断る（#1433）。
+    ///
+    /// **落ちる条件**: 前段が書き込み可否（`writable_or_warn`）しか見ない——検索結果の FS は
+    /// `as_writable()` が基底 FS へ委譲して真を返すので、`search://` で計画が通り、断る前に
+    /// クリップボードが選んだ世代へ入れ替わる。対照の物理フォルダーは通ること。
+    #[test]
+    fn history_paste_is_refused_before_touching_the_clipboard_where_it_cannot_land() {
+        use crate::domain::virtual_path::SearchQuery;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::{MockFileSystem, MockReadOnlyFs};
+        use std::sync::Arc;
+
+        // 対照: ローカルの物理フォルダーなら世代と宛先が決まる。
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\work")));
+        let id = push_local_history(&mut state, r"C:\src\a.txt", false);
+        let (payload, dest) = FileOperationController::history_paste_plan(&mut state, id)
+            .expect("物理フォルダーは通る");
+        assert!(!payload.is_cut());
+        assert_eq!(
+            dest.dest,
+            VirtualPath::from_physical(PathBuf::from(r"C:\work"))
+        );
+
+        // 検索結果（合成ビュー）。
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Search {
+                base: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\work"))),
+                query: Box::new(SearchQuery::new("a")),
+            });
+        let id = push_local_history(&mut state, r"C:\src\a.txt", false);
+        assert!(
+            FileOperationController::history_paste_plan(&mut state, id).is_none(),
+            "検索結果では載せ直さない"
+        );
+
+        // 読み取り専用の FS（書庫の中など）。
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_fs_for_test(Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![]))));
+        let id = push_local_history(&mut state, r"C:\src\a.txt", false);
+        assert!(
+            FileOperationController::history_paste_plan(&mut state, id).is_none(),
+            "読み取り専用の場所では載せ直さない"
+        );
+    }
+
+    /// ポップアップを開いている間に追い出された世代の id では何もしない（#1433）。
+    ///
+    /// **落ちる条件**: 行を並び順の index で持ち越す・id を使い回す——追い出しの後に、表示した行
+    /// とは別の世代を貼る。
+    #[test]
+    fn history_paste_does_nothing_for_an_evicted_generation() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\work")));
+        let shown = push_local_history(&mut state, r"C:\src\a.txt", false);
+        // 開いている間に、上限 1 で別の世代が載って `shown` が追い出された。
+        state.ui.clipboard.history_mut().push(
+            HistoryPayload::Local {
+                paths: vec![PathBuf::from(r"C:\src\b.txt")],
+                cut: false,
+            },
+            chrono::Local::now(),
+            1,
+        );
+        assert!(FileOperationController::history_paste_plan(&mut state, shown).is_none());
+    }
+
+    /// 貼り付けの move が完了したら、同じ集合の切り取り世代を履歴から消す（#1433）。
+    ///
+    /// **落ちる条件**: 完了処理（`finish_paste_move`）が `consume_cut` を呼ばない、または投入時の
+    /// 項目（`PendingPasteMove::paths`）でなく別の集合を渡す——移動済みの場所を指す行が残り、
+    /// 選ぶと「見つからない」で失敗する。別の集合の切り取り世代は残ること。
+    #[test]
+    fn a_completed_paste_move_consumes_the_matching_cut_generation() {
+        use crate::presentation::itemviews::shell_binding::tests::HdropDataObject;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use windows::Win32::System::Com::IDataObject;
+
+        let mut state = create_test_state();
+        let other = push_local_history(&mut state, r"C:\src\other.txt", true);
+        let moved = push_local_history(&mut state, r"C:\src\a.txt", true);
+        let data: IDataObject = HdropDataObject {
+            paths: Some(vec![r"C:\src\a.txt".into()]),
+        }
+        .into();
+
+        FileOperationController::finish_paste_move(
+            &mut state,
+            &data,
+            &[PathBuf::from(r"C:\src\a.txt")],
+        );
+
+        let history = state.ui.clipboard.history();
+        assert!(
+            history.get(moved).is_none(),
+            "移動し終えた切り取り世代は消える"
+        );
+        assert!(history.get(other).is_some(), "別の集合の切り取り世代は残る");
     }
 }

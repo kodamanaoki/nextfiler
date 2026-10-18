@@ -160,6 +160,17 @@ dispatch_commands! {
     menu::IDM_PASTE_INTO_FOLDER => {
         FileOperationController::handle_paste_into_folder(state, window);
     }
+    // クリップボード履歴から貼り付け（#1433）。一覧ポップアップを投函し、選んだ世代を載せ直して
+    // 貼り付ける。**開くのは投函してから**（#1725）。
+    menu::IDM_CLIPBOARD_PASTE_HISTORY => {
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, PopupMenuKind, post_app_message,
+        };
+        post_app_message(
+            window,
+            AppMessage::ShowPopupMenu(PopupMenuKind::ClipboardHistory),
+        );
+    }
 
     // ファイル一括作成（#2678）。ダイアログを投函し、配送先（`BulkCreateController::open`）が
     // ジョブへつなぐ（チェックサムファイルの作成と同型）。

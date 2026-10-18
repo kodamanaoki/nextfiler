@@ -299,6 +299,7 @@ menu-copy-path-short = Copy 8.3 Short Form(&8)
 menu-copy-dir-tree = Copy Folder Structure (Relative)(&D)
 menu-clipboard-paste = Paste from Clipboard(&V)
 menu-paste-into-folder = Paste into Selected Folder(&J)
+menu-clipboard-paste-history = Paste from Clipboard History(&9)...
 menu-lift-contents = Lift Folder Contents(&L)
 menu-edit-restore = Restore(&U)
 menu-edit-restore-all = Restore All(&L)
@@ -505,6 +506,14 @@ cascade-dest-here = This Folder
 cascade-dest-loading = Loading…
 cascade-dest-error = Could not read subfolders
 nav-history-truncated = {$count} more not shown
+clipboard-history-items = { $others ->
+    [0] {$name}
+   *[other] {$name} and {$others} more
+}
+clipboard-history-kind-copy = Copy
+clipboard-history-kind-cut = Cut
+clipboard-history-row = {$time}  {$items} ({$kind})
+clipboard-history-empty = No clipboard history
 search-result-name = Search: {$term}
 flatten-result-name = With subfolders: {$name}
 # Tab / breadcrumb name for a tag aggregate view (tag://{id}, #1318).
@@ -592,6 +601,7 @@ cmd-copy-path-short = Copy 8.3 Short Form
 cmd-copy-dir-tree = Copy Folder Structure (Relative Paths)
 cmd-clipboard-paste = Paste from Clipboard
 cmd-paste-into-folder = Paste into Selected Folder
+cmd-clipboard-paste-history = Paste from Clipboard History
 cmd-edit-delete = Delete
 cmd-edit-delete-permanent = Delete Permanently
 cmd-edit-rename = Rename

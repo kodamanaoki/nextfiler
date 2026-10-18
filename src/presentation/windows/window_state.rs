@@ -7,6 +7,7 @@ pub mod archive_password_controller;
 pub mod bulk_create_controller;
 pub mod cascade_dest_menu;
 pub mod checksum_controller;
+pub mod clipboard_history_popup;
 pub mod closed_tabs;
 pub mod command_sequence_controller;
 pub mod dialog_path_completion;

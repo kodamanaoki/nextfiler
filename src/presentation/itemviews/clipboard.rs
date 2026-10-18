@@ -33,6 +33,7 @@
 //! [`ClipboardState::own_virtual_source`] の記録から直接クロス FS 転送へ合流する。
 
 pub mod file_group;
+pub mod history;
 pub mod path_text;
 
 use std::collections::HashSet;
@@ -615,6 +616,9 @@ pub struct ClipboardState {
     /// 有効なのは `own_seq` が現在値と一致する間だけで、参照は
     /// [`own_virtual_source`](Self::own_virtual_source) を通す。
     virtual_source: Option<VirtualClipboardSource>,
+    /// 自前で載せた中身の履歴（#1433）。記録は投入の合流点
+    /// （`FileOperationController::place_on_clipboard`）だけが行う。
+    history: history::ClipboardHistory,
 }
 
 /// 自前でクリップボードへ載せた仮想データ（#874）の元ソース。
@@ -649,6 +653,16 @@ impl ClipboardState {
         CutDecorator {
             paths: self.paths.clone(),
         }
+    }
+
+    /// クリップボード履歴（#1433）。
+    pub fn history(&self) -> &history::ClipboardHistory {
+        &self.history
+    }
+
+    /// クリップボード履歴（#1433）への書き込み。
+    pub fn history_mut(&mut self) -> &mut history::ClipboardHistory {
+        &mut self.history
     }
 
     /// カット薄表示中の項目があるか。

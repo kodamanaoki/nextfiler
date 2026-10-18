@@ -300,6 +300,7 @@ menu-copy-path-short = 8.3 形式のコピー(&8)
 menu-copy-dir-tree = フォルダー構造（相対パス）(&D)
 menu-clipboard-paste = クリップボードから貼り付け(&V)
 menu-paste-into-folder = 選択フォルダーへ貼り付け(&J)
+menu-clipboard-paste-history = クリップボード履歴から貼り付け(&9)...
 menu-lift-contents = フォルダーの中身を引き上げ(&L)
 menu-edit-restore = 元に戻す(&U)
 menu-edit-restore-all = すべて元に戻す(&L)
@@ -504,6 +505,14 @@ cascade-dest-here = このフォルダーへ
 cascade-dest-loading = 読み込み中…
 cascade-dest-error = サブフォルダーを読み込めませんでした
 nav-history-truncated = 他 {$count} 件は表示していません
+clipboard-history-items = { $others ->
+    [0] {$name}
+   *[other] {$name} ほか {$others} 件
+}
+clipboard-history-kind-copy = コピー
+clipboard-history-kind-cut = 切り取り
+clipboard-history-row = {$time}  {$items}（{$kind}）
+clipboard-history-empty = クリップボード履歴はありません
 search-result-name = 検索: {$term}
 flatten-result-name = サブフォルダーを含む: {$name}
 # タグ集約ビュー（tag://{id}, #1318）のタブ名／パンくず表示。
@@ -591,6 +600,7 @@ cmd-copy-path-short = 8.3 形式のコピー
 cmd-copy-dir-tree = フォルダー構造のコピー（相対パス）
 cmd-clipboard-paste = クリップボードから貼り付け
 cmd-paste-into-folder = 選択フォルダーへ貼り付け
+cmd-clipboard-paste-history = クリップボード履歴から貼り付け
 cmd-edit-delete = 削除
 cmd-edit-delete-permanent = 完全に削除
 cmd-edit-rename = 名前の変更

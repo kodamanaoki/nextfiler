@@ -213,7 +213,7 @@ pub(crate) unsafe fn shell_ui_object_of<T: Interface>(paths: &[PathBuf]) -> Opti
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::mem::ManuallyDrop;
     use windows::Win32::Foundation::{
@@ -359,10 +359,10 @@ mod tests {
 
     /// `CF_HDROP` を供給するテスト用データオブジェクト。`paths` が `None` なら `CF_HDROP` を持たない
     /// ドラッグ（テキスト等）を模す。`GetData` は規約どおり呼び出しごとに新しい `HGLOBAL` を返し、
-    /// 所有権は受領側（`ReleaseStgMedium`）へ渡す。
+    /// 所有権は受領側（`ReleaseStgMedium`）へ渡す。貼り付けの完了処理のテスト（#1433）も使う。
     #[implement(IDataObject)]
-    struct HdropDataObject {
-        paths: Option<Vec<String>>,
+    pub(crate) struct HdropDataObject {
+        pub(crate) paths: Option<Vec<String>>,
     }
 
     impl IDataObject_Impl for HdropDataObject_Impl {

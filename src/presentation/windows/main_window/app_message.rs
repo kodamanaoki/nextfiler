@@ -873,6 +873,8 @@ pub enum PopupMenuKind {
     TagQuickAssign,
     /// ナビゲーション履歴の一覧（#1389）。
     NavHistory,
+    /// クリップボード履歴の一覧（#1433）。選ぶとその世代を載せ直してカレントへ貼り付ける。
+    ClipboardHistory,
     /// 即時フィルターのプリセット（#1356）。組み込みの固定候補なので値で運ぶものは無い
     /// （日付は開いた時点で解決する）。
     FilterPreset,

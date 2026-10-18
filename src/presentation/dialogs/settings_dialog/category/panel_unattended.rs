@@ -296,6 +296,7 @@ mod tests {
             attention_flash_taskbar: None,
             attention_restore_minimized: None,
             paste_name_format: None,
+            clipboard_history_size: None,
             unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
             timestamp_tolerance_secs: None,
             virtual_trash_days: None,
