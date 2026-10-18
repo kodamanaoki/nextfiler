@@ -440,6 +440,9 @@ ID が変わらないため、`delete_items` は `trash == src` の `TrashedItem
 **履歴は塞がない**——`restore_trashed` は項目別の実績（`TrashRestoreOutcome`）を返し、戻せた分は
 Redo へ移し、確かに無い分（untrash の 404＝`PathNotFound`）は記録から外す（`split_trash_restore_undo`、
 `HistoryOutcome::Reduced`）。一時的な失敗・キャンセルで未処理の項目は Undo 側に残して再試行できる。
+Redo（再びごみ箱へ）も同じく分ける——送れた項目は Undo 側へ、送れなかった項目は Redo 側に残す
+（`split_trash_delete_redo`。全体を Redo へ戻すと、ごみ箱にある項目がどの記録にも載らず、直後の `Z` が
+一つ前の無関係な操作を取り消す）。
 
 フォルダー同期（#940）は 1 ジョブ（`SyncApplyJob`）の中でコピーと削除が混在するため、逆操作を
 1 つの Undo エントリで表せない（コピーを消して削除を戻す、を 1 手で正しくやる手段が無い）。

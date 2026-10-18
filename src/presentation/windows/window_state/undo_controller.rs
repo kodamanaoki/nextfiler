@@ -2165,6 +2165,23 @@ fn split_history_outcome(
     {
         return split_trash_restore_undo(entry, info);
     }
+    // その Redo（もう一度ごみ箱へ送る, #2712）も分ける。シェルのごみ箱と違い、Redo で
+    // 送り直した項目は次の `Z` で戻せる——全体を Redo 側へ戻すと、送れた項目がどの記録にも
+    // 載らず、直後の `Z` が一つ前の無関係な操作を取り消す。
+    if let (
+        false,
+        OperationRecord::Delete {
+            virtual_trash: None,
+            fs,
+            ..
+        },
+        Some(info),
+    ) = (undo, &entry.record, info)
+        && fs.as_shell_actionable().is_none()
+        && restores_deleted_items(fs)
+    {
+        return split_trash_delete_redo(entry, info);
+    }
     if success {
         return HistoryOutcome::Whole;
     }
@@ -2568,6 +2585,61 @@ fn split_trash_restore_undo(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hi
     match (done, rest) {
         (Some(done), Some(rest)) => HistoryOutcome::Partial { done, rest },
         _ => HistoryOutcome::Unchanged,
+    }
+}
+
+/// サーバー側ごみ箱へ送る Delete（Google Drive, #2712）の Redo の完了で、記録をどう動かすか。
+///
+/// 削除ジョブは途中で失敗・キャンセルしても、送れた項目を実績 `info.items` の左（投入した
+/// パスのまま）に載せる。送れた分を `done`（Undo 側へ。`rebuild_redo_record` がその分の
+/// `trash_paths` を実績から作り直す）、残りを `rest`（Redo 側に残す）へ分ける。成功なら全件が
+/// 載って `Whole`。何も送れなければ `Unchanged`。
+///
+/// タグの変更は `rest` 側に元のまま載せ、`done` 側は空（[`split_trash_restore_undo`] と同じ扱い）。
+fn split_trash_delete_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutcome {
+    let OperationRecord::Delete {
+        fs,
+        paths,
+        names,
+        virtual_trash: None,
+        ..
+    } = &entry.record
+    else {
+        return HistoryOutcome::Unchanged;
+    };
+    if paths.len() != names.len() {
+        return HistoryOutcome::Unchanged;
+    }
+    let trashed: std::collections::HashSet<&Path> =
+        info.items.iter().map(|(src, _)| src.as_path()).collect();
+    let is_done: Vec<bool> = paths
+        .iter()
+        .map(|p| trashed.contains(p.as_path()))
+        .collect();
+    if let Some(outcome) = whole_or_unchanged(&is_done) {
+        return outcome;
+    }
+    let (done_paths, rest_paths) = partition_by(paths, &is_done);
+    let (done_names, rest_names) = partition_by(names, &is_done);
+    // `trash_paths` は Undo の材料で、Redo 側に残す記録では使わない（次の Redo で取り直す）。
+    // Undo 側へ移す記録は `to_undo` が実績から作り直すので、ここでは元パスを仮に置く。
+    let part = |paths: Vec<PathBuf>, names: Vec<String>, tag_changes: Vec<TagKeyChange>| {
+        Box::new(HistoryEntry {
+            meta: entry.meta,
+            record: OperationRecord::Delete {
+                fs: fs.clone(),
+                trash_paths: paths.clone(),
+                paths,
+                names,
+                virtual_trash: None,
+            },
+            tag_changes,
+            tag_spans: None,
+        })
+    };
+    HistoryOutcome::Partial {
+        done: part(done_paths, done_names, Vec::new()),
+        rest: part(rest_paths, rest_names, entry.tag_changes.clone()),
     }
 }
 
@@ -5548,6 +5620,59 @@ mod tests {
         assert_eq!(s.undo_stack.len(), 1);
         assert_eq!(s.undo_stack.last().unwrap().meta.id, below);
         assert!(s.redo_stack.is_empty());
+    }
+
+    /// 削除ジョブ（Redo の再削除）の実績: `sent` をごみ箱へ送れた（`trash == src`）。
+    fn gd_redelete_info(sent: &[&str]) -> TransferUndoInfo {
+        let p = |i: &&str| PathBuf::from(format!("gdrive://{i}"));
+        TransferUndoInfo {
+            items: sent.iter().map(|i| (p(i), p(i))).collect(),
+            deleted_paths: sent.iter().map(p).collect(),
+            clean: true,
+            changed_any: !sent.is_empty(),
+            ..Default::default()
+        }
+    }
+
+    /// Redo（再びごみ箱へ）の部分成功・途中キャンセル: 送れた A は Undo 側、B は Redo 側に残る。
+    /// 分けずに全体を Redo へ戻すと、ごみ箱にある A がどの記録にも載らない（PR#2723 レビュー P2）。
+    #[test]
+    fn trash_delete_redo_partial_moves_sent_to_undo() {
+        let entry = gd_delete_entry(&["A", "B"]);
+        match split_history_outcome(&entry, false, false, Some(&gd_redelete_info(&["A"]))) {
+            HistoryOutcome::Partial { done, rest } => {
+                assert_eq!(gd_names(&done), names_of(&["A"]));
+                assert_eq!(gd_names(&rest), names_of(&["B"]));
+            }
+            _ => panic!("Partial であること"),
+        }
+        // 全件送れれば Whole、何も送れなければ Unchanged。
+        assert!(matches!(
+            split_history_outcome(&entry, false, true, Some(&gd_redelete_info(&["A", "B"]))),
+            HistoryOutcome::Whole
+        ));
+        assert!(matches!(
+            split_history_outcome(&entry, false, false, Some(&gd_redelete_info(&[]))),
+            HistoryOutcome::Unchanged
+        ));
+    }
+
+    /// `apply_completion` を通して: A だけ送れて失敗した Redo の後、Undo の先頭は A だけの Delete
+    /// （`trash_paths` も A）で、Redo には B だけが残る。直後の `Z` が A を戻せる。
+    #[test]
+    fn trash_delete_redo_partial_keeps_sent_item_undoable() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(1);
+        s.pending
+            .insert(id, JobHistoryContext::Redo(gd_delete_entry(&["A", "B"])));
+
+        s.apply_completion(id, false, Some(gd_redelete_info(&["A"])), Vec::new());
+
+        let top = s.undo_stack.last().expect("A の記録が Undo に載る");
+        assert_eq!(gd_names(top), names_of(&["A"]));
+        assert!(top.record.is_undoable());
+        assert_eq!(s.redo_stack.len(), 1);
+        assert_eq!(gd_names(&s.redo_stack[0]), names_of(&["B"]));
     }
 
     // ─── #935 一括リネーム Undo ──────────────────────────────────────────────
