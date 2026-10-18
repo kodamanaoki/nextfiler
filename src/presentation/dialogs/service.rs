@@ -471,6 +471,15 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::presentation::dialogs::text_convert_dialog::TextConvertChoice>;
 
+    /// 似た名前のフォルダーへの自動仕分け（#1368）のプレビューを出し、確定した仕分けを返す。
+    /// ダイアログは転送しない。`None` は中断。
+    fn show_similar_sort_dialog(
+        &self,
+        parent: HWND,
+        request: &crate::presentation::dialogs::similar_sort_dialog::SimilarSortRequest,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::similar_sort_dialog::SimilarSortChoice>;
+
     /// 重複ファイル検索（#879）の結果を表示し、削除が選ばれたら対象の `(パス, 表示名)` を返す。
     ///
     /// `scan` は `DuplicateScanJob` が判定済みの結果で、ダイアログは表示と選択しかしない
@@ -1013,6 +1022,16 @@ impl DialogService for WindowsDialogService {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::presentation::dialogs::text_convert_dialog::TextConvertChoice> {
         crate::presentation::dialogs::text_convert_dialog::TextConvertDialog::new(parent)
+            .show(request, h_font)
+    }
+
+    fn show_similar_sort_dialog(
+        &self,
+        parent: HWND,
+        request: &crate::presentation::dialogs::similar_sort_dialog::SimilarSortRequest,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::similar_sort_dialog::SimilarSortChoice> {
+        crate::presentation::dialogs::similar_sort_dialog::SimilarSortDialog::new(parent)
             .show(request, h_font)
     }
 

@@ -409,6 +409,16 @@ pub struct MockDialogService {
     /// 文字コード変換ダイアログへ渡された判定結果の記録。
     pub text_convert_calls:
         Arc<Mutex<Vec<crate::presentation::dialogs::text_convert_dialog::TextConvertRequest>>>,
+    /// 自動仕分けダイアログ（#1368）の戻り値。`None` を積むとキャンセル相当。
+    /// 積んでいなければ `None`。
+    pub similar_sort_results: Arc<
+        Mutex<
+            VecDeque<Option<crate::presentation::dialogs::similar_sort_dialog::SimilarSortChoice>>,
+        >,
+    >,
+    /// 自動仕分けダイアログへ渡された材料の記録。
+    pub similar_sort_calls:
+        Arc<Mutex<Vec<crate::presentation::dialogs::similar_sort_dialog::SimilarSortRequest>>>,
     /// 保存先の選択（#1366）の戻り値。`None` を積むとキャンセル相当。
     pub export_path_results: Arc<Mutex<VecDeque<Option<std::path::PathBuf>>>>,
     /// 保存先の選択に渡された形式の記録。
@@ -524,6 +534,8 @@ impl MockDialogService {
             checksum_verify_calls: Arc::new(Mutex::new(Vec::new())),
             text_convert_results: Arc::new(Mutex::new(VecDeque::new())),
             text_convert_calls: Arc::new(Mutex::new(Vec::new())),
+            similar_sort_results: Arc::new(Mutex::new(VecDeque::new())),
+            similar_sort_calls: Arc::new(Mutex::new(Vec::new())),
             export_path_results: Arc::new(Mutex::new(VecDeque::new())),
             export_path_calls: Arc::new(Mutex::new(Vec::new())),
             archive_password_results: Arc::new(Mutex::new(VecDeque::new())),
@@ -1104,6 +1116,23 @@ impl DialogService for MockDialogService {
             .unwrap()
             .push(request.clone());
         self.text_convert_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten()
+    }
+
+    fn show_similar_sort_dialog(
+        &self,
+        _parent: HWND,
+        request: &crate::presentation::dialogs::similar_sort_dialog::SimilarSortRequest,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<crate::presentation::dialogs::similar_sort_dialog::SimilarSortChoice> {
+        self.similar_sort_calls
+            .lock()
+            .unwrap()
+            .push(request.clone());
+        self.similar_sort_results
             .lock()
             .unwrap()
             .pop_front()

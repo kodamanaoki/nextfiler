@@ -400,6 +400,8 @@ menu-file-verify = ファイルの検証(&V)...
 menu-create-checksum = チェックサムファイルの作成(&H)...
 menu-verify-checksum = チェックサムファイルで検証(&F)...
 menu-convert-text = 文字コード・改行コードの変換(&P)...
+# 似た名前のフォルダーへの仕分け（#1368）。ツールメニューで空いているニーモニックは Q。
+menu-sort-similar = 似た名前のフォルダーへ仕分け(&Q)...
 menu-compare-files = 差分ツールで比較(&C)
 menu-find-duplicates = 重複ファイルを検索(&D)...
 menu-open-terminal = ターミナルをここで開く(&T)
@@ -833,6 +835,7 @@ cmd-file-verify = ファイルの検証（ハッシュ計算・照合・デジ�
 cmd-create-checksum = チェックサムファイルの作成（.sha256 / .sha1 / .md5 / .sfv）
 cmd-verify-checksum = チェックサムファイルで一括検証
 cmd-convert-text = テキストファイルの文字コード・改行コードを一括変換（.bak 退避付き）
+cmd-sort-similar = 似た名前のサブフォルダーへ名前の類似度で自動仕分け（コピー / 移動）
 cmd-compare-files = 差分ツールで比較
 cmd-find-duplicates = 重複ファイルを検索（内容の一致で判定）
 cmd-open-terminal = ターミナルをここで開く
@@ -2466,6 +2469,25 @@ toast-text-convert-backup-kept = 書き込みに失敗: {$name}{ $others ->
     [0] {""}
    *[other] { " " }ほか {$others} 件
 } を残しました
+
+# 似た名前のフォルダーへの自動仕分け（#1368）
+similar-sort-title = 似た名前のフォルダーへ仕分け
+similar-sort-target-label = 仕分け先の候補:
+similar-sort-target-current = このフォルダーのサブフォルダー（{$count} 個）: {$place}
+similar-sort-target-opposite = 反対側のペインのサブフォルダー（{$count} 個）: {$place}
+similar-sort-op-label = 操作:
+similar-sort-op-move = 移動
+similar-sort-op-copy = コピー
+similar-sort-col-name = 名前
+similar-sort-col-dest = 仕分け先
+similar-sort-col-score = 一致度
+similar-sort-no-candidate = （候補なし）
+similar-sort-summary = {$count} 件を {$folders} 個のフォルダーへ仕分けます（候補なし {$none} 件）
+similar-sort-run = 実行
+toast-similar-sort-tree = 一覧で項目を選んでから実行してください
+toast-similar-sort-unsupported = この場所では仕分けできません
+toast-similar-sort-no-folders = 仕分け先になるフォルダーがありません
+toast-similar-sort-no-candidates = 似た名前のフォルダーが見つかりません
 
 # 重複ファイル検索（#879）
 progress-operation-find-duplicates = 重複ファイルを探しています...

@@ -1384,6 +1384,13 @@ pub enum ModalDialogKind {
     /// 対象はアクティブペインの選択・押した時点のもの。配送先が `WindowState` を取り直して
     /// 除外パターン入力ダイアログを開き、確定したら反対ペインへ運ぶ。
     ExcludeTransfer { is_move: bool },
+    /// 似た名前のフォルダーへの自動仕分け（#1368）。対象・候補・宛先は押した時点で確定させて
+    /// 連れていく。配送先がプレビューを開き、確定したら通常の転送の合流点へ渡す。
+    SimilarSort {
+        request: Box<
+            crate::presentation::windows::window_state::file_operation_controller::SimilarSortModal,
+        >,
+    },
     /// 属性変更（#1620）。対象は押した時点の選択で確定させる。
     AttributeChange {
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,

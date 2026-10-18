@@ -2124,10 +2124,15 @@ impl TransferSource {
 
     /// **検証済みの**セグメント列をそのまま写す（#1645）。
     ///
-    /// 使うのは Undo/Redo が記録から前向き転送を組み直す経路だけ。記録に載っている列は
-    /// [`Self::with_rel_dir`] を通っており、実名としての検査は済んでいる。所在の文字列は
-    /// 記録に残らない（FS ごとの区切りを含む表示用の形なので、往復させる価値が無い）ため、
-    /// そこへ `with_rel_dir` を通す形にはできない。
+    /// 使うのは次の 2 つだけ:
+    ///
+    /// - Undo/Redo が記録から前向き転送を組み直す経路。記録に載っている列は
+    ///   [`Self::with_rel_dir`] を通っており、実名としての検査は済んでいる。所在の文字列は
+    ///   記録に残らない（FS ごとの区切りを含む表示用の形なので、往復させる価値が無い）ため、
+    ///   そこへ `with_rel_dir` を通す形にはできない。
+    /// - 自動仕分け（#1368）。列は宛先の直下にある仕分け先フォルダーの名前 1 段で、照合
+    ///   （`similar_name`）と投入元の両方が
+    ///   [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name) で絞っている。
     pub fn with_rel_segments(mut self, rel_dir: Vec<String>) -> Self {
         self.rel_dir = rel_dir;
         self

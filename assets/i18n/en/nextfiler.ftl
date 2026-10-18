@@ -399,6 +399,8 @@ menu-file-verify = Verify Files(&V)...
 menu-create-checksum = Create Checksum File(&H)...
 menu-verify-checksum = Verify with Checksum File(&F)...
 menu-convert-text = Convert Text Encoding / Line Endings(&P)...
+# Sort into similar folders (#1368). Q is free in the Tools menu.
+menu-sort-similar = Sort into Similar Folders(&Q)...
 menu-compare-files = Compare with Diff Tool(&C)
 menu-find-duplicates = Find Duplicate Files(&D)...
 menu-open-terminal = Open Terminal Here(&T)
@@ -835,6 +837,7 @@ cmd-file-verify = Verify files (hashes and digital signatures)
 cmd-create-checksum = Create a checksum file (.sha256 / .sha1 / .md5 / .sfv)
 cmd-verify-checksum = Verify files with a checksum file
 cmd-convert-text = Batch-convert text file encoding and line endings (with .bak backup)
+cmd-sort-similar = Sort selected items into similarly named subfolders (copy / move)
 cmd-compare-files = Compare with diff tool
 cmd-find-duplicates = Find duplicate files (matched by content)
 cmd-open-terminal = Open terminal here
@@ -2477,6 +2480,25 @@ toast-text-convert-backup-kept = Write failed; kept {$name}{ $others ->
     [0] {""}
    *[other] { " " }and {$others} more
 }
+
+# Sort into similarly named folders (#1368)
+similar-sort-title = Sort into Similarly Named Folders
+similar-sort-target-label = Candidates:
+similar-sort-target-current = Subfolders of this folder ({$count}): {$place}
+similar-sort-target-opposite = Subfolders in the other pane ({$count}): {$place}
+similar-sort-op-label = Operation:
+similar-sort-op-move = Move
+similar-sort-op-copy = Copy
+similar-sort-col-name = Name
+similar-sort-col-dest = Destination
+similar-sort-col-score = Match
+similar-sort-no-candidate = (no match)
+similar-sort-summary = Sort {$count} item(s) into {$folders} folder(s) ({$none} without a match)
+similar-sort-run = Run
+toast-similar-sort-tree = Select items in the file list first
+toast-similar-sort-unsupported = Cannot sort in this location
+toast-similar-sort-no-folders = There are no folders to sort into
+toast-similar-sort-no-candidates = No similarly named folders were found
 
 # Duplicate file search (#879)
 progress-operation-find-duplicates = Looking for duplicate files...

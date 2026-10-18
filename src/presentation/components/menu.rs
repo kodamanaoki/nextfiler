@@ -860,6 +860,10 @@ define_menu_ids! {
     /// 書き換える（元は `.bak` に退避）。既定キーは持たない。
     IDM_TOOLS_CONVERT_TEXT;
 
+    /// 似た名前のフォルダーへの自動仕分けコピー / 移動（#1368）。選択項目を名前の類似度で
+    /// このフォルダー / 反対側ペインのサブフォルダーへ振り分ける。既定キーは持たない。
+    IDM_TOOLS_SORT_SIMILAR;
+
     /// 差分ツールで比較（#1382）。2 件のファイル（またはフォルダー）を外部の差分ツール
     /// （WinMerge など。`[diff] command`、未設定なら WinMerge を自動検出）へ渡す。対象は
     /// アクティブペインのマーク 2 件、なければ両ペインのカーソル項目（または各ペインのマーク 1 件）。
@@ -1554,6 +1558,8 @@ const MENUBAR: &[MenuSection] = &[
             // 文字コード・改行コードの変換（#1369）。選んだファイルの中身を書き換える道具で、
             // チェックサムと同じ「選択ファイルを対象にするダイアログ起動」の帯に置く。
             MenuNode::Item(IDM_TOOLS_CONVERT_TEXT),
+            // 似た名前のフォルダーへの仕分け（#1368）。選択項目を対象にするダイアログ起動の帯に置く。
+            MenuNode::Item(IDM_TOOLS_SORT_SIMILAR),
             MenuNode::Item(IDM_TOOLS_EXTERNAL_DIFF),
             MenuNode::Item(IDM_TOOLS_OPEN_TERMINAL),
             // 管理者版とエクスプローラー（#1360）。通常版の直後に置いて「同じ場所を別の

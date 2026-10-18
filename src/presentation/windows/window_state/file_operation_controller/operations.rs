@@ -9580,7 +9580,7 @@ impl FileOperationController {
     }
 
     /// 警告トーストを出してフォーカスを一覧へ戻す（書き込み系ガード・分割・結合の早期 return 用）。
-    fn warn_and_restore(state: &mut WindowState, message: String) {
+    pub(super) fn warn_and_restore(state: &mut WindowState, message: String) {
         use crate::presentation::components::toast_notification::ToastOptions;
         if let Some(toast) = &mut state.ui.toast_manager {
             toast.show(ToastOptions::warning(message));

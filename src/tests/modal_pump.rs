@@ -196,6 +196,8 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         | K::BatchRename { .. }
         | K::CreateDir { .. }
         | K::ExcludeTransfer { .. }
+        // 自動仕分けのプレビュー（#1368）も `DialogService` 越し。
+        | K::SimilarSort { .. }
         | K::Compress { .. }
         | K::Extract { .. }
         | K::Split { .. }

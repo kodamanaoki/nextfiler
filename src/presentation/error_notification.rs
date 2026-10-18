@@ -248,6 +248,15 @@ mod tests {
             None
         }
 
+        fn show_similar_sort_dialog(
+            &self,
+            _parent: HWND,
+            _request: &crate::presentation::dialogs::similar_sort_dialog::SimilarSortRequest,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        ) -> Option<crate::presentation::dialogs::similar_sort_dialog::SimilarSortChoice> {
+            None
+        }
+
         fn show_checksum_verify_dialog(
             &self,
             _parent: HWND,
