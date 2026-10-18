@@ -198,6 +198,61 @@ fn sync_apply_declares_deletes_and_copies() {
         ]
     );
     assert_eq!(s.total, 2);
+    // 書き込む先（上書きされうる右側）を宛先パスで引けるよう、コピーは項目ごとに `to` を持つ
+    // （PR レビュー P2。同期は `transfer_undo` を作らないので、完了後の確かめ直しでは補えない）。
+    assert_eq!(s.items[1].to.as_deref(), Some("C:\\dst\\new.txt"));
+    assert_eq!(s.items[0].to, None, "削除には行き先が無い");
+}
+
+/// フォルダー作成は**実際に作ったもの**で記録する（PR レビュー P2）。実績は `(親, 作ったもの)`
+/// なので既定の照合は当たらない。合成した `{親}/{名前}` のままだと、id ベースのクラウドでは
+/// 存在しないパス、シェルが `名前 (2)` へ作り直したローカルでは別の既存フォルダーを指す。
+#[test]
+fn created_dir_is_recorded_where_it_was_actually_created() {
+    let (_, fs) = mock();
+    let job = CreateDirJob {
+        parent_path: PathBuf::from("C:\\src"),
+        name: "new".to_string(),
+        fs,
+        hwnd: None,
+    };
+    let mut s = job.log_subjects().expect("作成は記録対象");
+    job.land_subjects(
+        &mut s,
+        &TransferUndoInfo {
+            items: vec![(PathBuf::from("C:\\src"), PathBuf::from("C:\\src\\new (2)"))],
+            ..Default::default()
+        },
+    );
+    assert_eq!(s.items[0].path, "C:\\src\\new (2)");
+    assert_eq!(
+        s.items[0].name, "new",
+        "名前は宣言のまま（パスから導かない）"
+    );
+}
+
+/// 一括フォルダー作成の実績の右は「その項目を持つ最上位の新しいフォルダー」で、着地先では
+/// ない。既定の照合を使うと、行き先へ最上位のフォルダーが書かれてしまう。
+#[test]
+fn bulk_created_dirs_do_not_take_the_owning_root_as_a_destination() {
+    let (_, fs) = mock();
+    let job = CreateDirsJob {
+        parent_path: PathBuf::from("C:\\src"),
+        entries: vec![vec!["a".to_string(), "b".to_string()]],
+        fs,
+        hwnd: None,
+        outcome: Default::default(),
+    };
+    let mut s = job.log_subjects().expect("作成は記録対象");
+    let key = PathBuf::from(&s.items[0].path);
+    job.land_subjects(
+        &mut s,
+        &TransferUndoInfo {
+            items: vec![(key, PathBuf::from("C:\\src\\a"))],
+            ..Default::default()
+        },
+    );
+    assert_eq!(s.items[0].to, None);
 }
 
 /// 読むだけのジョブは記録しない（新しい操作ログの行を増やさない）。

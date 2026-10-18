@@ -1058,6 +1058,24 @@ impl FileJob for CreateDirJob {
             None,
         ))
     }
+
+    /// 実績は `(親, 作ったもの)`（`write_created_item`）なので、既定の照合は当たらない。
+    /// 合成した `{親}/{名前}` は、id ベースのクラウドでは存在しないパスで、ローカルでもシェルの
+    /// 作り直し（`名前 (2)`, #2344）で別の既存フォルダーを指しうる。作ったもので置き換える
+    /// （`CreateFileJob` と同じ。PR レビュー P2）。
+    fn land_subjects(
+        &self,
+        subjects: &mut crate::application::operation_log::OperationSubjects,
+        landed: &TransferUndoInfo,
+    ) {
+        if let Some((_, created)) = landed.items.first()
+            && let Some(item) = subjects.items.first_mut()
+        {
+            let path = created.to_string_lossy().into_owned();
+            // 名前はパスから導かない（id ベースのクラウドでは id になる）。宣言した名前を残す。
+            item.path = path;
+        }
+    }
 }
 
 /// 一括フォルダー作成ジョブの結果（#1365）。完了トーストの材料で、ジョブが書き、
@@ -1284,6 +1302,16 @@ impl FileJob for CreateDirsJob {
             SubjectItem::of(segments.join("\\"), &path)
         });
         Some(OperationSubjects::new(items, None))
+    }
+
+    /// 既定の照合を使わない。実績は `(項目のキー, その項目を持つ最上位の新しいフォルダー)` で、
+    /// 右は「着地した先」ではない——既定のままだと `C:\w\a\b → C:\w\a` のように、行き先へ
+    /// 最上位のフォルダーを書いてしまう。項目のパスは宣言（投入時に確定した段の列）のまま残す。
+    fn land_subjects(
+        &self,
+        _subjects: &mut crate::application::operation_log::OperationSubjects,
+        _landed: &TransferUndoInfo,
+    ) {
     }
 }
 
@@ -5715,14 +5743,22 @@ impl FileJob for SyncApplyJob {
 
     fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
         use crate::application::operation_log::{OperationSubjects, SubjectItem};
-        // 同期先のルートはジョブが持っていないので `destination` は載せない。
+        // 同期先のルートはジョブが持っていないので `destination` は載せない。その代わり、
+        // コピーは項目ごとに書き込む先（`dest_dir` + 名前）を `to` に持つ——上書きした右側の
+        // ファイルを宛先パスで引けるように（PR レビュー P2）。同期は `transfer_undo` を作らない
+        // ので、`land_subjects` の確かめ直しでは補えない。
         let deletes = self.plan.deletes.iter().map(|d| {
             let path = d.target.to_fs_path();
             SubjectItem::of(d.target.file_name().unwrap_or_default(), &path)
         });
         let copies = self.plan.copies.iter().map(|c| {
-            let path = c.source.to_fs_path();
-            SubjectItem::of(c.source.file_name().unwrap_or_default(), &path)
+            let name = c.source.file_name().unwrap_or_default();
+            let mut item = SubjectItem::of(name.clone(), &c.source.to_fs_path());
+            item.to = c
+                .dest_dir
+                .join(&name)
+                .map(|to| to.to_fs_path().to_string_lossy().into_owned());
+            item
         });
         Some(OperationSubjects::new(deletes.chain(copies), None))
     }
