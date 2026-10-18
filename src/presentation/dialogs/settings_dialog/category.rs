@@ -65,6 +65,7 @@ pub mod panel_unattended;
 pub mod panel_user_commands;
 pub mod panel_verify;
 pub mod panel_viewer;
+pub mod panel_virtual_trash;
 pub mod panel_watch;
 
 /// パネル生成が必要とする依存一式。
@@ -263,6 +264,16 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("file-operations"),
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_attention::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // 仮想ごみ箱（#1434 / #2715）。ごみ箱の無い保存先で削除した項目の保持日数と退避サイズの
+    // 上限。**同じ `[file_operations]` を触る 6 枚目**で clone-modify-write。
+    CategorySpec {
+        id: "file-operations-virtual-trash",
+        i18n_key: "dialog-settings-category-file-operations-virtual-trash",
+        parent: Some("file-operations"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_virtual_trash::create(hwnd, font, dpi, deps.config)
         }),
     },
     // 確認と自動化（#1448 / #1484）。確認をどこで出す / 出さないか。「ファイル操作」の隣に
