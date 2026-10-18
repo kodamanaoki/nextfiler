@@ -191,6 +191,11 @@ pub enum AppError {
     #[error("Alias target cannot take a sub path: {0}")]
     AliasSubpathUnsupported(String),
 
+    /// エイリアスの形をした入力に一致する登録・内蔵名が無い（#2706）。書き込みを伴う
+    /// 宛先ダイアログでは、ルート相対へ落とさずこれで止める。`0` はエイリアス名（`~` を含む）。
+    #[error("No folder alias matches: {0}")]
+    LocationAliasNotFound(String),
+
     /// 共有リンクが指す項目が**自分のアカウントの中に無い**（#1806）。`0` は共有リンクの URL。
     ///
     /// Dropbox の `sharing/get_shared_link_metadata` が返す `path_lower` は、「リンク先が
@@ -945,6 +950,7 @@ impl AppError {
             AppError::VolumeLabelNotFound(_) => "error-volume-label-not-found",
             AppError::VolumeLabelAmbiguous { .. } => "error-volume-label-ambiguous",
             AppError::AliasSubpathUnsupported(_) => "error-alias-subpath-unsupported",
+            AppError::LocationAliasNotFound(_) => "error-location-alias-not-found",
             AppError::SharingLinkNotInAccount(_) => "error-sharing-link-not-in-account",
             AppError::InvalidFileName(_) => "error-invalid-file-name",
             AppError::UntrashableName(_) => "error-untrashable-name",
@@ -1115,6 +1121,7 @@ impl AppError {
                 ]
             }
             AppError::AliasSubpathUnsupported(alias) => vec![("alias", alias.clone().into())],
+            AppError::LocationAliasNotFound(alias) => vec![("alias", alias.clone().into())],
             AppError::SharingLinkNotInAccount(url) => vec![("url", url.clone().into())],
             AppError::InvalidFileName(n) => vec![("name", n.clone().into())],
             AppError::UntrashableName(names) => vec![("names", names.clone().into())],

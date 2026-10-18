@@ -82,6 +82,29 @@ fn is_sep(c: char) -> bool {
     c == '\\' || c == '/'
 }
 
+/// 入力が [`expand`] の「エイリアスの候補」とする形のとき、その名前（`~` を含む）を返す。
+///
+/// 宛先ダイアログ（#2706）が、`NotAlias` になった入力がエイリアスの形だったか
+/// （＝一致する登録・内蔵名が無かっただけか）を見分けるのに使う。`expand` もこの判定を通る。
+/// `/$`（ラベルが空）は形としては `Some("$")` だが、`expand` は `NotAlias` にする。
+///
+/// - `~` 単独、または `~\` / `~/` 始まり → `Some("~")`（`~user` は `None`）
+/// - 先頭が `/` ちょうど 1 本で 2 文字目が区切りでない → 最初の区切りまでの名前
+/// - `/` 単独・`//srv/share`・`/\x`・それ以外 → `None`
+pub fn alias_form_name(input: &str) -> Option<&str> {
+    if let Some(rest) = input.strip_prefix('~') {
+        return (rest.is_empty() || rest.starts_with(is_sep)).then_some("~");
+    }
+    let body = input.strip_prefix('/')?;
+    if body.is_empty() || body.starts_with(is_sep) {
+        return None;
+    }
+    Some(match body.find(is_sep) {
+        Some(pos) => &body[..pos],
+        None => body,
+    })
+}
+
 /// 入力をエイリアスとして展開する。
 ///
 /// `input` は呼び出し側で前後の空白を落とし済みの前提で、ここでは整えない
@@ -95,28 +118,19 @@ fn is_sep(c: char) -> bool {
 /// - 名前の解決はユーザー定義（登録順の先頭）が内蔵名より優先。どちらにも無ければ
 ///   `NotAlias`（ルート相対パスだった可能性を潰さない）。
 pub fn expand(input: &str, sources: &impl AliasSources) -> Result<AliasOutcome, AppError> {
-    // `~`: 直後が終端か区切りのときだけ。
-    if let Some(rest) = input.strip_prefix('~')
-        && (rest.is_empty() || rest.starts_with(is_sep))
-    {
+    // 形の判定は `alias_form_name` が唯一持つ（宛先ダイアログの「一致しない」判定とずらさない）。
+    let Some(name) = alias_form_name(input) else {
+        return Ok(AliasOutcome::NotAlias);
+    };
+    // `~`: 直後が終端か区切りのときだけ（`/~` は `/名前` の側）。
+    if let Some(rest) = input.strip_prefix('~') {
         let Some(base) = sources.builtin(BuiltinFolder::Home) else {
             return Ok(AliasOutcome::NotAlias);
         };
         return join_rest(&base, rest, "~").map(AliasOutcome::Expanded);
     }
-
-    let Some(body) = input.strip_prefix('/') else {
-        return Ok(AliasOutcome::NotAlias);
-    };
-    match body.chars().next() {
-        None => return Ok(AliasOutcome::NotAlias),
-        Some(c) if is_sep(c) => return Ok(AliasOutcome::NotAlias),
-        _ => {}
-    }
-    let (name, rest) = match body.find(is_sep) {
-        Some(pos) => (&body[..pos], &body[pos..]),
-        None => (body, ""),
-    };
+    // `/` + 名前の後ろが残り（先頭の区切りごと）。
+    let rest = &input[1 + name.len()..];
 
     if let Some(label) = name.strip_prefix('$') {
         if label.is_empty() {
@@ -491,5 +505,37 @@ mod tests {
         ] {
             assert_eq!(is_valid_alias(s), expect, "{s:?}");
         }
+    }
+
+    #[test]
+    fn alias_form_name_matches_the_forms_expand_considers() {
+        let cases: [(&str, Option<&str>); 14] = [
+            ("~", Some("~")),
+            ("~\\a", Some("~")),
+            ("~/a", Some("~")),
+            ("~user", None),
+            ("/proj", Some("proj")),
+            ("/proj\\sub", Some("proj")),
+            ("/proj/sub", Some("proj")),
+            ("/$usb", Some("$usb")),
+            ("/", None),
+            ("//srv/share", None),
+            ("/\\x", None),
+            ("C:\\x", None),
+            ("proj", None),
+            ("\\proj", None),
+        ];
+        for (input, want) in cases {
+            assert_eq!(alias_form_name(input), want, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn not_alias_with_alias_form_means_unmatched() {
+        let f = Fake::default();
+        assert_eq!(expand("/nosuch", &f).unwrap(), AliasOutcome::NotAlias);
+        assert_eq!(alias_form_name("/nosuch"), Some("nosuch"));
+        assert_eq!(expand("//srv/share", &f).unwrap(), AliasOutcome::NotAlias);
+        assert_eq!(alias_form_name("//srv/share"), None);
     }
 }

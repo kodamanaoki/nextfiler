@@ -1194,6 +1194,7 @@ error-sharing-link-no-children = 共有リンクの配下は名前で指定で�
 error-volume-label-not-found = ボリュームラベル「{$label}」のドライブが見つかりません。
 error-volume-label-ambiguous = ボリュームラベル「{$label}」のドライブが複数あります（{$roots}）。
 error-alias-subpath-unsupported = エイリアス「{$alias}」の登録先には、続くパスを付けられません。
+error-location-alias-not-found = エイリアス「{$alias}」は見つかりません。ルート相対のパスへ書くときは「\」で始めてください。
 error-operation-cancelled = 操作がキャンセルされました。
 error-authentication = 認証エラー: {$message}
 error-authentication-cancelled = 認証がキャンセルされました

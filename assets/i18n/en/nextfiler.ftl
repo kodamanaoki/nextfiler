@@ -1196,6 +1196,7 @@ error-sharing-link-no-children = Items under a sharing link cannot be addressed 
 error-volume-label-not-found = No drive with the volume label "{$label}" was found.
 error-volume-label-ambiguous = Several drives have the volume label "{$label}" ({$roots}).
 error-alias-subpath-unsupported = The target of the alias "{$alias}" cannot take a sub path.
+error-location-alias-not-found = No folder alias named "{$alias}" was found. To write to a root-relative path, start it with "\".
 error-operation-cancelled = Operation cancelled.
 error-authentication = Authentication error: {$message}
 error-authentication-cancelled = Authentication cancelled.
