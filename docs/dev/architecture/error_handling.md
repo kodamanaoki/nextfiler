@@ -37,7 +37,9 @@ domain / application / infrastructure には 1 件も無い。presentation の�
 | `AlreadyExists(String)` | パス情報 | 同名ファイル・ディレクトリが存在 |
 | `AuthenticationError(ErrorDetail)` | 詳細文（キー or 生文字列） | OAuth フロー失敗・トークン取得失敗 |
 | `AuthenticationCancelled` | — | ユーザーが OAuth の同意画面で拒否・キャンセル（コールバックの `error=access_denied`）。生成元は `oauth_token_provider::outcome_into_result` の 1 か所。`AuthenticationError` と分けるのは surface が違うから——こちらは `Notice`（情報トースト）で、自分で押した「拒否」にモーダルを出さない（#1659） |
-| `CredentialsNotConfigured(String)` | サービス名 | client_id / client_secret 等が未登録 |
+| `CredentialsNotConfigured(String)` | サービス名 | クラウド（OAuth）の client_id / client_secret 等が未登録。接続型 FS は下の `ConnectionNotRegistered` |
+| `ConnectionNotRegistered(String)` | エンドポイント（`scheme://host:port`） | 接続型 FS（SFTP/FTP/WebDAV/S3/Seafile）の接続プロファイルまたは資格情報が未保存（#2720）。ナビゲーションはこの解決失敗を見て接続ダイアログへ誘導する |
+| `ConnectionAmbiguous { endpoint, count }` | エンドポイント・件数 | 同じエンドポイントに接続が複数保存され、アドレスから選べない（S3 / Seafile。#2720） |
 | `Unauthorized` | — | トークン無効・期限切れ（要再認証）。専用キー `error-unauthorized` を持つ（#1652 以前は `error-authentication` へ固定文言 `"Unauthorized"` を差し込んでいた） |
 | `AuthorizationScopeInsufficient(String)` | サービス名 | アクセストークンのスコープ不足（要強制再同意。例: Google Drive 403 `ACCESS_TOKEN_SCOPE_INSUFFICIENT`） |
 | `GoogleDriveNotDownloadable(Option<String>)` | 項目名（引けなければ `None`） | Drive 上にしか実体が無く**書き出しにも対応していない**項目のダウンロード（#1868。403 `fileNotDownloadable`）。スコープ不足と同じ 403 なので型で分ける。**名前の有無でキーを分ける**（PR#1876 レビュー P2）——空文字を差し込むと「「」は…」という壊れた文になる。#1874 で Google ドキュメント／スプレッドシート／スライド等は `export` で持ち出せるようになったので、**文言はそれらを名指ししない**（残るのはフォーム・サイト等） |
@@ -63,7 +65,7 @@ domain / application / infrastructure には 1 件も無い。presentation の�
 | `SmbAuthError` | `server: String` | SMB 認証失敗 |
 | `SmbTimeout` | `server: String` | SMB 接続タイムアウト |
 | `Unresolved(Arc<AppError>)` | 解決が失敗した理由 | その場所の `FileSystem` をまだ解決できていない（#1802）。前回終了時に開いていたクラウド／接続型のタブを、ログイン・接続の前に復元したときに出る。**唯一の生成元は `UnresolvedFileSystem`** |
-| `FileSystemRetired(String)` | エンドポイント | 切断／削除で無効化済みの FS への操作（#1593）。`CredentialsNotConfigured` と違い接続ダイアログへ誘導しない（たった今手放した FS を、掴んだままの実行中ジョブが触りに来たときに出る）。`Recoverable` |
+| `FileSystemRetired(String)` | エンドポイント | 切断／削除で無効化済みの FS への操作（#1593）。`ConnectionNotRegistered` と違い接続ダイアログへ誘導しない（たった今手放した FS を、掴んだままの実行中ジョブが触りに来たときに出る）。`Recoverable` |
 | `UnsupportedScheme(String)` / `UnsupportedUrl(String)` | スキーム部（`dropbox://`）/ URL 全体 | どのスキームにも対応しない `scheme://`、対応クラウドとして解釈できない `http(s)://`（#1302）。綴りを直しても直らないので `InvalidPath` と分ける |
 | `SharingLinkHasNoChildren(String)` / `SharingLinkNotInAccount(String)` | 子の綴り / 共有リンク URL | 共有リンクの配下を名前で指した（#1808）／共有リンクが指す項目が自分のアカウントに無い（#1806） |
 | `SearchUnsupported(ErrorDetail)` / `OverwriteUnsupported(String)` | ローカライズ済みの理由文 / 項目名 | 基底と条件の組では実行できない検索（#652 / #1301）、上書きに対応していない保存先への上書き（#1102 / #1124）。どちらも `Recoverable` |

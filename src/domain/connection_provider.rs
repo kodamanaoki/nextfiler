@@ -67,6 +67,8 @@ pub fn is_connection_lost(error: &AppError) -> bool {
             AppError::FileSystemRetired(_)
                 | AppError::AuthenticationError(_)
                 | AppError::CredentialsNotConfigured(_)
+                | AppError::ConnectionNotRegistered(_)
+                | AppError::ConnectionAmbiguous { .. }
         )
         || matches!(
             error,

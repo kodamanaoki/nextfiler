@@ -797,7 +797,7 @@ impl SchemeProvider for CloudSchemeProvider {
 /// SFTP（`sftp://`）を接続ホルダー（[`SftpConnections`]）経由で解決する。
 ///
 /// エンドポイント (host, port) の [`FileSystem`] をホルダーから引く。未接続（プロファイル／
-/// 資格情報が未保存）なら [`AppError::CredentialsNotConfigured`] を返し、UI 層（ナビゲーション）が
+/// 資格情報が未保存）なら [`AppError::ConnectionNotRegistered`] を返し、UI 層（ナビゲーション）が
 /// 接続ダイアログへ誘導する。russh 接続の確立・プール・TOFU はホルダーと provider が担う。
 struct SftpSchemeProvider {
     connections: Arc<SftpConnections>,
@@ -825,7 +825,7 @@ impl SchemeProvider for SftpSchemeProvider {
 /// FTP / FTPS（`ftp://` / `ftps://`）を接続ホルダー（[`FtpConnections`]）経由で解決する。
 ///
 /// エンドポイント (secure, host, port) の [`FileSystem`] をホルダーから引く。未接続（プロファイル／
-/// 資格情報が未保存）なら [`AppError::CredentialsNotConfigured`] を返し、UI 層（ナビゲーション）が
+/// 資格情報が未保存）なら [`AppError::ConnectionNotRegistered`] を返し、UI 層（ナビゲーション）が
 /// 接続ダイアログへ誘導する。suppaftp 接続の確立・プール・証明書 TOFU はホルダーと provider が担う。
 struct FtpSchemeProvider {
     connections: Arc<FtpConnections>,
@@ -855,7 +855,7 @@ impl SchemeProvider for FtpSchemeProvider {
 /// WebDAV（`webdav://` / `davs://`）を接続ホルダー（[`WebDavConnections`]）経由で解決する。
 ///
 /// エンドポイント (secure, host, port) の [`FileSystem`] をホルダーから引く。未接続
-/// （プロファイルが未保存）なら [`AppError::CredentialsNotConfigured`] を返し、UI 層
+/// （プロファイルが未保存）なら [`AppError::ConnectionNotRegistered`] を返し、UI 層
 /// （ナビゲーション）が接続ダイアログへ誘導する。HTTP 接続の再利用と証明書 TOFU は
 /// ホルダーとクライアントが担う。
 struct WebDavSchemeProvider {
@@ -888,7 +888,7 @@ impl SchemeProvider for WebDavSchemeProvider {
 /// エンドポイント (secure, host, port, アクセスキー ID) の [`FileSystem`] をホルダーから引く。
 /// WebDAV と違い**アクセスキー ID も identity に含める**（同じエンドポイントを複数
 /// アカウントで使い分けるのが S3 では普通のため）。未接続なら
-/// [`AppError::CredentialsNotConfigured`] を返し、UI 層が接続ダイアログへ誘導する。
+/// [`AppError::ConnectionNotRegistered`] を返し、UI 層が接続ダイアログへ誘導する。
 struct S3SchemeProvider {
     connections: Arc<S3Connections>,
 }
@@ -921,7 +921,7 @@ impl SchemeProvider for S3SchemeProvider {
 /// Seafile（`seafile://` / `seafilehttp://`）を接続ホルダー（[`SeafileConnections`]）経由で解決する。
 ///
 /// エンドポイント (secure, host, port, ユーザー) の [`FileSystem`] をホルダーから引く。S3 と同じく
-/// ユーザーも identity に含める。未接続なら [`AppError::CredentialsNotConfigured`] を返し、
+/// ユーザーも identity に含める。未接続なら [`AppError::ConnectionNotRegistered`] を返し、
 /// UI 層が接続ダイアログへ誘導する。
 struct SeafileSchemeProvider {
     connections: Arc<SeafileConnections>,

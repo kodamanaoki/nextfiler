@@ -3217,7 +3217,7 @@ mod tests {
                     path: "/home/alice/docs".to_string(),
                 },
                 expected_name: "docs",
-                is_expected_cause: |e| matches!(e, AppError::CredentialsNotConfigured(_)),
+                is_expected_cause: |e| matches!(e, AppError::ConnectionNotRegistered(_)),
             },
         ];
 

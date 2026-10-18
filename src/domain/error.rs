@@ -100,14 +100,29 @@ pub enum AppError {
     AuthenticationCancelled,
     /// 認証に必要な資格情報（client_id / client_secret 等）が未登録。
     /// `0` は対象サービス名（例: "Google Drive"）。
+    ///
+    /// クラウド（OAuth）の client_id / client_secret 用。接続型 FS は
+    /// [`AppError::ConnectionNotRegistered`] を使う（#2720）。
     #[error("Credentials not configured: {0}")]
     CredentialsNotConfigured(String),
+    /// 接続型 FS（SFTP/FTP/WebDAV/S3/Seafile）で、そのエンドポイントの接続プロファイルが無い、
+    /// または資格情報が保存されていない（#2720）。`0` はエンドポイント表記 `scheme://host:port`
+    /// （ユーザー名は含めない）。
+    ///
+    /// 「プロファイル無し」と「資格情報無し」は利用者の次の一手（ネットワークメニューから接続）が
+    /// 同じなので 1 つにまとめる。
+    #[error("Connection not registered: {0}")]
+    ConnectionNotRegistered(String),
+    /// 同じエンドポイントに接続が複数保存されていて、アドレスからどれか決められない
+    /// （S3 / Seafile。#2720）。
+    #[error("Ambiguous connection: {endpoint} has {count} saved connections")]
+    ConnectionAmbiguous { endpoint: String, count: usize },
     #[error("Unauthorized: token is invalid or expired")]
     Unauthorized,
     /// このファイルシステムは切断／削除で無効化済み（#1593）。`0` は対象エンドポイント
     /// （例: `"davs://nas.local:5006"`）。
     ///
-    /// [`AppError::CredentialsNotConfigured`] と分けるのは、**利用者の次の一手が違う**から。
+    /// [`AppError::ConnectionNotRegistered`] と分けるのは、**利用者の次の一手が違う**から。
     /// あちらは「まだ繋いでいない」＝接続ダイアログへ誘導すべき状態で、ナビゲーションは
     /// それを見て接続フローへフォールバックする。こちらは「たった今そこを手放した」＝
     /// 誘導すべき先は無く、既に配られた `Arc` を掴んだままの実行中ジョブが後始末で
@@ -940,6 +955,8 @@ impl AppError {
             AppError::AuthenticationError(_) => "error-authentication",
             AppError::AuthenticationCancelled => "error-authentication-cancelled",
             AppError::CredentialsNotConfigured(_) => "error-credentials-not-configured",
+            AppError::ConnectionNotRegistered(_) => "error-connection-not-registered",
+            AppError::ConnectionAmbiguous { .. } => "error-connection-ambiguous",
             AppError::Unauthorized => "error-unauthorized",
             AppError::FileSystemRetired(_) => "error-filesystem-retired",
             AppError::AuthorizationScopeInsufficient(_) => "error-scope-insufficient",
@@ -1106,6 +1123,13 @@ impl AppError {
             AppError::CredentialsNotConfigured(service) => {
                 vec![("service", service.clone().into())]
             }
+            AppError::ConnectionNotRegistered(endpoint) => {
+                vec![("endpoint", endpoint.clone().into())]
+            }
+            AppError::ConnectionAmbiguous { endpoint, count } => vec![
+                ("endpoint", endpoint.clone().into()),
+                ("count", count.to_string().into()),
+            ],
             // 専用キー `error-unauthorized` を持つので差し込む引数は無い（#1652）。以前は
             // `error-authentication` に固定文言 "Unauthorized" を差し込んでおり、ja でも
             // 「認証エラー: Unauthorized」と英語が漏れていた。
@@ -1864,6 +1888,11 @@ mod tests {
             AppError::UnsupportedUrl("https://example.com/".into()),
             AppError::AuthenticationError("a".into()),
             AppError::CredentialsNotConfigured("Google Drive".into()),
+            AppError::ConnectionNotRegistered("sftp://h:22".into()),
+            AppError::ConnectionAmbiguous {
+                endpoint: "s3://h:443".into(),
+                count: 2,
+            },
             AppError::Unauthorized,
             AppError::AuthorizationScopeInsufficient("Google Drive".into()),
             AppError::GoogleDriveError("g".into()),
@@ -1871,6 +1900,69 @@ mod tests {
         ] {
             assert_eq!(err.severity(), ErrorSeverity::Blocking, "for {err:?}");
         }
+    }
+
+    fn ftl_line(ftl: &'static str, key: &str) -> &'static str {
+        ftl.lines()
+            .find(|l| l.starts_with(&format!("{key} =")))
+            .unwrap_or_else(|| panic!("{key} が ftl に無い"))
+    }
+
+    const LOCALES: [(&str, &str); 2] = [
+        ("ja", include_str!("../../assets/i18n/ja/nextfiler.ftl")),
+        ("en", include_str!("../../assets/i18n/en/nextfiler.ftl")),
+    ];
+
+    #[test]
+    fn connection_not_registered_has_its_own_key_and_endpoint_arg() {
+        let err = AppError::ConnectionNotRegistered("sftp://h:22".into());
+        assert_eq!(err.message_key(), "error-connection-not-registered");
+        assert_eq!(
+            err.message_args(),
+            vec![("endpoint", ErrorDetail::Raw("sftp://h:22".to_string()))]
+        );
+        assert_eq!(err.severity(), ErrorSeverity::Blocking);
+        for (locale, ftl) in LOCALES {
+            let line = ftl_line(ftl, "error-connection-not-registered");
+            assert!(line.contains("{$endpoint}"), "{locale}: {line}");
+            assert!(!line.contains("client_id"), "{locale}: {line}");
+        }
+    }
+
+    #[test]
+    fn connection_ambiguous_carries_endpoint_and_count() {
+        let err = AppError::ConnectionAmbiguous {
+            endpoint: "s3://h:443".into(),
+            count: 3,
+        };
+        assert_eq!(err.message_key(), "error-connection-ambiguous");
+        assert_eq!(
+            err.message_args(),
+            vec![
+                ("endpoint", ErrorDetail::Raw("s3://h:443".to_string())),
+                ("count", ErrorDetail::Raw("3".to_string())),
+            ]
+        );
+        assert_eq!(err.severity(), ErrorSeverity::Blocking);
+        for (locale, ftl) in LOCALES {
+            let line = ftl_line(ftl, "error-connection-ambiguous");
+            assert!(line.contains("{$endpoint}"), "{locale}: {line}");
+            assert!(line.contains("{$count}"), "{locale}: {line}");
+            assert!(!line.contains("client_id"), "{locale}: {line}");
+        }
+    }
+
+    /// クラウド（OAuth）向けの文言を接続型の分離で変えていないことの固定（#2720）。
+    #[test]
+    fn credentials_not_configured_wording_is_unchanged() {
+        assert_eq!(
+            ftl_line(LOCALES[0].1, "error-credentials-not-configured"),
+            "error-credentials-not-configured = {$service} の認証情報（client_id / client_secret）が登録されていません。設定ダイアログの「{$service}」で登録してください。"
+        );
+        assert_eq!(
+            ftl_line(LOCALES[1].1, "error-credentials-not-configured"),
+            "error-credentials-not-configured = {$service} credentials (client_id / client_secret) are not registered. Please register them under \"{$service}\" in the Settings dialog."
+        );
     }
 
     #[test]
@@ -1949,11 +2041,7 @@ mod tests {
         // ファクトリで持つ（この不便さが `Unresolved` が `Arc` を包む理由そのもの）。
         let reasons: [fn() -> AppError; 4] = [
             || AppError::DropboxError("Dropbox is not configured or not logged in".to_string()),
-            || {
-                AppError::CredentialsNotConfigured(
-                    "sftp://nas.local:22 is not connected".to_string(),
-                )
-            },
+            || AppError::ConnectionNotRegistered("sftp://nas.local:22".to_string()),
             || AppError::PathNotFound("gdrive://id3".to_string()),
             // キャンセル由来は `Notice`。包みで一律 `Blocking` にすると、ここだけ
             // モーダルダイアログに化ける。

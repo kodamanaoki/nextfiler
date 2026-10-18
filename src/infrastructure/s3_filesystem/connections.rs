@@ -244,7 +244,7 @@ impl S3Connections {
     ///
     /// キャッシュヒットならそれを返す。未キャッシュなら保存済みプロファイル／資格情報から
     /// 遅延生成する（アプリ再起動後も保存済み資格情報で再接続できる）。プロファイルが
-    /// 未保存なら [`AppError::CredentialsNotConfigured`] を返し、呼び出し側
+    /// 未保存なら [`AppError::ConnectionNotRegistered`] を返し、呼び出し側
     /// （ナビゲーション）が接続ダイアログへ誘導する。
     ///
     /// `access_key_id` が空（`s3://host/bucket` のようにアドレスバーへ直接入力された形）の
@@ -266,39 +266,20 @@ impl S3Connections {
             }
         }
 
-        let matches: Vec<ConnectionProfile> = self
-            .repository
-            .load_all()
-            .into_iter()
-            .filter(|p| {
-                p.scheme == scheme
-                    && p.host == host
-                    && p.port == Some(port)
-                    && (access_key_id.is_empty() || p.username.as_deref() == Some(access_key_id))
-            })
-            .collect();
-
-        let profile = match matches.len() {
-            1 => matches.into_iter().next().expect("length checked"),
-            0 => {
-                return Err(AppError::CredentialsNotConfigured(format!(
-                    "{scheme}://{host}:{port} is not connected"
-                )));
-            }
-            n => {
-                return Err(AppError::CredentialsNotConfigured(format!(
-                    "{scheme}://{host}:{port} has {n} saved connections; \
-                     specify the access key ID in the address (s3://KEY@{host}:{port}/…)"
-                )));
-            }
-        };
+        let profile = select_profile(
+            self.repository.load_all(),
+            scheme,
+            host,
+            port,
+            access_key_id,
+        )?;
 
         let credential = self.repository.load_credential(&profile);
         // 資格情報が読めない（保存しない選択をした／DPAPI の復号に失敗した）ときは
         // 「未接続」として扱い、接続ダイアログへ誘導させる（WebDAV と同じ判断）。
         let Some(credential) = credential else {
-            return Err(AppError::CredentialsNotConfigured(format!(
-                "no saved credential for {scheme}://{host}:{port}"
+            return Err(AppError::ConnectionNotRegistered(format!(
+                "{scheme}://{host}:{port}"
             )));
         };
 
@@ -308,6 +289,36 @@ impl S3Connections {
             .unwrap()
             .insert(profile.credential_key(), fs.clone());
         Ok(fs)
+    }
+}
+
+/// `scheme://host:port`（＋空でなければ `access_key_id`）に一致する保存済みプロファイルを 1 件に絞る。
+/// 0 件は未登録、複数件は曖昧（黙って先頭を選ばない）。
+fn select_profile(
+    profiles: Vec<ConnectionProfile>,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    access_key_id: &str,
+) -> Result<ConnectionProfile, AppError> {
+    let mut matches: Vec<ConnectionProfile> = profiles
+        .into_iter()
+        .filter(|p| {
+            p.scheme == scheme
+                && p.host == host
+                && p.port == Some(port)
+                && (access_key_id.is_empty() || p.username.as_deref() == Some(access_key_id))
+        })
+        .collect();
+    match matches.len() {
+        1 => Ok(matches.remove(0)),
+        0 => Err(AppError::ConnectionNotRegistered(format!(
+            "{scheme}://{host}:{port}"
+        ))),
+        n => Err(AppError::ConnectionAmbiguous {
+            endpoint: format!("{scheme}://{host}:{port}"),
+            count: n,
+        }),
     }
 }
 
