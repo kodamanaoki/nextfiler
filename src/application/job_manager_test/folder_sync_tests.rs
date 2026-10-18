@@ -2,7 +2,10 @@
 //! 判定ロジック単体ではなく **列挙と FS 呼び出しを通した経路**で押さえる。
 
 use super::super::*;
-use crate::application::folder_sync::{SyncMode, SyncPlan, SyncScan};
+use crate::application::folder_sync::{
+    ContentVerdict, SyncChoice, SyncCopy, SyncDirection, SyncMode, SyncOptions, SyncOverrides,
+    SyncPlan, SyncScan,
+};
 use crate::domain::file_system::{FileItem, FileType, ProgressInfo};
 use crate::domain::virtual_path::VirtualPath;
 use crate::tests::mocks::{CallLog, MockFileSystem};
@@ -82,6 +85,7 @@ fn scan_job_tolerating(
         target_fs: fs.clone(),
         collected: collected.clone(),
         timestamp_tolerance,
+        compare_content: false,
     }
 }
 
@@ -513,4 +517,190 @@ fn sync_scan_runs_on_the_concurrent_lane_and_apply_on_the_exclusive_one() {
         .lane(),
         JobLane::Exclusive
     );
+}
+
+// ---- #1383: 内容比較・右→左コピー ----
+
+/// 実ファイル（tempdir）で左右を組み、内容比較の有無を選べる走査。
+fn local_scan(left: &std::path::Path, right: &std::path::Path, compare_content: bool) -> SyncScan {
+    let fs: Arc<dyn FileSystem> =
+        Arc::new(crate::infrastructure::local_filesystem::LocalFileSystem::new());
+    let collected = Arc::new(Mutex::new(SyncScan::default()));
+    let job = SyncScanJob {
+        source_root: VirtualPath::from_physical(left.to_path_buf()),
+        target_root: VirtualPath::from_physical(right.to_path_buf()),
+        source_fs: fs.clone(),
+        target_fs: fs,
+        collected: collected.clone(),
+        timestamp_tolerance: Default::default(),
+        compare_content,
+    };
+    assert!(run_job(&job).0.is_ok());
+    collected.lock().unwrap().clone()
+}
+
+/// `dir` に `name` を書き、更新日時を UNIX_EPOCH + `mtime_secs` へ揃える。
+fn write_with_mtime(dir: &std::path::Path, name: &str, data: &[u8], mtime_secs: u64) {
+    let path = dir.join(name);
+    std::fs::write(&path, data).unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.set_modified(UNIX_EPOCH + Duration::from_secs(mtime_secs))
+        .unwrap();
+}
+
+fn local_sides() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let left = root.path().join("left");
+    let right = root.path().join("right");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    (root, left, right)
+}
+
+#[test]
+fn scan_with_content_finds_same_size_same_date_different_content() {
+    let (_root, left, right) = local_sides();
+    write_with_mtime(&left, "a.txt", b"aaaa", 1_000_000);
+    write_with_mtime(&right, "a.txt", b"bbbb", 1_000_000);
+
+    let with = local_scan(&left, &right, true);
+    assert_eq!(with.entries.len(), 1);
+    assert_eq!(with.entries[0].content, ContentVerdict::Differs);
+    assert!(with.compared_content);
+
+    // 対照: 内容を比べなければ日付もサイズも同じなので差分に出ない。
+    assert!(local_scan(&left, &right, false).entries.is_empty());
+}
+
+#[test]
+fn scan_with_content_drops_equal_content_with_different_dates() {
+    let (_root, left, right) = local_sides();
+    write_with_mtime(&left, "a.txt", b"same", 1_000_010);
+    write_with_mtime(&right, "a.txt", b"same", 1_000_000);
+
+    assert!(local_scan(&left, &right, true).entries.is_empty());
+    let without = local_scan(&left, &right, false);
+    assert_eq!(without.entries.len(), 1);
+    assert!(without.entries[0].diff.newer);
+}
+
+#[test]
+fn apply_reverse_copy_writes_into_the_source_side() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(PathBuf::from(r"C:\src"), vec![]);
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![file("only-right.txt", r"C:\dst", 10, 100)],
+    );
+    let scan = scan(&fs);
+    assert_eq!(scan.entries.len(), 1);
+    let mut overrides = SyncOverrides::default();
+    overrides.set(&scan.entries[0], SyncChoice::Reverse);
+    let plan = SyncPlan::build(&scan, SyncMode::Update, SyncOptions::default(), &overrides);
+    assert_eq!(plan.copies.len(), 1);
+    assert_eq!(plan.copies[0].direction, SyncDirection::ToSource);
+
+    let job = SyncApplyJob {
+        plan,
+        source_fs: fs.clone(),
+        target_fs: fs.clone(),
+        hwnd: None,
+        timestamp_tolerance: Default::default(),
+    };
+    assert!(run_job(&job).0.is_ok());
+
+    let ops: Vec<CallLog> = fs
+        .get_calls()
+        .into_iter()
+        .filter(|c| matches!(c, CallLog::DeleteItems(_) | CallLog::CopyItems(_, _)))
+        .collect();
+    // 右の項目が左の親へ届き、右は削除されない。
+    assert_eq!(
+        ops,
+        vec![CallLog::CopyItems(
+            vec![PathBuf::from(r"C:\dst\only-right.txt")],
+            PathBuf::from(r"C:\src")
+        )]
+    );
+}
+
+/// 右→左のグループは**右の FS から読み、左の FS へ書く**（#1383）。
+///
+/// 上のテストは左右に同じモックを渡すので、FS の組を入れ替えなくても緑のまま。左右を別
+/// インスタンスにすると `use_native_transfer` が偽になり、ストリーミング経路（ローカル×
+/// クラウド等と同じ）を通る。落ちる条件: ToSource のグループで `(from_fs, to_fs)` を
+/// 入れ替えない（右のパスを左の FS で開く）。
+#[test]
+fn apply_reverse_copy_reads_the_target_fs_and_writes_the_source_fs() {
+    let left = Arc::new(MockFileSystem::new(vec![]));
+    let right = Arc::new(MockFileSystem::new(vec![]));
+    left.set_directory_listing(PathBuf::from(r"C:\src"), vec![]);
+    right.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![file("only-right.txt", r"C:\dst", 10, 100)],
+    );
+    let right_file = PathBuf::from(r"C:\dst\only-right.txt");
+    right.set_read_data(right_file.clone(), b"0123456789".to_vec());
+
+    let collected = Arc::new(Mutex::new(SyncScan::default()));
+    let scan_job = SyncScanJob {
+        source_root: vpath(r"C:\src"),
+        target_root: vpath(r"C:\dst"),
+        source_fs: left.clone(),
+        target_fs: right.clone(),
+        collected: collected.clone(),
+        timestamp_tolerance: Default::default(),
+        compare_content: false,
+    };
+    assert!(run_job(&scan_job).0.is_ok());
+    let scan = collected.lock().unwrap().clone();
+    let mut overrides = SyncOverrides::default();
+    overrides.set(&scan.entries[0], SyncChoice::Reverse);
+    let job = SyncApplyJob {
+        plan: SyncPlan::build(&scan, SyncMode::Update, SyncOptions::default(), &overrides),
+        source_fs: left.clone(),
+        target_fs: right.clone(),
+        hwnd: None,
+        timestamp_tolerance: Default::default(),
+    };
+    assert!(run_job(&job).0.is_ok());
+
+    let read_from = |fs: &MockFileSystem| {
+        fs.get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::OpenRead(p) if p == &right_file))
+    };
+    assert!(read_from(&right), "右の版は右の FS から読むべき");
+    assert!(!read_from(&left), "右のパスを左の FS で開いてはならない");
+    let writes = |fs: &MockFileSystem| {
+        fs.get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::CreateFile(..) | CallLog::OpenWrite(..)))
+    };
+    assert!(writes(&left), "左の FS へ書くべき");
+    assert!(!writes(&right), "右の FS へは書かない");
+}
+
+#[test]
+fn group_by_dest_separates_directions() {
+    let copy = |direction| SyncCopy {
+        source: vpath(r"C:\a\x.txt"),
+        dest_dir: vpath(r"C:\b"),
+        relative: "x.txt".to_string(),
+        is_dir: false,
+        size: 1,
+        overwrite: false,
+        direction,
+    };
+    let copies = vec![
+        copy(SyncDirection::ToTarget),
+        copy(SyncDirection::ToSource),
+        copy(SyncDirection::ToTarget),
+    ];
+    let groups = crate::application::job_manager::jobs::group_by_dest(&copies);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].2, SyncDirection::ToTarget);
+    assert_eq!(groups[0].3.len(), 2);
+    assert_eq!(groups[1].2, SyncDirection::ToSource);
+    assert_eq!(groups[1].3.len(), 1);
 }

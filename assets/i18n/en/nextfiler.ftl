@@ -2325,13 +2325,35 @@ sync-preview-mode-mirror = Mirror (make right match left)
 sync-preview-col-action = Action
 sync-preview-col-path = Path
 sync-preview-col-size = Size
-sync-preview-op-copy = Copy
-sync-preview-op-overwrite = Overwrite
+sync-preview-col-reason = Reason
+sync-preview-op-copy = → Copy
+sync-preview-op-overwrite = → Overwrite
+sync-preview-op-copy-back = ← Copy
+sync-preview-op-overwrite-back = ← Overwrite
 sync-preview-op-delete = Delete
+sync-preview-op-none = (nothing)
+# Mark for rows whose action was changed from the default per row (#1383).
+sync-preview-manual-mark = {" "}*
+sync-preview-reason-source-only = Left only
+sync-preview-reason-target-only = Right only
+sync-preview-reason-content = Content differs
+sync-preview-reason-size = Size differs
+sync-preview-reason-source-newer = Left is newer
+sync-preview-reason-target-newer = Right is newer
+sync-preview-reason-same = Same
+sync-preview-options = Compare:
+sync-preview-opt-ignore-date = &Ignore dates
+sync-preview-opt-content = Compare &content (rescans)
+sync-preview-row-forward = → &To right
+sync-preview-row-reverse = ← To &left
+sync-preview-row-skip = E&xclude
+sync-preview-row-default = &Default
 sync-preview-folder = Folder
 sync-preview-summary = {$copies} to copy / {$deletes} to delete
+sync-preview-summary-back = {" "}/ {$count} right-to-left
 sync-preview-skipped-links = {" "}({$count} link(s) skipped)
 sync-preview-unreadable = {" "}/ {$count} folder(s) could not be read and were not scanned
+sync-preview-unreadable-files = {" "}/ {$count} file(s) could not be read; content not compared
 sync-preview-execute = &Run
 
 # Folder size calculation (#39)

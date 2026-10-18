@@ -401,7 +401,7 @@ impl FolderCompareController {
         for own_path in &outcome.equal {
             index.record_content_equal(own_path);
         }
-        Self::apply_marks(state, own.pane, &index, criteria, outcome.unreadable);
+        Self::apply_marks(state, own.pane, &index, criteria, outcome.unreadable.len());
     }
 
     /// 条件に該当する行をマークし、件数を知らせる。同期の条件だけのときも、内容比較の完了後も

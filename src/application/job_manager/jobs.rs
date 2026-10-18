@@ -5466,7 +5466,9 @@ impl FileJob for ApplyViewPropsJob {
     }
 }
 
-use crate::application::folder_sync::{SyncCopy, SyncPlan, SyncScan, classify_level};
+use crate::application::folder_sync::{
+    SyncCopy, SyncDirection, SyncPlan, SyncScan, classify_level, content_pairs, resolve_content,
+};
 use crate::domain::file_system::{NameEquivalence, VecSink};
 use crate::domain::job_ui::NoopJobUiDelegate;
 use std::collections::HashMap;
@@ -5489,6 +5491,9 @@ pub struct SyncScanJob {
     /// 更新日時を「同時刻」とみなす許容差（#1485）。比較マーク（#861）と同じ索引を通るので、
     /// **同じ 2 つのフォルダーを見比べたときの判定が両者で一致する**。
     pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
+    /// 同サイズのファイル組の内容まで比べる（#1383）。列挙の後に [`ContentCompareJob`] を
+    /// 再利用して読み取り、結果を [`resolve_content`] で走査結果へ畳む。
+    pub compare_content: bool,
 }
 
 impl SyncScanJob {
@@ -5518,6 +5523,7 @@ impl SyncScanJob {
             &target_items,
             case,
             self.timestamp_tolerance,
+            self.compare_content,
         );
         let found = {
             let mut guard = self.collected.lock().unwrap_or_else(|e| e.into_inner());
@@ -5592,7 +5598,32 @@ impl FileJob for SyncScanJob {
             .source_fs
             .name_equivalence()
             .stricter(self.target_fs.name_equivalence());
-        self.walk(&self.source_root, &self.target_root, "", case, ctx, true)
+        self.walk(&self.source_root, &self.target_root, "", case, ctx, true)?;
+        if !self.compare_content {
+            return Ok(());
+        }
+        // 内容比較（#1383）。ロックは組の取り出しの間だけ持ち、読み取り中は離す。
+        let pairs = {
+            let guard = self.collected.lock().unwrap_or_else(|e| e.into_inner());
+            content_pairs(&guard)
+        };
+        let result = if pairs.is_empty() {
+            ContentCompareResult::default()
+        } else {
+            let out = Arc::new(Mutex::new(ContentCompareResult::default()));
+            ContentCompareJob {
+                pairs,
+                own_fs: self.source_fs.clone(),
+                other_fs: self.target_fs.clone(),
+                collected: out.clone(),
+            }
+            .execute(ctx)?;
+            let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let mut guard = self.collected.lock().unwrap_or_else(|e| e.into_inner());
+        resolve_content(&mut guard, &result);
+        Ok(())
     }
 
     fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
@@ -5606,6 +5637,8 @@ impl FileJob for SyncScanJob {
 /// 逆操作を 1 つの Undo エントリで表せない（コピーを消して削除を戻す、を 1 手で正しくやる
 /// 手段が無い）。恒久削除（#862）と同じく、呼び出し側も Undo 文脈を登録しない。ミラーの
 /// 削除はごみ箱経由なので、そこからの復元で戻せる。
+///
+/// 行ごとの方向変更（#1383）で、右→左のコピー（[`SyncDirection::ToSource`]）も運ぶ。
 pub struct SyncApplyJob {
     pub plan: SyncPlan,
     pub source_fs: Arc<dyn FileSystem>,
@@ -5658,7 +5691,8 @@ impl SyncApplyJob {
         Ok(())
     }
 
-    /// 差分を右へ転送する。宛先ディレクトリごとにまとめて 1 回の転送にする。
+    /// 差分を転送する（既定は左→右。行ごとの方向変更で右→左も運ぶ、#1383）。宛先ディレクトリ
+    /// ×向きごとにまとめて 1 回の転送にする。
     fn copy_differences(
         &self,
         ctx: &JobContext,
@@ -5678,7 +5712,7 @@ impl SyncApplyJob {
         // プレビューの差分判定とダイアログの「新しい」印が別の規則で決まる。
         let mut unexpected =
             ConflictResolver::for_policy(ctx.ui, true, None, self.timestamp_tolerance);
-        for (dest_dir, overwrite, items) in group_by_dest(&self.plan.copies) {
+        for (dest_dir, overwrite, direction, items) in group_by_dest(&self.plan.copies) {
             let conflict: &mut ConflictResolver = if overwrite {
                 &mut preapproved
             } else {
@@ -5690,8 +5724,13 @@ impl SyncApplyJob {
                 .map(|c| c.source.file_name().unwrap_or_default())
                 .collect();
             let dest = dest_dir.to_fs_path();
-            if use_native_transfer(self.source_fs.as_ref(), self.target_fs.as_ref()) {
-                self.source_fs
+            // 右→左のグループは出所と宛先の FS を入れ替える（#1383）。
+            let (from_fs, to_fs) = match direction {
+                SyncDirection::ToTarget => (&self.source_fs, &self.target_fs),
+                SyncDirection::ToSource => (&self.target_fs, &self.source_fs),
+            };
+            if use_native_transfer(from_fs.as_ref(), to_fs.as_ref()) {
+                from_fs
                     .as_writable()
                     .map(|w| {
                         w.copy_items(
@@ -5717,9 +5756,9 @@ impl SyncApplyJob {
                     None,
                     // 同期はミラーなので改名しない（#1479）。
                     None,
-                    self.source_fs.clone(),
+                    from_fs.clone(),
                     dest,
-                    self.target_fs.clone(),
+                    to_fs.clone(),
                     progress,
                     Some(ctx.cancellation_token),
                     conflict,
@@ -6156,20 +6195,33 @@ impl FileJob for FolderSizeJob {
 /// コピーを「宛先ディレクトリ × 上書きかどうか」でまとめる。
 ///
 /// 宛先でまとめるのは `copy_items` が宛先 1 つに複数の元を渡す形のため（階層をまたぐ同期は
-/// この単位に割り直す必要がある）。上書きかどうかでも分けるのは、事前承認できるのが
+/// この単位に割り直す必要がある）。向き（#1383）でも分けるのは、出所 FS と宛先 FS が
+/// 入れ替わるため。上書きかどうかでも分けるのは、事前承認できるのが
 /// 「プレビューで上書きと示した項目」だけで、同じ呼び出しに新規コピーを混ぜると
 /// そちらまで無確認で上書きしてしまうため。最初に現れた順序を保つ（プレビューの並びと
 /// 実行順を一致させる）。
-fn group_by_dest(copies: &[SyncCopy]) -> Vec<(VirtualPath, bool, Vec<&SyncCopy>)> {
-    let mut groups: Vec<(VirtualPath, bool, Vec<&SyncCopy>)> = Vec::new();
-    let mut index: HashMap<(String, bool), usize> = HashMap::new();
+pub(super) fn group_by_dest(
+    copies: &[SyncCopy],
+) -> Vec<(VirtualPath, bool, SyncDirection, Vec<&SyncCopy>)> {
+    let mut groups: Vec<(VirtualPath, bool, SyncDirection, Vec<&SyncCopy>)> = Vec::new();
+    let mut index: HashMap<(String, bool, bool), usize> = HashMap::new();
     for copy in copies {
-        let key = (copy.dest_dir.to_canonical_url(), copy.overwrite);
+        let key = (
+            copy.dest_dir.to_canonical_url(),
+            copy.overwrite,
+            // `SyncDirection` は Hash を持たないので、向きは「右→左か」の真偽で鍵に入れる。
+            copy.direction == SyncDirection::ToSource,
+        );
         match index.get(&key) {
-            Some(&at) => groups[at].2.push(copy),
+            Some(&at) => groups[at].3.push(copy),
             None => {
                 index.insert(key, groups.len());
-                groups.push((copy.dest_dir.clone(), copy.overwrite, vec![copy]));
+                groups.push((
+                    copy.dest_dir.clone(),
+                    copy.overwrite,
+                    copy.direction,
+                    vec![copy],
+                ));
             }
         }
     }
@@ -7401,7 +7453,7 @@ impl ContentCompareJob {
                     "内容比較の全体ハッシュに失敗: {}: {e}",
                     pair.own_path.display()
                 );
-                result.unreadable += 1;
+                result.unreadable.push(pair.own_path.clone());
                 p.credit(pair.size.saturating_sub(head).saturating_mul(2));
                 return Ok(());
             }
@@ -7427,7 +7479,7 @@ impl ContentCompareJob {
                     "内容比較の全体ハッシュに失敗: {}: {e}",
                     pair.other_path.display()
                 );
-                result.unreadable += 1;
+                result.unreadable.push(pair.own_path.clone());
             }
         }
         Ok(())
@@ -7470,7 +7522,7 @@ impl ContentCompareJob {
                     "内容比較の先頭ハッシュに失敗: {}: {e}",
                     pair.own_path.display()
                 );
-                result.unreadable += 1;
+                result.unreadable.push(pair.own_path.clone());
                 p.note_item(&pair.name);
                 return Ok(());
             }
@@ -7498,7 +7550,7 @@ impl ContentCompareJob {
                     "内容比較の先頭ハッシュに失敗: {}: {e}",
                     pair.other_path.display()
                 );
-                result.unreadable += 1;
+                result.unreadable.push(pair.own_path.clone());
                 p.note_item(&pair.name);
                 return Ok(());
             }

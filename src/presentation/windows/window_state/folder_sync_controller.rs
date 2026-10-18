@@ -13,11 +13,12 @@
 //! [`on_scan_complete`]: FolderSyncController::on_scan_complete
 
 use super::{FileOperationController, OpLabel, WindowState, popup_host};
-use crate::application::folder_sync::{SyncScan, paths_overlap};
+use crate::application::folder_sync::{SyncOverrides, SyncScan, paths_overlap};
 use crate::domain::FileSystem;
 use crate::domain::file_system::is_same_filesystem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
+use crate::presentation::dialogs::sync_preview_dialog::{SyncPreviewOutcome, SyncPreviewRequest};
 use crate::presentation::utils::is_non_folder_listing;
 use crate::presentation::windows::main_window::app_message::{
     AppMessage, ModalDialogKind, post_app_message,
@@ -39,6 +40,9 @@ pub struct PendingSync {
     /// 変えられても、プレビューに出した差分と、実行中に出うる上書き確認の「新しい」印が
     /// 同じ規則で決まる（パスと FS をここで抱えているのと同じ理由）。
     pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
+    /// 行ごとの上書き（#1383）。初回の走査では空で、「内容も比較」の切り替えで走査し直すときに
+    /// プレビューから持ち越したものが入る（相対パスがキーなので再走査の結果へそのまま当たる）。
+    pub overrides: SyncOverrides,
 }
 
 /// 同期元・同期先に据えられない理由（#2256 / #2289 / #2297）。理由ごとにトーストの文言が違う。
@@ -156,14 +160,31 @@ impl FolderSyncController {
             source_fs: source.get_current_fs(),
             target_fs: target.get_current_fs(),
             timestamp_tolerance: tolerance,
+            overrides: SyncOverrides::default(),
         };
+        Self::submit_scan(state, pending);
+    }
 
+    /// 走査ジョブを投入し、完了で引けるよう `pending` を JobId に紐付ける。
+    ///
+    /// 初回（[`Self::start`]）と「内容も比較」の切り替えによる再走査（[`Self::open_preview`]）の
+    /// 合流点。内容まで読むかは**今のセッションの選択**（`sync_options`）から取る——再走査は
+    /// 呼ぶ前にそこへ新しい選択を書いてある。起点・FS・許容差は `pending` が持つ投入時の値を
+    /// そのまま使う（再走査でペインを読み直すと、その間に動かしたペインを同期してしまう）。
+    fn submit_scan(state: &mut WindowState, pending: PendingSync) {
+        let compare_content = state
+            .ui
+            .ui_components
+            .sync_options
+            .unwrap_or_default()
+            .compare_content;
         state.ui.current_op_label = Some(OpLabel::new(crate::fl!("progress-operation-sync-scan")));
         let collected = pending.collected.clone();
         let source_root = pending.source_root.clone();
         let target_root = pending.target_root.clone();
         let source_fs = pending.source_fs.clone();
         let target_fs = pending.target_fs.clone();
+        let tolerance = pending.timestamp_tolerance;
         // 採番された JobId に `pending` を紐付ける必要があるため、投入したものをクロージャの
         // 外へ持ち出す。Undo 文脈は登録しない（同期はコピーと削除が混在し 1 手で戻せない）。
         let mut submitted = None;
@@ -175,6 +196,7 @@ impl FolderSyncController {
                 target_fs,
                 collected,
                 tolerance,
+                compare_content,
             );
             submitted = Some(id);
             Some(id)
@@ -182,6 +204,26 @@ impl FolderSyncController {
         if let Some(id) = submitted {
             state.ui.pending_folder_sync.insert(id, pending);
         }
+    }
+
+    /// プレビューを開かず「差分はありません」のトーストで終えてよい走査結果か。
+    ///
+    /// 差分ゼロでプレビューを出すと空の一覧を閉じるだけの操作になるので、原則はトーストで返す。
+    /// ただし次のどれかに当たるなら、空でもプレビューを開く（実行対象が無いので実行ボタンは
+    /// 無効のまま）。
+    ///
+    /// - **読めなかったフォルダーがある**（#940）。走査できなかった枝の分だけ結果は不完全で、
+    ///   「差分はありません」は同期済みだと誤解させる。
+    /// - **内容を読めなかったファイルがある**（#1383）。日付・サイズが同じで内容を比べられ
+    ///   なかった組は一覧から外れるので、件数をサマリで見せないと一致を確かめたように見える。
+    /// - **内容まで比べていない**（#1383）。日付・サイズが同じで中身だけ違うファイルは、内容
+    ///   比較なしでは差分に現れない。「内容も比較」のチェックボックスはプレビューにしか無いので、
+    ///   ここで閉じるとその比較を始める入口が無くなる。
+    fn closes_with_toast(scan: &SyncScan) -> bool {
+        scan.entries.is_empty()
+            && scan.unreadable == 0
+            && scan.unreadable_files == 0
+            && scan.compared_content
     }
 
     /// 走査ジョブ（#940）の完了を受け、差分のプレビューを投函する。
@@ -226,28 +268,31 @@ impl FolderSyncController {
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
-        // 差分ゼロでプレビューを出すと、空の一覧を閉じるだけの操作になる。結果は toast で返す。
-        //
-        // ただし読めなかったフォルダーがあるなら「差分はありません」で終えてはいけない。
-        // 走査できなかった枝の分だけプレビューは不完全で、同期済みだと誤解させるため、
-        // 件数を示すプレビューを出す（実行対象が無いので実行ボタンは無効のまま）。
-        if scan.entries.is_empty() && scan.unreadable == 0 {
+        if Self::closes_with_toast(&scan) {
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::info(crate::fl!("toast-sync-no-differences")));
             }
             return;
         }
-        let initial = state.ui.ui_components.sync_mode.unwrap_or_default();
+        let mode = state.ui.ui_components.sync_mode.unwrap_or_default();
+        let options = state.ui.ui_components.sync_options.unwrap_or_default();
         let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
         let dialog_service = state.services.dialog_service.clone();
 
         // --- 2. モーダル中: `WindowState` の借用はゼロ ---
-        let plan = dialog_service.show_sync_preview_dialog(
+        let outcome = dialog_service.show_sync_preview_dialog(
             window,
-            scan,
-            &pending.source_root.address_bar_path(),
-            &pending.target_root.address_bar_path(),
-            initial,
+            SyncPreviewRequest {
+                scan,
+                source_path: &pending.source_root.address_bar_path(),
+                target_path: &pending.target_root.address_bar_path(),
+                mode,
+                options,
+                overrides: pending.overrides.clone(),
+                // ← は左（同期元）を書き込み先にする。書けない FS（読み取り専用の書庫等）なら
+                // プレビューで塞ぐ（#1383）。
+                source_writable: pending.source_fs.as_writable().is_some(),
+            },
             h_font,
         );
 
@@ -255,12 +300,34 @@ impl FolderSyncController {
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
-        let Some(plan) = plan else {
-            return;
+        let plan = match outcome {
+            SyncPreviewOutcome::Cancel => return,
+            SyncPreviewOutcome::Rescan {
+                mode,
+                options,
+                overrides,
+            } => {
+                // 「内容も比較」の切り替え（#1383）。選択を覚えてから同じ起点を走査し直す。
+                // 収集先は作り直す（前回の結果へ積み足すと行が二重になる）。
+                state.ui.ui_components.sync_mode = Some(mode);
+                state.ui.ui_components.sync_options = Some(options);
+                Self::submit_scan(
+                    state,
+                    PendingSync {
+                        collected: Arc::new(Mutex::new(SyncScan::default())),
+                        overrides,
+                        ..pending
+                    },
+                );
+                return;
+            }
+            SyncPreviewOutcome::Execute(plan) => plan,
         };
-        // 選んだモードはセッション内で覚え、次回の初期値にする（同じモードで別フォルダーを
-        // 同期していくのが主用途。#861 の比較条件と同じ扱いで、config へは永続化しない）。
+        // 選んだモードとオプションはセッション内で覚え、次回の初期値にする（同じモードで別
+        // フォルダーを同期していくのが主用途。#861 の比較条件と同じ扱いで、config へは永続化
+        // しない）。
         state.ui.ui_components.sync_mode = Some(plan.mode);
+        state.ui.ui_components.sync_options = Some(plan.options);
 
         state.ui.current_op_label = Some(OpLabel::new(crate::fl!("progress-operation-sync-apply")));
         // **同期は転送の合流点（`submit_transfer_with_policy`）を通らない。恒久的な例外**（#1916）。

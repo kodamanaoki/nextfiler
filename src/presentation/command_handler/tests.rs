@@ -3,7 +3,7 @@ use super::file_ops::FileOpsHandler;
 use super::navigation::NavigationHandler;
 use super::view::ViewHandler;
 use crate::application::folder_compare::{CompareCriteria, ItemDiff};
-use crate::application::folder_sync::{SyncEntry, SyncMode, SyncPlan, SyncScan};
+use crate::application::folder_sync::{ContentVerdict, SyncEntry, SyncMode, SyncPlan, SyncScan};
 use crate::application::item_model::FileItemModel;
 use crate::application::job_manager::{JobManager, ListDirectoryNotifier};
 use crate::domain::config::AppConfig;
@@ -1877,7 +1877,7 @@ fn pending_compare_mark(
     crate::presentation::windows::window_state::PendingCompareMark {
         collected: Arc::new(Mutex::new(ContentCompareResult {
             equal: equal.iter().map(std::path::PathBuf::from).collect(),
-            unreadable: 0,
+            unreadable: Vec::new(),
         })),
         index,
         criteria: criteria_only(|c| c.content_equal = true),
@@ -1963,6 +1963,7 @@ fn pending_sync(setup: &TestSetup, scan: SyncScan) -> PendingSync {
         source_fs: panes[0].get_current_fs(),
         target_fs: panes[1].get_current_fs(),
         timestamp_tolerance: Default::default(),
+        overrides: Default::default(),
     }
 }
 
@@ -1988,9 +1989,18 @@ fn one_difference(setup: &TestSetup) -> SyncScan {
                 missing: true,
                 ..ItemDiff::default()
             },
+            source_parent: setup.state.ui.pane_manager.panes[0]
+                .get_current_path()
+                .clone(),
+            target_size: 0,
+            kind_mismatch: false,
+            target_is_link: false,
+            content: ContentVerdict::NotCompared,
         }],
         skipped_links: 0,
         unreadable: 0,
+        compared_content: false,
+        unreadable_files: 0,
     }
 }
 
@@ -2076,18 +2086,55 @@ fn folder_sync_previews_unreadable_branches_even_without_differences() {
     );
 }
 
-#[test]
-fn folder_sync_shows_no_preview_when_there_are_no_differences() {
-    // 空の一覧を閉じるだけの操作をさせない。結果は toast で返す。
+/// 走査結果 `scan` でプレビューが開いたか（開いたなら渡された走査結果）。
+fn previewed_scan(scan: SyncScan) -> Option<SyncScan> {
     let mut setup = TestSetup::new();
     setup.make_dual_panes("C:\\test_dir");
     let dialogs = setup.attach_dialog_service();
-    let pending = pending_sync(&setup, SyncScan::default());
+    let pending = pending_sync(&setup, scan);
+    dialogs.push_sync_preview_result(None);
 
     with_modal_pump(&mut setup.state, |_, w| {
         FolderSyncController::on_scan_complete(w, pending)
     });
-    assert!(dialogs.sync_preview_scan.lock().unwrap().is_none());
+    dialogs.sync_preview_scan.lock().unwrap().clone()
+}
+
+#[test]
+fn folder_sync_shows_no_preview_when_content_was_compared_and_nothing_differs() {
+    // 内容まで比べて差分ゼロなら、空の一覧を閉じるだけの操作をさせない。結果は toast で返す。
+    assert_eq!(
+        previewed_scan(SyncScan {
+            compared_content: true,
+            ..SyncScan::default()
+        }),
+        None
+    );
+}
+
+/// 内容まで比べていない走査で差分ゼロなら、空でもプレビューを開く（#1383 PR#2731 レビュー）。
+///
+/// 日付・サイズが同じで中身だけ違うファイルは、内容比較なしの走査では差分に現れない。
+/// 「内容も比較」はプレビューにしか無いので、ここで toast で閉じるとその比較を始める入口が
+/// 無くなる。落ちる条件: 差分ゼロの判定が `compared_content` を見ない。
+#[test]
+fn folder_sync_previews_an_empty_scan_that_did_not_compare_content() {
+    let scan = SyncScan::default();
+    assert_eq!(previewed_scan(scan.clone()), Some(scan));
+}
+
+/// 内容を読めなかったファイルしか無くても「差分はありません」で終えない（#1383 PR#2731 レビュー）。
+///
+/// 日付・サイズが同じで内容を読めなかった組は一覧から外れ、件数だけが残る。toast で閉じると
+/// 一致を確かめたように見える。落ちる条件: 差分ゼロの判定が `unreadable_files` を見ない。
+#[test]
+fn folder_sync_previews_files_whose_content_could_not_be_read() {
+    let scan = SyncScan {
+        compared_content: true,
+        unreadable_files: 1,
+        ..SyncScan::default()
+    };
+    assert_eq!(previewed_scan(scan.clone()), Some(scan));
 }
 
 #[test]
@@ -2153,6 +2200,112 @@ fn folder_sync_keeps_the_previous_mode_when_the_preview_is_cancelled() {
         setup.state.ui.ui_components.sync_mode,
         Some(SyncMode::Mirror)
     );
+}
+
+/// 「内容も比較」の切り替え（#1383）は、選択を覚えたうえで**同じ起点の走査を投入し直し**、
+/// 行ごとの上書きを次のプレビューへ持ち越す。
+///
+/// 落ちる条件: `Rescan` をキャンセル扱いにする／上書きを `pending` へ載せない／選択を
+/// `sync_options` へ書かない（書かないと再走査が内容を読まない）。
+#[test]
+fn folder_sync_rescan_resubmits_the_scan_with_the_new_options_and_overrides() {
+    use crate::application::folder_sync::{SyncChoice, SyncOptions, SyncOverrides};
+    use crate::presentation::dialogs::sync_preview_dialog::SyncPreviewOutcome;
+
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_job_manager();
+    let scan = one_difference(&setup);
+    let pending = pending_sync(&setup, scan.clone());
+    let (source_root, target_root) = (pending.source_root.clone(), pending.target_root.clone());
+    let mut overrides = SyncOverrides::default();
+    overrides.set(&scan.entries[0], SyncChoice::Skip);
+    let options = SyncOptions {
+        ignore_date: true,
+        compare_content: true,
+    };
+    dialogs.push_sync_preview_outcome(SyncPreviewOutcome::Rescan {
+        mode: SyncMode::Mirror,
+        options,
+        overrides: overrides.clone(),
+    });
+
+    with_modal_pump(&mut setup.state, |_, w| {
+        FolderSyncController::on_scan_complete(w, pending)
+    });
+
+    assert_eq!(setup.state.ui.ui_components.sync_options, Some(options));
+    assert_eq!(
+        setup.state.ui.ui_components.sync_mode,
+        Some(SyncMode::Mirror)
+    );
+    let resubmitted = setup
+        .state
+        .ui
+        .pending_folder_sync
+        .values()
+        .next()
+        .expect("再走査が投入されるべき");
+    assert_eq!(resubmitted.overrides, overrides);
+    assert_eq!(resubmitted.source_root, source_root);
+    assert_eq!(resubmitted.target_root, target_root);
+}
+
+/// プレビューには、セッションで覚えたモード・オプションと持ち越した上書きがそのまま渡る（#1383）。
+#[test]
+fn folder_sync_hands_the_remembered_options_and_overrides_to_the_preview() {
+    use crate::application::folder_sync::{SyncChoice, SyncOptions};
+
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let dialogs = setup.attach_dialog_service();
+    let options = SyncOptions {
+        ignore_date: true,
+        compare_content: false,
+    };
+    setup.state.ui.ui_components.sync_options = Some(options);
+    let scan = one_difference(&setup);
+    let mut pending = pending_sync(&setup, scan.clone());
+    pending.overrides.set(&scan.entries[0], SyncChoice::Skip);
+    let overrides = pending.overrides.clone();
+    dialogs.push_sync_preview_result(None);
+
+    with_modal_pump(&mut setup.state, |_, w| {
+        FolderSyncController::on_scan_complete(w, pending)
+    });
+    assert_eq!(
+        dialogs.sync_preview_initial.lock().unwrap().clone(),
+        Some((SyncMode::Update, options, overrides))
+    );
+}
+
+/// 実行したプランのオプションも次回の初期値として覚える（#1383。`sync_mode` と同じ扱い）。
+#[test]
+fn folder_sync_remembers_the_approved_options_for_the_next_run() {
+    use crate::application::folder_sync::{SyncOptions, SyncOverrides};
+
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_job_manager();
+    let pending = pending_sync(&setup, one_difference(&setup));
+    let options = SyncOptions {
+        ignore_date: true,
+        compare_content: false,
+    };
+    let plan = SyncPlan::build(
+        &one_difference(&setup),
+        SyncMode::Update,
+        options,
+        &SyncOverrides::default(),
+    );
+    dialogs.push_sync_preview_result(Some(plan));
+
+    with_modal_pump(&mut setup.state, |_, w| {
+        FolderSyncController::on_scan_complete(w, pending)
+    });
+    assert_eq!(setup.state.ui.ui_components.sync_options, Some(options));
 }
 
 #[test]

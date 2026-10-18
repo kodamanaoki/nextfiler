@@ -499,13 +499,10 @@ mod tests {
         fn show_sync_preview_dialog(
             &self,
             _parent: HWND,
-            _scan: crate::application::folder_sync::SyncScan,
-            _source_path: &str,
-            _target_path: &str,
-            _initial: crate::application::folder_sync::SyncMode,
+            _request: crate::presentation::dialogs::sync_preview_dialog::SyncPreviewRequest<'_>,
             _h_font: windows::Win32::Graphics::Gdi::HFONT,
-        ) -> Option<crate::application::folder_sync::SyncPlan> {
-            None
+        ) -> crate::presentation::dialogs::sync_preview_dialog::SyncPreviewOutcome {
+            Default::default()
         }
 
         fn show_delete_confirm_dialog(

@@ -73,6 +73,10 @@ pub struct UIComponents {
     /// `None`（まだ一度も使っていない）なら削除を伴わない
     /// [`SyncMode::default`](crate::application::folder_sync::SyncMode::default) で開く。
     pub sync_mode: Option<crate::application::folder_sync::SyncMode>,
+    /// 直前にプレビューで選んだ同期の判定オプション（#1383）。`compare_content` は次回の
+    /// **走査**に、`ignore_date` は次回プレビューの初期値に使う。`sync_mode` と同じ扱い
+    /// （セッション内のみ）。`None` なら日付で比べ、内容は読まない。
+    pub sync_options: Option<crate::application::folder_sync::SyncOptions>,
     /// 取得待ちのパンくずフライアウト（#825）。シェブロンを押してから子一覧が届くまでの間だけ
     /// `Some`。到着した結果がこの要求のものかを照合し、古い結果を捨てるために持つ。
     pub breadcrumb_flyout: Option<BreadcrumbFlyoutPending>,

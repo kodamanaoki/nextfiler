@@ -2313,13 +2313,35 @@ sync-preview-mode-mirror = ミラー（右を左に合わせる）
 sync-preview-col-action = 操作
 sync-preview-col-path = パス
 sync-preview-col-size = サイズ
-sync-preview-op-copy = コピー
-sync-preview-op-overwrite = 上書き
+sync-preview-col-reason = 理由
+sync-preview-op-copy = → コピー
+sync-preview-op-overwrite = → 上書き
+sync-preview-op-copy-back = ← コピー
+sync-preview-op-overwrite-back = ← 上書き
 sync-preview-op-delete = 削除
+sync-preview-op-none = （何もしない）
+# 行ごとの上書きで既定と違う操作になった行の印（#1383）。
+sync-preview-manual-mark = {" "}*
+sync-preview-reason-source-only = 左のみ
+sync-preview-reason-target-only = 右のみ
+sync-preview-reason-content = 内容が違う
+sync-preview-reason-size = サイズが違う
+sync-preview-reason-source-newer = 左が新しい
+sync-preview-reason-target-newer = 右が新しい
+sync-preview-reason-same = 同一
+sync-preview-options = 比較:
+sync-preview-opt-ignore-date = 日付を無視(&I)
+sync-preview-opt-content = 内容も比較（再走査）(&C)
+sync-preview-row-forward = → 右へ(&T)
+sync-preview-row-reverse = ← 左へ(&L)
+sync-preview-row-skip = 除外(&X)
+sync-preview-row-default = 既定に戻す(&D)
 sync-preview-folder = フォルダー
 sync-preview-summary = コピー {$copies} 件 / 削除 {$deletes} 件
+sync-preview-summary-back = {" "}／ 右→左 {$count} 件
 sync-preview-skipped-links = {" "}（リンク {$count} 件は対象外）
 sync-preview-unreadable = {" "}／ {$count} 個のフォルダーを読めず未走査
+sync-preview-unreadable-files = {" "}／ {$count} 件のファイルは読めず内容未比較
 sync-preview-execute = 実行(&R)
 
 # フォルダーサイズ計算（#39）
