@@ -12,16 +12,15 @@ use std::path::{Component, Path, Prefix};
 
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_DEVCAP_REMOVABLE, CM_DRP_CAPABILITIES, CM_Get_DevNode_Registry_PropertyW, CM_Get_Parent,
-    CM_Request_Device_EjectW, CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO,
-    PNP_VETO_TYPE, PNP_VetoAlreadyRemoved, PNP_VetoDevice, PNP_VetoDriver,
-    PNP_VetoIllegalDeviceRequest, PNP_VetoInsufficientPower, PNP_VetoInsufficientRights,
-    PNP_VetoLegacyDevice, PNP_VetoLegacyDriver, PNP_VetoNonDisableable, PNP_VetoOutstandingOpen,
-    PNP_VetoPendingClose, PNP_VetoTypeUnknown, PNP_VetoWindowsApp, PNP_VetoWindowsService,
-    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
-    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInterfaceDetailW,
+    CM_Request_Device_EjectW, CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, PNP_VETO_TYPE,
+    PNP_VetoAlreadyRemoved, PNP_VetoDevice, PNP_VetoDriver, PNP_VetoIllegalDeviceRequest,
+    PNP_VetoInsufficientPower, PNP_VetoInsufficientRights, PNP_VetoLegacyDevice,
+    PNP_VetoLegacyDriver, PNP_VetoNonDisableable, PNP_VetoOutstandingOpen, PNP_VetoPendingClose,
+    PNP_VetoTypeUnknown, PNP_VetoWindowsApp, PNP_VetoWindowsService, SP_DEVICE_INTERFACE_DATA,
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiEnumDeviceInterfaces,
+    SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_DEVICE_CD_ROM, FILE_DEVICE_DVD, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
     FILE_SHARE_WRITE, GetDriveTypeW, OPEN_EXISTING,
@@ -31,7 +30,7 @@ use windows::Win32::System::Ioctl::{
     GUID_DEVINTERFACE_CDROM, GUID_DEVINTERFACE_DISK, IOCTL_STORAGE_GET_DEVICE_NUMBER,
     STORAGE_DEVICE_NUMBER,
 };
-use windows::core::{GUID, PCWSTR};
+use windows::core::{GUID, Owned, PCWSTR};
 
 use super::drives_root_filesystem::with_fail_critical_errors;
 
@@ -132,21 +131,10 @@ pub fn drive_letter_of(path: &Path) -> Option<char> {
     Some((letter as char).to_ascii_uppercase())
 }
 
-/// 閉じ忘れを防ぐハンドルの RAII。
-struct OwnedHandle(HANDLE);
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` は `CreateFileW` が返した有効なハンドルで、ここで一度だけ閉じる。
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-
-fn open_device(path_wide: &[u16]) -> Option<OwnedHandle> {
+fn open_device(path_wide: &[u16]) -> Option<Owned<HANDLE>> {
     // SAFETY: `path_wide` は NUL 終端済みで、呼び出し中は生存する。アクセス権 0 なので
-    // メディアの読み書きはせず、ハンドルは `OwnedHandle` が閉じる。
+    // メディアの読み書きはせず、返ったハンドルは所有権ごと `Owned` へ預けて閉じさせる
+    // （自前の RAII 包みは書かない、guide 1.10）。
     unsafe {
         CreateFileW(
             PCWSTR(path_wide.as_ptr()),
@@ -157,19 +145,19 @@ fn open_device(path_wide: &[u16]) -> Option<OwnedHandle> {
             FILE_FLAGS_AND_ATTRIBUTES(0),
             None,
         )
+        .ok()
+        .map(|handle| Owned::new(handle))
     }
-    .ok()
-    .map(OwnedHandle)
 }
 
-fn device_number_of(handle: &OwnedHandle) -> Option<STORAGE_DEVICE_NUMBER> {
+fn device_number_of(handle: &Owned<HANDLE>) -> Option<STORAGE_DEVICE_NUMBER> {
     let mut number = STORAGE_DEVICE_NUMBER::default();
     let mut returned = 0u32;
     // SAFETY: 出力バッファは `number`（`#[repr(C)]`）で、サイズも同じ型から取る。
     // 同期呼び出し（OVERLAPPED 無し）なので戻り後にバッファは参照されない。
     unsafe {
         DeviceIoControl(
-            handle.0,
+            **handle,
             IOCTL_STORAGE_GET_DEVICE_NUMBER,
             None,
             0,
@@ -187,22 +175,11 @@ fn wide_nul(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// `HDEVINFO` を必ず破棄する RAII。
-struct DeviceInfoSet(HDEVINFO);
-
-impl Drop for DeviceInfoSet {
-    fn drop(&mut self) {
-        // SAFETY: `SetupDiGetClassDevsW` が返した有効なセットで、ここで一度だけ破棄する。
-        unsafe {
-            let _ = SetupDiDestroyDeviceInfoList(self.0);
-        }
-    }
-}
-
 /// `class_guid` のデバイスインターフェースを列挙し、`target` と同じ
 /// （DeviceType, DeviceNumber）を持つものの DEVINST を返す。
 fn find_devinst(class_guid: &GUID, target: &STORAGE_DEVICE_NUMBER) -> Option<u32> {
-    // SAFETY: `class_guid` は呼び出し中生存する。戻りは `DeviceInfoSet` が破棄する。
+    // SAFETY: `class_guid` は呼び出し中生存する。返ったセットは所有権ごと `Owned` へ預け、
+    // `HDEVINFO` の `Free`（`SetupDiDestroyDeviceInfoList`）で一度だけ破棄させる。
     let set = unsafe {
         SetupDiGetClassDevsW(
             Some(class_guid),
@@ -210,9 +187,9 @@ fn find_devinst(class_guid: &GUID, target: &STORAGE_DEVICE_NUMBER) -> Option<u32
             None,
             DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
         )
-    }
-    .ok()
-    .map(DeviceInfoSet)?;
+        .ok()
+        .map(|set| Owned::new(set))
+    }?;
 
     let mut index = 0u32;
     loop {
@@ -221,7 +198,7 @@ fn find_devinst(class_guid: &GUID, target: &STORAGE_DEVICE_NUMBER) -> Option<u32
             ..Default::default()
         };
         // SAFETY: `iface` は cbSize を設定済みの出力構造体。列挙し尽くすと Err で抜ける。
-        if unsafe { SetupDiEnumDeviceInterfaces(set.0, None, class_guid, index, &mut iface) }
+        if unsafe { SetupDiEnumDeviceInterfaces(*set, None, class_guid, index, &mut iface) }
             .is_err()
         {
             return None;
@@ -232,7 +209,7 @@ fn find_devinst(class_guid: &GUID, target: &STORAGE_DEVICE_NUMBER) -> Option<u32
         let mut required = 0u32;
         // SAFETY: 詳細バッファ無し・サイズ 0 でサイズだけ問い合わせる。
         let _ = unsafe {
-            SetupDiGetDeviceInterfaceDetailW(set.0, &iface, None, 0, Some(&mut required), None)
+            SetupDiGetDeviceInterfaceDetailW(*set, &iface, None, 0, Some(&mut required), None)
         };
         let header = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
         if (required as usize) < header {
@@ -251,7 +228,7 @@ fn find_devinst(class_guid: &GUID, target: &STORAGE_DEVICE_NUMBER) -> Option<u32
         let got = unsafe {
             (*detail).cbSize = header as u32;
             SetupDiGetDeviceInterfaceDetailW(
-                set.0,
+                *set,
                 &iface,
                 Some(detail),
                 required,
@@ -277,7 +254,7 @@ fn find_devinst(class_guid: &GUID, target: &STORAGE_DEVICE_NUMBER) -> Option<u32
     }
 }
 
-fn open_device_ptr(path: *const u16) -> Option<OwnedHandle> {
+fn open_device_ptr(path: *const u16) -> Option<Owned<HANDLE>> {
     // SAFETY: 呼び出し元が NUL 終端の有効な UTF-16 文字列を渡す。
     let len = unsafe { (0..).take_while(|&i| *path.add(i) != 0).count() };
     // SAFETY: 直前に長さを数えた範囲（終端 NUL を含む）。
