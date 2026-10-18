@@ -7,7 +7,7 @@
 //!
 //! 数値欄は `ES_NUMBER` で数字以外を弾き、保存前に [`Config::virtual_trash_days`] /
 //! [`Config::virtual_trash_max_bytes`] と同じ範囲へクランプする——**保存値と実際に効く値を
-//! ずらさない**。空欄と、数値として読めない入力（桁あふれ含む）は `None`（キーを書かない＝既定）。
+//! ずらさない**。空欄と、数字以外を含む入力は `None`（キーを書かない＝既定）。数字だけの桁あふれは上限へ飽和させる。
 //! 日数の `0` は「使わない」という別の選択なので `Some(0)` として書く。
 
 use windows::Win32::Foundation::HWND;
@@ -28,7 +28,7 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに 100 番台の帯を分ける（2100 番台はタイムスタンプ）。
+// コントロール id はパネルごとに 100 番台の帯を分ける（3400 番台は注意喚起）。
 pub const ID_VTRASH_DESC: i32 = 3500;
 pub const ID_VTRASH_DAYS_LABEL: i32 = 3501;
 pub const ID_VTRASH_DAYS_EDIT: i32 = 3502;
@@ -85,13 +85,25 @@ fn clamp_max_mb(typed: Option<u64>) -> Option<u64> {
     typed.map(|mb| mb.clamp(1, MAX_VIRTUAL_TRASH_MAX_MB))
 }
 
-/// 数値入力欄を読む。空欄と、数値として読めない入力（桁あふれ含む）は `None`。
-fn read_number<T: std::str::FromStr>(hwnd: HWND) -> Option<T> {
-    let text = read_edit(hwnd);
+/// 入力欄の文字列を数値にする。空欄と、数字以外を含む入力（貼り付け）は `None`。
+///
+/// **数字だけの桁あふれは `saturated` へ飽和させる**。`None`（＝既定）へ倒すと、上限より大きい
+/// 値を打った利用者が 1 桁多いだけで黙って既定の 7 日に戻され、入力の大小と効く値が単調で
+/// なくなる。飽和させれば後段のクランプで上限になる。
+fn parse_number<T: std::str::FromStr>(text: &str, saturated: T) -> Option<T> {
     if text.is_empty() {
         return None;
     }
-    text.parse::<T>().ok()
+    match text.parse::<T>() {
+        Ok(v) => Some(v),
+        Err(_) if text.bytes().all(|b| b.is_ascii_digit()) => Some(saturated),
+        Err(_) => None,
+    }
+}
+
+/// 数値入力欄を読む。規則は [`parse_number`]。
+fn read_number<T: std::str::FromStr>(hwnd: HWND, saturated: T) -> Option<T> {
+    parse_number(&read_edit(hwnd), saturated)
 }
 
 /// EDIT の内容を取り出す（前後の空白は落とす）。
@@ -202,8 +214,8 @@ impl SettingsPanel for VirtualTrashPanel {
     fn write_to_config(&self, config: &mut Config) {
         // clone-modify-write（`SettingsPanel::write_to_config` の規約）。他のキーは触らない。
         let mut file_operations = config.file_operations.clone().unwrap_or_default();
-        file_operations.virtual_trash_days = clamp_days(read_number::<u32>(self.days));
-        file_operations.virtual_trash_max_mb = clamp_max_mb(read_number::<u64>(self.max_mb));
+        file_operations.virtual_trash_days = clamp_days(read_number(self.days, u32::MAX));
+        file_operations.virtual_trash_max_mb = clamp_max_mb(read_number(self.max_mb, u64::MAX));
         config.file_operations = Some(file_operations);
     }
 
@@ -316,7 +328,7 @@ mod tests {
         assert_eq!(number_text(Some(1_048_576u64)), "1048576");
     }
 
-    /// 自分の 2 キーだけを書き、他のキーを残す。桁あふれは `None`（キーを書かない）。
+    /// 自分の 2 キーだけを書き、他のキーを残す。数字だけの桁あふれは上限へ飽和する。
     #[test]
     fn write_to_config_touches_only_its_own_keys() {
         let host = PanelHost::visible();
@@ -344,7 +356,25 @@ mod tests {
 
         let saved = config.file_operations.expect("file_operations が消えた");
         assert_eq!(saved.virtual_trash_days, Some(30));
-        assert_eq!(saved.virtual_trash_max_mb, None);
+        assert_eq!(saved.virtual_trash_max_mb, Some(MAX_VIRTUAL_TRASH_MAX_MB));
         assert_eq!(saved.copy_acl.as_deref(), Some("preserve"));
+    }
+
+    /// 数字だけの桁あふれは飽和値、数字以外を含む入力と空欄は `None`。桁あふれを `None` へ
+    /// 倒すと、上限を 1 桁超えて打っただけで黙って既定（7 日）に戻る。
+    #[test]
+    fn digit_overflow_saturates_instead_of_falling_back_to_the_default() {
+        assert_eq!(parse_number("", u32::MAX), None);
+        assert_eq!(parse_number("12a", u32::MAX), None);
+        assert_eq!(parse_number("30", u32::MAX), Some(30));
+        assert_eq!(parse_number("42949672950", u32::MAX), Some(u32::MAX));
+        assert_eq!(
+            clamp_days(parse_number("42949672950", u32::MAX)),
+            Some(MAX_VIRTUAL_TRASH_DAYS)
+        );
+        assert_eq!(
+            clamp_max_mb(parse_number("99999999999999999999", u64::MAX)),
+            Some(MAX_VIRTUAL_TRASH_MAX_MB)
+        );
     }
 }

@@ -284,6 +284,19 @@ mode = "system"
 # attention_flash_taskbar = true
 # attention_restore_minimized = true
 
+# --- 仮想ごみ箱（ごみ箱の無い保存先の削除、#1434）---------------------------
+# ネットワーク共有・リムーバブル・SFTP / FTP・WebDAV・S3 など、Windows のごみ箱が使えない場所で
+# 削除した項目を exe の隣の virtual-trash\ へ退避し、取り消し（Z）で戻せるようにします。
+# 設定ダイアログの「一般 › ファイル操作 › 仮想ごみ箱」からも変えられます。
+#
+# virtual_trash_days は退避した項目を残す日数です（既定 7、最大 3650、0 で使わない）。
+# virtual_trash_max_mb は 1 回の削除で退避できる合計の上限（MiB）です（既定 1024）。超える削除は
+# 何も消さずに止まり、Shift+Delete を案内します。
+#
+# [file_operations]
+# virtual_trash_days = 7
+# virtual_trash_max_mb = 1024
+
 # --- クラウドストレージの OAuth クライアント情報 ---------------------------
 # client_id は公開識別子のため平文で保存します。
 # client_secret / tenant_id（特定テナント GUID）/ 個人 URL 履歴は配布物に含めません。
