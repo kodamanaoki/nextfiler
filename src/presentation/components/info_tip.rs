@@ -1,7 +1,9 @@
 //! ファイル項目 hover のインフォチップ（#896）。
 //!
 //! Explorer の infotip 相当。一覧の行にマウスを止めると、名前（省略なしの全文）と
-//! 種類 / サイズ / 更新日時をポップアップで示す。
+//! 種類 / サイズ / 更新日時をポップアップで示す。画像・動画のファイルなら、その上にサムネイルを
+//! 添える（#1435）。サムネイルは非同期に作るので、届くまではテキストだけで出し、届いたら同じ
+//! 位置で出し直す。
 //!
 //! 既存の [`Tooltip`](super::tooltip::Tooltip) は `TOOLTIPS_CLASS` に「矩形ごとツールを事前登録」
 //! する形で、ツール数が固定のツールバー向け。数万件を仮想スクロールする一覧には使えないため、
@@ -11,6 +13,7 @@
 //! マウスは奪わない（`WM_NCHITTEST` で `HTTRANSPARENT` を返す）。チップがカーソル下に出て
 //! 一覧が `WM_MOUSELEAVE` を受け、チップが消えてまた出る……というちらつきループを避けるため。
 
+use std::rc::Rc;
 use std::sync::Once;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -31,6 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::application::item_model::ItemRoles;
+use crate::application::preview::{PreviewCategory, classify_ext};
+use crate::application::roles_updater::ThumbBitmap;
 use crate::presentation::theme::{ColorTokens, TextStyle, typography};
 
 // ---- レイアウト定数（96 DPI 基準の論理ピクセル値）----
@@ -49,6 +54,21 @@ const CURSOR_OFFSET_X: i32 = 16;
 const CURSOR_OFFSET_Y: i32 = 22;
 /// 画面下端で上へ反転させたときの、カーソルとの間隔。
 const FLIP_GAP: i32 = 8;
+/// サムネイル（#1435）を収める正方枠の一辺。生成の要求サイズもこれを DPI 換算した値。
+/// グリッドの最大段（192）より大きくし、グリッド表示でもチップが「より大きく見る」面になるように
+/// している。
+pub const TIP_THUMB_PX: i32 = 256;
+/// サムネイルと名前行の間隔。
+const IMAGE_GAP: i32 = 8;
+/// チップのサムネイルを覚えておく件数。往復して見比べる程度の数で足りる。
+const TIP_THUMB_CACHE_CAPACITY: usize = 16;
+
+/// サムネイルを添える動画の拡張子（小文字・ドットなし）。画像は [`classify_ext`] の分類に従う。
+/// `ts` は TypeScript と衝突するので入れない。
+const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "m4v", "mov", "avi", "wmv", "asf", "mkv", "webm", "mpg", "mpeg", "m2ts", "mts", "3gp",
+    "3g2", "flv",
+];
 
 static TIP_CLASS_ONCE: Once = Once::new();
 const TIP_CLASS: windows::core::PCWSTR = w!("NextFilerInfoTip");
@@ -79,6 +99,104 @@ impl TipPalette {
             text: tokens.text_primary,
             label: tokens.text_secondary,
         }
+    }
+}
+
+/// チップに添えるサムネイル（#1435）。キャッシュ（[`TipThumbCache`]）とチップの描画状態が共有し、
+/// 最後に手放した側の drop で `HBITMAP` が解放される。キャッシュから外れた直後でも、表示中の
+/// チップが描き直すハンドルは生きている。
+pub type TipImage = Rc<Box<dyn ThumbBitmap>>;
+
+/// この名前の項目にサムネイルを添えるか（#1435）。画像（[`PreviewCategory::Image`]）と動画の
+/// 拡張子だけが対象で、フォルダーは対象外。判定は拡張子だけで中身は見ない。
+pub fn wants_thumbnail(name: &str, is_dir: bool) -> bool {
+    if is_dir {
+        return false;
+    }
+    let Some(ext) = std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+    else {
+        return false;
+    };
+    classify_ext(Some(ext)) == PreviewCategory::Image
+        || VIDEO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+}
+
+/// 画素寸法 `(sw, sh)` の画像を一辺 `max` の正方枠へアスペクト比を保って収めた寸法。
+/// **拡大はしない**——小さなアイコン画像やドット絵を枠いっぱいに引き伸ばすと、ぼやけて元の
+/// 見た目が分からなくなる。各辺は 1 以上。
+pub fn fit_image(sw: i32, sh: i32, max: i32) -> (i32, i32) {
+    if sw <= 0 || sh <= 0 || max <= 0 {
+        return (0, 0);
+    }
+    let scale = f64::min(1.0, f64::min(max as f64 / sw as f64, max as f64 / sh as f64));
+    (
+        ((sw as f64 * scale).round() as i32).max(1),
+        ((sh as f64 * scale).round() as i32).max(1),
+    )
+}
+
+/// チップのサムネイルのキャッシュ（安定 ID キー・LRU, #1435）。値の `None` は「作れなかった」の
+/// 記録で、同じ項目に止まるたびに生成を頼み直さないために持つ。
+///
+/// グリッドの [`ThumbnailCache`](crate::presentation::itemviews::thumbnail_cache::ThumbnailCache)
+/// とは別に持つ。要求サイズが違い（こちらは [`TIP_THUMB_PX`] 固定）、混ぜるとグリッドに大きすぎる
+/// 画像が、チップに小さすぎる画像が出る。
+pub struct TipThumbCache {
+    capacity: usize,
+    /// 使用順（先頭＝最古 / 末尾＝最新）。容量は十数件なので線形探索で足りる。
+    entries: Vec<(usize, Option<TipImage>)>,
+}
+
+impl TipThumbCache {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: Vec::new(),
+        }
+    }
+
+    /// `source_id` の記録を引き、最新として扱う。未記録なら `None`、作れなかった記録なら
+    /// `Some(None)`。
+    pub fn get(&mut self, source_id: usize) -> Option<Option<TipImage>> {
+        let pos = self.entries.iter().position(|(k, _)| *k == source_id)?;
+        let entry = self.entries.remove(pos);
+        let value = entry.1.clone();
+        self.entries.push(entry);
+        Some(value)
+    }
+
+    /// `source_id` の結果を記録する。`None` は作れなかった記録。容量を超えたら最古から外す。
+    pub fn insert(&mut self, source_id: usize, thumb: Option<Box<dyn ThumbBitmap>>) {
+        self.remove(source_id);
+        self.entries.push((source_id, thumb.map(Rc::new)));
+        while self.entries.len() > self.capacity {
+            self.entries.remove(0);
+        }
+    }
+
+    pub fn remove(&mut self, source_id: usize) {
+        self.entries.retain(|(k, _)| *k != source_id);
+    }
+
+    /// 全件破棄する。一覧の差し替え（安定 ID が別物になる）と DPI 変更（要求サイズが変わる）で呼ぶ。
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl Default for TipThumbCache {
+    fn default() -> Self {
+        Self::new(TIP_THUMB_CACHE_CAPACITY)
     }
 }
 
@@ -157,6 +275,7 @@ pub struct InfoTip {
 
 impl InfoTip {
     /// `owner` を所有者としてチップを `anchor`（スクリーン座標。通常はカーソル位置）の近くへ出す。
+    /// `image` があれば名前の上に添える（#1435）。
     ///
     /// 画面（`anchor` のあるモニター）の作業領域からはみ出す場合は内側へ寄せ、下端で入らない
     /// ときはカーソルの上へ反転させる。
@@ -164,6 +283,7 @@ impl InfoTip {
         &mut self,
         owner: HWND,
         content: &InfoTipContent,
+        image: Option<TipImage>,
         palette: TipPalette,
         dpi: u32,
         anchor: POINT,
@@ -175,11 +295,22 @@ impl InfoTip {
 
         let name_font = typography::create_font(TextStyle::BodyStrong, dpi, None, None);
         let detail_font = typography::create_font(TextStyle::Caption, dpi, None, None);
-        let layout = measure(content, name_font, detail_font, dpi);
+        // 寸法が取れない画像は無いものとして組む（枠だけ空いたチップにしない）。
+        let image = image.and_then(|img| {
+            crate::presentation::paint::bitmap_size(img.hbitmap()).map(|size| (img, size))
+        });
+        let layout = measure(
+            content,
+            image.as_ref().map(|(_, size)| *size),
+            name_font,
+            detail_font,
+            dpi,
+        );
 
         // 旧状態のフォントを解放してから差し替える。
         let state = Box::new(TipWindowState {
             content: content.clone(),
+            image: image.map(|(img, _)| img),
             layout,
             palette,
             name_font,
@@ -270,6 +401,8 @@ impl Drop for InfoTip {
 /// ポップアップが `GWLP_USERDATA` に持つ描画状態。
 struct TipWindowState {
     content: InfoTipContent,
+    /// 添えるサムネイル（#1435）。描き直しのたびに使うので、表示中はここが参照を持ち続ける。
+    image: Option<TipImage>,
     layout: TipLayout,
     palette: TipPalette,
     /// 名前行のフォント（この状態が所有・破棄する）。
@@ -292,6 +425,8 @@ struct TipLayout {
     /// ウィンドウ全体の幅・高さ。
     width: i32,
     height: i32,
+    /// サムネイルを描く矩形（#1435）。画像が無ければ `None`。
+    image: Option<RECT>,
     /// 名前行の矩形。
     name: RECT,
     /// 詳細行の（ラベル矩形, 値矩形）。
@@ -302,8 +437,15 @@ fn scale(dpi: u32, px: i32) -> i32 {
     px * dpi as i32 / 96
 }
 
-/// 内容を測定してレイアウトを決める。呼び出し側がフォントの所有権を持つ。
-fn measure(content: &InfoTipContent, name_font: HFONT, detail_font: HFONT, dpi: u32) -> TipLayout {
+/// 内容を測定してレイアウトを決める。呼び出し側がフォントの所有権を持つ。`image` は添える
+/// サムネイルの画素寸法（#1435）。
+fn measure(
+    content: &InfoTipContent,
+    image: Option<(i32, i32)>,
+    name_font: HFONT,
+    detail_font: HFONT,
+    dpi: u32,
+) -> TipLayout {
     let pad_x = scale(dpi, PAD_X);
     let pad_y = scale(dpi, PAD_Y);
     let line_gap = scale(dpi, LINE_GAP);
@@ -336,15 +478,29 @@ fn measure(content: &InfoTipContent, name_font: HFONT, detail_font: HFONT, dpi: 
         SelectObject(hdc, old);
         ReleaseDC(None, hdc);
 
+        let image_size = image.map(|(w, h)| fit_image(w, h, scale(dpi, TIP_THUMB_PX)));
         let content_w = measured
             .iter()
             .map(|(lw, vw, _)| lw + vw)
             .chain(std::iter::once(name_w))
+            .chain(image_size.map(|(w, _)| w))
             .max()
             .unwrap_or(0)
             .min(max_w);
 
         let mut y = pad_y;
+        // サムネイルは内容幅の中で水平中央に置く。名前のほうが広ければ名前の幅に合わせて中央。
+        let image = image_size.map(|(w, h)| {
+            let left = pad_x + (content_w - w) / 2;
+            let rect = RECT {
+                left,
+                top: y,
+                right: left + w,
+                bottom: y + h,
+            };
+            y += h + scale(dpi, IMAGE_GAP);
+            rect
+        });
         let name = RECT {
             left: pad_x,
             top: y,
@@ -378,6 +534,7 @@ fn measure(content: &InfoTipContent, name_font: HFONT, detail_font: HFONT, dpi: 
         TipLayout {
             width: content_w + pad_x * 2,
             height: y + pad_y,
+            image,
             name,
             details,
         }
@@ -557,6 +714,10 @@ fn paint_tip(hwnd: HWND, hdc: HDC, state: &TipWindowState) {
         let border = CreateSolidBrush(state.palette.border);
         FrameRect(hdc, &client, border);
         let _ = DeleteObject(border.into());
+
+        if let (Some(img), Some(rect)) = (state.image.as_ref(), state.layout.image) {
+            crate::presentation::paint::blit_bitmap(hdc, img.hbitmap(), rect);
+        }
 
         SetBkMode(hdc, BACKGROUND_MODE(TRANSPARENT.0));
 
@@ -810,5 +971,123 @@ mod tests {
             (x, y),
             (100 + CURSOR_OFFSET_X * 2, 200 + CURSOR_OFFSET_Y * 2)
         );
+    }
+
+    // ---- サムネイル（#1435）----
+
+    #[test]
+    fn wants_thumbnail_for_images_and_videos_only() {
+        for name in ["a.png", "B.JPG", "c.jpeg", "d.webp", "e.mp4", "f.MOV", "g.mkv"] {
+            assert!(wants_thumbnail(name, false), "{name}");
+        }
+        // 画像・動画でない拡張子、拡張子なし、TypeScript と衝突する .ts、フォルダー。
+        for name in ["a.txt", "b.pdf", "README", ".gitignore", "c.ts", "d.exe"] {
+            assert!(!wants_thumbnail(name, false), "{name}");
+        }
+        assert!(
+            !wants_thumbnail("photos.png", true),
+            "フォルダーは名前が画像風でも対象外"
+        );
+    }
+
+    #[test]
+    fn fit_image_keeps_aspect_and_never_upscales() {
+        // 横長・縦長は長辺を枠に合わせ、比率を保つ。
+        assert_eq!(fit_image(1024, 512, 256), (256, 128));
+        assert_eq!(fit_image(300, 600, 256), (128, 256));
+        // 枠より小さい画像は拡大しない。
+        assert_eq!(fit_image(48, 32, 256), (48, 32));
+        // 極端な比率でも辺が 0 にならない。
+        assert_eq!(fit_image(10_000, 1, 256), (256, 1));
+        // 寸法不正は空。
+        assert_eq!(fit_image(0, 10, 256), (0, 0));
+    }
+
+    type Freed = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+
+    #[derive(Debug)]
+    struct MockThumb {
+        id: isize,
+        freed: Freed,
+    }
+
+    impl ThumbBitmap for MockThumb {
+        fn hbitmap(&self) -> isize {
+            self.id
+        }
+    }
+
+    impl Drop for MockThumb {
+        fn drop(&mut self) {
+            self.freed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn thumb(id: isize, freed: &Freed) -> Option<Box<dyn ThumbBitmap>> {
+        Some(Box::new(MockThumb {
+            id,
+            freed: freed.clone(),
+        }))
+    }
+
+    fn freed_count(freed: &Freed) -> usize {
+        freed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn tip_thumb_cache_remembers_images_and_failures() {
+        let freed = Freed::default();
+        let mut cache = TipThumbCache::new(4);
+        assert!(cache.get(1).is_none(), "未記録");
+        cache.insert(1, thumb(11, &freed));
+        cache.insert(2, None);
+        assert_eq!(cache.get(1).unwrap().unwrap().hbitmap(), 11);
+        assert!(
+            matches!(cache.get(2), Some(None)),
+            "作れなかった記録は「未記録」と区別して返る（頼み直さないため）"
+        );
+    }
+
+    #[test]
+    fn tip_thumb_cache_evicts_least_recently_used() {
+        let freed = Freed::default();
+        let mut cache = TipThumbCache::new(2);
+        cache.insert(1, thumb(11, &freed));
+        cache.insert(2, thumb(12, &freed));
+        // 1 を引いて最新にする → 次の挿入で外れるのは 2。
+        let _ = cache.get(1);
+        cache.insert(3, thumb(13, &freed));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(2).is_none(), "最古（2）が外れる");
+        assert!(cache.get(1).is_some());
+        assert_eq!(freed_count(&freed), 1, "外れた分は解放");
+    }
+
+    #[test]
+    fn tip_image_outlives_eviction_while_shown() {
+        // 表示中のチップが持つ参照は、キャッシュから外れても解放されない。手放して初めて解放。
+        let freed = Freed::default();
+        let mut cache = TipThumbCache::new(1);
+        cache.insert(1, thumb(11, &freed));
+        let shown = cache.get(1).unwrap().unwrap();
+        cache.insert(2, thumb(12, &freed));
+        cache.clear();
+        assert_eq!(freed_count(&freed), 1, "2 だけ解放");
+        assert_eq!(shown.hbitmap(), 11);
+        drop(shown);
+        assert_eq!(freed_count(&freed), 2);
+    }
+
+    #[test]
+    fn replacing_an_entry_releases_the_old_image() {
+        let freed = Freed::default();
+        let mut cache = TipThumbCache::new(4);
+        cache.insert(1, thumb(11, &freed));
+        cache.insert(1, thumb(21, &freed));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(1).unwrap().unwrap().hbitmap(), 21);
+        assert_eq!(freed_count(&freed), 1);
+        cache.remove(1);
+        assert!(cache.is_empty());
     }
 }

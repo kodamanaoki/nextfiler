@@ -51,13 +51,12 @@ use std::sync::Once;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::AlphaBlend;
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BACKGROUND_MODE, BITMAP, BLENDFUNCTION, BeginPaint, BitBlt,
-    ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateRoundRectRgn,
-    CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FillRgn,
-    FrameRect, GetObjectW, HBITMAP, HFONT, HGDIOBJ, HPEN, IntersectClipRect, PAINTSTRUCT, PS_SOLID,
-    Polygon, Polyline, SRCCOPY, STRETCH_HALFTONE, ScreenToClient, SelectClipRgn, SelectObject,
-    SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
+    AC_SRC_OVER, BACKGROUND_MODE, BLENDFUNCTION, BeginPaint, BitBlt, ClientToScreen,
+    CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FillRgn, FrameRect, HFONT,
+    HGDIOBJ, HPEN, IntersectClipRect, PAINTSTRUCT, PS_SOLID, Polygon, Polyline, SRCCOPY,
+    ScreenToClient, SelectClipRgn, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Accessibility::UiaRootObjectId;
 use windows::Win32::UI::Controls::{
@@ -3759,7 +3758,7 @@ fn show_info_tip(hwnd: HWND) {
     // ポップアップのオーナーはトップレベルウィンドウでなければならない（このビューは子窓）。
     let owner = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let (palette, dpi) = (state.tip_palette, state.dpi);
-    state.info_tip.show(owner, &content, palette, dpi, anchor);
+    state.info_tip.show(owner, &content, None, palette, dpi, anchor);
     unsafe {
         SetTimer(
             Some(hwnd),
