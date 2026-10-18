@@ -86,10 +86,11 @@ pub(super) fn trash_into_virtual(
     purge_expired(policy, std::time::SystemTime::now());
 
     // 3. 退避単位の器とマニフェスト。
-    let (entry, items) = match prepare_entry(policy, fs.as_ref(), paths, names) {
+    let (entry, mut manifest) = match prepare_entry(policy, fs.as_ref(), paths, names) {
         Ok(v) => v,
         Err(e) => return (none, Err(e)),
     };
+    let items = manifest.items.clone();
 
     // 4. 移動。出所 FS の項目を、親ごとの番号フォルダーへ。
     let sources: Vec<TransferSource> = paths
@@ -123,6 +124,7 @@ pub(super) fn trash_into_virtual(
     ctx.transfer_report.borrow_mut().take();
 
     let mut outcome = VirtualTrashOutcome::default();
+    let mut partial_marked = false;
     if let Some(info) = info {
         for (src, dest) in &info.items {
             if info.is_source_retained(fs.as_ref(), src) {
@@ -144,6 +146,10 @@ pub(super) fn trash_into_virtual(
                         dest.display()
                     );
                     outcome.partial = true;
+                    if let Some(i) = paths.iter().position(|p| same_path(p, src)) {
+                        manifest.items[i].partial = true;
+                        partial_marked = true;
+                    }
                 } else {
                     discard_local(policy, std::slice::from_ref(dest));
                 }
@@ -158,6 +164,13 @@ pub(super) fn trash_into_virtual(
                     src.display()
                 ),
             }
+        }
+    }
+    if partial_marked {
+        // 出所の削除が途中で止まったフォルダーを manifest に残す（#2714）。復元画面が
+        // 「配下の一部は消えている」と示せるように。失敗は削除を止めない。
+        if let Err(e) = write_manifest(policy, &entry, &manifest) {
+            log::warn!("仮想ごみ箱: manifest の書き直しに失敗: {e}");
         }
     }
     if outcome.trashed.is_empty() && !outcome.partial {
@@ -224,14 +237,14 @@ fn is_descendable(file_type: FileType, attributes: u32) -> bool {
     file_type == FileType::Directory && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
 }
 
-/// 退避単位の器を作り、マニフェストを書く。戻り値は器のパスと項目ごとのマニフェスト行
-/// （`paths` と同順）。
+/// 退避単位の器を作り、マニフェストを書く。戻り値は器のパスと書いたマニフェスト
+/// （`items` は `paths` と同順）。
 fn prepare_entry(
     policy: &VirtualTrashPolicy,
     fs: &dyn FileSystem,
     paths: &[PathBuf],
     names: &[String],
-) -> Result<(PathBuf, Vec<ManifestItem>), AppError> {
+) -> Result<(PathBuf, Manifest), AppError> {
     let local = policy.local_fs.as_writable().ok_or(AppError::Unsupported)?;
     if !policy.local_fs.exists(&policy.root) {
         let (parent, name) = split_child(&policy.root);
@@ -262,6 +275,9 @@ fn prepare_entry(
                 group: group as u32,
                 original: path.to_string_lossy().into_owned(),
                 name: name.clone(),
+                // 再起動後に元の FS を引き当てる正規ロケーション（#2714）。
+                location: fs.item_location(path).map(|v| v.to_canonical_url()),
+                partial: false,
             }
         })
         .collect();
@@ -274,12 +290,23 @@ fn prepare_entry(
             .and_then(|p| fs.filesystem_location(p))
             .map(|l| l.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        items: items.clone(),
+        items,
     };
+    write_manifest(policy, &entry, &manifest)?;
+    Ok((entry, manifest))
+}
+
+/// `entry` の `manifest.toml` を（上書きで）書く。
+fn write_manifest(
+    policy: &VirtualTrashPolicy,
+    entry: &Path,
+    manifest: &Manifest,
+) -> Result<(), AppError> {
+    let local = policy.local_fs.as_writable().ok_or(AppError::Unsupported)?;
     let text = manifest.to_toml()?;
     let mut w = local.open_write(&entry.join(MANIFEST_FILE), None, None, None)?;
     std::io::Write::write_all(&mut w, text.as_bytes())?;
-    Ok((entry, items))
+    Ok(())
 }
 
 /// 保持期限を過ぎた退避単位を恒久削除する。失敗はログだけ。

@@ -10,6 +10,7 @@ use crate::application::job_manager::TransferUndoInfo;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem, FileType, ProgressInfo, TransferSource};
 use crate::domain::job_ui::OverwriteChoice;
+use crate::domain::virtual_path::VirtualPath;
 use crate::domain::virtual_trash::{MANIFEST_FILE, Manifest, VirtualTrashPolicy, entry_name};
 use crate::infrastructure::local_filesystem::LocalFileSystem;
 use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
@@ -542,4 +543,71 @@ fn delete_job_keeps_the_trash_copy_of_a_partially_deleted_folder() {
         b"bb",
         "フォルダーの複製を残す"
     );
+}
+
+/// manifest の各項目に FS が返した正規ロケーション（正規 URL）が載る。書かない・別の綴りで書くと
+/// 落ちる。FS が場所を返さない（既定）ときは `location` を書かない。
+#[test]
+fn manifest_records_item_location() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let (mock, fs) = remote();
+    mock.set_item_location_base(Some(VirtualPath::Sftp {
+        host: "h".into(),
+        port: 22,
+        user: "alice".into(),
+        path: "/".into(),
+    }));
+
+    let (res, _) = run(delete_job(
+        &fs,
+        &["/r/a.txt", "/r/d"],
+        false,
+        Some(policy(&root, 1024)),
+    ));
+    res.expect("退避は成功する");
+    let es = entries(&root);
+    let manifest =
+        Manifest::from_toml(&std::fs::read_to_string(es[0].join(MANIFEST_FILE)).unwrap()).unwrap();
+    let locations: Vec<Option<&str>> = manifest
+        .items
+        .iter()
+        .map(|i| i.location.as_deref())
+        .collect();
+    assert_eq!(
+        locations,
+        vec![
+            Some("sftp://alice@h:22/r/a.txt"),
+            Some("sftp://alice@h:22/r/d")
+        ]
+    );
+    assert!(manifest.items.iter().all(|i| !i.partial));
+}
+
+/// 出所の削除が途中で止まったフォルダーだけが manifest で `partial = true` になる。書き直さない・
+/// 全項目に立てる・別の項目に立てる、で落ちる。
+#[test]
+fn partial_folder_is_marked_in_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let (mock, fs) = remote();
+    mock.set_error(PathBuf::from("/r/d"), "permission denied".into());
+
+    let (res, _) = run(delete_job(
+        &fs,
+        &["/r/a.txt", "/r/d"],
+        false,
+        Some(policy(&root, 1024)),
+    ));
+    assert!(res.is_err(), "出所の削除の失敗は報告する");
+    let es = entries(&root);
+    assert_eq!(es.len(), 1, "器は残す");
+    let manifest =
+        Manifest::from_toml(&std::fs::read_to_string(es[0].join(MANIFEST_FILE)).unwrap()).unwrap();
+    let flags: Vec<(&str, bool)> = manifest
+        .items
+        .iter()
+        .map(|i| (i.original.as_str(), i.partial))
+        .collect();
+    assert_eq!(flags, vec![("/r/a.txt", false), ("/r/d", true)]);
 }

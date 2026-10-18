@@ -5,6 +5,7 @@ use crate::domain::file_system::{
     ProgressInfo, ResourceKey, RestoreOutcome, ShellActionFileSystem, TransferDest, TrashedItem,
     WritableFileSystem,
 };
+use crate::domain::virtual_path::VirtualPath;
 use crate::domain::watcher::{DirectoryWatch, FsEvent, WatchableFileSystem};
 use crate::infrastructure::code_page;
 use std::path::{Path, PathBuf};
@@ -149,6 +150,11 @@ fn display_name_of(
 }
 
 impl FileSystem for LocalFileSystem {
+    /// ローカルの境界パスはそのまま物理パス（#2714）。
+    fn item_location(&self, path: &Path) -> Option<VirtualPath> {
+        Some(VirtualPath::Physical(path.to_path_buf()))
+    }
+
     fn list_directory(
         &self,
         path: &Path,

@@ -40,6 +40,7 @@ use crate::domain::file_system::{
     NativeCopyOutcome, ProgressInfo, TransferDest, TrashedItem, WebOpenableFileSystem,
     WritableFileSystem, exists_from_lookup, split_transfer_result,
 };
+use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
 use crate::infrastructure::webdav_filesystem::client::{
@@ -372,6 +373,18 @@ fn emit_progress(
 // ─── FileSystem トレイト実装 ───────────────────────────────────────────────
 
 impl FileSystem for WebDavFileSystem {
+    /// 接続先の identity（host / port / user / secure）にサーバー上の絶対パスを載せる（#2714）。
+    /// `webdav_filesystem::endpoint_profile` と同じ組で、`WebDavSchemeProvider` が同じ FS へ解決する。
+    fn item_location(&self, path: &Path) -> Option<VirtualPath> {
+        Some(VirtualPath::WebDav {
+            host: self.client.host().to_string(),
+            port: self.client.port(),
+            user: self.client.user().to_string(),
+            path: path.to_string_lossy().into_owned(),
+            secure: self.client.is_secure(),
+        })
+    }
+
     fn list_directory(
         &self,
         path: &Path,
@@ -869,6 +882,62 @@ mod tests {
         assert_eq!(to_server_path(Path::new("dav/docs")), "/dav/docs");
         assert_eq!(to_server_path(Path::new("")), "/");
         assert_eq!(to_server_path(Path::new("/")), "/");
+    }
+
+    /// `item_location` を `webdav_filesystem::endpoint_profile` に通すと、クライアントを作った
+    /// identity（host / port / user / secure）と一致する。http / https・匿名（user 空）を網羅。
+    #[tokio::test]
+    async fn item_location_matches_resolver_identity() {
+        use crate::infrastructure::webdav_filesystem::endpoint_profile;
+        use crate::infrastructure::webdav_filesystem::test_support;
+        let server = mockito::Server::new_async().await;
+        let (host, port) = {
+            let hp = server.host_with_port();
+            let (h, p) = hp.rsplit_once(':').unwrap();
+            (h.to_string(), p.parse::<u16>().unwrap())
+        };
+        let cases = [
+            (
+                test_support::mock_client(&server),
+                host.clone(),
+                port,
+                "alice",
+                false,
+            ),
+            (
+                test_support::anonymous_mock_client(&server),
+                host,
+                port,
+                "",
+                false,
+            ),
+            (
+                test_support::secure_client("cloud.example.com", 443),
+                "cloud.example.com".to_string(),
+                443,
+                "alice",
+                true,
+            ),
+        ];
+        for (client, host, port, user, secure) in cases {
+            let fs = WebDavFileSystem::new(client, "label".into());
+            let loc = fs.item_location(Path::new("/dav/a.txt")).unwrap();
+            let VirtualPath::WebDav {
+                host: h,
+                port: p,
+                user: u,
+                path,
+                secure: s,
+            } = loc
+            else {
+                panic!("WebDAV は VirtualPath::WebDav");
+            };
+            assert_eq!(
+                endpoint_profile(&h, p, &u, s),
+                endpoint_profile(&host, port, user, secure)
+            );
+            assert_eq!(path, "/dav/a.txt");
+        }
     }
 
     /// #2627: `create_file` は `If-None-Match: *` 付きの PUT なので、排他的作成を宣言する。

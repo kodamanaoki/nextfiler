@@ -285,6 +285,21 @@ impl WebDavClient {
         self.credentials.is_some()
     }
 
+    /// 接続先のホスト名（#2714。仮想ごみ箱の元の場所の identity）。
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// 接続先のポート（#2714）。
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// 資格情報のユーザー名。匿名接続は空文字（#2714。`endpoint_profile` の `user` と同じ規則）。
+    pub fn user(&self) -> &str {
+        self.credentials.as_ref().map_or("", |c| c.user.as_str())
+    }
+
     /// HTTPS 接続か（`davs://`）。
     pub fn is_secure(&self) -> bool {
         self.secure

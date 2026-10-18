@@ -10,6 +10,7 @@
 
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::FileSystem;
+use crate::domain::virtual_path::VirtualPath;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -172,6 +173,31 @@ pub struct ManifestItem {
     pub original: String,
     /// グループ内での名前。
     pub name: String,
+    /// 項目の正規ロケーション（`VirtualPath::to_canonical_url()`。#2714）。再起動後に元の FS
+    /// （接続先）を引き当てる。持たない FS・旧形式では `None`（[`restore_target`] が補う）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// 出所の削除が途中で止まったフォルダーか（#2714）。配下の一部は消えていて、退避先が
+    /// 消えた子の唯一のコピーである。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+}
+
+/// 項目を戻す先（#2714）。`location` があればその場所。無ければ `original` がドライブ付き絶対
+/// パス（`C:\…`）か UNC（`\\server\share\…`）のときだけ物理パス。それ以外（`/home/a` など
+/// 接続型 FS の境界パスや相対パス）は `None`——別の FS の同じ綴りへ戻さないため。
+pub fn restore_target(item: &ManifestItem) -> Option<VirtualPath> {
+    if let Some(location) = &item.location {
+        return Some(VirtualPath::from_string(location));
+    }
+    let original = item.original.as_str();
+    let bytes = original.as_bytes();
+    let drive_absolute = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let unc = original.starts_with(r"\\") && original.len() > 2;
+    (drive_absolute || unc).then(|| VirtualPath::Physical(PathBuf::from(original)))
 }
 
 impl Manifest {
@@ -291,16 +317,104 @@ mod tests {
                     group: 0,
                     original: r"C:\dir\a.txt".into(),
                     name: "a.txt".into(),
+                    location: None,
+                    partial: false,
                 },
                 ManifestItem {
                     group: 1,
                     original: "日本語 \"q\".txt".into(),
                     name: "日本語 \"q\".txt".into(),
+                    location: None,
+                    partial: false,
                 },
             ],
         };
         let text = m.to_toml().unwrap();
         assert_eq!(Manifest::from_toml(&text).unwrap(), m);
         assert!(Manifest::from_toml("not = [valid").is_err());
+    }
+
+    /// 新しい 2 欄（`location` / `partial`）の書き出しと読み込みがずれると落ちる。
+    #[test]
+    fn manifest_roundtrips_with_location_and_partial() {
+        let m = Manifest {
+            deleted_at: "2026-10-18T12:34:56Z".into(),
+            source: String::new(),
+            items: vec![
+                ManifestItem {
+                    group: 0,
+                    original: "/home/alice/dir".into(),
+                    name: "dir".into(),
+                    location: Some("sftp://alice@h:22/home/alice/dir".into()),
+                    partial: true,
+                },
+                ManifestItem {
+                    group: 0,
+                    original: "/home/alice/b.txt".into(),
+                    name: "b.txt".into(),
+                    location: Some("sftp://alice@h:22/home/alice/b.txt".into()),
+                    partial: false,
+                },
+            ],
+        };
+        let text = m.to_toml().unwrap();
+        assert!(text.contains("partial = true"));
+        // false は書かない（旧形式と同じ見た目を保つ）。
+        assert_eq!(text.matches("partial").count(), 1);
+        assert_eq!(Manifest::from_toml(&text).unwrap(), m);
+    }
+
+    /// `location` / `partial` 行の無い旧形式を読めないと落ちる。
+    #[test]
+    fn manifest_without_new_fields_still_parses() {
+        let old = r#"
+deleted_at = "2026-10-18T12:34:56Z"
+source = ""
+
+[[items]]
+group = 0
+original = 'C:\dir\a.txt'
+name = "a.txt"
+"#;
+        let m = Manifest::from_toml(old).unwrap();
+        assert_eq!(m.items.len(), 1);
+        assert_eq!(m.items[0].location, None);
+        assert!(!m.items[0].partial);
+    }
+
+    fn item(original: &str, location: Option<&str>) -> ManifestItem {
+        ManifestItem {
+            group: 0,
+            original: original.into(),
+            name: "a.txt".into(),
+            location: location.map(str::to_string),
+            partial: false,
+        }
+    }
+
+    /// location 有りはその場所（往復）、無しは絶対ローカルパスだけ物理パス、接続型の境界パスや
+    /// 相対は `None`（別 FS の同じ綴りへ戻さない）。
+    #[test]
+    fn restore_target_falls_back_only_for_absolute_local_paths() {
+        let url = "sftp://alice@h:22/home/a.txt";
+        let vp = VirtualPath::Sftp {
+            host: "h".into(),
+            port: 22,
+            user: "alice".into(),
+            path: "/home/a.txt".into(),
+        };
+        assert_eq!(vp.to_canonical_url(), url);
+        assert_eq!(restore_target(&item("/home/a.txt", Some(url))), Some(vp));
+        assert_eq!(
+            restore_target(&item(r"C:\x\a.txt", None)),
+            Some(VirtualPath::Physical(PathBuf::from(r"C:\x\a.txt")))
+        );
+        assert_eq!(
+            restore_target(&item(r"\\srv\share\a.txt", None)),
+            Some(VirtualPath::Physical(PathBuf::from(r"\\srv\share\a.txt")))
+        );
+        assert_eq!(restore_target(&item("/home/a.txt", None)), None);
+        assert_eq!(restore_target(&item("a.txt", None)), None);
+        assert_eq!(restore_target(&item(r"dir\a.txt", None)), None);
     }
 }

@@ -124,6 +124,11 @@ impl<P: ConnectionProvider> ConnectionPool<P> {
         }
     }
 
+    /// このプールが接続するエンドポイントのプロファイルを借用する（#2714）。
+    pub fn profile(&self) -> &ConnectionProfile {
+        &self.shared.profile
+    }
+
     /// 内包する provider を借用する（ブリッジ層が単位操作を呼ぶために使う）。
     pub fn provider(&self) -> &P {
         &self.shared.provider

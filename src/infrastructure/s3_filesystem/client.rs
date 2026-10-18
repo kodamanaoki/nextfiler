@@ -299,6 +299,11 @@ impl S3Client {
         &self.endpoint
     }
 
+    /// アクセスキー ID（非秘匿の識別子。#2714。`endpoint_profile` の identity に含まれる）。
+    pub fn access_key_id(&self) -> &str {
+        &self.credentials.access_key_id
+    }
+
     /// 現在時刻の `x-amz-date`（`YYYYMMDDTHHMMSSZ`）。
     fn amz_date() -> String {
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string()

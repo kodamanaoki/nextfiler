@@ -1074,6 +1074,14 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// FS 境界パス `path` の**正規ロケーション**を返す（#2714）。仮想ごみ箱の manifest が元の場所を
+    /// 再起動後に引き当てるために使う。返す値は `Navigator::resolve_fs` / `SchemeProvider::resolve` が
+    /// 同じ FS へ解決できる identity（host / port / secure / user）を持つこと。
+    /// 仮想ごみ箱を使わない（または場所を表せない）FS は `None`。
+    fn item_location(&self, _path: &Path) -> Option<VirtualPath> {
+        None
+    }
+
     /// `path` が名前空間の場所の**別名**なら、その正規の解析名を返す（#2416）。正規化が要らない
     /// 場所は `None`。Shell では `shell:RecycleBinFolder` → `::{645FF040-…}` のように、
     /// [`filesystem_location`](Self::filesystem_location) が `None` の場所を `::{CLSID}` 形へ写す。
