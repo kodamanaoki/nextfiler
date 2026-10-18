@@ -245,18 +245,23 @@ pub fn preview_rows(
 }
 
 /// 行ごとの操作ボタンで選ばれたものを選択行へ当てる。`None` は「既定に戻す」。
+///
+/// `source_writable` が偽（左＝同期元が読み取り専用の FS）なら ← を一切積まない。#1383 より
+/// 前の同期は左を読むだけだったが、← は左を書き込み先にする。書けない左へのコピーは実行時に
+/// 失敗し、後続の → のコピーまで打ち切られる（削除は先に済んでいるので部分同期で終わる）。
 fn apply_choice(
     overrides: &mut SyncOverrides,
     scan: &SyncScan,
     rows: &[usize],
     choice: Option<SyncChoice>,
+    source_writable: bool,
 ) {
     for entry in rows.iter().filter_map(|&i| scan.entries.get(i)) {
         match choice {
             None => overrides.clear(entry),
             // 逆向きにできない行へは積まない（積んでも既定のまま実行されるだけで、
             // 再走査をまたいで残るゴミになる）。
-            Some(SyncChoice::Reverse) if !entry.can_reverse() => {}
+            Some(SyncChoice::Reverse) if !source_writable || !entry.can_reverse() => {}
             Some(choice) => overrides.set(entry, choice),
         }
     }
@@ -272,6 +277,8 @@ struct DialogState {
     /// 判定オプション。`compare_content` は常に `scan.compared_content`（走査が実際にしたこと）。
     options: SyncOptions,
     overrides: SyncOverrides,
+    /// 左（同期元）へ書けるか。偽なら ← を塞ぐ（[`apply_choice`]）。
+    source_writable: bool,
     /// 現在のモード・オプション・上書きで組んだプラン。OK 時にそのまま返る。
     plan: SyncPlan,
     result: SyncPreviewOutcome,
@@ -632,6 +639,15 @@ impl DialogHandler for DialogState {
         set_checked(window, mode_ctrl_id(self.mode), true);
         set_checked(window, ID_OPT_IGNORE_DATE, self.options.ignore_date);
         set_checked(window, ID_OPT_CONTENT, self.options.compare_content);
+        if !self.source_writable
+            && let Ok(btn) = unsafe { GetDlgItem(Some(window), ID_ROW_REVERSE) }
+        {
+            // 左へ書けないなら ← は押せても何も積まない（`apply_choice`）。押せる見た目に
+            // しておくと、効かない理由が分からない。
+            unsafe {
+                let _ = EnableWindow(btn, false);
+            }
+        }
         self.fill_list(window, true);
         self.refresh(window);
         LRESULT(0)
@@ -674,7 +690,13 @@ impl DialogHandler for DialogState {
                     _ => None,
                 };
                 let rows = self.selected_rows(window);
-                apply_choice(&mut self.overrides, &self.scan, &rows, choice);
+                apply_choice(
+                    &mut self.overrides,
+                    &self.scan,
+                    &rows,
+                    choice,
+                    self.source_writable,
+                );
                 self.refresh(window);
             }
             id::ID_OK => {
@@ -707,6 +729,8 @@ pub struct SyncPreviewRequest<'a> {
     pub options: SyncOptions,
     /// 再走査をまたいで引き継いだ行ごとの上書き。
     pub overrides: SyncOverrides,
+    /// 左（同期元）の FS へ書けるか（`as_writable().is_some()`）。偽なら ← を塞ぐ。
+    pub source_writable: bool,
 }
 
 pub struct SyncPreviewDialog {
@@ -738,6 +762,7 @@ impl SyncPreviewDialog {
             mode: request.mode,
             options,
             overrides: request.overrides,
+            source_writable: request.source_writable,
             plan: SyncPlan::default(),
             result: SyncPreviewOutcome::Cancel,
             h_font,
@@ -793,8 +818,40 @@ mod tests {
             source_parent: vpath(r"C:\src"),
             target_size: if right { 10 } else { 0 },
             kind_mismatch: false,
+            target_is_link: false,
             content: ContentVerdict::NotCompared,
         }
+    }
+
+    /// 左へ書ける前提で上書きを当てる（テストの大半はこちら）。
+    fn choose(
+        overrides: &mut SyncOverrides,
+        scan: &SyncScan,
+        rows: &[usize],
+        choice: Option<SyncChoice>,
+    ) {
+        apply_choice(overrides, scan, rows, choice, true);
+    }
+
+    /// 左（同期元）が読み取り専用の FS なら ← を積まない（#1383）。
+    ///
+    /// 落ちる条件: `apply_choice` が `source_writable` を見ない（書けない左へのコピーが実行時に
+    /// 失敗し、後続の → まで打ち切られる）。
+    #[test]
+    fn reverse_is_not_recorded_when_the_source_is_read_only() {
+        let scan = scan();
+        let mut overrides = SyncOverrides::default();
+        apply_choice(
+            &mut overrides,
+            &scan,
+            &[1, 2, 3],
+            Some(SyncChoice::Reverse),
+            false,
+        );
+        assert!(overrides.is_empty());
+        // ← 以外は左を書き込み先にしないので、読み取り専用でも当てられる。
+        apply_choice(&mut overrides, &scan, &[1], Some(SyncChoice::Skip), false);
+        assert_eq!(overrides.get(&scan.entries[1]), Some(SyncChoice::Skip));
     }
 
     /// 左のみ / 左が新しい / 右が新しい / 右のみ の 4 行。
@@ -888,7 +945,7 @@ mod tests {
         // ← で運ばれるのは右の版。サイズ列も右の版にしないと運ぶ量を読み違える。
         let scan = scan();
         let mut overrides = SyncOverrides::default();
-        apply_choice(&mut overrides, &scan, &[2, 3], Some(SyncChoice::Reverse));
+        choose(&mut overrides, &scan, &[2, 3], Some(SyncChoice::Reverse));
         let rows = update_rows(&scan, &overrides);
         let mark = crate::fl!("sync-preview-manual-mark");
         assert_eq!(
@@ -907,7 +964,7 @@ mod tests {
         // 残るゴミになる。
         let scan = scan();
         let mut overrides = SyncOverrides::default();
-        apply_choice(&mut overrides, &scan, &[0], Some(SyncChoice::Reverse));
+        choose(&mut overrides, &scan, &[0], Some(SyncChoice::Reverse));
         assert!(overrides.is_empty());
         assert_eq!(
             update_rows(&scan, &overrides)[0][0],
@@ -920,12 +977,12 @@ mod tests {
         crate::tests::i18n::init_i18n();
         let scan = scan();
         let mut overrides = SyncOverrides::default();
-        apply_choice(&mut overrides, &scan, &[0, 1], Some(SyncChoice::Skip));
+        choose(&mut overrides, &scan, &[0, 1], Some(SyncChoice::Skip));
         let rows = update_rows(&scan, &overrides);
         let skipped = crate::fl!("sync-preview-op-none") + &crate::fl!("sync-preview-manual-mark");
         assert_eq!(rows[0][0], skipped);
         assert_eq!(rows[1][0], skipped);
-        apply_choice(&mut overrides, &scan, &[0, 1], None);
+        choose(&mut overrides, &scan, &[0, 1], None);
         assert!(overrides.is_empty());
     }
 
@@ -935,7 +992,7 @@ mod tests {
         // 既定でも → の行に → を当てても見え方は変わらない（印は「既定と違う」の表明）。
         let scan = scan();
         let mut overrides = SyncOverrides::default();
-        apply_choice(&mut overrides, &scan, &[1], Some(SyncChoice::Forward));
+        choose(&mut overrides, &scan, &[1], Some(SyncChoice::Forward));
         assert_eq!(
             update_rows(&scan, &overrides)[1][0],
             crate::fl!("sync-preview-op-overwrite")

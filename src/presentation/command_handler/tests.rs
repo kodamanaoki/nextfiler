@@ -1994,6 +1994,7 @@ fn one_difference(setup: &TestSetup) -> SyncScan {
                 .clone(),
             target_size: 0,
             kind_mismatch: false,
+            target_is_link: false,
             content: ContentVerdict::NotCompared,
         }],
         skipped_links: 0,

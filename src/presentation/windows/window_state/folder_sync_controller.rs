@@ -274,6 +274,9 @@ impl FolderSyncController {
                 mode,
                 options,
                 overrides: pending.overrides.clone(),
+                // ← は左（同期元）を書き込み先にする。書けない FS（読み取り専用の書庫等）なら
+                // プレビューで塞ぐ（#1383）。
+                source_writable: pending.source_fs.as_writable().is_some(),
             },
             h_font,
         );

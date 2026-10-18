@@ -624,6 +624,63 @@ fn apply_reverse_copy_writes_into_the_source_side() {
     );
 }
 
+/// 右→左のグループは**右の FS から読み、左の FS へ書く**（#1383）。
+///
+/// 上のテストは左右に同じモックを渡すので、FS の組を入れ替えなくても緑のまま。左右を別
+/// インスタンスにすると `use_native_transfer` が偽になり、ストリーミング経路（ローカル×
+/// クラウド等と同じ）を通る。落ちる条件: ToSource のグループで `(from_fs, to_fs)` を
+/// 入れ替えない（右のパスを左の FS で開く）。
+#[test]
+fn apply_reverse_copy_reads_the_target_fs_and_writes_the_source_fs() {
+    let left = Arc::new(MockFileSystem::new(vec![]));
+    let right = Arc::new(MockFileSystem::new(vec![]));
+    left.set_directory_listing(PathBuf::from(r"C:\src"), vec![]);
+    right.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![file("only-right.txt", r"C:\dst", 10, 100)],
+    );
+    let right_file = PathBuf::from(r"C:\dst\only-right.txt");
+    right.set_read_data(right_file.clone(), b"0123456789".to_vec());
+
+    let collected = Arc::new(Mutex::new(SyncScan::default()));
+    let scan_job = SyncScanJob {
+        source_root: vpath(r"C:\src"),
+        target_root: vpath(r"C:\dst"),
+        source_fs: left.clone(),
+        target_fs: right.clone(),
+        collected: collected.clone(),
+        timestamp_tolerance: Default::default(),
+        compare_content: false,
+    };
+    assert!(run_job(&scan_job).0.is_ok());
+    let scan = collected.lock().unwrap().clone();
+    let mut overrides = SyncOverrides::default();
+    overrides.set(&scan.entries[0], SyncChoice::Reverse);
+    let job = SyncApplyJob {
+        plan: SyncPlan::build(&scan, SyncMode::Update, SyncOptions::default(), &overrides),
+        source_fs: left.clone(),
+        target_fs: right.clone(),
+        hwnd: None,
+        timestamp_tolerance: Default::default(),
+    };
+    assert!(run_job(&job).0.is_ok());
+
+    let read_from = |fs: &MockFileSystem| {
+        fs.get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::OpenRead(p) if p == &right_file))
+    };
+    assert!(read_from(&right), "右の版は右の FS から読むべき");
+    assert!(!read_from(&left), "右のパスを左の FS で開いてはならない");
+    let writes = |fs: &MockFileSystem| {
+        fs.get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::CreateFile(..) | CallLog::OpenWrite(..)))
+    };
+    assert!(writes(&left), "左の FS へ書くべき");
+    assert!(!writes(&right), "右の FS へは書かない");
+}
+
 #[test]
 fn group_by_dest_separates_directions() {
     let copy = |direction| SyncCopy {

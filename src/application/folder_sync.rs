@@ -159,7 +159,7 @@ pub struct SyncEntry {
     pub is_dir: bool,
     /// ファイルサイズ（左に在れば左、右だけなら右）。ディレクトリは 0。
     pub size: u64,
-    /// 左（コピー元）の実パス。右にしか無い項目では `None`。
+    /// 左の実パス。右にしか無い項目では `None`。
     pub source: Option<VirtualPath>,
     /// 右で突き合わされた同種別の相手の実パス。相手が居ない・種別違いなら `None`。
     pub target: Option<VirtualPath>,
@@ -175,6 +175,12 @@ pub struct SyncEntry {
     pub target_size: u64,
     /// 同名の相手が居るが種別が違う（左ファイル × 右ディレクトリ等）。
     pub kind_mismatch: bool,
+    /// 右の相手が不透明な reparse point（シンボリックリンク等）。
+    ///
+    /// 右のみの行では reparse point を同期対象から外しているが、左の実体と組になった右の
+    /// リンクは相手として残る。← や内容比較でリンク（の先）を読みに行かないよう、ここで
+    /// 印を付けて [`can_reverse`](Self::can_reverse) と内容比較の対象から外す（#1383）。
+    pub target_is_link: bool,
     /// 内容比較の結果。
     pub content: ContentVerdict,
 }
@@ -205,9 +211,11 @@ impl SyncEntry {
     }
 
     /// 右 → 左へ向きを変えられるか。相手（右の同種別）が居る行と右のみの行は可。
-    /// 左にしか無い行は逆向き＝左の削除になるので不可、種別違いも不可。
+    /// 左にしか無い行は逆向き＝左の削除になるので不可、種別違いと右がリンクの行も不可。
+    /// 左（同期元）へ書けるかはここでは見ない（FS を知らない層。プレビューが
+    /// `source_writable` で塞ぐ）。
     pub fn can_reverse(&self) -> bool {
-        self.target.is_some() && !self.kind_mismatch
+        self.target.is_some() && !self.kind_mismatch && !self.target_is_link
     }
 }
 
@@ -292,11 +300,9 @@ pub fn classify_level(
     let source_index = index_of(source_items, case, tolerance);
     let target_index = index_of(target_items, case, tolerance);
     let mut out = LevelOutcome::default();
-    // 右の相手のサイズ引き（実名で引く。`Counterpart` はサイズを持たない）。
-    let target_sizes: HashMap<&str, u64> = target_items
-        .iter()
-        .map(|i| (i.name.as_str(), i.size))
-        .collect();
+    // 右の相手そのものの引き（実名で引く。`Counterpart` はサイズも reparse の別も持たない）。
+    let target_by_name: HashMap<&str, &FileItem> =
+        target_items.iter().map(|i| (i.name.as_str(), i)).collect();
 
     for item in source_items {
         if item.file_type == FileType::ParentDir {
@@ -346,9 +352,12 @@ pub fn classify_level(
             source_parent: source_dir.clone(),
             target_size: counterpart
                 .filter(|c| !c.is_dir)
-                .and_then(|c| target_sizes.get(c.name).copied())
-                .unwrap_or(0),
+                .and_then(|c| target_by_name.get(c.name))
+                .map_or(0, |t| t.size),
             kind_mismatch,
+            target_is_link: counterpart
+                .and_then(|c| target_by_name.get(c.name))
+                .is_some_and(|t| t.is_opaque_reparse_point()),
             content: ContentVerdict::NotCompared,
         });
     }
@@ -378,6 +387,8 @@ pub fn classify_level(
             source_parent: source_dir.clone(),
             target_size: item.size,
             kind_mismatch: source_index.counterpart_of(&item.name).is_some(),
+            // 右のみの行に不透明な reparse point は来ない（上で `skipped_links` へ数えた）。
+            target_is_link: false,
             content: ContentVerdict::NotCompared,
         });
     }
@@ -390,6 +401,7 @@ fn is_content_candidate(entry: &SyncEntry) -> bool {
         && entry.target.is_some()
         && !entry.is_dir
         && !entry.kind_mismatch
+        && !entry.target_is_link
         && !entry.diff.missing
         && !entry.diff.size_differs
 }
@@ -469,14 +481,15 @@ fn join_relative(prefix: &str, name: &str) -> String {
 /// コピー 1 件。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncCopy {
-    /// コピー元（左）の実パス。
+    /// コピー元の実パス（`direction` が `ToTarget` なら左、`ToSource` なら右）。
     pub source: VirtualPath,
-    /// コピー先ディレクトリ（右側の親）。
+    /// コピー先ディレクトリ（`ToTarget` なら右側の親、`ToSource` なら左側の親）。
     pub dest_dir: VirtualPath,
     pub relative: String,
     pub is_dir: bool,
     pub size: u64,
-    /// 右に既に同名（同種別）が在り、上書きになるか。プレビューの表示に使う。
+    /// 宛先側に既に同名（同種別）が在り、上書きになるか。プレビューの表示と事前承認の
+    /// 振り分けに使う。
     pub overwrite: bool,
     /// 転送の向き。`ToSource` のとき `source` は右、`dest_dir` は左の親（#1383）。
     pub direction: SyncDirection,
@@ -1299,5 +1312,56 @@ mod tests {
         assert_eq!(scan.entries.len(), 2);
         assert!(entry(&scan, "data", true).kind_mismatch);
         assert!(entry(&scan, "data", false).kind_mismatch);
+    }
+
+    /// 左の実体と組になった右のリンクは、← にも内容比較にも使わない（#1383）。
+    ///
+    /// 右のみのリンクは `skipped_links` で外れるが、組になった右のリンクは相手として残る。
+    /// 落ちる条件: `target_is_link` を立てない／`can_reverse`・内容比較の候補が見ない。
+    #[test]
+    fn a_link_on_the_target_side_is_neither_reversible_nor_compared() {
+        let out = classify_level(
+            &left(),
+            &right(),
+            "",
+            &under(r"C:\src", vec![file("a.txt", 10, 100)]),
+            &under(
+                r"D:\dst",
+                vec![item("a.txt", FileType::File, 10, 100, REPARSE)],
+            ),
+            NameEquivalence::IgnoreCase,
+            TimestampTolerance::default(),
+            true,
+        );
+        assert_eq!(out.entries.len(), 1);
+        let row = &out.entries[0];
+        assert!(row.target_is_link);
+        assert!(!row.can_reverse());
+        let scan = SyncScan {
+            entries: out.entries,
+            ..SyncScan::default()
+        };
+        assert!(content_pairs(&scan).is_empty());
+
+        // 対照: 右が実体なら ← も内容比較もできる。
+        let plain = classify_level(
+            &left(),
+            &right(),
+            "",
+            &under(r"C:\src", vec![file("a.txt", 10, 100)]),
+            &under(r"D:\dst", vec![file("a.txt", 10, 100)]),
+            NameEquivalence::IgnoreCase,
+            TimestampTolerance::default(),
+            true,
+        );
+        assert!(plain.entries[0].can_reverse());
+        assert_eq!(
+            content_pairs(&SyncScan {
+                entries: plain.entries,
+                ..SyncScan::default()
+            })
+            .len(),
+            1
+        );
     }
 }
