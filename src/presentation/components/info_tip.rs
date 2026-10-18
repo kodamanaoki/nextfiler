@@ -157,7 +157,8 @@ pub fn plan_tip_image(wants: bool, cached: Option<Option<TipImage>>) -> (Option<
 ///
 /// 親のジョブ ID の照合だけでは足りない。ナビゲーションではタブの `view_id` が変わらず、
 /// 安定 ID も新しい一覧で振り直されるので、移動前に頼んだ結果が移動先の同じ安定 ID の別の項目へ
-/// 付いてしまう。差分（内容の更新・改名）の前に頼んだ結果も古い絵になる。一覧の差し替えと差分で
+/// 付いてしまう。差分（内容の更新・改名）の前に頼んだ結果も古い絵になり、DPI 変更の前に頼んだ結果は
+/// 小さすぎる。一覧の差し替え・DPI 変更・差分で
 /// [`forget`](Self::forget) し、受け取りは [`accept`](Self::accept) で 1 回だけ通す。
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct TipThumbRequest(Option<usize>);

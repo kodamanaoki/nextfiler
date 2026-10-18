@@ -2227,8 +2227,10 @@ impl ItemListView {
         // apply_theme_all`）が `dpi_changed` を見て再 seed する。
         if state.dpi != dpi {
             let _ = state.thumbnails.clear();
-            // チップの要求サイズ（#1435）も DPI 換算なので同じく作り直させる。
+            // チップの要求サイズ（#1435）も DPI 換算なので同じく作り直させる。生成待ちの旧 DPI の
+            // 結果も受け取らない（受け取るとキャッシュに戻り、拡大しないので小さいまま出続ける）。
             state.tip_thumbs.clear();
+            state.tip_requested.forget();
         }
         state.dpi = dpi;
         state.palette = Palette::from_tokens(theme.colors());
