@@ -52,12 +52,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::application::batch_rename::{
-    CaseMode, ConflictKind, ConvertCase, EntryStatus, ExtensionScope, NumberTarget, PadNumbers,
-    RenamePlan, RenameRule, ReplaceSpec, SearchMode, SequenceNumber, auto_pad_width, build_plan,
-    build_replace_rule, parse_replacement,
+    CaseMode, ComposeError, ComposeSpec, ComposedRule, ConflictKind, ConvertCase, EntryStatus,
+    ExtensionScope, NumberTarget, PadNumbers, RenamePlan, RenameRule, ReplaceSpec, SearchMode,
+    auto_pad_width, build_plan, build_replace_rule, parse_replacement,
 };
 use crate::application::rename_tokens::{
-    ItemFacts, PathNames, RenameTemplate, Scanned, TemplateError, TokenLookup, folder_names,
+    CounterDefaults, ItemFacts, PathNames, Scanned, TemplateError, TokenLookup, folder_names,
 };
 use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue};
 use crate::domain::FileSystem;
@@ -505,6 +505,8 @@ impl From<TemplateError> for RuleError {
     fn from(err: TemplateError) -> Self {
         match err {
             TemplateError::InvalidDateFormat(format) => RuleError::InvalidDateFormat(format),
+            // #1386 の M2 で専用の文言に分ける。
+            TemplateError::InvalidToken(token) => RuleError::Pattern(token),
         }
     }
 }
@@ -595,16 +597,29 @@ impl RuleInputs {
                     search: self.search.clone(),
                     replace: self.replace.clone(),
                     case_insensitive: self.ignore_case,
+                    ..ReplaceSpec::default()
                 })
                 .map_err(|e| RuleError::Pattern(e.message))
             }
-            Operation::Sequence => Ok(Box::new(SequenceNumber {
-                prefix: RenameTemplate::parse(&self.seq_prefix)?,
-                suffix: RenameTemplate::parse(&self.seq_suffix)?,
-                start: self.seq_start,
-                step: self.seq_step,
-                width: self.seq_width,
-            })),
+            Operation::Sequence => ComposedRule::build(
+                &ComposeSpec {
+                    template: format!("{}{{counter}}{}", self.seq_prefix, self.seq_suffix),
+                    counter: CounterDefaults {
+                        start: self.seq_start,
+                        step: self.seq_step,
+                        width: self.seq_width,
+                    },
+                    ..ComposeSpec::default()
+                },
+                items,
+                scope,
+                &|_| TokenLookup::EMPTY,
+            )
+            .map(|rule| Box::new(rule) as Box<dyn RenameRule>)
+            .map_err(|e| match e {
+                ComposeError::Template(e) => RuleError::from(e),
+                ComposeError::Pattern(e) => RuleError::Pattern(e),
+            }),
             Operation::Pad => {
                 let width = if self.pad_auto {
                     auto_pad_width(
@@ -2314,6 +2329,7 @@ impl DialogState {
                     })
                     .unwrap_or_default(),
                 scanned: scan_lookup(scan, i, needs_times),
+                item: None,
             },
         );
     }
@@ -3232,7 +3248,7 @@ mod tests {
         assert_eq!(menu.len(), 14);
         for (label, token) in &menu {
             assert!(!label.is_empty(), "{token} の表示名が空");
-            let template = RenameTemplate::parse(token)
+            let template = crate::application::rename_tokens::RenameTemplate::parse(token)
                 .unwrap_or_else(|e| panic!("{token} が解析できない: {e}"));
             assert!(
                 template.has_tokens(),

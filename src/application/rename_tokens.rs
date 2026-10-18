@@ -12,7 +12,13 @@
 //! 展開した値は [`sanitize_value`] でファイル名に使えない文字を `_` へ置換し、前後の空白を
 //! 落とす。正規化後に空なら「値なし」として [`TokenUnavailable::Missing`] を返す。
 //! 値の読み込みが済んでいない項目は [`TokenUnavailable::Pending`]（こちらが優先）。
+//!
+//! 項目そのものから組む `{name}` / `{name:<範囲>}` / `{ext}` / `{counter}` /
+//! `{counter:<開始>+<増分>:<桁数><基数>}`（#1386）は第 3 の出所で、[`ItemContext`] から引く。
+//! 元の名前の一部は名前として正しい文字列なので [`sanitize_value`] を通さず（前後の空白を
+//! 落とすと部分文字列が壊れる）、空になっても値なしにしない（範囲外の切り出しは空が正しい）。
 
+use crate::application::batch_rename::MAX_ZERO_PAD_WIDTH;
 use crate::domain::item_metadata::ItemMetadata;
 use chrono::format::{Item, StrftimeItems};
 use chrono::{DateTime, Local};
@@ -28,12 +34,16 @@ pub const DEFAULT_DATE_FORMAT: &str = "%Y%m%d_%H%M%S";
 pub enum TemplateError {
     /// 日時トークン（`{taken:<書式>}` 等）の書式が strftime として解釈できない。
     InvalidDateFormat(String),
+    /// `{name:<範囲>}` / `{counter:<指定>}` の指定が読めない（#1386）。保持するのは `{` `}` を
+    /// 含むトークン全体（`{counter:+}`）。
+    InvalidToken(String),
 }
 
 impl std::fmt::Display for TemplateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TemplateError::InvalidDateFormat(fmt) => write!(f, "invalid date format: {fmt}"),
+            TemplateError::InvalidToken(token) => write!(f, "invalid token: {token}"),
         }
     }
 }
@@ -71,11 +81,24 @@ pub struct PathNames<'a> {
     pub grandparent: Option<&'a str>,
 }
 
+/// 項目そのものから組む値の出所（`{name}` / `{ext}` / `{counter}`, #1386）。
+#[derive(Clone, Copy, Debug)]
+pub struct ItemContext<'a> {
+    /// ルールが見る範囲で切り出した元の名前（拡張子を対象に含めないなら拡張子を除いた部分）。
+    pub original: &'a str,
+    /// 元の名前の拡張子（`.` 付き。無ければ空）。
+    pub ext: &'a str,
+    /// バッチ内の順序（0 始まり）。連番の採番に使う。
+    pub index: usize,
+}
+
 /// 1 項目のトークン値の引き当て口。
 #[derive(Clone, Copy, Debug)]
 pub struct TokenLookup<'a> {
     pub names: PathNames<'a>,
     pub scanned: Scanned<'a>,
+    /// 項目そのもの（#1386）。`None` なら `{name}` / `{ext}` / `{counter}` は値なし。
+    pub item: Option<ItemContext<'a>>,
 }
 
 impl TokenLookup<'static> {
@@ -86,6 +109,7 @@ impl TokenLookup<'static> {
             grandparent: None,
         },
         scanned: Scanned::Ready(None),
+        item: None,
     };
 }
 
@@ -95,6 +119,164 @@ impl<'a> TokenLookup<'a> {
         Self {
             names: PathNames::default(),
             scanned,
+            item: None,
+        }
+    }
+
+    /// 項目そのもの（[`ItemContext`]）を差し替えた写し。
+    pub fn with_item(self, item: ItemContext<'a>) -> Self {
+        Self {
+            item: Some(item),
+            ..self
+        }
+    }
+}
+
+/// `{name:<範囲>}` の範囲（#1386）。位置は **1 始まり・両端を含む**文字（Unicode スカラー値）
+/// 単位で、負の値は末尾から数える（`-1` が最後の文字）。省略した端は先頭／末尾。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NameRange {
+    pub start: Option<i64>,
+    pub end: Option<i64>,
+}
+
+impl NameRange {
+    /// 名前全体（`{name}`）。
+    pub const ALL: Self = Self {
+        start: None,
+        end: None,
+    };
+
+    /// `2..5` / `3..` / `..5` / `-3..` / `4`（1 文字）を読む。`0` と数でないものは `None`。
+    fn parse(spec: &str) -> Option<Self> {
+        let pos = |s: &str| -> Option<Option<i64>> {
+            if s.is_empty() {
+                return Some(None);
+            }
+            match s.parse::<i64>() {
+                Ok(0) | Err(_) => None,
+                Ok(p) => Some(Some(p)),
+            }
+        };
+        match spec.split_once("..") {
+            Some((a, b)) => Some(Self {
+                start: pos(a)?,
+                end: pos(b)?,
+            }),
+            None => {
+                let p = pos(spec)??;
+                Some(Self {
+                    start: Some(p),
+                    end: Some(p),
+                })
+            }
+        }
+    }
+
+    /// `s` から範囲を切り出す。範囲外は名前の端で切り詰め、始点が終点を越えたら空。
+    pub fn slice(self, s: &str) -> String {
+        let chars: Vec<char> = s.chars().collect();
+        let len = chars.len() as i64;
+        let pos = |p: i64| if p > 0 { p } else { len + 1 + p };
+        let start = self.start.map(pos).unwrap_or(1).max(1);
+        let end = self.end.map(pos).unwrap_or(len).min(len);
+        if start > end {
+            return String::new();
+        }
+        chars[(start - 1) as usize..end as usize].iter().collect()
+    }
+}
+
+/// 連番の基数（#1386）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Radix {
+    #[default]
+    Decimal,
+    /// 16 進・小文字（`{counter:x}`）。
+    HexLower,
+    /// 16 進・大文字（`{counter:X}`）。
+    HexUpper,
+}
+
+/// `{counter:<開始>+<増分>:<桁数><基数>}` の指定（#1386。Total Commander の `[C10+5:3]` 相当）。
+/// どの部分も省略でき、省略した値はダイアログの「連番」行の既定（[`CounterDefaults`]）に従う。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct CounterSpec {
+    pub start: Option<u64>,
+    pub step: Option<u64>,
+    pub width: Option<usize>,
+    pub radix: Radix,
+}
+
+impl CounterSpec {
+    /// `10+5:3x` の形を読む。各部は ASCII 数字だけで、書いたのに空（`+` だけ等）なら `None`。
+    fn parse(spec: &str) -> Option<Self> {
+        let (spec, radix) = if let Some(s) = spec.strip_suffix('x') {
+            (s, Radix::HexLower)
+        } else if let Some(s) = spec.strip_suffix('X') {
+            (s, Radix::HexUpper)
+        } else {
+            (spec, Radix::Decimal)
+        };
+        let digits = |s: &str| -> Option<u64> {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse().ok()
+        };
+        let (head, width) = match spec.split_once(':') {
+            Some((h, w)) => (h, Some(digits(w)? as usize)),
+            None => (spec, None),
+        };
+        let (start, step) = match head.split_once('+') {
+            Some((a, b)) => (a, Some(digits(b)?)),
+            None => (head, None),
+        };
+        let start = if start.is_empty() {
+            None
+        } else {
+            Some(digits(start)?)
+        };
+        Some(Self {
+            start,
+            step,
+            width,
+            radix,
+        })
+    }
+
+    /// バッチ内 `index` 番目の番号を整形する。巨大な開始値・増分は飽和させ、桁数は
+    /// [`MAX_ZERO_PAD_WIDTH`] で頭打ちにする。
+    fn format(self, index: usize) -> String {
+        let d = CounterDefaults::default();
+        let n = self
+            .start
+            .unwrap_or(d.start)
+            .saturating_add(self.step.unwrap_or(d.step).saturating_mul(index as u64));
+        let width = self.width.unwrap_or(d.width).min(MAX_ZERO_PAD_WIDTH);
+        match self.radix {
+            Radix::Decimal => format!("{n:0width$}"),
+            Radix::HexLower => format!("{n:0width$x}"),
+            Radix::HexUpper => format!("{n:0width$X}"),
+        }
+    }
+}
+
+/// `{counter}` の省略値（ダイアログの「連番」行, #1386）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CounterDefaults {
+    pub start: u64,
+    pub step: u64,
+    /// ゼロ埋めの最小桁数。`0` ならゼロ埋めしない。
+    pub width: usize,
+}
+
+impl Default for CounterDefaults {
+    fn default() -> Self {
+        Self {
+            start: 1,
+            step: 1,
+            width: 0,
         }
     }
 }
@@ -146,6 +328,12 @@ pub enum Token {
     Parent,
     /// その 1 つ上のフォルダーの名前（#1370）。
     Grandparent,
+    /// 元の名前（の一部, #1386）。
+    Name(NameRange),
+    /// 元の拡張子（`.` 付き, #1386）。
+    Ext,
+    /// 連番（#1386）。
+    Counter(CounterSpec),
 }
 
 impl Token {
@@ -160,9 +348,54 @@ impl Token {
             "pages" => Token::Pages,
             "parent" => Token::Parent,
             "grandparent" => Token::Grandparent,
-            _ => return Self::parse_date(body),
+            "ext" => Token::Ext,
+            _ => {
+                if let Some(tok) = Self::parse_item(body)? {
+                    return Ok(Some(tok));
+                }
+                return Self::parse_date(body);
+            }
         };
         Ok(Some(tok))
+    }
+
+    /// `{name}` / `{name:<範囲>}` / `{counter}` / `{counter:<指定>}`（#1386）。`{namex}` のような
+    /// 別の名前は `Ok(None)`。指定が読めなければ [`TemplateError::InvalidToken`]。
+    fn parse_item(body: &str) -> Result<Option<Token>, TemplateError> {
+        let invalid = || TemplateError::InvalidToken(format!("{{{body}}}"));
+        for (name, is_name) in [("name", true), ("counter", false)] {
+            let Some(rest) = body.strip_prefix(name) else {
+                continue;
+            };
+            let spec = match rest.strip_prefix(':') {
+                Some(spec) => spec,
+                None if rest.is_empty() => "",
+                None => continue,
+            };
+            let tok = if is_name {
+                if spec.is_empty() {
+                    Token::Name(NameRange::ALL)
+                } else {
+                    Token::Name(NameRange::parse(spec).ok_or_else(invalid)?)
+                }
+            } else {
+                Token::Counter(CounterSpec::parse(spec).ok_or_else(invalid)?)
+            };
+            return Ok(Some(tok));
+        }
+        Ok(None)
+    }
+
+    /// 項目そのもの（[`ItemContext`]）から組む値。対象外のトークンは `None`、項目が無ければ
+    /// `Some(None)`（値なし）。
+    fn item_value(&self, lookup: &TokenLookup<'_>) -> Option<Option<String>> {
+        let item = lookup.item;
+        Some(match self {
+            Token::Name(range) => item.map(|i| range.slice(i.original)),
+            Token::Ext => item.map(|i| i.ext.to_string()),
+            Token::Counter(spec) => item.map(|i| spec.format(i.index)),
+            _ => return None,
+        })
     }
 
     /// `{taken}` / `{taken:<書式>}` の形の日時トークン（`created` / `modified` も同じ）。
@@ -187,9 +420,13 @@ impl Token {
         Ok(None)
     }
 
-    /// 背景読み取り（[`ItemFacts`]）の値を要るか。所在の名前はパスから組むので要らない。
+    /// 背景読み取り（[`ItemFacts`]）の値を要るか。所在の名前はパスから、元の名前・連番は
+    /// 項目そのものから組むので要らない。
     fn needs_scan(&self) -> bool {
-        !matches!(self, Token::Parent | Token::Grandparent)
+        !matches!(
+            self,
+            Token::Parent | Token::Grandparent | Token::Name(_) | Token::Ext | Token::Counter(_)
+        )
     }
 
     /// FS の日時（[`ItemFacts::created`] / [`ItemFacts::modified`]）を要るか。
@@ -233,6 +470,8 @@ impl Token {
             // 上で返している（所在の名前は読み取りの状態に関わらず引ける）。
             Token::Parent => lookup.names.parent.map(str::to_string),
             Token::Grandparent => lookup.names.grandparent.map(str::to_string),
+            // [`Self::item_value`] が引く（[`RenameTemplate::expand`] はここへ来させない）。
+            Token::Name(_) | Token::Ext | Token::Counter(_) => None,
         })
     }
 }
@@ -436,6 +675,19 @@ impl RenameTemplate {
             .any(|s| matches!(s, Segment::Token(t) if t.needs_fs_times()))
     }
 
+    /// 省略した連番の指定（開始・増分・桁数）を `defaults` で埋めた写し（#1386）。`{counter}`
+    /// の既定はテンプレートを組む側（ダイアログの「連番」行）が持つので、解析の後で当てる。
+    pub fn with_counter_defaults(mut self, defaults: CounterDefaults) -> Self {
+        for seg in &mut self.segments {
+            if let Segment::Token(Token::Counter(spec)) = seg {
+                spec.start = spec.start.or(Some(defaults.start));
+                spec.step = spec.step.or(Some(defaults.step));
+                spec.width = spec.width.or(Some(defaults.width));
+            }
+        }
+        self
+    }
+
     /// リテラル部分だけを `f` で変換した写しを返す（ワイルドカードの `*` / `?` 変換用）。
     /// `f` はテンプレート先頭から順に呼ばれる。
     pub fn map_text(&self, mut f: impl FnMut(&str) -> String) -> Self {
@@ -466,8 +718,12 @@ impl RenameTemplate {
             match seg {
                 Segment::Text(t) => out.push_str(t),
                 Segment::Token(tok) => {
-                    let Some(value) = tok.raw_value(lookup)?.and_then(|v| sanitize_value(&v))
-                    else {
+                    // 項目そのものから組む値は名前として正しい文字列なので正規化しない（#1386）。
+                    let value = match tok.item_value(lookup) {
+                        Some(value) => value,
+                        None => tok.raw_value(lookup)?.and_then(|v| sanitize_value(&v)),
+                    };
+                    let Some(value) = value else {
                         missing = true;
                         continue;
                     };
@@ -519,7 +775,172 @@ mod tests {
                 grandparent,
             },
             scanned: Scanned::Pending,
+            item: None,
         }
+    }
+
+    /// 項目そのものだけを持つ引き当て口（メタデータは読み込み中）。
+    fn item<'a>(original: &'a str, ext: &'a str, index: usize) -> TokenLookup<'a> {
+        TokenLookup::scanned(Scanned::Pending).with_item(ItemContext {
+            original,
+            ext,
+            index,
+        })
+    }
+
+    fn expand_item(t: &str, original: &str, index: usize) -> Result<String, TokenUnavailable> {
+        RenameTemplate::parse(t)
+            .unwrap()
+            .expand(&item(original, ".txt", index), ValueEscape::None)
+    }
+
+    /// 落ちる条件: `{name:<範囲>}` の 1 始まり・両端を含む・負は末尾から・省略は端、の規則が
+    /// 崩れる、または範囲外で panic する／空にならない。
+    #[test]
+    fn name_range_slices_by_chars() {
+        for (t, want) in [
+            ("{name}", "abcdef"),
+            ("{name:}", "abcdef"),
+            ("{name:2..4}", "bcd"),
+            ("{name:3..}", "cdef"),
+            ("{name:..2}", "ab"),
+            ("{name:-3..}", "def"),
+            ("{name:..-2}", "abcde"),
+            ("{name:4}", "d"),
+            ("{name:-1}", "f"),
+            ("{name:5..99}", "ef"),
+            ("{name:-99..2}", "ab"),
+            ("{name:5..3}", ""),
+            ("{name:9..}", ""),
+            ("{name:..3}X{name:4..}", "abcXdef"),
+        ] {
+            assert_eq!(expand_item(t, "abcdef", 0).unwrap(), want, "{t}");
+        }
+        // 文字（Unicode スカラー値）単位で切る。バイト単位だと日本語の途中で切れて panic する。
+        assert_eq!(expand_item("{name:2..3}", "写真の旅", 0).unwrap(), "真の");
+    }
+
+    /// 落ちる条件: `{name}` の値を [`sanitize_value`] に通して前後の空白を落とす（部分文字列が
+    /// 壊れる）、または空の切り出しを値なしにする（範囲外の項目がスキップになる）。
+    #[test]
+    fn name_value_is_not_sanitized() {
+        assert_eq!(expand_item("[{name:2..3}]", "a b c", 0).unwrap(), "[ b]");
+        assert_eq!(expand_item("x{name:9..}", "ab", 0).unwrap(), "x");
+        assert!(
+            !RenameTemplate::parse("{name}{ext}{counter}")
+                .unwrap()
+                .needs_scan()
+        );
+    }
+
+    /// 落ちる条件: `{ext}` が `.` を落とす、または拡張子の無い名前で値なしになる。
+    #[test]
+    fn ext_includes_dot_or_is_empty() {
+        let t = RenameTemplate::parse("{name}{ext}").unwrap();
+        assert_eq!(
+            t.expand(&item("a", ".TXT", 0), ValueEscape::None).unwrap(),
+            "a.TXT"
+        );
+        assert_eq!(
+            t.expand(&item("noext", "", 0), ValueEscape::None).unwrap(),
+            "noext"
+        );
+    }
+
+    /// 落ちる条件: 項目の無い引き当て口で `{name}` 等を値ありにする（`apply` の素通し経路が
+    /// 空文字列で名前を消す）。
+    #[test]
+    fn item_tokens_without_item_are_missing() {
+        for t in ["{name}", "{ext}", "{counter}"] {
+            assert_eq!(
+                RenameTemplate::parse(t)
+                    .unwrap()
+                    .expand(&TokenLookup::EMPTY, ValueEscape::None),
+                Err(TokenUnavailable::Missing),
+                "{t}"
+            );
+        }
+    }
+
+    /// 落ちる条件: `{counter:<開始>+<増分>:<桁数>}` の各部の読み方、省略時の既定の当て方、
+    /// 基数の切り替えのどれかが崩れる。
+    #[test]
+    fn counter_spec_and_defaults() {
+        let d = CounterDefaults {
+            start: 1,
+            step: 1,
+            width: 3,
+        };
+        let ex = |t: &str, index: usize| {
+            RenameTemplate::parse(t)
+                .unwrap()
+                .with_counter_defaults(d)
+                .expand(&item("x", "", index), ValueEscape::None)
+                .unwrap()
+        };
+        assert_eq!(ex("{counter}", 0), "001");
+        assert_eq!(ex("{counter}", 9), "010");
+        assert_eq!(ex("{counter:10+5:3}", 2), "020");
+        assert_eq!(ex("{counter:10}", 1), "011");
+        assert_eq!(ex("{counter:+10}", 1), "011");
+        assert_eq!(ex("{counter::0}", 4), "5");
+        assert_eq!(ex("{counter:x}", 25), "01a");
+        assert_eq!(ex("{counter:255:4X}", 0), "00FF");
+        assert_eq!(ex("{counter:0+16:2x}", 1), "10");
+        // 既定を当てない（`with_counter_defaults` を通さない）ときは 1 始まり・増分 1・ゼロ埋めなし。
+        assert_eq!(expand_item("{counter}", "x", 4).unwrap(), "5");
+    }
+
+    /// 落ちる条件: 巨大な開始値・増分・桁数で panic する、または桁数の上限が効かない。
+    #[test]
+    fn counter_saturates_and_caps_width() {
+        let s = |t: &str, index| expand_item(t, "x", index).unwrap();
+        assert_eq!(
+            s(&format!("{{counter:{}+10}}", u64::MAX), 5),
+            u64::MAX.to_string()
+        );
+        assert_eq!(s("{counter::999}", 0).len(), MAX_ZERO_PAD_WIDTH);
+    }
+
+    /// 落ちる条件: 読めない指定を黙って文字のまま残す（利用者が書き損じに気づけない）、
+    /// または `{namex}` / `{counters}` のような別の名前をトークンとして読む。
+    #[test]
+    fn invalid_item_token_spec_is_error() {
+        for t in [
+            "{counter:+}",
+            "{counter:a}",
+            "{counter:1+}",
+            "{counter::}",
+            "{counter:-1}",
+            "{counter:1:2:3}",
+            "{name:0}",
+            "{name:a..b}",
+            "{name:1...3}",
+            "{name:x}",
+        ] {
+            assert_eq!(
+                RenameTemplate::parse(t),
+                Err(TemplateError::InvalidToken(t.to_string())),
+                "{t}"
+            );
+        }
+        for t in ["{namex}", "{names:1}", "{counters}", "{counterx}", "{exts}"] {
+            assert!(!RenameTemplate::parse(t).unwrap().has_tokens(), "{t}");
+        }
+    }
+
+    /// 落ちる条件: 正規表現の展開文字列に入る `{name}` の値の `$` を退避しない（名前の `$1` が
+    /// キャプチャ参照として展開される）。
+    #[test]
+    fn name_value_escapes_dollar() {
+        let t = RenameTemplate::parse_regex_replacement("{name}").unwrap();
+        assert_eq!(
+            t.expand(&item("a$1", "", 0), ValueEscape::Dollar).unwrap(),
+            "a$$1"
+        );
+        // 直前が `$` の `{name}` は名前付きキャプチャ参照のまま（トークンにしない）。
+        let t = RenameTemplate::parse_regex_replacement("${name}").unwrap();
+        assert!(!t.has_tokens());
     }
 
     #[test]

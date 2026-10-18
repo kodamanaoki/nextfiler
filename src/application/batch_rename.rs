@@ -7,15 +7,18 @@
 //!
 //! 設計方針:
 //! - [`RenameRule`] は「入力名（の対象部分）＋ index → 新名」の純粋変換。置換系は固定文字列・
-//!   ワイルドカード・正規表現を [`build_replace_rule`] で切り替え(#936)、数値系は連番付与
-//!   [`SequenceNumber`] と既存数値の桁揃え [`PadNumbers`] を持つ(#937)。大文字小文字は
-//!   [`ConvertCase`] (#938)。
+//!   ワイルドカード・正規表現を [`build_replace_rule`] で切り替え(#936)、既存数値の桁揃えは
+//!   [`PadNumbers`] (#937)、大文字小文字は [`ConvertCase`] (#938)。連番は `{counter}` トークン
+//!   （#1386。[`crate::application::rename_tokens`]）で、名前テンプレートにも置換文字列にも書ける。
+//! - ダイアログが使うのは、これらを固定順（名前テンプレート → 置換 → 桁揃え → 大文字小文字）で
+//!   同時に掛ける [`ComposedRule`]（#1386）。各段は既定で何もしないので、触った段だけが効く。
 //! - [`build_plan`] は FS を直接触らず、存在確認だけをクロージャで注入する純粋関数。
 //! - [`apply_plan`] は衝突の無い項目のみ順次 rename し、成功済みを逆操作リストへ蓄積する。
 //!   部分失敗時は自動ロールバックせず成功分を残し、まとめて手動 Undo できる状態にする（#544 踏襲）。
 
 use crate::application::rename_tokens::{
-    RenameTemplate, TemplateError, TokenLookup, TokenUnavailable, ValueEscape,
+    CounterDefaults, ItemContext, RenameTemplate, TemplateError, TokenLookup, TokenUnavailable,
+    ValueEscape,
 };
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
@@ -115,6 +118,8 @@ pub struct ReplaceSpec {
     pub replace: String,
     /// 大文字小文字を区別しない。全モードに効く。
     pub case_insensitive: bool,
+    /// 置換文字列の `{counter}` の省略値（#1386）。
+    pub counter: CounterDefaults,
 }
 
 /// パターンが不正でルールを構築できなかったことを表す。`message` はそのままユーザーへ
@@ -273,7 +278,9 @@ pub fn build_replace_rule(spec: &ReplaceSpec) -> Result<Box<dyn RenameRule>, Pat
     if spec.search.is_empty() {
         return Ok(Box::new(IdentityRule));
     }
-    let template = parse_replacement(spec.mode, &spec.replace).map_err(PatternError::from)?;
+    let template = parse_replacement(spec.mode, &spec.replace)
+        .map_err(PatternError::from)?
+        .with_counter_defaults(spec.counter);
     // トークンを含まない置換文字列は、解析前の文字列と同じ意味なので従来の最適化を使う。
     if spec.mode == SearchMode::Fixed && !spec.case_insensitive && !template.has_tokens() {
         return Ok(Box::new(FixedStringReplace::new(
@@ -305,29 +312,174 @@ pub fn build_replace_rule(spec: &ReplaceSpec) -> Result<Box<dyn RenameRule>, Pat
     Ok(Box::new(RegexReplace { re, replacement }))
 }
 
-/// 連番付与ルール（#937）。元の名前を捨て、`prefix` + ゼロ埋め連番 + `suffix` を合成する。
-///
-/// 採番はバッチ内順序 `index`（0 始まり）に従い、`start + step * index`。呼び出し側
-/// （[`build_plan`]）へ渡す `items` は一覧の表示順なので、そのままソート順の採番になる。
-///
-/// `input` を無視するのは仕様どおり（Issue #937「プレフィックス + ゼロ埋め連番 + サフィックス
-/// の合成」）。拡張子を残したい場合は [`ExtensionScope::Stem`] を使う（[`build_plan`] が
-/// 拡張子を再結合する）。
-///
-/// `width` はゼロ埋めの最小桁数で、`0` ならゼロ埋めしない。値が `width` より多い桁になる場合は
-/// 切り詰めず、そのままの桁数で出力する。[`MAX_ZERO_PAD_WIDTH`] で頭打ちにする。
-///
-/// `prefix` / `suffix` はメタデータトークン（#2573）を含みうるテンプレートで、値は
-/// そのまま（退避なし）挿入する。
-pub struct SequenceNumber {
-    pub prefix: RenameTemplate,
-    pub suffix: RenameTemplate,
-    pub start: u64,
-    pub step: u64,
-    pub width: usize,
+/// 名前テンプレートの既定（#1386）。元の名前そのままで、何も変えない。
+pub const DEFAULT_NAME_TEMPLATE: &str = "{name}";
+
+/// 桁揃えの幅（#1386）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PadWidth {
+    /// 桁揃えに入る名前（名前テンプレートと置換を通した後）の最大桁に合わせる。
+    Auto,
+    /// 指定の桁数。
+    Fixed(usize),
 }
 
-impl RenameRule for SequenceNumber {
+/// 桁揃えの段の指定（#1386）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PadSpec {
+    pub target: NumberTarget,
+    pub width: PadWidth,
+}
+
+/// [`ComposedRule`] の入力一式（#1386）。ダイアログの各段と 1 対 1 に対応する。
+#[derive(Clone, Debug)]
+pub struct ComposeSpec {
+    /// 名前テンプレート。空なら [`DEFAULT_NAME_TEMPLATE`] と同じ（何も変えない）——入力途中で
+    /// 欄を空にした瞬間に全件が無効名にならないように。
+    pub template: String,
+    pub replace: ReplaceSpec,
+    /// `{counter}` の省略値。名前テンプレートにも置換文字列にも効く。
+    pub counter: CounterDefaults,
+    /// `None` なら桁揃えしない。
+    pub pad: Option<PadSpec>,
+    /// `None` なら大文字小文字を変えない。
+    pub case: Option<CaseMode>,
+}
+
+impl Default for ComposeSpec {
+    fn default() -> Self {
+        Self {
+            template: DEFAULT_NAME_TEMPLATE.to_string(),
+            replace: ReplaceSpec::default(),
+            counter: CounterDefaults::default(),
+            pad: None,
+            case: None,
+        }
+    }
+}
+
+/// [`ComposedRule::build`] が組めなかった理由。文言の i18n は presentation 側の仕事。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComposeError {
+    /// 名前テンプレート・置換文字列のトークンの書式が不正。
+    Template(TemplateError),
+    /// 検索パターンが不正（`regex` の説明の 1 行）。
+    Pattern(String),
+}
+
+/// 名前テンプレート → 置換 → 桁揃え → 大文字小文字を、この順で同時に掛けるルール（#1386）。
+///
+/// 順は Total Commander の Multi-Rename Tool / Directory Opus の Advanced Rename と同じで、
+/// 置換は名前テンプレートの結果を、桁揃えは置換の結果を見る。各段は既定で何もしない
+/// （[`ComposeSpec::default`]）ので、1 つの段だけを使えば従来の排他の操作と同じ結果になる。
+///
+/// `{name}` / `{counter}` は、[`build_plan`] が渡す項目ではなくこのルールが受けた `input` /
+/// `index` から引く。段の入力は前の段の出力なので、置換文字列の `{name}` も**元の名前**を指す。
+pub struct ComposedRule {
+    /// `None` なら何も変えない（[`DEFAULT_NAME_TEMPLATE`] と同じ）。
+    template: Option<RenameTemplate>,
+    replace: Box<dyn RenameRule>,
+    pad: Option<PadNumbers>,
+    case: Option<ConvertCase>,
+}
+
+impl ComposedRule {
+    /// `spec` からルールを組む。
+    ///
+    /// 桁揃えの「自動」はバッチ全体の名前を見ないと幅が決まらないので、ここで `items` の全項目に
+    /// 名前テンプレートと置換を掛け、その結果の最大桁で幅を確定する（[`RenameRule::apply`] は
+    /// 1 件ずつしか見られない）。値の無い・読み込み中の項目は幅の計算から外す。`lookup` と
+    /// `scope` は [`build_plan`] へ渡すものと同じにすること。
+    pub fn build<'m>(
+        spec: &ComposeSpec,
+        items: &[(PathBuf, String)],
+        scope: ExtensionScope,
+        lookup: &dyn Fn(usize) -> TokenLookup<'m>,
+    ) -> Result<Self, ComposeError> {
+        let template = if spec.template.is_empty() || spec.template == DEFAULT_NAME_TEMPLATE {
+            None
+        } else {
+            Some(
+                RenameTemplate::parse(&spec.template)
+                    .map_err(ComposeError::Template)?
+                    .with_counter_defaults(spec.counter),
+            )
+        };
+        // 置換文字列の書式エラーは、`build_replace_rule` の Err（正規表現の構文エラー）と混ざらない
+        // よう先に解析して拾う。検索文字列が空のとき置換は何もしないので、書式も見ない。
+        if !spec.replace.search.is_empty() {
+            parse_replacement(spec.replace.mode, &spec.replace.replace)
+                .map_err(ComposeError::Template)?;
+        }
+        let replace = build_replace_rule(&ReplaceSpec {
+            counter: spec.counter,
+            ..spec.replace.clone()
+        })
+        .map_err(|e| ComposeError::Pattern(e.message))?;
+        let mut rule = Self {
+            template,
+            replace,
+            pad: None,
+            case: spec.case.map(|mode| ConvertCase { mode }),
+        };
+        rule.pad = spec.pad.map(|pad| PadNumbers {
+            target: pad.target,
+            width: match pad.width {
+                PadWidth::Fixed(width) => width,
+                PadWidth::Auto => rule.auto_pad_width(items, scope, lookup, pad.target),
+            },
+        });
+        Ok(rule)
+    }
+
+    /// 桁揃えより前の段（名前テンプレート・置換）を全項目に掛け、その結果の最大桁を返す。
+    /// 呼ぶ時点で `self.pad` と `self.case` は効いていてもよい——前の段だけを掛ける。
+    fn auto_pad_width<'m>(
+        &self,
+        items: &[(PathBuf, String)],
+        scope: ExtensionScope,
+        lookup: &dyn Fn(usize) -> TokenLookup<'m>,
+        target: NumberTarget,
+    ) -> usize {
+        let names: Vec<String> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, name))| {
+                let meta = item_lookup(lookup(i), name, scope, i);
+                self.before_pad(scoped_part(name, scope), i, &meta).ok()
+            })
+            .collect();
+        // 既に対象範囲で切り出した名前なので、さらに拡張子を外さない。
+        auto_pad_width(
+            names.iter().map(String::as_str),
+            ExtensionScope::FullName,
+            target,
+        )
+    }
+
+    /// 名前テンプレートと置換だけを掛ける。
+    fn before_pad(
+        &self,
+        input: &str,
+        index: usize,
+        meta: &TokenLookup<'_>,
+    ) -> Result<String, TokenUnavailable> {
+        // `{name}` / `{counter}` はこのルールが受けた名前と順序から引く。拡張子だけは
+        // [`build_plan`] が渡す項目にしか無い（`input` は拡張子を外した後でありうる）。
+        let meta = meta.with_item(ItemContext {
+            original: input,
+            ext: meta.item.map_or("", |item| item.ext),
+            index,
+        });
+        let named = match &self.template {
+            Some(template) => template.expand(&meta, ValueEscape::None)?,
+            None => input.to_string(),
+        };
+        self.replace.apply_with(&named, index, &meta)
+    }
+}
+
+impl RenameRule for ComposedRule {
     fn apply(&self, input: &str, index: usize) -> String {
         self.apply_with(input, index, &TokenLookup::EMPTY)
             .unwrap_or_else(|_| input.to_string())
@@ -335,40 +487,51 @@ impl RenameRule for SequenceNumber {
 
     fn apply_with(
         &self,
-        _input: &str,
+        input: &str,
         index: usize,
         meta: &TokenLookup<'_>,
     ) -> Result<String, TokenUnavailable> {
-        // 両方を展開してから判定する。前置きの値なしで先に返すと、後置きが読み込み中でも
-        // `Missing` になり「読み込み中が優先」が崩れる（前置き `{parent}`・後置き `{title}` 等）。
-        let (prefix, suffix) = match (
-            self.prefix.expand(meta, ValueEscape::None),
-            self.suffix.expand(meta, ValueEscape::None),
-        ) {
-            (Ok(p), Ok(s)) => (p, s),
-            (Err(TokenUnavailable::Pending), _) | (_, Err(TokenUnavailable::Pending)) => {
-                return Err(TokenUnavailable::Pending);
-            }
-            (Err(e), _) | (_, Err(e)) => return Err(e),
-        };
-        // 巨大な start/step で panic させない（UI 側でも桁数を制限するが、ここでも飽和させる）。
-        let n = self
-            .start
-            .saturating_add(self.step.saturating_mul(index as u64));
-        let width = self.width.min(MAX_ZERO_PAD_WIDTH);
-        Ok(format!("{prefix}{n:0width$}{suffix}"))
+        let mut name = self.before_pad(input, index, meta)?;
+        if let Some(pad) = &self.pad {
+            name = pad.apply(&name, index);
+        }
+        if let Some(case) = &self.case {
+            name = case.apply(&name, index);
+        }
+        Ok(name)
     }
 
     fn needs_scan(&self) -> bool {
-        self.prefix.needs_scan() || self.suffix.needs_scan()
+        self.template
+            .as_ref()
+            .is_some_and(RenameTemplate::needs_scan)
+            || self.replace.needs_scan()
     }
 
     fn needs_fs_times(&self) -> bool {
-        self.prefix.needs_fs_times() || self.suffix.needs_fs_times()
+        self.template
+            .as_ref()
+            .is_some_and(RenameTemplate::needs_fs_times)
+            || self.replace.needs_fs_times()
     }
 }
 
-/// ゼロ埋め桁数の上限（[`SequenceNumber`] / [`PadNumbers`] 共通）。
+/// `base` に項目そのもの（`{name}` / `{ext}` / `{counter}` の出所, #1386）を足す。`original` は
+/// `scope` で切り出した旧名、`ext` は旧名の拡張子（`.` 付き）。
+fn item_lookup<'x>(
+    base: TokenLookup<'x>,
+    old_name: &'x str,
+    scope: ExtensionScope,
+    index: usize,
+) -> TokenLookup<'x> {
+    base.with_item(ItemContext {
+        original: scoped_part(old_name, scope),
+        ext: split_stem_ext(old_name).1,
+        index,
+    })
+}
+
+/// ゼロ埋め桁数の上限（[`PadNumbers`] と `{counter}` 共通）。
 ///
 /// ゼロ埋めは指定桁数ぶんの文字を実際に確保するため、上限が無いと呼び出し側が
 /// `usize::MAX` 相当を渡しただけでメモリを食い潰す。UI 側でも入力を制限しているが、
@@ -776,7 +939,8 @@ fn is_invalid_name(name: &str) -> bool {
 ///
 /// `lookup` は項目の添字（`items` の添字）からトークン値の引き当て口を返す（#2573 / #1370）。
 /// 所在の名前（`{parent}`）は背景読み取りを待たずに引けるので、ルールが読み取りを要るか
-/// （[`RenameRule::needs_scan`]）に関わらず全項目で呼ぶ——引き当て自体は安い。トークンを展開できない
+/// （[`RenameRule::needs_scan`]）に関わらず全項目で呼ぶ——引き当て自体は安い。項目そのもの
+/// （`{name}` / `{ext}` / `{counter}` の出所, #1386）は返った引き当て口へここで足す。トークンを展開できない
 /// 項目は新名＝旧名のまま [`EntryStatus::Pending`]（読み込み未完了。`Pending` が優先）または
 /// [`EntryStatus::MissingValue`]（値なし。その項目だけスキップ）になり、元の位置に留まるものとして
 /// バッチ内重複の判定に数える。
@@ -797,7 +961,7 @@ where
         .iter()
         .enumerate()
         .map(|(i, (old_path, old_name))| {
-            let meta = lookup(i);
+            let meta = item_lookup(lookup(i), old_name, scope, i);
             let (new_name, status) = match compute_new_name(rule, old_name, scope, i, &meta) {
                 Ok(new_name) => {
                     let status = if is_invalid_name(&new_name) {
@@ -1159,6 +1323,7 @@ mod tests {
             search: search.to_string(),
             replace: replace.to_string(),
             case_insensitive: ci,
+            ..ReplaceSpec::default()
         }
     }
 
@@ -1440,16 +1605,22 @@ mod tests {
         );
     }
 
-    // ---- SequenceNumber（#937 連番付与） ----
+    // ---- 連番（#937 の連番付与を #1386 で `{counter}` へ移した） ----
 
-    fn seq(prefix: &str, suffix: &str, start: u64, step: u64, width: usize) -> SequenceNumber {
-        SequenceNumber {
-            prefix: RenameTemplate::literal(prefix),
-            suffix: RenameTemplate::literal(suffix),
-            start,
-            step,
-            width,
-        }
+    /// `prefix{counter}suffix` の名前テンプレートだけを持つ合成ルール（#937 の連番操作と同じ結果）。
+    /// `prefix` / `suffix` にはトークンも書ける。
+    fn seq(prefix: &str, suffix: &str, start: u64, step: u64, width: usize) -> ComposedRule {
+        ComposedRule::build(
+            &ComposeSpec {
+                template: format!("{prefix}{{counter}}{suffix}"),
+                counter: CounterDefaults { start, step, width },
+                ..ComposeSpec::default()
+            },
+            &[],
+            ExtensionScope::Stem,
+            &|_| TokenLookup::EMPTY,
+        )
+        .expect("valid template")
     }
 
     #[test]
@@ -2780,6 +2951,7 @@ mod tests {
             grandparent: None,
         },
         scanned: Scanned::Pending,
+        item: None,
     };
 
     /// `build_replace_rule` を通した 1 件の変換を、タイトルだけ持つメタデータで行う。
@@ -2979,13 +3151,7 @@ mod tests {
 
     #[test]
     fn sequence_prefix_expands_tokens() {
-        let rule = SequenceNumber {
-            prefix: RenameTemplate::parse("{title}_").unwrap(),
-            suffix: RenameTemplate::parse("-{pages}").unwrap(),
-            start: 1,
-            step: 1,
-            width: 2,
-        };
+        let rule = seq("{title}_", "-{pages}", 1, 1, 2);
         assert!(rule.needs_scan());
         let f = facts(ItemMetadata {
             page_count: Some(7),
@@ -3047,6 +3213,7 @@ mod tests {
                 grandparent: None,
             },
             scanned,
+            item: None,
         }
     }
 
@@ -3073,13 +3240,7 @@ mod tests {
             assert_eq!(plan.entries[0].status, EntryStatus::Ok, "{mode:?}");
             assert_eq!(plan.entries[0].new_name, "Trip_1.jpg", "{mode:?}");
         }
-        let seq_rule = SequenceNumber {
-            prefix: RenameTemplate::parse("{parent}_").unwrap(),
-            suffix: RenameTemplate::literal(""),
-            start: 1,
-            step: 1,
-            width: 2,
-        };
+        let seq_rule = seq("{parent}_", "", 1, 1, 2);
         assert!(!seq_rule.needs_scan());
         assert_eq!(
             seq_rule
@@ -3093,13 +3254,7 @@ mod tests {
     /// （読み込み中が優先、の契約が前置き/後置きの間で崩れる）。
     #[test]
     fn sequence_pending_suffix_wins_over_missing_prefix() {
-        let rule = SequenceNumber {
-            prefix: RenameTemplate::parse("{grandparent}").unwrap(),
-            suffix: RenameTemplate::parse("{modified:%Y}").unwrap(),
-            start: 1,
-            step: 1,
-            width: 0,
-        };
+        let rule = seq("{grandparent}", "{modified:%Y}", 1, 1, 0);
         assert!(rule.needs_scan());
         assert!(rule.needs_fs_times());
         assert!(
@@ -3126,13 +3281,7 @@ mod tests {
     #[test]
     fn sequence_prefix_uses_modified_time() {
         use chrono::TimeZone;
-        let rule = SequenceNumber {
-            prefix: RenameTemplate::parse("{modified:%Y%m%d}_").unwrap(),
-            suffix: RenameTemplate::literal(""),
-            start: 1,
-            step: 1,
-            width: 0,
-        };
+        let rule = seq("{modified:%Y%m%d}_", "", 1, 1, 0);
         let f = ItemFacts {
             modified: Some(
                 chrono::Local
@@ -3143,5 +3292,252 @@ mod tests {
             ..ItemFacts::default()
         };
         assert_eq!(rule.apply_with("x", 0, &ready(&f)).unwrap(), "20240102_1");
+    }
+
+    // ---- 合成ルール（#1386） ----
+
+    fn compose(
+        spec: &ComposeSpec,
+        items: &[(PathBuf, String)],
+        scope: ExtensionScope,
+    ) -> ComposedRule {
+        ComposedRule::build(spec, items, scope, &|_| TokenLookup::EMPTY).expect("valid spec")
+    }
+
+    fn new_names(
+        spec: &ComposeSpec,
+        items: &[(PathBuf, String)],
+        scope: ExtensionScope,
+    ) -> Vec<String> {
+        let rule = compose(spec, items, scope);
+        plan_ci(items, &rule, scope, |_| false)
+            .entries
+            .into_iter()
+            .map(|e| e.new_name)
+            .collect()
+    }
+
+    /// 落ちる条件: 名前テンプレート・置換・大文字小文字のどれかが同時に効かない（Issue の例
+    /// 「日付+連番+拡張子小文字化」が 1 回で組めない）。
+    #[test]
+    fn composed_applies_all_steps_at_once() {
+        use chrono::TimeZone;
+        let items = items(&[
+            ("C:\\d\\Report A.TXT", "Report A.TXT"),
+            ("C:\\d\\Report B.TXT", "Report B.TXT"),
+        ]);
+        let spec = ComposeSpec {
+            template: "{counter}_{name}".into(),
+            replace: spec(SearchMode::Fixed, " ", "_", false),
+            counter: CounterDefaults {
+                start: 1,
+                step: 1,
+                width: 2,
+            },
+            case: Some(CaseMode::Lower),
+            ..ComposeSpec::default()
+        };
+        assert_eq!(
+            new_names(&spec, &items, ExtensionScope::FullName),
+            vec!["01_report_a.txt", "02_report_b.txt"]
+        );
+
+        let f = ItemFacts {
+            modified: Some(
+                chrono::Local
+                    .with_ymd_and_hms(2024, 1, 2, 3, 4, 5)
+                    .unwrap()
+                    .into(),
+            ),
+            ..ItemFacts::default()
+        };
+        let spec = ComposeSpec {
+            template: "{modified:%Y%m%d}_{counter}{ext}".into(),
+            case: Some(CaseMode::Lower),
+            ..ComposeSpec::default()
+        };
+        let rule =
+            ComposedRule::build(&spec, &items, ExtensionScope::FullName, &|_| ready(&f)).unwrap();
+        assert!(rule.needs_fs_times());
+        let plan = build_plan(
+            &items,
+            &rule,
+            ExtensionScope::FullName,
+            NameEquivalence::IgnoreCase,
+            |_| false,
+            &|_| ready(&f),
+        );
+        let names: Vec<&str> = plan.entries.iter().map(|e| e.new_name.as_str()).collect();
+        assert_eq!(names, vec!["20240102_1.txt", "20240102_2.txt"]);
+    }
+
+    /// 落ちる条件: 置換が名前テンプレートの結果でなく元の名前を見る（段の順が崩れる）、
+    /// または置換文字列の `{name}` が元の名前でなく途中の名前を指す。
+    #[test]
+    fn replace_sees_template_output() {
+        let items = items(&[("C:\\d\\a.txt", "a.txt")]);
+        let spec = ComposeSpec {
+            template: "x_{name}".into(),
+            replace: spec(SearchMode::Regex, "^x_", "[{name}]", false),
+            ..ComposeSpec::default()
+        };
+        assert_eq!(
+            new_names(&spec, &items, ExtensionScope::Stem),
+            vec!["[a]a.txt"]
+        );
+    }
+
+    /// 落ちる条件: 自動の桁揃えが、名前テンプレートと置換を通した後の名前でなく元の名前の
+    /// 桁で幅を決める（`{name}{counter}` で増えた桁が揃わない）。
+    #[test]
+    fn auto_pad_uses_intermediate_names() {
+        let items = items(&[("C:\\d\\a.txt", "a.txt"), ("C:\\d\\b.txt", "b.txt")]);
+        let spec = ComposeSpec {
+            template: "{name}{counter}".into(),
+            counter: CounterDefaults {
+                start: 9,
+                step: 91,
+                width: 0,
+            },
+            pad: Some(PadSpec {
+                target: NumberTarget::All,
+                width: PadWidth::Auto,
+            }),
+            ..ComposeSpec::default()
+        };
+        assert_eq!(
+            new_names(&spec, &items, ExtensionScope::Stem),
+            vec!["a009.txt", "b100.txt"]
+        );
+    }
+
+    /// 落ちる条件: 既定の入力（テンプレート `{name}`・検索欄が空・桁揃えと大小なし）が名前を
+    /// 変える、または名前テンプレートの空欄を「名前を消す」と読む。
+    #[test]
+    fn identity_spec_changes_nothing() {
+        let items = items(&[("C:\\d\\a.txt", "a.txt"), ("C:\\d\\B 1.JPG", "B 1.JPG")]);
+        for template in [DEFAULT_NAME_TEMPLATE, ""] {
+            let spec = ComposeSpec {
+                template: template.into(),
+                ..ComposeSpec::default()
+            };
+            let rule = compose(&spec, &items, ExtensionScope::FullName);
+            assert!(!rule.needs_scan());
+            let plan = plan_ci(&items, &rule, ExtensionScope::FullName, |_| false);
+            assert!(
+                plan.entries
+                    .iter()
+                    .all(|e| e.status == EntryStatus::Unchanged),
+                "{template:?}"
+            );
+        }
+    }
+
+    /// 落ちる条件: 置換文字列の `{counter}` に「連番」行の既定が当たらない、または採番が
+    /// 一覧の並びに従わない。
+    #[test]
+    fn counter_usable_in_replacement() {
+        let items = items(&[
+            ("C:\\d\\IMG_a.jpg", "IMG_a.jpg"),
+            ("C:\\d\\IMG_b.jpg", "IMG_b.jpg"),
+        ]);
+        let spec = ComposeSpec {
+            replace: spec(SearchMode::Fixed, "IMG", "P{counter}", false),
+            counter: CounterDefaults {
+                start: 5,
+                step: 5,
+                width: 3,
+            },
+            ..ComposeSpec::default()
+        };
+        assert_eq!(
+            new_names(&spec, &items, ExtensionScope::Stem),
+            vec!["P005_a.jpg", "P010_b.jpg"]
+        );
+    }
+
+    /// 落ちる条件: どちらかの段だけが背景読み取りを要るときに、合成ルールが要らないと答える
+    /// （ダイアログが読み取りを始めず、永久に「読み込み中」か値なしになる）。
+    #[test]
+    fn composed_needs_scan_is_union() {
+        let with = |template: &str, replace: &str| {
+            compose(
+                &ComposeSpec {
+                    template: template.into(),
+                    replace: spec(SearchMode::Fixed, "a", replace, false),
+                    ..ComposeSpec::default()
+                },
+                &[],
+                ExtensionScope::Stem,
+            )
+        };
+        assert!(with("{title}", "b").needs_scan());
+        assert!(with("{name}", "{title}").needs_scan());
+        assert!(!with("{name}_{counter}{parent}", "{name}").needs_scan());
+        assert!(with("{created}", "b").needs_fs_times());
+        assert!(with("{name}", "{modified}").needs_fs_times());
+        assert!(!with("{taken}", "{title}").needs_fs_times());
+    }
+
+    /// 落ちる条件: 名前テンプレートの読み込み中・値なしが後の段で握り潰される。
+    #[test]
+    fn pending_and_missing_propagate_through_pipeline() {
+        let items = items(&[("C:\\d\\a.txt", "a.txt")]);
+        let spec = ComposeSpec {
+            template: "{title}".into(),
+            case: Some(CaseMode::Upper),
+            ..ComposeSpec::default()
+        };
+        let rule = compose(&spec, &items, ExtensionScope::Stem);
+        let plan = build_plan(
+            &items,
+            &rule,
+            ExtensionScope::Stem,
+            NameEquivalence::IgnoreCase,
+            |_| false,
+            &|_| PENDING,
+        );
+        assert_eq!(plan.entries[0].status, EntryStatus::Pending);
+        let plan = plan_with_metas(&items, &rule, &[None]);
+        assert_eq!(plan.entries[0].status, EntryStatus::MissingValue);
+        let plan = plan_with_metas(&items, &rule, &[Some(titled("t"))]);
+        assert_eq!(plan.entries[0].new_name, "T.txt");
+    }
+
+    /// 落ちる条件: 名前テンプレートと置換文字列の書式エラーが種類（トークン / 検索パターン）を
+    /// 取り違えて返る（ダイアログが別の文言を出す）。
+    #[test]
+    fn compose_errors_keep_their_kind() {
+        let build = |template: &str, search: &str, replace: &str, mode: SearchMode| {
+            ComposedRule::build(
+                &ComposeSpec {
+                    template: template.into(),
+                    replace: spec(mode, search, replace, false),
+                    ..ComposeSpec::default()
+                },
+                &[],
+                ExtensionScope::Stem,
+                &|_| TokenLookup::EMPTY,
+            )
+            .err()
+        };
+        assert_eq!(
+            build("{counter:+}", "", "", SearchMode::Fixed),
+            Some(ComposeError::Template(TemplateError::InvalidToken(
+                "{counter:+}".into()
+            )))
+        );
+        assert_eq!(
+            build("{name}", "a", "{taken:%Q}", SearchMode::Fixed),
+            Some(ComposeError::Template(TemplateError::InvalidDateFormat(
+                "%Q".into()
+            )))
+        );
+        assert!(matches!(
+            build("{name}", "a(", "", SearchMode::Regex),
+            Some(ComposeError::Pattern(_))
+        ));
+        // 検索欄が空の間は置換文字列の書式を見ない（置換は何もしない）。
+        assert_eq!(build("{name}", "", "{taken:%Q}", SearchMode::Fixed), None);
     }
 }
