@@ -104,7 +104,7 @@ fn equal_contents_are_reported() {
 
     let result = collected.lock().unwrap().clone();
     assert_eq!(result.equal, vec![own.join("a.txt")]);
-    assert_eq!(result.unreadable, 0);
+    assert!(result.unreadable.is_empty());
 }
 
 /// 先頭（[`PARTIAL_HASH_BYTES`]）より大きく、先頭は同一・末尾だけ違う組は `equal` に入らない
@@ -134,7 +134,7 @@ fn same_head_different_tail_is_not_equal() {
         result.equal.is_empty(),
         "先頭が同じだけの組を一致と報告している: {result:?}"
     );
-    assert_eq!(result.unreadable, 0);
+    assert!(result.unreadable.is_empty());
 }
 
 /// 64 KiB 未満（先頭ハッシュがそのまま全体ハッシュになる）の組は、全体を読み直さずに
@@ -160,7 +160,7 @@ fn small_files_decided_without_whole_pass() {
 
     let result = collected.lock().unwrap().clone();
     assert_eq!(result.equal, vec![own.join("equal.txt")]);
-    assert_eq!(result.unreadable, 0);
+    assert!(result.unreadable.is_empty());
 }
 
 /// 片側が存在しないパス（読めない組）は `unreadable` へ数えられ、`equal` には入らない。
@@ -185,7 +185,7 @@ fn unreadable_pair_is_counted_and_not_equal() {
     assert!(run(&job, &AtomicBool::new(false)).0.is_ok());
 
     let result = collected.lock().unwrap().clone();
-    assert_eq!(result.unreadable, 1);
+    assert_eq!(result.unreadable.len(), 1);
     assert_eq!(result.equal, vec![own.join("ok.txt")]);
 }
 

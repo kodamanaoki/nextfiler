@@ -488,7 +488,7 @@ impl SyncPreviewDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::folder_sync::{SyncCopy, SyncDelete};
+    use crate::application::folder_sync::{SyncCopy, SyncDelete, SyncDirection};
     use crate::domain::virtual_path::VirtualPath;
     use std::path::PathBuf;
 
@@ -512,6 +512,7 @@ mod tests {
                     is_dir: false,
                     size: 2048,
                     overwrite: false,
+                    direction: SyncDirection::ToTarget,
                 },
                 SyncCopy {
                     source: vpath(r"C:\src\upd.txt"),
@@ -520,6 +521,7 @@ mod tests {
                     is_dir: false,
                     size: 10,
                     overwrite: true,
+                    direction: SyncDirection::ToTarget,
                 },
                 SyncCopy {
                     source: vpath(r"C:\src\folder"),
@@ -528,8 +530,10 @@ mod tests {
                     is_dir: true,
                     size: 0,
                     overwrite: false,
+                    direction: SyncDirection::ToTarget,
                 },
             ],
+            ..SyncPlan::default()
         }
     }
 

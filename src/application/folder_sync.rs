@@ -11,9 +11,25 @@
 //!
 //! 実際の列挙（`list_directory`）は [`SyncScanJob`] が担う。
 //!
+//! # 判定のオプションと行ごとの上書き（#1383）
+//!
+//! - [`SyncOptions::ignore_date`] は**計画の段**（[`SyncPlan::build`]）で効く。走査し直さず
+//!   プレビュー上で切り替えられる。
+//! - [`SyncOptions::compare_content`] は**走査の段**で効く（同サイズの組の読み取りを伴う）。
+//!   日付が同じでも中身が違いうるので、[`classify_level`] は両側に在る同種別のファイルを
+//!   同一でも出し、[`resolve_content`] が内容比較の結果で「一致」の行を外す。したがって
+//!   「内容一致」を表す値は持たない（外れた行がそれ）。読めなかった組は違うと倒さない。
+//! - 行ごとの上書き（[`SyncOverrides`]）のキーは `(相対パス, 左に在るか)`。index でなく
+//!   相対パスで持つのは、再走査をまたいで引き継ぐため。種別違いでは同じ相対パスの行が
+//!   左側・右側の 2 本立つので、左に在るかで分ける。
+//!
 //! [`SyncScanJob`]: crate::application::job_manager::jobs::SyncScanJob
 
-use crate::application::folder_compare::{FolderIndex, ItemDiff};
+use std::collections::{HashMap, HashSet};
+
+use crate::application::folder_compare::{
+    ContentComparePair, ContentCompareResult, FolderIndex, ItemDiff,
+};
 use crate::domain::file_system::{FileItem, FileType, NameEquivalence};
 use crate::domain::timestamp_tolerance::TimestampTolerance;
 use crate::domain::virtual_path::VirtualPath;
@@ -32,10 +48,109 @@ pub enum SyncMode {
     Mirror,
 }
 
+/// 判定のオプション（#1383）。セッション内でだけ覚える（呼び出し側の責務）。
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncOptions {
+    /// 日付を無視（サイズ・内容だけで比べる）。計画の段で効く（再走査不要）。
+    pub ignore_date: bool,
+    /// 同サイズのファイル組の内容まで比べる。走査の段で効く（読み取りを伴う）。
+    pub compare_content: bool,
+}
+
+/// 内容比較の結果（#1383）。
+///
+/// 「一致」は持たない: 内容一致の行は [`resolve_content`] が走査結果から外す。
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum ContentVerdict {
+    /// 内容を比べていない（比較しなかった・読めなかった・サイズ違い等）。日付で判定する。
+    #[default]
+    NotCompared,
+    /// 同サイズだが内容が違う。
+    Differs,
+}
+
+/// 転送の向き。
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum SyncDirection {
+    /// 左 → 右（既定）。
+    #[default]
+    ToTarget,
+    /// 右 → 左（行ごとの方向変更）。
+    ToSource,
+}
+
+/// プレビューで利用者が行ごとに選んだ操作（#1383）。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SyncChoice {
+    /// 左を正として右へ（左のみ・差分はコピー、右のみは削除）。
+    Forward,
+    /// 右の内容を左へコピーする。
+    Reverse,
+    /// この行は何もしない。
+    Skip,
+}
+
+/// 行ごとの上書き。キーは `(relative, source.is_some())`。
+///
+/// 種別違いでは同じ `relative` の行が左側・右側の 2 本立つので、bool で分ける。index でなく
+/// 相対パスで持つのは再走査をまたいで引き継ぐため。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncOverrides(HashMap<(String, bool), SyncChoice>);
+
+impl SyncOverrides {
+    /// `entry` に対する上書き。無ければ `None`。
+    pub fn get(&self, entry: &SyncEntry) -> Option<SyncChoice> {
+        self.0.get(&entry.key()).copied()
+    }
+
+    /// `entry` の上書きを設定する。
+    pub fn set(&mut self, entry: &SyncEntry, choice: SyncChoice) {
+        self.0.insert(entry.key(), choice);
+    }
+
+    /// `entry` の上書きを外して既定へ戻す。
+    pub fn clear(&mut self, entry: &SyncEntry) {
+        self.0.remove(&entry.key());
+    }
+
+    /// 上書きが 1 件も無いか。
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// 1 行が実行時にどうなるか（プレビュー表示と計画の単一ソース）。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RowAction {
+    /// コピー。`overwrite` は宛先に既に同種別の相手が在るか。
+    Copy {
+        direction: SyncDirection,
+        overwrite: bool,
+    },
+    /// 右側を削除する。
+    Delete,
+    /// 何もしない。
+    Nothing,
+}
+
+/// 行が差分になった理由（表示用）。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RowReason {
+    SourceOnly,
+    TargetOnly,
+    ContentDiffers,
+    SizeDiffers,
+    SourceNewer,
+    TargetNewer,
+    /// 差分は無い（内容比較を経たが日付等も同じ、など）。
+    Same,
+}
+
 /// 走査で見つかった 1 件の差分。モード非依存で、どちらのモードでも同じものが並ぶ。
 ///
 /// 差分が無い項目（両側に在って同一）は含めない。プレビューは「これから起きること」の
-/// 一覧であって、フォルダーの内容一覧ではないため。
+/// 一覧であって、フォルダーの内容一覧ではないため。ただし内容比較（#1383）を伴う走査では
+/// 同一に見えるファイル組も出し、[`resolve_content`] が一致を確かめて外す。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncEntry {
     /// 起点からの相対パス（表示用。区切りは `/`）。
@@ -52,6 +167,48 @@ pub struct SyncEntry {
     pub target_parent: VirtualPath,
     /// 左から見た差分。`source` が `None`（右にしか無い）のときは既定値。
     pub diff: ItemDiff,
+    /// 左側の親ディレクトリ（逆向きコピーの宛先）。左パスの `parent()` から導かない
+    /// （ID ベースの FS ではパスから親を導けない）。
+    pub source_parent: VirtualPath,
+    /// 右の相手のサイズ（右にしか無いなら右のサイズ。相手が居ない・ディレクトリなら 0）。
+    /// 逆向きコピーの表示用。
+    pub target_size: u64,
+    /// 同名の相手が居るが種別が違う（左ファイル × 右ディレクトリ等）。
+    pub kind_mismatch: bool,
+    /// 内容比較の結果。
+    pub content: ContentVerdict,
+}
+
+impl SyncEntry {
+    /// 上書きのキー（[`SyncOverrides`]）。
+    pub fn key(&self) -> (String, bool) {
+        (self.relative.clone(), self.source.is_some())
+    }
+
+    /// 差分になった理由（表示用）。
+    pub fn reason(&self) -> RowReason {
+        if self.source.is_none() {
+            RowReason::TargetOnly
+        } else if self.diff.missing {
+            RowReason::SourceOnly
+        } else if self.content == ContentVerdict::Differs {
+            RowReason::ContentDiffers
+        } else if self.diff.size_differs {
+            RowReason::SizeDiffers
+        } else if self.diff.newer {
+            RowReason::SourceNewer
+        } else if self.diff.older {
+            RowReason::TargetNewer
+        } else {
+            RowReason::Same
+        }
+    }
+
+    /// 右 → 左へ向きを変えられるか。相手（右の同種別）が居る行と右のみの行は可。
+    /// 左にしか無い行は逆向き＝左の削除になるので不可、種別違いも不可。
+    pub fn can_reverse(&self) -> bool {
+        self.target.is_some() && !self.kind_mismatch
+    }
 }
 
 /// 走査結果全体。
@@ -69,6 +226,10 @@ pub struct SyncScan {
     /// その分だけ不完全**になる。0 件でない限り必ず提示する。黙っていると、差分が他に無い
     /// ときに「差分はありません」と出て、読めなかった枝ごと同期済みだと誤解させる。
     pub unreadable: usize,
+    /// 内容比較を経た走査か（[`resolve_content`] が立てる）。
+    pub compared_content: bool,
+    /// 内容比較で読めなかったファイル組の数。その組は違うと倒さず、日付で判定する。
+    pub unreadable_files: usize,
 }
 
 /// 1 階層を突き合わせた結果。
@@ -122,10 +283,16 @@ pub fn classify_level(
     target_items: &[FileItem],
     case: NameEquivalence,
     tolerance: TimestampTolerance,
+    compare_content: bool,
 ) -> LevelOutcome {
     let source_index = index_of(source_items, case, tolerance);
     let target_index = index_of(target_items, case, tolerance);
     let mut out = LevelOutcome::default();
+    // 右の相手のサイズ引き（実名で引く。`Counterpart` はサイズを持たない）。
+    let target_sizes: HashMap<&str, u64> = target_items
+        .iter()
+        .map(|i| (i.name.as_str(), i.size))
+        .collect();
 
     for item in source_items {
         if item.file_type == FileType::ParentDir {
@@ -143,9 +310,9 @@ pub fn classify_level(
         let diff = target_index.diff_of(item);
         // 種別違い（左がファイル・右がディレクトリ等）は相手として扱わない。`diff_of` も
         // これを `missing` と判定するので、左はコピー対象・右は「右のみ」として別々に立つ。
-        let counterpart = target_index
-            .counterpart_of(&item.name)
-            .filter(|c| c.is_dir == is_dir);
+        let raw_counterpart = target_index.counterpart_of(&item.name);
+        let kind_mismatch = raw_counterpart.is_some_and(|c| c.is_dir != is_dir);
+        let counterpart = raw_counterpart.filter(|c| c.is_dir == is_dir);
         let child_source = child_of(source_dir, item);
         let relative = join_relative(relative_prefix, &item.name);
 
@@ -158,8 +325,9 @@ pub fn classify_level(
             ));
             continue;
         }
-        if diff.is_identical() {
-            // 両側に在って同一のファイル。転送する理由が無い。
+        // 両側に在って同一のファイルは転送する理由が無い。ただし内容比較では、日付が同じでも
+        // 中身が違いうるので捨てずに出す（一致の行は `resolve_content` が外す）。
+        if diff.is_identical() && !(compare_content && !is_dir && counterpart.is_some()) {
             continue;
         }
         out.entries.push(SyncEntry {
@@ -171,6 +339,13 @@ pub fn classify_level(
                 .map(|c| target_dir.child_for_listing_item(&c.path.to_string_lossy(), c.name)),
             target_parent: target_dir.clone(),
             diff,
+            source_parent: source_dir.clone(),
+            target_size: counterpart
+                .filter(|c| !c.is_dir)
+                .and_then(|c| target_sizes.get(c.name).copied())
+                .unwrap_or(0),
+            kind_mismatch,
+            content: ContentVerdict::NotCompared,
         });
     }
 
@@ -196,9 +371,69 @@ pub fn classify_level(
             target: Some(child_of(target_dir, item)),
             target_parent: target_dir.clone(),
             diff: ItemDiff::default(),
+            source_parent: source_dir.clone(),
+            target_size: item.size,
+            kind_mismatch: source_index.counterpart_of(&item.name).is_some(),
+            content: ContentVerdict::NotCompared,
         });
     }
     out
+}
+
+/// 内容比較の対象にする行か（両側に在る同種別・同サイズのファイル）。
+fn is_content_candidate(entry: &SyncEntry) -> bool {
+    entry.source.is_some()
+        && entry.target.is_some()
+        && !entry.is_dir
+        && !entry.kind_mismatch
+        && !entry.diff.missing
+        && !entry.diff.size_differs
+}
+
+/// 内容比較ジョブへ渡す組（#1383）。同サイズのファイル組だけ。
+pub fn content_pairs(scan: &SyncScan) -> Vec<ContentComparePair> {
+    scan.entries
+        .iter()
+        .filter(|e| is_content_candidate(e))
+        .filter_map(|e| {
+            Some(ContentComparePair {
+                name: e.relative.clone(),
+                own_path: e.source.as_ref()?.to_fs_path(),
+                other_path: e.target.as_ref()?.to_fs_path(),
+                size: e.size,
+            })
+        })
+        .collect()
+}
+
+/// 内容比較の結果を走査結果へ反映する（#1383）。
+///
+/// 対象は [`content_pairs`] と同じ行。結果に「一致」とある行は外し、読めなかった行は
+/// 違うと倒さない（日付でも同一なら外し、そうでなければ日付判定のまま残す）。
+/// どちらにも無い行は内容が違うと確かめられたので [`ContentVerdict::Differs`]。
+pub fn resolve_content(scan: &mut SyncScan, result: &ContentCompareResult) {
+    let equal: HashSet<&std::path::PathBuf> = result.equal.iter().collect();
+    let unreadable: HashSet<&std::path::PathBuf> = result.unreadable.iter().collect();
+    let mut unreadable_files = 0;
+    scan.entries.retain_mut(|entry| {
+        if !is_content_candidate(entry) {
+            return true;
+        }
+        let Some(own_path) = entry.source.as_ref().map(|s| s.to_fs_path()) else {
+            return true;
+        };
+        if equal.contains(&own_path) {
+            return false;
+        }
+        if unreadable.contains(&own_path) {
+            unreadable_files += 1;
+            return !entry.diff.is_identical();
+        }
+        entry.content = ContentVerdict::Differs;
+        true
+    });
+    scan.unreadable_files += unreadable_files;
+    scan.compared_content = true;
 }
 
 fn index_of(
@@ -239,6 +474,8 @@ pub struct SyncCopy {
     pub size: u64,
     /// 右に既に同名（同種別）が在り、上書きになるか。プレビューの表示に使う。
     pub overwrite: bool,
+    /// 転送の向き。`ToSource` のとき `source` は右、`dest_dir` は左の親（#1383）。
+    pub direction: SyncDirection,
 }
 
 /// 削除 1 件（ミラーのみ）。
@@ -258,6 +495,8 @@ pub struct SyncPlan {
     /// 実行そのものには要らない（プランは既にモードを織り込んだ結果）が、プレビューで
     /// 最後に選ばれたモードを呼び出し側が次回の初期値として覚えるために持たせる。
     pub mode: SyncMode,
+    /// このプランを組んだ判定オプション（#1383）。`mode` と同じ理由で覚える。
+    pub options: SyncOptions,
     /// 削除。ミラーで「右にしか無い」項目。
     pub deletes: Vec<SyncDelete>,
     /// コピー。
@@ -265,34 +504,36 @@ pub struct SyncPlan {
 }
 
 impl SyncPlan {
-    /// 走査結果とモードから実行内容を組み立てる。
+    /// 走査結果とモードから実行内容を組み立てる（オプション・上書きなし）。
     ///
     /// 走査をやり直さないため、プレビューでのモード切り替えはこの関数を引き直すだけで済む。
     pub fn from_scan(scan: &SyncScan, mode: SyncMode) -> Self {
+        Self::build(
+            scan,
+            mode,
+            SyncOptions::default(),
+            &SyncOverrides::default(),
+        )
+    }
+
+    /// 走査結果・モード・オプション・行ごとの上書きから実行内容を組み立てる（#1383）。
+    ///
+    /// 各行の扱いは [`row_action`] が決める（プレビューの表示と同じ関数）。走査順に並べる。
+    pub fn build(
+        scan: &SyncScan,
+        mode: SyncMode,
+        options: SyncOptions,
+        overrides: &SyncOverrides,
+    ) -> Self {
         let mut plan = Self {
             mode,
+            options,
             ..Self::default()
         };
         for entry in &scan.entries {
-            match &entry.source {
-                Some(source) => {
-                    if !should_transfer(entry.diff, mode) {
-                        continue;
-                    }
-                    plan.copies.push(SyncCopy {
-                        source: source.clone(),
-                        dest_dir: entry.target_parent.clone(),
-                        relative: entry.relative.clone(),
-                        is_dir: entry.is_dir,
-                        size: entry.size,
-                        overwrite: entry.target.is_some(),
-                    });
-                }
-                // 右にしか無い項目。ミラーだけが消す（更新は右の余剰に触らない）。
-                None => {
-                    if mode != SyncMode::Mirror {
-                        continue;
-                    }
+            match row_action(entry, mode, options, overrides) {
+                RowAction::Nothing => {}
+                RowAction::Delete => {
                     let Some(target) = &entry.target else {
                         continue;
                     };
@@ -301,6 +542,32 @@ impl SyncPlan {
                         relative: entry.relative.clone(),
                         is_dir: entry.is_dir,
                     });
+                }
+                RowAction::Copy {
+                    direction,
+                    overwrite,
+                } => {
+                    let copy = match direction {
+                        SyncDirection::ToTarget => entry.source.as_ref().map(|source| SyncCopy {
+                            source: source.clone(),
+                            dest_dir: entry.target_parent.clone(),
+                            relative: entry.relative.clone(),
+                            is_dir: entry.is_dir,
+                            size: entry.size,
+                            overwrite,
+                            direction,
+                        }),
+                        SyncDirection::ToSource => entry.target.as_ref().map(|target| SyncCopy {
+                            source: target.clone(),
+                            dest_dir: entry.source_parent.clone(),
+                            relative: entry.relative.clone(),
+                            is_dir: entry.is_dir,
+                            size: entry.target_size,
+                            overwrite,
+                            direction,
+                        }),
+                    };
+                    plan.copies.extend(copy);
                 }
             }
         }
@@ -318,15 +585,75 @@ impl SyncPlan {
     }
 }
 
+/// 1 行が実行時にどうなるか。上書きがあれば優先し、無ければモードの既定に従う。
+///
+/// 逆向き（Reverse）が許されない行（左のみ・種別違い）では上書きを無視して既定へ戻す。
+/// 順向き（Forward）は右のみの行を更新モードでも削除する——利用者が明示したため。
+pub fn row_action(
+    entry: &SyncEntry,
+    mode: SyncMode,
+    options: SyncOptions,
+    overrides: &SyncOverrides,
+) -> RowAction {
+    match overrides.get(entry) {
+        Some(SyncChoice::Skip) => return RowAction::Nothing,
+        Some(SyncChoice::Forward) => {
+            return match (&entry.source, &entry.target) {
+                (Some(_), target) => RowAction::Copy {
+                    direction: SyncDirection::ToTarget,
+                    overwrite: target.is_some(),
+                },
+                (None, Some(_)) => RowAction::Delete,
+                (None, None) => RowAction::Nothing,
+            };
+        }
+        Some(SyncChoice::Reverse) if entry.can_reverse() => {
+            return RowAction::Copy {
+                direction: SyncDirection::ToSource,
+                overwrite: entry.source.is_some(),
+            };
+        }
+        _ => {}
+    }
+    match (&entry.source, &entry.target) {
+        (Some(_), target) => {
+            if should_transfer(entry, mode, options) {
+                RowAction::Copy {
+                    direction: SyncDirection::ToTarget,
+                    overwrite: target.is_some(),
+                }
+            } else {
+                RowAction::Nothing
+            }
+        }
+        (None, Some(_)) if mode == SyncMode::Mirror => RowAction::Delete,
+        (None, _) => RowAction::Nothing,
+    }
+}
+
 /// 左の項目を右へ転送すべきか。
 ///
 /// ミラーだけが `older`（右の方が新しい）を含める。右を左の複製にするのが目的なので、
 /// 右で加えられた変更は上書きされる。更新モードは逆に、右の新しい版を守るためこれを除く。
-fn should_transfer(diff: ItemDiff, mode: SyncMode) -> bool {
-    let base = diff.missing || diff.newer || diff.size_differs;
+/// 内容が違うと確かめられた行（#1383）も同じ扱いで、更新モードは右が新しければ守る
+/// （日付を無視するときは守らない）。日付を無視するときは新旧だけの差を転送しない。
+fn should_transfer(entry: &SyncEntry, mode: SyncMode, options: SyncOptions) -> bool {
+    let diff = entry.diff;
+    if diff.missing || diff.size_differs {
+        return true;
+    }
+    if entry.content == ContentVerdict::Differs {
+        return match mode {
+            SyncMode::Update => options.ignore_date || !diff.older,
+            SyncMode::Mirror => true,
+        };
+    }
+    if options.ignore_date {
+        return false;
+    }
     match mode {
-        SyncMode::Update => base,
-        SyncMode::Mirror => base || diff.older,
+        SyncMode::Update => diff.newer,
+        SyncMode::Mirror => diff.newer || diff.older,
     }
 }
 
@@ -395,6 +722,7 @@ mod tests {
             &under(r"D:\dst", target),
             NameEquivalence::IgnoreCase,
             tolerance,
+            false,
         )
     }
 
@@ -403,7 +731,7 @@ mod tests {
         SyncScan {
             entries: out.entries,
             skipped_links: out.skipped_links,
-            unreadable: 0,
+            ..SyncScan::default()
         }
     }
 
@@ -529,6 +857,7 @@ mod tests {
             &[],
             NameEquivalence::IgnoreCase,
             TimestampTolerance::default(),
+            false,
         );
         assert_eq!(out.entries[0].relative, "a/b.txt");
     }
@@ -723,5 +1052,248 @@ mod tests {
             SyncPlan::from_scan(&scan, SyncMode::Update).mode,
             SyncMode::Update
         );
+    }
+
+    // ---- #1383: オプション・内容比較・行ごとの上書き ----
+
+    /// 内容比較つきで走査する（`compare_content = true`）。
+    fn content_scan(source: Vec<FileItem>, target: Vec<FileItem>) -> SyncScan {
+        let out = classify_level(
+            &left(),
+            &right(),
+            "",
+            &under(r"C:\src", source),
+            &under(r"D:\dst", target),
+            NameEquivalence::IgnoreCase,
+            TimestampTolerance::default(),
+            true,
+        );
+        SyncScan {
+            entries: out.entries,
+            ..SyncScan::default()
+        }
+    }
+
+    fn result_of(equal: &[&str], unreadable: &[&str]) -> ContentCompareResult {
+        let path = |n: &&str| PathBuf::from(format!(r"C:\src\{n}"));
+        ContentCompareResult {
+            equal: equal.iter().map(path).collect(),
+            unreadable: unreadable.iter().map(path).collect(),
+        }
+    }
+
+    fn build(scan: &SyncScan, mode: SyncMode, options: SyncOptions, o: &SyncOverrides) -> SyncPlan {
+        SyncPlan::build(scan, mode, options, o)
+    }
+
+    fn entry<'a>(scan: &'a SyncScan, relative: &str, on_left: bool) -> &'a SyncEntry {
+        scan.entries
+            .iter()
+            .find(|e| e.relative == relative && e.source.is_some() == on_left)
+            .expect("行が在る")
+    }
+
+    #[test]
+    fn ignore_date_drops_time_only_differences_in_both_modes() {
+        let scan = scan(
+            vec![
+                file("newer.txt", 10, 300),
+                file("older.txt", 10, 100),
+                file("resized.txt", 20, 100),
+            ],
+            vec![
+                file("newer.txt", 10, 100),
+                file("older.txt", 10, 300),
+                file("resized.txt", 10, 100),
+            ],
+        );
+        let options = SyncOptions {
+            ignore_date: true,
+            ..SyncOptions::default()
+        };
+        for mode in [SyncMode::Update, SyncMode::Mirror] {
+            let plan = build(&scan, mode, options, &SyncOverrides::default());
+            assert_eq!(relatives(&plan), (vec!["resized.txt"], vec![]), "{mode:?}");
+        }
+        // 無視しなければ newer はコピーされる（対照）。
+        let plain = build(
+            &scan,
+            SyncMode::Update,
+            SyncOptions::default(),
+            &SyncOverrides::default(),
+        );
+        assert_eq!(relatives(&plain).0, vec!["newer.txt", "resized.txt"]);
+    }
+
+    #[test]
+    fn content_mode_emits_same_size_pairs_even_when_dates_match() {
+        let same = || (vec![file("a.txt", 10, 100)], vec![file("a.txt", 10, 100)]);
+        let (s, t) = same();
+        assert!(classify(s, t).entries.is_empty());
+        let (s, t) = same();
+        let with = content_scan(s, t);
+        assert_eq!(with.entries.len(), 1);
+        assert!(with.entries[0].diff.is_identical());
+        // ディレクトリは内容比較でも降りる扱いのまま（行にしない）。
+        assert!(
+            content_scan(vec![dir("d")], vec![dir("d")])
+                .entries
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn resolve_content_removes_equal_rows_and_marks_the_rest() {
+        let mut scan = content_scan(
+            vec![file("eq.txt", 10, 100), file("diff.txt", 10, 100)],
+            vec![file("eq.txt", 10, 100), file("diff.txt", 10, 100)],
+        );
+        assert_eq!(content_pairs(&scan).len(), 2);
+        resolve_content(&mut scan, &result_of(&["eq.txt"], &[]));
+        assert!(scan.compared_content);
+        assert_eq!(scan.entries.len(), 1);
+        assert_eq!(scan.entries[0].relative, "diff.txt");
+        assert_eq!(scan.entries[0].content, ContentVerdict::Differs);
+        assert_eq!(scan.entries[0].reason(), RowReason::ContentDiffers);
+    }
+
+    #[test]
+    fn resolve_content_does_not_treat_unreadable_as_different() {
+        let mut scan = content_scan(
+            vec![file("same.txt", 10, 100), file("newer.txt", 10, 300)],
+            vec![file("same.txt", 10, 100), file("newer.txt", 10, 100)],
+        );
+        resolve_content(&mut scan, &result_of(&[], &["same.txt", "newer.txt"]));
+        assert_eq!(scan.unreadable_files, 2);
+        assert_eq!(scan.entries.len(), 1);
+        assert_eq!(scan.entries[0].relative, "newer.txt");
+        assert_eq!(scan.entries[0].content, ContentVerdict::NotCompared);
+    }
+
+    #[test]
+    fn content_differs_respects_update_mode_protection_of_newer_target() {
+        // 内容が違い、右の方が新しい。
+        let mut scan = content_scan(vec![file("a.txt", 10, 100)], vec![file("a.txt", 10, 300)]);
+        resolve_content(&mut scan, &ContentCompareResult::default());
+        let none = SyncOverrides::default();
+        let plain = SyncOptions::default();
+        assert!(build(&scan, SyncMode::Update, plain, &none).is_empty());
+        assert_eq!(
+            relatives(&build(&scan, SyncMode::Mirror, plain, &none)).0,
+            vec!["a.txt"]
+        );
+        let ignore = SyncOptions {
+            ignore_date: true,
+            ..plain
+        };
+        assert_eq!(
+            relatives(&build(&scan, SyncMode::Update, ignore, &none)).0,
+            vec!["a.txt"]
+        );
+    }
+
+    #[test]
+    fn reverse_choice_copies_target_into_source_parent() {
+        let scan = scan(vec![file("a.txt", 10, 100)], vec![file("a.txt", 20, 100)]);
+        let mut o = SyncOverrides::default();
+        o.set(&scan.entries[0], SyncChoice::Reverse);
+        let plan = build(&scan, SyncMode::Update, SyncOptions::default(), &o);
+        assert_eq!(plan.copies.len(), 1);
+        let c = &plan.copies[0];
+        assert_eq!(c.direction, SyncDirection::ToSource);
+        assert_eq!(c.source, vpath(r"D:\dst\a.txt"));
+        assert_eq!(c.dest_dir, left());
+        assert!(c.overwrite);
+        assert_eq!(c.size, 20);
+    }
+
+    #[test]
+    fn reverse_on_target_only_copies_instead_of_deleting_even_in_update() {
+        let scan = scan(vec![], vec![file("r.txt", 5, 100)]);
+        let mut o = SyncOverrides::default();
+        o.set(&scan.entries[0], SyncChoice::Reverse);
+        for mode in [SyncMode::Update, SyncMode::Mirror] {
+            let plan = build(&scan, mode, SyncOptions::default(), &o);
+            assert!(plan.deletes.is_empty(), "{mode:?}");
+            assert_eq!(plan.copies.len(), 1, "{mode:?}");
+            assert_eq!(plan.copies[0].direction, SyncDirection::ToSource);
+            assert!(!plan.copies[0].overwrite);
+            assert_eq!(plan.copies[0].dest_dir, left());
+            assert_eq!(plan.copies[0].size, 5);
+        }
+    }
+
+    #[test]
+    fn reverse_is_ignored_for_source_only_and_kind_mismatch() {
+        let only_left = scan(vec![file("l.txt", 1, 100)], vec![]);
+        let mismatch = scan(vec![file("data", 10, 100)], vec![dir("data")]);
+        for scan in [&only_left, &mismatch] {
+            let mut o = SyncOverrides::default();
+            for e in &scan.entries {
+                assert!(!e.can_reverse());
+                o.set(e, SyncChoice::Reverse);
+            }
+            for mode in [SyncMode::Update, SyncMode::Mirror] {
+                let with = build(scan, mode, SyncOptions::default(), &o);
+                let without = build(
+                    scan,
+                    mode,
+                    SyncOptions::default(),
+                    &SyncOverrides::default(),
+                );
+                assert_eq!(with, without, "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn forward_on_target_only_deletes_even_in_update() {
+        let scan = scan(vec![], vec![file("r.txt", 5, 100)]);
+        let mut o = SyncOverrides::default();
+        o.set(&scan.entries[0], SyncChoice::Forward);
+        let plan = build(&scan, SyncMode::Update, SyncOptions::default(), &o);
+        assert_eq!(relatives(&plan), (vec![], vec!["r.txt"]));
+    }
+
+    #[test]
+    fn skip_choice_removes_the_row_from_the_plan() {
+        let scan = scan(
+            vec![file("a.txt", 10, 100), file("b.txt", 10, 100)],
+            vec![file("gone.txt", 5, 100)],
+        );
+        let mut o = SyncOverrides::default();
+        for e in &scan.entries {
+            if e.relative == "a.txt" || e.relative == "gone.txt" {
+                o.set(e, SyncChoice::Skip);
+            }
+        }
+        let plan = build(&scan, SyncMode::Mirror, SyncOptions::default(), &o);
+        assert_eq!(relatives(&plan), (vec!["b.txt"], vec![]));
+        o.clear(entry(&scan, "a.txt", true));
+        assert!(!o.is_empty());
+        let plan = build(&scan, SyncMode::Mirror, SyncOptions::default(), &o);
+        assert_eq!(relatives(&plan), (vec!["a.txt", "b.txt"], vec![]));
+    }
+
+    #[test]
+    fn overrides_survive_mode_switch() {
+        let scan = scan(vec![file("a.txt", 10, 100)], vec![file("r.txt", 5, 100)]);
+        let mut o = SyncOverrides::default();
+        o.set(entry(&scan, "a.txt", true), SyncChoice::Skip);
+        o.set(entry(&scan, "r.txt", false), SyncChoice::Reverse);
+        for mode in [SyncMode::Update, SyncMode::Mirror] {
+            let plan = build(&scan, mode, SyncOptions::default(), &o);
+            assert_eq!(relatives(&plan), (vec!["r.txt"], vec![]), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn kind_mismatch_is_flagged_on_both_rows() {
+        let plain = scan(vec![file("x", 1, 100)], vec![file("y", 1, 100)]);
+        assert!(plain.entries.iter().all(|e| !e.kind_mismatch));
+        let scan = scan(vec![file("data", 10, 100)], vec![dir("data")]);
+        assert_eq!(scan.entries.len(), 2);
+        assert!(entry(&scan, "data", true).kind_mismatch);
+        assert!(entry(&scan, "data", false).kind_mismatch);
     }
 }

@@ -5178,6 +5178,7 @@ impl SyncScanJob {
             &target_items,
             case,
             self.timestamp_tolerance,
+            false,
         );
         let found = {
             let mut guard = self.collected.lock().unwrap_or_else(|e| e.into_inner());
@@ -7010,7 +7011,7 @@ impl ContentCompareJob {
                     "内容比較の全体ハッシュに失敗: {}: {e}",
                     pair.own_path.display()
                 );
-                result.unreadable += 1;
+                result.unreadable.push(pair.own_path.clone());
                 p.credit(pair.size.saturating_sub(head).saturating_mul(2));
                 return Ok(());
             }
@@ -7036,7 +7037,7 @@ impl ContentCompareJob {
                     "内容比較の全体ハッシュに失敗: {}: {e}",
                     pair.other_path.display()
                 );
-                result.unreadable += 1;
+                result.unreadable.push(pair.own_path.clone());
             }
         }
         Ok(())
@@ -7079,7 +7080,7 @@ impl ContentCompareJob {
                     "内容比較の先頭ハッシュに失敗: {}: {e}",
                     pair.own_path.display()
                 );
-                result.unreadable += 1;
+                result.unreadable.push(pair.own_path.clone());
                 p.note_item(&pair.name);
                 return Ok(());
             }
@@ -7107,7 +7108,7 @@ impl ContentCompareJob {
                     "内容比較の先頭ハッシュに失敗: {}: {e}",
                     pair.other_path.display()
                 );
-                result.unreadable += 1;
+                result.unreadable.push(pair.own_path.clone());
                 p.note_item(&pair.name);
                 return Ok(());
             }

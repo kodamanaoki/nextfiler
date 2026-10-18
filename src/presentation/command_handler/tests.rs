@@ -3,7 +3,7 @@ use super::file_ops::FileOpsHandler;
 use super::navigation::NavigationHandler;
 use super::view::ViewHandler;
 use crate::application::folder_compare::{CompareCriteria, ItemDiff};
-use crate::application::folder_sync::{SyncEntry, SyncMode, SyncPlan, SyncScan};
+use crate::application::folder_sync::{ContentVerdict, SyncEntry, SyncMode, SyncPlan, SyncScan};
 use crate::application::item_model::FileItemModel;
 use crate::application::job_manager::{JobManager, ListDirectoryNotifier};
 use crate::domain::config::AppConfig;
@@ -1877,7 +1877,7 @@ fn pending_compare_mark(
     crate::presentation::windows::window_state::PendingCompareMark {
         collected: Arc::new(Mutex::new(ContentCompareResult {
             equal: equal.iter().map(std::path::PathBuf::from).collect(),
-            unreadable: 0,
+            unreadable: Vec::new(),
         })),
         index,
         criteria: criteria_only(|c| c.content_equal = true),
@@ -1988,9 +1988,17 @@ fn one_difference(setup: &TestSetup) -> SyncScan {
                 missing: true,
                 ..ItemDiff::default()
             },
+            source_parent: setup.state.ui.pane_manager.panes[0]
+                .get_current_path()
+                .clone(),
+            target_size: 0,
+            kind_mismatch: false,
+            content: ContentVerdict::NotCompared,
         }],
         skipped_links: 0,
         unreadable: 0,
+        compared_content: false,
+        unreadable_files: 0,
     }
 }
 
