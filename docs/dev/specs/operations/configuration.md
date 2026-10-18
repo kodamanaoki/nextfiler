@@ -2143,38 +2143,57 @@ confirm_threshold = 10
 ```toml
 [[batch_rename_presets]]
 name = "写真の連番"
-operation = "sequence"
-seq_prefix = "photo_"
+name_template = "photo_{counter}"
 seq_start = 1
 seq_width = 3
 
 [[batch_rename_presets]]
-name = "空白をアンダースコアへ"
-operation = "replace"
+name = "空白をアンダースコアへ・小文字"
 search = " "
 replace = "_"
+case_mode = "lower"
 extension_scope = "full-name"
 ```
 
 | キー | 型 | 意味 |
 | --- | --- | --- |
 | `name` | `Option<String>` | ドロップダウンに出す名前。**空欄の登録は一覧に出さない**（選べない項目になるため） |
-| `operation` | `Option<String>` | 操作。`"replace"` / `"sequence"` / `"pad"` / `"case"` |
+| `name_template` | `Option<String>` | 名前テンプレート（`{name}` / `{counter}` 等のトークンを含む, #1386）。**このキーが有る登録が新形式**で、無い登録は下の旧形式として読み替える |
 | `extension_scope` | `Option<String>` | 拡張子の扱い。`"stem"`（拡張子を対象に含めない）/ `"full-name"` |
-| `search` / `replace` | `Option<String>` | 置換の検索文字列・置換文字列 |
+| `search` / `replace` | `Option<String>` | 置換の検索文字列・置換文字列。検索文字列が空なら置換しない |
 | `search_mode` | `Option<String>` | 検索文字列の解釈。`"fixed"` / `"wildcard"` / `"regex"` |
 | `ignore_case` | `Option<bool>` | 置換で大文字小文字を区別しない |
-| `seq_prefix` / `seq_suffix` | `Option<String>` | 連番の接頭辞・接尾辞 |
-| `seq_start` / `seq_step` / `seq_width` | `Option<u64>` | 連番の開始値・増分・ゼロ埋め桁数 |
-| `pad_auto` | `Option<bool>` | 桁揃えの幅をバッチ内の最大桁に自動追従させる |
+| `seq_start` / `seq_step` / `seq_width` | `Option<u64>` | `{counter}` の既定の開始値・増分・ゼロ埋め桁数（ダイアログの「連番」行） |
+| `pad_enabled` | `Option<bool>` | 桁揃えの段を掛けるか（#1386）。未設定は偽 |
+| `pad_auto` | `Option<bool>` | 桁揃えの幅を、桁揃えに入る名前の最大桁に自動追従させる |
 | `pad_width` | `Option<u64>` | 桁揃えの固定桁数（`pad_auto` が偽のときだけ使う） |
 | `pad_target` | `Option<String>` | 桁揃えの対象。`"all"` / `"first"` / `"last"` / `"nth"` |
 | `pad_nth` | `Option<u64>` | `pad_target = "nth"` のときの n（**1 始まり**） |
-| `case_mode` | `Option<String>` | 大文字小文字変換の種類。`"upper"` / `"lower"` / `"title"` |
+| `case_mode` | `Option<String>` | 大文字小文字変換。`"none"`（変えない）/ `"upper"` / `"lower"` / `"title"`。新形式では未設定・未知は `"none"` |
+| `operation` | `Option<String>` | **旧形式専用・読み込みのみ**。`"replace"` / `"sequence"` / `"pad"` / `"case"` |
+| `seq_prefix` / `seq_suffix` | `Option<String>` | **旧形式専用・読み込みのみ**。連番の接頭辞・接尾辞 |
+
+**旧形式（#1386 より前）の読み替え**
+
+`name_template` の無い登録は、操作を 1 つだけ選ぶ排他のダイアログで保存されたもので、`operation`
+の操作だけが効いていた。読み込むときは**その操作の段だけ**を有効にし、ほかの操作のために一緒に
+保存されていた値（置換の検索文字列・大文字小文字の種類など）は効かせない——そのまま載せると、
+元は効いていなかった段が同時に効いて名前が変わってしまう。
+
+| `operation` | 読み替え |
+| --- | --- |
+| `"replace"`・未設定・未知 | 名前 `{name}`・置換は保存値・桁揃えなし・大文字小文字は変えない |
+| `"sequence"` | 名前 `<seq_prefix>{counter}<seq_suffix>`・検索は空・桁揃えなし・大文字小文字は変えない |
+| `"pad"` | 名前 `{name}`・検索は空・桁揃えあり・大文字小文字は変えない |
+| `"case"` | 名前 `{name}`・検索は空・桁揃えなし・`case_mode`（未設定・未知は `"upper"`） |
+
+連番の開始値・増分・桁数、検索モード、桁揃えの幅・対象、拡張子の扱いは、どの場合も保存値を読む。
+旧形式の `seq_prefix` に `{name}` のような文字が入っていた場合は、#1386 以後はトークンとして
+読まれる。**保存し直すと新形式で書き**、`operation` / `seq_prefix` / `seq_suffix` は書かない。
 
 **規約**
 
-- **1 件のプリセットは操作に関係する欄だけでなく入力一式を持つ。** 利用者が操作を切り替え
+- **1 件のプリセットは効いている段の欄だけでなく入力一式を持つ。** 利用者が段を切り替え
   ながら詰めた値はどれもそのプリセットの中身で、呼び出したときに全部戻るのが期待どおり
   だからである。
 - **選択肢は enum ではなく文字列で持つ。** 綴りが 1 つ違うだけで `AppConfig` 全体の
