@@ -577,7 +577,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `unique_name.rs`               | 生成物の一意名解決（`New File (2)` 等の採番、#541 / #774 / #1079）                                                                   |
 | `item_condition.rs` | 検索トークン文法を「名前部（`NameMatcher`）＋メタデータ部（`SearchMatcher`）」に分けて照合する（即時フィルター #1356・タグ自動付与ルール #1455・パターン一括マーク・ユーザーコマンドの `when` で共用。`content:` / `empty:` / `tag:` は落として報告。メタデータ条件は `parse_for_listing` で残し、一覧系は走査済みの値で #2572 / #2578、条件付き操作・保持スコープはジョブが 1 件ずつ読んで #2577 評価する） |
 | `mark_pattern.rs`              | パターンマーク（`G`）の入力書式（#1487）。スイッチ（`-D` / `-F` / `-U` / `-!` / `--`）を解析し、パターン本体は `NameMatcher`（`m/…/` の正規表現を含む、#1444）へ委譲する |
-| `location_alias.rs`            | アドレス欄・移動先ダイアログのフォルダーエイリアス（`/名前` `/$ラベル` `~`、#1461）を展開後の場所文字列へ変える純粋規則（`expand` / `is_valid_alias`）。登録一覧・既知フォルダー・ボリューム列挙は `AliasSources` トレイトで受け取り、infrastructure には依存しない（実体は presentation の `location_alias_sources.rs` が差し込む）。詳細: [`specs/ui/address_bar.md`](specs/ui/address_bar.md) §12 |
+| `location_alias.rs`            | アドレス欄・移動先ダイアログ・宛先ダイアログ（#2706）のフォルダーエイリアス（`/名前` `/$ラベル` `~`、#1461）を展開後の場所文字列へ変える純粋規則（`expand` / `alias_form_name` / `is_valid_alias`）。登録一覧・既知フォルダー・ボリューム列挙は `AliasSources` トレイトで受け取り、infrastructure には依存しない（実体は presentation の `location_alias_sources.rs` が差し込む）。詳細: [`specs/ui/address_bar.md`](specs/ui/address_bar.md) §12 |
 | `registered_folder_manager.rs` | 登録フォルダー（ブックマーク）の管理。詳細: [`specs/operations/registered_folders.md`](specs/operations/registered_folders.md) |
 | `pinned_folder_manager.rs`     | 左ペイン「ピン留め」セクションのピン一覧の管理（#657。登録フォルダーとは独立）        |
 | `smb_connection_service.rs`    | SMB 接続のユースケース                                                                                                                |
@@ -999,7 +999,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | --------------------- | ---------------------------- |
 | `command_handler.rs`    | コマンドハンドラー本体         |
 | `command_registry.rs`   | コマンドの単一レジストリ（#876）。メニューバーとコマンドバーが同じ定義を参照する |
-| `location_alias_sources.rs` | フォルダーエイリアス展開（#1461）の供給元 `AppAliasSources`。登録フォルダー（確定 1 回ぶんの写し）・既知フォルダー（`FOLDERID_Profile` 等。存在は確かめない）・ボリューム列挙（`infrastructure::volume_labels`）を `application::location_alias::AliasSources` の形で渡す。アドレス欄の Enter・移動先ダイアログ・パス補完の親の解決が共用する |
+| `location_alias_sources.rs` | フォルダーエイリアス展開（#1461）の供給元 `AppAliasSources`。登録フォルダー（確定 1 回ぶんの写し）・既知フォルダー（`FOLDERID_Profile` 等。存在は確かめない）・ボリューム列挙（`infrastructure::volume_labels`）を `application::location_alias::AliasSources` の形で渡す。アドレス欄の Enter・移動先ダイアログ・宛先ダイアログ（#2706）・パス補完の親の解決が共用する |
 | `breadcrumb.rs`         | `VirtualPath` をクリック可能な階層セグメントの列へ落とす（#676）。シェブロンのフライアウト項目（子フォルダー）の生成も持つ（#825） |
 | `key_event_filter.rs`   | キーイベントのフィルター処理 |
 | `keyboard_handler.rs`   | キーボードハンドラー統合       |
