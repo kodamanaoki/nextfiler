@@ -26,6 +26,9 @@ use crate::domain::archive_provider::{ArchiveAddSource, ArchiveAddition, Archive
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::code_page::CP_UTF8;
 use crate::infrastructure::dos_time::system_time_to_dos_local;
+use crate::infrastructure::local_filesystem::write_denied::{
+    admin_required_or, temp_file_denied_or,
+};
 use crate::infrastructure::win32_path;
 use crate::infrastructure::zip_utils;
 use std::collections::HashMap;
@@ -1033,8 +1036,17 @@ fn replace_file_with(
                 remove_backup(&backup);
             }
             match code {
-                // ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION / ERROR_UNABLE_TO_REMOVE_REPLACED
-                5 | 32 | 1175 => Err(replace_failed_error()),
+                // ERROR_ACCESS_DENIED。読み取り専用属性の書庫で返る（使用中は 32。#2710 で実測）。
+                // ローカルなら書き込みの拒否として写し、ネットワークの場所は従来の文言のまま。
+                5 => match admin_required_or(
+                    AppError::Io(io::Error::from_raw_os_error(5)),
+                    archive,
+                ) {
+                    denied @ AppError::WriteAccessDenied(_) => Err(denied),
+                    _ => Err(replace_failed_error()),
+                },
+                // ERROR_SHARING_VIOLATION / ERROR_UNABLE_TO_REMOVE_REPLACED
+                32 | 1175 => Err(replace_failed_error()),
                 0 => Err(AppError::Io(io::Error::other("ReplaceFileW failed"))),
                 code => Err(AppError::Io(io::Error::from_raw_os_error(code as i32))),
             }
@@ -1110,7 +1122,10 @@ pub(crate) fn apply(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(AppError::Io)?;
+    // 保護された場所（作成を拒む ACL のフォルダー）ではここで Io(5) になる。書庫の読み取りは
+    // 済んでいるので、書き込みの拒否として専用の文言へ写す（elevation.md §6。#2710）。
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| temp_file_denied_or(e, archive))?;
     {
         let mut out = Counting {
             inner: BufWriter::new(temp.as_file_mut()),

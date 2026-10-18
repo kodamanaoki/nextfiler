@@ -20,6 +20,35 @@ pub(crate) fn is_access_denied(e: &AppError) -> bool {
     )
 }
 
+/// `tempfile` で一時ファイルを `path` の隣に作れなかった失敗 `e` を、[`admin_required_or`] と
+/// 同じ規則で写す（#2710）。
+///
+/// `tempfile` は os error を自前の `PathError` で包んで返し、外側の `raw_os_error()` は `None`、
+/// 中身も外から辿れない（`PathError::source` は中の `io::Error` ではなくその source を返す。
+/// tempfile 3.27 `error.rs`）。残るのは種別だけなので種別で判定する。Windows の std が
+/// `PermissionDenied` に落とす os error は `ERROR_ACCESS_DENIED` と `WSAEACCES` だけで、
+/// ファイルの作成で返るのは前者に限られる。
+pub(crate) fn temp_file_denied_or(e: std::io::Error, path: &Path) -> AppError {
+    temp_file_classify(e, path, crate::infrastructure::network_path::is_network_path)
+}
+
+/// [`temp_file_denied_or`] の判定本体（ネットワーク判定を引数にする理由は [`classify`] と同じ）。
+fn temp_file_classify(
+    e: std::io::Error,
+    path: &Path,
+    is_network: impl Fn(&Path) -> bool,
+) -> AppError {
+    if e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::PermissionDenied {
+        if is_network(path) {
+            AppError::Io(e)
+        } else {
+            AppError::WriteAccessDenied(path.display().to_string())
+        }
+    } else {
+        classify(AppError::Io(e), path, is_network)
+    }
+}
+
 /// 書き込みで出た `e` が、ローカルの `path` でのアクセス拒否なら [`AppError::WriteAccessDenied`] にする。
 /// それ以外（他のエラー、ネットワークの場所）はそのまま返す。書き込み箇所でだけ呼ぶこと。
 pub(crate) fn admin_required_or(e: AppError, path: &Path) -> AppError {
@@ -61,6 +90,53 @@ mod tests {
         assert!(is_access_denied(&io(0x8007_0005_u32 as i32)));
         assert!(!is_access_denied(&AppError::AlreadyExists("a".into())));
         assert!(!is_access_denied(&io(32))); // ERROR_SHARING_VIOLATION
+    }
+
+    /// 実物の `NamedTempFile::new_in` の失敗は外側に os error を持たない（前提の固定。#2710）。
+    /// 持つようになったら `temp_file_denied_or` の種別判定は要らなくなる。
+    #[test]
+    fn a_real_tempfile_error_hides_its_os_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = tempfile::NamedTempFile::new_in(dir.path().join("missing")).unwrap_err();
+        assert_eq!(e.raw_os_error(), None);
+        assert!(!is_access_denied(&AppError::Io(e)), "外側だけでは写らない");
+    }
+
+    /// 包まれて os error を失った `PermissionDenied` は、ローカルなら写しネットワークなら写さない。
+    #[test]
+    fn a_wrapped_permission_denied_from_tempfile_is_converted() {
+        let wrapped = || {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                std::io::Error::other("PathError の代役"),
+            )
+        };
+        let r = temp_file_classify(wrapped(), Path::new(r"C:\x"), |_| false);
+        assert!(matches!(r, AppError::WriteAccessDenied(p) if p == r"C:\x"));
+        let r = temp_file_classify(wrapped(), Path::new(r"\\nas\share\x"), |_| true);
+        assert!(
+            matches!(r, AppError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    /// 他の種別、および os error を持つ失敗は従来の規則（コードで判定）。
+    #[test]
+    fn temp_file_classify_keeps_the_code_rule_for_other_errors() {
+        let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "x");
+        let r = temp_file_classify(not_found, Path::new(r"C:\x"), never_called);
+        assert!(matches!(r, AppError::Io(_)));
+        let r = temp_file_classify(
+            std::io::Error::from_raw_os_error(5),
+            Path::new(r"C:\x"),
+            |_| false,
+        );
+        assert!(matches!(r, AppError::WriteAccessDenied(_)));
+        let r = temp_file_classify(
+            std::io::Error::from_raw_os_error(32),
+            Path::new(r"C:\x"),
+            never_called,
+        );
+        assert!(matches!(r, AppError::Io(e) if e.raw_os_error() == Some(32)));
     }
 
     #[test]

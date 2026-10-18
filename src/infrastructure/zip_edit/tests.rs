@@ -864,6 +864,134 @@ fn a_failed_restore_keeps_the_backup() {
     assert_eq!(std::fs::read(dir.path().join(&left[0])).unwrap(), b"OLD");
 }
 
+// ─── アクセス拒否の写し方（#2710） ───────────────────────────────────────────
+
+/// `ReplaceFileW` の 5 はローカルの書庫なら `WriteAccessDenied`（書庫を名指す）。書庫は無傷で、
+/// バックアップも一時も残さない。
+#[test]
+fn replace_access_denied_is_write_access_denied_for_a_local_archive() {
+    let dir = tmp();
+    let (archive, temp) = replace_fixture(dir.path());
+    let ops = FakeOps {
+        renames_archive_to_backup: false,
+        replace_error: 5,
+        fail_move_new: false,
+        fail_restore: false,
+    };
+    let err = replace_file_with(&archive, temp, &ops).unwrap_err();
+    assert!(
+        matches!(&err, AppError::WriteAccessDenied(p) if *p == archive.display().to_string()),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(&archive).unwrap(), b"OLD");
+    assert_eq!(dir_names(dir.path()), ["a.zip"]);
+}
+
+/// 使用中（32）は従来どおり「他のプログラムが使用している可能性」のまま。5 と取り違えない。
+#[test]
+fn replace_sharing_violation_stays_replace_failed() {
+    let dir = tmp();
+    let (archive, temp) = replace_fixture(dir.path());
+    let ops = FakeOps {
+        renames_archive_to_backup: false,
+        replace_error: 32,
+        fail_move_new: false,
+        fail_restore: false,
+    };
+    let err = replace_file_with(&archive, temp, &ops).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            AppError::ArchiveError(ErrorDetail::Localized { key, .. })
+                if *key == "error-detail-archive-write-replace-failed"
+        ),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(&archive).unwrap(), b"OLD");
+}
+
+/// 読み取り専用属性の書庫は、本物の `ReplaceFileW` が 5 を返す（#2710 で実測）。
+/// 書き込みの拒否として断り、書庫のバイトも属性も変えず、作業用のファイルを残さない。
+#[test]
+fn a_read_only_archive_is_refused_as_write_access_denied() {
+    let dir = tmp();
+    let path = dir.path().join("a.zip");
+    make_zip(&path, &[("a.txt", Some(b"a"))]);
+    let before = std::fs::read(&path).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&path, perms).unwrap();
+
+    let mut p = plan();
+    p.additions.push(empty_file("b.txt"));
+    let result = apply(&path, CP_UTF8, &p, None);
+
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    let was_read_only = perms.readonly();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&path, perms).unwrap();
+
+    let err = result.unwrap_err();
+    assert!(
+        matches!(&err, AppError::WriteAccessDenied(p) if *p == path.display().to_string()),
+        "{err:?}"
+    );
+    assert!(was_read_only, "属性を外さない");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(dir_names(dir.path()), ["a.zip"]);
+}
+
+/// 拒否 ACE を外してから tempdir を消させる。付けたままだと器を消せず後始末が残る。
+struct DenyAceGuard {
+    dir: std::path::PathBuf,
+    sid: &'static str,
+}
+
+impl Drop for DenyAceGuard {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("icacls")
+            .args([
+                &*self.dir.to_string_lossy(),
+                "/remove:d",
+                &format!("*{}", self.sid),
+            ])
+            .output();
+    }
+}
+
+/// ファイルの作成を拒むフォルダー（保護された場所の再現）では、一時ファイルを作る時点で 5 になる。
+/// 書庫は読めるので読み取りの拒否と取り違えず、書き込みの拒否として書庫を名指す。
+#[test]
+fn a_folder_refusing_file_creation_is_refused_as_write_access_denied() {
+    let sid = crate::infrastructure::user_sid::current_user_sid().expect("ユーザー SID");
+    let dir = tmp();
+    let path = dir.path().join("a.zip");
+    make_zip(&path, &[("a.txt", Some(b"a"))]);
+    let before = std::fs::read(&path).unwrap();
+
+    let _guard = DenyAceGuard {
+        dir: dir.path().to_path_buf(),
+        sid,
+    };
+    // WD = ファイルの作成（フォルダーに対しては FILE_ADD_FILE）。継承させない。
+    let out = std::process::Command::new("icacls")
+        .args([&*dir.path().to_string_lossy(), "/deny", &format!("*{sid}:(WD)")])
+        .output()
+        .expect("icacls の起動に失敗");
+    assert!(out.status.success(), "icacls /deny が失敗した: {out:?}");
+
+    let mut p = plan();
+    p.deletions.push("a.txt".into());
+    let err = apply(&path, CP_UTF8, &p, None).unwrap_err();
+    assert!(
+        matches!(&err, AppError::WriteAccessDenied(p) if *p == path.display().to_string()),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(dir_names(dir.path()), ["a.zip"]);
+}
+
 // ─── ファイルとフォルダーの同名衝突（#1477 セルフレビュー H3） ───────────────
 
 fn empty_file(path: &str) -> ArchiveAddition {
