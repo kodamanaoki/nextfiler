@@ -497,6 +497,15 @@ impl FileJob for RestoreVirtualTrashJob {
             None => Ok(()),
         }
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        let items = self
+            .items
+            .iter()
+            .map(|(original, _trash)| SubjectItem::named_by_path(original));
+        Some(OperationSubjects::new(items, None))
+    }
 }
 
 /// 戻し終えて空になった退避単位を片付ける。番号フォルダーが全部空なら器ごと消す
@@ -589,6 +598,12 @@ impl FileJob for DiscardVirtualTrashJob {
             ..Default::default()
         });
         result
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        let items = self.targets.iter().map(|p| SubjectItem::named_by_path(p));
+        Some(OperationSubjects::new(items, None))
     }
 }
 

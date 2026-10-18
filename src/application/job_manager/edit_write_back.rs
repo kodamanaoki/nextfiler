@@ -97,4 +97,12 @@ impl FileJob for EditWriteBackJob {
         });
         Ok(())
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        Some(OperationSubjects::new(
+            [SubjectItem::of(self.name.clone(), &self.dest_path)],
+            None,
+        ))
+    }
 }

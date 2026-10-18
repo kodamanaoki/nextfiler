@@ -492,6 +492,7 @@ mod tests {
                 timestamp_tolerance_secs: secs,
                 virtual_trash_days: None,
                 virtual_trash_max_mb: None,
+                operation_log_max_entries: None,
             }),
             ..Default::default()
         })));

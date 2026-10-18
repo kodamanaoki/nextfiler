@@ -749,6 +749,68 @@ pub trait FileJob: Send {
     fn resource_keys(&self) -> Vec<ResourceKey> {
         vec![ResourceKey::All]
     }
+
+    /// 永続操作ログ（#1449）に載せる「操作の対象」。
+    ///
+    /// 記録するのは**ファイル・フォルダーの実体を変えうるジョブだけ**で、そのジョブは `Some` を返す。
+    /// 一覧・走査・計算など**読むだけのジョブ（と内部用のジョブ）は `None`**。
+    /// 新しいジョブを足すとき「記録するか」の判断を省けないよう、**既定実装は持たせていない**。
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects>;
+
+    /// 実行後の実績（`ctx.transfer_undo`）で [`log_subjects`](Self::log_subjects) の宣言を確かめ直す。
+    ///
+    /// 既定は「実績の左が項目のパスと一致したら、行き先を実績の右にする」
+    /// （[`OperationSubjects::apply_landed`](crate::application::operation_log::OperationSubjects::apply_landed)）。
+    /// 改名の衝突回避・コピーの別名着地・ごみ箱内の行き先がこれで実績になる。実績の左が項目の
+    /// パスでないジョブ（作成系の `(親, 作ったもの)`）は自分で上書きする。
+    fn land_subjects(
+        &self,
+        subjects: &mut crate::application::operation_log::OperationSubjects,
+        landed: &TransferUndoInfo,
+    ) {
+        subjects.apply_landed(&landed.items);
+    }
+}
+
+/// 同期のコピー 1 件の書き込み先を、操作ログの `to` に載せる文字列にする（#1449）。
+///
+/// **ID 方式（Google Drive / Box）では子のパスを合成しない。** `join` は子を未解決の
+/// `(名前, "")` として足すので、`to_fs_path()` は子の**名前**を id の位置に置いた断片を返し、
+/// 宛先フォルダーの id も実体の id も残らない（PR レビュー P2）。書き込む前には子の id は
+/// 分からないので、宛先フォルダーの表示パスに子の名前を続け、括弧の中に宛先フォルダーの
+/// 正規 URL（id の連鎖を持つ）を添える——検索は表示名で当たり、どのフォルダーへ入ったかは
+/// id で追える。それ以外の FS は子の境界パスそのもの。
+fn sync_copy_destination(
+    dest_dir: &crate::domain::virtual_path::VirtualPath,
+    name: &str,
+) -> Option<String> {
+    if dest_dir.is_id_based() {
+        return Some(format!(
+            "{}/{} ({})",
+            dest_dir.address_bar_path(),
+            name,
+            dest_dir.to_canonical_url()
+        ));
+    }
+    dest_dir
+        .join(name)
+        .map(|to| to.to_fs_path().to_string_lossy().into_owned())
+}
+
+/// 転送系ジョブの `log_subjects`（#1449）: 各項目の表示名とパス、宛先フォルダー。
+///
+/// 表示名は [`TransferSource::name`]（パスから導かない。フラット id 系 FS でパスは id になる）。
+fn transfer_subjects(
+    items: &[TransferSource],
+    dest: Option<&std::path::Path>,
+) -> Option<crate::application::operation_log::OperationSubjects> {
+    use crate::application::operation_log::{OperationSubjects, SubjectItem};
+    Some(OperationSubjects::new(
+        items
+            .iter()
+            .map(|i| SubjectItem::of(i.name.clone(), &i.path)),
+        dest,
+    ))
 }
 
 /// 転送系ジョブの `resource_keys`（#1475）: 各項目の `(FS, パス)` と宛先の `(FS, パス)`。
@@ -1012,6 +1074,33 @@ impl FileJob for CreateDirJob {
         write_created_item(ctx, &self.parent_path, created);
         Ok(())
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        let path = crate::domain::fs_boundary_path::join_child(&self.parent_path, &self.name);
+        Some(OperationSubjects::new(
+            [SubjectItem::of(self.name.clone(), &path)],
+            None,
+        ))
+    }
+
+    /// 実績は `(親, 作ったもの)`（`write_created_item`）なので、既定の照合は当たらない。
+    /// 合成した `{親}/{名前}` は、id ベースのクラウドでは存在しないパスで、ローカルでもシェルの
+    /// 作り直し（`名前 (2)`, #2344）で別の既存フォルダーを指しうる。作ったもので置き換える
+    /// （`CreateFileJob` と同じ。PR レビュー P2）。
+    fn land_subjects(
+        &self,
+        subjects: &mut crate::application::operation_log::OperationSubjects,
+        landed: &TransferUndoInfo,
+    ) {
+        if let Some((_, created)) = landed.items.first()
+            && let Some(item) = subjects.items.first_mut()
+        {
+            let path = created.to_string_lossy().into_owned();
+            // 名前はパスから導かない（id ベースのクラウドでは id になる）。宣言した名前を残す。
+            item.path = path;
+        }
+    }
 }
 
 /// 一括フォルダー作成ジョブの結果（#1365）。完了トーストの材料で、ジョブが書き、
@@ -1230,6 +1319,25 @@ impl FileJob for CreateDirsJob {
             None => Ok(()),
         }
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        let items = self.entries.iter().map(|segments| {
+            let path = create_dirs_entry_key(&self.parent_path, segments);
+            SubjectItem::of(segments.join("\\"), &path)
+        });
+        Some(OperationSubjects::new(items, None))
+    }
+
+    /// 既定の照合を使わない。実績は `(項目のキー, その項目を持つ最上位の新しいフォルダー)` で、
+    /// 右は「着地した先」ではない——既定のままだと `C:\w\a\b → C:\w\a` のように、行き先へ
+    /// 最上位のフォルダーを書いてしまう。項目のパスは宣言（投入時に確定した段の列）のまま残す。
+    fn land_subjects(
+        &self,
+        _subjects: &mut crate::application::operation_log::OperationSubjects,
+        _landed: &TransferUndoInfo,
+    ) {
+    }
 }
 
 /// 空ファイルを 1 つ作るジョブ。一意名（`New File (2)` …）の解決も**このジョブが行う**。
@@ -1267,6 +1375,31 @@ impl FileJob for CreateFileJob {
         write_created_item(ctx, &self.parent_path, created);
         Ok(())
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        // 一意名の解決は実行時（I/O を伴う）なので、ここでは基底名で宣言し、実際に作った
+        // ものは `land_subjects` で差し替える。
+        let path = crate::domain::fs_boundary_path::join_child(&self.parent_path, &self.base_name);
+        Some(OperationSubjects::new(
+            [SubjectItem::of(self.base_name.clone(), &path)],
+            None,
+        ))
+    }
+
+    /// 実績は `(親, 作ったもの)`（`write_created_item`）なので、既定の照合は当たらない。
+    /// 作ったもの（`New File (2).txt` のような実際の名前）で項目を置き換える。
+    fn land_subjects(
+        &self,
+        subjects: &mut crate::application::operation_log::OperationSubjects,
+        landed: &TransferUndoInfo,
+    ) {
+        if let Some((_, created)) = landed.items.first()
+            && let Some(item) = subjects.items.first_mut()
+        {
+            *item = crate::application::operation_log::SubjectItem::named_by_path(created);
+        }
+    }
 }
 
 /// シェルの「新規作成」テンプレートからファイルを生成するジョブ（#884）。ローカル物理パス専用
@@ -1296,6 +1429,14 @@ impl FileJob for CreateFromTemplateJob {
                 Err(e.error)
             }
         }
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        Some(OperationSubjects::new(
+            [SubjectItem::named_by_path(&self.dest)],
+            None,
+        ))
     }
 }
 
@@ -1393,6 +1534,15 @@ impl FileJob for CreateFilesFromTemplateJob {
             None => Ok(()),
         }
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        let items = self
+            .names
+            .iter()
+            .map(|name| SubjectItem::of(name.clone(), &self.parent.join(name)));
+        Some(OperationSubjects::new(items, None))
+    }
 }
 
 /// ショートカット（`.lnk`）を生成するジョブ（#590）。`items` は `(リンク先, 生成する .lnk のフルパス)`。
@@ -1411,6 +1561,15 @@ impl FileJob for CreateShortcutsJob {
             crate::infrastructure::shortcut::create_shortcut(target, lnk)?;
         }
         Ok(())
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        let items = self
+            .items
+            .iter()
+            .map(|(_target, lnk)| SubjectItem::named_by_path(lnk));
+        Some(OperationSubjects::new(items, None))
     }
 }
 
@@ -1898,6 +2057,10 @@ impl FileJob for CreateLinksJob {
             None => Ok(()),
         }
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        transfer_subjects(&self.items, Some(&self.dest_dir))
+    }
 }
 
 pub struct RenameJob {
@@ -1956,6 +2119,23 @@ impl FileJob for RenameJob {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        // 改名前の表示名はジョブが持たないので、新しい名前を `name` に使う。
+        let to = match self.target.parent() {
+            Some(parent) => crate::domain::fs_boundary_path::join_child(parent, &self.new_name),
+            None => PathBuf::from(&self.new_name),
+        };
+        Some(OperationSubjects::new(
+            [SubjectItem::renamed(
+                self.new_name.clone(),
+                &self.target,
+                &to,
+            )],
+            None,
+        ))
     }
 }
 
@@ -2029,6 +2209,15 @@ impl FileJob for BatchRenameJob {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        let items = self
+            .plan
+            .applicable()
+            .map(|e| SubjectItem::renamed(e.old_name.clone(), &e.old_path, &e.new_path));
+        Some(OperationSubjects::new(items, None))
     }
 }
 
@@ -2130,6 +2319,15 @@ impl FileJob for ChangeAttributesJob {
                 mixed,
             },
         )
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        let items = self
+            .entries
+            .iter()
+            .map(|(path, _, _)| SubjectItem::named_by_path(path));
+        Some(OperationSubjects::new(items, None))
     }
 }
 
@@ -2273,6 +2471,12 @@ impl FileJob for UnblockJob {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        let items = self.roots.iter().map(|p| SubjectItem::named_by_path(p));
+        Some(OperationSubjects::new(items, None))
     }
 }
 
@@ -2454,6 +2658,10 @@ impl FileJob for DeleteJob {
         });
         result
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        transfer_subjects(&self.items, None)
+    }
 }
 
 /// リンク作成の Undo（作ったリンクをごみ箱へ送る。#2369）。
@@ -2591,6 +2799,15 @@ impl FileJob for UndoLinksJob {
             held: names(&held),
         })
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        let items = self
+            .items
+            .iter()
+            .map(|(link, _)| SubjectItem::named_by_path(link));
+        Some(OperationSubjects::new(items, None))
+    }
 }
 
 /// パスの末尾の名前（表示・進捗用）。取れなければパス全体。
@@ -2653,6 +2870,17 @@ impl FileJob for RestoreItemsJob {
             _ => Err(unsupported_write_err()),
         }
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        // 表示名はクラウドのフラット id ではパスから導けないので、運ばれていればそれを使う。
+        let names = self.names.as_ref().filter(|n| n.len() == self.paths.len());
+        let items = self.paths.iter().enumerate().map(|(i, path)| match names {
+            Some(names) => SubjectItem::of(names[i].clone(), path),
+            None => SubjectItem::named_by_path(path),
+        });
+        Some(OperationSubjects::new(items, None))
+    }
 }
 
 /// ごみ箱の全項目を元のパスへ復元するジョブ（#1326）。
@@ -2701,6 +2929,11 @@ impl FileJob for RestoreAllItemsJob {
             item_src_fs: Vec::new(),
         });
         result
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        // 対象は実行時のごみ箱の中身で、投入時には分からない。
+        Some(crate::application::operation_log::OperationSubjects::default())
     }
 }
 
@@ -3024,6 +3257,10 @@ impl FileJob for CopyJob {
             nothing_matched,
         });
         result
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        transfer_subjects(&self.items, Some(&self.dest))
     }
 }
 
@@ -3635,6 +3872,10 @@ impl FileJob for MoveJob {
         });
         result
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        transfer_subjects(&self.items, Some(&self.dest))
+    }
 }
 
 pub struct DuplicateJob {
@@ -3833,6 +4074,21 @@ impl FileJob for DuplicateJob {
             )),
         }
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        let items = self.items.iter().map(|d| {
+            let to = crate::domain::fs_boundary_path::join_child(
+                &d.dest_dir.fs_boundary_path(),
+                &d.new_name,
+            );
+            SubjectItem {
+                to: Some(to.to_string_lossy().into_owned()),
+                ..SubjectItem::of(d.display_name.clone(), &d.source)
+            }
+        });
+        Some(OperationSubjects::new(items, None))
+    }
 }
 
 // ─── DuplicateNameResolveJob (Concurrent レーン) ──────────────────────────
@@ -4027,6 +4283,10 @@ impl FileJob for DuplicateNameResolveJob {
         );
         Ok(())
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
+    }
 }
 
 pub struct CompressJob {
@@ -4071,6 +4331,12 @@ impl FileJob for CompressJob {
                 )
             })
             .unwrap_or_else(|| Err(unsupported_compress_err()))
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        let items = self.srcs.iter().map(|p| SubjectItem::named_by_path(p));
+        Some(OperationSubjects::new(items, Some(&self.dest)))
     }
 }
 
@@ -4124,6 +4390,14 @@ impl FileJob for ExtractJob {
             })
             .unwrap_or_else(|| Err(unsupported_extract_err()))
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        Some(OperationSubjects::new(
+            [SubjectItem::named_by_path(&self.src)],
+            Some(&self.dest),
+        ))
+    }
 }
 
 /// 選択ファイルを指定サイズのパートへ分割するジョブ（#868）。
@@ -4163,6 +4437,14 @@ impl FileJob for SplitFileJob {
         )
         .map(|_| ())
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        Some(OperationSubjects::new(
+            [SubjectItem::named_by_path(&self.src)],
+            Some(&self.dest_dir),
+        ))
+    }
 }
 
 /// 連番パートを 1 本のファイルへ結合するジョブ（#868）。[`SplitFileJob`] の逆。
@@ -4191,6 +4473,15 @@ impl FileJob for JoinFilesJob {
             Some(ctx.cancellation_token),
         )
         .map(|_| ())
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        let out = crate::domain::fs_boundary_path::join_child(&self.dest_dir, &self.out_name);
+        Some(OperationSubjects::new(
+            [SubjectItem::of(self.out_name.clone(), &out)],
+            Some(&self.dest_dir),
+        ))
     }
 }
 
@@ -4292,6 +4583,19 @@ impl FileJob for UpdateTimestampsJob {
             },
         )
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        let items = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, (path, _))| match self.names.get(i) {
+                Some(name) => SubjectItem::of(name.clone(), path),
+                None => SubjectItem::named_by_path(path),
+            });
+        Some(OperationSubjects::new(items, None))
+    }
 }
 
 // ─── RoleResolveJob (Concurrent レーン) ───────────────────────────────────
@@ -4353,6 +4657,10 @@ impl FileJob for RoleResolveJob {
                 });
         }
         Ok(())
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
     }
 }
 
@@ -4428,6 +4736,10 @@ impl FileJob for MetadataScanJob {
             });
         Ok(())
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
+    }
 }
 
 // ─── SortJob (Concurrent レーン) ──────────────────────────────────────────
@@ -4485,6 +4797,10 @@ impl FileJob for SortJob {
                 order,
             });
         Ok(())
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
     }
 }
 
@@ -4562,6 +4878,10 @@ impl FileJob for PreviewJob {
             });
         Ok(())
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
+    }
 }
 
 // ─── InfoMetadataJob (Concurrent レーン) ──────────────────────────────────
@@ -4616,6 +4936,10 @@ impl FileJob for InfoMetadataJob {
                 metadata,
             });
         Ok(())
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
     }
 }
 
@@ -4800,6 +5124,10 @@ impl FileJob for ShortcutResolveJob {
             });
         Ok(())
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
+    }
 }
 
 // ─── ListDirectoryJob (Concurrent レーン) ─────────────────────────────────
@@ -4881,6 +5209,10 @@ impl FileJob for ListDirectoryJob {
         // `run_job` の汎用 `notify_complete` は UI 側で `op_type == LIST_DIR` を早期 return
         // するため、ここでは常に `Ok(())` を返して成功扱いとしてよい。
         Ok(())
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
     }
 }
 
@@ -5010,6 +5342,10 @@ impl FileJob for TreeExpansionJob {
         // するため、ここでは常に `Ok(())` を返して成功扱いとしてよい。
         Ok(())
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
+    }
 }
 
 // ─── ApplyViewPropsJob (Concurrent レーン) ────────────────────────────────
@@ -5123,6 +5459,10 @@ impl FileJob for ApplyViewPropsJob {
         // 収集結果（`collected`）は UI スレッドが完了通知後に読み出す。ここでは走査の
         // 成否（起点が読めたか・キャンセルされたか）だけを `Result` で返す。
         self.walk(&self.start, ctx, true)
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
     }
 }
 
@@ -5253,6 +5593,10 @@ impl FileJob for SyncScanJob {
             .name_equivalence()
             .stricter(self.target_fs.name_equivalence());
         self.walk(&self.source_root, &self.target_root, "", case, ctx, true)
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
     }
 }
 
@@ -5420,6 +5764,25 @@ impl FileJob for SyncApplyJob {
         // 順序が逆になると、置いたばかりのファイルを削除が持っていってしまう。
         self.delete_extras(ctx, &report, &done)?;
         self.copy_differences(ctx, &report, &done)
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        // 同期先のルートはジョブが持っていないので `destination` は載せない。その代わり、
+        // コピーは項目ごとに書き込む先（`dest_dir` + 名前）を `to` に持つ——上書きした右側の
+        // ファイルを宛先パスで引けるように（PR レビュー P2）。同期は `transfer_undo` を作らない
+        // ので、`land_subjects` の確かめ直しでは補えない。
+        let deletes = self.plan.deletes.iter().map(|d| {
+            let path = d.target.to_fs_path();
+            SubjectItem::of(d.target.file_name().unwrap_or_default(), &path)
+        });
+        let copies = self.plan.copies.iter().map(|c| {
+            let name = c.source.file_name().unwrap_or_default();
+            let mut item = SubjectItem::of(name.clone(), &c.source.to_fs_path());
+            item.to = sync_copy_destination(&c.dest_dir, &name);
+            item
+        });
+        Some(OperationSubjects::new(deletes.chain(copies), None))
     }
 }
 
@@ -5621,6 +5984,10 @@ impl FileJob for FileHashJob {
         }
         Ok(())
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
+    }
 }
 
 /// 選択項目の合計サイズを求めるジョブ（#39）。
@@ -5779,6 +6146,10 @@ impl FileJob for FolderSizeJob {
         // 結果を積み終えてから完了を告げる。先に告げると UI が空の `collected` を読む。
         self.notify(ctx, done, super::FolderSizePhase::Finished);
         Ok(())
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
     }
 }
 
@@ -6455,6 +6826,10 @@ impl FileJob for DuplicateScanJob {
         *self.collected.lock().unwrap_or_else(|e| e.into_inner()) = scan;
         Ok(())
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
+    }
 }
 
 // ============================================================================
@@ -6508,6 +6883,10 @@ impl FileJob for FilteredDeleteScanJob {
             unfinished_count: unfinished.len(),
         };
         Ok(())
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
     }
 }
 
@@ -6752,6 +7131,14 @@ impl FileJob for ExportListJob {
             ExportOutcome { rows, unreadable };
         Ok(())
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        Some(OperationSubjects::new(
+            [SubjectItem::named_by_path(&self.dest)],
+            None,
+        ))
+    }
 }
 
 // ============================================================================
@@ -6887,6 +7274,10 @@ impl FileJob for CopyDirTreeJob {
         }
         *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = out;
         Ok(())
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
     }
 }
 
@@ -7174,6 +7565,10 @@ impl FileJob for ContentCompareJob {
 
         *self.collected.lock().unwrap_or_else(|e| e.into_inner()) = result;
         Ok(())
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
     }
 }
 

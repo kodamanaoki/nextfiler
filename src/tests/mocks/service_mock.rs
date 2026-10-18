@@ -22,6 +22,8 @@ pub struct CapturingFileOperationNotifier {
     /// **`transfer_undos` と別に持つ**——上書きした転送では Undo の記録が落ちるので、
     /// あちらだけを見ていると「一覧も出ていない」と区別が付かない。
     pub transfer_reports: Arc<Mutex<Vec<Option<crate::application::job_manager::TransferReport>>>>,
+    /// 完了通知に載った操作の対象（`FileJob::log_subjects`。永続操作ログ #1449）。
+    pub subjects: Arc<Mutex<Vec<Option<crate::application::operation_log::OperationSubjects>>>>,
     /// ジョブ本体の panic から変えられた完了（#2626）の文言。`run_job` が panic を `Err` の
     /// 完了へ変えるので、ジョブ内の `assert!` や mock の「呼ばれてはいけない」`panic!` が
     /// `is_err()` だけを見るテストで**期待どおりの失敗として緑になる**。それを防ぐため、
@@ -43,6 +45,7 @@ impl CapturingFileOperationNotifier {
             completions: Arc::new(Mutex::new(Vec::new())),
             transfer_undos: Arc::new(Mutex::new(Vec::new())),
             transfer_reports: Arc::new(Mutex::new(Vec::new())),
+            subjects: Arc::new(Mutex::new(Vec::new())),
             job_panics: Arc::new(Mutex::new(Vec::new())),
             accept_job_panics: false,
         }
@@ -137,6 +140,7 @@ impl FileOperationNotifier for CapturingFileOperationNotifier {
         result: Result<(), AppError>,
         transfer_undo: Option<crate::application::job_manager::TransferUndoInfo>,
         transfer_report: Option<crate::application::job_manager::TransferReport>,
+        subjects: Option<crate::application::operation_log::OperationSubjects>,
     ) {
         if let Err(AppError::InternalError(crate::domain::error::ErrorDetail::Localized {
             key,
@@ -153,6 +157,7 @@ impl FileOperationNotifier for CapturingFileOperationNotifier {
         // 目印より後に push すると順序が保証されない）。
         self.transfer_undos.lock().unwrap().push(transfer_undo);
         self.transfer_reports.lock().unwrap().push(transfer_report);
+        self.subjects.lock().unwrap().push(subjects);
         self.completions.lock().unwrap().push((op_type, res));
     }
 }

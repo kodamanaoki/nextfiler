@@ -721,6 +721,7 @@ mod tests {
             &mut f.state,
             HWND::default(),
             CompletePayload {
+                subjects: None,
                 job_id: job,
                 op_type: crate::application::job_manager::file_op::METADATA_SCAN,
                 result: Err(crate::domain::error::AppError::InternalError(

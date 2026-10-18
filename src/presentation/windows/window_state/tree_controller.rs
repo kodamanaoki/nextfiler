@@ -7310,6 +7310,7 @@ mod tests {
             &mut state,
             hwnd,
             crate::presentation::windows::file_operation_notifier::CompletePayload {
+                subjects: None,
                 job_id: job,
                 op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
                 result: Ok(()),
@@ -7477,6 +7478,7 @@ mod tests {
             &mut state,
             hwnd,
             CompletePayload {
+                subjects: None,
                 job_id: job_a,
                 op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
                 result: Ok(()),
@@ -7513,6 +7515,7 @@ mod tests {
             &mut state,
             hwnd,
             CompletePayload {
+                subjects: None,
                 job_id: unrelated,
                 op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
                 result: Ok(()),
@@ -7533,6 +7536,7 @@ mod tests {
             &mut state,
             hwnd,
             CompletePayload {
+                subjects: None,
                 job_id: job_a,
                 op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
                 result: Ok(()),
@@ -7651,6 +7655,7 @@ mod tests {
             &mut state,
             hwnd,
             CompletePayload {
+                subjects: None,
                 job_id: crate::application::job_manager::JobId::from_raw(9999),
                 // `Generic`（＝再列挙する）完了経路を持つ操作。フォルダー作成は #1306 の
                 // 実機再現そのもの。

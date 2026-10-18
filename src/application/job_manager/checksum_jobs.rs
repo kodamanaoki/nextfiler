@@ -255,6 +255,17 @@ impl FileJob for CreateChecksumJob {
             }
         }
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        use crate::application::operation_log::{OperationSubjects, SubjectItem};
+        // 作る成果物＝チェックサムファイル。名前が決まらない（不正な出力名）ときは空で宣言する。
+        let names = self.output_names().unwrap_or_default();
+        let items = names.iter().map(|name| {
+            let path = crate::domain::fs_boundary_path::join_child(&self.dest_dir, name);
+            SubjectItem::of(name.clone(), &path)
+        });
+        Some(OperationSubjects::new(items, Some(&self.dest_dir)))
+    }
 }
 
 /// チェックサムファイルを読んで、同じフォルダー以下のファイルを一括で検証するジョブ。
@@ -591,5 +602,9 @@ impl FileJob for VerifyChecksumJob {
             sources: reports,
         };
         Ok(())
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
     }
 }

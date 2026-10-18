@@ -617,5 +617,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     nextfiler::presentation::windows::ui_thread::run_message_loop();
 
+    // 永続操作ログ（#1449）の待ち行列を書き切る。書き込みスレッドは切り離してあり、ここで
+    // 待たないと閉じる直前に終わった操作の記録がプロセスの終了とともに消える。全窓は閉じた
+    // 後なので、待っても応答の止まる窓は無い。
+    nextfiler::infrastructure::operation_log_repository::OperationLogWriter::global().flush();
+
     Ok(())
 }

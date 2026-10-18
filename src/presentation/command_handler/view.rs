@@ -56,6 +56,24 @@ dispatch_commands! {
         Self::post_modal(window, ModalDialogKind::NotificationHistory);
     }
 
+    menu::IDM_TOOLS_OPERATION_LOG => {
+        // 操作ログ（#1449、ツールメニュー / コマンドパレット）。開かず投函する理由は
+        // すぐ上の `IDM_TOOLS_NOTIFICATIONS` と同じ（モーダルループを借用の内側で回さない）。
+        //
+        // **記録は書き込みスレッドで読み、読み終えてから投函する。** UI スレッドで読むと
+        // exe が SMB 上にあるとき・保持件数が大きいときに主窓が止まる。待ち行列に積まれた
+        // 直前の完了も先に書かれてから読まれるので、終わったばかりの操作も載る。
+        let target = window.0 as isize;
+        crate::infrastructure::operation_log_repository::OperationLogWriter::global().snapshot_with(
+            Box::new(move |entries| {
+                post_app_message(
+                    HWND(target as *mut _),
+                    AppMessage::ShowModalDialog(ModalDialogKind::OperationLog { entries }),
+                );
+            }),
+        );
+    }
+
     menu::IDM_TOOLS_JOB_LIST => {
         // ジョブ一覧（#2019、ツールメニュー / コマンドパレット）。
         //

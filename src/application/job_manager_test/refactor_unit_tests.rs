@@ -274,6 +274,10 @@ fn test_concurrent_lane_runs_in_parallel() {
         fn lane(&self) -> JobLane {
             JobLane::Concurrent
         }
+
+        fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+            None
+        }
     }
 
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
@@ -343,6 +347,10 @@ fn test_exclusive_lane_runs_serially_in_fifo_order() {
         }
         fn lane(&self) -> JobLane {
             JobLane::Exclusive
+        }
+
+        fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+            None
         }
     }
 
@@ -424,6 +432,10 @@ fn test_exclusive_queued_job_cancelled_before_run() {
         fn lane(&self) -> JobLane {
             JobLane::Exclusive
         }
+
+        fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+            None
+        }
     }
 
     // B: 実行されたら executed を立てるジョブ（キャンセルされれば立たない）。
@@ -440,6 +452,10 @@ fn test_exclusive_queued_job_cancelled_before_run() {
         }
         fn lane(&self) -> JobLane {
             JobLane::Exclusive
+        }
+
+        fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+            None
         }
     }
 
@@ -886,6 +902,10 @@ impl FileJob for ListJobsGate {
 
     fn lane(&self) -> JobLane {
         self.lane
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
     }
 }
 

@@ -595,6 +595,39 @@ pub fn default_file_name(format: ExportFormat, now: chrono::DateTime<chrono::Loc
 /// `FOS_OVERWRITEPROMPT`）。ファイルシステム上のパスしか返さない（`SIGDN_FILESYSPATH`）——
 /// 書き出しはローカルの `std::fs` で行うため。
 pub fn choose_export_path(parent: HWND, format: ExportFormat) -> Option<PathBuf> {
+    let (label, spec) = match format {
+        ExportFormat::Csv => (crate::fl!("export-list-filter-csv"), "*.csv"),
+        ExportFormat::Tsv => (crate::fl!("export-list-filter-tsv"), "*.tsv"),
+    };
+    choose_save_path(
+        parent,
+        &SaveFileSpec {
+            title: &crate::fl!("export-list-save-title"),
+            filter_label: &label,
+            filter_spec: spec,
+            extension: extension_for(format),
+            default_name: &default_file_name(format, chrono::Local::now()),
+        },
+    )
+}
+
+/// [`choose_save_path`] に渡す保存ダイアログの中身。
+pub struct SaveFileSpec<'a> {
+    pub title: &'a str,
+    /// ファイルの種類の表示名（「CSV ファイル」など）。
+    pub filter_label: &'a str,
+    /// ファイルの種類のパターン（`*.csv`）。
+    pub filter_spec: &'a str,
+    /// 拡張子を省いて入力されたときに補う拡張子（ドット無し）。
+    pub extension: &'a str,
+    pub default_name: &'a str,
+}
+
+/// 保存先を `IFileSaveDialog` で選ばせる。キャンセルは `None`。
+///
+/// 一覧エクスポート（#1366）と操作ログのエクスポート（#1449）が共有する。上書き確認と
+/// 実パスへの制限は [`choose_export_path`] の doc のとおり。
+pub fn choose_save_path(parent: HWND, spec: &SaveFileSpec<'_>) -> Option<PathBuf> {
     use crate::infrastructure::com_scope::ComScope;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
@@ -606,20 +639,16 @@ pub fn choose_export_path(parent: HWND, format: ExportFormat) -> Option<PathBuf>
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
     // `SetFileTypes` / `SetTitle` / `SetFileName` は文字列を借用するだけなので、`Show` を
     // 抜けるまで生存させる。
-    let (label, spec) = match format {
-        ExportFormat::Csv => (crate::fl!("export-list-filter-csv"), "*.csv"),
-        ExportFormat::Tsv => (crate::fl!("export-list-filter-tsv"), "*.tsv"),
-    };
-    let label = wide(&label);
-    let spec = wide(spec);
-    let extension = wide(extension_for(format));
-    let title = wide(&crate::fl!("export-list-save-title"));
-    let default_name = wide(&default_file_name(format, chrono::Local::now()));
+    let label = wide(spec.filter_label);
+    let pattern = wide(spec.filter_spec);
+    let extension = wide(spec.extension);
+    let title = wide(spec.title);
+    let default_name = wide(spec.default_name);
 
     unsafe {
         let filters = [COMDLG_FILTERSPEC {
             pszName: PCWSTR(label.as_ptr()),
-            pszSpec: PCWSTR(spec.as_ptr()),
+            pszSpec: PCWSTR(pattern.as_ptr()),
         }];
         let _com = ComScope::new();
         (|| -> Option<PathBuf> {

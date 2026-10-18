@@ -62,6 +62,8 @@ mod move_verify_tests;
 mod native_transfer_routing_tests;
 #[path = "job_manager_test/onedrive_cross_fs_tests.rs"]
 mod onedrive_cross_fs_tests;
+#[path = "job_manager_test/operation_log_subject_tests.rs"]
+mod operation_log_subject_tests;
 #[path = "job_manager_test/parallel_lane_tests.rs"]
 mod parallel_lane_tests;
 #[path = "job_manager_test/per_item_fs_tests.rs"]

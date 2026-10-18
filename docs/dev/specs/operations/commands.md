@@ -443,6 +443,7 @@ steps = ["select-all", "clipboard-copy"]
 | `center-window` | `center` `recenter` | ウィンドウを中央へ | ○ |
 | `notifications` | `notification-history` `toasts` | 通知履歴（消えたトーストの一覧） | ○ |
 | `jobs` | `job-list` `queue` `tasks` | ジョブ一覧（実行中・待機中の表示と個別の中止） | ○ |
+| `operation-log` | `file-log` `operation-history` | 操作ログ（再起動をまたいで残るファイル操作の記録の検索・エクスポート） | ○ |
 
 #### ネットワーク / クラウド
 
@@ -762,6 +763,7 @@ OneDrive 個人用 / Google Drive / Dropbox / Box）は、認証済みならメ�
 | [バージョン情報](#バージョン情報) | メニューのみ | バージョン情報ダイアログを表示する |
 | 通知履歴（`notifications`） | メニュー / パレット | 自動で消えたトーストを一覧で見返す（#1411） |
 | ジョブ一覧（`jobs`） | メニュー / パレット | 実行中・待機中のジョブを並べて個別に中止する。完了したジョブの結果も見返せる（#2019 / #2020） |
+| 操作ログ（`operation-log`） | メニュー / パレット | `JobManager` を通ったファイル操作（取り消し・やり直し、Undo の対象外の恒久削除・圧縮・展開・同期も含む）の記録を、再起動後も検索・エクスポートできる。記録は exe の隣の `operation_log.jsonl`（#1449） |
 | 設定一式の書き出し（`settings-export`） | メニュー / パレット | `config.toml` とタグを 1 つの zip にまとめて書き出す（詳細は [設定・構成 3.4](configuration.md#34-設定の書き出しと読み込み)） |
 | 設定一式の読み込み（`settings-import`） | メニュー / パレット | 書き出した zip から設定を読み込む（詳細は [設定・構成 3.4](configuration.md#34-設定の書き出しと読み込み)） |
 

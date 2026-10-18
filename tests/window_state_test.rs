@@ -97,6 +97,7 @@ fn test_handle_file_op_complete_success() {
 
     // Simulate completion with success
     let payload = CompletePayload {
+        subjects: None,
         job_id: JobId::from_raw(1),
         op_type: file_op::DELETE_ITEMS,
         result: Ok(()),
@@ -122,6 +123,7 @@ fn test_handle_file_op_complete_error() {
     let error =
         nextfiler::domain::error::AppError::Io(std::io::Error::other("Something went wrong"));
     let payload = CompletePayload {
+        subjects: None,
         job_id: JobId::from_raw(1),
         op_type: file_op::DELETE_ITEMS,
         result: Err(error),
@@ -159,6 +161,7 @@ fn a_completed_job_is_recorded_into_the_history() {
     );
 
     let payload = CompletePayload {
+        subjects: None,
         job_id: JobId::from_raw(1),
         op_type: file_op::DELETE_ITEMS,
         result: Ok(()),
@@ -192,6 +195,7 @@ fn a_failed_job_keeps_its_error_message_in_the_history() {
     let error =
         nextfiler::domain::error::AppError::Io(std::io::Error::other("Something went wrong"));
     let payload = CompletePayload {
+        subjects: None,
         job_id: JobId::from_raw(1),
         op_type: file_op::DELETE_ITEMS,
         result: Err(error),
@@ -220,6 +224,7 @@ fn a_cancelled_job_is_recorded_as_cancelled() {
     let (mut state, _, _, _config) = setup_window_state();
 
     let payload = CompletePayload {
+        subjects: None,
         job_id: JobId::from_raw(1),
         op_type: file_op::DELETE_ITEMS,
         result: Err(nextfiler::domain::error::AppError::OperationCancelled),
@@ -247,6 +252,7 @@ fn a_transfer_with_unfinished_items_is_recorded_as_incomplete() {
     let (mut state, _, _, _config) = setup_window_state();
 
     let payload = CompletePayload {
+        subjects: None,
         job_id: JobId::from_raw(1),
         op_type: file_op::COPY_ITEMS,
         result: Ok(()),
@@ -286,6 +292,7 @@ fn a_transfer_with_unfinished_items_is_recorded_as_incomplete() {
 fn a_cancelled_transfer_with_a_report_is_still_recorded_as_cancelled() {
     let (mut state, _, _, _config) = setup_window_state();
     let payload = CompletePayload {
+        subjects: None,
         job_id: JobId::from_raw(1),
         op_type: file_op::COPY_ITEMS,
         result: Err(nextfiler::domain::error::AppError::OperationCancelled),
@@ -347,6 +354,7 @@ fn a_view_props_save_failure_is_recorded_as_failed_not_succeeded() {
     );
 
     let payload = CompletePayload {
+        subjects: None,
         job_id: JobId::from_raw(1),
         op_type: file_op::APPLY_VIEW_PROPS,
         result: Ok(()),
@@ -381,6 +389,7 @@ fn dedicated_jobs_are_not_recorded() {
     let (mut state, _, _, _config) = setup_window_state();
 
     let payload = CompletePayload {
+        subjects: None,
         job_id: JobId::from_raw(1),
         op_type: file_op::LIST_DIR,
         result: Ok(()),
@@ -402,6 +411,7 @@ fn a_job_without_a_label_is_recorded_with_the_op_name() {
     let (mut state, _, _, _config) = setup_window_state();
 
     let payload = CompletePayload {
+        subjects: None,
         job_id: JobId::from_raw(1),
         op_type: file_op::DELETE_ITEMS,
         result: Ok(()),

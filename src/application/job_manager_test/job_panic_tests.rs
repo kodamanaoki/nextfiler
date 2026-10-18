@@ -42,6 +42,10 @@ impl FileJob for PanickingJob {
             Payload::NonString => std::panic::panic_any(42_u32),
         }
     }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
+    }
 }
 
 /// 何もせず成功するジョブ。
@@ -61,6 +65,10 @@ impl FileJob for OkJob {
 
     fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
         Ok(())
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
     }
 }
 
@@ -170,12 +178,19 @@ impl FileOperationNotifier for PanicOnceNotifier {
         result: Result<(), AppError>,
         transfer_undo: Option<TransferUndoInfo>,
         transfer_report: Option<TransferReport>,
+        subjects: Option<crate::application::operation_log::OperationSubjects>,
     ) {
         if !self.panicked.swap(true, Ordering::SeqCst) {
             panic!("notifier panicked");
         }
-        self.inner
-            .notify_complete(job_id, op_type, result, transfer_undo, transfer_report);
+        self.inner.notify_complete(
+            job_id,
+            op_type,
+            result,
+            transfer_undo,
+            transfer_report,
+            subjects,
+        );
     }
 }
 

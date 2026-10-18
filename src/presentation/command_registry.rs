@@ -4736,6 +4736,22 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // 操作ログ（#1449）。再起動をまたいで残るファイル操作の記録を検索・エクスポートする。
+    // 既定キーは持たない（メニューとコマンドパレットから起動。`[keybindings]` で任意に
+    // 割り当てられる）。
+    Command {
+        id: menu::IDM_TOOLS_OPERATION_LOG,
+        name: "operation-log",
+        name_key: "cmd-operation-log",
+        menu_key: Some("menu-operation-log"),
+        glyph: None,
+        aliases: &["file-log", "operation-history"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Misc,
+        enabled: always,
+        checked: None,
+    },
     // ジョブ一覧（#2019）。Exclusive レーンの順番待ちは UI から見えないので、実行中・待機中を
     // 並べて個別に止められるようにする。既定キーは持たない（メニューとコマンドパレットから
     // 起動。`[keybindings]` で任意に割り当てられる）。

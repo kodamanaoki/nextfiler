@@ -231,6 +231,7 @@ impl FileOperationController {
             result,
             transfer_undo,
             transfer_report,
+            subjects,
         } = payload;
 
         // 結果データを専用の `AppMessage` バリアントで運ぶジョブ（`CompletionRoute::Dedicated`）は
@@ -458,6 +459,12 @@ impl FileOperationController {
         // 間に合う。Undo 文脈（pending）を読むので、それを消費する履歴の解決より前に置く。
         Self::retarget_rename_cursor(state, job_id, transfer_undo.as_ref());
 
+        // 永続操作ログ（#1449）の出どころ（通常 / 取り消し / やり直し）。Undo 文脈は次の
+        // `handle_completion` が取り除くので、その前に読む。
+        let log_origin = crate::presentation::components::operation_log::origin_of(
+            state.ui.undo.pending.get(&job_id),
+        );
+
         // Undo 履歴の解決（#541, #560）。前向き/Undo/Redo のスタック移動に加え、copy/move は
         // `transfer_undo`（実際に作られた宛先）から可逆なら Copy/Move レコードを、不可逆なら
         // Opaque を記録し、全操作の厳密逆順を保つ。
@@ -475,13 +482,18 @@ impl FileOperationController {
             Some(e) => Err(e),
             None => result.as_ref().map(|_| ()),
         };
-        state.ui.job_history.push(Self::completed_job_record(
-            job_id,
-            op_type,
-            label,
-            effective,
-            transfer_report.as_ref(),
-        ));
+        let completed =
+            Self::completed_job_record(job_id, op_type, label, effective, transfer_report.as_ref());
+        // 永続操作ログ（#1449）へ。セッション内履歴と同じ材料に、ジョブが宣言した対象と出どころを
+        // 足す。対象を宣言しないジョブ（読むだけのもの）は載せない。**記録点はここ 1 か所**
+        // （`tests/operation_log_record_point_test.rs`）。書き込みは専用スレッドで、ここは投函だけ。
+        if let Some(subjects) = subjects {
+            use crate::presentation::components::operation_log::{
+                entry_from, record_completed_job,
+            };
+            record_completed_job(entry_from(&completed, log_origin, subjects));
+        }
+        state.ui.job_history.push(completed);
         StatusUiController::update_status_bar(state);
 
         // 運ばれなかった項目の一覧（#1904）をこの後に出すなら、**同じことを言うモーダルを
@@ -2657,6 +2669,7 @@ mod tests {
             &mut state,
             HWND(std::ptr::null_mut()),
             CompletePayload {
+                subjects: None,
                 job_id,
                 op_type: crate::application::job_manager::file_op::CREATE_DIR,
                 result: Ok(()),
@@ -2717,6 +2730,7 @@ mod tests {
             &mut state,
             HWND(std::ptr::null_mut()),
             CompletePayload {
+                subjects: None,
                 job_id,
                 op_type: crate::application::job_manager::file_op::CREATE_DIR,
                 result: Err(AppError::Unknown("already exists".to_string().into())),
@@ -2755,6 +2769,7 @@ mod tests {
             &mut state,
             HWND(std::ptr::null_mut()),
             CompletePayload {
+                subjects: None,
                 job_id,
                 op_type: crate::application::job_manager::file_op::CREATE_DIR,
                 result: Ok(()),
@@ -2877,6 +2892,7 @@ mod tests {
                 state,
                 HWND(std::ptr::null_mut()),
                 CompletePayload {
+                    subjects: None,
                     job_id,
                     op_type: crate::application::job_manager::file_op::CREATE_DIR,
                     result: if succeeded {
@@ -5789,6 +5805,7 @@ mod tests {
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
                 virtual_trash_max_mb: None,
+                operation_log_max_entries: None,
             }),
             ..Default::default()
         };
@@ -6137,6 +6154,7 @@ mod tests {
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
                 virtual_trash_max_mb: None,
+                operation_log_max_entries: None,
             }),
             ..Default::default()
         };
@@ -6177,6 +6195,7 @@ mod tests {
                 timestamp_tolerance_secs: Some(0),
                 virtual_trash_days: None,
                 virtual_trash_max_mb: None,
+                operation_log_max_entries: None,
             }),
             ..Default::default()
         };
@@ -6361,6 +6380,7 @@ mod tests {
                 &mut state,
                 window,
                 CompletePayload {
+                    subjects: None,
                     job_id: crate::application::job_manager::JobId::from_raw(1),
                     op_type: *op_type,
                     result: Ok(()),
@@ -6428,6 +6448,7 @@ mod tests {
                 state,
                 HWND(std::ptr::null_mut()),
                 CompletePayload {
+                    subjects: None,
                     job_id: crate::application::job_manager::JobId::from_raw(raw),
                     op_type: crate::application::job_manager::file_op::COPY_ITEMS,
                     result: Ok(()),
@@ -6877,6 +6898,7 @@ mod tests {
             &mut state,
             window,
             CompletePayload {
+                subjects: None,
                 job_id: job1,
                 op_type: crate::application::job_manager::file_op::COPY_ITEMS,
                 result: Ok(()),
@@ -6972,6 +6994,7 @@ mod tests {
             &mut state,
             window,
             CompletePayload {
+                subjects: None,
                 job_id: job1,
                 op_type: crate::application::job_manager::file_op::COPY_ITEMS,
                 result: Ok(()),
@@ -7163,5 +7186,80 @@ mod tests {
             Some(&info("C:\\d\\b (2).txt")),
         );
         assert_eq!(after(&state).as_deref(), Some("z.txt"));
+    }
+
+    /// 永続操作ログ（#1449）の記録点は、対象を宣言したジョブの完了を 1 件だけ記録し、その
+    /// 出どころを **Undo 文脈が消費される前に**読む。
+    ///
+    /// 読み出しを `UndoController::handle_completion` の後ろへ動かすと、文脈は取り除かれた後で
+    /// 取り消し・やり直しがすべて「通常」と記録される（セルフレビュー medium）。走査テストは
+    /// 記録点の数しか見ないので、ここで中身を縛る。
+    #[test]
+    fn the_completion_records_one_entry_with_the_undo_origin() {
+        use crate::application::operation_log::{LogOrigin, OperationSubjects, SubjectItem};
+        use crate::presentation::components::operation_log::capture_records;
+        use crate::presentation::windows::window_state::undo_controller::{
+            HistoryEntry, JobHistoryContext, OperationRecord,
+        };
+
+        let (mut state, _, _) = setup_test_state();
+        let job_id = crate::application::job_manager::JobId::from_raw(4242);
+        state.ui.undo.pending.insert(
+            job_id,
+            JobHistoryContext::Undo(HistoryEntry::from(OperationRecord::Opaque {
+                op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
+            })),
+        );
+        let subjects = OperationSubjects::new(
+            [SubjectItem::of(
+                "a.txt",
+                std::path::Path::new("C:\\w\\a.txt"),
+            )],
+            None,
+        );
+        let recorded = capture_records(|| {
+            FileOperationController::handle_file_op_complete(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                CompletePayload {
+                    job_id,
+                    op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
+                    result: Ok(()),
+                    transfer_undo: None,
+                    transfer_report: None,
+                    subjects: Some(subjects),
+                },
+            );
+        });
+        assert_eq!(recorded.len(), 1, "対象を宣言した完了は 1 件だけ記録する");
+        assert_eq!(recorded[0].origin, LogOrigin::Undo);
+        assert_eq!(recorded[0].items[0].path, "C:\\w\\a.txt");
+        assert!(
+            !state.ui.undo.pending.contains_key(&job_id),
+            "前提: 完了処理が Undo 文脈を消費している（消費の前に読む意味がある）"
+        );
+    }
+
+    /// 対象を宣言しないジョブ（読むだけのもの）の完了は記録しない。
+    #[test]
+    fn a_completion_without_subjects_records_nothing() {
+        use crate::presentation::components::operation_log::capture_records;
+
+        let (mut state, _, _) = setup_test_state();
+        let recorded = capture_records(|| {
+            FileOperationController::handle_file_op_complete(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                CompletePayload {
+                    job_id: crate::application::job_manager::JobId::from_raw(4243),
+                    op_type: crate::application::job_manager::file_op::HASH_FILES,
+                    result: Ok(()),
+                    transfer_undo: None,
+                    transfer_report: None,
+                    subjects: None,
+                },
+            );
+        });
+        assert!(recorded.is_empty(), "{recorded:?}");
     }
 }
