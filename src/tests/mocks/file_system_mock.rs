@@ -40,6 +40,9 @@ pub struct MockFileSystem {
     pub exclusive_create_supported: Arc<Mutex<bool>>,
     /// 仮想ごみ箱（#1434）の対象だと宣言するか。既定は `false`（既定実装と同じ）。
     pub virtual_trash_supported: Arc<Mutex<bool>>,
+    /// `item_location`（#2714）の基準。`Some(base)` なら `base.sibling_from_fs_path(path)` を返す。
+    /// 既定は `None`（既定実装と同じ）。
+    pub item_location_base: Arc<Mutex<Option<crate::domain::virtual_path::VirtualPath>>>,
     /// ごみ箱へ送れないと宣言するパス（#1706）。既定は空＝全部送れる。
     ///
     /// **名前の形から自分で判定させない。** 判定そのものは実 FS
@@ -448,6 +451,7 @@ impl MockFileSystem {
             should_fail: Arc::new(Mutex::new(false)),
             permanent_delete_supported: Arc::new(Mutex::new(true)),
             virtual_trash_supported: Arc::new(Mutex::new(false)),
+            item_location_base: Arc::new(Mutex::new(None)),
             exclusive_create_supported: Arc::new(Mutex::new(true)),
             untrashable_paths: Arc::new(Mutex::new(Vec::new())),
             unknown_presence: Arc::new(Mutex::new(Vec::new())),
@@ -747,6 +751,11 @@ impl MockFileSystem {
         *self.virtual_trash_supported.lock().unwrap() = supported;
     }
 
+    /// `item_location`（#2714）が返す場所の基準を設定する。`base` の identity に境界パスを載せる。
+    pub fn set_item_location_base(&self, base: Option<crate::domain::virtual_path::VirtualPath>) {
+        *self.item_location_base.lock().unwrap() = base;
+    }
+
     /// 排他的な新規作成の対応可否を切り替える（#1391）。
     pub fn set_exclusive_create_support(&self, supported: bool) {
         *self.exclusive_create_supported.lock().unwrap() = supported;
@@ -881,6 +890,14 @@ impl MockFileSystem {
 }
 
 impl FileSystem for MockFileSystem {
+    fn item_location(&self, path: &Path) -> Option<crate::domain::virtual_path::VirtualPath> {
+        self.item_location_base
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|base| base.sibling_from_fs_path(path))
+    }
+
     fn list_directory(
         &self,
         path: &Path,

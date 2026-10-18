@@ -4080,3 +4080,17 @@ fn virtual_trash_location_rule_depends_on_drive_type() {
     assert_eq!(classify_location(r"\\?\unc\s\x"), PathLocation::Unc);
     assert_eq!(classify_location(r"\\?\C:\x"), PathLocation::Drive('C'));
 }
+
+/// ローカルの `item_location` は境界パスをそのまま物理パスにする（UNC も同じ）。
+#[test]
+fn item_location_matches_resolver_identity() {
+    let fs = LocalFileSystem::new();
+    for p in [r"C:\x\a.txt", r"\\srv\share\a.txt"] {
+        assert_eq!(
+            fs.item_location(Path::new(p)),
+            Some(crate::domain::virtual_path::VirtualPath::Physical(
+                PathBuf::from(p)
+            ))
+        );
+    }
+}

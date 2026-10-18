@@ -86,10 +86,11 @@ pub(super) fn trash_into_virtual(
     purge_expired(policy, std::time::SystemTime::now());
 
     // 3. 退避単位の器とマニフェスト。
-    let (entry, items) = match prepare_entry(policy, fs.as_ref(), paths, names) {
+    let (entry, mut manifest) = match prepare_entry(policy, fs.as_ref(), paths, names) {
         Ok(v) => v,
         Err(e) => return (none, Err(e)),
     };
+    let items = manifest.items.clone();
 
     // 4. 移動。出所 FS の項目を、親ごとの番号フォルダーへ。
     let sources: Vec<TransferSource> = paths
@@ -123,6 +124,7 @@ pub(super) fn trash_into_virtual(
     ctx.transfer_report.borrow_mut().take();
 
     let mut outcome = VirtualTrashOutcome::default();
+    let mut partial_marked = false;
     if let Some(info) = info {
         for (src, dest) in &info.items {
             if info.is_source_retained(fs.as_ref(), src) {
@@ -144,6 +146,10 @@ pub(super) fn trash_into_virtual(
                         dest.display()
                     );
                     outcome.partial = true;
+                    if let Some(i) = paths.iter().position(|p| same_path(p, src)) {
+                        manifest.items[i].partial = true;
+                        partial_marked = true;
+                    }
                 } else {
                     discard_local(policy, std::slice::from_ref(dest));
                 }
@@ -158,6 +164,13 @@ pub(super) fn trash_into_virtual(
                     src.display()
                 ),
             }
+        }
+    }
+    if partial_marked {
+        // 出所の削除が途中で止まったフォルダーを manifest に残す（#2714）。復元画面が
+        // 「配下の一部は消えている」と示せるように。失敗は削除を止めない。
+        if let Err(e) = write_manifest(policy, &entry, &manifest) {
+            log::warn!("仮想ごみ箱: manifest の書き直しに失敗: {e}");
         }
     }
     if outcome.trashed.is_empty() && !outcome.partial {
@@ -224,14 +237,14 @@ fn is_descendable(file_type: FileType, attributes: u32) -> bool {
     file_type == FileType::Directory && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
 }
 
-/// 退避単位の器を作り、マニフェストを書く。戻り値は器のパスと項目ごとのマニフェスト行
-/// （`paths` と同順）。
+/// 退避単位の器を作り、マニフェストを書く。戻り値は器のパスと書いたマニフェスト
+/// （`items` は `paths` と同順）。
 fn prepare_entry(
     policy: &VirtualTrashPolicy,
     fs: &dyn FileSystem,
     paths: &[PathBuf],
     names: &[String],
-) -> Result<(PathBuf, Vec<ManifestItem>), AppError> {
+) -> Result<(PathBuf, Manifest), AppError> {
     let local = policy.local_fs.as_writable().ok_or(AppError::Unsupported)?;
     if !policy.local_fs.exists(&policy.root) {
         let (parent, name) = split_child(&policy.root);
@@ -262,6 +275,9 @@ fn prepare_entry(
                 group: group as u32,
                 original: path.to_string_lossy().into_owned(),
                 name: name.clone(),
+                // 再起動後に元の FS を引き当てる正規ロケーション（#2714）。
+                location: fs.item_location(path).map(|v| v.to_canonical_url()),
+                partial: false,
             }
         })
         .collect();
@@ -274,12 +290,23 @@ fn prepare_entry(
             .and_then(|p| fs.filesystem_location(p))
             .map(|l| l.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        items: items.clone(),
+        items,
     };
+    write_manifest(policy, &entry, &manifest)?;
+    Ok((entry, manifest))
+}
+
+/// `entry` の `manifest.toml` を（上書きで）書く。
+fn write_manifest(
+    policy: &VirtualTrashPolicy,
+    entry: &Path,
+    manifest: &Manifest,
+) -> Result<(), AppError> {
+    let local = policy.local_fs.as_writable().ok_or(AppError::Unsupported)?;
     let text = manifest.to_toml()?;
     let mut w = local.open_write(&entry.join(MANIFEST_FILE), None, None, None)?;
     std::io::Write::write_all(&mut w, text.as_bytes())?;
-    Ok((entry, items))
+    Ok(())
 }
 
 /// 保持期限を過ぎた退避単位を恒久削除する。失敗はログだけ。
@@ -418,6 +445,13 @@ impl FileJob for RestoreVirtualTrashJob {
             ctx.transfer_report.borrow_mut().take();
             let mut landed: Vec<PathBuf> = Vec::new();
             if let Some(info) = ctx.transfer_undo.borrow_mut().take() {
+                // 宛先を変えた証拠はコピーの実績から取る。転送の実績では着地が `items`（上書き・
+                // 結合の着地は `overwritten` にも載る）、途中失敗で書いた分が `changed_any` に
+                // 分かれている（#2633）ので、3 つの和で見る。下の `restored` は「退避側を消して
+                // よいか」の判定で、実変更の有無とは別——上書き・結合だけの回を実変更なしと
+                // すると、履歴文脈なしの戻し（復元画面, #2714）で `Opaque` が積まれず、直後の
+                // `Z` が一つ前の操作へ進む。
+                changed_any |= !info.items.is_empty() || info.changed_any;
                 // 既存物へ着地した項目（上書き・結合）は「戻した」と言えない——利用者の物と
                 // 混ざっている。退避先も消さずに残す。
                 //
@@ -468,9 +502,6 @@ impl FileJob for RestoreVirtualTrashJob {
 /// 戻し終えて空になった退避単位を片付ける。番号フォルダーが全部空なら器ごと消す
 /// （残るのはマニフェストだけ）。1 件でも残っていれば触らない。
 fn remove_emptied_entries(local_fs: &Arc<dyn FileSystem>, restored: &[(PathBuf, PathBuf)]) {
-    let Some(local) = local_fs.as_writable() else {
-        return;
-    };
     let mut entries: Vec<PathBuf> = Vec::new();
     for (_, trash) in restored {
         if let Some(entry) = trash.parent().and_then(Path::parent)
@@ -479,10 +510,18 @@ fn remove_emptied_entries(local_fs: &Arc<dyn FileSystem>, restored: &[(PathBuf, 
             entries.push(entry.to_path_buf());
         }
     }
+    remove_empty_entry_dirs(local_fs, &entries);
+}
+
+/// `entries`（退避単位のフォルダー）のうち、実体が残っていないものを消す。
+fn remove_empty_entry_dirs(local_fs: &Arc<dyn FileSystem>, entries: &[PathBuf]) {
+    let Some(local) = local_fs.as_writable() else {
+        return;
+    };
     for entry in entries {
-        if entry_is_empty(local_fs.as_ref(), &entry)
+        if entry_is_empty(local_fs.as_ref(), entry)
             && let Err(e) =
-                local.delete_items_permanently(std::slice::from_ref(&entry), None, None, None, None)
+                local.delete_items_permanently(std::slice::from_ref(entry), None, None, None, None)
         {
             log::warn!(
                 "仮想ごみ箱: 空の退避単位を消せない: {}: {e}",
@@ -490,6 +529,113 @@ fn remove_emptied_entries(local_fs: &Arc<dyn FileSystem>, restored: &[(PathBuf, 
             );
         }
     }
+}
+
+/// 仮想ごみ箱の退避を完全に削除するジョブ（#2714 の復元画面。「完全に削除」「すべて空にする」）。
+///
+/// `targets` は退避単位の中の項目（`<entry>\<group>\<name>`）か退避単位のフォルダー。
+/// **何かを消す前に全件を検査し**（[`is_discardable`]）、1 件でも外れれば何も消さずに失敗する
+/// ——画面の選択や manifest が壊れていても、退避フォルダーの外と、退避フォルダーに利用者が
+/// 置いた物を消さないため。消したあとで空になった退避単位（マニフェストだけが残る器）も片付ける。
+pub struct DiscardVirtualTrashJob {
+    pub root: PathBuf,
+    pub local_fs: Arc<dyn FileSystem>,
+    pub targets: Vec<PathBuf>,
+    pub hwnd: Option<isize>,
+}
+
+impl FileJob for DiscardVirtualTrashJob {
+    fn op_type(&self) -> usize {
+        file_op::DISCARD_VIRTUAL_TRASH
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        use crate::domain::virtual_trash::parse_entry_time;
+        // 1. 全件の検査。
+        if let Some(bad) = self.targets.iter().find(|t| !is_discardable(&self.root, t)) {
+            return Err(AppError::InvalidPath(
+                bad.to_string_lossy().into_owned().into(),
+            ));
+        }
+        let local = self.local_fs.as_writable().ok_or(AppError::Unsupported)?;
+
+        // 2. 恒久削除。
+        let result = local.delete_items_permanently(
+            &self.targets,
+            None,
+            self.hwnd,
+            None,
+            Some(ctx.cancellation_token),
+        );
+        let changed_any = self.targets.iter().any(|t| !self.local_fs.exists(t));
+
+        // 3. 空になった退避単位。退避単位の直下より深い target の、退避単位だけを見る。
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for t in &self.targets {
+            if let Some(entry) = entry_of(&self.root, t)
+                && entry != *t
+                && entry
+                    .file_name()
+                    .is_some_and(|n| parse_entry_time(&n.to_string_lossy()).is_some())
+                && !entries.contains(&entry)
+            {
+                entries.push(entry);
+            }
+        }
+        remove_empty_entry_dirs(&self.local_fs, &entries);
+
+        *ctx.transfer_undo.borrow_mut() = Some(super::TransferUndoInfo {
+            changed_any,
+            ..Default::default()
+        });
+        result
+    }
+}
+
+/// `target` を [`DiscardVirtualTrashJob`] が消してよいか。`root` の真の配下で、`root` から先の
+/// 要素がすべて実名（`.` `..` `:` 区切りを含まない。[`is_plain_child_name`]）で、`root` 直下の
+/// 要素が退避単位の形の名前のときだけ真。
+///
+/// `is_under_root` は文字列の前方一致なので、`<root>\<entry>\0\..\..\X` を通してしまう——
+/// 恒久削除は `..` を解決して `root` の外を消す。退避単位の形でない直下の物は利用者が置いた物で、
+/// 一覧にも片付けにも出さない約束（`virtual_trash_catalog`）。
+///
+/// [`is_plain_child_name`]: crate::domain::fs_boundary_path::is_plain_child_name
+fn is_discardable(root: &Path, target: &Path) -> bool {
+    use crate::domain::fs_boundary_path::is_plain_child_name;
+    use crate::domain::virtual_trash::{is_under_root, parse_entry_time};
+    if !is_under_root(target, root) {
+        return false;
+    }
+    let root_len = root
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .chars()
+        .count();
+    let rest: String = target
+        .to_string_lossy()
+        .replace('/', "\\")
+        .chars()
+        .skip(root_len)
+        .collect();
+    let segments: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
+    segments
+        .first()
+        .is_some_and(|entry| parse_entry_time(entry).is_some())
+        && segments.iter().all(|s| is_plain_child_name(s))
+}
+
+/// `target`（`root` の配下）が属する退避単位のフォルダー。`root` 直下の最初の要素。
+fn entry_of(root: &Path, target: &Path) -> Option<PathBuf> {
+    const BACKSLASH: char = '\\';
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\");
+    let root_s = norm(root);
+    let target_s = norm(target);
+    let root_len = root_s.trim_end_matches(BACKSLASH).chars().count();
+    let rest: String = target_s.chars().skip(root_len).collect();
+    let first = rest.split(BACKSLASH).find(|c| !c.is_empty())?;
+    Some(root.join(first))
 }
 
 /// 退避単位にマニフェスト以外の実体が残っていないか（番号フォルダーはすべて空）。

@@ -1213,3 +1213,44 @@ async fn s3_declares_exclusive_create() {
     let fs = fs_for(&server);
     assert!(fs.supports_exclusive_create());
 }
+
+/// `item_location` を `s3_filesystem::endpoint_profile` に通すと、クライアントを作った identity
+/// （host / port / アクセスキー ID / secure）と一致する。`S3SchemeProvider::resolve` が引くキーと
+/// 同じ。https と http の両方。
+#[test]
+fn item_location_matches_resolver_identity() {
+    use crate::infrastructure::s3_filesystem::endpoint_profile;
+    for secure in [false, true] {
+        let client = S3Client::new(
+            S3Endpoint {
+                host: "s3.example.com".to_string(),
+                port: 9000,
+                secure,
+                path_style: true,
+            },
+            SigningCredentials {
+                access_key_id: "AKIAEXAMPLE".to_string(),
+                secret_access_key: "secret".to_string(),
+                region: "us-east-1".to_string(),
+            },
+        )
+        .unwrap();
+        let fs = S3FileSystem::new(Arc::new(client), "label".to_string());
+        let loc = fs.item_location(Path::new("/bucket/dir/a.txt")).unwrap();
+        let VirtualPath::S3 {
+            host,
+            port,
+            user,
+            path,
+            secure: loc_secure,
+        } = loc
+        else {
+            panic!("S3 は VirtualPath::S3");
+        };
+        assert_eq!(
+            endpoint_profile(&host, port, &user, loc_secure),
+            endpoint_profile("s3.example.com", 9000, "AKIAEXAMPLE", secure)
+        );
+        assert_eq!(path, "/bucket/dir/a.txt");
+    }
+}

@@ -395,6 +395,21 @@ pub struct JobContext<'a> {
 グループの先頭で退避を処理し、失敗なら `?` で抜ける——実績は抜ける前に書く規約のとおり。
 恒久削除（`permanent`）には効かない。
 
+#### manifest・一覧・完全削除・復元画面からの戻し（#2714）
+
+- **manifest の元の場所** — 各項目に `location`（`FileSystem::item_location` が返す正規 URL。再起動後も
+  同じ FS へ解決できる。Local / SFTP・FTP / WebDAV / S3 が実装）と `partial`（出所の削除が途中で止まった
+  フォルダー。退避後に manifest を書き直す）を書く。これらの無い旧形式は、`restore_target` が
+  ローカルの絶対パスだけ補い、それ以外は戻し先なし（戻せない）になる。
+- **一覧** — `application::virtual_trash_catalog::list_entries` が退避ルート直下の**退避単位の形の名前だけ**
+  を新しい順に読む（利用者が置いた物は出さない）。実体の残る項目だけを返し、読めない manifest の単位は
+  `unreadable` にする。
+- **完全削除** — `DiscardVirtualTrashJob`（`file_op::DISCARD_VIRTUAL_TRASH`）。対象がルート外・ルート自身
+  でないかを**先に全件検査し、1 件でも違反があれば何も消さない**。消した結果、空になった退避単位は
+  片付ける。
+- **復元画面の戻し** — 既存の `RestoreVirtualTrashJob` を**退避単位ごとに 1 本**投入する。元の FS は
+  manifest の場所からアクティブペインのナビゲーターで引き当て、引き当てられない単位は投入しない。
+
 **退避するのは利用者が削除として選んだ操作だけ**である。`DeleteJob` の `virtual_trash` は
 既定で `None` で、方針を載せるのは `JobManager::request_delete_items_to_virtual_trash` だけ——
 呼ぶのは一覧・ツリーの削除（`FileOperationController::submit_delete` に `virtual_trash = true` を

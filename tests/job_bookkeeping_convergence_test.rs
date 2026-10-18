@@ -217,6 +217,9 @@ fn every_job_submission_path_sets_an_operation_label() {
         (OPERATIONS, "handle_external_drop"),
         (OPERATIONS, "submit_clipboard_paste"),
         (OPERATIONS, "submit_virtual_move_delete"),
+        // 仮想ごみ箱の復元画面（#2714）の［元に戻す］と［完全に削除］［すべて空にする］。
+        (OPERATIONS, "submit_virtual_trash_restore"),
+        (OPERATIONS, "submit_virtual_trash_discard"),
         // 登録フォルダーへの転送の投入は、一覧ダイアログとカスケード宛先メニュー（#1359）の
         // 共通部へ移った。
         (OPERATIONS, "finish_registered_transfer"),

@@ -29,6 +29,7 @@ use crate::domain::file_system::{
     NameEquivalence, ProgressInfo, TransferDest, TrashedItem, WritableFileSystem,
     exists_from_lookup,
 };
+use crate::domain::virtual_path::VirtualPath;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -83,6 +84,31 @@ fn is_cancelled(token: Option<&AtomicBool>) -> bool {
 // ─── FileSystem トレイト実装 ───────────────────────────────────────────────
 
 impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
+    /// プロファイルの scheme から SFTP / FTP(S) の `VirtualPath` を組む（#2714）。既定ポートと
+    /// scheme は各ホルダーの `endpoint_profile` と対（`VirtualPath` → profile の逆写像）。
+    fn item_location(&self, path: &Path) -> Option<VirtualPath> {
+        let profile = self.pool.profile();
+        let port = profile.port;
+        let user = profile.username.clone().unwrap_or_default();
+        let path = path.to_string_lossy().into_owned();
+        match profile.scheme.as_str() {
+            "sftp" => Some(VirtualPath::Sftp {
+                host: profile.host.clone(),
+                port: port.unwrap_or(crate::infrastructure::sftp_filesystem::SFTP_DEFAULT_PORT),
+                user,
+                path,
+            }),
+            scheme @ ("ftp" | "ftps") => Some(VirtualPath::Ftp {
+                host: profile.host.clone(),
+                port: port.unwrap_or(crate::infrastructure::ftp_filesystem::FTP_DEFAULT_PORT),
+                user,
+                path,
+                secure: scheme == "ftps",
+            }),
+            _ => None,
+        }
+    }
+
     fn list_directory(
         &self,
         path: &Path,
@@ -447,6 +473,84 @@ mod tests {
             profile(),
             None,
         ))
+    }
+
+    /// SFTP / FTP / FTPS の `item_location` は、各ホルダーの `endpoint_profile` に通すと FS 構築に
+    /// 使った profile と一致する（再起動後に同じ接続先へ解決できる identity）。ポート未指定は
+    /// 各プロトコルの既定へ、未対応 scheme は `None`。
+    #[test]
+    fn item_location_matches_resolver_identity() {
+        use crate::infrastructure::{ftp_filesystem, sftp_filesystem};
+        let fs_of = |p: crate::domain::connection_profile::ConnectionProfile| {
+            ConnectionFileSystem::new(ConnectionPool::new(
+                MockConnectionProvider::new(MockRemote::with_dirs(&["/"])),
+                p,
+                None,
+            ))
+        };
+
+        let sftp = sftp_filesystem::endpoint_profile("h", 2222, "alice");
+        let loc = fs_of(sftp.clone())
+            .item_location(Path::new("/home/alice/a.txt"))
+            .unwrap();
+        let VirtualPath::Sftp {
+            host,
+            port,
+            user,
+            path,
+        } = loc
+        else {
+            panic!("sftp は VirtualPath::Sftp");
+        };
+        assert_eq!(sftp_filesystem::endpoint_profile(&host, port, &user), sftp);
+        assert_eq!(path, "/home/alice/a.txt");
+
+        for secure in [false, true] {
+            let ftp = ftp_filesystem::endpoint_profile("h", 2121, "bob", secure);
+            let loc = fs_of(ftp.clone())
+                .item_location(Path::new("/pub/a.txt"))
+                .unwrap();
+            let VirtualPath::Ftp {
+                host,
+                port,
+                user,
+                path,
+                secure: loc_secure,
+            } = loc
+            else {
+                panic!("ftp/ftps は VirtualPath::Ftp");
+            };
+            assert_eq!(loc_secure, secure);
+            assert_eq!(
+                ftp_filesystem::endpoint_profile(&host, port, &user, loc_secure),
+                ftp
+            );
+            assert_eq!(path, "/pub/a.txt");
+        }
+
+        // ポート未指定の profile は各プロトコルの既定ポート。
+        let mut no_port = sftp_filesystem::endpoint_profile("h", 1, "");
+        no_port.port = None;
+        assert!(matches!(
+            fs_of(no_port.clone()).item_location(Path::new("/x")),
+            Some(VirtualPath::Sftp { port: 22, ref user, .. }) if user.is_empty()
+        ));
+        let mut ftp_no_port = ftp_filesystem::endpoint_profile("h", 1, "u", true);
+        ftp_no_port.port = None;
+        assert!(matches!(
+            fs_of(ftp_no_port).item_location(Path::new("/x")),
+            Some(VirtualPath::Ftp {
+                port: 21,
+                secure: true,
+                ..
+            })
+        ));
+
+        // 未対応 scheme（テスト用の "mock"）は場所を表さない。
+        assert_eq!(
+            fs_with(MockRemote::with_dirs(&["/"])).item_location(Path::new("/x")),
+            None
+        );
     }
 
     #[test]

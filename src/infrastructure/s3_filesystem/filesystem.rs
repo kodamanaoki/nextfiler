@@ -35,6 +35,7 @@ use crate::domain::file_system::{
     WritableFileSystem, exists_from_lookup, split_transfer_result,
 };
 use crate::domain::job_ui::{ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide};
+use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::s3_filesystem::client::S3Client;
 use crate::infrastructure::s3_filesystem::path::{
@@ -483,6 +484,19 @@ fn sort_items(items: &mut [FileItem]) {
 // ─── FileSystem トレイト実装 ───────────────────────────────────────────────
 
 impl FileSystem for S3FileSystem {
+    /// エンドポイント identity とアクセスキー ID に `/バケット/キー` を載せる（#2714）。
+    /// `S3SchemeProvider::resolve` が `(host, port, user, secure)` で同じ FS を引く。
+    fn item_location(&self, path: &Path) -> Option<VirtualPath> {
+        let endpoint = self.client.endpoint();
+        Some(VirtualPath::S3 {
+            host: endpoint.host.clone(),
+            port: endpoint.port,
+            user: self.client.access_key_id().to_string(),
+            path: path.to_string_lossy().into_owned(),
+            secure: endpoint.secure,
+        })
+    }
+
     fn list_directory(
         &self,
         path: &Path,

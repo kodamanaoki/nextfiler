@@ -265,6 +265,10 @@ pub mod file_op {
         /// テキストファイルの文字コード・改行コードを変換して書き換えるジョブ（#1369）。サイズと
         /// 更新日時が変わり、`.bak` が増えうるので再列挙する（`Generic`）。
         CONVERT_TEXT => Generic;
+        /// 仮想ごみ箱（#1434）の退避を完全に削除する（#2714 の復元画面）。退避フォルダーは
+        /// 利用者の実体ではないので取り消し履歴に積まない。退避フォルダーを一覧で開いている
+        /// こともあるので再列挙する（`Generic`）。
+        DISCARD_VIRTUAL_TRASH => Generic;
     }
 }
 
@@ -1738,6 +1742,29 @@ impl JobManager {
                 fs,
                 local_fs,
                 shell_paths,
+                hwnd: hwnd.map(|h| h.0),
+            })),
+        )
+    }
+
+    /// 仮想ごみ箱の退避を完全に削除するジョブを投入する（#2714）。`targets` は退避単位の中の項目
+    /// または退避単位のフォルダー。`root` の外を含むと、ジョブは何も消さずに失敗する。空なら
+    /// 投入せず `None`。
+    pub fn request_discard_virtual_trash(
+        &self,
+        targets: Vec<PathBuf>,
+        root: PathBuf,
+        local_fs: Arc<dyn FileSystem>,
+        hwnd: Option<WindowHandle>,
+    ) -> Option<JobId> {
+        if targets.is_empty() {
+            return None;
+        }
+        Some(
+            self.submit(Box::new(virtual_trash_jobs::DiscardVirtualTrashJob {
+                root,
+                local_fs,
+                targets,
                 hwnd: hwnd.map(|h| h.0),
             })),
         )
