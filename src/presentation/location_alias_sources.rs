@@ -2,7 +2,7 @@
 //!
 //! 規則は [`location_alias`](crate::application::location_alias) が持ち、ここは
 //! 登録フォルダー・既知フォルダー・ボリューム列挙を [`AliasSources`] の形で渡すだけ。
-//! アドレス欄・移動先ダイアログの確定と、パス補完の親の解決が同じものを使う。
+//! アドレス欄・移動先ダイアログ・宛先ダイアログ（#2706）の確定と、パス補完の親の解決が同じものを使う。
 
 use crate::application::location_alias::{AliasSources, BuiltinFolder, Volume};
 use crate::domain::config::RegisteredFolder;

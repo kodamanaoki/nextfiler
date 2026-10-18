@@ -6336,6 +6336,148 @@ fn a_two_pane_copy_asks_for_the_destination_when_opted_in() {
     assert_eq!(dest, std::path::PathBuf::from("C:\\other_dir"));
 }
 
+/// 登録フォルダー `C:\p` に別名 `proj` を付ける（#2706 の宛先ダイアログのテスト用）。
+fn register_proj_alias(setup: &TestSetup) {
+    let folders = &setup.state.services.registered_folder_manager;
+    folders.add("C:\\p".to_string());
+    folders
+        .set_alias(0, Some("proj".to_string()))
+        .expect("proj は別名にできる綴り");
+}
+
+/// コピーの宛先にフォルダーエイリアスを打つと、**展開した場所へ**運ぶ（#2706）。展開しなければ
+/// `/proj\sub` はルート相対の `\proj\sub` として FS へ届く。前後の空白は展開にだけ落とす。
+#[test]
+fn a_transfer_destination_expands_a_folder_alias() {
+    use crate::application::job_manager::file_op;
+    use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    crate::tests::i18n::init_i18n();
+    let mut setup = TestSetup::new();
+    let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
+    register_proj_alias(&setup);
+    write_confirmations(&setup, "ask_transfer_destination = true\n");
+    dialogs.push_transfer_dest_result(Some((" /proj\\sub ".to_string(), None)));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+    });
+
+    assert!(
+        setup.state.ui.processing_tasks_count > 0,
+        "展開できる宛先なのに転送を投入していない: {:?}",
+        dialogs.error_calls.lock().unwrap()
+    );
+    notifier.wait_for_completion(file_op::COPY_ITEMS);
+    let dest = setup
+        .fs
+        .get_calls()
+        .into_iter()
+        .find_map(|c| match c {
+            CallLog::CopyItems(_, dest) => Some(dest),
+            _ => None,
+        })
+        .expect("コピーが FS へ届くべき");
+    assert_eq!(dest, std::path::PathBuf::from("C:\\p\\sub"));
+}
+
+/// 一致しないエイリアスの形（`/nosuch`）は**投入せずに知らせる**（#2706）。移動先（Goto）は
+/// ルート相対へ落とすが、宛先では転送ジョブが無い宛先を親ごと作るので、カレントドライブの
+/// ルートに `nosuch` が黙って作られる。
+#[test]
+fn an_unmatched_alias_destination_is_refused_without_submitting() {
+    use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    crate::tests::i18n::init_i18n();
+    let mut setup = TestSetup::new();
+    let (dialogs, _notifier) = setup_for_transfer_capturing(&mut setup);
+    register_proj_alias(&setup);
+    write_confirmations(&setup, "ask_transfer_destination = true\n");
+    dialogs.push_transfer_dest_result(Some(("/nosuch\\sub".to_string(), None)));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_transfer_paths(s, w, false, TransferPlacement::Flat)
+    });
+
+    assert_eq!(
+        setup.state.ui.processing_tasks_count, 0,
+        "一致しないエイリアスの宛先へ転送を投入した"
+    );
+    let errors = dialogs.error_calls.lock().unwrap().clone();
+    assert!(
+        errors.iter().any(|(_, message)| message.contains("nosuch")),
+        "エイリアス名を添えて知らせるべき: {errors:?}"
+    );
+}
+
+/// リンク作成の宛先もエイリアスを展開する（#2706）。4 入口のうちコピー / 移動と別の確定経路。
+#[test]
+fn a_link_destination_expands_a_folder_alias() {
+    use crate::application::job_manager::file_op;
+    use crate::domain::link::LinkMode;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    crate::tests::i18n::init_i18n();
+    let mut setup = TestSetup::new();
+    let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
+    register_proj_alias(&setup);
+    dialogs.push_create_link_result(Some(("/proj".to_string(), LinkMode::HardOrJunction)));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_create_links(s, w)
+    });
+
+    notifier.wait_for_completion(file_op::CREATE_LINKS);
+    let dir = setup
+        .fs
+        .get_calls()
+        .into_iter()
+        .find_map(|c| match c {
+            CallLog::CreateLink(dir, ..) => Some(dir),
+            _ => None,
+        })
+        .expect("リンク作成が FS へ届くべき");
+    assert_eq!(dir, std::path::PathBuf::from("C:\\p"));
+}
+
+/// 書庫の中から取り出す先（部分展開, `open_partial_extract`）もエイリアスを展開する（#2706）。
+/// 4 入口のうち最後の確定経路で、展開しなければ `\proj\out` へ書く。
+#[test]
+fn a_partial_extract_destination_expands_a_folder_alias() {
+    use crate::application::job_manager::file_op;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    crate::tests::i18n::init_i18n();
+    let mut setup = TestSetup::new();
+    let (dialogs, notifier) = setup_for_transfer_capturing(&mut setup);
+    register_proj_alias(&setup);
+    open_an_archive_in_the_active_pane(&mut setup);
+    dialogs.push_input_result(Some("/proj\\out".to_string()));
+
+    with_modal_pump(&mut setup.state, |s, w| {
+        FileOperationController::handle_extract_paths(s, w)
+    });
+
+    assert!(
+        setup.state.ui.processing_tasks_count > 0,
+        "展開できる宛先なのに取り出しを投入していない: {:?}",
+        dialogs.error_calls.lock().unwrap()
+    );
+    notifier.wait_for_completion(file_op::COPY_ITEMS);
+    let dest = setup
+        .fs
+        .get_calls()
+        .into_iter()
+        .find_map(|c| match c {
+            CallLog::CopyItems(_, dest) => Some(dest),
+            _ => None,
+        })
+        .expect("取り出しがコピーとして FS へ届くべき");
+    assert_eq!(dest, std::path::PathBuf::from("C:\\p\\out"));
+}
+
 // ---------------------------------------------------------------------------------------------
 // リンク作成（#1342）
 // ---------------------------------------------------------------------------------------------

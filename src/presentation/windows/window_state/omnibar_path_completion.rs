@@ -35,8 +35,8 @@ use crate::presentation::components::path_completion::{
 ///
 /// 例外はフォルダーエイリアス（#1461）で、`location_aliases` が真のときだけエイリアスの親
 /// （`/proj\`・`~\`）を展開した先を列挙する。真にするのは**確定でもエイリアスを展開する入口**
-/// （アドレスバー・移動先ダイアログ）だけ——展開しない宛先ダイアログで補完だけ展開すると、
-/// 候補の場所と確定で開く場所が食い違う。
+/// （アドレスバー・移動先ダイアログ・宛先ダイアログ、#2706）だけ——確定で展開しない入口で
+/// 補完だけ展開すると、候補の場所と確定で開く場所が食い違う。
 pub(super) fn request_completion_listing(
     state: &mut WindowState,
     parent_text: &str,

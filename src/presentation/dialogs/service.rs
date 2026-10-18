@@ -79,6 +79,10 @@ pub trait DialogService: Send + Sync {
     /// フォルダーの場所を打たせる入力ダイアログ（部分展開の展開先など）。[`show_input_dialog`]
     /// と同じダイアログに、サブフォルダーの補完（#2317）を付けて開く。
     ///
+    /// 補完はフォルダーエイリアスの親も展開する（#2706）。**確定の値も
+    /// `dest_location_or_warn`（エイリアス展開）に通す呼び出し元だけが使うこと**——通さずに
+    /// 使うと、候補に出た場所と確定で書く場所が食い違う（#1461）。
+    ///
     /// 名前を打たせる用途（リネーム・複製名・タブ名）と入口を分けるのは、補完を場所の入力にだけ
     /// 載せるため。既定の実装は補完の無い [`show_input_dialog`] へ委ねる（テスト用の実装は
     /// 補完を持たないので、記録も同じ入口に集まる）。
@@ -613,7 +617,9 @@ impl DialogService for WindowsDialogService {
             history_manager,
             registered_folder_manager,
         )
-        .with_path_completion(parent);
+        .with_path_completion(parent)
+        // 確定でもエイリアスを展開する宛先ダイアログなので、補完もそろえる（#2706）。
+        .with_location_aliases();
         dialog.show(title, initial_value, history, h_font)
     }
 
@@ -714,7 +720,9 @@ impl DialogService for WindowsDialogService {
             history_manager,
             registered_folder_manager,
         )
-        .with_path_completion(parent);
+        .with_path_completion(parent)
+        // 確定でもエイリアスを展開する宛先ダイアログなので、補完もそろえる（#2706）。
+        .with_location_aliases();
         dialog.show_extract(title, initial_value, initially_checked, history, h_font)
     }
 
@@ -742,7 +750,9 @@ impl DialogService for WindowsDialogService {
             history_manager,
             registered_folder_manager,
         )
-        .with_path_completion(parent);
+        .with_path_completion(parent)
+        // 確定でもエイリアスを展開する宛先ダイアログなので、補完もそろえる（#2706）。
+        .with_location_aliases();
         dialog.show_transfer_dest(
             title,
             initial_value,
@@ -773,7 +783,9 @@ impl DialogService for WindowsDialogService {
             history_manager,
             registered_folder_manager,
         )
-        .with_path_completion(parent);
+        .with_path_completion(parent)
+        // 確定でもエイリアスを展開する宛先ダイアログなので、補完もそろえる（#2706）。
+        .with_location_aliases();
         dialog.show_create_link(title, initial_value, initial_mode, history, h_font)
     }
 
