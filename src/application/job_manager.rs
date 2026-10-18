@@ -2193,6 +2193,8 @@ impl JobManager {
     ///
     /// `timestamp_tolerance`（#1485）は呼び出し側が設定から解いて渡す。ジョブ側で設定を読み
     /// 直さないのは、走査の途中で設定が変わると同じ 1 回の比較に 2 つの世代が混ざるため。
+    ///
+    /// `compare_content`（#1383）が真なら、同サイズのファイル組の内容まで読んで比べる。
     pub fn request_sync_scan(
         &self,
         source_root: crate::domain::virtual_path::VirtualPath,
@@ -2201,6 +2203,7 @@ impl JobManager {
         target_fs: Arc<dyn FileSystem>,
         collected: Arc<std::sync::Mutex<crate::application::folder_sync::SyncScan>>,
         timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
+        compare_content: bool,
     ) -> JobId {
         self.submit(Box::new(SyncScanJob {
             source_root,
@@ -2209,6 +2212,7 @@ impl JobManager {
             target_fs,
             collected,
             timestamp_tolerance,
+            compare_content,
         }))
     }
 

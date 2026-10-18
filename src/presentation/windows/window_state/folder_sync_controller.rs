@@ -175,6 +175,8 @@ impl FolderSyncController {
                 target_fs,
                 collected,
                 tolerance,
+                // 内容比較の配線は #1383 の後続（M3）。
+                false,
             );
             submitted = Some(id);
             Some(id)
