@@ -976,6 +976,16 @@ impl AppConfig {
             .and_then(|c| c.paste_name_format.as_deref())
     }
 
+    /// クリップボード履歴（#1433）の保持世代数。未設定は既定 15、`0` は記録しない、上限 100。
+    pub fn clipboard_history_size(&self) -> usize {
+        self.file_operations
+            .as_ref()
+            .and_then(|c| c.clipboard_history_size)
+            .map_or(DEFAULT_CLIPBOARD_HISTORY_SIZE, |n| {
+                (n as usize).min(MAX_CLIPBOARD_HISTORY_SIZE)
+            })
+    }
+
     /// 集中複写 / 集中移動で所在を名前へ畳むときの区切り文字（#1479）。
     ///
     /// **反する綴りはすべて既定へ落ちる**——空・2 文字以上・ファイル名に使えない 1 文字
@@ -3313,7 +3323,18 @@ pub struct FileOperationsConfig {
     /// 書式が不正・ファイル名に使えない結果になる場合の既定への倒しは `smart_paste` が持つ。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paste_name_format: Option<String>,
+    /// クリップボード履歴（#1433）に残す世代数。`None`/未設定は既定 15、`0` は記録しない。
+    /// 読み出し時に上限 100 へクランプする。
+    ///
+    /// 解釈は [`AppConfig::clipboard_history_size`] が 1 か所で持つ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_history_size: Option<u32>,
 }
+
+/// クリップボード履歴（#1433）の保持世代数の既定。
+pub const DEFAULT_CLIPBOARD_HISTORY_SIZE: usize = 15;
+/// クリップボード履歴の保持世代数の上限。
+pub const MAX_CLIPBOARD_HISTORY_SIZE: usize = 100;
 
 /// 仮想ごみ箱（#1434）の保持日数の既定。
 pub const DEFAULT_VIRTUAL_TRASH_DAYS: u32 = 7;
@@ -7955,6 +7976,7 @@ D = \"\"
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
                 paste_name_format: None,
+                clipboard_history_size: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
@@ -7977,6 +7999,7 @@ D = \"\"
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
                 paste_name_format: None,
+                clipboard_history_size: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
@@ -8008,6 +8031,7 @@ D = \"\"
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
                 paste_name_format: None,
+                clipboard_history_size: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
@@ -8040,6 +8064,7 @@ D = \"\"
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
                 paste_name_format: None,
+                clipboard_history_size: None,
                 unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
@@ -8082,6 +8107,7 @@ D = \"\"
                     attention_flash_taskbar: None,
                     attention_restore_minimized: None,
                     paste_name_format: None,
+                    clipboard_history_size: None,
                     unattended: None,
                     timestamp_tolerance_secs: Some(secs),
                     virtual_trash_days: None,
@@ -8110,6 +8136,7 @@ D = \"\"
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
                 paste_name_format: None,
+                clipboard_history_size: None,
                 unattended: None,
                 timestamp_tolerance_secs: Some(u32::MAX),
                 virtual_trash_days: None,
@@ -8159,7 +8186,30 @@ D = \"\"
         );
     }
 
+    /// クリップボード履歴の世代数（#1433）は未設定で 15、`0` はそのまま、上限 100 へクランプする。
+    #[test]
+    fn clipboard_history_size_defaults_and_clamps() {
+        assert_eq!(AppConfig::default().clipboard_history_size(), 15);
+        let size = |n: u32| -> usize {
+            let config: AppConfig =
+                toml::from_str(&format!("[file_operations]\nclipboard_history_size = {n}\n"))
+                    .unwrap();
+            config.clipboard_history_size()
+        };
+        assert_eq!(size(0), 0);
+        assert_eq!(size(1000), 100);
+        assert_eq!(size(7), 7);
+    }
+
+    #[test]
+    fn clipboard_history_size_round_trips() {
+        let config: AppConfig =
+            toml::from_str("[file_operations]\nclipboard_history_size = 7\n").unwrap();
+        assert_eq!(roundtrip(config).clipboard_history_size(), 7);
+    }
+
     /// スマートペーストの名前書式（#1367）は未設定なら `None`、設定すれば TOML を往復して残る。
+
     #[test]
     fn paste_name_format_round_trips() {
         assert_eq!(AppConfig::default().paste_name_format(), None);
@@ -8186,6 +8236,7 @@ D = \"\"
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
                 paste_name_format: None,
+                clipboard_history_size: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
@@ -8207,6 +8258,7 @@ D = \"\"
                 attention_flash_taskbar: None,
                 attention_restore_minimized: None,
                 paste_name_format: None,
+                clipboard_history_size: None,
                 unattended: None,
                 timestamp_tolerance_secs: None,
                 virtual_trash_days: None,
@@ -8385,6 +8437,7 @@ parallel_transfers = true
                     attention_flash_taskbar: None,
                     attention_restore_minimized: None,
                     paste_name_format: None,
+                    clipboard_history_size: None,
                     unattended: value.clone(),
                     timestamp_tolerance_secs: None,
                     virtual_trash_days: None,
@@ -8412,6 +8465,7 @@ parallel_transfers = true
                     attention_flash_taskbar: None,
                     attention_restore_minimized: None,
                     paste_name_format: None,
+                    clipboard_history_size: None,
                     unattended: None,
                     timestamp_tolerance_secs: None,
                     virtual_trash_days: None,
@@ -8462,6 +8516,7 @@ parallel_transfers = true
                     attention_flash_taskbar: None,
                     attention_restore_minimized: None,
                     paste_name_format: None,
+                    clipboard_history_size: None,
                     unattended: None,
                     timestamp_tolerance_secs: None,
                     virtual_trash_days: None,
