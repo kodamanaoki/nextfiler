@@ -193,136 +193,13 @@ impl KeyboardHandler {
                 }
             }
 
-            // sftp:// で未接続（プロファイル／資格情報が未保存）なら接続ダイアログへ誘導する
-            // （SMB の UNC 自動接続と同じ位置づけ）。解決できる場合はそのままナビゲートする。
-            if path_str.starts_with("sftp://")
-                && let crate::domain::virtual_path::VirtualPath::Sftp {
-                    host, port, user, ..
-                } = crate::domain::virtual_path::VirtualPath::from_string(&path_str)
-                && state
-                    .services
-                    .sftp_connections
-                    .resolve(&host, port)
-                    .is_err()
-            {
-                Self::post_modal(
-                    window,
-                    ModalDialogKind::SftpConnect {
-                        host: Some(host),
-                        port: Some(port),
-                        user: (!user.is_empty()).then_some(user),
-                    },
-                );
-                return Some(LRESULT(0));
-            }
-
-            // ftp:// / ftps:// で未接続なら接続ダイアログへ誘導する（sftp:// と同じ位置づけ）。
-            if (path_str.starts_with("ftp://") || path_str.starts_with("ftps://"))
-                && let crate::domain::virtual_path::VirtualPath::Ftp {
-                    host,
-                    port,
-                    user,
-                    secure,
-                    ..
-                } = crate::domain::virtual_path::VirtualPath::from_string(&path_str)
-                && state
-                    .services
-                    .ftp_connections
-                    .resolve(&host, port, secure)
-                    .is_err()
-            {
-                Self::post_modal(
-                    window,
-                    ModalDialogKind::FtpConnect {
-                        host: Some(host),
-                        port: Some(port),
-                        user: (!user.is_empty()).then_some(user),
-                        secure: Some(secure),
-                    },
-                );
-                return Some(LRESULT(0));
-            }
-
-            // webdav:// / davs:// で未接続なら接続ダイアログへ誘導する（ftp:// と同じ位置づけ）。
-            if (path_str.starts_with("webdav://") || path_str.starts_with("davs://"))
-                && let crate::domain::virtual_path::VirtualPath::WebDav {
-                    host,
-                    port,
-                    user,
-                    path,
-                    secure,
-                } = crate::domain::virtual_path::VirtualPath::from_string(&path_str)
-                && state
-                    .services
-                    .webdav_connections
-                    .resolve(&host, port, secure)
-                    .is_err()
-            {
-                Self::post_modal(
-                    window,
-                    ModalDialogKind::WebDavConnect {
-                        host: Some(host),
-                        port: Some(port),
-                        path: Some(path),
-                        user: (!user.is_empty()).then_some(user),
-                        secure: Some(secure),
-                    },
-                );
-                return Some(LRESULT(0));
-            }
-
-            // s3:// / s3http:// で未接続なら接続ダイアログへ誘導する（webdav:// と同じ位置づけ）。
-            if (path_str.starts_with("s3://") || path_str.starts_with("s3http://"))
-                && let crate::domain::virtual_path::VirtualPath::S3 {
-                    host,
-                    port,
-                    user,
-                    path,
-                    secure,
-                } = crate::domain::virtual_path::VirtualPath::from_string(&path_str)
-                && state
-                    .services
-                    .s3_connections
-                    .resolve(&host, port, &user, secure)
-                    .is_err()
-            {
-                Self::post_modal(
-                    window,
-                    ModalDialogKind::S3Connect {
-                        host: Some(host),
-                        port: Some(port),
-                        path: Some(path),
-                        access_key_id: (!user.is_empty()).then_some(user),
-                        secure: Some(secure),
-                    },
-                );
-                return Some(LRESULT(0));
-            }
-
-            // seafile:// / seafilehttp:// で未接続なら接続ダイアログへ誘導する（s3:// と同じ位置づけ）。
-            if (path_str.starts_with("seafile://") || path_str.starts_with("seafilehttp://"))
-                && let crate::domain::virtual_path::VirtualPath::Seafile {
-                    host,
-                    port,
-                    user,
-                    secure,
-                    ..
-                } = crate::domain::virtual_path::VirtualPath::from_string(&path_str)
-                && state
-                    .services
-                    .seafile_connections
-                    .resolve(&host, port, &user, secure)
-                    .is_err()
-            {
-                Self::post_modal(
-                    window,
-                    ModalDialogKind::SeafileConnect {
-                        host: Some(host),
-                        port: Some(port),
-                        user: (!user.is_empty()).then_some(user),
-                        secure: Some(secure),
-                    },
-                );
+            // 接続型スキーム（sftp / ftp / webdav / s3 / seafile）で未接続（プロファイル／資格情報が
+            // 未保存）なら接続ダイアログへ誘導する（SMB の UNC 自動接続と同じ位置づけ）。解決できる
+            // 場合はそのままナビゲートする。
+            if let Some(kind) = Self::connect_dialog_for(&path_str, |path| {
+                Self::endpoint_is_connected(&state.services, path)
+            }) {
+                Self::post_modal(window, kind);
                 return Some(LRESULT(0));
             }
 
@@ -821,6 +698,144 @@ impl KeyboardHandler {
         post_app_message(window, AppMessage::ShowModalDialog(kind));
     }
 
+    /// 接続型スキーム（sftp / ftp(s) / webdav・davs / s3(http) / seafile(http)）の入力が
+    /// 未接続なら、開くべき接続ダイアログを入力の値で埋めて返す（#2720）。
+    ///
+    /// アドレス欄の Enter と移動先ダイアログの 2 入口が共有する。未接続かどうかは
+    /// `is_connected` に任せ、**解決エラーの種類は見ない**——`resolve` が `Err` を返せば
+    /// 何であれ誘導する（未登録を表すバリアントを差し替えても誘導が途切れないように）。
+    fn connect_dialog_for(
+        input: &str,
+        is_connected: impl Fn(&VirtualPath) -> bool,
+    ) -> Option<ModalDialogKind> {
+        const PREFIXES: [&str; 9] = [
+            "sftp://",
+            "ftp://",
+            "ftps://",
+            "webdav://",
+            "davs://",
+            "s3://",
+            "s3http://",
+            "seafile://",
+            "seafilehttp://",
+        ];
+        if !PREFIXES.iter().any(|p| input.starts_with(p)) {
+            return None;
+        }
+        let path = VirtualPath::from_string(input);
+        if is_connected(&path) {
+            return None;
+        }
+        let user_opt = |user: String| (!user.is_empty()).then_some(user);
+        match path {
+            VirtualPath::Sftp {
+                host, port, user, ..
+            } => Some(ModalDialogKind::SftpConnect {
+                host: Some(host),
+                port: Some(port),
+                user: user_opt(user),
+            }),
+            VirtualPath::Ftp {
+                host,
+                port,
+                user,
+                secure,
+                ..
+            } => Some(ModalDialogKind::FtpConnect {
+                host: Some(host),
+                port: Some(port),
+                user: user_opt(user),
+                secure: Some(secure),
+            }),
+            VirtualPath::WebDav {
+                host,
+                port,
+                user,
+                path,
+                secure,
+            } => Some(ModalDialogKind::WebDavConnect {
+                host: Some(host),
+                port: Some(port),
+                path: Some(path),
+                user: user_opt(user),
+                secure: Some(secure),
+            }),
+            VirtualPath::S3 {
+                host,
+                port,
+                user,
+                path,
+                secure,
+            } => Some(ModalDialogKind::S3Connect {
+                host: Some(host),
+                port: Some(port),
+                path: Some(path),
+                access_key_id: user_opt(user),
+                secure: Some(secure),
+            }),
+            VirtualPath::Seafile {
+                host,
+                port,
+                user,
+                secure,
+                ..
+            } => Some(ModalDialogKind::SeafileConnect {
+                host: Some(host),
+                port: Some(port),
+                user: user_opt(user),
+                secure: Some(secure),
+            }),
+            _ => None,
+        }
+    }
+
+    /// その接続型の場所を今の保存済み接続で解決できるか（[`connect_dialog_for`] の本番の判定）。
+    ///
+    /// [`connect_dialog_for`]: Self::connect_dialog_for
+    fn endpoint_is_connected(
+        services: &crate::presentation::windows::window_state::WindowServices,
+        path: &VirtualPath,
+    ) -> bool {
+        match path {
+            VirtualPath::Sftp { host, port, .. } => {
+                services.sftp_connections.resolve(host, *port).is_ok()
+            }
+            VirtualPath::Ftp {
+                host, port, secure, ..
+            } => services
+                .ftp_connections
+                .resolve(host, *port, *secure)
+                .is_ok(),
+            VirtualPath::WebDav {
+                host, port, secure, ..
+            } => services
+                .webdav_connections
+                .resolve(host, *port, *secure)
+                .is_ok(),
+            VirtualPath::S3 {
+                host,
+                port,
+                user,
+                secure,
+                ..
+            } => services
+                .s3_connections
+                .resolve(host, *port, user, *secure)
+                .is_ok(),
+            VirtualPath::Seafile {
+                host,
+                port,
+                user,
+                secure,
+                ..
+            } => services
+                .seafile_connections
+                .resolve(host, *port, user, *secure)
+                .is_ok(),
+            _ => true,
+        }
+    }
+
     /// 移動先（Goto）ダイアログを開く（[`ModalDialogKind::GoTo`] の配送先, #1940）。
     ///
     /// 借用は 3 区間（`popup_host` と同じ形）:
@@ -916,135 +931,11 @@ impl KeyboardHandler {
                 }
             }
 
-            // sftp:// で未接続なら接続ダイアログへ誘導する（handle_return_key と同じ導線）。
-            if target_path.starts_with("sftp://")
-                && let crate::domain::virtual_path::VirtualPath::Sftp {
-                    host, port, user, ..
-                } = crate::domain::virtual_path::VirtualPath::from_string(&target_path)
-                && state
-                    .services
-                    .sftp_connections
-                    .resolve(&host, port)
-                    .is_err()
-            {
-                Self::post_modal(
-                    window,
-                    ModalDialogKind::SftpConnect {
-                        host: Some(host),
-                        port: Some(port),
-                        user: (!user.is_empty()).then_some(user),
-                    },
-                );
-                return;
-            }
-
-            // ftp:// / ftps:// で未接続なら接続ダイアログへ誘導する（同上）。
-            if (target_path.starts_with("ftp://") || target_path.starts_with("ftps://"))
-                && let crate::domain::virtual_path::VirtualPath::Ftp {
-                    host,
-                    port,
-                    user,
-                    secure,
-                    ..
-                } = crate::domain::virtual_path::VirtualPath::from_string(&target_path)
-                && state
-                    .services
-                    .ftp_connections
-                    .resolve(&host, port, secure)
-                    .is_err()
-            {
-                Self::post_modal(
-                    window,
-                    ModalDialogKind::FtpConnect {
-                        host: Some(host),
-                        port: Some(port),
-                        user: (!user.is_empty()).then_some(user),
-                        secure: Some(secure),
-                    },
-                );
-                return;
-            }
-
-            // webdav:// / davs:// で未接続なら接続ダイアログへ誘導する（同上）。
-            if (target_path.starts_with("webdav://") || target_path.starts_with("davs://"))
-                && let crate::domain::virtual_path::VirtualPath::WebDav {
-                    host,
-                    port,
-                    user,
-                    path,
-                    secure,
-                } = crate::domain::virtual_path::VirtualPath::from_string(&target_path)
-                && state
-                    .services
-                    .webdav_connections
-                    .resolve(&host, port, secure)
-                    .is_err()
-            {
-                Self::post_modal(
-                    window,
-                    ModalDialogKind::WebDavConnect {
-                        host: Some(host),
-                        port: Some(port),
-                        path: Some(path),
-                        user: (!user.is_empty()).then_some(user),
-                        secure: Some(secure),
-                    },
-                );
-                return;
-            }
-
-            // s3:// / s3http:// で未接続なら接続ダイアログへ誘導する（同上）。
-            if (target_path.starts_with("s3://") || target_path.starts_with("s3http://"))
-                && let crate::domain::virtual_path::VirtualPath::S3 {
-                    host,
-                    port,
-                    user,
-                    path,
-                    secure,
-                } = crate::domain::virtual_path::VirtualPath::from_string(&target_path)
-                && state
-                    .services
-                    .s3_connections
-                    .resolve(&host, port, &user, secure)
-                    .is_err()
-            {
-                Self::post_modal(
-                    window,
-                    ModalDialogKind::S3Connect {
-                        host: Some(host),
-                        port: Some(port),
-                        path: Some(path),
-                        access_key_id: (!user.is_empty()).then_some(user),
-                        secure: Some(secure),
-                    },
-                );
-                return;
-            }
-
-            // seafile:// / seafilehttp:// で未接続なら接続ダイアログへ誘導する（同上）。
-            if (target_path.starts_with("seafile://") || target_path.starts_with("seafilehttp://"))
-                && let crate::domain::virtual_path::VirtualPath::Seafile {
-                    host,
-                    port,
-                    user,
-                    secure,
-                    ..
-                } = crate::domain::virtual_path::VirtualPath::from_string(&target_path)
-                && state
-                    .services
-                    .seafile_connections
-                    .resolve(&host, port, &user, secure)
-                    .is_err()
-            {
-                Self::post_modal(
-                    window,
-                    ModalDialogKind::SeafileConnect {
-                        host: Some(host),
-                        port: Some(port),
-                        user: (!user.is_empty()).then_some(user),
-                        secure: Some(secure),
-                    },
-                );
+            // 接続型スキームで未接続なら接続ダイアログへ誘導する（handle_return_key と同じ導線）。
+            if let Some(kind) = Self::connect_dialog_for(&target_path, |path| {
+                Self::endpoint_is_connected(&state.services, path)
+            }) {
+                Self::post_modal(window, kind);
                 return;
             }
 
@@ -1692,6 +1583,95 @@ mod tests {
     use super::KeyboardHandler;
     use super::{SmbStep, TabCycle, TabStop, smb_gate};
     use crate::domain::virtual_path::VirtualPath;
+    use crate::presentation::windows::main_window::app_message::ModalDialogKind;
+
+    /// 未接続の接続型の場所は、スキームごとの接続ダイアログへ入力の値を埋めて誘導する（#2720）。
+    ///
+    /// 誘導は解決エラーの種類を見ない（`is_connected` が偽なら開く）。未登録を表すバリアントを
+    /// `CredentialsNotConfigured` から差し替えたときに、アドレス欄・移動先ダイアログからの
+    /// 誘導が途切れないことをここで固定する。
+    #[test]
+    fn connect_dialog_for_routes_each_unconnected_scheme_to_its_dialog() {
+        let unconnected = |_: &VirtualPath| false;
+        let dialog = |input: &str| KeyboardHandler::connect_dialog_for(input, unconnected);
+
+        assert!(matches!(
+            dialog("sftp://alice@nas.local:2222/home"),
+            Some(ModalDialogKind::SftpConnect {
+                host: Some(h), port: Some(2222), user: Some(u)
+            }) if h == "nas.local" && u == "alice"
+        ));
+        assert!(matches!(
+            dialog("ftps://bob@ftp.example.com/pub"),
+            Some(ModalDialogKind::FtpConnect {
+                host: Some(h), user: Some(u), secure: Some(true), ..
+            }) if h == "ftp.example.com" && u == "bob"
+        ));
+        assert!(matches!(
+            dialog("ftp://ftp.example.com/pub"),
+            Some(ModalDialogKind::FtpConnect {
+                user: None,
+                secure: Some(false),
+                ..
+            })
+        ));
+        assert!(matches!(
+            dialog("davs://carol@cloud.example.com/dav"),
+            Some(ModalDialogKind::WebDavConnect {
+                host: Some(h), user: Some(u), secure: Some(true), ..
+            }) if h == "cloud.example.com" && u == "carol"
+        ));
+        assert!(matches!(
+            dialog("webdav://cloud.example.com/dav"),
+            Some(ModalDialogKind::WebDavConnect {
+                secure: Some(false),
+                ..
+            })
+        ));
+        assert!(matches!(
+            dialog("s3://AKIA1@s3.example.com/bucket"),
+            Some(ModalDialogKind::S3Connect {
+                host: Some(h), access_key_id: Some(k), secure: Some(true), ..
+            }) if h == "s3.example.com" && k == "AKIA1"
+        ));
+        assert!(matches!(
+            dialog("s3http://s3.example.com/bucket"),
+            Some(ModalDialogKind::S3Connect {
+                access_key_id: None,
+                secure: Some(false),
+                ..
+            })
+        ));
+        assert!(matches!(
+            dialog("seafile://a@seafile.example.com/repo"),
+            Some(ModalDialogKind::SeafileConnect {
+                host: Some(h), user: Some(u), secure: Some(true), ..
+            }) if h == "seafile.example.com" && u == "a"
+        ));
+        assert!(matches!(
+            dialog("seafilehttp://seafile.example.com/repo"),
+            Some(ModalDialogKind::SeafileConnect {
+                secure: Some(false),
+                ..
+            })
+        ));
+    }
+
+    /// 解決できる場所・接続型でない場所では開かない。接続型でない入力は判定も呼ばない。
+    #[test]
+    fn connect_dialog_for_stays_out_of_the_way_when_connected_or_not_a_connection() {
+        assert!(
+            KeyboardHandler::connect_dialog_for("sftp://nas.local/home", |_| true).is_none(),
+            "解決できるなら誘導しない"
+        );
+        for input in [r"C:\Users", r"\\nas\share", "gdrive://root", "home://"] {
+            assert!(
+                KeyboardHandler::connect_dialog_for(input, |_| panic!("{input} で判定を呼んだ"))
+                    .is_none(),
+                "{input}"
+            );
+        }
+    }
 
     /// `Tab` / `Shift+Tab` の全遷移（#827 / #1532）。
     ///
