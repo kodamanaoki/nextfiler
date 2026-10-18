@@ -409,6 +409,21 @@ impl Pane {
         items
     }
 
+    /// 一覧に表示されているフォルダーを一覧の順に返す（`..` は含めない）。
+    ///
+    /// 自動仕分け（#1368）が仕分け先の候補を採るのに使う。**表示行だけ**を見る——即時フィルター
+    /// などで隠れているフォルダーは候補にならない（画面に無い場所へ黙って運ばない）。読むのは
+    /// 一覧が既に持っている行だけで、FS には触れない。
+    pub fn listed_folders(&self) -> Vec<crate::domain::FileItem> {
+        let Some(lv) = &self.active_tab().list_view else {
+            return Vec::new();
+        };
+        (0..lv.get_item_count())
+            .filter_map(|i| lv.item_at(i as usize))
+            .filter(|item| item.is_dir())
+            .collect()
+    }
+
     /// 操作対象が**ちょうど 1 件のフォルダー**のとき、その [`FileItem`] を返す（#1501）。
     ///
     /// [`FileItem`]: crate::domain::FileItem

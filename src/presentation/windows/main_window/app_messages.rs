@@ -2452,6 +2452,9 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::ExcludeTransfer { is_move } => {
                 FileOperationController::open_transfer_excluding(hwnd, is_move)
             }
+            Kind::SimilarSort { request } => {
+                FileOperationController::open_similar_sort(hwnd, *request)
+            }
             Kind::AttributeChange { active_fs, items } => {
                 FilePropertiesController::open_attribute_change(hwnd, active_fs, items)
             }

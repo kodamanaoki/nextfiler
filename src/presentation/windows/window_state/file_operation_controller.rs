@@ -5,6 +5,7 @@ pub(super) mod filtered_delete;
 mod folder_registration;
 mod operations;
 mod pin;
+mod similar_sort;
 
 /// 条件付き削除（#2240）の走査待ち情報。`WindowState` のフィールド型として外からも見える
 /// 必要がある。
@@ -14,6 +15,8 @@ pub use filtered_delete::PendingFilteredDelete;
 pub use operations::{
     CompressRequest, ExtractRequest, PasteFollowUp, SplitRequest, TransferConfirmRequest,
 };
+/// 自動仕分け（#1368）のプレビューへ連れていく材料。`ModalDialogKind::SimilarSort` が運ぶ。
+pub use similar_sort::SimilarSortModal;
 
 use super::file_operation_logic::FileOperationLogic;
 use super::undo_controller::UndoController;
