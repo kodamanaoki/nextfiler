@@ -233,6 +233,7 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         K::About => Some("About"),
         K::NotificationHistory => Some("NotificationHistory"),
         K::UndoHistory => Some("UndoHistory"),
+        K::VirtualTrash => Some("VirtualTrash"),
         K::FileTypeSummary { .. } => Some("FileTypeSummary"),
         K::TagManage => Some("TagManage"),
         K::TagRules => Some("TagRules"),

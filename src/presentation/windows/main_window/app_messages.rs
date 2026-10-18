@@ -2188,6 +2188,7 @@ pub(crate) unsafe fn open_modal_dialog(
             Kind::About => ViewHandler::open_about(hwnd),
             Kind::NotificationHistory => open_notification_history(hwnd, state_ptr),
             Kind::UndoHistory => open_undo_history(hwnd, state_ptr),
+            Kind::VirtualTrash => open_virtual_trash(hwnd, state_ptr),
             Kind::FileTypeSummary { all, selected } => {
                 open_file_type_summary(hwnd, state_ptr, *all, selected.map(|s| *s))
             }
@@ -2596,6 +2597,83 @@ unsafe fn open_undo_history(hwnd: HWND, state_ptr: *mut WindowState) {
     crate::presentation::windows::window_state::UndoController::start_selective_undo(
         state, hwnd, ids,
     );
+}
+
+/// 仮想ごみ箱の復元画面（#2714）。閉じた後に、押されたボタンを実行する。
+///
+/// 借用の区切りは [`open_undo_history`] と同じで、恒久削除のときだけもう 1 区間ある——確認
+/// ダイアログ（モーダル）は画面を閉じた後、`WindowState` を借りていない区間で出す。行と退避単位の
+/// 写しは区間 1 で作った所有値で、返ってきた添字はこの同じ写しで引く（モーダルの間に別の削除が
+/// 退避単位を足しても、見ていない単位を戻したり消したりしない）。
+unsafe fn open_virtual_trash(hwnd: HWND, state_ptr: *mut WindowState) {
+    use crate::presentation::components::virtual_trash as vt;
+    use crate::presentation::dialogs::virtual_trash_dialog::{self as dialog, VirtualTrashChoice};
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    if state_ptr.is_null() {
+        return;
+    }
+    // 区間 1。FS とフォントは所有値・`Copy`。退避フォルダーは exe の隣のローカルなので、ここで
+    // 読んでよい（`handle_go_virtual_trash` が存在確認を UI スレッドで行っていたのと同じ扱い）。
+    let (local_fs, ui_font, h_font, dialog_service) = {
+        let state = unsafe { &*state_ptr };
+        (
+            state.services.file_system.clone(),
+            state.ui.theme_state.ui_font.unwrap_or_default(),
+            state.ui.theme_state.h_font.unwrap_or_default(),
+            state.services.dialog_service.clone(),
+        )
+    };
+    let root = crate::infrastructure::app_paths::virtual_trash_dir();
+    let entries = crate::application::virtual_trash_catalog::list_entries(local_fs.as_ref(), &root);
+    let rows = vt::trash_rows(&entries, &|t| {
+        t.map(|t| {
+            chrono::DateTime::<chrono::Local>::from(t)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+    });
+    // 区間 2。借用は 1 つも生きていない。
+    let Some(choice) = dialog::show(hwnd, rows.clone(), !entries.is_empty(), ui_font) else {
+        return;
+    };
+    let (paths, names) = match choice {
+        VirtualTrashChoice::Restore(selected) => {
+            // 区間 3。モーダルを抜けた後なので、可変の借用はこれ 1 つ。
+            let state = unsafe { &mut *state_ptr };
+            FileOperationController::submit_virtual_trash_restore(
+                state,
+                hwnd,
+                vt::restore_groups(&entries, &rows, &selected),
+                local_fs,
+            );
+            return;
+        }
+        VirtualTrashChoice::OpenFolder => {
+            let state = unsafe { &mut *state_ptr };
+            FileOperationController::open_virtual_trash_folder(state, hwnd);
+            return;
+        }
+        VirtualTrashChoice::Discard(selected) => vt::discard_targets(&entries, &rows, &selected),
+        VirtualTrashChoice::EmptyAll => vt::empty_all_targets(&entries, &rows),
+    };
+    // 区間 3（恒久削除）。確認はモーダルなので、まだ借用を作らない。名前の無い片付け（manifest
+    // だけの単位）しか無くても尋ねる——確認ダイアログは名前が空だと出ないので、単位の名前で補う。
+    let names = if names.is_empty() {
+        paths
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect()
+    } else {
+        names
+    };
+    if !dialog_service.show_delete_confirm_dialog(hwnd, &names, h_font, true, None) {
+        return;
+    }
+    // 区間 4。
+    let state = unsafe { &mut *state_ptr };
+    FileOperationController::submit_virtual_trash_discard(state, hwnd, paths, root, local_fs);
 }
 
 /// ジョブ一覧の現在の行を組む（#2019 / #2020）。

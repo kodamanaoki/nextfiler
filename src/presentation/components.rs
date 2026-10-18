@@ -25,3 +25,4 @@ pub mod toolbar;
 pub mod tooltip;
 pub mod undo_history;
 pub mod view_factory;
+pub mod virtual_trash;

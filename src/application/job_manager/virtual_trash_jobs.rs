@@ -550,7 +550,9 @@ impl FileJob for DiscardVirtualTrashJob {
             .iter()
             .find(|t| !is_under_root(t, &self.root) || is_under_root(&self.root, t))
         {
-            return Err(AppError::InvalidPath(bad.to_string_lossy().into_owned().into()));
+            return Err(AppError::InvalidPath(
+                bad.to_string_lossy().into_owned().into(),
+            ));
         }
         let local = self.local_fs.as_writable().ok_or(AppError::Unsupported)?;
 

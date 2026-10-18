@@ -9766,13 +9766,94 @@ impl FileOperationController {
         }
     }
 
-    /// アクティブペインで仮想ごみ箱の退避フォルダー（#1434）を開く。
+    /// 仮想ごみ箱の復元画面（#2714）を開く。開かず投函する——ここは `&mut WindowState` を
+    /// 握った文脈で、モーダルループを回すと再入した `wnd_proc` が作る借用と重なる（#1942）。
+    ///
+    /// 退避フォルダーを一覧で開く動作（#1434 のこのコマンドの元の動作）は、画面の
+    /// ［フォルダーを開く］（[`Self::open_virtual_trash_folder`]）へ移した。
+    pub fn handle_go_virtual_trash(_state: &mut WindowState, window: HWND) {
+        Self::post_modal(window, ModalDialogKind::VirtualTrash);
+    }
+
+    /// アクティブペインで仮想ごみ箱の退避フォルダー（#1434）を開く（復元画面の
+    /// ［フォルダーを開く］）。
     ///
     /// 退避フォルダーは exe の隣のローカルフォルダーなので、存在確認は UI スレッドで行ってよい。
     /// まだ無いとき（一度も退避していない）は**作らずに**トーストで伝える。
-    pub fn handle_go_virtual_trash(state: &mut WindowState, window: HWND) {
+    pub fn open_virtual_trash_folder(state: &mut WindowState, window: HWND) {
         let dir = crate::infrastructure::app_paths::virtual_trash_dir();
         Self::open_virtual_trash_at(state, window, dir);
+    }
+
+    /// 復元画面で選んだ退避を元の場所へ戻す（#2714）。退避単位ごとに 1 本のジョブ。
+    ///
+    /// 元の FS は manifest に記録した場所からアクティブペインのナビゲーターで引き当てる。接続が
+    /// 登録されていない（`CredentialsNotConfigured`）など引き当てられない単位は**投入せず**、
+    /// 項目名を添えて知らせる——退避側には触れないので、接続してから開き直せば戻せる。
+    ///
+    /// 履歴文脈は付けない。完了時に `Opaque` として積まれる（`RESTORE_ITEMS` の実変更, #1784）
+    /// ——戻した物を消す逆操作は持たないが、積まないと直後の `Z` が一つ前の無関係な操作を
+    /// 取り消す（#541 の柱）。
+    pub fn submit_virtual_trash_restore(
+        state: &mut WindowState,
+        window: HWND,
+        groups: Vec<crate::presentation::components::virtual_trash::RestoreGroup>,
+        local_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) {
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        for group in groups {
+            let resolved = state.ui.pane_manager.panes[active_idx]
+                .active_tab_mut()
+                .navigator
+                .resolve_fs(&group.location);
+            let fs = match resolved {
+                Ok(fs) => fs,
+                Err(e) => {
+                    let title = crate::fl!(
+                        "virtual-trash-error-restore-title",
+                        names = summarize_targets(&group.names, None)
+                    );
+                    crate::presentation::error_notification::ErrorPresenter::post_notify(
+                        window, &title, &e,
+                    );
+                    continue;
+                }
+            };
+            state.ui.current_op_label = Some(OpLabel::new(crate::fl!("op-restore-title")));
+            if let Some(label) = state.ui.current_op_label.as_mut() {
+                label.target = Some(summarize_targets(&group.names, None));
+            }
+            let local_fs = local_fs.clone();
+            Self::with_job_manager(state, |jm| {
+                jm.request_restore_virtual_trash(
+                    group.items,
+                    Vec::new(),
+                    fs,
+                    local_fs,
+                    Some(window.into()),
+                )
+            });
+        }
+        LayoutController::restore_focus(state);
+    }
+
+    /// 復元画面の［完全に削除］［すべて空にする］（#2714）。確認は済んでいる。
+    ///
+    /// 仮想ごみ箱の中身は利用者の実体ではないので履歴に積まない（`DISCARD_VIRTUAL_TRASH` は
+    /// 記録対象外）。積むと、直前の削除の `Z` が無関係な片付けに塞がれる。
+    pub fn submit_virtual_trash_discard(
+        state: &mut WindowState,
+        window: HWND,
+        targets: Vec<PathBuf>,
+        root: PathBuf,
+        local_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) {
+        state.ui.current_op_label =
+            Some(OpLabel::new(crate::fl!("op-discard-virtual-trash-title")));
+        Self::with_job_manager(state, |jm| {
+            jm.request_discard_virtual_trash(targets, root, local_fs, Some(window.into()))
+        });
+        LayoutController::restore_focus(state);
     }
 
     fn open_virtual_trash_at(state: &mut WindowState, window: HWND, dir: PathBuf) {
@@ -11808,6 +11889,68 @@ mod tests {
         pane.active_tab_mut().list_view = Some(lv);
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
         (state, dialogs, fs)
+    }
+
+    /// 復元画面の［元に戻す］（#2714）は、元の FS を引き当てられない単位（登録されていない
+    /// 接続）を投入しない——退避側に触れずに知らせるだけ。引き当てられる単位（ローカル。陽性対照）
+    /// は同じ呼び出しで投入される。前者を投入する、または後者まで止める、で落ちる。
+    #[test]
+    fn virtual_trash_restore_skips_unresolvable_groups() {
+        use crate::presentation::components::virtual_trash::RestoreGroup;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, create_test_state_observing_dialogs,
+        };
+        use crate::tests::mocks::MockFileSystem;
+
+        let local = std::sync::Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let (mut state, _dialogs) = create_test_state_observing_dialogs(local.clone());
+        let _rx = attach_listing_job_manager(&mut state);
+        let before = state.ui.pending_op_labels.len();
+
+        let unresolvable = RestoreGroup {
+            location: VirtualPath::Sftp {
+                host: "unregistered.invalid".into(),
+                port: 22,
+                user: "u".into(),
+                path: "/home/u/a.txt".into(),
+            },
+            items: vec![(
+                PathBuf::from("/home/u/a.txt"),
+                PathBuf::from(r"C:\vt\20261018-120000-00000001\0\a.txt"),
+            )],
+            names: vec!["a.txt".into()],
+        };
+        FileOperationController::submit_virtual_trash_restore(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            vec![unresolvable.clone()],
+            local.clone(),
+        );
+        assert_eq!(
+            state.ui.pending_op_labels.len(),
+            before,
+            "引き当てられない単位を投入した"
+        );
+
+        let resolvable = RestoreGroup {
+            location: VirtualPath::Physical(PathBuf::from(r"C:\dir\b.txt")),
+            items: vec![(
+                PathBuf::from(r"C:\dir\b.txt"),
+                PathBuf::from(r"C:\vt\20261018-120000-00000002\0\b.txt"),
+            )],
+            names: vec!["b.txt".into()],
+        };
+        FileOperationController::submit_virtual_trash_restore(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            vec![unresolvable, resolvable],
+            local,
+        );
+        assert_eq!(
+            state.ui.pending_op_labels.len(),
+            before + 1,
+            "引き当てられる単位は投入する（陽性対照）"
+        );
     }
 
     /// 外部への移動の出所削除（#597）は、仮想ごみ箱（#1434）を通さない——中身は運び終えて
