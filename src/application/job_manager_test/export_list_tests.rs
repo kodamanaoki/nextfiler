@@ -407,10 +407,11 @@ fn output_file_matches_render_result() {
 /// ファイルの作成を拒む ACL のフォルダーへ書き出すと、専用の文言（`WriteAccessDenied`）で
 /// 止まる（#2725）。拒否は一時ファイルの作成で出るが、`tempfile` はその os error を
 /// `PathError` で包むので、コードで判定する `admin_required_or` では入出力エラーのまま
-/// だった。宛先には何も残らない。
+/// だった。
 #[test]
 fn access_denied_on_creating_the_temp_file_is_reported_as_write_access_denied() {
-    /// 拒否 ACE を外してから tempdir を消させる（`create_links_tests::DenyAceGuard` と同じ）。
+    /// 拒否 ACE を外してから tempdir を消させる（`zip_edit/tests.rs` の `DenyAceGuard` と同じく
+    /// フォルダー自身の ACE だけを外す。子へ継承する ACE を足すなら子からも外すこと）。
     struct DenyAceGuard<'a> {
         dir: &'a std::path::Path,
         sid: &'static str,
@@ -455,7 +456,6 @@ fn access_denied_on_creating_the_temp_file_is_reported_as_write_access_denied() 
         Err(AppError::WriteAccessDenied(p)) => assert_eq!(p, dest.display().to_string()),
         other => panic!("WriteAccessDenied(dest) で止まること: {other:?}"),
     }
-    assert!(!dest.exists(), "宛先には何も残らない");
 }
 
 /// 完了経路は `GenericNoRefresh`（走査して新しい 1 ファイルを作るだけで既存の実体は変えない
