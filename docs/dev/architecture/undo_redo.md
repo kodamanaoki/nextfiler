@@ -436,7 +436,10 @@ Redo（再削除）も**単一 FS へ投げる**形なので、代表 1 つを�
 ID が変わらないため、`delete_items` は `trash == src` の `TrashedItem` を返せて `trash_paths` が埋まり、
 `supports_trash_restore` を宣言していれば可逆になる。Undo は `RestoreItemsJob` が `restore_trashed`
 （`{trashed: false}`）で戻し、Redo は再びごみ箱へ送る。完全削除（`Shift+Delete`）は `DELETE` のままで
-従来どおり `Opaque`。取り消しの前に Drive のごみ箱から消された項目は戻せず `Z` はエラーになる。
+従来どおり `Opaque`。取り消しの前に Drive のごみ箱から消された項目は戻せずエラーになるが、
+**履歴は塞がない**——`restore_trashed` は項目別の実績（`TrashRestoreOutcome`）を返し、戻せた分は
+Redo へ移し、確かに無い分（untrash の 404＝`PathNotFound`）は記録から外す（`split_trash_restore_undo`、
+`HistoryOutcome::Reduced`）。一時的な失敗・キャンセルで未処理の項目は Undo 側に残して再試行できる。
 
 フォルダー同期（#940）は 1 ジョブ（`SyncApplyJob`）の中でコピーと削除が混在するため、逆操作を
 1 つの Undo エントリで表せない（コピーを消して削除を戻す、を 1 手で正しくやる手段が無い）。

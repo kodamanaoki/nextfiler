@@ -116,6 +116,15 @@ async fn set_trashed(http: &CloudHttp<'_>, path: &Path, trashed: bool) -> Result
         .send()
         .await
         .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+    // untrash の 404 だけ `PathNotFound` へ写す（ごみ箱からも消えた＝もう戻せない。Undo が
+    // 履歴を塞がないよう呼び出し側が見分ける。#2712）。trash 側の 404 は従来どおり
+    // `check_drive_response` のエラー（削除の部分失敗の扱いを変えないため）。
+    if !trashed && resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(AppError::PathNotFound(format!(
+            "gdrive://{}",
+            extract_file_id(path)
+        )));
+    }
     check_drive_response(resp, if trashed { "trash" } else { "untrash" }).await?;
     Ok(())
 }

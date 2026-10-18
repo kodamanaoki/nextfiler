@@ -26,7 +26,7 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, EmptyDirRemoval, ExportPlan, ExportableFileSystem, FileItem,
     FileSystem, FileType, ItemSubkind, ListingSink, NameEquivalence, NativeCopyOutcome,
-    ProgressInfo, RestoreOutcome, SearchableFileSystem, TimestampSupport, TransferDest,
+    ProgressInfo, SearchableFileSystem, TimestampSupport, TransferDest, TrashRestoreOutcome,
     TrashedItem, WritableFileSystem, exists_from_lookup,
 };
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
@@ -1882,12 +1882,12 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         names: Option<&[String]>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> (RestoreOutcome, Result<(), AppError>) {
+    ) -> (TrashRestoreOutcome, Result<(), AppError>) {
         let run = async {
             let token = self.get_token()?;
             let http = self.http(&token);
             let total = paths.len();
-            let mut restored_any = false;
+            let mut outcome = TrashRestoreOutcome::default();
             let mut first_err: Option<AppError> = None;
             for (i, path) in paths.iter().enumerate() {
                 if Self::is_cancelled(cancellation_token) {
@@ -1895,7 +1895,12 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                     break;
                 }
                 match self.provider.untrash_one(&http, path).await {
-                    Ok(()) => restored_any = true,
+                    Ok(()) => outcome.restored.push(path.clone()),
+                    // ごみ箱からも無い項目は「もう戻せない」と確定する（履歴を塞がない。#2712）。
+                    Err(e @ AppError::PathNotFound(_)) => {
+                        outcome.gone.push(path.clone());
+                        first_err.get_or_insert(e);
+                    }
                     Err(e) => {
                         first_err.get_or_insert(e);
                     }
@@ -1903,18 +1908,11 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                 let name = self.provider.item_name(path, names, i);
                 emit_progress(progress_callback, &name, i + 1, total);
             }
-            Ok::<_, AppError>((restored_any, first_err))
+            Ok::<_, AppError>((outcome, first_err))
         };
         match block_on_async(run) {
-            Err(e) | Ok(Err(e)) => (RestoreOutcome::none(), Err(e)),
-            Ok(Ok((restored_any, first_err))) => (
-                if restored_any {
-                    RestoreOutcome::restored()
-                } else {
-                    RestoreOutcome::none()
-                },
-                first_err.map_or(Ok(()), Err),
-            ),
+            Err(e) | Ok(Err(e)) => (TrashRestoreOutcome::default(), Err(e)),
+            Ok(Ok((outcome, first_err))) => (outcome, first_err.map_or(Ok(()), Err)),
         }
     }
 

@@ -1873,6 +1873,23 @@ pub struct RestoreOutcome {
     pub restored_any: bool,
 }
 
+/// サーバー側ごみ箱からの復元（[`WritableFileSystem::restore_trashed`]、#2712）の項目別の実績。
+///
+/// [`RestoreOutcome`] の「1 件でも」では足りない——Undo は**項目ごとの結末**で履歴を動かす。
+/// - `restored`: 戻せた項目（渡されたパスのまま）。Redo 側の記録へ移す（A 失敗・B 成功で
+///   記録全体を Undo 側へ戻すと、戻った B が Redo に載らない）。
+/// - `gone`: [`AppError::PathNotFound`] で返った項目＝ごみ箱からも確かに無い（もう戻せない）。
+///   記録から外す。外さないと同じ記録が Undo スタックの先頭に居座り、`Z` が永久に同じ
+///   エラーを返して、それより古い履歴へ届かない。
+///
+/// それ以外の失敗・キャンセルで未処理の項目はどちらにも入らない（一時的な失敗かもしれないので、
+/// 記録に残して再試行できるようにする）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrashRestoreOutcome {
+    pub restored: Vec<PathBuf>,
+    pub gone: Vec<PathBuf>,
+}
+
 impl RestoreOutcome {
     /// 何も起きなかった（実績なし）。
     pub fn none() -> Self {
@@ -3005,7 +3022,7 @@ pub trait WritableFileSystem: Send + Sync {
 
     /// サーバー側ごみ箱の項目を元へ戻す（#2712）。`paths` は [`TrashedItem::trash`]。
     ///
-    /// **途中で失敗しても残りを続ける**。1 件でも戻れば [`RestoreOutcome::restored_any`] を立て、
+    /// **途中で失敗しても残りを続ける**。項目別の実績を [`TrashRestoreOutcome`] で返し、
     /// 失敗があれば**最初の失敗**を `Err` で返す（実績は `Result` と別に返す。#1784）。
     /// キャンセルは各項目の前に確認する。
     ///
@@ -3020,8 +3037,11 @@ pub trait WritableFileSystem: Send + Sync {
         _names: Option<&[String]>,
         _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> (RestoreOutcome, Result<(), AppError>) {
-        (RestoreOutcome::none(), Err(unsupported_trash_restore_err()))
+    ) -> (TrashRestoreOutcome, Result<(), AppError>) {
+        (
+            TrashRestoreOutcome::default(),
+            Err(unsupported_trash_restore_err()),
+        )
     }
 
     /// この項目をごみ箱へ送れるか（#1706）。既定は真。

@@ -3,7 +3,8 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, CompressibleFileSystem, DeleteOutcome, FileIdentity, FileItem, FileSystem,
     FileType, ListingSink, NameEquivalence, ProgressInfo, RestoreOutcome, ShellActionFileSystem,
-    TimestampSupport, TransferDest, TrashedItem, WebOpenableFileSystem, WritableFileSystem,
+    TimestampSupport, TransferDest, TrashRestoreOutcome, TrashedItem, WebOpenableFileSystem,
+    WritableFileSystem,
 };
 use crate::domain::watcher::{DirectoryWatch, FsEvent, WatchableFileSystem};
 use std::collections::HashMap;
@@ -43,6 +44,8 @@ pub struct MockFileSystem {
     /// `supports_trash_restore`（#2712）の宣言。既定は `false`（既定実装と同じ）。
     /// `true` のとき `restore_trashed` が [`CallLog::RestoreTrashed`] を記録して成功する。
     pub trash_restore_supported: Arc<Mutex<bool>>,
+    /// `restore_trashed` が「ごみ箱にも無い」(`PathNotFound`) と返すパス(#2712)。既定は空＝全件戻る。
+    pub trash_restore_gone: Arc<Mutex<Vec<PathBuf>>>,
     /// `item_location`（#2714）の基準。`Some(base)` なら `base.sibling_from_fs_path(path)` を返す。
     /// 既定は `None`（既定実装と同じ）。
     pub item_location_base: Arc<Mutex<Option<crate::domain::virtual_path::VirtualPath>>>,
@@ -457,6 +460,7 @@ impl MockFileSystem {
             permanent_delete_supported: Arc::new(Mutex::new(true)),
             virtual_trash_supported: Arc::new(Mutex::new(false)),
             trash_restore_supported: Arc::new(Mutex::new(false)),
+            trash_restore_gone: Arc::new(Mutex::new(Vec::new())),
             item_location_base: Arc::new(Mutex::new(None)),
             exclusive_create_supported: Arc::new(Mutex::new(true)),
             untrashable_paths: Arc::new(Mutex::new(Vec::new())),
@@ -755,6 +759,11 @@ impl MockFileSystem {
     /// 仮想ごみ箱（#1434）の対象かを切り替える。
     pub fn set_virtual_trash_support(&self, supported: bool) {
         *self.virtual_trash_supported.lock().unwrap() = supported;
+    }
+
+    /// `restore_trashed` が「ごみ箱にも無い」と返す項目を設定する（#2712）。
+    pub fn set_trash_restore_gone(&self, paths: Vec<PathBuf>) {
+        *self.trash_restore_gone.lock().unwrap() = paths;
     }
 
     /// サーバー側ごみ箱の復元（#2712）に対応すると宣言するかを切り替える。
@@ -1802,12 +1811,19 @@ impl WritableFileSystem for MockFileSystem {
         names: Option<&[String]>,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> (RestoreOutcome, Result<(), AppError>) {
+    ) -> (TrashRestoreOutcome, Result<(), AppError>) {
         self.calls.lock().unwrap().push(CallLog::RestoreTrashed(
             paths.to_vec(),
             names.map(<[String]>::to_vec),
         ));
-        (RestoreOutcome::restored(), Ok(()))
+        let gone_set = self.trash_restore_gone.lock().unwrap().clone();
+        let (gone, restored): (Vec<PathBuf>, Vec<PathBuf>) =
+            paths.iter().cloned().partition(|p| gone_set.contains(p));
+        let result = match gone.first() {
+            Some(p) => Err(AppError::PathNotFound(p.to_string_lossy().into_owned())),
+            None => Ok(()),
+        };
+        (TrashRestoreOutcome { restored, gone }, result)
     }
 
     fn can_move_to_trash(&self, path: &Path) -> bool {

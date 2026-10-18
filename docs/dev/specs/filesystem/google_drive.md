@@ -322,7 +322,7 @@ id からは分からず、その id を渡してくる側（タブの復元・�
 | 書き出し | `open_export` | ✅ 実装済 | `GET /files/{id}/export?mimeType=...`（5.3.1, #1874）。ネイティブ形式を docx / xlsx / pptx / png 等へ変換して持ち出す（形式は設定で選べる, #1885）。**コピーと外部への D&D／貼り付けだけが通る** |
 | アップロード | `open_write` | ✅ 実装済 | `PATCH /upload/.../files/{id}` (media / resumable) |
 | リネーム | `rename` | ✅ 実装済 | `PATCH /files/{id}` `{ "name", "modifiedTime" }`（#1845。`name` だけの PATCH は更新日時を現在時刻へ進めるため、直前の値を同じ要求へ載せる） |
-| 削除 | `delete_items` / `delete_items_permanently` | ✅ 実装済 | 通常削除は `PATCH /files/{id}` `{ "trashed": true }`（Drive のごみ箱。ID は変わらない。#2712）、完全削除（`Shift+Delete`）は `DELETE /files/{id}`（ごみ箱を経由しない・#862）。**Undo（`Z`）は `restore_trashed` が `{ "trashed": false }` で元へ戻し、Redo（`Y`）は再びごみ箱へ送る。** 取り消しの前に Drive のごみ箱から完全に消された項目は戻せず、その `Z` はエラーになる（Drive 側のごみ箱は 30 日で空になる）。仮想ごみ箱（#1434）は使わない。上書きの `delete_one` と書き出し後始末は従来どおり完全削除 |
+| 削除 | `delete_items` / `delete_items_permanently` | ✅ 実装済 | 通常削除は `PATCH /files/{id}` `{ "trashed": true }`（Drive のごみ箱。ID は変わらない。#2712）、完全削除（`Shift+Delete`）は `DELETE /files/{id}`（ごみ箱を経由しない・#862）。**Undo（`Z`）は `restore_trashed` が `{ "trashed": false }` で元へ戻し、Redo（`Y`）は再びごみ箱へ送る。** 取り消しの前に Drive のごみ箱から完全に消された項目は戻せずエラーになる（untrash の 404 を `PathNotFound` に写し、その項目は記録から外れて履歴を塞がない。Drive 側のごみ箱は 30 日で空になる）。仮想ごみ箱（#1434）は使わない。上書きの `delete_one` と書き出し後始末は従来どおり完全削除 |
 | コピー | `copy_items` | ✅ 実装済 | ファイルは `POST /files/{id}/copy`、フォルダーは階層再現（5.5.1, #1844） |
 | 移動 | `move_items` | ✅ 実装済 | `PATCH /files/{id}?addParents=...&removeParents=...` |
 | 複製 | `duplicate_item` | ✅ 実装済 | コピーと同じ `copy_item` を通る（フォルダーは階層再現） |
@@ -475,7 +475,9 @@ GET /files/{id}/export?mimeType={書き出す形式}
 
 **変換した項目は `ItemOutcomeKind::Converted` として返す**（`copy_one_item`）。書き出した `.docx` は
 Drive のネイティブ文書と同一物ではなく、コメント・変更履歴・共同編集の状態が落ちる。`Copied` を
-返すと `MoveJob` が出所を削除し、それらは変換後の書き出しでは復元できない（出所の削除は Drive のごみ箱行き〔#2712〕なので、Web のごみ箱からは戻せる）。
+返すと `MoveJob` が出所を削除し、それらは変換後の書き出しでは復元できない（出所の削除は Drive のごみ箱行き〔#2712〕なので、Web のごみ箱からは戻せる。Drive のごみ箱は
+容量に数えられ最大 30 日残る——ローカルの FS 跨ぎ移動の出所がシェルのごみ箱へ行くのと同じ扱い。
+フォルダー同期のミラーの余剰削除も同じく Drive のごみ箱行きになる）。
 
 **`CopiedPartial` には畳まない**（PR#1884 レビュー P2）。あちらは Move の出所削除を抑えると同時に
 **宛先を Undo の記録から落とす**ので、安全に取り消せる Copy まで取り消せなくなる。抑止したいのは

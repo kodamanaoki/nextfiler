@@ -1441,17 +1441,23 @@ fn restore_trashed_untrashes_each_item() {
     result.expect("restore should succeed");
     a.assert();
     b.assert();
-    assert!(outcome.restored_any);
+    assert_eq!(outcome.restored, ps(&["gdrive://A", "gdrive://B"]));
+    assert!(outcome.gone.is_empty());
 }
 
-/// 1 件目が失敗しても 2 件目を続け、実績は立て、最初の失敗を返す（#2712）。
+fn ps(v: &[&str]) -> Vec<PathBuf> {
+    v.iter().map(PathBuf::from).collect()
+}
+
+/// 1 件目が（404 以外で）失敗しても 2 件目を続け、戻せた分だけ `restored`、失敗した項目は
+/// どちらにも入れず（再試行できる）、最初の失敗を返す（#2712）。
 #[test]
 fn restore_trashed_continues_past_a_failure() {
     let mut server = Server::new();
     let a = server
         .mock("PATCH", "/files/A")
-        .with_status(404)
-        .with_body(r#"{"error":{"code":404,"message":"not found"}}"#)
+        .with_status(403)
+        .with_body(r#"{"error":{"code":403,"message":"forbidden"}}"#)
         .expect(1)
         .create();
     let b = server
@@ -1463,17 +1469,70 @@ fn restore_trashed_continues_past_a_failure() {
         .create();
 
     let fs = create_test_fs(&server.url());
-    let (outcome, result) = fs.restore_trashed(
-        &[PathBuf::from("gdrive://A"), PathBuf::from("gdrive://B")],
-        None,
-        None,
-        None,
-    );
+    let (outcome, result) =
+        fs.restore_trashed(&ps(&["gdrive://A", "gdrive://B"]), None, None, None);
 
     a.assert();
     b.assert();
-    assert!(outcome.restored_any);
+    assert_eq!(outcome.restored, ps(&["gdrive://B"]));
+    assert!(
+        outcome.gone.is_empty(),
+        "一時的な失敗を「無い」と確定しない"
+    );
     assert!(result.is_err());
+}
+
+/// untrash の 404 はごみ箱からも無い項目＝`gone`（`PathNotFound`）。200 の項目は `restored`（#2712）。
+#[test]
+fn restore_trashed_reports_404_as_gone() {
+    let mut server = Server::new();
+    let a = server
+        .mock("PATCH", "/files/A")
+        .with_status(404)
+        .with_body(r#"{"error":{"code":404,"message":"not found"}}"#)
+        .expect(1)
+        .create();
+    let b = server
+        .mock("PATCH", "/files/B")
+        .with_status(200)
+        .with_body(r#"{"id":"B"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let (outcome, result) =
+        fs.restore_trashed(&ps(&["gdrive://A", "gdrive://B"]), None, None, None);
+
+    a.assert();
+    b.assert();
+    assert_eq!(outcome.gone, ps(&["gdrive://A"]));
+    assert_eq!(outcome.restored, ps(&["gdrive://B"]));
+    assert!(matches!(result, Err(AppError::PathNotFound(_))));
+}
+
+/// キャンセルが立っていれば 1 件も PATCH せず、実績は空で `OperationCancelled`（#2712）。
+#[test]
+fn restore_trashed_stops_on_cancel() {
+    let mut server = Server::new();
+    let any = server
+        .mock("PATCH", Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"id":"A"}"#)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let (outcome, result) = fs.restore_trashed(
+        &ps(&["gdrive://A", "gdrive://B"]),
+        None,
+        None,
+        Some(&cancel),
+    );
+
+    any.assert();
+    assert!(outcome.restored.is_empty() && outcome.gone.is_empty());
+    assert!(matches!(result, Err(AppError::OperationCancelled)));
 }
 
 // ─── 外部オープン（#858）─────────────────────────────────────────────────────

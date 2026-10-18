@@ -914,13 +914,23 @@ fn restore_items_job_uses_trash_restore_without_shell() {
     assert!(mock.as_shell_actionable().is_none());
     let paths = vec![PathBuf::from("gdrive://A"), PathBuf::from("gdrive://B")];
     let names = vec!["a.txt".to_string(), "b.txt".to_string()];
-    let (res, _info) = run(RestoreItemsJob {
+    let (res, info) = run(RestoreItemsJob {
         paths: paths.clone(),
         names: Some(names.clone()),
         fs: mock.clone(),
         hwnd: None,
     });
     res.expect("trash restore should succeed");
+    let info = info.expect("実績を載せる");
+    assert_eq!(
+        info.items,
+        paths
+            .iter()
+            .map(|p| (p.clone(), p.clone()))
+            .collect::<Vec<_>>()
+    );
+    assert!(info.trash_gone.is_empty());
+    assert!(info.changed_any);
     let calls: Vec<_> = mock
         .get_calls()
         .into_iter()
@@ -950,4 +960,26 @@ fn restore_items_job_rejects_fs_without_any_restore() {
             .iter()
             .any(|c| matches!(c, CallLog::RestoreTrashed(..)))
     );
+}
+
+/// ごみ箱にも無い項目は `trash_gone` に載り、戻せた項目だけ `items` に載る。ジョブはエラーで
+/// 返る（トースト用）。実績を載せない・`gone` を `items` に混ぜる、で落ちる。
+#[test]
+fn restore_items_job_reports_gone_items() {
+    let mock = Arc::new(MockFileSystem::new(vec![]));
+    mock.set_trash_restore_support(true);
+    mock.set_trash_restore_gone(vec![PathBuf::from("gdrive://B")]);
+    let (res, info) = run(RestoreItemsJob {
+        paths: vec![PathBuf::from("gdrive://A"), PathBuf::from("gdrive://B")],
+        names: None,
+        fs: mock.clone(),
+        hwnd: None,
+    });
+    assert!(matches!(res, Err(AppError::PathNotFound(_))));
+    let info = info.expect("失敗でも実績を載せる");
+    assert_eq!(
+        info.items,
+        vec![(PathBuf::from("gdrive://A"), PathBuf::from("gdrive://A"))]
+    );
+    assert_eq!(info.trash_gone, vec![PathBuf::from("gdrive://B")]);
 }
