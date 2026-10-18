@@ -1,6 +1,6 @@
 use super::*;
 use crate::domain::FileSystem;
-use crate::infrastructure::zip_edit::replace_count;
+use crate::infrastructure::zip_edit::tests::replace_count;
 use crate::infrastructure::zip_provider::ZipArchiveProvider;
 use crate::tests::mocks::MockArchiveProvider;
 use std::os::windows::fs::OpenOptionsExt;

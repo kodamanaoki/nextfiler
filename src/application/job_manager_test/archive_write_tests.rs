@@ -10,7 +10,7 @@ use crate::domain::file_system::{FileSystem, ProgressInfo};
 use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
 use crate::infrastructure::archive_filesystem::ArchiveFileSystem;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
-use crate::infrastructure::zip_edit::replace_count;
+use crate::infrastructure::zip_edit::tests::replace_count;
 use crate::infrastructure::zip_provider::ZipArchiveProvider;
 use crate::tests::mocks::FixedChoiceDelegate;
 use std::fs::File;

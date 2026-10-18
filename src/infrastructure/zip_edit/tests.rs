@@ -1,6 +1,7 @@
 use super::*;
 use crate::domain::archive_provider::ArchiveProvider;
 use crate::infrastructure::dos_time::dos_local_to_system_time;
+use crate::infrastructure::local_filesystem::archive_source::testing::Script;
 use crate::infrastructure::zip_provider::ZipArchiveProvider;
 use crate::tests::zip_fixtures::{
     SJIS_HYOU, SJIS_NIHONGO_TXT, build_legacy_zip, make_zip_with_raw_entry_names,
@@ -10,6 +11,21 @@ use zip::CompressionMethod;
 use zip::write::{ExtendedFileOptions, FileOptions};
 
 const CP932: u32 = 932;
+
+static REPLACE_COUNTS: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// `apply` が置き換えに成功したときに数える（パスごと）。
+pub(super) fn record_replace(archive: &Path) {
+    let mut map = REPLACE_COUNTS.lock().unwrap_or_else(|p| p.into_inner());
+    *map.entry(lock_key(archive)).or_default() += 1;
+}
+
+/// その書庫で置き換えが成功した回数（テスト専用の観測口。パスごとに数える）。
+pub(crate) fn replace_count(archive: &Path) -> usize {
+    let map = REPLACE_COUNTS.lock().unwrap_or_else(|p| p.into_inner());
+    map.get(&lock_key(archive)).copied().unwrap_or(0)
+}
 
 /// `(名前, Some(中身))` はファイル、`(名前, None)` はディレクトリ。zip クレートで UTF-8 の書庫を作る。
 fn make_zip(path: &Path, entries: &[(&str, Option<&[u8]>)]) {
@@ -862,6 +878,226 @@ fn a_failed_restore_keeps_the_backup() {
     assert_eq!(left.len(), 1, "{left:?}");
     assert!(left[0].starts_with("a.zip.~nfbak"), "{left:?}");
     assert_eq!(std::fs::read(dir.path().join(&left[0])).unwrap(), b"OLD");
+}
+
+// ─── アクセス拒否の写し方（#2710） ───────────────────────────────────────────
+
+/// `ReplaceFileW` の 5 はローカルの書庫なら `WriteAccessDenied`（書庫を名指す）。書庫は無傷で、
+/// バックアップも一時も残さない。
+#[test]
+fn replace_access_denied_is_write_access_denied_for_a_local_archive() {
+    let dir = tmp();
+    let (archive, temp) = replace_fixture(dir.path());
+    let ops = FakeOps {
+        renames_archive_to_backup: false,
+        replace_error: 5,
+        fail_move_new: false,
+        fail_restore: false,
+    };
+    let err = replace_file_with(&archive, temp, &ops).unwrap_err();
+    assert!(
+        matches!(&err, AppError::WriteAccessDenied(p) if *p == archive.display().to_string()),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(&archive).unwrap(), b"OLD");
+    assert_eq!(dir_names(dir.path()), ["a.zip"]);
+}
+
+/// 使用中（32）は従来どおり「他のプログラムが使用している可能性」のまま。5 と取り違えない。
+#[test]
+fn replace_sharing_violation_stays_replace_failed() {
+    let dir = tmp();
+    let (archive, temp) = replace_fixture(dir.path());
+    let ops = FakeOps {
+        renames_archive_to_backup: false,
+        replace_error: 32,
+        fail_move_new: false,
+        fail_restore: false,
+    };
+    let err = replace_file_with(&archive, temp, &ops).unwrap_err();
+    let expected = AppError::ArchiveError(ErrorDetail::key(
+        "error-detail-archive-write-replace-failed",
+    ));
+    assert_eq!(format!("{err:?}"), format!("{expected:?}"));
+    assert_eq!(std::fs::read(&archive).unwrap(), b"OLD");
+}
+
+/// 読み取り専用属性の書庫は、本物の `ReplaceFileW` が 5 を返す（#2710 で実測）。
+/// 書き込みの拒否として断り、書庫のバイトも属性も変えず、作業用のファイルを残さない。
+#[test]
+fn a_read_only_archive_is_refused_as_write_access_denied() {
+    let dir = tmp();
+    let path = dir.path().join("a.zip");
+    make_zip(&path, &[("a.txt", Some(b"a"))]);
+    let before = std::fs::read(&path).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&path, perms).unwrap();
+
+    let mut p = plan();
+    p.additions.push(empty_file("b.txt"));
+    let result = apply(&path, CP_UTF8, &p, None);
+
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    let was_read_only = perms.readonly();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&path, perms).unwrap();
+
+    let err = result.unwrap_err();
+    assert!(
+        matches!(&err, AppError::WriteAccessDenied(p) if *p == path.display().to_string()),
+        "{err:?}"
+    );
+    assert!(was_read_only, "属性を外さない");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(dir_names(dir.path()), ["a.zip"]);
+}
+
+/// 拒否 ACE を外してから tempdir を消させる。付けたままだと器を消せず後始末が残る。
+struct DenyAceGuard {
+    dir: std::path::PathBuf,
+    sid: &'static str,
+}
+
+impl Drop for DenyAceGuard {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("icacls")
+            .args([
+                &*self.dir.to_string_lossy(),
+                "/remove:d",
+                &format!("*{}", self.sid),
+            ])
+            .output();
+    }
+}
+
+/// ファイルの作成を拒むフォルダー（保護された場所の再現）では、一時ファイルを作る時点で 5 になる。
+/// 書庫は読めるので読み取りの拒否と取り違えず、書き込みの拒否として書庫を名指す。
+#[test]
+fn a_folder_refusing_file_creation_is_refused_as_write_access_denied() {
+    let sid = crate::infrastructure::user_sid::current_user_sid().expect("ユーザー SID");
+    let dir = tmp();
+    let path = dir.path().join("a.zip");
+    make_zip(&path, &[("a.txt", Some(b"a"))]);
+    let before = std::fs::read(&path).unwrap();
+
+    let _guard = DenyAceGuard {
+        dir: dir.path().to_path_buf(),
+        sid,
+    };
+    // WD = ファイルの作成（フォルダーに対しては FILE_ADD_FILE）。継承させない。
+    let out = std::process::Command::new("icacls")
+        .args([
+            &*dir.path().to_string_lossy(),
+            "/deny",
+            &format!("*{sid}:(WD)"),
+        ])
+        .output()
+        .expect("icacls の起動に失敗");
+    assert!(out.status.success(), "icacls /deny が失敗した: {out:?}");
+
+    let mut p = plan();
+    p.deletions.push("a.txt".into());
+    let err = apply(&path, CP_UTF8, &p, None).unwrap_err();
+    assert!(
+        matches!(&err, AppError::WriteAccessDenied(p) if *p == path.display().to_string()),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(dir_names(dir.path()), ["a.zip"]);
+}
+
+// ─── 読み口の瞬断（#2710） ───────────────────────────────────────────────────
+
+/// `ERROR_UNEXP_NET_ERR`。NAS の一過性エラー（`ArchiveSource` が開き直して再開する種別）。
+const UNEXP_NET_ERR: i32 = 59;
+
+/// `bytes` を中身とする読み口を開く手。`n` 本目（0 始まり。0 が EOCD の検査とバイト範囲の写し、
+/// 1 が `ZipArchive`）に開く `Script` へ `prepare` を掛ける。
+fn scripted_open<'a>(
+    bytes: Vec<u8>,
+    cancel: Option<&'a AtomicBool>,
+    prepare: impl Fn(usize, &Script) + 'a,
+) -> impl FnMut() -> io::Result<(Box<dyn ReadSeek + 'a>, SourceFailure)> + 'a {
+    let mut n = 0;
+    move || {
+        let script = Script::new(bytes.clone());
+        prepare(n, &script);
+        n += 1;
+        let source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, cancel)?;
+        let failure = source.failure();
+        Ok((Box::new(source) as Box<dyn ReadSeek + 'a>, failure))
+    }
+}
+
+fn two_entry_zip(dir: &Path) -> (std::path::PathBuf, Vec<u8>) {
+    let path = dir.join("a.zip");
+    make_zip(
+        &path,
+        &[("a.txt", Some(b"alpha")), ("b.txt", Some(b"beta"))],
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    (path, bytes)
+}
+
+/// 2 本の読み口がどちらも 1 回ずつ瞬断しても、開き直して編集を終える。素の `File` では
+/// 操作ごと失敗していた（書庫は変わらないが、大きな書庫を NAS 上で編集すると目立つ）。
+#[test]
+fn a_transient_read_failure_while_editing_is_resumed() {
+    let dir = tmp();
+    let (path, bytes) = two_entry_zip(dir.path());
+    let mut p = plan();
+    p.deletions.push("a.txt".into());
+    let mut open = scripted_open(bytes, None, |_, s| {
+        s.schedule_read_failure(0, UNEXP_NET_ERR)
+    });
+    apply_with(&path, CP_UTF8, &p, None, &mut open).unwrap();
+    assert_eq!(
+        read_all(&path),
+        vec![("b.txt".to_string(), b"beta".to_vec())]
+    );
+}
+
+/// 再開を使い切った `ZipArchive` 側の失敗は、書庫の破損（`ArchiveError`）でなく原因の `Io` で返る。
+/// 書庫は 1 バイトも変えない。
+#[test]
+fn an_exhausted_resume_is_an_io_error_not_a_damaged_archive() {
+    let dir = tmp();
+    let (path, bytes) = two_entry_zip(dir.path());
+    let mut p = plan();
+    p.deletions.push("a.txt".into());
+    let mut open = scripted_open(bytes.clone(), None, |n, s| {
+        if n == 1 {
+            for _ in 0..8 {
+                s.schedule_read_failure(0, UNEXP_NET_ERR);
+            }
+        }
+    });
+    let err = apply_with(&path, CP_UTF8, &p, None, &mut open).unwrap_err();
+    assert!(
+        matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(UNEXP_NET_ERR)),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(dir_names(dir.path()), ["a.zip"]);
+}
+
+/// 取り消した後の瞬断は、読み口が再開せずに元の I/O 失敗を返す。それを「入出力エラー」でなく
+/// 取り消しとして返す（#2710 セルフレビュー M1）。
+#[test]
+fn a_transient_failure_after_cancellation_is_reported_as_cancelled() {
+    let dir = tmp();
+    let (path, bytes) = two_entry_zip(dir.path());
+    let mut p = plan();
+    p.deletions.push("a.txt".into());
+    let token = AtomicBool::new(true);
+    let mut open = scripted_open(bytes.clone(), Some(&token), |_, s| {
+        s.schedule_read_failure(0, UNEXP_NET_ERR)
+    });
+    let err = apply_with(&path, CP_UTF8, &p, Some(&token), &mut open).unwrap_err();
+    assert!(matches!(err, AppError::OperationCancelled), "{err:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
 
 // ─── ファイルとフォルダーの同名衝突（#1477 セルフレビュー H3） ───────────────

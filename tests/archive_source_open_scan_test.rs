@@ -21,6 +21,11 @@
 //! - `src/infrastructure/` 直下の `*_provider.rs` と、その子モジュール `*_provider/` 配下
 //!   （`iso_provider/udf.rs` がその形。`mod.rs` を使わない分割規約に合わせる）
 //! - `src/infrastructure/local_filesystem/archive.rs`（作成側・展開側）と `archive/` 配下
+//! - `src/infrastructure/` 直下の `*_edit.rs` と、その子モジュール `*_edit/` 配下（ZIP の編集合成器
+//!   `zip_edit.rs` のような書庫編集の実装。次に `tar_edit.rs` などを足しても自動で入る。#2710）。
+//!   `src/infrastructure/` 直下の `*_edit` という名前は書庫編集の実装に使う。子のうち `tests.rs`
+//!   だけは外し、それが親の `#[cfg(test)]` の後ろで宣言されたテスト専用モジュールであることを
+//!   [`excluded_edit_test_modules_are_test_only`] が別に見る
 //!
 //! 各ファイルの**非テスト行**（列 0 の `#[cfg(test)]` より前）に、ファイルを読みで開く素の形を
 //! 1 件も許さない。`File::open(` だけを禁じると `OpenOptions::new().read(true).open(` や
@@ -79,10 +84,22 @@ fn is_target(rel: &str) -> bool {
     let (head, _) = under_infra.split_once('/').unwrap_or((under_infra, ""));
     let provider_at_top = under_infra.ends_with("_provider.rs") && !under_infra.contains('/');
     let provider_submodule = head.ends_with("_provider") && under_infra.contains('/');
+    let edit_at_top = under_infra.ends_with("_edit.rs") && !under_infra.contains('/');
+    let edit_submodule =
+        head.ends_with("_edit") && under_infra.contains('/') && !is_edit_test_module(under_infra);
     provider_at_top
         || provider_submodule
+        || edit_at_top
+        || edit_submodule
         || under_infra == "local_filesystem/archive.rs"
         || under_infra.starts_with("local_filesystem/archive/")
+}
+
+/// `*_edit/tests.rs`（`src/infrastructure/` からの相対）か。走査から外すのはこの形だけ。
+fn is_edit_test_module(under_infra: &str) -> bool {
+    under_infra
+        .split_once('/')
+        .is_some_and(|(head, rest)| head.ends_with("_edit") && rest == "tests.rs")
 }
 
 fn target_files() -> Vec<PathBuf> {
@@ -97,7 +114,9 @@ fn target_files() -> Vec<PathBuf> {
 /// 切り出しは「テスト専用領域はファイル末尾の `mod tests` 1 つ」という現状の慣習に依存する。
 /// 慣習が崩れて `#[cfg(test)]` の後ろに本番コードが続くと、そこは走査の外へ落ちて**黙って盲目に
 /// なる**ので、前提のほうを検査にする: 列 0 の `#[cfg(test)]` は高々 1 個で、付く項目は `mod`、
-/// その閉じ `}`（列 0 の `}` だけの行）が在って、より後ろに空行以外が無いこと。崩したときはこの関数を領域単位の判定へ広げる
+/// その閉じ `}`（列 0 の `}` だけの行）が在って、より後ろに空行以外が無いこと。
+/// 外部宣言 `mod tests;`（`;` で終わる 1 行）のときは閉じ `}` が無いので、その行より後ろに空行以外が
+/// 無いことを要求して受け入れる（`zip_edit.rs` のようにテストを `zip_edit/tests.rs` へ出す形）。崩したときはこの関数を領域単位の判定へ広げる
 /// （`tests/architecture_dependency_doc_test.rs` の `classify_lines` がその形）。
 fn production_region<'a>(src: &'a str, name: &str) -> &'a str {
     let (cut, markers) = first_top_level_cfg_test(src);
@@ -128,6 +147,22 @@ fn production_region<'a>(src: &'a str, name: &str) -> &'a str {
         "{name}: 列 0 の `#[cfg(test)]` が `{item}` に付いている。走査はここより後ろを見ないので、\
          テスト専用領域は `mod tests` 1 つにまとめること"
     );
+    // 外部宣言（`mod tests;` / `pub(crate) mod tests;`）: 宣言行より後ろが空行だけであること。
+    if item.trim_end().ends_with(';') {
+        let mut seen_item = false;
+        for line in lines {
+            if !seen_item {
+                seen_item = line == item;
+            } else {
+                assert!(
+                    line.trim().is_empty(),
+                    "{name}: 外部宣言 `{item}` の後ろに `{line}` が続いている。走査の外へ落ちるので、\
+                     本番コードは `#[cfg(test)]` より前へ置くこと"
+                );
+            }
+        }
+        return &src[..cut];
+    }
     let mut closed = false;
     for line in lines {
         if closed {
@@ -140,13 +175,13 @@ fn production_region<'a>(src: &'a str, name: &str) -> &'a str {
             closed = true;
         }
     }
-    // 閉じが見つからない形（外部宣言 `mod tests;`・`} // tests` のような閉じ行）は、上の後続検査が
+    // 閉じが見つからない形（`} // tests` のような閉じ行）は、上の後続検査が
     // 1 行も見ないまま通るので、閉じ自体を必須にする（PR#2172 レビュー P2）。
     assert!(
         closed,
         "{name}: `#[cfg(test)]` の項目の閉じ `}}`（列 0 の `}}` だけの行）が見つからない。\
-         外部宣言 `mod tests;` や `}} // …` の閉じ行では、以降の本番コードを走査が見られない。\
-         テスト専用領域はインラインの `mod tests {{ … }}` にすること"
+         `}} // …` のような閉じ行では、以降の本番コードを走査が見られない。\
+         テスト専用領域は `mod tests {{ … }}` か外部宣言 `mod tests;` にすること"
     );
     &src[..cut]
 }
@@ -225,7 +260,11 @@ fn archives_are_never_opened_with_a_raw_file_handle() {
 #[test]
 fn the_scan_targets_are_derived_not_enumerated() {
     let targets: Vec<String> = target_files().iter().map(|p| rel(p)).collect();
-    for anchor in [MISSED_ONCE, "src/infrastructure/zip_provider.rs"] {
+    for anchor in [
+        MISSED_ONCE,
+        "src/infrastructure/zip_provider.rs",
+        "src/infrastructure/zip_edit.rs",
+    ] {
         assert!(
             targets.iter().any(|t| t == anchor),
             "{anchor} が走査対象に入っていない。ファイルが移動したなら is_target を追随させること。対象: {targets:?}"
@@ -244,6 +283,45 @@ fn the_scan_targets_are_derived_not_enumerated() {
             "{name}: 非テスト本文が空。切り出しが本番コードごと捨てている"
         );
     }
+}
+
+/// 走査から外した `*_edit/tests.rs` が、本当にテスト専用モジュールであること（#2710）。
+///
+/// 外す根拠はファイル名だけなので、親（`*_edit.rs`）の非テスト本文が `mod tests` を宣言して
+/// いれば——`#[cfg(test)]` を外して本番のモジュールにしたら——その中身は誰にも見られなくなる。
+/// 該当が 1 件も無いと何も見ずに緑で通るので、件数も見る。
+#[test]
+fn excluded_edit_test_modules_are_test_only() {
+    let mut seen = 0;
+    for path in rust_files() {
+        let name = rel(&path);
+        let Some(under_infra) = name.strip_prefix("src/infrastructure/") else {
+            continue;
+        };
+        if !is_edit_test_module(under_infra) {
+            continue;
+        }
+        seen += 1;
+        assert!(!is_target(&name), "{name} が走査対象に入っている");
+        let (head, _) = under_infra.split_once('/').expect("子モジュール");
+        let parent = format!("src/infrastructure/{head}.rs");
+        let src = std::fs::read_to_string(&parent)
+            .unwrap_or_else(|e| panic!("{name} の親 {parent} を読めない: {e}"));
+        let full = lex(&src).masked;
+        let production = lex(production_region(&src, &parent)).masked;
+        assert!(
+            full.contains("mod tests;"),
+            "{parent} が `mod tests;` を宣言していない（{name} の親でない）"
+        );
+        assert!(
+            !production.contains("mod tests"),
+            "{parent} の非テスト本文が `mod tests` を宣言している。{name} は本番のモジュールなので走査から外せない"
+        );
+    }
+    assert!(
+        seen >= 1,
+        "`*_edit/tests.rs` が 1 件も無い（zip_edit/tests.rs が移動したなら追随させること）"
+    );
 }
 
 /// 集約先が生きていること。
@@ -377,10 +455,20 @@ fn a_cfg_test_on_a_non_module_item_is_rejected() {
 }
 
 #[test]
-#[should_panic(expected = "が見つからない")]
-fn an_external_test_module_declaration_is_rejected() {
+#[should_panic(expected = "外部宣言")]
+fn an_external_test_module_declaration_followed_by_production_code_is_rejected() {
     let src = "fn prod() {}\n#[cfg(test)]\nmod tests;\nfn late() {}\n";
     production_region(src, "external_mod");
+}
+
+#[test]
+fn an_external_test_module_declaration_at_the_end_is_accepted() {
+    for src in [
+        "fn prod() {}\n#[cfg(test)]\nmod tests;\n",
+        "fn prod() {}\n#[cfg(test)]\npub(crate) mod tests;\n\n",
+    ] {
+        assert_eq!(production_region(src, "external_ok"), "fn prod() {}\n");
+    }
 }
 
 #[test]
