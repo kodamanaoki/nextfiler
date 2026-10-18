@@ -272,6 +272,16 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn take_pending_middle_click(&self) -> Option<usize> {
         self.take_pending_middle_click()
     }
+    fn take_pending_tip_thumbnail(&self) -> Option<(usize, usize)> {
+        self.take_pending_tip_thumbnail()
+    }
+    fn apply_tip_thumbnail(
+        &self,
+        source_id: usize,
+        thumb: Option<Box<dyn crate::application::roles_updater::ThumbBitmap>>,
+    ) {
+        self.apply_tip_thumbnail(source_id, thumb);
+    }
     fn apply_saved_column_widths(&self, widths: &std::collections::BTreeMap<String, i32>) {
         self.apply_saved_column_widths(widths);
     }

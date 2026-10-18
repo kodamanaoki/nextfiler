@@ -816,6 +816,10 @@ impl ItemListView {
             // 旧 HBITMAP を解放する。再解決は呼び出し側の remove_role_item→再投入で行われ、Icon
             // フォールバックで戻っても旧サムネイルが残らない（#534 PR レビュー指摘）。
             state.thumbnails.remove(applied.source_id);
+            // チップのサムネイル（#1435）も内容/パス依存。
+            state.tip_thumbs.remove(applied.source_id);
+            // 変わる前に頼んだ生成の結果も受け取らない（届くと古い絵がキャッシュへ戻る）。
+            state.tip_requested.forget_if(applied.source_id);
             // 非同期解決のセルテキスト（「状態」列, #1105）も同じ理由で無効化する。クラウド同期
             // 状態は内容更新でも変わる（編集直後は「同期保留中」）ため、古い値を残さない。
             state

@@ -1898,10 +1898,12 @@ fn draw_grid_placeholder_icon(
 }
 
 /// サムネイル `HBITMAP`（生ハンドル値）を枠 `(bx, by, bw, bh)` へアスペクト比維持で中央描画する。
-/// 32bpp は事前乗算アルファとして `AlphaBlend`、それ以外は `StretchBlt`（HALFTONE）で拡縮する。
+/// 合成（32bpp は `AlphaBlend`、それ以外は `StretchBlt`）は [`paint::blit_bitmap`] に任せる。
 ///
 /// 戻り値は**実際に描いた矩形**（アスペクト比維持のため枠より小さい辺がある）。呼び出し側が
 /// シェルのオーバーレイ（#898）をその左下へ重ねるために使う。描けなかった場合は `None`。
+///
+/// [`paint::blit_bitmap`]: crate::presentation::paint::blit_bitmap
 fn blit_thumbnail(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     raw: isize,
@@ -1910,54 +1912,29 @@ fn blit_thumbnail(
     bw: i32,
     bh: i32,
 ) -> Option<Rect> {
-    unsafe {
-        let hbmp = HBITMAP(raw as *mut core::ffi::c_void);
-        let mut bm = BITMAP::default();
-        if GetObjectW(
-            hbmp.into(),
-            std::mem::size_of::<BITMAP>() as i32,
-            Some(&mut bm as *mut _ as *mut _),
-        ) == 0
-            || bm.bmWidth <= 0
-            || bm.bmHeight <= 0
-        {
-            return None;
-        }
-        let (sw, sh) = (bm.bmWidth, bm.bmHeight);
-        // アスペクト比を保って **DPI スケール後の枠いっぱい** に収める（#535 P2）。枠は DPI に
-        // 追従して拡大するが、resolver の生成要求は 96px 固定（`DEFAULT_THUMBNAIL_SIZE`）のため、
-        // ここで拡大を禁止すると 200% DPI 等で実サムネイルだけ枠の半分の大きさになり、プレース
-        // ホルダ/ラベルと不揃いになる。枠へフィットさせるため上下方向いずれにもスケールする
-        // （高 DPI では 96px 元画像の拡大でやや甘くなるが、生成側の DPI 対応は #534 の領分）。
-        let scale = f32::min(bw as f32 / sw as f32, bh as f32 / sh as f32);
-        let dw = ((sw as f32 * scale).round() as i32).max(1);
-        let dh = ((sh as f32 * scale).round() as i32).max(1);
-        let dx = bx + (bw - dw) / 2;
-        let dy = by + (bh - dh) / 2;
-
-        let mem = CreateCompatibleDC(Some(hdc));
-        let old = SelectObject(mem, hbmp.into());
-        if bm.bmBitsPixel == 32 {
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            let _ = AlphaBlend(hdc, dx, dy, dw, dh, mem, 0, 0, sw, sh, blend);
-        } else {
-            SetStretchBltMode(hdc, STRETCH_HALFTONE);
-            let _ = StretchBlt(hdc, dx, dy, dw, dh, Some(mem), 0, 0, sw, sh, SRCCOPY);
-        }
-        SelectObject(mem, old);
-        let _ = DeleteDC(mem);
-        Some(Rect {
-            x: dx,
-            y: dy,
-            width: dw,
-            height: dh,
-        })
-    }
+    let (sw, sh) = crate::presentation::paint::bitmap_size(raw)?;
+    // アスペクト比を保って **DPI スケール後の枠いっぱい** に収める（#535 P2）。枠は DPI に
+    // 追従して拡大するが、resolver の生成要求は 96px 固定（`DEFAULT_THUMBNAIL_SIZE`）のため、
+    // ここで拡大を禁止すると 200% DPI 等で実サムネイルだけ枠の半分の大きさになり、プレース
+    // ホルダ/ラベルと不揃いになる。枠へフィットさせるため上下方向いずれにもスケールする
+    // （高 DPI では 96px 元画像の拡大でやや甘くなるが、生成側の DPI 対応は #534 の領分）。
+    let scale = f32::min(bw as f32 / sw as f32, bh as f32 / sh as f32);
+    let dw = ((sw as f32 * scale).round() as i32).max(1);
+    let dh = ((sh as f32 * scale).round() as i32).max(1);
+    let dx = bx + (bw - dw) / 2;
+    let dy = by + (bh - dh) / 2;
+    let dst = RECT {
+        left: dx,
+        top: dy,
+        right: dx + dw,
+        bottom: dy + dh,
+    };
+    crate::presentation::paint::blit_bitmap(hdc, raw, dst).then_some(Rect {
+        x: dx,
+        y: dy,
+        width: dw,
+        height: dh,
+    })
 }
 
 /// 切り取り薄表示（#872）のゴースト化に使う、描画前後 2 段のヘルパの前段が控える背景。

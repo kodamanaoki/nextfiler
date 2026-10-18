@@ -26,6 +26,7 @@ use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HGDIOBJ};
 use windows::Win32::UI::Shell::{
     IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
+    SIIGBF_THUMBNAILONLY,
 };
 use windows::core::{Interface, PCWSTR};
 
@@ -362,6 +363,11 @@ pub struct ThumbnailResolver {
     size: i32,
     /// アイコンへフォールバックするときに使うチューニング（#1374）。
     tuning: IconTuning,
+    /// 本物のサムネイルだけを返すか（#1435）。`SIIGBF_BIGGERSIZEOK` だけだと、サムネイルを
+    /// 作れない項目でもシェルは大きなアイコンを描いた画像を成功で返す。グリッドはそれでよい
+    /// （枠を埋める絵が要る）が、インフォチップに添えると「同じアイコンの拡大」が出るだけなので、
+    /// チップ用は `SIIGBF_THUMBNAILONLY` を足して失敗させ、アイコンへフォールバックさせる。
+    thumbnail_only: bool,
 }
 
 impl ThumbnailResolver {
@@ -374,6 +380,16 @@ impl ThumbnailResolver {
         Self {
             size: DEFAULT_THUMBNAIL_SIZE,
             tuning,
+            thumbnail_only: false,
+        }
+    }
+
+    /// 本物のサムネイルだけを返すリゾルバ（インフォチップ用, #1435）。サムネイルを作れない
+    /// 項目はアイコンへフォールバックする（呼び出し側は `RoleValue::Icon` を「絵なし」と読む）。
+    pub fn thumbnail_only(tuning: IconTuning) -> Self {
+        Self {
+            thumbnail_only: true,
+            ..Self::with_tuning(tuning)
         }
     }
 
@@ -400,8 +416,13 @@ impl ThumbnailResolver {
             let factory: IShellItemImageFactory =
                 item.cast().map_err(|e| AppError::Io(e.into()))?;
             let size = SIZE { cx: size, cy: size };
+            let flags = if self.thumbnail_only {
+                SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY
+            } else {
+                SIIGBF_BIGGERSIZEOK
+            };
             let hbitmap = factory
-                .GetImage(size, SIIGBF_BIGGERSIZEOK)
+                .GetImage(size, flags)
                 .map_err(|e| AppError::Io(e.into()))?;
             Ok(Box::new(GdiThumbBitmap(hbitmap)))
         }
@@ -456,6 +477,11 @@ impl ThumbnailResolver {
     /// [`resolve_icon`] に委ねる（#1374。サムネイル生成に失敗したときのフォールバックでも
     /// アイコン取得のチューニングは効く）。
     fn icon_fallback(&self, item: &RoleItem) -> RoleValue {
+        // チップ用（#1435）はアイコンを「絵なし」と読んで捨てるので、シェルへ引きに行かない
+        // （ネットワーク上では 1 回ずつの `SHGetFileInfoW` が無駄な I/O になる）。
+        if self.thumbnail_only {
+            return RoleValue::Icon(crate::application::item_model::IconRef::default());
+        }
         RoleValue::Icon(resolve_icon(
             &item.path,
             item.file_type,
@@ -623,6 +649,46 @@ mod tests {
                 panic!("expected a thumbnail HBITMAP for a real BMP, got {other:?}")
             }
         }
+    }
+
+    /// サムネイルを作れない項目（テキスト）に対し、既定のリゾルバはアイコンを描いた画像を
+    /// サムネイルとして返し、チップ用（`thumbnail_only`）はアイコンへ落ちる（#1435）。前者は
+    /// `thumbnail_only` が要る理由そのもので、シェルの振る舞いが変わればここが知らせる。
+    #[test]
+    fn thumbnail_only_rejects_items_without_a_real_thumbnail() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let dir = tempfile::tempdir().unwrap();
+        let text = dir.path().join("note.txt");
+        std::fs::write(&text, b"hello").unwrap();
+        let image = dir.path().join("pic.bmp");
+        std::fs::File::create(&image)
+            .unwrap()
+            .write_all(&make_bmp(8))
+            .unwrap();
+
+        let plain = ThumbnailResolver::new();
+        assert!(
+            matches!(
+                plain.resolve(&make_role_item(text.clone()), RoleKind::Thumbnail),
+                Ok(RoleValue::Thumbnail(_))
+            ),
+            "既定のリゾルバはテキストにもアイコンを描いた画像を返す（前提）"
+        );
+        let tip = ThumbnailResolver::thumbnail_only(IconTuning::default());
+        assert!(
+            matches!(
+                tip.resolve(&make_role_item(text), RoleKind::Thumbnail),
+                Ok(RoleValue::Icon(_))
+            ),
+            "チップ用はテキストに絵を返さない"
+        );
+        assert!(
+            matches!(
+                tip.resolve(&make_role_item(image), RoleKind::Thumbnail),
+                Ok(RoleValue::Thumbnail(_))
+            ),
+            "チップ用でも画像にはサムネイルを返す"
+        );
     }
 
     /// 1 件ごとの要求サイズ（#883）が `GetImage` へ渡る値を決め、未指定（`0` 以下）だけが既定へ

@@ -197,6 +197,10 @@
 
 **要求サイズはキャッシュのキーではありません。** キャッシュは常に「今の段のサイズで生成したもの」だけを保持し、段が変わったら全件破棄します（`set_icon_size`）。サイズ別に持つと、旧サイズのビットマップが LRU を占め続けます。**DPI が変わったときも同じ理由で破棄します**（`apply_theme`）——実ピクセルが変わるので、旧 DPI のビットマップは新しい枠に対して小さすぎます。再投入は呼び出し側（`LayoutController::apply_theme_all`）が DPI の変化を見て再 seed します。
 
+**インフォチップのサムネイル（#1435）は可視範囲の解決とは別口です。** グリッド以外ではサムネイルのゲートが閉じていて `ThumbnailCache` は空のため、チップは自分で要求します。`RolesController::request_tip_thumbnail` が一覧の行と同じ `build_role_item` で要求を組み（サイズはチップの枠の実 px）、ウィンドウあたり 1 本だけジョブを投入します（`UIState::tip_thumb_job`。頼むたびに前のジョブを取り消します。ナビゲーションではタブの `view_id` が変わらず安定 ID も振り直されるので、「同じ項目なら投入し直さない」は移動先の別の項目のジョブを落とします）。`roles_updater` には登録しないので、スクロールで取り消されることも、グリッドの同じ安定 ID の解決済みの印を食い合うこともありません。完了通知は `handle_role_resolved` の先頭で**ジョブ ID だけ**で振り分け、ビューの `apply_tip_thumbnail` へ渡します。ジョブ ID の照合だけでは、頼んだ後に一覧が差し替わった・その項目が変わった場合の古い結果を弾けないので、ビュー側も最後に頼んだ安定 ID（`TipThumbRequest`）を持ち、`set_model`・DPI 変更・その項目の差分で捨て、合う結果だけを受け取ります。キャッシュはグリッドと要求サイズが違うので別に持ち（`TipThumbCache`）、破棄の契機（`set_model`・DPI 変更・差分の削除/更新/改名）は `ThumbnailCache` と揃えています。表示中のチップは画像を `Rc` で握るため、キャッシュから外れても描き直しは壊れません。
+
+チップ用のリゾルバ（`ThumbnailResolver::thumbnail_only`）は `SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY` で生成します。`BIGGERSIZEOK` だけだと、サムネイルを作れない項目（テキスト等）にもシェルはアイコンを描いた画像を成功で返し、チップに同じアイコンの拡大が出るためです（`THUMBNAILONLY` では 0x8004B200 で失敗し、アイコンへのフォールバックを「絵なし」と読みます）。上の永続キャッシュの前提は #1435 で測り直しました。1600×1200 の未キャッシュの JPEG を `THUMBNAILONLY | BIGGERSIZEOK` の 384px で生成したあと、別プロセスから `INCACHEONLY | BIGGERSIZEOK` で引くと S_OK でした（生成前は 0x80004005）。`THUMBNAILONLY` でも thumbcache に書かれます。
+
 **完了通知はジョブ ID で照合します。** `RoleResolvedPayload.job_id` が in-flight のジョブと一致した結果だけを `mark_resolved` が受け入れます。`(view_id, index, kind)` だけで判定すると、取り消したジョブが「取り消し確認の通過後・通知の送信前」で止まっていた場合に、同じキーで投入し直した新ジョブのエントリを食い潰します（古い値が適用され、後から届く本物の結果は in-flight が消えているため stale として捨てられる）。サイズ変更は同じキーを cancel 直後に再投入するため、この窓に最も入りやすい経路です。
 要求サイズ自体は `RoleItem.thumb_size`（DPI 換算後の実ピクセル）として **1 件ごとに**解決層へ渡します。リゾルバ（`Arc<dyn RoleResolver>`）はビュー間で共有されているため、そちらにサイズを持たせると 2 ペインが別サイズのときワーカースレッド側で取り違えます。`0` 以下は未指定で、`ThumbnailResolver` の既定サイズ（96px）へ落ちます（ツリーのアイコン解決など段を持たない呼び出し元）。
 
@@ -876,6 +880,7 @@ FS が混在する選択では、門番（`evaluate_drop`）も項目ごとに�
 
 - **プレースホルダー（#897）**: 行が 1 件も無いときだけ、Fluent グリフ＋一行メッセージを中央へ描きます。コントローラーが列挙のライフサイクルに応じて `set_placeholder()` で `Loading` / `EmptyFolder` / `NoSearchResults` / `Error(要因)` を伝え、フィルター 0 件だけはビューがモデルから導出します。優先順位は「1 件でもあれば描かない → `Loading` → `Error` → フィルター 0 件 → 確定した空」。列挙中に「該当なし」と言い切らず、フィルターで隠しているだけのフォルダーを「空です」と説明しないための順序です。
 - **インフォチップ（#896）**: List / Grid モードで行に 500ms 滞留すると名前・種類・サイズ・更新日時を出し、8 秒で自動的に畳みます。チップは最前面のポップアップで、マウスが動かない限り `WM_MOUSELEAVE` は来ないため、ネイティブツールチップと同じく時間でも閉じます。ツリーモードは対象外です。
+  - **画像・動画のファイルには、名前の上にサムネイルを添えます**（#1435）。対象は拡張子で決め（画像はプレビューと同じ `IMAGE_EXTENSIONS`、動画は `info_tip::VIDEO_EXTENSIONS`）、枠は一辺 256 論理 px（`TIP_THUMB_PX`）で、比率を保って縮小だけします（小さい画像は拡大しません）。サムネイルはビュー側の `TipThumbCache`（安定 ID キー・16 件の LRU）から引き、無ければテキストだけで出して `ILVN_TIP_THUMBNAIL_WANTED` で親へ生成を頼みます。届いたとき同じ項目のチップが出ていれば、同じアンカーで出し直します。生成と振り分けは下の「サムネイル解決」の「インフォチップ」を参照してください。
 
 ---
 
@@ -1119,7 +1124,7 @@ hover で 5 セルを 2 秒なぞる間に 32 コマ発生し、**約 1.0 秒ぶ
 | `domain/name_matcher.rs` | 即時フィルター・パターンマークの照合（#642 / #860） |
 | `application/item_condition.rs` | 即時フィルターのトークン文法の解釈と照合（名前部＋`type:` / `after:` / `before:` / `size:` / `attr:`、#1356） |
 | `components/specs.rs` | ポート定義（`ListViewOperation` / `TreeViewOperation` / `ListDiff` / `PendingDrop`） |
-| `components/info_tip.rs` | hover 滞留のインフォチップ（#896） |
+| `components/info_tip.rs` | hover 滞留のインフォチップ（#896）とそのサムネイル（#1435） |
 | `presentation/theme` | カラートークン（`ColorTokens`）・タイポグラフィ・DPI スケーリング |
 | `presentation/gdiplus` | アンチエイリアス描画（角丸バックプレート等） |
 | `presentation/glyph_icon` | プレースホルダーの Fluent グリフ（#897） |

@@ -520,6 +520,11 @@ pub struct UIState {
     /// ViewId 単位で `set_items` / `update_viewport` / `pause` / `resume` する。
     pub roles_updater: ViewportRolesUpdater,
 
+    /// 投入中のインフォチップ用サムネイル生成（#1435）。ウィンドウあたり 1 本で、頼むたびに
+    /// 前のジョブは取り消す（チップは同時に 1 つしか出ない）。完了通知はこのジョブ ID で
+    /// 振り分け、`roles_updater` の解決状態には触れない。
+    pub tip_thumb_job: Option<crate::presentation::windows::window_state::roles_controller::TipThumbJob>,
+
     /// サイドバー Panel 群（Issue #483）。アクティブ URL の変更を `PanelHost` が一括通知する。
     /// アドレスバー / ツリービュー等の「アクティブ URL 追従」要素を共通基底へ統一する。
     pub panels: Vec<Box<dyn crate::presentation::panels::Panel>>,

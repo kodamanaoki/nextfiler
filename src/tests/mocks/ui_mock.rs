@@ -19,6 +19,11 @@ use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
+/// `MockListView::apply_tip_thumbnail` が受けた `(安定 ID, 生ハンドル値)` の記録（#1435）。
+pub type AppliedTipThumbnails = Arc<Mutex<Vec<(usize, Option<isize>)>>>;
+/// `MockListView::take_pending_tip_thumbnail` が返す `(表示 index, 安定 ID)` の仕込み口（#1435）。
+pub type PendingTipThumbnail = Arc<Mutex<Option<(usize, usize)>>>;
+
 pub struct MockListView {
     pub handle: HWND,
     pub items: Arc<Mutex<Vec<String>>>,
@@ -44,6 +49,11 @@ pub struct MockListView {
     /// `take_pending_middle_click` が取り出すとクリアされる。テストはここへ仕込んでから
     /// `ILVN_MIDDLE_CLICK` を送る。
     pub pending_middle_click: Arc<Mutex<Option<usize>>>,
+    /// インフォチップ用に生成を頼むサムネイルの `(表示 index, 安定 ID)`（#1435）。テストはここへ
+    /// 仕込んでから `ILVN_TIP_THUMBNAIL_WANTED` を送る（または `request_tip_thumbnail` を呼ぶ）。
+    pub pending_tip_thumbnail: PendingTipThumbnail,
+    /// `apply_tip_thumbnail` で届いた `(安定 ID, 生ハンドル値)`（#1435）。`None` は「作れなかった」。
+    pub tip_thumbnails: AppliedTipThumbnails,
     /// 内部 D&D のドロップ確定情報（#587）。`take_pending_drop` が取り出すとクリアされる。
     /// テストはここへ仕込んでから `ILVN_DROP` を送る（#2463）。
     pub pending_drop: Mutex<Option<crate::presentation::components::specs::PendingDrop>>,
@@ -150,6 +160,8 @@ impl MockListView {
             inline_rename_at: Arc::new(Mutex::new(None)),
             inline_rename_initial: Arc::new(Mutex::new(None)),
             pending_middle_click: Arc::new(Mutex::new(None)),
+            pending_tip_thumbnail: Arc::new(Mutex::new(None)),
+            tip_thumbnails: Arc::new(Mutex::new(Vec::new())),
             pending_drop: Mutex::new(None),
             pending_rename: Arc::new(Mutex::new(None)),
             pending_advance: Arc::new(Mutex::new(None)),
@@ -492,6 +504,19 @@ impl ListViewOperation for MockListView {
     }
     fn take_pending_middle_click(&self) -> Option<usize> {
         self.pending_middle_click.lock().unwrap().take()
+    }
+    fn take_pending_tip_thumbnail(&self) -> Option<(usize, usize)> {
+        self.pending_tip_thumbnail.lock().unwrap().take()
+    }
+    fn apply_tip_thumbnail(
+        &self,
+        source_id: usize,
+        thumb: Option<Box<dyn crate::application::roles_updater::ThumbBitmap>>,
+    ) {
+        self.tip_thumbnails
+            .lock()
+            .unwrap()
+            .push((source_id, thumb.map(|t| t.hbitmap())));
     }
     fn take_pending_drop(&self) -> Option<crate::presentation::components::specs::PendingDrop> {
         self.pending_drop.lock().unwrap().take()

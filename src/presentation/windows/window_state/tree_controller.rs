@@ -3474,6 +3474,7 @@ mod tests {
                 last_focused_hwnd: None,
                 toast_manager: None,
                 roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
+                tip_thumb_job: None,
                 panels: Vec::new(),
                 dir_watchers: Vec::new(),
                 search_watchers: Vec::new(),

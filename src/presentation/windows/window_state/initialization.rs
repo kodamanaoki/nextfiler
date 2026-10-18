@@ -389,6 +389,7 @@ impl WindowState {
             last_focused_hwnd: None,
             toast_manager: None,
             roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
+            tip_thumb_job: None,
             panels: vec![
                 Box::new(crate::presentation::panels::AddressBarPanel::new()),
                 Box::new(crate::presentation::panels::TreeViewPanel::new()),
