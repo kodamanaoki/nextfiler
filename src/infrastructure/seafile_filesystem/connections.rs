@@ -84,12 +84,10 @@ pub enum LoginOutcome {
 }
 
 /// 保存済み／登録済みの資格情報から API トークンを取り出す。`ApiToken` 以外は未設定扱い。
-fn api_token(credential: Option<&Credential>) -> Result<String, AppError> {
+fn api_token(credential: Option<&Credential>, endpoint: &str) -> Result<String, AppError> {
     match credential {
         Some(Credential::ApiToken { token, .. }) => Ok(token.clone()),
-        _ => Err(AppError::CredentialsNotConfigured(
-            "Seafile requires an API token".to_string(),
-        )),
+        _ => Err(AppError::ConnectionNotRegistered(endpoint.to_string())),
     }
 }
 
@@ -152,7 +150,7 @@ impl SeafileConnections {
         profile: &ConnectionProfile,
         credential: Option<&Credential>,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
-        let token = api_token(credential)?;
+        let token = api_token(credential, &profile.endpoint_url())?;
         let secure = profile.scheme.eq_ignore_ascii_case(scheme_str(true));
         let port = profile.port.unwrap_or_else(|| default_port(secure));
         let client = Self::build_client(&profile.host, port, secure, Some(token))?;
@@ -244,7 +242,7 @@ impl SeafileConnections {
     ///
     /// キャッシュヒットならそれを返す。未キャッシュなら保存済みプロファイル／トークンから
     /// 遅延生成する。プロファイルが未保存、またはトークンが無い（保存しない選択・復号失敗・
-    /// `ApiToken` 以外）なら [`AppError::CredentialsNotConfigured`]。
+    /// `ApiToken` 以外）なら [`AppError::ConnectionNotRegistered`]。
     ///
     /// `user` が空のときは、そのエンドポイントに登録済みの接続が**ちょうど 1 つ**ならそれを使う。
     /// 複数あるときは黙って先頭を選ばず未接続として扱う。
@@ -263,32 +261,7 @@ impl SeafileConnections {
             }
         }
 
-        let matches: Vec<ConnectionProfile> = self
-            .repository
-            .load_all()
-            .into_iter()
-            .filter(|p| {
-                p.scheme == scheme
-                    && p.host == host
-                    && p.port == Some(port)
-                    && (user.is_empty() || p.username.as_deref() == Some(user))
-            })
-            .collect();
-
-        let profile = match matches.len() {
-            1 => matches.into_iter().next().expect("length checked"),
-            0 => {
-                return Err(AppError::CredentialsNotConfigured(format!(
-                    "{scheme}://{host}:{port} is not connected"
-                )));
-            }
-            n => {
-                return Err(AppError::CredentialsNotConfigured(format!(
-                    "{scheme}://{host}:{port} has {n} saved connections; \
-                     specify the user in the address ({scheme}://USER@{host}:{port}/…)"
-                )));
-            }
-        };
+        let profile = select_profile(self.repository.load_all(), scheme, host, port, user)?;
 
         // user 空で 1 件に絞れた場合も、そのプロファイルのキャッシュを見る。
         let key = profile.credential_key();
@@ -297,14 +270,44 @@ impl SeafileConnections {
         }
 
         let Some(credential) = self.repository.load_credential(&profile) else {
-            return Err(AppError::CredentialsNotConfigured(format!(
-                "no saved credential for {scheme}://{host}:{port}"
+            return Err(AppError::ConnectionNotRegistered(format!(
+                "{scheme}://{host}:{port}"
             )));
         };
 
         let fs = Self::build_fs(&profile, Some(&credential))?;
         self.cache.write().unwrap().insert(key, fs.clone());
         Ok(fs)
+    }
+}
+
+/// `scheme://host:port`（＋空でなければ `user`）に一致する保存済みプロファイルを 1 件に絞る。
+/// 0 件は未登録、複数件は曖昧（黙って先頭を選ばない）。
+fn select_profile(
+    profiles: Vec<ConnectionProfile>,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    user: &str,
+) -> Result<ConnectionProfile, AppError> {
+    let mut matches: Vec<ConnectionProfile> = profiles
+        .into_iter()
+        .filter(|p| {
+            p.scheme == scheme
+                && p.host == host
+                && p.port == Some(port)
+                && (user.is_empty() || p.username.as_deref() == Some(user))
+        })
+        .collect();
+    match matches.len() {
+        1 => Ok(matches.remove(0)),
+        0 => Err(AppError::ConnectionNotRegistered(format!(
+            "{scheme}://{host}:{port}"
+        ))),
+        n => Err(AppError::ConnectionAmbiguous {
+            endpoint: format!("{scheme}://{host}:{port}"),
+            count: n,
+        }),
     }
 }
 

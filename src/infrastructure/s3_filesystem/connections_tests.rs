@@ -236,8 +236,8 @@ fn test_resolve_unregistered_endpoint_reports_not_connected() {
     let conns = connections(dir.path());
     // `dyn FileSystem` は Debug を実装しないため match で確かめる。
     match conns.resolve("s3.example.com", 443, "AKIA1", true) {
-        Err(AppError::CredentialsNotConfigured(_)) => {}
-        Err(other) => panic!("expected CredentialsNotConfigured, got {other:?}"),
+        Err(AppError::ConnectionNotRegistered(_)) => {}
+        Err(other) => panic!("expected ConnectionNotRegistered, got {other:?}"),
         Ok(_) => panic!("未登録エンドポイントは解決できないはず"),
     }
 }
@@ -246,24 +246,29 @@ fn test_resolve_unregistered_endpoint_reports_not_connected() {
 /// **1 つだけ**なら解決してよい。
 #[test]
 fn test_resolve_without_access_key_uses_the_only_registered_connection() {
-    let dir = tempfile::tempdir().unwrap();
-    let conns = connections(dir.path());
-    let mut profile = endpoint_profile("s3.example.com", 443, "AKIA1", true);
-    profile.credential_kind = Some(CredentialKind::AccessKey);
-    conns.repository.upsert_profile(&profile).unwrap();
+    let mine = endpoint_profile("s3.example.com", 443, "AKIA1", true);
+    // 別ホスト・別スキーム・別ポートは絞り込みで落ちること。
+    let profiles = vec![
+        endpoint_profile("other.example.com", 443, "AKIA9", true),
+        endpoint_profile("s3.example.com", 443, "AKIA9", false),
+        endpoint_profile("s3.example.com", 444, "AKIA9", true),
+        mine.clone(),
+    ];
 
-    // 資格情報は保存していないので「未接続（資格情報なし）」まで進むこと自体が、
-    // プロファイルの絞り込みが当たった証拠。
-    match conns.resolve("s3.example.com", 443, "", true) {
-        Err(AppError::CredentialsNotConfigured(message)) => {
-            assert!(
-                message.contains("no saved credential"),
-                "プロファイルは見つかっているはず: {message}"
-            );
-        }
-        Err(other) => panic!("got {other:?}"),
-        Ok(_) => panic!("資格情報が無いので構築できないはず"),
-    }
+    let selected = select_profile(profiles, scheme_str(true), "s3.example.com", 443, "")
+        .expect("登録が 1 つだけなら絞り込める");
+    assert_eq!(selected.username, mine.username);
+    assert_eq!(selected.host, "s3.example.com");
+
+    let only = select_profile(
+        vec![mine.clone()],
+        scheme_str(true),
+        "s3.example.com",
+        443,
+        "",
+    )
+    .expect("1 件だけの Vec でも解決できる");
+    assert_eq!(only.username.as_deref(), Some("AKIA1"));
 }
 
 /// **同じエンドポイントに複数アカウントがあるとき、黙って先頭を選ばない。**
@@ -279,11 +284,9 @@ fn test_resolve_without_access_key_is_ambiguous_when_several_are_registered() {
     }
 
     match conns.resolve("s3.example.com", 443, "", true) {
-        Err(AppError::CredentialsNotConfigured(message)) => {
-            assert!(
-                message.contains("2 saved connections"),
-                "曖昧であることを伝える文面にする: {message}"
-            );
+        Err(AppError::ConnectionAmbiguous { endpoint, count }) => {
+            assert_eq!(count, 2);
+            assert_eq!(endpoint, "s3://s3.example.com:443");
         }
         Err(other) => panic!("got {other:?}"),
         Ok(_) => panic!("どのアカウントか決められないはず"),
@@ -300,8 +303,8 @@ fn test_secure_and_plain_do_not_resolve_each_other() {
     conns.repository.upsert_profile(&profile).unwrap();
 
     match conns.resolve("host", 443, "AKIA1", false) {
-        Err(AppError::CredentialsNotConfigured(message)) => {
-            assert!(message.contains("not connected"), "got {message}");
+        Err(AppError::ConnectionNotRegistered(endpoint)) => {
+            assert_eq!(endpoint, "s3http://host:443");
         }
         Err(other) => panic!("got {other:?}"),
         Ok(_) => panic!("平文側は未登録のはず"),

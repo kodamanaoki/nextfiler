@@ -191,7 +191,7 @@ impl FtpConnections {
     ///
     /// キャッシュヒットならそれを返す。未キャッシュなら保存済み資格情報から遅延生成する（アプリ
     /// 再起動後も保存済み資格情報で再接続できる）。プロファイル／資格情報が未保存なら
-    /// [`AppError::CredentialsNotConfigured`] を返し、呼び出し側（ナビゲーション）が接続ダイアログへ誘導する。
+    /// [`AppError::ConnectionNotRegistered`] を返し、呼び出し側（ナビゲーション）が接続ダイアログへ誘導する。
     ///
     /// [`SchemeProvider`]: crate::application::navigator scheme dispatch
     pub fn resolve(
@@ -212,13 +212,13 @@ impl FtpConnections {
             .into_iter()
             .find(|p| p.scheme == scheme && p.host == host && p.port == Some(port));
         let Some(profile) = profile else {
-            return Err(AppError::CredentialsNotConfigured(format!(
-                "{scheme}://{host}:{port} is not connected"
+            return Err(AppError::ConnectionNotRegistered(format!(
+                "{scheme}://{host}:{port}"
             )));
         };
         let Some(credential) = self.repository.load_credential(&profile) else {
-            return Err(AppError::CredentialsNotConfigured(format!(
-                "no saved credential for {scheme}://{host}:{port}"
+            return Err(AppError::ConnectionNotRegistered(format!(
+                "{scheme}://{host}:{port}"
             )));
         };
         let fs = self.build_fs(&profile, credential);
@@ -291,7 +291,7 @@ mod tests {
         let (_d, h) = temp_holder();
         assert!(matches!(
             h.resolve("host.example", 21, false),
-            Err(AppError::CredentialsNotConfigured(_))
+            Err(AppError::ConnectionNotRegistered(_))
         ));
     }
 

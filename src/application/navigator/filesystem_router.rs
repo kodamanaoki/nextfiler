@@ -1016,7 +1016,7 @@ mod tests {
     /// `davs://` / `webdav://` が WebDAV プロバイダーへ振り分けられること。
     ///
     /// 未接続エンドポイントの解決は失敗するが、その失敗の種類で判定できる:
-    /// プロバイダーに届いていれば [`AppError::CredentialsNotConfigured`]（＝接続ダイアログへ
+    /// プロバイダーに届いていれば [`AppError::ConnectionNotRegistered`]（＝接続ダイアログへ
     /// 誘導すべき状態）、どのプロバイダーにも一致しなければ [`AppError::InvalidPath`] になる。
     #[test]
     fn webdav_dispatches_to_webdav_provider() {
@@ -1035,7 +1035,7 @@ mod tests {
                 .err()
                 .expect("未接続エンドポイントは解決できない");
             assert!(
-                matches!(err, AppError::CredentialsNotConfigured(_)),
+                matches!(err, AppError::ConnectionNotRegistered(_)),
                 "WebDAV プロバイダーへ到達しているべき（secure={secure}）。got {err:?}"
             );
         }
@@ -1180,7 +1180,7 @@ mod tests {
     /// `s3://` / `s3http://` が S3 プロバイダーへ振り分けられること。
     ///
     /// 判定の仕方は WebDAV と同じ（実装と配線のテストは別物 — #708）。プロバイダーへ
-    /// 届いていれば [`AppError::CredentialsNotConfigured`]、どこにも一致しなければ
+    /// 届いていれば [`AppError::ConnectionNotRegistered`]、どこにも一致しなければ
     /// [`AppError::InvalidPath`] になる。
     #[test]
     fn s3_dispatches_to_s3_provider() {
@@ -1199,7 +1199,7 @@ mod tests {
                 .err()
                 .expect("未接続エンドポイントは解決できない");
             assert!(
-                matches!(err, AppError::CredentialsNotConfigured(_)),
+                matches!(err, AppError::ConnectionNotRegistered(_)),
                 "S3 プロバイダーへ到達しているべき（secure={secure}）。got {err:?}"
             );
         }
@@ -1228,7 +1228,7 @@ mod tests {
 
     /// `seafile://` / `seafilehttp://` が Seafile プロバイダーへ振り分けられること。
     ///
-    /// 届いていれば [`AppError::CredentialsNotConfigured`]、どこにも一致しなければ
+    /// 届いていれば [`AppError::ConnectionNotRegistered`]、どこにも一致しなければ
     /// [`AppError::InvalidPath`] になる。ホストは実データの保存接続と衝突しない `.invalid`。
     #[test]
     fn seafile_dispatches_to_seafile_provider() {
@@ -1247,7 +1247,7 @@ mod tests {
                 .err()
                 .expect("未接続エンドポイントは解決できない");
             assert!(
-                matches!(err, AppError::CredentialsNotConfigured(_)),
+                matches!(err, AppError::ConnectionNotRegistered(_)),
                 "Seafile プロバイダーへ到達しているべき（secure={secure}）。got {err:?}"
             );
         }

@@ -248,7 +248,7 @@ impl WebDavConnections {
     ///
     /// キャッシュヒットならそれを返す。未キャッシュなら保存済みプロファイル／資格情報から遅延
     /// 生成する（アプリ再起動後も保存済み資格情報で再接続できる）。プロファイルが未保存なら
-    /// [`AppError::CredentialsNotConfigured`] を返し、呼び出し側（ナビゲーション）が接続
+    /// [`AppError::ConnectionNotRegistered`] を返し、呼び出し側（ナビゲーション）が接続
     /// ダイアログへ誘導する。
     ///
     /// 資格情報の扱いは、プロファイルの `credential_kind`（登録時に資格情報を伴っていたか）で
@@ -257,7 +257,7 @@ impl WebDavConnections {
     /// - `credential_kind == None`（**元から匿名**で登録した接続）→ そのまま匿名で構築する。
     ///   認証不要な公開 WebDAV サーバーに繋げるようにするため。
     /// - `credential_kind == Some(_)` なのに資格情報を読めない（保存しない選択をした／DPAPI の
-    ///   復号に失敗した）→ [`AppError::CredentialsNotConfigured`] を返す。ここで匿名クライアントを
+    ///   復号に失敗した）→ [`AppError::ConnectionNotRegistered`] を返す。ここで匿名クライアントを
     ///   作ってしまうと、呼び出し側（ナビゲーション）の未接続フォールバックが発火せず、
     ///   接続ダイアログの代わりに背景の初回列挙で 401 が出るだけになる（FTP と挙動が食い違い、
     ///   DPAPI 復号失敗のような真の原因も隠れる）。
@@ -278,16 +278,16 @@ impl WebDavConnections {
             .into_iter()
             .find(|p| p.scheme == scheme && p.host == host && p.port == Some(port));
         let Some(profile) = profile else {
-            return Err(AppError::CredentialsNotConfigured(format!(
-                "{scheme}://{host}:{port} is not connected"
+            return Err(AppError::ConnectionNotRegistered(format!(
+                "{scheme}://{host}:{port}"
             )));
         };
         let credential = self.repository.load_credential(&profile);
         // 資格情報を伴って登録された接続なのに読めない場合は、匿名で繋いで 401 を出すのではなく
         // 「未接続」として扱い、接続ダイアログへ誘導させる（doc コメント参照）。
         if credential.is_none() && profile.credential_kind.is_some() {
-            return Err(AppError::CredentialsNotConfigured(format!(
-                "no saved credential for {scheme}://{host}:{port}"
+            return Err(AppError::ConnectionNotRegistered(format!(
+                "{scheme}://{host}:{port}"
             )));
         }
         let fs = self.build_fs(&profile, credential.as_ref())?;
@@ -393,8 +393,8 @@ mod tests {
         let conns = connections(dir.path());
         // `dyn FileSystem` は Debug を実装しないため expect_err ではなく match で確かめる。
         match conns.resolve("cloud.example.com", 443, true) {
-            Err(AppError::CredentialsNotConfigured(_)) => {}
-            Err(other) => panic!("expected CredentialsNotConfigured, got {other:?}"),
+            Err(AppError::ConnectionNotRegistered(_)) => {}
+            Err(other) => panic!("expected ConnectionNotRegistered, got {other:?}"),
             Ok(_) => panic!("未登録エンドポイントは解決できないはず"),
         }
     }
@@ -574,8 +574,8 @@ mod tests {
         // キャッシュを介さず、保存済みプロファイルからの再構築経路（再起動相当）を通す。
         conns.cache.write().unwrap().clear();
         match conns.resolve("cloud.example.com", 443, true) {
-            Err(AppError::CredentialsNotConfigured(_)) => {}
-            Err(other) => panic!("expected CredentialsNotConfigured, got {other:?}"),
+            Err(AppError::ConnectionNotRegistered(_)) => {}
+            Err(other) => panic!("expected ConnectionNotRegistered, got {other:?}"),
             Ok(_) => panic!("資格情報が読めないなら匿名で繋がず再接続を促すべき"),
         }
     }

@@ -84,10 +84,10 @@ fn test_only_api_token_credentials_are_accepted_and_nothing_else_is_persisted() 
     };
     assert!(matches!(
         conns.register(&profile, password, false),
-        Err(AppError::CredentialsNotConfigured(_))
+        Err(AppError::ConnectionNotRegistered(_))
     ));
     assert!(conns.list().is_empty(), "拒否したらプロファイルも書かない");
-    assert!(api_token(None).is_err());
+    assert!(api_token(None, "https://h:443").is_err());
 
     conns
         .register(&profile, api_token_credential("a@example.com"), false)
@@ -199,8 +199,8 @@ fn test_resolve_unregistered_endpoint_reports_not_connected() {
     let dir = tempfile::tempdir().unwrap();
     let conns = connections(dir.path());
     match conns.resolve("seafile.example.com", 443, "a@example.com", true) {
-        Err(AppError::CredentialsNotConfigured(_)) => {}
-        Err(other) => panic!("expected CredentialsNotConfigured, got {other:?}"),
+        Err(AppError::ConnectionNotRegistered(_)) => {}
+        Err(other) => panic!("expected ConnectionNotRegistered, got {other:?}"),
         Ok(_) => panic!("未登録エンドポイントは解決できないはず"),
     }
 }
@@ -208,20 +208,29 @@ fn test_resolve_unregistered_endpoint_reports_not_connected() {
 /// ユーザーを省いた入力は、その host に登録が 1 つだけなら絞り込みが当たる。
 #[test]
 fn test_resolve_without_user_uses_the_only_registered_connection() {
-    let dir = tempfile::tempdir().unwrap();
-    let conns = connections(dir.path());
-    let mut profile = endpoint_profile("seafile.example.com", 443, "a@example.com", true);
-    profile.credential_kind = Some(CredentialKind::ApiToken);
-    conns.repository.upsert_profile(&profile).unwrap();
+    let mine = endpoint_profile("seafile.example.com", 443, "a@example.com", true);
+    // 別ホスト・別スキーム・別ポートは絞り込みで落ちること。
+    let profiles = vec![
+        endpoint_profile("other.example.com", 443, "z@example.com", true),
+        endpoint_profile("seafile.example.com", 443, "z@example.com", false),
+        endpoint_profile("seafile.example.com", 444, "z@example.com", true),
+        mine.clone(),
+    ];
 
-    // トークンは保存していないので「資格情報なし」まで進むこと自体が絞り込みの証拠。
-    match conns.resolve("seafile.example.com", 443, "", true) {
-        Err(AppError::CredentialsNotConfigured(message)) => {
-            assert!(message.contains("no saved credential"), "got {message}");
-        }
-        Err(other) => panic!("got {other:?}"),
-        Ok(_) => panic!("トークンが無いので構築できないはず"),
-    }
+    let selected = select_profile(profiles, scheme_str(true), "seafile.example.com", 443, "")
+        .expect("登録が 1 つだけなら絞り込める");
+    assert_eq!(selected.username, mine.username);
+    assert_eq!(selected.host, "seafile.example.com");
+
+    let only = select_profile(
+        vec![mine.clone()],
+        scheme_str(true),
+        "seafile.example.com",
+        443,
+        "",
+    )
+    .expect("1 件だけの Vec でも解決できる");
+    assert_eq!(only.username.as_deref(), Some("a@example.com"));
 }
 
 /// 複数アカウントがあるとき、黙って先頭を選ばない。
@@ -236,8 +245,9 @@ fn test_resolve_without_user_is_ambiguous_when_several_are_registered() {
     }
 
     match conns.resolve("seafile.example.com", 443, "", true) {
-        Err(AppError::CredentialsNotConfigured(message)) => {
-            assert!(message.contains("2 saved connections"), "got {message}");
+        Err(AppError::ConnectionAmbiguous { endpoint, count }) => {
+            assert_eq!(count, 2);
+            assert_eq!(endpoint, "seafile://seafile.example.com:443");
         }
         Err(other) => panic!("got {other:?}"),
         Ok(_) => panic!("どのアカウントか決められないはず"),
@@ -254,8 +264,8 @@ fn test_secure_and_plain_do_not_resolve_each_other() {
     conns.repository.upsert_profile(&profile).unwrap();
 
     match conns.resolve("host", 443, "a@example.com", false) {
-        Err(AppError::CredentialsNotConfigured(message)) => {
-            assert!(message.contains("not connected"), "got {message}");
+        Err(AppError::ConnectionNotRegistered(endpoint)) => {
+            assert_eq!(endpoint, "seafilehttp://host:443");
         }
         Err(other) => panic!("got {other:?}"),
         Ok(_) => panic!("平文側は未登録のはず"),
