@@ -60,6 +60,17 @@ enum SyncRefusal {
     /// 無害」として片側のガードへ緩めない）。実フォルダーへ解決する `shell:` を同期可能にするのは
     /// 遷移時の正規化（#2299）の範囲でここではやらない。
     ShellLocation,
+    /// 同期先（右）の FS が書き込めない（`as_writable()` が `None`, #2733）。主には ISO・tar 等の
+    /// 書庫の中とネストした書庫だが、未ログイン・未接続のまま復元されたタブ
+    /// （`UnresolvedFileSystem`）や `\\HOST` 直下（`ServerShareFileSystem`）も `None` を返す。
+    /// **書けない理由は問わずこの 1 つにまとめる**（文言も「読み取り専用」と言い切らない）。
+    ///
+    /// 同期は右を書き込み先とする操作で、既定のプラン（全行 →、ミラーなら右の削除も）は
+    /// 実行できない。行ごとの ←（#1383）だけなら右を読むだけで済むが、右から取り込みたいなら
+    /// 右をアクティブにして同期元にすればよいので、プレビューで行ごとに塞ぐより入口で断る。
+    /// 同期元（左）は読むだけなので断らない——左を書き込み先にする ← はプレビューで塞いである
+    /// （#1383、`source_writable`）。
+    TargetNotWritable,
 }
 
 impl SyncRefusal {
@@ -67,24 +78,37 @@ impl SyncRefusal {
         match self {
             Self::NonFolderListing => crate::fl!("toast-sync-synthetic-view"),
             Self::ShellLocation => crate::fl!("toast-sync-shell-location"),
+            Self::TargetNotWritable => crate::fl!("toast-sync-target-not-writable"),
         }
     }
 }
 
-/// どちら側にも据えられない一覧なら、その理由を返す。
+/// どちら側にも据えられない一覧、または同期先にできない場所なら、その理由を返す。
 ///
 /// 同期は Shell 名前空間を**一律に**断る（実フォルダーへ解決する `shell:SendTo` も）。
 /// 比較マーク・一括適用と共有の [`is_non_folder_listing`] は、ファイルシステムでない Shell
 /// （PC・コントロールパネル）だけを含む（#2298）ので、Shell の判定を**先に**見て、PC にも
 /// Shell 側の文言を保つ（先に述語を見ると PC だけ一覧側の文言へ化ける）。ごみ箱は Shell だが
 /// 一覧の側の文言を保つため Shell の判定から外す。
-fn sync_refusal(source: &VirtualPath, target: &VirtualPath) -> Option<SyncRefusal> {
+///
+/// 書き込み可否（`target_writable`, #2733）は**最後に**見る。Shell・セクション見出し・タグ集約の
+/// FS も `as_writable()` が `None` なので、先に見るとそれらの文言が「書き込めない」へ化ける。
+/// 検索結果（`search://`）は `as_writable()` が基底 FS へ委譲して真を返すので、一覧側の判定で
+/// 断るしかない。
+fn sync_refusal(
+    source: &VirtualPath,
+    target: &VirtualPath,
+    target_writable: bool,
+) -> Option<SyncRefusal> {
     let shell_location = |p: &VirtualPath| p.is_shell() && !p.is_recycle_bin();
     if shell_location(source) || shell_location(target) {
         return Some(SyncRefusal::ShellLocation);
     }
     if is_non_folder_listing(source) || is_non_folder_listing(target) {
         return Some(SyncRefusal::NonFolderListing);
+    }
+    if !target_writable {
+        return Some(SyncRefusal::TargetNotWritable);
     }
     None
 }
@@ -119,7 +143,15 @@ impl FolderSyncController {
         // 木構造として意味を持たない。同期元がセクション見出しだと、配下を同じ FS で列挙
         // できないのでコピーは必ず失敗するのに、ミラーの削除だけは同期先で成立する
         // （`pinned://` で実測）。メニューは常に有効なので、片側で検索しているだけでここへ来る。
-        if let Some(refusal) = sync_refusal(source.get_current_path(), target.get_current_path()) {
+        //
+        // 同期先が書き込めない FS（読み取り専用の書庫の中など）も走査前に断る（#2733）。断らないと
+        // 走査とプレビューまで進み、既定のプランは実行して初めて失敗する（詳細は
+        // [`SyncRefusal::TargetNotWritable`]）。
+        if let Some(refusal) = sync_refusal(
+            source.get_current_path(),
+            target.get_current_path(),
+            target.get_current_fs().as_writable().is_some(),
+        ) {
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(refusal.message()));
             }
@@ -563,26 +595,111 @@ mod tests {
         let a = VirtualPath::from_physical(PathBuf::from("C:\\a"));
         let b = VirtualPath::from_physical(PathBuf::from("C:\\b"));
 
-        for shell_path in [&this_pc, &send_to] {
+        // 同期先の書き込み可否は Shell / 一覧の判定より後に見る（#2733）。Shell の FS も
+        // `as_writable()` が `None` なので、偽を渡しても理由は化けないことを両方で確かめる。
+        for target_writable in [true, false] {
+            for shell_path in [&this_pc, &send_to] {
+                assert_eq!(
+                    sync_refusal(shell_path, &b, target_writable),
+                    Some(SyncRefusal::ShellLocation)
+                );
+                assert_eq!(
+                    sync_refusal(&a, shell_path, target_writable),
+                    Some(SyncRefusal::ShellLocation)
+                );
+            }
+
             assert_eq!(
-                sync_refusal(shell_path, &b),
-                Some(SyncRefusal::ShellLocation)
+                sync_refusal(&recycle_bin, &b, target_writable),
+                Some(SyncRefusal::NonFolderListing)
             );
             assert_eq!(
-                sync_refusal(&a, shell_path),
-                Some(SyncRefusal::ShellLocation)
+                sync_refusal(&a, &recycle_bin, target_writable),
+                Some(SyncRefusal::NonFolderListing)
             );
         }
 
+        assert_eq!(sync_refusal(&a, &b, true), None);
         assert_eq!(
-            sync_refusal(&recycle_bin, &b),
-            Some(SyncRefusal::NonFolderListing)
+            sync_refusal(&a, &b, false),
+            Some(SyncRefusal::TargetNotWritable)
+        );
+    }
+
+    /// 指定ペインのカレントを、書き込めない FS（[`MockReadOnlyFs`]）の `dir` へ進める。
+    ///
+    /// [`MockReadOnlyFs`]: crate::tests::mocks::MockReadOnlyFs
+    fn navigate_pane_to_read_only(state: &mut WindowState, pane_index: usize, dir: &str) {
+        let fs: Arc<dyn FileSystem> = Arc::new(crate::tests::mocks::MockReadOnlyFs(
+            MockFileSystem::new(vec!["C:\\a", "C:\\b"]),
+        ));
+        assert!(fs.as_writable().is_none());
+        state.ui.pane_manager.panes[pane_index]
+            .active_tab_mut()
+            .navigator
+            .begin_navigation(NavCommit {
+                path: VirtualPath::from_physical(PathBuf::from(dir)),
+                fs,
+                kind: NavKind::Push,
+                target_name: None,
+            });
+    }
+
+    /// 同期先（逆ペイン）が書き込めない FS なら走査ジョブを投入せず断る（#2733）。対照として、
+    /// 同期元（アクティブペイン）だけが書き込めないときは走査へ進む——同期元は読むだけで、
+    /// 左を書き込み先にする ← はプレビューで塞いである（#1383）。対照が無いと「書き込めない FS が
+    /// どちらかにあれば断る」という緩すぎる判定でも通ってしまう。
+    #[test]
+    fn sync_refuses_a_read_only_target_but_not_a_read_only_source() {
+        // (a) 同期先が書き込めない → 断る
+        let mut state = dual_pane_state();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .begin_navigation(NavCommit {
+                path: VirtualPath::from_physical(PathBuf::from("C:\\a")),
+                fs: state.services.file_system.clone(),
+                kind: NavKind::Push,
+                target_name: None,
+            });
+        navigate_pane_to_read_only(&mut state, 1, "C:\\b");
+        FolderSyncController::start(&mut state);
+        assert!(
+            state.ui.pending_folder_sync.is_empty(),
+            "同期先が書き込めないときは走査ジョブを投入してはいけない"
+        );
+        // 断ったのが別のガード（重なり判定など）でなく書き込み可否であることを、同じペインの
+        // 状態から引いた理由で確かめる。
+        let (left, right) = (
+            &state.ui.pane_manager.panes[0],
+            &state.ui.pane_manager.panes[1],
         );
         assert_eq!(
-            sync_refusal(&a, &recycle_bin),
-            Some(SyncRefusal::NonFolderListing)
+            sync_refusal(
+                left.get_current_path(),
+                right.get_current_path(),
+                right.get_current_fs().as_writable().is_some(),
+            ),
+            Some(SyncRefusal::TargetNotWritable)
         );
 
-        assert_eq!(sync_refusal(&a, &b), None);
+        // (b) 同期元だけが書き込めない → 走査する
+        let mut state = dual_pane_state();
+        navigate_pane_to_read_only(&mut state, 0, "C:\\a");
+        state.ui.pane_manager.panes[1]
+            .active_tab_mut()
+            .navigator
+            .begin_navigation(NavCommit {
+                path: VirtualPath::from_physical(PathBuf::from("C:\\b")),
+                fs: state.services.file_system.clone(),
+                kind: NavKind::Push,
+                target_name: None,
+            });
+        FolderSyncController::start(&mut state);
+        assert_eq!(
+            state.ui.pending_folder_sync.len(),
+            1,
+            "同期元が書き込めないだけなら走査ジョブを投入するはず"
+        );
     }
 }
