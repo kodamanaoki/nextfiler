@@ -329,6 +329,43 @@ pub fn read_prefix(reader: impl Read, limit: u64) -> Result<Vec<u8>, AppError> {
     Ok(buffer)
 }
 
+/// 届け済みの失敗を、別の添字へ届けるために作り直す（`AppError` は `Clone` できない）。
+///
+/// 鍵のエラー種別と取り消しは型を保つ。それ以外は `Io` なら種別と文言を、残りは文言を引き継ぐ。
+fn duplicate_error(error: &AppError) -> AppError {
+    match error {
+        AppError::Io(e) => AppError::Io(std::io::Error::new(e.kind(), e.to_string())),
+        AppError::ArchiveError(detail) => AppError::ArchiveError(detail.clone()),
+        AppError::ArchivePasswordRequired(name) => AppError::ArchivePasswordRequired(name.clone()),
+        AppError::ArchivePasswordIncorrect(name) => {
+            AppError::ArchivePasswordIncorrect(name.clone())
+        }
+        AppError::OperationCancelled => AppError::OperationCancelled,
+        other => AppError::ArchiveError(other.to_string().into()),
+    }
+}
+
+/// [`ArchiveProvider::read_entries_bounded`] の上書きで、`targets` のうちまだ届けていない添字へ
+/// `error` を届ける（7z / rar で共有。#2636 / #2640）。元の値は最後の 1 件へそのまま渡し
+/// （`raw_os_error` などを保つ。#2074 / #2082）、他の件へは作り直した値を渡す。
+pub fn fail_undelivered(
+    on_entry: &mut dyn FnMut(usize, Result<Vec<u8>, AppError>),
+    delivered: &mut [bool],
+    targets: &[usize],
+    error: AppError,
+) {
+    let pending: Vec<usize> = targets.iter().copied().filter(|&i| !delivered[i]).collect();
+    let Some((&last, rest)) = pending.split_last() else {
+        return;
+    };
+    for &i in rest {
+        on_entry(i, Err(duplicate_error(&error)));
+        delivered[i] = true;
+    }
+    on_entry(last, Err(error));
+    delivered[last] = true;
+}
+
 /// `ArchiveFileSystem` を生成するファクトリトレイト。
 ///
 /// `FileSystemRouter` が保持し、アーカイブを開く際に `ArchiveFileSystem` インスタンスを
