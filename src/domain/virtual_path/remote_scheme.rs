@@ -86,7 +86,7 @@ pub fn find_remote_scheme(name: &str) -> Option<&'static RemoteScheme> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::virtual_path::{VirtualPath, VirtualPathDisplay};
+    use crate::domain::virtual_path::VirtualPath;
 
     /// 網羅 match で全系統を列挙する（バリアント追加でここがコンパイルエラーになる）。
     fn all_families() -> Vec<RemoteFamily> {

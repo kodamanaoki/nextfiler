@@ -477,6 +477,16 @@ omnibar-tabs-placeholder = Tab
 omnibar-tabs-pane-left = Left
 omnibar-tabs-pane-right = Right
 omnibar-tabs-closed = Closed
+# Scheme assist in path editing (#1493): description shown as `sftp://  —  description` in the dropdown.
+address-scheme-sftp = SSH file transfer
+address-scheme-ftp = FTP (plain)
+address-scheme-ftps = FTP over TLS
+address-scheme-webdav = WebDAV (plain HTTP)
+address-scheme-davs = WebDAV (HTTPS)
+address-scheme-s3 = Amazon S3 / S3-compatible (HTTPS)
+address-scheme-s3http = S3-compatible (plain HTTP)
+address-scheme-seafile = Seafile (HTTPS)
+address-scheme-seafilehttp = Seafile (plain HTTP)
 # Pattern mark syntax errors (#1487)
 toast-mark-pattern-missing = No pattern was given to mark with
 toast-mark-preset-none = No presets are registered

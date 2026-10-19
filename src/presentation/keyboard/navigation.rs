@@ -108,9 +108,16 @@ impl KeyboardHandler {
                     OmnibarController::focus_tree_keeping_filter(state);
                     return Some(LRESULT(0));
                 }
-                // パス入力の確定は下の既存経路へ。パンくずモードは COMBOBOX 自体が
-                // 隠れておりフォーカスも持たないため、ここには来ない（#676）。
-                OmnibarMode::Edit | OmnibarMode::Breadcrumb => {}
+                // パス編集で矢印で選んだスキームの行（`sftp://  —  説明`、#1493）は、移動せずに
+                // `sftp://` を書いてホスト名の入力へ移る。それ以外は下の既存経路でパスとして確定。
+                OmnibarMode::Edit => {
+                    if OmnibarController::accept_scheme_on_enter(state) {
+                        return Some(LRESULT(0));
+                    }
+                }
+                // パンくずモードは COMBOBOX 自体が隠れておりフォーカスも持たないため、
+                // ここには来ない（#676）。
+                OmnibarMode::Breadcrumb => {}
             }
         }
 

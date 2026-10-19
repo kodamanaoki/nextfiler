@@ -181,19 +181,33 @@ impl BreadcrumbFlyoutPending {
     }
 }
 
-/// パス編集中のサブフォルダー補完（#1377）の状態。
+/// パス編集中の入力補完の状態。サブフォルダー補完（#1377）とスキームの入力補助（#1493）が
+/// 同じドロップダウン・同じキーの意味を共有する。
 ///
 /// 子の一覧は**親の綴りごとに 1 度だけ**取り、同じ親への打鍵はこの一覧を絞り直すだけにする
 /// （打鍵のたびに列挙すると、遅い共有やクラウドでは結果が入力に追いつかない）。
 pub struct PathCompletionState {
     /// 列挙している親の綴り（利用者が打ったまま。最後の区切りを含む）。届いた結果を今の入力と
-    /// 照合し、候補の文字列を組む元にもなる。
+    /// 照合し、候補の文字列を組む元にもなる。スキームの候補（[`PathListing::Schemes`]）は親を
+    /// 持たないので空。
     pub parent_text: String,
-    /// 子フォルダー名の取得状況。
+    /// 候補の出どころと取得状況。
     pub listing: PathListing,
-    /// いまドロップダウンに並べている候補の名前（表示順）。空なら候補を出していない
+    /// いまドロップダウンに並べている候補（表示順）。空なら候補を出していない
     /// （ドロップダウンの中身は履歴・登録フォルダーのまま）。
-    pub shown: Vec<String>,
+    pub shown: Vec<CompletionRow>,
+}
+
+/// ドロップダウンに並べた補完候補 1 行。
+///
+/// 行の文字列と確定で書く文字列を分けて持つ。COMBOBOX の行は矢印で選ぶとそのまま EDIT へ写る
+/// ので、スキームの行（`sftp://  —  説明`）は写った文字列のままでは開けない（#1493）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionRow {
+    /// ドロップダウンの行の文字列（＝矢印で選んだとき EDIT へ写る文字列）。
+    pub row: String,
+    /// 確定（`Tab`・クリック、スキームの行なら `Enter` も）で EDIT へ書く文字列。
+    pub accept: String,
 }
 
 /// [`UIComponents::dialog_path_completion`] の控え（#2317）。
@@ -212,6 +226,8 @@ pub enum PathListing {
     Pending(crate::application::job_manager::JobId),
     /// 取得済みの子フォルダー名。列挙に失敗した親も空で持つ（同じ親を打鍵のたびに列挙し直さない）。
     Ready(Vec<String>),
+    /// スキームの入力補助（#1493）。表（`REMOTE_SCHEMES`）から打鍵ごとに同期で絞るので、取得は無い。
+    Schemes,
 }
 
 /// 一時的な入力モードの起点（#2216）。

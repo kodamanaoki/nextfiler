@@ -13,10 +13,14 @@
 //!   閉じる）の意味が変わる。閉じていれば従来どおり（履歴・登録フォルダーの循環、フォーカス巡回）。
 //! - `Edit` モードを抜けると [`set_mode`](OmnibarController::set_mode) が
 //!   [`cancel_path_completion`](OmnibarController::cancel_path_completion) を呼んで畳む。
+//! - 区切りの無い入力（空欄・`s`・`sftp:`）には、子フォルダーの代わりに手で打てるリモート
+//!   スキームを説明付きで並べる（#1493、規則は [`scheme_completion`]）。表から同期で絞るだけで
+//!   列挙は無い。候補の器・キーの意味・後始末はサブフォルダー補完と共有する。
 //!
 //! [`path_completion`]: crate::presentation::components::path_completion
+//! [`scheme_completion`]: crate::presentation::components::scheme_completion
 
-use super::ui_components::{PathCompletionState, PathListing};
+use super::ui_components::{CompletionRow, PathCompletionState, PathListing};
 use super::{DirectoryListingController, OmnibarController, WindowState};
 use crate::application::job_manager::{ExpansionTarget, JobId};
 use crate::domain::FileItem;
@@ -26,6 +30,7 @@ use crate::presentation::components::path_completion::{
     CANDIDATE_LIMIT, accept_text, candidate_text, folder_names, parent_location, rank,
     resolve_parent, split_input,
 };
+use crate::presentation::components::scheme_completion::{self, scheme_candidates};
 
 /// 親の綴り `parent_text` の子フォルダーの列挙を投げる。補完しない親・解決できない親なら `None`。
 ///
@@ -90,12 +95,19 @@ impl OmnibarController {
     }
 
     /// 入力 `text` に合わせて候補を出し直す。親が変わったときだけ列挙を投げ直す。
+    ///
+    /// スキームの打ちかけ（#1493）を先に見る。`sftp:/` は `split_input` では `/` で分かれて
+    /// しまい、子フォルダーの親として扱われる（補完しない親なので何も出ない）ため。
     fn update_path_completion(state: &mut WindowState, text: &str) {
+        if Self::show_scheme_candidates(state, text) {
+            return;
+        }
         let Some((parent_text, partial)) = split_input(text) else {
             Self::cancel_path_completion(state);
             return;
         };
         if let Some(completion) = state.ui.ui_components.path_completion.as_ref()
+            && !matches!(completion.listing, PathListing::Schemes)
             && completion.parent_text == parent_text
         {
             // 同じ親への打鍵。取得済みなら絞り直すだけ、取得中なら到着時に今の入力で絞る。
@@ -155,25 +167,72 @@ impl OmnibarController {
 
     /// 取得済みの子を `partial` で絞ってドロップダウンへ並べる。0 件なら候補を閉じる。
     fn show_path_candidates(state: &mut WindowState, partial: &str) {
-        let Some(completion) = state.ui.ui_components.path_completion.as_mut() else {
+        let Some(completion) = state.ui.ui_components.path_completion.as_ref() else {
             return;
         };
         let PathListing::Ready(names) = &completion.listing else {
             return;
         };
-        let ranked = rank(names, partial, CANDIDATE_LIMIT);
-        if ranked.is_empty() {
+        let parent_text = &completion.parent_text;
+        let rows = rank(names, partial, CANDIDATE_LIMIT)
+            .iter()
+            .map(|name| CompletionRow {
+                row: candidate_text(parent_text, name),
+                accept: accept_text(parent_text, name),
+            })
+            .collect();
+        Self::present_rows(state, rows);
+    }
+
+    /// 入力がスキームの打ちかけなら、合うスキームを説明付きで並べて `true`（#1493）。
+    /// 対象でない入力なら何もせず `false`（呼び出し側がサブフォルダー補完へ進む）。
+    fn show_scheme_candidates(state: &mut WindowState, text: &str) -> bool {
+        let schemes = scheme_candidates(text);
+        if schemes.is_empty() {
+            return false;
+        }
+        let already = state
+            .ui
+            .ui_components
+            .path_completion
+            .as_ref()
+            .is_some_and(|c| matches!(c.listing, PathListing::Schemes));
+        if !already {
+            // 取得中のサブフォルダーの列挙があれば取り消してから差し替える。
+            Self::cancel_path_completion(state);
+            state.ui.ui_components.path_completion = Some(PathCompletionState {
+                parent_text: String::new(),
+                listing: PathListing::Schemes,
+                shown: Vec::new(),
+            });
+        }
+        let rows = schemes
+            .into_iter()
+            .map(|scheme| CompletionRow {
+                row: scheme_completion::row_label(scheme),
+                accept: scheme_completion::accept_text(scheme),
+            })
+            .collect();
+        Self::present_rows(state, rows);
+        true
+    }
+
+    /// 候補 `rows` をドロップダウンへ並べて開く。0 件なら候補を閉じる。
+    fn present_rows(state: &mut WindowState, rows: Vec<CompletionRow>) {
+        if rows.is_empty() {
             Self::hide_path_candidates(state);
             return;
         }
-        let parent_text = completion.parent_text.clone();
-        completion.shown = ranked;
+        let Some(completion) = state.ui.ui_components.path_completion.as_mut() else {
+            return;
+        };
+        completion.shown = rows;
         let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
             return;
         };
         ab.clear_items();
-        for name in &completion.shown {
-            ab.add_plain_item(&candidate_text(&parent_text, name));
+        for row in &completion.shown {
+            ab.add_plain_item(&row.row);
         }
         ab.show_dropdown_keeping_text();
     }
@@ -233,8 +292,9 @@ impl OmnibarController {
                 .is_some_and(|ab| ab.is_dropdown_open())
     }
 
-    /// 候補を確定する（`Tab`・候補のクリック）。矢印で選んだ候補、無ければ先頭を採り、末尾へ
-    /// 区切りを足して次の階層の補完へ続ける。確定するものが無ければ `false`。
+    /// 候補を確定する（`Tab`・候補のクリック）。矢印で選んだ候補、無ければ先頭を採る。
+    /// フォルダーなら末尾へ区切りを足して次の階層の補完へ続け、スキームなら `sftp://` を書いて
+    /// ホスト名の入力へ移る。確定するものが無ければ `false`。
     ///
     /// 「選んだ候補」は **EDIT の文字列がその行と一致しているとき**だけ採る。COMBOBOX は開いた
     /// 拍子に前方一致の行を勝手に選ぶので、選択行だけを見ると打っていない候補で確定する。
@@ -252,11 +312,55 @@ impl OmnibarController {
         let chosen = ab
             .get_cur_sel()
             .and_then(|i| completion.shown.get(i))
-            .filter(|name| candidate_text(&completion.parent_text, name) == text)
+            .filter(|row| row.row == text)
             .or_else(|| completion.shown.first());
-        let Some(next) = chosen.map(|name| accept_text(&completion.parent_text, name)) else {
+        let Some(next) = chosen.map(|row| row.accept.clone()) else {
             return false;
         };
+        Self::commit_completion(state, next);
+        true
+    }
+
+    /// パス編集の `Enter` で、矢印で選んだ**スキームの行**を確定する（#1493）。確定したら `true`
+    /// （呼び出し側はナビゲートしない）。
+    ///
+    /// スキームの行は EDIT へ写ると `sftp://  —  説明` で、そのまま開けば必ず失敗する。行と一致
+    /// しない入力（`c` と打っただけ等）は従来どおりナビゲートへ流す——`c` が `C:\` へ行く
+    /// ドライブレター補完を候補が奪わない。フォルダーの行は写った文字列がそのまま開けるパス
+    /// なので、ここでは扱わない（従来どおり Enter で移動する）。
+    pub fn accept_scheme_on_enter(state: &mut WindowState) -> bool {
+        if !Self::path_candidates_shown(state) {
+            return false;
+        }
+        let Some(completion) = state.ui.ui_components.path_completion.as_ref() else {
+            return false;
+        };
+        if !matches!(completion.listing, PathListing::Schemes) {
+            return false;
+        }
+        let Some(text) = state
+            .ui
+            .ui_components
+            .address_bar
+            .as_ref()
+            .map(|ab| ab.get_path())
+        else {
+            return false;
+        };
+        let Some(next) = completion
+            .shown
+            .iter()
+            .find(|row| row.row == text)
+            .map(|row| row.accept.clone())
+        else {
+            return false;
+        };
+        Self::commit_completion(state, next);
+        true
+    }
+
+    /// 確定した文字列 `next` を EDIT へ書き、続きの補完を始める。
+    fn commit_completion(state: &mut WindowState, next: String) {
         Self::hide_path_candidates(state);
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
             ab.set_path(&next);
@@ -264,7 +368,6 @@ impl OmnibarController {
         }
         // `set_path` は打鍵として扱われないので、次の階層の補完はここから直に始める。
         Self::update_path_completion(state, &next);
-        true
     }
 
     /// 候補が開いていれば閉じる（`Esc`）。閉じたら `true`（パス編集は続ける）。
@@ -313,7 +416,7 @@ mod tests {
     fn pending_job(state: &WindowState) -> Option<JobId> {
         match state.ui.ui_components.path_completion.as_ref()?.listing {
             PathListing::Pending(id) => Some(id),
-            PathListing::Ready(_) => None,
+            PathListing::Ready(_) | PathListing::Schemes => None,
         }
     }
 
@@ -539,6 +642,116 @@ mod tests {
         type_text(&mut state, &ab, r"C:\Wi");
         KeyboardHandler::handle_navigation(&mut state, HWND::default(), VK_TAB.0, false);
         assert_eq!(ab.path(), r"C:\Windows\");
+    }
+
+    // ===== スキームの入力補助（#1493）=====
+
+    fn scheme_rows(ab: &MockAddressBar) -> Vec<String> {
+        ab.items()
+            .iter()
+            .map(|row| row.split("://").next().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn typing_a_scheme_prefix_shows_scheme_rows_without_listing() {
+        let (mut state, ab) = edit_state();
+        type_text(&mut state, &ab, "s");
+        assert_eq!(
+            scheme_rows(&ab),
+            ["sftp", "s3", "s3http", "seafile", "seafilehttp"]
+        );
+        assert!(ab.dropdown_open());
+        assert!(pending_job(&state).is_none(), "表から出すので列挙しない");
+        assert!(
+            ab.items().iter().all(|row| row.contains("  —  ")),
+            "説明付きの行: {:?}",
+            ab.items()
+        );
+
+        // 空欄は全スキーム。
+        type_text(&mut state, &ab, "");
+        assert_eq!(
+            scheme_rows(&ab).len(),
+            crate::domain::virtual_path::REMOTE_SCHEMES.len()
+        );
+
+        // 合わなくなれば閉じて履歴へ戻す。
+        type_text(&mut state, &ab, "sx");
+        assert!(!ab.dropdown_open());
+        assert!(state.ui.ui_components.path_completion.is_none());
+    }
+
+    /// `Tab`（とクリック）はスキームの行でも確定で、EDIT には説明の付かない `sftp://` を書く。
+    #[test]
+    fn tab_inserts_the_scheme_prefix_and_keeps_editing() {
+        let (mut state, ab) = edit_state();
+        type_text(&mut state, &ab, "f");
+        ab.select_item(1);
+        assert!(OmnibarController::accept_path_completion(&mut state));
+        assert_eq!(ab.path(), "ftps://");
+        assert_eq!(
+            ab.selection(),
+            (7, 7),
+            "キャレットは末尾（続けてホスト名を打つ）"
+        );
+        assert!(!ab.dropdown_open());
+        assert!(state.ui.ui_components.path_completion.is_none());
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Edit);
+
+        // 何も選んでいなければ先頭。
+        let (mut state, ab) = edit_state();
+        type_text(&mut state, &ab, "web");
+        assert!(OmnibarController::accept_path_completion(&mut state));
+        assert_eq!(ab.path(), "webdav://");
+    }
+
+    /// 矢印で選んだスキームの行（EDIT が `ftps://  —  説明` になっている）の `Enter` は
+    /// 移動せず確定する。打っただけの文字列の `Enter` は従来どおり移動へ流す。
+    #[test]
+    fn enter_accepts_only_a_selected_scheme_row() {
+        let (mut state, ab) = edit_state();
+        type_text(&mut state, &ab, "f");
+        ab.select_item(1);
+        assert!(OmnibarController::accept_scheme_on_enter(&mut state));
+        assert_eq!(ab.path(), "ftps://");
+
+        // 対照: 打った `f` のまま（行と一致しない）は確定しない＝ナビゲートへ流れる。
+        let (mut state, ab) = edit_state();
+        type_text(&mut state, &ab, "f");
+        assert!(ab.dropdown_open());
+        assert!(!OmnibarController::accept_scheme_on_enter(&mut state));
+        assert_eq!(ab.path(), "f");
+    }
+
+    /// フォルダーの行は写った文字列がそのまま開けるパスなので、`Enter` を横取りしない。
+    #[test]
+    fn enter_does_not_hijack_folder_rows() {
+        let (mut state, ab) = edit_state();
+        type_text(&mut state, &ab, r"C:\W");
+        complete(&mut state, &["Windows"]);
+        ab.select_item(0);
+        assert!(!OmnibarController::accept_scheme_on_enter(&mut state));
+        assert_eq!(ab.path(), r"C:\Windows");
+    }
+
+    /// スキームの候補とサブフォルダー補完は互いに入れ替わる。取得中の列挙は取り消す。
+    #[test]
+    fn scheme_and_folder_completion_switch_cleanly() {
+        let (mut state, ab) = edit_state();
+        type_text(&mut state, &ab, "s");
+        type_text(&mut state, &ab, r"C:\W");
+        assert!(pending_job(&state).is_some(), "フォルダーの列挙へ移る");
+        assert!(!ab.dropdown_open(), "スキームの行を残さない");
+
+        type_text(&mut state, &ab, "d");
+        assert!(pending_job(&state).is_none(), "列挙を捨ててスキームへ");
+        assert_eq!(scheme_rows(&ab), ["davs"]);
+
+        // `d:`（ドライブレターの打ちかけ）では出さない。
+        type_text(&mut state, &ab, "d:");
+        assert!(!ab.dropdown_open());
+        assert!(state.ui.ui_components.path_completion.is_none());
     }
 
     /// 候補を並べている間のリスト選択（`CBN_SELCHANGE`）は候補を選んだだけで、履歴の移動へ
