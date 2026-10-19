@@ -60,11 +60,17 @@ enum SyncRefusal {
     /// 無害」として片側のガードへ緩めない）。実フォルダーへ解決する `shell:` を同期可能にするのは
     /// 遷移時の正規化（#2299）の範囲でここではやらない。
     ShellLocation,
-    /// 同期先（右）の FS が書き込めない（`as_writable()` が `None`：ISO・tar 等の書庫の中、
-    /// ネストした書庫, #2733）。同期先はコピーもミラーの削除も書き込みなので、走査して
-    /// プレビューまで進めても実行で必ず失敗する。同期元（左）は読むだけなので断らない——
-    /// 左を書き込み先にする ← はプレビューで塞いである（#1383）。
-    TargetReadOnly,
+    /// 同期先（右）の FS が書き込めない（`as_writable()` が `None`, #2733）。主には ISO・tar 等の
+    /// 書庫の中とネストした書庫だが、未ログイン・未接続のまま復元されたタブ
+    /// （`UnresolvedFileSystem`）や `\\HOST` 直下（`ServerShareFileSystem`）も `None` を返す。
+    /// **書けない理由は問わずこの 1 つにまとめる**（文言も「読み取り専用」と言い切らない）。
+    ///
+    /// 同期は右を書き込み先とする操作で、既定のプラン（全行 →、ミラーなら右の削除も）は
+    /// 実行できない。行ごとの ←（#1383）だけなら右を読むだけで済むが、右から取り込みたいなら
+    /// 右をアクティブにして同期元にすればよいので、プレビューで行ごとに塞ぐより入口で断る。
+    /// 同期元（左）は読むだけなので断らない——左を書き込み先にする ← はプレビューで塞いである
+    /// （#1383、`source_writable`）。
+    TargetNotWritable,
 }
 
 impl SyncRefusal {
@@ -72,7 +78,7 @@ impl SyncRefusal {
         match self {
             Self::NonFolderListing => crate::fl!("toast-sync-synthetic-view"),
             Self::ShellLocation => crate::fl!("toast-sync-shell-location"),
-            Self::TargetReadOnly => crate::fl!("toast-sync-target-readonly"),
+            Self::TargetNotWritable => crate::fl!("toast-sync-target-not-writable"),
         }
     }
 }
@@ -86,7 +92,7 @@ impl SyncRefusal {
 /// 一覧の側の文言を保つため Shell の判定から外す。
 ///
 /// 書き込み可否（`target_writable`, #2733）は**最後に**見る。Shell・セクション見出し・タグ集約の
-/// FS も `as_writable()` が `None` なので、先に見るとそれらの文言が「読み取り専用」へ化ける。
+/// FS も `as_writable()` が `None` なので、先に見るとそれらの文言が「書き込めない」へ化ける。
 /// 検索結果（`search://`）は `as_writable()` が基底 FS へ委譲して真を返すので、一覧側の判定で
 /// 断るしかない。
 fn sync_refusal(
@@ -102,7 +108,7 @@ fn sync_refusal(
         return Some(SyncRefusal::NonFolderListing);
     }
     if !target_writable {
-        return Some(SyncRefusal::TargetReadOnly);
+        return Some(SyncRefusal::TargetNotWritable);
     }
     None
 }
@@ -138,8 +144,9 @@ impl FolderSyncController {
         // できないのでコピーは必ず失敗するのに、ミラーの削除だけは同期先で成立する
         // （`pinned://` で実測）。メニューは常に有効なので、片側で検索しているだけでここへ来る。
         //
-        // 同期先が書き込めない FS（読み取り専用の書庫の中）も走査前に断る（#2733）。断らないと
-        // 走査とプレビューまで進み、実行して初めて失敗する。
+        // 同期先が書き込めない FS（読み取り専用の書庫の中など）も走査前に断る（#2733）。断らないと
+        // 走査とプレビューまで進み、既定のプランは実行して初めて失敗する（詳細は
+        // [`SyncRefusal::TargetNotWritable`]）。
         if let Some(refusal) = sync_refusal(
             source.get_current_path(),
             target.get_current_path(),
@@ -615,7 +622,7 @@ mod tests {
         assert_eq!(sync_refusal(&a, &b, true), None);
         assert_eq!(
             sync_refusal(&a, &b, false),
-            Some(SyncRefusal::TargetReadOnly)
+            Some(SyncRefusal::TargetNotWritable)
         );
     }
 
@@ -660,6 +667,20 @@ mod tests {
         assert!(
             state.ui.pending_folder_sync.is_empty(),
             "同期先が書き込めないときは走査ジョブを投入してはいけない"
+        );
+        // 断ったのが別のガード（重なり判定など）でなく書き込み可否であることを、同じペインの
+        // 状態から引いた理由で確かめる。
+        let (left, right) = (
+            &state.ui.pane_manager.panes[0],
+            &state.ui.pane_manager.panes[1],
+        );
+        assert_eq!(
+            sync_refusal(
+                left.get_current_path(),
+                right.get_current_path(),
+                right.get_current_fs().as_writable().is_some(),
+            ),
+            Some(SyncRefusal::TargetNotWritable)
         );
 
         // (b) 同期元だけが書き込めない → 走査する
