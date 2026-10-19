@@ -162,6 +162,28 @@ fn aligned_jpeg_round_trip_is_pixel_exact() {
     }
 }
 
+/// 回す向きに関わる辺だけが揃っていれば無劣化（右回転は高さ、左回転は幅）。もう一方の辺が
+/// 揃っていなくても、往復で画素が完全に一致する（セルフレビュー M2: 規則を WIC の実挙動で固定）。
+#[test]
+fn half_aligned_jpeg_round_trip_is_pixel_exact() {
+    let _com = ComScope::new();
+    for (w, h, turn) in [
+        (161, 96, QuarterTurn::Clockwise),
+        (160, 97, QuarterTurn::CounterClockwise),
+    ] {
+        let original = jpeg(w, h, WICJpegYCrCbSubsampling420);
+        let (once, reencoded) = rotate_ok(&original, turn, RotateMode::LosslessOnly);
+        assert!(!reencoded);
+        let (back, reencoded) = rotate_ok(&once, turn.inverse(), RotateMode::LosslessOnly);
+        assert!(!reencoded, "逆回転も無劣化で回せる寸法になる（{w}x{h}）");
+        assert_eq!(
+            max_diff(&decode(&back), &decode(&original)),
+            0,
+            "{w}x{h} {turn:?}"
+        );
+    }
+}
+
 /// 右回転は高さ、左回転は幅が MCU の倍数でないと、無劣化では回さない。
 #[test]
 fn unaligned_jpeg_needs_reencode_unless_allowed() {

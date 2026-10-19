@@ -73,10 +73,7 @@ impl ImageRotateController {
     }
 
     /// 回す対象と FS、画像でないため外した数。断るときは理由の文言。
-    pub(crate) fn targets(
-        state: &WindowState,
-        pane_index: usize,
-    ) -> Result<RotateTargets, String> {
+    pub(crate) fn targets(state: &WindowState, pane_index: usize) -> Result<RotateTargets, String> {
         let Some((fs, files)) = FileVerifyController::collect_targets(state, pane_index) else {
             return Err(crate::fl!("toast-image-rotate-no-images"));
         };

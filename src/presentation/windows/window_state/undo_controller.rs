@@ -2208,6 +2208,13 @@ fn split_history_outcome(
     {
         return split_trash_delete_redo(entry, info);
     }
+    // 画像の回転（#2016）の Undo / Redo も**成功でも分ける**——無劣化で回せなかった項目
+    // （`NeedsReencode`）と対象外の形式（`Unsupported`）は失敗に数えないので、外部でファイルが
+    // 変わって回らなかった項目があってもジョブは成功で返る。全体を向こうへ移すと、回っていない
+    // 項目が「回した」記録に載り、次の Redo / Undo が元と違う向きを作る。済みは実績の `(p, p)`。
+    if let (OperationRecord::RotateImages { .. }, Some(info)) = (&entry.record, info) {
+        return split_bulk_change(entry, info);
+    }
     if success {
         return HistoryOutcome::Whole;
     }
@@ -2217,9 +2224,8 @@ fn split_history_outcome(
     // まま返るので、済みの判定は実績の左に項目のパスがあるか。全体を元へ戻すと、動いた項目が
     // どの記録にも載らず、次の `Z` が 1 つ前の操作を取り消す。
     if let Some(info) = info
-        && let OperationRecord::SetAttributes { .. }
-        | OperationRecord::UpdateTimestamps { .. }
-        | OperationRecord::RotateImages { .. } = &entry.record
+        && let OperationRecord::SetAttributes { .. } | OperationRecord::UpdateTimestamps { .. } =
+            &entry.record
     {
         return split_bulk_change(entry, info);
     }
@@ -14615,6 +14621,40 @@ mod tests {
             .insert(id, JobHistoryContext::ForwardBulkChange(rec));
         s.apply_completion(id, true, Some(applied_info(&[])), Vec::new());
         assert!(s.undo_stack.is_empty(), "1 件も回せなければ積まない");
+    }
+
+    /// 回転の Undo / Redo は**成功で返っても**実績で分ける（セルフレビュー M1）。外部で向きの
+    /// タグや形式が変わって回らなかった項目は失敗に数えられず、全体を移すと回っていない項目が
+    /// 向こうの記録に載る。落ちる条件: 成功のときに `Whole` を返す。
+    #[test]
+    fn rotate_images_undo_redo_splits_even_on_success() {
+        use crate::application::image_rotate::QuarterTurn;
+        let entry = HistoryEntry::from(OperationRecord::RotateImages {
+            fs: local_fs(),
+            items: vec![PathBuf::from("C:\\a.jpg"), PathBuf::from("C:\\b.jpg")],
+            turn: QuarterTurn::Clockwise,
+        });
+        let info = applied_info(&["C:\\a.jpg"]);
+        for undo in [true, false] {
+            let HistoryOutcome::Partial { done, rest } =
+                split_history_outcome(&entry, undo, true, Some(&info))
+            else {
+                panic!("成功でも実績で分ける（undo = {undo}）");
+            };
+            assert_eq!(
+                bulk_change_paths(&done.record),
+                vec![PathBuf::from("C:\\a.jpg")]
+            );
+            assert_eq!(
+                bulk_change_paths(&rest.record),
+                vec![PathBuf::from("C:\\b.jpg")]
+            );
+        }
+        let all = applied_info(&["C:\\a.jpg", "C:\\b.jpg"]);
+        assert!(matches!(
+            split_history_outcome(&entry, true, true, Some(&all)),
+            HistoryOutcome::Whole
+        ));
     }
 
     /// 書き戻しは実ファイルへの `ReplaceFileW` なので、ローカル FS の記録だけが可逆。

@@ -104,6 +104,80 @@ pub fn is_rotatable_image_name(name: &str) -> bool {
         })
 }
 
+/// WIC が「フレーム」として見せない付随の画像を持つか。持つなら回さない（[`RotateResult::Unsupported`]）。
+///
+/// 書き戻しはエンコーダーが一から組み立てるストリームなので、WIC のフレーム数（1）に現れない
+/// データは失われる（セルフレビュー H1）:
+///
+/// - **JPEG の MPF**（APP2 の `MPF\0`）。Ultra HDR のゲインマップ・MPO の別視点が EOI の後ろに
+///   連結されていて、MPF がその位置を指す。回すと付随の画像が消え、Undo でも戻らない。
+/// - **APNG**（IDAT より前の `acTL`）。WIC の PNG デコーダーはアニメーションのフレームを列挙しない。
+pub fn carries_extra_images(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        return jpeg_has_mpf(bytes);
+    }
+    const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.starts_with(PNG_SIGNATURE) {
+        return png_is_animated(&bytes[PNG_SIGNATURE.len()..]);
+    }
+    false
+}
+
+/// SOS より前に `MPF\0` で始まる APP2 があるか。
+fn jpeg_has_mpf(bytes: &[u8]) -> bool {
+    let mut i = 2;
+    loop {
+        let Some(&b) = bytes.get(i) else {
+            return false;
+        };
+        if b != 0xFF {
+            i += 1;
+            continue;
+        }
+        while bytes.get(i) == Some(&0xFF) {
+            i += 1;
+        }
+        let Some(&marker) = bytes.get(i) else {
+            return false;
+        };
+        i += 1;
+        match marker {
+            0xD0..=0xD7 | 0x01 => continue,
+            0xD9 | 0xDA => return false,
+            _ => {}
+        }
+        let (Some(&hi), Some(&lo)) = (bytes.get(i), bytes.get(i + 1)) else {
+            return false;
+        };
+        let len = u16::from_be_bytes([hi, lo]) as usize;
+        if len < 2 {
+            return false;
+        }
+        if marker == 0xE2 && bytes.get(i + 2..i + 6) == Some(b"MPF\0".as_slice()) {
+            return true;
+        }
+        i += len;
+    }
+}
+
+/// IDAT より前に `acTL` があるか（シグネチャの後ろのチャンク列を渡す）。
+fn png_is_animated(chunks: &[u8]) -> bool {
+    let mut i = 0;
+    while let Some(header) = chunks.get(i..i + 8) {
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        match &header[4..8] {
+            b"acTL" => return true,
+            b"IDAT" | b"IEND" => return false,
+            _ => {}
+        }
+        i = match i.checked_add(12).and_then(|n| n.checked_add(len)) {
+            Some(n) => n,
+            None => return false,
+        };
+    }
+    false
+}
+
 /// JPEG のフレームヘッダー（SOF）から読んだ寸法と MCU。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JpegLayout {
@@ -283,6 +357,55 @@ mod tests {
                 "{o}"
             );
         }
+    }
+
+    /// 落ちる条件: MPF を持つ JPEG・APNG を回してしまう（付随の画像が消える）／MPF でない
+    /// APP2（ICC プロファイル）や普通の PNG まで断る。
+    #[test]
+    fn extra_images_are_detected_for_mpf_jpeg_and_apng() {
+        let app2 = |payload: &[u8]| {
+            let mut v = vec![0xFF, 0xE2];
+            v.extend(((payload.len() + 2) as u16).to_be_bytes());
+            v.extend(payload);
+            v
+        };
+        let base = jpeg_with_sof(0xC0, 32, 16, &[0x22, 0x11, 0x11]);
+        let with = |seg: Vec<u8>| {
+            let mut v = base[..2].to_vec();
+            v.extend(seg);
+            v.extend(&base[2..]);
+            v
+        };
+        assert!(carries_extra_images(&with(app2(b"MPF\0II*\0"))));
+        assert!(!carries_extra_images(&with(app2(b"ICC_PROFILE\0"))));
+        assert!(!carries_extra_images(&base));
+
+        let chunk = |kind: &[u8], data: &[u8]| {
+            let mut v = (data.len() as u32).to_be_bytes().to_vec();
+            v.extend(kind);
+            v.extend(data);
+            v.extend([0, 0, 0, 0]);
+            v
+        };
+        let png = |chunks: Vec<Vec<u8>>| {
+            let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+            for c in chunks {
+                v.extend(c);
+            }
+            v
+        };
+        let ihdr = chunk(b"IHDR", &[0; 13]);
+        assert!(carries_extra_images(&png(vec![
+            ihdr.clone(),
+            chunk(b"acTL", &[0; 8]),
+            chunk(b"IDAT", &[0; 4]),
+        ])));
+        assert!(!carries_extra_images(&png(vec![
+            ihdr.clone(),
+            chunk(b"IDAT", &[0; 4]),
+            chunk(b"IEND", &[]),
+        ])));
+        assert!(!carries_extra_images(b"BM not checked"));
     }
 
     #[test]

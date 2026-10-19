@@ -18,7 +18,8 @@
 //! COM は呼び出しスレッドで初期化済みが前提（ジョブのワーカーは `ComScope` で初期化する）。
 
 use crate::application::image_rotate::{
-    ImageRotator, JpegLayout, QuarterTurn, RotateMode, RotateResult, parse_jpeg_layout,
+    ImageRotator, JpegLayout, QuarterTurn, RotateMode, RotateResult, carries_extra_images,
+    parse_jpeg_layout,
 };
 use crate::domain::error::AppError;
 use crate::infrastructure::local_filesystem::write_denied::temp_file_denied_or;
@@ -109,6 +110,10 @@ pub(crate) fn rotate_bytes(
     turn: QuarterTurn,
     mode: RotateMode,
 ) -> windows::core::Result<Encoded> {
+    // 付随の画像（MPF・APNG）は WIC のフレームに現れず、書き直すと消える。触らずに断る。
+    if carries_extra_images(bytes) {
+        return Ok(Encoded::Unsupported);
+    }
     // SAFETY: すべて COM 呼び出し。COM は呼び出しスレッドで初期化済み。生成した COM オブジェクトは
     // RAII（Drop で Release）される。
     unsafe {
@@ -339,8 +344,14 @@ unsafe fn rotate_pixels(
         let (output, encoder, target, bag) = new_encoder(factory, container)?;
         target.Initialize(&bag)?;
         target.SetSize(w, h)?;
-        let mut format = frame.GetPixelFormat()?;
+        let source_format = frame.GetPixelFormat()?;
+        let mut format = source_format;
         target.SetPixelFormat(&mut format)?;
+        // エンコーダーが元の画素形式を書けないと、別の形式へ置き換えて返す（`WriteSource` は
+        // 変換して書く）。画素の表現が変わり「そのまま回した」と言えなくなるので回さない。
+        if format != source_format {
+            return Ok(Encoded::Unsupported);
+        }
         let palette = factory.CreatePalette()?;
         if frame.CopyPalette(&palette).is_ok() {
             let _ = target.SetPalette(&palette);
