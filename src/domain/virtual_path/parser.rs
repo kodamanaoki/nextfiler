@@ -1,7 +1,7 @@
 use log::debug;
 
-use super::VirtualPath;
 use super::url_normalizer;
+use super::{REMOTE_SCHEMES, RemoteFamily, VirtualPath};
 
 impl VirtualPath {
     /// 文字列がシェルパーシング名（`::{GUID}` または `shell:` 形式）かどうかを判定する。
@@ -74,52 +74,27 @@ impl VirtualPath {
                 .collect();
             return Self::Box { segments };
         }
-        if let Some(rest) = path_str.strip_prefix("sftp://") {
-            debug!("[VirtualPath::from_string] → Sftp branch");
-            return parse_sftp(rest);
-        }
-        // `ftps://` と `ftp://` は `://` まで含めて比較するため互いに一致せず、順序依存は無い
-        // （scheme 名だけを見て `ftps` が `ftp` を接頭に持つと考えないこと）。
-        if let Some(rest) = path_str.strip_prefix("ftps://") {
-            debug!("[VirtualPath::from_string] → Ftp(secure) branch");
-            return parse_ftp(rest, true);
-        }
-        if let Some(rest) = path_str.strip_prefix("ftp://") {
-            debug!("[VirtualPath::from_string] → Ftp branch");
-            return parse_ftp(rest, false);
-        }
-        // WebDAV（#870）。`davs://` が HTTPS、`webdav://` が平文 HTTP。両者は接頭辞を
-        // 共有しないため順序依存は無いが、FTP と同じく secure を明示して解析する。
-        if let Some(rest) = path_str.strip_prefix("davs://") {
-            debug!("[VirtualPath::from_string] → WebDav(secure) branch");
-            return parse_webdav(rest, true);
-        }
-        if let Some(rest) = path_str.strip_prefix("webdav://") {
-            debug!("[VirtualPath::from_string] → WebDav branch");
-            return parse_webdav(rest, false);
-        }
-        // S3 / S3 互換（#407）。**`s3://` が HTTPS**、`s3http://` が平文 HTTP。
-        // FTP / WebDAV とは割り当てが逆で、短い綴りを TLS 側に置いている（`s3://` は
-        // AWS のツール群で実サービスを指す綴りとして定着しているため）。`s3http://` は
-        // `s3://` を接頭に持たない（`s3h…`）ので順序依存は無い。
-        if let Some(rest) = path_str.strip_prefix("s3http://") {
-            debug!("[VirtualPath::from_string] → S3 branch");
-            return parse_s3(rest, false);
-        }
-        if let Some(rest) = path_str.strip_prefix("s3://") {
-            debug!("[VirtualPath::from_string] → S3(secure) branch");
-            return parse_s3(rest, true);
-        }
-        // Seafile（#2537）。S3 と同じ割り当てで **`seafile://` が HTTPS**、`seafilehttp://` が
-        // 平文 HTTP。`seafilehttp://` は `seafile://` を接頭に持たない（`seafileh…`）ので
-        // 順序依存は無いが、長い綴りを先に判定して取り違えの余地を作らない。
-        if let Some(rest) = path_str.strip_prefix("seafilehttp://") {
-            debug!("[VirtualPath::from_string] → Seafile branch");
-            return parse_seafile(rest, false);
-        }
-        if let Some(rest) = path_str.strip_prefix("seafile://") {
-            debug!("[VirtualPath::from_string] → Seafile(secure) branch");
-            return parse_seafile(rest, true);
+        // 接続型スキーム（SFTP / FTP / WebDAV / S3 / Seafile）。綴りと系統の対応は
+        // `REMOTE_SCHEMES` が単一ソース。`://` まで含めて比較するため、`ftp` と `ftps` のように
+        // 一方が他方の接頭になる綴りでも互いに一致せず、表の順序に依存しない。
+        for s in REMOTE_SCHEMES {
+            let Some(rest) = path_str
+                .strip_prefix(s.name)
+                .and_then(|r| r.strip_prefix("://"))
+            else {
+                continue;
+            };
+            debug!(
+                "[VirtualPath::from_string] → remote scheme {}:// ({:?})",
+                s.name, s.family
+            );
+            return match s.family {
+                RemoteFamily::Sftp => parse_sftp(rest),
+                RemoteFamily::Ftp => parse_ftp(rest, s.secure),
+                RemoteFamily::WebDav => parse_webdav(rest, s.secure),
+                RemoteFamily::S3 => parse_s3(rest, s.secure),
+                RemoteFamily::Seafile => parse_seafile(rest, s.secure),
+            };
         }
         if let Some(body) = path_str.strip_prefix("file://") {
             debug!("[VirtualPath::from_string] → file:// (Physical)");

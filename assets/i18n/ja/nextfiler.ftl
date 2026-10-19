@@ -477,6 +477,16 @@ omnibar-tabs-placeholder = タブ
 omnibar-tabs-pane-left = 左
 omnibar-tabs-pane-right = 右
 omnibar-tabs-closed = 閉じたタブ
+# パス編集のスキーム入力補助（#1493）: ドロップダウンの行に `sftp://  —  説明` の形で出す説明。
+address-scheme-sftp = SSH ファイル転送
+address-scheme-ftp = FTP（平文）
+address-scheme-ftps = FTP over TLS
+address-scheme-webdav = WebDAV（平文 HTTP）
+address-scheme-davs = WebDAV（HTTPS）
+address-scheme-s3 = Amazon S3 / S3 互換（HTTPS）
+address-scheme-s3http = S3 互換（平文 HTTP）
+address-scheme-seafile = Seafile（HTTPS）
+address-scheme-seafilehttp = Seafile（平文 HTTP）
 # パターンマークの書式エラー（#1487）
 toast-mark-pattern-missing = マークするパターンが指定されていません
 toast-mark-preset-none = プリセットが登録されていません

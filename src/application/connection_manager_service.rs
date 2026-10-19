@@ -10,6 +10,7 @@
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_registry::ConnectionRegistry;
 use crate::domain::error::AppError;
+use crate::domain::virtual_path::find_remote_scheme;
 
 /// 接続管理ダイアログの 1 行。
 #[derive(Debug, Clone)]
@@ -30,17 +31,9 @@ pub struct ConnectionRow {
 /// `webdav://` との区別が付かず、編集でどちらを開くか判断できなくなる）。固有名詞なので翻訳
 /// しない。未知のスキームは大文字化して返す。
 pub fn protocol_label(scheme: &str) -> String {
-    match scheme.to_ascii_lowercase().as_str() {
-        "sftp" => "SFTP".to_string(),
-        "ftp" => "FTP".to_string(),
-        "ftps" => "FTPS".to_string(),
-        "webdav" => "WebDAV".to_string(),
-        "davs" => "DAVS".to_string(),
-        "s3" => "S3".to_string(),
-        "s3http" => "S3HTTP".to_string(),
-        "seafile" => "Seafile".to_string(),
-        "seafilehttp" => "Seafile (HTTP)".to_string(),
-        other => other.to_ascii_uppercase(),
+    match find_remote_scheme(scheme) {
+        Some(s) => s.label.to_string(),
+        None => scheme.to_ascii_uppercase(),
     }
 }
 

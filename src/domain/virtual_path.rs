@@ -6,6 +6,7 @@ mod location_key;
 mod metadata_condition;
 mod ops;
 mod parser;
+mod remote_scheme;
 mod search_query;
 mod unc;
 mod url_normalizer;
@@ -17,6 +18,9 @@ pub use metadata_condition::{
     CountFilter, MetadataConditions, MetadataMatcher, TakenFilter, TakenPeriod,
 };
 pub use ops::VirtualPathOps;
+pub use remote_scheme::{
+    REMOTE_SCHEMES, RemoteFamily, RemoteScheme, find_remote_scheme, remote_scheme_name,
+};
 // `FileTypeGroup` の定義は domain 直下（#865 で描画側と共用するため引き上げた）。検索の
 // `type=` フィルターと同じ名前空間から引けるよう、ここから再エクスポートし続ける。
 pub use crate::domain::file_type_group::FileTypeGroup;

@@ -518,7 +518,7 @@ mod tests {
         use crate::presentation::components::omnibar::OmnibarMode;
         use crate::presentation::components::specs::AddressBarOperation;
         use crate::presentation::windows::window_state::ui_components::{
-            PathCompletionState, PathListing,
+            CompletionRow, PathCompletionState, PathListing,
         };
 
         let mut f = Fixture::new(&["C:\\newer"], &["C:\\reg1"], "C:\\W");
@@ -526,7 +526,10 @@ mod tests {
         f.state.ui.ui_components.path_completion = Some(PathCompletionState {
             parent_text: "C:\\".into(),
             listing: PathListing::Ready(vec!["Windows".into()]),
-            shown: vec!["Windows".into()],
+            shown: vec![CompletionRow {
+                row: "C:\\Windows".into(),
+                accept: "C:\\Windows\\".into(),
+            }],
         });
         f.address_bar.show_dropdown();
 

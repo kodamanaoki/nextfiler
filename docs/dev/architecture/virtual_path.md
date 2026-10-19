@@ -19,6 +19,7 @@ Google Drive / Dropbox / Box）・接続型サーバー（SFTP / FTP / WebDAV / 
 | `location_key.rs` | 場所ごとの設定（タブ装飾 #1437・フォルダー別ビュー #478・カーソル位置の記憶 #1405）を引く照合キー `location_match_key`（#2302）。大小を区別しない FS だけ畳む |
 | `unc.rs` | 共有名を持たない UNC（`\\HOST`、サーバーだけ）の形の判別（#1489）。std の `Path` は UNC と見なさないので、ここが単一ソース |
 | `wsl.rs` | WSL のディストリビューション共有（`\\wsl.localhost\…` / `\\wsl$\…`）の判別（#658） |
+| `remote_scheme.rs` | 手で打てる接続型スキーム（`sftp` / `ftp` / `ftps` / `webdav` / `davs` / `s3` / `s3http` / `seafile` / `seafilehttp`）の表 `REMOTE_SCHEMES`（#1493）。パーサーの分岐・表示の書き出し・接続一覧の表示名・アドレスバーのスキーム補完の単一ソース |
 
 ---
 
@@ -247,6 +248,7 @@ HTTP/OAuth ではなく接続プロファイル + 資格情報で認証するサ
   │
   ├─ starts_with("gdrive://")  → GoogleDrive
   ├─ starts_with("box://")     → Box（"/" 区切り、各セグメントは "id:name" または "id" のみ）
+  │   （以下 seafile:// までの 9 本は REMOTE_SCHEMES 表を回す 1 分岐。`://` まで比較するので順序に依存しない。#1493）
   ├─ starts_with("sftp://")    → Sftp（[user@]host[:port][/path]、既定ポート 22）
   ├─ starts_with("ftps://")    → Ftp { secure: true }（既定ポート 21）
   ├─ starts_with("ftp://")     → Ftp { secure: false }（既定ポート 21）

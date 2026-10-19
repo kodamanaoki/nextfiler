@@ -1,4 +1,4 @@
-use super::VirtualPath;
+use super::{RemoteFamily, VirtualPath, remote_scheme_name};
 use std::path::Path;
 
 /// 表示文字列生成の責務を定義するtrait
@@ -177,7 +177,7 @@ impl VirtualPathDisplay for VirtualPath {
                     })
                     .collect::<Vec<_>>()
                     .join("/");
-                let scheme = if *secure { "ftps" } else { "ftp" };
+                let scheme = remote_scheme_name(RemoteFamily::Ftp, *secure);
                 if user.is_empty() {
                     format!("{}://{}:{}{}", scheme, host, port, encoded_path)
                 } else {
@@ -204,7 +204,7 @@ impl VirtualPathDisplay for VirtualPath {
                     })
                     .collect::<Vec<_>>()
                     .join("/");
-                let scheme = if *secure { "davs" } else { "webdav" };
+                let scheme = remote_scheme_name(RemoteFamily::WebDav, *secure);
                 if user.is_empty() {
                     format!("{}://{}:{}{}", scheme, host, port, encoded_path)
                 } else {
@@ -232,7 +232,7 @@ impl VirtualPathDisplay for VirtualPath {
                     })
                     .collect::<Vec<_>>()
                     .join("/");
-                let scheme = if *secure { "s3" } else { "s3http" };
+                let scheme = remote_scheme_name(RemoteFamily::S3, *secure);
                 if user.is_empty() {
                     format!("{}://{}:{}{}", scheme, host, port, encoded_path)
                 } else {
@@ -260,7 +260,7 @@ impl VirtualPathDisplay for VirtualPath {
                     })
                     .collect::<Vec<_>>()
                     .join("/");
-                let scheme = if *secure { "seafile" } else { "seafilehttp" };
+                let scheme = remote_scheme_name(RemoteFamily::Seafile, *secure);
                 if user.is_empty() {
                     format!("{}://{}:{}{}", scheme, host, port, encoded_path)
                 } else {
@@ -487,7 +487,7 @@ impl VirtualPathDisplay for VirtualPath {
                 path,
                 secure,
             } => {
-                let scheme = if *secure { "ftps" } else { "ftp" };
+                let scheme = remote_scheme_name(RemoteFamily::Ftp, *secure);
                 if user.is_empty() {
                     format!("{}://{}:{}{}", scheme, host, port, path)
                 } else {
@@ -502,7 +502,7 @@ impl VirtualPathDisplay for VirtualPath {
                 path,
                 secure,
             } => {
-                let scheme = if *secure { "davs" } else { "webdav" };
+                let scheme = remote_scheme_name(RemoteFamily::WebDav, *secure);
                 if user.is_empty() {
                     format!("{}://{}:{}{}", scheme, host, port, path)
                 } else {
@@ -517,7 +517,7 @@ impl VirtualPathDisplay for VirtualPath {
                 path,
                 secure,
             } => {
-                let scheme = if *secure { "s3" } else { "s3http" };
+                let scheme = remote_scheme_name(RemoteFamily::S3, *secure);
                 if user.is_empty() {
                     format!("{}://{}:{}{}", scheme, host, port, path)
                 } else {
@@ -532,7 +532,7 @@ impl VirtualPathDisplay for VirtualPath {
                 path,
                 secure,
             } => {
-                let scheme = if *secure { "seafile" } else { "seafilehttp" };
+                let scheme = remote_scheme_name(RemoteFamily::Seafile, *secure);
                 if user.is_empty() {
                     format!("{}://{}:{}{}", scheme, host, port, path)
                 } else {
