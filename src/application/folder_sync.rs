@@ -933,6 +933,16 @@ mod tests {
         assert!(out.entries.is_empty(), "{:?}", out.entries);
         assert_eq!(out.skipped_links, 1);
 
+        // 逆向き（左がジャンクション・右が実ディレクトリ）も降りず、右の実体を「右のみ」に
+        // しない（ミラーで消さない）。
+        let reversed = classify(
+            vec![item("sub", FileType::Directory, 0, 100, REPARSE)],
+            vec![dir("sub")],
+        );
+        assert!(reversed.descend.is_empty(), "{:?}", reversed.descend);
+        assert!(reversed.entries.is_empty(), "{:?}", reversed.entries);
+        assert_eq!(reversed.skipped_links, 1);
+
         // 対照: 右が実ディレクトリなら降りる。
         let plain = classify(vec![dir("sub")], vec![dir("sub")]);
         assert_eq!(plain.descend.len(), 1);

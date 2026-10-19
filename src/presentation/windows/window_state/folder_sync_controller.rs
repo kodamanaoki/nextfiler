@@ -251,10 +251,13 @@ impl FolderSyncController {
     /// - **内容まで比べていない**（#1383）。日付・サイズが同じで中身だけ違うファイルは、内容
     ///   比較なしでは差分に現れない。「内容も比較」のチェックボックスはプレビューにしか無いので、
     ///   ここで閉じるとその比較を始める入口が無くなる。
+    /// - **同期対象から外したリンクがある**（#2732）。左の実フォルダーと組になった右のジャンクション
+    ///   は中へ降りず行も出さないので、件数をサマリで見せないと左の中身ごと同期済みに見える。
     fn closes_with_toast(scan: &SyncScan) -> bool {
         scan.entries.is_empty()
             && scan.unreadable == 0
             && scan.unreadable_files == 0
+            && scan.skipped_links == 0
             && scan.compared_content
     }
 
