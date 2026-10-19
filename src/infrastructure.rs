@@ -45,6 +45,7 @@ pub mod gz_provider;
 pub mod home_root_filesystem;
 pub mod http_client;
 pub mod i18n;
+pub mod image_rotate;
 pub mod internet_shortcut;
 pub mod iso_provider;
 pub mod item_metadata;
@@ -72,6 +73,7 @@ pub mod process_launch;
 pub mod rar_provider;
 pub mod recent_files;
 pub mod registry;
+pub(crate) mod replace_file;
 pub mod rest_cloud_filesystem;
 /// フラット id 系 REST provider（Box / Google Drive）共通の契約テストハーネス（#711）。
 #[cfg(test)]

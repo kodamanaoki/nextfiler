@@ -377,6 +377,11 @@ pub enum AppError {
         mixed: bool,
     },
 
+    /// 画像を回せなかった（#2016）。WIC が読めない・書けない（壊れた画像・中身と拡張子の
+    /// 食い違いなど）か、置き換えの段階で他のプログラムが使用中だった。元のファイルは変わらない。
+    #[error("Could not rotate the image: {0}")]
+    ImageRotateFailed(String),
+
     /// 暗号化の解除（`DecryptFileW`）がアクセス拒否で失敗した（#2668）。他ユーザーが暗号化した
     /// 項目では EFS の鍵（証明書）が無いので、管理者として実行しても解除できない。
     /// [`AppError::WriteAccessDenied`] の昇格案内は誤誘導になるため分ける。ACL による書き込み
@@ -996,6 +1001,7 @@ impl AppError {
             AppError::TextFileTooLarge { .. } => "error-text-file-too-large",
             AppError::TextNotConverted { mixed: false, .. } => "error-text-not-converted",
             AppError::TextNotConverted { mixed: true, .. } => "error-text-not-converted-mixed",
+            AppError::ImageRotateFailed(_) => "error-image-rotate-failed",
             AppError::DecryptKeyUnavailable => "error-decrypt-key-unavailable",
             AppError::AclNotAdjusted(_) => "error-acl-not-adjusted",
             AppError::UnaddressableDestination(_) => "error-unaddressable-destination",
@@ -1196,6 +1202,7 @@ impl AppError {
                     ("cause", cause.as_detail()),
                 ]
             }
+            AppError::ImageRotateFailed(name) => vec![("name", name.clone().into())],
             AppError::DecryptKeyUnavailable => vec![],
             AppError::AclNotAdjusted(names) => vec![("names", names.clone().into())],
             AppError::UnaddressableDestination(name) => vec![("name", name.clone().into())],

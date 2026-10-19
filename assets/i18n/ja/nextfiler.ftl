@@ -1340,6 +1340,7 @@ error-timestamps-not-changed-mixed = 次の項目の日時を変更できませ�
 error-text-undecodable = {$encoding} として読めないバイト列を含んでいます。変換元の文字コードを指定し直してください
 error-text-unmappable = {$target} で表せない文字「{$ch}」を含んでいます
 error-text-file-too-large = {$limit_mib} MiB を超えるファイルは変換できません
+error-image-rotate-failed = {$name} を回転できませんでした。ファイルが壊れているか、他のプログラムが使用している可能性があります
 error-text-not-converted = 次のファイルを変換できませんでした: {$names}。原因: {$cause}
 error-text-not-converted-mixed = 次のファイルを変換できませんでした: {$names}。最初に失敗したファイルの原因: {$cause}
 # 暗号化の解除がアクセス拒否で失敗（#2668）。ACL の拒否も同じコードで届くので原因を断定しない。

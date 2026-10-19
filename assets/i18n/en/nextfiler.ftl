@@ -1347,6 +1347,7 @@ error-timestamps-not-changed-mixed = The timestamps of these items were not chan
 error-text-undecodable = Contains bytes that cannot be read as {$encoding}. Specify the source encoding again
 error-text-unmappable = Contains a character that cannot be represented in {$target}: "{$ch}"
 error-text-file-too-large = Files larger than {$limit_mib} MiB cannot be converted
+error-image-rotate-failed = {$name} could not be rotated. The file may be damaged or in use by another program
 error-text-not-converted = These files were not converted: {$names}. Cause: {$cause}
 error-text-not-converted-mixed = These files were not converted: {$names}. Cause of the first failure: {$cause}
 # Decryption failed with access denied (#2668). An ACL denial arrives with the same code, so the cause is not asserted.
