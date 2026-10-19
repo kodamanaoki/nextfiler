@@ -358,9 +358,20 @@ impl LayoutController {
                 state.ui.theme_state.theme.colors(),
                 state.ui.theme_state.theme.is_dark(),
             );
+        // 別窓（#1443）の中なら DPI は別窓のモニターのもの（主窓の `dpi` を配ると、主窓だけを
+        // 別のモニターへ動かしたときに別窓の中の文字が縮む）。別窓のタイトルバーの明暗も
+        // ここで揃える。
+        let host_dpi = if state.ui.ui_components.preview_window.is_some() {
+            super::PreviewController::host_dpi(state, window)
+        } else {
+            dpi
+        };
+        if let Some(w) = state.ui.ui_components.preview_window.as_ref() {
+            w.apply_theme(state.ui.theme_state.theme.is_dark());
+        }
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.apply_theme(preview_colors);
-            host.update_dpi(dpi);
+            host.update_dpi(host_dpi);
         }
     }
 

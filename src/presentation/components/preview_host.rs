@@ -478,6 +478,10 @@ struct HostState {
     tab_labels: (String, String),
     /// 支援技術へ前回通知した時点の署名（#2612）。変化があったときだけ WinEvent を送る。
     last_a11y: crate::presentation::accessibility::bar::BarSignature,
+    /// 主窓の右ドックに敷かれているか（#1443）。偽＝フローティングの別窓
+    /// （[`super::preview_window`]）の中。左端の区切り線（ドックと一覧の境目）は docked の
+    /// ときだけ描く。
+    docked: bool,
 }
 
 /// 自前で作った DIB の所有ハンドル（#1488）。
@@ -587,6 +591,7 @@ impl PreviewHost {
             chip_focus: 0,
             tab_labels: (String::new(), String::new()),
             last_a11y: crate::presentation::accessibility::bar::BarSignature::default(),
+            docked: true,
         });
         let hwnd = unsafe {
             CreateWindowExW(
@@ -887,6 +892,25 @@ impl PreviewHost {
             let (hbmp, w, h) = state.displayed_image()?;
             let pixels = read_dib_pixels(hbmp, w, h)?;
             Some((pixels, w, h))
+        }
+    }
+
+    /// 親を付け替える（#1443）。主窓の右ドック（`docked = true`）とフローティングの別窓
+    /// （[`super::preview_window::PreviewWindow`]）の間を行き来する。
+    ///
+    /// ホストは作り直さない。内容（画像の DIB・IPreviewHandler・検索の状態）を所有したまま
+    /// 器だけが替わるので、付け替えの前後で同じものを映し続ける。中の IPreviewHandler の窓
+    /// （別プロセスでも）は子ごと一緒に移る。配置と表示は呼び出し側が続けて行う。
+    pub fn set_parent(&mut self, parent: HWND, docked: bool) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetParent(self.hwnd, Some(parent));
+        }
+        if !self.state.is_null() {
+            // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+            unsafe { (*self.state).docked = docked };
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
     }
 
@@ -1574,11 +1598,9 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 // 「押した位置で組む右クリックメニュー」で、コマンド id を 1 つ起こすと
                 // コマンドパレットにも「プレビューの右クリックメニューを開く」が並んでしまう。
                 //
-                // 右ペインのホストはメインウィンドウの直接の子なので `GA_ROOT` でも足りるが、
-                // オーナー付きポップアップへ埋め込まれても着けるよう `GA_ROOTOWNER` で辿る
-                // （#1531 まで Quick Look がその形で、親だけを辿るとメインウィンドウに着かなかった）。
-                let target = GetAncestor(hwnd, GA_ROOTOWNER);
-                if !target.0.is_null() {
+                // 宛先は他の通知と同じ [`notify_target`]（右ドックでもフローティングの別窓
+                // #1443 の中でも主窓に着く）。
+                if let Some(target) = notify_target(hwnd) {
                     use crate::presentation::windows::main_window::app_message::{
                         AppMessage, PopupMenuKind, post_app_message,
                     };
@@ -1631,16 +1653,18 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
         FillRect(hdc, &rc, bg);
         let _ = DeleteObject(HGDIOBJ(bg.0));
 
-        // 左端の区切り線（1px）。
-        let border = CreateSolidBrush(state.colors.border);
-        let border_rc = RECT {
-            left: rc.left,
-            top: rc.top,
-            right: rc.left + 1,
-            bottom: rc.bottom,
-        };
-        FillRect(hdc, &border_rc, border);
-        let _ = DeleteObject(HGDIOBJ(border.0));
+        // 左端の区切り線（1px）。一覧との境目なので右ドックのときだけ（#1443）。
+        if state.docked {
+            let border = CreateSolidBrush(state.colors.border);
+            let border_rc = RECT {
+                left: rc.left,
+                top: rc.top,
+                right: rc.left + 1,
+                bottom: rc.bottom,
+            };
+            FillRect(hdc, &border_rc, border);
+            let _ = DeleteObject(HGDIOBJ(border.0));
+        }
 
         // タブ帯（#1507）。内容より先に描く（ハンドラー表示中の早期 return より前）。
         info_view::draw_tab_strip(hdc, &rc, state);
@@ -3143,9 +3167,7 @@ fn post_info_pane_action(
     action: crate::presentation::windows::main_window::app_message::InfoPaneAction,
 ) {
     use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
-    // SAFETY: 祖先を引くだけ。
-    let top = unsafe { GetAncestor(host, GA_ROOT) };
-    if !top.0.is_null() && top != host {
+    if let Some(top) = notify_target(host) {
         post_app_message(top, AppMessage::InfoPaneAction(action));
     }
 }
@@ -3153,11 +3175,21 @@ fn post_info_pane_action(
 /// ハンドラーの生成が決着したことをメイン窓へ知らせる（スライドショーの間隔の数え直し）。
 fn notify_settled(host: HWND) {
     use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
-    // SAFETY: 祖先を引くだけ。
-    let top = unsafe { GetAncestor(host, GA_ROOT) };
-    if !top.0.is_null() && top != host {
+    if let Some(top) = notify_target(host) {
         post_app_message(top, AppMessage::PreviewHandlerSettled);
     }
+}
+
+/// ホストからの通知（`AppMessage`）の宛先＝主窓（#1443）。
+///
+/// **`GA_ROOT` ではなく `GA_ROOTOWNER` で辿る。** 右ドックではホストは主窓の直接の子なので
+/// どちらでも主窓に着くが、フローティングの別窓（[`super::preview_window`]）の中では
+/// `GA_ROOT` が別窓そのものを返し、`WindowState` を持たない窓へ投函して黙って消える。
+/// 親を辿り尽くしたあとオーナーへ進む `GA_ROOTOWNER` なら、どちらの器でも主窓に着く。
+pub(crate) fn notify_target(host: HWND) -> Option<HWND> {
+    // SAFETY: 祖先を引くだけ。
+    let top = unsafe { GetAncestor(host, GA_ROOTOWNER) };
+    (!top.0.is_null() && top != host).then_some(top)
 }
 
 #[cfg(test)]

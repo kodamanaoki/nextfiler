@@ -129,6 +129,11 @@ pub struct UIComponents {
     pub toolbar: Option<Box<dyn ToolbarOperation>>,
     pub status_bar: Option<StatusBar>,
     pub cloud_status_icons: Option<CloudStatusIcons>,
+    /// フローティングプレビューウィンドウ（#1443）。`preview_host` を中へ付け替えて出す器で、
+    /// 出ている間だけ `Some`。**ホストより先に drop する**（フィールドの宣言順。drop で窓が
+    /// 壊れるとき `WM_DESTROY` がホストを主窓へ戻すので、ホストが先に壊れていると戻す相手が
+    /// 無い）。
+    pub preview_window: Option<crate::presentation::components::preview_window::PreviewWindow>,
     /// プレビュー描画ホスト（#795）。`preview_visible` が ON のとき生成され、選択ファイルの
     /// 内容を右ペインへ描画する。`Default` では `None`（初回トグル時に遅延生成）。
     pub preview_host: Option<PreviewHost>,

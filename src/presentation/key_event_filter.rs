@@ -332,6 +332,20 @@ impl KeyEventFilter {
             .any(|lv| lv.get_handle() == parent)
     }
 
+    /// `focus` がこの主窓のフローティングプレビュー（#1443）の中か。
+    fn in_floating_preview(
+        provider: &dyn KeyboardStateProvider,
+        state: &WindowState,
+        focus: HWND,
+    ) -> bool {
+        state
+            .ui
+            .ui_components
+            .preview_window
+            .as_ref()
+            .is_some_and(|w| focus == w.hwnd() || provider.is_child(w.hwnd(), focus))
+    }
+
     /// WM_KEYDOWN メッセージを処理
     /// 戻り値: true = メッセージを消費 (continue)、false = 通常処理 (Dispatch)
     /// # Safety
@@ -352,12 +366,6 @@ impl KeyEventFilter {
         // フォーカス状態を確認
         let focus_hwnd = self.provider.get_focus();
 
-        // メインウィンドウまたはその子ウィンドウ以外にフォーカスがある場合は
-        // 他のダイアログやコントロールへの入力とみなし、フィルター処理をスキップする
-        if focus_hwnd != self.main_hwnd && !self.provider.is_child(self.main_hwnd, focus_hwnd) {
-            return false;
-        }
-
         // WindowState から状態を取得
         let state_ptr = self
             .provider
@@ -368,6 +376,17 @@ impl KeyEventFilter {
             return false;
         }
         let state = unsafe { &*state_ptr };
+
+        // メインウィンドウまたはその子ウィンドウ以外にフォーカスがある場合は
+        // 他のダイアログやコントロールへの入力とみなし、フィルター処理をスキップする。
+        // フローティングプレビュー（#1443）の中は例外——別窓は主窓の子ではないが、中のホストは
+        // この主窓のプレビューそのもの。
+        if focus_hwnd != self.main_hwnd
+            && !self.provider.is_child(self.main_hwnd, focus_hwnd)
+            && !Self::in_floating_preview(self.provider.as_ref(), state, focus_hwnd)
+        {
+            return false;
+        }
 
         // 二段ストロークの 2 打目（#1351）。**グローバル段・素通し集合・横取りレーン・
         // `WM_SYSKEYDOWN` 分岐のどれよりも手前**で拾う——2 打目は束縛表の単打とは無関係に何でも

@@ -17,6 +17,14 @@
 //! ここ 1 つだけで、差は器だけだった**ので、#1531 で右ペインへ一本化した。描画先の切り替え・休止の
 //! 断り・復帰処理はまとめて無くなり、生成した内容の宛先は
 //! `ui_components.preview_host` 一択になっている。
+//!
+//! ## 器は 2 つ、ホストは 1 つ（#1443）
+//!
+//! 右ドックのほかにフローティングの別窓（[`floating`]）で出せる。#40 と違い**ホストは増やさず**、
+//! 同じ `preview_host` を `SetParent` で別窓へ付け替える。宛先は `preview_host` 一択のままで、
+//! 内容の生成経路（[`Self::show_file`] 以下）はどちらの器へ描いているかを知らない。
+
+mod floating;
 
 use crate::application::preview::{
     self, DecodeOptions, MetaReason, PreviewRequest, PreviewResult, PreviewText,
@@ -142,38 +150,49 @@ impl PreviewController {
             state.ui.layout_state.side_pane_tab,
             cmd,
         );
-        state.ui.layout_state.preview_visible = now_on;
-
         if now_on {
-            Self::ensure_host(state, window);
-            Self::apply_tab(state, tab);
+            Self::show(state, window, tab);
         } else {
-            // スライドショー（#2015）は**閉じたその場で**止める。次の tick に任せると、間隔が
-            // 長いときに閉じて開き直しただけで元のタイマーが生きたまま勝手に再開する（右クリックの
-            // チェックも走行中のまま）。閉じたのは利用者自身なので無言。
-            super::SlideshowController::stop(state, super::StopReason::Silent);
-            Self::cancel_in_flight(state);
-            // 詳細タブのメタデータ読み取りも同様（#1507）。
-            Self::cancel_info(state);
-            // 生成中に閉じるとジョブは捨てられ、ホストには「読み込み中」が残ったままになる。
-            // 閉じているあいだ「何を出しているか」は主張できないので同一性も落とす（#1569）。
-            // 残すと、開き直したときに同じ対象として弾かれて投入し直されず、選択が動くまで
-            // 「読み込み中」のまま固まる。
-            state.ui.layout_state.preview_shown = None;
-            // 詳細タブの同一性も落とす（開き直したとき、同じ対象として弾かれないように）。
-            state.ui.layout_state.info_shown = None;
-            // 派生キャッシュを手放す（検索の照合表 #2002 と、回転した画像の DIB #1488）。
-            // **閉じるのは `set_content` を通らない**ので、ここで落とさないと `Esc` を押さずに
-            // `F3` で閉じた場合に残り続ける（8MiB の本文なら表が 64MB、回転した画像は元画像と
-            // 同じ大きさ）。次に開いて内容が入るまで解放されない。
-            if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
-                host.release_derived_caches();
-            }
+            Self::hide(state, window);
         }
+    }
+
+    /// サイドペインを `tab` で開く（右ドックか別窓かは `preview_floating` が決める, #1443）。
+    fn show(state: &mut WindowState, window: HWND, tab: SidePaneTab) {
+        state.ui.layout_state.preview_visible = true;
+        Self::ensure_host(state, window);
+        Self::apply_tab(state, tab);
+        Self::sync_window(state, window);
         Self::relayout(state, window);
-        if now_on {
-            Self::update_for_selection(state, state.ui.pane_manager.active_pane_index());
+        Self::update_for_selection(state, state.ui.pane_manager.active_pane_index());
+    }
+
+    /// サイドペインを閉じる。別窓で出していれば別窓も閉じる（#1443）。
+    fn hide(state: &mut WindowState, window: HWND) {
+        state.ui.layout_state.preview_visible = false;
+        // スライドショー（#2015）は**閉じたその場で**止める。次の tick に任せると、間隔が
+        // 長いときに閉じて開き直しただけで元のタイマーが生きたまま勝手に再開する（右クリックの
+        // チェックも走行中のまま）。閉じたのは利用者自身なので無言。
+        super::SlideshowController::stop(state, super::StopReason::Silent);
+        Self::cancel_in_flight(state);
+        // 詳細タブのメタデータ読み取りも同様（#1507）。
+        Self::cancel_info(state);
+        // 生成中に閉じるとジョブは捨てられ、ホストには「読み込み中」が残ったままになる。
+        // 閉じているあいだ「何を出しているか」は主張できないので同一性も落とす（#1569）。
+        // 残すと、開き直したときに同じ対象として弾かれて投入し直されず、選択が動くまで
+        // 「読み込み中」のまま固まる。
+        state.ui.layout_state.preview_shown = None;
+        // 詳細タブの同一性も落とす（開き直したとき、同じ対象として弾かれないように）。
+        state.ui.layout_state.info_shown = None;
+        // 派生キャッシュを手放す（検索の照合表 #2002 と、回転した画像の DIB #1488）。
+        // **閉じるのは `set_content` を通らない**ので、ここで落とさないと `Esc` を押さずに
+        // `F3` で閉じた場合に残り続ける（8MiB の本文なら表が 64MB、回転した画像は元画像と
+        // 同じ大きさ）。次に開いて内容が入るまで解放されない。
+        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
+            host.release_derived_caches();
         }
+        Self::sync_window(state, window);
+        Self::relayout(state, window);
     }
 
     /// タブ帯のクリック（`AppMessage::InfoPaneAction`, #1507）。開いているときだけ、違うタブへ
@@ -428,6 +447,7 @@ impl PreviewController {
             return;
         }
         Self::ensure_host(state, window);
+        Self::sync_window(state, window);
         Self::relayout(state, window);
         Self::update_for_selection(state, state.ui.pane_manager.active_pane_index());
     }
@@ -436,6 +456,7 @@ impl PreviewController {
     fn show_file(state: &mut WindowState, pane_index: usize, item: FileItem) {
         // 詳細情報は選択項目から即座に組み立てられる（UI ブロックなし）。内容とは独立に表示する。
         let details = Self::build_details(&item);
+        Self::set_window_title(state, safe_title(item.name.clone()));
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_details(Some(details));
         }
@@ -666,6 +687,7 @@ impl PreviewController {
             count = summary.count.to_string(),
             size = format_size(summary.size)
         );
+        Self::set_window_title(state, msg.clone());
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_details(None);
             host.set_content(PreviewContent::Message(msg));
@@ -701,6 +723,7 @@ impl PreviewController {
             ];
             (title, icon_path, lines)
         };
+        Self::set_window_title(state, safe_title(title.clone()));
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_details(None);
             host.set_content(PreviewContent::Meta {
@@ -921,6 +944,7 @@ impl PreviewController {
             )
         };
         view.tags = Self::build_info_tags(state, pane_index);
+        Self::set_window_title(state, view.title.clone());
         state.ui.layout_state.info_view = Some(view.clone());
         state.ui.layout_state.info_shown = Some(shown);
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {

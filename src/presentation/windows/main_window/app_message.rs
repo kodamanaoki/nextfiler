@@ -555,6 +555,9 @@ pub enum AppMessage {
     /// 詳細ペイン（サイドペインのタブ帯・詳細タブ）での操作（#1507）。投函するのはプレビュー
     /// ホスト（`WindowState` を持たない）で、実処理はメインウィンドウが `PreviewController` で行う。
     InfoPaneAction(InfoPaneAction),
+    /// フローティングプレビューウィンドウ（#1443）からの知らせ。投函するのは別窓
+    /// （`WindowState` を持たない）で、実処理は主窓が `PreviewController` で行う。
+    PreviewWindow(PreviewWindowEvent),
     SettingsChanged,
     /// マウスジェスチャ・ダブルクリックから、`[keybindings]` 系で名指しされたユーザー定義コマンド
     /// を実行する（#1344 / #1409）。
@@ -727,6 +730,7 @@ impl AppMessage {
             | AppMessage::PublishJumpList
             | AppMessage::PreviewHandlerSettled
             | AppMessage::InfoPaneAction { .. }
+            | AppMessage::PreviewWindow(_)
             | AppMessage::SettingsChanged
             | AppMessage::RunUserCommandAlias { .. }
             | AppMessage::AdvanceCommandSequence
@@ -819,6 +823,15 @@ pub enum InfoPaneAction {
     RemoveTag(crate::domain::tag::TagId),
     /// 「＋」がクリックされた。ポップアップの左上に使うスクリーン座標（「＋」の左下）。
     AddTag { screen_x: i32, screen_y: i32 },
+}
+
+/// [`AppMessage::PreviewWindow`] が運ぶ知らせ（#1443）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewWindowEvent {
+    /// `×` が押された。**トグルではなく「閉じる」**なので、2 通届いても開き直さない。
+    Close,
+    /// 別窓が別の DPI のモニターへ移った。ホストのフォント・余白を別窓の DPI で組み直す。
+    DpiChanged,
 }
 
 /// [`AppMessage::TabMenuCommand`] が運ぶ操作（#1734）。基準タブは同メッセージが別に運ぶ。
