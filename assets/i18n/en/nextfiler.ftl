@@ -1352,6 +1352,7 @@ error-text-undecodable = Contains bytes that cannot be read as {$encoding}. Spec
 error-text-unmappable = Contains a character that cannot be represented in {$target}: "{$ch}"
 error-text-file-too-large = Files larger than {$limit_mib} MiB cannot be converted
 error-image-rotate-failed = {$name} could not be rotated. The file may be damaged or in use by another program
+error-image-rotate-link = {$name} is a link and cannot be rotated. The link was left as it is
 error-text-not-converted = These files were not converted: {$names}. Cause: {$cause}
 error-text-not-converted-mixed = These files were not converted: {$names}. Cause of the first failure: {$cause}
 error-image-not-rotated = These images were not rotated: {$names}. Cause: {$cause}

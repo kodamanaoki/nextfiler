@@ -1345,6 +1345,7 @@ error-text-undecodable = {$encoding} として読めないバイト列を含ん�
 error-text-unmappable = {$target} で表せない文字「{$ch}」を含んでいます
 error-text-file-too-large = {$limit_mib} MiB を超えるファイルは変換できません
 error-image-rotate-failed = {$name} を回転できませんでした。ファイルが壊れているか、他のプログラムが使用している可能性があります
+error-image-rotate-link = {$name} はリンクのため回転できません。リンクはそのまま残しています
 error-text-not-converted = 次のファイルを変換できませんでした: {$names}。原因: {$cause}
 error-text-not-converted-mixed = 次のファイルを変換できませんでした: {$names}。最初に失敗したファイルの原因: {$cause}
 error-image-not-rotated = 次の画像を回転できませんでした: {$names}。原因: {$cause}

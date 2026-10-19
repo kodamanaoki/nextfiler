@@ -391,6 +391,13 @@ pub enum AppError {
     #[error("Could not rotate the image: {0}")]
     ImageRotateFailed(String),
 
+    /// 回そうとした画像がリンク（シンボリックリンク・不透明なリパースポイント）だった（#2016）。
+    /// 書き戻しの `ReplaceFileW` はリンクそのものを通常のファイルへ置き換えてしまうので、触らずに
+    /// 断る。選択時の判定（コマンドの入口）を通らない Undo / Redo・再エンコードの確認からの
+    /// 頼み直しもここで止まる。
+    #[error("Links cannot be rotated: {0}")]
+    ImageRotateLink(String),
+
     /// 暗号化の解除（`DecryptFileW`）がアクセス拒否で失敗した（#2668）。他ユーザーが暗号化した
     /// 項目では EFS の鍵（証明書）が無いので、管理者として実行しても解除できない。
     /// [`AppError::WriteAccessDenied`] の昇格案内は誤誘導になるため分ける。ACL による書き込み
@@ -1013,6 +1020,7 @@ impl AppError {
             AppError::ImageNotRotated { mixed: false, .. } => "error-image-not-rotated",
             AppError::ImageNotRotated { mixed: true, .. } => "error-image-not-rotated-mixed",
             AppError::ImageRotateFailed(_) => "error-image-rotate-failed",
+            AppError::ImageRotateLink(_) => "error-image-rotate-link",
             AppError::DecryptKeyUnavailable => "error-decrypt-key-unavailable",
             AppError::AclNotAdjusted(_) => "error-acl-not-adjusted",
             AppError::UnaddressableDestination(_) => "error-unaddressable-destination",
@@ -1220,6 +1228,7 @@ impl AppError {
                 ]
             }
             AppError::ImageRotateFailed(name) => vec![("name", name.clone().into())],
+            AppError::ImageRotateLink(name) => vec![("name", name.clone().into())],
             AppError::DecryptKeyUnavailable => vec![],
             AppError::AclNotAdjusted(names) => vec![("names", names.clone().into())],
             AppError::UnaddressableDestination(name) => vec![("name", name.clone().into())],

@@ -65,6 +65,14 @@ impl ImageRotator for WicImageRotator {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
+        // リンクは辿らずに見て断る。読むのはリンク先なのに、書き戻しの `ReplaceFileW` は
+        // リンクそのものを回した通常のファイルへ置き換える（リンクが壊れ、リンク先は回らない）。
+        // コマンドの入口も選択時に断るが、Undo / Redo と再エンコードの確認からの頼み直しは
+        // そこを通らず、確認ダイアログを開いている間にリンクへ差し替わることもあるので、
+        // 全経路が通るここで実行時に確かめる（PR#2741 レビュー P2）。
+        if is_link(path)? {
+            return Err(AppError::ImageRotateLink(name));
+        }
         let bytes = std::fs::read(path).map_err(AppError::from_io)?;
         let (rotated, reencoded) = match rotate_bytes(&bytes, turn, mode) {
             Ok(Encoded::Bytes { bytes, reencoded }) => (bytes, reencoded),
@@ -78,6 +86,14 @@ impl ImageRotator for WicImageRotator {
         write_replacing(path, &rotated, &name)?;
         Ok(RotateResult::Rotated { reencoded })
     }
+}
+
+/// `path` 自身（リンク先でなく）がシンボリックリンクか、不透明なリパースポイントか。
+fn is_link(path: &Path) -> Result<bool, AppError> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let meta = std::fs::symlink_metadata(path).map_err(AppError::from_io)?;
+    Ok(meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
 
 /// `path` を `bytes` で置き換える。一時ファイルは同じフォルダーに作る（`ReplaceFileW` は同じ

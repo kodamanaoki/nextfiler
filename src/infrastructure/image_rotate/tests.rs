@@ -475,6 +475,40 @@ fn a_read_only_file_is_refused_and_untouched() {
     assert_eq!(dir_names(dir.path()), ["a.png"]);
 }
 
+/// リンクは回転器が実行時に断る（入口の判定を通らない Undo / Redo・再エンコードの頼み直しも
+/// ここで止まる）。リンクはリンクのまま、リンク先も変わらない（PR#2741 レビュー P2）。
+/// 落ちる条件: リンク先を読んでリンクそのものを通常のファイルへ置き換える。
+#[test]
+fn a_symlink_is_refused_and_left_as_a_link() {
+    let _com = ComScope::new();
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target.jpg");
+    std::fs::write(&target, jpeg(160, 96, WICJpegYCrCbSubsampling420)).unwrap();
+    let before = std::fs::read(&target).unwrap();
+    let link = dir.path().join("link.jpg");
+    if let Err(e) = std::os::windows::fs::symlink_file(&target, &link) {
+        // シンボリックリンクの作成には開発者モードか特権が要る。作れない環境では測れない。
+        eprintln!("シンボリックリンクを作れないので省略: {e}");
+        return;
+    }
+    for mode in [RotateMode::LosslessOnly, RotateMode::AllowReencode] {
+        let err = WicImageRotator
+            .rotate(&link, QuarterTurn::Clockwise, mode)
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::ImageRotateLink(n) if n == "link.jpg"),
+            "{err:?}"
+        );
+    }
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), before);
+}
+
 #[test]
 fn a_broken_image_is_image_rotate_failed() {
     let _com = ComScope::new();
