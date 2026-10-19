@@ -1366,6 +1366,11 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 if let Some(state) = state_of(hwnd) {
                     layout_children(hwnd, state);
                 }
+                // 描画は全面が大きさに依存する（画像の中央寄せ・タブ帯の下線・詳細ストリップの
+                // 位置）。クラスに `CS_HREDRAW | CS_VREDRAW` が無いので、広げても新しく見えた帯
+                // しか無効化されず、古い配置の絵が残る（詳細ストリップの行が二重に出る）。
+                // 別窓（#1443）は利用者が枠をつまんで大きさを変えるので顕著になった。
+                let _ = InvalidateRect(Some(hwnd), None, true);
                 LRESULT(0)
             }
 
