@@ -100,7 +100,8 @@ pub unsafe fn handle(
         // 親は `VirtualPath::parent` ではなくツリー構造の親——セクション直下（ピン留め等）の
         // ノードはパスの親とツリーの親が別物で、パスの親はツリーに居ないことがある。
         // トップノード（親なし）では何もしない。プログラム的選択なので選択変化の通知は
-        // 出ず、コマンド可否だけ追随させる。
+        // 出ず、コマンド可否だけ追随させる。絞り込み中（#1447）でも親は表示外にならない
+        // ——表示中のノードの祖先は必ず残る（`TreeItemModel` の `has_shown_child`）。
         if let Some(tv) = &state.ui.tree_view_state.view
             && let Some(parent) = tv.selected_node().and_then(|n| tv.node_parent(n))
         {

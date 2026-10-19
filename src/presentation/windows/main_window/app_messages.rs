@@ -1931,7 +1931,7 @@ pub unsafe fn handle(
                     state, hwnd,
                 );
                 // ツリー選択のロックも外す（#1898）。
-                crate::presentation::windows::window_state::TreeController::release_lock_for_hidden_tree(
+                crate::presentation::windows::window_state::TreeController::release_lock_without_realign(
                     state,
                 );
                 state.ui.layout_state.last_focused_pane =

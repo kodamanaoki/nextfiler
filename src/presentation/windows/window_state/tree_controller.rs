@@ -194,22 +194,39 @@ impl TreeController {
         true
     }
 
-    /// ツリーを隠すとき（メニューの［フォルダーツリー］・設定の反映）にロックを黙って外す
-    /// （#1898）。ツリーが無いのにロックだけ残ると、ステータスバーの「ツリー ロック中」が
-    /// 見えない部品の状態を言い続けることになる。絞り込みを畳む
-    /// （`OmnibarController::dismiss_tree_filter_for_hidden_tree`）のと同じ扱い。
+    /// ロックの対象が無くなったときにロックを黙って外す（#1898）。トーストは出さず、
+    /// ステータスバーの「ツリー ロック中」だけ畳む。呼ぶのは 2 経路:
     ///
-    /// [`Self::set_locked`] と違い現在地へ揃え直さない——隠れたツリーを揃えても見えず、
-    /// 再表示の経路（`PanelHost::reload` → `TreeViewPanel::on_url_changed`）が揃える。
-    pub fn release_lock_for_hidden_tree(state: &mut WindowState) {
-        state.ui.tree_view_state.locked = false;
+    /// - **ツリーを隠すとき**（メニューの［フォルダーツリー］・設定の反映）。ツリーが無いのに
+    ///   ロックだけ残ると、ステータスバーが見えない部品の状態を言い続ける。絞り込みを畳む
+    ///   （`OmnibarController::dismiss_tree_filter_for_hidden_tree`）のと同じ扱い。
+    /// - **ツリーのモデルを作り直すとき**（`MainWindowInitializer::rebuild_tree_roots`）。
+    ///   作り直しは `item_map` ごとノードを捨てるので、ロックした選択は消える。作り直した
+    ///   ツリーは浅い階層しか読み込まれていないため、パスで選び直してもほぼ成立しない。
+    ///   ロックを残すと、選択の無いツリーで Enter もツリー対象のコマンドも空振りする。
+    ///
+    /// [`Self::set_locked`] と違い現在地へ揃え直さない——どちらの経路も直後の
+    /// `PanelHost::reload` → `TreeViewPanel::on_url_changed`（ロックが外れたので素通り
+    /// しない）が揃える。隠れたツリーをここで揃えても見えない。
+    pub fn release_lock_without_realign(state: &mut WindowState) {
+        if std::mem::take(&mut state.ui.tree_view_state.locked) {
+            super::StatusUiController::update_status_info(state);
+        }
     }
 
     /// ロックを切り替える（`toggle-tree-lock`、#1898）。切り替えたことをトーストで知らせ、
     /// ステータスバーの「ツリー ロック中」を追随させる。
+    ///
+    /// **ツリーが出ていなければ何もしない。** `enabled: is_tree_visible` が効くのはメニューと
+    /// パレットの表示だけで、`[keybindings]` や `steps` から届く実行は可否を見ない。隠れた
+    /// ツリーへロックを立てると、再表示したツリーが現在地へ揃わないままロックされて現れる
+    /// （再表示の揃え直しはロック中は素通りする）。
     pub fn toggle_lock(state: &mut WindowState, hwnd: HWND) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
+        if !state.ui.layout_state.show_tree_view || state.ui.tree_view_state.view.is_none() {
+            return;
+        }
         let on = !Self::is_locked(state);
         Self::set_locked(state, hwnd, on);
         if let Some(toast) = &mut state.ui.toast_manager {
@@ -2093,21 +2110,35 @@ impl TreeController {
         if applied_any {
             // 削除/リネームで不要になった監視（折りたたみ・消失ノード配下）を張り替える。
             Self::reconcile_tree_watchers(state, hwnd);
-            // 選択を復元する。選択ノードが健在なら選択だけ戻す。フォールバック refresh で選択ノードが
-            // 畳まれて消えた場合のみ sync で現在地へ再展開・再選択する。
             if let Some(vp) = &selected_vpath {
-                match Self::find_tree_item_by_virtual_path(state, vp) {
-                    Some(h) => {
-                        if let Some(tv) = &state.ui.tree_view_state.view {
-                            tv.select_node(h);
-                        }
-                    }
-                    None => Self::sync_tree_with_current_path(state, hwnd),
-                }
+                Self::restore_selection_after_diff(state, hwnd, vp);
             }
             // 差分の挿入/削除と選択復元のスクロールで可視ビューポートの中身が変わった。
             // 繰り上がって現れた行のアイコンを解決する（#1104）。
             Self::submit_role_resolves_for_visible_tree_nodes(state);
+        }
+    }
+
+    /// 差分適用の後で選択を復元する。選択ノードが健在なら選択だけ戻す。フォールバック refresh で
+    /// 選択ノードが畳まれて消えた場合のみ sync で現在地へ再展開・再選択する。
+    ///
+    /// ツリー選択のロック中（#1898）に選択ノードが消えたら、ロックの対象が無くなったので
+    /// ロックを外す（揃え直しは `set_locked` が持つ）。外さずに追随の側を呼ぶと、ロック中
+    /// なのに選択が現在地へ動き、中断中の追随（`pending_selection_path`）まで立つ。
+    fn restore_selection_after_diff(state: &mut WindowState, hwnd: HWND, selected: &VirtualPath) {
+        match Self::find_tree_item_by_virtual_path(state, selected) {
+            Some(h) => {
+                if let Some(tv) = &state.ui.tree_view_state.view {
+                    tv.select_node(h);
+                }
+            }
+            None => {
+                if Self::set_locked(state, hwnd, false) {
+                    super::StatusUiController::update_status_info(state);
+                } else {
+                    Self::sync_tree_with_current_path(state, hwnd);
+                }
+            }
         }
     }
 
@@ -5324,6 +5355,77 @@ mod tests {
 
             assert!(!TreeController::is_locked(&state));
             assert_eq!(selected(&state), Some(roots[0]), "現在地 C:\\ へ戻るべき");
+        }
+
+        /// `toggle_lock` はツリーが出ているときだけ切り替え、切り替えたらステータスバーへ
+        /// 「ツリー ロック中」を書く。ツリーが隠れていれば何もしない。
+        ///
+        /// **落ちる条件**: 隠れたツリーへロックを立てる（`[keybindings]` / `steps` からの実行は
+        /// `enabled` を見ないので、再表示したツリーが揃わないままロックされて現れる）／切り替え後に
+        /// ステータスバーを書き直さない。
+        #[test]
+        fn toggle_lock_needs_a_visible_tree_and_updates_the_status_bar() {
+            use crate::presentation::windows::window_state::status_ui_controller::take_last_part0_write;
+
+            crate::tests::i18n::init_i18n();
+            let (mut state, _roots) = two_drives();
+            state.ui.layout_state.show_tree_view = false;
+            TreeController::toggle_lock(&mut state, HWND(std::ptr::null_mut()));
+            assert!(
+                !TreeController::is_locked(&state),
+                "隠れたツリーにはロックを立てない"
+            );
+
+            state.ui.layout_state.show_tree_view = true;
+            let _ = take_last_part0_write();
+            TreeController::toggle_lock(&mut state, HWND(std::ptr::null_mut()));
+            assert!(TreeController::is_locked(&state));
+            let written = take_last_part0_write().expect("ステータスバーを書き直すべき");
+            assert!(
+                written.contains(&crate::fl!("status-tree-locked")),
+                "ロック中の区画が出るべき: {written}"
+            );
+
+            TreeController::toggle_lock(&mut state, HWND(std::ptr::null_mut()));
+            assert!(!TreeController::is_locked(&state));
+            let written = take_last_part0_write().expect("解除でも書き直すべき");
+            assert!(!written.contains(&crate::fl!("status-tree-locked")));
+        }
+
+        /// ツリーのモデルを作り直すとロックが外れる。作り直しはロックした選択ノードごと
+        /// 捨てるので、残すと選択の無いツリーで Enter もツリー対象のコマンドも空振りする。
+        #[test]
+        fn rebuilding_the_tree_releases_the_lock() {
+            let (mut state, _roots) = two_drives();
+            state.ui.tree_view_state.locked = true;
+
+            crate::presentation::windows::main_window_initializer::MainWindowInitializer::rebuild_tree_roots(
+                &mut state,
+            );
+
+            assert!(!TreeController::is_locked(&state));
+        }
+
+        /// 差分適用で選択ノードが消えたら、ロック中はロックを外して現在地へ揃え直す。
+        ///
+        /// **落ちる条件**: ロック中のまま追随の側（`sync_tree_with_current_path`）を呼ぶ
+        /// ——ロックが立ったまま選択だけ現在地へ動く。
+        #[test]
+        fn a_vanished_locked_selection_releases_the_lock() {
+            let (mut state, roots) = two_drives();
+            TreeController::set_locked(&mut state, HWND(std::ptr::null_mut()), true);
+
+            TreeController::restore_selection_after_diff(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                &VirtualPath::from_string(r"D:\gone"),
+            );
+
+            assert!(
+                !TreeController::is_locked(&state),
+                "対象が消えたらロックを外す"
+            );
+            assert_eq!(selected(&state), Some(roots[0]), "現在地 C:\\ へ揃え直す");
         }
 
         /// 立てるときは中断中の追随を捨てる。残すと子の到着で追随が再開し、ロックした
