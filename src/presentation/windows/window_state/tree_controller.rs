@@ -1261,6 +1261,22 @@ impl TreeController {
             .filter(|vp| vp.is_id_based())
             .cloned();
 
+        // ツリー選択のロック中（#1898）は、差し替え前に選択ノードのパスを控える。子の差し替えは
+        // 配下のハンドルを振り直すので、選択が配下にあるとロックした選択が失われる（ファイル操作
+        // 後の親の取り直し `reload_tree_parent_of_operated_node` がこの経路を通る）。控えは
+        // `item_map` の掃除（`clear_tree_subtree_state`）より前に取る。
+        let locked_selection = if Self::is_locked(state) {
+            state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .and_then(|tv| tv.selected_node())
+                .and_then(|n| state.ui.tree_view_state.item_map.get(&n).cloned())
+        } else {
+            None
+        };
+
         // 旧子孫の bookkeeping 残骸を、モデルの子を差し替える前にクリーンアップする (#477 指摘 5)。
         Self::clear_tree_subtree_state(state, h_item);
 
@@ -1315,6 +1331,13 @@ impl TreeController {
             .is_some()
         {
             Self::sync_tree_with_current_path(state, hwnd);
+        }
+
+        // ロックした選択を差し替え後のノードへ選び直す。消えていれば（削除・改名）ロックを外して
+        // 現在地へ揃え直す（監視の差分適用と同じ規約・#1898）。中断中の追随の再開より後に置く
+        // ——解除の揃え直しが立てた `pending_selection_path` を直後に取り出して二度追随しないため。
+        if let Some(vp) = &locked_selection {
+            Self::restore_selection_after_diff(state, hwnd, vp);
         }
 
         // 子が着いたので、起動時に復元する展開（#1456）を次の段へ進める。開いたときだけ
@@ -2119,8 +2142,9 @@ impl TreeController {
         }
     }
 
-    /// 差分適用の後で選択を復元する。選択ノードが健在なら選択だけ戻す。フォールバック refresh で
-    /// 選択ノードが畳まれて消えた場合のみ sync で現在地へ再展開・再選択する。
+    /// 子の差し替えの後で選択を復元する。選択ノードが健在なら選択だけ戻す。フォールバック refresh で
+    /// 選択ノードが畳まれて消えた場合のみ sync で現在地へ再展開・再選択する。呼び出しは監視の差分
+    /// 適用（`apply_tree_batches`）と、ロック中の非同期の子再取得（`handle_tree_expansion_complete`）。
     ///
     /// ツリー選択のロック中（#1898）に選択ノードが消えたら、ロックの対象が無くなったので
     /// ロックを外す（揃え直しは `set_locked` が持つ）。外さずに追随の側を呼ぶと、ロック中
@@ -7533,6 +7557,115 @@ mod tests {
         assert!(
             TreeController::find_tree_item_by_virtual_path(&state, &f2).is_none(),
             "削除された Folder2 のノードはツリーから消えるべき"
+        );
+    }
+
+    /// ロック中（#1898）にツリーで選んだノードを削除すると、親の取り直し（非同期の子再取得）で
+    /// ノードが消える。ロックの対象が無くなったのでロックを外す。
+    ///
+    /// **落ちる条件**: 非同期の子再取得の完了側が選択の消失を見ない（選択の無いツリーで
+    /// 「ツリー ロック中」だけが残り、ペインを移動してもツリーが追随しない）。
+    #[test]
+    fn a_locked_selection_deleted_through_a_cloud_reload_releases_the_lock() {
+        let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
+        let hwnd = HWND(std::ptr::null_mut());
+        let f2 = folder2_path();
+        let f2_node =
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .select_node(f2_node);
+        TreeController::set_locked(&mut state, hwnd, true);
+        submit_from_tree_selection(&mut state, f2_node, &f2);
+        TreeController::reload_unwatched_current_folders(
+            &mut state,
+            hwnd,
+            Some((
+                folder1_path(),
+                crate::application::job_manager::file_op::DELETE_ITEMS,
+            )),
+        );
+        let reload = *state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .get(&f1_node)
+            .expect("親（Folder1）を取り直す");
+
+        TreeController::handle_tree_expansion_complete(
+            &mut state,
+            hwnd,
+            f1_node as isize,
+            reload,
+            Ok(vec![]),
+        );
+
+        assert!(
+            !TreeController::is_locked(&state),
+            "ロックした Folder2 が消えたらロックを外すべき"
+        );
+    }
+
+    /// 対照: 親を取り直しても選択ノードが残っていれば（ハンドルは振り直される）、ロックを
+    /// 保ったまま新しいノードを選び直す。
+    #[test]
+    fn a_locked_selection_surviving_a_cloud_reload_stays_locked_and_selected() {
+        let (mut state, f1_node) = gdrive_tree_with_loaded_folder1();
+        let hwnd = HWND(std::ptr::null_mut());
+        let f2 = folder2_path();
+        let f2_node =
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が在る");
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .select_node(f2_node);
+        TreeController::set_locked(&mut state, hwnd, true);
+        submit_from_tree_selection(&mut state, f2_node, &f2);
+        TreeController::reload_unwatched_current_folders(
+            &mut state,
+            hwnd,
+            Some((
+                folder1_path(),
+                crate::application::job_manager::file_op::DELETE_ITEMS,
+            )),
+        );
+        let reload = *state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .get(&f1_node)
+            .expect("親（Folder1）を取り直す");
+
+        TreeController::handle_tree_expansion_complete(
+            &mut state,
+            hwnd,
+            f1_node as isize,
+            reload,
+            Ok(vec![gd_child_item("id2", "Folder2")]),
+        );
+
+        assert!(
+            TreeController::is_locked(&state),
+            "対象が残るならロックも残る"
+        );
+        let new_f2 =
+            TreeController::find_tree_item_by_virtual_path(&state, &f2).expect("Folder2 が残る");
+        assert_eq!(
+            state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .and_then(|tv| tv.selected_node()),
+            Some(new_f2),
+            "差し替え後の Folder2 を選び直すべき"
         );
     }
 
