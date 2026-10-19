@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 use unrar::error::{Code, UnrarError};
-use unrar::{Archive, CursorBeforeHeader, List, OpenArchive, Process};
+use unrar::{Archive, CursorBeforeFile, CursorBeforeHeader, List, OpenArchive, Process};
 
 #[derive(Default)]
 pub struct RarArchiveProvider {
@@ -121,6 +121,16 @@ impl RarArchiveProvider {
             None => Archive::new(archive_path),
         }
     }
+}
+
+/// 一括読み（#2640）で要らないエントリを飛ばす。ソリッドでは本文の展開になるので、テストでは
+/// 回数を数えて「要らない展開をしていない」ことを確かめる。
+fn skip_entry(
+    header: OpenArchive<Process, CursorBeforeFile>,
+) -> Result<OpenArchive<Process, CursorBeforeHeader>, UnrarError> {
+    #[cfg(test)]
+    tests::SKIPS.with(|n| n.set(n.get() + 1));
+    header.skip()
 }
 
 /// libunrar の利用をプロセス内で 1 本に絞る錠（#2451）。
@@ -849,7 +859,7 @@ impl RarArchiveProvider {
                 };
                 let name = normalize_path(&header.entry().filename.to_string_lossy());
                 let Some(indices) = wanted.remove(&name) else {
-                    match header.skip() {
+                    match skip_entry(header) {
                         Ok(next) => cursor = next,
                         Err(e) => {
                             drop(unrar);
@@ -871,7 +881,14 @@ impl RarArchiveProvider {
                         on_entry(i, Err(AppError::ArchiveEntryTooLarge(name.clone())));
                         delivered[i] = true;
                     }
-                    match header.skip() {
+                    // 残りの要求が無ければ skip しない。ソリッドの skip は本文を展開するので、上限超過の
+                    // 巨大なエントリ 1 件のために全体の展開を待ち、その間 `UNRAR` を握ることになる
+                    // （1 件読みの `read_entry_limited` はヘッダー判定で即座に返していた。PR#2736 P2）。
+                    if wanted.is_empty() {
+                        drop(header);
+                        break false;
+                    }
+                    match skip_entry(header) {
                         Ok(next) => cursor = next,
                         Err(e) => {
                             drop(unrar);
@@ -1875,6 +1892,49 @@ mod tests {
     thread_local! {
         /// このスレッドで `open_for_processing` が書庫を開いた回数（1 パスであることの観測点）。
         pub(super) static PROCESSING_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// このスレッドで一括読みが `skip_entry` を呼んだ回数（ソリッドでは本文の展開になる）。
+        pub(super) static SKIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// **残りの要求が無ければ、上限超過のエントリを skip しない**（PR#2736 P2）。ソリッドの skip は
+    /// 本文を展開するので、巨大な 1 件のために全体の展開を待つことになる。後ろに要求が残るときだけ
+    /// skip する（ソリッドの辞書を進める必要がある）。
+    #[test]
+    fn read_entries_bounded_does_not_skip_past_the_last_over_limit_entry() {
+        let archive_path = fixture_path("rar5_solid_multi.rar");
+        let provider = RarArchiveProvider::default();
+
+        SKIPS.with(|n| n.set(0));
+        let (results, _) = read_batch(&provider, &archive_path, &["test1.bin"], 4095, None);
+        assert!(
+            matches!(&results[0], Err(AppError::ArchiveEntryTooLarge(_))),
+            "{:?}",
+            results[0]
+        );
+        assert_eq!(
+            SKIPS.with(|n| n.get()),
+            0,
+            "最後の要求を決着させた後に skip した"
+        );
+
+        SKIPS.with(|n| n.set(0));
+        let (results, _) = read_batch(
+            &provider,
+            &archive_path,
+            &["test1.bin", "test2.bin"],
+            4095,
+            None,
+        );
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r, Err(AppError::ArchiveEntryTooLarge(_))))
+        );
+        assert_eq!(
+            SKIPS.with(|n| n.get()),
+            1,
+            "後ろに要求が残る test1 だけを skip するはず"
+        );
     }
 
     type Delivered = Vec<Result<Vec<u8>, AppError>>;
