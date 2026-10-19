@@ -714,6 +714,10 @@ impl ArchiveProvider for RarArchiveProvider {
     /// 消費するので、同じ走査は続けられない。開き直しは毎回少なくとも 1 件を決着させるので、
     /// 回数は要求件数で抑えられる。ソリッドで壊れたエントリより後ろは、開き直した走査の `skip`
     /// がその破損で失敗するので全件へ届く（非ソリッドの `skip` はシークだけで本文を読まない）。
+    ///
+    /// **`on_entry` は [`UNRAR`] の錠を持ったまま呼ぶ**（書庫を開いている間に届けるため）。
+    /// コールバックから rar の操作へ再入するとデッドロックする（`Mutex` は再入できない）し、
+    /// 重い処理をすると無関係な rar の操作まで待たせる。届いた値は控えるだけにすること。
     fn read_entries_bounded(
         &self,
         archive_path: &Path,
@@ -899,7 +903,8 @@ impl RarArchiveProvider {
                             return;
                         }
                         fail_undelivered(on_entry, &mut delivered, &indices, error);
-                        break true;
+                        // 壊れた件が最後の要求なら開き直さない（NAS では開くだけで待たされる）。
+                        break !wanted.is_empty();
                     }
                 }
             };
@@ -2088,6 +2093,56 @@ mod tests {
             results[0]
         );
         assert_eq!(results[1].as_deref().expect("inner.txt"), b"Inner");
+        assert_eq!(opens, 2, "破損 1 件で 1 回だけ開き直すはず");
+
+        // 壊れた件で要求がすべて決着したなら、開き直さない（書庫内の順で最後の要求が壊れた形）。
+        let (results, opens) = read_batch(
+            &RarArchiveProvider::default(),
+            &damaged,
+            &["hello.txt"],
+            1 << 20,
+            None,
+        );
+        assert!(
+            matches!(&results[0], Err(AppError::ArchiveError(_))),
+            "{:?}",
+            results[0]
+        );
+        assert_eq!(opens, 1, "決着済みなのに書庫を開き直した");
+    }
+
+    /// **ソリッドで本文が壊れると、それより後ろの要求も失敗で届く**（誤った内容の `Ok` にならない）。
+    ///
+    /// 壊れた件には `read` の失敗が届き、開き直した走査ではその件の `skip` が同じ破損で失敗して
+    /// 残りの全件へ届く——libunrar はソリッドの `RAR_SKIP` を展開して CRC を検査するため
+    /// （vendor の `extract.cpp`）。libunrar の更新でこの検査が省かれると、後続は壊れた辞書から
+    /// 展開した内容を `Ok` で受け取りうるので、ここで固定する。
+    ///
+    /// `rar5_solid_multi.rar` の `test2.bin` の圧縮本文はオフセット 489 から 25 B。
+    #[test]
+    fn read_entries_bounded_damaged_solid_entry_fails_the_entries_after_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut bytes = std::fs::read(fixture_path("rar5_solid_multi.rar")).expect("fixture");
+        assert_eq!(
+            bytes.len(),
+            677,
+            "fixture が変わった（オフセットを測り直すこと）"
+        );
+        bytes[489 + 10] ^= 0xFF;
+        let damaged = dir.path().join("damaged_solid.rar");
+        std::fs::write(&damaged, &bytes).expect("write");
+
+        let (results, opens) = read_batch(
+            &RarArchiveProvider::default(),
+            &damaged,
+            &["test2.bin", "test4.bin"],
+            1 << 20,
+            None,
+        );
+
+        for (name, r) in ["test2.bin", "test4.bin"].iter().zip(&results) {
+            assert!(matches!(r, Err(AppError::ArchiveError(_))), "{name}: {r:?}");
+        }
         assert_eq!(opens, 2, "破損 1 件で 1 回だけ開き直すはず");
     }
 
