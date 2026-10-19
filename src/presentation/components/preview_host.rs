@@ -772,6 +772,7 @@ impl PreviewHost {
                 block_selected: false,
                 chips: false,
                 chip_removable: false,
+                floating_window: None,
             };
         }
         // SAFETY: focus_kind と同じ（UI スレッド上で WM_PAINT と直列）。
@@ -787,6 +788,7 @@ impl PreviewHost {
                 .is_some_and(|b| b.has_block_selection()),
             chips,
             chip_removable,
+            floating_window: None,
         }
     }
 

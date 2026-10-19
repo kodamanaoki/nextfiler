@@ -6,9 +6,13 @@ use crate::presentation::components::preview_host::PreviewFocus;
 use crate::presentation::keyboard::binding;
 use crate::presentation::keyboard::handlers::{
     DefaultKeyboardStateProvider, KeyHandler, KeyboardStateProvider,
-    address_bar::AddressBarKeyHandler, command_input::CommandInputKeyHandler,
-    filter_input::FilterInputKeyHandler, global::GlobalKeyHandler, list_view::ListViewKeyHandler,
-    preview::PreviewKeyHandler, tree_view::TreeViewKeyHandler,
+    address_bar::AddressBarKeyHandler,
+    command_input::CommandInputKeyHandler,
+    filter_input::FilterInputKeyHandler,
+    global::GlobalKeyHandler,
+    list_view::ListViewKeyHandler,
+    preview::{PreviewBodyState, PreviewKeyHandler},
+    tree_view::TreeViewKeyHandler,
 };
 use crate::presentation::keyboard::key_mapping;
 use crate::presentation::windows::main_window::app_message::send_key_event_via;
@@ -603,7 +607,16 @@ impl KeyEventFilter {
                     vkey,
                     ctrl_pressed,
                     host.hwnd(),
-                    host.body_key_state(),
+                    // 器（右ドックか別窓か, #1443）はホストが知らないのでここで詰める。
+                    PreviewBodyState {
+                        floating_window: state
+                            .ui
+                            .ui_components
+                            .preview_window
+                            .as_ref()
+                            .map(|w| w.hwnd()),
+                        ..host.body_key_state()
+                    },
                     self.provider.as_ref(),
                 ),
                 None => false,
