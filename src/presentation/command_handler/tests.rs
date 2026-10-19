@@ -2137,6 +2137,21 @@ fn folder_sync_previews_files_whose_content_could_not_be_read() {
     assert_eq!(previewed_scan(scan.clone()), Some(scan));
 }
 
+/// 同期対象から外したリンクしか無くても「差分はありません」で終えない（#2732）。
+///
+/// 左の実フォルダーと組になった右のジャンクションは中へ降りず、行を出さずに件数だけが残る。
+/// toast で閉じると左の中身ごと同期済みに見える。落ちる条件: 差分ゼロの判定が
+/// `skipped_links` を見ない。
+#[test]
+fn folder_sync_previews_a_scan_that_only_skipped_links() {
+    let scan = SyncScan {
+        compared_content: true,
+        skipped_links: 1,
+        ..SyncScan::default()
+    };
+    assert_eq!(previewed_scan(scan.clone()), Some(scan));
+}
+
 #[test]
 fn folder_sync_previews_the_scanned_differences_with_both_paths() {
     let mut setup = TestSetup::new();

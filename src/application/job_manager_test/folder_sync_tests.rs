@@ -584,6 +584,30 @@ fn scan_with_content_drops_equal_content_with_different_dates() {
     assert!(without.entries[0].diff.newer);
 }
 
+/// 左の `sub` と組になった右の `sub` がジャンクションなら、走査はリンク先へ降りない（#2732）。
+///
+/// 降りると、リンク先（同期先の外）にしか無い `b.txt` がミラーの削除に、左の `a.txt` が
+/// リンク先へのコピーに並ぶ。ローカル FS がジャンクションを `Directory` + reparse 属性で
+/// 返すことは本物のリンクでしか確かめられないので、モックでなく実 FS で押さえる。
+/// 落ちる条件: `classify_level` の両側ディレクトリの分岐で右の reparse を見ない。
+#[test]
+fn sync_scan_does_not_walk_into_a_target_junction() {
+    use crate::tests::links::make_junction;
+    let (root, left, right) = local_sides();
+    std::fs::create_dir(left.join("sub")).unwrap();
+    write_with_mtime(&left.join("sub"), "a.txt", b"aaaa", 1_000_000);
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    write_with_mtime(&outside, "b.txt", b"bbbb", 1_000_000);
+    make_junction(&right.join("sub"), &outside);
+
+    let scan = local_scan(&left, &right, false);
+    assert!(scan.entries.is_empty(), "{:?}", scan.entries);
+    assert_eq!(scan.skipped_links, 1);
+    let plan = SyncPlan::from_scan(&scan, SyncMode::Mirror);
+    assert!(plan.is_empty(), "{plan:?}");
+}
+
 #[test]
 fn apply_reverse_copy_writes_into_the_source_side() {
     let fs = Arc::new(MockFileSystem::new(vec![]));

@@ -11,6 +11,10 @@
 //!
 //! 実際の列挙（`list_directory`）は [`SyncScanJob`] が担う。
 //!
+//! ジャンクション等の不透明な reparse point は左右どちらの側でも中へ降りない。左の実ディレクトリ
+//! と組になった右のリンクも同じで（#2732）、降りるとミラーがリンク先——同期先の外——の
+//! ファイルを消したり書き込んだりする。除外した件数は [`SyncScan::skipped_links`] に出す。
+//!
 //! # 判定のオプションと行ごとの上書き（#1383）
 //!
 //! - [`SyncOptions::ignore_date`] は**計画の段**（[`SyncPlan::build`]）で効く。走査し直さず
@@ -327,6 +331,16 @@ pub fn classify_level(
         let relative = join_relative(relative_prefix, &item.name);
 
         if is_dir && let Some(c) = counterpart {
+            // 右の相手がジャンクション等の不透明な reparse point なら降りない（#2732）。
+            // 降りるとリンク先の中身が差分に並び、ミラーがリンク先（同期先の外）のファイルを
+            // 消したり書き込んだりする。件数は下の右側のループが `skipped_links` に数えるので
+            // ここでは足さない（足すと二重に数える）。
+            if target_by_name
+                .get(c.name)
+                .is_some_and(|t| t.is_opaque_reparse_point())
+            {
+                continue;
+            }
             // 両側に在るディレクトリ。中身を見に行く。
             out.descend.push((
                 child_source,
@@ -902,6 +916,37 @@ mod tests {
         assert_eq!(out.skipped_links, 2);
         assert_eq!(out.entries.len(), 1);
         assert_eq!(out.entries[0].relative, "a.txt");
+    }
+
+    /// 左の実ディレクトリと組になった右のジャンクションへは降りず、差分にも出さない（#2732）。
+    ///
+    /// 件数は右側のループが 1 回だけ数える。
+    /// 落ちる条件: 両側ディレクトリの分岐で右の reparse を見ない（`descend` が 1 件になる）／
+    /// その分岐でも `skipped_links` を足す（2 になる）。
+    #[test]
+    fn a_junction_on_the_target_side_is_not_descended() {
+        let out = classify(
+            vec![dir("sub")],
+            vec![item("sub", FileType::Directory, 0, 100, REPARSE)],
+        );
+        assert!(out.descend.is_empty(), "{:?}", out.descend);
+        assert!(out.entries.is_empty(), "{:?}", out.entries);
+        assert_eq!(out.skipped_links, 1);
+
+        // 逆向き（左がジャンクション・右が実ディレクトリ）も降りず、右の実体を「右のみ」に
+        // しない（ミラーで消さない）。
+        let reversed = classify(
+            vec![item("sub", FileType::Directory, 0, 100, REPARSE)],
+            vec![dir("sub")],
+        );
+        assert!(reversed.descend.is_empty(), "{:?}", reversed.descend);
+        assert!(reversed.entries.is_empty(), "{:?}", reversed.entries);
+        assert_eq!(reversed.skipped_links, 1);
+
+        // 対照: 右が実ディレクトリなら降りる。
+        let plain = classify(vec![dir("sub")], vec![dir("sub")]);
+        assert_eq!(plain.descend.len(), 1);
+        assert_eq!(plain.skipped_links, 0);
     }
 
     /// 重複除去ファイル（reparse だが中身を透過的に読める）。
