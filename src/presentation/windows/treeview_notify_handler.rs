@@ -14,12 +14,15 @@
 //! - `ILVN_TREE_MODIFIER_CLICK`: `Alt+クリック` で新規タブ、`Ctrl+クリック` でもう一方の
 //!   ペインへ（#1468）。
 //! - `ILVN_BACKSPACE`（`LVN_KEYDOWN`(VK_BACK) 相当）: 選択ノードの親へ移動（#656）。
+//!   ツリー選択のロック中（#1898）は親ノードへ選択だけ移す。
+//! - `ILVN_ITEM_ACTIVATED`（Enter）: ロック中（#1898）だけ選択ノードへナビゲート。
+//!   ロック中は `ILVN_TREE_SELECTION_CHANGED` がナビゲートしない。
 
 use crate::domain::auth::ServiceType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::itemviews::item_list_view::{
-    ILVN_BACKSPACE, ILVN_DROP, ILVN_EXPAND_NEEDED, ILVN_GOT_FOCUS, ILVN_MIDDLE_CLICK,
-    ILVN_RENAME_COMMIT, ILVN_TREE_EXPANSION_CHANGED, ILVN_TREE_MODIFIER_CLICK,
+    ILVN_BACKSPACE, ILVN_DROP, ILVN_EXPAND_NEEDED, ILVN_GOT_FOCUS, ILVN_ITEM_ACTIVATED,
+    ILVN_MIDDLE_CLICK, ILVN_RENAME_COMMIT, ILVN_TREE_EXPANSION_CHANGED, ILVN_TREE_MODIFIER_CLICK,
     ILVN_TREE_SELECTION_CHANGED, ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::windows::main_window::app_message::{
@@ -84,6 +87,26 @@ pub unsafe fn handle(
         Some(LRESULT(0))
     } else if code == ILVN_TREE_MODIFIER_CLICK {
         handle_modifier_click(state, window);
+        Some(LRESULT(0))
+    } else if code == ILVN_ITEM_ACTIVATED {
+        // Enter（#1898）。通常時は選択の時点で移動済みなので何もしない。ロック中は選択が
+        // ナビゲーションを駆動しないので、ここが選択ノードへ移動する唯一の口になる。
+        if TreeController::is_locked(state) {
+            navigate_to_selected_node(state, window);
+        }
+        Some(LRESULT(0))
+    } else if code == ILVN_BACKSPACE && TreeController::is_locked(state) {
+        // ロック中（#1898）は「選ぶが開かない」に揃え、ツリー上の親ノードへ選択だけ移す。
+        // 親は `VirtualPath::parent` ではなくツリー構造の親——セクション直下（ピン留め等）の
+        // ノードはパスの親とツリーの親が別物で、パスの親はツリーに居ないことがある。
+        // トップノード（親なし）では何もしない。プログラム的選択なので選択変化の通知は
+        // 出ず、コマンド可否だけ追随させる。
+        if let Some(tv) = &state.ui.tree_view_state.view
+            && let Some(parent) = tv.selected_node().and_then(|n| tv.node_parent(n))
+        {
+            tv.select_node(parent);
+            StatusUiController::update_command_states(state);
+        }
         Some(LRESULT(0))
     } else if code == ILVN_BACKSPACE {
         // ツリーフォーカス時の BackSpace はハイライト中の選択ノードの親へ移動する（#656）。
@@ -225,6 +248,19 @@ fn handle_selection_changed(state: &mut WindowState, window: windows::Win32::Fou
     if state.ui.tree_view_state.ignore_selection_change {
         return;
     }
+    // ロック中（#1898）は選択を動かしてもナビゲートしない。対象（＝選択ノード）は変わった
+    // ので、コマンド可否（疑似ノードでは名前の変更が立たない等）だけ追随させる。通常時は
+    // 移動先の列挙完了がこれを担うが、ロック中は移動が起きないので自分で呼ぶ。
+    if TreeController::is_locked(state) {
+        StatusUiController::update_command_states(state);
+        return;
+    }
+    navigate_to_selected_node(state, window);
+}
+
+/// 選択ノードへアクティブペインをナビゲートする。通常時の選択変化と、ロック中の Enter
+/// （#1898）が共有する。未ログインのクラウドノードではログイン確認を出して移動しない。
+fn navigate_to_selected_node(state: &mut WindowState, window: windows::Win32::Foundation::HWND) {
     let Some(node) = state
         .ui
         .tree_view_state
@@ -615,6 +651,154 @@ mod tests {
         send_middle_click(&mut state);
 
         assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 1);
+    }
+
+    /// ツリー選択のロック（#1898）の通知側の規約。ツリーは `C:\dir`（ノード 0）の下に
+    /// `C:\dir\sub` を 1 つ持ち、`sub` を選んだ状態から始める。
+    mod tree_lock {
+        use super::*;
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::presentation::windows::window_state::tree_view_state::NodeHandle;
+
+        const SUB: &str = r"C:\dir\sub";
+
+        /// 返り値: `(state, 列挙要求の受け口, sub のノード)`。
+        fn setup_locked(
+            locked: bool,
+        ) -> (
+            WindowState,
+            std::sync::mpsc::Receiver<VirtualPath>,
+            NodeHandle,
+        ) {
+            let mut state = setup(None);
+            let sub = {
+                let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+                tv.expand_node(0);
+                let kids = tv.set_children(
+                    0,
+                    vec![FileItem::new(
+                        "sub".to_string(),
+                        PathBuf::from(SUB),
+                        FileType::Directory,
+                        0,
+                        None,
+                        0,
+                    )],
+                );
+                tv.select_node(kids[0]);
+                kids[0]
+            };
+            state
+                .ui
+                .tree_view_state
+                .item_map
+                .insert(sub, VirtualPath::Physical(PathBuf::from(SUB)));
+            state.ui.tree_view_state.locked = locked;
+            let rx = attach_listing_job_manager(&mut state);
+            (state, rx, sub)
+        }
+
+        fn send(state: &mut WindowState, code: u32) {
+            let consumed = unsafe {
+                handle(
+                    state,
+                    HWND(std::ptr::null_mut()),
+                    LPARAM(0),
+                    std::ptr::null(),
+                    code,
+                )
+            };
+            assert!(
+                consumed.is_some(),
+                "ツリーのハンドラーが消費すべき: {code:#x}"
+            );
+        }
+
+        fn active_pane_moving(state: &WindowState) -> bool {
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_some()
+        }
+
+        fn selected(state: &WindowState) -> Option<NodeHandle> {
+            state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .and_then(|tv| tv.selected_node())
+        }
+
+        /// ロック中は選択が変わってもナビゲートしない。
+        ///
+        /// **落ちる条件**: `handle_selection_changed` のロック判定が無い。対照としてロック
+        /// していなければ同じ通知で選択ノードへ移動することも見る。
+        #[test]
+        fn locked_tree_selection_does_not_navigate() {
+            let (mut state, rx, _) = setup_locked(true);
+            send(&mut state, ILVN_TREE_SELECTION_CHANGED);
+            assert!(
+                !active_pane_moving(&state),
+                "ロック中はペインが動かないべき"
+            );
+            assert!(rx.try_recv().is_err(), "列挙要求も出ないべき");
+
+            let (mut control, rx, _) = setup_locked(false);
+            send(&mut control, ILVN_TREE_SELECTION_CHANGED);
+            assert_eq!(
+                rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+                    .expect("対照: ロックしていなければ選択ノードへ移動する"),
+                VirtualPath::Physical(PathBuf::from(SUB))
+            );
+            assert!(active_pane_moving(&control));
+        }
+
+        /// ロック中の Enter は選択ノードへ移動する。ロックが無ければ Enter は何もしない
+        /// （選択の時点で移動済み。再ナビゲートは未ログインのクラウドで確認を出し直す）。
+        ///
+        /// **落ちる条件**: `ILVN_ITEM_ACTIVATED` を処理しない（ロック中に移動する口が消える）／
+        /// ロックの有無を見ずに移動する。
+        #[test]
+        fn enter_on_locked_tree_opens_the_selected_node() {
+            let (mut state, rx, _) = setup_locked(true);
+            send(&mut state, ILVN_ITEM_ACTIVATED);
+            assert_eq!(
+                rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+                    .expect("ロック中の Enter は選択ノードへの列挙を投入すべき"),
+                VirtualPath::Physical(PathBuf::from(SUB))
+            );
+            assert!(active_pane_moving(&state));
+
+            let (mut unlocked, rx, _) = setup_locked(false);
+            send(&mut unlocked, ILVN_ITEM_ACTIVATED);
+            assert!(
+                !active_pane_moving(&unlocked),
+                "ロックが無ければ Enter は何もしない"
+            );
+            assert!(rx.try_recv().is_err());
+        }
+
+        /// ロック中の BackSpace はツリー上の親ノードへ選択だけ移す。トップノードでは何もしない。
+        ///
+        /// **落ちる条件**: 従来どおり親フォルダーへナビゲートする／選択を動かさない。
+        #[test]
+        fn backspace_on_locked_tree_selects_the_parent_without_navigating() {
+            let (mut state, rx, _) = setup_locked(true);
+
+            send(&mut state, ILVN_BACKSPACE);
+            assert_eq!(
+                selected(&state),
+                Some(0),
+                "親ノード C:\\dir へ選択が移るべき"
+            );
+            assert!(!active_pane_moving(&state), "ナビゲートはしないべき");
+            assert!(rx.try_recv().is_err());
+
+            send(&mut state, ILVN_BACKSPACE);
+            assert_eq!(selected(&state), Some(0), "トップノードでは何もしない");
+            assert!(!active_pane_moving(&state));
+        }
     }
 
     /// 修飾キークリック（#1468）。保留値は `(ノード, 意図)` の対で仕込む。

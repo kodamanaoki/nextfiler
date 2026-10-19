@@ -279,6 +279,27 @@ fn test_handle_view_settings_tree_toggle() {
     );
 }
 
+/// ツリーを隠すとツリー選択のロックが外れる（#1898）。
+///
+/// **落ちる条件**: 非表示の経路がロックを残す（見えないツリーの「ツリー ロック中」が
+/// ステータスバーに残り、再表示したツリーが現在地へ追随しない）。
+#[test]
+fn hiding_the_tree_releases_tree_lock() {
+    let mut setup = TestSetup::new();
+    let window = HWND(std::ptr::null_mut());
+    setup.state.ui.layout_state.show_tree_view = true;
+    setup.state.ui.tree_view_state.locked = true;
+
+    let res = ViewHandler::handle(window, &mut setup.state, menu::IDM_VIEW_TREE as u32);
+
+    assert!(res.is_some());
+    assert!(!setup.state.ui.layout_state.show_tree_view);
+    assert!(
+        !setup.state.ui.tree_view_state.locked,
+        "ツリーを隠したらロックも外れるべき"
+    );
+}
+
 /// ツールバー / ステータスバーの表示トグル（#1505）。
 ///
 /// 既定は両方 ON（`WindowConfig::default`）。1 回で消え、もう 1 回で戻ることと、**片方を

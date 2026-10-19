@@ -160,6 +160,70 @@ impl TreeController {
         Self::sync_tree_to_current(state, hwnd, SectionExpansion::Expand);
     }
 
+    /// ツリー選択がロック中か（#1898）。
+    ///
+    /// ロック中の規約（`docs/dev/specs/ui/treeview.md`「選択のロック」）:
+    /// - 選択は動くがアクティブペインは移動しない。移動は Enter（`ILVN_ITEM_ACTIVATED`）。
+    /// - ペインの移動にツリーは追随しない（`TreeViewPanel::on_url_changed` が止まる）。
+    /// - BackSpace はツリー上の親ノードへ選択を移すだけ。
+    /// - コマンドの対象は従来どおりツリーの選択（見えている強調）で、変えない。
+    pub fn is_locked(state: &WindowState) -> bool {
+        state.ui.tree_view_state.locked
+    }
+
+    /// ロックを立てる／外す。状態が変わったら `true`。トーストもステータスバーの更新も
+    /// しない——利用者の切り替えは [`Self::toggle_lock`]、ツリーを隠すときの解除のように
+    /// 黙って畳む経路はここを直に呼ぶ。
+    ///
+    /// **外すときは現在地へ揃え直す。** ロック中は追随を止めていたので、選択はロック中に
+    /// 選んだノードに残っている。そのままだと「選択＝現在地」という通常時の前提が崩れたまま
+    /// になる（揃え直しは `ignore_selection_change` の下で走るのでナビゲーションは起きない）。
+    ///
+    /// 立てるときは中断中の追随（非同期読み込み待ちの `pending_selection_path`）を捨てる。
+    /// 残すと、子の到着で `sync_tree_with_current_path` が再開してロックした選択を奪う。
+    pub fn set_locked(state: &mut WindowState, hwnd: HWND, on: bool) -> bool {
+        if state.ui.tree_view_state.locked == on {
+            return false;
+        }
+        state.ui.tree_view_state.locked = on;
+        if on {
+            state.ui.tree_view_state.pending_selection_path = None;
+        } else {
+            Self::sync_tree_with_current_path(state, hwnd);
+        }
+        true
+    }
+
+    /// ツリーを隠すとき（メニューの［フォルダーツリー］・設定の反映）にロックを黙って外す
+    /// （#1898）。ツリーが無いのにロックだけ残ると、ステータスバーの「ツリー ロック中」が
+    /// 見えない部品の状態を言い続けることになる。絞り込みを畳む
+    /// （`OmnibarController::dismiss_tree_filter_for_hidden_tree`）のと同じ扱い。
+    ///
+    /// [`Self::set_locked`] と違い現在地へ揃え直さない——隠れたツリーを揃えても見えず、
+    /// 再表示の経路（`PanelHost::reload` → `TreeViewPanel::on_url_changed`）が揃える。
+    pub fn release_lock_for_hidden_tree(state: &mut WindowState) {
+        state.ui.tree_view_state.locked = false;
+    }
+
+    /// ロックを切り替える（`toggle-tree-lock`、#1898）。切り替えたことをトーストで知らせ、
+    /// ステータスバーの「ツリー ロック中」を追随させる。
+    pub fn toggle_lock(state: &mut WindowState, hwnd: HWND) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let on = !Self::is_locked(state);
+        Self::set_locked(state, hwnd, on);
+        if let Some(toast) = &mut state.ui.toast_manager {
+            let message = if on {
+                crate::fl!("toast-tree-lock-on")
+            } else {
+                crate::fl!("toast-tree-lock-off")
+            };
+            toast.show(ToastOptions::info(message));
+        }
+        super::StatusUiController::update_status_info(state);
+        super::StatusUiController::update_command_states(state);
+    }
+
     fn sync_tree_to_current(state: &mut WindowState, hwnd: HWND, sections: SectionExpansion) {
         let current_vpath = state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
             .active_tab()
@@ -5152,6 +5216,136 @@ mod tests {
             before,
             "別タブへ切り替えても C:\\ 側の展開はそのまま残る"
         );
+    }
+
+    /// ツリー選択のロック（#1898）の追随側の規約。ルートに `C:\`（＝テスト状態のカレント）と
+    /// `D:\` を置いたツリーを使う。
+    mod tree_lock {
+        use super::*;
+        use crate::presentation::panels::{Panel, PanelContext, TreeViewPanel};
+
+        fn two_drives() -> (WindowState, Vec<NodeHandle>) {
+            let (mut state, _fs) = create_test_state();
+            let roots = install_view(
+                &mut state,
+                vec![
+                    (VirtualPath::from_string(r"C:\"), dir_item(r"C:\")),
+                    (VirtualPath::from_string(r"D:\"), dir_item(r"D:\")),
+                ],
+            );
+            (state, roots)
+        }
+
+        fn selected(state: &WindowState) -> Option<NodeHandle> {
+            state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .and_then(|tv| tv.selected_node())
+        }
+
+        /// アクティブタブを `D:\` の新規タブへ切り替え、ツリー側の追随の入口
+        /// （`TreeViewPanel::on_url_changed`）を通す。
+        fn navigate_active_pane_to_d(state: &mut WindowState) {
+            let pane = &mut state.ui.pane_manager.panes[0];
+            let tab = pane.add_tab(VirtualPath::from_string(r"D:\"));
+            pane.switch_tab(tab);
+            let mut panel = TreeViewPanel::new();
+            let mut ctx = PanelContext {
+                state,
+                window: HWND(std::ptr::null_mut()),
+            };
+            panel.on_url_changed(&mut ctx);
+        }
+
+        /// ロック中はペインの移動にツリーが追随しない。
+        ///
+        /// **落ちる条件**: `TreeViewPanel::on_url_changed` のガードが無い（ペインの移動のたびに
+        /// ロックした選択が現在地へ引き戻される）。対照としてロックしていない側で、同じ入口が
+        /// 実際に選択を動かすことも見る——動かない入口で「動かない」を測っても証明にならない。
+        #[test]
+        fn locked_tree_does_not_follow_pane_navigation() {
+            let (mut state, roots) = two_drives();
+            state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .unwrap()
+                .select_node(roots[0]);
+            TreeController::set_locked(&mut state, HWND(std::ptr::null_mut()), true);
+
+            navigate_active_pane_to_d(&mut state);
+
+            assert_eq!(
+                selected(&state),
+                Some(roots[0]),
+                "ロック中は D:\\ へ移っても選択は C:\\ に残るべき"
+            );
+
+            let (mut control, roots) = two_drives();
+            control
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .unwrap()
+                .select_node(roots[0]);
+            navigate_active_pane_to_d(&mut control);
+            assert_eq!(
+                selected(&control),
+                Some(roots[1]),
+                "対照: ロックしていなければ同じ入口で D:\\ へ追随する"
+            );
+        }
+
+        /// 解除すると現在地へ揃え直す。ロック中に選んだ `D:\` から、カレントの `C:\` へ戻る。
+        ///
+        /// **落ちる条件**: `set_locked(false)` が揃え直さない（「選択＝現在地」が崩れたまま
+        /// 通常時へ戻る）。
+        #[test]
+        fn unlocking_realigns_tree_to_current_path() {
+            let (mut state, roots) = two_drives();
+            TreeController::set_locked(&mut state, HWND(std::ptr::null_mut()), true);
+            state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .unwrap()
+                .select_node(roots[1]);
+
+            assert!(TreeController::set_locked(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                false
+            ));
+
+            assert!(!TreeController::is_locked(&state));
+            assert_eq!(selected(&state), Some(roots[0]), "現在地 C:\\ へ戻るべき");
+        }
+
+        /// 立てるときは中断中の追随を捨てる。残すと子の到着で追随が再開し、ロックした
+        /// 選択を奪う。同じ値への `set_locked` は何もせず `false` を返す。
+        #[test]
+        fn locking_drops_a_pending_follow() {
+            let (mut state, _roots) = two_drives();
+            state.ui.tree_view_state.pending_selection_path =
+                Some(VirtualPath::from_string(r"C:\deep"));
+
+            assert!(TreeController::set_locked(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                true
+            ));
+            assert_eq!(state.ui.tree_view_state.pending_selection_path, None);
+            assert!(!TreeController::set_locked(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                true
+            ));
+        }
     }
 
     /// `drives://` セクションの直下に `C:\`（＝テスト状態のカレント）をぶら下げ、

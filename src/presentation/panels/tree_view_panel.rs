@@ -29,6 +29,12 @@ impl Panel for TreeViewPanel {
     }
 
     fn on_url_changed(&mut self, ctx: &mut PanelContext) -> bool {
+        // ツリー選択のロック中（#1898）は追随しない。追随するとペインの移動のたびに
+        // ロックした選択が現在地へ引き戻され、ロックの意味が無くなる。保持値（`url`）は
+        // `set_url` が更新済みで、解除時は `TreeController::set_locked` が現在地へ揃え直す。
+        if TreeController::is_locked(ctx.state) {
+            return true;
+        }
         TreeController::sync_tree_with_current_path(ctx.state, ctx.window);
         true
     }

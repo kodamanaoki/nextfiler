@@ -21,6 +21,12 @@ pub type NodeHandle = usize;
 pub struct TreeViewState {
     pub view: Option<Box<dyn TreeViewOperation>>,
     pub ignore_selection_change: bool,
+    /// ツリー選択のロック（#1898）。立っている間はツリーの選択とナビゲーションを切り離す
+    /// ——選択は動くがアクティブペインは移動せず（移動は Enter）、ペインの移動にツリーも
+    /// 追随しない。セッション限りで config へは保存しない（次の起動が「選んでも開かない」
+    /// 状態から始まると、壊れていると読まれる）。読み書きは `TreeController` の
+    /// `is_locked` / `set_locked` / `toggle_lock` を通す。
+    pub locked: bool,
     pub item_map: HashMap<NodeHandle, VirtualPath>,
     pub pending_selection_path: Option<VirtualPath>,
     /// 「ロード済みの祖先を再取得した」記録の対象となる遷移先（正規 URL, #1306）。

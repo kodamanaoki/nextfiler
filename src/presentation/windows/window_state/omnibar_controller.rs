@@ -1161,8 +1161,12 @@ impl OmnibarController {
         if focus_tree {
             Self::focus_tree_keeping_filter(state);
         }
-        // 絞り込み中は隠れていた現在地を、全ノード表示へ戻ったツリーで見せる。
-        TreeController::sync_tree_with_current_path(state, window);
+        // 絞り込み中は隠れていた現在地を、全ノード表示へ戻ったツリーで見せる。ただしツリー
+        // 選択のロック中（#1898）は揃えない——絞り込みで選んだノードがロックした選択で、
+        // 現在地へ戻すとそれを奪う。
+        if !TreeController::is_locked(state) {
+            TreeController::sync_tree_with_current_path(state, window);
+        }
         TreeController::submit_role_resolves_for_visible_tree_nodes(state);
         StatusUiController::update_status_bar(state);
     }

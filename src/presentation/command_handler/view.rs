@@ -736,6 +736,10 @@ dispatch_commands! {
             crate::presentation::windows::window_state::OmnibarController::dismiss_tree_filter_for_hidden_tree(
                 state, window,
             );
+            // ツリー選択のロックも外す（#1898）。
+            crate::presentation::windows::window_state::TreeController::release_lock_for_hidden_tree(
+                state,
+            );
             state.ui.layout_state.last_focused_pane =
                 crate::presentation::windows::window_state::FocusedPane::ListView;
             LayoutController::restore_active_pane_focus(state);
