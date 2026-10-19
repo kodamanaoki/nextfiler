@@ -1104,6 +1104,14 @@ pub unsafe fn handle(
                     }
                 }
             }
+            AppMessage::PreviewWindow(event) => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    crate::presentation::windows::window_state::PreviewController::on_window_event(
+                        state, hwnd, event,
+                    );
+                }
+            }
             AppMessage::SettingsChanged => on_settings_changed(hwnd, state_ptr),
             AppMessage::AdvanceCommandSequence => {
                 if !state_ptr.is_null() {

@@ -72,7 +72,8 @@ impl Drop for UiThreadGuard {
 /// `WindowState` を引く）ので、**メッセージの宛先の主窓ごとに 1 つ**持つ。宛先は
 /// `GetAncestor(msg.hwnd, GA_ROOT)` で、台帳（`window_registry`）に載っている窓だけが対象
 /// ——モードレスダイアログ（ジョブ一覧）の下にフォーカスがあるときは素通しする（従来も
-/// `process_keydown` のフォーカス判定で素通ししていた）。
+/// `process_keydown` のフォーカス判定で素通ししていた）。例外はフローティングプレビュー
+/// （#1443）で、オーナーの主窓のフィルターへ渡す。
 pub fn run_message_loop() {
     let mut filters: HashMap<isize, KeyEventFilter> = HashMap::new();
     unsafe {
@@ -85,7 +86,12 @@ pub fn run_message_loop() {
                     super::window_registry::contains(HWND(raw as *mut std::ffi::c_void))
                 });
             }
-            let root = GetAncestor(message.hwnd, GA_ROOT);
+            // フローティングプレビュー（#1443）は台帳に載らないので、オーナーの主窓へ読み替える。
+            // 読み替えないと別窓の中のキーは `F3`・送り・`/` のどれにも届かない。
+            let root = crate::presentation::components::preview_window::key_root(GetAncestor(
+                message.hwnd,
+                GA_ROOT,
+            ));
             if super::window_registry::contains(root) {
                 let filter = filters
                     .entry(root.0 as isize)

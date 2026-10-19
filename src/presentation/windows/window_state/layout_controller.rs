@@ -358,9 +358,20 @@ impl LayoutController {
                 state.ui.theme_state.theme.colors(),
                 state.ui.theme_state.theme.is_dark(),
             );
+        // 別窓（#1443）の中なら DPI は別窓のモニターのもの（主窓の `dpi` を配ると、主窓だけを
+        // 別のモニターへ動かしたときに別窓の中の文字が縮む）。別窓のタイトルバーの明暗も
+        // ここで揃える。
+        let host_dpi = if state.ui.ui_components.preview_window.is_some() {
+            super::PreviewController::host_dpi(state, window)
+        } else {
+            dpi
+        };
+        if let Some(w) = state.ui.ui_components.preview_window.as_ref() {
+            w.apply_theme(state.ui.theme_state.theme.is_dark());
+        }
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.apply_theme(preview_colors);
-            host.update_dpi(dpi);
+            host.update_dpi(host_dpi);
         }
     }
 
@@ -629,6 +640,24 @@ impl LayoutController {
             config.window.preview_visible = state.ui.layout_state.preview_visible;
             config.window.preview_width = Some(state.ui.layout_state.preview_width_px);
             config.window.side_pane_tab = state.ui.layout_state.side_pane_tab;
+            // フローティングプレビュー（#1443）。別窓が出ていれば今の矩形、無ければ閉じたときに
+            // 控えた矩形（`PreviewController::dismiss_window`）。
+            config.window.preview_floating = state.ui.layout_state.preview_floating;
+            config.window.preview_window_topmost = state.ui.layout_state.preview_window_topmost;
+            let preview_bounds = state
+                .ui
+                .ui_components
+                .preview_window
+                .as_ref()
+                .and_then(|w| w.bounds())
+                .or(state.ui.layout_state.preview_window_bounds);
+            config.window.preview_window_bounds =
+                preview_bounds.map(|r| crate::domain::config::PreviewWindowBounds {
+                    x: r.left,
+                    y: r.top,
+                    width: r.right - r.left,
+                    height: r.bottom - r.top,
+                });
             // 折りたたみ中のセクションだけを保存し、一覧に無いセクションは次回起動で既定＝展開に
             // なる（全展開なら `Some([])`）。展開中ノードは逆に「展開側」を持つ（#1456）。
             // ツリーのセクション見出しの折りたたみ状態（#659）と、展開中のフォルダーノード

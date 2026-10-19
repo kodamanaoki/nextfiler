@@ -3575,6 +3575,15 @@ pub enum SidePaneTab {
     Details,
 }
 
+/// フローティングプレビュー（#1443）の窓矩形。スクリーン座標・物理ピクセル。
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewWindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
 /// ウィンドウの位置・サイズ・ペイン構成（`[window]` セクション）。
 ///
 /// `#[serde(default)]` を**コンテナ属性として**付けているのは、欠けたフィールドを
@@ -3637,6 +3646,14 @@ pub struct WindowConfig {
     /// サイドペインが映しているタブ（#1507）。旧 config（フィールド無し）は
     /// コンテナ属性の `#[serde(default)]` が [`SidePaneTab::Preview`] を埋める。
     pub side_pane_tab: SidePaneTab,
+    /// サイドペインをフローティングの別窓で表示するか（#1443）。既定 OFF（右ドック）。
+    pub preview_floating: bool,
+    /// 別窓を常に最前面にするか（#1443）。既定 ON。フィールド単位の `#[serde(default)]` は
+    /// 付けない（付けると `bool::default()` ＝ false になり、旧 config で最前面が消える。
+    /// `show_toolbar` と同じ罠）。コンテナ属性が [`WindowConfig::default`] から埋める。
+    pub preview_window_topmost: bool,
+    /// 別窓の位置と大きさ（#1443）。`None` は未保存（既定の配置を使う）。
+    pub preview_window_bounds: Option<PreviewWindowBounds>,
     /// ツリーのセクション見出しのうち、**折りたたまれている**ものの疑似ルートパス
     /// （`"drives://"` / `"pinned://"` / `"cloud://"` 等）の一覧（#659）。
     ///
@@ -3833,6 +3850,9 @@ impl Default for WindowConfig {
             preview_visible: false,
             preview_width: None,
             side_pane_tab: SidePaneTab::Preview,
+            preview_floating: false,
+            preview_window_topmost: true,
+            preview_window_bounds: None,
             collapsed_tree_sections: None,
             expanded_tree_nodes: None,
             new_tab_location: None,
@@ -3930,6 +3950,39 @@ preview_visible = true
         let mut config = AppConfig::default();
         config.window.side_pane_tab = SidePaneTab::Details;
         assert_eq!(roundtrip(config).window.side_pane_tab, SidePaneTab::Details);
+    }
+
+    /// フローティングプレビュー（#1443）の設定。旧 config（キー無し）は floating=false・
+    /// topmost=true・bounds=None。topmost にフィールド単位 default を付けると落ちる。
+    #[test]
+    fn preview_window_settings_default_for_a_legacy_config() {
+        let legacy: AppConfig = toml::from_str(
+            "[window]
+preview_visible = true
+",
+        )
+        .expect("legacy config");
+        assert!(!legacy.window.preview_floating);
+        assert!(legacy.window.preview_window_topmost);
+        assert_eq!(legacy.window.preview_window_bounds, None);
+    }
+
+    #[test]
+    fn preview_window_settings_survive_a_roundtrip() {
+        let mut config = AppConfig::default();
+        config.window.preview_floating = true;
+        config.window.preview_window_topmost = false;
+        let bounds = PreviewWindowBounds {
+            x: -1200,
+            y: 40,
+            width: 640,
+            height: 480,
+        };
+        config.window.preview_window_bounds = Some(bounds);
+        let back = roundtrip(config).window;
+        assert!(back.preview_floating);
+        assert!(!back.preview_window_topmost);
+        assert_eq!(back.preview_window_bounds, Some(bounds));
     }
 
     /// 新規タブの初期表示（#1261）。既定はカレントパスで、`"home"` のときだけホームになる。

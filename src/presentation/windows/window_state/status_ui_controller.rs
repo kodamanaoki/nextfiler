@@ -776,6 +776,8 @@ impl StatusUiController {
             flattened: false,
             preview_visible: false,
             info_pane_visible: false,
+            preview_floating: false,
+            preview_window_topmost: false,
             auto_update_paused: false,
             nav_sync_on: false,
             global_hide_suspended: false,
@@ -831,6 +833,8 @@ impl StatusUiController {
                 && state.ui.layout_state.side_pane_tab == SidePaneTab::Preview,
             info_pane_visible: state.ui.layout_state.preview_visible
                 && state.ui.layout_state.side_pane_tab == SidePaneTab::Details,
+            preview_floating: state.ui.layout_state.preview_floating,
+            preview_window_topmost: state.ui.layout_state.preview_window_topmost,
             // 自動更新の一時停止（#1375）。ウィンドウ全体の状態で、読み取りに FS も config も
             // 触らない（ホットパスの `command_context` へ入れても安全ではあるが、他のトグルと
             // 同じくメニューを開くときだけ埋める）。

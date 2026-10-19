@@ -42,6 +42,19 @@ pub struct LayoutState {
     /// サイドペインが映しているタブ（#1507）。表示/非表示（`preview_visible`）とは独立で、
     /// 閉じても保つ。永続化は `WindowConfig::side_pane_tab`。
     pub side_pane_tab: crate::domain::config::SidePaneTab,
+    /// サイドペインを主窓から切り離したフローティングの別窓で出すか（#1443）。表示/非表示
+    /// （`preview_visible`）とは独立で、閉じても保つ——次に `F3` で開くと同じ器で開く。
+    /// 別窓は `ui_components.preview_window`、出ているのは `preview_visible` かつこれが真のとき。
+    pub preview_floating: bool,
+    /// 別窓を常に最前面（`WS_EX_TOPMOST`）にするか（#1443）。既定 ON。
+    pub preview_window_topmost: bool,
+    /// 別窓の最後の位置（スクリーン座標・物理ピクセルの窓矩形, #1443）。閉じるたびに控え、
+    /// 次に開くとき・config へ保存するときに使う。`None` は主窓の中央へ既定の大きさで開く。
+    pub preview_window_bounds: Option<windows::Win32::Foundation::RECT>,
+    /// 別窓のキャプションに出す対象名（#1443）。右ドックの間も更新し続け、別窓を開いた
+    /// ときにそのまま載せる（器を替えても内容は作り直さないので、ここで覚えておかないと
+    /// 次に選択が動くまでキャプションが空になる）。
+    pub preview_window_title: String,
     /// プレビューペイン左端 splitter をドラッグ中か（#796）。ツリー/ペイン splitter と同型。
     pub is_dragging_preview_splitter: bool,
     /// プレビュー要求の世代（#795）。選択変更のたびに増やし、遅延到着した結果を破棄する。
@@ -298,6 +311,10 @@ impl Default for LayoutState {
             // 96 DPI 論理ピクセルでの既定幅（Explorer のプレビュー相当）。
             preview_width_px: 320,
             side_pane_tab: crate::domain::config::SidePaneTab::Preview,
+            preview_floating: false,
+            preview_window_topmost: true,
+            preview_window_bounds: None,
+            preview_window_title: String::new(),
             is_dragging_preview_splitter: false,
             preview_generation: PreviewTarget(0),
             preview_in_flight: None,

@@ -297,6 +297,11 @@ define_menu_ids! {
     /// タブで開く／閉じる。既に詳細タブを映していれば閉じ、プレビュータブを映していれば
     /// 詳細タブへ切り替える。既定キーは配らない。
     IDM_VIEW_INFO_PANE;
+    /// サイドペインをフローティングの別窓で表示する／右ドックへ戻す（#1443）。閉じていれば
+    /// 別窓で開く。既定キーは配らない。
+    IDM_VIEW_PREVIEW_WINDOW;
+    /// 別窓を常に最前面にするかの切替（#1443）。既定キーは配らない。
+    IDM_VIEW_PREVIEW_WINDOW_TOPMOST;
     /// サイドペインのタブを［詳細｜プレビュー］で入れ替える（#2611）。開閉はしない（閉じて
     /// いれば何もしない）。既定キーは配らない。
     IDM_VIEW_SWITCH_SIDE_PANE_TAB;
@@ -1515,6 +1520,8 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_FILTER_HOLD_SCOPE),
             MenuNode::Item(IDM_VIEW_PREVIEW),
             MenuNode::Item(IDM_VIEW_INFO_PANE),
+            MenuNode::Item(IDM_VIEW_PREVIEW_WINDOW),
+            MenuNode::Item(IDM_VIEW_PREVIEW_WINDOW_TOPMOST),
             // 文字コードの指定（#1361）。候補は `MenuNode` にサブメニューが無いので平置きせず、
             // 選ぶと開くポップアップへ載せる（#867 と同じ扱い）。候補 8 件を表示メニューへ
             // 直に並べると、常用しない項目でメニューが倍近く伸びる。

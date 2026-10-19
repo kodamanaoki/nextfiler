@@ -417,6 +417,8 @@ steps = ["select-all", "clipboard-copy"]
 | `toggle-held-filter-scope` | — | 保持フィルターを操作にも適用するかを切り替え | ○ |
 | `toggle-preview` | `preview` `peek` | プレビューの表示切替 | ○ |
 | `toggle-info-pane` | `info-pane` `details-pane` | 詳細ペインの表示切替 | ○ |
+| `toggle-preview-window` | `preview-window` `float-preview` | プレビューを別窓で表示（右ドックとの切替） | ○ |
+| `toggle-preview-window-topmost` | `preview-topmost` | プレビューの別窓を常に最前面に表示 | ○ |
 | `switch-side-pane-tab` | `switch-pane-tab` | サイドペインのタブ切替（詳細／プレビュー） | ○ |
 | `preview-encoding` | `charset` `codepage` | プレビューの文字コードを指定 | ○ |
 | `preview-load-full` | `load-full-text` `preview-full` | プレビュー本文をすべて読み込む | ○ |
@@ -641,6 +643,8 @@ steps = ["select-all", "clipboard-copy"]
 | [表示する列の切り替え](#表示する列の切り替え) | メニューのみ | 詳細表示の各列の表示/非表示をトグルする |
 | [プレビュー表示切り替え](#プレビュー表示切り替え) | `F3` | プレビューペインの表示/非表示をトグルする |
 | 詳細ペインの表示切替（`toggle-info-pane`） | メニュー / パレット | 詳細ペイン（プレビューペインの［詳細］タブ）の表示 / 非表示を切り替える（#1507） |
+| プレビューの別窓表示（`toggle-preview-window`） | メニュー / パレット | サイドペインをフローティングの別窓へ付け替える / 右ドックへ戻す。既定キーなし（#1443） |
+| 別窓の常に最前面（`toggle-preview-window-topmost`） | メニュー / パレット | 別窓を常に最前面にするかを切り替える（既定 ON。#1443） |
 | サイドペインのタブ切替（`switch-side-pane-tab`） | パレットのみ | プレビューペインの［詳細｜プレビュー］タブを切り替える（#1507） |
 | [プレビューのファイル送り](#プレビューのファイル送り) | パレット / プレビューの右クリック | プレビューが映す対象を、同じフォルダーの次 / 前のファイルへ送る（#1408） |
 | [プレビューのスライドショー](#プレビューのスライドショー) | パレット / プレビューの右クリック | 一定間隔で次のファイルへ自動的に送り続ける（開始と停止のトグル。#2015） |

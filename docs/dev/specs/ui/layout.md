@@ -241,6 +241,11 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
   クリックと、コマンド `switch-side-pane-tab`（#2611。既定キーなし・閉じているときは無効）は、
   開閉せずタブだけを切り替えます（どちらも `PreviewController::select_tab`）。詳細タブのあいだはプレビューの生成ジョブを投入しません
   （切り替えた時点で進行中のものも捨てる）。
+- サイドペインはフローティングの別窓へ付け替えられます（#1443、`toggle-preview-window`。既定キーなし）。
+  `PreviewHost` を別窓へ移すだけなので中身（タブ・送り・スライドショー・検索・画像操作）は右ドックと
+  同じです。別窓は既定で常に最前面（`toggle-preview-window-topmost`）、表示は非アクティブでフォーカスは
+  一覧に残ります。`window.preview_floating`・`window.preview_window_topmost`（既定 `true`）・
+  `window.preview_window_bounds`（スクリーン座標・物理px）に保存されます。
 - 内容はアクティブペインの選択に追随します。入口は**カーソルの移動**（`ILVN_COMMAND_TARGET_CHANGED`）と
   **一覧の差し替え**（フォルダー移動の確定点）の 2 系統です。後者が要るのは、前者の通知が表示 index の
   差分でしか飛ばず、`IDM_NAV_UP` のように移動前後で index が一致すると飛ばないためです（#1569）。

@@ -17,6 +17,7 @@ pub mod path_completion;
 pub mod path_completion_session;
 pub mod popup_menu;
 pub mod preview_host;
+pub mod preview_window;
 pub mod specs;
 pub mod split_drop_overlay;
 pub mod status_bar;

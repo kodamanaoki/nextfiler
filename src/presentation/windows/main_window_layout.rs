@@ -91,7 +91,10 @@ impl MainWindowLayout {
     /// `work_width` が 0 になってツリーと一覧が消える事故を防ぐ。layout と splitter ヒットテストは
     /// この同じ実効幅を共有するので、境界が画面外に出て splitter で戻せなくなることもない。
     fn preview_pane_width(state: &WindowState, total_width: i32) -> i32 {
+        // 別窓で出しているとき（#1443）はドックを取らない——ホストは別窓の中にあり、
+        // 一覧は主窓の幅いっぱいを使う。
         if !(state.ui.layout_state.preview_visible && state.ui.ui_components.preview_host.is_some())
+            || state.ui.layout_state.preview_floating
         {
             return 0;
         }
@@ -327,8 +330,18 @@ impl MainWindowLayout {
         // なり、次にどこかをクリックするまでキーが届かない）。ここが「隠す」の合流点なので、
         // トグルとスプリッターの両方をこの 1 か所で拾う。`set_pane_mode` が閉じるペインから
         // 一覧へ戻すのと同じ扱い。
+        //
+        // **別窓に付け替えている間（#1443）は触らない。** ホストの親は別窓で、配置は別窓の
+        // `WM_SIZE` が担う。ここで隠すと別窓の中身が消える。
         let mut hand_back_focus = false;
-        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
+        let floating = state.ui.ui_components.preview_window.is_some();
+        if let Some(host) = state
+            .ui
+            .ui_components
+            .preview_host
+            .as_mut()
+            .filter(|_| !floating)
+        {
             if split.preview_width > 0 {
                 host.set_bounds(
                     split.preview_split_x,
@@ -888,6 +901,51 @@ mod tests {
                 split.content_width > 0,
                 "dpi={dpi}: 一覧の幅が無くなった（掴む相手も消える）"
             );
+        }
+    }
+
+    /// 別窓で出している間（#1443）はドックを取らない。落ちる＝別窓にしても一覧が狭いまま。
+    #[test]
+    fn the_dock_has_no_width_while_floating() {
+        use crate::presentation::components::preview_host::{PreviewColors, PreviewHost};
+        use crate::presentation::theme::{AccentColors, ColorTokens};
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        use windows::core::w;
+
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("message-only な親ウィンドウ");
+        let colors =
+            PreviewColors::from_tokens(&ColorTokens::new(false, AccentColors::DEFAULT), false);
+        let mut state = create_test_state();
+        state.ui.ui_components.preview_host =
+            Some(PreviewHost::create(parent, colors).expect("プレビューホスト"));
+        state.ui.layout_state.preview_visible = true;
+
+        assert!(MainWindowLayout::preview_pane_width(&state, 1600) > 0);
+        state.ui.layout_state.preview_floating = true;
+        assert_eq!(MainWindowLayout::preview_pane_width(&state, 1600), 0);
+
+        state.ui.ui_components.preview_host = None;
+        unsafe {
+            let _ = DestroyWindow(parent);
         }
     }
 }

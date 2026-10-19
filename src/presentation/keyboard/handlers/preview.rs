@@ -61,7 +61,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_OEM_4, VK_OEM_6, VK_RETURN,
     VK_RIGHT, VK_TAB, VK_UP,
 };
-use windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
+use windows::Win32::UI::WindowsAndMessaging::{WM_CLOSE, WM_COMMAND};
 
 /// 本文のキー処理が見るホストの状態（#1362）。
 ///
@@ -82,6 +82,10 @@ pub struct PreviewBodyState {
     pub chips: bool,
     /// 選んでいるチップが「×」付きか（＝`Delete` を消費するか、#2611）。
     pub chip_removable: bool,
+    /// フローティングの別窓（#1443）で出しているならその窓。`←` `→` を送りに、取り消すものが
+    /// 無いときの `Esc` を「閉じる」に使う。右ドックでは `None`（従来どおり素通し）。ホストは
+    /// 器を知らないので、`KeyEventFilter` が詰める。
+    pub floating_window: Option<HWND>,
 }
 
 /// プレビューペインにフォーカスがあるときのキー処理。
@@ -126,6 +130,25 @@ impl PreviewKeyHandler {
                 return true;
             }
         }
+        // フローティングの別窓（#1443）では `←` `→` で前後のファイルへ送る（めくり読み）。
+        // 送りはコマンドと同じ `IDM_PREVIEW_NEXT` / `PREV` へ落とす（端のトースト・越境の規則も
+        // 同じ）。**テキスト表示中は奪わない**——本文の EDIT のキャレット移動に要る。チップ（上）を
+        // 選べる詳細タブではそちらが先に取る。右ドックでは従来どおり消費しない（#1379）。
+        if state.floating_window.is_some()
+            && !ctrl_pressed
+            && !super::shift_pressed(provider)
+            && !state.shows_text
+        {
+            let cmd = match vkey {
+                v if v == VK_LEFT.0 => Some(menu::IDM_PREVIEW_PREV),
+                v if v == VK_RIGHT.0 => Some(menu::IDM_PREVIEW_NEXT),
+                _ => None,
+            };
+            if let Some(cmd) = cmd {
+                provider.send_message(self.main_hwnd, WM_COMMAND, WPARAM(cmd), LPARAM(0));
+                return true;
+            }
+        }
         // `/` で検索バーを開く。`Ctrl+/` は別物なので通す。
         //
         // **探す本文が無いときは消費しない。** 画像や PDF を映している間に握り潰すと、
@@ -146,6 +169,18 @@ impl PreviewKeyHandler {
         // 消すと「何を消したか」が利用者から見えなくなる。矩形が無ければ消費しない（#1379）。
         if vkey == VK_ESCAPE.0 && state.block_selected {
             provider.send_message(host_hwnd, NFPV_CLEAR_BLOCK, WPARAM(0), LPARAM(0));
+            return true;
+        }
+        // 別窓（#1443）では、取り消すもの（検索の帯・矩形）が無いときの `Esc` で別窓を閉じる。
+        // 閉じる本体は `×` と同じ（別窓の `WM_CLOSE` → 主窓へ「閉じる」を投函）。右ドックでは
+        // `Esc` に別の意味を持たせない（上の 2 分岐のコメント）。修飾つき（`Shift+Esc` など）は
+        // 別の chord なので閉じない（`←` `→` と同じ扱い）。
+        if vkey == VK_ESCAPE.0
+            && !ctrl_pressed
+            && !super::shift_pressed(provider)
+            && let Some(window) = state.floating_window
+        {
+            provider.send_message(window, WM_CLOSE, WPARAM(0), LPARAM(0));
             return true;
         }
         // `Ctrl+A` で本文をすべて選ぶ。
@@ -327,6 +362,7 @@ mod tests {
                 block_selected: false,
                 chips: false,
                 chip_removable: false,
+                floating_window: None,
             },
         )
     }
@@ -343,6 +379,7 @@ mod tests {
                 block_selected: false,
                 chips: false,
                 chip_removable: false,
+                floating_window: None,
             },
         )
     }
@@ -359,6 +396,7 @@ mod tests {
                 block_selected: true,
                 chips: false,
                 chip_removable: false,
+                floating_window: None,
             },
         )
     }
@@ -379,6 +417,7 @@ mod tests {
             block_selected: false,
             chips: false,
             chip_removable: false,
+            floating_window: None,
         }
     }
 
@@ -542,6 +581,7 @@ mod tests {
             block_selected: false,
             chips: false,
             chip_removable: false,
+            floating_window: None,
         };
         for vkey in [
             VK_UP.0, VK_DOWN.0, VK_LEFT.0, VK_RIGHT.0, VK_HOME.0, VK_END.0,
@@ -627,6 +667,7 @@ mod tests {
             block_selected: false,
             chips: true,
             chip_removable,
+            floating_window: None,
         }
     }
 
@@ -733,5 +774,101 @@ mod tests {
         for vkey in [KEY_SLASH, b'A' as u16, b'Z' as u16, VK_DOWN.0] {
             assert_eq!(find(vkey, false), (false, vec![]), "vkey={vkey:#x}");
         }
+    }
+
+    // ─── フローティングの別窓（#1443） ───────────────────────────────────────
+
+    const WINDOW: usize = 3;
+
+    fn floating(state: PreviewBodyState) -> PreviewBodyState {
+        PreviewBodyState {
+            floating_window: Some(test_hwnd(WINDOW)),
+            ..state
+        }
+    }
+
+    fn image_state() -> PreviewBodyState {
+        PreviewBodyState {
+            shows_image: true,
+            shows_text: false,
+            ..text_state()
+        }
+    }
+
+    /// 別窓で画像を見ている間の `←` `→` は前後のファイルへの送り（コマンドと同じ id）。
+    #[test]
+    fn arrows_advance_in_the_floating_image_view() {
+        assert_eq!(
+            body_in(VK_RIGHT.0, false, floating(image_state())),
+            (true, vec![Sent::Command(menu::IDM_PREVIEW_NEXT)])
+        );
+        assert_eq!(
+            body_in(VK_LEFT.0, false, floating(image_state())),
+            (true, vec![Sent::Command(menu::IDM_PREVIEW_PREV)])
+        );
+    }
+
+    /// 右ドックでは `←` `→` を奪わない（#1379）。落ちる＝別窓の判定が抜けた。
+    #[test]
+    fn arrows_are_left_alone_in_the_docked_image_view() {
+        assert_eq!(body_in(VK_RIGHT.0, false, image_state()), (false, vec![]));
+    }
+
+    /// テキスト表示中はキャレット移動に要るので、別窓でも奪わない。
+    #[test]
+    fn arrows_in_a_floating_text_body_are_left_to_the_edit() {
+        assert_eq!(
+            body_in(VK_RIGHT.0, false, floating(text_state())),
+            (false, vec![])
+        );
+    }
+
+    /// 修飾つきは別の chord。
+    #[test]
+    fn ctrl_arrows_are_not_the_advance() {
+        assert_eq!(
+            body_in(VK_RIGHT.0, true, floating(image_state())),
+            (false, vec![])
+        );
+    }
+
+    /// 詳細タブでチップを選べるときはチップが先に取る（送りに化けない）。
+    #[test]
+    fn chips_take_the_arrows_before_the_advance() {
+        assert_eq!(
+            body_in(VK_RIGHT.0, false, floating(chips_state(false))),
+            (
+                true,
+                vec![Sent::Other(NFPV_CHIP_STEP, ChipStep::Next.to_wparam())]
+            )
+        );
+    }
+
+    /// 別窓で取り消すものが無い `Esc` は別窓を閉じる（`×` と同じ `WM_CLOSE`）。
+    #[test]
+    fn esc_closes_the_floating_window_when_nothing_else_cancels() {
+        assert_eq!(
+            body_in(VK_ESCAPE.0, false, floating(image_state())),
+            (true, vec![Sent::Other(WM_CLOSE, 0)])
+        );
+    }
+
+    /// 検索の帯が開いていれば先にそちらを閉じる（1 回で両方は閉じない）。
+    #[test]
+    fn esc_closes_the_find_bar_before_the_floating_window() {
+        let state = floating(PreviewBodyState {
+            find_open: true,
+            ..text_state()
+        });
+        assert_eq!(
+            body_in(VK_ESCAPE.0, false, state),
+            (true, vec![Sent::Other(NFPV_CLOSE_FIND, 0)])
+        );
+    }
+
+    /// 右ドックの `Esc` は従来どおり消費しない。
+    #[test]
+    fn esc_is_not_consumed_by_the_docked_pane() {
+        assert_eq!(body_in(VK_ESCAPE.0, false, image_state()), (false, vec![]));
     }
 }

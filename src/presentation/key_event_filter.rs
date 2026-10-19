@@ -6,9 +6,13 @@ use crate::presentation::components::preview_host::PreviewFocus;
 use crate::presentation::keyboard::binding;
 use crate::presentation::keyboard::handlers::{
     DefaultKeyboardStateProvider, KeyHandler, KeyboardStateProvider,
-    address_bar::AddressBarKeyHandler, command_input::CommandInputKeyHandler,
-    filter_input::FilterInputKeyHandler, global::GlobalKeyHandler, list_view::ListViewKeyHandler,
-    preview::PreviewKeyHandler, tree_view::TreeViewKeyHandler,
+    address_bar::AddressBarKeyHandler,
+    command_input::CommandInputKeyHandler,
+    filter_input::FilterInputKeyHandler,
+    global::GlobalKeyHandler,
+    list_view::ListViewKeyHandler,
+    preview::{PreviewBodyState, PreviewKeyHandler},
+    tree_view::TreeViewKeyHandler,
 };
 use crate::presentation::keyboard::key_mapping;
 use crate::presentation::windows::main_window::app_message::send_key_event_via;
@@ -332,6 +336,20 @@ impl KeyEventFilter {
             .any(|lv| lv.get_handle() == parent)
     }
 
+    /// `focus` がこの主窓のフローティングプレビュー（#1443）の中か。
+    fn in_floating_preview(
+        provider: &dyn KeyboardStateProvider,
+        state: &WindowState,
+        focus: HWND,
+    ) -> bool {
+        state
+            .ui
+            .ui_components
+            .preview_window
+            .as_ref()
+            .is_some_and(|w| focus == w.hwnd() || provider.is_child(w.hwnd(), focus))
+    }
+
     /// WM_KEYDOWN メッセージを処理
     /// 戻り値: true = メッセージを消費 (continue)、false = 通常処理 (Dispatch)
     /// # Safety
@@ -352,12 +370,6 @@ impl KeyEventFilter {
         // フォーカス状態を確認
         let focus_hwnd = self.provider.get_focus();
 
-        // メインウィンドウまたはその子ウィンドウ以外にフォーカスがある場合は
-        // 他のダイアログやコントロールへの入力とみなし、フィルター処理をスキップする
-        if focus_hwnd != self.main_hwnd && !self.provider.is_child(self.main_hwnd, focus_hwnd) {
-            return false;
-        }
-
         // WindowState から状態を取得
         let state_ptr = self
             .provider
@@ -368,6 +380,17 @@ impl KeyEventFilter {
             return false;
         }
         let state = unsafe { &*state_ptr };
+
+        // メインウィンドウまたはその子ウィンドウ以外にフォーカスがある場合は
+        // 他のダイアログやコントロールへの入力とみなし、フィルター処理をスキップする。
+        // フローティングプレビュー（#1443）の中は例外——別窓は主窓の子ではないが、中のホストは
+        // この主窓のプレビューそのもの。
+        if focus_hwnd != self.main_hwnd
+            && !self.provider.is_child(self.main_hwnd, focus_hwnd)
+            && !Self::in_floating_preview(self.provider.as_ref(), state, focus_hwnd)
+        {
+            return false;
+        }
 
         // 二段ストロークの 2 打目（#1351）。**グローバル段・素通し集合・横取りレーン・
         // `WM_SYSKEYDOWN` 分岐のどれよりも手前**で拾う——2 打目は束縛表の単打とは無関係に何でも
@@ -584,7 +607,16 @@ impl KeyEventFilter {
                     vkey,
                     ctrl_pressed,
                     host.hwnd(),
-                    host.body_key_state(),
+                    // 器（右ドックか別窓か, #1443）はホストが知らないのでここで詰める。
+                    PreviewBodyState {
+                        floating_window: state
+                            .ui
+                            .ui_components
+                            .preview_window
+                            .as_ref()
+                            .map(|w| w.hwnd()),
+                        ..host.body_key_state()
+                    },
                     self.provider.as_ref(),
                 ),
                 None => false,
@@ -1282,6 +1314,100 @@ mod tests {
             drop(state_box);
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(parent);
+            }
+        }
+    }
+
+    /// **フローティングの別窓（#1443）の中のキーは、主窓のプレビューのレーンへ届く。**
+    ///
+    /// 別窓は主窓の子ではないので、フォーカスの関門（`is_child(main, focus)`）だけだと素通しに
+    /// なる。落ちる条件: `in_floating_preview` が抜ける（別窓では `F3`・送り・`/`・`Esc` が
+    /// 一切効かない）か、`floating_window` を詰め忘れる（`→` が右ドックと同じ素通しに戻る）。
+    /// 対照として、別窓を持たない状態では同じフォーカスのキーを処理しない。
+    #[test]
+    fn keys_inside_the_floating_preview_reach_the_preview_lane() {
+        use crate::presentation::components::menu::IDM_PREVIEW_NEXT;
+        use crate::presentation::components::preview_host::{
+            PreviewColors, PreviewContent, PreviewHost,
+        };
+        use crate::presentation::components::preview_window::PreviewWindow;
+        use crate::presentation::theme::{AccentColors, ColorTokens};
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_RIGHT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        for floating in [true, false] {
+            let owner = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_OVERLAPPEDWINDOW,
+                    -32000,
+                    -32000,
+                    400,
+                    300,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("オーナー");
+            let colors =
+                PreviewColors::from_tokens(&ColorTokens::new(false, AccentColors::DEFAULT), false);
+            let mut host = PreviewHost::create(owner, colors).expect("プレビューホスト");
+            host.set_content(PreviewContent::Meta {
+                icon_path: None,
+                title: "a.bin".into(),
+                lines: vec![],
+            });
+            let window = PreviewWindow::create(
+                owner,
+                &mut host,
+                RECT {
+                    left: -32000,
+                    top: -32000,
+                    right: -31600,
+                    bottom: -31700,
+                },
+                false,
+                false,
+            )
+            .expect("別窓");
+
+            let main_hwnd = test_hwnd(1);
+            let provider = RecordingProvider::new();
+            provider.set_focus(host.hwnd());
+            if floating {
+                provider.set_parent(host.hwnd(), window.hwnd());
+            }
+            let mut state = create_test_state();
+            let host_hwnd = host.hwnd();
+            state.ui.ui_components.preview_host = Some(host);
+            state.ui.ui_components.preview_window = floating.then_some(window);
+            let state_box = Box::new(state);
+            provider.set_window_long_ptr(
+                main_hwnd,
+                GWLP_USERDATA.0,
+                &*state_box as *const _ as isize,
+            );
+            let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
+            let consumed = unsafe { filter.process_keydown(&key_msg(host_hwnd, VK_RIGHT.0)) };
+
+            if floating {
+                assert!(consumed, "別窓の → は送りとして消費される");
+                assert_eq!(provider.take_sent(), vec![Sent::Command(IDM_PREVIEW_NEXT)]);
+            } else {
+                assert!(!consumed, "主窓の外のフォーカスは素通し");
+                assert!(provider.take_sent().is_empty());
+            }
+            drop(state_box);
+            unsafe {
+                let _ = DestroyWindow(owner);
             }
         }
     }
