@@ -21,12 +21,11 @@
 use super::undo_controller::{JobHistoryContext, OperationRecord};
 use super::{FileOperationController, FileVerifyController, OpLabel, WindowState, popup_host};
 use crate::application::image_rotate::{
-    ImageRotator, QuarterTurn, RotateMode, is_rotatable_image_name,
+    ImageRotator, QuarterTurn, RotateMode, is_rotatable_image_name, is_unrotatable_link,
 };
 use crate::application::job_manager::{JobId, RotateImagesOutcome, RotateTarget};
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
-use crate::domain::file_system::FileType;
 use crate::infrastructure::image_rotate::WicImageRotator;
 use crate::presentation::components::toast_notification::ToastOptions;
 use crate::presentation::windows::main_window::app_message::{
@@ -97,9 +96,7 @@ impl ImageRotateController {
             .get_selected_file_items()
             .into_iter()
             .find(|item| {
-                !item.is_dir()
-                    && is_rotatable_image_name(&item.name)
-                    && (item.file_type == FileType::Symlink || item.is_opaque_reparse_point())
+                !item.is_dir() && is_rotatable_image_name(&item.name) && is_unrotatable_link(item)
             })
         {
             return Err(crate::fl!("toast-image-rotate-link", name = link.name));

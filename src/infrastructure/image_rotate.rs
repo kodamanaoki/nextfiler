@@ -19,7 +19,7 @@
 
 use crate::application::image_rotate::{
     ImageRotator, JpegLayout, QuarterTurn, RotateMode, RotateResult, carries_extra_images,
-    parse_jpeg_layout,
+    is_unrotatable_link, parse_jpeg_layout,
 };
 use crate::domain::error::AppError;
 use crate::infrastructure::local_filesystem::write_denied::temp_file_denied_or;
@@ -88,12 +88,12 @@ impl ImageRotator for WicImageRotator {
     }
 }
 
-/// `path` 自身（リンク先でなく）がシンボリックリンクか、不透明なリパースポイントか。
+/// `path` 自身（リンク先でなく）が回さずに断るリンクか。`FindFirstFileW`（リンクを辿らない）で
+/// 属性とリパースタグを引き、入口と同じ [`is_unrotatable_link`] で決める——重複除去などの
+/// 透過的なタグは普通のファイルとして回す（PR#2741 レビュー P2）。
 fn is_link(path: &Path) -> Result<bool, AppError> {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    let meta = std::fs::symlink_metadata(path).map_err(AppError::from_io)?;
-    Ok(meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    let item = crate::infrastructure::local_filesystem::query::get_item(path)?;
+    Ok(is_unrotatable_link(&item))
 }
 
 /// `path` を `bytes` で置き換える。一時ファイルは同じフォルダーに作る（`ReplaceFileW` は同じ

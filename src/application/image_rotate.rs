@@ -25,6 +25,7 @@
 //! 見ている絵が頼んだ向きに回る（[`QuarterTurn::under_orientation`]）。
 
 use crate::domain::error::AppError;
+use crate::domain::file_system::{FileItem, FileType};
 use std::path::Path;
 
 /// 四半回転の向き。
@@ -102,6 +103,18 @@ pub fn is_rotatable_image_name(name: &str) -> bool {
                 .iter()
                 .any(|s| s.eq_ignore_ascii_case(e))
         })
+}
+
+/// 回さずに断るリンクか。シンボリックリンクと、中身を透過的に読めない（不透明な）リパース
+/// ポイントだけ（[`FileItem::is_opaque_reparse_point`]）。
+///
+/// 書き戻しの `ReplaceFileW` はリンクそのものを通常のファイルへ置き換えるので、リンクは回さない。
+/// ただし重複除去（`0x80000013`）・WOF・Cloud Files のように担当フィルターが実体として見せる
+/// タグは普通のファイルとして回す——リパース属性だけで断ると、重複除去ボリュームや SMB 共有の
+/// JPEG が回せなくなる（PR#2741 レビュー P2）。コマンドの入口（選択の判定）と回転器（実行時の
+/// 判定）が同じこの 1 つで決める。
+pub fn is_unrotatable_link(item: &FileItem) -> bool {
+    item.file_type == FileType::Symlink || item.is_opaque_reparse_point()
 }
 
 /// WIC が「フレーム」として見せない付随の画像を持つか。持つなら回さない（[`RotateResult::Unsupported`]）。
@@ -406,6 +419,39 @@ mod tests {
             chunk(b"IEND", &[]),
         ])));
         assert!(!carries_extra_images(b"BM not checked"));
+    }
+
+    /// 落ちる条件: 透過的なタグ（重複除去・Cloud Files）までリンクとして断る／シンボリック
+    /// リンク・名前代理・タグ不明のリパースを通す。
+    #[test]
+    fn only_symlinks_and_opaque_reparse_points_are_unrotatable() {
+        const REPARSE: u32 = 0x400;
+        let item = |kind: FileType, attrs: u32, tag: u32| {
+            FileItem::new("a.jpg".into(), "a.jpg".into(), kind, 0, None, attrs)
+                .with_reparse_tag(tag)
+        };
+        assert!(!is_unrotatable_link(&item(FileType::File, 0x20, 0)));
+        assert!(!is_unrotatable_link(&item(
+            FileType::File,
+            REPARSE,
+            0x8000_0013
+        )));
+        assert!(!is_unrotatable_link(&item(
+            FileType::File,
+            REPARSE,
+            0x9000_601A
+        )));
+        assert!(is_unrotatable_link(&item(
+            FileType::Symlink,
+            REPARSE,
+            0xA000_000C
+        )));
+        assert!(is_unrotatable_link(&item(
+            FileType::File,
+            REPARSE,
+            0xA000_0003
+        )));
+        assert!(is_unrotatable_link(&item(FileType::File, REPARSE, 0)));
     }
 
     #[test]
