@@ -159,6 +159,9 @@ define_menu_ids! {
     /// ツリーを絞り込む入力へ入る（#1447）。ツリーにフォーカスがあるときの `/` と同じ
     /// ツリー絞り込みモード（`OmnibarMode::TreeFilter`）へ入る。ツリーの余白メニューにも並べる。
     IDM_TREE_FILTER;
+    /// ツリー選択のロックをトグルする（#1898）。ロック中は選択が動いてもペインは移動せず、
+    /// Enter で選択ノードへ移動する。セッション限り。ツリーの余白メニューにも並べる。
+    IDM_TREE_LOCK;
     /// ツールバー（コマンドバー #677）の表示・非表示をトグルする（#1505）。隠すのは
     /// ヘッダー帯の下段だけで、アドレスバー行は残る。`window.show_toolbar` へ永続化する。
     IDM_VIEW_TOOLBAR;
@@ -1489,6 +1492,11 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_VIEW_SINGLE_PANE),
             MenuNode::Item(IDM_VIEW_DUAL_PANE),
             MenuNode::Item(IDM_VIEW_TREE),
+            // ツリー選択のロック（#1898）。ツリーの話なので［フォルダーツリー］の直下に置く。
+            // チェック状態は `WM_INITMENUPOPUP` でメニューバーにしか当たらない
+            // （`checkable_commands_are_listed_in_the_menubar`）ので、余白メニューだけでは
+            // 足りない。ツリーが行で埋まって余白が無いときの入口にもなる。
+            MenuNode::Item(IDM_TREE_LOCK),
             // 画面部品の表示（#1505）。ツリーと同じ「窓の部品を出す/しまう」なので隣へ置き、
             // この 3 つで 1 かたまりにする（次の帯からは表示モードの話になる）。
             MenuNode::Item(IDM_VIEW_TOOLBAR),
@@ -2206,7 +2214,7 @@ mod tests {
                         (key, label_of(key))
                     })
                     .collect();
-            assert_eq!(tree_blank.len(), 4, "ツリー余白メニューの項目数");
+            assert_eq!(tree_blank.len(), 5, "ツリー余白メニューの項目数");
             measured += collect_duplicates(
                 locale,
                 "ツリーの余白（コンテキスト）",

@@ -1930,6 +1930,10 @@ pub unsafe fn handle(
                 crate::presentation::windows::window_state::OmnibarController::dismiss_tree_filter_for_hidden_tree(
                     state, hwnd,
                 );
+                // ツリー選択のロックも外す（#1898）。
+                crate::presentation::windows::window_state::TreeController::release_lock_without_realign(
+                    state,
+                );
                 state.ui.layout_state.last_focused_pane =
                     crate::presentation::windows::window_state::FocusedPane::ListView;
             }

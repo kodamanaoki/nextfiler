@@ -1161,8 +1161,12 @@ impl OmnibarController {
         if focus_tree {
             Self::focus_tree_keeping_filter(state);
         }
-        // 絞り込み中は隠れていた現在地を、全ノード表示へ戻ったツリーで見せる。
-        TreeController::sync_tree_with_current_path(state, window);
+        // 絞り込み中は隠れていた現在地を、全ノード表示へ戻ったツリーで見せる。ただしツリー
+        // 選択のロック中（#1898）は揃えない——絞り込みで選んだノードがロックした選択で、
+        // 現在地へ戻すとそれを奪う。
+        if !TreeController::is_locked(state) {
+            TreeController::sync_tree_with_current_path(state, window);
+        }
         TreeController::submit_role_resolves_for_visible_tree_nodes(state);
         StatusUiController::update_status_bar(state);
     }
@@ -4193,6 +4197,59 @@ mod tests {
         OmnibarController::activate(&mut state, HWND::default());
         OmnibarController::dismiss_tree_filter_for_hidden_tree(&mut state, HWND::default());
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
+    }
+
+    /// ツリー選択のロック中（#1898）に絞り込みを抜けても、選択は現在地へ戻らない。
+    ///
+    /// **落ちる条件**: `deactivate_tree_filter_inner` のロック判定が無い（絞り込みで選んだ
+    /// ロックの選択を、抜けた拍子に現在地へ奪う）。対照としてロックしていなければ同じ操作で
+    /// 現在地 `C:\work` へ戻ることも見る。
+    #[test]
+    fn leaving_tree_filter_keeps_a_locked_selection() {
+        fn run(locked: bool) -> Option<usize> {
+            let (mut state, ab, _list_calls, _tree_calls) = tree_focused_state();
+            let roots = state.ui.tree_view_state.view.as_ref().unwrap().root_nodes();
+            for (&node, path) in roots.iter().zip([r"C:\work", r"D:\other"]) {
+                state
+                    .ui
+                    .tree_view_state
+                    .item_map
+                    .insert(node, VirtualPath::from_string(path));
+            }
+            let active = state.ui.pane_manager.active_pane_index();
+            let pane = &mut state.ui.pane_manager.panes[active];
+            let tab = pane.add_tab(VirtualPath::from_string(r"C:\work"));
+            pane.switch_tab(tab);
+            state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .unwrap()
+                .select_node(roots[1]);
+            state.ui.tree_view_state.locked = locked;
+            begin_tree_filter(&mut state, &ab);
+
+            OmnibarController::deactivate_tree_filter(&mut state, HWND::default());
+
+            assert!(!tree_filtered(&state));
+            let selected = state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .unwrap()
+                .selected_node();
+            assert!(selected == Some(roots[0]) || selected == Some(roots[1]));
+            selected.map(|s| roots.iter().position(|&r| r == s).unwrap())
+        }
+
+        assert_eq!(run(true), Some(1), "ロック中は D:\\other の選択が残るべき");
+        assert_eq!(
+            run(false),
+            Some(0),
+            "対照: ロックが無ければ現在地 C:\\work へ戻る"
+        );
     }
 
     /// `Enter` はモードも絞り込みも保ったままツリーへフォーカスだけを移す。

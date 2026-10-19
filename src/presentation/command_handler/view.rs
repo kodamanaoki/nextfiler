@@ -736,6 +736,10 @@ dispatch_commands! {
             crate::presentation::windows::window_state::OmnibarController::dismiss_tree_filter_for_hidden_tree(
                 state, window,
             );
+            // ツリー選択のロックも外す（#1898）。
+            crate::presentation::windows::window_state::TreeController::release_lock_without_realign(
+                state,
+            );
             state.ui.layout_state.last_focused_pane =
                 crate::presentation::windows::window_state::FocusedPane::ListView;
             LayoutController::restore_active_pane_focus(state);
@@ -772,6 +776,12 @@ dispatch_commands! {
         // （`activate_for_focus`）は通さず直接入る。
         use crate::presentation::windows::window_state::OmnibarController;
         OmnibarController::activate_tree_filter(state, window);
+    }
+
+    menu::IDM_TREE_LOCK => {
+        // ツリー選択のロックのトグル（#1898）。トーストとステータス更新はコントローラーが持つ。
+        use crate::presentation::windows::window_state::TreeController;
+        TreeController::toggle_lock(state, window);
     }
 
     // ツールバー / ステータスバーの表示切替（#1505）。状態を反転して

@@ -369,6 +369,9 @@ pub struct CommandContext {
     /// 継続的パス同期（ナビゲーション同期）がオン（`IDM_VIEW_NAV_SYNC`、#1432）。ウィンドウ全体の
     /// 状態で、セッション限り（config へ保存しない）。
     pub nav_sync_on: bool,
+    /// ツリー選択のロック中（`IDM_TREE_LOCK`、#1898）。ウィンドウ全体の状態で、セッション限り
+    /// （config へ保存しない）。余白メニューのチェック表示用。
+    pub tree_locked: bool,
     /// 常時非表示パターンを一時解除中（`IDM_VIEW_SUSPEND_GLOBAL_HIDE`、#1457）。ウィンドウ全体の
     /// 状態で、セッション限り（config へ保存しない）。
     pub global_hide_suspended: bool,
@@ -701,6 +704,10 @@ fn is_auto_update_paused(ctx: &CommandContext) -> bool {
 /// 継続的パス同期がオン（`IDM_VIEW_NAV_SYNC`、#1432）。
 fn is_nav_sync_on(ctx: &CommandContext) -> bool {
     ctx.nav_sync_on
+}
+/// ツリー選択のロック中（`IDM_TREE_LOCK`、#1898）。
+fn is_tree_locked(ctx: &CommandContext) -> bool {
+    ctx.tree_locked
 }
 /// 常時非表示パターンを一時解除中（`IDM_VIEW_SUSPEND_GLOBAL_HIDE`、#1457）。
 fn is_global_hide_suspended(ctx: &CommandContext) -> bool {
@@ -3637,6 +3644,21 @@ pub const COMMANDS: &[Command] = &[
         enabled: is_tree_visible,
         checked: None,
     },
+    // ツリー選択のロック（#1898）。余白メニューとコマンドパレットから届く。既定キーは持たない
+    // （#1379 の方針どおり空きキーも配らない）。
+    Command {
+        id: menu::IDM_TREE_LOCK,
+        name: "toggle-tree-lock",
+        name_key: "cmd-tree-lock",
+        menu_key: Some("menu-tree-lock"),
+        glyph: None,
+        aliases: &["tree-lock", "lock-tree"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: is_tree_visible,
+        checked: Some(is_tree_locked),
+    },
     Command {
         id: menu::IDM_VIEW_TOOLBAR,
         name: "toggle-toolbar",
@@ -5530,6 +5552,7 @@ mod tests {
             side_pane_open: true,
             auto_update_paused: true,
             nav_sync_on: true,
+            tree_locked: true,
             global_hide_suspended: true,
             filter_held: true,
             held_filter_scoped: true,
@@ -6658,6 +6681,7 @@ mod tests {
         }),
         (menu::IDM_VIEW_AUTO_UPDATE, |c| c.auto_update_paused = true),
         (menu::IDM_VIEW_NAV_SYNC, |c| c.nav_sync_on = true),
+        (menu::IDM_TREE_LOCK, |c| c.tree_locked = true),
         (menu::IDM_VIEW_SUSPEND_GLOBAL_HIDE, |c| {
             c.global_hide_suspended = true
         }),

@@ -606,6 +606,9 @@ impl MainWindowInitializer {
             state.ui.tree_view_state.view = Some(view);
             // モデルが作り直されると絞り込みが失われるので、ツリー絞り込み中なら掛け直す（#1447）。
             OmnibarController::reapply_tree_filter(state);
+            // 作り直しでロックした選択ノードは消えるので、ツリー選択のロックも外す（#1898）。
+            // 揃え直しは呼び出し側の `PanelHost::reload` が担う（ロック中だと素通りする）。
+            TreeController::release_lock_without_realign(state);
         }
     }
 
