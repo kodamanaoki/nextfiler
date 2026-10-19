@@ -5,7 +5,9 @@
 
 use super::super::*;
 use crate::application::batch_rename::{EntryStatus, RenamePlan, RenamePlanEntry};
-use crate::application::folder_sync::{SyncCopy, SyncDelete, SyncMode, SyncPlan, SyncScan};
+use crate::application::folder_sync::{
+    SyncCopy, SyncDelete, SyncDirection, SyncMode, SyncPlan, SyncScan,
+};
 use crate::application::operation_log::OperationSubjects;
 use crate::domain::file_system::RenameIntent;
 use crate::domain::virtual_path::VirtualPath;
@@ -170,6 +172,7 @@ fn sync_apply_declares_deletes_and_copies() {
     let job = SyncApplyJob {
         plan: SyncPlan {
             mode: SyncMode::Mirror,
+            options: Default::default(),
             deletes: vec![SyncDelete {
                 target: vp("C:\\dst\\gone.txt"),
                 relative: "gone.txt".to_string(),
@@ -182,6 +185,7 @@ fn sync_apply_declares_deletes_and_copies() {
                 is_dir: false,
                 size: 1,
                 overwrite: false,
+                direction: SyncDirection::ToTarget,
             }],
         },
         source_fs: fs.clone(),
@@ -219,6 +223,7 @@ fn sync_into_an_id_based_folder_keeps_the_folder_identity() {
     let job = SyncApplyJob {
         plan: SyncPlan {
             mode: SyncMode::Update,
+            options: Default::default(),
             deletes: Vec::new(),
             copies: vec![SyncCopy {
                 source: VirtualPath::from_physical(PathBuf::from("C:\\src\\new.txt")),
@@ -227,6 +232,7 @@ fn sync_into_an_id_based_folder_keeps_the_folder_identity() {
                 is_dir: false,
                 size: 1,
                 overwrite: false,
+                direction: SyncDirection::ToTarget,
             }],
         },
         source_fs: fs.clone(),
@@ -320,6 +326,7 @@ fn read_only_jobs_declare_nothing() {
         target_fs: fs.clone(),
         collected: Arc::new(Mutex::new(SyncScan::default())),
         timestamp_tolerance: Default::default(),
+        compare_content: false,
     };
     assert!(scan.log_subjects().is_none(), "SyncScanJob");
 
