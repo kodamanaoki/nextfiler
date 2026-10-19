@@ -344,7 +344,7 @@ menu-tree-reveal-current = 現在のフォルダーまで展開(&E)
 menu-tree-collapse-all = すべて折りたたむ(&C)
 menu-tree-collapse-others = 現在のフォルダー以外を折りたたむ(&O)
 menu-tree-filter = ツリーを絞り込む(&F)
-menu-tree-lock = ツリーをロック(&L)
+menu-tree-lock = ツリーをロック(&5)
 # アクセスキーは表示メニュー内で重複させない（#1666）。T / S / B は既に使われているので
 # 「toolbar」「status Bar」から残っている文字を採る（#1505）。
 menu-view-toolbar = ツールバー(&O)

@@ -344,7 +344,7 @@ menu-tree-reveal-current = Expand to Current Folder(&E)
 menu-tree-collapse-all = Collapse All(&C)
 menu-tree-collapse-others = Collapse All But Current Folder(&O)
 menu-tree-filter = Filter Tree(&F)
-menu-tree-lock = Lock Tree(&L)
+menu-tree-lock = Lock Tree(&5)
 # アクセスキーは表示メニュー内で重複させない（#1666）。T / S / B は既に使われているので
 # 「toolbar」「status Bar」から残っている文字を採る（#1505）。
 menu-view-toolbar = Toolbar(&O)
