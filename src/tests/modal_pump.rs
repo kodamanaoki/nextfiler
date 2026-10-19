@@ -210,6 +210,8 @@ fn cannot_pump(kind: &ModalDialogKind) -> Option<&'static str> {
         | K::ChecksumCreate { .. }
         | K::ChecksumVerify { .. }
         | K::TextConvert { .. }
+        // 画像の再エンコードの確認（#2016）も `show_confirm_dialog` 越し。
+        | K::ImageReencodeConfirm { .. }
         // ファイル一括作成（#2678）も `DialogService` 越し。
         | K::BulkCreateFiles { .. }
         | K::FolderCompare

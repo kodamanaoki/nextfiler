@@ -868,6 +868,12 @@ define_menu_ids! {
     /// 書き換える（元は `.bak` に退避）。既定キーは持たない。
     IDM_TOOLS_CONVERT_TEXT;
 
+    /// 画像ファイルそのものを左（反時計回り）/ 右（時計回り）へ回す（#2016）。選択した
+    /// JPEG・PNG・BMP の画素を回して書き戻す（JPEG は無劣化で回せるときだけ黙って回す）。
+    /// プレビュー内の表示だけの回転（`IDM_PREVIEW_ROTATE_*`, #1488）とは別物。既定キーは持たない。
+    IDM_TOOLS_ROTATE_IMAGE_LEFT;
+    IDM_TOOLS_ROTATE_IMAGE_RIGHT;
+
     /// 似た名前のフォルダーへの自動仕分けコピー / 移動（#1368）。選択項目を名前の類似度で
     /// このフォルダー / 反対側ペインのサブフォルダーへ振り分ける。既定キーは持たない。
     IDM_TOOLS_SORT_SIMILAR;
@@ -1573,6 +1579,9 @@ const MENUBAR: &[MenuSection] = &[
             // 文字コード・改行コードの変換（#1369）。選んだファイルの中身を書き換える道具で、
             // チェックサムと同じ「選択ファイルを対象にするダイアログ起動」の帯に置く。
             MenuNode::Item(IDM_TOOLS_CONVERT_TEXT),
+            // 画像の回転（#2016）。文字コード変換と同じ「選んだファイルの中身を書き換える道具」。
+            MenuNode::Item(IDM_TOOLS_ROTATE_IMAGE_LEFT),
+            MenuNode::Item(IDM_TOOLS_ROTATE_IMAGE_RIGHT),
             // 似た名前のフォルダーへの仕分け（#1368）。選択項目を対象にするダイアログ起動の帯に置く。
             MenuNode::Item(IDM_TOOLS_SORT_SIMILAR),
             MenuNode::Item(IDM_TOOLS_EXTERNAL_DIFF),

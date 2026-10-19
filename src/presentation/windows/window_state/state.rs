@@ -426,6 +426,10 @@ pub struct UIState {
     /// （`op_type = CONVERT_TEXT`）でこのエントリを引き、変換した件数をトーストに出す。
     pub pending_convert_text:
         HashMap<JobId, crate::presentation::windows::window_state::PendingConvertText>,
+    /// 実行中の画像回転ジョブ（#2016）ごとの結果の受け皿。完了通知（`op_type = ROTATE_IMAGES`）で
+    /// このエントリを引き、件数のトーストと再エンコードの確認を出す。
+    pub pending_rotate_images:
+        HashMap<JobId, crate::presentation::windows::window_state::PendingRotateImages>,
     /// 実行中のコピー / 移動ジョブ（#1904）ごとの、投入した項目列と宛先。完了通知が
     /// 運ばれなかった項目を載せてきたら、このエントリを引いて一覧ダイアログを出し、
     /// 選ばれたぶんを再投入する。**完了通知は「どこへ向かう転送だったか」を運ばない**ので、

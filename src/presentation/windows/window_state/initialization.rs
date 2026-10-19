@@ -380,6 +380,7 @@ impl WindowState {
             pending_verify_checksum: Default::default(),
             pending_analyze_text: Default::default(),
             pending_convert_text: Default::default(),
+            pending_rotate_images: Default::default(),
             pending_transfer_report: Default::default(),
             archive_prompt: Default::default(),
             folder_size: None,

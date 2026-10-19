@@ -251,6 +251,7 @@ mod tests {
             op::VERIFY_CHECKSUMS,
             op::ANALYZE_TEXT,
             op::CONVERT_TEXT,
+            op::ROTATE_IMAGES,
             op::DISCARD_VIRTUAL_TRASH,
             op::FIND_DUPLICATES,
             op::SYNC_SCAN,

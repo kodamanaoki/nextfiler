@@ -1359,6 +1359,14 @@ pub enum ModalDialogKind {
             crate::presentation::windows::window_state::checksum_controller::PendingVerifyChecksum,
         >,
     },
+    /// 画像の回転（#2016）で、無劣化では回せなかった JPEG を再エンコードして回すかの確認。
+    ///
+    /// 対象は 1 本目のジョブが確定させたもの。配送先は訊いて投げるだけ。
+    ImageReencodeConfirm {
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        items: Vec<crate::application::job_manager::RotateTarget>,
+        turn: crate::application::image_rotate::QuarterTurn,
+    },
     /// テキストの文字コード・改行コード変換（#1369）。判定結果のダイアログ → 変換の投入。
     TextConvert {
         pending: Box<

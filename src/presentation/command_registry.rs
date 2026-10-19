@@ -2105,6 +2105,36 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_target,
         checked: None,
     },
+    // 画像ファイルそのものの回転（#2016）。既定キーは持たない（#1379 の方針）。場所の可否
+    // （ローカル以外・書庫・検索結果）と対象外の形式は実行時にトーストで断る。名前に
+    // `image` を入れるのは、プレビュー内の表示だけの回転（`preview-rotate-*`、別名
+    // `rotate-left` / `rotate-right`）と取り違えないため。
+    Command {
+        id: menu::IDM_TOOLS_ROTATE_IMAGE_LEFT,
+        name: "rotate-image-left",
+        name_key: "cmd-rotate-image-left",
+        menu_key: Some("menu-rotate-image-left"),
+        glyph: None,
+        aliases: &["rotate-file-left"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_TOOLS_ROTATE_IMAGE_RIGHT,
+        name: "rotate-image-right",
+        name_key: "cmd-rotate-image-right",
+        menu_key: Some("menu-rotate-image-right"),
+        glyph: None,
+        aliases: &["rotate-file-right"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
     // 似た名前のフォルダーへの自動仕分けコピー / 移動（#1368）。既定キーは持たない（#1379 の方針）。
     // 場所の可否（検索結果などの合成ビュー・ツリー側のフォーカス）は実行時にトーストで断る。
     Command {

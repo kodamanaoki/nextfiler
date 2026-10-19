@@ -377,6 +377,27 @@ pub enum AppError {
         mixed: bool,
     },
 
+    /// 画像回転の部分失敗（#2016）。`names` / `cause` / `mixed` の意味と、モーダルである
+    /// 理由は [`AppError::AttributesNotChanged`] と同じ。
+    #[error("Images were not rotated: {names} (cause: {cause})")]
+    ImageNotRotated {
+        names: String,
+        cause: std::sync::Arc<AppError>,
+        mixed: bool,
+    },
+
+    /// 画像を回せなかった（#2016）。WIC が読めない・書けない（壊れた画像・中身と拡張子の
+    /// 食い違いなど）か、置き換えの段階で他のプログラムが使用中だった。元のファイルは変わらない。
+    #[error("Could not rotate the image: {0}")]
+    ImageRotateFailed(String),
+
+    /// 回そうとした画像がリンク（シンボリックリンク・不透明なリパースポイント）だった（#2016）。
+    /// 書き戻しの `ReplaceFileW` はリンクそのものを通常のファイルへ置き換えてしまうので、触らずに
+    /// 断る。選択時の判定（コマンドの入口）を通らない Undo / Redo・再エンコードの確認からの
+    /// 頼み直しもここで止まる。
+    #[error("Links cannot be rotated: {0}")]
+    ImageRotateLink(String),
+
     /// 暗号化の解除（`DecryptFileW`）がアクセス拒否で失敗した（#2668）。他ユーザーが暗号化した
     /// 項目では EFS の鍵（証明書）が無いので、管理者として実行しても解除できない。
     /// [`AppError::WriteAccessDenied`] の昇格案内は誤誘導になるため分ける。ACL による書き込み
@@ -996,6 +1017,10 @@ impl AppError {
             AppError::TextFileTooLarge { .. } => "error-text-file-too-large",
             AppError::TextNotConverted { mixed: false, .. } => "error-text-not-converted",
             AppError::TextNotConverted { mixed: true, .. } => "error-text-not-converted-mixed",
+            AppError::ImageNotRotated { mixed: false, .. } => "error-image-not-rotated",
+            AppError::ImageNotRotated { mixed: true, .. } => "error-image-not-rotated-mixed",
+            AppError::ImageRotateFailed(_) => "error-image-rotate-failed",
+            AppError::ImageRotateLink(_) => "error-image-rotate-link",
             AppError::DecryptKeyUnavailable => "error-decrypt-key-unavailable",
             AppError::AclNotAdjusted(_) => "error-acl-not-adjusted",
             AppError::UnaddressableDestination(_) => "error-unaddressable-destination",
@@ -1196,6 +1221,14 @@ impl AppError {
                     ("cause", cause.as_detail()),
                 ]
             }
+            AppError::ImageNotRotated { names, cause, .. } => {
+                vec![
+                    ("names", names.clone().into()),
+                    ("cause", cause.as_detail()),
+                ]
+            }
+            AppError::ImageRotateFailed(name) => vec![("name", name.clone().into())],
+            AppError::ImageRotateLink(name) => vec![("name", name.clone().into())],
             AppError::DecryptKeyUnavailable => vec![],
             AppError::AclNotAdjusted(names) => vec![("names", names.clone().into())],
             AppError::UnaddressableDestination(name) => vec![("name", name.clone().into())],
@@ -1794,6 +1827,28 @@ mod tests {
             ]
         );
         assert_eq!(make(true).message_key(), "error-text-not-converted-mixed");
+        assert_eq!(plain.severity(), ErrorSeverity::Blocking);
+        assert_eq!(make(true).severity(), ErrorSeverity::Blocking);
+    }
+
+    /// 画像回転の部分失敗（#2016）。形は `TextNotConverted` と同じ。
+    #[test]
+    fn image_not_rotated_carries_cause_and_switches_key_on_mixed() {
+        let make = |mixed| AppError::ImageNotRotated {
+            names: "b.jpg".into(),
+            cause: std::sync::Arc::new(AppError::Unsupported),
+            mixed,
+        };
+        let plain = make(false);
+        assert_eq!(plain.message_key(), "error-image-not-rotated");
+        assert_eq!(
+            plain.message_args(),
+            vec![
+                ("names", "b.jpg".into()),
+                ("cause", AppError::Unsupported.as_detail()),
+            ]
+        );
+        assert_eq!(make(true).message_key(), "error-image-not-rotated-mixed");
         assert_eq!(plain.severity(), ErrorSeverity::Blocking);
         assert_eq!(make(true).severity(), ErrorSeverity::Blocking);
     }

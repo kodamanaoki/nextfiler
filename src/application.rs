@@ -19,6 +19,7 @@ pub mod folder_sync;
 pub mod history_manager;
 pub mod home_model;
 pub mod icon_tuning;
+pub mod image_rotate;
 pub mod incremental_matcher;
 pub mod item_condition;
 pub mod item_model;

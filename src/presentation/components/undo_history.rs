@@ -105,6 +105,9 @@ fn target_text(record: &OperationRecord, labels: &UndoHistoryLabels<'_>) -> Stri
         OperationRecord::UpdateTimestamps { items, .. } => {
             items.iter().map(|i| i.name.clone()).collect()
         }
+        OperationRecord::RotateImages { items, .. } => {
+            items.iter().map(|p| file_name_of(p)).collect()
+        }
         OperationRecord::Opaque { .. } => Vec::new(),
     };
     names_text(names, labels)

@@ -20,6 +20,7 @@ mod checksum_jobs;
 mod diff_fetch;
 mod edit_write_back;
 mod flatten_descend;
+mod image_rotate_jobs;
 mod jobs;
 pub(crate) use jobs::create_dirs_entry_key;
 mod scheduler;
@@ -29,6 +30,7 @@ mod virtual_trash_jobs;
 pub use checksum_jobs::{CreateChecksumJob, VerifyChecksumJob};
 pub use diff_fetch::{DiffFetchJob, DiffFetchTarget, FetchPurpose};
 pub use edit_write_back::EditWriteBackJob;
+pub use image_rotate_jobs::{RotateImagesJob, RotateImagesOutcome, RotateTarget};
 pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, ContentCompareJob,
     CopyDirTreeJob, CopyDirTreeOutcome, CopyJob, CreateDirJob, CreateDirsJob, CreateDirsOutcome,
@@ -265,6 +267,9 @@ pub mod file_op {
         /// テキストファイルの文字コード・改行コードを変換して書き換えるジョブ（#1369）。サイズと
         /// 更新日時が変わり、`.bak` が増えうるので再列挙する（`Generic`）。
         CONVERT_TEXT => Generic;
+        /// 画像ファイルを回して書き戻すジョブ（#2016）。画素を書き換え、寸法・サイズ・更新日時が
+        /// 変わるので再列挙する（`Generic`）。
+        ROTATE_IMAGES => Generic;
         /// 仮想ごみ箱（#1434）の退避を完全に削除する（#2714 の復元画面）。退避フォルダーは
         /// 利用者の実体ではないので取り消し履歴に積まない。退避フォルダーを一覧で開いている
         /// こともあるので再列挙する（`Generic`）。
@@ -2319,6 +2324,30 @@ impl JobManager {
             target,
             eol,
             keep_backup,
+            outcome,
+        })))
+    }
+
+    /// 画像ファイルの回転（実ファイルの書き換え）を投入する（#2016）。
+    ///
+    /// 前向き・再エンコードの確認後の頼み直し・Undo/Redo のすべてがこの 1 本を通る。対象が空なら
+    /// ジョブを起こさず `None`。結果は、エラーで終わっても途中経過まで `outcome` に入る。
+    pub fn request_rotate_images(
+        &self,
+        items: Vec<RotateTarget>,
+        turn: crate::application::image_rotate::QuarterTurn,
+        mode: crate::application::image_rotate::RotateMode,
+        rotator: Arc<dyn crate::application::image_rotate::ImageRotator>,
+        outcome: Arc<std::sync::Mutex<RotateImagesOutcome>>,
+    ) -> Option<JobId> {
+        if items.is_empty() {
+            return None;
+        }
+        Some(self.submit(Box::new(RotateImagesJob {
+            items,
+            turn,
+            mode,
+            rotator,
             outcome,
         })))
     }

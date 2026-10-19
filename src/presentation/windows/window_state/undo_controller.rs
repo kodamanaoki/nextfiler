@@ -339,6 +339,17 @@ pub enum OperationRecord {
         fs: Arc<dyn FileSystem>,
         items: Vec<TimestampChangeItem>,
     },
+    /// 画像ファイルの回転（#2016）。**1 回の回転操作 = 1 操作**で、`items` は実際に無劣化で回せた
+    /// ファイルだけ（ジョブの実績から確定する）。Undo = 同じ項目を `turn` の逆向きへ回す。
+    /// Redo = `turn` の向きへ回し直す。どちらも無劣化だけで回す——無劣化の回転の逆は無劣化
+    /// （右回転は高さ、左回転は幅が MCU の倍数という条件が、回した後の寸法でちょうど入れ替わる）
+    /// なので、元の画素へ戻る。再エンコードで回した分は画質が戻らないので、ここには載せない
+    /// （`Opaque` として記録だけ積む）。
+    RotateImages {
+        fs: Arc<dyn FileSystem>,
+        items: Vec<PathBuf>,
+        turn: crate::application::image_rotate::QuarterTurn,
+    },
     /// 記録のみ（現状 Undo 不可）。種別は `op_type` で保持し将来の reverse 実装で拡張する。
     Opaque { op_type: usize },
 }
@@ -411,6 +422,11 @@ impl OperationRecord {
             // 黙った no-op にはならない。ビット集合に「空」を表す値が無いのは、逆に言えば
             // 欠測を書き戻す形が作れないということ。
             OperationRecord::SetAttributes { items, .. } => !items.is_empty(),
+            // 画像の回転（#2016）は回し直すだけで削除を伴わないが、書き戻しは実ファイルへの
+            // `ReplaceFileW` なのでローカル FS 限定（前向きと同じ）。実績が空なら不可。
+            OperationRecord::RotateImages { fs, items, .. } => {
+                !items.is_empty() && fs.as_shell_actionable().is_some()
+            }
             // タイムスタンプは旧値が欠けうる（[`TimestampChangeItem::old_covers_changes`]）ので、
             // **全項目**が変更した種別の旧値を持つときだけ可逆とする（#1621）。1 件でも欠けたら
             // 操作ごと Undo 不可＝`Z` は「取り消せません」と返す。欠けた項目だけ落として部分的に
@@ -1008,6 +1024,16 @@ fn build_bulk_change_record(
                 None
             } else {
                 Some(OperationRecord::UpdateTimestamps { fs, items })
+            }
+        }
+        // 画像の回転（#2016）: 実際に回せたファイルだけ（無劣化で回せず触らなかった・対象外の
+        // 形式・失敗は実績に載らない）。
+        OperationRecord::RotateImages { fs, items, turn } => {
+            let items: Vec<PathBuf> = items.into_iter().filter(|p| applied.contains(p)).collect();
+            if items.is_empty() {
+                None
+            } else {
+                Some(OperationRecord::RotateImages { fs, items, turn })
             }
         }
         // 投入側で一括変更レコードと対にしているため他種別は来ない。念のため素通しする。
@@ -2182,6 +2208,13 @@ fn split_history_outcome(
     {
         return split_trash_delete_redo(entry, info);
     }
+    // 画像の回転（#2016）の Undo / Redo も**成功でも分ける**——無劣化で回せなかった項目
+    // （`NeedsReencode`）と対象外の形式（`Unsupported`）は失敗に数えないので、外部でファイルが
+    // 変わって回らなかった項目があってもジョブは成功で返る。全体を向こうへ移すと、回っていない
+    // 項目が「回した」記録に載り、次の Redo / Undo が元と違う向きを作る。済みは実績の `(p, p)`。
+    if let (OperationRecord::RotateImages { .. }, Some(info)) = (&entry.record, info) {
+        return split_bulk_change(entry, info);
+    }
     if success {
         return HistoryOutcome::Whole;
     }
@@ -2311,6 +2344,10 @@ fn split_bulk_change(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOu
             .iter()
             .map(|i| applied.contains(i.path.as_path()))
             .collect(),
+        OperationRecord::RotateImages { items, .. } => items
+            .iter()
+            .map(|p| applied.contains(p.as_path()))
+            .collect(),
         _ => return HistoryOutcome::Unchanged,
     };
     if let Some(outcome) = whole_or_unchanged(&is_done) {
@@ -2330,6 +2367,15 @@ fn split_bulk_change(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOu
             let part = |items| OperationRecord::UpdateTimestamps {
                 fs: fs.clone(),
                 items,
+            };
+            (part(done), part(rest))
+        }
+        OperationRecord::RotateImages { fs, items, turn } => {
+            let (done, rest) = partition_by(items, &is_done);
+            let part = |items| OperationRecord::RotateImages {
+                fs: fs.clone(),
+                items,
+                turn: *turn,
             };
             (part(done), part(rest))
         }
@@ -3753,6 +3799,8 @@ fn target_paths(
         (OperationRecord::UpdateTimestamps { fs, items }, _) => {
             Some((fs, items.iter().map(|i| i.path.clone()).collect()))
         }
+        // 画像の回転（#2016）: Undo/Redo とも回したファイルがその場に在ることが条件。
+        (OperationRecord::RotateImages { fs, items, .. }, _) => Some((fs, items.clone())),
         (OperationRecord::Opaque { .. }, _) => None,
     }
 }
@@ -4785,6 +4833,10 @@ impl UndoController {
                 // テキストの文字コード変換（#1369）も記録だけ。戻す手段は `.bak` で、逆操作は
                 // 持たない（`.bak` を残さない選択もでき、書き戻す元が保証されない）。
                 | op::CONVERT_TEXT
+                // 画像の回転（#2016）でここへ来るのは**再エンコードで回した 2 本目だけ**。無劣化の
+                // 前向き・Undo・Redo は pending 文脈を持ち `apply_completion` が消費するので二重記録に
+                // ならない。再エンコードは画質が戻らないので逆操作を持たせず、記録だけ積む。
+                | op::ROTATE_IMAGES
                 // 削除でここへ来るのは**恒久削除（#862）だけ**（#1758）。通常削除・Undo/Redo
                 // 由来の削除・仮想 move の元削除（#597）はいずれも pending 文脈を持ち
                 // `apply_completion` が消費するので、ここまで来ない＝二重記録にならない。
@@ -5041,6 +5093,10 @@ impl UndoController {
                 let names = items.iter().map(|i| i.name.clone()).collect();
                 jm.request_update_timestamps(entries, names, fs.clone(), hwnd)
             }
+            // 画像の回転の Undo: 回したファイルを逆向きへ無劣化で回す（#2016）。
+            OperationRecord::RotateImages { items, turn, .. } => {
+                Self::request_rotate(jm, items, turn.inverse())
+            }
             OperationRecord::Opaque { .. } => None,
         });
         // 上書きして作ったリンクは Undo で消さない。黙って一部だけ戻さず件数を知らせる（#2380）。
@@ -5251,6 +5307,10 @@ impl UndoController {
                 let names = items.iter().map(|i| i.name.clone()).collect();
                 jm.request_update_timestamps(entries, names, fs.clone(), hwnd)
             }
+            // 画像の回転の Redo: 同じ向きへ無劣化で回し直す（#2016）。
+            OperationRecord::RotateImages { items, turn, .. } => {
+                Self::request_rotate(jm, items, *turn)
+            }
             OperationRecord::Opaque { .. } => None,
         });
         Self::finish_submit(
@@ -5259,6 +5319,34 @@ impl UndoController {
             JobHistoryContext::Redo(entry),
             OpLabel::new(crate::fl!("progress-operation-redo")),
         );
+    }
+
+    /// 画像の回転の Undo / Redo を投げる（#2016）。無劣化だけで回す——記録に載るのは無劣化で
+    /// 回せた項目だけで、その逆と回し直しも無劣化で回る。結果の受け皿は読まない（済み／未済は
+    /// 実績の `(p, p)` から `split_bulk_change` が分ける）。
+    fn request_rotate(
+        jm: &crate::application::job_manager::JobManager,
+        items: &[PathBuf],
+        turn: crate::application::image_rotate::QuarterTurn,
+    ) -> Option<JobId> {
+        use crate::application::job_manager::{RotateImagesOutcome, RotateTarget};
+        let targets = items
+            .iter()
+            .map(|p| RotateTarget {
+                path: p.clone(),
+                name: p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string()),
+            })
+            .collect();
+        jm.request_rotate_images(
+            targets,
+            turn,
+            crate::application::image_rotate::RotateMode::LosslessOnly,
+            Arc::new(crate::infrastructure::image_rotate::WicImageRotator),
+            Arc::new(std::sync::Mutex::new(RotateImagesOutcome::default())),
+        )
     }
 
     /// JobManager を借用してジョブ投入クロージャを実行する。未設定なら `None`。
@@ -7274,6 +7362,8 @@ mod tests {
         // 積まないと直後の `Z` が一つ前の無関係な操作を取り消す。検証は何も変えない。
         assert!(UndoController::is_recordable_mutation(op::CREATE_CHECKSUM));
         assert!(UndoController::is_recordable_mutation(op::CONVERT_TEXT));
+        // 画像の回転（#2016）は再エンコードの 2 本目だけが文脈なしで来る（記録だけ）。
+        assert!(UndoController::is_recordable_mutation(op::ROTATE_IMAGES));
         assert!(!UndoController::is_recordable_mutation(
             op::VERIFY_CHECKSUMS
         ));
@@ -14469,6 +14559,7 @@ mod tests {
             OperationRecord::UpdateTimestamps { items, .. } => {
                 items.iter().map(|i| i.path.clone()).collect()
             }
+            OperationRecord::RotateImages { items, .. } => items.clone(),
             _ => panic!("一括変更の記録ではない"),
         }
     }
@@ -14491,7 +14582,99 @@ mod tests {
                 items: paths.iter().map(|p| attr_item(p, 0, 1)).collect(),
             },
             ts_record(paths.iter().map(|p| ts_item(p, old, new)).collect()),
+            // 画像の回転（#2016）も同じ「適用できたパスの (p, p)」で分ける。
+            OperationRecord::RotateImages {
+                fs: Arc::new(MockFileSystem::new(vec![])),
+                items: paths.iter().map(PathBuf::from).collect(),
+                turn: crate::application::image_rotate::QuarterTurn::Clockwise,
+            },
         ]
+    }
+
+    /// 画像の回転（#2016）の前向き: 回せた分だけに絞り、向きはそのまま持つ。1 件も回せなければ
+    /// 積まない。落ちる条件: 無劣化で回せず触らなかった項目まで Undo で逆へ回す／向きを落とす。
+    #[test]
+    fn rotate_images_records_only_rotated_items_with_the_turn() {
+        use crate::application::image_rotate::QuarterTurn;
+        let rec = OperationRecord::RotateImages {
+            fs: local_fs(),
+            items: vec![PathBuf::from("C:\\a.jpg"), PathBuf::from("C:\\b.jpg")],
+            turn: QuarterTurn::CounterClockwise,
+        };
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(2016);
+        s.pending
+            .insert(id, JobHistoryContext::ForwardBulkChange(rec.clone()));
+        s.apply_completion(id, true, Some(applied_info(&["C:\\b.jpg"])), Vec::new());
+        match s.undo_stack.last().map(|e| &e.record) {
+            Some(OperationRecord::RotateImages { items, turn, .. }) => {
+                assert_eq!(items, &vec![PathBuf::from("C:\\b.jpg")]);
+                assert_eq!(*turn, QuarterTurn::CounterClockwise);
+            }
+            _ => panic!("回転の記録が積まれていない"),
+        }
+        assert!(s.undo_stack[0].is_undoable());
+
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(2017);
+        s.pending
+            .insert(id, JobHistoryContext::ForwardBulkChange(rec));
+        s.apply_completion(id, true, Some(applied_info(&[])), Vec::new());
+        assert!(s.undo_stack.is_empty(), "1 件も回せなければ積まない");
+    }
+
+    /// 回転の Undo / Redo は**成功で返っても**実績で分ける（セルフレビュー M1）。外部で向きの
+    /// タグや形式が変わって回らなかった項目は失敗に数えられず、全体を移すと回っていない項目が
+    /// 向こうの記録に載る。落ちる条件: 成功のときに `Whole` を返す。
+    #[test]
+    fn rotate_images_undo_redo_splits_even_on_success() {
+        use crate::application::image_rotate::QuarterTurn;
+        let entry = HistoryEntry::from(OperationRecord::RotateImages {
+            fs: local_fs(),
+            items: vec![PathBuf::from("C:\\a.jpg"), PathBuf::from("C:\\b.jpg")],
+            turn: QuarterTurn::Clockwise,
+        });
+        let info = applied_info(&["C:\\a.jpg"]);
+        for undo in [true, false] {
+            let HistoryOutcome::Partial { done, rest } =
+                split_history_outcome(&entry, undo, true, Some(&info))
+            else {
+                panic!("成功でも実績で分ける（undo = {undo}）");
+            };
+            assert_eq!(
+                bulk_change_paths(&done.record),
+                vec![PathBuf::from("C:\\a.jpg")]
+            );
+            assert_eq!(
+                bulk_change_paths(&rest.record),
+                vec![PathBuf::from("C:\\b.jpg")]
+            );
+        }
+        let all = applied_info(&["C:\\a.jpg", "C:\\b.jpg"]);
+        assert!(matches!(
+            split_history_outcome(&entry, true, true, Some(&all)),
+            HistoryOutcome::Whole
+        ));
+    }
+
+    /// 書き戻しは実ファイルへの `ReplaceFileW` なので、ローカル FS の記録だけが可逆。
+    #[test]
+    fn rotate_images_undoable_only_locally_and_when_nonempty() {
+        use crate::application::image_rotate::QuarterTurn;
+        let rec = |fs, items: Vec<PathBuf>| OperationRecord::RotateImages {
+            fs,
+            items,
+            turn: QuarterTurn::Clockwise,
+        };
+        assert!(rec(local_fs(), vec![PathBuf::from("C:\\a.jpg")]).is_undoable());
+        assert!(!rec(local_fs(), vec![]).is_undoable());
+        assert!(
+            !rec(
+                Arc::new(MockFileSystem::new(vec![])),
+                vec![PathBuf::from("C:\\a.jpg")]
+            )
+            .is_undoable()
+        );
     }
 
     #[test]
