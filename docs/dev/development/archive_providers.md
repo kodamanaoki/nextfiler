@@ -670,6 +670,18 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   (3) 暗号化ヘッダー（RAR4 `MHD_PASSWORD`、RAR5 の暗号化ヘッダー）と、先頭に signature が無い
   ファイル（SFX 前置を含む）は判定しない。RAR5 の fixture `tests/fixtures/rar5_single.rar` は
   `unrar` 0.5.8 クレート同梱 `data/solid.rar` の複製（1 エントリ・solid）。
+- **一括読み `read_entries_bounded` は書庫を 1 パスで走査する（#2640）**: 要るエントリは `read`、
+  それ以外は `skip`。libunrar はソリッド書庫の `RAR_SKIP` を出力なしの展開で処理する（vendor の
+  `dll.cpp` `ProcessFile`。非ソリッドはシークだけ）ので、既定実装（1 件ずつ）だと読むたびに先頭から
+  展開し直して O(N²) になる。**上限は 1 件読みと同じ**——申告展開サイズが `limit` を超えるエントリは
+  `read` せず `ArchiveEntryTooLarge` を届けて `skip` する（ソリッドの `skip` は展開するが出力を溜めない）。
+  失敗の規則は 7z に揃える: 開けない・ヘッダー・鍵・I/O・取り消し・`skip` の失敗は未着の全添字へ。
+  **1 エントリの本文の破損（`ArchiveError`）だけはその要求に閉じ、書庫を開き直して残りを続ける**
+  ——クレートの `read` は失敗するとカーソルごと消費するので、同じ走査は続けられない。開き直しは毎回
+  少なくとも 1 件を決着させるので回数は要求件数で抑えられ、ソリッドで壊れたエントリより後ろは開き直した
+  走査の `skip` がその破損で失敗して全件へ届く。走査を終えて残った要求は `ensure_not_truncated` を
+  通してから「見つからない」にする。錠（`UNRAR`）は 1 パスの間ずっと持ち、**`on_entry` も錠の中で
+  呼ぶ**——コールバックから rar の操作へ再入するとデッドロックするので、届いた値は控えるだけにする。
 
 ### SevenZArchiveProvider
 
@@ -1051,8 +1063,8 @@ impl ArchiveProvider for XarArchiveProvider {
 復号し直すと N 件で O(N²) になる（#1445 の実測で可視 34 件に 93 秒）。各添字にちょうど 1 回届けるのが
 契約。書庫全体の失敗（開けない・読み口の失敗・取り消し）は未着の全添字へ同じ分類で届けるが、
 1 ブロックの破損はそのブロックの要求にだけ届けて次のブロックへ進む（非ソリッドは 1 エントリ 1 ブロック
-なので、壊れた 1 件で他の件を落とさない）。現在の上書きは 7z だけ（ソリッド RAR は
-作成手段が無く未検証のため既定実装のまま）。
+なので、壊れた 1 件で他の件を落とさない）。上書きしているのは 7z と rar（#2640）。未着の添字へ失敗を
+配る補助 `fail_undelivered` は `domain::archive_provider` にあり、両者が共有する。
 
 **`list_directory` の実装パターン（他プロバイダーと共通）:**
 
@@ -1185,6 +1197,8 @@ tests/fixtures/implicit_dirs.rar   # 暗黙的ディレクトリを含む構成�
 tests/fixtures/rar5_single.rar     # RAR5・1 エントリ（unrar クレート同梱 data/solid.rar の複製、#2150）
 tests/fixtures/rar5_encrypted_headers.rar  # RAR5・ヘッダー暗号化・鍵 password（同 data/comment-hpw-password.rar の複製、#2151）
 tests/fixtures/rar4_encrypted_files.rar    # RAR4・中身のみ暗号化・鍵 unrar（同 data/crypted.rar の複製、#2151）
+tests/fixtures/rar5_solid_multi.rar  # RAR5・ソリッド・4 エントリ（libarchive の test_read_format_rar5_multiple_files_solid.rar.uu を uudecode、BSD-2-Clause、#2640）
+tests/fixtures/rar4_solid.rar        # RAR4・ソリッド・2 エントリ（rarfile の test/files/rar3-solid.rar、ISC、#2640）
 tests/fixtures/test.lzh
 tests/fixtures/test.iso
 tests/fixtures/udf_only.iso        # UDF のみ（#1856）

@@ -1,5 +1,5 @@
 use crate::application::archive_password::ArchivePassword;
-use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
+use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, fail_undelivered};
 use crate::domain::error::AppError;
 // `unrar` の `file_time` は MS-DOS の日付/時刻ビット列 (u32)。タイムゾーン情報を持たない
 // 現地時刻なので `dos_bits_to_system_time` が現地時刻として解釈する（#1154）。
@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 use unrar::error::{Code, UnrarError};
-use unrar::{Archive, CursorBeforeHeader, List, OpenArchive, Process};
+use unrar::{Archive, CursorBeforeFile, CursorBeforeHeader, List, OpenArchive, Process};
 
 #[derive(Default)]
 pub struct RarArchiveProvider {
@@ -60,6 +60,8 @@ impl RarArchiveProvider {
         &self,
         archive_path: &Path,
     ) -> Result<(UnrarGuard, OpenArchive<Process, CursorBeforeHeader>), AppError> {
+        #[cfg(test)]
+        tests::PROCESSING_OPENS.with(|n| n.set(n.get() + 1));
         let key = self.key(archive_path)?;
         let guard = lock_unrar();
         let archive = self
@@ -119,6 +121,16 @@ impl RarArchiveProvider {
             None => Archive::new(archive_path),
         }
     }
+}
+
+/// 一括読み（#2640）で要らないエントリを飛ばす。ソリッドでは本文の展開になるので、テストでは
+/// 回数を数えて「要らない展開をしていない」ことを確かめる。
+fn skip_entry(
+    header: OpenArchive<Process, CursorBeforeFile>,
+) -> Result<OpenArchive<Process, CursorBeforeHeader>, UnrarError> {
+    #[cfg(test)]
+    tests::SKIPS.with(|n| n.set(n.get() + 1));
+    header.skip()
 }
 
 /// libunrar の利用をプロセス内で 1 本に絞る錠（#2451）。
@@ -694,6 +706,38 @@ impl ArchiveProvider for RarArchiveProvider {
     ) -> Result<Vec<u8>, AppError> {
         self.read_entry_limited(archive_path, entry_path, Some(limit), cancel)
     }
+
+    /// 書庫を 1 パスで走査して、要るエントリだけを読む（#2640）。
+    ///
+    /// 既定実装（`read_entry_bounded` の繰り返し）はソリッド RAR で O(N²) になる。libunrar は
+    /// ソリッド書庫の `RAR_SKIP` を出力なしの展開で処理する（vendor の `dll.cpp` `ProcessFile`）ので、
+    /// 1 件読むたびに先頭から展開し直すことになる。ここは要るエントリを `read`、それ以外を `skip`
+    /// して、書庫を通常 1 回だけ開く。
+    ///
+    /// **上限の扱いは `read_entry_bounded` と同じ**: 申告展開サイズが `limit` を超えるエントリは
+    /// `read` せず [`AppError::ArchiveEntryTooLarge`] を届けて `skip` する。ソリッドの `skip` は
+    /// 展開するが出力を溜めないので、メモリは上限内に収まる。
+    ///
+    /// 失敗の規則は 7z と揃える。書庫全体の失敗（開けない・ヘッダーが読めない・鍵・I/O・取り消し・
+    /// `skip` の失敗）は未着の全添字へ届ける。**1 エントリの本文の破損（`ArchiveError`）はその要求に
+    /// だけ届け**、書庫を開き直して残りを続ける——クレートの `read` は失敗するとカーソルごと
+    /// 消費するので、同じ走査は続けられない。開き直しは毎回少なくとも 1 件を決着させるので、
+    /// 回数は要求件数で抑えられる。ソリッドで壊れたエントリより後ろは、開き直した走査の `skip`
+    /// がその破損で失敗するので全件へ届く（非ソリッドの `skip` はシークだけで本文を読まない）。
+    ///
+    /// **`on_entry` は [`UNRAR`] の錠を持ったまま呼ぶ**（書庫を開いている間に届けるため）。
+    /// コールバックから rar の操作へ再入するとデッドロックする（`Mutex` は再入できない）し、
+    /// 重い処理をすると無関係な rar の操作まで待たせる。届いた値は控えるだけにすること。
+    fn read_entries_bounded(
+        &self,
+        archive_path: &Path,
+        entry_paths: &[&Path],
+        limit: u64,
+        cancel: Option<&AtomicBool>,
+        on_entry: &mut dyn FnMut(usize, Result<Vec<u8>, AppError>),
+    ) {
+        self.read_wanted_entries(archive_path, entry_paths, limit, cancel, on_entry);
+    }
 }
 
 impl RarArchiveProvider {
@@ -745,6 +789,167 @@ impl RarArchiveProvider {
         Err(AppError::ArchiveError(
             format!("Entry not found: {path_str}").into(),
         ))
+    }
+
+    /// [`ArchiveProvider::read_entries_bounded`] の実体（#2640）。規則はそちらの doc。
+    ///
+    /// 同じ名前のエントリが書庫に複数あれば先勝ち（`read_entry_limited` と同じ）。同じパスの
+    /// 要求が複数あれば、どの添字にも同じ内容を届ける。
+    fn read_wanted_entries(
+        &self,
+        archive_path: &Path,
+        entry_paths: &[&Path],
+        limit: u64,
+        cancel: Option<&AtomicBool>,
+        on_entry: &mut dyn FnMut(usize, Result<Vec<u8>, AppError>),
+    ) {
+        use std::sync::atomic::Ordering;
+
+        if entry_paths.is_empty() {
+            return;
+        }
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        let mut delivered = vec![false; entry_paths.len()];
+        let all: Vec<usize> = (0..entry_paths.len()).collect();
+
+        // 正規化名 -> 要求添字。決着した名前は取り除くので、残りが「まだ探している名前」。
+        let mut wanted: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, entry_path) in entry_paths.iter().enumerate() {
+            wanted
+                .entry(normalize_path(&entry_path.to_string_lossy()))
+                .or_default()
+                .push(i);
+        }
+
+        loop {
+            if is_cancelled() {
+                fail_undelivered(on_entry, &mut delivered, &all, AppError::OperationCancelled);
+                return;
+            }
+            let (unrar, mut cursor) = match self.open_for_processing(archive_path) {
+                Ok(opened) => opened,
+                Err(e) => {
+                    fail_undelivered(on_entry, &mut delivered, &all, e);
+                    return;
+                }
+            };
+
+            // 走査を終えたら `false`、1 エントリの破損で開き直すなら `true`。どの `break` でも
+            // 書庫（`cursor`）は閉じ終えている——錠（`unrar`）より先に閉じるため。
+            let reopen = loop {
+                if wanted.is_empty() {
+                    drop(cursor);
+                    break false;
+                }
+                if is_cancelled() {
+                    drop(cursor);
+                    drop(unrar);
+                    fail_undelivered(on_entry, &mut delivered, &all, AppError::OperationCancelled);
+                    return;
+                }
+                let header = match cursor.read_header() {
+                    Ok(Some(header)) => header,
+                    Ok(None) => break false,
+                    Err(e) => {
+                        drop(unrar);
+                        let error = classify(e, archive_path);
+                        fail_undelivered(on_entry, &mut delivered, &all, error);
+                        return;
+                    }
+                };
+                let name = normalize_path(&header.entry().filename.to_string_lossy());
+                let Some(indices) = wanted.remove(&name) else {
+                    match skip_entry(header) {
+                        Ok(next) => cursor = next,
+                        Err(e) => {
+                            drop(unrar);
+                            let error = classify(e, archive_path);
+                            fail_undelivered(on_entry, &mut delivered, &all, error);
+                            return;
+                        }
+                    }
+                    continue;
+                };
+
+                let unpacked_size = header.entry().unpacked_size;
+                if unpacked_size > limit {
+                    log::debug!(
+                        "rar entry {name} unpacks to {unpacked_size} bytes, over the {limit} byte limit; \
+                         the unrar crate cannot yield only the first bytes"
+                    );
+                    for &i in &indices {
+                        on_entry(i, Err(AppError::ArchiveEntryTooLarge(name.clone())));
+                        delivered[i] = true;
+                    }
+                    // 残りの要求が無ければ skip しない。ソリッドの skip は本文を展開するので、上限超過の
+                    // 巨大なエントリ 1 件のために全体の展開を待ち、その間 `UNRAR` を握ることになる
+                    // （1 件読みの `read_entry_limited` はヘッダー判定で即座に返していた。PR#2736 P2）。
+                    if wanted.is_empty() {
+                        drop(header);
+                        break false;
+                    }
+                    match skip_entry(header) {
+                        Ok(next) => cursor = next,
+                        Err(e) => {
+                            drop(unrar);
+                            let error = classify(e, archive_path);
+                            fail_undelivered(on_entry, &mut delivered, &all, error);
+                            return;
+                        }
+                    }
+                    continue;
+                }
+
+                match header.read() {
+                    Ok((data, next)) => {
+                        let (last, rest) = indices.split_last().expect("indices is never empty");
+                        for &i in rest {
+                            on_entry(i, Ok(data.clone()));
+                            delivered[i] = true;
+                        }
+                        on_entry(*last, Ok(data));
+                        delivered[*last] = true;
+                        cursor = next;
+                    }
+                    Err(e) => {
+                        let error = classify(e, archive_path);
+                        // 本文の破損だけをこの要求に閉じる。鍵・I/O は他のエントリでも同じなので全件へ。
+                        if !matches!(error, AppError::ArchiveError(_)) {
+                            drop(unrar);
+                            fail_undelivered(on_entry, &mut delivered, &all, error);
+                            return;
+                        }
+                        fail_undelivered(on_entry, &mut delivered, &indices, error);
+                        // 壊れた件が最後の要求なら開き直さない（NAS では開くだけで待たされる）。
+                        break !wanted.is_empty();
+                    }
+                }
+            };
+            drop(unrar);
+
+            if reopen {
+                continue;
+            }
+            if wanted.is_empty() {
+                return;
+            }
+            // 「見つからない」と答える前に、切断以降に在ったかもしれない可能性を消す（#2150）。
+            if let Err(e) = ensure_not_truncated(archive_path, cancel) {
+                fail_undelivered(on_entry, &mut delivered, &all, e);
+                return;
+            }
+            for (name, indices) in wanted {
+                for i in indices {
+                    on_entry(
+                        i,
+                        Err(AppError::ArchiveError(
+                            format!("Entry not found: {name}").into(),
+                        )),
+                    );
+                }
+            }
+            return;
+        }
     }
 }
 
@@ -1671,5 +1876,355 @@ mod tests {
         ensure_not_truncated_in(&mut source, bytes.len() as u64, Path::new("test.rar"))
             .expect("一過性の失敗は再開して判定できるべき");
         assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
+    }
+
+    // ---- #2640: 一括読み（read_entries_bounded） ----
+    //
+    // ソリッド・複数エントリの fixture は WinRAR が無い環境で作れないため、公開テストスイートから取得:
+    //
+    // - `rar5_solid_multi.rar` = libarchive `libarchive/test/test_read_format_rar5_multiple_files_solid.rar.uu`
+    //   を uudecode したもの（BSD-2-Clause）。RAR5・ソリッド・`test1.bin`〜`test4.bin` の 4 件、
+    //   各 4096 B で中身は互いに違う。
+    // - `rar4_solid.rar` = rarfile `test/files/rar3-solid.rar`（ISC）。RAR4・ソリッド・`stest1.txt` /
+    //   `stest2.txt` の 2 件、各 2048 B。2 件目の圧縮本文は 14 B で、1 件目を展開した状態からしか
+    //   復号できない。
+
+    thread_local! {
+        /// このスレッドで `open_for_processing` が書庫を開いた回数（1 パスであることの観測点）。
+        pub(super) static PROCESSING_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// このスレッドで一括読みが `skip_entry` を呼んだ回数（ソリッドでは本文の展開になる）。
+        pub(super) static SKIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// **残りの要求が無ければ、上限超過のエントリを skip しない**（PR#2736 P2）。ソリッドの skip は
+    /// 本文を展開するので、巨大な 1 件のために全体の展開を待つことになる。後ろに要求が残るときだけ
+    /// skip する（ソリッドの辞書を進める必要がある）。
+    #[test]
+    fn read_entries_bounded_does_not_skip_past_the_last_over_limit_entry() {
+        let archive_path = fixture_path("rar5_solid_multi.rar");
+        let provider = RarArchiveProvider::default();
+
+        SKIPS.with(|n| n.set(0));
+        let (results, _) = read_batch(&provider, &archive_path, &["test1.bin"], 4095, None);
+        assert!(
+            matches!(&results[0], Err(AppError::ArchiveEntryTooLarge(_))),
+            "{:?}",
+            results[0]
+        );
+        assert_eq!(
+            SKIPS.with(|n| n.get()),
+            0,
+            "最後の要求を決着させた後に skip した"
+        );
+
+        SKIPS.with(|n| n.set(0));
+        let (results, _) = read_batch(
+            &provider,
+            &archive_path,
+            &["test1.bin", "test2.bin"],
+            4095,
+            None,
+        );
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r, Err(AppError::ArchiveEntryTooLarge(_))))
+        );
+        assert_eq!(
+            SKIPS.with(|n| n.get()),
+            1,
+            "後ろに要求が残る test1 だけを skip するはず"
+        );
+    }
+
+    type Delivered = Vec<Result<Vec<u8>, AppError>>;
+
+    /// `read_entries_bounded` を呼び、**各添字にちょうど 1 回**届いたことを確かめて、添字順の結果と
+    /// 書庫を開いた回数を返す。
+    fn read_batch(
+        provider: &RarArchiveProvider,
+        archive_path: &Path,
+        entries: &[&str],
+        limit: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> (Delivered, usize) {
+        let paths: Vec<&Path> = entries.iter().map(Path::new).collect();
+        let mut slots: Vec<Option<Result<Vec<u8>, AppError>>> =
+            (0..entries.len()).map(|_| None).collect();
+        PROCESSING_OPENS.with(|n| n.set(0));
+        provider.read_entries_bounded(archive_path, &paths, limit, cancel, &mut |i, r| {
+            assert!(slots[i].is_none(), "添字 {i} に 2 回届いた");
+            slots[i] = Some(r);
+        });
+        let opens = PROCESSING_OPENS.with(|n| n.get());
+        let results = slots
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| r.unwrap_or_else(|| panic!("添字 {i} に届かなかった")))
+            .collect();
+        (results, opens)
+    }
+
+    /// **ソリッド RAR5 の要るエントリを、書庫を 1 回開くだけで読む。** 要求順は書庫内の順と逆でも、
+    /// 先頭の要らないエントリ（`test1.bin`）を飛ばしても、1 件ずつ読んだ値と一致する。
+    ///
+    /// 既定実装（1 件ずつ）だと開く回数は要求件数ぶん（3）になる。値の一致は、`skip` がソリッドの
+    /// 展開状態を進めていなければ崩れる（後続の本文は先行エントリの辞書に依存する）。
+    #[test]
+    fn read_entries_bounded_reads_a_solid_rar5_in_one_pass() {
+        let archive_path = fixture_path("rar5_solid_multi.rar");
+        let provider = RarArchiveProvider::default();
+        let wanted = ["test4.bin", "test2.bin", "test3.bin"];
+
+        let (results, opens) = read_batch(&provider, &archive_path, &wanted, 1 << 20, None);
+
+        assert_eq!(opens, 1, "書庫を開き直している（1 パスでない）");
+        let mut seen = Vec::new();
+        for (name, result) in wanted.iter().zip(results) {
+            let data = result.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let expected = provider
+                .read_entry(&archive_path, Path::new(name), None)
+                .expect("1 件読み");
+            assert_eq!(data.len(), 4096, "{name}");
+            assert_eq!(data, expected, "{name} の中身が 1 件読みと違う");
+            assert!(
+                !seen.contains(&data),
+                "{name} が別エントリと同じ中身で届いた"
+            );
+            seen.push(data);
+        }
+    }
+
+    /// RAR4 のソリッドでも、1 件目を飛ばして 2 件目だけを読める（2 件目の本文は 14 B で、
+    /// 1 件目の展開状態が無いと復号できない）。
+    #[test]
+    fn read_entries_bounded_reads_a_solid_rar4_entry_after_a_skipped_one() {
+        let archive_path = fixture_path("rar4_solid.rar");
+        let provider = RarArchiveProvider::default();
+
+        let (mut results, opens) =
+            read_batch(&provider, &archive_path, &["stest2.txt"], 1 << 20, None);
+
+        assert_eq!(opens, 1);
+        let data = results.remove(0).expect("stest2.txt");
+        assert_eq!(data.len(), 2048);
+        assert_eq!(
+            data,
+            provider
+                .read_entry(&archive_path, Path::new("stest2.txt"), None)
+                .expect("1 件読み")
+        );
+    }
+
+    /// **上限は一括読みでも保つ。** 申告展開サイズが `limit` を超えるエントリは読まずに
+    /// `ArchiveEntryTooLarge`（`read_entry_bounded` と同じ型）、上限内の他のエントリは読める。
+    /// ソリッドで超過エントリを飛ばしても走査は続く。
+    #[test]
+    fn read_entries_bounded_keeps_the_limit_per_entry() {
+        let provider = RarArchiveProvider::default();
+
+        let (results, opens) = read_batch(
+            &provider,
+            &fixture_path("test.rar"),
+            &["hello.txt", "folder/inner.txt"],
+            8,
+            None,
+        );
+        assert_eq!(opens, 1);
+        assert!(
+            matches!(&results[0], Err(AppError::ArchiveEntryTooLarge(name)) if name == "hello.txt"),
+            "11 B のエントリは上限 8 を超える: {:?}",
+            results[0]
+        );
+        assert_eq!(results[1].as_deref().expect("inner.txt"), b"Inner");
+
+        let (results, opens) = read_batch(
+            &provider,
+            &fixture_path("rar5_solid_multi.rar"),
+            &["test1.bin", "test2.bin", "test4.bin"],
+            4095,
+            None,
+        );
+        assert_eq!(opens, 1);
+        for r in &results {
+            assert!(matches!(r, Err(AppError::ArchiveEntryTooLarge(_))), "{r:?}");
+        }
+    }
+
+    /// 書庫に無いエントリは「見つからない」、同じパスの重複要求はどの添字にも同じ内容が届く。
+    #[test]
+    fn read_entries_bounded_reports_missing_entries_and_serves_duplicates() {
+        let provider = RarArchiveProvider::default();
+
+        let (results, opens) = read_batch(
+            &provider,
+            &fixture_path("test.rar"),
+            &["hello.txt", "nope.txt", "hello.txt"],
+            1 << 20,
+            None,
+        );
+
+        assert_eq!(opens, 1);
+        assert_eq!(results[0].as_deref().expect("hello.txt"), b"Hello World");
+        assert!(
+            matches!(&results[1], Err(AppError::ArchiveError(ErrorDetail::Raw(m))) if m.contains("not found")),
+            "{:?}",
+            results[1]
+        );
+        assert_eq!(
+            results[2].as_deref().expect("hello.txt (重複)"),
+            b"Hello World"
+        );
+    }
+
+    /// 取り消し済みなら書庫を開かず、全添字へ `OperationCancelled`。
+    #[test]
+    fn read_entries_bounded_cancelled_delivers_cancelled_to_every_index() {
+        let cancel = AtomicBool::new(true);
+        let (results, opens) = read_batch(
+            &RarArchiveProvider::default(),
+            &fixture_path("rar5_solid_multi.rar"),
+            &["test1.bin", "test2.bin"],
+            1 << 20,
+            Some(&cancel),
+        );
+        assert_eq!(opens, 0);
+        for r in &results {
+            assert!(matches!(r, Err(AppError::OperationCancelled)), "{r:?}");
+        }
+    }
+
+    /// 書庫全体の失敗は全添字へ同じ分類で届く: 開けない書庫は `Io`、鍵の無いヘッダー暗号化書庫は
+    /// `ArchivePasswordRequired`（尋ねる経路に乗る型のまま）。
+    #[test]
+    fn read_entries_bounded_whole_archive_failure_reaches_every_index_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (results, _) = read_batch(
+            &RarArchiveProvider::default(),
+            &dir.path().join("missing.rar"),
+            &["a", "b"],
+            1 << 20,
+            None,
+        );
+        for r in &results {
+            assert!(matches!(r, Err(AppError::Io(_))), "{r:?}");
+        }
+
+        let (results, _) = read_batch(
+            &RarArchiveProvider::default(),
+            &fixture_path("rar5_encrypted_headers.rar"),
+            &[ENCRYPTED_ENTRY, "other"],
+            1 << 20,
+            None,
+        );
+        for r in &results {
+            assert!(
+                matches!(r, Err(AppError::ArchivePasswordRequired(_))),
+                "{r:?}"
+            );
+        }
+    }
+
+    /// **非ソリッドで 1 件の本文が壊れていても、他の件は読める。** 壊れた件にだけ `ArchiveError` を
+    /// 届け、書庫を開き直して残りを続ける（クレートの `read` は失敗でカーソルを消費する）。
+    ///
+    /// `test.rar` の `hello.txt` は無圧縮で、本文 `Hello World` がオフセット 61 にある。1 バイト
+    /// 書き換えると CRC が合わなくなる。
+    #[test]
+    fn read_entries_bounded_damaged_entry_fails_only_itself() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut bytes = std::fs::read(fixture_path("test.rar")).expect("fixture");
+        assert_eq!(&bytes[61..72], b"Hello World", "fixture の配置が変わった");
+        bytes[61] = b'J';
+        let damaged = dir.path().join("damaged.rar");
+        std::fs::write(&damaged, &bytes).expect("write");
+
+        let (results, opens) = read_batch(
+            &RarArchiveProvider::default(),
+            &damaged,
+            &["hello.txt", "folder/inner.txt"],
+            1 << 20,
+            None,
+        );
+
+        assert!(
+            matches!(&results[0], Err(AppError::ArchiveError(_))),
+            "{:?}",
+            results[0]
+        );
+        assert_eq!(results[1].as_deref().expect("inner.txt"), b"Inner");
+        assert_eq!(opens, 2, "破損 1 件で 1 回だけ開き直すはず");
+
+        // 壊れた件で要求がすべて決着したなら、開き直さない（書庫内の順で最後の要求が壊れた形）。
+        let (results, opens) = read_batch(
+            &RarArchiveProvider::default(),
+            &damaged,
+            &["hello.txt"],
+            1 << 20,
+            None,
+        );
+        assert!(
+            matches!(&results[0], Err(AppError::ArchiveError(_))),
+            "{:?}",
+            results[0]
+        );
+        assert_eq!(opens, 1, "決着済みなのに書庫を開き直した");
+    }
+
+    /// **ソリッドで本文が壊れると、それより後ろの要求も失敗で届く**（誤った内容の `Ok` にならない）。
+    ///
+    /// 壊れた件には `read` の失敗が届き、開き直した走査ではその件の `skip` が同じ破損で失敗して
+    /// 残りの全件へ届く——libunrar はソリッドの `RAR_SKIP` を展開して CRC を検査するため
+    /// （vendor の `extract.cpp`）。libunrar の更新でこの検査が省かれると、後続は壊れた辞書から
+    /// 展開した内容を `Ok` で受け取りうるので、ここで固定する。
+    ///
+    /// `rar5_solid_multi.rar` の `test2.bin` の圧縮本文はオフセット 489 から 25 B。
+    #[test]
+    fn read_entries_bounded_damaged_solid_entry_fails_the_entries_after_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut bytes = std::fs::read(fixture_path("rar5_solid_multi.rar")).expect("fixture");
+        assert_eq!(
+            bytes.len(),
+            677,
+            "fixture が変わった（オフセットを測り直すこと）"
+        );
+        bytes[489 + 10] ^= 0xFF;
+        let damaged = dir.path().join("damaged_solid.rar");
+        std::fs::write(&damaged, &bytes).expect("write");
+
+        let (results, opens) = read_batch(
+            &RarArchiveProvider::default(),
+            &damaged,
+            &["test2.bin", "test4.bin"],
+            1 << 20,
+            None,
+        );
+
+        for (name, r) in ["test2.bin", "test4.bin"].iter().zip(&results) {
+            assert!(matches!(r, Err(AppError::ArchiveError(_))), "{name}: {r:?}");
+        }
+        assert_eq!(opens, 2, "破損 1 件で 1 回だけ開き直すはず");
+    }
+
+    /// 本文の途中で切れた書庫では、切断以降のエントリは「見つからない」でなく切断として返る
+    /// （#2150 の `ensure_not_truncated` を一括読みでも通す）。
+    #[test]
+    fn read_entries_bounded_reports_truncation_instead_of_not_found() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let truncated = truncated_copy(dir.path(), "test.rar", 0x42);
+
+        let (results, _) = read_batch(
+            &RarArchiveProvider::default(),
+            &truncated,
+            &["folder/inner.txt"],
+            1 << 20,
+            None,
+        );
+
+        assert!(
+            matches!(&results[0], Err(AppError::ArchiveError(ErrorDetail::Raw(m))) if m.contains("truncated")),
+            "not found でなく truncated と言うべき: {:?}",
+            results[0]
+        );
     }
 }
